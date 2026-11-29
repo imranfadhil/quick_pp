@@ -3765,19 +3765,41 @@ def build_report_context(
     )
 
     # Tier 3: Project Configuration (workbench-saved SHF FWL takes precedence over well config)
+    # NOTE: Use explicit "is not None" guards — `or` chaining treats 0 as falsy and skips a
+    # saved FWL of 0.0, which then falls all the way to Tier 4 and produces FWL = 0.0 in CHK-02.
     if fwl_val is None:
-        cfg_fwl = (
-            saved_shf_inner.get("fwl")
-            or merged_configs.get("fwl")
-            or (
+        # 3a. Try zone-specific FWL first (shfParams.fwlByZone keyed by zone name)
+        saved_fwl_by_zone = saved_shf_inner.get("fwlByZone") or {}
+        if isinstance(saved_fwl_by_zone, dict) and saved_fwl_by_zone and resolved_target_zones:
+            for tz in resolved_target_zones:
+                zone_fwl_cand = saved_fwl_by_zone.get(tz) or saved_fwl_by_zone.get(tz.upper())
+                if zone_fwl_cand is not None:
+                    zone_fwl_f = _safe_float(zone_fwl_cand, None)
+                    if zone_fwl_f is not None and np.isfinite(zone_fwl_f) and zone_fwl_f > 0:
+                        if abs(zone_fwl_f - median_target_tvdss) <= 300.0:
+                            fwl_val = round(zone_fwl_f, 1)
+                            fwl_basis_str = f"Project SHF Configuration (per-zone FWL for {tz})"
+                            break
+
+        # 3b. Global shfParams.fwl from workbench snapshot
+        if fwl_val is None:
+            raw_saved_fwl = saved_shf_inner.get("fwl")
+            raw_cfg_fwl = merged_configs.get("fwl")
+            raw_shf_cfg_fwl = (
                 merged_configs.get("shf_params", {}).get("fwl")
                 if isinstance(merged_configs.get("shf_params"), dict)
                 else None
             )
-        )
-        if cfg_fwl is not None:
+            # Evaluate each source independently (do NOT use `or` — 0 is falsy but would skip a valid 0 m FWL)
+            cfg_fwl = None
+            for _raw in (raw_saved_fwl, raw_cfg_fwl, raw_shf_cfg_fwl):
+                if _raw is not None:
+                    cfg_fwl = _raw
+                    break
+
+        if fwl_val is None and cfg_fwl is not None:
             cand_fwl = _safe_float(cfg_fwl, None)
-            if cand_fwl is not None and np.isfinite(cand_fwl):
+            if cand_fwl is not None and np.isfinite(cand_fwl) and cand_fwl > 0:
                 if abs(cand_fwl - median_target_tvdss) <= 300.0:
                     fwl_val = round(cand_fwl, 1)
                     fwl_basis_str = "Project Saturation/SHF Configuration"
@@ -3795,6 +3817,39 @@ def build_report_context(
     if fwl_val is None:
         fwl_val = inferred_fwl_tvdss
         fwl_basis_str = "Inferred from Hydrocarbon-Water Transition Zone (TVDss)"
+
+    # Inject saved SHF workbench params (gw, ghc, ift, theta, fluid system) into merged_configs
+    # so that shf_cfg (built from merged_configs["shf_params"]) uses the user's workbench values.
+    # Only inject when the saved value is a valid finite float (never overwrite with None/NaN).
+    if saved_shf_inner and isinstance(saved_shf_inner, dict):
+        shf_params_patch: Dict[str, Any] = {}
+        for _shf_key, _mc_key in (
+            ("gw", "gw"),
+            ("ghc", "ghc"),
+            ("ift", "ift"),
+            ("theta", "theta"),
+            ("fluidSystem", "fluid_type"),
+        ):
+            _raw_v = saved_shf_inner.get(_shf_key)
+            if _raw_v is not None:
+                if isinstance(_raw_v, str):
+                    shf_params_patch[_mc_key] = _raw_v
+                else:
+                    _fv = _safe_float(_raw_v, None)
+                    if _fv is not None and np.isfinite(_fv) and _fv > 0:
+                        shf_params_patch[_mc_key] = _fv
+        if shf_params_patch:
+            existing_shf_params = merged_configs.get("shf_params")
+            if isinstance(existing_shf_params, dict):
+                existing_shf_params.update(
+                    {k: v for k, v in shf_params_patch.items() if k not in existing_shf_params or existing_shf_params[k] is None}
+                )
+            else:
+                merged_configs["shf_params"] = shf_params_patch
+            # Also propagate top-level keys used directly by merged_configs lookups
+            for _k, _v in shf_params_patch.items():
+                if _k not in merged_configs or merged_configs[_k] is None:
+                    merged_configs[_k] = _v
 
     # Spec 3.2, CHK-04, CHK-05: True Probabilistic Monte Carlo / Latin Hypercube Uncertainty Engine (N=1000)
     # Incorporate borehole environmental correction 1-sigma (`NPHI_SIGMA`, `RHOB_SIGMA`, `RT_SIGMA`) when available.

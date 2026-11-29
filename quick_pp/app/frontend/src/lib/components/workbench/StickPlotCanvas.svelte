@@ -2524,6 +2524,8 @@
 
 			<!-- Multi-Well TVDSS Stick Plot Canvas -->
 			<div
+				role="application"
+				aria-label="Multi-well stick plot canvas"
 				class="relative min-h-0 flex-1 overflow-hidden"
 				onpointermove={handlePlotPointerMove}
 			>

@@ -11,7 +11,7 @@
 		type MultiWellStep,
 		type SingleWellStep
 	} from '$lib/state/workbench.svelte';
-	import { requestLayoutPreset } from '$lib/state/layoutActions.svelte';
+	import { requestLayoutPreset } from '$lib/state/layoutActions';
 
 	const GROUP_KEYS = Object.keys(CALCULATED_CURVE_GROUPS) as CalculatedCurveGroupKey[];
 
@@ -760,7 +760,7 @@
 			class="flex h-6 items-center gap-px rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[10px]"
 			title="Pane layout presets"
 		>
-			{#each ([['1:2:1', '1:2:1'], ['1:2:2', '1:2:2'], ['⬜', 'center']] as [label, key])}
+			{#each [['1:2:1', '1:2:1'], ['1:2:2', '1:2:2'], ['⬜', 'center']] as [label, key]}
 				<button
 					type="button"
 					onclick={() => requestLayoutPreset(key)}

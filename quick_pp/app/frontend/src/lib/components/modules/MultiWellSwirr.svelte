@@ -1595,7 +1595,7 @@
 												{@const activeRt = plug.rt ?? 1}
 												{@const hasRtOverride = plugRtOvMap[normPid] != null}
 												{@const activeFluid =
-													plugFlOvMap[normPid] ?? 'auto'}
+													(plugFlOvMap[normPid] ?? 'auto') as ScalFluidSystem | 'auto'}
 												{@const detectedFluidLabel =
 													SCAL_FLUID_SYSTEM_OPTIONS.find(
 														(o) => o.key === (plug.fluid_system ?? 'air_brine')
@@ -1728,7 +1728,7 @@
 												<td class="mono-num px-1 text-right text-[8.5px] text-[var(--text-muted)]">{(plug.ift_lab ?? 72).toFixed(0)}</td>
 												<td class="mono-num px-1 text-right text-[8.5px] text-[var(--text-muted)]">{(plug.theta_lab ?? 0).toFixed(0)}°</td>
 												<td class="mono-num px-1 text-right text-[8.5px] text-[var(--text-muted)]">{Math.max(1e-4, (plug.ift_lab ?? 72) * Math.abs(Math.cos(((plug.theta_lab ?? 0) * Math.PI) / 180))).toFixed(1)}</td>
-												<td class="mono-num px-1 text-right text-[8.5px] text-[var(--text-muted)]" title="Pc_lab → Pc_res factor">×{(plug.scale_factor ?? (Math.max(1e-4, (shfParams.ift ?? 30) * Math.abs(Math.cos(((shfParams.theta ?? 30) * Math.PI) / 180))) / Math.max(1e-4, (plug.ift_lab ?? 72) * Math.abs(Math.cos(((plug.theta_lab ?? 0) * Math.PI) / 180))))).toFixed(3)}</td>
+												<td class="mono-num px-1 text-right text-[8.5px] text-[var(--text-muted)]" title="Pc_lab → Pc_res factor">×{(plug.scale_factor ?? (Math.max(1e-4, (projectData.shfParams.ift ?? 30) * Math.abs(Math.cos(((projectData.shfParams.theta ?? 30) * Math.PI) / 180))) / Math.max(1e-4, (plug.ift_lab ?? 72) * Math.abs(Math.cos(((plug.theta_lab ?? 0) * Math.PI) / 180))))).toFixed(3)}</td>
 												</tr>
 											{/each}
 										</tbody>

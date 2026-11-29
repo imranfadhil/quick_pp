@@ -1755,14 +1755,17 @@ class WellDataState {
 			this.zonesColumn = zCol;
 			this.stats = enrichedStats;
 			this.tops = (data.tops || []).sort((a, b) => a.depth - b.depth);
-			this.contacts = (data.contacts || []).map((c) => ({
-				id: c.id,
-				type: c.type || c.name || 'OWC',
-				name: c.name || c.type || 'OWC',
-				depth: c.depth,
-				depth_md: c.depth_md ?? c.depth,
-				tvdss: c.tvdss ?? null
-			}));
+			this.contacts = (data.contacts || []).map((c) => {
+				const cx = c as any;
+				return {
+					id: cx.id,
+					type: cx.type || cx.name || 'OWC',
+					name: cx.name || cx.type || 'OWC',
+					depth: cx.depth,
+					depth_md: cx.depth_md ?? cx.depth,
+					tvdss: cx.tvdss ?? null
+				};
+			});
 			this.perforations = (((data as any).perforations || []) as any[])
 				.map((p: any, i: number) => ({
 					id: String(p.id ?? `perf-${i}`),

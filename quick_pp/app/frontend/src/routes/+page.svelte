@@ -2,8 +2,8 @@
 	import { onMount, untrack } from 'svelte';
 	import { replaceState } from '$app/navigation';
 	import { browser } from '$app/environment';
-	import { PaneGroup, Pane, PaneResizer, type PaneAPI, type PaneGroupAPI } from 'paneforge';
-	import { setLayoutPresetHandler } from '$lib/state/layoutActions.svelte';
+	import { PaneGroup, Pane, PaneResizer } from 'paneforge';
+	import { setLayoutPresetHandler } from '$lib/state/layoutActions';
 
 	import LogTrackCanvas from '$lib/components/workbench/LogTrackCanvas.svelte';
 	import StickPlotCanvas from '$lib/components/workbench/StickPlotCanvas.svelte';
@@ -1332,9 +1332,10 @@
 	);
 
 	// ─── Pane layout API refs ───────────────────────────────────────────────
-	let layoutGroup = $state<PaneGroupAPI | undefined>(undefined);
-	let leftPane    = $state<PaneAPI | undefined>(undefined);
-	let rightPane   = $state<PaneAPI | undefined>(undefined);	// Named layout presets [left%, center%, right%]
+	// bind:this gives us the component instance with collapse/expand/setLayout methods
+	let layoutGroup = $state<{ setLayout: (l: number[]) => void } | undefined>(undefined);
+	let leftPane    = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);
+	let rightPane   = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);	// Named layout presets [left%, center%, right%]
 	type LayoutTuple = [number, number, number];
 	const LAYOUT_PRESETS: Record<string, LayoutTuple> = {
 		'1:2:1':  [25, 50, 25],
@@ -1435,10 +1436,10 @@
 			direction="horizontal"
 			autoSaveId="quick-pp-3pane-layout"
 			class="min-h-0 w-full flex-1"
-			bind:ref={layoutGroup}
+			bind:this={layoutGroup}
 		>			<!-- LEFT PANE (25% default width): Parameter Inspector -->
 			<Pane
-				bind:ref={leftPane}
+				bind:this={leftPane}
 				collapsible
 				collapsedSize={0}
 				defaultSize={25}
@@ -1589,7 +1590,7 @@
 
 				<!-- RIGHT PANE (30% default width): Crossplot & Zonal Data Grid -->
 				<Pane
-					bind:ref={rightPane}
+					bind:this={rightPane}
 					collapsible
 					collapsedSize={0}
 					defaultSize={30}
