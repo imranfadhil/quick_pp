@@ -806,6 +806,14 @@ class WorkbenchState {
 	// Right pane view mode
 	rightPaneTab = $state<'crossplot' | 'grid' | 'split' | 'missing'>('split');
 	missingMatrixRevision = $state(0);
+
+	// Pane layout state — driven by auto-presets and collapse toggles
+	/** Which named preset is currently active (null if user dragged manually). */
+	activeLayoutPreset = $state<string | null>(null);
+	/** Whether the left Inspector pane is collapsed to zero-width. */
+	leftPaneCollapsed = $state<boolean>(false);
+	/** Whether the right Crossplot/Grid pane is collapsed to zero-width. */
+	rightPaneCollapsed = $state<boolean>(false);
 	/** Sub-tab within the right bottom data dock: 'data' (Step Data / QC) or 'params' (Parameters & Fits). */
 	rightGridSubTab = $state<'data' | 'params'>('data');
 
