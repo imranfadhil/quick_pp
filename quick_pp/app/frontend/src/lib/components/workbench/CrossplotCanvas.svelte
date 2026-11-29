@@ -259,6 +259,11 @@
 		const hasCorePerm = corePerm.some(
 			(v) => typeof v === 'number' && Number.isFinite(v) && v > 0
 		);
+		// Legacy payloads (before the raw core curves were returned) only carry the fitting
+		// series, which is measured core solely when the transform was fitted on core data.
+		// Never fall back to the log PERM series here: that would plot calculated log
+		// permeability under a measured-core axis label.
+		const coreFallback = ptRes.data_source === 'core' ? ptRes.perm : null;
 
 		const grouped = new Map<
 			number,
@@ -275,8 +280,8 @@
 			if (allowedZones && ptZones && (!ptZones[i] || !allowedZones.has(String(ptZones[i]))))
 				continue;
 			// Prefer the raw measured core K; fall back to the fitting-series K only when the
-			// payload carries no core curve at all (legacy responses).
-			const kCoreRaw = hasCorePerm ? corePerm[i] : ptRes.perm[i];
+			// payload carries no core curve at all and the transform was fitted on core data.
+			const kCoreRaw = hasCorePerm ? corePerm[i] : coreFallback?.[i];
 			const kCore = typeof kCoreRaw === 'number' && Number.isFinite(kCoreRaw) ? kCoreRaw : null;
 			const kPredRaw = ptRes.perm_pred?.[i];
 			if (kCore === null || kCore <= 0) continue;
