@@ -18,12 +18,13 @@
 	} from '$lib/utils/petrophysicsColors';
 	import { fmtNum, fmtPerm } from '$lib/utils/formatters';
 	import { depthAxisTicks, depthFromMeters } from '$lib/utils/depthUnits';
-	import { scaleLithologyForPlot } from '$lib/utils/lithologyPlot';
+	import { scaleLithologyForPlot, stackFluidPoreVolumes } from '$lib/utils/lithologyPlot';
 	import {
 		buildMobilityPoints,
 		buildMobilityTrace,
 		PERMEABILITY_TRACK_RANGE
 	} from '$lib/utils/mobility';
+	import { POROSITY_TRACK_RANGE, TRACK_LAYOUT } from '$lib/utils/trackLayout';
 
 	let plotContainer = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
@@ -232,6 +233,7 @@
 	let showDtc = $state(true);
 	let showSpectralGr = $state(true);
 	let showToc = $state(true);
+	let showFluidInPore = $state(true);
 	let showEnvCorrections = $state(true);
 	let showMobility = $state(true);
 	let showTopLabels = $state(true);
@@ -386,6 +388,12 @@
 		return Boolean(
 			(toc && toc.some((v) => typeof v === 'number' && Number.isFinite(v))) ||
 			(dlr && dlr.some((v) => typeof v === 'number' && Number.isFinite(v)))
+		);
+	});
+	let hasFluidCurves = $derived.by(() => {
+		void wellData.curves;
+		return ['VOIL', 'VGAS', 'VWATER'].some((m) =>
+			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
 		);
 	});
 	const ENV_CORRECTION_CURVES = [
@@ -1023,7 +1031,7 @@
 					const key = `${d.toFixed(3)}_${normP.toFixed(5)}`;
 					if (!seenPoro.has(key)) {
 						seenPoro.add(key);
-						cporeX.push(normP * 2.0);
+						cporeX.push(normP);
 						cporeY.push(d);
 						cporeCustom.push([normP, label]);
 					}
@@ -1081,7 +1089,7 @@
 				const lbl = formatLogDepth(pt.d, 2);
 				if (pt.p !== null) {
 					const normP = pt.p > 1 ? pt.p / 100 : pt.p;
-					cporeX.push(normP * 2.0);
+					cporeX.push(normP);
 					cporeY.push(pt.d);
 					cporeCustom.push([normP, lbl]);
 				}
@@ -1964,7 +1972,7 @@
 			}
 		}
 
-		// Track 4 (xaxis4): Evaluated Lithology & Porosity (stacked mineral volumes + PHIT + CPORE)
+		// Track 4 (xaxis4): Evaluated Lithology (stacked mineral volumes, 0 -> 1 v/v matrix)
 		const phit = pick('PHIT');
 		const phitConstructed = pick('PHIT_CONSTRUCTED');
 		const phie = pick('PHIE');
@@ -2063,9 +2071,99 @@
 			traces.push(...strokeTraces);
 		}
 
-		// Scale porosity curves (0 -> 0.5 v/v) onto Track 4's [0, 1] x-axis for 2x contrast while keeping customdata in true v/v
-		const scalePoro = (arr: (number | null)[]): (number | null)[] =>
-			arr.map((v) => (v !== null && Number.isFinite(v) ? v * 2.0 : null));
+		// Pore fluids stacked into the pore space left by the mineral matrix so the
+		// lithology track reads as "matrix + fluids = 1 v/v" when the toggle is on.
+		const fluidCurves = ['VOIL', 'VGAS', 'VWATER'] as const;
+		const fluidArrs = fluidCurves.map((m) => pick(m));
+		const hasFluidData = fluidArrs.some((arr) => arr.some((v) => v !== null));
+		if (showFluidInPore && hasFluidData) {
+			const decFluidArrs = fluidArrs.map((arr) => decimateSvg(arr));
+			const decPhit = decimateSvg(phit);
+			const stack = stackFluidPoreVolumes(decFluidArrs, decPhit);
+
+			// Zero-pinch the fluid stack onto the same depth grid as the mineral fills so
+			// 'tonextx' fills never bridge a null interval.
+			const fluidDepth: number[] = [];
+			const fluidBase: number[] = [];
+			const fluidTops: number[][] = fluidCurves.map(() => []);
+			const hasFluidAt = (idx: number) =>
+				idx >= 0 &&
+				idx < svgDepth.length &&
+				stack.base[idx] !== null &&
+				Number.isFinite(stack.base[idx]!);
+
+			for (let i = 0; i < svgDepth.length; i++) {
+				const d = svgDepth[i];
+				if (hasFluidAt(i)) {
+					const b = stack.base[i]!;
+					if (!hasFluidAt(i - 1)) {
+						fluidDepth.push(d);
+						fluidBase.push(b);
+						for (const arr of fluidTops) arr.push(b);
+					}
+					fluidDepth.push(d);
+					fluidBase.push(b);
+					for (let f = 0; f < fluidCurves.length; f++) {
+						const t = stack.tops[f][i];
+						fluidTops[f].push(t !== null && Number.isFinite(t) ? t : b);
+					}
+					if (!hasFluidAt(i + 1)) {
+						fluidDepth.push(d);
+						fluidBase.push(b);
+						for (const arr of fluidTops) arr.push(b);
+					}
+				} else {
+					const prev = fluidBase.length ? fluidBase[fluidBase.length - 1] : 0;
+					fluidDepth.push(d);
+					fluidBase.push(prev);
+					for (const arr of fluidTops) arr.push(prev);
+				}
+			}
+
+			// Invisible base line at the matrix top; the first fluid fill stacks against it.
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'FLUID_BASE',
+				x: fluidBase,
+				y: fluidDepth,
+				xaxis: 'x4',
+				yaxis: 'y',
+				line: { width: 0, color: 'rgba(0,0,0,0)' },
+				hoverinfo: 'skip',
+				showlegend: false
+			});
+
+			const fluidFillRgba: Record<string, string> = {
+				VOIL: 'rgba(22, 163, 74, 0.55)',
+				VGAS: 'rgba(220, 38, 38, 0.55)',
+				VWATER: 'rgba(37, 99, 235, 0.45)'
+			};
+			for (let f = 0; f < fluidCurves.length; f++) {
+				const mnemonic = fluidCurves[f];
+				if (!fluidArrs[f].some((v) => v !== null)) continue;
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${mnemonic}_PORE_FILL`,
+					x: fluidTops[f],
+					y: fluidDepth,
+					xaxis: 'x4',
+					yaxis: 'y',
+					// 'tonexty' fills back to the previous trace (matrix top, then each fluid band),
+					// so the stack reads as matrix -> oil -> gas -> water without gaps.
+					fill: 'tonexty',
+					fillcolor: fluidFillRgba[mnemonic],
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+			}
+		}
+
+		// Track 5 (xaxis5): porosity in true v/v on its own 0 -> 0.5 axis.
+		// customdata always carries the true v/v value for hover precision.
+		const poroTrackX = (arr: (number | null)[]): (number | null)[] => arr;
 
 		if (phit.some((v) => v !== null)) {
 			const phitDec = decimateSvg(phit);
@@ -2073,10 +2171,10 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIT',
-				x: scalePoro(phitDec),
+				x: poroTrackX(phitDec),
 				customdata: phitDec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.phit, width: 1.6 },
 				hovertemplate: 'PHIT: %{customdata:.3f} v/v<extra></extra>'
@@ -2092,10 +2190,10 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIT_CONSTRUCTED',
-				x: scalePoro(phitConstructedDec),
+				x: poroTrackX(phitConstructedDec),
 				customdata: phitConstructedDec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: 'rgba(71, 85, 105, 0.72)', width: 1.2, dash: '5px,3px' },
 				hovertemplate: 'PHIT (constructed): %{customdata:.3f} v/v<extra></extra>'
@@ -2107,10 +2205,10 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIE (QC)',
-				x: scalePoro(phieDec),
+				x: poroTrackX(phieDec),
 				customdata: phieDec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.phie, width: 1.2, dash: '4px,3px' },
 				hovertemplate: 'PHIE (QC): %{customdata:.3f} v/v<extra></extra>'
@@ -2130,7 +2228,7 @@
 							Number.isFinite(p) &&
 							ps !== null &&
 							Number.isFinite(ps)
-							? p * 2.0
+							? p
 							: null;
 					});
 					const upliftTopRaw = svgDepth.map((_, i) => {
@@ -2140,7 +2238,7 @@
 							Number.isFinite(p) &&
 							ps !== null &&
 							Number.isFinite(ps)
-							? Math.max(p, ps) * 2.0
+							? Math.max(p, ps)
 							: null;
 					});
 					const upliftPinched = buildPairPinchedFill(
@@ -2155,7 +2253,7 @@
 						name: 'PHIT_SAND_BASE',
 						x: upliftPinched.baseX,
 						y: upliftPinched.y,
-						xaxis: 'x4',
+						xaxis: 'x5',
 						yaxis: 'y',
 						line: { width: 0, color: 'rgba(0,0,0,0)' },
 						hoverinfo: 'skip',
@@ -2167,7 +2265,7 @@
 						name: 'PHIT_SAND_UPLIFT',
 						x: upliftPinched.topX,
 						y: upliftPinched.y,
-						xaxis: 'x4',
+						xaxis: 'x5',
 						yaxis: 'y',
 						fill: 'tonextx',
 						fillcolor: 'rgba(4, 120, 87, 0.32)',
@@ -2180,10 +2278,10 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'PHIT_SAND',
-					x: scalePoro(psandFill),
+					x: poroTrackX(psandFill),
 					customdata: psandFill,
 					y: svgDepth,
-					xaxis: 'x4',
+					xaxis: 'x5',
 					yaxis: 'y',
 					line: { color: PETRO_COLORS.phitSand, width: 2.2, dash: '6px,3px' },
 					hovertemplate: 'PHIT_SAND (TS): %{customdata:.3f} v/v<extra></extra>'
@@ -2191,7 +2289,7 @@
 			}
 		}
 
-		// Upscaled blocked porosity & P10/P90 uncertainty on Track 4 (scaled 0 -> 0.5)
+		// Upscaled blocked porosity & P10/P90 uncertainty on Track 5 (true v/v)
 		const phitBlk = pick('PHIT_BLK');
 		if (phitBlk.some((v) => v !== null)) {
 			const phitBlkDec = decimateSvg(phitBlk);
@@ -2199,10 +2297,10 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIT_BLK',
-				x: scalePoro(phitBlkDec),
+				x: poroTrackX(phitBlkDec),
 				customdata: phitBlkDec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
 				hovertemplate: 'PHIT_BLK: %{customdata:.3f} v/v<extra></extra>'
@@ -2217,10 +2315,10 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIT_P10',
-				x: scalePoro(phitP10Dec),
+				x: poroTrackX(phitP10Dec),
 				customdata: phitP10Dec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
 				hovertemplate: 'PHIT P10: %{customdata:.3f}<extra></extra>'
@@ -2229,17 +2327,45 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIT_P90',
-				x: scalePoro(phitP90Dec),
+				x: poroTrackX(phitP90Dec),
 				customdata: phitP90Dec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
 				hovertemplate: 'PHIT P90: %{customdata:.3f}<extra></extra>'
 			});
 		}
 
-		// Track 4: Total Organic Carbon (TOC wt%, scaled 0 -> 10 wt% across [0, 1] for visual overlay)
+		// Core porosity plugs plotted on the porosity axis (true v/v, same 0 -> 0.5 scale).
+		const { cporeX, cporeY, cporeCustom, cpermX, cpermY, cpermCustom } = buildCoreMarkerData(
+			indices,
+			plotDepthsAll
+		);
+		if (cporeX.length > 0) {
+			cporeTraceIdx = traces.length;
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: 'CPORE',
+				x: cporeX,
+				customdata: cporeCustom,
+				y: cporeY,
+				xaxis: 'x5',
+				yaxis: 'y',
+				marker: {
+					color: PETRO_COLORS.core,
+					size: 6,
+					symbol: 'circle',
+					line: { color: '#FFFFFF', width: 0.9 }
+				},
+				hovertemplate:
+					'Core Poro: %{customdata[0]:.3f} v/v (%{customdata[1]})<extra></extra>'
+			});
+		}
+
+		// Track 4 (xaxis4): Total Organic Carbon (TOC wt%, scaled 0 -> 10 wt% across [0, 1]).
+		// TOC stays on the lithology axis: it is a kerogen/matrix overlay, not a v/v porosity curve.
 		const tocVals = pick('TOC');
 		if (showToc && tocVals.some((v) => v !== null)) {
 			const tocDec = decimateSvg(tocVals);
@@ -2261,34 +2387,7 @@
 			});
 		}
 
-		// Core Porosity & Core Permeability discrete points (filtered to non-null finite plugs)
-		const { cporeX, cporeY, cporeCustom, cpermX, cpermY, cpermCustom } = buildCoreMarkerData(
-			indices,
-			plotDepthsAll
-		);
-		if (cporeX.length > 0) {
-			cporeTraceIdx = traces.length;
-			traces.push({
-				type: 'scatter',
-				mode: 'markers',
-				name: 'CPORE',
-				x: cporeX,
-				customdata: cporeCustom,
-				y: cporeY,
-				xaxis: 'x4',
-				yaxis: 'y',
-				marker: {
-					color: PETRO_COLORS.core,
-					size: 6,
-					symbol: 'circle',
-					line: { color: '#FFFFFF', width: 0.9 }
-				},
-				hovertemplate:
-					'Core Poro: %{customdata[0]:.3f} v/v (%{customdata[1]})<extra></extra>'
-			});
-		}
-
-		// Track 5 (xaxis5): Permeability (Log 0.01 - 10000 mD) + PERM_TRANS + PERM_BLK + CPERM points
+		// Track 6 (xaxis6): Permeability (Log 0.01 - 10000 mD) + PERM_TRANS + PERM_BLK + CPERM points
 		const perm = pick('PERM');
 		if (perm.some((v) => v !== null && v > 0)) {
 			const permDec = decimateSvg(perm);
@@ -2298,7 +2397,7 @@
 				name: 'PERM',
 				x: permDec.map((v) => (v !== null && v > 0 ? v : null)),
 				y: svgDepth,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.perm, width: 1.5 },
 				hovertemplate: 'PERM: %{x:.2f} mD<extra></extra>'
@@ -2336,7 +2435,7 @@
 				name: 'PERM_TRANS',
 				x: permTransDec.map((v) => (v !== null && v > 0 ? v : null)),
 				y: svgDepth,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				line: { color: '#7C3AED', width: 1.6, dash: '4px,2px' },
 				hovertemplate: 'PERM_TRANS: %{x:.2f} mD<extra></extra>'
@@ -2353,7 +2452,7 @@
 				name: 'PERM_P10',
 				x: permP10Dec.map((v) => (v !== null && v > 0 ? v : null)),
 				y: svgDepth,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				line: { color: '#D97706', width: 1.0, dash: 'dot' },
 				hovertemplate: 'PERM P10: %{x:.2f} mD<extra></extra>'
@@ -2364,7 +2463,7 @@
 				name: 'PERM_P90',
 				x: permP90Dec.map((v) => (v !== null && v > 0 ? v : null)),
 				y: svgDepth,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				line: { color: '#D97706', width: 1.0, dash: 'dot' },
 				hovertemplate: 'PERM P90: %{x:.2f} mD<extra></extra>'
@@ -2379,7 +2478,7 @@
 				name: 'PERM_BLK',
 				x: permBlkDec.map((v) => (v !== null && v > 0 ? v : null)),
 				y: svgDepth,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
 				hovertemplate: 'PERM_BLK: %{x:.2f} mD<extra></extra>'
@@ -2394,7 +2493,7 @@
 				x: cpermX,
 				customdata: cpermCustom,
 				y: cpermY,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				marker: {
 					color: PETRO_COLORS.core,
@@ -2415,7 +2514,7 @@
 			);
 		}
 
-		// Track 6 (xaxis6): Discrete Rock Type (ROCK_FLAG) small track between PERM and SW
+		// Track 7 (xaxis7): Discrete Rock Type (ROCK_FLAG) small track between PERM and SW
 		// Emulates ROCK_FLAG from well_log_config.py (one-hot color-filled bands + ROCK_FLAG_0 warm background)
 		// and improves it with zero-bleed stepped ('hv') rectangular blocks, unified ROCK_TYPE_PALETTE colors,
 		// a stepped reservoir-quality staircase curve, and rich DRT + indicator (FZI / R35 / RFN) hover tooltips.
@@ -2486,7 +2585,7 @@
 					name: 'ROCK_FLAG_0',
 					x: rfFillFlags.map((f) => (f === 0 ? 1 : 0)),
 					y: rfFillDepth,
-					xaxis: 'x6',
+					xaxis: 'x7',
 					yaxis: 'y',
 					fill: 'tozerox',
 					fillcolor: ROCK_FLAG_0_COLOR,
@@ -2504,7 +2603,7 @@
 					name: `ROCK_FLAG_${flagVal}`,
 					x: rfFillFlags.map((f) => (f === flagVal ? 1 : 0)),
 					y: rfFillDepth,
-					xaxis: 'x6',
+					xaxis: 'x7',
 					yaxis: 'y',
 					fill: 'tozerox',
 					fillcolor: getRockTypeFillRgba(flagVal, 0.82),
@@ -2544,14 +2643,14 @@
 				x: stepX,
 				text: hoverText,
 				y: svgDepth,
-				xaxis: 'x6',
+				xaxis: 'x7',
 				yaxis: 'y',
 				line: { color: 'rgba(15, 23, 42, 0.78)', width: 1.15, shape: 'hv' },
 				hovertemplate: '<b>Rock Type:</b> %{text}<extra></extra>'
 			});
 		}
 
-		// Track 7 (xaxis7): Fluid Saturation (SWT/SWE 1.0 -> 0.0), SWT_BLK, SW_P10/P90 & Pay Flag
+		// Track 8 (xaxis8): Fluid Saturation (SWT/SWE 1.0 -> 0.0), SWT_BLK, SW_P10/P90 & Pay Flag
 		const swt = pick('SWT').length ? pick('SWT') : pick('SWE');
 		if (swt.some((v) => v !== null)) {
 			const swtDec = decimateSvg(swt);
@@ -2589,7 +2688,7 @@
 					name: 'GAS_BASE',
 					x: gasPinched.baseX,
 					y: gasPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					line: { width: 0, color: 'rgba(0,0,0,0)' },
 					hoverinfo: 'skip',
@@ -2601,7 +2700,7 @@
 					name: 'GAS_PAY_SHADE',
 					x: gasPinched.topX,
 					y: gasPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					fill: 'tonextx',
 					fillcolor: 'rgba(239, 68, 68, 0.65)',
@@ -2623,7 +2722,7 @@
 					name: 'OIL_BASE',
 					x: oilPinched.baseX,
 					y: oilPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					line: { width: 0, color: 'rgba(0,0,0,0)' },
 					hoverinfo: 'skip',
@@ -2635,7 +2734,7 @@
 					name: 'OIL_PAY_SHADE',
 					x: oilPinched.topX,
 					y: oilPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					fill: 'tonextx',
 					fillcolor: 'rgba(34, 197, 94, 0.65)',
@@ -2657,7 +2756,7 @@
 					name: 'UNC_BASE',
 					x: uncPinched.baseX,
 					y: uncPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					line: { width: 0, color: 'rgba(0,0,0,0)' },
 					hoverinfo: 'skip',
@@ -2669,7 +2768,7 @@
 					name: 'UNC_PAY_SHADE',
 					x: uncPinched.topX,
 					y: uncPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					fill: 'tonextx',
 					fillcolor: 'rgba(245, 158, 11, 0.55)',
@@ -2686,7 +2785,7 @@
 				name: 'SWT_FILL',
 				x: swtPinched.x,
 				y: swtPinched.y,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				fill: 'tozerox',
 				fillcolor: PETRO_COLORS.waterFill,
@@ -2700,7 +2799,7 @@
 				name: 'SWT',
 				x: swtDec,
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.water, width: 1.5 },
 				hovertemplate: 'Sw: %{x:.3f} v/v<extra></extra>'
@@ -2714,7 +2813,7 @@
 				name: 'SWT_BLK',
 				x: decimateSvg(swtBlk),
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
 				hovertemplate: 'SWT_BLK: %{x:.3f} v/v<extra></extra>'
@@ -2729,7 +2828,7 @@
 				name: 'SW_P10',
 				x: decimateSvg(swP10),
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
 				hovertemplate: 'Sw P10: %{x:.3f}<extra></extra>'
@@ -2740,7 +2839,7 @@
 				name: 'SW_P90',
 				x: decimateSvg(swP90),
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
 				hovertemplate: 'Sw P90: %{x:.3f}<extra></extra>'
@@ -2755,7 +2854,7 @@
 				name: shfMnem,
 				x: decimateSvg(shf),
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#DC2626', width: 1.35, dash: '4px,2px' },
 				hovertemplate: `${shfMnem}: %{x:.3f} v/v<extra></extra>`
@@ -2769,7 +2868,7 @@
 				name: 'SWIRR',
 				x: decimateSvg(swirr),
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#D97706', width: 1.35, dash: '2px,2px' },
 				hovertemplate: 'SWIRR: %{x:.3f} v/v<extra></extra>'
@@ -2785,7 +2884,7 @@
 				name: 'PAY_FILL',
 				x: payPinched.x,
 				y: payPinched.y,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				fill: 'tozerox',
 				fillcolor: 'rgba(22, 163, 74, 0.65)',
@@ -2799,7 +2898,7 @@
 				name: 'PAY',
 				x: payDec,
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#15803D', width: 0.5 },
 				hovertemplate: 'Pay Flag: %{x}<extra></extra>'
@@ -2820,7 +2919,7 @@
 				mode: 'lines',
 				name: `OVERRIDE_${ov.id}`,
 				showlegend: false,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				x: [0.03, 0.03],
 				y: [t, b],
@@ -2977,7 +3076,7 @@
 			annotations.push({
 				xref: 'paper',
 				yref: 'y',
-				x: 0.144,
+				x: TRACK_LAYOUT.gr.domain[1] - 0.002,
 				y: (pTop + pBot) / 2,
 				xanchor: 'right',
 				yanchor: 'middle',
@@ -3027,13 +3126,13 @@
 			},
 			xaxis: {
 				...axisCommon,
-				domain: [0.0, 0.146],
+				domain: TRACK_LAYOUT.gr.domain,
 				range: [0, 200],
 				dtick: 50
 			},
 			xaxis2: {
 				...axisCommon,
-				domain: [0.156, 0.302],
+				domain: TRACK_LAYOUT.res.domain,
 				type: 'log',
 				range: [Math.log10(0.2), Math.log10(2000)],
 				dtick: 1,
@@ -3048,19 +3147,27 @@
 			},
 			xaxis3: {
 				...axisCommon,
-				domain: [0.312, 0.458],
+				domain: TRACK_LAYOUT.porLogs.domain,
 				range: [0.45, -0.15],
 				dtick: 0.15
 			},
 			xaxis4: {
 				...axisCommon,
-				domain: [0.468, 0.614],
+				domain: TRACK_LAYOUT.litho.domain,
 				range: [0, 1],
 				dtick: 0.25
 			},
+			// Track 5: dedicated porosity axis in true v/v. The old combined lithology
+			// track stretched porosity x2 so it could share a single 0 -> 1 axis.
 			xaxis5: {
 				...axisCommon,
-				domain: [0.624, 0.77],
+				domain: TRACK_LAYOUT.porosity.domain,
+				range: [POROSITY_TRACK_RANGE[0], POROSITY_TRACK_RANGE[1]],
+				dtick: 0.1
+			},
+			xaxis6: {
+				...axisCommon,
+				domain: TRACK_LAYOUT.perm.domain,
 				type: 'log',
 				range: PERMEABILITY_TRACK_RANGE.map(Math.log10),
 				dtick: 1,
@@ -3073,16 +3180,16 @@
 					gridwidth: 1
 				}
 			},
-			xaxis6: {
+			xaxis7: {
 				...axisCommon,
-				domain: [0.78, 0.844],
+				domain: TRACK_LAYOUT.drt.domain,
 				range: [0, 1],
 				showgrid: false,
 				zeroline: false
 			},
-			xaxis7: {
+			xaxis8: {
 				...axisCommon,
-				domain: [0.854, 1.0],
+				domain: TRACK_LAYOUT.sat.domain,
 				range: [1, 0],
 				dtick: 0.25
 			}
@@ -3195,6 +3302,9 @@
 		'SW_SHF',
 		'SWIRR',
 		'PAY_FLAGS',
+		'VOIL',
+		'VGAS',
+		'VWATER',
 		// Resolution-enhanced overlays: track their data so re-running the
 		// enhancement (e.g. on a new selection) forces a Plotly re-render.
 		'GR_ENH',
@@ -3228,6 +3338,7 @@
 			showDtc,
 			showSpectralGr,
 			showToc,
+			showFluidInPore,
 			showEnvCorrections,
 			showMobility,
 			mobilityData,
@@ -3888,7 +3999,7 @@
 			{#if mobilityData.points.length > 0 || mobilityData.outsideRange > 0}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide formation pressure test mobility on Track 5"
+					title="Show or hide formation pressure test mobility on Track 6"
 				>
 					<input
 						type="checkbox"
@@ -3971,7 +4082,7 @@
 			{#if hasTocCurves}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Toggle Total Organic Carbon (TOC) and Passey R_poro overlays on Track 4 and Track 2"
+					title="Toggle Total Organic Carbon (TOC) and Passey R_poro overlays on Track 4 (kerogen) and Track 2"
 				>
 					<input
 						type="checkbox"
@@ -3979,6 +4090,19 @@
 						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-emerald-600 focus:ring-0"
 					/>
 					<span class="font-medium text-emerald-700 dark:text-emerald-400">TOC</span>
+				</label>
+			{/if}
+			{#if hasFluidCurves}
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
+					title="Fill the lithology track pore space with VOIL / VGAS / VWATER fluid volumes"
+				>
+					<input
+						type="checkbox"
+						bind:checked={showFluidInPore}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-sky-600 focus:ring-0"
+					/>
+					<span class="font-medium text-sky-700 dark:text-sky-400">FLUID</span>
 				</label>
 			{/if}
 			{#if wellData.tops.length > 0}
@@ -4110,7 +4234,7 @@
 		<div class="relative flex h-[62px] w-full">
 			<!-- Track 1: GR (0 - 200 gAPI) & CALI / BS (6 - 16 in) -->
 			<div
-				style="left: 0%; width: 14.6%;"
+				style="left: {TRACK_LAYOUT.gr.left}%; width: {TRACK_LAYOUT.gr.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				<div
@@ -4169,7 +4293,7 @@
 
 			<!-- Track 2: RT, RM, RS (0.2 - 2000 ohm.m, 4-decade log scale) -->
 			<div
-				style="left: 15.6%; width: 14.6%;"
+				style="left: {TRACK_LAYOUT.res.left}%; width: {TRACK_LAYOUT.res.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				<!-- Deep Resistivity: RT (solid red) -->
@@ -4302,7 +4426,7 @@
 
 			<!-- Track 3: Vertically Stacked RHOB (1.95 -> 2.95), NPHI (0.45 -> -0.15), PEF (0 -> 10), DRHO (-0.25 -> 0.25) -->
 			<div
-				style="left: 31.2%; width: 14.6%;"
+				style="left: {TRACK_LAYOUT.porLogs.left}%; width: {TRACK_LAYOUT.porLogs.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				<!-- Row 1: RHOB (1.95 -> 2.95 g/cc, increases left to right, solid red) -->
@@ -4388,9 +4512,9 @@
 				</div>
 			</div>
 
-			<!-- Track 4: LITH (0 -> 1 v/v) & PHIT / CPORE (0 -> 0.5 v/v) -->
+			<!-- Track 4: LITH (0 -> 1 v/v matrix) + kerogen TOC overlay -->
 			<div
-				style="left: 46.8%; width: 14.6%;"
+				style="left: {TRACK_LAYOUT.litho.left}%; width: {TRACK_LAYOUT.litho.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				{#if tsOverlayActive}
@@ -4474,20 +4598,6 @@
 							<div class="mt-0.5 h-[1.5px] w-full bg-slate-400"></div>
 						{/if}
 					</div>
-					<div class="flex flex-col">
-						<div
-							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-							style="color: {PETRO_COLORS.phie}"
-						>
-							<span>0</span>
-							<span class="font-sans text-[8px] font-bold">PHIT / CORE ►</span>
-							<span>0.5</span>
-						</div>
-						<div
-							class="mt-0.5 h-[1.5px] w-full"
-							style="background: {PETRO_COLORS.phit}"
-						></div>
-					</div>
 					{#if showToc && wellData.curves['TOC']?.some((v) => v !== null)}
 						<div class="flex flex-col">
 							<div
@@ -4501,11 +4611,51 @@
 						</div>
 					{/if}
 				{/if}
+				{#if showFluidInPore && hasFluidCurves}
+					<div
+						class="mt-0.5 flex flex-wrap items-center justify-center gap-1"
+						title="Pore fluids stacked in the pore space (matrix + fluids = 1 v/v)"
+					>
+						{#each [{ key: 'VOIL', label: 'OIL', color: PETRO_COLORS.oil }, { key: 'VGAS', label: 'GAS', color: PETRO_COLORS.gas }, { key: 'VWATER', label: 'WATER', color: PETRO_COLORS.water }] as fluid (fluid.key)}
+							{#if wellData.curves[fluid.key]?.some((v) => v !== null)}
+								<span
+									class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[7px] leading-tight font-semibold text-slate-700 shadow-2xs"
+								>
+									<span
+										class="rounded-2xs inline-block h-1.5 w-1.5 border border-slate-300"
+										style="background-color: {fluid.color};"
+									></span>
+									<span>{fluid.label}</span>
+								</span>
+							{/if}
+						{/each}
+					</div>
+				{/if}
+			</div>
+			<!-- Track 5: PHIT / PHIE / CORE (0 -> 0.5 v/v true scale, PS overlay aware) -->
+			<div
+				style="left: {TRACK_LAYOUT.porosity.left}%; width: {TRACK_LAYOUT.porosity.width}%;"
+				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
+			>
+				<div class="flex flex-col">
+					<div
+						class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+						style="color: {PETRO_COLORS.phie}"
+					>
+						<span>0</span>
+						<span class="font-sans text-[8px] font-bold">PHIT / PHIE / CORE ►</span>
+						<span>0.5</span>
+					</div>
+					<div
+						class="mt-0.5 h-[1.5px] w-full"
+						style="background: {PETRO_COLORS.phit}"
+					></div>
+				</div>
 			</div>
 
-			<!-- Track 5: PERM & PERM_TRANS (0.01 - 10000 mD, 6-decade log scale) -->
+			<!-- Track 6: PERM & PERM_TRANS (0.01 - 10000 mD, 6-decade log scale) -->
 			<div
-				style="left: 62.4%; width: 14.6%;"
+				style="left: {TRACK_LAYOUT.perm.left}%; width: {TRACK_LAYOUT.perm.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				<div
@@ -4562,9 +4712,9 @@
 				</div>
 			</div>
 
-			<!-- Track 6: ROCK_FLAG / DRT (Compact Rock Type Track between PERM and SW) -->
+			<!-- Track 7: ROCK_FLAG / DRT (Compact Rock Type Track between PERM and SW) -->
 			<div
-				style="left: 78.0%; width: 6.4%;"
+				style="left: {TRACK_LAYOUT.drt.left}%; width: {TRACK_LAYOUT.drt.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 bg-slate-50/40 px-0.5 py-0.5"
 				title="Discrete Rock Type (ROCK_FLAG) — {activeRockTypeInfo.indicatorLabel} ({activeRockTypeInfo.isPreview
 					? 'Live Preview from PHIT & PERM'
@@ -4608,9 +4758,9 @@
 				{/if}
 			</div>
 
-			<!-- Track 7: SW (1.0 <- 0.0 v/v), Fluid Types & Pay / Override Flags -->
+			<!-- Track 8: SW (1.0 <- 0.0 v/v), Fluid Types & Pay / Override Flags -->
 			<div
-				style="left: 85.4%; width: 14.6%;"
+				style="left: {TRACK_LAYOUT.sat.left}%; width: {TRACK_LAYOUT.sat.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				<!-- Top row: Saturation Scale & Curves (SW, SWIRR, SHF) -->
@@ -4928,7 +5078,7 @@
 				>
 					<!-- Track 1: Lithology / GR / CALI -->
 					<div
-						style="left: 0.0%; width: 14.6%;"
+						style="left: {TRACK_LAYOUT.gr.left}%; width: {TRACK_LAYOUT.gr.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5016,7 +5166,7 @@
 
 					<!-- Track 2: Resistivity -->
 					<div
-						style="left: 15.6%; width: 14.6%;"
+						style="left: {TRACK_LAYOUT.res.left}%; width: {TRACK_LAYOUT.res.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5063,7 +5213,7 @@
 
 					<!-- Track 3: Density / Neutron / Sonic -->
 					<div
-						style="left: 31.2%; width: 14.6%;"
+						style="left: {TRACK_LAYOUT.porLogs.left}%; width: {TRACK_LAYOUT.porLogs.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5138,9 +5288,9 @@
 						{/if}
 					</div>
 
-					<!-- Track 4: Lithology & Porosity -->
+					<!-- Track 4: Lithology (mineral volumes + kerogen TOC overlay) -->
 					<div
-						style="left: 46.8%; width: 14.6%;"
+						style="left: {TRACK_LAYOUT.litho.left}%; width: {TRACK_LAYOUT.litho.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5148,7 +5298,7 @@
 						<div
 							class="flex items-center justify-between border-b border-slate-300 pb-0.5 font-bold text-slate-700"
 						>
-							<span>T4 · LITH & PORO</span>
+							<span>T4 · LITH</span>
 							<span class="text-[7.5px] text-slate-600">v/v</span>
 						</div>
 						{#if tsOverlayActive && readout.VSH_LAM !== null && readout.VSH_LAM !== undefined}
@@ -5271,6 +5421,40 @@
 								{/if}
 							</div>
 						{/if}
+						{#if readout.TOC !== null && readout.TOC !== undefined}
+							<div
+								class="flex items-center justify-between border-t border-slate-200 pt-0.5 text-emerald-800"
+							>
+								<span class="font-bold">TOC</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.TOC, 2)}
+									<span class="text-[7px]">wt%</span></span
+								>
+							</div>
+						{/if}
+						{#if readout.DELTA_LOG_R !== null && readout.DELTA_LOG_R !== undefined}
+							<div class="flex items-center justify-between text-slate-700">
+								<span class="font-bold">ΔlogR</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.DELTA_LOG_R, 3)}</span
+								>
+							</div>
+						{/if}
+					</div>
+
+					<!-- Track 5: Porosity (true v/v on a 0 -> 0.5 scale) -->
+					<div
+						style="left: {TRACK_LAYOUT.porosity.left}%; width: {TRACK_LAYOUT.porosity.width}%;"
+						class="absolute {isAbove
+							? 'bottom-0'
+							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
+					>
+						<div
+							class="flex items-center justify-between border-b border-slate-300 pb-0.5 font-bold text-slate-700"
+						>
+							<span>T5 · PORO</span>
+							<span class="text-[7.5px] text-slate-600">v/v</span>
+						</div>
 						<div
 							class="mt-0.5 flex items-center justify-between border-t border-slate-300 pt-0.5"
 						>
@@ -5309,30 +5493,11 @@
 								>
 							</div>
 						{/if}
-						{#if readout.TOC !== null && readout.TOC !== undefined}
-							<div
-								class="flex items-center justify-between border-t border-slate-200 pt-0.5 text-emerald-800"
-							>
-								<span class="font-bold">TOC</span>
-								<span class="mono-num font-semibold"
-									>{fmtNum(readout.TOC, 2)}
-									<span class="text-[7px]">wt%</span></span
-								>
-							</div>
-						{/if}
-						{#if readout.DELTA_LOG_R !== null && readout.DELTA_LOG_R !== undefined}
-							<div class="flex items-center justify-between text-slate-700">
-								<span class="font-bold">ΔlogR</span>
-								<span class="mono-num font-semibold"
-									>{fmtNum(readout.DELTA_LOG_R, 3)}</span
-								>
-							</div>
-						{/if}
 					</div>
 
-					<!-- Track 5: Permeability -->
+					<!-- Track 6: Permeability -->
 					<div
-						style="left: 62.4%; width: 14.6%;"
+						style="left: {TRACK_LAYOUT.perm.left}%; width: {TRACK_LAYOUT.perm.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5340,7 +5505,7 @@
 						<div
 							class="flex items-center justify-between border-b border-slate-300 pb-0.5 font-bold text-slate-700"
 						>
-							<span>T5 · PERM</span>
+							<span>T6 · PERM</span>
 							<span class="text-[7.5px] text-slate-600">mD</span>
 						</div>
 						<div class="flex items-center justify-between">
@@ -5373,9 +5538,9 @@
 						{/if}
 					</div>
 
-					<!-- Track 6: Discrete Rock Type (DRT / ROCK_FLAG) -->
+					<!-- Track 7: Discrete Rock Type (DRT / ROCK_FLAG) -->
 					<div
-						style="left: 78.0%; width: 6.4%;"
+						style="left: {TRACK_LAYOUT.drt.left}%; width: {TRACK_LAYOUT.drt.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col items-center gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-0.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5399,9 +5564,9 @@
 						{/if}
 					</div>
 
-					<!-- Track 7: Water Saturation & Pay -->
+					<!-- Track 8: Water Saturation & Pay -->
 					<div
-						style="left: 85.4%; width: 14.6%;"
+						style="left: {TRACK_LAYOUT.sat.left}%; width: {TRACK_LAYOUT.sat.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5409,7 +5574,7 @@
 						<div
 							class="flex items-center justify-between border-b border-slate-300 pb-0.5 font-bold text-slate-700"
 						>
-							<span>T7 · SAT</span>
+							<span>T8 · SAT</span>
 							{#if readout.GAS_FLAG !== null && readout.GAS_FLAG !== undefined && readout.GAS_FLAG > 0}
 								<span
 									class="rounded-2xs border border-red-300 bg-red-100 px-1 py-0 text-[7px] font-bold text-red-700"

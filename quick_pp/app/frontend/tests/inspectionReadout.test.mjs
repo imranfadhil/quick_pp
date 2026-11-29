@@ -43,12 +43,21 @@ test('inspection boxes show available HC-corrected values only when the overlay 
 		const html = render(LogTrackCanvas).body;
 		const track = html.slice(
 			html.indexOf('T3 · POR LOGS'),
-			html.indexOf('T4 · LITH &amp; PORO')
+			html.indexOf('T4 · LITH')
 		);
 		assert.match(track, /RHOB_HC[\s\S]*?2\.450[\s\S]*?g\/cc/);
 		assert.match(track, /NPHI_HC[\s\S]*?0\.000[\s\S]*?v\/v/);
-		assert.equal((html.match(/inspection-box/g) ?? []).length, 7);
-		assert.equal((html.match(/bg-white\/95/g) ?? []).length >= 7, true);
+		assert.equal((html.match(/inspection-box/g) ?? []).length, 8);
+		assert.equal((html.match(/bg-white\/95/g) ?? []).length >= 8, true);
+
+		// Porosity readouts moved from the lithology box into their own track 5 box,
+		// while the lithology box keeps the matrix/kerogen values.
+		const lithoBox = html.slice(html.indexOf('T4 · LITH'), html.indexOf('T5 · PORO'));
+		assert.match(lithoBox, /VCLAY/);
+		assert.doesNotMatch(lithoBox, />PHIT<\/span>|>CPORE<\/span>/);
+		const poroBox = html.slice(html.indexOf('T5 · PORO'), html.indexOf('T6 · PERM'));
+		assert.match(poroBox, />PHIT<\/span>/);
+		assert.equal((html.match(/T4 · LITH &amp; PORO/g) ?? []).length, 0);
 
 		workbench.cursorDepth = 1100;
 		const missingTrack = render(LogTrackCanvas).body;
