@@ -196,11 +196,17 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "depth",
             "md",
             "depth_md",
-            "tvd",
-            "tvdss",
             "contact_depth",
             "depth_m",
             "depth_ft",
+        ],
+        "TVDSS": [
+            "tvdss",
+            "depth_tvdss",
+            "tvdss_m",
+            "tvd_ss",
+            "tvd",
+            "depth_tvd",
         ],
         "ZONE": ["zone", "formation", "reservoir", "unit", "compartment"],
         "FAULT_BLOCK": ["fault_block", "faultblock", "block", "compartment_block"],
@@ -3015,6 +3021,7 @@ def commit_ancillary_data(
                 elif dtype == "contacts":
                     c_col, _ = col_map.get("CONTACT_TYPE", ("contact_type", None))
                     d_col, d_unit = col_map.get("DEPTH", ("depth", None))
+                    tvdss_col, tvdss_unit = col_map.get("TVDSS", (None, None))
                     z_col, _ = col_map.get("ZONE", ("zone", None))
                     fb_col, _ = col_map.get("FAULT_BLOCK", ("fault_block", None))
                     src_col, _ = col_map.get("SOURCE", ("source", None))
@@ -3023,12 +3030,21 @@ def commit_ancillary_data(
                     for r in w_rows:
                         c_type = str(r.get(c_col, "")).strip().upper()
                         d_v = _convert_ancillary_numeric(r.get(d_col), d_unit, "DEPTH")
+                        # Resolve TVDSS: prefer the dedicated TVDSS column; fall back to None.
+                        tvdss_v: Optional[float] = None
+                        if tvdss_col and tvdss_col in r:
+                            tvdss_v = _convert_ancillary_numeric(
+                                r.get(tvdss_col), tvdss_unit, "TVD"
+                            )
+                            if tvdss_v is not None:
+                                tvdss_v = abs(tvdss_v)
                         if c_type and d_v is not None:
                             contacts_payload.append(
                                 {
                                     "name": str(r.get("name") or c_type).strip(),
                                     "contact_type": c_type,
                                     "depth": d_v,
+                                    "tvdss": tvdss_v,
                                     "zone": str(r.get(z_col, "")).strip() or None
                                     if z_col in r
                                     else None,

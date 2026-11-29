@@ -805,6 +805,7 @@ def fpt_apply_contacts(project_id: int, req: FPTApplyContactsRequest) -> Dict[st
                 )
                 md_ok, tvd_ok = md_ok[mono], tvd_ok[mono]
                 written: Dict[str, float] = {}
+                written_tvdss: Dict[str, float] = {}
                 outside: List[str] = []
                 payload = []
                 for name, z in contacts.items():
@@ -813,13 +814,15 @@ def fpt_apply_contacts(project_id: int, req: FPTApplyContactsRequest) -> Dict[st
                         payload.append(
                             {
                                 "name": name,
-                                "depth": round(md_c, 3),
+                                "depth": round(md_c, 3),   # MDDF – stored for well-log depth reference
+                                "tvdss": round(z, 3),      # TVDss – the authoritative contact depth
                                 "contact_type": name,
                                 "source": "FPT Analysis",
                                 "remarks": "Formation Pressure Test gradient intersection",
                             }
                         )
                         written[name] = round(md_c, 3)
+                        written_tvdss[name] = round(z, 3)
                     else:
                         outside.append(name)
                 if payload:
@@ -827,7 +830,9 @@ def fpt_apply_contacts(project_id: int, req: FPTApplyContactsRequest) -> Dict[st
                 results.append(
                     {
                         "well_name": wn,
-                        "written": written,
+                        "written_md_m": written,
+                        "written_tvdss_m": written_tvdss,
+                        "written": written,  # kept for backward-compat
                         "outside_range": outside,
                         "tvdss_range": [float(tvd_ok[0]), float(tvd_ok[-1])],
                     }

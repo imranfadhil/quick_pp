@@ -3585,6 +3585,7 @@ def build_report_context(
                 db_objects.ORMFluidContact.well_id,
                 db_objects.ORMFluidContact.name,
                 db_objects.ORMFluidContact.depth,
+                db_objects.ORMFluidContact.tvdss,
                 db_objects.ORMFluidContact.zone,
                 db_objects.ORMFluidContact.contact_type,
                 db_objects.ORMFluidContact.fault_block,
@@ -3599,8 +3600,14 @@ def build_report_context(
             if c_type == "WDT":  # Excluded per user instruction
                 continue
             wn = well_name_by_id.get(r.well_id, f"Well-{r.well_id}")
-            cdepth = round(float(r.depth), 1) if r.depth is not None else None
-            mapped_z, was_mapped = _map_spatial_zone(wn, cdepth, r.zone)
+            # Use TVDSS when stored (FPT-committed contacts); fall back to depth for legacy records.
+            tvdss_val = getattr(r, "tvdss", None)
+            cdepth_tvdss = (
+                round(float(tvdss_val), 1) if tvdss_val is not None else
+                (round(float(r.depth), 1) if r.depth is not None else None)
+            )
+            cdepth_md = round(float(r.depth), 1) if r.depth is not None else None
+            mapped_z, was_mapped = _map_spatial_zone(wn, cdepth_tvdss, r.zone)
             remarks = str(r.remarks) if r.remarks else ""
             if was_mapped:
                 remarks = (
@@ -3610,7 +3617,8 @@ def build_report_context(
                 {
                     "well_name": wn,
                     "name": str(r.name),
-                    "depth": cdepth,
+                    "depth": cdepth_tvdss,   # TVDss – used by all report comparisons
+                    "depth_md": cdepth_md,   # MDDF – preserved for display / log-track reference
                     "zone": mapped_z,
                     "contact_type": c_type,
                     "fault_block": str(r.fault_block) if r.fault_block else None,
@@ -4213,9 +4221,21 @@ def build_report_context(
     saved_fits_blob = saved_shf_params.get("fits")
     saved_fits: Dict[str, Dict[str, Any]] = {}
     saved_fit_model = "leverett_j"
+    # j_sat_mode drives which set of fits was saved: "swn" (default) or "sw".
+    # The report always evaluates SHF via sw_shf_leverett_j which uses the Swn-domain
+    # J = a·Swn^(-b) formula, so we must use the Swn fits.  When the workbench was
+    # showing the J vs Sw tab at save-time the blob may still carry both fit sets; we
+    # prefer fits_swn explicitly when available (Gap-1 fix).
+    saved_j_sat_mode = "swn"
     if isinstance(saved_fits_blob, dict):
         saved_fit_model = str(saved_fits_blob.get("model") or "leverett_j")
-        inner = saved_fits_blob.get("fits")
+        saved_j_sat_mode = (
+            str(saved_fits_blob.get("j_sat_mode") or "swn").strip().lower()
+        )
+        # Prefer the Swn-normalised fits regardless of j_sat_mode (the SHF equation
+        # always un-normalises Swn → Sw via the swirr shift, so Sw-domain a/b would
+        # give a systematically wrong result).
+        inner = saved_fits_blob.get("fits_swn") or saved_fits_blob.get("fits")
         if isinstance(inner, dict):
             for k, v in inner.items():
                 if (
@@ -4229,6 +4249,8 @@ def build_report_context(
         shf_fit_source = (
             f"saved workbench SHF fit ({saved_shf_entry.get('label', 'project')})"
         )
+        if saved_j_sat_mode == "sw":
+            shf_fit_source += " [Swn-normalised fits used for Sw evaluation]"
     elif saved_fits:
         shf_fit_source = (
             f"generic fallback J-function (saved fit uses '{saved_fit_model}', "
@@ -4236,12 +4258,19 @@ def build_report_context(
         )
     else:
         shf_fit_source = "generic fallback J-function (no saved SHF fit found)"
+    d_col = "TVDSS"  # default depth column name for shf_params; updated below if full_df is non-empty
     if not full_df.empty:
-        d_col = (
-            "TVDSS"
-            if "TVDSS" in full_df.columns
-            else ("TVD" if "TVD" in full_df.columns else "DEPTH")
-        )
+        # Gap-2 fix: only use DEPTH (MD) as a last resort AND flag it as an approximation.
+        # TVDSS or TVD are always required for a physically correct height-above-FWL
+        # calculation. Using MD in deviated wells silently corrupts h = FWL - depth.
+        depth_is_md_fallback = False
+        if "TVDSS" in full_df.columns:
+            d_col = "TVDSS"
+        elif "TVD" in full_df.columns:
+            d_col = "TVD"
+        else:
+            d_col = "DEPTH"
+            depth_is_md_fallback = True
         phi_col = (
             "PHIE"
             if "PHIE" in full_df.columns
@@ -4250,7 +4279,11 @@ def build_report_context(
         k_col = (
             "CPERM"
             if "CPERM" in full_df.columns
-            else ("PERM" if "PERM" in full_df.columns else None)
+            else (
+                "PERM_TRANS"
+                if "PERM_TRANS" in full_df.columns
+                else ("PERM" if "PERM" in full_df.columns else None)
+            )
         )
         if phi_col and k_col and d_col in full_df.columns:
             try:
@@ -4272,9 +4305,12 @@ def build_report_context(
                 theta_val = _safe_float(
                     merged_configs.get("theta_res", shf_cfg.get("theta", 30.0)), 30.0
                 )
-                # Per-row a/b: saved fit for the row's ROCK_FLAG, else the generic fallback pair.
+                # Per-row a/b and swirr: use saved fit for the row's ROCK_FLAG; else fallback.
+                # Gap-3 fix: also carry swirr per rock type so the Sw un-normalisation
+                # (Sw = Swirr + (1 - Swirr)·Swn) matches what the workbench computed.
                 a_arr = np.full(len(full_df), 0.22, dtype=float)
                 b_arr = np.full(len(full_df), -0.50, dtype=float)
+                swirr_arr = np.zeros(len(full_df), dtype=float)
                 if use_saved_fits and "ROCK_FLAG" in full_df.columns:
                     rf_arr = pd.to_numeric(
                         full_df["ROCK_FLAG"], errors="coerce"
@@ -4283,18 +4319,31 @@ def build_report_context(
                         try:
                             rf_int = int(rf_key)
                             a_fit, b_fit = float(fit["a"]), float(fit["b"])
+                            swirr_fit = float(
+                                fit.get("swirr") or fit.get("swirr_calc") or 0.0
+                            )
                         except (TypeError, ValueError, KeyError):
                             continue
                         m_rf = np.isfinite(rf_arr) & (rf_arr == rf_int)
                         a_arr[m_rf] = a_fit
                         b_arr[m_rf] = b_fit
+                        swirr_arr[m_rf] = swirr_fit
                 elif use_saved_fits:
                     # No ROCK_FLAG on the data: use the first saved fit as a single global pair.
                     first_fit = next(iter(saved_fits.values()))
                     a_arr[:] = float(first_fit["a"])
                     b_arr[:] = float(first_fit["b"])
+                    swirr_arr[:] = float(
+                        first_fit.get("swirr") or first_fit.get("swirr_calc") or 0.0
+                    )
                     shf_fit_source += (
                         " (single global pair; no ROCK_FLAG curve on data)"
+                    )
+
+                if depth_is_md_fallback:
+                    shf_fit_source += " [WARNING: TVD/TVDSS absent — DEPTH (MD) used as height reference; SHF may be inaccurate in deviated wells]"
+                    logger.warning(
+                        "SHF recomputation: TVDSS/TVD not found in full_df; falling back to DEPTH (MD). SHF height-above-FWL will be wrong in deviated wells."
                     )
 
                 shf_calc = sw_shf_leverett_j(
@@ -4308,7 +4357,8 @@ def build_report_context(
                     ghc=ghc_val,
                     a=a_arr,
                     b=b_arr,
-                    unit="metric" if d_col in ("TVDSS", "TVD", "DEPTH") else "imperial",
+                    swirr=swirr_arr,
+                    unit="metric",  # d_col is always TVDSS, TVD, or DEPTH (all in metres)
                     clip=True,
                 )
                 full_df["SHF"] = shf_calc
@@ -5287,6 +5337,8 @@ def build_report_context(
         "reconciliation_n": shf_n_compared,
         "fit_source": shf_fit_source,
         "uses_saved_fit": use_saved_fits,
+        "j_sat_mode": saved_j_sat_mode,
+        "depth_ref": d_col if not full_df.empty else "TVDSS",
         "fit_rows": shf_fit_rows,
     }
     scal_model_key = (

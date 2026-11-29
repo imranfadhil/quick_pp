@@ -28,7 +28,9 @@ export interface FluidContact {
 	id: string;
 	type: 'GOC' | 'OWC' | 'FWL' | 'GWC' | string;
 	name?: string;
-	depth: number;
+	depth: number;      // TVDss (m) – used for all depth comparisons
+	depth_md?: number;  // MDDF (m) – for log-track display only
+	tvdss?: number | null;
 }
 
 export interface PerforationItem {
@@ -1757,7 +1759,9 @@ class WellDataState {
 				id: c.id,
 				type: c.type || c.name || 'OWC',
 				name: c.name || c.type || 'OWC',
-				depth: c.depth
+				depth: c.depth,
+				depth_md: c.depth_md ?? c.depth,
+				tvdss: c.tvdss ?? null
 			}));
 			this.perforations = (((data as any).perforations || []) as any[])
 				.map((p: any, i: number) => ({

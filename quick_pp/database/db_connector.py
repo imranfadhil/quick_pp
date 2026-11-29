@@ -275,6 +275,7 @@ class DBConnector:
                 ("fault_block", "VARCHAR(100)"),
                 ("source", "VARCHAR(100)"),
                 ("remarks", "TEXT"),
+                ("tvdss", "REAL"),  # True Vertical Depth Sub-Sea (m); NULL for legacy rows
             ]
             with DBConnector._engine.begin() as conn:
                 for col_name, col_def in migrations:

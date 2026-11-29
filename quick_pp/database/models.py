@@ -227,7 +227,8 @@ class FluidContact(Base):
         ForeignKey("wells.well_id", ondelete="CASCADE"), nullable=False
     )
     name: Mapped[str] = mapped_column(String(100), nullable=False)
-    depth: Mapped[float] = mapped_column(REAL, nullable=False)
+    depth: Mapped[float] = mapped_column(REAL, nullable=False)  # MDDF (measured depth from datum)
+    tvdss: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # True Vertical Depth Sub-Sea (m)
     zone: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     contact_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     fault_block: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)

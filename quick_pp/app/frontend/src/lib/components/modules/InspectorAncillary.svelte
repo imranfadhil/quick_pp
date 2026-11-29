@@ -255,7 +255,8 @@
 
 	const CONTACT_COLS: GridColumn[] = [
 		{ key: 'type', label: 'Contact Type', editable: true },
-		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 1, editable: true }
+		{ key: 'depth', label: 'Depth (TVDss)', unit: 'm', numeric: true, decimals: 1, editable: true },
+		{ key: 'depth_md', label: 'Depth (MDDF)', unit: 'm', numeric: true, decimals: 1, editable: false }
 	];
 
 	const PERF_COLS: GridColumn[] = [
@@ -954,7 +955,11 @@
 					'contacts',
 					wellData.contacts.map((c) => ({
 						name: c.type || c.name,
-						depth: Number(c.depth)
+						contact_type: c.type || c.name,
+						// depth from the UI is always TVDss; send as tvdss so the backend
+						// stores it correctly, and also as depth (required field, same value).
+						depth: Number(c.depth),
+						tvdss: Number(c.depth)
 					}))
 				);
 			} else if (activeTab === 'perfs') {

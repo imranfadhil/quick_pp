@@ -2341,8 +2341,10 @@ class Well(object):
         Args:
             contacts (List[Dict[str, Any]]): A list of dictionaries, where each
                                               dictionary represents a contact and contains
-                                              'name' or 'contact_type', and 'depth'.
-                                              Optional keys: 'zone', 'fault_block', 'source', 'remarks'.
+                                              'name' or 'contact_type', and 'depth' (MDDF).
+                                              Optional keys: 'tvdss', 'zone', 'fault_block', 'source', 'remarks'.
+                                              'tvdss' should be provided in metres (TVDss); when absent the column
+                                              is left NULL (legacy behaviour preserved).
             replace (bool): If True, deletes all existing fluid contacts for this well before inserting.
             clean_zones (Optional[List[str]]): Specific zones under purview to clear before inserting.
                                                If None and replace=False, defaults to cleaning all zones
@@ -2405,9 +2407,18 @@ class Well(object):
             except (TypeError, ValueError):
                 continue
 
+            tvdss_raw = contact_data.get("tvdss")
+            tvdss_val: Optional[float] = None
+            if tvdss_raw is not None:
+                try:
+                    tvdss_val = float(tvdss_raw)
+                except (TypeError, ValueError):
+                    pass
+
             parsed_contacts[(c_name, round(d_val, 4))] = {
                 "name": c_name,
                 "depth": d_val,
+                "tvdss": tvdss_val,
                 "zone": zone,
                 "contact_type": c_type or c_name,
                 "fault_block": fb,
@@ -2450,6 +2461,7 @@ class Well(object):
                 well_id=self.well_id,
                 name=item["name"],
                 depth=item["depth"],
+                tvdss=item.get("tvdss"),
                 zone=item["zone"],
                 contact_type=item["contact_type"],
                 fault_block=item["fault_block"],
@@ -2464,7 +2476,11 @@ class Well(object):
             pass
 
     def get_fluid_contacts(self) -> pd.DataFrame:
-        """Retrieves all fluid contacts for the well as a DataFrame."""
+        """Retrieves all fluid contacts for the well as a DataFrame.
+
+        Returns columns: contact_id, name, depth (MDDF), tvdss (TVDss, may be NaN),
+        zone, contact_type, fault_block, source, remarks.
+        """
         try:
             self.db_session.expire(self._orm_well, ["fluid_contacts"])
         except Exception:
@@ -2473,6 +2489,7 @@ class Well(object):
         cols = [
             "name",
             "depth",
+            "tvdss",
             "zone",
             "contact_type",
             "fault_block",
@@ -2487,6 +2504,7 @@ class Well(object):
                 "contact_id": c.contact_id,
                 "name": c.name,
                 "depth": c.depth,
+                "tvdss": getattr(c, "tvdss", None),
                 "zone": c.zone,
                 "contact_type": c.contact_type or c.name,
                 "fault_block": c.fault_block,

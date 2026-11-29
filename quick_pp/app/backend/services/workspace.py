@@ -700,11 +700,6 @@ def _resolve_fluid_zone_array(
             for c in ("TVDSS", "TVD_SS", "DEPT_TVDSS", "DEPTH_TVDSS")
             if c in df.columns
         ),
-        (
-            c
-            for c in ("TVDSS", "TVD_SS", "DEPT_TVDSS", "DEPTH_TVDSS")
-            if c in df.columns
-        ),
         None,
     )
     if tvdss_col is not None:
@@ -3282,9 +3277,12 @@ def workspace_well_bundle(
         contacts = [
             {
                 "id": f"contact-{i}-{c.get('name', i)}",
-                "type": str(c.get("name", "OWC")).upper(),
-                "name": str(c.get("name", "OWC")),
-                "depth": float(c.get("depth", 0.0)),
+                "type": str(c.get("contact_type") or c.get("name", "OWC")).upper(),
+                "name": str(c.get("contact_type") or c.get("name", "OWC")),
+                # Prefer stored TVDss; fall back to depth for legacy rows without tvdss.
+                "depth": float(c.get("tvdss") if c.get("tvdss") is not None else c.get("depth", 0.0)),
+                "depth_md": float(c.get("depth", 0.0)),
+                "tvdss": float(c["tvdss"]) if c.get("tvdss") is not None else None,
             }
             for i, c in enumerate(contacts_raw)
             if c.get("depth") is not None
