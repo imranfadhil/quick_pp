@@ -392,9 +392,13 @@
 	});
 	let hasFluidCurves = $derived.by(() => {
 		void wellData.curves;
-		return ['VOIL', 'VGAS', 'VWATER'].some((m) =>
+		const hasHc = ['VOIL', 'VGAS'].some((m) =>
 			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
 		);
+		const hasSw = ['SWT', 'SWE'].some((m) =>
+			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
+		);
+		return hasHc || hasSw;
 	});
 	const ENV_CORRECTION_CURVES = [
 		'GR_ENV_CORR',
@@ -2071,21 +2075,38 @@
 			traces.push(...strokeTraces);
 		}
 
-		// Pore fluids stacked into the pore space left by the mineral matrix so the
-		// lithology track reads as "matrix + fluids = 1 v/v" when the toggle is on.
-		const fluidCurves = ['VOIL', 'VGAS', 'VWATER'] as const;
-		const fluidArrs = fluidCurves.map((m) => pick(m));
-		const hasFluidData = fluidArrs.some((arr) => arr.some((v) => v !== null));
+		// Pore fluids stacked on top of the mineral matrix so the lithology track reads
+		// as "matrix + hydrocarbon + water = 1 v/v". VOIL / VGAS are bulk v/v volumes
+		// (already PHIT x (1 - Sw)), so they are drawn as-is; water is the residual
+		// pore volume PHIT x Sw and is stacked last.
+		const hydrocarbonCurves = ['VOIL', 'VGAS'] as const;
+		const hydrocarbonArrs = hydrocarbonCurves.map((m) => pick(m));
+		const decPhitForFluid = decimateSvg(phit);
+		const swArr = pick('SWT').some((v) => v !== null) ? pick('SWT') : pick('SWE');
+		const decSw = decimateSvg(swArr);
+		const hasFluidData =
+			hydrocarbonArrs.some((arr) => arr.some((v) => v !== null)) ||
+			swArr.some((v) => v !== null);
 		if (showFluidInPore && hasFluidData) {
-			const decFluidArrs = fluidArrs.map((arr) => decimateSvg(arr));
-			const decPhit = decimateSvg(phit);
-			const stack = stackFluidPoreVolumes(decFluidArrs, decPhit);
+			// Water band = PHIT x Sw (residual pore volume).
+			const waterArr: (number | null)[] = decPhitForFluid.map((phi, i) => {
+				const sw = decSw[i];
+				return phi !== null && sw !== null && Number.isFinite(sw) ? phi * sw : null;
+			});
+			const decHydrocarbonArrs = hydrocarbonArrs.map((arr) => decimateSvg(arr));
+			const stack = stackFluidPoreVolumes(decHydrocarbonArrs, decPhitForFluid, waterArr);
+			const bandNames = [...hydrocarbonCurves, 'VWATER'];
+			const bandRgba: Record<string, string> = {
+				VOIL: 'rgba(22, 163, 74, 0.55)',
+				VGAS: 'rgba(220, 38, 38, 0.55)',
+				VWATER: 'rgba(56, 189, 248, 0.32)'
+			};
 
 			// Zero-pinch the fluid stack onto the same depth grid as the mineral fills so
-			// 'tonextx' fills never bridge a null interval.
+			// 'tonexty' fills never bridge a null interval.
 			const fluidDepth: number[] = [];
 			const fluidBase: number[] = [];
-			const fluidTops: number[][] = fluidCurves.map(() => []);
+			const fluidTops: number[][] = bandNames.map(() => []);
 			const hasFluidAt = (idx: number) =>
 				idx >= 0 &&
 				idx < svgDepth.length &&
@@ -2103,7 +2124,7 @@
 					}
 					fluidDepth.push(d);
 					fluidBase.push(b);
-					for (let f = 0; f < fluidCurves.length; f++) {
+					for (let f = 0; f < bandNames.length; f++) {
 						const t = stack.tops[f][i];
 						fluidTops[f].push(t !== null && Number.isFinite(t) ? t : b);
 					}
@@ -2134,14 +2155,8 @@
 				showlegend: false
 			});
 
-			const fluidFillRgba: Record<string, string> = {
-				VOIL: 'rgba(22, 163, 74, 0.55)',
-				VGAS: 'rgba(220, 38, 38, 0.55)',
-				VWATER: 'rgba(37, 99, 235, 0.45)'
-			};
-			for (let f = 0; f < fluidCurves.length; f++) {
-				const mnemonic = fluidCurves[f];
-				if (!fluidArrs[f].some((v) => v !== null)) continue;
+			for (let f = 0; f < bandNames.length; f++) {
+				const mnemonic = bandNames[f];
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
@@ -2153,7 +2168,7 @@
 					// 'tonexty' fills back to the previous trace (matrix top, then each fluid band),
 					// so the stack reads as matrix -> oil -> gas -> water without gaps.
 					fill: 'tonexty',
-					fillcolor: fluidFillRgba[mnemonic],
+					fillcolor: bandRgba[mnemonic],
 					line: { width: 0, color: 'rgba(0,0,0,0)' },
 					hoverinfo: 'skip',
 					showlegend: false
@@ -4614,10 +4629,10 @@
 				{#if showFluidInPore && hasFluidCurves}
 					<div
 						class="mt-0.5 flex flex-wrap items-center justify-center gap-1"
-						title="Pore fluids stacked in the pore space (matrix + fluids = 1 v/v)"
+						title="Pore fluids: oil/gas are bulk PHIT x (1 - Sw); water is the residual PHIT x Sw. Matrix + fluids = 1 v/v."
 					>
-						{#each [{ key: 'VOIL', label: 'OIL', color: PETRO_COLORS.oil }, { key: 'VGAS', label: 'GAS', color: PETRO_COLORS.gas }, { key: 'VWATER', label: 'WATER', color: PETRO_COLORS.water }] as fluid (fluid.key)}
-							{#if wellData.curves[fluid.key]?.some((v) => v !== null)}
+						{#each [{ key: 'VOIL', label: 'OIL', color: PETRO_COLORS.oil, show: wellData.curves['VOIL']?.some((v) => v !== null) }, { key: 'VGAS', label: 'GAS', color: PETRO_COLORS.gas, show: wellData.curves['VGAS']?.some((v) => v !== null) }, { key: 'SW', label: 'WATER', color: PETRO_COLORS.water, show: hasFluidCurves }] as fluid (fluid.key)}
+							{#if fluid.show}
 								<span
 									class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[7px] leading-tight font-semibold text-slate-700 shadow-2xs"
 								>
@@ -4637,19 +4652,48 @@
 				style="left: {TRACK_LAYOUT.porosity.left}%; width: {TRACK_LAYOUT.porosity.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
+				<div
+					class="mono-num flex items-center justify-between font-semibold whitespace-nowrap"
+					style="color: {PETRO_COLORS.phie}"
+				>
+					<span class="text-[7px]">0</span>
+					<span class="font-sans text-[7.5px] font-bold">PHIT/PHIE/CORE ►</span>
+					<span class="text-[7px]">0.5</span>
+				</div>
 				<div class="flex flex-col">
 					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-						style="color: {PETRO_COLORS.phie}"
+						class="mono-num relative h-3 w-full text-[7.5px] font-medium text-slate-500"
 					>
-						<span>0</span>
-						<span class="font-sans text-[8px] font-bold">PHIT / PHIE / CORE ►</span>
-						<span>0.5</span>
+						{#each [[0.1, '.1'], [0.2, '.2'], [0.3, '.3'], [0.4, '.4']] as [val, lbl]}
+							{@const pct =
+								((Number(val) - POROSITY_TRACK_RANGE[0]) /
+									(POROSITY_TRACK_RANGE[1] - POROSITY_TRACK_RANGE[0])) *
+								100}
+							<span
+								style="left: {pct}%;"
+								class="absolute bottom-0.5 -translate-x-1/2 leading-none"
+							>
+								{lbl}
+							</span>
+							<span
+								style="left: {pct}%; background: {PETRO_COLORS.phit};"
+								class="absolute bottom-0 h-1 w-[1px] -translate-x-1/2 opacity-70"
+							></span>
+						{/each}
 					</div>
-					<div
-						class="mt-0.5 h-[1.5px] w-full"
-						style="background: {PETRO_COLORS.phit}"
-					></div>
+					<div class="flex w-full items-center gap-0.5">
+						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.phit}"></div>
+						<div
+							class="h-[1.5px] flex-1"
+							style="background: {PETRO_COLORS.phie}"
+							title="PHIE (effective porosity)"
+						></div>
+						<div
+							class="h-[1.5px] flex-1 border-t-[1.5px] border-dashed"
+							style="border-color: {PETRO_COLORS.core}"
+							title="CPORE (core plugs)"
+						></div>
+					</div>
 				</div>
 			</div>
 
