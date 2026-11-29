@@ -11,7 +11,6 @@
 		type MultiWellStep,
 		type SingleWellStep
 	} from '$lib/state/workbench.svelte';
-	import { requestLayoutPreset } from '$lib/state/layoutActions';
 
 	const GROUP_KEYS = Object.keys(CALCULATED_CURVE_GROUPS) as CalculatedCurveGroupKey[];
 
@@ -237,7 +236,7 @@
 	class="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 select-none"
 >
 	<!-- Dynamic Workflow Step Tabs -->
-	<div class="flex items-center gap-1 overflow-x-auto">
+	<div class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
 		<div class="flex items-center gap-1 mr-1">
 			<span class="text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
 				Workflow:
@@ -492,7 +491,7 @@
 	</div>
 
 	<!-- Right Pane Mode Switcher & Clear Calculated Curves -->
-	<div class="flex items-center gap-2">
+	<div class="flex shrink-0 items-center gap-2">
 		{#if workbench.scope === 'single-well' && wellData.calculatedCurvesPresent.length > 0}
 			<div class="relative">
 				<button
@@ -755,44 +754,6 @@
 			{/if}
 		</div>
 
-		<!-- Layout preset strip — sits right next to the view tab switcher -->
-		<div
-			class="flex h-6 items-center gap-px rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[10px]"
-			title="Pane layout presets"
-		>
-			{#each [['1:2:1', '1:2:1'], ['1:2:2', '1:2:2'], ['⬜', 'center']] as [label, key]}
-				<button
-					type="button"
-					onclick={() => requestLayoutPreset(key)}
-					title={key === 'center' ? 'Full Center (hide sidepanes)' : `Layout ${label}`}
-					class="h-5 shrink-0 whitespace-nowrap rounded-xs px-1.5 font-medium transition-colors {workbench.activeLayoutPreset ===
-					key
-						? 'bg-[var(--accent-primary)] font-semibold text-white shadow-2xs'
-						: 'text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'}"
-				>{label}</button>
-			{/each}
-
-			<!-- Separator -->
-			<span class="mx-0.5 h-3 w-px bg-[var(--border-hairline)]"></span>
-
-			<!-- Individual pane collapse toggles -->
-			<button
-				type="button"
-				onclick={() => requestLayoutPreset(workbench.leftPaneCollapsed ? '__expand-left' : '__collapse-left')}
-				title={workbench.leftPaneCollapsed ? 'Show Inspector (left pane)' : 'Hide Inspector (left pane)'}
-				class="h-5 w-5 shrink-0 rounded-xs font-mono font-semibold transition-colors {workbench.leftPaneCollapsed
-					? 'bg-slate-200 text-[var(--text-primary)]'
-					: 'text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'}"
-			>{workbench.leftPaneCollapsed ? '›' : '‹'}</button>
-			<button
-				type="button"
-				onclick={() => requestLayoutPreset(workbench.rightPaneCollapsed ? '__expand-right' : '__collapse-right')}
-				title={workbench.rightPaneCollapsed ? 'Show Crossplot/Grid (right pane)' : 'Hide Crossplot/Grid (right pane)'}
-				class="h-5 w-5 shrink-0 rounded-xs font-mono font-semibold transition-colors {workbench.rightPaneCollapsed
-					? 'bg-slate-200 text-[var(--text-primary)]'
-					: 'text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'}"
-			>{workbench.rightPaneCollapsed ? '‹' : '›'}</button>
-		</div>
 		{/if}
 	</div>
 </nav>

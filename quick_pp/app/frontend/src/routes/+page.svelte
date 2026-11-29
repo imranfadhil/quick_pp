@@ -1335,12 +1335,16 @@
 	// bind:this gives us the component instance with collapse/expand/setLayout methods
 	let layoutGroup = $state<{ setLayout: (l: number[]) => void } | undefined>(undefined);
 	let leftPane    = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);
-	let rightPane   = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);	// Named layout presets [left%, center%, right%]
+	let rightPane   = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);
+	// Named layout presets: [left%, center%, right%] plus optional side-pane collapse intent.
+	// Collapse intent lives with the preset so the toolbar button and the auto-preset
+	// path behave identically (e.g. the square preset always means "full center").
 	type LayoutTuple = [number, number, number];
-	const LAYOUT_PRESETS: Record<string, LayoutTuple> = {
-		'1:2:1':  [25, 50, 25],
-		'1:2:2':  [20, 40, 40],
-		'center': [14, 72, 14],
+	type LayoutPreset = { layout: LayoutTuple; collapseLeft?: boolean; collapseRight?: boolean };
+	const LAYOUT_PRESETS: Record<string, LayoutPreset> = {
+		'1:2:1':  { layout: [25, 50, 25] },
+		'1:2:2':  { layout: [20, 40, 40] },
+		'center': { layout: [14, 72, 14], collapseLeft: true, collapseRight: true },
 	};
 
 	function applyLayoutPreset(key: string, opts?: { collapseLeft?: boolean; collapseRight?: boolean }) {
@@ -1350,12 +1354,16 @@
 		if (key === '__collapse-right') { rightPane?.collapse(); workbench.rightPaneCollapsed = true;  workbench.activeLayoutPreset = null; return; }
 		if (key === '__expand-right')   { rightPane?.expand();   workbench.rightPaneCollapsed = false; workbench.activeLayoutPreset = null; return; }
 
+		const preset = LAYOUT_PRESETS[key] ?? LAYOUT_PRESETS['1:2:1'];
+		const collapseLeft = opts?.collapseLeft ?? preset.collapseLeft ?? false;
+		const collapseRight = opts?.collapseRight ?? preset.collapseRight ?? false;
+
 		workbench.activeLayoutPreset = key;
-		if (workbench.leftPaneCollapsed && !opts?.collapseLeft)   { leftPane?.expand();  workbench.leftPaneCollapsed  = false; }
-		if (workbench.rightPaneCollapsed && !opts?.collapseRight)  { rightPane?.expand(); workbench.rightPaneCollapsed = false; }
-		layoutGroup?.setLayout(LAYOUT_PRESETS[key] ?? LAYOUT_PRESETS['1:2:1']);
-		if (opts?.collapseLeft)  { leftPane?.collapse();  workbench.leftPaneCollapsed  = true; }
-		if (opts?.collapseRight) { rightPane?.collapse(); workbench.rightPaneCollapsed = true; }
+		if (workbench.leftPaneCollapsed && !collapseLeft)   { leftPane?.expand();  workbench.leftPaneCollapsed  = false; }
+		if (workbench.rightPaneCollapsed && !collapseRight) { rightPane?.expand(); workbench.rightPaneCollapsed = false; }
+		layoutGroup?.setLayout(preset.layout);
+		if (collapseLeft)  { leftPane?.collapse();  workbench.leftPaneCollapsed  = true; }
+		if (collapseRight) { rightPane?.collapse(); workbench.rightPaneCollapsed = true; }
 	}
 
 	// Register the handler so WorkflowStepper can call it via layoutActions
@@ -1369,6 +1377,9 @@
 		const mwStep = workbench.multiWellStep;
 
 		let key: string;
+		// Report mode keeps the Inspector visible and only hides the right pane, so it
+		// overrides the 'center' preset's own collapseLeft intent.
+		const collapseLeft = false;
 		let collapseRight = false;
 
 		if (scope === 'single-well') {
@@ -1403,7 +1414,7 @@
 		const trigger = `${scope}|${swStep}|${mwStep}`;
 		if (trigger === _lastAutoPresetKey) return;
 		_lastAutoPresetKey = trigger;
-		applyLayoutPreset(key, { collapseRight });
+		applyLayoutPreset(key, { collapseLeft, collapseRight });
 	});
 
 </script>
@@ -1437,7 +1448,8 @@
 			autoSaveId="quick-pp-3pane-layout"
 			class="min-h-0 w-full flex-1"
 			bind:this={layoutGroup}
-		>			<!-- LEFT PANE (25% default width): Parameter Inspector -->
+		>
+			<!-- LEFT PANE (25% default width): Parameter Inspector -->
 			<Pane
 				bind:this={leftPane}
 				collapsible

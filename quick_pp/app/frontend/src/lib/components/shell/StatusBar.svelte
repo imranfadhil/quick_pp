@@ -7,6 +7,7 @@
 	import { appStatus } from '$lib/state/status.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { requestLayoutPreset } from '$lib/state/layoutActions';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtDepth } from '$lib/utils/formatters';
 
@@ -323,6 +324,60 @@
 
 	<!-- RIGHT: Session Mode & Recent Activity Log Popover -->
 	<div class="relative flex shrink-0 items-center gap-2 pl-3">
+		<!-- Pane layout presets & collapse toggles (moved out of the crowded workflow nav) -->
+		{#if !(workbench.scope === 'multi-well' && workbench.multiWellStep === 'batch-evaluation')}
+			<div
+				class="flex h-4.5 items-center gap-px rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-0.5 text-[10px]"
+				title="Pane layout presets"
+			>
+				{#each [['1:2:1', '1:2:1'], ['1:2:2', '1:2:2'], ['⬜', 'center']] as [label, key]}
+					<button
+						type="button"
+						onclick={() => requestLayoutPreset(key)}
+						title={key === 'center'
+							? 'Full Center (collapse both side panes)'
+							: `Layout ${label}`}
+						class="rounded-2xs h-3.5 shrink-0 px-1 font-medium whitespace-nowrap transition-colors {workbench.activeLayoutPreset ===
+						key
+							? 'bg-[var(--accent-primary)] font-semibold text-white shadow-2xs'
+							: 'text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'}"
+						>{label}</button
+					>
+				{/each}
+
+				<span class="mx-0.5 h-3 w-px bg-[var(--border-hairline)]"></span>
+
+				<button
+					type="button"
+					onclick={() =>
+						requestLayoutPreset(
+							workbench.leftPaneCollapsed ? '__expand-left' : '__collapse-left'
+						)}
+					title={workbench.leftPaneCollapsed
+						? 'Show Inspector (left pane)'
+						: 'Hide Inspector (left pane)'}
+					class="rounded-2xs h-3.5 w-4 shrink-0 font-mono font-semibold transition-colors {workbench.leftPaneCollapsed
+						? 'bg-slate-200 text-[var(--text-primary)]'
+						: 'text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'}"
+					>{workbench.leftPaneCollapsed ? '›' : '‹'}</button
+				>
+				<button
+					type="button"
+					onclick={() =>
+						requestLayoutPreset(
+							workbench.rightPaneCollapsed ? '__expand-right' : '__collapse-right'
+						)}
+					title={workbench.rightPaneCollapsed
+						? 'Show Crossplot/Grid (right pane)'
+						: 'Hide Crossplot/Grid (right pane)'}
+					class="rounded-2xs h-3.5 w-4 shrink-0 font-mono font-semibold transition-colors {workbench.rightPaneCollapsed
+						? 'bg-slate-200 text-[var(--text-primary)]'
+						: 'text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'}"
+					>{workbench.rightPaneCollapsed ? '‹' : '›'}</button
+				>
+			</div>
+		{/if}
+
 		{#if authState.isDemoMode}
 			<span
 				class="hidden text-[10px] font-medium {demoSession.lagWarning
