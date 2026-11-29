@@ -502,6 +502,8 @@ class ProjectDataState {
 		phit: number[];
 		perm: number[];
 		log_phit?: (number | null)[];
+		phit_core?: (number | null)[];
+		perm_core?: (number | null)[];
 		rock_flags: (number | null)[];
 		perm_pred: (number | null)[];
 	} | null>(null);

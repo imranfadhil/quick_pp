@@ -5,6 +5,7 @@ export type CrossplotId =
 	| 'mn-plot'
 	| 'thomas-stieber'
 	| 'phi-k'
+	| 'perm-parity'
 	| 'pickett'
 	| 'sw-comparison'
 	| 'porosity-comparison'
@@ -141,7 +142,16 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 		multi: {
 			group: 'Steps 3–4 · Rock Typing & Perm Transform',
 			steps: ['rock-typing', 'perm-transform', 'rt-classifier'],
-			autoFor: ['rock-typing', 'perm-transform', 'rt-classifier']
+			autoFor: ['rock-typing', 'rt-classifier']
+		}
+	},
+	{
+		id: 'perm-parity',
+		label: 'Core Parity — CPERM vs. PERM_TRANS',
+		multi: {
+			group: 'Steps 3–4 · Rock Typing & Perm Transform',
+			steps: ['perm-transform'],
+			autoFor: ['perm-transform']
 		}
 	},
 	{

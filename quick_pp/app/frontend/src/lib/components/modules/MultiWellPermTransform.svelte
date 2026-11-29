@@ -463,6 +463,8 @@
 				phit: phitArr,
 				perm: permArr,
 				log_phit: logPhitArr,
+				phit_core: [...(((data.data as any)?.phit_core ?? []) as (number | null)[])],
+				perm_core: [...(((data.data as any)?.perm_core ?? []) as (number | null)[])],
 				rock_flags: rfArr,
 				perm_pred: ptArr
 			};

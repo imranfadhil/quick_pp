@@ -238,6 +238,8 @@ flowchart TD
     * **Rock-Flag Propagation & Non-Reservoir Handling:**
       Applies fitted equations to continuous well porosity (`PHIT`) using the selected rock-flag source (`cutoff_only`, `hybrid` core + ML classifier, or `full_ml` from `ROCK_FLAG_ML`). Intervals flagged as non-reservoir (`ROCK_FLAG = 0`) are masked so tight shales and coals do not receive unphysical permeability extrapolations. Downstream modules (Single-Well Reservoir Summary, Multi-Well SHF, Volumetrics, and Reports) automatically prioritize `PERM_TRANS` when saved.
 
+* **Primary Calibration — Core Parity (`perm-parity`):** The right-pane crossplot defaults to **Core Parity — CPERM vs. PERM_TRANS**, plotting measured core permeability (`CPERM`) against the transformed permeability (`PERM_TRANS`) at the same depth, coloured by `ROCK_FLAG`. The x-axis always uses the **raw measured core** permeability, independent of the chosen fitting data source, so the transform is validated against real core even when it is fitted on calculated logs. This is the industry-standard calibration check for a permeability transform: the 1:1 parity line, ±0.5 and ±1.0 decade envelopes, a log-log regression fit, and a summary strip (log₁₀ RMSE, bias, ±0.5-decade hit rate, $R^2$) quantify how well the transform reproduces the core data. The **Φ–K fit-curve crossplot** remains available as a complementary check of the fitted $a_k \cdot \phi^{b_k}$ curves against the porosity–permeability cloud.
+
 * **Input Curves:** `ROCK_FLAG` / `ROCK_FLAG_ML`, Core (`CPORE`, `CPERM`) or Logs (`PHIT`, `PERM`).
 * **Output Curves:** `PERM_TRANS` (continuous field-calibrated permeability in mD saved across project wells), per-RT power-law coefficients $(a_k, b_k, R^2)$.
 

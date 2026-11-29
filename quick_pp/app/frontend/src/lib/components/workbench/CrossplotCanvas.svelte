@@ -208,6 +208,12 @@
 				return wellData.coreComparison.rows.length
 					? null
 					: 'No matched core and log data in the current selection. Load core samples and calculate porosity or permeability.';
+			case 'perm-parity':
+				if (!projectData.permTransformResult)
+					return 'No permeability transform yet. Fit the porosity–permeability transform in the Perm Transform step first.';
+				return permParitySummary && permParitySummary.count > 0
+					? null
+					: 'No paired core permeability (CPERM) and PERM_TRANS samples in the current selection. Load core permeability, fit the transform, then check the well, zone and depth filters.';
 			case 'vsh-qc':
 				return wellData.vshComparison.rows.length
 					? null
@@ -226,6 +232,128 @@
 				return null;
 		}
 	}
+
+	/**
+	 * Core-parity calibration for the multi-well Perm Transform step: pairs measured core
+	 * permeability (CPERM) against the transformed PERM_TRANS curve, honouring the active
+	 * well / zone / depth filters. Returns per-rock-type point groups plus log10 fit statistics.
+	 */
+	function computePermParity() {
+		const ptRes = projectData.permTransformResult;
+		if (!ptRes) return null;
+		const allowedWells =
+			projectData.wells.length > 0 &&
+			projectData.selectedWellNames.length < projectData.wells.length
+				? new Set(projectData.selectedWellNames)
+				: null;
+		const allowedZones =
+			workbench.selectedZones.length > 0 ? new Set(workbench.selectedZones) : null;
+		const minD = workbench.depthFilter?.min ?? -Infinity;
+		const maxD = workbench.depthFilter?.max ?? Infinity;
+		const ptZones = ptRes.zones as (string | null)[] | undefined;
+		// The parity x-axis is always the measured core permeability (CPERM), independent
+		// of the fitting data source, so the transform is validated against real core.
+		const permLbl = 'CPERM';
+		const predLbl = 'PERM_TRANS';
+		const corePerm = ptRes.perm_core ?? [];
+		const hasCorePerm = corePerm.some(
+			(v) => typeof v === 'number' && Number.isFinite(v) && v > 0
+		);
+
+		const grouped = new Map<
+			number,
+			{ x: number[]; y: number[]; wells: string[]; depths: number[] }
+		>();
+		const allX: number[] = [];
+		const allY: number[] = [];
+
+		for (let i = 0; i < ptRes.phit.length; i++) {
+			const wn = ptRes.well_names[i];
+			if (allowedWells && !allowedWells.has(wn)) continue;
+			const d = ptRes.depths?.[i];
+			if (typeof d === 'number' && (d < minD || d > maxD)) continue;
+			if (allowedZones && ptZones && (!ptZones[i] || !allowedZones.has(String(ptZones[i]))))
+				continue;
+			// Prefer the raw measured core K; fall back to the fitting-series K only when the
+			// payload carries no core curve at all (legacy responses).
+			const kCoreRaw = hasCorePerm ? corePerm[i] : ptRes.perm[i];
+			const kCore = typeof kCoreRaw === 'number' && Number.isFinite(kCoreRaw) ? kCoreRaw : null;
+			const kPredRaw = ptRes.perm_pred?.[i];
+			if (kCore === null || kCore <= 0) continue;
+			if (typeof kPredRaw !== 'number' || !Number.isFinite(kPredRaw) || kPredRaw <= 0)
+				continue;
+			const kPred = kPredRaw;
+			const rfRaw = ptRes.rock_flags[i];
+			const rf =
+				rfRaw !== null && rfRaw !== undefined && Number.isFinite(Number(rfRaw))
+					? Number(rfRaw)
+					: 0;
+			if (!grouped.has(rf)) grouped.set(rf, { x: [], y: [], wells: [], depths: [] });
+			const g = grouped.get(rf)!;
+			g.x.push(kCore);
+			g.y.push(kPred);
+			g.wells.push(wn);
+			g.depths.push(typeof d === 'number' ? d : NaN);
+			allX.push(kCore);
+			allY.push(kPred);
+		}
+
+		let fitSlope: number | null = null;
+		let fitIntercept: number | null = null;
+		let r2: number | null = null;
+		let rmse: number | null = null;
+		let bias: number | null = null;
+		let withinHalfPct: number | null = null;
+		if (allX.length >= 2) {
+			const lx = allX.map((v) => Math.log10(v));
+			const ly = allY.map((v) => Math.log10(v));
+			const n = lx.length;
+			const mx = lx.reduce((a, b) => a + b, 0) / n;
+			const my = ly.reduce((a, b) => a + b, 0) / n;
+			let sxx = 0;
+			let sxy = 0;
+			for (let i = 0; i < n; i++) {
+				sxx += (lx[i] - mx) ** 2;
+				sxy += (lx[i] - mx) * (ly[i] - my);
+			}
+			if (sxx > 1e-12) {
+				fitSlope = sxy / sxx;
+				fitIntercept = my - fitSlope * mx;
+				let ssRes = 0;
+				let ssTot = 0;
+				let sumErr = 0;
+				let within = 0;
+				for (let i = 0; i < n; i++) {
+					const pred = fitSlope * lx[i] + fitIntercept;
+					ssRes += (ly[i] - pred) ** 2;
+					ssTot += (ly[i] - my) ** 2;
+					sumErr += ly[i] - lx[i];
+					if (Math.abs(ly[i] - lx[i]) <= 0.5) within++;
+				}
+				r2 = ssTot > 1e-12 ? 1 - ssRes / ssTot : 0;
+				rmse = Math.sqrt(ssRes / n);
+				bias = sumErr / n;
+				withinHalfPct = (within / n) * 100;
+			}
+		}
+
+		return {
+			grouped,
+			permLbl,
+			predLbl,
+			fitSlope,
+			fitIntercept,
+			r2,
+			rmse,
+			bias,
+			withinHalfPct,
+			count: allX.length
+		};
+	}
+
+	let permParitySummary = $derived.by(() =>
+		effectiveMode === 'perm-parity' ? computePermParity() : null
+	);
 
 	let bqvPlotData = $derived.by(() => {
 		const visibleIndices = wellData.visibleIndices;
@@ -1858,6 +1986,104 @@
 			baseLayout.yaxis.title = { text: 'Total Porosity PHIT (v/v)' };
 			baseLayout.yaxis.range = [0, Math.max(0.42, phiSand + (1 - phiSand) * phiShale + 0.08)];
 			baseLayout.shapes = shapes;
+			return { traces, layout: baseLayout };
+		}
+
+		if (effectiveMode === 'perm-parity') {
+			const parity = computePermParity();
+			const minExp = -2;
+			const maxExp = 4.5;
+			const minVal = Math.pow(10, minExp);
+			const maxVal = Math.pow(10, maxExp);
+			const permLbl = parity?.permLbl ?? 'CPERM';
+			const predLbl = parity?.predLbl ?? 'PERM_TRANS';
+
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: '1:1 Parity',
+				x: [minVal, maxVal],
+				y: [minVal, maxVal],
+				line: { color: '#0F172A', width: 1.6 }
+			});
+			const halfDecFactor = Math.pow(10, 0.5);
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: '±0.5 dec (×3.16)',
+				x: [minVal, maxVal, null, minVal, maxVal],
+				y: [
+					minVal * halfDecFactor,
+					maxVal * halfDecFactor,
+					null,
+					minVal / halfDecFactor,
+					maxVal / halfDecFactor
+				],
+				line: { color: '#94A3B8', width: 1.1, dash: 'dash' },
+				hoverinfo: 'skip'
+			});
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: '±1.0 dec (×10)',
+				x: [minVal, maxVal, null, minVal, maxVal],
+				y: [minVal * 10, maxVal * 10, null, minVal / 10, maxVal / 10],
+				line: { color: '#CBD5E1', width: 1.0, dash: 'dot' },
+				hoverinfo: 'skip'
+			});
+
+			if (parity && parity.fitSlope !== null && parity.fitIntercept !== null) {
+				const y0 = Math.pow(10, parity.fitSlope * minExp + parity.fitIntercept);
+				const y1 = Math.pow(10, parity.fitSlope * maxExp + parity.fitIntercept);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `Fit (slope=${fmtNum(parity.fitSlope, 2)})`,
+					x: [minVal, maxVal],
+					y: [y0, y1],
+					line: { color: '#7C3AED', width: 1.8, dash: 'dot' }
+				});
+			}
+
+			if (parity) {
+				const sortedGrouped = [...parity.grouped.entries()].sort(([a], [b]) => {
+					if (a === 0 && b !== 0) return 1;
+					if (b === 0 && a !== 0) return -1;
+					return a - b;
+				});
+				for (const [rf, g] of sortedGrouped) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name:
+							rf === 0
+								? `Non-Res (${permLbl}×${predLbl})`
+								: `RT ${rf} (${permLbl}×${predLbl})`,
+						x: g.x,
+						y: g.y,
+						text: g.wells.map(
+							(w, idx) =>
+								`${w} @ ${fmtNum(g.depths[idx], 2)}m<br>` +
+								`${permLbl}: ${fmtNum(g.x[idx], 2)} mD | ${predLbl}: ${fmtNum(g.y[idx], 2)} mD<br>` +
+								`Δlog₁₀: ${Math.log10(g.y[idx]) - Math.log10(g.x[idx]) >= 0 ? '+' : ''}${fmtNum(Math.log10(g.y[idx]) - Math.log10(g.x[idx]), 3)} dec`
+						),
+						hovertemplate: '%{text}<extra></extra>',
+						marker: {
+							size: 6.5,
+							symbol: 'diamond',
+							color: getRockTypeColor(rf),
+							line: { color: '#0F172A', width: 0.7 }
+						}
+					});
+				}
+			}
+
+			baseLayout.xaxis.title = { text: `Measured Core Permeability — ${permLbl} (mD)` };
+			baseLayout.xaxis.type = 'log';
+			baseLayout.xaxis.range = [minExp, maxExp];
+			baseLayout.yaxis.title = { text: `Transformed Permeability — ${predLbl} (mD)` };
+			baseLayout.yaxis.type = 'log';
+			baseLayout.yaxis.range = [minExp, maxExp];
 			return { traces, layout: baseLayout };
 		}
 
@@ -7806,6 +8032,14 @@
 		} else if (mode === 'core-qc') {
 			void wellData.coreComparison;
 			void workbench.coreQcView;
+		} else if (mode === 'perm-parity') {
+			void projectData.permTransformResult;
+			void projectData.permTransformResult?.perm_pred;
+			void projectData.permTransformResult?.perm_core;
+			void projectData.permTransformResult?.rock_flags;
+			void projectData.selectedWellNames;
+			void workbench.selectedZones;
+			void workbench.depthFilter;
 		} else if (mode === 'grain-density') {
 			void wellData.coreSamples;
 			void wellData.curves['CGD'];
@@ -8858,6 +9092,28 @@
 						: 'Depth Shift'}
 				</button>
 			</div>
+		{:else if effectiveMode === 'perm-parity'}
+			<div class="flex items-center gap-1">
+				<button
+					type="button"
+					title="Open the Φ–K crossplot with fitted transform curves (complementary check)"
+					onclick={() => (workbench.crossplotTemplateOverride = 'phi-k')}
+					class="h-5 rounded-xs border border-blue-200 bg-blue-50 px-1.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-100"
+				>
+					Φ–K Fit Curves →
+				</button>
+			</div>
+		{:else if effectiveMode === 'phi-k' && workbench.scope === 'multi-well' && workbench.multiWellStep === 'perm-transform'}
+			<div class="flex items-center gap-1">
+				<button
+					type="button"
+					title="Open the primary Core Parity calibration (CPERM vs. PERM_TRANS)"
+					onclick={() => (workbench.crossplotTemplateOverride = 'perm-parity')}
+					class="h-5 rounded-xs border border-blue-200 bg-blue-50 px-1.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-100"
+				>
+					Core Parity →
+				</button>
+			</div>
 		{:else if effectiveMode === 'phi-k' && workbench.scope === 'multi-well' && (workbench.multiWellStep === 'rock-typing' || workbench.multiWellStep === 'rt-classifier')}
 			<div class="flex items-center gap-1">
 				{#each [['phi-k', 'Φ–K'], ['vsh-k', 'Vsh–K'], ['neuden-vsh', 'ΦN–ρb'], ['lorenz', 'Lorenz'], ['gmm', 'GMM / BIC'], ['carbonate', 'Φ_sec Vug'], ['classifier', 'ML Matrix']] as [rvKey, rvLbl]}
@@ -9487,6 +9743,36 @@
 					<span
 						>R²: <strong class="text-emerald-700">{fmtNum(cc.perm.r2, 3)}</strong></span
 					>
+				</div>
+			</div>
+		</div>
+	{/if}
+
+	{#if effectiveMode === 'perm-parity'}
+		{@const pp = permParitySummary}
+		<div
+			class="shrink-0 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
+		>
+			<div
+				class="flex flex-wrap items-center justify-between gap-x-2 rounded-xs border border-[var(--border-hairline)] bg-white px-2 py-0.5"
+			>
+				<span class="font-semibold text-slate-800">
+					{pp?.permLbl ?? 'CPERM'} × {pp?.predLbl ?? 'PERM_TRANS'}
+					<span class="mono-num text-[var(--text-muted)]">(n={pp?.count ?? 0})</span>
+				</span>
+				<div class="mono-num flex items-center gap-2 text-[10px]">
+					<span>log₁₀ RMSE: <strong>{fmtNum(pp?.rmse ?? null, 3)}</strong></span>
+					<span>
+						Bias: <strong
+							class={pp?.bias != null && Math.abs(pp.bias) > 0.5
+								? 'text-amber-700'
+								: 'text-slate-900'}
+						>
+							{pp?.bias != null && pp.bias >= 0 ? '+' : ''}{fmtNum(pp?.bias ?? null, 3)}
+						</strong>
+					</span>
+					<span>±0.5 dec: <strong>{fmtNum(pp?.withinHalfPct ?? null, 0)}%</strong></span>
+					<span>R²: <strong class="text-emerald-700">{fmtNum(pp?.r2 ?? null, 3)}</strong></span>
 				</div>
 			</div>
 		</div>

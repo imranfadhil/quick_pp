@@ -3280,7 +3280,11 @@ def workspace_well_bundle(
                 "type": str(c.get("contact_type") or c.get("name", "OWC")).upper(),
                 "name": str(c.get("contact_type") or c.get("name", "OWC")),
                 # Prefer stored TVDss; fall back to depth for legacy rows without tvdss.
-                "depth": float(c.get("tvdss") if c.get("tvdss") is not None else c.get("depth", 0.0)),
+                "depth": float(
+                    c.get("tvdss")
+                    if c.get("tvdss") is not None
+                    else c.get("depth", 0.0)
+                ),
                 "depth_md": float(c.get("depth", 0.0)),
                 "tvdss": float(c["tvdss"]) if c.get("tvdss") is not None else None,
             }
@@ -10282,6 +10286,10 @@ def workspace_perm_transform_compute(
         out_perm: List[Optional[float]] = []
         out_rock_flags: List[Optional[int]] = []
         out_perm_trans: List[Optional[float]] = []
+        # Raw measured core curves for the primary Core Parity calibration, independent
+        # of the selected fitting data source (core vs log).
+        out_phit_core: List[Optional[float]] = []
+        out_perm_core: List[Optional[float]] = []
         by_well: Dict[str, List[Dict[str, Any]]] = {}
 
         for wn in target_wells:
@@ -10349,6 +10357,22 @@ def workspace_perm_transform_compute(
                         ks = ks.where(ks > 0, np.nan)
                         scatter_perm_s = scatter_perm_s.combine_first(ks)
 
+            # Raw measured core curves (CPORE / CPERM), resolved independently of the
+            # fitting data source so the Core Parity calibration can pair core K with
+            # PERM_TRANS even when the transform is fitted on calculated logs.
+            core_phit_s = pd.Series(np.nan, index=w_df.index, dtype=float)
+            core_perm_s = pd.Series(np.nan, index=w_df.index, dtype=float)
+            for pcol in ("CPORE", "CORE_POR"):
+                if pcol in w_df.columns:
+                    ps = pd.to_numeric(w_df[pcol], errors="coerce")
+                    core_phit_s = core_phit_s.combine_first(ps.where(ps > 0, np.nan))
+            if core_phit_s.notna().any() and float(core_phit_s.median()) > 1.0:
+                core_phit_s = core_phit_s / 100.0
+            for kcol in ("CPERM", "CORE_PERM"):
+                if kcol in w_df.columns:
+                    ks = pd.to_numeric(w_df[kcol], errors="coerce")
+                    core_perm_s = core_perm_s.combine_first(ks.where(ks > 0, np.nan))
+
             # Resolve ROCK_FLAG according to rock_flag_source ('cutoff_only', 'fill_missing', 'full_ml') or active ROCK_FLAG
             rf_src = str(req.rock_flag_source or "").strip().lower()
             rf_s = pd.Series(np.nan, index=w_df.index, dtype=float)
@@ -10381,13 +10405,15 @@ def workspace_perm_transform_compute(
                 else ["Unknown"] * len(w_df)
             )
 
-            for d_v, p_v, sp_v, sk_v, rf_v, z_v in zip(
+            for d_v, p_v, sp_v, sk_v, rf_v, z_v, cp_v, ck_v in zip(
                 d_series.tolist(),
                 phit_s.tolist(),
                 scatter_phit_s.tolist(),
                 scatter_perm_s.tolist(),
                 rf_s.tolist(),
                 zone_vals,
+                core_phit_s.tolist(),
+                core_perm_s.tolist(),
                 strict=False,
             ):
                 if d_v is None or pd.isna(d_v):
@@ -10487,6 +10513,26 @@ def workspace_perm_transform_compute(
                 out_perm.append(k_scatter)
                 out_rock_flags.append(rf_clean)
                 out_perm_trans.append(pt_val)
+                out_phit_core.append(
+                    round(float(cp_v), 5)
+                    if (
+                        cp_v is not None
+                        and not pd.isna(cp_v)
+                        and math.isfinite(float(cp_v))
+                        and float(cp_v) > 0
+                    )
+                    else None
+                )
+                out_perm_core.append(
+                    round(float(ck_v), 5)
+                    if (
+                        ck_v is not None
+                        and not pd.isna(ck_v)
+                        and math.isfinite(float(ck_v))
+                        and float(ck_v) > 0
+                    )
+                    else None
+                )
 
                 if pt_val is not None or rf_clean == 0:
                     by_well.setdefault(str(wn), []).append(
@@ -10529,6 +10575,30 @@ def workspace_perm_transform_compute(
                 out_perm.append(k_c)
                 out_rock_flags.append(rf_c)
                 out_perm_trans.append(pt_val)
+                # Fallback uses fzi_data resolved for the requested data_source, so these
+                # values are raw core only when fitting on core data.
+                if data_source == "core":
+                    out_phit_core.append(
+                        round(float(p_c), 5)
+                        if (
+                            p_c is not None
+                            and math.isfinite(float(p_c))
+                            and float(p_c) > 0
+                        )
+                        else None
+                    )
+                    out_perm_core.append(
+                        round(float(k_c), 5)
+                        if (
+                            k_c is not None
+                            and math.isfinite(float(k_c))
+                            and float(k_c) > 0
+                        )
+                        else None
+                    )
+                else:
+                    out_phit_core.append(None)
+                    out_perm_core.append(None)
                 if pt_val is not None and d_c is not None:
                     by_well.setdefault(str(wn_c), []).append(
                         {"DEPTH": float(d_c), "PERM_TRANS": pt_val}
@@ -10566,6 +10636,8 @@ def workspace_perm_transform_compute(
                 "phit": out_phit,
                 "log_phit": out_log_phit,
                 "perm": out_perm,
+                "phit_core": out_phit_core,
+                "perm_core": out_perm_core,
                 "rock_flags": out_rock_flags,
                 "perm_trans": out_perm_trans,
                 "perm_pred": out_perm_trans,

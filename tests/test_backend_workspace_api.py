@@ -2712,6 +2712,63 @@ def test_workspace_perm_transform_global_and_semilog(client_and_project):
     assert b_rt_semi["saved_wells"] == 1
 
 
+def test_perm_transform_returns_core_curves_for_parity(client_and_project):
+    """Verify the perm-transform payload exposes raw CPORE/CPERM for the Core Parity plot
+    even when the transform is fitted on calculated logs."""
+    client, pid = client_and_project
+
+    r_poro = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/porosity",
+        json={"method": "density", "save": True},
+    )
+    assert r_poro.status_code == 200
+
+    r_perm = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/permeability",
+        json={"method": "choo", "save": True},
+    )
+    assert r_perm.status_code == 200, r_perm.text
+
+    r_rt = client.post(
+        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
+        json={"method": "fzi", "cutoffs": [1.5, 3.0], "save": True},
+    )
+    assert r_rt.status_code == 200
+
+    # Fit on calculated logs; the raw core curves must still be returned for parity.
+    r_pt = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "data_source": "log",
+            "fit_scope": "per_rt",
+            "equation_type": "power_law",
+        },
+    )
+    assert r_pt.status_code == 200, r_pt.text
+    data = r_pt.json()["data"]
+    assert "perm_core" in data and "phit_core" in data
+    assert len(data["perm_core"]) == len(data["well_names"])
+    assert len(data["perm_core"]) == len(data["perm"])
+
+    # Core curve is populated at the cored rows, null elsewhere, and independent of the
+    # log-series perm used for fitting.
+    core_vals = [v for v in data["perm_core"] if v is not None]
+    assert len(core_vals) == 5
+    assert max(core_vals) == pytest.approx(150.0)
+    assert min(core_vals) == pytest.approx(5.0)
+    core_phit = [v for v in data["phit_core"] if v is not None]
+    assert len(core_phit) == 5
+    assert all(0 < v < 1 for v in core_phit)
+
+    # A paired (CPERM, PERM_TRANS) sample exists so the parity plot has data to draw.
+    paired = [
+        (kc, kp)
+        for kc, kp in zip(data["perm_core"], data["perm_pred"], strict=False)
+        if kc is not None and kp is not None
+    ]
+    assert len(paired) >= 2
+
+
 def test_rock_typing_vshale_edge_cases_and_perm_trans_exclusion(client_and_project):
     """Verify Vshale DRT excludes PERM_TRANS, handles 0/1 spikes & coal, and returns litho_endpoints."""
     client, pid = client_and_project
