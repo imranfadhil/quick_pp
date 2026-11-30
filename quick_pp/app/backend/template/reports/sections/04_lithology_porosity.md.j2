@@ -72,19 +72,24 @@ $$V_{sand} + V_{silt} + V_{clay} = 1, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\
 | Klinkenberg Slippage Pressure | $P_m$ | {{ "%.1f"|format(poro_params.mean_pore_pressure) }} | $\text{psi}$ | {{ poro_params.klinkenberg_method }} Correlation (`CPERM_AIR` / `CPERM_ORI` $\to$ `CPERM`) |
 {% endif %}
 {% if poro_params.core_count > 0 %}
-| Core-to-Log Calibration | $R^2$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_r2) }} / {{ "%.3f"|format(poro_params.core_rmse) }} | $\text{v/v}$ | Mean Bias ($\phi_{log} - \phi_{core}$) $= {{ "%+.3f"|format(poro_params.core_bias) }}\text{ v/v}$ |
+| Core-to-Log Porosity Parity (`CPORE` $\times$ `{{ poro_params.core_poro_curve|default('PHIE') }}`) | $R^2$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_r2) }} / {{ "%.3f"|format(poro_params.core_rmse) }} | $\text{v/v}$ | Bias $= {{ "%+.3f"|format(poro_params.core_bias) }}\text{ v/v}$, Within $\pm 2\text{ p.u.} = {{ "%.0f"|format(poro_params.core_within_2pu_pct|default(0.0)) }}\%$ |
+{% if poro_params.core_poro_curve == 'PHIE' and poro_params.core_phit_stats and poro_params.core_phit_stats.count >= 3 %}
+| Secondary Total Porosity Parity (`CPORE` $\times$ `PHIT`) | $R^2$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_phit_stats.r2) }} / {{ "%.3f"|format(poro_params.core_phit_stats.rmse) }} | $\text{v/v}$ | Bias $= {{ "%+.3f"|format(poro_params.core_phit_stats.bias) }}\text{ v/v}$ ($n = {{ poro_params.core_phit_stats.count }}$ plugs) |
+{% elif poro_params.core_poro_curve == 'PHIT' and poro_params.core_phie_stats and poro_params.core_phie_stats.count >= 3 %}
+| Secondary Effective Porosity Parity (`CPORE` $\times$ `PHIE`) | $R^2$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_phie_stats.r2) }} / {{ "%.3f"|format(poro_params.core_phie_stats.rmse) }} | $\text{v/v}$ | Bias $= {{ "%+.3f"|format(poro_params.core_phie_stats.bias) }}\text{ v/v}$ ($n = {{ poro_params.core_phie_stats.count }}$ plugs) |
+{% endif %}
 {% endif %}
 {% if is_single_well and poro_params.core_perm_count and poro_params.core_perm_count > 0 %}
-| Core Permeability Parity | $R^2$ / Factor Error | {{ "%.2f"|format(poro_params.core_perm_r2) }} / {{ "%.1f"|format(poro_params.core_perm_factor_err) }}$\times$ | $\text{log}_{10}\text{ mD}$ | Valid target-zone permeability plugs ($n = {{ poro_params.core_perm_count }}$) |
+| Core Permeability Parity (`CPERM` $\times$ `{{ poro_params.core_perm_curve|default('PERM_TRANS') }}`) | $R^2$ / Factor Error | {{ "%.2f"|format(poro_params.core_perm_r2) }} / {{ "%.1f"|format(poro_params.core_perm_factor_err) }}$\times$ | $\text{log}_{10}\text{ mD}$ | Within $\pm 0.5\text{ dec} = {{ "%.0f"|format(poro_params.core_perm_within_half_dec_pct|default(0.0)) }}\%$ ($n = {{ poro_params.core_perm_count }}$) |
 {% endif %}
 
 {% if well_core_parity and (poro_params.core_r2 < 0.40 or poro_params.core_count == 0) and not is_single_well %}
 #### Well-by-Well Core-to-Log Porosity Parity & Depth Alignment Diagnostics
 
-| Well Name | Valid Plugs | Applied Shift (m) | $R^2$ ($\phi_t$) | $R^2$ ($\phi_e$) | RMSE (v/v) | Mean Bias (v/v) | Parity Status | Diagnostic Recommendation |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Well Name | Active Curve | Valid Plugs | Applied Shift (m) | $R^2$ ($\phi_e$) | $R^2$ ($\phi_t$) | RMSE (v/v) | Mean Bias (v/v) | Within $\pm 2\text{ p.u.}$ | Parity Status | Diagnostic Recommendation |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 {% for wp in well_core_parity %}
-| **{{ wp.well_name }}** | {{ wp.n_plugs }} | {{ "%+.2f"|format(wp.mean_shift_m) }} | {{ "%.2f"|format(wp.r2_phit) }} | {{ "%.2f"|format(wp.r2_phie) }} | {{ "%.3f"|format(wp.rmse_phi) }} | {{ "%+.3f"|format(wp.bias_phi) }} | **{{ wp.status }}** | {{ wp.recommendation }} |
+| **{{ wp.well_name }}** | `{{ wp.poro_curve|default('PHIE') }}` | {{ wp.n_plugs }} | {{ "%+.2f"|format(wp.mean_shift_m) }} | {{ "%.2f"|format(wp.r2_phie) }} | {{ "%.2f"|format(wp.r2_phit) }} | {{ "%.3f"|format(wp.rmse_phi) }} | {{ "%+.3f"|format(wp.bias_phi) }} | {{ "%.0f"|format(wp.within_2pu_pct|default(0.0)) }}% | **{{ wp.status }}** | {{ wp.recommendation }} |
 {% endfor %}
 {% endif %}
 
@@ -106,4 +111,31 @@ $$V_{sand} + V_{silt} + V_{clay} = 1, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\
 {% if assets.litho_poro_crossplot %}
 
 ![Figure {{ sec_num }}.1: Neutron-Density Crossplot, Core-to-Log Porosity Calibration & Matrix Grain Density QC]({{ assets.litho_poro_crossplot }})
+{% endif %}
+
+{% if hc_corr_summary is defined and hc_corr_summary.applied %}
+### {{ sec_num }}.2 NPHI–RHOB Hydrocarbon Correction & Automated QC Audit
+
+Light-hydrocarbon invasion stripping (`NPHI_HC`, `RHOB_HC`) was evaluated using **{{ hc_corr_summary.method_label }}** (shale cutoff $V_{sh} \le {{ "%.2f"|format(hc_corr_summary.shale_cutoff) }}$, $\rho_{hc} = {{ hc_corr_summary.rho_hc }}\text{ g/cc}$, $HI_{hc} = {{ hc_corr_summary.hi_hc }}$):
+
+* **Correction Magnitude:** **{{ "%.1f"|format(hc_corr_summary.flagged_pct) }}%** flagged ({{ hc_corr_summary.flagged_count }} samples){% if hc_corr_summary.mean_dnphi is not none and hc_corr_summary.mean_drhob is not none %}; mean shift $\overline{\Delta\text{NPHI}} = {{ "%+.4f"|format(hc_corr_summary.mean_dnphi) }}\text{ v/v}$, $\overline{\Delta\text{RHOB}} = {{ "%+.4f"|format(hc_corr_summary.mean_drhob) }}\text{ g/cc}${% endif %}{% if hc_corr_summary.mean_dphit is not none %}, $\overline{\Delta\phi} = {{ "%+.4f"|format(hc_corr_summary.mean_dphit) }}\text{ v/v}${% endif %}{% if hc_corr_summary.mean_shc_inv is not none %}, mean flushed-zone hydrocarbon saturation $\overline{S}_{hc,inv} = {{ "%.2f"|format(hc_corr_summary.mean_shc_inv) }}\text{ v/v}${% endif %}.
+{% if hc_corr_summary.core_rmse_raw is not none and hc_corr_summary.core_rmse_hc is not none %}
+* **Core Calibration Impact (`CPORE`):** Pre-HC RMSE $= {{ "%.4f"|format(hc_corr_summary.core_rmse_raw) }}\text{ v/v} \to$ Post-HC RMSE $= {{ "%.4f"|format(hc_corr_summary.core_rmse_hc) }}\text{ v/v}$ ($n = {{ hc_corr_summary.core_n }}$ overlapping plugs).
+{% endif %}
+{% if hc_corr_summary.rho_fl_pre_hc_rerouted %}
+* **Double-Correction Guard:** Continuous fluid density (`RHO_FL`) estimation was automatically rerouted to pre-HC `RHOB` to prevent double hydrocarbon stripping.
+{% endif %}
+
+{% if hc_corr_summary.qc_assertions and hc_corr_summary.qc_assertions|length > 0 %}
+| HC QC Check | Status | Diagnostic Finding |
+| :--- | :---: | :--- |
+{% for ha in hc_corr_summary.qc_assertions %}
+| **{{ ha.label }}** | `{{ ha.status|upper }}` | {{ ha.detail }} |
+{% endfor %}
+{% endif %}
+
+{% if assets.hc_corr_qc_plot %}
+
+![Figure {{ sec_num }}.2: NPHI–RHOB Hydrocarbon Correction Before/After Crossover, Displacement Vectors & QC Impact]({{ assets.hc_corr_qc_plot }})
+{% endif %}
 {% endif %}

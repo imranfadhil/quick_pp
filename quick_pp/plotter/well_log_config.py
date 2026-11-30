@@ -1199,7 +1199,7 @@ XAXIS_DEFS = {
     },
     "PERM_TRANS": {
         "title": {
-            "text": "PERM (mD)",
+            "text": "PERM_TRANS (mD)",
             "font": {"color": COLOR_DICT["PERM_TRANS"], "size": font_size},
         },
         "tickfont": {"color": COLOR_DICT["PERM_TRANS"], "size": font_size},
