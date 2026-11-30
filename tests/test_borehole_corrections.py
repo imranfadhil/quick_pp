@@ -589,3 +589,46 @@ def test_sonic_cycle_skip_washout_mud_arrival_and_metric():
     # Metric us/m log auto-detected and flagged identically
     cs_metric = detect_sonic_cycle_skip(dt * 3.28084, rhob=rhob, washout=wash)
     np.testing.assert_array_equal(cs_metric, cs)
+
+
+def test_four_curve_invasion_inversion_with_distinct_rs_and_rxo():
+    """Verify 4-curve (RT + RM + RS + RXO) radial inversion recovers Rt, Rxo, and di."""
+    rt_true, rxo_true, di = 45.0, 3.5, 24.0
+    radii = {"micro": 4.0, "shallow": 10.0, "medium": 30.0, "deep": 80.0}
+
+    def app(r):
+        j = 1.0 - np.exp(-((di / r) ** 2))
+        return 1.0 / ((1.0 - j) / rt_true + j / rxo_true)
+
+    inv = invert_invasion_profile(
+        np.array([app(radii["deep"])]),
+        rm=np.array([app(radii["medium"])]),
+        rs=np.array([app(radii["shallow"])]),
+        rxo=np.array([app(radii["micro"])]),
+    )
+    assert inv["state"][0] == 1
+    assert np.isclose(inv["rt"][0], rt_true, rtol=0.1)
+    assert np.isclose(inv["rxo"][0], rxo_true, rtol=0.1)
+    assert 16.0 <= inv["di_in"][0] <= 34.0
+
+    # End-to-end apply_environmental_corrections with all 4 curves present (RT, RM, RS, RXO)
+    n = 10
+    df = pd.DataFrame(
+        {
+            "DEPTH": np.linspace(2000.0, 2004.5, n),
+            "CALI": np.full(n, 8.5),
+            "BS": np.full(n, 8.5),
+            "GR": np.full(n, 30.0),
+            "NPHI": np.full(n, 0.22),
+            "RHOB": np.full(n, 2.30),
+            "RT": np.full(n, app(radii["deep"])),
+            "RM": np.full(n, app(radii["medium"])),
+            "RS": np.full(n, app(radii["shallow"])),
+            "RXO": np.full(n, app(radii["micro"])),
+        }
+    )
+    out = apply_environmental_corrections(df)
+    assert (out["INVASION_FLAG"] == 1).all()
+    assert np.allclose(out["RT_ENV_CORR"], rt_true, rtol=0.12)
+    assert np.allclose(out["RXO_EST"], rxo_true, rtol=0.12)
+    assert np.all((out["DI_EST"] >= 16.0) & (out["DI_EST"] <= 34.0))

@@ -188,12 +188,27 @@ _TOOL_ALIASES = {"WL": "WL", "WIRELINE": "WL", "LWD": "LWD", "MWD": "LWD"}
 
 # Generic excess-hole geometric factors (conductivity-space per unit (d^2-ref^2)/ref^2).
 _RES_HOLE_G0 = {
-    "induction": {"deep": 0.0012, "medium": 0.0025, "shallow": 0.0050},
-    "laterolog": {"deep": 0.0008, "medium": 0.0018, "shallow": 0.0040},
-    "propagation": {"deep": 0.0010, "medium": 0.0020, "shallow": 0.0045},
+    "induction": {
+        "deep": 0.0012,
+        "medium": 0.0025,
+        "shallow": 0.0050,
+        "micro": 0.0020,
+    },
+    "laterolog": {
+        "deep": 0.0008,
+        "medium": 0.0018,
+        "shallow": 0.0040,
+        "micro": 0.0015,
+    },
+    "propagation": {
+        "deep": 0.0010,
+        "medium": 0.0020,
+        "shallow": 0.0045,
+        "micro": 0.0020,
+    },
 }
 # Generic radial characteristic radii (in) of the step-profile response.
-_RES_RADIUS_IN = {"shallow": 10.0, "medium": 30.0, "deep": 80.0}
+_RES_RADIUS_IN = {"micro": 4.0, "shallow": 10.0, "medium": 30.0, "deep": 80.0}
 _DI_GRID_IN = np.geomspace(6.0, 120.0, 48)
 _DI_ASSUMED_IN = 35.0
 
@@ -507,18 +522,20 @@ def _solve_step_profile(cond: Dict[str, np.ndarray], di_grid: np.ndarray):
 
 
 def invert_invasion_profile(
-    rt, rm=None, rxo=None, *, res_tool: str = "induction"
+    rt, rm=None, rxo=None, *, rs=None, res_tool: str = "induction"
 ) -> Dict[str, np.ndarray]:
-    """Invert deep/medium/shallow resistivity for Rt, Rxo and invasion diameter.
+    """Invert deep/medium/shallow/micro resistivity for Rt, Rxo and invasion diameter.
 
     For induction/propagation tools, solves a conductivity-space step-profile
     ``C_k = (1 - J_k(di)) Ct + J_k(di) Cxo``. For laterolog tools
     (``res_tool="laterolog"``), solves the series resistivity-space step-profile
     ``R_k = (1 - J_k(di)) Rt + J_k(di) Rxo`` with ``J_k = 1 - exp(-(di/r_k)^2)``.
-    With three curves di is searched on a grid; with two curves di is fixed at
-    35 in (state 2). Samples that cannot be inverted keep the measured deep value
-    (state 3). Returns ``rt``, ``rxo``, ``di_in``, ``misfit`` (RMS relative
-    residual) and ``state`` (0 none, 1 inverted, 2 assumed di, 3 failed).
+    When both ``rs`` (shallow mandrel, 10 in) and ``rxo`` (microresistivity pad,
+    4 in) are supplied, all four radial channels constrain the step profile.
+    With three or four curves di is searched on a grid; with two curves di is
+    fixed at 35 in (state 2). Samples that cannot be inverted keep the measured
+    deep value (state 3). Returns ``rt``, ``rxo``, ``di_in``, ``misfit`` (RMS
+    relative residual) and ``state`` (0 none, 1 inverted, 2 assumed di, 3 failed).
     """
     use_res_space = str(res_tool or "induction").strip().lower() == "laterolog"
     rt_arr = np.clip(np.asarray(rt, dtype=float), 1e-3, 1e5)
@@ -526,7 +543,12 @@ def invert_invasion_profile(
     curves = {"deep": rt_arr}
     if rm is not None:
         curves["medium"] = np.clip(np.asarray(rm, dtype=float), 1e-3, 1e5)
-    if rxo is not None:
+    if rs is not None and rxo is not None:
+        curves["shallow"] = np.clip(np.asarray(rs, dtype=float), 1e-3, 1e5)
+        curves["micro"] = np.clip(np.asarray(rxo, dtype=float), 1e-3, 1e5)
+    elif rs is not None:
+        curves["shallow"] = np.clip(np.asarray(rs, dtype=float), 1e-3, 1e5)
+    elif rxo is not None:
         curves["shallow"] = np.clip(np.asarray(rxo, dtype=float), 1e-3, 1e5)
     out = {
         "rt": rt_arr.copy(),
@@ -541,6 +563,7 @@ def invert_invasion_profile(
     count = avail.sum(axis=0)
     names = list(curves)
     for cnt, grid, ok_state in (
+        (4, _DI_GRID_IN, 1),
         (3, _DI_GRID_IN, 1),
         (2, np.array([_DI_ASSUMED_IN]), 2),
     ):
@@ -575,9 +598,13 @@ def invert_invasion_profile(
             work = {nm: w_arr[need_inv] for nm, w_arr in work_all.items()}
             wt, wxo, di, mis = _solve_step_profile(work, grid)
             wd = work["deep"]
-            w_shal = work["shallow"] if "shallow" in work else work["medium"]
-            max_wt_dec = 0.75 if cnt == 3 else 0.35
-            max_wxo_dec = 0.85 if cnt == 3 else 0.50
+            w_shal = (
+                work["micro"]
+                if "micro" in work
+                else (work["shallow"] if "shallow" in work else work["medium"])
+            )
+            max_wt_dec = 0.75 if cnt >= 3 else 0.35
+            max_wxo_dec = 0.85 if cnt >= 3 else 0.50
             with np.errstate(divide="ignore", invalid="ignore"):
                 plausible = (
                     np.isfinite(wt)
@@ -1288,7 +1315,25 @@ def apply_environmental_corrections(
     inv_flag = inv_profile = None
     res_mismatch = np.zeros(n, dtype=bool)
     rc = resistivity_curves or {}
-    deep_col = rc.get("deep") or ("RT" if "RT" in out_df.columns else None)
+    deep_col = rc.get("deep") or _first_col(
+        out_df,
+        (
+            "RT",
+            "RD",
+            "RDEP",
+            "RDEEP",
+            "LLD",
+            "RILD",
+            "ILD",
+            "AT90",
+            "AF90",
+            "AHT90",
+            "HRLT",
+            "HRLD",
+            "RESD",
+            "RLA5",
+        ),
+    )
     if deep_col and deep_col in out_df.columns:
         res_mismatch = np.full(n, res_tool == "laterolog") & is_oil
         if "RT" in skip_set:
@@ -1299,11 +1344,51 @@ def apply_environmental_corrections(
             )
         else:
             med_col = rc.get("medium") or _first_col(
-                out_df, ("RM", "ILM", "RMED", "RLA3")
+                out_df,
+                (
+                    "RM",
+                    "RMED",
+                    "ILM",
+                    "RILM",
+                    "LLM",
+                    "RLA3",
+                    "RLA4",
+                    "AT60",
+                    "AT30",
+                    "AHT60",
+                    "AHT30",
+                    "LL8",
+                    "M2R6",
+                    "RESM",
+                ),
+            )
+            micro_col = (
+                rc.get("rxo")
+                or rc.get("micro")
+                or _first_col(
+                    out_df,
+                    ("RXO", "RXOZ", "MSFL", "RMLL", "MLL", "MCFL", "MICRO", "RFOC"),
+                )
             )
             sha_col = rc.get("shallow") or _first_col(
-                out_df, ("RXO", "MSFL", "RSHAL", "RS", "RLA1")
+                out_df,
+                (
+                    "RS",
+                    "RSHAL",
+                    "RSHA",
+                    "LLS",
+                    "SFL",
+                    "RLA1",
+                    "RLL3",
+                    "AT10",
+                    "AHT10",
+                    "AT20",
+                    "AHT20",
+                    "RESS",
+                ),
             )
+            if micro_col and sha_col and micro_col == sha_col:
+                sha_col = None
             g0 = _RES_HOLE_G0[res_tool]
             rm_t = mud["rm"]
 
@@ -1319,9 +1404,26 @@ def apply_environmental_corrections(
 
             deep_bh = _bh(deep_col, "deep")
             med_bh = _bh(med_col, "medium") if med_col else None
-            sha_bh = _bh(sha_col, "shallow") if sha_col else None
+            if micro_col and sha_col:
+                sha_bh = _bh(sha_col, "shallow")
+                micro_bh = _bh(micro_col, "micro")
+                both_fin = np.isfinite(sha_bh) & np.isfinite(micro_bh)
+                if both_fin.any() and np.allclose(
+                    sha_bh[both_fin], micro_bh[both_fin], rtol=1e-6, atol=1e-6
+                ):
+                    sha_bh = None
+                    micro_bh = _bh(micro_col, "shallow")
+            elif micro_col:
+                sha_bh = None
+                micro_bh = _bh(micro_col, "shallow")
+            elif sha_col:
+                sha_bh = None
+                micro_bh = _bh(sha_col, "shallow")
+            else:
+                sha_bh = None
+                micro_bh = None
             inv = invert_invasion_profile(
-                deep_bh, rm=med_bh, rxo=sha_bh, res_tool=res_tool
+                deep_bh, rm=med_bh, rxo=micro_bh, rs=sha_bh, res_tool=res_tool
             )
             flag_arr = np.zeros(n, dtype=int)
             done = np.isin(inv["state"], (1, 2))
@@ -1333,7 +1435,11 @@ def apply_environmental_corrections(
             rt_solved = np.where(
                 (inv["state"] == 2) & (inv_flag == 0), deep_bh, inv["rt"]
             )
-            rxo_fallback = sha_bh if sha_bh is not None else np.full(n, np.nan)
+            rxo_fallback = (
+                micro_bh
+                if micro_bh is not None
+                else (sha_bh if sha_bh is not None else np.full(n, np.nan))
+            )
             rxo_clean = np.where(inv_flag > 0, inv["rxo"], rxo_fallback)
             di_clean = np.where(inv_flag > 0, inv["di_in"], np.nan)
             phi_for_inv = (

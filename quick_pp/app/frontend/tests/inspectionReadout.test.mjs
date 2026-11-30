@@ -86,6 +86,25 @@ test('inspection boxes show available HC-corrected values only when the overlay 
 		wellData.curves.POTA = [0.01, 0.02, 0.03];
 		assert.equal(wellData.getReadoutAtDepth(1050).POTA, 0.02);
 		assert.match(render(LogTrackCanvas).body, /POTA[\s\S]*?0\.02[\s\S]*?%/);
+
+		// Track 2 should display RXO (and RXO_EST) alongside RT, RM, and RS in both header and readout
+		wellData.curves = {
+			DEPT: [1000, 1050, 1100],
+			RT: [35.0, 42.5, 38.0],
+			RM: [18.0, 21.0, 19.5],
+			RS: [9.5, 11.2, 10.1],
+			RXO: [3.8, 4.25, 4.0],
+			RXO_EST: [3.6, 4.1, 3.9]
+		};
+		workbench.cursorDepth = 1050;
+		const resHtml = render(LogTrackCanvas).body;
+		assert.match(resHtml, /RXO \/ EST/);
+		const track2 = resHtml.slice(resHtml.indexOf('T2 · RES'), resHtml.indexOf('T3 · POR LOGS'));
+		assert.match(track2, />RT<[\s\S]*?42\.50/);
+		assert.match(track2, />RM<[\s\S]*?21\.00/);
+		assert.match(track2, />RS<[\s\S]*?11\.20/);
+		assert.match(track2, />RXO<[\s\S]*?4\.25/);
+		assert.match(track2, />RXO_EST<[\s\S]*?4\.10/);
 	} finally {
 		await server.close();
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;

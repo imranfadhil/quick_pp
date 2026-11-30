@@ -654,9 +654,88 @@ export function buildEnvCorrQcPlot(opts: BuildEnvCorrQcPlotOptions): {
 	const bsHit = firstCurve(curves, ['BS', 'ENV_BS', 'BIT', 'BITSIZE']);
 	const drhoHit = firstCurve(curves, ['DRHO', 'HDRA', 'DCOR']);
 	const grRawHit = firstCurve(curves, ['GR']);
-	const rtRawHit = firstCurve(curves, ['RT', 'RD', 'RDEP', 'LLD']);
-	const rmedHit = firstCurve(curves, ['RM', 'ILM', 'RMED', 'RLA3']);
-	const rxoHit = firstCurve(curves, ['RXO', 'MSFL', 'RSHAL', 'RS', 'RLA1']);
+	const rtRawHit = firstCurve(curves, [
+		'RT',
+		'RD',
+		'RDEP',
+		'RDEEP',
+		'LLD',
+		'RILD',
+		'ILD',
+		'AT90',
+		'AF90',
+		'AHT90',
+		'HRLT',
+		'HRLD',
+		'RESD',
+		'RLA5'
+	]);
+	const rmedHit = firstCurve(curves, [
+		'RM',
+		'RMED',
+		'ILM',
+		'RILM',
+		'LLM',
+		'RLA3',
+		'RLA4',
+		'AT60',
+		'AT30',
+		'AHT60',
+		'AHT30',
+		'LL8',
+		'M2R6',
+		'RESM'
+	]);
+	const microRxoHit = firstCurve(curves, [
+		'RXO',
+		'RXOZ',
+		'MSFL',
+		'RMLL',
+		'MLL',
+		'MCFL',
+		'MICRO',
+		'RFOC'
+	]);
+	const rawRshalHit = firstCurve(curves, [
+		'RS',
+		'RSHAL',
+		'RSHA',
+		'LLS',
+		'SFL',
+		'RLA1',
+		'RLL3',
+		'AT10',
+		'AHT10',
+		'AT20',
+		'AHT20',
+		'RESS'
+	]);
+	const isSameSeries = (
+		a: Array<number | null> | undefined,
+		b: Array<number | null> | undefined
+	): boolean => {
+		if (!a || !b || a.length !== b.length) return false;
+		let compared = 0;
+		for (let i = 0; i < a.length; i++) {
+			const va = a[i];
+			const vb = b[i];
+			const fa = isFiniteNum(va);
+			const fb = isFiniteNum(vb);
+			if (fa !== fb) return false;
+			if (fa && fb) {
+				compared++;
+				if (Math.abs((va as number) - (vb as number)) > 1e-6 * Math.max(1, Math.abs(va as number))) {
+					return false;
+				}
+			}
+		}
+		return compared > 0;
+	};
+	const rshalHit =
+		rawRshalHit && (!microRxoHit || !isSameSeries(rawRshalHit.values, microRxoHit.values))
+			? rawRshalHit
+			: null;
+	const rxoHit = microRxoHit ?? rshalHit;
 	const nphiRawHit = firstCurve(curves, ['NPHI']);
 	const rhobRawHit = firstCurve(curves, ['RHOB']);
 	const dtRawHit = firstCurve(curves, ['DTC', 'DT']);
@@ -1287,7 +1366,10 @@ export function buildEnvCorrQcPlot(opts: BuildEnvCorrQcPlotOptions): {
 			addRibbon('x', wallSeries, regHigh, reg.fill, reg.label);
 		}
 
-		// Tool radial characteristic diameters (Shallow 10", Medium 30", Deep 80")
+		// Tool radial characteristic diameters (Micro 4" if both RXO & RS, Shallow 10", Medium 30", Deep 80")
+		if (microRxoHit && rshalHit) {
+			addRefLine('x', 4, '#D97706', 'dot', 1.0);
+		}
 		for (const [dTool, dColor] of [
 			[10, '#0D9488'],
 			[30, '#2563EB'],
@@ -1427,6 +1509,30 @@ export function buildEnvCorrQcPlot(opts: BuildEnvCorrQcPlotOptions): {
 				color: '#2563EB',
 				dash: 'dashdot',
 				width: 1.05
+			});
+		}
+		if (rshalHit && microRxoHit) {
+			trackRTraces.push({
+				arr: mapSlots((idx) => {
+					const v = rshalHit.values[idx];
+					return isFiniteNum(v) && v > 0 ? v : null;
+				}),
+				name: `${rshalHit.name} (shal)`,
+				color: '#0D9488',
+				dash: 'dot',
+				width: 1.05
+			});
+		}
+		if (rxoHit && rxoEstArr?.some(isFiniteNum)) {
+			trackRTraces.push({
+				arr: mapSlots((idx) => {
+					const v = rxoHit.values[idx];
+					return isFiniteNum(v) && v > 0 ? v : null;
+				}),
+				name: `${rxoHit.name} (raw)`,
+				color: microRxoHit ? '#D97706' : '#0D9488',
+				dash: microRxoHit ? 'dashdot' : 'dot',
+				width: 1.1
 			});
 		}
 		if (rxoBestSeries.some((v) => v !== null)) {
@@ -1974,6 +2080,34 @@ export function buildEnvCorrQcPlot(opts: BuildEnvCorrQcPlotOptions): {
 				}
 			}
 
+			if (rshalHit && microRxoHit) {
+				const rshalSeries = mapSlots((idx) => {
+					const v = rshalHit.values[idx];
+					return isFiniteNum(v) && v > 0 ? v : null;
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${rshalHit.name} (shal)`,
+					x: rshalSeries,
+					y: yDisplay,
+					customdata: customIdx,
+					xaxis: xref,
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#0D9488', width: 1.05, dash: 'dot' },
+					opacity: 0.78,
+					showlegend: true,
+					hovertemplate: `${rshalHit.name}: %{x:.3g} Ω·m<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+				});
+				for (const v of rshalSeries) {
+					if (v !== null) {
+						if (v < minPosVal) minPosVal = v;
+						if (v > maxPosVal) maxPosVal = v;
+					}
+				}
+			}
+
 			if (rxoHit) {
 				const rxoSeries = mapSlots((idx) => {
 					const v = rxoHit.values[idx];
@@ -1982,14 +2116,18 @@ export function buildEnvCorrQcPlot(opts: BuildEnvCorrQcPlotOptions): {
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: `${rxoHit.name} (shal)`,
+					name: microRxoHit ? `${rxoHit.name} (rxo)` : `${rxoHit.name} (shal)`,
 					x: rxoSeries,
 					y: yDisplay,
 					customdata: customIdx,
 					xaxis: xref,
 					yaxis: 'y',
 					connectgaps: false,
-					line: { color: '#0D9488', width: 1.05, dash: 'dot' },
+					line: {
+						color: microRxoHit ? '#D97706' : '#0D9488',
+						width: 1.05,
+						dash: microRxoHit ? 'dashdot' : 'dot'
+					},
 					opacity: 0.8,
 					showlegend: true,
 					hovertemplate: `${rxoHit.name}: %{x:.3g} Ω·m<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`

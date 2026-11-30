@@ -55,7 +55,7 @@ class FluidDensityConfig(BaseModel):
     )
     rxo_curve: Optional[str] = Field(
         default=None,
-        description="Shallow resistivity curve mnemonic (e.g. MSFL, RXOZ). None disables Tier 1.",
+        description="Flushed-zone/shallow resistivity mnemonic (e.g. RXO, MSFL, RXOZ, RXO_EST). None/'AUTO' auto-selects available Rxo; 'NONE' disables Tier 1.",
     )
     rt_curve: Optional[str] = Field(
         default="RT",

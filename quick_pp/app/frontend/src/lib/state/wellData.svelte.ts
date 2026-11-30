@@ -733,7 +733,31 @@ class WellDataState {
 		// 5. Mnemonic aliasing when the raw source curve is also present in the well
 		// (e.g. RT renamed from RDEEP; RDEEP is kept as raw curve in data)
 		if (up === 'RT') {
-			const rawCandidate = ['RDEEP', 'RTRUE', 'RD', 'LLD', 'ILD', 'HRLD', 'AT90'].find(
+			const rawCandidate = ['RDEEP', 'RTRUE', 'RD', 'LLD', 'ILD', 'HRLD', 'AT90', 'RLA5'].find(
+				(r) => r !== up && Boolean(this.curves[r])
+			);
+			if (rawCandidate) {
+				return { edited: true, reason: 'renamed', source: rawCandidate };
+			}
+		}
+		if (up === 'RM') {
+			const rawCandidate = ['RMED', 'ILM', 'RILM', 'LLM', 'RLA3', 'AT30', 'AT60'].find(
+				(r) => r !== up && Boolean(this.curves[r])
+			);
+			if (rawCandidate) {
+				return { edited: true, reason: 'renamed', source: rawCandidate };
+			}
+		}
+		if (up === 'RS') {
+			const rawCandidate = ['RSHAL', 'RSHA', 'LLS', 'SFL', 'RLA1', 'AT10'].find(
+				(r) => r !== up && Boolean(this.curves[r])
+			);
+			if (rawCandidate) {
+				return { edited: true, reason: 'renamed', source: rawCandidate };
+			}
+		}
+		if (up === 'RXO') {
+			const rawCandidate = ['MSFL', 'RXOZ', 'RMLL', 'MLL', 'MCFL', 'RFOC'].find(
 				(r) => r !== up && Boolean(this.curves[r])
 			);
 			if (rawCandidate) {
@@ -4918,12 +4942,27 @@ class WellDataState {
 			'CALI',
 			'BS',
 			'RT',
+			'RT_ENV_CORR',
 			'RD',
 			'RDEP',
+			'RDEEP',
+			'LLD',
 			'RM',
 			'RMED',
+			'ILM',
+			'RLA3',
 			'RS',
 			'RSHAL',
+			'RSHA',
+			'LLS',
+			'SFL',
+			'RLA1',
+			'RXO',
+			'RXOZ',
+			'MSFL',
+			'RMLL',
+			'MLL',
+			'RXO_EST',
 			'RT_MOD',
 			'NPHI',
 			'RHOB',

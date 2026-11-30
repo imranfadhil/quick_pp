@@ -310,6 +310,24 @@
 	});
 
 	const DTC_ALIASES = ['DTC', 'DT', 'DTCO', 'AC', 'DT4P'] as const;
+	const RXO_ALIASES = ['RXO', 'RXOZ', 'MSFL', 'RMLL', 'MLL', 'MCFL', 'MICRO', 'RFOC'] as const;
+
+	let hasRxo = $derived.by(() => {
+		for (const mnem of RXO_ALIASES) {
+			const arr = wellData.curves[mnem];
+			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
+				return true;
+			}
+		}
+		return false;
+	});
+
+	let hasRxoEst = $derived.by(() => {
+		const arr = wellData.curves['RXO_EST'];
+		return Boolean(
+			arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)
+		);
+	});
 
 	let hasDtc = $derived.by(() => {
 		for (const mnem of DTC_ALIASES) {
@@ -1542,7 +1560,8 @@
 		}
 
 		// Track 2 (xaxis2): Resistivity (Log 0.2 - 2000 ohm.m)
-		// Industry standard: Deep (RT, solid red), Medium (RM, dashed blue), Shallow (RS, dotted teal)
+		// Industry standard 4-curve radial array:
+		// Deep (RT, solid red), Medium (RM, dashed blue), Shallow (RS, dotted teal), Flushed-Zone (RXO, dash-dot amber)
 		const resistivitySpecs: Array<{
 			primary: string;
 			aliases: string[];
@@ -1552,27 +1571,79 @@
 		}> = [
 			{
 				primary: 'RT',
-				aliases: ['RD', 'RDEP', 'RDEEP', 'LLD', 'RILD'],
+				aliases: [
+					'RD',
+					'RDEP',
+					'RDEEP',
+					'LLD',
+					'RILD',
+					'ILD',
+					'AT90',
+					'AF90',
+					'AHT90',
+					'HRLT',
+					'HRLD',
+					'RESD',
+					'RLA5'
+				],
 				color: PETRO_COLORS.rt,
 				dash: 'solid',
 				width: 1.4
 			},
 			{
 				primary: 'RM',
-				aliases: ['RMED', 'RILM', 'ILM', 'LLM', 'LL8', 'M2R6'],
+				aliases: [
+					'RMED',
+					'RILM',
+					'ILM',
+					'LLM',
+					'LL8',
+					'M2R6',
+					'AT60',
+					'AT30',
+					'AHT60',
+					'AHT30',
+					'RLA3',
+					'RLA4',
+					'RESM'
+				],
 				color: PETRO_COLORS.rm,
 				dash: '4px,2px',
 				width: 1.3
 			},
 			{
 				primary: 'RS',
-				aliases: ['RSHAL', 'RSHA', 'RXO', 'RXOZ', 'MSFL', 'RMLL', 'RFOC', 'SFL', 'LLS'],
+				aliases: [
+					'RSHAL',
+					'RSHA',
+					'LLS',
+					'SFL',
+					'RLL3',
+					'RLA1',
+					'AT10',
+					'AHT10',
+					'AT20',
+					'AHT20',
+					'RESS'
+				],
 				color: PETRO_COLORS.rs,
 				dash: 'dot',
+				width: 1.25
+			},
+			{
+				primary: 'RXO',
+				aliases: ['RXOZ', 'MSFL', 'RMLL', 'MLL', 'MCFL', 'MICRO', 'RFOC'],
+				color: PETRO_COLORS.rxo,
+				dash: 'dashdot',
 				width: 1.25
 			}
 		];
 
+		const resolvedRes: Array<{
+			spec: (typeof resistivitySpecs)[number];
+			activeMnem: string;
+			arr: Array<number | null>;
+		}> = [];
 		for (const spec of resistivitySpecs) {
 			let activeMnem = spec.primary;
 			let arr = pick(spec.primary);
@@ -1587,21 +1658,46 @@
 				}
 			}
 			if (arr.some((v) => v !== null && v > 0)) {
-				const dimForTs = tsOverlayActive && spec.primary !== 'RT';
-				const arrDec = decimateSvg(arr);
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: activeMnem,
-					x: arrDec.map((v) => (v !== null && v > 0 ? v : null)),
-					y: svgDepth,
-					xaxis: 'x2',
-					yaxis: 'y',
-					opacity: dimForTs ? 0.22 : 1.0,
-					line: { color: spec.color, width: spec.width, dash: spec.dash },
-					hovertemplate: `${activeMnem}: %{x:.2f} ohm.m<extra></extra>`
-				});
+				resolvedRes.push({ spec, activeMnem, arr });
 			}
+		}
+
+		// Deduplicate legacy alias copies where RS was cloned identically from RXO
+		const rxoEntry = resolvedRes.find((r) => r.spec.primary === 'RXO');
+		for (const item of resolvedRes) {
+			if (item.spec.primary === 'RS' && rxoEntry) {
+				let same = true;
+				let compared = 0;
+				for (let k = 0; k < item.arr.length; k++) {
+					const a = item.arr[k];
+					const b = rxoEntry.arr[k];
+					if (a !== null && b !== null) {
+						compared++;
+						if (Math.abs(a - b) > 1e-6 * Math.max(1, Math.abs(a))) {
+							same = false;
+							break;
+						}
+					} else if (a !== b) {
+						same = false;
+						break;
+					}
+				}
+				if (same && compared > 0) continue;
+			}
+			const dimForTs = tsOverlayActive && item.spec.primary !== 'RT';
+			const arrDec = decimateSvg(item.arr);
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: item.activeMnem,
+				x: arrDec.map((v) => (v !== null && v > 0 ? v : null)),
+				y: svgDepth,
+				xaxis: 'x2',
+				yaxis: 'y',
+				opacity: dimForTs ? 0.22 : 1.0,
+				line: { color: item.spec.color, width: item.spec.width, dash: item.spec.dash },
+				hovertemplate: `${item.activeMnem}: %{x:.2f} ohm.m<extra></extra>`
+			});
 		}
 
 		const rtEnvCorr = pick('RT_ENV_CORR');
@@ -1616,6 +1712,22 @@
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.rt, width: 1.7, dash: 'dash' },
 				hovertemplate: 'RT_ENV_CORR: %{x:.2f} ohm.m<extra></extra>'
+			});
+		}
+
+		const rxoEst = pick('RXO_EST');
+		if (showEnvCorrections && rxoEst.some((v) => v !== null && v > 0)) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'RXO_EST',
+				x: decimateSvg(rxoEst).map((v) => (v !== null && v > 0 ? v : null)),
+				y: svgDepth,
+				xaxis: 'x2',
+				yaxis: 'y',
+				opacity: tsOverlayActive ? 0.22 : 0.9,
+				line: { color: PETRO_COLORS.rxoEst, width: 1.35, dash: '3px,2px' },
+				hovertemplate: 'RXO_EST: %{x:.2f} ohm.m<extra></extra>'
 			});
 		}
 
@@ -3243,6 +3355,14 @@
 		'RDEEP',
 		'LLD',
 		'RILD',
+		'ILD',
+		'AT90',
+		'AF90',
+		'AHT90',
+		'HRLT',
+		'HRLD',
+		'RESD',
+		'RLA5',
 		'RM',
 		'RMED',
 		'RILM',
@@ -3250,16 +3370,34 @@
 		'LLM',
 		'LL8',
 		'M2R6',
+		'AT60',
+		'AT30',
+		'AHT60',
+		'AHT30',
+		'RLA3',
+		'RLA4',
+		'RESM',
 		'RS',
 		'RSHAL',
 		'RSHA',
+		'RLL3',
+		'RLA1',
+		'AT10',
+		'AHT10',
+		'AT20',
+		'AHT20',
+		'RESS',
+		'SFL',
+		'LLS',
 		'RXO',
 		'RXOZ',
 		'MSFL',
 		'RMLL',
+		'MLL',
+		'MCFL',
+		'MICRO',
 		'RFOC',
-		'SFL',
-		'LLS',
+		'RXO_EST',
 		'RT_MOD',
 		'NPHI',
 		'RHOB',
@@ -4344,16 +4482,18 @@
 						></div>
 					</div>
 
-					<!-- Dimmed RM / RS & Log Decade Ticks -->
+					<!-- Dimmed RM / RS / RXO & Log Decade Ticks -->
 					<div class="flex flex-col">
 						<div
 							class="mono-num flex items-center justify-between text-[7.5px] leading-none font-medium whitespace-nowrap opacity-45"
 						>
 							<span style="color: {PETRO_COLORS.rm}">RM</span>
 							<span class="font-sans text-[7.5px] text-slate-500"
-								>RM / RS (dimmed)</span
+								>RM / RS{hasRxo ? ' / RXO' : ''} (dimmed)</span
 							>
-							<span style="color: {PETRO_COLORS.rs}">RS</span>
+							<span style="color: {hasRxo ? PETRO_COLORS.rxo : PETRO_COLORS.rs}"
+								>{hasRxo ? 'RXO' : 'RS'}</span
+							>
 						</div>
 						<div
 							class="mono-num relative h-2.5 w-full text-[7px] font-medium text-slate-500"
@@ -4389,7 +4529,7 @@
 						></div>
 					</div>
 
-					<!-- Shallow Resistivity: RS (dotted teal) + Log Decade Ticks -->
+					<!-- Shallow Resistivity: RS (dotted teal) -->
 					<div class="flex flex-col">
 						<div
 							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
@@ -4403,22 +4543,48 @@
 							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dotted"
 							style="border-color: {PETRO_COLORS.rs}"
 						></div>
-						<div
-							class="mono-num relative h-2.5 w-full text-[7px] font-medium text-slate-500"
-						>
-							{#each [[1, '1'], [10, '10'], [100, '100'], [1000, '1k']] as [val, lbl]}
-								{@const pct =
-									((Math.log10(Number(val)) - Math.log10(0.2)) /
-										(Math.log10(2000) - Math.log10(0.2))) *
-									100}
-								<span
-									style="left: {pct}%;"
-									class="absolute bottom-0 -translate-x-1/2 leading-none"
+					</div>
+
+					{#if hasRxo || (showEnvCorrections && hasRxoEst)}
+						<!-- Flushed-Zone Resistivity: RXO / RXO_EST (dash-dot amber) -->
+						<div class="flex flex-col">
+							<div
+								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+								style="color: {hasRxo ? PETRO_COLORS.rxo : PETRO_COLORS.rxoEst}"
+							>
+								<span>0.2</span>
+								<span class="font-sans text-[8px] font-bold"
+									>{hasRxo
+										? showEnvCorrections && hasRxoEst
+											? 'RXO / EST ►'
+											: 'RXO (Ω·m) ►'
+										: 'RXO_EST ►'}</span
 								>
-									{lbl}
-								</span>
-							{/each}
+								<span>2000</span>
+							</div>
+							<div
+								class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
+								style="border-color: {hasRxo ? PETRO_COLORS.rxo : PETRO_COLORS.rxoEst}"
+							></div>
 						</div>
+					{/if}
+
+					<!-- Log Decade Ticks -->
+					<div
+						class="mono-num relative h-2.5 w-full text-[7px] font-medium text-slate-500"
+					>
+						{#each [[1, '1'], [10, '10'], [100, '100'], [1000, '1k']] as [val, lbl]}
+							{@const pct =
+								((Math.log10(Number(val)) - Math.log10(0.2)) /
+									(Math.log10(2000) - Math.log10(0.2))) *
+								100}
+							<span
+								style="left: {pct}%;"
+								class="absolute bottom-0 -translate-x-1/2 leading-none"
+							>
+								{lbl}
+							</span>
+						{/each}
 					</div>
 
 					{#if showToc && wellData.curves['DELTA_LOG_R']?.some((v) => v !== null)}
@@ -5224,9 +5390,22 @@
 						<div class="flex items-center justify-between">
 							<span class="font-bold" style="color: {PETRO_COLORS.rt}">RT</span>
 							<span class="mono-num font-semibold"
-								>{fmtNum(readout.RT ?? readout.RD ?? readout.RDEP, 2)}</span
+								>{fmtNum(
+									readout.RT ?? readout.RD ?? readout.RDEP ?? readout.RDEEP ?? readout.LLD,
+									2
+								)}</span
 							>
 						</div>
+						{#if showEnvCorrections && readout.RT_ENV_CORR !== null && readout.RT_ENV_CORR !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold" style="color: {PETRO_COLORS.rt}"
+									>RT_ENV</span
+								>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.RT_ENV_CORR, 2)}</span
+								>
+							</div>
+						{/if}
 						{#if tsOverlayActive && readout.RT_MOD !== null && readout.RT_MOD !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold" style="color: {PETRO_COLORS.rtMod}"
@@ -5237,19 +5416,52 @@
 								>
 							</div>
 						{/if}
-						{#if (readout.RM ?? readout.RMED) !== null && (readout.RM ?? readout.RMED) !== undefined}
+						{#if (readout.RM ?? readout.RMED ?? readout.ILM ?? readout.RLA3) !== null && (readout.RM ?? readout.RMED ?? readout.ILM ?? readout.RLA3) !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold" style="color: {PETRO_COLORS.rm}">RM</span>
 								<span class="mono-num font-semibold"
-									>{fmtNum(readout.RM ?? readout.RMED, 2)}</span
+									>{fmtNum(readout.RM ?? readout.RMED ?? readout.ILM ?? readout.RLA3, 2)}</span
 								>
 							</div>
 						{/if}
-						{#if (readout.RS ?? readout.RSHAL) !== null && (readout.RS ?? readout.RSHAL) !== undefined}
+						{#if (readout.RS ?? readout.RSHAL ?? readout.RSHA ?? readout.LLS ?? readout.SFL ?? readout.RLA1) !== null && (readout.RS ?? readout.RSHAL ?? readout.RSHA ?? readout.LLS ?? readout.SFL ?? readout.RLA1) !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold" style="color: {PETRO_COLORS.rs}">RS</span>
 								<span class="mono-num font-semibold"
-									>{fmtNum(readout.RS ?? readout.RSHAL, 2)}</span
+									>{fmtNum(
+										readout.RS ??
+											readout.RSHAL ??
+											readout.RSHA ??
+											readout.LLS ??
+											readout.SFL ??
+											readout.RLA1,
+										2
+									)}</span
+								>
+							</div>
+						{/if}
+						{#if (readout.RXO ?? readout.RXOZ ?? readout.MSFL ?? readout.RMLL ?? readout.MLL) !== null && (readout.RXO ?? readout.RXOZ ?? readout.MSFL ?? readout.RMLL ?? readout.MLL) !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold" style="color: {PETRO_COLORS.rxo}">RXO</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(
+										readout.RXO ??
+											readout.RXOZ ??
+											readout.MSFL ??
+											readout.RMLL ??
+											readout.MLL,
+										2
+									)}</span
+								>
+							</div>
+						{/if}
+						{#if showEnvCorrections && readout.RXO_EST !== null && readout.RXO_EST !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold" style="color: {PETRO_COLORS.rxoEst}"
+									>RXO_EST</span
+								>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.RXO_EST, 2)}</span
 								>
 							</div>
 						{/if}

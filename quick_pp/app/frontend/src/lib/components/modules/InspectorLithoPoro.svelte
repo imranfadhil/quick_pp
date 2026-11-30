@@ -435,6 +435,42 @@
 		}
 	});
 
+	const RXO_FLUID_DENSITY_CANDIDATES = [
+		'RXO',
+		'RXOZ',
+		'MSFL',
+		'RXO_EST',
+		'RMLL',
+		'MLL',
+		'MCFL',
+		'RS',
+		'RSHA',
+		'RSHAL',
+		'LLS',
+		'SFL',
+		'RLA1'
+	] as const;
+
+	const availableRxoCurves = $derived.by(() =>
+		RXO_FLUID_DENSITY_CANDIDATES.filter((c) => {
+			const arr = wellData.curves[c];
+			return Boolean(
+				arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)
+			);
+		})
+	);
+	const autoRxoCurve = $derived(availableRxoCurves[0] ?? null);
+
+	$effect(() => {
+		const sel = workbench.lithoParams.fluidDensityRxoCurve;
+		if (sel && sel !== 'NONE') {
+			const arr = wellData.curves[sel];
+			if (!arr || !arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
+				workbench.lithoParams.fluidDensityRxoCurve = '';
+			}
+		}
+	});
+
 	const derivedFiltrateSalinity = $derived.by(() => {
 		const r = Number(workbench.lithoParams.fluidDensityRmf);
 		if (!Number.isFinite(r) || r <= 0) return null;
@@ -1343,11 +1379,12 @@
 							onchange={() => executeLithoPoro(false)}
 							class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 						>
-							<option value="">None — use Sw^c</option>
-							{#each ['RXO', 'RXOZ', 'MSFL', 'RSHA', 'RSHAL', 'LLS', 'SFL'] as curve}
-								{#if wellData.curves[curve]}
-									<option value={curve}>{curve}</option>
-								{/if}
+							<option value=""
+								>Auto ({autoRxoCurve ? autoRxoCurve : 'Sw^c'})</option
+							>
+							<option value="NONE">None — use Sw^c</option>
+							{#each availableRxoCurves as curve}
+								<option value={curve}>{curve}</option>
 							{/each}
 						</select>
 					</div>

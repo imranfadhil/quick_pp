@@ -22,7 +22,20 @@
 	// Keep selectedQaqcCurve valid and auto-toggle log scale for resistivity/permeability
 	$effect(() => {
 		const c = workbench.selectedQaqcCurve;
-		if (c === 'RT' || c === 'PERM' || c === 'CPERM' || c === 'RT_ENV_CORR') {
+		if (
+			c === 'RT' ||
+			c === 'RM' ||
+			c === 'RS' ||
+			c === 'RXO' ||
+			c === 'RMED' ||
+			c === 'RSHAL' ||
+			c === 'MSFL' ||
+			c === 'RXOZ' ||
+			c === 'RXO_EST' ||
+			c === 'PERM' ||
+			c === 'CPERM' ||
+			c === 'RT_ENV_CORR'
+		) {
 			workbench.mwQaqcLogScale = true;
 		} else if (c === 'GR' || c === 'NPHI' || c === 'RHOB' || c === 'DTC' || c === 'CALI') {
 			workbench.mwQaqcLogScale = false;
@@ -945,7 +958,7 @@
 								bind:value={aliasTargetCurve}
 								class="mono-num h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-semibold"
 							>
-								{#each STANDARD_RAW_CURVES as std}
+								{#each [...STANDARD_RAW_CURVES, 'RM', 'RS', 'RXO'] as std}
 									<option value={std}>{std}</option>
 								{/each}
 							</select>

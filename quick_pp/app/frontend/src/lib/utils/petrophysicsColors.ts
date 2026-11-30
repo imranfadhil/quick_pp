@@ -71,6 +71,8 @@ export const PETRO_COLORS = {
 	rt: '#DC2626',
 	rm: '#2563EB',
 	rs: '#0D9488',
+	rxo: '#D97706',
+	rxoEst: '#B45309',
 	rmed: '#2563EB',
 	rshal: '#0D9488',
 	rtMod: '#9333EA',
@@ -489,6 +491,42 @@ export const STANDARD_CURVE_META: Record<string, CurveMeta> = {
 		min: 0.2,
 		max: 2000,
 		color: PETRO_COLORS.rs,
+		logScale: true
+	},
+	RXO: {
+		mnemonic: 'RXO',
+		label: 'Flushed-Zone Resistivity',
+		unit: 'ohm.m',
+		min: 0.2,
+		max: 2000,
+		color: PETRO_COLORS.rxo,
+		logScale: true
+	},
+	RXOZ: {
+		mnemonic: 'RXOZ',
+		label: 'Flushed-Zone Resistivity',
+		unit: 'ohm.m',
+		min: 0.2,
+		max: 2000,
+		color: PETRO_COLORS.rxo,
+		logScale: true
+	},
+	MSFL: {
+		mnemonic: 'MSFL',
+		label: 'Micro-Spherically Focused Resistivity',
+		unit: 'ohm.m',
+		min: 0.2,
+		max: 2000,
+		color: PETRO_COLORS.rxo,
+		logScale: true
+	},
+	RXO_EST: {
+		mnemonic: 'RXO_EST',
+		label: 'Inverted Flushed-Zone Resistivity',
+		unit: 'ohm.m',
+		min: 0.2,
+		max: 2000,
+		color: PETRO_COLORS.rxoEst,
 		logScale: true
 	},
 	RMED: {

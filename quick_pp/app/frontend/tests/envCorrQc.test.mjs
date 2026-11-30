@@ -255,6 +255,24 @@ test('buildEnvCorrQcPlot supports 3-track invasion profile mode with di, resisti
 	for (const ft of invPlot.traces.filter((t) => t.fill && t.fill !== 'none')) {
 		assert.equal(ft.fill, 'toself');
 	}
+
+	// Verify 4-curve well (RT + RM + RS + RXO + RXO_EST) shows distinct RS (shal) and RXO (raw) traces
+	const fourCurvePlot = buildEnvCorrQcPlot({
+		curves: { ...curves, RS: [7.5, 6.8, 8.2, 7.9] },
+		depthsMeters: depths,
+		indices: [0, 1, 2, 3],
+		depthUnit: 'm',
+		viewMode: 'invasion',
+		trackFilter: 'all',
+		showSigma: true,
+		showFluidRes: false,
+		envParams: baseParams
+	});
+	const fourNames = fourCurvePlot.traces.map((t) => t.name).filter(Boolean);
+	assert.ok(fourNames.includes('RM (med)'));
+	assert.ok(fourNames.includes('RS (shal)'));
+	assert.ok(fourNames.includes('RXO (raw)'));
+	assert.ok(fourNames.includes('RXO_EST'));
 });
 
 test('ENV_BS resolves auto-detected bit size when raw BS curve is absent', () => {

@@ -873,8 +873,34 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 	const shcInvArr = curves['SHC_INV'];
 	const vshGrArr = resolveVshGrCurve(curves);
 	const grHit = firstCurve(curves, ['GR', 'CGR', 'SGR']);
-	const rtHit = firstCurve(curves, ['RT_ENV_CORR', 'RT', 'RD', 'RDEP', 'LLD']);
-	const rxoHit = firstCurve(curves, ['RXO', 'MSFL', 'RXO_EST', 'RSHAL', 'RS']);
+	const rtHit = firstCurve(curves, [
+		'RT_ENV_CORR',
+		'RT',
+		'RD',
+		'RDEP',
+		'RDEEP',
+		'LLD',
+		'RILD',
+		'ILD',
+		'AT90',
+		'AHT90',
+		'RLA5'
+	]);
+	const rxoHit = firstCurve(curves, [
+		'RXO',
+		'RXOZ',
+		'MSFL',
+		'RXO_EST',
+		'RMLL',
+		'MLL',
+		'MCFL',
+		'RS',
+		'RSHAL',
+		'RSHA',
+		'LLS',
+		'SFL',
+		'RLA1'
+	]);
 	const coalArr = firstCurve(curves, ['COAL_FLAG', 'VCOAL'])?.values ?? null;
 	const badholeArr = firstCurve(curves, ['BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG'])?.values ?? null;
 	const rhoHArr = curves['RHO_H_APP'] ?? curves['RHO_H'];

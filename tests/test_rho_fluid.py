@@ -667,3 +667,49 @@ def test_env_outputs_wire_into_continuous_rho_fluid_sxo_hc_and_multi_mineral_pef
     )
     assert all(v is None for v in mm_res["data"]["PEF_RECONSTRUCTED"])
     assert np.allclose(mm_res["data"]["VSAND"], 1.0, atol=0.05)
+
+
+def test_continuous_rho_fluid_auto_selects_raw_rxo_and_honors_explicit_none():
+    """rxo_curve=None auto-selects raw RXO/MSFL; rxo_curve='NONE' explicitly disables Tier 1."""
+    import pandas as pd
+
+    from quick_pp.app.backend.schemas.fluid_density import FluidDensityConfig
+    from quick_pp.app.backend.services.workspace import _compute_continuous_rho_fluid
+    from quick_pp.porosity import RHO_FL_TIER_SW_FALLBACK
+
+    n = 10
+    tvd = np.full(n, 2400.0)
+    df = pd.DataFrame(
+        {
+            "DEPTH": tvd,
+            "TVD": tvd,
+            "RHOB": np.full(n, 2.25),
+            "RT": np.full(n, 50.0),
+            "RXO": np.full(n, 4.5),
+            "RXO_EST": np.full(n, 4.2),
+        }
+    )
+
+    cfg_auto = FluidDensityConfig(
+        mode="iterative_sxo",
+        mud_type="WBM",
+        rmf_surface=0.30,
+        rxo_curve=None,
+        rt_curve="RT",
+    )
+    res_auto = _compute_continuous_rho_fluid(
+        df=df, depth=df["DEPTH"], rhob_v=df["RHOB"].to_numpy(), rho_ma=np.full(n, RHO_MA), cfg=cfg_auto
+    )
+    assert np.all(res_auto["RHO_FL_TIER"] == RHO_FL_TIER_RXO)
+
+    cfg_none = FluidDensityConfig(
+        mode="iterative_sxo",
+        mud_type="WBM",
+        rmf_surface=0.30,
+        rxo_curve="NONE",
+        rt_curve="RT",
+    )
+    res_none = _compute_continuous_rho_fluid(
+        df=df, depth=df["DEPTH"], rhob_v=df["RHOB"].to_numpy(), rho_ma=np.full(n, RHO_MA), cfg=cfg_none
+    )
+    assert np.all(res_none["RHO_FL_TIER"] == RHO_FL_TIER_SW_FALLBACK)

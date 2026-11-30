@@ -928,10 +928,40 @@ def _compute_continuous_rho_fluid(
         vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
         return vals if np.isfinite(vals).any() else None
 
-    rxo = _curve(cfg.rxo_curve)
-    if rxo is None:
-        rxo = _curve("RXO_EST")
+    rxo_req = (cfg.rxo_curve or "").strip().upper()
+    if rxo_req == "NONE":
+        rxo = None
+    elif rxo_req and rxo_req != "AUTO":
+        rxo = _curve(cfg.rxo_curve)
+    else:
+        rxo = None
+        for cand in (
+            "RXO",
+            "RXOZ",
+            "MSFL",
+            "RXO_EST",
+            "RMLL",
+            "MLL",
+            "MCFL",
+            "RS",
+            "RSHAL",
+            "RSHA",
+            "LLS",
+            "SFL",
+            "RLA1",
+        ):
+            rxo = _curve(cand)
+            if rxo is not None:
+                break
     rt = _curve(cfg.rt_curve)
+    if rt is None:
+        for cand in (
+            "RT_ENV_CORR",
+            *Config.CANONICAL_CURVE_ALIASES.get("RT", ("RT",)),
+        ):
+            rt = _curve(cand)
+            if rt is not None:
+                break
 
     # Downhole Rw for the Sw fallback.
     if cfg.rw is not None and cfg.rw > 0:
@@ -4070,9 +4100,45 @@ def workspace_hc_correction(
                     0.60,
                 )
                 rxo_col = next(
-                    (c for c in ("RXO", "MSFL", "RXO_EST") if c in df.columns), None
+                    (
+                        c
+                        for c in (
+                            "RXO",
+                            "RXOZ",
+                            "MSFL",
+                            "RXO_EST",
+                            "RMLL",
+                            "MLL",
+                            "MCFL",
+                            "RS",
+                            "RSHAL",
+                            "RSHA",
+                            "LLS",
+                            "SFL",
+                            "RLA1",
+                        )
+                        if c in df.columns
+                        and (
+                            pd.to_numeric(df.loc[valid_mask, c], errors="coerce") > 0
+                        ).any()
+                    ),
+                    None,
                 )
                 rmf_col = "ENV_RMF" if "ENV_RMF" in df.columns else None
+                rt_fallback_col = next(
+                    (
+                        c
+                        for c in (
+                            "RT_ENV_CORR",
+                            *Config.CANONICAL_CURVE_ALIASES.get("RT", ("RT",)),
+                        )
+                        if c in df.columns
+                        and (
+                            pd.to_numeric(df.loc[valid_mask, c], errors="coerce") > 0
+                        ).any()
+                    ),
+                    None,
+                )
                 if rxo_col and rmf_col:
                     rxo_v = pd.to_numeric(
                         df.loc[valid_mask, rxo_col], errors="coerce"
@@ -4086,9 +4152,9 @@ def workspace_hc_correction(
                             0.0,
                             1.0,
                         )
-                elif "RT" in df.columns and "ENV_RW" in df.columns:
+                elif rt_fallback_col and "ENV_RW" in df.columns:
                     rt_v = pd.to_numeric(
-                        df.loc[valid_mask, "RT"], errors="coerce"
+                        df.loc[valid_mask, rt_fallback_col], errors="coerce"
                     ).to_numpy(dtype=float)
                     rw_v = pd.to_numeric(
                         df.loc[valid_mask, "ENV_RW"], errors="coerce"
