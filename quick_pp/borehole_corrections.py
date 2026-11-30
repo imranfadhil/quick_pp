@@ -130,6 +130,10 @@ def _wrap(result, template):
     return result
 
 
+# Mass fraction of elemental potassium (K) in KCl (39.0983 / 74.5513)
+K_FRACTION_IN_KCL = 39.0983 / 74.5513
+
+
 def gr_borehole_correction(
     gr,
     cali,
@@ -140,18 +144,24 @@ def gr_borehole_correction(
     mu: float = 0.055,
     reference_hole_in=None,
     mud_potassium_pct=0.0,
+    mud_kcl_pct=0.0,
 ):
-    """Correct gamma ray for mud attenuation over the borehole annulus.
+    """Correct gamma ray for borehole KCl potassium and mud attenuation.
+
+    Borehole ``40K`` signal originates in the mud annulus and is subtracted
+    before applying the formation mud-attenuation multiplier:
+    ``GR_corr = max(0, (GR_raw - GR_K_mud) * exp(exponent))``.
+
+    ``mud_potassium_pct`` is elemental ``% K`` (~16 API per ``% K`` scaled by
+    fractional annulus area). ``mud_kcl_pct`` is ``% KCl`` by weight, converted
+    to elemental ``% K`` via ``K_FRACTION_IN_KCL = 0.5244`` (~8.4 API per
+    ``% KCl``).
 
     The attenuation exponent is ``mu * geom * (rho_mud * (d_hole - d_tool) -
-    rho_ref * (d_ref - d_tool))`` (cm, g/cc). By default the reference hole is the
-    bit size at 9 ppg, so a gauge hole in 9 ppg mud is unchanged; pass
+    rho_ref * (d_ref - d_tool))`` (cm, g/cc). By default the reference hole is
+    the bit size at 9 ppg, so a gauge hole in 9 ppg mud is unchanged; pass
     ``reference_hole_in`` (for example the tool calibration hole) to reference a
-    fixed hole instead.
-
-    ``mud_potassium_pct`` (KCl mud) removes the potassium contribution, roughly
-    ``16 API per % K`` for a gauge hole, scaled by the fractional annulus volume.
-    The factor is clipped to [0.5, 2.5].
+    fixed hole instead. The attenuation factor is clipped to [0.5, 2.5].
     """
     gr_arr = np.asarray(gr, dtype=float)
     cali_arr = np.asarray(cali, dtype=float)
@@ -173,15 +183,17 @@ def gr_borehole_correction(
         * (rho_mud * (d_hole - tool_diameter) - rho_mud_ref * (d_ref - tool_diameter))
     )
     cf = np.clip(np.exp(exponent), 0.5, 2.5)
-    corr = gr_arr * cf
 
-    k_pct = np.asarray(mud_potassium_pct, dtype=float)
+    k_pct = np.maximum(np.asarray(mud_potassium_pct, dtype=float), 0.0) + (
+        K_FRACTION_IN_KCL * np.maximum(np.asarray(mud_kcl_pct, dtype=float), 0.0)
+    )
+    gr_net = gr_arr
     if np.any(k_pct > 0):
         annulus = np.clip(
             (d_hole**2 - tool_diameter**2) / np.maximum(d_hole**2, 1e-6), 0.0, 1.0
         )
-        corr = corr - 16.0 * k_pct * annulus
-    corr = np.maximum(0.0, corr)
+        gr_net = gr_arr - 16.0 * k_pct * annulus
+    corr = np.maximum(0.0, gr_net * cf)
     return _wrap(corr, gr)
 
 
@@ -789,8 +801,9 @@ def apply_environmental_corrections(
     is_oil = mud["is_oil"]
     kcl_arr = np.asarray(mud.get("kcl_pct", np.zeros(n, dtype=float)), dtype=float)
     barite_arr = np.asarray(mud.get("barite", np.zeros(n, dtype=bool)), dtype=bool)
-    eff_kcl_pct = (
-        np.where(kcl_arr > 0, kcl_arr, float(gr_mud_potassium_pct))
+    eff_kcl_pct = np.where(kcl_arr > 0, kcl_arr, 0.0) if np.any(kcl_arr > 0) else 0.0
+    eff_k_pct = (
+        np.where(kcl_arr > 0, 0.0, float(gr_mud_potassium_pct))
         if np.any(kcl_arr > 0)
         else float(gr_mud_potassium_pct)
     )
@@ -801,11 +814,11 @@ def apply_environmental_corrections(
     )
     if np.any(barite_arr):
         notes.append(
-            "Barite-weighted mud flagged on hole section: PEF unreliable and mudcake density elevated (~2.0 g/cc)."
+            "Barite-weighted mud flagged: PEF unreliable and mudcake density elevated (~2.0 g/cc)."
         )
     if np.any(kcl_arr > 0):
         notes.append(
-            f"KCl mud potassium correction applied from hole section (up to {float(np.nanmax(kcl_arr)):.1f}%)."
+            f"KCl mud potassium correction applied (up to {float(np.nanmax(kcl_arr)):.1f}% KCl)."
         )
     mw_ppg = mud["mud_weight_ppg"].copy()
     if isinstance(mud_weight, str) and mud_weight in out_df.columns:
@@ -910,7 +923,8 @@ def apply_environmental_corrections(
             "tool_diameter": profile.gr_tool_diameter_in,
             "tool_position": profile.gr_position,
             "mu": profile.gr_mu,
-            "mud_potassium_pct": eff_kcl_pct,
+            "mud_potassium_pct": eff_k_pct,
+            "mud_kcl_pct": eff_kcl_pct,
         }
         corr = gr_borehole_correction(**base)
         sig = _perturbation_sigma(

@@ -158,6 +158,9 @@ class Environment:
     default_mud_type: str = "WBM"
     default_mud_weight_ppg: float = 9.0
     default_mud_salinity_ppm: float = 0.0
+    default_kcl_pct: float = 0.0
+    default_barite: bool = False
+    default_filtrate_density: Optional[float] = None
     formation_salinity_ppm: float = 35000.0
     assumptions: List[str] = field(default_factory=list)
     # which model inputs were explicit (not defaulted); drives uncertainty
@@ -258,8 +261,19 @@ class Environment:
         rm = np.full(n, np.nan)
         rmf = np.full(n, np.nan)
         rmc = np.full(n, np.nan)
-        kcl = np.zeros(n, dtype=float)
-        barite = np.zeros(n, dtype=bool)
+        kcl = np.full(n, max(float(self.default_kcl_pct or 0.0), 0.0), dtype=float)
+        barite = np.full(n, bool(self.default_barite), dtype=bool)
+        filtrate_density = np.full(
+            n,
+            float(self.default_filtrate_density)
+            if (
+                self.default_filtrate_density is not None
+                and np.isfinite(self.default_filtrate_density)
+                and self.default_filtrate_density > 0
+            )
+            else np.nan,
+            dtype=float,
+        )
         t = np.asarray(temp_c, dtype=float) * np.ones(n)
         bit_set = np.zeros(n, dtype=bool)
         for iv in self.mud_program:
@@ -274,8 +288,10 @@ class Environment:
             oil[sel] = iv.mud_type != "WBM"
             if iv.salinity_ppm is not None:
                 sal[sel] = iv.salinity_ppm
-            if iv.kcl_pct is not None and iv.kcl_pct > 0:
-                kcl[sel] = float(iv.kcl_pct)
+            if iv.filtrate_density is not None and iv.filtrate_density > 0:
+                filtrate_density[sel] = float(iv.filtrate_density)
+            if iv.kcl_pct is not None:
+                kcl[sel] = max(float(iv.kcl_pct), 0.0)
             if iv.barite is not None:
                 barite[sel] = bool(iv.barite)
             for arr, val, tmeas in (
@@ -314,6 +330,7 @@ class Environment:
             "rmf_known": rmf_known | fill_rmf,
             "kcl_pct": kcl,
             "barite": barite,
+            "filtrate_density": filtrate_density,
         }
 
 
@@ -446,10 +463,41 @@ def environment_from_config(
     if bs is not None and bs > 0:
         env.default_bit_size_in = bs
         env.explicit["bit_size"] = True
-    ms = _num(cfg.get("mud_salinity_ppm"))
+    ms = _num(
+        cfg.get(
+            "mud_salinity_ppm",
+            cfg.get("mud_filtrate_salinity", cfg.get("mud_salinity")),
+        )
+    )
     if ms is not None:
         env.default_mud_salinity_ppm = ms
         env.explicit["mud_salinity"] = True
+    kcl_val = _num(cfg.get("kcl_pct", cfg.get("mud_kcl_pct", cfg.get("kcl"))))
+    if kcl_val is not None and kcl_val >= 0:
+        env.default_kcl_pct = float(kcl_val)
+        env.explicit["kcl_pct"] = True
+    barite_raw = cfg.get("barite", cfg.get("has_barite"))
+    if barite_raw is not None:
+        if isinstance(barite_raw, bool):
+            env.default_barite = barite_raw
+            env.explicit["barite"] = True
+        else:
+            b_str = str(barite_raw).strip().lower()
+            if b_str in ("1", "true", "yes", "y", "barite", "t"):
+                env.default_barite = True
+                env.explicit["barite"] = True
+            elif b_str in ("0", "false", "no", "n", "f"):
+                env.default_barite = False
+                env.explicit["barite"] = True
+    fden_val = _num(
+        cfg.get(
+            "filtrate_density",
+            cfg.get("obm_base_density", cfg.get("mud_filtrate_density")),
+        )
+    )
+    if fden_val is not None and fden_val > 0:
+        env.default_filtrate_density = float(fden_val)
+        env.explicit["filtrate_density"] = True
     fs = _num(cfg.get("formation_salinity_ppm"))
     if fs is not None:
         env.formation_salinity_ppm = fs
@@ -502,6 +550,12 @@ def environment_from_config(
                 rmf_temp_c=_mud_temp_c("rmf_temp"),
                 rmc=_num(cfg.get("rmc")),
                 rmc_temp_c=_mud_temp_c("rmc_temp"),
+                salinity_ppm=env.default_mud_salinity_ppm
+                if env.explicit.get("mud_salinity")
+                else None,
+                filtrate_density=env.default_filtrate_density,
+                kcl_pct=env.default_kcl_pct if env.explicit.get("kcl_pct") else None,
+                barite=env.default_barite if env.explicit.get("barite") else None,
             )
         )
     if mt != "WBM":

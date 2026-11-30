@@ -1906,7 +1906,7 @@ def build_default_hole_sections_from_runs(
         return [sec] if sec else []
 
     per_run_secs: List[Dict[str, Any]] = []
-    for _, r in enumerate(well_runs):
+    for _idx, r in enumerate(well_runs):
         sec = build_default_hole_section_from_metadata(
             r.get("metadata") or primary_meta,
             df=r.get("well_data"),

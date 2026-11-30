@@ -326,3 +326,161 @@ def test_estimate_continuous_rho_fluid_rmf_fallback():
     )
     assert np.all(result["SALINITY_PPM"] > 100_000.0)
     assert np.all(result["RHO_MF"] > 1.0)
+
+
+def test_workspace_continuous_rho_fluid_arps_rmf_and_salinity_bateman_konen():
+    """Verify _compute_continuous_rho_fluid uses Arps Rmf(T) and Bateman-Konen Rmf(salinity, T)."""
+    import pandas as pd
+
+    from quick_pp.app.backend.schemas.fluid_density import FluidDensityConfig
+    from quick_pp.app.backend.services.workspace import _compute_continuous_rho_fluid
+    from quick_pp.environment import arps_resistivity, rw_from_salinity
+
+    n = 10
+    tvd = np.full(n, 2500.0)  # temp = 25 + 30 * 2.5 = 100 degC
+    temp_c = 100.0
+    rhob = np.full(n, 2.30)
+    rxo = np.full(n, 4.0)
+    rt = np.full(n, 40.0)
+    df = pd.DataFrame({"DEPTH": tvd, "TVD": tvd, "RXO": rxo, "RT": rt})
+
+    # Case 1: Surface Rmf=0.25 @ 25 degC must be Arps-corrected to 100 degC (~0.0956 ohm.m)
+    cfg_rmf = FluidDensityConfig(
+        mode="iterative_sxo",
+        mud_type="WBM",
+        rmf_surface=0.25,
+        rmf_meas_temp_c=25.0,
+        rxo_curve="RXO",
+        rt_curve="RT",
+        temp_grad=30.0,
+        surf_temp=25.0,
+    )
+    res_rmf = _compute_continuous_rho_fluid(
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=rhob,
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg_rmf,
+    )
+    expected_rmf_dh = float(arps_resistivity(0.25, 25.0, temp_c))
+    phid_rmf = float(res_rmf["PHID"][0])
+    expected_sxo_arps = float(
+        np.clip(((1.0 * expected_rmf_dh) / (phid_rmf**2 * 4.0)) ** 0.5, 0.0, 1.0)
+    )
+    uncorrected_sxo = float(
+        np.clip(((1.0 * 0.25) / (phid_rmf**2 * 4.0)) ** 0.5, 0.0, 1.0)
+    )
+    assert expected_sxo_arps < uncorrected_sxo - 0.1
+    assert res_rmf["SXO_EST"][0] == pytest.approx(expected_sxo_arps, abs=0.02)
+
+    # Case 2: High-salinity WBM (150,000 ppm) without Rmf must use Bateman-Konen (~0.025 ohm.m),
+    # NOT the broken 0.9 / rho_mf (~0.84 ohm.m) that would saturate Sxo at 1.0.
+    cfg_sal = FluidDensityConfig(
+        mode="iterative_sxo",
+        mud_type="WBM",
+        mud_salinity_ppm=150_000.0,
+        rxo_curve="RXO",
+        rt_curve="RT",
+        temp_grad=30.0,
+        surf_temp=25.0,
+    )
+    res_sal = _compute_continuous_rho_fluid(
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=rhob,
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg_sal,
+    )
+    expected_rmf_sal = float(rw_from_salinity(temp_c, 150_000.0))
+    assert expected_rmf_sal < 0.05
+    assert res_sal["SXO_EST"][0] < 0.85
+
+    # Case 3: WBM Hole Section filtrate_density overrides RHO_MF directly
+    res_hs = _compute_continuous_rho_fluid(
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=rhob,
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg_sal,
+        hole_sections=[
+            {
+                "top": 0.0,
+                "bottom": 4000.0,
+                "mud_type": "WBM",
+                "mud_salinity": 50_000.0,
+                "filtrate_density": 1.12,
+            }
+        ],
+    )
+    assert np.allclose(res_hs["RHO_MF"], 1.12, atol=1e-6)
+
+
+def test_workspace_porosity_auto_routes_pre_hc_rhob_for_continuous_rho_fl(monkeypatch):
+    """Enabling both use_hc_corrected and continuous fluid_density must not double-correct RHOB."""
+    import pandas as pd
+
+    from quick_pp.app.backend.services import workspace as ws_service
+    from quick_pp.app.backend.services.workspace import (
+        WorkspacePorosityRequest,
+        workspace_porosity,
+    )
+
+    n = 15
+    depths = np.linspace(2000.0, 2014.0, n)
+    # Raw gas sand RHOB = 2.1625 (phi=0.25 at rho_fl=0.70); HC-corrected RHOB_HC = 2.2375 (at rho_w=1.0)
+    df = pd.DataFrame(
+        {
+            "DEPTH": depths,
+            "TVD": depths,
+            "GR": np.full(n, 20.0),
+            "NPHI": np.full(n, 0.12),
+            "RHOB": np.full(n, 2.1625),
+            "NPHI_HC": np.full(n, 0.25),
+            "RHOB_HC": np.full(n, 2.2375),
+            "RT": np.full(n, 50.0),
+            "GAS_FLAG": np.full(n, 1.0),
+            "VSAND": np.full(n, 1.0),
+            "VCLAY": np.full(n, 0.0),
+        }
+    )
+    monkeypatch.setattr(
+        ws_service, "_get_filtered_well_df", lambda *args, **kwargs: df.copy()
+    )
+    monkeypatch.setattr(
+        ws_service, "_update_in_memory_well_cache", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        ws_service, "_record_well_model_config", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(ws_service, "_load_well_hole_sections", lambda *args, **kwargs: [])
+
+    payload_base = {
+        "method": "den",
+        "lithology_model": "sand_shale",
+        "fluid_density": {
+            "mode": "iterative_sxo",
+            "mud_type": "WBM",
+            "mud_salinity_ppm": 30000.0,
+            "rt_curve": "RT",
+            "default_shr_gas": 0.25,
+        },
+        "confidence_weighting": False,
+        "use_env_corrected": False,
+        "save": False,
+    }
+    body_raw = workspace_porosity(
+        1,
+        "W-AR",
+        WorkspacePorosityRequest(**{**payload_base, "use_hc_corrected": False}),
+    )
+    body_hc = workspace_porosity(
+        1,
+        "W-AR",
+        WorkspacePorosityRequest(**{**payload_base, "use_hc_corrected": True}),
+    )
+
+    assert body_raw["rho_fl_pre_hc_rerouted"] is False
+    assert body_hc["rho_fl_pre_hc_rerouted"] is True
+    # Auto-routing ensures continuous PHID matches pre-HC RHOB (no double-correction bias!)
+    np.testing.assert_allclose(body_hc["data"]["PHID"], body_raw["data"]["PHID"], atol=1e-5)
+    np.testing.assert_allclose(body_hc["data"]["RHO_FL"], body_raw["data"]["RHO_FL"], atol=1e-5)

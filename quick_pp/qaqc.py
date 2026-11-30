@@ -689,12 +689,24 @@ def invaded_zone_hc_correction(
     best_error = np.full(nphi.shape, np.inf, dtype=float)
     best_angle = np.full(nphi.shape, np.nan, dtype=float)
 
+    # Segesman & Liu (1971) excavation baseline at 100% mud filtrate (S_hi = 0)
+    # so pure water/filtrate zones produce zero hydrocarbon excavation delta.
+    base_excavation = (
+        lithology_coeff
+        * np.maximum(1.0 - hw, 0.0)
+        * (2.0 * phi_dn**2 * hw + 0.04 * phi_dn)
+    )
+
     for saturation in np.linspace(0.0, 1.0, 101):
         mixed_hi = saturation * hh + (1.0 - saturation) * hw
         delta_rhob = coeff_a * phi_dn * saturation
-        delta_nphi = coeff_b * phi_dn * saturation + lithology_coeff * mixed_hi * (
-            2.0 * phi_dn**2 * mixed_hi + 0.04 * phi_dn
+        raw_excavation = (
+            lithology_coeff
+            * np.maximum(1.0 - mixed_hi, 0.0)
+            * (2.0 * phi_dn**2 * mixed_hi + 0.04 * phi_dn)
         )
+        excavation = np.maximum(raw_excavation - base_excavation, 0.0)
+        delta_nphi = coeff_b * phi_dn * saturation + excavation
         candidate_nphi = nphi + delta_nphi
         candidate_rhob = rhob + delta_rhob
         phi, vcl = nd_triangle_coords(

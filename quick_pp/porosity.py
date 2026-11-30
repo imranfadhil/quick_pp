@@ -728,7 +728,9 @@ def solve_continuous_rho_fluid_and_phid(
     mud = str(mud_type).upper()
     is_obm = mud in ("OBM", "SBM")
 
-    default_mf = DEFAULT_OBM_FILTRATE_DENSITY if is_obm else DEFAULT_WBM_FILTRATE_DENSITY
+    default_mf = (
+        DEFAULT_OBM_FILTRATE_DENSITY if is_obm else DEFAULT_WBM_FILTRATE_DENSITY
+    )
     rho_mf_arr = _as_float_array(rho_mf, n_samples, default_mf)
     rho_w_arr = _as_float_array(rho_w, n_samples, 1.02)
     rho_h_arr = _as_float_array(rho_h_app, n_samples, 0.75)
@@ -866,6 +868,7 @@ def estimate_continuous_rho_fluid(
     rmf: float | None = None,
     rmf_temp_c: float = 25.0,
     obm_base_density: float = 0.82,
+    rho_mf_override: np.ndarray | float | None = None,
     rho_w: np.ndarray | float | None = None,
     rho_h_app: np.ndarray | float | None = 0.75,
     rxo: np.ndarray | None = None,
@@ -949,6 +952,10 @@ def estimate_continuous_rho_fluid(
                 n_samples, DEFAULT_WBM_FRESH_SALINITY_PPM, dtype=float
             )
         rho_mf_arr = brine_density(temp_arr, pres_arr, salinity_arr)
+
+    if rho_mf_override is not None:
+        mf_ovr = _as_float_array(rho_mf_override, n_samples, np.nan)
+        rho_mf_arr = np.where(np.isfinite(mf_ovr) & (mf_ovr > 0), mf_ovr, rho_mf_arr)
 
     if rho_w is None:
         rho_w_arr = rho_mf_arr

@@ -392,3 +392,62 @@ def test_mud_program_uses_measured_depth_on_deviated_wells_and_overrides_stale_b
     assert np.isnan(out["ENV_RMF"].iloc[2]) and np.isnan(out["ENV_RMF"].iloc[3])
     # Temperature still uses TVD (20 + 30 * 1.480 = 64.4 C at last sample)
     assert np.isclose(out["ENV_TEMP_C"].iloc[-1], 20.0 + 30.0 * 1.480)
+
+
+def test_gr_kcl_stoichiometry_and_order_of_operations():
+    from quick_pp.borehole_corrections import K_FRACTION_IN_KCL, gr_borehole_correction
+
+    # 5% KCl contains 5 * 0.5244% elemental K -> must match mud_potassium_pct
+    gr_from_kcl = gr_borehole_correction(
+        100.0, cali=11.0, bitsize=8.5, mud_weight=14.0, mud_kcl_pct=5.0
+    )
+    gr_from_k = gr_borehole_correction(
+        100.0,
+        cali=11.0,
+        bitsize=8.5,
+        mud_weight=14.0,
+        mud_potassium_pct=5.0 * K_FRACTION_IN_KCL,
+    )
+    assert gr_from_kcl == pytest.approx(gr_from_k, abs=1e-9)
+
+    # Verify borehole KCl is subtracted BEFORE multiplying by mud attenuation cf (> 1)
+    d_hole, d_tool = 11.0, 3.625
+    annulus = (d_hole**2 - d_tool**2) / d_hole**2
+    k_api = 16.0 * (5.0 * K_FRACTION_IN_KCL) * annulus
+    gr_no_kcl = gr_borehole_correction(
+        100.0, cali=d_hole, bitsize=8.5, mud_weight=14.0, mud_kcl_pct=0.0
+    )
+    cf = gr_no_kcl / 100.0
+    assert cf > 1.0
+    expected_before_att = (100.0 - k_api) * cf
+    assert gr_from_kcl == pytest.approx(expected_before_att, abs=1e-9)
+
+
+def test_environment_from_config_honors_top_level_las_mud_chemistry():
+    df = _well(n=20, cali=10.5).drop(columns=["DRHO"])
+    env_plain = environment_from_config(
+        {"surface_temp": 20.0, "temp_gradient_c_per_km": 30.0, "mud_density": 10.5}
+    )
+    env_hdr = environment_from_config(
+        {
+            "surface_temp": 20.0,
+            "temp_gradient_c_per_km": 30.0,
+            "mud_density": 10.5,
+            "mud_filtrate_salinity": 85000.0,
+            "kcl_pct": 4.0,
+            "barite": True,
+            "mud_filtrate_density": 1.06,
+        }
+    )
+    mud = env_hdr.mud_arrays(df["DEPTH"].to_numpy(), np.full(len(df), 80.0))
+    assert np.allclose(mud["salinity_ppm"], 85000.0)
+    assert np.allclose(mud["kcl_pct"], 4.0)
+    assert mud["barite"].all()
+    assert np.allclose(mud["filtrate_density"], 1.06)
+
+    res_plain = apply_environmental_corrections(df, depth_unit="m", environment=env_plain)
+    res_hdr = apply_environmental_corrections(df, depth_unit="m", environment=env_hdr)
+    assert res_hdr["GR_ENV_CORR"].mean() < res_plain["GR_ENV_CORR"].mean()
+    assert res_hdr["RHOB_ENV_CORR"].mean() < res_plain["RHOB_ENV_CORR"].mean()
+    assert any("Barite-weighted mud" in a for a in res_hdr.attrs["env_assumptions"])
+    assert any("KCl mud potassium" in a for a in res_hdr.attrs["env_assumptions"])

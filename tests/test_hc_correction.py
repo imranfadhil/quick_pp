@@ -93,6 +93,67 @@ def test_invaded_zone_correction_leaves_unflagged_samples_unchanged():
     assert np.isnan(angle[0])
 
 
+@pytest.mark.parametrize("salinity_ppm,rho_mf", [(0.0, 1.0), (100_000.0, 1.06)])
+def test_invaded_zone_excavation_water_zone_null_check(salinity_ppm, rho_mf):
+    """Water-zone point with lithology_coeff=1.0 must select S_hi=0 and stay unchanged."""
+    sal = salinity_ppm / 1_000_000.0
+    hw = rho_mf * (1.0 - sal)
+    phi = 0.28
+    # Clean water-bearing sand on the (SAND, CLAY, (hw, rho_mf)) water line (Vcl = 0)
+    nphi_wet = (1.0 - phi) * SAND[0] + phi * hw
+    rhob_wet = (1.0 - phi) * SAND[1] + phi * rho_mf
+
+    nphi_c, rhob_c, sat, _ = invaded_zone_hc_correction(
+        nphi=np.array([nphi_wet]),
+        rhob=np.array([rhob_wet]),
+        vsh_gr=np.array([0.0]),
+        rho_hc=np.array([0.15]),
+        rho_mf=rho_mf,
+        salinity_ppm=salinity_ppm,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=np.array([True]),
+        lithology_coeff=1.0,
+    )
+    assert sat[0] == pytest.approx(0.0, abs=1e-6)
+    assert nphi_c[0] == pytest.approx(nphi_wet, abs=1e-6)
+    assert rhob_c[0] == pytest.approx(rhob_wet, abs=1e-6)
+
+
+def test_invaded_zone_excavation_positive_in_gas_sand():
+    """Segesman-Liu excavation term adds a realistic positive NPHI shift in gas sands."""
+    nphi_no_ex, rhob_no_ex, sat_no_ex, _ = invaded_zone_hc_correction(
+        nphi=np.array([0.10]),
+        rhob=np.array([2.25]),
+        vsh_gr=np.array([0.0]),
+        rho_hc=np.array([0.15]),
+        rho_mf=1.0,
+        salinity_ppm=0.0,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=np.array([True]),
+        lithology_coeff=0.0,
+    )
+    nphi_ex, rhob_ex, sat_ex, _ = invaded_zone_hc_correction(
+        nphi=np.array([0.10]),
+        rhob=np.array([2.25]),
+        vsh_gr=np.array([0.0]),
+        rho_hc=np.array([0.15]),
+        rho_mf=1.0,
+        salinity_ppm=0.0,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=np.array([True]),
+        lithology_coeff=1.0,
+    )
+    # Gas crossover restored: both NPHI and RHOB increase
+    assert nphi_ex[0] > 0.10
+    assert rhob_ex[0] > 2.25
+    # With excavation included, less S_hi is required to restore NPHI back to the water line
+    assert 0.0 < sat_ex[0] < sat_no_ex[0]
+    assert nphi_ex[0] < nphi_no_ex[0] + 0.05
+
+
 # --------------------------------------------------------------------------- core
 @pytest.mark.parametrize("phi,sg", [(0.25, 0.5), (0.30, 0.8), (0.10, 0.6), (0.05, 0.9)])
 def test_clean_gas_sand_exact_recovery(phi, sg):

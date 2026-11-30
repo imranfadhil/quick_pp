@@ -938,24 +938,20 @@ def _compute_continuous_rho_fluid(
             dtype=float,
         ).ravel()
 
-    # Downhole Rmf for the Tier 1 Archie Sxo.
+    # Downhole Rmf for the Tier 1 Archie Sxo: prefer measured surface Rmf
+    # converted to formation temperature via Arps' equation, else derive from
+    # WBM salinity via Bateman-Konen.
+    from quick_pp.environment import arps_resistivity, rw_from_salinity
+
     rmf_downhole = None
     if mud_type == "WBM":
-        if salinity_ppm is not None:
-            from quick_pp.fluid_type import brine_density
-
-            rho_mf_probe = brine_density(temp_arr, pres_arr, salinity_ppm)
-            rmf_downhole = np.where(
-                rho_mf_probe > 0, 0.9 / np.maximum(rho_mf_probe, 0.5), np.nan
-            )
-        elif rmf_surface is not None and rmf_surface > 0:
+        if rmf_surface is not None and rmf_surface > 0:
             rmf_downhole = np.asarray(
-                estimate_rw_temperature_salinity(
-                    temp_arr, max(salinity_ppm or 0.0, 100.0)
-                )
-                if salinity_ppm
-                else np.full(n, rmf_surface, dtype=float),
-                dtype=float,
+                arps_resistivity(rmf_surface, rmf_temp_c, temp_arr), dtype=float
+            ).ravel()
+        elif salinity_ppm is not None and np.isfinite(salinity_ppm):
+            rmf_downhole = np.asarray(
+                rw_from_salinity(temp_arr, salinity_ppm), dtype=float
             ).ravel()
 
     fluid_zone = _resolve_fluid_zone_array(df, depth, contacts)
@@ -1033,11 +1029,8 @@ def _compute_continuous_rho_fluid(
                 (~is_obm_mask) & (~np.isfinite(rmf_dh_sec)) & np.isfinite(sec_sal)
             )
             if need_rmf_dh.any():
-                rho_mf_p = brine_density(
-                    temp_arr[need_rmf_dh], pres_arr[need_rmf_dh], sec_sal[need_rmf_dh]
-                )
-                rmf_dh_sec[need_rmf_dh] = np.where(
-                    rho_mf_p > 0, 0.9 / np.maximum(rho_mf_p, 0.5), np.nan
+                rmf_dh_sec[need_rmf_dh] = rw_from_salinity(
+                    temp_arr[need_rmf_dh], sec_sal[need_rmf_dh]
                 )
 
             def _run_slice(mask: np.ndarray, m_type: str) -> Dict[str, np.ndarray]:
@@ -1054,14 +1047,11 @@ def _compute_continuous_rho_fluid(
                     )
                 else:
                     obm_in = obm_base
-                rho_w_in = None
-                if m_type == "WBM" and np.isfinite(fden_slice).any():
-                    wbm_brine = brine_density(
-                        temp_arr[mask],
-                        pres_arr[mask],
-                        sal_in if sal_in is not None else 5000.0,
-                    )
-                    rho_w_in = np.where(np.isfinite(fden_slice), fden_slice, wbm_brine)
+                rho_mf_ovr = (
+                    fden_slice
+                    if (m_type == "WBM" and np.isfinite(fden_slice).any())
+                    else None
+                )
                 return estimate_continuous_rho_fluid(
                     rhob=rhob_v[mask],
                     rhoma=rho_ma[mask] if np.ndim(rho_ma) > 0 else rho_ma,
@@ -1073,7 +1063,8 @@ def _compute_continuous_rho_fluid(
                     rmf=None,
                     rmf_temp_c=rmf_temp_c,
                     obm_base_density=obm_in,
-                    rho_w=rho_w_in,
+                    rho_mf_override=rho_mf_ovr,
+                    rho_w=None,
                     rho_h_app=rho_h_app[mask],
                     rxo=rxo[mask] if rxo is not None else None,
                     rt=rt[mask] if rt is not None else None,
@@ -6516,9 +6507,28 @@ def workspace_porosity(
         # Continuous apparent fluid density (RHO_FL) engine. When active it replaces
         # the static density porosity with the iteratively corrected PHID and emits
         # the diagnostic RHO_FL / RHO_MF / SXO_EST / PHID_RAW_100 / RHO_FL_TIER curves.
+        # Auto-route to pre-HC RHOB (RHOB_ENV_CORR / RHOB) when use_hc_corrected is active
+        # so hydrocarbon density is not stripped twice.
         rho_fl_curves: Dict[str, np.ndarray] = {}
+        rho_fl_pre_hc_rerouted = False
         fd_cfg = req.fluid_density
         if fd_cfg is not None and fd_cfg.mode != "static":
+            rho_fl_rhob_v = rhob_v
+            if req.use_hc_corrected:
+                pre_hc_rhob_col = _resolve_log_column(
+                    df,
+                    "RHOB",
+                    use_hc_corrected=False,
+                    use_enhanced=req.use_enhanced_logs,
+                )
+                if pre_hc_rhob_col is not None:
+                    pre_hc_rhob_arr = pd.to_numeric(
+                        df.loc[valid_mask, pre_hc_rhob_col], errors="coerce"
+                    ).to_numpy(dtype=float)
+                    rho_fl_rhob_v = np.where(
+                        np.isfinite(pre_hc_rhob_arr), pre_hc_rhob_arr, rhob_v
+                    )
+                    rho_fl_pre_hc_rerouted = True
             well_header: Dict[str, Any] = {}
             contacts: List[Dict[str, Any]] = []
             try:
@@ -6550,7 +6560,7 @@ def workspace_porosity(
             rho_fl_result = _compute_continuous_rho_fluid(
                 df=df.loc[valid_mask],
                 depth=df.loc[valid_mask, "DEPTH"],
-                rhob_v=rhob_v,
+                rhob_v=rho_fl_rhob_v,
                 rho_ma=rho_ma,
                 cfg=fd_cfg,
                 well_header=well_header,
@@ -7058,6 +7068,7 @@ def workspace_porosity(
             "core_metrics": core_metrics,
             "grain_density_correlation": gdc_provenance,
             "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
+            "rho_fl_pre_hc_rerouted": rho_fl_pre_hc_rerouted,
             "stats": {
                 "PHIT": _curve_summary_stats(phit_s),
                 "PHIE": _curve_summary_stats(phie_s),

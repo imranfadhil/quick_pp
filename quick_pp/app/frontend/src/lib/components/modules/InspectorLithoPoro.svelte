@@ -531,6 +531,7 @@
 						salinity_ppm: lp.fluidSalinityPpm,
 						buffer: lp.hcBuffer,
 						flag_mode: lp.hcFlagMode ?? 'strict',
+						target_mode: 'bulk',
 						vsh_tol: lp.hcVshTol ?? 0.05,
 						gr_clean: lp.gammaSource === 'gr' ? lp.grClean : lp.gammaClean,
 						gr_clay: lp.gammaSource === 'gr' ? lp.grClay : lp.gammaShale,
@@ -1731,11 +1732,11 @@
 			{#if workbench.lithoParams.logCorrectionMode === 'hc'}
 				<div class="my-1.5 rounded-xs border border-emerald-200 bg-emerald-50/70 px-2 py-1 text-[10px] leading-snug text-emerald-950">
 					{#if workbench.lithoParams.hcCorrectionMethod === 'invaded_zone_standard'}
-						Applies the invaded-zone correction equations and selects S<sub>hi</sub> (0–1) in 0.01 increments to match the solid-relative clay fraction to {gammaLabel(workbench.lithoParams)}.
+						Applies the invaded-zone correction equations and selects S<sub>hi</sub> (0–1) in 0.01 increments to match the bulk clay volume to {gammaLabel(workbench.lithoParams)}.
 					{:else if workbench.lithoParams.model === 'ssc'}
-						Shifts HC-flagged <span class="mono-num font-semibold">(NPHI, RHOB)</span> points along the fluid correction angle toward SSC non-sand fraction matching calibrated <span class="mono-num font-semibold">{gammaLabel(workbench.lithoParams)}</span> (<span class="mono-num font-semibold">{fmtNum(gammaEndpoints(workbench.lithoParams).clean, 1)}–{fmtNum(gammaEndpoints(workbench.lithoParams).shale, 1)} gAPI</span>) spanning Sand to Silt line.
+						Shifts HC-flagged <span class="mono-num font-semibold">(NPHI, RHOB)</span> points along the fluid correction angle toward SSC non-sand bulk volume matching calibrated <span class="mono-num font-semibold">{gammaLabel(workbench.lithoParams)}</span> (<span class="mono-num font-semibold">{fmtNum(gammaEndpoints(workbench.lithoParams).clean, 1)}–{fmtNum(gammaEndpoints(workbench.lithoParams).shale, 1)} gAPI</span>) spanning Sand to Silt line.
 					{:else}
-						Shifts HC-flagged <span class="mono-num font-semibold">(NPHI, RHOB)</span> points along the fluid correction angle toward a binary solid-relative clay fraction matching calibrated <span class="mono-num font-semibold">{gammaLabel(workbench.lithoParams)}</span> (<span class="mono-num font-semibold">{fmtNum(gammaEndpoints(workbench.lithoParams).clean, 1)}–{fmtNum(gammaEndpoints(workbench.lithoParams).shale, 1)} gAPI</span>).
+						Shifts HC-flagged <span class="mono-num font-semibold">(NPHI, RHOB)</span> points along the fluid correction angle toward a binary bulk clay volume matching calibrated <span class="mono-num font-semibold">{gammaLabel(workbench.lithoParams)}</span> (<span class="mono-num font-semibold">{fmtNum(gammaEndpoints(workbench.lithoParams).clean, 1)}–{fmtNum(gammaEndpoints(workbench.lithoParams).shale, 1)} gAPI</span>).
 					{/if}
 				</div>
 				<div class="grid grid-cols-2 gap-1">
@@ -1761,7 +1762,7 @@
 				</div>
 				{#if workbench.lithoParams.hcCorrectionMethod === 'invaded_zone_standard'}
 					<div class="mt-1 rounded-xs border border-amber-200 bg-amber-50/70 px-2 py-1 text-[10px] leading-snug text-amber-950">
-						Uses mud-filtrate density/salinity from well metadata and estimates invaded-zone HC saturation in 0.01 increments to best match the binary solid-relative clay fraction to VSH_GR.
+						Uses mud-filtrate density/salinity from well metadata and estimates invaded-zone HC saturation in 0.01 increments to best match the binary bulk clay volume to VSH_GR.
 						{#if wellData.header?.mud_filtrate_density == null || wellData.header?.mud_filtrate_salinity == null}
 							<span class="font-bold"> Set both mud-filtrate properties in Well &amp; Ancillary → Well Header before running.</span>
 						{/if}
@@ -1969,7 +1970,7 @@
 						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 					>
 						<option value="strict">Beyond Clean-Sand Line</option>
-						<option value="vsh_gr">Solid clay &lt; VSH_GR − Tol</option>
+						<option value="vsh_gr">Bulk clay &lt; VSH_GR − Tol</option>
 					</select>
 				</div>
 				{#if workbench.lithoParams.hcFlagMode === 'vsh_gr'}
@@ -2009,7 +2010,7 @@
 							<div>
 								<div class="text-[var(--text-muted)]">ΔNPHI / Δρb</div>
 								<div class="mono-num font-bold text-blue-800">
-									+{fmtNum(hcSummary.mean_dnphi, 3)} / +{fmtNum(hcSummary.mean_drhob, 2)}
+									{hcSummary.mean_dnphi >= 0 ? '+' : ''}{fmtNum(hcSummary.mean_dnphi, 3)} / {hcSummary.mean_drhob >= 0 ? '+' : ''}{fmtNum(hcSummary.mean_drhob, 2)}
 								</div>
 							</div>
 						</div>
