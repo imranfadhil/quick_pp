@@ -17,6 +17,7 @@ export type CrossplotId =
 	| 'curve-depth'
 	| 'depth-alignment-qc'
 	| 'env-corr-qc'
+	| 'hc-corr-qc'
 	| 'temp-pressure'
 	| 'enhanced-vs-raw'
 	| 'mw-distribution'
@@ -99,6 +100,11 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 			steps: ['litho-poro'],
 			autoFor: ['litho-poro']
 		}
+	},
+	{
+		id: 'hc-corr-qc',
+		label: 'NPHI–RHOB HC Correction QC',
+		single: { group: 'Step 3 · Lithology & Porosity', steps: ['litho-poro'] }
 	},
 	{
 		id: 'mn-plot',

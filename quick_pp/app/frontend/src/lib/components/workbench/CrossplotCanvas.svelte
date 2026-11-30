@@ -34,6 +34,11 @@
 		ENV_QC_TRACK_FILTERS
 	} from '$lib/utils/envCorrQc';
 	import {
+		buildHcCorrQcPlot,
+		computeHcCorrQcSummary,
+		type HcQcParamsInput
+	} from '$lib/utils/hcCorrQc';
+	import {
 		buildDepthAlignmentQcPlot,
 		computeDepthAlignmentQcSummary
 	} from '$lib/utils/depthAlignmentQc';
@@ -142,6 +147,10 @@
 				return traces.length > 0
 					? null
 					: 'No borehole or sensor log curves available in the current depth and zone selection.';
+			case 'hc-corr-qc':
+				return traces.length > 0
+					? null
+					: 'No NPHI and RHOB log curves available in the current depth and zone selection.';
 			case 'temp-pressure':
 				return traces.length > 0
 					? null
@@ -887,6 +896,22 @@
 			});
 			envPlot.layout.uirevision = `env-corr-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.envQcViewMode}-${workbench.envQcTrackFilter}-${workbench.envQcShowFluidRes}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 			return { traces: envPlot.traces, layout: envPlot.layout };
+		}
+
+		if (effectiveMode === 'hc-corr-qc') {
+			const hcPlot = buildHcCorrQcPlot({
+				curves: wellData.curves,
+				depthsMeters: deptAll,
+				indices,
+				depthUnit: depthDisplay.unit,
+				viewMode: workbench.hcQcViewMode,
+				impactTrack: workbench.hcQcImpactTrack,
+				showFluidProps: workbench.hcQcShowFluidProps,
+				params: buildHcQcParams(),
+				coreSamples: wellData.coreSamples
+			});
+			hcPlot.layout.uirevision = `hc-corr-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.hcQcViewMode}-${workbench.hcQcImpactTrack}-${workbench.hcQcShowFluidProps}-${workbench.lithoParams.logCorrectionMode}-${workbench.lithoParams.hcCorrectionMethod}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
+			return { traces: hcPlot.traces, layout: hcPlot.layout };
 		}
 
 		if (effectiveMode === 'enhanced-vs-raw') {
@@ -8593,6 +8618,38 @@
 			void workbench.projectId;
 			void workbench.wellId;
 			void wellData.wellLoadGeneration;
+		} else if (mode === 'hc-corr-qc') {
+			void wellData.curves;
+			void wellData.coreSamples;
+			void depthDisplay.unit;
+			void workbench.hcQcViewMode;
+			void workbench.hcQcImpactTrack;
+			void workbench.hcQcShowFluidProps;
+			void workbench.lithoParams.logCorrectionMode;
+			void workbench.lithoParams.hcCorrectionMethod;
+			void workbench.lithoParams.hcFluidMode;
+			void workbench.lithoParams.model;
+			void workbench.lithoParams.drySandNphi;
+			void workbench.lithoParams.drySandRhob;
+			void workbench.lithoParams.drySiltNphi;
+			void workbench.lithoParams.drySiltRhob;
+			void workbench.lithoParams.dryClayNphi;
+			void workbench.lithoParams.dryClayRhob;
+			void workbench.lithoParams.fluidNphi;
+			void workbench.lithoParams.fluidRhob;
+			void workbench.lithoParams.rhoWater;
+			void workbench.lithoParams.rhoHc;
+			void workbench.lithoParams.hiHc;
+			void workbench.lithoParams.hcShaleCutoff;
+			void workbench.lithoParams.enableCoalFlagging;
+			void workbench.lithoParams.coalRhobMax;
+			void workbench.lithoParams.coalNphiMin;
+			void workbench.envCorrParams.useEnvCorrected;
+			void workbench.lithoParams.useNormalizedLogs;
+			void workbench.lithoParams.useEditedLogs;
+			void workbench.projectId;
+			void workbench.wellId;
+			void wellData.wellLoadGeneration;
 		} else if (mode === 'curve-depth') {
 			void wellData.curves;
 			void workbench.selectedQaqcCurve;
@@ -8872,6 +8929,7 @@
 			const depthPlot =
 				(mode === 'depth-alignment-qc' && workbench.depthAlignViewMode === 'drift') ||
 				mode === 'env-corr-qc' ||
+				(mode === 'hc-corr-qc' && workbench.hcQcViewMode !== 'vectors') ||
 				mode === 'temp-pressure' ||
 				mode === 'curve-depth' ||
 				mode === 'sw-comparison' ||
@@ -8892,6 +8950,7 @@
 				!hasTraceColorbar &&
 				mode !== 'depth-alignment-qc' &&
 				mode !== 'env-corr-qc' &&
+				mode !== 'hc-corr-qc' &&
 				mode !== 'temp-pressure'
 			) {
 				layout.legend = {
@@ -9016,6 +9075,7 @@
 								(effectiveMode === 'core-qc' ||
 									effectiveMode === 'vsh-qc' ||
 									effectiveMode === 'env-corr-qc' ||
+									effectiveMode === 'hc-corr-qc' ||
 									effectiveMode === 'temp-pressure') &&
 								typeof pt?.customdata === 'number'
 							) {
@@ -9098,12 +9158,52 @@
 			: null
 	);
 
+	function buildHcQcParams(): HcQcParamsInput {
+		const lp = workbench.lithoParams;
+		return {
+			logCorrectionMode: lp.logCorrectionMode,
+			hcCorrectionMethod: lp.hcCorrectionMethod,
+			hcFluidMode: lp.hcFluidMode,
+			model: lp.model,
+			drySandNphi: lp.drySandNphi,
+			drySandRhob: lp.drySandRhob,
+			drySiltNphi: lp.drySiltNphi,
+			drySiltRhob: lp.drySiltRhob,
+			dryClayNphi: lp.dryClayNphi,
+			dryClayRhob: lp.dryClayRhob,
+			fluidNphi: lp.fluidNphi,
+			fluidRhob: lp.fluidRhob,
+			rhoWater: lp.rhoWater,
+			rhoHc: lp.rhoHc,
+			hiHc: lp.hiHc,
+			hcShaleCutoff: lp.hcShaleCutoff ?? 0.5,
+			enableCoalFlagging: lp.enableCoalFlagging,
+			coalRhobMax: lp.coalRhobMax,
+			coalNphiMin: lp.coalNphiMin,
+			useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
+			useNormalizedLogs: lp.useNormalizedLogs,
+			useRawOriLogs: !lp.useEditedLogs
+		};
+	}
+
 	let envQcSummary = $derived.by(() =>
 		effectiveMode === 'env-corr-qc'
 			? computeEnvCorrQcSummary(
 					wellData.curves,
 					wellData.visibleIndices,
 					workbench.envCorrParams
+				)
+			: null
+	);
+
+	let hcQcSummary = $derived.by(() =>
+		effectiveMode === 'hc-corr-qc'
+			? computeHcCorrQcSummary(
+					wellData.curves,
+					wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
+					wellData.visibleIndices,
+					buildHcQcParams(),
+					wellData.coreSamples
 				)
 			: null
 	);
@@ -9387,6 +9487,92 @@
 						Rw · Rmf · Rm
 					</button>
 				{/if}
+			</div>
+		{/if}
+
+		{#if effectiveMode === 'hc-corr-qc'}
+			<div class="flex flex-wrap items-center gap-1">
+				<div
+					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+				>
+					{#each [
+						['crossover', 'Crossover', 'Before vs. After compatible-scale NPHI–RHOB tracks highlighting gas crossover closure'],
+						['tracks', 'Separate', 'Separate NPHI and RHOB raw-vs-corrected overlays with ±Δ shift ribbons'],
+						['delta', 'Δ Shift', 'Zero-centered ΔNPHI, ΔRHOB, and ΔPHIT/VSH residuals against water-null & shale-guard tolerances'],
+						['vectors', 'Vectors', '2D NPHI vs. RHOB crossplot showing displacement vectors from raw to corrected along the fluid angle']
+					] as [mKey, mLbl, mTip]}
+						<button
+							type="button"
+							title={mTip}
+							onclick={() =>
+								(workbench.hcQcViewMode = mKey as
+									| 'crossover'
+									| 'tracks'
+									| 'delta'
+									| 'vectors')}
+							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.hcQcViewMode ===
+							mKey
+								? 'bg-emerald-700 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{mLbl}
+						</button>
+					{/each}
+				</div>
+				{#if workbench.hcQcViewMode !== 'vectors'}
+					<div
+						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					>
+						{#each [
+							['phit', 'PHIT · Core', 'Show apparent PHIT before/after HC correction with core CPORE overlay'],
+							['vsh', 'VSH_DN', 'Show VSH_DN before/after HC correction compared against VSH_GR']
+						] as [iKey, iLbl, iTip]}
+							<button
+								type="button"
+								title={iTip}
+								onclick={() => (workbench.hcQcImpactTrack = iKey as 'phit' | 'vsh')}
+								class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.hcQcImpactTrack ===
+								iKey
+									? 'bg-teal-700 font-semibold text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{iLbl}
+							</button>
+						{/each}
+					</div>
+				{/if}
+				{#if (workbench.hcQcViewMode === 'crossover' || workbench.hcQcViewMode === 'tracks') && hcQcSummary?.hasDynamicFluid}
+					<button
+						type="button"
+						title="Swap Track 2 between RT / S_hi and dynamic P-T hydrocarbon properties (ρ_hc & HI_hc)"
+						onclick={() => (workbench.hcQcShowFluidProps = !workbench.hcQcShowFluidProps)}
+						class="h-5 rounded-xs border px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors {workbench.hcQcShowFluidProps
+							? 'border-violet-600 bg-violet-50 font-semibold text-violet-800'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					>
+						ρ_hc · HI_hc
+					</button>
+				{/if}
+				<div
+					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					title="Switch bottom QC summary table between Curve Impacts and Petrophysical Regimes"
+				>
+					{#each [
+						['curves', 'Curves'],
+						['regimes', 'Regimes']
+					] as [tKey, tLbl]}
+						<button
+							type="button"
+							onclick={() => (workbench.hcQcSummaryTab = tKey as 'curves' | 'regimes')}
+							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.hcQcSummaryTab ===
+							tKey
+								? 'bg-slate-700 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{tLbl}
+						</button>
+					{/each}
+				</div>
 			</div>
 		{/if}
 
@@ -9993,6 +10179,87 @@
 						{/each}
 					</div>
 				{/if}
+			{/if}
+		</div>
+	{/if}
+
+	{#if effectiveMode === 'hc-corr-qc' && hcQcSummary && hcQcSummary.totalSamples > 0}
+		<div
+			class="mono-num flex shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
+		>
+			<div class="flex flex-wrap items-center gap-x-2.5 text-slate-700">
+				<span
+					class="rounded-xs border px-1.5 py-0 font-sans text-[9.5px] font-semibold {hcQcSummary.activeMode ===
+					'den'
+						? 'border-amber-200 bg-amber-50 text-amber-900'
+						: 'border-emerald-200 bg-emerald-50 text-emerald-900'}"
+				>
+					{hcQcSummary.methodLabel}
+				</span>
+				<span>
+					Flagged: <strong>{hcQcSummary.flaggedPct}%</strong> ({hcQcSummary.flaggedCount})
+				</span>
+				{#if hcQcSummary.hasCorrected && hcQcSummary.flaggedCount > 0}
+					<span class="text-blue-800">
+						ΔNPHI: <strong>{hcQcSummary.meanDnphiHc !== null ? `${hcQcSummary.meanDnphiHc >= 0 ? '+' : ''}${hcQcSummary.meanDnphiHc.toFixed(3)}` : '—'}</strong>
+					</span>
+					<span class="text-red-800">
+						ΔRHOB: <strong>{hcQcSummary.meanDrhobHc !== null ? `${hcQcSummary.meanDrhobHc >= 0 ? '+' : ''}${hcQcSummary.meanDrhobHc.toFixed(3)}` : '—'}</strong>
+					</span>
+					<span class="text-teal-800">
+						ΔPHIT: <strong>{hcQcSummary.meanDphitHc !== null ? `${hcQcSummary.meanDphitHc >= 0 ? '+' : ''}${(hcQcSummary.meanDphitHc * 100).toFixed(1)} p.u.` : '—'}</strong>
+					</span>
+					{#if hcQcSummary.meanEffAngleDeg !== null}
+						<span>
+							θ: <strong>{hcQcSummary.meanEffAngleDeg.toFixed(1)}°</strong>
+						</span>
+					{/if}
+					{#if hcQcSummary.meanShcInv !== null}
+						<span class="text-emerald-800">
+							S<sub>hi</sub>: <strong>{hcQcSummary.meanShcInv.toFixed(2)}</strong>
+						</span>
+					{/if}
+				{/if}
+				{#if hcQcSummary.coalSkippedCount > 0 || hcQcSummary.badholeSkippedCount > 0}
+					<span class="text-[9.5px] text-slate-600">
+						Skipped: {#if hcQcSummary.coalSkippedCount > 0}Coal <strong>{hcQcSummary.coalSkippedCount}</strong>{/if}{#if hcQcSummary.coalSkippedCount > 0 && hcQcSummary.badholeSkippedCount > 0} · {/if}{#if hcQcSummary.badholeSkippedCount > 0}BH <strong>{hcQcSummary.badholeSkippedCount}</strong>{/if}
+					</span>
+				{/if}
+			</div>
+			{#if !hcQcSummary.hasCorrected}
+				<span
+					class="rounded-xs border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-sans text-[9.5px] font-medium text-amber-900"
+				>
+					Raw preview — enable HC or Density Correction in Lithology &amp; Porosity for NPHI_HC / RHOB_HC
+				</span>
+			{:else}
+				<div class="flex flex-wrap items-center gap-x-2 text-[9.5px]">
+					{#if hcQcSummary.coreCount > 0 && hcQcSummary.coreRmseRaw !== null && hcQcSummary.coreRmseHc !== null}
+						<span
+							title={`Core CPORE RMSE (n=${hcQcSummary.coreCount}${hcQcSummary.coreHcCount > 0 ? `, HC n=${hcQcSummary.coreHcCount}: ${hcQcSummary.coreHcRmseRaw?.toFixed(3)} → ${hcQcSummary.coreHcRmseHc?.toFixed(3)}` : ''})`}
+							class="text-slate-700"
+						>
+							Core RMSE: <strong>{hcQcSummary.coreRmseRaw.toFixed(3)}</strong> →
+							<strong
+								class={hcQcSummary.coreRmseHc <= hcQcSummary.coreRmseRaw
+									? 'text-emerald-700'
+									: 'text-amber-700'}
+							>
+								{hcQcSummary.coreRmseHc.toFixed(3)}
+							</strong>
+						</span>
+					{/if}
+					<span
+						title={hcQcSummary.assertions.map((a) => `[${a.status.toUpperCase()}] ${a.label}: ${a.detail}`).join('\n')}
+						class="rounded-xs border px-1.5 py-0 font-sans font-semibold {hcQcSummary.failCount > 0
+							? 'border-red-200 bg-red-50 text-red-800'
+							: hcQcSummary.warnCount > 0
+								? 'border-amber-200 bg-amber-50 text-amber-900'
+								: 'border-emerald-200 bg-emerald-50 text-emerald-800'}"
+					>
+						QC: {hcQcSummary.passCount}/{hcQcSummary.assertions.length} Pass{#if hcQcSummary.warnCount > 0} · {hcQcSummary.warnCount} Warn{/if}{#if hcQcSummary.failCount > 0} · {hcQcSummary.failCount} Fail{/if}
+					</span>
+				</div>
 			{/if}
 		</div>
 	{/if}

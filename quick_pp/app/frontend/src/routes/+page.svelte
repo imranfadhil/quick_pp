@@ -53,6 +53,7 @@
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { isCrossplotAvailable } from '$lib/utils/crossplots';
 	import { computeEnvCorrQcSummary } from '$lib/utils/envCorrQc';
+	import { computeHcCorrQcSummary } from '$lib/utils/hcCorrQc';
 	import { computeDepthAlignmentQcSummary } from '$lib/utils/depthAlignmentQc';
 	import { gammaLabel } from '$lib/utils/lithology';
 	import { buildTempPressurePlot } from '$lib/utils/tempPressureProfile';
@@ -1112,6 +1113,80 @@
 							{ key: 'DOMINANT_REASON', label: 'Dominant Flag' }
 						],
 						rows: eq.rows
+					};
+				}
+			}
+
+			if (workbench.effectiveCrossplot === 'hc-corr-qc') {
+				const lp = workbench.lithoParams;
+				const hq = computeHcCorrQcSummary(
+					wellData.curves,
+					wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
+					wellData.visibleIndices,
+					{
+						logCorrectionMode: lp.logCorrectionMode,
+						hcCorrectionMethod: lp.hcCorrectionMethod,
+						hcFluidMode: lp.hcFluidMode,
+						model: lp.model,
+						drySandNphi: lp.drySandNphi,
+						drySandRhob: lp.drySandRhob,
+						drySiltNphi: lp.drySiltNphi,
+						drySiltRhob: lp.drySiltRhob,
+						dryClayNphi: lp.dryClayNphi,
+						dryClayRhob: lp.dryClayRhob,
+						fluidNphi: lp.fluidNphi,
+						fluidRhob: lp.fluidRhob,
+						rhoWater: lp.rhoWater,
+						rhoHc: lp.rhoHc,
+						hiHc: lp.hiHc,
+						hcShaleCutoff: lp.hcShaleCutoff ?? 0.5,
+						enableCoalFlagging: lp.enableCoalFlagging,
+						coalRhobMax: lp.coalRhobMax,
+						coalNphiMin: lp.coalNphiMin,
+						useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
+						useNormalizedLogs: lp.useNormalizedLogs,
+						useRawOriLogs: !lp.useEditedLogs
+					},
+					wellData.coreSamples
+				);
+				if (hq.totalSamples > 0) {
+					const angleSuffix =
+						hq.meanEffAngleDeg !== null ? ` | θ=${hq.meanEffAngleDeg.toFixed(1)}°` : '';
+					const coreSuffix =
+						hq.coreCount > 0 && hq.coreRmseRaw !== null && hq.coreRmseHc !== null
+							? ` | Core RMSE ${hq.coreRmseRaw.toFixed(3)}→${hq.coreRmseHc.toFixed(3)}`
+							: '';
+					if (workbench.hcQcSummaryTab === 'regimes') {
+						return {
+							title: `NPHI–RHOB ${hq.activeMode === 'den' ? 'Density' : 'HC'} Correction QC Regimes (n=${hq.totalSamples} | ${hq.methodLabel} | QC ${hq.passCount}/${hq.assertions.length} Pass${coreSuffix})`,
+							columns: [
+								{ key: 'REGIME', label: 'Regime' },
+								{ key: 'SAMPLES', label: 'Samples', numeric: true, decimals: 0 },
+								{ key: 'SHARE_PCT', label: 'Share', unit: '%', numeric: true, decimals: 1 },
+								{ key: 'MEAN_DNPHI', label: 'Mean ΔNPHI', unit: 'v/v', numeric: true, decimals: 4 },
+								{ key: 'MEAN_DRHOB', label: 'Mean ΔRHOB', unit: 'g/cc', numeric: true, decimals: 4 },
+								{ key: 'MEAN_DPHIT', label: 'Mean ΔPHIT', unit: 'v/v', numeric: true, decimals: 4 },
+								{ key: 'MEAN_SHI', label: 'Mean S_hi', numeric: true, decimals: 3 },
+								{ key: 'STATUS', label: 'QC' },
+								{ key: 'DETAIL', label: 'Diagnostic Summary' }
+							],
+							rows: hq.regimeRows
+						};
+					}
+					return {
+						title: `NPHI–RHOB ${hq.activeMode === 'den' ? 'Density' : 'HC'} Correction QC Summary (n=${hq.totalSamples} | Flagged ${hq.flaggedPct}%${angleSuffix}${coreSuffix})`,
+						columns: [
+							{ key: 'CURVE', label: 'Curve / Metric' },
+							{ key: 'SAMPLES', label: 'Samples', numeric: true, decimals: 0 },
+							{ key: 'FLAGGED_PCT', label: 'Flagged', unit: '%', numeric: true, decimals: 1 },
+							{ key: 'MEAN_DELTA_HC', label: 'Mean Δ (HC)', numeric: true, decimals: 4 },
+							{ key: 'P95_ABS_DELTA', label: 'P95 |Δ|', numeric: true, decimals: 4 },
+							{ key: 'MAX_ABS_DELTA', label: 'Max |Δ|', numeric: true, decimals: 4 },
+							{ key: 'WATER_MAX_ABS', label: 'Water Max |Δ|', numeric: true, decimals: 4 },
+							{ key: 'OOB_PCT', label: 'OOB', unit: '%', numeric: true, decimals: 1 },
+							{ key: 'UNIT', label: 'Unit' }
+						],
+						rows: hq.curveRows
 					};
 				}
 			}

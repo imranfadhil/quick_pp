@@ -2113,6 +2113,22 @@
 						{/if}
 					</div>
 				{/if}
+				<button
+					type="button"
+					onclick={() => {
+						workbench.crossplotTemplateOverride = 'hc-corr-qc';
+						if (
+							workbench.rightPaneTab === 'grid' ||
+							workbench.rightPaneTab === 'missing'
+						) {
+							workbench.rightPaneTab = 'split';
+						}
+					}}
+					title="Open the NPHI–RHOB HC Correction QC plot (Crossover, Separate Tracks, Δ Shift, Shift Vectors) in the right pane"
+					class="mt-1.5 h-6 w-full rounded-xs border border-emerald-200 bg-emerald-50/80 px-2 text-[10.5px] font-semibold text-emerald-800 hover:bg-emerald-100"
+				>
+					Open NPHI–RHOB HC Correction QC Plot →
+				</button>
 			{:else if workbench.lithoParams.logCorrectionMode === 'den'}
 				<div class="my-1.5 rounded-xs border border-amber-200 bg-amber-50/75 px-2 py-1 text-[10px] leading-snug text-amber-950">
 					Reconstructs <span class="mono-num font-semibold">RHOB</span> from <span class="mono-num font-semibold">NPHI</span> and calibrated <span class="mono-num font-semibold">VSH_GR</span> (<span class="mono-num font-semibold">{fmtNum(workbench.lithoParams.grClean, 1)}–{fmtNum(workbench.lithoParams.grClay, 1)} gAPI</span>) via <span class="mono-num">ΦD = NPHI − (ΦN,sh − ΦD,sh)·VSH_GR</span>. Avoid in gas-excavated sands.
@@ -2225,6 +2241,22 @@
 						</div>
 					</div>
 				{/if}
+				<button
+					type="button"
+					onclick={() => {
+						workbench.crossplotTemplateOverride = 'hc-corr-qc';
+						if (
+							workbench.rightPaneTab === 'grid' ||
+							workbench.rightPaneTab === 'missing'
+						) {
+							workbench.rightPaneTab = 'split';
+						}
+					}}
+					title="Open the NPHI–RHOB Log Correction QC plot in the right pane"
+					class="mt-1.5 h-6 w-full rounded-xs border border-amber-200 bg-amber-50/80 px-2 text-[10.5px] font-semibold text-amber-900 hover:bg-amber-100"
+				>
+					Open NPHI–RHOB Correction QC Plot →
+				</button>
 			{/if}
 		</ParameterSection>
 

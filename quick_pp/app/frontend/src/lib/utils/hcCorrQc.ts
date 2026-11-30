@@ -1,0 +1,2429 @@
+/**
+ * NPHI–RHOB Hydrocarbon / Log Correction QC multi-track plot builder and summary helpers.
+ *
+ * Supports four diagnostic views:
+ * - `crossover`: Side-by-side compatible-scale NPHI/RHOB Before vs. After tracks (showing gas
+ *   crossover closure) flanked by VSH_GR + Guards, RT / SHC_INV (or dynamic ρ_hc · HI_hc), and
+ *   downstream Impact (PHIT + Core CPORE, or VSH_DN vs. VSH_GR).
+ * - `tracks`: Separate NPHI and RHOB raw-vs-corrected overlays with Δ-shift ribbons.
+ * - `delta`: Zero-centered ΔNPHI, ΔRHOB, and ΔPHIT (or VSH_DN_hc − VSH_GR residual) tracks
+ *   against water-zone null and shale non-distortion tolerances.
+ * - `vectors`: 2D NPHI vs. RHOB crossplot with displacement vectors (Raw → Corrected) over the
+ *   SSC / Sand–Shale triangle and fluid correction angle guide lines.
+ */
+
+export type HcQcViewMode = 'crossover' | 'tracks' | 'delta' | 'vectors';
+export type HcQcImpactTrack = 'phit' | 'vsh';
+export type HcQcSummaryTab = 'curves' | 'regimes';
+
+export interface HcQcParamsInput {
+	logCorrectionMode: 'none' | 'hc' | 'den';
+	hcCorrectionMethod: 'crossplot' | 'invaded_zone_standard' | 'sxo_flushed_zone';
+	hcFluidMode: 'constant' | 'dynamic';
+	model: string;
+	drySandNphi: number;
+	drySandRhob: number;
+	drySiltNphi: number;
+	drySiltRhob: number;
+	dryClayNphi: number;
+	dryClayRhob: number;
+	fluidNphi: number;
+	fluidRhob: number;
+	rhoWater: number;
+	rhoHc: number;
+	hiHc: number;
+	hcShaleCutoff: number;
+	enableCoalFlagging: boolean;
+	coalRhobMax: number;
+	coalNphiMin: number;
+	useEnvCorrected?: boolean;
+	useNormalizedLogs?: boolean;
+	useRawOriLogs?: boolean;
+}
+
+export interface HcQcCoreSampleInput {
+	depth?: number | null;
+	porosity?: number | null;
+	CPORE?: number | null;
+	poro?: number | null;
+	sample?: string | null;
+	sample_id?: string | null;
+}
+
+export interface HcQcAssertion {
+	id: string;
+	label: string;
+	status: 'pass' | 'warn' | 'fail';
+	detail: string;
+}
+
+export interface HcQcCurveRow {
+	CURVE: string;
+	SAMPLES: number;
+	FLAGGED_PCT: number;
+	MEAN_DELTA_HC: number | null;
+	P95_ABS_DELTA: number | null;
+	MAX_ABS_DELTA: number | null;
+	WATER_MAX_ABS: number | null;
+	OOB_PCT: number;
+	UNIT: string;
+}
+
+export interface HcQcRegimeRow {
+	REGIME: string;
+	SAMPLES: number;
+	SHARE_PCT: number;
+	MEAN_DNPHI: number | null;
+	MEAN_DRHOB: number | null;
+	MEAN_DPHIT: number | null;
+	MEAN_SHI: number | null;
+	STATUS: string;
+	DETAIL: string;
+}
+
+export interface HcQcSummary {
+	hasCorrected: boolean;
+	activeMode: 'hc' | 'den';
+	methodLabel: string;
+	rawNphiSource: string;
+	rawRhobSource: string;
+	totalSamples: number;
+	flaggedCount: number;
+	flaggedPct: number;
+	coalSkippedCount: number;
+	badholeSkippedCount: number;
+	meanEffAngleDeg: number | null;
+	theoreticalAngleDeg: number | null;
+	meanDnphiHc: number | null;
+	meanDrhobHc: number | null;
+	meanDphitHc: number | null;
+	meanShcInv: number | null;
+	hasShcInv: boolean;
+	hasDynamicFluid: boolean;
+	coreCount: number;
+	coreRmseRaw: number | null;
+	coreRmseHc: number | null;
+	coreHcCount: number;
+	coreHcRmseRaw: number | null;
+	coreHcRmseHc: number | null;
+	passCount: number;
+	warnCount: number;
+	failCount: number;
+	assertions: HcQcAssertion[];
+	curveRows: HcQcCurveRow[];
+	regimeRows: HcQcRegimeRow[];
+}
+
+export interface BuildHcCorrQcPlotOptions {
+	curves: Record<string, Array<number | null> | undefined>;
+	depthsMeters: Array<number | null>;
+	indices: number[];
+	depthUnit: 'm' | 'ft';
+	viewMode: HcQcViewMode;
+	impactTrack: HcQcImpactTrack;
+	showFluidProps: boolean;
+	params: HcQcParamsInput;
+	coreSamples?: HcQcCoreSampleInput[];
+}
+
+const M_TO_FT = 3.280839895013123;
+
+// Limestone-compatible NPHI–RHOB crossover scale:
+// NPHI [0.45 -> -0.15] (span 0.60) maps 1:1 onto RHOB [1.95 -> 2.95] (span 1.00),
+// putting RHOB = 2.71 g/cc right at NPHI = -0.006 ≈ 0.00 v/v.
+const XOVER_NPHI_LEFT = 0.45;
+const XOVER_NPHI_RIGHT = -0.15;
+const XOVER_RHOB_LEFT = 1.95;
+const XOVER_RHOB_RIGHT = 2.95;
+const XOVER_RHOB_TO_NPHI_SCALE =
+	(XOVER_NPHI_LEFT - XOVER_NPHI_RIGHT) / (XOVER_RHOB_RIGHT - XOVER_RHOB_LEFT); // 0.60
+
+function isFiniteNum(v: unknown): v is number {
+	return typeof v === 'number' && Number.isFinite(v);
+}
+
+function firstCurve(
+	curves: Record<string, Array<number | null> | undefined>,
+	names: readonly string[]
+): { name: string; values: Array<number | null> } | null {
+	for (const name of names) {
+		const arr = curves[name];
+		if (arr && arr.some(isFiniteNum)) {
+			return { name, values: arr };
+		}
+	}
+	return null;
+}
+
+/** Map RHOB (g/cc) onto the compatible NPHI display axis [0.45 -> -0.15]. */
+export function rhobToXoverNphi(rhob: number): number {
+	return XOVER_NPHI_LEFT - (rhob - XOVER_RHOB_LEFT) * XOVER_RHOB_TO_NPHI_SCALE;
+}
+
+/**
+ * Barycentric (porosity, bulk clay) coordinates on the (Sand A, Clay C, Fluid D) triangle.
+ * Mirrors `quick_pp.utils.nd_triangle_coords` so client-side PHIT and VSH_DN match the backend.
+ */
+export function ndTriangleCoords(
+	nphi: number,
+	rhob: number,
+	sand: [number, number],
+	clay: [number, number],
+	fluid: [number, number]
+): { phi: number; vcl: number } | null {
+	const [ax, ay] = sand;
+	const [cx, cy] = clay;
+	const [dx, dy] = fluid;
+	const dax = dx - ax;
+	const day = dy - ay;
+	const cax = cx - ax;
+	const cay = cy - ay;
+	const det = dax * cay - day * cax;
+	if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return null;
+	const px = nphi - ax;
+	const py = rhob - ay;
+	const phi = (px * cay - py * cax) / det;
+	const vcl = (dax * py - day * px) / det;
+	if (!Number.isFinite(phi) || !Number.isFinite(vcl)) return null;
+	return { phi, vcl };
+}
+
+/** Theoretical NPHI–RHOB correction angle (degrees from horizontal +NPHI toward +RHOB). */
+export function computeTheoreticalHcAngleDeg(
+	rhoWater: number,
+	rhoHc: number,
+	hiHc: number
+): number | null {
+	if (!isFiniteNum(rhoWater) || !isFiniteNum(rhoHc) || !isFiniteNum(hiHc)) return null;
+	const dRho = rhoWater - rhoHc;
+	const dHi = 1.0 - hiHc;
+	if (Math.abs(dRho) < 1e-9 && Math.abs(dHi) < 1e-9) return null;
+	return (Math.atan2(dRho, dHi) * 180) / Math.PI;
+}
+
+function resolveBaselineCurve(
+	curves: Record<string, Array<number | null> | undefined>,
+	base: 'NPHI' | 'RHOB',
+	params: HcQcParamsInput
+): { name: string; values: Array<number | null> } | null {
+	const candidates: string[] = [];
+	if (params.useRawOriLogs) {
+		candidates.push(`${base}_ORI`, base);
+	} else {
+		if (params.useEnvCorrected) candidates.push(`${base}_ENV_CORR`);
+		if (params.useNormalizedLogs) candidates.push(`${base}_NORM`);
+		candidates.push(base);
+	}
+	return firstCurve(curves, candidates);
+}
+
+function resolveVshGrCurve(
+	curves: Record<string, Array<number | null> | undefined>
+): Array<number | null> | null {
+	return firstCurve(curves, ['VSH_GR', 'VSHALE_GR'])?.values ?? null;
+}
+
+function resolveFlagCurve(
+	curves: Record<string, Array<number | null> | undefined>,
+	mode: 'hc' | 'den'
+): Array<number | null> | null {
+	if (mode === 'den') {
+		return firstCurve(curves, ['DEN_CORR_FLAG', 'HC_FLAG'])?.values ?? null;
+	}
+	return firstCurve(curves, ['HC_FLAG', 'DEN_CORR_FLAG'])?.values ?? null;
+}
+
+function percentile(values: number[], q: number): number | null {
+	if (values.length === 0) return null;
+	const sorted = [...values].sort((a, b) => a - b);
+	const pos = Math.min(sorted.length - 1, Math.max(0, (sorted.length - 1) * q));
+	const lo = Math.floor(pos);
+	const hi = Math.ceil(pos);
+	const frac = pos - lo;
+	return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+function meanOf(values: number[]): number | null {
+	if (values.length === 0) return null;
+	let s = 0;
+	for (const v of values) s += v;
+	return s / values.length;
+}
+
+function roundTo(v: number | null, digits: number): number | null {
+	if (v === null || !Number.isFinite(v)) return null;
+	return Number(v.toFixed(digits));
+}
+
+function methodDisplayLabel(params: HcQcParamsInput, activeMode: 'hc' | 'den'): string {
+	if (activeMode === 'den') return 'Density Corr';
+	switch (params.hcCorrectionMethod) {
+		case 'invaded_zone_standard':
+			return 'Invaded Zone (S_hi)';
+		case 'sxo_flushed_zone':
+			return 'Flushed Zone (S_xo)';
+		default:
+			return params.hcFluidMode === 'dynamic' ? 'Crossplot (Dynamic P-T)' : 'Crossplot';
+	}
+}
+
+function resolveDiscreteCorePorosity(
+	depthsMeters: Array<number | null>,
+	indices: number[],
+	curves: Record<string, Array<number | null> | undefined>,
+	coreSamples?: HcQcCoreSampleInput[]
+): Array<{ idx: number; depthM: number; cpore: number; label: string }> {
+	const results: Array<{ idx: number; depthM: number; cpore: number; label: string }> = [];
+	if (indices.length === 0) return results;
+
+	const minD = indices.reduce((acc, i) => {
+		const d = depthsMeters[i];
+		return isFiniteNum(d) && d < acc ? d : acc;
+	}, Number.POSITIVE_INFINITY);
+	const maxD = indices.reduce((acc, i) => {
+		const d = depthsMeters[i];
+		return isFiniteNum(d) && d > acc ? d : acc;
+	}, Number.NEGATIVE_INFINITY);
+	if (!Number.isFinite(minD) || !Number.isFinite(maxD)) return results;
+
+	// Build depth lookup for nearest visible index matching
+	const validEntries: Array<{ idx: number; d: number }> = [];
+	for (const idx of indices) {
+		const d = depthsMeters[idx];
+		if (isFiniteNum(d)) validEntries.push({ idx, d });
+	}
+	if (validEntries.length === 0) return results;
+
+	if (coreSamples && coreSamples.length > 0) {
+		for (const s of coreSamples) {
+			const d = Number(s.depth);
+			const pRaw = Number(s.porosity ?? s.CPORE ?? s.poro);
+			if (!Number.isFinite(d) || !Number.isFinite(pRaw) || pRaw < 0) continue;
+			if (d < minD - 0.5 || d > maxD + 0.5) continue;
+			const cpore = pRaw > 1.0 ? pRaw / 100.0 : pRaw;
+			if (cpore > 0.65) continue;
+			// Nearest sample index within 0.5 m
+			let bestIdx = validEntries[0].idx;
+			let bestDist = Math.abs(validEntries[0].d - d);
+			for (let k = 1; k < validEntries.length; k++) {
+				const dist = Math.abs(validEntries[k].d - d);
+				if (dist < bestDist) {
+					bestDist = dist;
+					bestIdx = validEntries[k].idx;
+				}
+			}
+			if (bestDist <= 0.6) {
+				results.push({
+					idx: bestIdx,
+					depthM: d,
+					cpore,
+					label: String(s.sample ?? s.sample_id ?? '')
+				});
+			}
+		}
+	}
+
+	if (results.length === 0) {
+		const cpCurve = firstCurve(curves, ['CPORE', 'CORE_PORO'])?.values;
+		if (cpCurve) {
+			for (const idx of indices) {
+				const v = cpCurve[idx];
+				const d = depthsMeters[idx];
+				if (isFiniteNum(v) && isFiniteNum(d) && v >= 0) {
+					const cpore = v > 1.0 ? v / 100.0 : v;
+					if (cpore <= 0.65) {
+						results.push({ idx, depthM: d, cpore, label: '' });
+					}
+				}
+			}
+		}
+	}
+	return results;
+}
+
+/**
+ * Compute live HC / Log Correction QC metrics, physical assertions, curve summary rows,
+ * and petrophysical regime summary rows over the visible depth/zone indices.
+ */
+export function computeHcCorrQcSummary(
+	curves: Record<string, Array<number | null> | undefined>,
+	depthsMeters: Array<number | null>,
+	indices: number[],
+	params: HcQcParamsInput,
+	coreSamples?: HcQcCoreSampleInput[]
+): HcQcSummary {
+	const rawNphiHit = resolveBaselineCurve(curves, 'NPHI', params);
+	const rawRhobHit = resolveBaselineCurve(curves, 'RHOB', params);
+	const nphiHcArr = curves['NPHI_HC'];
+	const rhobHcArr = curves['RHOB_HC'];
+	const denFlagArr = curves['DEN_CORR_FLAG'];
+	const hcFlagArr = curves['HC_FLAG'];
+	const shcInvArr = curves['SHC_INV'];
+	const vshGrArr = resolveVshGrCurve(curves);
+	const coalArr = firstCurve(curves, ['COAL_FLAG', 'VCOAL'])?.values ?? null;
+	const badholeArr = firstCurve(curves, ['BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG'])?.values ?? null;
+
+	const hasDenFlags = Boolean(denFlagArr && denFlagArr.some((v) => isFiniteNum(v) && v >= 0.5));
+	const hasHcFlags = Boolean(hcFlagArr && hcFlagArr.some((v) => isFiniteNum(v) && v >= 0.5));
+	const activeMode: 'hc' | 'den' =
+		params.logCorrectionMode === 'den'
+			? 'den'
+			: params.logCorrectionMode === 'hc'
+				? 'hc'
+				: hasDenFlags && !hasHcFlags
+					? 'den'
+					: 'hc';
+
+	const flagArr = resolveFlagCurve(curves, activeMode);
+	const hasCorrected = Boolean(
+		(nphiHcArr && nphiHcArr.some(isFiniteNum)) || (rhobHcArr && rhobHcArr.some(isFiniteNum))
+	);
+	const hasShcInv = Boolean(shcInvArr && shcInvArr.some(isFiniteNum));
+	const hasDynamicFluid = Boolean(
+		curves['RHO_H']?.some(isFiniteNum) || curves['HI_H']?.some(isFiniteNum)
+	);
+
+	const sand: [number, number] = [params.drySandNphi, params.drySandRhob];
+	const clay: [number, number] = [params.dryClayNphi, params.dryClayRhob];
+	const fluid: [number, number] = [params.fluidNphi, params.fluidRhob];
+
+	let totalSamples = 0;
+	let flaggedCount = 0;
+	let coalCount = 0;
+	let badholeCount = 0;
+	let nonCoalCount = 0;
+	let rhobOobCount = 0;
+	let nphiOobCount = 0;
+	let phiOobCount = 0;
+	let vshOobCount = 0;
+	let shcOobCount = 0;
+
+	const hcDnphi: number[] = [];
+	const hcDrhob: number[] = [];
+	const hcDphit: number[] = [];
+	const hcDvsh: number[] = [];
+	const hcAngles: number[] = [];
+	const hcShi: number[] = [];
+
+	const allAbsDnphi: number[] = [];
+	const allAbsDrhob: number[] = [];
+	const allAbsDphit: number[] = [];
+	const allAbsDvsh: number[] = [];
+	const allShi: number[] = [];
+
+	const waterDnphi: number[] = [];
+	const waterDrhob: number[] = [];
+	const waterDphit: number[] = [];
+	const waterAbsDnphi: number[] = [];
+	const waterAbsDrhob: number[] = [];
+	const waterAbsDphit: number[] = [];
+	const waterAbsDvsh: number[] = [];
+
+	const shaleDnphi: number[] = [];
+	const shaleDrhob: number[] = [];
+	const shaleDphit: number[] = [];
+	let shaleCount = 0;
+	let shaleShiftedCount = 0;
+
+	const coalDnphi: number[] = [];
+	const coalDrhob: number[] = [];
+	const coalDphit: number[] = [];
+
+	const bhDnphi: number[] = [];
+	const bhDrhob: number[] = [];
+	const bhDphit: number[] = [];
+
+	const phiRawByIdx = new Map<number, number>();
+	const phiHcByIdx = new Map<number, number>();
+	const flagByIdx = new Map<number, boolean>();
+
+	for (const idx of indices) {
+		const nr = rawNphiHit?.values[idx];
+		const rr = rawRhobHit?.values[idx];
+		if (!isFiniteNum(nr) || !isFiniteNum(rr)) continue;
+		totalSamples++;
+
+		const nh = hasCorrected && isFiniteNum(nphiHcArr?.[idx]) ? nphiHcArr![idx]! : nr;
+		const rh = hasCorrected && isFiniteNum(rhobHcArr?.[idx]) ? rhobHcArr![idx]! : rr;
+		const isFlagged = Boolean(flagArr && isFiniteNum(flagArr[idx]) && flagArr[idx]! >= 0.5);
+		const isCoal = Boolean(
+			params.enableCoalFlagging && coalArr && isFiniteNum(coalArr[idx]) && coalArr[idx]! >= 0.5
+		);
+		const isBadhole = Boolean(
+			!isCoal && badholeArr && isFiniteNum(badholeArr[idx]) && badholeArr[idx]! >= 0.5
+		);
+		const vg = vshGrArr?.[idx];
+		const isShale = isFiniteNum(vg) && vg >= 0.5;
+		const shi = shcInvArr?.[idx];
+
+		const dn = nh - nr;
+		const dr = rh - rr;
+		const cRaw = ndTriangleCoords(nr, rr, sand, clay, fluid);
+		const cHc = ndTriangleCoords(nh, rh, sand, clay, fluid);
+		const dPhi = cRaw && cHc ? cHc.phi - cRaw.phi : null;
+		const dVsh = cRaw && cHc ? cHc.vcl - cRaw.vcl : null;
+
+		if (cRaw) phiRawByIdx.set(idx, cRaw.phi);
+		if (cHc) phiHcByIdx.set(idx, cHc.phi);
+		flagByIdx.set(idx, isFlagged);
+
+		allAbsDnphi.push(Math.abs(dn));
+		allAbsDrhob.push(Math.abs(dr));
+		if (dPhi !== null) allAbsDphit.push(Math.abs(dPhi));
+		if (dVsh !== null) allAbsDvsh.push(Math.abs(dVsh));
+		if (isFiniteNum(shi)) {
+			allShi.push(shi);
+			if (shi < -1e-6 || shi > 1.0 + 1e-6) shcOobCount++;
+		}
+
+		// Physical bounds check on non-coal samples (matches backend _evaluate_hc_qc_assertions)
+		if (rr >= 1.8 && rr <= 3.05 && !isCoal) {
+			nonCoalCount++;
+			if (rh < 1.8 || rh > 3.05) rhobOobCount++;
+			if (nh < -0.05 || nh > 0.6) nphiOobCount++;
+			if (cHc && (cHc.phi < -0.05 || cHc.phi > 0.55)) phiOobCount++;
+			if (cHc && (cHc.vcl < -0.1 || cHc.vcl > 1.15)) vshOobCount++;
+		}
+
+		if (isCoal) {
+			coalCount++;
+			coalDnphi.push(dn);
+			coalDrhob.push(dr);
+			if (dPhi !== null) coalDphit.push(dPhi);
+		} else if (isBadhole) {
+			badholeCount++;
+			bhDnphi.push(dn);
+			bhDrhob.push(dr);
+			if (dPhi !== null) bhDphit.push(dPhi);
+		}
+
+		if (isShale) {
+			shaleCount++;
+			shaleDnphi.push(dn);
+			shaleDrhob.push(dr);
+			if (dPhi !== null) shaleDphit.push(dPhi);
+			if (Math.abs(dr) > 0.01 || Math.abs(dn) > 0.01) {
+				shaleShiftedCount++;
+			}
+		}
+
+		if (isFlagged) {
+			flaggedCount++;
+			hcDnphi.push(dn);
+			hcDrhob.push(dr);
+			if (dPhi !== null) hcDphit.push(dPhi);
+			if (dVsh !== null) hcDvsh.push(dVsh);
+			if (Math.abs(dn) > 1e-6 || Math.abs(dr) > 1e-6) {
+				hcAngles.push((Math.atan2(dr, dn) * 180) / Math.PI);
+			}
+			if (isFiniteNum(shi)) hcShi.push(shi);
+		} else if (!isCoal && !isBadhole && (!isFiniteNum(shi) || shi <= 1e-6)) {
+			waterDnphi.push(dn);
+			waterDrhob.push(dr);
+			waterAbsDnphi.push(Math.abs(dn));
+			waterAbsDrhob.push(Math.abs(dr));
+			if (dPhi !== null) {
+				waterDphit.push(dPhi);
+				waterAbsDphit.push(Math.abs(dPhi));
+			}
+			if (dVsh !== null) waterAbsDvsh.push(Math.abs(dVsh));
+		}
+	}
+
+	// Core porosity RMSE (before vs after)
+	const corePts = resolveDiscreteCorePorosity(depthsMeters, indices, curves, coreSamples);
+	let coreSqRaw = 0;
+	let coreSqHc = 0;
+	let coreCount = 0;
+	let coreHcSqRaw = 0;
+	let coreHcSqHc = 0;
+	let coreHcCount = 0;
+	for (const pt of corePts) {
+		const pr = phiRawByIdx.get(pt.idx);
+		const ph = phiHcByIdx.get(pt.idx);
+		if (pr === undefined || ph === undefined) continue;
+		coreCount++;
+		coreSqRaw += (pr - pt.cpore) ** 2;
+		coreSqHc += (ph - pt.cpore) ** 2;
+		if (flagByIdx.get(pt.idx)) {
+			coreHcCount++;
+			coreHcSqRaw += (pr - pt.cpore) ** 2;
+			coreHcSqHc += (ph - pt.cpore) ** 2;
+		}
+	}
+	const coreRmseRaw = coreCount > 0 ? roundTo(Math.sqrt(coreSqRaw / coreCount), 4) : null;
+	const coreRmseHc = coreCount > 0 ? roundTo(Math.sqrt(coreSqHc / coreCount), 4) : null;
+	const coreHcRmseRaw =
+		coreHcCount > 0 ? roundTo(Math.sqrt(coreHcSqRaw / coreHcCount), 4) : null;
+	const coreHcRmseHc =
+		coreHcCount > 0 ? roundTo(Math.sqrt(coreHcSqHc / coreHcCount), 4) : null;
+
+	// Build physical QC assertions mirroring backend _evaluate_hc_qc_assertions
+	const assertions: HcQcAssertion[] = [];
+	if (nonCoalCount > 0) {
+		const totalOob = Math.max(rhobOobCount, nphiOobCount);
+		const pct = (totalOob / nonCoalCount) * 100;
+		const status: 'pass' | 'warn' | 'fail' = totalOob === 0 ? 'pass' : pct <= 2.0 ? 'warn' : 'fail';
+		assertions.push({
+			id: 'hc_physical_bounds',
+			label: 'Physical bounds (NPHI_HC & RHOB_HC)',
+			status,
+			detail:
+				totalOob === 0
+					? `All ${nonCoalCount} non-coal samples within RHOB [1.80, 3.05] & NPHI [-0.05, 0.60].`
+					: `${rhobOobCount} RHOB_HC & ${nphiOobCount} NPHI_HC out-of-bounds across ${nonCoalCount} non-coal samples.`
+		});
+	}
+
+	const maxWaterDr = waterAbsDrhob.length > 0 ? Math.max(...waterAbsDrhob) : 0;
+	const maxWaterDn = waterAbsDnphi.length > 0 ? Math.max(...waterAbsDnphi) : 0;
+	if (waterAbsDrhob.length > 0) {
+		const status: 'pass' | 'warn' | 'fail' =
+			maxWaterDr <= 0.002 && maxWaterDn <= 0.002
+				? 'pass'
+				: maxWaterDr <= 0.01 && maxWaterDn <= 0.01
+					? 'warn'
+					: 'fail';
+		assertions.push({
+			id: 'water_zone_null',
+			label: 'Water-zone null check (unflagged unchanged)',
+			status,
+			detail: `Max |ΔRHOB|=${maxWaterDr.toFixed(4)} g/cc, max |ΔNPHI|=${maxWaterDn.toFixed(4)} v/v across ${waterAbsDrhob.length} water/unflagged samples.`
+		});
+	}
+
+	const meanDrHc = meanOf(hcDrhob);
+	const meanDnHc = meanOf(hcDnphi);
+	if (flaggedCount > 0 && meanDrHc !== null && meanDnHc !== null) {
+		const status: 'pass' | 'warn' =
+			activeMode === 'den' || meanDrHc >= -0.001 ? 'pass' : 'warn';
+		assertions.push({
+			id: 'hc_shift_direction',
+			label:
+				activeMode === 'den'
+					? 'Density reconstruction shift summary'
+					: 'HC-zone shift direction (density restoration)',
+			status,
+			detail: `Mean ΔRHOB=${meanDrHc >= 0 ? '+' : ''}${meanDrHc.toFixed(4)} g/cc, ΔNPHI=${meanDnHc >= 0 ? '+' : ''}${meanDnHc.toFixed(4)} v/v over ${flaggedCount} flagged samples.`
+		});
+	} else {
+		assertions.push({
+			id: 'hc_shift_direction',
+			label: 'HC-zone shift direction (density restoration)',
+			status: 'pass',
+			detail: 'No flagged samples in the current interval.'
+		});
+	}
+
+	if (shaleCount > 0) {
+		const shalePct = (shaleShiftedCount / shaleCount) * 100;
+		const status: 'pass' | 'warn' | 'fail' =
+			shalePct <= 2.0 ? 'pass' : shalePct <= 10.0 ? 'warn' : 'fail';
+		assertions.push({
+			id: 'shale_protection',
+			label: 'Shale non-distortion (VSH_GR ≥ 0.5)',
+			status,
+			detail: `${shaleShiftedCount}/${shaleCount} (${shalePct.toFixed(1)}%) shale samples shifted > 0.01.`
+		});
+	}
+
+	if (allShi.length > 0) {
+		const status: 'pass' | 'fail' = shcOobCount === 0 ? 'pass' : 'fail';
+		const meanAllShi = meanOf(allShi) ?? 0;
+		assertions.push({
+			id: 'sxo_bounds',
+			label: 'Flushed-zone saturation bounds (0 ≤ SHC_INV ≤ 1)',
+			status,
+			detail:
+				shcOobCount === 0
+					? `All ${allShi.length} SHC_INV samples within [0, 1] (mean ${meanAllShi.toFixed(3)}).`
+					: `${shcOobCount}/${allShi.length} SHC_INV samples outside [0, 1].`
+		});
+	}
+
+	const flaggedPct = totalSamples > 0 ? Number(((flaggedCount * 100) / totalSamples).toFixed(1)) : 0;
+	const nonCoalDenom = Math.max(nonCoalCount, 1);
+
+	const curveRows: HcQcCurveRow[] = [];
+	if (totalSamples > 0) {
+		curveRows.push(
+			{
+				CURVE: 'NPHI',
+				SAMPLES: totalSamples,
+				FLAGGED_PCT: flaggedPct,
+				MEAN_DELTA_HC: roundTo(meanDnHc, 4),
+				P95_ABS_DELTA: roundTo(percentile(allAbsDnphi, 0.95), 4),
+				MAX_ABS_DELTA: roundTo(allAbsDnphi.length ? Math.max(...allAbsDnphi) : 0, 4),
+				WATER_MAX_ABS: roundTo(waterAbsDnphi.length ? Math.max(...waterAbsDnphi) : 0, 4),
+				OOB_PCT: Number(((nphiOobCount * 100) / nonCoalDenom).toFixed(1)),
+				UNIT: 'v/v'
+			},
+			{
+				CURVE: 'RHOB',
+				SAMPLES: totalSamples,
+				FLAGGED_PCT: flaggedPct,
+				MEAN_DELTA_HC: roundTo(meanDrHc, 4),
+				P95_ABS_DELTA: roundTo(percentile(allAbsDrhob, 0.95), 4),
+				MAX_ABS_DELTA: roundTo(allAbsDrhob.length ? Math.max(...allAbsDrhob) : 0, 4),
+				WATER_MAX_ABS: roundTo(waterAbsDrhob.length ? Math.max(...waterAbsDrhob) : 0, 4),
+				OOB_PCT: Number(((rhobOobCount * 100) / nonCoalDenom).toFixed(1)),
+				UNIT: 'g/cc'
+			},
+			{
+				CURVE: 'PHIT (est)',
+				SAMPLES: allAbsDphit.length,
+				FLAGGED_PCT: flaggedPct,
+				MEAN_DELTA_HC: roundTo(meanOf(hcDphit), 4),
+				P95_ABS_DELTA: roundTo(percentile(allAbsDphit, 0.95), 4),
+				MAX_ABS_DELTA: roundTo(allAbsDphit.length ? Math.max(...allAbsDphit) : 0, 4),
+				WATER_MAX_ABS: roundTo(waterAbsDphit.length ? Math.max(...waterAbsDphit) : 0, 4),
+				OOB_PCT: Number(((phiOobCount * 100) / nonCoalDenom).toFixed(1)),
+				UNIT: 'v/v'
+			},
+			{
+				CURVE: 'VSH_DN (est)',
+				SAMPLES: allAbsDvsh.length,
+				FLAGGED_PCT: flaggedPct,
+				MEAN_DELTA_HC: roundTo(meanOf(hcDvsh), 4),
+				P95_ABS_DELTA: roundTo(percentile(allAbsDvsh, 0.95), 4),
+				MAX_ABS_DELTA: roundTo(allAbsDvsh.length ? Math.max(...allAbsDvsh) : 0, 4),
+				WATER_MAX_ABS: roundTo(waterAbsDvsh.length ? Math.max(...waterAbsDvsh) : 0, 4),
+				OOB_PCT: Number(((vshOobCount * 100) / nonCoalDenom).toFixed(1)),
+				UNIT: 'v/v'
+			}
+		);
+		if (allShi.length > 0) {
+			curveRows.push({
+				CURVE: 'SHC_INV (1−Sxo)',
+				SAMPLES: allShi.length,
+				FLAGGED_PCT: flaggedPct,
+				MEAN_DELTA_HC: roundTo(meanOf(hcShi), 3),
+				P95_ABS_DELTA: roundTo(percentile(allShi, 0.95), 3),
+				MAX_ABS_DELTA: roundTo(Math.max(...allShi), 3),
+				WATER_MAX_ABS: null,
+				OOB_PCT: Number(((shcOobCount * 100) / allShi.length).toFixed(1)),
+				UNIT: 'v/v'
+			});
+		}
+	}
+
+	const denom = Math.max(totalSamples, 1);
+	const statusTag = (s: 'pass' | 'warn' | 'fail') =>
+		s === 'pass' ? 'PASS' : s === 'warn' ? 'WARN' : 'FAIL';
+	const assertionById = new Map(assertions.map((a) => [a.id, a]));
+
+	const regimeRows: HcQcRegimeRow[] = [];
+	if (totalSamples > 0) {
+		const hcAssert = assertionById.get('hc_shift_direction');
+		regimeRows.push({
+			REGIME: activeMode === 'den' ? 'Density Reconstructed' : 'HC-Flagged (Corrected)',
+			SAMPLES: flaggedCount,
+			SHARE_PCT: Number(((flaggedCount * 100) / denom).toFixed(1)),
+			MEAN_DNPHI: roundTo(meanDnHc, 4),
+			MEAN_DRHOB: roundTo(meanDrHc, 4),
+			MEAN_DPHIT: roundTo(meanOf(hcDphit), 4),
+			MEAN_SHI: roundTo(meanOf(hcShi), 3),
+			STATUS: hcAssert ? statusTag(hcAssert.status) : 'PASS',
+			DETAIL:
+				flaggedCount > 0
+					? `Mean shift restores density (${meanDrHc !== null && meanDrHc >= 0 ? '+' : ''}${(meanDrHc ?? 0).toFixed(3)} g/cc) & closes gas crossover`
+					: 'No samples flagged for correction in interval'
+		});
+
+		const waterAssert = assertionById.get('water_zone_null');
+		regimeRows.push({
+			REGIME: 'Water / Unflagged',
+			SAMPLES: waterDnphi.length,
+			SHARE_PCT: Number(((waterDnphi.length * 100) / denom).toFixed(1)),
+			MEAN_DNPHI: roundTo(meanOf(waterDnphi), 4),
+			MEAN_DRHOB: roundTo(meanOf(waterDrhob), 4),
+			MEAN_DPHIT: roundTo(meanOf(waterDphit), 4),
+			MEAN_SHI: null,
+			STATUS: waterAssert ? statusTag(waterAssert.status) : 'PASS',
+			DETAIL:
+				waterDnphi.length > 0
+					? `Max |ΔRHOB|=${maxWaterDr.toFixed(4)}, max |ΔNPHI|=${maxWaterDn.toFixed(4)} (null target ≤ 0.002)`
+					: 'No unflagged water samples in interval'
+		});
+
+		const shaleAssert = assertionById.get('shale_protection');
+		regimeRows.push({
+			REGIME: 'Shale (VSH_GR ≥ 0.5)',
+			SAMPLES: shaleCount,
+			SHARE_PCT: Number(((shaleCount * 100) / denom).toFixed(1)),
+			MEAN_DNPHI: roundTo(meanOf(shaleDnphi), 4),
+			MEAN_DRHOB: roundTo(meanOf(shaleDrhob), 4),
+			MEAN_DPHIT: roundTo(meanOf(shaleDphit), 4),
+			MEAN_SHI: null,
+			STATUS: shaleAssert ? statusTag(shaleAssert.status) : 'PASS',
+			DETAIL:
+				shaleCount > 0
+					? `${shaleShiftedCount}/${shaleCount} shifted > 0.01 (guard limit ≤ 2%)`
+					: 'No VSH_GR ≥ 0.5 samples in interval'
+		});
+
+		if (coalCount > 0 || params.enableCoalFlagging) {
+			const coalMaxShift =
+				coalCount > 0
+					? Math.max(
+							...coalDnphi.map(Math.abs),
+							...coalDrhob.map(Math.abs)
+						)
+					: 0;
+			regimeRows.push({
+				REGIME: 'Coal (Protected / Skipped)',
+				SAMPLES: coalCount,
+				SHARE_PCT: Number(((coalCount * 100) / denom).toFixed(1)),
+				MEAN_DNPHI: roundTo(meanOf(coalDnphi), 4),
+				MEAN_DRHOB: roundTo(meanOf(coalDrhob), 4),
+				MEAN_DPHIT: roundTo(meanOf(coalDphit), 4),
+				MEAN_SHI: null,
+				STATUS: coalMaxShift <= 0.002 ? 'PASS' : 'WARN',
+				DETAIL:
+					coalCount > 0
+						? `Excluded from HC shift (max |Δ|=${coalMaxShift.toFixed(4)})`
+						: 'Coal guard active — 0 coal samples in interval'
+			});
+		}
+
+		if (badholeCount > 0) {
+			regimeRows.push({
+				REGIME: 'Badhole / Washout',
+				SAMPLES: badholeCount,
+				SHARE_PCT: Number(((badholeCount * 100) / denom).toFixed(1)),
+				MEAN_DNPHI: roundTo(meanOf(bhDnphi), 4),
+				MEAN_DRHOB: roundTo(meanOf(bhDrhob), 4),
+				MEAN_DPHIT: roundTo(meanOf(bhDphit), 4),
+				MEAN_SHI: null,
+				STATUS: 'INFO',
+				DETAIL: 'Flagged by borehole washout/DRHO guard (skipped or VSH_GR reconstructed)'
+			});
+		}
+	}
+
+	const passCount = assertions.filter((a) => a.status === 'pass').length;
+	const warnCount = assertions.filter((a) => a.status === 'warn').length;
+	const failCount = assertions.filter((a) => a.status === 'fail').length;
+
+	return {
+		hasCorrected,
+		activeMode,
+		methodLabel: methodDisplayLabel(params, activeMode),
+		rawNphiSource: rawNphiHit?.name ?? 'NPHI',
+		rawRhobSource: rawRhobHit?.name ?? 'RHOB',
+		totalSamples,
+		flaggedCount,
+		flaggedPct,
+		coalSkippedCount: coalCount,
+		badholeSkippedCount: badholeCount,
+		meanEffAngleDeg: roundTo(meanOf(hcAngles), 1),
+		theoreticalAngleDeg: roundTo(
+			computeTheoreticalHcAngleDeg(params.rhoWater, params.rhoHc, params.hiHc),
+			1
+		),
+		meanDnphiHc: roundTo(meanDnHc, 4),
+		meanDrhobHc: roundTo(meanDrHc, 4),
+		meanDphitHc: roundTo(meanOf(hcDphit), 4),
+		meanShcInv: roundTo(meanOf(hcShi), 3),
+		hasShcInv,
+		hasDynamicFluid,
+		coreCount,
+		coreRmseRaw,
+		coreRmseHc,
+		coreHcCount,
+		coreHcRmseRaw,
+		coreHcRmseHc,
+		passCount,
+		warnCount,
+		failCount,
+		assertions,
+		curveRows,
+		regimeRows
+	};
+}
+
+/**
+ * Build the Plotly traces and layout for the NPHI–RHOB HC / Log Correction QC plot.
+ */
+export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
+	traces: Record<string, any>[];
+	layout: Record<string, any>;
+	trackCount: number;
+	hasCorrected: boolean;
+} {
+	const {
+		curves,
+		depthsMeters,
+		indices,
+		depthUnit,
+		viewMode,
+		impactTrack,
+		showFluidProps,
+		params,
+		coreSamples
+	} = opts;
+
+	const toDisplayDepth = (dM: number) => (depthUnit === 'ft' ? dM * M_TO_FT : dM);
+	const rawNphiHit = resolveBaselineCurve(curves, 'NPHI', params);
+	const rawRhobHit = resolveBaselineCurve(curves, 'RHOB', params);
+	const nphiHcArr = curves['NPHI_HC'];
+	const rhobHcArr = curves['RHOB_HC'];
+	const denFlagArr = curves['DEN_CORR_FLAG'];
+	const hcFlagArr = curves['HC_FLAG'];
+	const shcInvArr = curves['SHC_INV'];
+	const vshGrArr = resolveVshGrCurve(curves);
+	const grHit = firstCurve(curves, ['GR', 'CGR', 'SGR']);
+	const rtHit = firstCurve(curves, ['RT_ENV_CORR', 'RT', 'RD', 'RDEP', 'LLD']);
+	const rxoHit = firstCurve(curves, ['RXO', 'MSFL', 'RXO_EST', 'RSHAL', 'RS']);
+	const coalArr = firstCurve(curves, ['COAL_FLAG', 'VCOAL'])?.values ?? null;
+	const badholeArr = firstCurve(curves, ['BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG'])?.values ?? null;
+	const rhoHArr = curves['RHO_H_APP'] ?? curves['RHO_H'];
+	const hiHArr = curves['HI_H'];
+
+	const hasDenFlags = Boolean(denFlagArr && denFlagArr.some((v) => isFiniteNum(v) && v >= 0.5));
+	const hasHcFlags = Boolean(hcFlagArr && hcFlagArr.some((v) => isFiniteNum(v) && v >= 0.5));
+	const activeMode: 'hc' | 'den' =
+		params.logCorrectionMode === 'den'
+			? 'den'
+			: params.logCorrectionMode === 'hc'
+				? 'hc'
+				: hasDenFlags && !hasHcFlags
+					? 'den'
+					: 'hc';
+	const flagArr = resolveFlagCurve(curves, activeMode);
+	const hasCorrected = Boolean(
+		(nphiHcArr && nphiHcArr.some(isFiniteNum)) || (rhobHcArr && rhobHcArr.some(isFiniteNum))
+	);
+	const hasShcInv = Boolean(shcInvArr && shcInvArr.some(isFiniteNum));
+	const hasDynamicFluid = Boolean(rhoHArr?.some(isFiniteNum) || hiHArr?.some(isFiniteNum));
+
+	const sand: [number, number] = [params.drySandNphi, params.drySandRhob];
+	const clay: [number, number] = [params.dryClayNphi, params.dryClayRhob];
+	const fluid: [number, number] = [params.fluidNphi, params.fluidRhob];
+
+	const traces: Record<string, any>[] = [];
+
+	if (!rawNphiHit || !rawRhobHit || indices.length === 0) {
+		return {
+			traces,
+			layout: {
+				autosize: true,
+				paper_bgcolor: '#FFFFFF',
+				plot_bgcolor: '#FFFFFF',
+				margin: { l: 54, r: 14, t: 40, b: 40 }
+			},
+			trackCount: 0,
+			hasCorrected
+		};
+	}
+
+	// =========================================================================
+	// MODE 4: 2D SHIFT VECTORS CROSSPLOT (NPHI vs. RHOB)
+	// =========================================================================
+	if (viewMode === 'vectors') {
+		const bgX: number[] = [];
+		const bgY: number[] = [];
+		const bgIdx: number[] = [];
+		const coalX: number[] = [];
+		const coalY: number[] = [];
+		const coalIdx: number[] = [];
+		const bhX: number[] = [];
+		const bhY: number[] = [];
+		const bhIdx: number[] = [];
+
+		const segX: Array<number | null> = [];
+		const segY: Array<number | null> = [];
+		const startX: number[] = [];
+		const startY: number[] = [];
+		const startIdx: number[] = [];
+		const startText: string[] = [];
+		const endX: number[] = [];
+		const endY: number[] = [];
+		const endIdx: number[] = [];
+		const endColor: number[] = [];
+		const endText: string[] = [];
+
+		let minRhob = 1.85;
+		const useShiColor = hasShcInv && activeMode === 'hc';
+		const colorTitle = useShiColor
+			? 'S_hi (1−Sxo)'
+			: vshGrArr
+				? 'VSH_GR (v/v)'
+				: 'ΔPHIT (v/v)';
+
+		for (const idx of indices) {
+			const nr = rawNphiHit.values[idx];
+			const rr = rawRhobHit.values[idx];
+			if (!isFiniteNum(nr) || !isFiniteNum(rr)) continue;
+			if (rr < minRhob && rr > 0.8) minRhob = rr;
+
+			const nh = hasCorrected && isFiniteNum(nphiHcArr?.[idx]) ? nphiHcArr![idx]! : nr;
+			const rh = hasCorrected && isFiniteNum(rhobHcArr?.[idx]) ? rhobHcArr![idx]! : rr;
+			if (rh < minRhob && rh > 0.8) minRhob = rh;
+
+			const isCoal = Boolean(
+				params.enableCoalFlagging && coalArr && isFiniteNum(coalArr[idx]) && coalArr[idx]! >= 0.5
+			);
+			const isBadhole = Boolean(
+				!isCoal && badholeArr && isFiniteNum(badholeArr[idx]) && badholeArr[idx]! >= 0.5
+			);
+			const isFlagged = Boolean(flagArr && isFiniteNum(flagArr[idx]) && flagArr[idx]! >= 0.5);
+			const shifted = Math.abs(nh - nr) > 1e-4 || Math.abs(rh - rr) > 1e-4;
+
+			if (isCoal) {
+				coalX.push(nr);
+				coalY.push(rr);
+				coalIdx.push(idx);
+			} else if (isBadhole && !shifted) {
+				bhX.push(nr);
+				bhY.push(rr);
+				bhIdx.push(idx);
+			} else if (hasCorrected && (isFlagged || shifted)) {
+				const dn = nh - nr;
+				const dr = rh - rr;
+				const cRaw = ndTriangleCoords(nr, rr, sand, clay, fluid);
+				const cHc = ndTriangleCoords(nh, rh, sand, clay, fluid);
+				const dPhi = cRaw && cHc ? cHc.phi - cRaw.phi : null;
+				const ang =
+					Math.abs(dn) > 1e-6 || Math.abs(dr) > 1e-6
+						? (Math.atan2(dr, dn) * 180) / Math.PI
+						: null;
+				const dM = depthsMeters[idx];
+				const depthStr = isFiniteNum(dM)
+					? `${toDisplayDepth(dM).toFixed(2)} ${depthUnit}`
+					: '—';
+				const vg = vshGrArr?.[idx];
+				const shi = shcInvArr?.[idx];
+
+				segX.push(nr, nh, null);
+				segY.push(rr, rh, null);
+
+				startX.push(nr);
+				startY.push(rr);
+				startIdx.push(idx);
+				startText.push(
+					`Depth: ${depthStr}<br>Raw: NPHI ${nr.toFixed(3)}, RHOB ${rr.toFixed(3)}`
+				);
+
+				endX.push(nh);
+				endY.push(rh);
+				endIdx.push(idx);
+				const cVal = useShiColor
+					? isFiniteNum(shi)
+						? shi
+						: 0
+					: isFiniteNum(vg)
+						? vg
+						: dPhi ?? 0;
+				endColor.push(cVal);
+				const parts = [
+					`Depth: ${depthStr}`,
+					`NPHI: ${nr.toFixed(3)} → ${nh.toFixed(3)} (${dn >= 0 ? '+' : ''}${dn.toFixed(3)})`,
+					`RHOB: ${rr.toFixed(3)} → ${rh.toFixed(3)} (${dr >= 0 ? '+' : ''}${dr.toFixed(3)})`
+				];
+				if (dPhi !== null) parts.push(`ΔPHIT: ${dPhi >= 0 ? '+' : ''}${dPhi.toFixed(3)} v/v`);
+				if (ang !== null) parts.push(`Eff. Angle: ${ang.toFixed(1)}°`);
+				if (isFiniteNum(vg)) parts.push(`VSH_GR: ${vg.toFixed(2)}`);
+				if (isFiniteNum(shi)) parts.push(`S_hi: ${shi.toFixed(2)}`);
+				endText.push(parts.join('<br>'));
+			} else {
+				bgX.push(nr);
+				bgY.push(rr);
+				bgIdx.push(idx);
+			}
+		}
+
+		// Background unflagged points
+		if (bgX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: `Unflagged (${bgX.length})`,
+				x: bgX,
+				y: bgY,
+				customdata: bgIdx,
+				marker: { size: 4.5, color: 'rgba(148, 163, 184, 0.42)' },
+				hovertemplate: 'Unflagged<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
+			});
+		}
+
+		if (coalX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: `Coal Skipped (${coalX.length})`,
+				x: coalX,
+				y: coalY,
+				customdata: coalIdx,
+				marker: {
+					size: 5.5,
+					color: '#1E293B',
+					symbol: 'square',
+					opacity: 0.78
+				},
+				hovertemplate: 'COAL (Skipped)<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
+			});
+		}
+
+		if (bhX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: `Badhole (${bhX.length})`,
+				x: bhX,
+				y: bhY,
+				customdata: bhIdx,
+				marker: {
+					size: 5.5,
+					color: 'rgba(220, 38, 38, 0.18)',
+					symbol: 'circle',
+					line: { color: '#DC2626', width: 1.2 }
+				},
+				hovertemplate: 'BADHOLE<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
+			});
+		}
+
+		// Theoretical HC correction angle guide rays (when in HC mode)
+		const theoAng =
+			activeMode === 'hc'
+				? computeTheoreticalHcAngleDeg(params.rhoWater, params.rhoHc, params.hiHc)
+				: null;
+		if (theoAng !== null && Number.isFinite(theoAng)) {
+			const rad = (theoAng * Math.PI) / 180;
+			const ux = Math.cos(rad);
+			const uy = Math.sin(rad);
+			const guideX: Array<number | null> = [];
+			const guideY: Array<number | null> = [];
+			// Draw 3 parallel fluid-angle reference rays anchored along the sand-water line (phi = 15%, 25%, 35%)
+			for (const phiRef of [0.15, 0.25, 0.35]) {
+				const bx = sand[0] + phiRef * (fluid[0] - sand[0]);
+				const by = sand[1] + phiRef * (fluid[1] - sand[1]);
+				// Trace backwards into the gas-effect quadrant
+				const len = 0.28;
+				guideX.push(bx - len * ux, bx, null);
+				guideY.push(by - len * uy, by, null);
+			}
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: `Fluid Angle (${theoAng.toFixed(1)}°)`,
+				x: guideX,
+				y: guideY,
+				line: { color: 'rgba(5, 150, 105, 0.48)', width: 1.2, dash: 'dash' },
+				hoverinfo: 'skip'
+			});
+		}
+
+		// Displacement vector segments (Raw -> Corrected)
+		if (segX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: `Shift Vectors (${endX.length})`,
+				x: segX,
+				y: segY,
+				line: {
+					color: activeMode === 'den' ? 'rgba(217, 119, 6, 0.45)' : 'rgba(5, 150, 105, 0.42)',
+					width: 1.15
+				},
+				hoverinfo: 'skip'
+			});
+		}
+
+		// Raw pre-shift origins
+		if (startX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: 'Raw Pre-Shift',
+				x: startX,
+				y: startY,
+				customdata: startIdx,
+				text: startText,
+				marker: {
+					size: 5.5,
+					color: 'rgba(15, 23, 42, 0.08)',
+					symbol: 'triangle-up-open',
+					line: { color: '#64748B', width: 1.1 }
+				},
+				hovertemplate: '%{text}<extra></extra>'
+			});
+		}
+
+		// Corrected destinations colored by VSH_GR / S_hi / ΔPHIT
+		if (endX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: activeMode === 'den' ? 'Density-Corrected' : 'HC-Corrected',
+				x: endX,
+				y: endY,
+				customdata: endIdx,
+				text: endText,
+				marker: {
+					size: 6.5,
+					color: endColor,
+					colorscale: useShiColor ? 'YlGnBu' : 'Viridis',
+					cmin: useShiColor || vshGrArr ? 0 : undefined,
+					cmax: useShiColor || vshGrArr ? 1 : undefined,
+					opacity: 0.92,
+					line: { color: '#FFFFFF', width: 0.7 },
+					colorbar: {
+						title: { text: colorTitle, font: { size: 9 } },
+						thickness: 10,
+						len: 0.72,
+						tickfont: { family: 'JetBrains Mono', size: 8 }
+					}
+				},
+				hovertemplate: '%{text}<extra></extra>'
+			});
+		}
+
+		// Endpoint triangle (SSC or Sand–Shale)
+		if (params.model === 'ssc') {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'Silt Line',
+				x: [fluid[0], params.drySiltNphi],
+				y: [fluid[1], params.drySiltRhob],
+				line: { color: '#EA580C', width: 1.4, dash: 'dash' },
+				hoverinfo: 'skip'
+			});
+			traces.push({
+				type: 'scatter',
+				mode: 'lines+markers+text',
+				name: 'SSC Triangle',
+				x: [sand[0], params.drySiltNphi, clay[0], fluid[0], sand[0]],
+				y: [sand[1], params.drySiltRhob, clay[1], fluid[1], sand[1]],
+				text: ['Sand', 'Silt', 'Clay', 'Fluid', ''],
+				textposition: 'top center',
+				textfont: { family: 'Inter', size: 9.5, color: '#0F172A' },
+				line: { color: '#2563EB', width: 1.5, dash: 'dot' },
+				marker: {
+					size: 8,
+					color: ['#CA8A04', '#EA580C', '#475569', '#2563EB', '#CA8A04'],
+					symbol: 'diamond',
+					line: { color: '#FFFFFF', width: 1.2 }
+				},
+				hoverinfo: 'skip'
+			});
+		} else {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines+markers+text',
+				name: 'Matrix–Clay–Fluid',
+				x: [sand[0], clay[0], fluid[0], sand[0]],
+				y: [sand[1], clay[1], fluid[1], sand[1]],
+				text: ['Sand', 'Clay', 'Fluid', ''],
+				textposition: 'top center',
+				textfont: { family: 'Inter', size: 9.5, color: '#0F172A' },
+				line: { color: '#2563EB', width: 1.5, dash: 'dot' },
+				marker: {
+					size: 8,
+					color: ['#CA8A04', '#475569', '#2563EB', '#CA8A04'],
+					symbol: 'diamond',
+					line: { color: '#FFFFFF', width: 1.2 }
+				},
+				hoverinfo: 'skip'
+			});
+		}
+
+		const shapes: Record<string, any>[] = [];
+		if (params.enableCoalFlagging) {
+			shapes.push({
+				type: 'rect',
+				xref: 'x',
+				yref: 'y',
+				x0: params.coalNphiMin,
+				x1: 0.65,
+				y0: Math.min(minRhob - 0.05, 1.2),
+				y1: params.coalRhobMax,
+				fillcolor: 'rgba(30, 41, 59, 0.06)',
+				line: { color: '#334155', width: 1, dash: 'dash' }
+			});
+		}
+
+		return {
+			traces,
+			layout: {
+				autosize: true,
+				paper_bgcolor: '#FFFFFF',
+				plot_bgcolor: '#FFFFFF',
+				dragmode: 'zoom',
+				hovermode: 'closest',
+				margin: { l: 54, r: 18, t: 20, b: 52 },
+				legend: {
+					orientation: 'h',
+					x: 0,
+					y: -0.14,
+					xanchor: 'left',
+					yanchor: 'top',
+					font: { family: 'Inter', size: 9.5, color: '#334155' }
+				},
+				xaxis: {
+					title: { text: 'NPHI (v/v)', font: { family: 'Inter', size: 11, color: '#334155' } },
+					range: [-0.08, 0.65],
+					showgrid: true,
+					gridcolor: '#E2E8F0',
+					zeroline: false,
+					tickfont: { family: 'JetBrains Mono', size: 9.5, color: '#64748B' }
+				},
+				yaxis: {
+					title: {
+						text: 'RHOB (g/cc)',
+						font: { family: 'Inter', size: 11, color: '#334155' }
+					},
+					range: [2.95, Math.min(1.85, Math.max(1.1, minRhob - 0.05))],
+					showgrid: true,
+					gridcolor: '#E2E8F0',
+					zeroline: false,
+					tickfont: { family: 'JetBrains Mono', size: 9.5, color: '#64748B' }
+				},
+				shapes
+			},
+			trackCount: 1,
+			hasCorrected
+		};
+	}
+
+	// =========================================================================
+	// DEPTH-TRACK MODES: `crossover`, `tracks`, `delta`
+	// =========================================================================
+	const yDisplay: Array<number | null> = [];
+	const customIdx: Array<number | null> = [];
+	const slotIndices: Array<number | null> = [];
+	let prevIdx = -2;
+	for (const idx of indices) {
+		const dM = depthsMeters[idx];
+		if (!isFiniteNum(dM)) continue;
+		if (prevIdx !== -2 && idx !== prevIdx + 1) {
+			yDisplay.push(null);
+			customIdx.push(null);
+			slotIndices.push(null);
+		}
+		yDisplay.push(toDisplayDepth(dM));
+		customIdx.push(idx);
+		slotIndices.push(idx);
+		prevIdx = idx;
+	}
+
+	const mapSlots = (fn: (idx: number) => number | null): Array<number | null> =>
+		slotIndices.map((idx) => (idx === null ? null : fn(idx)));
+
+	const minDepth = yDisplay.reduce<number>(
+		(acc, v) => (v !== null && v < acc ? v : acc),
+		Number.POSITIVE_INFINITY
+	);
+	const maxDepth = yDisplay.reduce<number>(
+		(acc, v) => (v !== null && v > acc ? v : acc),
+		Number.NEGATIVE_INFINITY
+	);
+	const hasDepthSpan = Number.isFinite(minDepth) && Number.isFinite(maxDepth);
+	if (!hasDepthSpan) {
+		return {
+			traces,
+			layout: { autosize: true, paper_bgcolor: '#FFFFFF', plot_bgcolor: '#FFFFFF' },
+			trackCount: 0,
+			hasCorrected
+		};
+	}
+
+	// Precompute slot-aligned derived series once
+	const nphiRawSlot = mapSlots((idx) => {
+		const v = rawNphiHit.values[idx];
+		return isFiniteNum(v) ? v : null;
+	});
+	const rhobRawSlot = mapSlots((idx) => {
+		const v = rawRhobHit.values[idx];
+		return isFiniteNum(v) ? v : null;
+	});
+	const nphiHcSlot = mapSlots((idx) => {
+		const c = nphiHcArr?.[idx];
+		if (hasCorrected && isFiniteNum(c)) return c;
+		const r = rawNphiHit.values[idx];
+		return isFiniteNum(r) ? r : null;
+	});
+	const rhobHcSlot = mapSlots((idx) => {
+		const c = rhobHcArr?.[idx];
+		if (hasCorrected && isFiniteNum(c)) return c;
+		const r = rawRhobHit.values[idx];
+		return isFiniteNum(r) ? r : null;
+	});
+
+	const phiRawSlot = mapSlots((idx) => {
+		const nr = rawNphiHit.values[idx];
+		const rr = rawRhobHit.values[idx];
+		if (!isFiniteNum(nr) || !isFiniteNum(rr)) return null;
+		return ndTriangleCoords(nr, rr, sand, clay, fluid)?.phi ?? null;
+	});
+	const phiHcSlot = mapSlots((idx) => {
+		const nr = rawNphiHit.values[idx];
+		const rr = rawRhobHit.values[idx];
+		if (!isFiniteNum(nr) || !isFiniteNum(rr)) return null;
+		const nh = hasCorrected && isFiniteNum(nphiHcArr?.[idx]) ? nphiHcArr![idx]! : nr;
+		const rh = hasCorrected && isFiniteNum(rhobHcArr?.[idx]) ? rhobHcArr![idx]! : rr;
+		return ndTriangleCoords(nh, rh, sand, clay, fluid)?.phi ?? null;
+	});
+	const vshDnRawSlot = mapSlots((idx) => {
+		const nr = rawNphiHit.values[idx];
+		const rr = rawRhobHit.values[idx];
+		if (!isFiniteNum(nr) || !isFiniteNum(rr)) return null;
+		const c = ndTriangleCoords(nr, rr, sand, clay, fluid);
+		return c ? Math.max(-0.2, Math.min(1.2, c.vcl)) : null;
+	});
+	const vshDnHcSlot = mapSlots((idx) => {
+		const nr = rawNphiHit.values[idx];
+		const rr = rawRhobHit.values[idx];
+		if (!isFiniteNum(nr) || !isFiniteNum(rr)) return null;
+		const nh = hasCorrected && isFiniteNum(nphiHcArr?.[idx]) ? nphiHcArr![idx]! : nr;
+		const rh = hasCorrected && isFiniteNum(rhobHcArr?.[idx]) ? rhobHcArr![idx]! : rr;
+		const c = ndTriangleCoords(nh, rh, sand, clay, fluid);
+		return c ? Math.max(-0.2, Math.min(1.2, c.vcl)) : null;
+	});
+
+	// Track layout
+	type TrackKey =
+		| 'context'
+		| 'driver'
+		| 'xover_raw'
+		| 'xover_hc'
+		| 'nphi'
+		| 'rhob'
+		| 'impact'
+		| 'dnphi'
+		| 'drhob'
+		| 'dimpact';
+
+	const activeTracks: Array<{ key: TrackKey; weight: number }> =
+		viewMode === 'crossover'
+			? [
+					{ key: 'context', weight: 0.9 },
+					{ key: 'driver', weight: 1.0 },
+					{ key: 'xover_raw', weight: 1.15 },
+					{ key: 'xover_hc', weight: 1.15 },
+					{ key: 'impact', weight: 1.0 }
+				]
+			: viewMode === 'tracks'
+				? [
+						{ key: 'context', weight: 0.9 },
+						{ key: 'driver', weight: 1.0 },
+						{ key: 'nphi', weight: 1.05 },
+						{ key: 'rhob', weight: 1.05 },
+						{ key: 'impact', weight: 1.0 }
+					]
+				: [
+						{ key: 'context', weight: 0.9 },
+						{ key: 'dnphi', weight: 1.05 },
+						{ key: 'drhob', weight: 1.05 },
+						{ key: 'dimpact', weight: 1.05 }
+					];
+
+	const trackCount = activeTracks.length;
+	const gap = trackCount <= 4 ? 0.028 : 0.022;
+	const usableWidth = Math.max(0.2, 1 - gap * (trackCount - 1));
+	const totalWeight = activeTracks.reduce((acc, t) => acc + t.weight, 0);
+
+	let cursor = 0;
+	const domains: Array<[number, number]> = activeTracks.map((t, i) => {
+		const w = (usableWidth * t.weight) / totalWeight;
+		const start = Number(cursor.toFixed(4));
+		const end = i === trackCount - 1 ? 1.0 : Number(Math.min(1, cursor + w).toFixed(4));
+		cursor += w + gap;
+		return [start, end];
+	});
+
+	const xRefFor = (ti: number) => (ti === 0 ? 'x' : `x${ti + 1}`);
+	const xLayoutFor = (ti: number) => (ti === 0 ? 'xaxis' : `xaxis${ti + 1}`);
+	// Secondary overlay axes start after primary track axes
+	let nextExtraAxisIdx = trackCount + 1;
+	const allocOverlayAxis = () => {
+		const idx = nextExtraAxisIdx++;
+		return { xref: `x${idx}`, layoutKey: `xaxis${idx}` };
+	};
+
+	const hasBottomAxis =
+		viewMode === 'crossover' ||
+		(viewMode !== 'delta' && hasShcInv && !(showFluidProps && hasDynamicFluid));
+
+	const layout: Record<string, any> = {
+		autosize: true,
+		paper_bgcolor: '#FFFFFF',
+		plot_bgcolor: '#FFFFFF',
+		dragmode: 'pan',
+		margin: { l: 54, r: 12, t: 48, b: hasBottomAxis ? 52 : 38 },
+		legend: {
+			orientation: 'h',
+			x: 0,
+			y: hasBottomAxis ? -0.12 : -0.07,
+			xanchor: 'left',
+			yanchor: 'top',
+			font: { family: 'Inter', size: 9.5, color: '#334155' }
+		},
+		yaxis: {
+			title: { text: `Depth (${depthUnit})`, font: { family: 'Inter', size: 11, color: '#334155' } },
+			autorange: 'reversed',
+			showgrid: true,
+			gridcolor: '#E2E8F0',
+			zeroline: false,
+			tickfont: { family: 'JetBrains Mono', size: 9.5, color: '#64748B' }
+		},
+		shapes: [] as Record<string, any>[]
+	};
+
+	// Self-contained closed polygon ribbon helpers (zero cross-gap chord artifacts)
+	type RibbonSample = { low: number; high: number; y: number };
+
+	const emitPolygonSubpaths = (
+		xref: string,
+		segments: RibbonSample[][],
+		fillcolor: string,
+		name?: string
+	) => {
+		const polyX: Array<number | null> = [];
+		const polyY: Array<number | null> = [];
+		for (const seg of segments) {
+			if (seg.length < 2) continue;
+			if (!seg.some((pt) => Math.abs(pt.high - pt.low) > 1e-9)) continue;
+			let i = 0;
+			while (i < seg.length) {
+				if (Math.abs(seg[i].high - seg[i].low) <= 1e-12) {
+					i++;
+					continue;
+				}
+				const start = Math.max(0, i - 1);
+				let j = i;
+				while (j + 1 < seg.length && Math.abs(seg[j + 1].high - seg[j + 1].low) > 1e-12) {
+					j++;
+				}
+				const end = Math.min(seg.length - 1, j + 1);
+				if (end > start) {
+					if (polyX.length > 0) {
+						polyX.push(null);
+						polyY.push(null);
+					}
+					for (let k = start; k <= end; k++) {
+						polyX.push(seg[k].low);
+						polyY.push(seg[k].y);
+					}
+					for (let k = end; k >= start; k--) {
+						polyX.push(seg[k].high);
+						polyY.push(seg[k].y);
+					}
+					polyX.push(seg[start].low);
+					polyY.push(seg[start].y);
+				}
+				i = j + 1;
+			}
+		}
+		if (polyX.length === 0) return;
+		traces.push({
+			type: 'scatter',
+			mode: 'lines',
+			name: name ?? 'Band',
+			x: polyX,
+			y: polyY,
+			xaxis: xref,
+			yaxis: 'y',
+			fill: 'toself',
+			fillcolor,
+			line: { width: 0, color: 'rgba(0,0,0,0)', simplify: false },
+			connectgaps: false,
+			hoverinfo: 'skip',
+			showlegend: Boolean(name)
+		});
+	};
+
+	const addSignedRibbon = (
+		xref: string,
+		a: Array<number | null>,
+		b: Array<number | null>,
+		direction: 'a_gt_b' | 'b_gt_a',
+		fillcolor: string,
+		name?: string
+	) => {
+		const segments: RibbonSample[][] = [];
+		let current: RibbonSample[] = [];
+		const diff = (av: number, bv: number) => (direction === 'a_gt_b' ? av - bv : bv - av);
+		const sample = (av: number, bv: number, yv: number): RibbonSample => {
+			if (direction === 'a_gt_b') {
+				return { low: bv, high: Math.max(av, bv), y: yv };
+			}
+			return { low: av, high: Math.max(av, bv), y: yv };
+		};
+		for (let i = 0; i < yDisplay.length; i++) {
+			const av = a[i];
+			const bv = b[i];
+			const yv = yDisplay[i];
+			if (av !== null && bv !== null && yv !== null) {
+				if (current.length > 0) {
+					const prevA = a[i - 1]!;
+					const prevB = b[i - 1]!;
+					const prevY = yDisplay[i - 1]!;
+					const d0 = diff(prevA, prevB);
+					const d1 = diff(av, bv);
+					if ((d0 > 0 && d1 < 0) || (d0 < 0 && d1 > 0)) {
+						const frac = d0 / (d0 - d1);
+						const crossX = prevA + frac * (av - prevA);
+						const crossY = prevY + frac * (yv - prevY);
+						current.push({ low: crossX, high: crossX, y: crossY });
+					}
+				}
+				current.push(sample(av, bv, yv));
+			} else if (current.length > 0) {
+				segments.push(current);
+				current = [];
+			}
+		}
+		if (current.length > 0) segments.push(current);
+		emitPolygonSubpaths(xref, segments, fillcolor, name);
+	};
+
+	const addRefLine = (
+		xref: string,
+		xVal: number,
+		color: string,
+		dash: string = 'dot',
+		width: number = 1
+	) => {
+		traces.push({
+			type: 'scatter',
+			mode: 'lines',
+			x: [xVal, xVal],
+			y: [minDepth, maxDepth],
+			xaxis: xref,
+			yaxis: 'y',
+			line: { color, width, dash },
+			hoverinfo: 'skip',
+			showlegend: false
+		});
+	};
+
+	// Helper to emit vertical flag-band polygons (e.g. HC_FLAG, COAL, BADHOLE) on Track 1
+	const addFlagBand = (
+		xref: string,
+		predicate: (idx: number) => boolean,
+		x0: number,
+		x1: number,
+		fillcolor: string,
+		name: string
+	) => {
+		const polyX: Array<number | null> = [];
+		const polyY: Array<number | null> = [];
+		let runStart: number | null = null;
+		let runEnd: number | null = null;
+
+		const flush = () => {
+			if (runStart === null || runEnd === null) return;
+			const yLo = runStart;
+			const yHi = runEnd === runStart ? runEnd + 0.15 : runEnd;
+			if (polyX.length > 0) {
+				polyX.push(null);
+				polyY.push(null);
+			}
+			polyX.push(x0, x1, x1, x0, x0);
+			polyY.push(yLo, yLo, yHi, yHi, yLo);
+			runStart = null;
+			runEnd = null;
+		};
+
+		for (let i = 0; i < slotIndices.length; i++) {
+			const idx = slotIndices[i];
+			const yv = yDisplay[i];
+			if (idx !== null && yv !== null && predicate(idx)) {
+				if (runStart === null) runStart = yv;
+				runEnd = yv;
+			} else {
+				flush();
+			}
+		}
+		flush();
+		if (polyX.length === 0) return;
+
+		traces.push({
+			type: 'scatter',
+			mode: 'lines',
+			name,
+			x: polyX,
+			y: polyY,
+			xaxis: xref,
+			yaxis: 'y',
+			fill: 'toself',
+			fillcolor,
+			line: { width: 0, color: 'rgba(0,0,0,0)' },
+			hoverinfo: 'skip',
+			showlegend: true
+		});
+	};
+
+	// Helper for compatible-scale NPHI + RHOB crossover track (Before or After)
+	const buildCrossoverTrack = (
+		ti: number,
+		nphiSeries: Array<number | null>,
+		rhobSeries: Array<number | null>,
+		titleTop: string,
+		titleBottom: string,
+		showLegend: boolean
+	) => {
+		const xref = xRefFor(ti);
+		const xLayoutKey = xLayoutFor(ti);
+		const domain = domains[ti];
+
+		const rhobMapped = rhobSeries.map((r) => (r !== null ? rhobToXoverNphi(r) : null));
+		// On reversed axis [0.45 -> -0.15], larger x sits to the LEFT.
+		// Gas crossover: RHOB reads low -> rhobMapped > nphi -> shaded gold/yellow.
+		// Shale separation: NPHI reads high -> nphi > rhobMapped -> shaded light slate.
+		addSignedRibbon(
+			xref,
+			rhobMapped,
+			nphiSeries,
+			'a_gt_b',
+			'rgba(250, 204, 21, 0.45)',
+			showLegend ? 'Gas Crossover' : undefined
+		);
+		addSignedRibbon(
+			xref,
+			nphiSeries,
+			rhobMapped,
+			'a_gt_b',
+			'rgba(148, 163, 184, 0.22)',
+			showLegend ? 'Shale Sep.' : undefined
+		);
+
+		traces.push({
+			type: 'scatter',
+			mode: 'lines',
+			name: showLegend ? 'NPHI' : 'NPHI_HC',
+			x: nphiSeries,
+			y: yDisplay,
+			customdata: customIdx,
+			xaxis: xref,
+			yaxis: 'y',
+			connectgaps: false,
+			line: { color: '#2563EB', width: 1.5, dash: showLegend ? 'dot' : 'solid' },
+			showlegend: showLegend,
+			hovertemplate: `${showLegend ? 'NPHI (raw)' : 'NPHI_HC'}: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+		});
+
+		const rhobText = rhobSeries.map((r) => (r !== null ? r.toFixed(3) : '—'));
+		traces.push({
+			type: 'scatter',
+			mode: 'lines',
+			name: showLegend ? 'RHOB' : 'RHOB_HC',
+			x: rhobMapped,
+			y: yDisplay,
+			customdata: customIdx,
+			text: rhobText,
+			xaxis: xref,
+			yaxis: 'y',
+			connectgaps: false,
+			line: { color: '#DC2626', width: 1.6, dash: showLegend ? 'dot' : 'solid' },
+			showlegend: showLegend,
+			hovertemplate: `${showLegend ? 'RHOB (raw)' : 'RHOB_HC'}: %{text} g/cc<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+		});
+
+		layout[xLayoutKey] = {
+			domain,
+			anchor: 'y',
+			side: 'top',
+			range: [XOVER_NPHI_LEFT, XOVER_NPHI_RIGHT],
+			showgrid: true,
+			gridcolor: '#E2E8F0',
+			zeroline: false,
+			fixedrange: true,
+			title: {
+				text: titleTop,
+				font: { family: 'Inter', size: 10, color: '#2563EB' }
+			},
+			tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#2563EB' },
+			linecolor: '#2563EB',
+			tickcolor: '#2563EB'
+		};
+
+		// Secondary bottom axis showing true RHOB scale [1.95 -> 2.95]
+		const bottomAx = allocOverlayAxis();
+		traces.push({
+			type: 'scatter',
+			mode: 'lines',
+			x: [XOVER_RHOB_LEFT, XOVER_RHOB_RIGHT],
+			y: [minDepth, minDepth],
+			xaxis: bottomAx.xref,
+			yaxis: 'y',
+			opacity: 0,
+			hoverinfo: 'skip',
+			showlegend: false
+		});
+		layout[bottomAx.layoutKey] = {
+			overlaying: xref,
+			anchor: 'y',
+			side: 'bottom',
+			range: [XOVER_RHOB_LEFT, XOVER_RHOB_RIGHT],
+			showgrid: false,
+			zeroline: false,
+			fixedrange: true,
+			title: {
+				text: titleBottom,
+				font: { family: 'Inter', size: 9, color: '#DC2626' }
+			},
+			tickfont: { family: 'JetBrains Mono', size: 8, color: '#DC2626' },
+			linecolor: '#DC2626',
+			tickcolor: '#DC2626'
+		};
+	};
+
+	// Build each track
+	activeTracks.forEach((track, ti) => {
+		const xref = xRefFor(ti);
+		const xLayoutKey = xLayoutFor(ti);
+		const domain = domains[ti];
+
+		if (track.key === 'context') {
+			const useVsh = Boolean(vshGrArr);
+			const xMax = useVsh ? 1.0 : 150.0;
+			const flagSpan = xMax * 0.14;
+
+			// Flag ribbons on right margin of Track 1 so curves stay readable
+			addFlagBand(
+				xref,
+				(idx) => Boolean(flagArr && isFiniteNum(flagArr[idx]) && flagArr[idx]! >= 0.5),
+				0,
+				xMax,
+				activeMode === 'den' ? 'rgba(245, 158, 11, 0.18)' : 'rgba(16, 185, 129, 0.18)',
+				activeMode === 'den' ? 'DEN_CORR_FLAG' : 'HC_FLAG'
+			);
+			if (params.enableCoalFlagging && coalArr) {
+				addFlagBand(
+					xref,
+					(idx) => Boolean(isFiniteNum(coalArr[idx]) && coalArr[idx]! >= 0.5),
+					xMax - flagSpan,
+					xMax,
+					'rgba(30, 41, 59, 0.65)',
+					'Coal (Skipped)'
+				);
+			}
+			if (badholeArr) {
+				addFlagBand(
+					xref,
+					(idx) =>
+						Boolean(
+							isFiniteNum(badholeArr[idx]) &&
+								badholeArr[idx]! >= 0.5 &&
+								!(params.enableCoalFlagging && coalArr && isFiniteNum(coalArr[idx]) && coalArr[idx]! >= 0.5)
+						),
+					xMax - flagSpan * 1.9,
+					xMax - flagSpan * 1.05,
+					'rgba(220, 38, 38, 0.48)',
+					'Badhole'
+				);
+			}
+
+			if (useVsh && vshGrArr) {
+				const vshSlot = mapSlots((idx) => {
+					const v = vshGrArr[idx];
+					return isFiniteNum(v) ? Math.max(0, Math.min(1, v)) : null;
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'VSH_GR',
+					x: vshSlot,
+					y: yDisplay,
+					customdata: customIdx,
+					xaxis: xref,
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#15803D', width: 1.5 },
+					hovertemplate: `VSH_GR: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+				});
+				const cutoff =
+					activeMode === 'hc' && params.hcCorrectionMethod === 'sxo_flushed_zone'
+						? params.hcShaleCutoff
+						: 0.5;
+				addRefLine(xref, cutoff, '#64748B', 'dash', 1);
+			} else if (grHit) {
+				const grSlot = mapSlots((idx) => {
+					const v = grHit.values[idx];
+					return isFiniteNum(v) ? v : null;
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: grHit.name,
+					x: grSlot,
+					y: yDisplay,
+					customdata: customIdx,
+					xaxis: xref,
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#15803D', width: 1.5 },
+					hovertemplate: `${grHit.name}: %{x:.1f} gAPI<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+				});
+			}
+
+			layout[xLayoutKey] = {
+				domain,
+				anchor: 'y',
+				side: 'top',
+				range: [0, xMax],
+				showgrid: true,
+				gridcolor: '#E2E8F0',
+				zeroline: false,
+				fixedrange: true,
+				title: {
+					text: useVsh ? 'VSH_GR · Flags' : `${grHit?.name ?? 'GR'} · Flags`,
+					font: { family: 'Inter', size: 10, color: '#15803D' }
+				},
+				tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#15803D' },
+				linecolor: '#15803D',
+				tickcolor: '#15803D'
+			};
+		} else if (track.key === 'driver') {
+			if (showFluidProps && hasDynamicFluid) {
+				const rhoSlot = mapSlots((idx) => {
+					const v = rhoHArr?.[idx];
+					return isFiniteNum(v) ? v : null;
+				});
+				const hiSlot = mapSlots((idx) => {
+					const v = hiHArr?.[idx];
+					return isFiniteNum(v) ? v : null;
+				});
+				if (rhoHArr?.some(isFiniteNum)) {
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'ρ_hc (g/cc)',
+						x: rhoSlot,
+						y: yDisplay,
+						customdata: customIdx,
+						xaxis: xref,
+						yaxis: 'y',
+						connectgaps: false,
+						line: { color: '#7C3AED', width: 1.6 },
+						hovertemplate: `ρ_hc: %{x:.3f} g/cc<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+					});
+				}
+				if (hiHArr?.some(isFiniteNum)) {
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'HI_hc (v/v)',
+						x: hiSlot,
+						y: yDisplay,
+						customdata: customIdx,
+						xaxis: xref,
+						yaxis: 'y',
+						connectgaps: false,
+						line: { color: '#0891B2', width: 1.5, dash: 'dash' },
+						hovertemplate: `HI_hc: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+					});
+				}
+				layout[xLayoutKey] = {
+					domain,
+					anchor: 'y',
+					side: 'top',
+					range: [0, 1.2],
+					showgrid: true,
+					gridcolor: '#E2E8F0',
+					zeroline: false,
+					fixedrange: true,
+					title: {
+						text: 'ρ_hc · HI_hc',
+						font: { family: 'Inter', size: 10, color: '#7C3AED' }
+					},
+					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#7C3AED' },
+					linecolor: '#7C3AED',
+					tickcolor: '#7C3AED'
+				};
+			} else {
+				let minPos = 0.2;
+				let maxPos = 200;
+				if (rxoHit) {
+					const rxoSlot = mapSlots((idx) => {
+						const v = rxoHit.values[idx];
+						return isFiniteNum(v) && v > 0 ? v : null;
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: rxoHit.name,
+						x: rxoSlot,
+						y: yDisplay,
+						customdata: customIdx,
+						xaxis: xref,
+						yaxis: 'y',
+						connectgaps: false,
+						line: { color: '#0D9488', width: 1.15, dash: 'dot' },
+						hovertemplate: `${rxoHit.name}: %{x:.3g} Ω·m<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+					});
+					for (const v of rxoSlot) {
+						if (v !== null) {
+							if (v < minPos) minPos = v;
+							if (v > maxPos) maxPos = v;
+						}
+					}
+				}
+				if (rtHit) {
+					const rtSlot = mapSlots((idx) => {
+						const v = rtHit.values[idx];
+						return isFiniteNum(v) && v > 0 ? v : null;
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: rtHit.name,
+						x: rtSlot,
+						y: yDisplay,
+						customdata: customIdx,
+						xaxis: xref,
+						yaxis: 'y',
+						connectgaps: false,
+						line: { color: '#B91C1C', width: 1.6 },
+						hovertemplate: `${rtHit.name}: %{x:.3g} Ω·m<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+					});
+					for (const v of rtSlot) {
+						if (v !== null) {
+							if (v < minPos) minPos = v;
+							if (v > maxPos) maxPos = v;
+						}
+					}
+				}
+
+				const logMin = Math.floor(Math.log10(Math.max(1e-2, minPos * 0.8)));
+				const logMax = Math.ceil(Math.log10(Math.max(20, maxPos * 1.2)));
+				layout[xLayoutKey] = {
+					domain,
+					anchor: 'y',
+					side: 'top',
+					type: 'log',
+					range: [logMin, logMax],
+					showgrid: true,
+					gridcolor: '#E2E8F0',
+					zeroline: false,
+					fixedrange: true,
+					title: {
+						text: hasShcInv ? 'Rt (Ω·m)' : 'Rt · Rxo (Ω·m)',
+						font: { family: 'Inter', size: 10, color: '#B91C1C' }
+					},
+					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#B91C1C' },
+					linecolor: '#B91C1C',
+					tickcolor: '#B91C1C'
+				};
+
+				// Overlay SHC_INV (1 - Sxo) on bottom axis when available
+				if (hasShcInv && shcInvArr) {
+					const shiAx = allocOverlayAxis();
+					const shiSlot = mapSlots((idx) => {
+						const v = shcInvArr[idx];
+						return isFiniteNum(v) ? Math.max(0, Math.min(1, v)) : null;
+					});
+					const zeroSlot = shiSlot.map((v) => (v !== null ? 0 : null));
+					addSignedRibbon(
+						shiAx.xref,
+						shiSlot,
+						zeroSlot,
+						'a_gt_b',
+						'rgba(16, 185, 129, 0.24)'
+					);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'S_hi (1−Sxo)',
+						x: shiSlot,
+						y: yDisplay,
+						customdata: customIdx,
+						xaxis: shiAx.xref,
+						yaxis: 'y',
+						connectgaps: false,
+						line: { color: '#059669', width: 1.45 },
+						hovertemplate: `S_hi (1−Sxo): %{x:.2f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+					});
+					layout[shiAx.layoutKey] = {
+						overlaying: xref,
+						anchor: 'y',
+						side: 'bottom',
+						range: [0, 1],
+						showgrid: false,
+						zeroline: false,
+						fixedrange: true,
+						title: {
+							text: 'S_hi (1−Sxo)',
+							font: { family: 'Inter', size: 9, color: '#059669' }
+						},
+						tickfont: { family: 'JetBrains Mono', size: 8, color: '#059669' },
+						linecolor: '#059669',
+						tickcolor: '#059669'
+					};
+				}
+			}
+		} else if (track.key === 'xover_raw') {
+			buildCrossoverTrack(
+				ti,
+				nphiRawSlot,
+				rhobRawSlot,
+				`Before: ${rawNphiHit.name} (v/v)`,
+				`${rawRhobHit.name} (g/cc)`,
+				true
+			);
+		} else if (track.key === 'xover_hc') {
+			buildCrossoverTrack(
+				ti,
+				nphiHcSlot,
+				rhobHcSlot,
+				'After: NPHI_HC (v/v)',
+				'RHOB_HC (g/cc)',
+				false
+			);
+		} else if (track.key === 'nphi') {
+			addSignedRibbon(
+				xref,
+				nphiHcSlot,
+				nphiRawSlot,
+				'a_gt_b',
+				'rgba(16, 185, 129, 0.30)',
+				'+Δ (Restore)'
+			);
+			addSignedRibbon(
+				xref,
+				nphiRawSlot,
+				nphiHcSlot,
+				'a_gt_b',
+				'rgba(239, 68, 68, 0.28)',
+				'−Δ Shift'
+			);
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: `${rawNphiHit.name} (raw)`,
+				x: nphiRawSlot,
+				y: yDisplay,
+				customdata: customIdx,
+				xaxis: xref,
+				yaxis: 'y',
+				connectgaps: false,
+				line: { color: '#64748B', width: 1.15, dash: 'dot' },
+				hovertemplate: `${rawNphiHit.name}: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+			});
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'NPHI_HC',
+				x: nphiHcSlot,
+				y: yDisplay,
+				customdata: customIdx,
+				xaxis: xref,
+				yaxis: 'y',
+				connectgaps: false,
+				line: { color: '#2563EB', width: 1.7 },
+				hovertemplate: `NPHI_HC: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+			});
+			layout[xLayoutKey] = {
+				domain,
+				anchor: 'y',
+				side: 'top',
+				range: [0.45, -0.05],
+				showgrid: true,
+				gridcolor: '#E2E8F0',
+				zeroline: false,
+				fixedrange: true,
+				title: { text: 'NPHI (v/v)', font: { family: 'Inter', size: 10, color: '#2563EB' } },
+				tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#2563EB' },
+				linecolor: '#2563EB',
+				tickcolor: '#2563EB'
+			};
+		} else if (track.key === 'rhob') {
+			addSignedRibbon(xref, rhobHcSlot, rhobRawSlot, 'a_gt_b', 'rgba(16, 185, 129, 0.30)');
+			addSignedRibbon(xref, rhobRawSlot, rhobHcSlot, 'a_gt_b', 'rgba(239, 68, 68, 0.28)');
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: `${rawRhobHit.name} (raw)`,
+				x: rhobRawSlot,
+				y: yDisplay,
+				customdata: customIdx,
+				xaxis: xref,
+				yaxis: 'y',
+				connectgaps: false,
+				line: { color: '#64748B', width: 1.15, dash: 'dot' },
+				showlegend: false,
+				hovertemplate: `${rawRhobHit.name}: %{x:.3f} g/cc<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+			});
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'RHOB_HC',
+				x: rhobHcSlot,
+				y: yDisplay,
+				customdata: customIdx,
+				xaxis: xref,
+				yaxis: 'y',
+				connectgaps: false,
+				line: { color: '#DC2626', width: 1.7 },
+				hovertemplate: `RHOB_HC: %{x:.3f} g/cc<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+			});
+			layout[xLayoutKey] = {
+				domain,
+				anchor: 'y',
+				side: 'top',
+				range: [1.95, 2.95],
+				showgrid: true,
+				gridcolor: '#E2E8F0',
+				zeroline: false,
+				fixedrange: true,
+				title: { text: 'RHOB (g/cc)', font: { family: 'Inter', size: 10, color: '#DC2626' } },
+				tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#DC2626' },
+				linecolor: '#DC2626',
+				tickcolor: '#DC2626'
+			};
+		} else if (track.key === 'impact') {
+			if (impactTrack === 'vsh') {
+				if (vshGrArr) {
+					const vshGrSlot = mapSlots((idx) => {
+						const v = vshGrArr[idx];
+						return isFiniteNum(v) ? Math.max(0, Math.min(1, v)) : null;
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'VSH_GR (target)',
+						x: vshGrSlot,
+						y: yDisplay,
+						customdata: customIdx,
+						xaxis: xref,
+						yaxis: 'y',
+						connectgaps: false,
+						line: { color: '#15803D', width: 1.4, dash: 'dash' },
+						showlegend: false,
+						hovertemplate: `VSH_GR: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+					});
+				}
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'VSH_DN (raw)',
+					x: vshDnRawSlot,
+					y: yDisplay,
+					customdata: customIdx,
+					xaxis: xref,
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#94A3B8', width: 1.15, dash: 'dot' },
+					hovertemplate: `VSH_DN raw: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'VSH_DN (HC)',
+					x: vshDnHcSlot,
+					y: yDisplay,
+					customdata: customIdx,
+					xaxis: xref,
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#EA580C', width: 1.7 },
+					hovertemplate: `VSH_DN HC: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+				});
+				layout[xLayoutKey] = {
+					domain,
+					anchor: 'y',
+					side: 'top',
+					range: [0, 1],
+					showgrid: true,
+					gridcolor: '#E2E8F0',
+					zeroline: false,
+					fixedrange: true,
+					title: {
+						text: 'VSH_DN vs VSH_GR',
+						font: { family: 'Inter', size: 10, color: '#EA580C' }
+					},
+					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#EA580C' },
+					linecolor: '#EA580C',
+					tickcolor: '#EA580C'
+				};
+			} else {
+				// PHIT Raw vs. PHIT HC + Core CPORE dots
+				addSignedRibbon(
+					xref,
+					phiRawSlot,
+					phiHcSlot,
+					'a_gt_b',
+					'rgba(59, 130, 246, 0.25)',
+					'Φ Reduction'
+				);
+				addSignedRibbon(xref, phiHcSlot, phiRawSlot, 'a_gt_b', 'rgba(245, 158, 11, 0.25)');
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PHIT (raw)',
+					x: phiRawSlot,
+					y: yDisplay,
+					customdata: customIdx,
+					xaxis: xref,
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#64748B', width: 1.15, dash: 'dot' },
+					hovertemplate: `PHIT raw: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PHIT (HC)',
+					x: phiHcSlot,
+					y: yDisplay,
+					customdata: customIdx,
+					xaxis: xref,
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#0F766E', width: 1.7 },
+					hovertemplate: `PHIT HC: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+				});
+				const corePts = resolveDiscreteCorePorosity(depthsMeters, indices, curves, coreSamples);
+				if (corePts.length > 0) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `CPORE (${corePts.length})`,
+						x: corePts.map((p) => p.cpore),
+						y: corePts.map((p) => toDisplayDepth(p.depthM)),
+						customdata: corePts.map((p) => p.idx),
+						text: corePts.map((p) => (p.label ? ` · ${p.label}` : '')),
+						xaxis: xref,
+						yaxis: 'y',
+						marker: {
+							size: 6,
+							color: '#1E293B',
+							symbol: 'circle',
+							line: { color: '#FFFFFF', width: 1 }
+						},
+						hovertemplate: `CPORE: %{x:.3f} v/v%{text}<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+					});
+				}
+				layout[xLayoutKey] = {
+					domain,
+					anchor: 'y',
+					side: 'top',
+					range: [0.45, 0],
+					showgrid: true,
+					gridcolor: '#E2E8F0',
+					zeroline: false,
+					fixedrange: true,
+					title: {
+						text: corePts.length > 0 ? 'PHIT · CPORE (v/v)' : 'PHIT Impact (v/v)',
+						font: { family: 'Inter', size: 10, color: '#0F766E' }
+					},
+					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#0F766E' },
+					linecolor: '#0F766E',
+					tickcolor: '#0F766E'
+				};
+			}
+		} else if (track.key === 'dnphi' || track.key === 'drhob' || track.key === 'dimpact') {
+			const zeroSlot = yDisplay.map((y) => (y !== null ? 0 : null));
+			let deltaSlot: Array<number | null>;
+			let label: string;
+			let unit: string;
+			let color: string;
+			let tol: number;
+
+			if (track.key === 'dnphi') {
+				deltaSlot = slotIndices.map((idx, i) => {
+					if (idx === null) return null;
+					const r = nphiRawSlot[i];
+					const c = nphiHcSlot[i];
+					return r !== null && c !== null ? c - r : null;
+				});
+				label = 'ΔNPHI (v/v)';
+				unit = 'v/v';
+				color = '#2563EB';
+				tol = 0.01;
+			} else if (track.key === 'drhob') {
+				deltaSlot = slotIndices.map((idx, i) => {
+					if (idx === null) return null;
+					const r = rhobRawSlot[i];
+					const c = rhobHcSlot[i];
+					return r !== null && c !== null ? c - r : null;
+				});
+				label = 'ΔRHOB (g/cc)';
+				unit = 'g/cc';
+				color = '#DC2626';
+				tol = 0.01;
+			} else if (impactTrack === 'vsh' && vshGrArr) {
+				deltaSlot = slotIndices.map((idx, i) => {
+					if (idx === null) return null;
+					const vd = vshDnHcSlot[i];
+					const vg = vshGrArr[idx];
+					return vd !== null && isFiniteNum(vg) ? vd - vg : null;
+				});
+				label = 'VSH_DN(HC) − VSH_GR';
+				unit = 'v/v';
+				color = '#EA580C';
+				tol = 0.05;
+			} else {
+				deltaSlot = slotIndices.map((idx, i) => {
+					if (idx === null) return null;
+					const pr = phiRawSlot[i];
+					const ph = phiHcSlot[i];
+					return pr !== null && ph !== null ? ph - pr : null;
+				});
+				label = 'ΔPHIT (v/v)';
+				unit = 'v/v';
+				color = '#0F766E';
+				tol = 0.01;
+			}
+
+			addSignedRibbon(
+				xref,
+				deltaSlot,
+				zeroSlot,
+				'a_gt_b',
+				'rgba(16, 185, 129, 0.28)',
+				track.key === 'dnphi' ? '+Δ' : undefined
+			);
+			addSignedRibbon(
+				xref,
+				zeroSlot,
+				deltaSlot,
+				'a_gt_b',
+				'rgba(239, 68, 68, 0.26)',
+				track.key === 'dnphi' ? '−Δ' : undefined
+			);
+			addRefLine(xref, 0, '#475569', 'solid', 1);
+			addRefLine(xref, tol, '#94A3B8', 'dot', 0.9);
+			addRefLine(xref, -tol, '#94A3B8', 'dot', 0.9);
+
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: label,
+				x: deltaSlot,
+				y: yDisplay,
+				customdata: customIdx,
+				xaxis: xref,
+				yaxis: 'y',
+				connectgaps: false,
+				line: { color, width: 1.55 },
+				hovertemplate: `${label}: %{x:+.4f} ${unit}<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+			});
+
+			let maxAbs = tol * 3;
+			for (const v of deltaSlot) {
+				if (v !== null && Math.abs(v) > maxAbs) maxAbs = Math.abs(v);
+			}
+			const span = Number((maxAbs * 1.15).toFixed(3));
+			layout[xLayoutKey] = {
+				domain,
+				anchor: 'y',
+				side: 'top',
+				range: [-span, span],
+				showgrid: true,
+				gridcolor: '#E2E8F0',
+				zeroline: false,
+				fixedrange: true,
+				title: { text: label, font: { family: 'Inter', size: 10, color } },
+				tickfont: { family: 'JetBrains Mono', size: 8.5, color },
+				linecolor: color,
+				tickcolor: color
+			};
+		}
+	});
+
+	return { traces, layout, trackCount, hasCorrected };
+}

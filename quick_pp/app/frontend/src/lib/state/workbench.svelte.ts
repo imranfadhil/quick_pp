@@ -1,5 +1,6 @@
 import { resolveCrossplot, type CrossplotContext, type CrossplotId } from '../utils/crossplots';
 import type { EnvQcTrackFilter, EnvQcViewMode } from '../utils/envCorrQc';
+import type { HcQcImpactTrack, HcQcSummaryTab, HcQcViewMode } from '../utils/hcCorrQc';
 import type { DepthAlignViewMode } from '../utils/depthAlignmentQc';
 import type { PressureDisplayUnit, TempDisplayUnit } from '../utils/tempPressureProfile';
 
@@ -863,6 +864,12 @@ class WorkbenchState {
 	envQcTrackFilter = $state<EnvQcTrackFilter>('all');
 	envQcShowSigma = $state<boolean>(true);
 	envQcShowFluidRes = $state<boolean>(false);
+
+	/** Controls for the 'hc-corr-qc' NPHI–RHOB Hydrocarbon / Log Correction QC view. */
+	hcQcViewMode = $state<HcQcViewMode>('crossover');
+	hcQcImpactTrack = $state<HcQcImpactTrack>('phit');
+	hcQcShowFluidProps = $state<boolean>(false);
+	hcQcSummaryTab = $state<HcQcSummaryTab>('curves');
 
 	/** Display units for the 'temp-pressure' Temperature & Pressure Profile plot. */
 	tempPlotUnit = $state<TempDisplayUnit>('degC');
