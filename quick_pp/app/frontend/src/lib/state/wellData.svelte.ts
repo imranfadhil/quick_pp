@@ -95,6 +95,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'GR_ENV_CORR',
 			'NPHI_ENV_CORR',
 			'RHOB_ENV_CORR',
+			'PEF_ENV_CORR',
 			'RT_ENV_CORR',
 			'CALI_ENV_CORR',
 			'DT_ENV_CORR',
@@ -109,7 +110,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'ENV_RM',
 			'ENV_RMF',
 			'ENV_RW',
-			...['GR', 'NPHI', 'RHOB', 'RT', 'DT'].flatMap((l) => [
+			...['GR', 'NPHI', 'RHOB', 'PEF', 'RT', 'DT'].flatMap((l) => [
 				`${l}_QC_CONF`,
 				`${l}_QC_STATUS`,
 				`${l}_SIGMA`,

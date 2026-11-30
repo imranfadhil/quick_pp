@@ -484,3 +484,186 @@ def test_workspace_porosity_auto_routes_pre_hc_rhob_for_continuous_rho_fl(monkey
     # Auto-routing ensures continuous PHID matches pre-HC RHOB (no double-correction bias!)
     np.testing.assert_allclose(body_hc["data"]["PHID"], body_raw["data"]["PHID"], atol=1e-5)
     np.testing.assert_allclose(body_hc["data"]["RHO_FL"], body_raw["data"]["RHO_FL"], atol=1e-5)
+
+
+def test_phase2_backend_wiring_pef_masking_env_temp_and_sxo_hc(monkeypatch):
+    """Verify _apply_qc_weighted_inputs preserves PEF/DT masks, Sxo HC mode works, and saturation uses ENV_TEMP_C."""
+    import pandas as pd
+
+    from quick_pp.app.backend.services import workspace as ws_service
+    from quick_pp.app.backend.services.workspace import (
+        QcWeightedInputsMixin,
+        WorkspaceHCCorrectionRequest,
+        WorkspaceSaturationRequest,
+        _apply_qc_weighted_inputs,
+        workspace_hc_correction,
+        workspace_saturation,
+    )
+
+    n = 12
+    depths = np.linspace(2000.0, 2011.0, n)
+    df = pd.DataFrame(
+        {
+            "DEPTH": depths,
+            "TVD": depths,
+            "TVDSS": depths,
+            "GR": np.full(n, 20.0),
+            "NPHI": np.full(n, 0.12),
+            "RHOB": np.full(n, 2.18),
+            "PEF": np.full(n, 25.0),
+            "PEF_ENV_CORR": np.full(n, np.nan),
+            "PEF_QC_STATUS": np.full(n, 2.0),
+            "PEF_QC_CONF": np.full(n, 0.0),
+            "DTC": np.full(n, 189.0),
+            "DT_ENV_CORR": np.full(n, np.nan),
+            "DT_QC_STATUS": np.full(n, 2.0),
+            "DT_QC_CONF": np.full(n, 0.0),
+            "RT": np.full(n, 40.0),
+            "RXO_EST": np.full(n, 4.0),
+            "ENV_RMF": np.full(n, 0.08),
+            "ENV_RW": np.full(n, 0.04),
+            "ENV_TEMP_C": np.full(n, 55.0),  # Offshore cold profile vs linear ~85 C
+            "GAS_FLAG": np.full(n, 1.0),
+            "PHIT": np.full(n, 0.25),
+            "PHIE": np.full(n, 0.24),
+            "VCLAY": np.full(n, 0.05),
+        }
+    )
+
+    # 1. _apply_qc_weighted_inputs must preserve NaN masking on unreliable PEF/DT
+    req_qc = QcWeightedInputsMixin(use_env_corrected=True, confidence_weighting=True)
+    conditioned = _apply_qc_weighted_inputs(df, req_qc)
+    assert conditioned["PEF"].isna().all()
+    assert conditioned["DTC"].isna().all()
+
+    # 2. workspace_hc_correction in sxo_flushed_zone mode derives Sxo from RXO_EST + ENV_RMF
+    monkeypatch.setattr(
+        ws_service, "_get_filtered_well_df", lambda *args, **kwargs: df.copy()
+    )
+    monkeypatch.setattr(
+        ws_service, "_update_in_memory_well_cache", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        ws_service, "_record_well_model_config", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(ws_service, "_load_well_hole_sections", lambda *args, **kwargs: [])
+
+    hc_res = workspace_hc_correction(
+        1,
+        "W-P2",
+        WorkspaceHCCorrectionRequest(
+            correction_method="sxo_flushed_zone",
+            mode="dynamic",
+            rho_hc=0.20,
+            hi_hc=0.45,
+            use_env_corrected=True,
+            confidence_weighting=False,
+        ),
+    )
+    assert np.allclose(hc_res["data"]["TEMP_FL"], 55.0, atol=0.1)
+    assert np.all(np.asarray(hc_res["data"]["NPHI_HC"]) > 0.12)
+    assert np.all(np.asarray(hc_res["data"]["RHOB_HC"]) > 2.18)
+    assert "SHC_INV" in hc_res["data"]
+
+    # 3. workspace_saturation reuses ENV_TEMP_C when use_env_corrected=True
+    sat_env = workspace_saturation(
+        1,
+        "W-P2",
+        WorkspaceSaturationRequest(
+            use_env_corrected=True,
+            confidence_weighting=False,
+            surface_temp=25.0,
+            temp_gradient=30.0,
+        ),
+    )
+    sat_lin = workspace_saturation(
+        1,
+        "W-P2",
+        WorkspaceSaturationRequest(
+            use_env_corrected=False,
+            confidence_weighting=False,
+            surface_temp=25.0,
+            temp_gradient=30.0,
+        ),
+    )
+    assert np.allclose(sat_env["data"]["TEMP_GRAD"], 55.0, atol=0.1)
+    assert np.mean(sat_lin["data"]["TEMP_GRAD"]) > 80.0
+
+
+def test_env_outputs_wire_into_continuous_rho_fluid_sxo_hc_and_multi_mineral_pef(monkeypatch):
+    """Verify ENV_TEMP_C/RXO_EST/ENV_RMF feed downstream and barite PEF is excluded in multi-mineral."""
+    import pandas as pd
+
+    from quick_pp.app.backend.schemas.fluid_density import FluidDensityConfig
+    from quick_pp.app.backend.services import workspace as ws_service
+    from quick_pp.app.backend.services.workspace import (
+        WorkspaceHCCorrectionRequest,
+        WorkspaceLithologyRequest,
+        _compute_continuous_rho_fluid,
+        workspace_hc_correction,
+        workspace_lithology,
+    )
+
+    n = 12
+    depths = np.linspace(2000.0, 2011.0, n)
+    df = pd.DataFrame(
+        {
+            "DEPTH": depths,
+            "TVD": depths,
+            "GR": np.full(n, 25.0),
+            "NPHI": np.full(n, 0.12),
+            "RHOB": np.full(n, 2.18),
+            "PEF": np.full(n, 22.0),  # barite-corrupted off-scale PEF
+            "RT": np.full(n, 45.0),
+            "RXO_EST": np.full(n, 5.0),
+            "ENV_TEMP_C": np.full(n, 95.0),
+            "ENV_RMF": np.full(n, 0.08),
+            "ENV_RW": np.full(n, 0.04),
+            "ENV_QC_REASON": np.full(n, 2048, dtype=int),
+        }
+    )
+
+    # 1. _compute_continuous_rho_fluid picks up RXO_EST + ENV_RMF + ENV_TEMP_C -> Tier 1
+    cfg = FluidDensityConfig(mode="iterative_sxo", mud_type="WBM", rt_curve="RT")
+    res_rf = _compute_continuous_rho_fluid(
+        df=df, depth=df["DEPTH"], rhob_v=df["RHOB"].to_numpy(), rho_ma=np.full(n, RHO_MA), cfg=cfg
+    )
+    assert np.all(res_rf["RHO_FL_TIER"] == RHO_FL_TIER_RXO)
+    assert np.all((res_rf["SXO_EST"] > 0.0) & (res_rf["SXO_EST"] <= 1.0))
+
+    # 2. workspace_hc_correction supports sxo_flushed_zone using RXO_EST + ENV_RMF
+    monkeypatch.setattr(ws_service, "_get_filtered_well_df", lambda *a, **k: df.copy())
+    monkeypatch.setattr(ws_service, "_update_in_memory_well_cache", lambda *a, **k: None)
+    monkeypatch.setattr(ws_service, "_record_well_model_config", lambda *a, **k: None)
+    monkeypatch.setattr(ws_service, "_load_well_hole_sections", lambda *a, **k: [])
+
+    hc_res = workspace_hc_correction(
+        1,
+        "W-P2",
+        WorkspaceHCCorrectionRequest(
+            correction_method="sxo_flushed_zone",
+            rho_hc=0.20,
+            hi_hc=0.44,
+            confidence_weighting=False,
+            use_env_corrected=False,
+        ),
+    )
+    assert hc_res["hc_summary"]["correction_method"] == "sxo_flushed_zone"
+    assert hc_res["hc_summary"]["hc_flagged_count"] == n
+    assert np.mean(hc_res["data"]["RHOB_HC"]) > 2.18
+    assert np.mean(hc_res["data"]["NPHI_HC"]) > 0.12
+
+    # 3. workspace_lithology multi_mineral excludes barite-corrupted PEF (> 10 / bit 2048) cleanly
+    mm_res = workspace_lithology(
+        1,
+        "W-P2",
+        WorkspaceLithologyRequest(
+            model="multi_mineral",
+            minerals=["QUARTZ", "CALCITE", "SHALE"],
+            input_logs=["GR", "NPHI", "RHOB", "PEF"],
+            confidence_weighting=False,
+            use_env_corrected=False,
+        ),
+    )
+    assert all(v is None for v in mm_res["data"]["PEF_RECONSTRUCTED"])
+    assert np.allclose(mm_res["data"]["VSAND"], 1.0, atol=0.05)

@@ -103,11 +103,13 @@ from quick_pp.qaqc import (
     badhole_flagging,
     den_correction,
     den_correction_params_from_endpoints,
+    detect_vendor_corrected_curves,
     handle_outer_limit,
     invaded_zone_hc_correction,
     neu_den_xplot_hc_correction,
     neu_den_xplot_hc_correction_angle,
     stratigraphic_normalization,
+    sxo_hc_correction,
 )
 from quick_pp.ressum import calc_reservoir_summary, flag_interval
 from quick_pp.rock_type import (
@@ -822,10 +824,12 @@ def _compute_continuous_rho_fluid(
 
     temp_curve = None
     pres_curve = None
-    for name in ("TEMP", "TEMPERATURE"):
+    for name in ("TEMP", "TEMPERATURE", "ENV_TEMP_C"):
         if name in df.columns:
-            temp_curve = pd.to_numeric(df[name], errors="coerce").to_numpy(dtype=float)
-            break
+            cand_t = pd.to_numeric(df[name], errors="coerce").to_numpy(dtype=float)
+            if np.isfinite(cand_t).any():
+                temp_curve = cand_t
+                break
     for name in ("PRES", "PRESSURE"):
         if name in df.columns:
             pres_curve = pd.to_numeric(df[name], errors="coerce").to_numpy(dtype=float)
@@ -925,6 +929,8 @@ def _compute_continuous_rho_fluid(
         return vals if np.isfinite(vals).any() else None
 
     rxo = _curve(cfg.rxo_curve)
+    if rxo is None:
+        rxo = _curve("RXO_EST")
     rt = _curve(cfg.rt_curve)
 
     # Downhole Rw for the Sw fallback.
@@ -940,7 +946,7 @@ def _compute_continuous_rho_fluid(
 
     # Downhole Rmf for the Tier 1 Archie Sxo: prefer measured surface Rmf
     # converted to formation temperature via Arps' equation, else derive from
-    # WBM salinity via Bateman-Konen.
+    # WBM salinity via Bateman-Konen, else fall back to ENV_RMF if present.
     from quick_pp.environment import arps_resistivity, rw_from_salinity
 
     rmf_downhole = None
@@ -953,6 +959,8 @@ def _compute_continuous_rho_fluid(
             rmf_downhole = np.asarray(
                 rw_from_salinity(temp_arr, salinity_ppm), dtype=float
             ).ravel()
+        else:
+            rmf_downhole = _curve("ENV_RMF")
 
     fluid_zone = _resolve_fluid_zone_array(df, depth, contacts)
     badhole_arr = (
@@ -1007,7 +1015,6 @@ def _compute_continuous_rho_fluid(
 
         if any_matched:
             from quick_pp.environment import arps_resistivity
-            from quick_pp.fluid_type import brine_density
             from quick_pp.porosity import salinity_from_rmf
 
             is_obm_mask = np.isin(sec_mud_types, ["OBM", "SBM"])
@@ -1514,6 +1521,7 @@ _QC_WEIGHTED_LOGS = {
     "GR": "GR",
     "NPHI": "NPHI",
     "RHOB": "RHOB",
+    "PEF": "PEF",
     "RT": "RT",
     "DTC": "DT",
 }
@@ -1588,22 +1596,34 @@ def _apply_qc_weighted_inputs(df: pd.DataFrame, req: Any) -> pd.DataFrame:
     for log, qc in _QC_WEIGHTED_LOGS.items():
         if log in restored_ori or log not in out.columns:
             continue
-        conf_col, corr_col = f"{qc}_QC_CONF", f"{qc}_ENV_CORR"
+        conf_col, corr_col, status_col = (
+            f"{qc}_QC_CONF",
+            f"{qc}_ENV_CORR",
+            f"{qc}_QC_STATUS",
+        )
         has_conf = (
             conf_col in out.columns
             and pd.to_numeric(out[conf_col], errors="coerce").notna().any()
         )
-        has_corr = (
-            corr_col in out.columns
-            and pd.to_numeric(out[corr_col], errors="coerce").notna().any()
+        corr_present = corr_col in out.columns
+        corr_s = pd.to_numeric(out[corr_col], errors="coerce") if corr_present else None
+        is_masking_log = log in ("PEF", "DTC")
+        has_corr = corr_present and (
+            is_masking_log or (corr_s is not None and corr_s.notna().any())
         )
         if not has_conf and not (has_corr and use_env):
             continue
         raw = pd.to_numeric(out[log], errors="coerce")
         base = raw
-        if use_env and has_corr:
-            base = pd.to_numeric(out[corr_col], errors="coerce").fillna(raw)
-        if use_conf and has_conf:
+        if use_env and has_corr and corr_s is not None:
+            if is_masking_log and status_col in out.columns:
+                st_s = pd.to_numeric(out[status_col], errors="coerce")
+                # Preserve intentional NaN masking on unreliable (status == 2) PEF/DT samples
+                masked_unrel = (st_s == 2) & corr_s.isna()
+                base = corr_s.fillna(raw).where(~masked_unrel, np.nan)
+            else:
+                base = corr_s.fillna(raw)
+        if use_conf and has_conf and log != "PEF":
             conf = pd.to_numeric(out[conf_col], errors="coerce").fillna(1.0)
             if log == "RT":
                 lb = np.log10(base.clip(lower=1e-3))
@@ -1620,7 +1640,7 @@ def _apply_qc_weighted_inputs(df: pd.DataFrame, req: Any) -> pd.DataFrame:
             new = base
         if out is df:
             out = df.copy()
-        out[log] = new.where(raw.notna() | new.notna())
+        out[log] = new if is_masking_log else new.where(raw.notna() | new.notna())
         applied.append(log)
     if applied:
         out.attrs["qc_weighted_inputs"] = applied
@@ -1674,6 +1694,11 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
     cali_spike_threshold: float = Field(
         0.5, description="Local caliper spike deviation from rolling median (inches)"
     )
+    cali_deriv_threshold: float = Field(
+        0.0,
+        ge=0.0,
+        description="Depth-normalized |d(CALI)/d(DEPTH)| rugosity threshold (in/depth-unit); 0 disables",
+    )
 
 
 class GammaParameters(BaseModel):
@@ -1711,8 +1736,21 @@ class WorkspaceHCCorrectionRequest(
     mode: Literal["constant", "dynamic"] = Field(
         "constant", description="Constant fluid properties or dynamic P-T EOS modeling"
     )
-    correction_method: Literal["crossplot", "invaded_zone_standard"] = Field(
-        "crossplot", description="Hydrocarbon correction formulation"
+    correction_method: Literal[
+        "crossplot", "invaded_zone_standard", "sxo_flushed_zone"
+    ] = Field("crossplot", description="Hydrocarbon correction formulation")
+    mud_type: Optional[Literal["WBM", "OBM", "SBM"]] = Field(
+        None,
+        description="Mud type override ('WBM', 'OBM', 'SBM') for invaded-zone / Sxo HC correction",
+    )
+    hi_mf: Optional[float] = Field(
+        None, gt=0, description="Optional mud-filtrate hydrogen index override (v/v)"
+    )
+    shale_cutoff: Optional[float] = Field(
+        0.50,
+        ge=0.0,
+        le=1.0,
+        description="Vsh cutoff above which Sxo HC correction leaves non-reservoir shales unchanged",
     )
     mud_filtrate_density: Optional[float] = Field(
         None, gt=0, description="Mud-filtrate density from well metadata (g/cc)"
@@ -3766,11 +3804,19 @@ def workspace_hc_correction(
                     "TVD or TVDSS curve. Measured depth (DEPT/DEPTH) cannot be used "
                     "as a substitute."
                 )
+            temp_candidates = (
+                ("TEMP", "TEMPERATURE", "ENV_TEMP_C")
+                if req.use_env_corrected
+                else ("TEMP", "TEMPERATURE")
+            )
             temp_column = next(
                 (
                     curve_lookup[name]
-                    for name in ("TEMP", "TEMPERATURE")
+                    for name in temp_candidates
                     if name in curve_lookup
+                    and pd.to_numeric(df[curve_lookup[name]], errors="coerce")
+                    .notna()
+                    .any()
                 ),
                 None,
             )
@@ -3931,15 +3977,45 @@ def workspace_hc_correction(
         )
         correction_angles = corr_angle_for_valid
         if req.correction_method == "invaded_zone_standard":
-            if req.mud_filtrate_density is None:
+            eff_mf_density = req.mud_filtrate_density
+            eff_mf_salinity = req.mud_filtrate_salinity
+            eff_mud_type = req.mud_type or "WBM"
+            if (
+                eff_mf_density is None
+                or eff_mf_salinity is None
+                or req.mud_type is None
+            ):
+                hs_hc = _load_well_hole_sections(project_id, well_name)
+                if hs_hc:
+                    deepest_hs = sorted(
+                        hs_hc, key=lambda s: float(s.get("bottom") or 0.0), reverse=True
+                    )[0]
+                    if req.mud_type is None and deepest_hs.get("mud_type"):
+                        eff_mud_type = str(deepest_hs["mud_type"]).strip().upper()
+                    if (
+                        eff_mf_density is None
+                        and deepest_hs.get("filtrate_density") is not None
+                    ):
+                        eff_mf_density = float(deepest_hs["filtrate_density"])
+                    if (
+                        eff_mf_salinity is None
+                        and deepest_hs.get("mud_salinity") is not None
+                    ):
+                        eff_mf_salinity = float(deepest_hs["mud_salinity"])
+            if eff_mud_type in ("OBM", "SBM"):
+                if eff_mf_density is None:
+                    eff_mf_density = 0.82
+                if eff_mf_salinity is None:
+                    eff_mf_salinity = 0.0
+            if eff_mf_density is None:
                 raise ValueError(
                     "Standard invaded-zone correction requires mud-filtrate density "
-                    "in well metadata (g/cc)."
+                    "in well metadata or hole sections (g/cc)."
                 )
-            if req.mud_filtrate_salinity is None:
+            if eff_mf_salinity is None:
                 raise ValueError(
                     "Standard invaded-zone correction requires mud-filtrate salinity "
-                    "in well metadata (ppm)."
+                    "in well metadata or hole sections (ppm)."
                 )
             rho_hc_for_valid = (
                 fluid_curves["RHO_H"][valid_mask.to_numpy()]
@@ -3961,15 +4037,132 @@ def workspace_hc_correction(
                 rhob=rhob[valid_mask].to_numpy(dtype=float),
                 vsh_gr=vsh_target,
                 rho_hc=rho_hc_for_valid,
-                rho_mf=req.mud_filtrate_density,
-                salinity_ppm=req.mud_filtrate_salinity,
+                rho_mf=eff_mf_density,
+                salinity_ppm=eff_mf_salinity,
                 dry_sand_point=req.dry_sand_point,
                 dry_clay_point=req.dry_clay_point,
                 hc_flag=np.asarray(hc_flag) >= 0.5,
                 lithology_coeff=req.lithology_coeff,
                 target_mode=req.target_mode,
+                mud_type=eff_mud_type,
+                hi_mf=req.hi_mf,
+                dry_silt_point=req.dry_silt_point,
+                model=req.model,
             )
             invaded_saturation_full.loc[valid_mask] = invaded_saturation
+        elif req.correction_method == "sxo_flushed_zone":
+            # Direct flushed-zone (1 - Sxo) hydrocarbon stripping without VSH_GR anchoring
+            sxo_arr = None
+            if "SXO_EST" in df.columns:
+                cand_sxo = pd.to_numeric(
+                    df.loc[valid_mask, "SXO_EST"], errors="coerce"
+                ).to_numpy(dtype=float)
+                if np.isfinite(cand_sxo).any():
+                    sxo_arr = cand_sxo
+            if sxo_arr is None:
+                # Derive Sxo via Archie (RXO/RXO_EST + ENV_RMF) or Poupon (RT + ENV_RW)
+                rho_ma_s = float(req.dry_sand_point[1])
+                eff_rho_mf_est = float(req.mud_filtrate_density or req.rho_water or 1.0)
+                phi_est = np.clip(
+                    (rho_ma_s - rhob[valid_mask].to_numpy(dtype=float))
+                    / max(rho_ma_s - eff_rho_mf_est, 0.1),
+                    0.02,
+                    0.60,
+                )
+                rxo_col = next(
+                    (c for c in ("RXO", "MSFL", "RXO_EST") if c in df.columns), None
+                )
+                rmf_col = "ENV_RMF" if "ENV_RMF" in df.columns else None
+                if rxo_col and rmf_col:
+                    rxo_v = pd.to_numeric(
+                        df.loc[valid_mask, rxo_col], errors="coerce"
+                    ).to_numpy(dtype=float)
+                    rmf_v = pd.to_numeric(
+                        df.loc[valid_mask, rmf_col], errors="coerce"
+                    ).to_numpy(dtype=float)
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        sxo_arr = np.clip(
+                            (rmf_v / (phi_est**2 * np.maximum(rxo_v, 0.01))) ** 0.5,
+                            0.0,
+                            1.0,
+                        )
+                elif "RT" in df.columns and "ENV_RW" in df.columns:
+                    rt_v = pd.to_numeric(
+                        df.loc[valid_mask, "RT"], errors="coerce"
+                    ).to_numpy(dtype=float)
+                    rw_v = pd.to_numeric(
+                        df.loc[valid_mask, "ENV_RW"], errors="coerce"
+                    ).to_numpy(dtype=float)
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        sw_v = np.clip(
+                            (rw_v / (phi_est**2 * np.maximum(rt_v, 0.01))) ** 0.5,
+                            0.02,
+                            1.0,
+                        )
+                        sxo_arr = np.clip(sw_v**0.2, sw_v, 1.0)
+            if sxo_arr is None or not np.isfinite(sxo_arr).any():
+                raise ValueError(
+                    "Flushed-zone Sxo hydrocarbon correction requires SXO_EST, or "
+                    "RXO/RXO_EST + ENV_RMF (or RT + ENV_RW). Run Borehole Environmental "
+                    "Corrections or Continuous Fluid Density first."
+                )
+            eff_mud_type = req.mud_type or "WBM"
+            eff_rho_mf = (
+                float(req.mud_filtrate_density)
+                if req.mud_filtrate_density is not None
+                else (0.82 if eff_mud_type in ("OBM", "SBM") else float(req.rho_water))
+            )
+            eff_hi_mf = (
+                float(req.hi_mf)
+                if req.hi_mf is not None
+                else (
+                    1.0
+                    if eff_mud_type in ("OBM", "SBM")
+                    else eff_rho_mf
+                    * (1.0 - float(req.mud_filtrate_salinity or 0.0) / 1_000_000.0)
+                )
+            )
+            rho_hc_v = (
+                fluid_curves["RHO_H_APP"][valid_mask.to_numpy()]
+                if (req.mode == "dynamic" and req.use_apparent_elec_density)
+                else (
+                    fluid_curves["RHO_H"][valid_mask.to_numpy()]
+                    if req.mode == "dynamic"
+                    else float(req.rho_hc)
+                )
+            )
+            hi_hc_v = (
+                fluid_curves["HI_H"][valid_mask.to_numpy()]
+                if req.mode == "dynamic"
+                else float(req.hi_hc)
+            )
+            nphi_c, rhob_c, hc_flag, shc_inv = sxo_hc_correction(
+                nphi=nphi[valid_mask].to_numpy(dtype=float),
+                rhob=rhob[valid_mask].to_numpy(dtype=float),
+                sxo=sxo_arr,
+                rho_ma=float(req.dry_sand_point[1]),
+                rho_mf=eff_rho_mf,
+                hi_mf=eff_hi_mf,
+                rho_hc=rho_hc_v,
+                hi_hc=hi_hc_v,
+                use_apparent_hc_density=not (
+                    req.mode == "dynamic" and req.use_apparent_elec_density
+                ),
+                lithology_coeff=req.lithology_coeff,
+                vsh=vsh_gr_arr,
+                rhob_sh=float(req.dry_clay_point[1]),
+                shale_cutoff=req.shale_cutoff,
+            )
+            invaded_saturation_full.loc[valid_mask] = shc_inv
+            d_n = np.asarray(nphi_c, dtype=float) - nphi[valid_mask].to_numpy(
+                dtype=float
+            )
+            d_r = np.asarray(rhob_c, dtype=float) - rhob[valid_mask].to_numpy(
+                dtype=float
+            )
+            correction_angles = np.where(
+                np.asarray(hc_flag) >= 0.5, np.degrees(np.arctan2(d_r, d_n)), np.nan
+            )
 
         nphi_hc_full.loc[valid_mask] = np.asarray(nphi_c, dtype=float)
         rhob_hc_full.loc[valid_mask] = np.asarray(rhob_c, dtype=float)
@@ -4107,7 +4300,7 @@ def workspace_hc_correction(
             "HC_FLAG": hc_flag_full,
             "DEN_CORR_FLAG": pd.Series(0.0, index=df.index, dtype=float),
         }
-        if req.correction_method == "invaded_zone_standard":
+        if req.correction_method in ("invaded_zone_standard", "sxo_flushed_zone"):
             out_cols_dict["SHC_INV"] = invaded_saturation_full
         for curve_name, curve_values in fluid_curves.items():
             out_cols_dict[curve_name] = pd.Series(
@@ -4160,7 +4353,8 @@ def workspace_hc_correction(
             "mean_drhob": mean_drhob,
             "mean_invaded_hc_saturation": (
                 round(float(invaded_saturation_full.loc[hc_active].mean()), 4)
-                if req.correction_method == "invaded_zone_standard"
+                if req.correction_method
+                in ("invaded_zone_standard", "sxo_flushed_zone")
                 and invaded_saturation_full.loc[hc_active].notna().any()
                 else None
             ),
@@ -4210,7 +4404,7 @@ def workspace_hc_correction(
             "RHOB_HC": _curve_summary_stats(rhob_hc_full),
             "HC_FLAG": _curve_summary_stats(hc_flag_full),
         }
-        if req.correction_method == "invaded_zone_standard":
+        if req.correction_method in ("invaded_zone_standard", "sxo_flushed_zone"):
             stats_out["SHC_INV"] = _curve_summary_stats(invaded_saturation_full)
         if "VSH_GR" in out_df.columns:
             stats_out["VSH_GR"] = _curve_summary_stats(out_df["VSH_GR"])
@@ -4469,6 +4663,7 @@ def workspace_badhole_flagging(
             rugosity_window=int(req.rugosity_window),
             rhob_trend_factor=float(req.rhob_trend_factor),
             cali_spike_threshold=float(req.cali_spike_threshold),
+            cali_deriv_threshold=float(req.cali_deriv_threshold),
         )
         out_cols = ["DEPTH", "BADHOLE", "BADHOLE_BASE"]
         if "BS" in bh_df.columns and bh_df["BS"].notna().any():
@@ -5419,6 +5614,39 @@ def workspace_lithology(
                 use_hc_corrected=req.use_hc_corrected,
                 use_enhanced=req.use_enhanced_logs,
             )
+            # Exclude barite-corrupted PEF (>10 b/e- or barite flag) from multi-mineral inversion
+            if "PEF" in input_logs:
+                pef_s = input_logs["PEF"]
+                pef_barite_mask = pd.Series(False, index=df.index, dtype=bool)
+                if "ENV_QC_REASON" in df.columns:
+                    env_reason = (
+                        pd.to_numeric(df["ENV_QC_REASON"], errors="coerce")
+                        .fillna(0)
+                        .astype(int)
+                    )
+                    pef_barite_mask |= (env_reason & 2048) != 0
+                hs_mm = _load_well_hole_sections(project_id, well_name)
+                if hs_mm and "DEPTH" in df.columns:
+                    d_mm = pd.to_numeric(df["DEPTH"], errors="coerce")
+                    for sec in hs_mm:
+                        if sec.get("barite") is True:
+                            try:
+                                t_v = float(sec.get("top"))
+                                b_v = float(sec.get("bottom"))
+                                pef_barite_mask |= (d_mm >= min(t_v, b_v)) & (
+                                    d_mm <= max(t_v, b_v)
+                                )
+                            except (TypeError, ValueError):
+                                continue
+                pef_barite_mask |= pef_s.notna() & (pef_s > 10.0)
+                if pef_barite_mask.any():
+                    masked_pef = pef_s.where(~pef_barite_mask, np.nan)
+                    if not masked_pef.notna().any() and len(input_logs) > 2:
+                        input_logs.pop("PEF", None)
+                    else:
+                        input_logs["PEF"] = masked_pef
+                    finite_counts = sum(s.notna() for s in input_logs.values())
+                    valid_mask = finite_counts >= min(3, len(input_logs))
             if not valid_mask.any():
                 raise ValueError(
                     "No depth rows carry enough valid measurements for multi-mineral "
@@ -7668,7 +7896,7 @@ def workspace_saturation(
         # 1. Temperature gradient & Rw (aligned on every depth row)
         tvd_arr = tvdss.to_numpy(dtype=float)
         if req.meas_system.lower() == "imperial":
-            # Convert TVD (m) to kft, compute T in Â°F, then convert to Â°C for Crain/Juhasz formulas
+            # Convert TVD (m) to kft, compute T in °F, then convert to °C for Crain/Juhasz formulas
             tvd_kft = tvd_arr * 3.28084 / 1000.0
             temp_f = float(req.surface_temp) + float(req.temp_gradient) * tvd_kft
             temp_grad_arr = np.clip((temp_f - 32.0) * 5.0 / 9.0, 5.0, 250.0)
@@ -7677,6 +7905,19 @@ def workspace_saturation(
                 float(req.surface_temp) + float(req.temp_gradient) * (tvd_arr / 1000.0),
                 5.0,
                 250.0,
+            )
+        if (
+            req.use_env_corrected
+            and "ENV_TEMP_C" in df.columns
+            and pd.to_numeric(df["ENV_TEMP_C"], errors="coerce").notna().any()
+        ):
+            env_t_arr = pd.to_numeric(df["ENV_TEMP_C"], errors="coerce").to_numpy(
+                dtype=float
+            )
+            temp_grad_arr = np.where(
+                np.isfinite(env_t_arr),
+                np.clip(env_t_arr, 2.0, 250.0),
+                temp_grad_arr,
             )
 
         salinity_ppm = max(float(req.water_salinity), 100.0)
@@ -13834,6 +14075,33 @@ class WorkspaceEnvCorrectionRequest(WorkspaceFilterBase):
         True,
         description="Use mud program intervals from Hole Sections table when available (False = manual scalar override)",
     )
+    kcl_pct: Optional[float] = Field(
+        None, ge=0.0, description="Manual KCl mud concentration (% by weight)"
+    )
+    barite: Optional[bool] = Field(
+        None, description="Manual barite-weighted mud flag (invalidates PEF)"
+    )
+    drho_limit: float = Field(
+        0.15, gt=0.0, description="DRHO threshold for density QC penalty (g/cc)"
+    )
+    standoff_in: float = Field(
+        0.0, ge=0.0, description="Neutron tool standoff (inches)"
+    )
+    gr_ref_hole_in: Optional[float] = Field(
+        None,
+        gt=0.0,
+        description="Optional GR calibration reference hole diameter (in); None uses bit size",
+    )
+    nphi_matrix_from: Optional[Literal["limestone", "sandstone", "dolomite"]] = Field(
+        None, description="Source matrix scale of raw NPHI curve"
+    )
+    nphi_matrix_to: Optional[Literal["limestone", "sandstone", "dolomite"]] = Field(
+        None, description="Target matrix scale of corrected NPHI curve"
+    )
+    skip_curves: Optional[List[str]] = Field(
+        None,
+        description="Curves to bypass borehole correction (e.g. already vendor-corrected ['GR', 'NPHI'])",
+    )
     washout_thold: float = Field(2.0, gt=0)
     good_conf: float = Field(0.8, ge=0, le=1)
     unreliable_conf: float = Field(0.4, ge=0, le=1)
@@ -15293,7 +15561,7 @@ class WorkspaceOptimizeFwlRequest(BaseModel):
     save: bool = Field(False)
 
 
-ENV_QC_OUTPUT_CURVES = ("GR", "NPHI", "RHOB", "RT", "DT")
+ENV_QC_OUTPUT_CURVES = ("GR", "NPHI", "RHOB", "PEF", "RT", "DT")
 ENV_QC_SUFFIXES = ("_ENV_CORR", "_CORR_DELTA", "_SIGMA", "_QC_CONF", "_QC_STATUS")
 ENV_QC_SHARED_COLS = (
     "ENV_QC_REASON",
@@ -15393,6 +15661,8 @@ def _run_env_corrections(
         "rmf_temp": req.rmf_temp_c,
         "rm_temp_unit": "degC" if req.rm_temp_c is not None else None,
         "rmf_temp_unit": "degC" if req.rmf_temp_c is not None else None,
+        "kcl_pct": req.kcl_pct,
+        "barite": req.barite,
     }
     if req.mud_weight is not None:
         overrides["mud_weight_ppg"] = req.mud_weight
@@ -15495,6 +15765,7 @@ def _run_env_corrections(
         else float(req.bitsize_default or 8.5)
     )
 
+    vendor_detected = detect_vendor_corrected_curves(cfg)
     corr_df = apply_environmental_corrections(
         df_env_in,
         bitsize_default=eff_bs_default,
@@ -15507,8 +15778,26 @@ def _run_env_corrections(
         tool_type=req.tool_type,
         environment=env,
         res_tool=req.res_tool,
+        drho_limit=req.drho_limit,
         auto_bitsize=use_hs,
+        gr_ref_hole_in=req.gr_ref_hole_in,
+        standoff_in=req.standoff_in,
+        nphi_matrix_from=req.nphi_matrix_from,
+        nphi_matrix_to=req.nphi_matrix_to,
+        skip_curves=req.skip_curves,
     )
+    skip_norm = {str(c).strip().upper() for c in (req.skip_curves or ()) if c}
+    unskipped_vendor = {k: v for k, v in vendor_detected.items() if k not in skip_norm}
+    if unskipped_vendor:
+        vendor_desc = ", ".join(
+            f"{k} ({'/'.join(v)})" for k, v in sorted(unskipped_vendor.items())
+        )
+        env_notes = list(corr_df.attrs.get("env_assumptions") or [])
+        env_notes.append(
+            f"Probable vendor-corrected source curve(s) detected: {vendor_desc}. "
+            "Verify LAS headers or add to skip_curves to avoid double-correction."
+        )
+        corr_df.attrs["env_assumptions"] = list(dict.fromkeys(env_notes))
     out_cols = [
         f"{log}{suf}"
         for log in ENV_QC_OUTPUT_CURVES
@@ -15553,6 +15842,7 @@ def _run_env_corrections(
     meta = {
         "qc_summary": qc_summary,
         "assumptions": list(corr_df.attrs.get("env_assumptions") or []),
+        "vendor_corrected_detected": vendor_detected,
         "environment": {
             "tool_type": req.tool_type,
             "depth_unit": depth_unit,
@@ -16314,6 +16604,7 @@ def workspace_multi_well_badhole_flagging(
                 rugosity_window=req.rugosity_window,
                 rhob_trend_factor=req.rhob_trend_factor,
                 cali_spike_threshold=req.cali_spike_threshold,
+                cali_deriv_threshold=req.cali_deriv_threshold,
             )
             summary = dict(bh_df.attrs.get("badhole_summary", {}))
             out_cols = [
@@ -18888,6 +19179,7 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "GR_ENV_CORR",
         "NPHI_ENV_CORR",
         "RHOB_ENV_CORR",
+        "PEF_ENV_CORR",
         "RT_ENV_CORR",
         "CALI_ENV_CORR",
         "DT_ENV_CORR",
@@ -18904,7 +19196,7 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "ENV_RW",
         *(
             f"{log}_{sfx}"
-            for log in ("GR", "NPHI", "RHOB", "RT", "DT")
+            for log in ("GR", "NPHI", "RHOB", "PEF", "RT", "DT")
             for sfx in ("QC_CONF", "QC_STATUS", "SIGMA", "CORR_DELTA")
         ),
         "GR_NORM",

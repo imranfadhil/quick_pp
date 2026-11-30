@@ -488,3 +488,30 @@ def test_environmental_corrections_qc_columns_and_mud_type():
         apply_environmental_corrections(df, mud_type="XYZ")
     with pytest.raises(ValueError, match="depth_unit"):
         apply_environmental_corrections(df, depth_unit="km")
+
+
+def test_badhole_flagging_depth_normalized_caliper_derivative():
+    depth = np.linspace(1000.0, 1019.0, 20)  # 1 m step
+    cali = np.full(20, 8.5)
+    cali[10:] = 10.5  # 2 in ledge over 1 m -> |dCALI/dDEPTH| ~ 1.0 in/m at ledge
+    df = pd.DataFrame({"DEPTH": depth, "BS": np.full(20, 8.5), "CALI": cali})
+
+    res_off = badhole_flagging(
+        df,
+        use_cali=False,
+        use_rugosity=True,
+        cali_spike_threshold=0.0,
+        rhob_trend_factor=0.0,
+        cali_deriv_threshold=0.0,
+    )
+    res_on = badhole_flagging(
+        df,
+        use_cali=False,
+        use_rugosity=True,
+        cali_spike_threshold=0.0,
+        rhob_trend_factor=0.0,
+        cali_deriv_threshold=0.5,
+    )
+    assert res_off["BADHOLE"].sum() == 0
+    assert res_on.loc[9, "BADHOLE"] == 1 or res_on.loc[10, "BADHOLE"] == 1
+    assert res_on.loc[0, "BADHOLE"] == 0 and res_on.loc[19, "BADHOLE"] == 0

@@ -15,6 +15,7 @@
 		'GR_ENV_CORR',
 		'NPHI_ENV_CORR',
 		'RHOB_ENV_CORR',
+		'PEF_ENV_CORR',
 		'RT_ENV_CORR',
 		'DT_ENV_CORR'
 	];
@@ -22,6 +23,7 @@
 		'GR_QC_CONF',
 		'NPHI_QC_CONF',
 		'RHOB_QC_CONF',
+		'PEF_QC_CONF',
 		'RT_QC_CONF',
 		'DT_QC_CONF'
 	];

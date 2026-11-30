@@ -21,7 +21,7 @@ Design rules
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -61,8 +61,70 @@ class ToolProfile:
     notes: str = ""
 
 
-_COMMON_TOL = {"GR": 15.0, "NPHI": 0.04, "RHOB": 0.06, "RT": 0.25, "DT": 10.0}
-_COMMON_MAXD = {"GR": 25.0, "NPHI": 0.06, "RHOB": 0.12, "RT": 0.30, "DT": 15.0}
+_COMMON_TOL = {
+    "GR": 15.0,
+    "NPHI": 0.04,
+    "RHOB": 0.06,
+    "PEF": 1.0,
+    "RT": 0.25,
+    "DT": 10.0,
+}
+_COMMON_MAXD = {
+    "GR": 25.0,
+    "NPHI": 0.06,
+    "RHOB": 0.12,
+    "PEF": 2.0,
+    "RT": 0.30,
+    "DT": 15.0,
+}
+
+# Vendor curve mnemonics that typically carry service-company borehole corrections.
+VENDOR_CORRECTED_MNEMONICS: Dict[str, tuple[str, ...]] = {
+    "GR": ("GR_EDTC", "HCGR", "ECGR", "GR_ARC", "HSGR", "SGRC"),
+    "NPHI": ("TNPH", "NPOR", "CNCF", "TNPL", "NPHI_COR"),
+    "RHOB": ("RHOZ", "HDRS", "ZDEN", "RHOB_COR"),
+    "PEF": ("PEFZ", "PEF8", "PEFA"),
+    "RT": ("HRLA", "HRLT", "AT90", "AF90", "AIT90", "AHT90", "RT_HRLT"),
+    "DT": ("DTCO", "DT4P", "DTCO_COR"),
+}
+
+
+def detect_vendor_corrected_curves(
+    curve_names_or_map: Any,
+) -> Dict[str, List[str]]:
+    """Identify canonical logs whose source mnemonics suggest vendor borehole correction.
+
+    Accepts a mapping of ``{raw_mnemonic: canonical_mnemonic}``, a well header dict
+    containing ``curve_mappings`` / ``mnemonic_map`` / ``raw_curves``, or an iterable
+    of raw mnemonic strings. Returns ``{canonical_log: [matched_raw_mnemonics]}``.
+    """
+    raw_tokens: List[str] = []
+    if isinstance(curve_names_or_map, dict):
+        for nested_key in ("curve_mappings", "mnemonic_map", "raw_curves", "curves"):
+            nested = curve_names_or_map.get(nested_key)
+            if isinstance(nested, dict):
+                raw_tokens.extend(str(k).strip().upper() for k in nested.keys())
+            elif isinstance(nested, (list, tuple, set)):
+                for item in nested:
+                    if isinstance(item, dict) and item.get("raw_mnemonic"):
+                        raw_tokens.append(str(item["raw_mnemonic"]).strip().upper())
+                    elif isinstance(item, str):
+                        raw_tokens.append(item.strip().upper())
+        if not raw_tokens:
+            raw_tokens.extend(str(k).strip().upper() for k in curve_names_or_map.keys())
+    elif isinstance(curve_names_or_map, (list, tuple, set)):
+        raw_tokens.extend(str(x).strip().upper() for x in curve_names_or_map if x)
+
+    found: Dict[str, List[str]] = {}
+    if not raw_tokens:
+        return found
+    token_set = set(raw_tokens)
+    for canon, vendor_list in VENDOR_CORRECTED_MNEMONICS.items():
+        hits = [m for m in vendor_list if m in token_set]
+        if hits:
+            found[canon] = hits
+    return found
+
 
 TOOL_PROFILES: Dict[str, ToolProfile] = {
     "WL": ToolProfile(
@@ -72,8 +134,22 @@ TOOL_PROFILES: Dict[str, ToolProfile] = {
         gr_mu=0.055,
         nphi_hole_coeff=-0.012,
         hole_span_factor=3.0,
-        hole_weight={"GR": 0.5, "NPHI": 0.9, "RHOB": 1.0, "RT": 0.2, "DT": 0.8},
-        sigma_meas={"GR": 3.0, "NPHI": 0.010, "RHOB": 0.015, "RT": 0.02, "DT": 2.0},
+        hole_weight={
+            "GR": 0.5,
+            "NPHI": 0.9,
+            "RHOB": 1.0,
+            "PEF": 1.0,
+            "RT": 0.2,
+            "DT": 0.8,
+        },
+        sigma_meas={
+            "GR": 3.0,
+            "NPHI": 0.010,
+            "RHOB": 0.015,
+            "PEF": 0.15,
+            "RT": 0.02,
+            "DT": 2.0,
+        },
         tolerance=_COMMON_TOL,
         max_trusted_delta=_COMMON_MAXD,
         res_tool="induction",
@@ -86,8 +162,22 @@ TOOL_PROFILES: Dict[str, ToolProfile] = {
         gr_mu=0.055,
         nphi_hole_coeff=-0.008,
         hole_span_factor=3.5,
-        hole_weight={"GR": 0.4, "NPHI": 0.7, "RHOB": 0.8, "RT": 0.2, "DT": 0.7},
-        sigma_meas={"GR": 4.0, "NPHI": 0.012, "RHOB": 0.020, "RT": 0.02, "DT": 3.0},
+        hole_weight={
+            "GR": 0.4,
+            "NPHI": 0.7,
+            "RHOB": 0.8,
+            "PEF": 0.9,
+            "RT": 0.2,
+            "DT": 0.7,
+        },
+        sigma_meas={
+            "GR": 4.0,
+            "NPHI": 0.012,
+            "RHOB": 0.020,
+            "PEF": 0.20,
+            "RT": 0.02,
+            "DT": 3.0,
+        },
         tolerance=_COMMON_TOL,
         max_trusted_delta=_COMMON_MAXD,
         res_tool="propagation",
@@ -197,6 +287,48 @@ def gr_borehole_correction(
     return _wrap(corr, gr)
 
 
+_MATRIX_OFFSETS_LS = {
+    "limestone": 0.0,
+    "ls": 0.0,
+    "sandstone": -0.04,  # zero-porosity quartz reads ~-0.04 on limestone scale
+    "ss": -0.04,
+    "dolomite": 0.025,  # zero-porosity dolomite reads ~+0.025 on limestone scale
+    "dol": 0.025,
+}
+
+
+def nphi_matrix_conversion(
+    nphi,
+    from_matrix: str = "limestone",
+    to_matrix: str = "limestone",
+):
+    """Convert thermal neutron porosity between Limestone, Sandstone, and Dolomite scales.
+
+    Uses standard linear matrix-endpoint rescaling anchored at ``NPHI = 1.0``
+    (pure water) and zero-porosity limestone-scale matrix readings
+    (sandstone ``-0.04``, limestone ``0.00``, dolomite ``+0.025``).
+    """
+    src = str(from_matrix or "limestone").strip().lower()
+    dst = str(to_matrix or "limestone").strip().lower()
+    if src not in _MATRIX_OFFSETS_LS:
+        raise ValueError(
+            f"Unsupported from_matrix {from_matrix!r}; expected 'limestone', 'sandstone', or 'dolomite'."
+        )
+    if dst not in _MATRIX_OFFSETS_LS:
+        raise ValueError(
+            f"Unsupported to_matrix {to_matrix!r}; expected 'limestone', 'sandstone', or 'dolomite'."
+        )
+    arr = np.asarray(nphi, dtype=float)
+    if _MATRIX_OFFSETS_LS[src] == _MATRIX_OFFSETS_LS[dst]:
+        return _wrap(arr.copy(), nphi)
+    # Convert from source scale -> limestone scale -> destination scale
+    off_src = _MATRIX_OFFSETS_LS[src]
+    off_dst = _MATRIX_OFFSETS_LS[dst]
+    phi_ls = off_src + (1.0 - off_src) * arr
+    phi_dst = (phi_ls - off_dst) / (1.0 - off_dst)
+    return _wrap(phi_dst, nphi)
+
+
 def nphi_environmental_correction(
     nphi,
     cali=8.5,
@@ -208,15 +340,25 @@ def nphi_environmental_correction(
     standoff: float = 0.0,
     hole_coeff: float = -0.012,
     formation_salinity_ppm=0.0,
+    mudcake_thickness_in=0.0,
+    from_matrix: Optional[str] = None,
+    to_matrix: Optional[str] = None,
 ):
-    """Additive generic environmental correction of thermal neutron porosity.
+    """Porosity-aware generic environmental correction of thermal neutron porosity.
 
-    Terms (v/v): hole size ``hole_coeff`` per inch of washout (default -0.012),
-    temperature +0.004 per 100 degF above 75, pressure -0.0015 per 1000 psi, mud
-    weight +0.002 per ppg above 9, borehole and formation salinity +0.001 per
-    50 000 ppm each, standoff -0.030 per inch. ``temp`` is degF, ``pressure`` psi.
-    These are generic placeholders. The NPHI lithology matrix of the raw curve is
-    not converted here.
+    Terms (v/v):
+    * Hole size: ``hole_coeff`` per inch of washout (default ``-0.012``).
+    * Temperature, pressure, and salinity scale with a porosity factor
+      ``phi_scale = clip(nphi, 0.05, 0.60) / 0.25`` so tight low-porosity beds
+      are not over-shifted while 20–30 PU reservoirs receive realistic thermal
+      neutron sensitivity: temperature ``+0.018 * phi_scale`` per 100 degF above
+      75, pressure ``-0.004 * phi_scale`` per 1000 psi, mud weight ``+0.002`` per
+      ppg above 9, borehole salinity ``+0.002 * phi_scale`` per 50 000 ppm,
+      formation salinity ``-0.002 * phi_scale`` per 50 000 ppm (Cl thermal capture
+      reduces true porosity relative to apparent thermal NPHI).
+    * Standoff ``-0.030`` per inch and mudcake thickness ``-0.015`` per inch.
+    * Optional matrix scale conversion (``from_matrix`` -> ``to_matrix``) applied
+      after environmental shifts.
     """
     nphi_arr = np.asarray(nphi, dtype=float)
     cali_arr = np.asarray(cali, dtype=float)
@@ -225,21 +367,33 @@ def nphi_environmental_correction(
     pres_arr = np.asarray(pressure, dtype=float)
     sal_arr = np.asarray(salinity_ppm, dtype=float)
     fsal_arr = np.asarray(formation_salinity_ppm, dtype=float)
+    hmc_arr = np.maximum(np.asarray(mudcake_thickness_in, dtype=float), 0.0)
 
     d_hole = np.where(np.isnan(cali_arr), bs_arr, cali_arr)
     delta_hole = np.clip(d_hole - bs_arr, -4.0, 16.0)
     mw_ppg = mud_weight_to_ppg(mud_weight)
+    phi_scale = (
+        np.clip(np.where(np.isfinite(nphi_arr), nphi_arr, 0.25), 0.05, 0.60) / 0.25
+    )
 
     corr = (
         hole_coeff * delta_hole
-        + 0.004 * ((np.where(np.isnan(temp_arr), 75.0, temp_arr) - 75.0) / 100.0)
-        - 0.0015 * (np.where(np.isnan(pres_arr), 0.0, pres_arr) / 1000.0)
+        + 0.018
+        * phi_scale
+        * ((np.where(np.isnan(temp_arr), 75.0, temp_arr) - 75.0) / 100.0)
+        - 0.004 * phi_scale * (np.where(np.isnan(pres_arr), 0.0, pres_arr) / 1000.0)
         + 0.002 * (np.where(np.isnan(mw_ppg), 9.0, mw_ppg) - 9.0)
-        + 0.001 * (np.where(np.isnan(sal_arr), 0.0, sal_arr) / 50000.0)
-        + 0.001 * (np.where(np.isnan(fsal_arr), 0.0, fsal_arr) / 50000.0)
+        + 0.002 * phi_scale * (np.where(np.isnan(sal_arr), 0.0, sal_arr) / 50000.0)
+        - 0.002 * phi_scale * (np.where(np.isnan(fsal_arr), 0.0, fsal_arr) / 50000.0)
         - 0.030 * max(float(standoff), 0.0)
+        - 0.015 * np.where(np.isnan(hmc_arr), 0.0, hmc_arr)
     )
-    return _wrap(np.clip(nphi_arr + corr, -0.05, 1.0), nphi)
+    out = nphi_arr + corr
+    if from_matrix and to_matrix:
+        out = np.asarray(
+            nphi_matrix_conversion(out, from_matrix, to_matrix), dtype=float
+        )
+    return _wrap(np.clip(out, -0.05, 1.0), nphi)
 
 
 def density_mudcake_correction(
@@ -352,16 +506,21 @@ def _solve_step_profile(cond: Dict[str, np.ndarray], di_grid: np.ndarray):
     )
 
 
-def invert_invasion_profile(rt, rm=None, rxo=None) -> Dict[str, np.ndarray]:
+def invert_invasion_profile(
+    rt, rm=None, rxo=None, *, res_tool: str = "induction"
+) -> Dict[str, np.ndarray]:
     """Invert deep/medium/shallow resistivity for Rt, Rxo and invasion diameter.
 
-    A step-profile model with generic radial responses is used,
-    ``C_k = (1 - J_k(di)) Ct + J_k(di) Cxo`` with ``J_k = 1 - exp(-(di/r_k)^2)``.
+    For induction/propagation tools, solves a conductivity-space step-profile
+    ``C_k = (1 - J_k(di)) Ct + J_k(di) Cxo``. For laterolog tools
+    (``res_tool="laterolog"``), solves the series resistivity-space step-profile
+    ``R_k = (1 - J_k(di)) Rt + J_k(di) Rxo`` with ``J_k = 1 - exp(-(di/r_k)^2)``.
     With three curves di is searched on a grid; with two curves di is fixed at
     35 in (state 2). Samples that cannot be inverted keep the measured deep value
     (state 3). Returns ``rt``, ``rxo``, ``di_in``, ``misfit`` (RMS relative
-    conductivity residual) and ``state`` (0 none, 1 inverted, 2 assumed di, 3 failed).
+    residual) and ``state`` (0 none, 1 inverted, 2 assumed di, 3 failed).
     """
+    use_res_space = str(res_tool or "induction").strip().lower() == "laterolog"
     rt_arr = np.clip(np.asarray(rt, dtype=float), 1e-3, 1e5)
     n = rt_arr.size
     curves = {"deep": rt_arr}
@@ -398,38 +557,42 @@ def invert_invasion_profile(rt, rm=None, rxo=None) -> Dict[str, np.ndarray]:
             idx = np.flatnonzero(sel_cnt & np.all(avail.T == np.array(pat), axis=1))
             if idx.size == 0:
                 continue
-            cond_all = {
-                nm: 1.0 / curves[nm][idx]
+            work_all = {
+                nm: (curves[nm][idx] if use_res_space else 1.0 / curves[nm][idx])
                 for nm, p in zip(names, pat, strict=False)
                 if p
             }
-            cd_all = cond_all["deep"]
+            wd_all = work_all["deep"]
             max_sep = np.zeros(idx.size, dtype=float)
-            for nm, c_arr in cond_all.items():
+            for nm, w_arr in work_all.items():
                 if nm != "deep":
-                    max_sep = np.maximum(max_sep, np.abs(np.log10(c_arr / cd_all)))
+                    max_sep = np.maximum(max_sep, np.abs(np.log10(w_arr / wd_all)))
             # Skip step-profile inversion when curves agree within tool precision (~7%)
             need_inv = max_sep >= 0.03
             if not need_inv.any():
                 continue
             sub_idx = idx[need_inv]
-            cond = {nm: c_arr[need_inv] for nm, c_arr in cond_all.items()}
-            ct, cxo, di, mis = _solve_step_profile(cond, grid)
-            cd = cond["deep"]
-            c_shal = cond["shallow"] if "shallow" in cond else cond["medium"]
-            max_ct_dec = 0.75 if cnt == 3 else 0.35
-            max_cxo_dec = 0.85 if cnt == 3 else 0.50
+            work = {nm: w_arr[need_inv] for nm, w_arr in work_all.items()}
+            wt, wxo, di, mis = _solve_step_profile(work, grid)
+            wd = work["deep"]
+            w_shal = work["shallow"] if "shallow" in work else work["medium"]
+            max_wt_dec = 0.75 if cnt == 3 else 0.35
+            max_wxo_dec = 0.85 if cnt == 3 else 0.50
             with np.errstate(divide="ignore", invalid="ignore"):
                 plausible = (
-                    np.isfinite(ct)
-                    & np.isfinite(cxo)
-                    & (ct > 0)
-                    & (cxo > 0)
-                    & (np.abs(np.log10(ct / cd)) <= max_ct_dec)
-                    & (np.abs(np.log10(cxo / c_shal)) <= max_cxo_dec)
+                    np.isfinite(wt)
+                    & np.isfinite(wxo)
+                    & (wt > 0)
+                    & (wxo > 0)
+                    & (np.abs(np.log10(wt / wd)) <= max_wt_dec)
+                    & (np.abs(np.log10(wxo / w_shal)) <= max_wxo_dec)
                 )
-            out["rt"][sub_idx[plausible]] = 1.0 / ct[plausible]
-            out["rxo"][sub_idx[plausible]] = 1.0 / cxo[plausible]
+            out["rt"][sub_idx[plausible]] = (
+                wt[plausible] if use_res_space else 1.0 / wt[plausible]
+            )
+            out["rxo"][sub_idx[plausible]] = (
+                wxo[plausible] if use_res_space else 1.0 / wxo[plausible]
+            )
             out["di_in"][sub_idx[plausible]] = di[plausible]
             out["misfit"][sub_idx[plausible]] = mis[plausible]
             out["state"][sub_idx[plausible]] = ok_state
@@ -463,7 +626,9 @@ def resistivity_invasion_correction(rt, rm=None, rxo=None):
     return rt_corr, flag
 
 
-def classify_invasion_profile(rt, rxo, rmf, rw) -> Dict[str, np.ndarray]:
+def classify_invasion_profile(
+    rt, rxo, rmf, rw, phi=None, phi_tight_cutoff: float = 0.06
+) -> Dict[str, np.ndarray]:
     """Interpret the observed Rxo/Rt against the expected Rmf/Rw contrast.
 
     In a clean water zone ``Rxo/Rt ~ Rmf/Rw`` (both at formation temperature); a
@@ -472,6 +637,11 @@ def classify_invasion_profile(rt, rxo, rmf, rw) -> Dict[str, np.ndarray]:
     1 water-like, 2 hydrocarbon-like, 3 anomalous (more contrast than possible:
     check depth shift, shoulder beds, tool), 4 no invasion despite expected
     contrast (tight/impermeable).
+
+    When ``phi`` (porosity, v/v) is supplied, porous zones (``phi >=
+    phi_tight_cutoff``) with fresh mud (``Rmf >> Rw``) and ``Rxo ~ Rt`` stay
+    classified as hydrocarbon-like (code 2) rather than tight (code 4), since
+    ``(Sw/Sxo)^n`` offsets ``Rmf/Rw``.
     """
     rt = np.asarray(rt, dtype=float)
     rxo = np.asarray(rxo, dtype=float)
@@ -484,7 +654,15 @@ def classify_invasion_profile(rt, rxo, rmf, rw) -> Dict[str, np.ndarray]:
     code[valid & (diff >= -0.15) & (diff <= 0.18)] = 1
     code[valid & (diff < -0.15)] = 2
     code[valid & (diff > 0.18)] = 3
-    code[valid & (np.abs(obs) < 0.06)] = 4
+    no_sep = valid & (np.abs(obs) < 0.06)
+    if phi is not None:
+        phi_arr = np.broadcast_to(np.asarray(phi, dtype=float), obs.shape)
+        porous_hc_cancel = (
+            np.isfinite(phi_arr) & (phi_arr >= float(phi_tight_cutoff)) & (exp >= 0.2)
+        )
+        code[no_sep & ~porous_hc_cancel] = 4
+    else:
+        code[no_sep] = 4
     return {"code": code, "expected_log_ratio": exp, "observed_log_ratio": obs}
 
 
@@ -519,23 +697,59 @@ def detect_flatline(values, window: int = 15) -> np.ndarray:
     return (flat_end[::-1].rolling(window, min_periods=1).max()[::-1] > 0).to_numpy()
 
 
-def detect_sonic_cycle_skip(dt, rhob=None, window: int = 21) -> np.ndarray:
-    """Positive DT excursions of >20 % and >15 us/ft over the rolling median.
+def detect_sonic_cycle_skip(
+    dt,
+    rhob=None,
+    window: int = 21,
+    washout=None,
+    dt_unit: str = "auto",
+    mud_dt_threshold: float = 180.0,
+) -> np.ndarray:
+    """Detect sonic cycle skipping (positive DT spikes) and washout mud arrivals.
 
-    When RHOB is available, the excursion must also exceed the Gardner estimate
-    (``rho = 0.23 Vp^0.25``, Vp in ft/s) by 25 us/ft.
+    Flags:
+    1. Positive DT excursions of >20% and >15 us/ft over the rolling median.
+       When ``rhob`` is available on in-gauge samples (not washed out and
+       ``rhob >= 1.90 g/cc``), the excursion must also exceed the Gardner
+       estimate (``rho = 0.23 Vp^0.25``) by 25 us/ft. Washout samples bypass
+       the Gardner gate so low washout ``RHOB`` never masks cycle skips.
+    2. Mud arrivals (``dt >= mud_dt_threshold`` us/ft in washout intervals, or
+       ``dt >= 188 us/ft`` sustained), which rolling medians can otherwise miss.
+
+    Metric ``us/m`` logs are converted to ``us/ft`` automatically when
+    ``dt_unit`` indicates ``us/m`` or when ``dt_unit='auto'`` sees median > 220.
     """
-    s = pd.Series(np.asarray(dt, dtype=float))
+    dt_arr = np.asarray(dt, dtype=float)
+    unit_norm = str(dt_unit or "auto").strip().lower()
+    finite_dt = dt_arr[np.isfinite(dt_arr)]
+    is_metric = unit_norm in ("us/m", "µs/m", "usm", "metric") or (
+        unit_norm == "auto"
+        and finite_dt.size > 0
+        and float(np.median(finite_dt)) > 220.0
+    )
+    dt_usft = dt_arr / 3.28084 if is_metric else dt_arr
+
+    s = pd.Series(dt_usft)
     med = s.rolling(window, center=True, min_periods=5).median()
     excess = s - med
     cs = ((excess / med) > 0.20) & (excess > 15.0)
+    wash_arr = (
+        np.broadcast_to(np.asarray(washout, dtype=bool), dt_usft.shape)
+        if washout is not None
+        else np.zeros(dt_usft.shape, dtype=bool)
+    )
     if rhob is not None:
         rho = np.asarray(rhob, dtype=float)
         with np.errstate(invalid="ignore", divide="ignore"):
             dt_gardner = 1e6 / (np.clip(rho, 1.0, 3.2) / 0.23) ** 4
-        known = np.isfinite(dt_gardner)
-        cs = cs & (~known | ((s.to_numpy() - dt_gardner) > 25.0))
-    return cs.fillna(False).to_numpy()
+        # Only trust Gardner RHOB gate outside washouts and above coal/mud density
+        trust_gardner = np.isfinite(dt_gardner) & (~wash_arr) & (rho >= 1.90)
+        cs = cs & (~trust_gardner | ((dt_usft - dt_gardner) > 25.0))
+
+    mud_arrival = np.isfinite(dt_usft) & (
+        (wash_arr & (dt_usft >= float(mud_dt_threshold))) | (dt_usft >= 188.0)
+    )
+    return (cs.fillna(False).to_numpy() | mud_arrival).astype(bool)
 
 
 # --------------------------------------------------------------------------- #
@@ -551,10 +765,11 @@ ENV_QC_REASON_BITS = {
     "NO_CALIPER": 16,  # no caliper: hole size unknown, confidence reduced
     "SPIKE": 32,  # isolated spike on any corrected curve
     "FLATLINE": 64,  # stuck / padded values on any corrected curve
-    "CYCLE_SKIP": 128,  # suspected sonic cycle skip
+    "CYCLE_SKIP": 128,  # suspected sonic cycle skip / mud arrival
     "BS_ASSUMED": 256,  # bit size neither measured nor in the mud program
     "RES_MUD_MISMATCH": 512,  # laterolog in non-conductive mud
     "DEPTH_MISMATCH": 1024,  # curve off-depth relative to reference log at bed boundaries
+    "BARITE_PEF_INVALID": 2048,  # barite mud or PEF > 10 b/e- invalidates PEF
 }
 _HOLE_SEVERITY_EDGES = (0.15, 0.40, 0.75)
 _MODEL_ERROR_FRACTION = 0.25  # fraction of |correction| treated as model error
@@ -675,6 +890,13 @@ def apply_environmental_corrections(
     auto_bitsize: bool = True,
     temp_unit: str = "degF",
     gr_mud_potassium_pct: float = 0.0,
+    gr_ref_hole_in: Optional[float] = None,
+    standoff_in: float = 0.0,
+    nphi_matrix_from: Optional[str] = None,
+    nphi_matrix_to: Optional[str] = None,
+    pef_barite_limit: float = 10.0,
+    dt_unit: str = "auto",
+    skip_curves: Optional[Iterable[str]] = None,
 ) -> pd.DataFrame:
     """Apply generic borehole environmental and invasion corrections.
 
@@ -908,97 +1130,158 @@ def apply_environmental_corrections(
     severity = pd.Series(np.digitize(hole_pen, _HOLE_SEVERITY_EDGES), index=idx)
 
     # ---- per-curve corrections -----------------------------------------------
+    skip_set = {str(c).strip().upper() for c in (skip_curves or ()) if c}
     results: Dict[str, _CurveResult] = {}
     mw_unc = 0.5 if mw_explicit else 1.5
     t_unc_f = (5.0 if temp_explicit else 15.0) * 1.8
     bs_unc = np.where(bs_assumed.to_numpy(), 1.0, 0.25)
     sal_unc = 0.2 if sal_explicit else 0.5
+    hmc_in = np.clip((bs.to_numpy() - cali.to_numpy()) / 2.0, 0.0, 2.0)
 
     if "GR" in out_df.columns:
-        base = {
-            "gr": out_df["GR"].to_numpy(dtype=float),
-            "cali": cali.to_numpy(),
-            "bitsize": bs.to_numpy(),
-            "mud_weight": mw_ppg,
-            "tool_diameter": profile.gr_tool_diameter_in,
-            "tool_position": profile.gr_position,
-            "mu": profile.gr_mu,
-            "mud_potassium_pct": eff_k_pct,
-            "mud_kcl_pct": eff_kcl_pct,
-        }
-        corr = gr_borehole_correction(**base)
-        sig = _perturbation_sigma(
-            lambda **kw: gr_borehole_correction(**kw),
-            base,
-            [{"mud_weight": mw_ppg + mw_unc}, {"bitsize": bs.to_numpy() + bs_unc}],
-        )
-        results["GR"] = _CurveResult(
-            pd.Series(corr, index=idx), pd.Series(sig, index=idx)
-        )
+        gr_raw_s = pd.to_numeric(out_df["GR"], errors="coerce")
+        if "GR" in skip_set:
+            results["GR"] = _CurveResult(gr_raw_s, pd.Series(0.0, index=idx))
+            notes.append(
+                "GR borehole correction bypassed (vendor-corrected / skipped)."
+            )
+        else:
+            base = {
+                "gr": gr_raw_s.to_numpy(dtype=float),
+                "cali": cali.to_numpy(),
+                "bitsize": bs.to_numpy(),
+                "mud_weight": mw_ppg,
+                "tool_diameter": profile.gr_tool_diameter_in,
+                "tool_position": profile.gr_position,
+                "mu": profile.gr_mu,
+                "reference_hole_in": gr_ref_hole_in,
+                "mud_potassium_pct": eff_k_pct,
+                "mud_kcl_pct": eff_kcl_pct,
+            }
+            corr = gr_borehole_correction(**base)
+            sig = _perturbation_sigma(
+                lambda **kw: gr_borehole_correction(**kw),
+                base,
+                [{"mud_weight": mw_ppg + mw_unc}, {"bitsize": bs.to_numpy() + bs_unc}],
+            )
+            results["GR"] = _CurveResult(
+                pd.Series(corr, index=idx), pd.Series(sig, index=idx)
+            )
 
     if "NPHI" in out_df.columns:
-        base = {
-            "nphi": out_df["NPHI"].to_numpy(dtype=float),
-            "cali": cali.to_numpy(),
-            "bitsize": bs.to_numpy(),
-            "temp": temp_f,
-            "pressure": pressure,
-            "mud_weight": mw_ppg,
-            "salinity_ppm": sal,
-            "hole_coeff": profile.nphi_hole_coeff,
-            "formation_salinity_ppm": env.formation_salinity_ppm,
-        }
-        corr = nphi_environmental_correction(**base)
-        sig = _perturbation_sigma(
-            lambda **kw: nphi_environmental_correction(**kw),
-            base,
-            [
-                {"temp": temp_f + t_unc_f},
-                {"mud_weight": mw_ppg + mw_unc},
-                {"salinity_ppm": sal * (1.0 + sal_unc)},
-                {"bitsize": bs.to_numpy() + bs_unc},
-            ],
-        )
-        results["NPHI"] = _CurveResult(
-            pd.Series(corr, index=idx), pd.Series(sig, index=idx)
-        )
+        nphi_raw_s = pd.to_numeric(out_df["NPHI"], errors="coerce")
+        if "NPHI" in skip_set:
+            results["NPHI"] = _CurveResult(nphi_raw_s, pd.Series(0.0, index=idx))
+            notes.append(
+                "NPHI borehole correction bypassed (vendor-corrected / skipped)."
+            )
+        else:
+            base = {
+                "nphi": nphi_raw_s.to_numpy(dtype=float),
+                "cali": cali.to_numpy(),
+                "bitsize": bs.to_numpy(),
+                "temp": temp_f,
+                "pressure": pressure,
+                "mud_weight": mw_ppg,
+                "salinity_ppm": sal,
+                "standoff": float(standoff_in),
+                "hole_coeff": profile.nphi_hole_coeff,
+                "formation_salinity_ppm": env.formation_salinity_ppm,
+                "mudcake_thickness_in": hmc_in,
+                "from_matrix": nphi_matrix_from,
+                "to_matrix": nphi_matrix_to,
+            }
+            corr = nphi_environmental_correction(**base)
+            sig = _perturbation_sigma(
+                lambda **kw: nphi_environmental_correction(**kw),
+                base,
+                [
+                    {"temp": temp_f + t_unc_f},
+                    {"mud_weight": mw_ppg + mw_unc},
+                    {"salinity_ppm": sal * (1.0 + sal_unc)},
+                    {"bitsize": bs.to_numpy() + bs_unc},
+                ],
+            )
+            results["NPHI"] = _CurveResult(
+                pd.Series(corr, index=idx), pd.Series(sig, index=idx)
+            )
 
     if "RHOB" in out_df.columns:
-        compensated = drho is not None
-        base = {
-            "rhob": out_df["RHOB"].to_numpy(dtype=float),
-            "cali": cali.to_numpy(),
-            "bitsize": bs.to_numpy(),
-            "rho_mudcake": eff_rho_mudcake,
-            "drho": drho.to_numpy(dtype=float) if drho is not None else None,
-            "compensated": compensated,
-            "drho_limit": drho_limit,
-        }
-        corr = density_mudcake_correction(**base)
-        sig = _perturbation_sigma(
-            lambda **kw: density_mudcake_correction(**kw),
-            base,
-            [
-                {"bitsize": bs.to_numpy() + bs_unc},
-                {"rho_mudcake": eff_rho_mudcake + 0.2},
-            ],
+        rhob_raw_s = pd.to_numeric(out_df["RHOB"], errors="coerce")
+        if "RHOB" in skip_set:
+            results["RHOB"] = _CurveResult(rhob_raw_s, pd.Series(0.0, index=idx))
+            notes.append(
+                "RHOB borehole correction bypassed (vendor-corrected / skipped)."
+            )
+        else:
+            compensated = drho is not None
+            base = {
+                "rhob": rhob_raw_s.to_numpy(dtype=float),
+                "cali": cali.to_numpy(),
+                "bitsize": bs.to_numpy(),
+                "rho_mudcake": eff_rho_mudcake,
+                "drho": drho.to_numpy(dtype=float) if drho is not None else None,
+                "compensated": compensated,
+                "drho_limit": drho_limit,
+            }
+            corr = density_mudcake_correction(**base)
+            sig = _perturbation_sigma(
+                lambda **kw: density_mudcake_correction(**kw),
+                base,
+                [
+                    {"bitsize": bs.to_numpy() + bs_unc},
+                    {"rho_mudcake": eff_rho_mudcake + 0.2},
+                ],
+            )
+            results["RHOB"] = _CurveResult(
+                pd.Series(corr, index=idx), pd.Series(sig, index=idx)
+            )
+
+    pef_col = _first_col(out_df, ("PEF", "PE", "PEFZ", "PEFL"))
+    pef_invalid = barite_arr.copy()
+    if pef_col:
+        pef_raw = pd.to_numeric(out_df[pef_col], errors="coerce")
+        pef_spike_barite = pef_raw.notna().to_numpy() & (
+            pef_raw.to_numpy(dtype=float) > float(pef_barite_limit)
         )
-        results["RHOB"] = _CurveResult(
-            pd.Series(corr, index=idx), pd.Series(sig, index=idx)
+        pef_invalid = barite_arr | pef_spike_barite
+        if "PEF" in skip_set:
+            pef_corr = pef_raw
+            notes.append("PEF barite masking bypassed (skipped).")
+        else:
+            pef_corr = pef_raw.where(~pd.Series(pef_invalid, index=idx))
+        if np.any(pef_spike_barite) and not np.any(barite_arr):
+            notes.append(
+                f"PEF spikes > {float(pef_barite_limit):g} b/e- detected (suspected barite mud): "
+                "PEF masked in PEF_ENV_CORR and flagged unreliable."
+            )
+        pef_res = _CurveResult(pef_corr, pd.Series(0.0, index=idx))
+        pef_res.extra_penalty_sigma = pd.Series(
+            np.where(pef_invalid, 5.0 * profile.tolerance["PEF"], 0.0), index=idx
         )
+        results["PEF"] = pef_res
 
     dt_col = _first_col(out_df, ("DTC", "DT"))
     cycle_skip = np.zeros(n, dtype=bool)
     if dt_col:
         dt_raw = pd.to_numeric(out_df[dt_col], errors="coerce")
-        rhob_for_cs = (
-            pd.to_numeric(out_df["RHOB"], errors="coerce").to_numpy(dtype=float)
-            if "RHOB" in out_df.columns
-            else None
-        )
-        cycle_skip = detect_sonic_cycle_skip(dt_raw.to_numpy(dtype=float), rhob_for_cs)
-        dt_corr = dt_raw.where(~pd.Series(cycle_skip, index=idx))
-        results["DT"] = _CurveResult(dt_corr, pd.Series(0.0, index=idx))
+        if "DT" in skip_set or "DTC" in skip_set:
+            results["DT"] = _CurveResult(dt_raw, pd.Series(0.0, index=idx))
+            notes.append("Sonic (DT) cycle-skip masking bypassed (skipped).")
+        else:
+            rhob_for_cs = (
+                pd.to_numeric(out_df["RHOB"], errors="coerce").to_numpy(dtype=float)
+                if "RHOB" in out_df.columns
+                else None
+            )
+            cycle_skip = detect_sonic_cycle_skip(
+                dt_raw.to_numpy(dtype=float),
+                rhob_for_cs,
+                washout=washout.to_numpy(dtype=bool),
+                dt_unit=dt_unit,
+            )
+            dt_corr = dt_raw.where(~pd.Series(cycle_skip, index=idx))
+            results["DT"] = _CurveResult(dt_corr, pd.Series(0.0, index=idx))
 
     # ---- resistivity ----------------------------------------------------------
     rw_t = rw_from_salinity(temp_c, env.formation_salinity_ppm)
@@ -1007,75 +1290,97 @@ def apply_environmental_corrections(
     rc = resistivity_curves or {}
     deep_col = rc.get("deep") or ("RT" if "RT" in out_df.columns else None)
     if deep_col and deep_col in out_df.columns:
-        med_col = rc.get("medium") or _first_col(out_df, ("RM", "ILM", "RMED", "RLA3"))
-        sha_col = rc.get("shallow") or _first_col(
-            out_df, ("RXO", "MSFL", "RSHAL", "RS", "RLA1")
-        )
-        g0 = _RES_HOLE_G0[res_tool]
-        rm_t = mud["rm"]
         res_mismatch = np.full(n, res_tool == "laterolog") & is_oil
-
-        def _bh(col, key):
-            return resistivity_borehole_correction(
-                pd.to_numeric(out_df[col], errors="coerce").to_numpy(dtype=float),
-                cali.to_numpy(),
-                rm_t,
-                g0[key],
-                is_oil,
-                ref_hole_in=bs.to_numpy(),
-            )
-
-        deep_bh = _bh(deep_col, "deep")
-        med_bh = _bh(med_col, "medium") if med_col else None
-        sha_bh = _bh(sha_col, "shallow") if sha_col else None
-        inv = invert_invasion_profile(deep_bh, rm=med_bh, rxo=sha_bh)
-        flag_arr = np.zeros(n, dtype=int)
-        done = np.isin(inv["state"], (1, 2))
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ratio = np.log10(inv["rxo"] / inv["rt"])
-        flag_arr[done & (ratio < -0.06)] = 1
-        flag_arr[done & (ratio > 0.06)] = 2
-        inv_flag = flag_arr
-        rt_solved = np.where((inv["state"] == 2) & (inv_flag == 0), deep_bh, inv["rt"])
-        rxo_fallback = sha_bh if sha_bh is not None else np.full(n, np.nan)
-        rxo_clean = np.where(inv_flag > 0, inv["rxo"], rxo_fallback)
-        di_clean = np.where(inv_flag > 0, inv["di_in"], np.nan)
-        prof = classify_invasion_profile(rt_solved, rxo_clean, mud["rmf"], rw_t)
-        inv_profile = prof["code"]
-        rt_corr = pd.Series(rt_solved, index=idx)
-        # sigma in log10 decades: misfit + assumed-di + failed-inversion terms + unknown Rm
-        sig_inv = np.zeros(n)
-        sig_inv += np.nan_to_num(inv["misfit"], nan=0.0) / np.log(10.0)
-        sig_inv = np.sqrt(
-            sig_inv**2
-            + np.where((inv["state"] == 2) & (inv_flag > 0), 0.08, 0.0) ** 2
-            + np.where(inv["state"] == 3, 0.15, 0.0) ** 2
-            + np.where(~mud["rm_known"] & ~is_oil, 0.02, 0.0) ** 2
-        )
-        results["RT"] = _CurveResult(rt_corr, pd.Series(sig_inv, index=idx))
-        out_df["RXO_EST"] = rxo_clean
-        out_df["DI_EST"] = di_clean
-        out_df["INVASION_FLAG"] = inv_flag
-        out_df["INVASION_PROFILE"] = inv_profile
-        if bool(is_oil.any()):
+        if "RT" in skip_set:
+            rt_raw_s = pd.to_numeric(out_df[deep_col], errors="coerce")
+            results["RT"] = _CurveResult(rt_raw_s, pd.Series(0.0, index=idx))
             notes.append(
-                "Oil/synthetic mud: Rmf/Rw invasion interpretation is not applicable (profile code 0)."
+                "RT borehole/invasion correction bypassed (vendor-corrected / skipped)."
             )
-        if bool(res_mismatch.any()):
-            notes.append("Laterolog resistivity in non-conductive mud is unreliable.")
-        if not bool(mud["rmf_known"].any()) and not bool(is_oil.all()):
-            notes.append(
-                "Rmf not provided; estimated from mud salinity for the invasion profile."
+        else:
+            med_col = rc.get("medium") or _first_col(
+                out_df, ("RM", "ILM", "RMED", "RLA3")
             )
-        results["RT"].extra_penalty_sigma = pd.Series(
-            np.where(res_mismatch, 2.0 * profile.tolerance["RT"], 0.0), index=idx
-        )
+            sha_col = rc.get("shallow") or _first_col(
+                out_df, ("RXO", "MSFL", "RSHAL", "RS", "RLA1")
+            )
+            g0 = _RES_HOLE_G0[res_tool]
+            rm_t = mud["rm"]
+
+            def _bh(col, key):
+                return resistivity_borehole_correction(
+                    pd.to_numeric(out_df[col], errors="coerce").to_numpy(dtype=float),
+                    cali.to_numpy(),
+                    rm_t,
+                    g0[key],
+                    is_oil,
+                    ref_hole_in=bs.to_numpy(),
+                )
+
+            deep_bh = _bh(deep_col, "deep")
+            med_bh = _bh(med_col, "medium") if med_col else None
+            sha_bh = _bh(sha_col, "shallow") if sha_col else None
+            inv = invert_invasion_profile(
+                deep_bh, rm=med_bh, rxo=sha_bh, res_tool=res_tool
+            )
+            flag_arr = np.zeros(n, dtype=int)
+            done = np.isin(inv["state"], (1, 2))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = np.log10(inv["rxo"] / inv["rt"])
+            flag_arr[done & (ratio < -0.06)] = 1
+            flag_arr[done & (ratio > 0.06)] = 2
+            inv_flag = flag_arr
+            rt_solved = np.where(
+                (inv["state"] == 2) & (inv_flag == 0), deep_bh, inv["rt"]
+            )
+            rxo_fallback = sha_bh if sha_bh is not None else np.full(n, np.nan)
+            rxo_clean = np.where(inv_flag > 0, inv["rxo"], rxo_fallback)
+            di_clean = np.where(inv_flag > 0, inv["di_in"], np.nan)
+            phi_for_inv = (
+                results["NPHI"].corrected.to_numpy(dtype=float)
+                if "NPHI" in results
+                else None
+            )
+            prof = classify_invasion_profile(
+                rt_solved, rxo_clean, mud["rmf"], rw_t, phi=phi_for_inv
+            )
+            inv_profile = prof["code"]
+            rt_corr = pd.Series(rt_solved, index=idx)
+            # sigma in log10 decades: misfit + assumed-di + failed-inversion terms + unknown Rm
+            sig_inv = np.zeros(n)
+            sig_inv += np.nan_to_num(inv["misfit"], nan=0.0) / np.log(10.0)
+            sig_inv = np.sqrt(
+                sig_inv**2
+                + np.where((inv["state"] == 2) & (inv_flag > 0), 0.08, 0.0) ** 2
+                + np.where(inv["state"] == 3, 0.15, 0.0) ** 2
+                + np.where(~mud["rm_known"] & ~is_oil, 0.02, 0.0) ** 2
+            )
+            results["RT"] = _CurveResult(rt_corr, pd.Series(sig_inv, index=idx))
+            out_df["RXO_EST"] = rxo_clean
+            out_df["DI_EST"] = di_clean
+            out_df["INVASION_FLAG"] = inv_flag
+            out_df["INVASION_PROFILE"] = inv_profile
+            if bool(is_oil.any()):
+                notes.append(
+                    "Oil/synthetic mud: Rmf/Rw invasion interpretation is not applicable (profile code 0)."
+                )
+            if bool(res_mismatch.any()):
+                notes.append(
+                    "Laterolog resistivity in non-conductive mud is unreliable."
+                )
+            if not bool(mud["rmf_known"].any()) and not bool(is_oil.all()):
+                notes.append(
+                    "Rmf not provided; estimated from mud salinity for the invasion profile."
+                )
+            results["RT"].extra_penalty_sigma = pd.Series(
+                np.where(res_mismatch, 2.0 * profile.tolerance["RT"], 0.0), index=idx
+            )
 
     # ---- write corrected curves ------------------------------------------------
     for log, res in results.items():
         if suffix:
             out_df[f"{log}{suffix}"] = res.corrected
-        if inplace and log != "DT":
+        if inplace and log not in ("DT", "PEF"):
             out_df[deep_col if log == "RT" else log] = res.corrected
 
     # ---- QC columns ----------------------------------------------------------------
@@ -1087,6 +1392,7 @@ def apply_environmental_corrections(
             "GR": "GR",
             "NPHI": "NPHI",
             "RHOB": "RHOB",
+            "PEF": pef_col,
             "RT": deep_col,
             "DT": dt_col,
         }
@@ -1272,6 +1578,7 @@ def apply_environmental_corrections(
             + pd.Series(res_mismatch, index=idx).astype(int) * bits["RES_MUD_MISMATCH"]
             + pd.Series(depth_mismatch_any, index=idx).astype(int)
             * bits["DEPTH_MISMATCH"]
+            + pd.Series(pef_invalid, index=idx).astype(int) * bits["BARITE_PEF_INVALID"]
         )
         out_df["ENV_QC_REASON"] = reason.astype(int)
         out_df["HOLE_SEVERITY"] = severity.astype(int)

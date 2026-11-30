@@ -71,6 +71,7 @@ def badhole_flagging(
     rugosity_window: int = 21,
     rhob_trend_factor: float = 0.05,
     cali_spike_threshold: float = 0.5,
+    cali_deriv_threshold: float = 0.0,
 ) -> pd.DataFrame:
     """Generate a BADHOLE flag based on caliper, DRHO, density/neutron pad standoff bounds, and rugosity spikes.
 
@@ -369,6 +370,26 @@ def badhole_flagging(
                 & (np.abs(cali_s - cali_trend) > float(cali_spike_threshold))
             ).to_numpy()
             rugosity_flag |= cali_spike
+        if (
+            "CALI" in return_df.columns
+            and "DEPTH" in return_df.columns
+            and float(cali_deriv_threshold) > 0
+            and n_rows >= 3
+        ):
+            cali_arr = pd.to_numeric(return_df["CALI"], errors="coerce").to_numpy(
+                dtype=float
+            )
+            dept_arr = pd.to_numeric(return_df["DEPTH"], errors="coerce").to_numpy(
+                dtype=float
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                d_cali = np.abs(np.gradient(cali_arr))
+                d_dept = np.abs(np.gradient(dept_arr))
+                cali_deriv = np.where(d_dept > 1e-6, d_cali / d_dept, 0.0)
+            deriv_spike = np.isfinite(cali_deriv) & (
+                cali_deriv > float(cali_deriv_threshold)
+            )
+            rugosity_flag |= deriv_spike
 
     combined_flag = cali_flag | drho_flag | bounds_flag | rugosity_flag
     return_df["BADHOLE"] = np.where(combined_flag, 1, 0)
@@ -629,22 +650,31 @@ def invaded_zone_hc_correction(
     hc_flag,
     lithology_coeff=1.0,
     target_mode="bulk",
+    mud_type="WBM",
+    hi_mf=None,
+    dry_silt_point=(),
+    model="sand_shale",
 ):
     """Correct NPHI/RHOB using the standard invaded-zone saturation iteration.
 
     The invaded-zone hydrocarbon saturation is searched from 0 to 1 in 0.01
     increments. For each candidate, the mud-filtrate and hydrocarbon mixing
-    terms plus neutron excavation effect are calculated; the candidate whose
-    corrected density-neutron shale volume is closest to the GR target is used.
+    terms plus Segesman-Liu neutron excavation effect are calculated; the
+    candidate whose corrected density-neutron shale volume is closest to the GR
+    target is used.
 
-    Density porosity is estimated from the dry-sand density endpoint and
-    mud-filtrate density; the corrected VSH_DN is evaluated in the matrix /
-    clay / mud-filtrate crossplot triangle. ``target_mode="bulk"`` (default)
-    compares bulk clay volume; ``"solid"`` compares the clay fraction of solids.
+    Supports both WBM (brine filtrate) and OBM/SBM (base-oil filtrate, default
+    ``hi_mf = 1.0`` and oil apparent electron-density factor), as well as
+    ``model="ssc"`` via ``dry_silt_point`` and clay-adjusted matrix density for
+    ``phi_dn``. ``target_mode="bulk"`` (default) compares bulk clay volume;
+    ``"solid"`` compares the clay fraction of solids.
     """
     target_mode = str(target_mode).strip().lower()
     if target_mode not in ("bulk", "solid"):
         raise ValueError("target_mode must be 'bulk' or 'solid'")
+    mud_str = str(mud_type or "WBM").strip().upper()
+    is_obm = mud_str in ("OBM", "SBM")
+    model_str = str(model or "sand_shale").strip().lower()
 
     nphi = np.asarray(nphi, dtype=float)
     rhob = np.asarray(rhob, dtype=float)
@@ -663,25 +693,54 @@ def invaded_zone_hc_correction(
         raise ValueError("Hydrocarbon density must be non-negative.")
     hc_flag = hc_flag & np.isfinite(rho_hc) & np.isfinite(nphi) & np.isfinite(rhob)
 
-    salinity = float(salinity_ppm) / 1_000_000.0
-    hw = float(rho_mf) * (1.0 - salinity)
+    salinity = 0.0 if is_obm else float(salinity_ppm) / 1_000_000.0
+    if hi_mf is not None and np.isfinite(float(hi_mf)):
+        hw = float(hi_mf)
+    elif is_obm:
+        hw = 1.0  # OBM/SBM base oil HI is ~1.0 even when rho_mf ~ 0.78-0.85 g/cc
+    else:
+        hw = float(rho_mf) * (1.0 - salinity)
     if hw <= 0:
         raise ValueError("Mud-filtrate hydrogen index must be positive.")
+
+    # Resolve effective shale endpoint for SSC models (Silt boundary intersection)
+    eff_clay_pt = (float(dry_clay_point[0]), float(dry_clay_point[1]))
+    if (
+        model_str == "ssc"
+        and dry_silt_point is not None
+        and len(dry_silt_point) == 2
+        and all(v is not None for v in dry_silt_point)
+    ):
+        sand_pt = (float(dry_sand_point[0]), float(dry_sand_point[1]))
+        silt_pt = (float(dry_silt_point[0]), float(dry_silt_point[1]))
+        b_eff = line_intersection(
+            (sand_pt, eff_clay_pt), ((hw, float(rho_mf)), silt_pt)
+        )
+        if all(np.isfinite(coord) for coord in b_eff):
+            eff_clay_pt = (float(b_eff[0]), float(b_eff[1]))
+
     light_hc = rho_hc <= 0.25
     hh = np.where(light_hc, 2.2 * rho_hc, rho_hc + 0.3)
+    mf_app_term = (
+        1.19 * float(rho_mf) + 0.032
+        if is_obm
+        else (1.19 - 0.16 * salinity) * float(rho_mf)
+    )
     coeff_a = np.where(
         light_hc,
-        (1.19 - 0.16 * salinity) * rho_mf - 1.33 * rho_hc,
-        (1.19 - 0.16 * salinity) * rho_mf - 1.19 * rho_hc - 0.032,
+        mf_app_term - 1.33 * rho_hc,
+        mf_app_term - 1.19 * rho_hc - 0.032,
     )
     coeff_b = 1.0 - hh / hw
-    matrix_density = float(dry_sand_point[1])
-    if abs(matrix_density - rho_mf) < 1e-8:
-        raise ValueError("Dry-sand density must differ from mud-filtrate density.")
-    phi_d = (matrix_density - rhob) / (matrix_density - rho_mf)
-    phi_dn = np.maximum(0.5 * (phi_d + nphi), 0.0)
     target_vsh = np.clip(vsh_gr, 0.0, 1.0)
     target_vsh = np.where(np.isfinite(target_vsh), target_vsh, 0.0)
+    rho_sand = float(dry_sand_point[1])
+    rho_clay = float(dry_clay_point[1])
+    matrix_density = (1.0 - target_vsh) * rho_sand + target_vsh * rho_clay
+    if np.any(np.abs(matrix_density - rho_mf) < 1e-8):
+        raise ValueError("Matrix density must differ from mud-filtrate density.")
+    phi_d = (matrix_density - rhob) / (matrix_density - rho_mf)
+    phi_dn = np.maximum(0.5 * (phi_d + nphi), 0.0)
 
     corrected_nphi = nphi.copy()
     corrected_rhob = rhob.copy()
@@ -713,7 +772,7 @@ def invaded_zone_hc_correction(
             candidate_nphi,
             candidate_rhob,
             dry_sand_point,
-            dry_clay_point,
+            eff_clay_pt,
             (hw, float(rho_mf)),
         )
         candidate_vsh = (
@@ -742,6 +801,110 @@ def invaded_zone_hc_correction(
         selected_saturation,
         best_angle,
     )
+
+
+def sxo_hc_correction(
+    nphi,
+    rhob,
+    sxo,
+    rho_ma=2.65,
+    rho_mf=1.0,
+    hi_mf=1.0,
+    rho_hc=0.25,
+    hi_hc=None,
+    use_apparent_hc_density: bool = True,
+    lithology_coeff: float = 1.0,
+    vsh=None,
+    rhob_sh=2.70,
+    shale_cutoff: float | None = 0.50,
+):
+    """Strip flushed-zone residual hydrocarbons (1 - Sxo) directly from NPHI and RHOB.
+
+    Implements the flushed-zone mixing equations without requiring ``VSH_GR``
+    anchoring (suitable for radioactive/feldspathic sands and carbonates):
+
+    * ``delta_rhob = phi * (1 - Sxo) * (rho_mf - rho_hc_eff)``
+    * ``delta_nphi = phi * (1 - Sxo) * (hi_mf - hi_hc) + delta_phi_Nex``
+
+    where ``Sxo`` is clamped to ``[0, 1]`` and ``delta_phi_Nex`` is the
+    Segesman & Liu (1971) excavation excess above the filtrate baseline.
+    Confirmed water zones (``Sxo >= 1.0``) and non-reservoir shales
+    (``vsh >= shale_cutoff``) are returned unchanged.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            ``(nphi_corr, rhob_corr, hc_flag, shc_inv)``.
+    """
+    nphi_arr = np.asarray(nphi, dtype=float)
+    rhob_arr = np.asarray(rhob, dtype=float)
+    shape = nphi_arr.shape
+    sxo_arr = np.clip(np.broadcast_to(np.asarray(sxo, dtype=float), shape), 0.0, 1.0)
+    shc = 1.0 - sxo_arr
+
+    rho_ma_arr = np.broadcast_to(np.asarray(rho_ma, dtype=float), shape)
+    rho_mf_arr = np.broadcast_to(np.asarray(rho_mf, dtype=float), shape)
+    hi_mf_arr = np.broadcast_to(np.asarray(hi_mf, dtype=float), shape)
+    rho_hc_arr = np.broadcast_to(np.asarray(rho_hc, dtype=float), shape)
+    if hi_hc is None:
+        hi_hc_arr = np.where(
+            rho_hc_arr <= 0.25, 2.2 * rho_hc_arr, np.minimum(rho_hc_arr + 0.3, 1.05)
+        )
+    else:
+        hi_hc_arr = np.broadcast_to(np.asarray(hi_hc, dtype=float), shape)
+
+    if use_apparent_hc_density:
+        rho_hc_eff = np.where(
+            rho_hc_arr <= 0.25, 1.33 * rho_hc_arr, 1.19 * rho_hc_arr + 0.032
+        )
+    else:
+        rho_hc_eff = rho_hc_arr
+
+    if vsh is not None:
+        vsh_arr = np.clip(
+            np.broadcast_to(np.asarray(vsh, dtype=float), shape), 0.0, 1.0
+        )
+        vsh_clean = np.where(np.isfinite(vsh_arr), vsh_arr, 0.0)
+        rhob_sh_arr = np.broadcast_to(np.asarray(rhob_sh, dtype=float), shape)
+        rho_ma_eff = (1.0 - vsh_clean) * rho_ma_arr + vsh_clean * rhob_sh_arr
+    else:
+        vsh_arr = None
+        rho_ma_eff = rho_ma_arr
+
+    rho_fl = sxo_arr * rho_mf_arr + shc * rho_hc_eff
+    denom = np.maximum(rho_ma_eff - rho_fl, 0.1)
+    phi = np.clip((rho_ma_eff - rhob_arr) / denom, 0.0, 0.60)
+
+    mixed_hi = sxo_arr * hi_mf_arr + shc * hi_hc_arr
+    base_exc = (
+        float(lithology_coeff)
+        * np.maximum(1.0 - hi_mf_arr, 0.0)
+        * (2.0 * phi**2 * hi_mf_arr + 0.04 * phi)
+    )
+    raw_exc = (
+        float(lithology_coeff)
+        * np.maximum(1.0 - mixed_hi, 0.0)
+        * (2.0 * phi**2 * mixed_hi + 0.04 * phi)
+    )
+    exc = np.maximum(raw_exc - base_exc, 0.0)
+
+    delta_rhob = phi * shc * (rho_mf_arr - rho_hc_eff)
+    delta_nphi = phi * shc * (hi_mf_arr - hi_hc_arr) + exc
+
+    active = (
+        np.isfinite(nphi_arr)
+        & np.isfinite(rhob_arr)
+        & np.isfinite(sxo_arr)
+        & (shc > 1e-4)
+        & (phi > 1e-4)
+    )
+    if vsh_arr is not None and shale_cutoff is not None:
+        active = active & (~np.isfinite(vsh_arr) | (vsh_arr < float(shale_cutoff)))
+
+    nphi_corr = np.where(active, nphi_arr + delta_nphi, nphi_arr)
+    rhob_corr = np.where(active, rhob_arr + delta_rhob, rhob_arr)
+    hc_flag = active.astype(float)
+    shc_out = np.where(active, shc, np.nan)
+    return nphi_corr, rhob_corr, hc_flag, shc_out
 
 
 def den_correction_params_from_endpoints(
@@ -1408,7 +1571,9 @@ stratigraphic_normalization = normalize_by_zone
 from quick_pp.borehole_corrections import (  # noqa: E402, F401
     ENV_QC_REASON_BITS,
     ENV_QC_STATUS,
+    K_FRACTION_IN_KCL,
     TOOL_PROFILES,
+    VENDOR_CORRECTED_MNEMONICS,
     ToolProfile,
     apply_environmental_corrections,
     classify_invasion_profile,
@@ -1417,10 +1582,12 @@ from quick_pp.borehole_corrections import (  # noqa: E402, F401
     detect_flatline,
     detect_sonic_cycle_skip,
     detect_spikes,
+    detect_vendor_corrected_curves,
     get_tool_profile,
     gr_borehole_correction,
     invert_invasion_profile,
     nphi_environmental_correction,
+    nphi_matrix_conversion,
     resistivity_borehole_correction,
     resistivity_invasion_correction,
 )

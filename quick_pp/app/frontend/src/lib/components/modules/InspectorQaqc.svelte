@@ -952,6 +952,7 @@
 		GR: 'API',
 		NPHI: 'v/v',
 		RHOB: 'g/cc',
+		PEF: 'b/e⁻',
 		RT: 'dec',
 		DT: 'us/ft'
 	};
@@ -1157,6 +1158,7 @@
 		'GR_ENV_CORR',
 		'NPHI_ENV_CORR',
 		'RHOB_ENV_CORR',
+		'PEF_ENV_CORR',
 		'RT_ENV_CORR',
 		'CALI_ENV_CORR',
 		'DT_ENV_CORR',
@@ -1171,7 +1173,7 @@
 		'ENV_RM',
 		'ENV_RMF',
 		'ENV_RW',
-		...['GR', 'NPHI', 'RHOB', 'RT', 'DT'].flatMap((l) => [
+		...['GR', 'NPHI', 'RHOB', 'PEF', 'RT', 'DT'].flatMap((l) => [
 			`${l}_QC_CONF`,
 			`${l}_QC_STATUS`,
 			`${l}_SIGMA`,

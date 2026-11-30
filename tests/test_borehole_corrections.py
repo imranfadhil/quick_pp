@@ -451,3 +451,141 @@ def test_environment_from_config_honors_top_level_las_mud_chemistry():
     assert res_hdr["RHOB_ENV_CORR"].mean() < res_plain["RHOB_ENV_CORR"].mean()
     assert any("Barite-weighted mud" in a for a in res_hdr.attrs["env_assumptions"])
     assert any("KCl mud potassium" in a for a in res_hdr.attrs["env_assumptions"])
+
+
+def test_pef_barite_masking_and_spike_flagging():
+    df = _well(n=12, cali=8.5)
+    df["PEF"] = np.full(12, 2.2)
+    df.loc[8:11, "PEF"] = 18.5  # Barite-like PEF spike without barite flag
+
+    # Case 1: Unflagged barite spikes (>10 b/e-) are masked and flagged
+    res_spike = apply_environmental_corrections(df, depth_unit="m")
+    assert res_spike["PEF_ENV_CORR"].iloc[:8].notna().all()
+    assert res_spike["PEF_ENV_CORR"].iloc[8:].isna().all()
+    assert (res_spike["PEF_QC_STATUS"].iloc[8:] == 2).all()
+    assert (res_spike["PEF_QC_CONF"].iloc[8:] == 0.0).all()
+    assert (
+        res_spike["ENV_QC_REASON"].iloc[8:] & ENV_QC_REASON_BITS["BARITE_PEF_INVALID"]
+    ).all()
+    assert not (
+        res_spike["ENV_QC_REASON"].iloc[:8] & ENV_QC_REASON_BITS["BARITE_PEF_INVALID"]
+    ).any()
+
+    # Case 2: Explicit barite=True masks entire interval
+    env_barite = environment_from_config({"barite": True, "mud_density": 12.0})
+    res_barite = apply_environmental_corrections(
+        df, depth_unit="m", environment=env_barite
+    )
+    assert res_barite["PEF_ENV_CORR"].isna().all()
+    assert (res_barite["PEF_QC_STATUS"] == 2).all()
+    assert (
+        res_barite["ENV_QC_REASON"] & ENV_QC_REASON_BITS["BARITE_PEF_INVALID"]
+    ).all()
+
+
+def test_vendor_corrected_detection_and_skip_curves_bypass():
+    from quick_pp.borehole_corrections import detect_vendor_corrected_curves
+
+    detected = detect_vendor_corrected_curves(
+        {"curve_mappings": {"GR_EDTC": "GR", "TNPH": "NPHI", "RHOZ": "RHOB", "AT90": "RT"}}
+    )
+    assert detected == {
+        "GR": ["GR_EDTC"],
+        "NPHI": ["TNPH"],
+        "RHOB": ["RHOZ"],
+        "RT": ["AT90"],
+    }
+
+    df = _well(n=20, cali=12.0)
+    res = apply_environmental_corrections(
+        df, depth_unit="m", mud_weight=14.0, skip_curves=["GR", "NPHI"]
+    )
+    np.testing.assert_allclose(res["GR_ENV_CORR"], df["GR"])
+    np.testing.assert_allclose(res["NPHI_ENV_CORR"], df["NPHI"])
+    assert any("GR borehole correction bypassed" in a for a in res.attrs["env_assumptions"])
+    assert any(
+        "NPHI borehole correction bypassed" in a for a in res.attrs["env_assumptions"]
+    )
+
+
+def test_nphi_matrix_conversion_and_porosity_scaled_env():
+    from quick_pp.borehole_corrections import (
+        nphi_environmental_correction,
+        nphi_matrix_conversion,
+    )
+
+    ls_vals = np.array([-0.04, 0.0, 0.20, 0.40, 1.0])
+    ss_vals = nphi_matrix_conversion(ls_vals, "limestone", "sandstone")
+    assert ss_vals[0] == pytest.approx(0.0, abs=1e-9)
+    assert ss_vals[-1] == pytest.approx(1.0, abs=1e-9)
+    assert ss_vals[1] > ls_vals[1]
+    rt_ls = nphi_matrix_conversion(ss_vals, "sandstone", "limestone")
+    np.testing.assert_allclose(rt_ls, ls_vals, atol=1e-9)
+
+    # Higher porosity gets larger temperature correction than tight rock
+    d_tight = (
+        nphi_environmental_correction(0.02, temp=225.0)
+        - nphi_environmental_correction(0.02, temp=75.0)
+    )
+    d_porous = (
+        nphi_environmental_correction(0.30, temp=225.0)
+        - nphi_environmental_correction(0.30, temp=75.0)
+    )
+    assert d_porous > d_tight > 0.0
+
+    # Standoff and mudcake both reduce NPHI
+    base_n = nphi_environmental_correction(0.25)
+    assert nphi_environmental_correction(0.25, standoff=0.5) < base_n
+    assert nphi_environmental_correction(0.25, mudcake_thickness_in=0.5) < base_n
+
+
+def test_laterolog_resistivity_space_inversion_and_porous_hc_classification():
+    rt_true, rxo_true, di = 50.0, 5.0, 28.0
+    radii = {"shallow": 10.0, "medium": 30.0, "deep": 80.0}
+
+    def app_laterolog(r):
+        j = 1.0 - np.exp(-((di / r) ** 2))
+        return (1.0 - j) * rt_true + j * rxo_true
+
+    inv = invert_invasion_profile(
+        np.array([app_laterolog(radii["deep"])]),
+        rm=np.array([app_laterolog(radii["medium"])]),
+        rxo=np.array([app_laterolog(radii["shallow"])]),
+        res_tool="laterolog",
+    )
+    assert inv["state"][0] == 1
+    assert np.isclose(inv["rt"][0], rt_true, rtol=0.1)
+    assert np.isclose(inv["rxo"][0], rxo_true, rtol=0.15)
+
+    # Fresh mud (Rmf/Rw = 10), Rxo == Rt: porous HC zone stays code 2; tight zone is code 4
+    prof = classify_invasion_profile(
+        rt=np.array([20.0, 20.0]),
+        rxo=np.array([20.0, 20.0]),
+        rmf=1.0,
+        rw=0.1,
+        phi=np.array([0.22, 0.02]),
+    )
+    assert list(prof["code"]) == [2, 4]
+
+
+def test_sonic_cycle_skip_washout_mud_arrival_and_metric():
+    dt = np.full(40, 80.0)
+    rhob = np.full(40, 2.35)
+    wash = np.zeros(40, dtype=bool)
+    # Single cycle skip in a washout where RHOB drops to mud density (1.5 g/cc)
+    dt[10] = 135.0
+    rhob[10] = 1.50
+    wash[10] = True
+    # Sustained mud arrival (189 us/ft) across 15 samples in a severe washout
+    dt[20:35] = 189.0
+    rhob[20:35] = 1.45
+    wash[20:35] = True
+
+    cs = detect_sonic_cycle_skip(dt, rhob=rhob, washout=wash)
+    assert cs[10]
+    assert cs[20:35].all()
+    assert not cs[:9].any()
+
+    # Metric us/m log auto-detected and flagged identically
+    cs_metric = detect_sonic_cycle_skip(dt * 3.28084, rhob=rhob, washout=wash)
+    np.testing.assert_array_equal(cs_metric, cs)

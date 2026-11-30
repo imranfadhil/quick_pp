@@ -61,7 +61,8 @@ export const ENV_QC_REASON_BITS: ReadonlyArray<{ bit: number; label: string }> =
 	{ bit: 128, label: 'Cycle Skip' },
 	{ bit: 256, label: 'Assumed BS' },
 	{ bit: 512, label: 'Res/Mud Mismatch' },
-	{ bit: 1024, label: 'Off-Depth' }
+	{ bit: 1024, label: 'Off-Depth' },
+	{ bit: 2048, label: 'Barite / PEF Invalid' }
 ];
 
 const M_TO_FT = 3.280839895013123;
