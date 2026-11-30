@@ -181,8 +181,9 @@ test('buildHcCorrQcPlot renders all four views (crossover, tracks, delta, vector
 	assert.ok(xover.traces.some((t) => t.name === 'S_hi (1−Sxo)'));
 
 	// 2. Separate Tracks mode with VSH_DN impact + dynamic fluid properties toggle
+	//    (also verifies all-null RHO_H_APP falls back to finite RHO_H)
 	const tracks = buildHcCorrQcPlot({
-		curves,
+		curves: { ...curves, RHO_H_APP: [null, null, null, null, null] },
 		depthsMeters: depths,
 		indices,
 		depthUnit: 'ft',
@@ -193,10 +194,27 @@ test('buildHcCorrQcPlot renders all four views (crossover, tracks, delta, vector
 		coreSamples
 	});
 	assert.equal(tracks.trackCount, 5);
-	assert.ok(tracks.traces.some((t) => t.name === 'ρ_hc (g/cc)'));
+	assert.ok(tracks.traces.some((t) => t.name === 'RHO_H (g/cc)'));
+	assert.ok(tracks.traces.some((t) => t.name === 'HI_H (v/v)'));
 	assert.ok(tracks.traces.some((t) => t.name === 'NPHI_HC'));
 	assert.ok(tracks.traces.some((t) => t.name === 'RHOB_HC'));
 	assert.ok(tracks.traces.some((t) => t.name === 'VSH_DN (HC)'));
+
+	// 2b. Constant mode with showFluidProps=true renders constant ρ_hc / HI_hc / ρ_w lines
+	const constCurves = { ...curves, RHO_H: undefined, HI_H: undefined };
+	const constFluidPlot = buildHcCorrQcPlot({
+		curves: constCurves,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'm',
+		viewMode: 'crossover',
+		impactTrack: 'phit',
+		showFluidProps: true,
+		params: baseParams
+	});
+	assert.ok(constFluidPlot.traces.some((t) => String(t.name).startsWith('ρ_hc =')));
+	assert.ok(constFluidPlot.traces.some((t) => String(t.name).startsWith('HI_hc =')));
+	assert.ok(constFluidPlot.traces.some((t) => String(t.name).startsWith('ρ_w =')));
 
 	// 3. Delta Shift mode
 	const delta = buildHcCorrQcPlot({
@@ -231,4 +249,59 @@ test('buildHcCorrQcPlot renders all four views (crossover, tracks, delta, vector
 	assert.ok(vec.traces.some((t) => t.name === 'HC-Corrected'));
 	assert.ok(vec.traces.some((t) => t.name === 'SSC Triangle'));
 	assert.ok(vec.traces.some((t) => String(t.name).startsWith('Fluid Angle')));
+});
+
+test('dynamic fluid angle guide and confidence-weighted water-zone null check stay synced with backend', () => {
+	const depths = [2000, 2000.5, 2001, 2001.5, 2002];
+	const indices = [0, 1, 2, 3, 4];
+	// Sample 2 has low NPHI_QC_CONF (0.1 -> takes median trend 0.24 instead of raw 0.29)
+	const curves = {
+		DEPT: depths,
+		VSH_GR: [0.05, 0.05, 0.05, 0.05, 0.05],
+		NPHI: [0.24, 0.24, 0.29, 0.24, 0.24],
+		NPHI_ENV_CORR: [0.24, 0.24, 0.29, 0.24, 0.24],
+		NPHI_QC_CONF: [0.95, 0.95, 0.1, 0.95, 0.95],
+		RHOB: [2.25, 2.25, 2.25, 2.25, 2.25],
+		RHOB_ENV_CORR: [2.25, 2.25, 2.25, 2.25, 2.25],
+		RHOB_QC_CONF: [0.95, 0.95, 0.95, 0.95, 0.95],
+		// Backend confidence-weighted baseline turns sample 2 into 0.24 -> unflagged NPHI_HC == 0.24
+		NPHI_HC: [0.24, 0.24, 0.24, 0.24, 0.24],
+		RHOB_HC: [2.25, 2.25, 2.25, 2.25, 2.25],
+		HC_FLAG: [0, 0, 0, 0, 0],
+		RHO_W: [1.08, 1.08, 1.08, 1.08, 1.08],
+		HI_W: [0.92, 0.92, 0.92, 0.92, 0.92],
+		RHO_H: [0.67, 0.67, 0.67, 0.67, 0.67],
+		HI_H: [0.97, 0.97, 0.97, 0.97, 0.97]
+	};
+	const dynParams = {
+		...baseParams,
+		hcCorrectionMethod: 'sxo_flushed_zone',
+		hcFluidMode: 'dynamic',
+		useEnvCorrected: true,
+		confidenceWeighting: true,
+		mudType: 'WBM',
+		mudFiltrateDensity: 1.08,
+		mudFiltrateSalinity: 150000
+	};
+
+	const summary = computeHcCorrQcSummary(curves, depths, indices, dynParams);
+	assert.equal(summary.assertions.find((a) => a.id === 'water_zone_null')?.status, 'pass');
+	assert.ok(summary.effHiMf !== null && summary.effHiHc !== null && summary.effHiHc > summary.effHiMf);
+	// Dynamic oil (HI=0.97) in 150k ppm brine (HI=0.92) -> theoretical angle > 90 deg (~96 deg)
+	assert.ok(summary.theoreticalAngleDeg !== null && summary.theoreticalAngleDeg > 90);
+
+	const vec = buildHcCorrQcPlot({
+		curves,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'm',
+		viewMode: 'vectors',
+		impactTrack: 'phit',
+		showFluidProps: false,
+		params: dynParams
+	});
+	const angleTrace = vec.traces.find((t) => String(t.name).startsWith('Fluid Angle'));
+	assert.ok(angleTrace, 'Fluid Angle guide trace should exist');
+	const match = String(angleTrace.name).match(/([\d.]+)°/);
+	assert.ok(match && Number(match[1]) > 90, `Expected dynamic angle > 90°, got ${angleTrace.name}`);
 });

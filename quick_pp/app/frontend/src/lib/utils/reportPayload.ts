@@ -46,11 +46,11 @@ export function buildReportModelParams(): Record<string, unknown> {
 		nphi_clay: lp.dryClayNphi,
 		rho_clay: lp.dryClayRhob,
 		rho_fl: lp.fluidRhob,
-		dry_sand_point: [-0.02, lp.drySandRhob ?? 2.65],
+		dry_sand_point: [lp.drySandNphi ?? -0.02, lp.drySandRhob ?? 2.65],
 		dry_clay_point: [lp.dryClayNphi ?? 0.33, lp.dryClayRhob ?? 2.7],
 		dry_silt_point: (lp as any).drySiltPoint ?? undefined,
 		silt_line_angle: (lp as any).siltLineAngle ?? 119.0,
-		fluid_point: [1.0, lp.fluidRhob ?? 1.0],
+		fluid_point: [lp.fluidNphi ?? 1.0, lp.fluidRhob ?? 1.0],
 		// Rock typing method & method-matched cutoffs (avoid clobbering saved non-FZI cutoffs)
 		drt_method: drtMethod,
 		drt_log_poro_curve: projectData.drtLogPoroCurve,

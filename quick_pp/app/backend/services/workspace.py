@@ -1798,6 +1798,13 @@ class WorkspaceHCCorrectionRequest(
         False,
         description="Use apparent electron density when deriving correction angles",
     )
+    allow_md_as_tvd: bool = Field(
+        False,
+        description=(
+            "When true, allows falling back to measured depth (DEPTH) as TVD for "
+            "vertical wells that have neither a TVD/TVDSS curve nor a directional survey."
+        ),
+    )
     temp_grad: float = Field(
         30.0, ge=5.0, le=100.0, description="Temperature gradient (°C/km)"
     )
@@ -3808,6 +3815,7 @@ def workspace_hc_correction(
 
         fluid_curves: Dict[str, np.ndarray] = {}
         tvd: Optional[np.ndarray] = None
+        tvd_source: Optional[str] = None
         if req.mode == "dynamic":
             curve_lookup = {str(column).upper(): column for column in df.columns}
             for name in (
@@ -3827,12 +3835,54 @@ def workspace_hc_correction(
                 )
                 if np.isfinite(candidate_tvd).any():
                     tvd = candidate_tvd
+                    tvd_source = f"curve:{tvd_column}"
                     break
+            if tvd is None:
+                # Try resolving TVD from well directional survey table (same path as SHF/FPT)
+                try:
+                    surveys_df = None
+                    with get_db() as session:
+                        proj = db_objects.Project.load(session, project_id=project_id)
+                        anc = (
+                            proj.get_well_ancillary_data(
+                                resolve_db_well_name(project_id, well_name)
+                            )
+                            or {}
+                        )
+                    surveys_raw = (
+                        anc.get("well_surveys")
+                        if "well_surveys" in anc
+                        else anc.get("directional_surveys")
+                    )
+                    if isinstance(surveys_raw, pd.DataFrame) and not surveys_raw.empty:
+                        surveys_df = surveys_raw
+                    elif isinstance(surveys_raw, list) and len(surveys_raw) >= 2:
+                        surveys_df = pd.DataFrame(surveys_raw)
+                    if surveys_df is not None and not surveys_df.empty:
+                        md_vals = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(
+                            dtype=float
+                        )
+                        survey_tvd = _resolve_well_tvd_array(
+                            md_vals, df, surveys_df, df_elev=0.0
+                        )
+                        if np.isfinite(survey_tvd).any():
+                            tvd = survey_tvd
+                            tvd_source = "directional_survey"
+                except Exception:
+                    pass
+            if tvd is None and req.allow_md_as_tvd:
+                md_fallback = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                if np.isfinite(md_fallback).any():
+                    tvd = md_fallback
+                    tvd_source = "md_vertical_fallback"
             if tvd is None:
                 raise ValueError(
                     "Dynamic fluid modeling requires at least one finite sample in a "
-                    "TVD or TVDSS curve. Measured depth (DEPT/DEPTH) cannot be used "
-                    "as a substitute."
+                    "TVD or TVDSS curve (or directional survey). Measured depth "
+                    "(DEPT/DEPTH) cannot be used as a substitute unless vertical-well "
+                    "fallback is explicitly enabled."
                 )
             temp_candidates = (
                 ("TEMP", "TEMPERATURE", "ENV_TEMP_C")
@@ -4173,19 +4223,54 @@ def workspace_hc_correction(
                     "Corrections or Continuous Fluid Density first."
                 )
             eff_mud_type = req.mud_type or "WBM"
+            eff_mf_density_raw = req.mud_filtrate_density
+            eff_mf_salinity = req.mud_filtrate_salinity
+            if (
+                eff_mf_density_raw is None
+                or eff_mf_salinity is None
+                or req.mud_type is None
+            ):
+                hs_sxo = _load_well_hole_sections(project_id, well_name)
+                if hs_sxo:
+                    deepest_hs = sorted(
+                        hs_sxo,
+                        key=lambda s: float(s.get("bottom") or 0.0),
+                        reverse=True,
+                    )[0]
+                    if req.mud_type is None and deepest_hs.get("mud_type"):
+                        eff_mud_type = str(deepest_hs["mud_type"]).strip().upper()
+                    if (
+                        eff_mf_density_raw is None
+                        and deepest_hs.get("filtrate_density") is not None
+                    ):
+                        eff_mf_density_raw = float(deepest_hs["filtrate_density"])
+                    if (
+                        eff_mf_salinity is None
+                        and deepest_hs.get("mud_salinity") is not None
+                    ):
+                        eff_mf_salinity = float(deepest_hs["mud_salinity"])
+            sal_frac = (
+                0.0
+                if eff_mud_type in ("OBM", "SBM")
+                else max(0.0, min(0.35, float(eff_mf_salinity or 0.0) / 1_000_000.0))
+            )
             eff_rho_mf = (
-                float(req.mud_filtrate_density)
-                if req.mud_filtrate_density is not None
+                float(eff_mf_density_raw)
+                if eff_mf_density_raw is not None
                 else (0.82 if eff_mud_type in ("OBM", "SBM") else float(req.rho_water))
             )
+            # Keep WBM brine density physically consistent with salinity when filtrate
+            # density was defaulted to freshwater (~1.00 g/cc) so HI_mf = rho_mf*(1-S)
+            # is not artificially depressed below oil HI (which would invert ΔNPHI).
+            if eff_mud_type == "WBM" and sal_frac > 0.01 and eff_rho_mf <= 1.005:
+                eff_rho_mf = max(eff_rho_mf, 1.0 + 0.73 * sal_frac)
             eff_hi_mf = (
                 float(req.hi_mf)
                 if req.hi_mf is not None
                 else (
                     1.0
                     if eff_mud_type in ("OBM", "SBM")
-                    else eff_rho_mf
-                    * (1.0 - float(req.mud_filtrate_salinity or 0.0) / 1_000_000.0)
+                    else eff_rho_mf * (1.0 - sal_frac)
                 )
             )
             rho_hc_v = (
@@ -4421,6 +4506,7 @@ def workspace_hc_correction(
         )
         hc_summary = {
             "correction_method": req.correction_method,
+            "tvd_source": tvd_source,
             "corr_angle": round(mean_corr_angle, 2),
             "hc_flagged_count": n_hc,
             "valid_count": n_valid,
@@ -15934,11 +16020,11 @@ def _evaluate_hc_qc_assertions(
     if nhc > 0:
         mean_dr = float((rh[hc_mask] - rr[hc_mask]).mean())
         mean_dn = float((nh[hc_mask] - nr[hc_mask]).mean())
-        status = "pass" if mean_dr >= -0.001 else "warn"
+        status = "pass" if (mean_dr >= -0.001 and mean_dn >= -0.001) else "warn"
         assertions.append(
             {
                 "id": "hc_shift_direction",
-                "label": "HC-zone shift direction (density restoration)",
+                "label": "HC-zone shift direction (NPHI & RHOB restoration)",
                 "status": status,
                 "detail": f"Mean ΔRHOB = {mean_dr:+.4f} g/cc, ΔNPHI = {mean_dn:+.4f} v/v over {nhc} flagged samples.",
             }

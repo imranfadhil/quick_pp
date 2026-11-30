@@ -53,7 +53,7 @@
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { isCrossplotAvailable } from '$lib/utils/crossplots';
 	import { computeEnvCorrQcSummary } from '$lib/utils/envCorrQc';
-	import { computeHcCorrQcSummary } from '$lib/utils/hcCorrQc';
+	import { computeHcCorrQcSummary, resolveHcQcFiltrate } from '$lib/utils/hcCorrQc';
 	import { computeDepthAlignmentQcSummary } from '$lib/utils/depthAlignmentQc';
 	import { gammaLabel } from '$lib/utils/lithology';
 	import { buildTempPressurePlot } from '$lib/utils/tempPressureProfile';
@@ -1119,6 +1119,12 @@
 
 			if (workbench.effectiveCrossplot === 'hc-corr-qc') {
 				const lp = workbench.lithoParams;
+				const filt = resolveHcQcFiltrate(
+					wellData.holeSections,
+					wellData.header,
+					workbench.envCorrParams,
+					lp.rhoWater
+				);
 				const hq = computeHcCorrQcSummary(
 					wellData.curves,
 					wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
@@ -1144,8 +1150,13 @@
 						coalRhobMax: lp.coalRhobMax,
 						coalNphiMin: lp.coalNphiMin,
 						useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
+						confidenceWeighting: workbench.envCorrParams.confidenceWeighting,
 						useNormalizedLogs: lp.useNormalizedLogs,
-						useRawOriLogs: !lp.useEditedLogs
+						useRawOriLogs: !lp.useEditedLogs,
+						useApparentElecDensity: lp.hcUseApparentDensity,
+						mudType: filt.mudType,
+						mudFiltrateDensity: filt.mudFiltrateDensity,
+						mudFiltrateSalinity: filt.mudFiltrateSalinity
 					},
 					wellData.coreSamples
 				);

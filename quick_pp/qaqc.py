@@ -853,8 +853,16 @@ def sxo_hc_correction(
         hi_hc_arr = np.broadcast_to(np.asarray(hi_hc, dtype=float), shape)
 
     if use_apparent_hc_density:
-        rho_hc_eff = np.where(
-            rho_hc_arr <= 0.25, 1.33 * rho_hc_arr, 1.19 * rho_hc_arr + 0.032
+        # Schlumberger density-tool apparent electron density (matches fluid_type.py):
+        # rho_b,app = 1.0704 * rho_e - 0.1883  (~1.335*rho_g - 0.188 for gas,
+        # ~1.190*rho_o - 0.188 for oil), floored at 0.0 for ultra-light gas.
+        rho_hc_eff = np.maximum(
+            np.where(
+                rho_hc_arr <= 0.25,
+                1.335 * rho_hc_arr - 0.188,
+                1.190 * rho_hc_arr - 0.188,
+            ),
+            0.0,
         )
     else:
         rho_hc_eff = rho_hc_arr

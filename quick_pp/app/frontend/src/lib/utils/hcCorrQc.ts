@@ -37,8 +37,13 @@ export interface HcQcParamsInput {
 	coalRhobMax: number;
 	coalNphiMin: number;
 	useEnvCorrected?: boolean;
+	confidenceWeighting?: boolean;
 	useNormalizedLogs?: boolean;
 	useRawOriLogs?: boolean;
+	useApparentElecDensity?: boolean;
+	mudType?: 'WBM' | 'OBM' | 'SBM';
+	mudFiltrateDensity?: number | null;
+	mudFiltrateSalinity?: number | null;
 }
 
 export interface HcQcCoreSampleInput {
@@ -94,6 +99,10 @@ export interface HcQcSummary {
 	badholeSkippedCount: number;
 	meanEffAngleDeg: number | null;
 	theoreticalAngleDeg: number | null;
+	effRhoMf: number | null;
+	effHiMf: number | null;
+	effRhoHc: number | null;
+	effHiHc: number | null;
 	meanDnphiHc: number | null;
 	meanDrhobHc: number | null;
 	meanDphitHc: number | null;
@@ -155,6 +164,23 @@ function firstCurve(
 	return null;
 }
 
+function firstCurveInIndices(
+	curves: Record<string, Array<number | null> | undefined>,
+	names: readonly string[],
+	indices: number[]
+): { name: string; values: Array<number | null> } | null {
+	for (const name of names) {
+		const arr = curves[name];
+		if (!arr) continue;
+		for (const idx of indices) {
+			if (isFiniteNum(arr[idx])) {
+				return { name, values: arr };
+			}
+		}
+	}
+	return null;
+}
+
 /** Map RHOB (g/cc) onto the compatible NPHI display axis [0.45 -> -0.15]. */
 export function rhobToXoverNphi(rhob: number): number {
 	return XOVER_NPHI_LEFT - (rhob - XOVER_RHOB_LEFT) * XOVER_RHOB_TO_NPHI_SCALE;
@@ -192,29 +218,247 @@ export function ndTriangleCoords(
 export function computeTheoreticalHcAngleDeg(
 	rhoWater: number,
 	rhoHc: number,
-	hiHc: number
+	hiHc: number,
+	hiWater: number = 1.0
 ): number | null {
-	if (!isFiniteNum(rhoWater) || !isFiniteNum(rhoHc) || !isFiniteNum(hiHc)) return null;
+	if (!isFiniteNum(rhoWater) || !isFiniteNum(rhoHc) || !isFiniteNum(hiHc) || !isFiniteNum(hiWater))
+		return null;
 	const dRho = rhoWater - rhoHc;
-	const dHi = 1.0 - hiHc;
+	const dHi = hiWater - hiHc;
 	if (Math.abs(dRho) < 1e-9 && Math.abs(dHi) < 1e-9) return null;
 	return (Math.atan2(dRho, dHi) * 180) / Math.PI;
+}
+
+/**
+ * Mirror `quick_pp.borehole_corrections.confidence_weighted_curve` over the visible indices
+ * so client-side deltas and water-zone null checks match `_apply_qc_weighted_inputs`.
+ */
+function confidenceWeightedOverIndices(
+	baseValues: Array<number | null>,
+	confCurve: Array<number | null>,
+	indices: number[],
+	goodConf: number = 0.8,
+	minConf: number = 0.2,
+	window: number = 41
+): Array<number | null> {
+	const out = [...baseValues];
+	const m = indices.length;
+	if (m === 0) return out;
+
+	const vals: Array<number | null> = new Array(m);
+	const confs: number[] = new Array(m);
+	const goodVals: Array<number | null> = new Array(m);
+
+	for (let k = 0; k < m; k++) {
+		const idx = indices[k];
+		const v = baseValues[idx];
+		const cRaw = confCurve[idx];
+		const c = isFiniteNum(cRaw) ? Math.max(0, Math.min(1, cRaw)) : 1.0;
+		vals[k] = isFiniteNum(v) ? v : null;
+		confs[k] = c;
+		goodVals[k] = vals[k] !== null && c >= goodConf ? vals[k] : null;
+	}
+
+	// Centered rolling median over good-confidence samples (window=41, min_periods=3)
+	const half = Math.floor(window / 2);
+	const trend: Array<number | null> = new Array(m).fill(null);
+	for (let k = 0; k < m; k++) {
+		const lo = Math.max(0, k - half);
+		const hi = Math.min(m - 1, k + half);
+		const buf: number[] = [];
+		for (let j = lo; j <= hi; j++) {
+			const gv = goodVals[j];
+			if (gv !== null) buf.push(gv);
+		}
+		if (buf.length >= 3) {
+			buf.sort((a, b) => a - b);
+			const mid = Math.floor(buf.length / 2);
+			trend[k] = buf.length % 2 === 1 ? buf[mid] : 0.5 * (buf[mid - 1] + buf[mid]);
+		}
+	}
+
+	// Linearly interpolate & edge-fill trend (`limit_direction="both"`)
+	const finitePos: number[] = [];
+	for (let k = 0; k < m; k++) {
+		if (trend[k] !== null) finitePos.push(k);
+	}
+	if (finitePos.length > 0) {
+		const first = finitePos[0];
+		for (let k = 0; k < first; k++) trend[k] = trend[first];
+		const last = finitePos[finitePos.length - 1];
+		for (let k = last + 1; k < m; k++) trend[k] = trend[last];
+		for (let p = 0; p < finitePos.length - 1; p++) {
+			const a = finitePos[p];
+			const b = finitePos[p + 1];
+			if (b - a <= 1) continue;
+			const va = trend[a]!;
+			const vb = trend[b]!;
+			for (let k = a + 1; k < b; k++) {
+				const frac = (k - a) / (b - a);
+				trend[k] = va + frac * (vb - va);
+			}
+		}
+	}
+
+	const span = Math.max(goodConf - minConf, 1e-6);
+	for (let k = 0; k < m; k++) {
+		const idx = indices[k];
+		const v = vals[k];
+		const tr = trend[k];
+		if (v === null) {
+			out[idx] = null;
+			continue;
+		}
+		if (tr === null) {
+			out[idx] = v;
+			continue;
+		}
+		const w = Math.max(0, Math.min(1, (confs[k] - minConf) / span));
+		out[idx] = w * v + (1 - w) * tr;
+	}
+	return out;
 }
 
 function resolveBaselineCurve(
 	curves: Record<string, Array<number | null> | undefined>,
 	base: 'NPHI' | 'RHOB',
+	indices: number[],
 	params: HcQcParamsInput
 ): { name: string; values: Array<number | null> } | null {
-	const candidates: string[] = [];
-	if (params.useRawOriLogs) {
-		candidates.push(`${base}_ORI`, base);
-	} else {
-		if (params.useEnvCorrected) candidates.push(`${base}_ENV_CORR`);
-		if (params.useNormalizedLogs) candidates.push(`${base}_NORM`);
-		candidates.push(base);
+	const rawArr = curves[base];
+	const oriArr = curves[`${base}_ORI`];
+	const normArr = curves[`${base}_NORM`];
+	const envArr = curves[`${base}_ENV_CORR`];
+	const confArr = curves[`${base}_QC_CONF`];
+
+	if (params.useRawOriLogs && oriArr && oriArr.some(isFiniteNum)) {
+		return { name: `${base}_ORI`, values: oriArr };
 	}
-	return firstCurve(curves, candidates);
+
+	const baseArr = rawArr && rawArr.some(isFiniteNum) ? rawArr : null;
+	if (!baseArr && !(envArr && envArr.some(isFiniteNum))) return null;
+
+	const len = Math.max(
+		baseArr?.length ?? 0,
+		normArr?.length ?? 0,
+		envArr?.length ?? 0,
+		confArr?.length ?? 0
+	);
+	const merged: Array<number | null> = new Array(len).fill(null);
+	let sourceName: string = base;
+
+	const useNorm = Boolean(params.useNormalizedLogs && normArr && normArr.some(isFiniteNum));
+	const useEnv = Boolean(params.useEnvCorrected && envArr && envArr.some(isFiniteNum));
+	const useConf = Boolean(params.confidenceWeighting && confArr && confArr.some(isFiniteNum));
+
+	if (useNorm) sourceName = `${base}_NORM`;
+	if (useEnv) sourceName = `${base}_ENV_CORR`;
+
+	for (let i = 0; i < len; i++) {
+		let v: number | null = baseArr && isFiniteNum(baseArr[i]) ? baseArr[i]! : null;
+		if (useNorm && normArr && isFiniteNum(normArr[i])) v = normArr[i]!;
+		if (useEnv && envArr && isFiniteNum(envArr[i])) v = envArr[i]!;
+		merged[i] = v;
+	}
+
+	if (useConf && confArr) {
+		return {
+			name: `${sourceName} (conf-wt)`,
+			values: confidenceWeightedOverIndices(merged, confArr, indices)
+		};
+	}
+
+	return { name: sourceName, values: merged };
+}
+
+function medianInIndices(
+	arr: Array<number | null> | undefined,
+	indices: number[]
+): number | null {
+	if (!arr) return null;
+	const vals: number[] = [];
+	for (const idx of indices) {
+		const v = arr[idx];
+		if (isFiniteNum(v)) vals.push(v);
+	}
+	return percentile(vals, 0.5);
+}
+
+/**
+ * Resolve active effective fluid endpoints `(rhoMf, hiMf, rhoHcEff, hiHc)` and theoretical
+ * correction angle matching the backend HC correction method and Constant vs. Dynamic (P-T) mode.
+ */
+function resolveEffectiveFluidEndpoints(
+	curves: Record<string, Array<number | null> | undefined>,
+	indices: number[],
+	params: HcQcParamsInput
+): {
+	rhoMf: number | null;
+	hiMf: number | null;
+	rhoHcEff: number | null;
+	hiHc: number | null;
+	angleDeg: number | null;
+} {
+	const isDynamic = params.hcFluidMode === 'dynamic';
+	const isInvadedOrSxo =
+		params.hcCorrectionMethod === 'sxo_flushed_zone' ||
+		params.hcCorrectionMethod === 'invaded_zone_standard';
+
+	// 1. Water / mud filtrate density & HI
+	let rhoMf = params.rhoWater;
+	let hiMf = 1.0;
+
+	if (isInvadedOrSxo) {
+		const mudType = (params.mudType ?? 'WBM').toUpperCase();
+		if (mudType === 'OBM' || mudType === 'SBM') {
+			rhoMf = isFiniteNum(params.mudFiltrateDensity) ? params.mudFiltrateDensity : 0.82;
+			hiMf = 1.0;
+		} else {
+			const salFrac = Math.max(
+				0,
+				Math.min(0.35, (isFiniteNum(params.mudFiltrateSalinity) ? params.mudFiltrateSalinity : 0) / 1_000_000)
+			);
+			const rawRhoMf = isFiniteNum(params.mudFiltrateDensity)
+				? params.mudFiltrateDensity
+				: params.rhoWater;
+			rhoMf =
+				salFrac > 0.01 && rawRhoMf <= 1.005
+					? Math.max(rawRhoMf, 1.0 + 0.73 * salFrac)
+					: rawRhoMf;
+			hiMf = rhoMf * (1.0 - salFrac);
+		}
+	} else if (isDynamic) {
+		const dynRhoW = medianInIndices(curves['RHO_W'], indices);
+		const dynHiW = medianInIndices(curves['HI_W'], indices);
+		if (dynRhoW !== null) rhoMf = dynRhoW;
+		if (dynHiW !== null) hiMf = dynHiW;
+	}
+
+	// 2. Hydrocarbon density (apparent if applicable) & HI
+	let rhoHc = params.rhoHc;
+	let hiHc = params.hiHc;
+	let alreadyApparent = false;
+
+	if (isDynamic) {
+		const dynRhoApp = medianInIndices(curves['RHO_H_APP'], indices);
+		const dynRho = medianInIndices(curves['RHO_H'], indices);
+		const dynHi = medianInIndices(curves['HI_H'], indices);
+		if (params.useApparentElecDensity && dynRhoApp !== null) {
+			rhoHc = dynRhoApp;
+			alreadyApparent = true;
+		} else if (dynRho !== null) {
+			rhoHc = dynRho;
+		}
+		if (dynHi !== null) hiHc = dynHi;
+	}
+
+	const rhoHcEff =
+		isInvadedOrSxo && !alreadyApparent
+			? Math.max(0, rhoHc <= 0.25 ? 1.335 * rhoHc - 0.188 : 1.19 * rhoHc - 0.188)
+			: rhoHc;
+
+	const angleDeg = computeTheoreticalHcAngleDeg(rhoMf, rhoHcEff, hiHc, hiMf);
+	return { rhoMf, hiMf, rhoHcEff, hiHc, angleDeg };
 }
 
 function resolveVshGrCurve(
@@ -341,6 +585,56 @@ function resolveDiscreteCorePorosity(
 	return results;
 }
 
+export interface HcQcHoleSectionLike {
+	bottom?: number | null;
+	mud_type?: string | null;
+	filtrate_density?: number | null;
+	mud_salinity?: number | null;
+}
+
+/**
+ * Resolve mud type, filtrate density, and filtrate salinity using the same precedence as
+ * `InspectorLithoPoro.svelte` (`holeSections -> well header -> envCorrParams`).
+ */
+export function resolveHcQcFiltrate(
+	holeSections: readonly HcQcHoleSectionLike[] | null | undefined,
+	header: Record<string, any> | null | undefined,
+	envParams: { mudType?: string; salinityPpm?: number } | null | undefined,
+	rhoWater: number
+): {
+	mudType: 'WBM' | 'OBM' | 'SBM';
+	mudFiltrateDensity: number | null;
+	mudFiltrateSalinity: number | null;
+} {
+	const deepestHs =
+		holeSections && holeSections.length > 0
+			? [...holeSections].sort((a, b) => Number(b.bottom ?? 0) - Number(a.bottom ?? 0))[0]
+			: null;
+	const rawMud = String(
+		deepestHs?.mud_type ?? header?.mud_type ?? envParams?.mudType ?? 'WBM'
+	).toUpperCase();
+	const mudType: 'WBM' | 'OBM' | 'SBM' =
+		rawMud === 'OBM' || rawMud === 'SBM' ? rawMud : 'WBM';
+	const rawSal =
+		deepestHs?.mud_salinity ??
+		header?.mud_filtrate_salinity ??
+		(mudType === 'WBM' ? envParams?.salinityPpm : 0);
+	const salNum =
+		rawSal != null && Number.isFinite(Number(rawSal)) ? Math.max(0, Number(rawSal)) : 0;
+	const explicitDen = deepestHs?.filtrate_density ?? header?.mud_filtrate_density;
+	const den =
+		explicitDen != null && Number.isFinite(Number(explicitDen))
+			? Number(explicitDen)
+			: mudType !== 'WBM'
+				? 0.82
+				: Math.max(rhoWater, 1.0 + 0.73 * (salNum / 1_000_000));
+	return {
+		mudType,
+		mudFiltrateDensity: Number.isFinite(den) ? Number(den.toFixed(4)) : null,
+		mudFiltrateSalinity: rawSal != null && Number.isFinite(Number(rawSal)) ? Number(rawSal) : null
+	};
+}
+
 /**
  * Compute live HC / Log Correction QC metrics, physical assertions, curve summary rows,
  * and petrophysical regime summary rows over the visible depth/zone indices.
@@ -352,8 +646,8 @@ export function computeHcCorrQcSummary(
 	params: HcQcParamsInput,
 	coreSamples?: HcQcCoreSampleInput[]
 ): HcQcSummary {
-	const rawNphiHit = resolveBaselineCurve(curves, 'NPHI', params);
-	const rawRhobHit = resolveBaselineCurve(curves, 'RHOB', params);
+	const rawNphiHit = resolveBaselineCurve(curves, 'NPHI', indices, params);
+	const rawRhobHit = resolveBaselineCurve(curves, 'RHOB', indices, params);
 	const nphiHcArr = curves['NPHI_HC'];
 	const rhobHcArr = curves['RHOB_HC'];
 	const denFlagArr = curves['DEN_CORR_FLAG'];
@@ -378,9 +672,10 @@ export function computeHcCorrQcSummary(
 	const hasCorrected = Boolean(
 		(nphiHcArr && nphiHcArr.some(isFiniteNum)) || (rhobHcArr && rhobHcArr.some(isFiniteNum))
 	);
-	const hasShcInv = Boolean(shcInvArr && shcInvArr.some(isFiniteNum));
+	const hasShcInv = Boolean(firstCurveInIndices(curves, ['SHC_INV'], indices));
 	const hasDynamicFluid = Boolean(
-		curves['RHO_H']?.some(isFiniteNum) || curves['HI_H']?.some(isFiniteNum)
+		firstCurveInIndices(curves, ['RHO_H_APP', 'RHO_H', 'RHO_HC'], indices) ||
+			firstCurveInIndices(curves, ['HI_H', 'HI_HC'], indices)
 	);
 
 	const sand: [number, number] = [params.drySandNphi, params.drySandRhob];
@@ -596,13 +891,13 @@ export function computeHcCorrQcSummary(
 	const meanDnHc = meanOf(hcDnphi);
 	if (flaggedCount > 0 && meanDrHc !== null && meanDnHc !== null) {
 		const status: 'pass' | 'warn' =
-			activeMode === 'den' || meanDrHc >= -0.001 ? 'pass' : 'warn';
+			activeMode === 'den' || (meanDrHc >= -0.001 && meanDnHc >= -0.001) ? 'pass' : 'warn';
 		assertions.push({
 			id: 'hc_shift_direction',
 			label:
 				activeMode === 'den'
 					? 'Density reconstruction shift summary'
-					: 'HC-zone shift direction (density restoration)',
+					: 'HC-zone shift direction (NPHI & RHOB restoration)',
 			status,
 			detail: `Mean ΔRHOB=${meanDrHc >= 0 ? '+' : ''}${meanDrHc.toFixed(4)} g/cc, ΔNPHI=${meanDnHc >= 0 ? '+' : ''}${meanDnHc.toFixed(4)} v/v over ${flaggedCount} flagged samples.`
 		});
@@ -805,6 +1100,8 @@ export function computeHcCorrQcSummary(
 	const warnCount = assertions.filter((a) => a.status === 'warn').length;
 	const failCount = assertions.filter((a) => a.status === 'fail').length;
 
+	const effFluid = resolveEffectiveFluidEndpoints(curves, indices, params);
+
 	return {
 		hasCorrected,
 		activeMode,
@@ -817,10 +1114,11 @@ export function computeHcCorrQcSummary(
 		coalSkippedCount: coalCount,
 		badholeSkippedCount: badholeCount,
 		meanEffAngleDeg: roundTo(meanOf(hcAngles), 1),
-		theoreticalAngleDeg: roundTo(
-			computeTheoreticalHcAngleDeg(params.rhoWater, params.rhoHc, params.hiHc),
-			1
-		),
+		theoreticalAngleDeg: roundTo(effFluid.angleDeg, 1),
+		effRhoMf: roundTo(effFluid.rhoMf, 2),
+		effHiMf: roundTo(effFluid.hiMf, 2),
+		effRhoHc: roundTo(effFluid.rhoHcEff, 2),
+		effHiHc: roundTo(effFluid.hiHc, 2),
 		meanDnphiHc: roundTo(meanDnHc, 4),
 		meanDrhobHc: roundTo(meanDrHc, 4),
 		meanDphitHc: roundTo(meanOf(hcDphit), 4),
@@ -864,8 +1162,8 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 	} = opts;
 
 	const toDisplayDepth = (dM: number) => (depthUnit === 'ft' ? dM * M_TO_FT : dM);
-	const rawNphiHit = resolveBaselineCurve(curves, 'NPHI', params);
-	const rawRhobHit = resolveBaselineCurve(curves, 'RHOB', params);
+	const rawNphiHit = resolveBaselineCurve(curves, 'NPHI', indices, params);
+	const rawRhobHit = resolveBaselineCurve(curves, 'RHOB', indices, params);
 	const nphiHcArr = curves['NPHI_HC'];
 	const rhobHcArr = curves['RHOB_HC'];
 	const denFlagArr = curves['DEN_CORR_FLAG'];
@@ -903,8 +1201,9 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 	]);
 	const coalArr = firstCurve(curves, ['COAL_FLAG', 'VCOAL'])?.values ?? null;
 	const badholeArr = firstCurve(curves, ['BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG'])?.values ?? null;
-	const rhoHArr = curves['RHO_H_APP'] ?? curves['RHO_H'];
-	const hiHArr = curves['HI_H'];
+	const rhoHHit = firstCurveInIndices(curves, ['RHO_H_APP', 'RHO_H', 'RHO_HC'], indices);
+	const hiHHit = firstCurveInIndices(curves, ['HI_H', 'HI_HC'], indices);
+	const rhoWHit = firstCurveInIndices(curves, ['RHO_W'], indices);
 
 	const hasDenFlags = Boolean(denFlagArr && denFlagArr.some((v) => isFiniteNum(v) && v >= 0.5));
 	const hasHcFlags = Boolean(hcFlagArr && hcFlagArr.some((v) => isFiniteNum(v) && v >= 0.5));
@@ -920,8 +1219,8 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 	const hasCorrected = Boolean(
 		(nphiHcArr && nphiHcArr.some(isFiniteNum)) || (rhobHcArr && rhobHcArr.some(isFiniteNum))
 	);
-	const hasShcInv = Boolean(shcInvArr && shcInvArr.some(isFiniteNum));
-	const hasDynamicFluid = Boolean(rhoHArr?.some(isFiniteNum) || hiHArr?.some(isFiniteNum));
+	const hasShcInv = Boolean(firstCurveInIndices(curves, ['SHC_INV'], indices));
+	const hasDynamicFluid = Boolean(rhoHHit || hiHHit);
 
 	const sand: [number, number] = [params.drySandNphi, params.drySandRhob];
 	const clay: [number, number] = [params.dryClayNphi, params.dryClayRhob];
@@ -1000,11 +1299,11 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				coalX.push(nr);
 				coalY.push(rr);
 				coalIdx.push(idx);
-			} else if (isBadhole && !shifted) {
+			} else if (isBadhole && !isFlagged) {
 				bhX.push(nr);
 				bhY.push(rr);
 				bhIdx.push(idx);
-			} else if (hasCorrected && (isFlagged || shifted)) {
+			} else if (hasCorrected && isFlagged && shifted) {
 				const dn = nh - nr;
 				const dr = rh - rr;
 				const cRaw = ndTriangleCoords(nr, rr, sand, clay, fluid);
@@ -1109,11 +1408,9 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 			});
 		}
 
-		// Theoretical HC correction angle guide rays (when in HC mode)
-		const theoAng =
-			activeMode === 'hc'
-				? computeTheoreticalHcAngleDeg(params.rhoWater, params.rhoHc, params.hiHc)
-				: null;
+		// Theoretical HC correction angle guide rays (synced with active Constant/Dynamic P-T + filtrate)
+		const effFluidGuide = resolveEffectiveFluidEndpoints(curves, indices, params);
+		const theoAng = activeMode === 'hc' ? effFluidGuide.angleDeg : null;
 		if (theoAng !== null && Number.isFinite(theoAng)) {
 			const rad = (theoAng * Math.PI) / 180;
 			const ux = Math.cos(rad);
@@ -1469,8 +1766,7 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 	};
 
 	const hasBottomAxis =
-		viewMode === 'crossover' ||
-		(viewMode !== 'delta' && hasShcInv && !(showFluidProps && hasDynamicFluid));
+		viewMode === 'crossover' || (viewMode !== 'delta' && hasShcInv && !showFluidProps);
 
 	const layout: Record<string, any> = {
 		autosize: true,
@@ -1904,56 +2200,112 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				tickcolor: '#15803D'
 			};
 		} else if (track.key === 'driver') {
-			if (showFluidProps && hasDynamicFluid) {
-				const rhoSlot = mapSlots((idx) => {
-					const v = rhoHArr?.[idx];
-					return isFiniteNum(v) ? v : null;
-				});
-				const hiSlot = mapSlots((idx) => {
-					const v = hiHArr?.[idx];
-					return isFiniteNum(v) ? v : null;
-				});
-				if (rhoHArr?.some(isFiniteNum)) {
+			if (showFluidProps) {
+				if (hasDynamicFluid) {
+					if (rhoHHit) {
+						const rhoSlot = mapSlots((idx) => {
+							const v = rhoHHit.values[idx];
+							return isFiniteNum(v) ? v : null;
+						});
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: `${rhoHHit.name} (g/cc)`,
+							x: rhoSlot,
+							y: yDisplay,
+							customdata: customIdx,
+							xaxis: xref,
+							yaxis: 'y',
+							connectgaps: false,
+							line: { color: '#7C3AED', width: 1.7 },
+							hovertemplate: `${rhoHHit.name}: %{x:.3f} g/cc<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+						});
+					}
+					if (hiHHit) {
+						const hiSlot = mapSlots((idx) => {
+							const v = hiHHit.values[idx];
+							return isFiniteNum(v) ? v : null;
+						});
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: `${hiHHit.name} (v/v)`,
+							x: hiSlot,
+							y: yDisplay,
+							customdata: customIdx,
+							xaxis: xref,
+							yaxis: 'y',
+							connectgaps: false,
+							line: { color: '#0891B2', width: 1.55, dash: 'dash' },
+							hovertemplate: `${hiHHit.name}: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+						});
+					}
+					if (rhoWHit) {
+						const rwSlot = mapSlots((idx) => {
+							const v = rhoWHit.values[idx];
+							return isFiniteNum(v) ? v : null;
+						});
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: 'RHO_W (g/cc)',
+							x: rwSlot,
+							y: yDisplay,
+							customdata: customIdx,
+							xaxis: xref,
+							yaxis: 'y',
+							connectgaps: false,
+							line: { color: '#2563EB', width: 1.15, dash: 'dot' },
+							hovertemplate: `RHO_W: %{x:.3f} g/cc<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+						});
+					}
+				} else {
+					// Constant-mode fluid property profiles so toggling ρ_hc · HI_hc always renders active inputs
 					traces.push({
 						type: 'scatter',
 						mode: 'lines',
-						name: 'ρ_hc (g/cc)',
-						x: rhoSlot,
-						y: yDisplay,
-						customdata: customIdx,
+						name: `ρ_hc = ${params.rhoHc.toFixed(2)} g/cc`,
+						x: [params.rhoHc, params.rhoHc],
+						y: [minDepth, maxDepth],
 						xaxis: xref,
 						yaxis: 'y',
-						connectgaps: false,
-						line: { color: '#7C3AED', width: 1.6 },
-						hovertemplate: `ρ_hc: %{x:.3f} g/cc<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+						line: { color: '#7C3AED', width: 1.8 },
+						hovertemplate: `ρ_hc (const): %{x:.3f} g/cc<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
 					});
-				}
-				if (hiHArr?.some(isFiniteNum)) {
 					traces.push({
 						type: 'scatter',
 						mode: 'lines',
-						name: 'HI_hc (v/v)',
-						x: hiSlot,
-						y: yDisplay,
-						customdata: customIdx,
+						name: `HI_hc = ${params.hiHc.toFixed(2)} v/v`,
+						x: [params.hiHc, params.hiHc],
+						y: [minDepth, maxDepth],
 						xaxis: xref,
 						yaxis: 'y',
-						connectgaps: false,
-						line: { color: '#0891B2', width: 1.5, dash: 'dash' },
-						hovertemplate: `HI_hc: %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+						line: { color: '#0891B2', width: 1.6, dash: 'dash' },
+						hovertemplate: `HI_hc (const): %{x:.3f} v/v<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `ρ_w = ${params.rhoWater.toFixed(2)} g/cc`,
+						x: [params.rhoWater, params.rhoWater],
+						y: [minDepth, maxDepth],
+						xaxis: xref,
+						yaxis: 'y',
+						line: { color: '#2563EB', width: 1.15, dash: 'dot' },
+						hovertemplate: `ρ_w (const): %{x:.3f} g/cc<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
 					});
 				}
 				layout[xLayoutKey] = {
 					domain,
 					anchor: 'y',
 					side: 'top',
-					range: [0, 1.2],
+					range: [0, 1.25],
 					showgrid: true,
 					gridcolor: '#E2E8F0',
 					zeroline: false,
 					fixedrange: true,
 					title: {
-						text: 'ρ_hc · HI_hc',
+						text: hasDynamicFluid ? 'ρ_hc · HI_hc (P-T)' : 'ρ_hc · HI_hc (Const)',
 						font: { family: 'Inter', size: 10, color: '#7C3AED' }
 					},
 					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#7C3AED' },

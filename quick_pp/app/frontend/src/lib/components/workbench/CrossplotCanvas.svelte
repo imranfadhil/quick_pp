@@ -36,6 +36,7 @@
 	import {
 		buildHcCorrQcPlot,
 		computeHcCorrQcSummary,
+		resolveHcQcFiltrate,
 		type HcQcParamsInput
 	} from '$lib/utils/hcCorrQc';
 	import {
@@ -8644,7 +8645,13 @@
 			void workbench.lithoParams.enableCoalFlagging;
 			void workbench.lithoParams.coalRhobMax;
 			void workbench.lithoParams.coalNphiMin;
+			void workbench.lithoParams.hcUseApparentDensity;
 			void workbench.envCorrParams.useEnvCorrected;
+			void workbench.envCorrParams.confidenceWeighting;
+			void workbench.envCorrParams.mudType;
+			void workbench.envCorrParams.salinityPpm;
+			void wellData.holeSections;
+			void wellData.header;
 			void workbench.lithoParams.useNormalizedLogs;
 			void workbench.lithoParams.useEditedLogs;
 			void workbench.projectId;
@@ -9160,6 +9167,12 @@
 
 	function buildHcQcParams(): HcQcParamsInput {
 		const lp = workbench.lithoParams;
+		const filt = resolveHcQcFiltrate(
+			wellData.holeSections,
+			wellData.header,
+			workbench.envCorrParams,
+			lp.rhoWater
+		);
 		return {
 			logCorrectionMode: lp.logCorrectionMode,
 			hcCorrectionMethod: lp.hcCorrectionMethod,
@@ -9181,8 +9194,13 @@
 			coalRhobMax: lp.coalRhobMax,
 			coalNphiMin: lp.coalNphiMin,
 			useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
+			confidenceWeighting: workbench.envCorrParams.confidenceWeighting,
 			useNormalizedLogs: lp.useNormalizedLogs,
-			useRawOriLogs: !lp.useEditedLogs
+			useRawOriLogs: !lp.useEditedLogs,
+			useApparentElecDensity: lp.hcUseApparentDensity,
+			mudType: filt.mudType,
+			mudFiltrateDensity: filt.mudFiltrateDensity,
+			mudFiltrateSalinity: filt.mudFiltrateSalinity
 		};
 	}
 
@@ -9195,6 +9213,8 @@
 				)
 			: null
 	);
+
+	let showHcQcChecks = $state(false);
 
 	let hcQcSummary = $derived.by(() =>
 		effectiveMode === 'hc-corr-qc'
@@ -9541,10 +9561,12 @@
 						{/each}
 					</div>
 				{/if}
-				{#if (workbench.hcQcViewMode === 'crossover' || workbench.hcQcViewMode === 'tracks') && hcQcSummary?.hasDynamicFluid}
+				{#if workbench.hcQcViewMode === 'crossover' || workbench.hcQcViewMode === 'tracks'}
 					<button
 						type="button"
-						title="Swap Track 2 between RT / S_hi and dynamic P-T hydrocarbon properties (ρ_hc & HI_hc)"
+						title={hcQcSummary?.hasDynamicFluid
+							? 'Swap Track 2 between RT / S_hi and dynamic P-T hydrocarbon properties (ρ_hc & HI_hc)'
+							: 'Swap Track 2 between RT / S_hi and active constant hydrocarbon fluid parameters (ρ_hc, HI_hc, ρ_w)'}
 						onclick={() => (workbench.hcQcShowFluidProps = !workbench.hcQcShowFluidProps)}
 						class="h-5 rounded-xs border px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors {workbench.hcQcShowFluidProps
 							? 'border-violet-600 bg-violet-50 font-semibold text-violet-800'
@@ -9554,16 +9576,28 @@
 					</button>
 				{/if}
 				<div
-					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
-					title="Switch bottom QC summary table between Curve Impacts and Petrophysical Regimes"
+					class="inline-flex items-center rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					title="Switch & show bottom QC summary table between Curve Impacts and Petrophysical Regimes"
 				>
+					<span class="border-r border-[var(--border-hairline)] bg-slate-50 px-1.5 text-[9.5px] font-medium text-[var(--text-muted)]">
+						Table
+					</span>
 					{#each [
 						['curves', 'Curves'],
 						['regimes', 'Regimes']
 					] as [tKey, tLbl]}
 						<button
 							type="button"
-							onclick={() => (workbench.hcQcSummaryTab = tKey as 'curves' | 'regimes')}
+							onclick={() => {
+								workbench.hcQcSummaryTab = tKey as 'curves' | 'regimes';
+								workbench.rightGridSubTab = 'data';
+								if (
+									workbench.rightPaneTab === 'crossplot' ||
+									workbench.rightPaneTab === 'missing'
+								) {
+									workbench.rightPaneTab = 'split';
+								}
+							}}
 							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.hcQcSummaryTab ===
 							tKey
 								? 'bg-slate-700 font-semibold text-white'
@@ -10214,6 +10248,18 @@
 							θ: <strong>{hcQcSummary.meanEffAngleDeg.toFixed(1)}°</strong>
 						</span>
 					{/if}
+					{#if hcQcSummary.activeMode === 'hc' && hcQcSummary.effHiMf !== null && hcQcSummary.effHiHc !== null}
+						<span
+							title={hcQcSummary.effHiHc > hcQcSummary.effHiMf
+								? `HI_hc (${hcQcSummary.effHiHc.toFixed(2)}) > HI_mf (${hcQcSummary.effHiMf.toFixed(2)}): replacing HC with saline filtrate lowers NPHI (θ > 90°, SW)`
+								: `HI_mf (${hcQcSummary.effHiMf.toFixed(2)}) ≥ HI_hc (${hcQcSummary.effHiHc.toFixed(2)}): restoring filtrate raises NPHI (θ ≤ 90°, SE)`}
+							class={hcQcSummary.effHiHc > hcQcSummary.effHiMf
+								? 'text-amber-800'
+								: 'text-slate-600'}
+						>
+							HI<sub>mf</sub>/HI<sub>hc</sub>: <strong>{hcQcSummary.effHiMf.toFixed(2)}/{hcQcSummary.effHiHc.toFixed(2)}</strong>
+						</span>
+					{/if}
 					{#if hcQcSummary.meanShcInv !== null}
 						<span class="text-emerald-800">
 							S<sub>hi</sub>: <strong>{hcQcSummary.meanShcInv.toFixed(2)}</strong>
@@ -10249,19 +10295,43 @@
 							</strong>
 						</span>
 					{/if}
-					<span
-						title={hcQcSummary.assertions.map((a) => `[${a.status.toUpperCase()}] ${a.label}: ${a.detail}`).join('\n')}
-						class="rounded-xs border px-1.5 py-0 font-sans font-semibold {hcQcSummary.failCount > 0
-							? 'border-red-200 bg-red-50 text-red-800'
+					<button
+						type="button"
+						onclick={() => (showHcQcChecks = !showHcQcChecks)}
+						title="Click to expand/collapse the individual physical QC checks"
+						class="cursor-pointer rounded-xs border px-1.5 py-0 font-sans font-semibold transition-colors {hcQcSummary.failCount > 0
+							? 'border-red-200 bg-red-50 text-red-800 hover:bg-red-100'
 							: hcQcSummary.warnCount > 0
-								? 'border-amber-200 bg-amber-50 text-amber-900'
-								: 'border-emerald-200 bg-emerald-50 text-emerald-800'}"
+								? 'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100'
+								: 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'}"
 					>
-						QC: {hcQcSummary.passCount}/{hcQcSummary.assertions.length} Pass{#if hcQcSummary.warnCount > 0} · {hcQcSummary.warnCount} Warn{/if}{#if hcQcSummary.failCount > 0} · {hcQcSummary.failCount} Fail{/if}
-					</span>
+						QC: {hcQcSummary.passCount}/{hcQcSummary.assertions.length} Pass{#if hcQcSummary.warnCount > 0} · {hcQcSummary.warnCount} Warn{/if}{#if hcQcSummary.failCount > 0} · {hcQcSummary.failCount} Fail{/if} {showHcQcChecks ? '▴' : '▾'}
+					</button>
 				</div>
 			{/if}
 		</div>
+		{#if showHcQcChecks && hcQcSummary.hasCorrected && hcQcSummary.assertions.length > 0}
+			<div
+				class="flex shrink-0 flex-wrap items-start gap-x-3 gap-y-1 border-b border-[var(--border-hairline)] bg-white px-2.5 py-1.5 text-[9.5px]"
+			>
+				{#each hcQcSummary.assertions as chk (chk.id)}
+					<div class="flex items-start gap-1 leading-snug">
+						<span
+							class="mt-0.5 shrink-0 rounded-xs px-1 py-0 text-[8.5px] font-bold uppercase {chk.status === 'pass'
+								? 'bg-emerald-100 text-emerald-800'
+								: chk.status === 'warn'
+									? 'bg-amber-100 text-amber-900'
+									: 'bg-red-100 text-red-800'}"
+						>
+							{chk.status}
+						</span>
+						<span class="text-slate-700">
+							<strong class="text-slate-900">{chk.label}:</strong> {chk.detail}
+						</span>
+					</div>
+				{/each}
+			</div>
+		{/if}
 	{/if}
 
 	{#if effectiveMode === 'temp-pressure' && tempPresSummary}

@@ -1790,6 +1790,15 @@ def test_dynamic_hc_correction_rejects_measured_depth_without_tvd(
     assert "TVD or TVDSS curve" in response.json()["detail"]
     assert "Measured depth" in response.json()["detail"]
 
+    # Explicit vertical-well opt-in (allow_md_as_tvd=True) succeeds and reports tvd_source
+    r_vert = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/hc_correction",
+        json={"mode": "dynamic", "allow_md_as_tvd": True},
+    )
+    assert r_vert.status_code == 200
+    assert r_vert.json()["hc_summary"]["tvd_source"] == "md_vertical_fallback"
+    assert len(r_vert.json()["data"]["RHO_H"]) == len(well_df)
+
 
 def test_dynamic_hc_correction_accepts_tvdss(client_and_project, monkeypatch):
     client, pid = client_and_project
@@ -3194,7 +3203,9 @@ def test_phase3_env_and_hc_qc_assertions():
         vendor_detected={"GR": ["HCGR"], "NPHI": ["TNPH"]},
         skip_curves=["GR", "NPHI"],
     )
-    assert {c["id"]: c["status"] for c in checks_skipped}["vendor_double_corr"] == "pass"
+    assert {c["id"]: c["status"] for c in checks_skipped}[
+        "vendor_double_corr"
+    ] == "pass"
 
     # HC QC assertions: water-zone unchanged, HC density restored, shale protected, SHC_INV in [0, 1]
     hc_checks = ws_service._evaluate_hc_qc_assertions(
@@ -3290,4 +3301,3 @@ def test_phase3_standalone_rest_api_alignment(client_and_project):
     assert row0["NPHI_ENV_CORR"] == pytest.approx(0.24, abs=1e-6)
     assert row0["PEF_ENV_CORR"] is None
     assert row0["PEF_QC_STATUS"] == 2
-

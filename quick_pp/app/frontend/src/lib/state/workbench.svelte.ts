@@ -133,6 +133,7 @@ export interface LithoEndpointParams {
 	hcLithologyCoeff: number;
 	hcShaleCutoff: number;
 	hcUseApparentDensity: boolean;
+	hcAssumeVerticalMd: boolean;
 	fluidTempGrad: number;
 	fluidSurfTemp: number;
 	fluidPresGrad: number;
@@ -1029,6 +1030,7 @@ class WorkbenchState {
 		hcLithologyCoeff: 1.0,
 		hcShaleCutoff: 0.5,
 		hcUseApparentDensity: false,
+		hcAssumeVerticalMd: true,
 		fluidTempGrad: 30.0,
 		fluidSurfTemp: 25.0,
 		fluidPresGrad: 10.2,

@@ -245,6 +245,33 @@ def test_sxo_hc_correction_water_null_gas_restoration_and_shale_protection():
     assert rc[2] == pytest.approx(rhob[2], abs=1e-10)
 
 
+def test_sxo_hc_correction_oil_apparent_density_and_positive_nphi():
+    from quick_pp.qaqc import sxo_hc_correction
+
+    # Oil sand (rho_hc=0.80, hi_hc=0.90) in freshwater WBM (rho_mf=1.0, hi_mf=1.0):
+    # Schlumberger apparent oil density is 1.19*0.80 - 0.188 = 0.764 g/cc -> strong
+    # positive RHOB restoration AND positive NPHI restoration (angle < 90 deg).
+    nphi = np.array([0.22])
+    rhob = np.array([2.24])
+    nc, rc, flag, shc = sxo_hc_correction(
+        nphi=nphi,
+        rhob=rhob,
+        sxo=np.array([0.45]),
+        rho_ma=2.65,
+        rho_mf=1.0,
+        hi_mf=1.0,
+        rho_hc=0.80,
+        hi_hc=0.90,
+        use_apparent_hc_density=True,
+        lithology_coeff=1.0,
+    )
+    assert flag[0] == 1.0
+    assert nc[0] > nphi[0] + 0.01
+    assert rc[0] > rhob[0] + 0.025
+    angle = math.degrees(math.atan2(rc[0] - rhob[0], nc[0] - nphi[0]))
+    assert 0.0 < angle < 90.0
+
+
 # --------------------------------------------------------------------------- core
 @pytest.mark.parametrize("phi,sg", [(0.25, 0.5), (0.30, 0.8), (0.10, 0.6), (0.05, 0.9)])
 def test_clean_gas_sand_exact_recovery(phi, sg):

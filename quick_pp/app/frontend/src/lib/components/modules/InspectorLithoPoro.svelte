@@ -20,6 +20,7 @@
 		gammaLabel,
 		syncHeaderToLithoParams
 	} from '$lib/utils/lithology';
+	import { resolveHcQcFiltrate } from '$lib/utils/hcCorrQc';
 	import {
 		gorMetricToScfStb,
 		gorScfStbToMetric,
@@ -556,17 +557,22 @@
 				.toString()
 				.toUpperCase();
 			const mudType = rawMud === 'OBM' || rawMud === 'SBM' ? rawMud : 'WBM';
-			const filtDen =
-				deepestHs?.filtrate_density ??
-				wellData.header?.mud_filtrate_density ??
-				(mudType !== 'WBM' ? 0.82 : lp.rhoWater);
 			const filtSal =
 				deepestHs?.mud_salinity ??
 				wellData.header?.mud_filtrate_salinity ??
 				(mudType === 'WBM' ? workbench.envCorrParams.salinityPpm : 0);
+			const salNum =
+				filtSal != null && Number.isFinite(Number(filtSal)) ? Math.max(0, Number(filtSal)) : 0;
+			const explicitDen = deepestHs?.filtrate_density ?? wellData.header?.mud_filtrate_density;
+			const filtDen =
+				explicitDen != null && Number.isFinite(Number(explicitDen))
+					? Number(explicitDen)
+					: mudType !== 'WBM'
+						? 0.82
+						: Math.max(lp.rhoWater, 1.0 + 0.73 * (salNum / 1_000_000));
 			return {
 				mudType: mudType as 'WBM' | 'OBM' | 'SBM',
-				filtDen: filtDen != null && Number.isFinite(Number(filtDen)) ? Number(filtDen) : null,
+				filtDen: Number.isFinite(filtDen) ? Number(filtDen.toFixed(4)) : null,
 				filtSal: filtSal != null && Number.isFinite(Number(filtSal)) ? Number(filtSal) : null
 			};
 		};
@@ -589,6 +595,7 @@
 						hi_hc: lp.hiHc,
 						mode: lp.hcFluidMode,
 						use_apparent_elec_density: lp.hcUseApparentDensity,
+						allow_md_as_tvd: lp.hcAssumeVerticalMd ?? true,
 						correction_method: lp.hcCorrectionMethod,
 						mud_type: filt.mudType,
 						mud_filtrate_density: filt.filtDen,
@@ -1709,6 +1716,94 @@
 					onrun={() => executeLithoPoro(false)}
 				/>
 			{/if}
+			<div class="mt-1.5 border-t border-[var(--border-hairline)] pt-1.5">
+				<div class="mb-0.5 flex items-center justify-between gap-1">
+					<span class="text-[10.5px] font-semibold text-[var(--text-secondary)]">
+						Fluid Point (Saline WBM / OBM)
+					</span>
+					<div class="flex items-center gap-1">
+						<button
+							type="button"
+							title="Reset Fluid Point to standard freshwater (NPHI = 1.00, RHOB = 1.00 g/cc)"
+							onclick={() => {
+								workbench.lithoParams.fluidNphi = 1.0;
+								workbench.lithoParams.fluidRhob = 1.0;
+								workbench.updateSiltEndpointFromAngle();
+								executeLithoPoro(false);
+							}}
+							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
+						>
+							Fresh
+						</button>
+						<button
+							type="button"
+							title="Set Fluid Point (HI_mf, ρ_mf) from active mud filtrate (Hole Sections / Header / Env Corr)"
+							onclick={() => {
+								const filt = resolveHcQcFiltrate(
+									wellData.holeSections,
+									wellData.header,
+									workbench.envCorrParams,
+									workbench.lithoParams.rhoWater
+								);
+								const rhoMf = filt.mudFiltrateDensity ?? 1.0;
+								const salFrac =
+									filt.mudType === 'WBM'
+										? Math.max(0, Math.min(0.35, (filt.mudFiltrateSalinity ?? 0) / 1_000_000))
+										: 0;
+								const hiMf = filt.mudType === 'WBM' ? rhoMf * (1 - salFrac) : 1.0;
+								workbench.lithoParams.fluidNphi = Number(hiMf.toFixed(2));
+								workbench.lithoParams.fluidRhob = Number(rhoMf.toFixed(2));
+								workbench.updateSiltEndpointFromAngle();
+								executeLithoPoro(false);
+							}}
+							class="rounded-xs border border-blue-200 bg-blue-50/80 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-700 hover:bg-blue-100"
+						>
+							From Filtrate
+						</button>
+						{#if medianVisibleCurve('RHO_W') !== null && medianVisibleCurve('HI_W') !== null}
+							<button
+								type="button"
+								title="Set Fluid Point to median in-situ brine (HI_W, RHO_W) from Dynamic P-T modeling"
+								onclick={() => {
+									const rw = medianVisibleCurve('RHO_W');
+									const hw = medianVisibleCurve('HI_W');
+									if (rw !== null && hw !== null) {
+										workbench.lithoParams.fluidNphi = Number(hw.toFixed(2));
+										workbench.lithoParams.fluidRhob = Number(rw.toFixed(2));
+										workbench.updateSiltEndpointFromAngle();
+										executeLithoPoro(false);
+									}
+								}}
+								class="rounded-xs border border-emerald-200 bg-emerald-50/80 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-800 hover:bg-emerald-100"
+							>
+								From Brine
+							</button>
+						{/if}
+					</div>
+				</div>
+				<NumericScrubber
+					label="NPHI Fluid (HI_fl)"
+					bind:value={workbench.lithoParams.fluidNphi}
+					unit="v/v"
+					min={0.6}
+					max={1.15}
+					step={0.01}
+					decimals={2}
+					onchange={() => workbench.updateSiltEndpointFromAngle()}
+					onrun={() => executeLithoPoro(false)}
+				/>
+				<NumericScrubber
+					label="RHOB Fluid (ρ_fl)"
+					bind:value={workbench.lithoParams.fluidRhob}
+					unit="g/cc"
+					min={0.6}
+					max={1.35}
+					step={0.01}
+					decimals={2}
+					onchange={() => workbench.updateSiltEndpointFromAngle()}
+					onrun={() => executeLithoPoro(false)}
+				/>
+			</div>
 		</ParameterSection>
 
 		{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd'].includes(workbench.lithoParams.model) || (workbench.lithoParams.model !== 'vsh_bulk' && wellData.vshComparison.allGood.count > 0)}
@@ -1925,6 +2020,23 @@
 						onrun={() => executeLithoPoro(false)}
 					/>
 				{:else}
+					{@const hasTvdCurveOrSurvey =
+						['TVD', 'DEPT_TVD', 'DEPTH_TVD', 'TVDSS', 'DEPT_TVDSS', 'DEPTH_TVDSS', 'TVD_SS'].some(
+							(c) => wellData.curves[c]?.some((v) => typeof v === 'number' && Number.isFinite(v))
+						) || (wellData.survey && wellData.survey.length >= 2)}
+					{#if !hasTvdCurveOrSurvey}
+						<label class="mb-1 flex items-start gap-1.5 rounded-xs border border-amber-200 bg-amber-50/75 px-2 py-1 text-[10px] leading-snug text-amber-950 cursor-pointer">
+							<input
+								type="checkbox"
+								bind:checked={workbench.lithoParams.hcAssumeVerticalMd}
+								onchange={() => executeLithoPoro(false)}
+								class="mt-0.5 h-3.5 w-3.5 shrink-0 rounded-xs border-amber-300 text-amber-700"
+							/>
+							<span>
+								No TVD/TVDSS curve or directional survey found — assume vertical well (<span class="mono-num font-semibold">TVD ≈ MD</span>).
+							</span>
+						</label>
+					{/if}
 					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[10px] font-semibold uppercase text-[var(--text-secondary)]">
 						P-T Regime
 					</div>
