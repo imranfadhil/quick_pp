@@ -1393,8 +1393,15 @@ def test_end_to_end_workspace_compute_workflow(client_and_project):
     assert r_poro.status_code == 200
     poro_body = r_poro.json()
     assert poro_body["saved_rows"] == 10
+    assert poro_body["core_metrics"]["curve"] == "PHIE"
     assert poro_body["core_metrics"]["count"] == 5
     assert poro_body["core_metrics"]["rmse"] is not None
+    assert poro_body["core_metrics"]["bias"] is not None
+    assert poro_body["core_metrics"]["phie"]["count"] == 5
+    assert poro_body["core_metrics"]["phit"]["count"] == 5
+    assert (
+        poro_body["core_metrics"]["rmse"] == poro_body["core_metrics"]["phie"]["rmse"]
+    )
 
     # 4. Permeability Choo (save=True)
     r_perm = client.post(

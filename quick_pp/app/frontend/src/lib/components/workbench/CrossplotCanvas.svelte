@@ -6105,8 +6105,17 @@
 		if (effectiveMode === 'core-qc') {
 			const cc = wellData.coreComparison;
 			const subView = workbench.coreQcView;
+			const activePoro = cc.activePoroCurve;
+			const getPhi = (r: (typeof cc.rows)[number]) => (activePoro === 'PHIE' ? r.PHIE : r.PHIT);
+			const getErrPhi = (r: (typeof cc.rows)[number]) =>
+				activePoro === 'PHIE' ? r.ERR_PHIE : r.ERR_PHIT;
+			const getAbsErrPhi = (r: (typeof cc.rows)[number]) =>
+				activePoro === 'PHIE' ? r.ABS_ERR_PHIE : r.ABS_ERR_PHIT;
+			const getRelErrPhi = (r: (typeof cc.rows)[number]) =>
+				activePoro === 'PHIE' ? r.REL_ERR_PHIE : r.REL_ERR_PHIT;
+
 			const poroRows = cc.rows.filter(
-				(r) => r.CPORE !== null && r.PHIT !== null && r.ERR_PHIT !== null
+				(r) => r.CPORE !== null && getPhi(r) !== null && getErrPhi(r) !== null
 			);
 			const permRows = cc.rows.filter(
 				(r) => r.CPERM !== null && r.PERM !== null && r.LOG10_ERR_PERM !== null
@@ -6115,7 +6124,7 @@
 			const buildPoroParityTraces = (xAxis: string, yAxis: string) => {
 				const maxP = Math.max(
 					0.35,
-					...poroRows.map((r) => Math.max(r.CPORE ?? 0, r.PHIT ?? 0))
+					...poroRows.map((r) => Math.max(r.CPORE ?? 0, getPhi(r) ?? 0))
 				);
 				const lim = Number(Math.min(0.5, maxP * 1.1).toFixed(2));
 
@@ -6123,7 +6132,7 @@
 				const stemY: (number | null)[] = [];
 				for (const r of poroRows) {
 					stemX.push(r.CPORE!, r.CPORE!, null);
-					stemY.push(r.CPORE!, r.PHIT!, null);
+					stemY.push(r.CPORE!, getPhi(r)!, null);
 				}
 				if (stemX.length > 0) {
 					traces.push({
@@ -6180,23 +6189,27 @@
 				traces.push({
 					type: 'scatter',
 					mode: 'markers',
-					name: 'PHIT vs CPORE',
+					name: `${activePoro} vs CPORE`,
 					x: poroRows.map((r) => r.CPORE!),
-					y: poroRows.map((r) => r.PHIT!),
+					y: poroRows.map((r) => getPhi(r)!),
 					xaxis: xAxis,
 					yaxis: yAxis,
 					customdata: poroRows.map((r) => r.logIndex),
-					text: poroRows.map(
-						(r) =>
+					text: poroRows.map((r) => {
+						const phi = getPhi(r);
+						const err = getErrPhi(r)!;
+						const rel = getRelErrPhi(r);
+						return (
 							`${r.SAMPLE} @ ${fmtNum(r.DEPTH, 2)}m (${r.ZONE})<br>` +
-							`CPORE: ${fmtNum(r.CPORE, 4)} v/v | PHIT: ${fmtNum(r.PHIT, 4)} v/v<br>` +
-							`Error (PHIT−CPORE): ${r.ERR_PHIT! >= 0 ? '+' : ''}${fmtNum(r.ERR_PHIT, 4)} v/v (${fmtNum(r.REL_ERR_PHIT, 1)}%)`
-					),
+							`CPORE: ${fmtNum(r.CPORE, 4)} v/v | ${activePoro}: ${fmtNum(phi, 4)} v/v<br>` +
+							`Error (${activePoro}−CPORE): ${err >= 0 ? '+' : ''}${fmtNum(err, 4)} v/v (${fmtNum(rel, 1)}%)`
+						);
+					}),
 					hovertemplate: '%{text}<extra></extra>',
 					marker: {
 						size: 7,
 						color: poroRows.map((r) => {
-							const ae = r.ABS_ERR_PHIT ?? 0;
+							const ae = getAbsErrPhi(r) ?? 0;
 							return ae <= 0.02 ? '#16A34A' : ae <= 0.04 ? '#D97706' : '#DC2626';
 						}),
 						line: { color: '#0F172A', width: 0.8 }
@@ -6323,7 +6336,7 @@
 				const stemX: (number | null)[] = [];
 				const stemY: (number | null)[] = [];
 				for (const r of poroRows) {
-					stemX.push(0, r.ERR_PHIT!, null);
+					stemX.push(0, getErrPhi(r)!, null);
 					stemY.push(r.DEPTH, r.DEPTH, null);
 				}
 				if (stemX.length > 0) {
@@ -6373,23 +6386,27 @@
 				traces.push({
 					type: 'scatter',
 					mode: 'markers',
-					name: 'ΔPHIT (PHIT−CPORE)',
-					x: poroRows.map((r) => r.ERR_PHIT!),
+					name: `Δ${activePoro} (${activePoro}−CPORE)`,
+					x: poroRows.map((r) => getErrPhi(r)!),
 					y: poroRows.map((r) => r.DEPTH),
 					xaxis: xAxis,
 					yaxis: yAxis,
 					customdata: poroRows.map((r) => r.logIndex),
-					text: poroRows.map(
-						(r) =>
+					text: poroRows.map((r) => {
+						const phi = getPhi(r);
+						const err = getErrPhi(r)!;
+						const rel = getRelErrPhi(r);
+						return (
 							`${r.SAMPLE} @ ${fmtNum(r.DEPTH, 2)}m (${r.ZONE})<br>` +
-							`PHIT: ${fmtNum(r.PHIT, 4)} | CPORE: ${fmtNum(r.CPORE, 4)} v/v<br>` +
-							`ΔPHIT: ${r.ERR_PHIT! >= 0 ? '+' : ''}${fmtNum(r.ERR_PHIT, 4)} v/v (${fmtNum(r.REL_ERR_PHIT, 1)}%)`
-					),
+							`${activePoro}: ${fmtNum(phi, 4)} | CPORE: ${fmtNum(r.CPORE, 4)} v/v<br>` +
+							`Δ${activePoro}: ${err >= 0 ? '+' : ''}${fmtNum(err, 4)} v/v (${fmtNum(rel, 1)}%)`
+						);
+					}),
 					hovertemplate: '%{text}<extra></extra>',
 					marker: {
 						size: 6.5,
 						color: poroRows.map((r) => {
-							const ae = r.ABS_ERR_PHIT ?? 0;
+							const ae = getAbsErrPhi(r) ?? 0;
 							return ae <= 0.02 ? '#16A34A' : ae <= 0.04 ? '#D97706' : '#DC2626';
 						}),
 						line: { color: '#0F172A', width: 0.7 }
@@ -6483,7 +6500,7 @@
 				baseLayout.xaxis.domain = [0, 0.45];
 				baseLayout.xaxis.title = { text: 'Core Porosity CPORE (v/v)' };
 				baseLayout.xaxis.range = [0, poroLim];
-				baseLayout.yaxis.title = { text: 'Estimated PHIT (v/v)' };
+				baseLayout.yaxis.title = { text: `Estimated ${activePoro} (v/v)` };
 				baseLayout.yaxis.range = [0, poroLim];
 
 				baseLayout.xaxis2 = {
@@ -6508,7 +6525,7 @@
 				baseLayout.xaxis.domain = [0, 0.48];
 				baseLayout.xaxis.title = { text: 'Core Porosity CPORE (v/v)' };
 				baseLayout.xaxis.range = [0, poroLim];
-				baseLayout.yaxis.title = { text: 'Estimated PHIT (v/v)' };
+				baseLayout.yaxis.title = { text: `Estimated ${activePoro} (v/v)` };
 				baseLayout.yaxis.range = [0, poroLim];
 
 				baseLayout.xaxis2 = {
@@ -6518,7 +6535,7 @@
 					fixedrange: true,
 					zeroline: true,
 					zerolinecolor: '#0F172A',
-					title: { text: 'ΔPHIT = PHIT − CPORE (v/v)' }
+					title: { text: `Δ${activePoro} = ${activePoro} − CPORE (v/v)` }
 				};
 				baseLayout.yaxis2 = {
 					...baseLayout.yaxis,
@@ -6568,7 +6585,7 @@
 				baseLayout.xaxis.fixedrange = true;
 				baseLayout.xaxis.zeroline = true;
 				baseLayout.xaxis.zerolinecolor = '#0F172A';
-				baseLayout.xaxis.title = { text: 'ΔPHIT = PHIT − CPORE (v/v)' };
+				baseLayout.xaxis.title = { text: `Δ${activePoro} = ${activePoro} − CPORE (v/v)` };
 				baseLayout.yaxis.fixedrange = false;
 				baseLayout.yaxis.autorange = 'reversed';
 				baseLayout.yaxis.title = { text: 'Depth (m)' };
@@ -8037,6 +8054,7 @@
 		} else if (mode === 'core-qc') {
 			void wellData.coreComparison;
 			void workbench.coreQcView;
+			void workbench.corePoroCurve;
 		} else if (mode === 'perm-parity') {
 			void projectData.permTransformResult;
 			void projectData.permTransformResult?.perm_pred;
@@ -8442,7 +8460,7 @@
 				(mode === 'core-qc' && workbench.coreQcView !== 'dual') ||
 				(mode === 'vsh-qc' && workbench.vshQcView !== 'gr-fit');
 			if (depthPlot && !layout.uirevision) {
-				layout.uirevision = `${mode}-${workbench.projectId}-${workbench.wellId}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}-${workbench.coreQcView}-${workbench.vshQcView}`;
+				layout.uirevision = `${mode}-${workbench.projectId}-${workbench.wellId}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}-${workbench.coreQcView}-${workbench.corePoroCurve}-${workbench.vshQcView}`;
 			}
 			const visibleLegendTraces = traces.filter(
 				(t: any) => t.showlegend !== false && t.name
@@ -9069,8 +9087,29 @@
 				{/if}
 			</div>
 		{:else if effectiveMode === 'core-qc'}
+			{@const cc = wellData.coreComparison}
+			{@const activePoro = cc.activePoroCurve}
 			<div class="flex items-center gap-1">
-				{#each [['dual', 'Dual', 'Side-by-side PHIT×CPORE and PERM×CPERM parity crossplots'], ['poro', 'Φ + Depth', 'PHIT×CPORE parity crossplot + ΔPHIT vs. Depth'], ['perm', 'K + Depth', 'PERM×CPERM parity crossplot + Δlog10(K) vs. Depth'], ['depth-error', 'Depth Err', 'ΔPHIT and Δlog10(K) residuals vs. Depth']] as [vKey, vLbl, vTip]}
+				<div
+					class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					title="Select log porosity curve compared against CPORE (PHIE for humidity-dried effective core porosity; PHIT for oven-dried total core porosity)"
+				>
+					{#each [['PHIE', 'Effective porosity (recommended for humidity-dried CPORE)', !cc.hasPhie && cc.hasPhit], ['PHIT', 'Total porosity (use for oven-dried 105°C core plugs)', !cc.hasPhit && cc.hasPhie]] as [cKey, cTip, cDisabled]}
+						<button
+							type="button"
+							disabled={Boolean(cDisabled)}
+							title={cDisabled ? `${cKey} curve not available in current selection` : String(cTip)}
+							onclick={() => (workbench.corePoroCurve = cKey as 'PHIE' | 'PHIT')}
+							class="h-5 px-1.5 font-mono text-[10px] font-semibold whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-40 {activePoro ===
+							cKey
+								? 'bg-emerald-600 text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{cKey}
+						</button>
+					{/each}
+				</div>
+				{#each [['dual', 'Dual', `Side-by-side ${activePoro}×CPORE and PERM×CPERM parity crossplots`], ['poro', 'Φ + Depth', `${activePoro}×CPORE parity crossplot + Δ${activePoro} vs. Depth`], ['perm', 'K + Depth', 'PERM×CPERM parity crossplot + Δlog10(K) vs. Depth'], ['depth-error', 'Depth Err', `Δ${activePoro} and Δlog10(K) residuals vs. Depth`]] as [vKey, vLbl, vTip]}
 					<button
 						type="button"
 						title={vTip}
@@ -9706,9 +9745,12 @@
 				class="flex flex-wrap items-center justify-between gap-x-2 rounded-xs border border-[var(--border-hairline)] bg-white px-2 py-0.5"
 			>
 				<span class="font-semibold text-slate-800">
-					PHIT × CPORE <span class="mono-num text-[var(--text-muted)]"
+					{cc.activePoroCurve} × CPORE <span class="mono-num text-[var(--text-muted)]"
 						>(n={cc.poro.count})</span
 					>
+					{#if cc.poroFallbackUsed}
+						<span class="ml-1 text-[9px] font-normal text-amber-700">(fallback)</span>
+					{/if}
 				</span>
 				<div class="mono-num flex items-center gap-2 text-[10px]">
 					<span>RMSE: <strong>{fmtNum(cc.poro.rmse, 4)}</strong></span>

@@ -1165,24 +1165,27 @@
 							workbench.singleWellStep === 'scal')))
 			) {
 				const cc = wellData.coreComparison;
+				const activePoro = cc.activePoroCurve;
+				const errKey = activePoro === 'PHIE' ? 'ERR_PHIE' : 'ERR_PHIT';
+				const relErrKey = activePoro === 'PHIE' ? 'REL_ERR_PHIE' : 'REL_ERR_PHIT';
 				return {
-					title: `Core vs. Estimated Depth Error Comparison (n=${cc.rows.length} | Φ RMSE=${cc.poro.rmse ?? '—'}, K log₁₀RMSE=${cc.perm.log10_rmse ?? '—'})`,
+					title: `Core vs. Estimated Depth Error Comparison (n=${cc.rows.length} | ${activePoro} RMSE=${cc.poro.rmse ?? '—'}, K log₁₀RMSE=${cc.perm.log10_rmse ?? '—'})`,
 					columns: [
 						{ key: 'DEPTH', label: 'Depth', unit: 'm', numeric: true, decimals: 2 },
 						{ key: 'SHIFT_M', label: 'ΔDepth', unit: 'm', numeric: true, decimals: 2 },
 						{ key: 'SAMPLE', label: 'Sample' },
 						{ key: 'ZONE', label: 'Zone' },
 						{ key: 'CPORE', label: 'CPORE', unit: 'v/v', numeric: true, decimals: 3 },
-						{ key: 'PHIT', label: 'PHIT', unit: 'v/v', numeric: true, decimals: 3 },
+						{ key: activePoro, label: activePoro, unit: 'v/v', numeric: true, decimals: 3 },
 						{
-							key: 'ERR_PHIT',
-							label: 'ΔPHIT',
+							key: errKey,
+							label: `Δ${activePoro}`,
 							unit: 'v/v',
 							numeric: true,
 							decimals: 4
 						},
 						{
-							key: 'REL_ERR_PHIT',
+							key: relErrKey,
 							label: 'Φ Err',
 							unit: '%',
 							numeric: true,

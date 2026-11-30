@@ -299,7 +299,7 @@
 						bind:value={autoTarget}
 						class="h-5 rounded-2xs border border-blue-200 bg-white px-1 py-0 text-[10px] font-medium text-slate-800"
 					>
-						<option value="poro">PHIT × CPORE</option>
+						<option value="poro">{wellData.coreComparison.activePoroCurve} × CPORE</option>
 						<option value="perm">PERM × CPERM</option>
 						<option value="combined">Combined Φ &amp; K</option>
 					</select>
@@ -317,7 +317,8 @@
 					onclick={() =>
 						wellData.autoOptimizeCoreDepthShift({
 							allowStretch: allowAutoStretch,
-							target: autoTarget
+							target: autoTarget,
+							poroCurve: wellData.coreComparison.activePoroCurve
 						})}
 					class="h-5 rounded-xs bg-blue-600 px-2 text-[10px] font-semibold text-white hover:bg-blue-700"
 				>
@@ -424,7 +425,7 @@
 	>
 		<div class="mono-num flex flex-wrap items-center gap-2 text-[var(--text-secondary)]">
 			<span>
-				Φ RMSE: <strong class="text-[var(--text-primary)]">{fmtNum(wellData.coreComparison.poro.rmse, 4)}</strong>
+				{wellData.coreComparison.activePoroCurve} RMSE: <strong class="text-[var(--text-primary)]">{fmtNum(wellData.coreComparison.poro.rmse, 4)}</strong>
 				(R² <strong class="text-emerald-700">{fmtNum(wellData.coreComparison.poro.r2, 3)}</strong>)
 			</span>
 			<span>

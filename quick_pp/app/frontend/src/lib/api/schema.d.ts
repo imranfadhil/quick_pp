@@ -81,8 +81,26 @@ export interface CoreComparisonMetrics {
 	count: number;
 	rmse: number | null;
 	mae: number | null;
+	bias?: number | null;
 	r2: number | null;
+	curve?: 'PHIE' | 'PHIT';
 	metric_space?: string;
+	phie?: {
+		curve?: 'PHIE';
+		count: number;
+		rmse: number | null;
+		mae: number | null;
+		bias?: number | null;
+		r2: number | null;
+	};
+	phit?: {
+		curve?: 'PHIT';
+		count: number;
+		rmse: number | null;
+		mae: number | null;
+		bias?: number | null;
+		r2: number | null;
+	};
 }
 
 export interface WellBundleResponse {

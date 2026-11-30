@@ -6842,31 +6842,54 @@ def workspace_porosity(
             _col.loc[valid_mask] = _arr
             out_df[_name] = _col
 
-        # Core comparison metrics (exclude coal and badhole intervals)
-        core_mask = (
-            phit_s.notna()
-            & cpore_s.notna()
-            & (cpore_s > 0)
-            & (~coal_mask)
-            & (~active_badhole)
+        # Core comparison metrics (exclude coal and badhole intervals).
+        # Compare CPORE against PHIE by default (matches humidity-dried effective core porosity),
+        # falling back to PHIT only when PHIE has no valid overlaps, while returning both breakdowns.
+        def _compute_poro_core_metrics(
+            pred_s: pd.Series, curve_name: str
+        ) -> Dict[str, Any]:
+            mask = (
+                pred_s.notna()
+                & cpore_s.notna()
+                & (cpore_s > 0)
+                & (~coal_mask)
+                & (~active_badhole)
+            )
+            stats: Dict[str, Any] = {
+                "curve": curve_name,
+                "count": int(mask.sum()),
+                "rmse": None,
+                "mae": None,
+                "bias": None,
+                "r2": None,
+            }
+            if mask.any():
+                y_pred = pred_s[mask].to_numpy(dtype=float)
+                y_true = cpore_s[mask].to_numpy(dtype=float)
+                y_true = np.where(y_true > 1.0, y_true / 100.0, y_true)
+                diff = y_pred - y_true
+                stats["rmse"] = round(float(np.sqrt(np.mean(diff**2))), 5)
+                stats["mae"] = round(float(np.mean(np.abs(diff))), 5)
+                stats["bias"] = round(float(np.mean(diff)), 5)
+                if len(y_true) > 1:
+                    ss_res = float(np.sum(diff**2))
+                    ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
+                    if ss_tot > 1e-12:
+                        stats["r2"] = round(float(1.0 - ss_res / ss_tot), 4)
+            return stats
+
+        phie_core_metrics = _compute_poro_core_metrics(phie_s, "PHIE")
+        phit_core_metrics = _compute_poro_core_metrics(phit_s, "PHIT")
+        primary_core_metrics = (
+            phie_core_metrics
+            if phie_core_metrics["count"] > 0 or phit_core_metrics["count"] == 0
+            else phit_core_metrics
         )
-        core_metrics: Dict[str, Optional[float]] = {
-            "count": int(core_mask.sum()),
-            "rmse": None,
-            "mae": None,
-            "r2": None,
+        core_metrics: Dict[str, Any] = {
+            **primary_core_metrics,
+            "phie": phie_core_metrics,
+            "phit": phit_core_metrics,
         }
-        if core_mask.any():
-            y_pred = phit_s[core_mask].to_numpy(dtype=float)
-            y_true = cpore_s[core_mask].to_numpy(dtype=float)
-            diff = y_pred - y_true
-            core_metrics["rmse"] = round(float(np.sqrt(np.mean(diff**2))), 5)
-            core_metrics["mae"] = round(float(np.mean(np.abs(diff))), 5)
-            if len(y_true) > 1:
-                ss_res = float(np.sum(diff**2))
-                ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
-                if ss_tot > 1e-12:
-                    core_metrics["r2"] = round(float(1.0 - ss_res / ss_tot), 4)
 
         save_poro_cols = ["DEPTH", "PHIT", "PHIE", "PHID", "RHOM"]
         if rho_fl_curves:
