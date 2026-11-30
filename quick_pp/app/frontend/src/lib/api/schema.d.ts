@@ -573,7 +573,13 @@ export interface paths {
 						cutoffs?: number[];
 						fit_scope?: 'global' | 'per_rt';
 						equation_type?: 'power_law' | 'semilog_exp';
-						fits?: Record<string, { a: number; b: number }> | null;
+						extra_predictors?: ('VSHALE' | 'SWIRR' | 'DT')[];
+						vsh_curve?: string;
+						constrain_physical?: boolean;
+						fits?: Record<
+							string,
+							{ a: number; b: number; c?: number | null; extra_coeffs?: Record<string, number> }
+						> | null;
 						save?: boolean;
 					};
 				};
@@ -588,21 +594,36 @@ export interface paths {
 							poro_label?: string;
 							fit_scope?: 'global' | 'per_rt';
 							equation_type?: 'power_law' | 'semilog_exp';
+							extra_predictors?: ('VSHALE' | 'SWIRR' | 'DT')[];
+							vsh_curve?: string;
+							vsh_label?: string;
+							constrain_physical?: boolean;
+							predictor_labels?: Record<string, string>;
 							global_fit?: {
 								a: number;
 								b: number;
+								c?: number | null;
+								extra_coeffs?: Record<string, number>;
+								predictor_medians?: Record<string, number>;
 								r2: number | null;
+								r2_adj?: number | null;
 								rmse?: number | null;
 								count: number;
+								physical_warning?: boolean;
 							};
 							fits: Record<
 								string,
 								{
 									a: number;
 									b: number;
+									c?: number | null;
+									extra_coeffs?: Record<string, number>;
+									predictor_medians?: Record<string, number>;
 									r2: number | null;
+									r2_adj?: number | null;
 									rmse?: number | null;
 									count: number;
+									physical_warning?: boolean;
 								}
 							>;
 							saved: boolean;
@@ -610,8 +631,15 @@ export interface paths {
 							data: {
 								well_names: string[];
 								depths: number[];
-								phit: number[];
-								perm: number[];
+								phit: (number | null)[];
+								log_phit?: (number | null)[];
+								perm: (number | null)[];
+								vsh?: (number | null)[];
+								log_vsh?: (number | null)[];
+								swirr?: (number | null)[];
+								log_swirr?: (number | null)[];
+								dt?: (number | null)[];
+								log_dt?: (number | null)[];
 								rock_flags: (number | null)[];
 								perm_pred: (number | null)[];
 							};

@@ -5,6 +5,7 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
+	import { evalPermTransformEquation, getFitExtraCoeffs } from '$lib/utils/permTransform';
 
 	let plotContainer = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
@@ -646,11 +647,26 @@
 				? (ptRes.global_fit ?? (ptFits ? Object.values(ptFits)[0] : undefined))
 				: (ptFits ? Object.values(ptFits)[0] : ptRes.global_fit);
 			if (activeFit && Number.isFinite(activeFit.a) && Number.isFinite(activeFit.b)) {
-				const rawPerm =
-					(ptRes.equation_type ?? 'power_law') === 'semilog_exp'
-						? activeFit.a * Math.pow(10, Math.max(-20, Math.min(20, activeFit.b * phit)))
-						: activeFit.a * Math.pow(Math.max(1e-4, phit), activeFit.b);
-				if (Number.isFinite(rawPerm) && rawPerm > 0) {
+				const ptExtraPreds = ptRes.extra_predictors ?? [];
+				const ptExtraCoeffs = getFitExtraCoeffs(activeFit, ptExtraPreds);
+				const refVals =
+					ptExtraPreds.length > 0
+						? {
+								VSHALE: activeFit.predictor_medians?.['VSHALE'] ?? 0.15,
+								SWIRR: activeFit.predictor_medians?.['SWIRR'] ?? 0.25,
+								DT: activeFit.predictor_medians?.['DT'] ?? 70.0
+							}
+						: null;
+				const rawPerm = evalPermTransformEquation(
+					Math.max(1e-4, phit),
+					activeFit.a,
+					activeFit.b,
+					ptRes.equation_type ?? 'power_law',
+					ptExtraPreds,
+					ptExtraCoeffs,
+					refVals
+				);
+				if (rawPerm !== null && Number.isFinite(rawPerm) && rawPerm > 0) {
 					permEst = Math.max(0.01, rawPerm);
 				}
 			}

@@ -3378,12 +3378,72 @@ def build_report_context(
                     .strip()
                     .lower()
                 )
+                saved_extra_preds = [
+                    str(p).strip().upper()
+                    for p in (saved_perm_p.get("permTransformExtraPredictors") or [])
+                    if str(p).strip().upper() in ("VSHALE", "SWIRR", "DT")
+                ]
+                saved_constrain = bool(
+                    saved_perm_p.get("permTransformConstrainPhysical", True)
+                )
                 manual_fits = (
                     saved_perm_p.get("fits")
                     if saved_perm_p.get("manualEdits")
                     and isinstance(saved_perm_p.get("fits"), dict)
                     else {}
                 )
+                extra_sel_arrays: Dict[str, np.ndarray] = {}
+                if saved_extra_preds:
+                    from quick_pp.app.backend.services.rock_typing import (
+                        _resolve_vsh_series,
+                    )
+                    from quick_pp.core_analysis import (
+                        eval_multivariate_poroperm,
+                        fit_multivariate_poroperm,
+                    )
+
+                    sub_sel_df = tz_sub_rt.loc[rt_sel_mask]
+                    if "VSHALE" in saved_extra_preds:
+                        vsh_r_s, _ = _resolve_vsh_series(
+                            sub_sel_df,
+                            sub_sel_df.index,
+                            vsh_curve=str(
+                                saved_perm_p.get("permTransformVshCurve") or "auto"
+                            ),
+                        )
+                        extra_sel_arrays["VSHALE"] = vsh_r_s.to_numpy(dtype=float)
+                    if "SWIRR" in saved_extra_preds:
+                        sw_r_arr = np.full(len(sub_sel_df), np.nan, dtype=float)
+                        for scol in ("SWIRR", "SWI", "SW_IRR", "SWIR"):
+                            if scol in sub_sel_df.columns:
+                                ss = pd.to_numeric(sub_sel_df[scol], errors="coerce")
+                                vp = ss.dropna()
+                                vp = vp[vp > 0]
+                                if not vp.empty:
+                                    if float(vp.quantile(0.98)) > 1.5:
+                                        ss = ss / 100.0
+                                    sw_r_arr = (
+                                        ss.where(ss > 0, np.nan)
+                                        .clip(1e-3, 1.0)
+                                        .to_numpy(dtype=float)
+                                    )
+                                    break
+                        extra_sel_arrays["SWIRR"] = sw_r_arr
+                    if "DT" in saved_extra_preds:
+                        dt_r_arr = np.full(len(sub_sel_df), np.nan, dtype=float)
+                        for dcol in ("DT", "DTC", "DTCO", "AC", "DT4P"):
+                            if dcol in sub_sel_df.columns:
+                                ds = pd.to_numeric(sub_sel_df[dcol], errors="coerce")
+                                vp = ds.dropna()
+                                vp = vp[vp > 0]
+                                if not vp.empty:
+                                    ds = ds.where(ds > 0, np.nan)
+                                    if float(vp.median()) > 135.0:
+                                        ds = ds / 3.28084
+                                    dt_r_arr = ds.to_numpy(dtype=float)
+                                    break
+                        extra_sel_arrays["DT"] = dt_r_arr
+
                 kh_total = float(np.sum(k_arr[ok_rf])) or 1e-9
                 for rf_v in sorted({int(v) for v in rf_sel[ok_rf]}):
                     m_f = ok_rf & (rf_sel == rf_v)
@@ -3397,10 +3457,12 @@ def build_report_context(
                         ),
                         "a": None,
                         "b": None,
+                        "extra_coeffs": {},
                         "r2": None,
                         "source": "insufficient data",
                     }
                     pf, kf = p_arr[m_f], k_arr[m_f]
+                    extra_f = {pk: arr_p[m_f] for pk, arr_p in extra_sel_arrays.items()}
                     fit_lookup_key = (
                         "global"
                         if saved_fit_scope == "global" and "global" in manual_fits
@@ -3408,8 +3470,22 @@ def build_report_context(
                     )
                     if fit_lookup_key in manual_fits:
                         try:
-                            row_f["a"] = float(manual_fits[fit_lookup_key]["a"])
-                            row_f["b"] = float(manual_fits[fit_lookup_key]["b"])
+                            mf_entry = manual_fits[fit_lookup_key]
+                            row_f["a"] = float(mf_entry["a"])
+                            row_f["b"] = float(mf_entry["b"])
+                            if saved_extra_preds:
+                                ec_raw = mf_entry.get("extra_coeffs")
+                                ec_parsed: Dict[str, float] = {}
+                                if isinstance(ec_raw, dict):
+                                    for pk in saved_extra_preds:
+                                        if pk in ec_raw and ec_raw[pk] is not None:
+                                            ec_parsed[pk] = float(ec_raw[pk])
+                                elif (
+                                    "VSHALE" in saved_extra_preds
+                                    and mf_entry.get("c") is not None
+                                ):
+                                    ec_parsed["VSHALE"] = float(mf_entry["c"])
+                                row_f["extra_coeffs"] = ec_parsed
                             row_f["source"] = (
                                 "saved workbench fit (global manual)"
                                 if fit_lookup_key == "global"
@@ -3422,37 +3498,102 @@ def build_report_context(
                         and n_f >= 3
                         and float(np.std(np.log10(pf))) > 1e-3
                     ):
-                        if saved_eq_type in ("semilog_exp", "semilog", "exponential"):
-                            b_fit, log_a = np.polyfit(
+                        if saved_extra_preds:
+                            mv_fit = fit_multivariate_poroperm(
                                 pf,
-                                np.log10(np.clip(kf, 1e-6, None)),
-                                1,
+                                kf,
+                                equation_type=saved_eq_type,
+                                extra_values=extra_f,
+                                constrain_physical=saved_constrain,
+                            )
+                            row_f["a"] = float(mv_fit["a"])
+                            row_f["b"] = float(mv_fit["b"])
+                            row_f["extra_coeffs"] = dict(
+                                mv_fit.get("extra_coeffs") or {}
+                            )
+                            row_f["source"] = (
+                                f"fitted multivariate ({'+'.join(saved_extra_preds)})"
                             )
                         else:
-                            b_fit, log_a = np.polyfit(
-                                np.log10(np.clip(pf, 1e-6, None)),
-                                np.log10(np.clip(kf, 1e-6, None)),
-                                1,
-                            )
-                        row_f["a"], row_f["b"] = float(10.0**log_a), float(b_fit)
-                        row_f["source"] = "fitted on report samples"
+                            if saved_eq_type in (
+                                "semilog_exp",
+                                "semilog",
+                                "exponential",
+                            ):
+                                b_fit, log_a = np.polyfit(
+                                    pf,
+                                    np.log10(np.clip(kf, 1e-6, None)),
+                                    1,
+                                )
+                            else:
+                                b_fit, log_a = np.polyfit(
+                                    np.log10(np.clip(pf, 1e-6, None)),
+                                    np.log10(np.clip(kf, 1e-6, None)),
+                                    1,
+                                )
+                            row_f["a"], row_f["b"] = float(10.0**log_a), float(b_fit)
+                            row_f["source"] = "fitted on report samples"
                     if row_f["a"] is not None:
-                        if saved_eq_type in ("semilog_exp", "semilog", "exponential"):
-                            pred_k = row_f["a"] * (
-                                10.0 ** np.clip(row_f["b"] * pf, -20.0, 20.0)
+                        if saved_extra_preds and row_f["extra_coeffs"]:
+                            valid_ev = (
+                                np.isfinite(pf) & (pf > 0) & np.isfinite(kf) & (kf > 0)
                             )
+                            for pk, cv in row_f["extra_coeffs"].items():
+                                if cv != 0.0 and pk in extra_f:
+                                    valid_ev = valid_ev & np.isfinite(extra_f[pk])
+                                    if pk in ("SWIRR", "DT"):
+                                        valid_ev = valid_ev & (extra_f[pk] > 0)
+                            if int(valid_ev.sum()) >= 2:
+                                pred_k = eval_multivariate_poroperm(
+                                    pf[valid_ev],
+                                    row_f["a"],
+                                    row_f["b"],
+                                    equation_type=saved_eq_type,
+                                    extra_values={
+                                        pk: arr_p[valid_ev]
+                                        for pk, arr_p in extra_f.items()
+                                    },
+                                    extra_coeffs=row_f["extra_coeffs"],
+                                )
+                                pred = np.log10(np.clip(pred_k, 1e-6, None))
+                                obs = np.log10(np.clip(kf[valid_ev], 1e-6, None))
+                                ss_t = float(np.sum((obs - obs.mean()) ** 2))
+                                row_f["r2"] = (
+                                    round(
+                                        1.0 - float(np.sum((obs - pred) ** 2)) / ss_t, 2
+                                    )
+                                    if ss_t > 1e-12
+                                    else None
+                                )
                         else:
-                            pred_k = row_f["a"] * np.clip(pf, 1e-6, None) ** row_f["b"]
-                        pred = np.log10(np.clip(pred_k, 1e-6, None))
-                        obs = np.log10(np.clip(kf, 1e-6, None))
-                        ss_t = float(np.sum((obs - obs.mean()) ** 2))
-                        row_f["r2"] = (
-                            round(1.0 - float(np.sum((obs - pred) ** 2)) / ss_t, 2)
-                            if ss_t > 1e-12
-                            else None
-                        )
+                            if saved_eq_type in (
+                                "semilog_exp",
+                                "semilog",
+                                "exponential",
+                            ):
+                                pred_k = row_f["a"] * (
+                                    10.0 ** np.clip(row_f["b"] * pf, -20.0, 20.0)
+                                )
+                            else:
+                                pred_k = (
+                                    row_f["a"] * np.clip(pf, 1e-6, None) ** row_f["b"]
+                                )
+                            pred = np.log10(np.clip(pred_k, 1e-6, None))
+                            obs = np.log10(np.clip(kf, 1e-6, None))
+                            ss_t = float(np.sum((obs - obs.mean()) ** 2))
+                            row_f["r2"] = (
+                                round(1.0 - float(np.sum((obs - pred) ** 2)) / ss_t, 2)
+                                if ss_t > 1e-12
+                                else None
+                            )
                         row_f["a"] = round(row_f["a"], 3)
                         row_f["b"] = round(row_f["b"], 3)
+                        if row_f["extra_coeffs"]:
+                            ec_summary = ", ".join(
+                                f"{pk}={round(float(cv), 4 if pk == 'DT' else 3)}"
+                                for pk, cv in row_f["extra_coeffs"].items()
+                            )
+                            row_f["source"] = f"{row_f['source']} [{ec_summary}]"
                     saved_flag_rows.append(row_f)
 
         if len(p_arr) >= 8:
@@ -3603,8 +3744,9 @@ def build_report_context(
             # Use TVDSS when stored (FPT-committed contacts); fall back to depth for legacy records.
             tvdss_val = getattr(r, "tvdss", None)
             cdepth_tvdss = (
-                round(float(tvdss_val), 1) if tvdss_val is not None else
-                (round(float(r.depth), 1) if r.depth is not None else None)
+                round(float(tvdss_val), 1)
+                if tvdss_val is not None
+                else (round(float(r.depth), 1) if r.depth is not None else None)
             )
             cdepth_md = round(float(r.depth), 1) if r.depth is not None else None
             mapped_z, was_mapped = _map_spatial_zone(wn, cdepth_tvdss, r.zone)
@@ -3617,8 +3759,8 @@ def build_report_context(
                 {
                     "well_name": wn,
                     "name": str(r.name),
-                    "depth": cdepth_tvdss,   # TVDss – used by all report comparisons
-                    "depth_md": cdepth_md,   # MDDF – preserved for display / log-track reference
+                    "depth": cdepth_tvdss,  # TVDss – used by all report comparisons
+                    "depth_md": cdepth_md,  # MDDF – preserved for display / log-track reference
                     "zone": mapped_z,
                     "contact_type": c_type,
                     "fault_block": str(r.fault_block) if r.fault_block else None,
@@ -3770,15 +3912,27 @@ def build_report_context(
     if fwl_val is None:
         # 3a. Try zone-specific FWL first (shfParams.fwlByZone keyed by zone name)
         saved_fwl_by_zone = saved_shf_inner.get("fwlByZone") or {}
-        if isinstance(saved_fwl_by_zone, dict) and saved_fwl_by_zone and resolved_target_zones:
+        if (
+            isinstance(saved_fwl_by_zone, dict)
+            and saved_fwl_by_zone
+            and resolved_target_zones
+        ):
             for tz in resolved_target_zones:
-                zone_fwl_cand = saved_fwl_by_zone.get(tz) or saved_fwl_by_zone.get(tz.upper())
+                zone_fwl_cand = saved_fwl_by_zone.get(tz) or saved_fwl_by_zone.get(
+                    tz.upper()
+                )
                 if zone_fwl_cand is not None:
                     zone_fwl_f = _safe_float(zone_fwl_cand, None)
-                    if zone_fwl_f is not None and np.isfinite(zone_fwl_f) and zone_fwl_f > 0:
+                    if (
+                        zone_fwl_f is not None
+                        and np.isfinite(zone_fwl_f)
+                        and zone_fwl_f > 0
+                    ):
                         if abs(zone_fwl_f - median_target_tvdss) <= 300.0:
                             fwl_val = round(zone_fwl_f, 1)
-                            fwl_basis_str = f"Project SHF Configuration (per-zone FWL for {tz})"
+                            fwl_basis_str = (
+                                f"Project SHF Configuration (per-zone FWL for {tz})"
+                            )
                             break
 
         # 3b. Global shfParams.fwl from workbench snapshot
@@ -3842,7 +3996,12 @@ def build_report_context(
             existing_shf_params = merged_configs.get("shf_params")
             if isinstance(existing_shf_params, dict):
                 existing_shf_params.update(
-                    {k: v for k, v in shf_params_patch.items() if k not in existing_shf_params or existing_shf_params[k] is None}
+                    {
+                        k: v
+                        for k, v in shf_params_patch.items()
+                        if k not in existing_shf_params
+                        or existing_shf_params[k] is None
+                    }
                 )
             else:
                 merged_configs["shf_params"] = shf_params_patch

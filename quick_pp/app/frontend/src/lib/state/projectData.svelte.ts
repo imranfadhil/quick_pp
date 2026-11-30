@@ -243,12 +243,24 @@ export type PhiKDataSource = 'core' | 'log';
 export type LogPoroCurve = 'PHIE' | 'PHIT';
 export type PermTransformFitScope = 'global' | 'per_rt';
 export type PermTransformEquationType = 'power_law' | 'semilog_exp';
+export type PermTransformExtraPredictor = 'VSHALE' | 'SWIRR' | 'DT';
+export interface PermTransformSavedFit {
+	a: number;
+	b: number;
+	c?: number | null;
+	extra_coeffs?: Record<string, number>;
+}
 export interface PermTransformFitEntry {
 	a: number;
 	b: number;
+	c?: number | null;
+	extra_coeffs?: Record<string, number>;
+	predictor_medians?: Record<string, number>;
 	r2: number | null;
+	r2_adj?: number | null;
 	rmse?: number | null;
 	count: number;
+	physical_warning?: boolean;
 }
 export type DrtMethod = 'fzi' | 'winland' | 'lucia' | 'vshale';
 export type DrtVshCurve = 'auto' | 'VSHALE' | 'VCLAY' | 'VSH_GR' | 'VSH_DN';
@@ -299,6 +311,9 @@ class ProjectDataState {
 	onPermTransformRecompute: (() => Promise<void> | void) | null = null;
 	permTransformFitScope = $state<PermTransformFitScope>('per_rt');
 	permTransformEquationType = $state<PermTransformEquationType>('power_law');
+	permTransformExtraPredictors = $state<PermTransformExtraPredictor[]>([]);
+	permTransformVshCurve = $state<DrtVshCurve>('auto');
+	permTransformConstrainPhysical = $state<boolean>(true);
 	drtMethod = $state<DrtMethod>('fzi');
 	fziCutoffs = $state<number[]>([0.5, 1.2, 2.5, 5.0]);
 	winlandCutoffs = $state<number[]>([0.5, 2.0, 5.0, 10.0]);
@@ -500,6 +515,11 @@ class ProjectDataState {
 		log_poro_curve?: LogPoroCurve;
 		fit_scope?: PermTransformFitScope;
 		equation_type?: PermTransformEquationType;
+		extra_predictors?: PermTransformExtraPredictor[];
+		vsh_curve?: string;
+		vsh_label?: string;
+		constrain_physical?: boolean;
+		predictor_labels?: Record<string, string>;
 		poro_label?: string;
 		perm_label?: string;
 		global_fit?: PermTransformFitEntry | null;
@@ -507,9 +527,15 @@ class ProjectDataState {
 		well_names: string[];
 		depths: number[];
 		zones?: (string | null)[];
-		phit: number[];
-		perm: number[];
+		phit: (number | null)[];
+		perm: (number | null)[];
 		log_phit?: (number | null)[];
+		vsh?: (number | null)[];
+		log_vsh?: (number | null)[];
+		swirr?: (number | null)[];
+		log_swirr?: (number | null)[];
+		dt?: (number | null)[];
+		log_dt?: (number | null)[];
 		phit_core?: (number | null)[];
 		perm_core?: (number | null)[];
 		rock_flags: (number | null)[];
@@ -517,6 +543,18 @@ class ProjectDataState {
 	} | null>(null);
 
 	shfParams = $state({
+		calibrationSource: 'scal' as 'scal' | 'pseudo_j',
+		pseudoJForm: 'leverett_pc' as 'leverett_pc' | 'height',
+		pseudoJPair: 'phie_swe' as 'phie_swe' | 'phit_swt',
+		pseudoJVshMax: 0.45,
+		pseudoJPhiMin: 0.03,
+		pseudoJPermMin: 0.01,
+		pseudoJSwMin: 0.03,
+		pseudoJSwMax: 0.92,
+		pseudoJHMin: 0.5,
+		pseudoJUseBinning: true,
+		pseudoJNBins: 25,
+		pseudoJOverlayScal: true,
 		model: 'leverett_j' as 'leverett_j' | 'skelt_harrison' | 'cuddy',
 		fitScope: 'per_rt' as 'global' | 'per_rt',
 		jSatMode: 'swn' as 'swn' | 'sw',
@@ -590,10 +628,13 @@ class ProjectDataState {
 	shfManualFitOverride = $state<boolean>(false);
 	permTransformManualEdits = $state<boolean>(false);
 	/** Restored manually-edited perm-transform fits, consumed by the next perm-transform run. */
-	permTransformSavedFits: Record<string, { a: number; b: number }> | null = null;
+	permTransformSavedFits: Record<string, PermTransformSavedFit> | null = null;
 	/** Restored SHF fits, consumed by the next SHF run when no in-memory SHF result exists. */
 	shfSavedFits: {
 		model: string;
+		calibration_source?: 'scal' | 'pseudo_j';
+		pseudo_j_form?: 'leverett_pc' | 'height';
+		pseudo_j_pair?: 'phie_swe' | 'phit_swt';
 		fit_scope?: 'global' | 'per_rt';
 		j_sat_mode: string;
 		fits: Record<string, any>;
@@ -670,6 +711,10 @@ class ProjectDataState {
 
 	shfResult = $state.raw<{
 		model?: 'leverett_j' | 'skelt_harrison' | 'cuddy';
+		calibration_source?: 'scal' | 'pseudo_j';
+		pseudo_j_form?: 'leverett_pc' | 'height';
+		pseudo_j_pair?: 'phie_swe' | 'phit_swt';
+		has_real_scal?: boolean;
 		fit_scope?: 'global' | 'per_rt';
 		j_sat_mode?: 'swn' | 'sw';
 		fits: Record<
@@ -680,8 +725,12 @@ class ProjectDataState {
 				c?: number;
 				d?: number;
 				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
 				r2?: number;
 				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
 			}
 		>;
 		fits_swn?: Record<
@@ -692,8 +741,12 @@ class ProjectDataState {
 				c?: number;
 				d?: number;
 				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
 				r2?: number;
 				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
 			}
 		>;
 		fits_sw?: Record<
@@ -704,8 +757,12 @@ class ProjectDataState {
 				c?: number;
 				d?: number;
 				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
 				r2?: number;
 				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
 			}
 		>;
 		fwl_by_zone?: Record<string, number>;
@@ -720,6 +777,7 @@ class ProjectDataState {
 			swn: number[];
 			swirr_calc?: number[];
 			j: number[];
+			j_height?: number[];
 			h: number[];
 			bvw: number[];
 			phit: number[];
@@ -734,6 +792,31 @@ class ProjectDataState {
 			fluid_systems?: string[];
 			excluded?: boolean[];
 		};
+		pseudo_j_data?: {
+			j: number[];
+			pc: number[];
+			h: number[];
+			sw: number[];
+			swn: number[];
+			swirr_calc?: number[];
+			poro: number[];
+			perm: number[];
+			rock_flags: number[];
+			well_names: string[];
+			depths: number[];
+			tvd?: number[];
+			zones?: string[];
+			binned_sw?: Array<{ rock_flag: number; sw: number; j: number; count: number }>;
+			binned_swn?: Array<{ rock_flag: number; sw: number; j: number; count: number }>;
+			total_valid_points?: number;
+			plotted_points?: number;
+			pair?: 'phie_swe' | 'phit_swt';
+			formulation?: 'leverett_pc' | 'height';
+			poro_col?: string;
+			sw_col?: string;
+			perm_col?: string;
+			warnings?: string[];
+		} | null;
 		well_names: string[];
 		depths: number[];
 		tvd?: (number | null)[];
@@ -964,6 +1047,26 @@ class ProjectDataState {
 	wellsWithPhitPhiK = $derived<WellSummaryItem[]>(
 		this.activeWells.filter((w) => this.wellHasLogPhiKFor(w, 'PHIT'))
 	);
+	wellsWithVsh = $derived<WellSummaryItem[]>(
+		this.activeWells.filter((w) => {
+			const curves = w.curves ?? (w as any).available_curves ?? [];
+			return ['VSHALE', 'VSH', 'VSH_GR', 'VSH_DN', 'VSH_TS', 'VCLAY', 'VCL'].some((c) =>
+				curves.includes(c)
+			);
+		})
+	);
+	wellsWithSwirr = $derived<WellSummaryItem[]>(
+		this.activeWells.filter((w) => {
+			const curves = w.curves ?? (w as any).available_curves ?? [];
+			return ['SWIRR', 'SWI', 'SW_IRR', 'SWIR'].some((c) => curves.includes(c));
+		})
+	);
+	wellsWithDt = $derived<WellSummaryItem[]>(
+		this.activeWells.filter((w) => {
+			const curves = w.curves ?? (w as any).available_curves ?? [];
+			return ['DT', 'DTC', 'DTCO', 'AC', 'DT4P'].some((c) => curves.includes(c));
+		})
+	);
 	totalCorePlugCount = $derived<number>(
 		this.activeWells.reduce(
 			(sum, w) => sum + (w.core_sample_count ?? w.core_samples_count ?? 0),
@@ -1027,12 +1130,26 @@ class ProjectDataState {
 			case 'perm-transform': {
 				const fits = this.permTransformResult?.fits;
 				const globalFit = this.permTransformResult?.global_fit;
-				const savedFits: Record<string, { a: number; b: number }> = {};
+				const savedFits: Record<string, PermTransformSavedFit> = {};
+				const serializeFit = (v: PermTransformFitEntry): PermTransformSavedFit => {
+					const out: PermTransformSavedFit = { a: Number(v.a), b: Number(v.b) };
+					if (v.extra_coeffs && Object.keys(v.extra_coeffs).length > 0) {
+						out.extra_coeffs = Object.fromEntries(
+							Object.entries(v.extra_coeffs)
+								.filter(([, cv]) => Number.isFinite(Number(cv)))
+								.map(([pk, cv]) => [pk, Number(cv)])
+						);
+					}
+					if (v.c !== undefined && v.c !== null && Number.isFinite(Number(v.c))) {
+						out.c = Number(v.c);
+					}
+					return out;
+				};
 				if (this.permTransformManualEdits) {
 					if (fits) {
 						for (const [k, v] of Object.entries(fits)) {
 							if (v && Number.isFinite(Number(v.a)) && Number.isFinite(Number(v.b))) {
-								savedFits[k] = { a: Number(v.a), b: Number(v.b) };
+								savedFits[k] = serializeFit(v);
 							}
 						}
 					}
@@ -1041,7 +1158,7 @@ class ProjectDataState {
 						Number.isFinite(Number(globalFit.a)) &&
 						Number.isFinite(Number(globalFit.b))
 					) {
-						savedFits['global'] = { a: Number(globalFit.a), b: Number(globalFit.b) };
+						savedFits['global'] = serializeFit(globalFit);
 					}
 				}
 				return {
@@ -1049,6 +1166,9 @@ class ProjectDataState {
 					permTransformLogPoroCurve: this.permTransformLogPoroCurve,
 					permTransformFitScope: this.permTransformFitScope,
 					permTransformEquationType: this.permTransformEquationType,
+					permTransformExtraPredictors: clone(this.permTransformExtraPredictors),
+					permTransformVshCurve: this.permTransformVshCurve,
+					permTransformConstrainPhysical: this.permTransformConstrainPhysical,
 					manualEdits: this.permTransformManualEdits,
 					fits:
 						this.permTransformManualEdits && Object.keys(savedFits).length > 0
@@ -1073,6 +1193,12 @@ class ProjectDataState {
 						sr?.fits && Object.keys(sr.fits).length > 0
 							? {
 									model: sr.model ?? this.shfParams.model,
+									calibration_source:
+										sr.calibration_source ?? this.shfParams.calibrationSource,
+									pseudo_j_form:
+										sr.pseudo_j_form ?? this.shfParams.pseudoJForm,
+									pseudo_j_pair:
+										sr.pseudo_j_pair ?? this.shfParams.pseudoJPair,
 									fit_scope: sr.fit_scope ?? this.shfParams.fitScope ?? 'per_rt',
 									j_sat_mode: sr.j_sat_mode ?? this.shfParams.jSatMode,
 									fits: clone(sr.fits)
@@ -1103,7 +1229,10 @@ class ProjectDataState {
 						'permTransformDataSource',
 						'permTransformLogPoroCurve',
 						'permTransformFitScope',
-						'permTransformEquationType'
+						'permTransformEquationType',
+						'permTransformExtraPredictors',
+						'permTransformVshCurve',
+						'permTransformConstrainPhysical'
 					],
 					p
 				);
@@ -1363,6 +1492,9 @@ class ProjectDataState {
 	async resetPermTransform(clearWellCurves: boolean = false): Promise<void> {
 		this.permTransformFitScope = 'per_rt';
 		this.permTransformEquationType = 'power_law';
+		this.permTransformExtraPredictors = [];
+		this.permTransformVshCurve = 'auto';
+		this.permTransformConstrainPhysical = true;
 		this.permTransformManualEdits = false;
 		this.permTransformSavedFits = null;
 		this.permTransformResult = null;
@@ -1411,6 +1543,18 @@ class ProjectDataState {
 
 	/** Reset SHF model parameters, Leverett-J fits, and FWL datum (optionally clearing SHF / SW_SHF curves). */
 	async resetShf(clearWellCurves: boolean = false): Promise<void> {
+		this.shfParams.calibrationSource = 'scal';
+		this.shfParams.pseudoJForm = 'leverett_pc';
+		this.shfParams.pseudoJPair = 'phie_swe';
+		this.shfParams.pseudoJVshMax = 0.45;
+		this.shfParams.pseudoJPhiMin = 0.03;
+		this.shfParams.pseudoJPermMin = 0.01;
+		this.shfParams.pseudoJSwMin = 0.03;
+		this.shfParams.pseudoJSwMax = 0.92;
+		this.shfParams.pseudoJHMin = 0.5;
+		this.shfParams.pseudoJUseBinning = true;
+		this.shfParams.pseudoJNBins = 25;
+		this.shfParams.pseudoJOverlayScal = true;
 		this.shfParams.model = 'leverett_j';
 		this.shfParams.fitScope = 'per_rt';
 		this.shfParams.jSatMode = 'swn';
@@ -2483,6 +2627,7 @@ class ProjectDataState {
 	}
 
 	recomputeScalFitsFromPlugs(resetFits: boolean = true) {
+		if (this.shfParams.calibrationSource === 'pseudo_j') return;
 		const sr = this.swirrResult;
 		if (!sr || !Array.isArray(sr.plugs) || sr.plugs.length === 0) return;
 
@@ -3535,6 +3680,9 @@ class ProjectDataState {
 			this.permTransformDataSource = defaultSrc;
 			this.permTransformFitScope = 'per_rt';
 			this.permTransformEquationType = 'power_law';
+			this.permTransformExtraPredictors = [];
+			this.permTransformVshCurve = 'auto';
+			this.permTransformConstrainPhysical = true;
 			this.permTransformManualEdits = false;
 			// Saved multi-well parameters (applied on exact zone match) override these defaults
 			await this.loadProjectModuleParams(pidStr);

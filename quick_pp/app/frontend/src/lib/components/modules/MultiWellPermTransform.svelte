@@ -5,30 +5,29 @@
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import {
 		projectData,
+		type DrtVshCurve,
 		type LogPoroCurve,
 		type PermTransformEquationType,
+		type PermTransformExtraPredictor,
 		type PermTransformFitEntry,
 		type PermTransformFitScope,
+		type PermTransformSavedFit,
 		type PhiKDataSource
 	} from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtNum } from '$lib/utils/formatters';
+	import {
+		evalPermTransformEquation,
+		formatPermFormulaBadge,
+		getFitExtraCoeffs,
+		hasPhysicalSignWarning,
+		PERM_EXTRA_PREDICTOR_ORDER,
+		PERM_PREDICTOR_SHORT_LABEL
+	} from '$lib/utils/permTransform';
 	import { getRockTypeColor } from '$lib/utils/petrophysicsColors';
 
 	// Manual-edit flag lives in shared project state so it is saved/restored with project parameters
-
-	function evalPermEquation(
-		phi: number,
-		a: number,
-		b: number,
-		eqType: PermTransformEquationType
-	): number {
-		if (eqType === 'semilog_exp') {
-			return a * Math.pow(10, Math.max(-20, Math.min(20, b * phi)));
-		}
-		return a * Math.pow(phi, b);
-	}
 
 	function formatInputCoeffA(a: number, eqType: PermTransformEquationType): number {
 		if (!Number.isFinite(a)) return eqType === 'semilog_exp' ? 0.05 : 100;
@@ -53,22 +52,49 @@
 		permVals: number[],
 		aVal: number,
 		bVal: number,
-		eqType: PermTransformEquationType
-	): { r2: number | null; rmse: number | null; count: number } {
+		eqType: PermTransformEquationType,
+		extraPreds: readonly PermTransformExtraPredictor[] = [],
+		extraCoeffs: Record<string, number> = {},
+		extraSeries: Partial<Record<PermTransformExtraPredictor, (number | null)[]>> = {}
+	): { r2: number | null; r2_adj: number | null; rmse: number | null; count: number } {
 		const logTrue: number[] = [];
 		const logPred: number[] = [];
 		for (let i = 0; i < phitVals.length; i++) {
 			const p = phitVals[i];
 			const k = permVals[i];
-			if (Number.isFinite(p) && p > 0 && Number.isFinite(k) && k > 0) {
-				const pred = Math.max(1e-6, evalPermEquation(p, aVal, bVal, eqType));
-				logTrue.push(Math.log10(Math.max(1e-6, k)));
-				logPred.push(Math.log10(pred));
+			if (!Number.isFinite(p) || p <= 0 || !Number.isFinite(k) || k <= 0) continue;
+			const rowExtra: Partial<Record<PermTransformExtraPredictor, number | null>> = {};
+			let extraOk = true;
+			for (const ep of extraPreds) {
+				const v = extraSeries[ep]?.[i] ?? null;
+				if (v === null || v === undefined || !Number.isFinite(v)) {
+					extraOk = false;
+					break;
+				}
+				if ((ep === 'SWIRR' || ep === 'DT') && v <= 0) {
+					extraOk = false;
+					break;
+				}
+				rowExtra[ep] = v;
 			}
+			if (!extraOk) continue;
+			const predRaw = evalPermTransformEquation(
+				p,
+				aVal,
+				bVal,
+				eqType,
+				extraPreds,
+				extraCoeffs,
+				rowExtra
+			);
+			if (predRaw === null || !Number.isFinite(predRaw)) continue;
+			const pred = Math.max(1e-6, predRaw);
+			logTrue.push(Math.log10(Math.max(1e-6, k)));
+			logPred.push(Math.log10(pred));
 		}
 		const count = logTrue.length;
 		if (count < 2) {
-			return { r2: null, rmse: null, count };
+			return { r2: null, r2_adj: null, rmse: null, count };
 		}
 		const meanTrue = logTrue.reduce((acc, v) => acc + v, 0) / count;
 		let ssRes = 0;
@@ -77,12 +103,23 @@
 			ssRes += Math.pow(logTrue[i] - logPred[i], 2);
 			ssTot += Math.pow(logTrue[i] - meanTrue, 2);
 		}
-		const r2 = ssTot > 1e-12 ? Number((1.0 - ssRes / ssTot).toFixed(4)) : 0.0;
+		const r2Raw = ssTot > 1e-12 ? 1.0 - ssRes / ssTot : 0.0;
+		const r2 = Number(r2Raw.toFixed(4));
+		const nPred = 1 + extraPreds.length;
+		const r2_adj =
+			count > nPred + 1 && ssTot > 1e-12
+				? Number((1.0 - (1.0 - r2Raw) * ((count - 1) / (count - nPred - 1))).toFixed(4))
+				: r2;
 		const rmse = Number(Math.sqrt(ssRes / count).toFixed(4));
-		return { r2, rmse, count };
+		return { r2, r2_adj, rmse, count };
 	}
 
-	function recomputeR2AndActiveWellPreview(targetKey: string, aVal: number, bVal: number) {
+	function recomputeR2AndActiveWellPreview(
+		targetKey: string,
+		aVal: number,
+		bVal: number,
+		extraCoeffsInput?: Record<string, number>
+	) {
 		const res = projectData.permTransformResult;
 		if (!res) return;
 
@@ -90,14 +127,35 @@
 			res.equation_type ?? projectData.permTransformEquationType ?? 'power_law';
 		const fitScope: PermTransformFitScope =
 			res.fit_scope ?? projectData.permTransformFitScope ?? 'per_rt';
+		const activeExtraPreds: PermTransformExtraPredictor[] =
+			res.extra_predictors ?? projectData.permTransformExtraPredictors ?? [];
+		const isMultivariate = activeExtraPreds.length > 0;
 		const isGlobalEdit = targetKey === 'global' || fitScope === 'global';
+
+		const baseTargetFit = isGlobalEdit
+			? (res.global_fit ?? Object.values(res.fits)[0])
+			: res.fits[targetKey];
+		const nextExtraCoeffs: Record<string, number> = isMultivariate
+			? {
+					...getFitExtraCoeffs(baseTargetFit, activeExtraPreds),
+					...(extraCoeffsInput ?? {})
+				}
+			: {};
+		const physWarn = hasPhysicalSignWarning(bVal, nextExtraCoeffs);
 
 		let nextGlobalFit: PermTransformFitEntry | null = res.global_fit ?? null;
 		let nextFits: Record<string, PermTransformFitEntry> = { ...res.fits };
 
+		const scatterVsh = res.vsh ?? res.log_vsh ?? [];
+		const scatterSwirr = res.swirr ?? res.log_swirr ?? [];
+		const scatterDt = res.dt ?? res.log_dt ?? [];
+
 		if (isGlobalEdit) {
 			const gPhit: number[] = [];
 			const gPerm: number[] = [];
+			const gVsh: (number | null)[] = [];
+			const gSwirr: (number | null)[] = [];
+			const gDt: (number | null)[] = [];
 			const hasPositiveRf = res.rock_flags.some(
 				(r) => typeof r === 'number' && Number.isFinite(r) && r >= 1
 			);
@@ -106,60 +164,124 @@
 				const p = res.phit[i];
 				const k = res.perm[i];
 				const inRes = hasPositiveRf ? r !== null && r >= 1 : r !== 0;
-				if (inRes && Number.isFinite(p) && p > 0 && Number.isFinite(k) && k > 0) {
+				if (
+					inRes &&
+					p !== null &&
+					Number.isFinite(p) &&
+					p > 0 &&
+					k !== null &&
+					Number.isFinite(k) &&
+					k > 0
+				) {
 					gPhit.push(p);
 					gPerm.push(k);
+					gVsh.push(scatterVsh[i] ?? null);
+					gSwirr.push(scatterSwirr[i] ?? null);
+					gDt.push(scatterDt[i] ?? null);
 				}
 			}
-			const stats = computeLogMetrics(gPhit, gPerm, aVal, bVal, eqType);
+			const stats = computeLogMetrics(
+				gPhit,
+				gPerm,
+				aVal,
+				bVal,
+				eqType,
+				activeExtraPreds,
+				nextExtraCoeffs,
+				{ VSHALE: gVsh, SWIRR: gSwirr, DT: gDt }
+			);
 			const updatedGlobal: PermTransformFitEntry = {
+				...(res.global_fit ?? {}),
 				a: aVal,
 				b: bVal,
+				c: isMultivariate && 'VSHALE' in nextExtraCoeffs ? nextExtraCoeffs['VSHALE'] : undefined,
+				extra_coeffs: isMultivariate ? { ...nextExtraCoeffs } : undefined,
 				r2: stats.r2 ?? res.global_fit?.r2 ?? null,
+				r2_adj: stats.r2_adj ?? res.global_fit?.r2_adj ?? null,
 				rmse: stats.rmse ?? res.global_fit?.rmse ?? null,
-				count: stats.count || (res.global_fit?.count ?? 0)
+				count: stats.count || (res.global_fit?.count ?? 0),
+				physical_warning: physWarn
 			};
 			nextGlobalFit = updatedGlobal;
 			const rfKeys = Object.keys(nextFits).filter((k) => Number(k) >= 1);
 			if (rfKeys.length === 0) {
 				nextFits['1'] = { ...updatedGlobal };
 			} else {
-				nextFits = Object.fromEntries(
-					rfKeys.map((k) => [k, { ...updatedGlobal }])
-				);
+				nextFits = Object.fromEntries(rfKeys.map((k) => [k, { ...updatedGlobal }]));
 			}
 		} else {
 			const rfNum = Number(targetKey);
 			const rfPhit: number[] = [];
 			const rfPerm: number[] = [];
+			const rfVsh: (number | null)[] = [];
+			const rfSwirr: (number | null)[] = [];
+			const rfDt: (number | null)[] = [];
 			for (let i = 0; i < res.phit.length; i++) {
 				const r = res.rock_flags[i];
 				const p = res.phit[i];
 				const k = res.perm[i];
-				if (r === rfNum && Number.isFinite(p) && p > 0 && Number.isFinite(k) && k > 0) {
+				if (
+					r === rfNum &&
+					p !== null &&
+					Number.isFinite(p) &&
+					p > 0 &&
+					k !== null &&
+					Number.isFinite(k) &&
+					k > 0
+				) {
 					rfPhit.push(p);
 					rfPerm.push(k);
+					rfVsh.push(scatterVsh[i] ?? null);
+					rfSwirr.push(scatterSwirr[i] ?? null);
+					rfDt.push(scatterDt[i] ?? null);
 				}
 			}
-			const stats = computeLogMetrics(rfPhit, rfPerm, aVal, bVal, eqType);
+			const stats = computeLogMetrics(
+				rfPhit,
+				rfPerm,
+				aVal,
+				bVal,
+				eqType,
+				activeExtraPreds,
+				nextExtraCoeffs,
+				{ VSHALE: rfVsh, SWIRR: rfSwirr, DT: rfDt }
+			);
 			nextFits = {
 				...nextFits,
 				[targetKey]: {
 					...nextFits[targetKey],
 					a: aVal,
 					b: bVal,
+					c:
+						isMultivariate && 'VSHALE' in nextExtraCoeffs
+							? nextExtraCoeffs['VSHALE']
+							: undefined,
+					extra_coeffs: isMultivariate ? { ...nextExtraCoeffs } : undefined,
 					r2: stats.r2 ?? nextFits[targetKey]?.r2 ?? null,
+					r2_adj: stats.r2_adj ?? nextFits[targetKey]?.r2_adj ?? null,
 					rmse: stats.rmse ?? nextFits[targetKey]?.rmse ?? null,
-					count: stats.count || (nextFits[targetKey]?.count ?? 0)
+					count: stats.count || (nextFits[targetKey]?.count ?? 0),
+					physical_warning: physWarn
 				}
 			};
 		}
 
 		const logPhitArr = res.log_phit ?? res.phit;
+		const logVshArr = res.log_vsh ?? res.vsh ?? [];
+		const logSwirrArr = res.log_swirr ?? res.swirr ?? [];
+		const logDtArr = res.log_dt ?? res.dt ?? [];
+
 		const nextPermPred = logPhitArr.map((p, idx) => {
 			const r = res.rock_flags[idx];
 			if (r === 0) return null;
 			if (p === null || p === undefined || !Number.isFinite(p) || p <= 0) return null;
+			const rowExtra = isMultivariate
+				? {
+						VSHALE: logVshArr[idx] ?? null,
+						SWIRR: logSwirrArr[idx] ?? null,
+						DT: logDtArr[idx] ?? null
+					}
+				: null;
 			if (fitScope === 'global') {
 				if (
 					projectData.drtIncludeNonReservoir &&
@@ -170,13 +292,29 @@
 				}
 				const gf = nextGlobalFit ?? Object.values(nextFits)[0];
 				if (!gf) return null;
-				const kPred = evalPermEquation(p, gf.a, gf.b, eqType);
-				return Number.isFinite(kPred) ? Number(kPred.toFixed(6)) : null;
+				const kPred = evalPermTransformEquation(
+					p,
+					gf.a,
+					gf.b,
+					eqType,
+					activeExtraPreds,
+					getFitExtraCoeffs(gf, activeExtraPreds),
+					rowExtra
+				);
+				return kPred !== null && Number.isFinite(kPred) ? Number(kPred.toFixed(6)) : null;
 			}
 			const f = r !== null && r !== undefined && r >= 1 ? nextFits[String(r)] : undefined;
 			if (f) {
-				const kPred = evalPermEquation(p, f.a, f.b, eqType);
-				return Number.isFinite(kPred) ? Number(kPred.toFixed(6)) : null;
+				const kPred = evalPermTransformEquation(
+					p,
+					f.a,
+					f.b,
+					eqType,
+					activeExtraPreds,
+					getFitExtraCoeffs(f, activeExtraPreds),
+					rowExtra
+				);
+				return kPred !== null && Number.isFinite(kPred) ? Number(kPred.toFixed(6)) : null;
 			}
 			return null;
 		});
@@ -210,7 +348,11 @@
 		}
 	}
 
-	function handleFitParamInput(targetKey: string, field: 'a' | 'b', rawValue: string) {
+	function handleFitParamInput(
+		targetKey: string,
+		field: 'a' | 'b' | PermTransformExtraPredictor,
+		rawValue: string
+	) {
 		const res = projectData.permTransformResult;
 		if (!res) return;
 		const parsed = parseFloat(rawValue);
@@ -221,9 +363,18 @@
 				: res.fits[targetKey];
 		if (!baseFit) return;
 		projectData.permTransformManualEdits = true;
-		const nextA = field === 'a' ? Math.max(1e-8, parsed) : baseFit.a;
-		const nextB = field === 'b' ? parsed : baseFit.b;
-		recomputeR2AndActiveWellPreview(targetKey, nextA, nextB);
+		const activeExtraPreds = res.extra_predictors ?? projectData.permTransformExtraPredictors ?? [];
+		const baseExtra = getFitExtraCoeffs(baseFit, activeExtraPreds);
+		if (field === 'a' || field === 'b') {
+			const nextA = field === 'a' ? Math.max(1e-12, parsed) : baseFit.a;
+			const nextB = field === 'b' ? parsed : baseFit.b;
+			recomputeR2AndActiveWellPreview(targetKey, nextA, nextB, baseExtra);
+		} else {
+			recomputeR2AndActiveWellPreview(targetKey, baseFit.a, baseFit.b, {
+				...baseExtra,
+				[field]: parsed
+			});
+		}
 	}
 
 	function copyPermFitParams(targetRf: string, sourceKey: string) {
@@ -232,7 +383,13 @@
 		const src = sourceKey === 'global' ? res.global_fit : res.fits[sourceKey];
 		if (!src) return;
 		projectData.permTransformManualEdits = true;
-		recomputeR2AndActiveWellPreview(targetRf, src.a, src.b);
+		const activeExtraPreds = res.extra_predictors ?? projectData.permTransformExtraPredictors ?? [];
+		recomputeR2AndActiveWellPreview(
+			targetRf,
+			src.a,
+			src.b,
+			getFitExtraCoeffs(src, activeExtraPreds)
+		);
 	}
 
 	function selectEquationType(eq: PermTransformEquationType) {
@@ -247,6 +404,53 @@
 		projectData.permTransformManualEdits = false;
 		projectData.permTransformSavedFits = null;
 		if (projectData.permTransformResult) {
+			void executePermTransform(false);
+		}
+	}
+
+	function selectPredictorMode(mode: 'univariate' | 'multivariate') {
+		const currentlyMulti = projectData.permTransformExtraPredictors.length > 0;
+		if ((mode === 'multivariate') === currentlyMulti) return;
+		projectData.permTransformExtraPredictors = mode === 'multivariate' ? ['VSHALE'] : [];
+		projectData.permTransformManualEdits = false;
+		projectData.permTransformSavedFits = null;
+		if (projectData.permTransformResult && !projectData.isComputingMultiWell) {
+			void executePermTransform(false);
+		}
+	}
+
+	function toggleExtraPredictor(pred: PermTransformExtraPredictor) {
+		const current = new Set(projectData.permTransformExtraPredictors);
+		if (current.has(pred)) {
+			current.delete(pred);
+		} else {
+			current.add(pred);
+		}
+		projectData.permTransformExtraPredictors = PERM_EXTRA_PREDICTOR_ORDER.filter((p) =>
+			current.has(p)
+		);
+		projectData.permTransformManualEdits = false;
+		projectData.permTransformSavedFits = null;
+		if (projectData.permTransformResult && !projectData.isComputingMultiWell) {
+			void executePermTransform(false);
+		}
+	}
+
+	function selectVshCurve(curve: DrtVshCurve) {
+		if (projectData.permTransformVshCurve === curve) return;
+		projectData.permTransformVshCurve = curve;
+		projectData.permTransformManualEdits = false;
+		projectData.permTransformSavedFits = null;
+		if (projectData.permTransformResult && !projectData.isComputingMultiWell) {
+			void executePermTransform(false);
+		}
+	}
+
+	function toggleConstrainPhysical() {
+		projectData.permTransformConstrainPhysical = !projectData.permTransformConstrainPhysical;
+		projectData.permTransformManualEdits = false;
+		projectData.permTransformSavedFits = null;
+		if (projectData.permTransformResult && !projectData.isComputingMultiWell) {
 			void executePermTransform(false);
 		}
 	}
@@ -282,6 +486,8 @@
 			: projectData.wellsWithPhitPhiK.length
 	);
 
+	let isMultivariateSelected = $derived(projectData.permTransformExtraPredictors.length > 0);
+
 	onMount(() => {
 		const recompute = () => executePermTransform(false);
 		projectData.onPermTransformRecompute = recompute;
@@ -298,6 +504,11 @@
 		projectData.error = null;
 		const requestedScope = projectData.permTransformFitScope;
 		const requestedEq = projectData.permTransformEquationType;
+		const requestedExtraPreds: PermTransformExtraPredictor[] = [
+			...projectData.permTransformExtraPredictors
+		];
+		const requestedVshCurve = projectData.permTransformVshCurve;
+		const requestedConstrain = projectData.permTransformConstrainPhysical;
 		try {
 			// Restored manually-edited fits (from saved project params) are used once on the next run
 			const restoredFits =
@@ -306,21 +517,25 @@
 					: null;
 			projectData.permTransformSavedFits = null;
 
-			let customFits: Record<string, { a: number; b: number }> | null = null;
+			const packFitEntry = (v: PermTransformFitEntry): PermTransformSavedFit => {
+				const out: PermTransformSavedFit = { a: Number(v.a), b: Number(v.b) };
+				if (requestedExtraPreds.length > 0) {
+					const ec = getFitExtraCoeffs(v, requestedExtraPreds);
+					out.extra_coeffs = ec;
+					if ('VSHALE' in ec) out.c = ec['VSHALE'];
+				}
+				return out;
+			};
+
+			let customFits: Record<string, PermTransformSavedFit> | null = null;
 			if (useCurrentFits && projectData.permTransformResult) {
-				const entries: Array<[string, { a: number; b: number }]> = [];
+				const entries: Array<[string, PermTransformSavedFit]> = [];
 				if (projectData.permTransformResult.global_fit) {
-					entries.push([
-						'global',
-						{
-							a: Number(projectData.permTransformResult.global_fit.a),
-							b: Number(projectData.permTransformResult.global_fit.b)
-						}
-					]);
+					entries.push(['global', packFitEntry(projectData.permTransformResult.global_fit)]);
 				}
 				for (const [k, v] of Object.entries(projectData.permTransformResult.fits || {})) {
 					if (Number(k) >= 1 && v) {
-						entries.push([k, { a: Number(v.a), b: Number(v.b) }]);
+						entries.push([k, packFitEntry(v)]);
 					}
 				}
 				customFits = entries.length > 0 ? Object.fromEntries(entries) : null;
@@ -346,6 +561,9 @@
 						log_poro_curve: projectData.permTransformLogPoroCurve,
 						fit_scope: requestedScope,
 						equation_type: requestedEq,
+						extra_predictors: requestedExtraPreds,
+						vsh_curve: requestedVshCurve,
+						constrain_physical: requestedConstrain,
 						cutoffs: [...projectData.activeDrtCutoffs].sort((a, b) => a - b),
 						include_non_reservoir: projectData.drtIncludeNonReservoir,
 						non_res_phit_cutoff: projectData.drtNonResPhitCutoff,
@@ -372,6 +590,9 @@
 				((data as any).fit_scope as PermTransformFitScope) ?? requestedScope;
 			const activeEq: PermTransformEquationType =
 				((data as any).equation_type as PermTransformEquationType) ?? requestedEq;
+			const activeExtraPreds: PermTransformExtraPredictor[] =
+				(((data as any).extra_predictors as PermTransformExtraPredictor[] | undefined) ??
+					requestedExtraPreds);
 			const rawFits = (data.fits ?? {}) as Record<string, PermTransformFitEntry>;
 			const fitsMap = Object.fromEntries(
 				Object.entries(rawFits).filter(([k]) => Number(k) >= 1)
@@ -385,6 +606,12 @@
 			const phitArr = [...(data.data?.phit ?? [])];
 			const permArr = [...(data.data?.perm ?? [])];
 			const logPhitArr: (number | null)[] = [...((data.data as any)?.log_phit ?? phitArr)];
+			const vshArr: (number | null)[] = [...((data.data as any)?.vsh ?? [])];
+			const logVshArr: (number | null)[] = [...((data.data as any)?.log_vsh ?? vshArr)];
+			const swirrArr: (number | null)[] = [...((data.data as any)?.swirr ?? [])];
+			const logSwirrArr: (number | null)[] = [...((data.data as any)?.log_swirr ?? swirrArr)];
+			const dtArr: (number | null)[] = [...((data.data as any)?.dt ?? [])];
+			const logDtArr: (number | null)[] = [...((data.data as any)?.log_dt ?? dtArr)];
 			const rfArr: (number | null)[] = [...(data.data?.rock_flags ?? [])];
 			let ptArr: (number | null)[] = [
 				...((data.data as any)?.perm_pred ?? (data.data as any)?.perm_trans ?? [])
@@ -450,12 +677,7 @@
 								: r !== null && r !== undefined && r >= 1
 									? fitsMap[String(r)]
 									: undefined;
-						if (
-							f &&
-							typeof p === 'number' &&
-							Number.isFinite(p) &&
-							p > 0
-						) {
+						if (f && typeof p === 'number' && Number.isFinite(p) && p > 0) {
 							if (
 								activeScope === 'global' &&
 								projectData.drtIncludeNonReservoir &&
@@ -468,8 +690,27 @@
 								ptArr[i] === null ||
 								ptArr[i] === undefined
 							) {
-								const kPred = evalPermEquation(p, f.a, f.b, activeEq);
-								ptArr[i] = Number.isFinite(kPred) ? Number(kPred.toFixed(6)) : null;
+								const rowExtra =
+									activeExtraPreds.length > 0
+										? {
+												VSHALE: logVshArr[i] ?? null,
+												SWIRR: logSwirrArr[i] ?? null,
+												DT: logDtArr[i] ?? null
+											}
+										: null;
+								const kPred = evalPermTransformEquation(
+									p,
+									f.a,
+									f.b,
+									activeEq,
+									activeExtraPreds,
+									getFitExtraCoeffs(f, activeExtraPreds),
+									rowExtra
+								);
+								ptArr[i] =
+									kPred !== null && Number.isFinite(kPred)
+										? Number(kPred.toFixed(6))
+										: null;
 							}
 						}
 					}
@@ -486,7 +727,17 @@
 				log_poro_curve: activeLogPoro,
 				fit_scope: activeScope,
 				equation_type: activeEq,
-				poro_label: (data as any).poro_label ?? (activeSrc === 'log' ? activeLogPoro : 'CPORE'),
+				extra_predictors: activeExtraPreds,
+				vsh_curve: (data as any).vsh_curve ?? requestedVshCurve,
+				vsh_label: (data as any).vsh_label ?? 'VSHALE',
+				constrain_physical:
+					typeof (data as any).constrain_physical === 'boolean'
+						? (data as any).constrain_physical
+						: requestedConstrain,
+				predictor_labels: (data as any).predictor_labels ?? undefined,
+				poro_label:
+					(data as any).poro_label ??
+					(activeExtraPreds.length > 0 || activeSrc === 'log' ? activeLogPoro : 'CPORE'),
 				perm_label: (data as any).perm_label ?? (activeSrc === 'log' ? 'PERM' : 'CPERM'),
 				global_fit: globalFit,
 				fits: fitsMap,
@@ -496,6 +747,12 @@
 				phit: phitArr,
 				perm: permArr,
 				log_phit: logPhitArr,
+				vsh: vshArr,
+				log_vsh: logVshArr,
+				swirr: swirrArr,
+				log_swirr: logSwirrArr,
+				dt: dtArr,
+				log_dt: logDtArr,
 				phit_core: [...(((data.data as any)?.phit_core ?? []) as (number | null)[])],
 				perm_core: [...(((data.data as any)?.perm_core ?? []) as (number | null)[])],
 				rock_flags: rfArr,
@@ -533,10 +790,19 @@
 	let activeEqFormula = $derived.by(() => {
 		const isCore = projectData.permTransformDataSource === 'core';
 		const kSym = isCore ? 'CPERM' : 'PERM';
-		const pSym = isCore ? 'CPORE' : projectData.permTransformLogPoroCurve;
-		return projectData.permTransformEquationType === 'semilog_exp'
-			? `${kSym} = a · 10^(b·${pSym})`
-			: `${kSym} = a · ${pSym}^b`;
+		const pSym =
+			isCore && !isMultivariateSelected ? 'CPORE' : projectData.permTransformLogPoroCurve;
+		const vshLbl =
+			projectData.permTransformVshCurve === 'auto'
+				? (projectData.permTransformResult?.vsh_label ?? 'Vsh')
+				: projectData.permTransformVshCurve;
+		return formatPermFormulaBadge(
+			kSym,
+			pSym,
+			projectData.permTransformEquationType,
+			projectData.permTransformExtraPredictors,
+			vshLbl
+		);
 	});
 </script>
 
@@ -557,7 +823,7 @@
 						Regression Function
 					</span>
 					<div class="grid grid-cols-2 gap-1">
-						{#each [['power_law', 'Power-Law (a · Φ^b)'], ['semilog_exp', 'Semi-Log Exp (a · 10^(b·Φ))']] as [eqKey, eqLbl]}
+						{#each [['power_law', isMultivariateSelected ? 'Power-Log (a · Φ^b · …)' : 'Power-Law (a · Φ^b)'], ['semilog_exp', isMultivariateSelected ? 'Semi-Log Linear (a · 10^(b·Φ + …))' : 'Semi-Log Exp (a · 10^(b·Φ))']] as [eqKey, eqLbl]}
 							<button
 								type="button"
 								onclick={() => selectEquationType(eqKey as PermTransformEquationType)}
@@ -570,6 +836,120 @@
 							</button>
 						{/each}
 					</div>
+				</div>
+
+				<!-- Predictor Mode (Porosity Only vs Multivariate Log-Linear) -->
+				<div>
+					<span
+						class="mb-1 block text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
+					>
+						Predictor Mode
+					</span>
+					<div class="grid grid-cols-2 gap-1">
+						<button
+							type="button"
+							onclick={() => selectPredictorMode('univariate')}
+							class="h-6 rounded-sm border px-1.5 text-[10px] font-medium transition-colors {!isMultivariateSelected
+								? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
+						>
+							Porosity Only (Φ)
+						</button>
+						<button
+							type="button"
+							onclick={() => selectPredictorMode('multivariate')}
+							class="h-6 rounded-sm border px-1.5 text-[10px] font-medium transition-colors {isMultivariateSelected
+								? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
+						>
+							Multivariate (+ Vsh / Swirr / DT)
+						</button>
+					</div>
+
+					{#if isMultivariateSelected}
+						<div
+							class="mt-1.5 space-y-1.5 rounded-xs border border-blue-200/80 bg-blue-50/35 p-1.5"
+						>
+							<div class="flex items-center justify-between text-[9px]">
+								<span class="font-semibold text-[var(--text-primary)]">
+									Auxiliary Log Predictors:
+								</span>
+								<span class="mono-num text-[var(--text-muted)]">
+									log₁₀(K) linear terms
+								</span>
+							</div>
+							<div class="grid grid-cols-3 gap-1">
+								{#each [
+									{
+										key: 'VSHALE' as PermTransformExtraPredictor,
+										label: 'Vshale',
+										term: '10^(c·Vsh)',
+										wells: projectData.wellsWithVsh.length
+									},
+									{
+										key: 'SWIRR' as PermTransformExtraPredictor,
+										label: 'Swirr',
+										term: 'Swirr^c',
+										wells: projectData.wellsWithSwirr.length
+									},
+									{
+										key: 'DT' as PermTransformExtraPredictor,
+										label: 'Sonic DT',
+										term: '10^(c·DT)',
+										wells: projectData.wellsWithDt.length
+									}
+								] as pOpt (pOpt.key)}
+									{@const isChecked = projectData.permTransformExtraPredictors.includes(pOpt.key)}
+									<button
+										type="button"
+										onclick={() => toggleExtraPredictor(pOpt.key)}
+										class="flex flex-col items-start rounded-xs border px-1.5 py-1 text-left transition-colors {isChecked
+											? 'border-[var(--accent-primary)] bg-white font-semibold text-[var(--accent-primary)] shadow-2xs'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] hover:bg-white'}"
+									>
+										<div class="flex w-full items-center justify-between text-[9.5px]">
+											<span>{isChecked ? '✓ ' : ''}{pOpt.label}</span>
+										</div>
+										<span class="mono-num text-[8px] opacity-75">
+											{pOpt.term} · {pOpt.wells}/{projectData.activeWells.length}w
+										</span>
+									</button>
+								{/each}
+							</div>
+
+							<div class="flex flex-wrap items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
+								{#if projectData.permTransformExtraPredictors.includes('VSHALE')}
+									<label class="flex items-center gap-1 text-[var(--text-secondary)]">
+										<span>Vsh Curve:</span>
+										<select
+											value={projectData.permTransformVshCurve}
+											onchange={(e) =>
+												selectVshCurve(e.currentTarget.value as DrtVshCurve)}
+											class="mono-num h-5 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[9.5px] font-medium text-[var(--text-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+										>
+											<option value="auto">Auto</option>
+											<option value="VSHALE">VSHALE</option>
+											<option value="VCLAY">VCLAY</option>
+											<option value="VSH_GR">VSH_GR</option>
+											<option value="VSH_DN">VSH_DN</option>
+										</select>
+									</label>
+								{/if}
+								<label
+									class="flex cursor-pointer items-center gap-1 text-[9.5px] text-[var(--text-secondary)] select-none"
+									title="Constrain porosity slope b ≥ 0, Vshale slope c ≤ 0, and Swirr exponent c ≤ 0 so regression respects rock physics"
+								>
+									<input
+										type="checkbox"
+										checked={projectData.permTransformConstrainPhysical}
+										onchange={toggleConstrainPhysical}
+										class="h-3 w-3 accent-[var(--accent-primary)]"
+									/>
+									<span>Physical bounds (b≥0, c_Vsh≤0, c_Sw≤0)</span>
+								</label>
+							</div>
+						</div>
+					{/if}
 				</div>
 
 				<!-- Fit Scope Selector (Global Fit vs Per Rock Type, emulating SCAL Pc Fit) -->
@@ -600,15 +980,21 @@
 				>
 					<div class="mb-1 flex items-center justify-between text-[9.5px]">
 						<span class="font-semibold text-[var(--text-primary)]">
-							Regression Input Data Source (Φ &amp; K):
+							Regression Target &amp; Input Source:
 						</span>
 						<span class="mono-num text-[9px] text-[var(--text-muted)]">
 							{#if projectData.permTransformResult?.data_source}
 								Fitted on:
 								<strong class="text-[var(--text-primary)]">
-									{projectData.permTransformResult.data_source === 'log'
-										? `Log (${projectData.permTransformResult.poro_label ?? projectData.permTransformLogPoroCurve} & PERM)`
-										: 'Core (CPORE & CPERM)'}
+									{#if (projectData.permTransformResult.extra_predictors?.length ?? 0) > 0}
+										{projectData.permTransformResult.data_source === 'log'
+											? `Log PERM vs ${projectData.permTransformResult.poro_label ?? projectData.permTransformLogPoroCurve}+${(projectData.permTransformResult.extra_predictors ?? []).map((p) => PERM_PREDICTOR_SHORT_LABEL[p]).join('+')}`
+											: `Core CPERM vs Log ${projectData.permTransformResult.poro_label ?? projectData.permTransformLogPoroCurve}+${(projectData.permTransformResult.extra_predictors ?? []).map((p) => PERM_PREDICTOR_SHORT_LABEL[p]).join('+')}`}
+									{:else}
+										{projectData.permTransformResult.data_source === 'log'
+											? `Log (${projectData.permTransformResult.poro_label ?? projectData.permTransformLogPoroCurve} & PERM)`
+											: 'Core (CPORE & CPERM)'}
+									{/if}
 								</strong>
 							{:else}
 								Select source
@@ -634,7 +1020,7 @@
 								<span
 									class="mono-num py-0.2 rounded-xs bg-amber-100/80 px-1 text-[8.5px] font-semibold text-amber-800"
 								>
-									CPORE &amp; CPERM
+									{isMultivariateSelected ? 'CPERM vs Log' : 'CPORE & CPERM'}
 								</span>
 							</div>
 							<span class="mono-num mt-0.5 text-[8.5px] opacity-80">
@@ -675,7 +1061,7 @@
 						</span>
 						<div
 							class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
-							title="Select estimated log porosity curve used for Calculated Logs fitting and continuous PERM_TRANS generation (PHIE default; PHIT toggleable)"
+							title="Select estimated log porosity curve used for log/multivariate fitting and continuous PERM_TRANS generation (PHIE default; PHIT toggleable)"
 						>
 							{#each [['PHIE', `Effective porosity (${projectData.wellsWithPhiePhiK.length} wells)`], ['PHIT', `Total porosity (${projectData.wellsWithPhitPhiK.length} wells)`]] as [cKey, cTip]}
 								<button
@@ -702,21 +1088,29 @@
 						{/if}
 						using
 						<strong class="mono-num text-[var(--text-primary)]">
-							{projectData.permTransformDataSource === 'core'
-								? 'Core Plugs (CPORE & CPERM)'
-								: `Calculated Logs (${projectData.permTransformLogPoroCurve} & PERM)`}
+							{#if isMultivariateSelected}
+								{projectData.permTransformDataSource === 'core'
+									? `Core CPERM against log ${projectData.permTransformLogPoroCurve} + ${projectData.permTransformExtraPredictors.join(' + ')} at core depths`
+									: `Calculated Logs (${projectData.permTransformLogPoroCurve} + ${projectData.permTransformExtraPredictors.join(' + ')} → PERM)`}
+							{:else}
+								{projectData.permTransformDataSource === 'core'
+									? 'Core Plugs (CPORE & CPERM)'
+									: `Calculated Logs (${projectData.permTransformLogPoroCurve} & PERM)`}
+							{/if}
 						</strong>, then applies the fitted equation{projectData.permTransformFitScope ===
 						'global'
 							? ''
 							: 's'} to continuous
-						<span class="mono-num font-semibold">{projectData.permTransformLogPoroCurve}</span>
+						<span class="mono-num font-semibold">
+							{projectData.permTransformLogPoroCurve}{#if isMultivariateSelected} + {projectData.permTransformExtraPredictors.join(' + ')}{/if}
+						</span>
 						to generate <span class="mono-num font-semibold">PERM_TRANS</span>.
 					</div>
 				</div>
 
 				<p class="text-[10.5px] text-[var(--text-secondary)]">
-					Edit <code>a</code> or <code>b</code> below to adjust the regression curve{projectData.permTransformFitScope ===
-					'global'
+					Edit <code>a</code>, <code>b</code>{#if isMultivariateSelected}, or auxiliary slopes{/if}
+					below to adjust the regression curve{projectData.permTransformFitScope === 'global'
 						? ''
 						: 's'} on the crossplot and update <code>PERM_TRANS</code> in real time.
 				</p>
@@ -729,6 +1123,8 @@
 				(ptRes.fit_scope ?? projectData.permTransformFitScope ?? 'per_rt') === 'global'}
 			{@const activeEq =
 				ptRes.equation_type ?? projectData.permTransformEquationType ?? 'power_law'}
+			{@const activeExtraPreds = ptRes.extra_predictors ?? []}
+			{@const isMultiRes = activeExtraPreds.length > 0}
 			{@const sortedRtEntries = Object.entries(ptRes.fits)
 				.filter(([rf]) => Number(rf) >= 1)
 				.sort(([a], [b]) => Number(a) - Number(b))}
@@ -743,11 +1139,19 @@
 			{@const totalResPts = globalEntry?.count ?? sortedRtEntries.reduce((acc, [, f]) => acc + (f.count ?? 0), 0)}
 			<ParameterSection
 				title={isGlobalFit
-					? 'Global Porosity–Permeability Fit'
-					: 'Fitted Equations by Rock Type'}
+					? isMultiRes
+						? 'Global Multivariate Perm Fit'
+						: 'Global Porosity–Permeability Fit'
+					: isMultiRes
+						? 'Multivariate Equations by Rock Type'
+						: 'Fitted Equations by Rock Type'}
 				badge="{(ptRes.data_source ?? projectData.permTransformDataSource) === 'log'
 					? `Log (${ptRes.poro_label ?? projectData.permTransformLogPoroCurve})`
-					: `Core → ${ptRes.log_poro_curve ?? projectData.permTransformLogPoroCurve}`} · {isGlobalFit ? 'Global' : 'Per RT'} · {projectData.permTransformManualEdits
+					: isMultiRes
+						? `CPERM vs ${ptRes.poro_label ?? projectData.permTransformLogPoroCurve}`
+						: `Core → ${ptRes.log_poro_curve ?? projectData.permTransformLogPoroCurve}`}{isMultiRes
+					? ` + ${activeExtraPreds.map((p) => PERM_PREDICTOR_SHORT_LABEL[p]).join('+')}`
+					: ''} · {isGlobalFit ? 'Global' : 'Per RT'} · {projectData.permTransformManualEdits
 					? 'Custom Edited'
 					: 'Auto-Fitted'}"
 			>
@@ -783,7 +1187,14 @@
 								>
 									RMSE
 								</th>
-								<th class="px-1 text-right font-semibold">R²</th>
+								<th
+									class="px-1 text-right font-semibold"
+									title={isMultiRes
+										? 'Coefficient of determination in log10(K) space (hover value for Adjusted R²)'
+										: 'Coefficient of determination in log10(K) space'}
+								>
+									R²
+								</th>
 								<th class="px-1 text-right font-semibold">N</th>
 								{#if !isGlobalFit}
 									<th
@@ -802,6 +1213,8 @@
 									? '#0F172A'
 									: getRockTypeColor(Number(rf))}
 								{@const isNoSample = !fit.count || fit.count === 0}
+								{@const fitExtra = getFitExtraCoeffs(fit, activeExtraPreds)}
+								{@const colSpanCount = isGlobalFit ? 6 : 7}
 								<tr
 									class="h-7 {isNoSample
 										? 'bg-amber-50/30'
@@ -826,6 +1239,14 @@
 												title="No samples in this Rock Type"
 											>
 												n=0
+											</span>
+										{/if}
+										{#if fit.physical_warning}
+											<span
+												class="py-0.2 ml-1 rounded-xs bg-amber-100 px-1 text-[8.5px] font-semibold text-amber-800"
+												title="Physical sign warning: b < 0 or Vshale/Swirr coefficient > 0"
+											>
+												⚠
 											</span>
 										{/if}
 									</td>
@@ -864,6 +1285,9 @@
 									</td>
 									<td
 										class="mono-num px-1 text-right text-[10.5px] font-semibold text-[var(--status-ok)]"
+										title={fit.r2_adj != null
+											? `R² = ${fmtNum(fit.r2, 4)} · Adjusted R² = ${fmtNum(fit.r2_adj, 4)}`
+											: undefined}
 									>
 										{fit.r2 != null && fit.count && fit.count > 0
 											? fmtNum(fit.r2, 3)
@@ -896,6 +1320,51 @@
 										</td>
 									{/if}
 								</tr>
+								{#if isMultiRes}
+									<tr class="bg-slate-50/75">
+										<td colspan={colSpanCount} class="px-1.5 py-1">
+											<div class="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+												<div class="flex flex-wrap items-center gap-2">
+													{#each activeExtraPreds as predKey (predKey)}
+														{@const cVal = fitExtra[predKey] ?? 0}
+														{@const predLbl =
+															predKey === 'VSHALE'
+																? (ptRes.vsh_label ?? 'Vsh')
+																: PERM_PREDICTOR_SHORT_LABEL[predKey]}
+														{@const medVal = fit.predictor_medians?.[predKey]}
+														<label
+															class="flex items-center gap-1 text-[9.5px] text-[var(--text-secondary)]"
+															title={medVal !== undefined
+																? `${predLbl} coefficient (subset median = ${fmtNum(medVal, predKey === 'DT' ? 1 : 3)})`
+																: `${predLbl} coefficient`}
+														>
+															<span class="font-mono font-semibold text-[var(--text-primary)]">
+																c_{predLbl}:
+															</span>
+															<input
+																type="number"
+																step={predKey === 'DT' ? '0.002' : '0.05'}
+																value={Number(cVal.toFixed(predKey === 'DT' ? 4 : 3))}
+																oninput={(e) =>
+																	handleFitParamInput(
+																		isGlobalRow ? 'global' : rf,
+																		predKey,
+																		(e.currentTarget as HTMLInputElement).value
+																	)}
+																class="mono-num h-5 w-16 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-right text-[10px] font-medium focus:border-[var(--accent-primary)] focus:outline-none"
+															/>
+														</label>
+													{/each}
+												</div>
+												{#if fit.r2_adj != null && fit.count && fit.count > 0}
+													<span class="mono-num text-[9px] text-[var(--text-muted)]">
+														Adj R² {fmtNum(fit.r2_adj, 3)}
+													</span>
+												{/if}
+											</div>
+										</td>
+									</tr>
+								{/if}
 							{/each}
 						</tbody>
 					</table>
@@ -929,7 +1398,7 @@
 				type="button"
 				disabled={projectData.isComputingMultiWell || projectData.isSavingMultiWell}
 				onclick={() => executePermTransform(true)}
-				title="Recompute PERM_TRANS logs using current a and b equations"
+				title="Recompute PERM_TRANS logs using current transform equations"
 				class="h-7 flex-1 rounded-sm bg-[var(--accent-primary)] px-2.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
 			>
 				{projectData.isComputingMultiWell ? 'Applying...' : 'Apply Fits'}

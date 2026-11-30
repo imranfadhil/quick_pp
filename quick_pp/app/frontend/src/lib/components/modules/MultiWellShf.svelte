@@ -146,12 +146,60 @@
 		}
 	});
 
+	function selectCalibrationSource(src: 'scal' | 'pseudo_j') {
+		if (projectData.shfParams.calibrationSource === src) return;
+		projectData.shfParams.calibrationSource = src;
+		if (src === 'pseudo_j') {
+			projectData.shfParams.model = 'leverett_j';
+			projectData.shfParams.jSatMode = 'sw';
+		} else {
+			if (projectData.swirrResult) {
+				projectData.recomputeScalFitsFromPlugs(true);
+			}
+		}
+	}
+
 	function selectShfModel(m: 'leverett_j' | 'skelt_harrison' | 'cuddy') {
 		if (projectData.shfParams.model === m && projectData.shfResult?.model === m) return;
 		projectData.shfParams.model = m;
-		if (projectData.swirrResult) {
+		if (projectData.shfParams.calibrationSource !== 'pseudo_j' && projectData.swirrResult) {
 			projectData.recomputeScalFitsFromPlugs(true);
 		}
+	}
+
+	function updatePseudoJFitParam(rf: string, paramKey: 'a' | 'b', rawVal: string) {
+		const num = Number(rawVal);
+		const sr = projectData.shfResult;
+		const existingFits = sr?.fits;
+		if (!Number.isFinite(num) || num <= 0 || !existingFits || !sr) return;
+		const isGlobalScope = (projectData.shfParams.fitScope ?? 'per_rt') === 'global';
+		const baseEntry = existingFits[rf] ?? existingFits['1'] ?? Object.values(existingFits)[0];
+		if (!baseEntry) return;
+		const nextFits = isGlobalScope
+			? Object.fromEntries(
+					Object.entries(existingFits).map(([k, entry]) => [k, { ...entry, [paramKey]: num }])
+				)
+			: {
+					...existingFits,
+					[rf]: { ...baseEntry, [paramKey]: num }
+				};
+		const isSwMode = (projectData.shfParams.jSatMode ?? 'sw') === 'sw';
+		projectData.shfResult = {
+			...sr,
+			fits: nextFits,
+			fits_sw: isSwMode ? nextFits : sr.fits_sw,
+			fits_swn: isSwMode ? sr.fits_swn : nextFits
+		};
+		projectData.shfSavedFits = {
+			model: 'leverett_j',
+			calibration_source: 'pseudo_j',
+			pseudo_j_form: projectData.shfParams.pseudoJForm,
+			pseudo_j_pair: projectData.shfParams.pseudoJPair,
+			fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
+			j_sat_mode: projectData.shfParams.jSatMode ?? 'sw',
+			fits: { ...nextFits }
+		};
+		void projectData.persistProjectParams([], ['shf']);
 	}
 
 	function updateZoneFwl(zone: string, rawVal: string) {
@@ -179,26 +227,38 @@
 		projectData.error = null;
 		try {
 			const sp = projectData.shfParams;
+			const calSource = sp.calibrationSource ?? 'scal';
+			const pjForm = sp.pseudoJForm ?? 'leverett_pc';
+			const pjPair = sp.pseudoJPair ?? 'phie_swe';
+			const effModel = calSource === 'pseudo_j' ? 'leverett_j' : sp.model;
 			const fitScope = sp.fitScope ?? 'per_rt';
-			const jSatMode = sp.jSatMode ?? 'swn';
-			// Prefer active in-memory fits (from SCAL or manual adjustments), falling back to restored fits from saved project params
+			const jSatMode = sp.jSatMode ?? (calSource === 'pseudo_j' ? 'sw' : 'swn');
+			// Prefer active in-memory fits only if calibration source, formulation, pair, scope, and sat mode all match
+			const sr = projectData.shfResult;
 			const inMemoryFits =
 				!resetFits &&
-				projectData.shfResult?.model === sp.model &&
-				(projectData.shfResult?.fit_scope ?? 'per_rt') === fitScope &&
-				(sp.model !== 'leverett_j' ||
-					(projectData.shfResult?.j_sat_mode ?? 'swn') === jSatMode) &&
-				projectData.shfResult?.fits &&
-				Object.keys(projectData.shfResult.fits).length > 0
-					? projectData.shfResult.fits
+				sr?.model === effModel &&
+				(sr?.calibration_source ?? 'scal') === calSource &&
+				(calSource !== 'pseudo_j' ||
+					((sr?.pseudo_j_form ?? 'leverett_pc') === pjForm &&
+						(sr?.pseudo_j_pair ?? 'phie_swe') === pjPair)) &&
+				(sr?.fit_scope ?? 'per_rt') === fitScope &&
+				(effModel !== 'leverett_j' || (sr?.j_sat_mode ?? 'swn') === jSatMode) &&
+				sr?.fits &&
+				Object.keys(sr.fits).length > 0
+					? sr.fits
 					: null;
 			const saved = projectData.shfSavedFits;
 			const restoredFits =
 				!resetFits &&
 				saved &&
-				saved.model === sp.model &&
+				saved.model === effModel &&
+				(saved.calibration_source ?? 'scal') === calSource &&
+				(calSource !== 'pseudo_j' ||
+					((saved.pseudo_j_form ?? 'leverett_pc') === pjForm &&
+						(saved.pseudo_j_pair ?? 'phie_swe') === pjPair)) &&
 				(saved.fit_scope ?? 'per_rt') === fitScope &&
-				(sp.model !== 'leverett_j' || (saved.j_sat_mode ?? 'swn') === jSatMode) &&
+				(effModel !== 'leverett_j' || (saved.j_sat_mode ?? 'swn') === jSatMode) &&
 				Object.keys(saved.fits ?? {}).length > 0
 					? saved.fits
 					: null;
@@ -212,7 +272,18 @@
 					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
-					model: sp.model,
+					model: effModel,
+					calibration_source: calSource,
+					pseudo_j_form: pjForm,
+					pseudo_j_pair: pjPair,
+					pseudo_j_vsh_max: sp.pseudoJVshMax ?? 0.45,
+					pseudo_j_phi_min: sp.pseudoJPhiMin ?? 0.03,
+					pseudo_j_perm_min: sp.pseudoJPermMin ?? 0.01,
+					pseudo_j_sw_min: sp.pseudoJSwMin ?? 0.03,
+					pseudo_j_sw_max: sp.pseudoJSwMax ?? 0.92,
+					pseudo_j_h_min: sp.pseudoJHMin ?? 0.5,
+					pseudo_j_use_binning: sp.pseudoJUseBinning ?? true,
+					pseudo_j_n_bins: sp.pseudoJNBins ?? 25,
 					fit_scope: fitScope,
 					j_sat_mode: jSatMode,
 					unit: sp.unit ?? 'metric',
@@ -239,7 +310,11 @@
 				...(data.fits ?? {})
 			};
 			projectData.shfResult = {
-				model: data.model ?? sp.model,
+				model: data.model ?? effModel,
+				calibration_source: data.calibration_source ?? calSource,
+				pseudo_j_form: data.pseudo_j_form ?? pjForm,
+				pseudo_j_pair: data.pseudo_j_pair ?? pjPair,
+				has_real_scal: data.has_real_scal ?? false,
 				fit_scope: data.fit_scope ?? fitScope,
 				j_sat_mode: data.j_sat_mode ?? jSatMode,
 				fits: mergedFits,
@@ -247,10 +322,14 @@
 				fits_sw: data.fits_sw ?? (jSatMode === 'sw' ? mergedFits : undefined),
 				fwl_by_zone: data.fwl_by_zone ?? sp.fwlByZone,
 				scal_data: data.scal_data,
+				pseudo_j_data: data.pseudo_j_data ?? null,
 				...data.data
 			};
 			projectData.shfSavedFits = {
-				model: data.model ?? sp.model,
+				model: data.model ?? effModel,
+				calibration_source: data.calibration_source ?? calSource,
+				pseudo_j_form: data.pseudo_j_form ?? pjForm,
+				pseudo_j_pair: data.pseudo_j_pair ?? pjPair,
 				fit_scope: data.fit_scope ?? fitScope,
 				j_sat_mode: data.j_sat_mode ?? jSatMode,
 				fits: { ...mergedFits }
@@ -315,7 +394,7 @@
 				{
 					well_names: validTvdWells,
 					zones: activeZonesPayload,
-					model: sp.model,
+					model: sp.calibrationSource === 'pseudo_j' ? 'leverett_j' : sp.model,
 					shm_params: projectData.shfResult?.fits ?? null,
 					loss: so.optLoss,
 					solve_per_zone: so.solvePerZone,
@@ -331,7 +410,9 @@
 					mdt_fwl: so.useMdtPrior ? so.mdtFwl : null,
 					mdt_weight: so.mdtWeight,
 					pore_volume_weighted: so.poreVolumeWeighted,
-					equal_well_weights: so.equalWellWeights
+					equal_well_weights: so.equalWellWeights,
+					pseudo_j_pair: sp.calibrationSource === 'pseudo_j' ? sp.pseudoJPair : null,
+					unit: sp.unit ?? 'metric'
 				}
 			);
 			fwlOptResult = res;
@@ -428,22 +509,262 @@
 			title="SHF Method & Multi-Well FWL Optimizer"
 			badge={fwlOptResult
 				? `FWL=${fmtNum(fwlOptResult.fwl, 1)}m`
-				: MODEL_META[projectData.shfParams.model].badge}
+				: projectData.shfParams.calibrationSource === 'pseudo_j'
+					? 'Pseudo-J (Logs)'
+					: MODEL_META[projectData.shfParams.model].badge}
 		>
-			<div class="grid grid-cols-3 gap-1">
-				{#each [['leverett_j', 'Leverett-J'], ['skelt_harrison', 'Skelt-Harrison'], ['cuddy', 'Cuddy Bvw']] as [m, lbl]}
-					<button
-						type="button"
-						onclick={() => selectShfModel(m as any)}
-						class="h-6 rounded-sm border text-[10px] font-medium {projectData.shfParams
-							.model === m
-							? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
-							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
-					>
-						{lbl}
-					</button>
-				{/each}
+			<!-- Calibration Source Switcher: Lab SCAL vs Log-Derived Pseudo-J -->
+			<div class="mb-2">
+				<div class="mb-1 flex items-center justify-between text-[10px]">
+					<span class="font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+						Calibration Source
+					</span>
+					<span class="mono-num text-[9.5px] text-[var(--text-muted)]">
+						{projectData.shfParams.calibrationSource === 'pseudo_j'
+							? 'Open-Hole Logs (PERM_TRANS)'
+							: 'Laboratory Core Pc'}
+					</span>
+				</div>
+				<div
+					class="grid grid-cols-2 gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+				>
+					{#each [['scal', 'Lab SCAL (Core Pc)'], ['pseudo_j', 'Pseudo-J (Logs)']] as [srcKey, srcLbl]}
+						<button
+							type="button"
+							onclick={() => selectCalibrationSource(srcKey as 'scal' | 'pseudo_j')}
+							class="h-6 rounded-xs px-1.5 text-[10.5px] font-semibold transition-colors {(projectData
+								.shfParams.calibrationSource ?? 'scal') === srcKey
+								? 'bg-[var(--accent-primary)] text-white shadow-2xs'
+								: 'text-[var(--text-secondary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)]'}"
+						>
+							{srcLbl}
+						</button>
+					{/each}
+				</div>
 			</div>
+
+			{#if (projectData.shfParams.calibrationSource ?? 'scal') === 'scal'}
+				{#if projectData.shfResult && projectData.shfResult.has_real_scal === false}
+					<div
+						class="mb-2 flex items-center justify-between gap-1.5 rounded-xs border border-amber-300 bg-amber-50 px-2 py-1 text-[10px] text-amber-900"
+					>
+						<span>No lab SCAL Pc plugs loaded (using synthetic preview).</span>
+						<button
+							type="button"
+							onclick={() => selectCalibrationSource('pseudo_j')}
+							class="shrink-0 rounded-xs border border-amber-500 bg-white px-1.5 py-0.5 font-semibold text-amber-900 hover:bg-amber-100"
+						>
+							Use Pseudo-J →
+						</button>
+					</div>
+				{/if}
+				<div class="grid grid-cols-3 gap-1">
+					{#each [['leverett_j', 'Leverett-J'], ['skelt_harrison', 'Skelt-Harrison'], ['cuddy', 'Cuddy Bvw']] as [m, lbl]}
+						<button
+							type="button"
+							onclick={() => selectShfModel(m as any)}
+							class="h-6 rounded-sm border text-[10px] font-medium {projectData.shfParams
+								.model === m
+								? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
+						>
+							{lbl}
+						</button>
+					{/each}
+				</div>
+			{:else}
+				<!-- Pseudo-J Configuration Panel -->
+				<div
+					class="mb-2 space-y-2 rounded-sm border border-blue-200 bg-blue-50/40 p-2 text-[10px]"
+				>
+					<div>
+						<div class="mb-1 flex items-center justify-between">
+							<span class="font-semibold text-[var(--text-primary)]">
+								Pseudo-J Formulation
+							</span>
+							<span class="mono-num text-[9px] text-blue-800">
+								{projectData.shfParams.pseudoJForm === 'height'
+									? 'J = h · √(k/φ)'
+									: 'J = 0.217·(Pc/σcosθ)·√(k/φ)'}
+							</span>
+						</div>
+						<div class="grid grid-cols-2 gap-1">
+							{#each [['leverett_pc', 'Buoyancy J (Pc / σcosθ)'], ['height', 'Simplified (h · √(k/φ))']] as [fKey, fLbl]}
+								<button
+									type="button"
+									onclick={() => {
+										projectData.shfParams.pseudoJForm = fKey as
+											| 'leverett_pc'
+											| 'height';
+									}}
+									class="h-6 rounded-sm border px-1 text-[10px] font-medium transition-colors {(projectData
+										.shfParams.pseudoJForm ?? 'leverett_pc') === fKey
+										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
+								>
+									{fLbl}
+								</button>
+							{/each}
+						</div>
+					</div>
+
+					<div>
+						<div class="mb-1 flex items-center justify-between">
+							<span class="font-semibold text-[var(--text-primary)]">
+								Porosity – Saturation Pair
+							</span>
+							<span class="mono-num text-[9px] text-[var(--text-muted)]">
+								k = PERM_TRANS only
+							</span>
+						</div>
+						<div class="grid grid-cols-2 gap-1">
+							{#each [['phie_swe', 'PHIE – SWE (Effective)'], ['phit_swt', 'PHIT – SWT (Total)']] as [pKey, pLbl]}
+								<button
+									type="button"
+									onclick={() => {
+										projectData.shfParams.pseudoJPair = pKey as
+											| 'phie_swe'
+											| 'phit_swt';
+									}}
+									class="h-6 rounded-sm border px-1 text-[10px] font-medium transition-colors {(projectData
+										.shfParams.pseudoJPair ?? 'phie_swe') === pKey
+										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
+								>
+									{pLbl}
+								</button>
+							{/each}
+						</div>
+					</div>
+
+					<div class="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+						<div
+							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						>
+							{#each [['sw', 'J vs Sw'], ['swn', 'J vs Swn']] as [sKey, sLbl]}
+								<button
+									type="button"
+									onclick={() => projectData.setShfJSatMode(sKey as 'sw' | 'swn')}
+									class="h-5 px-1.5 text-[9.5px] font-medium first:border-r first:border-[var(--border-hairline)] {(projectData
+										.shfParams.jSatMode ?? 'sw') === sKey
+										? 'bg-[var(--accent-primary)] font-semibold text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{sLbl}
+								</button>
+							{/each}
+						</div>
+						<label
+							class="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-primary)]"
+							title="Overlay real laboratory SCAL capillary pressure J-points on the Pseudo-J crossplot for QC"
+						>
+							<input
+								type="checkbox"
+								bind:checked={projectData.shfParams.pseudoJOverlayScal}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+							/>
+							<span>Overlay Lab SCAL</span>
+						</label>
+					</div>
+
+					<details class="border-t border-blue-200/70 pt-1.5">
+						<summary
+							class="cursor-pointer text-[9.5px] font-semibold text-blue-900 select-none hover:underline"
+						>
+							Log QC Cutoffs &amp; Quantile Binning
+						</summary>
+						<div class="mt-1.5 space-y-0.5">
+							<NumericScrubber
+								label="HAFWL Min"
+								bind:value={projectData.shfParams.pseudoJHMin}
+								unit="m"
+								min={0}
+								max={50}
+								step={0.5}
+								decimals={1}
+							/>
+							<NumericScrubber
+								label="Vshale Max"
+								bind:value={projectData.shfParams.pseudoJVshMax}
+								unit="v/v"
+								min={0.05}
+								max={1.0}
+								step={0.05}
+								decimals={2}
+							/>
+							<NumericScrubber
+								label="Porosity Min"
+								bind:value={projectData.shfParams.pseudoJPhiMin}
+								unit="v/v"
+								min={0.005}
+								max={0.25}
+								step={0.005}
+								decimals={3}
+							/>
+							<NumericScrubber
+								label="PERM_TRANS Min"
+								bind:value={projectData.shfParams.pseudoJPermMin}
+								unit="mD"
+								min={0.001}
+								max={50}
+								step={0.01}
+								decimals={3}
+							/>
+							<NumericScrubber
+								label="Sw Min"
+								bind:value={projectData.shfParams.pseudoJSwMin}
+								unit="v/v"
+								min={0.005}
+								max={0.5}
+								step={0.01}
+								decimals={2}
+							/>
+							<NumericScrubber
+								label="Sw Max"
+								bind:value={projectData.shfParams.pseudoJSwMax}
+								unit="v/v"
+								min={0.3}
+								max={1.0}
+								step={0.02}
+								decimals={2}
+							/>
+						</div>
+						<div class="mt-1.5 space-y-1 border-t border-blue-200/60 pt-1.5">
+							<label class="flex cursor-pointer items-center gap-1.5 text-[10px]">
+								<input
+									type="checkbox"
+									bind:checked={projectData.shfParams.pseudoJUseBinning}
+									class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+								/>
+								<span class="font-medium text-[var(--text-primary)]"
+									>Log-J Quantile Binning</span
+								>
+							</label>
+							{#if projectData.shfParams.pseudoJUseBinning}
+								<NumericScrubber
+									label="Quantile Bins"
+									bind:value={projectData.shfParams.pseudoJNBins}
+									unit="bins"
+									min={8}
+									max={50}
+									step={1}
+									decimals={0}
+								/>
+							{/if}
+						</div>
+					</details>
+				</div>
+
+				{#if projectData.shfResult?.pseudo_j_data?.warnings && projectData.shfResult.pseudo_j_data.warnings.length > 0}
+					<div
+						class="mb-2 space-y-0.5 rounded-xs border border-amber-300 bg-amber-50 p-1.5 text-[9.5px] leading-snug text-amber-900"
+					>
+						{#each projectData.shfResult.pseudo_j_data.warnings as warnMsg}
+							<div>⚠ {warnMsg}</div>
+						{/each}
+					</div>
+				{/if}
+			{/if}
 
 			<div class="mt-1.5 flex items-center justify-between text-[11px]">
 				<span class="text-[var(--text-secondary)]">Loss Objective:</span>
@@ -843,11 +1164,17 @@
 		</ParameterSection>
 
 		{#if true}
-			{@const activeModel = projectData.shfResult?.model ?? projectData.shfParams.model}
+			{@const isPseudoJ = (projectData.shfParams.calibrationSource ?? 'scal') === 'pseudo_j'}
+			{@const activeModel = isPseudoJ
+				? 'leverett_j'
+				: (projectData.shfResult?.model ?? projectData.shfParams.model)}
 			{@const meta = MODEL_META[activeModel]}
-			{@const isSwMode = (projectData.shfParams.jSatMode ?? 'swn') === 'sw'}
-			{@const activeFormula =
-				activeModel === 'leverett_j'
+			{@const isSwMode = (projectData.shfParams.jSatMode ?? (isPseudoJ ? 'sw' : 'swn')) === 'sw'}
+			{@const activeFormula = isPseudoJ
+				? isSwMode
+					? 'J_pseudo = a · Sw^(-b)'
+					: 'J_pseudo = a · Swn^(-b)'
+				: activeModel === 'leverett_j'
 					? isSwMode
 						? 'J = a · Sw^(-b)'
 						: 'J = a · Swn^(-b)'
@@ -862,28 +1189,61 @@
 					'per_rt') === 'global'}
 			{@const fitEntries = Object.entries(activeFits)}
 			{@const displayedFitEntries = isGlobalFit ? fitEntries.slice(0, 1) : fitEntries}
-			<ParameterSection title="Resultant SCAL Fit Parameters" badge={activeFormula}>
+			<ParameterSection
+				title={isPseudoJ
+					? 'Resultant Pseudo-J Fit Parameters'
+					: 'Resultant SCAL Fit Parameters'}
+				badge={activeFormula}
+			>
 				<div
 					class="mb-1.5 flex items-center justify-between text-[10px] text-[var(--text-secondary)]"
 				>
 					<span>
-						SCAL points:
-						<strong class="mono-num text-[var(--text-primary)]">
-							{projectData.shfResult?.scal_data?.pc?.length ?? 0}
-						</strong>
+						{#if isPseudoJ}
+							Log pts ({projectData.shfResult?.pseudo_j_data?.poro_col ??
+								(projectData.shfParams.pseudoJPair === 'phit_swt'
+									? 'PHIT'
+									: 'PHIE')}–{projectData.shfResult?.pseudo_j_data?.sw_col ??
+								(projectData.shfParams.pseudoJPair === 'phit_swt'
+									? 'SWT'
+									: 'SWE')}):
+							<strong class="mono-num text-[var(--text-primary)]">
+								{(
+									projectData.shfResult?.pseudo_j_data?.total_valid_points ?? 0
+								).toLocaleString()}
+							</strong>
+						{:else}
+							SCAL points:
+							<strong class="mono-num text-[var(--text-primary)]">
+								{projectData.shfResult?.scal_data?.pc?.length ?? 0}
+							</strong>
+						{/if}
 					</span>
-					<div class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
-						{#each [['global', 'Global Fit'], ['per_rt', 'Per-RT']] as [sKey, sLbl]}
+					<div class="flex items-center gap-1">
+						{#if isPseudoJ}
 							<button
 								type="button"
-								onclick={() => projectData.setShfFitScope(sKey as 'global' | 'per_rt')}
-								class="px-1.5 py-0.5 text-[9.5px] font-medium first:border-r first:border-[var(--border-hairline)] {(projectData.shfParams.fitScope ?? 'per_rt') === sKey
-									? 'bg-[var(--accent-primary)] font-semibold text-white'
-									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								disabled={projectData.isComputingMultiWell}
+								onclick={() => executeShf(true, true)}
+								title="Re-fit Pseudo-J parameters automatically from logs"
+								class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-primary)] hover:bg-blue-50 hover:text-[var(--accent-primary)] disabled:opacity-50"
 							>
-								{sLbl}
+								Refit
 							</button>
-						{/each}
+						{/if}
+						<div class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
+							{#each [['global', 'Global Fit'], ['per_rt', 'Per-RT']] as [sKey, sLbl]}
+								<button
+									type="button"
+									onclick={() => projectData.setShfFitScope(sKey as 'global' | 'per_rt')}
+									class="px-1.5 py-0.5 text-[9.5px] font-medium first:border-r first:border-[var(--border-hairline)] {(projectData.shfParams.fitScope ?? 'per_rt') === sKey
+										? 'bg-[var(--accent-primary)] font-semibold text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{sLbl}
+								</button>
+							{/each}
+						</div>
 					</div>
 				</div>
 
@@ -901,7 +1261,9 @@
 										<th class="px-1.5 text-right font-semibold">c</th>
 										<th class="px-1.5 text-right font-semibold">d</th>
 									{/if}
-									<th class="px-1.5 text-right font-semibold">RMSE</th>
+									<th class="px-1.5 text-right font-semibold"
+										>{isPseudoJ ? 'Sw RMSE' : 'RMSE'}</th
+									>
 									{#if activeModel !== 'skelt_harrison'}
 										<th class="px-1.5 text-right font-semibold">R²</th>
 									{/if}
@@ -924,14 +1286,47 @@
 												: `RT ${rf}`}
 										</td>
 										<td
-											class="mono-num px-1.5 text-right text-[10px] font-medium text-[var(--text-primary)]"
+											class="mono-num px-1 text-right text-[10px] font-medium text-[var(--text-primary)]"
 										>
-											{fmtNum(fit.a, 4)}
+											{#if isPseudoJ}
+												<input
+													type="number"
+													step={projectData.shfParams.pseudoJForm ===
+													'height'
+														? '1.0'
+														: '0.01'}
+													value={fit.a}
+													onchange={(e) =>
+														updatePseudoJFitParam(
+															rf,
+															'a',
+															e.currentTarget.value
+														)}
+													class="mono-num h-5 w-16 rounded-xs border border-[var(--border-hairline)] px-1 text-right text-[10px]"
+												/>
+											{:else}
+												{fmtNum(fit.a, 4)}
+											{/if}
 										</td>
 										<td
-											class="mono-num px-1.5 text-right text-[10px] font-medium text-[var(--text-primary)]"
+											class="mono-num px-1 text-right text-[10px] font-medium text-[var(--text-primary)]"
 										>
-											{fmtNum(fit.b, 3)}
+											{#if isPseudoJ}
+												<input
+													type="number"
+													step="0.05"
+													value={fit.b}
+													onchange={(e) =>
+														updatePseudoJFitParam(
+															rf,
+															'b',
+															e.currentTarget.value
+														)}
+													class="mono-num h-5 w-14 rounded-xs border border-[var(--border-hairline)] px-1 text-right text-[10px]"
+												/>
+											{:else}
+												{fmtNum(fit.b, 3)}
+											{/if}
 										</td>
 										{#if activeModel === 'skelt_harrison'}
 											<td
@@ -962,9 +1357,20 @@
 					<div
 						class="rounded-xs border border-dashed border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2 text-[10px] text-[var(--text-secondary)]"
 					>
-						No SCAL curve fits cached yet. Click <strong>Compute SHF</strong> to auto-fit
-						curves directly from project SCAL plugs and compute Saturation Height across all
-						wells.
+						{#if isPseudoJ}
+							No Pseudo-J curve fits computed yet. Click <strong>Compute SHF</strong> to
+							invert open-hole logs (<span class="mono-num font-semibold"
+								>{projectData.shfParams.pseudoJPair === 'phit_swt'
+									? 'PHIT–SWT'
+									: 'PHIE–SWE'}</span
+							>
+							+ <span class="mono-num font-semibold">PERM_TRANS</span>) above FWL and
+							fit power-law curves per rock type.
+						{:else}
+							No SCAL curve fits cached yet. Click <strong>Compute SHF</strong> to auto-fit
+							curves directly from project SCAL plugs and compute Saturation Height across all
+							wells.
+						{/if}
 					</div>
 				{/if}
 			</ParameterSection>

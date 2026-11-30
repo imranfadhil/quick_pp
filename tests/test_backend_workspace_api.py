@@ -2956,3 +2956,191 @@ def test_workspace_rock_typing_and_perm_transform_phie_default_and_phit_toggle(
     assert b_pt_phit["log_poro_curve"] == "PHIT"
     assert b_pt_phit["poro_label"] == "PHIT"
     assert b_pt_phie["data"]["log_phit"] != b_pt_phit["data"]["log_phit"]
+
+
+def test_multivariate_perm_transform_core_vs_log_and_constraints(client_and_project):
+    """Verify multivariate log-linear perm transform for both equation forms, VSHALE/SWIRR/DT,
+    physical bounds (on by default), CPERM vs log at core depths, and manual coeff overrides."""
+    from quick_pp.core_analysis import (
+        eval_multivariate_poroperm,
+        fit_multivariate_poroperm,
+    )
+
+    # 1. Core library math: exact recovery for both power_law and semilog_exp forms
+    rng = np.random.default_rng(42)
+    n = 40
+    phi = rng.uniform(0.08, 0.30, n)
+    vsh = rng.uniform(0.0, 0.45, n)
+    swirr = rng.uniform(0.08, 0.55, n)
+    dt = rng.uniform(55.0, 95.0, n)
+
+    k_power = 2500.0 * (phi**3.2) * (10.0 ** (-2.4 * vsh + 0.01 * dt)) * (swirr**-1.5)
+    fit_p = fit_multivariate_poroperm(
+        phi,
+        k_power,
+        equation_type="power_law",
+        extra_values={"VSHALE": vsh, "SWIRR": swirr, "DT": dt},
+        constrain_physical=True,
+    )
+    assert fit_p["r2"] > 0.999
+    assert fit_p["b"] == pytest.approx(3.2, abs=0.05)
+    assert fit_p["extra_coeffs"]["VSHALE"] == pytest.approx(-2.4, abs=0.05)
+    assert fit_p["extra_coeffs"]["SWIRR"] == pytest.approx(-1.5, abs=0.05)
+    assert fit_p["extra_coeffs"]["DT"] == pytest.approx(0.01, abs=0.002)
+    assert fit_p["physical_warning"] is False
+
+    k_semi = 0.08 * (10.0 ** (14.5 * phi - 3.1 * vsh))
+    fit_s = fit_multivariate_poroperm(
+        phi,
+        k_semi,
+        equation_type="semilog_exp",
+        extra_values={"VSHALE": vsh},
+        constrain_physical=True,
+    )
+    assert fit_s["r2"] > 0.999
+    assert fit_s["b"] == pytest.approx(14.5, abs=0.1)
+    assert fit_s["extra_coeffs"]["VSHALE"] == pytest.approx(-3.1, abs=0.05)
+    assert fit_s["c"] == pytest.approx(-3.1, abs=0.05)
+
+    # Physical constraint prevents inverted positive VSHALE slope by default
+    k_inverted = 10.0 * (10.0 ** (10.0 * phi + 2.0 * vsh))
+    fit_constrained = fit_multivariate_poroperm(
+        phi,
+        k_inverted,
+        equation_type="semilog_exp",
+        extra_values={"VSHALE": vsh},
+        constrain_physical=True,
+    )
+    assert fit_constrained["extra_coeffs"]["VSHALE"] <= 0.0
+    assert fit_constrained["physical_warning"] is False
+
+    fit_unconstrained = fit_multivariate_poroperm(
+        phi,
+        k_inverted,
+        equation_type="semilog_exp",
+        extra_values={"VSHALE": vsh},
+        constrain_physical=False,
+    )
+    assert fit_unconstrained["extra_coeffs"]["VSHALE"] > 0.5
+    assert fit_unconstrained["physical_warning"] is True
+
+    # Scalar & array eval consistency
+    k_eval = eval_multivariate_poroperm(
+        0.2,
+        fit_s["a"],
+        fit_s["b"],
+        equation_type="semilog_exp",
+        extra_values={"VSHALE": 0.1},
+        extra_coeffs=fit_s["extra_coeffs"],
+    )
+    assert k_eval == pytest.approx(0.08 * (10.0 ** (14.5 * 0.2 - 3.1 * 0.1)), rel=0.03)
+
+    # 2. Backend API test: CPERM vs log (PHIE + VSHALE + SWIRR + DT) at core depths + Calculated Logs mode
+    client, pid = client_and_project
+    depths = np.linspace(1000.0, 1009.0, 10)
+    phie_vals = np.array([0.24, 0.22, 0.20, 0.18, 0.17, 0.16, 0.14, 0.13, 0.11, 0.10])
+    phit_vals = phie_vals + 0.03
+    vsh_vals = np.array([0.05, 0.08, 0.12, 0.16, 0.20, 0.24, 0.28, 0.32, 0.36, 0.40])
+    swirr_vals = np.array([0.12, 0.15, 0.18, 0.22, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50])
+    dt_vals = np.linspace(60.0, 78.0, 10)
+    # Synthetic ground-truth log-linear permeability in semilog form
+    perm_true = 1.2 * (10.0 ** (12.0 * phie_vals - 2.5 * vsh_vals)) * (swirr_vals**-1.2)
+    cperm_vals = np.array([perm_true[i] if i % 2 == 0 else np.nan for i in range(10)])
+
+    with ws_service.get_db() as session:
+        proj = Project.load(session, project_id=pid)
+        w_obj = proj.get_well("Well-A")
+        w_obj.update_data(
+            pd.DataFrame(
+                {
+                    "DEPTH": depths,
+                    "PHIE": phie_vals,
+                    "PHIT": phit_vals,
+                    "VSHALE": vsh_vals,
+                    "SWIRR": swirr_vals,
+                    "DT": dt_vals,
+                    "PERM": perm_true,
+                    "CPERM": cperm_vals,
+                    "ROCK_FLAG": [1, 1, 1, 1, 1, 2, 2, 2, 2, 2],
+                }
+            )
+        )
+        w_obj.save()
+        proj.save()
+    db_service.invalidate_well_cache()
+
+    # Core mode + multivariate fits CPERM against log PHIE + VSHALE at core depths
+    r_core_mv = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "data_source": "core",
+            "log_poro_curve": "PHIE",
+            "fit_scope": "global",
+            "equation_type": "semilog_exp",
+            "extra_predictors": ["VSHALE"],
+            "constrain_physical": True,
+            "save": False,
+        },
+    )
+    assert r_core_mv.status_code == 200, r_core_mv.text
+    b_core = r_core_mv.json()
+    assert b_core["poro_label"] == "PHIE"
+    assert b_core["perm_label"] == "CPERM"
+    assert b_core["extra_predictors"] == ["VSHALE"]
+    assert b_core["constrain_physical"] is True
+    gf_core = b_core["global_fit"]
+    assert gf_core["count"] == 5
+    assert gf_core["b"] >= 0.0
+    assert gf_core["extra_coeffs"]["VSHALE"] <= 0.0
+    assert gf_core["r2"] > 0.98
+    # Continuous predictions generated across all 10 depths
+    assert sum(v is not None for v in b_core["data"]["perm_pred"]) == 10
+    assert len(b_core["data"]["log_vsh"]) == 10
+
+    # Calculated logs mode + power_law + VSHALE + SWIRR + DT
+    r_log_mv = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "data_source": "log",
+            "log_poro_curve": "PHIE",
+            "fit_scope": "global",
+            "equation_type": "power_law",
+            "extra_predictors": ["VSHALE", "SWIRR", "DT"],
+            "constrain_physical": True,
+            "save": False,
+        },
+    )
+    assert r_log_mv.status_code == 200, r_log_mv.text
+    b_log = r_log_mv.json()
+    assert b_log["extra_predictors"] == ["VSHALE", "SWIRR", "DT"]
+    gf_log = b_log["global_fit"]
+    assert gf_log["count"] == 10
+    assert gf_log["b"] >= 0.0
+    assert gf_log["extra_coeffs"]["VSHALE"] <= 0.0
+    assert gf_log["extra_coeffs"]["SWIRR"] <= 0.0
+    assert "DT" in gf_log["extra_coeffs"]
+    assert gf_log["r2"] > 0.99
+
+    # Manual custom fits with extra_coeffs round-trip cleanly
+    r_manual = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "data_source": "log",
+            "log_poro_curve": "PHIE",
+            "fit_scope": "global",
+            "equation_type": "semilog_exp",
+            "extra_predictors": ["VSHALE", "SWIRR"],
+            "fits": {
+                "global": {
+                    "a": 1.2,
+                    "b": 12.0,
+                    "extra_coeffs": {"VSHALE": -2.5, "SWIRR": -1.2},
+                }
+            },
+            "save": False,
+        },
+    )
+    assert r_manual.status_code == 200, r_manual.text
+    b_man = r_manual.json()
+    assert b_man["global_fit"]["r2"] == pytest.approx(1.0, abs=1e-3)
+    assert b_man["data"]["perm_pred"][0] == pytest.approx(perm_true[0], rel=1e-3)

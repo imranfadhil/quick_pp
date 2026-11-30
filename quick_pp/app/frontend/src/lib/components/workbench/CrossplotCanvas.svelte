@@ -11,6 +11,12 @@
 		PETRO_COLORS
 	} from '$lib/utils/petrophysicsColors';
 	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
+	import {
+		evalPermTransformEquation,
+		formatPermFitLabel,
+		getFitExtraCoeffs,
+		PERM_PREDICTOR_SHORT_LABEL
+	} from '$lib/utils/permTransform';
 	import { crossplotGroups, crossplotLabel, resolveCrossplot } from '$lib/utils/crossplots';
 	import {
 		spectralCrossplotPoints,
@@ -3394,6 +3400,8 @@
 					) {
 						vv = wellVshFallback.get(Math.round(d * 100)) ?? null;
 					}
+					if (p === null || k === null || !Number.isFinite(p) || !Number.isFinite(k) || k <= 0)
+						return;
 					const rfRaw =
 						(rt as any).method &&
 						workbench.multiWellStep === 'rock-typing' &&
@@ -3403,7 +3411,7 @@
 					if (rfRaw === null || rfRaw === undefined || !Number.isFinite(Number(rfRaw)))
 						return;
 					const rf = Number(rfRaw);
-					if (Number.isFinite(p) && Number.isFinite(k) && k > 0) {
+					{
 						if (!grouped.has(rf))
 							grouped.set(rf, { x: [], y: [], wells: [], vsh: [] });
 						const g = grouped.get(rf)!;
@@ -3703,34 +3711,91 @@
 				}
 			}
 
-			// Fitted Perm Transform curve(s): Global Fit (1 shared curve) or per Rock Type, using Power-Law or Semi-Log Exponential
+			// Fitted Perm Transform curve(s): Global Fit (1 shared curve + iso-Vsh contours if multivariate) or per Rock Type
 			if (workbench.scope === 'multi-well' && projectData.permTransformResult) {
 				const ptRes = projectData.permTransformResult;
 				const ptEq =
 					ptRes.equation_type ?? projectData.permTransformEquationType ?? 'power_law';
+				const ptExtraPreds = ptRes.extra_predictors ?? [];
+				const isMultiPt = ptExtraPreds.length > 0;
 				const isGlobalPt =
 					(ptRes.fit_scope ?? projectData.permTransformFitScope ?? 'per_rt') === 'global';
-				const evalPtCurve = (phi: number, a: number, b: number) =>
-					ptEq === 'semilog_exp'
-						? a * Math.pow(10, Math.max(-20, Math.min(20, b * phi)))
-						: a * Math.pow(phi, b);
-				const fmtA = (a: number) =>
-					Math.abs(a) >= 100
-						? fmtNum(a, 1)
-						: Math.abs(a) >= 1
-							? fmtNum(a, 3)
-							: Number(a.toPrecision(3)).toString();
-				const fmtEqLabel = (a: number, b: number) =>
-					ptEq === 'semilog_exp'
-						? `${fmtA(a)}·10^(${fmtNum(b, 2)}·Φ)`
-						: `${fmtA(a)}·Φ^${fmtNum(b, 2)}`;
+				const buildRefExtra = (
+					fitObj: { predictor_medians?: Record<string, number> },
+					vshOverride?: number
+				) => {
+					const ref: Record<string, number> = {
+						VSHALE: vshOverride ?? fitObj.predictor_medians?.['VSHALE'] ?? 0.15,
+						SWIRR: fitObj.predictor_medians?.['SWIRR'] ?? 0.25,
+						DT: fitObj.predictor_medians?.['DT'] ?? 70.0
+					};
+					return ref;
+				};
+				const fmtRefSuffix = (fitObj: { predictor_medians?: Record<string, number> }) => {
+					if (!isMultiPt) return '';
+					const parts = ptExtraPreds
+						.map((p) => {
+							const v = fitObj.predictor_medians?.[p];
+							if (v === undefined || !Number.isFinite(v)) return null;
+							return `${PERM_PREDICTOR_SHORT_LABEL[p]}=${fmtNum(v, p === 'DT' ? 1 : 2)}`;
+						})
+						.filter(Boolean);
+					return parts.length > 0 ? ` @ med ${parts.join(', ')}` : '';
+				};
 
 				if (isGlobalPt) {
 					const gFit =
 						ptRes.global_fit ??
 						Object.entries(ptRes.fits || {}).find(([k]) => Number(k) >= 1)?.[1];
 					if (gFit && Number.isFinite(gFit.a) && Number.isFinite(gFit.b)) {
-						const kFit = phiGrid.map((phi) => evalPtCurve(phi, gFit.a, gFit.b));
+						const gExtra = getFitExtraCoeffs(gFit, ptExtraPreds);
+						const gRef = buildRefExtra(gFit);
+						const kFit = phiGrid.map(
+							(phi) =>
+								evalPermTransformEquation(
+									phi,
+									gFit.a,
+									gFit.b,
+									ptEq,
+									ptExtraPreds,
+									gExtra,
+									gRef
+								) ?? NaN
+						);
+						const gLbl = formatPermFitLabel(gFit.a, gFit.b, ptEq, ptExtraPreds, gExtra);
+						const gRefNote = fmtRefSuffix(gFit);
+
+						// For Global multivariate fits with VSHALE, render iso-Vsh contours (0.0 clean & 0.40 shaly)
+						if (isMultiPt && ptExtraPreds.includes('VSHALE') && (gExtra['VSHALE'] ?? 0) !== 0) {
+							for (const [isoVsh, isoName, isoColor] of [
+								[0.0, 'Iso Vsh=0.00 (clean)', '#16A34A'],
+								[0.4, 'Iso Vsh=0.40 (shaly)', '#D97706']
+							] as const) {
+								const isoRef = buildRefExtra(gFit, isoVsh);
+								const kIso = phiGrid.map(
+									(phi) =>
+										evalPermTransformEquation(
+											phi,
+											gFit.a,
+											gFit.b,
+											ptEq,
+											ptExtraPreds,
+											gExtra,
+											isoRef
+										) ?? NaN
+								);
+								traces.push({
+									type: 'scatter',
+									mode: 'lines',
+									name: isoName,
+									x: phiGrid,
+									y: kIso,
+									line: { color: isoColor, width: 1.5, dash: 'dash' },
+									hovertemplate: `${isoName} (${gLbl})<br>Φ: %{x:.3f}<br>K: %{y:.2f} mD<extra></extra>`
+								});
+							}
+						}
+
 						traces.push({
 							type: 'scatter',
 							mode: 'lines',
@@ -3748,7 +3813,7 @@
 						traces.push({
 							type: 'scatter',
 							mode: 'lines+markers',
-							name: `Global Fit (${fmtEqLabel(gFit.a, gFit.b)})`,
+							name: `Global Fit (${gLbl}${gRefNote})`,
 							x: phiGrid,
 							y: kFit,
 							line: {
@@ -3761,7 +3826,7 @@
 								color: '#FFFFFF',
 								line: { color: '#0F172A', width: 1.8 }
 							},
-							hovertemplate: `Global Fit (${fmtEqLabel(gFit.a, gFit.b)}, R²=${fmtNum(gFit.r2, 3)})<br>Φ: %{x:.3f}<br>K: %{y:.2f} mD<extra></extra>`
+							hovertemplate: `Global Fit (${gLbl}${gRefNote}, R²=${fmtNum(gFit.r2, 3)})<br>Φ: %{x:.3f}<br>K: %{y:.2f} mD<extra></extra>`
 						});
 					}
 				} else if (ptRes.fits) {
@@ -3773,7 +3838,22 @@
 							!Number.isFinite(fit.b)
 						)
 							continue;
-						const kFit = phiGrid.map((phi) => evalPtCurve(phi, fit.a, fit.b));
+						const fExtra = getFitExtraCoeffs(fit, ptExtraPreds);
+						const fRef = buildRefExtra(fit);
+						const kFit = phiGrid.map(
+							(phi) =>
+								evalPermTransformEquation(
+									phi,
+									fit.a,
+									fit.b,
+									ptEq,
+									ptExtraPreds,
+									fExtra,
+									fRef
+								) ?? NaN
+						);
+						const fLbl = formatPermFitLabel(fit.a, fit.b, ptEq, ptExtraPreds, fExtra);
+						const fRefNote = fmtRefSuffix(fit);
 						const rtCol = getRockTypeColor(rf);
 						// High-contrast dark casing halo behind the fitted line so it stands out over same-color points
 						traces.push({
@@ -3793,7 +3873,7 @@
 						traces.push({
 							type: 'scatter',
 							mode: 'lines+markers',
-							name: `Fit RT ${rf}`,
+							name: `Fit RT ${rf}${fRefNote}`,
 							x: phiGrid,
 							y: kFit,
 							line: {
@@ -3806,7 +3886,7 @@
 								color: '#FFFFFF',
 								line: { color: rtCol, width: 1.8 }
 							},
-							hovertemplate: `RT ${rf} Fit (${fmtEqLabel(fit.a, fit.b)}, R²=${fmtNum(fit.r2, 3)})<br>Φ: %{x:.3f}<br>K: %{y:.2f} mD<extra></extra>`
+							hovertemplate: `RT ${rf} Fit (${fLbl}${fRefNote}, R²=${fmtNum(fit.r2, 3)})<br>Φ: %{x:.3f}<br>K: %{y:.2f} mD<extra></extra>`
 						});
 					}
 				}
@@ -3819,6 +3899,11 @@
 					(workbench.multiWellStep === 'perm-transform'
 						? projectData.permTransformDataSource
 						: projectData.drtDataSource)) !== 'log';
+			const isCoreMultiAxis =
+				isCoreAxis &&
+				workbench.multiWellStep === 'perm-transform' &&
+				(((projectData.permTransformResult?.extra_predictors?.length ?? 0) > 0) ||
+					projectData.permTransformExtraPredictors.length > 0);
 			const mwLogPoroAxisLbl =
 				(mwSource as any)?.poro_label ??
 				(workbench.multiWellStep === 'perm-transform'
@@ -3827,7 +3912,9 @@
 			baseLayout.xaxis.title = {
 				text: isMwPhiK
 					? isCoreAxis
-						? 'Core Porosity — CPORE (v/v)'
+						? isCoreMultiAxis
+							? `Log Porosity at Core Depths — ${mwLogPoroAxisLbl} (v/v)`
+							: 'Core Porosity — CPORE (v/v)'
 						: `Calculated Log Porosity — ${mwLogPoroAxisLbl} (v/v)`
 					: `Porosity — ${fallbackLogPoroLbl} (v/v)`
 			};
@@ -6042,21 +6129,311 @@
 			return { traces, layout: baseLayout };
 		}
 
-		// SHF mode: SCAL Curve Fit (Leverett-J / Skelt-Harrison / Cuddy BVW) or Sw vs Height Above FWL
+		function buildPseudoJTraces() {
+			const sp = projectData.shfParams;
+			const sr = projectData.shfResult;
+			const pj = sr?.pseudo_j_data;
+			const form = pj?.formulation ?? sp.pseudoJForm ?? 'leverett_pc';
+			const pair = pj?.pair ?? sp.pseudoJPair ?? 'phie_swe';
+			const poroLbl = pj?.poro_col ?? (pair === 'phit_swt' ? 'PHIT' : 'PHIE');
+			const swLbl = pj?.sw_col ?? (pair === 'phit_swt' ? 'SWT' : 'SWE');
+			const useRawSw = (sp.jSatMode ?? sr?.j_sat_mode ?? 'sw') === 'sw';
+			const satSym = useRawSw ? swLbl : 'Swn';
+			const isHeightForm = form === 'height';
+			const depthUnitLbl = (sp.unit ?? 'metric') === 'imperial' ? 'ft' : 'm';
+
+			if (!pj || !Array.isArray(pj.j) || pj.j.length === 0) {
+				baseLayout.dragmode = 'zoom';
+				baseLayout.xaxis.title = {
+					text: `No Pseudo-J points computed yet — click "Compute SHF" (${poroLbl}–${swLbl}, PERM_TRANS)`
+				};
+				baseLayout.yaxis.title = {
+					text: isHeightForm
+						? `Pseudo-J = h·√(k/φ) (${depthUnitLbl}·√mD)`
+						: 'Pseudo-J = 0.217·(Pc/σcosθ)·√(k/φ)'
+				};
+				return { traces, layout: baseLayout };
+			}
+
+			const allowedWells =
+				projectData.wells.length > 0 &&
+				projectData.selectedWellNames.length < projectData.wells.length
+					? new Set(projectData.selectedWellNames)
+					: null;
+			const allowedZones =
+				workbench.selectedZones.length > 0 ? new Set(workbench.selectedZones) : null;
+			const minD = workbench.depthFilter?.min ?? -Infinity;
+			const maxD = workbench.depthFilter?.max ?? Infinity;
+
+			const satArr = useRawSw ? pj.sw : pj.swn;
+			const byRf = new Map<
+				number,
+				{ x: number[]; y: number[]; hover: string[] }
+			>();
+			let maxJ = 0.01;
+			let minJ = Infinity;
+
+			for (let i = 0; i < pj.j.length; i++) {
+				const wn = pj.well_names?.[i] ?? '';
+				if (allowedWells && wn && !allowedWells.has(wn)) continue;
+				const zn = pj.zones?.[i] ?? '';
+				if (allowedZones && zn && !allowedZones.has(zn)) continue;
+				const d = pj.depths?.[i];
+				if (typeof d === 'number' && (d < minD || d > maxD)) continue;
+
+				const sVal = satArr?.[i];
+				const jVal = pj.j[i];
+				if (
+					typeof sVal !== 'number' ||
+					typeof jVal !== 'number' ||
+					!Number.isFinite(sVal) ||
+					!Number.isFinite(jVal) ||
+					sVal <= 0 ||
+					jVal <= 0
+				) {
+					continue;
+				}
+				const rf = pj.rock_flags?.[i] ?? 1;
+				if (!byRf.has(rf)) byRf.set(rf, { x: [], y: [], hover: [] });
+				const grp = byRf.get(rf)!;
+				grp.x.push(sVal);
+				grp.y.push(jVal);
+				const hVal = pj.h?.[i];
+				const pcVal = pj.pc?.[i];
+				const phiVal = pj.poro?.[i];
+				const kVal = pj.perm?.[i];
+				grp.hover.push(
+					`<b>${wn}</b> @ ${Number.isFinite(d) ? d.toFixed(1) : '—'} ${depthUnitLbl} (${zn || '—'})<br>` +
+						`RT ${rf} · HAFWL=${Number.isFinite(hVal) ? hVal.toFixed(1) : '—'} ${depthUnitLbl} · Pc=${Number.isFinite(pcVal) ? pcVal.toFixed(1) : '—'} psi<br>` +
+						`${poroLbl}=${Number.isFinite(phiVal) ? phiVal.toFixed(3) : '—'} · PERM_TRANS=${Number.isFinite(kVal) ? kVal.toFixed(2) : '—'} mD<br>` +
+						`${satSym}=${sVal.toFixed(3)} · J_pseudo=${jVal.toFixed(3)}`
+				);
+				if (jVal > maxJ) maxJ = jVal;
+				if (jVal < minJ) minJ = jVal;
+			}
+
+			// 1. Raw log cloud per Rock Type
+			for (const [rf, g] of [...byRf.entries()].sort((a, b) => a[0] - b[0])) {
+				const color = getRockTypeColor(rf);
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: `Logs RT ${rf} (${g.x.length})`,
+					x: g.x,
+					y: g.y,
+					hovertext: g.hover,
+					hovertemplate: `%{hovertext}<extra>Pseudo-J · RT ${rf}</extra>`,
+					marker: {
+						size: 4.5,
+						color,
+						opacity: 0.36
+					}
+				});
+			}
+
+			// 2. Quantile-binned centroids per Rock Type (if binning enabled)
+			const binnedList = useRawSw ? (pj.binned_sw ?? []) : (pj.binned_swn ?? []);
+			if (binnedList.length > 0) {
+				const binByRf = new Map<
+					number,
+					{ x: number[]; y: number[]; hover: string[] }
+				>();
+				for (const bp of binnedList) {
+					if (
+						!Number.isFinite(bp.sw) ||
+						!Number.isFinite(bp.j) ||
+						bp.sw <= 0 ||
+						bp.j <= 0
+					) {
+						continue;
+					}
+					const rf = bp.rock_flag ?? 1;
+					if (!binByRf.has(rf)) binByRf.set(rf, { x: [], y: [], hover: [] });
+					const g = binByRf.get(rf)!;
+					g.x.push(bp.sw);
+					g.y.push(bp.j);
+					g.hover.push(
+						`<b>Bin Median (RT ${rf})</b><br>${satSym}=${bp.sw.toFixed(3)} · J_pseudo=${bp.j.toFixed(3)}<br>Samples in bin: ${bp.count}`
+					);
+					if (bp.j > maxJ) maxJ = bp.j;
+					if (bp.j < minJ) minJ = bp.j;
+				}
+				for (const [rf, g] of [...binByRf.entries()].sort((a, b) => a[0] - b[0])) {
+					const color = getRockTypeColor(rf);
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `Binned RT ${rf}`,
+						x: g.x,
+						y: g.y,
+						hovertext: g.hover,
+						hovertemplate: `%{hovertext}<extra>Bin Median</extra>`,
+						marker: {
+							size: 7.5,
+							symbol: 'circle',
+							color,
+							opacity: 0.95,
+							line: { width: 1.2, color: '#FFFFFF' }
+						}
+					});
+				}
+			}
+
+			// 3. Optional Lab SCAL Overlay (real core Pc J-points in the matching formulation)
+			const scal = sr?.scal_data;
+			const canOverlayScal =
+				Boolean(sp.pseudoJOverlayScal) &&
+				sr?.has_real_scal !== false &&
+				scal &&
+				Array.isArray(scal.pc) &&
+				scal.pc.length > 0;
+			if (canOverlayScal && scal) {
+				const scalByRf = new Map<
+					number,
+					{ x: number[]; y: number[]; hover: string[] }
+				>();
+				const scalSatArr = useRawSw ? scal.sw : scal.swn;
+				for (let i = 0; i < scal.pc.length; i++) {
+					if (scal.excluded?.[i]) continue;
+					const sVal = scalSatArr?.[i];
+					let jScal = isHeightForm ? scal.j_height?.[i] : scal.j?.[i];
+					if (
+						isHeightForm &&
+						(jScal === undefined || !Number.isFinite(jScal)) &&
+						Number.isFinite(scal.h?.[i]) &&
+						Number.isFinite(scal.perm?.[i]) &&
+						Number.isFinite(scal.phit?.[i]) &&
+						scal.phit[i] > 0
+					) {
+						jScal = scal.h[i] * Math.sqrt(Math.max(0, scal.perm[i]) / scal.phit[i]);
+					}
+					if (
+						typeof sVal !== 'number' ||
+						typeof jScal !== 'number' ||
+						!Number.isFinite(sVal) ||
+						!Number.isFinite(jScal) ||
+						sVal <= 0 ||
+						jScal <= 0
+					) {
+						continue;
+					}
+					const rf = scal.rock_flags?.[i] ?? 1;
+					if (!scalByRf.has(rf)) scalByRf.set(rf, { x: [], y: [], hover: [] });
+					const g = scalByRf.get(rf)!;
+					g.x.push(sVal);
+					g.y.push(jScal);
+					g.hover.push(
+						`<b>Lab SCAL · ${scal.samples?.[i] ?? 'Plug'}</b> (${scal.well_names?.[i] ?? '—'})<br>` +
+							`RT ${rf} · Pc_res=${Number.isFinite(scal.pc?.[i]) ? scal.pc[i].toFixed(2) : '—'} psi<br>` +
+							`CPORE=${Number.isFinite(scal.phit?.[i]) ? scal.phit[i].toFixed(3) : '—'} · CPERM=${Number.isFinite(scal.perm?.[i]) ? scal.perm[i].toFixed(2) : '—'} mD<br>` +
+							`${useRawSw ? 'Sw' : 'Swn'}=${sVal.toFixed(3)} · J_SCAL=${jScal.toFixed(3)}`
+					);
+					if (jScal > maxJ) maxJ = jScal;
+					if (jScal < minJ) minJ = jScal;
+				}
+				for (const [rf, g] of [...scalByRf.entries()].sort((a, b) => a[0] - b[0])) {
+					const color = getRockTypeColor(rf);
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `Lab SCAL RT ${rf} (${g.x.length})`,
+						x: g.x,
+						y: g.y,
+						hovertext: g.hover,
+						hovertemplate: `%{hovertext}<extra>Lab SCAL Overlay</extra>`,
+						marker: {
+							size: 8,
+							symbol: 'diamond',
+							color,
+							opacity: 0.92,
+							line: { width: 1.5, color: '#0F172A' }
+						}
+					});
+				}
+			}
+
+			// 4. Fitted Pseudo-J Power-Law Curves (Global or Per-RT)
+			const isGlobalFitScope =
+				(sp.fitScope ?? sr?.fit_scope ?? 'per_rt') === 'global';
+			const activeFits = useRawSw
+				? sr?.fits_sw && Object.keys(sr.fits_sw).length > 0
+					? sr.fits_sw
+					: sr?.fits
+				: sr?.fits_swn && Object.keys(sr.fits_swn).length > 0
+					? sr.fits_swn
+					: sr?.fits;
+			if (activeFits) {
+				const sortedEntries = Object.entries(activeFits).sort(
+					([k1], [k2]) => Number(k1) - Number(k2)
+				);
+				const entriesToPlot = isGlobalFitScope
+					? sortedEntries.slice(0, 1)
+					: sortedEntries;
+				for (const [rfKey, fit] of entriesToPlot) {
+					const rfNum = Number(rfKey);
+					const color = isGlobalFitScope ? '#0F172A' : getRockTypeColor(rfNum);
+					const fitPrefix = isGlobalFitScope ? 'Global Fit' : `Fit RT ${rfKey}`;
+					const a = Number(fit.a ?? 0.2);
+					const b = Math.abs(Number(fit.b ?? 0.3));
+					if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) continue;
+					const xs: number[] = [];
+					const ys: number[] = [];
+					for (let k = 0; k <= 65; k++) {
+						const satVal = 0.03 * Math.pow(1.0 / 0.03, k / 65);
+						const jVal = a * Math.pow(satVal, -b);
+						if (Number.isFinite(jVal) && jVal > 0 && jVal <= maxJ * 1.6) {
+							xs.push(satVal);
+							ys.push(jVal);
+						}
+					}
+					const aStr = a >= 10 ? a.toFixed(1) : a < 0.01 ? a.toFixed(3) : a.toFixed(2);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${fitPrefix} (${aStr}·${satSym}^-${b.toFixed(2)})`,
+						x: xs,
+						y: ys,
+						line: { color, width: isGlobalFitScope ? 2.6 : 2.3 }
+					});
+				}
+			}
+
+			baseLayout.dragmode = 'zoom';
+			baseLayout.xaxis.title = {
+				text: useRawSw
+					? `Log Water Saturation ${swLbl} (v/v) [${poroLbl}–${swLbl}, PERM_TRANS]`
+					: `Normalized Water Saturation Swn (v/v) [${poroLbl}–${swLbl}, PERM_TRANS]`
+			};
+			baseLayout.yaxis.title = {
+				text: isHeightForm
+					? `Pseudo-J = h·√(k/φ) (${depthUnitLbl}·√mD)`
+					: 'Pseudo-J = 0.217·(Pc/σcosθ)·√(k/φ) (unitless)'
+			};
+			if (shfLogScale) {
+				baseLayout.xaxis.type = 'log';
+				baseLayout.yaxis.type = 'log';
+			} else {
+				baseLayout.xaxis.range = [0, 1.02];
+				baseLayout.yaxis.range = [0, Number((maxJ * 1.15).toFixed(2))];
+			}
+			return { traces, layout: baseLayout };
+		}
+
+		// SHF mode: SCAL Curve Fit / Pseudo-J Fit or Sw vs Height Above FWL
 		if (effectiveMode === 'shf') {
 			const sp = projectData.shfParams;
 			const fwl = sp.fwl;
 			const sr = projectData.shfResult;
 			const scal = sr?.scal_data;
+			const isPseudoJMode = (sp.calibrationSource ?? 'scal') === 'pseudo_j';
 
-			if (
-				workbench.scope === 'multi-well' &&
-				shfView === 'scal_fit' &&
-				scal &&
-				Array.isArray(scal.pc) &&
-				scal.pc.length > 0
-			) {
-				return buildScalCurveFitTraces();
+			if (workbench.scope === 'multi-well' && shfView === 'scal_fit') {
+				if (isPseudoJMode) {
+					return buildPseudoJTraces();
+				}
+				if (scal && Array.isArray(scal.pc) && scal.pc.length > 0) {
+					return buildScalCurveFitTraces();
+				}
 			}
 
 			if (workbench.scope === 'multi-well' && sr) {
@@ -8373,6 +8750,10 @@
 			void projectData.swirrConfig.excludedScalPointIds;
 			void projectData.selectedScalPointIds;
 			void projectData.shfResult;
+			void projectData.shfParams.calibrationSource;
+			void projectData.shfParams.pseudoJForm;
+			void projectData.shfParams.pseudoJPair;
+			void projectData.shfParams.pseudoJOverlayScal;
 			void projectData.shfParams.model;
 			void projectData.shfParams.jSatMode;
 			void projectData.shfParams.swirrSource;
@@ -8446,6 +8827,9 @@
 			void projectData.permTransformResult?.global_fit;
 			void projectData.permTransformFitScope;
 			void projectData.permTransformEquationType;
+			void projectData.permTransformExtraPredictors;
+			void projectData.permTransformVshCurve;
+			void projectData.permTransformConstrainPhysical;
 			void projectData.shfResult;
 			void projectData.swirrConfig.excludedScalPointIds;
 			void projectData.selectedScalPointIds;
@@ -8744,7 +9128,9 @@
 
 	let isScalCrossplotActive = $derived(
 		(effectiveMode === 'swirr-fit' && workbench.swirrCrossplotTab !== 'relperm') ||
-			(effectiveMode === 'shf' && shfView === 'scal_fit')
+			(effectiveMode === 'shf' &&
+				shfView === 'scal_fit' &&
+				(projectData.shfParams.calibrationSource ?? 'scal') !== 'pseudo_j')
 	);
 
 	let scalQcSummary = $derived.by(() => {
@@ -9402,8 +9788,14 @@
 				{/each}
 			</div>
 		{:else if effectiveMode === 'shf'}
+			{@const isPseudoJToolbar =
+				(projectData.shfParams.calibrationSource ?? 'scal') === 'pseudo_j'}
+			{@const realScalCount =
+				projectData.shfResult?.has_real_scal === true
+					? (projectData.shfResult?.scal_data?.pc?.length ?? 0)
+					: 0}
 			<div class="flex items-center gap-1">
-				{#each [['scal_fit', 'SCAL Curve Fit'], ['height_profile', 'Sw vs. Height']] as [vKey, vLbl]}
+				{#each [['scal_fit', isPseudoJToolbar ? 'Pseudo-J Fit' : 'SCAL Curve Fit'], ['height_profile', 'Sw vs. Height']] as [vKey, vLbl]}
 					<button
 						type="button"
 						onclick={() => (shfView = vKey as any)}
@@ -9416,7 +9808,7 @@
 					</button>
 				{/each}
 				{#if shfView === 'scal_fit'}
-					{#if (projectData.shfResult?.model ?? projectData.shfParams.model ?? 'leverett_j') === 'leverett_j'}
+					{#if isPseudoJToolbar || (projectData.shfResult?.model ?? projectData.shfParams.model ?? 'leverett_j') === 'leverett_j'}
 						<div
 							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
 						>
@@ -9425,10 +9817,11 @@
 									type="button"
 									onclick={() => projectData.setShfJSatMode(sKey as 'swn' | 'sw')}
 									title={sKey === 'swn'
-										? 'Plot & fit Leverett-J vs Normalized Water Saturation (Swn)'
-										: 'Plot & fit Leverett-J vs Water Saturation (Sw)'}
+										? 'Plot & fit J vs Normalized Water Saturation (Swn)'
+										: 'Plot & fit J vs Water Saturation (Sw)'}
 									class="h-5 px-1.5 text-[10px] font-medium transition-colors first:border-r first:border-[var(--border-hairline)] {(projectData
-										.shfParams.jSatMode ?? 'swn') === sKey
+										.shfParams.jSatMode ?? (isPseudoJToolbar ? 'sw' : 'swn')) ===
+									sKey
 										? 'bg-blue-600 font-semibold text-white'
 										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
 								>
@@ -9436,6 +9829,23 @@
 								</button>
 							{/each}
 						</div>
+					{/if}
+					{#if isPseudoJToolbar}
+						<button
+							type="button"
+							onclick={() =>
+								(projectData.shfParams.pseudoJOverlayScal =
+									!projectData.shfParams.pseudoJOverlayScal)}
+							title={realScalCount > 0
+								? `Toggle overlay of ${realScalCount} lab SCAL points on the Pseudo-J crossplot`
+								: 'Overlay lab SCAL points when available in project'}
+							class="h-5 rounded-xs border px-1.5 text-[10px] font-medium transition-colors {projectData
+								.shfParams.pseudoJOverlayScal
+								? 'border-emerald-600 bg-emerald-50 font-semibold text-emerald-800'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							SCAL Overlay{realScalCount > 0 ? ` (${realScalCount})` : ''}
+						</button>
 					{/if}
 					<button
 						type="button"
