@@ -35,7 +35,72 @@ from scipy.optimize import curve_fit
 from scipy.stats import ks_2samp, norm, rankdata
 
 VARIOGRAM_MODELS = ("exponential", "spherical", "gaussian")
-CLOUD_ESTIMATORS = ("kernel", "binned")
+CLOUD_ESTIMATORS = ("power_law", "kernel", "binned")
+CLOUD_TREND_TYPES = ("power_law", "semilog_exp")
+
+
+def _pav_non_decreasing(y: np.ndarray) -> np.ndarray:
+    """Pool-Adjacent-Violators (PAV) O(N) isotonic non-decreasing regression."""
+    arr = np.asarray(y, dtype=float).ravel()
+    n = arr.size
+    if n <= 1:
+        return arr.copy()
+    # Stack of blocks: (sum_val, count)
+    sums = arr.tolist()
+    counts = [1] * n
+    out_sums: List[float] = []
+    out_counts: List[int] = []
+    for s_val, c_val in zip(sums, counts, strict=True):
+        out_sums.append(s_val)
+        out_counts.append(c_val)
+        while (
+            len(out_sums) >= 2
+            and (out_sums[-2] / out_counts[-2]) > (out_sums[-1] / out_counts[-1])
+        ):
+            s_last = out_sums.pop()
+            c_last = out_counts.pop()
+            out_sums[-1] += s_last
+            out_counts[-1] += c_last
+    res = np.empty(n, dtype=float)
+    pos = 0
+    for s_val, c_val in zip(out_sums, out_counts, strict=True):
+        res[pos : pos + c_val] = s_val / float(c_val)
+        pos += c_val
+    return res
+
+
+def _enforce_monotone_smooth_resid_table(
+    trend_at_nodes: np.ndarray,
+    resid_table: np.ndarray,
+    smooth_sigma: float = 1.0,
+) -> np.ndarray:
+    """Enforce non-decreasing log10(K) along porosity for every quantile column.
+
+    By order-preservation of isotonic regression (PAV) and non-negative Gaussian
+    convolution, this simultaneously guarantees:
+      1. Non-decreasing permeability with increasing porosity at every quantile p.
+      2. Zero quantile crossing (P10 <= P25 <= P50 <= P75 <= P90) at every porosity.
+    """
+    n_nodes, n_probs = resid_table.shape
+    if n_nodes <= 1:
+        return resid_table
+    total_log_k = trend_at_nodes[:, None] + resid_table
+    iso_log_k = np.empty_like(total_log_k)
+    for j in range(n_probs):
+        iso_log_k[:, j] = _pav_non_decreasing(total_log_k[:, j])
+
+    if smooth_sigma > 1e-4 and n_nodes >= 5:
+        radius = max(1, int(np.ceil(2.5 * smooth_sigma)))
+        kx = np.arange(-radius, radius + 1, dtype=float)
+        kern = np.exp(-0.5 * (kx / smooth_sigma) ** 2)
+        kern /= float(np.sum(kern))
+        padded = np.pad(iso_log_k, ((radius, radius), (0, 0)), mode="edge")
+        smoothed = np.empty_like(iso_log_k)
+        for i in range(n_nodes):
+            smoothed[i] = np.tensordot(kern, padded[i : i + 2 * radius + 1], axes=(0, 0))
+        iso_log_k = smoothed
+
+    return iso_log_k - trend_at_nodes[:, None]
 
 
 def _stable_well_seed(base_seed: int, well_name: str, salt: str = "") -> int:
@@ -148,12 +213,20 @@ class CloudTransformModel:
     bin_edges: List[float]
     bin_counts: List[int]
     global_resid_std: float
+    trend_type: str = "power_law"
+    phi_p01: Optional[float] = None
+    phi_p99: Optional[float] = None
     r2_p50: Optional[float] = None
     rmse_p50: Optional[float] = None
 
     def trend_log_k(self, phi: np.ndarray) -> np.ndarray:
-        """Evaluate baseline linear trend in log10(K) vs porosity."""
-        return self.trend_intercept + self.trend_slope * np.asarray(phi, dtype=float)
+        """Evaluate baseline trend in log10(K) vs porosity (power-law default)."""
+        phi_a = np.asarray(phi, dtype=float)
+        if self.trend_type == "semilog_exp":
+            return self.trend_intercept + self.trend_slope * phi_a
+        return self.trend_intercept + self.trend_slope * np.log10(
+            np.clip(phi_a, 1e-4, None)
+        )
 
     def _interp_resid_row(
         self, phi_arr: np.ndarray
@@ -316,10 +389,12 @@ class CloudTransformModel:
         n_points: int = 40,
         variance_scale: float = 1.0,
     ) -> Dict[str, List[float]]:
-        """Evaluate P10/P25/P50/P75/P90 permeability envelopes across porosity."""
+        """Evaluate P10/P25/P50/P75/P90 permeability envelopes across core porosity support."""
         if phi_grid is None:
-            lo = max(0.005, self.phi_min)
-            hi = max(lo + 0.01, min(0.45, self.phi_max))
+            raw_lo = self.phi_p01 if self.phi_p01 is not None else self.phi_min
+            raw_hi = self.phi_p99 if self.phi_p99 is not None else self.phi_max
+            lo = max(0.005, float(raw_lo))
+            hi = max(lo + 0.01, min(0.45, float(raw_hi)))
             phi_grid = np.linspace(lo, hi, max(10, int(n_points)))
         else:
             phi_grid = np.asarray(phi_grid, dtype=float).ravel()
@@ -346,20 +421,25 @@ def fit_cloud_transform(
     constrain_physical: bool = True,
     min_bin_samples: int = 5,
     n_phi_nodes: int = 64,
+    trend_type: str = "power_law",
 ) -> CloudTransformModel:
     """Fit a bivariate conditional Cloud Transform model F(log10(K) | phi).
 
     Args:
         phi: Porosity array (fraction, v/v).
         perm: Permeability array (mD).
-        estimator: ``'kernel'`` (smooth locally weighted CCDF, default) or
-            ``'binned'`` (classic equal-frequency quantile bins).
+        estimator: ``'power_law'`` (smooth power-law backbone + empirical conditional
+            residual cloud), ``'kernel'`` (smooth monotonic locally weighted CCDF),
+            or ``'binned'`` (classic equal-frequency quantile bins).
         n_bins: Target number of porosity bins when ``estimator='binned'``.
         bandwidth: Optional Gaussian kernel bandwidth in porosity units (v/v).
             If None, estimated adaptively from porosity IQR/std.
-        constrain_physical: Enforce non-negative baseline porosity trend slope.
+        constrain_physical: Enforce non-negative porosity slope and isotonic
+            monotonicity of permeability quantiles along porosity.
         min_bin_samples: Minimum samples per bin in ``'binned'`` mode.
         n_phi_nodes: Number of porosity interpolation nodes for lookup table.
+        trend_type: Baseline detrending geometry: ``'power_law'`` (default, naturally
+            curves and flattens at high porosity) or ``'semilog_exp'``.
 
     Returns:
         Fitted :class:`CloudTransformModel`.
@@ -394,11 +474,40 @@ def fit_cloud_transform(
     log_k_fit = np.log10(np.clip(perm_fit, 1e-6, None))
     phi_min = float(np.min(phi_fit))
     phi_max = float(np.max(phi_fit))
+    if phi_fit.size >= 20:
+        phi_p01 = float(np.percentile(phi_fit, 1.0))
+        phi_p99 = float(np.percentile(phi_fit, 99.0))
+        if phi_p99 - phi_p01 <= 1e-5:
+            phi_p01, phi_p99 = phi_min, phi_max
+    else:
+        phi_p01, phi_p99 = phi_min, phi_max
     phi_std = float(np.std(phi_fit))
 
-    # Baseline linear trend in log10(K) vs phi for physically stable tail extrapolation
-    if phi_fit.size >= 2 and phi_std > 1e-7:
-        slope, intercept = np.polyfit(phi_fit, log_k_fit, 1)
+    trend_norm = (
+        "semilog_exp"
+        if str(trend_type or "power_law").strip().lower()
+        in ("semilog_exp", "semilog", "linear")
+        else "power_law"
+    )
+    est_norm = str(estimator or "kernel").strip().lower()
+    if est_norm not in CLOUD_ESTIMATORS:
+        est_norm = "kernel"
+    if est_norm == "power_law":
+        trend_norm = "power_law"
+
+    def _eval_trend(p_in: np.ndarray, icpt: float, slp: float) -> np.ndarray:
+        if trend_norm == "semilog_exp":
+            return icpt + slp * p_in
+        return icpt + slp * np.log10(np.clip(p_in, 1e-4, None))
+
+    # Baseline trend in log10(K) vs log10(phi) (power-law, default) or phi (semilog)
+    x_trend = (
+        phi_fit
+        if trend_norm == "semilog_exp"
+        else np.log10(np.clip(phi_fit, 1e-4, None))
+    )
+    if phi_fit.size >= 2 and float(np.std(x_trend)) > 1e-7:
+        slope, intercept = np.polyfit(x_trend, log_k_fit, 1)
         slope = float(slope)
         intercept = float(intercept)
         if constrain_physical and slope < 0.0:
@@ -408,28 +517,29 @@ def fit_cloud_transform(
         slope = 0.0
         intercept = float(np.median(log_k_fit))
 
-    resid_fit = log_k_fit - (intercept + slope * phi_fit)
+    resid_fit = log_k_fit - _eval_trend(phi_fit, intercept, slope)
+    if est_norm == "power_law":
+        # Center residuals strictly on median = 0 so P50 follows the exact power-law curve
+        med_shift = float(np.median(resid_fit))
+        intercept += med_shift
+        resid_fit = resid_fit - med_shift
+
     global_resid_std = float(np.std(resid_fit)) if resid_fit.size >= 2 else 0.0
-
-    est_norm = str(estimator or "kernel").strip().lower()
-    if est_norm not in CLOUD_ESTIMATORS:
-        est_norm = "kernel"
-
     prob_grid = np.linspace(0.005, 0.995, 101)
 
-    # Adaptive Gaussian kernel bandwidth
+    # Adaptive Gaussian kernel bandwidth (slightly smoother default to avoid chasing local noise)
     if bandwidth is not None and np.isfinite(bandwidth) and float(bandwidth) > 1e-4:
-        bw = float(np.clip(bandwidth, 0.005, 0.25))
+        bw = float(np.clip(bandwidth, 0.01, 0.25))
     else:
         q75, q25 = np.percentile(phi_fit, [75, 25])
         iqr_sigma = float((q75 - q25) / 1.34898) if (q75 > q25) else phi_std
         scale_phi = (
             min(phi_std, iqr_sigma)
             if (phi_std > 1e-6 and iqr_sigma > 1e-6)
-            else max(phi_std, iqr_sigma, 0.02)
+            else max(phi_std, iqr_sigma, 0.025)
         )
         silverman = 1.06 * scale_phi * (phi_fit.size ** (-0.2))
-        bw = float(np.clip(silverman * 1.25, 0.015, 0.08))
+        bw = float(np.clip(silverman * 2.0, 0.03, 0.12))
 
     bin_edges_out: List[float] = []
     bin_counts_out: List[int] = []
@@ -443,19 +553,53 @@ def fit_cloud_transform(
         actual_bins = 1
         bin_edges_out = [round(phi_min, 5), round(phi_max, 5)]
         bin_counts_out = [int(phi_fit.size)]
+    elif est_norm == "power_law":
+        # Smooth Power-Law P50 backbone + smoothly varying empirical conditional residual cloud
+        actual_bins = max(2, int(n_bins))
+        n_nodes = max(12, min(int(n_phi_nodes), 80))
+        phi_nodes = np.linspace(phi_p01, phi_p99, n_nodes)
+        q_global = _weighted_quantiles(resid_fit, np.ones_like(resid_fit), prob_grid)
+        global_iqr = float(
+            np.percentile(resid_fit, 75) - np.percentile(resid_fit, 25)
+        )
+        global_scale = max(global_iqr / 1.34898, global_resid_std, 1e-4)
+        scale_bw = max(bw * 1.5, 0.05)
+        resid_table = np.empty((n_nodes, prob_grid.size), dtype=float)
+        for idx_n, p_node in enumerate(phi_nodes):
+            w = np.exp(-0.5 * ((phi_fit - p_node) / scale_bw) ** 2)
+            w_sum = float(np.sum(w))
+            if w_sum > 1e-12:
+                loc_q25, loc_q75 = _weighted_quantiles(
+                    resid_fit, w, np.array([0.25, 0.75], dtype=float)
+                )
+                loc_scale = max((loc_q75 - loc_q25) / 1.34898, global_scale * 0.55)
+                ratio = float(np.clip(loc_scale / global_scale, 0.55, 1.45))
+            else:
+                ratio = 1.0
+            resid_table[idx_n] = q_global * ratio
+        if constrain_physical:
+            trend_at_nodes = _eval_trend(phi_nodes, intercept, slope)
+            resid_table = _enforce_monotone_smooth_resid_table(
+                trend_at_nodes, resid_table, smooth_sigma=1.0
+            )
+        edge_count = max(2, min(actual_bins, max(2, phi_fit.size // 5)))
+        bin_edges_out = [
+            round(float(e), 5)
+            for e in np.quantile(phi_fit, np.linspace(0.0, 1.0, edge_count + 1))
+        ]
+        bin_counts_out = [int(round(phi_fit.size / edge_count))] * edge_count
     elif est_norm == "binned":
         target_bins = max(2, min(int(n_bins), 25))
         max_feasible = max(1, int(phi_fit.size // max(2, int(min_bin_samples))))
         actual_bins = max(1, min(target_bins, max_feasible))
         if actual_bins == 1:
-            phi_nodes = np.array([phi_min, phi_max], dtype=float)
+            phi_nodes = np.array([phi_p01, phi_p99], dtype=float)
             q_row = _weighted_quantiles(resid_fit, np.ones_like(resid_fit), prob_grid)
             resid_table = np.vstack([q_row, q_row])
             bin_edges_out = [round(phi_min, 5), round(phi_max, 5)]
             bin_counts_out = [int(phi_fit.size)]
         else:
             raw_edges = np.quantile(phi_fit, np.linspace(0.0, 1.0, actual_bins + 1))
-            # Collapse duplicate quantile edges if porosity values repeat heavily
             edges = np.unique(raw_edges)
             if edges.size < 2:
                 edges = np.array([phi_min, phi_max], dtype=float)
@@ -474,7 +618,7 @@ def fit_cloud_transform(
                 r_bin = resid_fit[m]
                 rows.append(_weighted_quantiles(r_bin, np.ones_like(r_bin), prob_grid))
             if len(centers) < 2:
-                phi_nodes = np.array([phi_min, phi_max], dtype=float)
+                phi_nodes = np.array([phi_p01, phi_p99], dtype=float)
                 q_row = _weighted_quantiles(
                     resid_fit, np.ones_like(resid_fit), prob_grid
                 )
@@ -485,16 +629,21 @@ def fit_cloud_transform(
             else:
                 phi_nodes = np.asarray(centers, dtype=float)
                 resid_table = np.vstack(rows)
+                if constrain_physical:
+                    trend_at_nodes = _eval_trend(phi_nodes, intercept, slope)
+                    resid_table = _enforce_monotone_smooth_resid_table(
+                        trend_at_nodes, resid_table, smooth_sigma=0.0
+                    )
                 actual_bins = len(centers)
                 bin_edges_out = [round(float(e), 5) for e in edges]
                 bin_counts_out = counts
     else:
-        # Smooth Gaussian-kernel locally weighted CCDF
+        # Smooth Gaussian-kernel locally weighted CCDF anchored on [phi_p01, phi_p99]
         actual_bins = max(2, int(n_bins))
         n_nodes = max(12, min(int(n_phi_nodes), 80))
-        phi_nodes = np.linspace(phi_min, phi_max, n_nodes)
+        phi_nodes = np.linspace(phi_p01, phi_p99, n_nodes)
         resid_table = np.empty((n_nodes, prob_grid.size), dtype=float)
-        min_eff_n = min(float(max(5, min_bin_samples)), float(phi_fit.size) * 0.6)
+        min_eff_n = min(float(max(8, min_bin_samples)), float(phi_fit.size) * 0.6)
         for idx_n, p_node in enumerate(phi_nodes):
             dist = phi_fit - p_node
             cur_bw = bw
@@ -508,7 +657,11 @@ def fit_cloud_transform(
                     break
                 cur_bw *= 1.5
             resid_table[idx_n] = _weighted_quantiles(resid_fit, w, prob_grid)
-        # Report informative quantile bin edges for diagnostics
+        if constrain_physical:
+            trend_at_nodes = _eval_trend(phi_nodes, intercept, slope)
+            resid_table = _enforce_monotone_smooth_resid_table(
+                trend_at_nodes, resid_table, smooth_sigma=1.2
+            )
         edge_count = max(2, min(actual_bins, max(2, phi_fit.size // 5)))
         bin_edges_out = [
             round(float(e), 5)
@@ -525,12 +678,15 @@ def fit_cloud_transform(
         trend_slope=round(slope, 6),
         phi_min=round(phi_min, 5),
         phi_max=round(phi_max, 5),
+        phi_p01=round(phi_p01, 5),
+        phi_p99=round(phi_p99, 5),
         phi_nodes=phi_nodes,
         prob_grid=prob_grid,
         resid_table=resid_table,
         bin_edges=bin_edges_out,
         bin_counts=bin_counts_out,
         global_resid_std=round(global_resid_std, 5),
+        trend_type=trend_norm,
     )
 
     # Evaluate deterministic P50 median fit metrics on full training set

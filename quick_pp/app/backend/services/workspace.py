@@ -2820,8 +2820,8 @@ class WorkspacePermTransformRequest(BaseModel):
         description="Transform method: 'power_law' (K = a * Phi^b), 'semilog_exp' (K = a * 10^(b * Phi)), or 'cloud_transform' (geostatistical p-field Cloud Transform).",
     )
     cloud_estimator: str = Field(
-        "kernel",
-        description="Conditional CDF estimator for cloud_transform: 'kernel' (smooth locally weighted CCDF) or 'binned' (equal-frequency quantile bins).",
+        "power_law",
+        description="Conditional CDF estimator for cloud_transform: 'power_law' (smooth power-law backbone + conditional residual cloud), 'kernel' (smooth monotonic locally weighted CCDF), or 'binned' (equal-frequency quantile bins).",
     )
     cloud_n_bins: int = Field(
         10,
@@ -11475,10 +11475,11 @@ def workspace_perm_transform_compute(
         )
         if cloud_var_model not in ("exponential", "spherical", "gaussian"):
             cloud_var_model = "exponential"
+        cloud_est_raw = str(req.cloud_estimator or "power_law").strip().lower()
         cloud_estimator = (
-            "binned"
-            if str(req.cloud_estimator or "kernel").strip().lower() == "binned"
-            else "kernel"
+            cloud_est_raw
+            if cloud_est_raw in ("power_law", "kernel", "binned")
+            else "power_law"
         )
         cloud_n_bins = max(2, min(int(req.cloud_n_bins or 10), 25))
         cloud_bandwidth = (

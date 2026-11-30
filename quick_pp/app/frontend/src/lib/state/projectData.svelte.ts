@@ -253,7 +253,7 @@ export type LogPoroCurve = 'PHIE' | 'PHIT';
 export type PermTransformFitScope = 'global' | 'per_rt';
 export type PermTransformEquationType = 'power_law' | 'semilog_exp' | 'cloud_transform';
 export type PermTransformExtraPredictor = 'VSHALE' | 'SWIRR' | 'DT';
-export type CloudEstimatorType = 'kernel' | 'binned';
+export type CloudEstimatorType = 'power_law' | 'kernel' | 'binned';
 export type CloudVariogramModel = 'exponential' | 'spherical' | 'gaussian';
 export type CloudCoVariable = 'none' | 'VSHALE' | 'SWIRR' | 'DT';
 export type PermTransformPlotView = 'phi-k' | 'cloud-qc';
@@ -397,8 +397,9 @@ class ProjectDataState {
 	permTransformExtraPredictors = $state<PermTransformExtraPredictor[]>([]);
 	permTransformVshCurve = $state<DrtVshCurve>('auto');
 	permTransformConstrainPhysical = $state<boolean>(true);
-	permTransformCloudEstimator = $state<CloudEstimatorType>('kernel');
+	permTransformCloudEstimator = $state<CloudEstimatorType>('power_law');
 	permTransformCloudNBins = $state<number>(10);
+	permTransformCloudBandwidth = $state<number>(0);
 	permTransformCloudVariogramModel = $state<CloudVariogramModel>('exponential');
 	permTransformCloudAutoVariogram = $state<boolean>(true);
 	permTransformCloudVerticalRange = $state<number>(3.0);
@@ -1281,6 +1282,7 @@ class ProjectDataState {
 					permTransformConstrainPhysical: this.permTransformConstrainPhysical,
 					permTransformCloudEstimator: this.permTransformCloudEstimator,
 					permTransformCloudNBins: this.permTransformCloudNBins,
+					permTransformCloudBandwidth: this.permTransformCloudBandwidth,
 					permTransformCloudVariogramModel: this.permTransformCloudVariogramModel,
 					permTransformCloudAutoVariogram: this.permTransformCloudAutoVariogram,
 					permTransformCloudVerticalRange: this.permTransformCloudVerticalRange,
@@ -1357,6 +1359,7 @@ class ProjectDataState {
 						'permTransformConstrainPhysical',
 						'permTransformCloudEstimator',
 						'permTransformCloudNBins',
+						'permTransformCloudBandwidth',
 						'permTransformCloudVariogramModel',
 						'permTransformCloudAutoVariogram',
 						'permTransformCloudVerticalRange',

@@ -591,6 +591,10 @@
 						constrain_physical: requestedConstrain,
 						cloud_estimator: projectData.permTransformCloudEstimator,
 						cloud_n_bins: projectData.permTransformCloudNBins,
+						cloud_bandwidth:
+							projectData.permTransformCloudBandwidth > 0
+								? projectData.permTransformCloudBandwidth
+								: null,
 						cloud_variogram_model: projectData.permTransformCloudVariogramModel,
 						cloud_auto_variogram: projectData.permTransformCloudAutoVariogram,
 						cloud_vertical_range: projectData.permTransformCloudVerticalRange,
@@ -1059,16 +1063,24 @@
 						<!-- Conditional CDF Estimator -->
 						<div>
 							<span class="mb-1 block text-[9.5px] font-semibold text-[var(--text-primary)]">
-								Conditional CDF Estimator
+								Conditional Cloud Model
 							</span>
-							<div class="grid grid-cols-2 gap-1">
-								{#each [['kernel', 'Kernel CCDF (Smooth)'], ['binned', 'Quantile Bins (Classic)']] as [estKey, estLbl]}
+							<div class="grid grid-cols-3 gap-1">
+								{#each [['power_law', 'Power-Law Cloud', 'Smooth K = a·Φ^b backbone + heteroscedastic residual cloud'], ['kernel', 'Kernel CCDF', 'Data-driven locally weighted smooth monotonic CCDF'], ['binned', 'Quantile Bins', 'Classic equal-frequency porosity quantile bins']] as [estKey, estLbl, estTip]}
 									<button
 										type="button"
-										onclick={() =>
-											(projectData.permTransformCloudEstimator =
-												estKey as CloudEstimatorType)}
-										class="h-6 rounded-xs border px-1.5 text-[9.5px] font-medium transition-colors {projectData.permTransformCloudEstimator ===
+										title={estTip}
+										onclick={() => {
+											projectData.permTransformCloudEstimator =
+												estKey as CloudEstimatorType;
+											if (
+												projectData.permTransformResult &&
+												!projectData.isComputingMultiWell
+											) {
+												void executePermTransform(false);
+											}
+										}}
+										class="h-6 rounded-xs border px-1 text-[9.5px] font-medium transition-colors {projectData.permTransformCloudEstimator ===
 										estKey
 											? 'border-violet-600 bg-white font-semibold text-violet-700 shadow-2xs'
 											: 'border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] hover:bg-white'}"
@@ -1088,7 +1100,29 @@
 										step={1}
 									/>
 								</div>
+							{:else if projectData.permTransformCloudEstimator === 'kernel'}
+								<div class="mt-1">
+									<NumericScrubber
+										label="Kernel Smoothness (0 = Auto)"
+										bind:value={projectData.permTransformCloudBandwidth}
+										unit="v/v"
+										min={0.0}
+										max={0.18}
+										step={0.01}
+									/>
+								</div>
 							{/if}
+							<label
+								class="mt-1 flex cursor-pointer items-center justify-between gap-2 text-[9.5px] font-medium text-[var(--text-primary)]"
+								title="Enforce non-decreasing P10–P90 permeability quantiles with increasing porosity (isotonic smoothing)"
+							>
+								<span>Monotonic Envelopes in Φ (No Backward Dips)</span>
+								<input
+									type="checkbox"
+									bind:checked={projectData.permTransformConstrainPhysical}
+									class="h-3.5 w-3.5 accent-violet-600"
+								/>
+							</label>
 						</div>
 
 						<!-- 1D Vertical Variogram -->
@@ -1625,7 +1659,11 @@
 								<tr class="h-6 border-b border-[var(--border-hairline)]">
 									<th class="px-1.5 font-semibold">{isGlobalFit ? 'Scope' : 'DRT'}</th>
 									<th class="px-1 text-right font-semibold">
-										{cloudDiagRes.estimator === 'binned' ? 'Bins' : 'BW'}
+										{cloudDiagRes.estimator === 'binned'
+											? 'Bins'
+											: cloudDiagRes.estimator === 'power_law'
+												? 'Exp b'
+												: 'BW'}
 									</th>
 									<th class="px-1 text-right font-semibold" title="Residual std dev in log10(K)">
 										σ_logK
@@ -1663,7 +1701,9 @@
 										<td class="mono-num px-1 text-right text-[10px]">
 											{cloudDiagRes.estimator === 'binned'
 												? (fit.cloud_bins ?? cloudDiagRes.n_bins)
-												: fmtNum(fit.cloud_bandwidth ?? cloudDiagRes.bandwidth, 3)}
+												: cloudDiagRes.estimator === 'power_law'
+													? fmtNum(fit.b, 2)
+													: fmtNum(fit.cloud_bandwidth ?? cloudDiagRes.bandwidth, 3)}
 										</td>
 										<td class="mono-num px-1 text-right text-[10px]">
 											{fit.cloud_resid_std != null ? fmtNum(fit.cloud_resid_std, 2) : '—'}

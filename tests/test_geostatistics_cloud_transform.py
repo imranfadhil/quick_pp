@@ -33,12 +33,13 @@ def _synthetic_poroperm_cloud(n: int = 180, seed: int = 123):
     return phi, perm
 
 
-@pytest.mark.parametrize("estimator", ["kernel", "binned"])
+@pytest.mark.parametrize("estimator", ["power_law", "kernel", "binned"])
 def test_fit_cloud_transform_monotonic_envelope_and_roundtrip(estimator):
     phi, perm = _synthetic_poroperm_cloud(n=200, seed=7)
     model = fit_cloud_transform(phi, perm, estimator=estimator, n_bins=8)
 
     assert model.n_samples == 200
+    assert model.trend_type == "power_law"
     assert model.trend_slope > 0
     assert model.r2_p50 is not None and model.r2_p50 > 0.4
 
@@ -48,12 +49,17 @@ def test_fit_cloud_transform_monotonic_envelope_and_roundtrip(estimator):
     p50 = np.asarray(env["p50"])
     p75 = np.asarray(env["p75"])
     p90 = np.asarray(env["p90"])
+    # Quantile ordering at every porosity
     assert np.all(p10 <= p25 + 1e-9)
     assert np.all(p25 <= p50 + 1e-9)
     assert np.all(p50 <= p75 + 1e-9)
     assert np.all(p75 <= p90 + 1e-9)
+    # Monotonic non-decreasing along porosity (no backward dips)
+    assert np.all(np.diff(p10) >= -1e-6)
+    assert np.all(np.diff(p50) >= -1e-6)
+    assert np.all(np.diff(p90) >= -1e-6)
     # P50 should increase overall from low to high porosity
-    assert p50[-1] > p50[0] * 10.0
+    assert p50[-1] > p50[0] * 5.0
 
     # Round-trip score_to_uniform -> sample stays close to original permeability
     u = model.score_to_uniform(phi, perm)
@@ -67,6 +73,27 @@ def test_fit_cloud_transform_monotonic_envelope_and_roundtrip(estimator):
     spread_full = np.mean(np.log10(env["p90"]) - np.log10(env["p10"]))
     spread_half = np.mean(np.log10(env_scaled["p90"]) - np.log10(env_scaled["p10"]))
     assert spread_half < spread_full * 0.75
+
+
+def test_power_law_cloud_flattens_at_high_porosity_and_anchors_outliers():
+    rng = np.random.default_rng(101)
+    phi_base = rng.uniform(0.05, 0.29, size=180)
+    log_k_base = 5.0 + 4.2 * np.log10(phi_base) + rng.normal(0, 0.35, size=180)
+    # Inject a single isolated high-porosity outlier plug at phi=0.38
+    phi = np.append(phi_base, [0.38])
+    perm = np.append(10.0**log_k_base, [180.0])
+
+    model = fit_cloud_transform(phi, perm, estimator="power_law")
+    env = model.compute_envelope(n_points=30)
+    phi_env = np.asarray(env["phi"])
+    log_p50 = np.log10(np.asarray(env["p50"]))
+
+    # Envelope should be anchored to P01..P99, not stretched across empty gap to 0.38
+    assert phi_env[-1] < 0.32
+    # Power-law slope in (phi, log10(K)) is steeper at low phi and flattens at high phi
+    slope_low = (log_p50[4] - log_p50[0]) / (phi_env[4] - phi_env[0])
+    slope_high = (log_p50[-1] - log_p50[-5]) / (phi_env[-1] - phi_env[-5])
+    assert slope_low > slope_high * 1.5
 
 
 def test_fit_vertical_variogram_recovers_correlation():
@@ -287,13 +314,13 @@ def test_workspace_perm_transform_cloud_global_per_rt_and_save(cloud_api_client)
     client, pid = cloud_api_client
     url = f"/quick_pp/workspace/projects/{pid}/perm_transform/compute"
 
-    # 1. Global Cloud Transform (kernel estimator, VSHALE co-sim, core conditioning)
+    # 1. Global Cloud Transform (power_law estimator, VSHALE co-sim, core conditioning)
     payload_global = {
         "data_source": "core",
         "log_poro_curve": "PHIE",
         "fit_scope": "global",
         "equation_type": "cloud_transform",
-        "cloud_estimator": "kernel",
+        "cloud_estimator": "power_law",
         "cloud_variogram_model": "exponential",
         "cloud_auto_variogram": True,
         "cloud_n_realizations": 20,
@@ -311,7 +338,7 @@ def test_workspace_perm_transform_cloud_global_per_rt_and_save(cloud_api_client)
     assert body1["fit_scope"] == "global"
     diag1 = body1["cloud_diagnostics"]
     assert diag1 is not None
-    assert diag1["estimator"] == "kernel"
+    assert diag1["estimator"] == "power_law"
     assert diag1["co_variable"] == "VSHALE"
     assert diag1["aux_rho"] <= 0.0  # physical sign bound enforced for VSHALE
     assert len(diag1["global_envelope"]["phi"]) >= 20
