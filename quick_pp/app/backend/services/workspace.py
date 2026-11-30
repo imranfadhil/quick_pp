@@ -2530,7 +2530,11 @@ class WorkspaceRockTypingRequest(BaseModel):
     )
     data_source: str = Field(
         "core",
-        description="Input data source for rock typing & RT classifier target labels: 'core' (CPORE & CPERM) or 'log' (PHIT & PERM)",
+        description="Input data source for rock typing & RT classifier target labels: 'core' (CPORE & CPERM) or 'log' (PHIE/PHIT & PERM)",
+    )
+    log_poro_curve: str = Field(
+        "PHIE",
+        description="Preferred calculated log porosity curve when data_source=='log' (and for non-reservoir gating): 'PHIE' (effective porosity, default) or 'PHIT' (total porosity)",
     )
     method: str = Field(
         "fzi",
@@ -2697,7 +2701,11 @@ class WorkspacePermTransformRequest(BaseModel):
     )
     data_source: str = Field(
         "core",
-        description="Input data source for fitting poro-perm curves: 'core' (CPORE & CPERM) or 'log' (PHIT & PERM)",
+        description="Input data source for fitting poro-perm curves: 'core' (CPORE & CPERM) or 'log' (PHIE/PHIT & PERM)",
+    )
+    log_poro_curve: str = Field(
+        "PHIE",
+        description="Preferred calculated log porosity curve for log-mode fitting and continuous PERM_TRANS generation: 'PHIE' (effective porosity, default) or 'PHIT' (total porosity)",
     )
     fit_scope: str = Field(
         "per_rt",
@@ -8790,19 +8798,36 @@ def _compute_well_non_res_mask(
     phit_cutoff: float = 0.05,
     vsh_cutoff: float = 0.50,
     perm_cutoff: float = 0.01,
+    log_poro_curve: str = "PHIE",
 ) -> pd.Series:
     """Compute boolean mask for non-reservoir depth rows (ROCK_FLAG = 0) on a well DataFrame."""
     if w_df.empty:
         return pd.Series(dtype=bool)
 
+    poro_pref = (
+        "PHIT" if str(log_poro_curve or "PHIE").strip().upper() == "PHIT" else "PHIE"
+    )
+    poro_order = (
+        ("PHIT", "PHIE", "POROSITY", "POR", "PHIT_CONSTRUCTED", "CPORE")
+        if poro_pref == "PHIT"
+        else ("PHIE", "PHIT", "POROSITY", "POR", "PHIT_CONSTRUCTED", "CPORE")
+    )
     phit_s = pd.Series(np.nan, index=w_df.index, dtype=float)
-    for pcol in ("PHIT", "POROSITY", "POR", "PHIT_CONSTRUCTED", "CPORE"):
+    primary_found: Optional[str] = None
+    for pcol in poro_order:
         if pcol in w_df.columns:
             ps = pd.to_numeric(w_df[pcol], errors="coerce")
             if ps.notna().any():
                 if float(ps.dropna().median()) > 1.0:
                     ps = ps / 100.0
-                phit_s = phit_s.combine_first(ps)
+                if primary_found is None:
+                    primary_found = pcol
+                    phit_s = ps
+                elif not (
+                    (primary_found == "PHIE" and pcol == "PHIT")
+                    or (primary_found == "PHIT" and pcol == "PHIE")
+                ):
+                    phit_s = phit_s.combine_first(ps)
 
     vsh_s = pd.Series(np.nan, index=w_df.index, dtype=float)
     for vcol in ("VSHALE", "VSH", "VSH_GR", "VSH_DN", "VSH_TS", "VCLAY", "VCL"):
@@ -8859,15 +8884,25 @@ def _execute_workspace_rock_typing(
     data_source = (
         "log" if str(req.data_source or "core").strip().lower() == "log" else "core"
     )
-    poro_label = "CPORE" if data_source == "core" else "PHIT"
-    perm_label = "CPERM" if data_source == "core" else "PERM"
+    log_poro_curve = (
+        "PHIT"
+        if str(req.log_poro_curve or "PHIE").strip().upper() == "PHIT"
+        else "PHIE"
+    )
     raw_fzi_data = _compute_fzi_data_sync(
         project_id,
         dt_matrix=req.dt_matrix,
         dt_fluid=req.dt_fluid,
         data_source=data_source,
         vsh_curve=req.vsh_curve,
+        log_poro_curve=log_poro_curve,
     )
+    poro_label = (
+        "CPORE"
+        if data_source == "core"
+        else str(raw_fzi_data.get("poro_label") or log_poro_curve)
+    )
+    perm_label = "CPERM" if data_source == "core" else "PERM"
     vsh_label = str(raw_fzi_data.get("vsh_label") or "VSHALE")
     has_sonic = bool(raw_fzi_data.get("has_sonic", False))
     sonic_wells = list(raw_fzi_data.get("sonic_wells") or [])
@@ -8906,7 +8941,7 @@ def _execute_workspace_rock_typing(
             src_desc = (
                 "Core (CPORE & CPERM)"
                 if data_source == "core"
-                else "Calculated Logs (PHIT & PERM)"
+                else f"Calculated Logs ({poro_label} & PERM)"
             )
             zone_desc = (
                 f"zone(s) [{', '.join(req.zones)}]"
@@ -9267,6 +9302,7 @@ def _execute_workspace_rock_typing(
                     phit_cutoff=req.non_res_phit_cutoff,
                     vsh_cutoff=req.non_res_vsh_cutoff,
                     perm_cutoff=req.non_res_perm_cutoff,
+                    log_poro_curve=log_poro_curve,
                 )
             else:
                 nr_mask_w = pd.Series(False, index=w_copy.index)
@@ -9854,6 +9890,7 @@ def _execute_workspace_rock_typing(
     return {
         "project_id": project_id,
         "data_source": data_source,
+        "log_poro_curve": log_poro_curve,
         "poro_label": poro_label,
         "perm_label": perm_label,
         "vsh_label": vsh_label,
@@ -9870,6 +9907,7 @@ def _execute_workspace_rock_typing(
         "saved_wells": saved_wells,
         "diagnostics": {
             "data_source": data_source,
+            "log_poro_curve": log_poro_curve,
             "poro_label": poro_label,
             "perm_label": perm_label,
             "optimal_k": optimal_k,
@@ -9929,6 +9967,7 @@ def _execute_workspace_rock_typing(
         },
         "data": {
             "data_source": data_source,
+            "log_poro_curve": log_poro_curve,
             "poro_label": poro_label,
             "perm_label": perm_label,
             "vsh_label": vsh_label,
@@ -9972,16 +10011,26 @@ def _execute_workspace_rock_typing(
 def workspace_perm_transform_compute(
     project_id: int, req: WorkspacePermTransformRequest
 ) -> Dict[str, Any]:
-    """Fit power-law permeability transforms (a * PHIT^b) per ROCK_FLAG and optionally save PERM_TRANS."""
+    """Fit poro-perm permeability transforms per ROCK_FLAG (using PHIE by default, or PHIT when selected) and optionally save PERM_TRANS."""
     try:
         data_source = (
             "log" if str(req.data_source or "core").strip().lower() == "log" else "core"
         )
-        poro_label = "CPORE" if data_source == "core" else "PHIT"
-        perm_label = "CPERM" if data_source == "core" else "PERM"
-        fzi_data = _filter_fzi_data_by_wells(
-            _compute_fzi_data_sync(project_id, data_source=data_source), req.well_names
+        log_poro_curve = (
+            "PHIT"
+            if str(req.log_poro_curve or "PHIE").strip().upper() == "PHIT"
+            else "PHIE"
         )
+        raw_fzi_pt = _compute_fzi_data_sync(
+            project_id, data_source=data_source, log_poro_curve=log_poro_curve
+        )
+        poro_label = (
+            "CPORE"
+            if data_source == "core"
+            else str(raw_fzi_pt.get("poro_label") or log_poro_curve)
+        )
+        perm_label = "CPERM" if data_source == "core" else "PERM"
+        fzi_data = _filter_fzi_data_by_wells(raw_fzi_pt, req.well_names)
         if req.zones or req.min_depth is not None or req.max_depth is not None:
             w_arr_pt = fzi_data.get("well_names") or []
             d_arr_pt = fzi_data.get("depths") or []
@@ -10322,13 +10371,35 @@ def workspace_perm_transform_compute(
 
             d_series = pd.to_numeric(w_df["DEPTH"], errors="coerce")
 
-            # Resolve continuous log PHIT first, with fallback estimation when it is absent
-            phit_s = pd.Series(np.nan, index=w_df.index, dtype=float)
-            for pcol in ("PHIT", "POROSITY", "POR"):
-                if pcol in w_df.columns:
-                    ps = pd.to_numeric(w_df[pcol], errors="coerce")
-                    ps = ps.where(ps > 0, np.nan)
-                    phit_s = phit_s.combine_first(ps)
+            # Resolve continuous log porosity according to log_poro_curve ('PHIE' default, or 'PHIT'),
+            # avoiding backfilling zero-PHIE shale depths with PHIT (or vice versa) when the primary curve exists.
+            log_poro_order = (
+                ("PHIT", "PHIE", "POROSITY", "POR")
+                if log_poro_curve == "PHIT"
+                else ("PHIE", "PHIT", "POROSITY", "POR")
+            )
+
+            def _resolve_log_poro_series(df_w: pd.DataFrame) -> pd.Series:
+                out_s = pd.Series(np.nan, index=df_w.index, dtype=float)
+                primary_col: Optional[str] = None
+                for pcol in log_poro_order:
+                    if pcol in df_w.columns:
+                        ps = pd.to_numeric(df_w[pcol], errors="coerce")
+                        if ps.notna().any():
+                            if float(ps.dropna().median()) > 1.0:
+                                ps = ps / 100.0
+                            ps_pos = ps.where(ps > 0, np.nan)
+                            if primary_col is None:
+                                primary_col = pcol
+                                out_s = ps_pos
+                            elif not (
+                                (primary_col == "PHIE" and pcol == "PHIT")
+                                or (primary_col == "PHIT" and pcol == "PHIE")
+                            ):
+                                out_s = out_s.combine_first(ps_pos)
+                return out_s
+
+            phit_s = _resolve_log_poro_series(w_df)
             if phit_s.isna().all():
                 if "RHOB" in w_df.columns and w_df["RHOB"].notna().any():
                     rhob_s = pd.to_numeric(w_df["RHOB"], errors="coerce")
@@ -10369,11 +10440,7 @@ def workspace_perm_transform_compute(
                         ks = ks.where(ks > 0, np.nan)
                         scatter_perm_s = scatter_perm_s.combine_first(ks)
             else:
-                for pcol in ("PHIT", "POROSITY", "POR"):
-                    if pcol in w_df.columns:
-                        ps = pd.to_numeric(w_df[pcol], errors="coerce")
-                        ps = ps.where(ps > 0, np.nan)
-                        scatter_phit_s = scatter_phit_s.combine_first(ps)
+                scatter_phit_s = _resolve_log_poro_series(w_df)
                 for kcol in ("PERM", "KLOGH", "PERMEABILITY", "K", "PERM_TRANS"):
                     if kcol in w_df.columns:
                         ks = pd.to_numeric(w_df[kcol], errors="coerce")
@@ -10639,6 +10706,7 @@ def workspace_perm_transform_compute(
         return {
             "project_id": project_id,
             "data_source": data_source,
+            "log_poro_curve": log_poro_curve,
             "fit_scope": fit_scope,
             "equation_type": equation_type,
             "poro_label": poro_label,
@@ -10649,6 +10717,7 @@ def workspace_perm_transform_compute(
             "saved_wells": saved_wells,
             "data": {
                 "data_source": data_source,
+                "log_poro_curve": log_poro_curve,
                 "fit_scope": fit_scope,
                 "equation_type": equation_type,
                 "poro_label": poro_label,

@@ -2876,3 +2876,83 @@ def test_rock_typing_vshale_edge_cases_and_perm_trans_exclusion(client_and_proje
     assert int(saved_df.loc[1007.0, "ROCK_FLAG"]) == 0
     assert int(saved_df.loc[1008.0, "ROCK_FLAG"]) == 0
     assert int(saved_df.loc[1009.0, "ROCK_FLAG"]) in (2, 3)
+
+
+def test_workspace_rock_typing_and_perm_transform_phie_default_and_phit_toggle(
+    client_and_project,
+):
+    """Verify multi-well rock typing & perm transform default to log PHIE and toggle to PHIT."""
+    client, pid = client_and_project
+
+    # Save distinct PHIE and PHIT + PERM curves on Well-A
+    r_lith = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/lithology",
+        json={"model": "ssc", "save": True},
+    )
+    assert r_lith.status_code == 200
+    r_poro = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/porosity",
+        json={"method": "neu_den", "save": True},
+    )
+    assert r_poro.status_code == 200
+    r_perm = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/permeability",
+        json={"method": "choo", "save": True},
+    )
+    assert r_perm.status_code == 200
+
+    # Rock typing in log mode defaults to PHIE
+    r_rt_phie = client.post(
+        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
+        json={
+            "data_source": "log",
+            "method": "fzi",
+            "cutoffs": [1.0, 2.5],
+            "save": False,
+        },
+    )
+    assert r_rt_phie.status_code == 200, r_rt_phie.text
+    b_rt_phie = r_rt_phie.json()
+    assert b_rt_phie["log_poro_curve"] == "PHIE"
+    assert b_rt_phie["poro_label"] == "PHIE"
+
+    # Rock typing in log mode toggled to PHIT
+    r_rt_phit = client.post(
+        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
+        json={
+            "data_source": "log",
+            "log_poro_curve": "PHIT",
+            "method": "fzi",
+            "cutoffs": [1.0, 2.5],
+            "save": False,
+        },
+    )
+    assert r_rt_phit.status_code == 200, r_rt_phit.text
+    b_rt_phit = r_rt_phit.json()
+    assert b_rt_phit["log_poro_curve"] == "PHIT"
+    assert b_rt_phit["poro_label"] == "PHIT"
+
+    # Perm transform in log mode defaults to PHIE and toggles to PHIT
+    r_pt_phie = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={"data_source": "log", "fit_scope": "global", "save": False},
+    )
+    assert r_pt_phie.status_code == 200, r_pt_phie.text
+    b_pt_phie = r_pt_phie.json()
+    assert b_pt_phie["log_poro_curve"] == "PHIE"
+    assert b_pt_phie["poro_label"] == "PHIE"
+
+    r_pt_phit = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "data_source": "log",
+            "log_poro_curve": "PHIT",
+            "fit_scope": "global",
+            "save": False,
+        },
+    )
+    assert r_pt_phit.status_code == 200, r_pt_phit.text
+    b_pt_phit = r_pt_phit.json()
+    assert b_pt_phit["log_poro_curve"] == "PHIT"
+    assert b_pt_phit["poro_label"] == "PHIT"
+    assert b_pt_phie["data"]["log_phit"] != b_pt_phit["data"]["log_phit"]

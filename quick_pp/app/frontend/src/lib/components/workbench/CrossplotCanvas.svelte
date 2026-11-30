@@ -2127,7 +2127,8 @@
 					const maxDVk = workbench.depthFilter?.max ?? Infinity;
 					const vshLbl = rt?.vsh_label ?? 'VSHALE';
 					const mwIsCoreVk = (rt?.data_source ?? projectData.drtDataSource) !== 'log';
-					const poroLblVk = rt?.poro_label ?? (mwIsCoreVk ? 'CPORE' : 'PHIT');
+					const poroLblVk =
+						rt?.poro_label ?? (mwIsCoreVk ? 'CPORE' : projectData.drtLogPoroCurve);
 					const permLblVk = rt?.perm_label ?? (mwIsCoreVk ? 'CPERM' : 'PERM');
 
 					const groupedVk = new Map<
@@ -3317,6 +3318,12 @@
 						? projectData.permTransformResult
 						: (projectData.rockTypingResult ?? projectData.permTransformResult)
 					: null;
+			let fallbackLogPoroLbl: 'PHIE' | 'PHIT' =
+				workbench.scope === 'multi-well'
+					? workbench.multiWellStep === 'perm-transform'
+						? projectData.permTransformLogPoroCurve
+						: projectData.drtLogPoroCurve
+					: workbench.corePoroCurve;
 			if (workbench.scope === 'multi-well' && mwSource) {
 				const rt = mwSource;
 				const allowedWells =
@@ -3416,12 +3423,16 @@
 				});
 
 				const hasPermFits = Boolean(projectData.permTransformResult?.fits);
+				const activeMwLogPoro =
+					workbench.multiWellStep === 'perm-transform'
+						? projectData.permTransformLogPoroCurve
+						: projectData.drtLogPoroCurve;
 				const mwIsCore =
 					((mwSource as any)?.data_source ??
 						(workbench.multiWellStep === 'perm-transform'
 							? projectData.permTransformDataSource
 							: projectData.drtDataSource)) !== 'log';
-				const poroLbl = (mwSource as any)?.poro_label ?? (mwIsCore ? 'CPORE' : 'PHIT');
+				const poroLbl = (mwSource as any)?.poro_label ?? (mwIsCore ? 'CPORE' : activeMwLogPoro);
 				const permLbl = (mwSource as any)?.perm_label ?? (mwIsCore ? 'CPERM' : 'PERM');
 
 				if (shadeByVshale && vshShadeX.length > 0) {
@@ -3498,7 +3509,20 @@
 					}
 				}
 			} else {
+				const phieArr = wellData.curves['PHIE'] ?? [];
 				const phitArr = wellData.curves['PHIT'] ?? [];
+				const hasFiniteVal = (arr: number[]) =>
+					arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0);
+				if (fallbackLogPoroLbl === 'PHIE' && !hasFiniteVal(phieArr) && hasFiniteVal(phitArr)) {
+					fallbackLogPoroLbl = 'PHIT';
+				} else if (
+					fallbackLogPoroLbl === 'PHIT' &&
+					!hasFiniteVal(phitArr) &&
+					hasFiniteVal(phieArr)
+				) {
+					fallbackLogPoroLbl = 'PHIE';
+				}
+				const logPhiArr = fallbackLogPoroLbl === 'PHIE' ? phieArr : phitArr;
 				const permArr = wellData.curves['PERM'] ?? [];
 				const cporeArr = wellData.curves['CPORE'] ?? [];
 				const cpermArr = wellData.curves['CPERM'] ?? [];
@@ -3511,7 +3535,7 @@
 				const cIdx: number[] = [];
 
 				for (const idx of indices) {
-					const p = phitArr[idx];
+					const p = logPhiArr[idx];
 					const k = permArr[idx];
 					if (Number.isFinite(p) && Number.isFinite(k) && k > 0) {
 						lx.push(p);
@@ -3538,7 +3562,7 @@
 					traces.push({
 						type: 'scatter',
 						mode: 'markers',
-						name: 'Log Poro-Perm',
+						name: `Log Poro-Perm (${fallbackLogPoroLbl})`,
 						x: lx,
 						y: ly,
 						customdata: lIdx,
@@ -3795,12 +3819,17 @@
 					(workbench.multiWellStep === 'perm-transform'
 						? projectData.permTransformDataSource
 						: projectData.drtDataSource)) !== 'log';
+			const mwLogPoroAxisLbl =
+				(mwSource as any)?.poro_label ??
+				(workbench.multiWellStep === 'perm-transform'
+					? projectData.permTransformLogPoroCurve
+					: projectData.drtLogPoroCurve);
 			baseLayout.xaxis.title = {
 				text: isMwPhiK
 					? isCoreAxis
 						? 'Core Porosity — CPORE (v/v)'
-						: 'Calculated Log Porosity — PHIT (v/v)'
-					: 'Porosity (v/v)'
+						: `Calculated Log Porosity — ${mwLogPoroAxisLbl} (v/v)`
+					: `Porosity — ${fallbackLogPoroLbl} (v/v)`
 			};
 			baseLayout.xaxis.range = [0, 0.38];
 			baseLayout.yaxis.title = {
@@ -8406,6 +8435,11 @@
 			void projectData.useInterparticlePorosity;
 			void projectData.luciaVuggyOverride;
 			void projectData.phiSecCutoff;
+			void projectData.drtDataSource;
+			void projectData.drtLogPoroCurve;
+			void projectData.permTransformDataSource;
+			void projectData.permTransformLogPoroCurve;
+			void workbench.corePoroCurve;
 			void projectData.rockTypingResult;
 			void projectData.permTransformResult;
 			void projectData.permTransformResult?.fits;
@@ -9149,6 +9183,33 @@
 			</div>
 		{:else if effectiveMode === 'phi-k' && workbench.scope === 'multi-well' && workbench.multiWellStep === 'perm-transform'}
 			<div class="flex items-center gap-1">
+				<div
+					class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					title="Select estimated log porosity curve for Calculated Logs fitting and continuous PERM_TRANS generation (PHIE default; PHIT toggleable)"
+				>
+					{#each [['PHIE', 'Effective porosity (default)'], ['PHIT', 'Total porosity']] as [cKey, cTip]}
+						<button
+							type="button"
+							title={cTip}
+							disabled={projectData.isComputingMultiWell}
+							onclick={() => {
+								if (projectData.permTransformLogPoroCurve === cKey) return;
+								projectData.permTransformLogPoroCurve = cKey as 'PHIE' | 'PHIT';
+								projectData.permTransformManualEdits = false;
+								projectData.permTransformSavedFits = null;
+								if (projectData.permTransformResult && !projectData.isComputingMultiWell) {
+									void projectData.onPermTransformRecompute?.();
+								}
+							}}
+							class="h-5 px-1.5 font-mono text-[10px] font-semibold whitespace-nowrap transition-colors disabled:opacity-50 {projectData.permTransformLogPoroCurve ===
+							cKey
+								? 'bg-emerald-600 text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{cKey}
+						</button>
+					{/each}
+				</div>
 				<button
 					type="button"
 					title="Open the primary Core Parity calibration (CPERM vs. PERM_TRANS)"
@@ -9172,6 +9233,38 @@
 						{rvLbl}
 					</button>
 				{/each}
+				{#if projectData.rockTypingPlotView === 'phi-k'}
+					<div
+						class="ml-0.5 flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						title="Select estimated log porosity curve for Calculated Logs rock typing (PHIE default; PHIT toggleable)"
+					>
+						{#each [['PHIE', 'Effective porosity (default)'], ['PHIT', 'Total porosity']] as [cKey, cTip]}
+							<button
+								type="button"
+								title={cTip}
+								disabled={projectData.isComputingMultiWell}
+								onclick={() => {
+									if (projectData.drtLogPoroCurve === cKey) return;
+									projectData.drtLogPoroCurve = cKey as 'PHIE' | 'PHIT';
+									projectData.drtClassifierPropagated = false;
+									if (
+										projectData.drtDataSource === 'log' &&
+										projectData.rockTypingResult &&
+										!projectData.isComputingMultiWell
+									) {
+										void projectData.onRockTypingRecompute?.();
+									}
+								}}
+								class="h-5 px-1.5 font-mono text-[10px] font-semibold whitespace-nowrap transition-colors disabled:opacity-50 {projectData.drtLogPoroCurve ===
+								cKey
+									? 'bg-emerald-600 text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{cKey}
+							</button>
+						{/each}
+					</div>
+				{/if}
 				{#if projectData.rockTypingPlotView === 'phi-k' || projectData.rockTypingPlotView === 'neuden-vsh'}
 					<button
 						type="button"
@@ -9190,6 +9283,24 @@
 			</div>
 		{:else if effectiveMode === 'phi-k' && workbench.scope === 'single-well'}
 			<div class="flex items-center gap-1">
+				<div
+					class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					title="Select log porosity curve on the Φ–K crossplot (PHIE default; PHIT toggleable)"
+				>
+					{#each [['PHIE', 'Effective porosity (default)'], ['PHIT', 'Total porosity']] as [cKey, cTip]}
+						<button
+							type="button"
+							title={cTip}
+							onclick={() => (workbench.corePoroCurve = cKey as 'PHIE' | 'PHIT')}
+							class="h-5 px-1.5 font-mono text-[10px] font-semibold whitespace-nowrap transition-colors {workbench.corePoroCurve ===
+							cKey
+								? 'bg-emerald-600 text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{cKey}
+						</button>
+					{/each}
+				</div>
 				<button
 					type="button"
 					onclick={() => {

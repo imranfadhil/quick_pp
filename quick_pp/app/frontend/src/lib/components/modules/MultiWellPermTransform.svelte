@@ -1,9 +1,11 @@
 <script lang="ts">
+	import { onMount } from 'svelte';
 	import { api } from '$lib/api/client';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import {
 		projectData,
+		type LogPoroCurve,
 		type PermTransformEquationType,
 		type PermTransformFitEntry,
 		type PermTransformFitScope,
@@ -264,6 +266,32 @@
 		}
 	}
 
+	function selectPermLogPoroCurve(curve: LogPoroCurve) {
+		if (projectData.permTransformLogPoroCurve === curve) return;
+		projectData.permTransformLogPoroCurve = curve;
+		projectData.permTransformManualEdits = false;
+		projectData.permTransformSavedFits = null;
+		if (projectData.permTransformResult && !projectData.isComputingMultiWell) {
+			void executePermTransform(false);
+		}
+	}
+
+	let permLogCurveWellsCount = $derived(
+		projectData.permTransformLogPoroCurve === 'PHIE'
+			? projectData.wellsWithPhiePhiK.length
+			: projectData.wellsWithPhitPhiK.length
+	);
+
+	onMount(() => {
+		const recompute = () => executePermTransform(false);
+		projectData.onPermTransformRecompute = recompute;
+		return () => {
+			if (projectData.onPermTransformRecompute === recompute) {
+				projectData.onPermTransformRecompute = null;
+			}
+		};
+	});
+
 	async function executePermTransform(useCurrentFits: boolean = false) {
 		if (!workbench.projectId) return;
 		projectData.isComputingMultiWell = true;
@@ -315,6 +343,7 @@
 								: null,
 						method: projectData.drtMethod,
 						data_source: projectData.permTransformDataSource,
+						log_poro_curve: projectData.permTransformLogPoroCurve,
 						fit_scope: requestedScope,
 						equation_type: requestedEq,
 						cutoffs: [...projectData.activeDrtCutoffs].sort((a, b) => a - b),
@@ -449,11 +478,15 @@
 
 			const activeSrc: PhiKDataSource =
 				(data as any).data_source ?? projectData.permTransformDataSource;
+			const activeLogPoro: LogPoroCurve =
+				((data as any).log_poro_curve as LogPoroCurve | undefined) ??
+				projectData.permTransformLogPoroCurve;
 			projectData.permTransformResult = {
 				data_source: activeSrc,
+				log_poro_curve: activeLogPoro,
 				fit_scope: activeScope,
 				equation_type: activeEq,
-				poro_label: (data as any).poro_label ?? (activeSrc === 'log' ? 'PHIT' : 'CPORE'),
+				poro_label: (data as any).poro_label ?? (activeSrc === 'log' ? activeLogPoro : 'CPORE'),
 				perm_label: (data as any).perm_label ?? (activeSrc === 'log' ? 'PERM' : 'CPERM'),
 				global_fit: globalFit,
 				fits: fitsMap,
@@ -500,7 +533,7 @@
 	let activeEqFormula = $derived.by(() => {
 		const isCore = projectData.permTransformDataSource === 'core';
 		const kSym = isCore ? 'CPERM' : 'PERM';
-		const pSym = isCore ? 'CPORE' : 'PHIT';
+		const pSym = isCore ? 'CPORE' : projectData.permTransformLogPoroCurve;
 		return projectData.permTransformEquationType === 'semilog_exp'
 			? `${kSym} = a · 10^(b·${pSym})`
 			: `${kSym} = a · ${pSym}^b`;
@@ -574,7 +607,7 @@
 								Fitted on:
 								<strong class="text-[var(--text-primary)]">
 									{projectData.permTransformResult.data_source === 'log'
-										? 'Log (PHIT & PERM)'
+										? `Log (${projectData.permTransformResult.poro_label ?? projectData.permTransformLogPoroCurve} & PERM)`
 										: 'Core (CPORE & CPERM)'}
 								</strong>
 							{:else}
@@ -627,14 +660,37 @@
 								<span
 									class="mono-num py-0.2 rounded-xs bg-indigo-100/80 px-1 text-[8.5px] font-semibold text-indigo-800"
 								>
-									PHIT &amp; PERM
+									{projectData.permTransformLogPoroCurve} &amp; PERM
 								</span>
 							</div>
 							<span class="mono-num mt-0.5 text-[8.5px] opacity-80">
-								{projectData.wellsWithLogPhiK.length}/{projectData.activeWells
-									.length} wells with PHIT &amp; PERM
+								{permLogCurveWellsCount}/{projectData.activeWells.length} wells with
+								{projectData.permTransformLogPoroCurve} &amp; PERM
 							</span>
 						</button>
+					</div>
+					<div class="mt-1.5 flex items-center justify-between gap-2 text-[9.5px]">
+						<span class="text-[var(--text-secondary)]">
+							Estimated Log Porosity Curve:
+						</span>
+						<div
+							class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+							title="Select estimated log porosity curve used for Calculated Logs fitting and continuous PERM_TRANS generation (PHIE default; PHIT toggleable)"
+						>
+							{#each [['PHIE', `Effective porosity (${projectData.wellsWithPhiePhiK.length} wells)`], ['PHIT', `Total porosity (${projectData.wellsWithPhitPhiK.length} wells)`]] as [cKey, cTip]}
+								<button
+									type="button"
+									title={cTip}
+									onclick={() => selectPermLogPoroCurve(cKey as LogPoroCurve)}
+									class="h-5 px-2 font-mono text-[9.5px] font-semibold transition-colors {projectData.permTransformLogPoroCurve ===
+									cKey
+										? 'bg-emerald-600 text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{cKey}
+								</button>
+							{/each}
+						</div>
 					</div>
 					<div class="mt-1 text-[9px] leading-snug text-[var(--text-secondary)]">
 						Fits
@@ -648,12 +704,12 @@
 						<strong class="mono-num text-[var(--text-primary)]">
 							{projectData.permTransformDataSource === 'core'
 								? 'Core Plugs (CPORE & CPERM)'
-								: 'Calculated Logs (PHIT & PERM)'}
+								: `Calculated Logs (${projectData.permTransformLogPoroCurve} & PERM)`}
 						</strong>, then applies the fitted equation{projectData.permTransformFitScope ===
 						'global'
 							? ''
 							: 's'} to continuous
-						<span class="mono-num font-semibold">PHIT</span>
+						<span class="mono-num font-semibold">{projectData.permTransformLogPoroCurve}</span>
 						to generate <span class="mono-num font-semibold">PERM_TRANS</span>.
 					</div>
 				</div>
@@ -690,8 +746,8 @@
 					? 'Global Porosity–Permeability Fit'
 					: 'Fitted Equations by Rock Type'}
 				badge="{(ptRes.data_source ?? projectData.permTransformDataSource) === 'log'
-					? 'Log'
-					: 'Core'} · {isGlobalFit ? 'Global' : 'Per RT'} · {projectData.permTransformManualEdits
+					? `Log (${ptRes.poro_label ?? projectData.permTransformLogPoroCurve})`
+					: `Core → ${ptRes.log_poro_curve ?? projectData.permTransformLogPoroCurve}`} · {isGlobalFit ? 'Global' : 'Per RT'} · {projectData.permTransformManualEdits
 					? 'Custom Edited'
 					: 'Auto-Fitted'}"
 			>

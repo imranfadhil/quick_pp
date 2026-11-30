@@ -519,6 +519,8 @@ export interface paths {
 				content: {
 					'application/json': {
 						method?: 'fzi' | 'winland' | 'lucia';
+						data_source?: 'core' | 'log';
+						log_poro_curve?: 'PHIE' | 'PHIT';
 						cutoffs: number[];
 						higher_is_better?: boolean;
 						auto_find_cutoffs?: boolean;
@@ -533,6 +535,9 @@ export interface paths {
 						'application/json': {
 							project_id: number;
 							method?: 'fzi' | 'winland' | 'lucia';
+							data_source?: 'core' | 'log';
+							log_poro_curve?: 'PHIE' | 'PHIT';
+							poro_label?: string;
 							cutoffs: number[];
 							higher_is_better?: boolean;
 							saved: boolean;
@@ -563,6 +568,8 @@ export interface paths {
 			requestBody: {
 				content: {
 					'application/json': {
+						data_source?: 'core' | 'log';
+						log_poro_curve?: 'PHIE' | 'PHIT';
 						cutoffs?: number[];
 						fit_scope?: 'global' | 'per_rt';
 						equation_type?: 'power_law' | 'semilog_exp';
@@ -576,6 +583,9 @@ export interface paths {
 					content: {
 						'application/json': {
 							project_id: number;
+							data_source?: 'core' | 'log';
+							log_poro_curve?: 'PHIE' | 'PHIT';
+							poro_label?: string;
 							fit_scope?: 'global' | 'per_rt';
 							equation_type?: 'power_law' | 'semilog_exp';
 							global_fit?: {

@@ -85,6 +85,7 @@ export interface MlTrainerParams {
 
 const ROCK_TYPING_PARAM_KEYS = [
 	'drtDataSource',
+	'drtLogPoroCurve',
 	'drtMethod',
 	'fziCutoffs',
 	'winlandCutoffs',
@@ -239,6 +240,7 @@ export interface SwirrApplyResult {
 	};
 }
 export type PhiKDataSource = 'core' | 'log';
+export type LogPoroCurve = 'PHIE' | 'PHIT';
 export type PermTransformFitScope = 'global' | 'per_rt';
 export type PermTransformEquationType = 'power_law' | 'semilog_exp';
 export interface PermTransformFitEntry {
@@ -290,7 +292,11 @@ class ProjectDataState {
 	// Field-level Multi-Well Parameters & Results
 	inventorySelectedZone = $state<string>('');
 	drtDataSource = $state<PhiKDataSource>('core');
+	drtLogPoroCurve = $state<LogPoroCurve>('PHIE');
 	permTransformDataSource = $state<PhiKDataSource>('core');
+	permTransformLogPoroCurve = $state<LogPoroCurve>('PHIE');
+	onRockTypingRecompute: (() => Promise<void> | void) | null = null;
+	onPermTransformRecompute: (() => Promise<void> | void) | null = null;
 	permTransformFitScope = $state<PermTransformFitScope>('per_rt');
 	permTransformEquationType = $state<PermTransformEquationType>('power_law');
 	drtMethod = $state<DrtMethod>('fzi');
@@ -448,6 +454,7 @@ class ProjectDataState {
 	rockTypingResult = $state.raw<{
 		method?: DrtMethod;
 		data_source?: PhiKDataSource;
+		log_poro_curve?: LogPoroCurve;
 		poro_label?: string;
 		perm_label?: string;
 		vsh_label?: string;
@@ -490,6 +497,7 @@ class ProjectDataState {
 
 	permTransformResult = $state.raw<{
 		data_source?: PhiKDataSource;
+		log_poro_curve?: LogPoroCurve;
 		fit_scope?: PermTransformFitScope;
 		equation_type?: PermTransformEquationType;
 		poro_label?: string;
@@ -918,8 +926,8 @@ class ProjectDataState {
 		if (!w) return false;
 		const curves = w.curves ?? (w as any).available_curves ?? [];
 		const hasPhi =
-			curves.includes('PHIT') ||
 			curves.includes('PHIE') ||
+			curves.includes('PHIT') ||
 			curves.includes('POROSITY') ||
 			curves.includes('POR');
 		const hasPerm =
@@ -927,6 +935,16 @@ class ProjectDataState {
 			curves.includes('KLOGH') ||
 			curves.includes('PERMEABILITY');
 		return hasPhi && hasPerm;
+	}
+
+	wellHasLogPhiKFor(w: WellSummaryItem | undefined | null, curve: LogPoroCurve): boolean {
+		if (!w) return false;
+		const curves = w.curves ?? (w as any).available_curves ?? [];
+		const hasPerm =
+			curves.includes('PERM') ||
+			curves.includes('KLOGH') ||
+			curves.includes('PERMEABILITY');
+		return curves.includes(curve) && hasPerm;
 	}
 
 	activeWells = $derived<WellSummaryItem[]>(
@@ -939,6 +957,12 @@ class ProjectDataState {
 	);
 	wellsWithLogPhiK = $derived<WellSummaryItem[]>(
 		this.activeWells.filter((w) => this.wellHasLogPhiK(w))
+	);
+	wellsWithPhiePhiK = $derived<WellSummaryItem[]>(
+		this.activeWells.filter((w) => this.wellHasLogPhiKFor(w, 'PHIE'))
+	);
+	wellsWithPhitPhiK = $derived<WellSummaryItem[]>(
+		this.activeWells.filter((w) => this.wellHasLogPhiKFor(w, 'PHIT'))
 	);
 	totalCorePlugCount = $derived<number>(
 		this.activeWells.reduce(
@@ -1022,6 +1046,7 @@ class ProjectDataState {
 				}
 				return {
 					permTransformDataSource: this.permTransformDataSource,
+					permTransformLogPoroCurve: this.permTransformLogPoroCurve,
 					permTransformFitScope: this.permTransformFitScope,
 					permTransformEquationType: this.permTransformEquationType,
 					manualEdits: this.permTransformManualEdits,
@@ -1074,7 +1099,12 @@ class ProjectDataState {
 				break;
 			case 'perm-transform':
 				this.assignFields(
-					['permTransformDataSource', 'permTransformFitScope', 'permTransformEquationType'],
+					[
+						'permTransformDataSource',
+						'permTransformLogPoroCurve',
+						'permTransformFitScope',
+						'permTransformEquationType'
+					],
 					p
 				);
 				if (p.manualEdits && p.fits && typeof p.fits === 'object') {

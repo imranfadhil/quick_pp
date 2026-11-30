@@ -13,6 +13,7 @@
 		type DrtMethod,
 		type DrtPropagationMode,
 		type DrtVshCurve,
+		type LogPoroCurve,
 		type PhiKDataSource,
 		type RockTypingColorBy,
 		type RockTypingPlotView
@@ -204,6 +205,25 @@
 		projectData.drtClassifierPropagated = false;
 	}
 
+	function selectDrtLogPoroCurve(curve: LogPoroCurve) {
+		if (projectData.drtLogPoroCurve === curve) return;
+		projectData.drtLogPoroCurve = curve;
+		projectData.drtClassifierPropagated = false;
+		if (
+			projectData.drtDataSource === 'log' &&
+			projectData.rockTypingResult &&
+			!projectData.isComputingMultiWell
+		) {
+			void executeRockTyping(false, false, false, null);
+		}
+	}
+
+	let drtLogCurveWellsCount = $derived(
+		projectData.drtLogPoroCurve === 'PHIE'
+			? projectData.wellsWithPhiePhiK.length
+			: projectData.wellsWithPhitPhiK.length
+	);
+
 	function selectCutoffMethod(cm: DrtCutoffMethod) {
 		projectData.drtCutoffMethod = cm;
 		if (cm === 'lorenz' && projectData.rockTypingPlotView === 'gmm') {
@@ -338,6 +358,13 @@
 
 	onMount(() => {
 		loadSavedClassifierModels();
+		const recompute = () => executeRockTyping(false, false, false, null);
+		projectData.onRockTypingRecompute = recompute;
+		return () => {
+			if (projectData.onRockTypingRecompute === recompute) {
+				projectData.onRockTypingRecompute = null;
+			}
+		};
 	});
 
 	async function saveTrainedClassifierModel() {
@@ -585,6 +612,7 @@
 						propagate_vsh_cutoff_to_logs:
 							method === 'vshale' && projectData.drtPropagateVshToLogs,
 						data_source: projectData.drtDataSource,
+						log_poro_curve: projectData.drtLogPoroCurve,
 						cutoffs: sortedCutoffs,
 						higher_is_better: meta.higherIsBetter,
 						auto_find_cutoffs: autoFindCutoffs,
@@ -639,13 +667,17 @@
 				(data as any).diagnostics?.classifier?.propagated
 			);
 			const counts = (data as any).rock_type_counts ?? (data as any).flag_counts ?? {};
+			const resLogPoroCurve: LogPoroCurve =
+				((data as any).log_poro_curve as LogPoroCurve | undefined) ??
+				projectData.drtLogPoroCurve;
 			projectData.rockTypingResult = {
 				method: (data as any).method ?? method,
 				data_source: (data as any).data_source ?? projectData.drtDataSource,
+				log_poro_curve: resLogPoroCurve,
 				poro_label:
 					(data as any).poro_label ??
 					((data as any).data_source === 'log' || projectData.drtDataSource === 'log'
-						? 'PHIT'
+						? resLogPoroCurve
 						: 'CPORE'),
 				perm_label:
 					(data as any).perm_label ??
@@ -791,10 +823,10 @@
 			title="Rock Typing Method (DRT)"
 			badge="{projectData.drtDataSource === 'core'
 				? 'Core (CPORE & CPERM)'
-				: 'Log (PHIT & PERM)'} · {activeMeta.badge}"
+				: `Log (${projectData.drtLogPoroCurve} & PERM)`} · {activeMeta.badge}"
 			defaultOpen={false}
 		>
-			<!-- Input Data Source Selector (Core CPORE/CPERM vs Calculated Log PHIT/PERM) -->
+			<!-- Input Data Source Selector (Core CPORE/CPERM vs Calculated Log PHIE/PHIT & PERM) -->
 			<div
 				class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
 			>
@@ -807,7 +839,7 @@
 							Computed on:
 							<strong class="text-[var(--text-primary)]">
 								{projectData.rockTypingResult.data_source === 'log'
-									? 'Log (PHIT & PERM)'
+									? `Log (${projectData.rockTypingResult.poro_label ?? projectData.drtLogPoroCurve} & PERM)`
 									: 'Core (CPORE & CPERM)'}
 							</strong>
 						{:else}
@@ -850,14 +882,37 @@
 							<span
 								class="mono-num py-0.2 rounded-xs bg-indigo-100/80 px-1 text-[8.5px] font-semibold text-indigo-800"
 							>
-								PHIT &amp; PERM
+								{projectData.drtLogPoroCurve} &amp; PERM
 							</span>
 						</div>
 						<span class="mono-num mt-0.5 text-[8.5px] opacity-80">
-							{projectData.wellsWithLogPhiK.length}/{projectData.activeWells.length} wells
-							with PHIT &amp; PERM
+							{drtLogCurveWellsCount}/{projectData.activeWells.length} wells with
+							{projectData.drtLogPoroCurve} &amp; PERM
 						</span>
 					</button>
+				</div>
+				<div class="mt-1.5 flex items-center justify-between gap-2 text-[9.5px]">
+					<span class="text-[var(--text-secondary)]">
+						Estimated Log Porosity Curve:
+					</span>
+					<div
+						class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						title="Select estimated log porosity curve (PHIE effective porosity is default; toggle PHIT for total porosity)"
+					>
+						{#each [['PHIE', `Effective porosity (${projectData.wellsWithPhiePhiK.length} wells)`], ['PHIT', `Total porosity (${projectData.wellsWithPhitPhiK.length} wells)`]] as [cKey, cTip]}
+							<button
+								type="button"
+								title={cTip}
+								onclick={() => selectDrtLogPoroCurve(cKey as LogPoroCurve)}
+								class="h-5 px-2 font-mono text-[9.5px] font-semibold transition-colors {projectData.drtLogPoroCurve ===
+								cKey
+									? 'bg-emerald-600 text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{cKey}
+							</button>
+						{/each}
+					</div>
 				</div>
 				<div class="mt-1 text-[9px] leading-snug text-[var(--text-secondary)]">
 					{#if projectData.drtDataSource === 'core'}
@@ -869,19 +924,25 @@
 						{#if projectData.wellsWithCorePhiK.length === 0}
 							<span class="font-semibold text-amber-700">
 								No selected wells have RCA core data — switch to Calculated Logs
-								(PHIT &amp; PERM).
+								({projectData.drtLogPoroCurve} &amp; PERM).
 							</span>
 						{/if}
 					{:else}
 						Modelling <span class="mono-num font-semibold">{activeMeta.shortName}</span>
 						and cutoff DRT labels strictly from
 						<strong class="mono-num text-[var(--text-primary)]"
-							>Calculated Logs (PHIT &amp; PERM)</strong
+							>Calculated Logs ({projectData.drtLogPoroCurve} &amp; PERM)</strong
 						>.
-						{#if projectData.wellsWithLogPhiK.length === 0}
+						{#if drtLogCurveWellsCount === 0 && projectData.wellsWithLogPhiK.length > 0}
 							<span class="font-semibold text-amber-700">
-								No selected wells have both PHIT and PERM curves — switch to Core
-								Data (CPORE &amp; CPERM).
+								No selected wells have {projectData.drtLogPoroCurve} — will fall back
+								to {projectData.drtLogPoroCurve === 'PHIE' ? 'PHIT' : 'PHIE'} or toggle
+								above.
+							</span>
+						{:else if projectData.wellsWithLogPhiK.length === 0}
+							<span class="font-semibold text-amber-700">
+								No selected wells have both {projectData.drtLogPoroCurve} and PERM
+								curves — switch to Core Data (CPORE &amp; CPERM).
 							</span>
 						{/if}
 					{/if}
@@ -952,7 +1013,7 @@
 							Classifies strictly at the selected <span class="mono-num font-semibold"
 								>{projectData.drtDataSource === 'core'
 									? 'Core (CPORE & CPERM)'
-									: 'Log (PHIT & PERM)'}</span
+									: `Log (${projectData.drtLogPoroCurve} & PERM)`}</span
 							> depths (toggle above to apply directly across all log depths).
 						{/if}
 					</div>
@@ -1321,7 +1382,7 @@
 				{#if projectData.drtIncludeNonReservoir}
 					<div class="space-y-1 pt-0.5">
 						<NumericScrubber
-							label="Min Reservoir Porosity (PHIT Cutoff)"
+							label={`Min Reservoir Porosity (${projectData.drtLogPoroCurve} Cutoff)`}
 							bind:value={projectData.drtNonResPhitCutoff}
 							unit="v/v"
 							min={0.0}
@@ -1800,7 +1861,7 @@
 				title="Active Discrete Rock Type (DRT) Counts"
 				badge="{(projectData.rockTypingResult.data_source ?? projectData.drtDataSource) ===
 				'log'
-					? 'Log: PHIT & PERM'
+					? `Log: ${projectData.rockTypingResult.poro_label ?? projectData.drtLogPoroCurve} & PERM`
 					: 'Core: CPORE & CPERM'} · {projectData.drtClassifierPropagated
 					? projectData.drtPropagationMode === 'full_ml'
 						? 'Full ML Predicted'

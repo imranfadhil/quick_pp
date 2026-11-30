@@ -61,17 +61,21 @@ def _compute_fzi_data_sync(
     dt_fluid: float = 189.0,
     data_source: str = "auto",
     vsh_curve: str = "auto",
+    log_poro_curve: str = "PHIE",
 ) -> dict:
     """Helper to compute FZI / rock typing data (including sonic & secondary porosity if available) synchronously.
 
     data_source:
         - 'core': strictly Core Data (CPORE & CPERM)
-        - 'log': strictly Calculated Logs (PHIT & PERM)
+        - 'log': strictly Calculated Logs (PHIE & PERM by default, or PHIT & PERM when log_poro_curve='PHIT')
         - 'auto': combined fallback across available columns
     """
     src_norm = str(data_source or "auto").strip().lower()
     if src_norm not in ("core", "log", "auto"):
         src_norm = "auto"
+    poro_pref = (
+        "PHIT" if str(log_poro_curve or "PHIE").strip().upper() == "PHIT" else "PHIE"
+    )
 
     with get_db() as session:
         proj = db_objects.Project.load(session, project_id=project_id)
@@ -91,6 +95,7 @@ def _compute_fzi_data_sync(
     nphi_list = []
     rhob_list = []
     vsh_labels_seen = []
+    poro_labels_seen = []
     coal_flags_list = []
     zones_list = []
     rock_flags_list = []
@@ -105,10 +110,18 @@ def _compute_fzi_data_sync(
         poro_candidates = ("CPORE", "CORE_POR")
         perm_candidates = ("CPERM", "CORE_PERM")
     elif src_norm == "log":
-        poro_candidates = ("PHIT", "PHIE", "POROSITY", "POR")
+        poro_candidates = (
+            ("PHIT", "PHIE", "POROSITY", "POR")
+            if poro_pref == "PHIT"
+            else ("PHIE", "PHIT", "POROSITY", "POR")
+        )
         perm_candidates = ("PERM", "KLOGH", "PERMEABILITY", "K")
     else:
-        poro_candidates = ("PHIT", "PHIE", "CPORE", "POROSITY", "POR", "CORE_POR")
+        poro_candidates = (
+            ("PHIT", "PHIE", "CPORE", "POROSITY", "POR", "CORE_POR")
+            if poro_pref == "PHIT"
+            else ("PHIE", "PHIT", "CPORE", "POROSITY", "POR", "CORE_POR")
+        )
         perm_candidates = (
             "PERM",
             "KLOGH",
@@ -273,14 +286,38 @@ def _compute_fzi_data_sync(
 
             cpore_s = pd.to_numeric(df[phit_col], errors="coerce")
             cpore_s = cpore_s.where(cpore_s > 0, np.nan)
+            # Do not backfill zero/null PHIE shale points with PHIT (or vice versa) when the primary log curve exists
+            other_log_phi = (
+                "PHIT"
+                if phit_col == "PHIE"
+                else ("PHIE" if phit_col == "PHIT" else None)
+            )
             for fallback_pcol in poro_candidates:
-                if fallback_pcol != phit_col and fallback_pcol in df.columns:
+                if (
+                    fallback_pcol != phit_col
+                    and fallback_pcol != other_log_phi
+                    and fallback_pcol in df.columns
+                ):
                     fp_s = pd.to_numeric(df[fallback_pcol], errors="coerce")
                     fp_s = fp_s.where(fp_s > 0, np.nan)
                     cpore_s = cpore_s.combine_first(fp_s)
             if cpore_s.notna().any() and float(cpore_s.median()) > 1.0:
                 cpore_s = cpore_s / 100.0
             cpore = cpore_s.dropna()
+            if len(cpore) > 0:
+                resolved_col_lbl = (
+                    "CPORE"
+                    if phit_col in ("CPORE", "CORE_POR")
+                    else (
+                        "PHIE"
+                        if phit_col == "PHIE"
+                        else (
+                            "PHIT" if phit_col in ("PHIT", "_EST_PHIT") else poro_pref
+                        )
+                    )
+                )
+                if resolved_col_lbl not in poro_labels_seen:
+                    poro_labels_seen.append(resolved_col_lbl)
 
             cperm_s = pd.to_numeric(df[perm_col], errors="coerce")
             cperm_s = cperm_s.where(cperm_s > 0, np.nan)
@@ -498,15 +535,15 @@ def _compute_fzi_data_sync(
             if src_norm == "core":
                 raise ValueError(
                     "No Core Data (CPORE & CPERM) pairs found in the selected project wells. "
-                    "Switch Input Data Source to 'Calculated Logs (PHIT & PERM)' or import RCA core data."
+                    f"Switch Input Data Source to 'Calculated Logs ({poro_pref} & PERM)' or import RCA core data."
                 )
             if src_norm == "log":
                 raise ValueError(
-                    "No Calculated Log (PHIT & PERM) pairs found in the selected project wells. "
-                    "Compute and save Porosity (PHIT) and Permeability (PERM) first, or switch Input Data Source to 'Core Data (CPORE & CPERM)'."
+                    f"No Calculated Log ({poro_pref} & PERM) pairs found in the selected project wells. "
+                    f"Compute and save Porosity ({poro_pref}) and Permeability (PERM) first, or switch Input Data Source to 'Core Data (CPORE & CPERM)'."
                 )
             raise ValueError(
-                f"PHIT or PERM columns not found in project data. Available: {sorted(available_cols)}",
+                f"PHIE/PHIT or PERM columns not found in project data. Available: {sorted(available_cols)}",
             )
 
         phit_all = pd.concat(cpore_list).tolist() if cpore_list else []
@@ -548,9 +585,20 @@ def _compute_fzi_data_sync(
             )
         )
 
+        resolved_poro_lbl = (
+            "CPORE"
+            if src_norm == "core"
+            else (
+                poro_pref
+                if poro_pref in poro_labels_seen
+                else (poro_labels_seen[0] if poro_labels_seen else poro_pref)
+            )
+        )
+
         return {
             "data_source": src_norm,
-            "poro_label": "CPORE" if src_norm == "core" else "PHIT",
+            "log_poro_curve": poro_pref,
+            "poro_label": resolved_poro_lbl,
             "perm_label": "CPERM" if src_norm == "core" else "PERM",
             "vsh_label": resolved_vsh_lbl,
             "litho_endpoints": litho_endpoints_found,
