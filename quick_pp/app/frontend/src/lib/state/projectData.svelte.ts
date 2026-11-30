@@ -32,11 +32,19 @@ export interface MultiWellQaqcParams {
 	outerLimitFill: boolean;
 	batchScaleFactor: number;
 	batchOffset: number;
+	envUseHoleSections: boolean;
+	envOverrideHeaders: boolean;
+	envToolType: 'WL' | 'LWD';
+	envMudType: 'WBM' | 'OBM' | 'SBM';
+	envResTool: 'auto' | 'induction' | 'laterolog' | 'propagation';
 	envBitsize: number;
 	envMudWeight: number;
 	envSurfaceTemp: number;
 	envTempGrad: number;
 	envSalinity: number;
+	envKclPct: number;
+	envBarite: boolean;
+	envSkipCurves: string[];
 	envRhoMudcake: number;
 	badhole: {
 		useCali: boolean;
@@ -54,6 +62,7 @@ export interface MultiWellQaqcParams {
 		rugosityWindow: number;
 		rhobTrendFactor: number;
 		caliSpikeThreshold: number;
+		caliDerivThreshold: number;
 	};
 }
 
@@ -651,11 +660,19 @@ class ProjectDataState {
 		outerLimitFill: false,
 		batchScaleFactor: 0.01,
 		batchOffset: 0.0,
+		envUseHoleSections: true,
+		envOverrideHeaders: false,
+		envToolType: 'WL',
+		envMudType: 'WBM',
+		envResTool: 'auto',
 		envBitsize: 8.5,
 		envMudWeight: 9.5,
 		envSurfaceTemp: 75.0,
 		envTempGrad: 1.5,
 		envSalinity: 30000.0,
+		envKclPct: 0.0,
+		envBarite: false,
+		envSkipCurves: [],
 		envRhoMudcake: 1.5,
 		badhole: {
 			useCali: true,
@@ -672,7 +689,8 @@ class ProjectDataState {
 			useRugosity: false,
 			rugosityWindow: 21,
 			rhobTrendFactor: 0.05,
-			caliSpikeThreshold: 0.5
+			caliSpikeThreshold: 0.5,
+			caliDerivThreshold: 0.0
 		}
 	});
 

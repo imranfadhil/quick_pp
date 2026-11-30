@@ -350,7 +350,10 @@ async def estimate_hc_correction(inputs: LithologyHCCorrectionInput):
         df["rhob"],
         vsh_gr=vsh_gr_arr,
         dry_min1_point=input_dict["dry_sand_point"],
+        dry_silt_point=input_dict["dry_silt_point"],
         dry_clay_point=input_dict["dry_clay_point"],
+        water_point=input_dict["fluid_point"],
+        model=input_dict["method"],
         corr_angle=input_dict["corr_angle"],
     )
     df_corr = pd.DataFrame({"NPHI": nphihc, "RHOB": rhobhc}).astype(float)

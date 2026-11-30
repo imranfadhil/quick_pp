@@ -165,6 +165,12 @@
 		mean_dnphi: number;
 		mean_drhob: number;
 		mean_invaded_hc_saturation?: number | null;
+		qc_assertions?: {
+			id: string;
+			label: string;
+			status: 'pass' | 'warn' | 'fail';
+			detail: string;
+		}[];
 	} | null>(null);
 
 	let denSummary = $state<{
@@ -500,10 +506,40 @@
 		};
 		const gammaArgs = gammaParameters(lp);
 
+		const resolveHcFiltrate = () => {
+			const deepestHs =
+				wellData.holeSections.length > 0
+					? [...wellData.holeSections].sort((a, b) => b.bottom - a.bottom)[0]
+					: null;
+			const rawMud = (
+				deepestHs?.mud_type ??
+				wellData.header?.mud_type ??
+				workbench.envCorrParams.mudType ??
+				'WBM'
+			)
+				.toString()
+				.toUpperCase();
+			const mudType = rawMud === 'OBM' || rawMud === 'SBM' ? rawMud : 'WBM';
+			const filtDen =
+				deepestHs?.filtrate_density ??
+				wellData.header?.mud_filtrate_density ??
+				(mudType !== 'WBM' ? 0.82 : lp.rhoWater);
+			const filtSal =
+				deepestHs?.mud_salinity ??
+				wellData.header?.mud_filtrate_salinity ??
+				(mudType === 'WBM' ? workbench.envCorrParams.salinityPpm : 0);
+			return {
+				mudType: mudType as 'WBM' | 'OBM' | 'SBM',
+				filtDen: filtDen != null && Number.isFinite(Number(filtDen)) ? Number(filtDen) : null,
+				filtSal: filtSal != null && Number.isFinite(Number(filtSal)) ? Number(filtSal) : null
+			};
+		};
+
 		try {
 			// 1. Mutually exclusive NPHI/RHOB Log Correction: HC Correction OR Density Correction
 			if (lp.logCorrectionMode === 'hc') {
 				denSummary = null;
+				const filt = resolveHcFiltrate();
 				const hcData = await postJson<any>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/hc_correction`,
 					{
@@ -518,8 +554,10 @@
 						mode: lp.hcFluidMode,
 						use_apparent_elec_density: lp.hcUseApparentDensity,
 						correction_method: lp.hcCorrectionMethod,
-						mud_filtrate_density: wellData.header?.mud_filtrate_density ?? null,
-						mud_filtrate_salinity: wellData.header?.mud_filtrate_salinity ?? null,
+						mud_type: filt.mudType,
+						mud_filtrate_density: filt.filtDen,
+						mud_filtrate_salinity: filt.filtSal,
+						shale_cutoff: lp.hcShaleCutoff ?? 0.5,
 						lithology_coeff: lp.hcLithologyCoeff,
 						temp_grad: lp.fluidTempGrad,
 						surf_temp: lp.fluidSurfTemp,
@@ -1731,7 +1769,9 @@
 
 			{#if workbench.lithoParams.logCorrectionMode === 'hc'}
 				<div class="my-1.5 rounded-xs border border-emerald-200 bg-emerald-50/70 px-2 py-1 text-[10px] leading-snug text-emerald-950">
-					{#if workbench.lithoParams.hcCorrectionMethod === 'invaded_zone_standard'}
+					{#if workbench.lithoParams.hcCorrectionMethod === 'sxo_flushed_zone'}
+						Strips flushed-zone residual hydrocarbons <span class="mono-num font-semibold">(1 − S<sub>xo</sub>)</span> directly from NPHI and RHOB using <span class="mono-num">SXO</span> / <span class="mono-num">RXO_EST</span> without requiring GR anchoring (ideal for radioactive sands and carbonates).
+					{:else if workbench.lithoParams.hcCorrectionMethod === 'invaded_zone_standard'}
 						Applies the invaded-zone correction equations and selects S<sub>hi</sub> (0–1) in 0.01 increments to match the bulk clay volume to {gammaLabel(workbench.lithoParams)}.
 					{:else if workbench.lithoParams.model === 'ssc'}
 						Shifts HC-flagged <span class="mono-num font-semibold">(NPHI, RHOB)</span> points along the fluid correction angle toward SSC non-sand bulk volume matching calibrated <span class="mono-num font-semibold">{gammaLabel(workbench.lithoParams)}</span> (<span class="mono-num font-semibold">{fmtNum(gammaEndpoints(workbench.lithoParams).clean, 1)}–{fmtNum(gammaEndpoints(workbench.lithoParams).shale, 1)} gAPI</span>) spanning Sand to Silt line.
@@ -1739,19 +1779,22 @@
 						Shifts HC-flagged <span class="mono-num font-semibold">(NPHI, RHOB)</span> points along the fluid correction angle toward a binary bulk clay volume matching calibrated <span class="mono-num font-semibold">{gammaLabel(workbench.lithoParams)}</span> (<span class="mono-num font-semibold">{fmtNum(gammaEndpoints(workbench.lithoParams).clean, 1)}–{fmtNum(gammaEndpoints(workbench.lithoParams).shale, 1)} gAPI</span>).
 					{/if}
 				</div>
-				<div class="grid grid-cols-2 gap-1">
+				<div class="grid grid-cols-3 gap-1">
 					{#each [
 						['crossplot', 'Crossplot'],
-						['invaded_zone_standard', 'Invaded Zone (Standard)']
+						['invaded_zone_standard', 'Invaded Zone'],
+						['sxo_flushed_zone', 'Flushed (Sxo)']
 					] as [method, label]}
 						<button
 							type="button"
 							onclick={() => {
-								workbench.lithoParams.hcCorrectionMethod =
-									method as 'crossplot' | 'invaded_zone_standard';
+								workbench.lithoParams.hcCorrectionMethod = method as
+									| 'crossplot'
+									| 'invaded_zone_standard'
+									| 'sxo_flushed_zone';
 								executeLithoPoro(false);
 							}}
-							class="h-6 rounded-xs border px-1.5 text-[10px] font-semibold transition-colors {workbench.lithoParams.hcCorrectionMethod ===
+							class="h-6 rounded-xs border px-1 text-[10px] font-semibold transition-colors {workbench.lithoParams.hcCorrectionMethod ===
 							method
 								? 'border-emerald-700 bg-emerald-700 text-white'
 								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
@@ -1760,22 +1803,44 @@
 						</button>
 					{/each}
 				</div>
-				{#if workbench.lithoParams.hcCorrectionMethod === 'invaded_zone_standard'}
+				{#if workbench.lithoParams.hcCorrectionMethod === 'invaded_zone_standard' || workbench.lithoParams.hcCorrectionMethod === 'sxo_flushed_zone'}
+					{@const hasHsOrHdrFiltrate =
+						wellData.holeSections.some((s) => s.filtrate_density != null || s.mud_salinity != null) ||
+						(wellData.header?.mud_filtrate_density != null &&
+							wellData.header?.mud_filtrate_salinity != null)}
 					<div class="mt-1 rounded-xs border border-amber-200 bg-amber-50/70 px-2 py-1 text-[10px] leading-snug text-amber-950">
-						Uses mud-filtrate density/salinity from well metadata and estimates invaded-zone HC saturation in 0.01 increments to best match the binary bulk clay volume to VSH_GR.
-						{#if wellData.header?.mud_filtrate_density == null || wellData.header?.mud_filtrate_salinity == null}
-							<span class="font-bold"> Set both mud-filtrate properties in Well &amp; Ancillary → Well Header before running.</span>
+						{#if workbench.lithoParams.hcCorrectionMethod === 'sxo_flushed_zone'}
+							Uses flushed-zone <span class="mono-num">SXO</span> (or <span class="mono-num">RXO_EST</span> + <span class="mono-num">ENV_RMF</span>) with mud filtrate from Hole Sections / Well Header.
+						{:else}
+							Uses mud-filtrate density/salinity from Hole Sections / Well Header and estimates invaded-zone HC saturation in 0.01 increments to match bulk clay volume to VSH_GR.
+						{/if}
+						{#if !hasHsOrHdrFiltrate}
+							<span class="font-semibold"> Using fallback filtrate density/salinity (set Hole Sections or Well Header for exact filtrate).</span>
 						{/if}
 					</div>
-					<NumericScrubber
-						label="Lithology Coefficient (K)"
-						bind:value={workbench.lithoParams.hcLithologyCoeff}
-						min={0}
-						max={5}
-						step={0.1}
-						decimals={1}
-						onrun={() => executeLithoPoro(false)}
-					/>
+					<div class="grid {workbench.lithoParams.hcCorrectionMethod === 'sxo_flushed_zone' ? 'grid-cols-2' : 'grid-cols-1'} gap-x-2">
+						<NumericScrubber
+							label="Lithology Coeff (K)"
+							bind:value={workbench.lithoParams.hcLithologyCoeff}
+							min={0}
+							max={5}
+							step={0.1}
+							decimals={1}
+							onrun={() => executeLithoPoro(false)}
+						/>
+						{#if workbench.lithoParams.hcCorrectionMethod === 'sxo_flushed_zone'}
+							<NumericScrubber
+								label="Shale Cutoff"
+								bind:value={workbench.lithoParams.hcShaleCutoff}
+								unit="v/v"
+								min={0.1}
+								max={1.0}
+								step={0.05}
+								decimals={2}
+								onrun={() => executeLithoPoro(false)}
+							/>
+						{/if}
+					</div>
 				{/if}
 				<div class="mb-1.5 grid grid-cols-2 gap-1">
 					{#each [['constant', 'Constant'], ['dynamic', 'Dynamic (P-T)']] as [mode, label]}
@@ -2014,14 +2079,36 @@
 								</div>
 							</div>
 						</div>
-						{#if workbench.lithoParams.hcCorrectionMethod === 'invaded_zone_standard'}
+						{#if workbench.lithoParams.hcCorrectionMethod === 'invaded_zone_standard' || workbench.lithoParams.hcCorrectionMethod === 'sxo_flushed_zone'}
 							<div class="mt-1 border-t border-emerald-100 pt-1 text-center">
-								<span class="text-[var(--text-muted)]">Mean S<sub>hi</sub>:</span>
+								<span class="text-[var(--text-muted)]">Mean S<sub>hi</sub> (1 − S<sub>xo</sub>):</span>
 								<strong class="mono-num ml-1 text-emerald-900">
 									{hcSummary.mean_invaded_hc_saturation != null
 										? fmtNum(hcSummary.mean_invaded_hc_saturation, 2)
 										: '—'}
 								</strong>
+							</div>
+						{/if}
+						{#if hcSummary.qc_assertions && hcSummary.qc_assertions.length > 0}
+							<div class="mt-1.5 space-y-0.5 border-t border-emerald-200 pt-1 text-[9.5px]">
+								<div class="font-semibold text-emerald-950">HC QC Checks</div>
+								{#each hcSummary.qc_assertions as chk (chk.id)}
+									<div class="flex items-start gap-1.5 leading-snug" title={chk.detail}>
+										<span
+											class="mt-0.5 shrink-0 rounded-xs px-1 py-0 text-[8.5px] font-bold uppercase {chk.status === 'pass'
+												? 'bg-emerald-100 text-emerald-800'
+												: chk.status === 'warn'
+													? 'bg-amber-100 text-amber-900'
+													: 'bg-red-100 text-red-800'}"
+										>
+											{chk.status}
+										</span>
+										<div class="min-w-0">
+											<span class="font-medium text-slate-800">{chk.label}</span>
+											<div class="text-[9px] text-slate-600">{chk.detail}</div>
+										</div>
+									</div>
+								{/each}
 							</div>
 						{/if}
 					</div>

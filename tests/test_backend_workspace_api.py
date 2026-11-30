@@ -3144,3 +3144,150 @@ def test_multivariate_perm_transform_core_vs_log_and_constraints(client_and_proj
     b_man = r_manual.json()
     assert b_man["global_fit"]["r2"] == pytest.approx(1.0, abs=1e-3)
     assert b_man["data"]["perm_pred"][0] == pytest.approx(perm_true[0], rel=1e-3)
+
+
+def test_phase3_env_and_hc_qc_assertions():
+    """Automated env & HC QC assertions detect bounds, barite PEF, vendor double-corr, and water-zone null."""
+    import quick_pp.app.backend.services.workspace as ws_service
+
+    df_raw = pd.DataFrame(
+        {
+            "DEPTH": [1000.0, 1001.0, 1002.0],
+            "CALI": [8.5, 10.5, 10.5],
+            "GR": [50.0, 60.0, 70.0],
+            "NPHI": [0.22, 0.25, 0.26],
+            "RHOB": [2.35, 2.30, 2.28],
+        }
+    )
+    corr_df = pd.DataFrame(
+        {
+            "BS": [8.5, 8.5, 8.5],
+            "GR_ENV_CORR": [50.0, 65.0, 75.0],
+            "GR_CORR_DELTA": [0.0, 5.0, 5.0],
+            "NPHI_ENV_CORR": [0.22, 0.22, 0.23],
+            "NPHI_CORR_DELTA": [0.0, -0.03, -0.03],
+            "RHOB_ENV_CORR": [2.35, 2.32, 2.30],
+            "PEF_ENV_CORR": [np.nan, np.nan, 2.1],
+            "ENV_QC_REASON": [2048, 2048, 0],
+        }
+    )
+
+    checks = ws_service._evaluate_env_qc_assertions(
+        df_raw,
+        corr_df,
+        vendor_detected={"GR": ["HCGR"], "NPHI": ["TNPH"]},
+        skip_curves=["GR"],
+    )
+    by_id = {c["id"]: c for c in checks}
+    assert by_id["rhob_bounds"]["status"] == "pass"
+    assert by_id["nphi_bounds"]["status"] == "pass"
+    assert by_id["nphi_enlarged_dir"]["status"] == "pass"
+    assert by_id["barite_pef"]["status"] == "warn"
+    assert by_id["vendor_double_corr"]["status"] == "warn"
+    assert "NPHI" in by_id["vendor_double_corr"]["detail"]
+    assert "GR" not in by_id["vendor_double_corr"]["detail"]
+
+    # Skipping all detected vendor curves clears the vendor warning
+    checks_skipped = ws_service._evaluate_env_qc_assertions(
+        df_raw,
+        corr_df,
+        vendor_detected={"GR": ["HCGR"], "NPHI": ["TNPH"]},
+        skip_curves=["GR", "NPHI"],
+    )
+    assert {c["id"]: c["status"] for c in checks_skipped}["vendor_double_corr"] == "pass"
+
+    # HC QC assertions: water-zone unchanged, HC density restored, shale protected, SHC_INV in [0, 1]
+    hc_checks = ws_service._evaluate_hc_qc_assertions(
+        nphi_raw=pd.Series([0.22, 0.08, 0.34]),
+        rhob_raw=pd.Series([2.35, 2.02, 2.55]),
+        nphi_hc=pd.Series([0.22, 0.22, 0.34]),
+        rhob_hc=pd.Series([2.35, 2.26, 2.55]),
+        hc_flag=pd.Series([0.0, 1.0, 0.0]),
+        shc_inv=pd.Series([0.0, 0.45, 0.0]),
+        vsh_gr=pd.Series([0.05, 0.05, 0.80]),
+        correction_method="sxo_flushed_zone",
+    )
+    hc_by_id = {c["id"]: c for c in hc_checks}
+    assert hc_by_id["hc_physical_bounds"]["status"] == "pass"
+    assert hc_by_id["water_zone_null"]["status"] == "pass"
+    assert hc_by_id["hc_shift_direction"]["status"] == "pass"
+    assert hc_by_id["shale_protection"]["status"] == "pass"
+    assert hc_by_id["sxo_bounds"]["status"] == "pass"
+
+
+def test_phase3_standalone_rest_api_alignment(client_and_project):
+    """Standalone /lithology/hc_corr, /qaqc/hc_correction, and /qaqc/environmental_corrections accept Phase 1-3 fields."""
+    client, _ = client_and_project
+    # 1. /lithology/hc_corr preserves vsh_gr and SSC fluid/silt endpoints
+    r_litho = client.post(
+        "/quick_pp/lithology/hc_corr",
+        json={
+            "dry_sand_point": [-0.02, 2.65],
+            "dry_silt_point": [0.06, 2.68],
+            "dry_clay_point": [0.33, 2.70],
+            "fluid_point": [1.0, 1.02],
+            "wet_clay_point": [0.30, 2.40],
+            "method": "ssc",
+            "corr_angle": 50.0,
+            "data": [
+                {"nphi": 0.10, "rhob": 2.08, "vsh_gr": 0.10},
+                {"nphi": 0.32, "rhob": 2.48, "vsh_gr": 0.85},
+            ],
+        },
+    )
+    assert r_litho.status_code == 200, r_litho.text
+    rows_litho = r_litho.json()
+    assert len(rows_litho) == 2
+    assert all("VSAND" in r and "VCLAY" in r for r in rows_litho)
+
+    # 2. /qaqc/hc_correction supports sxo_flushed_zone mode with exact water-zone null
+    r_hc = client.post(
+        "/quick_pp/qaqc/hc_correction",
+        json={
+            "correction_method": "sxo_flushed_zone",
+            "mud_type": "WBM",
+            "mud_filtrate_density": 1.0,
+            "rho_hc": 0.20,
+            "shale_cutoff": 0.50,
+            "data": [
+                {"nphi": 0.22, "rhob": 2.30, "sxo": 1.0, "vsh_gr": 0.05},
+                {"nphi": 0.10, "rhob": 2.05, "sxo": 0.5, "vsh_gr": 0.05},
+            ],
+        },
+    )
+    assert r_hc.status_code == 200, r_hc.text
+    rows_hc = r_hc.json()
+    assert rows_hc[0]["rhob"] == pytest.approx(2.30, abs=1e-6)
+    assert rows_hc[0]["nphi"] == pytest.approx(0.22, abs=1e-6)
+    assert rows_hc[1]["rhob"] > 2.05
+    assert rows_hc[1]["shc_inv"] == pytest.approx(0.5, abs=1e-6)
+
+    # 3. /qaqc/environmental_corrections supports kcl_pct, barite, matrix conversion & skip_curves
+    r_env = client.post(
+        "/quick_pp/qaqc/environmental_corrections",
+        json={
+            "bitsize_default": 8.5,
+            "mud_weight": 10.5,
+            "kcl_pct": 5.0,
+            "barite": True,
+            "skip_curves": ["NPHI"],
+            "data": [
+                {
+                    "DEPTH": 2000.0,
+                    "CALI": 10.0,
+                    "BS": 8.5,
+                    "GR": 80.0,
+                    "NPHI": 0.24,
+                    "RHOB": 2.32,
+                    "PEF": 2.5,
+                }
+            ],
+        },
+    )
+    assert r_env.status_code == 200, r_env.text
+    body_env = r_env.json()
+    row0 = body_env["data"][0]
+    assert row0["NPHI_ENV_CORR"] == pytest.approx(0.24, abs=1e-6)
+    assert row0["PEF_ENV_CORR"] is None
+    assert row0["PEF_QC_STATUS"] == 2
+

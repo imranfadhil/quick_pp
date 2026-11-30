@@ -94,6 +94,7 @@ export interface BadholeFlaggingParams {
 	rugosityWindow: number;
 	rhobTrendFactor: number;
 	caliSpikeThreshold: number;
+	caliDerivThreshold: number;
 }
 
 export interface LithoEndpointParams {
@@ -127,8 +128,9 @@ export interface LithoEndpointParams {
 	rhoHc: number;
 	hiHc: number;
 	hcFluidMode: 'constant' | 'dynamic';
-	hcCorrectionMethod: 'crossplot' | 'invaded_zone_standard';
+	hcCorrectionMethod: 'crossplot' | 'invaded_zone_standard' | 'sxo_flushed_zone';
 	hcLithologyCoeff: number;
+	hcShaleCutoff: number;
 	hcUseApparentDensity: boolean;
 	fluidTempGrad: number;
 	fluidSurfTemp: number;
@@ -413,6 +415,17 @@ export interface EnvCorrectionParams {
 	/** 0 = not provided (estimated from salinity). */
 	rmf: number;
 	rmfTempC: number;
+	rm: number;
+	rmTempC: number;
+	kclPct: number;
+	barite: boolean;
+	overrideTemp: boolean;
+	drhoLimit: number;
+	standoffIn: number;
+	grRefHoleIn: number;
+	nphiMatrixFrom: 'none' | 'limestone' | 'sandstone' | 'dolomite';
+	nphiMatrixTo: 'none' | 'limestone' | 'sandstone' | 'dolomite';
+	skipCurves: string[];
 	formationSalinityPpm: number;
 	rhoMudcake: number;
 	washoutThold: number;
@@ -1007,6 +1020,7 @@ class WorkbenchState {
 		hcFluidMode: 'constant',
 		hcCorrectionMethod: 'crossplot',
 		hcLithologyCoeff: 1.0,
+		hcShaleCutoff: 0.5,
 		hcUseApparentDensity: false,
 		fluidTempGrad: 30.0,
 		fluidSurfTemp: 25.0,
@@ -1105,7 +1119,8 @@ class WorkbenchState {
 		useRugosity: false,
 		rugosityWindow: 21,
 		rhobTrendFactor: 0.05,
-		caliSpikeThreshold: 0.5
+		caliSpikeThreshold: 0.5,
+		caliDerivThreshold: 0.0
 	});
 
 	saturationParams = $state<SaturationModelParams>({
@@ -1253,6 +1268,17 @@ class WorkbenchState {
 		seabedTempC: 4.0,
 		rmf: 0,
 		rmfTempC: 25.0,
+		rm: 0,
+		rmTempC: 25.0,
+		kclPct: 0,
+		barite: false,
+		overrideTemp: false,
+		drhoLimit: 0.15,
+		standoffIn: 0,
+		grRefHoleIn: 0,
+		nphiMatrixFrom: 'none',
+		nphiMatrixTo: 'none',
+		skipCurves: [],
 		formationSalinityPpm: 35000,
 		rhoMudcake: 1.5,
 		washoutThold: 2.0

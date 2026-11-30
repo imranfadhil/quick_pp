@@ -4338,6 +4338,21 @@ def workspace_hc_correction(
             )
         else:
             mean_corr_angle = float(np.mean(finite_corr_angles))
+        qc_assertions = _evaluate_hc_qc_assertions(
+            nphi_raw=nphi.loc[valid_mask],
+            rhob_raw=rhob.loc[valid_mask],
+            nphi_hc=nphi_hc_full.loc[valid_mask],
+            rhob_hc=rhob_hc_full.loc[valid_mask],
+            hc_flag=hc_flag_full.loc[valid_mask],
+            shc_inv=(
+                invaded_saturation_full.loc[valid_mask]
+                if req.correction_method
+                in ("invaded_zone_standard", "sxo_flushed_zone")
+                else None
+            ),
+            vsh_gr=vsh_gr_s.loc[valid_mask] if vsh_gr_s.notna().any() else None,
+            correction_method=req.correction_method,
+        )
         hc_summary = {
             "correction_method": req.correction_method,
             "corr_angle": round(mean_corr_angle, 2),
@@ -4358,6 +4373,7 @@ def workspace_hc_correction(
                 and invaded_saturation_full.loc[hc_active].notna().any()
                 else None
             ),
+            "qc_assertions": qc_assertions,
         }
 
         save_cols = [
@@ -15627,6 +15643,296 @@ def _load_well_env_config(
     return cfg, unit_norm
 
 
+def _evaluate_env_qc_assertions(
+    df: pd.DataFrame,
+    corr_df: pd.DataFrame,
+    vendor_detected: Optional[Dict[str, List[str]]] = None,
+    skip_curves: Optional[List[str]] = None,
+) -> List[Dict[str, str]]:
+    """Run automated physical and diagnostic QC checks on borehole environmental corrections."""
+    assertions: List[Dict[str, str]] = []
+    skip_norm = {str(c).strip().upper() for c in (skip_curves or ()) if c}
+    raw_rhob = (
+        pd.to_numeric(df["RHOB"], errors="coerce") if "RHOB" in df.columns else None
+    )
+    non_coal_mask = (
+        (raw_rhob >= 1.80) & (raw_rhob <= 3.05)
+        if raw_rhob is not None
+        else pd.Series(True, index=corr_df.index)
+    )
+
+    if "RHOB_ENV_CORR" in corr_df.columns:
+        rhob_c = pd.to_numeric(corr_df["RHOB_ENV_CORR"], errors="coerce")
+        valid = rhob_c.notna() & non_coal_mask
+        nv = int(valid.sum())
+        if nv > 0:
+            oob = int(((rhob_c[valid] < 1.80) | (rhob_c[valid] > 3.05)).sum())
+            pct = (oob / nv) * 100.0
+            status = "pass" if oob == 0 else ("warn" if pct <= 2.0 else "fail")
+            assertions.append(
+                {
+                    "id": "rhob_bounds",
+                    "label": "RHOB_ENV_CORR physical bounds (1.80–3.05 g/cc)",
+                    "status": status,
+                    "detail": (
+                        f"All {nv} non-coal samples within range."
+                        if oob == 0
+                        else f"{oob}/{nv} ({pct:.1f}%) non-coal samples outside [1.80, 3.05] g/cc."
+                    ),
+                }
+            )
+
+    if "NPHI_ENV_CORR" in corr_df.columns:
+        nphi_c = pd.to_numeric(corr_df["NPHI_ENV_CORR"], errors="coerce")
+        valid = nphi_c.notna() & non_coal_mask
+        nv = int(valid.sum())
+        if nv > 0:
+            oob = int(((nphi_c[valid] < -0.05) | (nphi_c[valid] > 0.60)).sum())
+            pct = (oob / nv) * 100.0
+            status = "pass" if oob == 0 else ("warn" if pct <= 2.0 else "fail")
+            assertions.append(
+                {
+                    "id": "nphi_bounds",
+                    "label": "NPHI_ENV_CORR physical bounds (-0.05–0.60 v/v)",
+                    "status": status,
+                    "detail": (
+                        f"All {nv} non-coal samples within range."
+                        if oob == 0
+                        else f"{oob}/{nv} ({pct:.1f}%) non-coal samples outside [-0.05, 0.60] v/v."
+                    ),
+                }
+            )
+
+    if (
+        "NPHI_CORR_DELTA" in corr_df.columns
+        and "NPHI" not in skip_norm
+        and "CALI" in df.columns
+        and "BS" in corr_df.columns
+    ):
+        cali = pd.to_numeric(df["CALI"], errors="coerce")
+        bs = pd.to_numeric(corr_df["BS"], errors="coerce")
+        dnphi = pd.to_numeric(corr_df["NPHI_CORR_DELTA"], errors="coerce")
+        enlarged = ((cali - bs) > 0.5) & dnphi.notna()
+        ne = int(enlarged.sum())
+        if ne > 0:
+            mean_d = float(dnphi[enlarged].mean())
+            status = "pass" if mean_d <= 0.015 else "warn"
+            assertions.append(
+                {
+                    "id": "nphi_enlarged_dir",
+                    "label": "NPHI shift direction in enlarged hole",
+                    "status": status,
+                    "detail": f"Mean ΔNPHI = {mean_d:+.4f} v/v across {ne} enlarged-hole samples (CALI − BS > 0.5 in).",
+                }
+            )
+
+    if (
+        "GR_CORR_DELTA" in corr_df.columns
+        and "GR" not in skip_norm
+        and "CALI" in df.columns
+        and "BS" in corr_df.columns
+    ):
+        cali = pd.to_numeric(df["CALI"], errors="coerce")
+        bs = pd.to_numeric(corr_df["BS"], errors="coerce")
+        dgr = pd.to_numeric(corr_df["GR_CORR_DELTA"], errors="coerce")
+        enlarged = ((cali - bs) > 0.5) & dgr.notna()
+        ne = int(enlarged.sum())
+        if ne > 0:
+            mean_d = float(dgr[enlarged].mean())
+            assertions.append(
+                {
+                    "id": "gr_enlarged_dir",
+                    "label": "GR borehole shift in enlarged hole",
+                    "status": "pass",
+                    "detail": f"Mean ΔGR = {mean_d:+.2f} API across {ne} enlarged-hole samples (positive = mud attenuation restored; negative = KCl subtraction).",
+                }
+            )
+
+    if "ENV_QC_REASON" in corr_df.columns and "PEF_ENV_CORR" in corr_df.columns:
+        reason = (
+            pd.to_numeric(corr_df["ENV_QC_REASON"], errors="coerce")
+            .fillna(0)
+            .astype(np.int64)
+        )
+        barite_hits = int(((reason & 2048) > 0).sum())
+        if barite_hits > 0:
+            assertions.append(
+                {
+                    "id": "barite_pef",
+                    "label": "Barite / high-PEF invalidation",
+                    "status": "warn",
+                    "detail": f"PEF masked to NaN (status=2) on {barite_hits} sample(s) due to barite mud or PEF > 10 b/e⁻; auto-excluded from mineral solver.",
+                }
+            )
+        else:
+            assertions.append(
+                {
+                    "id": "barite_pef",
+                    "label": "Barite / high-PEF invalidation",
+                    "status": "pass",
+                    "detail": "No barite or extreme PEF (>10 b/e⁻) contamination flagged.",
+                }
+            )
+
+    unskipped_vendor = {
+        k: v for k, v in (vendor_detected or {}).items() if k not in skip_norm
+    }
+    if unskipped_vendor:
+        desc = ", ".join(
+            f"{k} ({'/'.join(v)})" for k, v in sorted(unskipped_vendor.items())
+        )
+        assertions.append(
+            {
+                "id": "vendor_double_corr",
+                "label": "Vendor pre-correction double-correction check",
+                "status": "warn",
+                "detail": f"Probable vendor-corrected curve(s) not skipped: {desc}. Add to Skip Curves if already environmentally corrected.",
+            }
+        )
+    else:
+        assertions.append(
+            {
+                "id": "vendor_double_corr",
+                "label": "Vendor pre-correction double-correction check",
+                "status": "pass",
+                "detail": "No unskipped vendor-corrected curve mnemonics detected.",
+            }
+        )
+
+    return assertions
+
+
+def _evaluate_hc_qc_assertions(
+    nphi_raw: pd.Series,
+    rhob_raw: pd.Series,
+    nphi_hc: pd.Series,
+    rhob_hc: pd.Series,
+    hc_flag: pd.Series,
+    shc_inv: Optional[pd.Series] = None,
+    vsh_gr: Optional[pd.Series] = None,
+    correction_method: str = "crossplot",
+) -> List[Dict[str, str]]:
+    """Run automated physical and diagnostic QC checks on hydrocarbon-corrected logs."""
+    assertions: List[Dict[str, str]] = []
+    nr = pd.to_numeric(nphi_raw, errors="coerce")
+    rr = pd.to_numeric(rhob_raw, errors="coerce")
+    nh = pd.to_numeric(nphi_hc, errors="coerce")
+    rh = pd.to_numeric(rhob_hc, errors="coerce")
+    hf = pd.to_numeric(hc_flag, errors="coerce").fillna(0.0)
+
+    non_coal = rr.notna() & (rr >= 1.80) & (rr <= 3.05) & rh.notna() & nh.notna()
+    nv = int(non_coal.sum())
+    if nv > 0:
+        rhob_oob = int(((rh[non_coal] < 1.80) | (rh[non_coal] > 3.05)).sum())
+        nphi_oob = int(((nh[non_coal] < -0.05) | (nh[non_coal] > 0.60)).sum())
+        total_oob = max(rhob_oob, nphi_oob)
+        pct = (total_oob / nv) * 100.0
+        status = "pass" if total_oob == 0 else ("warn" if pct <= 2.0 else "fail")
+        assertions.append(
+            {
+                "id": "hc_physical_bounds",
+                "label": "Corrected NPHI_HC / RHOB_HC physical bounds",
+                "status": status,
+                "detail": (
+                    f"All {nv} non-coal samples within RHOB [1.80, 3.05] g/cc and NPHI [-0.05, 0.60] v/v."
+                    if total_oob == 0
+                    else f"{rhob_oob} RHOB_HC and {nphi_oob} NPHI_HC out-of-bounds across {nv} non-coal samples."
+                ),
+            }
+        )
+
+    water_mask = (hf < 0.5) & nr.notna() & rr.notna() & nh.notna() & rh.notna()
+    if shc_inv is not None:
+        si = pd.to_numeric(shc_inv, errors="coerce")
+        water_mask = water_mask & (si.isna() | (si <= 1e-6))
+    nw = int(water_mask.sum())
+    if nw > 0:
+        max_dr = float((rh[water_mask] - rr[water_mask]).abs().max())
+        max_dn = float((nh[water_mask] - nr[water_mask]).abs().max())
+        status = (
+            "pass"
+            if (max_dr <= 0.002 and max_dn <= 0.002)
+            else ("warn" if (max_dr <= 0.01 and max_dn <= 0.01) else "fail")
+        )
+        assertions.append(
+            {
+                "id": "water_zone_null",
+                "label": "Water-zone null check (unflagged samples unchanged)",
+                "status": status,
+                "detail": f"Max |ΔRHOB| = {max_dr:.4f} g/cc, max |ΔNPHI| = {max_dn:.4f} v/v across {nw} water/unflagged samples.",
+            }
+        )
+
+    hc_mask = (hf >= 0.5) & nr.notna() & rr.notna() & nh.notna() & rh.notna()
+    nhc = int(hc_mask.sum())
+    if nhc > 0:
+        mean_dr = float((rh[hc_mask] - rr[hc_mask]).mean())
+        mean_dn = float((nh[hc_mask] - nr[hc_mask]).mean())
+        status = "pass" if mean_dr >= -0.001 else "warn"
+        assertions.append(
+            {
+                "id": "hc_shift_direction",
+                "label": "HC-zone shift direction (density restoration)",
+                "status": status,
+                "detail": f"Mean ΔRHOB = {mean_dr:+.4f} g/cc, ΔNPHI = {mean_dn:+.4f} v/v over {nhc} flagged samples.",
+            }
+        )
+    else:
+        assertions.append(
+            {
+                "id": "hc_shift_direction",
+                "label": "HC-zone shift direction (density restoration)",
+                "status": "pass",
+                "detail": "No hydrocarbon-flagged samples in interval.",
+            }
+        )
+
+    if vsh_gr is not None:
+        vg = pd.to_numeric(vsh_gr, errors="coerce")
+        shale_mask = (vg >= 0.5) & nr.notna() & rr.notna() & nh.notna() & rh.notna()
+        ns = int(shale_mask.sum())
+        if ns > 0:
+            shifted = int(
+                (
+                    ((rh[shale_mask] - rr[shale_mask]).abs() > 0.01)
+                    | ((nh[shale_mask] - nr[shale_mask]).abs() > 0.01)
+                ).sum()
+            )
+            pct = (shifted / ns) * 100.0
+            status = "pass" if pct <= 2.0 else ("warn" if pct <= 10.0 else "fail")
+            assertions.append(
+                {
+                    "id": "shale_protection",
+                    "label": "Shale non-distortion check (VSH_GR ≥ 0.5)",
+                    "status": status,
+                    "detail": f"{shifted}/{ns} ({pct:.1f}%) shale samples shifted > 0.01.",
+                }
+            )
+
+    if shc_inv is not None and correction_method in (
+        "invaded_zone_standard",
+        "sxo_flushed_zone",
+    ):
+        si = pd.to_numeric(shc_inv, errors="coerce").dropna()
+        if len(si) > 0:
+            oob = int(((si < -1e-6) | (si > 1.0 + 1e-6)).sum())
+            status = "pass" if oob == 0 else "fail"
+            assertions.append(
+                {
+                    "id": "sxo_bounds",
+                    "label": "Flushed-zone saturation bounds (0 ≤ SHC_INV ≤ 1)",
+                    "status": status,
+                    "detail": (
+                        f"All {len(si)} finite SHC_INV values within [0, 1] (mean {float(si.mean()):.3f})."
+                        if oob == 0
+                        else f"{oob}/{len(si)} SHC_INV values outside [0, 1]."
+                    ),
+                }
+            )
+
+    return assertions
+
+
 def _run_env_corrections(
     project_id: int,
     well_name: str,
@@ -15839,8 +16145,12 @@ def _run_env_corrections(
             if nv and delta.notna().any()
             else None,
         }
+    qc_assertions = _evaluate_env_qc_assertions(
+        df_env_in, corr_df, vendor_detected=vendor_detected, skip_curves=req.skip_curves
+    )
     meta = {
         "qc_summary": qc_summary,
+        "qc_assertions": qc_assertions,
         "assumptions": list(corr_df.attrs.get("env_assumptions") or []),
         "vendor_corrected_detected": vendor_detected,
         "environment": {

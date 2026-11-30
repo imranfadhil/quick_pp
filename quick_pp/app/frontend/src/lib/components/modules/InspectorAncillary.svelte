@@ -284,6 +284,8 @@
 	let newHoleRmf = $state<number | null>(null);
 	let newHoleRmfTemp = $state<number | null>(null);
 	let newHoleFiltDen = $state<number | null>(null);
+	let newHoleKclPct = $state<number | null>(null);
+	let newHoleBarite = $state<boolean>(false);
 	let newVal1 = $state<number | null>(0.2);
 	let newVal2 = $state<number | null>(100);
 	let newScalPc = $state<number | null>(15);
@@ -674,14 +676,16 @@
 					rmc: null,
 					rmc_temp: null,
 					filtrate_density: optNum(newHoleFiltDen),
-					kcl_pct: null,
-					barite: null
+					kcl_pct: newHoleMudType === 'WBM' ? optNum(newHoleKclPct) : null,
+					barite: newHoleBarite ? true : null
 				}
 			].sort((a, b2) => a.top - b2.top);
 			newName = '';
 			newHoleTop = newHoleBottom;
 			newHoleBottom = null;
 			newHoleBht = null;
+			newHoleKclPct = null;
+			newHoleBarite = false;
 			await saveCurrentTab();
 			return;
 		}
@@ -2028,6 +2032,16 @@
 					oninput={handleNewHoleRmfInput}
 					class="mono-num h-6 w-12 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
 				/>
+				<input
+					type="number"
+					step="0.5"
+					min="0"
+					max="30"
+					placeholder="KCl%"
+					title="Mud KCl concentration (% by weight)"
+					bind:value={newHoleKclPct}
+					class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+				/>
 			{:else}
 				<input
 					type="number"
@@ -2040,6 +2054,17 @@
 					class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
 				/>
 			{/if}
+			<label
+				class="flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-[10px] font-medium text-[var(--text-secondary)]"
+				title="Check if barite-weighted mud (invalidates PEF log)"
+			>
+				<input
+					type="checkbox"
+					bind:checked={newHoleBarite}
+					class="h-3 w-3 accent-amber-600"
+				/>
+				<span>Barite</span>
+			</label>
 		{:else if activeTab === 'tops' || activeTab === 'contacts'}
 			<input
 				type="text"

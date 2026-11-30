@@ -877,6 +877,18 @@
 		if (deepest.rmf_temp != null && Number.isFinite(deepest.rmf_temp) && deepest.rmf_temp > 0) {
 			ep.rmfTempC = deepest.rmf_temp;
 		}
+		if (deepest.rm != null && Number.isFinite(deepest.rm) && deepest.rm > 0) {
+			ep.rm = deepest.rm;
+		}
+		if (deepest.rm_temp != null && Number.isFinite(deepest.rm_temp) && deepest.rm_temp > 0) {
+			ep.rmTempC = deepest.rm_temp;
+		}
+		if (deepest.kcl_pct != null && Number.isFinite(deepest.kcl_pct) && deepest.kcl_pct >= 0) {
+			ep.kclPct = deepest.kcl_pct;
+		}
+		if (typeof deepest.barite === 'boolean') {
+			ep.barite = deepest.barite;
+		}
 	}
 
 	function jumpToHoleSections() {
@@ -905,7 +917,16 @@
 				Number.isFinite(hdr.mud_density) &&
 				hdr.mud_density > 0
 			) {
-				ep.mudWeight = hdr.mud_density;
+				ep.mudWeight =
+					hdr.mud_density <= 3.0
+						? Number((hdr.mud_density * 8.3454).toFixed(2))
+						: hdr.mud_density;
+			}
+			if (typeof hdr.kcl_pct === 'number' && Number.isFinite(hdr.kcl_pct) && hdr.kcl_pct >= 0) {
+				ep.kclPct = hdr.kcl_pct;
+			}
+			if (typeof hdr.barite === 'boolean') {
+				ep.barite = hdr.barite;
 			}
 			if (
 				typeof hdr.surface_temp === 'number' &&
@@ -937,8 +958,23 @@
 		mean_abs_delta: number | null;
 		p95_abs_delta: number | null;
 	};
+	type EnvQcAssertion = {
+		id: string;
+		label: string;
+		status: 'pass' | 'warn' | 'fail';
+		detail: string;
+	};
 	let envQcSummary = $state<Record<string, EnvQcCurveSummary> | null>(null);
+	let envQcAssertions = $state<EnvQcAssertion[]>([]);
+	let envVendorDetected = $state<Record<string, string[]>>({});
 	let envAssumptions = $state<string[]>([]);
+	const ENV_SKIPPABLE_CURVES = ['GR', 'NPHI', 'RHOB', 'PEF', 'RT', 'DT'] as const;
+	function toggleEnvSkipCurve(curve: string) {
+		const current = Array.isArray(ep.skipCurves) ? ep.skipCurves : [];
+		ep.skipCurves = current.includes(curve)
+			? current.filter((c) => c !== curve)
+			: [...current, curve];
+	}
 	let envInfo = $state<{
 		tool_type: string;
 		depth_unit: string;
@@ -1020,6 +1056,7 @@
 					rugosity_window: Math.round(bp.rugosityWindow),
 					rhob_trend_factor: bp.rhobTrendFactor,
 					cali_spike_threshold: bp.caliSpikeThreshold,
+					cali_deriv_threshold: bp.caliDerivThreshold > 0 ? bp.caliDerivThreshold : null,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
 					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
@@ -1102,25 +1139,43 @@
 		wellData.isCalculating = true;
 		wellData.lastError = null;
 		try {
+			const usingHoleSections = ep.useHoleSections && wellData.holeSections.length > 0;
 			const res = await postJson<any>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/environmental_corrections`,
 				{
-					use_hole_sections: ep.useHoleSections && wellData.holeSections.length > 0,
+					use_hole_sections: usingHoleSections,
 					bitsize_default: ep.bitsizeDefault,
-					mud_weight: ep.mudWeight,
-					surface_temp: ep.offshore ? null : ep.surfaceTemp,
-					temp_grad: ep.tempGrad,
-					salinity_ppm: ep.mudType === 'WBM' ? ep.salinityPpm : 0,
+					mud_weight: usingHoleSections ? null : ep.mudWeight,
+					surface_temp: !ep.offshore && ep.overrideTemp ? ep.surfaceTemp : null,
+					temp_grad: ep.overrideTemp ? ep.tempGrad : null,
+					salinity_ppm: usingHoleSections
+						? null
+						: ep.mudType === 'WBM'
+							? ep.salinityPpm
+							: 0,
 					rho_mudcake: ep.rhoMudcake,
 					tool_type: ep.toolType,
-					mud_type: ep.mudType,
+					mud_type: usingHoleSections ? null : ep.mudType,
 					res_tool: ep.resTool === 'auto' ? null : ep.resTool,
 					depth_unit: ep.depthUnit === 'auto' ? null : ep.depthUnit,
 					water_depth: ep.offshore && ep.waterDepth > 0 ? ep.waterDepth : 0,
 					water_depth_unit: 'm',
 					seabed_temp_c: ep.offshore ? ep.seabedTempC : null,
-					rmf: ep.mudType === 'WBM' && ep.rmf > 0 ? ep.rmf : null,
-					rmf_temp_c: ep.mudType === 'WBM' && ep.rmf > 0 ? ep.rmfTempC : null,
+					rm: usingHoleSections ? null : ep.mudType === 'WBM' && ep.rm > 0 ? ep.rm : null,
+					rm_temp_c:
+						usingHoleSections ? null : ep.mudType === 'WBM' && ep.rm > 0 ? ep.rmTempC : null,
+					rmf: usingHoleSections ? null : ep.mudType === 'WBM' && ep.rmf > 0 ? ep.rmf : null,
+					rmf_temp_c:
+						usingHoleSections ? null : ep.mudType === 'WBM' && ep.rmf > 0 ? ep.rmfTempC : null,
+					kcl_pct:
+						usingHoleSections ? null : ep.mudType === 'WBM' && ep.kclPct > 0 ? ep.kclPct : null,
+					barite: usingHoleSections ? null : ep.barite ? true : null,
+					drho_limit: ep.drhoLimit,
+					standoff_in: ep.standoffIn,
+					gr_ref_hole_in: ep.grRefHoleIn > 0 ? ep.grRefHoleIn : null,
+					nphi_matrix_from: ep.nphiMatrixFrom === 'none' ? null : ep.nphiMatrixFrom,
+					nphi_matrix_to: ep.nphiMatrixTo === 'none' ? null : ep.nphiMatrixTo,
+					skip_curves: ep.skipCurves.length > 0 ? ep.skipCurves : null,
 					formation_salinity_ppm: ep.formationSalinityPpm,
 					washout_thold: ep.washoutThold,
 					min_depth: workbench.depthFilter?.min ?? null,
@@ -1134,6 +1189,11 @@
 				wellData.markModuleComputed('qaqc-env', res.data);
 			}
 			envQcSummary = res.qc_summary ?? null;
+			envQcAssertions = Array.isArray(res.qc_assertions) ? res.qc_assertions : [];
+			envVendorDetected =
+				res.vendor_corrected_detected && typeof res.vendor_corrected_detected === 'object'
+					? res.vendor_corrected_detected
+					: {};
 			envAssumptions = Array.isArray(res.assumptions) ? res.assumptions : [];
 			envInfo = res.environment ?? null;
 			if (persist) {
@@ -1196,6 +1256,8 @@
 			});
 		}
 		envQcSummary = null;
+		envQcAssertions = [];
+		envVendorDetected = {};
 		envAssumptions = [];
 		envInfo = null;
 	}
@@ -2973,7 +3035,7 @@
 				</div>
 
 				{#if workbench.badholeParams.useRugosity}
-					<div class="mt-1 grid grid-cols-3 gap-x-1.5 pl-1">
+					<div class="mt-1 grid grid-cols-2 gap-x-1.5 pl-1">
 						<NumericScrubber
 							label="RHOB Drop"
 							bind:value={workbench.badholeParams.rhobTrendFactor}
@@ -3001,6 +3063,16 @@
 							max={61}
 							step={2}
 							decimals={0}
+							onrun={() => runBadholeFlagging(false)}
+						/>
+						<NumericScrubber
+							label="|dCALI/dz| (0=off)"
+							bind:value={workbench.badholeParams.caliDerivThreshold}
+							unit="in/m"
+							min={0.0}
+							max={10.0}
+							step={0.25}
+							decimals={2}
 							onrun={() => runBadholeFlagging(false)}
 						/>
 					</div>
@@ -3395,7 +3467,8 @@
 										<th class="px-1 py-0.5 text-right font-medium">MD ({depthDisplay.unit})</th>
 										<th class="px-1 py-0.5 text-right font-medium">BS</th>
 										<th class="px-1 py-0.5 font-medium">Mud</th>
-										<th class="px-1.5 py-0.5 text-right font-medium">MW</th>
+										<th class="px-1 py-0.5 text-right font-medium">MW</th>
+										<th class="px-1 py-0.5 text-right font-medium" title="KCl % / Barite / Rmf or ρmf">Chem</th>
 									</tr>
 								</thead>
 								<tbody class="divide-y divide-[var(--border-hairline)]">
@@ -3407,7 +3480,17 @@
 											</td>
 											<td class="mono-num px-1 py-0.5 text-right">{hs.bit_size != null ? `${hs.bit_size}"` : '—'}</td>
 											<td class="px-1 py-0.5">{hs.mud_type || '—'}</td>
-											<td class="mono-num px-1.5 py-0.5 text-right">{hs.mud_weight != null ? `${hs.mud_weight}` : '—'}</td>
+											<td class="mono-num px-1 py-0.5 text-right">{hs.mud_weight != null ? `${hs.mud_weight}` : '—'}</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[8.5px] text-[var(--text-secondary)]">
+												{[
+													hs.kcl_pct != null && hs.kcl_pct > 0 ? `KCl ${hs.kcl_pct}%` : null,
+													hs.barite ? 'Ba' : null,
+													hs.rmf != null && hs.rmf > 0 ? `Rmf ${hs.rmf}` : null,
+													hs.filtrate_density != null && hs.filtrate_density > 0 ? `ρmf ${hs.filtrate_density}` : null
+												]
+													.filter(Boolean)
+													.join(' · ') || '—'}
+											</td>
 										</tr>
 									{/each}
 								</tbody>
@@ -3523,6 +3606,20 @@
 				</div>
 			{/if}
 
+			<div class="mt-1 flex items-center justify-between">
+				<label
+					class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]"
+					title="Leave unchecked to auto-calibrate temperature gradient from Hole Sections / LAS BHT records"
+				>
+					<input
+						type="checkbox"
+						bind:checked={ep.overrideTemp}
+						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+					/>
+					<span>Override T₀ / Temp Gradient (bypass BHT auto-fit)</span>
+				</label>
+			</div>
+
 			<div class="grid grid-cols-2 gap-x-2">
 				{#if !(wellData.holeSections.length > 0 && ep.useHoleSections)}
 					<NumericScrubber
@@ -3544,26 +3641,28 @@
 						onrun={() => runEnvCorrections(false)}
 					/>
 				{/if}
-				{#if !ep.offshore}
+				{#if ep.overrideTemp}
+					{#if !ep.offshore}
+						<NumericScrubber
+							label="Surface Temp"
+							bind:value={ep.surfaceTemp}
+							unit="°F"
+							min={-20}
+							max={120}
+							step={2}
+							onrun={() => runEnvCorrections(false)}
+						/>
+					{/if}
 					<NumericScrubber
-						label="Surface Temp"
-						bind:value={ep.surfaceTemp}
-						unit="°F"
-						min={-20}
-						max={120}
-						step={2}
+						label="Temp Gradient"
+						bind:value={ep.tempGrad}
+						unit="°F/100ft"
+						min={0.5}
+						max={3.5}
+						step={0.1}
 						onrun={() => runEnvCorrections(false)}
 					/>
 				{/if}
-				<NumericScrubber
-					label="Temp Gradient"
-					bind:value={ep.tempGrad}
-					unit="°F/100ft"
-					min={0.5}
-					max={3.5}
-					step={0.1}
-					onrun={() => runEnvCorrections(false)}
-				/>
 				<NumericScrubber
 					label="Washout ΔCALI"
 					bind:value={ep.washoutThold}
@@ -3593,42 +3692,86 @@
 					onrun={() => runEnvCorrections(false)}
 				/>
 			</div>
-			{#if !(wellData.holeSections.length > 0 && ep.useHoleSections) && ep.mudType === 'WBM'}
-				<div class="grid grid-cols-3 gap-x-1.5">
-					<NumericScrubber
-						label="Mud Salinity"
-						bind:value={ep.salinityPpm}
-						unit="ppm"
-						min={0}
-						max={250000}
-						step={2000}
-						decimals={0}
-						onrun={() => runEnvCorrections(false)}
-					/>
-					<NumericScrubber
-						label="Rmf (0 = est.)"
-						bind:value={ep.rmf}
-						unit="Ω·m"
-						min={0}
-						max={20}
-						step={0.01}
-						decimals={3}
-						onrun={() => runEnvCorrections(false)}
-					/>
-					<NumericScrubber
-						label="Rmf Temp"
-						bind:value={ep.rmfTempC}
-						unit="°C"
-						min={0}
-						max={80}
-						step={1}
-						onrun={() => runEnvCorrections(false)}
-					/>
+			{#if !(wellData.holeSections.length > 0 && ep.useHoleSections)}
+				<div class="mt-0.5 flex items-center justify-between gap-2">
+					<label
+						class="flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--text-primary)]"
+						title="Barite-weighted mud invalidates PEF (>10 b/e⁻) and auto-excludes PEF from multi-mineral solver"
+					>
+						<input
+							type="checkbox"
+							bind:checked={ep.barite}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] accent-amber-600"
+						/>
+						<span>Barite-weighted mud (masks PEF)</span>
+					</label>
 				</div>
+				{#if ep.mudType === 'WBM'}
+					<div class="grid grid-cols-3 gap-x-1.5">
+						<NumericScrubber
+							label="Mud Salinity"
+							bind:value={ep.salinityPpm}
+							unit="ppm"
+							min={0}
+							max={250000}
+							step={2000}
+							decimals={0}
+							onrun={() => runEnvCorrections(false)}
+						/>
+						<NumericScrubber
+							label="KCl Conc."
+							bind:value={ep.kclPct}
+							unit="%"
+							min={0}
+							max={30}
+							step={0.5}
+							decimals={1}
+							onrun={() => runEnvCorrections(false)}
+						/>
+						<NumericScrubber
+							label="Rmf (0 = est.)"
+							bind:value={ep.rmf}
+							unit="Ω·m"
+							min={0}
+							max={20}
+							step={0.01}
+							decimals={3}
+							onrun={() => runEnvCorrections(false)}
+						/>
+						<NumericScrubber
+							label="Rmf Temp"
+							bind:value={ep.rmfTempC}
+							unit="°C"
+							min={0}
+							max={80}
+							step={1}
+							onrun={() => runEnvCorrections(false)}
+						/>
+						<NumericScrubber
+							label="Rm (0 = est.)"
+							bind:value={ep.rm}
+							unit="Ω·m"
+							min={0}
+							max={20}
+							step={0.01}
+							decimals={3}
+							onrun={() => runEnvCorrections(false)}
+						/>
+						<NumericScrubber
+							label="Rm Temp"
+							bind:value={ep.rmTempC}
+							unit="°C"
+							min={0}
+							max={80}
+							step={1}
+							onrun={() => runEnvCorrections(false)}
+						/>
+					</div>
+				{/if}
 			{:else if wellData.holeSections.length > 0 && ep.useHoleSections}
 				<details class="mt-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
 					<summary class="cursor-pointer font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
-						Fallback defaults for depths outside Hole Sections
+						Fallback bit size for depths outside Hole Sections
 					</summary>
 					<div class="mt-1 grid grid-cols-2 gap-x-2">
 						<NumericScrubber
@@ -3640,38 +3783,115 @@
 							step={0.125}
 							onrun={() => runEnvCorrections(false)}
 						/>
-						<NumericScrubber
-							label="Fallback MW"
-							bind:value={ep.mudWeight}
-							unit="ppg"
-							min={8.0}
-							max={18.0}
-							step={0.2}
-							onrun={() => runEnvCorrections(false)}
-						/>
-						<NumericScrubber
-							label="Fallback Salinity"
-							bind:value={ep.salinityPpm}
-							unit="ppm"
-							min={0}
-							max={250000}
-							step={2000}
-							decimals={0}
-							onrun={() => runEnvCorrections(false)}
-						/>
-						<NumericScrubber
-							label="Fallback Rmf"
-							bind:value={ep.rmf}
-							unit="Ω·m"
-							min={0}
-							max={20}
-							step={0.01}
-							decimals={3}
-							onrun={() => runEnvCorrections(false)}
-						/>
 					</div>
 				</details>
 			{/if}
+
+			<details class="mt-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
+				<summary class="cursor-pointer font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]">
+					Advanced Tool, Matrix &amp; Skip Curves
+					{#if ep.skipCurves.length > 0}
+						<span class="ml-1 rounded-xs bg-amber-100 px-1 py-0.5 text-[9px] text-amber-800">
+							{ep.skipCurves.length} skipped
+						</span>
+					{/if}
+					{#if Object.keys(envVendorDetected).length > 0}
+						<span class="ml-1 rounded-xs bg-blue-100 px-1 py-0.5 text-[9px] text-blue-800">
+							Vendor detected
+						</span>
+					{/if}
+				</summary>
+				<div class="mt-1.5 space-y-1.5">
+					<div class="grid grid-cols-3 gap-x-1.5">
+						<NumericScrubber
+							label="DRHO Limit"
+							bind:value={ep.drhoLimit}
+							unit="g/cc"
+							min={0.05}
+							max={0.5}
+							step={0.01}
+							decimals={2}
+							onrun={() => runEnvCorrections(false)}
+						/>
+						<NumericScrubber
+							label="NPHI Standoff"
+							bind:value={ep.standoffIn}
+							unit="in"
+							min={0}
+							max={3.0}
+							step={0.1}
+							decimals={2}
+							onrun={() => runEnvCorrections(false)}
+						/>
+						<NumericScrubber
+							label="GR Ref Hole"
+							bind:value={ep.grRefHoleIn}
+							unit="in"
+							min={0}
+							max={20}
+							step={0.25}
+							decimals={2}
+							onrun={() => runEnvCorrections(false)}
+						/>
+					</div>
+					<div class="grid grid-cols-2 gap-x-2">
+						<label class="flex flex-col gap-0.5 text-[10px] text-[var(--text-secondary)]">
+							<span>NPHI Matrix From</span>
+							<select
+								bind:value={ep.nphiMatrixFrom}
+								class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10.5px] text-[var(--text-primary)]"
+							>
+								<option value="none">No conversion</option>
+								<option value="limestone">Limestone</option>
+								<option value="sandstone">Sandstone</option>
+								<option value="dolomite">Dolomite</option>
+							</select>
+						</label>
+						<label class="flex flex-col gap-0.5 text-[10px] text-[var(--text-secondary)]">
+							<span>NPHI Matrix To</span>
+							<select
+								bind:value={ep.nphiMatrixTo}
+								class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10.5px] text-[var(--text-primary)]"
+							>
+								<option value="none">No conversion</option>
+								<option value="limestone">Limestone</option>
+								<option value="sandstone">Sandstone</option>
+								<option value="dolomite">Dolomite</option>
+							</select>
+						</label>
+					</div>
+					<div>
+						<div class="mb-0.5 text-[9.5px] font-medium text-[var(--text-secondary)]">
+							Skip Curves (bypass already vendor-corrected logs):
+						</div>
+						<div class="flex flex-wrap gap-1">
+							{#each ENV_SKIPPABLE_CURVES as curve (curve)}
+								{@const isSkipped = ep.skipCurves.includes(curve)}
+								{@const vendorHits = envVendorDetected[curve]}
+								<button
+									type="button"
+									onclick={() => toggleEnvSkipCurve(curve)}
+									title={vendorHits
+										? `Vendor-corrected mnemonic(s) detected: ${vendorHits.join(', ')}`
+										: `Toggle borehole correction bypass for ${curve}`}
+									class="mono-num flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {isSkipped
+										? 'border-amber-400 bg-amber-100 text-amber-900'
+										: vendorHits
+											? 'border-blue-300 bg-blue-50 text-blue-800 hover:bg-blue-100'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+								>
+									<span>{isSkipped ? '✕ ' : ''}{curve}</span>
+									{#if vendorHits}
+										<span class="rounded-xs bg-blue-200/80 px-1 text-[8px] font-bold text-blue-900"
+											>V</span
+										>
+									{/if}
+								</button>
+							{/each}
+						</div>
+					</div>
+				</div>
+			</details>
 			<div class="mt-1 flex gap-1.5">
 				<button
 					type="button"
@@ -3813,6 +4033,29 @@
 						{/each}
 					</tbody>
 				</table>
+			{/if}
+
+			{#if envQcAssertions.length > 0}
+				<div class="mt-1.5 space-y-0.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[9.5px]">
+					<div class="font-semibold text-[var(--text-primary)]">Automated QC Checks</div>
+					{#each envQcAssertions as chk (chk.id)}
+						<div class="flex items-start gap-1.5 leading-snug" title={chk.detail}>
+							<span
+								class="mt-0.5 shrink-0 rounded-xs px-1 py-0 text-[8.5px] font-bold uppercase {chk.status === 'pass'
+									? 'bg-emerald-100 text-emerald-800'
+									: chk.status === 'warn'
+										? 'bg-amber-100 text-amber-900'
+										: 'bg-red-100 text-red-800'}"
+							>
+								{chk.status}
+							</span>
+							<div class="min-w-0">
+								<span class="font-medium text-[var(--text-primary)]">{chk.label}</span>
+								<div class="text-[9px] text-[var(--text-secondary)]">{chk.detail}</div>
+							</div>
+						</div>
+					{/each}
+				</div>
 			{/if}
 
 			{#if envAssumptions.length > 0}
