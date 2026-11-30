@@ -101,6 +101,9 @@ export function formatPermFormulaBadge(
 	extraPredictors: readonly PermTransformExtraPredictor[] = [],
 	vshLabel: string = 'Vsh'
 ): string {
+	if (eqType === 'cloud_transform') {
+		return `${kSym} ~ F⁻¹(p(z) | ${pSym}) · Cloud`;
+	}
 	if (!extraPredictors.length) {
 		return eqType === 'semilog_exp'
 			? `${kSym} = a · 10^(b·${pSym})`
@@ -134,6 +137,9 @@ export function formatPermFitLabel(
 			: Math.abs(val) >= 1
 				? fmtNum(val, 3)
 				: Number(val.toPrecision(3)).toString();
+	if (eqType === 'cloud_transform') {
+		return `Cloud P50 (slope ${fmtNum(b, 2)})`;
+	}
 	if (!extraPredictors.length) {
 		return eqType === 'semilog_exp'
 			? `${fmtA(a)}·10^(${fmtNum(b, 2)}·Φ)`

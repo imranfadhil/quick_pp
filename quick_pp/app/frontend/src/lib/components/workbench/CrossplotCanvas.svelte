@@ -2126,6 +2126,184 @@
 		}
 
 		if (effectiveMode === 'phi-k') {
+			// Check if Cloud Transform Variogram & Distribution QC sub-view is active
+			if (
+				workbench.scope === 'multi-well' &&
+				workbench.multiWellStep === 'perm-transform' &&
+				projectData.permTransformPlotView === 'cloud-qc' &&
+				projectData.permTransformResult?.cloud_diagnostics
+			) {
+				const cDiag = projectData.permTransformResult.cloud_diagnostics;
+				const vDiag = cDiag.variogram;
+				const qc = cDiag.qc;
+				const hist = qc?.histogram;
+				const qcTraces: any[] = [];
+
+				// Left panel (x / y): 1D Vertical Experimental & Fitted Semivariogram
+				if (vDiag?.lags?.length) {
+					qcTraces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: 'Experimental γ(h)',
+						x: vDiag.lags,
+						y: vDiag.semivariance,
+						xaxis: 'x',
+						yaxis: 'y',
+						text: vDiag.lags.map(
+							(lag, idx) =>
+								`Lag h: ${fmtNum(lag, 2)}<br>γ(h): ${fmtNum(vDiag.semivariance[idx], 3)}<br>Pairs: ${vDiag.lag_counts?.[idx] ?? '—'}`
+						),
+						hovertemplate: '%{text}<extra></extra>',
+						marker: {
+							size: 7,
+							color: '#7C3AED',
+							line: { color: '#FFFFFF', width: 1 }
+						}
+					});
+				}
+				if (vDiag?.model_lags?.length) {
+					qcTraces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${vDiag.model} (a=${fmtNum(cDiag.vertical_range, 2)}, C₀=${fmtNum(cDiag.nugget, 2)})`,
+						x: vDiag.model_lags,
+						y: vDiag.model_gamma,
+						xaxis: 'x',
+						yaxis: 'y',
+						line: { color: '#0F172A', width: 2.4 }
+					});
+					const maxLagPlot = vDiag.model_lags[vDiag.model_lags.length - 1] ?? 10;
+					qcTraces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'Unit Sill (σ²=1)',
+						x: [0, maxLagPlot],
+						y: [1.0, 1.0],
+						xaxis: 'x',
+						yaxis: 'y',
+						line: { color: '#94A3B8', width: 1.1, dash: 'dash' },
+						hoverinfo: 'skip'
+					});
+				}
+
+				// Right panel (x2 / y2): Reference vs Simulated log10(K) Empirical CDF & Density
+				if (hist?.log_k_centers?.length) {
+					qcTraces.push({
+						type: 'bar',
+						name: 'Ref log₁₀(K) Density',
+						x: hist.log_k_centers,
+						y: hist.core_density,
+						xaxis: 'x2',
+						yaxis: 'y2',
+						opacity: 0.4,
+						marker: { color: '#2563EB' }
+					});
+					qcTraces.push({
+						type: 'bar',
+						name: 'Sim Cloud Density',
+						x: hist.log_k_centers,
+						y: hist.sim_density,
+						xaxis: 'x2',
+						yaxis: 'y2',
+						opacity: 0.4,
+						marker: { color: '#7C3AED' }
+					});
+					qcTraces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'Ref CDF',
+						x: hist.log_k_centers,
+						y: hist.core_cdf,
+						xaxis: 'x2',
+						yaxis: 'y3',
+						line: { color: '#1D4ED8', width: 2.2 }
+					});
+					qcTraces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'Sim Cloud CDF',
+						x: hist.log_k_centers,
+						y: hist.sim_cdf,
+						xaxis: 'x2',
+						yaxis: 'y3',
+						line: { color: '#7C3AED', width: 2.2, dash: 'dash' }
+					});
+				}
+
+				const varRatioStr =
+					qc?.variance_ratio != null ? fmtNum(qc.variance_ratio, 2) : '—';
+				const ksStr = qc?.ks_pvalue != null ? fmtNum(qc.ks_pvalue, 3) : '—';
+				const lcStr =
+					qc?.lorenz_core != null && qc?.lorenz_sim != null
+						? `Lc ${fmtNum(qc.lorenz_core, 2)} vs ${fmtNum(qc.lorenz_sim, 2)}`
+						: '';
+
+				const cloudQcLayout: any = {
+					...baseLayout,
+					barmode: 'overlay',
+					margin: { l: 52, r: 48, t: 38, b: 44 },
+					legend: {
+						orientation: 'h',
+						y: -0.2,
+						x: 0.5,
+						xanchor: 'center',
+						font: { size: 9.5 }
+					},
+					xaxis: {
+						domain: [0, 0.44],
+						title: { text: 'Vertical Lag h (depth units)', font: { size: 10.5 } },
+						gridcolor: '#E2E8F0'
+					},
+					yaxis: {
+						domain: [0, 1],
+						title: { text: 'Semivariance γ(h)', font: { size: 10.5 } },
+						rangemode: 'tozero',
+						gridcolor: '#E2E8F0'
+					},
+					xaxis2: {
+						domain: [0.54, 1],
+						anchor: 'y2',
+						title: { text: 'log₁₀(Permeability, mD)', font: { size: 10.5 } },
+						gridcolor: '#E2E8F0'
+					},
+					yaxis2: {
+						domain: [0, 1],
+						anchor: 'x2',
+						title: { text: 'PDF Density', font: { size: 10.5 } },
+						rangemode: 'tozero',
+						gridcolor: '#E2E8F0'
+					},
+					yaxis3: {
+						overlaying: 'y2',
+						side: 'right',
+						range: [0, 1.05],
+						title: { text: 'CDF', font: { size: 10 } },
+						showgrid: false
+					},
+					annotations: [
+						{
+							text: `<b>1D Vertical Variogram</b> (${vDiag?.model ?? 'exp'})`,
+							x: 0.22,
+							y: 1.08,
+							xref: 'paper',
+							yref: 'paper',
+							showarrow: false,
+							font: { size: 11, color: '#0F172A' }
+						},
+						{
+							text: `<b>Distribution Parity</b> (σ² ratio=${varRatioStr}, KS p=${ksStr}${lcStr ? `, ${lcStr}` : ''})`,
+							x: 0.77,
+							y: 1.08,
+							xref: 'paper',
+							yref: 'paper',
+							showarrow: false,
+							font: { size: 11, color: '#0F172A' }
+						}
+					]
+				};
+				return { traces: qcTraces, layout: cloudQcLayout };
+			}
+
 			// Check if multi-well rock typing specialized sub-views are active
 			if (
 				workbench.scope === 'multi-well' &&
@@ -3770,7 +3948,174 @@
 					return parts.length > 0 ? ` @ med ${parts.join(', ')}` : '';
 				};
 
-				if (isGlobalPt) {
+				if (ptEq === 'cloud_transform' && ptRes.cloud_diagnostics) {
+					const cDiag = ptRes.cloud_diagnostics;
+					// Optional translucent overlay of simulated cloud points (log_phit vs PERM_TRANS)
+					if (projectData.permTransformCloudShowSimOverlay) {
+						const simPhiRaw = ptRes.log_phit ?? ptRes.phit ?? [];
+						const simKRaw = ptRes.perm_pred ?? [];
+						const simX: number[] = [];
+						const simY: number[] = [];
+						const allowedWSim =
+							projectData.wells.length > 0 &&
+							projectData.selectedWellNames.length < projectData.wells.length
+								? new Set(projectData.selectedWellNames)
+								: null;
+						const allowedZSim =
+							workbench.selectedZones.length > 0
+								? new Set(workbench.selectedZones)
+								: null;
+						const minDSim = workbench.depthFilter?.min ?? -Infinity;
+						const maxDSim = workbench.depthFilter?.max ?? Infinity;
+						for (let i = 0; i < simPhiRaw.length; i++) {
+							const wn = ptRes.well_names[i];
+							if (allowedWSim && !allowedWSim.has(wn)) continue;
+							const d = ptRes.depths?.[i];
+							if (typeof d === 'number' && (d < minDSim || d > maxDSim)) continue;
+							if (
+								allowedZSim &&
+								ptRes.zones &&
+								(!ptRes.zones[i] || !allowedZSim.has(String(ptRes.zones[i])))
+							)
+								continue;
+							const p = simPhiRaw[i];
+							const k = simKRaw[i];
+							if (
+								p !== null &&
+								p !== undefined &&
+								Number.isFinite(p) &&
+								p > 0 &&
+								k !== null &&
+								k !== undefined &&
+								Number.isFinite(k) &&
+								k > 0
+							) {
+								simX.push(p);
+								simY.push(k);
+							}
+						}
+						if (simX.length > 0) {
+							const maxPts = 1500;
+							const stride = simX.length > maxPts ? Math.ceil(simX.length / maxPts) : 1;
+							const subX = stride > 1 ? simX.filter((_, idx) => idx % stride === 0) : simX;
+							const subY = stride > 1 ? simY.filter((_, idx) => idx % stride === 0) : simY;
+							traces.unshift({
+								type: 'scattergl',
+								mode: 'markers',
+								name:
+									cDiag.realization_index === -1
+										? 'Simulated Cloud (P50)'
+										: `Simulated Cloud (Real #${cDiag.realization_index + 1})`,
+								x: subX,
+								y: subY,
+								marker: {
+									size: 4,
+									color: 'rgba(124, 58, 237, 0.28)',
+									symbol: 'circle'
+								},
+								hovertemplate: 'Simulated Cloud<br>Φ: %{x:.3f}<br>K: %{y:.2f} mD<extra></extra>'
+							});
+						}
+					}
+
+					const pushCloudEnvelope = (
+						env: { phi: number[]; p10: number[]; p25: number[]; p50: number[]; p75: number[]; p90: number[] },
+						labelPrefix: string,
+						lineColor: string,
+						fillOuter: string,
+						fillInner: string,
+						showBands: boolean
+					) => {
+						if (!env?.phi?.length) return;
+						if (showBands) {
+							traces.push({
+								type: 'scatter',
+								mode: 'lines',
+								name: `${labelPrefix} P90`,
+								x: env.phi,
+								y: env.p90,
+								line: { color: lineColor, width: 1, dash: 'dot' },
+								showlegend: false,
+								hovertemplate: `${labelPrefix} P90<br>Φ: %{x:.3f}<br>K: %{y:.2f} mD<extra></extra>`
+							});
+							traces.push({
+								type: 'scatter',
+								mode: 'lines',
+								name: `${labelPrefix} P10–P90`,
+								x: env.phi,
+								y: env.p10,
+								fill: 'tonexty',
+								fillcolor: fillOuter,
+								line: { color: lineColor, width: 1, dash: 'dot' },
+								hovertemplate: `${labelPrefix} P10<br>Φ: %{x:.3f}<br>K: %{y:.2f} mD<extra></extra>`
+							});
+							traces.push({
+								type: 'scatter',
+								mode: 'lines',
+								name: `${labelPrefix} P75`,
+								x: env.phi,
+								y: env.p75,
+								line: { width: 0 },
+								showlegend: false,
+								hoverinfo: 'skip'
+							});
+							traces.push({
+								type: 'scatter',
+								mode: 'lines',
+								name: `${labelPrefix} P25–P75`,
+								x: env.phi,
+								y: env.p25,
+								fill: 'tonexty',
+								fillcolor: fillInner,
+								line: { width: 0 },
+								hoverinfo: 'skip'
+							});
+						}
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: `${labelPrefix} P50 halo`,
+							x: env.phi,
+							y: env.p50,
+							showlegend: false,
+							hoverinfo: 'skip',
+							line: { color: '#FFFFFF', width: 4.5 }
+						});
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: `${labelPrefix} P50`,
+							x: env.phi,
+							y: env.p50,
+							line: { color: lineColor, width: 2.6 },
+							hovertemplate: `${labelPrefix} P50<br>Φ: %{x:.3f}<br>K: %{y:.2f} mD<extra></extra>`
+						});
+					};
+
+					if (isGlobalPt || !cDiag.envelopes || Object.keys(cDiag.envelopes).length === 0) {
+						pushCloudEnvelope(
+							cDiag.global_envelope,
+							'Cloud',
+							'#6D28D9',
+							'rgba(124, 58, 237, 0.11)',
+							'rgba(124, 58, 237, 0.19)',
+							true
+						);
+					} else {
+						const rtKeys = Object.keys(cDiag.envelopes).sort((a, b) => Number(a) - Number(b));
+						for (const rfKey of rtKeys) {
+							const rtCol = getRockTypeColor(rfKey);
+							pushCloudEnvelope(
+								cDiag.envelopes[rfKey],
+								`RT ${rfKey} Cloud`,
+								rtCol,
+								'rgba(124, 58, 237, 0.06)',
+								'rgba(124, 58, 237, 0.12)',
+								rtKeys.length <= 4
+							);
+						}
+					}
+				} else if (isGlobalPt) {
 					const gFit =
 						ptRes.global_fit ??
 						Object.entries(ptRes.fits || {}).find(([k]) => Number(k) >= 1)?.[1];
@@ -8864,6 +9209,8 @@
 			void projectData.luciaCutoffs;
 			void projectData.vshaleCutoffs;
 			void projectData.rockTypingPlotView;
+			void projectData.permTransformPlotView;
+			void projectData.permTransformCloudShowSimOverlay;
 			void projectData.rockTypingColorBy;
 			void projectData.drtVshCurve;
 			void workbench.lithoParams.model;
@@ -9791,6 +10138,38 @@
 			</div>
 		{:else if effectiveMode === 'phi-k' && workbench.scope === 'multi-well' && workbench.multiWellStep === 'perm-transform'}
 			<div class="flex items-center gap-1">
+				{#if projectData.permTransformResult?.cloud_diagnostics}
+					<div
+						class="flex shrink-0 items-center overflow-hidden rounded-xs border border-violet-300 bg-[var(--bg-surface)]"
+					>
+						{#each [['phi-k', 'Φ–K Cloud'], ['cloud-qc', 'Variogram & QC']] as [pvKey, pvLbl]}
+							<button
+								type="button"
+								onclick={() => (projectData.permTransformPlotView = pvKey as any)}
+								class="h-5 px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors {projectData.permTransformPlotView ===
+								pvKey
+									? 'bg-violet-700 text-white'
+									: 'text-[var(--text-secondary)] hover:bg-violet-50'}"
+							>
+								{pvLbl}
+							</button>
+						{/each}
+					</div>
+					{#if projectData.permTransformPlotView === 'phi-k'}
+						<button
+							type="button"
+							title="Toggle translucent overlay of simulated cloud PERM_TRANS scatter on Φ–K"
+							onclick={() =>
+								(projectData.permTransformCloudShowSimOverlay =
+									!projectData.permTransformCloudShowSimOverlay)}
+							class="h-5 rounded-xs border px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors {projectData.permTransformCloudShowSimOverlay
+								? 'border-violet-500 bg-violet-50 text-violet-800'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							Sim Cloud
+						</button>
+					{/if}
+				{/if}
 				<div
 					class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
 					title="Select estimated log porosity curve for Calculated Logs fitting and continuous PERM_TRANS generation (PHIE default; PHIT toggleable)"

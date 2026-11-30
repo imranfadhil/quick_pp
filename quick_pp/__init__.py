@@ -54,6 +54,7 @@ __version__ = "0.3.8"  # Need to be updated manually when releasing a new versio
 from quick_pp import (  # noqa: E402
     conditioning,
     fluid_type,
+    geostatistics,
     handover,
     lithology,
     porosity,
@@ -89,6 +90,14 @@ from quick_pp.fluid_type import (  # noqa: E402
     density_to_gradient,
     fix_fluid_segregation,
     gradient_to_density,
+)
+from quick_pp.geostatistics import (  # noqa: E402
+    CloudTransformModel,
+    compute_cloud_qc_metrics,
+    fit_cloud_transform,
+    fit_vertical_variogram,
+    normal_score_transform,
+    simulate_pfield_1d,
 )
 from quick_pp.handover import (  # noqa: E402
     build_handover_archive_bytes,
@@ -203,6 +212,7 @@ from quick_pp.upscaling import (  # noqa: E402
 )
 
 __all__ = [
+    "CloudTransformModel",
     "ConformalMultiOutputRegressor",
     "ConformalRegressor",
     "ContactOptimizer",
@@ -235,6 +245,7 @@ __all__ = [
     "classify_fluid_types",
     "collect_well_handover_dict",
     "compute_borehole_weights",
+    "compute_cloud_qc_metrics",
     "compute_continuous_m",
     "compute_rock_flag_comparison",
     "conditioning",
@@ -256,14 +267,17 @@ __all__ = [
     "estimate_noise_mad",
     "extract_fluid_contacts_and_limits",
     "expand_blocked_logs",
+    "fit_cloud_transform",
     "fit_grain_density_correlation",
     "fit_grain_density_correlation_multivariate",
     "fit_relperm",
     "fit_swirr_correlation",
+    "fit_vertical_variogram",
     "fix_fluid_segregation",
     "fluid_type",
     "generate_swof_table",
     "geom_upscale",
+    "geostatistics",
     "gradient_to_density",
     "grain_density_from_correlation",
     "grain_density_from_correlation_multivariate",
@@ -280,6 +294,7 @@ __all__ = [
     "majority_upscale",
     "mc_volumetric_uncertainty",
     "neu_den_xplot_poro",
+    "normal_score_transform",
     "normalize_by_zone",
     "normalize_water_saturation",
     "optimize_fwl",
@@ -304,6 +319,7 @@ __all__ = [
     "sample_lhs_parameters",
     "saturation",
     "scal",
+    "simulate_pfield_1d",
     "solve_continuous_rho_fluid_and_phid",
     "sonic_porosity_hunt_raymer",
     "sonic_porosity_wyllie",

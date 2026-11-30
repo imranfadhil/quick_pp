@@ -251,8 +251,78 @@ export interface SwirrApplyResult {
 export type PhiKDataSource = 'core' | 'log';
 export type LogPoroCurve = 'PHIE' | 'PHIT';
 export type PermTransformFitScope = 'global' | 'per_rt';
-export type PermTransformEquationType = 'power_law' | 'semilog_exp';
+export type PermTransformEquationType = 'power_law' | 'semilog_exp' | 'cloud_transform';
 export type PermTransformExtraPredictor = 'VSHALE' | 'SWIRR' | 'DT';
+export type CloudEstimatorType = 'kernel' | 'binned';
+export type CloudVariogramModel = 'exponential' | 'spherical' | 'gaussian';
+export type CloudCoVariable = 'none' | 'VSHALE' | 'SWIRR' | 'DT';
+export type PermTransformPlotView = 'phi-k' | 'cloud-qc';
+export interface CloudEnvelope {
+	phi: number[];
+	p10: number[];
+	p25: number[];
+	p50: number[];
+	p75: number[];
+	p90: number[];
+}
+export interface CloudVariogramDiagnostics {
+	model: CloudVariogramModel;
+	nugget: number;
+	sill: number;
+	vertical_range: number;
+	active_range?: number;
+	active_nugget?: number;
+	auto_fitted: boolean;
+	pair_count: number;
+	warning?: string | null;
+	lags: number[];
+	semivariance: number[];
+	lag_counts: number[];
+	model_lags: number[];
+	model_gamma: number[];
+}
+export interface CloudQcMetrics {
+	core_count: number;
+	sim_count: number;
+	core_log_std: number | null;
+	sim_log_std: number | null;
+	variance_ratio: number | null;
+	mean_log_bias: number | null;
+	ks_stat: number | null;
+	ks_pvalue: number | null;
+	lorenz_core: number | null;
+	lorenz_sim: number | null;
+	p10_p90_coverage: number | null;
+	r2_p50: number | null;
+	rmse_p50: number | null;
+	histogram?: {
+		log_k_centers: number[];
+		core_density: number[];
+		sim_density: number[];
+		core_cdf: number[];
+		sim_cdf: number[];
+	};
+}
+export interface CloudTransformDiagnostics {
+	estimator: CloudEstimatorType;
+	n_bins: number;
+	bandwidth: number;
+	variogram_model: CloudVariogramModel;
+	auto_variogram: boolean;
+	vertical_range: number;
+	nugget: number;
+	n_realizations: number;
+	realization_index: number;
+	seed: number;
+	condition_to_core: boolean;
+	variance_scale: number;
+	co_variable: CloudCoVariable;
+	aux_rho: number;
+	variogram: CloudVariogramDiagnostics;
+	global_envelope: CloudEnvelope;
+	envelopes?: Record<string, CloudEnvelope>;
+	qc: CloudQcMetrics;
+}
 export interface PermTransformSavedFit {
 	a: number;
 	b: number;
@@ -270,6 +340,10 @@ export interface PermTransformFitEntry {
 	rmse?: number | null;
 	count: number;
 	physical_warning?: boolean;
+	cloud_bins?: number;
+	cloud_bandwidth?: number;
+	cloud_resid_std?: number;
+	fallback_to_global?: boolean;
 }
 export type DrtMethod = 'fzi' | 'winland' | 'lucia' | 'vshale';
 export type DrtVshCurve = 'auto' | 'VSHALE' | 'VCLAY' | 'VSH_GR' | 'VSH_DN';
@@ -323,6 +397,20 @@ class ProjectDataState {
 	permTransformExtraPredictors = $state<PermTransformExtraPredictor[]>([]);
 	permTransformVshCurve = $state<DrtVshCurve>('auto');
 	permTransformConstrainPhysical = $state<boolean>(true);
+	permTransformCloudEstimator = $state<CloudEstimatorType>('kernel');
+	permTransformCloudNBins = $state<number>(10);
+	permTransformCloudVariogramModel = $state<CloudVariogramModel>('exponential');
+	permTransformCloudAutoVariogram = $state<boolean>(true);
+	permTransformCloudVerticalRange = $state<number>(3.0);
+	permTransformCloudNugget = $state<number>(0.1);
+	permTransformCloudNRealizations = $state<number>(25);
+	permTransformCloudRealizationIndex = $state<number>(0);
+	permTransformCloudSeed = $state<number>(42);
+	permTransformCloudConditionToCore = $state<boolean>(true);
+	permTransformCloudVarianceScale = $state<number>(1.0);
+	permTransformCloudCoVariable = $state<CloudCoVariable>('none');
+	permTransformCloudShowSimOverlay = $state<boolean>(true);
+	permTransformPlotView = $state<PermTransformPlotView>('phi-k');
 	drtMethod = $state<DrtMethod>('fzi');
 	fziCutoffs = $state<number[]>([0.5, 1.2, 2.5, 5.0]);
 	winlandCutoffs = $state<number[]>([0.5, 2.0, 5.0, 10.0]);
@@ -549,6 +637,10 @@ class ProjectDataState {
 		perm_core?: (number | null)[];
 		rock_flags: (number | null)[];
 		perm_pred: (number | null)[];
+		perm_p10?: (number | null)[] | null;
+		perm_p50?: (number | null)[] | null;
+		perm_p90?: (number | null)[] | null;
+		cloud_diagnostics?: CloudTransformDiagnostics | null;
 	} | null>(null);
 
 	shfParams = $state({
@@ -1187,6 +1279,18 @@ class ProjectDataState {
 					permTransformExtraPredictors: clone(this.permTransformExtraPredictors),
 					permTransformVshCurve: this.permTransformVshCurve,
 					permTransformConstrainPhysical: this.permTransformConstrainPhysical,
+					permTransformCloudEstimator: this.permTransformCloudEstimator,
+					permTransformCloudNBins: this.permTransformCloudNBins,
+					permTransformCloudVariogramModel: this.permTransformCloudVariogramModel,
+					permTransformCloudAutoVariogram: this.permTransformCloudAutoVariogram,
+					permTransformCloudVerticalRange: this.permTransformCloudVerticalRange,
+					permTransformCloudNugget: this.permTransformCloudNugget,
+					permTransformCloudNRealizations: this.permTransformCloudNRealizations,
+					permTransformCloudRealizationIndex: this.permTransformCloudRealizationIndex,
+					permTransformCloudSeed: this.permTransformCloudSeed,
+					permTransformCloudConditionToCore: this.permTransformCloudConditionToCore,
+					permTransformCloudVarianceScale: this.permTransformCloudVarianceScale,
+					permTransformCloudCoVariable: this.permTransformCloudCoVariable,
 					manualEdits: this.permTransformManualEdits,
 					fits:
 						this.permTransformManualEdits && Object.keys(savedFits).length > 0
@@ -1250,7 +1354,19 @@ class ProjectDataState {
 						'permTransformEquationType',
 						'permTransformExtraPredictors',
 						'permTransformVshCurve',
-						'permTransformConstrainPhysical'
+						'permTransformConstrainPhysical',
+						'permTransformCloudEstimator',
+						'permTransformCloudNBins',
+						'permTransformCloudVariogramModel',
+						'permTransformCloudAutoVariogram',
+						'permTransformCloudVerticalRange',
+						'permTransformCloudNugget',
+						'permTransformCloudNRealizations',
+						'permTransformCloudRealizationIndex',
+						'permTransformCloudSeed',
+						'permTransformCloudConditionToCore',
+						'permTransformCloudVarianceScale',
+						'permTransformCloudCoVariable'
 					],
 					p
 				);
@@ -3443,12 +3559,25 @@ class ProjectDataState {
 		} else if (moduleKey === 'perm-transform' && this.permTransformResult) {
 			wellNames = this.permTransformResult.well_names;
 			depths = this.permTransformResult.depths;
-			curves = {
-				PERM_TRANS: (this.permTransformResult.perm_pred || []).map((v) =>
+			const sanitizeArr = (arr?: (number | null)[] | null) =>
+				(arr || []).map((v) =>
 					v !== null && v !== undefined && Number.isFinite(v) ? v : null
-				)
+				);
+			curves = {
+				PERM_TRANS: sanitizeArr(this.permTransformResult.perm_pred)
 			};
-			curveLabel = 'PERM_TRANS';
+			if (
+				this.permTransformResult.equation_type === 'cloud_transform' &&
+				Array.isArray(this.permTransformResult.perm_p50) &&
+				this.permTransformResult.perm_p50.length === depths.length
+			) {
+				curves.PERM_CLOUD_P10 = sanitizeArr(this.permTransformResult.perm_p10);
+				curves.PERM_CLOUD_P50 = sanitizeArr(this.permTransformResult.perm_p50);
+				curves.PERM_CLOUD_P90 = sanitizeArr(this.permTransformResult.perm_p90);
+				curveLabel = 'PERM_TRANS & PERM_CLOUD_P10/P50/P90';
+			} else {
+				curveLabel = 'PERM_TRANS';
+			}
 		} else if (moduleKey === 'swirr-corr' && this.swirrApplyResult) {
 			wellNames = this.swirrApplyResult.data.well_names;
 			depths = this.swirrApplyResult.data.depths;

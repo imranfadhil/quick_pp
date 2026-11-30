@@ -1,16 +1,21 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { api } from '$lib/api/client';
+	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import {
 		projectData,
+		type CloudCoVariable,
+		type CloudEstimatorType,
+		type CloudVariogramModel,
 		type DrtVshCurve,
 		type LogPoroCurve,
 		type PermTransformEquationType,
 		type PermTransformExtraPredictor,
 		type PermTransformFitEntry,
 		type PermTransformFitScope,
+		type PermTransformPlotView,
 		type PermTransformSavedFit,
 		type PhiKDataSource
 	} from '$lib/state/projectData.svelte';
@@ -401,9 +406,24 @@
 			return;
 		}
 		projectData.permTransformEquationType = eq;
+		if (eq !== 'cloud_transform') {
+			projectData.permTransformPlotView = 'phi-k';
+		}
 		projectData.permTransformManualEdits = false;
 		projectData.permTransformSavedFits = null;
 		if (projectData.permTransformResult) {
+			void executePermTransform(false);
+		}
+	}
+
+	function setPermPlotView(view: PermTransformPlotView) {
+		workbench.crossplotTemplateOverride = 'phi-k';
+		projectData.permTransformPlotView = view;
+	}
+
+	function rerollCloudSeed() {
+		projectData.permTransformCloudSeed = Math.floor(Math.random() * 90000) + 1000;
+		if (projectData.permTransformResult && !projectData.isComputingMultiWell) {
 			void executePermTransform(false);
 		}
 	}
@@ -486,7 +506,10 @@
 			: projectData.wellsWithPhitPhiK.length
 	);
 
-	let isMultivariateSelected = $derived(projectData.permTransformExtraPredictors.length > 0);
+	let isCloudSelected = $derived(projectData.permTransformEquationType === 'cloud_transform');
+	let isMultivariateSelected = $derived(
+		!isCloudSelected && projectData.permTransformExtraPredictors.length > 0
+	);
 
 	onMount(() => {
 		const recompute = () => executePermTransform(false);
@@ -528,22 +551,24 @@
 			};
 
 			let customFits: Record<string, PermTransformSavedFit> | null = null;
-			if (useCurrentFits && projectData.permTransformResult) {
-				const entries: Array<[string, PermTransformSavedFit]> = [];
-				if (projectData.permTransformResult.global_fit) {
-					entries.push(['global', packFitEntry(projectData.permTransformResult.global_fit)]);
-				}
-				for (const [k, v] of Object.entries(projectData.permTransformResult.fits || {})) {
-					if (Number(k) >= 1 && v) {
-						entries.push([k, packFitEntry(v)]);
+			if (requestedEq !== 'cloud_transform') {
+				if (useCurrentFits && projectData.permTransformResult) {
+					const entries: Array<[string, PermTransformSavedFit]> = [];
+					if (projectData.permTransformResult.global_fit) {
+						entries.push(['global', packFitEntry(projectData.permTransformResult.global_fit)]);
 					}
+					for (const [k, v] of Object.entries(projectData.permTransformResult.fits || {})) {
+						if (Number(k) >= 1 && v) {
+							entries.push([k, packFitEntry(v)]);
+						}
+					}
+					customFits = entries.length > 0 ? Object.fromEntries(entries) : null;
+				} else if (restoredFits) {
+					const entries = Object.entries(restoredFits).filter(
+						([k, v]) => (k === 'global' || Number(k) >= 1) && v != null
+					);
+					customFits = entries.length > 0 ? Object.fromEntries(entries) : null;
 				}
-				customFits = entries.length > 0 ? Object.fromEntries(entries) : null;
-			} else if (restoredFits) {
-				const entries = Object.entries(restoredFits).filter(
-					([k, v]) => (k === 'global' || Number(k) >= 1) && v != null
-				);
-				customFits = entries.length > 0 ? Object.fromEntries(entries) : null;
 			}
 
 			const { data, error } = await api.POST(
@@ -561,9 +586,21 @@
 						log_poro_curve: projectData.permTransformLogPoroCurve,
 						fit_scope: requestedScope,
 						equation_type: requestedEq,
-						extra_predictors: requestedExtraPreds,
+						extra_predictors: requestedEq === 'cloud_transform' ? [] : requestedExtraPreds,
 						vsh_curve: requestedVshCurve,
 						constrain_physical: requestedConstrain,
+						cloud_estimator: projectData.permTransformCloudEstimator,
+						cloud_n_bins: projectData.permTransformCloudNBins,
+						cloud_variogram_model: projectData.permTransformCloudVariogramModel,
+						cloud_auto_variogram: projectData.permTransformCloudAutoVariogram,
+						cloud_vertical_range: projectData.permTransformCloudVerticalRange,
+						cloud_nugget: projectData.permTransformCloudNugget,
+						cloud_n_realizations: projectData.permTransformCloudNRealizations,
+						cloud_realization_index: projectData.permTransformCloudRealizationIndex,
+						cloud_seed: projectData.permTransformCloudSeed,
+						cloud_condition_to_core: projectData.permTransformCloudConditionToCore,
+						cloud_variance_scale: projectData.permTransformCloudVarianceScale,
+						cloud_co_variable: projectData.permTransformCloudCoVariable,
 						cutoffs: [...projectData.activeDrtCutoffs].sort((a, b) => a - b),
 						include_non_reservoir: projectData.drtIncludeNonReservoir,
 						non_res_phit_cutoff: projectData.drtNonResPhitCutoff,
@@ -616,10 +653,36 @@
 			let ptArr: (number | null)[] = [
 				...((data.data as any)?.perm_pred ?? (data.data as any)?.perm_trans ?? [])
 			];
+			const p10Arr: (number | null)[] | null = Array.isArray((data.data as any)?.perm_p10)
+				? [...((data.data as any).perm_p10 as (number | null)[])]
+				: null;
+			const p50Arr: (number | null)[] | null = Array.isArray((data.data as any)?.perm_p50)
+				? [...((data.data as any).perm_p50 as (number | null)[])]
+				: null;
+			const p90Arr: (number | null)[] | null = Array.isArray((data.data as any)?.perm_p90)
+				? [...((data.data as any).perm_p90 as (number | null)[])]
+				: null;
+			const cloudDiag =
+				(data as any).cloud_diagnostics ?? (data.data as any)?.cloud_diagnostics ?? null;
+
+			if (
+				activeEq === 'cloud_transform' &&
+				cloudDiag?.auto_variogram &&
+				cloudDiag?.variogram?.auto_fitted
+			) {
+				if (Number.isFinite(Number(cloudDiag.vertical_range))) {
+					projectData.permTransformCloudVerticalRange = Number(
+						Number(cloudDiag.vertical_range).toFixed(2)
+					);
+				}
+				if (Number.isFinite(Number(cloudDiag.nugget))) {
+					projectData.permTransformCloudNugget = Number(Number(cloudDiag.nugget).toFixed(2));
+				}
+			}
 
 			// Ensure any in-memory active rock flags from Rock Typing tab are applied according to selected source
 			const rtRes = projectData.rockTypingResult;
-			if (rtRes) {
+			if (rtRes && activeEq !== 'cloud_transform') {
 				const useCutoffOnly =
 					!projectData.drtClassifierPropagated ||
 					projectData.drtPropagationMode === 'cutoff_only';
@@ -756,24 +819,42 @@
 				phit_core: [...(((data.data as any)?.phit_core ?? []) as (number | null)[])],
 				perm_core: [...(((data.data as any)?.perm_core ?? []) as (number | null)[])],
 				rock_flags: rfArr,
-				perm_pred: ptArr
+				perm_pred: ptArr,
+				perm_p10: p10Arr,
+				perm_p50: p50Arr,
+				perm_p90: p90Arr,
+				cloud_diagnostics: cloudDiag
 			};
 			projectData.markMultiWellComputed('perm-transform');
 
 			if (workbench.wellId && wnArr.length > 0) {
 				const wDepths: number[] = [];
 				const wPt: (number | null)[] = [];
+				const wP10: (number | null)[] = [];
+				const wP50: (number | null)[] = [];
+				const wP90: (number | null)[] = [];
 				for (let i = 0; i < wnArr.length; i++) {
 					if (wnArr[i] === workbench.wellId) {
 						wDepths.push(dArr[i]);
 						wPt.push(ptArr[i] ?? null);
+						if (p10Arr && p50Arr && p90Arr) {
+							wP10.push(p10Arr[i] ?? null);
+							wP50.push(p50Arr[i] ?? null);
+							wP90.push(p90Arr[i] ?? null);
+						}
 					}
 				}
 				if (wDepths.length > 0) {
-					wellData.mergeComputedCurves({
+					const merged: Record<string, (number | null)[]> = {
 						DEPTH: wDepths,
 						PERM_TRANS: wPt
-					});
+					};
+					if (wP50.length === wDepths.length) {
+						merged.PERM_CLOUD_P10 = wP10;
+						merged.PERM_CLOUD_P50 = wP50;
+						merged.PERM_CLOUD_P90 = wP90;
+					}
+					wellData.mergeComputedCurves(merged);
 				}
 			}
 		} catch (e: any) {
@@ -815,21 +896,23 @@
 			defaultOpen={true}
 		>
 			<div class="space-y-2">
-				<!-- Regression Function Selector (Power-Law vs Semi-Log Exponential) -->
+				<!-- Transform Method Selector (Power-Law vs Semi-Log Exponential vs Geostatistical Cloud Transform) -->
 				<div>
 					<span
 						class="mb-1 block text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
 					>
-						Regression Function
+						Transform Method
 					</span>
-					<div class="grid grid-cols-2 gap-1">
-						{#each [['power_law', isMultivariateSelected ? 'Power-Log (a · Φ^b · …)' : 'Power-Law (a · Φ^b)'], ['semilog_exp', isMultivariateSelected ? 'Semi-Log Linear (a · 10^(b·Φ + …))' : 'Semi-Log Exp (a · 10^(b·Φ))']] as [eqKey, eqLbl]}
+					<div class="grid grid-cols-3 gap-1">
+						{#each [['power_law', isMultivariateSelected ? 'Power-Log' : 'Power-Law'], ['semilog_exp', isMultivariateSelected ? 'Semi-Log' : 'Semi-Log Exp'], ['cloud_transform', 'Cloud (Geostat)']] as [eqKey, eqLbl]}
 							<button
 								type="button"
 								onclick={() => selectEquationType(eqKey as PermTransformEquationType)}
-								class="h-6 rounded-sm border px-1.5 text-[10px] font-medium transition-colors {projectData.permTransformEquationType ===
+								class="h-6 rounded-sm border px-1 text-[10px] font-medium transition-colors {projectData.permTransformEquationType ===
 								eqKey
-									? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+									? eqKey === 'cloud_transform'
+										? 'border-violet-600 bg-violet-50 font-semibold text-violet-700'
+										: 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
 									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
 							>
 								{eqLbl}
@@ -838,6 +921,7 @@
 					</div>
 				</div>
 
+				{#if !isCloudSelected}
 				<!-- Predictor Mode (Porosity Only vs Multivariate Log-Linear) -->
 				<div>
 					<span
@@ -951,6 +1035,196 @@
 						</div>
 					{/if}
 				</div>
+				{/if}
+
+				{#if isCloudSelected}
+					<!-- Geostatistical Cloud Transform & p-Field Simulation Settings -->
+					<div
+						class="space-y-2 rounded-xs border border-violet-200/90 bg-violet-50/35 p-2 text-[10px]"
+					>
+						<div class="flex items-center justify-between gap-1">
+							<span class="font-semibold text-violet-900">
+								Geostatistical Cloud Transform (p-Field)
+							</span>
+							<span class="mono-num rounded-xs bg-violet-100 px-1 py-0.5 text-[8.5px] font-semibold text-violet-800">
+								Bashore (1994)
+							</span>
+						</div>
+						<p class="text-[9.5px] leading-snug text-[var(--text-secondary)]">
+							Preserves full Φ–K scatter &amp; vertical continuity by sampling conditional
+							CDFs <code>F(log₁₀K | Φ)</code> with a 1D variogram-correlated probability field
+							(outputs <code>PERM_TRANS</code> + <code>P10/P50/P90</code>).
+						</p>
+
+						<!-- Conditional CDF Estimator -->
+						<div>
+							<span class="mb-1 block text-[9.5px] font-semibold text-[var(--text-primary)]">
+								Conditional CDF Estimator
+							</span>
+							<div class="grid grid-cols-2 gap-1">
+								{#each [['kernel', 'Kernel CCDF (Smooth)'], ['binned', 'Quantile Bins (Classic)']] as [estKey, estLbl]}
+									<button
+										type="button"
+										onclick={() =>
+											(projectData.permTransformCloudEstimator =
+												estKey as CloudEstimatorType)}
+										class="h-6 rounded-xs border px-1.5 text-[9.5px] font-medium transition-colors {projectData.permTransformCloudEstimator ===
+										estKey
+											? 'border-violet-600 bg-white font-semibold text-violet-700 shadow-2xs'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-surface)]/80 text-[var(--text-secondary)] hover:bg-white'}"
+									>
+										{estLbl}
+									</button>
+								{/each}
+							</div>
+							{#if projectData.permTransformCloudEstimator === 'binned'}
+								<div class="mt-1">
+									<NumericScrubber
+										label="Porosity Quantile Bins"
+										bind:value={projectData.permTransformCloudNBins}
+										unit="bins"
+										min={3}
+										max={20}
+										step={1}
+									/>
+								</div>
+							{/if}
+						</div>
+
+						<!-- 1D Vertical Variogram -->
+						<div class="space-y-1 border-t border-violet-200/70 pt-1.5">
+							<div class="flex items-center justify-between gap-2">
+								<span class="text-[9.5px] font-semibold text-[var(--text-primary)]">
+									1D Vertical Variogram
+								</span>
+								<select
+									bind:value={projectData.permTransformCloudVariogramModel}
+									class="h-5 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[9.5px] font-medium text-[var(--text-primary)] focus:border-violet-600 focus:outline-none"
+								>
+									<option value="exponential">Exponential (AR1)</option>
+									<option value="spherical">Spherical (FFT-MA)</option>
+									<option value="gaussian">Gaussian (FFT-MA)</option>
+								</select>
+							</div>
+							<label
+								class="flex cursor-pointer items-center justify-between gap-2 text-[9.5px] font-medium text-[var(--text-primary)]"
+							>
+								<span>Auto-Fit Range &amp; Nugget from Residuals</span>
+								<input
+									type="checkbox"
+									bind:checked={projectData.permTransformCloudAutoVariogram}
+									class="h-3.5 w-3.5 accent-violet-600"
+								/>
+							</label>
+							<NumericScrubber
+								label="Vertical Correlation Range"
+								bind:value={projectData.permTransformCloudVerticalRange}
+								unit="m/ft"
+								min={0.2}
+								max={50.0}
+								step={0.2}
+							/>
+							<NumericScrubber
+								label="Nugget Ratio (C₀)"
+								bind:value={projectData.permTransformCloudNugget}
+								unit="frac"
+								min={0.0}
+								max={0.85}
+								step={0.02}
+							/>
+						</div>
+
+						<!-- Stochastic Realization & Conditioning Controls -->
+						<div class="space-y-1 border-t border-violet-200/70 pt-1.5">
+							<span class="block text-[9.5px] font-semibold text-[var(--text-primary)]">
+								Simulation &amp; Conditioning
+							</span>
+							<NumericScrubber
+								label="Monte Carlo Realizations"
+								bind:value={projectData.permTransformCloudNRealizations}
+								unit="runs"
+								min={5}
+								max={100}
+								step={5}
+							/>
+							<NumericScrubber
+								label="Support-Volume Variance Scale"
+								bind:value={projectData.permTransformCloudVarianceScale}
+								unit="×σ"
+								min={0.25}
+								max={1.25}
+								step={0.05}
+							/>
+							<div class="grid grid-cols-2 gap-1.5 pt-0.5">
+								<label class="flex flex-col gap-0.5 text-[9px] text-[var(--text-secondary)]">
+									<span>Active Output</span>
+									<select
+										value={projectData.permTransformCloudRealizationIndex}
+										onchange={(e) => {
+											projectData.permTransformCloudRealizationIndex = Number(
+												e.currentTarget.value
+											);
+											if (projectData.permTransformResult && !projectData.isComputingMultiWell) {
+												void executePermTransform(false);
+											}
+										}}
+										class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[9.5px] font-medium text-[var(--text-primary)] focus:border-violet-600 focus:outline-none"
+									>
+										<option value={-1}>P50 Median Curve</option>
+										{#each Array.from({ length: Math.min(projectData.permTransformCloudNRealizations, 25) }, (_, idx) => idx) as rIdx}
+											<option value={rIdx}>Realization #{rIdx + 1}</option>
+										{/each}
+									</select>
+								</label>
+								<label class="flex flex-col gap-0.5 text-[9px] text-[var(--text-secondary)]">
+									<span>Random Seed</span>
+									<div class="flex items-center gap-1">
+										<input
+											type="number"
+											bind:value={projectData.permTransformCloudSeed}
+											min={1}
+											max={999999}
+											class="mono-num h-5.5 w-full rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-right text-[9.5px] font-medium focus:border-violet-600 focus:outline-none"
+										/>
+										<button
+											type="button"
+											title="Generate a new reproducible random seed & re-simulate"
+											onclick={rerollCloudSeed}
+											class="h-5.5 shrink-0 rounded-xs border border-violet-300 bg-white px-1.5 text-[9px] font-semibold text-violet-700 hover:bg-violet-50"
+										>
+											↻
+										</button>
+									</div>
+								</label>
+							</div>
+							<div class="flex items-center justify-between gap-2 pt-0.5">
+								<span class="text-[9.5px] text-[var(--text-secondary)]">
+									Co-Simulation Guide Log:
+								</span>
+								<select
+									bind:value={projectData.permTransformCloudCoVariable}
+									class="h-5 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[9.5px] font-medium text-[var(--text-primary)] focus:border-violet-600 focus:outline-none"
+								>
+									<option value="none">None (Pure Φ–K Cloud)</option>
+									<option value="VSHALE">Vshale / Vclay (Collocated)</option>
+									<option value="SWIRR">Swirr (Collocated)</option>
+									<option value="DT">Sonic DT (Collocated)</option>
+								</select>
+							</div>
+							<label
+								class="flex cursor-pointer items-center justify-between gap-2 pt-0.5 text-[9.5px] font-medium text-[var(--text-primary)]"
+								title="Condition 1D p-field to measured core CPERM via Simple Kriging so cored depths honor core plugs"
+							>
+								<span>Condition to Core Plugs (Simple Kriging)</span>
+								<input
+									type="checkbox"
+									bind:checked={projectData.permTransformCloudConditionToCore}
+									class="h-3.5 w-3.5 accent-violet-600"
+								/>
+							</label>
+						</div>
+					</div>
+				{/if}
 
 				<!-- Fit Scope Selector (Global Fit vs Per Rock Type, emulating SCAL Pc Fit) -->
 				<div>
@@ -1079,41 +1353,62 @@
 						</div>
 					</div>
 					<div class="mt-1 text-[9px] leading-snug text-[var(--text-secondary)]">
-						Fits
-						<span class="mono-num font-semibold">{activeEqFormula}</span>
-						{#if projectData.permTransformFitScope === 'global'}
-							globally across all reservoir samples
-						{:else}
-							per <span class="mono-num font-semibold">ROCK_FLAG</span>
-						{/if}
-						using
-						<strong class="mono-num text-[var(--text-primary)]">
-							{#if isMultivariateSelected}
-								{projectData.permTransformDataSource === 'core'
-									? `Core CPERM against log ${projectData.permTransformLogPoroCurve} + ${projectData.permTransformExtraPredictors.join(' + ')} at core depths`
-									: `Calculated Logs (${projectData.permTransformLogPoroCurve} + ${projectData.permTransformExtraPredictors.join(' + ')} → PERM)`}
+						{#if isCloudSelected}
+							Builds empirical conditional CDFs
+							<span class="mono-num font-semibold">F(log₁₀K | Φ)</span>
+							{#if projectData.permTransformFitScope === 'global'}
+								globally across all reservoir samples
 							{:else}
+								per <span class="mono-num font-semibold">ROCK_FLAG</span>
+							{/if}
+							from
+							<strong class="mono-num text-[var(--text-primary)]">
 								{projectData.permTransformDataSource === 'core'
 									? 'Core Plugs (CPORE & CPERM)'
 									: `Calculated Logs (${projectData.permTransformLogPoroCurve} & PERM)`}
+							</strong>, then runs 1D variogram p-field simulation on continuous
+							<span class="mono-num font-semibold">{projectData.permTransformLogPoroCurve}</span>
+							to generate stochastic <span class="mono-num font-semibold">PERM_TRANS</span> +
+							<span class="mono-num font-semibold">P10/P50/P90</span>.
+						{:else}
+							Fits
+							<span class="mono-num font-semibold">{activeEqFormula}</span>
+							{#if projectData.permTransformFitScope === 'global'}
+								globally across all reservoir samples
+							{:else}
+								per <span class="mono-num font-semibold">ROCK_FLAG</span>
 							{/if}
-						</strong>, then applies the fitted equation{projectData.permTransformFitScope ===
-						'global'
-							? ''
-							: 's'} to continuous
-						<span class="mono-num font-semibold">
-							{projectData.permTransformLogPoroCurve}{#if isMultivariateSelected} + {projectData.permTransformExtraPredictors.join(' + ')}{/if}
-						</span>
-						to generate <span class="mono-num font-semibold">PERM_TRANS</span>.
+							using
+							<strong class="mono-num text-[var(--text-primary)]">
+								{#if isMultivariateSelected}
+									{projectData.permTransformDataSource === 'core'
+										? `Core CPERM against log ${projectData.permTransformLogPoroCurve} + ${projectData.permTransformExtraPredictors.join(' + ')} at core depths`
+										: `Calculated Logs (${projectData.permTransformLogPoroCurve} + ${projectData.permTransformExtraPredictors.join(' + ')} → PERM)`}
+								{:else}
+									{projectData.permTransformDataSource === 'core'
+										? 'Core Plugs (CPORE & CPERM)'
+										: `Calculated Logs (${projectData.permTransformLogPoroCurve} & PERM)`}
+								{/if}
+							</strong>, then applies the fitted equation{projectData.permTransformFitScope ===
+							'global'
+								? ''
+								: 's'} to continuous
+							<span class="mono-num font-semibold">
+								{projectData.permTransformLogPoroCurve}{#if isMultivariateSelected} + {projectData.permTransformExtraPredictors.join(' + ')}{/if}
+							</span>
+							to generate <span class="mono-num font-semibold">PERM_TRANS</span>.
+						{/if}
 					</div>
 				</div>
 
-				<p class="text-[10.5px] text-[var(--text-secondary)]">
-					Edit <code>a</code>, <code>b</code>{#if isMultivariateSelected}, or auxiliary slopes{/if}
-					below to adjust the regression curve{projectData.permTransformFitScope === 'global'
-						? ''
-						: 's'} on the crossplot and update <code>PERM_TRANS</code> in real time.
-				</p>
+				{#if !isCloudSelected}
+					<p class="text-[10.5px] text-[var(--text-secondary)]">
+						Edit <code>a</code>, <code>b</code>{#if isMultivariateSelected}, or auxiliary slopes{/if}
+						below to adjust the regression curve{projectData.permTransformFitScope === 'global'
+							? ''
+							: 's'} on the crossplot and update <code>PERM_TRANS</code> in real time.
+					</p>
+				{/if}
 			</div>
 		</ParameterSection>
 
@@ -1137,24 +1432,257 @@
 					: sortedRtEntries.slice(0, 1)
 				: sortedRtEntries}
 			{@const totalResPts = globalEntry?.count ?? sortedRtEntries.reduce((acc, [, f]) => acc + (f.count ?? 0), 0)}
+			{@const isCloudRes = activeEq === 'cloud_transform' && Boolean(ptRes.cloud_diagnostics)}
+			{@const cloudDiagRes = ptRes.cloud_diagnostics}
+			{@const cloudQc = cloudDiagRes?.qc ?? null}
+			{@const cloudVar = cloudDiagRes?.variogram ?? null}
 			<ParameterSection
-				title={isGlobalFit
-					? isMultiRes
-						? 'Global Multivariate Perm Fit'
-						: 'Global Porosity–Permeability Fit'
-					: isMultiRes
-						? 'Multivariate Equations by Rock Type'
-						: 'Fitted Equations by Rock Type'}
+				title={isCloudRes
+					? isGlobalFit
+						? 'Global Cloud Transform & Geostat QC'
+						: 'Per-RT Cloud Transform & Geostat QC'
+					: isGlobalFit
+						? isMultiRes
+							? 'Global Multivariate Perm Fit'
+							: 'Global Porosity–Permeability Fit'
+						: isMultiRes
+							? 'Multivariate Equations by Rock Type'
+							: 'Fitted Equations by Rock Type'}
 				badge="{(ptRes.data_source ?? projectData.permTransformDataSource) === 'log'
 					? `Log (${ptRes.poro_label ?? projectData.permTransformLogPoroCurve})`
 					: isMultiRes
 						? `CPERM vs ${ptRes.poro_label ?? projectData.permTransformLogPoroCurve}`
 						: `Core → ${ptRes.log_poro_curve ?? projectData.permTransformLogPoroCurve}`}{isMultiRes
 					? ` + ${activeExtraPreds.map((p) => PERM_PREDICTOR_SHORT_LABEL[p]).join('+')}`
-					: ''} · {isGlobalFit ? 'Global' : 'Per RT'} · {projectData.permTransformManualEdits
-					? 'Custom Edited'
-					: 'Auto-Fitted'}"
+					: ''} · {isGlobalFit ? 'Global' : 'Per RT'} · {isCloudRes
+					? cloudDiagRes?.realization_index === -1
+						? 'P50 Median'
+						: `Real #${(cloudDiagRes?.realization_index ?? 0) + 1}`
+					: projectData.permTransformManualEdits
+						? 'Custom Edited'
+						: 'Auto-Fitted'}"
 			>
+				{#if isCloudRes && cloudDiagRes}
+					<!-- Geostatistical Distribution & Heterogeneity QC Panel -->
+					<div class="mb-2 space-y-1.5 text-[10px]">
+						<div class="flex flex-wrap items-center justify-between gap-1">
+							<div class="flex items-center gap-1">
+								<button
+									type="button"
+									onclick={() => setPermPlotView('phi-k')}
+									class="h-5 rounded-xs border px-1.5 text-[9.5px] font-medium transition-colors {projectData.permTransformPlotView ===
+									'phi-k'
+										? 'border-violet-700 bg-violet-700 text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
+								>
+									Φ–K Cloud
+								</button>
+								<button
+									type="button"
+									onclick={() => setPermPlotView('cloud-qc')}
+									class="h-5 rounded-xs border px-1.5 text-[9.5px] font-medium transition-colors {projectData.permTransformPlotView ===
+									'cloud-qc'
+										? 'border-violet-700 bg-violet-700 text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
+								>
+									Variogram &amp; QC
+								</button>
+							</div>
+							<label
+								class="flex cursor-pointer items-center gap-1 text-[9.5px] text-[var(--text-secondary)]"
+							>
+								<input
+									type="checkbox"
+									bind:checked={projectData.permTransformCloudShowSimOverlay}
+									class="h-3 w-3 accent-violet-600"
+								/>
+								<span>Sim Overlay</span>
+							</label>
+						</div>
+
+						{#if cloudQc}
+							<div class="grid grid-cols-2 gap-1">
+								<div
+									class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-1"
+									title="Ratio of simulated vs reference log10(K) variance (target ≈ 1.0; deterministic regression is typically 0.3–0.6)"
+								>
+									<div class="text-[8.5px] text-[var(--text-muted)]">
+										Variance Ratio (σ²_sim/σ²_ref)
+									</div>
+									<div
+										class="mono-num text-[11px] font-bold {cloudQc.variance_ratio != null &&
+										cloudQc.variance_ratio >= 0.7 &&
+										cloudQc.variance_ratio <= 1.3
+											? 'text-emerald-700'
+											: 'text-amber-700'}"
+									>
+										{cloudQc.variance_ratio != null
+											? fmtNum(cloudQc.variance_ratio, 2)
+											: '—'}
+										{#if cloudQc.sim_log_std != null && cloudQc.core_log_std != null}
+											<span class="ml-1 text-[8.5px] font-normal text-[var(--text-muted)]">
+												({fmtNum(cloudQc.sim_log_std, 2)}/{fmtNum(cloudQc.core_log_std, 2)})
+											</span>
+										{/if}
+									</div>
+								</div>
+								<div
+									class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-1"
+									title="2-sample Kolmogorov-Smirnov test comparing simulated vs reference log10(K) marginal distribution (p > 0.05 indicates strong parity)"
+								>
+									<div class="text-[8.5px] text-[var(--text-muted)]">
+										KS Distribution Test
+									</div>
+									<div
+										class="mono-num text-[11px] font-bold {cloudQc.ks_pvalue != null &&
+										cloudQc.ks_pvalue >= 0.05
+											? 'text-emerald-700'
+											: 'text-slate-700'}"
+									>
+										p={cloudQc.ks_pvalue != null ? fmtNum(cloudQc.ks_pvalue, 3) : '—'}
+										{#if cloudQc.ks_stat != null}
+											<span class="ml-1 text-[8.5px] font-normal text-[var(--text-muted)]">
+												(D={fmtNum(cloudQc.ks_stat, 2)})
+											</span>
+										{/if}
+									</div>
+								</div>
+								<div
+									class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-1"
+									title="Lorenz heterogeneity coefficient Lc: measures flow vs storage heterogeneity match"
+								>
+									<div class="text-[8.5px] text-[var(--text-muted)]">
+										Lorenz Heterogeneity (Lc)
+									</div>
+									<div class="mono-num text-[10.5px] font-semibold text-[var(--text-primary)]">
+										Ref {cloudQc.lorenz_core != null ? fmtNum(cloudQc.lorenz_core, 2) : '—'}
+										· Sim {cloudQc.lorenz_sim != null ? fmtNum(cloudQc.lorenz_sim, 2) : '—'}
+									</div>
+								</div>
+								<div
+									class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-1"
+									title="Fraction of reference plugs falling inside the simulated P10–P90 envelope (ideal ≈ 80%)"
+								>
+									<div class="text-[8.5px] text-[var(--text-muted)]">
+										P10–P90 Calibration
+									</div>
+									<div
+										class="mono-num text-[10.5px] font-semibold {cloudQc.p10_p90_coverage != null &&
+										cloudQc.p10_p90_coverage >= 0.65 &&
+										cloudQc.p10_p90_coverage <= 0.95
+											? 'text-emerald-700'
+											: 'text-amber-700'}"
+									>
+										{cloudQc.p10_p90_coverage != null
+											? `${fmtNum(cloudQc.p10_p90_coverage * 100, 1)}%`
+											: '—'}
+										{#if cloudQc.r2_p50 != null}
+											<span class="ml-1 text-[8.5px] font-normal text-[var(--text-muted)]">
+												· P50 R² {fmtNum(cloudQc.r2_p50, 2)}
+											</span>
+										{/if}
+									</div>
+								</div>
+							</div>
+						{/if}
+
+						{#if cloudVar}
+							<div
+								class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[9.5px] text-[var(--text-secondary)]"
+							>
+								<div class="flex items-center justify-between gap-1">
+									<span>
+										Variogram (<strong class="text-[var(--text-primary)]">{cloudVar.model}</strong>):
+										Range=<strong class="mono-num text-[var(--text-primary)]"
+											>{fmtNum(cloudDiagRes.vertical_range, 2)}</strong
+										>, Nugget=<strong class="mono-num text-[var(--text-primary)]"
+											>{fmtNum(cloudDiagRes.nugget, 2)}</strong
+										>
+									</span>
+									<span class="mono-num text-[8.5px] text-[var(--text-muted)]">
+										{cloudVar.pair_count} pairs
+									</span>
+								</div>
+								{#if cloudDiagRes.co_variable && cloudDiagRes.co_variable !== 'none'}
+									<div class="mt-0.5 text-[9px]">
+										Co-Sim Guide: <strong class="mono-num">{cloudDiagRes.co_variable}</strong>
+										(ρ = <strong class="mono-num">{fmtNum(cloudDiagRes.aux_rho, 2)}</strong>)
+									</div>
+								{/if}
+								{#if cloudVar.warning}
+									<div class="mt-0.5 text-[9px] text-amber-700">
+										⚠ {cloudVar.warning}
+									</div>
+								{/if}
+							</div>
+						{/if}
+					</div>
+
+					<!-- Read-only Cloud Model Summary Table -->
+					<div class="overflow-x-auto border border-[var(--border-hairline)]">
+						<table class="w-full border-collapse text-left text-[10.5px]">
+							<thead class="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+								<tr class="h-6 border-b border-[var(--border-hairline)]">
+									<th class="px-1.5 font-semibold">{isGlobalFit ? 'Scope' : 'DRT'}</th>
+									<th class="px-1 text-right font-semibold">
+										{cloudDiagRes.estimator === 'binned' ? 'Bins' : 'BW'}
+									</th>
+									<th class="px-1 text-right font-semibold" title="Residual std dev in log10(K)">
+										σ_logK
+									</th>
+									<th class="px-1 text-right font-semibold" title="P50 median RMSE in log10(K)">
+										P50 RMSE
+									</th>
+									<th class="px-1 text-right font-semibold" title="P50 median R² in log10(K)">
+										P50 R²
+									</th>
+									<th class="px-1 text-right font-semibold">N</th>
+								</tr>
+							</thead>
+							<tbody class="divide-y divide-[var(--border-hairline)]">
+								{#each displayedEntries as [rf, fit] (rf)}
+									{@const isGlobalRow = rf === 'global' || isGlobalFit}
+									{@const rtColor = isGlobalRow
+										? '#6D28D9'
+										: getRockTypeColor(Number(rf))}
+									<tr class="h-6.5 hover:bg-[var(--bg-subtle)]/40">
+										<td class="px-1.5 font-semibold whitespace-nowrap">
+											<span
+												style="background-color: {rtColor}"
+												class="mr-1 inline-block h-2 w-2 rounded-full"
+											></span>{isGlobalRow ? 'Global' : `RT ${rf}`}
+											{#if fit.fallback_to_global}
+												<span
+													class="py-0.2 ml-1 rounded-xs bg-amber-100 px-1 text-[8px] font-medium text-amber-800"
+													title="Fewer than 5 samples in this RT — fell back to Global Cloud CCDF"
+												>
+													global
+												</span>
+											{/if}
+										</td>
+										<td class="mono-num px-1 text-right text-[10px]">
+											{cloudDiagRes.estimator === 'binned'
+												? (fit.cloud_bins ?? cloudDiagRes.n_bins)
+												: fmtNum(fit.cloud_bandwidth ?? cloudDiagRes.bandwidth, 3)}
+										</td>
+										<td class="mono-num px-1 text-right text-[10px]">
+											{fit.cloud_resid_std != null ? fmtNum(fit.cloud_resid_std, 2) : '—'}
+										</td>
+										<td class="mono-num px-1 text-right text-[10px]">
+											{fit.rmse != null ? fmtNum(fit.rmse, 3) : '—'}
+										</td>
+										<td class="mono-num px-1 text-right text-[10px] font-semibold text-violet-700">
+											{fit.r2 != null ? fmtNum(fit.r2, 3) : '—'}
+										</td>
+										<td class="mono-num px-1 text-right text-[10px]">
+											{fit.count ?? '-'}
+										</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				{:else}
 				<div
 					class="mb-1.5 flex items-center justify-between text-[10px] text-[var(--text-secondary)]"
 				>
@@ -1369,6 +1897,7 @@
 						</tbody>
 					</table>
 				</div>
+				{/if}
 			</ParameterSection>
 		{/if}
 
@@ -1384,7 +1913,29 @@
 	<div
 		class="flex items-center justify-between gap-1.5 border-t border-[var(--border-hairline)] bg-[var(--bg-app)] p-2"
 	>
-		{#if !projectData.permTransformResult}
+		{#if isCloudSelected}
+			<button
+				type="button"
+				disabled={projectData.isComputingMultiWell || projectData.isSavingMultiWell}
+				onclick={() => executePermTransform(false)}
+				class="h-7 flex-1 rounded-sm bg-violet-700 px-3 text-xs font-semibold text-white hover:bg-violet-800 disabled:opacity-50"
+			>
+				{projectData.isComputingMultiWell
+					? 'Simulating Cloud...'
+					: projectData.permTransformResult?.equation_type === 'cloud_transform'
+						? 'Re-Simulate Cloud (⌘+Enter)'
+						: 'Simulate Cloud (⌘+Enter)'}
+			</button>
+			<button
+				type="button"
+				disabled={projectData.isComputingMultiWell || projectData.isSavingMultiWell}
+				onclick={rerollCloudSeed}
+				title="Generate a new reproducible seed and re-simulate realizations"
+				class="h-7 rounded-sm border border-violet-300 bg-violet-50 px-2 text-xs font-medium text-violet-800 hover:bg-violet-100 disabled:opacity-50"
+			>
+				New Seed
+			</button>
+		{:else if !projectData.permTransformResult}
 			<button
 				type="button"
 				disabled={projectData.isComputingMultiWell || projectData.isSavingMultiWell}

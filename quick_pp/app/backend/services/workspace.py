@@ -70,6 +70,16 @@ from quick_pp.core_analysis import (
 from quick_pp.database import models as db_models
 from quick_pp.database import objects as db_objects
 from quick_pp.fluid_type import estimate_fluid_properties
+from quick_pp.geostatistics import (
+    CloudTransformModel,
+    _stable_well_seed,
+    _variogram_gamma,
+    compute_cloud_qc_metrics,
+    fit_cloud_transform,
+    fit_vertical_variogram,
+    normal_score_transform,
+    simulate_pfield_1d,
+)
 from quick_pp.las_handler import extract_las_metadata
 from quick_pp.lithology import gr_index, spectral_cgr
 from quick_pp.lithology.multi_mineral import MultiMineral
@@ -2807,7 +2817,59 @@ class WorkspacePermTransformRequest(BaseModel):
     )
     equation_type: str = Field(
         "power_law",
-        description="Regression equation: 'power_law' (K = a * Phi^b) or 'semilog_exp' (K = a * 10^(b * Phi)), optionally extended with multivariate log-linear predictors.",
+        description="Transform method: 'power_law' (K = a * Phi^b), 'semilog_exp' (K = a * 10^(b * Phi)), or 'cloud_transform' (geostatistical p-field Cloud Transform).",
+    )
+    cloud_estimator: str = Field(
+        "kernel",
+        description="Conditional CDF estimator for cloud_transform: 'kernel' (smooth locally weighted CCDF) or 'binned' (equal-frequency quantile bins).",
+    )
+    cloud_n_bins: int = Field(
+        10,
+        description="Target number of porosity bins when cloud_estimator=='binned' (2..25).",
+    )
+    cloud_bandwidth: Optional[float] = Field(
+        None,
+        description="Optional Gaussian kernel bandwidth in porosity fraction (v/v) when cloud_estimator=='kernel'. Auto-estimated if None.",
+    )
+    cloud_variogram_model: str = Field(
+        "exponential",
+        description="1D vertical variogram model for p-field simulation: 'exponential', 'spherical', or 'gaussian'.",
+    )
+    cloud_auto_variogram: bool = Field(
+        True,
+        description="Automatically fit vertical correlation range & nugget from normal-scored core/log residuals along depth.",
+    )
+    cloud_vertical_range: float = Field(
+        3.0,
+        description="Manual 1D vertical correlation range (in depth units) when cloud_auto_variogram is False (or fallback).",
+    )
+    cloud_nugget: float = Field(
+        0.1,
+        description="Manual nugget variance ratio in [0, 0.85] when cloud_auto_variogram is False (or fallback).",
+    )
+    cloud_n_realizations: int = Field(
+        25,
+        description="Number of stochastic p-field realizations to generate for P10/P50/P90 bounds (5..100).",
+    )
+    cloud_realization_index: int = Field(
+        0,
+        description="Selected realization index (0..n_realizations-1) to write as PERM_TRANS, or -1 to output the P50 median curve.",
+    )
+    cloud_seed: int = Field(
+        42,
+        description="Deterministic random seed for reproducible stochastic cloud realizations.",
+    )
+    cloud_condition_to_core: bool = Field(
+        True,
+        description="Condition simulated 1D p-fields to measured core CPERM via Simple Kriging so cored depths honor core measurements.",
+    )
+    cloud_variance_scale: float = Field(
+        1.0,
+        description="Support-volume variance scaling factor in [0.25, 1.25] (1.0 = plug-scale scatter, <1.0 = log/grid-cell variance reduction).",
+    )
+    cloud_co_variable: str = Field(
+        "none",
+        description="Optional auxiliary log to guide the p-field mean via collocated co-simulation: 'none', 'VSHALE', 'SWIRR', or 'DT'.",
     )
     extra_predictors: List[str] = Field(
         default_factory=list,
@@ -10539,6 +10601,13 @@ def workspace_perm_transform_compute(
         )
         vsh_curve = str(req.vsh_curve or "auto").strip() or "auto"
         constrain_physical = bool(req.constrain_physical)
+        eq_raw_req = str(req.equation_type or "power_law").strip().lower()
+        is_cloud_transform = eq_raw_req in (
+            "cloud_transform",
+            "cloud",
+            "geostat",
+            "pfield",
+        )
         pred_alias = {
             "VSH": "VSHALE",
             "VSHALE": "VSHALE",
@@ -10554,14 +10623,18 @@ def workspace_perm_transform_compute(
             "AC": "DT",
             "DT4P": "DT",
         }
-        raw_extra_preds = {
-            pred_alias.get(str(p or "").strip().upper(), "")
-            for p in (req.extra_predictors or [])
-        }
+        raw_extra_preds = (
+            set()
+            if is_cloud_transform
+            else {
+                pred_alias.get(str(p or "").strip().upper(), "")
+                for p in (req.extra_predictors or [])
+            }
+        )
         extra_predictors = [
             p for p in MULTIVARIATE_PREDICTOR_ORDER if p in raw_extra_preds
         ]
-        is_multivariate = len(extra_predictors) > 0
+        is_multivariate = (not is_cloud_transform) and len(extra_predictors) > 0
 
         raw_fzi_pt = _compute_fzi_data_sync(
             project_id,
@@ -11073,12 +11146,12 @@ def workspace_perm_transform_compute(
             if str(req.fit_scope or "per_rt").strip().lower() == "global"
             else "per_rt"
         )
-        equation_type = (
-            "semilog_exp"
-            if str(req.equation_type or "power_law").strip().lower()
-            in ("semilog_exp", "semilog", "exponential")
-            else "power_law"
-        )
+        if is_cloud_transform:
+            equation_type = "cloud_transform"
+        elif eq_raw_req in ("semilog_exp", "semilog", "exponential"):
+            equation_type = "semilog_exp"
+        else:
+            equation_type = "power_law"
 
         def _extract_custom_extra_coeffs(
             custom_entry: Dict[str, Any],
@@ -11386,51 +11459,275 @@ def workspace_perm_transform_compute(
                     f"Compute or load {', '.join(missing_preds)} first, or deselect it."
                 )
 
-        custom_global: Optional[Dict[str, Any]] = None
-        if req.fits:
-            if "global" in req.fits:
-                custom_global = req.fits["global"]
-            elif fit_scope == "global":
-                first_custom = next(iter(req.fits.values()), None)
-                if isinstance(first_custom, dict):
-                    custom_global = first_custom
-        global_fit = _fit_poroperm_subset(global_mask, custom_global)
-
-        fits: Dict[str, Dict[str, Any]] = {}
-        target_flags = (
-            sorted(
-                {
-                    int(k)
-                    for k in req.fits.keys()
-                    if str(k).isdigit()
-                    and int(k) >= 1
-                    and (not use_non_res or int(k) < worst_bin_val)
-                }
-                | set(unique_flags)
+        cloud_diagnostics: Optional[Dict[str, Any]] = None
+        global_cloud_model: Optional[CloudTransformModel] = None
+        rt_cloud_models: Dict[str, CloudTransformModel] = {}
+        cloud_eff_range = max(0.05, float(req.cloud_vertical_range or 3.0))
+        cloud_eff_nugget = float(
+            np.clip(
+                float(req.cloud_nugget if req.cloud_nugget is not None else 0.1),
+                0.0,
+                0.85,
             )
-            if req.fits
-            else unique_flags
         )
-        if fit_scope == "global":
-            effective_flags = target_flags if target_flags else [1]
-            for rf in effective_flags:
-                fits[str(rf)] = dict(global_fit)
-        else:
-            for rf in target_flags:
-                rf_key = str(rf)
-                mask = np.array(
-                    [
-                        (r == rf)
-                        and np.isfinite(p)
-                        and (p > 0)
-                        and np.isfinite(k)
-                        and (k > 0)
-                        for r, p, k in zip(rock_flags, phit_arr, perm_arr, strict=False)
-                    ],
-                    dtype=bool,
+        cloud_var_model = (
+            str(req.cloud_variogram_model or "exponential").strip().lower()
+        )
+        if cloud_var_model not in ("exponential", "spherical", "gaussian"):
+            cloud_var_model = "exponential"
+        cloud_estimator = (
+            "binned"
+            if str(req.cloud_estimator or "kernel").strip().lower() == "binned"
+            else "kernel"
+        )
+        cloud_n_bins = max(2, min(int(req.cloud_n_bins or 10), 25))
+        cloud_bandwidth = (
+            float(req.cloud_bandwidth)
+            if (
+                req.cloud_bandwidth is not None
+                and math.isfinite(float(req.cloud_bandwidth))
+                and float(req.cloud_bandwidth) > 0
+            )
+            else None
+        )
+        cloud_auto_variogram = bool(req.cloud_auto_variogram)
+        cloud_n_realizations = max(5, min(int(req.cloud_n_realizations or 25), 100))
+        cloud_realization_index = int(
+            req.cloud_realization_index
+            if req.cloud_realization_index is not None
+            else 0
+        )
+        cloud_seed = int(req.cloud_seed if req.cloud_seed is not None else 42)
+        cloud_condition_to_core = bool(req.cloud_condition_to_core)
+        cloud_variance_scale = float(
+            np.clip(
+                float(
+                    req.cloud_variance_scale
+                    if req.cloud_variance_scale is not None
+                    else 1.0
+                ),
+                0.25,
+                1.25,
+            )
+        )
+        cloud_co_variable = pred_alias.get(
+            str(req.cloud_co_variable or "none").strip().upper(), "none"
+        )
+        cloud_aux_rho = 0.0
+
+        def _cloud_model_to_fit_entry(
+            cm: CloudTransformModel,
+            fallback_flag: bool = False,
+        ) -> Dict[str, Any]:
+            a_raw = float(np.clip(10.0**cm.trend_intercept, 1e-8, 1e8))
+            return {
+                "a": float(f"{a_raw:.4g}"),
+                "b": round(float(cm.trend_slope), 3),
+                "r2": cm.r2_p50,
+                "r2_adj": cm.r2_p50,
+                "rmse": cm.rmse_p50,
+                "count": int(cm.n_samples),
+                "physical_warning": bool(cm.trend_slope < 0.0),
+                "cloud_bins": int(cm.n_bins),
+                "cloud_bandwidth": round(float(cm.bandwidth), 4),
+                "cloud_resid_std": round(float(cm.global_resid_std), 4),
+                "fallback_to_global": bool(fallback_flag),
+            }
+
+        if is_cloud_transform:
+            if int(global_mask.sum()) == 0:
+                raise ValueError(
+                    "No valid reservoir porosity-permeability samples found for Cloud Transform."
                 )
-                custom_rf = req.fits.get(rf_key) if req.fits else None
-                fits[rf_key] = _fit_poroperm_subset(mask, custom_rf)
+            global_cloud_model = fit_cloud_transform(
+                phit_arr[global_mask],
+                perm_arr[global_mask],
+                estimator=cloud_estimator,
+                n_bins=cloud_n_bins,
+                bandwidth=cloud_bandwidth,
+                constrain_physical=constrain_physical,
+            )
+            global_fit = _cloud_model_to_fit_entry(global_cloud_model, False)
+            fits = {}
+            target_flags = unique_flags
+            if fit_scope == "global":
+                effective_flags = target_flags if target_flags else [1]
+                for rf in effective_flags:
+                    fits[str(rf)] = dict(global_fit)
+                    rt_cloud_models[str(rf)] = global_cloud_model
+            else:
+                for rf in target_flags:
+                    rf_key = str(rf)
+                    mask = np.array(
+                        [
+                            (r == rf)
+                            and np.isfinite(p)
+                            and (p > 0)
+                            and np.isfinite(k)
+                            and (k > 0)
+                            for r, p, k in zip(
+                                rock_flags, phit_arr, perm_arr, strict=False
+                            )
+                        ],
+                        dtype=bool,
+                    )
+                    if int(mask.sum()) >= 5:
+                        rt_cm = fit_cloud_transform(
+                            phit_arr[mask],
+                            perm_arr[mask],
+                            estimator=cloud_estimator,
+                            n_bins=cloud_n_bins,
+                            bandwidth=cloud_bandwidth,
+                            constrain_physical=constrain_physical,
+                        )
+                        rt_cloud_models[rf_key] = rt_cm
+                        fits[rf_key] = _cloud_model_to_fit_entry(rt_cm, False)
+                    else:
+                        rt_cloud_models[rf_key] = global_cloud_model
+                        fb_entry = _cloud_model_to_fit_entry(global_cloud_model, True)
+                        fb_entry["count"] = int(mask.sum())
+                        fits[rf_key] = fb_entry
+
+            # Compute normal-scored conditional residuals on training data for variogram & co-variable rho
+            train_norm_scores = np.full(len(phit_arr), np.nan, dtype=float)
+            if fit_scope == "global":
+                train_norm_scores[global_mask] = global_cloud_model.score_to_normal(
+                    phit_arr[global_mask], perm_arr[global_mask]
+                )
+            else:
+                for rf in target_flags:
+                    rf_key = str(rf)
+                    cm_rf = rt_cloud_models.get(rf_key, global_cloud_model)
+                    m_rf = global_mask & np.array(
+                        [r == rf for r in rock_flags], dtype=bool
+                    )
+                    if np.any(m_rf):
+                        train_norm_scores[m_rf] = cm_rf.score_to_normal(
+                            phit_arr[m_rf], perm_arr[m_rf]
+                        )
+                still_missing = global_mask & ~np.isfinite(train_norm_scores)
+                if np.any(still_missing):
+                    train_norm_scores[still_missing] = (
+                        global_cloud_model.score_to_normal(
+                            phit_arr[still_missing], perm_arr[still_missing]
+                        )
+                    )
+
+            # Group training (depth, normal_score) per well for 1D vertical variogram fitting
+            well_var_map: Dict[str, Tuple[List[float], List[float]]] = {}
+            for wn_t, d_t, y_t in zip(
+                well_names, depths, train_norm_scores.tolist(), strict=False
+            ):
+                if (
+                    wn_t is not None
+                    and d_t is not None
+                    and np.isfinite(float(d_t))
+                    and np.isfinite(float(y_t))
+                ):
+                    entry_w = well_var_map.setdefault(str(wn_t), ([], []))
+                    entry_w[0].append(float(d_t))
+                    entry_w[1].append(float(y_t))
+            well_var_series = [
+                (np.asarray(ds, dtype=float), np.asarray(ys, dtype=float))
+                for ds, ys in well_var_map.values()
+            ]
+            variogram_res = fit_vertical_variogram(
+                well_var_series,
+                model=cloud_var_model,
+                default_range=cloud_eff_range,
+                default_nugget=cloud_eff_nugget,
+            )
+            if cloud_auto_variogram and variogram_res.get("auto_fitted"):
+                cloud_eff_range = max(0.05, float(variogram_res["vertical_range"]))
+                cloud_eff_nugget = float(
+                    np.clip(float(variogram_res["nugget"]), 0.0, 0.85)
+                )
+            else:
+                # Re-evaluate model_gamma at the user-specified active parameters for plotting
+                m_lags = np.asarray(
+                    variogram_res.get("model_lags")
+                    or np.linspace(0.0, max(cloud_eff_range * 2.5, 5.0), 40),
+                    dtype=float,
+                )
+                variogram_res["model_gamma"] = [
+                    round(float(v), 4)
+                    for v in _variogram_gamma(
+                        m_lags,
+                        cloud_var_model,
+                        cloud_eff_nugget,
+                        max(0.05, 1.0 - cloud_eff_nugget),
+                        cloud_eff_range,
+                    )
+                ]
+            variogram_res["active_range"] = round(cloud_eff_range, 3)
+            variogram_res["active_nugget"] = round(cloud_eff_nugget, 4)
+
+            # Optional auxiliary log correlation rho for collocated co-simulation
+            if cloud_co_variable in ("VSHALE", "SWIRR", "DT"):
+                aux_train_arr = fit_extra_arrays[cloud_co_variable]
+                ok_aux_t = np.isfinite(train_norm_scores) & np.isfinite(aux_train_arr)
+                if cloud_co_variable in ("SWIRR", "DT"):
+                    ok_aux_t = ok_aux_t & (aux_train_arr > 0)
+                if int(ok_aux_t.sum()) >= 6:
+                    z_aux_t = normal_score_transform(aux_train_arr[ok_aux_t])
+                    y_sub_t = train_norm_scores[ok_aux_t]
+                    if float(np.std(z_aux_t)) > 1e-6 and float(np.std(y_sub_t)) > 1e-6:
+                        rho_est = float(np.corrcoef(z_aux_t, y_sub_t)[0, 1])
+                        if math.isfinite(rho_est):
+                            if constrain_physical and cloud_co_variable in (
+                                "VSHALE",
+                                "SWIRR",
+                            ):
+                                rho_est = min(0.0, rho_est)
+                            cloud_aux_rho = float(np.clip(rho_est, -0.85, 0.85))
+        else:
+            custom_global: Optional[Dict[str, Any]] = None
+            if req.fits:
+                if "global" in req.fits:
+                    custom_global = req.fits["global"]
+                elif fit_scope == "global":
+                    first_custom = next(iter(req.fits.values()), None)
+                    if isinstance(first_custom, dict):
+                        custom_global = first_custom
+            global_fit = _fit_poroperm_subset(global_mask, custom_global)
+
+            fits = {}
+            target_flags = (
+                sorted(
+                    {
+                        int(k)
+                        for k in req.fits.keys()
+                        if str(k).isdigit()
+                        and int(k) >= 1
+                        and (not use_non_res or int(k) < worst_bin_val)
+                    }
+                    | set(unique_flags)
+                )
+                if req.fits
+                else unique_flags
+            )
+            if fit_scope == "global":
+                effective_flags = target_flags if target_flags else [1]
+                for rf in effective_flags:
+                    fits[str(rf)] = dict(global_fit)
+            else:
+                for rf in target_flags:
+                    rf_key = str(rf)
+                    mask = np.array(
+                        [
+                            (r == rf)
+                            and np.isfinite(p)
+                            and (p > 0)
+                            and np.isfinite(k)
+                            and (k > 0)
+                            for r, p, k in zip(
+                                rock_flags, phit_arr, perm_arr, strict=False
+                            )
+                        ],
+                        dtype=bool,
+                    )
+                    custom_rf = req.fits.get(rf_key) if req.fits else None
+                    fits[rf_key] = _fit_poroperm_subset(mask, custom_rf)
 
         core_lookup: Dict[
             Tuple[str, float],
@@ -11460,11 +11757,198 @@ def workspace_perm_transform_compute(
         out_log_dt: List[Optional[float]] = []
         out_rock_flags: List[Optional[int]] = []
         out_perm_trans: List[Optional[float]] = []
+        out_perm_p10: List[Optional[float]] = []
+        out_perm_p50: List[Optional[float]] = []
+        out_perm_p90: List[Optional[float]] = []
         # Raw measured core curves for the primary Core Parity calibration, independent
         # of the selected fitting data source (core vs log).
         out_phit_core: List[Optional[float]] = []
         out_perm_core: List[Optional[float]] = []
         by_well: Dict[str, List[Dict[str, Any]]] = {}
+
+        # Pre-simulate vertically correlated p-fields per well when equation_type == 'cloud_transform'
+        cloud_pred_lookup: Dict[
+            Tuple[str, float],
+            Tuple[Optional[float], Optional[float], Optional[float], Optional[float]],
+        ] = {}
+        if is_cloud_transform and global_cloud_model is not None:
+            for wn_s, wd_s in well_resolved_cache:
+                d_s_arr = pd.to_numeric(wd_s["d_series"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                p_s_arr = pd.to_numeric(wd_s["phit_s"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                rf_s_arr = pd.to_numeric(wd_s["rf_s"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                cp_s_arr = pd.to_numeric(wd_s["core_phit_s"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                ck_s_arr = pd.to_numeric(wd_s["core_perm_s"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+
+                valid_d_idx = np.where(np.isfinite(d_s_arr))[0]
+                if valid_d_idx.size == 0:
+                    continue
+                d_w = d_s_arr[valid_d_idx]
+                p_w = p_s_arr[valid_d_idx].copy()
+                rf_w = rf_s_arr[valid_d_idx].copy()
+
+                # Fill log porosity and rock flags from core_lookup if missing at core depths
+                for loc_i, _orig_i in enumerate(valid_d_idx):
+                    dk_loc = round(float(d_w[loc_i]), 4)
+                    c_hit = core_lookup.get((str(wn_s), dk_loc))
+                    if (not np.isfinite(p_w[loc_i]) or p_w[loc_i] <= 0) and (
+                        c_hit and c_hit[0] is not None and c_hit[0] > 0
+                    ):
+                        p_w[loc_i] = float(c_hit[0])
+                    if (not np.isfinite(rf_w[loc_i]) or rf_w[loc_i] < 0) and (
+                        c_hit and c_hit[2] is not None
+                    ):
+                        rf_w[loc_i] = float(c_hit[2])
+                    if (
+                        use_non_res
+                        and np.isfinite(rf_w[loc_i])
+                        and int(round(rf_w[loc_i])) >= worst_bin_val
+                    ):
+                        rf_w[loc_i] = 0.0
+
+                # Build optional auxiliary log normal scores for collocated co-simulation
+                aux_scores_w: Optional[np.ndarray] = None
+                if (
+                    cloud_co_variable in ("VSHALE", "SWIRR", "DT")
+                    and abs(cloud_aux_rho) > 1e-3
+                ):
+                    aux_col_map = {
+                        "VSHALE": "vsh_s",
+                        "SWIRR": "swirr_s",
+                        "DT": "dt_s",
+                    }
+                    aux_raw_w = pd.to_numeric(
+                        wd_s[aux_col_map[cloud_co_variable]], errors="coerce"
+                    ).to_numpy(dtype=float)[valid_d_idx]
+                    if cloud_co_variable in ("SWIRR", "DT"):
+                        aux_raw_w = np.where(aux_raw_w > 0, aux_raw_w, np.nan)
+                    if np.isfinite(aux_raw_w).sum() >= 3:
+                        aux_scores_w = normal_score_transform(aux_raw_w)
+
+                # Build optional core conditioning (depths, normal scores) within this well
+                cond_d_w: Optional[np.ndarray] = None
+                cond_y_w: Optional[np.ndarray] = None
+                if cloud_condition_to_core:
+                    c_phi_w = cp_s_arr[valid_d_idx]
+                    c_k_w = ck_s_arr[valid_d_idx]
+                    # Use log porosity at cored depths when CPORE is missing
+                    phi_for_cond = np.where(
+                        np.isfinite(c_phi_w) & (c_phi_w > 0), c_phi_w, p_w
+                    )
+                    cond_mask = (
+                        np.isfinite(phi_for_cond)
+                        & (phi_for_cond > 0)
+                        & np.isfinite(c_k_w)
+                        & (c_k_w > 0)
+                        & ~(np.isfinite(rf_w) & (np.round(rf_w) == 0))
+                    )
+                    if np.any(cond_mask):
+                        c_idx_arr = np.where(cond_mask)[0]
+                        c_scores = np.full(c_idx_arr.size, np.nan, dtype=float)
+                        if fit_scope == "global":
+                            c_scores = global_cloud_model.score_to_normal(
+                                phi_for_cond[c_idx_arr], c_k_w[c_idx_arr]
+                            )
+                        else:
+                            for j_c, idx_loc in enumerate(c_idx_arr):
+                                rf_j = rf_w[idx_loc]
+                                cm_j = (
+                                    rt_cloud_models.get(str(int(round(rf_j))))
+                                    if (np.isfinite(rf_j) and int(round(rf_j)) >= 1)
+                                    else None
+                                ) or global_cloud_model
+                                c_scores[j_c] = float(
+                                    cm_j.score_to_normal(
+                                        np.array([phi_for_cond[idx_loc]]),
+                                        np.array([c_k_w[idx_loc]]),
+                                    )[0]
+                                )
+                        ok_cs = np.isfinite(c_scores)
+                        if np.any(ok_cs):
+                            cond_d_w = d_w[c_idx_arr[ok_cs]]
+                            cond_y_w = c_scores[ok_cs]
+
+                p_fields_w, _ = simulate_pfield_1d(
+                    d_w,
+                    variogram_model=cloud_var_model,
+                    vertical_range=cloud_eff_range,
+                    nugget=cloud_eff_nugget,
+                    n_realizations=cloud_n_realizations,
+                    seed=_stable_well_seed(cloud_seed, str(wn_s), fit_scope),
+                    cond_depths=cond_d_w,
+                    cond_scores=cond_y_w,
+                    aux_scores=aux_scores_w,
+                    aux_rho=cloud_aux_rho,
+                )
+
+                k_reals_w = np.full_like(p_fields_w, np.nan, dtype=float)
+                if fit_scope == "global":
+                    res_mask_w = (
+                        np.isfinite(p_w)
+                        & (p_w > 0)
+                        & ~(np.isfinite(rf_w) & (np.round(rf_w) == 0))
+                        & (
+                            (not use_non_res)
+                            | (p_w > float(req.non_res_phit_cutoff))
+                            | (np.isfinite(rf_w) & (np.round(rf_w) >= 1))
+                        )
+                    )
+                    if np.any(res_mask_w):
+                        k_reals_w[:, res_mask_w] = global_cloud_model.sample(
+                            p_w[res_mask_w],
+                            p_fields_w[:, res_mask_w],
+                            variance_scale=cloud_variance_scale,
+                        )
+                else:
+                    for rf_k, cm_rt in rt_cloud_models.items():
+                        rf_int = int(rf_k)
+                        m_rt_w = (
+                            np.isfinite(p_w)
+                            & (p_w > 0)
+                            & np.isfinite(rf_w)
+                            & (np.round(rf_w) == rf_int)
+                        )
+                        if np.any(m_rt_w):
+                            k_reals_w[:, m_rt_w] = cm_rt.sample(
+                                p_w[m_rt_w],
+                                p_fields_w[:, m_rt_w],
+                                variance_scale=cloud_variance_scale,
+                            )
+
+                valid_k_cols = np.any(np.isfinite(k_reals_w), axis=0)
+                if np.any(valid_k_cols):
+                    k_sub_cols = k_reals_w[:, valid_k_cols]
+                    k_p10_sub = np.nanpercentile(k_sub_cols, 10, axis=0)
+                    k_p50_sub = np.nanpercentile(k_sub_cols, 50, axis=0)
+                    k_p90_sub = np.nanpercentile(k_sub_cols, 90, axis=0)
+                    if cloud_realization_index < 0:
+                        k_sel_sub = k_p50_sub
+                    else:
+                        r_idx_use = cloud_realization_index % cloud_n_realizations
+                        k_sel_sub = k_sub_cols[r_idx_use]
+
+                    col_indices = np.where(valid_k_cols)[0]
+                    for j_col, loc_i in enumerate(col_indices):
+                        dk_loc = round(float(d_w[loc_i]), 4)
+                        ks_v = k_sel_sub[j_col]
+                        p10_v = k_p10_sub[j_col]
+                        p50_v = k_p50_sub[j_col]
+                        p90_v = k_p90_sub[j_col]
+                        cloud_pred_lookup[(str(wn_s), dk_loc)] = (
+                            round(float(ks_v), 6) if np.isfinite(ks_v) else None,
+                            round(float(p10_v), 6) if np.isfinite(p10_v) else None,
+                            round(float(p50_v), 6) if np.isfinite(p50_v) else None,
+                            round(float(p90_v), 6) if np.isfinite(p90_v) else None,
+                        )
 
         for wn, wd in well_resolved_cache:
             for (
@@ -11594,7 +12078,14 @@ def workspace_perm_transform_compute(
                     "DT": dt_log,
                 }
                 pt_val: Optional[float] = None
-                if fit_scope == "global":
+                p10_val: Optional[float] = None
+                p50_val: Optional[float] = None
+                p90_val: Optional[float] = None
+                if is_cloud_transform:
+                    c_pred = cloud_pred_lookup.get((str(wn), dk))
+                    if c_pred is not None and rf_clean != 0:
+                        pt_val, p10_val, p50_val, p90_val = c_pred
+                elif fit_scope == "global":
                     if (
                         rf_clean != 0
                         and p_log is not None
@@ -11639,6 +12130,9 @@ def workspace_perm_transform_compute(
                 out_log_dt.append(dt_log)
                 out_rock_flags.append(rf_clean)
                 out_perm_trans.append(pt_val)
+                out_perm_p10.append(p10_val)
+                out_perm_p50.append(p50_val)
+                out_perm_p90.append(p90_val)
                 out_phit_core.append(
                     round(float(cp_v), 5)
                     if (
@@ -11661,12 +12155,21 @@ def workspace_perm_transform_compute(
                 )
 
                 if pt_val is not None or rf_clean == 0:
-                    by_well.setdefault(str(wn), []).append(
-                        {
-                            "DEPTH": float(d_v),
-                            "PERM_TRANS": pt_val if pt_val is not None else np.nan,
-                        }
-                    )
+                    row_save: Dict[str, Any] = {
+                        "DEPTH": float(d_v),
+                        "PERM_TRANS": pt_val if pt_val is not None else np.nan,
+                    }
+                    if is_cloud_transform:
+                        row_save["PERM_CLOUD_P10"] = (
+                            p10_val if p10_val is not None else np.nan
+                        )
+                        row_save["PERM_CLOUD_P50"] = (
+                            p50_val if p50_val is not None else np.nan
+                        )
+                        row_save["PERM_CLOUD_P90"] = (
+                            p90_val if p90_val is not None else np.nan
+                        )
+                    by_well.setdefault(str(wn), []).append(row_save)
 
         if not out_well_names:
             for idx_fb, (wn_c, d_c, z_c, p_c, k_c, rf_c) in enumerate(
@@ -11738,6 +12241,9 @@ def workspace_perm_transform_compute(
                 out_log_dt.append(dt_fb)
                 out_rock_flags.append(rf_c)
                 out_perm_trans.append(pt_val)
+                out_perm_p10.append(None)
+                out_perm_p50.append(None)
+                out_perm_p90.append(None)
                 if data_source == "core":
                     out_phit_core.append(round(float(p_c), 5) if p_ok else None)
                     out_perm_core.append(
@@ -11756,6 +12262,85 @@ def workspace_perm_transform_compute(
                     by_well.setdefault(str(wn_c), []).append(
                         {"DEPTH": float(d_c), "PERM_TRANS": pt_val}
                     )
+
+        if is_cloud_transform and global_cloud_model is not None:
+            # Build envelopes (global + per-RT) and distribution/heterogeneity QC metrics
+            sim_phi_qc: List[float] = []
+            sim_k_qc: List[float] = []
+            for p_o, k_o, z_o, d_o in zip(
+                out_log_phit, out_perm_trans, out_zones, out_depths, strict=False
+            ):
+                if p_o is None or k_o is None or p_o <= 0 or k_o <= 0:
+                    continue
+                if req.min_depth is not None and d_o < float(req.min_depth):
+                    continue
+                if req.max_depth is not None and d_o > float(req.max_depth):
+                    continue
+                if allowed_z_pt and str(z_o or "Unknown").strip() not in allowed_z_pt:
+                    continue
+                sim_phi_qc.append(float(p_o))
+                sim_k_qc.append(float(k_o))
+
+            train_idx_mask = np.where(global_mask)[0]
+            k_p10_at_train = np.full(train_idx_mask.size, np.nan, dtype=float)
+            k_p50_at_train = np.full(train_idx_mask.size, np.nan, dtype=float)
+            k_p90_at_train = np.full(train_idx_mask.size, np.nan, dtype=float)
+            for j_t, orig_t in enumerate(train_idx_mask):
+                p_t = float(phit_arr[orig_t])
+                rf_t = rock_flags[orig_t]
+                cm_t = (
+                    rt_cloud_models.get(str(int(rf_t)))
+                    if (fit_scope == "per_rt" and rf_t is not None and int(rf_t) >= 1)
+                    else None
+                ) or global_cloud_model
+                q_vals = cm_t.sample(
+                    np.array([p_t]),
+                    np.array([[0.10], [0.50], [0.90]]),
+                    variance_scale=cloud_variance_scale,
+                )
+                k_p10_at_train[j_t] = float(q_vals[0, 0])
+                k_p50_at_train[j_t] = float(q_vals[1, 0])
+                k_p90_at_train[j_t] = float(q_vals[2, 0])
+
+            cloud_qc = compute_cloud_qc_metrics(
+                phi_core=phit_arr[global_mask],
+                k_core=perm_arr[global_mask],
+                k_sim=np.asarray(sim_k_qc, dtype=float),
+                phi_sim=np.asarray(sim_phi_qc, dtype=float),
+                k_p10_at_core=k_p10_at_train,
+                k_p50_at_core=k_p50_at_train,
+                k_p90_at_core=k_p90_at_train,
+            )
+
+            envelopes_by_rt: Dict[str, Dict[str, List[float]]] = {}
+            if fit_scope == "per_rt":
+                for rf_k, cm_rt in rt_cloud_models.items():
+                    envelopes_by_rt[rf_k] = cm_rt.compute_envelope(
+                        variance_scale=cloud_variance_scale
+                    )
+
+            cloud_diagnostics = {
+                "estimator": cloud_estimator,
+                "n_bins": int(global_cloud_model.n_bins),
+                "bandwidth": float(global_cloud_model.bandwidth),
+                "variogram_model": cloud_var_model,
+                "auto_variogram": cloud_auto_variogram,
+                "vertical_range": round(cloud_eff_range, 3),
+                "nugget": round(cloud_eff_nugget, 4),
+                "n_realizations": cloud_n_realizations,
+                "realization_index": cloud_realization_index,
+                "seed": cloud_seed,
+                "condition_to_core": cloud_condition_to_core,
+                "variance_scale": round(cloud_variance_scale, 3),
+                "co_variable": cloud_co_variable,
+                "aux_rho": round(cloud_aux_rho, 4),
+                "variogram": variogram_res,
+                "global_envelope": global_cloud_model.compute_envelope(
+                    variance_scale=cloud_variance_scale
+                ),
+                "envelopes": envelopes_by_rt,
+                "qc": cloud_qc,
+            }
 
         for wn, rows in by_well.items():
             _update_in_memory_well_cache(project_id, wn, pd.DataFrame(rows))
@@ -11781,6 +12366,7 @@ def workspace_perm_transform_compute(
             "perm_label": perm_label,
             "global_fit": global_fit,
             "fits": fits,
+            "cloud_diagnostics": cloud_diagnostics,
             "saved": req.save,
             "saved_wells": saved_wells,
             "data": {
@@ -11812,6 +12398,10 @@ def workspace_perm_transform_compute(
                 "rock_flags": out_rock_flags,
                 "perm_trans": out_perm_trans,
                 "perm_pred": out_perm_trans,
+                "perm_p10": out_perm_p10 if is_cloud_transform else None,
+                "perm_p50": out_perm_p50 if is_cloud_transform else None,
+                "perm_p90": out_perm_p90 if is_cloud_transform else None,
+                "cloud_diagnostics": cloud_diagnostics,
             },
         }
     except ValueError as e:
