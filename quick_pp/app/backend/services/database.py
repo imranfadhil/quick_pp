@@ -993,14 +993,36 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 wid: [] for wid in well_ids
             }
             try:
-                db_models.HoleSection.__table__.create(
-                    bind=session.get_bind(), checkfirst=True
-                )
+                bind = session.get_bind()
+                db_models.HoleSection.__table__.create(bind=bind, checkfirst=True)
+                from sqlalchemy import inspect as sa_inspect
+
+                hs_existing_cols = {
+                    c["name"] for c in sa_inspect(bind).get_columns("hole_sections")
+                }
+                for cn, cd in (
+                    ("bht", "REAL"),
+                    ("bht_depth", "REAL"),
+                    ("rm", "REAL"),
+                    ("rm_temp", "REAL"),
+                    ("rmc", "REAL"),
+                    ("rmc_temp", "REAL"),
+                    ("filtrate_density", "REAL"),
+                    ("kcl_pct", "REAL"),
+                    ("barite", "BOOLEAN"),
+                ):
+                    if cn not in hs_existing_cols:
+                        session.execute(
+                            text(f'ALTER TABLE "hole_sections" ADD COLUMN "{cn}" {cd}')
+                        )
+                session.flush()
             except Exception:
                 pass
             try:
                 hs_stmt = text(
-                    "SELECT well_id, name, top, bottom, bit_size, mud_type, mud_weight, mud_salinity, rmf, rmf_temp "
+                    "SELECT well_id, name, top, bottom, bit_size, mud_type, mud_weight, "
+                    "mud_salinity, rmf, rmf_temp, bht, bht_depth, rm, rm_temp, rmc, rmc_temp, "
+                    "filtrate_density, kcl_pct, barite "
                     "FROM hole_sections WHERE well_id IN :well_ids ORDER BY top, bottom"
                 ).bindparams(bindparam("well_ids", expanding=True))
                 for (
@@ -1014,6 +1036,15 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                     ssal,
                     srmf,
                     srmft,
+                    sbht,
+                    sbhtd,
+                    srm,
+                    srmt,
+                    srmc,
+                    srmct,
+                    sfden,
+                    skcl,
+                    sbarite,
                 ) in session.execute(hs_stmt, {"well_ids": well_ids}).fetchall():
                     hole_sec_counts[wid] = hole_sec_counts.get(wid, 0) + 1
                     hole_secs_list_by_well.setdefault(wid, []).append(
@@ -1036,6 +1067,27 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                             "rmf": round(float(srmf), 4) if srmf is not None else None,
                             "rmf_temp": round(float(srmft), 2)
                             if srmft is not None
+                            else None,
+                            "bht": round(float(sbht), 2) if sbht is not None else None,
+                            "bht_depth": round(float(sbhtd), 2)
+                            if sbhtd is not None
+                            else None,
+                            "rm": round(float(srm), 4) if srm is not None else None,
+                            "rm_temp": round(float(srmt), 2)
+                            if srmt is not None
+                            else None,
+                            "rmc": round(float(srmc), 4) if srmc is not None else None,
+                            "rmc_temp": round(float(srmct), 2)
+                            if srmct is not None
+                            else None,
+                            "filtrate_density": round(float(sfden), 4)
+                            if sfden is not None
+                            else None,
+                            "kcl_pct": round(float(skcl), 2)
+                            if skcl is not None
+                            else None,
+                            "barite": bool(sbarite)
+                            if sbarite is not None
                             else None,
                         }
                     )
@@ -1519,6 +1571,23 @@ def project_read_las(
                         if mv is not None or mk not in merged_hdr:
                             merged_hdr[mk] = mv
                     _ephemeral_well_headers[(project_id, w_name)] = merged_hdr
+                    from quick_pp.app.backend.services.workspace import (
+                        _ephemeral_well_configs,
+                    )
+
+                    eph_cfg = _ephemeral_well_configs.setdefault(
+                        (project_id, w_name), {}
+                    )
+                    if not eph_cfg.get("hole_sections"):
+                        from quick_pp.las_handler import (
+                            build_default_hole_section_from_metadata,
+                        )
+
+                        seeded = build_default_hole_section_from_metadata(
+                            meta_d, df=merged_ldf, depth_uom=depth_uom or "m"
+                        )
+                        if seeded:
+                            eph_cfg["hole_sections"] = [seeded]
                     _merged_data_cache[f"{project_id}_{w_name}_0.16"] = (
                         time.time(),
                         merged_ldf.copy(),
@@ -2631,6 +2700,15 @@ def _collect_project_handover_bundles(
                             "mud_salinity",
                             "rmf",
                             "rmf_temp",
+                            "bht",
+                            "bht_depth",
+                            "rm",
+                            "rm_temp",
+                            "rmc",
+                            "rmc_temp",
+                            "filtrate_density",
+                            "kcl_pct",
+                            "barite",
                         ]
                     ),
                     "well_surveys": pd.DataFrame(columns=["md", "inc", "azim"]),

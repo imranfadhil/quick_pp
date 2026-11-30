@@ -787,6 +787,26 @@ def apply_environmental_corrections(
     )
     mud = env.mud_arrays(md_vals, temp_c)
     is_oil = mud["is_oil"]
+    kcl_arr = np.asarray(mud.get("kcl_pct", np.zeros(n, dtype=float)), dtype=float)
+    barite_arr = np.asarray(mud.get("barite", np.zeros(n, dtype=bool)), dtype=bool)
+    eff_kcl_pct = (
+        np.where(kcl_arr > 0, kcl_arr, float(gr_mud_potassium_pct))
+        if np.any(kcl_arr > 0)
+        else float(gr_mud_potassium_pct)
+    )
+    eff_rho_mudcake = (
+        np.where(barite_arr, max(float(rho_mudcake), 2.0), float(rho_mudcake))
+        if np.any(barite_arr)
+        else float(rho_mudcake)
+    )
+    if np.any(barite_arr):
+        notes.append(
+            "Barite-weighted mud flagged on hole section: PEF unreliable and mudcake density elevated (~2.0 g/cc)."
+        )
+    if np.any(kcl_arr > 0):
+        notes.append(
+            f"KCl mud potassium correction applied from hole section (up to {float(np.nanmax(kcl_arr)):.1f}%)."
+        )
     mw_ppg = mud["mud_weight_ppg"].copy()
     if isinstance(mud_weight, str) and mud_weight in out_df.columns:
         col = pd.to_numeric(out_df[mud_weight], errors="coerce").to_numpy(dtype=float)
@@ -890,7 +910,7 @@ def apply_environmental_corrections(
             "tool_diameter": profile.gr_tool_diameter_in,
             "tool_position": profile.gr_position,
             "mu": profile.gr_mu,
-            "mud_potassium_pct": gr_mud_potassium_pct,
+            "mud_potassium_pct": eff_kcl_pct,
         }
         corr = gr_borehole_correction(**base)
         sig = _perturbation_sigma(
@@ -935,7 +955,7 @@ def apply_environmental_corrections(
             "rhob": out_df["RHOB"].to_numpy(dtype=float),
             "cali": cali.to_numpy(),
             "bitsize": bs.to_numpy(),
-            "rho_mudcake": rho_mudcake,
+            "rho_mudcake": eff_rho_mudcake,
             "drho": drho.to_numpy(dtype=float) if drho is not None else None,
             "compensated": compensated,
             "drho_limit": drho_limit,
@@ -944,7 +964,10 @@ def apply_environmental_corrections(
         sig = _perturbation_sigma(
             lambda **kw: density_mudcake_correction(**kw),
             base,
-            [{"bitsize": bs.to_numpy() + bs_unc}, {"rho_mudcake": rho_mudcake + 0.2}],
+            [
+                {"bitsize": bs.to_numpy() + bs_unc},
+                {"rho_mudcake": eff_rho_mudcake + 0.2},
+            ],
         )
         results["RHOB"] = _CurveResult(
             pd.Series(corr, index=idx), pd.Series(sig, index=idx)

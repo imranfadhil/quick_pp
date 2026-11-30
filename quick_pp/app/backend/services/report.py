@@ -601,6 +601,15 @@ def _load_project_wells_fast(
                         "mud_salinity": hs.mud_salinity,
                         "rmf": hs.rmf,
                         "rmf_temp": hs.rmf_temp,
+                        "bht": getattr(hs, "bht", None),
+                        "bht_depth": getattr(hs, "bht_depth", None),
+                        "rm": getattr(hs, "rm", None),
+                        "rm_temp": getattr(hs, "rm_temp", None),
+                        "rmc": getattr(hs, "rmc", None),
+                        "rmc_temp": getattr(hs, "rmc_temp", None),
+                        "filtrate_density": getattr(hs, "filtrate_density", None),
+                        "kcl_pct": getattr(hs, "kcl_pct", None),
+                        "barite": getattr(hs, "barite", None),
                     }
                 )
         except Exception as exc:

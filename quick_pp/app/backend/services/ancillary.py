@@ -359,6 +359,69 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "meas_temp",
             "temp_rmf",
         ],
+        "BHT": [
+            "bht",
+            "bht_c",
+            "bht_f",
+            "bottom_hole_temp",
+            "bottom_hole_temperature",
+            "max_temp",
+            "max_recorded_temp",
+        ],
+        "BHT_DEPTH": [
+            "bht_depth",
+            "bht_md",
+            "temp_depth",
+            "bht_depth_m",
+            "bht_depth_ft",
+        ],
+        "RM": [
+            "rm",
+            "r_m",
+            "mud_resistivity",
+            "rm_ohm",
+        ],
+        "RM_TEMP": [
+            "rm_temp",
+            "rm_temp_c",
+            "rm_temperature",
+            "temp_rm",
+        ],
+        "RMC": [
+            "rmc",
+            "r_mc",
+            "mudcake_resistivity",
+            "mud_cake_resistivity",
+        ],
+        "RMC_TEMP": [
+            "rmc_temp",
+            "rmc_temp_c",
+            "rmc_temperature",
+            "temp_rmc",
+        ],
+        "FILTRATE_DENSITY": [
+            "filtrate_density",
+            "obm_base_density",
+            "mud_filtrate_density",
+            "base_oil_density",
+            "rho_mf",
+            "mf_density",
+        ],
+        "KCL_PCT": [
+            "kcl_pct",
+            "kcl",
+            "kcl_percent",
+            "potassium_pct",
+            "mud_potassium_pct",
+            "k_pct",
+        ],
+        "BARITE": [
+            "barite",
+            "has_barite",
+            "barite_mud",
+            "barite_flag",
+            "weighting_agent",
+        ],
     },
     "rca": {
         "WELL_NAME": ["well", "well_name", "wellname", "uwi", "wellbore", "well_id"],
@@ -2695,15 +2758,16 @@ def _convert_ancillary_numeric(
         "DEPTH_BASE",
         "TOP",
         "BOTTOM",
+        "BHT_DEPTH",
     ) and u in ("ft", "feet"):
         return num * 0.3048
     if t in ("CPORE", "SW", "CSAT_WATER", "CSAT_OIL"):
         if u in ("%", "pct", "percent") or (not u and num > 1.0 and num <= 100.0):
             return num / 100.0
     if (
-        t == "CGRAIN_DENSITY"
+        t in ("CGRAIN_DENSITY", "FILTRATE_DENSITY")
         and u in ("kg/m3", "kg/m^3")
-        or (t == "CGRAIN_DENSITY" and num > 500)
+        or (t in ("CGRAIN_DENSITY", "FILTRATE_DENSITY") and num > 500)
     ):
         return num / 1000.0
     if t in ("PRESSURE", "PC"):
@@ -2713,7 +2777,7 @@ def _convert_ancillary_numeric(
             return num * 0.145038
         if u in ("mpa",):
             return num * 145.038
-    if t in ("TEMPERATURE", "RMF_TEMP"):
+    if t in ("TEMPERATURE", "RMF_TEMP", "BHT", "RM_TEMP", "RMC_TEMP"):
         if u in ("degf", "f", "°f", "deg f", "fahrenheit"):
             return (num - 32.0) * 5.0 / 9.0
         if u in ("k", "kelvin"):
@@ -3125,6 +3189,17 @@ def commit_ancillary_data(
                     )
                     rmf_col, rmf_unit = col_map.get("RMF", ("rmf", None))
                     rmft_col, rmft_unit = col_map.get("RMF_TEMP", ("rmf_temp", None))
+                    bht_col, bht_unit = col_map.get("BHT", ("bht", None))
+                    bhtd_col, bhtd_unit = col_map.get("BHT_DEPTH", ("bht_depth", None))
+                    rm_col, rm_unit = col_map.get("RM", ("rm", None))
+                    rmt_col, rmt_unit = col_map.get("RM_TEMP", ("rm_temp", None))
+                    rmc_col, rmc_unit = col_map.get("RMC", ("rmc", None))
+                    rmct_col, rmct_unit = col_map.get("RMC_TEMP", ("rmc_temp", None))
+                    fden_col, fden_unit = col_map.get(
+                        "FILTRATE_DENSITY", ("filtrate_density", None)
+                    )
+                    kcl_col, kcl_unit = col_map.get("KCL_PCT", ("kcl_pct", None))
+                    barite_col, _ = col_map.get("BARITE", ("barite", None))
                     secs_payload = []
                     for idx, r in enumerate(w_rows):
                         top_v = _convert_ancillary_numeric(
@@ -3200,6 +3275,47 @@ def commit_ancillary_data(
                                 )
                                 if rmft_col
                                 else None,
+                                "bht": _convert_ancillary_numeric(
+                                    r.get(bht_col), bht_unit, "BHT"
+                                )
+                                if bht_col
+                                else None,
+                                "bht_depth": _convert_ancillary_numeric(
+                                    r.get(bhtd_col), bhtd_unit, "BHT_DEPTH"
+                                )
+                                if bhtd_col
+                                else None,
+                                "rm": _convert_ancillary_numeric(
+                                    r.get(rm_col), rm_unit, "RM"
+                                )
+                                if rm_col
+                                else None,
+                                "rm_temp": _convert_ancillary_numeric(
+                                    r.get(rmt_col), rmt_unit, "RM_TEMP"
+                                )
+                                if rmt_col
+                                else None,
+                                "rmc": _convert_ancillary_numeric(
+                                    r.get(rmc_col), rmc_unit, "RMC"
+                                )
+                                if rmc_col
+                                else None,
+                                "rmc_temp": _convert_ancillary_numeric(
+                                    r.get(rmct_col), rmct_unit, "RMC_TEMP"
+                                )
+                                if rmct_col
+                                else None,
+                                "filtrate_density": _convert_ancillary_numeric(
+                                    r.get(fden_col), fden_unit, "FILTRATE_DENSITY"
+                                )
+                                if fden_col
+                                else None,
+                                "kcl_pct": _convert_ancillary_numeric(
+                                    r.get(kcl_col), kcl_unit, "KCL_PCT"
+                                )
+                                if kcl_col
+                                else None,
+                                "barite": r.get(barite_col) if barite_col else None,
                             }
                         )
                     if secs_payload:

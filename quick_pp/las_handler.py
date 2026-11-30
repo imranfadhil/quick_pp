@@ -1472,13 +1472,35 @@ def extract_las_metadata(
 
     bht, bht_u = _find_float(["BHT", "BHWT", "BLI", "TEMP", "MAX_BHT", "BHTEMP"])
     bht_unit = bht_u or _find_str(["bht_unit"]) or "degC"
+    bht_depth, _ = _find_float(["BHT_DEPTH", "BHTD", "TEMP_DEPTH", "TD_BHT", "TDL"])
     surface_temp, _ = _find_float(
         ["ST", "SUFT", "MST", "SURF_TEMP", "SURFACE_TEMP", "BHT_SURF"]
     )
+    seabed_temp_c, _ = _find_float(
+        ["SEABED_TEMP", "SEABED_TEMP_C", "SBT", "MUDLINE_TEMP"]
+    )
     bit_size, _ = _find_float(["BS", "BIT", "BITSIZE", "BIT_SIZE"])
+    rm, _ = _find_float(["RM", "RMS", "MUD_RES"])
+    rm_temp, rm_t_u = _find_float(["RMT", "RM_TEMP", "RMST", "MUD_TEMP"])
+    if rm_temp is not None and (
+        str(rm_t_u or "").strip().lower() in ("f", "degf", "deg f", "°f")
+        or (not rm_t_u and rm_temp > 60.0)
+    ):
+        rm_temp = round((rm_temp - 32.0) * 5.0 / 9.0, 2)
     rmf, _ = _find_float(["RMF", "RMFS"])
-    rmf_temp, _ = _find_float(["RMFT", "RMF_TEMP", "RMFST"])
+    rmf_temp, rmf_t_u = _find_float(["RMFT", "RMF_TEMP", "RMFST"])
+    if rmf_temp is not None and (
+        str(rmf_t_u or "").strip().lower() in ("f", "degf", "deg f", "°f")
+        or (not rmf_t_u and rmf_temp > 60.0)
+    ):
+        rmf_temp = round((rmf_temp - 32.0) * 5.0 / 9.0, 2)
     rmc, _ = _find_float(["RMC", "RMCS"])
+    rmc_temp, rmc_t_u = _find_float(["RMCT", "RMC_TEMP", "RMCST"])
+    if rmc_temp is not None and (
+        str(rmc_t_u or "").strip().lower() in ("f", "degf", "deg f", "°f")
+        or (not rmc_t_u and rmc_temp > 60.0)
+    ):
+        rmc_temp = round((rmc_temp - 32.0) * 5.0 / 9.0, 2)
     mud_density, _ = _find_float(
         ["MW", "FD", "DFD", "MDEN", "MUD_WEIGHT", "MUD_DENSITY", "MUDW", "MUDD"]
     )
@@ -1492,13 +1514,28 @@ def extract_las_metadata(
     mud_type = None
     if mud_type_raw:
         _mt = str(mud_type_raw).strip().upper()
-        if "OBM" in _mt or "SBM" in _mt or "OIL" in _mt or "SYNTH" in _mt:
+        if "SBM" in _mt or "SYNTH" in _mt:
+            mud_type = "SBM"
+        elif "OBM" in _mt or "OIL" in _mt:
             mud_type = "OBM"
         elif "WBM" in _mt or "WATER" in _mt or "FRESH" in _mt or "BRINE" in _mt:
             mud_type = "WBM"
     obm_base_density, _ = _find_float(
         ["OBM_DENSITY", "OBM_BASE_DENSITY", "BASE_OIL_DENSITY", "SBM_DENSITY"]
     )
+    kcl_pct, _ = _find_float(["KCL", "KCL_PCT", "MUD_KCL", "POTASSIUM", "MUD_K"])
+    barite_raw = _find_str(
+        ["BARITE", "BARITE_MUD", "WEIGHTING_AGENT", "MUD_WEIGHT_AGENT"]
+    )
+    barite: Optional[bool] = None
+    if barite_raw:
+        _br = str(barite_raw).strip().lower()
+        if any(tok in _br for tok in ("barite", "baso4", "true", "yes", "1")):
+            barite = True
+        elif _br in ("false", "no", "0", "none", "unweighted"):
+            barite = False
+    elif mud_type_raw and "BARITE" in str(mud_type_raw).upper():
+        barite = True
 
     lat_aliases = ["LATI", "LAT", "LATITUDE", "SURF_LAT", "SLAT", "Y_LAT"]
     lon_aliases = [
@@ -1631,18 +1668,25 @@ def extract_las_metadata(
         null_val=null_v if null_v is not None else -999.25,
         bht=bht,
         bht_unit=bht_unit,
+        bht_depth=bht_depth,
         surface_temp=surface_temp,
+        seabed_temp_c=seabed_temp_c,
         bit_size=bit_size,
         bs=bit_size,
+        rm=rm,
+        rm_temp=rm_temp,
         rmf=rmf,
         rmf_temp=rmf_temp,
         rmc=rmc,
+        rmc_temp=rmc_temp,
         mud_density=mud_density,
         mud_weight=mud_density,
         mud_filtrate_salinity=mud_filtrate_salinity,
         mud_filtrate_density=mud_filtrate_density,
         mud_type=mud_type,
         obm_base_density=obm_base_density,
+        kcl_pct=kcl_pct,
+        barite=barite,
         raw_well_header=_sanitize_json_value(
             {
                 k: v.get("value")
@@ -1665,6 +1709,258 @@ def extract_las_metadata(
     out_d["dfe_elevation"] = out_d.get("df_elev")
     out_d["field_name"] = out_d.get("field")
     return MetadataDict(out_d)
+
+
+def build_default_hole_section_from_metadata(
+    meta: Optional[Dict[str, Any]],
+    df: Optional[pd.DataFrame] = None,
+    depth_uom: Optional[str] = None,
+    section_name: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build a default HoleSection dict from extracted LAS/DLIS header metadata and log depth span.
+
+    Returns ``None`` only when no valid depth interval ``[top, bottom]`` can be determined.
+    """
+    m = dict(meta or {})
+
+    def _f(val: Any) -> Optional[float]:
+        if val is None or str(val).strip() in ("", "nan", "None"):
+            return None
+        try:
+            fv = float(val)
+            return fv if np.isfinite(fv) else None
+        except (TypeError, ValueError):
+            return None
+
+    top_v: Optional[float] = None
+    bot_v: Optional[float] = None
+    if isinstance(df, pd.DataFrame) and not df.empty:
+        d_col = (
+            "DEPTH"
+            if "DEPTH" in df.columns
+            else ("DEPT" if "DEPT" in df.columns else None)
+        )
+        if d_col is not None:
+            d_ser = pd.to_numeric(df[d_col], errors="coerce").dropna()
+            if not d_ser.empty:
+                top_v = round(float(d_ser.min()), 2)
+                bot_v = round(float(d_ser.max()), 2)
+
+    if top_v is None or bot_v is None:
+        sd = _f(m.get("start_depth"))
+        ed = _f(m.get("stop_depth"))
+        if sd is not None and ed is not None:
+            src_u = str(m.get("source_depth_unit") or m.get("datum_unit") or "").lower()
+            tgt_u = str(depth_uom or "").lower()
+            if src_u.startswith("f") and tgt_u.startswith("m"):
+                sd *= 0.3048
+                ed *= 0.3048
+            elif src_u.startswith("m") and tgt_u.startswith("f"):
+                sd /= 0.3048
+                ed /= 0.3048
+            top_v = round(min(sd, ed), 2)
+            bot_v = round(max(sd, ed), 2)
+
+    if (
+        top_v is None
+        or bot_v is None
+        or not (np.isfinite(top_v) and np.isfinite(bot_v))
+    ):
+        return None
+    if bot_v < top_v:
+        top_v, bot_v = bot_v, top_v
+
+    bs = _f(m.get("bit_size") if m.get("bit_size") is not None else m.get("bs"))
+    if bs is None and isinstance(df, pd.DataFrame) and "BS" in df.columns:
+        bs_ser = pd.to_numeric(df["BS"], errors="coerce").dropna()
+        bs_pos = bs_ser[(bs_ser > 1.0) & (bs_ser < 40.0)]
+        if not bs_pos.empty:
+            bs = round(float(bs_pos.median()), 3)
+    if bs is not None and bs > 40.0:
+        # Millimetres -> inches
+        bs = round(bs / 25.4, 3)
+
+    mt_raw = str(m.get("mud_type") or "WBM").strip().upper()
+    if mt_raw in ("OBM", "OIL", "OIL-BASED", "OIL_BASED"):
+        mud_type = "OBM"
+    elif mt_raw in ("SBM", "SYNTHETIC", "SOBM"):
+        mud_type = "SBM"
+    else:
+        mud_type = "WBM"
+
+    mw = _f(
+        m.get("mud_weight") if m.get("mud_weight") is not None else m.get("mud_density")
+    )
+    if mw is not None:
+        if 0 < mw <= 3.0:
+            mw = round(mw * 8.3454, 2)  # g/cc -> ppg
+        elif mw > 500.0:
+            mw = round((mw / 1000.0) * 8.3454, 2)  # kg/m3 -> ppg
+        else:
+            mw = round(mw, 2)
+
+    bht = _f(m.get("bht"))
+    if bht is not None:
+        bht_u = str(m.get("bht_unit") or "degC").strip().lower()
+        if bht_u in ("degf", "f", "°f", "deg f", "fahrenheit"):
+            bht = round((bht - 32.0) * 5.0 / 9.0, 2)
+        else:
+            bht = round(bht, 2)
+
+    bht_depth = _f(m.get("bht_depth"))
+    if bht_depth is not None:
+        src_u = str(m.get("source_depth_unit") or m.get("datum_unit") or "").lower()
+        tgt_u = str(depth_uom or "").lower()
+        if src_u.startswith("f") and tgt_u.startswith("m"):
+            bht_depth *= 0.3048
+        elif src_u.startswith("m") and tgt_u.startswith("f"):
+            bht_depth /= 0.3048
+        bht_depth = round(bht_depth, 2)
+    elif bht is not None:
+        bht_depth = bot_v
+
+    def _temp_c(val: Any) -> Optional[float]:
+        tv = _f(val)
+        if tv is None:
+            return None
+        if tv > 60.0:
+            return round((tv - 32.0) * 5.0 / 9.0, 2)
+        return round(tv, 2)
+
+    rmf = _f(m.get("rmf"))
+    rmf_temp = _temp_c(m.get("rmf_temp"))
+    rm = _f(m.get("rm"))
+    rm_temp = _temp_c(m.get("rm_temp"))
+    rmc = _f(m.get("rmc"))
+    rmc_temp = _temp_c(m.get("rmc_temp"))
+    sal = _f(m.get("mud_filtrate_salinity"))
+    if sal is None and rmf is not None and rmf > 0 and mud_type == "WBM":
+        try:
+            from quick_pp.porosity import salinity_from_rmf
+
+            sal = round(
+                float(
+                    salinity_from_rmf(rmf, rmf_temp if rmf_temp is not None else 25.0)
+                ),
+                0,
+            )
+        except Exception:
+            sal = None
+
+    filt_den = _f(
+        m.get("obm_base_density")
+        if m.get("obm_base_density") is not None
+        else m.get("mud_filtrate_density")
+    )
+    kcl_pct = _f(m.get("kcl_pct"))
+    barite_val = m.get("barite")
+    barite = bool(barite_val) if isinstance(barite_val, bool) else None
+
+    name = (section_name or "").strip()
+    if not name:
+        name = f'{bs:g}" Section' if (bs is not None and bs > 0) else "Default Section"
+
+    return {
+        "name": name,
+        "top": top_v,
+        "bottom": bot_v,
+        "bit_size": bs,
+        "mud_type": mud_type,
+        "mud_weight": mw,
+        "mud_salinity": sal,
+        "rmf": round(rmf, 4) if rmf is not None and rmf > 0 else None,
+        "rmf_temp": rmf_temp,
+        "bht": bht,
+        "bht_depth": bht_depth,
+        "rm": round(rm, 4) if rm is not None and rm > 0 else None,
+        "rm_temp": rm_temp,
+        "rmc": round(rmc, 4) if rmc is not None and rmc > 0 else None,
+        "rmc_temp": rmc_temp,
+        "filtrate_density": round(filt_den, 4)
+        if filt_den is not None and filt_den > 0
+        else None,
+        "kcl_pct": round(kcl_pct, 2) if kcl_pct is not None and kcl_pct >= 0 else None,
+        "barite": barite,
+    }
+
+
+def build_default_hole_sections_from_runs(
+    well_runs: List[Dict[str, Any]],
+    spliced_df: Optional[pd.DataFrame] = None,
+    primary_meta: Optional[Dict[str, Any]] = None,
+    depth_uom: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Build initial default HoleSection row(s) for one or more imported runs of a well.
+
+    If multiple runs cover distinct depth intervals or distinct bit sizes, seeds one
+    section per distinct run; otherwise consolidates into a single default section.
+    """
+    if not well_runs or len(well_runs) == 1:
+        sec = build_default_hole_section_from_metadata(
+            primary_meta or (well_runs[0].get("metadata") if well_runs else {}),
+            df=spliced_df
+            if spliced_df is not None
+            else (well_runs[0].get("well_data") if well_runs else None),
+            depth_uom=depth_uom,
+        )
+        return [sec] if sec else []
+
+    per_run_secs: List[Dict[str, Any]] = []
+    for _, r in enumerate(well_runs):
+        sec = build_default_hole_section_from_metadata(
+            r.get("metadata") or primary_meta,
+            df=r.get("well_data"),
+            depth_uom=depth_uom,
+        )
+        if sec:
+            per_run_secs.append(sec)
+
+    if not per_run_secs:
+        sec = build_default_hole_section_from_metadata(
+            primary_meta, df=spliced_df, depth_uom=depth_uom
+        )
+        return [sec] if sec else []
+
+    # Check whether runs actually represent distinct hole sections (non-identical spans or bit sizes)
+    unique_secs: List[Dict[str, Any]] = []
+    for sec in sorted(per_run_secs, key=lambda x: (x["top"], x["bottom"])):
+        merged_into_prev = False
+        if unique_secs:
+            prev = unique_secs[-1]
+            span = max(prev["bottom"] - prev["top"], sec["bottom"] - sec["top"], 1.0)
+            overlap = min(prev["bottom"], sec["bottom"]) - max(prev["top"], sec["top"])
+            same_bs = (
+                prev["bit_size"] is None
+                or sec["bit_size"] is None
+                or abs(prev["bit_size"] - sec["bit_size"]) < 0.05
+            )
+            if overlap / span > 0.75 and same_bs:
+                # Same interval pass: expand bounds and fill missing fields
+                prev["top"] = min(prev["top"], sec["top"])
+                prev["bottom"] = max(prev["bottom"], sec["bottom"])
+                for k, v in sec.items():
+                    if (
+                        k not in ("name", "top", "bottom")
+                        and prev.get(k) is None
+                        and v is not None
+                    ):
+                        prev[k] = v
+                if prev.get("bit_size") and prev["name"] == "Default Section":
+                    prev["name"] = f'{prev["bit_size"]:g}" Section'
+                merged_into_prev = True
+        if not merged_into_prev:
+            unique_secs.append(sec)
+
+    # Disambiguate duplicate names
+    seen_names: Dict[str, int] = {}
+    for sec in unique_secs:
+        base_n = sec["name"]
+        cnt = seen_names.get(base_n, 0) + 1
+        seen_names[base_n] = cnt
+        if cnt > 1:
+            sec["name"] = f"{base_n} ({cnt})"
+
+    return unique_secs
 
 
 def extract_well_df_elevation(

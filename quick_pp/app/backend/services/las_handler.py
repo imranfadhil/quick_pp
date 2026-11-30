@@ -34,6 +34,7 @@ from quick_pp.config import Config
 from quick_pp.database import objects as db_objects
 from quick_pp.las_handler import (
     _las_header_to_dataframe,
+    build_default_hole_sections_from_runs,
     compute_curve_qaqc,
     extract_las_metadata,
     fast_read_las,
@@ -979,6 +980,22 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                         list(merged_demo_hdr.get("curve_lineage") or []) + lineage
                     )
                     _ephemeral_well_headers[(project_id, well_name)] = merged_demo_hdr
+                    from quick_pp.app.backend.services.workspace import (
+                        _ephemeral_well_configs,
+                    )
+
+                    eph_cfg = _ephemeral_well_configs.setdefault(
+                        (project_id, well_name), {}
+                    )
+                    if not eph_cfg.get("hole_sections"):
+                        seeded_secs = build_default_hole_sections_from_runs(
+                            well_runs,
+                            spliced_df=spliced_df,
+                            primary_meta=primary_meta,
+                            depth_uom=payload.target_depth_uom,
+                        )
+                        if seeded_secs:
+                            eph_cfg["hole_sections"] = seeded_secs
                     _merged_data_cache[f"{project_id}_{well_name}_0.16"] = (
                         time.time(),
                         spliced_df.copy(),
@@ -1053,6 +1070,22 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                                 well_obj.add_formation_tops(r["embedded_tops"])
                             if r.get("embedded_core"):
                                 well_obj.replace_rca_samples(r["embedded_core"])
+
+                        # Auto-seed default hole section(s) from LAS/DLIS metadata if none exist yet
+                        try:
+                            existing_hs = well_obj.get_hole_sections()
+                            if existing_hs.empty:
+                                seeded_secs = build_default_hole_sections_from_runs(
+                                    well_runs,
+                                    spliced_df=spliced_df,
+                                    primary_meta=primary_meta,
+                                    depth_uom=payload.target_depth_uom
+                                    or well_obj.depth_uom,
+                                )
+                                if seeded_secs:
+                                    well_obj.add_hole_sections(seeded_secs)
+                        except Exception:
+                            pass
 
                         session.flush()
                     _ephemeral_well_headers.pop((project_id, well_name), None)

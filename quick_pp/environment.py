@@ -83,6 +83,9 @@ class MudInterval:
     rmc: Optional[float] = None
     rmc_temp_c: Optional[float] = None
     salinity_ppm: Optional[float] = None
+    filtrate_density: Optional[float] = None
+    kcl_pct: Optional[float] = None
+    barite: Optional[bool] = None
 
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "MudInterval":
@@ -103,6 +106,20 @@ class MudInterval:
                     continue
             return None
 
+        def _b(*keys) -> Optional[bool]:
+            for key in keys:
+                v = d.get(key)
+                if v is None:
+                    continue
+                if isinstance(v, bool):
+                    return v
+                s = str(v).strip().lower()
+                if s in ("1", "true", "yes", "y", "barite", "t"):
+                    return True
+                if s in ("0", "false", "no", "n", "f"):
+                    return False
+            return None
+
         return cls(
             top=float(d["top"]),
             bottom=float(d["bottom"]),
@@ -116,6 +133,11 @@ class MudInterval:
             rmc=_f("rmc"),
             rmc_temp_c=_f("rmc_temp_c", "rmc_temp"),
             salinity_ppm=_f("salinity_ppm", "mud_salinity", "mud_salinity_ppm"),
+            filtrate_density=_f(
+                "filtrate_density", "obm_base_density", "mud_filtrate_density"
+            ),
+            kcl_pct=_f("kcl_pct", "mud_potassium_pct", "kcl"),
+            barite=_b("barite", "has_barite"),
         )
 
 
@@ -236,6 +258,8 @@ class Environment:
         rm = np.full(n, np.nan)
         rmf = np.full(n, np.nan)
         rmc = np.full(n, np.nan)
+        kcl = np.zeros(n, dtype=float)
+        barite = np.zeros(n, dtype=bool)
         t = np.asarray(temp_c, dtype=float) * np.ones(n)
         bit_set = np.zeros(n, dtype=bool)
         for iv in self.mud_program:
@@ -250,6 +274,10 @@ class Environment:
             oil[sel] = iv.mud_type != "WBM"
             if iv.salinity_ppm is not None:
                 sal[sel] = iv.salinity_ppm
+            if iv.kcl_pct is not None and iv.kcl_pct > 0:
+                kcl[sel] = float(iv.kcl_pct)
+            if iv.barite is not None:
+                barite[sel] = bool(iv.barite)
             for arr, val, tmeas in (
                 (rm, iv.rm, iv.rm_temp_c),
                 (rmf, iv.rmf, iv.rmf_temp_c),
@@ -284,6 +312,8 @@ class Environment:
             "rmc": rmc,
             "rm_known": rm_known,
             "rmf_known": rmf_known | fill_rmf,
+            "kcl_pct": kcl,
+            "barite": barite,
         }
 
 

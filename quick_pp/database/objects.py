@@ -377,6 +377,24 @@ class Project(object):
 
             logger.debug(f"Processed well '{well_obj.name}' for project '{self.name}'.")
 
+            # Auto-seed a default hole section from LAS metadata if the well has none yet
+            try:
+                if well_obj.get_hole_sections().empty:
+                    extracted_meta = las.extract_las_metadata(
+                        parsed["header_data_dict"], fallback_well_name=well_name
+                    )
+                    seeded_sec = las.build_default_hole_section_from_metadata(
+                        extracted_meta,
+                        df=parsed["well_data"],
+                        depth_uom=depth_uom or well_obj.depth_uom,
+                    )
+                    if seeded_sec:
+                        well_obj.add_hole_sections([seeded_sec])
+            except Exception as hs_exc:
+                logger.debug(
+                    f"Skipping default hole section auto-seed for well '{well_name}': {hs_exc}"
+                )
+
         # Optimization 4: Single flush for all wells at the end
         processed_count = len(parsed_files)
         if new_wells or parsed_files:
@@ -2908,6 +2926,37 @@ class Well(object):
         logger.debug(f"Retrieved {len(df)} perforations for well '{self.name}'.")
         return df
 
+    def _ensure_hole_section_schema(self):
+        """Ensure the `hole_sections` table and all extended columns exist."""
+        try:
+            bind = self.db_session.get_bind()
+            ORMHoleSection.__table__.create(bind=bind, checkfirst=True)
+            from sqlalchemy import inspect as sa_inspect
+            from sqlalchemy import text
+
+            inspector = sa_inspect(bind)
+            existing_cols = {c["name"] for c in inspector.get_columns("hole_sections")}
+            migrations = [
+                ("bht", "REAL"),
+                ("bht_depth", "REAL"),
+                ("rm", "REAL"),
+                ("rm_temp", "REAL"),
+                ("rmc", "REAL"),
+                ("rmc_temp", "REAL"),
+                ("filtrate_density", "REAL"),
+                ("kcl_pct", "REAL"),
+                ("barite", "BOOLEAN"),
+            ]
+            missing = [(cn, cd) for cn, cd in migrations if cn not in existing_cols]
+            if missing:
+                for cn, cd in missing:
+                    self.db_session.execute(
+                        text(f'ALTER TABLE "hole_sections" ADD COLUMN "{cn}" {cd}')
+                    )
+                self.db_session.flush()
+        except Exception:
+            pass
+
     def add_hole_sections(
         self, hole_sections: List[Dict[str, Any]], replace: bool = False
     ):
@@ -2916,18 +2965,14 @@ class Well(object):
         Args:
             hole_sections (List[Dict[str, Any]]): List of hole section dicts containing
                 'name' (optional), 'top', 'bottom', 'bit_size', 'mud_type', 'mud_weight',
-                'mud_salinity', 'rmf', 'rmf_temp'.
+                'mud_salinity', 'rmf', 'rmf_temp', 'bht', 'bht_depth', 'rm', 'rm_temp',
+                'rmc', 'rmc_temp', 'filtrate_density', 'kcl_pct', 'barite'.
             replace (bool): If True, deletes all existing hole sections for this well before inserting.
         """
         logger.info(
             f"Adding/updating {len(hole_sections or [])} hole sections for well '{self.name}' (replace={replace})."
         )
-        try:
-            ORMHoleSection.__table__.create(
-                bind=self.db_session.get_bind(), checkfirst=True
-            )
-        except Exception:
-            pass
+        self._ensure_hole_section_schema()
 
         def _opt_float(val: Any) -> Optional[float]:
             if val is None or str(val).strip() in ("", "nan", "None"):
@@ -2937,6 +2982,20 @@ class Well(object):
                 return round(f, 6) if np.isfinite(f) else None
             except (TypeError, ValueError):
                 return None
+
+        def _opt_bool(val: Any) -> Optional[bool]:
+            if val is None:
+                return None
+            if isinstance(val, bool):
+                return val
+            s = str(val).strip().lower()
+            if s in ("", "nan", "none"):
+                return None
+            if s in ("1", "true", "yes", "y", "barite", "t"):
+                return True
+            if s in ("0", "false", "no", "n", "f"):
+                return False
+            return None
 
         dedup_sections: Dict[tuple, Dict[str, Any]] = {}
         for idx, sec_data in enumerate(hole_sections or []):
@@ -3003,6 +3062,33 @@ class Well(object):
             rmf_temp_val = _opt_float(
                 sec_data.get("rmf_temp", sec_data.get("rmf_temp_c"))
             )
+            bht_val = _opt_float(sec_data.get("bht", sec_data.get("bht_c")))
+            bht_depth_val = _opt_float(sec_data.get("bht_depth"))
+            rm_val = _opt_float(sec_data.get("rm"))
+            rm_temp_val = _opt_float(
+                sec_data.get("rm_temp", sec_data.get("rm_temp_c"))
+            )
+            rmc_val = _opt_float(sec_data.get("rmc"))
+            rmc_temp_val = _opt_float(
+                sec_data.get("rmc_temp", sec_data.get("rmc_temp_c"))
+            )
+            filt_den_val = _opt_float(
+                sec_data.get(
+                    "filtrate_density",
+                    sec_data.get(
+                        "obm_base_density", sec_data.get("mud_filtrate_density")
+                    ),
+                )
+            )
+            kcl_val = _opt_float(
+                sec_data.get(
+                    "kcl_pct",
+                    sec_data.get("mud_potassium_pct", sec_data.get("kcl")),
+                )
+            )
+            barite_val = _opt_bool(
+                sec_data.get("barite", sec_data.get("has_barite"))
+            )
 
             dedup_sections[(s_name, t_val, b_val)] = {
                 "name": s_name,
@@ -3014,6 +3100,15 @@ class Well(object):
                 "mud_salinity": sal_val,
                 "rmf": rmf_val,
                 "rmf_temp": rmf_temp_val,
+                "bht": bht_val,
+                "bht_depth": bht_depth_val,
+                "rm": rm_val,
+                "rm_temp": rm_temp_val,
+                "rmc": rmc_val,
+                "rmc_temp": rmc_temp_val,
+                "filtrate_density": filt_den_val,
+                "kcl_pct": kcl_val,
+                "barite": barite_val,
             }
 
         if not dedup_sections and not replace:
@@ -3049,9 +3144,7 @@ class Well(object):
     def get_hole_sections(self) -> pd.DataFrame:
         """Retrieves all hole sections for the well as a DataFrame."""
         try:
-            ORMHoleSection.__table__.create(
-                bind=self.db_session.get_bind(), checkfirst=True
-            )
+            self._ensure_hole_section_schema()
             secs = self._orm_well.hole_sections
         except Exception:
             try:
@@ -3070,6 +3163,15 @@ class Well(object):
             "mud_salinity",
             "rmf",
             "rmf_temp",
+            "bht",
+            "bht_depth",
+            "rm",
+            "rm_temp",
+            "rmc",
+            "rmc_temp",
+            "filtrate_density",
+            "kcl_pct",
+            "barite",
         ]
         if not secs:
             return pd.DataFrame(columns=cols)
@@ -3087,6 +3189,27 @@ class Well(object):
                 else None,
                 "rmf": float(s.rmf) if s.rmf is not None else None,
                 "rmf_temp": float(s.rmf_temp) if s.rmf_temp is not None else None,
+                "bht": float(s.bht) if getattr(s, "bht", None) is not None else None,
+                "bht_depth": float(s.bht_depth)
+                if getattr(s, "bht_depth", None) is not None
+                else None,
+                "rm": float(s.rm) if getattr(s, "rm", None) is not None else None,
+                "rm_temp": float(s.rm_temp)
+                if getattr(s, "rm_temp", None) is not None
+                else None,
+                "rmc": float(s.rmc) if getattr(s, "rmc", None) is not None else None,
+                "rmc_temp": float(s.rmc_temp)
+                if getattr(s, "rmc_temp", None) is not None
+                else None,
+                "filtrate_density": float(s.filtrate_density)
+                if getattr(s, "filtrate_density", None) is not None
+                else None,
+                "kcl_pct": float(s.kcl_pct)
+                if getattr(s, "kcl_pct", None) is not None
+                else None,
+                "barite": bool(s.barite)
+                if getattr(s, "barite", None) is not None
+                else None,
             }
             for s in secs
         ]

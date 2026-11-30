@@ -52,6 +52,15 @@ export interface HoleSectionItem {
 	mud_salinity?: number | null;
 	rmf?: number | null;
 	rmf_temp?: number | null;
+	bht?: number | null;
+	bht_depth?: number | null;
+	rm?: number | null;
+	rm_temp?: number | null;
+	rmc?: number | null;
+	rmc_temp?: number | null;
+	filtrate_density?: number | null;
+	kcl_pct?: number | null;
+	barite?: boolean | null;
 }
 
 export type CurveEditOperation =
@@ -1846,7 +1855,31 @@ class WellDataState {
 					rmf_temp:
 						s.rmf_temp != null && Number.isFinite(Number(s.rmf_temp))
 							? Number(s.rmf_temp)
-							: null
+							: null,
+					bht: s.bht != null && Number.isFinite(Number(s.bht)) ? Number(s.bht) : null,
+					bht_depth:
+						s.bht_depth != null && Number.isFinite(Number(s.bht_depth))
+							? Number(s.bht_depth)
+							: null,
+					rm: s.rm != null && Number.isFinite(Number(s.rm)) ? Number(s.rm) : null,
+					rm_temp:
+						s.rm_temp != null && Number.isFinite(Number(s.rm_temp))
+							? Number(s.rm_temp)
+							: null,
+					rmc: s.rmc != null && Number.isFinite(Number(s.rmc)) ? Number(s.rmc) : null,
+					rmc_temp:
+						s.rmc_temp != null && Number.isFinite(Number(s.rmc_temp))
+							? Number(s.rmc_temp)
+							: null,
+					filtrate_density:
+						s.filtrate_density != null && Number.isFinite(Number(s.filtrate_density))
+							? Number(s.filtrate_density)
+							: null,
+					kcl_pct:
+						s.kcl_pct != null && Number.isFinite(Number(s.kcl_pct))
+							? Number(s.kcl_pct)
+							: null,
+					barite: typeof s.barite === 'boolean' ? s.barite : s.barite != null ? Boolean(s.barite) : null
 				}))
 				.filter((s) => Number.isFinite(s.top) && Number.isFinite(s.bottom))
 				.sort((a, b) => a.top - b.top);

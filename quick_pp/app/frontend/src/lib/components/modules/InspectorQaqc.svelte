@@ -912,7 +912,13 @@
 				Number.isFinite(hdr.surface_temp) &&
 				hdr.surface_temp > 0
 			) {
-				ep.surfaceTemp = hdr.surface_temp;
+				ep.surfaceTemp = hdr.surface_temp <= 60 ? Number(((hdr.surface_temp * 9) / 5 + 32).toFixed(1)) : hdr.surface_temp;
+			}
+			if (
+				typeof hdr.seabed_temp_c === 'number' &&
+				Number.isFinite(hdr.seabed_temp_c)
+			) {
+				ep.seabedTempC = hdr.seabed_temp_c;
 			}
 			syncHeaderToEnvParams(hdr, ep);
 			if (wellData.holeSections.length > 0) {

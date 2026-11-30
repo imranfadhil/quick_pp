@@ -850,7 +850,8 @@
 				config: wellData.config,
 				survey: wellData.survey,
 				pressureTests: wellData.pressureTests,
-				tops: wellData.tops
+				tops: wellData.tops,
+				holeSections: wellData.holeSections
 			});
 			tpPlot.layout.uirevision = `temp-pressure-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.tempPlotUnit}-${workbench.presPlotUnit}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 			return { traces: tpPlot.traces, layout: tpPlot.layout };
@@ -9121,7 +9122,8 @@
 					config: wellData.config,
 					survey: wellData.survey,
 					pressureTests: wellData.pressureTests,
-					tops: wellData.tops
+					tops: wellData.tops,
+					holeSections: wellData.holeSections
 				}).summary
 			: null
 	);

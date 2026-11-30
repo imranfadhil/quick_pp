@@ -979,6 +979,7 @@ def _compute_continuous_rho_fluid(
             dtype=float,
         )
         sec_rmf_t = np.full(n, float(rmf_temp_c), dtype=float)
+        sec_filt_den = np.full(n, np.nan, dtype=float)
         any_matched = False
         for sec in hole_sections:
             try:
@@ -1004,6 +1005,9 @@ def _compute_continuous_rho_fluid(
             s_rmft = sec.get("rmf_temp")
             if s_rmft is not None and np.isfinite(float(s_rmft)):
                 sec_rmf_t[sel] = float(s_rmft)
+            s_fden = sec.get("filtrate_density")
+            if s_fden is not None and np.isfinite(float(s_fden)) and float(s_fden) > 0:
+                sec_filt_den[sel] = float(s_fden)
 
         if any_matched:
             from quick_pp.environment import arps_resistivity
@@ -1043,6 +1047,21 @@ def _compute_continuous_rho_fluid(
                     else np.where(np.isfinite(sec_sal[mask]), sec_sal[mask], 5000.0)
                 )
                 rmf_dh_in = None if m_type != "WBM" else rmf_dh_sec[mask]
+                fden_slice = sec_filt_den[mask]
+                if m_type != "WBM" and np.isfinite(fden_slice).any():
+                    obm_in: Any = np.where(
+                        np.isfinite(fden_slice), fden_slice, float(obm_base)
+                    )
+                else:
+                    obm_in = obm_base
+                rho_w_in = None
+                if m_type == "WBM" and np.isfinite(fden_slice).any():
+                    wbm_brine = brine_density(
+                        temp_arr[mask],
+                        pres_arr[mask],
+                        sal_in if sal_in is not None else 5000.0,
+                    )
+                    rho_w_in = np.where(np.isfinite(fden_slice), fden_slice, wbm_brine)
                 return estimate_continuous_rho_fluid(
                     rhob=rhob_v[mask],
                     rhoma=rho_ma[mask] if np.ndim(rho_ma) > 0 else rho_ma,
@@ -1053,8 +1072,8 @@ def _compute_continuous_rho_fluid(
                     salinity_ppm=sal_in,
                     rmf=None,
                     rmf_temp_c=rmf_temp_c,
-                    obm_base_density=obm_base,
-                    rho_w=None,
+                    obm_base_density=obm_in,
+                    rho_w=rho_w_in,
                     rho_h_app=rho_h_app[mask],
                     rxo=rxo[mask] if rxo is not None else None,
                     rt=rt[mask] if rt is not None else None,
@@ -13747,6 +13766,9 @@ class EnvMudIntervalModel(BaseModel):
     rmc: Optional[float] = None
     rmc_temp_c: Optional[float] = None
     salinity_ppm: Optional[float] = None
+    filtrate_density: Optional[float] = None
+    kcl_pct: Optional[float] = None
+    barite: Optional[bool] = None
 
 
 class EnvBhtRecordModel(BaseModel):
@@ -15370,35 +15392,72 @@ def _run_env_corrections(
         overrides["temp_gradient_c_per_km"] = (
             float(req.temp_grad) * (5.0 / 9.0) * (1000.0 / 30.48)
         )
+    hs_rows: List[Dict[str, Any]] = []
+    if getattr(req, "use_hole_sections", True):
+        hs_rows = _load_well_hole_sections(project_id, well_name)
     if req.bht_records:
         overrides["bht_records"] = [r.model_dump() for r in req.bht_records]
+    elif hs_rows:
+        depth_scale_m = 0.3048 if str(depth_unit).lower() == "ft" else 1.0
+        hs_bht_recs: List[Dict[str, float]] = []
+        for s in hs_rows:
+            bht_v = s.get("bht")
+            if bht_v is None:
+                continue
+            try:
+                tc = float(bht_v)
+                bd = s.get("bht_depth")
+                if bd is None:
+                    bd = s.get("bottom")
+                if bd is None:
+                    continue
+                dm = float(bd) * depth_scale_m
+                if np.isfinite(tc) and np.isfinite(dm) and dm > 0:
+                    hs_bht_recs.append({"depth_m": dm, "temp_c": tc})
+            except (TypeError, ValueError):
+                continue
+        if hs_bht_recs:
+            overrides["bht_records"] = hs_bht_recs
     if req.mud_program:
         overrides["mud_program"] = [iv.model_dump() for iv in req.mud_program]
-    elif getattr(req, "use_hole_sections", True):
-        hs_rows = _load_well_hole_sections(project_id, well_name)
-        if hs_rows:
-            overrides["mud_program"] = [
-                {
-                    "top": float(s["top"]),
-                    "bottom": float(s["bottom"]),
-                    "bit_size_in": float(s["bit_size"])
-                    if s.get("bit_size") is not None
-                    else None,
-                    "mud_type": str(s.get("mud_type") or "WBM").upper(),
-                    "mud_weight_ppg": float(s["mud_weight"])
-                    if s.get("mud_weight") is not None
-                    else None,
-                    "salinity_ppm": float(s["mud_salinity"])
-                    if s.get("mud_salinity") is not None
-                    else None,
-                    "rmf": float(s["rmf"]) if s.get("rmf") is not None else None,
-                    "rmf_temp_c": float(s["rmf_temp"])
-                    if s.get("rmf_temp") is not None
-                    else None,
-                }
-                for s in hs_rows
-                if s.get("top") is not None and s.get("bottom") is not None
-            ]
+    elif hs_rows:
+        overrides["mud_program"] = [
+            {
+                "top": float(s["top"]),
+                "bottom": float(s["bottom"]),
+                "bit_size_in": float(s["bit_size"])
+                if s.get("bit_size") is not None
+                else None,
+                "mud_type": str(s.get("mud_type") or "WBM").upper(),
+                "mud_weight_ppg": float(s["mud_weight"])
+                if s.get("mud_weight") is not None
+                else None,
+                "salinity_ppm": float(s["mud_salinity"])
+                if s.get("mud_salinity") is not None
+                else None,
+                "rm": float(s["rm"]) if s.get("rm") is not None else None,
+                "rm_temp_c": float(s["rm_temp"])
+                if s.get("rm_temp") is not None
+                else None,
+                "rmf": float(s["rmf"]) if s.get("rmf") is not None else None,
+                "rmf_temp_c": float(s["rmf_temp"])
+                if s.get("rmf_temp") is not None
+                else None,
+                "rmc": float(s["rmc"]) if s.get("rmc") is not None else None,
+                "rmc_temp_c": float(s["rmc_temp"])
+                if s.get("rmc_temp") is not None
+                else None,
+                "filtrate_density": float(s["filtrate_density"])
+                if s.get("filtrate_density") is not None
+                else None,
+                "kcl_pct": float(s["kcl_pct"])
+                if s.get("kcl_pct") is not None
+                else None,
+                "barite": bool(s["barite"]) if s.get("barite") is not None else None,
+            }
+            for s in hs_rows
+            if s.get("top") is not None and s.get("bottom") is not None
+        ]
     use_hs = bool(getattr(req, "use_hole_sections", True))
     if not use_hs:
         cfg.pop("mud_program", None)

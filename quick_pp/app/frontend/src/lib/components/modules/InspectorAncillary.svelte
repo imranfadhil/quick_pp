@@ -42,55 +42,163 @@
 	let editingWellHeader = $state(false);
 	let savingWellHeader = $state(false);
 	let headerDraft = $state<Record<string, any>>({});
+	let showExtendedHoleCols = $state(false);
 
-	const derivedFiltrateSalinity = $derived.by(() => {
-		const r = Number(headerDraft.rmf);
-		if (!Number.isFinite(r) || r <= 0) return null;
-		const t = Number(headerDraft.rmf_temp);
-		return salinityFromRmf(r, Number.isFinite(t) ? t : 20);
-	});
+	function optBool(val: any): boolean | null {
+		if (val === null || val === undefined || val === '') return null;
+		if (typeof val === 'boolean') return val;
+		const s = String(val).trim().toLowerCase();
+		if (['1', 'true', 'yes', 'y', 't', 'barite'].includes(s)) return true;
+		if (['0', 'false', 'no', 'n', 'f'].includes(s)) return false;
+		return null;
+	}
 
-	const filtrateQcWarning = $derived.by(() => {
-		const r = Number(headerDraft.rmf);
-		const t = Number(headerDraft.rmf_temp);
-		const s = Number(headerDraft.mud_filtrate_salinity);
+	const holeSectionQcIssue = $derived.by(() => {
+		for (let idx = 0; idx < wellData.holeSections.length; idx++) {
+			const sec = wellData.holeSections[idx];
+			const mt = String(sec.mud_type || 'WBM').toUpperCase();
+			if (mt !== 'WBM') continue;
+			const r = sec.rmf != null ? Number(sec.rmf) : NaN;
+			const t = sec.rmf_temp != null ? Number(sec.rmf_temp) : NaN;
+			const s = sec.mud_salinity != null ? Number(sec.mud_salinity) : NaN;
+			const derived =
+				Number.isFinite(r) && r > 0 ? salinityFromRmf(r, Number.isFinite(t) ? t : 25) : null;
 
-		if (Number.isFinite(r)) {
-			if (r <= 0) return 'Rmf must be greater than 0.';
-			if (r > 15)
-				return `Rmf (${r} Ωm) is unusually high for mud filtrate (typically 0.02 – 5 Ωm).`;
-		}
-		if (Number.isFinite(t)) {
-			if (t < 0 || t > 70)
-				return `Rmf measurement temperature (${t}°C) is outside typical surface pit range (10 – 40°C).`;
-		}
-		if (Number.isFinite(s) && s > 350000) {
-			return `Mud filtrate salinity (${s.toLocaleString()} ppm) exceeds NaCl saturation limit (~350,000 ppm).`;
-		}
-		if (
-			Number.isFinite(r) &&
-			r > 0 &&
-			Number.isFinite(s) &&
-			s > 0 &&
-			derivedFiltrateSalinity != null
-		) {
-			const ratio = s / derivedFiltrateSalinity;
-			if (ratio > 1.4 || ratio < 0.6) {
-				const tempStr = Number.isFinite(t) ? `${t}°C` : '20°C';
-				return `Input salinity (${s.toLocaleString()} ppm) differs from Rmf-derived NaCl equivalent (~${derivedFiltrateSalinity.toLocaleString()} ppm @ ${tempStr}). Verify if mud contains non-NaCl salts or check units.`;
+			if (Number.isFinite(r) && r <= 0) {
+				return { idx, name: sec.name, message: `${sec.name}: Rmf must be greater than 0.`, derived: null };
+			}
+			if (Number.isFinite(r) && r > 15) {
+				return {
+					idx,
+					name: sec.name,
+					message: `${sec.name}: Rmf (${r} Ωm) is unusually high for mud filtrate (typically 0.02 – 5 Ωm).`,
+					derived
+				};
+			}
+			if (Number.isFinite(t) && (t < 0 || t > 70)) {
+				return {
+					idx,
+					name: sec.name,
+					message: `${sec.name}: Rmf meas temp (${t}°C) is outside typical surface range (10 – 40°C).`,
+					derived
+				};
+			}
+			if (Number.isFinite(s) && s > 350000) {
+				return {
+					idx,
+					name: sec.name,
+					message: `${sec.name}: Salinity (${s.toLocaleString()} ppm) exceeds NaCl saturation (~350,000 ppm).`,
+					derived
+				};
+			}
+			if (
+				Number.isFinite(r) &&
+				r > 0 &&
+				Number.isFinite(s) &&
+				s > 0 &&
+				derived != null
+			) {
+				const ratio = s / derived;
+				if (ratio > 1.4 || ratio < 0.6) {
+					const tempStr = Number.isFinite(t) ? `${t}°C` : '25°C';
+					return {
+						idx,
+						name: sec.name,
+						message: `${sec.name}: Salinity (${s.toLocaleString()} ppm) differs from Rmf-derived NaCl equiv (~${derived.toLocaleString()} ppm @ ${tempStr}).`,
+						derived
+					};
+				}
 			}
 		}
 		return null;
 	});
 
-	function handleRmfInput() {
-		const derived = derivedFiltrateSalinity;
-		if (
-			derived != null &&
-			(headerDraft.mud_filtrate_salinity == null || headerDraft.mud_filtrate_salinity === '')
-		) {
-			headerDraft.mud_filtrate_salinity = derived;
+	async function applyDerivedSalinityToSection(idx: number, derivedSalinity: number) {
+		if (idx < 0 || idx >= wellData.holeSections.length) return;
+		wellData.holeSections = wellData.holeSections.map((sec, i) =>
+			i === idx ? { ...sec, mud_salinity: derivedSalinity } : sec
+		);
+		await saveCurrentTab();
+	}
+
+	function handleNewHoleRmfInput() {
+		const r = Number(newHoleRmf);
+		if (!Number.isFinite(r) || r <= 0) return;
+		const t = Number(newHoleRmfTemp);
+		const derived = salinityFromRmf(r, Number.isFinite(t) ? t : 25);
+		if (derived != null && (newHoleSalinity == null || newHoleSalinity === 0)) {
+			newHoleSalinity = derived;
 		}
+	}
+
+	async function seedHoleSectionFromHeader() {
+		const h = wellData.header || {};
+		const depths = (wellData.curves['DEPTH'] ?? wellData.curves['DEPT'] ?? []).filter(
+			(v): v is number => typeof v === 'number' && Number.isFinite(v)
+		);
+		let topM = depths.length > 0 ? Math.min(...depths) : Number(h.start_depth);
+		let botM = depths.length > 0 ? Math.max(...depths) : Number(h.stop_depth);
+		if (!Number.isFinite(topM) || !Number.isFinite(botM) || botM <= topM) {
+			statusMsg = 'Cannot seed hole section: no valid log depth range found.';
+			return;
+		}
+		topM = Number(topM.toFixed(2));
+		botM = Number(botM.toFixed(2));
+
+		let bsVal = optNum(h.bit_size ?? h.bs);
+		if (bsVal == null && Array.isArray(wellData.curves['BS'])) {
+			const bsVals = (wellData.curves['BS'] as Array<number | null>)
+				.filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 1 && v < 40)
+				.sort((a, b) => a - b);
+			if (bsVals.length > 0) bsVal = Number(bsVals[Math.floor(bsVals.length / 2)].toFixed(3));
+		}
+		let mwVal = optNum(h.mud_weight ?? h.mud_density);
+		if (mwVal != null && mwVal > 0 && mwVal <= 3.0) {
+			mwVal = Number((mwVal * 8.3454).toFixed(2));
+		}
+		let bhtVal = optNum(h.bht);
+		if (bhtVal != null) {
+			const bu = String(h.bht_unit || 'degC').toLowerCase();
+			if (bu === 'degf' || bu === 'f' || bu === '°f') {
+				bhtVal = Number((((bhtVal - 32) * 5) / 9).toFixed(2));
+			}
+		}
+		const rmfVal = optNum(h.rmf);
+		const rmfTempVal = optNum(h.rmf_temp);
+		let salVal = optNum(h.mud_filtrate_salinity);
+		const mtRaw = String(h.mud_type || 'WBM').trim().toUpperCase();
+		const mt = mtRaw === 'OBM' || mtRaw === 'SBM' ? mtRaw : 'WBM';
+		if (salVal == null && rmfVal != null && rmfVal > 0 && mt === 'WBM') {
+			salVal = salinityFromRmf(rmfVal, rmfTempVal ?? 25);
+		}
+		const filtDenVal = optNum(h.obm_base_density ?? h.mud_filtrate_density);
+
+		wellData.holeSections = [
+			...wellData.holeSections,
+			{
+				id: `hs-${Date.now()}`,
+				name: bsVal != null ? `${bsVal}" Section` : 'Default Section',
+				top: topM,
+				bottom: botM,
+				bit_size: bsVal,
+				mud_type: mt,
+				mud_weight: mwVal,
+				mud_salinity: salVal,
+				rmf: rmfVal,
+				rmf_temp: rmfTempVal,
+				bht: bhtVal,
+				bht_depth: optNum(h.bht_depth) ?? (bhtVal != null ? botM : null),
+				rm: optNum(h.rm),
+				rm_temp: optNum(h.rm_temp),
+				rmc: optNum(h.rmc),
+				rmc_temp: optNum(h.rmc_temp),
+				filtrate_density: filtDenVal,
+				kcl_pct: optNum(h.kcl_pct),
+				barite: optBool(h.barite)
+			}
+		].sort((a, b) => a.top - b.top);
+		await saveCurrentTab();
+		statusMsg = 'Seeded default hole section from LAS header ✓';
 	}
 
 	let lastSyncedWellGen = -1;
@@ -132,16 +240,8 @@
 			df_elev: rig.value,
 			gl_elev: surf.offshore ? null : surf.glElev,
 			water_depth: surf.offshore ? surf.waterDepth : null,
-			bht: h.bht ?? null,
-			bht_unit: h.bht_unit || 'degC',
-			bit_size: h.bit_size ?? null,
-			rmf: h.rmf ?? null,
-			rmf_temp: h.rmf_temp ?? h.surface_temp ?? null,
-			mud_density: h.mud_density ?? null,
-			mud_filtrate_salinity: h.mud_filtrate_salinity ?? null,
-			mud_filtrate_density: h.mud_filtrate_density ?? null,
-			mud_type: h.mud_type ?? '',
-			obm_base_density: h.obm_base_density ?? null
+			surface_temp: h.surface_temp ?? null,
+			seabed_temp_c: h.seabed_temp_c ?? null
 		};
 		showWellHeader = true;
 		editingWellHeader = true;
@@ -155,7 +255,9 @@
 				kb_elev: headerRigDatumVal,
 				df_elev: headerRigDatumVal,
 				water_depth: headerOffshoreMode ? headerDraft.water_depth : null,
-				gl_elev: headerOffshoreMode ? null : headerDraft.gl_elev
+				gl_elev: headerOffshoreMode ? null : headerDraft.gl_elev,
+				seabed_temp_c: headerOffshoreMode ? headerDraft.seabed_temp_c : null,
+				surface_temp: headerOffshoreMode ? null : headerDraft.surface_temp
 			};
 			await wellData.saveWellHeader(payload, true);
 			editingWellHeader = false;
@@ -177,9 +279,11 @@
 	let newHoleBitSize = $state<number | null>(8.5);
 	let newHoleMudType = $state<'WBM' | 'OBM' | 'SBM'>('WBM');
 	let newHoleMudWeight = $state<number | null>(9.5);
+	let newHoleBht = $state<number | null>(null);
 	let newHoleSalinity = $state<number | null>(30000);
 	let newHoleRmf = $state<number | null>(null);
 	let newHoleRmfTemp = $state<number | null>(null);
+	let newHoleFiltDen = $state<number | null>(null);
 	let newVal1 = $state<number | null>(0.2);
 	let newVal2 = $state<number | null>(100);
 	let newScalPc = $state<number | null>(15);
@@ -229,13 +333,14 @@
 		});
 	});
 
-	const HOLE_SECTION_COLS: GridColumn[] = [
+	const HOLE_SECTION_PRIMARY_COLS: GridColumn[] = [
 		{ key: 'name', label: 'Section', editable: true },
 		{ key: 'top', label: 'Top', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'bottom', label: 'Bottom', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'bit_size', label: 'Bit', unit: 'in', numeric: true, decimals: 3, editable: true },
 		{ key: 'mud_type', label: 'Mud', editable: true },
 		{ key: 'mud_weight', label: 'MW', unit: 'ppg', numeric: true, decimals: 2, editable: true },
+		{ key: 'bht', label: 'BHT', unit: '°C', numeric: true, decimals: 1, editable: true },
 		{
 			key: 'mud_salinity',
 			label: 'Salinity',
@@ -245,8 +350,32 @@
 			editable: true
 		},
 		{ key: 'rmf', label: 'Rmf', unit: 'Ωm', numeric: true, decimals: 3, editable: true },
-		{ key: 'rmf_temp', label: 'Rmf T', unit: '°C', numeric: true, decimals: 1, editable: true }
+		{ key: 'rmf_temp', label: 'Rmf T', unit: '°C', numeric: true, decimals: 1, editable: true },
+		{
+			key: 'filtrate_density',
+			label: 'Filt ρ',
+			unit: 'g/cc',
+			numeric: true,
+			decimals: 3,
+			editable: true
+		}
 	];
+
+	const HOLE_SECTION_EXTENDED_COLS: GridColumn[] = [
+		{ key: 'bht_depth', label: 'BHT Depth', unit: 'm', numeric: true, decimals: 1, editable: true },
+		{ key: 'rm', label: 'Rm', unit: 'Ωm', numeric: true, decimals: 3, editable: true },
+		{ key: 'rm_temp', label: 'Rm T', unit: '°C', numeric: true, decimals: 1, editable: true },
+		{ key: 'rmc', label: 'Rmc', unit: 'Ωm', numeric: true, decimals: 3, editable: true },
+		{ key: 'rmc_temp', label: 'Rmc T', unit: '°C', numeric: true, decimals: 1, editable: true },
+		{ key: 'kcl_pct', label: 'KCl', unit: '%', numeric: true, decimals: 1, editable: true },
+		{ key: 'barite', label: 'Barite', boolean: true, editable: true }
+	];
+
+	let holeSectionCols = $derived(
+		showExtendedHoleCols
+			? [...HOLE_SECTION_PRIMARY_COLS, ...HOLE_SECTION_EXTENDED_COLS]
+			: HOLE_SECTION_PRIMARY_COLS
+	);
 
 	const TOP_COLS: GridColumn[] = [
 		{ key: 'name', label: 'Formation / Zone', editable: true },
@@ -520,6 +649,9 @@
 				return;
 			}
 			const bsVal = optNum(newHoleBitSize);
+			const bhtVal = optNum(newHoleBht);
+			const topM = Math.min(t, b);
+			const botM = Math.max(t, b);
 			wellData.holeSections = [
 				...wellData.holeSections,
 				{
@@ -527,19 +659,29 @@
 					name:
 						newName.trim() ||
 						(bsVal != null ? `${bsVal}" Section` : `Section-${wellData.holeSections.length + 1}`),
-					top: Math.min(t, b),
-					bottom: Math.max(t, b),
+					top: topM,
+					bottom: botM,
 					bit_size: bsVal,
 					mud_type: (newHoleMudType || 'WBM').toUpperCase(),
 					mud_weight: optNum(newHoleMudWeight),
-					mud_salinity: optNum(newHoleSalinity),
-					rmf: optNum(newHoleRmf),
-					rmf_temp: optNum(newHoleRmfTemp)
+					mud_salinity: newHoleMudType === 'WBM' ? optNum(newHoleSalinity) : null,
+					rmf: newHoleMudType === 'WBM' ? optNum(newHoleRmf) : null,
+					rmf_temp: newHoleMudType === 'WBM' ? optNum(newHoleRmfTemp) : null,
+					bht: bhtVal,
+					bht_depth: bhtVal != null ? botM : null,
+					rm: null,
+					rm_temp: null,
+					rmc: null,
+					rmc_temp: null,
+					filtrate_density: optNum(newHoleFiltDen),
+					kcl_pct: null,
+					barite: null
 				}
 			].sort((a, b2) => a.top - b2.top);
 			newName = '';
 			newHoleTop = newHoleBottom;
 			newHoleBottom = null;
+			newHoleBht = null;
 			await saveCurrentTab();
 			return;
 		}
@@ -746,7 +888,18 @@
 						mud_weight: optNum(r.mud_weight ?? r.mw ?? r.mud_density),
 						mud_salinity: optNum(r.mud_salinity ?? r.salinity),
 						rmf: optNum(r.rmf),
-						rmf_temp: optNum(r.rmf_temp ?? r.rmf_temp_c)
+						rmf_temp: optNum(r.rmf_temp ?? r.rmf_temp_c),
+						bht: optNum(r.bht ?? r.bht_c),
+						bht_depth: optNum(r.bht_depth),
+						rm: optNum(r.rm),
+						rm_temp: optNum(r.rm_temp ?? r.rm_temp_c),
+						rmc: optNum(r.rmc),
+						rmc_temp: optNum(r.rmc_temp ?? r.rmc_temp_c),
+						filtrate_density: optNum(
+							r.filtrate_density ?? r.obm_base_density ?? r.mud_filtrate_density
+						),
+						kcl_pct: optNum(r.kcl_pct ?? r.kcl),
+						barite: optBool(r.barite)
 					};
 				})
 				.filter((s) => Number.isFinite(s.top) && Number.isFinite(s.bottom) && s.bottom > s.top);
@@ -916,7 +1069,16 @@
 							mud_weight: optNum(s.mud_weight),
 							mud_salinity: optNum(s.mud_salinity),
 							rmf: optNum(s.rmf),
-							rmf_temp: optNum(s.rmf_temp)
+							rmf_temp: optNum(s.rmf_temp),
+							bht: optNum(s.bht),
+							bht_depth: optNum(s.bht_depth),
+							rm: optNum(s.rm),
+							rm_temp: optNum(s.rm_temp),
+							rmc: optNum(s.rmc),
+							rmc_temp: optNum(s.rmc_temp),
+							filtrate_density: optNum(s.filtrate_density),
+							kcl_pct: optNum(s.kcl_pct),
+							barite: optBool(s.barite)
 						};
 					})
 					.filter((s) => s.bottom > s.top)
@@ -936,7 +1098,16 @@
 						mud_weight: s.mud_weight ?? null,
 						mud_salinity: s.mud_salinity ?? null,
 						rmf: s.rmf ?? null,
-						rmf_temp: s.rmf_temp ?? null
+						rmf_temp: s.rmf_temp ?? null,
+						bht: s.bht ?? null,
+						bht_depth: s.bht_depth ?? null,
+						rm: s.rm ?? null,
+						rm_temp: s.rm_temp ?? null,
+						rmc: s.rmc ?? null,
+						rmc_temp: s.rmc_temp ?? null,
+						filtrate_density: s.filtrate_density ?? null,
+						kcl_pct: s.kcl_pct ?? null,
+						barite: s.barite ?? null
 					}))
 				);
 			} else if (activeTab === 'tops') {
@@ -1426,30 +1597,19 @@
 						</div>
 						<div
 							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1"
+							title={hdrSurf.offshore
+								? 'Offshore seabed / mudline temperature boundary condition'
+								: 'Onshore mean annual surface temperature boundary condition'}
 						>
 							<div class="text-[9.5px] text-[var(--text-muted)]">
-								BHT / Bit Size / Rmf
+								{hdrSurf.offshore ? 'Seabed Temp' : 'Surface Temp'}
 							</div>
 							<div class="mono-num truncate font-semibold text-[var(--text-primary)]">
-								{hdr.bht != null ? `${hdr.bht}°` : '—'} • {hdr.bit_size != null
-									? `${hdr.bit_size}"`
-									: '—'} • {hdr.rmf != null
-									? `${hdr.rmf} Ωm${hdr.rmf_temp != null ? ` @ ${hdr.rmf_temp}°C` : ''}`
-									: '—'}
-							</div>
-						</div>
-						<div
-							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 col-span-2"
-						>
-							<div class="text-[9.5px] text-[var(--text-muted)]">
-								Mud Filtrate Density / Salinity / Type
-							</div>
-							<div class="mono-num truncate font-semibold text-[var(--text-primary)]">
-								{hdr.mud_filtrate_density != null
-									? `${fmtNum(hdr.mud_filtrate_density, 3)} g/cc`
-									: '—'} • {hdr.mud_filtrate_salinity != null
-									? `${fmtNum(hdr.mud_filtrate_salinity, 0)} ppm`
-									: '—'} • {hdr.mud_type ? hdr.mud_type : '—'}
+								{#if hdrSurf.offshore}
+									{hdr.seabed_temp_c != null ? `${hdr.seabed_temp_c} °C` : '4 °C (default)'}
+								{:else}
+									{hdr.surface_temp != null ? `${hdr.surface_temp} °C` : '—'}
+								{/if}
 							</div>
 						</div>
 					</div>
@@ -1695,143 +1855,38 @@
 									class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
 								/>
 							</label>
-							<label class="flex flex-col gap-0.5">
-								<span class="text-[9.5px] font-medium text-[var(--text-muted)]"
-									>BHT ({headerDraft.bht_unit || 'degC'})</span
-								>
-								<input
-									type="number"
-									step="0.1"
-									bind:value={headerDraft.bht}
-									class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
-								/>
-							</label>
-							<label class="flex flex-col gap-0.5">
-								<span class="text-[9.5px] font-medium text-[var(--text-muted)]"
-									>Bit Size (in)</span
-								>
-								<input
-									type="number"
-									step="0.125"
-									bind:value={headerDraft.bit_size}
-									class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
-								/>
-							</label>
-							<label class="flex flex-col gap-0.5">
-								<span class="text-[9.5px] font-medium text-[var(--text-muted)]"
-									>Rmf (ohm.m)</span
-								>
-								<input
-									type="number"
-									step="0.001"
-									min="0.001"
-									bind:value={headerDraft.rmf}
-									oninput={handleRmfInput}
-									placeholder="e.g. 0.5"
-									class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
-								/>
-							</label>
-							<label class="flex flex-col gap-0.5">
-								<span class="text-[9.5px] font-medium text-[var(--text-muted)]"
-									>Rmf Meas Temp (°C)</span
-								>
-								<input
-									type="number"
-									step="0.5"
-									bind:value={headerDraft.rmf_temp}
-									oninput={handleRmfInput}
-									placeholder="e.g. 20"
-									class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
-								/>
-							</label>
-							<label class="flex flex-col gap-0.5">
-								<div class="flex items-center justify-between">
-									<span class="text-[9.5px] font-medium text-[var(--text-muted)]"
-										>Mud Filtrate Salinity (ppm)</span
+							{#if headerOffshoreMode}
+								<label class="col-span-2 flex flex-col gap-0.5">
+									<span
+										class="text-[9.5px] font-medium text-[var(--text-muted)]"
+										title="Offshore seabed / mudline temperature (°C) anchoring the geothermal profile"
 									>
-									{#if derivedFiltrateSalinity != null}
-										<button
-											type="button"
-											onclick={() => {
-												headerDraft.mud_filtrate_salinity =
-													derivedFiltrateSalinity;
-											}}
-											class="cursor-pointer text-[9px] font-semibold text-blue-600 hover:text-blue-800 hover:underline"
-											title="Set salinity to Bateman-Konen equivalent from Rmf"
-										>
-											⚡ Calc ({derivedFiltrateSalinity.toLocaleString()})
-										</button>
-									{/if}
-								</div>
-								<input
-									type="number"
-									min="0"
-									step="1000"
-									bind:value={headerDraft.mud_filtrate_salinity}
-									class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
-								/>
-							</label>
-							<label class="flex flex-col gap-0.5">
-								<span class="text-[9.5px] font-medium text-[var(--text-muted)]"
-									>Mud Filtrate Density (g/cc)</span
-								>
-								<input
-									type="number"
-									min="0.1"
-									max="2"
-									step="0.01"
-									bind:value={headerDraft.mud_filtrate_density}
-									class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
-								/>
-							</label>
-							<label class="flex flex-col gap-0.5">
-								<span class="text-[9.5px] font-medium text-[var(--text-muted)]"
-									>Mud Type</span
-								>
-								<select
-									bind:value={headerDraft.mud_type}
-									class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
-								>
-									<option value="">—</option>
-									<option value="WBM">WBM (Water-Based)</option>
-									<option value="OBM">OBM (Oil-Based)</option>
-									<option value="SBM">SBM (Synthetic-Based)</option>
-								</select>
-							</label>
-							<label class="flex flex-col gap-0.5 col-span-2">
-								<span class="text-[9.5px] font-medium text-[var(--text-muted)]"
-									>OBM Base Oil Density (g/cc)</span
-								>
-								<input
-									type="number"
-									min="0.65"
-									max="0.95"
-									step="0.01"
-									bind:value={headerDraft.obm_base_density}
-									class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
-								/>
-							</label>
-							{#if filtrateQcWarning}
-								<div
-									class="col-span-2 flex items-start justify-between gap-1.5 rounded-xs border border-amber-300 bg-amber-50 px-2 py-1 text-[10px] text-amber-900"
-								>
-									<div class="flex items-start gap-1">
-										<span class="font-bold">⚠️ QC:</span>
-										<span>{filtrateQcWarning}</span>
-									</div>
-									{#if derivedFiltrateSalinity != null && Number(headerDraft.mud_filtrate_salinity) !== derivedFiltrateSalinity}
-										<button
-											type="button"
-											onclick={() => {
-												headerDraft.mud_filtrate_salinity =
-													derivedFiltrateSalinity;
-											}}
-											class="shrink-0 cursor-pointer font-semibold text-blue-700 underline hover:text-blue-900"
-										>
-											Use {derivedFiltrateSalinity.toLocaleString()} ppm
-										</button>
-									{/if}
-								</div>
+										Seabed Temperature (°C)
+									</span>
+									<input
+										type="number"
+										step="0.5"
+										bind:value={headerDraft.seabed_temp_c}
+										placeholder="e.g. 4.0"
+										class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
+									/>
+								</label>
+							{:else}
+								<label class="col-span-2 flex flex-col gap-0.5">
+									<span
+										class="text-[9.5px] font-medium text-[var(--text-muted)]"
+										title="Onshore mean surface temperature (°C) anchoring the geothermal profile"
+									>
+										Surface Temperature (°C)
+									</span>
+									<input
+										type="number"
+										step="0.5"
+										bind:value={headerDraft.surface_temp}
+										placeholder="e.g. 20.0"
+										class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px]"
+									/>
+								</label>
 							{/if}
 						</div>
 						<div class="flex justify-end gap-1.5 pt-1">
@@ -1938,6 +1993,14 @@
 				bind:value={newHoleMudWeight}
 				class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
 			/>
+			<input
+				type="number"
+				step="0.5"
+				placeholder="BHT °C"
+				title="Bottom-Hole Temperature (°C)"
+				bind:value={newHoleBht}
+				class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
 			{#if newHoleMudType === 'WBM'}
 				<input
 					type="number"
@@ -1953,6 +2016,7 @@
 					placeholder="Rmf"
 					title="Mud Filtrate Resistivity Rmf (ohm.m)"
 					bind:value={newHoleRmf}
+					oninput={handleNewHoleRmfInput}
 					class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
 				/>
 				<input
@@ -1961,7 +2025,19 @@
 					placeholder="T°C"
 					title="Rmf Measurement Temp (°C)"
 					bind:value={newHoleRmfTemp}
+					oninput={handleNewHoleRmfInput}
 					class="mono-num h-6 w-12 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+				/>
+			{:else}
+				<input
+					type="number"
+					step="0.01"
+					min="0.6"
+					max="1.5"
+					placeholder="Filt ρ"
+					title="OBM / SBM Base Oil Filtrate Density (g/cc)"
+					bind:value={newHoleFiltDen}
+					class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
 				/>
 			{/if}
 		{:else if activeTab === 'tops' || activeTab === 'contacts'}
@@ -2202,7 +2278,51 @@
 		</button>
 	</div>
 
-	{#if activeTab === 'core'}
+	{#if activeTab === 'hole_sections'}
+		<div
+			class="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-app,#f8fafc)] px-2 py-1 text-[10px]"
+		>
+			<label class="inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+				<input
+					type="checkbox"
+					bind:checked={showExtendedHoleCols}
+					class="h-3 w-3 rounded-xs border-[var(--border-hairline)] accent-[var(--accent-primary)]"
+				/>
+				<span>Extended cols (BHT Depth, Rm, Rmc, KCl %, Barite)</span>
+			</label>
+			<button
+				type="button"
+				onclick={seedHoleSectionFromHeader}
+				title="Add a default hole section populated from LAS/DLIS header tags and curve depth span"
+				class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-50"
+			>
+				+ Seed from LAS Header
+			</button>
+		</div>
+		{#if holeSectionQcIssue}
+			<div
+				class="flex shrink-0 items-center justify-between gap-1.5 border-b border-amber-300 bg-amber-50 px-2 py-1 text-[10px] text-amber-900"
+			>
+				<div class="flex items-start gap-1">
+					<span class="font-bold">⚠️ QC:</span>
+					<span>{holeSectionQcIssue.message}</span>
+				</div>
+				{#if holeSectionQcIssue.derived != null}
+					<button
+						type="button"
+						onclick={() =>
+							applyDerivedSalinityToSection(
+								holeSectionQcIssue.idx,
+								holeSectionQcIssue.derived!
+							)}
+						class="shrink-0 cursor-pointer font-semibold text-blue-700 underline hover:text-blue-900"
+					>
+						Use {holeSectionQcIssue.derived.toLocaleString()} ppm
+					</button>
+				{/if}
+			</div>
+		{/if}
+	{:else if activeTab === 'core'}
 		<div class="shrink-0 border-b border-[var(--border-hairline)] p-1.5">
 			<CoreDepthShiftPanel defaultTarget="combined" />
 		</div>
@@ -2262,10 +2382,10 @@
 	<div class="min-h-0 flex-1">
 		{#if activeTab === 'hole_sections'}
 			<CompactDataGrid
-				columns={HOLE_SECTION_COLS}
+				columns={holeSectionCols}
 				bind:rows={wellData.holeSections}
 				editable={true}
-				emptyMessage='No hole sections defined. Add intervals above (Bit Size, Mud Type, MW, Salinity, Rmf) or paste from Excel to drive QAQC & Fluid Density.'
+				emptyMessage='No hole sections defined. Add intervals above (Bit Size, Mud Type, MW, BHT, Salinity, Rmf, Filt ρ), click "Seed from LAS Header", or paste from Excel.'
 				oncellchange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}

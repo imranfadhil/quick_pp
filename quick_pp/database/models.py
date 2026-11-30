@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import (
     JSON,
     REAL,
+    Boolean,
     CheckConstraint,
     ForeignKey,
     Integer,
@@ -332,6 +333,15 @@ class HoleSection(Base):
     mud_salinity: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # ppm
     rmf: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # ohm.m
     rmf_temp: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # degC
+    bht: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # degC
+    bht_depth: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # MD (log depth unit)
+    rm: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # ohm.m
+    rm_temp: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # degC
+    rmc: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # ohm.m
+    rmc_temp: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # degC
+    filtrate_density: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # g/cc (OBM/SBM base oil or WBM override)
+    kcl_pct: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # % KCl / potassium in mud
+    barite: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)  # barite-weighted mud flag
 
     well: Mapped["Well"] = relationship("Well", back_populates="hole_sections")
 

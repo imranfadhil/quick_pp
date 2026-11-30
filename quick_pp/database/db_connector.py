@@ -177,6 +177,7 @@ class DBConnector:
                         self._migrate_project_columns()
                         self._migrate_pressure_test_columns()
                         self._migrate_fluid_contact_columns()
+                        self._migrate_hole_section_columns()
                         self._migrate_unique_indices()
                     finally:
                         try:
@@ -190,6 +191,7 @@ class DBConnector:
                 self._migrate_project_columns()
                 self._migrate_pressure_test_columns()
                 self._migrate_fluid_contact_columns()
+                self._migrate_hole_section_columns()
                 self._migrate_unique_indices()
         except Exception as exc:
             if "readonly" in str(exc).lower() or os.environ.get(
@@ -319,6 +321,41 @@ class DBConnector:
                         conn.execute(
                             text(
                                 f'ALTER TABLE "pressure_tests" ADD COLUMN "{col_name}" {col_def}'
+                            )
+                        )
+        except Exception:
+            pass
+
+    def _migrate_hole_section_columns(self):
+        """Ensure existing `hole_sections` tables have extended mud-program & BHT columns
+        (bht, bht_depth, rm, rm_temp, rmc, rmc_temp, filtrate_density, kcl_pct, barite)."""
+        if DBConnector._engine is None:
+            return
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy import text
+
+        try:
+            inspector = sa_inspect(DBConnector._engine)
+            if not inspector.has_table("hole_sections"):
+                return
+            existing_cols = {c["name"] for c in inspector.get_columns("hole_sections")}
+            migrations = [
+                ("bht", "REAL"),
+                ("bht_depth", "REAL"),
+                ("rm", "REAL"),
+                ("rm_temp", "REAL"),
+                ("rmc", "REAL"),
+                ("rmc_temp", "REAL"),
+                ("filtrate_density", "REAL"),
+                ("kcl_pct", "REAL"),
+                ("barite", "BOOLEAN"),
+            ]
+            with DBConnector._engine.begin() as conn:
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "hole_sections" ADD COLUMN "{col_name}" {col_def}'
                             )
                         )
         except Exception:

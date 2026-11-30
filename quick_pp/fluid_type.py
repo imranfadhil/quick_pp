@@ -98,11 +98,12 @@ def obm_filtrate_density(
     Returns:
         np.ndarray: Downhole filtrate density in g/cc.
     """
-    if not np.isfinite(base_oil_density) or base_oil_density <= 0:
+    base_arr = np.asarray(base_oil_density, dtype=float)
+    if not np.all(np.isfinite(base_arr)) or np.any(base_arr <= 0):
         raise ValueError("base_oil_density must be a positive finite value.")
     temp = np.asarray(temp_c, dtype=float)
     pres = np.asarray(pressure_mpa, dtype=float)
-    rho_thermal = base_oil_density / (0.972 + 3.81e-4 * (temp + 17.78) ** 1.175)
+    rho_thermal = base_arr / (0.972 + 3.81e-4 * (temp + 17.78) ** 1.175)
     rho = (
         rho_thermal
         + (0.00277 * pres - 1.71e-7 * pres**3) * (rho_thermal - 1.15) ** 2

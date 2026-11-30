@@ -396,10 +396,35 @@
 	$effect(() => {
 		const gen = wellData.wellLoadGeneration;
 		const hdr = wellData.header || {};
-		if (gen !== lastLithoHeaderSyncGen && Object.keys(hdr).length > 0) {
+		if (gen !== lastLithoHeaderSyncGen && (Object.keys(hdr).length > 0 || wellData.holeSections.length > 0)) {
 			lastLithoHeaderSyncGen = gen;
 			if (!untrack(() => moduleParams.status['litho-poro']?.matched)) {
 				syncHeaderToLithoParams(hdr, workbench.lithoParams);
+				const deepest = [...wellData.holeSections].sort((a, b) => b.bottom - a.bottom)[0];
+				if (deepest) {
+					if (deepest.mud_type === 'OBM' || deepest.mud_type === 'SBM') {
+						workbench.lithoParams.fluidDensityMudType = 'OBM';
+					} else if (deepest.mud_type === 'WBM') {
+						workbench.lithoParams.fluidDensityMudType = 'WBM';
+					}
+					if (deepest.mud_salinity != null && Number.isFinite(deepest.mud_salinity)) {
+						workbench.lithoParams.fluidDensitySalinityPpm = deepest.mud_salinity;
+					}
+					if (deepest.rmf != null && Number.isFinite(deepest.rmf) && deepest.rmf > 0) {
+						workbench.lithoParams.fluidDensityRmf = deepest.rmf;
+					}
+					if (deepest.rmf_temp != null && Number.isFinite(deepest.rmf_temp)) {
+						workbench.lithoParams.fluidDensityRmfTempC = deepest.rmf_temp;
+					}
+					if (
+						deepest.filtrate_density != null &&
+						Number.isFinite(deepest.filtrate_density) &&
+						deepest.filtrate_density > 0 &&
+						(deepest.mud_type === 'OBM' || deepest.mud_type === 'SBM')
+					) {
+						workbench.lithoParams.fluidDensityObmBase = deepest.filtrate_density;
+					}
+				}
 			}
 		}
 	});
@@ -1128,6 +1153,14 @@
 											if (deepest.rmf_temp != null && Number.isFinite(deepest.rmf_temp)) {
 												workbench.lithoParams.fluidDensityRmfTempC = deepest.rmf_temp;
 											}
+											if (
+												deepest.filtrate_density != null &&
+												Number.isFinite(deepest.filtrate_density) &&
+												deepest.filtrate_density > 0 &&
+												(deepest.mud_type === 'OBM' || deepest.mud_type === 'SBM')
+											) {
+												workbench.lithoParams.fluidDensityObmBase = deepest.filtrate_density;
+											}
 										}
 										workbench.lithoParams.fluidDensityUseHoleSections = false;
 										executeLithoPoro(false);
@@ -1141,7 +1174,7 @@
 							</div>
 							{#if workbench.lithoParams.fluidDensityUseHoleSections}
 								<div class="text-[9.5px] text-emerald-900">
-									Using per-section mud system &amp; salinity/Rmf from <strong>Hole Sections</strong>; controls below act as fallback outside defined sections (or OBM base oil density).
+									Using per-section mud system, salinity/Rmf &amp; filtrate density from <strong>Hole Sections</strong>; controls below act as fallback outside defined sections.
 								</div>
 							{/if}
 						</div>
@@ -1167,7 +1200,7 @@
 						{/each}
 					</div>
 
-					{#if wellData.header?.mud_type || wellData.header?.mud_filtrate_density != null || wellData.header?.rmf != null || wellData.header?.mud_filtrate_salinity != null}
+					{#if wellData.holeSections.length === 0 && (wellData.header?.mud_type || wellData.header?.mud_filtrate_density != null || wellData.header?.rmf != null || wellData.header?.mud_filtrate_salinity != null)}
 						<div
 							class="mt-1.5 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px] text-[var(--text-secondary)]"
 						>

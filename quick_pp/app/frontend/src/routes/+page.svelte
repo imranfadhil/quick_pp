@@ -847,7 +847,8 @@
 					config: wellData.config,
 					survey: wellData.survey,
 					pressureTests: wellData.pressureTests,
-					tops: wellData.tops
+					tops: wellData.tops,
+					holeSections: wellData.holeSections
 				}).summary;
 				if (tp.tableKind === 'mdt') {
 					const pDec = workbench.presPlotUnit === 'MPa' ? 2 : 1;

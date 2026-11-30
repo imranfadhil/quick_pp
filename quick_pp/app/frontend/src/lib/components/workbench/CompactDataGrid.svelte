@@ -9,6 +9,7 @@
 		label: string;
 		unit?: string;
 		numeric?: boolean;
+		boolean?: boolean;
 		decimals?: number;
 		editable?: boolean;
 		width?: string;
@@ -164,6 +165,7 @@
 
 	function startEdit(rowIdx: number, col: GridColumn) {
 		if (!editable && !col.editable) return;
+		if (col.boolean) return;
 		editingCell = { row: rowIdx, key: col.key };
 		const cur = rows[rowIdx]?.[col.key];
 		editDepthUnit = depthDisplay.unit;
@@ -240,7 +242,13 @@
 			const obj: Record<string, any> = {};
 			columns.forEach((col, cIdx) => {
 				const cellVal = cells[cIdx] ?? '';
-				if (col.numeric) {
+				if (col.boolean) {
+					const s = String(cellVal).trim().toLowerCase();
+					if (s === '') obj[col.key] = null;
+					else if (['1', 'true', 'yes', 'y', 't', 'barite'].includes(s)) obj[col.key] = true;
+					else if (['0', 'false', 'no', 'n', 'f'].includes(s)) obj[col.key] = false;
+					else obj[col.key] = null;
+				} else if (col.numeric) {
 					const n = parseFloat(cellVal);
 					obj[col.key] = Number.isFinite(n)
 						? (col.unit === 'm' ? depthToMeters(n, depthDisplay.unit) : n)
@@ -422,13 +430,31 @@
 									editingCell?.row === rIdx && editingCell?.key === col.key}
 								<td
 									ondblclick={() => startEdit(rIdx, col)}
-									class="h-7 px-2 py-0.5 whitespace-nowrap border-r border-[var(--border-hairline)] last:border-r-0 {col.numeric
-										? 'mono-num text-right'
-										: 'text-left font-medium'} {isSticky
+									class="h-7 px-2 py-0.5 whitespace-nowrap border-r border-[var(--border-hairline)] last:border-r-0 {col.boolean
+										? 'text-center'
+										: col.numeric
+											? 'mono-num text-right'
+											: 'text-left font-medium'} {isSticky
 										? 'sticky left-0 z-10 bg-[var(--bg-surface)]'
 										: ''}"
 								>
-									{#if isEditing}
+									{#if col.boolean}
+										<input
+											type="checkbox"
+											checked={Boolean(row[col.key])}
+											disabled={!editable && !col.editable}
+											onclick={(e) => {
+												e.stopPropagation();
+												const nextVal = !Boolean(row[col.key]);
+												if (rows[rIdx]) {
+													rows[rIdx] = { ...rows[rIdx], [col.key]: nextVal };
+													oncellchange?.(rIdx, col.key, nextVal);
+												}
+											}}
+											aria-label={col.label}
+											class="h-3.5 w-3.5 cursor-pointer rounded-xs border-[var(--border-hairline)] accent-[var(--accent-primary)]"
+										/>
+									{:else if isEditing}
 										<!-- svelte-ignore a11y_autofocus -->
 										<input
 											autofocus
