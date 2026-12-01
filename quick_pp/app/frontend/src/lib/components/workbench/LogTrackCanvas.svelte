@@ -17,7 +17,7 @@
 		type LithologyTrackSpec
 	} from '$lib/utils/petrophysicsColors';
 	import { fmtNum, fmtPerm } from '$lib/utils/formatters';
-	import { depthAxisTicks, depthFromMeters } from '$lib/utils/depthUnits';
+	import { depthAxisTicks, depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { scaleLithologyForPlot, stackFluidPoreVolumes } from '$lib/utils/lithologyPlot';
 	import {
 		buildMobilityPoints,
@@ -25,6 +25,29 @@
 		PERMEABILITY_TRACK_RANGE
 	} from '$lib/utils/mobility';
 	import { POROSITY_TRACK_RANGE, TRACK_LAYOUT } from '$lib/utils/trackLayout';
+	import WellPlotExportPanel from './WellPlotExportPanel.svelte';
+	import quickPpLogo from '$lib/assets/logo.png';
+	import { authState } from '$lib/state/auth.svelte';
+	import {
+		PLOT_MARGIN,
+		STATIC_EXPORT_WIDTH,
+		blockToImage,
+		buildExportHeaderBlock,
+		buildGutterDecor,
+		buildHtmlDepthAxis,
+		buildInteractiveHtml,
+		collectPageCss,
+		composeStaticPng,
+		computeStaticSize,
+		downloadBlob,
+		logoToDataUrl,
+		makeStepTickFn,
+		measureBlock,
+		sanitizeFilename,
+		scaleDepthStep,
+		type ExportRequest
+	} from '$lib/utils/wellPlotExport';
+	import type { DepthTickFn } from '$lib/utils/wellPlotExport';
 
 	let plotContainer = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
@@ -3719,8 +3742,11 @@
 		pct: number;
 	}
 
-	let depthGutterTicks = $derived.by(() => {
-		const [d0, d1] = yRange;
+	function computeDepthGutterTicks(
+		range: readonly [number, number],
+		tickFn: DepthTickFn = depthAxisTicks
+	) {
+		const [d0, d1] = range;
 		if (!Number.isFinite(d0) || !Number.isFinite(d1) || d0 === d1) {
 			return {
 				primary: [] as GutterTick[],
@@ -3742,7 +3768,7 @@
 		}
 
 		// 1. Primary Ticks
-		const primaryAxis = depthAxisTicks([viewMin, viewMax], unit);
+		const primaryAxis = tickFn([viewMin, viewMax], unit);
 		const primaryTicks: GutterTick[] = [];
 		const primaryMinor: number[] = [];
 
@@ -3798,7 +3824,7 @@
 			}
 
 			if (Number.isFinite(secMinM) && Number.isFinite(secMaxM) && secMaxM > secMinM) {
-				const secAxis = depthAxisTicks([secMinM, secMaxM], unit);
+				const secAxis = tickFn([secMinM, secMaxM], unit);
 				for (let j = 0; j < secAxis.tickvals.length; j++) {
 					const secValM = secAxis.tickvals[j];
 					const primEquivM =
@@ -3817,7 +3843,240 @@
 		}
 
 		return { primary: primaryTicks, primaryMinor, secondary: secondaryTicks };
+	}
+
+	let depthGutterTicks = $derived.by(() => computeDepthGutterTicks(yRange));
+
+	// ---- Export (PNG / interactive HTML) ----
+	let headerEl = $state<HTMLElement | null>(null);
+	let exportBusy = $state(false);
+	let exportError = $state('');
+	let exportCurrentRange = $derived<[number, number]>([
+		Math.min(yRange[0], yRange[1]),
+		Math.max(yRange[0], yRange[1])
+	]);
+	let exportFullRange = $derived.by<[number, number]>(() => {
+		const r = getDefaultDepthRange();
+		return [Math.min(r[0], r[1]), Math.max(r[0], r[1])];
 	});
+	let exportFitPlotHeight = $derived(
+		Math.max(
+			100,
+			(plotContainer?.clientHeight ?? 800) - PLOT_MARGIN.t - PLOT_MARGIN.b
+		)
+	);
+
+	/** Fluid contacts are an HTML overlay in the app, so redraw them as Plotly shapes for export. */
+	function exportContactDecor(top: number, bottom: number) {
+		const shapes: any[] = [];
+		const annotations: any[] = [];
+		if (!workbench.logShowContacts) return { shapes, annotations };
+		for (const contact of wellData.contacts) {
+			const plotD =
+				effectiveDepthIndex === 'TVDSS' ? contact.depth : tvdssToMd(contact.depth);
+			if (!Number.isFinite(plotD) || plotD < top || plotD > bottom) continue;
+			shapes.push({
+				type: 'line',
+				xref: 'paper',
+				yref: 'y',
+				x0: 0,
+				x1: 1,
+				y0: plotD,
+				y1: plotD,
+				line: { color: 'rgba(225, 29, 72, 0.9)', width: 2, dash: 'dot' },
+				layer: 'above'
+			});
+			annotations.push({
+				xref: 'paper',
+				yref: 'y',
+				x: 0.997,
+				y: plotD,
+				xanchor: 'right',
+				yanchor: 'bottom',
+				text: `◆ ${contact.type} (${formatLogDepth(contact.depth)})`,
+				showarrow: false,
+				captureevents: false,
+				font: { family: 'JetBrains Mono, monospace', size: 9, color: '#9F1239' },
+				bgcolor: 'rgba(255, 241, 242, 0.95)',
+				bordercolor: '#FECDD3',
+				borderwidth: 1,
+				borderpad: 1.5
+			});
+		}
+		return { shapes, annotations };
+	}
+
+	async function runWellPlotExport(req: ExportRequest) {
+		if (!PlotlyLib || !plotContainer || !headerEl) return;
+		exportBusy = true;
+		exportError = '';
+		try {
+			const { traces, layout } = untrack(() => buildTracesAndLayout());
+			if (!traces.length) throw new Error('Nothing to export: no visible data.');
+
+			// 1. Resolve the depth range in plot units (meters), top < bottom.
+			const full = untrack(() => getDefaultDepthRange());
+			const fullTop = Math.min(full[0], full[1]);
+			const fullBottom = Math.max(full[0], full[1]);
+			let top: number;
+			let bottom: number;
+			if (req.rangeMode === 'full') {
+				[top, bottom] = [fullTop, fullBottom];
+			} else if (req.rangeMode === 'custom') {
+				const t = depthToMeters(req.customTop ?? NaN, depthDisplay.unit);
+				const b = depthToMeters(req.customBottom ?? NaN, depthDisplay.unit);
+				if (!Number.isFinite(t) || !Number.isFinite(b) || b <= t) {
+					throw new Error('Invalid top / bottom depth.');
+				}
+				top = Math.max(fullTop, t);
+				bottom = Math.min(fullBottom, b);
+				if (bottom <= top) throw new Error('Top / bottom is outside the well interval.');
+			} else {
+				top = Math.min(yRange[0], yRange[1]);
+				bottom = Math.max(yRange[0], yRange[1]);
+			}
+			const span = bottom - top;
+			if (!Number.isFinite(span) || span <= 0) throw new Error('Empty depth range.');
+
+			const unit = depthDisplay.unit;
+			const well = workbench.wellId ?? 'well';
+			const rangeText = `${depthFromMeters(top, unit).toFixed(1)}–${depthFromMeters(bottom, unit).toFixed(1)} ${unit}`;
+			const now = new Date();
+			const pad2 = (n: number) => String(n).padStart(2, '0');
+			const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+			const logoSrc = await logoToDataUrl(quickPpLogo);
+			const projectName =
+				projectData.projects.find(
+					(p) => String(p.project_id) === String(workbench.projectId)
+				)?.name ??
+				projectData.summary?.name ??
+				undefined;
+			const exporter =
+				authState.user?.full_name?.trim() || authState.user?.username || undefined;
+			const makeTitle = (scaleLabel: string) => ({
+				project: projectName,
+				main: well,
+				fields: [
+					{ label: `Interval (${effectiveDepthIndex})`, value: rangeText },
+					{ label: 'Scale', value: scaleLabel }
+				],
+				exportedBy: exporter,
+				exportedAt: stamp,
+				version: authState.appVersion || undefined,
+				logoSrc
+			});
+			const baseName = sanitizeFilename(
+				`${well}_${effectiveDepthIndex}_${depthFromMeters(top, unit).toFixed(0)}-${depthFromMeters(bottom, unit).toFixed(0)}${unit}`
+			);
+			const css = collectPageCss();
+			const contacts = exportContactDecor(top, bottom);
+			const viewRange: [number, number] = [bottom, top]; // reversed: shallow at the top
+			const stdMargin = { r: PLOT_MARGIN.r, t: PLOT_MARGIN.t, b: PLOT_MARGIN.b, autoexpand: false };
+
+			if (req.format === 'png') {
+				const gutterW = depthGutterWidth;
+				const width = STATIC_EXPORT_WIDTH;
+				const header = buildExportHeaderBlock({
+					headerEl,
+					width,
+					gutterWidth: gutterW,
+					rightPad: PLOT_MARGIN.r,
+					collapseDual: false,
+					title: makeTitle(req.scaleDenominator ? `1:${req.scaleDenominator}` : 'Fit to screen')
+				});
+				const headerHeight = measureBlock(header, width);
+				const size = computeStaticSize({
+					spanM: span,
+					scaleDenominator: req.scaleDenominator,
+					fitPlotHeightPx: exportFitPlotHeight,
+					dpi: req.dpi,
+					headerHeightPx: headerHeight
+				});
+				if (!size.ok) throw new Error(size.reason);
+
+				const tickFn: DepthTickFn = req.scaleDenominator
+					? makeStepTickFn(scaleDepthStep(req.scaleDenominator, unit))
+					: depthAxisTicks;
+				const gutterTicks = untrack(() => computeDepthGutterTicks(viewRange, tickFn));
+				const gutter = buildGutterDecor(gutterTicks, showDualDepth, gutterW);
+				const exportLayout = {
+					...layout,
+					autosize: false,
+					width,
+					height: size.plotCssHeight,
+					margin: { l: gutterW, ...stdMargin },
+					yaxis: {
+						...layout.yaxis,
+						range: viewRange,
+						tickmode: 'array',
+						...tickFn(viewRange, unit)
+					},
+					shapes: [...(layout.shapes ?? []), ...gutter.shapes, ...contacts.shapes],
+					annotations: [
+						...(layout.annotations ?? []),
+						...gutter.annotations,
+						...contacts.annotations
+					]
+				};
+
+				const headerImg = await blockToImage(header, width, headerHeight, css);
+				const plotDataUrl: string = await PlotlyLib.toImage(
+					{ data: traces, layout: exportLayout },
+					{ format: 'png', width, height: size.plotCssHeight, scale: size.pixelRatio }
+				);
+				const blob = await composeStaticPng({
+					headerImg,
+					headerHeight,
+					plotDataUrl,
+					cssWidth: width,
+					plotCssHeight: size.plotCssHeight,
+					pixelRatio: size.pixelRatio
+				});
+				const scaleTag = req.scaleDenominator ? `_1to${req.scaleDenominator}` : '';
+				downloadBlob(blob, `${baseName}${scaleTag}.png`);
+			} else {
+				const gutterW = 56;
+				const width = Math.max(900, plotContainer.clientWidth + 0);
+				const height = Math.max(500, plotContainer.clientHeight);
+				const header = buildExportHeaderBlock({
+					headerEl,
+					width,
+					gutterWidth: gutterW,
+					rightPad: PLOT_MARGIN.r,
+					collapseDual: true,
+					title: makeTitle('Interactive')
+				});
+				const exportLayout = {
+					...layout,
+					autosize: false,
+					width,
+					height,
+					margin: { l: gutterW, ...stdMargin },
+					yaxis: buildHtmlDepthAxis(layout.yaxis ?? {}, viewRange, [fullBottom, fullTop], unit),
+					shapes: [...(layout.shapes ?? []), ...contacts.shapes],
+					annotations: [...(layout.annotations ?? []), ...contacts.annotations]
+				};
+				const plotlyModule: any = await import('plotly.js-dist-min/plotly.min.js?raw');
+				const html = buildInteractiveHtml({
+					title: `${well} well log`,
+					css,
+					headerBlock: header,
+					width,
+					height,
+					plotlySource: plotlyModule.default as string,
+					data: traces,
+					layout: exportLayout,
+					imageFilename: baseName
+				});
+				downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), `${baseName}.html`);
+			}
+		} catch (err) {
+			console.error('Well plot export failed', err);
+			exportError = err instanceof Error ? err.message : String(err);
+		} finally {
+			exportBusy = false;
+		}
+	}
 
 	// Convert a depth interval [top, bottom] to clipped CSS { topPct, heightPct } inside [0, 100]%
 	function intervalToOverlayBox(
@@ -4329,6 +4588,17 @@
 			>
 				{intervalSelectMode ? 'Selecting Interval (Drag)' : 'Select Interval'}
 			</button>
+			<WellPlotExportPanel
+				unit={depthDisplay.unit}
+				indexLabel={effectiveDepthIndex}
+				currentRange={exportCurrentRange}
+				fullRange={exportFullRange}
+				fitPlotHeightPx={exportFitPlotHeight}
+				disabled={!plotReady || wellData.isLoading}
+				busy={exportBusy}
+				error={exportError}
+				onexport={runWellPlotExport}
+			/>
 			<button
 				type="button"
 				onclick={resetZoom}
@@ -4341,6 +4611,7 @@
 
 	<!-- Vertically Stacked Petrophysical Track Scale Headers (aligned with Plotly track domains) -->
 	<div
+		bind:this={headerEl}
 		style="padding-left: {plotAreaLeft}px; padding-right: {plotAreaRight}px;"
 		class="relative flex shrink-0 items-stretch border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[9px] leading-tight"
 	>
