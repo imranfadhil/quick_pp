@@ -895,7 +895,7 @@ def leverett_j(pc, ift, theta, perm, phit):
         float or np.ndarray: Leverett J value.
     """
     return (
-        0.21665
+        Config.LEVERETT_J_CONST
         * pc
         / (ift * abs(np.cos(np.radians(theta))))
         * (np.maximum(perm, 0.0) / np.maximum(phit, 1e-6)) ** (0.5)
@@ -1059,7 +1059,7 @@ def calc_pseudo_j(
        where $c_{\\text{unit}} = 0.433$ psi/ft (imperial) or $0.433 \\times 3.28084$ psi/m (metric).
     3. Pseudo-J formulation:
        - ``'leverett_pc'`` (default, dimensionless, directly comparable to lab SCAL Leverett-J):
-         $$J_{\\text{pseudo}} = 0.21665 \\cdot \\frac{P_c}{\\sigma |\\cos\\theta|} \\sqrt{\\frac{k}{\\phi}}$$
+         $$J_{\\text{pseudo}} = 0.2166 \\cdot \\frac{P_c}{\\sigma |\\cos\\theta|} \\sqrt{\\frac{k}{\\phi}}$$
        - ``'height'`` (simplified single-fluid-leg form, omitting $\\Delta\\rho$ and $\\sigma\\cos\\theta$):
          $$J_{\\text{pseudo}} = h \\sqrt{\\frac{k}{\\phi}}$$
 
@@ -1120,7 +1120,11 @@ def calc_pseudo_j(
         cos_theta = np.maximum(
             np.abs(np.cos(np.radians(np.asarray(theta, dtype=float)))), 1e-6
         )
-        j_val = np.where(valid, 0.21665 * pc / (ift_arr * cos_theta) * sqrt_kp, np.nan)
+        j_val = np.where(
+            valid,
+            Config.LEVERETT_J_CONST * pc / (ift_arr * cos_theta) * sqrt_kp,
+            np.nan,
+        )
 
     if is_scalar:
         return float(j_val)
@@ -1436,7 +1440,7 @@ def sw_shf_choo(perm, phit, phie, depth, fwl, ift, theta, gw, ghc, b0=0.4):
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         shf = 10 ** ((2 * b0 - 1) * np.log10(1 + swb**-1) + np.log10(1 + swb)) / (
             (
-                0.2166
+                Config.LEVERETT_J_CONST
                 * (pc / (ift * abs(np.cos(np.radians(theta)))))
                 * (perm / phit) ** (0.5)
             )

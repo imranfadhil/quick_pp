@@ -2698,7 +2698,7 @@ def generate_shf_j_function_plot(
                 valid_j = np.isfinite(j_pts) & (j_pts > 0.1) & (j_pts < 1e6)
             else:
                 pc_psi = 0.433 * d_rho * h_pts * 3.28084
-                j_pts = 0.21665 * (pc_psi / sigma_cos) * np.sqrt(k_pts / phi_pts)
+                j_pts = Config.LEVERETT_J_CONST * (pc_psi / sigma_cos) * np.sqrt(k_pts / phi_pts)
                 valid_j = np.isfinite(j_pts) & (j_pts > 0.01) & (j_pts < 25.0)
             if valid_j.sum() >= 5:
                 sub_n = min(int(valid_j.sum()), 400)

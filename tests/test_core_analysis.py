@@ -281,7 +281,7 @@ def test_core_fitting_and_transforms():
     assert swn[-1] == 1.0
 
     j_calc = leverett_j(pc=10.0, ift=30.0, theta=0.0, perm=100.0, phit=0.25)
-    np.testing.assert_allclose(j_calc, 0.21665 * (10.0 / 30.0) * 20.0, rtol=1e-5)
+    np.testing.assert_allclose(j_calc, 0.2166 * (10.0 / 30.0) * 20.0, rtol=1e-5)
 
     sh_sw = skelt_harrison_func(h=100.0, a=0.8, b=50.0, c=1.5, d=5.0)
     assert 0.0 < sh_sw < 1.0

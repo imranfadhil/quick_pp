@@ -15,6 +15,7 @@ import pandas as pd
 from tqdm import tqdm
 
 from quick_pp import logger
+from quick_pp.config import Config
 from quick_pp.utils import min_max_line, remove_outliers
 
 plt.style.use("seaborn-v0_8-paper")
@@ -1829,7 +1830,7 @@ def predict_sw_shm(
         ift_arr = np.broadcast_to(np.asarray(ift, dtype=float), (n,))
         denom = np.maximum(ift_arr * abs(np.cos(np.radians(theta))), 1e-9)
         j_val = (
-            0.21665
+            Config.LEVERETT_J_CONST
             * (pc / denom)
             * np.sqrt(np.maximum(perm_arr, 0.0) / np.maximum(phit_arr, 1e-6))
         )
@@ -1945,7 +1946,7 @@ def analyze_transition_zone(
         a = max(float(p.get("a", 0.15)), 1e-6)
         b = max(abs(float(p.get("b", 1.5))), 1e-3)
         denom = float(ift_rep) * abs(np.cos(np.radians(theta)))
-        rqi_term = 0.21665 * np.sqrt(perm_rep / phi_rep)
+        rqi_term = Config.LEVERETT_J_CONST * np.sqrt(perm_rep / phi_rep)
 
         # Entry capillary pressure at Swn = 1.0 -> J_entry = a
         pce = (a * denom) / max(rqi_term, 1e-9)

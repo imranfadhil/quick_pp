@@ -13,6 +13,12 @@ of default values without altering the core logic of the functions.
 class Config:
     """A class to hold static configuration data for the quick_pp library."""
 
+    # Leverett J-function unit-conversion constant for field units, so that J is dimensionless:
+    #   J = LEVERETT_J_CONST * Pc[psi] / (sigma[dyne/cm] * |cos(theta)|) * sqrt(k[mD] / phi[frac])
+    # Derived from 1 psi = 68947.57 dyne/cm^2 and sqrt(1 mD) = sqrt(9.869233e-12 cm^2) = 3.14157e-6 cm.
+    # It already contains the RQI 0.0314 (sqrt(mD) -> um) factor; do NOT apply 0.0314 on top of it.
+    LEVERETT_J_CONST = 0.2166
+
     # Default cutoffs for reservoir summary calculations
     RESSUM_CUTOFFS = {"VSHALE": 0.4, "PHIT": 0.05, "SWT": 0.95}
 

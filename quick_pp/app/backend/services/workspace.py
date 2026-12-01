@@ -3128,7 +3128,7 @@ class WorkspaceShfRequest(BaseModel):
     )
     pseudo_j_form: str = Field(
         "leverett_pc",
-        description="Pseudo-J formulation: 'leverett_pc' (0.21665 * Pc/(sigma*cos(theta)) * sqrt(k/phi)) or 'height' (h * sqrt(k/phi))",
+        description="Pseudo-J formulation: 'leverett_pc' (0.2166 * Pc/(sigma*cos(theta)) * sqrt(k/phi)) or 'height' (h * sqrt(k/phi))",
     )
     pseudo_j_pair: str = Field(
         "phie_swe",
@@ -13566,14 +13566,14 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         # Compute Leverett-J from reservoir-converted Pc with the reservoir IFT/θ.
                         #
                         # J is dimensionless and fluid-system invariant:
-                        #   J = 0.21665 * Pc_res / (sigma_res * |cos(theta_res)|) * sqrt(k/phi)
-                        #     = 0.21665 * Pc_lab / (sigma_lab * |cos(theta_lab)|) * sqrt(k/phi)
+                        #   J = Config.LEVERETT_J_CONST * Pc_res / (sigma_res * |cos(theta_res)|) * sqrt(k/phi)
+                        #     = Config.LEVERETT_J_CONST * Pc_lab / (sigma_lab * |cos(theta_lab)|) * sqrt(k/phi)
                         #
                         # Using the reservoir-converted Pc (pc_v) with req.ift / req.theta ensures
                         # the SCAL calibration basis is identical to the SHF evaluation basis used
                         # in sw_shf_leverett_j(), regardless of the lab experiment type (air-brine,
                         # MICP, lab-oil/brine).  sw_shf_leverett_j() computes:
-                        #   J_shf = 0.21665 * Pc_reservoir / (req.ift * |cos(req.theta)|) * sqrt(k/phi)
+                        #   J_shf = Config.LEVERETT_J_CONST * Pc_reservoir / (req.ift * |cos(req.theta)|) * sqrt(k/phi)
                         # so using the same req.ift/theta here makes the two J spaces identical and
                         # Swn = (a / J_shf)^(1/b) gives physically consistent Sw predictions.
                         j_v = float(leverett_j(pc_v, req.ift, req.theta, cperm, cpore))
@@ -13664,7 +13664,7 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     noise = 1.0 + 0.03 * ((-1.0) ** idx_pt)
                     j_v = float(j_a * (swn_v ** (-j_b)) * noise)
                     pc_v = float(
-                        max((j_v * req.ift * cos_t) / (0.2166 * sqrt_kp), 0.05)
+                        max((j_v * req.ift * cos_t) / (Config.LEVERETT_J_CONST * sqrt_kp), 0.05)
                     )
                     sw_v = float(np.clip(swirr + swn_v * (1.0 - swirr), 0.02, 0.99))
                     h_v = float(pc_v / grad_psi)
@@ -23215,7 +23215,7 @@ def workspace_multi_well_volumetrics(
                     1.0, shf_ift_default * math.cos(math.radians(shf_theta_default))
                 )
                 sqrt_k_phi = np.sqrt(k_samples / poro_arr)[:, None]
-                J_matrix = 0.21645 * (Pc_matrix / sigma_cos) * sqrt_k_phi
+                J_matrix = Config.LEVERETT_J_CONST * (Pc_matrix / sigma_cos) * sqrt_k_phi
 
                 b_abs = max(0.05, abs(shf_b_default))
                 a_val = max(1e-4, shf_a_default)
@@ -23237,7 +23237,7 @@ def workspace_multi_well_volumetrics(
                 p50_phi = float(np.median(poro_arr))
                 p50_H = np.maximum(0.0, abs(p50_fwl - z_crest) * (1.0 - xi))
                 p50_Pc = p50_H * delta_rho * conv
-                p50_J = 0.21645 * (p50_Pc / sigma_cos) * math.sqrt(p50_k / p50_phi)
+                p50_J = Config.LEVERETT_J_CONST * (p50_Pc / sigma_cos) * math.sqrt(p50_k / p50_phi)
                 with np.errstate(divide="ignore", invalid="ignore"):
                     p50_swn = np.where(
                         (p50_J > 1e-4) & (p50_H > 0),
