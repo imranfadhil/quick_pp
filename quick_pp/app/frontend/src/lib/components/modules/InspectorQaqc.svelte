@@ -1056,7 +1056,7 @@
 					rugosity_window: Math.round(bp.rugosityWindow),
 					rhob_trend_factor: bp.rhobTrendFactor,
 					cali_spike_threshold: bp.caliSpikeThreshold,
-					cali_deriv_threshold: bp.caliDerivThreshold > 0 ? bp.caliDerivThreshold : null,
+					cali_deriv_threshold: bp.caliDerivThreshold > 0 ? bp.caliDerivThreshold : 0,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
 					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,

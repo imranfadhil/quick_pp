@@ -1741,6 +1741,12 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
         description="Depth-normalized |d(CALI)/d(DEPTH)| rugosity threshold (in/depth-unit); 0 disables",
     )
 
+    @field_validator("cali_deriv_threshold", mode="before")
+    @classmethod
+    def _none_deriv_threshold_disables(cls, value: Any) -> Any:
+        # Clients send null when the derivative check is off; treat as disabled.
+        return 0.0 if value is None else value
+
 
 class GammaParameters(BaseModel):
     gamma_source: str = Field("GR", description="GR, CGR curve, or derived_cgr")

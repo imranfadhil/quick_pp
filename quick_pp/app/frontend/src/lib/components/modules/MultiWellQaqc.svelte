@@ -322,7 +322,7 @@
 					rugosity_window: Math.round(bp.rugosityWindow),
 					rhob_trend_factor: bp.rhobTrendFactor,
 					cali_spike_threshold: bp.caliSpikeThreshold,
-					cali_deriv_threshold: bp.caliDerivThreshold > 0 ? bp.caliDerivThreshold : null,
+					cali_deriv_threshold: bp.caliDerivThreshold > 0 ? bp.caliDerivThreshold : 0,
 					save: persist
 				}
 			);
