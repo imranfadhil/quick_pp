@@ -605,6 +605,42 @@ def neu_den_xplot_hc_correction(
     return nphi_corrected, rhob_corrected, flag.astype(float)
 
 
+def estimate_hc_hydrogen_index(rho_hc, fluid_type: str = "auto"):
+    """Estimate the hydrocarbon hydrogen index (HI) from true HC density.
+
+    Uses the Gaymard & Poupon (1968) two-regime linear simplification:
+
+    * gas: ``HI = 2.2 * rho_hc``
+    * oil: ``HI = rho_hc + 0.3`` (capped at 1.05)
+
+    With ``fluid_type="auto"`` the regime is chosen by density (gas when
+    ``rho_hc <= 0.25`` g/cc). Both regimes give 0.55 at 0.25 g/cc, so the auto
+    switch is continuous. ``"gas"`` or ``"oil"`` force a regime, which matters
+    for dense gas / light condensate (about 0.25-0.4 g/cc) where density alone
+    is ambiguous.
+
+    Args:
+        rho_hc (float or np.ndarray): True (not apparent) HC density in g/cc.
+        fluid_type (str, optional): ``"auto"``, ``"gas"`` or ``"oil"``. Defaults to ``"auto"``.
+
+    Returns:
+        float or np.ndarray: Estimated hydrogen index (v/v).
+    """
+    ft = (fluid_type or "auto").lower()
+    if ft not in ("auto", "gas", "oil"):
+        raise ValueError("fluid_type must be 'auto', 'gas' or 'oil'.")
+    rho = np.asarray(rho_hc, dtype=float)
+    gas = 2.2 * rho
+    oil = np.minimum(rho + 0.3, 1.05)
+    if ft == "gas":
+        hi = gas
+    elif ft == "oil":
+        hi = oil
+    else:
+        hi = np.where(rho <= 0.25, gas, oil)
+    return float(hi) if hi.ndim == 0 else hi
+
+
 def neu_den_xplot_hc_correction_angle(rho_water=1.0, rho_hc=0.3, HI_hc=None):
     """Estimate the hydrocarbon correction angle on the NPHI-RHOB crossplot.
 
@@ -622,7 +658,8 @@ def neu_den_xplot_hc_correction_angle(rho_water=1.0, rho_hc=0.3, HI_hc=None):
         rho_hc (float, optional): Hydrocarbon density (gas: 0.1-0.3, oil: 0.4-0.8 g/cc). Defaults to 0.3.
         HI_hc (float, optional): Hydrogen Index of the hydrocarbon (gas: 0.2-0.7, oil: 0.8-1.0).
             If None, it is estimated with the gas relation ``2.2 * rho_hc`` capped at 1.0
-            (liquids). Defaults to None.
+            (liquids). Use :func:`estimate_hc_hydrogen_index` for a gas/oil-aware estimate.
+            Defaults to None.
 
     Returns:
         float or np.ndarray: The hydrocarbon correction angle in degrees (90 for

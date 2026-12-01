@@ -1,4 +1,5 @@
 import { gammaParameters } from '$lib/utils/lithology';
+import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
 import { projectData } from '$lib/state/projectData.svelte';
 import { wellData } from '$lib/state/wellData.svelte';
 import { workbench } from '$lib/state/workbench.svelte';
@@ -38,7 +39,7 @@ export function buildReportModelParams(): Record<string, unknown> {
 		hc_correction_method: lp.hcCorrectionMethod,
 		hc_shale_cutoff: lp.hcShaleCutoff,
 		rho_hc: lp.rhoHc,
-		hi_hc: lp.hiHc,
+		hi_hc: effectiveHcHydrogenIndex(lp),
 		core_poro_curve: workbench.corePoroCurve,
 		gr_clean: lp.grClean,
 		gr_clay: lp.grClay,

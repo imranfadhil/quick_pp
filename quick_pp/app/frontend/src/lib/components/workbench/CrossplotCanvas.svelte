@@ -39,6 +39,7 @@
 		resolveHcQcFiltrate,
 		type HcQcParamsInput
 	} from '$lib/utils/hcCorrQc';
+	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
 	import {
 		buildDepthAlignmentQcPlot,
 		computeDepthAlignmentQcSummary
@@ -8986,6 +8987,8 @@
 			void workbench.lithoParams.rhoWater;
 			void workbench.lithoParams.rhoHc;
 			void workbench.lithoParams.hiHc;
+			void workbench.lithoParams.hcHiAuto;
+			void workbench.lithoParams.hcFluidType;
 			void workbench.lithoParams.hcShaleCutoff;
 			void workbench.lithoParams.enableCoalFlagging;
 			void workbench.lithoParams.coalRhobMax;
@@ -9535,7 +9538,7 @@
 			fluidRhob: lp.fluidRhob,
 			rhoWater: lp.rhoWater,
 			rhoHc: lp.rhoHc,
-			hiHc: lp.hiHc,
+			hiHc: effectiveHcHydrogenIndex(lp),
 			hcShaleCutoff: lp.hcShaleCutoff ?? 0.5,
 			enableCoalFlagging: lp.enableCoalFlagging,
 			coalRhobMax: lp.coalRhobMax,

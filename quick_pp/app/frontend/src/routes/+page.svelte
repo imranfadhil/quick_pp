@@ -54,6 +54,7 @@
 	import { isCrossplotAvailable } from '$lib/utils/crossplots';
 	import { computeEnvCorrQcSummary } from '$lib/utils/envCorrQc';
 	import { computeHcCorrQcSummary, resolveHcQcFiltrate } from '$lib/utils/hcCorrQc';
+	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
 	import { computeDepthAlignmentQcSummary } from '$lib/utils/depthAlignmentQc';
 	import { gammaLabel } from '$lib/utils/lithology';
 	import { buildTempPressurePlot } from '$lib/utils/tempPressureProfile';
@@ -1144,7 +1145,7 @@
 						fluidRhob: lp.fluidRhob,
 						rhoWater: lp.rhoWater,
 						rhoHc: lp.rhoHc,
-						hiHc: lp.hiHc,
+						hiHc: effectiveHcHydrogenIndex(lp),
 						hcShaleCutoff: lp.hcShaleCutoff ?? 0.5,
 						enableCoalFlagging: lp.enableCoalFlagging,
 						coalRhobMax: lp.coalRhobMax,

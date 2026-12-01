@@ -21,6 +21,7 @@
 		syncHeaderToLithoParams
 	} from '$lib/utils/lithology';
 	import { resolveHcQcFiltrate } from '$lib/utils/hcCorrQc';
+	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
 	import {
 		gorMetricToScfStb,
 		gorScfStbToMetric,
@@ -592,7 +593,8 @@
 						model: lp.model,
 						rho_water: lp.rhoWater,
 						rho_hc: lp.rhoHc,
-						hi_hc: lp.hiHc,
+						hi_hc: effectiveHcHydrogenIndex(lp),
+						hc_fluid_type: lp.hcFluidType ?? 'auto',
 						mode: lp.hcFluidMode,
 						use_apparent_elec_density: lp.hcUseApparentDensity,
 						allow_md_as_tvd: lp.hcAssumeVerticalMd ?? true,
@@ -2010,15 +2012,58 @@
 						step={0.01}
 						onrun={() => executeLithoPoro(false)}
 					/>
-					<NumericScrubber
-						label="HC Hydrogen Index"
-						bind:value={workbench.lithoParams.hiHc}
-						unit="v/v"
-						min={0.1}
-						max={1.1}
-						step={0.02}
-						onrun={() => executeLithoPoro(false)}
-					/>
+					<div class="mb-1 grid grid-cols-3 gap-1" title="HC phase used to estimate the hydrogen index from density (Auto: gas ≤ 0.25 g/cc, else oil)">
+						{#each [['auto', 'Auto'], ['gas', 'Gas'], ['oil', 'Oil']] as [ft, label]}
+							<button
+								type="button"
+								disabled={workbench.lithoParams.hcHiAuto === false}
+								onclick={() => {
+									workbench.lithoParams.hcFluidType = ft as 'auto' | 'gas' | 'oil';
+									executeLithoPoro(false);
+								}}
+								class="h-5 rounded-xs border px-1.5 text-[10px] font-semibold transition-colors disabled:opacity-40 {(workbench.lithoParams.hcFluidType ?? 'auto') ===
+								ft
+									? 'border-emerald-700 bg-emerald-700 text-white'
+									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{label}
+							</button>
+						{/each}
+					</div>
+					{#if workbench.lithoParams.hcHiAuto === false}
+						<NumericScrubber
+							label="HC Hydrogen Index (manual)"
+							bind:value={workbench.lithoParams.hiHc}
+							unit="v/v"
+							min={0.1}
+							max={1.1}
+							step={0.02}
+							onrun={() => executeLithoPoro(false)}
+						/>
+					{:else}
+						<div class="mb-1 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)]">
+							<span>HC Hydrogen Index (est.)</span>
+							<span class="mono-num font-semibold">{effectiveHcHydrogenIndex(workbench.lithoParams).toFixed(2)} v/v</span>
+						</div>
+					{/if}
+					<label class="mb-1 flex items-center gap-1.5 text-[10px] text-[var(--text-secondary)] cursor-pointer">
+						<input
+							type="checkbox"
+							checked={workbench.lithoParams.hcHiAuto === false}
+							onchange={(e) => {
+								const manual = e.currentTarget.checked;
+								if (manual && workbench.lithoParams.hcHiAuto !== false) {
+									workbench.lithoParams.hiHc = Number(
+										effectiveHcHydrogenIndex(workbench.lithoParams).toFixed(2)
+									);
+								}
+								workbench.lithoParams.hcHiAuto = !manual;
+								executeLithoPoro(false);
+							}}
+							class="h-3.5 w-3.5 rounded-xs"
+						/>
+						<span>Override hydrogen index manually</span>
+					</label>
 				{:else}
 					{@const hasTvdCurveOrSurvey =
 						['TVD', 'DEPT_TVD', 'DEPTH_TVD', 'TVDSS', 'DEPT_TVDSS', 'DEPTH_TVDSS', 'TVD_SS'].some(

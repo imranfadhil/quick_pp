@@ -114,6 +114,7 @@ from quick_pp.qaqc import (
     den_correction,
     den_correction_params_from_endpoints,
     detect_vendor_corrected_curves,
+    estimate_hc_hydrogen_index,
     handle_outer_limit,
     invaded_zone_hc_correction,
     neu_den_xplot_hc_correction,
@@ -1756,6 +1757,13 @@ class GammaParameters(BaseModel):
     )
 
 
+def _resolve_constant_hi_hc(req: "WorkspaceHCCorrectionRequest") -> float:
+    """Return the constant-mode HC hydrogen index: explicit override or density-based estimate."""
+    if req.hi_hc is not None:
+        return float(req.hi_hc)
+    return float(estimate_hc_hydrogen_index(float(req.rho_hc), req.hc_fluid_type))
+
+
 class WorkspaceHCCorrectionRequest(
     WorkspaceFilterBase, GammaParameters, QcWeightedInputsMixin
 ):
@@ -1772,7 +1780,18 @@ class WorkspaceHCCorrectionRequest(
     )
     rho_water: float = Field(1.0, description="Water density (g/cc)")
     rho_hc: float = Field(0.8, description="Hydrocarbon density (g/cc)")
-    hi_hc: float = Field(0.9, description="Hydrocarbon hydrogen index")
+    hi_hc: Optional[float] = Field(
+        None,
+        ge=0.0,
+        description=(
+            "Hydrocarbon hydrogen index override (v/v). If omitted, it is estimated "
+            "from rho_hc and hc_fluid_type (constant mode)."
+        ),
+    )
+    hc_fluid_type: Literal["auto", "gas", "oil"] = Field(
+        "auto",
+        description="HC phase used to estimate hi_hc from rho_hc when hi_hc is omitted",
+    )
     mode: Literal["constant", "dynamic"] = Field(
         "constant", description="Constant fluid properties or dynamic P-T EOS modeling"
     )
@@ -4080,7 +4099,7 @@ def workspace_hc_correction(
             corr_angle = neu_den_xplot_hc_correction_angle(
                 rho_water=float(req.rho_water),
                 rho_hc=float(req.rho_hc),
-                HI_hc=float(req.hi_hc),
+                HI_hc=_resolve_constant_hi_hc(req),
             )
 
         nphi_hc_full = pd.Series(np.nan, index=df.index, dtype=float)
@@ -4347,7 +4366,7 @@ def workspace_hc_correction(
             hi_hc_v = (
                 fluid_curves["HI_H"][valid_mask.to_numpy()]
                 if req.mode == "dynamic"
-                else float(req.hi_hc)
+                else _resolve_constant_hi_hc(req)
             )
             nphi_c, rhob_c, hc_flag, shc_inv = sxo_hc_correction(
                 nphi=nphi[valid_mask].to_numpy(dtype=float),

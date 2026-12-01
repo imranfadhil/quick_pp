@@ -11,6 +11,7 @@
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
 
 	type Curve = 'VCLAY' | 'PHIT' | 'PERM' | 'SWT';
 	type Metric = {
@@ -268,7 +269,7 @@
 							water_point: [lp.fluidNphi, lp.fluidRhob],
 							rho_water: lp.rhoWater,
 							rho_hc: lp.rhoHc,
-							hi_hc: lp.hiHc,
+							hi_hc: effectiveHcHydrogenIndex(lp),
 							mode: lp.hcFluidMode,
 							use_apparent_elec_density: lp.hcUseApparentDensity,
 							correction_method: lp.hcCorrectionMethod,

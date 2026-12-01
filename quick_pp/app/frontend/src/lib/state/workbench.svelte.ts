@@ -127,7 +127,12 @@ export interface LithoEndpointParams {
 	bypassManualOverrides?: boolean;
 	rhoWater: number;
 	rhoHc: number;
+	/** Manual HC hydrogen index; only used when `hcHiAuto` is false. */
 	hiHc: number;
+	/** When true (default), HC hydrogen index is estimated from `rhoHc` and `hcFluidType`. */
+	hcHiAuto: boolean;
+	/** HC phase used for the HI estimate; 'auto' picks gas/oil from density (gas ≤ 0.25 g/cc). */
+	hcFluidType: 'auto' | 'gas' | 'oil';
 	hcFluidMode: 'constant' | 'dynamic';
 	hcCorrectionMethod: 'crossplot' | 'invaded_zone_standard' | 'sxo_flushed_zone';
 	hcLithologyCoeff: number;
@@ -1025,6 +1030,8 @@ class WorkbenchState {
 		rhoWater: 1.0,
 		rhoHc: 0.8,
 		hiHc: 0.9,
+		hcHiAuto: true,
+		hcFluidType: 'auto',
 		hcFluidMode: 'constant',
 		hcCorrectionMethod: 'crossplot',
 		hcLithologyCoeff: 1.0,
