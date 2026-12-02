@@ -305,3 +305,28 @@ test('dynamic fluid angle guide and confidence-weighted water-zone null check st
 	const match = String(angleTrace.name).match(/([\d.]+)°/);
 	assert.ok(match && Number(match[1]) > 90, `Expected dynamic angle > 90°, got ${angleTrace.name}`);
 });
+
+test('computeHcCorrQcSummary verifies badhole intervals are protected/unchanged in HC mode', () => {
+	const { depths, curves, indices } = sampleDataset();
+	// Mark sample 0 as BADHOLE with original NPHI/RHOB preserved
+	const bhProtected = {
+		...curves,
+		BADHOLE: [1, 0, 0, 0, 0]
+	};
+	const passSummary = computeHcCorrQcSummary(bhProtected, depths, indices, baseParams);
+	const passRow = passSummary.regimeRows.find((r) => r.REGIME.includes('Badhole'));
+	assert.ok(passRow);
+	assert.equal(passRow.STATUS, 'PASS');
+	assert.equal(passRow.MEAN_DNPHI, 0);
+	assert.equal(passRow.MEAN_DRHOB, 0);
+
+	// If a badhole sample was improperly shifted, status should degrade to WARN
+	const bhShifted = {
+		...bhProtected,
+		RHOB_HC: [2.45, 2.28, 2.27, 2.58, 1.45]
+	};
+	const warnSummary = computeHcCorrQcSummary(bhShifted, depths, indices, baseParams);
+	const warnRow = warnSummary.regimeRows.find((r) => r.REGIME.includes('Badhole'));
+	assert.ok(warnRow);
+	assert.equal(warnRow.STATUS, 'WARN');
+});

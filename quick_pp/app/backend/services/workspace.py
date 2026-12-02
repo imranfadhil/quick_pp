@@ -362,32 +362,13 @@ def _update_in_memory_well_cache(
                 merged_mem.drop(
                     columns=["_IN_UPD", "_DEPTH_KEY"], errors="ignore", inplace=True
                 )
-                sparse_core_cols = {
-                    "CPORE",
-                    "CPERM",
-                    "CPORE_UNSHIFTED",
-                    "CPERM_UNSHIFTED",
-                    "CPORE_AMB",
-                    "CPERM_AIR",
-                    "CPORE_ORI",
-                    "CPERM_ORI",
-                    "CORE_PORO",
-                    "CORE_PERM",
-                }
                 for c in overlap_cols:
                     if c in base_df.columns:
-                        if str(c).upper() in sparse_core_cols:
-                            merged_mem[c] = np.where(
-                                in_upd_mask,
-                                merged_mem[c],
-                                base_df[c],
-                            )
-                        else:
-                            merged_mem[c] = np.where(
-                                in_upd_mask & merged_mem[c].notna(),
-                                merged_mem[c],
-                                base_df[c],
-                            )
+                        merged_mem[c] = np.where(
+                            in_upd_mask,
+                            merged_mem[c],
+                            base_df[c],
+                        )
             _merged_data_cache[f"{project_id}_{well_name}_0.16"] = (
                 time.time(),
                 merged_mem,
@@ -631,10 +612,12 @@ def _compute_coal_mask(
     """
     if not enable_coal_flagging:
         return pd.Series(False, index=df.index, dtype=bool)
-    if "NPHI" not in df.columns or "RHOB" not in df.columns:
+    nphi_col = _resolve_log_column(df, "NPHI", use_hc_corrected=False)
+    rhob_col = _resolve_log_column(df, "RHOB", use_hc_corrected=False)
+    if nphi_col is None or rhob_col is None:
         return pd.Series(False, index=df.index, dtype=bool)
-    nphi_raw = pd.to_numeric(df["NPHI"], errors="coerce")
-    rhob_raw = pd.to_numeric(df["RHOB"], errors="coerce")
+    nphi_raw = pd.to_numeric(df[nphi_col], errors="coerce")
+    rhob_raw = pd.to_numeric(df[rhob_col], errors="coerce")
     valid = nphi_raw.notna() & rhob_raw.notna()
     if not valid.any():
         return pd.Series(False, index=df.index, dtype=bool)
@@ -1382,6 +1365,63 @@ def _resolve_baseline_coal_mask(
             if s.notna().any():
                 return (s.fillna(0.0) >= 0.5).astype(bool)
     return pd.Series(False, index=df.index, dtype=bool)
+
+
+def _apply_coal_badhole_manual_overrides(
+    df: pd.DataFrame,
+    coal_mask: pd.Series,
+    badhole_mask: pd.Series,
+    manual_overrides: Optional[List[Dict[str, Any]]],
+) -> Tuple[pd.Series, pd.Series]:
+    """Apply interactive manual depth-interval overrides to coal and badhole boolean masks."""
+    coal_out = coal_mask.copy()
+    bh_out = badhole_mask.copy()
+    if not manual_overrides or "DEPTH" not in df.columns:
+        return coal_out, bh_out
+    depth_series = pd.to_numeric(df["DEPTH"], errors="coerce")
+    for ov in manual_overrides:
+        if not isinstance(ov, dict) or ov.get("enabled") is False:
+            continue
+        top_d = ov.get("top")
+        bot_d = ov.get("bottom")
+        if top_d is None or bot_d is None:
+            continue
+        try:
+            t_val = min(float(top_d), float(bot_d))
+            b_val = max(float(top_d), float(bot_d))
+        except (ValueError, TypeError):
+            continue
+        mask = (depth_series >= t_val) & (depth_series <= b_val)
+        if not mask.any():
+            continue
+
+        c_mode = str(ov.get("coalMode") or ov.get("coal_mode") or "").lower().strip()
+        bh_mode_ov = (
+            str(ov.get("badholeMode") or ov.get("badhole_mode") or "").lower().strip()
+        )
+        target = str(ov.get("target") or ov.get("flag_type") or "").upper().strip()
+        action = str(ov.get("action") or "").lower().strip()
+        if target in ("COAL", "BOTH"):
+            c_mode = action or "flag"
+        if target in ("BADHOLE", "BOTH"):
+            bh_mode_ov = action or "flag"
+
+        if c_mode in ("flag", "force_coal", "coal", "1", "true"):
+            coal_out.loc[mask] = True
+        elif c_mode in ("clear", "clear_coal", "not_coal", "0", "false"):
+            coal_out.loc[mask] = False
+
+        if bh_mode_ov in ("flag", "force_badhole", "badhole", "1", "true"):
+            bh_out.loc[mask] = True
+        elif bh_mode_ov in (
+            "clear",
+            "clear_badhole",
+            "good_hole",
+            "0",
+            "false",
+        ):
+            bh_out.loc[mask] = False
+    return coal_out, bh_out
 
 
 def _compute_vsh_gr_series(
@@ -2594,7 +2634,11 @@ def _resolve_basis_cutoffs(
             + (f" (remove {', '.join(wrong)}: opposite basis)" if wrong else "")
             + "."
         )
-    lib = {"VSHALE": float(keys["VSHALE"]), "PHIT": float(keys[phi_name]), "SWT": float(keys[sw_name])}
+    lib = {
+        "VSHALE": float(keys["VSHALE"]),
+        "PHIT": float(keys[phi_name]),
+        "SWT": float(keys[sw_name]),
+    }
     if keys.get("PERM") is not None:
         lib["PERM"] = float(keys["PERM"])
     return lib, phi_name, sw_name
@@ -4181,6 +4225,43 @@ def workspace_hc_correction(
         hc_flag_full = pd.Series(np.nan, index=df.index, dtype=float)
         invaded_saturation_full = pd.Series(np.nan, index=df.index, dtype=float)
 
+        # Resolve coal and badhole exclusion masks up front (including manual overrides)
+        # so neither coal seams nor washout/badhole intervals are ever HC-corrected.
+        baseline_coal = _resolve_baseline_coal_mask(
+            df,
+            enable_coal_flagging=bool(req.enable_coal_flagging),
+            coal_rhob_max=req.coal_rhob_max,
+            coal_nphi_min=req.coal_nphi_min,
+            coal_window_size=req.coal_window_size,
+            coal_trend_factor=req.coal_trend_factor,
+            coal_buffer_pts=req.coal_buffer_pts,
+            coal_bridge_gap=req.coal_bridge_gap,
+            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
+        )
+        if (
+            not req.enable_coal_flagging
+            and not baseline_coal.any()
+            and not any(c in df.columns for c in ("COAL_FLAG_BASE", "COAL_FLAG_RAW"))
+        ):
+            for col in ("COAL_FLAG", "VCOAL"):
+                if col in df.columns:
+                    s = pd.to_numeric(df[col], errors="coerce")
+                    if s.notna().any():
+                        baseline_coal = (s.fillna(0.0) >= 0.5).astype(bool)
+                        break
+
+        bh_mode = (req.badhole_treatment or "none").strip().lower()
+        baseline_badhole = _resolve_baseline_badhole_mask(
+            df, auto_detect_if_missing=(bh_mode != "none")
+        )
+        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
+            df, baseline_coal, baseline_badhole, req.manual_overrides
+        )
+        exclude_mask = coal_mask | badhole_mask
+        exclude_valid = exclude_mask.loc[valid_mask].to_numpy(dtype=bool)
+        nphi_valid = nphi.loc[valid_mask].to_numpy(dtype=float)
+        rhob_valid = rhob.loc[valid_mask].to_numpy(dtype=float)
+
         vsh_gr_s = _compute_vsh_from_request(df, req)
         # Keep NaN where GR is missing so those samples are skipped rather than
         # being corrected all the way to the clean-sand line.
@@ -4196,8 +4277,8 @@ def workspace_hc_correction(
             else corr_angle
         )
         nphi_c, rhob_c, hc_flag = neu_den_xplot_hc_correction(
-            nphi[valid_mask].to_numpy(dtype=float),
-            rhob[valid_mask].to_numpy(dtype=float),
+            nphi_valid,
+            rhob_valid,
             vsh_gr=vsh_gr_arr,
             dry_min1_point=req.dry_sand_point,
             dry_clay_point=req.dry_clay_point,
@@ -4210,7 +4291,15 @@ def workspace_hc_correction(
             dry_silt_point=req.dry_silt_point,
             model=req.model,
         )
-        correction_angles = corr_angle_for_valid
+        if exclude_valid.any():
+            nphi_c = np.where(exclude_valid, nphi_valid, nphi_c)
+            rhob_c = np.where(exclude_valid, rhob_valid, rhob_c)
+            hc_flag = np.where(exclude_valid, 0.0, hc_flag)
+        correction_angles = (
+            np.where(exclude_valid, np.nan, corr_angle_for_valid)
+            if np.ndim(corr_angle_for_valid) > 0 and exclude_valid.any()
+            else corr_angle_for_valid
+        )
         if req.correction_method == "invaded_zone_standard":
             eff_mf_density = req.mud_filtrate_density
             eff_mf_salinity = req.mud_filtrate_salinity
@@ -4443,8 +4532,8 @@ def workspace_hc_correction(
                 else _resolve_constant_hi_hc(req)
             )
             nphi_c, rhob_c, hc_flag, shc_inv = sxo_hc_correction(
-                nphi=nphi[valid_mask].to_numpy(dtype=float),
-                rhob=rhob[valid_mask].to_numpy(dtype=float),
+                nphi=nphi_valid,
+                rhob=rhob_valid,
                 sxo=sxo_arr,
                 rho_ma=float(req.dry_sand_point[1]),
                 rho_mf=eff_rho_mf,
@@ -4459,13 +4548,14 @@ def workspace_hc_correction(
                 rhob_sh=float(req.dry_clay_point[1]),
                 shale_cutoff=req.shale_cutoff,
             )
+            if exclude_valid.any():
+                nphi_c = np.where(exclude_valid, nphi_valid, nphi_c)
+                rhob_c = np.where(exclude_valid, rhob_valid, rhob_c)
+                hc_flag = np.where(exclude_valid, 0.0, hc_flag)
+                shc_inv = np.where(exclude_valid, np.nan, shc_inv)
             invaded_saturation_full.loc[valid_mask] = shc_inv
-            d_n = np.asarray(nphi_c, dtype=float) - nphi[valid_mask].to_numpy(
-                dtype=float
-            )
-            d_r = np.asarray(rhob_c, dtype=float) - rhob[valid_mask].to_numpy(
-                dtype=float
-            )
+            d_n = np.asarray(nphi_c, dtype=float) - nphi_valid
+            d_r = np.asarray(rhob_c, dtype=float) - rhob_valid
             correction_angles = np.where(
                 np.asarray(hc_flag) >= 0.5, np.degrees(np.arctan2(d_r, d_n)), np.nan
             )
@@ -4474,130 +4564,12 @@ def workspace_hc_correction(
         rhob_hc_full.loc[valid_mask] = np.asarray(rhob_c, dtype=float)
         hc_flag_full.loc[valid_mask] = np.asarray(hc_flag, dtype=float)
 
-        if req.enable_coal_flagging:
-            coal_mask = _compute_coal_mask(
-                df,
-                enable_coal_flagging=True,
-                coal_rhob_max=req.coal_rhob_max,
-                coal_nphi_min=req.coal_nphi_min,
-                coal_window_size=req.coal_window_size,
-                coal_trend_factor=req.coal_trend_factor,
-                coal_buffer_pts=req.coal_buffer_pts,
-                coal_bridge_gap=req.coal_bridge_gap,
-                coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-            )
-            if coal_mask.any():
-                nphi_hc_full.loc[coal_mask] = nphi.loc[coal_mask]
-                rhob_hc_full.loc[coal_mask] = rhob.loc[coal_mask]
-                hc_flag_full.loc[coal_mask] = 0.0
-                invaded_saturation_full.loc[coal_mask] = np.nan
-        else:
-            coal_mask = pd.Series(False, index=df.index, dtype=bool)
-
-        bh_mode = (req.badhole_treatment or "none").strip().lower()
-        if bh_mode != "none":
-            badhole_mask = _resolve_badhole_mask(df, auto_detect_if_missing=True) & (
-                ~coal_mask
-            )
-            if req.manual_overrides:
-                depth_series = df["DEPTH"]
-                for ov in req.manual_overrides:
-                    if not isinstance(ov, dict) or ov.get("enabled") is False:
-                        continue
-                    top_d = ov.get("top")
-                    bot_d = ov.get("bottom")
-                    if top_d is None or bot_d is None:
-                        continue
-                    try:
-                        t_val = min(float(top_d), float(bot_d))
-                        b_val = max(float(top_d), float(bot_d))
-                    except (ValueError, TypeError):
-                        continue
-                    mask = (depth_series >= t_val) & (depth_series <= b_val)
-                    if not mask.any():
-                        continue
-                    bh_mode_ov = (
-                        str(ov.get("badholeMode") or ov.get("badhole_mode") or "")
-                        .lower()
-                        .strip()
-                    )
-                    target = (
-                        str(ov.get("target") or ov.get("flag_type") or "")
-                        .upper()
-                        .strip()
-                    )
-                    action = str(ov.get("action") or "").lower().strip()
-                    if target in ("BADHOLE", "BOTH"):
-                        bh_mode_ov = action or "flag"
-                    if bh_mode_ov in ("flag", "force_badhole", "badhole", "1", "true"):
-                        badhole_mask.loc[mask] = True
-                    elif bh_mode_ov in (
-                        "clear",
-                        "clear_badhole",
-                        "good_hole",
-                        "0",
-                        "false",
-                    ):
-                        badhole_mask.loc[mask] = False
-            if badhole_mask.any():
-                nphi_hc_full.loc[badhole_mask] = nphi.loc[badhole_mask]
-                rhob_hc_full.loc[badhole_mask] = rhob.loc[badhole_mask]
-                hc_flag_full.loc[badhole_mask] = 0.0
-                invaded_saturation_full.loc[badhole_mask] = np.nan
-                if bh_mode in ("vsh_gr", "gr"):
-                    vsh_bh_s = _compute_vsh_from_request(df, req)
-                    bh_gr = badhole_mask & vsh_bh_s.notna()
-                    if bh_gr.any():
-                        vsh_v = vsh_bh_s.loc[bh_gr].to_numpy(dtype=float)
-                        sand_pt = (
-                            req.dry_sand_point
-                            if (
-                                req.dry_sand_point
-                                and req.dry_sand_point[0] is not None
-                                and req.dry_sand_point[1] is not None
-                            )
-                            else (-0.02, 2.65)
-                        )
-                        clay_pt = (
-                            req.dry_clay_point
-                            if (
-                                req.dry_clay_point
-                                and req.dry_clay_point[0] is not None
-                                and req.dry_clay_point[1] is not None
-                            )
-                            else (0.33, 2.7)
-                        )
-                        # Parameters consistent with the crossplot endpoints so the
-                        # reconstruction honours the matrix-clay-water triangle.
-                        rho_ma_bh, phin_sh, phid_sh_bh = (
-                            den_correction_params_from_endpoints(
-                                sand_pt, clay_pt, rho_water=float(req.rho_water)
-                            )
-                        )
-                        nphi_bh = (
-                            nphi.loc[bh_gr]
-                            .clip(0.0, 0.42)
-                            .fillna(
-                                pd.Series(
-                                    0.18 * (1.0 - vsh_v) + phin_sh * vsh_v,
-                                    index=df.index[bh_gr],
-                                )
-                            )
-                            .to_numpy(dtype=float)
-                        )
-                        rhob_rec = np.asarray(
-                            den_correction(
-                                nphi_bh,
-                                vsh_gr=vsh_v,
-                                phin_sh=phin_sh,
-                                phid_sh=phid_sh_bh,
-                                rho_ma=rho_ma_bh,
-                                rho_water=float(req.rho_water),
-                            ),
-                            dtype=float,
-                        )
-                        rhob_hc_full.loc[bh_gr] = np.clip(rhob_rec, 1.8, 2.95)
-                        nphi_hc_full.loc[bh_gr] = nphi_bh
+        # Preserve original pre-HC NPHI/RHOB values across all coal and badhole intervals.
+        if exclude_mask.any():
+            nphi_hc_full.loc[exclude_mask] = nphi.loc[exclude_mask]
+            rhob_hc_full.loc[exclude_mask] = rhob.loc[exclude_mask]
+            hc_flag_full.loc[exclude_mask] = 0.0
+            invaded_saturation_full.loc[exclude_mask] = np.nan
 
         out_cols_dict: Dict[str, Any] = {
             "DEPTH": df["DEPTH"],
@@ -4664,6 +4636,10 @@ def workspace_hc_correction(
             "tvd_source": tvd_source,
             "corr_angle": round(mean_corr_angle, 2),
             "hc_flagged_count": n_hc,
+            "coal_excluded_count": int((valid_mask & coal_mask).sum()),
+            "badhole_excluded_count": int(
+                (valid_mask & badhole_mask & (~coal_mask)).sum()
+            ),
             "valid_count": n_valid,
             "hc_flagged_pct": round((n_hc / n_valid) * 100.0, 1)
             if n_valid > 0
@@ -6167,66 +6143,14 @@ def workspace_lithology(
             coal_bridge_gap=req.coal_bridge_gap,
             coal_adaptive_shoulder=req.coal_adaptive_shoulder,
         )
-        coal_mask = baseline_coal.copy()
-
         # Badhole interval treatment for lithology volumes
         bh_mode = (req.badhole_treatment or "none").strip().lower()
         baseline_badhole = _resolve_baseline_badhole_mask(
             df, auto_detect_if_missing=(bh_mode != "none")
         )
-        badhole_mask = baseline_badhole.copy()
-
-        # Apply manual interactive overrides if provided
-        if req.manual_overrides:
-            depth_series = df["DEPTH"]
-            for ov in req.manual_overrides:
-                if not isinstance(ov, dict) or ov.get("enabled") is False:
-                    continue
-                top_d = ov.get("top")
-                bot_d = ov.get("bottom")
-                if top_d is None or bot_d is None:
-                    continue
-                try:
-                    t_val = min(float(top_d), float(bot_d))
-                    b_val = max(float(top_d), float(bot_d))
-                except (ValueError, TypeError):
-                    continue
-                mask = (depth_series >= t_val) & (depth_series <= b_val)
-                if not mask.any():
-                    continue
-
-                c_mode = (
-                    str(ov.get("coalMode") or ov.get("coal_mode") or "").lower().strip()
-                )
-                bh_mode_ov = (
-                    str(ov.get("badholeMode") or ov.get("badhole_mode") or "")
-                    .lower()
-                    .strip()
-                )
-                target = (
-                    str(ov.get("target") or ov.get("flag_type") or "").upper().strip()
-                )
-                action = str(ov.get("action") or "").lower().strip()
-                if target in ("COAL", "BOTH"):
-                    c_mode = action or "flag"
-                if target in ("BADHOLE", "BOTH"):
-                    bh_mode_ov = action or "flag"
-
-                if c_mode in ("flag", "force_coal", "coal", "1", "true"):
-                    coal_mask.loc[mask] = True
-                elif c_mode in ("clear", "clear_coal", "not_coal", "0", "false"):
-                    coal_mask.loc[mask] = False
-
-                if bh_mode_ov in ("flag", "force_badhole", "badhole", "1", "true"):
-                    badhole_mask.loc[mask] = True
-                elif bh_mode_ov in (
-                    "clear",
-                    "clear_badhole",
-                    "good_hole",
-                    "0",
-                    "false",
-                ):
-                    badhole_mask.loc[mask] = False
+        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
+            df, baseline_coal, baseline_badhole, req.manual_overrides
+        )
 
         coal_flag_s = pd.Series(np.nan, index=df.index, dtype=float)
         coal_flag_s.loc[valid_mask] = np.where(coal_mask.loc[valid_mask], 1.0, 0.0)
@@ -6235,10 +6159,9 @@ def workspace_lithology(
             save_cols.append("COAL_FLAG")
 
         # Preserve COAL_FLAG_BASE
-        out_df["COAL_FLAG_BASE"] = pd.Series(np.nan, index=df.index, dtype=float)
-        out_df["COAL_FLAG_BASE"].loc[valid_mask] = np.where(
-            baseline_coal.loc[valid_mask], 1.0, 0.0
-        )
+        coal_base_s = pd.Series(np.nan, index=df.index, dtype=float)
+        coal_base_s.loc[valid_mask] = np.where(baseline_coal.loc[valid_mask], 1.0, 0.0)
+        out_df["COAL_FLAG_BASE"] = coal_base_s
         if "COAL_FLAG_BASE" not in save_cols:
             save_cols.append("COAL_FLAG_BASE")
 
@@ -6397,7 +6320,9 @@ def workspace_lithology(
                 for mcol in ALL_LITHOLOGY_VOL_COLS:
                     if mcol in out_df.columns:
                         out_df.loc[active_badhole, mcol] = np.nan
-                for extra_c in ("PHIT_CONSTRUCTED", "PROJ_NPHI", "PROJ_RHOB"):
+                if "PHIT_CONSTRUCTED" in out_df.columns:
+                    out_df.loc[active_badhole, "PHIT_CONSTRUCTED"] = 0.0
+                for extra_c in ("PROJ_NPHI", "PROJ_RHOB"):
                     if extra_c in out_df.columns:
                         out_df.loc[active_badhole, extra_c] = np.nan
 
@@ -6414,12 +6339,21 @@ def workspace_lithology(
             if model in ("vsh_gr", "sand_shale", "vsh_nd"):
                 valid_save_mask = pd.Series(True, index=df.index)
             save_df = out_df.loc[valid_save_mask, ["DEPTH"] + save_cols]
+            should_clear_nulls = model in (
+                "vsh_gr",
+                "sand_shale",
+                "vsh_nd",
+            ) or bh_mode in (
+                "ignore",
+                "null",
+                "nan",
+            )
             if req.save:
                 saved_rows = _save_curves_to_well(
                     project_id,
                     well_name,
                     save_df,
-                    clear_nulls=model in ("vsh_gr", "sand_shale", "vsh_nd"),
+                    clear_nulls=should_clear_nulls,
                 )
             else:
                 _update_in_memory_well_cache(project_id, well_name, save_df)
@@ -6670,6 +6604,7 @@ def workspace_thomas_stieber(
         phit_sand_clamped = np.where(
             vsh_ts_v > 0.95, phit_v, np.maximum(phit_sand_clamped, phit_v)
         )
+        phit_sand_clamped = np.where(phit_v <= 1e-6, 0.0, phit_sand_clamped)
         phisand_ts_clamped = phit_sand_clamped
         phit_ts_clamped = np.clip(phit_v, 0.0, 0.55)
         phie_ts_clamped = np.clip(
@@ -6677,6 +6612,7 @@ def workspace_thomas_stieber(
             0.0,
             phit_ts_clamped,
         )
+        phie_ts_clamped = np.where(phit_v <= 1e-6, 0.0, phie_ts_clamped)
 
         # Hagiwara (1995) anisotropic thin-bed resistivity forward model
         rsand = max(0.05, float(req.rsand))
@@ -7248,65 +7184,13 @@ def workspace_porosity(
             coal_bridge_gap=req.coal_bridge_gap,
             coal_adaptive_shoulder=req.coal_adaptive_shoulder,
         )
-        coal_mask = baseline_coal.copy()
-
         bh_mode = (req.badhole_treatment or "none").strip().lower()
         baseline_badhole = _resolve_baseline_badhole_mask(
             df, auto_detect_if_missing=(bh_mode != "none")
         )
-        badhole_mask = baseline_badhole.copy()
-
-        # Apply manual interactive overrides if provided
-        if req.manual_overrides:
-            depth_series = df["DEPTH"]
-            for ov in req.manual_overrides:
-                if not isinstance(ov, dict) or ov.get("enabled") is False:
-                    continue
-                top_d = ov.get("top")
-                bot_d = ov.get("bottom")
-                if top_d is None or bot_d is None:
-                    continue
-                try:
-                    t_val = min(float(top_d), float(bot_d))
-                    b_val = max(float(top_d), float(bot_d))
-                except (ValueError, TypeError):
-                    continue
-                mask = (depth_series >= t_val) & (depth_series <= b_val)
-                if not mask.any():
-                    continue
-
-                c_mode = (
-                    str(ov.get("coalMode") or ov.get("coal_mode") or "").lower().strip()
-                )
-                bh_mode_ov = (
-                    str(ov.get("badholeMode") or ov.get("badhole_mode") or "")
-                    .lower()
-                    .strip()
-                )
-                target = (
-                    str(ov.get("target") or ov.get("flag_type") or "").upper().strip()
-                )
-                action = str(ov.get("action") or "").lower().strip()
-                if target in ("COAL", "BOTH"):
-                    c_mode = action or "flag"
-                if target in ("BADHOLE", "BOTH"):
-                    bh_mode_ov = action or "flag"
-
-                if c_mode in ("flag", "force_coal", "coal", "1", "true"):
-                    coal_mask.loc[mask] = True
-                elif c_mode in ("clear", "clear_coal", "not_coal", "0", "false"):
-                    coal_mask.loc[mask] = False
-
-                if bh_mode_ov in ("flag", "force_badhole", "badhole", "1", "true"):
-                    badhole_mask.loc[mask] = True
-                elif bh_mode_ov in (
-                    "clear",
-                    "clear_badhole",
-                    "good_hole",
-                    "0",
-                    "false",
-                ):
-                    badhole_mask.loc[mask] = False
+        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
+            df, baseline_coal, baseline_badhole, req.manual_overrides
+        )
 
         active_coal = valid_mask & coal_mask
         if active_coal.any():
@@ -7485,10 +7369,10 @@ def workspace_porosity(
                     else:
                         s_ref[:] = interpolated
             elif bh_mode in ("ignore", "null", "nan"):
-                phit_s.loc[active_badhole] = np.nan
-                phie_s.loc[active_badhole] = np.nan
-                phid_s.loc[active_badhole] = np.nan
-                phit_sh_s.loc[active_badhole] = np.nan
+                phit_s.loc[active_badhole] = 0.0
+                phie_s.loc[active_badhole] = 0.0
+                phid_s.loc[active_badhole] = 0.0
+                phit_sh_s.loc[active_badhole] = 0.0
 
         cpore_col = next((c for c in ("CPORE", "KPORE") if c in df.columns), None)
         cpore_s = (
@@ -7572,6 +7456,11 @@ def workspace_porosity(
                 "RHO_FL_TIER",
             ]
         save_row_mask = valid_mask | active_badhole
+        should_clear_nulls = req.method.startswith("sonic_") or bh_mode in (
+            "ignore",
+            "null",
+            "nan",
+        )
         saved_rows = 0
         if req.save:
             save_df = out_df.loc[save_row_mask, save_poro_cols]
@@ -7579,7 +7468,7 @@ def workspace_porosity(
                 project_id,
                 well_name,
                 save_df,
-                clear_nulls=req.method.startswith("sonic_"),
+                clear_nulls=should_clear_nulls,
             )
         else:
             _update_in_memory_well_cache(
@@ -7725,9 +7614,16 @@ def _merge_request_fallback_curves(
     df: pd.DataFrame,
     depths: Optional[List[float]] = None,
     curve_arrays: Optional[Dict[str, Optional[List[Optional[float]]]]] = None,
+    fallback_only: Optional[set[str]] = None,
 ) -> pd.DataFrame:
-    """Populate missing or all-NaN columns in df using optional client-sent curve arrays or on-the-fly SSC/porosity fallback."""
+    """Populate or synchronize columns in df using optional client-sent curve arrays or on-the-fly SSC/porosity fallback.
+
+    Explicitly supplied client curves (e.g. live PHIT, PHIE, VCLAY, VSILT from the
+    current Litho & Poro session, including badhole treatments and manual overrides)
+    take precedence over stale cached/DB values unless listed in ``fallback_only``.
+    """
     out = df.copy()
+    fallback_only_set = set(fallback_only or ())
     if depths and curve_arrays:
         valid_cols = {
             k: v
@@ -7750,8 +7646,17 @@ def _merge_request_fallback_curves(
                     tolerance=0.16,
                 ).set_index(out.sort_values("DEPTH").index)
                 for k in valid_cols:
-                    if k not in out.columns or out[k].isna().all():
-                        out[k] = merged_client[k].reindex(out.index)
+                    client_series = merged_client[k].reindex(out.index)
+                    client_has_any_data = bool(client_df[k].notna().any())
+                    if k in fallback_only_set:
+                        if k not in out.columns or out[k].isna().all():
+                            out[k] = client_series
+                    elif (
+                        k not in out.columns
+                        or out[k].isna().all()
+                        or client_has_any_data
+                    ):
+                        out[k] = client_series
 
     # If PHIT, VCLAY, or VSILT are still missing/empty and NPHI + RHOB exist, compute on-the-fly SSC + porosity
     need_phit = (
@@ -7871,6 +7776,15 @@ def workspace_permeability(
         )
         method = req.method.lower()
         perm_s = pd.Series(np.nan, index=df.index, dtype=float)
+        coal_or_zero_phi = phit.notna() & (phit <= 0.0)
+        if "COAL_FLAG" in df.columns:
+            coal_or_zero_phi = coal_or_zero_phi | (
+                pd.to_numeric(df["COAL_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+            )
+        if "VCOAL" in df.columns:
+            coal_or_zero_phi = coal_or_zero_phi | (
+                pd.to_numeric(df["VCOAL"], errors="coerce").fillna(0.0) >= 0.5
+            )
 
         if method == "choo":
             if "VCLAY" not in df.columns and "VSHALE" in df.columns:
@@ -7891,42 +7805,45 @@ def workspace_permeability(
             valid_mask = (
                 phit_eval.notna() & vclay_eval.notna() & vsilt.notna() & (phit_eval > 0)
             )
-            if not valid_mask.any():
+            if not valid_mask.any() and not coal_or_zero_phi.any():
                 raise ValueError(
                     "No valid PHIT, VCLAY, and VSILT rows found in selected interval"
                 )
-            perm_v = choo_permeability(
-                vclay_eval[valid_mask].to_numpy(dtype=float),
-                vsilt[valid_mask].to_numpy(dtype=float),
-                phit_eval[valid_mask].to_numpy(dtype=float),
-                m=req.m,
-                A=req.A,
-                B=req.B,
-                C=req.C,
-            )
-            perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
+            if valid_mask.any():
+                perm_v = choo_permeability(
+                    vclay_eval[valid_mask].to_numpy(dtype=float),
+                    vsilt[valid_mask].to_numpy(dtype=float),
+                    phit_eval[valid_mask].to_numpy(dtype=float),
+                    m=req.m,
+                    A=req.A,
+                    B=req.B,
+                    C=req.C,
+                )
+                perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
 
         elif method in ("timur", "tixier", "coates"):
             valid_mask = phit_eval.notna() & (phit_eval > 0)
-            if not valid_mask.any():
+            if not valid_mask.any() and not coal_or_zero_phi.any():
                 raise ValueError("No valid PHIT rows found in selected interval")
-            phit_v = phit_eval[valid_mask].to_numpy(dtype=float)
-            swirr_v = np.full_like(phit_v, float(req.swirr))
-            if method == "timur":
-                perm_v = timur_permeability(phit_v, swirr_v)
-            elif method == "tixier":
-                perm_v = tixier_permeability(phit_v, swirr_v)
-            else:
-                perm_v = coates_permeability(phit_v, swirr_v)
-            perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
+            if valid_mask.any():
+                phit_v = phit_eval[valid_mask].to_numpy(dtype=float)
+                swirr_v = np.full_like(phit_v, float(req.swirr))
+                if method == "timur":
+                    perm_v = timur_permeability(phit_v, swirr_v)
+                elif method == "tixier":
+                    perm_v = tixier_permeability(phit_v, swirr_v)
+                else:
+                    perm_v = coates_permeability(phit_v, swirr_v)
+                perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
 
         elif method == "kozeny_carman":
             valid_mask = phit_eval.notna() & (phit_eval > 0)
-            if not valid_mask.any():
+            if not valid_mask.any() and not coal_or_zero_phi.any():
                 raise ValueError("No valid PHIT rows found in selected interval")
-            phit_v = phit_eval[valid_mask].to_numpy(dtype=float)
-            perm_v = kozeny_carman_permeability(phit_v, S=req.s)
-            perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
+            if valid_mask.any():
+                phit_v = phit_eval[valid_mask].to_numpy(dtype=float)
+                perm_v = kozeny_carman_permeability(phit_v, S=req.s)
+                perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
         else:
             raise ValueError(f"Unsupported permeability method: {req.method}")
 
@@ -7934,15 +7851,6 @@ def workspace_permeability(
             # Horizontal thin-bed permeability: kh = (1 - Vsh_lam) * k_sand
             perm_s = perm_s * (1.0 - vsh_lam_s)
 
-        coal_or_zero_phi = phit.notna() & (phit <= 0.0)
-        if "COAL_FLAG" in df.columns:
-            coal_or_zero_phi = coal_or_zero_phi | (
-                pd.to_numeric(df["COAL_FLAG"], errors="coerce").fillna(0.0) >= 0.5
-            )
-        if "VCOAL" in df.columns:
-            coal_or_zero_phi = coal_or_zero_phi | (
-                pd.to_numeric(df["VCOAL"], errors="coerce").fillna(0.0) >= 0.5
-            )
         if coal_or_zero_phi.any():
             perm_s.loc[coal_or_zero_phi] = 0.001
 
@@ -7962,7 +7870,7 @@ def workspace_permeability(
             }
         )
 
-        core_mask = (perm_s > 0) & (cperm_s > 0)
+        core_mask = (perm_s > 0) & (cperm_s > 0) & (~coal_or_zero_phi)
         core_metrics: Dict[str, Optional[float]] = {
             "count": int(core_mask.sum()),
             "log10_rmse": None,
@@ -7998,7 +7906,9 @@ def workspace_permeability(
         saved_rows = 0
         if req.save:
             save_df = out_df.loc[perm_s.notna(), save_cols]
-            saved_rows = _save_curves_to_well(project_id, well_name, save_df)
+            saved_rows = _save_curves_to_well(
+                project_id, well_name, save_df, clear_nulls=True
+            )
         else:
             _update_in_memory_well_cache(
                 project_id, well_name, out_df.loc[perm_s.notna(), save_cols]
@@ -8132,6 +8042,7 @@ def workspace_saturation(
                 "VSH_STR": req.vsh_str,
                 "RSAND_TS": req.rsand_ts,
             },
+            fallback_only={"RT"},
         )
 
         # Resolve RT and PHIT
@@ -8436,7 +8347,9 @@ def workspace_saturation(
                 float(req.a),
                 m_sim_arg,
             )
-            swe_simandoux = np.clip(np.asarray(swe_simandoux, dtype=float).ravel(), 0.0, 1.0)
+            swe_simandoux = np.clip(
+                np.asarray(swe_simandoux, dtype=float).ravel(), 0.0, 1.0
+            )
             swt_simandoux_s.loc[shale_mask] = swt_from_swe(
                 swe_simandoux,
                 phit[shale_mask].to_numpy(dtype=float),
@@ -8473,7 +8386,9 @@ def workspace_saturation(
                 m_ind_arg,
                 float(req.n),
             )
-            swe_indonesian = np.clip(np.asarray(swe_indonesian, dtype=float).ravel(), 0.0, 1.0)
+            swe_indonesian = np.clip(
+                np.asarray(swe_indonesian, dtype=float).ravel(), 0.0, 1.0
+            )
             swt_indonesian_s.loc[indonesian_mask] = swt_from_swe(
                 swe_indonesian,
                 phit[indonesian_mask].to_numpy(dtype=float),
@@ -8503,7 +8418,7 @@ def workspace_saturation(
                 np.asarray(swt_dual_water, dtype=float).ravel(), 0.0, 1.0
             )
 
-        coal_or_zero_phi = rt.notna() & phit.notna() & (phit <= 0.0)
+        coal_or_zero_phi = phit_bulk.notna() & (phit_bulk <= 0.0)
         if "COAL_FLAG" in df.columns:
             coal_or_zero_phi = coal_or_zero_phi | (
                 pd.to_numeric(df["COAL_FLAG"], errors="coerce").fillna(0.0) >= 0.5
@@ -8558,7 +8473,11 @@ def workspace_saturation(
         # Dual Water `swb` parameter.
         swe_curves = {
             key: pd.Series(
-                swe_from_swt(ser.to_numpy(dtype=float), phit_bulk.to_numpy(dtype=float), phie_bulk.to_numpy(dtype=float)),
+                swe_from_swt(
+                    ser.to_numpy(dtype=float),
+                    phit_bulk.to_numpy(dtype=float),
+                    phie_bulk.to_numpy(dtype=float),
+                ),
                 index=df.index,
                 dtype=float,
             )
@@ -8568,8 +8487,12 @@ def workspace_saturation(
         effective_basis = req.sat_basis == "effective"
         sat_warnings: List[str] = []
         if req.method.lower() == "dual_water":
-            swb_curve = (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(0.0, 1.0)
-            swb_med = float(swb_curve.median()) if swb_curve.notna().any() else float("nan")
+            swb_curve = (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(
+                0.0, 1.0
+            )
+            swb_med = (
+                float(swb_curve.median()) if swb_curve.notna().any() else float("nan")
+            )
             if np.isfinite(swb_med) and abs(swb_med - float(req.swb)) > 0.05:
                 sat_warnings.append(
                     f"Dual Water swb={float(req.swb):.2f} differs from the PHIE-derived bound-water "
@@ -8851,16 +8774,22 @@ def workspace_saturation(
             save_sat_cols.append("RHO_HC")
         if req.phit is not None:
             save_sat_cols.append("PHIT")
+        if req.phie is not None:
+            save_sat_cols.append("PHIE")
         if req.vclay is not None:
             save_sat_cols.append("VCLAY")
 
         saved_rows = 0
         if req.save:
             save_df = out_df.loc[primary_swt.notna(), save_sat_cols]
-            saved_rows = _save_curves_to_well(project_id, well_name, save_df)
+            saved_rows = _save_curves_to_well(
+                project_id, well_name, save_df, clear_nulls=True
+            )
         else:
             _update_in_memory_well_cache(
-                project_id, well_name, out_df.loc[primary_swt.notna(), save_sat_cols]
+                project_id,
+                well_name,
+                out_df.loc[primary_swt.notna(), save_sat_cols],
             )
 
         detected_contacts = []
@@ -9136,9 +9065,10 @@ def workspace_reservoir_summary(
             req.cut_offs, req.sat_basis
         )
         for needed in (phi_name, sw_name):
-            if needed not in df.columns or not pd.to_numeric(
-                df[needed], errors="coerce"
-            ).notna().any():
+            if (
+                needed not in df.columns
+                or not pd.to_numeric(df[needed], errors="coerce").notna().any()
+            ):
                 raise ValueError(
                     f"{needed} curve is required for the '{req.sat_basis}' basis reservoir summary. "
                     "Run the porosity and saturation steps, or switch the saturation basis."
@@ -13910,7 +13840,11 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     noise = 1.0 + 0.03 * ((-1.0) ** idx_pt)
                     j_v = float(j_a * (swn_v ** (-j_b)) * noise)
                     pc_v = float(
-                        max((j_v * req.ift * cos_t) / (Config.LEVERETT_J_CONST * sqrt_kp), 0.05)
+                        max(
+                            (j_v * req.ift * cos_t)
+                            / (Config.LEVERETT_J_CONST * sqrt_kp),
+                            0.05,
+                        )
                     )
                     sw_v = float(np.clip(swirr + swn_v * (1.0 - swirr), 0.02, 0.99))
                     h_v = float(pc_v / grad_psi)
@@ -16079,9 +16013,15 @@ def workspace_stick_plot(
                 ):
                     swt_s = pd.Series(
                         swt_from_swe(
-                            pd.to_numeric(wdf_sorted["SWE"], errors="coerce").to_numpy(dtype=float),
-                            pd.to_numeric(wdf_sorted["PHIT"], errors="coerce").to_numpy(dtype=float),
-                            pd.to_numeric(wdf_sorted["PHIE"], errors="coerce").to_numpy(dtype=float),
+                            pd.to_numeric(wdf_sorted["SWE"], errors="coerce").to_numpy(
+                                dtype=float
+                            ),
+                            pd.to_numeric(wdf_sorted["PHIT"], errors="coerce").to_numpy(
+                                dtype=float
+                            ),
+                            pd.to_numeric(wdf_sorted["PHIE"], errors="coerce").to_numpy(
+                                dtype=float
+                            ),
                         ),
                         index=wdf_sorted.index,
                         dtype=float,
@@ -20392,7 +20332,9 @@ def workspace_save_computed_curves(
             raise ValueError("No valid curve columns found to save.")
 
         out_df = pd.DataFrame(cols).dropna(subset=["DEPTH"]).reset_index(drop=True)
-        saved_rows = _save_curves_to_well(project_id, well_name, out_df)
+        saved_rows = _save_curves_to_well(
+            project_id, well_name, out_df, clear_nulls=True
+        )
 
         return {
             "well_name": well_name,
@@ -23463,7 +23405,9 @@ def workspace_multi_well_volumetrics(
                     1.0, shf_ift_default * math.cos(math.radians(shf_theta_default))
                 )
                 sqrt_k_phi = np.sqrt(k_samples / poro_arr)[:, None]
-                J_matrix = Config.LEVERETT_J_CONST * (Pc_matrix / sigma_cos) * sqrt_k_phi
+                J_matrix = (
+                    Config.LEVERETT_J_CONST * (Pc_matrix / sigma_cos) * sqrt_k_phi
+                )
 
                 b_abs = max(0.05, abs(shf_b_default))
                 a_val = max(1e-4, shf_a_default)
@@ -23485,7 +23429,11 @@ def workspace_multi_well_volumetrics(
                 p50_phi = float(np.median(poro_arr))
                 p50_H = np.maximum(0.0, abs(p50_fwl - z_crest) * (1.0 - xi))
                 p50_Pc = p50_H * delta_rho * conv
-                p50_J = Config.LEVERETT_J_CONST * (p50_Pc / sigma_cos) * math.sqrt(p50_k / p50_phi)
+                p50_J = (
+                    Config.LEVERETT_J_CONST
+                    * (p50_Pc / sigma_cos)
+                    * math.sqrt(p50_k / p50_phi)
+                )
                 with np.errstate(divide="ignore", invalid="ignore"):
                     p50_swn = np.where(
                         (p50_J > 1e-4) & (p50_H > 0),

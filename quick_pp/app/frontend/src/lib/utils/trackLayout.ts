@@ -32,3 +32,123 @@ export type TrackKey = keyof typeof TRACK_LAYOUT;
  * the old combined lithology track stretched it x2 to share a 0 -> 1 axis.
  */
 export const POROSITY_TRACK_RANGE = [0, 0.5] as const;
+
+/** Caliper & bit-size scale (in) mapped onto the right half (x = 100..200) of Track 1 (GR 0..200). */
+export const CALI_SCALE_MIN_IN = 6;
+export const CALI_SCALE_MAX_IN = 16;
+export const CALI_TRACK_X_MIN = 100;
+export const CALI_TRACK_X_MAX = 200;
+
+/** Map a caliper or bit-size value (inches) onto Track 1's right half [100, 200]. */
+export function caliInToTrack1X(valIn: number | null | undefined, clamp = false): number | null {
+	if (valIn === null || valIn === undefined || !Number.isFinite(valIn)) return null;
+	const x =
+		CALI_TRACK_X_MIN +
+		((valIn - CALI_SCALE_MIN_IN) / (CALI_SCALE_MAX_IN - CALI_SCALE_MIN_IN)) *
+			(CALI_TRACK_X_MAX - CALI_TRACK_X_MIN);
+	if (clamp) return Math.max(CALI_TRACK_X_MIN, Math.min(CALI_TRACK_X_MAX, x));
+	return Math.max(CALI_TRACK_X_MIN, x);
+}
+
+export interface CaliBsFillSeries {
+	y: number[];
+	bsX: number[];
+	washoutX: number[];
+	mudcakeX: number[];
+	hasWashout: boolean;
+	hasMudcake: boolean;
+}
+
+/**
+ * Build gap-pinched, crossing-interpolated Plotly 'tonextx' fill arrays for CALI vs BS
+ * on the right half of Track 1 [100, 200]:
+ * - washoutX = max(bsX, caliX) -> fills CALI > BS (washout / hole enlargement)
+ * - mudcakeX = min(bsX, caliX) -> fills CALI < BS (mudcake / tight hole)
+ *
+ * Inserts exact linear crossing points where (CALI - BS) changes sign so the two fills
+ * meet cleanly without jagged triangles or bleed-through, and pinches to bsX across gaps.
+ */
+export function buildCaliBsFillSeries(
+	caliIn: readonly (number | null)[],
+	bsIn: readonly (number | null)[],
+	depths: readonly number[]
+): CaliBsFillSeries {
+	const y: number[] = [];
+	const bsX: number[] = [];
+	const washoutX: number[] = [];
+	const mudcakeX: number[] = [];
+	let hasWashout = false;
+	let hasMudcake = false;
+
+	const n = Math.min(caliIn.length, bsIn.length, depths.length);
+	const mapC = new Array<number | null>(n);
+	const mapB = new Array<number | null>(n);
+	let lastPinch = CALI_TRACK_X_MIN;
+	let foundPinch = false;
+
+	for (let i = 0; i < n; i++) {
+		const c = caliInToTrack1X(caliIn[i], true);
+		const b = caliInToTrack1X(bsIn[i], true);
+		mapC[i] = c;
+		mapB[i] = b;
+		if (!foundPinch && b !== null) {
+			lastPinch = b;
+			foundPinch = true;
+		}
+	}
+
+	const isValid = (idx: number) =>
+		idx >= 0 &&
+		idx < n &&
+		mapC[idx] !== null &&
+		mapB[idx] !== null &&
+		Number.isFinite(depths[idx]);
+
+	const pushPoint = (depth: number, b: number, w: number, m: number) => {
+		y.push(depth);
+		bsX.push(b);
+		washoutX.push(w);
+		mudcakeX.push(m);
+	};
+
+	for (let i = 0; i < n; i++) {
+		const d = depths[i];
+		if (!Number.isFinite(d)) continue;
+
+		if (isValid(i)) {
+			const c = mapC[i]!;
+			const b = mapB[i]!;
+			lastPinch = b;
+
+			if (!isValid(i - 1)) {
+				// Pinch start of valid segment so tonextx has zero area entering from a gap
+				pushPoint(d, b, b, b);
+			} else {
+				// Insert exact linear crossing point when CALI crosses BS between i-1 and i
+				const cPrev = mapC[i - 1]!;
+				const bPrev = mapB[i - 1]!;
+				const diff0 = cPrev - bPrev;
+				const diff1 = c - b;
+				if ((diff0 > 0 && diff1 < 0) || (diff0 < 0 && diff1 > 0)) {
+					const t = diff0 / (diff0 - diff1);
+					const dCross = depths[i - 1] + t * (d - depths[i - 1]);
+					const xCross = bPrev + t * (b - bPrev);
+					pushPoint(dCross, xCross, xCross, xCross);
+				}
+			}
+
+			if (c > b + 1e-6) hasWashout = true;
+			if (c < b - 1e-6) hasMudcake = true;
+			pushPoint(d, b, Math.max(b, c), Math.min(b, c));
+
+			if (!isValid(i + 1)) {
+				// Pinch end of valid segment
+				pushPoint(d, b, b, b);
+			}
+		} else {
+			pushPoint(d, lastPinch, lastPinch, lastPinch);
+		}
+	}
+
+	return { y, bsX, washoutX, mudcakeX, hasWashout, hasMudcake };
+}

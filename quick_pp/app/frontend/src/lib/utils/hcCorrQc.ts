@@ -1082,16 +1082,23 @@ export function computeHcCorrQcSummary(
 		}
 
 		if (badholeCount > 0) {
+			const bhMaxShift = Math.max(
+				...bhDnphi.map(Math.abs),
+				...bhDrhob.map(Math.abs)
+			);
 			regimeRows.push({
-				REGIME: 'Badhole / Washout',
+				REGIME: activeMode === 'den' ? 'Badhole / Washout' : 'Badhole / Washout (Protected / Skipped)',
 				SAMPLES: badholeCount,
 				SHARE_PCT: Number(((badholeCount * 100) / denom).toFixed(1)),
 				MEAN_DNPHI: roundTo(meanOf(bhDnphi), 4),
 				MEAN_DRHOB: roundTo(meanOf(bhDrhob), 4),
 				MEAN_DPHIT: roundTo(meanOf(bhDphit), 4),
 				MEAN_SHI: null,
-				STATUS: 'INFO',
-				DETAIL: 'Flagged by borehole washout/DRHO guard (skipped or VSH_GR reconstructed)'
+				STATUS: activeMode === 'den' ? 'INFO' : bhMaxShift <= 0.002 ? 'PASS' : 'WARN',
+				DETAIL:
+					activeMode === 'den'
+						? 'Flagged by borehole washout/DRHO guard (density reconstructed)'
+						: `Excluded from HC shift (max |Δ|=${bhMaxShift.toFixed(4)})`
 			});
 		}
 	}

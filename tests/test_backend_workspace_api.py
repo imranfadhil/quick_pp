@@ -2182,7 +2182,7 @@ def test_badhole_flagging_and_litho_poro_badhole_treatments(client_and_project):
     assert bh_body["data"]["BADHOLE"][0] == 0.0
     assert np.isclose(bh_body["data"]["DCALI"][2], 4.5)
 
-    # 2. Treatment = 'ignore': index 2 should be None (NaN) in lithology and porosity outputs
+    # 2. Treatment = 'ignore': index 2 nullifies lithology (None) and zeroes porosity (0.0, emulating coal)
     r_lith_ign = client.post(
         f"/quick_pp/workspace/projects/{pid}/wells/Well-A/lithology",
         json={"model": "ssc", "badhole_treatment": "ignore", "save": False},
@@ -2200,8 +2200,9 @@ def test_badhole_flagging_and_litho_poro_badhole_treatments(client_and_project):
     )
     assert r_poro_ign.status_code == 200
     poro_ign = r_poro_ign.json()
-    assert poro_ign["data"]["PHIT"][2] is None
-    assert poro_ign["data"]["PHIE"][2] is None
+    assert poro_ign["data"]["PHIT"][2] == 0.0
+    assert poro_ign["data"]["PHIE"][2] == 0.0
+    assert poro_ign["data"]["PHID"][2] == 0.0
     # Index 2 had a core sample (CPORE=0.19), so excluding badhole leaves 4 core comparison points
     assert poro_ign["core_metrics"]["count"] == 4
 
@@ -2281,6 +2282,117 @@ def test_badhole_flagging_and_litho_poro_badhole_treatments(client_and_project):
     # With vsh_gr reconstruction via den_correction, PHIT[2] is realistic (~0.10 - 0.30)
     assert poro_gr["PHIT"][2] is not None
     assert 0.05 < poro_gr["PHIT"][2] < 0.35
+
+    # 5. Switching from saved vsh_gr to 'ignore' (nullify) must persist through Perm & Saturation
+    #    without reverting PHIT to stale DB/cache values, and must emulate coal:
+    #    PHIT=0, PHIE=0, PERM=0.001, SWT=1.0, SWE=1.0, BVW=0, BVHC=0, FLUID_TYPE='NON_RESERVOIR'.
+    r_lith_ign_live = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/lithology",
+        json={"model": "ssc", "badhole_treatment": "ignore", "save": False},
+    )
+    assert r_lith_ign_live.status_code == 200
+    lith_live = r_lith_ign_live.json()["data"]
+    assert lith_live["VCLAY"][2] is None
+
+    r_poro_ign_live = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/porosity",
+        json={"method": "neu_den", "badhole_treatment": "ignore", "save": False},
+    )
+    assert r_poro_ign_live.status_code == 200
+    poro_live = r_poro_ign_live.json()["data"]
+    assert poro_live["PHIT"][2] == 0.0
+    assert poro_live["PHIE"][2] == 0.0
+
+    # Run Permeability right after live preview (sending live curves just like InspectorPerm)
+    r_perm_ign = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/permeability",
+        json={
+            "method": "choo",
+            "depths": poro_live["DEPTH"],
+            "phit": poro_live["PHIT"],
+            "vclay": lith_live["VCLAY"],
+            "vsilt": lith_live["VSILT"],
+            "vshale": lith_live["VSHALE"],
+            "save": False,
+        },
+    )
+    assert r_perm_ign.status_code == 200, r_perm_ign.text
+    perm_ign = r_perm_ign.json()["data"]
+    assert perm_ign["PHIT"][2] == 0.0
+    assert np.isclose(perm_ign["PERM"][2], 0.001)
+    assert perm_ign["PERM"][1] is not None and perm_ign["PERM"][1] > 0.001
+
+    # Run Saturation right after live preview (sending live curves just like InspectorSaturation)
+    r_sat_ign = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/saturation",
+        json={
+            "method": "waxman_smits",
+            "water_salinity": 35000.0,
+            "depths": poro_live["DEPTH"],
+            "phit": poro_live["PHIT"],
+            "phie": poro_live["PHIE"],
+            "vclay": lith_live["VCLAY"],
+            "vshale": lith_live["VSHALE"],
+            "save": False,
+        },
+    )
+    assert r_sat_ign.status_code == 200, r_sat_ign.text
+    sat_ign = r_sat_ign.json()["data"]
+    assert sat_ign["PHIT"][2] == 0.0
+    assert sat_ign["PHIE"][2] == 0.0
+    for sw_col in (
+        "SWT",
+        "SWT_ARCHIE",
+        "SWT_WAXMAN",
+        "SWT_SIMANDOUX",
+        "SWT_INDONESIAN",
+        "SWT_DUAL_WATER",
+        "SWE",
+    ):
+        assert sat_ign[sw_col][2] == 1.0, (
+            f"{sw_col}[2] should be 1.0 in nullified badhole"
+        )
+    assert sat_ign["BVW"][2] == 0.0
+    assert sat_ign["BVHC"][2] == 0.0
+    assert sat_ign["HC_FLAG"][2] == 0
+    assert sat_ign["FLUID_TYPE"][2] == "NON_RESERVOIR"
+
+    # 6. Persist 'ignore' to DB, invalidate cache completely, and verify DB reload + Perm/Sat preserve it
+    r_lith_save = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/lithology",
+        json={"model": "ssc", "badhole_treatment": "ignore", "save": True},
+    )
+    assert r_lith_save.status_code == 200
+    r_poro_save = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/porosity",
+        json={"method": "neu_den", "badhole_treatment": "ignore", "save": True},
+    )
+    assert r_poro_save.status_code == 200
+
+    ws_service.invalidate_well_cache(project_id=pid, well_name="Well-A")
+    reloaded = ws_service._get_filtered_well_df(pid, "Well-A", None, None, None)
+    assert pd.isna(reloaded.loc[2, "VCLAY"])
+    assert pd.isna(reloaded.loc[2, "VSAND"])
+    assert reloaded.loc[2, "PHIT"] == 0.0
+    assert reloaded.loc[2, "PHIE"] == 0.0
+
+    # Perm & Saturation without client fallback arrays read directly from persisted DB
+    r_perm_db = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/permeability",
+        json={"method": "choo", "save": True},
+    )
+    assert r_perm_db.status_code == 200, r_perm_db.text
+    assert r_perm_db.json()["data"]["PHIT"][2] == 0.0
+    assert np.isclose(r_perm_db.json()["data"]["PERM"][2], 0.001)
+
+    r_sat_db = client.post(
+        f"/quick_pp/workspace/projects/{pid}/wells/Well-A/saturation",
+        json={"method": "waxman_smits", "water_salinity": 35000.0, "save": True},
+    )
+    assert r_sat_db.status_code == 200, r_sat_db.text
+    assert r_sat_db.json()["data"]["PHIT"][2] == 0.0
+    assert r_sat_db.json()["data"]["SWT"][2] == 1.0
+    assert r_sat_db.json()["data"]["SWE"][2] == 1.0
 
 
 def test_workspace_stick_plot(client_and_project):

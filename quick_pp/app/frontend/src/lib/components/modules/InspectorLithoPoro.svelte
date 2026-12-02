@@ -2580,7 +2580,7 @@
 				>
 					<option value="vsh_gr">Lithology from GR</option>
 					<option value="interpolate">Interpolate Intervals</option>
-					<option value="ignore">Ignore / Nullify (NaN)</option>
+					<option value="ignore">Ignore / Nullify (Φ=0, Sw=1)</option>
 					<option value="none">Use Normally</option>
 				</select>
 			</div>
@@ -2591,7 +2591,7 @@
 				{:else if workbench.lithoParams.badholeTreatment === 'interpolate'}
 					Linearly interpolates mineral volumes and porosity (<span class="mono-num">PHIT</span>, <span class="mono-num">PHIE</span>) across flagged washout intervals from adjacent good-hole depths.
 				{:else if workbench.lithoParams.badholeTreatment === 'ignore'}
-					Nullifies (<span class="mono-num">NaN</span>) lithology volumes and porosity curves in flagged badhole intervals and excludes them from Core QC.
+					Nullifies lithology volumes (<span class="mono-num">NaN</span>) and zeroes porosity (<span class="mono-num">PHIT</span>/<span class="mono-num">PHIE</span> = 0, emulating coal so <span class="mono-num">PERM</span> = 0.001 mD and <span class="mono-num">SWT</span> = 1) in flagged badhole intervals, excluding them from Core QC.
 				{:else}
 					Evaluates NPHI/RHOB normally without overriding washout intervals.
 				{/if}

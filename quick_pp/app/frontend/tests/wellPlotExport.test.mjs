@@ -276,3 +276,52 @@ test('LogTrackCanvas SSR renders dedicated ZONES column when tops exist and omit
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
 	}
 });
+
+test('caliInToTrack1X and buildCaliBsFillSeries map 6-16 in to right half with crossing interpolation', async () => {
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const { caliInToTrack1X, buildCaliBsFillSeries } = await server.ssrLoadModule(
+			'/src/lib/utils/trackLayout.ts'
+		);
+
+		assert.equal(caliInToTrack1X(6), 100);
+		assert.equal(caliInToTrack1X(8.5), 125);
+		assert.equal(caliInToTrack1X(16), 200);
+		assert.equal(caliInToTrack1X(4), 100); // clamped above left half
+		assert.equal(caliInToTrack1X(null), null);
+
+		// Crosses BS=8.5 from 7.5 (mudcake) -> 10.5 (washout) between depths 1000 and 1003
+		// Exact crossing at t = 1/3 -> depth 1001, x = 125; then a null gap at 1004; then washout at 1005
+		const cali = [7.5, 10.5, null, 9.5];
+		const bs = [8.5, 8.5, 8.5, 8.5];
+		const depths = [1000, 1003, 1004, 1005];
+		const res = buildCaliBsFillSeries(cali, bs, depths);
+
+		assert.equal(res.hasWashout, true);
+		assert.equal(res.hasMudcake, true);
+
+		// Crossing point at depth 1001 should exist with bsX === washoutX === mudcakeX === 125
+		const crossIdx = res.y.findIndex((d) => Math.abs(d - 1001) < 1e-6);
+		assert.ok(crossIdx >= 0, 'Expected interpolated crossing point at depth 1001');
+		assert.equal(res.bsX[crossIdx], 125);
+		assert.equal(res.washoutX[crossIdx], 125);
+		assert.equal(res.mudcakeX[crossIdx], 125);
+
+		// Across the null gap at 1004, washout and mudcake must pinch to bsX (zero area)
+		const gapIdx = res.y.indexOf(1004);
+		assert.ok(gapIdx >= 0);
+		assert.equal(res.washoutX[gapIdx], res.bsX[gapIdx]);
+		assert.equal(res.mudcakeX[gapIdx], res.bsX[gapIdx]);
+
+		// Every fill coordinate stays inside Track 1 right half [100, 200]
+		for (let i = 0; i < res.y.length; i++) {
+			assert.ok(res.washoutX[i] >= res.bsX[i] && res.washoutX[i] <= 200);
+			assert.ok(res.mudcakeX[i] <= res.bsX[i] && res.mudcakeX[i] >= 100);
+		}
+	} finally {
+		await server.close();
+	}
+});

@@ -11,6 +11,17 @@ test('plot scales mineral fractions to available matrix without changing source 
 	assert.deepEqual(curves, [[0.2, 0.4, null, 0], [0.8, 0.4, null, 0]]);
 });
 
+test('plot normalizes mineral fractions across full 0..1 when includePore is false', () => {
+	const curves = [[0.2, 0.3, null, 0], [0.8, 0.3, null, 0]];
+	const matrixOnly = scaleLithologyForPlot(curves, [0.25, 0.4, 0.2, 1], false);
+	assert.ok(Math.abs(matrixOnly[0][0] - 0.2) < 1e-12);
+	assert.ok(Math.abs(matrixOnly[1][0] - 0.8) < 1e-12);
+	assert.ok(Math.abs(matrixOnly[0][1] - 0.5) < 1e-12);
+	assert.ok(Math.abs(matrixOnly[1][1] - 0.5) < 1e-12);
+	assert.equal(matrixOnly[0][2], null);
+	assert.equal(matrixOnly[0][3], 0);
+});
+
 test('fluid pore stack draws bulk hydrocarbons plus residual water without overflow', () => {
 	const near = (a, b) => Math.abs(a - b) < 1e-9;
 	const phit = [0.2, 0.3, null];

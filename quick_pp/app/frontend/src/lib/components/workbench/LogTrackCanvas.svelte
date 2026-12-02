@@ -25,7 +25,12 @@
 		buildMobilityTrace,
 		PERMEABILITY_TRACK_RANGE
 	} from '$lib/utils/mobility';
-	import { POROSITY_TRACK_RANGE, TRACK_LAYOUT } from '$lib/utils/trackLayout';
+	import {
+		POROSITY_TRACK_RANGE,
+		TRACK_LAYOUT,
+		buildCaliBsFillSeries,
+		caliInToTrack1X
+	} from '$lib/utils/trackLayout';
 	import WellPlotExportPanel from './WellPlotExportPanel.svelte';
 	import quickPpLogo from '$lib/assets/logo.png';
 	import { authState } from '$lib/state/auth.svelte';
@@ -212,9 +217,8 @@
 		depthIndex === 'TVDSS' && hasTvdss ? 'TVDSS' : 'MD'
 	);
 
-	let showTopLabels = $state(true);
 	let showDualDepth = $derived(hasTvdss && showTvdssTrack);
-	let showZoneColumn = $derived(wellData.tops.length > 0 && showTopLabels);
+	let showZoneColumn = $derived(wellData.tops.length > 0);
 	let depthTrackWidth = $derived(showDualDepth ? DUAL_DEPTH_WIDTH : SINGLE_DEPTH_WIDTH);
 	let zoneTrackWidth = $derived(showZoneColumn ? ZONE_COLUMN_WIDTH : 0);
 	let depthGutterWidth = $derived(depthTrackWidth + zoneTrackWidth);
@@ -461,6 +465,10 @@
 		);
 		return hasHc || hasSw;
 	});
+	let hasPhitCurve = $derived(
+		Boolean(wellData.curves['PHIT']?.some((v) => typeof v === 'number' && Number.isFinite(v)))
+	);
+	let hasFluidToggle = $derived(hasFluidCurves || hasPhitCurve);
 	const ENV_CORRECTION_CURVES = [
 		'GR_ENV_CORR',
 		'RT_ENV_CORR',
@@ -1525,33 +1533,98 @@
 		}
 		const cali = pick('CALI');
 		const bs = pick('BS');
-		if (bs.some((v) => v !== null)) {
-			const bsDec = decimateSvg(bs);
+		const hasBsCurve = bs.some((v) => v !== null);
+		const hasCaliCurve = cali.some((v) => v !== null);
+		const bsDec = hasBsCurve ? decimateSvg(bs) : [];
+		const caliDec = hasCaliCurve ? decimateSvg(cali) : [];
+
+		// Right-half (x = 100..200) CALI vs BS shading:
+		// rose/red for washout (CALI > BS), teal for mudcake / tight hole (CALI < BS)
+		if (hasBsCurve && hasCaliCurve) {
+			const caliFill = buildCaliBsFillSeries(caliDec, bsDec, svgDepth);
+			if (caliFill.hasWashout) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'CALI_WASHOUT_BASE',
+					x: caliFill.bsX,
+					y: caliFill.y,
+					xaxis: 'x',
+					yaxis: 'y',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'CALI_WASHOUT',
+					x: caliFill.washoutX,
+					y: caliFill.y,
+					xaxis: 'x',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(239, 68, 68, 0.30)',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+			}
+			if (caliFill.hasMudcake) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'CALI_MUDCAKE_BASE',
+					x: caliFill.bsX,
+					y: caliFill.y,
+					xaxis: 'x',
+					yaxis: 'y',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'CALI_MUDCAKE',
+					x: caliFill.mudcakeX,
+					y: caliFill.y,
+					xaxis: 'x',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(13, 148, 136, 0.28)',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+			}
+		}
+
+		if (hasBsCurve) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
 				name: 'BS',
-				x: bsDec.map((v) => (v !== null ? (v - 6) * 20 : null)),
+				x: bsDec.map((v) => caliInToTrack1X(v)),
 				customdata: bsDec,
 				y: svgDepth,
 				xaxis: 'x',
 				yaxis: 'y',
-				line: { color: '#64748B', width: 1.0, dash: '4px,2px' },
+				line: { color: '#475569', width: 1.05, dash: '4px,2px' },
 				hovertemplate: 'BS: %{customdata:.2f} in<extra></extra>'
 			});
 		}
-		if (cali.length) {
-			const caliDec = decimateSvg(cali);
+		if (hasCaliCurve) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
 				name: 'CALI',
-				x: caliDec.map((v) => (v !== null ? (v - 6) * 20 : null)), // normalized onto 0-200 track (6-16 in)
+				x: caliDec.map((v) => caliInToTrack1X(v)), // mapped onto right half 100-200 (6-16 in)
 				customdata: caliDec,
 				y: svgDepth,
 				xaxis: 'x',
 				yaxis: 'y',
-				line: { color: PETRO_COLORS.cali, width: 1.1, dash: 'dot' },
+				line: { color: '#1E293B', width: 1.15 },
 				hovertemplate: 'CALI: %{customdata:.2f} in<extra></extra>'
 			});
 		}
@@ -2139,7 +2212,15 @@
 		const lithoToPlot = activeLithoSpecs;
 		if (lithoToPlot.length > 0) {
 			const rawLithArrs = lithoToPlot.map(({ arr }) => decimateSvg(arr));
-			const decLithArrs = scaleLithologyForPlot(rawLithArrs, decimateSvg(phit));
+			const decPhitForLitho = decimateSvg(phit);
+			const includePoreInLitho =
+				showFluidInPore &&
+				decPhitForLitho.some((v) => v !== null && Number.isFinite(v));
+			const decLithArrs = scaleLithologyForPlot(
+				rawLithArrs,
+				decPhitForLitho,
+				includePoreInLitho
+			);
 			const hasLithAt = (idx: number) =>
 				idx >= 0 &&
 				idx < svgDepth.length &&
@@ -2215,12 +2296,16 @@
 					mode: 'lines',
 					name: spec.mnemonic,
 					x: svgDepth.map((_, i) => (hasLithAt(i) ? nextStrokeCum[i] : null)),
-					customdata: rawArr,
+					customdata: includePoreInLitho
+						? decArr.map((bulk, i) => [bulk, rawArr[i]])
+						: decArr,
 					y: svgDepth,
 					xaxis: 'x4',
 					yaxis: 'y',
 					line: { color: spec.strokeHex, width: 0.9 },
-					hovertemplate: `${spec.mnemonic} (${spec.shortLabel}): %{customdata:.3f} v/v<extra></extra>`
+					hovertemplate: includePoreInLitho
+						? `${spec.mnemonic} (${spec.shortLabel}): %{customdata[0]:.3f} v/v bulk (%{customdata[1]:.3f} matrix)<extra></extra>`
+						: `${spec.mnemonic} (${spec.shortLabel}): %{customdata:.3f} v/v (matrix)<extra></extra>`
 				});
 
 				cumFillVol = nextFillCum;
@@ -3542,7 +3627,6 @@
 			showEnvCorrections,
 			showMobility,
 			mobilityData,
-			showTopLabels,
 			depthDisplay.unit,
 			effectiveDepthIndex,
 			showDualDepth,
@@ -4455,21 +4539,6 @@
 		<div class="flex shrink-0 items-center gap-2">
 			<label
 				class="flex items-center gap-1 text-[10px] text-[var(--text-secondary)]"
-				title="Global display depth unit across logs, headers, tables, intervals, and plots"
-			>
-				Depth
-				<select
-					value={depthDisplay.unit}
-					onchange={(e) =>
-						depthDisplay.setUnit(e.currentTarget.value === 'ft' ? 'ft' : 'm')}
-					class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px]"
-				>
-					<option value="m">m</option>
-					<option value="ft">ft</option>
-				</select>
-			</label>
-			<label
-				class="flex items-center gap-1 text-[10px] text-[var(--text-secondary)]"
 				title="Select primary vertical depth index: MD (Measured Depth) or TVDSS (True Vertical Depth Sub-Sea)"
 			>
 				Index
@@ -4592,30 +4661,17 @@
 					<span class="font-medium text-emerald-700 dark:text-emerald-400">TOC</span>
 				</label>
 			{/if}
-			{#if hasFluidCurves}
+			{#if hasFluidToggle}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Fill the lithology track pore space with VOIL / VGAS / VWATER fluid volumes"
+					title="Checked: solid lithology (1 − PHIT) + pore space / fluids = 1 v/v. Unchecked: lithology matrix only (0–1 v/v)."
 				>
 					<input
 						type="checkbox"
 						bind:checked={showFluidInPore}
 						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-sky-600 focus:ring-0"
 					/>
-					<span class="font-medium text-sky-700 dark:text-sky-400">FLUID</span>
-				</label>
-			{/if}
-			{#if wellData.tops.length > 0}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide the dedicated formation zones column between Depth and GR"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showTopLabels}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-blue-600 focus:ring-0"
-					/>
-					<span class="font-medium text-blue-600 dark:text-blue-400">Tops</span>
+					<span class="font-medium text-sky-700 dark:text-sky-400">Fluid</span>
 				</label>
 			{/if}
 			{#if wellData.contacts.length > 0}
@@ -4757,27 +4813,53 @@
 		</div>
 
 		<div class="relative flex h-[62px] w-full">
-			<!-- Track 1: GR (0 - 200 gAPI) & CALI / BS (6 - 16 in) -->
+			<!-- Track 1: GR (0 - 200 gAPI) & right-half CALI / BS (6 - 16 in) -->
 			<div
 				style="left: {TRACK_LAYOUT.gr.left}%; width: {TRACK_LAYOUT.gr.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
-				<div
-					class="mono-num flex items-center justify-between text-[8px] font-medium whitespace-nowrap"
-					style="color: {PETRO_COLORS.cali}"
-				>
-					<span>6</span>
-					<span class="font-sans text-[8px] font-semibold">
-						CALI{#if wellData.curves['BS']}
-							/ BS{/if} (in)
+				<div class="-mx-1 flex items-center">
+					<!-- Left half: compact CALI-BS shade legend & BH flag -->
+					<div class="flex w-1/2 items-center gap-1 overflow-hidden px-1 text-[7px] leading-none">
+						{#if wellData.curves['CALI'] && wellData.curves['BS']}
+							<span
+								class="inline-flex items-center gap-0.5 font-semibold text-red-700"
+								title="Washout: CALI > BS (rose fill)"
+							>
+								<span
+									class="rounded-2xs inline-block h-1.5 w-1.5 border border-red-400 bg-red-500/35"
+								></span>WO
+							</span>
+							<span
+								class="inline-flex items-center gap-0.5 font-semibold text-teal-700"
+								title="Mudcake / tight hole: CALI < BS (teal fill)"
+							>
+								<span
+									class="rounded-2xs inline-block h-1.5 w-1.5 border border-teal-500 bg-teal-500/35"
+								></span>MC
+							</span>
+						{/if}
 						{#if wellData.curves['BADHOLE']}
 							<span
-								class="rounded-2xs ml-0.5 bg-red-100 px-0.5 text-[7.5px] font-bold text-red-700"
-								>BH</span
+								class="rounded-2xs bg-red-100 px-0.5 text-[7px] font-bold text-red-700"
+								title="Badhole flag (red strip on right edge)">BH</span
 							>
 						{/if}
-					</span>
-					<span>16</span>
+					</div>
+					<!-- Right half: CALI / BS (6 - 16 in) aligned with x = 100..200 -->
+					<div class="flex w-1/2 flex-col border-l border-slate-300/80 px-0.5">
+						<div
+							class="mono-num flex items-center justify-between text-[7.5px] font-medium whitespace-nowrap"
+							style="color: {PETRO_COLORS.cali}"
+						>
+							<span>6</span>
+							<span class="font-sans text-[7.5px] font-semibold">
+								CALI{#if wellData.curves['BS']}/BS{/if}
+							</span>
+							<span>16</span>
+						</div>
+						<div class="mt-0.5 h-0 w-full border-t border-slate-600"></div>
+					</div>
 				</div>
 				{#if hasSpectralGr && showSpectralGr}
 					<div
@@ -5167,7 +5249,7 @@
 				{#if showFluidInPore && hasFluidCurves}
 					<div
 						class="mt-0.5 flex flex-wrap items-center justify-center gap-1"
-						title="Pore fluids: oil/gas are bulk PHIT x (1 - Sw); water is the residual PHIT x Sw. Matrix + fluids = 1 v/v."
+						title="Bulk rock view: matrix (1 − PHIT) + pore fluids (VOIL / VGAS / VWATER) = 1 v/v."
 					>
 						{#each [{ key: 'VOIL', label: 'OIL', color: PETRO_COLORS.oil, show: wellData.curves['VOIL']?.some((v) => v !== null) }, { key: 'VGAS', label: 'GAS', color: PETRO_COLORS.gas, show: wellData.curves['VGAS']?.some((v) => v !== null) }, { key: 'SW', label: 'WATER', color: PETRO_COLORS.water, show: hasFluidCurves }] as fluid (fluid.key)}
 							{#if fluid.show}
@@ -5182,6 +5264,31 @@
 								</span>
 							{/if}
 						{/each}
+					</div>
+				{:else if showFluidInPore && hasPhitCurve}
+					<div
+						class="mt-0.5 flex items-center justify-center"
+						title="Bulk rock view: solid matrix (1 − PHIT) + unfilled pore space = 1 v/v."
+					>
+						<span
+							class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[7px] leading-tight font-semibold text-slate-600 shadow-2xs"
+						>
+							<span
+								class="rounded-2xs inline-block h-1.5 w-1.5 border border-slate-300 bg-white"
+							></span>
+							<span>PORE</span>
+						</span>
+					</div>
+				{:else if !showFluidInPore && hasPhitCurve}
+					<div
+						class="mt-0.5 flex items-center justify-center"
+						title="Matrix-only view: mineral volumes normalized across 0–1 v/v (pore space excluded)."
+					>
+						<span
+							class="rounded-2xs inline-flex items-center border border-slate-200/80 bg-slate-50 px-1 py-0 text-[7px] leading-tight font-medium text-slate-500"
+						>
+							Matrix only (0–1)
+						</span>
 					</div>
 				{/if}
 			</div>

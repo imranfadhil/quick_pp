@@ -1607,13 +1607,20 @@
 			const badholeIdx: number[] = [];
 			let minRhob = 1.85;
 
+			const hasManualCoalOverride =
+				!workbench.lithoParams.bypassManualOverrides &&
+				(workbench.lithoParams.manualOverrides ?? []).some(
+					(o) => o.enabled !== false && o.coalMode === 'flag'
+				);
+			const showCoalFlags = workbench.lithoParams.enableCoalFlagging || hasManualCoalOverride;
+
 			for (const idx of indices) {
 				const x = nphiArr[idx];
 				const y = rhobArr[idx];
 				if (Number.isFinite(x) && Number.isFinite(y)) {
 					if (y < minRhob && y > 0.8) minRhob = y;
 					const isCoal =
-						workbench.lithoParams.enableCoalFlagging &&
+						showCoalFlags &&
 						Number.isFinite(coalFlagArr[idx]) &&
 						coalFlagArr[idx] >= 0.5;
 					const isBadhole =

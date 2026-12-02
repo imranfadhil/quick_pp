@@ -891,20 +891,6 @@
 					</div>
 				{/if}
 
-				<label
-					class="mb-1.5 flex items-center justify-between text-[10px] text-[var(--text-muted)]"
-				>
-					Depth Display Unit (all logs, tables, headers &amp; plots)
-					<select
-						value={depthDisplay.unit}
-						onchange={(e) =>
-							depthDisplay.setUnit(e.currentTarget.value === 'ft' ? 'ft' : 'm')}
-						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px]"
-					>
-						<option value="m">m</option>
-						<option value="ft">ft</option>
-					</select>
-				</label>
 				<div class="mb-2.5 grid grid-cols-2 gap-2">
 					<label class="block">
 						<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]"
