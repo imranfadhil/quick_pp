@@ -82,6 +82,7 @@ from quick_pp.geostatistics import (
 )
 from quick_pp.las_handler import extract_las_metadata
 from quick_pp.lithology import gr_index, spectral_cgr
+from quick_pp.lithology.carbonate import Carbonate, sep_vug_poro
 from quick_pp.lithology.multi_mineral import MultiMineral
 from quick_pp.lithology.sand_shale import SandShale
 from quick_pp.lithology.sand_silt_clay import SandSiltClay
@@ -2014,8 +2015,34 @@ class WorkspaceLithologyRequest(
 ):
     model: str = Field(
         "ssc",
-        description="Lithology model: 'ssc', 'sand_shale', 'multi_mineral', or 'vsh_gr'",
+        description="Lithology model: 'ssc', 'sand_shale', 'carbonate', 'multi_mineral', or 'vsh_gr'",
     )
+    carbonate_model: Literal["single", "double"] = Field(
+        "double",
+        description="Carbonate sub-model: 'single' (limestone or dolostone + clay) or 'double' (calcite + dolomite + clay)",
+    )
+    carbonate_type: Literal["limestone", "dolostone"] = Field(
+        "limestone",
+        description="Dominant carbonate lithology for single-mineral carbonate model",
+    )
+    carbonate_method: Literal["neu_den", "den_pef"] = Field(
+        "neu_den",
+        description="Crossplot method for double-mineral carbonate model: 'neu_den' or 'den_pef'",
+    )
+    carbonate_vclay_source: Literal["gamma", "neu_den"] = Field(
+        "gamma",
+        description="Clay volume source for single-mineral carbonate model: 'gamma' (GR/CGR) or 'neu_den'",
+    )
+    carbonate_linearize_pef: bool = Field(
+        True,
+        description="Linearize PEF via U = PEF * RHOB in carbonate 'den_pef' mode",
+    )
+    dry_calc_point: Tuple[float, float] = Field((0.0, 2.71))
+    dry_dolo_point: Tuple[float, float] = Field((0.01, 2.87))
+    pef_calc: float = Field(5.08, gt=0.0)
+    pef_dolo: float = Field(3.14, gt=0.0)
+    pef_clay: float = Field(2.2, gt=0.0)
+    pef_fluid: float = Field(0.36, gt=0.0)
     use_hc_corrected: bool = Field(
         False, description="Use NPHI_HC and RHOB_HC curves if present"
     )
@@ -2195,8 +2222,29 @@ class WorkspacePorosityRequest(
 
     lithology_model: Optional[str] = Field(
         None,
-        description="Active lithology model ('ssc', 'sand_shale', 'multi_mineral', 'vsh_gr') so porosity uses matching mineral volumes",
+        description="Active lithology model ('ssc', 'sand_shale', 'carbonate', 'multi_mineral', 'vsh_gr') so porosity uses matching mineral volumes",
     )
+    carbonate_model: Literal["single", "double"] = Field("double")
+    carbonate_type: Literal["limestone", "dolostone"] = Field("limestone")
+    carbonate_method: Literal["neu_den", "den_pef"] = Field("neu_den")
+    carbonate_vclay_source: Literal["gamma", "neu_den"] = Field("gamma")
+    carbonate_linearize_pef: bool = Field(True)
+    dry_calc_point: Tuple[float, float] = Field((0.0, 2.71))
+    dry_dolo_point: Tuple[float, float] = Field((0.01, 2.87))
+    pef_calc: float = Field(5.08, gt=0.0)
+    pef_dolo: float = Field(3.14, gt=0.0)
+    pef_clay: float = Field(2.2, gt=0.0)
+    pef_fluid: float = Field(0.36, gt=0.0)
+    compute_vug_porosity: bool = Field(
+        True,
+        description="When lithology_model='carbonate' and DTC/DT is present, compute PHIS and separate-vug porosity PHI_VUG",
+    )
+    vug_poro_model: Literal["base", "power", "quadratic"] = Field(
+        "power",
+        description="Separate-vug porosity model: 'base' (Lucia-Conti), 'power' or 'quadratic' (Wang-Lucia)",
+    )
+    vug_alpha: float = Field(2.0, gt=0.0, le=5.0)
+    vug_p: float = Field(0.1, ge=0.0, le=2.0)
     crossplot_model: str = Field(
         "ssc", description="Crossplot model passed to neu_den_xplot_poro"
     )
@@ -5726,6 +5774,7 @@ def workspace_lithology(
         source = (req.gamma_source or "gr").lower()
         out_df = pd.DataFrame({"DEPTH": df["DEPTH"]})
         crossplot_meta: Dict[str, Any] = {}
+        carbonate_summary: Optional[Dict[str, Any]] = None
         save_cols: List[str] = []
         requested_logs: List[str] = []
 
@@ -5889,6 +5938,270 @@ def workspace_lithology(
                 "dry_sand_point": list(ss_model.dry_sand_point),
                 "dry_clay_point": list(ss_model.dry_clay_point),
                 "fluid_point": list(ss_model.fluid_point),
+            }
+
+        elif model == "carbonate":
+            nphi, rhob = _select_nphi_rhob(
+                df,
+                use_hc_corrected=req.use_hc_corrected,
+                use_enhanced=req.use_enhanced_logs,
+            )
+            valid_mask = nphi.notna() & rhob.notna()
+            if not valid_mask.any():
+                raise ValueError(
+                    "No valid NPHI and RHOB pairs found in the selected interval"
+                )
+
+            vsh_gr_s = _compute_vsh_from_request(
+                df, req, use_enhanced=req.use_enhanced_logs
+            )
+            if vsh_gr_s.notna().any():
+                out_df["VSH_GR"] = vsh_gr_s
+            if source == "derived_cgr":
+                th_name = req.thorium_curve.strip().upper()
+                k_name = req.potassium_curve.strip().upper()
+                if th_name in df.columns and k_name in df.columns:
+                    out_df["CGR_SYN"] = pd.Series(
+                        spectral_cgr(
+                            pd.to_numeric(df[th_name], errors="coerce"),
+                            pd.to_numeric(df[k_name], errors="coerce"),
+                            req.cgr_th_coefficient,
+                            req.cgr_k_coefficient,
+                        ),
+                        index=df.index,
+                    )
+                    if "CGR_SYN" not in save_cols:
+                        save_cols.append("CGR_SYN")
+
+            nphi_v = nphi.loc[valid_mask].to_numpy(dtype=float)
+            rhob_v = rhob.loc[valid_mask].to_numpy(dtype=float)
+            vsh_v = (
+                vsh_gr_s.loc[valid_mask].to_numpy(dtype=float)
+                if vsh_gr_s.notna().any()
+                else None
+            )
+
+            dry_clay_pt = (
+                (
+                    float(req.dry_clay_point[0])
+                    if req.dry_clay_point[0] is not None
+                    else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][0]),
+                    float(req.dry_clay_point[1])
+                    if req.dry_clay_point[1] is not None
+                    else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1]),
+                )
+                if req.dry_clay_point
+                else Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"]
+            )
+            carb_model_obj = Carbonate(
+                dry_calc_point=req.dry_calc_point,
+                dry_dolo_point=req.dry_dolo_point,
+                dry_clay_point=dry_clay_pt,
+                fluid_point=req.fluid_point,
+                pef_calc=req.pef_calc,
+                pef_dolo=req.pef_dolo,
+                pef_clay=req.pef_clay,
+                pef_fluid=req.pef_fluid,
+            )
+
+            carb_sub = req.carbonate_model
+            carb_type = req.carbonate_type
+            carb_method = req.carbonate_method
+            vclay_src = req.carbonate_vclay_source
+            pef_col = _resolve_log_column(
+                df,
+                "PEF",
+                use_hc_corrected=False,
+                use_enhanced=req.use_enhanced_logs,
+            )
+            pef_available = pef_col is not None
+            barite_fallback_count = 0
+            method_used = carb_method
+            notice: Optional[str] = None
+
+            if carb_sub == "single":
+                vcld_arr, vcalc_arr, vdolo_arr = carb_model_obj.estimate_lithology(
+                    nphi_v,
+                    rhob_v,
+                    vsh_gr=vsh_v,
+                    model="single",
+                    method="neu_den",
+                    carbonate_type=carb_type,
+                    vclay_source=vclay_src,
+                )
+                method_used = f"single_{vclay_src}"
+            else:
+                # Double-mineral carbonate: Calcite + Dolomite + Clay
+                if carb_method == "den_pef":
+                    if not pef_available:
+                        method_used = "neu_den"
+                        notice = (
+                            "PEF curve not found in well; automatically fell back "
+                            "to Neutron-Density crossplot."
+                        )
+                        vcld_arr, vcalc_arr, vdolo_arr = (
+                            carb_model_obj.estimate_lithology(
+                                nphi_v,
+                                rhob_v,
+                                vsh_gr=vsh_v,
+                                model="double",
+                                method="neu_den",
+                                apply_clay_correction=True,
+                            )
+                        )
+                    else:
+                        pef_s = pd.to_numeric(df[pef_col], errors="coerce")
+                        pef_barite_mask = pd.Series(False, index=df.index, dtype=bool)
+                        if "ENV_QC_REASON" in df.columns:
+                            env_reason = (
+                                pd.to_numeric(df["ENV_QC_REASON"], errors="coerce")
+                                .fillna(0)
+                                .astype(int)
+                            )
+                            pef_barite_mask |= (env_reason & 2048) != 0
+                        hs_carb = _load_well_hole_sections(project_id, well_name)
+                        if hs_carb and "DEPTH" in df.columns:
+                            d_carb = pd.to_numeric(df["DEPTH"], errors="coerce")
+                            for sec in hs_carb:
+                                if sec.get("barite") is True:
+                                    try:
+                                        t_v = float(sec.get("top"))
+                                        b_v = float(sec.get("bottom"))
+                                        pef_barite_mask |= (d_carb >= min(t_v, b_v)) & (
+                                            d_carb <= max(t_v, b_v)
+                                        )
+                                    except (TypeError, ValueError):
+                                        continue
+                        pef_barite_mask |= pef_s.notna() & (pef_s > 10.0)
+
+                        pef_v = pef_s.loc[valid_mask].to_numpy(dtype=float)
+                        barite_v = pef_barite_mask.loc[valid_mask].to_numpy(dtype=bool)
+                        pef_missing_v = ~np.isfinite(pef_v)
+                        fallback_v = barite_v | pef_missing_v
+                        barite_fallback_count = int(np.sum(barite_v))
+
+                        # Always compute N-D fallback where PEF is missing or barite-contaminated
+                        if np.all(fallback_v):
+                            method_used = "neu_den"
+                            notice = (
+                                f"All valid PEF samples flagged as barite-contaminated "
+                                f"({barite_fallback_count} pts) or missing; used NPHI-RHOB fallback."
+                            )
+                            vcld_arr, vcalc_arr, vdolo_arr = (
+                                carb_model_obj.estimate_lithology(
+                                    nphi_v,
+                                    rhob_v,
+                                    vsh_gr=vsh_v,
+                                    model="double",
+                                    method="neu_den",
+                                    apply_clay_correction=True,
+                                )
+                            )
+                        else:
+                            pef_clean_v = np.where(fallback_v, np.nan, pef_v)
+                            vcld_pef, vcalc_pef, vdolo_pef = (
+                                carb_model_obj.estimate_lithology(
+                                    nphi_v,
+                                    rhob_v,
+                                    pef=pef_clean_v,
+                                    vsh_gr=vsh_v,
+                                    model="double",
+                                    method="den_pef",
+                                    apply_clay_correction=True,
+                                    linearize_pef=req.carbonate_linearize_pef,
+                                )
+                            )
+                            if np.any(fallback_v):
+                                vcld_nd, vcalc_nd, vdolo_nd = (
+                                    carb_model_obj.estimate_lithology(
+                                        nphi_v,
+                                        rhob_v,
+                                        vsh_gr=vsh_v,
+                                        model="double",
+                                        method="neu_den",
+                                        apply_clay_correction=True,
+                                    )
+                                )
+                                vcld_arr = np.where(fallback_v, vcld_nd, vcld_pef)
+                                vcalc_arr = np.where(fallback_v, vcalc_nd, vcalc_pef)
+                                vdolo_arr = np.where(fallback_v, vdolo_nd, vdolo_pef)
+                                if barite_fallback_count > 0:
+                                    notice = (
+                                        f"Barite mud / high PEF (>10 b/e) detected on "
+                                        f"{barite_fallback_count} samples; auto-fell back to NPHI-RHOB there."
+                                    )
+                            else:
+                                vcld_arr, vcalc_arr, vdolo_arr = (
+                                    vcld_pef,
+                                    vcalc_pef,
+                                    vdolo_pef,
+                                )
+                else:
+                    vcld_arr, vcalc_arr, vdolo_arr = carb_model_obj.estimate_lithology(
+                        nphi_v,
+                        rhob_v,
+                        vsh_gr=vsh_v,
+                        model="double",
+                        method="neu_den",
+                        apply_clay_correction=True,
+                    )
+
+            vclay_s = pd.Series(np.nan, index=df.index, dtype=float)
+            vcalc_s = pd.Series(np.nan, index=df.index, dtype=float)
+            vdolo_s = pd.Series(np.nan, index=df.index, dtype=float)
+            vclay_s.loc[valid_mask] = np.clip(np.asarray(vcld_arr, dtype=float), 0.0, 1.0)
+            vcalc_s.loc[valid_mask] = np.clip(np.asarray(vcalc_arr, dtype=float), 0.0, 1.0)
+            vdolo_s.loc[valid_mask] = np.clip(np.asarray(vdolo_arr, dtype=float), 0.0, 1.0)
+
+            out_df["VCLAY"] = vclay_s
+            out_df["VCALC"] = vcalc_s
+            out_df["VDOLO"] = vdolo_s
+            if carb_sub == "single" and vclay_src == "neu_den":
+                out_df["VSH_DN"] = vclay_s
+
+            # Zero out non-carbonate mineral volumes so stale clastic/evaporite volumes do not persist
+            for mcol in ALL_LITHOLOGY_VOL_COLS:
+                if mcol not in ("VCALC", "VDOLO", "VCLAY"):
+                    zero_s = pd.Series(np.nan, index=df.index, dtype=float)
+                    zero_s.loc[valid_mask] = 0.0
+                    out_df[mcol] = zero_s
+            save_cols = list(ALL_LITHOLOGY_VOL_COLS) + [
+                c for c in ("VSH_GR", "VSH_DN", "CGR_SYN") if c in out_df.columns
+            ]
+
+            crossplot_meta = {
+                "dry_calc_point": list(carb_model_obj.dry_calc_point),
+                "dry_dolo_point": list(carb_model_obj.dry_dolo_point),
+                "dry_clay_point": list(carb_model_obj.dry_clay_point),
+                "fluid_point": list(carb_model_obj.fluid_point),
+                "pef_calc": carb_model_obj.pef_calc,
+                "pef_dolo": carb_model_obj.pef_dolo,
+                "pef_clay": carb_model_obj.pef_clay,
+                "pef_fluid": carb_model_obj.pef_fluid,
+                "carbonate_model": carb_sub,
+                "carbonate_type": carb_type,
+                "carbonate_method": method_used,
+                "linearize_pef": req.carbonate_linearize_pef,
+            }
+            carbonate_summary = {
+                "carbonate_model": carb_sub,
+                "carbonate_type": carb_type,
+                "method_requested": carb_method,
+                "method_used": method_used,
+                "vclay_source": vclay_src if carb_sub == "single" else "gamma",
+                "linearize_pef": bool(req.carbonate_linearize_pef),
+                "pef_available": pef_available,
+                "barite_fallback_count": barite_fallback_count,
+                "mean_vcalc": round(float(vcalc_s.dropna().mean()), 4)
+                if vcalc_s.notna().any()
+                else None,
+                "mean_vdolo": round(float(vdolo_s.dropna().mean()), 4)
+                if vdolo_s.notna().any()
+                else None,
+                "mean_vclay": round(float(vclay_s.dropna().mean()), 4)
+                if vclay_s.notna().any()
+                else None,
+                "notice": notice,
             }
 
         elif model == "multi_mineral":
@@ -6180,7 +6493,7 @@ def workspace_lithology(
                 save_cols.append("VCOAL")
         elif "VCOAL" in out_df.columns:
             # When active_coal is not flagged or cleared, ensure VCOAL is zeroed
-            if model in ("ssc", "sand_shale", "vsh_nd", "vsh_gr"):
+            if model in ("ssc", "sand_shale", "vsh_nd", "vsh_gr", "carbonate"):
                 out_df["VCOAL"] = pd.Series(0.0, index=df.index, dtype=float)
                 out_df.loc[~valid_mask, "VCOAL"] = np.nan
 
@@ -6278,14 +6591,35 @@ def workspace_lithology(
                         ),
                         dtype=float,
                     )
-                    rho_ma_bh = np.asarray(
-                        rho_matrix(vsand=1.0 - vsh_v, vclay=vsh_v), dtype=float
-                    )
-                    rho_ma_bh = np.where(
-                        (rho_ma_bh > 1.2) & np.isfinite(rho_ma_bh),
-                        rho_ma_bh,
-                        rho_ma_sand,
-                    )
+                    if model == "carbonate":
+                        rho_c_bh = (
+                            float(req.dry_dolo_point[1])
+                            if (
+                                req.carbonate_model == "single"
+                                and req.carbonate_type == "dolostone"
+                            )
+                            else float(req.dry_calc_point[1])
+                        )
+                        rho_cl_bh = (
+                            float(req.dry_clay_point[1])
+                            if (
+                                req.dry_clay_point
+                                and req.dry_clay_point[1] is not None
+                            )
+                            else float(
+                                Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1]
+                            )
+                        )
+                        rho_ma_bh = (1.0 - vsh_v) * rho_c_bh + vsh_v * rho_cl_bh
+                    else:
+                        rho_ma_bh = np.asarray(
+                            rho_matrix(vsand=1.0 - vsh_v, vclay=vsh_v), dtype=float
+                        )
+                        rho_ma_bh = np.where(
+                            (rho_ma_bh > 1.2) & np.isfinite(rho_ma_bh),
+                            rho_ma_bh,
+                            rho_ma_sand,
+                        )
                     phit_bh = np.clip(
                         np.asarray(
                             density_porosity(rhob_rec, rho_ma_bh, rho_fl), dtype=float
@@ -6294,10 +6628,29 @@ def workspace_lithology(
                         0.45,
                     )
                     out_df.loc[bh_gr, "VCLAY"] = vsh_v
-                    out_df.loc[bh_gr, "VSAND"] = 1.0 - vsh_v
-                    for mcol in ALL_LITHOLOGY_VOL_COLS:
-                        if mcol not in ("VCLAY", "VSAND") and mcol in out_df.columns:
-                            out_df.loc[bh_gr, mcol] = 0.0
+                    if model == "carbonate":
+                        if req.carbonate_model == "single":
+                            calc_share = 1.0 if req.carbonate_type == "limestone" else 0.0
+                        else:
+                            good_carb = (~active_badhole) & out_df["VCALC"].notna() & out_df["VDOLO"].notna()
+                            if good_carb.any():
+                                c_sum = float(out_df.loc[good_carb, "VCALC"].sum())
+                                d_sum = float(out_df.loc[good_carb, "VDOLO"].sum())
+                                calc_share = (
+                                    c_sum / (c_sum + d_sum) if (c_sum + d_sum) > 1e-6 else 0.5
+                                )
+                            else:
+                                calc_share = 1.0 if req.carbonate_type == "limestone" else 0.0
+                        out_df.loc[bh_gr, "VCALC"] = (1.0 - vsh_v) * calc_share
+                        out_df.loc[bh_gr, "VDOLO"] = (1.0 - vsh_v) * (1.0 - calc_share)
+                        for mcol in ALL_LITHOLOGY_VOL_COLS:
+                            if mcol not in ("VCLAY", "VCALC", "VDOLO") and mcol in out_df.columns:
+                                out_df.loc[bh_gr, mcol] = 0.0
+                    else:
+                        out_df.loc[bh_gr, "VSAND"] = 1.0 - vsh_v
+                        for mcol in ALL_LITHOLOGY_VOL_COLS:
+                            if mcol not in ("VCLAY", "VSAND") and mcol in out_df.columns:
+                                out_df.loc[bh_gr, mcol] = 0.0
                     if "PHIT_CONSTRUCTED" in out_df.columns:
                         out_df.loc[bh_gr, "PHIT_CONSTRUCTED"] = phit_bh
             elif bh_mode == "interpolate":
@@ -6336,13 +6689,14 @@ def workspace_lithology(
         saved_rows = 0
         if save_cols:
             valid_save_mask = out_df[save_cols].notna().any(axis=1) | active_badhole
-            if model in ("vsh_gr", "sand_shale", "vsh_nd"):
+            if model in ("vsh_gr", "sand_shale", "vsh_nd", "carbonate"):
                 valid_save_mask = pd.Series(True, index=df.index)
             save_df = out_df.loc[valid_save_mask, ["DEPTH"] + save_cols]
             should_clear_nulls = model in (
                 "vsh_gr",
                 "sand_shale",
                 "vsh_nd",
+                "carbonate",
             ) or bh_mode in (
                 "ignore",
                 "null",
@@ -6383,7 +6737,22 @@ def workspace_lithology(
                     **req.model_dump(include=set(GammaParameters.model_fields)),
                     "gamma_source": source,
                 }
-                if model in ("vsh_gr", "ssc", "sand_shale", "vsh_nd")
+                if model in ("vsh_gr", "ssc", "sand_shale", "vsh_nd", "carbonate")
+                else None,
+                "carbonate": {
+                    "carbonate_model": req.carbonate_model,
+                    "carbonate_type": req.carbonate_type,
+                    "carbonate_method": req.carbonate_method,
+                    "carbonate_vclay_source": req.carbonate_vclay_source,
+                    "carbonate_linearize_pef": req.carbonate_linearize_pef,
+                    "dry_calc_point": list(req.dry_calc_point),
+                    "dry_dolo_point": list(req.dry_dolo_point),
+                    "pef_calc": req.pef_calc,
+                    "pef_dolo": req.pef_dolo,
+                    "pef_clay": req.pef_clay,
+                    "pef_fluid": req.pef_fluid,
+                }
+                if model == "carbonate"
                 else None,
                 "dry_sand_point": (
                     crossplot_meta.get("dry_sand_point")
@@ -6460,6 +6829,7 @@ def workspace_lithology(
             "crossplot": crossplot_meta,
             "stats": stats,
             "multi_mineral_summary": mm_summary,
+            "carbonate_summary": carbonate_summary,
             **dataframe_to_columnar(out_df),
         }
     except ValueError as e:
@@ -6881,6 +7251,8 @@ def workspace_porosity(
         lith_model = (req.lithology_model or "").lower()
         if lith_model == "ssc":
             candidate_min_cols = ("VSAND", "VSILT", "VCLAY", "VCOAL")
+        elif lith_model == "carbonate":
+            candidate_min_cols = ("VCALC", "VDOLO", "VCLAY", "VCOAL")
         elif lith_model in ("vsh_gr", "sand_shale", "vsh_nd"):
             candidate_min_cols = ("VSAND", "VCLAY", "VCOAL")
         else:
@@ -6912,7 +7284,63 @@ def workspace_porosity(
         # Fallback to lithology estimation where no mineral volumes exist yet
         need_fallback = total_min_vol <= 1e-6
         if np.any(need_fallback) or req.method.lower() == "neu_den":
-            if lith_model in ("sand_shale", "vsh_nd"):
+            if lith_model == "carbonate":
+                dry_clay_carb = (
+                    (
+                        float(req.dry_clay_point[0])
+                        if req.dry_clay_point[0] is not None
+                        else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][0]),
+                        float(req.dry_clay_point[1])
+                        if req.dry_clay_point[1] is not None
+                        else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1]),
+                    )
+                    if req.dry_clay_point
+                    else Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"]
+                )
+                carb_poro_model = Carbonate(
+                    dry_calc_point=req.dry_calc_point,
+                    dry_dolo_point=req.dry_dolo_point,
+                    dry_clay_point=dry_clay_carb,
+                    fluid_point=req.fluid_point,
+                    pef_calc=req.pef_calc,
+                    pef_dolo=req.pef_dolo,
+                    pef_clay=req.pef_clay,
+                    pef_fluid=req.pef_fluid,
+                )
+                if np.any(need_fallback):
+                    vsh_fb_s = _compute_vsh_from_request(
+                        df, req, use_enhanced=req.use_enhanced_logs
+                    )
+                    vsh_fb_v = (
+                        vsh_fb_s.loc[valid_mask].to_numpy(dtype=float)
+                        if vsh_fb_s.notna().any()
+                        else None
+                    )
+                    vcld_m, vcalc_m, vdolo_m = carb_poro_model.estimate_lithology(
+                        nphi_v,
+                        rhob_v,
+                        vsh_gr=vsh_fb_v,
+                        model=req.carbonate_model,
+                        method="neu_den",
+                        carbonate_type=req.carbonate_type,
+                        vclay_source=req.carbonate_vclay_source,
+                    )
+                    norm_kwargs["vcalc"] = np.where(
+                        need_fallback,
+                        np.asarray(vcalc_m, dtype=float),
+                        norm_kwargs.get("vcalc", np.zeros(n_valid, dtype=float)),
+                    )
+                    norm_kwargs["vdolo"] = np.where(
+                        need_fallback,
+                        np.asarray(vdolo_m, dtype=float),
+                        norm_kwargs.get("vdolo", np.zeros(n_valid, dtype=float)),
+                    )
+                    norm_kwargs["vclay"] = np.where(
+                        need_fallback,
+                        np.asarray(vcld_m, dtype=float),
+                        norm_kwargs.get("vclay", np.zeros(n_valid, dtype=float)),
+                    )
+            elif lith_model in ("sand_shale", "vsh_nd"):
                 ss_model = SandShale(
                     dry_sand_point=req.dry_sand_point,
                     dry_clay_point=req.dry_clay_point,
@@ -6955,9 +7383,45 @@ def workspace_porosity(
                         norm_kwargs.get("vclay", np.zeros(n_valid, dtype=float)),
                     )
 
-        # Calculate matrix density from unnormalized mineral fractions and density porosity
-        rho_ma = np.asarray(rho_matrix(**norm_kwargs), dtype=float)
-        rho_ma = np.where((rho_ma > 1.2) & np.isfinite(rho_ma), rho_ma, 2.65)
+        # Calculate matrix density from unnormalized mineral fractions and density porosity.
+        # For the carbonate model, honour the user-tuned dry calcite / dolomite / clay
+        # densities so RHOM and PHID stay consistent with the crossplot endpoints.
+        if lith_model == "carbonate":
+            rho_calc_u = float(req.dry_calc_point[1])
+            rho_dolo_u = float(req.dry_dolo_point[1])
+            rho_clay_u = (
+                float(req.dry_clay_point[1])
+                if (req.dry_clay_point and req.dry_clay_point[1] is not None)
+                else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1])
+            )
+            rho_coal_u = float(Config.MINERALS_LOG_VALUE["COAL"]["RHOB"])
+            vcalc_n = norm_kwargs.get("vcalc", np.zeros(n_valid, dtype=float))
+            vdolo_n = norm_kwargs.get("vdolo", np.zeros(n_valid, dtype=float))
+            vclay_n = norm_kwargs.get("vclay", np.zeros(n_valid, dtype=float))
+            vcoal_n = norm_kwargs.get("vcoal", np.zeros(n_valid, dtype=float))
+            carb_sum = vcalc_n + vdolo_n + vclay_n + vcoal_n
+            rho_ma_carb = (
+                vcalc_n * rho_calc_u
+                + vdolo_n * rho_dolo_u
+                + vclay_n * rho_clay_u
+                + vcoal_n * rho_coal_u
+            )
+            fallback_rho = (
+                rho_dolo_u
+                if (
+                    req.carbonate_model == "single"
+                    and req.carbonate_type == "dolostone"
+                )
+                else rho_calc_u
+            )
+            rho_ma = np.where(
+                (carb_sum > 1e-6) & (rho_ma_carb > 1.2) & np.isfinite(rho_ma_carb),
+                rho_ma_carb / np.where(carb_sum > 1e-6, carb_sum, 1.0),
+                fallback_rho,
+            )
+        else:
+            rho_ma = np.asarray(rho_matrix(**norm_kwargs), dtype=float)
+            rho_ma = np.where((rho_ma > 1.2) & np.isfinite(rho_ma), rho_ma, 2.65)
         rho_ma_mineral = rho_ma.copy()
 
         # Project-scoped grain density correlation override: replace the mineral-model
@@ -7072,26 +7536,91 @@ def workspace_porosity(
             }
 
         if req.method.lower() == "neu_den":
-            xplot_model = (
-                "ss" if lith_model in ("sand_shale", "vsh_nd") else req.crossplot_model
-            )
-            dry_clay_pt = (
-                ss_model.dry_clay_point
-                if (lith_model in ("sand_shale", "vsh_nd") and "ss_model" in locals())
-                else ssc_model.dry_clay_point
-            )
-            phit_v = np.asarray(
-                neu_den_xplot_poro(
-                    nphi_s,
-                    rhob_s,
-                    model=xplot_model,
-                    dry_min1_point=req.dry_sand_point,
-                    dry_silt_point=ssc_model.dry_silt_point,
-                    dry_clay_point=dry_clay_pt,
-                    fluid_point=req.fluid_point,
-                ),
-                dtype=float,
-            )
+            if lith_model == "carbonate":
+                # Singularity-free barycentric crossplot porosity for carbonate triangles
+                def _bary_phi(
+                    A: Tuple[float, float],
+                    C: Tuple[float, float],
+                    D: Tuple[float, float],
+                    nx: np.ndarray,
+                    ry: np.ndarray,
+                ) -> np.ndarray:
+                    ca_x = float(C[0]) - float(A[0])
+                    ca_y = float(C[1]) - float(A[1])
+                    da_x = float(D[0]) - float(A[0])
+                    da_y = float(D[1]) - float(A[1])
+                    denom = da_x * ca_y - da_y * ca_x
+                    if abs(denom) < 1e-12:
+                        return phid_v
+                    num = (nx - float(A[0])) * ca_y - (ry - float(A[1])) * ca_x
+                    return num / denom
+
+                dry_clay_c = (
+                    carb_poro_model.dry_clay_point
+                    if "carb_poro_model" in locals()
+                    else (
+                        float(req.dry_clay_point[0])
+                        if (req.dry_clay_point and req.dry_clay_point[0] is not None)
+                        else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][0]),
+                        float(req.dry_clay_point[1])
+                        if (req.dry_clay_point and req.dry_clay_point[1] is not None)
+                        else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1]),
+                    )
+                )
+                if req.carbonate_model == "single":
+                    min1_pt = (
+                        req.dry_calc_point
+                        if req.carbonate_type == "limestone"
+                        else req.dry_dolo_point
+                    )
+                    phit_v = _bary_phi(
+                        min1_pt, dry_clay_c, req.fluid_point, nphi_v, rhob_v
+                    )
+                else:
+                    vcl_c = np.clip(
+                        norm_kwargs.get("vclay", np.zeros(n_valid, dtype=float)),
+                        0.0,
+                        1.0,
+                    )
+                    nphi_cc, rhob_cc, _ = carb_poro_model.clay_correction(
+                        vcl_c, nphi_v, rhob_v
+                    )
+                    phi_clean = _bary_phi(
+                        req.dry_calc_point,
+                        req.dry_dolo_point,
+                        req.fluid_point,
+                        nphi_cc,
+                        rhob_cc,
+                    )
+                    phi_sh_est = np.asarray(
+                        estimate_shale_porosity(nphi_v, phid_v), dtype=float
+                    )
+                    phit_v = np.where(
+                        (vcl_c < 0.98) & np.isfinite(phi_clean),
+                        (1.0 - vcl_c) * phi_clean + vcl_c * phi_sh_est,
+                        phid_v,
+                    )
+            else:
+                xplot_model = (
+                    "ss" if lith_model in ("sand_shale", "vsh_nd") else req.crossplot_model
+                )
+                dry_clay_pt = (
+                    ss_model.dry_clay_point
+                    if (lith_model in ("sand_shale", "vsh_nd") and "ss_model" in locals())
+                    else ssc_model.dry_clay_point
+                )
+                phit_v = np.asarray(
+                    neu_den_xplot_poro(
+                        nphi_s,
+                        rhob_s,
+                        model=xplot_model,
+                        dry_min1_point=req.dry_sand_point,
+                        dry_silt_point=ssc_model.dry_silt_point,
+                        dry_clay_point=dry_clay_pt,
+                        fluid_point=req.fluid_point,
+                    ),
+                    dtype=float,
+                )
         elif req.method.startswith("avg_"):
             phit_v = np.asarray(
                 porosity_correction_averaging(
@@ -7290,14 +7819,35 @@ def workspace_porosity(
                         ),
                         dtype=float,
                     )
-                    rho_ma_bh = np.asarray(
-                        rho_matrix(vsand=1.0 - vsh_v, vclay=vsh_v), dtype=float
-                    )
-                    rho_ma_bh = np.where(
-                        (rho_ma_bh > 1.2) & np.isfinite(rho_ma_bh),
-                        rho_ma_bh,
-                        rho_ma_sand,
-                    )
+                    if lith_model == "carbonate":
+                        rho_c_bh = (
+                            float(req.dry_dolo_point[1])
+                            if (
+                                req.carbonate_model == "single"
+                                and req.carbonate_type == "dolostone"
+                            )
+                            else float(req.dry_calc_point[1])
+                        )
+                        rho_cl_bh = (
+                            float(req.dry_clay_point[1])
+                            if (
+                                req.dry_clay_point
+                                and req.dry_clay_point[1] is not None
+                            )
+                            else float(
+                                Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1]
+                            )
+                        )
+                        rho_ma_bh = (1.0 - vsh_v) * rho_c_bh + vsh_v * rho_cl_bh
+                    else:
+                        rho_ma_bh = np.asarray(
+                            rho_matrix(vsand=1.0 - vsh_v, vclay=vsh_v), dtype=float
+                        )
+                        rho_ma_bh = np.where(
+                            (rho_ma_bh > 1.2) & np.isfinite(rho_ma_bh),
+                            rho_ma_bh,
+                            rho_ma_sand,
+                        )
                     phid_bh = np.clip(
                         np.asarray(
                             density_porosity(rhob_rec, rho_ma_bh, rho_fl), dtype=float
@@ -7329,9 +7879,20 @@ def workspace_porosity(
                         bh_dt = pd.to_numeric(
                             df.loc[bh_gr, dt_col], errors="coerce"
                         ).to_numpy(dtype=float)
-                        bh_dt_ma = (1.0 - vsh_v) * Config.MINERALS_LOG_VALUE["QUARTZ"][
-                            "DTC"
-                        ] + vsh_v * Config.MINERALS_LOG_VALUE["SHALE"]["DTC"]
+                        bh_dt_clean = (
+                            Config.MINERALS_LOG_VALUE["DOLOMITE"]["DTC"]
+                            if (
+                                lith_model == "carbonate"
+                                and req.carbonate_model == "single"
+                                and req.carbonate_type == "dolostone"
+                            )
+                            else (
+                                Config.MINERALS_LOG_VALUE["CALCITE"]["DTC"]
+                                if lith_model == "carbonate"
+                                else Config.MINERALS_LOG_VALUE["QUARTZ"]["DTC"]
+                            )
+                        )
+                        bh_dt_ma = (1.0 - vsh_v) * bh_dt_clean + vsh_v * Config.MINERALS_LOG_VALUE["SHALE"]["DTC"]
                         bh_valid = (
                             np.isfinite(bh_dt)
                             & (bh_dt > 0)
@@ -7397,6 +7958,95 @@ def workspace_porosity(
             _col.loc[valid_mask] = _arr
             out_df[_name] = _col
 
+        # Carbonate secondary / separate-vug porosity (PHIS & PHI_VUG) when DTC/DT is available
+        vug_curves: List[str] = []
+        vug_summary: Optional[Dict[str, Any]] = None
+        if lith_model == "carbonate" and req.compute_vug_porosity:
+            dt_vug_col = next((c for c in ("DTC", "DT") if c in df.columns), None)
+            if dt_vug_col is not None:
+                dt_vug_arr = pd.to_numeric(
+                    df.loc[valid_mask, dt_vug_col], errors="coerce"
+                ).to_numpy(dtype=float)
+                if np.any(np.isfinite(dt_vug_arr) & (dt_vug_arr > 0)):
+                    mineral_dt_vug = {
+                        volume.lower(): Config.MINERALS_LOG_VALUE[mineral]["DTC"]
+                        for mineral, volume in Config.MINERALS_NAME_MAPPING.items()
+                    }
+                    mineral_dt_vug["vsilt"] = Config.MINERALS_LOG_VALUE["QUARTZ"]["DTC"]
+                    dt_ma_vug = sum(
+                        vol * mineral_dt_vug[name]
+                        for name, vol in norm_kwargs.items()
+                        if name in mineral_dt_vug
+                    )
+                    dt_ma_vug = np.asarray(dt_ma_vug, dtype=float)
+                    dt_ma_vug = np.where(
+                        np.isfinite(dt_ma_vug) & (dt_ma_vug > 0),
+                        dt_ma_vug,
+                        Config.MINERALS_LOG_VALUE["CALCITE"]["DTC"],
+                    )
+                    valid_vug_dt = (
+                        np.isfinite(dt_vug_arr)
+                        & (dt_vug_arr > 0)
+                        & (req.sonic_fluid_dt > dt_ma_vug)
+                    )
+                    phis_vug = np.full(n_valid, np.nan, dtype=float)
+                    if np.any(valid_vug_dt):
+                        with np.errstate(invalid="ignore", divide="ignore"):
+                            phis_vug[valid_vug_dt] = np.clip(
+                                sonic_porosity_wyllie(
+                                    dt_vug_arr[valid_vug_dt],
+                                    dt_ma_vug[valid_vug_dt],
+                                    req.sonic_fluid_dt,
+                                ),
+                                0.0,
+                                1.0,
+                            )
+                    phit_for_vug = phit_s.loc[valid_mask].to_numpy(dtype=float)
+                    phi_vug_arr = np.asarray(
+                        sep_vug_poro(
+                            phit_for_vug,
+                            phis_vug,
+                            dtc=dt_vug_arr,
+                            model=req.vug_poro_model,
+                            alpha=req.vug_alpha,
+                            p=req.vug_p,
+                        ),
+                        dtype=float,
+                    )
+                    phis_s = pd.Series(np.nan, index=df.index, dtype=float)
+                    phi_vug_s = pd.Series(np.nan, index=df.index, dtype=float)
+                    phis_s.loc[valid_mask] = phis_vug
+                    phi_vug_s.loc[valid_mask] = phi_vug_arr
+                    if active_coal.any():
+                        phis_s.loc[active_coal] = 0.0
+                        phi_vug_s.loc[active_coal] = 0.0
+                    if bh_mode in ("ignore", "null", "nan") and active_badhole.any():
+                        phis_s.loc[active_badhole] = 0.0
+                        phi_vug_s.loc[active_badhole] = 0.0
+                    out_df["PHIS"] = phis_s
+                    out_df["PHI_VUG"] = phi_vug_s
+                    vug_curves = ["PHIS", "PHI_VUG"]
+                    valid_vug_vals = phi_vug_s.dropna()
+                    valid_phis_vals = phis_s.dropna()
+                    vug_summary = {
+                        "model": req.vug_poro_model,
+                        "sonic_curve": dt_vug_col,
+                        "mean_phis": round(float(valid_phis_vals.mean()), 4)
+                        if not valid_phis_vals.empty
+                        else None,
+                        "mean_phi_vug": round(float(valid_vug_vals.mean()), 4)
+                        if not valid_vug_vals.empty
+                        else None,
+                        "max_phi_vug": round(float(valid_vug_vals.max()), 4)
+                        if not valid_vug_vals.empty
+                        else None,
+                        "vuggy_pct": round(
+                            float((valid_vug_vals >= 0.02).mean() * 100.0), 1
+                        )
+                        if not valid_vug_vals.empty
+                        else 0.0,
+                    }
+
         # Core comparison metrics (exclude coal and badhole intervals).
         # Compare CPORE against PHIE by default (matches humidity-dried effective core porosity),
         # falling back to PHIT only when PHIE has no valid overlaps, while returning both breakdowns.
@@ -7447,6 +8097,8 @@ def workspace_porosity(
         }
 
         save_poro_cols = ["DEPTH", "PHIT", "PHIE", "PHID", "RHOM"]
+        if vug_curves:
+            save_poro_cols = save_poro_cols + vug_curves
         if rho_fl_curves:
             save_poro_cols = save_poro_cols + [
                 "RHO_FL",
@@ -7513,12 +8165,14 @@ def workspace_porosity(
             "saved_rows": saved_rows,
             "core_metrics": core_metrics,
             "grain_density_correlation": gdc_provenance,
+            "vug_summary": vug_summary,
             "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
             "rho_fl_pre_hc_rerouted": rho_fl_pre_hc_rerouted,
             "stats": {
                 "PHIT": _curve_summary_stats(phit_s),
                 "PHIE": _curve_summary_stats(phie_s),
                 "PHID": _curve_summary_stats(phid_s),
+                **{name: _curve_summary_stats(out_df[name]) for name in vug_curves},
                 **{name: _curve_summary_stats(out_df[name]) for name in rho_fl_curves},
             },
             **dataframe_to_columnar(out_df),

@@ -47,6 +47,23 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 	'litho-poro': {
 		litho: {
 			model: 'ssc',
+			carbonateModel: 'double',
+			carbonateType: 'limestone',
+			carbonateMethod: 'neu_den',
+			carbonateVclaySource: 'gamma',
+			carbonateLinearizePef: true,
+			dryCalcNphi: 0.0,
+			dryCalcRhob: 2.71,
+			dryDoloNphi: 0.01,
+			dryDoloRhob: 2.87,
+			pefCalc: 5.08,
+			pefDolo: 3.14,
+			pefClay: 2.2,
+			pefFluid: 0.36,
+			computeVugPorosity: true,
+			vugPoroModel: 'power',
+			vugAlpha: 2.0,
+			vugP: 0.1,
 			gammaSource: 'gr',
 			gammaCurve: 'CGR',
 			thoriumCurve: 'THOR',
@@ -409,10 +426,25 @@ function legacyWellEntry(
 		const [sN, sR] = pt(cfg.dry_sand_point);
 		const [cN, cR] = pt(cfg.dry_clay_point);
 		const [fN, fR] = pt(cfg.fluid_point);
+		const [calcN, calcR] = pt(cfg.carbonate?.dry_calc_point);
+		const [doloN, doloR] = pt(cfg.carbonate?.dry_dolo_point);
 		const litho = strip({
-			model: ['ssc', 'sand_shale', 'vsh_nd', 'multi_mineral', 'vsh_gr', 'vsh_bulk'].includes(cfg.litho_model_key)
+			model: ['ssc', 'sand_shale', 'vsh_nd', 'carbonate', 'multi_mineral', 'vsh_gr', 'vsh_bulk'].includes(cfg.litho_model_key)
 				? (cfg.litho_model_key === 'vsh_bulk' ? 'vsh_gr' : cfg.litho_model_key)
 				: undefined,
+			carbonateModel: cfg.carbonate?.carbonate_model,
+			carbonateType: cfg.carbonate?.carbonate_type,
+			carbonateMethod: cfg.carbonate?.carbonate_method,
+			carbonateVclaySource: cfg.carbonate?.carbonate_vclay_source,
+			carbonateLinearizePef: cfg.carbonate?.carbonate_linearize_pef,
+			dryCalcNphi: calcN,
+			dryCalcRhob: calcR,
+			dryDoloNphi: doloN,
+			dryDoloRhob: doloR,
+			pefCalc: num(cfg.carbonate?.pef_calc),
+			pefDolo: num(cfg.carbonate?.pef_dolo),
+			pefClay: num(cfg.carbonate?.pef_clay),
+			pefFluid: num(cfg.carbonate?.pef_fluid),
 			porosityMethod:
 				cfg.porosity_method_key === 'den' || cfg.porosity_method_key === 'density'
 					? 'den'

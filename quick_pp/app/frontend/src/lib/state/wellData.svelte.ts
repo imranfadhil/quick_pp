@@ -1692,8 +1692,22 @@ class WellDataState {
 				if (hasPositiveCurve('VANKE')) detectedMinerals.push('ANKERITE');
 				if (hasPositiveCurve('VKERO')) detectedMinerals.push('KEROGEN');
 				if (detectedMinerals.length > 0) {
-					workbench.lithoParams.model = 'multi_mineral';
-					workbench.lithoParams.minerals = detectedMinerals;
+					const pureCarbonate = detectedMinerals.every((m) =>
+						['CALCITE', 'DOLOMITE', 'SHALE', 'COAL'].includes(m)
+					);
+					if (pureCarbonate && (data.config?.litho_model_key === 'carbonate' || !hasPositiveCurve('VSAND'))) {
+						workbench.lithoParams.model = 'carbonate';
+						workbench.lithoParams.carbonateModel =
+							hasPositiveCurve('VCALC') && hasPositiveCurve('VDOLO') ? 'double' : 'single';
+						if (!hasPositiveCurve('VCALC') && hasPositiveCurve('VDOLO')) {
+							workbench.lithoParams.carbonateType = 'dolostone';
+						} else {
+							workbench.lithoParams.carbonateType = 'limestone';
+						}
+					} else {
+						workbench.lithoParams.model = 'multi_mineral';
+						workbench.lithoParams.minerals = detectedMinerals;
+					}
 				}
 			} else if (hasPositiveCurve('VSAND') || hasPositiveCurve('VSILT')) {
 				if (workbench.lithoParams.model === 'multi_mineral') {

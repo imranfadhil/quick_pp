@@ -6,7 +6,7 @@ type GammaParams = Pick<LithoEndpointParams,
 	'cgrThCoefficient' | 'cgrKCoefficient' | 'grClean' | 'grClay' |
 	'gammaClean' | 'gammaShale' | 'gammaEndpoints'>;
 
-const GAMMA_CALIB_MODELS = new Set(['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd']);
+const GAMMA_CALIB_MODELS = new Set(['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate']);
 
 export function gammaKey(lp: GammaParams): string {
 	if (!GAMMA_CALIB_MODELS.has(lp.model) || lp.gammaSource === 'gr') return 'gr';
@@ -125,7 +125,27 @@ export function calibrateGamma(
 }
 
 export function thomasStieberAvailable(lithologyModel: string, hasThomasStieber: boolean): boolean {
-	return lithologyModel !== 'vsh_bulk' && hasThomasStieber;
+	return lithologyModel !== 'vsh_bulk' && lithologyModel !== 'carbonate' && hasThomasStieber;
+}
+
+export function carbonateParameters(lp: LithoEndpointParams) {
+	return {
+		carbonate_model: lp.carbonateModel,
+		carbonate_type: lp.carbonateType,
+		carbonate_method: lp.carbonateMethod,
+		carbonate_vclay_source: lp.carbonateVclaySource,
+		carbonate_linearize_pef: lp.carbonateLinearizePef,
+		dry_calc_point: [lp.dryCalcNphi, lp.dryCalcRhob] as [number, number],
+		dry_dolo_point: [lp.dryDoloNphi, lp.dryDoloRhob] as [number, number],
+		pef_calc: lp.pefCalc,
+		pef_dolo: lp.pefDolo,
+		pef_clay: lp.pefClay,
+		pef_fluid: lp.pefFluid,
+		compute_vug_porosity: lp.computeVugPorosity,
+		vug_poro_model: lp.vugPoroModel,
+		vug_alpha: lp.vugAlpha,
+		vug_p: lp.vugP
+	};
 }
 
 export function gammaParameters(lp: LithoEndpointParams) {

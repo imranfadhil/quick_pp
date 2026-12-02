@@ -77,7 +77,7 @@
 	let eventsBound = $state(false);
 
 	// Active draggable endpoint on NPHI-RHOB or Thomas-Stieber plot
-	let activeEndpointKey = $state<'sand' | 'silt' | 'clay' | 'ts-sand' | 'ts-shale' | null>(null);
+	let activeEndpointKey = $state<'sand' | 'silt' | 'clay' | 'calc' | 'dolo' | 'ts-sand' | 'ts-shale' | null>(null);
 
 	// SHF crossplot sub-view ('height_profile' shows Sw vs HAFWL; 'scal_fit' shows SCAL J / Pc / BVW curve fits)
 	let shfView = $state<'scal_fit' | 'height_profile'>('height_profile');
@@ -191,6 +191,15 @@
 				)
 					? null
 					: 'No paired NPHI and RHOB values in the current selection. Load the curves or adjust the filters.';
+			case 'rhob-pef':
+				return hasTrace(
+					(name) =>
+						name.startsWith('Log Data') ||
+						name.startsWith('Barite / High PEF') ||
+						name.startsWith('Badhole Flagged')
+				)
+					? null
+					: 'No paired PEF and RHOB values in the current selection. Load a PEF curve or switch to NPHI–RHOB.';
 			case 'mn-plot':
 				return hasTrace((name) => name === 'Log Data (M-N)')
 					? null
@@ -1828,6 +1837,66 @@
 						line: { color: '#FFFFFF', width: 1.5 }
 					}
 				});
+			} else if (lp.model === 'carbonate') {
+				if (lp.carbonateModel === 'single') {
+					const isDolo = lp.carbonateType === 'dolostone';
+					const mNphi = isDolo ? lp.dryDoloNphi : lp.dryCalcNphi;
+					const mRhob = isDolo ? lp.dryDoloRhob : lp.dryCalcRhob;
+					const mLabel = isDolo ? 'Dolomite' : 'Calcite';
+					const mColor = isDolo ? '#7E22CE' : '#0284C7';
+					traces.push({
+						type: 'scatter',
+						mode: 'lines+markers+text',
+						name: `Carbonate (${mLabel}) Endpoints`,
+						x: [mNphi, lp.dryClayNphi, lp.fluidNphi, mNphi],
+						y: [mRhob, lp.dryClayRhob, lp.fluidRhob, mRhob],
+						text: [mLabel, 'Clay', 'Fluid', ''],
+						textposition: 'top center',
+						textfont: { family: 'Inter', size: 10, color: '#0F172A' },
+						line: { color: mColor, width: 1.5, dash: 'dot' },
+						marker: {
+							size: 9.5,
+							color: [mColor, '#475569', '#2563EB', mColor],
+							symbol: 'diamond',
+							line: { color: '#FFFFFF', width: 1.5 }
+						}
+					});
+				} else {
+					traces.push({
+						type: 'scatter',
+						mode: 'lines+markers+text',
+						name: 'Calcite–Dolomite Wedge',
+						x: [lp.dryCalcNphi, lp.dryDoloNphi, lp.fluidNphi, lp.dryCalcNphi],
+						y: [lp.dryCalcRhob, lp.dryDoloRhob, lp.fluidRhob, lp.dryCalcRhob],
+						text: ['Calcite', 'Dolomite', 'Fluid', ''],
+						textposition: 'top center',
+						textfont: { family: 'Inter', size: 10, color: '#0F172A' },
+						line: { color: '#0284C7', width: 1.6, dash: 'dot' },
+						marker: {
+							size: 9.5,
+							color: ['#0284C7', '#7E22CE', '#2563EB', '#0284C7'],
+							symbol: 'diamond',
+							line: { color: '#FFFFFF', width: 1.5 }
+						}
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines+markers+text',
+						name: 'Dry Clay Reference',
+						x: [lp.dryClayNphi, lp.fluidNphi],
+						y: [lp.dryClayRhob, lp.fluidRhob],
+						text: ['Clay', ''],
+						textposition: 'top center',
+						textfont: { family: 'Inter', size: 10, color: '#475569' },
+						line: { color: '#64748B', width: 1.2, dash: 'dash' },
+						marker: {
+							size: [9, 0],
+							color: ['#475569', '#2563EB'],
+							symbol: 'diamond',
+							line: { color: '#FFFFFF', width: 1.5 }
+						}
+					});
+				}
 			} else if (lp.model === 'sand_shale') {
 				traces.push({
 					type: 'scatter',
@@ -1891,8 +1960,163 @@
 			baseLayout.xaxis.title = { text: 'NPHI (v/v)' };
 			baseLayout.xaxis.range = [-0.08, 0.65];
 			baseLayout.yaxis.title = { text: 'RHOB (g/cc)' };
-			baseLayout.yaxis.range = [2.95, Math.min(1.85, Math.max(1.1, minRhob - 0.05))]; // Standard petrophysical inverted density axis
+			const maxRhobAxis = lp.model === 'carbonate' ? Math.max(2.98, lp.dryDoloRhob + 0.08) : 2.95;
+			baseLayout.yaxis.range = [maxRhobAxis, Math.min(1.85, Math.max(1.1, minRhob - 0.05))]; // Standard petrophysical inverted density axis
 			baseLayout.shapes = shapes;
+			return { traces, layout: baseLayout };
+		}
+
+		if (effectiveMode === 'rhob-pef') {
+			const lp = workbench.lithoParams;
+			const useU = lp.carbonateLinearizePef;
+			const useHc =
+				lp.logCorrectionMode !== 'none' && (lp.enableHcCorrection || lp.useHcCorrected);
+			const pefArr = wellData.curves['PEF'] ?? [];
+			const rhobArr =
+				useHc && wellData.curves['RHOB_HC']
+					? wellData.curves['RHOB_HC']
+					: (wellData.curves['RHOB'] ?? []);
+			const grArr = wellData.curves['GR'] ?? [];
+			const badholeFlagArr =
+				wellData.curves['BADHOLE'] ??
+				wellData.curves['BAD_HOLE'] ??
+				wellData.curves['BAD_HOLE_FLAG'] ??
+				[];
+
+			const xs: number[] = [];
+			const ys: number[] = [];
+			const colors: number[] = [];
+			const customIdx: number[] = [];
+			const bariteXs: number[] = [];
+			const bariteYs: number[] = [];
+			const badholeXs: number[] = [];
+			const badholeYs: number[] = [];
+			let minRhob = 1.9;
+			let maxX = useU ? 16 : 8;
+
+			for (const idx of indices) {
+				const pef = pefArr[idx];
+				const rhob = rhobArr[idx];
+				if (!Number.isFinite(pef) || !Number.isFinite(rhob)) continue;
+				const x = useU ? pef * rhob : pef;
+				if (rhob < minRhob && rhob > 0.8) minRhob = rhob;
+				if (x > maxX && x < (useU ? 35 : 15)) maxX = x;
+				const isBadhole = Number.isFinite(badholeFlagArr[idx]) && badholeFlagArr[idx] >= 0.5;
+				if (pef > 10.0) {
+					bariteXs.push(x);
+					bariteYs.push(rhob);
+				} else if (isBadhole) {
+					badholeXs.push(x);
+					badholeYs.push(rhob);
+				} else {
+					xs.push(x);
+					ys.push(rhob);
+					colors.push(Number.isFinite(grArr[idx]) ? grArr[idx] : 50);
+					customIdx.push(idx);
+				}
+			}
+
+			traces.push({
+				type: 'scattergl',
+				mode: 'markers',
+				name: useU ? 'Log Data (U = PEF × RHOB)' : 'Log Data (PEF)',
+				x: xs,
+				y: ys,
+				customdata: customIdx,
+				marker: {
+					size: 5,
+					color: colors,
+					colorscale: 'Earth',
+					cmin: 0,
+					cmax: 150,
+					opacity: 0.78,
+					colorbar: { title: { text: 'GR', font: { size: 10 } }, thickness: 10, len: 0.5 }
+				},
+				hovertemplate: `${useU ? 'U' : 'PEF'}=%{x:.2f}, RHOB=%{y:.3f} g/cc<extra></extra>`
+			});
+
+			if (badholeXs.length > 0) {
+				traces.push({
+					type: 'scattergl',
+					mode: 'markers',
+					name: `Badhole Flagged (${badholeXs.length})`,
+					x: badholeXs,
+					y: badholeYs,
+					marker: { size: 5.5, color: '#DC2626', symbol: 'x', opacity: 0.65 }
+				});
+			}
+
+			if (bariteXs.length > 0) {
+				traces.push({
+					type: 'scattergl',
+					mode: 'markers',
+					name: `Barite / High PEF > 10 (${bariteXs.length})`,
+					x: bariteXs,
+					y: bariteYs,
+					marker: { size: 6, color: '#D97706', symbol: 'triangle-up', opacity: 0.85 }
+				});
+			}
+
+			const calcX = useU ? lp.pefCalc * lp.dryCalcRhob : lp.pefCalc;
+			const doloX = useU ? lp.pefDolo * lp.dryDoloRhob : lp.pefDolo;
+			const clayX = useU ? lp.pefClay * lp.dryClayRhob : lp.pefClay;
+			const fluidX = useU ? lp.pefFluid * lp.fluidRhob : lp.pefFluid;
+
+			traces.push({
+				type: 'scatter',
+				mode: 'lines+markers+text',
+				name: 'Calcite–Dolomite Wedge',
+				x: [calcX, doloX, fluidX, calcX],
+				y: [lp.dryCalcRhob, lp.dryDoloRhob, lp.fluidRhob, lp.dryCalcRhob],
+				text: ['Calcite', 'Dolomite', 'Fluid', ''],
+				textposition: 'top center',
+				textfont: { family: 'Inter', size: 10, color: '#0F172A' },
+				line: { color: '#0284C7', width: 1.6, dash: 'dot' },
+				marker: {
+					size: 9.5,
+					color: ['#0284C7', '#7E22CE', '#2563EB', '#0284C7'],
+					symbol: 'diamond',
+					line: { color: '#FFFFFF', width: 1.5 }
+				}
+			});
+
+			traces.push({
+				type: 'scatter',
+				mode: 'lines+markers+text',
+				name: 'Dry Clay Reference',
+				x: [clayX, fluidX],
+				y: [lp.dryClayRhob, lp.fluidRhob],
+				text: ['Clay', ''],
+				textposition: 'top center',
+				textfont: { family: 'Inter', size: 10, color: '#475569' },
+				line: { color: '#64748B', width: 1.2, dash: 'dash' },
+				marker: {
+					size: [9, 0],
+					color: ['#475569', '#2563EB'],
+					symbol: 'diamond',
+					line: { color: '#FFFFFF', width: 1.5 }
+				}
+			});
+
+			const pefShapes: any[] = [];
+			if (!useU) {
+				pefShapes.push({
+					type: 'line',
+					x0: 10,
+					x1: 10,
+					y0: 1.0,
+					y1: 3.0,
+					line: { color: '#D97706', width: 1.2, dash: 'dash' }
+				});
+			}
+
+			baseLayout.xaxis.title = {
+				text: useU ? 'Volumetric Photoelectric U = PEF × RHOB (b/cm³)' : 'PEF (b/e)'
+			};
+			baseLayout.xaxis.range = [0, Math.max(useU ? 16 : 8, Math.min(useU ? 32 : 12, maxX + 1))];
+			baseLayout.yaxis.title = { text: 'RHOB (g/cc)' };
+			baseLayout.yaxis.range = [Math.max(2.98, lp.dryDoloRhob + 0.08), Math.min(1.85, Math.max(1.0, minRhob - 0.05))];
+			baseLayout.shapes = pefShapes;
 			return { traces, layout: baseLayout };
 		}
 
@@ -8956,6 +9180,13 @@
 			void workbench.lithoParams.enableHcCorrection;
 			void workbench.lithoParams.useHcCorrected;
 			void workbench.lithoParams.model;
+			void workbench.lithoParams.carbonateModel;
+			void workbench.lithoParams.carbonateType;
+			void workbench.lithoParams.carbonateMethod;
+			void workbench.lithoParams.dryCalcNphi;
+			void workbench.lithoParams.dryCalcRhob;
+			void workbench.lithoParams.dryDoloNphi;
+			void workbench.lithoParams.dryDoloRhob;
 			void workbench.lithoParams.minerals;
 			void workbench.lithoParams.drySandNphi;
 			void workbench.lithoParams.drySandRhob;
@@ -8969,6 +9200,26 @@
 			void workbench.lithoParams.enableCoalFlagging;
 			void workbench.lithoParams.coalRhobMax;
 			void workbench.lithoParams.coalNphiMin;
+		} else if (mode === 'rhob-pef') {
+			void wellData.curves['PEF'];
+			void wellData.curves['RHOB'];
+			void wellData.curves['RHOB_HC'];
+			void wellData.curves['GR'];
+			void wellData.curves['BADHOLE'];
+			void wellData.curves['BAD_HOLE'];
+			void wellData.curves['BAD_HOLE_FLAG'];
+			void workbench.lithoParams.logCorrectionMode;
+			void workbench.lithoParams.enableHcCorrection;
+			void workbench.lithoParams.useHcCorrected;
+			void workbench.lithoParams.carbonateLinearizePef;
+			void workbench.lithoParams.dryCalcRhob;
+			void workbench.lithoParams.dryDoloRhob;
+			void workbench.lithoParams.dryClayRhob;
+			void workbench.lithoParams.fluidRhob;
+			void workbench.lithoParams.pefCalc;
+			void workbench.lithoParams.pefDolo;
+			void workbench.lithoParams.pefClay;
+			void workbench.lithoParams.pefFluid;
 		} else if (mode === 'thomas-stieber') {
 			void wellData.curves['PHIT'];
 			void wellData.curves['VSH_TS'];
@@ -9532,6 +9783,12 @@
 								workbench.lithoParams.drySandNphi = x;
 								workbench.lithoParams.drySandRhob = y;
 								workbench.updateSiltEndpointFromAngle();
+							} else if (activeEndpointKey === 'calc') {
+								workbench.lithoParams.dryCalcNphi = x;
+								workbench.lithoParams.dryCalcRhob = y;
+							} else if (activeEndpointKey === 'dolo') {
+								workbench.lithoParams.dryDoloNphi = x;
+								workbench.lithoParams.dryDoloRhob = y;
 							} else if (activeEndpointKey === 'silt') {
 								const dx = x - workbench.lithoParams.fluidNphi;
 								const dy = y - workbench.lithoParams.fluidRhob;
@@ -9546,6 +9803,20 @@
 								workbench.lithoParams.dryClayNphi = x;
 								workbench.lithoParams.dryClayRhob = y;
 								workbench.updateSiltEndpointFromAngle();
+							}
+						} else if (effectiveMode === 'rhob-pef') {
+							const pefVal = workbench.lithoParams.carbonateLinearizePef && y > 0.1
+								? Number((x / y).toFixed(2))
+								: Number(x.toFixed(2));
+							if (activeEndpointKey === 'calc') {
+								workbench.lithoParams.pefCalc = Math.max(0.5, pefVal);
+								workbench.lithoParams.dryCalcRhob = y;
+							} else if (activeEndpointKey === 'dolo') {
+								workbench.lithoParams.pefDolo = Math.max(0.5, pefVal);
+								workbench.lithoParams.dryDoloRhob = y;
+							} else if (activeEndpointKey === 'clay') {
+								workbench.lithoParams.pefClay = Math.max(0.5, pefVal);
+								workbench.lithoParams.dryClayRhob = y;
 							}
 						} else if (effectiveMode === 'thomas-stieber') {
 							if (activeEndpointKey === 'ts-sand') {
@@ -10429,7 +10700,9 @@
 		{:else if effectiveMode === 'nphi-rhob'}
 			<div class="flex items-center gap-1">
 				<span class="text-[10px] text-[var(--text-muted)]">Pick Endpoint:</span>
-				{#each [['sand', 'Sand'], ['silt', 'Silt'], ['clay', 'Clay']] as [key, lbl]}
+				{#each (workbench.lithoParams.model === 'carbonate'
+					? [['calc', 'Calcite'], ['dolo', 'Dolomite'], ['clay', 'Clay']]
+					: [['sand', 'Sand'], ['silt', 'Silt'], ['clay', 'Clay']]) as [key, lbl]}
 					<button
 						type="button"
 						onclick={() =>
@@ -10442,6 +10715,18 @@
 						{lbl}
 					</button>
 				{/each}
+				{#if workbench.lithoParams.model === 'carbonate'}
+					<button
+						type="button"
+						title="Switch to RHOB vs PEF / U Crossplot"
+						onclick={() => {
+							workbench.crossplotTemplateOverride = 'rhob-pef';
+						}}
+						class="h-5 rounded-xs border border-sky-300 bg-sky-50 px-1.5 text-[10px] font-semibold text-sky-800 hover:bg-sky-100"
+					>
+						RHOB–PEF →
+					</button>
+				{/if}
 				<button
 					type="button"
 					title="Open VSH_GR vs. VSH_DN Calibration & Error Plot"
@@ -10452,6 +10737,34 @@
 					class="h-5 rounded-xs border border-emerald-300 bg-emerald-50 px-1.5 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100"
 				>
 					Vsh Calib →
+				</button>
+			</div>
+		{:else if effectiveMode === 'rhob-pef'}
+			<div class="flex items-center gap-1">
+				<span class="text-[10px] text-[var(--text-muted)]">Pick Endpoint:</span>
+				{#each [['calc', 'Calcite'], ['dolo', 'Dolomite'], ['clay', 'Clay']] as [key, lbl]}
+					<button
+						type="button"
+						onclick={() =>
+							(activeEndpointKey = activeEndpointKey === key ? null : (key as any))}
+						class="h-5 rounded-xs border px-1.5 text-[10px] font-medium transition-colors {activeEndpointKey ===
+						key
+							? 'border-sky-700 bg-sky-700 text-white'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					>
+						{lbl}
+					</button>
+				{/each}
+				<button
+					type="button"
+					onclick={() => {
+						workbench.lithoParams.carbonateLinearizePef = !workbench.lithoParams.carbonateLinearizePef;
+					}}
+					class="h-5 rounded-xs border px-1.5 text-[10px] font-semibold transition-colors {workbench.lithoParams.carbonateLinearizePef
+						? 'border-purple-600 bg-purple-600 text-white'
+						: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+				>
+					{workbench.lithoParams.carbonateLinearizePef ? 'Axis: U = PEF·ρb' : 'Axis: Raw PEF'}
 				</button>
 			</div>
 		{:else if effectiveMode === 'thomas-stieber'}

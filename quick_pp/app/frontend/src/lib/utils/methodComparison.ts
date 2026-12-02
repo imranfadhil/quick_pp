@@ -1,7 +1,7 @@
 import { postJson } from '$lib/api/client';
 import { wellData } from '$lib/state/wellData.svelte';
 import { workbench } from '$lib/state/workbench.svelte';
-import { fluidDensityParameters, thomasStieberAvailable } from '$lib/utils/lithology';
+import { carbonateParameters, fluidDensityParameters, thomasStieberAvailable } from '$lib/utils/lithology';
 
 export interface MethodComparison {
 	/** Continuous rho_fl engine QC curves (RHO_FL, RHO_MF, SXO_EST, PHID_RAW_100, RHO_FL_TIER). */
@@ -51,6 +51,7 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 			coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
 			badhole_treatment: lp.badholeTreatment,
 			manual_overrides: activeOverrides.length ? activeOverrides : undefined,
+			...carbonateParameters(lp),
 			...filter
 		};
 	}

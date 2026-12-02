@@ -24,10 +24,12 @@
 	import { fmtNum } from '$lib/utils/formatters';
 	import { calculateMethodComparison } from '$lib/utils/methodComparison';
 	import {
+		carbonateParameters,
 		gammaParameters,
 		fluidDensityParameters,
 		gammaEndpoints,
 		gammaLabel,
+		selectGamma,
 		syncHeaderToLithoParams
 	} from '$lib/utils/lithology';
 	import { resolveHcQcFiltrate } from '$lib/utils/hcCorrQc';
@@ -212,6 +214,61 @@
 		vgas_mean?: number | null;
 	} | null>(null);
 
+	let carbSummary = $state<{
+		carbonate_model: string;
+		carbonate_type: string;
+		method_requested: string;
+		method_used: string;
+		vclay_source: string;
+		linearize_pef: boolean;
+		pef_available: boolean;
+		barite_fallback_count: number;
+		mean_vcalc: number | null;
+		mean_vdolo: number | null;
+		mean_vclay: number | null;
+		notice?: string | null;
+	} | null>(null);
+
+	let vugSummary = $state<{
+		model: string;
+		sonic_curve: string;
+		mean_phis: number | null;
+		mean_phi_vug: number | null;
+		max_phi_vug: number | null;
+		vuggy_pct: number;
+	} | null>(null);
+
+	const hasPefCurve = $derived.by(() => {
+		const arr = wellData.curves['PEF'];
+		return Boolean(arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v)));
+	});
+
+	const hasSonicCurve = $derived.by(() => {
+		for (const k of ['DTC', 'DT']) {
+			const arr = wellData.curves[k];
+			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) return true;
+		}
+		return false;
+	});
+
+	const hasSpectralGrCurves = $derived.by(() => {
+		const cgr = wellData.curves['CGR'];
+		if (cgr && cgr.some((v) => typeof v === 'number' && Number.isFinite(v))) return 'cgr' as const;
+		const th = wellData.curves['THOR'] ?? wellData.curves[workbench.lithoParams.thoriumCurve.toUpperCase()];
+		const k = wellData.curves['POTA'] ?? wellData.curves[workbench.lithoParams.potassiumCurve.toUpperCase()];
+		if (
+			th &&
+			k &&
+			th.some((v) => typeof v === 'number' && Number.isFinite(v)) &&
+			k.some((v) => typeof v === 'number' && Number.isFinite(v))
+		) {
+			return 'derived_cgr' as const;
+		}
+		return null;
+	});
+
+	const isSandstoneNphiScale = $derived(workbench.envCorrParams.nphiMatrixTo === 'sandstone');
+
 	function setLogCorrectionMode(mode: 'none' | 'hc' | 'den') {
 		workbench.lithoParams.logCorrectionMode = mode;
 		workbench.lithoParams.enableHcCorrection = mode !== 'none';
@@ -391,6 +448,8 @@
 			activeMnemonics = new Set(
 				lp.minerals.map((m) => MINERAL_TO_CURVE_MNEMONIC[m.toUpperCase()]).filter(Boolean)
 			);
+		} else if (lp.model === 'carbonate') {
+			activeMnemonics = new Set(['VCALC', 'VDOLO', 'VCLAY']);
 		} else if (lp.model === 'ssc') {
 			activeMnemonics = new Set(['VSAND', 'VSILT', 'VCLAY']);
 		} else {
@@ -553,6 +612,13 @@
 			manual_overrides: activeOverrides
 		};
 		const gammaArgs = gammaParameters(lp);
+		const carbArgs = carbonateParameters(lp);
+		const activeMin1Point: [number, number] =
+			lp.model === 'carbonate'
+				? lp.carbonateModel === 'single' && lp.carbonateType === 'dolostone'
+					? [lp.dryDoloNphi, lp.dryDoloRhob]
+					: [lp.dryCalcNphi, lp.dryCalcRhob]
+				: [lp.drySandNphi, lp.drySandRhob];
 
 		const resolveHcFiltrate = () => {
 			const deepestHs =
@@ -596,7 +662,7 @@
 				const hcData = await postJson<any>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/hc_correction`,
 					{
-						dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
+						dry_sand_point: activeMin1Point,
 						dry_silt_point: [lp.drySiltNphi, lp.drySiltRhob],
 						dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
 						water_point: [lp.fluidNphi, lp.fluidRhob],
@@ -646,7 +712,7 @@
 				const denData = await postJson<any>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/den_correction`,
 					{
-						dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
+						dry_sand_point: activeMin1Point,
 						dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
 						rho_water: lp.rhoWater,
 						sync_endpoints: lp.denCorrSyncEndpoints,
@@ -712,6 +778,7 @@
 						phi_max: lp.model === 'multi_mineral' ? lp.phiMax : undefined,
 						linearize_pef: lp.model === 'multi_mineral' ? lp.linearizePef : undefined,
 						porosity_method: lp.porosityMethod,
+						...carbArgs,
 						...gammaArgs,
 						...coalArgs,
 						...filterArgs
@@ -740,6 +807,11 @@
 				} else {
 					mmSummary = null;
 				}
+				if (lp.model === 'carbonate') {
+					carbSummary = (lithData as any).carbonate_summary ?? null;
+				} else {
+					carbSummary = null;
+				}
 			}
 
 			// 3. Porosity Estimation
@@ -764,6 +836,7 @@
 						gr_clean: lp.grClean,
 						gr_clay: lp.grClay,
 						grain_density_correlation: grainDensityCorrelationBody(),
+						...carbArgs,
 						...gammaArgs,
 						...coalArgs,
 						...filterArgs
@@ -778,10 +851,11 @@
 				wellData.poroCoreMetrics = poroData.core_metrics;
 				wellData.poroGrainDensityProvenance =
 					(poroData as any).grain_density_correlation ?? null;
+				vugSummary = lp.model === 'carbonate' ? ((poroData as any).vug_summary ?? null) : null;
 			}
 
-			// 4. Optional Thomas-Stieber Laminated Shaly-Sand (batched into same single merge)
-			if (workbench.tsParams.enabled) {
+			// 4. Optional Thomas-Stieber Laminated Shaly-Sand (clastic only; batched into same single merge)
+			if (workbench.tsParams.enabled && lp.model !== 'carbonate') {
 				const ts = workbench.tsParams;
 				const tsRes = await postJson<any>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/thomas_stieber`,
@@ -1199,10 +1273,230 @@
 				>
 					<option value="ssc">Sand-Silt-Clay</option>
 					<option value="sand_shale">Vsh from N-D</option>
+					<option value="carbonate">Carbonate</option>
 					<option value="multi_mineral">Multi-Mineral</option>
 					<option value="vsh_gr">Vsh from GR</option>
 				</select>
 			</div>
+
+			{#if workbench.lithoParams.model === 'carbonate'}
+				<div class="mt-1.5 space-y-1.5 rounded-xs border border-sky-200/80 bg-sky-50/40 p-1.5">
+					<div class="grid grid-cols-2 gap-1">
+						{#each [
+							['single', 'Single Mineral'],
+							['double', 'Double (Calc + Dolo)']
+						] as [subKey, subLabel]}
+							<button
+								type="button"
+								onclick={() => {
+									workbench.lithoParams.carbonateModel = subKey as 'single' | 'double';
+									executeLithoPoro(false);
+								}}
+								class="h-6 rounded-xs border px-1.5 text-[10px] font-semibold transition-colors {workbench
+									.lithoParams.carbonateModel === subKey
+									? 'border-sky-700 bg-sky-700 text-white'
+									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{subLabel}
+							</button>
+						{/each}
+					</div>
+
+					{#if workbench.lithoParams.carbonateModel === 'single'}
+						<div class="grid grid-cols-[1fr_118px] items-center gap-x-2">
+							<span class="text-[11px] font-medium text-[var(--text-primary)]">Dominant Carbonate</span>
+							<select
+								bind:value={workbench.lithoParams.carbonateType}
+								onchange={() => executeLithoPoro(false)}
+								class="h-6.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+							>
+								<option value="limestone">Limestone (Calcite)</option>
+								<option value="dolostone">Dolostone (Dolomite)</option>
+							</select>
+						</div>
+						<div class="grid grid-cols-[1fr_118px] items-center gap-x-2">
+							<span class="text-[11px] font-medium text-[var(--text-primary)]">Clay Source (V<sub>cl</sub>)</span>
+							<select
+								bind:value={workbench.lithoParams.carbonateVclaySource}
+								onchange={() => executeLithoPoro(false)}
+								class="h-6.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+							>
+								<option value="gamma">Gamma / CGR</option>
+								<option value="neu_den">NPHI–RHOB Xplot</option>
+							</select>
+						</div>
+					{:else}
+						<div class="grid grid-cols-2 gap-1">
+							{#each [
+								['neu_den', 'NPHI–RHOB'],
+								['den_pef', hasPefCurve ? 'RHOB–PEF' : 'RHOB–PEF (No PEF)']
+							] as [mKey, mLbl]}
+								<button
+									type="button"
+									onclick={() => {
+										workbench.lithoParams.carbonateMethod = mKey as 'neu_den' | 'den_pef';
+										if (mKey === 'den_pef' && hasPefCurve) {
+											workbench.crossplotTemplateOverride = 'rhob-pef';
+										}
+										executeLithoPoro(false);
+									}}
+									class="h-6 rounded-xs border px-1.5 text-[10px] font-semibold transition-colors {workbench
+										.lithoParams.carbonateMethod === mKey
+										? 'border-sky-700 bg-sky-700 text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{mLbl}
+								</button>
+							{/each}
+						</div>
+
+						{#if workbench.lithoParams.carbonateMethod === 'den_pef'}
+							<label class="flex items-center gap-1.5 cursor-pointer text-[10.5px] font-medium text-[var(--text-primary)]">
+								<input
+									type="checkbox"
+									bind:checked={workbench.lithoParams.carbonateLinearizePef}
+									onchange={() => executeLithoPoro(false)}
+									class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+								/>
+								<span>Linearize PEF (U = PEF × RHOB)</span>
+							</label>
+							<button
+								type="button"
+								onclick={() => {
+									workbench.crossplotTemplateOverride = 'rhob-pef';
+								}}
+								class="h-6 w-full rounded-xs border border-sky-300 bg-sky-100/70 px-2 text-[10px] font-semibold text-sky-900 hover:bg-sky-100"
+							>
+								Open RHOB × {workbench.lithoParams.carbonateLinearizePef ? 'U (PEF·ρb)' : 'PEF'} Crossplot →
+							</button>
+						{/if}
+					{/if}
+
+					{#if workbench.lithoParams.gammaSource === 'gr' && hasSpectralGrCurves && !(workbench.lithoParams.carbonateModel === 'single' && workbench.lithoParams.carbonateVclaySource === 'neu_den')}
+						<div class="flex items-center justify-between gap-1.5 rounded-xs border border-emerald-200 bg-emerald-50/80 px-1.5 py-1 text-[9.5px] text-emerald-950">
+							<span>Uranium-free spectral CGR available — recommended for carbonate V<sub>cl</sub>.</span>
+							<button
+								type="button"
+								onclick={() => {
+									selectGamma(workbench.lithoParams, { gammaSource: hasSpectralGrCurves });
+									wellData.applyLiveVshGr();
+									executeLithoPoro(false);
+								}}
+								class="shrink-0 rounded-xs border border-emerald-300 bg-white px-1.5 py-0.5 font-semibold text-emerald-800 hover:bg-emerald-100"
+							>
+								Use {hasSpectralGrCurves === 'cgr' ? 'CGR' : 'Th+K CGR'}
+							</button>
+						</div>
+					{/if}
+
+					{#if isSandstoneNphiScale}
+						<div class="rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-1 text-[9.5px] text-amber-950">
+							⚠️ Env. Corr. converted NPHI to <strong>sandstone</strong> scale; carbonate endpoints assume <strong>limestone</strong> matrix NPHI.
+						</div>
+					{/if}
+
+					{#if carbSummary}
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5">
+							<div class="grid grid-cols-3 gap-1 text-center text-[10px]">
+								<div>
+									<div class="text-[9px] text-[var(--text-muted)]">Calcite</div>
+									<div class="mono-num font-bold text-sky-700">
+										{carbSummary.mean_vcalc !== null ? `${fmtNum(carbSummary.mean_vcalc * 100, 1)}%` : '—'}
+									</div>
+								</div>
+								<div>
+									<div class="text-[9px] text-[var(--text-muted)]">Dolomite</div>
+									<div class="mono-num font-bold text-purple-700">
+										{carbSummary.mean_vdolo !== null ? `${fmtNum(carbSummary.mean_vdolo * 100, 1)}%` : '—'}
+									</div>
+								</div>
+								<div>
+									<div class="text-[9px] text-[var(--text-muted)]">Clay</div>
+									<div class="mono-num font-bold text-slate-600">
+										{carbSummary.mean_vclay !== null ? `${fmtNum(carbSummary.mean_vclay * 100, 1)}%` : '—'}
+									</div>
+								</div>
+							</div>
+							{#if carbSummary.notice}
+								<div class="mt-1 rounded-xs border border-amber-200 bg-amber-50/80 px-1.5 py-0.5 text-[9.5px] text-amber-950">
+									⚠️ {carbSummary.notice}
+								</div>
+							{/if}
+						</div>
+					{/if}
+
+					{#if hasSonicCurve}
+						<div class="border-t border-sky-200/80 pt-1.5">
+							<label class="flex items-center gap-1.5 cursor-pointer text-[10.5px] font-semibold text-[var(--text-primary)]">
+								<input
+									type="checkbox"
+									bind:checked={workbench.lithoParams.computeVugPorosity}
+									onchange={() => executeLithoPoro(false)}
+									class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-purple-700"
+								/>
+								<span>Separate-Vug Porosity (PHIS &amp; PHI_VUG)</span>
+							</label>
+							{#if workbench.lithoParams.computeVugPorosity}
+								<div class="mt-1 grid grid-cols-[1fr_118px] items-center gap-x-2">
+									<span class="text-[10.5px] text-[var(--text-secondary)]">Vug Model</span>
+									<select
+										bind:value={workbench.lithoParams.vugPoroModel}
+										onchange={() => executeLithoPoro(false)}
+										class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0 text-[10.5px] font-medium text-[var(--text-primary)]"
+									>
+										<option value="power">Wang–Lucia Power</option>
+										<option value="quadratic">Wang–Lucia Quadratic</option>
+										<option value="base">Lucia–Conti Base</option>
+									</select>
+								</div>
+								{#if workbench.lithoParams.vugPoroModel === 'power'}
+									<NumericScrubber
+										label="Power Exponent (α)"
+										bind:value={workbench.lithoParams.vugAlpha}
+										min={0.5}
+										max={4.0}
+										step={0.1}
+										decimals={1}
+										onrun={() => executeLithoPoro(false)}
+									/>
+								{:else if workbench.lithoParams.vugPoroModel === 'quadratic'}
+									<NumericScrubber
+										label="Quadratic Coeff (p)"
+										bind:value={workbench.lithoParams.vugP}
+										min={0.0}
+										max={1.0}
+										step={0.05}
+										decimals={2}
+										onrun={() => executeLithoPoro(false)}
+									/>
+								{/if}
+								{#if vugSummary}
+									<div class="mt-1 grid grid-cols-3 gap-1 rounded-xs border border-purple-200/80 bg-purple-50/50 p-1 text-center text-[9.5px]">
+										<div>
+											<div class="text-[var(--text-muted)]">Mean φ<sub>s</sub></div>
+											<div class="mono-num font-bold text-emerald-700">
+												{vugSummary.mean_phis !== null ? fmtNum(vugSummary.mean_phis, 3) : '—'}
+											</div>
+										</div>
+										<div>
+											<div class="text-[var(--text-muted)]">Mean φ<sub>vug</sub></div>
+											<div class="mono-num font-bold text-purple-700">
+												{vugSummary.mean_phi_vug !== null ? fmtNum(vugSummary.mean_phi_vug, 3) : '—'}
+											</div>
+										</div>
+										<div>
+											<div class="text-[var(--text-muted)]">Vuggy ≥2%</div>
+											<div class="mono-num font-bold text-purple-900">
+												{fmtNum(vugSummary.vuggy_pct, 1)}%
+											</div>
+										</div>
+									</div>
+								{/if}
+							{/if}
+						</div>
+					{/if}
+				</div>
+			{/if}
 
 			<div class="grid grid-cols-[1fr_118px] items-center gap-x-2 py-0.5">
 				<span class="text-xs font-medium text-[var(--text-primary)]">Porosity Method</span>
@@ -1727,24 +2021,112 @@
 				step={2.0}
 				onrun={() => executeLithoPoro(false)}
 			/>
-			<NumericScrubber
-				label="NPHI Clean Sand"
-				bind:value={workbench.lithoParams.drySandNphi}
-				unit="v/v"
-				min={-0.1}
-				max={0.3}
-				step={0.005}
-				onrun={() => executeLithoPoro(false)}
-			/>
-			<NumericScrubber
-				label="RHOB Clean Sand"
-				bind:value={workbench.lithoParams.drySandRhob}
-				unit="g/cc"
-				min={2.4}
-				max={2.9}
-				step={0.01}
-				onrun={() => executeLithoPoro(false)}
-			/>
+			{#if workbench.lithoParams.model === 'carbonate'}
+				{#if workbench.lithoParams.carbonateModel === 'double' || workbench.lithoParams.carbonateType === 'limestone'}
+					<NumericScrubber
+						label="NPHI Dry Calcite"
+						bind:value={workbench.lithoParams.dryCalcNphi}
+						unit="v/v"
+						min={-0.08}
+						max={0.15}
+						step={0.005}
+						onrun={() => executeLithoPoro(false)}
+					/>
+					<NumericScrubber
+						label="RHOB Dry Calcite"
+						bind:value={workbench.lithoParams.dryCalcRhob}
+						unit="g/cc"
+						min={2.6}
+						max={2.85}
+						step={0.01}
+						onrun={() => executeLithoPoro(false)}
+					/>
+				{/if}
+				{#if workbench.lithoParams.carbonateModel === 'double' || workbench.lithoParams.carbonateType === 'dolostone'}
+					<NumericScrubber
+						label="NPHI Dry Dolomite"
+						bind:value={workbench.lithoParams.dryDoloNphi}
+						unit="v/v"
+						min={-0.05}
+						max={0.15}
+						step={0.005}
+						onrun={() => executeLithoPoro(false)}
+					/>
+					<NumericScrubber
+						label="RHOB Dry Dolomite"
+						bind:value={workbench.lithoParams.dryDoloRhob}
+						unit="g/cc"
+						min={2.72}
+						max={3.0}
+						step={0.01}
+						onrun={() => executeLithoPoro(false)}
+					/>
+				{/if}
+				{#if workbench.lithoParams.carbonateModel === 'double' && workbench.lithoParams.carbonateMethod === 'den_pef'}
+					<div class="mt-1 border-t border-[var(--border-hairline)] pt-1">
+						<span class="text-[10.5px] font-semibold text-[var(--text-secondary)]">PEF Endpoints (b/e)</span>
+						<NumericScrubber
+							label="PEF Calcite"
+							bind:value={workbench.lithoParams.pefCalc}
+							unit="b/e"
+							min={4.0}
+							max={6.0}
+							step={0.02}
+							decimals={2}
+							onrun={() => executeLithoPoro(false)}
+						/>
+						<NumericScrubber
+							label="PEF Dolomite"
+							bind:value={workbench.lithoParams.pefDolo}
+							unit="b/e"
+							min={2.2}
+							max={4.2}
+							step={0.02}
+							decimals={2}
+							onrun={() => executeLithoPoro(false)}
+						/>
+						<NumericScrubber
+							label="PEF Clay"
+							bind:value={workbench.lithoParams.pefClay}
+							unit="b/e"
+							min={1.0}
+							max={5.0}
+							step={0.05}
+							decimals={2}
+							onrun={() => executeLithoPoro(false)}
+						/>
+						<NumericScrubber
+							label="PEF Fluid"
+							bind:value={workbench.lithoParams.pefFluid}
+							unit="b/e"
+							min={0.05}
+							max={1.5}
+							step={0.02}
+							decimals={2}
+							onrun={() => executeLithoPoro(false)}
+						/>
+					</div>
+				{/if}
+			{:else}
+				<NumericScrubber
+					label="NPHI Clean Sand"
+					bind:value={workbench.lithoParams.drySandNphi}
+					unit="v/v"
+					min={-0.1}
+					max={0.3}
+					step={0.005}
+					onrun={() => executeLithoPoro(false)}
+				/>
+				<NumericScrubber
+					label="RHOB Clean Sand"
+					bind:value={workbench.lithoParams.drySandRhob}
+					unit="g/cc"
+					min={2.4}
+					max={2.9}
+					step={0.01}
+					onrun={() => executeLithoPoro(false)}
+				/>
+			{/if}
 			{#if workbench.lithoParams.model === 'ssc'}
 				<NumericScrubber
 					label="NPHI Dry Silt"
@@ -1887,13 +2269,13 @@
 			</div>
 		</ParameterSection>
 
-		{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd'].includes(workbench.lithoParams.model) || (workbench.lithoParams.model !== 'vsh_bulk' && wellData.vshComparison.allGood.count > 0)}
+		{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate'].includes(workbench.lithoParams.model) || (workbench.lithoParams.model !== 'vsh_bulk' && wellData.vshComparison.allGood.count > 0)}
 			{@const vStat = wellData.vshComparison.active}
 			<ParameterSection
 				title="Vshale Calibration (VSH_GR × VSH_DN)"
 				badge={vStat.rmse !== null ? `RMSE=${fmtNum(vStat.rmse, 3)} · n=${vStat.count}` : `n=${vStat.count}`}
 			>
-				{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd'].includes(workbench.lithoParams.model)}
+				{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate'].includes(workbench.lithoParams.model)}
 					<GammaSource onchange={() => {
 						wellData.applyLiveVshGr();
 						executeLithoPoro(false);
@@ -3077,6 +3459,7 @@
 			</div>
 		</ParameterSection>
 
+		{#if workbench.lithoParams.model !== 'carbonate'}
 		<ParameterSection
 			title="Thomas-Stieber Thin-Bed & Resistivity"
 			badge={workbench.tsParams.enabled ? 'TS Active' : 'On-Demand'}
@@ -3254,6 +3637,7 @@
 				</div>
 			{/if}
 		</ParameterSection>
+		{/if}
 
 		<ParameterSection
 			title="Pre-Trained PIML & Conformal Prediction"

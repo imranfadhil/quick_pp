@@ -13,6 +13,7 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { isMeterZonalSummaryColumn } from '$lib/utils/depthUnits';
 	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
+	import { carbonateParameters } from '$lib/utils/lithology';
 
 	type Curve = 'VCLAY' | 'PHIT' | 'PERM' | 'SWT';
 	type Metric = {
@@ -213,6 +214,7 @@
 			badhole_treatment: lp.badholeTreatment,
 			use_hc_corrected: corrected,
 			use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
+			...carbonateParameters(lp),
 			...workbench.qcInputFlags
 		};
 		return {

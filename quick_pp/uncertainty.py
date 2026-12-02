@@ -306,19 +306,20 @@ def _vectorized_carbonate_neu_den(
             return vcld, np.zeros_like(vcld), vcarb
         return vcld, vcarb, np.zeros_like(vcld)
 
-    A = dry_dolo_point
-    C = dry_calc_point
+    A = dry_calc_point
+    C = dry_dolo_point
     D = fluid_point
-    rock_len = float(length_a_b(A, C))
-    if rock_len <= 1e-9:
-        rock_len = 1.0
+    dx = float(C[0]) - float(A[0])
+    dy = float(C[1]) - float(A[1])
+    denom = dx * dx + dy * dy
+    if denom <= 1e-12:
+        denom = 1.0
 
     var_x, var_y = line_intersection((A, C), (D, (nphi, rhob)))
-    proj_len = np.sqrt((var_x - A[0]) ** 2 + (var_y - A[1]) ** 2)
-    vfrac = np.clip(proj_len / rock_len, 0.0, 1.0)
-    # In Carbonate.lithology_fraction_neu_den(model='double'), vlitho1 is (1 - vfrac) and vlitho2 is vfrac
-    vcalc_raw = np.where(np.isfinite(vfrac), 1.0 - vfrac, 0.5)
-    vdolo_raw = np.where(np.isfinite(vfrac), vfrac, 0.5)
+    t = ((var_x - float(A[0])) * dx + (var_y - float(A[1])) * dy) / denom
+    vdolo_frac = np.clip(t, 0.0, 1.0)
+    vdolo_raw = np.where(np.isfinite(vdolo_frac), vdolo_frac, 0.5)
+    vcalc_raw = np.where(np.isfinite(vdolo_frac), 1.0 - vdolo_frac, 0.5)
     vcalc = vcalc_raw * (1.0 - vcld)
     vdolo = vdolo_raw * (1.0 - vcld)
     return vcld, vcalc, vdolo

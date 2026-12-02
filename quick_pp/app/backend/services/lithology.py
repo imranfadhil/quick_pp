@@ -19,6 +19,9 @@ import numpy as np
 import pandas as pd
 from fastapi import APIRouter
 
+from quick_pp.app.backend.schemas.lithology_carbonate import (
+    LithologyCarbonateInput,
+)
 from quick_pp.app.backend.schemas.lithology_hc_correction import (
     LithologyHCCorrectionInput,
 )
@@ -32,6 +35,7 @@ from quick_pp.app.backend.schemas.lithology_ssc import LithologySSCInput
 from quick_pp.app.backend.schemas.lithology_vsh_gr import LithologyVshGRInput
 from quick_pp.config import Config
 from quick_pp.lithology import gr_index
+from quick_pp.lithology.carbonate import Carbonate
 from quick_pp.lithology.multi_mineral import MultiMineral
 from quick_pp.lithology.sand_shale import SandShale
 from quick_pp.lithology.sand_silt_clay import SandSiltClay
@@ -52,7 +56,8 @@ def _validate_points(input_dict, required_points):
                 f"'{k}' must be a tuple/list of length 2 (NPHI, RHOB). Got: {input_dict[k]}"
             )
     for k in required_points:
-        if not all(input_dict.get(k, ())):
+        pt = input_dict.get(k)
+        if pt is None or len(pt) != 2 or any(v is None for v in pt):
             raise ValueError(f"'{k}' point must not be None or contain None values.")
 
 
@@ -192,6 +197,75 @@ async def estimate_sand_shale(inputs: LithologySandShaleInput):
     return pd.DataFrame(
         {"VSAND": vsand, "VCLAY": vcld, "VSHALE": vcld}, index=df.index
     ).to_dict(orient="records")
+
+
+@router.post(
+    "/carbonate",
+    summary="Estimate Carbonate (Calcite, Dolomite, Clay) Volume Fractions",
+    description=(
+        """
+        Estimate calcite, dolomite, and clay volume fractions using single-mineral
+        (limestone or dolostone + clay) or double-mineral (calcite + dolomite + clay)
+        carbonate models via Neutron-Density or Density-PEF (U = PEF * RHOB) crossplots.
+
+        Input model: LithologyCarbonateInput.
+        """
+    ),
+    operation_id="estimate_carbonate_lithology",
+)
+async def estimate_carbonate(inputs: LithologyCarbonateInput):
+    """Estimate carbonate lithology volumetrics from NPHI, RHOB, optional PEF and VSH_GR."""
+    input_dict = inputs.model_dump()
+    _validate_points(
+        input_dict,
+        required_points=[
+            "dry_calc_point",
+            "dry_dolo_point",
+            "dry_clay_point",
+            "fluid_point",
+        ],
+    )
+    df = _to_dataframe(input_dict["data"], columns=["nphi", "rhob"])
+    carb_model = Carbonate(
+        dry_calc_point=input_dict["dry_calc_point"],
+        dry_dolo_point=input_dict["dry_dolo_point"],
+        dry_clay_point=input_dict["dry_clay_point"],
+        fluid_point=input_dict["fluid_point"],
+        pef_calc=input_dict["pef_calc"],
+        pef_dolo=input_dict["pef_dolo"],
+        pef_clay=input_dict["pef_clay"],
+        pef_fluid=input_dict["pef_fluid"],
+    )
+    pef = (
+        df["pef"].to_numpy(dtype=float)
+        if "pef" in df.columns and df["pef"].notna().any()
+        else None
+    )
+    vsh_gr = (
+        df["vsh_gr"].to_numpy(dtype=float)
+        if "vsh_gr" in df.columns and df["vsh_gr"].notna().any()
+        else None
+    )
+    vcld, vcalc, vdolo = carb_model.estimate_lithology(
+        df["nphi"].to_numpy(dtype=float),
+        df["rhob"].to_numpy(dtype=float),
+        pef=pef,
+        vsh_gr=vsh_gr,
+        model=input_dict["model"],
+        method=input_dict["method"],
+        carbonate_type=input_dict["carbonate_type"],
+        vclay_source=input_dict["vclay_source"],
+        apply_clay_correction=input_dict["apply_clay_correction"],
+        linearize_pef=input_dict["linearize_pef"],
+    )
+    res_df = pd.DataFrame(
+        {"VCALC": vcalc, "VDOLO": vdolo, "VCLAY": vcld, "VSHALE": vcld},
+        index=df.index,
+    )
+    return [
+        {k: _clean_for_json(v) for k, v in rec.items()}
+        for rec in res_df.to_dict(orient="records")
+    ]
 
 
 @router.post(

@@ -209,6 +209,13 @@ class Config:
         "RHOM": {"name": "Matrix Density", "unit": "g/cc", "min": 2.0, "max": 3.1},
         "PHIT": {"name": "Total Porosity", "unit": "v/v", "min": 0, "max": 0.5},
         "PHIE": {"name": "Effective Porosity", "unit": "v/v", "min": 0, "max": 0.5},
+        "PHIS": {"name": "Sonic Porosity", "unit": "v/v", "min": 0, "max": 0.5},
+        "PHI_VUG": {
+            "name": "Secondary / Separate-Vug Porosity",
+            "unit": "v/v",
+            "min": 0,
+            "max": 0.5,
+        },
         "PHIT_COMP": {
             "name": "Upscaled Composite Total Porosity",
             "unit": "v/v",
@@ -529,7 +536,7 @@ class Config:
 
     # Default endpoints for the Carbonate Density-PEF crossplot model.
     CARB_DEN_PEF_ENDPOINTS = {
-        "FLUID_POINT": (1.0, 1.0),
+        "FLUID_POINT": (0.36, 1.0),
         "DRY_CALC_POINT": (5.08, 2.71),
         "DRY_DOLO_POINT": (3.14, 2.87),
         "DRY_CLAY_POINT": (2.2, 2.78),

@@ -2,6 +2,7 @@ import type { MultiWellStep, SingleWellStep } from '../state/workbench.svelte';
 
 export type CrossplotId =
 	| 'nphi-rhob'
+	| 'rhob-pef'
 	| 'mn-plot'
 	| 'thomas-stieber'
 	| 'phi-k'
@@ -94,11 +95,19 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	},
 	{
 		id: 'nphi-rhob',
-		label: 'NPHI vs. RHOB (SSC)',
+		label: 'NPHI vs. RHOB (Litho)',
 		single: {
 			group: 'Step 3 · Lithology & Porosity',
 			steps: ['litho-poro'],
 			autoFor: ['litho-poro']
+		}
+	},
+	{
+		id: 'rhob-pef',
+		label: 'RHOB vs. PEF / U (Carbonate)',
+		single: {
+			group: 'Step 3 · Lithology & Porosity',
+			steps: ['litho-poro']
 		}
 	},
 	{

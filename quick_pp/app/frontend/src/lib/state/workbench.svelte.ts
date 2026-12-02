@@ -100,7 +100,24 @@ export interface BadholeFlaggingParams {
 }
 
 export interface LithoEndpointParams {
-	model: 'ssc' | 'sand_shale' | 'vsh_nd' | 'multi_mineral' | 'vsh_gr' | 'vsh_bulk';
+	model: 'ssc' | 'sand_shale' | 'vsh_nd' | 'carbonate' | 'multi_mineral' | 'vsh_gr' | 'vsh_bulk';
+	carbonateModel: 'single' | 'double';
+	carbonateType: 'limestone' | 'dolostone';
+	carbonateMethod: 'neu_den' | 'den_pef';
+	carbonateVclaySource: 'gamma' | 'neu_den';
+	carbonateLinearizePef: boolean;
+	dryCalcNphi: number;
+	dryCalcRhob: number;
+	dryDoloNphi: number;
+	dryDoloRhob: number;
+	pefCalc: number;
+	pefDolo: number;
+	pefClay: number;
+	pefFluid: number;
+	computeVugPorosity: boolean;
+	vugPoroModel: 'base' | 'power' | 'quadratic';
+	vugAlpha: number;
+	vugP: number;
 	gammaSource: 'gr' | 'cgr' | 'derived_cgr';
 	gammaCurve: string;
 	thoriumCurve: string;
@@ -1018,6 +1035,23 @@ class WorkbenchState {
 	// Shared interactive parameters between Left Pane Inspectors & Right Pane Crossplot
 	lithoParams = $state<LithoEndpointParams>({
 		model: 'ssc',
+		carbonateModel: 'double',
+		carbonateType: 'limestone',
+		carbonateMethod: 'neu_den',
+		carbonateVclaySource: 'gamma',
+		carbonateLinearizePef: true,
+		dryCalcNphi: 0.0,
+		dryCalcRhob: 2.71,
+		dryDoloNphi: 0.01,
+		dryDoloRhob: 2.87,
+		pefCalc: 5.08,
+		pefDolo: 3.14,
+		pefClay: 2.2,
+		pefFluid: 0.36,
+		computeVugPorosity: true,
+		vugPoroModel: 'power',
+		vugAlpha: 2.0,
+		vugP: 0.1,
 		gammaSource: 'gr',
 		gammaCurve: 'CGR',
 		thoriumCurve: 'THOR',

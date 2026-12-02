@@ -755,6 +755,12 @@
 				continue;
 			}
 			if (
+				activeModel === 'carbonate' &&
+				!['VCLAY', 'VCALC', 'VDOLO', ...(coalEnabled ? ['VCOAL'] : [])].includes(spec.mnemonic)
+			) {
+				continue;
+			}
+			if (
 				(activeModel === 'sand_shale' ||
 					activeModel === 'vsh_nd' ||
 					activeModel === 'vsh_gr' ||
