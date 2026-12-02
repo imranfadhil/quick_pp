@@ -625,7 +625,11 @@
 
 	function syncOverridesToWell(overrides: FluidSwtOverride[]) {
 		if (workbench.wellId) {
-			workbench.setWellManualOverrides(workbench.wellId, overrides);
+			void wellData.saveWellManualOverrides(
+				'saturation',
+				overrides,
+				workbench.saturationParams.bypassManualOverrides
+			);
 		}
 	}
 
@@ -1159,6 +1163,7 @@
 							onclick={() => {
 								workbench.saturationParams.bypassManualOverrides =
 									!workbench.saturationParams.bypassManualOverrides;
+								syncOverridesToWell(workbench.saturationParams.manualOverrides ?? []);
 								executeSaturation(false);
 							}}
 							title={workbench.saturationParams.bypassManualOverrides

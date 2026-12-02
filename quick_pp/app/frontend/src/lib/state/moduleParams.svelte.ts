@@ -302,6 +302,111 @@ export function assignKnown(target: Record<string, any>, src: Record<string, any
 	}
 }
 
+export interface ExtractedWellOverrides<T> {
+	found: boolean;
+	overrides: T[];
+	bypass?: boolean;
+}
+
+/**
+ * Resolve well-scoped manual overrides from well config.
+ *
+ * Precedence:
+ *  1. Canonical top-level well config fields (`litho_manual_overrides` / `saturation_manual_overrides`).
+ *  2. Legacy fallback: merge overrides saved inside any `module_params[module][*]` entry (sorted by
+ *     `saved_at` ascending so newer edits win on matching `id`), recovering overrides previously
+ *     stored only under zone- or depth-specific selection keys.
+ */
+export function extractWellManualOverrides(
+	config: Record<string, any> | null | undefined,
+	kind: 'litho'
+): ExtractedWellOverrides<LithoOverride>;
+export function extractWellManualOverrides(
+	config: Record<string, any> | null | undefined,
+	kind: 'saturation'
+): ExtractedWellOverrides<FluidSwtOverride>;
+export function extractWellManualOverrides(
+	config: Record<string, any> | null | undefined,
+	kind: 'litho' | 'saturation'
+): ExtractedWellOverrides<any> {
+	const cfg = (config || {}) as Record<string, any>;
+	const topKey = kind === 'litho' ? 'litho_manual_overrides' : 'saturation_manual_overrides';
+	const bypassKey =
+		kind === 'litho' ? 'litho_bypass_manual_overrides' : 'saturation_bypass_manual_overrides';
+
+	if (Array.isArray(cfg[topKey])) {
+		return {
+			found: true,
+			overrides: normalizeAndSortOverrides(clone(cfg[topKey])),
+			bypass: typeof cfg[bypassKey] === 'boolean' ? cfg[bypassKey] : undefined
+		};
+	}
+
+	const modKey = kind === 'litho' ? 'litho-poro' : 'saturation';
+	const modMap = (cfg.module_params?.[modKey] || {}) as Record<string, SavedModuleParamsEntry>;
+	const entries = Object.entries(modMap)
+		.map(([k, entry]) => ({ key: k, entry }))
+		.filter(({ entry }) => entry && typeof entry.params === 'object');
+
+	if (entries.length === 0) {
+		return { found: false, overrides: [] };
+	}
+
+	// Oldest -> newest ('well' first on tie) so newest saved edits win on matching override IDs.
+	entries.sort((a, b) => {
+		const ta = a.entry.saved_at || '';
+		const tb = b.entry.saved_at || '';
+		if (ta !== tb) return ta.localeCompare(tb);
+		if (a.key === 'well') return -1;
+		if (b.key === 'well') return 1;
+		return a.key.localeCompare(b.key);
+	});
+
+	let found = false;
+	let bypass: boolean | undefined = undefined;
+	const byKey = new Map<string, any>();
+	for (const { entry } of entries) {
+		const p = entry.params as Record<string, any>;
+		const rawList =
+			kind === 'litho'
+				? Array.isArray(p?.litho?.manualOverrides)
+					? p.litho.manualOverrides
+					: Array.isArray(p?.manualOverrides)
+						? p.manualOverrides
+						: null
+				: Array.isArray(p?.manualOverrides)
+					? p.manualOverrides
+					: null;
+		const rawBypass =
+			kind === 'litho'
+				? typeof p?.litho?.bypassManualOverrides === 'boolean'
+					? p.litho.bypassManualOverrides
+					: undefined
+				: typeof p?.bypassManualOverrides === 'boolean'
+					? p.bypassManualOverrides
+					: undefined;
+		if (rawBypass !== undefined) bypass = rawBypass;
+		if (Array.isArray(rawList)) {
+			found = true;
+			for (const item of rawList) {
+				if (!item || typeof item !== 'object') continue;
+				const cloned = clone(item);
+				const dedupKey =
+					typeof cloned.id === 'string' && cloned.id
+						? `id:${cloned.id}`
+						: `sig:${cloned.top}|${cloned.bottom}|${cloned.coalMode ?? ''}|${cloned.badholeMode ?? ''}|${cloned.fluidType ?? ''}|${cloned.swtMode ?? ''}|${cloned.swtValue ?? ''}`;
+				byKey.set(dedupKey, cloned);
+			}
+		}
+	}
+
+	return {
+		found,
+		overrides: found ? normalizeAndSortOverrides(Array.from(byKey.values())) : [],
+		bypass
+	};
+}
+
 interface ParamAccessor {
 	get: () => Record<string, any>;
 	set: (p: Record<string, any>) => void;
@@ -323,17 +428,15 @@ const REGISTRY: Record<ParamModuleKey, ParamAccessor> = {
 	'litho-poro': {
 		get: () => ({ litho: clone(workbench.lithoParams), ts: clone(workbench.tsParams) }),
 		set: (p) => {
+			// Manual overrides are well-scoped; preserve existing well overrides unless explicitly restored at well level
+			const prevOvs = workbench.wellId
+				? workbench.getWellLithoManualOverrides(workbench.wellId)
+				: (workbench.lithoParams.manualOverrides ?? []);
+			const prevBypass = workbench.lithoParams.bypassManualOverrides;
 			assignKnown(workbench.lithoParams, p?.litho);
-			const ovs = normalizeAndSortOverrides<LithoOverride>(
-				Array.isArray(p?.litho?.manualOverrides)
-					? clone(p.litho.manualOverrides)
-					: (Array.isArray(p?.manualOverrides)
-						? clone(p.manualOverrides)
-						: (workbench.wellId ? workbench.getWellLithoManualOverrides(workbench.wellId) : []))
-			);
-			workbench.lithoParams.manualOverrides = ovs;
-			if (workbench.wellId && (Array.isArray(p?.litho?.manualOverrides) || Array.isArray(p?.manualOverrides))) {
-				workbench.setWellLithoManualOverrides(workbench.wellId, ovs);
+			workbench.lithoParams.manualOverrides = normalizeAndSortOverrides<LithoOverride>(prevOvs);
+			if (typeof prevBypass === 'boolean') {
+				workbench.lithoParams.bypassManualOverrides = prevBypass;
 			}
 			if (p?.litho && !p.litho.gammaEndpoints) workbench.lithoParams.gammaEndpoints = {};
 			if (workbench.lithoParams.model === 'vsh_bulk') {
@@ -368,15 +471,14 @@ const REGISTRY: Record<ParamModuleKey, ParamAccessor> = {
 			useTsInSaturation: workbench.tsParams.useInSaturation
 		}),
 		set: (p) => {
+			const prevOvs = workbench.wellId
+				? workbench.getWellManualOverrides(workbench.wellId)
+				: (workbench.saturationParams.manualOverrides ?? []);
+			const prevBypass = workbench.saturationParams.bypassManualOverrides;
 			assignKnown(workbench.saturationParams, p);
-			const ovs = normalizeAndSortOverrides<FluidSwtOverride>(
-				Array.isArray(p?.manualOverrides)
-					? clone(p.manualOverrides)
-					: (workbench.wellId ? workbench.getWellManualOverrides(workbench.wellId) : [])
-			);
-			workbench.saturationParams.manualOverrides = ovs;
-			if (workbench.wellId && Array.isArray(p?.manualOverrides)) {
-				workbench.setWellManualOverrides(workbench.wellId, ovs);
+			workbench.saturationParams.manualOverrides = normalizeAndSortOverrides<FluidSwtOverride>(prevOvs);
+			if (typeof prevBypass === 'boolean') {
+				workbench.saturationParams.bypassManualOverrides = prevBypass;
 			}
 			if (typeof p?.useTsInSaturation === 'boolean') {
 				workbench.tsParams.useInSaturation = p.useTsInSaturation;
@@ -520,6 +622,8 @@ class ModuleParamsState {
 		const label = selectionLabel(sel);
 		const nextStatus: Partial<Record<ParamModuleKey, ModuleParamsStatus>> = {};
 		const nextCounts: Partial<Record<ParamModuleKey, number>> = {};
+		const wellLithoOv = extractWellManualOverrides(cfg, 'litho');
+		const wellSatOv = extractWellManualOverrides(cfg, 'saturation');
 		for (const module of PARAM_MODULE_KEYS) {
 			const modMap = mp[module] || {};
 			nextCounts[module] = Object.keys(modMap).length;
@@ -552,14 +656,35 @@ class ModuleParamsState {
 				} catch {
 					// Ignore malformed saved entry; keep current values
 				}
-			} else if (module === 'saturation') {
-				workbench.saturationParams.manualOverrides = workbench.wellId
-					? workbench.getWellManualOverrides(workbench.wellId)
-					: [];
+			}
+			if (module === 'saturation') {
+				if (wellSatOv.found) {
+					workbench.saturationParams.manualOverrides = wellSatOv.overrides;
+					if (workbench.wellId) {
+						workbench.setWellManualOverrides(workbench.wellId, wellSatOv.overrides);
+					}
+					if (wellSatOv.bypass !== undefined) {
+						workbench.saturationParams.bypassManualOverrides = wellSatOv.bypass;
+					}
+				} else {
+					workbench.saturationParams.manualOverrides = workbench.wellId
+						? workbench.getWellManualOverrides(workbench.wellId)
+						: [];
+				}
 			} else if (module === 'litho-poro') {
-				workbench.lithoParams.manualOverrides = workbench.wellId
-					? workbench.getWellLithoManualOverrides(workbench.wellId)
-					: [];
+				if (wellLithoOv.found) {
+					workbench.lithoParams.manualOverrides = wellLithoOv.overrides;
+					if (workbench.wellId) {
+						workbench.setWellLithoManualOverrides(workbench.wellId, wellLithoOv.overrides);
+					}
+					if (wellLithoOv.bypass !== undefined) {
+						workbench.lithoParams.bypassManualOverrides = wellLithoOv.bypass;
+					}
+				} else {
+					workbench.lithoParams.manualOverrides = workbench.wellId
+						? workbench.getWellLithoManualOverrides(workbench.wellId)
+						: [];
+				}
 			}
 			let displayLabel = entry?.label ?? null;
 			if (entry && matchType === 'bundle') {

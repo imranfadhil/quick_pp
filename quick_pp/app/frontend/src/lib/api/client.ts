@@ -286,8 +286,8 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 				};
 			case 'config':
 				return {
-					active: `Saving working depth interval (${wellName})...`,
-					done: `Working depth interval saved (${wellName})`,
+					active: `Saving well configuration (${wellName})...`,
+					done: `Well configuration saved (${wellName})`,
 					detail: wellName
 				};
 			case 'formation_tops':

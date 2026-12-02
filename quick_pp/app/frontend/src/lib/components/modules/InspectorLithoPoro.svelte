@@ -1078,7 +1078,11 @@
 
 	function syncOverridesToWell(overrides: LithoOverride[]) {
 		if (workbench.wellId) {
-			workbench.setWellLithoManualOverrides(workbench.wellId, overrides);
+			void wellData.saveWellManualOverrides(
+				'litho',
+				overrides,
+				workbench.lithoParams.bypassManualOverrides
+			);
 		}
 	}
 
@@ -3137,6 +3141,7 @@
 							onclick={() => {
 								workbench.lithoParams.bypassManualOverrides =
 									!workbench.lithoParams.bypassManualOverrides;
+								syncOverridesToWell(workbench.lithoParams.manualOverrides ?? []);
 								executeLithoPoro(false);
 							}}
 							title={workbench.lithoParams.bypassManualOverrides

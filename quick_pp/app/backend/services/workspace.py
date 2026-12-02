@@ -5097,6 +5097,23 @@ def workspace_badhole_flagging(
         ) from e
 
 
+def _find_well_orm(
+    session: Any, project_id: int, well_name: str
+) -> Optional[db_models.Well]:
+    """Resolve ORMWell by exact name, falling back to Project._find_orm_well canonical matching."""
+    db_name = resolve_db_well_name(project_id, well_name)
+    well_orm = session.scalar(
+        select(db_models.Well).filter_by(project_id=project_id, name=db_name)
+    )
+    if well_orm is not None:
+        return well_orm
+    try:
+        proj = db_objects.Project.load(session, project_id=project_id)
+        return proj._find_orm_well(db_name)
+    except Exception:
+        return None
+
+
 def _record_well_model_config(
     project_id: int,
     well_name: str,
@@ -5116,12 +5133,7 @@ def _record_well_model_config(
     if persist_db and not is_demo_mode():
         try:
             with get_db() as session:
-                db_name = resolve_db_well_name(project_id, well_name)
-                well_orm = session.scalar(
-                    select(db_models.Well).filter_by(
-                        project_id=project_id, name=db_name
-                    )
-                )
+                well_orm = _find_well_orm(session, project_id, well_name)
                 if well_orm:
                     current_cfg = (
                         dict(well_orm.config_data)
@@ -19944,16 +19956,16 @@ def workspace_update_well_config(
 ) -> Dict[str, Any]:
     """Persist working top and bottom focus depth (and optional well config/header keys) for a specific well."""
     try:
-        eph = dict(_ephemeral_well_configs.get((project_id, well_name), {}))
+        cfg_updates: Dict[str, Any] = {}
         if req.clear_focus_depth:
-            eph["focus_min_depth"] = None
-            eph["focus_max_depth"] = None
+            cfg_updates["focus_min_depth"] = None
+            cfg_updates["focus_max_depth"] = None
         else:
             if req.focus_min_depth is not None or req.focus_max_depth is not None:
-                eph["focus_min_depth"] = req.focus_min_depth
-                eph["focus_max_depth"] = req.focus_max_depth
+                cfg_updates["focus_min_depth"] = req.focus_min_depth
+                cfg_updates["focus_max_depth"] = req.focus_max_depth
         if req.extra:
-            eph.update(req.extra)
+            cfg_updates.update(req.extra)
 
         clean_header_updates: Dict[str, Any] = {}
         if req.header and isinstance(req.header, dict):
@@ -19985,32 +19997,31 @@ def workspace_update_well_config(
                             detail=f"{hk} must be a {requirement} number with valid units.",
                         )
                 clean_header_updates[hk] = hv
-            eph.update(clean_header_updates)
+            cfg_updates.update(clean_header_updates)
             curr_eph_hdr = dict(
                 _ephemeral_well_headers.get((project_id, well_name), {})
             )
             curr_eph_hdr.update(clean_header_updates)
             _ephemeral_well_headers[(project_id, well_name)] = curr_eph_hdr
 
-        _ephemeral_well_configs[(project_id, well_name)] = eph
+        well_keys = {well_name, resolve_db_well_name(project_id, well_name)}
+        eph = dict(_ephemeral_well_configs.get((project_id, well_name), {}))
+        eph.update(cfg_updates)
 
         saved_cfg = dict(eph)
         saved_hdr = dict(_ephemeral_well_headers.get((project_id, well_name), {}))
+        persisted = False
         if not is_demo_mode():
             with get_db() as session:
-                db_name = resolve_db_well_name(project_id, well_name)
-                well_orm = session.scalar(
-                    select(db_models.Well).filter_by(
-                        project_id=project_id, name=db_name
-                    )
-                )
+                well_orm = _find_well_orm(session, project_id, well_name)
                 if well_orm:
+                    well_keys.add(well_orm.name)
                     current_cfg = (
                         dict(well_orm.config_data)
                         if isinstance(well_orm.config_data, dict)
                         else {}
                     )
-                    current_cfg.update(eph)
+                    current_cfg.update(cfg_updates)
                     if req.clear_focus_depth:
                         current_cfg.pop("focus_min_depth", None)
                         current_cfg.pop("focus_max_depth", None)
@@ -20049,6 +20060,27 @@ def workspace_update_well_config(
                     session.add(well_orm)
                     session.flush()
                     saved_cfg = current_cfg
+                    persisted = True
+
+        if persisted:
+            # Drop persisted keys from ephemeral cache so DB remains the source of truth
+            for w_key in well_keys:
+                existing_eph = _ephemeral_well_configs.get((project_id, w_key))
+                if existing_eph:
+                    cleaned_eph = dict(existing_eph)
+                    for ck in cfg_updates:
+                        cleaned_eph.pop(ck, None)
+                    if cleaned_eph:
+                        _ephemeral_well_configs[(project_id, w_key)] = cleaned_eph
+                    else:
+                        _ephemeral_well_configs.pop((project_id, w_key), None)
+        else:
+            for w_key in well_keys:
+                existing_eph = dict(
+                    _ephemeral_well_configs.get((project_id, w_key), {})
+                )
+                existing_eph.update(cfg_updates)
+                _ephemeral_well_configs[(project_id, w_key)] = existing_eph
 
         if clean_header_updates:
             invalidate_well_cache(project_id=project_id, well_name=well_name)
@@ -20060,6 +20092,8 @@ def workspace_update_well_config(
                 "config": saved_cfg,
                 "header": saved_hdr,
                 "saved": True,
+                "persisted": persisted,
+                "demo_mode": is_demo_mode(),
             }
         )
     except HTTPException:
@@ -20123,6 +20157,40 @@ def _merge_module_params(
     return merged
 
 
+def _extract_well_override_updates_from_entries(
+    entries: List[WorkspaceModuleParamsEntry],
+) -> Dict[str, Any]:
+    """Extract canonical well-level manual override fields from saved module parameter entries."""
+    updates: Dict[str, Any] = {}
+    for entry in entries:
+        module = str(entry.module or "").strip()
+        params = entry.params if isinstance(entry.params, dict) else {}
+        if module == "litho-poro":
+            litho_p = (
+                params.get("litho") if isinstance(params.get("litho"), dict) else {}
+            )
+            if isinstance(litho_p.get("manualOverrides"), list):
+                updates["litho_manual_overrides"] = list(litho_p["manualOverrides"])
+            elif isinstance(params.get("manualOverrides"), list):
+                updates["litho_manual_overrides"] = list(params["manualOverrides"])
+            if isinstance(litho_p.get("bypassManualOverrides"), bool):
+                updates["litho_bypass_manual_overrides"] = litho_p[
+                    "bypassManualOverrides"
+                ]
+            elif isinstance(params.get("bypassManualOverrides"), bool):
+                updates["litho_bypass_manual_overrides"] = params[
+                    "bypassManualOverrides"
+                ]
+        elif module == "saturation":
+            if isinstance(params.get("manualOverrides"), list):
+                updates["saturation_manual_overrides"] = list(params["manualOverrides"])
+            if isinstance(params.get("bypassManualOverrides"), bool):
+                updates["saturation_bypass_manual_overrides"] = params[
+                    "bypassManualOverrides"
+                ]
+    return updates
+
+
 @router.post(
     "/wells/{well_name}/module_params",
     summary="Persist single-well module parameters keyed by the active zone / depth selection",
@@ -20136,17 +20204,14 @@ def workspace_save_module_params(
             return {"well_name": well_name, "module_params": {}, "saved": False}
 
         well_keys = {well_name, resolve_db_well_name(project_id, well_name)}
+        override_updates = _extract_well_override_updates_from_entries(req.entries)
         merged: Dict[str, Any] = {}
         persisted = False
         if not is_demo_mode():
             with get_db() as session:
-                db_name = resolve_db_well_name(project_id, well_name)
-                well_orm = session.scalar(
-                    select(db_models.Well).filter_by(
-                        project_id=project_id, name=db_name
-                    )
-                )
+                well_orm = _find_well_orm(session, project_id, well_name)
                 if well_orm:
+                    well_keys.add(well_orm.name)
                     current_cfg = (
                         dict(well_orm.config_data)
                         if isinstance(well_orm.config_data, dict)
@@ -20156,17 +20221,25 @@ def workspace_save_module_params(
                         current_cfg.get(MODULE_PARAMS_CONFIG_KEY), req.entries
                     )
                     current_cfg[MODULE_PARAMS_CONFIG_KEY] = merged
+                    if override_updates:
+                        current_cfg.update(override_updates)
                     well_orm.config_data = _sanitize_for_json(current_cfg)
                     flag_modified(well_orm, "config_data")
                     session.add(well_orm)
                     persisted = True
             # Drop any stale ephemeral copy so DB remains the source of truth on reload
-            for w_key in well_keys:
-                eph = _ephemeral_well_configs.get((project_id, w_key))
-                if eph and MODULE_PARAMS_CONFIG_KEY in eph:
-                    eph = dict(eph)
-                    eph.pop(MODULE_PARAMS_CONFIG_KEY, None)
-                    _ephemeral_well_configs[(project_id, w_key)] = eph
+            if persisted:
+                drop_keys = {MODULE_PARAMS_CONFIG_KEY, *override_updates.keys()}
+                for w_key in well_keys:
+                    eph = _ephemeral_well_configs.get((project_id, w_key))
+                    if eph and any(dk in eph for dk in drop_keys):
+                        eph = dict(eph)
+                        for dk in drop_keys:
+                            eph.pop(dk, None)
+                        if eph:
+                            _ephemeral_well_configs[(project_id, w_key)] = eph
+                        else:
+                            _ephemeral_well_configs.pop((project_id, w_key), None)
 
         if not persisted:
             # Demo mode or ephemeral (uploaded) well: keep in session memory only
@@ -20180,6 +20253,8 @@ def workspace_save_module_params(
             for w_key in well_keys:
                 eph = dict(_ephemeral_well_configs.get((project_id, w_key), {}))
                 eph[MODULE_PARAMS_CONFIG_KEY] = merged
+                if override_updates:
+                    eph.update(override_updates)
                 _ephemeral_well_configs[(project_id, w_key)] = eph
 
         return _sanitize_for_json(
@@ -20188,6 +20263,7 @@ def workspace_save_module_params(
                 "module_params": merged,
                 "saved": True,
                 "persisted": persisted,
+                "demo_mode": is_demo_mode(),
             }
         )
     except Exception as e:
@@ -20306,13 +20382,9 @@ def workspace_delete_well_module_params(
         persisted = False
         if not is_demo_mode():
             with get_db() as session:
-                db_name = resolve_db_well_name(project_id, well_name)
-                well_orm = session.scalar(
-                    select(db_models.Well).filter_by(
-                        project_id=project_id, name=db_name
-                    )
-                )
+                well_orm = _find_well_orm(session, project_id, well_name)
                 if well_orm:
+                    well_keys.add(well_orm.name)
                     current_cfg = (
                         dict(well_orm.config_data)
                         if isinstance(well_orm.config_data, dict)

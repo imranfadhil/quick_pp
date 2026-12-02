@@ -137,3 +137,133 @@ test('manual overrides in lithology & porosity are isolated per well and do not 
 		await server.close();
 	}
 });
+
+test('litho manual overrides persist directly at well level and survive zone changes and hard refresh', async () => {
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
+	const originalFetch = globalThis.fetch;
+	try {
+		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
+		const { moduleParams } = await server.ssrLoadModule('/src/lib/state/moduleParams.svelte.ts');
+
+		const persistedConfig = { module_params: {} };
+		globalThis.fetch = async (url, init) => {
+			const sUrl = String(url);
+			const body = JSON.parse(init?.body ?? '{}');
+			if (sUrl.includes('/config')) {
+				Object.assign(persistedConfig, body.extra ?? {});
+				return new Response(
+					JSON.stringify({ saved: true, persisted: true, config: persistedConfig }),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (sUrl.includes('/save_computed')) {
+				return new Response(JSON.stringify({ saved: true }), {
+					status: 200,
+					headers: { 'Content-Type': 'application/json' }
+				});
+			}
+			if (sUrl.includes('/module_params')) {
+				for (const e of body.entries ?? []) {
+					persistedConfig.module_params[e.module] = persistedConfig.module_params[e.module] || {};
+					persistedConfig.module_params[e.module][e.key] = {
+						params: e.params,
+						selection: e.selection,
+						label: e.label,
+						saved_at: new Date().toISOString()
+					};
+					if (e.module === 'litho-poro' && Array.isArray(e.params?.litho?.manualOverrides)) {
+						persistedConfig.litho_manual_overrides = e.params.litho.manualOverrides;
+					}
+				}
+				return new Response(
+					JSON.stringify({ saved: true, persisted: true, module_params: persistedConfig.module_params }),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+		};
+
+		const depths = [2000, 2100, 2200, 2300];
+		wellData.curves = { DEPT: depths, DEPTH: depths, COAL_FLAG: [0, 0, 0, 0] };
+		workbench.projectId = 'proj-1';
+		workbench.wellId = 'Well_A';
+		workbench.selectedZones = [];
+		workbench.depthFilter = null;
+
+		const ovOld = {
+			id: 'ov-old',
+			top: 2010,
+			bottom: 2020,
+			coalMode: 'flag',
+			badholeMode: 'keep',
+			enabled: true,
+			comment: ''
+		};
+		workbench.lithoParams.manualOverrides = [ovOld];
+		await wellData.saveWellManualOverrides('litho', [ovOld], false);
+		wellData.markModuleComputed('litho-poro', { COAL_FLAG: [1, 0, 0, 0] });
+		await wellData.saveModuleComputed('litho-poro', 'Saved');
+
+		// Switch to ZoneA, add a new override + edit comment without recomputing, and save
+		workbench.selectedZones = ['ZoneA'];
+		const ovNew = {
+			id: 'ov-new',
+			top: 2150,
+			bottom: 2160,
+			coalMode: 'keep',
+			badholeMode: 'flag',
+			enabled: true,
+			comment: ''
+		};
+		workbench.lithoParams.manualOverrides = [ovOld, ovNew];
+		wellData.markModuleComputed('litho-poro', { COAL_FLAG: [1, 1, 0, 0] });
+		// Edit comment with no subsequent markModuleComputed
+		workbench.lithoParams.manualOverrides = [ovOld, { ...ovNew, comment: 'washout verified' }];
+		await wellData.saveWellManualOverrides('litho', workbench.lithoParams.manualOverrides, false);
+		await wellData.saveModuleComputed('litho-poro', 'Saved');
+
+		// Simulate hard refresh: reset in-memory caches and zone filter, restore from persistedConfig
+		workbench.selectedZones = [];
+		workbench.depthFilter = null;
+		workbench.wellLithoManualOverrides = {};
+		workbench.lithoParams.manualOverrides = [];
+		moduleParams.applyForCurrentSelection(persistedConfig);
+
+		assert.deepEqual(
+			workbench.lithoParams.manualOverrides.map((o) => o.id),
+			['ov-old', 'ov-new']
+		);
+		assert.equal(workbench.lithoParams.manualOverrides[1].comment, 'washout verified');
+
+		// Legacy recovery: overrides trapped only inside zone-specific module_params still restore on whole well
+		const legacyConfig = {
+			module_params: {
+				'litho-poro': {
+					well: {
+						params: { litho: { manualOverrides: [ovOld] } },
+						selection: { zones: null, min_depth: null, max_depth: null },
+						label: 'Whole well',
+						saved_at: '2026-12-01T10:00:00Z'
+					},
+					'zone:ZoneA': {
+						params: { litho: { manualOverrides: [ovOld, ovNew] } },
+						selection: { zones: ['ZoneA'], min_depth: null, max_depth: null },
+						label: 'Zone ZoneA',
+						saved_at: '2026-12-02T10:00:00Z'
+					}
+				}
+			}
+		};
+		workbench.wellLithoManualOverrides = {};
+		workbench.lithoParams.manualOverrides = [];
+		moduleParams.applyForCurrentSelection(legacyConfig);
+		assert.deepEqual(
+			workbench.lithoParams.manualOverrides.map((o) => o.id),
+			['ov-old', 'ov-new']
+		);
+	} finally {
+		globalThis.fetch = originalFetch;
+		await server.close();
+	}
+});

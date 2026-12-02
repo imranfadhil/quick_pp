@@ -1,7 +1,8 @@
 import { api, postJson, saveAncillaryItems } from '$lib/api/client';
 import type { CoreComparisonMetrics, CurveSummaryStats } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
-import { workbench } from './workbench.svelte';
+import { workbench, type FluidSwtOverride, type LithoOverride } from './workbench.svelte';
+import { normalizeAndSortOverrides } from '$lib/utils/manualOverrides';
 import { satBasisCurves } from '$lib/utils/satBasis';
 import { calibrateGamma, gammaEndpoints, gammaKey, gammaLabel, selectedGamma, setGammaEndpoints, syncHeaderToLithoParams } from '$lib/utils/lithology';
 import { syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
@@ -11,6 +12,8 @@ import {
 	type SpliceInterval
 } from '$lib/utils/spliceIntervals';
 import {
+	clone,
+	extractWellManualOverrides,
 	isParamModuleKey,
 	moduleParams,
 	snapshotModuleParams,
@@ -532,6 +535,17 @@ class WellDataState {
 	pendingModuleCurves = $state<Record<string, string[]>>({});
 	/** Parameter + selection snapshots captured when each module was last computed (persisted on Save). */
 	pendingParamSnapshots: Partial<Record<ParamModuleKey, ModuleParamsSnapshot>> = {};
+	private _overrideSaveInFlight: Record<string, boolean> = {};
+	private _overrideSaveQueued: Record<
+		string,
+		{
+			pid: string | number;
+			wid: string;
+			kind: 'litho' | 'saturation';
+			overrides: (LithoOverride | FluidSwtOverride)[];
+			bypass: boolean;
+		}
+	> = {};
 
 	// Fine-grained curve selectors: Svelte 5 checks === reference equality on $derived values,
 	// so updating CPORE/CPERM or VSH_GR/VSH_DN in this.curves will NOT invalidate downstream
@@ -2045,8 +2059,26 @@ class WellDataState {
 			workbench.saturationParams.bqvBottomDepth = null;
 			workbench.saturationParams.bqvSelectedZone = null;
 			workbench.tsParams.enabled = false;
-			workbench.saturationParams.manualOverrides = workbench.getWellManualOverrides(wellName);
-			workbench.lithoParams.manualOverrides = workbench.getWellLithoManualOverrides(wellName);
+			const restoredSatOv = extractWellManualOverrides(this.config, 'saturation');
+			if (restoredSatOv.found) {
+				workbench.saturationParams.manualOverrides = restoredSatOv.overrides;
+				workbench.setWellManualOverrides(wellName, restoredSatOv.overrides);
+				if (restoredSatOv.bypass !== undefined) {
+					workbench.saturationParams.bypassManualOverrides = restoredSatOv.bypass;
+				}
+			} else {
+				workbench.saturationParams.manualOverrides = workbench.getWellManualOverrides(wellName);
+			}
+			const restoredLithoOv = extractWellManualOverrides(this.config, 'litho');
+			if (restoredLithoOv.found) {
+				workbench.lithoParams.manualOverrides = restoredLithoOv.overrides;
+				workbench.setWellLithoManualOverrides(wellName, restoredLithoOv.overrides);
+				if (restoredLithoOv.bypass !== undefined) {
+					workbench.lithoParams.bypassManualOverrides = restoredLithoOv.bypass;
+				}
+			} else {
+				workbench.lithoParams.manualOverrides = workbench.getWellLithoManualOverrides(wellName);
+			}
 
 			// Restore persisted SCAL, Core Overburden/Klinkenberg & Pc scaling parameters from well config
 			const cfgAny = (this.config || {}) as Record<string, any>;
@@ -2713,7 +2745,10 @@ class WellDataState {
 
 			// Persist the parameters used for each saved module, keyed by the selection active at compute time
 			const paramModules = Array.from(new Set([...pendingModules, moduleKey]));
-			await this.persistModuleParams(paramModules);
+			const hasParamEntries = paramModules.some(
+				(k) => isParamModuleKey(k) && Boolean(this.pendingParamSnapshots[k])
+			);
+			const paramsSaved = hasParamEntries ? await this.persistModuleParams(paramModules) : true;
 
 			const upstreamLabels = pendingModules
 				.filter((k) => k !== moduleKey)
@@ -2730,14 +2765,130 @@ class WellDataState {
 				finalLabel = `${cleanBase} (+ ${upstreamLabels.join(', ')}) ✓`;
 			}
 
-			this.lastSavedMessage = finalLabel;
-			appStatus.success(finalLabel, wid);
+			if (paramsSaved) {
+				this.lastSavedMessage = finalLabel;
+				appStatus.success(finalLabel, wid);
+			} else {
+				this.lastSavedMessage = `${finalLabel.replace(/\s*✓$/, '')} (curves saved; parameters failed)`;
+			}
 			return true;
 		} catch (e: any) {
 			this.lastError = e?.message || 'Failed to save computed curves';
 			return false;
 		} finally {
 			this.isSaving = false;
+		}
+	}
+
+	/**
+	 * Directly persist well-scoped manual overrides (`litho_manual_overrides` or
+	 * `saturation_manual_overrides`) to `well.config_data` so intervals survive hard refreshes
+	 * regardless of active zone/depth filters or pending curve saves.
+	 */
+	async saveWellManualOverrides(
+		kind: 'litho' | 'saturation',
+		overrides: (LithoOverride | FluidSwtOverride)[],
+		bypass?: boolean
+	): Promise<boolean> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		if (!pid || !wid) return false;
+
+		const normalized = normalizeAndSortOverrides(clone(overrides ?? []));
+		const effectiveBypass =
+			typeof bypass === 'boolean'
+				? bypass
+				: kind === 'litho'
+					? Boolean(workbench.lithoParams.bypassManualOverrides)
+					: Boolean(workbench.saturationParams.bypassManualOverrides);
+
+		if (kind === 'litho') {
+			workbench.setWellLithoManualOverrides(wid, normalized as LithoOverride[]);
+		} else {
+			workbench.setWellManualOverrides(wid, normalized as FluidSwtOverride[]);
+		}
+
+		const topKey = kind === 'litho' ? 'litho_manual_overrides' : 'saturation_manual_overrides';
+		const bypassKey =
+			kind === 'litho'
+				? 'litho_bypass_manual_overrides'
+				: 'saturation_bypass_manual_overrides';
+
+		this.config = {
+			...this.config,
+			[topKey]: normalized,
+			[bypassKey]: effectiveBypass
+		};
+
+		// Keep any pending compute-time parameter snapshot in sync so bottom Save never writes stale overrides
+		const modKey: ParamModuleKey = kind === 'litho' ? 'litho-poro' : 'saturation';
+		const pendingSnap = this.pendingParamSnapshots[modKey];
+		if (pendingSnap?.params) {
+			if (
+				kind === 'litho' &&
+				pendingSnap.params.litho &&
+				typeof pendingSnap.params.litho === 'object'
+			) {
+				pendingSnap.params.litho.manualOverrides = clone(normalized);
+				pendingSnap.params.litho.bypassManualOverrides = effectiveBypass;
+			} else if (kind === 'saturation') {
+				pendingSnap.params.manualOverrides = clone(normalized);
+				pendingSnap.params.bypassManualOverrides = effectiveBypass;
+			}
+		}
+
+		const queueKey = `${pid}::${wid}::${kind}`;
+		this._overrideSaveQueued[queueKey] = {
+			pid,
+			wid,
+			kind,
+			overrides: normalized,
+			bypass: effectiveBypass
+		};
+		if (this._overrideSaveInFlight[queueKey]) {
+			return true;
+		}
+
+		this._overrideSaveInFlight[queueKey] = true;
+		let allOk = true;
+		try {
+			while (this._overrideSaveQueued[queueKey]) {
+				const job = this._overrideSaveQueued[queueKey];
+				delete this._overrideSaveQueued[queueKey];
+				const jTopKey =
+					job.kind === 'litho' ? 'litho_manual_overrides' : 'saturation_manual_overrides';
+				const jBypassKey =
+					job.kind === 'litho'
+						? 'litho_bypass_manual_overrides'
+						: 'saturation_bypass_manual_overrides';
+				try {
+					const res = await postJson<any>(
+						`/quick_pp/workspace/projects/${encodeURIComponent(String(job.pid))}/wells/${encodeURIComponent(job.wid)}/config`,
+						{
+							extra: {
+								[jTopKey]: job.overrides,
+								[jBypassKey]: job.bypass
+							}
+						}
+					);
+					if (res?.persisted === false && !res?.demo_mode) {
+						allOk = false;
+						appStatus.warn(
+							'Manual overrides were only stored in session memory (well record not found in DB).',
+							job.wid
+						);
+					}
+				} catch (e: any) {
+					allOk = false;
+					appStatus.warn(
+						`Manual overrides could not be saved: ${e?.message ?? e}`,
+						job.wid
+					);
+				}
+			}
+			return allOk;
+		} finally {
+			this._overrideSaveInFlight[queueKey] = false;
 		}
 	}
 
@@ -2754,12 +2905,39 @@ class WellDataState {
 		const wid = workbench.wellId;
 		if (!pid || !wid) return false;
 		const entries: Array<{ module: ParamModuleKey } & ModuleParamsSnapshot> = [];
+		const configOverrideSync: Record<string, any> = {};
 		for (const k of new Set([...moduleKeys, ...forceCurrent])) {
 			if (!isParamModuleKey(k)) continue;
-			const snap =
+			const rawSnap =
 				this.pendingParamSnapshots[k] ??
 				(forceCurrent.includes(k) ? snapshotModuleParams(k) : undefined);
-			if (snap) entries.push({ module: k, ...snap });
+			if (!rawSnap) continue;
+			const snap = clone(rawSnap);
+			// Always sync live well-level manual overrides & bypass flags so non-recomputing edits (e.g. comments) are never lost
+			if (k === 'litho-poro') {
+				const liveOvs = normalizeAndSortOverrides(
+					clone(workbench.lithoParams.manualOverrides ?? [])
+				);
+				const liveBypass = Boolean(workbench.lithoParams.bypassManualOverrides);
+				if (snap.params?.litho && typeof snap.params.litho === 'object') {
+					snap.params.litho.manualOverrides = liveOvs;
+					snap.params.litho.bypassManualOverrides = liveBypass;
+				}
+				configOverrideSync.litho_manual_overrides = liveOvs;
+				configOverrideSync.litho_bypass_manual_overrides = liveBypass;
+			} else if (k === 'saturation') {
+				const liveOvs = normalizeAndSortOverrides(
+					clone(workbench.saturationParams.manualOverrides ?? [])
+				);
+				const liveBypass = Boolean(workbench.saturationParams.bypassManualOverrides);
+				if (snap.params && typeof snap.params === 'object') {
+					snap.params.manualOverrides = liveOvs;
+					snap.params.bypassManualOverrides = liveBypass;
+				}
+				configOverrideSync.saturation_manual_overrides = liveOvs;
+				configOverrideSync.saturation_bypass_manual_overrides = liveBypass;
+			}
+			entries.push({ module: k, ...snap });
 		}
 		if (entries.length === 0) return false;
 		try {
@@ -2777,8 +2955,19 @@ class WellDataState {
 			);
 			// Ignore late responses if the user switched wells meanwhile
 			if (workbench.wellId !== wid) return false;
+			if (res?.saved === false) {
+				appStatus.warn('Parameters were not saved by the server.', wid);
+				return false;
+			}
+			if (res?.persisted === false && !res?.demo_mode) {
+				appStatus.warn(
+					'Parameters were only stored in session memory (well record not found in DB).',
+					wid
+				);
+				return false;
+			}
 			const mp = (res?.module_params ?? {}) as ModuleParamsMap;
-			this.config = { ...this.config, module_params: mp };
+			this.config = { ...this.config, ...configOverrideSync, module_params: mp };
 			for (const e of entries) {
 				delete this.pendingParamSnapshots[e.module];
 			}
