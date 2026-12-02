@@ -10,6 +10,7 @@
 		type FptOverride,
 		type FptPhase
 	} from '$lib/state/fpt.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { zoneSelectionLabel } from '$lib/state/projectParams.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
@@ -34,6 +35,16 @@
 			fpt.restoreSettings();
 		});
 		void _gen;
+	});
+
+	// Keep FPT depth unit synchronized with the global depthDisplay preference
+	$effect(() => {
+		const globalUnit = depthDisplay.unit;
+		untrack(() => {
+			if (fpt.depthUnit !== globalUnit) {
+				fpt.depthUnit = globalUnit;
+			}
+		});
 	});
 
 	// Debounced live re-analysis whenever scope or settings change
@@ -267,7 +278,12 @@
 				<label class="flex flex-col gap-0.5">
 					<span class="text-[var(--text-muted)]">Depth unit (TVDSS)</span>
 					<select
-						bind:value={fpt.depthUnit}
+						value={fpt.depthUnit}
+						onchange={(e) => {
+							const next = e.currentTarget.value === 'ft' ? 'ft' : 'm';
+							fpt.depthUnit = next;
+							depthDisplay.setUnit(next);
+						}}
 						class="h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[11px]"
 					>
 						<option value="m">m</option>

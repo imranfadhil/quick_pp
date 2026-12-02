@@ -51,6 +51,7 @@
 	import { currentSelection, moduleParams, selectionKey } from '$lib/state/moduleParams.svelte';
 	import { projectParams, zoneSelectionKey } from '$lib/state/projectParams.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { isMeterZonalSummaryColumn } from '$lib/utils/depthUnits';
 	import { isCrossplotAvailable } from '$lib/utils/crossplots';
 	import { computeEnvCorrQcSummary } from '$lib/utils/envCorrQc';
 	import { computeHcCorrQcSummary, resolveHcQcFiltrate } from '$lib/utils/hcCorrQc';
@@ -1303,15 +1304,16 @@
 
 			if (wellData.zonalSummary.length > 0) {
 				const sample = wellData.zonalSummary[0];
-				const cols: GridColumn[] = Object.keys(sample).map((k) => ({
-					key: k,
-					label: k,
-					numeric: typeof sample[k] === 'number',
-					decimals:
-						k.toLowerCase().includes('thick') || k.toLowerCase().includes('depth')
-							? 1
-							: 3
-				}));
+				const cols: GridColumn[] = Object.keys(sample).map((k) => {
+					const isDepthOrThick = isMeterZonalSummaryColumn(k);
+					return {
+						key: k,
+						label: k,
+						unit: isDepthOrThick ? 'm' : undefined,
+						numeric: typeof sample[k] === 'number',
+						decimals: isDepthOrThick ? 1 : 3
+					};
+				});
 				return {
 					title: 'Zonal Reservoir Summary',
 					columns: cols,

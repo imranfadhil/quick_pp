@@ -2,8 +2,10 @@
 	import { postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { satBasisCurves } from '$lib/utils/satBasis';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
@@ -921,7 +923,7 @@
 							class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-0 pr-5 pl-1 text-[10px] font-medium"
 						>
 							<option value="stoiip">STOIIP (MMbbl)</option>
-							<option value="net">Net Pay (m)</option>
+							<option value="net">Net Pay ({depthDisplay.unit})</option>
 							<option value="phit">Porosity Φ (v/v)</option>
 							<option value="swt">Water Sat Sw (v/v)</option>
 							<option value="bvhc">BVHC (v/v)</option>
@@ -944,7 +946,12 @@
 										rp.uncMetric === 'stoiip'
 											? (z.stoiip_p10_mmbbl ?? z.STOIIP_MMBBL_P90)
 											: rp.uncMetric === 'net'
-												? z.net_p10
+												? z.net_p10 != null
+													? depthFromMeters(
+															Number(z.net_p10),
+															depthDisplay.unit
+														)
+													: null
 												: rp.uncMetric === 'phit'
 													? z.av_phit_p10
 													: rp.uncMetric === 'swt'
@@ -954,7 +961,12 @@
 										rp.uncMetric === 'stoiip'
 											? (z.stoiip_p50_mmbbl ?? z.STOIIP_MMBBL_P50)
 											: rp.uncMetric === 'net'
-												? z.net
+												? z.net != null
+													? depthFromMeters(
+															Number(z.net),
+															depthDisplay.unit
+														)
+													: null
 												: rp.uncMetric === 'phit'
 													? (z.av_phit_p50 ?? z.av_phit)
 													: rp.uncMetric === 'swt'
@@ -964,7 +976,12 @@
 										rp.uncMetric === 'stoiip'
 											? (z.stoiip_p90_mmbbl ?? z.STOIIP_MMBBL_P10)
 											: rp.uncMetric === 'net'
-												? z.net_p90
+												? z.net_p90 != null
+													? depthFromMeters(
+															Number(z.net_p90),
+															depthDisplay.unit
+														)
+													: null
 												: rp.uncMetric === 'phit'
 													? z.av_phit_p90
 													: rp.uncMetric === 'swt'

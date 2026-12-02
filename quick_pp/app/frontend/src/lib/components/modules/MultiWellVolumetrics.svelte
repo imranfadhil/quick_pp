@@ -4,6 +4,7 @@
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import {
@@ -11,10 +12,25 @@
 		DEFAULT_VOLUMETRIC_ZONE_CONFIG,
 		type VolumetricZoneParamConfig
 	} from '$lib/state/workbench.svelte';
+	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 	import { satBasisCurves } from '$lib/utils/satBasis';
 
 	const mv = workbench.multiWellVolumetrics;
+	const makeContactBinding = (field: 'goc' | 'owc' | 'gwc') => ({
+		get: () =>
+			mv[field] != null
+				? Number(depthFromMeters(Number(mv[field]), depthDisplay.unit).toFixed(1))
+				: 0,
+		set: (val: number) => {
+			if (Number.isFinite(val)) {
+				mv[field] = Number(depthToMeters(val, depthDisplay.unit).toFixed(2));
+			}
+		}
+	});
+	const gocBinding = makeContactBinding('goc');
+	const owcBinding = makeContactBinding('owc');
+	const gwcBinding = makeContactBinding('gwc');
 	// Cut-offs follow the saturation basis chosen in the Saturation step (PHIE/SWE or PHIT/SWT).
 	let satB = $derived(satBasisCurves(workbench.saturationParams.satBasis));
 
@@ -525,16 +541,56 @@
 					</div>
 					<div class="mt-1 flex flex-col gap-0.5 text-[10.5px]">
 						{#if step5ShfContacts.gwc != null}
-							<div>Gas-Water Contact (GWC / FWL): <span class="font-bold">{step5ShfContacts.gwc} m</span></div>
+							<div>
+								Gas-Water Contact (GWC / FWL): <span class="font-bold"
+									>{fmtNum(
+										depthFromMeters(
+											Number(step5ShfContacts.gwc),
+											depthDisplay.unit
+										),
+										1
+									)} {depthDisplay.unit}</span
+								>
+							</div>
 						{/if}
 						{#if step5ShfContacts.goc != null}
-							<div>Gas-Oil Contact (GOC): <span class="font-bold">{step5ShfContacts.goc} m</span></div>
+							<div>
+								Gas-Oil Contact (GOC): <span class="font-bold"
+									>{fmtNum(
+										depthFromMeters(
+											Number(step5ShfContacts.goc),
+											depthDisplay.unit
+										),
+										1
+									)} {depthDisplay.unit}</span
+								>
+							</div>
 						{/if}
 						{#if step5ShfContacts.owc != null}
-							<div>Oil-Water Contact (OWC / FWL): <span class="font-bold">{step5ShfContacts.owc} m</span></div>
+							<div>
+								Oil-Water Contact (OWC / FWL): <span class="font-bold"
+									>{fmtNum(
+										depthFromMeters(
+											Number(step5ShfContacts.owc),
+											depthDisplay.unit
+										),
+										1
+									)} {depthDisplay.unit}</span
+								>
+							</div>
 						{/if}
 						{#if step5ShfContacts.gwc == null && step5ShfContacts.owc == null && step5ShfContacts.fwl != null}
-							<div>Free Water Level (FWL): <span class="font-bold">{step5ShfContacts.fwl} m</span></div>
+							<div>
+								Free Water Level (FWL): <span class="font-bold"
+									>{fmtNum(
+										depthFromMeters(
+											Number(step5ShfContacts.fwl),
+											depthDisplay.unit
+										),
+										1
+									)} {depthDisplay.unit}</span
+								>
+							</div>
 						{/if}
 						{#if step5ShfContacts.gwc == null && step5ShfContacts.owc == null && step5ShfContacts.fwl == null}
 							<div class="text-[10px] text-slate-600 italic">
@@ -545,7 +601,15 @@
 					<div class="mt-1 flex items-center justify-between text-[9.5px] text-blue-700 border-t border-blue-200/60 pt-0.5">
 						<span>Source: {step5ShfContacts.source}</span>
 						{#if step5ShfContacts.fwl != null}
-							<span>FWL: {step5ShfContacts.fwl} m</span>
+							<span
+								>FWL: {fmtNum(
+									depthFromMeters(
+										Number(step5ShfContacts.fwl),
+										depthDisplay.unit
+									),
+									1
+								)} {depthDisplay.unit}</span
+							>
 						{/if}
 					</div>
 				</div>
@@ -556,27 +620,27 @@
 					</span>
 					<NumericScrubber
 						label="Gas-Oil Contact (GOC TVDSS)"
-						bind:value={mv.goc}
-						unit="m"
-						min={-5000}
+						bind:value={gocBinding.get, gocBinding.set}
+						unit={depthDisplay.unit}
+						min={depthDisplay.unit === 'ft' ? -16500 : -5000}
 						max={0}
-						step={5}
+						step={depthDisplay.unit === 'ft' ? 10 : 5}
 					/>
 					<NumericScrubber
 						label="Oil-Water Contact (OWC TVDSS)"
-						bind:value={mv.owc}
-						unit="m"
-						min={-5000}
+						bind:value={owcBinding.get, owcBinding.set}
+						unit={depthDisplay.unit}
+						min={depthDisplay.unit === 'ft' ? -16500 : -5000}
 						max={0}
-						step={5}
+						step={depthDisplay.unit === 'ft' ? 10 : 5}
 					/>
 					<NumericScrubber
 						label="Gas-Water Contact (GWC TVDSS)"
-						bind:value={mv.gwc}
-						unit="m"
-						min={-5000}
+						bind:value={gwcBinding.get, gwcBinding.set}
+						unit={depthDisplay.unit}
+						min={depthDisplay.unit === 'ft' ? -16500 : -5000}
 						max={0}
-						step={5}
+						step={depthDisplay.unit === 'ft' ? 10 : 5}
 					/>
 				</div>
 			{/if}

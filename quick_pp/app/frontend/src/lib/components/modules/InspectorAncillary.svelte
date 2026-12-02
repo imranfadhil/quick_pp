@@ -9,7 +9,12 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
-	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
+	import {
+		convertDepthOrNull,
+		depthFromMeters,
+		depthToMeters,
+		normalizeDepthUnit
+	} from '$lib/utils/depthUnits';
 	import { salinityFromRmf } from '$lib/utils/fluidUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 	import {
@@ -218,8 +223,15 @@
 		const h = wellData.header || {};
 		const rig = resolveHeaderRigDatum(h);
 		const surf = resolveHeaderSurfaceAndWaterDepth(h);
+		const storedDatumUnit = normalizeDepthUnit(h.datum_unit);
+		const storedWdUnit = normalizeDepthUnit(h.water_depth_unit ?? h.datum_unit);
+		const targetUnit = depthDisplay.unit;
+		const toEditUnit = (val: number | null, srcUnit: 'm' | 'ft') => {
+			const conv = convertDepthOrNull(val, srcUnit, targetUnit);
+			return conv !== null ? Number(conv.toFixed(2)) : null;
+		};
 		headerOffshoreMode = surf.offshore;
-		headerRigDatumVal = rig.value;
+		headerRigDatumVal = toEditUnit(rig.value, storedDatumUnit);
 		headerDraft = {
 			uwi: h.uwi ?? workbench.wellId ?? '',
 			company: h.company ?? '',
@@ -235,11 +247,12 @@
 			x_coord: h.x_coord ?? null,
 			y_coord: h.y_coord ?? null,
 			crs: h.crs ?? '',
-			datum_unit: h.datum_unit || 'm',
-			kb_elev: rig.value,
-			df_elev: rig.value,
-			gl_elev: surf.offshore ? null : surf.glElev,
-			water_depth: surf.offshore ? surf.waterDepth : null,
+			datum_unit: 'm',
+			water_depth_unit: 'm',
+			kb_elev: headerRigDatumVal,
+			df_elev: headerRigDatumVal,
+			gl_elev: surf.offshore ? null : toEditUnit(surf.glElev, storedDatumUnit),
+			water_depth: surf.offshore ? toEditUnit(surf.waterDepth, storedWdUnit) : null,
 			surface_temp: h.surface_temp ?? null,
 			seabed_temp_c: h.seabed_temp_c ?? null
 		};
@@ -250,12 +263,24 @@
 	async function saveHeaderDraft() {
 		savingWellHeader = true;
 		try {
+			const unit = depthDisplay.unit;
+			const toStoredMeters = (val: unknown): number | null => {
+				if (val === null || val === undefined || val === '') return null;
+				const n = Number(val);
+				if (!Number.isFinite(n)) return null;
+				return Number(depthToMeters(n, unit).toFixed(3));
+			};
+			const rigM = toStoredMeters(headerRigDatumVal);
+			const wdM = headerOffshoreMode ? toStoredMeters(headerDraft.water_depth) : null;
+			const glM = headerOffshoreMode ? null : toStoredMeters(headerDraft.gl_elev);
 			const payload = {
 				...headerDraft,
-				kb_elev: headerRigDatumVal,
-				df_elev: headerRigDatumVal,
-				water_depth: headerOffshoreMode ? headerDraft.water_depth : null,
-				gl_elev: headerOffshoreMode ? null : headerDraft.gl_elev,
+				datum_unit: 'm',
+				water_depth_unit: 'm',
+				kb_elev: rigM,
+				df_elev: rigM,
+				water_depth: wdM,
+				gl_elev: glM,
 				seabed_temp_c: headerOffshoreMode ? headerDraft.seabed_temp_c : null,
 				surface_temp: headerOffshoreMode ? null : headerDraft.surface_temp
 			};
@@ -331,6 +356,37 @@
 				newHoleBottom = Number(
 					depthFromMeters(depthToMeters(newHoleBottom, oldUnit), unit).toFixed(2)
 				);
+			}
+			if (editingWellHeader) {
+				if (headerRigDatumVal !== null && Number.isFinite(Number(headerRigDatumVal))) {
+					headerRigDatumVal = Number(
+						depthFromMeters(depthToMeters(Number(headerRigDatumVal), oldUnit), unit).toFixed(2)
+					);
+				}
+				if (
+					headerDraft.water_depth !== null &&
+					headerDraft.water_depth !== undefined &&
+					Number.isFinite(Number(headerDraft.water_depth))
+				) {
+					headerDraft.water_depth = Number(
+						depthFromMeters(
+							depthToMeters(Number(headerDraft.water_depth), oldUnit),
+							unit
+						).toFixed(2)
+					);
+				}
+				if (
+					headerDraft.gl_elev !== null &&
+					headerDraft.gl_elev !== undefined &&
+					Number.isFinite(Number(headerDraft.gl_elev))
+				) {
+					headerDraft.gl_elev = Number(
+						depthFromMeters(
+							depthToMeters(Number(headerDraft.gl_elev), oldUnit),
+							unit
+						).toFixed(2)
+					);
+				}
 			}
 		});
 	});
@@ -1367,9 +1423,20 @@
 	}
 
 	let hdr = $derived(wellData.header || {});
-	let dUnit = $derived(hdr.datum_unit || 'm');
+	let storedDatumUnit = $derived(normalizeDepthUnit(hdr.datum_unit));
+	let storedWaterDepthUnit = $derived(normalizeDepthUnit(hdr.water_depth_unit ?? hdr.datum_unit));
+	let dUnit = $derived(depthDisplay.unit);
 	let hdrRig = $derived(resolveHeaderRigDatum(hdr));
 	let hdrSurf = $derived(resolveHeaderSurfaceAndWaterDepth(hdr));
+	let hdrRigDisplay = $derived(
+		convertDepthOrNull(hdrRig.value, storedDatumUnit, depthDisplay.unit)
+	);
+	let hdrWaterDepthDisplay = $derived(
+		convertDepthOrNull(hdrSurf.waterDepth, storedWaterDepthUnit, depthDisplay.unit)
+	);
+	let hdrGlElevDisplay = $derived(
+		convertDepthOrNull(hdrSurf.glElev, storedDatumUnit, depthDisplay.unit)
+	);
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
@@ -1547,8 +1614,8 @@
 								Rig Datum (KB / DFE above MSL)
 							</div>
 							<div class="mono-num truncate font-semibold text-[var(--text-primary)]">
-								{#if hdrRig.value != null}
-									{hdrRig.value} {dUnit}
+								{#if hdrRigDisplay != null}
+									{fmtNum(hdrRigDisplay, 2)} {dUnit}
 									<span class="font-sans text-[9px] font-normal text-[var(--text-muted)]"
 										>({hdrRig.source})</span
 									>
@@ -1577,9 +1644,9 @@
 							</div>
 							<div class="mono-num truncate font-semibold text-[var(--text-primary)]">
 								{#if hdrSurf.offshore}
-									WD: {hdrSurf.waterDepth != null ? `${hdrSurf.waterDepth} ${dUnit}` : '—'}
+									WD: {hdrWaterDepthDisplay != null ? `${fmtNum(hdrWaterDepthDisplay, 2)} ${dUnit}` : '—'}
 								{:else}
-									GL: {hdrSurf.glElev != null ? `${hdrSurf.glElev} ${dUnit}` : '—'}
+									GL: {hdrGlElevDisplay != null ? `${fmtNum(hdrGlElevDisplay, 2)} ${dUnit}` : '—'}
 								{/if}
 							</div>
 						</div>
@@ -1752,7 +1819,7 @@
 							</label>
 							<div class="col-span-2 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1">
 								<span class="text-[9.5px] font-semibold text-[var(--text-primary)]"
-									>Well Setting &amp; Datum ({headerDraft.datum_unit || 'm'})</span
+									>Well Setting &amp; Datum ({depthDisplay.unit})</span
 								>
 								<div class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]">
 									<button
@@ -1795,7 +1862,7 @@
 									class="text-[9.5px] font-medium text-[var(--text-muted)]"
 									title="Rig reference above Mean Sea Level (KB / RKB / DFE; offshore air gap)"
 								>
-									KB / DFE above MSL ({headerDraft.datum_unit || 'm'})
+									KB / DFE above MSL ({depthDisplay.unit})
 								</span>
 								<input
 									type="number"
@@ -1811,7 +1878,7 @@
 										class="text-[9.5px] font-medium text-[var(--text-muted)]"
 										title="Water column depth from Mean Sea Level down to seabed"
 									>
-										Water Depth ({headerDraft.datum_unit || 'm'})
+										Water Depth ({depthDisplay.unit})
 									</span>
 									<input
 										type="number"
@@ -1828,7 +1895,7 @@
 										class="text-[9.5px] font-medium text-[var(--text-muted)]"
 										title="Ground Level elevation above Mean Sea Level"
 									>
-										Ground Level — GL ({headerDraft.datum_unit || 'm'})
+										Ground Level — GL ({depthDisplay.unit})
 									</span>
 									<input
 										type="number"

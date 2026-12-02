@@ -12,6 +12,7 @@
 		type FptPoint,
 		type FptQuality
 	} from '$lib/state/fpt.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 
 	interface Props {
@@ -113,7 +114,7 @@
 		});
 
 		const hover =
-			'<b>%{customdata[1]}</b> · MD %{customdata[2]:.1f} m<br>' +
+			`<b>%{customdata[1]}</b> · MD %{customdata[2]:.1f} ${du}<br>` +
 			`TVDSS %{y:.2f} ${du}<br>` +
 			(mode === 'excess' ? `Excess %{x:.2f} ${pu}` : `P %{x:.2f} ${pu}`) +
 			'<br>%{customdata[3]} · %{customdata[4]}<br>Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}<extra></extra>';
@@ -129,7 +130,9 @@
 				customdata: group.map((p) => [
 					p.id,
 					p.well_name,
-					p.md,
+					typeof p.md === 'number' && Number.isFinite(p.md)
+						? depthFromMeters(p.md, du)
+						: p.md,
 					p.fluid_type,
 					p.test_quality,
 					p.mobility ?? '—',

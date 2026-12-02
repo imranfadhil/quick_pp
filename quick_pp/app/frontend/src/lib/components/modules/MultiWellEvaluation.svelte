@@ -11,6 +11,7 @@
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { isMeterZonalSummaryColumn } from '$lib/utils/depthUnits';
 	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
 
 	type Curve = 'VCLAY' | 'PHIT' | 'PERM' | 'SWT';
@@ -102,12 +103,16 @@
 	let summaryColumns = $derived.by((): GridColumn[] => {
 		const sample = wellData.zonalSummary[0];
 		if (!sample) return [];
-		return Object.keys(sample).map((key) => ({
-			key,
-			label: key,
-			numeric: typeof sample[key] === 'number',
-			decimals: 3
-		}));
+		return Object.keys(sample).map((key) => {
+			const isDepthOrThick = isMeterZonalSummaryColumn(key);
+			return {
+				key,
+				label: key,
+				unit: isDepthOrThick ? 'm' : undefined,
+				numeric: typeof sample[key] === 'number',
+				decimals: isDepthOrThick ? 1 : 3
+			};
+		});
 	});
 
 	function toggle(list: string[], value: string): string[] {

@@ -4455,9 +4455,9 @@
 		<div class="flex shrink-0 items-center gap-2">
 			<label
 				class="flex items-center gap-1 text-[10px] text-[var(--text-secondary)]"
-				title="Changes the single-well log, working interval, filter, and meter-valued tables; other plots and exports retain their own units"
+				title="Global display depth unit across logs, headers, tables, intervals, and plots"
 			>
-				Log / interval
+				Depth
 				<select
 					value={depthDisplay.unit}
 					onchange={(e) =>

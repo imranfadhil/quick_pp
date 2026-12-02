@@ -766,6 +766,40 @@
 			</button>
 		{/if}
 
+		<!-- Always-visible Global Depth Display Unit Toggle (m / ft) -->
+		<div
+			role="group"
+			aria-label="Global depth display unit"
+			title="Global depth display unit across all logs, headers, tables, and plots"
+			class="flex h-7 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
+		>
+			<span class="px-1.5 text-[10px] font-medium text-[var(--text-muted)] uppercase"
+				>Depth</span
+			>
+			<button
+				type="button"
+				aria-pressed={depthDisplay.unit === 'm'}
+				onclick={() => depthDisplay.setUnit('m')}
+				class="mono-num h-5.5 rounded-xs px-1.5 font-semibold transition-colors {depthDisplay.unit ===
+				'm'
+					? 'bg-[var(--accent-primary)] text-white'
+					: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+			>
+				m
+			</button>
+			<button
+				type="button"
+				aria-pressed={depthDisplay.unit === 'ft'}
+				onclick={() => depthDisplay.setUnit('ft')}
+				class="mono-num h-5.5 rounded-xs px-1.5 font-semibold transition-colors {depthDisplay.unit ===
+				'ft'
+					? 'bg-[var(--accent-primary)] text-white'
+					: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+			>
+				ft
+			</button>
+		</div>
+
 		{#if showFilterPopover}
 			<div
 				class="absolute top-8 left-0 z-50 w-80 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 shadow-lg"
@@ -860,7 +894,7 @@
 				<label
 					class="mb-1.5 flex items-center justify-between text-[10px] text-[var(--text-muted)]"
 				>
-					Log / interval / table unit (other plots and exports unchanged)
+					Depth Display Unit (all logs, tables, headers &amp; plots)
 					<select
 						value={depthDisplay.unit}
 						onchange={(e) =>

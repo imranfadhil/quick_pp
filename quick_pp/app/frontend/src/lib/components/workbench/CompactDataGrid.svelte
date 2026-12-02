@@ -192,13 +192,23 @@
 		selectedRowIdx = idx;
 		onrowclick?.(row, idx);
 
-		// Pan LogTrackCanvas to row depth if present
-		const candidateDepth =
-			row.depth ?? row.DEPTH ?? row.Top ?? row.top_depth ?? row.md ?? row.MD ?? null;
+		// Pan LogTrackCanvas to row depth if present (convert back to canonical meters if column holds ft)
+		const depthKeys = ['depth', 'DEPTH', 'Top', 'top_depth', 'top', 'md', 'MD'] as const;
+		let matchedKey: string | null = null;
+		let candidateDepth: unknown = null;
+		for (const k of depthKeys) {
+			if (row[k] !== null && row[k] !== undefined && row[k] !== '') {
+				matchedKey = k;
+				candidateDepth = row[k];
+				break;
+			}
+		}
 		if (candidateDepth !== null && candidateDepth !== undefined) {
 			const d = Number(candidateDepth);
 			if (Number.isFinite(d)) {
-				workbench.scrollToDepth(d);
+				const col = matchedKey ? columns.find((c) => c.key === matchedKey) : undefined;
+				const depthM = col?.unit === 'ft' ? depthToMeters(d, 'ft') : d;
+				workbench.scrollToDepth(depthM);
 			}
 		}
 	}

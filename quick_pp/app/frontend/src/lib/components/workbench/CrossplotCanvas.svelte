@@ -60,6 +60,7 @@
 		resolveBqvCalibrationIndices
 	} from '$lib/utils/saturation';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import {
 		calculateWaterLegCalibration,
 		resolveDepthToMeters
@@ -588,6 +589,11 @@
 			}
 		};
 
+		const dUnit = depthDisplay.unit;
+		const toDispDepth = (m: number) => depthFromMeters(m, dUnit);
+		const toDispDepthOrNull = (m: number | null) =>
+			m !== null && Number.isFinite(m) ? depthFromMeters(m, dUnit) : null;
+
 		if (effectiveMode === 'th-k' || effectiveMode === 'pef-k' || effectiveMode === 'pef-th-k') {
 			baseLayout.margin.t = 70;
 			const points = spectralCrossplotPoints(
@@ -599,6 +605,7 @@
 				},
 				indices
 			);
+			const dispDepths = points.depths.map(toDispDepthOrNull);
 			traces.push({
 				type: 'scatter',
 				mode: 'markers',
@@ -606,15 +613,15 @@
 				x: points.x,
 				y: points.y,
 				customdata: points.customdata,
-				text: points.depths.map((depth) =>
-					depth === null ? 'Depth unavailable' : `Depth: ${fmtNum(depth, 2)} m`
+				text: dispDepths.map((depth) =>
+					depth === null ? 'Depth unavailable' : `Depth: ${fmtNum(depth, 2)} ${dUnit}`
 				),
 				marker: {
 					size: 5.5,
-					color: points.depths,
+					color: dispDepths,
 					colorscale: 'Viridis',
 					opacity: 0.82,
-					colorbar: { title: { text: 'Depth (m)' }, thickness: 10 }
+					colorbar: { title: { text: `Depth (${dUnit})` }, thickness: 10 }
 				},
 				hovertemplate: '%{text}<br>X: %{x:.3g}<br>Y: %{y:.3g}<extra></extra>'
 			});
@@ -796,21 +803,22 @@
 			}
 
 			if (xPts.length > 0) {
+				const dispDepthPts = depthPts.map(toDispDepthOrNull);
 				traces.push({
 					type: 'scatter',
 					mode: 'markers',
 					name: 'Core grain density',
 					x: xPts,
 					y: yPts,
-					text: depthPts.map((d) =>
-						d === null ? 'Depth unavailable' : `Depth: ${fmtNum(d, 2)} m`
+					text: dispDepthPts.map((d) =>
+						d === null ? 'Depth unavailable' : `Depth: ${fmtNum(d, 2)} ${dUnit}`
 					),
 					marker: {
 						size: 7,
-						color: depthPts.map((d) => (d === null ? 0 : d)),
+						color: dispDepthPts.map((d) => (d === null ? 0 : d)),
 						colorscale: 'Viridis',
 						opacity: 0.85,
-						colorbar: { title: { text: 'Depth (m)' }, thickness: 10 }
+						colorbar: { title: { text: `Depth (${dUnit})` }, thickness: 10 }
 					},
 					hovertemplate:
 						'%{text}<br>Driver: %{x:.3g}<br>CGD: %{y:.4g} g/cc<extra></extra>'
@@ -965,14 +973,14 @@
 					mode: 'lines',
 					name: `${item.raw} (raw)`,
 					x: item.rawPoints.x,
-					y: item.rawPoints.y,
+					y: item.rawPoints.y.map(toDispDepthOrNull),
 					xaxis: xref,
 					yaxis: yref,
 					connectgaps: false,
 					line: { color, width: 1, dash: 'dot' },
 					opacity: 0.65,
 					legendgroup: item.raw,
-					hovertemplate: `${item.raw} raw<br>Value: %{x:.4g}<br>Depth: %{y:.2f} m<extra></extra>`
+					hovertemplate: `${item.raw} raw<br>Value: %{x:.4g}<br>Depth: %{y:.2f} ${dUnit}<extra></extra>`
 				});
 				if (item.reconPoints) {
 					traces.push({
@@ -980,14 +988,14 @@
 						mode: 'lines',
 						name: `${item.raw}_RECON`,
 						x: item.reconPoints.x,
-						y: item.reconPoints.y,
+						y: item.reconPoints.y.map(toDispDepthOrNull),
 						xaxis: xref,
 						yaxis: yref,
 						connectgaps: false,
 						line: { color, width: 1, dash: 'dash' },
 						opacity: 0.5,
 						legendgroup: item.raw,
-						hovertemplate: `${item.raw}_RECON<br>Value: %{x:.4g}<br>Depth: %{y:.2f} m<extra></extra>`
+						hovertemplate: `${item.raw}_RECON<br>Value: %{x:.4g}<br>Depth: %{y:.2f} ${dUnit}<extra></extra>`
 					});
 				}
 				traces.push({
@@ -995,13 +1003,13 @@
 					mode: 'lines',
 					name: `${item.enhanced} (enhanced)`,
 					x: item.enhPoints.x,
-					y: item.enhPoints.y,
+					y: item.enhPoints.y.map(toDispDepthOrNull),
 					xaxis: xref,
 					yaxis: yref,
 					connectgaps: false,
 					line: { color, width: 1.8 },
 					legendgroup: item.raw,
-					hovertemplate: `${item.enhanced}<br>Value: %{x:.4g}<br>Depth: %{y:.2f} m<extra></extra>`
+					hovertemplate: `${item.enhanced}<br>Value: %{x:.4g}<br>Depth: %{y:.2f} ${dUnit}<extra></extra>`
 				});
 			});
 
@@ -1036,7 +1044,7 @@
 					zeroline: false,
 					automargin: true,
 					...(index === 0
-						? { title: { text: 'Depth (m)' } }
+						? { title: { text: `Depth (${dUnit})` } }
 						: { matches: 'y', showticklabels: false }),
 					tickfont: { family: 'JetBrains Mono', size: 10, color: '#64748B' }
 				};
@@ -1045,7 +1053,7 @@
 			baseLayout.dragmode = 'zoom';
 			baseLayout.margin = { ...baseLayout.margin, t: 52 };
 			baseLayout.legend = { orientation: 'h', y: -0.12, font: { size: 9 } };
-			baseLayout.uirevision = `enhanced-vs-raw-${workbench.projectId}-${workbench.wellId}`;
+			baseLayout.uirevision = `enhanced-vs-raw-${workbench.projectId}-${workbench.wellId}-${dUnit}`;
 			return { traces, layout: baseLayout };
 		}
 
@@ -1074,7 +1082,7 @@
 					mode: 'lines',
 					name: item.name,
 					x: item.x,
-					y: item.y,
+					y: item.y.map(toDispDepthOrNull),
 					customdata: item.customdata,
 					connectgaps: false,
 					line: {
@@ -1082,16 +1090,16 @@
 						width: item.role === 'result' ? 2 : 1.3,
 						dash: item.role === 'result' ? 'solid' : 'dash'
 					},
-					hovertemplate: `${item.name}<br>Value: %{x:.4g}<br>Depth: %{y:.2f} m<extra></extra>`
+					hovertemplate: `${item.name}<br>Value: %{x:.4g}<br>Depth: %{y:.2f} ${dUnit}<extra></extra>`
 				});
 			});
 			const unit = getCurveUnit(selected);
 			baseLayout.xaxis.title = { text: unit ? `Curve value (${unit})` : 'Curve value' };
 			baseLayout.xaxis.fixedrange = true;
 			baseLayout.yaxis.autorange = 'reversed';
-			baseLayout.yaxis.title = { text: 'Depth (m)' };
+			baseLayout.yaxis.title = { text: `Depth (${dUnit})` };
 			baseLayout.dragmode = 'zoom';
-			baseLayout.uirevision = `curve-depth-${workbench.projectId}-${workbench.wellId}-${selected}`;
+			baseLayout.uirevision = `curve-depth-${workbench.projectId}-${workbench.wellId}-${selected}-${dUnit}`;
 			return { traces, layout: baseLayout };
 		}
 
@@ -2122,7 +2130,7 @@
 						y: g.y,
 						text: g.wells.map(
 							(w, idx) =>
-								`${w} @ ${fmtNum(g.depths[idx], 2)}m<br>` +
+								`${w} @ ${Number.isFinite(g.depths[idx]) ? fmtNum(toDispDepth(g.depths[idx]), 2) : '—'}${dUnit}<br>` +
 								`${permLbl}: ${fmtNum(g.x[idx], 2)} mD | ${predLbl}: ${fmtNum(g.y[idx], 2)} mD<br>` +
 								`Δlog₁₀: ${Math.log10(g.y[idx]) - Math.log10(g.x[idx]) >= 0 ? '+' : ''}${fmtNum(Math.log10(g.y[idx]) - Math.log10(g.x[idx]), 3)} dec`
 						),
@@ -4405,10 +4413,10 @@
 					mode: 'lines',
 					name: 'Rt',
 					x: rtX,
-					y: rtY,
+					y: rtY.map(toDispDepth),
 					xaxis: 'x',
 					line: { color: '#DC2626', width: 1.5 },
-					hovertemplate: `Depth: %{y:.2f} m<br>Rt: %{x:.2f} ohm·m<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Rt: %{x:.2f} ohm·m<extra></extra>`
 				});
 			}
 			if (rwX.length > 0) {
@@ -4417,10 +4425,10 @@
 					mode: 'lines',
 					name: 'Rw',
 					x: rwX,
-					y: rwY,
+					y: rwY.map(toDispDepth),
 					xaxis: 'x',
 					line: { color: '#2563EB', width: 1.5, dash: 'dash' },
-					hovertemplate: `Depth: %{y:.2f} m<br>Rw: %{x:.4f} ohm·m<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Rw: %{x:.4f} ohm·m<extra></extra>`
 				});
 			}
 
@@ -4525,14 +4533,14 @@
 					mode: 'lines',
 					name: isContinuousM ? 'm (Calibrated continuous)' : 'm (Archie)',
 					x: mX,
-					y: mY,
+					y: mY.map(toDispDepth),
 					xaxis: 'x3',
 					line: {
 						color: isContinuousM ? '#0284C7' : '#64748B',
 						width: isContinuousM ? 1.6 : 1.2,
 						dash: isContinuousM ? 'solid' : 'dot'
 					},
-					hovertemplate: `Depth: %{y:.2f} m<br>m: %{x:.2f}<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>m: %{x:.2f}<extra></extra>`
 				});
 			}
 			if (mStarX.length > 0) {
@@ -4541,10 +4549,10 @@
 					mode: 'lines',
 					name: 'm* (WS)',
 					x: mStarX,
-					y: mStarY,
+					y: mStarY.map(toDispDepth),
 					xaxis: 'x3',
 					line: { color: '#7C3AED', width: 1.6 },
-					hovertemplate: `Depth: %{y:.2f} m<br>m*: %{x:.2f}<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>m*: %{x:.2f}<extra></extra>`
 				});
 			}
 
@@ -4566,10 +4574,10 @@
 					mode: 'lines',
 					name: 'PHIT',
 					x: phitX,
-					y: phitY,
+					y: phitY.map(toDispDepth),
 					xaxis: 'x4',
 					line: { color: '#0284C7', width: 1.5 },
-					hovertemplate: `Depth: %{y:.2f} m<br>PHIT: %{x:.3f} v/v<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>PHIT: %{x:.3f} v/v<extra></extra>`
 				});
 			}
 
@@ -4651,7 +4659,7 @@
 					mode: 'markers',
 					name: 'CPORE',
 					x: cporeX,
-					y: cporeY,
+					y: cporeY.map(toDispDepth),
 					xaxis: 'x4',
 					text: cporeLabels.map((lbl) => (lbl ? `<br>${lbl}` : '')),
 					marker: {
@@ -4660,7 +4668,7 @@
 						size: 6,
 						line: { color: '#FFFFFF', width: 0.5 }
 					},
-					hovertemplate: `Depth: %{y:.2f} m<br>CPORE: %{x:.3f} v/v%{text}<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>CPORE: %{x:.3f} v/v%{text}<extra></extra>`
 				});
 			}
 
@@ -4690,10 +4698,10 @@
 					mode: 'lines',
 					name: 'Qv',
 					x: qvLogX,
-					y: qvLogY,
+					y: qvLogY.map(toDispDepth),
 					xaxis: 'x5',
 					line: { color: '#D97706', width: 1.5 },
-					hovertemplate: `Depth: %{y:.2f} m<br>Qv: %{x:.3f} meq/mL<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Qv: %{x:.3f} meq/mL<extra></extra>`
 				});
 			}
 
@@ -4748,7 +4756,7 @@
 					mode: 'markers',
 					name: 'Qv Core',
 					x: qvCoreX,
-					y: qvCoreY,
+					y: qvCoreY.map(toDispDepth),
 					xaxis: 'x5',
 					text: qvCoreLabels.map((lbl) => (lbl ? `<br>${lbl}` : '')),
 					marker: {
@@ -4757,7 +4765,7 @@
 						size: 6,
 						line: { color: '#FFFFFF', width: 0.6 }
 					},
-					hovertemplate: `Depth: %{y:.2f} m<br>Qv Core: %{x:.3f} meq/mL%{text}<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Qv Core: %{x:.3f} meq/mL%{text}<extra></extra>`
 				});
 			}
 
@@ -4771,7 +4779,7 @@
 				const depth = deptAll[idx];
 				if (Number.isFinite(vsh) && vsh >= 0 && vsh <= 1 && Number.isFinite(depth)) {
 					vshX.push(vsh);
-					vshY.push(depth);
+					vshY.push(toDispDepth(depth));
 					vshIndices.push(idx);
 				}
 			}
@@ -4787,7 +4795,7 @@
 				line: { color: '#16A34A', width: 1.5 },
 				fill: 'tozerox',
 				fillcolor: 'rgba(22, 163, 74, 0.16)',
-				hovertemplate: `${vshKey}: %{x:.3f} v/v<br>Depth: %{y:.2f} m<extra></extra>`
+				hovertemplate: `${vshKey}: %{x:.3f} v/v<br>Depth: %{y:.2f} ${dUnit}<extra></extra>`
 			});
 
 			// --- TRACK 6: Sw Comparison ---
@@ -4832,7 +4840,7 @@
 						Number.isFinite(deptAll[idx])
 					) {
 						xs.push(modelValue);
-						ys.push(deptAll[idx]);
+						ys.push(toDispDepth(deptAll[idx]));
 						customIdx.push(idx);
 						const vsh = getVshale(idx);
 						vshAtDepth.push(Number.isFinite(vsh) && vsh >= 0 && vsh <= 1 ? vsh : null);
@@ -4855,7 +4863,7 @@
 						line: { color: '#FFFFFF', width: 0.4 }
 					},
 					line: { color: model.color, width: isSelected ? 2.2 : 1.2 },
-					hovertemplate: `Depth: %{y:.2f} m<br>${model.label} ${swB}: %{x:.3f}<br>${vshKey}: %{text:.3f}<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>${model.label} ${swB}: %{x:.3f}<br>${vshKey}: %{text:.3f}<extra></extra>`
 				});
 			}
 
@@ -4925,9 +4933,9 @@
 				fixedrange: true
 			};
 			baseLayout.yaxis.autorange = 'reversed';
-			baseLayout.yaxis.title = { text: 'Depth (m)' };
+			baseLayout.yaxis.title = { text: `Depth (${dUnit})` };
 			baseLayout.yaxis.fixedrange = false;
-			baseLayout.uirevision = `sw-comp-${workbench.projectId}-${workbench.wellId}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
+			baseLayout.uirevision = `sw-comp-${workbench.projectId}-${workbench.wellId}-${dUnit}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 			return { traces, layout: baseLayout };
 		}
 
@@ -4974,12 +4982,12 @@
 					mode: 'lines',
 					name: 'VSHALE',
 					x: vshX,
-					y: vshY,
+					y: vshY.map(toDispDepthOrNull),
 					xaxis: 'x',
 					line: { color: '#16A34A', width: 1.6 },
 					fill: 'tozerox',
 					fillcolor: 'rgba(22, 163, 74, 0.16)',
-					hovertemplate: 'Depth: %{y:.2f} m<br>Vshale: %{x:.3f} v/v<extra></extra>'
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Vshale: %{x:.3f} v/v<extra></extra>`
 				});
 			}
 
@@ -5025,10 +5033,10 @@
 					mode: 'lines',
 					name: 'Rt',
 					x: rtX,
-					y: rtY,
+					y: rtY.map(toDispDepthOrNull),
 					xaxis: 'x2',
 					line: { color: '#DC2626', width: 1.6 },
-					hovertemplate: 'Depth: %{y:.2f} m<br>Rt: %{x:.2f} \u03a9\u00b7m<extra></extra>'
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Rt: %{x:.2f} \u03a9\u00b7m<extra></extra>`
 				});
 			}
 
@@ -5038,11 +5046,10 @@
 					mode: 'lines',
 					name: 'R_poro (Overlay)',
 					x: rPoroX,
-					y: rPoroY,
+					y: rPoroY.map(toDispDepthOrNull),
 					xaxis: 'x2',
 					line: { color: '#0284C7', width: 1.5, dash: 'dash' },
-					hovertemplate:
-						'Depth: %{y:.2f} m<br>R_poro: %{x:.2f} \u03a9\u00b7m<extra></extra>'
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>R_poro: %{x:.2f} \u03a9\u00b7m<extra></extra>`
 				});
 			}
 
@@ -5108,10 +5115,10 @@
 					mode: 'lines',
 					name: poroName,
 					x: pX,
-					y: pY,
+					y: pY.map(toDispDepthOrNull),
 					xaxis: 'x3',
 					line: { color: poroColor, width: 1.6 },
-					hovertemplate: `Depth: %{y:.2f} m<br>${poroName}: %{x:.2f} ${poroUnit}<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>${poroName}: %{x:.2f} ${poroUnit}<extra></extra>`
 				});
 			}
 
@@ -5164,12 +5171,12 @@
 					mode: 'lines',
 					name: 'TOC',
 					x: tocX,
-					y: tocY,
+					y: tocY.map(toDispDepthOrNull),
 					xaxis: 'x4',
 					line: { color: '#059669', width: 2.2 },
 					fill: 'tozerox',
 					fillcolor: 'rgba(5, 150, 105, 0.12)',
-					hovertemplate: 'Depth: %{y:.2f} m<br>TOC: %{x:.2f} wt%<extra></extra>'
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>TOC: %{x:.2f} wt%<extra></extra>`
 				});
 			}
 
@@ -5222,7 +5229,7 @@
 					mode: 'markers',
 					name: 'Core TOC',
 					x: coreTocX,
-					y: coreTocY,
+					y: coreTocY.map(toDispDepth),
 					xaxis: 'x4',
 					marker: {
 						symbol: 'circle',
@@ -5231,8 +5238,7 @@
 						line: { color: '#FFFFFF', width: 1 }
 					},
 					text: coreTocLabels,
-					hovertemplate:
-						'Depth: %{y:.2f} m<br>Core TOC: %{x:.2f} wt%<br>%{text}<extra></extra>'
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Core TOC: %{x:.2f} wt%<br>%{text}<extra></extra>`
 				});
 			}
 
@@ -5291,9 +5297,9 @@
 			};
 
 			baseLayout.yaxis.autorange = 'reversed';
-			baseLayout.yaxis.title = { text: 'Depth (m)' };
+			baseLayout.yaxis.title = { text: `Depth (${dUnit})` };
 			baseLayout.yaxis.fixedrange = false;
-			baseLayout.uirevision = `toc-tracks-${workbench.projectId}-${workbench.wellId}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
+			baseLayout.uirevision = `toc-tracks-${workbench.projectId}-${workbench.wellId}-${dUnit}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 
 			return { traces, layout: baseLayout };
 		}
@@ -5340,7 +5346,7 @@
 				customdata: customIdx,
 				text: depths.map(
 					(d, i) =>
-						`Depth: ${d.toFixed(2)} m<br>Φ: ${xs[i].toFixed(3)}<br>m: ${ys[i].toFixed(2)}<br>Vsh: ${vshs[i].toFixed(2)}`
+						`Depth: ${toDispDepth(d).toFixed(2)} ${dUnit}<br>Φ: ${xs[i].toFixed(3)}<br>m: ${ys[i].toFixed(2)}<br>Vsh: ${vshs[i].toFixed(2)}`
 				),
 				marker: {
 					size: 6.5,
@@ -5488,7 +5494,7 @@
 				x: xs,
 				y: ys,
 				customdata: customIdx,
-				text: depths,
+				text: depths.map(toDispDepth),
 				marker: {
 					size: isSubset ? 5 : 6,
 					color: isSubset ? '#94A3B8' : '#2563EB',
@@ -5496,7 +5502,7 @@
 					line: { color: '#FFFFFF', width: isSubset ? 0.4 : 0.6 }
 				},
 				hovertemplate:
-					`Depth: %{text:.2f} m<br>${vclKey}/${phiKey}: %{x:.4f}<br>` +
+					`Depth: %{text:.2f} ${dUnit}<br>${vclKey}/${phiKey}: %{x:.4f}<br>` +
 					`1/(${rtKey}·${phiKey}<sup>${m}</sup>): %{y:.4f} 1/ohm·m<extra></extra>`
 			});
 
@@ -5509,7 +5515,7 @@
 					x: fit.points.map((point) => point.x),
 					y: fit.points.map((point) => point.y),
 					customdata: fit.points.map((point) => point.index),
-					text: fit.points.map((point) => point.depth),
+					text: fit.points.map((point) => toDispDepth(point.depth)),
 					marker: {
 						size: 7,
 						color: selection.source === 'pinned' ? '#059669' : '#2563EB',
@@ -5517,7 +5523,7 @@
 						line: { color: '#FFFFFF', width: 0.7 }
 					},
 					hovertemplate:
-						`${selection.label}<br>Depth: %{text:.2f} m<br>${vclKey}/${phiKey}: %{x:.4f}<br>` +
+						`${selection.label}<br>Depth: %{text:.2f} ${dUnit}<br>${vclKey}/${phiKey}: %{x:.4f}<br>` +
 						`1/(${rtKey}·${phiKey}<sup>${m}</sup>): %{y:.4f} 1/ohm·m<extra></extra>`
 				});
 			}
@@ -6087,7 +6093,7 @@
 						: null;
 				const lbl =
 					`<b>${wn} · Sample ${sname}</b> [RT ${rf}]<br>` +
-					`Depth: ${depthVal > 0 ? fmtNum(depthVal, 2) + ' m' : '—'} | Zone: ${zoneVal}<br>` +
+					`Depth: ${depthVal > 0 ? fmtNum(toDispDepth(depthVal), 2) + ' ' + dUnit : '—'} | Zone: ${zoneVal}<br>` +
 					`CPORE: ${fmtNum(phitVal, 3)} v/v | CPERM: ${fmtNum(permVal, 2)} mD<br>` +
 					`Pc=${fmtNum(scal.pc[i], 2)} psi | Sw=${fmtNum(scal.sw[i], 3)}, Swirr=${swirrCalcVal !== null ? fmtNum(swirrCalcVal, 3) : '—'}, Swn=${fmtNum(scal.swn[i], 3)}`;
 
@@ -6165,7 +6171,7 @@
 			const getPointY = (p: ScalPointItem) => (activeModel === 'leverett_j' ? p.j : p.pc);
 			const formatPointHover = (p: ScalPointItem, stepIdx: number, totalSteps: number) =>
 				`<b>${p.well} · Sample ${p.sample}</b> (Step ${stepIdx + 1}/${totalSteps}) · RT ${p.rf}<br>` +
-				`Depth: ${p.depth > 0 ? fmtNum(p.depth, 2) + ' m' : '—'} | Zone: ${p.zone}<br>` +
+				`Depth: ${p.depth > 0 ? fmtNum(toDispDepth(p.depth), 2) + ' ' + dUnit : '—'} | Zone: ${p.zone}<br>` +
 				`CPORE: ${fmtNum(p.phit, 3)} v/v | CPERM: ${fmtNum(p.perm, 2)} mD<br>` +
 				`Pc: ${fmtNum(p.pc, 2)} psi | Sw: ${fmtNum(p.sw, 3)} | Swirr: ${p.swirrCalc !== null ? fmtNum(p.swirrCalc, 3) : '—'} | Swn: ${fmtNum(p.swn, 3)} | J: ${fmtNum(p.j, 3)}<br>` +
 				`<i>Click to exclude ${projectData.scalClickFilterTarget === 'plug' ? 'sample' : 'point'} (Shift+Click for sample)</i>`;
@@ -6894,7 +6900,7 @@
 						mode: 'markers',
 						name: `RT ${rf}`,
 						x: g.sw,
-						y: g.hafwl,
+						y: g.hafwl.map(toDispDepth),
 						marker: { size: 5.5, color: getRockTypeColor(rf), opacity: 0.85 }
 					});
 				}
@@ -6912,7 +6918,7 @@
 					const h = fwl - dSub;
 					if (Number.isFinite(sw) && Number.isFinite(h)) {
 						xs.push(sw);
-						ys.push(h);
+						ys.push(toDispDepth(h));
 					}
 				}
 				traces.push({
@@ -6927,7 +6933,7 @@
 
 			baseLayout.xaxis.title = { text: 'Water Saturation Sw (v/v)' };
 			baseLayout.xaxis.range = [0, 1];
-			baseLayout.yaxis.title = { text: 'Height Above FWL — HAFWL (m TVDSS)' };
+			baseLayout.yaxis.title = { text: `Height Above FWL — HAFWL (${dUnit} TVDSS)` };
 			return { traces, layout: baseLayout };
 		}
 
@@ -7029,7 +7035,7 @@
 						const err = getErrPhi(r)!;
 						const rel = getRelErrPhi(r);
 						return (
-							`${r.SAMPLE} @ ${fmtNum(r.DEPTH, 2)}m (${r.ZONE})<br>` +
+							`${r.SAMPLE} @ ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE})<br>` +
 							`CPORE: ${fmtNum(r.CPORE, 4)} v/v | ${activePoro}: ${fmtNum(phi, 4)} v/v<br>` +
 							`Error (${activePoro}−CPORE): ${err >= 0 ? '+' : ''}${fmtNum(err, 4)} v/v (${fmtNum(rel, 1)}%)`
 						);
@@ -7142,7 +7148,7 @@
 					customdata: permRows.map((r) => r.logIndex),
 					text: permRows.map(
 						(r) =>
-							`${r.SAMPLE} @ ${fmtNum(r.DEPTH, 2)}m (${r.ZONE})<br>` +
+							`${r.SAMPLE} @ ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE})<br>` +
 							`CPERM: ${fmtNum(r.CPERM, 2)} mD | PERM: ${fmtNum(r.PERM, 2)} mD<br>` +
 							`log10 Error: ${r.LOG10_ERR_PERM! >= 0 ? '+' : ''}${fmtNum(r.LOG10_ERR_PERM, 3)} dec (${fmtNum(r.FACTOR_PERM, 2)}×)`
 					),
@@ -7165,8 +7171,9 @@
 				const stemX: (number | null)[] = [];
 				const stemY: (number | null)[] = [];
 				for (const r of poroRows) {
+					const rd = toDispDepth(r.DEPTH);
 					stemX.push(0, getErrPhi(r)!, null);
-					stemY.push(r.DEPTH, r.DEPTH, null);
+					stemY.push(rd, rd, null);
 				}
 				if (stemX.length > 0) {
 					traces.push({
@@ -7183,8 +7190,8 @@
 					});
 				}
 				if (poroRows.length > 0) {
-					const minD = Math.min(...poroRows.map((r) => r.DEPTH));
-					const maxD = Math.max(...poroRows.map((r) => r.DEPTH));
+					const minD = toDispDepth(Math.min(...poroRows.map((r) => r.DEPTH)));
+					const maxD = toDispDepth(Math.max(...poroRows.map((r) => r.DEPTH)));
 					traces.push({
 						type: 'scatter',
 						mode: 'lines',
@@ -7217,7 +7224,7 @@
 					mode: 'markers',
 					name: `Δ${activePoro} (${activePoro}−CPORE)`,
 					x: poroRows.map((r) => getErrPhi(r)!),
-					y: poroRows.map((r) => r.DEPTH),
+					y: poroRows.map((r) => toDispDepth(r.DEPTH)),
 					xaxis: xAxis,
 					yaxis: yAxis,
 					customdata: poroRows.map((r) => r.logIndex),
@@ -7226,7 +7233,7 @@
 						const err = getErrPhi(r)!;
 						const rel = getRelErrPhi(r);
 						return (
-							`${r.SAMPLE} @ ${fmtNum(r.DEPTH, 2)}m (${r.ZONE})<br>` +
+							`${r.SAMPLE} @ ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE})<br>` +
 							`${activePoro}: ${fmtNum(phi, 4)} | CPORE: ${fmtNum(r.CPORE, 4)} v/v<br>` +
 							`Δ${activePoro}: ${err >= 0 ? '+' : ''}${fmtNum(err, 4)} v/v (${fmtNum(rel, 1)}%)`
 						);
@@ -7247,8 +7254,9 @@
 				const stemX: (number | null)[] = [];
 				const stemY: (number | null)[] = [];
 				for (const r of permRows) {
+					const rd = toDispDepth(r.DEPTH);
 					stemX.push(0, r.LOG10_ERR_PERM!, null);
-					stemY.push(r.DEPTH, r.DEPTH, null);
+					stemY.push(rd, rd, null);
 				}
 				if (stemX.length > 0) {
 					traces.push({
@@ -7265,8 +7273,8 @@
 					});
 				}
 				if (permRows.length > 0) {
-					const minD = Math.min(...permRows.map((r) => r.DEPTH));
-					const maxD = Math.max(...permRows.map((r) => r.DEPTH));
+					const minD = toDispDepth(Math.min(...permRows.map((r) => r.DEPTH)));
+					const maxD = toDispDepth(Math.max(...permRows.map((r) => r.DEPTH)));
 					traces.push({
 						type: 'scatter',
 						mode: 'lines',
@@ -7299,13 +7307,13 @@
 					mode: 'markers',
 					name: 'Δlog10(PERM/CPERM)',
 					x: permRows.map((r) => r.LOG10_ERR_PERM!),
-					y: permRows.map((r) => r.DEPTH),
+					y: permRows.map((r) => toDispDepth(r.DEPTH)),
 					xaxis: xAxis,
 					yaxis: yAxis,
 					customdata: permRows.map((r) => r.logIndex),
 					text: permRows.map(
 						(r) =>
-							`${r.SAMPLE} @ ${fmtNum(r.DEPTH, 2)}m (${r.ZONE})<br>` +
+							`${r.SAMPLE} @ ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE})<br>` +
 							`PERM: ${fmtNum(r.PERM, 2)} | CPERM: ${fmtNum(r.CPERM, 2)} mD<br>` +
 							`Δlog10(K): ${r.LOG10_ERR_PERM! >= 0 ? '+' : ''}${fmtNum(r.LOG10_ERR_PERM, 3)} dec (${fmtNum(r.FACTOR_PERM, 2)}×)`
 					),
@@ -7371,7 +7379,7 @@
 					anchor: 'x2',
 					fixedrange: false,
 					autorange: 'reversed',
-					title: { text: 'Depth (m)' }
+					title: { text: `Depth (${dUnit})` }
 				};
 			} else if (subView === 'perm') {
 				const [minExp, maxExp] = buildPermParityTraces('x', 'y');
@@ -7403,7 +7411,7 @@
 					range: undefined,
 					fixedrange: false,
 					autorange: 'reversed',
-					title: { text: 'Depth (m)' }
+					title: { text: `Depth (${dUnit})` }
 				};
 			} else {
 				buildPoroDepthErrorTraces('x', 'y');
@@ -7417,7 +7425,7 @@
 				baseLayout.xaxis.title = { text: `Δ${activePoro} = ${activePoro} − CPORE (v/v)` };
 				baseLayout.yaxis.fixedrange = false;
 				baseLayout.yaxis.autorange = 'reversed';
-				baseLayout.yaxis.title = { text: 'Depth (m)' };
+				baseLayout.yaxis.title = { text: `Depth (${dUnit})` };
 
 				baseLayout.xaxis2 = {
 					...baseLayout.xaxis,
@@ -7434,7 +7442,7 @@
 					matches: 'y',
 					fixedrange: false,
 					autorange: 'reversed',
-					title: { text: 'Depth (m)' }
+					title: { text: `Depth (${dUnit})` }
 				};
 			}
 
@@ -7546,7 +7554,7 @@
 						customdata: g.rows.map((r) => r.logIndex),
 						text: g.rows.map(
 							(r) =>
-								`Depth: ${fmtNum(r.DEPTH, 2)}m (${r.ZONE}) · ${r.REGIME_LABEL}<br>` +
+								`Depth: ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE}) · ${r.REGIME_LABEL}<br>` +
 								`${sourceLabel}: ${fmtNum(r.GR, 1)} gAPI | VSH_DN: ${fmtNum(r.VSH_DN, 3)} | VSH_GR: ${fmtNum(r.VSH_GR, 3)}<br>` +
 								`ΔVsh (GR−DN): ${r.ERR_VSH >= 0 ? '+' : ''}${fmtNum(r.ERR_VSH, 3)} v/v`
 						),
@@ -7586,7 +7594,7 @@
 						customdata: subset.map((r) => r.logIndex),
 						text: subset.map(
 							(r) =>
-								`Depth: ${fmtNum(r.DEPTH, 2)}m (${r.ZONE}) · ${r.REGIME_LABEL}<br>` +
+								`Depth: ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE}) · ${r.REGIME_LABEL}<br>` +
 								`${sourceLabel}: ${fmtNum(r.GR, 1)} gAPI | VSH_DN: ${fmtNum(r.VSH_DN, 3)} | VSH_GR: ${fmtNum(r.VSH_GR, 3)}`
 						),
 						hovertemplate: '%{text}<extra></extra>',
@@ -7658,21 +7666,22 @@
 						vshGrLineX.push(null);
 						lineCustom.push(null);
 					}
-					lineY.push(r.DEPTH);
+					const rd = toDispDepth(r.DEPTH);
+					lineY.push(rd);
 					vshDnLineX.push(r.VSH_DN);
 					vshGrLineX.push(r.VSH_GR);
 					lineCustom.push(r.logIndex);
 
 					if (i === 0 || isGapBefore) {
-						fillY.push(r.DEPTH);
+						fillY.push(rd);
 						vshDnFillX.push(r.VSH_DN);
 						vshGrFillX.push(r.VSH_DN);
 					}
-					fillY.push(r.DEPTH);
+					fillY.push(rd);
 					vshDnFillX.push(r.VSH_DN);
 					vshGrFillX.push(r.VSH_GR);
 					if (i === allRows.length - 1 || isGapAfter) {
-						fillY.push(r.DEPTH);
+						fillY.push(rd);
 						vshDnFillX.push(r.VSH_DN);
 						vshGrFillX.push(r.VSH_DN);
 					}
@@ -7714,7 +7723,7 @@
 					yaxis: yAxis,
 					customdata: lineCustom,
 					line: { color: '#0F172A', width: 1.5 },
-					hovertemplate: 'Depth: %{y:.1f}m<br>VSH_DN: %{x:.3f}<extra></extra>'
+					hovertemplate: `Depth: %{y:.1f}${dUnit}<br>VSH_DN: %{x:.3f}<extra></extra>`
 				});
 				traces.push({
 					type: 'scatter',
@@ -7726,15 +7735,15 @@
 					yaxis: yAxis,
 					customdata: lineCustom,
 					line: { color: '#16A34A', width: 1.5 },
-					hovertemplate: 'Depth: %{y:.1f}m<br>VSH_GR: %{x:.3f}<extra></extra>'
+					hovertemplate: `Depth: %{y:.1f}${dUnit}<br>VSH_GR: %{x:.3f}<extra></extra>`
 				});
 			};
 
 			const buildVshDepthResidualTraces = (xAxis: string, yAxis: string) => {
 				const activePts = vc.activeRows;
 				if (allRows.length > 0) {
-					const minD = Math.min(...allRows.map((r) => r.DEPTH));
-					const maxD = Math.max(...allRows.map((r) => r.DEPTH));
+					const minD = toDispDepth(Math.min(...allRows.map((r) => r.DEPTH)));
+					const maxD = toDispDepth(Math.max(...allRows.map((r) => r.DEPTH)));
 					traces.push({
 						type: 'scatter',
 						mode: 'lines',
@@ -7775,7 +7784,7 @@
 						errLineY.push(null);
 					}
 					errLineX.push(r.ERR_VSH);
-					errLineY.push(r.DEPTH);
+					errLineY.push(toDispDepth(r.DEPTH));
 				}
 				traces.push({
 					type: 'scatter',
@@ -7794,13 +7803,13 @@
 					mode: 'markers',
 					name: 'ΔVsh (VSH_GR − VSH_DN)',
 					x: activePts.map((r) => r.ERR_VSH),
-					y: activePts.map((r) => r.DEPTH),
+					y: activePts.map((r) => toDispDepth(r.DEPTH)),
 					xaxis: xAxis,
 					yaxis: yAxis,
 					customdata: activePts.map((r) => r.logIndex),
 					text: activePts.map(
 						(r) =>
-							`Depth: ${fmtNum(r.DEPTH, 2)}m (${r.ZONE}) · ${r.REGIME_LABEL}<br>` +
+							`Depth: ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE}) · ${r.REGIME_LABEL}<br>` +
 							`VSH_GR: ${fmtNum(r.VSH_GR, 3)} | VSH_DN: ${fmtNum(r.VSH_DN, 3)}<br>` +
 							`ΔVsh: ${r.ERR_VSH >= 0 ? '+' : ''}${fmtNum(r.ERR_VSH, 3)} v/v`
 					),
@@ -7842,7 +7851,7 @@
 					range: undefined,
 					fixedrange: false,
 					autorange: 'reversed',
-					title: { text: 'Depth (m)' }
+					title: { text: `Depth (${dUnit})` }
 				};
 			} else if (subView === 'gr-fit') {
 				const maxGr = buildGrCalibrationTraces('x', 'y');
@@ -7878,7 +7887,7 @@
 				baseLayout.xaxis.title = { text: 'VSH_DN vs. VSH_GR (v/v)' };
 				baseLayout.yaxis.fixedrange = false;
 				baseLayout.yaxis.autorange = 'reversed';
-				baseLayout.yaxis.title = { text: 'Depth (m)' };
+				baseLayout.yaxis.title = { text: `Depth (${dUnit})` };
 
 				baseLayout.xaxis2 = {
 					...baseLayout.xaxis,
@@ -7896,7 +7905,7 @@
 					matches: 'y',
 					fixedrange: false,
 					autorange: 'reversed',
-					title: { text: 'Depth (m)' }
+					title: { text: `Depth (${dUnit})` }
 				};
 			}
 
@@ -8182,7 +8191,7 @@
 						opacity: isDimmed ? 0.2 : c.included ? 0.9 : 0.35,
 						hovertemplate:
 							`<b>${c.well} · Sample ${c.sample}</b> (RT ${rt})<br>` +
-							`Depth: ${c.depth > 0 ? fmtNum(c.depth, 2) + ' m' : '—'} | Zone: ${pZone}<br>` +
+							`Depth: ${c.depth > 0 ? fmtNum(toDispDepth(c.depth), 2) + ' ' + dUnit : '—'} | Zone: ${pZone}<br>` +
 							`CPORE: ${fmtNum(c.cpore, 3)} | CPERM: ${fmtNum(c.cperm, 2)} mD<br>` +
 							`Sw: %{x:.3f} v/v | Pc: %{y:.1f} psi<extra></extra>`
 					});
@@ -8214,7 +8223,7 @@
 						text: extractedPlugs.map(
 							(p) =>
 								`<b>${p.well} · Sample ${p.sample}</b> (RT ${p.rt})<br>` +
-								`Depth: ${p.depth > 0 ? fmtNum(p.depth, 2) + ' m' : '—'} | Zone: ${projectData.resolveScalSampleZone(p.well, p.depth, p.zone)}<br>` +
+								`Depth: ${p.depth > 0 ? fmtNum(toDispDepth(p.depth), 2) + ' ' + dUnit : '—'} | Zone: ${projectData.resolveScalSampleZone(p.well, p.depth, p.zone)}<br>` +
 								`Extracted Swirr: ${fmtNum(p.extracted_swirr, 3)} v/v | Max Pc: ${fmtNum(p.max_pc, 1)} psi (${(p.experiment_type || 'porous_plate').toUpperCase()})<br>` +
 								`<i>Click to ${p.included ? 'exclude' : 're-include'} plug</i>`
 						),
@@ -8473,7 +8482,7 @@
 								(0.0314 * Math.sqrt(p.cperm / p.cpore)) / (p.cpore / (1 - p.cpore));
 							return (
 								`<b>${p.well} · Sample ${p.sample}</b> (RT ${p.rt}${isNonRes ? ' - Non-Reservoir' : ''})<br>` +
-								`Depth: ${p.depth > 0 ? fmtNum(p.depth, 1) + ' m' : '—'} | Zone: ${pZone}<br>` +
+								`Depth: ${p.depth > 0 ? fmtNum(toDispDepth(p.depth), 1) + ' ' + dUnit : '—'} | Zone: ${pZone}<br>` +
 								`CPORE: ${fmtNum(p.cpore, 3)} v/v | CPERM: ${fmtNum(p.cperm, 2)} mD<br>` +
 								`FZI: ${fmtNum(fziVal, 2)} μm | RQI: ${fmtNum(p.rqi, 3)} μm<br>` +
 								`Lab Swirr: ${p.extracted_swirr != null ? fmtNum(p.extracted_swirr, 3) : '—'}<br>` +
@@ -8868,6 +8877,7 @@
 		void workbench.selectedZones;
 		void workbench.depthFilter;
 		void workbench.brushedDepthIndices;
+		void depthDisplay.unit;
 
 		if (mode === 'th-k' || mode === 'pef-k' || mode === 'pef-th-k') {
 			void spectralReferences;
@@ -10838,7 +10848,13 @@
 				</span>
 				{#if bqvPlotSummary.minDepth !== null && bqvPlotSummary.maxDepth !== null}
 					<span class="text-[var(--text-muted)]">
-						({fmtDepth(bqvPlotSummary.minDepth)}–{fmtDepth(bqvPlotSummary.maxDepth)})
+						({fmtDepth(
+							depthFromMeters(bqvPlotSummary.minDepth, depthDisplay.unit),
+							depthDisplay.unit
+						)}–{fmtDepth(
+							depthFromMeters(bqvPlotSummary.maxDepth, depthDisplay.unit),
+							depthDisplay.unit
+						)})
 					</span>
 				{:else if bqvPlotSummary.selectionSource !== 'all'}
 					<span class="text-amber-800">No valid BQv points in this interval</span>
@@ -11321,8 +11337,12 @@
 		>
 			<span>
 				Lasso: <strong>{brushedSummary.count} pts</strong> ({fmtDepth(
-					brushedSummary.min
-				)}–{fmtDepth(brushedSummary.max)})
+					depthFromMeters(brushedSummary.min, depthDisplay.unit),
+					depthDisplay.unit
+				)}–{fmtDepth(
+					depthFromMeters(brushedSummary.max, depthDisplay.unit),
+					depthDisplay.unit
+				)})
 			</span>
 			<div class="flex items-center gap-2">
 				{#if workbench.scope === 'single-well'}

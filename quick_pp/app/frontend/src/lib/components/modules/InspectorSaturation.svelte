@@ -6,7 +6,7 @@
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
-	import { depthFromMeters } from '$lib/utils/depthUnits';
+	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench, type FluidSwtOverride } from '$lib/state/workbench.svelte';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
@@ -1138,7 +1138,7 @@
 										/>
 									</th>
 									<th class="px-1.5 py-1 font-semibold whitespace-nowrap"
-										>Depth (m)</th
+										>Depth ({depthDisplay.unit})</th
 									>
 									<th class="px-1 py-1 font-semibold whitespace-nowrap"
 										>Fluid Phase</th
@@ -1178,13 +1178,27 @@
 												<input
 													type="number"
 													step="0.5"
-													value={ov.top}
-													onchange={(e) =>
-														updateManualOverride(ov.id, {
-															top: Number(e.currentTarget.value)
-														})}
-													title="Top Depth (m)"
-													class="mono-num rounded-2xs h-5 w-12 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
+													value={Number(
+														depthFromMeters(
+															ov.top,
+															depthDisplay.unit
+														).toFixed(2)
+													)}
+													onchange={(e) => {
+														const v = Number(e.currentTarget.value);
+														if (Number.isFinite(v)) {
+															updateManualOverride(ov.id, {
+																top: Number(
+																	depthToMeters(
+																		v,
+																		depthDisplay.unit
+																	).toFixed(3)
+																)
+															});
+														}
+													}}
+													title="Top Depth ({depthDisplay.unit})"
+													class="mono-num rounded-2xs h-5 w-14 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
 												/>
 												<span class="text-[9px] text-[var(--text-muted)]"
 													>-</span
@@ -1192,13 +1206,27 @@
 												<input
 													type="number"
 													step="0.5"
-													value={ov.bottom}
-													onchange={(e) =>
-														updateManualOverride(ov.id, {
-															bottom: Number(e.currentTarget.value)
-														})}
-													title="Bottom Depth (m)"
-													class="mono-num rounded-2xs h-5 w-12 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
+													value={Number(
+														depthFromMeters(
+															ov.bottom,
+															depthDisplay.unit
+														).toFixed(2)
+													)}
+													onchange={(e) => {
+														const v = Number(e.currentTarget.value);
+														if (Number.isFinite(v)) {
+															updateManualOverride(ov.id, {
+																bottom: Number(
+																	depthToMeters(
+																		v,
+																		depthDisplay.unit
+																	).toFixed(3)
+																)
+															});
+														}
+													}}
+													title="Bottom Depth ({depthDisplay.unit})"
+													class="mono-num rounded-2xs h-5 w-14 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
 												/>
 											</div>
 										</td>

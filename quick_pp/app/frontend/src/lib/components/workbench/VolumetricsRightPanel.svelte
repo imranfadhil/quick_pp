@@ -1,7 +1,9 @@
 <script lang="ts">
 	import CrossplotCanvas from '$lib/components/workbench/CrossplotCanvas.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 
 	const mv = workbench.multiWellVolumetrics;
@@ -231,7 +233,9 @@
 								<tr class="h-6 border-b border-[var(--border-hairline)]">
 									<th class="px-2 font-semibold">Formation</th>
 									<th class="px-1 text-center font-semibold">Wells</th>
-									<th class="px-1.5 text-right font-semibold">Net Pay (m)</th>
+									<th class="px-1.5 text-right font-semibold"
+										>Net Pay ({depthDisplay.unit})</th
+									>
 									<th class="px-1.5 text-right font-semibold">NTG</th>
 									<th class="px-1.5 text-right font-semibold">Φt</th>
 									<th class="px-1.5 text-right font-semibold">Sw</th>
@@ -251,7 +255,17 @@
 									<tr class="h-6.5 hover:bg-[var(--bg-subtle)]/50">
 										<td class="px-2 font-medium">{z.zone}</td>
 										<td class="px-1 text-center mono-num text-[var(--text-muted)]">{z.well_count}</td>
-										<td class="mono-num px-1.5 text-right">{fmtNum(z.mean_net_pay, 1)}</td>
+										<td class="mono-num px-1.5 text-right"
+											>{z.mean_net_pay != null
+												? fmtNum(
+														depthFromMeters(
+															Number(z.mean_net_pay),
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'}</td
+										>
 										<td class="mono-num px-1.5 text-right">{fmtNum(z.ntg_pay, 2)}</td>
 										<td class="mono-num px-1.5 text-right">{fmtNum(z.mean_phie, 3)}</td>
 										<td class="mono-num px-1.5 text-right">{fmtNum(z.mean_sw, 3)}</td>
@@ -307,8 +321,12 @@
 									<th class="px-2 font-semibold">Well</th>
 									<th class="px-1.5 font-semibold">Zone</th>
 									<th class="px-1 text-center font-semibold">Flag</th>
-									<th class="px-1.5 text-right font-semibold">Gross (m)</th>
-									<th class="px-1.5 text-right font-semibold">Net (m)</th>
+									<th class="px-1.5 text-right font-semibold"
+										>Gross ({depthDisplay.unit})</th
+									>
+									<th class="px-1.5 text-right font-semibold"
+										>Net ({depthDisplay.unit})</th
+									>
 									<th class="px-1.5 text-right font-semibold">NTG</th>
 									<th class="px-1.5 text-right font-semibold">Φt</th>
 									<th class="px-1.5 text-right font-semibold">Sw</th>
@@ -316,7 +334,9 @@
 										<th class="px-1.5 text-right font-semibold text-purple-700 bg-purple-50/50">Sw SHF</th>
 									{/if}
 									<th class="px-1.5 text-right font-semibold">K (mD)</th>
-									<th class="px-1.5 text-right font-semibold">HCPT (m)</th>
+									<th class="px-1.5 text-right font-semibold"
+										>HCPT ({depthDisplay.unit})</th
+									>
 									<th class="px-1.5 text-left font-semibold">Curves Used</th>
 								</tr>
 							</thead>
@@ -339,8 +359,28 @@
 												{flagName}
 											</span>
 										</td>
-										<td class="mono-num px-1.5 text-right">{fmtNum(w.gross, 1)}</td>
-										<td class="mono-num px-1.5 text-right font-medium {flagName === 'PAY' ? 'text-blue-700' : ''}">{fmtNum(w.net ?? w.net_pay, 1)}</td>
+										<td class="mono-num px-1.5 text-right"
+											>{w.gross != null
+												? fmtNum(
+														depthFromMeters(
+															Number(w.gross),
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'}</td
+										>
+										<td class="mono-num px-1.5 text-right font-medium {flagName === 'PAY' ? 'text-blue-700' : ''}"
+											>{(w.net ?? w.net_pay) != null
+												? fmtNum(
+														depthFromMeters(
+															Number(w.net ?? w.net_pay),
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'}</td
+										>
 										<td class="mono-num px-1.5 text-right">{fmtNum(w.ntg ?? w.ntg_pay, 2)}</td>
 										<td class="mono-num px-1.5 text-right">{fmtNum(w.phit ?? w.phie, 3)}</td>
 										<td class="mono-num px-1.5 text-right">{fmtNum(w.sw, 3)}</td>
@@ -348,7 +388,17 @@
 											<td class="mono-num px-1.5 text-right text-purple-800 bg-purple-50/30">{w.sw_shf !== undefined && w.sw_shf !== null ? fmtNum(w.sw_shf, 3) : '—'}</td>
 										{/if}
 										<td class="mono-num px-1.5 text-right">{fmtNum(w.perm_geom, 1)}</td>
-										<td class="mono-num px-1.5 text-right font-bold {flagName === 'PAY' ? 'text-emerald-800' : 'text-slate-500'}">{fmtNum(w.hcpt, 2)}</td>
+										<td class="mono-num px-1.5 text-right font-bold {flagName === 'PAY' ? 'text-emerald-800' : 'text-slate-500'}"
+											>{w.hcpt != null
+												? fmtNum(
+														depthFromMeters(
+															Number(w.hcpt),
+															depthDisplay.unit
+														),
+														2
+													)
+												: '—'}</td
+										>
 										<td class="px-1.5 text-[9.5px] font-mono text-[var(--text-secondary)]">
 											{#if w.curves_used}
 												<span class="rounded-xs bg-[var(--bg-subtle)] px-1 py-0.5 border border-[var(--border-hairline)]" title="Vshale: {w.curves_used.vsh}&#10;Porosity: {w.curves_used.phi}&#10;Saturation: {w.curves_used.sw}&#10;Perm: {w.curves_used.perm}&#10;SHF: {w.curves_used.shf || 'None'}">

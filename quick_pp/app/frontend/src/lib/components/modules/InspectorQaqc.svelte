@@ -485,15 +485,47 @@
 	}
 
 	function updateSpliceInterval(curve: string, bound: 'top' | 'bottom', input: HTMLInputElement) {
+		const rawVal = input.value === '' ? null : input.valueAsNumber;
+		const valM =
+			rawVal !== null && Number.isFinite(rawVal)
+				? Number(depthToMeters(rawVal, depthDisplay.unit).toFixed(4))
+				: null;
 		spliceIntervals = {
 			...spliceIntervals,
 			[curve]: {
 				top: spliceIntervals[curve]?.top ?? null,
 				bottom: spliceIntervals[curve]?.bottom ?? null,
-				[bound]: input.value === '' ? null : input.valueAsNumber
+				[bound]: valM
 			}
 		};
 	}
+
+	const spliceDepthBinding = {
+		get: () => Number(depthFromMeters(spliceDepth, depthDisplay.unit).toFixed(1)),
+		set: (val: number) => {
+			if (Number.isFinite(val)) {
+				spliceDepth = Number(depthToMeters(val, depthDisplay.unit).toFixed(2));
+			}
+		}
+	};
+
+	const spliceMaxGapBinding = {
+		get: () => Number(depthFromMeters(spliceMaxGapM, depthDisplay.unit).toFixed(1)),
+		set: (val: number) => {
+			if (Number.isFinite(val)) {
+				spliceMaxGapM = Number(depthToMeters(val, depthDisplay.unit).toFixed(2));
+			}
+		}
+	};
+
+	const depthShiftEditBinding = {
+		get: () => Number(depthFromMeters(editValue, depthDisplay.unit).toFixed(2)),
+		set: (val: number) => {
+			if (Number.isFinite(val)) {
+				editValue = Number(depthToMeters(val, depthDisplay.unit).toFixed(4));
+			}
+		}
+	};
 
 	function addSpliceRun(curveName?: string) {
 		const used = new Set(spliceRuns);
@@ -561,9 +593,13 @@
 				kind: 'splice'
 			};
 			const st = wellData.stats[target];
+			const topDisp =
+				st?.top != null ? fmtNum(depthFromMeters(st.top, depthDisplay.unit), 1) : '—';
+			const botDisp =
+				st?.bottom != null ? fmtNum(depthFromMeters(st.bottom, depthDisplay.unit), 1) : '—';
 			editStatusMsg = persist
-				? `Saved spliced curve ${target} (${st?.top ?? '—'}–${st?.bottom ?? '—'} m) ✓`
-				: `Spliced ${validCols.join(' + ')} → ${target} (${st?.top ?? '—'}–${st?.bottom ?? '—'} m)`;
+				? `Saved spliced curve ${target} (${topDisp}–${botDisp} ${depthDisplay.unit}) ✓`
+				: `Spliced ${validCols.join(' + ')} → ${target} (${topDisp}–${botDisp} ${depthDisplay.unit})`;
 		} catch (e: any) {
 			wellData.lastError = e?.message || 'Curve splice failed';
 		}
@@ -1902,7 +1938,7 @@
 						<option value="linear">Linear (a·X + b)</option>
 						<option value="clip">Clamp Range [Min, Max]</option>
 						<option value="null_outside">Nullify Outliers (NaN)</option>
-						<option value="depth_shift">Depth Shift (ΔDepth m)</option>
+						<option value="depth_shift">Depth Shift (ΔDepth {depthDisplay.unit})</option>
 						<option value="smooth">Moving Average Smooth</option>
 					</select>
 				</div>
@@ -2018,11 +2054,11 @@
 				{:else if editOp === 'depth_shift'}
 					<NumericScrubber
 						label="Depth Shift (+Down / −Up)"
-						bind:value={editValue}
-						unit="m"
-						min={-50}
-						max={50}
-						step={0.1}
+						bind:value={depthShiftEditBinding.get, depthShiftEditBinding.set}
+						unit={depthDisplay.unit}
+						min={depthDisplay.unit === 'ft' ? -160 : -50}
+						max={depthDisplay.unit === 'ft' ? 160 : 50}
+						step={depthDisplay.unit === 'ft' ? 0.5 : 0.1}
 						decimals={2}
 					/>
 				{:else if editOp === 'smooth'}
@@ -2105,8 +2141,9 @@
 
 						<div class="space-y-1.5">
 							<p class="text-[9.5px] text-[var(--text-muted)]">
-								Set inclusive depth limits in metres for each run. Leave blank for
-								the full interval.
+								Set inclusive depth limits in {depthDisplay.unit === 'ft'
+									? 'feet'
+									: 'metres'} for each run. Leave blank for the full interval.
 							</p>
 							{#each spliceRuns as runCol, idx (idx)}
 								{@const runSt = wellData.stats[runCol]}
@@ -2128,10 +2165,23 @@
 										{#each curveList as c (c)}
 											{@const cst = wellData.stats[c]}
 											<option value={c}>
-												{c} [{fmtNum(cst?.top, 1)}–{fmtNum(
-													cst?.bottom,
-													1
-												)}m]
+												{c} [{cst?.top != null
+													? fmtNum(
+															depthFromMeters(
+																cst.top,
+																depthDisplay.unit
+															),
+															1
+														)
+													: '—'}–{cst?.bottom != null
+													? fmtNum(
+															depthFromMeters(
+																cst.bottom,
+																depthDisplay.unit
+															),
+															1
+														)
+													: '—'}{depthDisplay.unit}]
 											</option>
 										{/each}
 									</select>
@@ -2163,7 +2213,23 @@
 										<span>
 											Interval: <strong
 												class="mono-num text-[var(--text-secondary)]"
-												>{fmtNum(runSt.top, 1)} – {fmtNum(runSt.bottom, 1)} m</strong
+												>{runSt.top != null
+													? fmtNum(
+															depthFromMeters(
+																runSt.top,
+																depthDisplay.unit
+															),
+															1
+														)
+													: '—'} – {runSt.bottom != null
+													? fmtNum(
+															depthFromMeters(
+																runSt.bottom,
+																depthDisplay.unit
+															),
+															1
+														)
+													: '—'} {depthDisplay.unit}</strong
 											>
 											({runSt.count} pts)
 										</span>
@@ -2180,9 +2246,16 @@
 										<input
 											type="number"
 											step="any"
-											aria-label={`Run ${idx + 1} top depth (m)`}
+											aria-label={`Run ${idx + 1} top depth (${depthDisplay.unit})`}
 											placeholder="Full"
-											value={spliceIntervals[runCol]?.top ?? ''}
+											value={spliceIntervals[runCol]?.top != null
+												? Number(
+														depthFromMeters(
+															spliceIntervals[runCol].top!,
+															depthDisplay.unit
+														).toFixed(2)
+													)
+												: ''}
 											oninput={(e) =>
 												updateSpliceInterval(
 													runCol,
@@ -2199,9 +2272,16 @@
 										<input
 											type="number"
 											step="any"
-											aria-label={`Run ${idx + 1} bottom depth (m)`}
+											aria-label={`Run ${idx + 1} bottom depth (${depthDisplay.unit})`}
 											placeholder="Full"
-											value={spliceIntervals[runCol]?.bottom ?? ''}
+											value={spliceIntervals[runCol]?.bottom != null
+												? Number(
+														depthFromMeters(
+															spliceIntervals[runCol].bottom!,
+															depthDisplay.unit
+														).toFixed(2)
+													)
+												: ''}
 											oninput={(e) =>
 												updateSpliceInterval(
 													runCol,
@@ -2226,10 +2306,23 @@
 								<div class="flex items-center justify-between text-blue-800">
 									<span>
 										Overlap: <strong class="mono-num"
-											>{fmtNum(spliceDiagnostics.overlapTop, 1)} – {fmtNum(
-												spliceDiagnostics.overlapBottom,
-												1
-											)} m</strong
+											>{spliceDiagnostics.overlapTop != null
+												? fmtNum(
+														depthFromMeters(
+															spliceDiagnostics.overlapTop,
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'} – {spliceDiagnostics.overlapBottom != null
+												? fmtNum(
+														depthFromMeters(
+															spliceDiagnostics.overlapBottom,
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'} {depthDisplay.unit}</strong
 										>
 										({spliceDiagnostics.overlapCount} pts)
 									</span>
@@ -2244,24 +2337,56 @@
 								<div class="flex items-center justify-between text-amber-800">
 									<span>
 										Unlogged Gap: <strong class="mono-num"
-											>{fmtNum(spliceDiagnostics.gapTop, 1)} – {fmtNum(
-												spliceDiagnostics.gapBottom,
-												1
-											)} m</strong
+											>{spliceDiagnostics.gapTop != null
+												? fmtNum(
+														depthFromMeters(
+															spliceDiagnostics.gapTop,
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'} – {spliceDiagnostics.gapBottom != null
+												? fmtNum(
+														depthFromMeters(
+															spliceDiagnostics.gapBottom,
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'} {depthDisplay.unit}</strong
 										>
 									</span>
 									<span class="mono-num font-semibold">
-										{fmtNum(spliceDiagnostics.gapSpan, 1)} m gap
+										{fmtNum(
+											depthFromMeters(
+												spliceDiagnostics.gapSpan,
+												depthDisplay.unit
+											),
+											1
+										)} {depthDisplay.unit} gap
 									</span>
 								</div>
 							{:else}
 								<div class="text-[var(--text-muted)]">
 									Combined Interval: <strong
 										class="mono-num text-[var(--text-secondary)]"
-										>{fmtNum(spliceDiagnostics.combinedTop, 1)} – {fmtNum(
-											spliceDiagnostics.combinedBottom,
-											1
-										)} m</strong
+										>{spliceDiagnostics.combinedTop != null
+											? fmtNum(
+													depthFromMeters(
+														spliceDiagnostics.combinedTop,
+														depthDisplay.unit
+													),
+													1
+												)
+											: '—'} – {spliceDiagnostics.combinedBottom != null
+											? fmtNum(
+													depthFromMeters(
+														spliceDiagnostics.combinedBottom,
+														depthDisplay.unit
+													),
+													1
+												)
+											: '—'} {depthDisplay.unit}</strong
 									>
 								</div>
 							{/if}
@@ -2289,11 +2414,11 @@
 						<div class="space-y-1">
 							<NumericScrubber
 								label="Splice Tie-In Depth"
-								bind:value={spliceDepth}
-								unit="m"
-								min={wellData.depthRange.min}
-								max={wellData.depthRange.max}
-								step={0.5}
+								bind:value={spliceDepthBinding.get, spliceDepthBinding.set}
+								unit={depthDisplay.unit}
+								min={depthFromMeters(wellData.depthRange.min, depthDisplay.unit)}
+								max={depthFromMeters(wellData.depthRange.max, depthDisplay.unit)}
+								step={depthDisplay.unit === 'ft' ? 1 : 0.5}
 								decimals={1}
 							/>
 							{#if spliceDiagnostics.hasOverlap}
@@ -2301,10 +2426,13 @@
 									class="flex items-center justify-between text-[9.5px] text-[var(--text-muted)]"
 								>
 									<span
-										>Uses shallow run ≤ {fmtNum(spliceDepth, 1)}m, deep run &gt; {fmtNum(
-											spliceDepth,
+										>Uses shallow run ≤ {fmtNum(
+											depthFromMeters(spliceDepth, depthDisplay.unit),
 											1
-										)}m</span
+										)}{depthDisplay.unit}, deep run &gt; {fmtNum(
+											depthFromMeters(spliceDepth, depthDisplay.unit),
+											1
+										)}{depthDisplay.unit}</span
 									>
 									<button
 										type="button"
@@ -2313,9 +2441,12 @@
 										class="mono-num font-semibold text-blue-700 hover:underline"
 									>
 										Midpoint ({fmtNum(
-											spliceDiagnostics.suggestedSpliceDepth,
+											depthFromMeters(
+												spliceDiagnostics.suggestedSpliceDepth,
+												depthDisplay.unit
+											),
 											1
-										)}m)
+										)}{depthDisplay.unit})
 									</button>
 								</div>
 							{/if}
@@ -2344,17 +2475,22 @@
 								bind:checked={spliceInterpGaps}
 								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 							/>
-							<span>Interpolate small gaps between runs (≤ {spliceMaxGapM} m)</span>
+							<span
+								>Interpolate small gaps between runs (≤ {fmtNum(
+									depthFromMeters(spliceMaxGapM, depthDisplay.unit),
+									1
+								)} {depthDisplay.unit})</span
+							>
 						</label>
 						{#if spliceInterpGaps}
 							<div class="pt-0.5 pl-5">
 								<NumericScrubber
 									label="Max Gap to Bridge"
-									bind:value={spliceMaxGapM}
-									unit="m"
-									min={0.5}
-									max={25.0}
-									step={0.5}
+									bind:value={spliceMaxGapBinding.get, spliceMaxGapBinding.set}
+									unit={depthDisplay.unit}
+									min={depthDisplay.unit === 'ft' ? 1 : 0.5}
+									max={depthDisplay.unit === 'ft' ? 80 : 25.0}
+									step={depthDisplay.unit === 'ft' ? 1 : 0.5}
 									decimals={1}
 								/>
 							</div>
@@ -2600,11 +2736,13 @@
 							<th class="px-1.5 font-semibold">Curve</th>
 							<th
 								class="px-1.5 text-right font-semibold"
-								title="Shallowest valid depth (m)">Top</th
+								title="Shallowest valid depth ({depthDisplay.unit})"
+								>Top ({depthDisplay.unit})</th
 							>
 							<th
 								class="px-1.5 text-right font-semibold"
-								title="Deepest valid depth (m)">Bottom</th
+								title="Deepest valid depth ({depthDisplay.unit})"
+								>Bottom ({depthDisplay.unit})</th
 							>
 							<th class="px-1.5 text-right font-semibold">Min</th>
 							<th class="px-1.5 text-right font-semibold">Max</th>
@@ -2633,7 +2771,7 @@
 										editorMode === 'splice' && spliceRuns.includes(c)}
 									<tr
 										onclick={() => (workbench.selectedQaqcCurve = c)}
-										title={`${c}: ${fmtNum(st?.top, 1)}–${fmtNum(st?.bottom, 1)} m (${st?.count ?? 0} valid samples)`}
+										title={`${c}: ${st?.top != null ? fmtNum(depthFromMeters(st.top, depthDisplay.unit), 1) : '—'}–${st?.bottom != null ? fmtNum(depthFromMeters(st.bottom, depthDisplay.unit), 1) : '—'} ${depthDisplay.unit} (${st?.count ?? 0} valid samples)`}
 										class="h-6 cursor-pointer transition-colors hover:bg-[var(--bg-subtle)] {isSelected
 											? 'bg-blue-50/90 font-semibold'
 											: inSplice
@@ -2699,12 +2837,25 @@
 										<td
 											class="mono-num px-1.5 text-right text-[var(--text-secondary)]"
 										>
-											{fmtNum(st?.top, 1)}
+											{st?.top != null
+												? fmtNum(
+														depthFromMeters(st.top, depthDisplay.unit),
+														1
+													)
+												: '—'}
 										</td>
 										<td
 											class="mono-num px-1.5 text-right text-[var(--text-secondary)]"
 										>
-											{fmtNum(st?.bottom, 1)}
+											{st?.bottom != null
+												? fmtNum(
+														depthFromMeters(
+															st.bottom,
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'}
 										</td>
 										<td class="mono-num px-1.5 text-right"
 											>{fmtNum(st?.min, 2)}</td
