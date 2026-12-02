@@ -19,6 +19,8 @@ export const SINGLE_DEPTH_WIDTH = 56;
 export const DUAL_DEPTH_WIDTH = 116;
 /** Width of the dedicated formation zone column placed between Depth and GR (CSS px). */
 export const ZONE_COLUMN_WIDTH = 80;
+/** Width of the slim dedicated perforation / DST rail placed between Zones and GR (CSS px). */
+export const PERF_COLUMN_WIDTH = 44;
 /** Width of exported static images in CSS px (before the DPI multiplier). */
 export const STATIC_EXPORT_WIDTH = 1280;
 export const PLOT_MARGIN = { t: 6, r: 8, b: 8 } as const;
@@ -290,71 +292,26 @@ export function computeZoneColumnLayout(
 	}
 
 	const labels: ZoneColumnLabel[] = [];
-	const placedPx: number[] = [];
+	const placedPx = chosen.length
+		? solvePava1D(
+				chosen.map((c) => c.topPx),
+				heightPx,
+				minGapPx,
+				padPx
+			)
+		: [];
 
-	if (chosen.length > 0) {
-		// Pool Adjacent Violators Algorithm (PAVA) on shifted targets z_k = topPx_k - k * minGapPx
-		const blocks: { sum: number; count: number; start: number; end: number }[] = [];
-		for (let k = 0; k < chosen.length; k++) {
-			blocks.push({
-				sum: chosen[k].topPx - k * minGapPx,
-				count: 1,
-				start: k,
-				end: k
-			});
-			while (blocks.length >= 2) {
-				const b = blocks[blocks.length - 1];
-				const a = blocks[blocks.length - 2];
-				if (a.sum / a.count > b.sum / b.count) {
-					a.sum += b.sum;
-					a.count += b.count;
-					a.end = b.end;
-					blocks.pop();
-				} else {
-					break;
-				}
-			}
-		}
-
-		for (const blk of blocks) {
-			const mean = blk.sum / blk.count;
-			for (let k = blk.start; k <= blk.end; k++) {
-				placedPx[k] = mean + k * minGapPx;
-			}
-		}
-
-		// Clamp into [padPx, heightPx - padPx] while maintaining >= minGapPx spacing
-		if (placedPx[0] < padPx) placedPx[0] = padPx;
-		for (let k = 1; k < placedPx.length; k++) {
-			if (placedPx[k] < placedPx[k - 1] + minGapPx) {
-				placedPx[k] = placedPx[k - 1] + minGapPx;
-			}
-		}
-		const maxY = heightPx - padPx;
-		if (placedPx[placedPx.length - 1] > maxY) {
-			placedPx[placedPx.length - 1] = maxY;
-			for (let k = placedPx.length - 2; k >= 0; k--) {
-				if (placedPx[k] > placedPx[k + 1] - minGapPx) {
-					placedPx[k] = placedPx[k + 1] - minGapPx;
-				}
-			}
-		}
-		for (let k = 0; k < placedPx.length; k++) {
-			placedPx[k] = Math.max(padPx, Math.min(maxY, placedPx[k]));
-		}
-
-		for (let k = 0; k < chosen.length; k++) {
-			const c = chosen[k];
-			const yPx = placedPx[k];
-			labels.push({
-				key: `zlbl_${c.idx}_${c.zone.topM}`,
-				name: c.zone.name,
-				tooltip: c.zone.tooltip,
-				topPct: c.topPct,
-				labelPct: (yPx / heightPx) * 100,
-				shifted: Math.abs(yPx - c.topPx) > 1.5
-			});
-		}
+	for (let k = 0; k < chosen.length; k++) {
+		const c = chosen[k];
+		const yPx = placedPx[k];
+		labels.push({
+			key: `zlbl_${c.idx}_${c.zone.topM}`,
+			name: c.zone.name,
+			tooltip: c.zone.tooltip,
+			topPct: c.topPct,
+			labelPct: (yPx / heightPx) * 100,
+			shifted: Math.abs(yPx - c.topPx) > 1.5
+		});
 	}
 
 	// If zoomed inside a zone (its top is above viewMin), show a subtle pinned header when space permits
@@ -374,6 +331,160 @@ export function computeZoneColumnLayout(
 	}
 
 	return { bands, lines, labels };
+}
+
+/** Shared 1D PAVA de-collision solver for sorted target pixel positions. */
+function solvePava1D(
+	targetsPx: readonly number[],
+	heightPx: number,
+	minGapPx: number,
+	padPx: number
+): number[] {
+	const n = targetsPx.length;
+	if (n === 0) return [];
+	const blocks: { sum: number; count: number; start: number; end: number }[] = [];
+	for (let k = 0; k < n; k++) {
+		blocks.push({ sum: targetsPx[k] - k * minGapPx, count: 1, start: k, end: k });
+		while (blocks.length >= 2) {
+			const b = blocks[blocks.length - 1];
+			const a = blocks[blocks.length - 2];
+			if (a.sum / a.count > b.sum / b.count) {
+				a.sum += b.sum;
+				a.count += b.count;
+				a.end = b.end;
+				blocks.pop();
+			} else {
+				break;
+			}
+		}
+	}
+	const placedPx = new Array<number>(n);
+	for (const blk of blocks) {
+		const mean = blk.sum / blk.count;
+		for (let k = blk.start; k <= blk.end; k++) {
+			placedPx[k] = mean + k * minGapPx;
+		}
+	}
+	if (placedPx[0] < padPx) placedPx[0] = padPx;
+	for (let k = 1; k < n; k++) {
+		if (placedPx[k] < placedPx[k - 1] + minGapPx) {
+			placedPx[k] = placedPx[k - 1] + minGapPx;
+		}
+	}
+	const maxY = heightPx - padPx;
+	if (placedPx[n - 1] > maxY) {
+		placedPx[n - 1] = maxY;
+		for (let k = n - 2; k >= 0; k--) {
+			if (placedPx[k] > placedPx[k + 1] - minGapPx) {
+				placedPx[k] = placedPx[k + 1] - minGapPx;
+			}
+		}
+	}
+	for (let k = 0; k < n; k++) {
+		placedPx[k] = Math.max(padPx, Math.min(maxY, placedPx[k]));
+	}
+	return placedPx;
+}
+
+export interface PlotPerfItem {
+	name: string;
+	/** Interval top depth in plot units (meters, in active index coordinates). */
+	topM: number;
+	/** Interval bottom depth in plot units (meters, in active index coordinates). */
+	botM: number;
+	/** Hover tooltip text (name, depth interval, thickness, description). */
+	tooltip: string;
+}
+
+export interface PerfColumnInterval {
+	key: string;
+	name: string;
+	tooltip: string;
+	/** Clipped interval top in % from the top of the plot (0..100). */
+	topPct: number;
+	/** Clipped interval height in % (0..100). */
+	heightPct: number;
+	/** Exact midpoint of the clipped interval in % (0..100). */
+	midPct: number;
+	/** De-collided label center in % (0..100). */
+	labelPct: number;
+	/** True when shifted vertically from midPct enough to draw a leader line. */
+	shifted: boolean;
+}
+
+export function computePerfColumnLayout(
+	perfs: readonly PlotPerfItem[],
+	range: readonly [number, number],
+	plotHeightPx: number,
+	opts?: { minGapPx?: number; padPx?: number }
+): PerfColumnInterval[] {
+	if (!perfs.length) return [];
+	const [d0, d1] = range;
+	if (!Number.isFinite(d0) || !Number.isFinite(d1) || d0 === d1) return [];
+	const viewMin = Math.min(d0, d1);
+	const viewMax = Math.max(d0, d1);
+	const span = viewMax - viewMin;
+	if (span <= 0) return [];
+
+	const heightPx = Math.max(40, Number.isFinite(plotHeightPx) ? plotHeightPx : 600);
+	const minGapPx = opts?.minGapPx ?? 14;
+	const padPx = Math.min(opts?.padPx ?? 8, heightPx * 0.2);
+
+	const visible: {
+		idx: number;
+		perf: PlotPerfItem;
+		topPct: number;
+		heightPct: number;
+		midPct: number;
+		midPx: number;
+	}[] = [];
+
+	for (let i = 0; i < perfs.length; i++) {
+		const p = perfs[i];
+		if (!Number.isFinite(p.topM) || !Number.isFinite(p.botM)) continue;
+		const topM = Math.min(p.topM, p.botM);
+		const botM = Math.max(p.topM, p.botM);
+		if (botM < viewMin || topM > viewMax) continue;
+		const cTop = Math.max(topM, viewMin);
+		const cBot = Math.min(botM, viewMax);
+		const topPct = ((cTop - viewMin) / span) * 100;
+		const rawHeightPct = ((cBot - cTop) / span) * 100;
+		const minBarPct = (2 / heightPx) * 100;
+		const heightPct = Math.min(100 - topPct, Math.max(rawHeightPct, minBarPct));
+		const midPct = Math.max(0, Math.min(100, topPct + heightPct / 2));
+		visible.push({
+			idx: i,
+			perf: p,
+			topPct,
+			heightPct,
+			midPct,
+			midPx: (midPct / 100) * heightPx
+		});
+	}
+
+	if (!visible.length) return [];
+	visible.sort((a, b) => a.midPx - b.midPx);
+
+	const placedPx = solvePava1D(
+		visible.map((v) => v.midPx),
+		heightPx,
+		minGapPx,
+		padPx
+	);
+
+	return visible.map((v, k) => {
+		const yPx = placedPx[k];
+		return {
+			key: `perf_${v.idx}_${v.perf.topM}`,
+			name: v.perf.name,
+			tooltip: v.perf.tooltip,
+			topPct: v.topPct,
+			heightPct: v.heightPct,
+			midPct: v.midPct,
+			labelPct: (yPx / heightPx) * 100,
+			shifted: Math.abs(yPx - v.midPx) > 1.5
+		};
+	});
 }
 
 /**
@@ -452,14 +563,19 @@ export function buildGutterDecor(
 	dual: boolean,
 	depthTrackWidth: number,
 	zoneLayout?: ZoneColumnLayout | null,
-	zoneTrackWidth = 0
+	zoneTrackWidth = 0,
+	perfLayout?: readonly PerfColumnInterval[] | null,
+	perfTrackWidth = 0
 ): { shapes: any[]; annotations: any[] } {
 	const shapes: any[] = [];
 	const annotations: any[] = [];
-	const totalWidth = depthTrackWidth + zoneTrackWidth;
-	// Right edge of the depth track in pixel coordinates relative to paper x=0 (left edge of Track 1)
-	const depthRight = -zoneTrackWidth;
+	const totalWidth = depthTrackWidth + zoneTrackWidth + perfTrackWidth;
+	// Pixel coordinates relative to paper x=0 (left edge of Track 1 / GR)
 	const depthLeft = -totalWidth;
+	const depthRight = -(zoneTrackWidth + perfTrackWidth);
+	const zoneLeft = depthRight;
+	const zoneRight = -perfTrackWidth;
+	const perfLeft = -perfTrackWidth;
 
 	// pct is measured from the top of the plot area; paper y = 1 at the top.
 	const yOf = (pct: number) => 1 - pct / 100;
@@ -598,7 +714,7 @@ export function buildGutterDecor(
 		}
 	}
 
-	// Dedicated formation zones column (between Depth and GR)
+	// Dedicated formation zones column (between Depth and PERF/GR)
 	if (zoneTrackWidth > 0 && zoneLayout) {
 		// Divider between Depth and Zones
 		shapes.push({
@@ -607,8 +723,8 @@ export function buildGutterDecor(
 			yref: 'paper',
 			xsizemode: 'pixel',
 			xanchor: 0,
-			x0: depthRight,
-			x1: depthRight,
+			x0: zoneLeft,
+			x1: zoneLeft,
 			y0: 0,
 			y1: 1,
 			line: { color: '#CBD5E1', width: 1 },
@@ -623,8 +739,8 @@ export function buildGutterDecor(
 				yref: 'paper',
 				xsizemode: 'pixel',
 				xanchor: 0,
-				x0: depthRight,
-				x1: 0,
+				x0: zoneLeft,
+				x1: zoneRight,
 				y0: yOf(b.topPct + b.heightPct),
 				y1: yOf(b.topPct),
 				fillcolor: b.color,
@@ -635,7 +751,10 @@ export function buildGutterDecor(
 
 		// Dashed blue horizon lines matching the track top lines
 		for (const pct of zoneLayout.lines) {
-			shapes.push(line(depthRight, 0, pct, 'rgba(37, 99, 235, 0.72)', 1, 'dash'));
+			shapes.push(line(zoneLeft, zoneRight, pct, 'rgba(37, 99, 235, 0.72)', 1, 'dash'));
+			if (perfTrackWidth > 0) {
+				shapes.push(line(perfLeft, 0, pct, 'rgba(37, 99, 235, 0.42)', 1, 'dash'));
+			}
 		}
 
 		// De-collided zone name labels + crisp ticks / leader lines to exact top depth
@@ -643,10 +762,18 @@ export function buildGutterDecor(
 			if (!lbl.pinned) {
 				if (lbl.shifted) {
 					shapes.push(
-						line(-9, 0, lbl.labelPct, 'rgba(37, 99, 235, 0.75)', 0.9, 'solid', lbl.topPct)
+						line(
+							zoneRight - 9,
+							zoneRight,
+							lbl.labelPct,
+							'rgba(37, 99, 235, 0.75)',
+							0.9,
+							'solid',
+							lbl.topPct
+						)
 					);
 				} else {
-					shapes.push(line(-5, 0, lbl.topPct, 'rgba(37, 99, 235, 0.9)', 1.2));
+					shapes.push(line(zoneRight - 5, zoneRight, lbl.topPct, 'rgba(37, 99, 235, 0.9)', 1.2));
 				}
 			}
 			annotations.push({
@@ -656,7 +783,7 @@ export function buildGutterDecor(
 				y: yOf(lbl.labelPct),
 				xanchor: 'left',
 				yanchor: 'middle',
-				xshift: depthRight + 4,
+				xshift: zoneLeft + 4,
 				text: truncateZoneName(lbl.name, 12),
 				showarrow: false,
 				font: {
@@ -667,6 +794,85 @@ export function buildGutterDecor(
 				bgcolor: 'rgba(255, 255, 255, 0.78)',
 				borderwidth: 0,
 				borderpad: 0.5
+			});
+		}
+	}
+
+	// Dedicated slim perforation / DST rail (between Zones and GR)
+	if (perfTrackWidth > 0 && perfLayout) {
+		shapes.push({
+			type: 'line',
+			xref: 'paper',
+			yref: 'paper',
+			xsizemode: 'pixel',
+			xanchor: 0,
+			x0: perfLeft,
+			x1: perfLeft,
+			y0: 0,
+			y1: 1,
+			line: { color: '#CBD5E1', width: 1 },
+			layer: 'above'
+		});
+
+		for (const p of perfLayout) {
+			const botPct = Math.min(100, p.topPct + p.heightPct);
+			// Soft orange tint spanning the rail width for the interval
+			shapes.push({
+				type: 'rect',
+				xref: 'paper',
+				yref: 'paper',
+				xsizemode: 'pixel',
+				xanchor: 0,
+				x0: perfLeft,
+				x1: 0,
+				y0: yOf(botPct),
+				y1: yOf(p.topPct),
+				fillcolor: 'rgba(234, 88, 12, 0.08)',
+				line: { width: 0 },
+				layer: 'below'
+			});
+			// Crisp vertical orange perf/DST bar along right edge of rail
+			shapes.push({
+				type: 'rect',
+				xref: 'paper',
+				yref: 'paper',
+				xsizemode: 'pixel',
+				xanchor: 0,
+				x0: -5,
+				x1: 0,
+				y0: yOf(botPct),
+				y1: yOf(p.topPct),
+				fillcolor: '#EA580C',
+				line: { color: '#9A3412', width: 0.5 },
+				layer: 'above'
+			});
+			// Top & bottom cap ticks
+			shapes.push(line(-8, 0, p.topPct, '#9A3412', 0.9));
+			shapes.push(line(-8, 0, botPct, '#9A3412', 0.9));
+			if (p.shifted) {
+				shapes.push(
+					line(-9, -5, p.labelPct, 'rgba(234, 88, 12, 0.85)', 0.9, 'solid', p.midPct)
+				);
+			}
+			annotations.push({
+				xref: 'paper',
+				yref: 'paper',
+				x: 0,
+				y: yOf(p.labelPct),
+				xanchor: 'left',
+				yanchor: 'middle',
+				xshift: perfLeft + 3,
+				text: truncateZoneName(p.name, 6),
+				showarrow: false,
+				font: {
+					family: 'JetBrains Mono, monospace',
+					size: 8,
+					color: '#9A3412'
+				},
+				bgcolor: 'rgba(255, 247, 237, 0.92)',
+				bordercolor: '#FDBA74',
+				borderwidth: 0.75,
+				borderpad: 0.75
 			});
 		}
 	}
@@ -955,10 +1161,13 @@ export interface InteractiveGutterConfig {
 	showDualDepth: boolean;
 	depthTrackWidth: number;
 	zoneTrackWidth: number;
+	perfTrackWidth?: number;
 	/** Simplified monotonic [md, tvdss] pairs in meters (used when showDualDepth is true). */
 	mdTvdssPairs: [number, number][];
 	/** Formation zones sorted by plot depth (meters, in active index coordinates). */
 	zones: PlotZoneItem[];
+	/** Perforation / DST intervals sorted by plot depth (meters, in active index coordinates). */
+	perfs?: PlotPerfItem[];
 }
 
 export function buildInteractiveHtml(opts: {
@@ -987,18 +1196,26 @@ export function buildInteractiveHtml(opts: {
 	} = opts;
 	const figure = safeJson({ data, layout });
 	const gutterJson = safeJson(
-		gutter ?? {
-			unit: 'm',
-			effectiveDepthIndex: 'MD',
-			showDualDepth: false,
-			depthTrackWidth: SINGLE_DEPTH_WIDTH,
-			zoneTrackWidth: 0,
-			mdTvdssPairs: [],
-			zones: []
-		}
+		gutter
+			? {
+					...gutter,
+					perfTrackWidth: gutter.perfTrackWidth ?? 0,
+					perfs: gutter.perfs ?? []
+				}
+			: {
+					unit: 'm',
+					effectiveDepthIndex: 'MD',
+					showDualDepth: false,
+					depthTrackWidth: SINGLE_DEPTH_WIDTH,
+					zoneTrackWidth: 0,
+					perfTrackWidth: 0,
+					mdTvdssPairs: [],
+					zones: [],
+					perfs: []
+				}
 	);
 	const gutterWidth = gutter
-		? gutter.depthTrackWidth + gutter.zoneTrackWidth
+		? gutter.depthTrackWidth + gutter.zoneTrackWidth + (gutter.perfTrackWidth ?? 0)
 		: SINGLE_DEPTH_WIDTH;
 	const plotly = plotlySource.replace(/<\/script/gi, '<\\/script');
 	return `<!doctype html>
@@ -1046,6 +1263,18 @@ html, body { margin: 0; background: #f1f5f9; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   padding: 0 2px; border-radius: 2px;
   background: rgba(255, 255, 255, 0.8);
+  pointer-events: auto;
+  cursor: default;
+}
+#qpp-gutter .qpp-plabel {
+  position: absolute; left: 2px; right: 7px;
+  transform: translateY(-50%);
+  font-size: 8px; font-weight: 700; line-height: 1.05;
+  color: #9a3412;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  padding: 0 2px; border-radius: 2px;
+  background: rgba(255, 247, 237, 0.94);
+  border: 1px solid #fdba74;
   pointer-events: auto;
   cursor: default;
 }
@@ -1213,6 +1442,74 @@ ${headerBlock.outerHTML}
     return { bands: bands, lines: lines, labels: labels };
   }
 
+  function solvePava(targets, h, minGap, pad) {
+    var n = targets.length;
+    if (!n) return [];
+    var blks = [];
+    for (var k = 0; k < n; k++) {
+      blks.push({ sum: targets[k] - k * minGap, count: 1, start: k, end: k });
+      while (blks.length >= 2) {
+        var b = blks[blks.length - 1], a = blks[blks.length - 2];
+        if (a.sum / a.count > b.sum / b.count) {
+          a.sum += b.sum; a.count += b.count; a.end = b.end; blks.pop();
+        } else break;
+      }
+    }
+    var placed = [];
+    for (var bi = 0; bi < blks.length; bi++) {
+      var mean = blks[bi].sum / blks[bi].count;
+      for (var k = blks[bi].start; k <= blks[bi].end; k++) placed[k] = mean + k * minGap;
+    }
+    if (placed[0] < pad) placed[0] = pad;
+    for (var k = 1; k < n; k++) {
+      if (placed[k] < placed[k - 1] + minGap) placed[k] = placed[k - 1] + minGap;
+    }
+    var maxY = h - pad;
+    if (placed[n - 1] > maxY) {
+      placed[n - 1] = maxY;
+      for (var k = n - 2; k >= 0; k--) {
+        if (placed[k] > placed[k + 1] - minGap) placed[k] = placed[k + 1] - minGap;
+      }
+    }
+    for (var k = 0; k < n; k++) placed[k] = Math.max(pad, Math.min(maxY, placed[k]));
+    return placed;
+  }
+
+  function computePerfs(viewMin, viewMax, heightPx) {
+    var perfs = cfg.perfs || [];
+    var span = viewMax - viewMin;
+    if (!perfs.length || span <= 0) return [];
+    var h = Math.max(40, heightPx);
+    var minGap = 14, pad = Math.min(8, h * 0.2);
+    var vis = [];
+    for (var i = 0; i < perfs.length; i++) {
+      var p = perfs[i];
+      var t = Math.min(p.topM, p.botM), b = Math.max(p.topM, p.botM);
+      if (b < viewMin || t > viewMax) continue;
+      var cT = Math.max(t, viewMin), cB = Math.min(b, viewMax);
+      var topPct = ((cT - viewMin) / span) * 100;
+      var hp = Math.min(100 - topPct, Math.max(((cB - cT) / span) * 100, (2 / h) * 100));
+      var midPct = Math.max(0, Math.min(100, topPct + hp / 2));
+      vis.push({ perf: p, topPct: topPct, heightPct: hp, midPct: midPct, midPx: (midPct / 100) * h });
+    }
+    if (!vis.length) return [];
+    vis.sort(function (a, b) { return a.midPx - b.midPx; });
+    var placed = solvePava(vis.map(function (v) { return v.midPx; }), h, minGap, pad);
+    var out = [];
+    for (var k = 0; k < vis.length; k++) {
+      out.push({
+        name: vis[k].perf.name,
+        tooltip: vis[k].perf.tooltip,
+        topPct: vis[k].topPct,
+        heightPct: vis[k].heightPct,
+        midPct: vis[k].midPct,
+        labelPct: (placed[k] / h) * 100,
+        shifted: Math.abs(placed[k] - vis[k].midPx) > 1.5
+      });
+    }
+    return out;
+  }
+
   var gutterEl = document.getElementById('qpp-gutter');
   var plotEl = document.getElementById('qpp-plot');
   var syncingAxis = false;
@@ -1291,9 +1588,9 @@ ${headerBlock.outerHTML}
       html += '<div class="qpp-col" style="left:0;width:' + dw + 'px;">' + primHtml + '</div>';
     }
 
-    if (cfg.zoneTrackWidth > 0) {
-      var zw = cfg.zoneTrackWidth;
-      var zl = computeZones(viewMin, viewMax, plotH);
+    var zw = cfg.zoneTrackWidth || 0;
+    var zl = zw > 0 ? computeZones(viewMin, viewMax, plotH) : { bands: [], lines: [], labels: [] };
+    if (zw > 0) {
       var zHtml = '';
       for (var bi = 0; bi < zl.bands.length; bi++) {
         var b = zl.bands[bi];
@@ -1320,6 +1617,31 @@ ${headerBlock.outerHTML}
         zHtml += '<svg width="' + zw + '" height="' + Math.round(plotH) + '" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;">' + svgLines + '</svg>';
       }
       html += '<div class="qpp-col" style="left:' + dw + 'px;width:' + zw + 'px;border-left:1px solid #cbd5e1;">' + zHtml + '</div>';
+    }
+
+    var pw = cfg.perfTrackWidth || 0;
+    if (pw > 0) {
+      var pl = computePerfs(viewMin, viewMax, plotH);
+      var pHtml = '';
+      for (var li = 0; li < zl.lines.length; li++) {
+        pHtml += '<div style="position:absolute;left:0;right:0;top:' + zl.lines[li] + '%;border-top:1px dashed rgba(37,99,235,0.42);"></div>';
+      }
+      var pSvg = '';
+      for (var pi = 0; pi < pl.length; pi++) {
+        var pv = pl[pi];
+        pHtml += '<div style="position:absolute;left:0;right:0;top:' + pv.topPct + '%;height:' + pv.heightPct + '%;background:rgba(234,88,12,0.08);"></div>';
+        pHtml += '<div title="' + esc(pv.tooltip) + '" style="position:absolute;right:0;width:5px;top:' + pv.topPct + '%;height:' + pv.heightPct + '%;background:#ea580c;border-top:1px solid #9a3412;border-bottom:1px solid #9a3412;border-left:0.5px solid #9a3412;box-sizing:border-box;pointer-events:auto;"></div>';
+        if (pv.shifted) {
+          var py1 = (pv.labelPct / 100) * plotH;
+          var py2 = (pv.midPct / 100) * plotH;
+          pSvg += '<line x1="' + (pw - 8) + '" y1="' + py1.toFixed(1) + '" x2="' + (pw - 5) + '" y2="' + py2.toFixed(1) + '" stroke="rgba(234,88,12,0.85)" stroke-width="0.9"/>';
+        }
+        pHtml += '<div class="qpp-plabel" title="' + esc(pv.tooltip) + '" style="top:' + pv.labelPct + '%;">' + esc(pv.name) + '</div>';
+      }
+      if (pSvg) {
+        pHtml += '<svg width="' + pw + '" height="' + Math.round(plotH) + '" style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none;overflow:visible;">' + pSvg + '</svg>';
+      }
+      html += '<div class="qpp-col" style="left:' + (dw + zw) + 'px;width:' + pw + 'px;border-left:1px solid #cbd5e1;">' + pHtml + '</div>';
     }
 
     gutterEl.innerHTML = html;

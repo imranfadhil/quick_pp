@@ -794,13 +794,12 @@
 					</div>
 
 					<p class="text-[10px] text-[var(--text-secondary)]">
-						Archie, Waxman-Smits and Dual Water are evaluated on PHIT and return SWT. Simandoux
-						and Indonesian are evaluated on PHIE and return SWE natively; they are mapped to SWT
-						on the PHIT basis so HCPV is preserved. SWE is the default saturation basis (PHIE /
-						SWE); choose Total (PHIT / SWT) in the Saturation Basis switch. The basis sets the
-						curves used for fluid-typing cutoffs, manual override values, the saturation track,
-						the model comparison plot, the reservoir summary and volumetrics. Cutoff values are
-						defined on the chosen basis and are never converted automatically. PHIE is required.
+						Archie, Waxman-Smits and Dual Water evaluate natively on PHIT and output SWT;
+						Simandoux and Indonesian evaluate natively on PHIE and output SWE. Track 8 displays
+						the active model's native curve (SWT or SWE), and the Saturation Comparison plot
+						shows each model's native curve side by side. Both SWT and SWE are saved via HCPV
+						conservation (φ_t·(1−Swt) = φ_e·(1−Swe)) so Reservoir Summary, Volumetrics and
+						Reports can apply cutoffs on either the PHIE/SWE or PHIT/SWT pair.
 					</p>
 
 					<div class="grid grid-cols-2 gap-2 text-[10px]">

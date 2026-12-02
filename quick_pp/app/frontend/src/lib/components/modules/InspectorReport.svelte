@@ -34,8 +34,8 @@
 	let isRunningPreCheck = $state(false);
 
 	let isSingleWell = $derived(workbench.scope === 'single-well');
-	// Report cut-offs apply to the saturation basis chosen in the Saturation step.
-	let satB = $derived(satBasisCurves(workbench.saturationParams.satBasis));
+	// Report cut-offs use the Reservoir Summary cutoff pair (PHIE/SWE or PHIT/SWT).
+	let satB = $derived(satBasisCurves(workbench.resSumParams.satBasis));
 	let activeCfg = $derived(
 		isSingleWell ? workbench.singleWellReportConfig : workbench.reportConfig
 	);
@@ -182,7 +182,7 @@
 				model_params: buildReportModelParams(),
 				sections: activeCfg.sections,
 				cutoffs: activeCfg.cutoffs,
-				sat_basis: normalizeSatBasis(workbench.saturationParams.satBasis),
+				sat_basis: normalizeSatBasis(workbench.resSumParams.satBasis),
 				include_ai_commentary: withAi
 			};
 
@@ -470,6 +470,32 @@
 						report.
 					</div>
 				{/if}
+			</div>
+
+			<div
+				class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
+			>
+				<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
+					<span class="text-[var(--text-primary)]">Cutoff Pair</span>
+					<span class="mono-num text-[var(--text-muted)]">
+						{satB.phi} / {satB.sw}
+					</span>
+				</div>
+				<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+					{#each [['effective', 'Effective · PHIE / SWE'], ['total', 'Total · PHIT / SWT']] as [bKey, bLbl]}
+						<button
+							type="button"
+							class="flex-1 px-1.5 py-0.5 text-[10px] font-semibold transition-colors {normalizeSatBasis(
+								workbench.resSumParams.satBasis
+							) === bKey
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+							onclick={() => {
+								workbench.resSumParams.satBasis = bKey as 'effective' | 'total';
+							}}>{bLbl}</button
+						>
+					{/each}
+				</div>
 			</div>
 
 			<NumericScrubber

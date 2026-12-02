@@ -106,7 +106,7 @@ test('inspection boxes show available HC-corrected values only when the overlay 
 		assert.match(track2, />RXO<[\s\S]*?4\.25/);
 		assert.match(track2, />RXO_EST<[\s\S]*?4\.10/);
 
-		// Track 5 & Track 8 should show PHIT/PHIE and SWT/SWE cleanly without (QC) remarks
+		// Track 5 shows PHIT/PHIE without (QC); Track 8 shows only the active model's curve (SWT or SWE)
 		wellData.curves = {
 			DEPT: [1000, 1050, 1100],
 			PHIT: [0.22, 0.25, 0.18],
@@ -115,15 +115,24 @@ test('inspection boxes show available HC-corrected values only when the overlay 
 			SWE: [0.32, 0.24, 0.5]
 		};
 		workbench.cursorDepth = 1050;
-		const satHtml = render(LogTrackCanvas).body;
-		assert.match(satHtml, /SWT\/SWE/);
-		assert.doesNotMatch(satHtml, /\(QC\)/);
-		const poroTrackBox = satHtml.slice(satHtml.indexOf('T5 · PORO'), satHtml.indexOf('T6 · PERM'));
+		workbench.saturationParams.method = 'waxman_smits';
+		const swtHtml = render(LogTrackCanvas).body;
+		assert.match(swtHtml, /◄ SWT</);
+		assert.doesNotMatch(swtHtml, /\(QC\)/);
+		const poroTrackBox = swtHtml.slice(swtHtml.indexOf('T5 · PORO'), swtHtml.indexOf('T6 · PERM'));
 		assert.match(poroTrackBox, />PHIT<[\s\S]*?0\.250/);
 		assert.match(poroTrackBox, />PHIE<[\s\S]*?0\.210/);
-		const satTrackBox = satHtml.slice(satHtml.indexOf('T8 · SAT'));
-		assert.match(satTrackBox, />SWT<[\s\S]*?0\.350/);
-		assert.match(satTrackBox, />SWE<[\s\S]*?0\.240/);
+		const swtTrackBox = swtHtml.slice(swtHtml.indexOf('T8 · SAT'));
+		assert.match(swtTrackBox, />SWT<[\s\S]*?0\.350/);
+		assert.doesNotMatch(swtTrackBox, />SWE</);
+
+		workbench.saturationParams.method = 'indonesian';
+		const sweHtml = render(LogTrackCanvas).body;
+		assert.match(sweHtml, /◄ SWE</);
+		assert.doesNotMatch(sweHtml, /\(QC\)/);
+		const sweTrackBox = sweHtml.slice(sweHtml.indexOf('T8 · SAT'));
+		assert.match(sweTrackBox, />SWE<[\s\S]*?0\.240/);
+		assert.doesNotMatch(sweTrackBox, />SWT</);
 	} finally {
 		await server.close();
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;

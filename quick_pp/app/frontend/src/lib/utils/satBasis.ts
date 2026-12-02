@@ -6,6 +6,12 @@
  * return the exact curve for the basis and never fall back to the other one.
  */
 export type SatBasis = 'effective' | 'total';
+export type SaturationMethod =
+	| 'archie'
+	| 'waxman_smits'
+	| 'simandoux'
+	| 'indonesian'
+	| 'dual_water';
 
 export interface SatBasisCurves {
 	basis: SatBasis;
@@ -13,7 +19,7 @@ export interface SatBasisCurves {
 	phi: 'PHIE' | 'PHIT';
 	/** Water-saturation curve mnemonic for this basis. */
 	sw: 'SWE' | 'SWT';
-	/** The curves of the opposite basis (used for the dashed comparison overlay). */
+	/** The curves of the opposite basis. */
 	otherPhi: 'PHIE' | 'PHIT';
 	otherSw: 'SWE' | 'SWT';
 	phiLabel: string;
@@ -23,6 +29,22 @@ export interface SatBasisCurves {
 
 export function normalizeSatBasis(value: unknown): SatBasis {
 	return value === 'total' ? 'total' : 'effective';
+}
+
+/**
+ * Native porosity/saturation basis of each resistivity saturation model:
+ * - Simandoux & Indonesian evaluate on effective porosity (PHIE -> SWE).
+ * - Archie, Waxman-Smits & Dual Water evaluate on total porosity (PHIT -> SWT).
+ */
+export function satBasisForMethod(method: unknown): SatBasis {
+	const m = String(method ?? '')
+		.trim()
+		.toLowerCase();
+	return m === 'simandoux' || m === 'indonesian' ? 'effective' : 'total';
+}
+
+export function satCurvesForMethod(method: unknown): SatBasisCurves {
+	return satBasisCurves(satBasisForMethod(method));
 }
 
 export function satBasisCurves(value: unknown): SatBasisCurves {

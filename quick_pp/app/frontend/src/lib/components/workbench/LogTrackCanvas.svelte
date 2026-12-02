@@ -5,7 +5,7 @@
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
-	import { satBasisCurves } from '$lib/utils/satBasis';
+	import { satCurvesForMethod } from '$lib/utils/satBasis';
 	import { findActiveOverrideAtDepth } from '$lib/utils/manualOverrides';
 	import {
 		GR_EARTH_SHADE_BANDS,
@@ -37,6 +37,7 @@
 	import { authState } from '$lib/state/auth.svelte';
 	import {
 		DUAL_DEPTH_WIDTH,
+		PERF_COLUMN_WIDTH,
 		PLOT_MARGIN,
 		SINGLE_DEPTH_WIDTH,
 		STATIC_EXPORT_WIDTH,
@@ -48,6 +49,7 @@
 		buildInteractiveHtml,
 		collectPageCss,
 		composeStaticPng,
+		computePerfColumnLayout,
 		computeStaticSize,
 		computeZoneColumnLayout,
 		downloadBlob,
@@ -58,6 +60,7 @@
 		scaleDepthStep,
 		simplifyDepthPairs,
 		type ExportRequest,
+		type PlotPerfItem,
 		type PlotZoneItem
 	} from '$lib/utils/wellPlotExport';
 	import type { DepthTickFn } from '$lib/utils/wellPlotExport';
@@ -220,9 +223,13 @@
 
 	let showDualDepth = $derived(hasTvdss && showTvdssTrack);
 	let showZoneColumn = $derived(wellData.tops.length > 0);
+	let showPerfColumn = $derived(
+		wellData.perforations.some((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
+	);
 	let depthTrackWidth = $derived(showDualDepth ? DUAL_DEPTH_WIDTH : SINGLE_DEPTH_WIDTH);
 	let zoneTrackWidth = $derived(showZoneColumn ? ZONE_COLUMN_WIDTH : 0);
-	let depthGutterWidth = $derived(depthTrackWidth + zoneTrackWidth);
+	let perfTrackWidth = $derived(showPerfColumn ? PERF_COLUMN_WIDTH : 0);
+	let depthGutterWidth = $derived(depthTrackWidth + zoneTrackWidth + perfTrackWidth);
 
 	// Track actual Plotly plot area left/right/height insets for pixel-accurate header & overlay alignment
 	let plotAreaLeft = $state(SINGLE_DEPTH_WIDTH);
@@ -450,12 +457,13 @@
 			(dlr && dlr.some((v) => typeof v === 'number' && Number.isFinite(v)))
 		);
 	});
+	let activeModelSat = $derived(satCurvesForMethod(workbench.saturationParams.method));
 	let hasFluidCurves = $derived.by(() => {
 		void wellData.curves;
 		const hasHc = ['VOIL', 'VGAS'].some((m) =>
 			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
 		);
-		const hasSw = [satBasisCurves(workbench.saturationParams.satBasis).sw].some((m) =>
+		const hasSw = ['SWT', activeModelSat.sw].some((m) =>
 			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
 		);
 		return hasHc || hasSw;
@@ -2937,24 +2945,23 @@
 		}
 
 		// Track 8 (xaxis8): Fluid Saturation (1.0 -> 0.0).
-		// Visual convention matches Track 5 (PHIT solid, PHIE dashed): SWT is always solid and drives
-		// the water & hydrocarbon phase fills; SWE is always dashed on top.
-		const satB = satBasisCurves(workbench.saturationParams.satBasis);
-		const swt = pick('SWT');
-		const swe = pick('SWE');
-		if (swt.some((v) => v !== null)) {
-			const swtDec = decimateSvg(swt);
-			const swtClamped = swtDec.map((v) =>
+		// Plots only the single active curve for the chosen saturation model (SWT for Archie/Waxman-Smits/Dual Water;
+		// SWE for Simandoux/Indonesian), with water & hydrocarbon phase fills anchored to that curve.
+		const satB = satCurvesForMethod(workbench.saturationParams.method);
+		const swActive = pick(satB.sw);
+		if (swActive.some((v) => v !== null)) {
+			const swDec = decimateSvg(swActive);
+			const swClamped = swDec.map((v) =>
 				v !== null && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : null
 			);
 
-			// Fluid Phase Shading (Gas: Red, Oil: Green, Unconfirmed: Amber) from SWT to 1.0
-			// Bridge single-sample dropout holes in flags where SWT <= 0.65 to maintain smooth visual fills
+			// Fluid Phase Shading (Gas: Red, Oil: Green, Unconfirmed: Amber) from active Sw to 1.0
+			// Bridge single-sample dropout holes in flags where Sw <= 0.65 to maintain smooth visual fills
 			const bridgeFlagDropouts = (flags: (number | null)[]) => {
 				const res = [...flags];
 				for (let i = 1; i < res.length - 1; i++) {
 					if (res[i] !== 1 && res[i - 1] === 1 && res[i + 1] === 1) {
-						const sw = swtClamped[i];
+						const sw = swClamped[i];
 						if (sw !== null && sw <= 0.65) {
 							res[i] = 1;
 						}
@@ -2967,8 +2974,8 @@
 			const uncFlagDec = bridgeFlagDropouts(decimateSvg(pick('UNC_FLAG')));
 
 			if (gasFlagDec.some((v) => v === 1)) {
-				const gasBase = swtClamped.map((_, i) => (gasFlagDec[i] === 1 ? 1.0 : null));
-				const gasTop = swtClamped.map((sw, i) =>
+				const gasBase = swClamped.map((_, i) => (gasFlagDec[i] === 1 ? 1.0 : null));
+				const gasTop = swClamped.map((sw, i) =>
 					gasFlagDec[i] === 1 && sw !== null ? sw : null
 				);
 				const gasPinched = buildPairPinchedFill(gasBase, gasTop, svgDepth, 1.0);
@@ -3001,8 +3008,8 @@
 			}
 
 			if (oilFlagDec.some((v) => v === 1)) {
-				const oilBase = swtClamped.map((_, i) => (oilFlagDec[i] === 1 ? 1.0 : null));
-				const oilTop = swtClamped.map((sw, i) =>
+				const oilBase = swClamped.map((_, i) => (oilFlagDec[i] === 1 ? 1.0 : null));
+				const oilTop = swClamped.map((sw, i) =>
 					oilFlagDec[i] === 1 && sw !== null ? sw : null
 				);
 				const oilPinched = buildPairPinchedFill(oilBase, oilTop, svgDepth, 1.0);
@@ -3035,8 +3042,8 @@
 			}
 
 			if (uncFlagDec.some((v) => v === 1)) {
-				const uncBase = swtClamped.map((_, i) => (uncFlagDec[i] === 1 ? 1.0 : null));
-				const uncTop = swtClamped.map((sw, i) =>
+				const uncBase = swClamped.map((_, i) => (uncFlagDec[i] === 1 ? 1.0 : null));
+				const uncTop = swClamped.map((sw, i) =>
 					uncFlagDec[i] === 1 && sw !== null ? sw : null
 				);
 				const uncPinched = buildPairPinchedFill(uncBase, uncTop, svgDepth, 1.0);
@@ -3068,13 +3075,13 @@
 				});
 			}
 
-			const swtPinched = buildZeroPinchedFill(swtClamped, svgDepth, 0);
+			const swPinched = buildZeroPinchedFill(swClamped, svgDepth, 0);
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
 				name: 'SW_FILL',
-				x: swtPinched.x,
-				y: swtPinched.y,
+				x: swPinched.x,
+				y: swPinched.y,
 				xaxis: 'x8',
 				yaxis: 'y',
 				fill: 'tozerox',
@@ -3086,26 +3093,13 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SWT',
-				x: swtDec,
+				name: satB.sw,
+				x: swDec,
 				y: svgDepth,
 				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.water, width: 1.5 },
-				hovertemplate: 'SWT: %{x:.3f} v/v<extra></extra>'
-			});
-		}
-		if (swe.some((v) => v !== null)) {
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: 'SWE',
-				x: decimateSvg(swe),
-				y: svgDepth,
-				xaxis: 'x8',
-				yaxis: 'y',
-				line: { color: PETRO_COLORS.water, width: 1.2, dash: '4px,3px' },
-				hovertemplate: 'SWE: %{x:.3f} v/v<extra></extra>'
+				hovertemplate: `${satB.sw}: %{x:.3f} v/v<extra></extra>`
 			});
 		}
 		// Block log on the active basis only; the other basis block log is not drawn.
@@ -3312,7 +3306,8 @@
 			});
 		}
 
-		// Perforation intervals: translucent band across all tracks + hoverable perf-gun strip on Track 1 left edge
+		// Perforation / DST intervals: subtle translucent tint across all tracks
+		// (the vertical orange bar and labels live in the dedicated PERF / DST left-gutter rail)
 		const perfList = [...wellData.perforations]
 			.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
 			.sort((a, b) => a.top - b.top);
@@ -3321,12 +3316,6 @@
 			const rawPBot = Math.max(perf.top, perf.bottom);
 			const pTop = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawPTop) : rawPTop;
 			const pBot = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawPBot) : rawPBot;
-			const thick = pBot - pTop;
-			const descTxt = perf.description ? `<br>${perf.description}` : '';
-			const hoverTxt =
-				`<b>Perforation: ${perf.name}</b><br>` +
-				`MD: ${formatLogDepth(pTop)} – ${formatLogDepth(pBot)}<br>` +
-				`Thickness: ${formatLogDepth(thick)}${descTxt}`;
 			shapes.push({
 				type: 'rect',
 				xref: 'paper',
@@ -3338,52 +3327,6 @@
 				fillcolor: 'rgba(234, 88, 12, 0.07)',
 				line: { width: 0 },
 				layer: 'below'
-			});
-			shapes.push({
-				type: 'rect',
-				xref: 'paper',
-				yref: 'y',
-				x0: 0,
-				x1: 0.006,
-				y0: pTop,
-				y1: pBot,
-				fillcolor: '#EA580C',
-				line: { color: '#9A3412', width: 0.5 },
-				layer: 'above'
-			});
-			const nSamples = Math.max(2, Math.min(40, Math.ceil(thick / 0.5) + 1));
-			const perfY: number[] = [];
-			for (let k = 0; k < nSamples; k++) {
-				perfY.push(pTop + (thick * k) / (nSamples - 1));
-			}
-			traces.push({
-				type: 'scatter',
-				mode: 'markers',
-				name: `PERF_${perf.name}`,
-				x: perfY.map(() => 6),
-				y: perfY,
-				xaxis: 'x',
-				yaxis: 'y',
-				marker: { color: '#EA580C', size: 5, symbol: 'triangle-right', line: { width: 0 } },
-				text: perfY.map(() => hoverTxt),
-				hovertemplate: '%{text}<extra></extra>',
-				showlegend: false
-			});
-			annotations.push({
-				xref: 'paper',
-				yref: 'y',
-				x: TRACK_LAYOUT.gr.domain[1] - 0.002,
-				y: (pTop + pBot) / 2,
-				xanchor: 'right',
-				yanchor: 'middle',
-				text: `▶▶ ${perf.name}`,
-				hovertext: hoverTxt,
-				showarrow: false,
-				font: { family: 'JetBrains Mono, monospace', size: 8.5, color: '#9A3412' },
-				bgcolor: 'rgba(255, 247, 237, 0.92)',
-				bordercolor: '#FDBA74',
-				borderwidth: 1,
-				borderpad: 1
 			});
 		}
 
@@ -3674,6 +3617,7 @@
 			workbench.lithoParams.model,
 			workbench.lithoParams.minerals,
 			workbench.lithoParams.enableCoalFlagging,
+			workbench.saturationParams.method,
 			projectData.drtMethod,
 			projectData.activeDrtCutoffs,
 			projectData.rockTypingResult,
@@ -4029,6 +3973,35 @@
 			: { bands: [], lines: [], labels: [] }
 	);
 
+	// Sorted perforation / DST intervals in active plot depth units (meters) for the dedicated PERF / DST rail
+	let sortedPlotPerfs = $derived.by<PlotPerfItem[]>(() => {
+		if (!wellData.perforations.length) return [];
+		return [...wellData.perforations]
+			.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
+			.sort((a, b) => Math.min(a.top, a.bottom) - Math.min(b.top, b.bottom))
+			.map((p) => {
+				const rawTop = Math.min(p.top, p.bottom);
+				const rawBot = Math.max(p.top, p.bottom);
+				const topM = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawTop) : rawTop;
+				const botM = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawBot) : rawBot;
+				const thick = Math.abs(rawBot - rawTop);
+				const tvdssTxt = hasTvdss
+					? ` · TVDSS ${formatLogDepth(mdToTvdss(rawTop))}–${formatLogDepth(mdToTvdss(rawBot))}`
+					: '';
+				const descTxt = p.description ? ` — ${p.description}` : '';
+				return {
+					name: p.name,
+					topM: Math.min(topM, botM),
+					botM: Math.max(topM, botM),
+					tooltip: `${p.name}: ${formatLogDepth(rawTop)}–${formatLogDepth(rawBot)} MD (${formatLogDepth(thick)})${tvdssTxt}${descTxt}`
+				};
+			});
+	});
+
+	let perfColumnLayout = $derived.by(() =>
+		showPerfColumn ? computePerfColumnLayout(sortedPlotPerfs, yRange, plotAreaHeight) : []
+	);
+
 	// ---- Export (PNG / interactive HTML) ----
 	let headerEl = $state<HTMLElement | null>(null);
 	let exportBusy = $state(false);
@@ -4158,7 +4131,8 @@
 			if (req.format === 'png') {
 				const depthW = depthTrackWidth;
 				const zoneW = zoneTrackWidth;
-				const gutterW = depthW + zoneW;
+				const perfW = perfTrackWidth;
+				const gutterW = depthW + zoneW + perfW;
 				const width = STATIC_EXPORT_WIDTH;
 				const header = buildExportHeaderBlock({
 					headerEl,
@@ -4187,12 +4161,18 @@
 				const zoneLayout = showZoneColumn
 					? computeZoneColumnLayout(zones, viewRange, plotAreaH)
 					: null;
+				const perfs = untrack(() => sortedPlotPerfs);
+				const perfLayout = showPerfColumn
+					? computePerfColumnLayout(perfs, viewRange, plotAreaH)
+					: null;
 				const gutter = buildGutterDecor(
 					gutterTicks,
 					showDualDepth,
 					depthW,
 					zoneLayout,
-					zoneW
+					zoneW,
+					perfLayout,
+					perfW
 				);
 				const exportLayout = {
 					...layout,
@@ -4232,7 +4212,8 @@
 			} else {
 				const depthW = depthTrackWidth;
 				const zoneW = zoneTrackWidth;
-				const gutterW = depthW + zoneW;
+				const perfW = perfTrackWidth;
+				const gutterW = depthW + zoneW + perfW;
 				const width = Math.max(960, plotContainer.clientWidth + 0);
 				const height = Math.max(500, plotContainer.clientHeight);
 				const header = buildExportHeaderBlock({
@@ -4257,6 +4238,7 @@
 					? untrack(() => simplifyDepthPairs(depthMappingPairs.byMd))
 					: [];
 				const zones = showZoneColumn ? untrack(() => sortedPlotZones) : [];
+				const perfs = showPerfColumn ? untrack(() => sortedPlotPerfs) : [];
 				const plotlyModule: any = await import('plotly.js-dist-min/plotly.min.js?raw');
 				const html = buildInteractiveHtml({
 					title: `${well} well log`,
@@ -4274,8 +4256,10 @@
 						showDualDepth,
 						depthTrackWidth: depthW,
 						zoneTrackWidth: zoneW,
+						perfTrackWidth: perfW,
 						mdTvdssPairs,
-						zones
+						zones,
+						perfs
 					}
 				});
 				downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), `${baseName}.html`);
@@ -4846,6 +4830,17 @@
 						ZONES
 					</span>
 					<span class="text-[7.5px] font-medium text-slate-500">Tops</span>
+				</div>
+			{/if}
+			{#if showPerfColumn}
+				<div
+					style="width: {perfTrackWidth}px;"
+					class="flex h-full shrink-0 flex-col items-center justify-center border-l border-slate-300 bg-orange-50/50 px-0.5 py-1 text-center"
+				>
+					<span class="text-[8px] leading-tight font-bold tracking-wide text-orange-800">
+						PERF
+					</span>
+					<span class="text-[7px] font-medium text-orange-700/80">DST</span>
 				</div>
 			{/if}
 		</div>
@@ -5494,18 +5489,18 @@
 				style="left: {TRACK_LAYOUT.sat.left}%; width: {TRACK_LAYOUT.sat.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
-				<!-- Top row: Saturation Scale & Curves (SW, SWIRR, SHF) -->
+				<!-- Top row: Saturation Scale & Curves (active model SWT/SWE, SWIRR, SHF) -->
 				<div class="flex flex-col">
 					<div
 						class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-slate-700"
 					>
 						<span>1.0</span>
 						<span class="inline-flex items-center gap-1 font-sans text-[8px] font-bold">
-							<span style="color: {PETRO_COLORS.water}">◄ SWT/SWE</span>
-							{#if !wellData.curves[satBasisCurves(workbench.saturationParams.satBasis).sw]?.some((v) => Number.isFinite(v))}
+							<span style="color: {PETRO_COLORS.water}">◄ {activeModelSat.sw}</span>
+							{#if !wellData.curves[activeModelSat.sw]?.some((v) => Number.isFinite(v))}
 								<span
 									class="text-[#B45309] font-semibold"
-									title="The active saturation basis curve ({satBasisCurves(workbench.saturationParams.satBasis).sw}) is not available. Re-run Saturation (requires PHIE) or switch basis."
+									title="The active model curve ({activeModelSat.sw}) is not available. Re-run Saturation."
 									>· missing</span
 								>
 							{/if}
@@ -5519,8 +5514,7 @@
 						<span>0.0</span>
 					</div>
 					<div class="mt-0.5 flex w-full items-center gap-0.5">
-						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.water}" title="SWT (total water saturation, solid blue)"></div>
-						<div class="h-0 flex-1 border-t-[1.5px] border-dashed" style="border-color: {PETRO_COLORS.water}" title="SWE (effective water saturation, dashed blue)"></div>
+						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.water}" title="{activeModelSat.sw} (solid blue)"></div>
 						{#if wellData.curves['SWIRR']}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dotted border-[#D97706]" title="SWIRR (dotted orange)"></div>
 						{/if}
@@ -5743,6 +5737,61 @@
 								: 'text-blue-900'}"
 						>
 							{lbl.name}
+						</div>
+					{/each}
+				</div>
+			{/if}
+
+			{#if showPerfColumn}
+				<!-- Dedicated Slim Perforation / DST Rail (between Zones and GR) -->
+				<div
+					style="left: {depthTrackWidth + zoneTrackWidth}px; width: {perfTrackWidth}px;"
+					class="absolute top-0 bottom-0 overflow-hidden border-l border-slate-300 bg-white"
+				>
+					{#each zoneColumnLayout.lines as linePct, lIdx (`pline_${lIdx}`)}
+						<div
+							style="top: {linePct}%;"
+							class="absolute right-0 left-0 border-t border-dashed border-blue-600/40"
+						></div>
+					{/each}
+					{#each perfColumnLayout as perf (perf.key)}
+						<div
+							style="top: {perf.topPct}%; height: {perf.heightPct}%;"
+							class="absolute right-0 left-0 bg-orange-600/8"
+						></div>
+						<div
+							style="top: {perf.topPct}%; height: {perf.heightPct}%;"
+							title={perf.tooltip}
+							class="pointer-events-auto absolute right-0 w-[5px] border-y border-l border-orange-900/80 bg-orange-600"
+						></div>
+					{/each}
+					<svg
+						viewBox="0 0 {perfTrackWidth} {Math.max(40, Math.round(plotAreaHeight))}"
+						preserveAspectRatio="none"
+						class="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+					>
+						{#each perfColumnLayout as perf (perf.key)}
+							{#if perf.shifted}
+								{@const y1 = (perf.labelPct / 100) * Math.max(40, plotAreaHeight)}
+								{@const y2 = (perf.midPct / 100) * Math.max(40, plotAreaHeight)}
+								<line
+									x1={perfTrackWidth - 8}
+									y1={y1}
+									x2={perfTrackWidth - 5}
+									y2={y2}
+									stroke="rgba(234, 88, 12, 0.85)"
+									stroke-width="0.9"
+								/>
+							{/if}
+						{/each}
+					</svg>
+					{#each perfColumnLayout as perf (perf.key)}
+						<div
+							style="top: {perf.labelPct}%;"
+							title={perf.tooltip}
+							class="pointer-events-auto absolute right-[7px] left-[2px] -translate-y-1/2 truncate rounded-2xs border border-orange-300 bg-orange-50/95 px-0.5 font-mono text-[8px] leading-[1.05] font-bold text-orange-900"
+						>
+							{perf.name}
 						</div>
 					{/each}
 				</div>
@@ -6448,21 +6497,12 @@
 							{/if}
 						</div>
 						<div class="flex items-center justify-between">
-							<span class="font-bold" style="color: {PETRO_COLORS.water}">SWT</span>
+							<span class="font-bold" style="color: {PETRO_COLORS.water}">{activeModelSat.sw}</span>
 							<span class="mono-num font-semibold"
-								>{fmtNum(readout.SWT ?? readout.SW, 3)}
+								>{fmtNum(readout[activeModelSat.sw] ?? (activeModelSat.sw === 'SWT' ? readout.SW : null), 3)}
 								<span class="text-[7px] text-slate-400">v/v</span></span
 							>
 						</div>
-						{#if readout.SWE !== null && readout.SWE !== undefined}
-							<div class="flex items-center justify-between text-slate-600">
-								<span class="font-bold">SWE</span>
-								<span class="mono-num font-semibold"
-									>{fmtNum(readout.SWE, 3)}
-									<span class="text-[7px]">v/v</span></span
-								>
-							</div>
-						{/if}
 						{#if (readout.SHF ?? readout.SW_SHF) !== null && (readout.SHF ?? readout.SW_SHF) !== undefined}
 							<div class="flex items-center justify-between text-red-700">
 								<span class="font-bold">SHF</span>

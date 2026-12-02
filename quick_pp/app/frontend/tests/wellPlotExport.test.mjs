@@ -325,3 +325,131 @@ test('caliInToTrack1X and buildCaliBsFillSeries map 6-16 in to right half with c
 		await server.close();
 	}
 });
+
+test('computePerfColumnLayout de-collides close DST/perf intervals and renders strictly in left gutter', async () => {
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const {
+			computePerfColumnLayout,
+			computeZoneColumnLayout,
+			buildGutterDecor,
+			buildInteractiveHtml,
+			DUAL_DEPTH_WIDTH,
+			ZONE_COLUMN_WIDTH,
+			PERF_COLUMN_WIDTH
+		} = await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
+
+		const perfs = [
+			{ name: 'DST2', topM: 3180, botM: 3560, tooltip: 'DST2' },
+			{ name: 'DST1A', topM: 3710, botM: 3718, tooltip: 'DST1A' },
+			{ name: 'DST1B', topM: 3719, botM: 3726, tooltip: 'DST1B' }
+		];
+		const heightPx = 600;
+		const perfLayout = computePerfColumnLayout(perfs, [4000, 3000], heightPx, { minGapPx: 14 });
+		assert.equal(perfLayout.length, 3);
+
+		// Tightly spaced DST1A and DST1B must be separated by >= 14px
+		const d1aPx = (perfLayout[1].labelPct / 100) * heightPx;
+		const d1bPx = (perfLayout[2].labelPct / 100) * heightPx;
+		assert.ok(d1bPx - d1aPx >= 13.99, `Expected >= 14px gap, got ${d1bPx - d1aPx}`);
+		assert.ok(perfLayout[1].shifted || perfLayout[2].shifted);
+
+		// PNG gutter decor places depth, zones, and perf rail strictly inside [-totalW, 0]
+		const zoneLayout = computeZoneColumnLayout(
+			[{ name: 'Fulmar', topM: 3720, botM: 3900, color: 'rgba(37,99,235,0.08)', tooltip: 'Fulmar' }],
+			[4000, 3000],
+			heightPx
+		);
+		const decor = buildGutterDecor(
+			{ primary: [{ text: '3500', pct: 50 }], primaryMinor: [], secondary: [] },
+			true,
+			DUAL_DEPTH_WIDTH,
+			zoneLayout,
+			ZONE_COLUMN_WIDTH,
+			perfLayout,
+			PERF_COLUMN_WIDTH
+		);
+		const totalW = DUAL_DEPTH_WIDTH + ZONE_COLUMN_WIDTH + PERF_COLUMN_WIDTH;
+		for (const s of decor.shapes) {
+			if (s.xsizemode === 'pixel') {
+				assert.ok(s.x0 >= -totalW - 0.1 && s.x0 <= 0.1);
+				assert.ok(s.x1 >= -totalW - 0.1 && s.x1 <= 0.1);
+			}
+		}
+		const annTexts = decor.annotations.map((a) => a.text);
+		assert.ok(annTexts.includes('DST2'));
+		assert.ok(annTexts.includes('Fulmar'));
+
+		// Interactive HTML includes perfTrackWidth, perfs data, and syntactically valid JS
+		const html = buildInteractiveHtml({
+			title: '30-7a-6 well log',
+			css: '',
+			headerBlock: { outerHTML: '<div>PERF DST</div>' },
+			width: 1280,
+			height: 600,
+			plotlySource: 'window.Plotly = {};',
+			data: [],
+			layout: { yaxis: { range: [4000, 3000] } },
+			imageFilename: '30-7a-6',
+			gutter: {
+				unit: 'ft',
+				effectiveDepthIndex: 'MD',
+				showDualDepth: true,
+				depthTrackWidth: DUAL_DEPTH_WIDTH,
+				zoneTrackWidth: ZONE_COLUMN_WIDTH,
+				perfTrackWidth: PERF_COLUMN_WIDTH,
+				mdTvdssPairs: [
+					[3000, 2950],
+					[4000, 3920]
+				],
+				zones: [],
+				perfs
+			}
+		});
+		assert.match(html, new RegExp(`width:\\s*${totalW}px`));
+		assert.match(html, /"name":"DST2"/);
+		const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+		assert.doesNotThrow(() => new Function(scripts[1]));
+	} finally {
+		await server.close();
+	}
+});
+
+test('LogTrackCanvas SSR renders PERF/DST rail when perforations exist and collapses when empty', async () => {
+	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
+	globalThis.cancelAnimationFrame = () => {};
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
+		const { default: LogTrackCanvas } = await server.ssrLoadModule(
+			'/src/lib/components/workbench/LogTrackCanvas.svelte'
+		);
+		const { render } = await server.ssrLoadModule('svelte/server');
+
+		wellData.curves = {
+			DEPT: [1000, 1050, 1100],
+			GR: [45, 60, 55]
+		};
+		wellData.tops = [{ name: 'Fulmar', depth: 1020 }];
+		wellData.perforations = [{ name: 'DST1', top: 1030, bottom: 1070 }];
+		workbench.cursorDepth = 1050;
+
+		const withPerfHtml = render(LogTrackCanvas).body;
+		assert.match(withPerfHtml, /PERF/);
+		assert.match(withPerfHtml, /DST1/);
+
+		wellData.perforations = [];
+		const withoutPerfHtml = render(LogTrackCanvas).body;
+		assert.doesNotMatch(withoutPerfHtml, />PERF</);
+	} finally {
+		await server.close();
+		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
+	}
+});

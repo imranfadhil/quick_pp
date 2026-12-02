@@ -14,7 +14,7 @@
 	} from '$lib/state/workbench.svelte';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
-	import { satBasisCurves } from '$lib/utils/satBasis';
+	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
 
 	const mv = workbench.multiWellVolumetrics;
 	const makeContactBinding = (field: 'goc' | 'owc' | 'gwc') => ({
@@ -31,8 +31,8 @@
 	const gocBinding = makeContactBinding('goc');
 	const owcBinding = makeContactBinding('owc');
 	const gwcBinding = makeContactBinding('gwc');
-	// Cut-offs follow the saturation basis chosen in the Saturation step (PHIE/SWE or PHIT/SWT).
-	let satB = $derived(satBasisCurves(workbench.saturationParams.satBasis));
+	// Cut-offs share the Reservoir Summary pair (PHIE/SWE or PHIT/SWT).
+	let satB = $derived(satBasisCurves(workbench.resSumParams.satBasis));
 
 	let isCalculating = $state(false);
 	let isSaved = $state(false);
@@ -798,6 +798,32 @@
 					<span class="rounded-xs px-1.5 py-0.5 font-medium {detectedCurves.hasPerm ? 'bg-amber-100/80 text-amber-800' : 'bg-slate-100 text-slate-500'}">
 						Perm: {detectedCurves.hasPerm ? '✓ Linked' : '— Default'}
 					</span>
+				</div>
+			</div>
+
+			<div
+				class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
+			>
+				<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
+					<span class="text-[var(--text-primary)]">Cutoff Pair</span>
+					<span class="mono-num text-[var(--text-muted)]">
+						{satB.phi} / {satB.sw}
+					</span>
+				</div>
+				<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+					{#each [['effective', 'Effective · PHIE / SWE'], ['total', 'Total · PHIT / SWT']] as [bKey, bLbl]}
+						<button
+							type="button"
+							class="flex-1 px-1.5 py-0.5 text-[10px] font-semibold transition-colors {normalizeSatBasis(
+								workbench.resSumParams.satBasis
+							) === bKey
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+							onclick={() => {
+								workbench.resSumParams.satBasis = bKey as 'effective' | 'total';
+							}}>{bLbl}</button
+						>
+					{/each}
 				</div>
 			</div>
 

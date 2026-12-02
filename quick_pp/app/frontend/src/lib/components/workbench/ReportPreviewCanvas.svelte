@@ -261,7 +261,7 @@
 					model_params: buildReportModelParams(),
 					sections: activeCfg.sections,
 					cutoffs: activeCfg.cutoffs,
-					sat_basis: normalizeSatBasis(workbench.saturationParams.satBasis),
+					sat_basis: normalizeSatBasis(workbench.resSumParams.satBasis),
 					include_ai_commentary: activeCfg.includeAiSummary
 				}
 			);

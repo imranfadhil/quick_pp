@@ -18,7 +18,7 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench, type FluidSwtOverride } from '$lib/state/workbench.svelte';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
-	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
+	import { satCurvesForMethod } from '$lib/utils/satBasis';
 	import {
 		calculateWaterLegCalibration,
 		resolveDepthToMeters
@@ -211,14 +211,15 @@
 	});
 
 	let satWarnings = $state<string[]>([]);
+	let modelBasis = $derived(satCurvesForMethod(workbench.saturationParams.method));
 
 	let fluidSummary = $derived.by(() => {
 		const gasFlag = wellData.curves['GAS_FLAG'] ?? [];
 		const oilFlag = wellData.curves['OIL_FLAG'] ?? [];
 		const uncFlag = wellData.curves['UNC_FLAG'] ?? [];
 		const fluidType = wellData.curves['FLUID_TYPE'] ?? [];
-		// Pay/water split uses the cutoff basis curves exactly (no PHIT/PHIE or SWT/SWE fallback).
-		const bc = satBasisCurves(workbench.saturationParams.satBasis);
+		// Pay/water split follows the chosen saturation model's native basis (PHIT/SWT or PHIE/SWE).
+		const bc = modelBasis;
 		const swt = wellData.curves[bc.sw] ?? [];
 		const phit = wellData.curves[bc.phi] ?? [];
 		const vsh = wellData.curves['VSHALE'] ?? wellData.curves['VCLAY'] ?? [];
@@ -424,7 +425,7 @@
 						rt: cleanArr(rtArr),
 						phit: cleanArr(phitArr),
 						phie: cleanArr(phieArr),
-						sat_basis: normalizeSatBasis(sp.satBasis),
+						sat_basis: satCurvesForMethod(sp.method).basis,
 						vclay: cleanArr(vclayArr),
 						phit_sand: useTs ? cleanArr(phitSandArr) : undefined,
 						vsh_lam: useTs ? cleanArr(vshLamArr) : undefined,
@@ -769,11 +770,11 @@
 					onchange={() => executeSaturation(false)}
 					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 				>
-					<option value="archie">Archie</option>
-					<option value="waxman_smits">Waxman-Smits</option>
-					<option value="simandoux">Simandoux</option>
-					<option value="indonesian">Indonesian</option>
-					<option value="dual_water">Dual Water</option>
+					<option value="archie">Archie (SWT)</option>
+					<option value="waxman_smits">Waxman-Smits (SWT)</option>
+					<option value="simandoux">Simandoux (SWE)</option>
+					<option value="indonesian">Indonesian (SWE)</option>
+					<option value="dual_water">Dual Water (SWT)</option>
 				</select>
 			</div>
 			{#if workbench.saturationParams.method === 'simandoux' || workbench.saturationParams.method === 'indonesian'}
@@ -949,46 +950,13 @@
 			{/if}
 
 			{#if workbench.saturationParams.fluidTypingMethod !== 'none'}
-				<div
-					class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
-				>
-					<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
-						<span class="text-[var(--text-primary)]">Saturation Basis</span>
-						<span class="mono-num text-[var(--text-muted)]">
-							{satBasisCurves(workbench.saturationParams.satBasis).phi} /
-							{satBasisCurves(workbench.saturationParams.satBasis).sw}
-						</span>
+				{#each satWarnings as w}
+					<div class="rounded-xs bg-amber-50 px-1.5 py-1 text-[9.5px] text-amber-900">
+						{w}
 					</div>
-					<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
-						{#each [['effective', 'Effective · PHIE / SWE'], ['total', 'Total · PHIT / SWT']] as [bKey, bLbl]}
-							<button
-								type="button"
-								class="flex-1 px-1.5 py-0.5 text-[10px] font-semibold transition-colors {normalizeSatBasis(
-									workbench.saturationParams.satBasis
-								) === bKey
-									? 'bg-[var(--accent-primary)] text-white'
-									: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
-								onclick={() => {
-									if (workbench.saturationParams.satBasis === bKey) return;
-									workbench.saturationParams.satBasis = bKey as 'effective' | 'total';
-									executeSaturation(false);
-								}}>{bLbl}</button
-							>
-						{/each}
-					</div>
-					<div class="mt-1 text-[9.5px] leading-snug text-[var(--text-muted)]">
-						Cutoffs, fluid typing, manual override values, reservoir summary and volumetrics
-						use this basis. Cutoff values are not converted when the basis changes; re-enter
-						them for the new basis. HCPV is identical on both.
-					</div>
-					{#each satWarnings as w}
-						<div class="mt-1 rounded-xs bg-amber-50 px-1.5 py-1 text-[9.5px] text-amber-900">
-							{w}
-						</div>
-					{/each}
-				</div>
+				{/each}
 				<NumericScrubber
-					label="Pay {satBasisCurves(workbench.saturationParams.satBasis).sw} Cutoff"
+					label="Pay {modelBasis.sw} Cutoff"
 					bind:value={workbench.saturationParams.swPayCutoff}
 					unit="v/v"
 					min={0.1}
@@ -997,7 +965,7 @@
 					decimals={2}
 				/>
 				<NumericScrubber
-					label="Reservoir Min {satBasisCurves(workbench.saturationParams.satBasis).phi}"
+					label="Reservoir Min {modelBasis.phi}"
 					bind:value={workbench.saturationParams.phitCutoff}
 					unit="v/v"
 					min={0.01}
@@ -1112,7 +1080,7 @@
 		</ParameterSection>
 
 		<ParameterSection
-			title="Manual Overrides (Fluid Type & {satBasisCurves(workbench.saturationParams.satBasis).sw})"
+			title="Manual Overrides (Fluid Type & {modelBasis.sw})"
 			badge={(workbench.saturationParams.manualOverrides?.length ?? 0) > 0
 				? workbench.saturationParams.bypassManualOverrides
 					? `Bypassed (${workbench.saturationParams.manualOverrides?.length ?? 0})`
@@ -1271,7 +1239,7 @@
 										>Fluid Phase</th
 									>
 									<th class="px-1 py-1 font-semibold whitespace-nowrap"
-										>{satBasisCurves(workbench.saturationParams.satBasis).sw} Action</th
+										>{modelBasis.sw} Action</th
 									>
 									<th
 										class="w-6 px-1 py-1 text-center font-semibold"
@@ -1448,7 +1416,7 @@
 																	e.currentTarget.value
 																)
 															})}
-														title="Target {satBasisCurves(workbench.saturationParams.satBasis).sw} value (0 - 1), on the active saturation basis"
+														title="Target {modelBasis.sw} value (0 - 1), on the active model's native basis"
 														class="mono-num rounded-2xs h-5.5 w-11 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-bold text-[var(--accent-primary)]"
 													/>
 												{/if}

@@ -3,7 +3,7 @@ import type { CoreComparisonMetrics, CurveSummaryStats } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
 import { workbench, type FluidSwtOverride, type LithoOverride } from './workbench.svelte';
 import { normalizeAndSortOverrides } from '$lib/utils/manualOverrides';
-import { satBasisCurves } from '$lib/utils/satBasis';
+import { satCurvesForMethod } from '$lib/utils/satBasis';
 import { calibrateGamma, gammaEndpoints, gammaKey, gammaLabel, selectedGamma, setGammaEndpoints, syncHeaderToLithoParams } from '$lib/utils/lithology';
 import { syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
 import {
@@ -569,9 +569,9 @@ class WellDataState {
 	hcFlagCurve = $derived(this.curves['HC_FLAG'] ?? WellDataState.EMPTY_ARR);
 	/** Total water saturation (SWT, on PHIT). Never substituted with SWE; use `satCurves` for basis-aware access. */
 	swCurve = $derived(this.curves['SWT'] ?? WellDataState.EMPTY_ARR);
-	/** Water saturation / porosity pair for the active saturation basis (exact curves, no cross-basis fallback). */
+	/** Water saturation / porosity pair for the active saturation model (exact curves, no cross-basis fallback). */
 	satCurves = $derived.by(() => {
-		const bc = satBasisCurves(workbench.saturationParams.satBasis);
+		const bc = satCurvesForMethod(workbench.saturationParams.method);
 		return {
 			basis: bc,
 			sw: this.curves[bc.sw] ?? WellDataState.EMPTY_ARR,

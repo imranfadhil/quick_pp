@@ -6,7 +6,7 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
-	import { satBasisCurves } from '$lib/utils/satBasis';
+	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 
@@ -47,8 +47,8 @@
 	} | null>(null);
 
 	// Cutoff Sensitivity & PRMS Optimization state
-	// Cut-offs are defined on the saturation basis chosen in the Saturation step (PHIE/SWE or PHIT/SWT).
-	let satB = $derived(satBasisCurves(workbench.saturationParams.satBasis));
+	// Cutoff & volumetric pair chosen for Reservoir Summary (PHIE/SWE or PHIT/SWT).
+	let satB = $derived(satBasisCurves(rp.satBasis));
 	let isAnalyzingSensitivity = $state(false);
 	let sensitivityTargetPct = $state(95);
 	let sensitivityData = $state<any>(null);
@@ -382,6 +382,37 @@
 	<div class="flex-1 overflow-y-auto">
 		<SavedParamsIndicator modules={['ressum']} />
 		<ParameterSection title="Net Rock & Net Pay Cutoffs" badge="Live Flag Strip">
+			<div
+				class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
+			>
+				<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
+					<span class="text-[var(--text-primary)]">Cutoff Pair</span>
+					<span class="mono-num text-[var(--text-muted)]">
+						{satB.phi} / {satB.sw}
+					</span>
+				</div>
+				<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+					{#each [['effective', 'Effective · PHIE / SWE'], ['total', 'Total · PHIT / SWT']] as [bKey, bLbl]}
+						<button
+							type="button"
+							class="flex-1 px-1.5 py-0.5 text-[10px] font-semibold transition-colors {normalizeSatBasis(
+								rp.satBasis
+							) === bKey
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+							onclick={() => {
+								if (rp.satBasis === bKey) return;
+								rp.satBasis = bKey as 'effective' | 'total';
+								executeResSum(false);
+							}}>{bLbl}</button
+						>
+					{/each}
+				</div>
+				<div class="mt-1 text-[9.5px] leading-snug text-[var(--text-muted)]">
+					Applies porosity &amp; Sw cutoffs on the chosen pair. Cutoff values are not
+					converted when switching; HCPV is identical on both.
+				</div>
+			</div>
 			<NumericScrubber
 				label="Max Shale (Vsh,max)"
 				bind:value={rp.vshMax}
