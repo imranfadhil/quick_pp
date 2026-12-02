@@ -3,6 +3,7 @@ import type { EnvQcTrackFilter, EnvQcViewMode } from '../utils/envCorrQc';
 import type { HcQcImpactTrack, HcQcSummaryTab, HcQcViewMode } from '../utils/hcCorrQc';
 import type { DepthAlignViewMode } from '../utils/depthAlignmentQc';
 import type { PressureDisplayUnit, TempDisplayUnit } from '../utils/tempPressureProfile';
+import { normalizeAndSortOverrides } from '../utils/manualOverrides';
 
 export type SingleWellStep =
 	| 'ancillary'
@@ -833,6 +834,7 @@ class WorkbenchState {
 	brushedDepthIndices = $state<Set<number>>(new Set());
 	useBrushedCalculationFilter = $state<boolean>(false);
 	targetScrollDepth = $state<number | null>(null);
+	targetScrollInterval = $state<{ top: number; bottom: number } | null>(null);
 
 	// Right pane view mode
 	rightPaneTab = $state<'crossplot' | 'grid' | 'split' | 'missing'>('split');
@@ -1610,6 +1612,14 @@ class WorkbenchState {
 		this.cursorDepth = depth;
 	}
 
+	zoomToDepthInterval(top: number, bottom: number) {
+		if (!Number.isFinite(top) || !Number.isFinite(bottom)) return;
+		const t = Math.min(top, bottom);
+		const b = Math.max(top, bottom);
+		this.targetScrollInterval = { top: t, bottom: b };
+		this.cursorDepth = (t + b) / 2;
+	}
+
 	updateSiltEndpointFromAngle() {
 		const [siltNphi, siltRhob] = computeSiltIntersection(
 			[this.lithoParams.fluidNphi, this.lithoParams.fluidRhob],
@@ -1659,12 +1669,14 @@ class WorkbenchState {
 	getWellManualOverrides(wellName?: string | null): FluidSwtOverride[] {
 		if (!wellName) return [];
 		const list = this.wellManualOverrides[wellName];
-		return Array.isArray(list) ? JSON.parse(JSON.stringify(list)) : [];
+		return Array.isArray(list) ? normalizeAndSortOverrides(JSON.parse(JSON.stringify(list))) : [];
 	}
 
 	setWellManualOverrides(wellName: string, overrides: FluidSwtOverride[]) {
 		if (!wellName) return;
-		this.wellManualOverrides[wellName] = JSON.parse(JSON.stringify(overrides ?? []));
+		this.wellManualOverrides[wellName] = normalizeAndSortOverrides(
+			JSON.parse(JSON.stringify(overrides ?? []))
+		);
 	}
 
 	/** Per-well cache of lithology & porosity manual overrides so they are strictly well-specific and isolated. */
@@ -1673,12 +1685,14 @@ class WorkbenchState {
 	getWellLithoManualOverrides(wellName?: string | null): LithoOverride[] {
 		if (!wellName) return [];
 		const list = this.wellLithoManualOverrides[wellName];
-		return Array.isArray(list) ? JSON.parse(JSON.stringify(list)) : [];
+		return Array.isArray(list) ? normalizeAndSortOverrides(JSON.parse(JSON.stringify(list))) : [];
 	}
 
 	setWellLithoManualOverrides(wellName: string, overrides: LithoOverride[]) {
 		if (!wellName) return;
-		this.wellLithoManualOverrides[wellName] = JSON.parse(JSON.stringify(overrides ?? []));
+		this.wellLithoManualOverrides[wellName] = normalizeAndSortOverrides(
+			JSON.parse(JSON.stringify(overrides ?? []))
+		);
 	}
 }
 

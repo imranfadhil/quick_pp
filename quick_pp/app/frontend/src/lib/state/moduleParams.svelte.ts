@@ -7,7 +7,8 @@
  * automatically on exact selection-key match when the well is loaded or the selection changes.
  */
 import { deleteWellModuleParams } from '$lib/api/client';
-import { workbench } from './workbench.svelte';
+import { normalizeAndSortOverrides } from '$lib/utils/manualOverrides';
+import { workbench, type FluidSwtOverride, type LithoOverride } from './workbench.svelte';
 
 export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string, any>> = {
 	'qaqc-badhole': {
@@ -306,11 +307,13 @@ const REGISTRY: Record<ParamModuleKey, ParamAccessor> = {
 		get: () => ({ litho: clone(workbench.lithoParams), ts: clone(workbench.tsParams) }),
 		set: (p) => {
 			assignKnown(workbench.lithoParams, p?.litho);
-			const ovs = Array.isArray(p?.litho?.manualOverrides)
-				? clone(p.litho.manualOverrides)
-				: (Array.isArray(p?.manualOverrides)
-					? clone(p.manualOverrides)
-					: (workbench.wellId ? workbench.getWellLithoManualOverrides(workbench.wellId) : []));
+			const ovs = normalizeAndSortOverrides<LithoOverride>(
+				Array.isArray(p?.litho?.manualOverrides)
+					? clone(p.litho.manualOverrides)
+					: (Array.isArray(p?.manualOverrides)
+						? clone(p.manualOverrides)
+						: (workbench.wellId ? workbench.getWellLithoManualOverrides(workbench.wellId) : []))
+			);
 			workbench.lithoParams.manualOverrides = ovs;
 			if (workbench.wellId && (Array.isArray(p?.litho?.manualOverrides) || Array.isArray(p?.manualOverrides))) {
 				workbench.setWellLithoManualOverrides(workbench.wellId, ovs);
@@ -349,9 +352,11 @@ const REGISTRY: Record<ParamModuleKey, ParamAccessor> = {
 		}),
 		set: (p) => {
 			assignKnown(workbench.saturationParams, p);
-			const ovs = Array.isArray(p?.manualOverrides)
-				? clone(p.manualOverrides)
-				: (workbench.wellId ? workbench.getWellManualOverrides(workbench.wellId) : []);
+			const ovs = normalizeAndSortOverrides<FluidSwtOverride>(
+				Array.isArray(p?.manualOverrides)
+					? clone(p.manualOverrides)
+					: (workbench.wellId ? workbench.getWellManualOverrides(workbench.wellId) : [])
+			);
 			workbench.saturationParams.manualOverrides = ovs;
 			if (workbench.wellId && Array.isArray(p?.manualOverrides)) {
 				workbench.setWellManualOverrides(workbench.wellId, ovs);

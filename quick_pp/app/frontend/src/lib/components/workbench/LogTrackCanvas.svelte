@@ -6,6 +6,7 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { satBasisCurves } from '$lib/utils/satBasis';
+	import { findActiveOverrideAtDepth } from '$lib/utils/manualOverrides';
 	import {
 		GR_EARTH_SHADE_BANDS,
 		LITHOLOGY_TRACK_SPECS,
@@ -317,44 +318,38 @@
 	});
 
 	let activeOverridesCount = $derived(
-		(workbench.saturationParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		).length
+		workbench.saturationParams.bypassManualOverrides
+			? 0
+			: (workbench.saturationParams.manualOverrides ?? []).filter(
+					(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
+				).length
 	);
 	let hasActiveOverrides = $derived(activeOverridesCount > 0);
 
 	let activeLithoOverridesCount = $derived(
-		(workbench.lithoParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		).length
+		workbench.lithoParams.bypassManualOverrides
+			? 0
+			: (workbench.lithoParams.manualOverrides ?? []).filter(
+					(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
+				).length
 	);
 	let hasActiveLithoOverrides = $derived(activeLithoOverridesCount > 0);
 
-	let currentDepthOverride = $derived.by(() => {
-		if (activeInspectionDepth === null) return null;
-		const overrides = (workbench.saturationParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		);
-		const d = activeInspectionDepth;
-		return (
-			overrides.find(
-				(o) => d >= Math.min(o.top, o.bottom) && d <= Math.max(o.top, o.bottom)
-			) ?? null
-		);
-	});
+	let currentDepthOverride = $derived.by(() =>
+		findActiveOverrideAtDepth(
+			workbench.saturationParams.manualOverrides,
+			activeInspectionDepth,
+			workbench.saturationParams.bypassManualOverrides
+		)
+	);
 
-	let currentDepthLithoOverride = $derived.by(() => {
-		if (activeInspectionDepth === null) return null;
-		const overrides = (workbench.lithoParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		);
-		const d = activeInspectionDepth;
-		return (
-			overrides.find(
-				(o) => d >= Math.min(o.top, o.bottom) && d <= Math.max(o.top, o.bottom)
-			) ?? null
-		);
-	});
+	let currentDepthLithoOverride = $derived.by(() =>
+		findActiveOverrideAtDepth(
+			workbench.lithoParams.manualOverrides,
+			activeInspectionDepth,
+			workbench.lithoParams.bypassManualOverrides
+		)
+	);
 
 	const DTC_ALIASES = ['DTC', 'DT', 'DTCO', 'AC', 'DT4P'] as const;
 	const RXO_ALIASES = ['RXO', 'RXOZ', 'MSFL', 'RMLL', 'MLL', 'MCFL', 'MICRO', 'RFOC'] as const;
@@ -598,6 +593,35 @@
 			yRange = [newMax, newMin];
 			PlotlyLib.relayout(plotContainer, { 'yaxis.range': [newMax, newMin] });
 			workbench.targetScrollDepth = null;
+		}
+	});
+
+	// Zoom to targetScrollInterval when user locates a manual override row
+	$effect(() => {
+		const interval = workbench.targetScrollInterval;
+		if (
+			interval !== null &&
+			Number.isFinite(interval.top) &&
+			Number.isFinite(interval.bottom) &&
+			PlotlyLib &&
+			plotContainer &&
+			plotReady
+		) {
+			const rawTop = Math.min(interval.top, interval.bottom);
+			const rawBot = Math.max(interval.top, interval.bottom);
+			const tPlot = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawTop) : rawTop;
+			const bPlot = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawBot) : rawBot;
+			const lo = Math.min(tPlot, bPlot);
+			const hi = Math.max(tPlot, bPlot);
+			const pad = Math.max(10, (hi - lo) * 0.35);
+			const dr = getDefaultDepthRange();
+			const fullMin = Math.min(dr[0], dr[1]);
+			const fullMax = Math.max(dr[0], dr[1]);
+			const newMin = Math.max(fullMin, lo - pad);
+			const newMax = Math.min(fullMax, hi + pad);
+			yRange = [newMax, newMin];
+			PlotlyLib.relayout(plotContainer, { 'yaxis.range': [newMax, newMin] });
+			workbench.targetScrollInterval = null;
 		}
 	});
 
@@ -3182,12 +3206,16 @@
 		}
 
 		// Active Manual Overrides Indicator on Track 7
-		const activeOverrides = (workbench.saturationParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		);
+		const activeOverrides = workbench.saturationParams.bypassManualOverrides
+			? []
+			: (workbench.saturationParams.manualOverrides ?? []).filter(
+					(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
+				);
 		for (const ov of activeOverrides) {
-			const t = Math.min(ov.top, ov.bottom);
-			const b = Math.max(ov.top, ov.bottom);
+			const rawT = Math.min(ov.top, ov.bottom);
+			const rawB = Math.max(ov.top, ov.bottom);
+			const t = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawT) : rawT;
+			const b = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawB) : rawB;
 			const flLabel = ov.fluidType && ov.fluidType !== 'AUTO' ? ov.fluidType : 'Auto';
 			const swtLabel = ov.swtMode && ov.swtMode !== 'keep' ? ov.swtMode : 'Model';
 			traces.push({
@@ -3204,12 +3232,16 @@
 			});
 		}
 
-		const activeLithoOverrides = (workbench.lithoParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		);
+		const activeLithoOverrides = workbench.lithoParams.bypassManualOverrides
+			? []
+			: (workbench.lithoParams.manualOverrides ?? []).filter(
+					(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
+				);
 		for (const ov of activeLithoOverrides) {
-			const t = Math.min(ov.top, ov.bottom);
-			const b = Math.max(ov.top, ov.bottom);
+			const rawT = Math.min(ov.top, ov.bottom);
+			const rawB = Math.max(ov.top, ov.bottom);
+			const t = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawT) : rawT;
+			const b = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawB) : rawB;
 			const coalLabel = ov.coalMode === 'flag' ? 'Coal' : ov.coalMode === 'clear' ? 'Clear Coal' : 'Auto';
 			const bhLabel = ov.badholeMode === 'flag' ? 'Badhole' : ov.badholeMode === 'clear' ? 'Clear Badhole' : 'Auto';
 			const strokeColor = ov.coalMode === 'flag' ? '#0F172A' : (ov.badholeMode === 'flag' ? '#DC2626' : '#6366F1');

@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { api, getJson, postJson } from '$lib/api/client';
 	import { authState } from '$lib/state/auth.svelte';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
@@ -13,6 +13,14 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench, computeSiltIntersection, type LithoOverride } from '$lib/state/workbench.svelte';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
+	import {
+		analyzeOverrides,
+		findActiveOverrideAtDepth,
+		findZoneForInterval,
+		formatIntervalThickness,
+		normalizeAndSortOverrides,
+		normalizeOverrideInterval
+	} from '$lib/utils/manualOverrides';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { calculateMethodComparison } from '$lib/utils/methodComparison';
 	import {
@@ -912,26 +920,60 @@
 		await wellData.saveModuleComputed('litho-poro', 'Litho & Poro Saved ✓');
 	}
 
+	let overrideTableContainer = $state<HTMLDivElement | null>(null);
+	let recentlyMovedOverrideId = $state<string | null>(null);
+	let confirmClearOverrides = $state(false);
+	let flashOverrideTimer: ReturnType<typeof setTimeout> | null = null;
+	let clearConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function flashAndScrollOverrideRow(id: string) {
+		recentlyMovedOverrideId = id;
+		if (flashOverrideTimer) clearTimeout(flashOverrideTimer);
+		flashOverrideTimer = setTimeout(() => {
+			if (recentlyMovedOverrideId === id) recentlyMovedOverrideId = null;
+		}, 1400);
+		void tick().then(() => {
+			const row = overrideTableContainer?.querySelector<HTMLTableRowElement>(
+				`tr[data-override-id="${id}"]`
+			);
+			row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+		});
+	}
+
+	function armConfirmClearOverrides() {
+		confirmClearOverrides = true;
+		if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+		clearConfirmTimer = setTimeout(() => {
+			confirmClearOverrides = false;
+		}, 4000);
+	}
+
+	const brushedDepthBounds = $derived.by(() => {
+		if (!workbench.brushedDepthIndices || workbench.brushedDepthIndices.size === 0) return null;
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		let minD = Infinity;
+		let maxD = -Infinity;
+		for (const idx of workbench.brushedDepthIndices) {
+			const d = dept[idx];
+			if (typeof d === 'number' && Number.isFinite(d)) {
+				if (d < minD) minD = d;
+				if (d > maxD) maxD = d;
+			}
+		}
+		if (Number.isFinite(minD) && Number.isFinite(maxD)) {
+			return { min: Number(minD.toFixed(1)), max: Number(maxD.toFixed(1)) };
+		}
+		return null;
+	});
+
 	function addManualOverride(partial?: Partial<LithoOverride>) {
 		const lp = workbench.lithoParams;
 		const list = lp.manualOverrides ? [...lp.manualOverrides] : [];
 		let top = wellData.depthRange.min;
 		let bottom = wellData.depthRange.max;
-		if (workbench.brushedDepthIndices && workbench.brushedDepthIndices.size > 0) {
-			const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
-			let minD = Infinity;
-			let maxD = -Infinity;
-			for (const idx of workbench.brushedDepthIndices) {
-				const d = dept[idx];
-				if (typeof d === 'number' && Number.isFinite(d)) {
-					if (d < minD) minD = d;
-					if (d > maxD) maxD = d;
-				}
-			}
-			if (minD < Infinity && maxD > -Infinity) {
-				top = Number(minD.toFixed(1));
-				bottom = Number(maxD.toFixed(1));
-			}
+		if (brushedDepthBounds) {
+			top = brushedDepthBounds.min;
+			bottom = brushedDepthBounds.max;
 		} else if (
 			workbench.depthFilter &&
 			Number.isFinite(workbench.depthFilter.min) &&
@@ -941,10 +983,11 @@
 			bottom = Number(workbench.depthFilter.max.toFixed(1));
 		}
 
+		const normalized = normalizeOverrideInterval(partial?.top ?? top, partial?.bottom ?? bottom);
 		const newOv: LithoOverride = {
 			id: `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-			top: partial?.top ?? top,
-			bottom: partial?.bottom ?? bottom,
+			top: normalized.top,
+			bottom: normalized.bottom,
 			coalMode: partial?.coalMode ?? 'flag',
 			badholeMode: partial?.badholeMode ?? 'keep',
 			target: partial?.target,
@@ -952,8 +995,10 @@
 			enabled: true,
 			comment: partial?.comment ?? ''
 		};
-		lp.manualOverrides = [...list, newOv];
+		lp.manualOverrides = normalizeAndSortOverrides([...list, newOv]);
+		confirmClearOverrides = false;
 		syncOverridesToWell(lp.manualOverrides);
+		flashAndScrollOverrideRow(newOv.id);
 		executeLithoPoro(false);
 	}
 
@@ -966,17 +1011,42 @@
 	function removeManualOverride(id: string) {
 		const lp = workbench.lithoParams;
 		lp.manualOverrides = (lp.manualOverrides ?? []).filter((o) => o.id !== id);
+		if (lp.manualOverrides.length === 0) confirmClearOverrides = false;
 		syncOverridesToWell(lp.manualOverrides);
 		executeLithoPoro(false);
 	}
 
-	function updateManualOverride(id: string, updates: Partial<LithoOverride>) {
+	function updateManualOverride(
+		id: string,
+		updates: Partial<LithoOverride>,
+		options?: { recompute?: boolean }
+	) {
 		const lp = workbench.lithoParams;
-		lp.manualOverrides = (lp.manualOverrides ?? []).map((o) =>
-			o.id === id ? { ...o, ...updates } : o
-		);
-		syncOverridesToWell(lp.manualOverrides);
-		executeLithoPoro(false);
+		const currentList = lp.manualOverrides ?? [];
+		const prevIdx = currentList.findIndex((o) => o.id === id);
+		const depthChanged = updates.top !== undefined || updates.bottom !== undefined;
+		const updated = currentList.map((o) => {
+			if (o.id !== id) return o;
+			const merged = { ...o, ...updates };
+			if (depthChanged) {
+				const norm = normalizeOverrideInterval(merged.top, merged.bottom);
+				merged.top = norm.top;
+				merged.bottom = norm.bottom;
+			}
+			return merged;
+		});
+		const nextList = depthChanged ? normalizeAndSortOverrides(updated) : updated;
+		lp.manualOverrides = nextList;
+		syncOverridesToWell(nextList);
+		if (depthChanged) {
+			const nextIdx = nextList.findIndex((o) => o.id === id);
+			if (nextIdx !== -1 && nextIdx !== prevIdx) {
+				flashAndScrollOverrideRow(id);
+			}
+		}
+		if (options?.recompute !== false) {
+			executeLithoPoro(false);
+		}
 	}
 
 	function toggleManualOverride(id: string) {
@@ -998,14 +1068,9 @@
 	function clearAllOverrides() {
 		const lp = workbench.lithoParams;
 		lp.manualOverrides = [];
+		confirmClearOverrides = false;
 		syncOverridesToWell([]);
 		executeLithoPoro(false);
-	}
-
-	function sortOverridesByDepth() {
-		const lp = workbench.lithoParams;
-		lp.manualOverrides = [...(lp.manualOverrides ?? [])].sort((a, b) => a.top - b.top);
-		syncOverridesToWell(lp.manualOverrides);
 	}
 
 	let expandedOverrideNotes = $state<Record<string, boolean>>({});
@@ -1017,6 +1082,18 @@
 		const list = workbench.lithoParams.manualOverrides ?? [];
 		return list.length > 0 && list.every((o) => o.enabled !== false);
 	});
+
+	const lithoOverrideDiagnostics = $derived(
+		analyzeOverrides(workbench.lithoParams.manualOverrides, wellData.depthRange)
+	);
+
+	const cursorLithoOverrideId = $derived(
+		findActiveOverrideAtDepth(
+			workbench.lithoParams.manualOverrides,
+			workbench.cursorDepth,
+			workbench.lithoParams.bypassManualOverrides
+		)?.id ?? null
+	);
 
 	async function executePretrainedMlInference(persist: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
@@ -2601,16 +2678,36 @@
 		<ParameterSection
 			title="Manual Overrides (Coal & Badhole)"
 			badge={(workbench.lithoParams.manualOverrides?.length ?? 0) > 0
-				? `${(workbench.lithoParams.manualOverrides ?? []).filter((o) => o.enabled !== false).length} Active`
+				? workbench.lithoParams.bypassManualOverrides
+					? `Bypassed (${workbench.lithoParams.manualOverrides?.length ?? 0})`
+					: `${(workbench.lithoParams.manualOverrides ?? []).filter((o) => o.enabled !== false).length} Active`
 				: 'None'}
 		>
 			<div class="space-y-2">
+				{#if brushedDepthBounds}
+					<div
+						class="flex items-center justify-between rounded-xs border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 text-[9.5px] text-indigo-900"
+					>
+						<span class="font-medium">
+							Brushed interval active:
+							<span class="mono-num font-semibold">
+								{depthFromMeters(brushedDepthBounds.min, depthDisplay.unit).toFixed(1)}–{depthFromMeters(
+									brushedDepthBounds.max,
+									depthDisplay.unit
+								).toFixed(1)}
+								{depthDisplay.unit}
+							</span>
+						</span>
+						<span class="text-[9px] text-indigo-700">Quick actions apply here</span>
+					</div>
+				{/if}
+
 				<!-- Quick Actions Toolbar -->
 				<div class="flex flex-wrap items-center gap-1">
 					<button
 						type="button"
 						onclick={() => addManualOverride({ coalMode: 'flag', badholeMode: 'keep' })}
-						title="Flag custom interval as Coal (VCOAL=1, other minerals=0, PHIT=0)"
+						title="Flag interval as Coal (VCOAL=1, other minerals=0, PHIT=0)"
 						class="rounded-xs border border-slate-700 bg-slate-800 px-2 py-1 text-[10.5px] font-semibold text-white hover:bg-slate-900"
 					>
 						+ Flag Coal
@@ -2628,7 +2725,7 @@
 					<button
 						type="button"
 						onclick={() => addManualOverride({ coalMode: 'keep', badholeMode: 'flag' })}
-						title="Flag custom interval as Badhole / Washout"
+						title="Flag interval as Badhole / Washout"
 						class="rounded-xs border border-red-300 bg-red-50/80 px-2 py-1 text-[10.5px] font-semibold text-red-800 hover:bg-red-100/80"
 					>
 						+ Flag Badhole
@@ -2643,17 +2740,6 @@
 						+ Clear Badhole
 					</button>
 
-					{#if workbench.brushedDepthIndices && workbench.brushedDepthIndices.size > 0}
-						<button
-							type="button"
-							onclick={() => addManualOverride({ coalMode: 'flag', badholeMode: 'keep' })}
-							title="Create an override across the currently brushed depth interval"
-							class="rounded-xs border border-indigo-300 bg-indigo-50/80 px-2 py-1 text-[10.5px] font-semibold text-indigo-800 hover:bg-indigo-100/80"
-						>
-							+ Override Brushed
-						</button>
-					{/if}
-
 					<button
 						type="button"
 						onclick={() => addManualOverride()}
@@ -2662,17 +2748,6 @@
 					>
 						+ Add Interval
 					</button>
-
-					{#if (workbench.lithoParams.manualOverrides?.length ?? 0) >= 2}
-						<button
-							type="button"
-							onclick={sortOverridesByDepth}
-							title="Sort all intervals from top to bottom by depth"
-							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-focus)] hover:text-[var(--text-primary)]"
-						>
-							↕ Sort Depth
-						</button>
-					{/if}
 
 					{#if (workbench.lithoParams.manualOverrides?.length ?? 0) > 0}
 						<button
@@ -2692,16 +2767,59 @@
 						>
 							{workbench.lithoParams.bypassManualOverrides ? '○ Overrides Off' : '✓ Overrides On'}
 						</button>
-						<button
-							type="button"
-							onclick={clearAllOverrides}
-							title="Clear all manual overrides"
-							class="ml-auto text-[10px] font-medium text-red-600 hover:underline"
-						>
-							Clear All
-						</button>
+						{#if confirmClearOverrides}
+							<span class="ml-auto inline-flex items-center gap-1">
+								<button
+									type="button"
+									onclick={clearAllOverrides}
+									class="rounded-xs border border-red-400 bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-red-700"
+								>
+									Confirm Clear?
+								</button>
+								<button
+									type="button"
+									onclick={() => (confirmClearOverrides = false)}
+									title="Cancel"
+									class="rounded-xs px-1 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+								>
+									✕
+								</button>
+							</span>
+						{:else}
+							<button
+								type="button"
+								onclick={armConfirmClearOverrides}
+								title="Clear all manual overrides"
+								class="ml-auto text-[10px] font-medium text-red-600 hover:underline"
+							>
+								Clear All
+							</button>
+						{/if}
 					{/if}
 				</div>
+
+				{#if workbench.lithoParams.bypassManualOverrides && (workbench.lithoParams.manualOverrides?.length ?? 0) > 0}
+					<div
+						class="rounded-xs border border-amber-300 bg-amber-50 px-2 py-1 text-[9.5px] font-medium text-amber-900"
+					>
+						Overrides are currently bypassed — click <strong>Overrides Off</strong> above to re-apply them.
+					</div>
+				{:else if lithoOverrideDiagnostics.overlapCount > 0 || lithoOverrideDiagnostics.outOfRangeCount > 0}
+					<div
+						class="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-xs border border-amber-300 bg-amber-50/80 px-2 py-1 text-[9.5px] text-amber-900"
+					>
+						{#if lithoOverrideDiagnostics.overlapCount > 0}
+							<span>
+								⚠ {lithoOverrideDiagnostics.overlapCount} overlapping intervals (lower/narrower row wins)
+							</span>
+						{/if}
+						{#if lithoOverrideDiagnostics.outOfRangeCount > 0}
+							<span>
+								⚠ {lithoOverrideDiagnostics.outOfRangeCount} outside well depth range
+							</span>
+						{/if}
+					</div>
+				{/if}
 
 				<!-- Overrides Table -->
 				{#if (workbench.lithoParams.manualOverrides?.length ?? 0) === 0}
@@ -2712,7 +2830,11 @@
 					</div>
 				{:else}
 					<div
-						class="max-h-60 overflow-x-auto overflow-y-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)]"
+						bind:this={overrideTableContainer}
+						class="max-h-60 overflow-x-auto overflow-y-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] transition-opacity {workbench
+							.lithoParams.bypassManualOverrides
+							? 'opacity-50'
+							: ''}"
 					>
 						<table class="w-full border-collapse text-left text-[10px]">
 							<thead
@@ -2729,9 +2851,12 @@
 											class="rounded-2xs h-3 w-3 text-[var(--accent-primary)]"
 										/>
 									</th>
-									<th class="px-1.5 py-1 font-semibold whitespace-nowrap"
-										>Depth ({depthDisplay.unit})</th
+									<th
+										class="px-1.5 py-1 font-semibold whitespace-nowrap"
+										title="Automatically sorted shallow to deep (broader intervals first, narrower sub-intervals win)"
 									>
+										↑ Depth ({depthDisplay.unit})
+									</th>
 									<th class="px-1 py-1 font-semibold whitespace-nowrap"
 										>Coal Action</th
 									>
@@ -2750,19 +2875,30 @@
 							</thead>
 							<tbody class="divide-y divide-[var(--border-hairline)]">
 								{#each workbench.lithoParams.manualOverrides ?? [] as ov (ov.id)}
+									{@const isOverlap = lithoOverrideDiagnostics.overlappingIds.has(ov.id)}
+									{@const isOutOfRange = lithoOverrideDiagnostics.outOfRangeIds.has(ov.id)}
+									{@const isCursorMatch = cursorLithoOverrideId === ov.id}
+									{@const isFlashed = recentlyMovedOverrideId === ov.id}
+									{@const zoneName = findZoneForInterval(ov.top, ov.bottom, wellData.tops)}
+									{@const thicknessLabel = formatIntervalThickness(ov.top, ov.bottom, depthDisplay.unit)}
 									<tr
+										data-override-id={ov.id}
 										class="transition-colors hover:bg-slate-500/5 {ov.enabled ===
 										false
 											? 'bg-slate-100/50 line-through opacity-50'
-											: 'bg-[var(--bg-surface)]'}"
+											: isFlashed
+												? 'bg-amber-100/70'
+												: isCursorMatch
+													? 'bg-indigo-50/75 shadow-[inset_2px_0_0_#4f46e5]'
+													: 'bg-[var(--bg-surface)]'}"
 									>
-										<td class="px-1.5 py-1 text-center">
+										<td class="px-1.5 py-1 text-center align-top">
 											<input
 												type="checkbox"
 												checked={ov.enabled !== false}
 												onchange={() => toggleManualOverride(ov.id)}
 												title="Enable/disable override"
-												class="rounded-2xs h-3 w-3 text-[var(--accent-primary)]"
+												class="rounded-2xs mt-0.5 h-3 w-3 text-[var(--accent-primary)]"
 											/>
 										</td>
 										<td class="px-1 py-1 whitespace-nowrap">
@@ -2820,9 +2956,41 @@
 													title="Bottom Depth ({depthDisplay.unit})"
 													class="mono-num rounded-2xs h-5 w-14 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
 												/>
+												<button
+													type="button"
+													onclick={() => workbench.zoomToDepthInterval(ov.top, ov.bottom)}
+													title="Zoom well log to this interval"
+													class="rounded-2xs ml-0.5 px-0.5 text-[10px] leading-none text-[var(--text-muted)] hover:bg-indigo-100 hover:text-indigo-700"
+												>
+													⌖
+												</button>
+											</div>
+											<div class="mt-0.5 flex items-center gap-1 text-[8.5px] text-[var(--text-muted)]">
+												<span class="mono-num">{thicknessLabel}</span>
+												{#if zoneName}
+													<span class="max-w-[74px] truncate" title="Zone: {zoneName}">
+														· {zoneName}
+													</span>
+												{/if}
+												{#if isOverlap}
+													<span
+														class="rounded-2xs bg-amber-100 px-1 font-semibold text-amber-800"
+														title="Overlaps another enabled override — lower/narrower row takes precedence"
+													>
+														⚠ overlap
+													</span>
+												{/if}
+												{#if isOutOfRange}
+													<span
+														class="rounded-2xs bg-red-100 px-1 font-semibold text-red-700"
+														title="Interval falls outside the well's logged depth range"
+													>
+														⚠ range
+													</span>
+												{/if}
 											</div>
 										</td>
-										<td class="px-1 py-1">
+										<td class="px-1 py-1 align-top">
 											<select
 												value={ov.coalMode ?? 'keep'}
 												onchange={(e) =>
@@ -2836,7 +3004,7 @@
 												<option value="clear">⚪ Clear (Not Coal)</option>
 											</select>
 										</td>
-										<td class="px-1 py-1">
+										<td class="px-1 py-1 align-top">
 											<select
 												value={ov.badholeMode ?? 'keep'}
 												onchange={(e) =>
@@ -2850,7 +3018,7 @@
 												<option value="clear">🟢 Clear (Good Hole)</option>
 											</select>
 										</td>
-										<td class="px-1 py-1 text-center">
+										<td class="px-1 py-1 text-center align-top">
 											<button
 												type="button"
 												onclick={() => toggleNoteRow(ov.id)}
@@ -2864,7 +3032,7 @@
 												{ov.comment ? '💬' : '✏️'}
 											</button>
 										</td>
-										<td class="px-1 py-1 text-center">
+										<td class="px-1 py-1 text-center align-top">
 											<button
 												type="button"
 												onclick={() => removeManualOverride(ov.id)}
@@ -2890,9 +3058,11 @@
 														placeholder="Optional comment/reason (e.g. false coal spike, caliper washout missed, core-verified seam)..."
 														value={ov.comment ?? ''}
 														onchange={(e) =>
-															updateManualOverride(ov.id, {
-																comment: e.currentTarget.value
-															})}
+															updateManualOverride(
+																ov.id,
+																{ comment: e.currentTarget.value },
+																{ recompute: false }
+															)}
 														class="rounded-2xs h-5 flex-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[9.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
 													/>
 												</div>

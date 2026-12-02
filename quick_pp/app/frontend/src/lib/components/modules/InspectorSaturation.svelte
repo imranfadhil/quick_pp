@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { api } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
@@ -7,6 +7,14 @@
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
+	import {
+		analyzeOverrides,
+		findActiveOverrideAtDepth,
+		findZoneForInterval,
+		formatIntervalThickness,
+		normalizeAndSortOverrides,
+		normalizeOverrideInterval
+	} from '$lib/utils/manualOverrides';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench, type FluidSwtOverride } from '$lib/state/workbench.svelte';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
@@ -534,26 +542,60 @@
 		sp.bqvFitMode = 'manual';
 	}
 
+	let overrideTableContainer = $state<HTMLDivElement | null>(null);
+	let recentlyMovedOverrideId = $state<string | null>(null);
+	let confirmClearOverrides = $state(false);
+	let flashOverrideTimer: ReturnType<typeof setTimeout> | null = null;
+	let clearConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function flashAndScrollOverrideRow(id: string) {
+		recentlyMovedOverrideId = id;
+		if (flashOverrideTimer) clearTimeout(flashOverrideTimer);
+		flashOverrideTimer = setTimeout(() => {
+			if (recentlyMovedOverrideId === id) recentlyMovedOverrideId = null;
+		}, 1400);
+		void tick().then(() => {
+			const row = overrideTableContainer?.querySelector<HTMLTableRowElement>(
+				`tr[data-override-id="${id}"]`
+			);
+			row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+		});
+	}
+
+	function armConfirmClearOverrides() {
+		confirmClearOverrides = true;
+		if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+		clearConfirmTimer = setTimeout(() => {
+			confirmClearOverrides = false;
+		}, 4000);
+	}
+
+	const brushedDepthBounds = $derived.by(() => {
+		if (!workbench.brushedDepthIndices || workbench.brushedDepthIndices.size === 0) return null;
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		let minD = Infinity;
+		let maxD = -Infinity;
+		for (const idx of workbench.brushedDepthIndices) {
+			const d = dept[idx];
+			if (typeof d === 'number' && Number.isFinite(d)) {
+				if (d < minD) minD = d;
+				if (d > maxD) maxD = d;
+			}
+		}
+		if (Number.isFinite(minD) && Number.isFinite(maxD)) {
+			return { min: Number(minD.toFixed(1)), max: Number(maxD.toFixed(1)) };
+		}
+		return null;
+	});
+
 	function addManualOverride(partial?: Partial<FluidSwtOverride>) {
 		const sp = workbench.saturationParams;
 		const list = sp.manualOverrides ? [...sp.manualOverrides] : [];
 		let top = wellData.depthRange.min;
 		let bottom = wellData.depthRange.max;
-		if (workbench.brushedDepthIndices && workbench.brushedDepthIndices.size > 0) {
-			const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
-			let minD = Infinity;
-			let maxD = -Infinity;
-			for (const idx of workbench.brushedDepthIndices) {
-				const d = dept[idx];
-				if (typeof d === 'number' && Number.isFinite(d)) {
-					if (d < minD) minD = d;
-					if (d > maxD) maxD = d;
-				}
-			}
-			if (Number.isFinite(minD) && Number.isFinite(maxD)) {
-				top = Number(minD.toFixed(1));
-				bottom = Number(maxD.toFixed(1));
-			}
+		if (brushedDepthBounds) {
+			top = brushedDepthBounds.min;
+			bottom = brushedDepthBounds.max;
 		} else if (
 			workbench.depthFilter &&
 			Number.isFinite(workbench.depthFilter.min) &&
@@ -563,18 +605,21 @@
 			bottom = Number(workbench.depthFilter.max.toFixed(1));
 		}
 
+		const normalized = normalizeOverrideInterval(partial?.top ?? top, partial?.bottom ?? bottom);
 		const newOv: FluidSwtOverride = {
 			id: `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-			top: partial?.top ?? top,
-			bottom: partial?.bottom ?? bottom,
+			top: normalized.top,
+			bottom: normalized.bottom,
 			fluidType: partial?.fluidType ?? 'AUTO',
 			swtMode: partial?.swtMode ?? 'keep',
 			swtValue: partial?.swtValue ?? 1.0,
 			enabled: true,
 			comment: partial?.comment ?? ''
 		};
-		sp.manualOverrides = [...list, newOv];
+		sp.manualOverrides = normalizeAndSortOverrides([...list, newOv]);
+		confirmClearOverrides = false;
 		syncOverridesToWell(sp.manualOverrides);
+		flashAndScrollOverrideRow(newOv.id);
 		executeSaturation(false);
 	}
 
@@ -587,6 +632,7 @@
 	function removeManualOverride(id: string) {
 		const sp = workbench.saturationParams;
 		sp.manualOverrides = (sp.manualOverrides ?? []).filter((o) => o.id !== id);
+		if (sp.manualOverrides.length === 0) confirmClearOverrides = false;
 		syncOverridesToWell(sp.manualOverrides);
 		executeSaturation(false);
 	}
@@ -600,13 +646,37 @@
 		executeSaturation(false);
 	}
 
-	function updateManualOverride(id: string, updates: Partial<FluidSwtOverride>) {
+	function updateManualOverride(
+		id: string,
+		updates: Partial<FluidSwtOverride>,
+		options?: { recompute?: boolean }
+	) {
 		const sp = workbench.saturationParams;
-		sp.manualOverrides = (sp.manualOverrides ?? []).map((o) =>
-			o.id === id ? { ...o, ...updates } : o
-		);
-		syncOverridesToWell(sp.manualOverrides);
-		executeSaturation(false);
+		const currentList = sp.manualOverrides ?? [];
+		const prevIdx = currentList.findIndex((o) => o.id === id);
+		const depthChanged = updates.top !== undefined || updates.bottom !== undefined;
+		const updated = currentList.map((o) => {
+			if (o.id !== id) return o;
+			const merged = { ...o, ...updates };
+			if (depthChanged) {
+				const norm = normalizeOverrideInterval(merged.top, merged.bottom);
+				merged.top = norm.top;
+				merged.bottom = norm.bottom;
+			}
+			return merged;
+		});
+		const nextList = depthChanged ? normalizeAndSortOverrides(updated) : updated;
+		sp.manualOverrides = nextList;
+		syncOverridesToWell(nextList);
+		if (depthChanged) {
+			const nextIdx = nextList.findIndex((o) => o.id === id);
+			if (nextIdx !== -1 && nextIdx !== prevIdx) {
+				flashAndScrollOverrideRow(id);
+			}
+		}
+		if (options?.recompute !== false) {
+			executeSaturation(false);
+		}
 	}
 
 	const allOverridesActive = $derived(
@@ -614,17 +684,22 @@
 			(workbench.saturationParams.manualOverrides ?? []).every((o) => o.enabled !== false)
 	);
 
+	const satOverrideDiagnostics = $derived(
+		analyzeOverrides(workbench.saturationParams.manualOverrides, wellData.depthRange)
+	);
+
+	const cursorSatOverrideId = $derived(
+		findActiveOverrideAtDepth(
+			workbench.saturationParams.manualOverrides,
+			workbench.cursorDepth,
+			workbench.saturationParams.bypassManualOverrides
+		)?.id ?? null
+	);
+
 	let expandedOverrideNotes = $state<Record<string, boolean>>({});
 
 	function toggleNoteRow(id: string) {
 		expandedOverrideNotes[id] = !expandedOverrideNotes[id];
-	}
-
-	function sortOverridesByDepth() {
-		const sp = workbench.saturationParams;
-		if (!sp.manualOverrides || sp.manualOverrides.length <= 1) return;
-		sp.manualOverrides = [...sp.manualOverrides].sort((a, b) => (a.top ?? 0) - (b.top ?? 0));
-		syncOverridesToWell(sp.manualOverrides);
 	}
 
 	function toggleAllOverrides(enabled: boolean) {
@@ -637,6 +712,7 @@
 
 	function clearAllOverrides() {
 		workbench.saturationParams.manualOverrides = [];
+		confirmClearOverrides = false;
 		syncOverridesToWell([]);
 		executeSaturation(false);
 	}
@@ -1032,10 +1108,11 @@
 		</ParameterSection>
 
 		<ParameterSection
-			title="Manual Overrides (Fluid Type & SWT)"
-			badge={(workbench.saturationParams.manualOverrides?.filter((o) => o.enabled !== false)
-				.length ?? 0) > 0
-				? `${workbench.saturationParams.manualOverrides?.filter((o) => o.enabled !== false).length} Active`
+			title="Manual Overrides (Fluid Type & {satBasisCurves(workbench.saturationParams.satBasis).sw})"
+			badge={(workbench.saturationParams.manualOverrides?.length ?? 0) > 0
+				? workbench.saturationParams.bypassManualOverrides
+					? `Bypassed (${workbench.saturationParams.manualOverrides?.length ?? 0})`
+					: `${workbench.saturationParams.manualOverrides?.filter((o) => o.enabled !== false).length ?? 0} Active`
 				: 'None'}
 		>
 			<div class="space-y-2">
@@ -1050,34 +1127,29 @@
 						+ Force Water Leg
 					</button>
 
-					{#if workbench.brushedDepthIndices && workbench.brushedDepthIndices.size > 0}
+					{#if brushedDepthBounds}
 						<button
 							type="button"
 							onclick={() => addManualOverride()}
-							title="Create an override across the currently brushed depth interval"
+							title="Create an override across the currently brushed depth interval ({depthFromMeters(
+								brushedDepthBounds.min,
+								depthDisplay.unit
+							).toFixed(1)}–{depthFromMeters(
+								brushedDepthBounds.max,
+								depthDisplay.unit
+							).toFixed(1)} {depthDisplay.unit})"
 							class="rounded-xs border border-indigo-300 bg-indigo-50/80 px-2 py-1 text-[10.5px] font-semibold text-indigo-800 hover:bg-indigo-100/80"
 						>
 							+ Override Brushed
 						</button>
-					{/if}
-
-					<button
-						type="button"
-						onclick={() => addManualOverride()}
-						title="Add a new custom depth interval override"
-						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-focus)]"
-					>
-						+ Add Interval
-					</button>
-
-					{#if (workbench.saturationParams.manualOverrides?.length ?? 0) >= 2}
+					{:else}
 						<button
 							type="button"
-							onclick={sortOverridesByDepth}
-							title="Sort all intervals from top to bottom by depth"
-							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-focus)] hover:text-[var(--text-primary)]"
+							onclick={() => addManualOverride()}
+							title="Add a new custom depth interval override"
+							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-focus)]"
 						>
-							↕ Sort Depth
+							+ Add Interval
 						</button>
 					{/if}
 
@@ -1099,16 +1171,59 @@
 						>
 							{workbench.saturationParams.bypassManualOverrides ? '○ Overrides Off' : '✓ Overrides On'}
 						</button>
-						<button
-							type="button"
-							onclick={clearAllOverrides}
-							title="Clear all manual overrides"
-							class="ml-auto text-[10px] font-medium text-red-600 hover:underline"
-						>
-							Clear All
-						</button>
+						{#if confirmClearOverrides}
+							<span class="ml-auto inline-flex items-center gap-1">
+								<button
+									type="button"
+									onclick={clearAllOverrides}
+									class="rounded-xs border border-red-400 bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-red-700"
+								>
+									Confirm Clear?
+								</button>
+								<button
+									type="button"
+									onclick={() => (confirmClearOverrides = false)}
+									title="Cancel"
+									class="rounded-xs px-1 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+								>
+									✕
+								</button>
+							</span>
+						{:else}
+							<button
+								type="button"
+								onclick={armConfirmClearOverrides}
+								title="Clear all manual overrides"
+								class="ml-auto text-[10px] font-medium text-red-600 hover:underline"
+							>
+								Clear All
+							</button>
+						{/if}
 					{/if}
 				</div>
+
+				{#if workbench.saturationParams.bypassManualOverrides && (workbench.saturationParams.manualOverrides?.length ?? 0) > 0}
+					<div
+						class="rounded-xs border border-amber-300 bg-amber-50 px-2 py-1 text-[9.5px] font-medium text-amber-900"
+					>
+						Overrides are currently bypassed — click <strong>Overrides Off</strong> above to re-apply them.
+					</div>
+				{:else if satOverrideDiagnostics.overlapCount > 0 || satOverrideDiagnostics.outOfRangeCount > 0}
+					<div
+						class="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-xs border border-amber-300 bg-amber-50/80 px-2 py-1 text-[9.5px] text-amber-900"
+					>
+						{#if satOverrideDiagnostics.overlapCount > 0}
+							<span>
+								⚠ {satOverrideDiagnostics.overlapCount} overlapping intervals (lower/narrower row wins)
+							</span>
+						{/if}
+						{#if satOverrideDiagnostics.outOfRangeCount > 0}
+							<span>
+								⚠ {satOverrideDiagnostics.outOfRangeCount} outside well depth range
+							</span>
+						{/if}
+					</div>
+				{/if}
 
 				<!-- Overrides Table -->
 				{#if (workbench.saturationParams.manualOverrides?.length ?? 0) === 0}
@@ -1120,7 +1235,11 @@
 					</div>
 				{:else}
 					<div
-						class="max-h-60 overflow-x-auto overflow-y-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)]"
+						bind:this={overrideTableContainer}
+						class="max-h-60 overflow-x-auto overflow-y-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] transition-opacity {workbench
+							.saturationParams.bypassManualOverrides
+							? 'opacity-50'
+							: ''}"
 					>
 						<table class="w-full border-collapse text-left text-[10px]">
 							<thead
@@ -1137,14 +1256,17 @@
 											class="rounded-2xs h-3 w-3 text-[var(--accent-primary)]"
 										/>
 									</th>
-									<th class="px-1.5 py-1 font-semibold whitespace-nowrap"
-										>Depth ({depthDisplay.unit})</th
+									<th
+										class="px-1.5 py-1 font-semibold whitespace-nowrap"
+										title="Automatically sorted shallow to deep (broader intervals first, narrower sub-intervals win)"
 									>
+										↑ Depth ({depthDisplay.unit})
+									</th>
 									<th class="px-1 py-1 font-semibold whitespace-nowrap"
 										>Fluid Phase</th
 									>
 									<th class="px-1 py-1 font-semibold whitespace-nowrap"
-										>SWT Action</th
+										>{satBasisCurves(workbench.saturationParams.satBasis).sw} Action</th
 									>
 									<th
 										class="w-6 px-1 py-1 text-center font-semibold"
@@ -1158,19 +1280,30 @@
 							</thead>
 							<tbody class="divide-y divide-[var(--border-hairline)]">
 								{#each workbench.saturationParams.manualOverrides ?? [] as ov (ov.id)}
+									{@const isOverlap = satOverrideDiagnostics.overlappingIds.has(ov.id)}
+									{@const isOutOfRange = satOverrideDiagnostics.outOfRangeIds.has(ov.id)}
+									{@const isCursorMatch = cursorSatOverrideId === ov.id}
+									{@const isFlashed = recentlyMovedOverrideId === ov.id}
+									{@const zoneName = findZoneForInterval(ov.top, ov.bottom, wellData.tops)}
+									{@const thicknessLabel = formatIntervalThickness(ov.top, ov.bottom, depthDisplay.unit)}
 									<tr
+										data-override-id={ov.id}
 										class="transition-colors hover:bg-slate-500/5 {ov.enabled ===
 										false
 											? 'bg-slate-100/50 line-through opacity-50'
-											: 'bg-[var(--bg-surface)]'}"
+											: isFlashed
+												? 'bg-amber-100/70'
+												: isCursorMatch
+													? 'bg-indigo-50/75 shadow-[inset_2px_0_0_#4f46e5]'
+													: 'bg-[var(--bg-surface)]'}"
 									>
-										<td class="px-1.5 py-1 text-center">
+										<td class="px-1.5 py-1 text-center align-top">
 											<input
 												type="checkbox"
 												checked={ov.enabled !== false}
 												onchange={() => toggleManualOverride(ov.id)}
 												title="Enable/disable override"
-												class="rounded-2xs h-3 w-3 text-[var(--accent-primary)]"
+												class="rounded-2xs mt-0.5 h-3 w-3 text-[var(--accent-primary)]"
 											/>
 										</td>
 										<td class="px-1 py-1 whitespace-nowrap">
@@ -1228,9 +1361,41 @@
 													title="Bottom Depth ({depthDisplay.unit})"
 													class="mono-num rounded-2xs h-5 w-14 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
 												/>
+												<button
+													type="button"
+													onclick={() => workbench.zoomToDepthInterval(ov.top, ov.bottom)}
+													title="Zoom well log to this interval"
+													class="rounded-2xs ml-0.5 px-0.5 text-[10px] leading-none text-[var(--text-muted)] hover:bg-indigo-100 hover:text-indigo-700"
+												>
+													⌖
+												</button>
+											</div>
+											<div class="mt-0.5 flex items-center gap-1 text-[8.5px] text-[var(--text-muted)]">
+												<span class="mono-num">{thicknessLabel}</span>
+												{#if zoneName}
+													<span class="max-w-[74px] truncate" title="Zone: {zoneName}">
+														· {zoneName}
+													</span>
+												{/if}
+												{#if isOverlap}
+													<span
+														class="rounded-2xs bg-amber-100 px-1 font-semibold text-amber-800"
+														title="Overlaps another enabled override — lower/narrower row takes precedence"
+													>
+														⚠ overlap
+													</span>
+												{/if}
+												{#if isOutOfRange}
+													<span
+														class="rounded-2xs bg-red-100 px-1 font-semibold text-red-700"
+														title="Interval falls outside the well's logged depth range"
+													>
+														⚠ range
+													</span>
+												{/if}
 											</div>
 										</td>
-										<td class="px-1 py-1">
+										<td class="px-1 py-1 align-top">
 											<select
 												value={ov.fluidType ?? 'AUTO'}
 												onchange={(e) =>
@@ -1247,7 +1412,7 @@
 												<option value="NON_RESERVOIR">⚪ NON_RES</option>
 											</select>
 										</td>
-										<td class="px-1 py-1">
+										<td class="px-1 py-1 align-top">
 											<div class="flex items-center gap-1">
 												<select
 													value={ov.swtMode ?? 'keep'}
@@ -1284,7 +1449,7 @@
 												{/if}
 											</div>
 										</td>
-										<td class="px-1 py-1 text-center">
+										<td class="px-1 py-1 text-center align-top">
 											<button
 												type="button"
 												onclick={() => toggleNoteRow(ov.id)}
@@ -1298,7 +1463,7 @@
 												{ov.comment ? '💬' : '✏️'}
 											</button>
 										</td>
-										<td class="px-1 py-1 text-center">
+										<td class="px-1 py-1 text-center align-top">
 											<button
 												type="button"
 												onclick={() => removeManualOverride(ov.id)}
@@ -1324,9 +1489,11 @@
 														placeholder="Optional comment/reason (e.g. tight streak, low gas peak, known water leg)..."
 														value={ov.comment ?? ''}
 														onchange={(e) =>
-															updateManualOverride(ov.id, {
-																comment: e.currentTarget.value
-															})}
+															updateManualOverride(
+																ov.id,
+																{ comment: e.currentTarget.value },
+																{ recompute: false }
+															)}
 														class="rounded-2xs h-5 flex-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[9.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
 													/>
 												</div>
