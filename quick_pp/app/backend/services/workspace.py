@@ -1564,6 +1564,129 @@ def _compute_vsh_from_request(
     )
 
 
+def _compute_carbonate_vsh(
+    df: pd.DataFrame,
+    req: Any,
+    valid_mask: pd.Series,
+    use_enhanced: bool = False,
+) -> Tuple[pd.Series, Optional[np.ndarray], Optional[float], Optional[str]]:
+    """Compute Vsh for carbonate lithology with per-row GR fallback when spectral CGR has gaps.
+
+    Prevents partial or out-of-zone CGR coverage from propagating NaNs into VCALC/VDOLO/VCLAY.
+    Returns ``(vsh_series, vsh_valid_array_or_None, spectral_coverage_pct, gamma_notice)``.
+    """
+    source = (getattr(req, "gamma_source", "gr") or "gr").strip().lower()
+    n_valid = int(valid_mask.sum())
+    spectral_coverage_pct: Optional[float] = None
+    gamma_notice: Optional[str] = None
+
+    if source in ("cgr", "derived_cgr"):
+        spec_raw = pd.Series(np.nan, index=df.index, dtype=float)
+        if source == "cgr":
+            curve_name = (getattr(req, "gamma_curve", "CGR") or "CGR").strip().upper()
+            spec_label = curve_name
+            if curve_name in df.columns:
+                spec_raw = pd.to_numeric(df[curve_name], errors="coerce")
+        else:
+            th_name = (getattr(req, "thorium_curve", "THOR") or "THOR").strip().upper()
+            k_name = (getattr(req, "potassium_curve", "POTA") or "POTA").strip().upper()
+            spec_label = "Derived CGR (Th+K)"
+            if th_name in df.columns and k_name in df.columns:
+                spec_raw = pd.Series(
+                    spectral_cgr(
+                        pd.to_numeric(df[th_name], errors="coerce"),
+                        pd.to_numeric(df[k_name], errors="coerce"),
+                        float(getattr(req, "cgr_th_coefficient", 4.0)),
+                        float(getattr(req, "cgr_k_coefficient", 16.0)),
+                    ),
+                    index=df.index,
+                    dtype=float,
+                )
+
+        vsh_spec = pd.Series(np.nan, index=df.index, dtype=float)
+        valid_spec_all = spec_raw.notna()
+        if valid_spec_all.any():
+            clean = (
+                getattr(req, "gamma_clean", None)
+                if getattr(req, "gamma_clean", None) is not None
+                else getattr(req, "gr_clean", None)
+            )
+            shale = (
+                getattr(req, "gamma_shale", None)
+                if getattr(req, "gamma_shale", None) is not None
+                else getattr(req, "gr_clay", None)
+            )
+            if (
+                clean is not None
+                and shale is not None
+                and abs(float(shale) - float(clean)) > 1e-6
+            ):
+                vsh_spec.loc[valid_spec_all] = (
+                    (spec_raw.loc[valid_spec_all] - float(clean))
+                    / (float(shale) - float(clean))
+                ).clip(0.0, 1.0)
+            else:
+                vsh_arr = np.asarray(
+                    gr_index(spec_raw.loc[valid_spec_all].reset_index(drop=True)),
+                    dtype=float,
+                ).ravel()
+                vsh_spec.loc[valid_spec_all] = np.clip(vsh_arr, 0.0, 1.0)
+
+        spec_on_mask = vsh_spec.loc[valid_mask].notna()
+        valid_spec_count = int(spec_on_mask.sum())
+        missing_spec_count = n_valid - valid_spec_count
+        spectral_coverage_pct = (
+            round(100.0 * valid_spec_count / n_valid, 1) if n_valid > 0 else 0.0
+        )
+
+        if missing_spec_count > 0:
+            vsh_gr_fb = _compute_vsh_gr_series(
+                df,
+                gr_clean=getattr(req, "gr_clean", None),
+                gr_clay=getattr(req, "gr_clay", None),
+                use_enhanced=use_enhanced,
+                gamma_source="gr",
+            )
+            vsh_series = vsh_spec.where(vsh_spec.notna(), vsh_gr_fb)
+            gr_filled = int((~spec_on_mask & vsh_gr_fb.loc[valid_mask].notna()).sum())
+            if valid_spec_count == 0:
+                if gr_filled > 0:
+                    gamma_notice = (
+                        f"{spec_label} has no valid samples in the active interval; "
+                        f"fell back to GR."
+                    )
+                else:
+                    gamma_notice = (
+                        f"{spec_label} and GR have no valid samples in the active interval; "
+                        f"assumed Vcl = 0."
+                    )
+            else:
+                if gr_filled > 0:
+                    gamma_notice = (
+                        f"{spec_label} covers {spectral_coverage_pct:.0f}% of the active "
+                        f"interval ({missing_spec_count} missing); filled gaps with GR."
+                    )
+                else:
+                    gamma_notice = (
+                        f"{spec_label} covers {spectral_coverage_pct:.0f}% of the active "
+                        f"interval ({missing_spec_count} missing); assumed Vcl = 0 on gaps."
+                    )
+        else:
+            vsh_series = vsh_spec
+    else:
+        vsh_series = _compute_vsh_from_request(df, req, use_enhanced=use_enhanced)
+
+    vsh_on_mask = vsh_series.loc[valid_mask]
+    if vsh_on_mask.notna().any():
+        vsh_valid_arr: Optional[np.ndarray] = (
+            vsh_on_mask.fillna(0.0).clip(0.0, 1.0).to_numpy(dtype=float)
+        )
+    else:
+        vsh_valid_arr = None
+
+    return vsh_series, vsh_valid_arr, spectral_coverage_pct, gamma_notice
+
+
 # ---------------------------------------------------------------------------
 # Request Schemas
 # ---------------------------------------------------------------------------
@@ -6019,8 +6142,10 @@ def workspace_lithology(
                     "No valid NPHI and RHOB pairs found in the selected interval"
                 )
 
-            vsh_gr_s = _compute_vsh_from_request(
-                df, req, use_enhanced=req.use_enhanced_logs
+            vsh_gr_s, vsh_v, spectral_coverage_pct, gamma_notice = (
+                _compute_carbonate_vsh(
+                    df, req, valid_mask, use_enhanced=req.use_enhanced_logs
+                )
             )
             if vsh_gr_s.notna().any():
                 out_df["VSH_GR"] = vsh_gr_s
@@ -6042,11 +6167,6 @@ def workspace_lithology(
 
             nphi_v = nphi.loc[valid_mask].to_numpy(dtype=float)
             rhob_v = rhob.loc[valid_mask].to_numpy(dtype=float)
-            vsh_v = (
-                vsh_gr_s.loc[valid_mask].to_numpy(dtype=float)
-                if vsh_gr_s.notna().any()
-                else None
-            )
 
             dry_clay_pt = (
                 (
@@ -6256,12 +6376,24 @@ def workspace_lithology(
                 "carbonate_method": method_used,
                 "linearize_pef": req.carbonate_linearize_pef,
             }
+            notices = [
+                msg
+                for msg in (
+                    gamma_notice
+                    if not (carb_sub == "single" and vclay_src == "neu_den")
+                    else None,
+                    notice,
+                )
+                if msg
+            ]
             carbonate_summary = {
                 "carbonate_model": carb_sub,
                 "carbonate_type": carb_type,
                 "method_requested": carb_method,
                 "method_used": method_used,
                 "vclay_source": vclay_src if carb_sub == "single" else "gamma",
+                "gamma_source_requested": source,
+                "spectral_coverage_pct": spectral_coverage_pct,
                 "linearize_pef": bool(req.carbonate_linearize_pef),
                 "pef_available": pef_available,
                 "barite_fallback_count": barite_fallback_count,
@@ -6274,7 +6406,7 @@ def workspace_lithology(
                 "mean_vclay": round(float(vclay_s.dropna().mean()), 4)
                 if vclay_s.notna().any()
                 else None,
-                "notice": notice,
+                "notice": " ".join(notices) if notices else None,
             }
 
         elif model == "multi_mineral":
@@ -7396,13 +7528,8 @@ def workspace_porosity(
                     pef_fluid=req.pef_fluid,
                 )
                 if np.any(need_fallback):
-                    vsh_fb_s = _compute_vsh_from_request(
-                        df, req, use_enhanced=req.use_enhanced_logs
-                    )
-                    vsh_fb_v = (
-                        vsh_fb_s.loc[valid_mask].to_numpy(dtype=float)
-                        if vsh_fb_s.notna().any()
-                        else None
+                    _, vsh_fb_v, _, _ = _compute_carbonate_vsh(
+                        df, req, valid_mask, use_enhanced=req.use_enhanced_logs
                     )
                     vcld_m, vcalc_m, vdolo_m = carb_poro_model.estimate_lithology(
                         nphi_v,

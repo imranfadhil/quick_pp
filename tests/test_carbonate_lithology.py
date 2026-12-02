@@ -276,3 +276,83 @@ def test_stateless_carbonate_endpoint():
     assert len(rows) == 2
     assert rows[0]["VCALC"] == pytest.approx(1.0, abs=1e-2)
     assert rows[1]["VDOLO"] == pytest.approx(1.0, abs=1e-2)
+
+
+def test_workspace_carbonate_cgr_missing_or_partial_in_zone_falls_back_to_gr(
+    carb_client_and_state,
+):
+    """When CGR is missing or only partially present in the filtered zone, carbonate
+    lithology must fall back per-row to GR instead of blanking out to NaN."""
+    client, state = carb_client_and_state
+    root = "/quick_pp/workspace/projects/1/wells/W"
+
+    # Case 1: CGR is 100% NaN in the active zone (e.g. only exists in another zone)
+    state["df"] = state["df"].copy()
+    state["df"]["CGR"] = np.nan
+    res_zero = client.post(
+        root + "/lithology",
+        json={
+            "model": "carbonate",
+            "carbonate_model": "double",
+            "carbonate_method": "neu_den",
+            "gamma_source": "cgr",
+            "gamma_curve": "CGR",
+            "gamma_clean": 10.0,
+            "gamma_shale": 110.0,
+            "gr_clean": 15.0,
+            "gr_clay": 115.0,
+        },
+    )
+    assert res_zero.status_code == 200, res_zero.text
+    b0 = res_zero.json()
+    assert b0["carbonate_summary"]["spectral_coverage_pct"] == 0.0
+    assert "fell back to GR" in (b0["carbonate_summary"]["notice"] or "")
+    # No valid row should be blanked to NaN
+    assert all(v is not None for v in b0["data"]["VCALC"][:5])
+    assert all(v is not None for v in b0["data"]["VDOLO"][:5])
+    np.testing.assert_allclose(b0["data"]["VCLAY"][:4], [0.0, 0.0, 0.0, 0.25], atol=0.02)
+
+    # Case 2: Partial CGR coverage (only row 0 and row 3 have CGR; others NaN)
+    # Plus an extra shoulder row where CGR exists but NPHI/RHOB are NaN.
+    df_partial = state["df"].copy()
+    df_partial["CGR"] = [10.0, np.nan, np.nan, 35.0, np.nan, np.nan]
+    shoulder = pd.DataFrame(
+        {
+            "DEPTH": [1999.0],
+            "GR": [20.0],
+            "CGR": [15.0],
+            "NPHI": [np.nan],
+            "RHOB": [np.nan],
+            "PEF": [np.nan],
+            "DTC": [np.nan],
+            "BADHOLE": [0.0],
+        }
+    )
+    state["df"] = pd.concat([shoulder, df_partial], ignore_index=True)
+
+    res_partial = client.post(
+        root + "/lithology",
+        json={
+            "model": "carbonate",
+            "carbonate_model": "double",
+            "carbonate_method": "neu_den",
+            "gamma_source": "cgr",
+            "gamma_curve": "CGR",
+            "gamma_clean": 10.0,
+            "gamma_shale": 110.0,
+            "gr_clean": 15.0,
+            "gr_clay": 115.0,
+        },
+    )
+    assert res_partial.status_code == 200, res_partial.text
+    bp = res_partial.json()
+    # 2 of 6 valid NPHI/RHOB rows have CGR -> 33.3% coverage
+    assert bp["carbonate_summary"]["spectral_coverage_pct"] == pytest.approx(33.3, abs=0.2)
+    assert "filled gaps with GR" in (bp["carbonate_summary"]["notice"] or "")
+    # All 6 valid NPHI/RHOB rows (indices 1..6) must compute cleanly with zero NaNs
+    assert all(v is not None for v in bp["data"]["VCALC"][1:])
+    assert all(v is not None for v in bp["data"]["VDOLO"][1:])
+    np.testing.assert_allclose(bp["data"]["VCALC"][1:5], [1.0, 0.0, 0.5, 0.75], atol=0.02)
+    np.testing.assert_allclose(bp["data"]["VDOLO"][1:5], [0.0, 1.0, 0.5, 0.0], atol=0.02)
+    np.testing.assert_allclose(bp["data"]["VCLAY"][1:5], [0.0, 0.0, 0.0, 0.25], atol=0.02)
+

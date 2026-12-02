@@ -220,6 +220,8 @@
 		method_requested: string;
 		method_used: string;
 		vclay_source: string;
+		gamma_source_requested?: string;
+		spectral_coverage_pct?: number | null;
 		linearize_pef: boolean;
 		pef_available: boolean;
 		barite_fallback_count: number;
@@ -238,33 +240,119 @@
 		vuggy_pct: number;
 	} | null>(null);
 
+	/** Visible indices paired with finite NPHI and RHOB in the active depth/zone filter. */
+	const activeLithoIndices = $derived.by(() => {
+		const indices = wellData.visibleIndices;
+		const useHc = workbench.lithoParams.logCorrectionMode !== 'none';
+		const nphi = (useHc ? wellData.curves['NPHI_HC'] : undefined) ?? wellData.curves['NPHI'];
+		const rhob = (useHc ? wellData.curves['RHOB_HC'] : undefined) ?? wellData.curves['RHOB'];
+		if (!nphi || !rhob) return indices;
+		const paired = indices.filter(
+			(i) => Number.isFinite(nphi[i]) && Number.isFinite(rhob[i])
+		);
+		return paired.length > 0 ? paired : indices;
+	});
+
 	const hasPefCurve = $derived.by(() => {
 		const arr = wellData.curves['PEF'];
-		return Boolean(arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v)));
+		if (!arr) return false;
+		return activeLithoIndices.some((i) => typeof arr[i] === 'number' && Number.isFinite(arr[i]));
 	});
 
 	const hasSonicCurve = $derived.by(() => {
 		for (const k of ['DTC', 'DT']) {
 			const arr = wellData.curves[k];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) return true;
+			if (arr && activeLithoIndices.some((i) => typeof arr[i] === 'number' && Number.isFinite(arr[i]) && arr[i] > 0)) {
+				return true;
+			}
 		}
 		return false;
 	});
 
-	const hasSpectralGrCurves = $derived.by(() => {
+	const spectralGrStatus = $derived.by(() => {
+		const indices = activeLithoIndices;
+		const total = indices.length;
+		if (total === 0) return null;
+
 		const cgr = wellData.curves['CGR'];
-		if (cgr && cgr.some((v) => typeof v === 'number' && Number.isFinite(v))) return 'cgr' as const;
-		const th = wellData.curves['THOR'] ?? wellData.curves[workbench.lithoParams.thoriumCurve.toUpperCase()];
-		const k = wellData.curves['POTA'] ?? wellData.curves[workbench.lithoParams.potassiumCurve.toUpperCase()];
-		if (
-			th &&
-			k &&
-			th.some((v) => typeof v === 'number' && Number.isFinite(v)) &&
-			k.some((v) => typeof v === 'number' && Number.isFinite(v))
-		) {
-			return 'derived_cgr' as const;
+		if (cgr) {
+			let count = 0;
+			for (const i of indices) {
+				if (typeof cgr[i] === 'number' && Number.isFinite(cgr[i])) count++;
+			}
+			if (count > 0) {
+				return {
+					source: 'cgr' as const,
+					curve: 'CGR',
+					validCount: count,
+					totalCount: total,
+					coveragePct: Math.round((count / total) * 100)
+				};
+			}
+		}
+
+		const thName = workbench.lithoParams.thoriumCurve.toUpperCase();
+		const kName = workbench.lithoParams.potassiumCurve.toUpperCase();
+		const th = wellData.curves[thName] ?? wellData.curves['THOR'];
+		const k = wellData.curves[kName] ?? wellData.curves['POTA'];
+		if (th && k) {
+			let count = 0;
+			for (const i of indices) {
+				if (
+					typeof th[i] === 'number' &&
+					Number.isFinite(th[i]) &&
+					th[i] >= 0 &&
+					typeof k[i] === 'number' &&
+					Number.isFinite(k[i]) &&
+					k[i] >= 0
+				) {
+					count++;
+				}
+			}
+			if (count > 0) {
+				return {
+					source: 'derived_cgr' as const,
+					curve: 'Derived CGR',
+					validCount: count,
+					totalCount: total,
+					coveragePct: Math.round((count / total) * 100)
+				};
+			}
 		}
 		return null;
+	});
+
+	const activeSpectralCoveragePct = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		if (lp.gammaSource === 'gr') return null;
+		const indices = activeLithoIndices;
+		const total = indices.length;
+		if (total === 0) return 0;
+		let count = 0;
+		if (lp.gammaSource === 'cgr') {
+			const arr = wellData.curves[lp.gammaCurve.toUpperCase()];
+			if (!arr) return 0;
+			for (const i of indices) {
+				if (typeof arr[i] === 'number' && Number.isFinite(arr[i])) count++;
+			}
+		} else {
+			const th = wellData.curves[lp.thoriumCurve.toUpperCase()];
+			const k = wellData.curves[lp.potassiumCurve.toUpperCase()];
+			if (!th || !k) return 0;
+			for (const i of indices) {
+				if (
+					typeof th[i] === 'number' &&
+					Number.isFinite(th[i]) &&
+					th[i] >= 0 &&
+					typeof k[i] === 'number' &&
+					Number.isFinite(k[i]) &&
+					k[i] >= 0
+				) {
+					count++;
+				}
+			}
+		}
+		return Math.round((count / total) * 100);
 	});
 
 	const isSandstoneNphiScale = $derived(workbench.envCorrParams.nphiMatrixTo === 'sandstone');
@@ -1376,21 +1464,54 @@
 						{/if}
 					{/if}
 
-					{#if workbench.lithoParams.gammaSource === 'gr' && hasSpectralGrCurves && !(workbench.lithoParams.carbonateModel === 'single' && workbench.lithoParams.carbonateVclaySource === 'neu_den')}
-						<div class="flex items-center justify-between gap-1.5 rounded-xs border border-emerald-200 bg-emerald-50/80 px-1.5 py-1 text-[9.5px] text-emerald-950">
-							<span>Uranium-free spectral CGR available — recommended for carbonate V<sub>cl</sub>.</span>
-							<button
-								type="button"
-								onclick={() => {
-									selectGamma(workbench.lithoParams, { gammaSource: hasSpectralGrCurves });
-									wellData.applyLiveVshGr();
-									executeLithoPoro(false);
-								}}
-								class="shrink-0 rounded-xs border border-emerald-300 bg-white px-1.5 py-0.5 font-semibold text-emerald-800 hover:bg-emerald-100"
+					{#if !(workbench.lithoParams.carbonateModel === 'single' && workbench.lithoParams.carbonateVclaySource === 'neu_den')}
+						{#if workbench.lithoParams.gammaSource === 'gr' && spectralGrStatus}
+							<div class="flex items-center justify-between gap-1.5 rounded-xs border border-emerald-200 bg-emerald-50/80 px-1.5 py-1 text-[9.5px] text-emerald-950">
+								<span>
+									Uranium-free {spectralGrStatus.curve} covers <strong>{spectralGrStatus.coveragePct}%</strong> of active interval{spectralGrStatus.coveragePct < 100 ? ' (GR fills gaps)' : ''}.
+								</span>
+								<button
+									type="button"
+									onclick={() => {
+										selectGamma(
+											workbench.lithoParams,
+											spectralGrStatus.source === 'cgr'
+												? { gammaSource: 'cgr', gammaCurve: spectralGrStatus.curve }
+												: { gammaSource: 'derived_cgr' }
+										);
+										wellData.applyLiveVshGr();
+										executeLithoPoro(false);
+									}}
+									class="shrink-0 rounded-xs border border-emerald-300 bg-white px-1.5 py-0.5 font-semibold text-emerald-800 hover:bg-emerald-100"
+								>
+									Use {spectralGrStatus.source === 'cgr' ? 'CGR' : 'Th+K CGR'}
+								</button>
+							</div>
+						{:else if workbench.lithoParams.gammaSource !== 'gr'}
+							{@const covPct = activeSpectralCoveragePct ?? 0}
+							<div
+								class="flex items-center justify-between gap-1.5 rounded-xs border px-1.5 py-1 text-[9.5px] {covPct === 0
+									? 'border-amber-300 bg-amber-50 text-amber-950'
+									: covPct < 100
+										? 'border-amber-200 bg-amber-50/70 text-amber-950'
+										: 'border-emerald-200 bg-emerald-50/70 text-emerald-950'}"
 							>
-								Use {hasSpectralGrCurves === 'cgr' ? 'CGR' : 'Th+K CGR'}
-							</button>
-						</div>
+								<span>
+									V<sub>cl</sub>: <strong>{gammaLabel(workbench.lithoParams)}</strong> · {covPct}% in active interval{covPct === 0 ? ' (using GR fallback)' : covPct < 100 ? ' (GR fills gaps)' : ''}
+								</span>
+								<button
+									type="button"
+									onclick={() => {
+										selectGamma(workbench.lithoParams, { gammaSource: 'gr' });
+										wellData.applyLiveVshGr();
+										executeLithoPoro(false);
+									}}
+									class="shrink-0 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 py-0.5 font-semibold text-[var(--text-primary)] hover:bg-slate-100"
+								>
+									Use GR
+								</button>
+							</div>
+						{/if}
 					{/if}
 
 					{#if isSandstoneNphiScale}
