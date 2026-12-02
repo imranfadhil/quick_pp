@@ -1703,6 +1703,100 @@ def apply_environmental_corrections(
 # --------------------------------------------------------------------------- #
 
 
+def build_qc_weighting_exclude_mask(
+    df: pd.DataFrame,
+    coal_rhob_max: float = 2.0,
+    coal_nphi_min: float = 0.30,
+    shoulder_pts: int = 2,
+    manual_overrides: Optional[Iterable[Dict[str, Any]]] = None,
+) -> np.ndarray:
+    """Identify coal and coal-shoulder samples that must be isolated from QC blending.
+
+    Coal seams often remain in-gauge (high ``*_QC_CONF``) immediately adjacent to
+    washed-out shales (low ``*_QC_CONF``). Excluding them from both the donor pool
+    and the blended target prevents coal density (~1.4-1.8 g/cc) from bleeding into
+    adjacent washed-out shales (creating false clean sand / high porosity) while
+    also preventing washed-out coal beds from being erased into shale.
+    """
+    n = len(df)
+    excl = np.zeros(n, dtype=bool)
+    if n == 0:
+        return excl
+
+    # 1. Explicit saved coal flags when available
+    for col in ("COAL_FLAG", "COAL_FLAG_BASE", "VCOAL"):
+        if col in df.columns:
+            arr = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+            excl |= np.isfinite(arr) & (arr >= 0.5)
+
+    # 2. Raw log coal-box screen + immediate shoulder buffer along sorted depth
+    if "RHOB" in df.columns and "NPHI" in df.columns:
+        rhob = pd.to_numeric(df["RHOB"], errors="coerce").to_numpy(dtype=float)
+        nphi = pd.to_numeric(df["NPHI"], errors="coerce").to_numpy(dtype=float)
+        raw_coal = (
+            np.isfinite(rhob)
+            & np.isfinite(nphi)
+            & (rhob < float(coal_rhob_max))
+            & (nphi > float(coal_nphi_min))
+        )
+        if raw_coal.any() and shoulder_pts > 0:
+            if "DEPTH" in df.columns:
+                depth = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                order = np.argsort(
+                    np.where(np.isfinite(depth), depth, np.inf), kind="stable"
+                )
+            else:
+                order = np.arange(n)
+            rc_s = raw_coal[order]
+            rh_s = rhob[order]
+            np_s = nphi[order]
+            sh_s = rc_s.copy()
+            rhob_shoulder = float(coal_rhob_max) + 0.25
+            nphi_shoulder = float(coal_nphi_min) - 0.03
+            coal_idx = np.flatnonzero(rc_s)
+            for idx_c in coal_idx:
+                lo = max(0, idx_c - int(shoulder_pts))
+                hi = min(n, idx_c + int(shoulder_pts) + 1)
+                for j in range(lo, hi):
+                    if not sh_s[j] and np.isfinite(rh_s[j]) and np.isfinite(np_s[j]):
+                        if rh_s[j] < rhob_shoulder and np_s[j] > nphi_shoulder:
+                            sh_s[j] = True
+            expanded = np.zeros(n, dtype=bool)
+            expanded[order] = sh_s
+            excl |= expanded
+        else:
+            excl |= raw_coal
+
+    # 3. Respect manual coal overrides when provided
+    if manual_overrides and "DEPTH" in df.columns:
+        depth = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
+        for ov in manual_overrides:
+            if not isinstance(ov, dict) or ov.get("enabled") is False:
+                continue
+            mode = str(ov.get("coalMode") or ov.get("coal_mode") or "").strip().lower()
+            if mode not in ("flag", "unflag"):
+                continue
+            dmin = ov.get("minDepth", ov.get("min_depth"))
+            dmax = ov.get("maxDepth", ov.get("max_depth"))
+            if dmin is None or dmax is None:
+                continue
+            try:
+                lo_d, hi_d = float(dmin), float(dmax)
+            except (TypeError, ValueError):
+                continue
+            if lo_d > hi_d:
+                lo_d, hi_d = hi_d, lo_d
+            in_iv = np.isfinite(depth) & (depth >= lo_d) & (depth <= hi_d)
+            if mode == "flag":
+                excl |= in_iv
+            else:
+                excl &= ~in_iv
+
+    return excl
+
+
 def confidence_weighted_curve(
     values,
     conf,
@@ -1710,34 +1804,95 @@ def confidence_weighted_curve(
     good_conf: float = 0.8,
     min_conf: float = 0.2,
     window: int = 41,
+    exclude_mask=None,
+    guide=None,
+    guide_tol: Optional[float] = None,
+    max_gap: Optional[int] = None,
 ) -> pd.Series:
-    """Blend a curve with a local trend according to per-sample confidence.
+    """Blend a curve with a local lithology-consistent trend according to per-sample confidence.
 
-    ``out = w * value + (1 - w) * trend`` where the trend is the rolling median of
-    high-confidence samples (confidence >= ``good_conf``) interpolated along depth,
-    and ``w`` is the confidence rescaled so ``min_conf`` maps to 0 and
-    ``good_conf`` to 1. Samples below ``min_conf`` take the trend entirely. Samples
-    without any trend (no high-confidence neighbours) keep their value. This lets
-    downstream modules use all data while down-weighting unreliable intervals
-    instead of applying a binary badhole mask.
+    ``out = w * value + (1 - w) * trend`` where the trend is the local median of
+    high-confidence samples (``conf >= good_conf`` and not in ``exclude_mask``),
+    and ``w`` rescales ``conf`` linearly from 0 at ``min_conf`` to 1 at ``good_conf``.
+
+    Safeguards against cross-bed / coal contamination:
+    * Samples in ``exclude_mask`` (e.g. coal seams and shoulders) are neither used
+      as trend donors nor overwritten by surrounding non-coal trends.
+    * When ``guide`` (e.g. GR) is supplied, only high-confidence neighbors within
+      the local ``window`` whose ``guide`` value is within ``guide_tol`` of the
+      target sample contribute to its trend, preventing clean sands or anomalous
+      beds from bleeding into washed-out shales (and vice versa).
+    * When no local donors exist (e.g. thick washouts with no matching in-gauge
+      neighbors), samples retain their own value rather than interpolating blindly
+      across lithology boundaries.
     """
     v = pd.Series(np.asarray(values, dtype=float))
     c = pd.Series(np.asarray(conf, dtype=float)).fillna(0.0).clip(0.0, 1.0)
+    n = len(v)
+    if n == 0:
+        return v.copy()
+
     if depth is not None:
         d = np.asarray(depth, dtype=float)
         order = np.argsort(d, kind="stable")
     else:
-        d = np.arange(len(v), dtype=float)
-        order = np.arange(len(v))
-    vs, cs = v.iloc[order].reset_index(drop=True), c.iloc[order].reset_index(drop=True)
-    good = vs.where(cs >= good_conf)
-    trend = good.rolling(window, center=True, min_periods=3).median()
-    trend = trend.interpolate(limit_direction="both", limit_area=None)
-    w = ((cs - min_conf) / max(good_conf - min_conf, 1e-6)).clip(0.0, 1.0)
-    blended = w * vs + (1.0 - w) * trend
-    blended = blended.where(trend.notna(), vs)
-    blended = blended.where(vs.notna(), np.nan)
-    out = pd.Series(np.nan, index=range(len(v)), dtype=float)
-    out.iloc[order] = blended.to_numpy()
+        order = np.arange(n)
+
+    vs = v.iloc[order].to_numpy(dtype=float)
+    cs = c.iloc[order].to_numpy(dtype=float)
+    if exclude_mask is not None:
+        excl_arr = np.asarray(exclude_mask, dtype=bool)
+        if len(excl_arr) == n:
+            excl_s = excl_arr[order]
+        else:
+            excl_s = np.zeros(n, dtype=bool)
+    else:
+        excl_s = np.zeros(n, dtype=bool)
+
+    is_donor = np.isfinite(vs) & (cs >= good_conf) & (~excl_s)
+    half = max(int(window) // 2, 1)
+
+    if guide is not None:
+        g_arr = np.asarray(guide, dtype=float)
+        gs = g_arr[order] if len(g_arr) == n else np.full(n, np.nan, dtype=float)
+        finite_g = gs[np.isfinite(gs) & (~excl_s)]
+        if guide_tol is not None and np.isfinite(guide_tol) and float(guide_tol) > 0:
+            tol = float(guide_tol)
+        elif len(finite_g) >= 3:
+            p10, p90 = np.percentile(finite_g, [10.0, 90.0])
+            tol = float(min(25.0, max(12.0, 0.25 * (p90 - p10))))
+        else:
+            tol = 20.0
+
+        trend_arr = np.full(n, np.nan, dtype=float)
+        targets = np.flatnonzero(np.isfinite(vs) & (cs < good_conf) & (~excl_s))
+        for i in targets:
+            lo = max(0, i - half)
+            hi = min(n, i + half + 1)
+            mask = is_donor[lo:hi]
+            if not np.any(mask):
+                continue
+            gi = gs[i]
+            if np.isfinite(gi):
+                g_win = gs[lo:hi]
+                mask = mask & np.isfinite(g_win) & (np.abs(g_win - gi) <= tol)
+            if int(np.count_nonzero(mask)) >= 3:
+                trend_arr[i] = float(np.median(vs[lo:hi][mask]))
+        trend = pd.Series(trend_arr)
+    else:
+        good = pd.Series(np.where(is_donor, vs, np.nan))
+        trend = good.rolling(window, center=True, min_periods=3).median()
+        gap_limit = (
+            int(max_gap) if max_gap is not None else min(max(int(window) // 4, 2), 6)
+        )
+        if gap_limit > 0:
+            trend = trend.interpolate(limit=gap_limit, limit_area="inside")
+
+    w = np.clip((cs - min_conf) / max(good_conf - min_conf, 1e-6), 0.0, 1.0)
+    t_np = trend.to_numpy(dtype=float)
+    blended = np.where(np.isfinite(t_np) & (~excl_s), w * vs + (1.0 - w) * t_np, vs)
+    blended = np.where(np.isfinite(vs), blended, np.nan)
+    out = pd.Series(np.nan, index=range(n), dtype=float)
+    out.iloc[order] = blended
     out.index = v.index
     return out

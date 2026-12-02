@@ -452,15 +452,36 @@ def _select_conditioned_curve(
                 else None
             )
             try:
+                from quick_pp.borehole_corrections import (
+                    build_qc_weighting_exclude_mask,
+                )
+
+                exclude_mask = build_qc_weighting_exclude_mask(df)
+                gr_guide = None
+                if qc_prefix != "GR":
+                    for gcol in ("GR_ENV_CORR", "GR", "CGR", "SGR"):
+                        if gcol in df.columns:
+                            gs = pd.to_numeric(df[gcol], errors="coerce")
+                            if gs.notna().any():
+                                gr_guide = gs.to_numpy(dtype=float)
+                                break
                 if qc_prefix == "RT":
                     lb = np.log10(base_s.clip(lower=1e-3))
                     blended = confidence_weighted_curve(
-                        lb, conf_s.fillna(1.0), depth=depth_arr
+                        lb,
+                        conf_s.fillna(1.0),
+                        depth=depth_arr,
+                        exclude_mask=exclude_mask,
+                        guide=gr_guide,
                     )
                     out = pd.Series(10.0 ** blended.to_numpy(), index=idx)
                     return out.where(base_s.notna())
                 blended = confidence_weighted_curve(
-                    base_s, conf_s.fillna(1.0), depth=depth_arr
+                    base_s,
+                    conf_s.fillna(1.0),
+                    depth=depth_arr,
+                    exclude_mask=exclude_mask,
+                    guide=gr_guide,
                 )
                 blended.index = idx
                 return blended.where(base_s.notna())

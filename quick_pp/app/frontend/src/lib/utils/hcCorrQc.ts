@@ -230,8 +230,102 @@ export function computeTheoreticalHcAngleDeg(
 }
 
 /**
+ * Build a coal + coal-shoulder exclusion mask over `indices` matching
+ * `quick_pp.borehole_corrections.build_qc_weighting_exclude_mask`.
+ */
+function buildQcWeightingExcludeMask(
+	curves: Record<string, Array<number | null> | undefined>,
+	indices: number[],
+	params: Pick<HcQcParamsInput, 'coalRhobMax' | 'coalNphiMin'>
+): boolean[] {
+	const m = indices.length;
+	const excl = new Array<boolean>(m).fill(false);
+	if (m === 0) return excl;
+
+	const flagCols = ['COAL_FLAG', 'COAL_FLAG_BASE', 'VCOAL']
+		.map((c) => curves[c])
+		.filter((a): a is Array<number | null> => Boolean(a));
+	for (let k = 0; k < m; k++) {
+		const idx = indices[k];
+		for (const arr of flagCols) {
+			const v = arr[idx];
+			if (isFiniteNum(v) && v >= 0.5) {
+				excl[k] = true;
+				break;
+			}
+		}
+	}
+
+	const rhobArr = curves['RHOB'];
+	const nphiArr = curves['NPHI'];
+	if (rhobArr && nphiArr) {
+		const coalRhobMax = isFiniteNum(params.coalRhobMax) ? params.coalRhobMax : 2.0;
+		const coalNphiMin = isFiniteNum(params.coalNphiMin) ? params.coalNphiMin : 0.3;
+		const rawCoal = new Array<boolean>(m).fill(false);
+		let anyRawCoal = false;
+		for (let k = 0; k < m; k++) {
+			const idx = indices[k];
+			const r = rhobArr[idx];
+			const n = nphiArr[idx];
+			if (isFiniteNum(r) && isFiniteNum(n) && r < coalRhobMax && n > coalNphiMin) {
+				rawCoal[k] = true;
+				excl[k] = true;
+				anyRawCoal = true;
+			}
+		}
+		if (anyRawCoal) {
+			const shoulderPts = 2;
+			const rhobShoulder = coalRhobMax + 0.25;
+			const nphiShoulder = coalNphiMin - 0.03;
+			for (let k = 0; k < m; k++) {
+				if (!rawCoal[k]) continue;
+				const lo = Math.max(0, k - shoulderPts);
+				const hi = Math.min(m - 1, k + shoulderPts);
+				for (let j = lo; j <= hi; j++) {
+					if (excl[j]) continue;
+					const idx = indices[j];
+					const r = rhobArr[idx];
+					const n = nphiArr[idx];
+					if (isFiniteNum(r) && isFiniteNum(n) && r < rhobShoulder && n > nphiShoulder) {
+						excl[j] = true;
+					}
+				}
+			}
+		}
+	}
+
+	return excl;
+}
+
+/**
+ * Resolve lithology guide curve (GR_ENV_CORR when active, else GR/CGR/SGR)
+ * matching `_apply_qc_weighted_inputs`.
+ */
+function resolveGrGuideCurve(
+	curves: Record<string, Array<number | null> | undefined>,
+	useEnv: boolean
+): Array<number | null> | null {
+	const grEnv = curves['GR_ENV_CORR'];
+	const grRaw = curves['GR'];
+	if (useEnv && grEnv && grEnv.some(isFiniteNum)) {
+		const len = Math.max(grEnv.length, grRaw?.length ?? 0);
+		const merged = new Array<number | null>(len).fill(null);
+		for (let i = 0; i < len; i++) {
+			if (isFiniteNum(grEnv[i])) merged[i] = grEnv[i]!;
+			else if (grRaw && isFiniteNum(grRaw[i])) merged[i] = grRaw[i]!;
+		}
+		return merged;
+	}
+	for (const col of ['GR', 'CGR', 'SGR']) {
+		const arr = curves[col];
+		if (arr && arr.some(isFiniteNum)) return arr;
+	}
+	return null;
+}
+
+/**
  * Mirror `quick_pp.borehole_corrections.confidence_weighted_curve` over the visible indices
- * so client-side deltas and water-zone null checks match `_apply_qc_weighted_inputs`.
+ * so client-side deltas, Litho crossplots, and water-zone null checks match `_apply_qc_weighted_inputs`.
  */
 function confidenceWeightedOverIndices(
 	baseValues: Array<number | null>,
@@ -239,7 +333,9 @@ function confidenceWeightedOverIndices(
 	indices: number[],
 	goodConf: number = 0.8,
 	minConf: number = 0.2,
-	window: number = 41
+	window: number = 41,
+	excludeMask: boolean[] | null = null,
+	guideCurve: Array<number | null> | null = null
 ): Array<number | null> {
 	const out = [...baseValues];
 	const m = indices.length;
@@ -247,7 +343,8 @@ function confidenceWeightedOverIndices(
 
 	const vals: Array<number | null> = new Array(m);
 	const confs: number[] = new Array(m);
-	const goodVals: Array<number | null> = new Array(m);
+	const excl: boolean[] = excludeMask && excludeMask.length === m ? excludeMask : new Array(m).fill(false);
+	const isDonor: boolean[] = new Array(m);
 
 	for (let k = 0; k < m; k++) {
 		const idx = indices[k];
@@ -256,41 +353,80 @@ function confidenceWeightedOverIndices(
 		const c = isFiniteNum(cRaw) ? Math.max(0, Math.min(1, cRaw)) : 1.0;
 		vals[k] = isFiniteNum(v) ? v : null;
 		confs[k] = c;
-		goodVals[k] = vals[k] !== null && c >= goodConf ? vals[k] : null;
+		isDonor[k] = vals[k] !== null && c >= goodConf && !excl[k];
 	}
 
-	// Centered rolling median over good-confidence samples (window=41, min_periods=3)
-	const half = Math.floor(window / 2);
+	const half = Math.max(Math.floor(window / 2), 1);
 	const trend: Array<number | null> = new Array(m).fill(null);
-	for (let k = 0; k < m; k++) {
-		const lo = Math.max(0, k - half);
-		const hi = Math.min(m - 1, k + half);
-		const buf: number[] = [];
-		for (let j = lo; j <= hi; j++) {
-			const gv = goodVals[j];
-			if (gv !== null) buf.push(gv);
-		}
-		if (buf.length >= 3) {
-			buf.sort((a, b) => a - b);
-			const mid = Math.floor(buf.length / 2);
-			trend[k] = buf.length % 2 === 1 ? buf[mid] : 0.5 * (buf[mid - 1] + buf[mid]);
-		}
-	}
 
-	// Linearly interpolate & edge-fill trend (`limit_direction="both"`)
-	const finitePos: number[] = [];
-	for (let k = 0; k < m; k++) {
-		if (trend[k] !== null) finitePos.push(k);
-	}
-	if (finitePos.length > 0) {
-		const first = finitePos[0];
-		for (let k = 0; k < first; k++) trend[k] = trend[first];
-		const last = finitePos[finitePos.length - 1];
-		for (let k = last + 1; k < m; k++) trend[k] = trend[last];
+	if (guideCurve) {
+		const gs: Array<number | null> = new Array(m);
+		const finiteGuide: number[] = [];
+		for (let k = 0; k < m; k++) {
+			const g = guideCurve[indices[k]];
+			if (isFiniteNum(g)) {
+				gs[k] = g;
+				if (!excl[k]) finiteGuide.push(g);
+			} else {
+				gs[k] = null;
+			}
+		}
+		let tol = 20.0;
+		if (finiteGuide.length >= 3) {
+			const p10 = percentile(finiteGuide, 0.1);
+			const p90 = percentile(finiteGuide, 0.9);
+			if (p10 !== null && p90 !== null) {
+				tol = Math.min(25.0, Math.max(12.0, 0.25 * (p90 - p10)));
+			}
+		}
+
+		for (let k = 0; k < m; k++) {
+			if (vals[k] === null || confs[k] >= goodConf || excl[k]) continue;
+			const lo = Math.max(0, k - half);
+			const hi = Math.min(m - 1, k + half);
+			const gk = gs[k];
+			const buf: number[] = [];
+			for (let j = lo; j <= hi; j++) {
+				if (!isDonor[j]) continue;
+				if (gk !== null) {
+					const gj = gs[j];
+					if (gj === null || Math.abs(gj - gk) > tol) continue;
+				}
+				buf.push(vals[j]!);
+			}
+			if (buf.length >= 3) {
+				buf.sort((a, b) => a - b);
+				const mid = Math.floor(buf.length / 2);
+				trend[k] = buf.length % 2 === 1 ? buf[mid] : 0.5 * (buf[mid - 1] + buf[mid]);
+			}
+		}
+	} else {
+		// Centered rolling median over non-excluded good-confidence donors
+		for (let k = 0; k < m; k++) {
+			const lo = Math.max(0, k - half);
+			const hi = Math.min(m - 1, k + half);
+			const buf: number[] = [];
+			for (let j = lo; j <= hi; j++) {
+				if (isDonor[j]) buf.push(vals[j]!);
+			}
+			if (buf.length >= 3) {
+				buf.sort((a, b) => a - b);
+				const mid = Math.floor(buf.length / 2);
+				trend[k] = buf.length % 2 === 1 ? buf[mid] : 0.5 * (buf[mid - 1] + buf[mid]);
+			}
+		}
+
+		// Bounded interior-only interpolation (never extrapolate past edges or bridge wide beds)
+		const gapLimit = Math.min(Math.max(Math.floor(window / 4), 2), 6);
+		const finitePos: number[] = [];
+		for (let k = 0; k < m; k++) {
+			if (trend[k] !== null) finitePos.push(k);
+		}
 		for (let p = 0; p < finitePos.length - 1; p++) {
 			const a = finitePos[p];
 			const b = finitePos[p + 1];
-			if (b - a <= 1) continue;
+			const gap = b - a - 1;
+			if (gap <= 0 || gap > gapLimit) continue;
 			const va = trend[a]!;
 			const vb = trend[b]!;
 			for (let k = a + 1; k < b; k++) {
@@ -309,7 +445,7 @@ function confidenceWeightedOverIndices(
 			out[idx] = null;
 			continue;
 		}
-		if (tr === null) {
+		if (tr === null || excl[k]) {
 			out[idx] = v;
 			continue;
 		}
@@ -319,11 +455,19 @@ function confidenceWeightedOverIndices(
 	return out;
 }
 
-function resolveBaselineCurve(
+export function resolveBaselineCurve(
 	curves: Record<string, Array<number | null> | undefined>,
 	base: 'NPHI' | 'RHOB',
 	indices: number[],
-	params: HcQcParamsInput
+	params: Pick<
+		HcQcParamsInput,
+		| 'useRawOriLogs'
+		| 'useNormalizedLogs'
+		| 'useEnvCorrected'
+		| 'confidenceWeighting'
+		| 'coalRhobMax'
+		| 'coalNphiMin'
+	>
 ): { name: string; values: Array<number | null> } | null {
 	const rawArr = curves[base];
 	const oriArr = curves[`${base}_ORI`];
@@ -362,9 +506,20 @@ function resolveBaselineCurve(
 	}
 
 	if (useConf && confArr) {
+		const excludeMask = buildQcWeightingExcludeMask(curves, indices, params);
+		const guideCurve = resolveGrGuideCurve(curves, useEnv);
 		return {
 			name: `${sourceName} (conf-wt)`,
-			values: confidenceWeightedOverIndices(merged, confArr, indices)
+			values: confidenceWeightedOverIndices(
+				merged,
+				confArr,
+				indices,
+				0.8,
+				0.2,
+				41,
+				excludeMask,
+				guideCurve
+			)
 		};
 	}
 

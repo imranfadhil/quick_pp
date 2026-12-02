@@ -36,6 +36,7 @@
 	import {
 		buildHcCorrQcPlot,
 		computeHcCorrQcSummary,
+		resolveBaselineCurve,
 		resolveHcQcFiltrate,
 		type HcQcParamsInput
 	} from '$lib/utils/hcCorrQc';
@@ -1585,18 +1586,44 @@
 		}
 
 		if (effectiveMode === 'nphi-rhob') {
+			const useEnh = workbench.enhanceParams.useEnhancedLogs;
 			const useHc =
 				workbench.lithoParams.logCorrectionMode !== 'none' &&
 				(workbench.lithoParams.enableHcCorrection || workbench.lithoParams.useHcCorrected);
+			const baselineParams = {
+				useRawOriLogs: !workbench.lithoParams.useEditedLogs,
+				useNormalizedLogs: workbench.lithoParams.useNormalizedLogs,
+				useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
+				confidenceWeighting: workbench.envCorrParams.confidenceWeighting,
+				coalRhobMax: workbench.lithoParams.coalRhobMax,
+				coalNphiMin: workbench.lithoParams.coalNphiMin
+			};
+			const baseNphi =
+				resolveBaselineCurve(wellData.curves, 'NPHI', indices, baselineParams)?.values ??
+				wellData.curves['NPHI'] ??
+				[];
+			const baseRhob =
+				resolveBaselineCurve(wellData.curves, 'RHOB', indices, baselineParams)?.values ??
+				wellData.curves['RHOB'] ??
+				[];
+			const hasFiniteCurve = (arr?: Array<number | null>) =>
+				Boolean(arr && arr.some((v) => v !== null && Number.isFinite(v)));
 			const nphiArr =
-				useHc && wellData.curves['NPHI_HC']
-					? wellData.curves['NPHI_HC']
-					: (wellData.curves['NPHI'] ?? []);
+				useEnh && hasFiniteCurve(wellData.curves['NPHI_ENH'])
+					? wellData.curves['NPHI_ENH']!
+					: useHc && hasFiniteCurve(wellData.curves['NPHI_HC'])
+						? wellData.curves['NPHI_HC']!
+						: baseNphi;
 			const rhobArr =
-				useHc && wellData.curves['RHOB_HC']
-					? wellData.curves['RHOB_HC']
-					: (wellData.curves['RHOB'] ?? []);
-			const grArr = wellData.curves['GR'] ?? [];
+				useEnh && hasFiniteCurve(wellData.curves['RHOB_ENH'])
+					? wellData.curves['RHOB_ENH']!
+					: useHc && hasFiniteCurve(wellData.curves['RHOB_HC'])
+						? wellData.curves['RHOB_HC']!
+						: baseRhob;
+			const grArr =
+				workbench.envCorrParams.useEnvCorrected && hasFiniteCurve(wellData.curves['GR_ENV_CORR'])
+					? wellData.curves['GR_ENV_CORR']!
+					: (wellData.curves['GR'] ?? []);
 			const coalFlagArr = wellData.curves['COAL_FLAG'] ?? wellData.curves['VCOAL'] ?? [];
 			const badholeFlagArr =
 				wellData.curves['BADHOLE'] ??
@@ -1626,7 +1653,7 @@
 			for (const idx of indices) {
 				const x = nphiArr[idx];
 				const y = rhobArr[idx];
-				if (Number.isFinite(x) && Number.isFinite(y)) {
+				if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)) {
 					if (y < minRhob && y > 0.8) minRhob = y;
 					const isCoal =
 						showCoalFlags &&
@@ -1645,7 +1672,8 @@
 					} else {
 						xs.push(x);
 						ys.push(y);
-						colors.push(Number.isFinite(grArr[idx]) ? grArr[idx] : 50);
+						const g = grArr[idx];
+						colors.push(typeof g === 'number' && Number.isFinite(g) ? g : 50);
 						customIdx.push(idx);
 					}
 				}
@@ -1711,11 +1739,11 @@
 				});
 			}
 
-			// Show pre-correction HC-flagged or Den-corrected raw points when Log Correction is active
+			// Show pre-correction HC-flagged or Den-corrected baseline points when Log Correction is active
 			const hcFlagArr = wellData.curves['HC_FLAG'] ?? [];
 			const denFlagArr = wellData.curves['DEN_CORR_FLAG'] ?? [];
-			const rawNphiArr = wellData.curves['NPHI'] ?? [];
-			const rawRhobArr = wellData.curves['RHOB'] ?? [];
+			const rawNphiArr = baseNphi;
+			const rawRhobArr = baseRhob;
 			if (
 				useHc &&
 				workbench.lithoParams.logCorrectionMode === 'hc' &&
@@ -1726,14 +1754,18 @@
 				const rawHcYs: number[] = [];
 				const rawHcIdx: number[] = [];
 				for (const idx of indices) {
+					const rn = rawNphiArr[idx];
+					const rr = rawRhobArr[idx];
 					if (
 						Number.isFinite(hcFlagArr[idx]) &&
 						hcFlagArr[idx] >= 0.5 &&
-						Number.isFinite(rawNphiArr[idx]) &&
-						Number.isFinite(rawRhobArr[idx])
+						typeof rn === 'number' &&
+						Number.isFinite(rn) &&
+						typeof rr === 'number' &&
+						Number.isFinite(rr)
 					) {
-						rawHcXs.push(rawNphiArr[idx]);
-						rawHcYs.push(rawRhobArr[idx]);
+						rawHcXs.push(rn);
+						rawHcYs.push(rr);
 						rawHcIdx.push(idx);
 					}
 				}
@@ -1765,14 +1797,18 @@
 				const rawDenYs: number[] = [];
 				const rawDenIdx: number[] = [];
 				for (const idx of indices) {
+					const rn = rawNphiArr[idx];
+					const rr = rawRhobArr[idx];
 					if (
 						Number.isFinite(denFlagArr[idx]) &&
 						denFlagArr[idx] >= 0.5 &&
-						Number.isFinite(rawNphiArr[idx]) &&
-						Number.isFinite(rawRhobArr[idx])
+						typeof rn === 'number' &&
+						Number.isFinite(rn) &&
+						typeof rr === 'number' &&
+						Number.isFinite(rr)
 					) {
-						rawDenXs.push(rawNphiArr[idx]);
-						rawDenYs.push(rawRhobArr[idx]);
+						rawDenXs.push(rn);
+						rawDenYs.push(rr);
 						rawDenIdx.push(idx);
 					}
 				}
@@ -9166,16 +9202,33 @@
 		} else if (mode === 'nphi-rhob') {
 			void wellData.curves['NPHI'];
 			void wellData.curves['RHOB'];
+			void wellData.curves['NPHI_ORI'];
+			void wellData.curves['RHOB_ORI'];
+			void wellData.curves['NPHI_NORM'];
+			void wellData.curves['RHOB_NORM'];
+			void wellData.curves['NPHI_ENV_CORR'];
+			void wellData.curves['RHOB_ENV_CORR'];
+			void wellData.curves['NPHI_QC_CONF'];
+			void wellData.curves['RHOB_QC_CONF'];
+			void wellData.curves['NPHI_ENH'];
+			void wellData.curves['RHOB_ENH'];
 			void wellData.curves['NPHI_HC'];
 			void wellData.curves['RHOB_HC'];
 			void wellData.curves['GR'];
+			void wellData.curves['GR_ENV_CORR'];
 			void wellData.curves['COAL_FLAG'];
+			void wellData.curves['COAL_FLAG_BASE'];
 			void wellData.curves['VCOAL'];
 			void wellData.curves['BADHOLE'];
 			void wellData.curves['BAD_HOLE'];
 			void wellData.curves['BAD_HOLE_FLAG'];
 			void wellData.curves['HC_FLAG'];
 			void wellData.curves['DEN_CORR_FLAG'];
+			void workbench.envCorrParams.useEnvCorrected;
+			void workbench.envCorrParams.confidenceWeighting;
+			void workbench.lithoParams.useEditedLogs;
+			void workbench.lithoParams.useNormalizedLogs;
+			void workbench.enhanceParams.useEnhancedLogs;
 			void workbench.lithoParams.logCorrectionMode;
 			void workbench.lithoParams.enableHcCorrection;
 			void workbench.lithoParams.useHcCorrected;

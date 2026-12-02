@@ -1673,10 +1673,42 @@ def _apply_qc_weighted_inputs(df: pd.DataFrame, req: Any) -> pd.DataFrame:
     if not use_conf and not use_env:
         return out
 
-    from quick_pp.borehole_corrections import confidence_weighted_curve
+    from quick_pp.borehole_corrections import (
+        build_qc_weighting_exclude_mask,
+        confidence_weighted_curve,
+    )
 
     applied: List[str] = []
     depth = out["DEPTH"].to_numpy(dtype=float) if "DEPTH" in out.columns else None
+    exclude_mask = None
+    gr_guide = None
+    if use_conf:
+        coal_rhob_max = float(getattr(req, "coal_rhob_max", 2.0) or 2.0)
+        coal_nphi_min = float(getattr(req, "coal_nphi_min", 0.30) or 0.30)
+        manual_ov = getattr(req, "manual_overrides", None)
+        exclude_mask = build_qc_weighting_exclude_mask(
+            out,
+            coal_rhob_max=coal_rhob_max,
+            coal_nphi_min=coal_nphi_min,
+            manual_overrides=manual_ov,
+        )
+        if use_env and "GR_ENV_CORR" in out.columns:
+            gr_env = pd.to_numeric(out["GR_ENV_CORR"], errors="coerce")
+            if gr_env.notna().any():
+                gr_raw = (
+                    pd.to_numeric(out["GR"], errors="coerce")
+                    if "GR" in out.columns
+                    else gr_env
+                )
+                gr_guide = gr_env.fillna(gr_raw).to_numpy(dtype=float)
+        if gr_guide is None:
+            for gcol in ("GR", "CGR", "SGR"):
+                if gcol in out.columns:
+                    gs = pd.to_numeric(out[gcol], errors="coerce")
+                    if gs.notna().any():
+                        gr_guide = gs.to_numpy(dtype=float)
+                        break
+
     for log, qc in _QC_WEIGHTED_LOGS.items():
         if log in restored_ori or log not in out.columns:
             continue
@@ -1709,15 +1741,28 @@ def _apply_qc_weighted_inputs(df: pd.DataFrame, req: Any) -> pd.DataFrame:
                 base = corr_s.fillna(raw)
         if use_conf and has_conf and log != "PEF":
             conf = pd.to_numeric(out[conf_col], errors="coerce").fillna(1.0)
+            log_guide = None if log == "GR" else gr_guide
             if log == "RT":
                 lb = np.log10(base.clip(lower=1e-3))
                 blended = confidence_weighted_curve(
-                    lb, conf, depth, req.qc_good_conf, req.qc_min_conf
+                    lb,
+                    conf,
+                    depth,
+                    req.qc_good_conf,
+                    req.qc_min_conf,
+                    exclude_mask=exclude_mask,
+                    guide=log_guide,
                 )
                 new = pd.Series(10.0 ** blended.to_numpy(), index=out.index)
             else:
                 new = confidence_weighted_curve(
-                    base, conf, depth, req.qc_good_conf, req.qc_min_conf
+                    base,
+                    conf,
+                    depth,
+                    req.qc_good_conf,
+                    req.qc_min_conf,
+                    exclude_mask=exclude_mask,
+                    guide=log_guide,
                 )
                 new.index = out.index
         else:
@@ -6149,9 +6194,15 @@ def workspace_lithology(
             vclay_s = pd.Series(np.nan, index=df.index, dtype=float)
             vcalc_s = pd.Series(np.nan, index=df.index, dtype=float)
             vdolo_s = pd.Series(np.nan, index=df.index, dtype=float)
-            vclay_s.loc[valid_mask] = np.clip(np.asarray(vcld_arr, dtype=float), 0.0, 1.0)
-            vcalc_s.loc[valid_mask] = np.clip(np.asarray(vcalc_arr, dtype=float), 0.0, 1.0)
-            vdolo_s.loc[valid_mask] = np.clip(np.asarray(vdolo_arr, dtype=float), 0.0, 1.0)
+            vclay_s.loc[valid_mask] = np.clip(
+                np.asarray(vcld_arr, dtype=float), 0.0, 1.0
+            )
+            vcalc_s.loc[valid_mask] = np.clip(
+                np.asarray(vcalc_arr, dtype=float), 0.0, 1.0
+            )
+            vdolo_s.loc[valid_mask] = np.clip(
+                np.asarray(vdolo_arr, dtype=float), 0.0, 1.0
+            )
 
             out_df["VCLAY"] = vclay_s
             out_df["VCALC"] = vcalc_s
@@ -6603,8 +6654,7 @@ def workspace_lithology(
                         rho_cl_bh = (
                             float(req.dry_clay_point[1])
                             if (
-                                req.dry_clay_point
-                                and req.dry_clay_point[1] is not None
+                                req.dry_clay_point and req.dry_clay_point[1] is not None
                             )
                             else float(
                                 Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1]
@@ -6630,26 +6680,42 @@ def workspace_lithology(
                     out_df.loc[bh_gr, "VCLAY"] = vsh_v
                     if model == "carbonate":
                         if req.carbonate_model == "single":
-                            calc_share = 1.0 if req.carbonate_type == "limestone" else 0.0
+                            calc_share = (
+                                1.0 if req.carbonate_type == "limestone" else 0.0
+                            )
                         else:
-                            good_carb = (~active_badhole) & out_df["VCALC"].notna() & out_df["VDOLO"].notna()
+                            good_carb = (
+                                (~active_badhole)
+                                & out_df["VCALC"].notna()
+                                & out_df["VDOLO"].notna()
+                            )
                             if good_carb.any():
                                 c_sum = float(out_df.loc[good_carb, "VCALC"].sum())
                                 d_sum = float(out_df.loc[good_carb, "VDOLO"].sum())
                                 calc_share = (
-                                    c_sum / (c_sum + d_sum) if (c_sum + d_sum) > 1e-6 else 0.5
+                                    c_sum / (c_sum + d_sum)
+                                    if (c_sum + d_sum) > 1e-6
+                                    else 0.5
                                 )
                             else:
-                                calc_share = 1.0 if req.carbonate_type == "limestone" else 0.0
+                                calc_share = (
+                                    1.0 if req.carbonate_type == "limestone" else 0.0
+                                )
                         out_df.loc[bh_gr, "VCALC"] = (1.0 - vsh_v) * calc_share
                         out_df.loc[bh_gr, "VDOLO"] = (1.0 - vsh_v) * (1.0 - calc_share)
                         for mcol in ALL_LITHOLOGY_VOL_COLS:
-                            if mcol not in ("VCLAY", "VCALC", "VDOLO") and mcol in out_df.columns:
+                            if (
+                                mcol not in ("VCLAY", "VCALC", "VDOLO")
+                                and mcol in out_df.columns
+                            ):
                                 out_df.loc[bh_gr, mcol] = 0.0
                     else:
                         out_df.loc[bh_gr, "VSAND"] = 1.0 - vsh_v
                         for mcol in ALL_LITHOLOGY_VOL_COLS:
-                            if mcol not in ("VCLAY", "VSAND") and mcol in out_df.columns:
+                            if (
+                                mcol not in ("VCLAY", "VSAND")
+                                and mcol in out_df.columns
+                            ):
                                 out_df.loc[bh_gr, mcol] = 0.0
                     if "PHIT_CONSTRUCTED" in out_df.columns:
                         out_df.loc[bh_gr, "PHIT_CONSTRUCTED"] = phit_bh
@@ -7602,11 +7668,16 @@ def workspace_porosity(
                     )
             else:
                 xplot_model = (
-                    "ss" if lith_model in ("sand_shale", "vsh_nd") else req.crossplot_model
+                    "ss"
+                    if lith_model in ("sand_shale", "vsh_nd")
+                    else req.crossplot_model
                 )
                 dry_clay_pt = (
                     ss_model.dry_clay_point
-                    if (lith_model in ("sand_shale", "vsh_nd") and "ss_model" in locals())
+                    if (
+                        lith_model in ("sand_shale", "vsh_nd")
+                        and "ss_model" in locals()
+                    )
                     else ssc_model.dry_clay_point
                 )
                 phit_v = np.asarray(
@@ -7831,8 +7902,7 @@ def workspace_porosity(
                         rho_cl_bh = (
                             float(req.dry_clay_point[1])
                             if (
-                                req.dry_clay_point
-                                and req.dry_clay_point[1] is not None
+                                req.dry_clay_point and req.dry_clay_point[1] is not None
                             )
                             else float(
                                 Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1]
@@ -7892,7 +7962,11 @@ def workspace_porosity(
                                 else Config.MINERALS_LOG_VALUE["QUARTZ"]["DTC"]
                             )
                         )
-                        bh_dt_ma = (1.0 - vsh_v) * bh_dt_clean + vsh_v * Config.MINERALS_LOG_VALUE["SHALE"]["DTC"]
+                        bh_dt_ma = (
+                            1.0 - vsh_v
+                        ) * bh_dt_clean + vsh_v * Config.MINERALS_LOG_VALUE["SHALE"][
+                            "DTC"
+                        ]
                         bh_valid = (
                             np.isfinite(bh_dt)
                             & (bh_dt > 0)

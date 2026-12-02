@@ -7,6 +7,7 @@ import pytest
 from quick_pp.borehole_corrections import (
     ENV_QC_REASON_BITS,
     apply_environmental_corrections,
+    build_qc_weighting_exclude_mask,
     classify_invasion_profile,
     confidence_weighted_curve,
     detect_flatline,
@@ -445,7 +446,9 @@ def test_environment_from_config_honors_top_level_las_mud_chemistry():
     assert mud["barite"].all()
     assert np.allclose(mud["filtrate_density"], 1.06)
 
-    res_plain = apply_environmental_corrections(df, depth_unit="m", environment=env_plain)
+    res_plain = apply_environmental_corrections(
+        df, depth_unit="m", environment=env_plain
+    )
     res_hdr = apply_environmental_corrections(df, depth_unit="m", environment=env_hdr)
     assert res_hdr["GR_ENV_CORR"].mean() < res_plain["GR_ENV_CORR"].mean()
     assert res_hdr["RHOB_ENV_CORR"].mean() < res_plain["RHOB_ENV_CORR"].mean()
@@ -487,7 +490,14 @@ def test_vendor_corrected_detection_and_skip_curves_bypass():
     from quick_pp.borehole_corrections import detect_vendor_corrected_curves
 
     detected = detect_vendor_corrected_curves(
-        {"curve_mappings": {"GR_EDTC": "GR", "TNPH": "NPHI", "RHOZ": "RHOB", "AT90": "RT"}}
+        {
+            "curve_mappings": {
+                "GR_EDTC": "GR",
+                "TNPH": "NPHI",
+                "RHOZ": "RHOB",
+                "AT90": "RT",
+            }
+        }
     )
     assert detected == {
         "GR": ["GR_EDTC"],
@@ -502,7 +512,9 @@ def test_vendor_corrected_detection_and_skip_curves_bypass():
     )
     np.testing.assert_allclose(res["GR_ENV_CORR"], df["GR"])
     np.testing.assert_allclose(res["NPHI_ENV_CORR"], df["NPHI"])
-    assert any("GR borehole correction bypassed" in a for a in res.attrs["env_assumptions"])
+    assert any(
+        "GR borehole correction bypassed" in a for a in res.attrs["env_assumptions"]
+    )
     assert any(
         "NPHI borehole correction bypassed" in a for a in res.attrs["env_assumptions"]
     )
@@ -523,14 +535,12 @@ def test_nphi_matrix_conversion_and_porosity_scaled_env():
     np.testing.assert_allclose(rt_ls, ls_vals, atol=1e-9)
 
     # Higher porosity gets larger temperature correction than tight rock
-    d_tight = (
-        nphi_environmental_correction(0.02, temp=225.0)
-        - nphi_environmental_correction(0.02, temp=75.0)
-    )
-    d_porous = (
-        nphi_environmental_correction(0.30, temp=225.0)
-        - nphi_environmental_correction(0.30, temp=75.0)
-    )
+    d_tight = nphi_environmental_correction(
+        0.02, temp=225.0
+    ) - nphi_environmental_correction(0.02, temp=75.0)
+    d_porous = nphi_environmental_correction(
+        0.30, temp=225.0
+    ) - nphi_environmental_correction(0.30, temp=75.0)
     assert d_porous > d_tight > 0.0
 
     # Standoff and mudcake both reduce NPHI
@@ -632,3 +642,107 @@ def test_four_curve_invasion_inversion_with_distinct_rs_and_rxo():
     assert np.allclose(out["RT_ENV_CORR"], rt_true, rtol=0.12)
     assert np.allclose(out["RXO_EST"], rxo_true, rtol=0.12)
     assert np.all((out["DI_EST"] >= 16.0) & (out["DI_EST"] <= 34.0))
+
+
+def test_confidence_weighting_isolates_coal_and_cross_lithology_from_washed_out_shale():
+    """Regression test for BAYAN-005 (4410-4413.5 ft): in-gauge coal and clean sand
+    adjacent to a washed-out shale must NEVER bleed into the shale's RHOB or turn
+    shale into clean sand in SSC lithology.
+    """
+    from quick_pp.app.backend.services.workspace import (
+        QcWeightedInputsMixin,
+        _apply_qc_weighted_inputs,
+    )
+    from quick_pp.lithology.sand_silt_clay import SandSiltClay
+
+    # Depth layout (0.5 ft step):
+    #  0..19 : in-gauge clean sand (GR=40, RHOB=2.22, NPHI=0.23, conf=0.95)
+    # 20..39 : in-gauge coal seam  (GR=65, RHOB=1.55, NPHI=0.45, conf=0.95)
+    # 40..59 : washed-out shale    (GR=130, RHOB=2.38, NPHI=0.35, conf=0.15)
+    # 60..79 : in-gauge clean sand (GR=42, RHOB=2.24, NPHI=0.22, conf=0.95)
+    n = 80
+    depth = 4390.0 + 0.5 * np.arange(n)
+    gr = np.concatenate(
+        [np.full(20, 40.0), np.full(20, 65.0), np.full(20, 130.0), np.full(20, 42.0)]
+    )
+    rhob = np.concatenate(
+        [np.full(20, 2.22), np.full(20, 1.55), np.full(20, 2.38), np.full(20, 2.24)]
+    )
+    nphi = np.concatenate(
+        [np.full(20, 0.23), np.full(20, 0.45), np.full(20, 0.35), np.full(20, 0.22)]
+    )
+    conf = np.concatenate(
+        [np.full(20, 0.95), np.full(20, 0.95), np.full(20, 0.15), np.full(20, 0.95)]
+    )
+    df = pd.DataFrame(
+        {
+            "DEPTH": depth,
+            "GR": gr,
+            "GR_ENV_CORR": gr,
+            "RHOB": rhob,
+            "RHOB_ENV_CORR": rhob,
+            "RHOB_QC_CONF": conf,
+            "NPHI": nphi,
+            "NPHI_ENV_CORR": nphi,
+            "NPHI_QC_CONF": conf,
+        }
+    )
+
+    excl = build_qc_weighting_exclude_mask(df)
+    assert excl[20:40].all(), "Coal seam must be excluded from QC trend donors"
+    assert not excl[40:60].any(), (
+        "Washed-out shale must not be falsely excluded as coal"
+    )
+
+    req = QcWeightedInputsMixin(use_env_corrected=True, confidence_weighting=True)
+    weighted = _apply_qc_weighted_inputs(df, req)
+
+    # Washed-out shale immediately below coal (indices 40..59) must keep shale RHOB (~2.38),
+    # never dragged down toward coal (1.55) or clean sand (2.22).
+    assert np.allclose(weighted["RHOB"].iloc[40:60], 2.38, atol=1e-6)
+    assert np.allclose(weighted["NPHI"].iloc[40:60], 0.35, atol=1e-6)
+    # Coal seam itself remains intact for downstream coal flagging
+    assert np.allclose(weighted["RHOB"].iloc[20:40], 1.55, atol=1e-6)
+
+    # SSC lithology on the washed-out shale must evaluate as shale (VCLAY/VSILT), NOT clean sand
+    ssc = SandSiltClay(
+        dry_sand_point=(-0.02, 2.65),
+        dry_silt_point=(None, 2.68),
+        dry_clay_point=(0.33, 2.70),
+        fluid_point=(1.0, 1.0),
+        silt_line_angle=119.0,
+    )
+    vsand, vsilt, vclay, _ = ssc.estimate_lithology(weighted["NPHI"], weighted["RHOB"])
+    assert np.all(vsand[40:60] < 0.05), (
+        f"Shale falsely evaluated as sand: {vsand[40:48]}"
+    )
+    assert np.all(vclay[40:60] > 0.70), f"Shale VCLAY collapsed: {vclay[40:48]}"
+
+
+def test_confidence_weighting_preserves_washed_out_coal_and_repairs_same_lithology():
+    """Washed-out coal must not be overwritten by adjacent shale, while a short washout
+    inside a uniform shale bed still repairs cleanly using same-GR shale neighbors.
+    """
+    n = 60
+    depth = 2000.0 + 0.5 * np.arange(n)
+    gr = np.full(n, 125.0)
+    rhob = np.full(n, 2.42)
+    nphi = np.full(n, 0.34)
+    conf = np.full(n, 0.95)
+
+    # Washed-out coal bed at 10..15 (low conf): must stay coal (1.50), not overwritten to 2.42
+    rhob[10:16] = 1.50
+    nphi[10:16] = 0.48
+    conf[10:16] = 0.10
+
+    # Short washout inside uniform shale at 35..38: should repair up to ~2.42 using shale neighbors
+    rhob[35:39] = 2.05
+    conf[35:39] = 0.10
+
+    df = pd.DataFrame({"DEPTH": depth, "GR": gr, "RHOB": rhob, "NPHI": nphi})
+    excl = build_qc_weighting_exclude_mask(df)
+    out = confidence_weighted_curve(
+        rhob, conf, depth=depth, exclude_mask=excl, guide=gr
+    )
+    assert np.allclose(out.iloc[10:16], 1.50, atol=1e-6)
+    assert np.allclose(out.iloc[35:39], 2.42, atol=1e-6)

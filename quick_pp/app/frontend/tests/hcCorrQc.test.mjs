@@ -5,6 +5,7 @@ import {
 	computeHcCorrQcSummary,
 	computeTheoreticalHcAngleDeg,
 	ndTriangleCoords,
+	resolveBaselineCurve,
 	rhobToXoverNphi
 } from '../src/lib/utils/hcCorrQc.ts';
 
@@ -329,4 +330,48 @@ test('computeHcCorrQcSummary verifies badhole intervals are protected/unchanged 
 	const warnRow = warnSummary.regimeRows.find((r) => r.REGIME.includes('Badhole'));
 	assert.ok(warnRow);
 	assert.equal(warnRow.STATUS, 'WARN');
+});
+
+test('resolveBaselineCurve isolates coal and clean sand from adjacent washed-out shale (BAYAN-005 regression)', () => {
+	// 0..19 clean sand (GR=40), 20..39 in-gauge coal (RHOB=1.55, NPHI=0.45),
+	// 40..59 washed-out shale (GR=130, RHOB=2.38, NPHI=0.35, conf=0.15), 60..79 clean sand (GR=42)
+	const n = 80;
+	const indices = Array.from({ length: n }, (_, i) => i);
+	const gr = indices.map((i) => (i < 20 ? 40 : i < 40 ? 65 : i < 60 ? 130 : 42));
+	const rhob = indices.map((i) => (i < 20 ? 2.22 : i < 40 ? 1.55 : i < 60 ? 2.38 : 2.24));
+	const nphi = indices.map((i) => (i < 20 ? 0.23 : i < 40 ? 0.45 : i < 60 ? 0.35 : 0.22));
+	const conf = indices.map((i) => (i >= 40 && i < 60 ? 0.15 : 0.95));
+
+	const curves = {
+		GR: gr,
+		GR_ENV_CORR: gr,
+		RHOB: rhob,
+		RHOB_ENV_CORR: rhob,
+		RHOB_QC_CONF: conf,
+		NPHI: nphi,
+		NPHI_ENV_CORR: nphi,
+		NPHI_QC_CONF: conf
+	};
+	const params = {
+		useRawOriLogs: false,
+		useNormalizedLogs: false,
+		useEnvCorrected: true,
+		confidenceWeighting: true,
+		coalRhobMax: 2.0,
+		coalNphiMin: 0.3
+	};
+
+	const rhobOut = resolveBaselineCurve(curves, 'RHOB', indices, params);
+	const nphiOut = resolveBaselineCurve(curves, 'NPHI', indices, params);
+	assert.ok(rhobOut && nphiOut);
+
+	// Washed-out shale below coal must stay at shale RHOB (2.38), never pulled into NE quadrant (~1.7-2.0)
+	for (let i = 40; i < 60; i++) {
+		assert.equal(rhobOut.values[i], 2.38);
+		assert.equal(nphiOut.values[i], 0.35);
+	}
+	// Coal seam remains untouched
+	for (let i = 20; i < 40; i++) {
+		assert.equal(rhobOut.values[i], 1.55);
+	}
 });
