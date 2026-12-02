@@ -30,8 +30,11 @@
 	import quickPpLogo from '$lib/assets/logo.png';
 	import { authState } from '$lib/state/auth.svelte';
 	import {
+		DUAL_DEPTH_WIDTH,
 		PLOT_MARGIN,
+		SINGLE_DEPTH_WIDTH,
 		STATIC_EXPORT_WIDTH,
+		ZONE_COLUMN_WIDTH,
 		blockToImage,
 		buildExportHeaderBlock,
 		buildGutterDecor,
@@ -40,13 +43,16 @@
 		collectPageCss,
 		composeStaticPng,
 		computeStaticSize,
+		computeZoneColumnLayout,
 		downloadBlob,
 		logoToDataUrl,
 		makeStepTickFn,
 		measureBlock,
 		sanitizeFilename,
 		scaleDepthStep,
-		type ExportRequest
+		simplifyDepthPairs,
+		type ExportRequest,
+		type PlotZoneItem
 	} from '$lib/utils/wellPlotExport';
 	import type { DepthTickFn } from '$lib/utils/wellPlotExport';
 
@@ -206,12 +212,17 @@
 		depthIndex === 'TVDSS' && hasTvdss ? 'TVDSS' : 'MD'
 	);
 
+	let showTopLabels = $state(true);
 	let showDualDepth = $derived(hasTvdss && showTvdssTrack);
-	let depthGutterWidth = $derived(showDualDepth ? 116 : 56);
+	let showZoneColumn = $derived(wellData.tops.length > 0 && showTopLabels);
+	let depthTrackWidth = $derived(showDualDepth ? DUAL_DEPTH_WIDTH : SINGLE_DEPTH_WIDTH);
+	let zoneTrackWidth = $derived(showZoneColumn ? ZONE_COLUMN_WIDTH : 0);
+	let depthGutterWidth = $derived(depthTrackWidth + zoneTrackWidth);
 
-	// Track actual Plotly plot area left/right insets for pixel-accurate header & overlay alignment
-	let plotAreaLeft = $state(56);
+	// Track actual Plotly plot area left/right/height insets for pixel-accurate header & overlay alignment
+	let plotAreaLeft = $state(SINGLE_DEPTH_WIDTH);
 	let plotAreaRight = $state(8);
+	let plotAreaHeight = $state(600);
 
 	$effect(() => {
 		plotAreaLeft = depthGutterWidth;
@@ -224,8 +235,17 @@
 		if (size && typeof size.l === 'number' && typeof size.w === 'number') {
 			plotAreaLeft = size.l;
 			plotAreaRight = Math.max(0, plotContainer.clientWidth - (size.l + size.w));
+			if (typeof size.h === 'number' && size.h > 0) {
+				plotAreaHeight = size.h;
+			}
 		} else {
 			plotAreaLeft = depthGutterWidth;
+			if (plotContainer.clientHeight > 0) {
+				plotAreaHeight = Math.max(
+					100,
+					plotContainer.clientHeight - PLOT_MARGIN.t - PLOT_MARGIN.b
+				);
+			}
 		}
 	}
 
@@ -260,7 +280,6 @@
 	let showFluidInPore = $state(true);
 	let showEnvCorrections = $state(true);
 	let showMobility = $state(true);
-	let showTopLabels = $state(true);
 	let showInspectionLine = $state(false);
 	let isInspectionLocked = $state(false);
 	let lockedDepth = $state<number | null>(null);
@@ -3168,24 +3187,6 @@
 				line: { color: 'rgba(37, 99, 235, 0.8)', width: 1, dash: 'dash' },
 				layer: 'above'
 			});
-			if (showTopLabels) {
-				annotations.push({
-					xref: 'paper',
-					yref: 'y',
-					x: 0.003,
-					y: topD,
-					xanchor: 'left',
-					yanchor: 'bottom',
-					text: `▲ ${sortedTops[i].name} (${formatLogDepth(topD)})`,
-					showarrow: false,
-					captureevents: false,
-					font: { family: 'JetBrains Mono, monospace', size: 9, color: '#1E40AF' },
-					bgcolor: 'rgba(239, 246, 255, 0.94)',
-					bordercolor: '#BFDBFE',
-					borderwidth: 1,
-					borderpad: 1.5
-				});
-			}
 		}
 
 		// Perforation intervals: translucent band across all tracks + hoverable perf-gun strip on Track 1 left edge
@@ -3870,6 +3871,42 @@
 
 	let depthGutterTicks = $derived.by(() => computeDepthGutterTicks(yRange));
 
+	// Deduplicated, sorted formation zones in active plot depth units (meters) for the dedicated ZONES column
+	let sortedPlotZones = $derived.by<PlotZoneItem[]>(() => {
+		if (!wellData.tops.length) return [];
+		const seen = new Set<string>();
+		const sorted = [...wellData.tops]
+			.sort((a, b) => a.depth - b.depth)
+			.filter((t) => {
+				const key = `${t.name.trim().toUpperCase()}@${t.depth.toFixed(1)}`;
+				if (seen.has(key)) return false;
+				seen.add(key);
+				return true;
+			});
+		return sorted.map((t, i) => {
+			const rawTopD = t.depth;
+			const rawBotD = i + 1 < sorted.length ? sorted[i + 1].depth : wellData.depthRange.max;
+			const topM = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawTopD) : rawTopD;
+			const botM = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawBotD) : rawBotD;
+			const tooltip = hasTvdss
+				? `${t.name} — ${formatLogDepth(rawTopD)} MD · ${formatLogDepth(mdToTvdss(rawTopD))} TVDSS`
+				: `${t.name} — ${formatLogDepth(rawTopD)}`;
+			return {
+				name: t.name,
+				topM,
+				botM,
+				color: ZONE_BAND_COLORS[i % ZONE_BAND_COLORS.length],
+				tooltip
+			};
+		});
+	});
+
+	let zoneColumnLayout = $derived.by(() =>
+		showZoneColumn
+			? computeZoneColumnLayout(sortedPlotZones, yRange, plotAreaHeight)
+			: { bands: [], lines: [], labels: [] }
+	);
+
 	// ---- Export (PNG / interactive HTML) ----
 	let headerEl = $state<HTMLElement | null>(null);
 	let exportBusy = $state(false);
@@ -3997,7 +4034,9 @@
 			const stdMargin = { r: PLOT_MARGIN.r, t: PLOT_MARGIN.t, b: PLOT_MARGIN.b, autoexpand: false };
 
 			if (req.format === 'png') {
-				const gutterW = depthGutterWidth;
+				const depthW = depthTrackWidth;
+				const zoneW = zoneTrackWidth;
+				const gutterW = depthW + zoneW;
 				const width = STATIC_EXPORT_WIDTH;
 				const header = buildExportHeaderBlock({
 					headerEl,
@@ -4021,7 +4060,18 @@
 					? makeStepTickFn(scaleDepthStep(req.scaleDenominator, unit))
 					: depthAxisTicks;
 				const gutterTicks = untrack(() => computeDepthGutterTicks(viewRange, tickFn));
-				const gutter = buildGutterDecor(gutterTicks, showDualDepth, gutterW);
+				const plotAreaH = Math.max(40, size.plotCssHeight - PLOT_MARGIN.t - PLOT_MARGIN.b);
+				const zones = untrack(() => sortedPlotZones);
+				const zoneLayout = showZoneColumn
+					? computeZoneColumnLayout(zones, viewRange, plotAreaH)
+					: null;
+				const gutter = buildGutterDecor(
+					gutterTicks,
+					showDualDepth,
+					depthW,
+					zoneLayout,
+					zoneW
+				);
 				const exportLayout = {
 					...layout,
 					autosize: false,
@@ -4058,15 +4108,17 @@
 				const scaleTag = req.scaleDenominator ? `_1to${req.scaleDenominator}` : '';
 				downloadBlob(blob, `${baseName}${scaleTag}.png`);
 			} else {
-				const gutterW = 56;
-				const width = Math.max(900, plotContainer.clientWidth + 0);
+				const depthW = depthTrackWidth;
+				const zoneW = zoneTrackWidth;
+				const gutterW = depthW + zoneW;
+				const width = Math.max(960, plotContainer.clientWidth + 0);
 				const height = Math.max(500, plotContainer.clientHeight);
 				const header = buildExportHeaderBlock({
 					headerEl,
 					width,
 					gutterWidth: gutterW,
 					rightPad: PLOT_MARGIN.r,
-					collapseDual: true,
+					collapseDual: false,
 					title: makeTitle('Interactive')
 				});
 				const exportLayout = {
@@ -4079,6 +4131,10 @@
 					shapes: [...(layout.shapes ?? []), ...contacts.shapes],
 					annotations: [...(layout.annotations ?? []), ...contacts.annotations]
 				};
+				const mdTvdssPairs = showDualDepth
+					? untrack(() => simplifyDepthPairs(depthMappingPairs.byMd))
+					: [];
+				const zones = showZoneColumn ? untrack(() => sortedPlotZones) : [];
 				const plotlyModule: any = await import('plotly.js-dist-min/plotly.min.js?raw');
 				const html = buildInteractiveHtml({
 					title: `${well} well log`,
@@ -4089,7 +4145,16 @@
 					plotlySource: plotlyModule.default as string,
 					data: traces,
 					layout: exportLayout,
-					imageFilename: baseName
+					imageFilename: baseName,
+					gutter: {
+						unit,
+						effectiveDepthIndex,
+						showDualDepth,
+						depthTrackWidth: depthW,
+						zoneTrackWidth: zoneW,
+						mdTvdssPairs,
+						zones
+					}
 				});
 				downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), `${baseName}.html`);
 			}
@@ -4543,7 +4608,7 @@
 			{#if wellData.tops.length > 0}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide formation top names on track 1"
+					title="Show or hide the dedicated formation zones column between Depth and GR"
 				>
 					<input
 						type="checkbox"
@@ -4638,42 +4703,55 @@
 		style="padding-left: {plotAreaLeft}px; padding-right: {plotAreaRight}px;"
 		class="relative flex shrink-0 items-stretch border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[9px] leading-tight"
 	>
-		<!-- Depth Track Scale Header (placed in the left gutter area: 0 to plotAreaLeft) -->
+		<!-- Depth & Zones Track Scale Header (placed in the left gutter area: 0 to plotAreaLeft) -->
 		<div
 			style="width: {plotAreaLeft}px;"
 			class="absolute top-0 bottom-0 left-0 flex border-r border-slate-300 bg-slate-50 font-sans select-none"
 		>
-			{#if showDualDepth}
-				<!-- Column 1: Primary Depth Header -->
+			<div style="width: {depthTrackWidth}px;" class="flex h-full shrink-0">
+				{#if showDualDepth}
+					<!-- Column 1: Primary Depth Header -->
+					<div
+						class="flex w-1/2 flex-col items-center justify-center border-r border-slate-200 px-0.5 py-1 text-center"
+					>
+						<span class="text-[8.5px] leading-tight font-bold text-slate-800">
+							{effectiveDepthIndex === 'TVDSS' ? 'TVDSS' : 'Reference'}
+						</span>
+						<span class="text-[7.5px] font-medium text-slate-500">
+							({depthDisplay.unit.toUpperCase()})
+						</span>
+					</div>
+					<!-- Column 2: Secondary Depth Header -->
+					<div
+						class="flex w-1/2 flex-col items-center justify-center bg-sky-50/50 px-0.5 py-1 text-center"
+					>
+						<span class="text-[8.5px] leading-tight font-bold text-sky-900">
+							{effectiveDepthIndex === 'TVDSS' ? 'Reference' : 'TVDSS'}
+						</span>
+						<span class="text-[7.5px] font-medium text-sky-600">
+							({depthDisplay.unit.toUpperCase()})
+						</span>
+					</div>
+				{:else}
+					<div class="flex w-full flex-col items-center justify-center px-1 py-1 text-center">
+						<span class="text-[8.5px] leading-tight font-bold text-slate-800">
+							{effectiveDepthIndex === 'TVDSS' ? 'TVDSS' : 'DEPTH'}
+						</span>
+						<span class="text-[7.5px] font-medium text-slate-500">
+							({depthDisplay.unit.toUpperCase()})
+						</span>
+					</div>
+				{/if}
+			</div>
+			{#if showZoneColumn}
 				<div
-					class="flex w-1/2 flex-col items-center justify-center border-r border-slate-200 px-0.5 py-1 text-center"
+					style="width: {zoneTrackWidth}px;"
+					class="flex h-full shrink-0 flex-col items-center justify-center border-l border-slate-300 bg-slate-50/90 px-1 py-1 text-center"
 				>
-					<span class="text-[8.5px] leading-tight font-bold text-slate-800">
-						{effectiveDepthIndex === 'TVDSS' ? 'TVDSS' : 'Reference'}
+					<span class="text-[8.5px] leading-tight font-bold tracking-wide text-blue-900">
+						ZONES
 					</span>
-					<span class="text-[7.5px] font-medium text-slate-500">
-						({depthDisplay.unit.toUpperCase()})
-					</span>
-				</div>
-				<!-- Column 2: Secondary Depth Header -->
-				<div
-					class="flex w-1/2 flex-col items-center justify-center bg-sky-50/50 px-0.5 py-1 text-center"
-				>
-					<span class="text-[8.5px] leading-tight font-bold text-sky-900">
-						{effectiveDepthIndex === 'TVDSS' ? 'Reference' : 'TVDSS'}
-					</span>
-					<span class="text-[7.5px] font-medium text-sky-600">
-						({depthDisplay.unit.toUpperCase()})
-					</span>
-				</div>
-			{:else}
-				<div class="flex w-full flex-col items-center justify-center px-1 py-1 text-center">
-					<span class="text-[8.5px] leading-tight font-bold text-slate-800">
-						{effectiveDepthIndex === 'TVDSS' ? 'TVDSS' : 'DEPTH'}
-					</span>
-					<span class="text-[7.5px] font-medium text-slate-500">
-						({depthDisplay.unit.toUpperCase()})
-					</span>
+					<span class="text-[7.5px] font-medium text-slate-500">Tops</span>
 				</div>
 			{/if}
 		</div>
@@ -5402,60 +5480,125 @@
 			</div>
 		{/if}
 
-		<!-- Interactive Depth Gutter Overlay (MD & TVDSS tracks) -->
+		<!-- Interactive Depth & Zones Gutter Overlay (MD, TVDSS & dedicated ZONES tracks) -->
 		<div
 			style="width: {plotAreaLeft}px;"
 			class="pointer-events-none absolute top-[6px] bottom-[8px] left-0 overflow-hidden border-r border-slate-300 bg-white select-none"
 		>
-			{#if showDualDepth}
-				<!-- Primary Depth Column (Left) -->
-				<div class="absolute top-0 bottom-0 left-0 w-1/2 border-r border-slate-200">
-					{#each depthGutterTicks.primary as tick (tick.key)}
-						<div
-							style="top: {tick.pct}%;"
-							class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-0.5 pl-1 font-mono text-[8.5px] font-medium text-slate-800"
-						>
-							<span class="truncate leading-none">{tick.text}</span>
-							<div class="h-[1px] w-2 shrink-0 bg-slate-400"></div>
-						</div>
-					{/each}
-					{#each depthGutterTicks.primaryMinor as minPct, idx (`pmin_${idx}`)}
-						<div
-							style="top: {minPct}%;"
-							class="absolute right-0 h-[1px] w-1 -translate-y-1/2 bg-slate-300"
-						></div>
-					{/each}
-				</div>
+			<div style="width: {depthTrackWidth}px;" class="absolute top-0 bottom-0 left-0">
+				{#if showDualDepth}
+					<!-- Primary Depth Column (Left) -->
+					<div class="absolute top-0 bottom-0 left-0 w-1/2 border-r border-slate-200">
+						{#each depthGutterTicks.primary as tick (tick.key)}
+							<div
+								style="top: {tick.pct}%;"
+								class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-0.5 pl-1 font-mono text-[8.5px] font-medium text-slate-800"
+							>
+								<span class="truncate leading-none">{tick.text}</span>
+								<div class="h-[1px] w-2 shrink-0 bg-slate-400"></div>
+							</div>
+						{/each}
+						{#each depthGutterTicks.primaryMinor as minPct, idx (`pmin_${idx}`)}
+							<div
+								style="top: {minPct}%;"
+								class="absolute right-0 h-[1px] w-1 -translate-y-1/2 bg-slate-300"
+							></div>
+						{/each}
+					</div>
 
-				<!-- Secondary Depth Column (Right: TVDSS or MD) -->
-				<div class="absolute top-0 right-0 bottom-0 w-1/2 bg-sky-50/20">
-					{#each depthGutterTicks.secondary as tick (tick.key)}
+					<!-- Secondary Depth Column (Right: TVDSS or MD) -->
+					<div class="absolute top-0 right-0 bottom-0 w-1/2 bg-sky-50/20">
+						{#each depthGutterTicks.secondary as tick (tick.key)}
+							<div
+								style="top: {tick.pct}%;"
+								class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-1 pl-0.5 font-mono text-[8.5px] font-medium text-sky-900"
+							>
+								<div class="h-[1px] w-2 shrink-0 bg-sky-400"></div>
+								<span class="ml-auto truncate leading-none">{tick.text}</span>
+							</div>
+						{/each}
+					</div>
+				{:else}
+					<!-- Single Column Depth Track -->
+					<div class="absolute inset-0">
+						{#each depthGutterTicks.primary as tick (tick.key)}
+							<div
+								style="top: {tick.pct}%;"
+								class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-1 pl-1.5 font-mono text-[8.5px] font-medium text-slate-800"
+							>
+								<span class="truncate leading-none">{tick.text}</span>
+								<div class="h-[1px] w-2.5 shrink-0 bg-slate-400"></div>
+							</div>
+						{/each}
+						{#each depthGutterTicks.primaryMinor as minPct, idx (`smin_${idx}`)}
+							<div
+								style="top: {minPct}%;"
+								class="absolute right-0 h-[1px] w-1.5 -translate-y-1/2 bg-slate-300"
+							></div>
+						{/each}
+					</div>
+				{/if}
+			</div>
+
+			{#if showZoneColumn}
+				<!-- Dedicated Formation Zones Column (between Depth and GR) -->
+				<div
+					style="left: {depthTrackWidth}px; width: {zoneTrackWidth}px;"
+					class="absolute top-0 bottom-0 overflow-hidden border-l border-slate-300 bg-white"
+				>
+					{#each zoneColumnLayout.bands as band (band.key)}
 						<div
-							style="top: {tick.pct}%;"
-							class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-1 pl-0.5 font-mono text-[8.5px] font-medium text-sky-900"
-						>
-							<div class="h-[1px] w-2 shrink-0 bg-sky-400"></div>
-							<span class="ml-auto truncate leading-none">{tick.text}</span>
-						</div>
-					{/each}
-				</div>
-			{:else}
-				<!-- Single Column Depth Track -->
-				<div class="absolute inset-0">
-					{#each depthGutterTicks.primary as tick (tick.key)}
-						<div
-							style="top: {tick.pct}%;"
-							class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-1 pl-1.5 font-mono text-[8.5px] font-medium text-slate-800"
-						>
-							<span class="truncate leading-none">{tick.text}</span>
-							<div class="h-[1px] w-2.5 shrink-0 bg-slate-400"></div>
-						</div>
-					{/each}
-					{#each depthGutterTicks.primaryMinor as minPct, idx (`smin_${idx}`)}
-						<div
-							style="top: {minPct}%;"
-							class="absolute right-0 h-[1px] w-1.5 -translate-y-1/2 bg-slate-300"
+							style="top: {band.topPct}%; height: {band.heightPct}%; background: {band.color};"
+							class="absolute right-0 left-0"
 						></div>
+					{/each}
+					{#each zoneColumnLayout.lines as linePct, lIdx (`zline_${lIdx}`)}
+						<div
+							style="top: {linePct}%;"
+							class="absolute right-0 left-0 border-t border-dashed border-blue-600/75"
+						></div>
+					{/each}
+					<svg
+						viewBox="0 0 {zoneTrackWidth} {Math.max(40, Math.round(plotAreaHeight))}"
+						preserveAspectRatio="none"
+						class="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+					>
+						{#each zoneColumnLayout.labels as lbl (lbl.key)}
+							{#if !lbl.pinned}
+								{@const y1 = (lbl.labelPct / 100) * Math.max(40, plotAreaHeight)}
+								{@const y2 = (lbl.topPct / 100) * Math.max(40, plotAreaHeight)}
+								{#if lbl.shifted}
+									<line
+										x1={zoneTrackWidth - 9}
+										y1={y1}
+										x2={zoneTrackWidth}
+										y2={y2}
+										stroke="rgba(37, 99, 235, 0.75)"
+										stroke-width="0.9"
+									/>
+								{:else}
+									<line
+										x1={zoneTrackWidth - 5}
+										y1={y2}
+										x2={zoneTrackWidth}
+										y2={y2}
+										stroke="rgba(37, 99, 235, 0.9)"
+										stroke-width="1.2"
+									/>
+								{/if}
+							{/if}
+						{/each}
+					</svg>
+					{#each zoneColumnLayout.labels as lbl (lbl.key)}
+						<div
+							style="top: {lbl.labelPct}%;"
+							title={lbl.tooltip}
+							class="pointer-events-auto absolute right-[9px] left-[3px] -translate-y-1/2 truncate rounded-2xs bg-white/80 px-0.5 font-mono text-[8.5px] leading-[1.05] font-semibold {lbl.pinned
+								? 'text-slate-600'
+								: 'text-blue-900'}"
+						>
+							{lbl.name}
+						</div>
 					{/each}
 				</div>
 			{/if}

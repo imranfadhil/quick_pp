@@ -1,0 +1,278 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createServer } from 'vite';
+
+test('computeZoneColumnLayout separates clustered tops and preserves exact spaced tops', async () => {
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const { computeZoneColumnLayout } = await server.ssrLoadModule(
+			'/src/lib/utils/wellPlotExport.ts'
+		);
+
+		const zones = [
+			{ name: 'S1.2B', topM: 1020, botM: 1040, color: 'rgba(37,99,235,0.08)', tooltip: 'S1.2B' },
+			{ name: 'S1.5T', topM: 1040, botM: 1120, color: 'rgba(22,163,74,0.08)', tooltip: 'S1.5T' },
+			// Tight cluster of 4 tops within 9 meters (~6.3 px total in a 700px plot over 1000m)
+			{ name: 'S3.4T', topM: 1500, botM: 1503, color: 'rgba(217,119,6,0.08)', tooltip: 'S3.4T' },
+			{ name: 'S3.4B', topM: 1503, botM: 1506, color: 'rgba(147,51,234,0.08)', tooltip: 'S3.4B' },
+			{ name: 'S3.6T', topM: 1506, botM: 1509, color: 'rgba(8,145,178,0.08)', tooltip: 'S3.6T' },
+			{ name: 'S3.6B', topM: 1509, botM: 2000, color: 'rgba(234,88,12,0.08)', tooltip: 'S3.6B' }
+		];
+
+		const heightPx = 700;
+		const minGapPx = 12;
+		const layout = computeZoneColumnLayout(zones, [2000, 1000], heightPx, { minGapPx });
+
+		assert.equal(layout.bands.length, 6);
+		assert.equal(layout.lines.length, 6);
+		assert.equal(layout.labels.length, 6);
+
+		// Verify strict vertical separation >= minGapPx across all placed labels
+		for (let i = 1; i < layout.labels.length; i++) {
+			const prevPx = (layout.labels[i - 1].labelPct / 100) * heightPx;
+			const currPx = (layout.labels[i].labelPct / 100) * heightPx;
+			assert.ok(
+				currPx - prevPx >= minGapPx - 0.01,
+				`Expected >= ${minGapPx}px gap between ${layout.labels[i - 1].name} and ${layout.labels[i].name}, got ${currPx - prevPx}`
+			);
+		}
+
+		// Well-spaced top S1.5T stays near its exact depth; tight cluster gets shifted with leaders
+		const s15t = layout.labels.find((l) => l.name === 'S1.5T');
+		assert.ok(s15t && !s15t.shifted);
+		const shiftedCluster = layout.labels.filter((l) => l.name.startsWith('S3.') && l.shifted);
+		assert.ok(shiftedCluster.length >= 2);
+	} finally {
+		await server.close();
+	}
+});
+
+test('computeZoneColumnLayout pins enclosing zone when zoomed inside a single interval', async () => {
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const { computeZoneColumnLayout } = await server.ssrLoadModule(
+			'/src/lib/utils/wellPlotExport.ts'
+		);
+
+		const zones = [
+			{ name: 'S2.6T', topM: 1200, botM: 1400, color: 'rgba(37,99,235,0.08)', tooltip: 'S2.6T' },
+			{ name: 'RM3.1', topM: 1400, botM: 1500, color: 'rgba(22,163,74,0.08)', tooltip: 'RM3.1' }
+		];
+
+		// Zoomed strictly inside S2.6T (1250..1350)
+		const layout = computeZoneColumnLayout(zones, [1350, 1250], 500);
+		assert.equal(layout.bands.length, 1);
+		assert.equal(layout.lines.length, 0);
+		assert.equal(layout.labels.length, 1);
+		assert.equal(layout.labels[0].name, 'S2.6T');
+		assert.equal(layout.labels[0].pinned, true);
+	} finally {
+		await server.close();
+	}
+});
+
+test('simplifyDepthPairs collapses vertical wells and preserves deviated wells within tolerance', async () => {
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const { simplifyDepthPairs } = await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
+
+		// Vertical well: TVDSS = MD - 25
+		const vertical = Array.from({ length: 500 }, (_, i) => ({
+			md: 1000 + i * 0.5,
+			tvdss: 975 + i * 0.5
+		}));
+		const simpVert = simplifyDepthPairs(vertical, 0.01);
+		assert.equal(simpVert.length, 2);
+		assert.deepEqual(simpVert[0], [1000, 975]);
+		assert.deepEqual(simpVert[1], [1249.5, 1224.5]);
+
+		// Deviated build-up well: smooth cosine curve
+		const deviated = [];
+		let tvdss = 975;
+		for (let i = 0; i < 600; i++) {
+			const md = 1000 + i;
+			const incRad = Math.min(Math.PI / 3, (i / 600) * (Math.PI / 3));
+			if (i > 0) tvdss += Math.cos(incRad);
+			deviated.push({ md, tvdss });
+		}
+		const simpDev = simplifyDepthPairs(deviated, 0.01);
+		assert.ok(simpDev.length < 120, `Expected strong compression, got ${simpDev.length} points`);
+		assert.ok(simpDev.length >= 5);
+
+		// Verify every original sample is within 0.015m of piecewise-linear interpolation
+		let seg = 0;
+		for (const p of deviated) {
+			while (seg < simpDev.length - 2 && simpDev[seg + 1][0] < p.md) seg++;
+			const [m0, z0] = simpDev[seg];
+			const [m1, z1] = simpDev[seg + 1];
+			const interp = z0 + ((p.md - m0) / (m1 - m0)) * (z1 - z0);
+			assert.ok(Math.abs(interp - p.tvdss) <= 0.015);
+		}
+	} finally {
+		await server.close();
+	}
+});
+
+test('buildGutterDecor keeps dual depth and zone labels strictly in left gutter (x <= 0)', async () => {
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const { buildGutterDecor, computeZoneColumnLayout, DUAL_DEPTH_WIDTH, ZONE_COLUMN_WIDTH } =
+			await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
+
+		const ticks = {
+			primary: [
+				{ text: '4000', pct: 10 },
+				{ text: '4200', pct: 60 }
+			],
+			primaryMinor: [20, 30, 40, 50],
+			secondary: [
+				{ text: '3900', pct: 12 },
+				{ text: '4100', pct: 62 }
+			]
+		};
+		const zoneLayout = computeZoneColumnLayout(
+			[
+				{ name: 'S1.5T', topM: 1200, botM: 1205, color: 'rgba(37,99,235,0.08)', tooltip: 'S1.5T' },
+				{ name: 'S1.5B', topM: 1205, botM: 1500, color: 'rgba(22,163,74,0.08)', tooltip: 'S1.5B' }
+			],
+			[1500, 1150],
+			600
+		);
+
+		const decor = buildGutterDecor(ticks, true, DUAL_DEPTH_WIDTH, zoneLayout, ZONE_COLUMN_WIDTH);
+		const totalW = DUAL_DEPTH_WIDTH + ZONE_COLUMN_WIDTH;
+
+		// All pixel-anchored shapes must remain inside [-totalW, 0] (never overlapping Track 1 GR)
+		for (const s of decor.shapes) {
+			if (s.xsizemode === 'pixel') {
+				assert.ok(s.x0 >= -totalW - 0.1 && s.x0 <= 0.1, `shape x0 out of gutter: ${s.x0}`);
+				assert.ok(s.x1 >= -totalW - 0.1 && s.x1 <= 0.1, `shape x1 out of gutter: ${s.x1}`);
+			}
+		}
+
+		// Both primary, secondary, and zone labels should be present and shifted left (xshift < 0)
+		const texts = decor.annotations.map((a) => a.text);
+		assert.ok(texts.includes('4000'));
+		assert.ok(texts.includes('3900'));
+		assert.ok(texts.includes('S1.5T'));
+		assert.ok(texts.includes('S1.5B'));
+		for (const a of decor.annotations) {
+			assert.ok(a.xshift < 0, `annotation ${a.text} should sit in left gutter`);
+		}
+	} finally {
+		await server.close();
+	}
+});
+
+test('buildInteractiveHtml embeds dual depth and zone gutter with valid inline JS', async () => {
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const { buildInteractiveHtml, DUAL_DEPTH_WIDTH, ZONE_COLUMN_WIDTH } =
+			await server.ssrLoadModule('/src/lib/utils/wellPlotExport.ts');
+
+		const html = buildInteractiveHtml({
+			title: 'BAYAN-005 well log',
+			css: 'body { color: #000; }',
+			headerBlock: { outerHTML: '<div id="hdr">Reference TVDSS ZONES</div>' },
+			width: 1280,
+			height: 700,
+			plotlySource: 'window.Plotly = {};',
+			data: [{ x: [40, 80], y: [1000, 1100], type: 'scatter' }],
+			layout: { yaxis: { range: [1100, 1000] } },
+			imageFilename: 'BAYAN-005',
+			gutter: {
+				unit: 'ft',
+				effectiveDepthIndex: 'MD',
+				showDualDepth: true,
+				depthTrackWidth: DUAL_DEPTH_WIDTH,
+				zoneTrackWidth: ZONE_COLUMN_WIDTH,
+				mdTvdssPairs: [
+					[1000, 950],
+					[1100, 1045]
+				],
+				zones: [
+					{
+						name: 'S1.5T',
+						topM: 1020,
+						botM: 1060,
+						color: 'rgba(37,99,235,0.08)',
+						tooltip: 'S1.5T — 3346.5ft MD'
+					}
+				]
+			}
+		});
+
+		assert.match(html, /id="qpp-stage"/);
+		assert.match(html, /id="qpp-gutter"/);
+		assert.match(html, new RegExp(`width:\\s*${DUAL_DEPTH_WIDTH + ZONE_COLUMN_WIDTH}px`));
+		assert.match(html, /"showDualDepth":true/);
+		assert.match(html, /"mdTvdssPairs":\[\[1000,950\],\[1100,1045\]\]/);
+		assert.match(html, /"name":"S1.5T"/);
+		assert.match(html, /plotly_relayouting/);
+
+		// Extract the second <script> block (our interactive gutter script) and verify syntax
+		const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+		assert.equal(scripts.length, 2);
+		assert.doesNotThrow(() => new Function(scripts[1]));
+	} finally {
+		await server.close();
+	}
+});
+
+test('LogTrackCanvas SSR renders dedicated ZONES column when tops exist and omits it when empty', async () => {
+	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
+	globalThis.cancelAnimationFrame = () => {};
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+
+	try {
+		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
+		const { default: LogTrackCanvas } = await server.ssrLoadModule(
+			'/src/lib/components/workbench/LogTrackCanvas.svelte'
+		);
+		const { render } = await server.ssrLoadModule('svelte/server');
+
+		wellData.curves = {
+			DEPT: [1000, 1050, 1100],
+			TVDSS: [800, 840, 880],
+			GR: [45, 60, 55]
+		};
+		wellData.tops = [
+			{ name: 'S1.5T', depth: 1020 },
+			{ name: 'S1.5B', depth: 1060 }
+		];
+		workbench.cursorDepth = 1050;
+
+		const withTopsHtml = render(LogTrackCanvas).body;
+		assert.match(withTopsHtml, /Reference/);
+		assert.match(withTopsHtml, /TVDSS/);
+		assert.match(withTopsHtml, /ZONES/);
+		assert.match(withTopsHtml, /S1\.5T/);
+		assert.match(withTopsHtml, /S1\.5B/);
+
+		wellData.tops = [];
+		const withoutTopsHtml = render(LogTrackCanvas).body;
+		assert.doesNotMatch(withoutTopsHtml, />ZONES</);
+	} finally {
+		await server.close();
+		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
+	}
+});

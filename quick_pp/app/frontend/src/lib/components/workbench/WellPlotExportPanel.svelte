@@ -264,8 +264,8 @@
 			</div>
 		{:else}
 			<span class="text-[var(--text-muted)]">
-				Standalone file with Plotly embedded (works offline). Zoom, pan and hover are kept; the
-				whole visible interval is included. Dual depth shows the primary index only.
+				Standalone file with Plotly embedded (works offline). Zoom, pan, hover, dual depth and
+				zone labels are kept; the whole visible interval is included.
 			</span>
 		{/if}
 
