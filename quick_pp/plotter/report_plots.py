@@ -254,6 +254,26 @@ def _get_numeric_series(
     return pd.Series(default, index=df.index, dtype=float)
 
 
+def _sat_basis_names(cutoffs: Optional[Dict[str, Any]]) -> Tuple[str, str, str]:
+    """Return (basis, porosity curve, saturation curve) from a report cut-off dict.
+
+    The dict may carry ``sat_basis`` ('effective' default, or 'total'). The pair is exact: PHIE/SWE for
+    effective, PHIT/SWT for total. Plots must not substitute one basis for the other.
+    """
+    basis = str((cutoffs or {}).get("sat_basis") or "effective").strip().lower()
+    if basis == "total":
+        return "total", "PHIT", "SWT"
+    return "effective", "PHIE", "SWE"
+
+
+def _basis_cutoff_value(cutoffs: Optional[Dict[str, Any]], key: str, default: float) -> float:
+    """Read a generic cut-off ('vsh', 'phie', 'sw') as float, ignoring non-numeric metadata like sat_basis."""
+    try:
+        return float((cutoffs or {}).get(key, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
 GENERIC_PLACEHOLDER_ZONES = {
     "MAIN RESERVOIR",
     "UNKNOWN",
@@ -2635,7 +2655,7 @@ def generate_shf_j_function_plot(
     cal_src = str(shf_dict.get("calibration_source") or "scal").strip().lower()
     pj_form = str(shf_dict.get("pseudo_j_form") or "leverett_pc").strip().lower()
     is_height_form = cal_src == "pseudo_j" and pj_form == "height"
-    sat_col_pref = str(shf_dict.get("sat_col") or "SWT")
+    sat_col_pref = str(shf_dict.get("sat_col") or "SWE")
     phi_col_pref = str(shf_dict.get("poro_col") or "PHIE")
 
     # Each entry: (label, a, b, swirr, colour) where J = a * Swn^(-|b|) and Sw = swirr + (1 - swirr) * Swn
@@ -2659,8 +2679,9 @@ def generate_shf_j_function_plot(
         rt_fits = [("Generic fallback (uncalibrated)", 0.22, 0.50, 0.0, "#94a3b8")]
 
     # Plot actual project continuous log points (never sparse CPERM) using matching pair & formulation
-    sw_s = _get_numeric_series(sub, sat_col_pref, "SWT", "SWE", "SW")
-    phi_s = _get_numeric_series(sub, phi_col_pref, "PHIE", "PHIT")
+    # Exact SHF pair columns (no SWT/SWE or PHIE/PHIT substitution).
+    sw_s = _get_numeric_series(sub, sat_col_pref)
+    phi_s = _get_numeric_series(sub, phi_col_pref)
     phi_s = pd.Series(np.where(phi_s > 1.0, phi_s / 100.0, phi_s), index=sub.index)
     k_s = _get_numeric_series(sub, "PERM_TRANS", "PERM_TRANSFORM", "PERM")
     d_s = _get_numeric_series(sub, "TVDSS", "TVD", "DEPTH")
@@ -2871,18 +2892,20 @@ def generate_uncertainty_cutoff_plot(
             sub = tz_sub
 
     cut = cutoffs or {"vsh": 0.40, "phie": 0.08, "sw": 0.60}
-    vsh_cut = float(cut.get("vsh", cut.get("VSHALE", 0.40)))
-    phi_cut = float(cut.get("phie", cut.get("PHIT", 0.08)))
-    sw_cut = float(cut.get("sw", cut.get("SWT", 0.60)))
+    sat_basis_name, phi_name, sw_name = _sat_basis_names(cut)
+    vsh_cut = _basis_cutoff_value(cut, "vsh", cut.get("VSHALE", 0.40))
+    phi_cut = _basis_cutoff_value(cut, "phie", cut.get(phi_name, 0.08))
+    sw_cut = _basis_cutoff_value(cut, "sw", cut.get(sw_name, 0.60))
 
     fig = Figure(figsize=(10.5, 4.5))
     gs = GridSpec(1, 2, figure=fig, wspace=0.28)
     ax1 = fig.add_subplot(gs[0, 0])
     ax2 = fig.add_subplot(gs[0, 1])
 
-    phie = _get_numeric_series(sub, "PHIE", "PHIT").to_numpy(dtype=float)
+    # Basis curves exactly (the generic `phie`/`swt` names below hold PHIE/SWE or PHIT/SWT).
+    phie = _get_numeric_series(sub, phi_name).to_numpy(dtype=float)
     vclay = _get_numeric_series(sub, "VCLAY").to_numpy(dtype=float)
-    swt = _get_numeric_series(sub, "SWT", "SW").to_numpy(dtype=float)
+    swt = _get_numeric_series(sub, sw_name).to_numpy(dtype=float)
     n_wells = max(
         1, int(sub["WELL_NAME"].nunique()) if "WELL_NAME" in sub.columns else 1
     )
@@ -3045,6 +3068,7 @@ def generate_upscaling_comparison_plot(
     """
     from quick_pp.upscaling import expand_blocked_logs, upscale_logs
 
+    _basis_name, phi_name, sw_name = _sat_basis_names(cutoffs)
     sub = _trim_to_logged_interval(_ensure_df_well_filter(df, [well_name]))
     fig = Figure(figsize=(10.8, 5.2))
     gs = GridSpec(1, 3, figure=fig, wspace=0.18)
@@ -3075,8 +3099,9 @@ def generate_upscaling_comparison_plot(
         {
             "DEPTH": _get_numeric_series(sub_win, "DEPTH"),
             "VCLAY": _get_numeric_series(sub_win, "VCLAY", "VSHALE"),
-            "PHIT": _get_numeric_series(sub_win, "PHIE", "PHIT"),
-            "SWT": _get_numeric_series(sub_win, "SWT", "SW", "SHF"),
+            # Generic upscaler columns PHIT/SWT hold the basis curves (PHIE/SWE or PHIT/SWT).
+            "PHIT": _get_numeric_series(sub_win, phi_name),
+            "SWT": _get_numeric_series(sub_win, sw_name),
             "PERM": _get_numeric_series(sub_win, "PERM", "PERM_TRANS").clip(lower=1e-2),
             "ZONES": sub_win["ZONES"].fillna("Target").astype(str)
             if "ZONES" in sub_win.columns
@@ -3089,8 +3114,8 @@ def generate_upscaling_comparison_plot(
             {
                 "DEPTH": _get_numeric_series(sub_win, "DEPTH"),
                 "VCLAY": _get_numeric_series(sub_win, "VCLAY", "VSHALE"),
-                "PHIT": _get_numeric_series(sub_win, "PHIE", "PHIT"),
-                "SWT": _get_numeric_series(sub_win, "SWT", "SW", "SHF"),
+                "PHIT": _get_numeric_series(sub_win, phi_name),
+                "SWT": _get_numeric_series(sub_win, sw_name),
                 "PERM": _get_numeric_series(sub_win, "PERM", "PERM_TRANS").clip(
                     lower=1e-2
                 ),
@@ -3279,10 +3304,11 @@ def _render_cpi_with_plotly(
         fig = plotly_log(plot_df, well_name=str(well_name), depth_uom="m")
 
         cut = cutoffs or {}
+        _cpi_basis, _cpi_phi, _cpi_sw = _sat_basis_names(cut)
         cut_txt = (
-            f"Net cut-offs: Vsh \u2264 {float(cut.get('vsh', 0.40)):.2f}, "
-            f"\u03c6e \u2265 {float(cut.get('phie', 0.08)):.2f}, "
-            f"Sw \u2264 {float(cut.get('sw', 0.65)):.2f}"
+            f"Net cut-offs ({_cpi_basis} basis): Vsh \u2264 {_basis_cutoff_value(cut, 'vsh', 0.40):.2f}, "
+            f"{_cpi_phi} \u2265 {_basis_cutoff_value(cut, 'phie', 0.08):.2f}, "
+            f"{_cpi_sw} \u2264 {_basis_cutoff_value(cut, 'sw', 0.65):.2f}"
         )
         d = pd.to_numeric(df["DEPTH"], errors="coerce").dropna()
         zone_txt = f" | Target zones: {', '.join(zones)}" if zones else ""
@@ -3422,9 +3448,10 @@ def generate_well_cpi_plot(
     d_full = pd.to_numeric(sub_full["DEPTH"], errors="coerce").to_numpy(dtype=float)
 
     cut = cutoffs or {"vsh": 0.40, "phie": 0.08, "sw": 0.65}
-    vsh_cut = float(cut.get("vsh", cut.get("VSHALE", 0.40)))
-    phi_cut = float(cut.get("phie", cut.get("PHIT", 0.08)))
-    sw_cut = float(cut.get("sw", cut.get("SWT", 0.65)))
+    _cpi_basis, cpi_phi_name, cpi_sw_name = _sat_basis_names(cut)
+    vsh_cut = _basis_cutoff_value(cut, "vsh", cut.get("VSHALE", 0.40))
+    phi_cut = _basis_cutoff_value(cut, "phie", cut.get(cpi_phi_name, 0.08))
+    sw_cut = _basis_cutoff_value(cut, "sw", cut.get(cpi_sw_name, 0.65))
 
     # Downsample continuous log tracks if needed while preserving all discrete CPORE/CPERM rows on sub_full
     if len(sub_full) > 2500:
@@ -3608,7 +3635,8 @@ def generate_well_cpi_plot(
 
     # Track 6: Water Saturation SWT, SHF, Net Reservoir (Green) & Net Pay (Dark Green / Red) Shading
     ax = axes[5]
-    swt = _get_numeric_series(sub, "SWT", "SW").to_numpy(dtype=float)
+    swt = _get_numeric_series(sub, cpi_sw_name).to_numpy(dtype=float)
+    phi_basis_arr = _get_numeric_series(sub, cpi_phi_name).to_numpy(dtype=float)
     shf = _get_numeric_series(sub, "SHF").to_numpy(dtype=float)
     if "SW_P10" in sub.columns and "SW_P90" in sub.columns:
         s10 = _get_numeric_series(sub, "SW_P10").to_numpy(dtype=float)
@@ -3616,8 +3644,8 @@ def generate_well_cpi_plot(
         ax.fill_betweenx(d, s10, s90, color="#ddd6fe", alpha=0.55)
 
     res_flag = (
-        np.isfinite(phie)
-        & (phie >= phi_cut)
+        np.isfinite(phi_basis_arr)
+        & (phi_basis_arr >= phi_cut)
         & (np.where(np.isfinite(vclay), vclay, 0.2) <= vsh_cut)
     )
     pay_flag = res_flag & np.isfinite(swt) & (swt <= sw_cut)
@@ -3634,7 +3662,7 @@ def generate_well_cpi_plot(
             label="Net Reservoir",
         )
     if np.isfinite(swt).any():
-        ax.plot(swt, d, color="#1d4ed8", lw=1.2, label="SWT")
+        ax.plot(swt, d, color="#1d4ed8", lw=1.2, label=cpi_sw_name)
         # Dark green hydrocarbon saturation shading for Net Pay intervals
         ax.fill_betweenx(
             d,

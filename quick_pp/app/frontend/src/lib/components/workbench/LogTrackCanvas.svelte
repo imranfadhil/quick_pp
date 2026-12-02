@@ -5,6 +5,7 @@
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { satBasisCurves } from '$lib/utils/satBasis';
 	import {
 		GR_EARTH_SHADE_BANDS,
 		LITHOLOGY_TRACK_SPECS,
@@ -436,7 +437,7 @@
 		const hasHc = ['VOIL', 'VGAS'].some((m) =>
 			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
 		);
-		const hasSw = ['SWT', 'SWE'].some((m) =>
+		const hasSw = [satBasisCurves(workbench.saturationParams.satBasis).sw].some((m) =>
 			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
 		);
 		return hasHc || hasSw;
@@ -2217,7 +2218,8 @@
 		const hydrocarbonCurves = ['VOIL', 'VGAS'] as const;
 		const hydrocarbonArrs = hydrocarbonCurves.map((m) => pick(m));
 		const decPhitForFluid = decimateSvg(phit);
-		const swArr = pick('SWT').some((v) => v !== null) ? pick('SWT') : pick('SWE');
+		// Water band = PHIT x SWT (total basis). SWE is never substituted here because PHIT x SWE is invalid.
+		const swArr = pick('SWT');
 		const decSw = decimateSvg(swArr);
 		const hasFluidData =
 			hydrocarbonArrs.some((arr) => arr.some((v) => v !== null)) ||
@@ -2800,8 +2802,11 @@
 			});
 		}
 
-		// Track 8 (xaxis8): Fluid Saturation (SWT/SWE 1.0 -> 0.0), SWT_BLK, SW_P10/P90 & Pay Flag
-		const swt = pick('SWT').length ? pick('SWT') : pick('SWE');
+		// Track 8 (xaxis8): Fluid Saturation on the active basis (SWE or SWT, 1.0 -> 0.0), the other basis as a
+		// dashed line, block log, and Pay Flag. The active curve is exact: SWE is never swapped for SWT or back.
+		const satB = satBasisCurves(workbench.saturationParams.satBasis);
+		const swt = pick(satB.sw);
+		const swOther = pick(satB.otherSw);
 		if (swt.some((v) => v !== null)) {
 			const swtDec = decimateSvg(swt);
 			const swtClamped = swtDec.map((v) =>
@@ -2932,7 +2937,7 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SWT_FILL',
+				name: 'SW_FILL',
 				x: swtPinched.x,
 				y: swtPinched.y,
 				xaxis: 'x8',
@@ -2946,31 +2951,48 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SWT',
+				name: satB.sw,
 				x: swtDec,
 				y: svgDepth,
 				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.water, width: 1.5 },
-				hovertemplate: 'Sw: %{x:.3f} v/v<extra></extra>'
+				hovertemplate: `${satB.sw}: %{x:.3f} v/v<extra></extra>`
 			});
+			// The other basis for QC, dashed (same treatment PHIE gets in the porosity track).
+			if (swOther.some((v) => v !== null)) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${satB.otherSw} (QC)`,
+					x: decimateSvg(swOther),
+					y: svgDepth,
+					xaxis: 'x8',
+					yaxis: 'y',
+					line: { color: '#0284C7', width: 1.0, dash: '4px,3px' },
+					hovertemplate: `${satB.otherSw} (QC): %{x:.3f} v/v<extra></extra>`
+				});
+			}
 		}
-		const swtBlk = pick('SWT_BLK');
+		// Block log on the active basis only; the other basis block log is not drawn.
+		const swBlkMnem = `${satB.sw}_BLK`;
+		const swtBlk = pick(swBlkMnem);
 		if (swtBlk.some((v) => v !== null)) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SWT_BLK',
+				name: swBlkMnem,
 				x: decimateSvg(swtBlk),
 				y: svgDepth,
 				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
-				hovertemplate: 'SWT_BLK: %{x:.3f} v/v<extra></extra>'
+				hovertemplate: `${swBlkMnem}: %{x:.3f} v/v<extra></extra>`
 			});
 		}
-		const swP10 = pick('SW_P10');
-		const swP90 = pick('SW_P90');
+		// SW_P10/P90 are produced on the total (SWT) basis, so they are only drawn on the total basis.
+		const swP10 = satB.basis === 'total' ? pick('SW_P10') : [];
+		const swP90 = satB.basis === 'total' ? pick('SW_P90') : [];
 		if (swP10.some((v) => v !== null) && swP90.some((v) => v !== null)) {
 			traces.push({
 				type: 'scatter',
@@ -3074,7 +3096,7 @@
 				x: [0.03, 0.03],
 				y: [t, b],
 				line: { color: '#8B5CF6', width: 4.0, dash: 'solid' },
-				hovertemplate: `<b>Manual Override</b><br>Fluid: ${flLabel}<br>SWT: ${swtLabel}<extra></extra>`
+				hovertemplate: `<b>Manual Override</b><br>Fluid: ${flLabel}<br>${satB.sw}: ${swtLabel}<extra></extra>`
 			});
 		}
 
@@ -3472,6 +3494,7 @@
 		'SWT',
 		'SWE',
 		'SWT_BLK',
+		'SWE_BLK',
 		'SW_P10',
 		'SW_P90',
 		'SHF',
@@ -5251,7 +5274,16 @@
 					>
 						<span>1.0</span>
 						<span class="inline-flex items-center gap-1 font-sans text-[8px] font-bold">
-							<span style="color: {PETRO_COLORS.water}">◄ SW</span>
+							<span style="color: {PETRO_COLORS.water}"
+								>◄ {satBasisCurves(workbench.saturationParams.satBasis).sw}</span
+							>
+							{#if !wellData.curves[satBasisCurves(workbench.saturationParams.satBasis).sw]?.some((v) => Number.isFinite(v))}
+								<span
+									class="text-[#B45309] font-semibold"
+									title="The active saturation basis curve is not available. Re-run Saturation (requires PHIE) or switch basis."
+									>· missing</span
+								>
+							{/if}
 							{#if wellData.curves['SWIRR']}
 								<span class="text-[#D97706] font-semibold" title="Irreducible Water Saturation (dotted orange)">· SWIRR</span>
 							{/if}
@@ -6125,9 +6157,11 @@
 							{/if}
 						</div>
 						<div class="flex items-center justify-between">
-							<span class="font-bold" style="color: {PETRO_COLORS.water}">SW</span>
+							<span class="font-bold" style="color: {PETRO_COLORS.water}"
+								>{satBasisCurves(workbench.saturationParams.satBasis).sw}</span
+							>
 							<span class="mono-num font-semibold"
-								>{fmtNum(readout.SWT ?? readout.SWE ?? readout.SW, 3)}
+								>{fmtNum(readout[satBasisCurves(workbench.saturationParams.satBasis).sw], 3)}
 								<span class="text-[7px] text-slate-400">v/v</span></span
 							>
 						</div>

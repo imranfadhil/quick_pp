@@ -12,8 +12,11 @@
 		type VolumetricZoneParamConfig
 	} from '$lib/state/workbench.svelte';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
+	import { satBasisCurves } from '$lib/utils/satBasis';
 
 	const mv = workbench.multiWellVolumetrics;
+	// Cut-offs follow the saturation basis chosen in the Saturation step (PHIE/SWE or PHIT/SWT).
+	let satB = $derived(satBasisCurves(workbench.saturationParams.satBasis));
 
 	let isCalculating = $state(false);
 	let isSaved = $state(false);
@@ -42,6 +45,7 @@
 		cutoffsAppliedMessage = null;
 		try {
 			const payload = {
+				sat_basis: satB.basis,
 				percentile: sensitivityTargetPct,
 				well_names:
 					projectData.selectedWellNames.length > 0
@@ -256,8 +260,8 @@
 		}
 
 		const hasShf = allCurves.has('SHF') || allCurves.has('SW_SHF') || !!projectData.shfResult?.shf;
-		const hasSw = hasShf || allCurves.has('SWT') || allCurves.has('SWE') || allCurves.has('SW') || allCurves.has('SW_ARCHIE');
-		const hasPhi = allCurves.has('PHIT') || allCurves.has('PHIE') || allCurves.has('POROSITY');
+		const hasSw = hasShf || allCurves.has(satB.sw);
+		const hasPhi = allCurves.has(satB.phi);
 		const hasVsh = allCurves.has('VCLAY') || allCurves.has('VSHALE') || allCurves.has('VSH');
 		const hasPerm = allCurves.has('PERM_TRANS') || allCurves.has('PERM');
 
@@ -320,10 +324,11 @@
 			}
 
 			const payload = {
+				sat_basis: satB.basis,
 				cut_offs: {
 					VSHALE: mv.vshMax,
-					PHIT: mv.phitMin,
-					SWT: mv.swtMax
+					[satB.phi]: mv.phitMin,
+					[satB.sw]: mv.swtMax
 				},
 				mode: mv.mode,
 				compute_oil: mv.computeOil,
@@ -741,7 +746,7 @@
 				step={0.02}
 			/>
 			<NumericScrubber
-				label="Min Porosity (Φ,min)"
+				label="Min Porosity ({satB.phi},min)"
 				bind:value={mv.phitMin}
 				unit="v/v"
 				min={0.01}
@@ -749,7 +754,7 @@
 				step={0.005}
 			/>
 			<NumericScrubber
-				label="Max Water Sat (Sw,max)"
+				label="Max Water Sat ({satB.sw},max)"
 				bind:value={mv.swtMax}
 				unit="v/v"
 				min={0.10}

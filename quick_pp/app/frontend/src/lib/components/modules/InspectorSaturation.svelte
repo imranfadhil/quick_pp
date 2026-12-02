@@ -9,6 +9,7 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench, type FluidSwtOverride } from '$lib/state/workbench.svelte';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
+	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
 	import { calculateWaterLegCalibration } from '$lib/utils/waterLegCalibration';
 	import {
 		fillMissingCurve,
@@ -177,13 +178,17 @@
 		return Boolean(c1 && c2 && c3);
 	});
 
+	let satWarnings = $state<string[]>([]);
+
 	let fluidSummary = $derived.by(() => {
 		const gasFlag = wellData.curves['GAS_FLAG'] ?? [];
 		const oilFlag = wellData.curves['OIL_FLAG'] ?? [];
 		const uncFlag = wellData.curves['UNC_FLAG'] ?? [];
 		const fluidType = wellData.curves['FLUID_TYPE'] ?? [];
-		const swt = wellData.curves['SWT'] ?? [];
-		const phit = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
+		// Pay/water split uses the cutoff basis curves exactly (no PHIT/PHIE or SWT/SWE fallback).
+		const bc = satBasisCurves(workbench.saturationParams.satBasis);
+		const swt = wellData.curves[bc.sw] ?? [];
+		const phit = wellData.curves[bc.phi] ?? [];
 		const vsh = wellData.curves['VSHALE'] ?? wellData.curves['VCLAY'] ?? [];
 		const indices = wellData.visibleIndices;
 		if (indices.length === 0) return null;
@@ -335,6 +340,7 @@
 			wellData.curves['ILD'] ??
 			[];
 		const phitArr = wellData.curves['PHIT'] ?? [];
+		const phieArr = wellData.curves['PHIE'] ?? [];
 		const vclayArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
 		const phitSandArr = wellData.curves['PHIT_SAND'] ?? [];
 		const vshLamArr = wellData.curves['VSH_LAM'] ?? [];
@@ -378,6 +384,8 @@
 						depths: cleanArr(deptArr) as number[] | undefined,
 						rt: cleanArr(rtArr),
 						phit: cleanArr(phitArr),
+						phie: cleanArr(phieArr),
+						sat_basis: normalizeSatBasis(sp.satBasis),
 						vclay: cleanArr(vclayArr),
 						phit_sand: useTs ? cleanArr(phitSandArr) : undefined,
 						vsh_lam: useTs ? cleanArr(vshLamArr) : undefined,
@@ -413,6 +421,7 @@
 				throw new Error(String((error as any)?.detail ?? 'Saturation calculation failed'));
 			}
 			detectedContacts = (data as any)?.contacts ?? [];
+			satWarnings = ((data as any)?.warnings as string[] | undefined) ?? [];
 			wellData.mergeComputedCurves(data.data, data.stats, selectionIndices);
 			wellData.markModuleComputed('saturation', data.data);
 			// If using Salinity & Temp Gradient mode, sync the median computed Rw to rwPickett for the Pickett Plot line
@@ -634,7 +643,8 @@
 					decimals={2}
 				/>
 				<div class="text-[10px] text-[var(--text-muted)]">
-					Indonesian uses bulk PHIT with the shale correction from VCLAY.
+					Indonesian (and Simandoux) are evaluated on PHIE with the shale correction from
+					VCLAY, then mapped to SWT on PHIT so that HCPV is preserved.
 				</div>
 			{:else if workbench.saturationParams.method === 'dual_water'}
 				<NumericScrubber
@@ -795,8 +805,46 @@
 			{/if}
 
 			{#if workbench.saturationParams.fluidTypingMethod !== 'none'}
+				<div
+					class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
+				>
+					<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
+						<span class="text-[var(--text-primary)]">Saturation Basis</span>
+						<span class="mono-num text-[var(--text-muted)]">
+							{satBasisCurves(workbench.saturationParams.satBasis).phi} /
+							{satBasisCurves(workbench.saturationParams.satBasis).sw}
+						</span>
+					</div>
+					<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+						{#each [['effective', 'Effective · PHIE / SWE'], ['total', 'Total · PHIT / SWT']] as [bKey, bLbl]}
+							<button
+								type="button"
+								class="flex-1 px-1.5 py-0.5 text-[10px] font-semibold transition-colors {normalizeSatBasis(
+									workbench.saturationParams.satBasis
+								) === bKey
+									? 'bg-[var(--accent-primary)] text-white'
+									: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								onclick={() => {
+									if (workbench.saturationParams.satBasis === bKey) return;
+									workbench.saturationParams.satBasis = bKey as 'effective' | 'total';
+									executeSaturation(false);
+								}}>{bLbl}</button
+							>
+						{/each}
+					</div>
+					<div class="mt-1 text-[9.5px] leading-snug text-[var(--text-muted)]">
+						Cutoffs, fluid typing, manual override values, reservoir summary and volumetrics
+						use this basis. Cutoff values are not converted when the basis changes; re-enter
+						them for the new basis. HCPV is identical on both.
+					</div>
+					{#each satWarnings as w}
+						<div class="mt-1 rounded-xs bg-amber-50 px-1.5 py-1 text-[9.5px] text-amber-900">
+							{w}
+						</div>
+					{/each}
+				</div>
 				<NumericScrubber
-					label="Pay Sw Cutoff"
+					label="Pay {satBasisCurves(workbench.saturationParams.satBasis).sw} Cutoff"
 					bind:value={workbench.saturationParams.swPayCutoff}
 					unit="v/v"
 					min={0.1}
@@ -805,7 +853,7 @@
 					decimals={2}
 				/>
 				<NumericScrubber
-					label="Reservoir Min Φt"
+					label="Reservoir Min {satBasisCurves(workbench.saturationParams.satBasis).phi}"
 					bind:value={workbench.saturationParams.phitCutoff}
 					unit="v/v"
 					min={0.01}
@@ -1138,7 +1186,7 @@
 																	e.currentTarget.value
 																)
 															})}
-														title="Target SWT value (0 - 1)"
+														title="Target {satBasisCurves(workbench.saturationParams.satBasis).sw} value (0 - 1), on the active saturation basis"
 														class="mono-num rounded-2xs h-5.5 w-11 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-bold text-[var(--accent-primary)]"
 													/>
 												{/if}

@@ -133,9 +133,17 @@ class ReportGenerationRequest(BaseModel):
         default=None,
         description="Optional section configuration overrides",
     )
+    sat_basis: Literal["effective", "total"] = Field(
+        "effective",
+        description=(
+            "Basis for the porosity and saturation cut-offs and for net/pay/volumetric evaluation: "
+            "'effective' (PHIE / SWE) or 'total' (PHIT / SWT). The 'phie' and 'sw' cut-off keys apply "
+            "to the curves of this basis."
+        ),
+    )
     cutoffs: Dict[str, float] = Field(
         default_factory=lambda: {"vsh": 0.40, "phie": 0.08, "sw": 0.65},
-        description="Cut-offs used for Net Rock, Net Reservoir, and Net Pay",
+        description="Cut-offs used for Net Rock, Net Reservoir, and Net Pay (porosity 'phie' and saturation 'sw' are on the sat_basis curves)",
     )
     zones: Optional[List[str]] = Field(
         default=None, description="Optional geological zone filter"

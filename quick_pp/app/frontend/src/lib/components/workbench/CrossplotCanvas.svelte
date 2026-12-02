@@ -66,6 +66,7 @@
 	import PorosityComparisonCanvas from '$lib/components/workbench/PorosityComparisonCanvas.svelte';
 	import PermeabilityComparisonCanvas from '$lib/components/workbench/PermeabilityComparisonCanvas.svelte';
 	import { getJson } from '$lib/api/client';
+	import { satBasisCurves } from '$lib/utils/satBasis';
 
 	let plotEl = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
@@ -4772,23 +4773,25 @@
 
 			// --- TRACK 6: Sw Comparison ---
 			// X-Axis: 'x2' (xaxis2)
+			// Every model is plotted on the active saturation basis (SWE_* or SWT_*); no cross-basis fallback.
+			const swB = satBasisCurves(workbench.saturationParams.satBasis).sw;
 			const models = [
-				{ key: 'SWT_ARCHIE', label: 'Archie', color: '#64748B', method: 'archie' },
+				{ key: `${swB}_ARCHIE`, label: 'Archie', color: '#64748B', method: 'archie' },
 				{
-					key: 'SWT_WAXMAN',
+					key: `${swB}_WAXMAN`,
 					label: 'Waxman-Smits',
 					color: '#2563EB',
 					method: 'waxman_smits'
 				},
-				{ key: 'SWT_SIMANDOUX', label: 'Simandoux', color: '#D97706', method: 'simandoux' },
+				{ key: `${swB}_SIMANDOUX`, label: 'Simandoux', color: '#D97706', method: 'simandoux' },
 				{
-					key: 'SWT_INDONESIAN',
+					key: `${swB}_INDONESIAN`,
 					label: 'Indonesian',
 					color: '#059669',
 					method: 'indonesian'
 				},
 				{
-					key: 'SWT_DUAL_WATER',
+					key: `${swB}_DUAL_WATER`,
 					label: 'Dual Water',
 					color: '#7C3AED',
 					method: 'dual_water'
@@ -4833,7 +4836,7 @@
 						line: { color: '#FFFFFF', width: 0.4 }
 					},
 					line: { color: model.color, width: isSelected ? 2.2 : 1.2 },
-					hovertemplate: `Depth: %{y:.2f} m<br>${model.label} Sw: %{x:.3f}<br>${vshKey}: %{text:.3f}<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} m<br>${model.label} ${swB}: %{x:.3f}<br>${vshKey}: %{text:.3f}<extra></extra>`
 				});
 			}
 
@@ -4896,7 +4899,7 @@
 			baseLayout.xaxis2 = {
 				...baseLayout.xaxis,
 				domain: [0.81, 1.0],
-				title: { text: 'Sw (v/v)' },
+				title: { text: `${swB} (v/v)` },
 				type: 'linear',
 				range: [1, 0],
 				anchor: 'y',
@@ -5762,8 +5765,10 @@
 			const oilFlag = wellData.curves['OIL_FLAG'] ?? [];
 			const uncFlag = wellData.curves['UNC_FLAG'] ?? [];
 			const fluidTypeArr = wellData.curves['FLUID_TYPE'] ?? [];
-			const swtArr = wellData.curves['SWT'] ?? [];
-			const phitArr = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
+			// Water-leg test uses the cutoff-basis curves exactly (PHIE/SWE or PHIT/SWT).
+			const fluidBasis = satBasisCurves(workbench.saturationParams.satBasis);
+			const swtArr = wellData.curves[fluidBasis.sw] ?? [];
+			const phitArr = wellData.curves[fluidBasis.phi] ?? [];
 			const vshArr = wellData.curves['VSHALE'] ?? wellData.curves['VCLAY'] ?? [];
 			const phitCutoff = workbench.saturationParams.phitCutoff ?? 0.05;
 			const vshCutoff = workbench.saturationParams.vshCutoff ?? 0.5;
@@ -6852,7 +6857,10 @@
 					});
 				}
 			} else {
-				const swArr = wellData.curves['SHF'] ?? wellData.curves['SWT'] ?? [];
+				const swArr =
+					wellData.curves['SHF'] ??
+					wellData.curves[satBasisCurves(workbench.saturationParams.satBasis).sw] ??
+					[];
 				const tvdssArr = wellData.curves['TVDSS'] ?? wellData.curves['TVD'] ?? deptAll;
 				const xs: number[] = [];
 				const ys: number[] = [];
@@ -9057,6 +9065,12 @@
 			void wellData.curves['VSHALE'];
 			void wellData.curves['VCLAY'];
 			void wellData.curves['VSILT'];
+			void workbench.saturationParams.satBasis;
+			void wellData.curves['SWE_ARCHIE'];
+			void wellData.curves['SWE_WAXMAN'];
+			void wellData.curves['SWE_SIMANDOUX'];
+			void wellData.curves['SWE_INDONESIAN'];
+			void wellData.curves['SWE_DUAL_WATER'];
 			void wellData.curves['SWT_ARCHIE'];
 			void wellData.curves['SWT_WAXMAN'];
 			void wellData.curves['SWT_SIMANDOUX'];

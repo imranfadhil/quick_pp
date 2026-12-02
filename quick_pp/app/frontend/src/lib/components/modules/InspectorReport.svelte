@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { buildReportModelParams } from '$lib/utils/reportPayload';
+	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
 	import { API_BASE, generateProjectReport, getJson, postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
@@ -33,6 +34,8 @@
 	let isRunningPreCheck = $state(false);
 
 	let isSingleWell = $derived(workbench.scope === 'single-well');
+	// Report cut-offs apply to the saturation basis chosen in the Saturation step.
+	let satB = $derived(satBasisCurves(workbench.saturationParams.satBasis));
 	let activeCfg = $derived(
 		isSingleWell ? workbench.singleWellReportConfig : workbench.reportConfig
 	);
@@ -179,6 +182,7 @@
 				model_params: buildReportModelParams(),
 				sections: activeCfg.sections,
 				cutoffs: activeCfg.cutoffs,
+				sat_basis: normalizeSatBasis(workbench.saturationParams.satBasis),
 				include_ai_commentary: withAi
 			};
 
@@ -477,7 +481,7 @@
 				step={0.02}
 			/>
 			<NumericScrubber
-				label="Min Effective Porosity (Φe,min)"
+				label="Min Porosity ({satB.phi},min)"
 				bind:value={activeCfg.cutoffs.phie}
 				unit="v/v"
 				min={0.01}
@@ -485,7 +489,7 @@
 				step={0.005}
 			/>
 			<NumericScrubber
-				label="Max Water Saturation (Sw,max)"
+				label="Max Water Saturation ({satB.sw},max)"
 				bind:value={activeCfg.cutoffs.sw}
 				unit="v/v"
 				min={0.1}
@@ -737,7 +741,7 @@
 
 		{#if reportError}
 			<div
-				class="m-2 rounded-sm border border-red-200 bg-red-50 p-2 text-xs text-[var(--status-error)]"
+				class="m-2 rounded-sm border border-red-200 bg-red-50 p-2 text-xs whitespace-pre-line text-[var(--status-error)]"
 			>
 				{reportError}
 			</div>

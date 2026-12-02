@@ -4,6 +4,7 @@
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { satBasisCurves } from '$lib/utils/satBasis';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 
@@ -44,6 +45,8 @@
 	} | null>(null);
 
 	// Cutoff Sensitivity & PRMS Optimization state
+	// Cut-offs are defined on the saturation basis chosen in the Saturation step (PHIE/SWE or PHIT/SWT).
+	let satB = $derived(satBasisCurves(workbench.saturationParams.satBasis));
 	let isAnalyzingSensitivity = $state(false);
 	let sensitivityTargetPct = $state(95);
 	let sensitivityData = $state<any>(null);
@@ -64,6 +67,7 @@
 		cutoffsAppliedMessage = null;
 		try {
 			const payload = {
+				sat_basis: satB.basis,
 				percentile: sensitivityTargetPct,
 				min_depth: workbench.depthFilter?.min ?? null,
 				max_depth: workbench.depthFilter?.max ?? null,
@@ -187,10 +191,11 @@
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/reservoir_summary`,
 				{
 					lithology_model: workbench.lithoParams.model,
+					sat_basis: satB.basis,
 					cut_offs: {
 						VSHALE: rp.vshMax,
-						PHIT: rp.phitMin,
-						SWT: rp.swtMax,
+						[satB.phi]: rp.phitMin,
+						[satB.sw]: rp.swtMax,
 						...(rp.applyPermCutoff && rp.permMin != null ? { PERM: rp.permMin } : {})
 					},
 					perm_source: rp.permSource,
@@ -282,7 +287,7 @@
 		await wellData.saveModuleComputed('ressum', 'Pay Flags Saved ✓');
 	}
 
-	const BLOCKED_CURVES = ['PHIT_BLK', 'PHIE_BLK', 'VCLAY_BLK', 'PERM_BLK', 'SWT_BLK'];
+	const BLOCKED_CURVES = ['PHIT_BLK', 'PHIE_BLK', 'VCLAY_BLK', 'PERM_BLK', 'SWT_BLK', 'SWE_BLK'];
 	let hasBlockedCurves = $derived(BLOCKED_CURVES.some((c) => Boolean(wellData.curves[c])));
 	let hasPermTrans = $derived(Boolean(wellData.curves['PERM_TRANS']));
 
@@ -385,7 +390,7 @@
 				onrun={() => executeResSum(false)}
 			/>
 			<NumericScrubber
-				label="Min Porosity (Φ,min)"
+				label="Min Porosity ({satB.phi},min)"
 				bind:value={rp.phitMin}
 				unit="v/v"
 				min={0.0}
@@ -394,7 +399,7 @@
 				onrun={() => executeResSum(false)}
 			/>
 			<NumericScrubber
-				label="Max Water Sat (Sw,max)"
+				label="Max Water Sat ({satB.sw},max)"
 				bind:value={rp.swtMax}
 				unit="v/v"
 				min={0.1}
@@ -441,7 +446,7 @@
 						onclick={runCutoffsSensitivity}
 						disabled={isAnalyzingSensitivity}
 						class="flex items-center gap-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-slate-200 transition-colors disabled:opacity-50 cursor-pointer"
-						title="Run empirical cutoff sensitivity analysis (Vsh, PHIT, Swt sweeps vs HCPV)"
+						title="Run empirical cutoff sensitivity analysis (Vsh, {satB.phi}, {satB.sw} sweeps vs HCPV)"
 					>
 						{#if isAnalyzingSensitivity}
 							<span class="inline-block h-2.5 w-2.5 animate-spin rounded-full border border-current border-t-transparent"></span>

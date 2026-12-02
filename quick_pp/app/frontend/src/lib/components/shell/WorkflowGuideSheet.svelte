@@ -788,9 +788,20 @@
 							Waxman-Smits: 1 / Rt = (φ_t^m* · Swt^n* / a*) · (1 / Rw + B · Qv / Swt)<br />
 							Simandoux: 1 / Rt = (V_sh / R_sh)·Sw + (φ_e^m / (a·Rw))·Sw^n<br />
 							Indonesian: 1 / √Rt = [√(V_sh^(2 - V_sh) / R_sh) + √(φ_e^m / (a·Rw))] · Sw^(n/2)<br />
-							Water-Leg m &amp; Borai (1987): m = ln(Rw / Rt) / ln(φ_t) &nbsp;|&nbsp; m = 2.2 - 0.035 / (φ_t + 0.042)
+							Water-Leg m &amp; Borai (1987): m = ln(Rw / Rt) / ln(φ_t) &nbsp;|&nbsp; m = 2.2 - 0.035 / (φ_t + 0.042)<br />
+							Basis: φ_t · (1 − Swt) = φ_e · (1 − Swe) &nbsp;|&nbsp; Swb = 1 − φ_e / φ_t &nbsp;|&nbsp; Swe = (Swt − Swb) / (1 − Swb)
 						</div>
 					</div>
+
+					<p class="text-[10px] text-[var(--text-secondary)]">
+						Archie, Waxman-Smits and Dual Water are evaluated on PHIT and return SWT. Simandoux
+						and Indonesian are evaluated on PHIE and return SWE natively; they are mapped to SWT
+						on the PHIT basis so HCPV is preserved. SWE is the default saturation basis (PHIE /
+						SWE); choose Total (PHIT / SWT) in the Saturation Basis switch. The basis sets the
+						curves used for fluid-typing cutoffs, manual override values, the saturation track,
+						the model comparison plot, the reservoir summary and volumetrics. Cutoff values are
+						defined on the chosen basis and are never converted automatically. PHIE is required.
+					</p>
 
 					<div class="grid grid-cols-2 gap-2 text-[10px]">
 						<div>

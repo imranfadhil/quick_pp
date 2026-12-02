@@ -631,6 +631,8 @@ def classify_fluid_types(
     nc4_col: Optional[str] = "NC4",
     ic5_col: Optional[str] = "IC5",
     nc5_col: Optional[str] = "NC5",
+    cutoff_sw_col: Optional[str] = None,
+    cutoff_phi_col: Optional[str] = None,
 ) -> pd.DataFrame:
     """Classify reservoir fluid types (GAS, OIL, UNCONFIRMED, WATER) from log curves.
 
@@ -672,6 +674,13 @@ def classify_fluid_types(
         dtc_col (str, optional): Column name for compressional sonic slowness. Defaults to 'DTC'.
         dts_col (str, optional): Column name for shear sonic slowness. Defaults to 'DTS'.
         c1_col..nc5_col (str, optional): Column names for mud gas chromatograph components.
+        cutoff_sw_col (str, optional): Saturation column used ONLY for the `sw_cutoff` pay test
+            (e.g. 'SWE' for an effective-basis cutoff). Must exist and hold data; there is no
+            fallback to another curve. Defaults to `sw_col`. Volumes (HCPV/VOIL/VGAS) and the
+            apparent hydrocarbon density always use the total basis (`sw_col`, `phit_col`) because
+            the density log responds to total pore fluid; HCPV is identical on both bases.
+        cutoff_phi_col (str, optional): Porosity column used ONLY for the `phit_cutoff` reservoir
+            test (e.g. 'PHIE'). Must exist and hold data; there is no fallback. Defaults to `phit_col`.
 
     Returns:
         pd.DataFrame: Copy of DataFrame with added or updated columns:
@@ -738,16 +747,33 @@ def classify_fluid_types(
     dts = _resolve(dts_col, ["DTS", "DTSM", "DT4S", "DTSH"])
 
     # 1. Identify Reservoir and Hydrocarbon Pay
-    is_res = (phit >= float(phit_cutoff)) & (vsh <= float(vsh_cutoff)) & phit.notna()
+    # Cutoff basis: explicit columns only, never silently substituted.
+    def _strict(col: Optional[str], default: pd.Series, upper: float) -> pd.Series:
+        if col is None:
+            return default
+        if (
+            col not in out.columns
+            or not pd.to_numeric(out[col], errors="coerce").notna().any()
+        ):
+            raise ValueError(
+                f"Cutoff curve '{col}' is missing or empty. Compute it first or switch the "
+                "saturation basis so that cutoffs use curves that exist."
+            )
+        return pd.to_numeric(out[col], errors="coerce").clip(0.0, upper)
+
+    sw_c = _strict(cutoff_sw_col, sw, 1.0)
+    phi_c = _strict(cutoff_phi_col, phit, 0.5)
+
+    is_res = (phi_c >= float(phit_cutoff)) & (vsh <= float(vsh_cutoff)) & phi_c.notna()
     # Hydrocarbon-bearing rock: permits slightly shaly sand within HC column to prevent single-sample dropout gaps
     is_hc = (
-        (sw <= float(sw_cutoff))
-        & sw.notna()
-        & phit.notna()
-        & (phit >= min(float(phit_cutoff), 0.03))
+        (sw_c <= float(sw_cutoff))
+        & sw_c.notna()
+        & phi_c.notna()
+        & (phi_c >= min(float(phit_cutoff), 0.03))
         & (vsh <= max(float(vsh_cutoff) + 0.10, 0.60))
     )
-    is_water = is_res & (sw > float(sw_cutoff)) & sw.notna()
+    is_water = is_res & (sw_c > float(sw_cutoff)) & sw_c.notna()
 
     # 2. Compute Apparent Hydrocarbon Density RHO_HC
     # rho_b = (1 - phi)*rho_ma + phi*[Sw*rho_w + (1 - Sw)*rho_hc]

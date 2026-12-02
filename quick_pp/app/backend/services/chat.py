@@ -571,15 +571,20 @@ def _plan_native_tool_calls(req: AgentChatRequest) -> List[Dict[str, Any]]:
                 target_sec = sid
                 break
         from quick_pp.app.backend.services.report import (
+            ReportPrerequisiteError,
             build_report_context,
             synthesize_domain_ai_commentary,
         )
 
-        ctx = build_report_context(
-            project_id=str(pid),
-            well_names=[well] if well else None,
-        )
-        ai_comm = synthesize_domain_ai_commentary(ctx)
+        try:
+            ctx = build_report_context(
+                project_id=str(pid),
+                well_names=[well] if well else None,
+            )
+            ai_comm = synthesize_domain_ai_commentary(ctx)
+        except ReportPrerequisiteError as exc:
+            # Report curves are not saved; surface the actionable message instead of failing the chat turn.
+            ai_comm = {"executive_summary": f"Report context unavailable.\n\n{exc}"}
         comm_text = ai_comm.get("executive_summary", "")
         if target_sec == "qaqc":
             comm_text = ai_comm.get("qaqc_commentary", comm_text)

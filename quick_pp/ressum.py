@@ -932,7 +932,15 @@ def sensitivity_analysis(
     plt.show()
 
 
-def cutoffs_analysis(df, percentile=95, plot=False, return_dict=False, n_steps=50):
+def cutoffs_analysis(
+    df,
+    percentile=95,
+    plot=False,
+    return_dict=False,
+    n_steps=50,
+    porosity_col=None,
+    saturation_col=None,
+):
     """Perform sensitivity analysis on Vshale, PHIT and SWT cutoffs against hydrocarbon pore volume.
 
     Calculates the cumulative hydrocarbon pore volume (HCPV) and net pay retention across
@@ -945,6 +953,10 @@ def cutoffs_analysis(df, percentile=95, plot=False, return_dict=False, n_steps=5
         plot (bool, optional): Whether to display sensitivity crossplots via matplotlib. Defaults to False.
         return_dict (bool, optional): If True, returns full structured sensitivity curves for UI/APIs. Defaults to False.
         n_steps (int, optional): Number of evaluation points along each sensitivity sweep. Defaults to 50.
+        porosity_col (str, optional): Exact porosity column to use (e.g. 'PHIE'). When given there is no
+            fallback to other porosity curves. When None, the first of PHIT/PHIE/PHI/POROSITY is used.
+        saturation_col (str, optional): Exact saturation column to use (e.g. 'SWE'). When given there is no
+            fallback to other saturation curves. When None, the first of SWT/SW/SWE is used.
 
     Returns:
         tuple[float, float, float] or dict: (optimal_vsh_cut, optimal_phit_cut, optimal_sw_cut),
@@ -954,8 +966,10 @@ def cutoffs_analysis(df, percentile=95, plot=False, return_dict=False, n_steps=5
 
     c_cols = {str(c).strip().upper(): c for c in df.columns}
     vsh_col = next((c_cols[k] for k in ("VSHALE", "VCLAY", "VSH", "VWCL") if k in c_cols), None)
-    phi_col = next((c_cols[k] for k in ("PHIT", "PHIE", "PHI", "POROSITY") if k in c_cols), None)
-    sw_col = next((c_cols[k] for k in ("SWT", "SW", "SWE") if k in c_cols), None)
+    phi_candidates = (str(porosity_col).strip().upper(),) if porosity_col else ("PHIT", "PHIE", "PHI", "POROSITY")
+    sw_candidates = (str(saturation_col).strip().upper(),) if saturation_col else ("SWT", "SW", "SWE")
+    phi_col = next((c_cols[k] for k in phi_candidates if k in c_cols), None)
+    sw_col = next((c_cols[k] for k in sw_candidates if k in c_cols), None)
 
     if not vsh_col or not phi_col or not sw_col:
         logger.warning("cutoffs_analysis requires Vshale, PHIT, and SWT columns; returning defaults.")

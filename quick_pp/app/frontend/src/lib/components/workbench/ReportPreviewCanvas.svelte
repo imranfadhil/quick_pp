@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { buildReportModelParams } from '$lib/utils/reportPayload';
+	import { normalizeSatBasis } from '$lib/utils/satBasis';
 	import { API_BASE, generateProjectReport, postJson } from '$lib/api/client';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { appStatus } from '$lib/state/status.svelte';
@@ -260,6 +261,7 @@
 					model_params: buildReportModelParams(),
 					sections: activeCfg.sections,
 					cutoffs: activeCfg.cutoffs,
+					sat_basis: normalizeSatBasis(workbench.saturationParams.satBasis),
 					include_ai_commentary: activeCfg.includeAiSummary
 				}
 			);

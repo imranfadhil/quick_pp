@@ -247,6 +247,12 @@ export type FluidTypingMethod =
 	| 'none';
 
 export interface SaturationModelParams {
+	/**
+	 * Saturation basis shared by the saturation track, fluid-typing cutoffs, reservoir summary
+	 * and volumetrics: 'effective' (PHIE/SWE) or 'total' (PHIT/SWT). Cutoff values are defined on
+	 * this basis and are not converted when it changes.
+	 */
+	satBasis?: 'effective' | 'total';
 	fwl: number;
 	method: 'waxman_smits' | 'archie' | 'simandoux' | 'indonesian' | 'dual_water';
 	rwMode: 'salinity_temp' | 'pickett';
@@ -1140,6 +1146,7 @@ class WorkbenchState {
 	});
 
 	saturationParams = $state<SaturationModelParams>({
+		satBasis: 'effective',
 		method: 'archie',
 		rwMode: 'salinity_temp',
 		measSystem: 'metric',

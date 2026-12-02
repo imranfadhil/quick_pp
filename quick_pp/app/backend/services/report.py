@@ -61,7 +61,6 @@ from quick_pp.config import Config
 from quick_pp.database import objects as db_objects
 from quick_pp.environment import environment_from_config
 from quick_pp.las_handler import extract_las_metadata
-from quick_pp.permeability import choo_permeability
 from quick_pp.plotter import report_plots
 from quick_pp.ressum import calc_reservoir_summary
 from quick_pp.upscaling import upscale_logs
@@ -471,8 +470,38 @@ def _select_conditioned_curve(
     return base_s
 
 
+class ReportPrerequisiteError(ValueError):
+    """Raised when saved evaluation curves required by the report basis are missing.
+
+    The report never estimates PHIT, PHIE, SWT, SWE or VCLAY. ``missing`` lists, per well, the curves that must
+    be computed and saved first.
+    """
+
+    def __init__(self, sat_basis: str, missing: List[Dict[str, Any]]):
+        self.sat_basis = sat_basis
+        self.missing = missing
+        lines = [
+            f"Report cannot be generated on the '{sat_basis}' saturation basis: required saved curves are missing.",
+        ]
+        for item in missing:
+            lines.append(
+                f"  - {item['well']}: missing {', '.join(item['missing'])}"
+            )
+        lines.append(
+            "Run and save the Lithology, Porosity and Saturation steps for the wells listed above "
+            "(Saturation writes SWT and SWE, Porosity writes PHIT and PHIE), exclude those wells from the "
+            "report, or switch the saturation basis. The report does not estimate missing curves."
+        )
+        super().__init__("\n".join(lines))
+
+
 def _ensure_evaluated_curves(df: pd.DataFrame, well_name: str) -> pd.DataFrame:
-    """Ensure baseline VCLAY, PHIT, PHIE, PERM, and SWT exist without synthetic scalar padding (Spec 1.1 & CHK-01)."""
+    """Canonicalize a well DataFrame for reporting WITHOUT estimating any evaluated curve.
+
+    Evaluated curves (VCLAY, PHIT, PHIE, PERM, SWT, SWE) that were not saved remain absent/NaN so that
+    downstream code can detect and report them (see ``_missing_report_curves``). Absent evaluated columns are
+    created as all-NaN placeholders purely so indexing does not raise; no values are invented.
+    """
     if df is None or df.empty:
         return pd.DataFrame()
     work = df.copy()
@@ -482,121 +511,31 @@ def _ensure_evaluated_curves(df: pd.DataFrame, well_name: str) -> pd.DataFrame:
     # Alias canonical curves if needed
     work = Config.canonicalize_dataframe(work)
 
-    orig_phit_present = "PHIT" in work.columns and work["PHIT"].notna().any()
-    orig_phie_present = "PHIE" in work.columns and work["PHIE"].notna().any()
-    has_vclay = "VCLAY" in work.columns and work["VCLAY"].notna().any()
-    has_phit = orig_phit_present
-    has_phie = orig_phie_present
-    has_perm = "PERM" in work.columns and work["PERM"].notna().any()
-    has_swt = "SWT" in work.columns and work["SWT"].notna().any()
-
-    # Vectorized log derivations strictly where input logs exist (np.nan outside evaluated intervals)
-    if not has_vclay:
-        gr_s = _select_conditioned_curve(work, "GR")
-        if gr_s.notna().any():
-            p10 = float(np.nanpercentile(gr_s, 10)) if gr_s.notna().sum() > 5 else 15.0
-            p90 = float(np.nanpercentile(gr_s, 90)) if gr_s.notna().sum() > 5 else 115.0
-            denom = max(p90 - p10, 20.0)
-            work["VCLAY"] = ((gr_s - p10) / denom).clip(0.0, 1.0)
-        else:
-            work["VCLAY"] = np.nan
-
-    if not has_phit:
-        nphi = _select_conditioned_curve(work, "NPHI", prefer_hc=True)
-        rhob = _select_conditioned_curve(work, "RHOB", prefer_hc=True)
-        if not (nphi.notna().any() or rhob.notna().any()):
-            try:
-                nphi, rhob = _select_nphi_rhob(work, use_hc_corrected=True)
-            except Exception:
-                pass
-        if rhob.notna().any():
-            phid = ((2.65 - rhob) / (2.65 - 1.0)).clip(0.005, 0.45)
-            if nphi.notna().any():
-                n_clean = nphi.clip(-0.05, 0.60)
-                both_valid = phid.notna() & n_clean.notna()
-                phit_est = phid.copy()
-                phit_est.loc[both_valid] = np.sqrt(
-                    0.5 * (phid.loc[both_valid] ** 2 + n_clean.loc[both_valid] ** 2)
-                )
-                work["PHIT"] = phit_est.clip(0.005, 0.45)
-            else:
-                work["PHIT"] = phid
-        elif has_phie:
-            vsh_s = pd.to_numeric(work["VCLAY"], errors="coerce")
-            phie_s = pd.to_numeric(work["PHIE"], errors="coerce")
-            work["PHIT"] = np.where(
-                phie_s.notna(),
-                (phie_s / np.maximum(1.0 - 0.35 * vsh_s.fillna(0.20), 0.3)).clip(
-                    0.005, 0.45
-                ),
-                np.nan,
-            )
-        else:
-            work["PHIT"] = np.nan
-
-    if not has_phie:
-        vsh_s = pd.to_numeric(work["VCLAY"], errors="coerce")
-        phit_s = pd.to_numeric(work["PHIT"], errors="coerce")
-        work["PHIE"] = np.where(
-            phit_s.notna(),
-            (phit_s * (1.0 - 0.35 * vsh_s.fillna(0.20))).clip(lower=0.0),
-            np.nan,
-        )
-
-    # CHK-01 enforcement: if PHIT/PHIE were not explicitly saved in DB, mask outside RT-logged interval
-    rt_gate_s = _select_conditioned_curve(work, "RT", weight_by_conf=False)
-    if not (orig_phit_present or orig_phie_present) and rt_gate_s.notna().any():
-        rt_valid = rt_gate_s.notna()
-        work.loc[~rt_valid, "PHIT"] = np.nan
-        work.loc[~rt_valid, "PHIE"] = np.nan
-
-    if not has_perm:
-        try:
-            phit_s = pd.to_numeric(work["PHIT"], errors="coerce")
-            if phit_s.notna().any():
-                vcl_arr = (
-                    _col_series(work, "VCLAY", np.nan)
-                    .fillna(0.20)
-                    .to_numpy(dtype=float)
-                )
-                vsi_arr = (
-                    _col_series(work, "VSILT", np.nan)
-                    .fillna(0.10)
-                    .to_numpy(dtype=float)
-                )
-                phi_arr = phit_s.fillna(0.15).to_numpy(dtype=float)
-                perm_est = np.clip(
-                    np.asarray(
-                        choo_permeability(vcl_arr, vsi_arr, phi_arr), dtype=float
-                    ),
-                    1e-3,
-                    1e5,
-                )
-                work["PERM"] = np.where(phit_s.notna(), perm_est, np.nan)
-            else:
-                work["PERM"] = np.nan
-        except Exception:
-            work["PERM"] = np.nan
-
-    if not has_swt:
-        try:
-            rt_s = _select_conditioned_curve(work, "RT")
-            phit_s = pd.to_numeric(work["PHIT"], errors="coerce")
-            if rt_s.notna().any() and phit_s.notna().any():
-                rt_arr = rt_s.clip(lower=0.1).to_numpy(dtype=float)
-                phi_arr = phit_s.clip(lower=0.01).to_numpy(dtype=float)
-                swt_est = np.clip(
-                    np.sqrt(0.08 / np.maximum(rt_arr * (phi_arr**2), 1e-6)),
-                    0.0,
-                    1.0,
-                )
-                work["SWT"] = np.where(rt_s.notna() & phit_s.notna(), swt_est, np.nan)
-            else:
-                work["SWT"] = np.nan
-        except Exception:
-            work["SWT"] = np.nan
-
+    for curve in ("VCLAY", "PHIT", "PHIE", "PERM", "SWT", "SWE"):
+        if curve not in work.columns:
+            work[curve] = np.nan
     return work
+
+
+def _missing_report_curves(
+    df: pd.DataFrame, sat_basis: str, is_bulk_shale: bool
+) -> List[str]:
+    """Return required saved curves that are absent or entirely empty for this well and basis."""
+    phi_name, sw_name = ("PHIE", "SWE") if sat_basis == "effective" else ("PHIT", "SWT")
+    required = ["VSHALE" if is_bulk_shale else "VCLAY", phi_name, sw_name]
+    missing = []
+    for curve in required:
+        if (
+            curve not in df.columns
+            or not pd.to_numeric(df[curve], errors="coerce").notna().any()
+        ):
+            missing.append(curve)
+    return missing
+
+
+def _sat_basis_names(sat_basis: str) -> Tuple[str, str]:
+    """(porosity, saturation) curve mnemonics for a saturation basis."""
+    return ("PHIE", "SWE") if sat_basis == "effective" else ("PHIT", "SWT")
 
 
 def _load_project_wells_fast(
@@ -1036,7 +975,7 @@ def _build_shf_reconciliation_sentence(shf_p: Dict[str, Any]) -> str:
     src = shf_p.get("fit_source", "unspecified")
     cal_src = str(shf_p.get("calibration_source") or "scal").lower()
     pj_form = str(shf_p.get("pseudo_j_form") or "leverett_pc").lower()
-    sat_col = str(shf_p.get("sat_col") or "SWT")
+    sat_col = str(shf_p.get("sat_col") or "SWE")
     if cal_src == "pseudo_j":
         form_lbl = (
             "simplified height formulation ($J_{\\text{pseudo}} = h\\sqrt{K/\\phi}$)"
@@ -1446,17 +1385,43 @@ def build_report_context(
     max_depth: Optional[float] = None,
     enabled_section_ids: Optional[set[str]] = None,
     model_params: Optional[Dict[str, Any]] = None,
+    sat_basis: str = "effective",
 ) -> Dict[str, Any]:
-    """Collect and compute all petrophysical tables, model parameters, and statistical digests for a project."""
+    """Collect and compute all petrophysical tables, model parameters, and statistical digests for a project.
+
+    ``sat_basis`` selects the porosity/saturation pair used for the cut-offs and for net, pay, FWL inference,
+    upscaling and Monte Carlo: 'effective' (PHIE / SWE) or 'total' (PHIT / SWT). The report never substitutes
+    one basis for the other; curves that were not saved are flagged in the anomaly list.
+    """
     from scipy.stats import linregress
+
+    sat_basis = str(sat_basis or "effective").strip().lower()
+    if sat_basis not in ("effective", "total"):
+        raise ValueError(f"sat_basis must be 'effective' or 'total', got '{sat_basis}'")
+    sat_phi_name, sat_sw_name = _sat_basis_names(sat_basis)
+    sat_basis_curves = (sat_phi_name, sat_sw_name)
 
     pid = int(project_id)
     project_name, selected_wells_meta = _load_project_wells_fast(pid, well_names)
 
     cut = cutoffs or {"vsh": 0.40, "phie": 0.08, "sw": 0.65}
+    # Only explicit curve mnemonics (upper case) are checked; the generic keys 'vsh'/'phie'/'sw' always mean
+    # "the cut-off on the active basis curve" and must not be mistaken for the PHIE/SWE mnemonics.
+    cut_keys_upper = {str(k) for k in cut if str(k).isupper()}
+    _opposite = {"PHIT", "SWT"} if sat_basis == "effective" else {"PHIE", "SWE"}
+    if cut_keys_upper & _opposite:
+        raise ValueError(
+            f"cutoffs contain {sorted(cut_keys_upper & _opposite)} which belong to the opposite basis of "
+            f"sat_basis='{sat_basis}'. Use the generic keys 'vsh', 'phie', 'sw' or {sat_phi_name}/{sat_sw_name}."
+        )
     vsh_cut = _safe_float(cut.get("vsh", cut.get("VSHALE", 0.40)), 0.40)
-    phie_cut = _safe_float(cut.get("phie", cut.get("PHIT", 0.08)), 0.08)
-    sw_cut = _safe_float(cut.get("sw", cut.get("SWT", 0.65)), 0.65)
+    phie_cut = _safe_float(
+        cut.get("phie", cut.get(sat_phi_name, 0.08)), 0.08
+    )  # porosity cut-off on the basis curve
+    sw_cut = _safe_float(
+        cut.get("sw", cut.get(sat_sw_name, 0.65)), 0.65
+    )  # saturation cut-off on the basis curve
+    # Generic ressum routines name their inputs PHIT/SWT; they hold the basis curves here.
     ressum_cutoffs = {"VSHALE": vsh_cut, "PHIT": phie_cut, "SWT": sw_cut}
     need_upscaling = (
         enabled_section_ids is None or "09_upscaling" in enabled_section_ids
@@ -1517,6 +1482,7 @@ def build_report_context(
 
     combined_dfs: List[pd.DataFrame] = []
     unfiltered_dfs: List[pd.DataFrame] = []
+    missing_prereqs: List[Dict[str, Any]] = []
     merged_configs: Dict[str, Any] = {}
     all_zones_seen: List[str] = []
     evaluated_zones_seen: List[str] = []
@@ -1684,9 +1650,26 @@ def build_report_context(
         )
         if has_real_logs:
             w_df = _ensure_evaluated_curves(w_df, w_name)
+            # No estimation: every curve the report basis needs must have been saved by the evaluation steps.
+            _missing_curves = _missing_report_curves(w_df, sat_basis, is_bulk_shale)
+            if _missing_curves:
+                missing_prereqs.append({"well": w_name, "missing": _missing_curves})
+                continue
+            if not any(
+                c in w_df.columns and pd.to_numeric(w_df[c], errors="coerce").notna().any()
+                for c in ("PERM", "PERM_TRANS", "PERM_TRANSFORM")
+            ):
+                anomaly_flags.append(
+                    {
+                        "category": "Permeability not saved",
+                        "target": w_name,
+                        "message": "No saved PERM or PERM_TRANS curve; permeability statistics for this well are not available and were not estimated.",
+                        "mitigation": "Run and save the Permeability step (or the permeability transform), then regenerate the report.",
+                    }
+                )
             if is_bulk_shale:
-                # Never substitute legacy estimates for absent bulk-model results.
-                for curve in ("VCLAY", "PHIT", "PHIE"):
+                # Bulk-shale results are used as saved only; absent bulk-model curves stay absent.
+                for curve in ("VCLAY", "PHIT", "PHIE", "SWE"):
                     w_df[curve] = raw_df[curve] if curve in raw_df.columns else np.nan
             unfiltered_dfs.append(w_df)
 
@@ -1702,7 +1685,9 @@ def build_report_context(
                     }
                 )
         else:
-            w_df["_REPORT_VSHALE"] = _col_series(w_df, "VCLAY", np.nan).fillna(0.20)
+            # Samples without a saved VCLAY stay NaN and are excluded from shale-cutoff calculations
+            # (no constant padding).
+            w_df["_REPORT_VSHALE"] = _col_series(w_df, "VCLAY", np.nan)
 
         d_s = pd.to_numeric(w_df["DEPTH"], errors="coerce").dropna()
         d_min = float(d_s.min()) if not d_s.empty else 0.0
@@ -2705,13 +2690,17 @@ def build_report_context(
 
         # Per-well Zonal Reservoir Summary (`calc_reservoir_summary`) strictly on evaluated reservoir intervals
         try:
-            phi_col_name = (
-                "PHIE"
-                if "PHIE" in w_df.columns and w_df["PHIE"].notna().any()
-                else "PHIT"
+            # Basis curves exactly (PHIE/SWE or PHIT/SWT); no PHIE<->PHIT or SWE<->SWT substitution.
+            phi_col_name = sat_phi_name
+            sw_col_name = sat_sw_name
+            phi_eval = pd.to_numeric(
+                w_df.get(phi_col_name, pd.Series(np.nan, index=w_df.index)),
+                errors="coerce",
             )
-            phi_eval = pd.to_numeric(w_df.get(phi_col_name), errors="coerce")
-            sw_eval = pd.to_numeric(w_df.get("SWT"), errors="coerce")
+            sw_eval = pd.to_numeric(
+                w_df.get(sw_col_name, pd.Series(np.nan, index=w_df.index)),
+                errors="coerce",
+            )
             zone_eval = (
                 w_df["ZONES"]
                 if "ZONES" in w_df.columns
@@ -2744,10 +2733,11 @@ def build_report_context(
                 phit=pd.to_numeric(eval_df[phi_col_name], errors="coerce").to_numpy(
                     dtype=float
                 ),
-                swt=pd.to_numeric(eval_df["SWT"], errors="coerce").to_numpy(
+                swt=pd.to_numeric(eval_df[sw_col_name], errors="coerce").to_numpy(
                     dtype=float
                 ),
-                perm=perm_eval_s.fillna(1.0).to_numpy(dtype=float),
+                # Missing permeability stays NaN; ressum averages only samples with saved permeability.
+                perm=perm_eval_s.to_numpy(dtype=float),
                 zones=eval_df["ZONES"].astype(str).to_numpy(),
                 cutoffs=ressum_cutoffs,
             )
@@ -2900,7 +2890,7 @@ def build_report_context(
                 up_src = (
                     eval_df
                     if "eval_df" in locals() and not eval_df.empty
-                    else w_df.dropna(subset=["PHIT", "SWT"], how="any")
+                    else w_df.dropna(subset=[sat_phi_name, sat_sw_name], how="any")
                 )
                 if not up_src.empty:
                     up_in = pd.DataFrame(
@@ -2918,22 +2908,14 @@ def build_report_context(
                                 else up_src.get("VCLAY", 0.20),
                                 errors="coerce",
                             ).fillna(0.20),
-                            "PHIT": _col_series(
-                                up_src,
-                                "PHIE" if "PHIE" in up_src.columns else "PHIT",
-                                np.nan,
-                            ),
-                            "PHIE": _col_series(
-                                up_src,
-                                "PHIE" if "PHIE" in up_src.columns else "PHIT",
-                                np.nan,
-                            ),
-                            "SWT": pd.to_numeric(up_src["SWT"], errors="coerce"),
+                            # The upscaler's generic PHIT/PHIE/SWT columns hold the basis porosity and
+                            # saturation curves (PHIE/SWE or PHIT/SWT), never a mixture.
+                            "PHIT": _col_series(up_src, sat_phi_name, np.nan),
+                            "PHIE": _col_series(up_src, sat_phi_name, np.nan),
+                            "SWT": _col_series(up_src, sat_sw_name, np.nan),
                             "PERM": _resolve_perm_series(
                                 up_src, perm_source=req_perm_source
-                            )[0]
-                            .fillna(1.0)
-                            .clip(lower=1e-2),
+                            )[0].clip(lower=1e-2),  # NaN stays NaN; upscaler skips it
                             "ZONES": up_src["ZONES"].astype(str),
                         }
                     ).dropna(subset=["DEPTH", "PHIT", "SWT"])
@@ -3137,6 +3119,9 @@ def build_report_context(
                     "mitigation": "Verify individual rig Kelly Bushing (KB) / Rotary Table Elevations (RTE) in well headers to prevent sub-sea depth shifts in FWL modeling.",
                 }
             )
+
+    if missing_prereqs:
+        raise ReportPrerequisiteError(sat_basis, missing_prereqs)
 
     if not combined_dfs and unfiltered_dfs:
         combined_dfs = unfiltered_dfs
@@ -4476,10 +4461,8 @@ def build_report_context(
         else:
             depth_ref_s = pd.to_numeric(tz_df_fwl["DEPTH"], errors="coerce") - 25.0
 
-        phi_fwl = _col_series(
-            tz_df_fwl, "PHIE" if "PHIE" in tz_df_fwl.columns else "PHIT", np.nan
-        )
-        sw_fwl = _col_series(tz_df_fwl, "SWT", np.nan)
+        phi_fwl = _col_series(tz_df_fwl, sat_phi_name, np.nan)
+        sw_fwl = _col_series(tz_df_fwl, sat_sw_name, np.nan)
         vsh_fwl = _col_series(tz_df_fwl, "_REPORT_VSHALE", np.nan)
 
         res_mask_fwl = (
@@ -4754,9 +4737,7 @@ def build_report_context(
             else pd.DataFrame()
         )
         phi_z = (
-            _col_series(
-                z_df, "PHIE" if "PHIE" in z_df.columns else "PHIT", np.nan
-            ).to_numpy(dtype=float)
+            _col_series(z_df, sat_phi_name, np.nan).to_numpy(dtype=float)
             if not z_df.empty
             else np.array([])
         )
@@ -4766,7 +4747,7 @@ def build_report_context(
             else np.array([])
         )
         sw_z = (
-            _col_series(z_df, "SWT", np.nan).to_numpy(dtype=float)
+            _col_series(z_df, sat_sw_name, np.nan).to_numpy(dtype=float)
             if not z_df.empty
             else np.array([])
         )
@@ -4978,7 +4959,11 @@ def build_report_context(
             if env_sigma_used
             else ", and "
         )
-        + f"(3) Net pay cutoff thresholds ($\\Phi_e \\ge {phie_cut:.2f}$, $V_{{sh}} \\le {vsh_cut:.2f}$, $S_w \\le {sw_cut:.2f}$)."
+        + (
+            f"(3) Net pay cutoff thresholds on the effective basis ($\\Phi_e \\ge {phie_cut:.2f}$, $V_{{sh}} \\le {vsh_cut:.2f}$, $S_{{we}} \\le {sw_cut:.2f}$)."
+            if sat_basis == "effective"
+            else f"(3) Net pay cutoff thresholds on the total basis ($\\Phi_t \\ge {phie_cut:.2f}$, $V_{{sh}} \\le {vsh_cut:.2f}$, $S_{{wt}} \\le {sw_cut:.2f}$)."
+        )
     )
 
     # Task 1.2: Phase-aware fluid type and fluid densities detection (GAP-07)
@@ -5259,20 +5244,38 @@ def build_report_context(
             depth_is_md_fallback = True
 
         # Choose porosity & saturation pair matching Pseudo-J / SHF calibration pair
-        if shf_calibration_source == "pseudo_j" and shf_pseudo_j_pair == "phit_swt":
-            phi_col = "PHIT" if "PHIT" in full_df.columns else ("PHIE" if "PHIE" in full_df.columns else None)
-            sat_col = "SWT" if "SWT" in full_df.columns else ("SWE" if "SWE" in full_df.columns else None)
+        # The pair is exact (PHIT/SWT or PHIE/SWE); a missing curve is flagged, never swapped for the other basis.
+        if shf_calibration_source == "pseudo_j":
+            shf_pair_phi, shf_pair_sat = (
+                ("PHIT", "SWT") if shf_pseudo_j_pair == "phit_swt" else ("PHIE", "SWE")
+            )
         else:
-            phi_col = "PHIE" if "PHIE" in full_df.columns else ("PHIT" if "PHIT" in full_df.columns else None)
-            if (
-                shf_calibration_source == "pseudo_j"
-                and shf_pseudo_j_pair == "phie_swe"
-                and "SWE" in full_df.columns
-                and pd.to_numeric(full_df["SWE"], errors="coerce").notna().any()
-            ):
-                sat_col = "SWE"
-            else:
-                sat_col = "SWT" if "SWT" in full_df.columns else ("SWE" if "SWE" in full_df.columns else None)
+            shf_pair_phi, shf_pair_sat = sat_phi_name, sat_sw_name
+        phi_col = (
+            shf_pair_phi
+            if shf_pair_phi in full_df.columns
+            and pd.to_numeric(full_df[shf_pair_phi], errors="coerce").notna().any()
+            else None
+        )
+        sat_col = (
+            shf_pair_sat
+            if shf_pair_sat in full_df.columns
+            and pd.to_numeric(full_df[shf_pair_sat], errors="coerce").notna().any()
+            else None
+        )
+        if phi_col is None or sat_col is None:
+            anomaly_flags.append(
+                {
+                    "category": "SHF Basis Curves Missing",
+                    "target": "Saturation Height (Section 7)",
+                    "message": (
+                        f"SHF reconciliation requires {shf_pair_phi}/{shf_pair_sat} but "
+                        f"{', '.join(c for c, v in ((shf_pair_phi, phi_col), (shf_pair_sat, sat_col)) if v is None)} "
+                        "is missing or empty; no other curve was substituted."
+                    ),
+                    "mitigation": "Run and save the Porosity and Saturation steps, then regenerate the report.",
+                }
+            )
 
         # CRITICAL FIX: Never select sparse core plug CPERM for continuous log SHF evaluation.
         # Prefer core-calibrated PERM_TRANS / PERM_TRANSFORM, falling back to continuous log PERM.
@@ -5285,8 +5288,8 @@ def build_report_context(
             k_col = None
 
         shf_perm_col = k_col or "PERM_TRANS"
-        shf_phi_col = phi_col or "PHIE"
-        shf_sat_col = sat_col or "SWT"
+        shf_phi_col = phi_col or shf_pair_phi
+        shf_sat_col = sat_col or shf_pair_sat
 
         if shf_calibration_source == "pseudo_j" and k_col == "PERM":
             anomaly_flags.append(
@@ -6792,9 +6795,12 @@ def build_report_context(
             extracted_df = extract_fluid_contacts_and_limits(
                 df=full_df,
                 fwl_dict={"default": fwl_val},
+                sw_col=sat_sw_name,
+                phit_col=sat_phi_name,
                 sw_pay_cutoff=sw_cut,
                 phit_cutoff=phie_cut,
                 vsh_cutoff=vsh_cut,
+                strict_columns=True,
             )
             if not extracted_df.empty:
                 for r in extracted_df.to_dict(orient="records"):
@@ -7028,6 +7034,9 @@ def build_report_context(
         "target_zones": resolved_target_zones,
         "total_logged_thickness": round(total_logged_thickness, 1),
         "cutoffs": {"vsh": vsh_cut, "phie": phie_cut, "sw": sw_cut},
+        "sat_basis": sat_basis,
+        "sat_porosity_curve": sat_phi_name,
+        "sat_saturation_curve": sat_sw_name,
         "qaqc_params": qaqc_params,
         "qaqc_table": qaqc_table,
         "env_corr_summary": env_corr_summary,
@@ -7300,7 +7309,7 @@ def validate_fdp_report_payload(context: Dict[str, Any]) -> List[Dict[str, str]]
     # CHK-08: Saturation-Height Reconciliation (SHF RMSE <= 0.12)
     shf_rmse_val = shf_p.get("reconciliation_rmse")
     shf_rmse = _safe_float(shf_rmse_val, None) if shf_rmse_val is not None else None
-    shf_sat_lbl = str(shf_p.get("sat_col") or "SWT")
+    shf_sat_lbl = str(shf_p.get("sat_col") or "SWE")
     if shf_rmse is not None:
         chk08_ok = shf_rmse <= 0.12
         chk08_status = "PASS" if chk08_ok else "QA ALERT"
@@ -7683,6 +7692,7 @@ def get_compact_report_context(
     well_names: Optional[List[str]] = None,
     cutoffs: Optional[Dict[str, float]] = None,
     zones: Optional[List[str]] = None,
+    sat_basis: str = "effective",
 ) -> Dict[str, Any]:
     """Return a JSON-serializable digest of the project's report context (excludes raw DataFrames)."""
     ctx = build_report_context(
@@ -7692,6 +7702,7 @@ def get_compact_report_context(
         zones=zones,
         target_zones=zones,
         enabled_section_ids=set(),
+        sat_basis=sat_basis,
     )
     return {k: v for k, v in ctx.items() if not k.startswith("_")}
 
@@ -7843,6 +7854,12 @@ def synthesize_domain_ai_commentary(
         if c_pcurve == "PHIE"
         else "total porosity ($\\phi_t$)"
     )
+    if str(context.get("sat_basis") or "effective") == "total":
+        basis_phi_txt = "total porosity ($\\phi_t$)"
+        basis_sw_txt = "$S_{wt}$, total basis"
+    else:
+        basis_phi_txt = "effective porosity ($\\phi_e$)"
+        basis_sw_txt = "$S_{we}$, effective basis"
     hc_s = context.get("hc_corr_summary", {}) or {}
     hc_poro_phrase = (
         f"hydrocarbon-corrected ({hc_s.get('method_label', 'neutron-density')}) effective porosity ($\\phi_e$)"
@@ -7924,8 +7941,8 @@ def synthesize_domain_ai_commentary(
                 f"integrating borehole washout conditioning, clay & mineralogy volume ($V_{{sh}}$), "
                 f"{hc_poro_phrase}, and {sw_p.get('model_name', 'wireline')} water saturation ($S_w$), "
                 f"{core_clause}. Across the evaluated target reservoir succession in **`{focal_well}`**, net-thickness-weighted mean "
-                f"effective porosity ($\\phi_e$) is **${mean_phie:.3f}\\text{{ v/v}}$** with a pore-volume weighted water "
-                f"saturation ($S_w$) of **${mean_sw:.3f}\\text{{ v/v}}$** and cumulative Hydrocarbon Pore Thickness "
+                f"{basis_phi_txt} is **${mean_phie:.3f}\\text{{ v/v}}$** with a pore-volume weighted water "
+                f"saturation ({basis_sw_txt}) of **${mean_sw:.3f}\\text{{ v/v}}$** and cumulative Hydrocarbon Pore Thickness "
                 f"($HCPT$) across the **{n_eval_zones}** evaluated zones of **${total_hcpt:.2f}\\text{{ m}}$**. "
                 + (
                     f"The primary pay interval is **{top_zone.get('zone')}**, delivering "
@@ -8326,7 +8343,11 @@ def _generate_all_report_plots_scoped(
     well_names: List[str] = context.get("well_names", [])
     wells_meta: List[Dict[str, Any]] = context.get("wells", [])
     sw_p = context.get("sw_params", {})
-    cut = context.get("cutoffs", {"vsh": 0.40, "phie": 0.08, "sw": 0.60})
+    # Plots receive the cut-offs together with the basis so they select PHIE/SWE or PHIT/SWT exactly.
+    cut = {
+        **context.get("cutoffs", {"vsh": 0.40, "phie": 0.08, "sw": 0.60}),
+        "sat_basis": context.get("sat_basis", "effective"),
+    }
 
     assets: Dict[str, Any] = {
         "inventory_heatmap": None,
@@ -8524,7 +8545,7 @@ def _generate_all_report_plots_scoped(
                 # Count valid evaluated samples in target window
                 phi_cnt = int(
                     pd.to_numeric(
-                        w_win.get("PHIT", w_win.get("PHIE", pd.Series(dtype=float))),
+                        w_win.get(sat_phi_name, pd.Series(dtype=float)),
                         errors="coerce",
                     )
                     .notna()
@@ -8532,7 +8553,7 @@ def _generate_all_report_plots_scoped(
                 )
                 swt_cnt = int(
                     pd.to_numeric(
-                        w_win.get("SWT", pd.Series(dtype=float)), errors="coerce"
+                        w_win.get(sat_sw_name, pd.Series(dtype=float)), errors="coerce"
                     )
                     .notna()
                     .sum()
@@ -8982,6 +9003,7 @@ def generate_petrophysical_report_service(
         max_depth=req.max_depth,
         enabled_section_ids=enabled_ids,
         model_params=req.model_params,
+        sat_basis=req.sat_basis,
     )
 
     effective_title = req.report_title or req.title
@@ -9706,6 +9728,8 @@ def api_get_project_report_context(
         return get_compact_report_context(
             project_id, well_names=well_list, zones=zone_list
         )
+    except ReportPrerequisiteError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:
@@ -9765,6 +9789,21 @@ def _run_report_job(job_id: str, req: ReportGenerationRequest) -> None:
                 "error": None,
             },
         )
+    except ReportPrerequisiteError as e:
+        # Expected user-fixable condition: log without a stack trace and return a structured failure.
+        logger.warning(f"Background report job {job_id} blocked: {e}")
+        _save_job(
+            job_id,
+            {
+                "job_id": job_id,
+                "status": "failed",
+                "report": None,
+                "error": str(e),
+                "error_code": "REPORT_PREREQUISITES_MISSING",
+                "sat_basis": e.sat_basis,
+                "missing": e.missing,
+            },
+        )
     except Exception as e:
         logger.exception(f"Background report job {job_id} failed: {e}")
         _save_job(
@@ -9809,6 +9848,9 @@ def api_generate_project_report(
 
     try:
         return generate_petrophysical_report_service(req)
+    except ReportPrerequisiteError as e:
+        logger.warning(f"Report blocked for project {project_id}: {e}")
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:

@@ -2,6 +2,7 @@ import { api, postJson, saveAncillaryItems } from '$lib/api/client';
 import type { CoreComparisonMetrics, CurveSummaryStats } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
 import { workbench } from './workbench.svelte';
+import { satBasisCurves } from '$lib/utils/satBasis';
 import { calibrateGamma, gammaEndpoints, gammaKey, gammaLabel, selectedGamma, setGammaEndpoints, syncHeaderToLithoParams } from '$lib/utils/lithology';
 import { syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
 import {
@@ -267,6 +268,11 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'SWT_SIMANDOUX',
 			'SWT_INDONESIAN',
 			'SWT_DUAL_WATER',
+			'SWE_ARCHIE',
+			'SWE_WAXMAN',
+			'SWE_SIMANDOUX',
+			'SWE_INDONESIAN',
+			'SWE_DUAL_WATER',
 			'SW_ARCHIE',
 			'SW_WAXMAN',
 			'SW_SIMANDOUX',
@@ -309,6 +315,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'VCLAY_BLK',
 			'PERM_BLK',
 			'SWT_BLK',
+			'SWE_BLK',
 			'BVHC_P10',
 			'BVHC_P50',
 			'BVHC_P90'
@@ -546,7 +553,19 @@ class WellDataState {
 		this.curves['VCOAL'] ?? this.curves['COAL_FLAG'] ?? WellDataState.EMPTY_ARR
 	);
 	hcFlagCurve = $derived(this.curves['HC_FLAG'] ?? WellDataState.EMPTY_ARR);
-	swCurve = $derived(this.curves['SWT'] ?? this.curves['SWE'] ?? WellDataState.EMPTY_ARR);
+	/** Total water saturation (SWT, on PHIT). Never substituted with SWE; use `satCurves` for basis-aware access. */
+	swCurve = $derived(this.curves['SWT'] ?? WellDataState.EMPTY_ARR);
+	/** Water saturation / porosity pair for the active saturation basis (exact curves, no cross-basis fallback). */
+	satCurves = $derived.by(() => {
+		const bc = satBasisCurves(workbench.saturationParams.satBasis);
+		return {
+			basis: bc,
+			sw: this.curves[bc.sw] ?? WellDataState.EMPTY_ARR,
+			phi: this.curves[bc.phi] ?? WellDataState.EMPTY_ARR,
+			otherSw: this.curves[bc.otherSw] ?? WellDataState.EMPTY_ARR,
+			otherPhi: this.curves[bc.otherPhi] ?? WellDataState.EMPTY_ARR
+		};
+	});
 	phieCurve = $derived(this.curves['PHIE'] ?? WellDataState.EMPTY_ARR);
 	phitCurve = $derived(this.curves['PHIT'] ?? WellDataState.EMPTY_ARR);
 	permCurve = $derived(
@@ -3219,7 +3238,13 @@ class WellDataState {
 			}
 			this.pendingModuleCurves = nextPending;
 
-			if (groupSet.has('ressum') || clearedSet.has('PHIT') || clearedSet.has('SWT')) {
+			if (
+				groupSet.has('ressum') ||
+				clearedSet.has('PHIT') ||
+				clearedSet.has('SWT') ||
+				clearedSet.has('PHIE') ||
+				clearedSet.has('SWE')
+			) {
 				this.zonalSummary = [];
 				this.zonalSummarySource = null;
 				this.ressumCutoffsSensitivity = null;

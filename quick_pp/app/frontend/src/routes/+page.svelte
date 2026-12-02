@@ -1325,7 +1325,8 @@
 				const phit = wellData.curves['PHIT'] ?? [];
 				const phie = wellData.curves['PHIE'] ?? [];
 				const vcl = wellData.curves['VCLAY'] ?? wellData.curves['GR'] ?? [];
-				const sw = wellData.curves['SWT'] ?? wellData.curves['SWE'] ?? [];
+				// Zone Sw average is on the total basis (SWT, PHIT); SWE is not substituted for it.
+				const sw = wellData.curves['SWT'] ?? [];
 
 				const zoneRows = sorted.map((t, idx) => {
 					const topD = t.depth;

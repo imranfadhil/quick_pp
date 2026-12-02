@@ -153,9 +153,11 @@ from quick_pp.saturation import (
     indonesian_saturation,
     optimize_fwl,
     simandoux_saturation,
+    swe_from_swt,
     swirr_rqi,
     swirr_semilog_k,
     swirr_timur,
+    swt_from_swe,
     waxman_smits_saturation,
 )
 from quick_pp.scal import (
@@ -2485,11 +2487,22 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     phit: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side PHIT array fallback"
     )
+    phie: Optional[List[Optional[float]]] = Field(
+        None, description="Optional client-side PHIE array fallback"
+    )
     vclay: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side VCLAY array fallback"
     )
     vshale: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side bulk VSHALE array fallback"
+    )
+    sat_basis: Literal["effective", "total"] = Field(
+        "effective",
+        description=(
+            "Saturation basis for the primary curve, fluid-typing cutoffs and manual overrides: "
+            "'effective' (PHIE / SWE) or 'total' (PHIT / SWT). Both SWT and SWE are always saved; "
+            "HCPV = PHIT*(1-SWT) = PHIE*(1-SWE) is identical on either basis."
+        ),
     )
     use_thomas_stieber: bool = Field(
         False,
@@ -2527,9 +2540,13 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         description="Compressional to shear velocity ratio (Vp/Vs) cutoff below which fluid is gas",
     )
     sw_pay_cutoff: float = Field(
-        0.65, description="Maximum water saturation for hydrocarbon pay"
+        0.65,
+        description="Maximum water saturation for hydrocarbon pay (SWE when sat_basis='effective', SWT when 'total')",
     )
-    phit_cutoff: float = Field(0.05, description="Minimum porosity for reservoir rock")
+    phit_cutoff: float = Field(
+        0.05,
+        description="Minimum porosity for reservoir rock (PHIE when sat_basis='effective', PHIT when 'total')",
+    )
     vsh_cutoff: float = Field(
         0.50, description="Maximum shale volume for reservoir rock"
     )
@@ -2546,10 +2563,52 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
 
 
+def _basis_curve_names(sat_basis: str) -> Tuple[str, str]:
+    """Return (porosity curve, saturation curve) for a saturation basis."""
+    return ("PHIE", "SWE") if sat_basis == "effective" else ("PHIT", "SWT")
+
+
+def _resolve_basis_cutoffs(
+    cut_offs: Dict[str, float], sat_basis: str
+) -> Tuple[Dict[str, float], str, str]:
+    """Validate cut-offs against the saturation basis and return library-style cut-offs.
+
+    Cut-offs must be keyed by the basis curves (PHIE/SWE or PHIT/SWT). The opposite-basis keys are
+    rejected rather than silently reinterpreted, because a PHIT cut-off is not interchangeable with
+    a PHIE cut-off (and likewise SWT/SWE).
+
+    Returns:
+        (cutoffs keyed VSHALE/PHIT/SWT[/PERM] for the generic ressum routines, phi curve, sw curve)
+    """
+    phi_name, sw_name = _basis_curve_names(sat_basis)
+    other_phi, other_sw = _basis_curve_names(
+        "total" if sat_basis == "effective" else "effective"
+    )
+    keys = {str(k).upper(): v for k, v in (cut_offs or {}).items()}
+    wrong = [k for k in (other_phi, other_sw) if k in keys]
+    missing = [k for k in ("VSHALE", phi_name, sw_name) if k not in keys]
+    if wrong or missing:
+        raise ValueError(
+            f"cut_offs must be defined on the '{sat_basis}' basis with keys VSHALE, {phi_name}, {sw_name}"
+            + (f" (missing: {', '.join(missing)})" if missing else "")
+            + (f" (remove {', '.join(wrong)}: opposite basis)" if wrong else "")
+            + "."
+        )
+    lib = {"VSHALE": float(keys["VSHALE"]), "PHIT": float(keys[phi_name]), "SWT": float(keys[sw_name])}
+    if keys.get("PERM") is not None:
+        lib["PERM"] = float(keys["PERM"])
+    return lib, phi_name, sw_name
+
+
 class WorkspaceReservoirSummaryRequest(WorkspaceFilterBase):
     lithology_model: Optional[str] = Field(None, description="Active lithology model")
+    sat_basis: Literal["effective", "total"] = Field(
+        "effective",
+        description="Cut-off and averaging basis: 'effective' (PHIE/SWE) or 'total' (PHIT/SWT)",
+    )
     cut_offs: Dict[str, float] = Field(
-        default_factory=lambda: {"VSHALE": 0.4, "PHIT": 0.05, "SWT": 0.8}
+        default_factory=lambda: {"VSHALE": 0.4, "PHIE": 0.05, "SWE": 0.8},
+        description="Cut-offs keyed VSHALE plus PHIE/SWE (effective) or PHIT/SWT (total), and optional PERM",
     )
     perm_source: Literal["auto", "perm_trans", "perm"] = Field(
         "auto",
@@ -2566,8 +2625,13 @@ class WorkspaceReservoirSummaryRequest(WorkspaceFilterBase):
 
 
 class WorkspaceMultiWellVolumetricsRequest(WorkspaceFilterBase):
+    sat_basis: Literal["effective", "total"] = Field(
+        "effective",
+        description="Cut-off and averaging basis: 'effective' (PHIE/SWE) or 'total' (PHIT/SWT)",
+    )
     cut_offs: Dict[str, float] = Field(
-        default_factory=lambda: {"VSHALE": 0.4, "PHIT": 0.05, "SWT": 0.8}
+        default_factory=lambda: {"VSHALE": 0.4, "PHIE": 0.05, "SWE": 0.8},
+        description="Cut-offs keyed VSHALE plus PHIE/SWE (effective) or PHIT/SWT (total)",
     )
     mode: str = Field(
         "area",
@@ -2636,6 +2700,10 @@ class WorkspaceMultiWellVolumetricsRequest(WorkspaceFilterBase):
 
 
 class WorkspaceCutoffsSensitivityRequest(WorkspaceFilterBase):
+    sat_basis: Literal["effective", "total"] = Field(
+        "effective",
+        description="Sweep basis: 'effective' (PHIE/SWE) or 'total' (PHIT/SWT)",
+    )
     percentile: float = Field(
         95.0,
         ge=50.0,
@@ -5249,6 +5317,7 @@ def _batch_evaluate_zone(
                 update={
                     "depths": None,
                     "phit": None,
+                    "phie": None,
                     "vclay": None,
                     "phit_sand": None,
                     "vsh_lam": None,
@@ -5270,6 +5339,11 @@ def _batch_evaluate_zone(
             "SWT_SIMANDOUX",
             "SWT_INDONESIAN",
             "SWT_DUAL_WATER",
+            "SWE_ARCHIE",
+            "SWE_WAXMAN",
+            "SWE_SIMANDOUX",
+            "SWE_INDONESIAN",
+            "SWE_DUAL_WATER",
             "VCL_OVER_PHI",
             "CWA",
         )
@@ -8049,6 +8123,7 @@ def workspace_saturation(
             curve_arrays={
                 "RT": req.rt,
                 "PHIT": req.phit,
+                "PHIE": req.phie,
                 "VCLAY": req.vclay,
                 "VSHALE": req.vshale,
                 "PHIT_SAND": req.phit_sand,
@@ -8084,6 +8159,16 @@ def workspace_saturation(
                 "PHIT curve not found in well data. Compute and save porosity first."
             )
 
+        if (
+            "PHIE" not in df.columns
+            or not pd.to_numeric(df["PHIE"], errors="coerce").notna().any()
+        ):
+            raise ValueError(
+                "PHIE curve not found in well data. Saturation reports SWT (on PHIT) and SWE "
+                "(on PHIE) together and Simandoux/Indonesian are evaluated on PHIE. "
+                "Compute and save porosity first."
+            )
+
         depth = pd.to_numeric(df["DEPTH"], errors="coerce")
         tvdss_col = next(
             (c for c in ("TVDSS", "TVD", "DEPTH") if c in df.columns), "DEPTH"
@@ -8091,6 +8176,9 @@ def workspace_saturation(
         tvdss = pd.to_numeric(df[tvdss_col], errors="coerce").fillna(depth)
         rt_raw = pd.to_numeric(df[rt_col], errors="coerce")
         phit_bulk = pd.to_numeric(df["PHIT"], errors="coerce")
+        phie_bulk = pd.to_numeric(df["PHIE"], errors="coerce")
+        # PHIE can never exceed PHIT; keep both on one consistent pore system.
+        phie_bulk = pd.concat([phie_bulk, phit_bulk], axis=1).min(axis=1, skipna=False)
         vclay_bulk = (
             pd.to_numeric(df["VCLAY"], errors="coerce")
             if "VCLAY" in df.columns
@@ -8215,6 +8303,14 @@ def workspace_saturation(
                     dtype=float,
                 ).ravel()
 
+        # Effective porosity on the same basis as `phit` (sand-lamina level under Thomas-Stieber,
+        # bulk otherwise). Simandoux and Indonesian are formulated on PHIE and return SWE natively.
+        if use_ts:
+            phie_eval = (phit - vclay * phit_sh_s).clip(lower=0.0)
+            phie_eval = pd.concat([phie_eval, phit], axis=1).min(axis=1, skipna=False)
+        else:
+            phie_eval = phie_bulk
+
         qvn_s = pd.Series(np.nan, index=df.index, dtype=float)
         if req.qv_method.lower() == "qvn":
             qvn_mask = (
@@ -8320,7 +8416,10 @@ def workspace_saturation(
                 np.asarray(swt_w, dtype=float).ravel(), 0.0, 1.0
             )
 
-        shale_mask = archie_mask & shale_volume.notna()
+        # Simandoux and Indonesian are written on effective porosity: they are evaluated on PHIE
+        # (natively returning SWE) and mapped to SWT on the PHIT basis so HCPV is preserved.
+        shale_mask_all = archie_mask & shale_volume.notna() & phie_eval.notna()
+        shale_mask = shale_mask_all & (phie_eval > 0)
         swt_simandoux_s = pd.Series(np.nan, index=df.index, dtype=float)
         if shale_mask.any():
             m_sim_arg = (
@@ -8328,20 +8427,25 @@ def workspace_saturation(
                 if req.apply_continuous_m
                 else float(req.m)
             )
-            swt_simandoux = simandoux_saturation(
+            swe_simandoux = simandoux_saturation(
                 rt[shale_mask].to_numpy(dtype=float),
                 rw_s[shale_mask].to_numpy(dtype=float),
-                phit[shale_mask].to_numpy(dtype=float),
+                phie_eval[shale_mask].to_numpy(dtype=float),
                 shale_volume[shale_mask].clip(0.0, 1.0).to_numpy(dtype=float),
                 float(req.rsh),
                 float(req.a),
                 m_sim_arg,
             )
-            swt_simandoux_s.loc[shale_mask] = np.clip(
-                np.asarray(swt_simandoux, dtype=float).ravel(), 0.0, 1.0
+            swe_simandoux = np.clip(np.asarray(swe_simandoux, dtype=float).ravel(), 0.0, 1.0)
+            swt_simandoux_s.loc[shale_mask] = swt_from_swe(
+                swe_simandoux,
+                phit[shale_mask].to_numpy(dtype=float),
+                phie_eval[shale_mask].to_numpy(dtype=float),
             )
+        # No effective pore space (PHIE = 0, all pore volume is clay-bound): fully water-wet.
+        swt_simandoux_s.loc[shale_mask_all & ~shale_mask] = 1.0
 
-        indonesian_mask = (
+        indonesian_mask_all = (
             rt.notna()
             & (rt > 0)
             & rw_s.notna()
@@ -8349,7 +8453,9 @@ def workspace_saturation(
             & phit.notna()
             & (phit > 0)
             & shale_volume.notna()
+            & phie_eval.notna()
         )
+        indonesian_mask = indonesian_mask_all & (phie_eval > 0)
         swt_indonesian_s = pd.Series(np.nan, index=df.index, dtype=float)
         if indonesian_mask.any():
             m_ind_arg = (
@@ -8357,19 +8463,23 @@ def workspace_saturation(
                 if req.apply_continuous_m
                 else float(req.m)
             )
-            swt_indonesian = indonesian_saturation(
+            swe_indonesian = indonesian_saturation(
                 rt[indonesian_mask].to_numpy(dtype=float),
                 rw_s[indonesian_mask].to_numpy(dtype=float),
-                phit[indonesian_mask].to_numpy(dtype=float),
+                phie_eval[indonesian_mask].to_numpy(dtype=float),
                 shale_volume[indonesian_mask].clip(0.0, 1.0).to_numpy(dtype=float),
                 np.full(int(indonesian_mask.sum()), float(req.rsh), dtype=float),
                 float(req.a),
                 m_ind_arg,
                 float(req.n),
             )
-            swt_indonesian_s.loc[indonesian_mask] = np.clip(
-                np.asarray(swt_indonesian, dtype=float).ravel(), 0.0, 1.0
+            swe_indonesian = np.clip(np.asarray(swe_indonesian, dtype=float).ravel(), 0.0, 1.0)
+            swt_indonesian_s.loc[indonesian_mask] = swt_from_swe(
+                swe_indonesian,
+                phit[indonesian_mask].to_numpy(dtype=float),
+                phie_eval[indonesian_mask].to_numpy(dtype=float),
             )
+        swt_indonesian_s.loc[indonesian_mask_all & ~indonesian_mask] = 1.0
 
         dual_water_mask = archie_mask & phit.notna()
         swt_dual_water_s = pd.Series(np.nan, index=df.index, dtype=float)
@@ -8443,6 +8553,44 @@ def workspace_saturation(
             "dual_water": swt_dual_water_s,
         }
         primary_swt = saturation_curves[req.method.lower()]
+        # Every model is also reported on the effective basis. HCPV = PHIT*(1-SWT) = PHIE*(1-SWE)
+        # always holds, so SWB (clay-bound water) comes from the PHIE/PHIT curves, not from the
+        # Dual Water `swb` parameter.
+        swe_curves = {
+            key: pd.Series(
+                swe_from_swt(ser.to_numpy(dtype=float), phit_bulk.to_numpy(dtype=float), phie_bulk.to_numpy(dtype=float)),
+                index=df.index,
+                dtype=float,
+            )
+            for key, ser in saturation_curves.items()
+        }
+        primary_swe = swe_curves[req.method.lower()]
+        effective_basis = req.sat_basis == "effective"
+        sat_warnings: List[str] = []
+        if req.method.lower() == "dual_water":
+            swb_curve = (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(0.0, 1.0)
+            swb_med = float(swb_curve.median()) if swb_curve.notna().any() else float("nan")
+            if np.isfinite(swb_med) and abs(swb_med - float(req.swb)) > 0.05:
+                sat_warnings.append(
+                    f"Dual Water swb={float(req.swb):.2f} differs from the PHIE-derived bound-water "
+                    f"fraction (median {swb_med:.2f}). SWE uses the PHIE-derived value so that "
+                    "PHIE*(1-SWE) equals PHIT*(1-SWT)."
+                )
+        n_below_swb = int(
+            (
+                primary_swt.notna()
+                & phie_bulk.notna()
+                & phit_bulk.notna()
+                & (phit_bulk > 1e-6)
+                & (phie_bulk > 1e-6)
+                & (primary_swt < (1.0 - phie_bulk / phit_bulk) - 1e-6)
+            ).sum()
+        )
+        if n_below_swb:
+            sat_warnings.append(
+                f"{n_below_swb} samples have SWT below the clay-bound water fraction (1 - PHIE/PHIT); "
+                "SWE is clipped to 0 there."
+            )
         bvw_s = phit_bulk * primary_swt
 
         # Crossplot helper columns (CWA vs VCLAY/PHIT)
@@ -8462,7 +8610,9 @@ def workspace_saturation(
             {
                 "DEPTH": depth,
                 "SWT": primary_swt,
+                "SWE": primary_swe,
                 "PHIT": phit_bulk,
+                "PHIE": phie_bulk,
                 "VSHALE": shale_volume,
                 "NPHI": nphi,
                 "RHOB": rhob,
@@ -8503,6 +8653,10 @@ def workspace_saturation(
             vp_vs_cutoff=float(req.vp_vs_cutoff),
             allow_unconfirmed=bool(req.allow_unconfirmed),
             enforce_segregation=bool(req.enforce_fluid_segregation),
+            sw_col="SWT",
+            phit_col="PHIT",
+            cutoff_sw_col="SWE" if effective_basis else "SWT",
+            cutoff_phi_col="PHIE" if effective_basis else "PHIT",
         )
 
         gas_flag_s = classified["GAS_FLAG"].copy()
@@ -8518,9 +8672,13 @@ def workspace_saturation(
         rho_hc_s = classified["RHO_HC"].copy()
         fluid_type_s = classified["FLUID_TYPE"].copy()
 
-        # Apply manual interactive overrides if provided
+        # Apply manual interactive overrides if provided. Override values (fixed, cap, floor) are in the
+        # active basis (SWE when effective, SWT when total); the other basis is re-derived afterwards
+        # only on the overridden rows.
         if req.manual_overrides:
             depth_series = df["DEPTH"]
+            active_sw = primary_swe if effective_basis else primary_swt
+            override_rows = pd.Series(False, index=df.index)
             for ov in req.manual_overrides:
                 if not isinstance(ov, dict):
                     continue
@@ -8536,6 +8694,7 @@ def workspace_saturation(
                 mask = (depth_series >= t_val) & (depth_series <= b_val)
                 if not mask.any():
                     continue
+                override_rows = override_rows | mask
 
                 fl_type = (
                     str(ov.get("fluidType") or ov.get("fluid_type") or "")
@@ -8555,26 +8714,26 @@ def workspace_saturation(
 
                 # 1. Apply Swt override
                 if swt_mode == "force_water_leg":
-                    primary_swt.loc[mask] = 1.0
+                    active_sw.loc[mask] = 1.0
                     fl_type = "WATER"
                 elif swt_mode == "fixed_value" and swt_val_raw is not None:
                     try:
-                        primary_swt.loc[mask] = float(
+                        active_sw.loc[mask] = float(
                             np.clip(float(swt_val_raw), 0.0, 1.0)
                         )
                     except (ValueError, TypeError):
                         pass
                 elif swt_mode == "cap_max" and swt_val_raw is not None:
                     try:
-                        primary_swt.loc[mask] = np.minimum(
-                            primary_swt.loc[mask], float(swt_val_raw)
+                        active_sw.loc[mask] = np.minimum(
+                            active_sw.loc[mask], float(swt_val_raw)
                         )
                     except (ValueError, TypeError):
                         pass
                 elif swt_mode == "floor_min" and swt_val_raw is not None:
                     try:
-                        primary_swt.loc[mask] = np.maximum(
-                            primary_swt.loc[mask], float(swt_val_raw)
+                        active_sw.loc[mask] = np.maximum(
+                            active_sw.loc[mask], float(swt_val_raw)
                         )
                     except (ValueError, TypeError):
                         pass
@@ -8589,11 +8748,42 @@ def workspace_saturation(
                         1 if fl_type in ("GAS", "OIL", "UNCONFIRMED") else 0
                     )
                     if fl_type == "WATER" and swt_mode == "keep":
-                        primary_swt.loc[mask] = np.maximum(
-                            primary_swt.loc[mask], float(req.sw_pay_cutoff)
+                        active_sw.loc[mask] = np.maximum(
+                            active_sw.loc[mask], float(req.sw_pay_cutoff)
                         )
 
-            # 3. Synchronize coupled volumetric curves
+            # 3. Re-derive the other basis on overridden rows, then synchronize coupled volumetric curves
+            if override_rows.any():
+                if effective_basis:
+                    primary_swt.loc[override_rows] = swt_from_swe(
+                        primary_swe[override_rows].to_numpy(dtype=float),
+                        phit_bulk[override_rows].to_numpy(dtype=float),
+                        phie_bulk[override_rows].to_numpy(dtype=float),
+                    )
+                else:
+                    primary_swe.loc[override_rows] = swe_from_swt(
+                        primary_swt[override_rows].to_numpy(dtype=float),
+                        phit_bulk[override_rows].to_numpy(dtype=float),
+                        phie_bulk[override_rows].to_numpy(dtype=float),
+                    )
+                    # A total-basis override below the clay-bound water fraction has no effective-basis
+                    # equivalent: SWE is clipped to 0 and PHIE*(1-SWE) < PHIT*(1-SWT) on those samples.
+                    swb_ov = 1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)
+                    n_ov_below = int(
+                        (
+                            override_rows
+                            & primary_swt.notna()
+                            & swb_ov.notna()
+                            & (phie_bulk > 1e-6)
+                            & (primary_swt < swb_ov - 1e-6)
+                        ).sum()
+                    )
+                    if n_ov_below:
+                        sat_warnings.append(
+                            f"{n_ov_below} overridden samples set SWT below the clay-bound water fraction "
+                            "(1 - PHIE/PHIT). SWE is 0 there and effective-basis HCPV is smaller than "
+                            "total-basis HCPV on those samples. Raise the override value or use the effective basis."
+                        )
             hcpv_updated = (phit_bulk * (1.0 - primary_swt)).clip(lower=0.0)
             bvw_s = phit_bulk * primary_swt
             bvhc_s = hcpv_updated
@@ -8619,6 +8809,13 @@ def workspace_saturation(
                 "SWT_INDONESIAN": swt_indonesian_s,
                 "SWT_DUAL_WATER": swt_dual_water_s,
                 "SWT": primary_swt,
+                "PHIE": phie_bulk,
+                "SWE_ARCHIE": swe_curves["archie"],
+                "SWE_WAXMAN": swe_curves["waxman_smits"],
+                "SWE_SIMANDOUX": swe_curves["simandoux"],
+                "SWE_INDONESIAN": swe_curves["indonesian"],
+                "SWE_DUAL_WATER": swe_curves["dual_water"],
+                "SWE": primary_swe,
                 "BVW": bvw_s,
                 "BVHC": bvhc_s,
                 "HC_FLAG": hc_flag_s,
@@ -8638,6 +8835,7 @@ def workspace_saturation(
         save_sat_cols = [
             "DEPTH",
             "SWT",
+            "SWE",
             "BVW",
             "BVHC",
             "HC_FLAG",
@@ -8676,16 +8874,20 @@ def workspace_saturation(
                 "DEPTH",
             )
             cont_in["TVDSS"] = pd.to_numeric(df[tvdss_c], errors="coerce").fillna(depth)
+            # Contacts use the final (post-override) curves on the selected cutoff basis.
+            cont_in["SWT"] = primary_swt
+            cont_in["SWE"] = primary_swe
             c_df = extract_fluid_contacts_and_limits(
                 df=cont_in,
                 depth_col="TVDSS",
-                sw_col="SWT",
-                phit_col="PHIT",
+                sw_col="SWE" if effective_basis else "SWT",
+                phit_col="PHIE" if effective_basis else "PHIT",
                 vsh_col="VSHALE",
                 sw_pay_cutoff=float(req.sw_pay_cutoff),
                 phit_cutoff=float(req.phit_cutoff),
                 vsh_cutoff=float(req.vsh_cutoff),
                 require_pay=True,
+                strict_columns=True,
             )
             if not c_df.empty:
                 detected_contacts = dataframe_to_records(c_df)
@@ -8710,6 +8912,9 @@ def workspace_saturation(
                 "rho_hc_cutoff": float(req.rho_hc_cutoff),
                 "vp_vs_cutoff": float(req.vp_vs_cutoff),
                 "sw_pay_cutoff": float(req.sw_pay_cutoff),
+                "phit_cutoff": float(req.phit_cutoff),
+                "vsh_cutoff": float(req.vsh_cutoff),
+                "sat_basis": req.sat_basis,
                 "enforce_fluid_segregation": bool(req.enforce_fluid_segregation),
                 "allow_unconfirmed": bool(req.allow_unconfirmed),
             },
@@ -8718,10 +8923,13 @@ def workspace_saturation(
         return {
             "well_name": well_name,
             "method": req.method.lower(),
+            "sat_basis": req.sat_basis,
+            "warnings": sat_warnings,
             "saved": req.save,
             "saved_rows": saved_rows,
             "contacts": detected_contacts,
             "stats": {
+                "SWE": _curve_summary_stats(primary_swe),
                 "SWT": _curve_summary_stats(primary_swt),
                 "SWT_ARCHIE": _curve_summary_stats(swt_archie_s),
                 "SWT_WAXMAN": _curve_summary_stats(swt_ws_s),
@@ -8923,16 +9131,20 @@ def workspace_reservoir_summary(
                     "Bulk VSHALE is required for bulk-shale reservoir summary"
                 )
             vclay = pd.to_numeric(df["VSHALE"], errors="coerce")
-        phit = (
-            pd.to_numeric(df["PHIT"], errors="coerce")
-            if "PHIT" in df.columns
-            else pd.Series(np.nan, index=df.index, dtype=float)
+        # Porosity/saturation pair follows the selected basis. No cross-basis fallback.
+        lib_cutoffs, phi_name, sw_name = _resolve_basis_cutoffs(
+            req.cut_offs, req.sat_basis
         )
-        swt = (
-            pd.to_numeric(df["SWT"], errors="coerce")
-            if "SWT" in df.columns
-            else pd.Series(np.nan, index=df.index, dtype=float)
-        )
+        for needed in (phi_name, sw_name):
+            if needed not in df.columns or not pd.to_numeric(
+                df[needed], errors="coerce"
+            ).notna().any():
+                raise ValueError(
+                    f"{needed} curve is required for the '{req.sat_basis}' basis reservoir summary. "
+                    "Run the porosity and saturation steps, or switch the saturation basis."
+                )
+        phit = pd.to_numeric(df[phi_name], errors="coerce")
+        swt = pd.to_numeric(df[sw_name], errors="coerce")
         if req.perm_source == "perm":
             perm_col = (
                 "PERM"
@@ -8987,9 +9199,10 @@ def workspace_reservoir_summary(
         df = df.copy()
         df["ZONES"] = zones
 
-        if phit.isna().all() or swt.isna().all():
+        if req.include_uncertainty and req.sat_basis == "effective":
             raise ValueError(
-                "PHIT and SWT curves are required for reservoir summary calculation."
+                "Uncertainty (P10/P50/P90) reservoir summary is currently computed on the total basis "
+                "(PHIT/SWT). Switch the saturation basis to 'total' to run it."
             )
 
         fluid_type_col = next(
@@ -9009,7 +9222,7 @@ def workspace_reservoir_summary(
             swt=swt,
             perm=perm,
             zones=zones,
-            cutoffs=req.cut_offs,
+            cutoffs=lib_cutoffs,
             fluid_type=fluid_type_s,
         )
         ressum_df = ressum_df.dropna(how="all").reset_index(drop=True)
@@ -9017,7 +9230,7 @@ def workspace_reservoir_summary(
             vshale=vclay,
             phit=phit,
             swt=swt,
-            cutoffs=req.cut_offs,
+            cutoffs=lib_cutoffs,
             fluid_type=fluid_type_s,
             perm=perm,
         )
@@ -9035,6 +9248,7 @@ def workspace_reservoir_summary(
                 (project_id, str(well_name)), {}
             )
             eph_cfg["ressum_cutoffs"] = dict(req.cut_offs)
+            eph_cfg["ressum_sat_basis"] = req.sat_basis
             if not is_demo_mode():
                 try:
                     with get_db() as session:
@@ -9046,6 +9260,7 @@ def workspace_reservoir_summary(
                         if well_orm:
                             cfg_data = dict(well_orm.config_data or {})
                             cfg_data["ressum_cutoffs"] = dict(req.cut_offs)
+                            cfg_data["ressum_sat_basis"] = req.sat_basis
                             well_orm.config_data = cfg_data
                             flag_modified(well_orm, "config_data")
                             session.commit()
@@ -9055,6 +9270,10 @@ def workspace_reservoir_summary(
         response: Dict[str, Any] = {
             "well_name": well_name,
             "cut_offs": req.cut_offs,
+            # Generic ressum columns (av_phit, av_swt, ...) hold these basis curves.
+            "sat_basis": req.sat_basis,
+            "porosity_curve": phi_name,
+            "saturation_curve": sw_name,
             "summary": dataframe_to_records(ressum_df),
             "flags": dataframe_to_columnar(flags_df),
         }
@@ -9076,10 +9295,20 @@ def workspace_reservoir_summary(
                 by_zone=req.by_zone,
                 perm_method=req.perm_method,
                 omega=req.omega,
-                cutoffs=req.cut_offs,
+                cutoffs=lib_cutoffs,
                 return_step_log=False,
             )
             step_df = expand_blocked_logs(up_input, blocked_df, depth_col="DEPTH")
+            if req.sat_basis == "effective":
+                # The generic upscaler names its inputs PHIT/SWT; on the effective basis they hold
+                # PHIE/SWE, so rename outputs to avoid mislabelled PHIT_BLK/SWT_BLK curves.
+                _eff_rename = lambda cols: {  # noqa: E731
+                    c: str(c).replace("PHIT", "PHIE").replace("SWT", "SWE")
+                    for c in cols
+                    if "PHIT" in str(c) or "SWT" in str(c)
+                }
+                blocked_df = blocked_df.rename(columns=_eff_rename(blocked_df.columns))
+                step_df = step_df.rename(columns=_eff_rename(step_df.columns))
             response["upscaling"] = {
                 "n_cells": int(len(blocked_df)),
                 "cells": dataframe_to_records(blocked_df.round(4)),
@@ -9090,7 +9319,7 @@ def workspace_reservoir_summary(
         if req.include_uncertainty:
             unc_res = calc_stochastic_reservoir_summary(
                 df=df,
-                cutoffs=req.cut_offs,
+                cutoffs=lib_cutoffs,
                 n_samples=req.n_samples,
             )
             cpi_cols = [
@@ -9139,7 +9368,12 @@ def workspace_reservoir_summary(
                 percentile=95.0,
                 plot=False,
                 return_dict=True,
+                porosity_col=phi_name,
+                saturation_col=sw_name,
             )
+            cutoffs_sens_data["sat_basis"] = req.sat_basis
+            cutoffs_sens_data["porosity_curve"] = phi_name
+            cutoffs_sens_data["saturation_curve"] = sw_name
             response["cutoffs_sensitivity"] = _sanitize_for_json(cutoffs_sens_data)
         except Exception as exc:
             logger.debug(f"cutoffs_analysis in reservoir_summary skipped: {exc}")
@@ -9171,12 +9405,18 @@ def workspace_well_cutoffs_sensitivity(
 
         from quick_pp.ressum import cutoffs_analysis
 
+        phi_name, sw_name = _basis_curve_names(req.sat_basis)
         sens = cutoffs_analysis(
             df,
             percentile=req.percentile,
             plot=False,
             return_dict=True,
+            porosity_col=phi_name,
+            saturation_col=sw_name,
         )
+        sens["sat_basis"] = req.sat_basis
+        sens["porosity_curve"] = phi_name
+        sens["saturation_curve"] = sw_name
         return _sanitize_for_json(sens)
     except HTTPException:
         raise
@@ -15824,13 +16064,28 @@ def workspace_stick_plot(
                             wdf_sorted["NPHI"], errors="coerce"
                         ).clip(0.0, 0.45)
 
-                # Resolve SWT (combine across SWT, SWE, SW, SWT_WS, SWT_ARCHIE, SWT_WAXMAN)
+                # Resolve SWT on the PHIT basis (SWT, SW, SWT_WS, SWT_ARCHIE, SWT_WAXMAN). SWE is never
+                # used as SWT; when only SWE is available it is converted with PHIT/PHIE below.
                 swt_s = pd.Series(np.nan, index=wdf_sorted.index, dtype=float)
-                for c in ("SWT", "SWE", "SW", "SWT_WS", "SWT_ARCHIE", "SWT_WAXMAN"):
+                for c in ("SWT", "SW", "SWT_WS", "SWT_ARCHIE", "SWT_WAXMAN"):
                     if c in wdf_sorted.columns and wdf_sorted[c].notna().any():
                         swt_s = swt_s.combine_first(
                             pd.to_numeric(wdf_sorted[c], errors="coerce").clip(0.0, 1.0)
                         )
+                if (
+                    swt_s.isna().all()
+                    and all(c in wdf_sorted.columns for c in ("SWE", "PHIE", "PHIT"))
+                    and wdf_sorted["SWE"].notna().any()
+                ):
+                    swt_s = pd.Series(
+                        swt_from_swe(
+                            pd.to_numeric(wdf_sorted["SWE"], errors="coerce").to_numpy(dtype=float),
+                            pd.to_numeric(wdf_sorted["PHIT"], errors="coerce").to_numpy(dtype=float),
+                            pd.to_numeric(wdf_sorted["PHIE"], errors="coerce").to_numpy(dtype=float),
+                        ),
+                        index=wdf_sorted.index,
+                        dtype=float,
+                    )
                 if swt_s.isna().all():
                     rt_col = next(
                         (
@@ -20413,6 +20668,11 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "SWT_SIMANDOUX",
         "SWT_INDONESIAN",
         "SWT_DUAL_WATER",
+        "SWE_ARCHIE",
+        "SWE_WAXMAN",
+        "SWE_SIMANDOUX",
+        "SWE_INDONESIAN",
+        "SWE_DUAL_WATER",
         "SW_ARCHIE",
         "SW_WAXMAN",
         "SW_SIMANDOUX",
@@ -22164,12 +22424,18 @@ def workspace_multi_well_cutoffs_sensitivity(
         merged_df = pd.concat(well_dfs, ignore_index=True)
         from quick_pp.ressum import cutoffs_analysis
 
+        phi_name, sw_name = _basis_curve_names(req.sat_basis)
         sens = cutoffs_analysis(
             merged_df,
             percentile=req.percentile,
             plot=False,
             return_dict=True,
+            porosity_col=phi_name,
+            saturation_col=sw_name,
         )
+        sens["sat_basis"] = req.sat_basis
+        sens["porosity_curve"] = phi_name
+        sens["saturation_curve"] = sw_name
         return _sanitize_for_json(sens)
     except HTTPException:
         raise
@@ -22207,10 +22473,12 @@ def workspace_multi_well_volumetrics(
                 "No wells with valid data found for volumetric evaluation."
             )
 
-        vsh_cut = float(req.cut_offs.get("VSHALE", 0.40))
-        phi_cut = float(req.cut_offs.get("PHIT", 0.05))
-        sw_cut = float(req.cut_offs.get("SWT", req.cut_offs.get("SWE", 0.80)))
-        cutoffs_dict = {"VSHALE": vsh_cut, "PHIT": phi_cut, "SWT": sw_cut}
+        cutoffs_dict, basis_phi_name, basis_sw_name = _resolve_basis_cutoffs(
+            req.cut_offs, req.sat_basis
+        )
+        vsh_cut = cutoffs_dict["VSHALE"]
+        phi_cut = cutoffs_dict["PHIT"]
+        sw_cut = cutoffs_dict["SWT"]
 
         # 0. Load SHF parameters, module_params, and well fluid contacts to inherit Step 5 SHF & FPT contacts
         anc_data: Dict[str, Any] = {}
@@ -22506,6 +22774,7 @@ def workspace_multi_well_volumetrics(
             return None
 
         well_records: List[Dict[str, Any]] = []
+        skipped_wells_basis: List[Dict[str, str]] = []
         for wdf in well_dfs:
             wn = str(wdf["WELL_NAME"].iloc[0])
 
@@ -22577,18 +22846,8 @@ def workspace_multi_well_volumetrics(
             )
 
             # Robust Porosity curve detection (picks up saved interpreted curve from Porosity step)
-            phi_candidates = (
-                "PHIT",
-                "PHIE",
-                "PHIT_COMP",
-                "PHIE_COMP",
-                "PHIT_ND",
-                "PHIT_D",
-                "PHIT_S",
-                "POROSITY",
-                "POR",
-            )
-            phi_col = _find_curve(phi_candidates, wdf)
+            # Porosity follows the selected basis exactly (PHIE or PHIT); no cross-basis fallback.
+            phi_col = _find_curve((basis_phi_name,), wdf)
             phit = (
                 pd.to_numeric(wdf[phi_col], errors="coerce")
                 if phi_col is not None
@@ -22597,34 +22856,11 @@ def workspace_multi_well_volumetrics(
 
             # Robust Water Saturation curve detection:
             # If saturation_method == "shf", prioritize saved SHF curve from Step 5 SHF!
+            # Saturation follows the selected basis exactly (SWE or SWT); no cross-basis fallback.
             if req.saturation_method == "shf":
-                sw_candidates = (
-                    "SHF",
-                    "SW_SHF",
-                    "SWT",
-                    "SWE",
-                    "SW",
-                    "SW_ARCHIE",
-                    "SW_SIMANDOUX",
-                    "SW_DUAL_WATER",
-                    "SW_WS",
-                    "SWT_COMP",
-                    "SWE_COMP",
-                )
+                sw_candidates = ("SHF", "SW_SHF", basis_sw_name)
             else:
-                sw_candidates = (
-                    "SWT",
-                    "SWE",
-                    "SW",
-                    "SW_ARCHIE",
-                    "SW_SIMANDOUX",
-                    "SW_DUAL_WATER",
-                    "SW_WS",
-                    "SWT_COMP",
-                    "SWE_COMP",
-                    "SHF",
-                    "SW_SHF",
-                )
+                sw_candidates = (basis_sw_name,)
             sw_col = _find_curve(sw_candidates, wdf)
             swt = (
                 pd.to_numeric(wdf[sw_col], errors="coerce")
@@ -22742,6 +22978,12 @@ def workspace_multi_well_volumetrics(
             )
 
             if phit.isna().all() or swt.isna().all():
+                skipped_wells_basis.append(
+                    {
+                        "well": wn,
+                        "reason": f"{basis_phi_name} and/or {basis_sw_name} missing for sat_basis='{req.sat_basis}'",
+                    }
+                )
                 continue
 
             try:
@@ -23817,6 +24059,7 @@ def workspace_multi_well_volumetrics(
                         anc = {}
                     anc["volumetric_params"] = {
                         "mode": req.mode,
+                        "sat_basis": req.sat_basis,
                         "cut_offs": req.cut_offs,
                         "contact_source": req.contact_source,
                         "reservoir_type": req.reservoir_type,
@@ -23863,6 +24106,10 @@ def workspace_multi_well_volumetrics(
             {
                 "project_id": project_id,
                 "mode": req.mode,
+                "sat_basis": req.sat_basis,
+                "porosity_curve": basis_phi_name,
+                "saturation_curve": basis_sw_name,
+                "skipped_wells": skipped_wells_basis,
                 "cut_offs": req.cut_offs,
                 "n_samples": n_samples,
                 "well_summary": well_records,

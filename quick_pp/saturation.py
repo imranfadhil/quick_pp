@@ -241,14 +241,16 @@ def simandoux_saturation(rt, rw, phit, vsh, rsh, a, m):
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
-        phit (np.ndarray or float): Total porosity [fraction].
+        phit (np.ndarray or float): Porosity entering the clean-sand term phi^m [fraction]. The
+            Simandoux shale-conductivity form is written for effective porosity, so pass PHIE and
+            treat the result as effective water saturation (SWE).
         vsh (np.ndarray or float): Volume of shale [fraction].
         rsh (np.ndarray or float): Resistivity of shale [ohm.m].
         a (float): Tortuosity factor.
         m (float): Cementation exponent.
 
     Returns:
-        np.ndarray or float: Water saturation (fraction).
+        np.ndarray or float: Water saturation (fraction) on the basis of the porosity supplied.
     """
     logger.debug("Calculating Simandoux saturation")
     shale_factor = vsh / rsh
@@ -257,6 +259,64 @@ def simandoux_saturation(rt, rw, phit, vsh, rsh, a, m):
     )
     logger.debug(f"Simandoux saturation range: {sw.min():.3f} - {sw.max():.3f}")
     return sw
+
+
+def swe_from_swt(swt, phit, phie):
+    """Convert total water saturation to effective water saturation.
+
+    Hydrocarbon pore volume is basis independent: PHIT * (1 - SWT) = PHIE * (1 - SWE), so
+    SWE = (SWT - SWB) / (1 - SWB) with SWB = 1 - PHIE / PHIT (clay-bound water fraction of PHIT).
+
+    Samples with non-positive PHIE return 1.0 (no effective pore space). Samples where SWT is below
+    SWB are clipped to 0. Any NaN input returns NaN.
+
+    Args:
+        swt (array-like): Total water saturation [fraction].
+        phit (array-like): Total porosity [fraction].
+        phie (array-like): Effective porosity [fraction].
+
+    Returns:
+        np.ndarray: Effective water saturation [fraction], clipped to 0-1.
+    """
+    swt_a = np.asarray(swt, dtype=float)
+    phit_a = np.asarray(phit, dtype=float)
+    phie_a = np.asarray(phie, dtype=float)
+    valid = np.isfinite(swt_a) & np.isfinite(phit_a) & np.isfinite(phie_a)
+    out = np.full(np.broadcast(swt_a, phit_a, phie_a).shape, np.nan, dtype=float)
+    has_pore = valid & (phie_a > 1e-6)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        swe = 1.0 - phit_a * (1.0 - swt_a) / phie_a
+    out = np.where(has_pore, np.clip(swe, 0.0, 1.0), out)
+    out = np.where(valid & ~has_pore, 1.0, out)
+    return out
+
+
+def swt_from_swe(swe, phit, phie):
+    """Convert effective water saturation to total water saturation.
+
+    Inverse of `swe_from_swt`: SWT = 1 - PHIE * (1 - SWE) / PHIT = SWB + (1 - SWB) * SWE.
+
+    Samples with non-positive PHIT return 1.0. PHIE is capped at PHIT. Any NaN input returns NaN.
+
+    Args:
+        swe (array-like): Effective water saturation [fraction].
+        phit (array-like): Total porosity [fraction].
+        phie (array-like): Effective porosity [fraction].
+
+    Returns:
+        np.ndarray: Total water saturation [fraction], clipped to 0-1.
+    """
+    swe_a = np.asarray(swe, dtype=float)
+    phit_a = np.asarray(phit, dtype=float)
+    phie_a = np.asarray(phie, dtype=float)
+    valid = np.isfinite(swe_a) & np.isfinite(phit_a) & np.isfinite(phie_a)
+    out = np.full(np.broadcast(swe_a, phit_a, phie_a).shape, np.nan, dtype=float)
+    has_pore = valid & (phit_a > 1e-6)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        swt = 1.0 - np.minimum(phie_a, phit_a) * (1.0 - swe_a) / phit_a
+    out = np.where(has_pore, np.clip(swt, 0.0, 1.0), out)
+    out = np.where(valid & ~has_pore, 1.0, out)
+    return out
 
 
 def connectivity_saturation(rt, rw, phit, mu=2, chi_w=0):
@@ -2973,6 +3033,7 @@ def extract_fluid_contacts_and_limits(
     min_sand_samples: int = 5,
     require_pay: bool = True,
     fluid_system: str = "auto",
+    strict_columns: bool = False,
 ) -> pd.DataFrame:
     """Extract comprehensive petrophysical fluid limits and contacts per well and per zone.
 
@@ -3001,6 +3062,8 @@ def extract_fluid_contacts_and_limits(
         min_sand_thickness (float, optional): Minimum vertical net sand thickness required to declare a contact. Defaults to 1.0.
         min_sand_samples (int, optional): Minimum consecutive reservoir samples. Defaults to 5.
         require_pay (bool, optional): Whether to require active pay intervals when establishing contacts. Defaults to True.
+        strict_columns (bool, optional): Use exactly `sw_col` and `phit_col` with no fallback to other
+            saturation/porosity curves (keeps the PHIE/SWE vs PHIT/SWT basis unambiguous). Defaults to False.
 
     Returns:
         pd.DataFrame: Table of detected fluid contacts and limits with columns:
@@ -3072,7 +3135,11 @@ def extract_fluid_contacts_and_limits(
     s_col = next(
         (
             c
-            for c in (sw_col, "SW", "SWT", "SWE", "SW_WS", "SW_ARCHIE")
+            for c in (
+                (sw_col,)
+                if strict_columns
+                else (sw_col, "SW", "SWT", "SWE", "SW_WS", "SW_ARCHIE")
+            )
             if c in work_df.columns
         ),
         None,
@@ -3084,7 +3151,11 @@ def extract_fluid_contacts_and_limits(
     p_col = next(
         (
             c
-            for c in (phit_col, "PHIT", "POR", "PHIE", "POROSITY")
+            for c in (
+                (phit_col,)
+                if strict_columns
+                else (phit_col, "PHIT", "POR", "PHIE", "POROSITY")
+            )
             if c in work_df.columns
         ),
         None,
