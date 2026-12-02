@@ -1384,7 +1384,7 @@
 						{ key: 'PHIT', label: 'PHIT', unit: 'v/v', numeric: true, decimals: 3 },
 						{
 							key: 'PHIE_QC',
-							label: 'PHIE (QC)',
+							label: 'PHIE',
 							unit: 'v/v',
 							numeric: true,
 							decimals: 3

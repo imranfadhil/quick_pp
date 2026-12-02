@@ -10,6 +10,12 @@
 	import { downloadCsv, fmtDepth } from '$lib/utils/formatters';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { apiPost, downloadHandoverPackage, downloadWellLas } from '$lib/api/client';
+	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
+	import {
+		buildOrderedZones,
+		formatZoneFilterSummary,
+		formatZoneFilterTooltip
+	} from '$lib/utils/zoneFilter';
 
 	let isResettingDemo = $state(false);
 	async function resetDemoSession() {
@@ -166,14 +172,6 @@
 		showFilterPopover = false;
 	}
 
-	function toggleZone(zoneName: string) {
-		if (workbench.selectedZones.includes(zoneName)) {
-			workbench.selectedZones = workbench.selectedZones.filter((z) => z !== zoneName);
-		} else {
-			workbench.selectedZones = [...workbench.selectedZones, zoneName];
-		}
-	}
-
 	function toggleWellFilter(wellName: string) {
 		if (projectData.selectedWellNames.includes(wellName)) {
 			projectData.selectedWellNames = projectData.selectedWellNames.filter(
@@ -237,6 +235,17 @@
 			projectData.selectedWellNames.length < projectData.wells.length
 	);
 
+	let orderedZones = $derived(
+		buildOrderedZones({
+			scope: workbench.scope,
+			wellTops: wellData.tops,
+			projectWells: projectData.wells,
+			allZones: projectData.allZones
+		})
+	);
+
+	let orderedZoneNames = $derived(orderedZones.map((z) => z.name));
+
 	let filterSummaryText = $derived.by(() => {
 		const parts: string[] = [];
 		if (hasWellFilter) {
@@ -248,7 +257,7 @@
 			);
 		}
 		if (workbench.selectedZones.length > 0) {
-			parts.push(`Zones: ${workbench.selectedZones.join(', ')}`);
+			parts.push(formatZoneFilterSummary(orderedZoneNames, workbench.selectedZones));
 		}
 		if (workbench.depthFilter) {
 			parts.push(
@@ -259,6 +268,24 @@
 		return workbench.scope === 'multi-well'
 			? 'All Wells, Zones & Depths'
 			: 'All Zones & Depths';
+	});
+
+	let filterSummaryTooltip = $derived.by(() => {
+		const lines: string[] = [];
+		if (hasWellFilter) {
+			lines.push(
+				`Wells (${projectData.selectedWellNames.length}/${projectData.wells.length}): ${projectData.selectedWellNames.join(', ') || 'None'}`
+			);
+		}
+		if (workbench.selectedZones.length > 0) {
+			lines.push(formatZoneFilterTooltip(orderedZoneNames, workbench.selectedZones));
+		}
+		if (workbench.depthFilter) {
+			lines.push(
+				`Depth: ${fmtDepth(depthFromMeters(workbench.depthFilter.min, depthDisplay.unit), depthDisplay.unit)}–${fmtDepth(depthFromMeters(workbench.depthFilter.max, depthDisplay.unit), depthDisplay.unit)}`
+			);
+		}
+		return lines.length > 0 ? lines.join('\n') : filterSummaryText;
 	});
 
 	let hasActiveFilter = $derived(
@@ -706,6 +733,7 @@
 	<div class="relative flex items-center gap-1">
 		<button
 			type="button"
+			title={filterSummaryTooltip}
 			onclick={() => {
 				minDepthInput = workbench.depthFilter
 					? String(depthFromMeters(workbench.depthFilter.min, depthDisplay.unit))
@@ -720,7 +748,7 @@
 				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
 		>
 			<span class="text-[10px] text-[var(--text-muted)] uppercase">Filter:</span>
-			<span class="mono-num max-w-[240px] truncate">{filterSummaryText}</span>
+			<span class="mono-num max-w-[260px] truncate">{filterSummaryText}</span>
 		</button>
 
 		{#if hasActiveFilter}
@@ -740,7 +768,7 @@
 
 		{#if showFilterPopover}
 			<div
-				class="absolute top-8 left-0 z-50 w-76 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 shadow-lg"
+				class="absolute top-8 left-0 z-50 w-80 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 shadow-lg"
 			>
 				<div class="mb-2 flex items-center justify-between">
 					<span class="text-xs font-semibold text-[var(--text-primary)]">
@@ -884,29 +912,15 @@
 					</label>
 				</div>
 
-				{#if wellData.tops.length > 0 || projectData.allZones.length > 0}
-					<div class="mb-2">
-						<span
-							class="mb-1 block text-[10px] font-semibold text-[var(--text-muted)] uppercase"
-						>
-							Formation Zones
-						</span>
-						<div
-							class="max-h-32 space-y-1 overflow-y-auto border border-[var(--border-hairline)] p-1.5"
-						>
-							{#each Array.from(new Set( [...wellData.tops.map((t) => t.name), ...projectData.allZones] )) as z}
-								<label class="flex cursor-pointer items-center gap-1.5 text-xs">
-									<input
-										type="checkbox"
-										checked={workbench.selectedZones.includes(z)}
-										onchange={() => toggleZone(z)}
-										class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
-									/>
-									<span class="truncate">{z}</span>
-								</label>
-							{/each}
-						</div>
-					</div>
+				{#if orderedZones.length > 0}
+					<ZoneFilterPicker
+						zones={orderedZones}
+						selected={workbench.selectedZones}
+						onchange={(next) => (workbench.selectedZones = next)}
+						variant="list"
+						depthUnit={depthDisplay.unit}
+						title="Formation Zones"
+					/>
 				{/if}
 
 				<div class="flex justify-end gap-1.5">

@@ -4,7 +4,9 @@
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
 	import { appStatus } from '$lib/state/status.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { zoneSelectionLabel } from '$lib/state/projectParams.svelte';
 	import {
 		projectData,
@@ -330,14 +332,6 @@
 		projectData.drtSelectedFeatures = [...features];
 		projectData.drtIncludePef = features.includes('PEF');
 		projectData.drtIncludeVdl = features.includes('VDL');
-	}
-
-	function toggleZoneFilter(zone: string) {
-		if (workbench.selectedZones.includes(zone)) {
-			workbench.selectedZones = workbench.selectedZones.filter((z) => z !== zone);
-		} else {
-			workbench.selectedZones = [...workbench.selectedZones, zone];
-		}
 	}
 
 	async function loadSavedClassifierModels() {
@@ -1559,33 +1553,18 @@
 						Restricts ML DRT propagation to active zone filters, depth filter bounds,
 						and evaluated reservoir intervals.
 					</div>
-					{#if projectData.allZones.length > 0}
-						<div class="flex flex-wrap items-center gap-1 pt-0.5">
-							<span class="text-[9px] font-medium text-[var(--text-muted)]"
-								>Zones:</span
-							>
-							<button
-								type="button"
-								onclick={() => (workbench.selectedZones = [])}
-								class="rounded-xs border px-1 py-0.5 text-[9px] {workbench
-									.selectedZones.length === 0
-									? 'border-slate-700 bg-slate-800 font-semibold text-white'
-									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
-							>
-								All Zones
-							</button>
-							{#each projectData.allZones as z}
-								{@const zActive = workbench.selectedZones.includes(z)}
-								<button
-									type="button"
-									onclick={() => toggleZoneFilter(z)}
-									class="rounded-xs border px-1 py-0.5 text-[9px] {zActive
-										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
-										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
-								>
-									{z}
-								</button>
-							{/each}
+					{#if projectData.orderedZones.length > 0}
+						<div class="pt-0.5">
+							<ZoneFilterPicker
+								zones={projectData.orderedZones}
+								selected={workbench.selectedZones}
+								onchange={(next) => (workbench.selectedZones = next)}
+								variant="chips"
+								compact
+								showAllZonesChip
+								depthUnit={depthDisplay.unit}
+								title="Zones:"
+							/>
 						</div>
 					{/if}
 					{#if classifierDiag?.focused_interval}

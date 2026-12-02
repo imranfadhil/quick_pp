@@ -2356,14 +2356,14 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'PHIE (QC)',
+				name: 'PHIE',
 				x: poroTrackX(phieDec),
 				customdata: phieDec,
 				y: svgDepth,
 				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.phie, width: 1.2, dash: '4px,3px' },
-				hovertemplate: 'PHIE (QC): %{customdata:.3f} v/v<extra></extra>'
+				hovertemplate: 'PHIE: %{customdata:.3f} v/v<extra></extra>'
 			});
 		}
 
@@ -2802,19 +2802,20 @@
 			});
 		}
 
-		// Track 8 (xaxis8): Fluid Saturation on the active basis (SWE or SWT, 1.0 -> 0.0), the other basis as a
-		// dashed line, block log, and Pay Flag. The active curve is exact: SWE is never swapped for SWT or back.
+		// Track 8 (xaxis8): Fluid Saturation (1.0 -> 0.0).
+		// Visual convention matches Track 5 (PHIT solid, PHIE dashed): SWT is always solid and drives
+		// the water & hydrocarbon phase fills; SWE is always dashed on top.
 		const satB = satBasisCurves(workbench.saturationParams.satBasis);
-		const swt = pick(satB.sw);
-		const swOther = pick(satB.otherSw);
+		const swt = pick('SWT');
+		const swe = pick('SWE');
 		if (swt.some((v) => v !== null)) {
 			const swtDec = decimateSvg(swt);
 			const swtClamped = swtDec.map((v) =>
 				v !== null && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : null
 			);
 
-			// Fluid Phase Shading (Gas: Red, Oil: Green, Unconfirmed: Amber) from Sw to 1.0
-			// Bridge single-sample dropout holes in flags where Sw <= 0.65 to maintain smooth visual fills
+			// Fluid Phase Shading (Gas: Red, Oil: Green, Unconfirmed: Amber) from SWT to 1.0
+			// Bridge single-sample dropout holes in flags where SWT <= 0.65 to maintain smooth visual fills
 			const bridgeFlagDropouts = (flags: (number | null)[]) => {
 				const res = [...flags];
 				for (let i = 1; i < res.length - 1; i++) {
@@ -2951,28 +2952,27 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: satB.sw,
+				name: 'SWT',
 				x: swtDec,
 				y: svgDepth,
 				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.water, width: 1.5 },
-				hovertemplate: `${satB.sw}: %{x:.3f} v/v<extra></extra>`
+				hovertemplate: 'SWT: %{x:.3f} v/v<extra></extra>'
 			});
-			// The other basis for QC, dashed (same treatment PHIE gets in the porosity track).
-			if (swOther.some((v) => v !== null)) {
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: `${satB.otherSw} (QC)`,
-					x: decimateSvg(swOther),
-					y: svgDepth,
-					xaxis: 'x8',
-					yaxis: 'y',
-					line: { color: '#0284C7', width: 1.0, dash: '4px,3px' },
-					hovertemplate: `${satB.otherSw} (QC): %{x:.3f} v/v<extra></extra>`
-				});
-			}
+		}
+		if (swe.some((v) => v !== null)) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'SWE',
+				x: decimateSvg(swe),
+				y: svgDepth,
+				xaxis: 'x8',
+				yaxis: 'y',
+				line: { color: PETRO_COLORS.water, width: 1.2, dash: '4px,3px' },
+				hovertemplate: 'SWE: %{x:.3f} v/v<extra></extra>'
+			});
 		}
 		// Block log on the active basis only; the other basis block log is not drawn.
 		const swBlkMnem = `${satB.sw}_BLK`;
@@ -5142,11 +5142,15 @@
 						{/each}
 					</div>
 					<div class="flex w-full items-center gap-0.5">
-						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.phit}"></div>
 						<div
 							class="h-[1.5px] flex-1"
-							style="background: {PETRO_COLORS.phie}"
-							title="PHIE (effective porosity)"
+							style="background: {PETRO_COLORS.phit}"
+							title="PHIT (total porosity, solid blue)"
+						></div>
+						<div
+							class="h-0 flex-1 border-t-[1.5px] border-dashed"
+							style="border-color: {PETRO_COLORS.phie}"
+							title="PHIE (effective porosity, dashed blue)"
 						></div>
 						<div
 							class="h-[1.5px] flex-1 border-t-[1.5px] border-dashed"
@@ -5274,13 +5278,11 @@
 					>
 						<span>1.0</span>
 						<span class="inline-flex items-center gap-1 font-sans text-[8px] font-bold">
-							<span style="color: {PETRO_COLORS.water}"
-								>◄ {satBasisCurves(workbench.saturationParams.satBasis).sw}</span
-							>
+							<span style="color: {PETRO_COLORS.water}">◄ SWT/SWE</span>
 							{#if !wellData.curves[satBasisCurves(workbench.saturationParams.satBasis).sw]?.some((v) => Number.isFinite(v))}
 								<span
 									class="text-[#B45309] font-semibold"
-									title="The active saturation basis curve is not available. Re-run Saturation (requires PHIE) or switch basis."
+									title="The active saturation basis curve ({satBasisCurves(workbench.saturationParams.satBasis).sw}) is not available. Re-run Saturation (requires PHIE) or switch basis."
 									>· missing</span
 								>
 							{/if}
@@ -5294,7 +5296,8 @@
 						<span>0.0</span>
 					</div>
 					<div class="mt-0.5 flex w-full items-center gap-0.5">
-						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.water}" title="SW (solid blue)"></div>
+						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.water}" title="SWT (total water saturation, solid blue)"></div>
+						<div class="h-0 flex-1 border-t-[1.5px] border-dashed" style="border-color: {PETRO_COLORS.water}" title="SWE (effective water saturation, dashed blue)"></div>
 						{#if wellData.curves['SWIRR']}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dotted border-[#D97706]" title="SWIRR (dotted orange)"></div>
 						{/if}
@@ -6025,7 +6028,7 @@
 						</div>
 						{#if readout.PHIE !== null && readout.PHIE !== undefined}
 							<div class="flex items-center justify-between text-slate-600">
-								<span class="font-bold">PHIE (QC)</span>
+								<span class="font-bold">PHIE</span>
 								<span class="mono-num font-semibold"
 									>{fmtNum(readout.PHIE, 3)}
 									<span class="text-[7px]">v/v</span></span
@@ -6157,14 +6160,21 @@
 							{/if}
 						</div>
 						<div class="flex items-center justify-between">
-							<span class="font-bold" style="color: {PETRO_COLORS.water}"
-								>{satBasisCurves(workbench.saturationParams.satBasis).sw}</span
-							>
+							<span class="font-bold" style="color: {PETRO_COLORS.water}">SWT</span>
 							<span class="mono-num font-semibold"
-								>{fmtNum(readout[satBasisCurves(workbench.saturationParams.satBasis).sw], 3)}
+								>{fmtNum(readout.SWT ?? readout.SW, 3)}
 								<span class="text-[7px] text-slate-400">v/v</span></span
 							>
 						</div>
+						{#if readout.SWE !== null && readout.SWE !== undefined}
+							<div class="flex items-center justify-between text-slate-600">
+								<span class="font-bold">SWE</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.SWE, 3)}
+									<span class="text-[7px]">v/v</span></span
+								>
+							</div>
+						{/if}
 						{#if (readout.SHF ?? readout.SW_SHF) !== null && (readout.SHF ?? readout.SW_SHF) !== undefined}
 							<div class="flex items-center justify-between text-red-700">
 								<span class="font-bold">SHF</span>

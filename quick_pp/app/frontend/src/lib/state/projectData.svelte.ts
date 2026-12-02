@@ -9,6 +9,7 @@ import {
 	resolvePlugLabAndResPc,
 	type ScalFluidSystem
 } from '$lib/utils/poreThroat';
+import { buildOrderedZones, type OrderedZoneItem } from '$lib/utils/zoneFilter';
 import {
 	isProjectParamModuleKey,
 	PROJECT_PARAM_MODULE_KEYS,
@@ -1029,6 +1030,14 @@ class ProjectDataState {
 		)
 	);
 	allZones = $derived<string[]>(this.summary?.all_zones ?? []);
+	orderedZones = $derived<OrderedZoneItem[]>(
+		buildOrderedZones({
+			scope: 'multi-well',
+			wellTops: wellData.tops,
+			projectWells: this.wells,
+			allZones: this.allZones
+		})
+	);
 	allCurves = $derived<string[]>(this.summary?.all_curves ?? []);
 
 	static readonly COMPUTED_CURVE_KEYS = [

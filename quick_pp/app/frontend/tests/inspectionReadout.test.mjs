@@ -105,6 +105,25 @@ test('inspection boxes show available HC-corrected values only when the overlay 
 		assert.match(track2, />RS<[\s\S]*?11\.20/);
 		assert.match(track2, />RXO<[\s\S]*?4\.25/);
 		assert.match(track2, />RXO_EST<[\s\S]*?4\.10/);
+
+		// Track 5 & Track 8 should show PHIT/PHIE and SWT/SWE cleanly without (QC) remarks
+		wellData.curves = {
+			DEPT: [1000, 1050, 1100],
+			PHIT: [0.22, 0.25, 0.18],
+			PHIE: [0.18, 0.21, 0.14],
+			SWT: [0.45, 0.35, 0.6],
+			SWE: [0.32, 0.24, 0.5]
+		};
+		workbench.cursorDepth = 1050;
+		const satHtml = render(LogTrackCanvas).body;
+		assert.match(satHtml, /SWT\/SWE/);
+		assert.doesNotMatch(satHtml, /\(QC\)/);
+		const poroTrackBox = satHtml.slice(satHtml.indexOf('T5 · PORO'), satHtml.indexOf('T6 · PERM'));
+		assert.match(poroTrackBox, />PHIT<[\s\S]*?0\.250/);
+		assert.match(poroTrackBox, />PHIE<[\s\S]*?0\.210/);
+		const satTrackBox = satHtml.slice(satHtml.indexOf('T8 · SAT'));
+		assert.match(satTrackBox, />SWT<[\s\S]*?0\.350/);
+		assert.match(satTrackBox, />SWE<[\s\S]*?0\.240/);
 	} finally {
 		await server.close();
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
