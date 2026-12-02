@@ -2026,6 +2026,10 @@ class WellDataState {
 			moduleParams.reset();
 			workbench.brushedDepthIndices = new Set();
 			workbench.useBrushedCalculationFilter = false;
+			workbench.saturationParams.bqvPinnedIndices = null;
+			workbench.saturationParams.bqvTopDepth = null;
+			workbench.saturationParams.bqvBottomDepth = null;
+			workbench.saturationParams.bqvSelectedZone = null;
 			workbench.tsParams.enabled = false;
 			workbench.saturationParams.manualOverrides = workbench.getWellManualOverrides(wellName);
 			workbench.lithoParams.manualOverrides = workbench.getWellLithoManualOverrides(wellName);

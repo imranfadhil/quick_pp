@@ -57,10 +57,13 @@
 		fitBqvCrossplot,
 		fitBqvCrossplotLine,
 		fitBqvCrossplotWithFixedIntercept,
-		getBqvFitIndices
+		resolveBqvCalibrationIndices
 	} from '$lib/utils/saturation';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
-	import { calculateWaterLegCalibration } from '$lib/utils/waterLegCalibration';
+	import {
+		calculateWaterLegCalibration,
+		resolveDepthToMeters
+	} from '$lib/utils/waterLegCalibration';
 	import CoreDepthShiftPanel from '$lib/components/workbench/CoreDepthShiftPanel.svelte';
 	import VshCalibrationPanel from '$lib/components/workbench/VshCalibrationPanel.svelte';
 	import PorosityComparisonCanvas from '$lib/components/workbench/PorosityComparisonCanvas.svelte';
@@ -402,17 +405,20 @@
 				: rawVcl;
 		const rtKey = useTs && wellData.curves['RSAND_TS'] !== undefined ? 'RSAND_TS' : 'RT';
 		const phiKey = useTs && tsPhit !== undefined ? 'PHIT_SAND' : 'PHIT';
-		const m = workbench.saturationParams.m;
-		const allFit = fitBqvCrossplot(rtArr, phiArr, vclArr, dept, visibleIndices, m);
-		const selectedFit = fitBqvCrossplot(
-			rtArr,
-			phiArr,
-			vclArr,
-			dept,
-			getBqvFitIndices(visibleIndices, workbench.brushedDepthIndices),
-			m
-		);
 		const params = workbench.saturationParams;
+		const m = params.m;
+		const allFit = fitBqvCrossplot(rtArr, phiArr, vclArr, dept, visibleIndices, m);
+		const selection = resolveBqvCalibrationIndices(visibleIndices, {
+			mode: params.bqvIntervalMode ?? 'selection',
+			brushedIndices: workbench.brushedDepthIndices,
+			pinnedIndices: params.bqvPinnedIndices,
+			selectedZone: params.bqvSelectedZone,
+			topDepthM: resolveDepthToMeters(params.bqvTopDepth, depthDisplay.unit, dept),
+			bottomDepthM: resolveDepthToMeters(params.bqvBottomDepth, depthDisplay.unit, dept),
+			depths: dept,
+			resolveZoneAtDepth: (d: number) => wellData.resolveZoneAtDepth(d)
+		});
+		const selectedFit = fitBqvCrossplot(rtArr, phiArr, vclArr, dept, selection.indices, m);
 		const defaultReferenceDepth = visibleIndices.reduce(
 			(maxDepth, index) =>
 				Number.isFinite(dept[index]) ? Math.max(maxDepth, dept[index]) : maxDepth,
@@ -441,7 +447,7 @@
 						params.bqvManualIntercept
 					)
 				: anchoredAutoFit;
-		return { allFit, fit, rtKey, phiKey, vclKey, m, referenceRw };
+		return { allFit, fit, selection, rtKey, phiKey, vclKey, m, referenceRw };
 	});
 
 	let bqvPlotSummary = $derived.by(() => {
@@ -453,6 +459,8 @@
 			minDepth: depths.length > 0 ? Math.min(...depths) : null,
 			maxDepth: depths.length > 0 ? Math.max(...depths) : null,
 			hasSelection: workbench.brushedDepthIndices.size > 0,
+			selectionSource: bqvPlotData.selection.source,
+			selectionLabel: bqvPlotData.selection.label,
 			fit: bqvPlotData.fit,
 			mode: workbench.saturationParams.bqvFitMode,
 			rw: bqvPlotData.referenceRw.rw,
@@ -462,6 +470,17 @@
 					: bqvPlotData.fit.slope * workbench.saturationParams.a
 		};
 	});
+
+	function pinBqvSelectionFromPlot() {
+		if (workbench.brushedDepthIndices.size === 0) return;
+		const visibleBrushed = wellData.visibleIndices.filter((idx) =>
+			workbench.brushedDepthIndices.has(idx)
+		);
+		if (visibleBrushed.length === 0) return;
+		workbench.saturationParams.bqvPinnedIndices = visibleBrushed;
+		workbench.saturationParams.bqvIntervalMode = 'selection';
+		workbench.setBrushedIndices([]);
+	}
 
 	/** Gamma-log fallback order used when no multi-log driver is selected. */
 	const GD_GAMMA_FALLBACKS = ['CGR', 'SGR', 'GR', 'GAMMA'];
@@ -5454,7 +5473,8 @@
 		}
 
 		if (effectiveMode === 'bqv') {
-			const { allFit, fit, rtKey, phiKey, vclKey, m } = bqvPlotData;
+			const { allFit, fit, selection, rtKey, phiKey, vclKey, m } = bqvPlotData;
+			const isSubset = selection.source !== 'all';
 			const xs = allFit.points.map((point) => point.x);
 			const ys = allFit.points.map((point) => point.y);
 			const depths = allFit.points.map((point) => point.depth);
@@ -5463,22 +5483,44 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'markers',
-				name: 'Log samples',
+				name: isSubset ? 'Other visible samples' : 'Log samples',
 				showlegend: false,
 				x: xs,
 				y: ys,
 				customdata: customIdx,
 				text: depths,
 				marker: {
-					size: 6,
-					color: '#2563EB',
-					opacity: 0.7,
-					line: { color: '#FFFFFF', width: 0.6 }
+					size: isSubset ? 5 : 6,
+					color: isSubset ? '#94A3B8' : '#2563EB',
+					opacity: isSubset ? 0.35 : 0.7,
+					line: { color: '#FFFFFF', width: isSubset ? 0.4 : 0.6 }
 				},
 				hovertemplate:
 					`Depth: %{text:.2f} m<br>${vclKey}/${phiKey}: %{x:.4f}<br>` +
 					`1/(${rtKey}·${phiKey}<sup>${m}</sup>): %{y:.4f} 1/ohm·m<extra></extra>`
 			});
+
+			if (isSubset && fit.points.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: selection.label,
+					showlegend: false,
+					x: fit.points.map((point) => point.x),
+					y: fit.points.map((point) => point.y),
+					customdata: fit.points.map((point) => point.index),
+					text: fit.points.map((point) => point.depth),
+					marker: {
+						size: 7,
+						color: selection.source === 'pinned' ? '#059669' : '#2563EB',
+						opacity: 0.88,
+						line: { color: '#FFFFFF', width: 0.7 }
+					},
+					hovertemplate:
+						`${selection.label}<br>Depth: %{text:.2f} m<br>${vclKey}/${phiKey}: %{x:.4f}<br>` +
+						`1/(${rtKey}·${phiKey}<sup>${m}</sup>): %{y:.4f} 1/ohm·m<extra></extra>`
+				});
+			}
 
 			if (fit.slope !== null && fit.intercept !== null) {
 				const { slope, intercept, r2 } = fit;
@@ -9144,6 +9186,13 @@
 			void workbench.saturationParams.bqvFitMode;
 			void workbench.saturationParams.bqvManualSlope;
 			void workbench.saturationParams.bqvManualIntercept;
+			void workbench.saturationParams.bqvIntervalMode;
+			void workbench.saturationParams.bqvSelectedZone;
+			void workbench.saturationParams.bqvTopDepth;
+			void workbench.saturationParams.bqvBottomDepth;
+			void workbench.saturationParams.bqvPinnedIndices;
+			void wellData.tops;
+			void depthDisplay.unit;
 		} else if (mode === 'pickett') {
 			void wellData.curves['PHIT'];
 			void wellData.curves['RT'];
@@ -10784,23 +10833,40 @@
 			<div class="flex flex-wrap items-center gap-x-1.5">
 				<strong class="text-slate-800">Fit interval:</strong>
 				<span>
-					{bqvPlotSummary.hasSelection ? 'Lasso selection' : 'All visible samples'} —
+					{bqvPlotSummary.selectionLabel} —
 					<strong>{bqvPlotSummary.fitCount}</strong> valid of {bqvPlotSummary.visibleCount}
 				</span>
 				{#if bqvPlotSummary.minDepth !== null && bqvPlotSummary.maxDepth !== null}
 					<span class="text-[var(--text-muted)]">
 						({fmtDepth(bqvPlotSummary.minDepth)}–{fmtDepth(bqvPlotSummary.maxDepth)})
 					</span>
-				{:else if bqvPlotSummary.hasSelection}
-					<span class="text-amber-800">No valid BQv points in this selection</span>
+				{:else if bqvPlotSummary.selectionSource !== 'all'}
+					<span class="text-amber-800">No valid BQv points in this interval</span>
 				{/if}
-				{#if bqvPlotSummary.hasSelection}
+				{#if bqvPlotSummary.hasSelection && (workbench.saturationParams.bqvIntervalMode ?? 'selection') === 'selection'}
+					<button
+						type="button"
+						disabled={bqvPlotSummary.fitCount < 2}
+						onclick={pinBqvSelectionFromPlot}
+						class="rounded-xs border border-blue-600 bg-blue-600 px-1.5 py-0 font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-45"
+						title="Lock BQv fit to these points and clear global selection"
+					>
+						Pin &amp; Clear Selection
+					</button>
 					<button
 						type="button"
 						onclick={() => workbench.setBrushedIndices([])}
 						class="font-semibold text-blue-700 hover:underline"
 					>
 						Clear selection
+					</button>
+				{:else if bqvPlotSummary.selectionSource === 'pinned'}
+					<button
+						type="button"
+						onclick={() => (workbench.saturationParams.bqvPinnedIndices = null)}
+						class="font-semibold text-emerald-700 hover:underline"
+					>
+						Unpin
 					</button>
 				{/if}
 			</div>

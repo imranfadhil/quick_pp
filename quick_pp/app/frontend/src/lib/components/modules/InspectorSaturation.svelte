@@ -6,11 +6,15 @@
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench, type FluidSwtOverride } from '$lib/state/workbench.svelte';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
 	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
-	import { calculateWaterLegCalibration } from '$lib/utils/waterLegCalibration';
+	import {
+		calculateWaterLegCalibration,
+		resolveDepthToMeters
+	} from '$lib/utils/waterLegCalibration';
 	import {
 		fillMissingCurve,
 		estimateTempAndRw,
@@ -18,7 +22,7 @@
 		fitBqvCrossplot,
 		fitBqvCrossplotLine,
 		fitBqvCrossplotWithFixedIntercept,
-		getBqvFitIndices
+		resolveBqvCalibrationIndices
 	} from '$lib/utils/saturation';
 
 	// Default reference depth is the bottom of the active filtered interval (or well max depth)
@@ -72,6 +76,20 @@
 			refDepth
 		);
 	});
+	let bqvCalibrationSelection = $derived.by(() => {
+		const sp = workbench.saturationParams;
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		return resolveBqvCalibrationIndices(wellData.visibleIndices, {
+			mode: sp.bqvIntervalMode ?? 'selection',
+			brushedIndices: workbench.brushedDepthIndices,
+			pinnedIndices: sp.bqvPinnedIndices,
+			selectedZone: sp.bqvSelectedZone,
+			topDepthM: resolveDepthToMeters(sp.bqvTopDepth, depthDisplay.unit, dept),
+			bottomDepthM: resolveDepthToMeters(sp.bqvBottomDepth, depthDisplay.unit, dept),
+			depths: dept,
+			resolveZoneAtDepth: (d: number) => wellData.resolveZoneAtDepth(d)
+		});
+	});
 	let bqvAutoFit = $derived.by(() => {
 		const rawRt = wellData.curves['RT'] ?? [];
 		const rawPhit = wellData.curves['PHIT'] ?? [];
@@ -86,7 +104,7 @@
 			useTs ? fillMissingCurve(phitSand, rawPhit) : rawPhit,
 			useTs ? fillMissingCurve(wellData.curves['VSH_DIS'], rawVclay) : rawVclay,
 			wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
-			getBqvFitIndices(wellData.visibleIndices, workbench.brushedDepthIndices),
+			bqvCalibrationSelection.indices,
 			workbench.saturationParams.m
 		);
 		const sp = workbench.saturationParams;
@@ -103,6 +121,21 @@
 				)
 			: bqvAutoFit
 	);
+	let bqvFitDepthRange = $derived.by(() => {
+		const pts = bqvFit.points;
+		if (pts.length === 0) return null;
+		let minD = Infinity;
+		let maxD = -Infinity;
+		for (const p of pts) {
+			if (p.depth < minD) minD = p.depth;
+			if (p.depth > maxD) maxD = p.depth;
+		}
+		if (!Number.isFinite(minD) || !Number.isFinite(maxD)) return null;
+		return {
+			min: depthFromMeters(minD, depthDisplay.unit),
+			max: depthFromMeters(maxD, depthDisplay.unit)
+		};
+	});
 	let crossplotCalibration = $derived.by(() => {
 		const fit = bqvFit;
 		if (fit.slope === null || fit.slope <= 0) return null;
@@ -115,22 +148,13 @@
 		const cec = (fit.slope * sp.a) / (b * sp.rhoDryClay);
 		return Number.isFinite(b) && b > 0 && Number.isFinite(cec) && cec > 0 ? { b, cec } : null;
 	});
-	let isCrossplotCalibrationStale = $derived.by(() => {
-		const sp = workbench.saturationParams;
-		if (sp.qvMethod !== 'crossplot') return false;
-		const fit = bqvFit;
-		return (
-			fit.slope === null ||
-			!crossplotCalibration ||
-			sp.bqvAppliedSlope === null ||
-			sp.bqvAppliedRefDepth === null ||
-			sp.bqvAppliedRhoClay === null ||
-			Math.abs(fit.slope - sp.bqvAppliedSlope) > Math.max(1e-6, Math.abs(fit.slope) * 1e-4) ||
-			Math.abs(refDepth - sp.bqvAppliedRefDepth) > 0.05 ||
-			Math.abs(sp.rhoDryClay - sp.bqvAppliedRhoClay) > 1e-6 ||
-			Math.abs(crossplotCalibration.cec - sp.cecClay) > 1e-4
-		);
-	});
+	let isCrossplotCecInRange = $derived(
+		Boolean(
+			crossplotCalibration &&
+				crossplotCalibration.cec >= 0.01 &&
+				crossplotCalibration.cec <= 1.5
+		)
+	);
 	const saturationModelLabels: Record<string, string> = {
 		archie: 'ARCHIE',
 		waxman_smits: 'WAXMAN-SMITS',
@@ -315,10 +339,18 @@
 
 	async function executeSaturation(persist: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
-		if (workbench.saturationParams.qvMethod === 'crossplot' && isCrossplotCalibrationStale) {
-			wellData.lastError =
-				'Apply the current BQv crossplot fit before calculating Waxman-Smits saturation.';
-			return;
+		const sp = workbench.saturationParams;
+		if (sp.method === 'waxman_smits' && sp.qvMethod === 'crossplot') {
+			if (bqvFit.slope === null || !crossplotCalibration || !isCrossplotCecInRange) {
+				wellData.lastError =
+					'Crossplot-calibrated CEC requires a valid BQv fit with implied CEC between 0.01 and 1.50 meq/g.';
+				return;
+			}
+			// Sync active crossplot calibration directly on Run — no separate Apply step required.
+			sp.cecClay = Number(crossplotCalibration.cec.toFixed(4));
+			sp.bqvAppliedSlope = bqvFit.slope;
+			sp.bqvAppliedRefDepth = refDepth;
+			sp.bqvAppliedRhoClay = sp.rhoDryClay;
 		}
 		const selectionIndices = wellData.getBrushedCalculationIndices();
 		if (selectionIndices && selectionIndices.size === 0) {
@@ -328,7 +360,6 @@
 		const selectionMode = selectionIndices !== null;
 		wellData.isCalculating = true;
 		wellData.lastError = null;
-		const sp = workbench.saturationParams;
 		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
 		const rtArr =
 			(!workbench.lithoParams.useEditedLogs ? wellData.curves['RT_ORI'] : undefined) ??
@@ -450,16 +481,49 @@
 		await wellData.saveModuleComputed('saturation', 'Saturation Saved ✓');
 	}
 
-	function applyCrossplotCalibration() {
-		const fit = bqvFit;
-		const calibration = crossplotCalibration;
-		if (fit.slope === null || !calibration) return;
+	function pinBqvSelection() {
+		if (workbench.brushedDepthIndices.size === 0) return;
+		const visibleBrushed = wellData.visibleIndices.filter((idx) =>
+			workbench.brushedDepthIndices.has(idx)
+		);
+		if (visibleBrushed.length === 0) return;
 		const sp = workbench.saturationParams;
-		sp.cecClay = Number(calibration.cec.toFixed(4));
-		sp.bqvAppliedSlope = fit.slope;
-		sp.bqvAppliedRefDepth = refDepth;
-		sp.bqvAppliedRhoClay = sp.rhoDryClay;
-		sp.qvMethod = 'crossplot';
+		sp.bqvPinnedIndices = visibleBrushed;
+		sp.bqvIntervalMode = 'selection';
+		// Clear global selection so Run computes saturation across the full interval with the pinned fit.
+		workbench.setBrushedIndices([]);
+	}
+
+	function captureSelectionToBqvDepthRange() {
+		if (workbench.brushedDepthIndices.size === 0) return;
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		let minD = Infinity;
+		let maxD = -Infinity;
+		for (const idx of wellData.visibleIndices) {
+			if (!workbench.brushedDepthIndices.has(idx)) continue;
+			const d = dept[idx];
+			if (typeof d === 'number' && Number.isFinite(d)) {
+				if (d < minD) minD = d;
+				if (d > maxD) maxD = d;
+			}
+		}
+		if (!Number.isFinite(minD) || !Number.isFinite(maxD)) return;
+		const sp = workbench.saturationParams;
+		const firstD = dept[0];
+		const lastD = dept[dept.length - 1];
+		const isCurveInFeet =
+			Number.isFinite(firstD) && Number.isFinite(lastD) && Math.min(firstD, lastD) > 5000;
+		const displayMin = isCurveInFeet ? minD : depthFromMeters(minD, depthDisplay.unit);
+		const displayMax = isCurveInFeet ? maxD : depthFromMeters(maxD, depthDisplay.unit);
+		sp.bqvTopDepth = Number(displayMin.toFixed(1));
+		sp.bqvBottomDepth = Number(displayMax.toFixed(1));
+		sp.bqvIntervalMode = 'depth';
+		workbench.setBrushedIndices([]);
+	}
+
+	function copyCrossplotCecToManual() {
+		if (!crossplotCalibration || !isCrossplotCecInRange) return;
+		workbench.saturationParams.cecClay = Number(crossplotCalibration.cec.toFixed(4));
 	}
 
 	function useManualBqvFit() {
@@ -1739,15 +1803,28 @@
 					/>
 				{:else if workbench.saturationParams.qvMethod === 'crossplot'}
 					<div
-						class="rounded-xs border border-blue-200 bg-blue-50/70 p-1.5 text-[10.5px] text-blue-950"
+						class="rounded-xs border p-1.5 text-[10.5px] {isCrossplotCecInRange
+							? 'border-blue-200 bg-blue-50/70 text-blue-950'
+							: 'border-amber-200 bg-amber-50/70 text-amber-950'}"
 					>
-						<div class="font-semibold">
-							Applied clay CEC: {workbench.saturationParams.cecClay.toFixed(4)} meq/g
+						<div class="flex items-center justify-between gap-2 font-semibold">
+							<span>Effective clay CEC (used on Run)</span>
+							<span class="mono-num">
+								{crossplotCalibration
+									? `${crossplotCalibration.cec.toFixed(4)} meq/g`
+									: '—'}
+							</span>
 						</div>
-						{#if isCrossplotCalibrationStale}
-							<div class="mt-0.5 text-amber-800">
-								The fit, reference depth, or clay density has changed. Apply the
-								current fit again before running saturation.
+						<div class="mt-0.5 text-[9.5px] opacity-85">
+							{bqvCalibrationSelection.label}{#if bqvFitDepthRange}
+								({bqvFitDepthRange.min.toFixed(1)}–{bqvFitDepthRange.max.toFixed(1)}
+								{depthDisplay.unit}){/if} · n = {bqvFit.points.length}{#if bqvFit.r2 !== null},
+								R² = {bqvFit.r2.toFixed(3)}{/if}
+						</div>
+						{#if bqvCalibrationSelection.source === 'brush' && workbench.useBrushedCalculationFilter}
+							<div class="mt-1 text-[9.5px] font-medium text-amber-800">
+								Tip: Pin this selection below to lock the calibration and run
+								saturation across the full interval.
 							</div>
 						{/if}
 					</div>
@@ -1773,12 +1850,169 @@
 				{/if}
 
 				<div
-					class="mt-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px] text-[var(--text-secondary)]"
+					class="mt-1 space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px] text-[var(--text-secondary)]"
 				>
-					<div class="mb-1 flex items-center justify-between gap-2">
+					<!-- Calibration Interval Selector -->
+					<div class="flex items-center justify-between gap-1.5">
 						<span class="font-semibold text-[var(--text-primary)]"
-							>Fit interval and line</span
+							>Calibration Interval</span
 						>
+						<div
+							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[9.5px]"
+						>
+							{#each [
+								['selection', 'Selection'],
+								['zone', 'By Zone'],
+								['depth', 'By Depth MD']
+							] as const as [modeKey, modeLbl]}
+								<button
+									type="button"
+									class="rounded-xs px-1.5 py-0.5 font-medium transition-colors {(workbench
+										.saturationParams.bqvIntervalMode ?? 'selection') === modeKey
+										? 'bg-blue-600 text-white'
+										: 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+									onclick={() =>
+										(workbench.saturationParams.bqvIntervalMode = modeKey)}
+								>
+									{modeLbl}
+								</button>
+							{/each}
+						</div>
+					</div>
+
+					{#if (workbench.saturationParams.bqvIntervalMode ?? 'selection') === 'selection'}
+						{#if workbench.brushedDepthIndices.size > 0}
+							<div
+								class="flex items-center justify-between gap-2 rounded-xs border border-blue-200 bg-blue-50/70 px-1.5 py-1 text-[10px] text-blue-950"
+							>
+								<span>
+									Live selection:
+									<strong class="mono-num">{bqvFit.points.length}</strong> valid
+									pts{#if bqvFitDepthRange}
+										({bqvFitDepthRange.min.toFixed(1)}–{bqvFitDepthRange.max.toFixed(
+											1
+										)}
+										{depthDisplay.unit}){/if}
+								</span>
+								<button
+									type="button"
+									disabled={bqvFit.points.length < 2}
+									onclick={pinBqvSelection}
+									title="Lock the BQv calibration to these samples and clear the global interval selection so Run applies to the whole well"
+									class="shrink-0 rounded-xs border border-blue-600 bg-blue-600 px-1.5 py-0.5 text-[9.5px] font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-45"
+								>
+									Pin &amp; Clear Selection
+								</button>
+							</div>
+						{:else if workbench.saturationParams.bqvPinnedIndices?.length}
+							<div
+								class="flex items-center justify-between gap-2 rounded-xs border border-emerald-200 bg-emerald-50/70 px-1.5 py-1 text-[10px] text-emerald-950"
+							>
+								<span>
+									Pinned calibration:
+									<strong class="mono-num">{bqvFit.points.length}</strong> pts{#if bqvFitDepthRange}
+										({bqvFitDepthRange.min.toFixed(1)}–{bqvFitDepthRange.max.toFixed(
+											1
+										)}
+										{depthDisplay.unit}){/if}
+								</span>
+								<button
+									type="button"
+									onclick={() =>
+										(workbench.saturationParams.bqvPinnedIndices = null)}
+									title="Unpin selection and revert calibration to all visible samples"
+									class="shrink-0 font-semibold text-emerald-800 hover:underline"
+								>
+									Unpin
+								</button>
+							</div>
+						{:else}
+							<div class="text-[9.5px] text-[var(--text-muted)]">
+								Using all visible samples. Drag <strong>Select Interval</strong> on
+								water-bearing sand (or lasso on the BQv plot) and click
+								<strong>Pin &amp; Clear Selection</strong> to lock the fit while
+								running saturation on the full well.
+							</div>
+						{/if}
+					{:else if workbench.saturationParams.bqvIntervalMode === 'zone'}
+						<label class="block space-y-0.5">
+							<span class="block text-[9.5px] text-[var(--text-muted)]"
+								>Water-Bearing Zone / Formation</span
+							>
+							<select
+								class="w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-1 text-[11px] text-[var(--text-primary)] focus:outline-hidden"
+								bind:value={workbench.saturationParams.bqvSelectedZone}
+							>
+								<option value={null}>-- All Visible Samples --</option>
+								{#each availableZoneNames as zName}
+									<option value={zName}>{zName}</option>
+								{/each}
+							</select>
+						</label>
+					{:else}
+						<div class="space-y-1">
+							<div class="grid grid-cols-2 gap-1.5">
+								<label class="block">
+									<span class="block text-[9.5px] text-[var(--text-muted)]"
+										>Top Depth ({depthDisplay.unit})</span
+									>
+									<input
+										type="number"
+										step="0.5"
+										class="mono-num w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)]"
+										placeholder="e.g. 2400"
+										bind:value={workbench.saturationParams.bqvTopDepth}
+									/>
+								</label>
+								<label class="block">
+									<span class="block text-[9.5px] text-[var(--text-muted)]"
+										>Bottom Depth ({depthDisplay.unit})</span
+									>
+									<input
+										type="number"
+										step="0.5"
+										class="mono-num w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)]"
+										placeholder="e.g. 2500"
+										bind:value={workbench.saturationParams.bqvBottomDepth}
+									/>
+								</label>
+							</div>
+							<div class="flex items-center justify-between gap-2">
+								{#if workbench.brushedDepthIndices.size > 0}
+									<button
+										type="button"
+										onclick={captureSelectionToBqvDepthRange}
+										title="Populate Top and Bottom MD from the current interval selection and clear the global selection"
+										class="rounded-xs border border-blue-300 bg-blue-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-800 hover:bg-blue-100"
+									>
+										← Use Selected Interval
+									</button>
+								{:else}
+									<span class="text-[9.5px] text-[var(--text-muted)]"
+										>Leave blank to fit all visible depths.</span
+									>
+								{/if}
+								{#if workbench.saturationParams.bqvTopDepth !== null || workbench.saturationParams.bqvBottomDepth !== null}
+									<button
+										type="button"
+										onclick={() => {
+											workbench.saturationParams.bqvTopDepth = null;
+											workbench.saturationParams.bqvBottomDepth = null;
+										}}
+										class="text-[9.5px] font-semibold text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:underline"
+									>
+										Clear range
+									</button>
+								{/if}
+							</div>
+						</div>
+					{/if}
+
+					<!-- Fit Mode & Metrics -->
+					<div
+						class="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-1.5"
+					>
+						<span class="font-semibold text-[var(--text-primary)]">Fit line</span>
 						<div class="flex items-center gap-1">
 							<button
 								type="button"
@@ -1843,36 +2077,44 @@
 								CEC.
 							{/if}
 						{:else}
-							Select an interval with at least two valid crossplot samples and a
-							positive fitted slope.
+							Select a calibration interval with at least two valid crossplot samples
+							and a positive fitted slope.
 						{/if}
 					</div>
-					<div class="mt-1 flex items-start justify-between gap-2">
+					<div class="flex items-start justify-between gap-2">
 						<span class="text-[9.5px]">
-							Lasso water-bearing and clean-shale samples on the BQv plot; depth/zone
-							filters also constrain the interval. Autofit fixes the intercept at
-							1/(a·Rw) from the active Rw source and optimizes slope only. Manual mode
-							lets you edit both; neither mode changes the configured Rw.
+							Autofit fixes the intercept at 1/(a·Rw) from the active Rw source and
+							optimizes slope only. Manual mode lets you edit both; neither mode
+							changes the configured Rw.
 						</span>
-						<button
-							type="button"
-							disabled={!bqvFit ||
-								!crossplotCalibration ||
-								crossplotCalibration.cec < 0.01 ||
-								crossplotCalibration.cec > 1.5}
-							onclick={applyCrossplotCalibration}
-							class="shrink-0 rounded-xs border border-blue-300 bg-white px-1.5 py-0.5 font-semibold text-blue-800 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-45"
-							title="Apply BQv slope as effective CEC at the reference depth"
-						>
-							Apply fit
-						</button>
+						{#if workbench.saturationParams.qvMethod === 'cec'}
+							<button
+								type="button"
+								disabled={!isCrossplotCecInRange}
+								onclick={copyCrossplotCecToManual}
+								class="shrink-0 rounded-xs border border-blue-300 bg-white px-1.5 py-0.5 font-semibold text-blue-800 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-45"
+								title="Copy the crossplot-implied CEC into the manual Clay CEC field"
+							>
+								Copy CEC
+							</button>
+						{/if}
 					</div>
-					{#if crossplotCalibration && (crossplotCalibration.cec < 0.01 || crossplotCalibration.cec > 1.5)}
-						<div class="mt-1 text-[var(--status-error)]">
+					{#if crossplotCalibration && !isCrossplotCecInRange}
+						<div class="text-[var(--status-error)]">
 							Implied CEC is outside the supported 0.01–1.5 meq/g range; adjust the
-							fit interval or reference depth.
+							calibration interval or reference depth.
 						</div>
 					{/if}
+					<button
+						type="button"
+						class="w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+						title="Switch right panel to the BQv Clay Conductivity crossplot"
+						onclick={() => {
+							workbench.crossplotTemplateOverride = 'bqv';
+						}}
+					>
+						📈 View BQv Crossplot
+					</button>
 				</div>
 			</ParameterSection>
 		{/if}

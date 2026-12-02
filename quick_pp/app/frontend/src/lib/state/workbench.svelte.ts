@@ -272,6 +272,11 @@ export interface SaturationModelParams {
 	bqvManualSlope: number;
 	bqvManualIntercept: number;
 	bqvReferenceDepth: number | null;
+	bqvIntervalMode: 'selection' | 'zone' | 'depth';
+	bqvSelectedZone: string | null;
+	bqvTopDepth: number | null;
+	bqvBottomDepth: number | null;
+	bqvPinnedIndices: number[] | null;
 	bqvAppliedSlope: number | null;
 	bqvAppliedRefDepth: number | null;
 	bqvAppliedRhoClay: number | null;
@@ -1165,6 +1170,11 @@ class WorkbenchState {
 		bqvManualSlope: 0.1,
 		bqvManualIntercept: 0,
 		bqvReferenceDepth: null,
+		bqvIntervalMode: 'selection',
+		bqvSelectedZone: null,
+		bqvTopDepth: null,
+		bqvBottomDepth: null,
+		bqvPinnedIndices: null,
 		bqvAppliedSlope: null,
 		bqvAppliedRefDepth: null,
 		bqvAppliedRhoClay: null,
