@@ -242,9 +242,12 @@ class FptState {
 	statusMsg = $state<string | null>(null);
 	lastApplied = $state<string | null>(null);
 	settingsLoadedKey = $state<string>('');
+	/** Bumped whenever FPT point assignments or saved settings change so well-log overlays refresh. */
+	overlayRevision = $state<number>(0);
 
 	private analyzeSeq = 0;
 	private sessionDrafts = new Map<string, Record<string, any>>();
+	private overlayCache = new Map<string, FptResult | null>();
 
 	pendingCount = $derived(Object.keys(this.pointEdits).length);
 	selectedSet = $derived(new Set(this.selectedIds));
@@ -955,6 +958,8 @@ class FptState {
 		try {
 			const res = await patchJson<{ updated: number }>(`${base}/points`, { updates });
 			this.pointEdits = {};
+			this.overlayCache.clear();
+			this.overlayRevision++;
 			this.statusMsg = `Saved ${res.updated} point assignment(s) ✓`;
 			await this.analyze();
 			void projectData.refreshSummary(workbench.projectId);
@@ -1156,6 +1161,8 @@ class FptState {
 			const loadedId = `${pid}|${key}`;
 			this.settingsLoadedKey = loadedId;
 			this.sessionDrafts.set(`${pid}|${this.wellScopeKey()}`, snap);
+			this.overlayCache.clear();
+			this.overlayRevision++;
 			if (res?.module_params) projectData.projectModuleParams = res.module_params;
 			this.statusMsg = `FPT settings saved for ${label} ✓`;
 		} catch (e: any) {
@@ -1166,11 +1173,151 @@ class FptState {
 	reset(): void {
 		this.analyzeSeq++;
 		this.sessionDrafts.clear();
+		this.overlayCache.clear();
 		this.result = null;
 		this.pointEdits = {};
 		this.resetInterpretationState();
 		this.statusMsg = null;
 		this.settingsLoadedKey = '';
+	}
+
+	/**
+	 * Fetch a cached FPT analysis for the single-well LogTrackCanvas overlay without mutating
+	 * the Multi-Well FPT workbench state. Uses saved `module_params.fpt` (or in-session draft)
+	 * matching either the single well (`scope === 'well'`) or field-wide (`scope === 'field'`).
+	 */
+	async fetchOverlayAnalysis(
+		wellName: string | null,
+		scope: 'well' | 'field',
+		depthUnit: FptDepthUnit
+	): Promise<FptResult | null> {
+		const base = this.base();
+		const pid = workbench.projectId;
+		if (!base || !pid) return null;
+		if (scope === 'well' && !wellName) return null;
+
+		const targetWells = scope === 'well' && wellName ? [wellName] : null;
+		const wKey = this.wellScopeKey(targetWells);
+		const modMap = (projectData.projectModuleParams as any)?.fpt;
+		const modSig = modMap ? Object.keys(modMap).sort().join(',') : '';
+		const cacheKey = `${pid}|${wKey}|${depthUnit}|${this.overlayRevision}|${modSig}`;
+		if (this.overlayCache.has(cacheKey)) {
+			return this.overlayCache.get(cacheKey) ?? null;
+		}
+
+		// Resolve saved settings or active session draft for this exact well / field scope
+		const draft = this.sessionDrafts.get(`${pid}|${wKey}`);
+		const saved = this.resolveScopedSavedEntry(modMap, targetWells, null)?.entry?.params;
+		const params: Record<string, any> = draft ?? saved ?? {};
+
+		const pu: FptPressureUnit = params.pressureUnit || this.pressureUnit || 'psi';
+		const method: FptMethod = params.method || 'ols';
+		const groupZones = typeof params.groupZones === 'boolean' ? params.groupZones : true;
+		const excessRefMode: FptExcessRefMode =
+			params.excessRefMode === 'per_group' ? 'per_group' : 'shared';
+		const sharedRegionalWater = Boolean(params.sharedRegionalWater);
+		const allowedFluids: FptPhase[] =
+			Array.isArray(params.allowedFluids) && params.allowedFluids.length > 0
+				? params.allowedFluids
+				: ['GAS', 'OIL', 'WATER'];
+
+		const allowedFluidsByZone: Record<string, FptPhase[]> = {};
+		if (params.allowedFluidsByZone && typeof params.allowedFluidsByZone === 'object') {
+			for (const [z, fls] of Object.entries(params.allowedFluidsByZone)) {
+				if (z && Array.isArray(fls) && fls.length > 0) {
+					allowedFluidsByZone[z] = fls as FptPhase[];
+				}
+			}
+		}
+
+		const zoneGroupsPayload = Array.isArray(params.zoneGroups)
+			? params.zoneGroups
+					.filter(
+						(g: any) =>
+							g &&
+							typeof g.name === 'string' &&
+							g.name.trim() &&
+							Array.isArray(g.zones) &&
+							g.zones.length > 0
+					)
+					.map((g: any) => {
+						const name = String(g.name).trim();
+						const flKey = this.findKeyCI(allowedFluidsByZone, name);
+						const explicitFluids = flKey ? allowedFluidsByZone[flKey] : undefined;
+						return {
+							name,
+							zones: g.zones.map((z: any) => String(z).trim()).filter(Boolean),
+							...(explicitFluids?.length ? { allowed_fluids: [...explicitFluids] } : {})
+						};
+					})
+			: [];
+
+		const buildOv = (ovRec: Record<string, any> | undefined): Record<string, any> => {
+			const out: Record<string, any> = {};
+			if (!ovRec || typeof ovRec !== 'object') return out;
+			for (const ph of FPT_PHASES) {
+				const ov = ovRec[ph];
+				if (!ov?.enabled || ov.density === null || !Number.isFinite(Number(ov.density))) {
+					continue;
+				}
+				const entry: Record<string, any> = { density_gcc: Number(ov.density) };
+				if (
+					ov.mode === 'anchor' &&
+					ov.anchorTvdss !== null &&
+					ov.anchorPressure !== null &&
+					Number.isFinite(Number(ov.anchorTvdss)) &&
+					Number.isFinite(Number(ov.anchorPressure))
+				) {
+					entry.anchor_tvdss = Number(ov.anchorTvdss);
+					entry.anchor_pressure = Number(ov.anchorPressure);
+				}
+				out[ph] = entry;
+			}
+			return out;
+		};
+
+		const overridesByZone: Record<string, Record<string, any>> = {};
+		if (params.overridesByZone && typeof params.overridesByZone === 'object') {
+			for (const [z, ovMap] of Object.entries(params.overridesByZone)) {
+				const built = buildOv(ovMap as Record<string, any>);
+				if (Object.keys(built).length > 0) overridesByZone[z] = built;
+			}
+		}
+
+		const body: Record<string, any> = {
+			well_names: targetWells,
+			zones: null,
+			active_zone: null,
+			group_by_zone: groupZones,
+			zone_groups: zoneGroupsPayload.length > 0 ? zoneGroupsPayload : null,
+			pressure_unit: pu,
+			depth_unit: depthUnit,
+			regression_method: method,
+			manual_overrides: buildOv(params.overrides),
+			overrides_by_zone: overridesByZone,
+			n_simulations: 500,
+			allowed_fluids: allowedFluids,
+			allowed_fluids_by_zone:
+				Object.keys(allowedFluidsByZone).length > 0 ? allowedFluidsByZone : null,
+			excess_reference_mode: excessRefMode,
+			shared_regional_water: sharedRegionalWater,
+			ref_water_gradient:
+				params.refDensity !== null &&
+				params.refDensity !== undefined &&
+				Number.isFinite(Number(params.refDensity))
+					? densityToGradient(Number(params.refDensity), pu, depthUnit)
+					: null
+		};
+
+		try {
+			const res = await postJson<FptResult>(`${base}/analyze`, body);
+			this.overlayCache.set(cacheKey, res);
+			return res;
+		} catch {
+			// Well has no FPT points or analysis unavailable — cache null quietly
+			this.overlayCache.set(cacheKey, null);
+			return null;
+		}
 	}
 
 	/** Lightweight points listing (no analysis) — used for counts. */

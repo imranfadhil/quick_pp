@@ -29,12 +29,25 @@
 	import {
 		POROSITY_TRACK_RANGE,
 		RHOB_SCALES,
-		TRACK_LAYOUT,
+		getTrackLayout,
 		buildCaliBsFillSeries,
 		caliInToTrack1X,
 		rhobToTrack3X,
 		type RhobScalePreset
 	} from '$lib/utils/trackLayout';
+	import {
+		fpt,
+		FPT_FLUID_COLORS,
+		type FptPhase,
+		type FptResult
+	} from '$lib/state/fpt.svelte';
+	import {
+		buildFptTrackPlotItems,
+		computeFptTrackXRange,
+		lookupFptAtCursorDepth,
+		type FptOverlayScope,
+		type FptTrackMode
+	} from '$lib/utils/fptLogTrack';
 	import WellPlotExportPanel from './WellPlotExportPanel.svelte';
 	import quickPpLogo from '$lib/assets/logo.png';
 	import { authState } from '$lib/state/auth.svelte';
@@ -82,6 +95,22 @@
 		PlotlyLib.relayout(plotContainer, {
 			'yaxis.tickvals': tickvals,
 			'yaxis.ticktext': ticktext
+		});
+	}
+
+	function updateFptAxisRange(range: [number, number]) {
+		if (!plotContainer || !PlotlyLib || !fptTrackVisible || !fptOverlayResult) return;
+		const nextX = computeFptTrackXRange(
+			fptOverlayResult,
+			fptTrackMode,
+			range,
+			effectiveDepthIndex,
+			mdToTvdss,
+			tvdssToMd,
+			fptOverlayScope === 'well' ? workbench.wellId : null
+		);
+		PlotlyLib.relayout(plotContainer, {
+			'xaxis9.range': nextX
 		});
 	}
 	// Depth index mode ('MD' vs 'TVDSS') and dual-depth track display
@@ -296,6 +325,68 @@
 	let showFluidInPore = $state(true);
 	let showEnvCorrections = $state(true);
 	let showMobility = $state(true);
+	let showFptTrack = $state(true);
+	let fptTrackMode = $state<FptTrackMode>('excess');
+	let fptOverlayScope = $state<FptOverlayScope>('well');
+	let showFptContacts = $state(true);
+	let fptOverlayResult = $state<FptResult | null>(null);
+	let fptOverlayLoading = $state(false);
+
+	let projectHasAnyFpt = $derived(
+		wellData.pressureTests.length > 0 ||
+			projectData.wells.some((w: any) => Number(w?.pressure_test_count ?? 0) > 0)
+	);
+	let fptTrackVisible = $derived(
+		showFptTrack &&
+			(wellData.pressureTests.length > 0 ||
+				(fptOverlayScope === 'field' && (fptOverlayResult?.points?.length ?? 0) > 0))
+	);
+	let trackLayout = $derived(getTrackLayout(fptTrackVisible));
+
+	let fptOverlaySeq = 0;
+	$effect(() => {
+		const pid = workbench.projectId;
+		const wellId = workbench.wellId;
+		const ptCount = wellData.pressureTests.length;
+		const du = depthDisplay.unit;
+		const scope = fptOverlayScope;
+		const rev = fpt.overlayRevision;
+		const _modParams = projectData.projectModuleParams;
+		const enabled = showFptTrack;
+		void rev;
+		void _modParams;
+
+		if (!pid || !enabled || (scope === 'well' && ptCount === 0)) {
+			fptOverlaySeq++;
+			fptOverlayResult = null;
+			fptOverlayLoading = false;
+			return;
+		}
+		const seq = ++fptOverlaySeq;
+		fptOverlayLoading = true;
+		untrack(() => {
+			void fpt.fetchOverlayAnalysis(wellId, scope, du).then((res) => {
+				if (seq !== fptOverlaySeq) return;
+				fptOverlayResult = res;
+				fptOverlayLoading = false;
+			});
+		});
+	});
+
+	let fptXRangeDisplay = $derived.by<[number, number]>(() => {
+		if (!fptOverlayResult) {
+			return fptTrackMode === 'excess' ? [-100, 100] : [0, 5000];
+		}
+		return computeFptTrackXRange(
+			fptOverlayResult,
+			fptTrackMode,
+			yRange,
+			effectiveDepthIndex,
+			mdToTvdss,
+			tvdssToMd,
+			fptOverlayScope === 'well' ? workbench.wellId : null
+		);
+	});
 	let rhobScale = $state<RhobScalePreset>('standard');
 	let activeRhobScale = $derived(RHOB_SCALES[rhobScale]);
 	function toggleRhobScale() {
@@ -3495,6 +3586,37 @@
 			fixedrange: true
 		};
 
+		// Track 9 (xaxis9): Formation Pressure Test (FPT) track placed right next to PERM / Mobility
+		let fptAxisConfig: any = null;
+		if (fptTrackVisible && fptOverlayResult && trackLayout.fpt) {
+			const logDepthsArr = (wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? []) as number[];
+			const fptBuild = buildFptTrackPlotItems({
+				res: fptOverlayResult,
+				mode: fptTrackMode,
+				depthIndex: effectiveDepthIndex,
+				visibleDepthRangeM: currentYRange,
+				fptDomain: trackLayout.fpt.domain,
+				activeWellName: workbench.wellId,
+				scope: fptOverlayScope,
+				showFullWidthContacts: showFptContacts,
+				showHydrostatic: fpt.showHydrostaticLine,
+				hydrostaticDensity: fpt.hydrostaticDensity,
+				mdToTvdss,
+				tvdssToMd,
+				formatDepth: (depthM) => formatLogDepth(depthM, 1),
+				logDepths: logDepthsArr,
+				logCurves: wellData.curves
+			});
+			traces.push(...fptBuild.traces);
+			shapes.push(...fptBuild.shapes);
+			annotations.push(...fptBuild.annotations);
+			fptAxisConfig = {
+				...axisCommon,
+				domain: trackLayout.fpt.domain,
+				range: fptBuild.xRange
+			};
+		}
+
 		const layout: any = {
 			autosize: true,
 			margin: { l: depthGutterWidth, r: 8, t: 6, b: 8, autoexpand: false },
@@ -3520,13 +3642,13 @@
 			},
 			xaxis: {
 				...axisCommon,
-				domain: TRACK_LAYOUT.gr.domain,
+				domain: trackLayout.gr.domain,
 				range: [0, 200],
 				dtick: 50
 			},
 			xaxis2: {
 				...axisCommon,
-				domain: TRACK_LAYOUT.res.domain,
+				domain: trackLayout.res.domain,
 				type: 'log',
 				range: [Math.log10(0.2), Math.log10(2000)],
 				dtick: 1,
@@ -3541,13 +3663,13 @@
 			},
 			xaxis3: {
 				...axisCommon,
-				domain: TRACK_LAYOUT.porLogs.domain,
+				domain: trackLayout.porLogs.domain,
 				range: [0.45, -0.15],
 				dtick: 0.15
 			},
 			xaxis4: {
 				...axisCommon,
-				domain: TRACK_LAYOUT.litho.domain,
+				domain: trackLayout.litho.domain,
 				range: [0, 1],
 				dtick: 0.25
 			},
@@ -3555,13 +3677,13 @@
 			// track stretched porosity x2 so it could share a single 0 -> 1 axis.
 			xaxis5: {
 				...axisCommon,
-				domain: TRACK_LAYOUT.porosity.domain,
+				domain: trackLayout.porosity.domain,
 				range: [POROSITY_TRACK_RANGE[0], POROSITY_TRACK_RANGE[1]],
 				dtick: 0.1
 			},
 			xaxis6: {
 				...axisCommon,
-				domain: TRACK_LAYOUT.perm.domain,
+				domain: trackLayout.perm.domain,
 				type: 'log',
 				range: PERMEABILITY_TRACK_RANGE.map(Math.log10),
 				dtick: 1,
@@ -3576,17 +3698,18 @@
 			},
 			xaxis7: {
 				...axisCommon,
-				domain: TRACK_LAYOUT.drt.domain,
+				domain: trackLayout.drt.domain,
 				range: [0, 1],
 				showgrid: false,
 				zeroline: false
 			},
 			xaxis8: {
 				...axisCommon,
-				domain: TRACK_LAYOUT.sat.domain,
+				domain: trackLayout.sat.domain,
 				range: [1, 0],
 				dtick: 0.25
-			}
+			},
+			...(fptAxisConfig ? { xaxis9: fptAxisConfig } : {})
 		};
 
 		return { traces, layout };
@@ -3771,6 +3894,13 @@
 			showEnvCorrections,
 			showMobility,
 			mobilityData,
+			fptTrackVisible,
+			fptOverlayResult,
+			fptTrackMode,
+			fptOverlayScope,
+			showFptContacts,
+			fpt.showHydrostaticLine,
+			fpt.hydrostaticDensity,
 			depthDisplay.unit,
 			effectiveDepthIndex,
 			showDualDepth,
@@ -3928,7 +4058,12 @@
 						});
 						(plotContainer as any).on('plotly_relayout', (ev: any) => {
 							cancelAnimationFrame(relayoutRaf);
-							if (ev?.['yaxis.tickvals'] !== undefined) return;
+							if (
+								ev?.['yaxis.tickvals'] !== undefined ||
+								ev?.['xaxis9.range'] !== undefined
+							) {
+								return;
+							}
 							const nextRange = extractRelayoutRange(ev);
 							if (
 								nextRange &&
@@ -3937,6 +4072,7 @@
 							) {
 								yRange = [nextRange[0], nextRange[1]];
 								updateDepthTicks(yRange);
+								updateFptAxisRange(yRange);
 							}
 							relayoutRaf = requestAnimationFrame(() => {
 								syncPlotBounds();
@@ -4595,6 +4731,32 @@
 	}
 
 	let readout = $derived(wellData.getReadoutAtDepth(activeInspectionDepth));
+	let fptCursorInfo = $derived.by(() => {
+		if (!fptTrackVisible || !fptOverlayResult || !showInspectionLine || activeInspectionDepth === null) {
+			return null;
+		}
+		const cursorPlotD =
+			effectiveDepthIndex === 'TVDSS'
+				? mdToTvdss(activeInspectionDepth)
+				: activeInspectionDepth;
+		const curLogFluid: FptPhase | null =
+			readout.GAS_FLAG !== null && readout.GAS_FLAG !== undefined && readout.GAS_FLAG > 0
+				? 'GAS'
+				: readout.OIL_FLAG !== null && readout.OIL_FLAG !== undefined && readout.OIL_FLAG > 0
+					? 'OIL'
+					: readout.SWT !== null && readout.SWT !== undefined && readout.SWT >= 0.7
+						? 'WATER'
+						: null;
+		return lookupFptAtCursorDepth(
+			cursorPlotD,
+			fptOverlayResult,
+			effectiveDepthIndex,
+			workbench.wellId,
+			mdToTvdss,
+			tvdssToMd,
+			curLogFluid
+		);
+	});
 
 	let inspectionPct = $derived(
 		showInspectionLine && activeInspectionDepth !== null
@@ -4872,6 +5034,37 @@
 					<span class="font-medium text-sky-700 dark:text-sky-400">Fluid</span>
 				</label>
 			{/if}
+			{#if projectHasAnyFpt}
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
+					title="Show or hide Formation Pressure Test (FPT) track next to Permeability/Mobility"
+				>
+					<input
+						type="checkbox"
+						bind:checked={showFptTrack}
+						onchange={() => {
+							if (showFptTrack && wellData.pressureTests.length === 0) {
+								fptOverlayScope = 'field';
+							}
+						}}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-blue-600 focus:ring-0"
+					/>
+					<span class="font-medium text-blue-700 dark:text-blue-400">FPT</span>
+				</label>
+			{/if}
+			{#if fptTrackVisible}
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
+					title="Show full-width FPT contact lines (GOC / OWC / GWC) and P10–P90 bands across all tracks"
+				>
+					<input
+						type="checkbox"
+						bind:checked={showFptContacts}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-sky-600 focus:ring-0"
+					/>
+					<span class="font-medium text-sky-700 dark:text-sky-400">FPT Contacts</span>
+				</label>
+			{/if}
 			{#if wellData.contacts.length > 0}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
@@ -5024,7 +5217,7 @@
 		<div style="height: {trackHeaderHeight}px;" class="relative flex w-full">
 			<!-- Track 1: GR (0 - 200 gAPI) & right-half CALI / BS (6 - 16 in) -->
 			<div
-				style="left: {TRACK_LAYOUT.gr.left}%; width: {TRACK_LAYOUT.gr.width}%;"
+				style="left: {trackLayout.gr.left}%; width: {trackLayout.gr.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				{#if hasCali || hasBs || hasBadhole}
@@ -5133,7 +5326,7 @@
 
 			<!-- Track 2: RT, RM, RS, RXO (0.2 - 2000 ohm.m, 4-decade log scale) -->
 			<div
-				style="left: {TRACK_LAYOUT.res.left}%; width: {TRACK_LAYOUT.res.width}%;"
+				style="left: {trackLayout.res.left}%; width: {trackLayout.res.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				{#if hasRt || (!hasRm && !hasRs && !hasRxo && !(showEnvCorrections && hasRxoEst))}
@@ -5297,7 +5490,7 @@
 
 			<!-- Track 3: Vertically Stacked RHOB, RHOB_DEN_CORR, NPHI, DTC, PEF, DRHO (present curves only) -->
 			<div
-				style="left: {TRACK_LAYOUT.porLogs.left}%; width: {TRACK_LAYOUT.porLogs.width}%;"
+				style="left: {trackLayout.porLogs.left}%; width: {trackLayout.porLogs.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				{#if hasRhob || hasRhobDenCorr || (!hasNphi && !(hasDtc && showDtc) && !hasPef && !hasDrho)}
@@ -5428,7 +5621,7 @@
 
 			<!-- Track 4: LITH (0 -> 1 v/v matrix) + kerogen TOC overlay -->
 			<div
-				style="left: {TRACK_LAYOUT.litho.left}%; width: {TRACK_LAYOUT.litho.width}%;"
+				style="left: {trackLayout.litho.left}%; width: {trackLayout.litho.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				{#if tsOverlayActive}
@@ -5573,7 +5766,7 @@
 			</div>
 			<!-- Track 5: PHIT / PHIE / CORE (0 -> 0.5 v/v true scale, present curves only) -->
 			<div
-				style="left: {TRACK_LAYOUT.porosity.left}%; width: {TRACK_LAYOUT.porosity.width}%;"
+				style="left: {trackLayout.porosity.left}%; width: {trackLayout.porosity.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				<div
@@ -5635,7 +5828,7 @@
 
 			<!-- Track 6: PERM & PERM_TRANS (0.01 - 10000 mD, 6-decade log scale) -->
 			<div
-				style="left: {TRACK_LAYOUT.perm.left}%; width: {TRACK_LAYOUT.perm.width}%;"
+				style="left: {trackLayout.perm.left}%; width: {trackLayout.perm.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				<div
@@ -5692,9 +5885,96 @@
 				</div>
 			</div>
 
+			<!-- Track 6B: FPT Formation / Excess Pressure, Gradients & Contacts (next to PERM/Mobility) -->
+			{#if fptTrackVisible && trackLayout.fpt}
+				{@const fptPu = fptOverlayResult?.units?.pressure ?? fpt.pressureUnit}
+				{@const xLo = fptXRangeDisplay[0]}
+				{@const xHi = fptXRangeDisplay[1]}
+				{@const xMid = 0.5 * (xLo + xHi)}
+				<div
+					style="left: {trackLayout.fpt.left}%; width: {trackLayout.fpt.width}%;"
+					class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 bg-sky-50/25 px-1 py-0.5"
+				>
+					<div class="flex items-center justify-between gap-0.5 whitespace-nowrap">
+						<span class="font-sans text-[8px] font-bold text-sky-900">
+							FPT {fptTrackMode === 'excess' ? 'EXC' : 'P'} ({fptPu})
+						</span>
+						<div class="flex items-center gap-0.5 text-[7px]">
+							<button
+								type="button"
+								onclick={() =>
+									(fptTrackMode =
+										fptTrackMode === 'excess' ? 'pressure' : 'excess')}
+								class="rounded-2xs border border-sky-300 bg-white px-1 py-0 font-semibold text-sky-800 hover:bg-sky-100"
+								title="Switch between Excess Pressure (best gradient separation) and Formation Pressure"
+							>
+								{fptTrackMode === 'excess' ? 'Exc' : 'P'}
+							</button>
+							<button
+								type="button"
+								onclick={() =>
+									(fptOverlayScope =
+										fptOverlayScope === 'well' ? 'field' : 'well')}
+								class="rounded-2xs border px-1 py-0 font-semibold {fptOverlayScope ===
+								'field'
+									? 'border-indigo-400 bg-indigo-50 text-indigo-800'
+									: 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'}"
+								title={fptOverlayScope === 'well'
+									? 'Showing this well FPT analysis — click to overlay Field-wide gradients & offset wells'
+									: 'Showing Field-wide FPT analysis + offset wells — click to show this well only'}
+							>
+								{fptOverlayScope === 'well' ? 'Well' : 'Field'}
+							</button>
+						</div>
+					</div>
+					<div
+						class="flex items-center justify-between text-[7.5px] leading-none whitespace-nowrap text-slate-600"
+					>
+						<span class="flex items-center gap-1 font-semibold">
+							<span style="color: {FPT_FLUID_COLORS.GAS}">●G</span>
+							<span style="color: {FPT_FLUID_COLORS.OIL}">●O</span>
+							<span style="color: {FPT_FLUID_COLORS.WATER}">●W</span>
+						</span>
+						{#if fptOverlayLoading}
+							<span class="text-[7px] text-sky-600">loading…</span>
+						{:else if effectiveDepthIndex === 'MD'}
+							<span
+								class="text-[7px] text-slate-500"
+								title="Gradients mapped along well trajectory via TVDSS(MD)">MD~</span
+							>
+						{:else}
+							<span class="text-[7px] text-slate-500">TVDSS</span>
+						{/if}
+					</div>
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between text-[7.5px] leading-none font-medium text-slate-600"
+						>
+							<span>{fmtNum(xLo, 0)}</span>
+							<span class="opacity-75">{fmtNum(xMid, 0)}</span>
+							<span>{fmtNum(xHi, 0)}</span>
+						</div>
+						<div class="mt-0.5 flex h-[1.5px] w-full gap-0.5">
+							<div
+								class="flex-1"
+								style="background: {FPT_FLUID_COLORS.GAS}"
+							></div>
+							<div
+								class="flex-1"
+								style="background: {FPT_FLUID_COLORS.OIL}"
+							></div>
+							<div
+								class="flex-1"
+								style="background: {FPT_FLUID_COLORS.WATER}"
+							></div>
+						</div>
+					</div>
+				</div>
+			{/if}
+
 			<!-- Track 7: ROCK_FLAG / DRT (Compact Rock Type Track between PERM and SW) -->
 			<div
-				style="left: {TRACK_LAYOUT.drt.left}%; width: {TRACK_LAYOUT.drt.width}%;"
+				style="left: {trackLayout.drt.left}%; width: {trackLayout.drt.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 bg-slate-50/40 px-0.5 py-0.5"
 				title="Discrete Rock Type (ROCK_FLAG) — {activeRockTypeInfo.indicatorLabel} ({activeRockTypeInfo.isPreview
 					? 'Live Preview from PHIT & PERM'
@@ -5740,7 +6020,7 @@
 
 			<!-- Track 8: SW (1.0 <- 0.0 v/v), Fluid Types & Pay / Override Flags -->
 			<div
-				style="left: {TRACK_LAYOUT.sat.left}%; width: {TRACK_LAYOUT.sat.width}%;"
+				style="left: {trackLayout.sat.left}%; width: {trackLayout.sat.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				<!-- Top row: Saturation Scale & Curves (active model SWT/SWE, SWIRR, SHF) -->
@@ -6185,7 +6465,7 @@
 				>
 					<!-- Track 1: Lithology / GR / CALI -->
 					<div
-						style="left: {TRACK_LAYOUT.gr.left}%; width: {TRACK_LAYOUT.gr.width}%;"
+						style="left: {trackLayout.gr.left}%; width: {trackLayout.gr.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -6273,7 +6553,7 @@
 
 					<!-- Track 2: Resistivity -->
 					<div
-						style="left: {TRACK_LAYOUT.res.left}%; width: {TRACK_LAYOUT.res.width}%;"
+						style="left: {trackLayout.res.left}%; width: {trackLayout.res.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -6366,7 +6646,7 @@
 
 					<!-- Track 3: Density / Neutron / Sonic -->
 					<div
-						style="left: {TRACK_LAYOUT.porLogs.left}%; width: {TRACK_LAYOUT.porLogs.width}%;"
+						style="left: {trackLayout.porLogs.left}%; width: {trackLayout.porLogs.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -6452,7 +6732,7 @@
 
 					<!-- Track 4: Lithology (mineral volumes + kerogen TOC overlay) -->
 					<div
-						style="left: {TRACK_LAYOUT.litho.left}%; width: {TRACK_LAYOUT.litho.width}%;"
+						style="left: {trackLayout.litho.left}%; width: {trackLayout.litho.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -6606,7 +6886,7 @@
 
 					<!-- Track 5: Porosity (true v/v on a 0 -> 0.5 scale) -->
 					<div
-						style="left: {TRACK_LAYOUT.porosity.left}%; width: {TRACK_LAYOUT.porosity.width}%;"
+						style="left: {trackLayout.porosity.left}%; width: {trackLayout.porosity.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -6659,7 +6939,7 @@
 
 					<!-- Track 6: Permeability -->
 					<div
-						style="left: {TRACK_LAYOUT.perm.left}%; width: {TRACK_LAYOUT.perm.width}%;"
+						style="left: {trackLayout.perm.left}%; width: {trackLayout.perm.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -6700,9 +6980,69 @@
 						{/if}
 					</div>
 
+					<!-- Track 6B: FPT Formation Pressure & Fluid QC -->
+					{#if fptTrackVisible && trackLayout.fpt}
+						{@const fptPu = fptOverlayResult?.units?.pressure ?? fpt.pressureUnit}
+						<div
+							style="left: {trackLayout.fpt.left}%; width: {trackLayout.fpt.width}%;"
+							class="absolute {isAbove
+								? 'bottom-0'
+								: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
+						>
+							<div
+								class="flex items-center justify-between border-b border-slate-300 pb-0.5 font-bold text-slate-700"
+							>
+								<span>FPT</span>
+								<span class="text-[7.5px] text-slate-600">{fptPu}</span>
+							</div>
+							{#if fptCursorInfo}
+								{@const pt = fptCursorInfo.point}
+								<div class="flex items-center justify-between">
+									<span class="font-bold text-slate-700">P</span>
+									<span class="mono-num font-semibold"
+										>{fmtNum(pt.pressure_display, 1)}</span
+									>
+								</div>
+								{#if pt.excess_pressure !== null && Number.isFinite(pt.excess_pressure)}
+									<div class="flex items-center justify-between">
+										<span class="font-bold text-sky-700">Exc</span>
+										<span class="mono-num font-semibold"
+											>{fmtNum(pt.excess_pressure, 1)}</span
+										>
+									</div>
+								{/if}
+								<div class="flex items-center justify-between">
+									<span
+										class="font-bold"
+										style="color: {FPT_FLUID_COLORS[pt.fluid_type]}"
+										>{pt.fluid_type}</span
+									>
+									<span class="text-[7px] text-slate-600">{pt.test_quality}</span>
+								</div>
+								{#if pt.mobility !== null && pt.mobility !== undefined}
+									<div class="flex items-center justify-between text-pink-700">
+										<span class="font-bold">Mob</span>
+										<span class="mono-num font-semibold"
+											>{fmtNum(pt.mobility, 2)}</span
+										>
+									</div>
+								{/if}
+								{#if fptCursorInfo.mismatch && fptCursorInfo.logFluid}
+									<div
+										class="rounded-2xs bg-amber-100 px-1 py-0 text-[7px] font-bold text-amber-900"
+									>
+										⚠ Log: {fptCursorInfo.logFluid}
+									</div>
+								{/if}
+							{:else}
+								<span class="text-[7.5px] text-slate-500">No station nearby</span>
+							{/if}
+						</div>
+					{/if}
+
 					<!-- Track 7: Discrete Rock Type (DRT / ROCK_FLAG) -->
 					<div
-						style="left: {TRACK_LAYOUT.drt.left}%; width: {TRACK_LAYOUT.drt.width}%;"
+						style="left: {trackLayout.drt.left}%; width: {trackLayout.drt.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col items-center gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-0.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -6728,7 +7068,7 @@
 
 					<!-- Track 8: Water Saturation & Pay -->
 					<div
-						style="left: {TRACK_LAYOUT.sat.left}%; width: {TRACK_LAYOUT.sat.width}%;"
+						style="left: {trackLayout.sat.left}%; width: {trackLayout.sat.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"

@@ -25,7 +25,43 @@ export const TRACK_LAYOUT = {
 	sat: { left: 88.5, width: 11.5, domain: [0.885, 1] }
 } as const satisfies Record<string, TrackLayoutEntry>;
 
+/**
+ * 9-track layout inserting the Formation Pressure Test (FPT) track directly next to Track 6 (PERM/Mobility).
+ * Widths: 11.5 + 11.5 + 11.5 + 11.2 + 10.2 + 11.2 + 11.8 + 4.7 + 10.0 = 93.6%, plus 8 x 0.8% gaps = 6.4% -> 100.0%.
+ */
+export const TRACK_LAYOUT_WITH_FPT = {
+	gr: { left: 0, width: 11.5, domain: [0, 0.115] },
+	res: { left: 12.3, width: 11.5, domain: [0.123, 0.238] },
+	porLogs: { left: 24.6, width: 11.5, domain: [0.246, 0.361] },
+	litho: { left: 36.9, width: 11.2, domain: [0.369, 0.481] },
+	porosity: { left: 48.9, width: 10.2, domain: [0.489, 0.591] },
+	perm: { left: 59.9, width: 11.2, domain: [0.599, 0.711] },
+	fpt: { left: 71.9, width: 11.8, domain: [0.719, 0.837] },
+	drt: { left: 84.5, width: 4.7, domain: [0.845, 0.892] },
+	sat: { left: 90.0, width: 10.0, domain: [0.9, 1] }
+} as const satisfies Record<string, TrackLayoutEntry>;
+
 export type TrackKey = keyof typeof TRACK_LAYOUT;
+export type TrackKeyWithFpt = keyof typeof TRACK_LAYOUT_WITH_FPT;
+
+export interface ActiveTrackLayout {
+	gr: TrackLayoutEntry;
+	res: TrackLayoutEntry;
+	porLogs: TrackLayoutEntry;
+	litho: TrackLayoutEntry;
+	porosity: TrackLayoutEntry;
+	perm: TrackLayoutEntry;
+	fpt: TrackLayoutEntry | null;
+	drt: TrackLayoutEntry;
+	sat: TrackLayoutEntry;
+}
+
+export function getTrackLayout(showFpt: boolean): ActiveTrackLayout {
+	if (!showFpt) {
+		return { ...TRACK_LAYOUT, fpt: null };
+	}
+	return { ...TRACK_LAYOUT_WITH_FPT };
+}
 
 /**
  * Porosity track x-axis range. Porosity is plotted in true v/v (0 -> 0.5);
