@@ -2191,6 +2191,344 @@ def normalize_by_zone(
 stratigraphic_normalization = normalize_by_zone
 
 
+_NON_CONDUCTIVE_MUD_TOKENS = (
+    "OBM",
+    "SOBM",
+    "SBM",
+    "OIL",
+    "SYNTHETIC",
+    "INVERT",
+    "AIR",
+    "FOAM",
+    "GAS",
+    "MIST",
+)
+
+
+def is_conductive_mud(mud_type: str | None) -> bool:
+    """Return True unless ``mud_type`` explicitly indicates a non-conductive mud (OBM/SBM/air)."""
+    if mud_type is None:
+        return True
+    norm = str(mud_type).strip().upper()
+    if not norm:
+        return True
+    if any(tok in norm for tok in ("WBM", "WATER", "BRINE", "FRESH", "KCL", "POLYMER")):
+        return True
+    return not any(tok in norm for tok in _NON_CONDUCTIVE_MUD_TOKENS)
+
+
+def sp_baseline_shift(
+    sp,
+    depth=None,
+    shale_mask=None,
+    method: str = "linear",
+    polarity: str = "normal",
+    percentile: float = 90.0,
+    window: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Remove shale-baseline drift from a Spontaneous Potential (SP) curve.
+
+    Shifts the SP curve so the impermeable shale baseline sits at 0 mV, returning
+    ``(sp_norm, sp_baseline)``. In standard water-based mud wells where mud filtrate
+    is fresher than formation water (``polarity='normal'``), permeable sands deflect
+    negatively relative to the shale baseline.
+
+    Args:
+        sp (array-like): Raw SP log in millivolts (mV).
+        depth (array-like, optional): Depth array matching ``sp``. Uses sample index if omitted.
+        shale_mask (array-like of bool, optional): Boolean mask marking shale intervals.
+            When provided, the baseline is fitted directly to the shale samples (works
+            for both normal and reversed SP polarity).
+        method (str, optional): Baseline model: ``'linear'`` (default, removes linear depth
+            drift), ``'constant'`` (single shale baseline shift), or ``'piecewise'``
+            (rolling shale envelope to track run-to-run step shifts / nonlinear drift).
+        polarity (str, optional): ``'normal'`` (Rmf > Rw, negative sand deflection; shale at
+            upper envelope) or ``'reversed'`` (Rmf < Rw, positive sand deflection; shale at
+            lower envelope). Ignored when ``shale_mask`` is supplied. Defaults to ``'normal'``.
+        percentile (float, optional): Shale-envelope percentile in ``(50, 100]`` used when
+            ``shale_mask`` is None. Defaults to 90.0.
+        window (int, optional): Rolling window length (samples) for ``method='piecewise'``.
+            Auto-selected from curve length when omitted.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: ``(sp_norm, sp_baseline)`` arrays in mV.
+    """
+    sp_arr = np.asarray(sp, dtype=float).ravel()
+    n = sp_arr.size
+    if n == 0:
+        return np.array([], dtype=float), np.array([], dtype=float)
+
+    method_l = (method or "linear").strip().lower()
+    if method_l not in ("constant", "linear", "piecewise"):
+        raise ValueError(
+            f"Unsupported method '{method}'. Choose from 'constant', 'linear', or 'piecewise'."
+        )
+    polarity_l = (polarity or "normal").strip().lower()
+    if polarity_l not in ("normal", "reversed"):
+        raise ValueError(
+            f"Unsupported polarity '{polarity}'. Choose from 'normal' or 'reversed'."
+        )
+    if not (50.0 < float(percentile) <= 100.0):
+        raise ValueError(f"percentile must be in (50, 100], got {percentile}.")
+
+    if depth is None:
+        z_arr = np.arange(n, dtype=float)
+    else:
+        z_arr = np.asarray(depth, dtype=float).ravel()
+        if z_arr.size != n:
+            raise ValueError("depth must have the same length as sp.")
+
+    valid = np.isfinite(sp_arr) & np.isfinite(z_arr)
+    if not np.any(valid):
+        nan_arr = np.full(n, np.nan, dtype=float)
+        return nan_arr.copy(), nan_arr
+
+    q_pct = float(percentile) if polarity_l == "normal" else (100.0 - float(percentile))
+
+    shale_valid = None
+    if shale_mask is not None:
+        sm = np.asarray(shale_mask, dtype=bool).ravel()
+        if sm.size != n:
+            raise ValueError("shale_mask must have the same length as sp.")
+        shale_valid = valid & sm
+
+    if method_l == "constant":
+        if shale_valid is not None and np.any(shale_valid):
+            base_val = float(np.nanmedian(sp_arr[shale_valid]))
+        else:
+            base_val = float(np.nanpercentile(sp_arr[valid], q_pct))
+        sp_baseline = np.full(n, base_val, dtype=float)
+    elif method_l == "linear":
+        if shale_valid is not None and int(np.sum(shale_valid)) >= 2:
+            z_fit = z_arr[shale_valid]
+            y_fit = sp_arr[shale_valid]
+            # Mild outlier rejection on shale points to ignore isolated spikes
+            if y_fit.size >= 6:
+                med = float(np.median(y_fit))
+                mad = float(np.median(np.abs(y_fit - med)))
+                if mad > 1e-6:
+                    keep = np.abs(y_fit - med) <= 3.5 * 1.4826 * mad
+                    if int(np.sum(keep)) >= 2:
+                        z_fit = z_fit[keep]
+                        y_fit = y_fit[keep]
+        else:
+            order = np.argsort(z_arr[valid])
+            z_ord = z_arr[valid][order]
+            y_ord = sp_arr[valid][order]
+            n_valid = y_ord.size
+            if n_valid < 4:
+                z_fit = z_ord
+                y_fit = y_ord
+            else:
+                n_bins = min(max(n_valid // 25, 4), 20)
+                n_bins = min(n_bins, max(n_valid // 2, 2))
+                splits = np.array_split(np.arange(n_valid), n_bins)
+                z_anchors = []
+                y_anchors = []
+                for idx in splits:
+                    if idx.size == 0:
+                        continue
+                    z_anchors.append(float(np.median(z_ord[idx])))
+                    y_anchors.append(float(np.percentile(y_ord[idx], q_pct)))
+                z_fit = np.asarray(z_anchors, dtype=float)
+                y_fit = np.asarray(y_anchors, dtype=float)
+
+        if z_fit.size >= 2 and (np.max(z_fit) - np.min(z_fit)) > 1e-9:
+            slope, intercept = np.polyfit(z_fit, y_fit, 1)
+            # When shale_mask was not provided, reject pure-sand bins that sit far
+            # inside the sand deflection side of the shale envelope and refit.
+            if shale_valid is None and z_fit.size >= 4:
+                for _ in range(3):
+                    resid = y_fit - (slope * z_fit + intercept)
+                    scale = float(np.median(np.abs(resid))) * 1.4826
+                    thresh = max(5.0, 2.5 * scale)
+                    if polarity_l == "normal":
+                        keep = resid >= -thresh
+                    else:
+                        keep = resid <= thresh
+                    if int(np.sum(keep)) >= 2 and int(np.sum(keep)) < z_fit.size:
+                        z_fit = z_fit[keep]
+                        y_fit = y_fit[keep]
+                        if (np.max(z_fit) - np.min(z_fit)) > 1e-9:
+                            slope, intercept = np.polyfit(z_fit, y_fit, 1)
+                    else:
+                        break
+            sp_baseline = slope * z_arr + intercept
+        else:
+            base_val = float(np.nanmedian(y_fit)) if y_fit.size else 0.0
+            sp_baseline = np.full(n, base_val, dtype=float)
+    else:
+        # method_l == "piecewise": rolling shale envelope tracks nonlinear / step drift
+        win = int(window) if window is not None else max(21, min(201, (n // 5) | 1))
+        win = max(3, min(win, n))
+        if shale_valid is not None and int(np.sum(shale_valid)) >= 2:
+            shale_s = pd.Series(np.where(shale_valid, sp_arr, np.nan))
+            roll = shale_s.rolling(win, center=True, min_periods=1).median()
+            sp_baseline = roll.interpolate(limit_direction="both").to_numpy(dtype=float)
+        else:
+            sp_s = pd.Series(sp_arr)
+            roll = sp_s.rolling(win, center=True, min_periods=1).quantile(q_pct / 100.0)
+            sp_baseline = roll.interpolate(limit_direction="both").to_numpy(dtype=float)
+
+    sp_norm = np.where(np.isfinite(sp_arr), sp_arr - sp_baseline, np.nan)
+    return sp_norm, sp_baseline
+
+
+def assess_sp_qc(
+    sp,
+    depth=None,
+    mud_type: str | None = None,
+    rmf: float | None = None,
+    shale_mask=None,
+    polarity: str = "normal",
+    min_deflection_mv: float = 10.0,
+    spike_tol_mv: float = 35.0,
+    flatline_window: int = 15,
+) -> dict:
+    """Assess Spontaneous Potential (SP) curve quality and applicability for Rw / Vsh.
+
+    Flags the primary SP limitations:
+    - Non-conductive mud systems (OBM / SOBM / SBM / air-drilled holes)
+    - Weak salinity contrast (``Rmf ≈ Rw``, flat SP deflection < ``min_deflection_mv``)
+    - Flatlines / dead electrode and electrical spikes (e.g., rig welding / stray currents)
+    - Missing mud filtrate resistivity (``rmf``) required for quantitative Rw estimation
+
+    Args:
+        sp (array-like): SP log in millivolts (mV).
+        depth (array-like, optional): Depth array matching ``sp``.
+        mud_type (str, optional): Drilling mud type (e.g., ``'WBM'``, ``'OBM'``, ``'SBM'``).
+        rmf (float, optional): Mud filtrate resistivity in ohm.m (checked for Rw usability).
+        shale_mask (array-like of bool, optional): Optional shale mask for baseline detrending.
+        polarity (str, optional): ``'normal'`` or ``'reversed'``. Defaults to ``'normal'``.
+        min_deflection_mv (float, optional): Minimum |SSP| deflection in mV to confirm
+            usable salinity contrast. Defaults to 10.0.
+        spike_tol_mv (float, optional): Absolute deviation tolerance (mV) for spike detection.
+            Defaults to 35.0.
+        flatline_window (int, optional): Minimum constant-sample run for flatline detection.
+            Defaults to 15.
+
+    Returns:
+        dict: Diagnostic summary with ``usable``, ``usable_for_vsh``, ``usable_for_rw``,
+        ``mud_compatible``, ``has_rmf``, ``valid_fraction``, ``flatline_fraction``,
+        ``spike_count``, ``estimated_ssp_mv``, ``sp_span_mv``, ``weak_salinity_contrast``,
+        and ``warnings``.
+    """
+    sp_arr = np.asarray(sp, dtype=float).ravel()
+    n = sp_arr.size
+    warnings_list: list[str] = []
+
+    mud_ok = is_conductive_mud(mud_type)
+    if not mud_ok:
+        warnings_list.append(
+            f"Non-conductive mud type ('{mud_type}'): SP requires conductive water-based mud."
+        )
+
+    has_rmf = rmf is not None and np.isfinite(rmf) and float(rmf) > 0.0
+    if not has_rmf:
+        warnings_list.append(
+            "Valid RMF not provided: SP can still be used for qualitative/Vsh checks, but Rw estimation requires RMF."
+        )
+
+    if n == 0:
+        warnings_list.append("SP curve is empty.")
+        return {
+            "usable": False,
+            "usable_for_vsh": False,
+            "usable_for_rw": False,
+            "mud_compatible": mud_ok,
+            "has_rmf": has_rmf,
+            "valid_fraction": 0.0,
+            "flatline_fraction": 0.0,
+            "spike_count": 0,
+            "estimated_ssp_mv": None,
+            "sp_span_mv": 0.0,
+            "weak_salinity_contrast": True,
+            "warnings": warnings_list,
+        }
+
+    valid = np.isfinite(sp_arr)
+    valid_fraction = float(np.mean(valid))
+    if valid_fraction < 0.1:
+        warnings_list.append(
+            f"SP curve has insufficient valid coverage ({valid_fraction * 100:.1f}%)."
+        )
+
+    flat_mask = detect_flatline(sp_arr, window=max(2, int(flatline_window)))
+    spike_mask = detect_spikes(sp_arr, tol=float(spike_tol_mv))
+    flatline_fraction = float(np.mean(flat_mask)) if n > 0 else 0.0
+    spike_count = int(np.sum(spike_mask))
+
+    if spike_count > 0:
+        warnings_list.append(
+            f"Detected {spike_count} erratic SP spike(s) (possible rig electrical interference or magnetized tool)."
+        )
+
+    estimated_ssp_mv: float | None = None
+    sp_span_mv = 0.0
+    weak_contrast = True
+
+    if np.any(valid):
+        sp_norm, _ = sp_baseline_shift(
+            sp_arr,
+            depth=depth,
+            shale_mask=shale_mask,
+            method="linear",
+            polarity=polarity,
+        )
+        norm_valid = sp_norm[np.isfinite(sp_norm)]
+        if norm_valid.size > 0:
+            p05 = float(np.percentile(norm_valid, 5))
+            p95 = float(np.percentile(norm_valid, 95))
+            sp_span_mv = float(max(0.0, p95 - p05))
+            polarity_l = (polarity or "normal").strip().lower()
+            estimated_ssp_mv = p05 if polarity_l == "normal" else p95
+            weak_contrast = abs(estimated_ssp_mv) < float(
+                min_deflection_mv
+            ) and sp_span_mv < float(min_deflection_mv)
+            if weak_contrast:
+                warnings_list.append(
+                    f"Weak SP deflection ({estimated_ssp_mv:.1f} mV, span {sp_span_mv:.1f} mV < {min_deflection_mv:.1f} mV): "
+                    "salinity contrast between Rmf and Rw may be too small (Rmf ≈ Rw)."
+                )
+            elif (
+                polarity_l == "normal"
+                and abs(p95) > 2.0 * max(abs(p05), 1.0)
+                and p95 > float(min_deflection_mv)
+            ):
+                warnings_list.append(
+                    f"Dominant positive SP deflection (+{p95:.1f} mV) detected under normal polarity: "
+                    "check for reversed SP (salt-saturated mud, Rmf < Rw)."
+                )
+
+    is_dead_flatline = bool(
+        flatline_fraction >= 0.8 and (weak_contrast or sp_span_mv < 1e-6)
+    )
+    if is_dead_flatline:
+        warnings_list.append(
+            f"SP curve is flatlined across {flatline_fraction * 100:.1f}% of samples (possible dead electrode or OBM)."
+        )
+
+    usable = bool(
+        mud_ok and valid_fraction >= 0.1 and not is_dead_flatline and not weak_contrast
+    )
+    return {
+        "usable": usable,
+        "usable_for_vsh": usable,
+        "usable_for_rw": bool(usable and has_rmf),
+        "mud_compatible": mud_ok,
+        "has_rmf": has_rmf,
+        "valid_fraction": round(valid_fraction, 4),
+        "flatline_fraction": round(flatline_fraction, 4),
+        "spike_count": spike_count,
+        "estimated_ssp_mv": round(estimated_ssp_mv, 2)
+        if estimated_ssp_mv is not None
+        else None,
+        "sp_span_mv": round(sp_span_mv, 2),
+        "weak_salinity_contrast": weak_contrast,
+        "warnings": warnings_list,
+    }
+
+
 # Environmental / borehole corrections live in ``quick_pp.borehole_corrections``;
 # re-exported here for backward compatibility.
 from quick_pp.borehole_corrections import (  # noqa: E402, F401

@@ -81,7 +81,7 @@ from quick_pp.geostatistics import (
     simulate_pfield_1d,
 )
 from quick_pp.las_handler import extract_las_metadata
-from quick_pp.lithology import gr_index, spectral_cgr
+from quick_pp.lithology import gr_index, shale_volume_sp, spectral_cgr
 from quick_pp.lithology.carbonate import Carbonate, sep_vug_poro
 from quick_pp.lithology.multi_mineral import MultiMineral
 from quick_pp.lithology.sand_shale import SandShale
@@ -147,6 +147,7 @@ from quick_pp.saturation import (
     compute_continuous_m,
     dual_water_saturation,
     estimate_b_waxman_smits,
+    estimate_m_star,
     estimate_qv,
     estimate_qvn,
     estimate_rw_temperature_salinity,
@@ -1476,14 +1477,60 @@ def _compute_vsh_gr_series(
     gamma_shale: Optional[float] = None,
     cgr_th_coefficient: float = 4.0,
     cgr_k_coefficient: float = 16.0,
+    sp_curve: str = "SP",
+    sp_clean: Optional[float] = None,
+    sp_shale: Optional[float] = None,
+    sp_detrend: bool = True,
+    sp_polarity: str = "normal",
 ) -> pd.Series:
-    """Compute calibrated VSH_GR series in [0, 1] from GR/CGR endpoints, existing VSH_GR curve, or auto-normalized gr_index.
+    """Compute calibrated VSH series in [0, 1] from GR, CGR, derived CGR, SP, or min(GR, SP).
 
     When ``use_enhanced`` is set and ``GR_ENH`` is populated, the resolution-enhanced
     gamma ray is used in place of the raw ``GR``.
     """
     out = pd.Series(np.nan, index=df.index, dtype=float)
     source = (gamma_source or "gr").strip().lower()
+
+    if source in ("sp", "min_gr_sp"):
+        sp_name = (sp_curve or "SP").strip().upper()
+        vsh_sp = pd.Series(np.nan, index=df.index, dtype=float)
+        if sp_name in df.columns:
+            sp_s = pd.to_numeric(df[sp_name], errors="coerce")
+            depth_s = (
+                pd.to_numeric(df["DEPTH"], errors="coerce")
+                if "DEPTH" in df.columns
+                else None
+            )
+            if sp_s.notna().any():
+                vsh_sp_arr = shale_volume_sp(
+                    sp_s.to_numpy(dtype=float),
+                    sp_clean=sp_clean,
+                    sp_shale=sp_shale,
+                    detrend_baseline=bool(sp_detrend),
+                    depth=depth_s.to_numpy(dtype=float)
+                    if depth_s is not None
+                    else None,
+                    polarity=sp_polarity,
+                )
+                vsh_sp = pd.Series(vsh_sp_arr, index=df.index, dtype=float)
+        if source == "sp":
+            if vsh_sp.notna().any():
+                return vsh_sp.clip(0.0, 1.0)
+        else:
+            vsh_gr = _compute_vsh_gr_series(
+                df,
+                gr_clean=gr_clean,
+                gr_clay=gr_clay,
+                use_enhanced=use_enhanced,
+                gamma_source="gr",
+                gamma_clean=gamma_clean,
+                gamma_shale=gamma_shale,
+            )
+            both = vsh_gr.notna() & vsh_sp.notna()
+            combined = vsh_gr.copy()
+            combined.loc[both] = np.minimum(vsh_gr.loc[both], vsh_sp.loc[both])
+            combined = combined.where(combined.notna(), vsh_sp)
+            return combined.clip(0.0, 1.0)
 
     if source == "derived_cgr":
         th_name = (thorium_curve or "THOR").strip().upper()
@@ -1599,6 +1646,11 @@ def _compute_vsh_from_request(
         gamma_shale=getattr(req, "gamma_shale", None),
         cgr_th_coefficient=getattr(req, "cgr_th_coefficient", 4.0),
         cgr_k_coefficient=getattr(req, "cgr_k_coefficient", 16.0),
+        sp_curve=getattr(req, "sp_curve", "SP"),
+        sp_clean=getattr(req, "sp_clean", None),
+        sp_shale=getattr(req, "sp_shale", None),
+        sp_detrend=getattr(req, "sp_detrend", True),
+        sp_polarity=getattr(req, "sp_polarity", "normal"),
     )
 
 
@@ -1998,7 +2050,10 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
 
 
 class GammaParameters(BaseModel):
-    gamma_source: str = Field("GR", description="GR, CGR curve, or derived_cgr")
+    gamma_source: str = Field(
+        "GR",
+        description="Shale indicator source: GR, CGR, derived_cgr, sp, or min_gr_sp",
+    )
     gamma_curve: str = Field("CGR", description="Explicit CGR curve mnemonic")
     thorium_curve: str = Field("THOR", description="Thorium curve in ppm")
     potassium_curve: str = Field("POTA", description="Potassium curve in percent")
@@ -2009,6 +2064,20 @@ class GammaParameters(BaseModel):
     )
     cgr_k_coefficient: float = Field(
         16.0, description="gAPI per percent K; verify calibration"
+    )
+    sp_curve: str = Field("SP", description="SP curve mnemonic (mV)")
+    sp_clean: Optional[float] = Field(
+        None, description="Clean-sand SP endpoint (SSP) in mV"
+    )
+    sp_shale: Optional[float] = Field(
+        None, description="Shale baseline SP endpoint in mV"
+    )
+    sp_detrend: bool = Field(
+        True, description="Remove linear SP shale-baseline drift before Vsh calculation"
+    )
+    sp_polarity: str = Field(
+        "normal",
+        description="SP polarity: 'normal' (Rmf > Rw) or 'reversed' (Rmf < Rw)",
     )
 
 
@@ -7232,69 +7301,127 @@ def workspace_lithology(
 
         elif model == "vsh_gr":
             source = req.gamma_source.lower()
-            if source == "derived_cgr":
-                th_name = req.thorium_curve.strip().upper()
-                k_name = req.potassium_curve.strip().upper()
-                if not th_name or not k_name or th_name not in df or k_name not in df:
+            if source in ("sp", "min_gr_sp"):
+                sp_name = (req.sp_curve or "SP").strip().upper()
+                if not sp_name or sp_name not in df:
                     raise ValueError(
-                        "Derived CGR requires selected thorium and potassium curves"
+                        f"Selected SP curve '{sp_name}' not found in well data"
                     )
-                gr = pd.Series(
-                    spectral_cgr(
-                        pd.to_numeric(df[th_name], errors="coerce"),
-                        pd.to_numeric(df[k_name], errors="coerce"),
-                        req.cgr_th_coefficient,
-                        req.cgr_k_coefficient,
-                    ),
-                    index=df.index,
-                )
-                out_df["CGR_SYN"] = gr
-                save_cols.append("CGR_SYN")
-            elif source in ("gr", "cgr"):
                 if (
-                    source == "gr"
-                    and req.use_enhanced_logs
-                    and "GR_ENH" in df.columns
-                    and df["GR_ENH"].notna().any()
+                    req.sp_clean is not None
+                    and req.sp_shale is not None
+                    and abs(float(req.sp_shale) - float(req.sp_clean)) <= 1e-6
                 ):
-                    name = "GR_ENH"
-                else:
-                    name = "GR" if source == "gr" else req.gamma_curve.strip().upper()
-                if not name or name not in df:
-                    raise ValueError(
-                        f"Selected gamma curve '{name}' not found in well data"
-                    )
-                gr = pd.to_numeric(df[name], errors="coerce")
-            else:
-                raise ValueError("Gamma source must be GR, CGR, or derived_cgr")
-            valid_mask = pd.Series(np.isfinite(gr), index=df.index)
-            if not valid_mask.any():
-                raise ValueError("No valid gamma values found in selected interval")
-            clean = req.gr_clean if source == "gr" else req.gamma_clean
-            shale = req.gr_clay if source == "gr" else req.gamma_shale
-            if source != "gr" and (
-                not np.isfinite(clean) or not np.isfinite(shale) or shale <= clean
-            ):
-                raise ValueError(
-                    "Shale gamma endpoint must be greater than clean endpoint"
+                    raise ValueError("SP clean and shale endpoints must be distinct")
+                sp_s = pd.to_numeric(df[sp_name], errors="coerce")
+                depth_arr = (
+                    pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
+                    if "DEPTH" in df.columns
+                    else None
                 )
-            if (
-                clean is not None
-                and shale is not None
-                and abs(float(shale) - float(clean)) > 1e-6
-            ):
-                vsh = (
-                    (gr[valid_mask] - float(clean)) / (float(shale) - float(clean))
-                ).to_numpy(dtype=float)
+                vsh_sp_arr = shale_volume_sp(
+                    sp_s.to_numpy(dtype=float),
+                    sp_clean=req.sp_clean,
+                    sp_shale=req.sp_shale,
+                    detrend_baseline=bool(req.sp_detrend),
+                    depth=depth_arr,
+                    polarity=req.sp_polarity,
+                )
+                vclay_s = pd.Series(vsh_sp_arr, index=df.index, dtype=float)
+                if source == "min_gr_sp":
+                    vsh_gr_s = _compute_vsh_gr_series(
+                        df,
+                        gr_clean=req.gr_clean,
+                        gr_clay=req.gr_clay,
+                        use_enhanced=req.use_enhanced_logs,
+                        gamma_source="gr",
+                    )
+                    both = vsh_gr_s.notna() & vclay_s.notna()
+                    combined = vsh_gr_s.copy()
+                    combined.loc[both] = np.minimum(
+                        vsh_gr_s.loc[both], vclay_s.loc[both]
+                    )
+                    vclay_s = combined.where(combined.notna(), vclay_s)
+                valid_mask = vclay_s.notna()
+                if not valid_mask.any():
+                    raise ValueError("No valid SP values found in selected interval")
+                vclay_s = vclay_s.clip(0.0, 1.0)
+                vsand_s = (1.0 - vclay_s).clip(0.0, 1.0)
+                out_df["VCLAY"] = vclay_s
+                out_df["VSAND"] = vsand_s
             else:
-                vsh = gr_index(gr[valid_mask].reset_index(drop=True))
-            vclay_s = pd.Series(np.nan, index=df.index, dtype=float)
-            vclay_s.loc[valid_mask] = np.clip(
-                np.asarray(vsh, dtype=float).ravel(), 0.0, 1.0
-            )
-            vsand_s = (1.0 - vclay_s).clip(0.0, 1.0)
-            out_df["VCLAY"] = vclay_s
-            out_df["VSAND"] = vsand_s
+                if source == "derived_cgr":
+                    th_name = req.thorium_curve.strip().upper()
+                    k_name = req.potassium_curve.strip().upper()
+                    if (
+                        not th_name
+                        or not k_name
+                        or th_name not in df
+                        or k_name not in df
+                    ):
+                        raise ValueError(
+                            "Derived CGR requires selected thorium and potassium curves"
+                        )
+                    gr = pd.Series(
+                        spectral_cgr(
+                            pd.to_numeric(df[th_name], errors="coerce"),
+                            pd.to_numeric(df[k_name], errors="coerce"),
+                            req.cgr_th_coefficient,
+                            req.cgr_k_coefficient,
+                        ),
+                        index=df.index,
+                    )
+                    out_df["CGR_SYN"] = gr
+                    save_cols.append("CGR_SYN")
+                elif source in ("gr", "cgr"):
+                    if (
+                        source == "gr"
+                        and req.use_enhanced_logs
+                        and "GR_ENH" in df.columns
+                        and df["GR_ENH"].notna().any()
+                    ):
+                        name = "GR_ENH"
+                    else:
+                        name = (
+                            "GR" if source == "gr" else req.gamma_curve.strip().upper()
+                        )
+                    if not name or name not in df:
+                        raise ValueError(
+                            f"Selected gamma curve '{name}' not found in well data"
+                        )
+                    gr = pd.to_numeric(df[name], errors="coerce")
+                else:
+                    raise ValueError(
+                        "Gamma source must be GR, CGR, derived_cgr, sp, or min_gr_sp"
+                    )
+                valid_mask = pd.Series(np.isfinite(gr), index=df.index)
+                if not valid_mask.any():
+                    raise ValueError("No valid gamma values found in selected interval")
+                clean = req.gr_clean if source == "gr" else req.gamma_clean
+                shale = req.gr_clay if source == "gr" else req.gamma_shale
+                if source != "gr" and (
+                    not np.isfinite(clean) or not np.isfinite(shale) or shale <= clean
+                ):
+                    raise ValueError(
+                        "Shale gamma endpoint must be greater than clean endpoint"
+                    )
+                if (
+                    clean is not None
+                    and shale is not None
+                    and abs(float(shale) - float(clean)) > 1e-6
+                ):
+                    vsh = (
+                        (gr[valid_mask] - float(clean)) / (float(shale) - float(clean))
+                    ).to_numpy(dtype=float)
+                else:
+                    vsh = gr_index(gr[valid_mask].reset_index(drop=True))
+                vclay_s = pd.Series(np.nan, index=df.index, dtype=float)
+                vclay_s.loc[valid_mask] = np.clip(
+                    np.asarray(vsh, dtype=float).ravel(), 0.0, 1.0
+                )
+                vsand_s = (1.0 - vclay_s).clip(0.0, 1.0)
+                out_df["VCLAY"] = vclay_s
+                out_df["VSAND"] = vsand_s
             for mcol in ALL_LITHOLOGY_VOL_COLS:
                 if mcol not in ("VCLAY", "VSAND"):
                     zero_s = pd.Series(np.nan, index=df.index, dtype=float)
@@ -8968,7 +9095,7 @@ def workspace_porosity(
             "phit": phit_core_metrics,
         }
 
-        save_poro_cols = ["DEPTH", "PHIT", "PHIE", "PHID", "RHOM"]
+        save_poro_cols = ["DEPTH", "PHIT", "PHIE", "PHID", "PHIT_SH", "RHOM"]
         if vug_curves:
             save_poro_cols = save_poro_cols + vug_curves
         if rho_fl_curves:
@@ -9868,21 +9995,42 @@ def workspace_saturation(
         ws_mask = archie_mask & qvn_s.notna() & b_s.notna() & vclay.notna()
         swt_ws_s = pd.Series(np.nan, index=df.index, dtype=float)
         if ws_mask.any():
-            vcl_over_phi = vclay[ws_mask].to_numpy(dtype=float) / phit[
-                ws_mask
-            ].to_numpy(dtype=float)
-            base_m = (
-                float(req.b_intercept) if req.b_intercept is not None else float(req.m)
+            phi_ws = phit[ws_mask].to_numpy(dtype=float)
+            rw_ws = rw_s[ws_mask].to_numpy(dtype=float)
+            qv_ws = qvn_s[ws_mask].to_numpy(dtype=float)
+            b_ws = b_s[ws_mask].to_numpy(dtype=float)
+            m_base_ws = (
+                m_calc_s[ws_mask].to_numpy(dtype=float)
+                if req.apply_continuous_m
+                else np.full(len(phi_ws), float(req.m), dtype=float)
             )
-            m_star_arr = float(req.m_slope) * vcl_over_phi + base_m
+            if float(req.m_slope) != 0.0 or req.b_intercept is not None:
+                vcl_over_phi = vclay[ws_mask].to_numpy(dtype=float) / phi_ws
+                base_m = (
+                    float(req.b_intercept)
+                    if req.b_intercept is not None
+                    else m_base_ws
+                )
+                m_star_arr = np.clip(
+                    float(req.m_slope) * vcl_over_phi + base_m, 1.0, 4.0
+                )
+            else:
+                m_star_arr = np.clip(
+                    np.asarray(
+                        estimate_m_star(m_base_ws, b_ws, qv_ws, rw_ws, phi_ws),
+                        dtype=float,
+                    ),
+                    1.0,
+                    4.0,
+                )
             m_star_s.loc[ws_mask] = m_star_arr
-            a_factor = max(float(req.a), 1e-4)
+            a_factor = max(float(a_eff), 1e-4)
             swt_w = waxman_smits_saturation(
                 rt[ws_mask].to_numpy(dtype=float) / a_factor,
-                rw_s[ws_mask].to_numpy(dtype=float),
-                phit[ws_mask].to_numpy(dtype=float),
-                qvn_s[ws_mask].to_numpy(dtype=float),
-                b_s[ws_mask].to_numpy(dtype=float),
+                rw_ws,
+                phi_ws,
+                qv_ws,
+                b_ws,
                 m=m_star_arr,
                 n=float(req.n),
             )
@@ -9991,6 +10139,9 @@ def workspace_saturation(
                 pd.to_numeric(df["VCOAL"], errors="coerce").fillna(0.0) >= 0.5
             )
         if coal_or_zero_phi.any():
+            m_calc_s.loc[coal_or_zero_phi] = np.nan
+            m_calc_phie_s.loc[coal_or_zero_phi] = np.nan
+            m_star_s.loc[coal_or_zero_phi] = np.nan
             swt_archie_s.loc[coal_or_zero_phi] = 1.0
             swt_ws_s.loc[coal_or_zero_phi] = 1.0
             swt_simandoux_s.loc[coal_or_zero_phi] = 1.0
@@ -10301,6 +10452,7 @@ def workspace_saturation(
                 "SWT_DUAL_WATER": swt_dual_water_s,
                 "SWT": primary_swt,
                 "PHIE": phie_bulk,
+                "PHIT_SH": phit_sh_s,
                 "SWE_ARCHIE": swe_curves["archie"],
                 "SWE_WAXMAN": swe_curves["waxman_smits"],
                 "SWE_SIMANDOUX": swe_curves["simandoux"],

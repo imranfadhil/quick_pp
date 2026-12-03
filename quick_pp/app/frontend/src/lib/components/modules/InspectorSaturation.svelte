@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import { api } from '$lib/api/client';
+	import { api, postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
@@ -43,6 +43,68 @@
 	} from '$lib/utils/saturation';
 
 	// Default reference depth is the bottom of the active filtered interval (or well max depth)
+	let spCurveAvailable = $derived.by(() => {
+		for (const mnem of ['SP_NORM', 'SP', 'SSP']) {
+			const arr = wellData.curves[mnem];
+			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v))) return mnem;
+		}
+		return null;
+	});
+	let spCalcOpen = $state(false);
+	let spCalcSsp = $state(-65);
+	let spCalcRmf = $state(0.5);
+	let spCalcRmfTempC = $state(25);
+	let spCalcBusy = $state(false);
+	let spCalcError = $state<string | null>(null);
+	let spCalcResult = $state<{
+		RW: number;
+		RW_75F: number;
+		SALINITY_PPM: number;
+		warnings: string[];
+	} | null>(null);
+
+	function autoEstimateSspFromCurve() {
+		if (!spCurveAvailable) return;
+		const arr = wellData.curves[spCurveAvailable];
+		if (!arr) return;
+		const indices = wellData.visibleIndices;
+		const vals: number[] = [];
+		const src = indices.length > 0 ? indices.map((i) => arr[i]) : arr;
+		for (const v of src) {
+			if (typeof v === 'number' && Number.isFinite(v)) vals.push(v);
+		}
+		if (vals.length < 4) return;
+		vals.sort((a, b) => a - b);
+		const p05 = vals[Math.floor((vals.length - 1) * 0.05)];
+		const p95 = vals[Math.floor((vals.length - 1) * 0.95)];
+		spCalcSsp = Number((p05 - p95).toFixed(1));
+	}
+
+	async function runRwFromSp() {
+		spCalcBusy = true;
+		spCalcError = null;
+		try {
+			const res = await postJson<{
+				RW: number;
+				RW_75F: number;
+				SALINITY_PPM: number;
+				warnings: string[];
+			}>('/quick_pp/saturation/rw_from_sp', {
+				ssp: spCalcSsp,
+				rmf: spCalcRmf,
+				rmf_temp_c: spCalcRmfTempC,
+				formation_temp_c: estimatedRwAtRefDepth.tempC,
+				mud_type: workbench.lithoParams.fluidDensityMudType
+			});
+			spCalcResult = res;
+		} catch (err) {
+			spCalcResult = null;
+			spCalcError = err instanceof Error ? err.message : 'Failed to estimate Rw from SP';
+		} finally {
+			spCalcBusy = false;
+		}
+	}
+
 	let defaultRefDepth = $derived.by(() => {
 		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
 		const indices = wellData.visibleIndices;
@@ -1939,6 +2001,127 @@
 					{/if}
 				</div>
 			</div>
+			{#if spCurveAvailable}
+				<div
+					class="mt-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5"
+				>
+					<button
+						type="button"
+						onclick={() => {
+							spCalcOpen = !spCalcOpen;
+							if (spCalcOpen && spCalcResult === null) {
+								if (workbench.lithoParams.fluidDensityRmf > 0) {
+									spCalcRmf = workbench.lithoParams.fluidDensityRmf;
+									spCalcRmfTempC = workbench.lithoParams.fluidDensityRmfTempC;
+								}
+								autoEstimateSspFromCurve();
+							}
+						}}
+						class="flex w-full items-center justify-between text-left text-[10.5px] font-semibold text-violet-700 dark:text-violet-400"
+					>
+						<span>Estimate Rw from SP ({spCurveAvailable})</span>
+						<span class="text-[9.5px] text-[var(--text-muted)]">{spCalcOpen ? '▲' : '▼'}</span>
+					</button>
+					{#if spCalcOpen}
+						<div class="mt-1.5 space-y-1.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10px]">
+							<div class="grid grid-cols-3 gap-1.5">
+								<label class="flex flex-col gap-0.5 text-[var(--text-secondary)]">
+									<span>SSP (mV)</span>
+									<input
+										type="number"
+										step="1"
+										bind:value={spCalcSsp}
+										class="mono-num h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[11px] text-[var(--text-primary)]"
+									/>
+								</label>
+								<label class="flex flex-col gap-0.5 text-[var(--text-secondary)]">
+									<span>Rmf (Ω·m)</span>
+									<input
+										type="number"
+										step="0.05"
+										min="0.01"
+										bind:value={spCalcRmf}
+										class="mono-num h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[11px] text-[var(--text-primary)]"
+									/>
+								</label>
+								<label class="flex flex-col gap-0.5 text-[var(--text-secondary)]">
+									<span>Rmf T (°C)</span>
+									<input
+										type="number"
+										step="1"
+										bind:value={spCalcRmfTempC}
+										class="mono-num h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[11px] text-[var(--text-primary)]"
+									/>
+								</label>
+							</div>
+							<div class="flex items-center justify-between gap-1.5">
+								<button
+									type="button"
+									onclick={autoEstimateSspFromCurve}
+									class="text-[9.5px] font-medium text-[var(--text-muted)] hover:text-violet-700 hover:underline"
+								>
+									Pick P05−P95
+								</button>
+								<button
+									type="button"
+									disabled={spCalcBusy}
+									onclick={runRwFromSp}
+									class="rounded-sm bg-violet-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
+								>
+									{spCalcBusy ? 'Computing…' : `Compute @ ${estimatedRwAtRefDepth.tempC}°C`}
+								</button>
+							</div>
+							{#if spCalcError}
+								<p class="text-[10px] text-red-600">{spCalcError}</p>
+							{/if}
+							{#if spCalcResult}
+								<div
+									class="space-y-1 rounded-xs border border-violet-200 bg-violet-50/60 px-2 py-1 text-[10px] dark:border-violet-800 dark:bg-violet-950/30"
+								>
+									<div class="flex items-center justify-between">
+										<span>
+											Rw = <strong class="mono-num">{spCalcResult.RW.toFixed(4)} Ω·m</strong>
+											· Sal ≈ <strong class="mono-num">{Math.round(spCalcResult.SALINITY_PPM).toLocaleString()} ppm</strong>
+										</span>
+									</div>
+									<div class="flex flex-wrap gap-2">
+										<button
+											type="button"
+											onclick={() => {
+												if (!spCalcResult) return;
+												workbench.saturationParams.waterSalinity = Math.max(
+													500,
+													Math.min(250000, Math.round(spCalcResult.SALINITY_PPM / 100) * 100)
+												);
+											}}
+											class="font-semibold text-violet-700 hover:underline dark:text-violet-300"
+										>
+											Apply Salinity
+										</button>
+										{#if workbench.saturationParams.rwMode === 'pickett'}
+											<button
+												type="button"
+												onclick={() => {
+													if (!spCalcResult) return;
+													workbench.saturationParams.rwPickett = Number(spCalcResult.RW.toFixed(4));
+												}}
+												class="font-semibold text-blue-700 hover:underline"
+											>
+												Copy to Rw
+											</button>
+										{/if}
+									</div>
+									{#if spCalcResult.warnings.length > 0}
+										{#each spCalcResult.warnings as w}
+											<p class="text-[9.5px] text-amber-700 dark:text-amber-400">⚠ {w}</p>
+										{/each}
+									{/if}
+								</div>
+							{/if}
+						</div>
+					{/if}
+				</div>
+			{/if}
 		</ParameterSection>
 
 		{#if workbench.saturationParams.method === 'waxman_smits'}

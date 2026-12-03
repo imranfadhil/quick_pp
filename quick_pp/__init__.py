@@ -105,6 +105,7 @@ from quick_pp.handover import (  # noqa: E402
     import_handover_archive,
     inspect_handover_archive,
 )
+from quick_pp.lithology import shale_volume_sp  # noqa: E402
 from quick_pp.porosity import (  # noqa: E402
     density_porosity,
     effective_porosity,
@@ -117,8 +118,10 @@ from quick_pp.porosity import (  # noqa: E402
 )
 from quick_pp.qaqc import (  # noqa: E402
     apply_environmental_corrections,
+    assess_sp_qc,
     badhole_flagging,
     normalize_by_zone,
+    sp_baseline_shift,
     stratigraphic_normalization,
 )
 from quick_pp.rock_type import (  # noqa: E402
@@ -140,6 +143,7 @@ from quick_pp.saturation import (  # noqa: E402
     estimate_m_tixier,
     estimate_m_unconsolidated,
     estimate_mdt_fwl,
+    estimate_rw_from_sp,
     extract_fluid_contacts_and_limits,
     fit_swirr_correlation,
     optimize_fwl,
@@ -239,6 +243,7 @@ __all__ = [
     "apply_vrf_adjoint",
     "apply_vrf_forward",
     "arith_upscale",
+    "assess_sp_qc",
     "badhole_flagging",
     "block_logs",
     "brooks_corey_relperm",
@@ -277,6 +282,7 @@ __all__ = [
     "estimate_m_unconsolidated",
     "estimate_mdt_fwl",
     "estimate_noise_mad",
+    "estimate_rw_from_sp",
     "extract_fluid_contacts_and_limits",
     "expand_blocked_logs",
     "fit_cloud_transform",
@@ -331,11 +337,13 @@ __all__ = [
     "sample_lhs_parameters",
     "saturation",
     "scal",
+    "shale_volume_sp",
     "simulate_pfield_1d",
     "solve_continuous_rho_fluid_and_phid",
     "sonic_porosity_hunt_raymer",
     "sonic_porosity_wyllie",
     "source_rock",
+    "sp_baseline_shift",
     "auto_detect_shale_baseline",
     "calibrate_toc_to_core",
     "estimate_toc_passey",

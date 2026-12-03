@@ -344,6 +344,12 @@
 			for (const i of indices) {
 				if (typeof arr[i] === 'number' && Number.isFinite(arr[i])) count++;
 			}
+		} else if (lp.gammaSource === 'sp' || lp.gammaSource === 'min_gr_sp') {
+			const arr = wellData.curves[(lp.spCurve || 'SP').toUpperCase()];
+			if (!arr) return 0;
+			for (const i of indices) {
+				if (typeof arr[i] === 'number' && Number.isFinite(arr[i])) count++;
+			}
 		} else {
 			const th = wellData.curves[lp.thoriumCurve.toUpperCase()];
 			const k = wellData.curves[lp.potassiumCurve.toUpperCase()];

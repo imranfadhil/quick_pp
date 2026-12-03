@@ -132,13 +132,18 @@ export interface LithoEndpointParams {
 	vugPoroModel: 'base' | 'power' | 'quadratic';
 	vugAlpha: number;
 	vugP: number;
-	gammaSource: 'gr' | 'cgr' | 'derived_cgr';
+	gammaSource: 'gr' | 'cgr' | 'derived_cgr' | 'sp' | 'min_gr_sp';
 	gammaCurve: string;
 	thoriumCurve: string;
 	potassiumCurve: string;
 	gammaClean: number;
 	gammaShale: number;
 	gammaEndpoints: Record<string, { clean: number; shale: number }>;
+	spCurve: string;
+	spClean: number | null;
+	spShale: number | null;
+	spDetrend: boolean;
+	spPolarity: 'normal' | 'reversed';
 	bulkGrClean: number;
 	bulkGrShale: number;
 	cgrThCoefficient: number;
@@ -1076,6 +1081,11 @@ class WorkbenchState {
 		gammaClean: 20,
 		gammaShale: 120,
 		gammaEndpoints: {},
+		spCurve: 'SP',
+		spClean: null,
+		spShale: null,
+		spDetrend: true,
+		spPolarity: 'normal',
 		bulkGrClean: 20,
 		bulkGrShale: 120,
 		cgrThCoefficient: 4,

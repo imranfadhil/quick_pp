@@ -544,6 +544,163 @@ def estimate_rw_surface(temp_formation, rw_surface, temp_surface=20):
     return rw
 
 
+def estimate_rw_from_sp(
+    ssp,
+    rmf,
+    rmf_temp_c=25.0,
+    formation_temp_c=80.0,
+    mud_type=None,
+    min_deflection_mv=10.0,
+    return_details=False,
+):
+    """Estimate formation water resistivity (Rw) from Static SP (SSP) deflection.
+
+    Implements the standard Schlumberger SP-2 / Gondouin-Bateman-Konen workflow:
+    1. Adjust measured ``rmf`` to 75 degF and formation temperature via Arps' formula.
+    2. Convert ``Rmf`` to equivalent mud-filtrate resistivity ``Rmfe``
+       (``0.85 * Rmf`` when ``Rmf@75F > 0.1 ohm.m``, else the saline Bateman-Konen
+       activity relation).
+    3. Compute ``Rwe = Rmfe * 10^(SSP / Kc)`` where ``Kc = 61 + 0.133 * Tf(degF)``.
+       Negative ``SSP`` corresponds to typical WBM wells with ``Rmf > Rw``; positive
+       ``SSP`` handles reversed SP in salt-saturated muds (``Rmf < Rw``).
+    4. Convert ``Rwe`` at 75 degF to true ``Rw@75F`` using the Bateman-Konen (1977)
+       Chart SP-2 relation (smoothly transitioning to ``Rw = Rwe`` in the dilute limit),
+       then Arps-shift back to ``formation_temp_c``.
+
+    Best practice: pick ``ssp`` in a thick, clean, water-bearing sand (bed thickness > 3 m)
+    after shale-baseline detrending (:func:`quick_pp.qaqc.sp_baseline_shift`).
+
+    Args:
+        ssp (np.ndarray or float): Static SP deflection relative to shale baseline [mV].
+        rmf (np.ndarray or float): Mud filtrate resistivity [ohm.m] at ``rmf_temp_c``.
+        rmf_temp_c (np.ndarray or float, optional): Measurement temperature of ``rmf``
+            [degrees Celsius]. Defaults to 25.0.
+        formation_temp_c (np.ndarray or float, optional): Formation temperature
+            [degrees Celsius]. Defaults to 80.0.
+        mud_type (str, optional): Mud system (e.g. ``'WBM'``, ``'OBM'``). Raises
+            ``ValueError`` if explicitly non-conductive (OBM/SBM/air).
+        min_deflection_mv (float, optional): Warning threshold for weak salinity contrast
+            (``|SSP| < min_deflection_mv``). Defaults to 10.0.
+        return_details (bool, optional): If True, return a dict containing ``rw``,
+            ``rw_75f``, ``rmf_tf``, ``rmfe``, ``rwe``, ``kc``, ``salinity_ppm``, and
+            ``warnings``. Defaults to False.
+
+    Returns:
+        np.ndarray or float or dict: Estimated formation water resistivity ``Rw`` at
+        ``formation_temp_c`` [ohm.m], or a diagnostic dictionary when
+        ``return_details=True``.
+
+    References:
+        Gondouin, M., Tixier, M. P., & Simard, G. L. (1957). An experimental study on the
+        influence of the chemical composition of electrolytes on the SP curve. JPT.
+        Bateman, R. M., & Konen, C. E. (1977). The log analyst and the programmable pocket
+        calculator. The Log Analyst, 18(5).
+    """
+    from quick_pp.porosity import salinity_from_rmf
+    from quick_pp.qaqc import is_conductive_mud
+
+    if not is_conductive_mud(mud_type):
+        raise ValueError(
+            f"SP-based Rw estimation is not valid for non-conductive mud_type='{mud_type}'."
+        )
+
+    is_scalar = (
+        np.isscalar(ssp)
+        and np.isscalar(rmf)
+        and np.isscalar(rmf_temp_c)
+        and np.isscalar(formation_temp_c)
+    )
+
+    ssp_arr, rmf_arr, tmf_c_arr, tf_c_arr = np.broadcast_arrays(
+        np.asarray(ssp, dtype=float),
+        np.asarray(rmf, dtype=float),
+        np.asarray(rmf_temp_c, dtype=float),
+        np.asarray(formation_temp_c, dtype=float),
+    )
+
+    valid = (
+        np.isfinite(ssp_arr)
+        & np.isfinite(rmf_arr)
+        & (rmf_arr > 0.0)
+        & np.isfinite(tmf_c_arr)
+        & np.isfinite(tf_c_arr)
+        & (tf_c_arr > -20.0)
+    )
+
+    if np.any(np.isfinite(rmf_arr) & (rmf_arr <= 0.0)):
+        raise ValueError("rmf must be a positive finite value.")
+
+    warnings_list: list[str] = []
+    if np.any(valid):
+        max_abs_ssp = float(np.nanmax(np.abs(ssp_arr[valid])))
+        if max_abs_ssp < float(min_deflection_mv):
+            msg = (
+                f"Weak SP deflection (max |SSP|={max_abs_ssp:.1f} mV < {min_deflection_mv:.1f} mV): "
+                "Rmf and Rw may have minimal salinity contrast; verify Rw with Pickett/water sample."
+            )
+            warnings_list.append(msg)
+            logger.warning(msg)
+
+    tmf_f = tmf_c_arr * 9.0 / 5.0 + 32.0
+    tf_f = tf_c_arr * 9.0 / 5.0 + 32.0
+
+    # Step 1: Arps shift Rmf to 75 degF and formation temperature
+    arps_to_75 = (tmf_f + 6.77) / (75.0 + 6.77)
+    arps_75_to_tf = (75.0 + 6.77) / (tf_f + 6.77)
+    rmf_75 = np.where(valid, rmf_arr * arps_to_75, np.nan)
+    rmf_tf = np.where(valid, rmf_75 * arps_75_to_tf, np.nan)
+
+    # Step 2: Rmf@75F -> Rmfe@75F (Schlumberger SP-2 / Bateman-Konen) -> Rmfe@Tf
+    rmfe_75_saline = np.maximum((146.0 * rmf_75 - 5.0) / (337.0 * rmf_75 + 77.0), 1e-4)
+    rmfe_75 = np.where(rmf_75 > 0.1, 0.85 * rmf_75, rmfe_75_saline)
+    rmfe = np.where(valid, rmfe_75 * arps_75_to_tf, np.nan)
+
+    # Step 3: Electrochemical potential coefficient Kc and Rwe@Tf
+    kc = 61.0 + 0.133 * tf_f
+    exponent = np.clip(np.where(valid, ssp_arr / kc, 0.0), -6.0, 6.0)
+    rwe = np.where(valid, rmfe * np.power(10.0, exponent), np.nan)
+
+    # Step 4: Rwe@75F -> Rw@75F (Bateman-Konen Chart SP-2 evaluated at 75 degF,
+    # continuous transition at dilute crossover ~1.4745 ohm.m where Rw = Rwe)
+    rwe_75 = np.where(valid, rwe / arps_75_to_tf, np.nan)
+    _a75 = 0.131 * (10.0 ** ((1.0 / np.log10(75.0 / 19.9)) - 2.0))
+    _b75 = 10.0 ** (0.0426 / np.log10(75.0 / 50.8))
+    _dilute_crossover = 1.4745023
+    rw_75_bk = (rwe_75 + _a75) / np.maximum(-0.5 * rwe_75 + _b75, 1e-6)
+    rw_75 = np.where(
+        valid,
+        np.where(rwe_75 < _dilute_crossover, rw_75_bk, rwe_75),
+        np.nan,
+    )
+    rw = np.where(valid, rw_75 * arps_75_to_tf, np.nan)
+
+    if not return_details:
+        return float(rw.item()) if is_scalar else rw
+
+    # Estimate equivalent NaCl salinity (ppm) from Rw@75F using existing salinity_from_rmf
+    sal_arr = np.full(rw_75.shape, np.nan, dtype=float)
+    for idx in np.ndindex(rw_75.shape):
+        val = rw_75[idx]
+        if np.isfinite(val) and val > 0.0:
+            sal_arr[idx] = salinity_from_rmf(
+                float(val), temp_c=(75.0 - 32.0) * 5.0 / 9.0
+            )
+
+    def _unwrap(arr):
+        return float(arr.item()) if is_scalar else arr
+
+    return {
+        "rw": _unwrap(rw),
+        "rw_75f": _unwrap(rw_75),
+        "rmf_tf": _unwrap(rmf_tf),
+        "rmfe": _unwrap(rmfe),
+        "rwe": _unwrap(rwe),
+        "kc": _unwrap(kc),
+        "salinity_ppm": _unwrap(sal_arr),
+        "warnings": warnings_list,
+    }
+
+
 def estimate_rw_archie(phit, rt, a=1, m=2):
     """Estimate formation water resistivity (Rw) from a water-bearing interval using Archie's equation.
 
@@ -836,7 +993,10 @@ def estimate_m_star(m_apparent, b_parameter, qv, rw, phi):
     """Estimate intrinsic cementation exponent (m*) from apparent Archie m in shaly sand.
 
     Corrects an apparent cementation exponent for excess clay conductivity using
-    the Waxman-Smits conductivity factor `1 + B * Qv * Rw`.
+    the Waxman-Smits conductivity factor ``1 + B * Qv * Rw``:
+
+    ``F* = F * (1 + B * Qv * Rw)`` with ``F = phi**(-m)`` and ``F* = phi**(-m*)``
+    gives ``m* = m - ln(1 + B * Qv * Rw) / ln(phi)`` (so ``m* >= m`` since ``ln(phi) < 0``).
 
     Args:
         m_apparent (np.ndarray or float): Apparent Archie cementation exponent (m).
@@ -848,16 +1008,13 @@ def estimate_m_star(m_apparent, b_parameter, qv, rw, phi):
     Returns:
         np.ndarray or float: Intrinsic Waxman-Smits cementation exponent (m*).
     """
-    # Conductivity of water
-    cw = 1.0 / rw
+    clay_correction_factor = np.maximum(1.0, 1.0 + (b_parameter * qv * rw))
+    phi_safe = np.clip(phi, 1e-4, 0.999)
 
-    # The factor by which clay increases conductivity
-    clay_correction_factor = 1 + (b_parameter * qv / cw)
-
-    # Since F = F* / clay_correction_factor
-    # and F = phi**-m, F* = phi**-m*
-    # We can derive:
-    m_star = m_apparent + np.log(clay_correction_factor) / np.log(phi)
+    # F* = F * (1 + B * Qv * Rw)  =>  phi**(-m*) = phi**(-m) * clay_correction_factor
+    # -m* * ln(phi) = -m * ln(phi) + ln(clay_correction_factor)
+    # m* = m - ln(clay_correction_factor) / ln(phi)
+    m_star = m_apparent - np.log(clay_correction_factor) / np.log(phi_safe)
 
     return m_star
 

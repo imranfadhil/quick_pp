@@ -10,6 +10,7 @@
 		LITHOLOGY_TRACK_SPECS,
 		PETRO_COLORS
 	} from '$lib/utils/petrophysicsColors';
+	import { POROSITY_TRACK_RANGE } from '$lib/utils/trackLayout';
 	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
 	import {
 		evalPermTransformEquation,
@@ -47,6 +48,7 @@
 		SANDSTONE_M_MODEL_IDS,
 		evaluateEmpiricalM,
 		isEmpiricalMModel,
+		isUnitAContinuousMModel,
 		type EmpiricalContinuousMModel
 	} from '$lib/utils/continuousM';
 	import {
@@ -98,6 +100,57 @@
 	let showCoreShiftDrawer = $state<boolean>(false);
 	let showVshCalibDrawer = $state<boolean>(false);
 	let emptyPlotMessage = $state<string | null>(null);
+
+	const SW_COMP_MARGIN_L = 62;
+	const SW_COMP_MARGIN_R = 12;
+	const SW_COMP_DOMAINS = {
+		res: [0.0, 0.16] as [number, number],
+		m: [0.185, 0.305] as [number, number],
+		poro: [0.33, 0.48] as [number, number],
+		qv: [0.505, 0.635] as [number, number],
+		vsh: [0.66, 0.77] as [number, number],
+		sw: [0.795, 1.0] as [number, number]
+	};
+
+	interface SwCompHeaderItem {
+		traceName: string;
+		label: string;
+		title?: string;
+		color: string;
+		kind: 'solid' | 'dashed' | 'dotted' | 'marker' | 'diamond' | 'fill';
+		emphasized?: boolean;
+	}
+
+	interface SwCompHeaderTrack {
+		key: string;
+		title: string;
+		leftLabel: string;
+		rightLabel: string;
+		reversed?: boolean;
+		domain: [number, number];
+		items: SwCompHeaderItem[];
+	}
+
+	let swCompHeaderTracks = $state<SwCompHeaderTrack[]>([]);
+	let swCompHiddenTraces = $state<Record<string, boolean>>({});
+
+	function toggleSwCompTrace(traceName: string) {
+		const nextHidden = !swCompHiddenTraces[traceName];
+		swCompHiddenTraces = { ...swCompHiddenTraces, [traceName]: nextHidden };
+		if (!PlotlyLib || !plotEl) return;
+		const data: any[] = (plotEl as any)?.data ?? [];
+		const indicesToUpdate: number[] = [];
+		for (let i = 0; i < data.length; i++) {
+			if (data[i]?.name === traceName) indicesToUpdate.push(i);
+		}
+		if (indicesToUpdate.length > 0) {
+			void PlotlyLib.restyle(
+				plotEl,
+				{ visible: nextHidden ? 'legendonly' : true },
+				indicesToUpdate
+			);
+		}
+	}
 	let spectralReferences = $state<Record<string, { POTA: number; THOR: number; PEF: number }>>(
 		{}
 	);
@@ -4668,7 +4721,122 @@
 				return Math.pow(400000.0 / (sal * tempF), 0.88);
 			};
 
-			// --- TRACK 1: Rw & Rt (log) ---
+			const percentile = (arr: number[], p: number): number => {
+				if (arr.length === 0) return NaN;
+				const sorted = [...arr].sort((a, b) => a - b);
+				const pos = Math.max(0, Math.min(sorted.length - 1, (sorted.length - 1) * p));
+				const lo = Math.floor(pos);
+				const hi = Math.ceil(pos);
+				return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+			};
+			const finiteNums = (arr: (number | null)[]): number[] =>
+				arr.filter((v): v is number => v !== null && Number.isFinite(v));
+
+			// Exclude coal intervals from all saturation comparison tracks so coal seams
+			// leave clean breaks instead of distorting curves and dynamic axis scales.
+			const coalFlagCurve = wellData.curves['COAL_FLAG'] ?? [];
+			const vcoalCurve = wellData.curves['VCOAL'] ?? [];
+			const isCoalIdx = (idx: number): boolean => {
+				const cf = coalFlagCurve[idx];
+				if (Number.isFinite(cf) && cf >= 0.5) return true;
+				const vc = vcoalCurve[idx];
+				if (Number.isFinite(vc) && vc >= 0.5) return true;
+				return false;
+			};
+
+			// Shared m / a / porosity / shale-porosity curves used across Tracks 1–6
+			const mStarCurve = wellData.curves['M_STAR'] ?? [];
+			const mCalcCurve = wellData.curves['M_CALC'] ?? wellData.curves['M_CONTINUOUS'] ?? [];
+			const phitRaw = wellData.curves['PHIT'] ?? [];
+			const phieRaw = wellData.curves['PHIE'] ?? [];
+			const qvCurve = wellData.curves['QV'] ?? wellData.curves['QVN'] ?? [];
+			const isQvnMode = sp.qvMethod === 'qvn';
+			const isEmpiricalActive = isEmpiricalMModel(sp.continuousMModel);
+			const isContinuousM =
+				sp.applyContinuousM &&
+				(isEmpiricalActive ||
+					(Number.isFinite(sp.waterLegFitSlope) &&
+						Number.isFinite(sp.waterLegFitIntercept)) ||
+					mCalcCurve.length > 0);
+			const mArchie = Number.isFinite(sp.m) && sp.m > 0 ? sp.m : 2.0;
+			const aEff =
+				isContinuousM && isUnitAContinuousMModel(sp.continuousMModel)
+					? 1.0
+					: Number.isFinite(sp.a) && sp.a > 0
+						? sp.a
+						: 1.0;
+
+			// Resolve log-derived PHIT_SH up front so Track 2 (m* fallback), Track 3 (Porosity),
+			// and Track 4 (Qvn fallback) all share the exact same shale-porosity values.
+			const phitShCurve = wellData.curves['PHIT_SH'] ?? [];
+			const phidCurve = wellData.curves['PHID'] ?? [];
+			const hasFiniteSwCurve = (arr?: Array<number | null>) =>
+				Boolean(arr && arr.some((v) => v !== null && Number.isFinite(v)));
+			const useEnhSw = workbench.enhanceParams.useEnhancedLogs;
+			const useHcSw =
+				workbench.lithoParams.logCorrectionMode === 'hc' &&
+				(workbench.lithoParams.enableHcCorrection || workbench.lithoParams.useHcCorrected);
+			const nphiSwCurve =
+				useEnhSw && hasFiniteSwCurve(wellData.curves['NPHI_ENH'])
+					? wellData.curves['NPHI_ENH']!
+					: useHcSw && hasFiniteSwCurve(wellData.curves['NPHI_HC'])
+						? wellData.curves['NPHI_HC']!
+						: (wellData.curves['NPHI'] ?? []);
+			const rhobSwCurve =
+				useEnhSw && hasFiniteSwCurve(wellData.curves['RHOB_ENH'])
+					? wellData.curves['RHOB_ENH']!
+					: useHcSw && hasFiniteSwCurve(wellData.curves['RHOB_HC'])
+						? wellData.curves['RHOB_HC']!
+						: (wellData.curves['RHOB'] ?? []);
+			const phiShByIdx = new Map<number, number>();
+			for (const idx of indices) {
+				if (isCoalIdx(idx)) continue;
+				let phiSh: number | null = null;
+				const savedPhiSh = phitShCurve[idx];
+				if (Number.isFinite(savedPhiSh) && savedPhiSh >= 0 && savedPhiSh <= 1.0) {
+					phiSh = savedPhiSh;
+				} else {
+					const nphiVal = nphiSwCurve[idx];
+					let phidVal = phidCurve[idx];
+					if (!Number.isFinite(phidVal)) {
+						const rhobVal = rhobSwCurve[idx];
+						if (Number.isFinite(rhobVal)) {
+							phidVal = (2.65 - rhobVal) / (2.65 - 1.0);
+						}
+					}
+					if (Number.isFinite(nphiVal) && Number.isFinite(phidVal)) {
+						const diff = nphiVal - phidVal;
+						phiSh = Math.max(0.01, Math.min(1.0, diff > 0 ? diff : phidVal));
+					}
+				}
+				if (phiSh !== null && Number.isFinite(phiSh) && phiSh >= 0 && phiSh <= 1.0) {
+					phiShByIdx.set(idx, phiSh);
+				}
+			}
+
+			const getMVal = (idx: number, phi: number): number | null => {
+				if (isCoalIdx(idx)) return null;
+				if (!isContinuousM) return Number.isFinite(phi) && phi > 0 ? mArchie : null;
+				if (!(Number.isFinite(phi) && phi > 0)) return null;
+				if (Number.isFinite(mCalcCurve[idx]) && mCalcCurve[idx] > 0) {
+					return mCalcCurve[idx];
+				}
+				if (isEmpiricalMModel(sp.continuousMModel)) {
+					return evaluateEmpiricalM(sp.continuousMModel, phi, sp.waterSalinity);
+				}
+				if (
+					Number.isFinite(sp.waterLegFitSlope) &&
+					Number.isFinite(sp.waterLegFitIntercept)
+				) {
+					return Math.max(
+						1.0,
+						Math.min(3.5, sp.waterLegFitSlope! * phi + sp.waterLegFitIntercept!)
+					);
+				}
+				return mArchie;
+			};
+
+			// --- TRACK 1: Rw, Rt & Ro (log) ---
 			// X-Axis: 'x' (xaxis)
 			const rtRaw =
 				wellData.curves['RT'] ??
@@ -4677,30 +4845,48 @@
 				wellData.curves['LLD'] ??
 				[];
 			const rwCurve = wellData.curves['RW'] ?? [];
-			const rtX: number[] = [];
+			const rtX: (number | null)[] = [];
 			const rtY: number[] = [];
-			const rwX: number[] = [];
+			const rwX: (number | null)[] = [];
 			const rwY: number[] = [];
+			const roX: (number | null)[] = [];
+			const roY: number[] = [];
 
 			for (const idx of indices) {
 				const d = deptAll[idx];
 				if (!Number.isFinite(d)) continue;
+				const coal = isCoalIdx(idx);
 				const rtVal = rtRaw[idx];
-				if (Number.isFinite(rtVal) && rtVal > 0) {
-					rtX.push(rtVal);
-					rtY.push(d);
-				}
+				rtX.push(!coal && Number.isFinite(rtVal) && rtVal > 0 ? rtVal : null);
+				rtY.push(d);
+
 				const rwVal =
 					Number.isFinite(rwCurve[idx]) && rwCurve[idx] > 0
 						? rwCurve[idx]
 						: getRwAtDepth(d);
-				if (Number.isFinite(rwVal) && rwVal > 0) {
-					rwX.push(rwVal);
-					rwY.push(d);
+				rwX.push(!coal && Number.isFinite(rwVal) && rwVal > 0 ? rwVal : null);
+				rwY.push(d);
+
+				let roVal: number | null = null;
+				if (!coal && Number.isFinite(rwVal) && rwVal > 0) {
+					const phi = phitRaw[idx];
+					const mVal = getMVal(idx, phi);
+					if (mVal !== null && Number.isFinite(phi) && phi > 0.01 && phi <= 0.6) {
+						const cand = (aEff * rwVal) / Math.pow(phi, mVal);
+						if (Number.isFinite(cand) && cand > 0 && cand <= 1e5) {
+							roVal = cand;
+						}
+					}
 				}
+				roX.push(roVal);
+				roY.push(d);
 			}
 
-			if (rtX.length > 0) {
+			const rtFinite = finiteNums(rtX);
+			const roFinite = finiteNums(roX);
+			const rwFinite = finiteNums(rwX);
+
+			if (rtFinite.length > 0) {
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
@@ -4712,7 +4898,19 @@
 					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Rt: %{x:.2f} ohm·m<extra></extra>`
 				});
 			}
-			if (rwX.length > 0) {
+			if (roFinite.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'Ro',
+					x: roX,
+					y: roY.map(toDispDepth),
+					xaxis: 'x',
+					line: { color: '#0891B2', width: 1.3, dash: 'dot' },
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Ro (100% Sw): %{x:.2f} ohm·m<extra></extra>`
+				});
+			}
+			if (rwFinite.length > 0) {
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
@@ -4725,56 +4923,27 @@
 				});
 			}
 
-			// --- TRACK 2: m & m* (linear) ---
+			// --- TRACK 2: m & m* (linear, data-driven scale) ---
 			// X-Axis: 'x3' (xaxis3)
-			const mStarCurve = wellData.curves['M_STAR'] ?? [];
-			const mCalcCurve = wellData.curves['M_CALC'] ?? wellData.curves['M_CONTINUOUS'] ?? [];
-			const phitRaw = wellData.curves['PHIT'] ?? [];
-			const qvCurve = wellData.curves['QV'] ?? wellData.curves['QVN'] ?? [];
-			const isEmpiricalActive = isEmpiricalMModel(sp.continuousMModel);
-			const isContinuousM =
-				sp.applyContinuousM &&
-				(isEmpiricalActive ||
-					(Number.isFinite(sp.waterLegFitSlope) &&
-						Number.isFinite(sp.waterLegFitIntercept)) ||
-					mCalcCurve.length > 0);
-			const mArchie = Number.isFinite(sp.m) && sp.m > 0 ? sp.m : 2.0;
-
-			const mX: number[] = [];
+			const mX: (number | null)[] = [];
 			const mY: number[] = [];
-			const mStarX: number[] = [];
+			const mStarX: (number | null)[] = [];
 			const mStarY: number[] = [];
 
 			for (const idx of indices) {
 				const d = deptAll[idx];
 				if (!Number.isFinite(d)) continue;
+				const coal = isCoalIdx(idx);
 				const phi = phitRaw[idx];
-				let mVal = mArchie;
-				if (isContinuousM) {
-					if (Number.isFinite(mCalcCurve[idx]) && mCalcCurve[idx] > 0) {
-						mVal = mCalcCurve[idx];
-					} else if (isEmpiricalMModel(sp.continuousMModel) && Number.isFinite(phi) && phi > 0) {
-						mVal = evaluateEmpiricalM(sp.continuousMModel, phi, sp.waterSalinity);
-					} else if (
-						Number.isFinite(sp.waterLegFitSlope) &&
-						Number.isFinite(sp.waterLegFitIntercept) &&
-						Number.isFinite(phi) &&
-						phi > 0
-					) {
-						mVal = Math.max(
-							1.0,
-							Math.min(3.5, sp.waterLegFitSlope! * phi + sp.waterLegFitIntercept!)
-						);
-					}
-				}
+				const mVal = getMVal(idx, phi);
 				mX.push(mVal);
 				mY.push(d);
 
 				let mStarVal: number | null = null;
-				if (Number.isFinite(mStarCurve[idx]) && mStarCurve[idx] > 0) {
-					mStarVal = mStarCurve[idx];
-				} else {
-					if (Number.isFinite(phi) && phi > 0.02 && phi < 0.5) {
+				if (!coal && mVal !== null && Number.isFinite(phi) && phi > 0) {
+					if (Number.isFinite(mStarCurve[idx]) && mStarCurve[idx] > 0) {
+						mStarVal = mStarCurve[idx];
+					} else if (phi > 0.01 && phi < 0.6) {
 						const rwVal =
 							Number.isFinite(rwCurve[idx]) && rwCurve[idx] > 0
 								? rwCurve[idx]
@@ -4795,26 +4964,29 @@
 							Number.isFinite(qvCurve[idx]) && qvCurve[idx] >= 0
 								? qvCurve[idx]
 								: Number.isFinite(vsh) && vsh >= 0
-									? (0.16 * vsh) / phi
+									? isQvnMode
+										? (vsh * (phiShByIdx.get(idx) ?? 0.15)) / phi
+										: (0.16 * vsh) / phi
 									: 0;
-						const factor = 1 + bVal * qvVal * rwVal;
-						if (factor >= 1) {
-							mStarVal = mVal - Math.log(factor) / Math.log(phi);
-						}
+						const factor = Math.max(1.0, 1 + bVal * qvVal * rwVal);
+						mStarVal = mVal - Math.log(factor) / Math.log(phi);
 					}
 				}
-				if (
+				mStarX.push(
 					mStarVal !== null &&
-					Number.isFinite(mStarVal) &&
-					mStarVal >= 1.0 &&
-					mStarVal <= 4.0
-				) {
-					mStarX.push(mStarVal);
-					mStarY.push(d);
-				}
+						Number.isFinite(mStarVal) &&
+						mStarVal >= 1.0 &&
+						mStarVal <= 4.0
+						? mStarVal
+						: null
+				);
+				mStarY.push(d);
 			}
 
-			if (mX.length > 0) {
+			const mFinite = finiteNums(mX);
+			const mStarFinite = finiteNums(mStarX);
+
+			if (mFinite.length > 0) {
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
@@ -4834,7 +5006,7 @@
 					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>m: %{x:.2f}<extra></extra>`
 				});
 			}
-			if (mStarX.length > 0) {
+			if (mStarFinite.length > 0) {
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
@@ -4847,19 +5019,35 @@
 				});
 			}
 
-			// --- TRACK 3: PHIT & CPORE (linear reversed) ---
+			// --- TRACK 3: Porosity — PHIT, PHIE, log-derived PHIT_SH & CPORE (linear 0 -> 0.5, matching center pane) ---
 			// X-Axis: 'x4' (xaxis4)
-			const phitX: number[] = [];
+			const phitX: (number | null)[] = [];
 			const phitY: number[] = [];
+			const phieX: (number | null)[] = [];
+			const phieY: number[] = [];
+			const phitShX: (number | null)[] = [];
+			const phitShY: number[] = [];
 			for (const idx of indices) {
 				const d = deptAll[idx];
+				if (!Number.isFinite(d)) continue;
+				const coal = isCoalIdx(idx);
 				const phi = phitRaw[idx];
-				if (Number.isFinite(d) && Number.isFinite(phi) && phi >= 0 && phi <= 0.6) {
-					phitX.push(phi);
-					phitY.push(d);
-				}
+				phitX.push(!coal && Number.isFinite(phi) && phi >= 0 && phi <= 0.6 ? phi : null);
+				phitY.push(d);
+
+				const pe = phieRaw[idx];
+				phieX.push(!coal && Number.isFinite(pe) && pe >= 0 && pe <= 0.6 ? pe : null);
+				phieY.push(d);
+
+				const phiSh = phiShByIdx.get(idx) ?? null;
+				phitShX.push(!coal && phiSh !== null ? phiSh : null);
+				phitShY.push(d);
 			}
-			if (phitX.length > 0) {
+			const phitFinite = finiteNums(phitX);
+			const phieFinite = finiteNums(phieX);
+			const phitShFinite = finiteNums(phitShX);
+
+			if (phitFinite.length > 0) {
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
@@ -4869,6 +5057,30 @@
 					xaxis: 'x4',
 					line: { color: '#0284C7', width: 1.5 },
 					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>PHIT: %{x:.3f} v/v<extra></extra>`
+				});
+			}
+			if (phieFinite.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PHIE',
+					x: phieX,
+					y: phieY.map(toDispDepth),
+					xaxis: 'x4',
+					line: { color: PETRO_COLORS.phie, width: 1.3, dash: 'dot' },
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>PHIE: %{x:.3f} v/v<extra></extra>`
+				});
+			}
+			if (phitShFinite.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PHIT_SH',
+					x: phitShX,
+					y: phitShY.map(toDispDepth),
+					xaxis: 'x4',
+					line: { color: PETRO_COLORS.shaleStroke, width: 1.4, dash: 'dash' },
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>PHIT_SH: %{x:.3f} v/v<extra></extra>`
 				});
 			}
 
@@ -4963,36 +5175,45 @@
 				});
 			}
 
-			// --- TRACK 4: Qv & Qv core (linear) ---
+			// --- TRACK 4: Qv / Qvn & Qv core (linear, dynamic scale) ---
 			// X-Axis: 'x5' (xaxis5)
-			const qvLogX: number[] = [];
+			const qvLabel = isQvnMode ? 'Qvn' : 'Qv';
+			const qvUnit = isQvnMode ? 'v/v' : 'meq/mL';
+			const qvLogX: (number | null)[] = [];
 			const qvLogY: number[] = [];
 			for (const idx of indices) {
 				const d = deptAll[idx];
 				if (!Number.isFinite(d)) continue;
-				let qVal = qvCurve[idx];
-				if (!Number.isFinite(qVal)) {
-					const phi = phitRaw[idx];
-					const vsh = getVshale(idx);
-					if (Number.isFinite(phi) && phi > 0.02 && Number.isFinite(vsh) && vsh >= 0) {
-						qVal = (0.16 * vsh) / phi;
+				const coal = isCoalIdx(idx);
+				let qVal: number | null = null;
+				if (!coal) {
+					const rawQ = qvCurve[idx];
+					if (Number.isFinite(rawQ)) {
+						qVal = rawQ;
+					} else {
+						const phi = phitRaw[idx];
+						const vsh = getVshale(idx);
+						if (Number.isFinite(phi) && phi > 0.02 && Number.isFinite(vsh) && vsh >= 0) {
+							qVal = isQvnMode
+								? (vsh * (phiShByIdx.get(idx) ?? 0.15)) / phi
+								: (0.16 * vsh) / phi;
+						}
 					}
 				}
-				if (Number.isFinite(qVal) && qVal >= 0 && qVal <= 3.0) {
-					qvLogX.push(qVal);
-					qvLogY.push(d);
-				}
+				qvLogX.push(qVal !== null && Number.isFinite(qVal) && qVal >= 0 && qVal <= 5.0 ? qVal : null);
+				qvLogY.push(d);
 			}
-			if (qvLogX.length > 0) {
+			const qvLogFinite = finiteNums(qvLogX);
+			if (qvLogFinite.length > 0) {
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: 'Qv',
+					name: qvLabel,
 					x: qvLogX,
 					y: qvLogY.map(toDispDepth),
 					xaxis: 'x5',
 					line: { color: '#D97706', width: 1.5 },
-					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Qv: %{x:.3f} meq/mL<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>${qvLabel}: %{x:.3f} ${qvUnit}<extra></extra>`
 				});
 			}
 
@@ -5062,17 +5283,17 @@
 
 			// --- TRACK 5: VSHALE ---
 			// X-Axis: 'x6' (xaxis6)
-			const vshX: number[] = [];
+			const vshX: (number | null)[] = [];
 			const vshY: number[] = [];
 			const vshIndices: number[] = [];
 			for (const idx of indices) {
-				const vsh = getVshale(idx);
 				const depth = deptAll[idx];
-				if (Number.isFinite(vsh) && vsh >= 0 && vsh <= 1 && Number.isFinite(depth)) {
-					vshX.push(vsh);
-					vshY.push(toDispDepth(depth));
-					vshIndices.push(idx);
-				}
+				if (!Number.isFinite(depth)) continue;
+				const coal = isCoalIdx(idx);
+				const vsh = getVshale(idx);
+				vshX.push(!coal && Number.isFinite(vsh) && vsh >= 0 && vsh <= 1 ? vsh : null);
+				vshY.push(toDispDepth(depth));
+				vshIndices.push(idx);
 			}
 
 			traces.push({
@@ -5116,98 +5337,268 @@
 				}
 			] as const;
 
+			// Clay-bound water floor Swb = 1 - PHIE / PHIT (reference for SWT models)
+			const swbX: (number | null)[] = [];
+			const swbY: number[] = [];
+			for (const idx of indices) {
+				const d = deptAll[idx];
+				if (!Number.isFinite(d)) continue;
+				const coal = isCoalIdx(idx);
+				const pt = phitRaw[idx];
+				const pe = phieRaw[idx];
+				if (
+					!coal &&
+					Number.isFinite(pt) &&
+					pt > 1e-4 &&
+					Number.isFinite(pe) &&
+					pe >= 0
+				) {
+					swbX.push(Math.max(0, Math.min(1, 1 - pe / pt)));
+				} else {
+					swbX.push(null);
+				}
+				swbY.push(toDispDepth(d));
+			}
+			const swbFinite = finiteNums(swbX);
+			if (swbFinite.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'Swb',
+					x: swbX,
+					y: swbY,
+					xaxis: 'x2',
+					line: { color: '#94A3B8', width: 1.1, dash: 'dot' },
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Swb (bound): %{x:.3f} v/v<extra></extra>`
+				});
+			}
+
 			for (const model of models) {
 				const modelSw = wellData.curves[model.key] ?? [];
-				const xs: number[] = [];
+				const xs: (number | null)[] = [];
 				const ys: number[] = [];
 				const customIdx: number[] = [];
 				const vshAtDepth: (number | null)[] = [];
 				for (const idx of indices) {
+					const depth = deptAll[idx];
+					if (!Number.isFinite(depth)) continue;
+					const coal = isCoalIdx(idx);
 					const modelValue = modelSw[idx];
-					if (
-						Number.isFinite(modelValue) &&
-						modelValue >= 0 &&
-						modelValue <= 1 &&
-						Number.isFinite(deptAll[idx])
-					) {
-						xs.push(modelValue);
-						ys.push(toDispDepth(deptAll[idx]));
-						customIdx.push(idx);
-						const vsh = getVshale(idx);
-						vshAtDepth.push(Number.isFinite(vsh) && vsh >= 0 && vsh <= 1 ? vsh : null);
-					}
+					xs.push(
+						!coal && Number.isFinite(modelValue) && modelValue >= 0 && modelValue <= 1
+							? modelValue
+							: null
+					);
+					ys.push(toDispDepth(depth));
+					customIdx.push(idx);
+					const vsh = getVshale(idx);
+					vshAtDepth.push(!coal && Number.isFinite(vsh) && vsh >= 0 && vsh <= 1 ? vsh : null);
 				}
 				const isSelected = workbench.saturationParams.method === model.method;
 				traces.push({
 					type: 'scatter',
-					mode: 'lines+markers',
+					mode: 'lines',
 					name: model.label,
 					x: xs,
 					y: ys,
 					xaxis: 'x2',
 					customdata: customIdx,
 					text: vshAtDepth,
-					marker: {
-						size: isSelected ? 4 : 2.5,
-						color: model.color,
-						opacity: isSelected ? 0.95 : 0.65,
-						line: { color: '#FFFFFF', width: 0.4 }
-					},
+					opacity: isSelected ? 1.0 : 0.72,
 					line: { color: model.color, width: isSelected ? 2.2 : 1.2 },
 					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>${model.label}: %{x:.3f}<br>${vshKey}: %{text:.3f}<extra></extra>`
 				});
 			}
 
+			// Core water saturation (CSW / Dean-Stark) markers if available
+			const cswX: number[] = [];
+			const cswY: number[] = [];
+			const cswLabels: string[] = [];
+			if (wellData.coreSamples && wellData.coreSamples.length > 0) {
+				const seenCsw = new Set<string>();
+				let sampleSeq = 1;
+				wellData.coreSamples.forEach((s, idx) => {
+					const origS = wellData.originalCoreSamples?.[idx];
+					const dCur = Number(s.depth ?? s.DEPTH ?? origS?.depth);
+					const dRaw = Number(s.raw_depth ?? origS?.raw_depth ?? dCur);
+					const sd = Number.isFinite(dCur) ? dCur : dRaw;
+					if (!isSampleInActiveFilter(s, sd)) return;
+					const swRaw = Number(s.sw ?? s.SW ?? s.csw ?? s.CSW ?? s.sw_core ?? s.SW_CORE);
+					const swVal =
+						Number.isFinite(swRaw) && swRaw >= 0
+							? swRaw > 1.0
+								? swRaw / 100.0
+								: swRaw
+							: null;
+					if (swVal !== null && swVal >= 0 && swVal <= 1.0) {
+						const key = `${sd.toFixed(3)}_${swVal.toFixed(4)}`;
+						if (!seenCsw.has(key)) {
+							seenCsw.add(key);
+							cswX.push(swVal);
+							cswY.push(sd);
+							const sName = String(
+								s.sample_name ?? s.SAMPLE ?? `Plug #${sampleSeq++}`
+							).trim();
+							cswLabels.push(sName);
+						}
+					}
+				});
+			}
+			if (cswX.length === 0) {
+				const cswRaw = wellData.curves['CSW'] ?? wellData.curves['SW_CORE'];
+				if (cswRaw && cswRaw.length === deptAll.length) {
+					for (const idx of indices) {
+						const d = deptAll[idx];
+						const swRaw = Number(cswRaw[idx]);
+						const swVal =
+							Number.isFinite(swRaw) && swRaw >= 0
+								? swRaw > 1.0
+									? swRaw / 100.0
+									: swRaw
+								: null;
+						if (Number.isFinite(d) && swVal !== null && swVal >= 0 && swVal <= 1.0) {
+							cswX.push(swVal);
+							cswY.push(d);
+							cswLabels.push('');
+						}
+					}
+				}
+			}
+			if (cswX.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: 'CSW (Core)',
+					x: cswX,
+					y: cswY.map(toDispDepth),
+					xaxis: 'x2',
+					text: cswLabels.map((lbl) => (lbl ? `<br>${lbl}` : '')),
+					marker: {
+						symbol: 'circle',
+						color: '#0F172A',
+						size: 6,
+						line: { color: '#FFFFFF', width: 0.6 }
+					},
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>CSW: %{x:.3f} v/v%{text}<extra></extra>`
+				});
+			}
+
 			baseLayout.dragmode = 'pan';
-			// Track 1: Rw & Rt (log)
-			const minRwVal = rwX.length > 0 ? Math.min(...rwX) : 0.05;
-			const minRtVal = rtX.length > 0 ? Math.min(...rtX) : 0.2;
+			const baseX = { ...baseLayout.xaxis };
+			// Track 1: Rw, Rt & Ro (decade-snapped dynamic log scale with minor gridlines)
+			const minRwVal = rwFinite.length > 0 ? Math.min(...rwFinite) : 0.05;
+			const minRtVal = rtFinite.length > 0 ? Math.min(...rtFinite) : 0.2;
 			const minResVal = Math.min(minRwVal, minRtVal, 0.02);
-			const xMinLog = Math.floor(Math.log10(Math.max(1e-4, minResVal)));
+			const xMinLog = Math.min(-2, Math.floor(Math.log10(Math.max(1e-4, minResVal))));
+			const p98Rt =
+				rtFinite.length >= 20
+					? percentile(rtFinite, 0.98)
+					: rtFinite.length > 0
+						? Math.max(...rtFinite)
+						: 10;
+			const maxRwVal = rwFinite.length > 0 ? Math.max(...rwFinite) : 0.1;
+			const refMaxRes = Math.max(p98Rt, maxRwVal, 10);
+			const xMaxLog =
+				refMaxRes > 1000
+					? Math.log10(2000)
+					: Math.max(1, Math.min(3, Math.ceil(Math.log10(refMaxRes))));
+			const formatLogTick = (logExp: number): string => {
+				const v = Math.pow(10, logExp);
+				if (v >= 1000) return String(Math.round(v));
+				if (v >= 1) return String(Number(v.toFixed(1)));
+				return String(Number(v.toFixed(4)));
+			};
+
 			baseLayout.xaxis = {
-				...baseLayout.xaxis,
-				domain: [0.0, 0.14],
-				title: { text: 'Rw & Rt (\u03a9\u00b7m)' },
+				...baseX,
+				domain: SW_COMP_DOMAINS.res,
+				title: undefined,
+				automargin: false,
 				type: 'log',
-				range: [Math.min(-2, xMinLog), Math.log10(2000)],
+				range: [xMinLog, xMaxLog],
+				dtick: 1,
+				minor: {
+					dtick: 'D1',
+					showgrid: true,
+					gridcolor: '#F1F5F9',
+					gridwidth: 1
+				},
 				anchor: 'y',
 				fixedrange: true
 			};
-			// Track 2: m & m* (linear)
+
+			// Track 2: m & m* (dynamic data-driven linear scale)
+			const allMVals = [...mFinite, ...mStarFinite];
+			let mRangeMin = 1.5;
+			let mRangeMax = 2.5;
+			if (allMVals.length > 0) {
+				const loRaw = allMVals.length >= 20 ? percentile(allMVals, 0.01) : Math.min(...allMVals);
+				const hiRaw = allMVals.length >= 20 ? percentile(allMVals, 0.99) : Math.max(...allMVals);
+				const pad = Math.max((hiRaw - loRaw) * 0.15, 0.05);
+				let lo = loRaw - pad;
+				let hi = hiRaw + pad;
+				if (hi - lo < 0.4) {
+					const mid = 0.5 * (lo + hi);
+					lo = mid - 0.2;
+					hi = mid + 0.2;
+				}
+				mRangeMin = Math.max(1.0, Math.floor(lo * 10) / 10);
+				mRangeMax = Math.min(3.5, Math.ceil(hi * 10) / 10);
+				if (mRangeMax - mRangeMin < 0.2) {
+					mRangeMax = Math.min(3.5, Number((mRangeMin + 0.4).toFixed(1)));
+				}
+			}
 			baseLayout.xaxis3 = {
-				...baseLayout.xaxis,
-				domain: [0.17, 0.29],
-				title: { text: 'm & m*' },
+				...baseX,
+				domain: SW_COMP_DOMAINS.m,
+				title: undefined,
+				automargin: false,
 				type: 'linear',
-				range: [1.0, 3.0],
+				range: [mRangeMin, mRangeMax],
 				anchor: 'y',
 				fixedrange: true
 			};
-			// Track 3: PHIT & CPORE (linear reversed)
+			// Track 3: Porosity — PHIT, PHIE, PHIT_SH & CPORE (linear 0 -> 0.5 matching center pane)
 			baseLayout.xaxis4 = {
-				...baseLayout.xaxis,
-				domain: [0.32, 0.46],
-				title: { text: 'PHIT & CPORE' },
+				...baseX,
+				domain: SW_COMP_DOMAINS.poro,
+				title: undefined,
+				automargin: false,
 				type: 'linear',
-				range: [0.45, 0],
+				range: [POROSITY_TRACK_RANGE[0], POROSITY_TRACK_RANGE[1]],
 				anchor: 'y',
 				fixedrange: true
 			};
-			// Track 4: Qv & Qv Core (linear)
+			// Track 4: Qv / Qvn & Qv Core (dynamic linear scale)
+			const allQvVals = [...qvLogFinite, ...qvCoreX].filter((v) => Number.isFinite(v));
+			const qvP98 =
+				allQvVals.length >= 20
+					? percentile(allQvVals, 0.98)
+					: allQvVals.length > 0
+						? Math.max(...allQvVals)
+						: 1.0;
+			const qvCap = isQvnMode ? 2.0 : 3.0;
+			const qvStep = qvP98 <= 0.6 ? 0.1 : 0.25;
+			const qvUpper = Math.max(
+				0.5,
+				Math.min(qvCap, Math.ceil((qvP98 * 1.15) / qvStep) * qvStep)
+			);
 			baseLayout.xaxis5 = {
-				...baseLayout.xaxis,
-				domain: [0.49, 0.63],
-				title: { text: 'Qv (meq/mL)' },
+				...baseX,
+				domain: SW_COMP_DOMAINS.qv,
+				title: undefined,
+				automargin: false,
 				type: 'linear',
-				range: [0, 1.5],
+				range: [0, qvUpper],
 				anchor: 'y',
 				fixedrange: true
 			};
 			// Track 5: VSHALE (linear)
 			baseLayout.xaxis6 = {
-				...baseLayout.xaxis,
-				domain: [0.66, 0.78],
-				title: { text: `${vshKey} (v/v)` },
+				...baseX,
+				domain: SW_COMP_DOMAINS.vsh,
+				title: undefined,
+				automargin: false,
 				type: 'linear',
 				range: [0, 1],
 				anchor: 'y',
@@ -5215,19 +5606,223 @@
 			};
 			// Track 6: Sw comparison (linear reversed)
 			baseLayout.xaxis2 = {
-				...baseLayout.xaxis,
-				domain: [0.81, 1.0],
-				title: { text: 'Sw (v/v)' },
+				...baseX,
+				domain: SW_COMP_DOMAINS.sw,
+				title: undefined,
+				automargin: false,
 				type: 'linear',
 				range: [1, 0],
 				anchor: 'y',
 				fixedrange: true
 			};
+
+			// Reference lines: Rsh (for Simandoux/Indonesian) & Sw pay cutoff
+			const swShapes: any[] = [];
+			const swAnnotations: any[] = [];
+			if (
+				(sp.method === 'simandoux' || sp.method === 'indonesian') &&
+				Number.isFinite(sp.rsh) &&
+				sp.rsh > 0 &&
+				sp.rsh >= Math.pow(10, xMinLog) &&
+				sp.rsh <= Math.pow(10, xMaxLog)
+			) {
+				swShapes.push({
+					type: 'line',
+					xref: 'x',
+					yref: 'paper',
+					x0: sp.rsh,
+					x1: sp.rsh,
+					y0: 0,
+					y1: 1,
+					line: { color: '#64748B', width: 1, dash: 'dashdot' }
+				});
+				swAnnotations.push({
+					xref: 'x',
+					yref: 'paper',
+					x: Math.log10(sp.rsh),
+					y: 0.995,
+					text: `Rsh=${sp.rsh.toFixed(1)}`,
+					showarrow: false,
+					xanchor: Math.log10(sp.rsh) > 0.5 * (xMinLog + xMaxLog) ? 'right' : 'left',
+					yanchor: 'top',
+					font: { family: 'Inter', size: 8.5, color: '#475569' },
+					bgcolor: 'rgba(255,255,255,0.8)'
+				});
+			}
+			if (Number.isFinite(sp.swPayCutoff) && sp.swPayCutoff > 0 && sp.swPayCutoff < 1) {
+				swShapes.push({
+					type: 'line',
+					xref: 'x2',
+					yref: 'paper',
+					x0: sp.swPayCutoff,
+					x1: sp.swPayCutoff,
+					y0: 0,
+					y1: 1,
+					line: { color: '#DC2626', width: 1, dash: 'dot' }
+				});
+				swAnnotations.push({
+					xref: 'x2',
+					yref: 'paper',
+					x: sp.swPayCutoff,
+					y: 0.995,
+					text: `Sw=${sp.swPayCutoff.toFixed(2)}`,
+					showarrow: false,
+					// Track 6 is reversed [1, 0], so values >= 0.5 sit on the left half -> anchor left to keep text inside Track 6
+					xanchor: sp.swPayCutoff >= 0.5 ? 'left' : 'right',
+					yanchor: 'top',
+					font: { family: 'Inter', size: 8.5, color: '#B91C1C' },
+					bgcolor: 'rgba(255,255,255,0.8)'
+				});
+			}
+			if (swShapes.length > 0) baseLayout.shapes = swShapes;
+			if (swAnnotations.length > 0) baseLayout.annotations = swAnnotations;
+
+			// Build per-track header metadata aligned to the 6 domains
+			const mTraceName = isContinuousM
+				? isEmpiricalMModel(sp.continuousMModel)
+					? `m (${EMPIRICAL_M_MODELS[sp.continuousMModel].shortLabel} continuous)`
+					: 'm (Calibrated continuous)'
+				: 'm (Archie)';
+			const mShortLabel = isContinuousM
+				? isEmpiricalMModel(sp.continuousMModel)
+					? `m (${EMPIRICAL_M_MODELS[sp.continuousMModel].shortLabel})`
+					: 'm (Cal)'
+				: 'm';
+			const swShortLabels: Record<string, string> = {
+				archie: 'Archie',
+				waxman_smits: 'WS',
+				simandoux: 'Sim',
+				indonesian: 'Indon',
+				dual_water: 'DW'
+			};
+			const headerTracks: SwCompHeaderTrack[] = [
+				{
+					key: 'res',
+					title: 'Resistivity (Ω·m)',
+					leftLabel: formatLogTick(xMinLog),
+					rightLabel: formatLogTick(xMaxLog),
+					domain: SW_COMP_DOMAINS.res,
+					items: [
+						...(rtFinite.length > 0
+							? [{ traceName: 'Rt', label: 'Rt', title: 'True formation resistivity (Rt)', color: '#DC2626', kind: 'solid' as const }]
+							: []),
+						...(roFinite.length > 0
+							? [{ traceName: 'Ro', label: 'Ro', title: '100% water-bearing resistivity (a·Rw / Φ^m)', color: '#0891B2', kind: 'dotted' as const }]
+							: []),
+						...(rwFinite.length > 0
+							? [{ traceName: 'Rw', label: 'Rw', title: 'Formation water resistivity (Rw)', color: '#2563EB', kind: 'dashed' as const }]
+							: [])
+					]
+				},
+				{
+					key: 'm',
+					title: 'm & m*',
+					leftLabel: String(mRangeMin),
+					rightLabel: String(mRangeMax),
+					domain: SW_COMP_DOMAINS.m,
+					items: [
+						...(mFinite.length > 0
+							? [{
+									traceName: mTraceName,
+									label: mShortLabel,
+									title: mTraceName,
+									color: isContinuousM ? '#0284C7' : '#64748B',
+									kind: isContinuousM ? ('solid' as const) : ('dotted' as const)
+								}]
+							: []),
+						...(mStarFinite.length > 0
+							? [{ traceName: 'm* (WS)', label: 'm*', title: 'Waxman-Smits intrinsic cementation exponent (m* = m − ln(1 + B·Qv·Rw) / ln(φ))', color: '#7C3AED', kind: 'solid' as const }]
+							: [])
+					]
+				},
+				{
+					key: 'poro',
+					title: 'Porosity (v/v)',
+					leftLabel: String(POROSITY_TRACK_RANGE[0]),
+					rightLabel: String(POROSITY_TRACK_RANGE[1]),
+					domain: SW_COMP_DOMAINS.poro,
+					items: [
+						...(phitFinite.length > 0
+							? [{ traceName: 'PHIT', label: 'PHIT', title: 'Total porosity (PHIT)', color: '#0284C7', kind: 'solid' as const }]
+							: []),
+						...(phieFinite.length > 0
+							? [{ traceName: 'PHIE', label: 'PHIE', title: 'Effective porosity (PHIE)', color: PETRO_COLORS.phie, kind: 'dotted' as const }]
+							: []),
+						...(phitShFinite.length > 0
+							? [{ traceName: 'PHIT_SH', label: 'PHIT_SH', title: 'Log-derived shale porosity (PHIT_SH)', color: PETRO_COLORS.shaleStroke, kind: 'dashed' as const }]
+							: []),
+						...(cporeX.length > 0
+							? [{ traceName: 'CPORE', label: 'CPORE', title: 'Core porosity plugs (CPORE)', color: '#0F172A', kind: 'marker' as const }]
+							: [])
+					]
+				},
+				{
+					key: 'qv',
+					title: `${qvLabel} (${qvUnit})`,
+					leftLabel: '0',
+					rightLabel: String(Number(qvUpper.toFixed(2))),
+					domain: SW_COMP_DOMAINS.qv,
+					items: [
+						...(qvLogFinite.length > 0
+							? [{ traceName: qvLabel, label: qvLabel, title: isQvnMode ? 'Normalized clay counterion concentration (Qvn)' : 'Cation exchange capacity per unit pore volume (Qv)', color: '#D97706', kind: 'solid' as const }]
+							: []),
+						...(qvCoreX.length > 0
+							? [{ traceName: 'Qv Core', label: 'Core', title: 'Core Qv measurements', color: '#B45309', kind: 'diamond' as const }]
+							: [])
+					]
+				},
+				{
+					key: 'vsh',
+					title: `${vshKey} (v/v)`,
+					leftLabel: '0',
+					rightLabel: '1',
+					domain: SW_COMP_DOMAINS.vsh,
+					items: [
+						{ traceName: vshKey, label: vshKey, title: 'Shale volume (v/v)', color: '#16A34A', kind: 'fill' as const }
+					]
+				},
+				{
+					key: 'sw',
+					title: 'Sw (v/v)',
+					leftLabel: '1',
+					rightLabel: '0',
+					reversed: true,
+					domain: SW_COMP_DOMAINS.sw,
+					items: [
+						...models.map((m) => ({
+							traceName: m.label,
+							label: swShortLabels[m.method] ?? m.label,
+							title: `${m.label}${workbench.saturationParams.method === m.method ? ' (Active)' : ''}`,
+							color: m.color,
+							kind: 'solid' as const,
+							emphasized: workbench.saturationParams.method === m.method
+						})),
+						...(swbFinite.length > 0
+							? [{ traceName: 'Swb', label: 'Swb', title: 'Clay-bound water saturation floor (1 − PHIE/PHIT)', color: '#94A3B8', kind: 'dotted' as const }]
+							: []),
+						...(cswX.length > 0
+							? [{ traceName: 'CSW (Core)', label: 'CSW', title: 'Core water saturation (CSW)', color: '#0F172A', kind: 'marker' as const }]
+							: [])
+					]
+				}
+			];
+
+			// Apply any user-toggled curve visibility from the per-track headers
+			for (const t of traces) {
+				if (t?.name && swCompHiddenTraces[t.name]) {
+					t.visible = 'legendonly';
+				}
+			}
+
+			// Native Plotly legend disabled — per-track HTML headers sit directly above each track
+			baseLayout.showlegend = false;
+			baseLayout.margin = { l: SW_COMP_MARGIN_L, r: SW_COMP_MARGIN_R, t: 6, b: 24 };
 			baseLayout.yaxis.autorange = 'reversed';
-			baseLayout.yaxis.title = { text: `Depth (${dUnit})` };
+			baseLayout.yaxis.automargin = false;
+			baseLayout.yaxis.title = { text: `Depth (${dUnit})`, standoff: 6 };
 			baseLayout.yaxis.fixedrange = false;
 			baseLayout.uirevision = `sw-comp-${workbench.projectId}-${workbench.wellId}-${dUnit}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
-			return { traces, layout: baseLayout };
+			return { traces, layout: baseLayout, swCompHeaderTracks: headerTracks };
 		}
 
 		if (effectiveMode === 'toc-tracks') {
@@ -9414,18 +10009,56 @@
 			void wellData.curves['LLD'];
 			void wellData.curves['RW'];
 			void wellData.curves['M_STAR'];
+			void wellData.curves['M_CALC'];
 			void wellData.curves['PHIT'];
+			void wellData.curves['PHIE'];
+			void wellData.curves['PHIT_SH'];
+			void wellData.curves['PHID'];
+			void wellData.curves['NPHI'];
+			void wellData.curves['NPHI_ENH'];
+			void wellData.curves['NPHI_HC'];
+			void wellData.curves['RHOB'];
+			void wellData.curves['RHOB_ENH'];
+			void wellData.curves['RHOB_HC'];
 			void wellData.curves['CPORE'];
+			void wellData.curves['CSW'];
+			void wellData.curves['SW_CORE'];
 			void wellData.curves['QV'];
 			void wellData.curves['QVN'];
 			void wellData.curves['QV_CORE'];
+			void wellData.curves['VSHALE'];
+			void wellData.curves['VCLAY'];
+			void wellData.curves['VSILT'];
+			void wellData.curves['COAL_FLAG'];
+			void wellData.curves['VCOAL'];
+			void wellData.curves['SWT_ARCHIE'];
+			void wellData.curves['SWT_WAXMAN'];
+			void wellData.curves['SWE_SIMANDOUX'];
+			void wellData.curves['SWE_INDONESIAN'];
+			void wellData.curves['SWT_DUAL_WATER'];
 			void wellData.coreSamples;
+			void workbench.enhanceParams.useEnhancedLogs;
+			void workbench.lithoParams.logCorrectionMode;
+			void workbench.lithoParams.enableHcCorrection;
+			void workbench.lithoParams.useHcCorrected;
+			void workbench.saturationParams.method;
+			void workbench.saturationParams.a;
+			void workbench.saturationParams.m;
+			void workbench.saturationParams.applyContinuousM;
+			void workbench.saturationParams.continuousMModel;
+			void workbench.saturationParams.waterLegFitSlope;
+			void workbench.saturationParams.waterLegFitIntercept;
+			void workbench.saturationParams.qvMethod;
+			void workbench.saturationParams.rsh;
+			void workbench.saturationParams.swPayCutoff;
 		} else if (mode === 'toc-tracks') {
 			void wellData.curves['DEPT'];
 			void wellData.curves['DEPTH'];
 			void wellData.curves['VSHALE'];
 			void wellData.curves['VCLAY'];
 			void wellData.curves['VSILT'];
+			void wellData.curves['COAL_FLAG'];
+			void wellData.curves['VCOAL'];
 			void wellData.curves['VSH_GR'];
 			void wellData.curves['RT'];
 			void wellData.curves['RD'];
@@ -9448,6 +10081,8 @@
 			void wellData.curves['VSHALE'];
 			void wellData.curves['VCLAY'];
 			void wellData.curves['VSILT'];
+			void wellData.curves['COAL_FLAG'];
+			void wellData.curves['VCOAL'];
 			void wellData.curves['SWE_SIMANDOUX'];
 			void wellData.curves['SWE_INDONESIAN'];
 			void wellData.curves['SWT_ARCHIE'];
@@ -9674,11 +10309,16 @@
 		let cancelled = false;
 		const rafId = requestAnimationFrame(() => {
 			if (cancelled || !PlotlyLib || !plotEl) return;
-			const { traces, layout } = untrack(() => {
-				const res = buildCrossplot();
+			const { traces, layout, swCompHeaderTracks: nextSwHeaders } = untrack(() => {
+				const res = buildCrossplot() as {
+					traces: any[];
+					layout: any;
+					swCompHeaderTracks?: SwCompHeaderTrack[];
+				};
 				applyBrushedSelectionOverlay(res.traces);
 				return res;
 			});
+			swCompHeaderTracks = mode === 'sw-comparison' ? (nextSwHeaders ?? []) : [];
 			emptyPlotMessage = untrack(() => getEmptyPlotMessage(mode, traces));
 			layout.autosize = true;
 			const depthPlot =
@@ -9703,6 +10343,7 @@
 			if (
 				visibleLegendTraces > 5 &&
 				!hasTraceColorbar &&
+				mode !== 'sw-comparison' &&
 				mode !== 'depth-alignment-qc' &&
 				mode !== 'env-corr-qc' &&
 				mode !== 'hc-corr-qc' &&
@@ -11627,6 +12268,99 @@
 		<p class="shrink-0 px-2 py-1 text-[10px] leading-snug text-[var(--text-secondary)]">
 			{spectralNote}
 		</p>
+	{/if}
+	{#if effectiveMode === 'sw-comparison' && swCompHeaderTracks.length > 0}
+		<div
+			class="flex shrink-0 items-stretch border-b border-slate-200 bg-slate-50/90 select-none"
+		>
+			<div
+				style="width: {SW_COMP_MARGIN_L}px;"
+				class="flex shrink-0 flex-col items-center justify-center border-r border-slate-200/80 px-1 py-1 text-center"
+			>
+				<span class="text-[8.5px] font-bold tracking-wide text-slate-700">DEPTH</span>
+				<span class="mono-num text-[8px] font-medium text-slate-500"
+					>({depthDisplay.unit})</span
+				>
+			</div>
+			<div
+				class="relative min-h-[64px] flex-1"
+				style="margin-right: {SW_COMP_MARGIN_R}px;"
+			>
+				{#each swCompHeaderTracks as track (track.key)}
+					<div
+						style="left: {(track.domain[0] * 100).toFixed(3)}%; width: {(
+							(track.domain[1] - track.domain[0]) *
+							100
+						).toFixed(3)}%;"
+						class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/80 bg-white/95 px-1 py-0.5"
+					>
+						<div
+							class="truncate text-center text-[8.5px] leading-tight font-bold text-slate-800"
+							title={track.title}
+						>
+							{track.title}
+						</div>
+						<div class="my-0.5 flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5">
+							{#each track.items as item (item.traceName)}
+								{@const isHidden = Boolean(swCompHiddenTraces[item.traceName])}
+								<button
+									type="button"
+									onclick={() => toggleSwCompTrace(item.traceName)}
+									title="{item.title ?? item.label} (click to {isHidden ? 'show' : 'hide'})"
+									class="inline-flex cursor-pointer items-center gap-0.5 rounded-2xs px-0.5 text-[8px] leading-none transition-opacity hover:bg-slate-100 {isHidden
+										? 'line-through opacity-35'
+										: ''} {item.emphasized
+										? 'bg-slate-100/90 font-bold text-slate-900 ring-1 ring-slate-300/80'
+										: 'font-medium text-slate-700'}"
+								>
+									{#if item.kind === 'marker'}
+										<span
+											class="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+											style="background: {item.color};"
+										></span>
+									{:else if item.kind === 'diamond'}
+										<span
+											class="inline-block h-1.5 w-1.5 shrink-0 rotate-45"
+											style="background: {item.color};"
+										></span>
+									{:else if item.kind === 'fill'}
+										<span
+											class="inline-block h-1.5 w-2 shrink-0 rounded-[1px] border"
+											style="border-color: {item.color}; background: rgba(22, 163, 74, 0.22);"
+										></span>
+									{:else if item.kind === 'dashed'}
+										<span
+											class="inline-block w-2.5 shrink-0 border-t-[1.5px] border-dashed"
+											style="border-color: {item.color};"
+										></span>
+									{:else if item.kind === 'dotted'}
+										<span
+											class="inline-block w-2.5 shrink-0 border-t-[1.5px] border-dotted"
+											style="border-color: {item.color};"
+										></span>
+									{:else}
+										<span
+											class="inline-block w-2.5 shrink-0 {item.emphasized
+												? 'h-[2px]'
+												: 'h-[1.5px]'}"
+											style="background: {item.color};"
+										></span>
+									{/if}
+									<span class="whitespace-nowrap">{item.label}</span>
+								</button>
+							{/each}
+						</div>
+						<div
+							class="mono-num flex items-center justify-between border-t border-slate-100 pt-0.5 text-[7.5px] leading-none font-medium text-slate-500"
+						>
+							<span>{track.leftLabel}</span>
+							<span class="text-[6.5px] text-slate-400">{track.reversed ? '◄' : '►'}</span>
+							<span>{track.rightLabel}</span>
+						</div>
+					</div>
+				{/each}
+			</div>
+		</div>
 	{/if}
 	<div
 		class="relative min-h-0 flex-1 overflow-hidden"

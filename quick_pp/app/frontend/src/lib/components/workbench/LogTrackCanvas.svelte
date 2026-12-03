@@ -288,6 +288,7 @@
 	let showTsOverlay = $state(true);
 	let showDtc = $state(true);
 	let showSpectralGr = $state(true);
+	let showSp = $state(true);
 	let showToc = $state(true);
 	let showFluidInPore = $state(true);
 	let showEnvCorrections = $state(true);
@@ -449,6 +450,43 @@
 	});
 
 	let hasSpectralGr = $derived(hasPota || hasThor || hasUran || hasCgr);
+	const SP_ALIASES = ['SP_NORM', 'SP', 'SSP'] as const;
+	let spCurveKey = $derived.by<string | null>(() => {
+		for (const mnem of SP_ALIASES) {
+			const arr = wellData.curves[mnem];
+			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v))) {
+				return mnem;
+			}
+		}
+		return null;
+	});
+	let hasSp = $derived(spCurveKey !== null);
+	let spTrackRange = $derived.by<{ min: number; max: number }>(() => {
+		if (!spCurveKey) return { min: -160, max: 40 };
+		const arr = wellData.curves[spCurveKey];
+		if (!arr || arr.length === 0) return { min: -160, max: 40 };
+		const vis = wellData.visibleIndices;
+		const vals: number[] = [];
+		if (vis.length > 0) {
+			for (const i of vis) {
+				const v = arr[i];
+				if (typeof v === 'number' && Number.isFinite(v)) vals.push(v);
+			}
+		} else {
+			for (const v of arr) {
+				if (typeof v === 'number' && Number.isFinite(v)) vals.push(v);
+			}
+		}
+		if (vals.length === 0) return { min: -160, max: 40 };
+		vals.sort((a, b) => a - b);
+		const p01 = vals[Math.floor((vals.length - 1) * 0.01)];
+		const p99 = vals[Math.floor((vals.length - 1) * 0.99)];
+		const span = Math.max(100, (p99 - p01) * 1.25);
+		const mid = 0.5 * (p01 + p99);
+		const rLo = Math.floor((mid - 0.5 * span) / 20) * 20;
+		const rHi = Math.ceil((mid + 0.5 * span) / 20) * 20;
+		return rHi > rLo ? { min: rLo, max: rHi } : { min: -160, max: 40 };
+	});
 	let hasTocCurves = $derived.by(() => {
 		const toc = wellData.curves['TOC'];
 		const dlr = wellData.curves['DELTA_LOG_R'];
@@ -1665,6 +1703,28 @@
 				line: { color: '#1E293B', width: 1.15 },
 				hovertemplate: 'CALI: %{customdata:.2f} in<extra></extra>'
 			});
+		}
+		if (hasSp && showSp && spCurveKey) {
+			const spArr = pick(spCurveKey);
+			if (spArr.some((v) => v !== null)) {
+				const spDec = decimateSvg(spArr);
+				const { min: spLo, max: spHi } = spTrackRange;
+				const spSpan = Math.max(1e-6, spHi - spLo);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: spCurveKey === 'SP_NORM' ? 'SP_NORM' : 'SP',
+					x: spDec.map((v) =>
+						v !== null ? Math.max(0, Math.min(200, ((v - spLo) / spSpan) * 200)) : null
+					),
+					customdata: spDec,
+					y: svgDepth,
+					xaxis: 'x',
+					yaxis: 'y',
+					line: { color: PETRO_COLORS.sp, width: 1.25, dash: 'dash' },
+					hovertemplate: `${spCurveKey === 'SP_NORM' ? 'SP (detrended)' : 'SP'}: %{customdata:.1f} mV<extra></extra>`
+				});
+			}
 		}
 		const badholeArr =
 			pick('BADHOLE').length > 0
@@ -3498,6 +3558,9 @@
 		'HURA.',
 		'CALI',
 		'BS',
+		'SP',
+		'SP_NORM',
+		'SSP',
 		'BADHOLE',
 		'BAD_HOLE',
 		'BAD_HOLE_FLAG',
@@ -3646,6 +3709,8 @@
 			perforations,
 			showDtc,
 			showSpectralGr,
+			showSp,
+			spTrackRange,
 			showToc,
 			showFluidInPore,
 			showEnvCorrections,
@@ -4713,6 +4778,19 @@
 					<span style="color: {PETRO_COLORS.pota}" class="font-medium">SGR</span>
 				</label>
 			{/if}
+			{#if hasSp}
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
+					title="Toggle Spontaneous Potential (SP) on Track 1"
+				>
+					<input
+						type="checkbox"
+						bind:checked={showSp}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-violet-600 focus:ring-0"
+					/>
+					<span style="color: {PETRO_COLORS.sp}" class="font-medium">SP</span>
+				</label>
+			{/if}
 			{#if hasTocCurves}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
@@ -4950,6 +5028,24 @@
 						{#if hasUran}
 							<span style="color: {PETRO_COLORS.uran}">U: 0-20</span>
 						{/if}
+					</div>
+				{/if}
+				{#if hasSp && showSp}
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between text-[7.5px] leading-none font-semibold whitespace-nowrap"
+							style="color: {PETRO_COLORS.sp}"
+						>
+							<span>{spTrackRange.min}</span>
+							<span class="font-sans text-[7.5px] font-semibold">
+								{spCurveKey === 'SP_NORM' ? 'SP_NORM' : 'SP'} (mV)
+							</span>
+							<span>{spTrackRange.max}</span>
+						</div>
+						<div
+							class="mt-0.5 h-0 w-full border-t border-dashed"
+							style="border-color: {PETRO_COLORS.sp}"
+						></div>
 					</div>
 				{/if}
 				<div class="flex flex-col">

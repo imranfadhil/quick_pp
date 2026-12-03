@@ -82,6 +82,14 @@ def add_defined_traces(
             ):
                 continue
 
+        # For optional SP curve, only add to Track 1 if present with finite data (SP may be negative or zero)
+        if col == "SP":
+            if (
+                col not in df.columns
+                or not pd.to_numeric(df[col], errors="coerce").notna().any()
+            ):
+                continue
+
         track_num = int(trace_def["track"])
         trace_args = {
             "x": round(df[col], 3) if df[col].dtype == "float64" else df[col],
@@ -485,6 +493,7 @@ def plotly_log(
                 "THOR",
                 "URAN",
                 "CGR",
+                "SP",
             ]:
                 continue
             df[k] = np.nan
@@ -662,6 +671,20 @@ def plotly_log(
             ax_id = "x"
         layout_key = "xaxis" if ax_id == "x" else f"xaxis{ax_id[1:]}"
         cfg = dict(xaxis_defs[tname])
+        if tname == "SP" and "SP" in df.columns:
+            sp_vals = (
+                pd.to_numeric(df["SP"], errors="coerce").dropna().to_numpy(dtype=float)
+            )
+            if sp_vals.size > 0:
+                sp_lo = float(np.percentile(sp_vals, 1))
+                sp_hi = float(np.percentile(sp_vals, 99))
+                span = max(100.0, (sp_hi - sp_lo) * 1.25)
+                mid = 0.5 * (sp_lo + sp_hi)
+                r_lo = float(np.floor((mid - 0.5 * span) / 20.0) * 20.0)
+                r_hi = float(np.ceil((mid + 0.5 * span) / 20.0) * 20.0)
+                if r_hi > r_lo:
+                    cfg["range"] = [r_lo, r_hi]
+                    cfg["dtick"] = max(20.0, round((r_hi - r_lo) / 5.0 / 10.0) * 10.0)
         if ax_id in base_axis_ids:
             # Base subplot x-axes hold the track domain and must never overlay themselves.
             cfg.pop("overlaying", None)

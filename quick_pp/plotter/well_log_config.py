@@ -65,6 +65,7 @@ COLOR_DICT = {
     "THOR": "#06B6D4",
     "URAN": "#8B5CF6",
     "CGR": "#16A34A",
+    "SP": "#0F766E",
 }
 
 UNCERTAINTY_FILL_DICT = {
@@ -94,6 +95,16 @@ TRACE_DEFS = {
             "line_dash": "dash",
             "line_width": 1,
             "line_color": COLOR_DICT["CGR"],
+        },
+    },
+    "SP": {
+        "track": 1,
+        "secondary_y": False,
+        "hide_xaxis": False,
+        "style": {
+            "line_dash": "dash",
+            "line_width": 1.2,
+            "line_color": COLOR_DICT["SP"],
         },
     },
     "POTA": {
@@ -1076,6 +1087,23 @@ XAXIS_DEFS = {
         "overlaying": "x",
         "range": [0, 200],
         "dtick": 50,
+        "type": "linear",
+        "showgrid": False,
+        "zeroline": False,
+    },
+    "SP": {
+        "title": {
+            "text": "SP (mV)",
+            "font": {"color": COLOR_DICT["SP"], "size": font_size},
+        },
+        "tickfont": {"color": COLOR_DICT["SP"], "size": font_size},
+        "side": "top",
+        "anchor": "free",
+        "position": 0.94,
+        "title_standoff": 0.1,
+        "overlaying": "x",
+        "range": [-160, 40],
+        "dtick": 40,
         "type": "linear",
         "showgrid": False,
         "zeroline": False,
