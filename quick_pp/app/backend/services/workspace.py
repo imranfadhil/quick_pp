@@ -2534,8 +2534,8 @@ class WorkspaceLithologyRequest(
         description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction",
     )
     use_qaqc_rhob_recon: bool = Field(
-        True,
-        description="Reuse QAQC RHOB_DEN_CORR curve when present and badhole_treatment == 'reconstruct'",
+        False,
+        description="Reuse QAQC RHOB_DEN_CORR curve when present and covering all active badhole depths",
     )
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
@@ -2742,8 +2742,8 @@ class WorkspacePorosityRequest(
         description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction",
     )
     use_qaqc_rhob_recon: bool = Field(
-        True,
-        description="Reuse QAQC RHOB_DEN_CORR curve when present and badhole_treatment == 'reconstruct'",
+        False,
+        description="Reuse QAQC RHOB_DEN_CORR curve when present and covering all active badhole depths",
     )
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
@@ -5524,13 +5524,15 @@ def _prepare_badhole_reconstructed_rhob(
         existing_corr = pd.to_numeric(df["RHOB_DEN_CORR"], errors="coerce")
         existing_flag = pd.to_numeric(df["DEN_CORR_FLAG"], errors="coerce").fillna(0.0)
         reusable = (existing_flag >= 0.5) & existing_corr.notna()
-        if (not active_bh.any()) or (active_bh & reusable).any():
+        # Only reuse an existing curve if it genuinely covers ALL active badhole depths
+        # (prevents newly added manual badhole overrides from inheriting raw washout RHOB).
+        if (not active_bh.any()) or (not (active_bh & (~reusable)).any()):
             rhob_syn_s = (
                 pd.to_numeric(df["RHOB_SYN"], errors="coerce")
                 if "RHOB_SYN" in df.columns
                 else pd.Series(np.nan, index=df.index, dtype=float)
             )
-            splice_mask = active_bh & existing_corr.notna()
+            splice_mask = active_bh & reusable
             rhob_corr_s = rhob_raw.copy()
             rhob_corr_s.loc[splice_mask] = existing_corr.loc[splice_mask]
             flag_s = pd.Series(0.0, index=df.index, dtype=float)

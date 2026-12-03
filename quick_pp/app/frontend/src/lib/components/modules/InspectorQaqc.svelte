@@ -1273,6 +1273,14 @@
 			}
 			if (res?.reconstruct_summary) {
 				rhobReconSummary = res.reconstruct_summary;
+				workbench.badholeRhobLastMeta = {
+					wellId: workbench.wellId,
+					methodUsed: res.reconstruct_summary.method_used ?? rp.method,
+					predictorsUsed: Array.isArray(res.reconstruct_summary.predictors_used)
+						? res.reconstruct_summary.predictors_used
+						: [],
+					source: 'qaqc'
+				};
 			}
 			if (persist) {
 				if (wellData.hasPendingComputed('qaqc-rhob-recon')) {
@@ -1305,6 +1313,9 @@
 			});
 		}
 		rhobReconSummary = null;
+		if (workbench.badholeRhobLastMeta?.wellId === workbench.wellId) {
+			workbench.badholeRhobLastMeta = null;
+		}
 	}
 
 	async function runEnvCorrections(persist: boolean = false) {

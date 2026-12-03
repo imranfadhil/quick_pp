@@ -933,6 +933,12 @@ class WorkbenchState {
 	/** Controls for the 'rhob-recon-qc' Badhole RHOB Reconstruction QC view. */
 	rhobReconQcViewMode = $state<RhobReconQcViewMode>('depth');
 	rhobReconQcImpactTrack = $state<RhobReconQcImpactTrack>('phit');
+	badholeRhobLastMeta = $state<{
+		wellId: string | null;
+		methodUsed: string;
+		predictorsUsed: string[];
+		source?: string;
+	} | null>(null);
 
 	/** Display units for the 'temp-pressure' Temperature & Pressure Profile plot. */
 	tempPlotUnit = $state<TempDisplayUnit>('degC');
@@ -1164,7 +1170,7 @@ class WorkbenchState {
 		badholeTreatment: 'reconstruct',
 		badholeRhobMethod: 'auto',
 		badholeRhobIncludeNphi: false,
-		badholeRhobUseQaqc: true,
+		badholeRhobUseQaqc: false,
 		fluidDensityMode: 'static',
 		fluidDensityUseHoleSections: true,
 		fluidDensityMudType: 'WBM',

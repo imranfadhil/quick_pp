@@ -23,6 +23,8 @@ export type RhobReconQcImpactTrack = 'phit' | 'delta';
 
 export interface RhobReconQcParamsInput {
 	method: string;
+	methodUsed?: string;
+	predictorsUsed?: string[];
 	rhoMa: number;
 	rhoFl: number;
 	useEnvCorrected?: boolean;
@@ -50,6 +52,9 @@ export interface RhobReconQcSummary {
 	totalSamples: number;
 	hasReconstructed: boolean;
 	hasSynthetic: boolean;
+	methodUsed: string | null;
+	predictorsUsed: string[];
+	goodHoleHcExcluded: number;
 	badholeCount: number;
 	coalCount: number;
 	reconstructedCount: number;
@@ -200,6 +205,8 @@ export function computeRhobReconQcSummary(
 	const rt = firstCurve(curves, ['RT', 'RD', 'RDEP', 'LLD', 'ILD', 'RESD', 'AT90'])?.values;
 	const rhomCurve = curves['RHOM'];
 	const rhoFlCurve = curves['RHO_FL'];
+	const hcFlag = curves['HC_FLAG'];
+	const effectiveMethod = params.methodUsed || params.method;
 
 	const hasReconstructed = Boolean(
 		rhobCorr && rhobCorr.some((v) => isNum(v)) && denFlag && denFlag.some((v) => isNum(v))
@@ -218,8 +225,10 @@ export function computeRhobReconQcSummary(
 	let washoutDeltaCount = 0;
 	let hcWashoutRiskCount = 0;
 
-	const ghErrs: number[] = [];
-	const ghTrues: number[] = [];
+	const ghAllErrs: number[] = [];
+	const ghAllTrues: number[] = [];
+	const ghNonHcErrs: number[] = [];
+	const ghNonHcTrues: number[] = [];
 	const drhobVals: number[] = [];
 	const absDrhobVals: number[] = [];
 	const dphitVals: number[] = [];
@@ -264,8 +273,14 @@ export function computeRhobReconQcSummary(
 		if (!isBh && !isCoal && isNum(rRaw) && rRaw >= 1.7 && rRaw <= 3.05) {
 			goodHoleCount++;
 			if (isNum(rSyn)) {
-				ghErrs.push(rSyn - rRaw);
-				ghTrues.push(rRaw);
+				const err = rSyn - rRaw;
+				ghAllErrs.push(err);
+				ghAllTrues.push(rRaw);
+				const isHc = isNum(hcFlag?.[idx]) && hcFlag![idx]! >= 0.5;
+				if (!isHc) {
+					ghNonHcErrs.push(err);
+					ghNonHcTrues.push(rRaw);
+				}
 			}
 		}
 
@@ -290,7 +305,7 @@ export function computeRhobReconQcSummary(
 					washoutDeltaCount++;
 				}
 				if (
-					params.method === 'den_correction' &&
+					effectiveMethod === 'den_correction' &&
 					((dc !== null && dc > 4.0) ||
 						(medRtGood !== null && isNum(rt?.[idx]) && rt![idx]! >= Math.max(10, 3 * medRtGood)))
 				) {
@@ -299,6 +314,14 @@ export function computeRhobReconQcSummary(
 			}
 		}
 	}
+
+	const useNonHcBlind =
+		effectiveMethod === 'den_correction' &&
+		ghNonHcErrs.length >= 5 &&
+		ghNonHcErrs.length < ghAllErrs.length;
+	const ghErrs = useNonHcBlind ? ghNonHcErrs : ghAllErrs;
+	const ghTrues = useNonHcBlind ? ghNonHcTrues : ghAllTrues;
+	const goodHoleHcExcluded = useNonHcBlind ? ghAllErrs.length - ghNonHcErrs.length : 0;
 
 	let goodHoleRmse: number | null = null;
 	let goodHoleMae: number | null = null;
@@ -371,7 +394,7 @@ export function computeRhobReconQcSummary(
 			id: 'gh_fidelity',
 			label: 'Good-Hole Fidelity',
 			status: goodHoleRmse <= 0.06 ? 'pass' : goodHoleRmse <= 0.12 ? 'warn' : 'fail',
-			detail: `RHOB_SYN vs measured RHOB RMSE = ${goodHoleRmse.toFixed(3)} g/cc${goodHoleR2 !== null ? ` (R² = ${goodHoleR2.toFixed(2)})` : ''} across ${ghErrs.length} gauge-hole pts.`
+			detail: `RHOB_SYN vs measured RHOB RMSE = ${goodHoleRmse.toFixed(3)} g/cc${goodHoleR2 !== null ? ` (R² = ${goodHoleR2.toFixed(2)})` : ''} across ${ghErrs.length} gauge-hole pts${goodHoleHcExcluded > 0 ? ` (${goodHoleHcExcluded} HC pay pts excluded)` : ''}.`
 		});
 	}
 	if (hasSynthetic && goodHoleBias !== null) {
@@ -419,7 +442,7 @@ export function computeRhobReconQcSummary(
 						? `Mean ΔRHOB in caliper washouts = ${meanWashDelta >= 0 ? '+' : ''}${meanWashDelta.toFixed(3)} g/cc (n=${washoutDeltaCount}).`
 						: `All ${reconstructedCount} reconstructed samples are within physical density bounds.`
 		});
-		if (params.method === 'den_correction') {
+		if (effectiveMethod === 'den_correction') {
 			assertions.push({
 				id: 'nphi_hc_guard',
 				label: 'HC / Severe Washout Guard',
@@ -440,6 +463,9 @@ export function computeRhobReconQcSummary(
 		totalSamples,
 		hasReconstructed,
 		hasSynthetic,
+		methodUsed: params.methodUsed ?? null,
+		predictorsUsed: params.predictorsUsed ?? [],
+		goodHoleHcExcluded,
 		badholeCount,
 		coalCount,
 		reconstructedCount,

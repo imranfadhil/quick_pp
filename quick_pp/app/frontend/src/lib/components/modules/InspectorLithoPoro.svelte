@@ -208,10 +208,6 @@
 		warnings: string[];
 	} | null>(null);
 
-	let hasQaqcRhobRecon = $derived(
-		Boolean(wellData.curves['RHOB_DEN_CORR'] && wellData.curves['DEN_CORR_FLAG'])
-	);
-
 	let mmSummary = $state<{
 		chi2_mean: number | null;
 		chi2_p50: number | null;
@@ -744,7 +740,7 @@
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
 			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
-			use_qaqc_rhob_recon: lp.badholeRhobUseQaqc,
+			use_qaqc_rhob_recon: false,
 			manual_overrides: activeOverrides
 		};
 		const gammaArgs = gammaParameters(lp);
@@ -908,6 +904,16 @@
 					carbSummary = null;
 				}
 				badholeRhobSummary = (lithData as any).badhole_rhob_summary ?? null;
+				if (badholeRhobSummary) {
+					workbench.badholeRhobLastMeta = {
+						wellId: workbench.wellId,
+						methodUsed: badholeRhobSummary.method_used ?? lp.badholeRhobMethod,
+						predictorsUsed: Array.isArray(badholeRhobSummary.predictors_used)
+							? badholeRhobSummary.predictors_used
+							: [],
+						source: badholeRhobSummary.source ?? 'reconstructed'
+					};
+				}
 			}
 
 			// 3. Porosity Estimation
@@ -950,6 +956,14 @@
 				vugSummary = lp.model === 'carbonate' ? ((poroData as any).vug_summary ?? null) : null;
 				if ((poroData as any).badhole_rhob_summary) {
 					badholeRhobSummary = (poroData as any).badhole_rhob_summary;
+					workbench.badholeRhobLastMeta = {
+						wellId: workbench.wellId,
+						methodUsed: badholeRhobSummary?.method_used ?? lp.badholeRhobMethod,
+						predictorsUsed: Array.isArray(badholeRhobSummary?.predictors_used)
+							? badholeRhobSummary!.predictors_used
+							: [],
+						source: badholeRhobSummary?.source ?? 'reconstructed'
+					};
 				}
 			}
 
@@ -2937,6 +2951,64 @@
 			</div>
 		</ParameterSection>
 
+		{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate'].includes(workbench.lithoParams.model) || (workbench.lithoParams.model !== 'vsh_bulk' && wellData.vshComparison.allGood.count > 0)}
+			{@const vStat = wellData.vshComparison.active}
+			<ParameterSection
+				title="Vshale Calibration (VSH_GR × VSH_DN)"
+				badge={vStat.rmse !== null ? `RMSE=${fmtNum(vStat.rmse, 3)} · n=${vStat.count}` : `n=${vStat.count}`}
+				defaultOpen={false}
+			>
+				{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate'].includes(workbench.lithoParams.model)}
+					<GammaSource onchange={() => {
+						wellData.applyLiveVshGr();
+						executeLithoPoro(false);
+					}} />
+				{/if}
+				{#if wellData.vshComparison.allGood.count === 0}
+					<p class="mb-1 text-[10px] text-amber-700">No paired gamma and NPHI/RHOB samples are available for calibration.</p>
+				{/if}
+				<div class="grid grid-cols-4 gap-1 text-center">
+					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
+						<div class="text-[9.5px] text-[var(--text-muted)]">RMSE</div>
+						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+							{fmtNum(vStat.rmse, 3)}
+						</div>
+					</div>
+					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
+						<div class="text-[9.5px] text-[var(--text-muted)]">MAE</div>
+						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+							{fmtNum(vStat.mae, 3)}
+						</div>
+					</div>
+					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
+						<div class="text-[9.5px] text-[var(--text-muted)]">Bias</div>
+						<div class="mono-num text-[11px] font-bold {vStat.bias !== null && Math.abs(vStat.bias) > 0.03 ? 'text-amber-700' : 'text-[var(--text-primary)]'}">
+							{vStat.bias !== null && vStat.bias >= 0 ? '+' : ''}{fmtNum(vStat.bias, 3)}
+						</div>
+					</div>
+					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
+						<div class="text-[9.5px] text-[var(--text-muted)]">R²</div>
+						<div class="mono-num text-[11px] font-bold text-[var(--status-ok)]">
+							{fmtNum(vStat.r2, 3)}
+						</div>
+					</div>
+				</div>
+				<button
+					type="button"
+					onclick={() => {
+						workbench.crossplotTemplateOverride = 'vsh-qc';
+						workbench.vshQcView = 'dual';
+					}}
+					class="mt-1.5 h-6 w-full rounded-xs border border-emerald-200 bg-emerald-50/80 px-2 text-[10.5px] font-semibold text-emerald-800 hover:bg-emerald-100"
+				>
+					Open VSH_GR × VSH_DN Calibration &amp; Error Plot →
+				</button>
+				<div class="mt-2">
+					<VshCalibrationPanel onapply={() => executeLithoPoro(false)} />
+				</div>
+			</ParameterSection>
+		{/if}
+
 		<ParameterSection
 			title="Badhole Interval Treatment"
 			badge={badholeStats.present && badholeStats.count > 0
@@ -3003,46 +3075,32 @@
 
 			{#if workbench.lithoParams.badholeTreatment === 'reconstruct'}
 				<div class="mt-1.5 space-y-1.5 rounded-xs border border-amber-200 bg-amber-50/50 p-1.5">
-					{#if hasQaqcRhobRecon}
-						<label class="flex items-center gap-1.5 cursor-pointer text-[10.5px] font-medium text-amber-950">
+					<div class="grid grid-cols-[1fr_140px] items-center gap-x-2">
+						<span class="text-[11px] font-medium text-[var(--text-primary)]">RHOB Method</span>
+						<select
+							bind:value={workbench.lithoParams.badholeRhobMethod}
+							onchange={() => executeLithoPoro(false)}
+							class="h-6.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[11px] font-medium text-[var(--text-primary)]"
+						>
+							<option value="auto">Auto (Ridge → Gardner → N-GR)</option>
+							<option value="multivariate">Good-Hole Ridge</option>
+							<option value="gardner" disabled={!hasSonicCurve}>
+								Calibrated Gardner{hasSonicCurve ? '' : ' (No DTC)'}
+							</option>
+							<option value="den_correction">NPHI + VSH_GR</option>
+						</select>
+					</div>
+
+					{#if workbench.lithoParams.badholeRhobMethod === 'auto' || workbench.lithoParams.badholeRhobMethod === 'multivariate'}
+						<label class="flex items-center gap-1.5 cursor-pointer text-[10px] font-medium text-[var(--text-secondary)]">
 							<input
 								type="checkbox"
-								bind:checked={workbench.lithoParams.badholeRhobUseQaqc}
+								bind:checked={workbench.lithoParams.badholeRhobIncludeNphi}
 								onchange={() => executeLithoPoro(false)}
 								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-amber-600"
 							/>
-							<span>Reuse QAQC <span class="mono-num font-semibold">RHOB_DEN_CORR</span> curve</span>
+							<span>Include NPHI in Ridge predictors</span>
 						</label>
-					{/if}
-
-					{#if !hasQaqcRhobRecon || !workbench.lithoParams.badholeRhobUseQaqc}
-						<div class="grid grid-cols-[1fr_140px] items-center gap-x-2">
-							<span class="text-[11px] font-medium text-[var(--text-primary)]">RHOB Method</span>
-							<select
-								bind:value={workbench.lithoParams.badholeRhobMethod}
-								onchange={() => executeLithoPoro(false)}
-								class="h-6.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[11px] font-medium text-[var(--text-primary)]"
-							>
-								<option value="auto">Auto (Ridge → Gardner → N-GR)</option>
-								<option value="multivariate">Good-Hole Ridge</option>
-								<option value="gardner" disabled={!hasSonicCurve}>
-									Calibrated Gardner{hasSonicCurve ? '' : ' (No DTC)'}
-								</option>
-								<option value="den_correction">NPHI + VSH_GR</option>
-							</select>
-						</div>
-
-						{#if workbench.lithoParams.badholeRhobMethod === 'auto' || workbench.lithoParams.badholeRhobMethod === 'multivariate'}
-							<label class="flex items-center gap-1.5 cursor-pointer text-[10px] font-medium text-[var(--text-secondary)]">
-								<input
-									type="checkbox"
-									bind:checked={workbench.lithoParams.badholeRhobIncludeNphi}
-									onchange={() => executeLithoPoro(false)}
-									class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-amber-600"
-								/>
-								<span>Include NPHI in Ridge predictors</span>
-							</label>
-						{/if}
 					{/if}
 
 					{#if badholeRhobSummary}
@@ -3051,7 +3109,7 @@
 						<div class="rounded-xs border border-amber-200/80 bg-[var(--bg-surface)] p-1.5 text-[9.5px]">
 							<div class="mb-1 flex items-center justify-between text-[var(--text-secondary)]">
 								<span>
-									{badholeRhobSummary.source === 'qaqc' ? 'QAQC Curve' : badholeRhobSummary.method_used}
+									{badholeRhobSummary.method_used}
 									{#if badholeRhobSummary.predictors_used?.length}
 										· <span class="mono-num">{badholeRhobSummary.predictors_used.join(', ')}</span>
 									{/if}
@@ -3120,64 +3178,6 @@
 				{/if}
 			</div>
 		</ParameterSection>
-
-		{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate'].includes(workbench.lithoParams.model) || (workbench.lithoParams.model !== 'vsh_bulk' && wellData.vshComparison.allGood.count > 0)}
-			{@const vStat = wellData.vshComparison.active}
-			<ParameterSection
-				title="Vshale Calibration (VSH_GR × VSH_DN)"
-				badge={vStat.rmse !== null ? `RMSE=${fmtNum(vStat.rmse, 3)} · n=${vStat.count}` : `n=${vStat.count}`}
-				defaultOpen={false}
-			>
-				{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate'].includes(workbench.lithoParams.model)}
-					<GammaSource onchange={() => {
-						wellData.applyLiveVshGr();
-						executeLithoPoro(false);
-					}} />
-				{/if}
-				{#if wellData.vshComparison.allGood.count === 0}
-					<p class="mb-1 text-[10px] text-amber-700">No paired gamma and NPHI/RHOB samples are available for calibration.</p>
-				{/if}
-				<div class="grid grid-cols-4 gap-1 text-center">
-					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
-						<div class="text-[9.5px] text-[var(--text-muted)]">RMSE</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
-							{fmtNum(vStat.rmse, 3)}
-						</div>
-					</div>
-					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
-						<div class="text-[9.5px] text-[var(--text-muted)]">MAE</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
-							{fmtNum(vStat.mae, 3)}
-						</div>
-					</div>
-					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
-						<div class="text-[9.5px] text-[var(--text-muted)]">Bias</div>
-						<div class="mono-num text-[11px] font-bold {vStat.bias !== null && Math.abs(vStat.bias) > 0.03 ? 'text-amber-700' : 'text-[var(--text-primary)]'}">
-							{vStat.bias !== null && vStat.bias >= 0 ? '+' : ''}{fmtNum(vStat.bias, 3)}
-						</div>
-					</div>
-					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
-						<div class="text-[9.5px] text-[var(--text-muted)]">R²</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--status-ok)]">
-							{fmtNum(vStat.r2, 3)}
-						</div>
-					</div>
-				</div>
-				<button
-					type="button"
-					onclick={() => {
-						workbench.crossplotTemplateOverride = 'vsh-qc';
-						workbench.vshQcView = 'dual';
-					}}
-					class="mt-1.5 h-6 w-full rounded-xs border border-emerald-200 bg-emerald-50/80 px-2 text-[10.5px] font-semibold text-emerald-800 hover:bg-emerald-100"
-				>
-					Open VSH_GR × VSH_DN Calibration &amp; Error Plot →
-				</button>
-				<div class="mt-2">
-					<VshCalibrationPanel onapply={() => executeLithoPoro(false)} />
-				</div>
-			</ParameterSection>
-		{/if}
 
 		<ParameterSection
 			title="Hydrocarbon Correction"

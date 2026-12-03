@@ -60,7 +60,7 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
 			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
-			use_qaqc_rhob_recon: lp.badholeRhobUseQaqc,
+			use_qaqc_rhob_recon: false,
 			manual_overrides: activeOverrides.length ? activeOverrides : undefined,
 			...carbonateParameters(lp),
 			...filter

@@ -217,7 +217,7 @@
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
 			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
-			use_qaqc_rhob_recon: lp.badholeRhobUseQaqc,
+			use_qaqc_rhob_recon: false,
 			use_hc_corrected: corrected,
 			use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 			...carbonateParameters(lp),

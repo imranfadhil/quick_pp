@@ -1366,7 +1366,14 @@ def reconstruct_badhole_rhob(
             rhob_clip[0],
             rhob_clip[1],
         )
-        metrics = _block_cv_metrics(rhob_arr[good_hole], syn[good_hole])
+        # Exclude HC-flagged pay intervals from den_correction's good-hole blind QC
+        # (since den_correction assumes water-filled NPHI, gas crossover would skew RMSE).
+        eval_gh = good_hole
+        if hc_arr is not None:
+            gh_water = good_hole & (~(np.isfinite(hc_arr) & (hc_arr >= 0.5)))
+            if int(gh_water.sum()) >= 5:
+                eval_gh = gh_water
+        metrics = _block_cv_metrics(rhob_arr[eval_gh], syn[eval_gh])
         return syn, ["NPHI", "VSH_GR"], metrics
 
     rhob_syn = np.full(n, np.nan, dtype=float)

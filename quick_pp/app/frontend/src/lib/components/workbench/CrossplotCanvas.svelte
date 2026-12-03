@@ -9997,6 +9997,7 @@
 			void workbench.badholeRhobParams.method;
 			void workbench.lithoParams.badholeRhobMethod;
 			void workbench.lithoParams.badholeTreatment;
+			void workbench.badholeRhobLastMeta;
 			void workbench.lithoParams.drySandRhob;
 			void workbench.lithoParams.dryCalcRhob;
 			void workbench.lithoParams.dryDoloRhob;
@@ -10700,8 +10701,14 @@
 			workbench.singleWellStep === 'qaqc'
 				? workbench.badholeRhobParams.method
 				: lp.badholeRhobMethod;
+		const lastMeta =
+			workbench.badholeRhobLastMeta?.wellId === workbench.wellId
+				? workbench.badholeRhobLastMeta
+				: null;
 		return {
 			method: activeMethod,
+			methodUsed: lastMeta?.methodUsed,
+			predictorsUsed: lastMeta?.predictorsUsed,
 			rhoMa,
 			rhoFl: lp.fluidRhob,
 			useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
@@ -11847,12 +11854,20 @@
 	{/if}
 
 	{#if effectiveMode === 'rhob-recon-qc' && rhobReconQcSummary && rhobReconQcSummary.totalSamples > 0}
+		{@const rhobMethodLabel =
+			rhobReconQcSummary.methodUsed === 'multivariate'
+				? 'Ridge'
+				: rhobReconQcSummary.methodUsed === 'gardner'
+					? 'Gardner'
+					: rhobReconQcSummary.methodUsed === 'den_correction'
+						? 'NPHI + VSH_GR'
+						: rhobReconQcSummary.methodUsed}
 		<div
 			class="mono-num flex shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
 		>
 			<div class="flex flex-wrap items-center gap-x-2.5 text-slate-700">
 				<span class="rounded-xs border border-amber-200 bg-amber-50 px-1.5 py-0 font-sans text-[9.5px] font-semibold text-amber-900">
-					Badhole RHOB QC
+					Badhole RHOB QC{#if rhobMethodLabel} · {rhobMethodLabel}{#if rhobReconQcSummary.predictorsUsed.length > 0} <span class="mono-num font-normal text-amber-800">({rhobReconQcSummary.predictorsUsed.join(', ')})</span>{/if}{/if}
 				</span>
 				<span>
 					Reconstructed: <strong class="text-amber-800">{rhobReconQcSummary.reconstructedCount}</strong>

@@ -405,3 +405,133 @@ def test_coal_washout_and_gr_guards_prevent_washed_out_shale_misclassification(
     assert body["reconstruct_summary"]["reconstructed_count"] == 8
     assert np.all(flag[25:33] == 1.0)
     assert np.all(flag[55:59] == 0.0)
+
+
+def test_den_correction_blind_qc_excludes_hc_pay_rows():
+    w = _make_synthetic_well(n=80, seed=13)
+    # Inject a strong good-hole gas zone at indices 40..50 where NPHI+VSH_GR overpredicts RHOB
+    nphi_hc = w["nphi"].copy()
+    rhob_hc = w["rhob_meas"].copy()
+    hc_flag = np.zeros(len(nphi_hc), dtype=float)
+    hc_flag[40:51] = 1.0
+    nphi_hc[40:51] = 0.05
+    rhob_hc[40:51] = 1.98
+
+    _, _, _, s_with_hc = reconstruct_badhole_rhob(
+        rhob=rhob_hc,
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        nphi=nphi_hc,
+        vsh_gr=w["vsh"],
+        hc_flag=hc_flag,
+        method="den_correction",
+        rho_ma=2.65,
+        phin_sh=0.33,
+        phid_sh=0.05,
+        rho_water=1.0,
+    )
+    _, _, _, s_no_hc_mask = reconstruct_badhole_rhob(
+        rhob=rhob_hc,
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        nphi=nphi_hc,
+        vsh_gr=w["vsh"],
+        hc_flag=None,
+        method="den_correction",
+        rho_ma=2.65,
+        phin_sh=0.33,
+        phid_sh=0.05,
+        rho_water=1.0,
+    )
+
+    assert s_with_hc["good_hole_rmse"] is not None
+    assert s_no_hc_mask["good_hole_rmse"] is not None
+    assert s_with_hc["good_hole_rmse"] < s_no_hc_mask["good_hole_rmse"] - 0.05
+
+
+def test_manual_badhole_override_recomputes_fresh_and_matches_rhob_syn(
+    patched_well_client,
+):
+    client, state, w = patched_well_client
+    root = "/quick_pp/workspace/projects/1/wells/W1"
+
+    # Inject an initially unflagged non-coal washout at indices 10..15 (raw RHOB=1.75, NPHI=0.22)
+    state["df"].loc[10:15, "RHOB"] = 1.75
+    state["df"].loc[10:15, "NPHI"] = 0.22
+
+    # 1. Run QAQC reconstruction (only covers original BADHOLE 25..32)
+    r_rec = client.post(
+        f"{root}/badhole_rhob_reconstruct",
+        json={"method": "auto", "enable_coal_flagging": True, "save": True},
+    )
+    assert r_rec.status_code == 200, r_rec.text
+    assert r_rec.json()["reconstruct_summary"]["reconstructed_count"] == 8
+
+    # Snapshot well state right after 8-point QAQC run so both sub-checks test partial coverage
+    df_after_qaqc = state["df"].copy()
+
+    # 2. Add a manual badhole override covering indices 10..15 in Litho/Poro
+    override = {
+        "top": float(w["depth"][10]),
+        "bottom": float(w["depth"][15]),
+        "badholeMode": "flag",
+        "coalMode": "keep",
+        "enabled": True,
+    }
+
+    # 2a. Default request (use_qaqc_rhob_recon defaults to False) must recompute fresh
+    r_lith_default = client.post(
+        f"{root}/lithology",
+        json={
+            "model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "badhole_rhob_method": "auto",
+            "enable_coal_flagging": True,
+            "manual_overrides": [override],
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": False,
+        },
+    )
+    assert r_lith_default.status_code == 200, r_lith_default.text
+    body_default = r_lith_default.json()
+    assert body_default["badhole_rhob_summary"]["source"] == "inline"
+    assert body_default["badhole_rhob_summary"]["reconstructed_count"] == 14
+    rhob_corr_d = np.asarray(body_default["data"]["RHOB_DEN_CORR"], dtype=float)
+    rhob_syn_d = np.asarray(body_default["data"]["RHOB_SYN"], dtype=float)
+    den_flag_d = np.asarray(body_default["data"]["DEN_CORR_FLAG"], dtype=float) >= 0.5
+    assert int(den_flag_d.sum()) == 14
+    # Reconstructed RHOB must follow RHOB_SYN across ALL flagged badhole depths (including new override 10..15)
+    np.testing.assert_allclose(
+        rhob_corr_d[den_flag_d], rhob_syn_d[den_flag_d], atol=1e-6
+    )
+    assert np.all(rhob_corr_d[10:16] > 2.05)
+
+    # Restore 8-point QAQC state before testing partial-coverage guard with use_qaqc_rhob_recon=True
+    state["df"] = df_after_qaqc.copy()
+
+    # 2b. Even with explicit use_qaqc_rhob_recon=True, partial coverage must force fresh recomputation
+    r_lith_reuse = client.post(
+        f"{root}/lithology",
+        json={
+            "model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "use_qaqc_rhob_recon": True,
+            "enable_coal_flagging": True,
+            "manual_overrides": [override],
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": False,
+        },
+    )
+    assert r_lith_reuse.status_code == 200, r_lith_reuse.text
+    body_reuse = r_lith_reuse.json()
+    assert body_reuse["badhole_rhob_summary"]["source"] == "inline"
+    assert body_reuse["badhole_rhob_summary"]["reconstructed_count"] == 14
+    rhob_corr_r = np.asarray(body_reuse["data"]["RHOB_DEN_CORR"], dtype=float)
+    rhob_syn_r = np.asarray(body_reuse["data"]["RHOB_SYN"], dtype=float)
+    den_flag_r = np.asarray(body_reuse["data"]["DEN_CORR_FLAG"], dtype=float) >= 0.5
+    np.testing.assert_allclose(
+        rhob_corr_r[den_flag_r], rhob_syn_r[den_flag_r], atol=1e-6
+    )
+    assert np.all(rhob_corr_r[10:16] > 2.05)
