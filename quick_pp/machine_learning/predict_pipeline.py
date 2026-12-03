@@ -1,10 +1,15 @@
 import os
 from pathlib import Path
 
-import mlflow.tracking as mlflow_tracking
 import pandas as pd
-from mlflow.pyfunc import load_model
 from tqdm import tqdm
+
+try:
+    import mlflow.tracking as mlflow_tracking
+    from mlflow.pyfunc import load_model
+except ImportError:
+    mlflow_tracking = None  # type: ignore[assignment]
+    load_model = None  # type: ignore[assignment]
 
 from quick_pp import logger
 from quick_pp.fluid_type import fix_fluid_segregation
@@ -170,6 +175,11 @@ def predict_pipeline(
                                  Defaults to CONFORMAL_ALPHA.
     """
     logger.info("Starting prediction pipeline")
+    if mlflow_tracking is None or load_model is None:
+        raise ImportError(
+            "mlflow is required to run predict_pipeline(). "
+            "Install optional ML tracking dependencies with: pip install 'quick-pp[ml]'"
+        )
     # Run MLflow server
     run_mlflow_server(env)
 

@@ -1,3 +1,5 @@
+"""Single- and dual-mineral carbonate lithology models (Neutron-Density and Density-PEF/U)."""
+
 from typing import Optional
 
 import numpy as np
@@ -83,6 +85,7 @@ class Carbonate:
             pef_dolo (float, optional): PEF [b/e] for pure dolomite. Defaults to config values (3.14).
             pef_clay (float, optional): PEF [b/e] for dry clay. Defaults to config values (2.2).
             pef_fluid (float, optional): PEF [b/e] for formation fluid. Defaults to config values (0.36).
+            **kwargs: Additional keyword arguments accepted for interface compatibility.
         """
         self.dry_calc_point = (
             dry_calc_point or Config.CARB_NEU_DEN_ENDPOINTS["DRY_CALC_POINT"]

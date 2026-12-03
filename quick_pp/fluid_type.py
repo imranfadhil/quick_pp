@@ -871,7 +871,17 @@ def classify_fluid_types(
         rhob_col (str, optional): Column name for bulk density. Defaults to 'RHOB'.
         dtc_col (str, optional): Column name for compressional sonic slowness. Defaults to 'DTC'.
         dts_col (str, optional): Column name for shear sonic slowness. Defaults to 'DTS'.
-        c1_col..nc5_col (str, optional): Column names for mud gas chromatograph components.
+        c1_col (str, optional): Methane (C1) column name. Defaults to 'C1'.
+        c2_col (str, optional): Ethane (C2) column name. Defaults to 'C2'.
+        c3_col (str, optional): Propane (C3) column name. Defaults to 'C3'.
+        ic4_col (str, optional): Iso-butane (iC4) column name. Defaults to 'IC4'.
+        nc4_col (str, optional): Normal-butane (nC4) column name. Defaults to 'NC4'.
+        c4_col (str, optional): Lumped butane (C4) fallback column name. Defaults to 'C4'.
+        ic5_col (str, optional): Iso-pentane (iC5) column name. Defaults to 'IC5'.
+        nc5_col (str, optional): Normal-pentane (nC5) column name. Defaults to 'NC5'.
+        c5_col (str, optional): Lumped pentane (C5) fallback column name. Defaults to 'C5'.
+        tg_col (str, optional): Total gas column name (`TGAS`) for Gas Quality Ratio. Defaults to 'TGAS'.
+        min_total_gas (float, optional): Minimum total gas threshold required to classify shows. Defaults to 0.0.
         cutoff_sw_col (str, optional): Saturation column used ONLY for the `sw_cutoff` pay test
             (e.g. 'SWE' for an effective-basis cutoff). Must exist and hold data; there is no
             fallback to another curve. Defaults to `sw_col`. Volumes (HCPV/VOIL/VGAS) and the

@@ -3,13 +3,19 @@ import os
 from pathlib import Path
 
 import joblib
-import mlflow
-import mlflow.sklearn as mlflow_sklearn
 import numpy as np
 import pandas as pd
-from mlflow.models.signature import infer_signature
 from sklearn.metrics import accuracy_score, f1_score, mean_absolute_error, r2_score
 from sklearn.model_selection import GroupKFold, GroupShuffleSplit, train_test_split
+
+try:
+    import mlflow
+    import mlflow.sklearn as mlflow_sklearn
+    from mlflow.models.signature import infer_signature
+except ImportError:
+    mlflow = None  # type: ignore[assignment]
+    mlflow_sklearn = None  # type: ignore[assignment]
+    infer_signature = None  # type: ignore[assignment]
 
 from quick_pp import logger
 from quick_pp.machine_learning.config import CONFORMAL_ALPHA, MODELLING_CONFIG
@@ -291,6 +297,12 @@ def train_pipeline(model_config: str, data_hash: str, env: str = "local"):
         )
         logger.error(error_msg)
         raise ValueError(error_msg)
+
+    if mlflow is None or mlflow_sklearn is None or infer_signature is None:
+        raise ImportError(
+            "mlflow is required to run train_pipeline(). "
+            "Install optional ML tracking dependencies with: pip install 'quick-pp[ml]'"
+        )
 
     # Run MLflow server
     run_mlflow_server(env)

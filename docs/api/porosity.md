@@ -41,7 +41,7 @@ The tier actually used at each depth is returned in `RHO_FL_TIER`
 ### Filtrate and hydrocarbon densities
 
 * **WBM** — `brine_density` (Batzle & Wang, 1992) evaluated at the downhole
-  temperature and pressure. Salinity comes from `mud_salinity_ppm`, or is
+  temperature and pressure (or overridden directly via `rho_mf_override`). Salinity comes from `mud_salinity_ppm`, or is
   back-calculated from a surface `Rmf` with `salinity_from_rmf` (Arps
   temperature correction + Bateman-Konen salinity correlation). With neither
   available the solver falls back to 5,000 ppm (fresh) or 150,000 ppm (saline).

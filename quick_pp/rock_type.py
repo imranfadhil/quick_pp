@@ -771,7 +771,7 @@ def estimate_rock_flag_neuden(
     Args:
         nphi (pd.Series or np.ndarray): Neutron Porosity log values (v/v).
         rhob (pd.Series or np.ndarray): Bulk Density log values (g/cc).
-        vsh_cut_offs (list): A list of Vshale cutoff values to define rock types.
+        vsh_cutoffs (list, optional): A list of Vshale cutoff values to define rock types. Defaults to None.
         sand_point (tuple, optional): (NPHI, RHOB) coordinates of the clean sand matrix.
                                       Defaults to (-0.035, 2.65).
         shale_point (tuple, optional): (NPHI, RHOB) coordinates of the 100% shale point.
@@ -1124,6 +1124,8 @@ def cluster_rock_types_from_logs(
         n_clusters (int, optional): The number of rock types (clusters) to identify.
                                    If None, the optimal number of clusters will be
                                    determined using the Silhouette Score. Defaults to None.
+        max_clusters (int, optional): Maximum candidate clusters when `n_clusters` is None. Defaults to 10.
+        random_state (int, optional): Random seed for K-Means reproducibility. Defaults to 42.
 
     Returns:
         pd.Series: A Series containing the cluster assignment (rock type) for each data point.
@@ -2209,6 +2211,22 @@ def compute_facies_drt_comparison(
     Supports many-to-one grouping (multiple facies strings sharing the same ordinal rank) and
     handles non-reservoir `DRT 0` by placing it at the worst ordinal position (`max_positive_drt + 1`)
     for rank-order correlation and agreement statistics.
+
+    Args:
+        facies_list (list | np.ndarray | None): Sequence of geological facies labels (strings or None).
+        rock_flags (list | np.ndarray | None): Sequence of estimated discrete rock type codes (`ROCK_FLAG`).
+        phit (list | np.ndarray | None, optional): Optional porosity array for per-facies summary statistics.
+        perm (list | np.ndarray | None, optional): Optional permeability array (mD) for per-facies statistics.
+        fzi (list | np.ndarray | None, optional): Optional FZI array (µm) for auto-ranking and summary.
+        r35 (list | np.ndarray | None, optional): Optional Winland r35 array (µm) for auto-ranking and summary.
+        indicator (list | np.ndarray | None, optional): Optional custom rock-typing indicator array.
+        facies_rank_map (dict[str, int] | None, optional): Optional explicit ordinal rank mapping per facies name.
+        auto_rank_by (str, optional): Metric used to auto-rank facies (`'fzi'`, `'perm'`, `'phit'`, `'r35'`). Defaults to `'fzi'`.
+
+    Returns:
+        dict: Concordance dictionary containing `has_facies`, `n_samples`, `n_overlap`, `rank_map`,
+            `metrics` (`spearman_rho`, `kendall_tau`, `weighted_kappa`, `nmi`, `cramers_v`, exact/±1 agreement),
+            `contingency`, and `per_facies` summary rows.
     """
     from scipy.stats import chi2_contingency, kendalltau, spearmanr
     from sklearn.metrics import cohen_kappa_score, normalized_mutual_info_score

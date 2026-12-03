@@ -15,8 +15,20 @@
 {% if litho_params.model_key == 'multi_mineral' %}
 The inversion solves mineral and fluid volumes together; reported mineral fractions are normalized to the mineral total.
 $$\sum_i V_{min,i} = 1, \quad \rho_{ma} = \sum_i V_{min,i} \cdot \rho_i, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\rho_{ma} - \rho_{fl}}$$
+{% elif litho_params.model_key == 'carbonate' %}
+{% if litho_params.carbonate and litho_params.carbonate.get('carbonate_model') == 'single' %}
+$$V_{carb} + V_{clay} = 1, \quad \rho_{ma} = V_{carb}\rho_{carb} + V_{clay}\rho_{clay}, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\rho_{ma} - \rho_{fl}}$$
+{% else %}
+$$V_{calc} + V_{dolo} + V_{clay} = 1{% if litho_params.carbonate and litho_params.carbonate.get('carbonate_method') == 'den_pef' %}, \quad U = PEF \cdot \rho_b = \sum_i V_i U_i{% endif %}, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\rho_{ma} - \rho_{fl}}$$
+{% endif %}
 {% elif litho_params.model_key == 'vsh_gr' %}
+{% if litho_params.gamma and litho_params.gamma.get('gamma_source') == 'sp' %}
+$$V_{sh,SP} = \operatorname{clip}\left(\frac{SP - SP_{clean}}{SP_{shale} - SP_{clean}}, 0, 1\right), \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\rho_{ma} - \rho_{fl}}, \quad \phi_e = \phi_t - V_{sh} \cdot \phi_{sh}$$
+{% elif litho_params.gamma and litho_params.gamma.get('gamma_source') == 'min_gr_sp' %}
+$$V_{sh} = \min\!\left(V_{sh,GR},\; V_{sh,SP}\right), \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\rho_{ma} - \rho_{fl}}, \quad \phi_e = \phi_t - V_{sh} \cdot \phi_{sh}$$
+{% else %}
 $$I_{GR} = \frac{GR - GR_{clean}}{GR_{shale} - GR_{clean}}, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\rho_{ma} - \rho_{fl}}, \quad \phi_e = \phi_t - V_{sh} \cdot \phi_{sh}$$
+{% endif %}
 {% elif litho_params.model_key == 'vsh_bulk' %}
 $$V_{sh} = \operatorname{clip}\left(\frac{\gamma-\gamma_{clean}}{\gamma_{shale}-\gamma_{clean}},0,1\right), \quad V_{clay,proxy} = V_{sh}(1-\phi_{sh}), \quad \phi_e = \phi_t - f_{ineffective}V_{sh}\phi_{sh}$$
 `VSHALE` is bulk shale; `VCLAY` is a shale-solids proxy, not a measured clay mineral volume.
@@ -58,8 +70,22 @@ $$V_{sand} + V_{silt} + V_{clay} = 1, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\
 {% elif litho_params.gamma.get('gamma_source') == 'derived_cgr' %}
 | Derived CGR inputs | — | {{ litho_params.gamma.get('thorium_curve') }} / {{ litho_params.gamma.get('potassium_curve') }} | ppm / % | Th / K |
 | CGR coefficients | $a_{Th}$ / $a_K$ | {{ litho_params.gamma.get('cgr_th_coefficient') }} / {{ litho_params.gamma.get('cgr_k_coefficient') }} | gAPI/ppm / gAPI/% | Verify tool calibration |
+{% elif litho_params.gamma.get('gamma_source') in ('sp', 'min_gr_sp') %}
+| SP Curve / Polarity | $SP$ | `{{ litho_params.gamma.get('sp_curve', 'SP') }}` / {{ litho_params.gamma.get('sp_polarity', 'normal') }} | mV | Baseline detrend: `{{ 'On' if litho_params.gamma.get('sp_detrend') else 'Off' }}` |
+| Clean / Shale SP Endpoints | $SP_{clean}$ / $SP_{shale}$ | {{ litho_params.gamma.get('sp_clean', 'Auto') }} / {{ litho_params.gamma.get('sp_shale', 'Auto') }} | mV | Calibrated SP sand-shale baseline |
 {% endif %}
+{% if litho_params.gamma.get('gamma_source') != 'sp' %}
 | Clean / shale gamma endpoints | — | {{ litho_params.gamma.get('gamma_clean') }} / {{ litho_params.gamma.get('gamma_shale') }} | gAPI | Selected gamma response |
+{% endif %}
+{% endif %}
+{% if litho_params.model_key == 'carbonate' and litho_params.carbonate %}
+| Carbonate Mineralogy Mode | — | {{ (litho_params.carbonate.get('carbonate_model') or 'double')|title }} (`{{ litho_params.carbonate.get('carbonate_method', 'neu_den') }}`) | — | Vclay source: `{{ litho_params.carbonate.get('carbonate_vclay_source', 'gamma') }}` |
+{% if litho_params.carbonate.get('carbonate_method') == 'den_pef' %}
+| Carbonate PEF Endpoints | $PEF_{calc}$ / $PEF_{dolo}$ / $PEF_{clay}$ | {{ litho_params.carbonate.get('pef_calc', 5.08) }} / {{ litho_params.carbonate.get('pef_dolo', 3.14) }} / {{ litho_params.carbonate.get('pef_clay', 3.5) }} | b/e | Linearized $U = PEF \cdot \rho_b$: `{{ 'On' if litho_params.carbonate.get('carbonate_linearize_pef', True) else 'Off' }}` |
+{% endif %}
+{% endif %}
+{% if litho_params.vug_poro and litho_params.vug_poro.computed %}
+| Separate-Vug Porosity (`PHI_VUG`) | $\bar{\phi}_{vug}$ / P90 | {{ "%.4f"|format(litho_params.vug_poro.mean_phi_vug) }} / {{ "%.4f"|format(litho_params.vug_poro.p90_phi_vug) }} | $\text{v/v}$ | Model `{{ litho_params.vug_poro.model }}`{% if litho_params.vug_poro.mean_vug_fraction is not none %}, mean $\phi_{vug}/\phi_t = {{ "%.2f"|format(litho_params.vug_poro.mean_vug_fraction) }}${% endif %} |
 {% endif %}
 {% endif %}
 | Total Core Plugs Loaded | $N_{core,total}$ | {{ poro_params.total_core_count }} | plugs | Full-Wellbore RCA Inventory (Table 2.1) |
@@ -68,7 +94,7 @@ $$V_{sand} + V_{silt} + V_{clay} = 1, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\
 | Core-to-Log Depth Matching | $\Delta d_{core}$ / $s_{core}$ | {{ "%+.2f"|format(poro_params.core_shift_delta) }} m / {{ "%.3f"|format(poro_params.core_stretch_factor) }}$\times$ | $\text{m}$ | {{ poro_params.core_shift_mode_label }}{% if poro_params.core_pivot_depth %} ($d_{ref} = {{ "%.1f"|format(poro_params.core_pivot_depth) }}\text{ m}$){% endif %} (`RAW_DEPTH` $\to$ `DEPTH`) |
 {% endif %}
 {% if poro_params.core_corrected %}
-| Core Overburden Stress | $\sigma_{eff}$ (NCS) | {{ "%.0f"|format(poro_params.net_confining_stress) }} | $\text{psi}$ | {{ poro_params.core_lithology }} Compaction ($c_\phi = {{ "%.1e"|format(poro_params.compaction_coeff) }}\text{ psi}^{-1}$, $c_k = {{ "%.1e"|format(poro_params.perm_compaction_coeff) }}\text{ psi}^{-1}$) |
+| Core Overburden Stress | $\sigma_{eff}$ (NCS) | {{ "%.0f"|format(poro_params.net_confining_stress) }} | $\text{psi}$ | {{ poro_params.core_lithology }} Compaction{% if poro_params.use_log_stress_profile %} (TVD-integrated continuous stress profile on `{{ poro_params.stress_tvd_curve|default('TVD') }}`){% endif %} ($c_\phi = {{ "%.1e"|format(poro_params.compaction_coeff) }}\text{ psi}^{-1}$, $c_k = {{ "%.1e"|format(poro_params.perm_compaction_coeff) }}\text{ psi}^{-1}$) |
 | Klinkenberg Slippage Pressure | $P_m$ | {{ "%.1f"|format(poro_params.mean_pore_pressure) }} | $\text{psi}$ | {{ poro_params.klinkenberg_method }} Correlation (`CPERM_AIR` / `CPERM_ORI` $\to$ `CPERM`) |
 {% endif %}
 {% if poro_params.core_count > 0 %}
@@ -119,6 +145,9 @@ $$V_{sand} + V_{silt} + V_{clay} = 1, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\
 Light-hydrocarbon invasion stripping (`NPHI_HC`, `RHOB_HC`) was evaluated using **{{ hc_corr_summary.method_label }}** (shale cutoff $V_{sh} \le {{ "%.2f"|format(hc_corr_summary.shale_cutoff) }}$, $\rho_{hc} = {{ hc_corr_summary.rho_hc }}\text{ g/cc}$, $HI_{hc} = {{ hc_corr_summary.hi_hc }}$):
 
 * **Correction Magnitude:** **{{ "%.1f"|format(hc_corr_summary.flagged_pct) }}%** flagged ({{ hc_corr_summary.flagged_count }} samples){% if hc_corr_summary.mean_dnphi is not none and hc_corr_summary.mean_drhob is not none %}; mean shift $\overline{\Delta\text{NPHI}} = {{ "%+.4f"|format(hc_corr_summary.mean_dnphi) }}\text{ v/v}$, $\overline{\Delta\text{RHOB}} = {{ "%+.4f"|format(hc_corr_summary.mean_drhob) }}\text{ g/cc}${% endif %}{% if hc_corr_summary.mean_dphit is not none %}, $\overline{\Delta\phi} = {{ "%+.4f"|format(hc_corr_summary.mean_dphit) }}\text{ v/v}${% endif %}{% if hc_corr_summary.mean_shc_inv is not none %}, mean flushed-zone hydrocarbon saturation $\overline{S}_{hc,inv} = {{ "%.2f"|format(hc_corr_summary.mean_shc_inv) }}\text{ v/v}${% endif %}.
+{% if hc_corr_summary.coal_skipped_count or hc_corr_summary.badhole_skipped_count %}
+* **Coal & Bad-Hole Exclusion Guard:** Skipped **{{ hc_corr_summary.coal_skipped_count|default(0) }}** `COAL_FLAG` and **{{ hc_corr_summary.badhole_skipped_count|default(0) }}** `BADHOLE` samples from HC displacement to prevent false density/neutron projection across coal seams and washouts.
+{% endif %}
 {% if hc_corr_summary.core_rmse_raw is not none and hc_corr_summary.core_rmse_hc is not none %}
 * **Core Calibration Impact (`CPORE`):** Pre-HC RMSE $= {{ "%.4f"|format(hc_corr_summary.core_rmse_raw) }}\text{ v/v} \to$ Post-HC RMSE $= {{ "%.4f"|format(hc_corr_summary.core_rmse_hc) }}\text{ v/v}$ ($n = {{ hc_corr_summary.core_n }}$ overlapping plugs).
 {% endif %}

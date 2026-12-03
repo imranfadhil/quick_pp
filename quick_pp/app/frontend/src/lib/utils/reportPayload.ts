@@ -27,10 +27,41 @@ export function buildReportModelParams(): Record<string, unknown> {
 				}
 			: undefined;
 
+	const carbonatePayload =
+		lp.model === 'carbonate'
+			? {
+					carbonate_model: lp.carbonateModel,
+					carbonate_type: lp.carbonateType,
+					carbonate_method: lp.carbonateMethod,
+					carbonate_vclay_source: lp.carbonateVclaySource,
+					carbonate_linearize_pef: lp.carbonateLinearizePef,
+					dry_calc_point: [lp.dryCalcNphi ?? 0.0, lp.dryCalcRhob ?? 2.71],
+					dry_dolo_point: [lp.dryDoloNphi ?? 0.01, lp.dryDoloRhob ?? 2.87],
+					pef_calc: lp.pefCalc,
+					pef_dolo: lp.pefDolo,
+					pef_clay: lp.pefClay,
+					pef_fluid: lp.pefFluid
+				}
+			: undefined;
+
+	const bqvIntervalLabel =
+		sp.bqvIntervalMode === 'zone' && sp.bqvSelectedZone
+			? `Zone: ${sp.bqvSelectedZone}`
+			: sp.bqvIntervalMode === 'depth' && sp.bqvTopDepth != null && sp.bqvBottomDepth != null
+				? `${sp.bqvTopDepth}–${sp.bqvBottomDepth}`
+				: sp.bqvIntervalMode === 'selection'
+					? 'Lasso / Interactive Selection'
+					: undefined;
+
 	return {
 		litho_model_key: lp.model,
-		gamma: lp.model === 'vsh_gr' ? gammaParameters(lp) : undefined,
+		gamma: lp.model !== 'multi_mineral' ? gammaParameters(lp) : undefined,
 		bulk_shale: bulkShalePayload,
+		carbonate: carbonatePayload,
+		compute_vug_porosity: lp.computeVugPorosity,
+		vug_poro_model: lp.vugPoroModel,
+		vug_alpha: lp.vugAlpha,
+		vug_p: lp.vugP,
 		litho_minerals: lp.minerals,
 		litho_input_logs: lp.inputLogs,
 		porosity_method_key: lp.porosityMethod,
@@ -52,10 +83,12 @@ export function buildReportModelParams(): Record<string, unknown> {
 		dry_silt_point: (lp as any).drySiltPoint ?? undefined,
 		silt_line_angle: (lp as any).siltLineAngle ?? 119.0,
 		fluid_point: [lp.fluidNphi ?? 1.0, lp.fluidRhob ?? 1.0],
-		// Rock typing method & method-matched cutoffs (avoid clobbering saved non-FZI cutoffs)
+		// Rock typing method, facies QC & method-matched cutoffs (avoid clobbering saved non-FZI cutoffs)
 		drt_method: drtMethod,
 		drt_log_poro_curve: projectData.drtLogPoroCurve,
 		drt_vsh_curve: projectData.drtVshCurve,
+		facies_rank_map: (projectData as any).faciesRankMap ?? undefined,
+		facies_auto_rank_by: (projectData as any).faciesAutoRankBy ?? undefined,
 		fzi_cutoffs: drtMethod === 'fzi' ? projectData.fziCutoffs : undefined,
 		fziCutoffs: drtMethod === 'fzi' ? projectData.fziCutoffs : undefined,
 		winland_cutoffs: drtMethod === 'winland' ? projectData.winlandCutoffs : undefined,
@@ -67,6 +100,9 @@ export function buildReportModelParams(): Record<string, unknown> {
 		shf_saved_fits: projectData.shfSavedFits ?? undefined,
 		// Borehole environment, bad-hole & conditioning lineage
 		badhole_treatment: lp.badholeTreatment,
+		badhole_rhob_method: (lp as any).badholeRhobMethod,
+		badhole_rhob_include_nphi: (lp as any).badholeRhobIncludeNphi,
+		badhole_rhob_use_qaqc: (lp as any).badholeRhobUseQaqc,
 		use_hole_sections: bp.useHoleSections,
 		cali_threshold: bp.caliThreshold,
 		cali_deriv_threshold: bp.caliDerivThreshold,
@@ -83,8 +119,22 @@ export function buildReportModelParams(): Record<string, unknown> {
 		sw_a: sp.a,
 		sw_m: sp.m,
 		sw_n: sp.n,
+		apply_continuous_m: sp.applyContinuousM,
+		continuous_m_model: sp.continuousMModel,
+		water_leg_calibrated_m: sp.waterLegCalibratedM,
 		water_salinity: sp.waterSalinity,
 		rw_val: sp.rwPickett,
+		qv_method: sp.qvMethod,
+		cec: sp.cecClay,
+		b_method: sp.bMethod,
+		rho_dry_clay: sp.rhoDryClay,
+		bqv_slope: sp.bqvAppliedSlope ?? (sp.bqvFitMode === 'manual' ? sp.bqvManualSlope : undefined),
+		bqv_ref_depth: sp.bqvAppliedRefDepth ?? sp.bqvReferenceDepth ?? undefined,
+		bqv_interval: bqvIntervalLabel,
+		fluid_typing_method: sp.fluidTypingMethod,
+		mud_gas_min_total: sp.mudGasMinTotal,
+		mud_gas_source: sp.mudGasSource,
+		mud_gas_peak_window_m: sp.mudGasPeakWindowM,
 		sw_rsh: sp.rsh,
 		sw_swb: sp.swb,
 		sw_rwb: sp.rwb,
@@ -92,6 +142,8 @@ export function buildReportModelParams(): Record<string, unknown> {
 		core_corrected: sc.core_corrected,
 		core_lithology: sc.core_lithology,
 		net_confining_stress: sc.net_confining_stress,
+		use_log_stress_profile: sc.use_log_stress_profile,
+		stress_tvd_curve: sc.stress_tvd_curve,
 		mean_pore_pressure: sc.mean_pore_pressure,
 		compaction_coeff: sc.compaction_coeff,
 		perm_compaction_coeff: sc.perm_compaction_coeff,

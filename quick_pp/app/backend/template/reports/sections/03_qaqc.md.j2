@@ -130,3 +130,23 @@ Raw curve depth tie-in against **`{{ depth_alignment_summary.reference_curve }}`
 ![Figure {{ sec_num }}.{{ ns.fig }}: Inter-Log Depth Alignment, Bed-Boundary Correlogram & Sliding-Window Drift QC]({{ assets.depth_alignment_plot }})
 {% endif %}
 {% endif %}
+
+{% if badhole_rhob_summary is defined and badhole_rhob_summary.applied %}
+{% set ns.sub = ns.sub + 1 %}
+### {{ sec_num }}.{{ ns.sub }} Bad-Hole Bulk Density (`RHOB`) Reconstruction Audit
+
+Rugose washout intervals flagged by `BADHOLE` were reconstructed (`RHOB_DEN_CORR`, synthetic prediction `RHOB_SYN`) using **`{{ badhole_rhob_summary.method }}`**{% if badhole_rhob_summary.include_nphi %} (including `NPHI` predictor){% endif %}, while protecting `COAL_FLAG` intervals from false density overwriting:
+
+| Reconstruction Metric | Value | Notes |
+| :--- | :---: | :--- |
+| Good-Hole Calibration $R^2$ / RMSE | {{ "%.3f"|format(badhole_rhob_summary.good_hole_r2) if badhole_rhob_summary.good_hole_r2 is not none else "—" }} / {{ ("%.4f"|format(badhole_rhob_summary.good_hole_rmse) ~ " g/cc") if badhole_rhob_summary.good_hole_rmse is not none else "—" }} | Evaluated on {{ badhole_rhob_summary.good_hole_n }} good-hole, non-coal samples |
+| Good-Hole Mean Bias ($\text{RHOB}_{syn} - \text{RHOB}$) | {{ ("%+.4f"|format(badhole_rhob_summary.good_hole_bias) ~ " g/cc") if badhole_rhob_summary.good_hole_bias is not none else "—" }} | Parity target $|\text{Bias}| \le 0.02\text{ g/cc}$ |
+| Reconstructed Bad-Hole Samples (`DEN_CORR_FLAG`) | {{ badhole_rhob_summary.reconstructed_count }} | Mean shift $\overline{\Delta\text{RHOB}} = {{ ("%+.4f"|format(badhole_rhob_summary.mean_delta_rhob) ~ " g/cc") if badhole_rhob_summary.mean_delta_rhob is not none else "—" }}$ |
+| Protected Coal Samples (`COAL_FLAG`) | {{ badhole_rhob_summary.coal_protected_count }} | Excluded from good-hole fit & washout replacement |
+
+{% if assets.badhole_rhob_plot %}
+{% set ns.fig = ns.fig + 1 %}
+
+![Figure {{ sec_num }}.{{ ns.fig }}: Bad-Hole RHOB Reconstruction Good-Hole Parity & Washout Repair QC]({{ assets.badhole_rhob_plot }})
+{% endif %}
+{% endif %}

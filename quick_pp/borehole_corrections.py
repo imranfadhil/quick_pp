@@ -6,7 +6,7 @@ muds, onshore and offshore.
 
 Design rules
 ------------
-* Tool differences live in :class:`ToolProfile` data, not in code branches.
+* Tool differences live in `ToolProfile` data, not in code branches.
   Only ``generic`` WL and LWD profiles ship; their constants are documented
   placeholders until vendor chart tables are loaded.
 * Raw curves are never modified unless ``inplace=True``.
@@ -631,9 +631,9 @@ def invert_invasion_profile(
 def resistivity_invasion_correction(rt, rm=None, rxo=None):
     """Invasion-corrected deep resistivity and ``INVASION_FLAG``.
 
-    Uses :func:`invert_invasion_profile`. Flag 1: Rxo < Rt (conductive filtrate
+    Uses `invert_invasion_profile`. Flag 1: Rxo < Rt (conductive filtrate
     profile), 2: Rxo > Rt (resistive profile), 0: negligible or not invertible.
-    The flag is geometric only; use :func:`classify_invasion_profile` for the
+    The flag is geometric only; use `classify_invasion_profile` for the
     Rmf/Rw interpretation.
     """
     inv = invert_invasion_profile(rt, rm=rm, rxo=rxo)
@@ -936,7 +936,7 @@ def apply_environmental_corrections(
     and, when resistivity is present, ``RXO_EST``, ``DI_EST``, ``INVASION_FLAG``
     and ``INVASION_PROFILE``.
 
-    Environment: pass ``environment`` (see :mod:`quick_pp.environment`) for a mud
+    Environment: pass ``environment`` (see `quick_pp.environment`) for a mud
     program, offshore water depth and BHT calibration, otherwise one is built from
     the legacy scalar arguments (``surface_temp`` degF, ``temp_grad`` degF/100 ft,
     ``mud_weight`` ppg or column name, ``salinity_ppm`` ppm or column name).

@@ -2,7 +2,7 @@
 {% if is_single_well %}
 # 6. Composite Petrophysical Evaluation Log (CPI)
 
-Composite 6-track Computer-Processed Interpretation (CPI) log plot displaying gamma ray (Track 1), deep resistivity (Track 2), density-neutron crossover (Track 3), total & effective porosity with overburden-corrected core `CPORE` anchors (Track 4), permeability with core `CPERM` anchors (Track 5), and water saturation (`SWT`) & saturation-height (`SHF`) hydrocarbon pay profile (Track 6).
+Composite 6-track Computer-Processed Interpretation (CPI) log plot displaying gamma ray & SP (Track 1), deep resistivity (Track 2), density-neutron crossover (Track 3), total & effective porosity with overburden-corrected core `CPORE` anchors (Track 4), permeability with core `CPERM` anchors (Track 5), and water saturation (`{{ sat_saturation_curve|default('SWE') }}`) & saturation-height (`SHF`) hydrocarbon pay profile (Track 6).
 {% else %}
 # Appendix A: Composite Petrophysical Evaluation Logs (CPI)
 {% endif %}

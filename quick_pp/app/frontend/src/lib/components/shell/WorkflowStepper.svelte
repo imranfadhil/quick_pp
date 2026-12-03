@@ -165,7 +165,7 @@
 		{
 			id: 'rock-typing',
 			num: 3,
-			label: 'Rock Typing (FZI)',
+			label: 'Rock Typing',
 			readyCheck: () => projectData.rockTypingResult !== null
 		},
 		{

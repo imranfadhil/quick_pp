@@ -65,6 +65,7 @@ def test_volumetrics_inherit_shf_contact_and_exported_format(test_setup):
     project_id = test_setup
 
     payload = {
+        "sat_basis": "total",
         "cut_offs": {"VSHALE": 0.40, "PHIT": 0.05, "SWT": 0.80},
         "mode": "area",
         "compute_oil": False,
@@ -141,6 +142,7 @@ def test_volumetrics_log_average_curve_pickup(test_setup):
     project_id = test_setup
 
     payload = {
+        "sat_basis": "total",
         "cut_offs": {"VSHALE": 0.40, "PHIT": 0.05, "SWT": 0.80},
         "mode": "area",
         "compute_oil": True,
@@ -172,7 +174,9 @@ def test_volumetrics_log_average_curve_pickup(test_setup):
 def test_cutoffs_sensitivity_endpoint_and_return(test_setup):
     """Verify cutoffs_analysis returns sensitivity data and optimal cutoffs."""
     project_id = test_setup
-    req = ws_service.WorkspaceMultiWellCutoffsSensitivityRequest(percentile=95.0)
+    req = ws_service.WorkspaceMultiWellCutoffsSensitivityRequest(
+        percentile=95.0, sat_basis="total"
+    )
     sens = ws_service.workspace_multi_well_cutoffs_sensitivity(project_id, req)
     assert "optimal_cutoffs" in sens
     assert "vsh_sensitivity" in sens
@@ -201,7 +205,9 @@ def test_single_well_cutoffs_sensitivity_endpoint(test_setup, monkeypatch):
         }
     )
     monkeypatch.setattr(ws_service, "_get_filtered_well_df", lambda *a, **kw: well_df.copy())
-    req = ws_service.WorkspaceWellCutoffsSensitivityRequest(percentile=95.0)
+    req = ws_service.WorkspaceWellCutoffsSensitivityRequest(
+        percentile=95.0, sat_basis="total"
+    )
     sens = ws_service.workspace_well_cutoffs_sensitivity(project_id, "Well-1", req)
 
     assert "optimal_cutoffs" in sens
@@ -218,7 +224,8 @@ def test_single_well_cutoffs_sensitivity_endpoint(test_setup, monkeypatch):
 
     # Also verify workspace_reservoir_summary automatically attaches cutoffs_sensitivity
     res_req = ws_service.WorkspaceReservoirSummaryRequest(
-        cut_offs={"VSHALE": 0.4, "PHIT": 0.05, "SWT": 0.8}
+        sat_basis="total",
+        cut_offs={"VSHALE": 0.4, "PHIT": 0.05, "SWT": 0.8},
     )
     res_summary = ws_service.workspace_reservoir_summary(project_id, "Well-1", res_req)
     assert "cutoffs_sensitivity" in res_summary

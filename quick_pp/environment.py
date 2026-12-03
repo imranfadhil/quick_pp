@@ -347,7 +347,7 @@ def environment_from_config(
     overrides: Optional[Dict[str, Any]] = None,
     depth_unit: str = "m",
 ) -> Environment:
-    """Build an :class:`Environment` from a well config / LAS header dict plus overrides.
+    """Build an `Environment` from a well config / LAS header dict plus overrides.
 
     Recognised keys (config and overrides): ``surface_temp`` (+``surface_temp_unit``),
     ``bht`` (+``bht_unit``, ``bht_depth``), ``water_depth``, ``air_gap`` / ``kb_elev``,

@@ -79,23 +79,15 @@ def get_volumetric_dict(df):
 
 
 def effective_porosity(phit, phi_shale, vshale):
-    """
-    Computes effective porosity from total porosity, total porosity of shale and shale volume.
+    """Compute effective porosity from total porosity, shale porosity, and shale volume.
 
-    Parameters
-    ----------
-    phit : np.ndarray or float
-        Total porosity [fraction].
-    phi_shale : np.ndarray or float
-        Total porosity of shale [fraction].
-    vshale : np.ndarray or float
-        Shale volume [fraction].
+    Args:
+        phit (np.ndarray or float): Total porosity [fraction].
+        phi_shale (np.ndarray or float): Total porosity of shale [fraction].
+        vshale (np.ndarray or float): Shale volume [fraction].
 
-    Returns
-    -------
-    porosity : float
-        Effective porosity [fraction].
-
+    Returns:
+        np.ndarray or float: Effective porosity [fraction].
     """
     logger.debug(
         f"Calculating effective porosity with mean shale porosity: {float(np.nanmean(phi_shale)):.3f}"
@@ -252,23 +244,16 @@ def dt_matrix(
 
 
 def sonic_porosity_wyllie(dt, dt_matrix, dt_fluid):
-    """
-    Computes sonic porosity based on Wyllie's equation from interval, matrix, and fluid transit time.
+    """Compute sonic porosity using Wyllie's time-average equation.
 
-    Parameters
-    ----------
-    dt : np.ndarray or float
-        Interval transit time [us/ft].
-    dt_matrix : np.ndarray or float
-        Matrix transit time [us/ft]. Sandstone: 51-55, Limestone: 43-48, Dolomite: 43-39, Shale: 60-170.
-    dt_fluid : np.ndarray or float
-        Fluid transit time [us/ft]. Water: 190, Oil: 240, Gas: 630.
+    Args:
+        dt (np.ndarray or float): Interval transit time [us/ft].
+        dt_matrix (np.ndarray or float): Matrix transit time [us/ft] (Sandstone: 51–55,
+            Limestone: 43–48, Dolomite: 39–43, Shale: 60–170).
+        dt_fluid (np.ndarray or float): Fluid transit time [us/ft] (Water: 190, Oil: 240, Gas: 630).
 
-    Returns
-    -------
-    porosity : np.ndarray or float
-        Sonic porosity [fraction].
-
+    Returns:
+        np.ndarray or float: Sonic porosity [fraction].
     """
     logger.debug(
         f"Calculating Wyllie sonic porosity with fluid transit time: {dt_fluid} us/ft"
@@ -279,23 +264,16 @@ def sonic_porosity_wyllie(dt, dt_matrix, dt_fluid):
 
 
 def sonic_porosity_hunt_raymer(dt, dt_matrix, dt_fluid):
-    """
-    Computes sonic porosity based on Hunt-Raymer's equation from interval, matrix and transit time.
+    """Compute sonic porosity using the Raymer-Hunt-Gardner equation.
 
-    Parameters
-    ----------
-    dt : np.ndarray or float
-        Interval transit time [us/ft].
-    dt_matrix : np.ndarray or float
-        Matrix transit time [us/ft]. Sandstone: 51-55, Limestone: 43-48, Dolomite: 43-39, Shale: 60-170.
-    dt_fluid : np.ndarray or float
-        Fluid transit time [us/ft]. Water: 190, Oil: 240, Gas: 630.
+    Args:
+        dt (np.ndarray or float): Interval transit time [us/ft].
+        dt_matrix (np.ndarray or float): Matrix transit time [us/ft] (Sandstone: 51–55,
+            Limestone: 43–48, Dolomite: 39–43, Shale: 60–170).
+        dt_fluid (np.ndarray or float): Fluid transit time [us/ft] (Water: 190, Oil: 240, Gas: 630).
 
-    Returns
-    -------
-    porosity : np.ndarray or float
-        Sonic porosity [fraction].
-
+    Returns:
+        np.ndarray or float: Sonic porosity [fraction].
     """
     logger.debug(
         f"Calculating Hunt-Raymer sonic porosity with fluid transit time: {dt_fluid} us/ft"
@@ -889,12 +867,12 @@ def estimate_continuous_rho_fluid(
     """Build continuous downhole filtrate/water densities then solve for RHO_FL.
 
     This is the physics-facing wrapper around
-    :func:`solve_continuous_rho_fluid_and_phid`. It derives the continuous
+    `solve_continuous_rho_fluid_and_phid`. It derives the continuous
     mud-filtrate density profile ``rho_mf(z)`` from the mud system:
 
     * WBM with a known salinity -> Batzle & Wang brine density.
     * WBM with only a surface ``Rmf`` -> salinity back-calculated via
-      :func:`salinity_from_rmf`, then Batzle & Wang brine density.
+      `salinity_from_rmf`, then Batzle & Wang brine density.
     * WBM with neither -> fresh (5,000 ppm) or saline (150,000 ppm) fallback.
     * OBM/SBM -> base-oil thermal expansion/compressibility profile.
 
@@ -908,6 +886,9 @@ def estimate_continuous_rho_fluid(
         salinity_ppm: Mud-filtrate salinity in ppm (WBM).
         rmf: Surface mud-filtrate resistivity in ohm.m (WBM fallback).
         rmf_temp_c: Temperature of the ``rmf`` measurement in degrees Celsius.
+        obm_base_density: Surface base-oil density in g/cc (OBM/SBM). Defaults to 0.82.
+        rho_mf_override: Optional explicit mud-filtrate density (scalar or depth array, g/cc)
+            bypassing brine/base-oil estimation.
         obm_base_density: Surface base-oil density in g/cc (OBM/SBM).
         rho_w: Formation water density in g/cc; defaults to the filtrate profile.
         rho_h_app: Apparent hydrocarbon density in g/cc.

@@ -126,13 +126,17 @@ def pc_xplot(sw, pc, label=None, ylim=None):
 
 
 def pc_xplot_plotly(sw, pc, label=None, ylim=None, fig=go.Figure()):
-    """Generate J-Sw cross plot using Plotly.
+    """Generate Pc-Sw cross plot using Plotly.
 
     Args:
-        sw (float): Core water saturation (frac).
-        pc (float): Capillary pressure (psi).
-        label (str, optional): Label for the data group. Defaults to ''.
+        sw (array-like): Core water saturation (frac).
+        pc (array-like): Capillary pressure (psi).
+        label (str, optional): Label for the data group. Defaults to None.
         ylim (tuple, optional): Range for the y axis in (min, max) format. Defaults to None.
+        fig (go.Figure, optional): Existing Plotly figure to append traces to.
+
+    Returns:
+        go.Figure: Updated Plotly figure.
     """
     fig.add_trace(go.Scatter(x=sw, y=pc, name=label))
     fig.update_layout(
@@ -166,9 +170,10 @@ def j_xplot(
         a (float, optional): a constant in j=a*sw^b. Defaults to None.
         b (float, optional): b constant in j=a*sw^b. Defaults to None.
         core_group (array-like, optional): Grouping for core samples to be used for coloring. Defaults to None.
-        label (str, optional): Label for the data group. Defaults to ''.
-        ylim (tuple, optional): Range for the y axis in (min, max) format. Defaults to None.
+        label (str, optional): Label for the data group. Defaults to None.
         log_log (bool, optional): Whether to plot log-log or not. Defaults to False.
+        ax (matplotlib.axes.Axes, optional): Matplotlib axes to draw on. Defaults to None.
+        ylim (tuple, optional): Range for the y axis in (min, max) format. Defaults to None.
     """
     ax = ax or plt.gca()
 
@@ -350,16 +355,24 @@ def fit_j_curve(sw, j, dampen_outliers=True):
 def skelt_harrison_xplot(
     sw, pc, gw, ghc, a, b, c, d, core_group=None, label=None, ylim=None, ax=None
 ):
-    """Generate Skelt-Harrison curve.
+    """Generate Skelt-Harrison capillary pressure curve crossplot.
 
     Args:
-        pc (float): Capillary pressure (psi).
-        sw (float): Core water saturation (frac).
-        h (float): Height above free water level (ft).
-        a (float): a constant from the best-fit curve. Related to Swirr.
-        b (float): b constant from the best-fit curve. Related to HAFWL.
-        c (float): c constant from the best-fit curve. Related to PTSD.
-        d (float): d constant from the best-fit curve. Related to entry pressure.
+        sw (array-like): Core water saturation (frac).
+        pc (array-like): Capillary pressure (psi).
+        gw (float): Formation water density (g/cc).
+        ghc (float): Hydrocarbon density (g/cc).
+        a (float): Constant from the best-fit curve (related to Swirr).
+        b (float): Constant from the best-fit curve (related to HAFWL).
+        c (float): Constant from the best-fit curve (related to PTSD).
+        d (float): Constant from the best-fit curve (related to entry pressure).
+        core_group (array-like, optional): Grouping for core samples used for coloring. Defaults to None.
+        label (str, optional): Legend label for the fitted curve. Defaults to None.
+        ylim (tuple, optional): Range for the y axis in `(min, max)` format. Defaults to None.
+        ax (matplotlib.axes.Axes, optional): Matplotlib axes to draw on. Defaults to None.
+
+    Returns:
+        matplotlib.axes.Axes: Axes containing the Skelt-Harrison plot.
     """
     ax = ax or plt.gca()
     ax.scatter(sw, pc, marker=".", c=core_group, cmap="Set1")

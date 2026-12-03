@@ -27,6 +27,10 @@ Curves are grouped by origin. **Raw** curves are measurements as loaded, shown w
 
 **Edited / conditioned curves present:** {% for c in edited_union %}`{{ c }}`{{ ", " if not loop.last else "" }}{% endfor %}.
 {% endif %}
+{% if mud_gas_summary is defined and mud_gas_summary.has_data %}
+
+**Mud-Gas Chromatograph Inventory:** {{ mud_gas_summary.peak_count }} gas show peak(s) loaded in ancillary records{% if mud_gas_summary.has_curves %} and {{ mud_gas_summary.n_log_samples }} evaluated continuous mud-gas log samples{% endif %} (detailed Haworth/Pixler fluid typing reported in Section 6).
+{% endif %}
 
 {% if assets.inventory_heatmap %}
 

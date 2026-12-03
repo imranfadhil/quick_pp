@@ -106,6 +106,8 @@ def badhole_flagging(
         rugosity_window (int, optional): Rolling window size (samples) for rugosity trend. Defaults to 21.
         rhob_trend_factor (float, optional): Fractional drop below rolling RHOB mean to flag spike. Defaults to 0.05.
         cali_spike_threshold (float, optional): Local caliper deviation from rolling median (inches). Defaults to 0.5.
+        cali_deriv_threshold (float, optional): Minimum absolute caliper depth derivative to flag rugose washout edges
+            (0.0 disables derivative flagging). Defaults to 0.0.
 
     Returns:
         pd.DataFrame: DataFrame with added `'BADHOLE'` (0 or 1), `'BS'`, and `'DCALI'` columns.
@@ -442,7 +444,7 @@ def neu_den_xplot_hc_correction(
 
     Crossplot coordinates are expressed in the barycentric (porosity, clay)
     frame of the matrix (A), dry clay (C) and water (D) triangle, see
-    :func:`quick_pp.utils.nd_triangle_coords`. This makes the result independent
+    `quick_pp.utils.nd_triangle_coords`. This makes the result independent
     of whether the dry clay is heavier or lighter than the matrix.
 
     For Sand-Silt-Clay (SSC) models (``model="ssc"``), the effective 100% shale
@@ -468,7 +470,7 @@ def neu_den_xplot_hc_correction(
           ``C + (1 - vsh_gr)(A - C)``.
         * ``target_mode="bulk"`` (default): ``vsh_gr`` is treated as bulk clay
           volume; the target is the iso-Vcl line through ``A + vsh_gr (C - A)``
-          parallel to D-A. Consistent with :func:`den_correction`.
+          parallel to D-A. Consistent with `den_correction`.
 
     Corrected points never move backwards along the ray (flagged points already
     on the shaly side of the target are left unchanged) and never cross the
@@ -485,7 +487,7 @@ def neu_den_xplot_hc_correction(
         water_point (tuple, optional): (NPHI, RHOB) of the formation water (D). Defaults to (1.0, 1.0).
         corr_angle (float, optional): Correction angle in degrees counter-clockwise from the
             positive NPHI axis (tan = dRHOB / dNPHI). See
-            :func:`neu_den_xplot_hc_correction_angle`. Defaults to 50.
+            `neu_den_xplot_hc_correction_angle`. Defaults to 50.
         buffer (float, optional): Flagging tolerance as crossplot distance along A-C. Only widens
             the strict flagging region. Defaults to 0.0.
         target_mode (str, optional): 'bulk' or 'solid'. Defaults to 'bulk'.
@@ -648,7 +650,7 @@ def neu_den_xplot_hc_correction_angle(rho_water=1.0, rho_hc=0.3, HI_hc=None):
     RHOB by ``phi * Shc * (rho_water - rho_hc)``. The correction vector therefore
     satisfies ``tan(angle) = dRHOB / dNPHI = (rho_water - rho_hc) / (1 - HI_hc)``,
     with the angle measured counter-clockwise from the positive NPHI (horizontal)
-    axis, the same convention used by :func:`neu_den_xplot_hc_correction`.
+    axis, the same convention used by `neu_den_xplot_hc_correction`.
 
     The neutron excavation effect is not modelled; in gas zones the real NPHI
     depression is larger, so the effective angle may be somewhat shallower.
@@ -658,7 +660,7 @@ def neu_den_xplot_hc_correction_angle(rho_water=1.0, rho_hc=0.3, HI_hc=None):
         rho_hc (float, optional): Hydrocarbon density (gas: 0.1-0.3, oil: 0.4-0.8 g/cc). Defaults to 0.3.
         HI_hc (float, optional): Hydrogen Index of the hydrocarbon (gas: 0.2-0.7, oil: 0.8-1.0).
             If None, it is estimated with the gas relation ``2.2 * rho_hc`` capped at 1.0
-            (liquids). Use :func:`estimate_hc_hydrogen_index` for a gas/oil-aware estimate.
+            (liquids). Use `estimate_hc_hydrogen_index` for a gas/oil-aware estimate.
             Defaults to None.
 
     Returns:
@@ -955,10 +957,10 @@ def sxo_hc_correction(
 def den_correction_params_from_endpoints(
     dry_sand_point: tuple, dry_clay_point: tuple, rho_water: float = 1.0
 ):
-    """Derive :func:`den_correction` parameters consistent with crossplot endpoints.
+    """Derive `den_correction` parameters consistent with crossplot endpoints.
 
     Maps the dry sand (A), dry clay (C) and water (rho_water) crossplot points to
-    ``(rho_ma, phin_sh, phid_sh)`` such that :func:`den_correction` reproduces the
+    ``(rho_ma, phin_sh, phid_sh)`` such that `den_correction` reproduces the
     linear three-component (matrix-clay-water) mixing model exactly, with
     ``vsh_gr`` interpreted as bulk clay volume.
 
@@ -1003,7 +1005,7 @@ def den_correction(
         * ``nphi`` must be water-filled or already **hydrocarbon-corrected**
           (e.g. NPHI_HC). Gas-depressed NPHI yields an artificially high RHOB
           (in clean sand ``phid = nphi``).
-        * Use :func:`den_correction_params_from_endpoints` to derive
+        * Use `den_correction_params_from_endpoints` to derive
           ``rho_ma``, ``phin_sh`` and ``phid_sh`` consistent with the
           neutron-density crossplot endpoints.
 
@@ -2010,6 +2012,8 @@ def normalize_by_zone(
         return_report (bool, optional): If True, returns `(normalized_df, report_df)`
             containing per-well, per-zone, per-log shift, scale, and quantile diagnostics.
             Defaults to False.
+        exclude_badhole (bool, optional): If True, excludes rows flagged by `BADHOLE` when
+            computing zone quantile/histogram statistics. Defaults to False.
 
     Returns:
         pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]: A copy of `df` with normalized

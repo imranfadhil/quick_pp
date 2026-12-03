@@ -1,3 +1,5 @@
+"""Modified Kuttan ternary Sand-Silt-Clay (SSC) lithology model."""
+
 import math
 from typing import Optional
 
@@ -36,6 +38,7 @@ class SandSiltClay:
             fluid_point (tuple, optional): (NPHI, RHOB) for the formation fluid. Defaults to config values.
             wet_clay_point (tuple, optional): (NPHI, RHOB) for wet clay. Defaults to config values.
             silt_line_angle (float, optional): The angle of the silt line on the crossplot. Defaults to config values.
+            **kwargs: Additional keyword arguments accepted for interface compatibility.
         """
         # Initialize the endpoints
         self.dry_sand_point = dry_sand_point or Config.SSC_ENDPOINTS["DRY_SAND_POINT"]

@@ -1,3 +1,5 @@
+"""Core lithology helper functions (GR/SP shale volume and synthetic spectral CGR)."""
+
 import statistics
 
 import numpy as np
@@ -8,19 +10,13 @@ from quick_pp.utils import minmax_scale
 
 
 def shale_volume_larinov_tertiary(igr):
-    """
-    Computes shale volume from gamma ray using Larinov's method for tertiary rocks.
+    """Compute shale volume from gamma ray index using Larinov's Tertiary rock formula.
 
-    Parameters
-    ----------
-    igr : float
-        Interval gamma ray [API].
+    Args:
+        igr (np.ndarray or float): Normalized gamma ray index in ``[0, 1]``.
 
-    Returns
-    -------
-    vshale : float
-        Shale volume [fraction].
-
+    Returns:
+        np.ndarray or float: Shale volume fraction in ``[0, 1]``.
     """
     logger.debug("Calculating shale volume using Larinov's method for tertiary rocks")
     vshale = 0.083 * (2 ** (3.7 * igr) - 1)
@@ -31,19 +27,13 @@ def shale_volume_larinov_tertiary(igr):
 
 
 def shale_volume_larinov_older(igr):
-    """
-    Computes shale volume from gamma ray using Larinov's method for older rocks.
+    """Compute shale volume from gamma ray index using Larinov's older rock formula.
 
-    Parameters
-    ----------
-    igr : float
-        Interval gamma ray [API].
+    Args:
+        igr (np.ndarray or float): Normalized gamma ray index in ``[0, 1]``.
 
-    Returns
-    -------
-    vshale : float
-        Shale volume [fraction].
-
+    Returns:
+        np.ndarray or float: Shale volume fraction in ``[0, 1]``.
     """
     logger.debug("Calculating shale volume using Larinov's method for older rocks")
     vshale = 0.33 * (2 ** (2 * igr) - 1)
@@ -54,19 +44,13 @@ def shale_volume_larinov_older(igr):
 
 
 def shale_volume_steiber(igr):
-    """
-    Computes shale volume from gamma ray using Steiber's method.
+    """Compute shale volume from gamma ray index using Steiber's (1970) correlation.
 
-    Parameters
-    ----------
-    igr : float
-        Interval gamma ray [API].
+    Args:
+        igr (np.ndarray or float): Normalized gamma ray index in ``[0, 1]``.
 
-    Returns
-    -------
-    vshale : float
-        Shale volume [fraction].
-
+    Returns:
+        np.ndarray or float: Shale volume fraction in ``[0, 1]``.
     """
     logger.debug("Calculating shale volume using Steiber's method")
     vshale = igr / (3 - 2 * igr)
@@ -75,19 +59,13 @@ def shale_volume_steiber(igr):
 
 
 def gr_index(gr):
-    """
-    Computes gamma ray index from gamma ray.
+    """Compute detrended and min-max normalized gamma ray index.
 
-    Parameters
-    ----------
-    gr : float
-        Gamma ray [API].
+    Args:
+        gr (np.ndarray or float): Gamma ray log in API units.
 
-    Returns
-    -------
-    gr_index : float
-        Gamma ray index [API].
-
+    Returns:
+        np.ndarray: Normalized gamma ray index in ``[0, 1]``.
     """
     logger.debug("Computing gamma ray index with detrending and normalization")
     gr = np.where(np.isnan(gr), np.min(gr), gr)
@@ -98,7 +76,17 @@ def gr_index(gr):
 
 
 def spectral_cgr(thorium, potassium, thorium_coefficient, potassium_coefficient):
-    """Calculate an estimated uranium-free gamma response from Th (ppm) and K (%)."""
+    """Calculate an estimated uranium-free gamma response (CGR) from Th and K logs.
+
+    Args:
+        thorium (array-like): Thorium concentration in ppm.
+        potassium (array-like): Potassium concentration in weight percent (%).
+        thorium_coefficient (float): Calibration factor for thorium (gAPI/ppm).
+        potassium_coefficient (float): Calibration factor for potassium (gAPI/%).
+
+    Returns:
+        np.ndarray: Synthetic uranium-free gamma ray (`CGR_SYN`) in gAPI, with NaN for invalid inputs.
+    """
     th = np.asarray(thorium, dtype=float)
     k = np.asarray(potassium, dtype=float)
     if not (
@@ -139,7 +127,7 @@ def shale_volume_sp(
             defaults to ``0.0`` when ``detrend_baseline=True``, otherwise estimated
             from the 95th percentile (normal) or 5th percentile (reversed).
         detrend_baseline (bool, optional): If True, applies
-            :func:`quick_pp.qaqc.sp_baseline_shift` before computing Vsh so depth
+            `quick_pp.qaqc.sp_baseline_shift` before computing Vsh so depth
             drift is removed. Defaults to False.
         depth (array-like, optional): Depth array passed to ``sp_baseline_shift``
             when ``detrend_baseline=True``.

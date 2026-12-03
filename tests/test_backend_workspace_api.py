@@ -1781,6 +1781,7 @@ def test_end_to_end_workspace_compute_workflow(client_and_project):
     r_res = client.post(
         f"/quick_pp/workspace/projects/{pid}/wells/Well-A/reservoir_summary",
         json={
+            "sat_basis": "total",
             "cut_offs": {"VSHALE": 0.6, "PHIT": 0.01, "SWT": 0.99},
             "include_upscaling": True,
             "cell_size": 2.0,

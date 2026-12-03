@@ -184,6 +184,7 @@ def test_deterministic_and_probabilistic_inspector_loop():
     ressum_res = client.post(
         f"/quick_pp/workspace/projects/{proj_id}/wells/15-9-19-A/reservoir_summary",
         json={
+            "sat_basis": "total",
             "cut_offs": {"VSHALE": 0.4, "PHIT": 0.08, "SWT": 0.65},
             "include_upscaling": True,
             "cell_size": 2.0,

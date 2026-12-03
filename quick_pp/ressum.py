@@ -179,6 +179,8 @@ def calc_reservoir_summary(
                                   Defaults to `dict(VSHALE=0.4, PHIT=0.01, SWT=0.9)`.
         h (np.ndarray or float, optional): Sample interval thickness. If None, inferred from `depth`.
         omega (float, optional): Cardwell-Parsons power-law exponent in `[-1, 1]`. Defaults to `0.33`.
+        fluid_type (np.ndarray, optional): Optional fluid phase classification array (e.g. `'GAS'`, `'OIL'`, `'WATER'`)
+            used to partition net pay summaries by fluid phase. Defaults to None.
 
     Returns:
         pd.DataFrame: A DataFrame containing the reservoir summary in tabular format.

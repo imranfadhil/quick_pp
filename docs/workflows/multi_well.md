@@ -19,9 +19,9 @@ flowchart TD
     subgraph Primary ["Primary Sequential Workflow (Steps 1 to 7)"]
         direction LR
         S1["1. Field Inventory\n(Multi-LAS, Hole Sections, Surveys, Tops)"] --> S2["2. Field QA/QC\n(Norm, Env/Badhole Conditioning, Imputation)"]
-        S2 --> S3["3. Rock Typing\n(Amaefule FZI, Winland r35, Lucia RFN)"]
-        S3 --> S4["4. Perm Transform\n(Power-Law k = a·φ^b → PERM_TRANS)"]
-        S4 --> S5["5. Saturation Height\n(Leverett J, Skelt-Harrison, Stick Plot)"]
+        S2 --> S3["3. Rock Typing\n(FZI, Winland r35, Lucia RFN, Vshale DRT)"]
+        S3 --> S4["4. Perm Transform\n(Power-Law / Semi-Log / Cloud → PERM_TRANS)"]
+        S4 --> S5["5. Saturation Height\n(Leverett J, Pseudo-J, Skelt-Harrison, Stick Plot)"]
         S5 --> S6["6. Volumetrics\n(LHS STOIIP/GIIP, Hypsometric SHF, Cutoffs)"]
         S6 --> S7["7. FDP Report\n(Executive Dossier, Gate Checks, PDF)"]
     end
@@ -77,22 +77,23 @@ flowchart TD
     end
 
     subgraph S3_BOX["Step 3: Core & Log Rock Typing (MultiWellRockTyping)"]
-        PHI_K_SRC["Dual Input Source: Core (CPORE, CPERM)\nor Calculated Logs (PHIT, PERM)"]
+        PHI_K_SRC["Dual Input Source: Core (CPORE, CPERM)\nor Calculated Logs (PHIE default / PHIT, PERM)"]
         FZI_M["Amaefule FZI & RQI"]
         WIN_M["Winland r35 Pore-Throat Radius"]
         LUC_M["Lucia RFN (Interparticle φ_ip)"]
-        PHI_K_SRC --> FZI_M & WIN_M & LUC_M
-        FZI_M & WIN_M & LUC_M --> DISCRETE_RTS["GMM / Lorenz / K-Means Cutoffs\nROCK_FLAG (RT 1..K + RT 0 Non-Res)"]
+        VSH_M["Vshale DRT (Clay/Shale Quality Classes)"]
+        PHI_K_SRC --> FZI_M & WIN_M & LUC_M & VSH_M
+        FZI_M & WIN_M & LUC_M & VSH_M --> DISCRETE_RTS["GMM / Lorenz / K-Means Cutoffs + Core Facies QC\nROCK_FLAG (RT 1..K + RT 0 Non-Res)"]
     end
 
     subgraph S4_BOX["Step 4: Field Permeability Transforms (MultiWellPermTransform)"]
-        RT_REGS["RT-Partitioned Power-Law Regressions\nk = a_k · φ^(b_k)  (Interactive a, b Edits)"]
+        RT_REGS["Global or Per-RT Power-Law, Semi-Log, Multivariate\n& Geostatistical Cloud Transform (p-Field P10/P50/P90)"]
         PROP_MODE["Propagation Mode: Cutoff-Only, Hybrid, or Full ML"]
         RT_REGS & PROP_MODE --> PERM_TRANS["Continuous Field Permeability (PERM_TRANS)"]
     end
 
     subgraph S5_BOX["Step 5: Saturation Height Function (MultiWellShf)"]
-        LEV_J["Leverett J-Function & Skelt-Harrison Models"]
+        LEV_J["Reservoir-Rebased Leverett J, Log Pseudo-J & Skelt-Harrison"]
         STICK["Multi-Well Stick Plot\n(TVDSS Zonal Correlation, GR/Coal, Contacts)"]
         RECON["Log Sw vs Capillary Sw_SHF Reconciliation\n& Fluid Limits (GUT/GDT/GOC/GWC, OUT/ODT/OWC, WUT/FWL)"]
         LEV_J & STICK --> RECON
@@ -190,7 +191,7 @@ flowchart TD
 
 ### Step 3: Core & Log Rock Typing & Hydraulic Flow Units (`MultiWellRockTyping`) {#mw-step-3-rock-typing}
 
-* **Objective:** Partition multi-well **Core Plugs (`CPORE`, `CPERM`)** or **Calculated Logs (`PHIT`, `PERM`)** into discrete Petrophysical Rock Types (`ROCK_FLAG`: $RT_1, \dots, RT_K$ plus optional $RT_0$ Non-Reservoir) that share consistent pore-throat geometry and flow behavior.
+* **Objective:** Partition multi-well **Core Plugs (`CPORE`, `CPERM`)** or **Calculated Logs (`PHIE` default / `PHIT`, `PERM`)** into discrete Petrophysical Rock Types (`ROCK_FLAG`: $RT_1, \dots, RT_K$ plus optional $RT_0$ Non-Reservoir) that share consistent pore-throat geometry, clay-sorting quality, and flow behavior, validated against described geological **Core Facies** when loaded.
 
 * **Technical Foundation:**
 
@@ -214,34 +215,45 @@ flowchart TD
       
       Supports automatic Lucia RFN override in carbonate-dominated intervals (`VCALC + VDOLO`).
 
-    * **Automated Cutoff Discovery & Non-Reservoir Isolation (`ROCK_FLAG = 0`):**
-      Discovers optimal rock-type boundaries via **Gaussian Mixture Models (`GMM`)** with BIC/AIC cluster selection, **Modified Lorenz Plot** ($F_m = \frac{\sum k_i h_i}{\sum k h}$ vs. $\Phi_m = \frac{\sum \phi_i h_i}{\sum \phi h}$) inflection segmentation, or **K-Means**. Optionally isolates tight/shaly/coal intervals (`PHIT`, `VSHALE`, `PERM` cutoffs & `COAL_FLAG`) into `ROCK_FLAG = 0` so non-reservoir rock does not distort reservoir poro-perm regressions.
+    * **Vshale Discrete Rock Typing (`vshale`):**
+      Bins shale/clay volume (`VSHALE` / `VCLAY` / `VSH_GR`) into ordered reservoir quality classes ($RT_1$ cleanest sand through $RT_K$ shaliest silt/sand), supporting core-limited fields and direct propagation to uncored wells (`ROCK_FLAG`), with grouped vs. global $\phi$–$K$ separation diagnostics (`compute_phi_k_separation_metrics`).
 
-* **Input Data:** Multi-well Core (`CPORE`, `CPERM`) or Calculated Logs (`PHIT`, `PERM`), optional Sonic (`DTC`) and Carbonate volumes.
-* **Output Data:** `ROCK_FLAG` ($0, 1, \dots, K$), `FZI`, `R35`, `RFN`, GMM/Lorenz cutoffs, synchronized SCAL plug rock-type tags.
+    * **Geological Core Facies vs. Estimated DRT Concordance QC (`compute_facies_drt_comparison`):**
+      Cross-validates described RCA core facies (`CORE_FACIES`, ranked automatically by median FZI/permeability or via custom ordinal map) against assigned `ROCK_FLAG` classes using a row-normalized contingency matrix, modal purity, Spearman $\rho$, Kendall $\tau$, quadratic weighted Cohen's $\kappa$, Normalized Mutual Information (NMI), Cramér's $V$, and exact / $\pm 1$-class agreement percentages.
+
+    * **Automated Cutoff Discovery & Non-Reservoir Isolation (`ROCK_FLAG = 0`):**
+      Discovers optimal rock-type boundaries via **Gaussian Mixture Models (`GMM`)** with BIC/AIC cluster selection, **Modified Lorenz Plot** ($F_m = \frac{\sum k_i h_i}{\sum k h}$ vs. $\Phi_m = \frac{\sum \phi_i h_i}{\sum \phi h}$) inflection segmentation, or **K-Means**. Optionally isolates tight/shaly/coal intervals (`PHIE`/`PHIT`, `VSHALE`, `PERM` cutoffs & `COAL_FLAG`) into `ROCK_FLAG = 0` so non-reservoir rock does not distort reservoir poro-perm regressions.
+
+* **Input Data:** Multi-well Core (`CPORE`, `CPERM`, optional `CORE_FACIES`) or Calculated Logs (`PHIE` default / `PHIT`, `PERM`, `VSHALE`), optional Sonic (`DTC`) and Carbonate volumes.
+* **Output Data:** `ROCK_FLAG` ($0, 1, \dots, K$), `CORE_FACIES_CODE`, `FZI`, `R35`, `RFN`, GMM/Lorenz cutoffs, Facies–DRT concordance metrics, synchronized SCAL plug rock-type tags.
 
 ---
 
 ### Step 4: Field Permeability Transforms (`MultiWellPermTransform`) {#mw-step-4-perm-transform}
 
-* **Objective:** Fit Rock-Type-partitioned power-law porosity-permeability regressions across cored or evaluated wells and apply them across all project wells to generate the continuous **`PERM_TRANS`** curve.
+* **Objective:** Fit Global or Rock-Type-partitioned deterministic regressions (**Power-Law**, **Semi-Log Exponential**, or **Multivariate**) or a stochastic **Geostatistical Cloud Transform ($p$-field simulation)** across cored or evaluated wells and apply them field-wide to generate continuous **`PERM_TRANS`** (plus optional `PERM_CLOUD_P10`/`P50`/`P90` envelopes).
 
-* **Technical Foundation (`workspace_perm_transform_compute`):**
+* **Technical Foundation (`workspace_perm_transform_compute`, `quick_pp.geostatistics`):**
 
-    * **Rock-Type Partitioned Power-Law Regressions:**
-      Within each reservoir Discrete Rock Type ($RT_k$, `ROCK_FLAG >= 1`), fits a log-log linear (power-law) relationship on either **Core Data (`CPORE`, `CPERM`)** or **Calculated Logs (`PHIT`, `PERM`)**:
+    * **Global or Rock-Type Partitioned Power-Law, Semi-Log & Multivariate Regressions:**
+      Fits either a single shared **Global Fit** or per-DRT (`ROCK_FLAG >= 1`) relationship on **Core Data (`CPORE`, `CPERM`)** or **Calculated Logs (`PHIE` default / `PHIT`, `PERM`)**:
       
-      $$k = a_k \cdot \phi^{b_k} \quad \Longleftrightarrow \quad \log_{10}(k) = b_k \log_{10}(\phi) + \log_{10}(a_k)$$
+      $$\text{Power-Law: } k = a_k \cdot \phi^{b_k} \quad \Longleftrightarrow \quad \log_{10}(k) = b_k \log_{10}(\phi) + \log_{10}(a_k)$$
       
-      Coefficients $a_k$ and exponents $b_k$ can be interactively edited per DRT in the workbench with live $R^2$ recalculation, crossplot line updates, and Track 5 previewing.
+      $$\text{Semi-Log Exponential: } k = a_k \cdot 10^{b_k \phi} \quad \Longleftrightarrow \quad \log_{10}(k) = b_k \phi + \log_{10}(a_k)$$
+      
+      Optional multivariate predictors (`VSHALE`, `SWIRR`, `DT` via `fit_multivariate_poroperm`) extend the transform with physically sign-constrained coefficients, and $(a_k, b_k)$ can be interactively edited per DRT with live $R^2$ recalculation.
+
+    * **Geostatistical Cloud Transform ($p$-Field Simulation, Bashore et al.):**
+      Preserves realistic permeability variance and Lorenz/Dykstra-Parsons heterogeneity that deterministic regression smooths out (`fit_cloud_transform`, `fit_vertical_variogram`, `simulate_pfield_1d`, `compute_cloud_qc_metrics`). Estimates the conditional cumulative distribution $F(\log_{10} K \mid \phi)$ via kernel-smoothed or binned CCDF, fits a 1D vertical variogram (exponential, spherical, or Gaussian), draws spatially correlated Gaussian $p$-field realizations (optionally conditioned exactly at core plugs and co-variable stratified), and emits `PERM_TRANS` alongside `PERM_CLOUD_P10`, `PERM_CLOUD_P50`, and `PERM_CLOUD_P90` with heterogeneity QC (core vs. simulated $\sigma(\log_{10} K)$, variance ratio, Lorenz $L_c$, KS $p$-value, and P10–P90 calibration coverage).
 
     * **Rock-Flag Propagation & Non-Reservoir Handling:**
-      Applies fitted equations to continuous well porosity (`PHIT`) using the selected rock-flag source (`cutoff_only`, `hybrid` core + ML classifier, or `full_ml` from `ROCK_FLAG_ML`). Intervals flagged as non-reservoir (`ROCK_FLAG = 0`) are masked so tight shales and coals do not receive unphysical permeability extrapolations. Downstream modules (Single-Well Reservoir Summary, Multi-Well SHF, Volumetrics, and Reports) automatically prioritize `PERM_TRANS` when saved.
+      Applies fitted transforms to continuous well porosity (`PHIE` default or `PHIT`) using the selected rock-flag source (`cutoff_only`, `hybrid` core + ML classifier, or `full_ml` from `ROCK_FLAG_ML`). Intervals flagged as non-reservoir (`ROCK_FLAG = 0`) are masked so tight shales and coals do not receive unphysical permeability extrapolations. Downstream modules (Single-Well Reservoir Summary, Multi-Well SHF, Volumetrics, and Reports) automatically prioritize `PERM_TRANS` when saved.
 
-* **Primary Calibration — Core Parity (`perm-parity`):** The right-pane crossplot defaults to **Core Parity — CPERM vs. PERM_TRANS**, plotting measured core permeability (`CPERM`) against the transformed permeability (`PERM_TRANS`) at the same depth, coloured by `ROCK_FLAG`. The x-axis always uses the **raw measured core** permeability, independent of the chosen fitting data source, so the transform is validated against real core even when it is fitted on calculated logs. This is the industry-standard calibration check for a permeability transform: the 1:1 parity line, ±0.5 and ±1.0 decade envelopes, a log-log regression fit, and a summary strip (log₁₀ RMSE, bias, ±0.5-decade hit rate, $R^2$) quantify how well the transform reproduces the core data. The **Φ–K fit-curve crossplot** remains available as a complementary check of the fitted $a_k \cdot \phi^{b_k}$ curves against the porosity–permeability cloud.
+* **Primary Calibration — Core Parity (`perm-parity`):** The right-pane crossplot defaults to **Core Parity — CPERM vs. PERM_TRANS**, plotting measured core permeability (`CPERM`) against the transformed permeability (`PERM_TRANS`) at the same depth, coloured by `ROCK_FLAG`. The x-axis always uses the **raw measured core** permeability, independent of the chosen fitting data source, so the transform is validated against real core even when it is fitted on calculated logs. This is the industry-standard calibration check for a permeability transform: the 1:1 parity line, ±0.5 and ±1.0 decade envelopes, a log-log regression fit, and a summary strip (log₁₀ RMSE, bias, ±0.5-decade hit rate, $R^2$) quantify how well the transform reproduces the core data. The **Φ–K fit-curve crossplot** remains available as a complementary check of the fitted $a_k \cdot \phi^{b_k}$ curves (or Cloud P10/P50/P90 envelopes) against the porosity–permeability cloud.
 
-* **Input Curves:** `ROCK_FLAG` / `ROCK_FLAG_ML`, Core (`CPORE`, `CPERM`) or Logs (`PHIT`, `PERM`).
-* **Output Curves:** `PERM_TRANS` (continuous field-calibrated permeability in mD saved across project wells), per-RT power-law coefficients $(a_k, b_k, R^2)$.
+* **Input Curves:** `ROCK_FLAG` / `ROCK_FLAG_ML`, Core (`CPORE`, `CPERM`) or Logs (`PHIE` default / `PHIT`, `PERM`), optional `VSHALE`, `SWIRR`, `DTC`.
+* **Output Curves:** `PERM_TRANS` (continuous field-calibrated permeability in mD saved across project wells), optional `PERM_CLOUD_P10`/`P50`/`P90`, per-RT/global coefficients $(a_k, b_k, R^2)$ or cloud variogram/QC metrics.
 
 ---
 
@@ -256,14 +268,17 @@ flowchart TD
       
       $$h = \max\left(0, \;\; z_{\text{FWL}} - \text{TVDSS}\right), \qquad P_{c,\text{res}}(h) = 0.433527 \cdot (\rho_w - \rho_{\text{hc}}) \cdot h \quad (\text{psi})$$
 
-    * **Leverett $J$-Function Model:**
-      Collapses multi-rock-type capillary pressure curves into a dimensionless function using `PERM_TRANS` (or `PERM`) and porosity:
+    * **Reservoir-Rebased Leverett $J$-Function Model (Per-RT or Global Fit):**
+      Collapses multi-rock-type capillary pressure curves rebased to reservoir $(\sigma\cos\theta)_{\text{res}}$ (`Config.LEVERETT_J_CONST = 0.2166`) using `PERM_TRANS` (or `PERM`) and active-basis porosity (`PHIE` default / `PHIT`), supporting both per-RT and shared **Global Fit** calibration:
       
       $$J(S_w) = \frac{0.2166 \cdot P_{c,\text{res}}}{\sigma_{\text{res}} \cos\theta_{\text{res}}} \sqrt{\frac{k}{\phi}}$$
       
       Fitting the power-law $J = A_J \cdot (S_w^*)^{-B_J}$ (where $S_w^* = \frac{S_w - S_{\text{wirr}}}{1 - S_{\text{wirr}}}$) yields continuous saturation at any structural elevation, with fitted $P_c$/$J$ parameters persisted to the project configuration:
       
       $$S_{w,\text{SHF}}(h, k, \phi) = S_{\text{wirr}} + (1 - S_{\text{wirr}}) \cdot \left( \frac{J(h, k, \phi)}{A_J} \right)^{-\frac{1}{B_J}}$$
+
+    * **Log-Calibrated Pseudo-$J$ Calibration (`calc_pseudo_j`, `sw_shf_pseudo_j`, `fit_pseudo_j_params`):**
+      When SCAL capillary pressure plugs are unavailable or sparse, calibrates a saturation-height function directly against wireline logs (`PHIE`/`SWE` or `PHIT`/`SWT` + `PERM_TRANS`) using either the **Buoyancy-Scaled Leverett $P_c$ Formulation** or the IFT-free **Height Formulation** ($J_{\text{pseudo}} = h\sqrt{k/\phi}$), with optional quantile binning, per-RT or global scope, and automatic persistence into FDP reports.
 
     * **Skelt-Harrison Analytical Model & FWL Inverse Optimization:**
       Provides a smooth 4-parameter saturation-height profile $S_{w,\text{SHF}}(h) = 1 - A \cdot \exp\!\left( - \left( \frac{B}{h + D} \right)^C \right)$ and nonlinear least-squares optimization (`workspace_optimize_fwl`) to invert $z_{\text{FWL}}$ against deep-resistivity log saturations across wells.
@@ -274,7 +289,7 @@ flowchart TD
       * **Oil Limits & Contacts:** `OUT` (Oil Up To), `ODT` (Oil Down To), `OWC` (Oil-Water Contact)
       * **Water Limits & Contacts:** `WUT` (Water Up To), `FWL` (Free Water Level) — *`WDT` is excluded as petrophysically uninformative.*
 
-* **Input Data:** `TVDSS`, `PERM_TRANS`/`PERM`, `PHIT`/`PHIE`, `SWT`, `FLUID_TYPE`, $z_{\text{FWL}}$ (global or per-zone), In-situ fluid densities ($\rho_w, \rho_{\text{hc}}$).
+* **Input Data:** `TVDSS`, `PERM_TRANS`/`PERM`, `PHIE`/`SWE` (default) or `PHIT`/`SWT`, `FLUID_TYPE`, $z_{\text{FWL}}$ (global or per-zone), In-situ fluid densities ($\rho_w, \rho_{\text{hc}}$).
 * **Output Data:** `SW_SHF`, Persisted fluid contacts & limits table, Stick Plot structural correlation, Reconciliation crossplots & error metrics ($\text{RMSE}, R^2$).
 
 ---
@@ -286,7 +301,7 @@ flowchart TD
 * **Technical Foundation:**
 
     * **Multi-Well Empirical Cutoff Sensitivity (`workspace_multi_well_cutoffs_sensitivity`):**
-      Pools evaluated logs across selected project wells and zones to sweep $V_{\text{sh}}$, $\phi_t$, and $S_{wt}$ cutoffs against cumulative $\text{HCPV}$ recovery (default 95% PRMS threshold) before volumetric rollup.
+      Pools evaluated logs across selected project wells and zones to sweep $V_{\text{sh}}$, active-basis porosity ($\phi_e$ default / $\phi_t$), and water saturation ($S_{we}$ default / $S_{wt}$) cutoffs against cumulative $\text{HCPV}$ recovery (default 95% PRMS threshold) before volumetric rollup.
 
     * **Governing Volumetric Equations (`AREA` vs. `GRV` Modes):**
       Supports Oil (`STOIIP`, Recoverable Oil via $RF_o$), Free Gas (`GIIP`, Recoverable Gas via $RF_g$), and Associated Solution Gas ($R_s$):
@@ -420,8 +435,8 @@ data changed, preview again. Preview data is held temporarily in the backend pro
 
 * **Technical Foundation:**
 
-    * **Hydrostatic Phase Linear Regression on True `TVDSS`:**
-      Resolves true `TVDSS` from directional surveys and datum elevations (never inflating `TVDSS` with raw `MD` in deviated wells) and honors active stratigraphic zone filters and persisted per-zone regression settings. In each mobile phase $p \in \{\text{gas, oil, water}\}$:
+    * **Hydrostatic Phase Linear Regression on True `TVDSS` & Zone Grouping / Hydraulic Compartments:**
+      Resolves true `TVDSS` from directional surveys and datum elevations (never inflating `TVDSS` with raw `MD` in deviated wells) and honors active stratigraphic zone filters, user-defined **Zone Groups / Pressure Compartments** (with ANCOVA inter-zone pressure offset detection `_check_group_zone_offsets` alerting when pooled zones exhibit $>20\,\text{psi}$ breaks), shared vs. per-group excess-pressure reference baselines, and persisted per-zone regression settings. Results also overlay directly on the dedicated center-pane **FPT Analysis Track** in `LogTrackCanvas.svelte`. In each mobile phase $p \in \{\text{gas, oil, water}\}$:
       
       $$P_p(z) = m_p \cdot z + c_p, \qquad \rho_p = \frac{m_p}{0.433527} \quad (\text{g/cm}^3 \text{ from psi/ft})$$
 

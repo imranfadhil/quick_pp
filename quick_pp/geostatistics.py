@@ -442,7 +442,7 @@ def fit_cloud_transform(
             curves and flattens at high porosity) or ``'semilog_exp'``.
 
     Returns:
-        Fitted :class:`CloudTransformModel`.
+        Fitted `CloudTransformModel`.
     """
     phi_arr = np.asarray(phi, dtype=float).ravel()
     perm_arr = np.asarray(perm, dtype=float).ravel()

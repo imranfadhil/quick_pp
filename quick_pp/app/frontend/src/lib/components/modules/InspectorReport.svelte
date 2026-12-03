@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { buildReportModelParams } from '$lib/utils/reportPayload';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
 	import { API_BASE, generateProjectReport, getJson, postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
@@ -183,6 +184,7 @@
 				sections: activeCfg.sections,
 				cutoffs: activeCfg.cutoffs,
 				sat_basis: normalizeSatBasis(workbench.resSumParams.satBasis),
+				depth_unit: depthDisplay.unit,
 				include_ai_commentary: withAi
 			};
 

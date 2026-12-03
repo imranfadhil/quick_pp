@@ -1,4 +1,4 @@
-﻿{% set is_single_well = (report_type == 'SINGLE_WELL_CPI') %}
+{% set is_single_well = (report_type == 'SINGLE_WELL_CPI') %}
 {% set sec_num = '5' if is_single_well else '7' %}
 {% set is_pseudo_j = (shf_params.calibration_source|default('scal') == 'pseudo_j') %}
 {% set pj_form = shf_params.pseudo_j_form|default('leverett_pc') %}
@@ -22,7 +22,7 @@ $$h = TVD_{ss}(FWL) - TVD_{ss}, \quad P_c = 1.4206\,(\rho_w - \rho_{hc})\,h, \qu
 {% else %}
 ### {{ sec_num }}.1 Reservoir-Rebased Leverett $J$-Function, Lab-to-Reservoir $P_c$ Scaling & Core Stress Lineage
 
-To initialize continuous 3D water saturation in the static geological cellular model above the Free Water Level ($FWL = {{ "%.1f"|format(shf_params.fwl if shf_params.fwl is defined else sw_params.fwl) }}\text{ m TVDss}$, Basis: `{{ shf_params.fwl_basis if shf_params.fwl_basis is defined else sw_params.fwl_basis }}`), log-derived `{{ shf_params.sat_col|default('SWT') }}` was reconciled with reservoir-rebased capillary pressure ($P_c$) curves via the Leverett $J$-Function (Scope: `{{ shf_params.fit_scope|default('per_rt') }}`, permeability curve: `{{ shf_params.perm_col|default('PERM_TRANS') }}`):
+To initialize continuous 3D water saturation in the static geological cellular model above the Free Water Level ($FWL = {{ "%.1f"|format(shf_params.fwl if shf_params.fwl is defined else sw_params.fwl) }}\text{ m TVDss}$, Basis: `{{ shf_params.fwl_basis if shf_params.fwl_basis is defined else sw_params.fwl_basis }}`), log-derived `{{ shf_params.sat_col|default('SWE') }}` was reconciled with reservoir-rebased capillary pressure ($P_c$) curves via the Leverett $J$-Function (Scope: `{{ shf_params.fit_scope|default('per_rt') }}`, permeability curve: `{{ shf_params.perm_col|default('PERM_TRANS') }}`):
 
 $$P_{c,res} = P_{c,lab} \cdot \frac{(\sigma |\cos\theta|)_{res}}{(\sigma |\cos\theta|)_{lab}}, \quad h = TVD_{ss}(FWL) - TVD_{ss}, \quad J(S_{wn}) = \frac{0.2166 \cdot P_{c,res}}{\sigma_{res} |\cos\theta_{res}|} \sqrt{\frac{K}{\phi}}$$
 
@@ -35,9 +35,9 @@ $$P_{c,res} = P_{c,lab} \cdot \frac{(\sigma |\cos\theta|)_{res}}{(\sigma |\cos\t
 * **Fluid Density Gradient:** $\rho_w = {{ shf_params.gw }}\text{ g/cc}$, $\rho_{hc} = {{ shf_params.ghc }}\text{ g/cc}$ ($\Delta\rho = {{ "%.2f"|format(shf_params.gw - shf_params.ghc) }}\text{ g/cc}$, {{ shf_params.ghc_basis if shf_params.ghc_basis else 'Formation Fluid System' }}).
 * **$J$-Function Fit Source:** {{ shf_params.fit_source if shf_params.fit_source else 'unspecified' }}.
 {% if shf_params.reconciliation_rmse is not none %}
-* **Log `{{ shf_params.sat_col|default('SWT') }}` vs. `SHF` Reconciliation:** RMSE $= {{ "%.3f"|format(shf_params.reconciliation_rmse) }}\text{ v/v}$, Mean Bias ($S_w - SHF$) $= {{ "%+.3f"|format(shf_params.reconciliation_bias) }}\text{ v/v}$ ($n = {{ shf_params.reconciliation_n }}$ target-zone samples above the FWL).
+* **Log `{{ shf_params.sat_col|default('SWE') }}` vs. `SHF` Reconciliation:** RMSE $= {{ "%.3f"|format(shf_params.reconciliation_rmse) }}\text{ v/v}$, Mean Bias ($S_w - SHF$) $= {{ "%+.3f"|format(shf_params.reconciliation_bias) }}\text{ v/v}$ ($n = {{ shf_params.reconciliation_n }}$ target-zone samples above the FWL).
 {% else %}
-* **Log `{{ shf_params.sat_col|default('SWT') }}` vs. `SHF` Reconciliation:** not computed (fewer than 20 overlapping target-zone samples above the FWL).
+* **Log `{{ shf_params.sat_col|default('SWE') }}` vs. `SHF` Reconciliation:** not computed (fewer than 20 overlapping target-zone samples above the FWL).
 {% endif %}
 {% if shf_params.reconciliation_rmse is not none and shf_params.reconciliation_rmse > 0.12 %}
 

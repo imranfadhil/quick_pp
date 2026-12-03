@@ -193,6 +193,7 @@ def test_reservoir_summary_perm_source_bypass(monkeypatch):
         1,
         "W-1",
         workspace.WorkspaceReservoirSummaryRequest(
+            sat_basis="total",
             cut_offs={"VSHALE": 0.4, "PHIT": 0.05, "SWT": 0.7, "PERM": 5.0},
             perm_source="auto",
             save=False,
@@ -211,6 +212,7 @@ def test_reservoir_summary_perm_source_bypass(monkeypatch):
         1,
         "W-1",
         workspace.WorkspaceReservoirSummaryRequest(
+            sat_basis="total",
             cut_offs={"VSHALE": 0.4, "PHIT": 0.05, "SWT": 0.7, "PERM": 5.0},
             perm_source="perm",
             save=False,

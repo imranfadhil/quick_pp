@@ -141,6 +141,10 @@ class ReportGenerationRequest(BaseModel):
             "to the curves of this basis."
         ),
     )
+    depth_unit: Literal["m", "ft"] = Field(
+        "m",
+        description="Display depth unit for report tables, narratives, and plots ('m' or 'ft').",
+    )
     cutoffs: Dict[str, float] = Field(
         default_factory=lambda: {"vsh": 0.40, "phie": 0.08, "sw": 0.65},
         description="Cut-offs used for Net Rock, Net Reservoir, and Net Pay (porosity 'phie' and saturation 'sw' are on the sat_basis curves)",

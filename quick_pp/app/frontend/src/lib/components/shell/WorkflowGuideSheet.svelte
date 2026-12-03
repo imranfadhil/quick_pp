@@ -116,7 +116,7 @@
 		{
 			id: 'mw-step-3-rock-typing',
 			num: 'Step 3',
-			title: 'Discrete Rock Typing (Amaefule FZI, Winland r35, Lucia RFN)',
+			title: 'Discrete Rock Typing (FZI, Winland r35, Lucia RFN, Vshale DRT & Facies QC)',
 			stepId: 'rock-typing',
 			isStandalone: false
 		},
@@ -513,11 +513,11 @@
 					</div>
 
 					<p>
-						Establishes well header metadata (KB/DF/GL datum, water depth, BHT records, mud
-						system, bidirectional Rmf &harr; filtrate salinity sync), depth-zoned Hole Sections
-						(Bit Size, Mud Type, Mud Weight, Mud Salinity, Rmf), formation tops, fluid contacts,
-						RCA core, SCAL Pc, FPT pressure/mobility points, and computes True Vertical Depth
-						(TVD / TVDSS) from directional surveys via the SPE Minimum Curvature Method (MCM).
+						Establishes well header datums (KB/DF/GL, water depth, seabed temp), depth-zoned
+						Hole Sections (primary mud-program source: Bit Size, Mud Type/Weight/Salinity,
+						Rm/Rmf/Rmc, BHT, KCl%, Barite, with bidirectional Rmf &harr; salinity sync),
+						formation tops, fluid contacts, RCA core + geological facies, mud-gas peaks, SCAL
+						Pc, FPT pressure/mobility points, and SPE Minimum Curvature TVD / TVDSS trajectories.
 					</p>
 
 					<div
@@ -549,7 +549,7 @@
 			{/if}
 
 			<!-- SW STEP 2: QAQC -->
-			{#if matchesSearch('qaqc bad hole caliper drho bit size rugosity environmental correction invasion rxo di sigma confidence p&t temperature pressure deconvolution imputation splice')}
+			{#if matchesSearch('qaqc bad hole caliper drho bit size rugosity environmental correction invasion rxo di sigma confidence p&t temperature pressure deconvolution imputation splice depth alignment tie in sp baseline')}
 				<section
 					id="sw-step-2-qaqc"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -576,11 +576,12 @@
 
 					<p>
 						Executes 4-criterion bad-hole flagging using Hole Section bit sizes (or change-point
-						auto-BS), applies WL/LWD borehole environmental and 2/3-curve radial invasion
+						auto-BS), applies WL/LWD borehole environmental and 2–4 curve radial invasion
 						corrections with perturbation-propagated uncertainty (σ) and sensor confidence
-						(inspected via Borehole Env QC, Invasion Profile &amp; P&amp;T Profile views),
-						harmonizes vertical resolution via 1D Huber deconvolution, and performs missing-data
-						imputation, curve editing, and multi-run splicing.
+						(Borehole Env QC, Invasion Profile &amp; P&amp;T Profile), audits Inter-Log Depth
+						Alignment (|∂f/∂z| NCC &amp; sliding drift) and SP baseline drift, harmonizes
+						vertical resolution via 1D Huber deconvolution, and performs imputation, curve
+						editing, and multi-run splicing.
 					</p>
 
 					<div
@@ -614,7 +615,7 @@
 			{/if}
 
 			<!-- SW STEP 3: LITHO-PORO -->
-			{#if matchesSearch('lithology porosity vsh vclay ssc thomas stieber slsqp mineral phie phit rho_fl fluid density coal manual override')}
+			{#if matchesSearch('lithology porosity vsh vclay ssc carbonate limestone dolomite pef vug sp thomas stieber slsqp mineral phie phit rho_fl fluid density coal badhole rhob reconstruct hc correction manual override')}
 				<section
 					id="sw-step-3-litho-poro"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -639,11 +640,13 @@
 					</div>
 
 					<p>
-						Calculates shale volume (GR/CGR/SGR/CGR_SYN), solves matrix-relative mineral
-						endmembers (Sand-Silt-Clay, Thomas-Stieber laminated/dispersed/structural thin
-						beds, or selectable-log SLSQP multi-mineral inversion), and derives Total &amp;
-						Effective Porosity (PHIT, PHIE) with continuous apparent fluid density (RHO_FL),
-						coal seam detection, and reversible interval manual overrides for coal &amp; badhole.
+						Calculates shale volume (GR/CGR/SGR/CGR_SYN, SP, or min(GR, SP)), solves
+						matrix-relative mineral endmembers (Sand-Silt-Clay, Single/Double-Mineral Carbonate
+						via N-D or linearized PEF U = PEF·ρ_b + separate-vug porosity PHI_VUG, Thomas-Stieber
+						thin beds, or selectable-log SLSQP multi-mineral inversion), repairs washouts via
+						Bad-Hole RHOB Reconstruction, applies coal/badhole-safe NPHI–RHOB HC correction,
+						and derives PHIT &amp; PHIE (default CPORE parity) with continuous RHO_FL and
+						reversible manual overrides.
 					</p>
 
 					<div
@@ -720,9 +723,9 @@
 						<div class="font-mono text-[11px] text-[var(--text-primary)]">
 							Choo (Sand-Silt-Clay): k = A · φ_t^B / 10^(6·V_clay + 3·V_silt), &nbsp;B = m·((2 / C) + 1) + 2<br />
 							Kozeny-Carman: k = φ_t³ / (5 · S² · (1 - φ_t)²)<br />
-							Timur (1968): k = 0.136 · φ_t^4.4 / Swirr²<br />
-							Tixier (1949): k = 62.5 · φ_t⁶ / Swirr²<br />
-							Coates (1974): k = ((φ² / a) · (1 - Swirr) / Swirr)² &nbsp;(a = 1)<br />
+							Timur (1968): k = 0.136 · (100·φ_t)^4.4 / (100·Swirr)²<br />
+							Tixier (1949): k = (250 · φ_t³ / Swirr)² = 62,500 · φ_t⁶ / Swirr²<br />
+							Coates (1974): k = ((100·φ_e² / a) · (1 - Swirr) / Swirr)² &nbsp;(a = 1)<br />
 							Thin-Bed Option (TS): k_h = (1 - V_sh,lam) · k_sand(φ_t,sand, V_sh,dis)
 						</div>
 					</div>
@@ -741,7 +744,7 @@
 			{/if}
 
 			<!-- SW STEP 5: SATURATION -->
-			{#if matchesSearch('saturation archie waxman smits simandoux dual water indonesian swt swe m calibration water leg fluid typing manual override')}
+			{#if matchesSearch('saturation archie waxman smits simandoux dual water indonesian swt swe m calibration water leg hingle pickett sp rw cec bqv mud gas haworth pixler fluid typing manual override')}
 				<section
 					id="sw-step-5-saturation"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -767,12 +770,13 @@
 
 					<p>
 						Solves for Total Water Saturation (SWT) and Effective Water Saturation (SWE) via
-						Archie, Waxman-Smits (Qv from CEC, Juhasz Qvn, or crossplot), Simandoux,
-						Indonesian, or Dual Water models (with optional Thomas-Stieber RSAND_TS tensor
-						inputs). Supports water-leg m calibration, continuous empirical m(φ) models for
-						sandstones (Sethi/Humble Eq., Tixier, Unconsolidated, Byrnes &amp; Cluff tight gas)
-						and carbonates (Borai, Shell), gravity-segregated reservoir fluid typing, and
-						well-scoped manual overrides.
+						Archie, Waxman-Smits (Qv from CEC, Juhasz Qvn, or crossplot-calibrated BQv),
+						Simandoux, Indonesian, or Dual Water models (with optional Thomas-Stieber RSAND_TS).
+						Supports SP Rw estimation, paired Pickett &amp; linear Hingle (Rt^(-1/m) vs φ)
+						plots, water-leg m calibration, continuous empirical m(φ) models for sandstones
+						(Sethi, Humble, Tixier, Unconsolidated, Byrnes &amp; Cluff tight gas) and carbonates
+						(Borai, Shell), revisited Haworth/Pixler mud-gas composition analysis + center-pane
+						mud-gas track, gravity-segregated fluid typing, and well-scoped manual overrides.
 					</p>
 
 					<div
@@ -858,10 +862,10 @@
 							Core Equations
 						</div>
 						<div class="font-mono text-[11px] text-[var(--text-primary)]">
-							RES_FLAG = (Vsh ≤ Vsh_cut) ∧ (φ_t ≥ φ_cut) ∧ (k ≥ k_cut if enabled)<br />
-							PAY_FLAG = RES_FLAG ∧ (Swt ≤ Sw_cut)<br />
-							H_net = ∑ PAY_FLAG_i · h_i, &nbsp;NTG = H_net / H_gross, &nbsp;φ_avg = ∑(φ_t · h) / H_net<br />
-							Sw,avg = ∑(Swt · φ_t · h) / ∑(φ_t · h), &nbsp;BVHC_avg = ∑(φ_t · (1 - Swt) · h) / H_net<br />
+							RES_FLAG = (Vsh ≤ Vsh_cut) ∧ (φ ≥ φ_cut) ∧ (k ≥ k_cut if enabled) &nbsp;[Effective PHIE/SWE default, or Total PHIT/SWT]<br />
+							PAY_FLAG = RES_FLAG ∧ (Sw ≤ Sw_cut)<br />
+							H_net = ∑ PAY_FLAG_i · h_i, &nbsp;NTG = H_net / H_gross, &nbsp;φ_avg = ∑(φ · h) / H_net<br />
+							Sw,avg = ∑(Sw · φ · h) / ∑(φ · h), &nbsp;BVHC_avg = ∑(φ · (1 - Sw) · h) / H_net<br />
 							Cardwell-Parsons Perm: Arithmetic (ω=1), Geometric (ω&rarr;0), Harmonic (ω=-1), Power-Law (∑h·k^ω / ∑h)^(1/ω)
 						</div>
 					</div>
@@ -869,7 +873,7 @@
 					<div class="grid grid-cols-2 gap-2 text-[10px]">
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Inputs &amp; Cutoffs:</span> VCLAY/VSHALE,
-							PHIT, SWT, PERM_TRANS/PERM (optional k_min), PRMS 95% HCPV Sensitivity
+							PHIE/SWE (default) or PHIT/SWT, PERM_TRANS/PERM (optional k_min), PRMS 95% HCPV Sensitivity
 						</div>
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> RES_FLAG,
@@ -1232,7 +1236,7 @@
 			{/if}
 
 			<!-- MW STEP 3: ROCK TYPING -->
-			{#if matchesSearch('rock typing fzi rqi winland r35 lucia rfn gmm lorenz flow units rock_flag cpore cperm')}
+			{#if matchesSearch('rock typing fzi rqi winland r35 lucia rfn vshale drt facies gmm lorenz flow units rock_flag cpore cperm')}
 				<section
 					id="mw-step-3-rock-typing"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -1258,11 +1262,11 @@
 					</div>
 
 					<p>
-						Partitions multi-well Core Plugs (CPORE, CPERM) or Calculated Logs (PHIT, PERM)
-						into discrete Petrophysical Rock Types (ROCK_FLAG: RT 1..K plus optional RT 0
-						Non-Reservoir) using Amaefule Flow Zone Indicator (FZI), Winland r35 pore-throat
-						radius, or Lucia carbonate Rock Fabric Number (RFN), with GMM, Modified Lorenz,
-						or K-Means cutoff discovery.
+						Partitions multi-well Core Plugs (CPORE, CPERM) or Calculated Logs (PHIE default /
+						PHIT, PERM) into discrete Petrophysical Rock Types (ROCK_FLAG: RT 1..K plus optional
+						RT 0 Non-Reservoir) using Amaefule FZI, Winland r35 pore-throat radius, Lucia
+						carbonate RFN, or Vshale DRT, with GMM/Modified Lorenz/K-Means cutoff discovery and
+						Geological Core Facies vs. DRT concordance QC (Spearman ρ, Weighted κ, NMI, Cramér's V).
 					</p>
 
 					<div
@@ -1284,7 +1288,7 @@
 			{/if}
 
 			<!-- MW STEP 4: PERM TRANSFORMS -->
-			{#if matchesSearch('perm transform perm_trans power law permeability rt regression continuous cpore cperm')}
+			{#if matchesSearch('perm transform perm_trans power law semilog multivariate cloud transform p-field geostatistics variogram permeability rt regression continuous cpore cperm')}
 				<section
 					id="mw-step-4-perm-transform"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -1310,11 +1314,12 @@
 					</div>
 
 					<p>
-						Fits Power-Law or Semi-Log Exponential porosity-permeability regressions either as
-						a single shared Global Fit across all reservoir samples or partitioned per Discrete
-						Rock Type (ROCK_FLAG ≥ 1) on Core Data (CPORE, CPERM) or Calculated Logs (PHIT,
-						PERM) with interactive (a, b) editing and parameter copying, propagating continuous
-						PERM_TRANS across all field wells.
+						Fits Global or Per-RT Power-Law, Semi-Log Exponential, or Multivariate
+						(VSHALE/SWIRR/DT) poro-perm regressions—or a Geostatistical Cloud Transform
+						(kernel/binned CCDF + 1D vertical variogram + p-field simulation emitting
+						PERM_CLOUD_P10/P50/P90)—on Core (CPORE, CPERM) or Calculated Logs (PHIE default /
+						PHIT, PERM) with core parity &amp; heterogeneity QC, propagating continuous
+						PERM_TRANS field-wide.
 					</p>
 
 					<div
@@ -1335,7 +1340,7 @@
 			{/if}
 
 			<!-- MW STEP 5: SHF -->
-			{#if matchesSearch('shf saturation height leverett skelt harrison stick plot contacts fwl goc owc gwc')}
+			{#if matchesSearch('shf saturation height leverett pseudo j skelt harrison global fit stick plot contacts fwl goc owc gwc')}
 				<section
 					id="mw-step-5-shf"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -1361,10 +1366,11 @@
 					</div>
 
 					<p>
-						Models capillary equilibrium water saturation above global or per-zone FWL using
-						PERM_TRANS/PERM and porosity, correlates structural zones, GR/Coal tracks, and
-						fluid limits on the Multi-Well TVDSS Stick Plot, and reconciles against
-						resistivity-derived log saturation.
+						Models capillary equilibrium water saturation above global or per-zone FWL via
+						Reservoir-Rebased Leverett J (per-RT or Global Fit), Log-Calibrated Pseudo-J
+						(buoyancy Pc or IFT-free height formulation when SCAL is sparse), or Skelt-Harrison
+						using PERM_TRANS and PHIE/SWE (default) or PHIT/SWT, correlates zones and contacts
+						on the Multi-Well Stick Plot, and reconciles against resistivity log saturation.
 					</p>
 
 					<div
@@ -1599,10 +1605,11 @@
 					</div>
 
 					<p>
-						Regresses zone-filtered MDT/RFT/RCI phase pressure gradients against true survey
-						TVDSS (with persisted per-zone regression settings) to compute in-situ fluid
-						densities, excess pressure profiles, and equilibrium contacts (FWL, GOC, GWC, OWC)
-						with covariance ±1σ uncertainty bounds.
+						Regresses zone-filtered and compartment-grouped MDT/RFT/RCI phase pressure gradients
+						against true survey TVDSS (with ANCOVA inter-zone offset alerts, shared vs.
+						per-group excess-pressure reference baselines, center-pane FPT track overlay, and
+						persisted per-zone settings) to compute in-situ fluid densities and equilibrium
+						contacts (FWL, GOC, GWC, OWC) with ±1σ bounds.
 					</p>
 
 					<div class="space-y-1.5 rounded-xs border border-rose-200 bg-white/70 p-2.5">
@@ -1735,7 +1742,7 @@
 	<div
 		class="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 text-[10px] text-[var(--text-muted)]"
 	>
-		<span>quick_pp SSOT Technical Reference v0.3.8</span>
+		<span>quick_pp SSOT Technical Reference v0.3.9</span>
 		<div class="flex items-center gap-2">
 			<span>Press <strong>Esc</strong> to close</span>
 		</div>

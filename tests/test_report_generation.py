@@ -63,6 +63,7 @@ def synthetic_well_df() -> pd.DataFrame:
             "PHIE": phie,
             "PERM": perm,
             "SWT": swt,
+            "SWE": np.clip(swt * 0.92, 0.05, 0.99),
             "SHF": shf,
             "ROCK_FLAG": np.where(phie >= 0.16, 1, np.where(phie >= 0.11, 2, 3)),
             "CPORE": np.where(np.arange(n) % 10 == 0, phit * 1.01, np.nan),
@@ -673,7 +674,7 @@ def test_borehole_env_correction_wired_to_fdp_and_single_well_reports(
             report_plots._resolve_figure_header(
                 "fig_6_1_pickett_shf_plot.png", report_type="SINGLE_WELL_CPI"
             )
-            == "Figure 4.1 · Pickett Plot and Saturation Profile"
+            == "Figure 4.1 · Pickett, Hingle and Saturation Profile"
         )
         assert (
             report_plots._resolve_figure_header(
@@ -1006,4 +1007,196 @@ def test_cpore_phie_cperm_perm_trans_hc_qc_and_pseudo_j_report_wiring(
 
         # 5. Gate checks header range matches actual last check ID (not len)
         assert "`CHK-01` through `CHK-13`" in res.markdown_content
+
+
+def test_v039_enhancements_report_wiring(
+    tmp_path: Path, synthetic_well_df: pd.DataFrame
+):
+    """Verify v0.3.9 FDP report wiring: Carbonate/Vug, Badhole RHOB, Cloud Transform, Facies QC, Continuous m, CEC/BQv, Hingle, Mud-Gas, and depth_unit."""
+    df = synthetic_well_df.copy()
+    n = len(df)
+    df["TVDSS"] = df["DEPTH"]
+    df["COAL_FLAG"] = 0.0
+    df.loc[df.index[:4], "COAL_FLAG"] = 1.0
+    df["RHOB_SYN"] = df["RHOB"] + 0.005
+    df["RHOB_DEN_CORR"] = np.where(df["BADHOLE"] >= 0.5, df["RHOB_SYN"], df["RHOB"])
+    df["DEN_CORR_FLAG"] = df["BADHOLE"]
+    df["PHI_VUG"] = np.clip(df["PHIT"] * 0.15, 0.0, 0.06)
+    df["PHIS"] = np.clip(df["PHIT"] * 0.85, 0.02, 0.25)
+    df["PERM_TRANS"] = df["PERM"] * 1.02
+    df["PERM_CLOUD_P10"] = df["PERM_TRANS"] * 0.45
+    df["PERM_CLOUD_P50"] = df["PERM_TRANS"]
+    df["PERM_CLOUD_P90"] = df["PERM_TRANS"] * 2.1
+    df["M_CALC"] = np.clip(1.85 + 0.25 * (1.0 - df["PHIT"]), 1.7, 2.2)
+    df["GAS_WH"] = np.linspace(12.0, 26.0, n)
+    df["GAS_BH"] = np.linspace(45.0, 12.0, n)
+    df["GAS_CH"] = np.linspace(0.35, 0.85, n)
+    df["GAS_C1_C2"] = np.linspace(18.0, 6.0, n)
+    df["GAS_C1_C3"] = np.linspace(42.0, 14.0, n)
+    df["HC_TYPE_FLAG"] = np.where(df["DEPTH"] < 2030.0, 3, 4)
+    df["GQ_FLAG"] = 1
+    facies_arr = np.full(n, None, dtype=object)
+    for idx in range(0, n, 4):
+        rf = int(df.loc[idx, "ROCK_FLAG"])
+        facies_arr[idx] = {1: "Grainstone", 2: "Packstone", 3: "Wackestone"}.get(rf, "Wackestone")
+    df["CORE_FACIES"] = facies_arr
+
+    mock_wells_meta = [
+        {
+            "id": 1,
+            "name": "WELL-A",
+            "uwi": "WELL-A",
+            "depth_uom": "m",
+            "core_sample_count": 12,
+            "core_facies_count": 30,
+            "pressure_test_count": 0,
+            "formation_top_count": 2,
+            "hole_section_count": 1,
+            "hole_sections": [
+                {
+                    "name": "8.5 in Reservoir",
+                    "top": 1990.0,
+                    "bottom": 2070.0,
+                    "bit_size": 8.5,
+                    "mud_type": "OBM",
+                    "mud_weight": 10.5,
+                }
+            ],
+            "mud_gas_peak_count": 2,
+            "mud_gas_peaks": [
+                {
+                    "depth": 2015.0,
+                    "zone": "UPPER_SAND",
+                    "tgas": 18500.0,
+                    "c1": 15000.0,
+                    "c2": 1800.0,
+                    "c3": 900.0,
+                    "c4": 450.0,
+                    "c5": 200.0,
+                },
+                {
+                    "depth": 2045.0,
+                    "zone": "LOWER_SAND",
+                    "tgas": 12400.0,
+                    "c1": 8200.0,
+                    "c2": 1900.0,
+                    "c3": 1200.0,
+                    "c4": 650.0,
+                    "c5": 350.0,
+                },
+            ],
+            "well_config": {
+                "qaqc_badhole_rhob": {
+                    "method_used": "multivariate",
+                    "include_nphi": True,
+                }
+            },
+        }
+    ]
+
+    def _mock_saved_entry(pid, module, target_zones):
+        if module == "perm-transform":
+            return {
+                "params": {
+                    "permTransformEquationType": "cloud_transform",
+                    "permTransformFitScope": "per_rt",
+                    "permTransformCloudEstimator": "kernel",
+                    "permTransformCloudVariogramModel": "exponential",
+                    "permTransformCloudVerticalRange": 6.0,
+                    "permTransformCloudNugget": 0.12,
+                    "permTransformCloudNRealizations": 30,
+                    "permTransformCloudConditionToCore": True,
+                }
+            }
+        return None
+
+    req = ReportGenerationRequest(
+        project_id=77,
+        well_names=["WELL-A"],
+        report_type="FDP_FULL",
+        sat_basis="effective",
+        depth_unit="ft",
+        target_zones=["UPPER_SAND", "LOWER_SAND"],
+        model_params={
+            "litho_model_key": "carbonate",
+            "carbonate": {
+                "carbonate_model": "double",
+                "carbonate_method": "den_pef",
+                "carbonate_linearize_pef": True,
+                "carbonate_vclay_source": "gamma",
+                "pef_calc": 5.08,
+                "pef_dolo": 3.14,
+                "pef_clay": 3.5,
+            },
+            "badhole_treatment": "reconstruct",
+            "sw_model_key": "waxman_smits",
+            "qv_method": "crossplot",
+            "cec": 16.5,
+            "bqv_slope": 0.042,
+            "bqv_ref_depth": 2025.0,
+            "bqv_interval": "Zone: UPPER_SAND",
+            "apply_continuous_m": True,
+            "continuous_m_model": "sethi",
+        },
+        include_ai_commentary=False,
+    )
+
+    with (
+        patch(
+            "quick_pp.app.backend.services.report._load_project_wells_fast",
+            return_value=("V039_TEST", mock_wells_meta),
+        ),
+        patch(
+            "quick_pp.app.backend.services.report._get_merged_dataframe_sync",
+            return_value=df,
+        ),
+        patch(
+            "quick_pp.app.backend.services.report._load_saved_project_module_entry",
+            side_effect=_mock_saved_entry,
+        ),
+        patch(
+            "quick_pp.app.backend.services.report.REPORTS_STATIC_ROOT",
+            tmp_path,
+        ),
+    ):
+        res = generate_petrophysical_report_service(req)
+
+    ctx = res.context_summary
+    # Provenance: computed mud-gas & vug curves must not leak into raw_curves
+    w_raw = set(ctx["wells"][0]["raw_curves"])
+    assert "GAS_WH" not in w_raw
+    assert "HC_TYPE_FLAG" not in w_raw
+    assert "PHI_VUG" not in w_raw
+    # Carbonate + Vug Porosity
+    assert ctx["litho_params"]["model_key"] == "carbonate"
+    assert "Double-Mineral Carbonate" in ctx["litho_params"]["model_name"]
+    assert ctx["litho_params"]["vug_poro"]["computed"] is True
+    assert "Separate-Vug Porosity" in res.markdown_content
+    # Badhole RHOB Reconstruction + QC Plot
+    assert ctx["badhole_rhob_summary"]["applied"] is True
+    assert res.asset_urls.get("badhole_rhob_plot") is not None
+    assert "Bad-Hole Bulk Density (`RHOB`) Reconstruction Audit" in res.markdown_content
+    # Cloud Transform + QC metrics
+    assert ctx["perm_transform_summary"]["equation_type"] == "cloud_transform"
+    assert ctx["perm_transform_summary"]["cloud"]["qc_metrics"] is not None
+    assert "Geostatistical Cloud Transform Configuration" in res.markdown_content
+    # Core Facies vs DRT QC + heatmap
+    assert ctx["facies_drt_summary"]["has_facies"] is True
+    assert res.asset_urls.get("facies_drt_plot") is not None
+    assert "Geological Core Facies vs. Estimated DRT Concordance QC" in res.markdown_content
+    # Continuous m + Crossplot CEC/BQv + Pickett/Hingle
+    assert ctx["sw_params"]["continuous_m_applied"] is True
+    assert "Sethi" in res.markdown_content
+    assert "Crossplot-Calibrated BQv" in res.markdown_content
+    assert "Hingle" in res.markdown_content
+    # Mud-Gas + OBM caveat + plot
+    assert ctx["mud_gas_summary"]["has_data"] is True
+    assert ctx["mud_gas_summary"]["obm_caveat"] is True
+    assert res.asset_urls.get("mud_gas_plot") is not None
+    assert "Mud-Gas Chromatograph" in res.markdown_content
+    # Depth unit ft + Effective basis headers
+    assert ctx["depth_unit"] == "ft"
+    assert "Interval (ft MD)" in res.markdown_content
+    assert "Effective (PHIE / SWE)" in res.markdown_content
+
 

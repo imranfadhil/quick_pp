@@ -85,12 +85,15 @@ _FIGURE_TITLES = {
     "fig_3_1_qaqc_norm_plot.png": "Figure 3.1 · QA/QC and Normalization Audit",
     "fig_3_2_env_corr_qc_plot.png": "Figure 3.2 · Borehole Environment, Sensor Corrections and Radial Invasion QC",
     "fig_3_3_depth_alignment_qc_plot.png": "Figure 3.3 · Inter-Log Depth Alignment, Correlogram and Run Tie-In QC",
+    "fig_3_4_badhole_rhob_qc_plot.png": "Figure 3.4 · Bad-Hole Density Reconstruction QC (Good-Hole Parity and Washout Repair)",
     "fig_4_1_nd_crossplot.png": "Figure 4.1 · Neutron-Density Crossplot and Core-to-Log Calibration",
     "fig_4_2_hc_corr_qc_plot.png": "Figure 4.2 · NPHI-RHOB Hydrocarbon Correction QC and Displacement Audit",
     "fig_4_2_core_calibration.png": "Figure 4.2 · Core Overburden Calibration",
     "fig_5_1_perm_crossplot.png": "Figure 5.1 · Rock Typing, Core Permeability Parity and Lorenz Plot",
-    "fig_6_1_pickett_shf_plot.png": "Figure 6.1 · Pickett Plot and Saturation Profile",
+    "fig_5_2_facies_drt_qc_plot.png": "Figure 5.2 · Geological Core Facies vs Estimated DRT Concordance QC",
+    "fig_6_1_pickett_shf_plot.png": "Figure 6.1 · Pickett, Hingle and Saturation Profile",
     "fig_6_2_fpt_pressure_plot.png": "Figure 6.2 · Formation Pressure and Fluid Gradients",
+    "fig_6_3_mud_gas_plot.png": "Figure 6.3 · Mud-Gas Chromatograph Haworth and Pixler Fluid Typing",
     "fig_7_1_shf_scal_plot.png": "Figure 7.1 · Saturation-Height J-Function and Relative Permeability",
     "fig_8_1_uncertainty_plot.png": "Figure 8.1 · Cut-off Sensitivity and HCPT Distribution",
     "fig_9_1_upscaling_plot.png": "Figure 9.1 · Fine-Scale vs Blocked Logs",
@@ -100,11 +103,13 @@ _SINGLE_WELL_FIGURE_TITLES = {
     "fig_3_1_qaqc_norm_plot.png": "Figure 2.1 · Well Curve Distributions and Borehole Washout Audit",
     "fig_3_2_env_corr_qc_plot.png": "Figure 2.2 · Borehole Environment, Sensor Corrections and Radial Invasion QC",
     "fig_3_3_depth_alignment_qc_plot.png": "Figure 2.3 · Inter-Log Depth Alignment, Correlogram and Run Tie-In QC",
+    "fig_3_4_badhole_rhob_qc_plot.png": "Figure 2.4 · Bad-Hole Density Reconstruction QC",
     "fig_4_1_nd_crossplot.png": "Figure 3.1 · Neutron-Density Crossplot and Core-to-Log Calibration",
     "fig_4_2_hc_corr_qc_plot.png": "Figure 3.2 · NPHI-RHOB Hydrocarbon Correction QC and Displacement Audit",
     "fig_4_2_core_calibration.png": "Figure 3.2 · Core Overburden Calibration",
-    "fig_6_1_pickett_shf_plot.png": "Figure 4.1 · Pickett Plot and Saturation Profile",
+    "fig_6_1_pickett_shf_plot.png": "Figure 4.1 · Pickett, Hingle and Saturation Profile",
     "fig_6_2_fpt_pressure_plot.png": "Figure 4.2 · Formation Pressure and Fluid Gradients",
+    "fig_6_3_mud_gas_plot.png": "Figure 4.3 · Mud-Gas Chromatograph Haworth and Pixler Fluid Typing",
     "fig_8_1_uncertainty_plot.png": "Figure 5.1 · Cut-off Sensitivity and HCPT Distribution",
 }
 
@@ -1659,6 +1664,50 @@ def generate_nd_crossplot(
                 zorder=6,
                 label=f"Dry Clay ({C[0]:.2f}, {C[1]:.2f})",
             )
+        elif str(litho_model).lower() == "carbonate":
+            # Carbonate (Calcite / Dolomite / Clay) Ternary Endpoints & Matrix Lines
+            D = fluid_point or (1.0, 1.0)
+            calc_pt = (0.0, 2.71)
+            dolo_pt = (0.01, 2.87)
+            C = dry_clay_point or (0.33, 2.70)
+            ax1.plot(
+                [D[0], calc_pt[0]],
+                [D[1], calc_pt[1]],
+                color="#1d4ed8",
+                lw=1.4,
+                label="Calcite Line (2.71 g/cc)",
+            )
+            ax1.plot(
+                [D[0], dolo_pt[0]],
+                [D[1], dolo_pt[1]],
+                color="#7c3aed",
+                lw=1.4,
+                linestyle="--",
+                label="Dolomite Line (2.87 g/cc)",
+            )
+            ax1.plot(
+                [D[0], C[0]],
+                [D[1], C[1]],
+                color="#dc2626",
+                lw=1.1,
+                linestyle=":",
+                label=f"Clay Line ({C[1]:.2f} g/cc)",
+            )
+            ax1.plot(
+                [calc_pt[0], dolo_pt[0]],
+                [calc_pt[1], dolo_pt[1]],
+                color="#0f172a",
+                lw=1.3,
+                label="Carbonate Matrix Line",
+            )
+            ax1.scatter(
+                [calc_pt[0], dolo_pt[0], C[0]],
+                [calc_pt[1], dolo_pt[1], C[1]],
+                c=["#1d4ed8", "#7c3aed", "#dc2626"],
+                marker="D",
+                s=50,
+                zorder=6,
+            )
         else:
             # Fallback Standard Quartz / Calcite / Dolomite lithology lines
             phi_grid = np.linspace(0.0, 0.40, 50)
@@ -2442,6 +2491,51 @@ def generate_rock_typing_perm_plot(
                     label=f"Cutoff {c_val:.2f} µm",
                 )
 
+        # Overlay Cloud Transform P10/P50/P90 conditional envelope when active
+        if str(pt_sum.get("equation_type") or "").lower() in ("cloud_transform", "cloud"):
+            p10_s = _get_numeric_series(sub, "PERM_CLOUD_P10")
+            p50_s = _get_numeric_series(sub, "PERM_CLOUD_P50")
+            p90_s = _get_numeric_series(sub, "PERM_CLOUD_P90")
+            phi_c = _get_numeric_series(sub, *phi_cands)
+            cm = (
+                phi_c.notna()
+                & p10_s.notna()
+                & p50_s.notna()
+                & p90_s.notna()
+                & (phi_c > 0.01)
+                & (p10_s > 1e-4)
+                & (p90_s > 1e-4)
+            )
+            if int(cm.sum()) >= 5:
+                order = np.argsort(phi_c[cm].to_numpy(dtype=float))
+                x_env = phi_c[cm].to_numpy(dtype=float)[order]
+                y10 = p10_s[cm].to_numpy(dtype=float)[order]
+                y50 = p50_s[cm].to_numpy(dtype=float)[order]
+                y90 = p90_s[cm].to_numpy(dtype=float)[order]
+                # Bin into ~25 porosity quantiles for a clean smooth envelope
+                n_bins = min(25, max(5, len(x_env) // 10))
+                splits = np.array_split(np.arange(len(x_env)), n_bins)
+                bx = np.array([float(np.median(x_env[s])) for s in splits if len(s) > 0])
+                b10 = np.array([float(np.median(y10[s])) for s in splits if len(s) > 0])
+                b50 = np.array([float(np.median(y50[s])) for s in splits if len(s) > 0])
+                b90 = np.array([float(np.median(y90[s])) for s in splits if len(s) > 0])
+                ax1.fill_between(
+                    bx,
+                    b10,
+                    b90,
+                    color="#0ea5e9",
+                    alpha=0.18,
+                    label="Cloud P10–P90 Band",
+                )
+                ax1.plot(
+                    bx,
+                    b50,
+                    color="#0284c7",
+                    lw=1.6,
+                    linestyle="-",
+                    label="Cloud P50 Median",
+                )
+
         ax1.set_yscale("log")
         ax1.set_xlim(0.0, 0.40)
         ax1.set_ylim(1e-2, 1e4)
@@ -2689,13 +2783,15 @@ def generate_pickett_plot(
     fwl: Optional[float] = None,
     fwl_basis: Optional[str] = None,
     target_zones: Optional[Sequence[str]] = None,
+    sat_basis: str = "effective",
+    depth_unit: str = "m",
     output_dir: Optional[Union[str, Path]] = None,
     url_prefix: Optional[str] = None,
 ) -> str:
-    """Generate Figure 6.1: Log-Log Pickett Plot & Saturation vs Depth / FWL Profile.
+    """Generate Figure 6.1: Log-Log Pickett Plot, Linear Hingle Plot & Saturation vs Depth / FWL Profile.
 
     Args:
-        df (pd.DataFrame): Multi-well log DataFrame containing `RT`, `PHIT`, `SWT`, and optional `SHF`.
+        df (pd.DataFrame): Multi-well log DataFrame containing `RT`, `PHIT`/`PHIE`, `SWE`/`SWT`, and optional `SHF`.
         well_names (Optional[List[str]]): Optional subset of well names to filter.
         rw (float): Formation water resistivity in `ohm.m`. Defaults to 0.08.
         a (float): Tortuosity factor. Defaults to 1.0.
@@ -2703,7 +2799,9 @@ def generate_pickett_plot(
         n (float): Saturation exponent. Defaults to 2.0.
         fwl (Optional[float]): Optional Free Water Level depth (`m`) to overlay on the saturation profile.
         fwl_basis (Optional[str]): Source / basis of the FWL value (e.g. 'Log Transition Zone', 'Fluid Contacts DB').
-        target_zones (Optional[Sequence[str]]): Optional target reservoir zone names to focus Pickett evaluation.
+        target_zones (Optional[Sequence[str]]): Optional target reservoir zone names to focus Pickett/Hingle evaluation.
+        sat_basis (str): Active saturation basis (`'effective'` for `PHIE`/`SWE` or `'total'` for `PHIT`/`SWT`). Defaults to `'effective'`.
+        depth_unit (str): Display depth unit (`'m'` or `'ft'`). Defaults to `'m'`.
         output_dir (Optional[Union[str, Path]]): Directory where the rendered PNG will be written.
         url_prefix (Optional[str]): Optional URL prefix to prepend to the returned filename.
 
@@ -2717,13 +2815,24 @@ def generate_pickett_plot(
         if not tz_df.empty:
             sub = tz_df
 
-    fig = Figure(figsize=(11.8, 4.5))
-    gs = GridSpec(1, 2, figure=fig, width_ratios=[1.15, 1.0], wspace=0.38)
+    _, sat_phi_name, sat_sw_name = _sat_basis_names({"sat_basis": sat_basis})
+    d_scale = 3.28084 if str(depth_unit).lower() == "ft" else 1.0
+    d_unit_lbl = "ft" if str(depth_unit).lower() == "ft" else "m"
+
+    fig = Figure(figsize=(14.4, 4.6))
+    gs = GridSpec(1, 3, figure=fig, width_ratios=[1.1, 1.05, 0.95], wspace=0.34)
     ax1 = fig.add_subplot(gs[0, 0])
-    ax2 = fig.add_subplot(gs[0, 1])
+    ax_hingle = fig.add_subplot(gs[0, 1])
+    ax2 = fig.add_subplot(gs[0, 2])
 
     rt = _get_numeric_series(sub, "RT_ENV_CORR", "RT", "RD")
-    phit = _get_numeric_series(sub, "PHIT", "PHIE")
+    phi_cands = ("PHIE", "PHIT") if sat_phi_name == "PHIE" else ("PHIT", "PHIE")
+    phit = _get_numeric_series(sub, *phi_cands)
+    active_phi_lbl = (
+        phi_cands[0]
+        if (phi_cands[0] in sub.columns and pd.to_numeric(sub[phi_cands[0]], errors="coerce").notna().any())
+        else phi_cands[1]
+    )
     vclay = _get_numeric_series(sub, "VCLAY", "GR_ENV_CORR", "GR")
 
     valid = rt.notna() & phit.notna() & (rt > 0.05) & (phit > 0.02) & (phit < 0.45)
@@ -2740,9 +2849,9 @@ def generate_pickett_plot(
             idx = np.linspace(0, len(rt_v) - 1, 2200, dtype=int)
             rt_v, phi_v, c_v = rt_v[idx], phi_v[idx], c_v[idx]
 
-        sc = ax1.scatter(rt_v, phi_v, c=c_v, cmap="YlGnBu_r", s=13, alpha=0.65)
-        cbar = fig.colorbar(sc, ax=ax1, pad=0.03, fraction=0.046)
-        cbar.set_label("VCLAY (v/v)", fontsize=8.5, fontweight="bold")
+        sc = ax1.scatter(rt_v, phi_v, c=c_v, cmap="YlGnBu_r", s=12, alpha=0.65)
+        cbar = fig.colorbar(sc, ax=ax1, pad=0.02, fraction=0.046)
+        cbar.set_label("VCLAY (v/v)", fontsize=8.0, fontweight="bold")
 
         phi_grid = np.logspace(np.log10(0.02), np.log10(0.45), 60)
         for sw_iso, col, ls in [
@@ -2756,7 +2865,7 @@ def generate_pickett_plot(
                 phi_grid,
                 color=col,
                 linestyle=ls,
-                lw=1.5,
+                lw=1.4,
                 label=f"Sw = {int(sw_iso * 100)}%",
             )
 
@@ -2764,15 +2873,54 @@ def generate_pickett_plot(
         ax1.set_yscale("log")
         ax1.set_xlim(0.1, 1000.0)
         ax1.set_ylim(0.02, 0.50)
-        ax1.set_xlabel("True Resistivity Rt (Ω·m)", fontsize=9, fontweight="bold")
-        ax1.set_ylabel("Porosity Φ (v/v)", fontsize=9, fontweight="bold")
+        ax1.set_xlabel("True Resistivity Rt (Ω·m)", fontsize=8.5, fontweight="bold")
+        ax1.set_ylabel(f"Porosity {active_phi_lbl} (v/v)", fontsize=8.5, fontweight="bold")
         ax1.set_title(
-            f"Pickett Plot (Rw={rw:.3f} Ω·m, a={a:.1f}, m={m:.1f}, n={n:.1f})",
-            fontsize=9.0,
+            f"Pickett Plot (Rw={rw:.3f}, a={a:.1f}, m={m:.2f}, n={n:.1f})",
+            fontsize=8.6,
             fontweight="bold",
         )
-        ax1.legend(loc="lower left", fontsize=7.5)
+        ax1.legend(loc="lower left", fontsize=7.0)
         ax1.grid(True, which="both", linestyle=":", alpha=0.5)
+
+        # Panel 2: Linear Hingle Plot (Rt^(-1/m) vs Porosity)
+        m_eff = max(float(m), 0.5)
+        y_hingle = np.power(np.clip(rt_v, 1e-3, None), -1.0 / m_eff)
+        ax_hingle.scatter(
+            phi_v,
+            y_hingle,
+            c=c_v,
+            cmap="YlGnBu_r",
+            s=12,
+            alpha=0.65,
+        )
+        phi_lin = np.linspace(0.0, min(0.45, max(0.35, float(np.nanpercentile(phi_v, 98)) * 1.15)), 50)
+        y_cap = max(float(np.nanpercentile(y_hingle, 98)) * 1.25, 0.25)
+        for sw_iso, col, ls in [
+            (1.0, "#1d4ed8", "-"),
+            (0.5, "#059669", "--"),
+            (0.2, "#dc2626", ":"),
+        ]:
+            slope_iso = ((sw_iso**n) / max(a * rw, 1e-6)) ** (1.0 / m_eff)
+            ax_hingle.plot(
+                phi_lin,
+                slope_iso * phi_lin,
+                color=col,
+                linestyle=ls,
+                lw=1.4,
+                label=f"Sw = {int(sw_iso * 100)}%",
+            )
+        ax_hingle.set_xlim(0.0, float(phi_lin[-1]))
+        ax_hingle.set_ylim(0.0, y_cap)
+        ax_hingle.set_xlabel(f"Porosity {active_phi_lbl} (v/v)", fontsize=8.5, fontweight="bold")
+        ax_hingle.set_ylabel(f"Rt^(-1/m)  [m={m_eff:.2f}]", fontsize=8.5, fontweight="bold")
+        ax_hingle.set_title(
+            "Hingle Linear Plot (Matrix & Ro Intercept QC)",
+            fontsize=8.6,
+            fontweight="bold",
+        )
+        ax_hingle.legend(loc="upper left", fontsize=7.0)
+        ax_hingle.grid(True, linestyle=":", alpha=0.5)
     else:
         ax1.text(
             0.5,
@@ -2781,29 +2929,41 @@ def generate_pickett_plot(
             ha="center",
             va="center",
         )
+        ax_hingle.axis("off")
 
-    # Panel 2: Water Saturation vs Depth & Free Water Level (FWL)
+    # Panel 3: Water Saturation vs Depth & Free Water Level (FWL)
     depth = _get_numeric_series(sub, "TVDSS", "TVD", "DEPTH")
     depth_label = (
-        "Depth TVDss (m)"
+        f"Depth TVDss ({d_unit_lbl})"
         if "TVDSS" in sub.columns
-        else ("Depth TVD (m)" if "TVD" in sub.columns else "Depth (m)")
+        else (f"Depth TVD ({d_unit_lbl})" if "TVD" in sub.columns else f"Depth ({d_unit_lbl})")
     )
-    swt = _get_numeric_series(sub, "SWT", "SW")
+    sw_cands = ("SWE", "SWT", "SW") if sat_sw_name == "SWE" else ("SWT", "SWE", "SW")
+    swt = _get_numeric_series(sub, *sw_cands)
+    active_sw_lbl = (
+        sw_cands[0]
+        if (sw_cands[0] in sub.columns and pd.to_numeric(sub[sw_cands[0]], errors="coerce").notna().any())
+        else sat_sw_name
+    )
     shf = _get_numeric_series(sub, "SHF")
     if (depth.notna() & swt.notna()).any():
         d_mask = depth.notna() & swt.notna()
-        d_arr = depth[d_mask].to_numpy(dtype=float)
+        d_arr = depth[d_mask].to_numpy(dtype=float) * d_scale
         sw_arr = swt[d_mask].to_numpy(dtype=float)
         if len(d_arr) > 2000:
             idx = np.linspace(0, len(d_arr) - 1, 2000, dtype=int)
             d_arr, sw_arr = d_arr[idx], sw_arr[idx]
         ax2.scatter(
-            sw_arr, d_arr, color="#2563eb", s=8, alpha=0.45, label="Log Sw (SWT)"
+            sw_arr,
+            d_arr,
+            color="#2563eb",
+            s=8,
+            alpha=0.45,
+            label=f"Log Sw ({active_sw_lbl})",
         )
         if (depth.notna() & shf.notna()).any():
             s_mask = depth.notna() & shf.notna()
-            sd_arr = depth[s_mask].to_numpy(dtype=float)
+            sd_arr = depth[s_mask].to_numpy(dtype=float) * d_scale
             shf_arr = shf[s_mask].to_numpy(dtype=float)
             if len(sd_arr) > 1500:
                 idx = np.linspace(0, len(sd_arr) - 1, 1500, dtype=int)
@@ -2812,24 +2972,25 @@ def generate_pickett_plot(
                 shf_arr, sd_arr, color="#dc2626", s=8, alpha=0.45, label="Capillary SHF"
             )
         if fwl is not None and np.isfinite(fwl):
+            fwl_disp = float(fwl) * d_scale
             fwl_basis_label = f" [{fwl_basis}]" if fwl_basis else ""
             ax2.axhline(
-                float(fwl),
+                fwl_disp,
                 color="#0f172a",
                 linestyle="--",
                 lw=1.5,
-                label=f"FWL: {float(fwl):.1f} m{fwl_basis_label}",
+                label=f"FWL: {fwl_disp:.1f} {d_unit_lbl}{fwl_basis_label}",
             )
         ax2.invert_yaxis()
         ax2.set_xlim(0.0, 1.05)
-        ax2.set_xlabel("Water Saturation Sw (v/v)", fontsize=9, fontweight="bold")
-        ax2.set_ylabel(depth_label, fontsize=9, fontweight="bold")
+        ax2.set_xlabel(f"Water Saturation {active_sw_lbl} (v/v)", fontsize=8.5, fontweight="bold")
+        ax2.set_ylabel(depth_label, fontsize=8.5, fontweight="bold")
         ax2.set_title(
-            "Water Saturation Profile & Contact Reconciliation",
-            fontsize=9.0,
+            "Saturation Profile & Contact Reconciliation",
+            fontsize=8.6,
             fontweight="bold",
         )
-        ax2.legend(loc="lower left", fontsize=7.5)
+        ax2.legend(loc="lower left", fontsize=7.0)
         ax2.grid(True, linestyle=":", alpha=0.5)
     else:
         ax2.axis("off")
@@ -4127,15 +4288,23 @@ def generate_fpt_pressure_plot(
                 zorder=3,
             )
 
-    # Plot fluid gradients if present in fpt_summary
+    # Plot fluid gradients if present in fpt_summary (respecting compartments/groups)
     grad_rows = (fpt_summary or {}).get("fpt_gradient_rows", [])
     grad_colors = {"Gas": "#ea580c", "Oil": "#16a34a", "Water": "#2563eb"}
+    comp_styles = ["--", "-.", ":", "-"]
+    seen_comps: List[str] = []
     tvdss_all = [float(p["tvdss"]) for p in valid_points]
     z_min, z_max = (min(tvdss_all), max(tvdss_all)) if tvdss_all else (2000.0, 3000.0)
     z_eval = np.linspace(max(0.0, z_min - 25.0), z_max + 25.0, 50)
 
     for g in grad_rows:
+        if g.get("accepted") is False:
+            continue
         fl = g.get("fluid_type", "")
+        comp_lbl = str(g.get("compartment") or g.get("zone") or "")
+        if comp_lbl not in seen_comps:
+            seen_comps.append(comp_lbl)
+        ls = comp_styles[seen_comps.index(comp_lbl) % len(comp_styles)]
         col = grad_colors.get(fl, "#64748b")
         g_psi_m = (
             g.get("gradient_psi_ft", 0.0) / 0.3048
@@ -4146,13 +4315,14 @@ def generate_fpt_pressure_plot(
         if datum_p and g_psi_m > 0:
             ref_z = (fpt_summary or {}).get("fwl", z_max)
             p_line = datum_p + g_psi_m * (z_eval - ref_z)
+            prefix_lbl = f"[{comp_lbl}] " if len(seen_comps) > 1 and comp_lbl else ""
             ax1.plot(
                 p_line,
                 z_eval,
                 color=col,
-                linestyle="--",
+                linestyle=ls,
                 lw=1.8,
-                label=f"{fl} Trend ({g.get('density_gcc', 0.0):.2f} g/cc)",
+                label=f"{prefix_lbl}{fl} ({g.get('density_gcc', 0.0):.2f} g/cc)",
                 zorder=2,
             )
 
@@ -4178,10 +4348,13 @@ def generate_fpt_pressure_plot(
         "Formation Pressure vs. TVDss & Fluid Regimes", fontsize=10.0, fontweight="bold"
     )
     ax1.grid(True, linestyle=":", alpha=0.55)
-    ax1.legend(loc="lower left", fontsize=7.5)
+    ax1.legend(loc="lower left", fontsize=7.2)
 
-    # Panel 2: Excess Pressure / Hydraulic Head
-    ref_grad_psi_m = 1.4206  # 0.433 psi/ft normal hydrostatic reference
+    # Panel 2: Excess Pressure / Hydraulic Head (honor shared regional reference if fitted)
+    shared_ref = (fpt_summary or {}).get("shared_reference") or {}
+    ref_grad_psi_m = float(shared_ref.get("gradient_psi_m") or 1.4206)
+    ref_intercept = float(shared_ref.get("intercept_psi") or 0.0)
+    ref_label = str(shared_ref.get("label") or "hydrostatic 0.433 psi/ft")
     for wn in wells:
         w_val = sorted(
             [p for p in valid_points if p["well_name"] == wn],
@@ -4191,7 +4364,8 @@ def generate_fpt_pressure_plot(
             z_pts = [float(p["tvdss"]) for p in w_val]
             p_pts = [float(p["pressure"]) for p in w_val]
             p_excess = [
-                p - ref_grad_psi_m * z for p, z in zip(p_pts, z_pts, strict=False)
+                p - (ref_grad_psi_m * z + ref_intercept)
+                for p, z in zip(p_pts, z_pts, strict=False)
             ]
             color = well_color_map[wn]
             ax2.plot(
@@ -4208,8 +4382,8 @@ def generate_fpt_pressure_plot(
 
     ax2.invert_yaxis()
     ax2.set_xlabel(
-        "Excess Pressure P* (psi relative to hydrostatic)",
-        fontsize=9.5,
+        f"Excess Pressure P* (psi rel. to {ref_label})",
+        fontsize=9.0,
         fontweight="bold",
     )
     ax2.set_ylabel("Depth (m TVDss)", fontsize=9.5, fontweight="bold")
@@ -4227,3 +4401,342 @@ def generate_fpt_pressure_plot(
         y=0.98,
     )
     return _save_fig(fig, "fig_6_2_fpt_pressure_plot.png", output_dir, url_prefix)
+
+
+def generate_badhole_rhob_qc_plot(
+    df: pd.DataFrame,
+    well_names: Optional[List[str]] = None,
+    badhole_rhob_summary: Optional[Dict[str, Any]] = None,
+    target_zones: Optional[Sequence[str]] = None,
+    depth_unit: str = "m",
+    output_dir: Optional[Union[str, Path]] = None,
+    url_prefix: Optional[str] = None,
+) -> str:
+    """Generate Figure 3.4: Bad-Hole RHOB Reconstruction QC (Good-Hole Parity & Washout Repair).
+
+    Args:
+        df (pd.DataFrame): Multi-well log DataFrame containing `RHOB`, `RHOB_SYN`, `RHOB_DEN_CORR`, `BADHOLE`.
+        well_names (Optional[List[str]]): Optional subset of well names to filter.
+        badhole_rhob_summary (Optional[Dict[str, Any]]): Summary metrics dict from `build_report_context`.
+        target_zones (Optional[Sequence[str]]): Optional target reservoir zone names.
+        depth_unit (str): Display depth unit (`'m'` or `'ft'`). Defaults to `'m'`.
+        output_dir (Optional[Union[str, Path]]): Output directory for rendered PNG.
+        url_prefix (Optional[str]): Optional URL prefix to prepend to filename.
+
+    Returns:
+        str: File path or URL to `fig_3_4_badhole_rhob_qc_plot.png`.
+    """
+    sub = _ensure_df_well_filter(df, well_names)
+    if target_zones and "ZONES" in sub.columns and sub["ZONES"].notna().any():
+        tz_set = {str(z).strip().upper() for z in target_zones if z}
+        tz_df = sub[sub["ZONES"].astype(str).str.strip().str.upper().isin(tz_set)]
+        if not tz_df.empty:
+            sub = tz_df
+
+    d_scale = 3.28084 if str(depth_unit).lower() == "ft" else 1.0
+    d_unit_lbl = "ft" if str(depth_unit).lower() == "ft" else "m"
+
+    fig = Figure(figsize=(11.8, 4.6))
+    gs = GridSpec(1, 2, figure=fig, width_ratios=[1.0, 1.15], wspace=0.32)
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax2 = fig.add_subplot(gs[0, 1])
+
+    rhob_raw = _get_numeric_series(sub, "RHOB_ORI", "RHOB_ENV_CORR", "RHOB")
+    rhob_syn = _get_numeric_series(sub, "RHOB_SYN")
+    rhob_corr = _get_numeric_series(sub, "RHOB_DEN_CORR")
+    bh_flag = _get_numeric_series(sub, "BADHOLE", "BAD_HOLE").fillna(0.0) >= 0.5
+    coal_flag = _get_numeric_series(sub, "COAL_FLAG").fillna(0.0) >= 0.5
+    good_mask = rhob_raw.notna() & rhob_syn.notna() & (~bh_flag) & (~coal_flag)
+
+    if good_mask.any():
+        x = rhob_raw[good_mask].to_numpy(dtype=float)
+        y = rhob_syn[good_mask].to_numpy(dtype=float)
+        if len(x) > 2000:
+            idx = np.linspace(0, len(x) - 1, 2000, dtype=int)
+            x, y = x[idx], y[idx]
+        ax1.scatter(x, y, s=11, alpha=0.55, color="#0284c7", label="Good-Hole Samples")
+        lo = min(float(np.nanpercentile(x, 1)), 1.95)
+        hi = max(float(np.nanpercentile(x, 99)), 2.85)
+        ax1.plot([lo, hi], [lo, hi], "k--", lw=1.2, label="1:1 Parity")
+        ax1.plot([lo, hi], [lo + 0.05, hi + 0.05], ":", color="#64748b", lw=1.0, label="±0.05 g/cc")
+        ax1.plot([lo, hi], [lo - 0.05, hi - 0.05], ":", color="#64748b", lw=1.0)
+        summary = badhole_rhob_summary or {}
+        r2_s = summary.get("good_hole_r2")
+        rmse_s = summary.get("good_hole_rmse")
+        stat_txt = (
+            f"Good-Hole R²={r2_s:.2f}, RMSE={rmse_s:.3f} g/cc"
+            if r2_s is not None and rmse_s is not None
+            else f"n={int(good_mask.sum())} good-hole samples"
+        )
+        ax1.set_title(f"Good-Hole Calibration ({stat_txt})", fontsize=8.8, fontweight="bold")
+        ax1.set_xlabel("Measured RHOB (g/cc)", fontsize=8.5, fontweight="bold")
+        ax1.set_ylabel("Synthetic RHOB_SYN (g/cc)", fontsize=8.5, fontweight="bold")
+        ax1.legend(loc="upper left", fontsize=7.2)
+        ax1.grid(True, linestyle=":", alpha=0.5)
+    else:
+        ax1.text(0.5, 0.5, "RHOB_SYN unavailable", ha="center", va="center")
+
+    # Panel 2: Depth track of RHOB vs RHOB_DEN_CORR with BADHOLE / COAL shading
+    depth_s = _get_numeric_series(sub, "DEPTH")
+    if depth_s.notna().any() and rhob_raw.notna().any() and rhob_corr.notna().any():
+        # Focus on the primary well with most reconstructed points
+        plot_sub = sub
+        if "WELL_NAME" in sub.columns and sub["WELL_NAME"].nunique() > 1:
+            best_w = (
+                sub.groupby("WELL_NAME")
+                .apply(lambda g: int((_get_numeric_series(g, "DEN_CORR_FLAG").fillna(0) >= 0.5).sum()))
+                .idxmax()
+            )
+            plot_sub = sub[sub["WELL_NAME"] == best_w]
+        d_vals = _get_numeric_series(plot_sub, "DEPTH").to_numpy(dtype=float) * d_scale
+        r_raw = _get_numeric_series(plot_sub, "RHOB_ORI", "RHOB_ENV_CORR", "RHOB").to_numpy(dtype=float)
+        r_cor = _get_numeric_series(plot_sub, "RHOB_DEN_CORR").to_numpy(dtype=float)
+        bh_p = (_get_numeric_series(plot_sub, "BADHOLE", "BAD_HOLE").fillna(0.0) >= 0.5).to_numpy()
+        ax2.plot(r_raw, d_vals, color="#94a3b8", lw=1.1, label="Original RHOB")
+        ax2.plot(r_cor, d_vals, color="#dc2626", lw=1.3, label="Reconstructed RHOB_DEN_CORR")
+        if bh_p.any():
+            ax2.fill_betweenx(
+                d_vals,
+                1.85,
+                2.95,
+                where=bh_p,
+                color="#f59e0b",
+                alpha=0.18,
+                label="BADHOLE Interval",
+            )
+        ax2.invert_yaxis()
+        ax2.set_xlim(1.85, 2.95)
+        ax2.set_xlabel("Bulk Density (g/cc)", fontsize=8.5, fontweight="bold")
+        ax2.set_ylabel(f"Measured Depth ({d_unit_lbl} MD)", fontsize=8.5, fontweight="bold")
+        ax2.set_title("Washout Repair Profile (Raw vs Reconstructed RHOB)", fontsize=8.8, fontweight="bold")
+        ax2.legend(loc="lower left", fontsize=7.2)
+        ax2.grid(True, linestyle=":", alpha=0.5)
+    else:
+        ax2.axis("off")
+
+    return _save_fig(fig, "fig_3_4_badhole_rhob_qc_plot.png", output_dir, url_prefix)
+
+
+def generate_facies_drt_qc_plot(
+    facies_drt_summary: Dict[str, Any],
+    output_dir: Optional[Union[str, Path]] = None,
+    url_prefix: Optional[str] = None,
+) -> str:
+    """Generate Figure 5.2: Geological Core Facies vs Estimated DRT Concordance Heatmap & FZI Summary.
+
+    Args:
+        facies_drt_summary (Dict[str, Any]): Output dictionary from `compute_facies_drt_comparison`.
+        output_dir (Optional[Union[str, Path]]): Output directory for rendered PNG.
+        url_prefix (Optional[str]): Optional URL prefix to prepend to filename.
+
+    Returns:
+        str: File path or URL to `fig_5_2_facies_drt_qc_plot.png`.
+    """
+    fig = Figure(figsize=(11.8, 4.5))
+    gs = GridSpec(1, 2, figure=fig, width_ratios=[1.2, 1.0], wspace=0.35)
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax2 = fig.add_subplot(gs[0, 1])
+
+    cont = (facies_drt_summary or {}).get("contingency") or {}
+    row_labels = cont.get("facies_names") or cont.get("row_labels") or []
+    col_labels = cont.get("drt_labels") or cont.get("col_labels") or []
+    norm_rows = cont.get("norm_row") or cont.get("row_pct") or []
+    counts = cont.get("counts") or []
+    metrics = (facies_drt_summary or {}).get("metrics") or {}
+
+    if row_labels and col_labels and norm_rows:
+        mat = np.asarray(norm_rows, dtype=float)
+        if np.nanmax(mat) <= 1.01:
+            mat = mat * 100.0
+        im = ax1.imshow(mat, cmap="YlGnBu", vmin=0.0, vmax=100.0, aspect="auto")
+        ax1.set_xticks(range(len(col_labels)))
+        ax1.set_xticklabels([f"DRT {c}" for c in col_labels], fontsize=8)
+        ax1.set_yticks(range(len(row_labels)))
+        ax1.set_yticklabels([str(r)[:22] for r in row_labels], fontsize=8)
+        for i in range(mat.shape[0]):
+            for j in range(mat.shape[1]):
+                val = mat[i, j]
+                cnt = counts[i][j] if i < len(counts) and j < len(counts[i]) else 0
+                if cnt > 0:
+                    txt_col = "#ffffff" if val >= 55.0 else "#0f172a"
+                    ax1.text(
+                        j,
+                        i,
+                        f"{val:.0f}%\n({cnt})",
+                        ha="center",
+                        va="center",
+                        fontsize=7.2,
+                        color=txt_col,
+                        fontweight="bold",
+                    )
+        cbar = fig.colorbar(im, ax=ax1, pad=0.02, fraction=0.046)
+        cbar.set_label("Row Share (%)", fontsize=8)
+        rho_s = metrics.get("spearman_rho")
+        kap_s = metrics.get("weighted_kappa")
+        sub_t = (
+            f"Spearman ρ={rho_s:.2f}, Weighted κ={kap_s:.2f}"
+            if rho_s is not None and kap_s is not None
+            else "Row-Normalized Contingency"
+        )
+        ax1.set_title(f"Core Facies × Estimated DRT ({sub_t})", fontsize=8.8, fontweight="bold")
+        ax1.set_xlabel("Estimated Discrete Rock Type (DRT)", fontsize=8.5, fontweight="bold")
+        ax1.set_ylabel("Core Geological Facies", fontsize=8.5, fontweight="bold")
+    else:
+        ax1.text(0.5, 0.5, "Insufficient Facies × DRT overlap", ha="center", va="center")
+
+    per_f = (facies_drt_summary or {}).get("per_facies") or []
+    if per_f:
+        f_names = [str(r.get("facies", ""))[:18] for r in per_f]
+        k_meds = [float(r.get("median_perm") or r.get("median_fzi") or 0.0) for r in per_f]
+        metric_lbl = (
+            "Median Core Perm (mD)"
+            if any(r.get("median_perm") for r in per_f)
+            else "Median FZI (µm)"
+        )
+        y_pos = np.arange(len(f_names))
+        bars = ax2.barh(
+            y_pos,
+            [max(v, 1e-3) for v in k_meds],
+            color=[PALETTE[i % len(PALETTE)] for i in range(len(f_names))],
+            alpha=0.85,
+        )
+        ax2.set_yticks(y_pos)
+        ax2.set_yticklabels(f_names, fontsize=8)
+        ax2.invert_yaxis()
+        if max(k_meds, default=0.0) > 10.0:
+            ax2.set_xscale("log")
+        ax2.set_xlabel(metric_lbl, fontsize=8.5, fontweight="bold")
+        ax2.set_title("Per-Facies Petrophysical Ranking", fontsize=8.8, fontweight="bold")
+        ax2.grid(True, axis="x", linestyle=":", alpha=0.5)
+        for bar, r in zip(bars, per_f, strict=False):
+            n_pt = int(r.get("overlap_count", r.get("count", 0)))
+            ax2.text(
+                bar.get_width() * 1.05,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"n={n_pt}",
+                va="center",
+                fontsize=7.2,
+                color="#334155",
+            )
+    else:
+        ax2.axis("off")
+
+    return _save_fig(fig, "fig_5_2_facies_drt_qc_plot.png", output_dir, url_prefix)
+
+
+def generate_mud_gas_plot(
+    df: pd.DataFrame,
+    well_names: Optional[List[str]] = None,
+    mud_gas_summary: Optional[Dict[str, Any]] = None,
+    target_zones: Optional[Sequence[str]] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+    url_prefix: Optional[str] = None,
+) -> str:
+    """Generate Figure 6.3: Mud-Gas Chromatograph Haworth (Wh/Bh/Ch) & Pixler (C1/C2 vs C1/C3) Fluid Typing.
+
+    Args:
+        df (pd.DataFrame): Multi-well log DataFrame with `GAS_WH`, `GAS_BH`, `GAS_CH`, `GAS_C1_C2`, `GAS_C1_C3`.
+        well_names (Optional[List[str]]): Optional subset of well names to filter.
+        mud_gas_summary (Optional[Dict[str, Any]]): Summary dict including peak records from `build_report_context`.
+        target_zones (Optional[Sequence[str]]): Optional target reservoir zone names.
+        output_dir (Optional[Union[str, Path]]): Output directory for rendered PNG.
+        url_prefix (Optional[str]): Optional URL prefix to prepend to filename.
+
+    Returns:
+        str: File path or URL to `fig_6_3_mud_gas_plot.png`.
+    """
+    sub = _ensure_df_well_filter(df, well_names)
+    if target_zones and "ZONES" in sub.columns and sub["ZONES"].notna().any():
+        tz_set = {str(z).strip().upper() for z in target_zones if z}
+        tz_df = sub[sub["ZONES"].astype(str).str.strip().str.upper().isin(tz_set)]
+        if not tz_df.empty:
+            sub = tz_df
+
+    fig = Figure(figsize=(11.8, 4.5))
+    gs = GridSpec(1, 2, figure=fig, width_ratios=[1.05, 1.0], wspace=0.32)
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax2 = fig.add_subplot(gs[0, 1])
+
+    wh = _get_numeric_series(sub, "GAS_WH")
+    bh = _get_numeric_series(sub, "GAS_BH")
+    c12 = _get_numeric_series(sub, "GAS_C1_C2")
+    c13 = _get_numeric_series(sub, "GAS_C1_C3")
+
+    peaks = (mud_gas_summary or {}).get("peaks_table") or []
+    pk_wh = [float(p["wh"]) for p in peaks if p.get("wh") is not None and p.get("bh") is not None]
+    pk_bh = [float(p["bh"]) for p in peaks if p.get("wh") is not None and p.get("bh") is not None]
+    pk_c12 = [float(p["c1_c2"]) for p in peaks if p.get("c1_c2") is not None and p.get("c1_c3") is not None]
+    pk_c13 = [float(p["c1_c3"]) for p in peaks if p.get("c1_c2") is not None and p.get("c1_c3") is not None]
+
+    # Panel 1: Haworth Wetness (Wh) vs Balance (Bh)
+    m_hb = wh.notna() & bh.notna() & (wh >= 0) & (bh > 0)
+    if m_hb.any() or pk_wh:
+        if m_hb.any():
+            xv = wh[m_hb].to_numpy(dtype=float)
+            yv = bh[m_hb].to_numpy(dtype=float)
+            if len(xv) > 2000:
+                idx = np.linspace(0, len(xv) - 1, 2000, dtype=int)
+                xv, yv = xv[idx], yv[idx]
+            ax1.scatter(xv, yv, s=12, alpha=0.55, color="#0ea5e9", label="Log Mud-Gas Samples")
+        if pk_wh:
+            ax1.scatter(
+                pk_wh,
+                pk_bh,
+                s=46,
+                marker="D",
+                color="#dc2626",
+                edgecolors="#0f172a",
+                zorder=5,
+                label="Gas Show Peaks",
+            )
+        ax1.axvline(0.5, color="#64748b", linestyle=":", lw=1.0)
+        ax1.axvline(17.5, color="#16a34a", linestyle="--", lw=1.1, label="Oil/Gas Wh=17.5%")
+        ax1.axvline(40.0, color="#9333ea", linestyle="--", lw=1.0, label="Residual Wh=40%")
+        ax1.axhline(100.0, color="#ea580c", linestyle=":", lw=1.0)
+        ax1.set_yscale("log")
+        ax1.set_xlim(0.0, 65.0)
+        ax1.set_ylim(0.1, 1000.0)
+        ax1.set_xlabel("Haworth Wetness Ratio Wh (%)", fontsize=8.5, fontweight="bold")
+        ax1.set_ylabel("Haworth Balance Ratio Bh", fontsize=8.5, fontweight="bold")
+        ax1.set_title("Haworth Gas Ratio Fluid Diagnostic (Wh vs Bh)", fontsize=8.8, fontweight="bold")
+        ax1.legend(loc="upper right", fontsize=7.0)
+        ax1.grid(True, which="both", linestyle=":", alpha=0.5)
+    else:
+        ax1.text(0.5, 0.5, "Haworth Wh/Bh curves unavailable", ha="center", va="center")
+
+    # Panel 2: Pixler C1/C2 vs C1/C3
+    m_px = c12.notna() & c13.notna() & (c12 > 0) & (c13 > 0)
+    if m_px.any() or pk_c12:
+        if m_px.any():
+            xv = c12[m_px].to_numpy(dtype=float)
+            yv = c13[m_px].to_numpy(dtype=float)
+            if len(xv) > 2000:
+                idx = np.linspace(0, len(xv) - 1, 2000, dtype=int)
+                xv, yv = xv[idx], yv[idx]
+            ax2.scatter(xv, yv, s=12, alpha=0.55, color="#10b981", label="Log Samples")
+        if pk_c12:
+            ax2.scatter(
+                pk_c12,
+                pk_c13,
+                s=46,
+                marker="D",
+                color="#dc2626",
+                edgecolors="#0f172a",
+                zorder=5,
+                label="Gas Show Peaks",
+            )
+        ax2.axvspan(2.0, 15.0, color="#16a34a", alpha=0.08, label="Pixler Oil Window (C1/C2: 2–15)")
+        ax2.axvspan(15.0, 65.0, color="#ea580c", alpha=0.08, label="Pixler Gas Window (C1/C2: 15–65)")
+        ax2.set_xscale("log")
+        ax2.set_yscale("log")
+        ax2.set_xlim(1.0, 200.0)
+        ax2.set_ylim(1.0, 500.0)
+        ax2.set_xlabel("Pixler Ratio C1 / C2", fontsize=8.5, fontweight="bold")
+        ax2.set_ylabel("Pixler Ratio C1 / C3", fontsize=8.5, fontweight="bold")
+        ax2.set_title("Pixler Hydrocarbon Typing (C1/C2 vs C1/C3)", fontsize=8.8, fontweight="bold")
+        ax2.legend(loc="lower right", fontsize=7.0)
+        ax2.grid(True, which="both", linestyle=":", alpha=0.5)
+    else:
+        ax2.axis("off")
+
+    return _save_fig(fig, "fig_6_3_mud_gas_plot.png", output_dir, url_prefix)

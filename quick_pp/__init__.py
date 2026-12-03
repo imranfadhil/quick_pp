@@ -48,11 +48,12 @@ logging.getLogger("mlflow").setLevel(logging.WARNING)
 
 __author__ = """Imran Fadhil"""
 __email__ = "imranfadhil@gmail.com"
-__version__ = "0.3.8"  # Need to be updated manually when releasing a new version/ change in pyproject.toml
+__version__ = "0.3.9"  # Need to be updated manually when releasing a new version/ change in pyproject.toml
 
 # Expose core petrophysical submodules and key public functions at top-level package namespace
 from quick_pp import (  # noqa: E402
     conditioning,
+    depth_alignment,
     fluid_type,
     geostatistics,
     handover,
@@ -81,6 +82,15 @@ from quick_pp.conditioning import (  # noqa: E402
     estimate_noise_mad,
     harmonize_nuclear_logs,
     plot_resolution_qc,
+)
+from quick_pp.core_analysis import (  # noqa: E402
+    calc_pseudo_j,
+    fit_pseudo_j_params,
+    sw_shf_pseudo_j,
+)
+from quick_pp.depth_alignment import (  # noqa: E402
+    apply_depth_alignment,
+    evaluate_depth_alignment,
 )
 from quick_pp.fluid_type import (  # noqa: E402
     HAWORTH_HC_TYPES,
@@ -123,10 +133,13 @@ from quick_pp.qaqc import (  # noqa: E402
     assess_sp_qc,
     badhole_flagging,
     normalize_by_zone,
+    reconstruct_badhole_rhob,
     sp_baseline_shift,
     stratigraphic_normalization,
+    sxo_hc_correction,
 )
 from quick_pp.rock_type import (  # noqa: E402
+    compute_facies_drt_comparison,
     compute_rock_flag_comparison,
     predict_with_saved_rt_classifier,
     train_and_validate_rock_type_classifier,
@@ -148,12 +161,15 @@ from quick_pp.saturation import (  # noqa: E402
     estimate_rw_from_sp,
     extract_fluid_contacts_and_limits,
     fit_swirr_correlation,
+    hingle_plot,
     optimize_fwl,
     plot_fwl_reconciliation,
     predict_sw_shm,
+    swe_from_swt,
     swirr_rqi,
     swirr_semilog_k,
     swirr_timur,
+    swt_from_swe,
 )
 from quick_pp.scal import (  # noqa: E402
     CoreyRelPerm,
@@ -241,6 +257,7 @@ __all__ = [
     "__email__",
     "__version__",
     "analyze_transition_zone",
+    "apply_depth_alignment",
     "apply_environmental_corrections",
     "apply_vrf_adjoint",
     "apply_vrf_forward",
@@ -251,6 +268,7 @@ __all__ = [
     "brooks_corey_relperm",
     "build_handover_archive_bytes",
     "build_vrf_kernel",
+    "calc_pseudo_j",
     "calc_stochastic_reservoir_summary",
     "calibrate_water_leg_m",
     "cardwell_parsons_bounds",
@@ -260,6 +278,7 @@ __all__ = [
     "compute_borehole_weights",
     "compute_cloud_qc_metrics",
     "compute_continuous_m",
+    "compute_facies_drt_comparison",
     "compute_rock_flag_comparison",
     "conditioning",
     "corey_relperm",
@@ -270,6 +289,7 @@ __all__ = [
     "dean_stark_saturation_correction",
     "density_porosity",
     "density_to_gradient",
+    "depth_alignment",
     "effective_porosity",
     "enforce_physical_constraints",
     "estimate_cbw_from_qv",
@@ -285,11 +305,13 @@ __all__ = [
     "estimate_mdt_fwl",
     "estimate_noise_mad",
     "estimate_rw_from_sp",
+    "evaluate_depth_alignment",
     "extract_fluid_contacts_and_limits",
     "expand_blocked_logs",
     "fit_cloud_transform",
     "fit_grain_density_correlation",
     "fit_grain_density_correlation_multivariate",
+    "fit_pseudo_j_params",
     "fit_relperm",
     "fit_swirr_correlation",
     "fit_vertical_variogram",
@@ -306,6 +328,7 @@ __all__ = [
     "handover",
     "harm_upscale",
     "harmonize_nuclear_logs",
+    "hingle_plot",
     "humidity_to_total_porosity",
     "import_handover_archive",
     "inspect_handover_archive",
@@ -334,6 +357,7 @@ __all__ = [
     "predict_sw_shm",
     "predict_with_saved_rt_classifier",
     "qaqc",
+    "reconstruct_badhole_rhob",
     "rock_type",
     "run_cpi_uncertainty",
     "run_log_uncertainty",
@@ -355,9 +379,13 @@ __all__ = [
     "hood_ro_to_lom",
     "passey_delta_log_r",
     "stratigraphic_normalization",
+    "sw_shf_pseudo_j",
+    "swe_from_swt",
     "swirr_rqi",
     "swirr_semilog_k",
     "swirr_timur",
+    "swt_from_swe",
+    "sxo_hc_correction",
     "train_and_validate_rock_type_classifier",
     "uncertainty",
     "upscale_logs",

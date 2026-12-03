@@ -795,7 +795,7 @@ def apply_depth_alignment(
 
     Args:
         df: Input well DataFrame with ``DEPTH``.
-        alignment_report: Output from :func:`evaluate_depth_alignment`.
+        alignment_report: Output from `evaluate_depth_alignment`.
         curves_to_shift: Optional explicit list of curves to shift; defaults to all
             ``OFF_DEPTH`` and ``MINOR`` curves meeting ``min_confidence``.
         mode: ``'bulk'`` (constant shift) or ``'dynamic'`` (monotonic window profile).

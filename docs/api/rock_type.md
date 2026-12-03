@@ -1,6 +1,6 @@
 # Rock Typing & Formation Pressure Fluid Analysis (`quick_pp.rock_type`, `quick_pp.fluid_type`)
 
-Hydraulic Flow Unit (FZI/RQI/GHE) classification, Winland/Pittman pore throat estimation, supervised multi-well `RandomForestClassifier` rock-type training & inference (`train_and_validate_rock_type_classifier`, `predict_with_saved_rt_classifier`, `compute_rock_flag_comparison`), hydrocarbon composition fluid typing, and multi-well Formation Pressure Test (FPT / MDT / RFT) gradient regression & Monte Carlo fluid contact intersection (`FormationPressureAnalyzer`, `FluidGradientResult`, `FluidContactResult`).
+Hydraulic Flow Unit (FZI/RQI/GHE), Winland $r_{35}$, Lucia RFN, and Vshale DRT classification with grouped $\phi$–$K$ separation (`compute_phi_k_separation_metrics`) and geological Core Facies vs. DRT concordance QC (`compute_facies_drt_comparison`), supervised multi-well `RandomForestClassifier` rock-type training & inference (`train_and_validate_rock_type_classifier`, `predict_with_saved_rt_classifier`, `compute_rock_flag_comparison`), revisited Haworth/Pixler mud-gas composition fluid typing (`gas_composition_analysis`, `HAWORTH_HC_TYPES`, `TGAS` GQR), and multi-well Formation Pressure Test (FPT / MDT / RFT) gradient regression & Monte Carlo fluid contact intersection (`FormationPressureAnalyzer`, `FluidGradientResult`, `FluidContactResult`).
 
 ## Rock Typing (`quick_pp.rock_type`)
 

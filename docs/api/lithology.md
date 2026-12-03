@@ -1,6 +1,6 @@
 # Lithology Inversion (`quick_pp.lithology`)
 
-Deterministic and optimization-based mineral volume models for clastics, carbonates, thin beds, and multi-mineral formations.
+Deterministic and optimization-based mineral volume models for clastics (SSC, Sand-Shale, Thomas-Stieber thin beds), single/double-mineral carbonates (Neutron-Density & linearized PEF $U = \text{PEF}\cdot\rho_b$ + separate-vug porosity), SP shale volume (`shale_volume_sp`), synthetic `spectral_cgr`, and multi-mineral SLSQP formations.
 
 ## General Lithology Functions
 

@@ -122,8 +122,11 @@ def test_phase2_well_core_parity_diagnostics():
             "DEPTH": depths,
             "ZONES": ["Target Sand"] * n,
             "CPORE": cx1,
+            "VCLAY": np.full(n, 0.15),
             "PHIT": phit1,
             "PHIE": phit1 - 0.02,
+            "SWT": np.full(n, 0.35),
+            "SWE": np.full(n, 0.30),
             "CPERM": 10 ** (10 * cx1),
             "PERM": 10 ** (10 * phit1),
             "SHIFT_M": [1.25] * n,
@@ -135,8 +138,11 @@ def test_phase2_well_core_parity_diagnostics():
             "DEPTH": depths,
             "ZONES": ["Target Sand"] * n,
             "CPORE": cx2,
+            "VCLAY": np.full(n, 0.15),
             "PHIT": phit2,
             "PHIE": phit2 - 0.02,
+            "SWT": np.full(n, 0.35),
+            "SWE": np.full(n, 0.30),
             "CPERM": 10 ** (10 * cx2),
             "PERM": 10 ** (10 * phit2),
             "SHIFT_M": [-2.0] * n,
@@ -229,6 +235,11 @@ def test_phase2_spatial_zone_mapping_and_contact_summary():
             "RT": np.full(n, 20.0),
             "RHOB": np.full(n, 2.35),
             "NPHI": np.full(n, 0.15),
+            "VCLAY": np.full(n, 0.15),
+            "PHIT": np.full(n, 0.20),
+            "PHIE": np.full(n, 0.17),
+            "SWT": np.full(n, 0.35),
+            "SWE": np.full(n, 0.30),
         }
     )
 
@@ -262,6 +273,7 @@ def test_phase2_spatial_zone_mapping_and_contact_summary():
         fc_record1.well_id = 1
         fc_record1.name = "OWC"
         fc_record1.depth = 2550.0
+        fc_record1.tvdss = None
         fc_record1.zone = "All Zones"
         fc_record1.contact_type = "OWC"
         fc_record1.fault_block = "Main Block"
@@ -272,6 +284,7 @@ def test_phase2_spatial_zone_mapping_and_contact_summary():
         fc_record2.well_id = 1
         fc_record2.name = "FWL"
         fc_record2.depth = 2560.0
+        fc_record2.tvdss = None
         fc_record2.zone = "All Zones"
         fc_record2.contact_type = "FWL"
         fc_record2.fault_block = "Main Block"
@@ -333,6 +346,11 @@ def test_phase2_multi_curve_badhole_and_norm_shifts():
             "NPHI": nphi,
             "NPHI_NORM": nphi_norm,
             "RT": np.full(n, 20.0),
+            "VCLAY": np.full(n, 0.15),
+            "PHIT": np.full(n, 0.20),
+            "PHIE": np.full(n, 0.17),
+            "SWT": np.full(n, 0.35),
+            "SWE": np.full(n, 0.30),
         }
     )
 
@@ -404,6 +422,12 @@ def test_phase2_raw_eval_curves_and_core_status():
             "CPERM": np.full(n, 50.0),
             "PC": np.full(n, 2.5),
             "KRW": np.full(n, 0.2),
+            "VCLAY": np.full(n, 0.15),
+            "PHIT": np.full(n, 0.20),
+            "PHIE": np.full(n, 0.17),
+            "PERM": np.full(n, 50.0),
+            "SWT": np.full(n, 0.35),
+            "SWE": np.full(n, 0.30),
         }
     )
 

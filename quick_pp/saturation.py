@@ -413,7 +413,7 @@ def formation_temperature_c(
 ):
     """Formation temperature (degC) from a linear geothermal gradient.
 
-    Parameterised version of :func:`estimate_temperature_gradient`. The result is
+    Parameterised version of `estimate_temperature_gradient`. The result is
     always in degrees Celsius, clamped to ``[t_min, t_max]``.
 
     Args:
@@ -453,15 +453,17 @@ def estimate_rw_at_depth(
 ):
     """Rw (ohm.m) at depth from salinity and a linear geothermal gradient.
 
-    Combines :func:`formation_temperature_c` and
-    :func:`estimate_rw_temperature_salinity`, with a salinity floor so that
+    Combines `formation_temperature_c` and
+    `estimate_rw_temperature_salinity`, with a salinity floor so that
     fresh-water inputs cannot blow Rw up. Mirrors the frontend ``getRwAtDepth``.
 
     Args:
         tvd (np.ndarray or float): True vertical depth in metres.
         water_salinity (float, optional): NaCl salinity in ppm. Non-finite values
             fall back to 35000. Defaults to 35000.
-        surface_temp, gradient, meas_system: See :func:`formation_temperature_c`.
+        surface_temp (float, optional): Surface/seabed reference temperature in °C. Defaults to 25.0.
+        gradient (float, optional): Geothermal gradient (°C/km metric or °F/100ft imperial). Defaults to 30.0.
+        meas_system (str, optional): Measurement system (`'metric'` or `'imperial'`). Defaults to `'metric'`.
         min_salinity (float, optional): Salinity floor in ppm. Defaults to 100.
 
     Returns:
@@ -568,7 +570,7 @@ def estimate_rw_from_sp(
        then Arps-shift back to ``formation_temp_c``.
 
     Best practice: pick ``ssp`` in a thick, clean, water-bearing sand (bed thickness > 3 m)
-    after shale-baseline detrending (:func:`quick_pp.qaqc.sp_baseline_shift`).
+    after shale-baseline detrending (`quick_pp.qaqc.sp_baseline_shift`).
 
     Args:
         ssp (np.ndarray or float): Static SP deflection relative to shale baseline [mV].
@@ -1083,7 +1085,7 @@ def estimate_m_shell(phi, min_m=1.0, max_m=3.5):
 
 
 def estimate_m_shell_lucia(phi, min_m=1.0, max_m=3.5):
-    """Backward-compatible alias for :func:`estimate_m_shell`."""
+    """Backward-compatible alias for `estimate_m_shell`."""
     return estimate_m_shell(phi, min_m=min_m, max_m=max_m)
 
 
@@ -1587,7 +1589,7 @@ def rt_phit_xplot(rt, phit, m=2, rw=0.01):
 
     Visualizes the log-log relationship between true resistivity (y-axis) and
     total porosity (x-axis) with a single Archie Ro (Sw = 100%) reference line.
-    For a true linear-porosity vs. Rt^(-1/m) Hingle plot, use :func:`hingle_plot`.
+    For a true linear-porosity vs. Rt^(-1/m) Hingle plot, use `hingle_plot`.
 
     Args:
         rt (np.ndarray or float): True resistivity or deep resistivity log [ohm.m].
@@ -3599,6 +3601,7 @@ def extract_fluid_contacts_and_limits(
         min_sand_thickness (float, optional): Minimum vertical net sand thickness required to declare a contact. Defaults to 1.0.
         min_sand_samples (int, optional): Minimum consecutive reservoir samples. Defaults to 5.
         require_pay (bool, optional): Whether to require active pay intervals when establishing contacts. Defaults to True.
+        fluid_system (str, optional): Fluid system constraint (`'auto'`, `'oil'`, `'gas'`, `'oil_gas'`). Defaults to `'auto'`.
         strict_columns (bool, optional): Use exactly `sw_col` and `phit_col` with no fallback to other
             saturation/porosity curves (keeps the PHIE/SWE vs PHIT/SWT basis unambiguous). Defaults to False.
 
