@@ -2422,7 +2422,6 @@
 		<ParameterSection
 			title="Coal Flagging"
 			badge={workbench.lithoParams.enableCoalFlagging ? 'Active' : 'Off'}
-			defaultOpen={false}
 		>
 			<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
 				<input
@@ -2554,7 +2553,6 @@
 					? `Bypassed (${workbench.lithoParams.manualOverrides?.length ?? 0})`
 					: `${(workbench.lithoParams.manualOverrides ?? []).filter((o) => o.enabled !== false).length} Active`
 				: 'None'}
-			defaultOpen={(workbench.lithoParams.manualOverrides?.length ?? 0) > 0}
 		>
 			<div class="space-y-2">
 				{#if brushedDepthBounds}
@@ -2956,7 +2954,6 @@
 			<ParameterSection
 				title="Vshale Calibration (VSH_GR × VSH_DN)"
 				badge={vStat.rmse !== null ? `RMSE=${fmtNum(vStat.rmse, 3)} · n=${vStat.count}` : `n=${vStat.count}`}
-				defaultOpen={false}
 			>
 				{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate'].includes(workbench.lithoParams.model)}
 					<GammaSource onchange={() => {
@@ -3014,7 +3011,6 @@
 			badge={badholeStats.present && badholeStats.count > 0
 				? `${badholeStats.count} pts · ${BADHOLE_TREATMENT_LABELS[workbench.lithoParams.badholeTreatment] ?? 'Active'}`
 				: BADHOLE_TREATMENT_LABELS[workbench.lithoParams.badholeTreatment] ?? 'Reconstruct RHOB'}
-			defaultOpen={badholeStats.count > 0}
 		>
 			<div class="mb-1.5 flex items-center justify-between gap-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px]">
 				<div class="flex flex-wrap items-center gap-1.5">
@@ -3186,7 +3182,6 @@
 					? `HC · ${hcSummary.hc_flagged_count} pts`
 					: `HC · ${gammaLabel(workbench.lithoParams)} (${fmtNum(gammaEndpoints(workbench.lithoParams).clean, 0)}–${fmtNum(gammaEndpoints(workbench.lithoParams).shale, 0)})`
 				: 'Off'}
-			defaultOpen={workbench.lithoParams.logCorrectionMode === 'hc'}
 		>
 			{#if !badholeStats.present}
 				<div class="mb-1.5 flex items-center justify-between gap-1.5 rounded-xs border border-amber-200 bg-amber-50/75 px-2 py-1 text-[9.5px] leading-snug text-amber-950">
@@ -3652,7 +3647,6 @@
 		<ParameterSection
 			title="Thomas-Stieber Thin-Bed & Resistivity"
 			badge={workbench.tsParams.enabled ? 'TS Active' : 'On-Demand'}
-			defaultOpen={workbench.tsParams.enabled}
 		>
 			<div class="mb-1.5 flex items-center justify-between rounded-xs border border-teal-200 bg-teal-50/70 px-2 py-1 text-[10px] text-teal-950">
 				<span class="font-medium">
@@ -3832,7 +3826,6 @@
 		<ParameterSection
 			title="Pre-Trained PIML & Conformal Prediction"
 			badge={`CI=${Math.round((1 - conformalAlpha) * 100)}%`}
-			defaultOpen={false}
 		>
 			<div class="mb-1.5 flex items-center justify-between rounded-xs border border-indigo-200 bg-indigo-50/70 px-2 py-1 text-[10px] text-indigo-900">
 				<span class="font-semibold">

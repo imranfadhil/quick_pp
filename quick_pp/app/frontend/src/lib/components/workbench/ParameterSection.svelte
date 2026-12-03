@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { untrack, type Snippet } from 'svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 
 	interface Props {
@@ -12,9 +12,25 @@
 	let { title, badge, defaultOpen = false, children }: Props = $props();
 	let open = $state(false);
 	let lastSeenSeq = workbench.sectionBulkAction.seq;
+	let initialized = false;
 
 	$effect(() => {
-		open = defaultOpen;
+		if (initialized) return;
+		initialized = true;
+		untrack(() => {
+			if (workbench.sectionFocusMode) {
+				if (workbench.focusedSectionTitle === title) {
+					open = true;
+				} else if (defaultOpen && !workbench.focusedSectionTitle) {
+					workbench.focusedSectionTitle = title;
+					open = true;
+				} else {
+					open = false;
+				}
+			} else {
+				open = defaultOpen;
+			}
+		});
 	});
 
 	$effect(() => {
