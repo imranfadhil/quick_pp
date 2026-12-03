@@ -130,6 +130,7 @@ from quick_pp.rock_type import (
     calc_fzi,
     calc_r35,
     calc_rfn,
+    compute_facies_drt_comparison,
     compute_phi_k_separation_metrics,
     compute_rock_flag_comparison,
     delete_saved_rt_classifier,
@@ -3434,6 +3435,18 @@ class WorkspaceRockTypingRequest(BaseModel):
         description="Human-readable display name when saving the trained Rock Type classifier model",
     )
     no_of_cutoffs: int = Field(3)
+    facies_rank_map: Optional[Dict[str, int]] = Field(
+        None,
+        description="Optional manual ordinal mapping {facies_string: rank} (1..N, lower is better reservoir quality)",
+    )
+    facies_auto_rank_by: str = Field(
+        "fzi",
+        description="Metric used to auto-rank unmapped geological facies strings (1 = best): 'fzi' or 'perm'",
+    )
+    save_core_facies_code: bool = Field(
+        False,
+        description="When save=True, also persist mapped ordinal CORE_FACIES_CODE (1..N, lower is better) curve to wells",
+    )
     save: bool = Field(False)
 
 
@@ -11538,6 +11551,24 @@ def _execute_workspace_rock_typing(
     well_names = fzi_data["well_names"]
     depths = fzi_data["depths"]
     zones = fzi_data["zones"]
+    facies_raw = fzi_data.get("facies")
+    facies_list: List[Optional[str]] = (
+        [
+            (
+                str(fv).strip()
+                if (
+                    fv is not None
+                    and not pd.isna(fv)
+                    and str(fv).strip()
+                    and str(fv).strip().lower() not in ("nan", "none")
+                )
+                else None
+            )
+            for fv in facies_raw
+        ]
+        if facies_raw and len(facies_raw) == len(well_names)
+        else [None] * len(well_names)
+    )
 
     phi_sec_arr, phi_ip_arr = calc_secondary_porosity(phit_arr, phis_arr)
     has_valid_phi_sec = bool(np.isfinite(phi_sec_arr).any())
@@ -11797,6 +11828,9 @@ def _execute_workspace_rock_typing(
 
     direct_vsh_log_prop = bool(method == "vshale" and req.propagate_vsh_cutoff_to_logs)
     well_full_updates: Dict[str, pd.DataFrame] = {}
+    well_dfs: List[pd.DataFrame] = []
+    binned_lookup: Dict[Tuple[str, float], int] = {}
+    ml_lookup: Dict[Tuple[str, float], Tuple[Optional[int], Optional[float], Optional[float]]] = {}
 
     if run_ml or req.include_non_reservoir or direct_vsh_log_prop:
         try:
@@ -12237,116 +12271,165 @@ def _execute_workspace_rock_typing(
                         log_rock_flags_ml.append(None)
                         log_vdl.append(None)
 
-            # Build full-well curve DataFrames so in-memory cache clears any stale flags outside the focused interval
-            core_row_lookup: Dict[Tuple[str, float], Dict[str, Any]] = {}
-            for idx_row, (wn_r, d_r, rf_r, rf_b_r, ind_val) in enumerate(
-                zip(
-                    well_names,
-                    depths,
-                    rock_flags,
-                    rock_flags_binned,
-                    active_list,
-                    strict=False,
-                )
-            ):
-                if wn_r is not None and d_r is not None:
-                    dk_r = round(float(d_r), 4)
-                    r_entry: Dict[str, Any] = {
-                        "ROCK_FLAG": float(rf_r) if rf_r is not None else np.nan,
-                        "ROCK_FLAG_CUTOFF": (
-                            float(rf_b_r) if rf_b_r is not None else np.nan
-                        ),
-                    }
-                    if ind_val is not None and indicator_col:
-                        r_entry[indicator_col] = float(ind_val)
-                    if rfn_list[idx_row] is not None and (
-                        method == "lucia" or override_active
-                    ):
-                        r_entry["RFN"] = float(rfn_list[idx_row])
-                    if phi_sec_list[idx_row] is not None:
-                        r_entry["PHI_SEC"] = float(phi_sec_list[idx_row])
-                    core_row_lookup[(str(wn_r), dk_r)] = r_entry
+    # Compute geological facies ordinal encoding (1..N, lower = better) & DRT comparison
+    facies_comp = compute_facies_drt_comparison(
+        facies_list=facies_list,
+        rock_flags=rock_flags,
+        phit=phit_arr,
+        perm=perm_arr,
+        fzi=fzi_arr,
+        r35=r35_arr,
+        indicator=active_arr,
+        facies_rank_map=req.facies_rank_map,
+        auto_rank_by=req.facies_auto_rank_by,
+    )
+    facies_codes: List[Optional[int]] = list(
+        facies_comp.pop("facies_codes", [None] * len(well_names))
+    )
+    effective_facies_rank_map: Dict[str, int] = dict(facies_comp.get("rank_map") or {})
+    effective_facies_rank_map_lower: Dict[str, int] = {
+        k.lower(): v for k, v in effective_facies_rank_map.items()
+    }
+    has_facies_codes = any(fc is not None for fc in facies_codes)
 
-            for w_df_item in well_dfs:
-                wn_str = str(w_df_item["WELL_NAME"].iloc[0])
-                d_col = pd.to_numeric(w_df_item["DEPTH"], errors="coerce")
-                f_col = (
-                    w_df_item["_FOCUSED_MASK"].to_numpy(dtype=bool).tolist()
-                    if "_FOCUSED_MASK" in w_df_item.columns
-                    else [True] * len(d_col)
-                )
-                nr_col = (
-                    w_df_item["_NON_RES_MASK"].to_numpy(dtype=bool).tolist()
-                    if "_NON_RES_MASK" in w_df_item.columns
-                    else [False] * len(d_col)
-                )
-                rf_col_vals: List[float] = []
-                rf_cut_vals: List[float] = []
-                rf_ml_vals: List[float] = []
-                vdl_col_vals: List[float] = []
-                ind_col_vals: List[float] = []
-                for dv, is_f_row, is_nr_row in zip(
-                    d_col.tolist(), f_col, nr_col, strict=False
-                ):
-                    if dv is None or pd.isna(dv):
-                        rf_col_vals.append(np.nan)
-                        rf_cut_vals.append(np.nan)
-                        rf_ml_vals.append(np.nan)
-                        vdl_col_vals.append(np.nan)
-                        ind_col_vals.append(np.nan)
-                        continue
-                    dk = round(float(dv), 4)
-                    c_hit = core_row_lookup.get((wn_str, dk))
-                    m_hit = ml_lookup.get((wn_str, dk))
-                    b_hit = binned_lookup.get((wn_str, dk))
-                    cb_v = (
-                        c_hit["ROCK_FLAG_CUTOFF"]
-                        if c_hit
-                        else (float(b_hit) if b_hit is not None else np.nan)
-                    )
-                    if (
-                        req.include_non_reservoir
-                        and is_nr_row
-                        and (not req.propagate_focused_only or is_f_row)
-                        and np.isnan(cb_v)
-                    ):
-                        cb_v = 0.0
-                    ml_v = (
-                        float(m_hit[0]) if (m_hit and m_hit[0] is not None) else np.nan
-                    )
-                    vdl_v = (
-                        float(m_hit[2]) if (m_hit and m_hit[2] is not None) else np.nan
-                    )
-                    if (
-                        not req.apply_classifier_propagation
-                        or prop_mode == "cutoff_only"
-                    ):
-                        act_v = cb_v
-                    elif prop_mode == "full_ml":
-                        act_v = ml_v if not np.isnan(ml_v) else cb_v
-                    else:
-                        act_v = cb_v if not np.isnan(cb_v) else ml_v
-                    rf_col_vals.append(act_v)
-                    rf_cut_vals.append(cb_v)
-                    rf_ml_vals.append(ml_v)
-                    vdl_col_vals.append(vdl_v)
-                    ind_col_vals.append(
-                        c_hit.get(indicator_col, np.nan)
-                        if (c_hit and indicator_col)
-                        else np.nan
-                    )
-
-                upd_cols: Dict[str, Any] = {
-                    "DEPTH": w_df_item["DEPTH"].to_numpy(),
-                    "ROCK_FLAG": rf_col_vals,
-                    "ROCK_FLAG_CUTOFF": rf_cut_vals,
-                    "ROCK_FLAG_ML": rf_ml_vals,
-                    "VDL": vdl_col_vals,
+    # Build full-well curve DataFrames so in-memory cache clears any stale flags outside the focused interval
+    if well_dfs:
+        core_row_lookup: Dict[Tuple[str, float], Dict[str, Any]] = {}
+        for idx_row, (wn_r, d_r, rf_r, rf_b_r, ind_val) in enumerate(
+            zip(
+                well_names,
+                depths,
+                rock_flags,
+                rock_flags_binned,
+                active_list,
+                strict=False,
+            )
+        ):
+            if wn_r is not None and d_r is not None:
+                dk_r = round(float(d_r), 4)
+                r_entry: Dict[str, Any] = {
+                    "ROCK_FLAG": float(rf_r) if rf_r is not None else np.nan,
+                    "ROCK_FLAG_CUTOFF": (
+                        float(rf_b_r) if rf_b_r is not None else np.nan
+                    ),
                 }
-                if indicator_col:
-                    upd_cols[indicator_col] = ind_col_vals
-                upd_w_df = pd.DataFrame(upd_cols)
-                well_full_updates[wn_str] = upd_w_df
+                if ind_val is not None and indicator_col:
+                    r_entry[indicator_col] = float(ind_val)
+                if rfn_list[idx_row] is not None and (
+                    method == "lucia" or override_active
+                ):
+                    r_entry["RFN"] = float(rfn_list[idx_row])
+                if phi_sec_list[idx_row] is not None:
+                    r_entry["PHI_SEC"] = float(phi_sec_list[idx_row])
+                if (
+                    req.save_core_facies_code
+                    and idx_row < len(facies_codes)
+                    and facies_codes[idx_row] is not None
+                ):
+                    r_entry["CORE_FACIES_CODE"] = float(facies_codes[idx_row])
+                core_row_lookup[(str(wn_r), dk_r)] = r_entry
+
+        for w_df_item in well_dfs:
+            wn_str = str(w_df_item["WELL_NAME"].iloc[0])
+            d_col = pd.to_numeric(w_df_item["DEPTH"], errors="coerce")
+            f_col = (
+                w_df_item["_FOCUSED_MASK"].to_numpy(dtype=bool).tolist()
+                if "_FOCUSED_MASK" in w_df_item.columns
+                else [True] * len(d_col)
+            )
+            nr_col = (
+                w_df_item["_NON_RES_MASK"].to_numpy(dtype=bool).tolist()
+                if "_NON_RES_MASK" in w_df_item.columns
+                else [False] * len(d_col)
+            )
+            cf_col_raw = (
+                w_df_item["CORE_FACIES"].tolist()
+                if "CORE_FACIES" in w_df_item.columns
+                else [None] * len(d_col)
+            )
+            rf_col_vals: List[float] = []
+            rf_cut_vals: List[float] = []
+            rf_ml_vals: List[float] = []
+            vdl_col_vals: List[float] = []
+            ind_col_vals: List[float] = []
+            fc_col_vals: List[float] = []
+            for dv, is_f_row, is_nr_row, cf_raw in zip(
+                d_col.tolist(), f_col, nr_col, cf_col_raw, strict=False
+            ):
+                if dv is None or pd.isna(dv):
+                    rf_col_vals.append(np.nan)
+                    rf_cut_vals.append(np.nan)
+                    rf_ml_vals.append(np.nan)
+                    vdl_col_vals.append(np.nan)
+                    ind_col_vals.append(np.nan)
+                    fc_col_vals.append(np.nan)
+                    continue
+                dk = round(float(dv), 4)
+                c_hit = core_row_lookup.get((wn_str, dk))
+                m_hit = ml_lookup.get((wn_str, dk))
+                b_hit = binned_lookup.get((wn_str, dk))
+                cb_v = (
+                    c_hit["ROCK_FLAG_CUTOFF"]
+                    if c_hit
+                    else (float(b_hit) if b_hit is not None else np.nan)
+                )
+                if (
+                    req.include_non_reservoir
+                    and is_nr_row
+                    and (not req.propagate_focused_only or is_f_row)
+                    and np.isnan(cb_v)
+                ):
+                    cb_v = 0.0
+                ml_v = (
+                    float(m_hit[0]) if (m_hit and m_hit[0] is not None) else np.nan
+                )
+                vdl_v = (
+                    float(m_hit[2]) if (m_hit and m_hit[2] is not None) else np.nan
+                )
+                if (
+                    not req.apply_classifier_propagation
+                    or prop_mode == "cutoff_only"
+                ):
+                    act_v = cb_v
+                elif prop_mode == "full_ml":
+                    act_v = ml_v if not np.isnan(ml_v) else cb_v
+                else:
+                    act_v = cb_v if not np.isnan(cb_v) else ml_v
+                rf_col_vals.append(act_v)
+                rf_cut_vals.append(cb_v)
+                rf_ml_vals.append(ml_v)
+                vdl_col_vals.append(vdl_v)
+                ind_col_vals.append(
+                    c_hit.get(indicator_col, np.nan)
+                    if (c_hit and indicator_col)
+                    else np.nan
+                )
+                fc_v = np.nan
+                if req.save_core_facies_code:
+                    if c_hit and "CORE_FACIES_CODE" in c_hit:
+                        fc_v = float(c_hit["CORE_FACIES_CODE"])
+                    elif cf_raw is not None and not pd.isna(cf_raw):
+                        cf_s = str(cf_raw).strip()
+                        mapped_fc = effective_facies_rank_map.get(
+                            cf_s, effective_facies_rank_map_lower.get(cf_s.lower())
+                        )
+                        if mapped_fc is not None:
+                            fc_v = float(mapped_fc)
+                fc_col_vals.append(fc_v)
+
+            upd_cols: Dict[str, Any] = {
+                "DEPTH": w_df_item["DEPTH"].to_numpy(),
+                "ROCK_FLAG": rf_col_vals,
+                "ROCK_FLAG_CUTOFF": rf_cut_vals,
+                "ROCK_FLAG_ML": rf_ml_vals,
+                "VDL": vdl_col_vals,
+            }
+            if indicator_col:
+                upd_cols[indicator_col] = ind_col_vals
+            if req.save_core_facies_code and has_facies_codes:
+                upd_cols["CORE_FACIES_CODE"] = fc_col_vals
+            upd_w_df = pd.DataFrame(upd_cols)
+            well_full_updates[wn_str] = upd_w_df
 
     by_well: Dict[str, List[Dict[str, Any]]] = {}
     for idx_row, (wn, d, rf, rf_b, ind_val) in enumerate(
@@ -12370,6 +12453,12 @@ def _execute_workspace_rock_typing(
                 row_dict["ROCK_FLAG_ML"] = rock_flags_ml[idx_row]
             if vdl_list[idx_row] is not None:
                 row_dict["VDL"] = vdl_list[idx_row]
+            if (
+                req.save_core_facies_code
+                and idx_row < len(facies_codes)
+                and facies_codes[idx_row] is not None
+            ):
+                row_dict["CORE_FACIES_CODE"] = float(facies_codes[idx_row])
             by_well.setdefault(wn, []).append(row_dict)
 
     for wn, ext_rows in extra_propagated_by_well.items():
@@ -12511,6 +12600,7 @@ def _execute_workspace_rock_typing(
                 "sample_count": int(non_res_sample_mask.sum()),
             },
             "phi_k_separation": phi_k_sep,
+            "facies_comparison": facies_comp,
             "vsh_label": vsh_label,
             "direct_vsh_log_propagated": direct_vsh_log_prop,
             "classifier": classifier_diag,
@@ -12526,6 +12616,8 @@ def _execute_workspace_rock_typing(
             "well_names": well_names,
             "depths": depths,
             "zones": zones,
+            "facies": facies_list,
+            "facies_codes": facies_codes,
             "phit": fzi_data["phit"],
             "perm": fzi_data["perm"],
             "vsh": vsh_list,

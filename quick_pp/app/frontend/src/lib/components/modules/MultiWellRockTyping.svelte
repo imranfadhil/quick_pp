@@ -148,6 +148,8 @@
 	let gmmDiag = $derived(diagnostics?.gmm ?? null);
 	let phiKSepDiag = $derived(diagnostics?.phi_k_separation ?? null);
 	let classifierDiag = $derived(diagnostics?.classifier ?? null);
+	let faciesDiag = $derived(diagnostics?.facies_comparison ?? null);
+	let hasFaciesData = $derived(Boolean(faciesDiag?.has_facies));
 	let activeKScores = $derived<Array<Record<string, any>>>(
 		projectData.drtCutoffMethod === 'lorenz'
 			? (lorenzDiag?.k_scores ?? diagnostics?.k_scores ?? [])
@@ -638,6 +640,12 @@
 						non_res_phit_cutoff: projectData.drtNonResPhitCutoff,
 						non_res_vsh_cutoff: projectData.drtNonResVshCutoff,
 						non_res_perm_cutoff: projectData.drtNonResPermCutoff,
+						facies_rank_map:
+							Object.keys(projectData.faciesRankMap).length > 0
+								? projectData.faciesRankMap
+								: null,
+						facies_auto_rank_by: projectData.faciesAutoRankBy,
+						save_core_facies_code: projectData.saveCoreFaciesCode,
 						save: false
 					} as any
 				}
@@ -656,6 +664,10 @@
 			}
 			if ((data as any).diagnostics?.models_status) {
 				projectData.rtSavedModelsStatus = (data as any).diagnostics.models_status;
+			}
+			const fcDiagRes = (data as any).diagnostics?.facies_comparison;
+			if (fcDiagRes?.has_facies && fcDiagRes?.rank_map) {
+				projectData.faciesRankMap = { ...fcDiagRes.rank_map };
 			}
 			projectData.drtClassifierPropagated = Boolean(
 				(data as any).diagnostics?.classifier?.propagated
@@ -708,6 +720,7 @@
 				const r35Arr = (data.data as any).r35;
 				const rfnArr = (data.data as any).rfn;
 				const phiSecArr = (data.data as any).phi_sec;
+				const faciesCodeArr = (data.data as any).facies_codes;
 				const wDepths: number[] = [];
 				const wRf: (number | null)[] = [];
 				const wRfCut: (number | null)[] = [];
@@ -717,6 +730,7 @@
 				const wR35: (number | null)[] = [];
 				const wRfn: (number | null)[] = [];
 				const wPhiSec: (number | null)[] = [];
+				const wFaciesCode: (number | null)[] = [];
 				for (let i = 0; i < wnArr.length; i++) {
 					if (wnArr[i] === workbench.wellId) {
 						wDepths.push(dArr[i]);
@@ -728,6 +742,7 @@
 						wR35.push(r35Arr?.[i] ?? null);
 						wRfn.push(rfnArr?.[i] ?? null);
 						wPhiSec.push(phiSecArr?.[i] ?? null);
+						wFaciesCode.push(faciesCodeArr?.[i] ?? null);
 					}
 				}
 				if (wDepths.length > 0) {
@@ -747,6 +762,9 @@
 					}
 					if (wVdl.some((v) => v !== null)) {
 						mergedPayload.VDL = wVdl;
+					}
+					if (wFaciesCode.some((v) => v !== null)) {
+						mergedPayload.CORE_FACIES_CODE = wFaciesCode;
 					}
 					wellData.mergeComputedCurves(mergedPayload);
 				}
@@ -803,6 +821,50 @@
 	function setPlotView(view: RockTypingPlotView) {
 		workbench.crossplotTemplateOverride = 'phi-k';
 		projectData.rockTypingPlotView = view;
+	}
+
+	function recomputeWithActiveState() {
+		if (!projectData.rockTypingResult || projectData.isComputingMultiWell) return;
+		const activeSm = savedModelsList.find(
+			(sm) => sm.model_key === projectData.drtSelectedSavedModelKey
+		);
+		const canUseSaved =
+			projectData.drtClassifierPropagated &&
+			projectData.drtSelectedSavedModelKey &&
+			(!activeSm?.drt_method || activeSm.drt_method === projectData.drtMethod);
+		void executeRockTyping(
+			false,
+			Boolean(projectData.drtClassifierPropagated && classifierDiag?.trained && !canUseSaved),
+			Boolean(canUseSaved || (projectData.drtClassifierPropagated && classifierDiag?.trained)),
+			canUseSaved ? projectData.drtSelectedSavedModelKey : null
+		);
+	}
+
+	function handleFaciesRankInput(faciesName: string, rawVal: string) {
+		const parsed = Math.max(1, Math.round(Number(rawVal)));
+		if (!Number.isFinite(parsed)) return;
+		projectData.faciesRankMap = {
+			...projectData.faciesRankMap,
+			[faciesName]: parsed
+		};
+		recomputeWithActiveState();
+	}
+
+	function shiftFaciesRank(faciesName: string, delta: -1 | 1) {
+		const cur = Number(projectData.faciesRankMap[faciesName] ?? 1);
+		const next = Math.max(1, cur + delta);
+		if (next === cur) return;
+		projectData.faciesRankMap = {
+			...projectData.faciesRankMap,
+			[faciesName]: next
+		};
+		recomputeWithActiveState();
+	}
+
+	function autoRankFaciesBy(metric: 'fzi' | 'perm') {
+		projectData.faciesAutoRankBy = metric;
+		projectData.faciesRankMap = {};
+		recomputeWithActiveState();
 	}
 
 	async function saveRockTyping() {
@@ -1016,8 +1078,8 @@
 
 			<!-- Quick Crossplot View Switcher & Shading Mode -->
 			<div class="mt-1.5 space-y-1">
-				<div class="grid grid-cols-7 gap-0.5">
-					{#each [['phi-k', 'Φ–K'], ['vsh-k', 'Vsh–K'], ['neuden-vsh', 'ΦN–ρb'], ['lorenz', 'Lorenz'], ['gmm', 'GMM'], ['carbonate', 'Φ_sec'], ['classifier', 'ML']] as [vKey, vLbl]}
+				<div class="grid grid-cols-4 gap-0.5">
+					{#each [['phi-k', 'Φ–K'], ['vsh-k', 'Vsh–K'], ['neuden-vsh', 'ΦN–ρb'], ['lorenz', 'Lorenz'], ['gmm', 'GMM'], ['carbonate', 'Φ_sec'], ['classifier', 'ML'], ['facies', 'Facies QC']] as [vKey, vLbl]}
 						<button
 							type="button"
 							onclick={() => setPlotView(vKey as RockTypingPlotView)}
@@ -1033,13 +1095,17 @@
 				{#if projectData.rockTypingPlotView === 'phi-k' || projectData.rockTypingPlotView === 'neuden-vsh'}
 					<div class="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
 						<span class="font-medium text-[var(--text-secondary)]">Point Shading:</span>
-						<div class="grid grid-cols-2 gap-1">
-							{#each [['drt', 'DRT Groups'], ['vshale', 'Vshale Gradient']] as [cKey, cLbl]}
+						<div class="grid grid-cols-3 gap-1">
+							{#each [['drt', 'DRT'], ['vshale', 'Vshale'], ['facies', 'Facies']] as [cKey, cLbl]}
 								<button
 									type="button"
+									disabled={cKey === 'facies' && !hasFaciesData}
+									title={cKey === 'facies' && !hasFaciesData
+										? 'Import or enter geological Facies in Well & Ancillary → RCA first'
+										: `Shade points by ${cLbl}`}
 									onclick={() =>
 										(projectData.rockTypingColorBy = cKey as RockTypingColorBy)}
-									class="h-5 rounded-xs border px-2 text-[9px] font-medium transition-colors {projectData.rockTypingColorBy ===
+									class="h-5 rounded-xs border px-2 text-[9px] font-medium transition-colors disabled:opacity-40 {projectData.rockTypingColorBy ===
 									cKey
 										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
 										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
@@ -1834,6 +1900,239 @@
 				{/if}
 			</div>
 		</ParameterSection>
+
+		{#if projectData.rockTypingResult}
+			<ParameterSection
+				title="Geological Facies Comparison (1..N)"
+				badge={hasFaciesData
+					? `${faciesDiag.n_unique_facies} facies · ${faciesDiag.n_overlap} plugs${
+							faciesDiag.metrics?.spearman_rho != null
+								? ` · ρ=${Number(faciesDiag.metrics.spearman_rho).toFixed(2)}`
+								: ''
+						}`
+					: 'No Core Facies'}
+				defaultOpen={hasFaciesData}
+			>
+				{#if hasFaciesData}
+					<div class="space-y-1.5 text-[10px]">
+						<div class="flex flex-wrap items-center justify-between gap-1">
+							<span class="text-[9.5px] text-[var(--text-secondary)]">
+								Ordinal rank <strong class="text-[var(--text-primary)]">1..N</strong> (lower = better quality; ties group sub-facies)
+							</span>
+							<div class="flex items-center gap-1">
+								<button
+									type="button"
+									disabled={projectData.isComputingMultiWell}
+									onclick={() => autoRankFaciesBy('fzi')}
+									title="Auto-rank string facies 1..N descending by median FZI"
+									class="h-5 rounded-xs border px-1.5 text-[9px] font-medium transition-colors disabled:opacity-45 {projectData.faciesAutoRankBy ===
+									'fzi'
+										? 'border-[var(--accent-primary)] bg-blue-50 text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									Auto: FZI
+								</button>
+								<button
+									type="button"
+									disabled={projectData.isComputingMultiWell}
+									onclick={() => autoRankFaciesBy('perm')}
+									title="Auto-rank string facies 1..N descending by geometric-mean permeability"
+									class="h-5 rounded-xs border px-1.5 text-[9px] font-medium transition-colors disabled:opacity-45 {projectData.faciesAutoRankBy ===
+									'perm'
+										? 'border-[var(--accent-primary)] bg-blue-50 text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									Auto: K
+								</button>
+								<button
+									type="button"
+									onclick={() => setPlotView('facies')}
+									class="h-5 rounded-xs border border-blue-200 bg-blue-50 px-1.5 text-[9px] font-semibold text-blue-700 hover:bg-blue-100"
+								>
+									Facies QC →
+								</button>
+							</div>
+						</div>
+
+						<!-- Ordinal Agreement Metrics -->
+						{#if faciesDiag.metrics}
+							{@const fm = faciesDiag.metrics}
+							<div
+								class="grid grid-cols-3 gap-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[9.5px]"
+							>
+								<div
+									class="flex flex-col"
+									title="Spearman rank correlation between ordinal Facies rank (1..N) and estimated DRT (higher positive = stronger monotonic alignment)"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">Spearman ρ</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{fm.spearman_rho != null ? Number(fm.spearman_rho).toFixed(3) : '—'}
+									</span>
+								</div>
+								<div
+									class="flex flex-col"
+									title="Kendall rank correlation τb between ordinal Facies rank and estimated DRT"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">Kendall τb</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{fm.kendall_tau != null ? Number(fm.kendall_tau).toFixed(3) : '—'}
+									</span>
+								</div>
+								<div
+									class="flex flex-col"
+									title="Quadratic weighted Cohen's κ penalizing large ordinal rank discrepancies"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">Weighted κ</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{fm.weighted_kappa != null ? Number(fm.weighted_kappa).toFixed(3) : '—'}
+									</span>
+								</div>
+								<div
+									class="flex flex-col"
+									title="Exact rank-to-DRT match percentage"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">Exact Match</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{fm.exact_agreement_pct != null ? `${fm.exact_agreement_pct}%` : '—'}
+									</span>
+								</div>
+								<div
+									class="flex flex-col"
+									title="Percentage of plugs within ±1 ordinal class of estimated DRT"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">Within ±1</span>
+									<span class="mono-num font-semibold text-emerald-700">
+										{fm.within_one_agreement_pct != null
+											? `${fm.within_one_agreement_pct}%`
+											: '—'}
+									</span>
+								</div>
+								<div
+									class="flex flex-col"
+									title="Normalized Mutual Information (0..1) and Cramér's V measuring scale-free facies-to-DRT association"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">NMI / V</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{fm.nmi != null ? Number(fm.nmi).toFixed(2) : '—'} / {fm.cramers_v != null
+											? Number(fm.cramers_v).toFixed(2)
+											: '—'}
+									</span>
+								</div>
+							</div>
+						{/if}
+
+						<!-- Editable Ordinal Mapping Table -->
+						<div class="overflow-x-auto rounded-xs border border-[var(--border-hairline)]">
+							<table class="w-full border-collapse text-left text-[9.5px]">
+								<thead class="bg-[var(--bg-subtle)] text-[8.5px] text-[var(--text-secondary)]">
+									<tr>
+										<th class="px-1.5 py-1">Rank</th>
+										<th class="px-1.5 py-1">Facies</th>
+										<th class="px-1 py-1 text-right">n</th>
+										<th class="px-1 py-1 text-right">FZI</th>
+										<th class="px-1 py-1 text-right">K (mD)</th>
+										<th class="px-1.5 py-1 text-right">Dom. DRT</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-[var(--border-hairline)] bg-[var(--bg-surface)]">
+									{#each faciesDiag.per_facies ?? [] as row (row.facies)}
+										<tr class="hover:bg-slate-50/70">
+											<td class="px-1 py-0.5 whitespace-nowrap">
+												<div class="inline-flex items-center gap-0.5">
+													<input
+														type="number"
+														min="1"
+														step="1"
+														value={projectData.faciesRankMap[row.facies] ?? row.rank}
+														onchange={(e) =>
+															handleFaciesRankInput(row.facies, e.currentTarget.value)}
+														class="mono-num h-5 w-9 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-center text-[9.5px] font-semibold"
+													/>
+													<button
+														type="button"
+														title="Move better (lower rank)"
+														disabled={(projectData.faciesRankMap[row.facies] ?? row.rank) <= 1}
+														onclick={() => shiftFaciesRank(row.facies, -1)}
+														class="h-5 w-4 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] text-[8.5px] leading-none hover:bg-slate-200 disabled:opacity-35"
+													>
+														↑
+													</button>
+													<button
+														type="button"
+														title="Move poorer (higher rank)"
+														onclick={() => shiftFaciesRank(row.facies, 1)}
+														class="h-5 w-4 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] text-[8.5px] leading-none hover:bg-slate-200"
+													>
+														↓
+													</button>
+												</div>
+											</td>
+											<td class="max-w-[90px] truncate px-1.5 py-0.5 font-medium text-[var(--text-primary)]" title={row.facies}>
+												<span class="inline-flex items-center gap-1">
+													<span
+														style="background-color: {getRockTypeColor(row.rank)}"
+														class="inline-block h-2 w-2 shrink-0 rounded-full"
+													></span>
+													<span class="truncate">{row.facies}</span>
+												</span>
+											</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[var(--text-secondary)]">
+												{row.count}
+											</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[var(--text-secondary)]">
+												{row.median_fzi != null ? Number(row.median_fzi).toFixed(2) : '—'}
+											</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[var(--text-secondary)]">
+												{row.geom_mean_perm != null
+													? Number(row.geom_mean_perm) >= 10
+														? Number(row.geom_mean_perm).toFixed(1)
+														: Number(row.geom_mean_perm).toFixed(2)
+													: '—'}
+											</td>
+											<td class="mono-num px-1.5 py-0.5 text-right whitespace-nowrap">
+												{#if row.dominant_drt != null}
+													<span class="font-semibold text-[var(--text-primary)]">
+														{Number(row.dominant_drt) === 0
+															? 'DRT 0'
+															: `DRT ${row.dominant_drt}`}
+													</span>
+													{#if row.purity_pct != null}
+														<span class="text-[8.5px] text-[var(--text-muted)]">
+															({row.purity_pct}%)
+														</span>
+													{/if}
+												{:else}
+													—
+												{/if}
+											</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+
+						<!-- Optional CORE_FACIES_CODE curve persistence -->
+						<label
+							class="flex cursor-pointer items-center gap-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[9.5px] text-[var(--text-secondary)]"
+							title="When clicking Save All Wells, also write the ordinal CORE_FACIES_CODE (1..N) curve alongside ROCK_FLAG"
+						>
+							<input
+								type="checkbox"
+								bind:checked={projectData.saveCoreFaciesCode}
+								class="h-3 w-3 rounded-xs accent-[var(--accent-primary)]"
+							/>
+							<span>
+								Also save <span class="mono-num font-semibold text-[var(--text-primary)]">CORE_FACIES_CODE</span> curve on Save All Wells
+							</span>
+						</label>
+					</div>
+				{:else}
+					<div class="text-[9.5px] leading-snug text-[var(--text-muted)]">
+						No geological <span class="mono-num font-semibold">Facies</span> labels found on RCA plugs in the selected wells/zones. Import or edit Facies in <strong>Well &amp; Ancillary → RCA</strong> to compare against estimated DRTs.
+					</div>
+				{/if}
+			</ParameterSection>
+		{/if}
 
 		{#if projectData.rockTypingResult?.rock_type_counts}
 			<ParameterSection

@@ -2192,6 +2192,362 @@ def compute_rock_flag_comparison(
     }
 
 
+def compute_facies_drt_comparison(
+    facies_list: list | np.ndarray | None,
+    rock_flags: list | np.ndarray | None,
+    phit: list | np.ndarray | None = None,
+    perm: list | np.ndarray | None = None,
+    fzi: list | np.ndarray | None = None,
+    r35: list | np.ndarray | None = None,
+    indicator: list | np.ndarray | None = None,
+    facies_rank_map: dict[str, int] | None = None,
+    auto_rank_by: str = "fzi",
+) -> dict:
+    """Encode string geological facies to 1..N ordinal integers (lower = better reservoir quality)
+    and compare them against estimated discrete rock types (`ROCK_FLAG`).
+
+    Supports many-to-one grouping (multiple facies strings sharing the same ordinal rank) and
+    handles non-reservoir `DRT 0` by placing it at the worst ordinal position (`max_positive_drt + 1`)
+    for rank-order correlation and agreement statistics.
+    """
+    from scipy.stats import chi2_contingency, kendalltau, spearmanr
+    from sklearn.metrics import cohen_kappa_score, normalized_mutual_info_score
+
+    raw_facies = list(facies_list) if facies_list is not None else []
+    n = len(raw_facies)
+    rf_raw = list(rock_flags) if rock_flags is not None else [None] * n
+
+    def _to_float_arr(arr: list | np.ndarray | None) -> np.ndarray:
+        if arr is None or len(arr) != n:
+            return np.full(n, np.nan, dtype=float)
+        return np.asarray(
+            [float(v) if (v is not None and not pd.isna(v)) else np.nan for v in arr],
+            dtype=float,
+        )
+
+    phit_arr = _to_float_arr(phit)
+    perm_arr = _to_float_arr(perm)
+    fzi_arr = _to_float_arr(fzi)
+    r35_arr = _to_float_arr(r35)
+    ind_arr = _to_float_arr(indicator)
+
+    clean_facies: list[str | None] = []
+    for fv in raw_facies:
+        if fv is None or pd.isna(fv):
+            clean_facies.append(None)
+        else:
+            s = str(fv).strip()
+            clean_facies.append(s if s and s.lower() not in ("nan", "none") else None)
+
+    indices_by_facies: dict[str, list[int]] = {}
+    for idx, f_str in enumerate(clean_facies):
+        if f_str is not None:
+            indices_by_facies.setdefault(f_str, []).append(idx)
+
+    if not indices_by_facies:
+        return {
+            "has_facies": False,
+            "n_samples": 0,
+            "n_overlap": 0,
+            "n_unique_facies": 0,
+            "auto_rank_by": str(auto_rank_by or "fzi").lower(),
+            "rank_map": {},
+            "auto_rank_map": {},
+            "facies_codes": [None] * n,
+            "metrics": {
+                "spearman_rho": None,
+                "spearman_p": None,
+                "kendall_tau": None,
+                "kendall_p": None,
+                "weighted_kappa": None,
+                "nmi": None,
+                "cramers_v": None,
+                "exact_agreement_pct": None,
+                "within_one_agreement_pct": None,
+            },
+            "contingency": {
+                "facies_labels": [],
+                "facies_names": [],
+                "facies_ranks": [],
+                "drt_labels": [],
+                "counts": [],
+                "norm_row": [],
+            },
+            "per_facies": [],
+        }
+
+    # Compute petrophysical statistics per unique facies string
+    def _safe_median(vals: np.ndarray) -> float | None:
+        v = vals[np.isfinite(vals)]
+        return round(float(np.median(v)), 4) if len(v) > 0 else None
+
+    def _safe_mean(vals: np.ndarray) -> float | None:
+        v = vals[np.isfinite(vals)]
+        return round(float(np.mean(v)), 4) if len(v) > 0 else None
+
+    def _safe_geom_mean(vals: np.ndarray) -> float | None:
+        v = vals[np.isfinite(vals) & (vals > 0)]
+        return round(float(10.0 ** np.mean(np.log10(v))), 4) if len(v) > 0 else None
+
+    stats_by_facies: dict[str, dict] = {}
+    for f_name, idxs in indices_by_facies.items():
+        idx_arr = np.asarray(idxs, dtype=int)
+        stats_by_facies[f_name] = {
+            "facies": f_name,
+            "count": int(len(idxs)),
+            "median_phit": _safe_median(phit_arr[idx_arr]),
+            "mean_phit": _safe_mean(phit_arr[idx_arr]),
+            "median_perm": _safe_median(perm_arr[idx_arr]),
+            "geom_mean_perm": _safe_geom_mean(perm_arr[idx_arr]),
+            "median_fzi": _safe_median(fzi_arr[idx_arr]),
+            "median_r35": _safe_median(r35_arr[idx_arr]),
+            "median_indicator": _safe_median(ind_arr[idx_arr]),
+        }
+
+    rank_metric = (
+        "perm" if str(auto_rank_by or "fzi").strip().lower() == "perm" else "fzi"
+    )
+
+    def _auto_sort_key(f_name: str) -> tuple:
+        st = stats_by_facies[f_name]
+        primary = st["geom_mean_perm"] if rank_metric == "perm" else st["median_fzi"]
+        secondary = st["median_fzi"] if rank_metric == "perm" else st["geom_mean_perm"]
+        tertiary = st["median_phit"]
+        return (
+            -(primary if primary is not None else -1e18),
+            -(secondary if secondary is not None else -1e18),
+            -(tertiary if tertiary is not None else -1e18),
+            f_name.lower(),
+        )
+
+    auto_ordered_facies = sorted(indices_by_facies.keys(), key=_auto_sort_key)
+    auto_rank_map: dict[str, int] = {
+        f_name: rank_idx for rank_idx, f_name in enumerate(auto_ordered_facies, start=1)
+    }
+
+    # Resolve effective ordinal rank map (strictly 1..N, lower = better)
+    user_map_exact: dict[str, int] = {}
+    user_map_lower: dict[str, int] = {}
+    if isinstance(facies_rank_map, dict):
+        for k, v in facies_rank_map.items():
+            k_str = str(k).strip()
+            if not k_str or v is None:
+                continue
+            try:
+                rv = int(round(float(v)))
+            except (TypeError, ValueError):
+                continue
+            if rv >= 1:
+                user_map_exact[k_str] = rv
+                user_map_lower[k_str.lower()] = rv
+
+    effective_rank_map: dict[str, int] = {}
+    unmapped_facies: list[str] = []
+    for f_name in auto_ordered_facies:
+        if f_name in user_map_exact:
+            effective_rank_map[f_name] = user_map_exact[f_name]
+        elif f_name.lower() in user_map_lower:
+            effective_rank_map[f_name] = user_map_lower[f_name.lower()]
+        else:
+            unmapped_facies.append(f_name)
+
+    if unmapped_facies:
+        if effective_rank_map:
+            next_rank = max(effective_rank_map.values()) + 1
+            for f_name in unmapped_facies:
+                effective_rank_map[f_name] = next_rank
+                next_rank += 1
+        else:
+            for f_name in unmapped_facies:
+                effective_rank_map[f_name] = auto_rank_map[f_name]
+
+    facies_codes: list[int | None] = [
+        effective_rank_map[f_str] if f_str is not None else None
+        for f_str in clean_facies
+    ]
+
+    # Collect overlap pairs (both facies and rock_flag present)
+    overlap_facies_names: list[str] = []
+    overlap_facies_ranks: list[int] = []
+    overlap_drts: list[int] = []
+    drts_seen: set[int] = set()
+
+    for idx in range(n):
+        f_str = clean_facies[idx]
+        if f_str is None:
+            continue
+        rf_v = rf_raw[idx] if idx < len(rf_raw) else None
+        if rf_v is None or pd.isna(rf_v):
+            continue
+        try:
+            drt_int = int(round(float(rf_v)))
+        except (TypeError, ValueError):
+            continue
+        if drt_int < 0:
+            continue
+        overlap_facies_names.append(f_str)
+        overlap_facies_ranks.append(effective_rank_map[f_str])
+        overlap_drts.append(drt_int)
+        drts_seen.add(drt_int)
+
+    # Order DRT columns: 1..K ascending, then 0 (Non-Res) at the far right so diagonal is monotonic
+    positive_drts = sorted(d for d in drts_seen if d > 0)
+    drt_labels = positive_drts + ([0] if 0 in drts_seen else [])
+    max_pos_drt = positive_drts[-1] if positive_drts else 0
+    non_res_ordinal = max_pos_drt + 1
+
+    # Order facies rows by (effective_rank, auto_rank, name)
+    ordered_facies = sorted(
+        indices_by_facies.keys(),
+        key=lambda fn: (effective_rank_map[fn], auto_rank_map[fn], fn.lower()),
+    )
+    facies_to_row = {fn: i for i, fn in enumerate(ordered_facies)}
+    drt_to_col = {d: i for i, d in enumerate(drt_labels)}
+
+    counts_mat = [[0 for _ in drt_labels] for _ in ordered_facies]
+    for fn, drt_int in zip(overlap_facies_names, overlap_drts, strict=False):
+        r_i = facies_to_row[fn]
+        c_i = drt_to_col[drt_int]
+        counts_mat[r_i][c_i] += 1
+
+    norm_row_mat: list[list[float]] = []
+    per_facies_rows: list[dict] = []
+    for r_i, f_name in enumerate(ordered_facies):
+        row_counts = counts_mat[r_i]
+        row_total = sum(row_counts)
+        norm_row = [
+            round(c / row_total, 4) if row_total > 0 else 0.0 for c in row_counts
+        ]
+        norm_row_mat.append(norm_row)
+        dom_drt = None
+        purity_pct = None
+        if row_total > 0 and drt_labels:
+            best_c = int(np.argmax(row_counts))
+            dom_drt = int(drt_labels[best_c])
+            purity_pct = round((row_counts[best_c] / row_total) * 100.0, 1)
+        st = stats_by_facies[f_name]
+        per_facies_rows.append(
+            {
+                "rank": int(effective_rank_map[f_name]),
+                "auto_rank": int(auto_rank_map[f_name]),
+                "facies": f_name,
+                "count": st["count"],
+                "overlap_count": int(row_total),
+                "median_phit": st["median_phit"],
+                "mean_phit": st["mean_phit"],
+                "median_perm": st["median_perm"],
+                "geom_mean_perm": st["geom_mean_perm"],
+                "median_fzi": st["median_fzi"],
+                "median_r35": st["median_r35"],
+                "median_indicator": st["median_indicator"],
+                "dominant_drt": dom_drt,
+                "purity_pct": purity_pct,
+            }
+        )
+
+    # Compute ordinal agreement statistics on overlap samples
+    n_overlap = len(overlap_facies_ranks)
+    spearman_rho = None
+    spearman_p = None
+    kendall_tau = None
+    kendall_p = None
+    weighted_kappa = None
+    nmi_val = None
+    cramers_v = None
+    exact_pct = None
+    within_one_pct = None
+
+    if n_overlap > 0:
+        f_ord = np.asarray(overlap_facies_ranks, dtype=int)
+        d_ord = np.asarray(
+            [non_res_ordinal if d == 0 else d for d in overlap_drts], dtype=int
+        )
+        exact_pct = round(float(np.mean(f_ord == d_ord) * 100.0), 1)
+        within_one_pct = round(float(np.mean(np.abs(f_ord - d_ord) <= 1) * 100.0), 1)
+
+        if len(set(f_ord.tolist())) >= 2 and len(set(d_ord.tolist())) >= 2:
+            if n_overlap >= 3:
+                try:
+                    sp = spearmanr(f_ord, d_ord)
+                    if np.isfinite(sp.statistic):
+                        spearman_rho = round(float(sp.statistic), 4)
+                    if np.isfinite(sp.pvalue):
+                        spearman_p = round(float(sp.pvalue), 6)
+                except Exception:
+                    pass
+                try:
+                    kt = kendalltau(f_ord, d_ord)
+                    if np.isfinite(kt.statistic):
+                        kendall_tau = round(float(kt.statistic), 4)
+                    if np.isfinite(kt.pvalue):
+                        kendall_p = round(float(kt.pvalue), 6)
+                except Exception:
+                    pass
+            try:
+                all_ord_labels = sorted(set(f_ord.tolist()) | set(d_ord.tolist()))
+                wk = cohen_kappa_score(
+                    f_ord, d_ord, labels=all_ord_labels, weights="quadratic"
+                )
+                if np.isfinite(wk):
+                    weighted_kappa = round(float(wk), 4)
+            except Exception:
+                pass
+            try:
+                nmi_raw = normalized_mutual_info_score(
+                    overlap_facies_names, overlap_drts
+                )
+                if np.isfinite(nmi_raw):
+                    nmi_val = round(float(nmi_raw), 4)
+            except Exception:
+                pass
+            try:
+                ct_np = np.asarray(counts_mat, dtype=float)
+                non_empty_rows = ct_np.sum(axis=1) > 0
+                non_empty_cols = ct_np.sum(axis=0) > 0
+                sub_ct = ct_np[np.ix_(non_empty_rows, non_empty_cols)]
+                min_dim = min(sub_ct.shape[0] - 1, sub_ct.shape[1] - 1)
+                if min_dim >= 1 and sub_ct.sum() > 0:
+                    chi2_stat = float(chi2_contingency(sub_ct, correction=False)[0])
+                    cv = np.sqrt(chi2_stat / (sub_ct.sum() * min_dim))
+                    if np.isfinite(cv):
+                        cramers_v = round(float(cv), 4)
+            except Exception:
+                pass
+
+    return {
+        "has_facies": True,
+        "n_samples": int(sum(len(v) for v in indices_by_facies.values())),
+        "n_overlap": int(n_overlap),
+        "n_unique_facies": int(len(ordered_facies)),
+        "auto_rank_by": rank_metric,
+        "rank_map": {fn: int(effective_rank_map[fn]) for fn in ordered_facies},
+        "auto_rank_map": {fn: int(auto_rank_map[fn]) for fn in auto_ordered_facies},
+        "facies_codes": facies_codes,
+        "metrics": {
+            "spearman_rho": spearman_rho,
+            "spearman_p": spearman_p,
+            "kendall_tau": kendall_tau,
+            "kendall_p": kendall_p,
+            "weighted_kappa": weighted_kappa,
+            "nmi": nmi_val,
+            "cramers_v": cramers_v,
+            "exact_agreement_pct": exact_pct,
+            "within_one_agreement_pct": within_one_pct,
+        },
+        "contingency": {
+            "facies_labels": [
+                f"{effective_rank_map[fn]}: {fn}" for fn in ordered_facies
+            ],
+            "facies_names": ordered_facies,
+            "facies_ranks": [int(effective_rank_map[fn]) for fn in ordered_facies],
+            "drt_labels": [int(d) for d in drt_labels],
+            "counts": counts_mat,
+            "norm_row": norm_row_mat,
+        },
+        "per_facies": per_facies_rows,
+    }
+
+
 def train_and_validate_rock_type_classifier(
     df: pd.DataFrame,
     include_pef: bool = True,

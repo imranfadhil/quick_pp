@@ -2717,7 +2717,8 @@
 					workbench.multiWellStep === 'rt-classifier') &&
 				(projectData.rockTypingResult ||
 					projectData.rockTypingPlotView === 'vsh-k' ||
-					projectData.rockTypingPlotView === 'neuden-vsh') &&
+					projectData.rockTypingPlotView === 'neuden-vsh' ||
+					projectData.rockTypingPlotView === 'facies') &&
 				(projectData.rockTypingPlotView !== 'phi-k' ||
 					workbench.multiWellStep === 'rt-classifier')
 			) {
@@ -3008,15 +3009,20 @@
 					const maxDNd = workbench.depthFilter?.max ?? Infinity;
 					const vshLblNd = rt?.vsh_label ?? 'VSHALE';
 					const colorByVshNd = projectData.rockTypingColorBy === 'vshale';
+					const colorByFaciesNd = projectData.rockTypingColorBy === 'facies';
 
 					const ptsNphi: number[] = [];
 					const ptsRhob: number[] = [];
 					const ptsVsh: number[] = [];
 					const ptsRf: number[] = [];
 					const ptsWell: string[] = [];
+					const ptsFacies: (string | null)[] = [];
+					const ptsFaciesCode: (number | null)[] = [];
 
 					if (rt && Array.isArray(rt.nphi) && Array.isArray(rt.rhob) && rt.nphi.length > 0) {
 						const rtZonesNd = (rt as any).zones as (string | null)[] | undefined;
+						const rtFaciesNd = (rt as any).facies as (string | null)[] | undefined;
+						const rtFaciesCodeNd = (rt as any).facies_codes as (number | null)[] | undefined;
 						for (let i = 0; i < rt.nphi.length; i++) {
 							const wn = rt.well_names?.[i] ?? '';
 							if (allowedWellsNd && !allowedWellsNd.has(wn)) continue;
@@ -3055,6 +3061,8 @@
 							);
 							ptsRf.push(rfVal);
 							ptsWell.push(wn);
+							ptsFacies.push(rtFaciesNd?.[i] ?? null);
+							ptsFaciesCode.push(rtFaciesCodeNd?.[i] ?? null);
 						}
 					} else {
 						const nArr =
@@ -3098,7 +3106,49 @@
 					}
 
 					const hasNdVsh = ptsVsh.some((v) => Number.isFinite(v));
-					if (colorByVshNd && hasNdVsh) {
+					const hasNdFacies = ptsFacies.some((v) => Boolean(v));
+					if (colorByFaciesNd && hasNdFacies) {
+						const byFacNd = new Map<
+							string,
+							{ rank: number; label: string; x: number[]; y: number[]; txt: string[] }
+						>();
+						for (let i = 0; i < ptsNphi.length; i++) {
+							const fName = ptsFacies[i];
+							const fRank = ptsFaciesCode[i] ?? 9999;
+							const key = fName ? `${fRank}__${fName}` : '__unlabelled';
+							const label = fName ? `${fRank}: ${fName}` : 'Unlabelled';
+							if (!byFacNd.has(key)) {
+								byFacNd.set(key, { rank: fRank, label, x: [], y: [], txt: [] });
+							}
+							const b = byFacNd.get(key)!;
+							b.x.push(ptsNphi[i]);
+							b.y.push(ptsRhob[i]);
+							b.txt.push(
+								`${ptsWell[i]} · Facies: ${label} · DRT ${ptsRf[i]}${Number.isFinite(ptsVsh[i]) ? ` · ${vshLblNd}=${ptsVsh[i].toFixed(3)}` : ''}`
+							);
+						}
+						const sortedFacNd = [...byFacNd.entries()].sort(([, a], [, b]) => {
+							if (a.rank !== b.rank) return a.rank - b.rank;
+							return a.label.localeCompare(b.label);
+						});
+						for (const [k, b] of sortedFacNd) {
+							traces.push({
+								type: 'scatter',
+								mode: 'markers',
+								name: b.label,
+								x: b.x,
+								y: b.y,
+								text: b.txt,
+								marker: {
+									size: 5.5,
+									color: k === '__unlabelled' ? '#CBD5E1' : getRockTypeColor(b.rank),
+									opacity: k === '__unlabelled' ? 0.45 : 0.86
+								},
+								hovertemplate:
+									'%{text}<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f} g/cc<extra></extra>'
+							});
+						}
+					} else if (colorByVshNd && hasNdVsh) {
 						traces.push({
 							type: 'scatter',
 							mode: 'markers',
@@ -3927,6 +3977,183 @@
 								};
 					return { traces, layout: clfLayout };
 				}
+
+				if (projectData.rockTypingPlotView === 'facies') {
+					const fc = diag.facies_comparison;
+					if (!fc?.has_facies) {
+						const emptyFacLayout: Record<string, any> = {
+							...baseLayout,
+							xaxis: { visible: false },
+							yaxis: { visible: false },
+							annotations: [
+								{
+									text: 'No geological Facies labels found on RCA plugs in the selected wells/zones.<br>Import or enter Facies in Well & Ancillary → RCA, then compute rock typing.',
+									xref: 'paper',
+									yref: 'paper',
+									x: 0.5,
+									y: 0.5,
+									showarrow: false,
+									font: { family: 'Inter', size: 12, color: '#64748B' }
+								}
+							]
+						};
+						return { traces, layout: emptyFacLayout };
+					}
+
+					const ct = fc.contingency ?? {};
+					const facLabels: string[] = ct.facies_labels ?? [];
+					const facNames: string[] = ct.facies_names ?? [];
+					const facRanks: number[] = ct.facies_ranks ?? [];
+					const drtLabelsNum: number[] = ct.drt_labels ?? [];
+					const counts: number[][] = ct.counts ?? [];
+					const normRow: number[][] = ct.norm_row ?? [];
+					const drtStrLabels = drtLabelsNum.map((d) =>
+						Number(d) === 0 ? 'DRT 0 (Non-Res)' : `DRT ${d}`
+					);
+
+					const textGrid = counts.map((row, rIdx) =>
+						row.map(
+							(val, cIdx) =>
+								`${val} (${((normRow[rIdx]?.[cIdx] ?? 0) * 100).toFixed(0)}%)`
+						)
+					);
+
+					traces.push({
+						type: 'heatmap',
+						name: 'Facies vs DRT',
+						x: drtStrLabels,
+						y: facLabels,
+						z: normRow,
+						text: textGrid,
+						texttemplate: '%{text}',
+						colorscale: 'Blues',
+						zmin: 0,
+						zmax: 1,
+						showscale: false,
+						xaxis: 'x',
+						yaxis: 'y',
+						hovertemplate:
+							'Geologist Facies: %{y}<br>Estimated: %{x}<br>Row Share: %{z:.1%}<br>Plugs: %{text}<extra></extra>'
+					});
+
+					// Right panel: Active indicator distribution per ordered facies with DRT cutoff lines
+					const rtFacArr = (rt as any)?.facies as (string | null)[] | undefined;
+					const rtIndArr = ((rt as any)?.drt_value ??
+						(projectData.drtMethod === 'winland'
+							? rt?.r35
+							: projectData.drtMethod === 'lucia'
+								? rt?.rfn
+								: projectData.drtMethod === 'vshale'
+									? rt?.vsh
+									: rt?.fzi)) as (number | null)[] | undefined;
+					const isLogInd =
+						projectData.drtMethod === 'fzi' || projectData.drtMethod === 'winland';
+
+					if (Array.isArray(rtFacArr) && Array.isArray(rtIndArr)) {
+						for (let fi = 0; fi < facNames.length; fi++) {
+							const fName = facNames[fi];
+							const fLabel = facLabels[fi] ?? fName;
+							const fRank = facRanks[fi] ?? fi + 1;
+							const yVals: number[] = [];
+							const hoverTxt: string[] = [];
+							for (let i = 0; i < rtFacArr.length; i++) {
+								if (rtFacArr[i] !== fName) continue;
+								const iv = rtIndArr[i];
+								if (iv === null || iv === undefined || !Number.isFinite(Number(iv)))
+									continue;
+								const numIv = Number(iv);
+								if (isLogInd && numIv <= 0) continue;
+								yVals.push(numIv);
+								const wn = rt?.well_names?.[i] ?? '';
+								const dVal = rt?.depths?.[i];
+								const rfVal = rt?.rock_flags?.[i];
+								hoverTxt.push(
+									`${wn}${typeof dVal === 'number' ? ` @ ${dVal.toFixed(2)}m` : ''}${rfVal != null ? ` · DRT ${rfVal}` : ''}`
+								);
+							}
+							if (yVals.length > 0) {
+								traces.push({
+									type: 'box',
+									name: fLabel,
+									y: yVals,
+									text: hoverTxt,
+									boxpoints: yVals.length <= 200 ? 'all' : 'outliers',
+									jitter: 0.35,
+									pointpos: 0,
+									marker: {
+										color: getRockTypeColor(fRank),
+										size: 4.5,
+										opacity: 0.72
+									},
+									line: { color: getRockTypeColor(fRank), width: 1.5 },
+									xaxis: 'x2',
+									yaxis: 'y2',
+									showlegend: false,
+									hovertemplate: `${fLabel}<br>%{text}<br>${methodLbl}: %{y:.3f}<extra></extra>`
+								});
+							}
+						}
+					}
+
+					const sortedCuts = [...projectData.activeDrtCutoffs]
+						.filter((c) => Number.isFinite(c) && (!isLogInd || c > 0))
+						.sort((a, b) => a - b);
+					const cutoffShapes = sortedCuts.map((cVal) => ({
+						type: 'line',
+						xref: 'x2 domain',
+						yref: 'y2',
+						x0: 0,
+						x1: 1,
+						y0: cVal,
+						y1: cVal,
+						line: { color: '#DC2626', width: 1.2, dash: 'dash' }
+					}));
+
+					const fm = fc.metrics ?? {};
+					const titleStats = [
+						fm.spearman_rho != null ? `ρ=${Number(fm.spearman_rho).toFixed(2)}` : null,
+						fm.weighted_kappa != null ? `κ=${Number(fm.weighted_kappa).toFixed(2)}` : null,
+						fm.within_one_agreement_pct != null
+							? `±1=${fm.within_one_agreement_pct}%`
+							: null
+					]
+						.filter(Boolean)
+						.join(' · ');
+
+					const facLayout: Record<string, any> = {
+						...baseLayout,
+						margin: { l: 96, r: 22, t: 38, b: 56 },
+						title: {
+							text: `Geologist Facies (1..N) vs. Estimated ${methodLbl} DRT${titleStats ? ` (${titleStats})` : ''}`,
+							font: { family: 'Inter', size: 11.5, color: '#0F172A' },
+							x: 0.5
+						},
+						xaxis: {
+							...baseLayout.xaxis,
+							domain: [0.0, 0.45],
+							title: { text: `Estimated Rock Type (${methodLbl})` }
+						},
+						yaxis: {
+							...baseLayout.yaxis,
+							autorange: 'reversed',
+							title: { text: 'Geologist Facies (Ordinal 1..N)' }
+						},
+						xaxis2: {
+							...baseLayout.xaxis,
+							domain: [0.55, 1.0],
+							anchor: 'y2',
+							title: { text: 'Geologist Facies (1 = Best)' }
+						},
+						yaxis2: {
+							...baseLayout.yaxis,
+							anchor: 'x2',
+							type: isLogInd ? 'log' : 'linear',
+							title: { text: `${methodLbl} Distribution & DRT Cutoffs` }
+						},
+						shapes: cutoffShapes
+					};
+					return { traces, layout: facLayout };
+				}
 			}
 			const mwSource =
 				workbench.scope === 'multi-well'
@@ -3954,6 +4181,8 @@
 				const maxD = workbench.depthFilter?.max ?? Infinity;
 				const rtZones = (rt as any).zones as (string | null)[] | undefined;
 				const rtVshArr = (rt as any).vsh as (number | null)[] | undefined;
+				const rtFaciesArr = (rt as any).facies as (string | null)[] | undefined;
+				const rtFaciesCodeArr = (rt as any).facies_codes as (number | null)[] | undefined;
 				const vshColLbl = (rt as any).vsh_label ?? 'VSHALE';
 				const wellVshFallback = new Map<number, number>();
 				if (
@@ -3975,6 +4204,11 @@
 						}
 					}
 				}
+				const shadeByFacies =
+					workbench.multiWellStep === 'rock-typing' &&
+					projectData.rockTypingColorBy === 'facies' &&
+					Array.isArray(rtFaciesArr) &&
+					rtFaciesArr.some((v) => Boolean(v));
 				const shadeByVshale =
 					workbench.multiWellStep === 'rock-typing' &&
 					projectData.rockTypingColorBy === 'vshale' &&
@@ -3984,7 +4218,17 @@
 
 				const grouped = new Map<
 					number,
-					{ x: number[]; y: number[]; wells: string[]; vsh: (number | null)[] }
+					{
+						x: number[];
+						y: number[];
+						wells: string[];
+						vsh: (number | null)[];
+						facies: (string | null)[];
+					}
+				>();
+				const groupedByFacies = new Map<
+					string,
+					{ rank: number; label: string; x: number[]; y: number[]; txt: string[] }
 				>();
 				const vshShadeX: number[] = [];
 				const vshShadeY: number[] = [];
@@ -4022,20 +4266,40 @@
 					if (rfRaw === null || rfRaw === undefined || !Number.isFinite(Number(rfRaw)))
 						return;
 					const rf = Number(rfRaw);
+					const fName = rtFaciesArr?.[i] ?? null;
+					const fRank = rtFaciesCodeArr?.[i] ?? null;
 					{
 						if (!grouped.has(rf))
-							grouped.set(rf, { x: [], y: [], wells: [], vsh: [] });
+							grouped.set(rf, { x: [], y: [], wells: [], vsh: [], facies: [] });
 						const g = grouped.get(rf)!;
 						g.x.push(p);
 						g.y.push(k);
 						g.wells.push(wn);
 						g.vsh.push(vv);
+						g.facies.push(fName ? `${fRank ?? '?'}: ${fName}` : null);
+						if (shadeByFacies) {
+							const fk = fName ? `${fRank ?? 9999}__${fName}` : '__unlabelled';
+							const fl = fName ? `${fRank ?? '?'}: ${fName}` : 'Unlabelled';
+							if (!groupedByFacies.has(fk)) {
+								groupedByFacies.set(fk, {
+									rank: fRank ?? 9999,
+									label: fl,
+									x: [],
+									y: [],
+									txt: []
+								});
+							}
+							const fg = groupedByFacies.get(fk)!;
+							fg.x.push(p);
+							fg.y.push(k);
+							fg.txt.push(`${wn} · Facies: ${fl} · DRT ${rf}`);
+						}
 						if (shadeByVshale && vv !== null && Number.isFinite(vv)) {
 							vshShadeX.push(p);
 							vshShadeY.push(k);
 							vshShadeC.push(Number(vv));
 							vshShadeMeta.push(
-								`${wn} · DRT ${rf} · ${vshColLbl}: ${Number(vv).toFixed(3)}`
+								`${wn} · DRT ${rf}${fName ? ` · Facies: ${fName}` : ''} · ${vshColLbl}: ${Number(vv).toFixed(3)}`
 							);
 						}
 					}
@@ -4054,7 +4318,28 @@
 				const poroLbl = (mwSource as any)?.poro_label ?? (mwIsCore ? 'CPORE' : activeMwLogPoro);
 				const permLbl = (mwSource as any)?.perm_label ?? (mwIsCore ? 'CPERM' : 'PERM');
 
-				if (shadeByVshale && vshShadeX.length > 0) {
+				if (shadeByFacies && groupedByFacies.size > 0) {
+					const sortedFac = [...groupedByFacies.entries()].sort(([, a], [, b]) => {
+						if (a.rank !== b.rank) return a.rank - b.rank;
+						return a.label.localeCompare(b.label);
+					});
+					for (const [fk, fg] of sortedFac) {
+						traces.push({
+							type: 'scatter',
+							mode: 'markers',
+							name: fg.label,
+							x: fg.x,
+							y: fg.y,
+							text: fg.txt,
+							marker: {
+								size: hasPermFits ? 5 : 6,
+								color: fk === '__unlabelled' ? '#CBD5E1' : getRockTypeColor(fg.rank),
+								opacity: fk === '__unlabelled' ? 0.45 : hasPermFits ? 0.65 : 0.88
+							},
+							hovertemplate: `%{text}<br>${poroLbl}: %{x:.3f}<br>${permLbl}: %{y:.2f} mD<extra></extra>`
+						});
+					}
+				} else if (shadeByVshale && vshShadeX.length > 0) {
 					baseLayout.margin = { ...baseLayout.margin, t: 42, r: 52 };
 					traces.push({
 						type: 'scatter',
@@ -4113,11 +4398,14 @@
 									: `DRT ${rf} (${poroLbl}/${permLbl})`,
 							x: g.x,
 							y: g.y,
-							text: g.wells.map((w, idx) =>
-								g.vsh[idx] !== null && Number.isFinite(g.vsh[idx])
-									? `${w} (${vshColLbl}=${Number(g.vsh[idx]).toFixed(2)})`
-									: w
-							),
+							text: g.wells.map((w, idx) => {
+								const parts = [w];
+								if (g.facies[idx]) parts.push(`Facies=${g.facies[idx]}`);
+								if (g.vsh[idx] !== null && Number.isFinite(g.vsh[idx])) {
+									parts.push(`${vshColLbl}=${Number(g.vsh[idx]).toFixed(2)}`);
+								}
+								return parts.join(' · ');
+							}),
 							marker: {
 								size: hasPermFits ? 5 : 6,
 								color: getRockTypeColor(rf),
@@ -11423,7 +11711,7 @@
 			</div>
 		{:else if effectiveMode === 'phi-k' && workbench.scope === 'multi-well' && (workbench.multiWellStep === 'rock-typing' || workbench.multiWellStep === 'rt-classifier')}
 			<div class="flex items-center gap-1">
-				{#each [['phi-k', 'Φ–K'], ['vsh-k', 'Vsh–K'], ['neuden-vsh', 'ΦN–ρb'], ['lorenz', 'Lorenz'], ['gmm', 'GMM / BIC'], ['carbonate', 'Φ_sec Vug'], ['classifier', 'ML Matrix']] as [rvKey, rvLbl]}
+				{#each [['phi-k', 'Φ–K'], ['vsh-k', 'Vsh–K'], ['neuden-vsh', 'ΦN–ρb'], ['lorenz', 'Lorenz'], ['gmm', 'GMM / BIC'], ['carbonate', 'Φ_sec Vug'], ['classifier', 'ML Matrix'], ['facies', 'Facies QC']] as [rvKey, rvLbl]}
 					<button
 						type="button"
 						onclick={() => (projectData.rockTypingPlotView = rvKey as any)}
@@ -11468,18 +11756,33 @@
 					</div>
 				{/if}
 				{#if projectData.rockTypingPlotView === 'phi-k' || projectData.rockTypingPlotView === 'neuden-vsh'}
+					{@const hasFaciesShade = Boolean(
+						projectData.rockTypingResult?.diagnostics?.facies_comparison?.has_facies
+					)}
 					<button
 						type="button"
-						title="Toggle point shading between Discrete Rock Types and continuous Vshale gradient"
-						onclick={() =>
-							(projectData.rockTypingColorBy =
-								projectData.rockTypingColorBy === 'vshale' ? 'drt' : 'vshale')}
+						title="Cycle point shading between Discrete Rock Types, Vshale gradient, and Geological Facies"
+						onclick={() => {
+							if (projectData.rockTypingColorBy === 'drt') {
+								projectData.rockTypingColorBy = 'vshale';
+							} else if (projectData.rockTypingColorBy === 'vshale') {
+								projectData.rockTypingColorBy = hasFaciesShade ? 'facies' : 'drt';
+							} else {
+								projectData.rockTypingColorBy = 'drt';
+							}
+						}}
 						class="ml-0.5 h-5 rounded-xs border px-1.5 text-[10px] font-semibold transition-colors {projectData.rockTypingColorBy ===
-						'vshale'
-							? 'border-amber-500 bg-amber-50 text-amber-900'
-							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+						'facies'
+							? 'border-emerald-500 bg-emerald-50 text-emerald-900'
+							: projectData.rockTypingColorBy === 'vshale'
+								? 'border-amber-500 bg-amber-50 text-amber-900'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
 					>
-						{projectData.rockTypingColorBy === 'vshale' ? 'Shade: Vsh' : 'Shade: DRT'}
+						{projectData.rockTypingColorBy === 'facies'
+							? 'Shade: Facies'
+							: projectData.rockTypingColorBy === 'vshale'
+								? 'Shade: Vsh'
+								: 'Shade: DRT'}
 					</button>
 				{/if}
 			</div>

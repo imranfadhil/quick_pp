@@ -2117,12 +2117,14 @@ def _get_merged_dataframe_sync(
                     raw_surveys_df = pd.DataFrame()
                 rca_rows = session.execute(
                     text("""
-                        SELECT cs.depth, cs.sample_name, UPPER(cm.property_name) AS prop, cm.value
+                        SELECT cs.depth, cs.sample_name, cs.facies, UPPER(cm.property_name) AS prop, cm.value
                         FROM core_samples cs
-                        JOIN core_measurements cm ON cm.sample_id = cs.sample_id
+                        LEFT JOIN core_measurements cm
+                          ON cm.sample_id = cs.sample_id
+                         AND cm.value IS NOT NULL
+                         AND UPPER(cm.property_name) IN ('POR', 'CPORE', 'POROSITY', 'PERM', 'CPERM', 'PERMEABILITY')
                         WHERE cs.well_id = :wid
-                          AND cm.value IS NOT NULL
-                          AND UPPER(cm.property_name) IN ('POR', 'CPORE', 'POROSITY', 'PERM', 'CPERM', 'PERMEABILITY')
+                          AND (cm.measurement_id IS NOT NULL OR (cs.facies IS NOT NULL AND TRIM(cs.facies) != ''))
                         ORDER BY cs.depth
                     """),
                     {"wid": well.well_id},
@@ -2257,25 +2259,41 @@ def _get_merged_dataframe_sync(
                     merged[target_c] = vals
 
             core_rows_by_depth: Dict[float, Dict[str, Any]] = {}
-            for dval, sname, prop_up, raw_val in rca_rows:
-                if dval is None or raw_val is None:
+            for dval, sname, facies_raw, prop_up, raw_val in rca_rows:
+                if dval is None:
                     continue
                 try:
                     d_float = float(dval)
-                    val = float(raw_val)
                 except (TypeError, ValueError):
                     continue
                 row_entry = core_rows_by_depth.setdefault(
                     d_float,
                     {"depth": d_float, "core_sample_name": sname},
                 )
-                if prop_up in ("POR", "CPORE", "POROSITY") and "cpore" not in row_entry:
-                    row_entry["cpore"] = val / 100.0 if val > 1.0 else val
-                elif (
-                    prop_up in ("PERM", "CPERM", "PERMEABILITY")
-                    and "cperm" not in row_entry
-                ):
-                    row_entry["cperm"] = val
+                if facies_raw is not None:
+                    f_str = str(facies_raw).strip()
+                    if (
+                        f_str
+                        and f_str.lower() not in ("nan", "none")
+                        and "core_facies" not in row_entry
+                    ):
+                        row_entry["core_facies"] = f_str
+                if raw_val is not None:
+                    try:
+                        val = float(raw_val)
+                    except (TypeError, ValueError):
+                        val = None
+                    if val is not None:
+                        if (
+                            prop_up in ("POR", "CPORE", "POROSITY")
+                            and "cpore" not in row_entry
+                        ):
+                            row_entry["cpore"] = val / 100.0 if val > 1.0 else val
+                        elif (
+                            prop_up in ("PERM", "CPERM", "PERMEABILITY")
+                            and "cperm" not in row_entry
+                        ):
+                            row_entry["cperm"] = val
 
             if core_rows_by_depth:
                 core_df = (
@@ -2288,6 +2306,8 @@ def _get_merged_dataframe_sync(
                 )
                 if "core_sample_name" in mapped_core:
                     merged["core_sample_name"] = mapped_core["core_sample_name"]
+                if "core_facies" in mapped_core:
+                    merged["core_facies"] = mapped_core["core_facies"]
                 for c_col in ("cpore", "cperm"):
                     if c_col in mapped_core:
                         s_mapped = pd.Series(

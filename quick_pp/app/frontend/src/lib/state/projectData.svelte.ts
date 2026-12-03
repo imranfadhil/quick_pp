@@ -123,7 +123,10 @@ const ROCK_TYPING_PARAM_KEYS = [
 	'drtIncludeNonReservoir',
 	'drtNonResPhitCutoff',
 	'drtNonResVshCutoff',
-	'drtNonResPermCutoff'
+	'drtNonResPermCutoff',
+	'faciesRankMap',
+	'faciesAutoRankBy',
+	'saveCoreFaciesCode'
 ] as const;
 
 const RT_CLASSIFIER_PARAM_KEYS = [
@@ -138,7 +141,10 @@ const RT_CLASSIFIER_PARAM_KEYS = [
 	'drtIncludeNonReservoir',
 	'drtNonResPhitCutoff',
 	'drtNonResVshCutoff',
-	'drtNonResPermCutoff'
+	'drtNonResPermCutoff',
+	'faciesRankMap',
+	'faciesAutoRankBy',
+	'saveCoreFaciesCode'
 ] as const;
 
 export interface ProjectListItem {
@@ -348,7 +354,7 @@ export interface PermTransformFitEntry {
 }
 export type DrtMethod = 'fzi' | 'winland' | 'lucia' | 'vshale';
 export type DrtVshCurve = 'auto' | 'VSHALE' | 'VCLAY' | 'VSH_GR' | 'VSH_DN';
-export type RockTypingColorBy = 'drt' | 'vshale';
+export type RockTypingColorBy = 'drt' | 'vshale' | 'facies';
 export type DrtCutoffMethod = 'gmm' | 'lorenz' | 'kmeans';
 export type GmmCriterion = 'combined' | 'bic' | 'silhouette';
 export type RockTypingPlotView =
@@ -358,7 +364,8 @@ export type RockTypingPlotView =
 	| 'lorenz'
 	| 'gmm'
 	| 'carbonate'
-	| 'classifier';
+	| 'classifier'
+	| 'facies';
 export type DrtClassifierModel = 'random_forest' | 'extra_trees' | 'gradient_boosting';
 export type DrtPropagationMode = 'cutoff_only' | 'fill_missing' | 'full_ml';
 export type DrtFeatureKey =
@@ -448,6 +455,9 @@ class ProjectDataState {
 	drtNonResPhitCutoff = $state<number>(0.05);
 	drtNonResVshCutoff = $state<number>(0.50);
 	drtNonResPermCutoff = $state<number>(0.01);
+	faciesRankMap = $state<Record<string, number>>({});
+	faciesAutoRankBy = $state<'fzi' | 'perm'>('fzi');
+	saveCoreFaciesCode = $state<boolean>(false);
 	rtSavedModelsStatus = $state.raw<{
 		has_saved_models: boolean;
 		count: number;
@@ -575,6 +585,9 @@ class ProjectDataState {
 		litho_endpoints?: Record<string, any> | null;
 		well_names: string[];
 		depths: number[];
+		zones?: (string | null)[];
+		facies?: (string | null)[];
+		facies_codes?: (number | null)[];
 		phit: number[];
 		perm: number[];
 		vsh?: (number | null)[];
@@ -3488,12 +3501,17 @@ class ProjectDataState {
 					v !== null && v !== undefined && Number.isFinite(v) ? v : null
 				);
 
-				// Map core-depth indicator curves (FZI, R35, RFN) onto the full-log depth array
+				// Map core-depth indicator curves (FZI, R35, RFN, CORE_FACIES_CODE) onto the full-log depth array
 				const keyOf = (wn: string, d: number | null) =>
 					`${wn}__${d !== null ? Math.round(d * 10000) : 'nan'}`;
 				const coreMap = new Map<
 					string,
-					{ fzi: number | null; r35: number | null; rfn: number | null }
+					{
+						fzi: number | null;
+						r35: number | null;
+						rfn: number | null;
+						faciesCode: number | null;
+					}
 				>();
 				for (let i = 0; i < rt.well_names.length; i++) {
 					const wn = rt.well_names[i];
@@ -3501,15 +3519,21 @@ class ProjectDataState {
 					const fziV = rt.fzi?.[i];
 					const r35V = rt.r35?.[i];
 					const rfnV = rt.rfn?.[i];
+					const fcV = rt.facies_codes?.[i];
 					coreMap.set(keyOf(wn, d), {
 						fzi: fziV !== null && fziV !== undefined && Number.isFinite(fziV) ? fziV : null,
 						r35: r35V !== null && r35V !== undefined && Number.isFinite(r35V) ? r35V : null,
-						rfn: rfnV !== null && rfnV !== undefined && Number.isFinite(rfnV) ? rfnV : null
+						rfn: rfnV !== null && rfnV !== undefined && Number.isFinite(rfnV) ? rfnV : null,
+						faciesCode:
+							fcV !== null && fcV !== undefined && Number.isFinite(fcV) ? fcV : null
 					});
 				}
 				const fziOut = wellNames.map((wn, idx) => coreMap.get(keyOf(wn, depths[idx]))?.fzi ?? null);
 				const r35Out = wellNames.map((wn, idx) => coreMap.get(keyOf(wn, depths[idx]))?.r35 ?? null);
 				const rfnOut = wellNames.map((wn, idx) => coreMap.get(keyOf(wn, depths[idx]))?.rfn ?? null);
+				const fcOut = wellNames.map(
+					(wn, idx) => coreMap.get(keyOf(wn, depths[idx]))?.faciesCode ?? null
+				);
 
 				curves = {
 					ROCK_FLAG: rfOut
@@ -3520,6 +3544,9 @@ class ProjectDataState {
 				if (fziOut.some((v) => v !== null)) curves['FZI'] = fziOut;
 				if (r35Out.some((v) => v !== null)) curves['R35'] = r35Out;
 				if (rfnOut.some((v) => v !== null)) curves['RFN'] = rfnOut;
+				if (this.saveCoreFaciesCode && fcOut.some((v) => v !== null)) {
+					curves['CORE_FACIES_CODE'] = fcOut;
+				}
 			} else {
 				wellNames = rt.well_names;
 				depths = rt.depths;
@@ -3550,6 +3577,15 @@ class ProjectDataState {
 				}
 				if (rt.rock_flags_ml?.length === depths.length) {
 					curves['ROCK_FLAG_ML'] = rt.rock_flags_ml.map((v) =>
+						v !== null && v !== undefined && Number.isFinite(v) ? v : null
+					);
+				}
+				if (
+					this.saveCoreFaciesCode &&
+					rt.facies_codes?.length === depths.length &&
+					rt.facies_codes.some((v) => v !== null && v !== undefined && Number.isFinite(v))
+				) {
+					curves['CORE_FACIES_CODE'] = rt.facies_codes.map((v) =>
 						v !== null && v !== undefined && Number.isFinite(v) ? v : null
 					);
 				}

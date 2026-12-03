@@ -1410,6 +1410,133 @@ def test_bundle_surfaces_and_updates_rca_facies(client_and_project, monkeypatch)
     assert by_name2["PLUG-F-2"]["facies"] is None
 
 
+def test_rock_typing_facies_ordinal_comparison_and_curve_save(
+    client_and_project, monkeypatch
+):
+    """Multi-well rock typing must rank string facies 1..N (lower=better), compute Facies vs DRT metrics, and optionally save CORE_FACIES_CODE."""
+    client, pid = client_and_project
+    from quick_pp.app.backend.services import ancillary as anc_service
+    from quick_pp.rock_type import compute_facies_drt_comparison
+
+    # 1. Unit check: many-to-one grouping + DRT 0 non-reservoir monotonic handling
+    unit_res = compute_facies_drt_comparison(
+        facies_list=["sf", "sf", "mss", "ms", "sc", "sc"],
+        rock_flags=[1, 1, 1, 2, 0, 0],
+        phit=[0.26, 0.25, 0.22, 0.16, 0.06, 0.05],
+        perm=[400.0, 320.0, 150.0, 25.0, 0.05, 0.02],
+        fzi=[6.0, 5.5, 4.0, 1.8, 0.2, 0.15],
+        facies_rank_map={"sf": 1, "mss": 1, "ms": 2, "sc": 3},
+    )
+    assert unit_res["has_facies"] is True
+    assert unit_res["rank_map"] == {"sf": 1, "mss": 1, "ms": 2, "sc": 3}
+    assert unit_res["facies_codes"] == [1, 1, 1, 2, 3, 3]
+    # DRT 0 is placed at worst ordinal rank (3) so Spearman rho is +1.0 and exact match is 100%
+    assert unit_res["metrics"]["spearman_rho"] == pytest.approx(1.0)
+    assert unit_res["metrics"]["exact_agreement_pct"] == pytest.approx(100.0)
+    assert unit_res["contingency"]["drt_labels"] == [1, 2, 0]
+
+    # 2. End-to-end API check via /rock_typing/compute
+    monkeypatch.setattr(anc_service, "get_db", ws_service.get_db)
+    monkeypatch.setattr(rt_service, "get_db", ws_service.get_db)
+    r_core = client.post(
+        f"/quick_pp/database/projects/{pid}/wells/Well-A/core_samples",
+        json={
+            "samples": [
+                {
+                    "sample_name": "P1",
+                    "depth": 1000.0,
+                    "porosity": 0.25,
+                    "permeability": 500.0,
+                    "facies": "sf",
+                },
+                {
+                    "sample_name": "P2",
+                    "depth": 1002.0,
+                    "porosity": 0.22,
+                    "permeability": 160.0,
+                    "facies": "sf",
+                },
+                {
+                    "sample_name": "P3",
+                    "depth": 1004.0,
+                    "porosity": 0.18,
+                    "permeability": 40.0,
+                    "facies": "mss",
+                },
+                {
+                    "sample_name": "P4",
+                    "depth": 1006.0,
+                    "porosity": 0.14,
+                    "permeability": 8.0,
+                    "facies": "ms",
+                },
+                {
+                    "sample_name": "P5",
+                    "depth": 1008.0,
+                    "porosity": 0.08,
+                    "permeability": 0.4,
+                    "facies": "sc",
+                },
+            ]
+        },
+    )
+    assert r_core.status_code == 200, r_core.text
+    db_service.invalidate_well_cache()
+
+    r_rt = client.post(
+        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
+        json={
+            "data_source": "core",
+            "method": "fzi",
+            "cutoffs": [0.5, 1.5, 3.0],
+            "auto_find_cutoffs": False,
+            "facies_auto_rank_by": "fzi",
+            "save": True,
+            "save_core_facies_code": True,
+        },
+    )
+    assert r_rt.status_code == 200, r_rt.text
+    body = r_rt.json()
+    fc = body["diagnostics"]["facies_comparison"]
+    assert fc["has_facies"] is True
+    assert fc["n_unique_facies"] == 4
+    assert fc["n_overlap"] == 5
+    # Auto-rank by FZI: sf (best=1) < mss (2) < ms (3) < sc (worst=4)
+    assert fc["rank_map"]["sf"] == 1
+    assert fc["rank_map"]["sc"] == 4
+    assert fc["metrics"]["spearman_rho"] is not None
+    assert fc["metrics"]["spearman_rho"] > 0.8
+    assert body["data"]["facies_codes"][0] == 1
+    assert body["data"]["facies_codes"][-1] == 4
+
+    # Manual rank override should be respected
+    r_rt_override = client.post(
+        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
+        json={
+            "data_source": "core",
+            "method": "fzi",
+            "cutoffs": [0.5, 1.5, 3.0],
+            "auto_find_cutoffs": False,
+            "facies_rank_map": {"sf": 1, "mss": 1, "ms": 2, "sc": 3},
+            "save": False,
+        },
+    )
+    assert r_rt_override.status_code == 200, r_rt_override.text
+    fc_ovr = r_rt_override.json()["diagnostics"]["facies_comparison"]
+    assert fc_ovr["rank_map"] == {"sf": 1, "mss": 1, "ms": 2, "sc": 3}
+
+    # Verify CORE_FACIES_CODE was saved to the well bundle
+    db_service.invalidate_well_cache()
+    r_bundle = client.get(f"/quick_pp/workspace/projects/{pid}/wells/Well-A/bundle")
+    assert r_bundle.status_code == 200, r_bundle.text
+    curves = r_bundle.json()["curves"]
+    assert "CORE_FACIES_CODE" in curves
+    non_null_fc = [v for v in curves["CORE_FACIES_CODE"] if v is not None]
+    assert len(non_null_fc) >= 5
+    assert min(non_null_fc) == pytest.approx(1.0)
+    assert max(non_null_fc) == pytest.approx(4.0)
+
+
 def test_end_to_end_workspace_compute_workflow(client_and_project):
     client, pid = client_and_project
 

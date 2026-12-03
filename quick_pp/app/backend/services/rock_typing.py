@@ -99,6 +99,7 @@ def _compute_fzi_data_sync(
     coal_flags_list = []
     zones_list = []
     rock_flags_list = []
+    facies_list = []
     sonic_wells = []
     tvd_wells = []
     no_tvd_wells = []
@@ -514,6 +515,22 @@ def _compute_fzi_data_sync(
             else:
                 rock_flags = [None] * len(cpore)
 
+            if "CORE_FACIES" in df.columns:
+                raw_fac_vals = df.loc[common_index, "CORE_FACIES"].tolist()
+                facies_vals = []
+                for fv in raw_fac_vals:
+                    if fv is not None and not pd.isna(fv):
+                        f_str = str(fv).strip()
+                        facies_vals.append(
+                            f_str
+                            if f_str and f_str.lower() not in ("nan", "none")
+                            else None
+                        )
+                    else:
+                        facies_vals.append(None)
+            else:
+                facies_vals = [None] * len(cpore)
+
             well_names.extend([well_name] * len(cpore))
             depths_list.extend(depths.tolist())
             tvd_list.append(tvd_s)
@@ -527,6 +544,7 @@ def _compute_fzi_data_sync(
             coal_flags_list.extend(coal_s.tolist())
             zones_list.extend(zones)
             rock_flags_list.extend(rock_flags)
+            facies_list.extend(facies_vals)
 
         if not any_non_empty_well:
             raise ValueError(f"No data for project {project_id}")
@@ -619,6 +637,7 @@ def _compute_fzi_data_sync(
             "well_names": well_names,
             "depths": depths_list,
             "rock_flags": rock_flags_list,
+            "facies": facies_list,
         }
 
 
