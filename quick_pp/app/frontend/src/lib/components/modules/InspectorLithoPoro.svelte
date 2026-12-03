@@ -3091,6 +3091,20 @@
 							{/if}
 						</div>
 					{/if}
+
+					<button
+						type="button"
+						onclick={() => {
+							workbench.crossplotTemplateOverride = 'rhob-recon-qc';
+							if (workbench.rightPaneTab === 'grid' || workbench.rightPaneTab === 'missing') {
+								workbench.rightPaneTab = 'split';
+							}
+						}}
+						title="Open the Badhole RHOB Reconstruction QC plot (Depth QC, Good-Hole Parity, Residuals) in the right pane"
+						class="h-6 w-full rounded-xs border border-amber-300 bg-white px-2 text-[10px] font-semibold text-amber-900 hover:bg-amber-100/70"
+					>
+						Open Badhole RHOB Reconstruction QC Plot →
+					</button>
 				</div>
 			{/if}
 

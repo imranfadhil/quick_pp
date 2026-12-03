@@ -9159,6 +9159,11 @@ def workspace_porosity(
             },
             persist_db=bool(req.save),
         )
+        rhob_used_s = (
+            bh_recon_curves["RHOB_DEN_CORR"]
+            if "RHOB_DEN_CORR" in bh_recon_curves
+            else rhob
+        )
         return {
             "well_name": well_name,
             "method": req.method,
@@ -9172,6 +9177,10 @@ def workspace_porosity(
             "badhole_rhob_summary": badhole_rhob_summary,
             "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
             "rho_fl_pre_hc_rerouted": rho_fl_pre_hc_rerouted,
+            "rhob_used": _sanitize_for_json(
+                pd.to_numeric(rhob_used_s, errors="coerce").tolist()
+            ),
+            "coal_mask": coal_mask.fillna(False).astype(bool).tolist(),
             "stats": {
                 "PHIT": _curve_summary_stats(phit_s),
                 "PHIE": _curve_summary_stats(phie_s),
@@ -9226,6 +9235,21 @@ def workspace_porosity_comparison(
         curves: Dict[str, Any] = {}
         errors: Dict[str, str] = {}
         rhom: Optional[List[Any]] = None
+        rhob_used: Optional[List[Any]] = None
+        coal_mask_out: Optional[List[bool]] = None
+        rhob_raw_col = (
+            "RHOB_ORI"
+            if "RHOB_ORI" in baseline.columns
+            and pd.to_numeric(baseline["RHOB_ORI"], errors="coerce").notna().any()
+            else ("RHOB" if "RHOB" in baseline.columns else None)
+        )
+        rhob_raw = (
+            _sanitize_for_json(
+                pd.to_numeric(baseline[rhob_raw_col], errors="coerce").tolist()
+            )
+            if rhob_raw_col is not None
+            else None
+        )
         # Continuous rho_fl engine diagnostics are QC outputs, not well-log curves.
         # They are surfaced only in the porosity comparison plot.
         rho_fl_diagnostics: Dict[str, Any] = {}
@@ -9240,8 +9264,12 @@ def workspace_porosity_comparison(
                     req.model_copy(update={"method": method, "save": False}),
                 )
                 curves[method] = result["data"]["PHIT"]
-                if rhom is None:
+                if rhom is None or method == active_method:
                     rhom = result["data"].get("RHOM")
+                if rhob_used is None or method == active_method:
+                    rhob_used = result.get("rhob_used")
+                if coal_mask_out is None or method == active_method:
+                    coal_mask_out = result.get("coal_mask")
                 if not rho_fl_diagnostics or method == active_method:
                     for name in (
                         "RHO_FL",
@@ -9265,6 +9293,9 @@ def workspace_porosity_comparison(
             "errors": errors,
             "rhom": rhom,
             "rho_fluid": float(req.fluid_point[1]),
+            "rhob_raw": rhob_raw,
+            "rhob_used": rhob_used,
+            "coal_mask": coal_mask_out,
             "rho_fl_diagnostics": _sanitize_for_json(rho_fl_diagnostics),
         }
     except ValueError as exc:
@@ -10007,9 +10038,7 @@ def workspace_saturation(
             if float(req.m_slope) != 0.0 or req.b_intercept is not None:
                 vcl_over_phi = vclay[ws_mask].to_numpy(dtype=float) / phi_ws
                 base_m = (
-                    float(req.b_intercept)
-                    if req.b_intercept is not None
-                    else m_base_ws
+                    float(req.b_intercept) if req.b_intercept is not None else m_base_ws
                 )
                 m_star_arr = np.clip(
                     float(req.m_slope) * vcl_over_phi + base_m, 1.0, 4.0

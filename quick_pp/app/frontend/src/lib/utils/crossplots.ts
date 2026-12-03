@@ -18,6 +18,7 @@ export type CrossplotId =
 	| 'curve-depth'
 	| 'depth-alignment-qc'
 	| 'env-corr-qc'
+	| 'rhob-recon-qc'
 	| 'hc-corr-qc'
 	| 'temp-pressure'
 	| 'enhanced-vs-raw'
@@ -79,6 +80,11 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 		id: 'env-corr-qc',
 		label: 'Borehole Env Correction QC',
 		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'] }
+	},
+	{
+		id: 'rhob-recon-qc',
+		label: 'Badhole RHOB Reconstruction QC',
+		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc', 'litho-poro'] }
 	},
 	{
 		id: 'temp-pressure',

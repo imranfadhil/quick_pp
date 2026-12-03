@@ -1,6 +1,7 @@
 import { resolveCrossplot, type CrossplotContext, type CrossplotId } from '../utils/crossplots';
 import type { EnvQcTrackFilter, EnvQcViewMode } from '../utils/envCorrQc';
 import type { HcQcImpactTrack, HcQcSummaryTab, HcQcViewMode } from '../utils/hcCorrQc';
+import type { RhobReconQcImpactTrack, RhobReconQcViewMode } from '../utils/rhobReconQc';
 import type { DepthAlignViewMode } from '../utils/depthAlignmentQc';
 import type { PressureDisplayUnit, TempDisplayUnit } from '../utils/tempPressureProfile';
 import { normalizeAndSortOverrides } from '../utils/manualOverrides';
@@ -928,6 +929,10 @@ class WorkbenchState {
 	hcQcImpactTrack = $state<HcQcImpactTrack>('phit');
 	hcQcShowFluidProps = $state<boolean>(false);
 	hcQcSummaryTab = $state<HcQcSummaryTab>('curves');
+
+	/** Controls for the 'rhob-recon-qc' Badhole RHOB Reconstruction QC view. */
+	rhobReconQcViewMode = $state<RhobReconQcViewMode>('depth');
+	rhobReconQcImpactTrack = $state<RhobReconQcImpactTrack>('phit');
 
 	/** Display units for the 'temp-pressure' Temperature & Pressure Profile plot. */
 	tempPlotUnit = $state<TempDisplayUnit>('degC');

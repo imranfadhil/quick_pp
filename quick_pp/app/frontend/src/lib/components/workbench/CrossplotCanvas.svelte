@@ -41,6 +41,11 @@
 		resolveHcQcFiltrate,
 		type HcQcParamsInput
 	} from '$lib/utils/hcCorrQc';
+	import {
+		buildRhobReconQcPlot,
+		computeRhobReconQcSummary,
+		type RhobReconQcParamsInput
+	} from '$lib/utils/rhobReconQc';
 	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
 	import {
 		CARBONATE_M_MODEL_IDS,
@@ -216,6 +221,10 @@
 				return traces.length > 0
 					? null
 					: 'No borehole or sensor log curves available in the current depth and zone selection.';
+			case 'rhob-recon-qc':
+				return traces.length > 0
+					? null
+					: 'No RHOB log curve available in the current depth and zone selection.';
 			case 'hc-corr-qc':
 				return traces.length > 0
 					? null
@@ -1013,6 +1022,21 @@
 			});
 			hcPlot.layout.uirevision = `hc-corr-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.hcQcViewMode}-${workbench.hcQcImpactTrack}-${workbench.hcQcShowFluidProps}-${workbench.lithoParams.logCorrectionMode}-${workbench.lithoParams.hcCorrectionMethod}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 			return { traces: hcPlot.traces, layout: hcPlot.layout };
+		}
+
+		if (effectiveMode === 'rhob-recon-qc') {
+			const reconPlot = buildRhobReconQcPlot({
+				curves: wellData.curves,
+				depthsMeters: deptAll,
+				indices,
+				depthUnit: depthDisplay.unit,
+				viewMode: workbench.rhobReconQcViewMode,
+				impactTrack: workbench.rhobReconQcImpactTrack,
+				params: buildRhobReconQcParams(),
+				coreSamples: wellData.coreSamples
+			});
+			reconPlot.layout.uirevision = `rhob-recon-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.rhobReconQcViewMode}-${workbench.rhobReconQcImpactTrack}-${workbench.badholeRhobParams.method}-${workbench.lithoParams.badholeRhobMethod}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
+			return { traces: reconPlot.traces, layout: reconPlot.layout };
 		}
 
 		if (effectiveMode === 'enhanced-vs-raw') {
@@ -9951,6 +9975,24 @@
 			void workbench.projectId;
 			void workbench.wellId;
 			void wellData.wellLoadGeneration;
+		} else if (mode === 'rhob-recon-qc') {
+			void wellData.curves;
+			void wellData.coreSamples;
+			void depthDisplay.unit;
+			void workbench.rhobReconQcViewMode;
+			void workbench.rhobReconQcImpactTrack;
+			void workbench.badholeRhobParams.method;
+			void workbench.lithoParams.badholeRhobMethod;
+			void workbench.lithoParams.badholeTreatment;
+			void workbench.lithoParams.drySandRhob;
+			void workbench.lithoParams.dryCalcRhob;
+			void workbench.lithoParams.dryDoloRhob;
+			void workbench.lithoParams.fluidRhob;
+			void workbench.envCorrParams.useEnvCorrected;
+			void workbench.enhanceParams.useEnhancedLogs;
+			void workbench.projectId;
+			void workbench.wellId;
+			void wellData.wellLoadGeneration;
 		} else if (mode === 'hc-corr-qc') {
 			void wellData.curves;
 			void wellData.coreSamples;
@@ -10624,6 +10666,41 @@
 	);
 
 	let showHcQcChecks = $state(false);
+	let showRhobReconQcChecks = $state(false);
+
+	function buildRhobReconQcParams(): RhobReconQcParamsInput {
+		const lp = workbench.lithoParams;
+		const rhoMa =
+			lp.model === 'carbonate'
+				? lp.carbonateModel === 'single' && lp.carbonateType === 'dolostone'
+					? lp.dryDoloRhob
+					: lp.dryCalcRhob
+				: lp.drySandRhob;
+		const activeMethod =
+			workbench.singleWellStep === 'qaqc'
+				? workbench.badholeRhobParams.method
+				: lp.badholeRhobMethod;
+		return {
+			method: activeMethod,
+			rhoMa,
+			rhoFl: lp.fluidRhob,
+			useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
+			useEnhancedLogs: workbench.enhanceParams.useEnhancedLogs,
+			bitsizeDefault: workbench.badholeParams.bitsizeDefault
+		};
+	}
+
+	let rhobReconQcSummary = $derived.by(() =>
+		effectiveMode === 'rhob-recon-qc'
+			? computeRhobReconQcSummary(
+					wellData.curves,
+					wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
+					wellData.visibleIndices,
+					buildRhobReconQcParams(),
+					wellData.coreSamples
+				)
+			: null
+	);
 
 	let hcQcSummary = $derived.by(() =>
 		effectiveMode === 'hc-corr-qc'
@@ -10915,6 +10992,55 @@
 					>
 						Rw · Rmf · Rm
 					</button>
+				{/if}
+			</div>
+		{/if}
+
+		{#if effectiveMode === 'rhob-recon-qc'}
+			<div class="flex flex-wrap items-center gap-1">
+				<div
+					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+				>
+					{#each [
+						['depth', 'Depth QC', '4-track depth strip: Borehole/Guards · Predictors · RHOB Raw/Syn/Reconstructed · Impact'],
+						['parity', 'Good-Hole Parity', '2D Measured RHOB vs. Synthetic RHOB_SYN in gauge hole (colored by GR) + badhole overlay'],
+						['residuals', 'Residuals', 'Zero-centered depth residual & badhole recovery plus ΔRHOB vs. DCALI washout scaling']
+					] as [mKey, mLbl, mTip]}
+						<button
+							type="button"
+							title={mTip}
+							onclick={() =>
+								(workbench.rhobReconQcViewMode = mKey as 'depth' | 'parity' | 'residuals')}
+							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcViewMode ===
+							mKey
+								? 'bg-amber-600 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{mLbl}
+						</button>
+					{/each}
+				</div>
+				{#if workbench.rhobReconQcViewMode === 'depth'}
+					<div
+						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					>
+						{#each [
+							['phit', 'PHID · Core', 'Track 4: Apparent density porosity (Raw vs. Reconstructed) + Core CPORE'],
+							['delta', 'ΔRHOB', 'Track 4: Zero-centered good-hole residual and badhole ΔRHOB recovery']
+						] as [iKey, iLbl, iTip]}
+							<button
+								type="button"
+								title={iTip}
+								onclick={() => (workbench.rhobReconQcImpactTrack = iKey as 'phit' | 'delta')}
+								class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcImpactTrack ===
+								iKey
+									? 'bg-teal-700 font-semibold text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{iLbl}
+							</button>
+						{/each}
+					</div>
 				{/if}
 			</div>
 		{/if}
@@ -11698,6 +11824,126 @@
 				{/if}
 			{/if}
 		</div>
+	{/if}
+
+	{#if effectiveMode === 'rhob-recon-qc' && rhobReconQcSummary && rhobReconQcSummary.totalSamples > 0}
+		<div
+			class="mono-num flex shrink-0 flex-wrap items-center justify-between gap-x-2.5 gap-y-1 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
+		>
+			<div class="flex flex-wrap items-center gap-x-2.5 text-slate-700">
+				<span class="rounded-xs border border-amber-200 bg-amber-50 px-1.5 py-0 font-sans text-[9.5px] font-semibold text-amber-900">
+					Badhole RHOB QC
+				</span>
+				<span>
+					Reconstructed: <strong class="text-amber-800">{rhobReconQcSummary.reconstructedCount}</strong>
+					({rhobReconQcSummary.reconstructedPct}%)
+				</span>
+				{#if rhobReconQcSummary.goodHoleRmse !== null}
+					<span>
+						Blind RMSE:
+						<strong
+							class={rhobReconQcSummary.goodHoleRmse <= 0.06
+								? 'text-emerald-700'
+								: rhobReconQcSummary.goodHoleRmse <= 0.12
+									? 'text-amber-700'
+									: 'text-red-700'}
+						>
+							{rhobReconQcSummary.goodHoleRmse.toFixed(3)}
+						</strong> g/cc
+					</span>
+				{/if}
+				{#if rhobReconQcSummary.goodHoleR2 !== null}
+					<span>
+						R²:
+						<strong
+							class={rhobReconQcSummary.goodHoleR2 >= 0.6
+								? 'text-emerald-700'
+								: rhobReconQcSummary.goodHoleR2 >= 0.3
+									? 'text-amber-700'
+									: 'text-red-700'}
+						>
+							{rhobReconQcSummary.goodHoleR2.toFixed(2)}
+						</strong>
+					</span>
+				{/if}
+				{#if rhobReconQcSummary.goodHoleBias !== null}
+					<span>
+						Bias:
+						<strong class={Math.abs(rhobReconQcSummary.goodHoleBias) <= 0.02 ? 'text-slate-800' : 'text-amber-700'}>
+							{rhobReconQcSummary.goodHoleBias >= 0 ? '+' : ''}{rhobReconQcSummary.goodHoleBias.toFixed(3)}
+						</strong>
+					</span>
+				{/if}
+				{#if rhobReconQcSummary.meanDrhob !== null}
+					<span class="text-blue-800">
+						Mean Δρb: <strong>{rhobReconQcSummary.meanDrhob >= 0 ? '+' : ''}{rhobReconQcSummary.meanDrhob.toFixed(3)}</strong>
+					</span>
+				{/if}
+				{#if rhobReconQcSummary.meanDphit !== null}
+					<span class="text-teal-800">
+						ΔΦD: <strong>{rhobReconQcSummary.meanDphit >= 0 ? '+' : ''}{(rhobReconQcSummary.meanDphit * 100).toFixed(1)} p.u.</strong>
+					</span>
+				{/if}
+			</div>
+			{#if !rhobReconQcSummary.hasReconstructed}
+				<span
+					class="rounded-xs border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-sans text-[9.5px] font-medium text-amber-900"
+				>
+					Raw preview — run Badhole RHOB Reconstruction in QAQC or Litho/Poro
+				</span>
+			{:else}
+				<div class="flex flex-wrap items-center gap-x-2 text-[9.5px]">
+					{#if rhobReconQcSummary.coreCount > 0 && rhobReconQcSummary.coreRmseRaw !== null && rhobReconQcSummary.coreRmseRecon !== null}
+						<span class="text-slate-700">
+							Core RMSE: <strong>{rhobReconQcSummary.coreRmseRaw.toFixed(3)}</strong> →
+							<strong
+								class={rhobReconQcSummary.coreRmseRecon <= rhobReconQcSummary.coreRmseRaw
+									? 'text-emerald-700'
+									: 'text-amber-700'}
+							>
+								{rhobReconQcSummary.coreRmseRecon.toFixed(3)}
+							</strong>
+						</span>
+					{/if}
+					{#if rhobReconQcSummary.assertions.length > 0}
+						<button
+							type="button"
+							onclick={() => (showRhobReconQcChecks = !showRhobReconQcChecks)}
+							title="Expand/collapse individual badhole RHOB reconstruction QC checks"
+							class="cursor-pointer rounded-xs border px-1.5 py-0 font-sans font-semibold transition-colors {rhobReconQcSummary.failCount > 0
+								? 'border-red-200 bg-red-50 text-red-800 hover:bg-red-100'
+								: rhobReconQcSummary.warnCount > 0
+									? 'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100'
+									: 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'}"
+						>
+							QC: {rhobReconQcSummary.passCount}/{rhobReconQcSummary.assertions.length} Pass{#if rhobReconQcSummary.warnCount > 0} · {rhobReconQcSummary.warnCount} Warn{/if}{#if rhobReconQcSummary.failCount > 0} · {rhobReconQcSummary.failCount} Fail{/if} {showRhobReconQcChecks ? '▴' : '▾'}
+						</button>
+					{/if}
+				</div>
+			{/if}
+		</div>
+		{#if showRhobReconQcChecks && rhobReconQcSummary.assertions.length > 0}
+			<div
+				class="flex shrink-0 flex-wrap items-start gap-x-3 gap-y-1 border-b border-[var(--border-hairline)] bg-white px-2.5 py-1.5 text-[9.5px]"
+			>
+				{#each rhobReconQcSummary.assertions as chk (chk.id)}
+					<div class="flex items-start gap-1 leading-snug">
+						<span
+							class="mt-0.5 shrink-0 rounded-xs px-1 py-0 text-[8.5px] font-bold uppercase {chk.status === 'pass'
+								? 'bg-emerald-100 text-emerald-800'
+								: chk.status === 'warn'
+									? 'bg-amber-100 text-amber-900'
+									: 'bg-red-100 text-red-800'}"
+						>
+							{chk.status}
+						</span>
+						<span class="text-slate-700">
+							<strong class="text-slate-900">{chk.label}:</strong> {chk.detail}
+						</span>
+					</div>
+				{/each}
+			</div>
+		{/if}
 	{/if}
 
 	{#if effectiveMode === 'hc-corr-qc' && hcQcSummary && hcQcSummary.totalSamples > 0}
