@@ -2421,7 +2421,34 @@ def _get_merged_dataframe_sync(
             if has_valid_tvdss:
                 s_tvdss_chk = pd.to_numeric(merged["tvdss"], errors="coerce")
                 if (s_tvdss_chk.dropna() < 0).mean() > 0.8:
-                    merged["tvdss"] = s_tvdss_chk.abs()
+                    merged["tvdss"] = -s_tvdss_chk
+
+            if has_valid_tvd:
+                s_tvd_chk = pd.to_numeric(merged["tvd"], errors="coerce")
+                if (s_tvd_chk.dropna() < 0).mean() > 0.8:
+                    # Stored TVD is negative-down (commonly derived before sign normalization
+                    # from negative-convention subsea TVDSS). Prefer survey TVD, then positive
+                    # TVDSS + DF elevation, else negate to positive-down.
+                    tvd_from_survey = (
+                        _compute_tvd_from_survey(
+                            merged["depth"].to_numpy(dtype=float), raw_surveys_df
+                        )
+                        if isinstance(raw_surveys_df, pd.DataFrame)
+                        and not raw_surveys_df.empty
+                        else None
+                    )
+                    if (
+                        tvd_from_survey is not None
+                        and np.isfinite(tvd_from_survey).sum() >= 2
+                    ):
+                        merged["tvd"] = tvd_from_survey
+                    elif has_valid_tvdss:
+                        merged["tvd"] = (
+                            pd.to_numeric(merged["tvdss"], errors="coerce")
+                            + df_elev_val
+                        )
+                    else:
+                        merged["tvd"] = -s_tvd_chk
 
             if (
                 not has_valid_tvd

@@ -1259,7 +1259,8 @@ class Well(object):
         if merged_df.empty:
             return merge_summary
 
-        # Auto-derive TVDSS = TVD - DF_elevation (or TVD = TVDSS + DF_elevation) when TVD or TVDSS is present
+        # Auto-derive TVDSS = TVD - DF_elevation (or TVD = TVDSS + DF_elevation) when TVD or TVDSS is present.
+        # Normalize negative-down / negative-subsea conventions to positive-down first so derived TVD stays positive-down.
         df_elev_val = (
             las.extract_well_df_elevation(
                 self.header_data,
@@ -1276,6 +1277,19 @@ class Well(object):
             "TVDSS" in merged_df.columns
             and pd.to_numeric(merged_df["TVDSS"], errors="coerce").notna().any()
         )
+        if has_tvdss_col:
+            s_tvdss_norm = pd.to_numeric(merged_df["TVDSS"], errors="coerce")
+            if (s_tvdss_norm.dropna() < 0).mean() > 0.8:
+                merged_df["TVDSS"] = -s_tvdss_norm
+        if has_tvd_col:
+            s_tvd_norm = pd.to_numeric(merged_df["TVD"], errors="coerce")
+            if (s_tvd_norm.dropna() < 0).mean() > 0.8:
+                merged_df["TVD"] = (
+                    pd.to_numeric(merged_df["TVDSS"], errors="coerce")
+                    + float(df_elev_val)
+                    if has_tvdss_col
+                    else -s_tvd_norm
+                )
         appended_list = list(merge_summary.get("appended_curves") or [])
         if has_tvd_col and not has_tvdss_col:
             merged_df["TVDSS"] = pd.to_numeric(
