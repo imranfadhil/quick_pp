@@ -4,8 +4,13 @@ import {
 	buildEnvCorrQcPlot,
 	computeEnvCorrQcSummary,
 	decodeEnvQcReason,
+	decodeEnvQcStatus,
 	decodeInvasionProfile,
-	resolveFluidResistivities
+	parseHeaderWaterDepthMeters,
+	resolveFluidResistivities,
+	resolveHeaderRigDatum,
+	resolveHeaderSurfaceAndWaterDepth,
+	syncHeaderToEnvParams
 } from '../src/lib/utils/envCorrQc.ts';
 
 const baseParams = {
@@ -74,8 +79,43 @@ function sampleCurves() {
 test('decodeEnvQcReason and decodeInvasionProfile format bitmasks and profile codes', () => {
 	assert.equal(decodeEnvQcReason(0), 'Clean');
 	assert.equal(decodeEnvQcReason(1 + 2 + 128), 'Washout, High DRHO, Cycle Skip');
+	assert.equal(decodeEnvQcStatus(0), 'Unchanged');
+	assert.equal(decodeEnvQcStatus(1), 'Corrected');
+	assert.equal(decodeEnvQcStatus(2), 'Unreliable');
 	assert.equal(decodeInvasionProfile(2), 'HC-like (Rxo/Rt < Rmf/Rw)');
 	assert.equal(decodeInvasionProfile(0), 'Uninformative / None');
+});
+
+test('parseHeaderWaterDepthMeters and syncHeaderToEnvParams honor header datum_unit (ft and m)', () => {
+	const ftM = parseHeaderWaterDepthMeters({ water_depth: 384, datum_unit: 'ft' });
+	assert.ok(ftM !== null && Math.abs(ftM - 384 * 0.3048) < 1e-3);
+	assert.equal(parseHeaderWaterDepthMeters({ water_depth: 117, datum_unit: 'm' }), 117);
+	assert.equal(parseHeaderWaterDepthMeters({ water_depth: null, datum_unit: 'ft' }), null);
+
+	const ep = { offshore: false, waterDepth: 0 };
+	syncHeaderToEnvParams({ water_depth: 384, datum_unit: 'ft' }, ep);
+	assert.equal(ep.offshore, true);
+	assert.equal(ep.waterDepth, Number((384 * 0.3048).toFixed(2)));
+
+	syncHeaderToEnvParams({ water_depth: null, datum_unit: 'm' }, ep);
+	assert.equal(ep.offshore, false);
+	assert.equal(ep.waterDepth, 0);
+
+	// UKCS offshore conventions: GL > KB (e.g. 44-22-1 Murdoch KB=109 ft, GL=117 ft) & negative subsea GL (-255 ft)
+	const murdoch = resolveHeaderSurfaceAndWaterDepth({ kb_elev: 109, gl_elev: 117, datum_unit: 'ft' });
+	assert.equal(murdoch.offshore, true);
+	assert.equal(murdoch.waterDepth, 117);
+	assert.equal(resolveHeaderRigDatum({ df_elev: 98 }).source, 'DFE');
+	assert.ok(
+		Math.abs((parseHeaderWaterDepthMeters({ df_elev: 98, gl_elev: -255, datum_unit: 'ft' }) ?? 0) - 255 * 0.3048) <
+			1e-2
+	);
+
+	// Onshore GL <= KB stays onshore
+	const onshore = resolveHeaderSurfaceAndWaterDepth({ kb_elev: 520, gl_elev: 500, datum_unit: 'ft' });
+	assert.equal(onshore.offshore, false);
+	assert.equal(onshore.glElev, 500);
+	assert.equal(parseHeaderWaterDepthMeters({ kb_elev: 520, gl_elev: 500, datum_unit: 'ft' }), null);
 });
 
 test('resolveFluidResistivities prefers backend ENV_RM/RMF/RW and falls back cleanly for WBM vs OBM', () => {
@@ -215,6 +255,24 @@ test('buildEnvCorrQcPlot supports 3-track invasion profile mode with di, resisti
 	for (const ft of invPlot.traces.filter((t) => t.fill && t.fill !== 'none')) {
 		assert.equal(ft.fill, 'toself');
 	}
+
+	// Verify 4-curve well (RT + RM + RS + RXO + RXO_EST) shows distinct RS (shal) and RXO (raw) traces
+	const fourCurvePlot = buildEnvCorrQcPlot({
+		curves: { ...curves, RS: [7.5, 6.8, 8.2, 7.9] },
+		depthsMeters: depths,
+		indices: [0, 1, 2, 3],
+		depthUnit: 'm',
+		viewMode: 'invasion',
+		trackFilter: 'all',
+		showSigma: true,
+		showFluidRes: false,
+		envParams: baseParams
+	});
+	const fourNames = fourCurvePlot.traces.map((t) => t.name).filter(Boolean);
+	assert.ok(fourNames.includes('RM (med)'));
+	assert.ok(fourNames.includes('RS (shal)'));
+	assert.ok(fourNames.includes('RXO (raw)'));
+	assert.ok(fourNames.includes('RXO_EST'));
 });
 
 test('ENV_BS resolves auto-detected bit size when raw BS curve is absent', () => {

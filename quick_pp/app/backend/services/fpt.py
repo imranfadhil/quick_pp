@@ -88,6 +88,27 @@ class AutoClassifyOptions(BaseModel):
     allowed_fluids: Optional[List[Literal["GAS", "OIL", "WATER"]]] = None
 
 
+class FptZoneGroupSpec(BaseModel):
+    """Named pressure system / compartment grouping one or more geological zones."""
+
+    name: str = Field(
+        ...,
+        min_length=1,
+        description="Display name of the pressure system / zone group",
+    )
+    zones: List[str] = Field(
+        default_factory=list, description="Member geological zone names"
+    )
+    well_name: Optional[str] = Field(
+        None,
+        description="Optional well restriction so per-well groups stay scoped to their well in compare mode",
+    )
+    allowed_fluids: Optional[List[Literal["GAS", "OIL", "WATER"]]] = Field(
+        None,
+        description="Optional per-group fluid system override (defaults to request allowed_fluids)",
+    )
+
+
 class FPTAnalysisRequest(BaseModel):
     """Request payload for formation pressure gradient regression and contact estimation."""
 
@@ -95,6 +116,14 @@ class FPTAnalysisRequest(BaseModel):
     zones: Optional[List[str]] = None
     active_zone: Optional[str] = None
     group_by_zone: bool = True
+    group_by_well: bool = Field(
+        False,
+        description="Keep each well's pressure systems / zones separate when comparing multiple wells",
+    )
+    zone_groups: Optional[List[FptZoneGroupSpec]] = Field(
+        None,
+        description="Optional custom pressure groups combining multiple geological zones into shared compartments",
+    )
     pressure_unit: Literal["psi", "bar", "kPa"] = "psi"
     depth_unit: Literal["m", "ft"] = "m"
     regression_method: Literal["ols", "huber", "ransac"] = "ols"
@@ -102,11 +131,29 @@ class FPTAnalysisRequest(BaseModel):
     overrides_by_zone: Optional[Dict[str, Dict[str, ManualGradientOverride]]] = None
     point_overrides: Optional[Dict[str, PointOverride]] = None
     allowed_fluids: Optional[List[Literal["GAS", "OIL", "WATER"]]] = None
+    allowed_fluids_by_zone: Optional[
+        Dict[str, List[Literal["GAS", "OIL", "WATER"]]]
+    ] = Field(
+        None,
+        description="Optional per-zone / per-group fluid system overrides",
+    )
     auto_classify: Optional[AutoClassifyOptions] = None
     n_simulations: int = Field(2000, ge=0, le=20000)
     ref_water_gradient: Optional[float] = None
     datum_tvdss: Optional[float] = None
     datum_pressure: Optional[float] = None
+    excess_reference_mode: Literal["shared", "per_group"] = Field(
+        "shared",
+        description="Use a single shared baseline across all compartments ('shared') or each compartment's own water line ('per_group')",
+    )
+    shared_regional_water: bool = Field(
+        False,
+        description="Pool valid WATER points across all compartments into one regional aquifer line while fitting hydrocarbon phases independently per compartment",
+    )
+    shared_regional_water_by_well: Optional[Dict[str, bool]] = Field(
+        None,
+        description="Optional per-well shared regional water flags when comparing multiple wells",
+    )
 
 
 class FPTPointUpdate(BaseModel):
@@ -138,6 +185,14 @@ class FPTApplyContactsRequest(BaseModel):
     )
     well_names: Optional[List[str]] = None
     owc_name: Literal["FWL", "OWC"] = "FWL"
+    zones: Optional[List[str]] = Field(
+        None,
+        description="Optional geological zones to tag written contacts with (e.g. member zones of a pressure group)",
+    )
+    group_name: Optional[str] = Field(
+        None,
+        description="Optional pressure system / group label recorded in contact remarks",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -388,20 +443,423 @@ def _find_zone_override(
     for k, v in overrides_by_zone.items():
         if k and k.strip().upper() == z_clean:
             return v
-    for k, v in overrides_by_zone.items():
-        if k:
-            k_clean = k.strip().upper()
-            if k_clean in z_clean or z_clean in k_clean:
-                return v
+    if " · " not in z_clean:
+        for k, v in overrides_by_zone.items():
+            if k:
+                k_clean = k.strip().upper()
+                if " · " in k_clean:
+                    continue
+                if k_clean in z_clean or z_clean in k_clean:
+                    return v
     return None
+
+
+def _build_zone_group_map(
+    zone_groups: Optional[List[FptZoneGroupSpec]],
+) -> Tuple[
+    Dict[str, str],
+    Dict[Tuple[str, str], str],
+    List[str],
+    Dict[str, List[str]],
+    Dict[str, List[str]],
+]:
+    """Build raw-zone -> group_name lookup (global and optional per-well), display order, declared zones, and per-group fluids."""
+    zone_to_group: Dict[str, str] = {}
+    well_zone_to_group: Dict[Tuple[str, str], str] = {}
+    group_order: List[str] = []
+    group_declared_zones: Dict[str, List[str]] = {}
+    group_allowed_fluids: Dict[str, List[str]] = {}
+    for spec in zone_groups or []:
+        g_name = str(spec.name or "").strip()
+        if not g_name:
+            continue
+        clean_zones = [str(z).strip() for z in (spec.zones or []) if str(z).strip()]
+        if not clean_zones:
+            continue
+        w_scope = str(spec.well_name or "").strip().upper() or None
+        if g_name not in group_order:
+            group_order.append(g_name)
+        declared = group_declared_zones.setdefault(g_name, [])
+        for z in clean_zones:
+            z_up = z.upper()
+            if w_scope:
+                if (w_scope, z_up) not in well_zone_to_group:
+                    well_zone_to_group[(w_scope, z_up)] = g_name
+                    if z not in declared:
+                        declared.append(z)
+            else:
+                if z_up not in zone_to_group:
+                    zone_to_group[z_up] = g_name
+                    if z not in declared:
+                        declared.append(z)
+        if spec.allowed_fluids:
+            group_allowed_fluids[g_name] = list(spec.allowed_fluids)
+    return (
+        zone_to_group,
+        well_zone_to_group,
+        group_order,
+        group_declared_zones,
+        group_allowed_fluids,
+    )
+
+
+def _resolve_compartment_fluids(
+    group_name: str,
+    group_allowed_fluids: Dict[str, List[str]],
+    allowed_fluids_by_zone: Optional[Dict[str, List[str]]],
+    default_allowed: Optional[List[str]],
+) -> Optional[List[str]]:
+    """Resolve effective allowed fluid phases for a compartment (group override > zone map > global)."""
+    if group_name in group_allowed_fluids and group_allowed_fluids[group_name]:
+        return list(group_allowed_fluids[group_name])
+    if allowed_fluids_by_zone and group_name:
+        if group_name in allowed_fluids_by_zone and allowed_fluids_by_zone[group_name]:
+            return list(allowed_fluids_by_zone[group_name])
+        g_up = group_name.strip().upper()
+        for k, v in allowed_fluids_by_zone.items():
+            if k and k.strip().upper() == g_up and v:
+                return list(v)
+    return list(default_allowed) if default_allowed else None
+
+
+def _check_group_zone_offsets(
+    z_pts: List[Dict[str, Any]],
+    fpa: FormationPressureAnalyzer,
+    pressure_unit: str,
+    depth_unit: str,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Detect systematic pressure offsets between geological zones pooled in the same group.
+
+    Uses the within-zone pooled slope (ANCOVA fixed-effects estimator) whenever member zones
+    span enough depth with a physically plausible density, so vertically stacked zones separated
+    by a pressure step are caught even when an unconstrained OLS line would tilt through both
+    zone centroids. Falls back to the group's fitted gradient when within-zone depth span is small.
+    """
+    member_zones = {
+        (p["zone"].strip() if (p.get("zone") and str(p["zone"]).strip()) else "Unzoned")
+        for p in z_pts
+    }
+    if len(member_zones) < 2:
+        return [], []
+
+    # 20 psi equivalent in display pressure units
+    offset_thresh = 20.0 * PSI_TO[pressure_unit]
+    min_within_span = 2.0 * M_TO[depth_unit]
+    offsets: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    fpa_df = fpa.df
+
+    for fl, g in fpa.gradients.items():
+        by_raw_zone_pts: Dict[str, List[Tuple[float, float]]] = {}
+        for i, p in enumerate(z_pts):
+            row = fpa_df.iloc[i]
+            if row["TEST_QUALITY"] != "VALID" or row["FLUID_TYPE"] != fl:
+                continue
+            z_val = row["TVDSS"]
+            p_val = row["PRESSURE"]
+            if pd.isna(z_val) or pd.isna(p_val):
+                continue
+            raw_z = (
+                p["zone"].strip()
+                if (p.get("zone") and str(p["zone"]).strip())
+                else "Unzoned"
+            )
+            by_raw_zone_pts.setdefault(raw_z, []).append((float(z_val), float(p_val)))
+
+        if len(by_raw_zone_pts) < 2:
+            continue
+
+        # Compute within-zone pooled slope (ANCOVA) to catch pressure breaks across stacked zones
+        s_zz = 0.0
+        s_zp = 0.0
+        max_span = 0.0
+        for pairs in by_raw_zone_pts.values():
+            if len(pairs) < 2:
+                continue
+            zs = np.array([pt[0] for pt in pairs], dtype=float)
+            ps = np.array([pt[1] for pt in pairs], dtype=float)
+            max_span = max(max_span, float(np.ptp(zs)))
+            dz = zs - np.mean(zs)
+            dp = ps - np.mean(ps)
+            s_zz += float(np.sum(dz * dz))
+            s_zp += float(np.sum(dz * dp))
+
+        ref_slope = float(g.gradient)
+        if s_zz > 1e-6 and max_span >= min_within_span:
+            m_within = s_zp / s_zz
+            rho_within = gradient_to_density(m_within, pressure_unit, depth_unit)
+            if np.isfinite(rho_within) and 0.02 <= rho_within <= 1.5:
+                ref_slope = float(m_within)
+
+        # Compute each zone's mean pressure residual relative to ref_slope centered on the group mean
+        all_z = np.array(
+            [pt[0] for pairs in by_raw_zone_pts.values() for pt in pairs], dtype=float
+        )
+        all_p = np.array(
+            [pt[1] for pairs in by_raw_zone_pts.values() for pt in pairs], dtype=float
+        )
+        group_intercept = float(np.mean(all_p - ref_slope * all_z))
+        zone_means: Dict[str, float] = {}
+        for rz, pairs in by_raw_zone_pts.items():
+            resids = [
+                p_val - (ref_slope * z_val + group_intercept) for z_val, p_val in pairs
+            ]
+            zone_means[rz] = float(np.mean(resids))
+
+        z_lo = min(zone_means, key=lambda k: zone_means[k])
+        z_hi = max(zone_means, key=lambda k: zone_means[k])
+        delta_p = zone_means[z_hi] - zone_means[z_lo]
+        if delta_p >= offset_thresh:
+            offsets.append(
+                {
+                    "phase": fl,
+                    "zone_a": z_lo,
+                    "zone_b": z_hi,
+                    "mean_a": round(zone_means[z_lo], 2),
+                    "mean_b": round(zone_means[z_hi], 2),
+                    "delta_p": round(delta_p, 2),
+                    "unit": pressure_unit,
+                }
+            )
+            warnings.append(
+                f"{fl}: {delta_p:.1f} {pressure_unit} pressure offset between grouped zones "
+                f"('{z_lo}' {zone_means[z_lo]:+.1f} vs '{z_hi}' {zone_means[z_hi]:+.1f} {pressure_unit}) "
+                f"— check hydraulic communication or depletion"
+            )
+    return offsets, warnings
+
+
+def _resolve_shared_reference(
+    pts: List[Dict[str, Any]],
+    by_zone_res: Dict[str, Dict[str, Any]],
+    req: FPTAnalysisRequest,
+    regional_water: Optional[Any] = None,
+) -> Dict[str, Any]:
+    """Resolve a single shared excess-pressure reference across all compartments."""
+    best_water_group: Optional[str] = None
+    best_water: Optional[Dict[str, Any]] = None
+    if regional_water is not None:
+        best_water_group = "Regional Aquifer"
+        best_water = regional_water.to_dict()
+    else:
+        # Prefer compartment with fitted WATER gradient having the most points
+        water_candidates: List[Tuple[int, str, Dict[str, Any]]] = []
+        for g_name, zr in by_zone_res.items():
+            wg = (zr.get("gradients") or {}).get("WATER")
+            if (
+                wg
+                and wg.get("gradient") is not None
+                and wg.get("intercept") is not None
+            ):
+                water_candidates.append((int(wg.get("n_points") or 0), g_name, wg))
+
+        if water_candidates:
+            water_candidates.sort(key=lambda item: (-item[0], item[1]))
+            _, best_water_group, best_water = water_candidates[0]
+
+    m_ref = (
+        float(req.ref_water_gradient)
+        if req.ref_water_gradient is not None
+        else (
+            float(best_water["gradient"])
+            if best_water is not None
+            else density_to_gradient(1.0, req.pressure_unit, req.depth_unit)
+        )
+    )
+
+    if req.datum_tvdss is not None and req.datum_pressure is not None:
+        z0 = float(req.datum_tvdss)
+        p0 = float(req.datum_pressure)
+        src = "manual_datum"
+    elif best_water is not None:
+        tr = best_water.get("tvdss_range") or [0.0, 0.0]
+        z0 = (
+            float(req.datum_tvdss)
+            if req.datum_tvdss is not None
+            else float(0.5 * (float(tr[0]) + float(tr[1])))
+        )
+        p0 = float(best_water["gradient"]) * z0 + float(best_water["intercept"])
+        src = best_water_group or "water_fit"
+    else:
+        valid_pts = [
+            p
+            for p in pts
+            if p.get("tvdss_display") is not None
+            and p.get("pressure_display") is not None
+            and p.get("test_quality") == "VALID"
+        ]
+        if not valid_pts:
+            valid_pts = [
+                p
+                for p in pts
+                if p.get("tvdss_display") is not None
+                and p.get("pressure_display") is not None
+            ]
+        if valid_pts:
+            shallow = min(valid_pts, key=lambda p: float(p["tvdss_display"]))
+            z0 = float(shallow["tvdss_display"])
+            p0 = float(shallow["pressure_display"])
+            src = shallow.get("zone_group") or shallow.get("zone") or "shallowest"
+        else:
+            z0, p0, src = 0.0, 0.0, "default"
+
+    return {
+        "gradient": m_ref,
+        "density_gcc": gradient_to_density(m_ref, req.pressure_unit, req.depth_unit),
+        "datum_tvdss": z0,
+        "datum_pressure": p0,
+        "source_group": src,
+    }
+
+
+def _fit_regional_water(
+    pts: List[Dict[str, Any]],
+    req: FPTAnalysisRequest,
+) -> Tuple[Optional[Any], List[Dict[str, Any]], List[str]]:
+    """Fit a single regional aquifer WATER gradient across all valid WATER points in all compartments.
+
+    Preserves the full FluidGradientResult (including covariance matrix) so each compartment's
+    Monte Carlo contact uncertainty propagates the regional aquifer regression uncertainty.
+    Also checks whether any compartment's water points deviate significantly from the shared line.
+    """
+    pf, df_ = PSI_TO[req.pressure_unit], M_TO[req.depth_unit]
+    df = pd.DataFrame(
+        {
+            "ID": [p["id"] for p in pts],
+            "WELL_NAME": [p["well_name"] for p in pts],
+            "TVDSS": [
+                p["tvdss"] * df_ if p["tvdss"] is not None else np.nan for p in pts
+            ],
+            "PRESSURE": [p["pressure"] * pf for p in pts],
+            "FLUID_TYPE": [p["fluid_type"] for p in pts],
+            "TEST_QUALITY": [p["test_quality"] for p in pts],
+            "MOBILITY": [p["mobility"] for p in pts],
+        }
+    )
+    fpa = FormationPressureAnalyzer(
+        df,
+        pressure_unit=req.pressure_unit,
+        depth_unit=req.depth_unit,
+        id_col="ID",
+    )
+
+    ov_dict: Dict[str, Dict[str, Any]] = {}
+    water_ov = (req.manual_overrides or {}).get("WATER") or (
+        req.manual_overrides or {}
+    ).get("water")
+    if water_ov is not None:
+        grad = water_ov.gradient
+        if grad is None and water_ov.density_gcc is not None:
+            grad = density_to_gradient(
+                water_ov.density_gcc, req.pressure_unit, req.depth_unit
+            )
+        if grad is not None:
+            ov_dict["WATER"] = {
+                "gradient": grad,
+                "anchor_tvdss": water_ov.anchor_tvdss,
+                "anchor_pressure": water_ov.anchor_pressure,
+                "std_err_gradient": water_ov.std_err_gradient or 0.0,
+            }
+
+    fpa.fit_all(
+        method=req.regression_method, overrides=ov_dict, allowed_fluids=["WATER"]
+    )
+    reg_water = fpa.gradients.get("WATER")
+    warnings = list(fpa.warnings)
+    if reg_water is None:
+        return None, [], warnings
+
+    base_method = reg_water.method
+    reg_water.method = f"regional ({base_method})"
+    warnings.extend(reg_water.warnings)
+
+    # Check consistency across compartments (zone_group) that have valid WATER points
+    by_grp_pts: Dict[str, List[Tuple[float, float]]] = {}
+    fpa_df = fpa.df
+    for i, p in enumerate(pts):
+        row = fpa_df.iloc[i]
+        if row["TEST_QUALITY"] != "VALID" or row["FLUID_TYPE"] != "WATER":
+            continue
+        z_val, p_val = row["TVDSS"], row["PRESSURE"]
+        if pd.isna(z_val) or pd.isna(p_val):
+            continue
+        grp_name = p.get("zone_group") or (
+            p["zone"].strip()
+            if (p.get("zone") and str(p["zone"]).strip())
+            else "Unzoned"
+        )
+        by_grp_pts.setdefault(grp_name, []).append((float(z_val), float(p_val)))
+
+    offsets: List[Dict[str, Any]] = []
+    if len(by_grp_pts) >= 2:
+        offset_thresh = 20.0 * PSI_TO[req.pressure_unit]
+        min_within_span = 2.0 * M_TO[req.depth_unit]
+        s_zz, s_zp, max_span = 0.0, 0.0, 0.0
+        for pairs in by_grp_pts.values():
+            if len(pairs) < 2:
+                continue
+            zs = np.array([pt[0] for pt in pairs], dtype=float)
+            ps = np.array([pt[1] for pt in pairs], dtype=float)
+            max_span = max(max_span, float(np.ptp(zs)))
+            dz = zs - np.mean(zs)
+            dp = ps - np.mean(ps)
+            s_zz += float(np.sum(dz * dz))
+            s_zp += float(np.sum(dz * dp))
+
+        ref_slope = float(reg_water.gradient)
+        if s_zz > 1e-6 and max_span >= min_within_span:
+            m_within = s_zp / s_zz
+            rho_within = gradient_to_density(
+                m_within, req.pressure_unit, req.depth_unit
+            )
+            if np.isfinite(rho_within) and 0.85 <= rho_within <= 1.35:
+                ref_slope = float(m_within)
+
+        all_z = np.array(
+            [pt[0] for pairs in by_grp_pts.values() for pt in pairs], dtype=float
+        )
+        all_p = np.array(
+            [pt[1] for pairs in by_grp_pts.values() for pt in pairs], dtype=float
+        )
+        grp_intercept = float(np.mean(all_p - ref_slope * all_z))
+        grp_means = {
+            gn: float(
+                np.mean([p_v - (ref_slope * z_v + grp_intercept) for z_v, p_v in pairs])
+            )
+            for gn, pairs in by_grp_pts.items()
+        }
+        g_lo = min(grp_means, key=lambda k: grp_means[k])
+        g_hi = max(grp_means, key=lambda k: grp_means[k])
+        delta_p = grp_means[g_hi] - grp_means[g_lo]
+        if delta_p >= offset_thresh:
+            offsets.append(
+                {
+                    "phase": "WATER",
+                    "zone_a": g_lo,
+                    "zone_b": g_hi,
+                    "mean_a": round(grp_means[g_lo], 2),
+                    "mean_b": round(grp_means[g_hi], 2),
+                    "delta_p": round(delta_p, 2),
+                    "unit": req.pressure_unit,
+                }
+            )
+            warnings.append(
+                f"Regional WATER: {delta_p:.1f} {req.pressure_unit} pressure offset between "
+                f"'{g_lo}' ({grp_means[g_lo]:+.1f}) and '{g_hi}' ({grp_means[g_hi]:+.1f} {req.pressure_unit}) "
+                f"— verify whether all systems share a single aquifer"
+            )
+
+    return reg_water, offsets, warnings
 
 
 def _analyze_subset(
     pts_sub: List[Dict[str, Any]],
     req: FPTAnalysisRequest,
     overrides: Optional[Dict[str, ManualGradientOverride]] = None,
+    allowed_fluids_override: Optional[List[str]] = None,
+    regional_water: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Fit gradients, contacts and excess pressure for a subset of points (e.g. one zone)."""
+    """Fit gradients, contacts and excess pressure for a subset of points (e.g. one zone/group)."""
     pf, df_ = PSI_TO[req.pressure_unit], M_TO[req.depth_unit]
     df = pd.DataFrame(
         {
@@ -423,14 +881,18 @@ def _analyze_subset(
         id_col="ID",
     )
 
-    allowed_fluids = req.allowed_fluids
+    allowed_fluids = (
+        allowed_fluids_override
+        if allowed_fluids_override is not None
+        else req.allowed_fluids
+    )
     if req.auto_classify is not None:
         ac = req.auto_classify
         fpa.auto_classify_points(
             min_mobility=ac.min_mobility,
             ransac_residual_threshold=ac.ransac_residual_threshold,
             assign_unassigned=ac.assign_unassigned,
-            allowed_fluids=ac.allowed_fluids or allowed_fluids,
+            allowed_fluids=allowed_fluids or ac.allowed_fluids,
         )
 
     ov_dict: Dict[str, Dict[str, Any]] = {}
@@ -451,9 +913,34 @@ def _analyze_subset(
             "anchor_pressure": ov.anchor_pressure,
             "std_err_gradient": ov.std_err_gradient or 0.0,
         }
-    fpa.fit_all(
-        method=req.regression_method, overrides=ov_dict, allowed_fluids=allowed_fluids
+
+    # If using shared regional water and no explicit per-compartment WATER override is set,
+    # fit only the non-water phases locally and inject the regional water gradient directly
+    # (preserving its covariance matrix for P10/P50/P90 contact uncertainty).
+    allowed_set = (
+        {f.upper() for f in allowed_fluids} if allowed_fluids else set(FLUID_PHASES)
     )
+    use_regional_water = (
+        regional_water is not None and "WATER" in allowed_set and "WATER" not in ov_dict
+    )
+    if use_regional_water:
+        local_fluids = [
+            fl for fl in FLUID_PHASES if fl in allowed_set and fl != "WATER"
+        ]
+        if local_fluids:
+            fpa.fit_all(
+                method=req.regression_method,
+                overrides=ov_dict,
+                allowed_fluids=local_fluids,
+            )
+        fpa.gradients["WATER"] = regional_water
+    else:
+        fpa.fit_all(
+            method=req.regression_method,
+            overrides=ov_dict,
+            allowed_fluids=allowed_fluids,
+        )
+
     contacts = fpa.estimate_contacts(
         n_simulations=req.n_simulations, allowed_fluids=allowed_fluids
     )
@@ -464,10 +951,14 @@ def _analyze_subset(
         req.ref_water_gradient, req.datum_tvdss, req.datum_pressure
     )
 
-    # Trend lines spanning data and contacts (+ 8% padding)
+    # Trend lines spanning this compartment's data and contacts (+ 8% padding)
     z_valid = fpa.df["TVDSS"].dropna()
     z_list = list(z_valid.to_numpy()) + [c.tvdss_p50 for c in contacts.values()]
-    z_list += [g.tvdss_range[0] for g in fpa.gradients.values()]
+    z_list += [
+        g.tvdss_range[0]
+        for fl, g in fpa.gradients.items()
+        if not (use_regional_water and fl == "WATER")
+    ]
     if z_list:
         z_lo, z_hi = float(np.nanmin(z_list)), float(np.nanmax(z_list))
         pad = max((z_hi - z_lo) * 0.08, 1.0)
@@ -484,11 +975,16 @@ def _analyze_subset(
         cd["tvdss_p90_m"] = c.tvdss_p90 / df_
         contacts_out[k] = cd
 
+    zone_offsets, offset_warnings = _check_group_zone_offsets(
+        pts_sub, fpa, req.pressure_unit, req.depth_unit
+    )
+
     warnings = list(fpa.warnings)
     for g in fpa.gradients.values():
         warnings.extend(g.warnings)
     for c in contacts.values():
         warnings.extend(f"{c.contact_type}: {w}" for w in c.warnings)
+    warnings.extend(offset_warnings)
 
     return {
         "fpa": fpa,
@@ -504,6 +1000,10 @@ def _analyze_subset(
             "datum_pressure": p0,
         },
         "warnings": warnings,
+        "zone_offsets": zone_offsets,
+        "allowed_fluids": list(allowed_fluids)
+        if allowed_fluids
+        else list(FLUID_PHASES),
         "excess": excess,
         "n_points": len(pts_sub),
     }
@@ -554,32 +1054,151 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                     p["test_quality"] = ov.test_quality
 
         by_zone_res: Dict[str, Dict[str, Any]] = {}
-        if req.group_by_zone:
-            # Group points by zone (or 'Unzoned' if empty)
-            zone_pts_map: Dict[str, List[Dict[str, Any]]] = {}
-            for p in pts:
-                z_name = (
+        shared_reference: Optional[Dict[str, Any]] = None
+        regional_water_out: Optional[Dict[str, Any]] = None
+        reg_water_warnings: List[str] = []
+        raw_zones = sorted(
+            {
+                (
                     p["zone"].strip()
                     if (p.get("zone") and str(p["zone"]).strip())
                     else "Unzoned"
                 )
-                zone_pts_map.setdefault(z_name, []).append(p)
+                for p in pts
+            }
+        )
+        (
+            zone_to_group,
+            well_zone_to_group,
+            group_order,
+            group_declared_zones,
+            group_allowed_fluids,
+        ) = _build_zone_group_map(req.zone_groups)
 
-            for z_name, z_pts in zone_pts_map.items():
-                z_ov = (
-                    _find_zone_override(req.overrides_by_zone, z_name)
-                    or req.manual_overrides
+        distinct_wells = sorted(
+            {str(p["well_name"]).strip() for p in pts if p.get("well_name")}
+        )
+        split_by_well = bool(req.group_by_well and len(distinct_wells) > 1)
+
+        if req.group_by_zone or split_by_well:
+            # Group points by custom pressure group (per-well or global) else by raw geological zone
+            zone_pts_map: Dict[str, List[Dict[str, Any]]] = {}
+            group_member_zones: Dict[str, set[str]] = {}
+            group_wells: Dict[str, set[str]] = {}
+            for p in pts:
+                raw_z = (
+                    p["zone"].strip()
+                    if (p.get("zone") and str(p["zone"]).strip())
+                    else "Unzoned"
                 )
-                sub_res = _analyze_subset(z_pts, req, overrides=z_ov)
-                by_zone_res[z_name] = {
+                wn = str(p.get("well_name") or "").strip()
+                if not req.group_by_zone and split_by_well:
+                    g_name = wn or "ALL"
+                else:
+                    matched_well_grp = well_zone_to_group.get(
+                        (wn.upper(), raw_z.upper())
+                    )
+                    if matched_well_grp:
+                        g_name = matched_well_grp
+                    else:
+                        base_grp = zone_to_group.get(raw_z.upper(), raw_z)
+                        g_name = (
+                            f"{wn} · {base_grp}" if (split_by_well and wn) else base_grp
+                        )
+                p["zone_group"] = g_name
+                zone_pts_map.setdefault(g_name, []).append(p)
+                group_member_zones.setdefault(g_name, set()).add(raw_z)
+                if wn:
+                    group_wells.setdefault(g_name, set()).add(wn)
+
+            # Order: declared custom groups first (in user order), then remaining compartments sorted
+            ordered_groups = [g for g in group_order if g in zone_pts_map] + sorted(
+                g for g in zone_pts_map if g not in group_order
+            )
+
+            reg_water = None
+            reg_water_offsets: List[Dict[str, Any]] = []
+            reg_water_by_well: Dict[str, Any] = {}
+            srw_by_well_up = {
+                str(k).strip().upper(): bool(v)
+                for k, v in (req.shared_regional_water_by_well or {}).items()
+                if str(k).strip()
+            }
+            if split_by_well and (
+                req.shared_regional_water or any(srw_by_well_up.values())
+            ):
+                for wn in distinct_wells:
+                    use_w = srw_by_well_up.get(wn.upper(), req.shared_regional_water)
+                    if not use_w:
+                        continue
+                    w_pts = [
+                        p for p in pts if str(p.get("well_name") or "").strip() == wn
+                    ]
+                    rw_w, _, rw_warns = _fit_regional_water(w_pts, req)
+                    if rw_w is not None:
+                        reg_water_by_well[wn.upper()] = rw_w
+                    for w_msg in rw_warns:
+                        reg_water_warnings.append(f"[{wn}] {w_msg}")
+            elif req.shared_regional_water:
+                reg_water, reg_water_offsets, reg_water_warnings = _fit_regional_water(
+                    pts, req
+                )
+
+            for g_name in ordered_groups:
+                z_pts = zone_pts_map[g_name]
+                g_wells = sorted(group_wells.get(g_name, set()))
+                single_well_owner = g_wells[0] if len(g_wells) == 1 else None
+                active_reg_water = (
+                    reg_water_by_well.get(single_well_owner.upper())
+                    if (split_by_well and single_well_owner)
+                    else (reg_water if req.shared_regional_water else None)
+                )
+                explicit_z_ov = _find_zone_override(req.overrides_by_zone, g_name)
+                if active_reg_water is not None:
+                    # Keep non-WATER global overrides as fallback, while letting explicit per-zone
+                    # WATER overrides still take precedence over the regional aquifer.
+                    if explicit_z_ov is not None:
+                        z_ov = explicit_z_ov
+                    elif req.manual_overrides:
+                        z_ov = {
+                            k: v
+                            for k, v in req.manual_overrides.items()
+                            if k.strip().upper() != "WATER"
+                        }
+                    else:
+                        z_ov = {}
+                else:
+                    z_ov = explicit_z_ov or req.manual_overrides
+                z_fluids = _resolve_compartment_fluids(
+                    g_name,
+                    group_allowed_fluids,
+                    req.allowed_fluids_by_zone,
+                    req.allowed_fluids,
+                )
+                sub_res = _analyze_subset(
+                    z_pts,
+                    req,
+                    overrides=z_ov,
+                    allowed_fluids_override=z_fluids,
+                    regional_water=active_reg_water,
+                )
+                member_list = sorted(
+                    group_member_zones.get(g_name, {g_name})
+                    | set(group_declared_zones.get(g_name, []))
+                )
+                by_zone_res[g_name] = {
                     "gradients": sub_res["gradients"],
                     "contacts": sub_res["contacts"],
                     "plot_lines": sub_res["plot_lines"],
                     "reference": sub_res["reference"],
                     "warnings": sub_res["warnings"],
                     "n_points": sub_res["n_points"],
+                    "member_zones": member_list,
+                    "well_name": single_well_owner,
+                    "allowed_fluids": sub_res["allowed_fluids"],
+                    "zone_offsets": sub_res["zone_offsets"],
                 }
-                # Enrich points in this zone
+                # Enrich points in this compartment
                 fpa_df = sub_res["fpa"].df
                 fpa_grads = sub_res["fpa"].gradients
                 excess = sub_res["excess"]
@@ -598,7 +1217,54 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                         p["id"] in g.point_ids for g in fpa_grads.values()
                     )
 
-            available_zones = sorted(by_zone_res.keys())
+            if req.shared_regional_water and reg_water is not None:
+                all_z_vals = [
+                    float(p["tvdss_display"])
+                    for p in pts
+                    if p.get("tvdss_display") is not None
+                ]
+                for zr in by_zone_res.values():
+                    for c in (zr.get("contacts") or {}).values():
+                        if c and c.get("tvdss_p50") is not None:
+                            all_z_vals.append(float(c["tvdss_p50"]))
+                if all_z_vals:
+                    z_lo, z_hi = (
+                        float(np.nanmin(all_z_vals)),
+                        float(np.nanmax(all_z_vals)),
+                    )
+                    pad = max((z_hi - z_lo) * 0.08, 1.0)
+                    reg_line = [
+                        [float(reg_water.pressure_at(z_lo - pad)), z_lo - pad],
+                        [float(reg_water.pressure_at(z_hi + pad)), z_hi + pad],
+                    ]
+                else:
+                    reg_line = []
+                regional_water_out = {
+                    **reg_water.to_dict(),
+                    "plot_line": reg_line,
+                    "offsets": reg_water_offsets,
+                    "warnings": reg_water_warnings,
+                }
+
+            shared_reference = _resolve_shared_reference(
+                pts, by_zone_res, req, regional_water=reg_water
+            )
+            if req.excess_reference_mode == "shared":
+                m_s = float(shared_reference["gradient"])
+                z0_s = float(shared_reference["datum_tvdss"])
+                p0_s = float(shared_reference["datum_pressure"])
+                for p in pts:
+                    zd = p.get("tvdss_display")
+                    pd_val = p.get("pressure_display")
+                    if zd is not None and pd_val is not None:
+                        p["excess_pressure"] = float(pd_val) - (
+                            p0_s + m_s * (float(zd) - z0_s)
+                        )
+                    else:
+                        p["excess_pressure"] = None
+
+            available_groups = ordered_groups
+            available_zones = raw_zones
             active = "ALL"
             if req.active_zone and req.active_zone != "ALL":
                 matched_key = next(
@@ -611,24 +1277,28 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 )
                 if matched_key:
                     active = matched_key
-                elif len(available_zones) == 1:
-                    active = available_zones[0]
-            elif len(available_zones) == 1:
-                active = available_zones[0]
+                elif len(available_groups) == 1:
+                    active = available_groups[0]
+            elif len(available_groups) == 1:
+                active = available_groups[0]
 
             if active in by_zone_res:
                 top_gradients = by_zone_res[active]["gradients"]
                 top_contacts = by_zone_res[active]["contacts"]
                 top_plot_lines = by_zone_res[active]["plot_lines"]
-                top_reference = by_zone_res[active]["reference"]
+                top_reference = (
+                    shared_reference
+                    if req.excess_reference_mode == "shared"
+                    else by_zone_res[active]["reference"]
+                )
                 top_warnings = list(by_zone_res[active]["warnings"])
             else:
-                # Active is "ALL" across multiple zones
+                # Active is "ALL" across multiple compartments
                 top_warnings = []
-                for z_name, zr in by_zone_res.items():
+                for g_name, zr in by_zone_res.items():
                     for w in zr["warnings"]:
-                        top_warnings.append(f"[{z_name}] {w}")
-                # For top-level fallback, use the zone with the most points
+                        top_warnings.append(f"[{g_name}] {w}")
+                # For top-level fallback, use the compartment with the most points
                 largest_z = (
                     max(by_zone_res.keys(), key=lambda k: by_zone_res[k]["n_points"])
                     if by_zone_res
@@ -640,17 +1310,23 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                     by_zone_res[largest_z]["plot_lines"] if largest_z else {}
                 )
                 top_reference = (
-                    by_zone_res[largest_z]["reference"]
-                    if largest_z
-                    else {
-                        "gradient": 0.0,
-                        "density_gcc": 1.0,
-                        "datum_tvdss": 0.0,
-                        "datum_pressure": 0.0,
-                    }
+                    shared_reference
+                    if req.excess_reference_mode == "shared" and shared_reference
+                    else (
+                        by_zone_res[largest_z]["reference"]
+                        if largest_z
+                        else {
+                            "gradient": 0.0,
+                            "density_gcc": 1.0,
+                            "datum_tvdss": 0.0,
+                            "datum_pressure": 0.0,
+                        }
+                    )
                 )
         else:
             # Fit globally across all points
+            for p in pts:
+                p["zone_group"] = "ALL"
             sub_res = _analyze_subset(pts, req, overrides=req.manual_overrides)
             fpa_df = sub_res["fpa"].df
             fpa_grads = sub_res["fpa"].gradients
@@ -674,9 +1350,16 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
             top_contacts = sub_res["contacts"]
             top_plot_lines = sub_res["plot_lines"]
             top_reference = sub_res["reference"]
+            shared_reference = {**top_reference, "source_group": "ALL"}
             top_warnings = list(sub_res["warnings"])
             available_zones = sorted({p["zone"] for p in pts if p.get("zone")})
+            available_groups = []
             active = "ALL"
+
+        if reg_water_warnings:
+            for rw in reg_water_warnings:
+                if rw not in top_warnings:
+                    top_warnings.append(rw)
 
         n_missing = sum(1 for p in pts if p.get("tvdss") is None)
         if n_missing:
@@ -691,6 +1374,10 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 "contacts": top_contacts,
                 "plot_lines": top_plot_lines,
                 "reference": top_reference,
+                "shared_reference": shared_reference,
+                "excess_reference_mode": req.excess_reference_mode,
+                "shared_regional_water": req.shared_regional_water,
+                "regional_water": regional_water_out,
                 "units": {
                     "pressure": req.pressure_unit,
                     "depth": req.depth_unit,
@@ -704,6 +1391,7 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 "by_zone": by_zone_res,
                 "active_zone": active,
                 "available_zones": available_zones,
+                "available_groups": available_groups,
             }
         )
     except ValueError as e:
@@ -805,21 +1493,60 @@ def fpt_apply_contacts(project_id: int, req: FPTApplyContactsRequest) -> Dict[st
                 )
                 md_ok, tvd_ok = md_ok[mono], tvd_ok[mono]
                 written: Dict[str, float] = {}
+                written_tvdss: Dict[str, float] = {}
                 outside: List[str] = []
                 payload = []
+                target_zones = [
+                    str(z_tag).strip()
+                    for z_tag in (req.zones or [])
+                    if str(z_tag).strip()
+                    and str(z_tag).strip().lower() not in ("all", "unzoned")
+                ]
+                remarks_str = (
+                    f"Formation Pressure Test gradient intersection ({req.group_name.strip()})"
+                    if req.group_name and req.group_name.strip()
+                    else "Formation Pressure Test gradient intersection"
+                )
                 for name, z in contacts.items():
                     if tvd_ok[0] <= z <= tvd_ok[-1]:
                         md_c = float(np.interp(z, tvd_ok, md_ok))
-                        payload.append(
-                            {
-                                "name": name,
-                                "depth": round(md_c, 3),
-                                "contact_type": name,
-                                "source": "FPT Analysis",
-                                "remarks": "Formation Pressure Test gradient intersection",
-                            }
-                        )
-                        written[name] = round(md_c, 3)
+                        if target_zones:
+                            for z_tag in target_zones:
+                                label_key = f"{z_tag} - {name}"
+                                payload.append(
+                                    {
+                                        "name": label_key,
+                                        "depth": round(
+                                            md_c, 3
+                                        ),  # MDDF – stored for well-log depth reference
+                                        "tvdss": round(
+                                            z, 3
+                                        ),  # TVDss – the authoritative contact depth
+                                        "zone": z_tag,
+                                        "contact_type": name,
+                                        "source": "FPT Analysis",
+                                        "remarks": remarks_str,
+                                    }
+                                )
+                                written[label_key] = round(md_c, 3)
+                                written_tvdss[label_key] = round(z, 3)
+                        else:
+                            payload.append(
+                                {
+                                    "name": name,
+                                    "depth": round(
+                                        md_c, 3
+                                    ),  # MDDF – stored for well-log depth reference
+                                    "tvdss": round(
+                                        z, 3
+                                    ),  # TVDss – the authoritative contact depth
+                                    "contact_type": name,
+                                    "source": "FPT Analysis",
+                                    "remarks": remarks_str,
+                                }
+                            )
+                            written[name] = round(md_c, 3)
+                            written_tvdss[name] = round(z, 3)
                     else:
                         outside.append(name)
                 if payload:
@@ -827,7 +1554,9 @@ def fpt_apply_contacts(project_id: int, req: FPTApplyContactsRequest) -> Dict[st
                 results.append(
                     {
                         "well_name": wn,
-                        "written": written,
+                        "written_md_m": written,
+                        "written_tvdss_m": written_tvdss,
+                        "written": written,  # kept for backward-compat
                         "outside_range": outside,
                         "tvdss_range": [float(tvd_ok[0]), float(tvd_ok[-1])],
                     }

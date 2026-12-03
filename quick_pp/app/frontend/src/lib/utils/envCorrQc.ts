@@ -60,7 +60,9 @@ export const ENV_QC_REASON_BITS: ReadonlyArray<{ bit: number; label: string }> =
 	{ bit: 64, label: 'Flatline' },
 	{ bit: 128, label: 'Cycle Skip' },
 	{ bit: 256, label: 'Assumed BS' },
-	{ bit: 512, label: 'Res/Mud Mismatch' }
+	{ bit: 512, label: 'Res/Mud Mismatch' },
+	{ bit: 1024, label: 'Off-Depth' },
+	{ bit: 2048, label: 'Barite / PEF Invalid' }
 ];
 
 const M_TO_FT = 3.280839895013123;
@@ -77,7 +79,7 @@ export function decodeEnvQcReason(mask: number | null | undefined): string {
 }
 
 export function decodeEnvQcStatus(status: number | null | undefined): string {
-	if (status === 0) return 'Good';
+	if (status === 0) return 'Unchanged';
 	if (status === 1) return 'Corrected';
 	if (status === 2) return 'Unreliable';
 	return 'No Data';
@@ -95,6 +97,118 @@ export function decodeInvasionProfile(code: number | null | undefined): string {
 			return 'Tight / No invasion';
 		default:
 			return 'Uninformative / None';
+	}
+}
+
+function parseFiniteHeaderNum(val: unknown): number | null {
+	if (val === null || val === undefined || val === '') return null;
+	const n = Number(val);
+	return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Resolve the rig depth datum above MSL (KB / DFE play the identical petrophysical role:
+ * ``TVDSS = TVD - rigDatum``, and offshore ``airGap = rigDatum``).
+ */
+export function resolveHeaderRigDatum(
+	hdr: Record<string, any> | null | undefined
+): { value: number | null; source: 'DFE' | 'KB' | 'KB/DFE' | null } {
+	if (!hdr || typeof hdr !== 'object') return { value: null, source: null };
+	const df = parseFiniteHeaderNum(hdr.df_elev ?? hdr.dfe_elevation);
+	const kb = parseFiniteHeaderNum(hdr.kb_elev ?? hdr.kb_elevation);
+	if (df !== null && kb !== null) {
+		if (Math.abs(df - kb) <= 0.1) return { value: kb, source: 'KB/DFE' };
+		return { value: df, source: 'DFE' };
+	}
+	if (kb !== null) return { value: kb, source: 'KB' };
+	if (df !== null) return { value: df, source: 'DFE' };
+	return { value: null, source: null };
+}
+
+/**
+ * Resolve whether a well header represents Onshore (Ground Level above MSL) vs.
+ * Offshore (Water Depth from MSL to Seabed), handling legacy LAS conventions where
+ * seabed depth was stored in `gl_elev` (either as `gl_elev < 0` below MSL or
+ * `gl_elev > rigDatum` such as UKCS `KB=109 ft, GL=117 ft`).
+ */
+export function resolveHeaderSurfaceAndWaterDepth(
+	hdr: Record<string, any> | null | undefined
+): {
+	offshore: boolean;
+	waterDepth: number | null;
+	glElev: number | null;
+	inferredFromGl: boolean;
+} {
+	if (!hdr || typeof hdr !== 'object') {
+		return { offshore: false, waterDepth: null, glElev: null, inferredFromGl: false };
+	}
+	const rawWd = parseFiniteHeaderNum(hdr.water_depth);
+	const rawGl = parseFiniteHeaderNum(hdr.gl_elev ?? hdr.ground_elevation);
+	const rig = resolveHeaderRigDatum(hdr).value;
+
+	if (rawWd !== null && rawWd > 0) {
+		return { offshore: true, waterDepth: rawWd, glElev: null, inferredFromGl: false };
+	}
+	if (rawWd === 0) {
+		return { offshore: false, waterDepth: null, glElev: rawGl, inferredFromGl: false };
+	}
+	if (rawGl !== null) {
+		if (rawGl < 0) {
+			return {
+				offshore: true,
+				waterDepth: Math.abs(rawGl),
+				glElev: null,
+				inferredFromGl: true
+			};
+		}
+		if (rawGl > 0 && rig !== null && rig > 0 && rawGl > rig) {
+			return {
+				offshore: true,
+				waterDepth: rawGl,
+				glElev: null,
+				inferredFromGl: true
+			};
+		}
+	}
+	return { offshore: false, waterDepth: null, glElev: rawGl, inferredFromGl: false };
+}
+
+/**
+ * Parse water depth from a well header into canonical meters, honoring
+ * `water_depth_unit` / `datum_unit` / `depth_unit` as well as subsea/offshore `gl_elev`
+ * conventions. Returns null when onshore or absent.
+ */
+export function parseHeaderWaterDepthMeters(
+	hdr: Record<string, any> | null | undefined
+): number | null {
+	if (!hdr || typeof hdr !== 'object') return null;
+	const surf = resolveHeaderSurfaceAndWaterDepth(hdr);
+	if (!surf.offshore || surf.waterDepth === null || surf.waterDepth <= 0) {
+		return null;
+	}
+	const u = String(hdr.water_depth_unit ?? hdr.datum_unit ?? hdr.depth_unit ?? 'm')
+		.trim()
+		.toLowerCase();
+	const isFt = u === 'ft' || u === 'f' || u === 'feet' || u === 'foot';
+	return isFt ? surf.waterDepth / M_TO_FT : surf.waterDepth;
+}
+
+/**
+ * Synchronize well header water depth (converted to meters) into borehole environmental
+ * correction parameters.
+ */
+export function syncHeaderToEnvParams(
+	hdr: Record<string, any> | null | undefined,
+	ep: { offshore: boolean; waterDepth: number }
+): void {
+	if (!hdr || typeof hdr !== 'object') return;
+	const wdM = parseHeaderWaterDepthMeters(hdr);
+	if (wdM !== null && wdM > 0) {
+		ep.offshore = true;
+		ep.waterDepth = Number(wdM.toFixed(2));
+	} else {
+		ep.offshore = false;
+		ep.waterDepth = 0;
 	}
 }
 
@@ -540,9 +654,88 @@ export function buildEnvCorrQcPlot(opts: BuildEnvCorrQcPlotOptions): {
 	const bsHit = firstCurve(curves, ['BS', 'ENV_BS', 'BIT', 'BITSIZE']);
 	const drhoHit = firstCurve(curves, ['DRHO', 'HDRA', 'DCOR']);
 	const grRawHit = firstCurve(curves, ['GR']);
-	const rtRawHit = firstCurve(curves, ['RT', 'RD', 'RDEP', 'LLD']);
-	const rmedHit = firstCurve(curves, ['RM', 'ILM', 'RMED', 'RLA3']);
-	const rxoHit = firstCurve(curves, ['RXO', 'MSFL', 'RSHAL', 'RS', 'RLA1']);
+	const rtRawHit = firstCurve(curves, [
+		'RT',
+		'RD',
+		'RDEP',
+		'RDEEP',
+		'LLD',
+		'RILD',
+		'ILD',
+		'AT90',
+		'AF90',
+		'AHT90',
+		'HRLT',
+		'HRLD',
+		'RESD',
+		'RLA5'
+	]);
+	const rmedHit = firstCurve(curves, [
+		'RM',
+		'RMED',
+		'ILM',
+		'RILM',
+		'LLM',
+		'RLA3',
+		'RLA4',
+		'AT60',
+		'AT30',
+		'AHT60',
+		'AHT30',
+		'LL8',
+		'M2R6',
+		'RESM'
+	]);
+	const microRxoHit = firstCurve(curves, [
+		'RXO',
+		'RXOZ',
+		'MSFL',
+		'RMLL',
+		'MLL',
+		'MCFL',
+		'MICRO',
+		'RFOC'
+	]);
+	const rawRshalHit = firstCurve(curves, [
+		'RS',
+		'RSHAL',
+		'RSHA',
+		'LLS',
+		'SFL',
+		'RLA1',
+		'RLL3',
+		'AT10',
+		'AHT10',
+		'AT20',
+		'AHT20',
+		'RESS'
+	]);
+	const isSameSeries = (
+		a: Array<number | null> | undefined,
+		b: Array<number | null> | undefined
+	): boolean => {
+		if (!a || !b || a.length !== b.length) return false;
+		let compared = 0;
+		for (let i = 0; i < a.length; i++) {
+			const va = a[i];
+			const vb = b[i];
+			const fa = isFiniteNum(va);
+			const fb = isFiniteNum(vb);
+			if (fa !== fb) return false;
+			if (fa && fb) {
+				compared++;
+				if (Math.abs((va as number) - (vb as number)) > 1e-6 * Math.max(1, Math.abs(va as number))) {
+					return false;
+				}
+			}
+		}
+		return compared > 0;
+	};
+	const rshalHit =
+		rawRshalHit && (!microRxoHit || !isSameSeries(rawRshalHit.values, microRxoHit.values))
+			? rawRshalHit
+			: null;
+	const rxoHit = microRxoHit ?? rshalHit;
 	const nphiRawHit = firstCurve(curves, ['NPHI']);
 	const rhobRawHit = firstCurve(curves, ['RHOB']);
 	const dtRawHit = firstCurve(curves, ['DTC', 'DT']);
@@ -1173,7 +1366,10 @@ export function buildEnvCorrQcPlot(opts: BuildEnvCorrQcPlotOptions): {
 			addRibbon('x', wallSeries, regHigh, reg.fill, reg.label);
 		}
 
-		// Tool radial characteristic diameters (Shallow 10", Medium 30", Deep 80")
+		// Tool radial characteristic diameters (Micro 4" if both RXO & RS, Shallow 10", Medium 30", Deep 80")
+		if (microRxoHit && rshalHit) {
+			addRefLine('x', 4, '#D97706', 'dot', 1.0);
+		}
 		for (const [dTool, dColor] of [
 			[10, '#0D9488'],
 			[30, '#2563EB'],
@@ -1313,6 +1509,30 @@ export function buildEnvCorrQcPlot(opts: BuildEnvCorrQcPlotOptions): {
 				color: '#2563EB',
 				dash: 'dashdot',
 				width: 1.05
+			});
+		}
+		if (rshalHit && microRxoHit) {
+			trackRTraces.push({
+				arr: mapSlots((idx) => {
+					const v = rshalHit.values[idx];
+					return isFiniteNum(v) && v > 0 ? v : null;
+				}),
+				name: `${rshalHit.name} (shal)`,
+				color: '#0D9488',
+				dash: 'dot',
+				width: 1.05
+			});
+		}
+		if (rxoHit && rxoEstArr?.some(isFiniteNum)) {
+			trackRTraces.push({
+				arr: mapSlots((idx) => {
+					const v = rxoHit.values[idx];
+					return isFiniteNum(v) && v > 0 ? v : null;
+				}),
+				name: `${rxoHit.name} (raw)`,
+				color: microRxoHit ? '#D97706' : '#0D9488',
+				dash: microRxoHit ? 'dashdot' : 'dot',
+				width: 1.1
 			});
 		}
 		if (rxoBestSeries.some((v) => v !== null)) {
@@ -1860,6 +2080,34 @@ export function buildEnvCorrQcPlot(opts: BuildEnvCorrQcPlotOptions): {
 				}
 			}
 
+			if (rshalHit && microRxoHit) {
+				const rshalSeries = mapSlots((idx) => {
+					const v = rshalHit.values[idx];
+					return isFiniteNum(v) && v > 0 ? v : null;
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${rshalHit.name} (shal)`,
+					x: rshalSeries,
+					y: yDisplay,
+					customdata: customIdx,
+					xaxis: xref,
+					yaxis: 'y',
+					connectgaps: false,
+					line: { color: '#0D9488', width: 1.05, dash: 'dot' },
+					opacity: 0.78,
+					showlegend: true,
+					hovertemplate: `${rshalHit.name}: %{x:.3g} Ω·m<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`
+				});
+				for (const v of rshalSeries) {
+					if (v !== null) {
+						if (v < minPosVal) minPosVal = v;
+						if (v > maxPosVal) maxPosVal = v;
+					}
+				}
+			}
+
 			if (rxoHit) {
 				const rxoSeries = mapSlots((idx) => {
 					const v = rxoHit.values[idx];
@@ -1868,14 +2116,18 @@ export function buildEnvCorrQcPlot(opts: BuildEnvCorrQcPlotOptions): {
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: `${rxoHit.name} (shal)`,
+					name: microRxoHit ? `${rxoHit.name} (rxo)` : `${rxoHit.name} (shal)`,
 					x: rxoSeries,
 					y: yDisplay,
 					customdata: customIdx,
 					xaxis: xref,
 					yaxis: 'y',
 					connectgaps: false,
-					line: { color: '#0D9488', width: 1.05, dash: 'dot' },
+					line: {
+						color: microRxoHit ? '#D97706' : '#0D9488',
+						width: 1.05,
+						dash: microRxoHit ? 'dashdot' : 'dot'
+					},
 					opacity: 0.8,
 					showlegend: true,
 					hovertemplate: `${rxoHit.name}: %{x:.3g} Ω·m<br>Depth: %{y:.2f} ${depthUnit}<extra></extra>`

@@ -21,6 +21,25 @@ export interface BqvRwSettings {
 	waterSalinity: number;
 }
 
+export type BqvIntervalMode = 'selection' | 'zone' | 'depth';
+
+export interface BqvIntervalResolution {
+	indices: number[];
+	source: 'pinned' | 'brush' | 'zone' | 'depth' | 'all';
+	label: string;
+}
+
+export interface BqvCalibrationIntervalOptions {
+	mode: BqvIntervalMode;
+	brushedIndices: ReadonlySet<number>;
+	pinnedIndices?: readonly number[] | null;
+	selectedZone?: string | null;
+	topDepthM?: number | null;
+	bottomDepthM?: number | null;
+	depths: readonly number[];
+	resolveZoneAtDepth?: (depth: number) => string;
+}
+
 export function getBqvFitIndices(
 	visibleIndices: number[],
 	brushedIndices: ReadonlySet<number>
@@ -28,6 +47,93 @@ export function getBqvFitIndices(
 	return brushedIndices.size > 0
 		? visibleIndices.filter((index) => brushedIndices.has(index))
 		: visibleIndices;
+}
+
+export function resolveBqvCalibrationIndices(
+	visibleIndices: number[],
+	options: BqvCalibrationIntervalOptions
+): BqvIntervalResolution {
+	const {
+		mode,
+		brushedIndices,
+		pinnedIndices,
+		selectedZone,
+		topDepthM,
+		bottomDepthM,
+		depths,
+		resolveZoneAtDepth
+	} = options;
+
+	if (mode === 'zone') {
+		if (selectedZone && resolveZoneAtDepth) {
+			const indices = visibleIndices.filter((idx) => {
+				const d = depths[idx];
+				return Number.isFinite(d) && resolveZoneAtDepth(d) === selectedZone;
+			});
+			return {
+				indices,
+				source: 'zone',
+				label: `Zone: ${selectedZone}`
+			};
+		}
+		return {
+			indices: visibleIndices,
+			source: 'all',
+			label: 'All visible samples'
+		};
+	}
+
+	if (mode === 'depth') {
+		const hasTop = topDepthM !== null && topDepthM !== undefined && Number.isFinite(topDepthM);
+		const hasBot =
+			bottomDepthM !== null && bottomDepthM !== undefined && Number.isFinite(bottomDepthM);
+		if (hasTop || hasBot) {
+			const minD = hasTop && hasBot ? Math.min(topDepthM!, bottomDepthM!) : hasTop ? topDepthM! : null;
+			const maxD = hasTop && hasBot ? Math.max(topDepthM!, bottomDepthM!) : hasBot ? bottomDepthM! : null;
+			const indices = visibleIndices.filter((idx) => {
+				const d = depths[idx];
+				if (!Number.isFinite(d)) return false;
+				if (minD !== null && d < minD) return false;
+				if (maxD !== null && d > maxD) return false;
+				return true;
+			});
+			return {
+				indices,
+				source: 'depth',
+				label: 'Depth interval'
+			};
+		}
+		return {
+			indices: visibleIndices,
+			source: 'all',
+			label: 'All visible samples'
+		};
+	}
+
+	// Default: 'selection' mode
+	// Live brush previews immediately; otherwise a pinned selection stays locked even after clearing the brush.
+	if (brushedIndices.size > 0) {
+		return {
+			indices: visibleIndices.filter((idx) => brushedIndices.has(idx)),
+			source: 'brush',
+			label: 'Live selection'
+		};
+	}
+
+	if (pinnedIndices && pinnedIndices.length > 0) {
+		const pinnedSet = new Set(pinnedIndices);
+		return {
+			indices: visibleIndices.filter((idx) => pinnedSet.has(idx)),
+			source: 'pinned',
+			label: 'Pinned selection'
+		};
+	}
+
+	return {
+		indices: visibleIndices,
+		source: 'all',
+		label: 'All visible samples'
+	};
 }
 
 export function fillMissingCurve(primary: number[] | undefined, fallback: number[]): number[] {

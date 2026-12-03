@@ -63,10 +63,11 @@ def test_permeability_ssot_accuracy_and_fzi_scope_placement():
     # Choo equation: A * phit^B / 10^(6*Vclay + 3*Vsilt) and B = m * ((2/C) + 1) + 2
     assert "6 V_{\\text{clay}} + 3 V_{\\text{silt}}" in sw_perm
     assert "\\frac{2}{C} + 1" in sw_perm
-    # Kozeny-Carman, Timur, Tixier, Coates
+    # Kozeny-Carman, Timur, Tixier, Coates (matching quick_pp/permeability.py fraction v/v formulas)
     assert "5 S^2 (1 - \\phi_t)^2" in sw_perm
-    assert "0.136 \\cdot \\phi_t^{4.4}" in sw_perm
-    assert "62.5 \\cdot \\phi_t^6" in sw_perm
+    assert "0.136 \\cdot (100\\phi_t)^{4.4}" in sw_perm
+    assert "62{,}500 \\cdot \\phi_t^6" in sw_perm
+    assert "100\\,\\phi_e^2" in sw_perm
     # FZI should not be claimed as a single-well Step 4 output curve
     output_line = next(ln for ln in sw_perm.splitlines() if "**Output Curves:**" in ln)
     assert "FZI" not in output_line
@@ -143,3 +144,29 @@ def test_query_workflow_reference_finds_latest_enhancements():
         "cutoff sensitivity prms hcpv cardwell parsons", scope="single-well"
     )
     assert sens_hits and sens_hits[0]["anchor"] == "sw-step-6-ressum"
+
+    # v0.3.9 enhancements grounding checks
+    da_hits = query_workflow_reference(
+        "inter-log depth alignment tie-in cross-correlation", scope="single-well"
+    )
+    assert da_hits and da_hits[0]["anchor"] == "sw-step-2-qaqc"
+
+    hingle_hits = query_workflow_reference(
+        "hingle plot sethi haworth mud-gas pixler", scope="single-well"
+    )
+    assert hingle_hits and hingle_hits[0]["anchor"] == "sw-step-5-saturation"
+
+    cloud_hits = query_workflow_reference(
+        "cloud transform p-field variogram geostatistics perm_cloud", scope="multi-well"
+    )
+    assert cloud_hits and cloud_hits[0]["anchor"] == "mw-step-4-perm-transform"
+
+    pj_hits = query_workflow_reference(
+        "pseudo-j leverett global fit height formulation", scope="multi-well"
+    )
+    assert pj_hits and pj_hits[0]["anchor"] == "mw-step-5-shf"
+
+    fac_hits = query_workflow_reference(
+        "vshale drt core facies spearman concordance", scope="multi-well"
+    )
+    assert fac_hits and fac_hits[0]["anchor"] == "mw-step-3-rock-typing"

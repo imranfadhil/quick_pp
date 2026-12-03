@@ -9,17 +9,20 @@ Input Pydantic models:
 - `HCCorrectionInput` — Hydrocarbon correction for NPHI/RHOB data
 """
 
-from typing import List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
+from quick_pp.environment import environment_from_config
 from quick_pp.qaqc import (
     apply_environmental_corrections,
+    invaded_zone_hc_correction,
     neu_den_xplot_hc_correction,
     stratigraphic_normalization,
+    sxo_hc_correction,
 )
 
 router = APIRouter(prefix="/qaqc", tags=["QAQC"])
@@ -32,11 +35,17 @@ class DataPoint(BaseModel):
         None, description="Calibrated Vshale from Gamma Ray (fraction)"
     )
     gr: Optional[float] = Field(None, description="Gamma Ray log (gAPI)")
+    sxo: Optional[float] = Field(
+        None, description="Flushed-zone water saturation (0-1) for sxo_flushed_zone mode"
+    )
 
 
 class HCCorrectionInput(BaseModel):
     dry_sand_point: Tuple[float, float] = Field(
         (-0.02, 2.65), description="Dry sand point (nphi, rhob)"
+    )
+    dry_silt_point: Optional[Tuple[float, float]] = Field(
+        None, description="Dry silt point (nphi, rhob) when model='ssc'"
     )
     dry_clay_point: Tuple[float, float] = Field(
         (0.33, 2.7), description="Dry clay point (nphi, rhob)"
@@ -46,6 +55,27 @@ class HCCorrectionInput(BaseModel):
     )
     corr_angle: float = Field(50, description="Correction angle (degrees)")
     buffer: float = Field(0.01, description="Buffer for HC flag detection")
+    target_mode: Literal["bulk", "solid"] = Field(
+        "bulk", description="Clay volume target basis ('bulk' or 'solid')"
+    )
+    flag_mode: Literal["strict", "legacy"] = Field(
+        "strict", description="Crossplot HC flag gating mode"
+    )
+    vsh_tol: float = Field(0.05, ge=0.0, description="Vshale reconciliation tolerance")
+    model: Literal["sand_shale", "ssc"] = Field(
+        "sand_shale", description="Crossplot lithology model ('sand_shale' or 'ssc')"
+    )
+    correction_method: Literal[
+        "crossplot", "invaded_zone_standard", "sxo_flushed_zone"
+    ] = Field("crossplot", description="Hydrocarbon correction method")
+    mud_type: Literal["WBM", "OBM", "SBM"] = Field("WBM")
+    mud_filtrate_density: float = Field(1.0, gt=0.0)
+    mud_filtrate_salinity: float = Field(0.0, ge=0.0)
+    hi_mf: Optional[float] = Field(None, gt=0.0)
+    rho_hc: float = Field(0.25, gt=0.0)
+    hi_hc: Optional[float] = Field(None, ge=0.0)
+    lithology_coeff: float = Field(1.0, gt=0.0)
+    shale_cutoff: Optional[float] = Field(0.50, ge=0.0, le=1.0)
     gr_clean: Optional[float] = Field(
         None, description="Clean sand GR endpoint (gAPI) for VSH_GR calculation"
     )
@@ -91,6 +121,24 @@ class EnvironmentalCorrectionInput(BaseModel):
     )
     formation_salinity_ppm: Optional[float] = Field(None)
     washout_thold: float = Field(2.0, gt=0)
+    kcl_pct: Optional[float] = Field(None, ge=0.0)
+    barite: Optional[bool] = Field(None)
+    rm: Optional[float] = Field(None, gt=0.0)
+    rm_temp_c: Optional[float] = Field(None)
+    rmf: Optional[float] = Field(None, gt=0.0)
+    rmf_temp_c: Optional[float] = Field(None)
+    drho_limit: float = Field(0.15, gt=0.0)
+    standoff_in: float = Field(0.0, ge=0.0)
+    gr_ref_hole_in: Optional[float] = Field(None, gt=0.0)
+    nphi_matrix_from: Optional[Literal["limestone", "sandstone", "dolomite"]] = Field(
+        None
+    )
+    nphi_matrix_to: Optional[Literal["limestone", "sandstone", "dolomite"]] = Field(None)
+    skip_curves: Optional[List[str]] = Field(None)
+    water_depth: Optional[float] = Field(None, ge=0.0)
+    seabed_temp_c: Optional[float] = Field(None)
+    bht_records: Optional[List[Dict[str, Any]]] = Field(None)
+    mud_program: Optional[List[Dict[str, Any]]] = Field(None)
     data: List[dict] = Field(..., description="Well log records")
 
 
@@ -136,24 +184,104 @@ async def apply_hc_correction(inputs: HCCorrectionInput):
         )
         vsh_gr_array = np.clip((gr_arr - gr_clean) / (gr_clay - gr_clean), 0.0, 1.0)
 
-    # Apply HC correction
-    nphi_corrected, rhob_corrected, hc_flag = neu_den_xplot_hc_correction(
-        nphi_array,
-        rhob_array,
-        vsh_gr=vsh_gr_array,
-        dry_min1_point=input_dict["dry_sand_point"],
-        dry_clay_point=input_dict["dry_clay_point"],
-        water_point=input_dict["water_point"],
-        corr_angle=input_dict["corr_angle"],
-        buffer=input_dict["buffer"],
-    )
+    method = input_dict["correction_method"]
+    dry_silt = input_dict["dry_silt_point"] or ()
+    shc_inv_arr: Optional[np.ndarray] = None
 
-    # Return corrected data as list of dicts
-    results = []
-    for nphi, rhob, flag in zip(nphi_corrected, rhob_corrected, hc_flag, strict=True):
-        results.append(
-            {"nphi": float(nphi), "rhob": float(rhob), "hc_flag": float(flag)}
+    if method == "sxo_flushed_zone":
+        sxo_arr = np.array(
+            [
+                float(p["sxo"]) if p.get("sxo") is not None else 1.0
+                for p in data_points
+            ],
+            dtype=float,
         )
+        hi_mf_val = (
+            float(input_dict["hi_mf"])
+            if input_dict.get("hi_mf") is not None
+            else (1.0 if input_dict["mud_type"] in ("OBM", "SBM") else 1.0)
+        )
+        nphi_corrected, rhob_corrected, hc_flag, shc_inv_arr = sxo_hc_correction(
+            nphi_array,
+            rhob_array,
+            sxo=sxo_arr,
+            rho_ma=float(input_dict["dry_sand_point"][1]),
+            rho_mf=float(input_dict["mud_filtrate_density"]),
+            hi_mf=hi_mf_val,
+            rho_hc=float(input_dict["rho_hc"]),
+            hi_hc=input_dict.get("hi_hc"),
+            lithology_coeff=float(input_dict["lithology_coeff"]),
+            vsh=vsh_gr_array,
+            rhob_sh=float(input_dict["dry_clay_point"][1]),
+            shale_cutoff=input_dict.get("shale_cutoff"),
+        )
+    elif method == "invaded_zone_standard":
+        _, _, hc_flag = neu_den_xplot_hc_correction(
+            nphi_array,
+            rhob_array,
+            vsh_gr=vsh_gr_array,
+            dry_min1_point=input_dict["dry_sand_point"],
+            dry_silt_point=dry_silt,
+            dry_clay_point=input_dict["dry_clay_point"],
+            water_point=input_dict["water_point"],
+            corr_angle=input_dict["corr_angle"],
+            buffer=input_dict["buffer"],
+            target_mode=input_dict["target_mode"],
+            flag_mode=input_dict["flag_mode"],
+            vsh_tol=input_dict["vsh_tol"],
+            model=input_dict["model"],
+        )
+        nphi_corrected, rhob_corrected, shc_inv_arr = invaded_zone_hc_correction(
+            nphi_array,
+            rhob_array,
+            vsh_gr=vsh_gr_array if vsh_gr_array is not None else np.zeros_like(nphi_array),
+            rho_hc=float(input_dict["rho_hc"]),
+            rho_mf=float(input_dict["mud_filtrate_density"]),
+            salinity_ppm=float(input_dict["mud_filtrate_salinity"]),
+            dry_sand_point=input_dict["dry_sand_point"],
+            dry_clay_point=input_dict["dry_clay_point"],
+            hc_flag=hc_flag,
+            lithology_coeff=float(input_dict["lithology_coeff"]),
+            target_mode=input_dict["target_mode"],
+            mud_type=input_dict["mud_type"],
+            hi_mf=input_dict.get("hi_mf"),
+            dry_silt_point=dry_silt,
+            model=input_dict["model"],
+        )
+    else:
+        nphi_corrected, rhob_corrected, hc_flag = neu_den_xplot_hc_correction(
+            nphi_array,
+            rhob_array,
+            vsh_gr=vsh_gr_array,
+            dry_min1_point=input_dict["dry_sand_point"],
+            dry_silt_point=dry_silt,
+            dry_clay_point=input_dict["dry_clay_point"],
+            water_point=input_dict["water_point"],
+            corr_angle=input_dict["corr_angle"],
+            buffer=input_dict["buffer"],
+            target_mode=input_dict["target_mode"],
+            flag_mode=input_dict["flag_mode"],
+            vsh_tol=input_dict["vsh_tol"],
+            model=input_dict["model"],
+        )
+
+    # Return corrected data as list of dicts (sanitize non-finite floats for strict JSON)
+    def _clean_float(val: Any) -> Optional[float]:
+        f = float(val)
+        return f if np.isfinite(f) else None
+
+    results = []
+    for idx, (nphi, rhob, flag) in enumerate(
+        zip(nphi_corrected, rhob_corrected, hc_flag, strict=True)
+    ):
+        row: Dict[str, Any] = {
+            "nphi": _clean_float(nphi),
+            "rhob": _clean_float(rhob),
+            "hc_flag": _clean_float(flag),
+        }
+        if shc_inv_arr is not None:
+            row["shc_inv"] = _clean_float(shc_inv_arr[idx])
+        results.append(row)
 
     return results
 
@@ -183,6 +311,46 @@ async def apply_stratigraphic_normalization(inputs: StratigraphicNormalizationIn
 async def run_environmental_corrections(inputs: EnvironmentalCorrectionInput):
     """Apply borehole environmental and invasion corrections to well log data."""
     df = pd.DataFrame(inputs.data)
+    env = None
+    if any(
+        v is not None
+        for v in (
+            inputs.kcl_pct,
+            inputs.barite,
+            inputs.rm,
+            inputs.rmf,
+            inputs.water_depth,
+            inputs.seabed_temp_c,
+            inputs.bht_records,
+            inputs.mud_program,
+        )
+    ):
+        cfg: Dict[str, Any] = {
+            "mud_type": inputs.mud_type,
+            "mud_weight_ppg": inputs.mud_weight,
+            "surface_temp": inputs.surface_temp,
+            "surface_temp_unit": "degF",
+            "temp_gradient_c_per_km": float(inputs.temp_grad)
+            * (5.0 / 9.0)
+            * (1000.0 / 30.48),
+            "mud_salinity_ppm": inputs.salinity_ppm,
+            "formation_salinity_ppm": inputs.formation_salinity_ppm,
+            "kcl_pct": inputs.kcl_pct,
+            "barite": inputs.barite,
+            "rm": inputs.rm,
+            "rm_temp": inputs.rm_temp_c,
+            "rm_temp_unit": "degC" if inputs.rm_temp_c is not None else None,
+            "rmf": inputs.rmf,
+            "rmf_temp": inputs.rmf_temp_c,
+            "rmf_temp_unit": "degC" if inputs.rmf_temp_c is not None else None,
+            "water_depth": inputs.water_depth,
+            "seabed_temp_c": inputs.seabed_temp_c,
+            "bht_records": inputs.bht_records,
+            "mud_program": inputs.mud_program,
+        }
+        du = "m" if inputs.depth_unit == "auto" else inputs.depth_unit
+        env = environment_from_config(cfg, depth_unit=du)
+
     corr_df = apply_environmental_corrections(
         df,
         bitsize_default=inputs.bitsize_default,
@@ -197,9 +365,17 @@ async def run_environmental_corrections(inputs: EnvironmentalCorrectionInput):
         depth_unit=inputs.depth_unit,
         formation_salinity_ppm=inputs.formation_salinity_ppm,
         washout_thold=inputs.washout_thold,
+        environment=env,
+        drho_limit=inputs.drho_limit,
+        standoff_in=inputs.standoff_in,
+        gr_ref_hole_in=inputs.gr_ref_hole_in,
+        nphi_matrix_from=inputs.nphi_matrix_from,
+        nphi_matrix_to=inputs.nphi_matrix_to,
+        skip_curves=inputs.skip_curves,
     )
+    clean_df = corr_df.astype(object).where(pd.notna(corr_df), None)
     return {
-        "data": corr_df.replace({np.nan: None}).to_dict(orient="records"),
+        "data": clean_df.to_dict(orient="records"),
         "assumptions": list(corr_df.attrs.get("env_assumptions") or []),
     }
 

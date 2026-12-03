@@ -83,6 +83,11 @@ test('auto is specific to the current step, including steps without a recommende
 	);
 	assert.equal(resolveCrossplot({ scope: 'multi-well', step: 'rt-classifier' }, 'auto'), 'phi-k');
 	assert.equal(
+		resolveCrossplot({ scope: 'multi-well', step: 'perm-transform' }, 'auto'),
+		'perm-parity'
+	);
+	assert.equal(resolveCrossplot({ scope: 'multi-well', step: 'rock-typing' }, 'auto'), 'phi-k');
+	assert.equal(
 		resolveCrossplot({ scope: 'multi-well', step: 'swirr-corr' }, 'auto'),
 		'swirr-fit'
 	);
@@ -93,15 +98,29 @@ test('manual plots survive step changes but incompatible scopes resolve to auto'
 	assert.equal(resolveCrossplot({ scope: 'single-well', step: 'perm' }, 'porosity-comparison'), 'porosity-comparison');
 	assert.equal(resolveCrossplot({ scope: 'single-well', step: 'litho-poro' }, 'permeability-comparison'), 'permeability-comparison');
 	assert.equal(resolveCrossplot({ scope: 'single-well', step: 'qaqc' }, 'env-corr-qc'), 'env-corr-qc');
+	assert.equal(resolveCrossplot({ scope: 'single-well', step: 'litho-poro' }, 'hc-corr-qc'), 'hc-corr-qc');
 	assert.equal(resolveCrossplot({ scope: 'single-well', step: 'ancillary' }, 'temp-pressure'), 'temp-pressure');
 	assert.equal(isCrossplotAvailable('env-corr-qc', 'single-well'), true);
 	assert.equal(isCrossplotAvailable('env-corr-qc', 'multi-well'), false);
+	assert.equal(isCrossplotAvailable('hc-corr-qc', 'single-well'), true);
+	assert.equal(isCrossplotAvailable('hc-corr-qc', 'multi-well'), false);
 	assert.equal(isCrossplotAvailable('temp-pressure', 'single-well'), true);
 	assert.equal(isCrossplotAvailable('temp-pressure', 'multi-well'), false);
 	assert.ok(crossplotGroups({ scope: 'single-well', step: 'qaqc' })[0].plots.some((plot) => plot.id === 'env-corr-qc'));
+	assert.ok(crossplotGroups({ scope: 'single-well', step: 'litho-poro' })[0].plots.some((plot) => plot.id === 'hc-corr-qc'));
 	assert.ok(crossplotGroups({ scope: 'single-well', step: 'ancillary' })[0].plots.some((plot) => plot.id === 'temp-pressure'));
 	assert.equal(isCrossplotAvailable('porosity-comparison', 'multi-well'), false);
 	assert.equal(isCrossplotAvailable('permeability-comparison', 'multi-well'), false);
+	assert.equal(isCrossplotAvailable('perm-parity', 'multi-well'), true);
+	assert.equal(isCrossplotAvailable('perm-parity', 'single-well'), false);
+	assert.equal(
+		resolveCrossplot({ scope: 'multi-well', step: 'qaqc' }, 'perm-parity'),
+		'perm-parity'
+	);
+	assert.equal(
+		resolveCrossplot({ scope: 'single-well', step: 'perm' }, 'perm-parity'),
+		'phi-k'
+	);
 	assert.ok(crossplotGroups({ scope: 'single-well', step: 'litho-poro' })[0].plots.some((plot) => plot.id === 'porosity-comparison'));
 	assert.ok(crossplotGroups({ scope: 'single-well', step: 'perm' })[0].plots.some((plot) => plot.id === 'permeability-comparison'));
 	assert.equal(resolveCrossplot({ scope: 'single-well', step: 'qaqc' }, 'core-qc'), 'core-qc');
@@ -123,7 +142,7 @@ test('current-step plots are promoted and other plots retain workflow and standa
 	assert.equal(groups[0].label, 'Current step');
 	assert.deepEqual(
 		groups[0].plots.map((plot) => plot.id),
-		['sw-comparison', 'pickett', 'bqv', 'water-leg-m', 'fluid-typing', 'shf']
+		['sw-comparison', 'pickett', 'bqv', 'water-leg-m', 'fluid-typing', 'mud-gas', 'shf']
 	);
 	assert.ok(
 		groups
@@ -136,4 +155,5 @@ test('current-step plots are promoted and other plots retain workflow and standa
 		['swirr-fit', 'relperm']
 	);
 	assert.equal(crossplotLabel('phi-k', 'winland'), 'Porosity vs. Perm (Winland R35)');
+	assert.equal(crossplotLabel('phi-k', 'vshale'), 'Porosity vs. Perm (Vshale DRT)');
 });

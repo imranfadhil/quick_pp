@@ -17,7 +17,17 @@
 * **Bad-Hole Flagging Criteria (`BADHOLE`):** Caliper washout $> {{ qaqc_params.caliper_limit }}$ in (inches) above bit size (`{{ qaqc_params.bitsize_in }} in` fallback), density pad-standoff correction $\Delta\rho > {{ qaqc_params.drho_limit }}$ g/cc, or rugose bulk density $\rho_b < {{ qaqc_params.rhob_min }}$ g/cc.
 * **Borehole Conditioning Curves Evaluated:** {{ qaqc_params.badhole_criteria_used if qaqc_params.badhole_criteria_used else 'CALI, DRHO, RHOB multi-curve evaluation' }}.
 * **Bad-Hole Mitigation Mode:** `{{ qaqc_params.badhole_treatment }}` (automatic fallback in rugose washouts to prevent optimistic density-porosity spikes).
-* **Light-Hydrocarbon Invasion Correction:** Gaymard-Poupon neutron-density response correction applied where $\rho_{hc} = {{ qaqc_params.rho_hc }}$ g/cc and $HI_{hc} = {{ qaqc_params.hi_hc }}$.
+{% if qaqc_params.hc_applied %}
+* **Light-Hydrocarbon Invasion Correction:** Applied via **{{ qaqc_params.hc_method_label|default(qaqc_params.hc_method|default('Crossplot Projection')) }}** ({{ "%.1f"|format(qaqc_params.hc_flagged_pct|default(0.0)) }}% flagged; $\rho_{hc} = {{ qaqc_params.rho_hc }}$ g/cc, $HI_{hc} = {{ qaqc_params.hi_hc }}$). Detailed QC and displacement audit reported in Section {{ '3' if is_single_well else '4' }}.
+{% else %}
+* **Light-Hydrocarbon Invasion Correction:** Not applied on active project curves (`NPHI_HC` / `RHOB_HC` absent).
+{% endif %}
+{% if qaqc_params.qc_input_flags %}
+* **Input Conditioning Lineage:** Env-corrected inputs `{{ 'Enabled' if qaqc_params.qc_input_flags.get('use_env_corrected', True) else 'Bypassed' }}`, QC confidence weighting `{{ 'Enabled' if qaqc_params.qc_input_flags.get('confidence_weighting', True) else 'Disabled' }}`, normalized logs `{{ 'Active' if qaqc_params.qc_input_flags.get('use_normalized_logs') else 'Off' }}`, raw `*_ORI` bypass `{{ 'Active' if qaqc_params.qc_input_flags.get('use_raw_ori_logs') else 'Off' }}`.
+{% endif %}
+{% if depth_alignment_summary is defined and depth_alignment_summary.evaluated %}
+* **Inter-Log Depth Alignment & Run Tie-In QC:** Gap-masked bed-boundary gradient (`|df/dz|`) normalized cross-correlation against `{{ depth_alignment_summary.reference_curve }}` (search window $\pm {{ "%.1f"|format(depth_alignment_summary.max_shift_m|default(3.0)) }}\text{ m}$, sliding drift window ${{ "%.0f"|format(depth_alignment_summary.window_size_m|default(40.0)) }}\text{ m}$).
+{% endif %}
 {% if not is_single_well %}
 * **Normalization Method:** {{ qaqc_params.norm_method }} across target reservoir zones.
 {% endif %}
@@ -25,10 +35,10 @@
 {% if env_corr_summary is defined and env_corr_summary.hole_sections_table and env_corr_summary.hole_sections_table|length > 0 %}
 #### Borehole Mud-Program & Casing / Hole Sections
 
-| Well Name | Section | Interval (m MD) | Bit Size (in) | Mud System | Mud Weight (ppg) | Salinity (ppm) | $R_{mf}$ ($\Omega\cdot\text{m}$ @ $^\circ\text{C}$) |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Well Name | Section | Interval (m MD) | Bit Size (in) | Mud System | Mud Weight (ppg) | Salinity (ppm) | $R_{mf}$ ($\Omega\cdot\text{m}$ @ $^\circ\text{C}$) | $R_m$ ($\Omega\cdot\text{m}$) | BHT ($^\circ\text{C}$) | KCl (%) / Barite |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 {% for hs in env_corr_summary.hole_sections_table %}
-| **{{ hs.well_name }}** | {{ hs.name }} | `{{ "%.1f"|format(hs.top) }}–{{ "%.1f"|format(hs.bottom) }}` | {{ "%.3g"|format(hs.bit_size) if hs.bit_size is not none else "—" }} | `{{ hs.mud_type }}` | {{ "%.2f"|format(hs.mud_weight) if hs.mud_weight is not none else "—" }} | {{ hs.mud_salinity if hs.mud_salinity is not none else "—" }} | {% if hs.rmf is not none %}{{ "%.3f"|format(hs.rmf) }}{% if hs.rmf_temp is not none %} @ {{ "%.0f"|format(hs.rmf_temp) }}°C{% endif %}{% else %}—{% endif %} |
+| **{{ hs.well_name }}** | {{ hs.name }} | `{{ "%.1f"|format(hs.top) }}–{{ "%.1f"|format(hs.bottom) }}` | {{ "%.3g"|format(hs.bit_size) if hs.bit_size is not none else "—" }} | `{{ hs.mud_type }}` | {{ "%.2f"|format(hs.mud_weight) if hs.mud_weight is not none else "—" }} | {{ hs.mud_salinity if hs.mud_salinity is not none else "—" }} | {% if hs.rmf is not none %}{{ "%.3f"|format(hs.rmf) }}{% if hs.rmf_temp is not none %} @ {{ "%.0f"|format(hs.rmf_temp) }}°C{% endif %}{% else %}—{% endif %} | {% if hs.rm is not none %}{{ "%.3f"|format(hs.rm) }}{% if hs.rm_temp is not none %} @ {{ "%.0f"|format(hs.rm_temp) }}°C{% endif %}{% else %}—{% endif %} | {% if hs.bht is not none %}{{ "%.1f"|format(hs.bht) }}{% if hs.bht_depth is not none %} @ {{ "%.0f"|format(hs.bht_depth) }}m{% endif %}{% else %}—{% endif %} | {% if hs.kcl_pct is not none %}{{ "%.1f"|format(hs.kcl_pct) }}%{% else %}—{% endif %} / {{ "Yes" if hs.barite else "No" }} |
 {% endfor %}
 {% endif %}
 
@@ -45,15 +55,17 @@
 ![Figure {{ sec_num }}.1: {{ "Well Curve Distributions & Borehole Washout Quality Audit" if is_single_well else "Curve Distribution Pre- and Post-Normalization & Bad-Hole Audit" }}]({{ assets.norm_plot }})
 {% endif %}
 
+{% set ns = namespace(sub=2, fig=1) %}
 {% if env_corr_summary is defined and env_corr_summary.any_applied %}
-### {{ sec_num }}.3 Borehole Environmental Correction, Uncertainty ($\sigma$) & Sensor Confidence Audit
+{% set ns.sub = ns.sub + 1 %}
+### {{ sec_num }}.{{ ns.sub }} Borehole Environmental Correction, Uncertainty ($\sigma$) & Sensor Confidence Audit
 
 Generic borehole environmental corrections (`*_ENV_CORR`) and perturbation-propagated per-sample standard deviations (`*_SIGMA`) were evaluated across **{{ env_corr_summary.wells_applied }}/{{ env_corr_summary.total_wells }}** {{ (env_corr_summary.total_wells) | pluralize('well') }}:
 
 * **In-Situ Temperature & Fluid Resistivity Profile:** {% if env_corr_summary.temp_min_c is not none and env_corr_summary.temp_max_c is not none %}$T_{form} = {{ "%.1f"|format(env_corr_summary.temp_min_c) }}\text{–}{{ "%.1f"|format(env_corr_summary.temp_max_c) }}^\circ\text{C}$ (median ${{ "%.1f"|format(env_corr_summary.temp_median_c) }}^\circ\text{C}$){% else %}Geothermal gradient ${{ "%.1f"|format(env_corr_summary.gradient_c_per_km) }}^\circ\text{C/km}${% endif %}{% if env_corr_summary.median_rw is not none %}, median $R_w = {{ "%.4f"|format(env_corr_summary.median_rw) }}\text{ }\Omega\cdot\text{m}${% endif %}{% if env_corr_summary.median_rmf is not none %}, $R_{mf} = {{ "%.4f"|format(env_corr_summary.median_rmf) }}\text{ }\Omega\cdot\text{m}${% endif %}{% if env_corr_summary.median_rm is not none %}, $R_m = {{ "%.4f"|format(env_corr_summary.median_rm) }}\text{ }\Omega\cdot\text{m}${% endif %}.
 * **Composite Sensor Reliability:** Mean confidence $\overline{C} = {{ "%.2f"|format(env_corr_summary.mean_conf) if env_corr_summary.mean_conf is not none else "—" }}$, maximum unreliable interval $= {{ "%.1f"|format(env_corr_summary.max_unreliable_pct) }}\%$, sonic cycle-skip samples removed $= {{ env_corr_summary.cycle_skip_count }}${% if env_corr_summary.sigma_propagated %} (`*_SIGMA` propagated into Section {{ '5' if is_single_well else '8' }} Monte Carlo uncertainty){% endif %}.
 
-| Sensor | Corrected Curve | Samples | Good (%) | Corrected (%) | Unreliable (%) | Mean Conf (`*_QC_CONF`) | Mean $1\sigma$ (`*_SIGMA`) | Mean $|\Delta|$ | P95 $|\Delta|$ | Dominant QC Flag |
+| Sensor | Corrected Curve | Samples | Unchanged (%) | Corrected (%) | Unreliable (%) | Mean Conf (`*_QC_CONF`) | Mean $1\sigma$ (`*_SIGMA`) | Mean $|\Delta|$ | P95 $|\Delta|$ | Dominant QC Flag |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 {% for r in env_corr_summary.curve_table %}
 | **{{ r.curve }}** | `{{ r.corr_curve }}` | {{ r.samples }} | {{ "%.1f"|format(r.good_pct) }}% | {{ "%.1f"|format(r.corrected_pct) }}% | {{ "%.1f"|format(r.unreliable_pct) }}% | {{ "%.3f"|format(r.mean_conf) if r.mean_conf is not none else "—" }} | {{ ("%.4f"|format(r.mean_sigma) ~ " " ~ r.unit) if r.mean_sigma is not none else "—" }} | {{ ("%.4f"|format(r.mean_abs_delta) ~ " " ~ r.unit) if r.mean_abs_delta is not none else "—" }} | {{ ("%.4f"|format(r.p95_abs_delta) ~ " " ~ r.unit) if r.p95_abs_delta is not none else "—" }} | {{ r.dominant_reason }} |
@@ -64,8 +76,19 @@ Generic borehole environmental corrections (`*_ENV_CORR`) and perturbation-propa
 > **Documented Environmental Assumptions (Widening `*_SIGMA`):** {{ env_corr_summary.assumptions|join(' · ') }}
 {% endif %}
 
+{% if env_corr_summary.qc_assertions and env_corr_summary.qc_assertions|length > 0 %}
+#### Automated Borehole Environmental Correction QC Assertions ({{ env_corr_summary.qc_pass_count }} Pass / {{ env_corr_summary.qc_warn_count }} Warn / {{ env_corr_summary.qc_fail_count }} Fail)
+
+| Check | Status | Diagnostic Finding |
+| :--- | :---: | :--- |
+{% for qa in env_corr_summary.qc_assertions %}
+| **{{ qa.label }}** | `{{ qa.status|upper }}` | {{ qa.detail }} |
+{% endfor %}
+{% endif %}
+
 {% if env_corr_summary.has_invasion and env_corr_summary.invasion_table %}
-### {{ sec_num }}.4 Step-Profile Radial Resistivity Invasion Interpretation ($R_{xo}/R_t$ vs. $R_{mf}/R_w$)
+{% set ns.sub = ns.sub + 1 %}
+### {{ sec_num }}.{{ ns.sub }} Step-Profile Radial Resistivity Invasion Interpretation ($R_{xo}/R_t$ vs. $R_{mf}/R_w$)
 
 | Well Name | Mud System | Samples | Invaded (%) | Movable HC-like (%) | Water-like (%) | Anomalous (%) | Tight / No Invasion (%) | Median $d_i$ (in) | P90 $d_i$ (in) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -76,6 +99,54 @@ Generic borehole environmental corrections (`*_ENV_CORR`) and perturbation-propa
 {% endif %}
 
 {% if assets.env_corr_plot %}
+{% set ns.fig = ns.fig + 1 %}
 
-![Figure {{ sec_num }}.2: Borehole Environment, Sensor Corrections (±1σ) & Radial Invasion QC]({{ assets.env_corr_plot }})
+![Figure {{ sec_num }}.{{ ns.fig }}: Borehole Environment, Sensor Corrections (±1σ) & Radial Invasion QC]({{ assets.env_corr_plot }})
+{% endif %}
+
+{% if depth_alignment_summary is defined and depth_alignment_summary.evaluated %}
+{% set ns.sub = ns.sub + 1 %}
+### {{ sec_num }}.{{ ns.sub }} Inter-Log Depth Alignment & Run Tie-In Audit (`|∂f/∂z|` Cross-Correlation)
+
+Raw curve depth tie-in against **`{{ depth_alignment_summary.reference_curve }}`** evaluated **{{ depth_alignment_summary.total_curves }}** curve {{ (depth_alignment_summary.total_curves) | pluralize('pair') }} across **{{ depth_alignment_summary.wells_evaluated }}** {{ (depth_alignment_summary.wells_evaluated) | pluralize('well') }}: **{{ depth_alignment_summary.aligned_count }}** aligned, **{{ depth_alignment_summary.minor_count }}** minor drift, and **{{ depth_alignment_summary.off_depth_count }}** off-depth (maximum $|\Delta z| = {{ "%.2f"|format(depth_alignment_summary.max_abs_shift_m) }}\text{ m}$){% if depth_alignment_summary.conditioned_curves and depth_alignment_summary.conditioned_curves|length > 0 %}; previously depth-shifted curves with preserved `*_ORI` backups: `{{ depth_alignment_summary.conditioned_curves|join('`, `') }}`{% endif %}.
+
+{% if not is_single_well and depth_alignment_summary.well_table|length > 1 %}
+| Well Name | Ref Curve | Evaluated Curves | Aligned | Minor Drift | Off-Depth | Variable Stretch | Max $|\Delta z|$ (m) | Worst Curve | Conditioned (`*_ORI`) | Tie-In Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+{% for dw in depth_alignment_summary.well_table %}
+| **{{ dw.well_name }}** | `{{ dw.ref_curve }}` | {{ dw.evaluated_count }} | {{ dw.aligned_count }} | {{ dw.minor_count }} | {{ dw.off_depth_count }} | {{ dw.variable_drift_count }} | {{ "%.2f"|format(dw.max_abs_shift_m) }} | `{{ dw.worst_curve }}` | {{ ("`" ~ dw.conditioned_curves ~ "`") if dw.conditioned_curves != "—" else "—" }} | **{{ dw.status }}** |
+{% endfor %}
+
+{% endif %}
+| {% if not is_single_well %}Well | {% endif %}Target Curve | Ref | Overlap Samples | Suggested Shift $\Delta z$ (m) | Shift (samples) | Sliding P95 $|\text{Drift}|$ (m) | Peak NCC | Zero-Lag NCC | Conf | Lineage | Status |
+| :--- | {% if not is_single_well %}:--- | {% endif %}:---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+{% for dc in depth_alignment_summary.curve_table %}
+| {% if not is_single_well %}**{{ dc.well_name }}** | {% endif %}**`{{ dc.curve }}`** | `{{ dc.ref_curve }}` | {{ dc.samples }} | {{ "%+.3f"|format(dc.shift_m) }} | {{ "%+.2f"|format(dc.shift_samples) }} | {{ "%.3f"|format(dc.p95_drift_m) }}{{ " (↕)" if dc.variable_drift else "" }} | {{ "%.3f"|format(dc.peak_corr) }} | {{ "%.3f"|format(dc.zero_corr) }} | {{ "%.2f"|format(dc.confidence) }} | {{ "`" ~ dc.curve ~ "_ORI`" if dc.has_ori else "Raw" }} | **{{ dc.status }}** |
+{% endfor %}
+
+{% if assets.depth_alignment_plot %}
+{% set ns.fig = ns.fig + 1 %}
+
+![Figure {{ sec_num }}.{{ ns.fig }}: Inter-Log Depth Alignment, Bed-Boundary Correlogram & Sliding-Window Drift QC]({{ assets.depth_alignment_plot }})
+{% endif %}
+{% endif %}
+
+{% if badhole_rhob_summary is defined and badhole_rhob_summary.applied %}
+{% set ns.sub = ns.sub + 1 %}
+### {{ sec_num }}.{{ ns.sub }} Bad-Hole Bulk Density (`RHOB`) Reconstruction Audit
+
+Rugose washout intervals flagged by `BADHOLE` were reconstructed (`RHOB_DEN_CORR`, synthetic prediction `RHOB_SYN`) using **`{{ badhole_rhob_summary.method }}`**{% if badhole_rhob_summary.include_nphi %} (including `NPHI` predictor){% endif %}, while protecting `COAL_FLAG` intervals from false density overwriting:
+
+| Reconstruction Metric | Value | Notes |
+| :--- | :---: | :--- |
+| Good-Hole Calibration $R^2$ / RMSE | {{ "%.3f"|format(badhole_rhob_summary.good_hole_r2) if badhole_rhob_summary.good_hole_r2 is not none else "—" }} / {{ ("%.4f"|format(badhole_rhob_summary.good_hole_rmse) ~ " g/cc") if badhole_rhob_summary.good_hole_rmse is not none else "—" }} | Evaluated on {{ badhole_rhob_summary.good_hole_n }} good-hole, non-coal samples |
+| Good-Hole Mean Bias ($\text{RHOB}_{syn} - \text{RHOB}$) | {{ ("%+.4f"|format(badhole_rhob_summary.good_hole_bias) ~ " g/cc") if badhole_rhob_summary.good_hole_bias is not none else "—" }} | Parity target $|\text{Bias}| \le 0.02\text{ g/cc}$ |
+| Reconstructed Bad-Hole Samples (`DEN_CORR_FLAG`) | {{ badhole_rhob_summary.reconstructed_count }} | Mean shift $\overline{\Delta\text{RHOB}} = {{ ("%+.4f"|format(badhole_rhob_summary.mean_delta_rhob) ~ " g/cc") if badhole_rhob_summary.mean_delta_rhob is not none else "—" }}$ |
+| Protected Coal Samples (`COAL_FLAG`) | {{ badhole_rhob_summary.coal_protected_count }} | Excluded from good-hole fit & washout replacement |
+
+{% if assets.badhole_rhob_plot %}
+{% set ns.fig = ns.fig + 1 %}
+
+![Figure {{ sec_num }}.{{ ns.fig }}: Bad-Hole RHOB Reconstruction Good-Hole Parity & Washout Repair QC]({{ assets.badhole_rhob_plot }})
+{% endif %}
 {% endif %}

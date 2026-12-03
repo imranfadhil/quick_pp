@@ -4,6 +4,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import (
     JSON,
     REAL,
+    Boolean,
     CheckConstraint,
     ForeignKey,
     Integer,
@@ -192,6 +193,12 @@ class Well(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    mud_gas_peaks: Mapped[List["MudGasPeak"]] = relationship(
+        "MudGasPeak",
+        back_populates="well",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
     __table_args__ = (UniqueConstraint("project_id", "uwi", name="uq_project_id_uwi"),)
 
@@ -227,7 +234,12 @@ class FluidContact(Base):
         ForeignKey("wells.well_id", ondelete="CASCADE"), nullable=False
     )
     name: Mapped[str] = mapped_column(String(100), nullable=False)
-    depth: Mapped[float] = mapped_column(REAL, nullable=False)
+    depth: Mapped[float] = mapped_column(
+        REAL, nullable=False
+    )  # MDDF (measured depth from datum)
+    tvdss: Mapped[Optional[float]] = mapped_column(
+        REAL, nullable=True
+    )  # True Vertical Depth Sub-Sea (m)
     zone: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     contact_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     fault_block: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
@@ -237,7 +249,9 @@ class FluidContact(Base):
     well: Mapped["Well"] = relationship("Well", back_populates="fluid_contacts")
 
     __table_args__ = (
-        UniqueConstraint("well_id", "name", "depth", name="uq_well_id_contact_name_depth"),
+        UniqueConstraint(
+            "well_id", "name", "depth", name="uq_well_id_contact_name_depth"
+        ),
     )
 
     def __repr__(self):
@@ -311,6 +325,39 @@ class Perforation(Base):
         return f"<Perforation(perf_id={self.perf_id}, well_id={self.well_id}, name='{self.name}', top={self.top}, bottom={self.bottom})>"
 
 
+class MudGasPeak(Base):
+    """Discrete mud-gas chromatograph peak or show interval (e.g. transcribed from PDF mud logs)."""
+
+    __tablename__ = "mud_gas_peaks"
+
+    peak_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    well_id: Mapped[int] = mapped_column(
+        ForeignKey("wells.well_id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    depth: Mapped[float] = mapped_column(REAL, nullable=False)
+    depth_bottom: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    tgas: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    c1: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    c2: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    c3: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    ic4: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    nc4: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    c4: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    ic5: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    nc5: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    c5: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    well: Mapped["Well"] = relationship("Well", back_populates="mud_gas_peaks")
+
+    def __repr__(self):
+        return (
+            f"<MudGasPeak(peak_id={self.peak_id}, well_id={self.well_id}, "
+            f"name='{self.name}', depth={self.depth}, c1={self.c1})>"
+        )
+
+
 class HoleSection(Base):
     __tablename__ = "hole_sections"
 
@@ -331,11 +378,30 @@ class HoleSection(Base):
     mud_salinity: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # ppm
     rmf: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # ohm.m
     rmf_temp: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # degC
+    bht: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # degC
+    bht_depth: Mapped[Optional[float]] = mapped_column(
+        REAL, nullable=True
+    )  # MD (log depth unit)
+    rm: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # ohm.m
+    rm_temp: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # degC
+    rmc: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # ohm.m
+    rmc_temp: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)  # degC
+    filtrate_density: Mapped[Optional[float]] = mapped_column(
+        REAL, nullable=True
+    )  # g/cc (OBM/SBM base oil or WBM override)
+    kcl_pct: Mapped[Optional[float]] = mapped_column(
+        REAL, nullable=True
+    )  # % KCl / potassium in mud
+    barite: Mapped[Optional[bool]] = mapped_column(
+        Boolean, nullable=True
+    )  # barite-weighted mud flag
 
     well: Mapped["Well"] = relationship("Well", back_populates="hole_sections")
 
     __table_args__ = (
-        UniqueConstraint("well_id", "name", "top", "bottom", name="uq_well_id_hole_section"),
+        UniqueConstraint(
+            "well_id", "name", "top", "bottom", name="uq_well_id_hole_section"
+        ),
     )
 
     def __repr__(self):
@@ -419,6 +485,7 @@ class CoreSample(Base):
     )
     sample_name: Mapped[str] = mapped_column(String(100), nullable=False)
     depth: Mapped[float] = mapped_column(REAL, nullable=False)
+    facies: Mapped[Optional[str]] = mapped_column(Text)
     description: Mapped[Optional[str]] = mapped_column(Text)
     remark: Mapped[Optional[str]] = mapped_column(Text)
 

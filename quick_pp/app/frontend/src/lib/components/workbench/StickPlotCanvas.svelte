@@ -1,10 +1,13 @@
 <script lang="ts">
 	import { untrack, onDestroy } from 'svelte';
 	import { browser } from '$app/environment';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { depthAxisTicks, depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
+	import { evalPermTransformEquation, getFitExtraCoeffs } from '$lib/utils/permTransform';
 
 	let plotContainer = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
@@ -638,11 +641,36 @@
 
 		// Estimate permeability from porosity using permTransformResult fits or Timur-Coates correlation
 		let permEst = Math.max(0.05, 0.15 * Math.pow(10, 12.5 * phit));
-		const ptFits = untrack(() => projectData.permTransformResult?.fits);
-		if (ptFits && Object.keys(ptFits).length > 0) {
-			const firstFit = Object.values(ptFits)[0];
-			if (firstFit && Number.isFinite(firstFit.a) && Number.isFinite(firstFit.b)) {
-				permEst = Math.max(0.01, Math.pow(10, firstFit.a * phit + firstFit.b));
+		const ptRes = untrack(() => projectData.permTransformResult);
+		const ptFits = ptRes?.fits;
+		if (ptRes && (ptRes.global_fit || (ptFits && Object.keys(ptFits).length > 0))) {
+			const isGlobalPt = (ptRes.fit_scope ?? 'per_rt') === 'global';
+			const activeFit = isGlobalPt
+				? (ptRes.global_fit ?? (ptFits ? Object.values(ptFits)[0] : undefined))
+				: (ptFits ? Object.values(ptFits)[0] : ptRes.global_fit);
+			if (activeFit && Number.isFinite(activeFit.a) && Number.isFinite(activeFit.b)) {
+				const ptExtraPreds = ptRes.extra_predictors ?? [];
+				const ptExtraCoeffs = getFitExtraCoeffs(activeFit, ptExtraPreds);
+				const refVals =
+					ptExtraPreds.length > 0
+						? {
+								VSHALE: activeFit.predictor_medians?.['VSHALE'] ?? 0.15,
+								SWIRR: activeFit.predictor_medians?.['SWIRR'] ?? 0.25,
+								DT: activeFit.predictor_medians?.['DT'] ?? 70.0
+							}
+						: null;
+				const rawPerm = evalPermTransformEquation(
+					Math.max(1e-4, phit),
+					activeFit.a,
+					activeFit.b,
+					ptRes.equation_type ?? 'power_law',
+					ptExtraPreds,
+					ptExtraCoeffs,
+					refVals
+				);
+				if (rawPerm !== null && Number.isFinite(rawPerm) && rawPerm > 0) {
+					permEst = Math.max(0.01, rawPerm);
+				}
 			}
 		}
 
@@ -1252,6 +1280,7 @@
 					well: w.well_name,
 					tvd,
 					effTvd,
+					dispEffTvd: depthFromMeters(effTvd, depthDisplay.unit),
 					md,
 					zone: zn,
 					bvo,
@@ -1299,7 +1328,7 @@
 					line: { color: '#15803D', width: 1.4 },
 					hovertemplate:
 						`<b>${w.well_name}</b><br>` +
-						`${isFlattened ? 'Rel Depth' : 'TVDSS'}: %{y:.1f} m<br>` +
+						`${isFlattened ? 'Rel Depth' : 'TVDSS'}: %{customdata.dispEffTvd:.1f} ${depthDisplay.unit}<br>` +
 						'GR: %{x:.1f} gAPI<extra></extra>'
 				});
 			}
@@ -1373,7 +1402,7 @@
 				line: { color: '#047857', width: 1.5 },
 				hovertemplate:
 					`<b>${w.well_name}</b><br>` +
-					`${isFlattened ? 'Rel Depth' : 'TVDSS'}: %{y:.1f} m<br>` +
+					`${isFlattened ? 'Rel Depth' : 'TVDSS'}: %{customdata.dispEffTvd:.1f} ${depthDisplay.unit}<br>` +
 					'%{text}: %{x:.3f} v/v<extra></extra>'
 			});
 
@@ -1409,7 +1438,7 @@
 					line: { color: '#B91C1C', width: 1.6, dash: '4px,2px' },
 					hovertemplate:
 						`<b>${w.well_name}</b><br>` +
-						`${isFlattened ? 'Rel Depth' : 'TVDSS'}: %{y:.1f} m<br>` +
+						`${isFlattened ? 'Rel Depth' : 'TVDSS'}: %{customdata.dispEffTvd:.1f} ${depthDisplay.unit}<br>` +
 						'%{text}: %{x:.3f} v/v<extra></extra>'
 				});
 			}
@@ -1624,7 +1653,7 @@
 						xanchor: 'right',
 						yanchor: 'bottom',
 						showarrow: false,
-						text: `${cType} ${c.tvd.toFixed(0)}m`,
+						text: `${cType} ${depthFromMeters(c.tvd, depthDisplay.unit).toFixed(0)}${depthDisplay.unit}`,
 						font: { family: 'JetBrains Mono', size: 8.5, color: col },
 						bgcolor: 'rgba(255,255,255,0.85)'
 					});
@@ -1662,7 +1691,7 @@
 						xanchor: 'right',
 						yanchor: 'bottom',
 						showarrow: false,
-						text: `${modeledType} ${optContactTvd.toFixed(0)}m`,
+						text: `${modeledType} ${depthFromMeters(optContactTvd, depthDisplay.unit).toFixed(0)}${depthDisplay.unit}`,
 						font: { family: 'JetBrains Mono', size: 8.5, color: modeledCol },
 						bgcolor: 'rgba(255,255,255,0.85)'
 					});
@@ -1689,7 +1718,7 @@
 						xanchor: 'left',
 						yanchor: 'top',
 						showarrow: false,
-						text: `FWL ${effFwl.toFixed(0)}m`,
+						text: `FWL ${depthFromMeters(effFwl, depthDisplay.unit).toFixed(0)}${depthDisplay.unit}`,
 						font: { family: 'JetBrains Mono', size: 8.5, color: '#1D4ED8' },
 						bgcolor: 'rgba(239, 246, 255, 0.88)'
 					});
@@ -1795,8 +1824,8 @@
 					const descTxt = perf.description ? `<br>${perf.description}` : '';
 					const hoverTxt =
 						`<b>${w.well_name} — Perf ${perf.name}</b><br>` +
-						`${isFlattened ? 'Rel Depth' : 'TVDSS'}: ${y0.toFixed(1)} – ${y1.toFixed(1)} m<br>` +
-						`MD: ${Number(perf.top).toFixed(1)} – ${Number(perf.bottom).toFixed(1)} m${descTxt}`;
+						`${isFlattened ? 'Rel Depth' : 'TVDSS'}: ${depthFromMeters(y0, depthDisplay.unit).toFixed(1)} – ${depthFromMeters(y1, depthDisplay.unit).toFixed(1)} ${depthDisplay.unit}<br>` +
+						`MD: ${depthFromMeters(Number(perf.top), depthDisplay.unit).toFixed(1)} – ${depthFromMeters(Number(perf.bottom), depthDisplay.unit).toFixed(1)} ${depthDisplay.unit}${descTxt}`;
 					shapes.push({
 						type: 'rect',
 						xref: axisRefB,
@@ -1894,7 +1923,7 @@
 				xanchor: 'left',
 				yanchor: 'bottom',
 				showarrow: false,
-				text: `DATUM: ${targetTop || 'Top'} (0 m)`,
+				text: `DATUM: ${targetTop || 'Top'} (0 ${depthDisplay.unit})`,
 				font: { family: 'Inter', size: 9, color: '#1D4ED8' },
 				bgcolor: 'rgba(239, 246, 255, 0.92)',
 				bordercolor: '#93C5FD',
@@ -1902,6 +1931,14 @@
 			});
 		}
 
+		const dUnit = depthDisplay.unit;
+		const footTicks =
+			dUnit === 'ft'
+				? {
+						tickmode: 'array',
+						...depthAxisTicks(computedRange, 'ft')
+					}
+				: {};
 		const layout: any = {
 			autosize: true,
 			margin: { l: 54, r: 12, t: 8, b: 26 },
@@ -1912,11 +1949,12 @@
 			yaxis: {
 				title: {
 					text: isFlattened
-						? `Stratigraphic Depth Relative to ${targetTop || 'Top'} (m)`
-						: 'True Vertical Depth Subsea — TVDSS (m)',
+						? `Stratigraphic Depth Relative to ${targetTop || 'Top'} (${dUnit})`
+						: `True Vertical Depth Subsea — TVDSS (${dUnit})`,
 					font: { family: 'Inter', size: 10, color: '#334155' }
 				},
 				range: computedRange,
+				...footTicks,
 				showgrid: true,
 				gridcolor: '#E2E8F0',
 				zeroline: isFlattened,
@@ -2046,6 +2084,7 @@
 		void workbench.stickPlotFlattenTop;
 		void workbench.selectedZones;
 		void workbench.depthFilter;
+		void depthDisplay.unit;
 
 		const { traces, layout } = buildStickPlot();
 		untrack(() =>
@@ -2089,16 +2128,28 @@
 					}
 				});
 				(plotContainer as any).on('plotly_relayout', (ev: any) => {
+					let nextRange: [number, number] | null = null;
 					if (
 						typeof ev?.['yaxis.range[0]'] === 'number' &&
 						typeof ev?.['yaxis.range[1]'] === 'number'
 					) {
-						yRange = [ev['yaxis.range[0]'], ev['yaxis.range[1]']];
+						nextRange = [ev['yaxis.range[0]'], ev['yaxis.range[1]']];
 					} else if (
 						Array.isArray(ev?.['yaxis.range']) &&
 						ev['yaxis.range'].length === 2
 					) {
-						yRange = [ev['yaxis.range'][0], ev['yaxis.range'][1]];
+						nextRange = [ev['yaxis.range'][0], ev['yaxis.range'][1]];
+					}
+					if (nextRange) {
+						yRange = nextRange;
+						if (depthDisplay.unit === 'ft' && PlotlyLib && plotContainer) {
+							const { tickvals, ticktext } = depthAxisTicks(nextRange, 'ft');
+							PlotlyLib.relayout(plotContainer, {
+								'yaxis.tickmode': 'array',
+								'yaxis.tickvals': tickvals,
+								'yaxis.ticktext': ticktext
+							});
+						}
 					}
 				});
 			}
@@ -2360,9 +2411,12 @@
 								<button
 									type="button"
 									onclick={() => projectData.selectWell(well.well_name)}
-									title="Click to inspect {well.well_name} (Top TVDSS: {dispTopTvd.toFixed(
-										1
-									)}m{wDate.label ? ` · ${wDate.tooltip}` : ''})"
+									title="Click to inspect {well.well_name} (Top TVDSS: {depthFromMeters(
+										dispTopTvd,
+										depthDisplay.unit
+									).toFixed(1)}{depthDisplay.unit}{wDate.label
+										? ` · ${wDate.tooltip}`
+										: ''})"
 									class="truncate font-sans text-[9.5px] font-bold hover:underline {isActiveWell
 										? 'text-[var(--accent-primary)]'
 										: 'text-[var(--text-primary)]'}"
@@ -2408,13 +2462,17 @@
 								class="mono-num flex items-center justify-between text-[7.5px] whitespace-nowrap text-[var(--text-muted)]"
 							>
 								<span title="Top TVDSS ({activeZoneLabel})"
-									>Top:{dispTopTvd.toFixed(0)}m</span
+									>Top:{depthFromMeters(dispTopTvd, depthDisplay.unit).toFixed(
+										0
+									)}{depthDisplay.unit}</span
 								>
 								<span
 									class="font-semibold text-emerald-700"
 									title="Cumulative Hydrocarbon Pore Volume Column ({activeZoneLabel})"
 								>
-									HCPV:{dispHcpv.toFixed(2)}m
+									HCPV:{depthFromMeters(dispHcpv, depthDisplay.unit).toFixed(
+										2
+									)}{depthDisplay.unit}
 								</span>
 							</div>
 
@@ -2514,6 +2572,8 @@
 
 			<!-- Multi-Well TVDSS Stick Plot Canvas -->
 			<div
+				role="application"
+				aria-label="Multi-well stick plot canvas"
 				class="relative min-h-0 flex-1 overflow-hidden"
 				onpointermove={handlePlotPointerMove}
 			>
@@ -2696,7 +2756,15 @@
 																class="col-span-2 flex items-center justify-between border-t border-slate-100 pt-0.5 dark:border-slate-800"
 															>
 																<span class="font-bold text-blue-700">HAFWL</span>
-																<span>{fmtNum(r.hafwl, 1)}m</span>
+																<span
+																	>{fmtNum(
+																		depthFromMeters(
+																			r.hafwl,
+																			depthDisplay.unit
+																		),
+																		1
+																	)}{depthDisplay.unit}</span
+																>
 															</div>
 														{/if}
 													</div>
@@ -2723,7 +2791,17 @@
 					{#if isInspectionLocked}
 						<span class="inline-flex items-center gap-1 text-amber-700 dark:text-amber-400">
 							🔒 Locked at {workbench.stickPlotDatumMode === 'flattened' ? 'Rel Depth' : 'TVDSS'}:
-							<strong class="mono-num">{fmtDepth(activeInspectionTvd)}</strong>
+							<strong class="mono-num"
+								>{activeInspectionTvd != null
+									? fmtDepth(
+											depthFromMeters(
+												activeInspectionTvd,
+												depthDisplay.unit
+											),
+											depthDisplay.unit
+										)
+									: '—'}</strong
+							>
 						</span>
 						<button
 							type="button"
@@ -2735,7 +2813,17 @@
 					{:else}
 						<span class="inline-flex items-center gap-1 text-indigo-700 dark:text-indigo-400">
 							<span>Inspection active:</span>
-							<strong class="mono-num">{fmtDepth(activeInspectionTvd)}</strong>
+							<strong class="mono-num"
+								>{activeInspectionTvd != null
+									? fmtDepth(
+											depthFromMeters(
+												activeInspectionTvd,
+												depthDisplay.unit
+											),
+											depthDisplay.unit
+										)
+									: '—'}</strong
+							>
 						</span>
 						<span class="text-[10px] text-[var(--text-muted)]">
 							· [Space] to freeze · [I] to toggle

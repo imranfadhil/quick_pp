@@ -81,6 +81,11 @@ def run_mlflow_server(env):
     Raises:
         KeyError: If the specified environment is not found in MLFLOW_CONFIG.
     """
+    if mlflow is None:
+        raise ImportError(
+            "mlflow is required to run run_mlflow_server(). "
+            "Install optional ML tracking dependencies with: pip install 'quick-pp[ml]'"
+        )
     mlruns_dir = Path(str(MLFLOW_CONFIG[env]["artifact_location"]))
     os.makedirs(mlruns_dir, exist_ok=True)
     mlflog_config = MLFLOW_CONFIG[env]

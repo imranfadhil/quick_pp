@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { postJson } from '$lib/api/client';
 	import ImputationControls from '$lib/components/modules/ImputationControls.svelte';
+	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
@@ -21,7 +22,20 @@
 	// Keep selectedQaqcCurve valid and auto-toggle log scale for resistivity/permeability
 	$effect(() => {
 		const c = workbench.selectedQaqcCurve;
-		if (c === 'RT' || c === 'PERM' || c === 'CPERM' || c === 'RT_ENV_CORR') {
+		if (
+			c === 'RT' ||
+			c === 'RM' ||
+			c === 'RS' ||
+			c === 'RXO' ||
+			c === 'RMED' ||
+			c === 'RSHAL' ||
+			c === 'MSFL' ||
+			c === 'RXOZ' ||
+			c === 'RXO_EST' ||
+			c === 'PERM' ||
+			c === 'CPERM' ||
+			c === 'RT_ENV_CORR'
+		) {
 			workbench.mwQaqcLogScale = true;
 		} else if (c === 'GR' || c === 'NPHI' || c === 'RHOB' || c === 'DTC' || c === 'CALI') {
 			workbench.mwQaqcLogScale = false;
@@ -308,6 +322,7 @@
 					rugosity_window: Math.round(bp.rugosityWindow),
 					rhob_trend_factor: bp.rhobTrendFactor,
 					cali_spike_threshold: bp.caliSpikeThreshold,
+					cali_deriv_threshold: bp.caliDerivThreshold > 0 ? bp.caliDerivThreshold : 0,
 					save: persist
 				}
 			);
@@ -326,12 +341,19 @@
 		}
 	}
 
+	const MW_ENV_SKIPPABLE = ['GR', 'NPHI', 'RHOB', 'PEF', 'RT', 'DT'] as const;
+	function toggleMwEnvSkip(curve: string) {
+		const cur = Array.isArray(qp.envSkipCurves) ? qp.envSkipCurves : [];
+		qp.envSkipCurves = cur.includes(curve) ? cur.filter((c) => c !== curve) : [...cur, curve];
+	}
+
 	async function runBatchEnvCorrections(persist: boolean = false) {
 		if (!workbench.projectId) return;
 		projectData.isComputingMultiWell = true;
 		projectData.error = null;
 		statusBanner = null;
 		try {
+			const override = Boolean(qp.envOverrideHeaders);
 			const res = await postJson<{
 				saved: boolean;
 				saved_wells: number;
@@ -344,11 +366,19 @@
 					zones: activeZoneSubset(),
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
+					use_hole_sections: qp.envUseHoleSections,
+					tool_type: qp.envToolType,
+					res_tool: qp.envResTool === 'auto' ? null : qp.envResTool,
 					bitsize_default: qp.envBitsize,
-					mud_weight: qp.envMudWeight,
-					surface_temp: qp.envSurfaceTemp,
-					temp_grad: qp.envTempGrad,
-					salinity_ppm: qp.envSalinity,
+					mud_type: override ? qp.envMudType : null,
+					mud_weight: override ? qp.envMudWeight : null,
+					surface_temp: override ? qp.envSurfaceTemp : null,
+					temp_grad: override ? qp.envTempGrad : null,
+					salinity_ppm: override ? (qp.envMudType === 'WBM' ? qp.envSalinity : 0) : null,
+					kcl_pct:
+						override && qp.envMudType === 'WBM' && qp.envKclPct > 0 ? qp.envKclPct : null,
+					barite: override && qp.envBarite ? true : null,
+					skip_curves: qp.envSkipCurves.length > 0 ? qp.envSkipCurves : null,
 					rho_mudcake: qp.envRhoMudcake,
 					save: persist
 				}
@@ -373,11 +403,115 @@
 		projectData.multiWellQaqcResult?.field_stats?.[workbench.selectedQaqcCurve] ?? null
 	);
 	let anomalies = $derived(projectData.multiWellQaqcResult?.anomalies ?? []);
+
+	let hasNormCurves = $derived(
+		availableCurves.some((c) => c.toUpperCase().endsWith('_NORM')) ||
+			projectData.stratNormReport.length > 0
+	);
+	let hasOriBackups = $derived(
+		availableCurves.some(
+			(c) =>
+				c.toUpperCase().endsWith('_ORI') &&
+				c.toUpperCase() !== 'CPORE_ORI' &&
+				c.toUpperCase() !== 'CPERM_ORI'
+		) || projectData.mwConditioningChanges.length > 0
+	);
+	let hasBatchBadhole = $derived(
+		availableCurves.some((c) => ['BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG'].includes(c.toUpperCase())) ||
+			projectData.mwBadholeSummaries.length > 0
+	);
+	let hasBatchEnvCorr = $derived(
+		availableCurves.some((c) => c.toUpperCase().endsWith('_ENV_CORR')) ||
+			envSummaryRows.length > 0
+	);
+
+	async function resetStratNormalization() {
+		const res = await projectData.resetProjectQaqc({
+			action: 'clear_curves',
+			wellNames: activeWellSubset(),
+			suffixes: ['_NORM'],
+			save: true
+		});
+		if (res) {
+			projectData.stratNormReport = [];
+			workbench.lithoParams.useNormalizedLogs = false;
+			if (workbench.mwQaqcCompareMode === 'norm') workbench.mwQaqcCompareMode = 'none';
+			await loadDistributions();
+			statusBanner = `Cleared ${res.cleared_curves.join(', ') || '*_NORM'} across ${res.wells_count} wells ✓`;
+		}
+	}
+
+	async function revertBatchConditioning() {
+		const res = await projectData.resetProjectQaqc({
+			action: 'restore_ori',
+			wellNames: activeWellSubset(),
+			dropOri: true,
+			save: true
+		});
+		if (res) {
+			projectData.mwConditioningChanges = [];
+			await loadDistributions();
+			statusBanner = `Restored ${res.restored_curves.join(', ') || 'raw curves'} from *_ORI across ${res.wells_count} wells ✓`;
+		}
+	}
+
+	async function resetBatchBadhole() {
+		const res = await projectData.resetProjectQaqc({
+			action: 'clear_curves',
+			wellNames: activeWellSubset(),
+			curves: [
+				'BADHOLE',
+				'BADHOLE_BASE',
+				'BAD_HOLE',
+				'BAD_HOLE_FLAG',
+				'BS',
+				'DCALI',
+				'CALI_FLAG',
+				'DRHO_FLAG',
+				'RUGOSITY_FLAG'
+			],
+			save: true
+		});
+		if (res) {
+			projectData.mwBadholeSummaries = [];
+			await loadDistributions();
+			statusBanner = `Cleared BADHOLE flags across ${res.wells_count} wells ✓`;
+		}
+	}
+
+	async function resetBatchEnvCorrections() {
+		const res = await projectData.resetProjectQaqc({
+			action: 'clear_curves',
+			wellNames: activeWellSubset(),
+			curves: [
+				'INVASION_FLAG',
+				'INVASION_PROFILE',
+				'RXO_EST',
+				'DI_EST',
+				'ENV_QC_REASON',
+				'HOLE_SEVERITY',
+				'ENV_TEMP_C',
+				'ENV_BS',
+				'ENV_RM',
+				'ENV_RMF',
+				'ENV_RW'
+			],
+			suffixes: ['_ENV_CORR', '_QC_CONF', '_QC_STATUS', '_SIGMA', '_CORR_DELTA'],
+			save: true
+		});
+		if (res) {
+			envSummaryRows = [];
+			if (workbench.mwQaqcCompareMode === 'corr') workbench.mwQaqcCompareMode = 'none';
+			await loadDistributions();
+			statusBanner = `Cleared environmental correction curves across ${res.wells_count} wells ✓`;
+		}
+	}
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
 	<div class="flex-1 overflow-y-auto">
 		<SavedParamsIndicator modules={['mw-qaqc']} />
+		<InputConditioningBar scope="multi-well" />
 		<ImputationControls />
 		<!-- 1. Multi-Well Curve Distributions & Grouping -->
 		<ParameterSection
@@ -659,7 +793,34 @@
 				>
 					Save *_NORM
 				</button>
+				{#if hasNormCurves}
+					<button
+						type="button"
+						disabled={projectData.isComputingMultiWell}
+						onclick={resetStratNormalization}
+						title="Delete *_NORM curves across selected wells"
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-slate-100 disabled:opacity-50"
+					>
+						Reset
+					</button>
+				{/if}
 			</div>
+
+			<label
+				class="mt-1.5 flex cursor-pointer items-start gap-2 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1.5"
+			>
+				<input
+					type="checkbox"
+					bind:checked={workbench.lithoParams.useNormalizedLogs}
+					class="mt-0.5 h-3.5 w-3.5 shrink-0 accent-purple-700"
+				/>
+				<span class="text-[10px] leading-snug text-[var(--text-secondary)]">
+					<span class="font-semibold text-[var(--text-primary)]">
+						Use normalized logs (*_NORM) downstream
+					</span>
+					— feed <span class="mono-num">*_NORM</span> into single-well and batch evaluations when present.
+				</span>
+			</label>
 
 			{#if projectData.stratNormReport.length > 0}
 				<div class="mt-1.5 max-h-44 overflow-y-auto border border-[var(--border-hairline)]">
@@ -797,7 +958,7 @@
 								bind:value={aliasTargetCurve}
 								class="mono-num h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-semibold"
 							>
-								{#each STANDARD_RAW_CURVES as std}
+								{#each [...STANDARD_RAW_CURVES, 'RM', 'RS', 'RXO'] as std}
 									<option value={std}>{std}</option>
 								{/each}
 							</select>
@@ -938,6 +1099,23 @@
 					</div>
 				</div>
 			{/if}
+
+			{#if hasOriBackups}
+				<div class="mt-2 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-1.5 text-[10px]">
+					<span class="text-[var(--text-secondary)]">
+						Original curves backed up as <strong class="mono-num">*_ORI</strong>
+					</span>
+					<button
+						type="button"
+						disabled={projectData.isComputingMultiWell}
+						onclick={revertBatchConditioning}
+						title="Restore overwritten curves across selected wells from *_ORI backups"
+						class="h-6 rounded-xs border border-amber-300 bg-amber-50 px-2 text-[10px] font-semibold text-amber-800 hover:bg-amber-100 disabled:opacity-50"
+					>
+						↺ Revert Edited (*_ORI)
+					</button>
+				</div>
+			{/if}
 		</ParameterSection>
 
 		<!-- 4. Batch Badhole Flagging Across Wells -->
@@ -1029,18 +1207,40 @@
 					</span>
 				</label>
 
-				<label
-					class="flex cursor-pointer items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1"
-				>
-					<span class="flex items-center gap-1.5 font-medium">
-						<input
-							type="checkbox"
-							bind:checked={qp.badhole.useRugosity}
-							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
-						/>
-						<span>4. Rolling Rugosity & RHOB Drop</span>
-					</span>
-				</label>
+				<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1">
+					<label class="flex cursor-pointer items-center justify-between">
+						<span class="flex items-center gap-1.5 font-medium">
+							<input
+								type="checkbox"
+								bind:checked={qp.badhole.useRugosity}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+							/>
+							<span>4. Rolling Rugosity &amp; RHOB Drop</span>
+						</span>
+					</label>
+					{#if qp.badhole.useRugosity}
+						<div class="mt-1 grid grid-cols-2 gap-x-2">
+							<NumericScrubber
+								label="CALI Spike"
+								bind:value={qp.badhole.caliSpikeThreshold}
+								unit="in"
+								min={0.2}
+								max={4.0}
+								step={0.1}
+								decimals={2}
+							/>
+							<NumericScrubber
+								label="|dCALI/dz| (0=off)"
+								bind:value={qp.badhole.caliDerivThreshold}
+								unit="in/m"
+								min={0.0}
+								max={10.0}
+								step={0.25}
+								decimals={2}
+							/>
+						</div>
+					{/if}
+				</div>
 			</div>
 
 			<div class="mt-1.5 flex gap-1.5">
@@ -1060,6 +1260,17 @@
 				>
 					Save BADHOLE
 				</button>
+				{#if hasBatchBadhole}
+					<button
+						type="button"
+						disabled={projectData.isComputingMultiWell}
+						onclick={resetBatchBadhole}
+						title="Clear BADHOLE, BS, and DCALI curves across selected wells"
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-slate-100 disabled:opacity-50"
+					>
+						Reset
+					</button>
+				{/if}
 			</div>
 
 			{#if projectData.mwBadholeSummaries.length > 0}
@@ -1097,12 +1308,59 @@
 		<!-- 5. Batch Borehole Environmental Corrections -->
 		<ParameterSection
 			title="Batch Environmental Corrections"
-			badge="GR / NPHI / RHOB / RT"
+			badge="GR / NPHI / RHOB / PEF / RT / DT"
 			defaultOpen={false}
 		>
+			<div class="mb-1.5 space-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10.5px]">
+				<label class="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-primary)]">
+					<input
+						type="checkbox"
+						bind:checked={qp.envUseHoleSections}
+						class="h-3.5 w-3.5 accent-blue-600"
+					/>
+					<span>Use each well's Hole Sections &amp; BHT records</span>
+				</label>
+				<label
+					class="flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-primary)]"
+					title="When unchecked, each well keeps its own LAS header mud weight, salinity, and geothermal gradient"
+				>
+					<input
+						type="checkbox"
+						bind:checked={qp.envOverrideHeaders}
+						class="h-3.5 w-3.5 accent-amber-600"
+					/>
+					<span>Override per-well LAS headers with batch scalars</span>
+				</label>
+			</div>
+
+			<div class="mb-1 grid grid-cols-2 gap-x-2 text-[10.5px]">
+				<label class="flex flex-col gap-0.5 text-[var(--text-secondary)]">
+					<span>Tool Conveyance</span>
+					<select
+						bind:value={qp.envToolType}
+						class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-xs text-[var(--text-primary)]"
+					>
+						<option value="WL">Wireline</option>
+						<option value="LWD">LWD</option>
+					</select>
+				</label>
+				<label class="flex flex-col gap-0.5 text-[var(--text-secondary)]">
+					<span>Resistivity Tool</span>
+					<select
+						bind:value={qp.envResTool}
+						class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-xs text-[var(--text-primary)]"
+					>
+						<option value="auto">Auto</option>
+						<option value="induction">Induction</option>
+						<option value="laterolog">Laterolog</option>
+						<option value="propagation">Propagation (LWD)</option>
+					</select>
+				</label>
+			</div>
+
 			<div class="grid grid-cols-2 gap-x-2">
 				<NumericScrubber
-					label="Bit Size"
+					label="Fallback Bit Size"
 					bind:value={qp.envBitsize}
 					unit="in"
 					min={4.5}
@@ -1110,38 +1368,104 @@
 					step={0.25}
 				/>
 				<NumericScrubber
-					label="Mud Weight"
-					bind:value={qp.envMudWeight}
-					unit="ppg"
-					min={8.0}
-					max={18.0}
-					step={0.2}
-				/>
-				<NumericScrubber
-					label="Surface Temp"
-					bind:value={qp.envSurfaceTemp}
-					unit="°F"
-					min={40}
-					max={120}
-					step={2}
-				/>
-				<NumericScrubber
-					label="Temp Gradient"
-					bind:value={qp.envTempGrad}
-					unit="°F/100ft"
-					min={0.5}
-					max={3.5}
-					step={0.1}
+					label="Mudcake Density"
+					bind:value={qp.envRhoMudcake}
+					unit="g/cc"
+					min={1.0}
+					max={2.6}
+					step={0.05}
 				/>
 			</div>
-			<NumericScrubber
-				label="Mud Filtrate Salinity"
-				bind:value={qp.envSalinity}
-				unit="ppm"
-				min={1000}
-				max={250000}
-				step={2000}
-			/>
+
+			{#if qp.envOverrideHeaders}
+				<div class="mt-1 rounded-xs border border-amber-200 bg-amber-50/50 p-1.5">
+					<div class="mb-1 flex items-center justify-between gap-2 text-[10.5px]">
+						<select
+							bind:value={qp.envMudType}
+							class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-xs text-[var(--text-primary)]"
+						>
+							<option value="WBM">WBM</option>
+							<option value="OBM">OBM</option>
+							<option value="SBM">SBM</option>
+						</select>
+						<label class="flex cursor-pointer items-center gap-1 text-[10.5px] font-medium text-[var(--text-primary)]">
+							<input
+								type="checkbox"
+								bind:checked={qp.envBarite}
+								class="h-3.5 w-3.5 accent-amber-600"
+							/>
+							<span>Barite mud</span>
+						</label>
+					</div>
+					<div class="grid grid-cols-2 gap-x-2">
+						<NumericScrubber
+							label="Mud Weight"
+							bind:value={qp.envMudWeight}
+							unit="ppg"
+							min={8.0}
+							max={18.0}
+							step={0.2}
+						/>
+						<NumericScrubber
+							label="Surface Temp"
+							bind:value={qp.envSurfaceTemp}
+							unit="°F"
+							min={40}
+							max={120}
+							step={2}
+						/>
+						<NumericScrubber
+							label="Temp Gradient"
+							bind:value={qp.envTempGrad}
+							unit="°F/100ft"
+							min={0.5}
+							max={3.5}
+							step={0.1}
+						/>
+						{#if qp.envMudType === 'WBM'}
+							<NumericScrubber
+								label="KCl Conc."
+								bind:value={qp.envKclPct}
+								unit="%"
+								min={0}
+								max={30}
+								step={0.5}
+								decimals={1}
+							/>
+						{/if}
+					</div>
+					{#if qp.envMudType === 'WBM'}
+						<NumericScrubber
+							label="Mud Filtrate Salinity"
+							bind:value={qp.envSalinity}
+							unit="ppm"
+							min={0}
+							max={250000}
+							step={2000}
+						/>
+					{/if}
+				</div>
+			{/if}
+
+			<div class="mt-1">
+				<div class="mb-0.5 text-[9.5px] font-medium text-[var(--text-secondary)]">
+					Skip Curves (bypass vendor-corrected):
+				</div>
+				<div class="flex flex-wrap gap-1">
+					{#each MW_ENV_SKIPPABLE as curve (curve)}
+						{@const skipped = qp.envSkipCurves.includes(curve)}
+						<button
+							type="button"
+							onclick={() => toggleMwEnvSkip(curve)}
+							class="mono-num rounded-xs border px-1.5 py-0.5 text-[9.5px] font-semibold {skipped
+								? 'border-amber-400 bg-amber-100 text-amber-900'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						>
+							{skipped ? '✕ ' : ''}{curve}
+						</button>
+					{/each}
+				</div>
+			</div>
 
 			<div class="mt-1.5 flex gap-1.5">
 				<button
@@ -1160,6 +1484,36 @@
 				>
 					Save *_CORR
 				</button>
+				{#if hasBatchEnvCorr}
+					<button
+						type="button"
+						disabled={projectData.isComputingMultiWell}
+						onclick={resetBatchEnvCorrections}
+						title="Delete *_ENV_CORR, *_QC_CONF, and *_SIGMA curves across selected wells"
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-slate-100 disabled:opacity-50"
+					>
+						Reset
+					</button>
+				{/if}
+			</div>
+
+			<div class="mt-1.5 flex flex-col gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1.5 text-[10px]">
+				<label class="flex cursor-pointer items-center gap-1.5 text-[var(--text-secondary)]">
+					<input
+						type="checkbox"
+						bind:checked={workbench.envCorrParams.useEnvCorrected}
+						class="h-3.5 w-3.5 shrink-0 accent-emerald-700"
+					/>
+					<span class="font-medium text-[var(--text-primary)]">Use *_ENV_CORR logs downstream</span>
+				</label>
+				<label class="flex cursor-pointer items-center gap-1.5 text-[var(--text-secondary)]">
+					<input
+						type="checkbox"
+						bind:checked={workbench.envCorrParams.confidenceWeighting}
+						class="h-3.5 w-3.5 shrink-0 accent-teal-700"
+					/>
+					<span class="font-medium text-[var(--text-primary)]">Weight washouts by *_QC_CONF</span>
+				</label>
 			</div>
 
 			{#if envSummaryRows.length > 0}

@@ -1,11 +1,12 @@
 import asyncio
 import os
+import re
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
 import numpy as np
@@ -34,6 +35,7 @@ from quick_pp.config import Config
 from quick_pp.database import objects as db_objects
 from quick_pp.las_handler import (
     _las_header_to_dataframe,
+    build_default_hole_sections_from_runs,
     compute_curve_qaqc,
     extract_las_metadata,
     fast_read_las,
@@ -100,6 +102,152 @@ def read_las_file(input_path: Path, destination: Path):
         ) from e
 
 
+_CSV_UNIT_HEADER_RE = re.compile(
+    r"^\s*([^\(\[\{]+?)\s*[\(\[\{]\s*([^\)\]\}]+?)\s*[\)\]\}]\s*$"
+)
+_MUD_GAS_TARGETS = {"TGAS", "C1", "C2", "C3", "IC4", "NC4", "C4", "IC5", "NC5", "C5"}
+
+
+def _infer_curve_auto_conversion(
+    target_m: str, raw_u: str
+) -> Tuple[str, Optional[str]]:
+    """Return ``(target_unit, auto_conversion_badge)`` for preview inspection."""
+    target_u = raw_u
+    auto_conv: Optional[str] = None
+    u_up = raw_u.upper()
+    if target_m in ("DEPTH", "TVD", "TVDSS") and u_up in (
+        "FT",
+        "F",
+        "FEET",
+        "0.1 IN",
+        "0.1IN",
+    ):
+        target_u = "m"
+        auto_conv = f"{raw_u} -> m"
+    elif target_m in ("NPHI", "PHIT", "PHIE", "CPORE", "CPOR") and u_up in (
+        "%",
+        "PU",
+        "P.U.",
+        "PCT",
+    ):
+        target_u = "v/v"
+        auto_conv = f"{raw_u} -> v/v"
+    elif target_m == "RHOB" and u_up in ("KG/M3", "KGM3"):
+        target_u = "g/cc"
+        auto_conv = f"{raw_u} -> g/cc"
+    elif target_m in ("DT", "DTC", "DTS") and u_up in ("US/M", "USEC/M"):
+        target_u = "us/ft"
+        auto_conv = f"{raw_u} -> us/ft"
+    elif target_m in _MUD_GAS_TARGETS and u_up in (
+        "%",
+        "PCT",
+        "PERCENT",
+        "VOL%",
+        "MOL%",
+        "%VOL",
+        "%MOL",
+        "V/V",
+        "FRAC",
+        "MOL/MOL",
+        "VOL/VOL",
+    ):
+        target_u = "ppm"
+        auto_conv = f"{raw_u} -> ppm"
+    elif not target_u and target_m in Config.VARS:
+        target_u = Config.VARS[target_m].get("unit", "")
+    return target_u, auto_conv
+
+
+def _read_log_csv(
+    path: Path,
+    original_filename: str,
+    nrows: Optional[int] = None,
+) -> Tuple[pd.DataFrame, Dict[str, str], str]:
+    """Read a depth-indexed well/mud-log CSV file.
+
+    Supports embedded header units (e.g. ``C1 (ppm)``, ``DEPTH [m]``) as well as
+    an optional second unit row (common in mud-logging ASCII/CSV exports).
+    """
+    raw_df = pd.read_csv(
+        path,
+        sep=None,
+        engine="python",
+        nrows=(nrows + 2) if nrows is not None else None,
+        dtype=str,
+    )
+    if raw_df.empty:
+        raise ValueError(f"CSV log file '{original_filename}' contains no rows.")
+
+    clean_cols: List[str] = []
+    units: Dict[str, str] = {}
+    for col in raw_df.columns:
+        col_str = str(col).strip()
+        m = _CSV_UNIT_HEADER_RE.match(col_str)
+        if m:
+            name = m.group(1).strip()
+            unit = m.group(2).strip()
+        else:
+            name = col_str
+            unit = ""
+        clean_cols.append(name)
+        units[name.upper()] = unit
+    raw_df.columns = clean_cols
+
+    # Detect an optional unit row immediately below the header (e.g., m, ppm, ppm, %)
+    if len(raw_df) >= 2:
+        first_row = raw_df.iloc[0]
+        non_meta_cols = [
+            c
+            for c in raw_df.columns
+            if c.upper() not in ("WELL", "WELL_NAME", "UWI", "WELLBORE")
+        ]
+        if non_meta_cols:
+            parsed_num = pd.to_numeric(first_row[non_meta_cols], errors="coerce")
+            has_unit_text = any(
+                str(first_row[c]).strip() not in ("", "nan", "None")
+                for c in non_meta_cols
+            )
+            if has_unit_text and parsed_num.isna().mean() >= 0.7:
+                for c in non_meta_cols:
+                    u_val = str(first_row[c]).strip()
+                    if (
+                        u_val
+                        and u_val.lower() not in ("nan", "none")
+                        and not units.get(c.upper())
+                    ):
+                        units[c.upper()] = u_val
+                raw_df = raw_df.iloc[1:].reset_index(drop=True)
+
+    if nrows is not None:
+        raw_df = raw_df.iloc[:nrows].copy()
+
+    well_col = next(
+        (c for c in raw_df.columns if c.upper() in ("WELL_NAME", "WELL", "WELLBORE")),
+        None,
+    )
+    if well_col and raw_df[well_col].dropna().astype(str).str.strip().ne("").any():
+        w_name = (
+            raw_df[well_col]
+            .dropna()
+            .astype(str)
+            .str.strip()
+            .loc[lambda s: s != ""]
+            .iloc[0]
+        )
+    else:
+        w_name = Path(original_filename).stem
+
+    # Coerce numeric curve columns
+    for c in raw_df.columns:
+        if c.upper() in ("WELL_NAME", "WELL", "UWI", "WELLBORE"):
+            continue
+        num_s = pd.to_numeric(raw_df[c], errors="coerce")
+        if num_s.notna().any():
+            raw_df[c] = num_s
+
+    return raw_df, units, w_name
+
+
 def _inspect_single_log_file_worker(
     file_id: str, file_path_str: str, original_filename: str
 ) -> Dict[str, Any]:
@@ -130,6 +278,69 @@ def _inspect_single_log_file_worker(
             inspection_ms=elapsed_ms,
         )
         return res.model_dump()
+
+    if ext == ".csv":
+        df_csv, csv_units, w_name = _read_log_csv(p, original_filename, nrows=200)
+        raw_cols = [
+            str(c)
+            for c in df_csv.columns
+            if str(c).upper() not in ("WELL_NAME", "WELL", "UWI", "WELLBORE")
+        ]
+        col_map = mnemonic_mapper(raw_cols, curve_units=csv_units)
+        depth_col = next(
+            (c for c in raw_cols if col_map.get(c, c.upper()) == "DEPTH"), None
+        )
+        start_d = stop_d = step_d = None
+        depth_unit = "m"
+        if depth_col is not None:
+            d_vals = pd.to_numeric(df_csv[depth_col], errors="coerce").dropna()
+            if not d_vals.empty:
+                start_d = float(d_vals.min())
+                stop_d = float(d_vals.max())
+                diffs = np.diff(np.sort(d_vals.unique()))
+                pos_diffs = diffs[diffs > 1e-6]
+                if len(pos_diffs) > 0:
+                    step_d = round(float(np.median(pos_diffs)), 4)
+            depth_unit = csv_units.get(depth_col.upper(), "") or "m"
+        meta = WellHeaderMetadata(
+            well_name=w_name,
+            uwi=w_name,
+            start_depth=start_d,
+            stop_depth=stop_d,
+            step=step_d,
+            depth_unit=depth_unit,
+        )
+        curves_list: List[CurveInspectionItem] = []
+        qaqc_warnings: List[str] = []
+        if depth_col is None:
+            qaqc_warnings.append(
+                "No DEPTH/DEPT/MD column auto-detected in CSV; map your depth column to DEPTH before importing."
+            )
+        for c in raw_cols:
+            target_m = col_map.get(c, c.upper())
+            raw_u = csv_units.get(c.upper(), "")
+            target_u, auto_conv = _infer_curve_auto_conversion(target_m, raw_u)
+            curves_list.append(
+                CurveInspectionItem(
+                    raw_mnemonic=c,
+                    target_mnemonic=target_m,
+                    raw_unit=raw_u,
+                    target_unit=target_u,
+                    auto_conversion=auto_conv,
+                    include=True,
+                )
+            )
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return LogInspectFileResult(
+            file_id=file_id,
+            filename=original_filename,
+            format="CSV",
+            file_size_bytes=file_size,
+            metadata=meta,
+            curves=curves_list,
+            qaqc_warnings=qaqc_warnings,
+            inspection_ms=elapsed_ms,
+        ).model_dump()
 
     if ext == ".parquet":
         df_pq = pd.read_parquet(p)
@@ -178,7 +389,11 @@ def _inspect_single_log_file_worker(
     meta = WellHeaderMetadata(**meta_dict)
 
     raw_mnemonics = [str(c.mnemonic).strip() for c in las_header.curves]
-    mapped_mnemonics = mnemonic_mapper(raw_mnemonics)
+    raw_units_inspect = {
+        str(c.mnemonic).strip().upper(): str(getattr(c, "unit", "") or "").strip()
+        for c in las_header.curves
+    }
+    mapped_mnemonics = mnemonic_mapper(raw_mnemonics, curve_units=raw_units_inspect)
 
     curves_list: List[CurveInspectionItem] = []
     qaqc_warnings: List[str] = []
@@ -189,34 +404,7 @@ def _inspect_single_log_file_worker(
         raw_u = str(getattr(c, "unit", "") or "").strip()
         descr = str(getattr(c, "descr", "") or "").strip()
 
-        target_u = raw_u
-        auto_conv = None
-        u_up = raw_u.upper()
-        if target_m in ("DEPTH", "TVD", "TVDSS") and u_up in (
-            "FT",
-            "F",
-            "FEET",
-            "0.1 IN",
-            "0.1IN",
-        ):
-            target_u = "m"
-            auto_conv = f"{raw_u} -> m"
-        elif target_m in ("NPHI", "PHIT", "PHIE", "CPORE", "CPOR") and u_up in (
-            "%",
-            "PU",
-            "P.U.",
-            "PCT",
-        ):
-            target_u = "v/v"
-            auto_conv = f"{raw_u} -> v/v"
-        elif target_m == "RHOB" and u_up in ("KG/M3", "KGM3"):
-            target_u = "g/cc"
-            auto_conv = f"{raw_u} -> g/cc"
-        elif target_m in ("DT", "DTC", "DTS") and u_up in ("US/M", "USEC/M"):
-            target_u = "us/ft"
-            auto_conv = f"{raw_u} -> us/ft"
-        elif not target_u and target_m in Config.VARS:
-            target_u = Config.VARS[target_m].get("unit", "")
+        target_u, auto_conv = _infer_curve_auto_conversion(target_m, raw_u)
 
         curves_list.append(
             CurveInspectionItem(
@@ -360,6 +548,38 @@ def _parse_single_log_file_worker(task_spec: Dict[str, Any]) -> Dict[str, Any]:
                 }
                 for key, value in meta_dict.items()
                 if not isinstance(value, (dict, list)) and value is not None
+            ]
+        )
+    elif ext == ".csv":
+        raw_df, raw_units, w_name = _read_log_csv(file_path, original_filename)
+        raw_units.update(unit_overrides)
+        # Drop raw metadata columns so they are populated uniformly below
+        drop_meta = [
+            c for c in raw_df.columns if str(c).upper() in ("WELL", "WELLBORE")
+        ]
+        if drop_meta:
+            raw_df = raw_df.drop(columns=drop_meta, errors="ignore")
+        df, std_units, _ = standardize_curve_units(
+            raw_df,
+            curve_units=raw_units,
+            target_depth_uom=target_depth_uom,
+            custom_mnemonic_map=custom_mnemonic_map,
+            curve_lineage=curve_lineage,
+        )
+        if "DEPTH" not in df.columns:
+            raise ValueError(
+                f"No DEPTH column found in CSV '{original_filename}'. Map your depth column to DEPTH."
+            )
+        meta_dict = WellHeaderMetadata(well_name=w_name, uwi=w_name).model_dump()
+        header_df = pd.DataFrame(
+            [
+                {
+                    "section": "Well",
+                    "mnemonic": "WELL",
+                    "unit": "",
+                    "value": w_name,
+                    "descr": "WELL",
+                }
             ]
         )
     elif ext == ".parquet":
@@ -979,6 +1199,22 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                         list(merged_demo_hdr.get("curve_lineage") or []) + lineage
                     )
                     _ephemeral_well_headers[(project_id, well_name)] = merged_demo_hdr
+                    from quick_pp.app.backend.services.workspace import (
+                        _ephemeral_well_configs,
+                    )
+
+                    eph_cfg = _ephemeral_well_configs.setdefault(
+                        (project_id, well_name), {}
+                    )
+                    if not eph_cfg.get("hole_sections"):
+                        seeded_secs = build_default_hole_sections_from_runs(
+                            well_runs,
+                            spliced_df=spliced_df,
+                            primary_meta=primary_meta,
+                            depth_uom=payload.target_depth_uom,
+                        )
+                        if seeded_secs:
+                            eph_cfg["hole_sections"] = seeded_secs
                     _merged_data_cache[f"{project_id}_{well_name}_0.16"] = (
                         time.time(),
                         spliced_df.copy(),
@@ -1053,6 +1289,22 @@ async def commit_log_files(request: Request) -> Dict[str, Any]:
                                 well_obj.add_formation_tops(r["embedded_tops"])
                             if r.get("embedded_core"):
                                 well_obj.replace_rca_samples(r["embedded_core"])
+
+                        # Auto-seed default hole section(s) from LAS/DLIS metadata if none exist yet
+                        try:
+                            existing_hs = well_obj.get_hole_sections()
+                            if existing_hs.empty:
+                                seeded_secs = build_default_hole_sections_from_runs(
+                                    well_runs,
+                                    spliced_df=spliced_df,
+                                    primary_meta=primary_meta,
+                                    depth_uom=payload.target_depth_uom
+                                    or well_obj.depth_uom,
+                                )
+                                if seeded_secs:
+                                    well_obj.add_hole_sections(seeded_secs)
+                        except Exception:
+                            pass
 
                         session.flush()
                     _ephemeral_well_headers.pop((project_id, well_name), None)

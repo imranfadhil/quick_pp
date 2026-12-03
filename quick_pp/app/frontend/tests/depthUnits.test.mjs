@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { depthAxisTicks, depthFromMeters, depthToMeters } from '../src/lib/utils/depthUnits.ts';
+import {
+	convertDepthOrNull,
+	convertDepthValue,
+	depthAxisTicks,
+	depthFromMeters,
+	depthToMeters,
+	isMeterZonalSummaryColumn,
+	normalizeDepthUnit
+} from '../src/lib/utils/depthUnits.ts';
 
 test('converts depths between feet and meters without rounding', () => {
 	assert.equal(depthToMeters(8440, 'ft'), 2572.512);
@@ -18,4 +26,62 @@ test('foot axis ticks retain meter coordinates for plot interactions', () => {
 		assert.ok(ticks.tickvals[i] >= 300 && ticks.tickvals[i] <= 320);
 	}
 	assert.deepEqual(depthAxisTicks([100, 100], 'ft'), { tickvals: [], ticktext: [] });
+});
+
+test('normalizes stored header depth unit strings and converts datum values cleanly', () => {
+	assert.equal(normalizeDepthUnit('ft'), 'ft');
+	assert.equal(normalizeDepthUnit('FEET'), 'ft');
+	assert.equal(normalizeDepthUnit('F'), 'ft');
+	assert.equal(normalizeDepthUnit('foot'), 'ft');
+	assert.equal(normalizeDepthUnit('m'), 'm');
+	assert.equal(normalizeDepthUnit('M'), 'm');
+	assert.equal(normalizeDepthUnit(''), 'm');
+	assert.equal(normalizeDepthUnit(undefined), 'm');
+
+	// Stored in meters, displayed in feet
+	assert.ok(Math.abs(convertDepthValue(30.48, 'm', 'ft') - 100) < 1e-10);
+	// Stored in feet, displayed in meters
+	assert.ok(Math.abs(convertDepthValue(100, 'FEET', 'm') - 30.48) < 1e-10);
+	// Same unit is identity
+	assert.equal(convertDepthValue(109.5, 'ft', 'ft'), 109.5);
+	assert.equal(convertDepthValue(25, 'm', 'm'), 25);
+
+	// Null-safe conversion
+	assert.equal(convertDepthOrNull(null, 'm', 'ft'), null);
+	assert.equal(convertDepthOrNull(undefined, 'ft', 'm'), null);
+	assert.equal(convertDepthOrNull(Number.NaN, 'm', 'ft'), null);
+	assert.ok(Math.abs(convertDepthOrNull(30.48, 'm', 'ft') - 100) < 1e-10);
+});
+
+test('identifies meter-valued zonal reservoir summary columns without matching ratios', () => {
+	for (const col of [
+		'top',
+		'bottom',
+		'gross',
+		'net',
+		'net_pay',
+		'net_res',
+		'hcpt',
+		'mean_hcpt',
+		'top_depth',
+		'gross_thickness',
+		'tvdss'
+	]) {
+		assert.equal(isMeterZonalSummaryColumn(col), true, `expected ${col} to be meter-valued`);
+	}
+	for (const col of [
+		'zones',
+		'flag',
+		'ntg',
+		'ntg_pay',
+		'av_vshale',
+		'av_phit',
+		'av_swt',
+		'av_bvhc',
+		'av_perm_gm',
+		'kv_kh_ratio',
+		'stoiip_p50'
+	]) {
+		assert.equal(isMeterZonalSummaryColumn(col), false, `expected ${col} NOT to be meter-valued`);
+	}
 });

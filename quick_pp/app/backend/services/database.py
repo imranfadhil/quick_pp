@@ -72,7 +72,9 @@ router = APIRouter(prefix="/database", tags=["Database"])
 # Maps key "{project_id}_{well_name}_{tolerance}" -> (timestamp, pd.DataFrame)
 _merged_data_cache: Dict[str, tuple[float, pd.DataFrame]] = {}
 _cache_ttl = 1800  # 30 minutes
-_cache_max_entries = 12 if os.environ.get("QPP_DEMO_MODE", "").lower() in ("1", "true", "yes") else 50
+_cache_max_entries = (
+    12 if os.environ.get("QPP_DEMO_MODE", "").lower() in ("1", "true", "yes") else 50
+)
 _merge_locks: Dict[str, threading.Lock] = {}
 _merge_locks_guard = threading.Lock()
 MAX_DEMO_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB cap per file in demo mode
@@ -993,14 +995,36 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                 wid: [] for wid in well_ids
             }
             try:
-                db_models.HoleSection.__table__.create(
-                    bind=session.get_bind(), checkfirst=True
-                )
+                bind = session.get_bind()
+                db_models.HoleSection.__table__.create(bind=bind, checkfirst=True)
+                from sqlalchemy import inspect as sa_inspect
+
+                hs_existing_cols = {
+                    c["name"] for c in sa_inspect(bind).get_columns("hole_sections")
+                }
+                for cn, cd in (
+                    ("bht", "REAL"),
+                    ("bht_depth", "REAL"),
+                    ("rm", "REAL"),
+                    ("rm_temp", "REAL"),
+                    ("rmc", "REAL"),
+                    ("rmc_temp", "REAL"),
+                    ("filtrate_density", "REAL"),
+                    ("kcl_pct", "REAL"),
+                    ("barite", "BOOLEAN"),
+                ):
+                    if cn not in hs_existing_cols:
+                        session.execute(
+                            text(f'ALTER TABLE "hole_sections" ADD COLUMN "{cn}" {cd}')
+                        )
+                session.flush()
             except Exception:
                 pass
             try:
                 hs_stmt = text(
-                    "SELECT well_id, name, top, bottom, bit_size, mud_type, mud_weight, mud_salinity, rmf, rmf_temp "
+                    "SELECT well_id, name, top, bottom, bit_size, mud_type, mud_weight, "
+                    "mud_salinity, rmf, rmf_temp, bht, bht_depth, rm, rm_temp, rmc, rmc_temp, "
+                    "filtrate_density, kcl_pct, barite "
                     "FROM hole_sections WHERE well_id IN :well_ids ORDER BY top, bottom"
                 ).bindparams(bindparam("well_ids", expanding=True))
                 for (
@@ -1014,6 +1038,15 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                     ssal,
                     srmf,
                     srmft,
+                    sbht,
+                    sbhtd,
+                    srm,
+                    srmt,
+                    srmc,
+                    srmct,
+                    sfden,
+                    skcl,
+                    sbarite,
                 ) in session.execute(hs_stmt, {"well_ids": well_ids}).fetchall():
                     hole_sec_counts[wid] = hole_sec_counts.get(wid, 0) + 1
                     hole_secs_list_by_well.setdefault(wid, []).append(
@@ -1037,6 +1070,25 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                             "rmf_temp": round(float(srmft), 2)
                             if srmft is not None
                             else None,
+                            "bht": round(float(sbht), 2) if sbht is not None else None,
+                            "bht_depth": round(float(sbhtd), 2)
+                            if sbhtd is not None
+                            else None,
+                            "rm": round(float(srm), 4) if srm is not None else None,
+                            "rm_temp": round(float(srmt), 2)
+                            if srmt is not None
+                            else None,
+                            "rmc": round(float(srmc), 4) if srmc is not None else None,
+                            "rmc_temp": round(float(srmct), 2)
+                            if srmct is not None
+                            else None,
+                            "filtrate_density": round(float(sfden), 4)
+                            if sfden is not None
+                            else None,
+                            "kcl_pct": round(float(skcl), 2)
+                            if skcl is not None
+                            else None,
+                            "barite": bool(sbarite) if sbarite is not None else None,
                         }
                     )
             except Exception:
@@ -1519,6 +1571,23 @@ def project_read_las(
                         if mv is not None or mk not in merged_hdr:
                             merged_hdr[mk] = mv
                     _ephemeral_well_headers[(project_id, w_name)] = merged_hdr
+                    from quick_pp.app.backend.services.workspace import (
+                        _ephemeral_well_configs,
+                    )
+
+                    eph_cfg = _ephemeral_well_configs.setdefault(
+                        (project_id, w_name), {}
+                    )
+                    if not eph_cfg.get("hole_sections"):
+                        from quick_pp.las_handler import (
+                            build_default_hole_section_from_metadata,
+                        )
+
+                        seeded = build_default_hole_section_from_metadata(
+                            meta_d, df=merged_ldf, depth_uom=depth_uom or "m"
+                        )
+                        if seeded:
+                            eph_cfg["hole_sections"] = [seeded]
                     _merged_data_cache[f"{project_id}_{w_name}_0.16"] = (
                         time.time(),
                         merged_ldf.copy(),
@@ -1737,6 +1806,9 @@ def get_well_data(
                     sample_entry = {
                         "sample_name": name,
                         "depth": s.get("depth"),
+                        "facies": s.get("facies"),
+                        "description": s.get("description"),
+                        "remark": s.get("remark"),
                         "measurements": measurements,
                     }
                     # Canonical flattened keys (first match wins).
@@ -2045,12 +2117,14 @@ def _get_merged_dataframe_sync(
                     raw_surveys_df = pd.DataFrame()
                 rca_rows = session.execute(
                     text("""
-                        SELECT cs.depth, cs.sample_name, UPPER(cm.property_name) AS prop, cm.value
+                        SELECT cs.depth, cs.sample_name, cs.facies, UPPER(cm.property_name) AS prop, cm.value
                         FROM core_samples cs
-                        JOIN core_measurements cm ON cm.sample_id = cs.sample_id
+                        LEFT JOIN core_measurements cm
+                          ON cm.sample_id = cs.sample_id
+                         AND cm.value IS NOT NULL
+                         AND UPPER(cm.property_name) IN ('POR', 'CPORE', 'POROSITY', 'PERM', 'CPERM', 'PERMEABILITY')
                         WHERE cs.well_id = :wid
-                          AND cm.value IS NOT NULL
-                          AND UPPER(cm.property_name) IN ('POR', 'CPORE', 'POROSITY', 'PERM', 'CPERM', 'PERMEABILITY')
+                          AND (cm.measurement_id IS NOT NULL OR (cs.facies IS NOT NULL AND TRIM(cs.facies) != ''))
                         ORDER BY cs.depth
                     """),
                     {"wid": well.well_id},
@@ -2185,25 +2259,41 @@ def _get_merged_dataframe_sync(
                     merged[target_c] = vals
 
             core_rows_by_depth: Dict[float, Dict[str, Any]] = {}
-            for dval, sname, prop_up, raw_val in rca_rows:
-                if dval is None or raw_val is None:
+            for dval, sname, facies_raw, prop_up, raw_val in rca_rows:
+                if dval is None:
                     continue
                 try:
                     d_float = float(dval)
-                    val = float(raw_val)
                 except (TypeError, ValueError):
                     continue
                 row_entry = core_rows_by_depth.setdefault(
                     d_float,
                     {"depth": d_float, "core_sample_name": sname},
                 )
-                if prop_up in ("POR", "CPORE", "POROSITY") and "cpore" not in row_entry:
-                    row_entry["cpore"] = val / 100.0 if val > 1.0 else val
-                elif (
-                    prop_up in ("PERM", "CPERM", "PERMEABILITY")
-                    and "cperm" not in row_entry
-                ):
-                    row_entry["cperm"] = val
+                if facies_raw is not None:
+                    f_str = str(facies_raw).strip()
+                    if (
+                        f_str
+                        and f_str.lower() not in ("nan", "none")
+                        and "core_facies" not in row_entry
+                    ):
+                        row_entry["core_facies"] = f_str
+                if raw_val is not None:
+                    try:
+                        val = float(raw_val)
+                    except (TypeError, ValueError):
+                        val = None
+                    if val is not None:
+                        if (
+                            prop_up in ("POR", "CPORE", "POROSITY")
+                            and "cpore" not in row_entry
+                        ):
+                            row_entry["cpore"] = val / 100.0 if val > 1.0 else val
+                        elif (
+                            prop_up in ("PERM", "CPERM", "PERMEABILITY")
+                            and "cperm" not in row_entry
+                        ):
+                            row_entry["cperm"] = val
 
             if core_rows_by_depth:
                 core_df = (
@@ -2216,6 +2306,8 @@ def _get_merged_dataframe_sync(
                 )
                 if "core_sample_name" in mapped_core:
                     merged["core_sample_name"] = mapped_core["core_sample_name"]
+                if "core_facies" in mapped_core:
+                    merged["core_facies"] = mapped_core["core_facies"]
                 for c_col in ("cpore", "cperm"):
                     if c_col in mapped_core:
                         s_mapped = pd.Series(
@@ -2329,7 +2421,34 @@ def _get_merged_dataframe_sync(
             if has_valid_tvdss:
                 s_tvdss_chk = pd.to_numeric(merged["tvdss"], errors="coerce")
                 if (s_tvdss_chk.dropna() < 0).mean() > 0.8:
-                    merged["tvdss"] = s_tvdss_chk.abs()
+                    merged["tvdss"] = -s_tvdss_chk
+
+            if has_valid_tvd:
+                s_tvd_chk = pd.to_numeric(merged["tvd"], errors="coerce")
+                if (s_tvd_chk.dropna() < 0).mean() > 0.8:
+                    # Stored TVD is negative-down (commonly derived before sign normalization
+                    # from negative-convention subsea TVDSS). Prefer survey TVD, then positive
+                    # TVDSS + DF elevation, else negate to positive-down.
+                    tvd_from_survey = (
+                        _compute_tvd_from_survey(
+                            merged["depth"].to_numpy(dtype=float), raw_surveys_df
+                        )
+                        if isinstance(raw_surveys_df, pd.DataFrame)
+                        and not raw_surveys_df.empty
+                        else None
+                    )
+                    if (
+                        tvd_from_survey is not None
+                        and np.isfinite(tvd_from_survey).sum() >= 2
+                    ):
+                        merged["tvd"] = tvd_from_survey
+                    elif has_valid_tvdss:
+                        merged["tvd"] = (
+                            pd.to_numeric(merged["tvdss"], errors="coerce")
+                            + df_elev_val
+                        )
+                    else:
+                        merged["tvd"] = -s_tvd_chk
 
             if (
                 not has_valid_tvd
@@ -2631,6 +2750,15 @@ def _collect_project_handover_bundles(
                             "mud_salinity",
                             "rmf",
                             "rmf_temp",
+                            "bht",
+                            "bht_depth",
+                            "rm",
+                            "rm_temp",
+                            "rmc",
+                            "rmc_temp",
+                            "filtrate_density",
+                            "kcl_pct",
+                            "barite",
                         ]
                     ),
                     "well_surveys": pd.DataFrame(columns=["md", "inc", "azim"]),

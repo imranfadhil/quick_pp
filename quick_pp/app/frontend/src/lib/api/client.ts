@@ -218,6 +218,12 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 					done: `HC correction updated (${wellName})`,
 					detail: wellName
 				};
+			case 'badhole_rhob_reconstruct':
+				return {
+					active: `Reconstructing badhole RHOB (${wellName})...`,
+					done: `Badhole RHOB reconstructed (${wellName})`,
+					detail: wellName
+				};
 			case 'lithology':
 				return {
 					active: `Computing lithology model (${wellName})...`,
@@ -266,6 +272,12 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 					done: `Environmental corrections applied (${wellName})`,
 					detail: wellName
 				};
+			case 'depth_alignment':
+				return {
+					active: `Evaluating inter-log depth alignment (${wellName})...`,
+					done: `Depth alignment QC updated (${wellName})`,
+					detail: wellName
+				};
 			case 'curve_edit':
 				return {
 					active: `Updating well log curve (${wellName})...`,
@@ -280,8 +292,8 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 				};
 			case 'config':
 				return {
-					active: `Saving working depth interval (${wellName})...`,
-					done: `Working depth interval saved (${wellName})`,
+					active: `Saving well configuration (${wellName})...`,
+					done: `Well configuration saved (${wellName})`,
 					detail: wellName
 				};
 			case 'formation_tops':
@@ -306,6 +318,12 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 				return {
 					active: `Saving hole sections (${wellName})...`,
 					done: `Hole sections saved (${wellName})`,
+					detail: wellName
+				};
+			case 'mud_gas_peaks':
+				return {
+					active: `Saving mud gas peaks (${wellName})...`,
+					done: `Mud gas peaks saved (${wellName})`,
 					detail: wellName
 				};
 			case 'core_samples':
@@ -674,6 +692,7 @@ export async function saveAncillaryItems(
 		| 'fluid_contacts'
 		| 'perforations'
 		| 'hole_sections'
+		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
 		| 'pressure_tests'
@@ -683,6 +702,7 @@ export async function saveAncillaryItems(
 		| 'contacts'
 		| 'perforations'
 		| 'hole_sections'
+		| 'mud_gas_peaks'
 		| 'samples'
 		| 'pc_data'
 		| 'tests'
@@ -731,6 +751,7 @@ export async function deleteAncillaryItem(
 		| 'fluid_contacts'
 		| 'perforations'
 		| 'hole_sections'
+		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
 		| 'pressure_tests',

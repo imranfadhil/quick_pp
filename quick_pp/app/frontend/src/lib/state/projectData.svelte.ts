@@ -4,7 +4,12 @@ import { appStatus } from './status.svelte';
 import { wellData } from './wellData.svelte';
 import { workbench, type MultiWellVolumetricResult } from './workbench.svelte';
 import { assignKnown, clone } from './moduleParams.svelte';
-import { normalizedScalSaturation } from '$lib/utils/poreThroat';
+import {
+	normalizedScalSaturation,
+	resolvePlugLabAndResPc,
+	type ScalFluidSystem
+} from '$lib/utils/poreThroat';
+import { buildOrderedZones, type OrderedZoneItem } from '$lib/utils/zoneFilter';
 import {
 	isProjectParamModuleKey,
 	PROJECT_PARAM_MODULE_KEYS,
@@ -28,11 +33,19 @@ export interface MultiWellQaqcParams {
 	outerLimitFill: boolean;
 	batchScaleFactor: number;
 	batchOffset: number;
+	envUseHoleSections: boolean;
+	envOverrideHeaders: boolean;
+	envToolType: 'WL' | 'LWD';
+	envMudType: 'WBM' | 'OBM' | 'SBM';
+	envResTool: 'auto' | 'induction' | 'laterolog' | 'propagation';
 	envBitsize: number;
 	envMudWeight: number;
 	envSurfaceTemp: number;
 	envTempGrad: number;
 	envSalinity: number;
+	envKclPct: number;
+	envBarite: boolean;
+	envSkipCurves: string[];
 	envRhoMudcake: number;
 	badhole: {
 		useCali: boolean;
@@ -50,6 +63,7 @@ export interface MultiWellQaqcParams {
 		rugosityWindow: number;
 		rhobTrendFactor: number;
 		caliSpikeThreshold: number;
+		caliDerivThreshold: number;
 	};
 }
 
@@ -81,10 +95,19 @@ export interface MlTrainerParams {
 
 const ROCK_TYPING_PARAM_KEYS = [
 	'drtDataSource',
+	'drtLogPoroCurve',
 	'drtMethod',
 	'fziCutoffs',
 	'winlandCutoffs',
 	'luciaCutoffs',
+	'vshaleCutoffs',
+	'drtVshCurve',
+	'drtPropagateVshToLogs',
+	'rockTypingColorBy',
+	'neudenSandNphi',
+	'neudenSandRhob',
+	'neudenShaleNphi',
+	'neudenShaleRhob',
 	'drtCutoffMethod',
 	'drtAutoK',
 	'drtGmmCriterion',
@@ -100,7 +123,10 @@ const ROCK_TYPING_PARAM_KEYS = [
 	'drtIncludeNonReservoir',
 	'drtNonResPhitCutoff',
 	'drtNonResVshCutoff',
-	'drtNonResPermCutoff'
+	'drtNonResPermCutoff',
+	'faciesRankMap',
+	'faciesAutoRankBy',
+	'saveCoreFaciesCode'
 ] as const;
 
 const RT_CLASSIFIER_PARAM_KEYS = [
@@ -115,7 +141,10 @@ const RT_CLASSIFIER_PARAM_KEYS = [
 	'drtIncludeNonReservoir',
 	'drtNonResPhitCutoff',
 	'drtNonResVshCutoff',
-	'drtNonResPermCutoff'
+	'drtNonResPermCutoff',
+	'faciesRankMap',
+	'faciesAutoRankBy',
+	'saveCoreFaciesCode'
 ] as const;
 
 export interface ProjectListItem {
@@ -153,6 +182,9 @@ export interface SwirrModelConfig {
 	rules: Record<string, SwirrCorrelationRule>;
 	excludedPlugIds: string[];
 	excludedScalPointIds?: string[];
+	plugRtOverrides?: Record<string, number>;
+	pointRtOverrides?: Record<string, number>;
+	plugFluidOverrides?: Record<string, ScalFluidSystem>;
 }
 
 export interface SwirrPlugRow {
@@ -162,6 +194,7 @@ export interface SwirrPlugRow {
 	depth: number;
 	zone?: string;
 	rt: number;
+	auto_rt?: number;
 	cpore: number;
 	cperm: number;
 	rqi_ratio: number;
@@ -169,6 +202,12 @@ export interface SwirrPlugRow {
 	fzi?: number;
 	max_pc: number;
 	experiment_type?: string;
+	fluid_system?: ScalFluidSystem;
+	ift_lab?: number;
+	theta_lab?: number;
+	ift_cos_lab?: number;
+	ift_cos_res?: number;
+	scale_factor?: number;
 	pc_domain?: string;
 	sw_at_max_pc: number;
 	extracted_swirr: number;
@@ -178,6 +217,8 @@ export interface SwirrPlugRow {
 	excluded: boolean;
 	included: boolean;
 	pc_curve: number[];
+	pc_lab_curve?: number[];
+	pc_res_curve?: number[];
 	sw_curve: number[];
 }
 
@@ -215,10 +256,116 @@ export interface SwirrApplyResult {
 	};
 }
 export type PhiKDataSource = 'core' | 'log';
-export type DrtMethod = 'fzi' | 'winland' | 'lucia';
+export type LogPoroCurve = 'PHIE' | 'PHIT';
+export type PermTransformFitScope = 'global' | 'per_rt';
+export type PermTransformEquationType = 'power_law' | 'semilog_exp' | 'cloud_transform';
+export type PermTransformExtraPredictor = 'VSHALE' | 'SWIRR' | 'DT';
+export type CloudEstimatorType = 'power_law' | 'kernel' | 'binned';
+export type CloudVariogramModel = 'exponential' | 'spherical' | 'gaussian';
+export type CloudCoVariable = 'none' | 'VSHALE' | 'SWIRR' | 'DT';
+export type PermTransformPlotView = 'phi-k' | 'cloud-qc';
+export interface CloudEnvelope {
+	phi: number[];
+	p10: number[];
+	p25: number[];
+	p50: number[];
+	p75: number[];
+	p90: number[];
+}
+export interface CloudVariogramDiagnostics {
+	model: CloudVariogramModel;
+	nugget: number;
+	sill: number;
+	vertical_range: number;
+	active_range?: number;
+	active_nugget?: number;
+	auto_fitted: boolean;
+	pair_count: number;
+	warning?: string | null;
+	lags: number[];
+	semivariance: number[];
+	lag_counts: number[];
+	model_lags: number[];
+	model_gamma: number[];
+}
+export interface CloudQcMetrics {
+	core_count: number;
+	sim_count: number;
+	core_log_std: number | null;
+	sim_log_std: number | null;
+	variance_ratio: number | null;
+	mean_log_bias: number | null;
+	ks_stat: number | null;
+	ks_pvalue: number | null;
+	lorenz_core: number | null;
+	lorenz_sim: number | null;
+	p10_p90_coverage: number | null;
+	r2_p50: number | null;
+	rmse_p50: number | null;
+	histogram?: {
+		log_k_centers: number[];
+		core_density: number[];
+		sim_density: number[];
+		core_cdf: number[];
+		sim_cdf: number[];
+	};
+}
+export interface CloudTransformDiagnostics {
+	estimator: CloudEstimatorType;
+	n_bins: number;
+	bandwidth: number;
+	variogram_model: CloudVariogramModel;
+	auto_variogram: boolean;
+	vertical_range: number;
+	nugget: number;
+	n_realizations: number;
+	realization_index: number;
+	seed: number;
+	condition_to_core: boolean;
+	variance_scale: number;
+	co_variable: CloudCoVariable;
+	aux_rho: number;
+	variogram: CloudVariogramDiagnostics;
+	global_envelope: CloudEnvelope;
+	envelopes?: Record<string, CloudEnvelope>;
+	qc: CloudQcMetrics;
+}
+export interface PermTransformSavedFit {
+	a: number;
+	b: number;
+	c?: number | null;
+	extra_coeffs?: Record<string, number>;
+}
+export interface PermTransformFitEntry {
+	a: number;
+	b: number;
+	c?: number | null;
+	extra_coeffs?: Record<string, number>;
+	predictor_medians?: Record<string, number>;
+	r2: number | null;
+	r2_adj?: number | null;
+	rmse?: number | null;
+	count: number;
+	physical_warning?: boolean;
+	cloud_bins?: number;
+	cloud_bandwidth?: number;
+	cloud_resid_std?: number;
+	fallback_to_global?: boolean;
+}
+export type DrtMethod = 'fzi' | 'winland' | 'lucia' | 'vshale';
+export type DrtVshCurve = 'auto' | 'VSHALE' | 'VCLAY' | 'VSH_GR' | 'VSH_DN';
+export type RockTypingColorBy = 'drt' | 'vshale' | 'facies';
 export type DrtCutoffMethod = 'gmm' | 'lorenz' | 'kmeans';
 export type GmmCriterion = 'combined' | 'bic' | 'silhouette';
-export type RockTypingPlotView = 'phi-k' | 'lorenz' | 'gmm' | 'carbonate' | 'classifier';
+export type RockTypingPlotView =
+	| 'phi-k'
+	| 'vsh-k'
+	| 'neuden-vsh'
+	| 'lorenz'
+	| 'gmm'
+	| 'carbonate'
+	| 'classifier'
+	| 'facies';
 export type DrtClassifierModel = 'random_forest' | 'extra_trees' | 'gradient_boosting';
 export type DrtPropagationMode = 'cutoff_only' | 'fill_missing' | 'full_ml';
 export type DrtFeatureKey =
@@ -248,11 +395,43 @@ class ProjectDataState {
 	// Field-level Multi-Well Parameters & Results
 	inventorySelectedZone = $state<string>('');
 	drtDataSource = $state<PhiKDataSource>('core');
+	drtLogPoroCurve = $state<LogPoroCurve>('PHIE');
 	permTransformDataSource = $state<PhiKDataSource>('core');
+	permTransformLogPoroCurve = $state<LogPoroCurve>('PHIE');
+	onRockTypingRecompute: (() => Promise<void> | void) | null = null;
+	onPermTransformRecompute: (() => Promise<void> | void) | null = null;
+	permTransformFitScope = $state<PermTransformFitScope>('per_rt');
+	permTransformEquationType = $state<PermTransformEquationType>('power_law');
+	permTransformExtraPredictors = $state<PermTransformExtraPredictor[]>([]);
+	permTransformVshCurve = $state<DrtVshCurve>('auto');
+	permTransformConstrainPhysical = $state<boolean>(true);
+	permTransformCloudEstimator = $state<CloudEstimatorType>('power_law');
+	permTransformCloudNBins = $state<number>(10);
+	permTransformCloudBandwidth = $state<number>(0);
+	permTransformCloudVariogramModel = $state<CloudVariogramModel>('exponential');
+	permTransformCloudAutoVariogram = $state<boolean>(true);
+	permTransformCloudVerticalRange = $state<number>(3.0);
+	permTransformCloudNugget = $state<number>(0.1);
+	permTransformCloudNRealizations = $state<number>(25);
+	permTransformCloudRealizationIndex = $state<number>(0);
+	permTransformCloudSeed = $state<number>(42);
+	permTransformCloudConditionToCore = $state<boolean>(true);
+	permTransformCloudVarianceScale = $state<number>(1.0);
+	permTransformCloudCoVariable = $state<CloudCoVariable>('none');
+	permTransformCloudShowSimOverlay = $state<boolean>(true);
+	permTransformPlotView = $state<PermTransformPlotView>('phi-k');
 	drtMethod = $state<DrtMethod>('fzi');
 	fziCutoffs = $state<number[]>([0.5, 1.2, 2.5, 5.0]);
 	winlandCutoffs = $state<number[]>([0.5, 2.0, 5.0, 10.0]);
 	luciaCutoffs = $state<number[]>([1.5, 2.5, 3.5]);
+	vshaleCutoffs = $state<number[]>([0.12, 0.25, 0.4]);
+	drtVshCurve = $state<DrtVshCurve>('auto');
+	drtPropagateVshToLogs = $state<boolean>(false);
+	rockTypingColorBy = $state<RockTypingColorBy>('drt');
+	neudenSandNphi = $state<number>(-0.035);
+	neudenSandRhob = $state<number>(2.65);
+	neudenShaleNphi = $state<number>(0.45);
+	neudenShaleRhob = $state<number>(2.55);
 	drtCutoffMethod = $state<DrtCutoffMethod>('gmm');
 	drtAutoK = $state<boolean>(true);
 	drtGmmCriterion = $state<GmmCriterion>('combined');
@@ -276,6 +455,9 @@ class ProjectDataState {
 	drtNonResPhitCutoff = $state<number>(0.05);
 	drtNonResVshCutoff = $state<number>(0.50);
 	drtNonResPermCutoff = $state<number>(0.01);
+	faciesRankMap = $state<Record<string, number>>({});
+	faciesAutoRankBy = $state<'fzi' | 'perm'>('fzi');
+	saveCoreFaciesCode = $state<boolean>(false);
 	rtSavedModelsStatus = $state.raw<{
 		has_saved_models: boolean;
 		count: number;
@@ -302,6 +484,7 @@ class ProjectDataState {
 	get activeDrtCutoffs(): number[] {
 		if (this.drtMethod === 'winland') return this.winlandCutoffs;
 		if (this.drtMethod === 'lucia') return this.luciaCutoffs;
+		if (this.drtMethod === 'vshale') return this.vshaleCutoffs;
 		return this.fziCutoffs;
 	}
 
@@ -310,6 +493,8 @@ class ProjectDataState {
 			this.winlandCutoffs = vals;
 		} else if (this.drtMethod === 'lucia') {
 			this.luciaCutoffs = vals;
+		} else if (this.drtMethod === 'vshale') {
+			this.vshaleCutoffs = vals;
 		} else {
 			this.fziCutoffs = vals;
 		}
@@ -393,12 +578,21 @@ class ProjectDataState {
 	rockTypingResult = $state.raw<{
 		method?: DrtMethod;
 		data_source?: PhiKDataSource;
+		log_poro_curve?: LogPoroCurve;
 		poro_label?: string;
 		perm_label?: string;
+		vsh_label?: string;
+		litho_endpoints?: Record<string, any> | null;
 		well_names: string[];
 		depths: number[];
+		zones?: (string | null)[];
+		facies?: (string | null)[];
+		facies_codes?: (number | null)[];
 		phit: number[];
 		perm: number[];
+		vsh?: (number | null)[];
+		nphi?: (number | null)[];
+		rhob?: (number | null)[];
 		fzi: (number | null)[];
 		r35?: (number | null)[];
 		rfn?: (number | null)[];
@@ -430,20 +624,55 @@ class ProjectDataState {
 
 	permTransformResult = $state.raw<{
 		data_source?: PhiKDataSource;
+		log_poro_curve?: LogPoroCurve;
+		fit_scope?: PermTransformFitScope;
+		equation_type?: PermTransformEquationType;
+		extra_predictors?: PermTransformExtraPredictor[];
+		vsh_curve?: string;
+		vsh_label?: string;
+		constrain_physical?: boolean;
+		predictor_labels?: Record<string, string>;
 		poro_label?: string;
 		perm_label?: string;
-		fits: Record<string, { a: number; b: number; r2: number | null; count: number }>;
+		global_fit?: PermTransformFitEntry | null;
+		fits: Record<string, PermTransformFitEntry>;
 		well_names: string[];
 		depths: number[];
-		phit: number[];
-		perm: number[];
+		zones?: (string | null)[];
+		phit: (number | null)[];
+		perm: (number | null)[];
 		log_phit?: (number | null)[];
+		vsh?: (number | null)[];
+		log_vsh?: (number | null)[];
+		swirr?: (number | null)[];
+		log_swirr?: (number | null)[];
+		dt?: (number | null)[];
+		log_dt?: (number | null)[];
+		phit_core?: (number | null)[];
+		perm_core?: (number | null)[];
 		rock_flags: (number | null)[];
 		perm_pred: (number | null)[];
+		perm_p10?: (number | null)[] | null;
+		perm_p50?: (number | null)[] | null;
+		perm_p90?: (number | null)[] | null;
+		cloud_diagnostics?: CloudTransformDiagnostics | null;
 	} | null>(null);
 
 	shfParams = $state({
+		calibrationSource: 'scal' as 'scal' | 'pseudo_j',
+		pseudoJForm: 'leverett_pc' as 'leverett_pc' | 'height',
+		pseudoJPair: 'phie_swe' as 'phie_swe' | 'phit_swt',
+		pseudoJVshMax: 0.45,
+		pseudoJPhiMin: 0.03,
+		pseudoJPermMin: 0.01,
+		pseudoJSwMin: 0.03,
+		pseudoJSwMax: 0.92,
+		pseudoJHMin: 0.5,
+		pseudoJUseBinning: true,
+		pseudoJNBins: 25,
+		pseudoJOverlayScal: true,
 		model: 'leverett_j' as 'leverett_j' | 'skelt_harrison' | 'cuddy',
+		fitScope: 'per_rt' as 'global' | 'per_rt',
 		jSatMode: 'swn' as 'swn' | 'sw',
 		swirrSource: 'lab_min' as 'lab_min' | 'poro_perm',
 		unit: 'metric' as 'metric' | 'imperial',
@@ -479,7 +708,10 @@ class ProjectDataState {
 			}
 		},
 		excludedPlugIds: [],
-		excludedScalPointIds: []
+		excludedScalPointIds: [],
+		plugRtOverrides: {},
+		pointRtOverrides: {},
+		plugFluidOverrides: {}
 	});
 
 	selectedScalPointIds = $state<string[]>([]);
@@ -499,14 +731,30 @@ class ProjectDataState {
 	swirrResult = $state.raw<SwirrFitResult | null>(null);
 	swirrApplyResult = $state.raw<SwirrApplyResult | null>(null);
 
+	/** Per-system lab IFT/theta overrides. Keys are ScalFluidSystem values.
+	 * Each entry overrides the hard-coded lab constants for that fluid system.
+	 * The 'reservoir' entry also overrides the res-side Pc conversion scale.
+	 */
+	scalFluidLabOverrides = $state<
+		Partial<Record<string, { iftLab: number; thetaLab: number }>>
+	>({});
+
 	// Manual-override flags live in shared state so they persist with saved project parameters
 	swirrManualRuleOverride = $state<boolean>(false);
 	shfManualFitOverride = $state<boolean>(false);
 	permTransformManualEdits = $state<boolean>(false);
 	/** Restored manually-edited perm-transform fits, consumed by the next perm-transform run. */
-	permTransformSavedFits: Record<string, { a: number; b: number }> | null = null;
+	permTransformSavedFits: Record<string, PermTransformSavedFit> | null = null;
 	/** Restored SHF fits, consumed by the next SHF run when no in-memory SHF result exists. */
-	shfSavedFits: { model: string; j_sat_mode: string; fits: Record<string, any> } | null = null;
+	shfSavedFits: {
+		model: string;
+		calibration_source?: 'scal' | 'pseudo_j';
+		pseudo_j_form?: 'leverett_pc' | 'height';
+		pseudo_j_pair?: 'phie_swe' | 'phit_swt';
+		fit_scope?: 'global' | 'per_rt';
+		j_sat_mode: string;
+		fits: Record<string, any>;
+	} | null = null;
 
 	mwQaqcParams = $state<MultiWellQaqcParams>({
 		normMethod: 'quantile',
@@ -519,11 +767,19 @@ class ProjectDataState {
 		outerLimitFill: false,
 		batchScaleFactor: 0.01,
 		batchOffset: 0.0,
+		envUseHoleSections: true,
+		envOverrideHeaders: false,
+		envToolType: 'WL',
+		envMudType: 'WBM',
+		envResTool: 'auto',
 		envBitsize: 8.5,
 		envMudWeight: 9.5,
 		envSurfaceTemp: 75.0,
 		envTempGrad: 1.5,
 		envSalinity: 30000.0,
+		envKclPct: 0.0,
+		envBarite: false,
+		envSkipCurves: [],
 		envRhoMudcake: 1.5,
 		badhole: {
 			useCali: true,
@@ -540,7 +796,8 @@ class ProjectDataState {
 			useRugosity: false,
 			rugosityWindow: 21,
 			rhobTrendFactor: 0.05,
-			caliSpikeThreshold: 0.5
+			caliSpikeThreshold: 0.5,
+			caliDerivThreshold: 0.0
 		}
 	});
 
@@ -579,6 +836,11 @@ class ProjectDataState {
 
 	shfResult = $state.raw<{
 		model?: 'leverett_j' | 'skelt_harrison' | 'cuddy';
+		calibration_source?: 'scal' | 'pseudo_j';
+		pseudo_j_form?: 'leverett_pc' | 'height';
+		pseudo_j_pair?: 'phie_swe' | 'phit_swt';
+		has_real_scal?: boolean;
+		fit_scope?: 'global' | 'per_rt';
 		j_sat_mode?: 'swn' | 'sw';
 		fits: Record<
 			string,
@@ -588,8 +850,12 @@ class ProjectDataState {
 				c?: number;
 				d?: number;
 				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
 				r2?: number;
 				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
 			}
 		>;
 		fits_swn?: Record<
@@ -600,8 +866,12 @@ class ProjectDataState {
 				c?: number;
 				d?: number;
 				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
 				r2?: number;
 				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
 			}
 		>;
 		fits_sw?: Record<
@@ -612,8 +882,12 @@ class ProjectDataState {
 				c?: number;
 				d?: number;
 				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
 				r2?: number;
 				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
 			}
 		>;
 		fwl_by_zone?: Record<string, number>;
@@ -623,10 +897,12 @@ class ProjectDataState {
 		contact_type?: string | null;
 		scal_data?: {
 			pc: number[];
+			pc_lab?: number[];
 			sw: number[];
 			swn: number[];
 			swirr_calc?: number[];
 			j: number[];
+			j_height?: number[];
 			h: number[];
 			bvw: number[];
 			phit: number[];
@@ -638,8 +914,34 @@ class ProjectDataState {
 			zones?: string[];
 			point_ids?: string[];
 			plug_ids?: string[];
+			fluid_systems?: string[];
 			excluded?: boolean[];
 		};
+		pseudo_j_data?: {
+			j: number[];
+			pc: number[];
+			h: number[];
+			sw: number[];
+			swn: number[];
+			swirr_calc?: number[];
+			poro: number[];
+			perm: number[];
+			rock_flags: number[];
+			well_names: string[];
+			depths: number[];
+			tvd?: number[];
+			zones?: string[];
+			binned_sw?: Array<{ rock_flag: number; sw: number; j: number; count: number }>;
+			binned_swn?: Array<{ rock_flag: number; sw: number; j: number; count: number }>;
+			total_valid_points?: number;
+			plotted_points?: number;
+			pair?: 'phie_swe' | 'phit_swt';
+			formulation?: 'leverett_pc' | 'height';
+			poro_col?: string;
+			sw_col?: string;
+			perm_col?: string;
+			warnings?: string[];
+		} | null;
 		well_names: string[];
 		depths: number[];
 		tvd?: (number | null)[];
@@ -741,6 +1043,14 @@ class ProjectDataState {
 		)
 	);
 	allZones = $derived<string[]>(this.summary?.all_zones ?? []);
+	orderedZones = $derived<OrderedZoneItem[]>(
+		buildOrderedZones({
+			scope: 'multi-well',
+			wellTops: wellData.tops,
+			projectWells: this.wells,
+			allZones: this.allZones
+		})
+	);
 	allCurves = $derived<string[]>(this.summary?.all_curves ?? []);
 
 	static readonly COMPUTED_CURVE_KEYS = [
@@ -832,16 +1142,25 @@ class ProjectDataState {
 		if (!w) return false;
 		const curves = w.curves ?? (w as any).available_curves ?? [];
 		const hasPhi =
-			curves.includes('PHIT') ||
 			curves.includes('PHIE') ||
+			curves.includes('PHIT') ||
 			curves.includes('POROSITY') ||
 			curves.includes('POR');
 		const hasPerm =
 			curves.includes('PERM') ||
 			curves.includes('KLOGH') ||
-			curves.includes('PERMEABILITY') ||
-			curves.includes('PERM_TRANS');
+			curves.includes('PERMEABILITY');
 		return hasPhi && hasPerm;
+	}
+
+	wellHasLogPhiKFor(w: WellSummaryItem | undefined | null, curve: LogPoroCurve): boolean {
+		if (!w) return false;
+		const curves = w.curves ?? (w as any).available_curves ?? [];
+		const hasPerm =
+			curves.includes('PERM') ||
+			curves.includes('KLOGH') ||
+			curves.includes('PERMEABILITY');
+		return curves.includes(curve) && hasPerm;
 	}
 
 	activeWells = $derived<WellSummaryItem[]>(
@@ -854,6 +1173,32 @@ class ProjectDataState {
 	);
 	wellsWithLogPhiK = $derived<WellSummaryItem[]>(
 		this.activeWells.filter((w) => this.wellHasLogPhiK(w))
+	);
+	wellsWithPhiePhiK = $derived<WellSummaryItem[]>(
+		this.activeWells.filter((w) => this.wellHasLogPhiKFor(w, 'PHIE'))
+	);
+	wellsWithPhitPhiK = $derived<WellSummaryItem[]>(
+		this.activeWells.filter((w) => this.wellHasLogPhiKFor(w, 'PHIT'))
+	);
+	wellsWithVsh = $derived<WellSummaryItem[]>(
+		this.activeWells.filter((w) => {
+			const curves = w.curves ?? (w as any).available_curves ?? [];
+			return ['VSHALE', 'VSH', 'VSH_GR', 'VSH_DN', 'VSH_TS', 'VCLAY', 'VCL'].some((c) =>
+				curves.includes(c)
+			);
+		})
+	);
+	wellsWithSwirr = $derived<WellSummaryItem[]>(
+		this.activeWells.filter((w) => {
+			const curves = w.curves ?? (w as any).available_curves ?? [];
+			return ['SWIRR', 'SWI', 'SW_IRR', 'SWIR'].some((c) => curves.includes(c));
+		})
+	);
+	wellsWithDt = $derived<WellSummaryItem[]>(
+		this.activeWells.filter((w) => {
+			const curves = w.curves ?? (w as any).available_curves ?? [];
+			return ['DT', 'DTC', 'DTCO', 'AC', 'DT4P'].some((c) => curves.includes(c));
+		})
 	);
 	totalCorePlugCount = $derived<number>(
 		this.activeWells.reduce(
@@ -917,14 +1262,63 @@ class ProjectDataState {
 				return this.pickFields(ROCK_TYPING_PARAM_KEYS);
 			case 'perm-transform': {
 				const fits = this.permTransformResult?.fits;
+				const globalFit = this.permTransformResult?.global_fit;
+				const savedFits: Record<string, PermTransformSavedFit> = {};
+				const serializeFit = (v: PermTransformFitEntry): PermTransformSavedFit => {
+					const out: PermTransformSavedFit = { a: Number(v.a), b: Number(v.b) };
+					if (v.extra_coeffs && Object.keys(v.extra_coeffs).length > 0) {
+						out.extra_coeffs = Object.fromEntries(
+							Object.entries(v.extra_coeffs)
+								.filter(([, cv]) => Number.isFinite(Number(cv)))
+								.map(([pk, cv]) => [pk, Number(cv)])
+						);
+					}
+					if (v.c !== undefined && v.c !== null && Number.isFinite(Number(v.c))) {
+						out.c = Number(v.c);
+					}
+					return out;
+				};
+				if (this.permTransformManualEdits) {
+					if (fits) {
+						for (const [k, v] of Object.entries(fits)) {
+							if (v && Number.isFinite(Number(v.a)) && Number.isFinite(Number(v.b))) {
+								savedFits[k] = serializeFit(v);
+							}
+						}
+					}
+					if (
+						globalFit &&
+						Number.isFinite(Number(globalFit.a)) &&
+						Number.isFinite(Number(globalFit.b))
+					) {
+						savedFits['global'] = serializeFit(globalFit);
+					}
+				}
 				return {
 					permTransformDataSource: this.permTransformDataSource,
+					permTransformLogPoroCurve: this.permTransformLogPoroCurve,
+					permTransformFitScope: this.permTransformFitScope,
+					permTransformEquationType: this.permTransformEquationType,
+					permTransformExtraPredictors: clone(this.permTransformExtraPredictors),
+					permTransformVshCurve: this.permTransformVshCurve,
+					permTransformConstrainPhysical: this.permTransformConstrainPhysical,
+					permTransformCloudEstimator: this.permTransformCloudEstimator,
+					permTransformCloudNBins: this.permTransformCloudNBins,
+					permTransformCloudBandwidth: this.permTransformCloudBandwidth,
+					permTransformCloudVariogramModel: this.permTransformCloudVariogramModel,
+					permTransformCloudAutoVariogram: this.permTransformCloudAutoVariogram,
+					permTransformCloudVerticalRange: this.permTransformCloudVerticalRange,
+					permTransformCloudNugget: this.permTransformCloudNugget,
+					permTransformCloudNRealizations: this.permTransformCloudNRealizations,
+					permTransformCloudRealizationIndex: this.permTransformCloudRealizationIndex,
+					permTransformCloudSeed: this.permTransformCloudSeed,
+					permTransformCloudConditionToCore: this.permTransformCloudConditionToCore,
+					permTransformCloudVarianceScale: this.permTransformCloudVarianceScale,
+					permTransformCloudCoVariable: this.permTransformCloudCoVariable,
 					manualEdits: this.permTransformManualEdits,
 					fits:
-						this.permTransformManualEdits && fits
-							? Object.fromEntries(
-									Object.entries(fits).map(([k, v]) => [k, { a: Number(v.a), b: Number(v.b) }])
-								)
+						this.permTransformManualEdits && Object.keys(savedFits).length > 0
+							? savedFits
 							: null
 				};
 			}
@@ -933,7 +1327,8 @@ class ProjectDataState {
 					swirrConfig: clone(this.swirrConfig),
 					swirrInputCols: clone(this.swirrInputCols),
 					swirrManualRuleOverride: this.swirrManualRuleOverride,
-					shfManualFitOverride: this.shfManualFitOverride
+					shfManualFitOverride: this.shfManualFitOverride,
+					scalFluidLabOverrides: clone(this.scalFluidLabOverrides)
 				};
 			case 'shf': {
 				const sr = this.shfResult;
@@ -944,6 +1339,13 @@ class ProjectDataState {
 						sr?.fits && Object.keys(sr.fits).length > 0
 							? {
 									model: sr.model ?? this.shfParams.model,
+									calibration_source:
+										sr.calibration_source ?? this.shfParams.calibrationSource,
+									pseudo_j_form:
+										sr.pseudo_j_form ?? this.shfParams.pseudoJForm,
+									pseudo_j_pair:
+										sr.pseudo_j_pair ?? this.shfParams.pseudoJPair,
+									fit_scope: sr.fit_scope ?? this.shfParams.fitScope ?? 'per_rt',
 									j_sat_mode: sr.j_sat_mode ?? this.shfParams.jSatMode,
 									fits: clone(sr.fits)
 								}
@@ -968,7 +1370,31 @@ class ProjectDataState {
 				this.assignFields(ROCK_TYPING_PARAM_KEYS, p);
 				break;
 			case 'perm-transform':
-				this.assignFields(['permTransformDataSource'], p);
+				this.assignFields(
+					[
+						'permTransformDataSource',
+						'permTransformLogPoroCurve',
+						'permTransformFitScope',
+						'permTransformEquationType',
+						'permTransformExtraPredictors',
+						'permTransformVshCurve',
+						'permTransformConstrainPhysical',
+						'permTransformCloudEstimator',
+						'permTransformCloudNBins',
+						'permTransformCloudBandwidth',
+						'permTransformCloudVariogramModel',
+						'permTransformCloudAutoVariogram',
+						'permTransformCloudVerticalRange',
+						'permTransformCloudNugget',
+						'permTransformCloudNRealizations',
+						'permTransformCloudRealizationIndex',
+						'permTransformCloudSeed',
+						'permTransformCloudConditionToCore',
+						'permTransformCloudVarianceScale',
+						'permTransformCloudCoVariable'
+					],
+					p
+				);
 				if (p.manualEdits && p.fits && typeof p.fits === 'object') {
 					this.permTransformSavedFits = clone(p.fits);
 					this.permTransformManualEdits = true;
@@ -985,6 +1411,9 @@ class ProjectDataState {
 				}
 				if (typeof p.shfManualFitOverride === 'boolean') {
 					this.shfManualFitOverride = p.shfManualFitOverride;
+				}
+				if (p.scalFluidLabOverrides && typeof p.scalFluidLabOverrides === 'object') {
+					Object.assign(this.scalFluidLabOverrides, p.scalFluidLabOverrides);
 				}
 				break;
 			case 'shf':
@@ -1142,18 +1571,109 @@ class ProjectDataState {
 		}
 	}
 
-	/** Reset rock typing and classifier results and saved parameters to defaults. */
-	async resetRockTyping(): Promise<void> {
+	/** Execute a project-wide or subset QA/QC curve reset (restore *_ORI backups or clear derived curves). */
+	async resetProjectQaqc(opts: {
+		action: 'restore_ori' | 'clear_curves';
+		wellNames?: string[] | null;
+		curves?: string[];
+		suffixes?: string[];
+		groups?: string[];
+		dropOri?: boolean;
+		save?: boolean;
+		successMessage?: string;
+	}): Promise<{
+		affected_wells: string[];
+		wells_count: number;
+		restored_curves: string[];
+		cleared_curves: string[];
+	} | null> {
+		const pid = workbench.projectId;
+		if (!pid) return null;
+		this.isComputingMultiWell = true;
+		this.error = null;
+		try {
+			const res = await postJson<{
+				affected_wells: string[];
+				wells_count: number;
+				restored_curves: string[];
+				cleared_curves: string[];
+			}>(`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/qaqc/reset`, {
+				action: opts.action,
+				well_names: opts.wellNames ?? null,
+				curves: opts.curves ?? null,
+				suffixes: opts.suffixes ?? null,
+				groups: opts.groups ?? null,
+				drop_ori: opts.dropOri ?? true,
+				save: opts.save ?? true
+			});
+			await this.refreshSummary(pid);
+			if (workbench.wellId) {
+				await wellData.loadWellBundle(pid, workbench.wellId);
+			}
+			const msg =
+				opts.successMessage ??
+				(opts.action === 'restore_ori'
+					? `Restored ${res.restored_curves.join(', ') || 'raw curves'} across ${res.wells_count} well(s) ✓`
+					: `Cleared ${res.cleared_curves.join(', ') || 'derived curves'} across ${res.wells_count} well(s) ✓`);
+			wellData.lastSavedMessage = msg;
+			appStatus.success(msg);
+			return res;
+		} catch (e: any) {
+			this.error = e?.message || 'Reset failed';
+			appStatus.error(this.error ?? 'Reset failed');
+			return null;
+		} finally {
+			this.isComputingMultiWell = false;
+		}
+	}
+
+	/** Reset rock typing and classifier results and saved parameters to defaults (optionally clearing saved DRT curves). */
+	async resetRockTyping(clearWellCurves: boolean = false): Promise<void> {
 		this.rockTypingResult = null;
+		this.drtClassifierPropagated = false;
 		if (workbench.projectId) {
 			await projectParams.deleteAllForModule(workbench.projectId, 'rock-typing', this.projectModuleParams);
 			await projectParams.deleteAllForModule(workbench.projectId, 'rt-classifier', this.projectModuleParams);
+			if (clearWellCurves) {
+				await this.resetProjectQaqc({
+					action: 'clear_curves',
+					curves: ['ROCK_FLAG', 'ROCK_FLAG_ML', 'FZI', 'R35', 'RFN'],
+					save: true,
+					successMessage: 'Rock typing parameters and saved DRT curves cleared ✓'
+				});
+				return;
+			}
 		}
 		appStatus.success('Rock typing and classifier reset to regional defaults');
 	}
 
-	/** Reset SCAL plug fittings, Swirr correlation, and SWOF simulation deck. */
-	async resetScalFits(): Promise<void> {
+	/** Reset Perm Transform fits and optionally clear saved PERM_TRANS curves across wells. */
+	async resetPermTransform(clearWellCurves: boolean = false): Promise<void> {
+		this.permTransformFitScope = 'per_rt';
+		this.permTransformEquationType = 'power_law';
+		this.permTransformExtraPredictors = [];
+		this.permTransformVshCurve = 'auto';
+		this.permTransformConstrainPhysical = true;
+		this.permTransformManualEdits = false;
+		this.permTransformSavedFits = null;
+		this.permTransformResult = null;
+		if (workbench.projectId) {
+			await projectParams.deleteAllForModule(workbench.projectId, 'perm-transform', this.projectModuleParams);
+			if (clearWellCurves) {
+				await this.resetProjectQaqc({
+					action: 'clear_curves',
+					curves: ['PERM_TRANS'],
+					save: true,
+					successMessage: 'Perm transform reset and PERM_TRANS cleared across wells ✓'
+				});
+				return;
+			}
+		}
+		appStatus.success('Perm transform reset to regional defaults');
+	}
+
+	/** Reset SCAL plug fittings, Swirr correlation, and SWOF simulation deck (optionally clearing SWIRR curves). */
+	async resetScalFits(clearWellCurves: boolean = false): Promise<void> {
 		this.swirrConfig.referencePcPsi = 100.0;
 		this.swirrConfig.extractionMode = 'cutoff_pc';
 		this.swirrConfig.equationType = 'rqi_power';
@@ -1161,18 +1681,41 @@ class ProjectDataState {
 		this.swirrConfig.excludedPlugIds = [];
 		this.swirrConfig.excludedScalPointIds = [];
 		this.swirrResult = null;
+		this.swirrApplyResult = null;
 		workbench.scalResult = null;
 		this.focusedScalPlugId = null;
 		this.selectedScalPointIds = [];
 		if (workbench.projectId) {
 			await projectParams.deleteAllForModule(workbench.projectId, 'swirr-corr', this.projectModuleParams);
+			if (clearWellCurves) {
+				await this.resetProjectQaqc({
+					action: 'clear_curves',
+					curves: ['SWIRR'],
+					save: true,
+					successMessage: 'SCAL fits reset and SWIRR curves cleared across wells ✓'
+				});
+				return;
+			}
 		}
 		appStatus.success('SCAL & Swirr fittings reset to regional defaults');
 	}
 
-	/** Reset SHF model parameters, Leverett-J fits, and FWL datum. */
-	async resetShf(): Promise<void> {
+	/** Reset SHF model parameters, Leverett-J fits, and FWL datum (optionally clearing SHF / SW_SHF curves). */
+	async resetShf(clearWellCurves: boolean = false): Promise<void> {
+		this.shfParams.calibrationSource = 'scal';
+		this.shfParams.pseudoJForm = 'leverett_pc';
+		this.shfParams.pseudoJPair = 'phie_swe';
+		this.shfParams.pseudoJVshMax = 0.45;
+		this.shfParams.pseudoJPhiMin = 0.03;
+		this.shfParams.pseudoJPermMin = 0.01;
+		this.shfParams.pseudoJSwMin = 0.03;
+		this.shfParams.pseudoJSwMax = 0.92;
+		this.shfParams.pseudoJHMin = 0.5;
+		this.shfParams.pseudoJUseBinning = true;
+		this.shfParams.pseudoJNBins = 25;
+		this.shfParams.pseudoJOverlayScal = true;
 		this.shfParams.model = 'leverett_j';
+		this.shfParams.fitScope = 'per_rt';
 		this.shfParams.jSatMode = 'swn';
 		this.shfParams.swirrSource = 'lab_min';
 		this.shfParams.unit = 'metric';
@@ -1191,6 +1734,15 @@ class ProjectDataState {
 		this.shfSavedFits = null;
 		if (workbench.projectId) {
 			await projectParams.deleteAllForModule(workbench.projectId, 'shf', this.projectModuleParams);
+			if (clearWellCurves) {
+				await this.resetProjectQaqc({
+					action: 'clear_curves',
+					curves: ['SHF', 'SW_SHF'],
+					save: true,
+					successMessage: 'SHF model reset and SHF / SW_SHF curves cleared across wells ✓'
+				});
+				return;
+			}
 		}
 		appStatus.success('SHF model and FWL reset to regional defaults');
 	}
@@ -1642,18 +2194,30 @@ class ProjectDataState {
 		if (!nextFits && sr.scal_data && Array.isArray(sr.scal_data.j)) {
 			const satArr = (mode === 'sw' ? sr.scal_data.sw : sr.scal_data.swn) || [];
 			const jArr = sr.scal_data.j || [];
-			const rfArr = sr.scal_data.rock_flags || [];
+			const rawRfArr = sr.scal_data.rock_flags || [];
+			const isGlobal = (this.shfParams.fitScope ?? sr.fit_scope ?? 'per_rt') === 'global';
+			const rfArr = isGlobal ? rawRfArr.map(() => 1) : rawRfArr;
 			const exclArr = sr.scal_data.excluded;
 			const computed = this.fitNonCrossingPowerLawByRf(
 				satArr,
 				jArr,
 				rfArr,
 				exclArr,
-				true,
+				!isGlobal,
 				true
 			);
 			if (Object.keys(computed).length > 0) {
-				nextFits = computed;
+				if (isGlobal && computed['1']) {
+					const rtKeys = Object.keys(sr.fits || {});
+					nextFits = Object.fromEntries(
+						(rtKeys.length > 0 ? rtKeys : ['1', '2', '3']).map((k) => [
+							k,
+							{ ...computed['1'] }
+						])
+					);
+				} else {
+					nextFits = computed;
+				}
 			}
 		}
 
@@ -1699,10 +2263,35 @@ class ProjectDataState {
 
 	classifyRockType(
 		cpore: number | null | undefined,
-		cperm: number | null | undefined
+		cperm: number | null | undefined,
+		vsh?: number | null | undefined
 	): number | null {
 		const phi = Number(cpore);
 		const k = Number(cperm);
+		if (this.drtMethod === 'vshale') {
+			const vshVal = Number(vsh);
+			if (!Number.isFinite(vshVal) || vshVal < 0 || vshVal > 1) {
+				return null;
+			}
+			const rawCutoffs = this.activeDrtCutoffs || [0.12, 0.25, 0.4];
+			const cutoffs = Array.from(
+				new Set(
+					[...rawCutoffs]
+						.map(Number)
+						.filter((c) => Number.isFinite(c) && c >= 0.01 && c <= 0.99)
+				)
+			).sort((a, b) => a - b);
+			const nCut = cutoffs.length;
+			if (nCut === 0) return 1;
+			let rt = nCut + 1;
+			for (let i = 0; i < nCut; i++) {
+				if (vshVal < cutoffs[i]) {
+					rt = i + 1;
+					break;
+				}
+			}
+			return rt;
+		}
 		if (!Number.isFinite(phi) || !Number.isFinite(k) || phi <= 0 || phi >= 1 || k <= 0) {
 			return null;
 		}
@@ -1874,11 +2463,23 @@ class ProjectDataState {
 			(cfg.excludedPlugIds || []).map((id) => this.normalizeScalPlugId(id))
 		);
 
-		// 1. Re-extract Swirr per plug at referencePcPsi and respect active Well/Zone/Depth filters
+		// 1. Re-extract Swirr per plug at referencePcPsi and respect active Well/Zone/Depth filters & overrides
+		const plugRtOverrides = cfg.plugRtOverrides || {};
+		const plugFluidOverrides = cfg.plugFluidOverrides || {};
+		const pcDom = (cfg.pcDomain ?? 'lab') === 'reservoir' ? 'reservoir' : 'lab';
 		const updatedPlugs: SwirrPlugRow[] = sr.plugs.map((p) => {
 			const normPid = this.normalizeScalPlugId(p.plug_id, p.well, p.sample);
+			const legacyPid = `${p.well}:${p.sample}`;
 			const resolvedZone = this.resolveScalSampleZone(p.well, p.depth, p.zone);
-			const pcArr = p.pc_curve || [];
+			const flOv = plugFluidOverrides[normPid] ?? plugFluidOverrides[legacyPid];
+			const { fluid, pcLabCurve, pcResCurve } = resolvePlugLabAndResPc(
+				p,
+				this.shfParams.ift || 30.0,
+				this.shfParams.theta ?? 30.0,
+				flOv,
+				this.scalFluidLabOverrides
+			);
+			const pcArr = pcDom === 'reservoir' ? pcResCurve : pcLabCurve;
 			const swArr = p.sw_curve || [];
 			const maxPc = pcArr.length > 0 ? Math.max(...pcArr) : p.max_pc;
 			const minSw = swArr.length > 0 ? Math.min(...swArr) : p.sw_at_max_pc;
@@ -1901,16 +2502,22 @@ class ProjectDataState {
 					if (den > 1e-8) {
 						const slope = Math.min(-0.01, num / den);
 						const intercept = my - slope * mx;
-						extSwirr = Math.min(0.99, Math.max(0.01, Math.exp(intercept + slope * Math.log(refPc))));
+						extSwirr = Math.min(
+							0.99,
+							Math.max(0.01, Math.exp(intercept + slope * Math.log(refPc)))
+						);
 					}
 				}
 			}
 			const isExcl = exclSet.has(normPid) || exclSet.has(p.plug_id);
 			const inFilter = this.isScalItemInActiveFilter(p.well, p.depth, resolvedZone);
-			const dynRt =
+			const autoRt =
 				p.cpore && p.cperm
-					? (this.classifyRockType(p.cpore, p.cperm) ?? p.rt ?? 1)
-					: (p.rt ?? 1);
+					? (this.classifyRockType(p.cpore, p.cperm) ?? p.auto_rt ?? p.rt ?? 1)
+					: (p.auto_rt ?? p.rt ?? 1);
+			const rtOv =
+				plugRtOverrides[normPid] ?? plugRtOverrides[p.plug_id] ?? plugRtOverrides[legacyPid];
+			const dynRt = typeof rtOv === 'number' && Number.isFinite(rtOv) && rtOv >= 1 ? rtOv : autoRt;
 			const phiCl = Math.max(1e-4, p.cpore || 0.15);
 			const kCl = Math.max(1e-4, p.cperm || 10.0);
 			const rqiCl = 0.0314 * Math.sqrt(kCl / phiCl);
@@ -1920,7 +2527,15 @@ class ProjectDataState {
 				...p,
 				plug_id: normPid,
 				zone: resolvedZone,
+				auto_rt: autoRt,
 				rt: dynRt,
+				fluid_system: fluid.system,
+				ift_lab: fluid.iftLab,
+				theta_lab: fluid.thetaLab,
+				pc_domain: pcDom,
+				pc_curve: pcArr.map((v) => Number(v.toFixed(4))),
+				pc_lab_curve: pcLabCurve.map((v) => Number(v.toFixed(4))),
+				pc_res_curve: pcResCurve.map((v) => Number(v.toFixed(4))),
 				fzi: Number(fziCl.toFixed(3)),
 				max_pc: Number(maxPc.toFixed(2)),
 				sw_at_max_pc: Number(minSw.toFixed(4)),
@@ -2138,12 +2753,22 @@ class ProjectDataState {
 					swirr_min: cfg.swirrMin,
 					swirr_max: cfg.swirrMax,
 					excluded_plug_ids: cfg.excludedPlugIds,
+					plug_rt_overrides: cfg.plugRtOverrides,
+					plug_fluid_overrides: cfg.plugFluidOverrides,
 					rules: cfg.rules,
 					auto_fit: !this.swirrManualRuleOverride,
 					drt_method: this.drtMethod,
 					cutoffs: this.activeDrtCutoffs,
 					ift: this.shfParams.ift,
-					theta: this.shfParams.theta
+					theta: this.shfParams.theta,
+					fluid_lab_overrides: Object.keys(this.scalFluidLabOverrides).length > 0
+						? Object.fromEntries(
+								Object.entries(this.scalFluidLabOverrides).map(([k, v]) => [
+									k,
+									{ ift_lab: v!.iftLab, theta_lab: v!.thetaLab }
+								])
+						  )
+					: null
 				}
 			);
 			if (res && Array.isArray(res.plugs) && res.plugs.length > 0) {
@@ -2161,21 +2786,23 @@ class ProjectDataState {
 	}
 
 	recomputeScalFitsFromPlugs(resetFits: boolean = true) {
+		if (this.shfParams.calibrationSource === 'pseudo_j') return;
 		const sr = this.swirrResult;
 		if (!sr || !Array.isArray(sr.plugs) || sr.plugs.length === 0) return;
 
 		const sp = this.shfParams;
 		const activeModel = sp.model ?? 'leverett_j';
+		const fitScope = sp.fitScope ?? 'per_rt';
+		const isGlobalScope = fitScope === 'global';
 		const jSatMode = sp.jSatMode ?? 'swn';
 		const swirrSource = sp.swirrSource ?? 'lab_min';
-		const iftCos = Math.max(
-			1e-4,
-			(sp.ift || 30.0) * Math.cos(((sp.theta ?? 30.0) * Math.PI) / 180.0)
-		);
+		const resIft = sp.ift || 30.0;
+		const resTheta = sp.theta ?? 30.0;
 		const conv = (sp.unit ?? 'metric') === 'metric' ? 0.433 * 3.28084 : 0.433;
 		const gradPsi = Math.max(1e-4, ((sp.gw ?? 1.05) - (sp.ghc ?? 0.8)) * conv);
 
 		const pcArr: number[] = [];
+		const pcLabArr: number[] = [];
 		const swArr: number[] = [];
 		const swnArr: number[] = [];
 		const swirrCalcArr: number[] = [];
@@ -2191,6 +2818,7 @@ class ProjectDataState {
 		const zoneArr: string[] = [];
 		const pointIdArr: string[] = [];
 		const plugIdArr: string[] = [];
+		const fluidSysArr: string[] = [];
 		const excludedArr: boolean[] = [];
 
 		const excludedPtsSet = new Set(
@@ -2199,20 +2827,41 @@ class ProjectDataState {
 		const excludedPlugsSet = new Set(
 			(this.swirrConfig.excludedPlugIds || []).map((id) => this.normalizeScalPlugId(id))
 		);
+		const plugRtOverrides = this.swirrConfig.plugRtOverrides || {};
+		const pointRtOverrides = this.swirrConfig.pointRtOverrides || {};
+		const plugFluidOverrides = this.swirrConfig.plugFluidOverrides || {};
 
 		for (const p of sr.plugs) {
 			const pZone = this.resolveScalSampleZone(p.well, p.depth, p.zone);
 			if (!this.isScalItemInActiveFilter(p.well, p.depth, pZone)) continue;
-			const pCurve = p.pc_curve || [];
 			const sCurve = p.sw_curve || [];
 			const phi = Math.max(1e-4, p.cpore || 0.15);
 			const k = Math.max(1e-4, p.cperm || 10.0);
-			const rf =
-				p.cpore && p.cperm
-					? (this.classifyRockType(p.cpore, p.cperm) ?? p.rt ?? 1)
-					: (p.rt ?? 1);
 			const plugId = this.normalizeScalPlugId(p.plug_id, p.well, p.sample);
 			const legacyPlugId = `${p.well}:${p.sample}`;
+			const autoRf =
+				p.cpore && p.cperm
+					? (this.classifyRockType(p.cpore, p.cperm) ?? p.auto_rt ?? p.rt ?? 1)
+					: (p.auto_rt ?? p.rt ?? 1);
+			const plugRtOv =
+				plugRtOverrides[plugId] ?? plugRtOverrides[p.plug_id] ?? plugRtOverrides[legacyPlugId];
+			const baseRf =
+				typeof plugRtOv === 'number' && Number.isFinite(plugRtOv) && plugRtOv >= 1
+					? plugRtOv
+					: autoRf;
+
+			const flOv =
+				plugFluidOverrides[plugId] ??
+				plugFluidOverrides[p.plug_id] ??
+				plugFluidOverrides[legacyPlugId];
+			const { fluid, pcLabCurve, pcResCurve } = resolvePlugLabAndResPc(
+				p,
+				resIft,
+				resTheta,
+				flOv,
+				this.scalFluidLabOverrides
+			);
+
 			const isPlugExcluded =
 				Boolean(p.excluded) ||
 				excludedPlugsSet.has(plugId) ||
@@ -2222,27 +2871,40 @@ class ProjectDataState {
 
 			const swirrNorm =
 				swirrSource === 'poro_perm'
-					? Math.min(0.85, Math.max(0.01, this.evalSwirrValue(phi, k, rf)))
+					? Math.min(0.85, Math.max(0.01, this.evalSwirrValue(phi, k, baseRf)))
 					: Math.min(0.85, Math.max(0.01, swMinPlug * 0.96));
 
-			for (let i = 0; i < Math.min(pCurve.length, sCurve.length); i++) {
-				const pc = Number(pCurve[i]);
+			const nSteps = Math.min(pcLabCurve.length, pcResCurve.length, sCurve.length);
+			for (let i = 0; i < nSteps; i++) {
+				const pcLab = Number(pcLabCurve[i]);
+				const pcRes = Number(pcResCurve[i]);
 				const sw = Number(sCurve[i]);
-				if (!Number.isFinite(pc) || !Number.isFinite(sw) || pc <= 0 || sw <= 0) continue;
+				if (!Number.isFinite(pcLab) || !Number.isFinite(pcRes) || !Number.isFinite(sw))
+					continue;
+				if (pcLab <= 0 || pcRes <= 0 || sw <= 0) continue;
 				const swn = normalizedScalSaturation(sw, swirrNorm);
-				const j = (0.2166 * pc * Math.sqrt(k / phi)) / iftCos;
-				const h = pc / gradPsi;
+				// Leverett-J uses plug's true lab Pc & method-specific lab IFT*|cos(theta)|
+				const j = (0.2166 * pcLab * Math.sqrt(k / phi)) / fluid.labIftCos;
+				const h = pcRes / gradPsi;
 				const bvw = phi * sw;
 				const ptId = `${plugId}::${i}`;
 				const legacyPtId = `${legacyPlugId}::${i}`;
-				const ptIdByPc = `${plugId}::${Number(pc.toFixed(2))}`;
+				const ptIdByPcRes = `${plugId}::${Number(pcRes.toFixed(2))}`;
+				const ptIdByPcLab = `${plugId}::${Number(pcLab.toFixed(2))}`;
 				const isPtExcluded =
 					isPlugExcluded ||
 					excludedPtsSet.has(ptId) ||
 					excludedPtsSet.has(legacyPtId) ||
-					excludedPtsSet.has(ptIdByPc);
+					excludedPtsSet.has(ptIdByPcRes) ||
+					excludedPtsSet.has(ptIdByPcLab);
+				const ptRtOv = pointRtOverrides[ptId] ?? pointRtOverrides[legacyPtId];
+				const ptRf =
+					typeof ptRtOv === 'number' && Number.isFinite(ptRtOv) && ptRtOv >= 1
+						? ptRtOv
+						: baseRf;
 
-				pcArr.push(Number(pc.toFixed(3)));
+				pcArr.push(Number(pcRes.toFixed(3)));
+				pcLabArr.push(Number(pcLab.toFixed(3)));
 				swArr.push(Number(sw.toFixed(4)));
 				swnArr.push(Number(swn.toFixed(4)));
 				swirrCalcArr.push(Number(swirrNorm.toFixed(4)));
@@ -2251,18 +2913,23 @@ class ProjectDataState {
 				bvwArr.push(Number(bvw.toFixed(4)));
 				phitArr.push(Number(phi.toFixed(4)));
 				permArr.push(Number(k.toFixed(3)));
-				rfArr.push(rf);
+				rfArr.push(ptRf);
 				wellArr.push(p.well);
 				sampleArr.push(p.sample);
 				depthArr.push(Number((p.depth ?? 0).toFixed(2)));
 				zoneArr.push(pZone);
 				pointIdArr.push(ptId);
 				plugIdArr.push(plugId);
+				fluidSysArr.push(fluid.system);
 				excludedArr.push(isPtExcluded);
 			}
 		}
 
-		const fitSkeltByRf = (): Record<
+		const fitRfInput = isGlobalScope ? rfArr.map(() => 1) : rfArr;
+
+		const fitSkeltByRf = (
+			rfGrouping: number[]
+		): Record<
 			string,
 			{ a: number; b: number; c?: number; d?: number; rmse?: number; r2?: number; count?: number }
 		> => {
@@ -2271,7 +2938,7 @@ class ProjectDataState {
 				if (excludedArr[i]) continue;
 				const hv = hArr[i];
 				const sv = swArr[i];
-				const rf = rfArr[i] ?? 1;
+				const rf = rfGrouping[i] ?? 1;
 				if (hv > 0 && sv > 0 && sv <= 1.0) {
 					if (!byRf.has(rf)) byRf.set(rf, { h: [], sw: [] });
 					const g = byRf.get(rf)!;
@@ -2320,36 +2987,60 @@ class ProjectDataState {
 			return out;
 		};
 
-		const fitsSwn = this.fitNonCrossingPowerLawByRf(
-			swnArr,
-			jArr,
-			rfArr,
-			excludedArr,
-			true,
-			true
+		const numCutoffs = (this.activeDrtCutoffs || []).length;
+		const cutoffRts = Array.from({ length: Math.max(3, numCutoffs + 1) }, (_, i) => i + 1);
+		const plugRts = (sr.plugs || [])
+			.map((p) => {
+				const pid = this.normalizeScalPlugId(p.plug_id, p.well, p.sample);
+				return plugRtOverrides[pid] ?? p.rt;
+			})
+			.filter((r): r is number => r != null && Number.isFinite(r));
+		const ptRts = rfArr.filter((r) => r != null && Number.isFinite(r));
+		const allRts = Array.from(new Set([...cutoffRts, ...plugRts, ...ptRts])).sort(
+			(a, b) => a - b
 		);
-		const fitsSw = this.fitNonCrossingPowerLawByRf(
-			swArr,
-			jArr,
-			rfArr,
-			excludedArr,
-			true,
-			true
+
+		const expandGlobalFit = <T extends Record<string, any>>(rawMap: Record<string, T>): Record<string, T> => {
+			if (!isGlobalScope) return rawMap;
+			const shared = rawMap['1'] ?? Object.values(rawMap)[0];
+			if (!shared) return rawMap;
+			const expanded: Record<string, T> = {};
+			for (const rt of allRts) {
+				expanded[String(rt)] = { ...shared };
+			}
+			return expanded;
+		};
+
+		const fitsSwn = expandGlobalFit(
+			this.fitNonCrossingPowerLawByRf(
+				swnArr,
+				jArr,
+				fitRfInput,
+				excludedArr,
+				!isGlobalScope,
+				true
+			)
 		);
-		const fitsCuddy = this.fitNonCrossingPowerLawByRf(
-			pcArr,
-			bvwArr,
-			rfArr,
-			excludedArr,
-			false,
-			false
+		const fitsSw = expandGlobalFit(
+			this.fitNonCrossingPowerLawByRf(
+				swArr,
+				jArr,
+				fitRfInput,
+				excludedArr,
+				!isGlobalScope,
+				true
+			)
 		);
-		const fitsSkelt = fitSkeltByRf();
+		const fitsCuddy = expandGlobalFit(
+			this.fitNonCrossingPowerLawByRf(pcArr, bvwArr, fitRfInput, excludedArr, false, false)
+		);
+		const fitsSkelt = expandGlobalFit(fitSkeltByRf(fitRfInput));
 
 		const existing = this.shfResult;
 		const keepExistingFits =
 			!resetFits &&
 			existing?.model === activeModel &&
+			(existing?.fit_scope ?? 'per_rt') === fitScope &&
 			existing?.fits &&
 			Object.keys(existing.fits).length > 0;
 
@@ -2362,12 +3053,6 @@ class ProjectDataState {
 					: { ...fitsCuddy };
 
 		// Ensure every rock type in allRts has an entry in nextFits
-		const numCutoffs = (this.activeDrtCutoffs || []).length;
-		const cutoffRts = Array.from({ length: Math.max(3, numCutoffs + 1) }, (_, i) => i + 1);
-		const plugRts = (sr.plugs || [])
-			.map((p) => p.rt)
-			.filter((r) => r != null && Number.isFinite(r));
-		const allRts = Array.from(new Set([...cutoffRts, ...plugRts])).sort((a, b) => a - b);
 		for (const rt of allRts) {
 			const rtKey = String(rt);
 			if (!nextFits[rtKey]) {
@@ -2378,13 +3063,14 @@ class ProjectDataState {
 					Object.values(nextFits)[0] || { a: 0.1, b: 1.5, count: 0, r2: 0, rmse: 0 };
 				nextFits[rtKey] = {
 					...fallbackFit,
-					count: 0
+					count: isGlobalScope ? (fallbackFit.count ?? 0) : 0
 				};
 			}
 		}
 
 		this.shfResult = {
 			model: activeModel,
+			fit_scope: fitScope,
 			j_sat_mode: jSatMode,
 			fits: nextFits,
 			fits_swn: fitsSwn,
@@ -2392,6 +3078,7 @@ class ProjectDataState {
 			fwl_by_zone: existing?.fwl_by_zone ?? this.shfParams.fwlByZone,
 			scal_data: {
 				pc: pcArr,
+				pc_lab: pcLabArr,
 				sw: swArr,
 				swn: swnArr,
 				swirr_calc: swirrCalcArr,
@@ -2407,6 +3094,7 @@ class ProjectDataState {
 				zones: zoneArr,
 				point_ids: pointIdArr,
 				plug_ids: plugIdArr,
+				fluid_systems: fluidSysArr,
 				excluded: excludedArr
 			},
 			well_names: existing?.well_names ?? [],
@@ -2419,9 +3107,106 @@ class ProjectDataState {
 		};
 		this.shfSavedFits = {
 			model: activeModel,
+			fit_scope: fitScope,
 			j_sat_mode: jSatMode,
 			fits: { ...nextFits }
 		};
+	}
+
+	setShfFitScope(scope: 'global' | 'per_rt') {
+		if ((this.shfParams.fitScope ?? 'per_rt') === scope && this.shfResult?.fit_scope === scope) {
+			return;
+		}
+		this.shfParams.fitScope = scope;
+		this.shfManualFitOverride = false;
+		this.recomputeScalFitsFromPlugs(true);
+		void this.persistProjectParams([], ['swirr-corr', 'shf']);
+	}
+
+	setPlugRtOverride(plugId: string, rt: number | 'auto') {
+		const id = this.normalizeScalPlugId(plugId);
+		if (!id) return;
+		const next = { ...(this.swirrConfig.plugRtOverrides || {}) };
+		if (rt === 'auto' || !Number.isFinite(rt) || rt < 1) {
+			delete next[id];
+		} else {
+			next[id] = Math.round(rt);
+		}
+		this.swirrConfig.plugRtOverrides = next;
+		this.swirrManualRuleOverride = false;
+		this.shfManualFitOverride = false;
+		this.recomputeSwirrClientSide(true);
+		void this.persistProjectParams([], ['swirr-corr', 'shf']);
+	}
+
+	setPlugFluidOverride(plugId: string, system: ScalFluidSystem | 'auto') {
+		const id = this.normalizeScalPlugId(plugId);
+		if (!id) return;
+		const next = { ...(this.swirrConfig.plugFluidOverrides || {}) };
+		if (system === 'auto') {
+			delete next[id];
+		} else {
+			next[id] = system;
+		}
+		this.swirrConfig.plugFluidOverrides = next;
+		this.swirrManualRuleOverride = false;
+		this.shfManualFitOverride = false;
+		this.recomputeSwirrClientSide(true);
+		void this.persistProjectParams([], ['swirr-corr', 'shf']);
+	}
+
+	assignSelectedScalToRt(targetRt: number, mode: 'plug' | 'point' = 'plug') {
+		const rtInt = Math.max(1, Math.round(targetRt));
+		if (!Number.isFinite(rtInt) || this.selectedScalPointIds.length === 0) return;
+		if (mode === 'point') {
+			const nextPts = { ...(this.swirrConfig.pointRtOverrides || {}) };
+			for (const ptId of this.selectedScalPointIds) {
+				const cleanId = String(ptId || '').trim();
+				if (cleanId) nextPts[cleanId] = rtInt;
+			}
+			this.swirrConfig.pointRtOverrides = nextPts;
+			this.shfManualFitOverride = false;
+			this.selectedScalPointIds = [];
+			this.recomputeScalFitsFromPlugs(true);
+			void this.persistProjectParams([], ['swirr-corr', 'shf']);
+			return;
+		}
+		const nextPlugs = { ...(this.swirrConfig.plugRtOverrides || {}) };
+		for (const ptId of this.selectedScalPointIds) {
+			const parts = String(ptId || '').split('::');
+			if (parts.length >= 2) {
+				const pid = `${parts[0]}::${parts[1]}`;
+				nextPlugs[pid] = rtInt;
+			}
+		}
+		this.swirrConfig.plugRtOverrides = nextPlugs;
+		this.swirrManualRuleOverride = false;
+		this.shfManualFitOverride = false;
+		this.selectedScalPointIds = [];
+		this.recomputeSwirrClientSide(true);
+		void this.persistProjectParams([], ['swirr-corr', 'shf']);
+	}
+
+	clearPointRtOverride(pointId?: string) {
+		if (!pointId) {
+			this.swirrConfig.pointRtOverrides = {};
+		} else {
+			const next = { ...(this.swirrConfig.pointRtOverrides || {}) };
+			delete next[pointId];
+			this.swirrConfig.pointRtOverrides = next;
+		}
+		this.shfManualFitOverride = false;
+		this.recomputeScalFitsFromPlugs(true);
+		void this.persistProjectParams([], ['swirr-corr', 'shf']);
+	}
+
+	clearAllRtOverrides() {
+		this.swirrConfig.plugRtOverrides = {};
+		this.swirrConfig.pointRtOverrides = {};
+		this.swirrManualRuleOverride = false;
+		this.shfManualFitOverride = false;
+		this.recomputeSwirrClientSide(true);
+		void this.persistProjectParams([], ['swirr-corr', 'shf']);
 	}
 
 	toggleSwirrPlugExclusion(plugId: string) {
@@ -2716,12 +3501,17 @@ class ProjectDataState {
 					v !== null && v !== undefined && Number.isFinite(v) ? v : null
 				);
 
-				// Map core-depth indicator curves (FZI, R35, RFN) onto the full-log depth array
+				// Map core-depth indicator curves (FZI, R35, RFN, CORE_FACIES_CODE) onto the full-log depth array
 				const keyOf = (wn: string, d: number | null) =>
 					`${wn}__${d !== null ? Math.round(d * 10000) : 'nan'}`;
 				const coreMap = new Map<
 					string,
-					{ fzi: number | null; r35: number | null; rfn: number | null }
+					{
+						fzi: number | null;
+						r35: number | null;
+						rfn: number | null;
+						faciesCode: number | null;
+					}
 				>();
 				for (let i = 0; i < rt.well_names.length; i++) {
 					const wn = rt.well_names[i];
@@ -2729,15 +3519,21 @@ class ProjectDataState {
 					const fziV = rt.fzi?.[i];
 					const r35V = rt.r35?.[i];
 					const rfnV = rt.rfn?.[i];
+					const fcV = rt.facies_codes?.[i];
 					coreMap.set(keyOf(wn, d), {
 						fzi: fziV !== null && fziV !== undefined && Number.isFinite(fziV) ? fziV : null,
 						r35: r35V !== null && r35V !== undefined && Number.isFinite(r35V) ? r35V : null,
-						rfn: rfnV !== null && rfnV !== undefined && Number.isFinite(rfnV) ? rfnV : null
+						rfn: rfnV !== null && rfnV !== undefined && Number.isFinite(rfnV) ? rfnV : null,
+						faciesCode:
+							fcV !== null && fcV !== undefined && Number.isFinite(fcV) ? fcV : null
 					});
 				}
 				const fziOut = wellNames.map((wn, idx) => coreMap.get(keyOf(wn, depths[idx]))?.fzi ?? null);
 				const r35Out = wellNames.map((wn, idx) => coreMap.get(keyOf(wn, depths[idx]))?.r35 ?? null);
 				const rfnOut = wellNames.map((wn, idx) => coreMap.get(keyOf(wn, depths[idx]))?.rfn ?? null);
+				const fcOut = wellNames.map(
+					(wn, idx) => coreMap.get(keyOf(wn, depths[idx]))?.faciesCode ?? null
+				);
 
 				curves = {
 					ROCK_FLAG: rfOut
@@ -2748,6 +3544,9 @@ class ProjectDataState {
 				if (fziOut.some((v) => v !== null)) curves['FZI'] = fziOut;
 				if (r35Out.some((v) => v !== null)) curves['R35'] = r35Out;
 				if (rfnOut.some((v) => v !== null)) curves['RFN'] = rfnOut;
+				if (this.saveCoreFaciesCode && fcOut.some((v) => v !== null)) {
+					curves['CORE_FACIES_CODE'] = fcOut;
+				}
 			} else {
 				wellNames = rt.well_names;
 				depths = rt.depths;
@@ -2781,23 +3580,52 @@ class ProjectDataState {
 						v !== null && v !== undefined && Number.isFinite(v) ? v : null
 					);
 				}
+				if (
+					this.saveCoreFaciesCode &&
+					rt.facies_codes?.length === depths.length &&
+					rt.facies_codes.some((v) => v !== null && v !== undefined && Number.isFinite(v))
+				) {
+					curves['CORE_FACIES_CODE'] = rt.facies_codes.map((v) =>
+						v !== null && v !== undefined && Number.isFinite(v) ? v : null
+					);
+				}
 				if (rt.vdl?.length === depths.length) {
 					curves['VDL'] = rt.vdl.map((v) =>
 						v !== null && v !== undefined && Number.isFinite(v) ? v : null
 					);
 				}
 			}
-			const indName = m === 'winland' ? 'R35' : m === 'lucia' ? 'RFN' : 'FZI';
-			curveLabel = `ROCK_FLAG & ${indName}`;
+			const indName =
+				m === 'winland'
+					? 'R35'
+					: m === 'lucia'
+						? 'RFN'
+						: m === 'vshale'
+							? (rt.vsh_label ?? 'VSHALE')
+							: 'FZI';
+			curveLabel = m === 'vshale' ? 'ROCK_FLAG' : `ROCK_FLAG & ${indName}`;
 		} else if (moduleKey === 'perm-transform' && this.permTransformResult) {
 			wellNames = this.permTransformResult.well_names;
 			depths = this.permTransformResult.depths;
-			curves = {
-				PERM_TRANS: (this.permTransformResult.perm_pred || []).map((v) =>
+			const sanitizeArr = (arr?: (number | null)[] | null) =>
+				(arr || []).map((v) =>
 					v !== null && v !== undefined && Number.isFinite(v) ? v : null
-				)
+				);
+			curves = {
+				PERM_TRANS: sanitizeArr(this.permTransformResult.perm_pred)
 			};
-			curveLabel = 'PERM_TRANS';
+			if (
+				this.permTransformResult.equation_type === 'cloud_transform' &&
+				Array.isArray(this.permTransformResult.perm_p50) &&
+				this.permTransformResult.perm_p50.length === depths.length
+			) {
+				curves.PERM_CLOUD_P10 = sanitizeArr(this.permTransformResult.perm_p10);
+				curves.PERM_CLOUD_P50 = sanitizeArr(this.permTransformResult.perm_p50);
+				curves.PERM_CLOUD_P90 = sanitizeArr(this.permTransformResult.perm_p90);
+				curveLabel = 'PERM_TRANS & PERM_CLOUD_P10/P50/P90';
+			} else {
+				curveLabel = 'PERM_TRANS';
+			}
 		} else if (moduleKey === 'swirr-corr' && this.swirrApplyResult) {
 			wellNames = this.swirrApplyResult.data.well_names;
 			depths = this.swirrApplyResult.data.depths;
@@ -3045,6 +3873,12 @@ class ProjectDataState {
 			const defaultSrc: PhiKDataSource = hasCore || !hasLog ? 'core' : 'log';
 			this.drtDataSource = defaultSrc;
 			this.permTransformDataSource = defaultSrc;
+			this.permTransformFitScope = 'per_rt';
+			this.permTransformEquationType = 'power_law';
+			this.permTransformExtraPredictors = [];
+			this.permTransformVshCurve = 'auto';
+			this.permTransformConstrainPhysical = true;
+			this.permTransformManualEdits = false;
 			// Saved multi-well parameters (applied on exact zone match) override these defaults
 			await this.loadProjectModuleParams(pidStr);
 			let targetWell =

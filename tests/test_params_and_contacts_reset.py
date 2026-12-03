@@ -5,14 +5,18 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from quick_pp.app.backend.services import workspace as ws_service
 from quick_pp.app.backend.services.ancillary import delete_fluid_contacts_project
 from quick_pp.app.backend.services.workspace import (
     WorkspaceModuleParamsEntry,
     WorkspaceModuleParamsRequest,
+    WorkspaceWellConfigRequest,
+    _ephemeral_well_configs,
     workspace_delete_project_module_params,
     workspace_delete_well_module_params,
     workspace_save_module_params,
     workspace_save_project_module_params,
+    workspace_update_well_config,
 )
 from quick_pp.database.models import Base
 from quick_pp.database.objects import Project, Well
@@ -42,7 +46,9 @@ def test_db(monkeypatch):
 
     monkeypatch.setattr("quick_pp.app.backend.services.ancillary.get_db", _get_test_db)
     monkeypatch.setattr("quick_pp.app.backend.services.workspace.get_db", _get_test_db)
-    monkeypatch.setattr("quick_pp.app.backend.services.workspace.is_demo_mode", lambda: False)
+    monkeypatch.setattr(
+        "quick_pp.app.backend.services.workspace.is_demo_mode", lambda: False
+    )
 
     session = Session()
     proj = Project(db_session=session, name="test_reset_proj")
@@ -161,3 +167,99 @@ def test_well_module_params_delete(test_db):
     del_res = workspace_delete_well_module_params(pid, wn, module="saturation")
     assert "saturation" not in del_res["module_params"]
     assert "litho-poro" in del_res["module_params"]
+
+
+def test_manual_overrides_persist_at_well_level_and_canonical_well_name(test_db):
+    pid = test_db["project_id"]
+    wn = test_db["well_name"]  # e.g. "W1" or "Well_1"
+    # Build a delimiter/case variant that Project._find_orm_well matches
+    canonical_variant = f"{wn.lower().replace('_', '-')}"
+    if canonical_variant == wn:
+        canonical_variant = f"{wn}_"
+
+    litho_ov = [
+        {
+            "id": "ov-coal-1",
+            "top": 2100.0,
+            "bottom": 2108.0,
+            "coalMode": "flag",
+            "badholeMode": "keep",
+            "enabled": True,
+            "comment": "core verified seam",
+        }
+    ]
+    sat_ov = [
+        {
+            "id": "ov-sat-1",
+            "top": 2300.0,
+            "bottom": 2350.0,
+            "fluidType": "WATER",
+            "swtMode": "force_water_leg",
+            "enabled": True,
+        }
+    ]
+
+    # 1. Direct well config persistence with canonical well name variant
+    cfg_res = workspace_update_well_config(
+        pid,
+        canonical_variant,
+        WorkspaceWellConfigRequest(
+            extra={
+                "litho_manual_overrides": litho_ov,
+                "litho_bypass_manual_overrides": False,
+            }
+        ),
+    )
+    assert cfg_res["saved"] is True
+    assert cfg_res["persisted"] is True
+
+    # 2. Module params save under a zone key also syncs canonical well-level overrides
+    mp_res = workspace_save_module_params(
+        pid,
+        canonical_variant,
+        WorkspaceModuleParamsRequest(
+            entries=[
+                WorkspaceModuleParamsEntry(
+                    module="saturation",
+                    key="zone:ZoneA",
+                    selection={
+                        "zones": ["ZoneA"],
+                        "min_depth": None,
+                        "max_depth": None,
+                    },
+                    label="Zone ZoneA",
+                    params={
+                        "method": "archie",
+                        "manualOverrides": sat_ov,
+                        "bypassManualOverrides": False,
+                    },
+                )
+            ]
+        ),
+    )
+    assert mp_res["saved"] is True
+    assert mp_res["persisted"] is True
+
+    # 3. Simulate backend hard restart: clear ephemeral RAM cache and reload from DB
+    _ephemeral_well_configs.clear()
+
+    with ws_service.get_db() as session:
+        proj = Project.load(session, project_id=pid)
+        well = proj.get_well(wn)
+        cfg = well._orm_well.config_data or {}
+        assert cfg["litho_manual_overrides"] == litho_ov
+        assert cfg["litho_bypass_manual_overrides"] is False
+        assert cfg["saturation_manual_overrides"] == sat_ov
+        assert cfg["saturation_bypass_manual_overrides"] is False
+        assert "zone:ZoneA" in cfg["module_params"]["saturation"]
+
+    # 4. Deleting module_params for saturation leaves well-level overrides intact
+    del_res = workspace_delete_well_module_params(
+        pid, canonical_variant, module="saturation"
+    )
+    assert del_res["persisted"] is True
+    with ws_service.get_db() as session:
+        proj = Project.load(session, project_id=pid)
+        well = proj.get_well(wn)
+        cfg = well._orm_well.config_data or {}
+        assert cfg["saturation_manual_overrides"] == sat_ov

@@ -771,7 +771,7 @@ def estimate_rock_flag_neuden(
     Args:
         nphi (pd.Series or np.ndarray): Neutron Porosity log values (v/v).
         rhob (pd.Series or np.ndarray): Bulk Density log values (g/cc).
-        vsh_cut_offs (list): A list of Vshale cutoff values to define rock types.
+        vsh_cutoffs (list, optional): A list of Vshale cutoff values to define rock types. Defaults to None.
         sand_point (tuple, optional): (NPHI, RHOB) coordinates of the clean sand matrix.
                                       Defaults to (-0.035, 2.65).
         shale_point (tuple, optional): (NPHI, RHOB) coordinates of the 100% shale point.
@@ -811,13 +811,28 @@ def rock_typing(curve, cut_offs=None, higher_is_better=True):
     """
     if cut_offs is None:
         cut_offs = [0.1, 0.2, 0.3, 0.4]
+    clean_cuts = sorted({float(c) for c in cut_offs if np.isfinite(c)})
+    arr = np.asarray(curve, dtype=float)
+    if not clean_cuts:
+        out = np.where(np.isnan(arr), np.nan, 1.0)
+        return out.item() if np.ndim(curve) == 0 else out
     # Set number of rock types
-    rock_type = np.arange(1, len(cut_offs) + 2)
+    rock_type = np.arange(1, len(clean_cuts) + 2)
     rock_type = rock_type[::-1] if higher_is_better else rock_type
-    # Rock typing based on cutoffs
-    conditions = [curve < cut_off for cut_off in cut_offs] + [curve >= cut_offs[-1]]
+    # Rock typing based on cutoffs (guarding <= 0 first cutoff so 0.0 maps to first bin)
+    first_cond = (
+        (arr <= clean_cuts[0])
+        if (not higher_is_better and clean_cuts[0] <= 0.0)
+        else (arr < clean_cuts[0])
+    )
+    conditions = (
+        [first_cond]
+        + [arr < cut_off for cut_off in clean_cuts[1:]]
+        + [arr >= clean_cuts[-1]]
+    )
     choices = rock_type[-len(conditions) :]
-    return np.where(np.isnan(curve), np.nan, np.select(conditions, choices))
+    out = np.where(np.isnan(arr), np.nan, np.select(conditions, choices))
+    return out.item() if np.ndim(curve) == 0 else out
 
 
 def find_cutoffs(curve, no_of_cutoffs=3):
@@ -1109,6 +1124,8 @@ def cluster_rock_types_from_logs(
         n_clusters (int, optional): The number of rock types (clusters) to identify.
                                    If None, the optimal number of clusters will be
                                    determined using the Silhouette Score. Defaults to None.
+        max_clusters (int, optional): Maximum candidate clusters when `n_clusters` is None. Defaults to 10.
+        random_state (int, optional): Random seed for K-Means reproducibility. Defaults to 42.
 
     Returns:
         pd.Series: A Series containing the cluster assignment (rock type) for each data point.
@@ -1239,7 +1256,14 @@ def find_cutoffs_gmm(
         x = valid.copy()
 
     if x.size < 4 or np.nanstd(x) < 1e-9:
-        fallback_c = [0.5, 1.0, 2.5] if log_scale else [1.5, 2.5, 3.5]
+        if log_scale:
+            fallback_c = [0.5, 1.0, 2.5]
+        elif (
+            x.size > 0 and float(np.nanmax(x)) <= 1.05 and float(np.nanmin(x)) >= -0.05
+        ):
+            fallback_c = [0.15, 0.30, 0.45]
+        else:
+            fallback_c = [1.5, 2.5, 3.5]
         return {
             "cutoffs": fallback_c,
             "optimal_k": len(fallback_c) + 1,
@@ -1379,8 +1403,20 @@ def find_cutoffs_gmm(
             c_x = float(0.5 * (m1 + m2))
         cutoffs_x.append(c_x)
 
+    x_raw_min = float(np.nanmin(valid))
+    x_raw_max = float(np.nanmax(valid))
     cutoffs_raw = [
-        round(float(10.0**c if log_scale else c), 4) for c in sorted(cutoffs_x)
+        round(
+            float(
+                np.clip(
+                    10.0**c if log_scale else c,
+                    x_raw_min,
+                    x_raw_max,
+                )
+            ),
+            4,
+        )
+        for c in sorted(cutoffs_x)
     ]
 
     x_min, x_max = float(np.percentile(x, 0.5)), float(np.percentile(x, 99.5))
@@ -1472,13 +1508,25 @@ def find_cutoffs_lorenz(
     phit_arr = np.asarray(phit, dtype=float).ravel()
     perm_arr = np.asarray(perm, dtype=float).ravel()
     m_norm = str(method or "fzi").strip().lower()
-    higher_is_better = m_norm != "lucia"
+    is_vsh_method = m_norm in ("vshale", "vsh", "vclay", "vsh_gr", "vsh_dn")
+    higher_is_better = m_norm not in (
+        "lucia",
+        "rfn",
+        "vshale",
+        "vsh",
+        "vclay",
+        "vsh_gr",
+        "vsh_dn",
+    )
+    use_log_indicator = not is_vsh_method
 
     if indicator is None:
         if m_norm in ("winland", "r35"):
             ind_arr = np.asarray(calc_r35(phit_arr, perm_arr), dtype=float)
         elif m_norm in ("lucia", "rfn"):
             ind_arr = np.asarray(calc_rfn(phit_arr, perm_arr), dtype=float)
+        elif is_vsh_method:
+            ind_arr = np.full_like(phit_arr, np.nan, dtype=float)
         else:
             ind_arr = np.asarray(calc_fzi(phit_arr, perm_arr), dtype=float)
     else:
@@ -1490,16 +1538,20 @@ def find_cutoffs_lorenz(
         & np.isfinite(ind_arr)
         & (phit_arr > 0)
         & (perm_arr > 0)
-        & (ind_arr > 0)
+        & ((ind_arr >= 0) if is_vsh_method else (ind_arr > 0))
     )
-    if valid_mask.sum() < 6:
-        fallback_c = [1.5, 2.5, 3.5] if not higher_is_better else [0.5, 1.0, 2.5]
+    if valid_mask.sum() < 4:
+        fallback_c = (
+            [0.15, 0.30, 0.45]
+            if is_vsh_method
+            else ([1.5, 2.5, 3.5] if not higher_is_better else [0.5, 1.0, 2.5])
+        )
         return {
             "cutoffs": fallback_c,
             "optimal_k": len(fallback_c) + 1,
             "selected_k": len(fallback_c) + 1,
             "lorenz_coeff": 0.0,
-            "lorenz_curve": {},
+            "lorenz_curve": {"indicator_is_log": bool(use_log_indicator)},
             "inflection_points": [],
             "k_scores": [],
         }
@@ -1512,7 +1564,7 @@ def find_cutoffs_lorenz(
     phi_ord = phi_v[order_best]
     k_ord = k_v[order_best]
     ind_ord = ind_v[order_best]
-    log_ind_ord = np.log10(ind_ord)
+    log_ind_ord = np.log10(ind_ord) if use_log_indicator else ind_ord.copy()
 
     storage_cdf = np.concatenate(([0.0], np.cumsum(phi_ord) / np.sum(phi_ord)))
     flow_cdf = np.concatenate(([0.0], np.cumsum(k_ord) / np.sum(k_ord)))
@@ -1533,7 +1585,7 @@ def find_cutoffs_lorenz(
     log_norm = (log_grid - log_min) / log_span
 
     cost = np.full((M, M), np.inf, dtype=float)
-    min_seg_len = max(2, M // 16)
+    min_seg_len = 1 if M < 6 else max(2, M // 16)
     for a in range(M):
         cost[a, a] = 0.0
         for b in range(a + min_seg_len, M):
@@ -1616,7 +1668,7 @@ def find_cutoffs_lorenz(
             "optimal_k": fallback_k,
             "selected_k": fallback_k,
             "lorenz_coeff": round(lorenz_coeff, 4),
-            "lorenz_curve": {},
+            "lorenz_curve": {"indicator_is_log": bool(use_log_indicator)},
             "inflection_points": [],
             "k_scores": [],
         }
@@ -1698,9 +1750,119 @@ def find_cutoffs_lorenz(
             "cum_prob": [round(float(v), 4) for v in prob_grid],
             "log_indicator": [round(float(v), 4) for v in log_grid],
             "indicator": [round(float(v), 4) for v in ind_grid],
+            "indicator_is_log": bool(use_log_indicator),
         },
         "inflection_points": inflection_points,
         "k_scores": k_scores,
+    }
+
+
+def compute_phi_k_separation_metrics(phit, perm, rock_flags):
+    """Compute global vs. per-DRT semi-log porosity-permeability regression metrics
+    (`log10(K) = a * phi + b`) to quantify rock typing separation quality and provide
+    per-DRT trend lines for crossplot visualization.
+
+    Args:
+        phit (array-like): Porosity in fraction (v/v).
+        perm (array-like): Permeability in mD.
+        rock_flags (array-like): Discrete rock type assignments (DRT >= 1 are reservoir groups; DRT 0 excluded).
+
+    Returns:
+        dict: `{'global_r2', 'grouped_r2', 'r2_gain', 'reservoir_samples', 'per_drt': [...]}`.
+    """
+    phi_arr = np.asarray(phit, dtype=float).ravel()
+    k_arr = np.asarray(perm, dtype=float).ravel()
+    rf_arr = np.asarray(
+        [np.nan if v is None else float(v) for v in rock_flags], dtype=float
+    ).ravel()
+
+    valid = (
+        np.isfinite(phi_arr)
+        & np.isfinite(k_arr)
+        & np.isfinite(rf_arr)
+        & (phi_arr > 0.0)
+        & (phi_arr < 1.0)
+        & (k_arr > 0.0)
+        & (rf_arr >= 1.0)
+    )
+    n_res = int(valid.sum())
+    if n_res < 4:
+        return {
+            "global_r2": None,
+            "grouped_r2": None,
+            "r2_gain": None,
+            "reservoir_samples": n_res,
+            "per_drt": [],
+        }
+
+    phi_v = phi_arr[valid]
+    logk_v = np.log10(k_arr[valid])
+    rf_v = np.round(rf_arr[valid]).astype(int)
+
+    ss_tot_global = float(np.sum((logk_v - np.mean(logk_v)) ** 2))
+    if ss_tot_global > 1e-12 and np.std(phi_v) > 1e-9:
+        g_slope, g_inter = np.polyfit(phi_v, logk_v, 1)
+        g_pred = g_slope * phi_v + g_inter
+        ss_res_global = float(np.sum((logk_v - g_pred) ** 2))
+        global_r2 = float(np.clip(1.0 - ss_res_global / ss_tot_global, 0.0, 1.0))
+    else:
+        global_r2 = 0.0
+
+    ss_res_grouped = 0.0
+    per_drt = []
+    for drt_id in sorted(np.unique(rf_v)):
+        m = rf_v == drt_id
+        cnt = int(m.sum())
+        p_sub = phi_v[m]
+        lk_sub = logk_v[m]
+        if cnt >= 2 and float(np.std(p_sub)) > 1e-6:
+            slope, intercept = np.polyfit(p_sub, lk_sub, 1)
+            pred_sub = slope * p_sub + intercept
+            ss_res_sub = float(np.sum((lk_sub - pred_sub) ** 2))
+            ss_tot_sub = float(np.sum((lk_sub - np.mean(lk_sub)) ** 2))
+            r2_sub = (
+                float(np.clip(1.0 - ss_res_sub / ss_tot_sub, 0.0, 1.0))
+                if ss_tot_sub > 1e-12
+                else 0.0
+            )
+            ss_res_grouped += ss_res_sub
+            per_drt.append(
+                {
+                    "drt": int(drt_id),
+                    "count": cnt,
+                    "slope": round(float(slope), 4),
+                    "intercept": round(float(intercept), 4),
+                    "r2": round(r2_sub, 4),
+                    "phi_min": round(float(np.percentile(p_sub, 2)), 4),
+                    "phi_max": round(float(np.percentile(p_sub, 98)), 4),
+                }
+            )
+        else:
+            mean_lk = float(np.mean(lk_sub))
+            ss_res_grouped += float(np.sum((lk_sub - mean_lk) ** 2))
+            per_drt.append(
+                {
+                    "drt": int(drt_id),
+                    "count": cnt,
+                    "slope": 0.0,
+                    "intercept": round(mean_lk, 4),
+                    "r2": None,
+                    "phi_min": round(float(np.min(p_sub)), 4),
+                    "phi_max": round(float(np.max(p_sub)), 4),
+                }
+            )
+
+    grouped_r2 = (
+        float(np.clip(1.0 - ss_res_grouped / ss_tot_global, 0.0, 1.0))
+        if ss_tot_global > 1e-12
+        else global_r2
+    )
+    return {
+        "global_r2": round(global_r2, 4),
+        "grouped_r2": round(grouped_r2, 4),
+        "r2_gain": round(grouped_r2 - global_r2, 4),
+        "reservoir_samples": n_res,
+        "per_drt": per_drt,
     }
 
 
@@ -2029,6 +2191,378 @@ def compute_rock_flag_comparison(
             else None
         ),
         "per_drt": per_drt,
+    }
+
+
+def compute_facies_drt_comparison(
+    facies_list: list | np.ndarray | None,
+    rock_flags: list | np.ndarray | None,
+    phit: list | np.ndarray | None = None,
+    perm: list | np.ndarray | None = None,
+    fzi: list | np.ndarray | None = None,
+    r35: list | np.ndarray | None = None,
+    indicator: list | np.ndarray | None = None,
+    facies_rank_map: dict[str, int] | None = None,
+    auto_rank_by: str = "fzi",
+) -> dict:
+    """Encode string geological facies to 1..N ordinal integers (lower = better reservoir quality)
+    and compare them against estimated discrete rock types (`ROCK_FLAG`).
+
+    Supports many-to-one grouping (multiple facies strings sharing the same ordinal rank) and
+    handles non-reservoir `DRT 0` by placing it at the worst ordinal position (`max_positive_drt + 1`)
+    for rank-order correlation and agreement statistics.
+
+    Args:
+        facies_list (list | np.ndarray | None): Sequence of geological facies labels (strings or None).
+        rock_flags (list | np.ndarray | None): Sequence of estimated discrete rock type codes (`ROCK_FLAG`).
+        phit (list | np.ndarray | None, optional): Optional porosity array for per-facies summary statistics.
+        perm (list | np.ndarray | None, optional): Optional permeability array (mD) for per-facies statistics.
+        fzi (list | np.ndarray | None, optional): Optional FZI array (µm) for auto-ranking and summary.
+        r35 (list | np.ndarray | None, optional): Optional Winland r35 array (µm) for auto-ranking and summary.
+        indicator (list | np.ndarray | None, optional): Optional custom rock-typing indicator array.
+        facies_rank_map (dict[str, int] | None, optional): Optional explicit ordinal rank mapping per facies name.
+        auto_rank_by (str, optional): Metric used to auto-rank facies (`'fzi'`, `'perm'`, `'phit'`, `'r35'`). Defaults to `'fzi'`.
+
+    Returns:
+        dict: Concordance dictionary containing `has_facies`, `n_samples`, `n_overlap`, `rank_map`,
+            `metrics` (`spearman_rho`, `kendall_tau`, `weighted_kappa`, `nmi`, `cramers_v`, exact/±1 agreement),
+            `contingency`, and `per_facies` summary rows.
+    """
+    from scipy.stats import chi2_contingency, kendalltau, spearmanr
+    from sklearn.metrics import cohen_kappa_score, normalized_mutual_info_score
+
+    raw_facies = list(facies_list) if facies_list is not None else []
+    n = len(raw_facies)
+    rf_raw = list(rock_flags) if rock_flags is not None else [None] * n
+
+    def _to_float_arr(arr: list | np.ndarray | None) -> np.ndarray:
+        if arr is None or len(arr) != n:
+            return np.full(n, np.nan, dtype=float)
+        return np.asarray(
+            [float(v) if (v is not None and not pd.isna(v)) else np.nan for v in arr],
+            dtype=float,
+        )
+
+    phit_arr = _to_float_arr(phit)
+    perm_arr = _to_float_arr(perm)
+    fzi_arr = _to_float_arr(fzi)
+    r35_arr = _to_float_arr(r35)
+    ind_arr = _to_float_arr(indicator)
+
+    clean_facies: list[str | None] = []
+    for fv in raw_facies:
+        if fv is None or pd.isna(fv):
+            clean_facies.append(None)
+        else:
+            s = str(fv).strip()
+            clean_facies.append(s if s and s.lower() not in ("nan", "none") else None)
+
+    indices_by_facies: dict[str, list[int]] = {}
+    for idx, f_str in enumerate(clean_facies):
+        if f_str is not None:
+            indices_by_facies.setdefault(f_str, []).append(idx)
+
+    if not indices_by_facies:
+        return {
+            "has_facies": False,
+            "n_samples": 0,
+            "n_overlap": 0,
+            "n_unique_facies": 0,
+            "auto_rank_by": str(auto_rank_by or "fzi").lower(),
+            "rank_map": {},
+            "auto_rank_map": {},
+            "facies_codes": [None] * n,
+            "metrics": {
+                "spearman_rho": None,
+                "spearman_p": None,
+                "kendall_tau": None,
+                "kendall_p": None,
+                "weighted_kappa": None,
+                "nmi": None,
+                "cramers_v": None,
+                "exact_agreement_pct": None,
+                "within_one_agreement_pct": None,
+            },
+            "contingency": {
+                "facies_labels": [],
+                "facies_names": [],
+                "facies_ranks": [],
+                "drt_labels": [],
+                "counts": [],
+                "norm_row": [],
+            },
+            "per_facies": [],
+        }
+
+    # Compute petrophysical statistics per unique facies string
+    def _safe_median(vals: np.ndarray) -> float | None:
+        v = vals[np.isfinite(vals)]
+        return round(float(np.median(v)), 4) if len(v) > 0 else None
+
+    def _safe_mean(vals: np.ndarray) -> float | None:
+        v = vals[np.isfinite(vals)]
+        return round(float(np.mean(v)), 4) if len(v) > 0 else None
+
+    def _safe_geom_mean(vals: np.ndarray) -> float | None:
+        v = vals[np.isfinite(vals) & (vals > 0)]
+        return round(float(10.0 ** np.mean(np.log10(v))), 4) if len(v) > 0 else None
+
+    stats_by_facies: dict[str, dict] = {}
+    for f_name, idxs in indices_by_facies.items():
+        idx_arr = np.asarray(idxs, dtype=int)
+        stats_by_facies[f_name] = {
+            "facies": f_name,
+            "count": int(len(idxs)),
+            "median_phit": _safe_median(phit_arr[idx_arr]),
+            "mean_phit": _safe_mean(phit_arr[idx_arr]),
+            "median_perm": _safe_median(perm_arr[idx_arr]),
+            "geom_mean_perm": _safe_geom_mean(perm_arr[idx_arr]),
+            "median_fzi": _safe_median(fzi_arr[idx_arr]),
+            "median_r35": _safe_median(r35_arr[idx_arr]),
+            "median_indicator": _safe_median(ind_arr[idx_arr]),
+        }
+
+    rank_metric = (
+        "perm" if str(auto_rank_by or "fzi").strip().lower() == "perm" else "fzi"
+    )
+
+    def _auto_sort_key(f_name: str) -> tuple:
+        st = stats_by_facies[f_name]
+        primary = st["geom_mean_perm"] if rank_metric == "perm" else st["median_fzi"]
+        secondary = st["median_fzi"] if rank_metric == "perm" else st["geom_mean_perm"]
+        tertiary = st["median_phit"]
+        return (
+            -(primary if primary is not None else -1e18),
+            -(secondary if secondary is not None else -1e18),
+            -(tertiary if tertiary is not None else -1e18),
+            f_name.lower(),
+        )
+
+    auto_ordered_facies = sorted(indices_by_facies.keys(), key=_auto_sort_key)
+    auto_rank_map: dict[str, int] = {
+        f_name: rank_idx for rank_idx, f_name in enumerate(auto_ordered_facies, start=1)
+    }
+
+    # Resolve effective ordinal rank map (strictly 1..N, lower = better)
+    user_map_exact: dict[str, int] = {}
+    user_map_lower: dict[str, int] = {}
+    if isinstance(facies_rank_map, dict):
+        for k, v in facies_rank_map.items():
+            k_str = str(k).strip()
+            if not k_str or v is None:
+                continue
+            try:
+                rv = int(round(float(v)))
+            except (TypeError, ValueError):
+                continue
+            if rv >= 1:
+                user_map_exact[k_str] = rv
+                user_map_lower[k_str.lower()] = rv
+
+    effective_rank_map: dict[str, int] = {}
+    unmapped_facies: list[str] = []
+    for f_name in auto_ordered_facies:
+        if f_name in user_map_exact:
+            effective_rank_map[f_name] = user_map_exact[f_name]
+        elif f_name.lower() in user_map_lower:
+            effective_rank_map[f_name] = user_map_lower[f_name.lower()]
+        else:
+            unmapped_facies.append(f_name)
+
+    if unmapped_facies:
+        if effective_rank_map:
+            next_rank = max(effective_rank_map.values()) + 1
+            for f_name in unmapped_facies:
+                effective_rank_map[f_name] = next_rank
+                next_rank += 1
+        else:
+            for f_name in unmapped_facies:
+                effective_rank_map[f_name] = auto_rank_map[f_name]
+
+    facies_codes: list[int | None] = [
+        effective_rank_map[f_str] if f_str is not None else None
+        for f_str in clean_facies
+    ]
+
+    # Collect overlap pairs (both facies and rock_flag present)
+    overlap_facies_names: list[str] = []
+    overlap_facies_ranks: list[int] = []
+    overlap_drts: list[int] = []
+    drts_seen: set[int] = set()
+
+    for idx in range(n):
+        f_str = clean_facies[idx]
+        if f_str is None:
+            continue
+        rf_v = rf_raw[idx] if idx < len(rf_raw) else None
+        if rf_v is None or pd.isna(rf_v):
+            continue
+        try:
+            drt_int = int(round(float(rf_v)))
+        except (TypeError, ValueError):
+            continue
+        if drt_int < 0:
+            continue
+        overlap_facies_names.append(f_str)
+        overlap_facies_ranks.append(effective_rank_map[f_str])
+        overlap_drts.append(drt_int)
+        drts_seen.add(drt_int)
+
+    # Order DRT columns: 1..K ascending, then 0 (Non-Res) at the far right so diagonal is monotonic
+    positive_drts = sorted(d for d in drts_seen if d > 0)
+    drt_labels = positive_drts + ([0] if 0 in drts_seen else [])
+    max_pos_drt = positive_drts[-1] if positive_drts else 0
+    non_res_ordinal = max_pos_drt + 1
+
+    # Order facies rows by (effective_rank, auto_rank, name)
+    ordered_facies = sorted(
+        indices_by_facies.keys(),
+        key=lambda fn: (effective_rank_map[fn], auto_rank_map[fn], fn.lower()),
+    )
+    facies_to_row = {fn: i for i, fn in enumerate(ordered_facies)}
+    drt_to_col = {d: i for i, d in enumerate(drt_labels)}
+
+    counts_mat = [[0 for _ in drt_labels] for _ in ordered_facies]
+    for fn, drt_int in zip(overlap_facies_names, overlap_drts, strict=False):
+        r_i = facies_to_row[fn]
+        c_i = drt_to_col[drt_int]
+        counts_mat[r_i][c_i] += 1
+
+    norm_row_mat: list[list[float]] = []
+    per_facies_rows: list[dict] = []
+    for r_i, f_name in enumerate(ordered_facies):
+        row_counts = counts_mat[r_i]
+        row_total = sum(row_counts)
+        norm_row = [
+            round(c / row_total, 4) if row_total > 0 else 0.0 for c in row_counts
+        ]
+        norm_row_mat.append(norm_row)
+        dom_drt = None
+        purity_pct = None
+        if row_total > 0 and drt_labels:
+            best_c = int(np.argmax(row_counts))
+            dom_drt = int(drt_labels[best_c])
+            purity_pct = round((row_counts[best_c] / row_total) * 100.0, 1)
+        st = stats_by_facies[f_name]
+        per_facies_rows.append(
+            {
+                "rank": int(effective_rank_map[f_name]),
+                "auto_rank": int(auto_rank_map[f_name]),
+                "facies": f_name,
+                "count": st["count"],
+                "overlap_count": int(row_total),
+                "median_phit": st["median_phit"],
+                "mean_phit": st["mean_phit"],
+                "median_perm": st["median_perm"],
+                "geom_mean_perm": st["geom_mean_perm"],
+                "median_fzi": st["median_fzi"],
+                "median_r35": st["median_r35"],
+                "median_indicator": st["median_indicator"],
+                "dominant_drt": dom_drt,
+                "purity_pct": purity_pct,
+            }
+        )
+
+    # Compute ordinal agreement statistics on overlap samples
+    n_overlap = len(overlap_facies_ranks)
+    spearman_rho = None
+    spearman_p = None
+    kendall_tau = None
+    kendall_p = None
+    weighted_kappa = None
+    nmi_val = None
+    cramers_v = None
+    exact_pct = None
+    within_one_pct = None
+
+    if n_overlap > 0:
+        f_ord = np.asarray(overlap_facies_ranks, dtype=int)
+        d_ord = np.asarray(
+            [non_res_ordinal if d == 0 else d for d in overlap_drts], dtype=int
+        )
+        exact_pct = round(float(np.mean(f_ord == d_ord) * 100.0), 1)
+        within_one_pct = round(float(np.mean(np.abs(f_ord - d_ord) <= 1) * 100.0), 1)
+
+        if len(set(f_ord.tolist())) >= 2 and len(set(d_ord.tolist())) >= 2:
+            if n_overlap >= 3:
+                try:
+                    sp = spearmanr(f_ord, d_ord)
+                    if np.isfinite(sp.statistic):
+                        spearman_rho = round(float(sp.statistic), 4)
+                    if np.isfinite(sp.pvalue):
+                        spearman_p = round(float(sp.pvalue), 6)
+                except Exception:
+                    pass
+                try:
+                    kt = kendalltau(f_ord, d_ord)
+                    if np.isfinite(kt.statistic):
+                        kendall_tau = round(float(kt.statistic), 4)
+                    if np.isfinite(kt.pvalue):
+                        kendall_p = round(float(kt.pvalue), 6)
+                except Exception:
+                    pass
+            try:
+                all_ord_labels = sorted(set(f_ord.tolist()) | set(d_ord.tolist()))
+                wk = cohen_kappa_score(
+                    f_ord, d_ord, labels=all_ord_labels, weights="quadratic"
+                )
+                if np.isfinite(wk):
+                    weighted_kappa = round(float(wk), 4)
+            except Exception:
+                pass
+            try:
+                nmi_raw = normalized_mutual_info_score(
+                    overlap_facies_names, overlap_drts
+                )
+                if np.isfinite(nmi_raw):
+                    nmi_val = round(float(nmi_raw), 4)
+            except Exception:
+                pass
+            try:
+                ct_np = np.asarray(counts_mat, dtype=float)
+                non_empty_rows = ct_np.sum(axis=1) > 0
+                non_empty_cols = ct_np.sum(axis=0) > 0
+                sub_ct = ct_np[np.ix_(non_empty_rows, non_empty_cols)]
+                min_dim = min(sub_ct.shape[0] - 1, sub_ct.shape[1] - 1)
+                if min_dim >= 1 and sub_ct.sum() > 0:
+                    chi2_stat = float(chi2_contingency(sub_ct, correction=False)[0])
+                    cv = np.sqrt(chi2_stat / (sub_ct.sum() * min_dim))
+                    if np.isfinite(cv):
+                        cramers_v = round(float(cv), 4)
+            except Exception:
+                pass
+
+    return {
+        "has_facies": True,
+        "n_samples": int(sum(len(v) for v in indices_by_facies.values())),
+        "n_overlap": int(n_overlap),
+        "n_unique_facies": int(len(ordered_facies)),
+        "auto_rank_by": rank_metric,
+        "rank_map": {fn: int(effective_rank_map[fn]) for fn in ordered_facies},
+        "auto_rank_map": {fn: int(auto_rank_map[fn]) for fn in auto_ordered_facies},
+        "facies_codes": facies_codes,
+        "metrics": {
+            "spearman_rho": spearman_rho,
+            "spearman_p": spearman_p,
+            "kendall_tau": kendall_tau,
+            "kendall_p": kendall_p,
+            "weighted_kappa": weighted_kappa,
+            "nmi": nmi_val,
+            "cramers_v": cramers_v,
+            "exact_agreement_pct": exact_pct,
+            "within_one_agreement_pct": within_one_pct,
+        },
+        "contingency": {
+            "facies_labels": [
+                f"{effective_rank_map[fn]}: {fn}" for fn in ordered_facies
+            ],
+            "facies_names": ordered_facies,
+            "facies_ranks": [int(effective_rank_map[fn]) for fn in ordered_facies],
+            "drt_labels": [int(d) for d in drt_labels],
+            "counts": counts_mat,
+            "norm_row": norm_row_mat,
+        },
+        "per_facies": per_facies_rows,
     }
 
 

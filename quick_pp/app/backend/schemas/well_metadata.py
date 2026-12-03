@@ -68,12 +68,17 @@ class WellHeaderMetadata(BaseModel):
     # Logging Environment (~Parameter)
     bht: Optional[float] = None
     bht_unit: Optional[str] = "degC"
+    bht_depth: Optional[float] = None
     surface_temp: Optional[float] = None
+    seabed_temp_c: Optional[float] = None
     bit_size: Optional[float] = None
     bs: Optional[float] = None
+    rm: Optional[float] = None
+    rm_temp: Optional[float] = None
     rmf: Optional[float] = None
     rmf_temp: Optional[float] = None
     rmc: Optional[float] = None
+    rmc_temp: Optional[float] = None
     mud_density: Optional[float] = None
     mud_weight: Optional[float] = None
     mud_filtrate_salinity: Optional[float] = Field(
@@ -92,6 +97,10 @@ class WellHeaderMetadata(BaseModel):
         le=1.5,
         description="Surface base-oil density for OBM/SBM filtrate in g/cc",
     )
+    kcl_pct: Optional[float] = Field(
+        None, ge=0, description="Mud potassium / KCl concentration (%)"
+    )
+    barite: Optional[bool] = Field(None, description="Barite-weighted mud flag")
     # Raw fallback for unmapped headers
     raw_well_header: Dict[str, Any] = Field(default_factory=dict)
     raw_parameters: Dict[str, Any] = Field(default_factory=dict)
@@ -274,7 +283,8 @@ class LogCommitRequest(BaseModel):
     regularize_step: float = 0.1524
     interpolate_gaps: bool = False
     splicing_mode: str = Field(
-        "keep_last", description="Overlap conflict resolution: keep_last, keep_first, mean"
+        "keep_last",
+        description="Overlap conflict resolution: keep_last, keep_first, mean",
     )
     splice_multi_runs: bool = True
     splice_overlap_mode: Optional[str] = None

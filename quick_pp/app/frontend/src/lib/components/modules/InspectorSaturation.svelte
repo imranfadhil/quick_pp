@@ -1,14 +1,37 @@
 <script lang="ts">
-	import { untrack } from 'svelte';
-	import { api } from '$lib/api/client';
+	import { tick, untrack } from 'svelte';
+	import { api, postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
+	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
+	import {
+		analyzeOverrides,
+		findActiveOverrideAtDepth,
+		findZoneForInterval,
+		formatIntervalThickness,
+		normalizeAndSortOverrides,
+		normalizeOverrideInterval
+	} from '$lib/utils/manualOverrides';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench, type FluidSwtOverride } from '$lib/state/workbench.svelte';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
-	import { calculateWaterLegCalibration } from '$lib/utils/waterLegCalibration';
+	import { satCurvesForMethod } from '$lib/utils/satBasis';
+	import {
+		calculateWaterLegCalibration,
+		resolveDepthToMeters
+	} from '$lib/utils/waterLegCalibration';
+	import {
+		CARBONATE_M_MODEL_IDS,
+		EMPIRICAL_M_MODELS,
+		SANDSTONE_M_MODEL_IDS,
+		computeAverageEmpiricalM,
+		formatEmpiricalFormula,
+		isEmpiricalMModel,
+		isUnitAContinuousMModel
+	} from '$lib/utils/continuousM';
 	import {
 		fillMissingCurve,
 		estimateTempAndRw,
@@ -16,10 +39,79 @@
 		fitBqvCrossplot,
 		fitBqvCrossplotLine,
 		fitBqvCrossplotWithFixedIntercept,
-		getBqvFitIndices
+		resolveBqvCalibrationIndices
 	} from '$lib/utils/saturation';
+	import {
+		computeHaworthGasAnalysis,
+		evaluateMudGasPeaks,
+		extractCurveUnitsFromHeader,
+		HAWORTH_CLASSES,
+		resolveMudGasCurves
+	} from '$lib/utils/mudGas';
 
 	// Default reference depth is the bottom of the active filtered interval (or well max depth)
+	let spCurveAvailable = $derived.by(() => {
+		for (const mnem of ['SP_NORM', 'SP', 'SSP']) {
+			const arr = wellData.curves[mnem];
+			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v))) return mnem;
+		}
+		return null;
+	});
+	let spCalcOpen = $state(false);
+	let spCalcSsp = $state(-65);
+	let spCalcRmf = $state(0.5);
+	let spCalcRmfTempC = $state(25);
+	let spCalcBusy = $state(false);
+	let spCalcError = $state<string | null>(null);
+	let spCalcResult = $state<{
+		RW: number;
+		RW_75F: number;
+		SALINITY_PPM: number;
+		warnings: string[];
+	} | null>(null);
+
+	function autoEstimateSspFromCurve() {
+		if (!spCurveAvailable) return;
+		const arr = wellData.curves[spCurveAvailable];
+		if (!arr) return;
+		const indices = wellData.visibleIndices;
+		const vals: number[] = [];
+		const src = indices.length > 0 ? indices.map((i) => arr[i]) : arr;
+		for (const v of src) {
+			if (typeof v === 'number' && Number.isFinite(v)) vals.push(v);
+		}
+		if (vals.length < 4) return;
+		vals.sort((a, b) => a - b);
+		const p05 = vals[Math.floor((vals.length - 1) * 0.05)];
+		const p95 = vals[Math.floor((vals.length - 1) * 0.95)];
+		spCalcSsp = Number((p05 - p95).toFixed(1));
+	}
+
+	async function runRwFromSp() {
+		spCalcBusy = true;
+		spCalcError = null;
+		try {
+			const res = await postJson<{
+				RW: number;
+				RW_75F: number;
+				SALINITY_PPM: number;
+				warnings: string[];
+			}>('/quick_pp/saturation/rw_from_sp', {
+				ssp: spCalcSsp,
+				rmf: spCalcRmf,
+				rmf_temp_c: spCalcRmfTempC,
+				formation_temp_c: estimatedRwAtRefDepth.tempC,
+				mud_type: workbench.lithoParams.fluidDensityMudType
+			});
+			spCalcResult = res;
+		} catch (err) {
+			spCalcResult = null;
+			spCalcError = err instanceof Error ? err.message : 'Failed to estimate Rw from SP';
+		} finally {
+			spCalcBusy = false;
+		}
+	}
+
 	let defaultRefDepth = $derived.by(() => {
 		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
 		const indices = wellData.visibleIndices;
@@ -70,6 +162,20 @@
 			refDepth
 		);
 	});
+	let bqvCalibrationSelection = $derived.by(() => {
+		const sp = workbench.saturationParams;
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		return resolveBqvCalibrationIndices(wellData.visibleIndices, {
+			mode: sp.bqvIntervalMode ?? 'selection',
+			brushedIndices: workbench.brushedDepthIndices,
+			pinnedIndices: sp.bqvPinnedIndices,
+			selectedZone: sp.bqvSelectedZone,
+			topDepthM: resolveDepthToMeters(sp.bqvTopDepth, depthDisplay.unit, dept),
+			bottomDepthM: resolveDepthToMeters(sp.bqvBottomDepth, depthDisplay.unit, dept),
+			depths: dept,
+			resolveZoneAtDepth: (d: number) => wellData.resolveZoneAtDepth(d)
+		});
+	});
 	let bqvAutoFit = $derived.by(() => {
 		const rawRt = wellData.curves['RT'] ?? [];
 		const rawPhit = wellData.curves['PHIT'] ?? [];
@@ -84,7 +190,7 @@
 			useTs ? fillMissingCurve(phitSand, rawPhit) : rawPhit,
 			useTs ? fillMissingCurve(wellData.curves['VSH_DIS'], rawVclay) : rawVclay,
 			wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
-			getBqvFitIndices(wellData.visibleIndices, workbench.brushedDepthIndices),
+			bqvCalibrationSelection.indices,
 			workbench.saturationParams.m
 		);
 		const sp = workbench.saturationParams;
@@ -101,6 +207,21 @@
 				)
 			: bqvAutoFit
 	);
+	let bqvFitDepthRange = $derived.by(() => {
+		const pts = bqvFit.points;
+		if (pts.length === 0) return null;
+		let minD = Infinity;
+		let maxD = -Infinity;
+		for (const p of pts) {
+			if (p.depth < minD) minD = p.depth;
+			if (p.depth > maxD) maxD = p.depth;
+		}
+		if (!Number.isFinite(minD) || !Number.isFinite(maxD)) return null;
+		return {
+			min: depthFromMeters(minD, depthDisplay.unit),
+			max: depthFromMeters(maxD, depthDisplay.unit)
+		};
+	});
 	let crossplotCalibration = $derived.by(() => {
 		const fit = bqvFit;
 		if (fit.slope === null || fit.slope <= 0) return null;
@@ -113,22 +234,13 @@
 		const cec = (fit.slope * sp.a) / (b * sp.rhoDryClay);
 		return Number.isFinite(b) && b > 0 && Number.isFinite(cec) && cec > 0 ? { b, cec } : null;
 	});
-	let isCrossplotCalibrationStale = $derived.by(() => {
-		const sp = workbench.saturationParams;
-		if (sp.qvMethod !== 'crossplot') return false;
-		const fit = bqvFit;
-		return (
-			fit.slope === null ||
-			!crossplotCalibration ||
-			sp.bqvAppliedSlope === null ||
-			sp.bqvAppliedRefDepth === null ||
-			sp.bqvAppliedRhoClay === null ||
-			Math.abs(fit.slope - sp.bqvAppliedSlope) > Math.max(1e-6, Math.abs(fit.slope) * 1e-4) ||
-			Math.abs(refDepth - sp.bqvAppliedRefDepth) > 0.05 ||
-			Math.abs(sp.rhoDryClay - sp.bqvAppliedRhoClay) > 1e-6 ||
-			Math.abs(crossplotCalibration.cec - sp.cecClay) > 1e-4
-		);
-	});
+	let isCrossplotCecInRange = $derived(
+		Boolean(
+			crossplotCalibration &&
+				crossplotCalibration.cec >= 0.01 &&
+				crossplotCalibration.cec <= 1.5
+		)
+	);
 	const saturationModelLabels: Record<string, string> = {
 		archie: 'ARCHIE',
 		waxman_smits: 'WAXMAN-SMITS',
@@ -162,27 +274,59 @@
 		return Boolean(hasDtc && hasDts);
 	});
 
-	let hasMudGas = $derived.by(() => {
-		const curves = wellData.curves;
-		const c1 = ['C1', 'c1'].some((c) =>
-			curves[c]?.some((v: any) => typeof v === 'number' && Number.isFinite(v) && v > 0)
-		);
-		const c2 = ['C2', 'c2'].some((c) =>
-			curves[c]?.some((v: any) => typeof v === 'number' && Number.isFinite(v) && v > 0)
-		);
-		const c3 = ['C3', 'c3'].some((c) =>
-			curves[c]?.some((v: any) => typeof v === 'number' && Number.isFinite(v) && v > 0)
-		);
-		return Boolean(c1 && c2 && c3);
+	let mudGasCurveUnits = $derived.by(() => extractCurveUnitsFromHeader(wellData.header));
+	let mudGasDetection = $derived.by(() =>
+		resolveMudGasCurves(wellData.curves, mudGasCurveUnits)
+	);
+	let evaluatedAncillaryPeaks = $derived.by(() =>
+		evaluateMudGasPeaks(wellData.mudGasPeaks || [], workbench.saturationParams.mudGasMinTotal ?? 0)
+	);
+	let validAncillaryPeakCount = $derived.by(
+		() => evaluatedAncillaryPeaks.filter((ep) => ep.total !== null && ep.total > 0).length
+	);
+	let hasAncillaryMudGas = $derived(validAncillaryPeakCount > 0);
+	let hasMudGas = $derived(mudGasDetection.available || hasAncillaryMudGas);
+	let activeMudGasUsingAncillary = $derived.by(() => {
+		const src = workbench.saturationParams.mudGasSource ?? 'auto';
+		if (src === 'ancillary') return hasAncillaryMudGas;
+		if (src === 'log') return false;
+		return !mudGasDetection.available && hasAncillaryMudGas;
 	});
+	let hasObmHoleSection = $derived.by(() =>
+		(wellData.holeSections || []).some((sec) => {
+			const mt = String(sec.mud_type ?? '').trim().toUpperCase();
+			return mt === 'OBM' || mt === 'SBM';
+		})
+	);
+	let mudGasSummary = $derived.by(() => {
+		if (!mudGasDetection.available) return null;
+		return computeHaworthGasAnalysis(wellData.curves, wellData.visibleIndices, {
+			minTotalGas: workbench.saturationParams.mudGasMinTotal ?? 0,
+			curveUnits: mudGasCurveUnits
+		});
+	});
+	let ancillaryPeakClassCounts = $derived.by(() => {
+		const counts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
+		for (const ep of evaluatedAncillaryPeaks) {
+			if (ep.total !== null && ep.total > 0) {
+				counts[ep.hcTypeFlag] = (counts[ep.hcTypeFlag] ?? 0) + 1;
+			}
+		}
+		return counts;
+	});
+
+	let satWarnings = $state<string[]>([]);
+	let modelBasis = $derived(satCurvesForMethod(workbench.saturationParams.method));
 
 	let fluidSummary = $derived.by(() => {
 		const gasFlag = wellData.curves['GAS_FLAG'] ?? [];
 		const oilFlag = wellData.curves['OIL_FLAG'] ?? [];
 		const uncFlag = wellData.curves['UNC_FLAG'] ?? [];
 		const fluidType = wellData.curves['FLUID_TYPE'] ?? [];
-		const swt = wellData.curves['SWT'] ?? [];
-		const phit = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
+		// Pay/water split follows the chosen saturation model's native basis (PHIT/SWT or PHIE/SWE).
+		const bc = modelBasis;
+		const swt = wellData.curves[bc.sw] ?? [];
+		const phit = wellData.curves[bc.phi] ?? [];
 		const vsh = wellData.curves['VSHALE'] ?? wellData.curves['VCLAY'] ?? [];
 		const indices = wellData.visibleIndices;
 		if (indices.length === 0) return null;
@@ -224,39 +368,35 @@
 		};
 	});
 
-	let averageBoraiM = $derived.by(() => {
+	let activeEmpiricalMeta = $derived(
+		isEmpiricalMModel(workbench.saturationParams.continuousMModel)
+			? EMPIRICAL_M_MODELS[workbench.saturationParams.continuousMModel]
+			: null
+	);
+
+	let activeEmpiricalAvgM = $derived.by(() => {
+		const model = workbench.saturationParams.continuousMModel;
+		if (!isEmpiricalMModel(model)) return 2.0;
 		const phit = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
-		const indices =
-			wellData.visibleIndices.length > 0 ? wellData.visibleIndices : phit.map((_, i) => i);
-		let sum = 0;
-		let count = 0;
-		for (const i of indices) {
-			const p = phit[i];
-			if (Number.isFinite(p) && p > 0.01 && p < 0.6) {
-				const m = Math.max(1.0, Math.min(3.5, 2.2 - 0.035 / (p + 0.042)));
-				sum += m;
-				count++;
-			}
-		}
-		return count > 0 ? Number((sum / count).toFixed(3)) : 2.0;
+		return computeAverageEmpiricalM(
+			model,
+			phit,
+			wellData.visibleIndices,
+			workbench.saturationParams.waterSalinity
+		);
 	});
 
-	let averageShellLuciaM = $derived.by(() => {
-		const phit = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
-		const indices =
-			wellData.visibleIndices.length > 0 ? wellData.visibleIndices : phit.map((_, i) => i);
-		let sum = 0;
-		let count = 0;
-		for (const i of indices) {
-			const p = phit[i];
-			if (Number.isFinite(p) && p > 0.01 && p < 0.6) {
-				const m = Math.max(1.0, Math.min(3.5, 1.87 + 0.019 / Math.max(p, 0.005)));
-				sum += m;
-				count++;
-			}
-		}
-		return count > 0 ? Number((sum / count).toFixed(3)) : 2.0;
+	let activeEmpiricalFormula = $derived.by(() => {
+		const model = workbench.saturationParams.continuousMModel;
+		if (!isEmpiricalMModel(model)) return '';
+		return formatEmpiricalFormula(model, workbench.saturationParams.waterSalinity);
 	});
+
+	let empiricalUnitAGuardActive = $derived(
+		workbench.saturationParams.applyContinuousM &&
+			isUnitAContinuousMModel(workbench.saturationParams.continuousMModel) &&
+			Math.abs(workbench.saturationParams.a - 1.0) > 1e-3
+	);
 
 	let waterLegCalibResult = $derived.by(() => {
 		const deptAll = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
@@ -309,10 +449,18 @@
 
 	async function executeSaturation(persist: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
-		if (workbench.saturationParams.qvMethod === 'crossplot' && isCrossplotCalibrationStale) {
-			wellData.lastError =
-				'Apply the current BQv crossplot fit before calculating Waxman-Smits saturation.';
-			return;
+		const sp = workbench.saturationParams;
+		if (sp.method === 'waxman_smits' && sp.qvMethod === 'crossplot') {
+			if (bqvFit.slope === null || !crossplotCalibration || !isCrossplotCecInRange) {
+				wellData.lastError =
+					'Crossplot-calibrated CEC requires a valid BQv fit with implied CEC between 0.01 and 1.50 meq/g.';
+				return;
+			}
+			// Sync active crossplot calibration directly on Run — no separate Apply step required.
+			sp.cecClay = Number(crossplotCalibration.cec.toFixed(4));
+			sp.bqvAppliedSlope = bqvFit.slope;
+			sp.bqvAppliedRefDepth = refDepth;
+			sp.bqvAppliedRhoClay = sp.rhoDryClay;
 		}
 		const selectionIndices = wellData.getBrushedCalculationIndices();
 		if (selectionIndices && selectionIndices.size === 0) {
@@ -322,9 +470,9 @@
 		const selectionMode = selectionIndices !== null;
 		wellData.isCalculating = true;
 		wellData.lastError = null;
-		const sp = workbench.saturationParams;
 		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
 		const rtArr =
+			(!workbench.lithoParams.useEditedLogs ? wellData.curves['RT_ORI'] : undefined) ??
 			wellData.curves['RT'] ??
 			wellData.curves['RDEEP'] ??
 			wellData.curves['RD'] ??
@@ -333,6 +481,7 @@
 			wellData.curves['ILD'] ??
 			[];
 		const phitArr = wellData.curves['PHIT'] ?? [];
+		const phieArr = wellData.curves['PHIE'] ?? [];
 		const vclayArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
 		const phitSandArr = wellData.curves['PHIT_SAND'] ?? [];
 		const vshLamArr = wellData.curves['VSH_LAM'] ?? [];
@@ -372,9 +521,12 @@
 						rwb: sp.rwb,
 						use_thomas_stieber: useTs,
 						use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
+						...workbench.qcInputFlags,
 						depths: cleanArr(deptArr) as number[] | undefined,
 						rt: cleanArr(rtArr),
 						phit: cleanArr(phitArr),
+						phie: cleanArr(phieArr),
+						sat_basis: satCurvesForMethod(sp.method).basis,
 						vclay: cleanArr(vclayArr),
 						phit_sand: useTs ? cleanArr(phitSandArr) : undefined,
 						vsh_lam: useTs ? cleanArr(vshLamArr) : undefined,
@@ -388,6 +540,9 @@
 						gas_crossover_cutoff: sp.gasCrossoverCutoff,
 						rho_hc_cutoff: sp.rhoHcCutoff,
 						vp_vs_cutoff: sp.vpVsCutoff,
+						mud_gas_min_total: sp.mudGasMinTotal ?? 0,
+						mud_gas_source: sp.mudGasSource ?? 'auto',
+						mud_gas_peak_window_m: sp.mudGasPeakWindowM ?? 5.0,
 						sw_pay_cutoff: sp.swPayCutoff,
 						phit_cutoff: sp.phitCutoff,
 						vsh_cutoff: sp.vshCutoff,
@@ -397,10 +552,11 @@
 						continuous_m_model: sp.continuousMModel ?? 'calibrated',
 						water_leg_slope: sp.applyContinuousM ? sp.waterLegFitSlope : null,
 						water_leg_intercept: sp.applyContinuousM ? sp.waterLegFitIntercept : null,
-						manual_overrides: sp.manualOverrides?.filter((o) => o.enabled !== false)
-							.length
-							? sp.manualOverrides.filter((o) => o.enabled !== false)
-							: undefined,
+						manual_overrides:
+							!sp.bypassManualOverrides &&
+							sp.manualOverrides?.filter((o) => o.enabled !== false).length
+								? sp.manualOverrides.filter((o) => o.enabled !== false)
+								: undefined,
 						save: persist && !selectionMode
 					} as any
 				}
@@ -409,6 +565,7 @@
 				throw new Error(String((error as any)?.detail ?? 'Saturation calculation failed'));
 			}
 			detectedContacts = (data as any)?.contacts ?? [];
+			satWarnings = ((data as any)?.warnings as string[] | undefined) ?? [];
 			wellData.mergeComputedCurves(data.data, data.stats, selectionIndices);
 			wellData.markModuleComputed('saturation', data.data);
 			// If using Salinity & Temp Gradient mode, sync the median computed Rw to rwPickett for the Pickett Plot line
@@ -437,16 +594,49 @@
 		await wellData.saveModuleComputed('saturation', 'Saturation Saved ✓');
 	}
 
-	function applyCrossplotCalibration() {
-		const fit = bqvFit;
-		const calibration = crossplotCalibration;
-		if (fit.slope === null || !calibration) return;
+	function pinBqvSelection() {
+		if (workbench.brushedDepthIndices.size === 0) return;
+		const visibleBrushed = wellData.visibleIndices.filter((idx) =>
+			workbench.brushedDepthIndices.has(idx)
+		);
+		if (visibleBrushed.length === 0) return;
 		const sp = workbench.saturationParams;
-		sp.cecClay = Number(calibration.cec.toFixed(4));
-		sp.bqvAppliedSlope = fit.slope;
-		sp.bqvAppliedRefDepth = refDepth;
-		sp.bqvAppliedRhoClay = sp.rhoDryClay;
-		sp.qvMethod = 'crossplot';
+		sp.bqvPinnedIndices = visibleBrushed;
+		sp.bqvIntervalMode = 'selection';
+		// Clear global selection so Run computes saturation across the full interval with the pinned fit.
+		workbench.setBrushedIndices([]);
+	}
+
+	function captureSelectionToBqvDepthRange() {
+		if (workbench.brushedDepthIndices.size === 0) return;
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		let minD = Infinity;
+		let maxD = -Infinity;
+		for (const idx of wellData.visibleIndices) {
+			if (!workbench.brushedDepthIndices.has(idx)) continue;
+			const d = dept[idx];
+			if (typeof d === 'number' && Number.isFinite(d)) {
+				if (d < minD) minD = d;
+				if (d > maxD) maxD = d;
+			}
+		}
+		if (!Number.isFinite(minD) || !Number.isFinite(maxD)) return;
+		const sp = workbench.saturationParams;
+		const firstD = dept[0];
+		const lastD = dept[dept.length - 1];
+		const isCurveInFeet =
+			Number.isFinite(firstD) && Number.isFinite(lastD) && Math.min(firstD, lastD) > 5000;
+		const displayMin = isCurveInFeet ? minD : depthFromMeters(minD, depthDisplay.unit);
+		const displayMax = isCurveInFeet ? maxD : depthFromMeters(maxD, depthDisplay.unit);
+		sp.bqvTopDepth = Number(displayMin.toFixed(1));
+		sp.bqvBottomDepth = Number(displayMax.toFixed(1));
+		sp.bqvIntervalMode = 'depth';
+		workbench.setBrushedIndices([]);
+	}
+
+	function copyCrossplotCecToManual() {
+		if (!crossplotCalibration || !isCrossplotCecInRange) return;
+		workbench.saturationParams.cecClay = Number(crossplotCalibration.cec.toFixed(4));
 	}
 
 	function useManualBqvFit() {
@@ -457,26 +647,60 @@
 		sp.bqvFitMode = 'manual';
 	}
 
+	let overrideTableContainer = $state<HTMLDivElement | null>(null);
+	let recentlyMovedOverrideId = $state<string | null>(null);
+	let confirmClearOverrides = $state(false);
+	let flashOverrideTimer: ReturnType<typeof setTimeout> | null = null;
+	let clearConfirmTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function flashAndScrollOverrideRow(id: string) {
+		recentlyMovedOverrideId = id;
+		if (flashOverrideTimer) clearTimeout(flashOverrideTimer);
+		flashOverrideTimer = setTimeout(() => {
+			if (recentlyMovedOverrideId === id) recentlyMovedOverrideId = null;
+		}, 1400);
+		void tick().then(() => {
+			const row = overrideTableContainer?.querySelector<HTMLTableRowElement>(
+				`tr[data-override-id="${id}"]`
+			);
+			row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+		});
+	}
+
+	function armConfirmClearOverrides() {
+		confirmClearOverrides = true;
+		if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+		clearConfirmTimer = setTimeout(() => {
+			confirmClearOverrides = false;
+		}, 4000);
+	}
+
+	const brushedDepthBounds = $derived.by(() => {
+		if (!workbench.brushedDepthIndices || workbench.brushedDepthIndices.size === 0) return null;
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		let minD = Infinity;
+		let maxD = -Infinity;
+		for (const idx of workbench.brushedDepthIndices) {
+			const d = dept[idx];
+			if (typeof d === 'number' && Number.isFinite(d)) {
+				if (d < minD) minD = d;
+				if (d > maxD) maxD = d;
+			}
+		}
+		if (Number.isFinite(minD) && Number.isFinite(maxD)) {
+			return { min: Number(minD.toFixed(1)), max: Number(maxD.toFixed(1)) };
+		}
+		return null;
+	});
+
 	function addManualOverride(partial?: Partial<FluidSwtOverride>) {
 		const sp = workbench.saturationParams;
 		const list = sp.manualOverrides ? [...sp.manualOverrides] : [];
 		let top = wellData.depthRange.min;
 		let bottom = wellData.depthRange.max;
-		if (workbench.brushedDepthIndices && workbench.brushedDepthIndices.size > 0) {
-			const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
-			let minD = Infinity;
-			let maxD = -Infinity;
-			for (const idx of workbench.brushedDepthIndices) {
-				const d = dept[idx];
-				if (typeof d === 'number' && Number.isFinite(d)) {
-					if (d < minD) minD = d;
-					if (d > maxD) maxD = d;
-				}
-			}
-			if (Number.isFinite(minD) && Number.isFinite(maxD)) {
-				top = Number(minD.toFixed(1));
-				bottom = Number(maxD.toFixed(1));
-			}
+		if (brushedDepthBounds) {
+			top = brushedDepthBounds.min;
+			bottom = brushedDepthBounds.max;
 		} else if (
 			workbench.depthFilter &&
 			Number.isFinite(workbench.depthFilter.min) &&
@@ -486,30 +710,38 @@
 			bottom = Number(workbench.depthFilter.max.toFixed(1));
 		}
 
+		const normalized = normalizeOverrideInterval(partial?.top ?? top, partial?.bottom ?? bottom);
 		const newOv: FluidSwtOverride = {
 			id: `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-			top: partial?.top ?? top,
-			bottom: partial?.bottom ?? bottom,
+			top: normalized.top,
+			bottom: normalized.bottom,
 			fluidType: partial?.fluidType ?? 'AUTO',
 			swtMode: partial?.swtMode ?? 'keep',
 			swtValue: partial?.swtValue ?? 1.0,
 			enabled: true,
 			comment: partial?.comment ?? ''
 		};
-		sp.manualOverrides = [...list, newOv];
+		sp.manualOverrides = normalizeAndSortOverrides([...list, newOv]);
+		confirmClearOverrides = false;
 		syncOverridesToWell(sp.manualOverrides);
+		flashAndScrollOverrideRow(newOv.id);
 		executeSaturation(false);
 	}
 
 	function syncOverridesToWell(overrides: FluidSwtOverride[]) {
 		if (workbench.wellId) {
-			workbench.setWellManualOverrides(workbench.wellId, overrides);
+			void wellData.saveWellManualOverrides(
+				'saturation',
+				overrides,
+				workbench.saturationParams.bypassManualOverrides
+			);
 		}
 	}
 
 	function removeManualOverride(id: string) {
 		const sp = workbench.saturationParams;
 		sp.manualOverrides = (sp.manualOverrides ?? []).filter((o) => o.id !== id);
+		if (sp.manualOverrides.length === 0) confirmClearOverrides = false;
 		syncOverridesToWell(sp.manualOverrides);
 		executeSaturation(false);
 	}
@@ -523,13 +755,37 @@
 		executeSaturation(false);
 	}
 
-	function updateManualOverride(id: string, updates: Partial<FluidSwtOverride>) {
+	function updateManualOverride(
+		id: string,
+		updates: Partial<FluidSwtOverride>,
+		options?: { recompute?: boolean }
+	) {
 		const sp = workbench.saturationParams;
-		sp.manualOverrides = (sp.manualOverrides ?? []).map((o) =>
-			o.id === id ? { ...o, ...updates } : o
-		);
-		syncOverridesToWell(sp.manualOverrides);
-		executeSaturation(false);
+		const currentList = sp.manualOverrides ?? [];
+		const prevIdx = currentList.findIndex((o) => o.id === id);
+		const depthChanged = updates.top !== undefined || updates.bottom !== undefined;
+		const updated = currentList.map((o) => {
+			if (o.id !== id) return o;
+			const merged = { ...o, ...updates };
+			if (depthChanged) {
+				const norm = normalizeOverrideInterval(merged.top, merged.bottom);
+				merged.top = norm.top;
+				merged.bottom = norm.bottom;
+			}
+			return merged;
+		});
+		const nextList = depthChanged ? normalizeAndSortOverrides(updated) : updated;
+		sp.manualOverrides = nextList;
+		syncOverridesToWell(nextList);
+		if (depthChanged) {
+			const nextIdx = nextList.findIndex((o) => o.id === id);
+			if (nextIdx !== -1 && nextIdx !== prevIdx) {
+				flashAndScrollOverrideRow(id);
+			}
+		}
+		if (options?.recompute !== false) {
+			executeSaturation(false);
+		}
 	}
 
 	const allOverridesActive = $derived(
@@ -537,17 +793,22 @@
 			(workbench.saturationParams.manualOverrides ?? []).every((o) => o.enabled !== false)
 	);
 
+	const satOverrideDiagnostics = $derived(
+		analyzeOverrides(workbench.saturationParams.manualOverrides, wellData.depthRange)
+	);
+
+	const cursorSatOverrideId = $derived(
+		findActiveOverrideAtDepth(
+			workbench.saturationParams.manualOverrides,
+			workbench.cursorDepth,
+			workbench.saturationParams.bypassManualOverrides
+		)?.id ?? null
+	);
+
 	let expandedOverrideNotes = $state<Record<string, boolean>>({});
 
 	function toggleNoteRow(id: string) {
 		expandedOverrideNotes[id] = !expandedOverrideNotes[id];
-	}
-
-	function sortOverridesByDepth() {
-		const sp = workbench.saturationParams;
-		if (!sp.manualOverrides || sp.manualOverrides.length <= 1) return;
-		sp.manualOverrides = [...sp.manualOverrides].sort((a, b) => (a.top ?? 0) - (b.top ?? 0));
-		syncOverridesToWell(sp.manualOverrides);
 	}
 
 	function toggleAllOverrides(enabled: boolean) {
@@ -560,6 +821,7 @@
 
 	function clearAllOverrides() {
 		workbench.saturationParams.manualOverrides = [];
+		confirmClearOverrides = false;
 		syncOverridesToWell([]);
 		executeSaturation(false);
 	}
@@ -600,6 +862,7 @@
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
 	<div class="flex-1 overflow-y-auto">
 		<SavedParamsIndicator modules={['saturation']} />
+		<InputConditioningBar onchange={() => executeSaturation(false)} />
 		<ParameterSection
 			title="Water Saturation Model"
 			badge={saturationModelLabels[workbench.saturationParams.method]}
@@ -611,11 +874,11 @@
 					onchange={() => executeSaturation(false)}
 					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 				>
-					<option value="archie">Archie</option>
-					<option value="waxman_smits">Waxman-Smits</option>
-					<option value="simandoux">Simandoux</option>
-					<option value="indonesian">Indonesian</option>
-					<option value="dual_water">Dual Water</option>
+					<option value="archie">Archie (SWT)</option>
+					<option value="waxman_smits">Waxman-Smits (SWT)</option>
+					<option value="simandoux">Simandoux (SWE)</option>
+					<option value="indonesian">Indonesian (SWE)</option>
+					<option value="dual_water">Dual Water (SWT)</option>
 				</select>
 			</div>
 			{#if workbench.saturationParams.method === 'simandoux' || workbench.saturationParams.method === 'indonesian'}
@@ -629,7 +892,8 @@
 					decimals={2}
 				/>
 				<div class="text-[10px] text-[var(--text-muted)]">
-					Indonesian uses bulk PHIT with the shale correction from VCLAY.
+					Indonesian (and Simandoux) are evaluated on PHIE with the shale correction from
+					VCLAY, then mapped to SWT on PHIT so that HCPV is preserved.
 				</div>
 			{:else if workbench.saturationParams.method === 'dual_water'}
 				<NumericScrubber
@@ -733,7 +997,11 @@
 						Dipole Sonic (Vp / Vs) {hasDipoleSonic ? '' : '[No DTC/DTS]'}
 					</option>
 					<option value="mud_gas" disabled={!hasMudGas}>
-						Mud Gas Ratios (Haworth) {hasMudGas ? '' : '[No C1-C5]'}
+						Mud Gas Ratios (Haworth) {mudGasDetection.available
+							? `[${mudGasDetection.completeness === 'full_c1_c5' ? 'C1-C5' : mudGasDetection.completeness === 'c1_c4' ? 'C1-C4' : 'C1-C3'}${hasAncillaryMudGas ? ` + ${validAncillaryPeakCount} Peaks` : ''}]`
+							: hasAncillaryMudGas
+								? `[${validAncillaryPeakCount} Ancillary Peak${validAncillaryPeakCount === 1 ? '' : 's'}]`
+								: '[No C1-C3 / Peaks]'}
 					</option>
 					<option value="oil_only">All Oil (No Gas)</option>
 					<option value="gas_only">All Gas (No Oil)</option>
@@ -782,16 +1050,177 @@
 					Compressional to shear ratio: Gas when Vp/Vs ≤ cutoff (&lt; 1.60 in clastics).
 				</div>
 			{:else if workbench.saturationParams.fluidTypingMethod === 'mud_gas'}
+				<div class="grid grid-cols-[1fr_130px] items-center gap-x-2 py-0.5">
+					<span class="text-xs font-medium text-[var(--text-primary)]">Data Source</span>
+					<select
+						bind:value={workbench.saturationParams.mudGasSource}
+						onchange={() => executeSaturation(false)}
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+					>
+						<option value="auto">Auto (Log → Peaks)</option>
+						<option value="log" disabled={!mudGasDetection.available}>
+							Log Curves {mudGasDetection.available ? '' : '[None]'}
+						</option>
+						<option value="ancillary" disabled={!hasAncillaryMudGas}>
+							Ancillary Peaks ({validAncillaryPeakCount})
+						</option>
+					</select>
+				</div>
+				{#if activeMudGasUsingAncillary}
+					<NumericScrubber
+						label="Peak Half-Window"
+						bind:value={workbench.saturationParams.mudGasPeakWindowM}
+						unit="m"
+						min={0.5}
+						max={25}
+						step={0.5}
+						decimals={1}
+					/>
+				{/if}
+				<NumericScrubber
+					label="Min Total Gas"
+					bind:value={workbench.saturationParams.mudGasMinTotal}
+					unit="ppm"
+					min={0}
+					max={50000}
+					step={100}
+					decimals={0}
+				/>
 				<div
-					class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px] text-[var(--text-secondary)]"
+					class="space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px] text-[var(--text-secondary)]"
 				>
-					Uses Haworth (1985) mud gas chromatography ratios (C1–C5) from mud logs.
+					<div class="flex flex-wrap items-center justify-between gap-1">
+						<span class="font-semibold text-[var(--text-primary)]">
+							{activeMudGasUsingAncillary
+								? `Ancillary Peaks (${validAncillaryPeakCount})`
+								: 'Haworth (1985) Log Curves'}
+						</span>
+						<div class="flex items-center gap-1">
+							<button
+								type="button"
+								onclick={() => {
+									workbench.singleWellStep = 'ancillary';
+									workbench.ancillarySubTab = 'mud_gas';
+								}}
+								class="rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--text-secondary)] hover:bg-slate-100"
+							>
+								Edit Peaks
+							</button>
+							<button
+								type="button"
+								onclick={() => (workbench.crossplotTemplateOverride = 'mud-gas')}
+								class="rounded-2xs border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-700 hover:bg-blue-100"
+							>
+								Open Plot
+							</button>
+						</div>
+					</div>
+					{#if !activeMudGasUsingAncillary}
+						<div class="flex flex-wrap gap-1 font-mono text-[9px]">
+							{#each [
+								['TG', mudGasDetection.hasTotalGas],
+								['C1', Boolean(mudGasDetection.matched.c1)],
+								['C2', Boolean(mudGasDetection.matched.c2)],
+								['C3', Boolean(mudGasDetection.matched.c3)],
+								[
+									mudGasDetection.c4Mode === 'split' ? 'i/nC4' : 'C4',
+									mudGasDetection.c4Mode !== 'none'
+								],
+								[
+									mudGasDetection.c5Mode === 'split' ? 'i/nC5' : 'C5',
+									mudGasDetection.c5Mode !== 'none'
+								]
+							] as [lbl, present]}
+								<span
+									class="rounded-2xs px-1 py-0.5 {present
+										? 'bg-emerald-100 text-emerald-800'
+										: 'bg-slate-200/70 text-slate-400 line-through'}"
+								>
+									{lbl}
+								</span>
+							{/each}
+						</div>
+						{#if mudGasSummary && mudGasSummary.validSamples > 0}
+							<div class="grid grid-cols-3 gap-1 border-t border-[var(--border-hairline)] pt-1 font-mono text-[9px]">
+								<div>
+									<span class="text-[var(--text-muted)]">Wh</span>
+									<span class="font-semibold text-[var(--text-primary)]">
+										{mudGasSummary.medianWh != null ? `${mudGasSummary.medianWh.toFixed(1)}%` : '—'}
+									</span>
+								</div>
+								<div>
+									<span class="text-[var(--text-muted)]">Bh</span>
+									<span class="font-semibold text-[var(--text-primary)]">
+										{mudGasSummary.medianBh != null ? mudGasSummary.medianBh.toFixed(1) : '—'}
+									</span>
+								</div>
+								<div>
+									<span class="text-[var(--text-muted)]">Ch</span>
+									<span class="font-semibold text-[var(--text-primary)]">
+										{mudGasSummary.medianCh != null ? mudGasSummary.medianCh.toFixed(2) : '—'}
+									</span>
+								</div>
+							</div>
+							{#if mudGasSummary.gqrPassPct !== null}
+								<div class="text-[9.5px] text-[var(--text-muted)]">
+									GQR QC (0.8–1.2): <span class="mono-num font-semibold text-[var(--text-primary)]">{mudGasSummary.gqrPassPct.toFixed(0)}%</span> valid
+								</div>
+							{/if}
+							<div class="flex flex-wrap gap-1 pt-0.5 text-[9px]">
+								{#each [1, 2, 4, 3, 5, 6] as code}
+									{@const cnt = mudGasSummary.classCounts[code] ?? 0}
+									{#if cnt > 0}
+										{@const meta = HAWORTH_CLASSES[code]}
+										<span
+											class="inline-flex items-center gap-1 rounded-2xs bg-[var(--bg-surface)] px-1 py-0.5 border border-[var(--border-hairline)]"
+										>
+											<span class="h-1.5 w-1.5 rounded-full" style="background:{meta.color}"></span>
+											<span>{meta.shortLabel}: {cnt}</span>
+										</span>
+									{/if}
+								{/each}
+							</div>
+						{/if}
+						{#each mudGasDetection.warnings as mgWarn}
+							<div class="rounded-2xs bg-amber-50 px-1.5 py-0.5 text-[9.5px] text-amber-900">
+								{mgWarn}
+							</div>
+						{/each}
+					{:else}
+						<div class="text-[9.5px] text-[var(--text-muted)]">
+							Projecting {validAncillaryPeakCount} PDF/ancillary peak{validAncillaryPeakCount === 1 ? '' : 's'} onto pay depths (intervals fill Top–Bot; point peaks use ±{workbench.saturationParams.mudGasPeakWindowM ?? 5} m).
+						</div>
+						<div class="flex flex-wrap gap-1 pt-0.5 text-[9px]">
+							{#each [1, 2, 4, 3, 5, 6] as code}
+								{@const cnt = ancillaryPeakClassCounts[code] ?? 0}
+								{#if cnt > 0}
+									{@const meta = HAWORTH_CLASSES[code]}
+									<span
+										class="inline-flex items-center gap-1 rounded-2xs bg-[var(--bg-surface)] px-1 py-0.5 border border-[var(--border-hairline)]"
+									>
+										<span class="h-1.5 w-1.5 rounded-full" style="background:{meta.color}"></span>
+										<span>{meta.shortLabel}: {cnt}</span>
+									</span>
+								{/if}
+							{/each}
+						</div>
+					{/if}
+					{#if hasObmHoleSection}
+						<div class="rounded-2xs bg-amber-50 px-1.5 py-0.5 text-[9.5px] text-amber-900">
+							OBM/SBM detected in hole sections: heavier gases (C3–C5) can dissolve in base oil and bias Haworth ratios.
+						</div>
+					{/if}
 				</div>
 			{/if}
 
 			{#if workbench.saturationParams.fluidTypingMethod !== 'none'}
+				{#each satWarnings as w}
+					<div class="rounded-xs bg-amber-50 px-1.5 py-1 text-[9.5px] text-amber-900">
+						{w}
+					</div>
+				{/each}
 				<NumericScrubber
-					label="Pay Sw Cutoff"
+					label="Pay {modelBasis.sw} Cutoff"
 					bind:value={workbench.saturationParams.swPayCutoff}
 					unit="v/v"
 					min={0.1}
@@ -800,7 +1229,7 @@
 					decimals={2}
 				/>
 				<NumericScrubber
-					label="Reservoir Min Φt"
+					label="Reservoir Min {modelBasis.phi}"
 					bind:value={workbench.saturationParams.phitCutoff}
 					unit="v/v"
 					min={0.01}
@@ -915,10 +1344,11 @@
 		</ParameterSection>
 
 		<ParameterSection
-			title="Manual Overrides (Fluid Type & SWT)"
-			badge={(workbench.saturationParams.manualOverrides?.filter((o) => o.enabled !== false)
-				.length ?? 0) > 0
-				? `${workbench.saturationParams.manualOverrides?.filter((o) => o.enabled !== false).length} Active`
+			title="Manual Overrides (Fluid Type & {modelBasis.sw})"
+			badge={(workbench.saturationParams.manualOverrides?.length ?? 0) > 0
+				? workbench.saturationParams.bypassManualOverrides
+					? `Bypassed (${workbench.saturationParams.manualOverrides?.length ?? 0})`
+					: `${workbench.saturationParams.manualOverrides?.filter((o) => o.enabled !== false).length ?? 0} Active`
 				: 'None'}
 		>
 			<div class="space-y-2">
@@ -933,48 +1363,104 @@
 						+ Force Water Leg
 					</button>
 
-					{#if workbench.brushedDepthIndices && workbench.brushedDepthIndices.size > 0}
+					{#if brushedDepthBounds}
 						<button
 							type="button"
 							onclick={() => addManualOverride()}
-							title="Create an override across the currently brushed depth interval"
+							title="Create an override across the currently brushed depth interval ({depthFromMeters(
+								brushedDepthBounds.min,
+								depthDisplay.unit
+							).toFixed(1)}–{depthFromMeters(
+								brushedDepthBounds.max,
+								depthDisplay.unit
+							).toFixed(1)} {depthDisplay.unit})"
 							class="rounded-xs border border-indigo-300 bg-indigo-50/80 px-2 py-1 text-[10.5px] font-semibold text-indigo-800 hover:bg-indigo-100/80"
 						>
 							+ Override Brushed
 						</button>
-					{/if}
-
-					<button
-						type="button"
-						onclick={() => addManualOverride()}
-						title="Add a new custom depth interval override"
-						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-focus)]"
-					>
-						+ Add Interval
-					</button>
-
-					{#if (workbench.saturationParams.manualOverrides?.length ?? 0) >= 2}
+					{:else}
 						<button
 							type="button"
-							onclick={sortOverridesByDepth}
-							title="Sort all intervals from top to bottom by depth"
-							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-secondary)] hover:border-[var(--border-focus)] hover:text-[var(--text-primary)]"
+							onclick={() => addManualOverride()}
+							title="Add a new custom depth interval override"
+							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-focus)]"
 						>
-							↕ Sort Depth
+							+ Add Interval
 						</button>
 					{/if}
 
 					{#if (workbench.saturationParams.manualOverrides?.length ?? 0) > 0}
 						<button
 							type="button"
-							onclick={clearAllOverrides}
-							title="Clear all manual overrides"
-							class="ml-auto text-[10px] font-medium text-red-600 hover:underline"
+							onclick={() => {
+								workbench.saturationParams.bypassManualOverrides =
+									!workbench.saturationParams.bypassManualOverrides;
+								syncOverridesToWell(workbench.saturationParams.manualOverrides ?? []);
+								executeSaturation(false);
+							}}
+							title={workbench.saturationParams.bypassManualOverrides
+								? 'Manual overrides are bypassed (turned off). Click to re-enable.'
+								: 'Temporarily turn off all manual fluid/Sw overrides without deleting them'}
+							class="rounded-xs border px-2 py-1 text-[10px] font-semibold transition-colors {workbench
+								.saturationParams.bypassManualOverrides
+								? 'border-amber-400 bg-amber-100 text-amber-900'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 						>
-							Clear All
+							{workbench.saturationParams.bypassManualOverrides ? '○ Overrides Off' : '✓ Overrides On'}
 						</button>
+						{#if confirmClearOverrides}
+							<span class="ml-auto inline-flex items-center gap-1">
+								<button
+									type="button"
+									onclick={clearAllOverrides}
+									class="rounded-xs border border-red-400 bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-red-700"
+								>
+									Confirm Clear?
+								</button>
+								<button
+									type="button"
+									onclick={() => (confirmClearOverrides = false)}
+									title="Cancel"
+									class="rounded-xs px-1 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+								>
+									✕
+								</button>
+							</span>
+						{:else}
+							<button
+								type="button"
+								onclick={armConfirmClearOverrides}
+								title="Clear all manual overrides"
+								class="ml-auto text-[10px] font-medium text-red-600 hover:underline"
+							>
+								Clear All
+							</button>
+						{/if}
 					{/if}
 				</div>
+
+				{#if workbench.saturationParams.bypassManualOverrides && (workbench.saturationParams.manualOverrides?.length ?? 0) > 0}
+					<div
+						class="rounded-xs border border-amber-300 bg-amber-50 px-2 py-1 text-[9.5px] font-medium text-amber-900"
+					>
+						Overrides are currently bypassed — click <strong>Overrides Off</strong> above to re-apply them.
+					</div>
+				{:else if satOverrideDiagnostics.overlapCount > 0 || satOverrideDiagnostics.outOfRangeCount > 0}
+					<div
+						class="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-xs border border-amber-300 bg-amber-50/80 px-2 py-1 text-[9.5px] text-amber-900"
+					>
+						{#if satOverrideDiagnostics.overlapCount > 0}
+							<span>
+								⚠ {satOverrideDiagnostics.overlapCount} overlapping intervals (lower/narrower row wins)
+							</span>
+						{/if}
+						{#if satOverrideDiagnostics.outOfRangeCount > 0}
+							<span>
+								⚠ {satOverrideDiagnostics.outOfRangeCount} outside well depth range
+							</span>
+						{/if}
+					</div>
+				{/if}
 
 				<!-- Overrides Table -->
 				{#if (workbench.saturationParams.manualOverrides?.length ?? 0) === 0}
@@ -986,7 +1472,11 @@
 					</div>
 				{:else}
 					<div
-						class="max-h-60 overflow-x-auto overflow-y-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)]"
+						bind:this={overrideTableContainer}
+						class="max-h-60 overflow-x-auto overflow-y-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] transition-opacity {workbench
+							.saturationParams.bypassManualOverrides
+							? 'opacity-50'
+							: ''}"
 					>
 						<table class="w-full border-collapse text-left text-[10px]">
 							<thead
@@ -1003,14 +1493,17 @@
 											class="rounded-2xs h-3 w-3 text-[var(--accent-primary)]"
 										/>
 									</th>
-									<th class="px-1.5 py-1 font-semibold whitespace-nowrap"
-										>Depth (m)</th
+									<th
+										class="px-1.5 py-1 font-semibold whitespace-nowrap"
+										title="Automatically sorted shallow to deep (broader intervals first, narrower sub-intervals win)"
 									>
+										↑ Depth ({depthDisplay.unit})
+									</th>
 									<th class="px-1 py-1 font-semibold whitespace-nowrap"
 										>Fluid Phase</th
 									>
 									<th class="px-1 py-1 font-semibold whitespace-nowrap"
-										>SWT Action</th
+										>{modelBasis.sw} Action</th
 									>
 									<th
 										class="w-6 px-1 py-1 text-center font-semibold"
@@ -1024,19 +1517,30 @@
 							</thead>
 							<tbody class="divide-y divide-[var(--border-hairline)]">
 								{#each workbench.saturationParams.manualOverrides ?? [] as ov (ov.id)}
+									{@const isOverlap = satOverrideDiagnostics.overlappingIds.has(ov.id)}
+									{@const isOutOfRange = satOverrideDiagnostics.outOfRangeIds.has(ov.id)}
+									{@const isCursorMatch = cursorSatOverrideId === ov.id}
+									{@const isFlashed = recentlyMovedOverrideId === ov.id}
+									{@const zoneName = findZoneForInterval(ov.top, ov.bottom, wellData.tops)}
+									{@const thicknessLabel = formatIntervalThickness(ov.top, ov.bottom, depthDisplay.unit)}
 									<tr
+										data-override-id={ov.id}
 										class="transition-colors hover:bg-slate-500/5 {ov.enabled ===
 										false
 											? 'bg-slate-100/50 line-through opacity-50'
-											: 'bg-[var(--bg-surface)]'}"
+											: isFlashed
+												? 'bg-amber-100/70'
+												: isCursorMatch
+													? 'bg-indigo-50/75 shadow-[inset_2px_0_0_#4f46e5]'
+													: 'bg-[var(--bg-surface)]'}"
 									>
-										<td class="px-1.5 py-1 text-center">
+										<td class="px-1.5 py-1 text-center align-top">
 											<input
 												type="checkbox"
 												checked={ov.enabled !== false}
 												onchange={() => toggleManualOverride(ov.id)}
 												title="Enable/disable override"
-												class="rounded-2xs h-3 w-3 text-[var(--accent-primary)]"
+												class="rounded-2xs mt-0.5 h-3 w-3 text-[var(--accent-primary)]"
 											/>
 										</td>
 										<td class="px-1 py-1 whitespace-nowrap">
@@ -1044,13 +1548,27 @@
 												<input
 													type="number"
 													step="0.5"
-													value={ov.top}
-													onchange={(e) =>
-														updateManualOverride(ov.id, {
-															top: Number(e.currentTarget.value)
-														})}
-													title="Top Depth (m)"
-													class="mono-num rounded-2xs h-5 w-12 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
+													value={Number(
+														depthFromMeters(
+															ov.top,
+															depthDisplay.unit
+														).toFixed(2)
+													)}
+													onchange={(e) => {
+														const v = Number(e.currentTarget.value);
+														if (Number.isFinite(v)) {
+															updateManualOverride(ov.id, {
+																top: Number(
+																	depthToMeters(
+																		v,
+																		depthDisplay.unit
+																	).toFixed(3)
+																)
+															});
+														}
+													}}
+													title="Top Depth ({depthDisplay.unit})"
+													class="mono-num rounded-2xs h-5 w-14 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
 												/>
 												<span class="text-[9px] text-[var(--text-muted)]"
 													>-</span
@@ -1058,17 +1576,63 @@
 												<input
 													type="number"
 													step="0.5"
-													value={ov.bottom}
-													onchange={(e) =>
-														updateManualOverride(ov.id, {
-															bottom: Number(e.currentTarget.value)
-														})}
-													title="Bottom Depth (m)"
-													class="mono-num rounded-2xs h-5 w-12 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
+													value={Number(
+														depthFromMeters(
+															ov.bottom,
+															depthDisplay.unit
+														).toFixed(2)
+													)}
+													onchange={(e) => {
+														const v = Number(e.currentTarget.value);
+														if (Number.isFinite(v)) {
+															updateManualOverride(ov.id, {
+																bottom: Number(
+																	depthToMeters(
+																		v,
+																		depthDisplay.unit
+																	).toFixed(3)
+																)
+															});
+														}
+													}}
+													title="Bottom Depth ({depthDisplay.unit})"
+													class="mono-num rounded-2xs h-5 w-14 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
 												/>
+												<button
+													type="button"
+													onclick={() => workbench.zoomToDepthInterval(ov.top, ov.bottom)}
+													title="Zoom well log to this interval"
+													class="rounded-2xs ml-0.5 px-0.5 text-[10px] leading-none text-[var(--text-muted)] hover:bg-indigo-100 hover:text-indigo-700"
+												>
+													⌖
+												</button>
+											</div>
+											<div class="mt-0.5 flex items-center gap-1 text-[8.5px] text-[var(--text-muted)]">
+												<span class="mono-num">{thicknessLabel}</span>
+												{#if zoneName}
+													<span class="max-w-[74px] truncate" title="Zone: {zoneName}">
+														· {zoneName}
+													</span>
+												{/if}
+												{#if isOverlap}
+													<span
+														class="rounded-2xs bg-amber-100 px-1 font-semibold text-amber-800"
+														title="Overlaps another enabled override — lower/narrower row takes precedence"
+													>
+														⚠ overlap
+													</span>
+												{/if}
+												{#if isOutOfRange}
+													<span
+														class="rounded-2xs bg-red-100 px-1 font-semibold text-red-700"
+														title="Interval falls outside the well's logged depth range"
+													>
+														⚠ range
+													</span>
+												{/if}
 											</div>
 										</td>
-										<td class="px-1 py-1">
+										<td class="px-1 py-1 align-top">
 											<select
 												value={ov.fluidType ?? 'AUTO'}
 												onchange={(e) =>
@@ -1085,7 +1649,7 @@
 												<option value="NON_RESERVOIR">⚪ NON_RES</option>
 											</select>
 										</td>
-										<td class="px-1 py-1">
+										<td class="px-1 py-1 align-top">
 											<div class="flex items-center gap-1">
 												<select
 													value={ov.swtMode ?? 'keep'}
@@ -1116,13 +1680,13 @@
 																	e.currentTarget.value
 																)
 															})}
-														title="Target SWT value (0 - 1)"
+														title="Target {modelBasis.sw} value (0 - 1), on the active model's native basis"
 														class="mono-num rounded-2xs h-5.5 w-11 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-bold text-[var(--accent-primary)]"
 													/>
 												{/if}
 											</div>
 										</td>
-										<td class="px-1 py-1 text-center">
+										<td class="px-1 py-1 text-center align-top">
 											<button
 												type="button"
 												onclick={() => toggleNoteRow(ov.id)}
@@ -1136,7 +1700,7 @@
 												{ov.comment ? '💬' : '✏️'}
 											</button>
 										</td>
-										<td class="px-1 py-1 text-center">
+										<td class="px-1 py-1 text-center align-top">
 											<button
 												type="button"
 												onclick={() => removeManualOverride(ov.id)}
@@ -1162,9 +1726,11 @@
 														placeholder="Optional comment/reason (e.g. tight streak, low gas peak, known water leg)..."
 														value={ov.comment ?? ''}
 														onchange={(e) =>
-															updateManualOverride(ov.id, {
-																comment: e.currentTarget.value
-															})}
+															updateManualOverride(
+																ov.id,
+																{ comment: e.currentTarget.value },
+																{ recompute: false }
+															)}
 														class="rounded-2xs h-5 flex-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[9.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
 													/>
 												</div>
@@ -1218,18 +1784,14 @@
 		<ParameterSection
 			title="Cementation Exponent m(Φ) Models"
 			badge={workbench.saturationParams.applyContinuousM
-				? workbench.saturationParams.continuousMModel === 'borai'
-					? 'Borai Continuous'
-					: workbench.saturationParams.continuousMModel === 'shell_lucia'
-						? 'Shell/Lucia Continuous'
-						: 'Calibrated Continuous'
-				: workbench.saturationParams.continuousMModel === 'borai'
-					? `Borai (Avg ${averageBoraiM})`
-					: workbench.saturationParams.continuousMModel === 'shell_lucia'
-						? `Shell/Lucia (Avg ${averageShellLuciaM})`
-						: workbench.saturationParams.waterLegCalibratedM
-							? `Calibrated m = ${workbench.saturationParams.waterLegCalibratedM}`
-							: 'Water Leg / Empirical'}
+				? activeEmpiricalMeta
+					? `${activeEmpiricalMeta.shortLabel} Continuous`
+					: 'Calibrated Continuous'
+				: activeEmpiricalMeta
+					? `${activeEmpiricalMeta.shortLabel} (Avg ${activeEmpiricalAvgM})`
+					: workbench.saturationParams.waterLegCalibratedM
+						? `Calibrated m = ${workbench.saturationParams.waterLegCalibratedM}`
+						: 'Water Leg / Empirical'}
 		>
 			<div class="space-y-2 text-xs">
 				<label class="block space-y-1">
@@ -1240,13 +1802,21 @@
 						class="w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:outline-hidden"
 						bind:value={workbench.saturationParams.continuousMModel}
 					>
-						<option value="calibrated"
-							>Water-Leg Linear Calibration (m = a·Φ + b)</option
-						>
-						<option value="borai">Borai (1987) Empirical [Carbonates/Tight]</option>
-						<option value="shell_lucia"
-							>Shell / Lucia (1983) Empirical [Carbonates]</option
-						>
+						<optgroup label="Data-Driven">
+							<option value="calibrated"
+								>Water-Leg Linear Calibration (m = a·Φ + b)</option
+							>
+						</optgroup>
+						<optgroup label="Sandstone / Clastic (a = 1.0)">
+							{#each SANDSTONE_M_MODEL_IDS as id}
+								<option value={id}>{EMPIRICAL_M_MODELS[id].optionLabel}</option>
+							{/each}
+						</optgroup>
+						<optgroup label="Carbonate (a = 1.0)">
+							{#each CARBONATE_M_MODEL_IDS as id}
+								<option value={id}>{EMPIRICAL_M_MODELS[id].optionLabel}</option>
+							{/each}
+						</optgroup>
 					</select>
 				</label>
 
@@ -1422,72 +1992,48 @@
 								: 2.0})
 						</button>
 					</div>
-				{:else if workbench.saturationParams.continuousMModel === 'borai'}
+				{:else if activeEmpiricalMeta}
 					<div
-						class="space-y-1.5 rounded-xs border border-emerald-200/60 bg-emerald-50/40 p-2 text-[11px] dark:border-emerald-900/60 dark:bg-emerald-950/20"
+						class="space-y-1.5 rounded-xs border p-2 text-[11px] {activeEmpiricalMeta.group ===
+						'sandstone'
+							? 'border-sky-200/70 bg-sky-50/40 dark:border-sky-900/60 dark:bg-sky-950/20'
+							: activeEmpiricalMeta.cardTone === 'emerald'
+								? 'border-emerald-200/60 bg-emerald-50/40 dark:border-emerald-900/60 dark:bg-emerald-950/20'
+								: 'border-amber-200/60 bg-amber-50/40 dark:border-amber-900/60 dark:bg-amber-950/20'}"
 					>
-						<div class="flex items-center justify-between text-[11px]">
-							<span class="font-semibold text-emerald-900 dark:text-emerald-300"
-								>Borai (1987) Correlation</span
+						<div class="flex items-center justify-between gap-1 text-[11px]">
+							<span class="font-semibold text-[var(--text-primary)]"
+								>{activeEmpiricalMeta.label}</span
 							>
-							<span class="mono-num font-bold text-emerald-800 dark:text-emerald-200"
-								>Avg m = {averageBoraiM}</span
+							<span class="mono-num shrink-0 font-bold text-[var(--text-primary)]"
+								>Avg m = {activeEmpiricalAvgM}</span
 							>
 						</div>
-						<div class="font-mono text-[10.5px] text-emerald-950 dark:text-emerald-300">
-							m(Φ) = 2.2 − 0.035 / (Φ + 0.042)
+						<div class="font-mono text-[10.5px] text-[var(--text-primary)]">
+							{activeEmpiricalFormula}
 						</div>
-						<div
-							class="text-[9.5px] leading-tight text-emerald-800/80 dark:text-emerald-400"
-						>
-							Accounts for reduced cementation in low-porosity carbonates and
-							clastics.
+						<div class="text-[9.5px] leading-tight text-[var(--text-secondary)]">
+							{activeEmpiricalMeta.description}
 						</div>
 					</div>
 
 					<div class="flex gap-1.5 pt-1">
 						<button
 							type="button"
-							class="flex-1 rounded-xs border border-emerald-500/40 bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white shadow-xs hover:bg-emerald-700"
+							class="flex-1 rounded-xs border px-2 py-1 text-[11px] font-medium text-white shadow-xs {activeEmpiricalMeta.group ===
+							'sandstone'
+								? 'border-sky-500/40 bg-sky-600 hover:bg-sky-700'
+								: activeEmpiricalMeta.cardTone === 'emerald'
+									? 'border-emerald-500/40 bg-emerald-600 hover:bg-emerald-700'
+									: 'border-amber-500/40 bg-amber-600 hover:bg-amber-700'}"
 							onclick={() => {
-								workbench.saturationParams.m = averageBoraiM;
+								workbench.saturationParams.m = activeEmpiricalAvgM;
+								if (Math.abs(workbench.saturationParams.a - 1.0) > 1e-3) {
+									workbench.saturationParams.a = 1.0;
+								}
 							}}
 						>
-							Apply Borai Avg m ({averageBoraiM})
-						</button>
-					</div>
-				{:else if workbench.saturationParams.continuousMModel === 'shell_lucia'}
-					<div
-						class="space-y-1.5 rounded-xs border border-amber-200/60 bg-amber-50/40 p-2 text-[11px] dark:border-amber-900/60 dark:bg-amber-950/20"
-					>
-						<div class="flex items-center justify-between text-[11px]">
-							<span class="font-semibold text-amber-900 dark:text-amber-300"
-								>Shell / Lucia (1983) Correlation</span
-							>
-							<span class="mono-num font-bold text-amber-800 dark:text-amber-200"
-								>Avg m = {averageShellLuciaM}</span
-							>
-						</div>
-						<div class="font-mono text-[10.5px] text-amber-950 dark:text-amber-300">
-							m(Φ) = 1.87 + 0.019 / Φ
-						</div>
-						<div
-							class="text-[9.5px] leading-tight text-amber-800/80 dark:text-amber-400"
-						>
-							Models increasing tortuosity & cementation exponent as carbonate matrix
-							porosity tightens.
-						</div>
-					</div>
-
-					<div class="flex gap-1.5 pt-1">
-						<button
-							type="button"
-							class="flex-1 rounded-xs border border-amber-500/40 bg-amber-600 px-2 py-1 text-[11px] font-medium text-white shadow-xs hover:bg-amber-700"
-							onclick={() => {
-								workbench.saturationParams.m = averageShellLuciaM;
-							}}
-						>
-							Apply Shell/Lucia Avg m ({averageShellLuciaM})
+							Apply {activeEmpiricalMeta.shortLabel} Avg m ({activeEmpiricalAvgM}, a = 1)
 						</button>
 					</div>
 				{/if}
@@ -1515,15 +2061,32 @@
 							bind:checked={workbench.saturationParams.applyContinuousM}
 						/>
 						<span>
-							{#if workbench.saturationParams.continuousMModel === 'borai'}
-								Use Continuous Borai m(Φ) in Saturation Models
-							{:else if workbench.saturationParams.continuousMModel === 'shell_lucia'}
-								Use Continuous Shell/Lucia m(Φ) in Saturation Models
+							{#if activeEmpiricalMeta}
+								Use Continuous {activeEmpiricalMeta.shortLabel} m(Φ) in Saturation Models
 							{:else}
 								Use Continuous Calibrated m(Φ) in Saturation Models
 							{/if}
 						</span>
 					</label>
+
+					{#if empiricalUnitAGuardActive}
+						<div
+							class="flex items-center justify-between gap-1.5 rounded-xs border border-amber-300/70 bg-amber-50/70 px-2 py-1 text-[10px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-300"
+						>
+							<span class="leading-tight">
+								Empirical m(Φ) models assume <b>a = 1.0</b> (enforced on compute to avoid double-counting a = {workbench.saturationParams.a.toFixed(2)}).
+							</span>
+							<button
+								type="button"
+								class="shrink-0 rounded-xs border border-amber-500/50 bg-amber-600 px-1.5 py-0.5 text-[9.5px] font-medium text-white hover:bg-amber-700"
+								onclick={() => {
+									workbench.saturationParams.a = 1.0;
+								}}
+							>
+								Set a = 1
+							</button>
+						</div>
+					{/if}
 				</div>
 			</div>
 		</ParameterSection>
@@ -1635,6 +2198,127 @@
 					{/if}
 				</div>
 			</div>
+			{#if spCurveAvailable}
+				<div
+					class="mt-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1.5"
+				>
+					<button
+						type="button"
+						onclick={() => {
+							spCalcOpen = !spCalcOpen;
+							if (spCalcOpen && spCalcResult === null) {
+								if (workbench.lithoParams.fluidDensityRmf > 0) {
+									spCalcRmf = workbench.lithoParams.fluidDensityRmf;
+									spCalcRmfTempC = workbench.lithoParams.fluidDensityRmfTempC;
+								}
+								autoEstimateSspFromCurve();
+							}
+						}}
+						class="flex w-full items-center justify-between text-left text-[10.5px] font-semibold text-violet-700 dark:text-violet-400"
+					>
+						<span>Estimate Rw from SP ({spCurveAvailable})</span>
+						<span class="text-[9.5px] text-[var(--text-muted)]">{spCalcOpen ? '▲' : '▼'}</span>
+					</button>
+					{#if spCalcOpen}
+						<div class="mt-1.5 space-y-1.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10px]">
+							<div class="grid grid-cols-3 gap-1.5">
+								<label class="flex flex-col gap-0.5 text-[var(--text-secondary)]">
+									<span>SSP (mV)</span>
+									<input
+										type="number"
+										step="1"
+										bind:value={spCalcSsp}
+										class="mono-num h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[11px] text-[var(--text-primary)]"
+									/>
+								</label>
+								<label class="flex flex-col gap-0.5 text-[var(--text-secondary)]">
+									<span>Rmf (Ω·m)</span>
+									<input
+										type="number"
+										step="0.05"
+										min="0.01"
+										bind:value={spCalcRmf}
+										class="mono-num h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[11px] text-[var(--text-primary)]"
+									/>
+								</label>
+								<label class="flex flex-col gap-0.5 text-[var(--text-secondary)]">
+									<span>Rmf T (°C)</span>
+									<input
+										type="number"
+										step="1"
+										bind:value={spCalcRmfTempC}
+										class="mono-num h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[11px] text-[var(--text-primary)]"
+									/>
+								</label>
+							</div>
+							<div class="flex items-center justify-between gap-1.5">
+								<button
+									type="button"
+									onclick={autoEstimateSspFromCurve}
+									class="text-[9.5px] font-medium text-[var(--text-muted)] hover:text-violet-700 hover:underline"
+								>
+									Pick P05−P95
+								</button>
+								<button
+									type="button"
+									disabled={spCalcBusy}
+									onclick={runRwFromSp}
+									class="rounded-sm bg-violet-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
+								>
+									{spCalcBusy ? 'Computing…' : `Compute @ ${estimatedRwAtRefDepth.tempC}°C`}
+								</button>
+							</div>
+							{#if spCalcError}
+								<p class="text-[10px] text-red-600">{spCalcError}</p>
+							{/if}
+							{#if spCalcResult}
+								<div
+									class="space-y-1 rounded-xs border border-violet-200 bg-violet-50/60 px-2 py-1 text-[10px] dark:border-violet-800 dark:bg-violet-950/30"
+								>
+									<div class="flex items-center justify-between">
+										<span>
+											Rw = <strong class="mono-num">{spCalcResult.RW.toFixed(4)} Ω·m</strong>
+											· Sal ≈ <strong class="mono-num">{Math.round(spCalcResult.SALINITY_PPM).toLocaleString()} ppm</strong>
+										</span>
+									</div>
+									<div class="flex flex-wrap gap-2">
+										<button
+											type="button"
+											onclick={() => {
+												if (!spCalcResult) return;
+												workbench.saturationParams.waterSalinity = Math.max(
+													500,
+													Math.min(250000, Math.round(spCalcResult.SALINITY_PPM / 100) * 100)
+												);
+											}}
+											class="font-semibold text-violet-700 hover:underline dark:text-violet-300"
+										>
+											Apply Salinity
+										</button>
+										{#if workbench.saturationParams.rwMode === 'pickett'}
+											<button
+												type="button"
+												onclick={() => {
+													if (!spCalcResult) return;
+													workbench.saturationParams.rwPickett = Number(spCalcResult.RW.toFixed(4));
+												}}
+												class="font-semibold text-blue-700 hover:underline"
+											>
+												Copy to Rw
+											</button>
+										{/if}
+									</div>
+									{#if spCalcResult.warnings.length > 0}
+										{#each spCalcResult.warnings as w}
+											<p class="text-[9.5px] text-amber-700 dark:text-amber-400">⚠ {w}</p>
+										{/each}
+									{/if}
+								</div>
+							{/if}
+						</div>
+					{/if}
+				</div>
+			{/if}
 		</ParameterSection>
 
 		{#if workbench.saturationParams.method === 'waxman_smits'}
@@ -1669,15 +2353,28 @@
 					/>
 				{:else if workbench.saturationParams.qvMethod === 'crossplot'}
 					<div
-						class="rounded-xs border border-blue-200 bg-blue-50/70 p-1.5 text-[10.5px] text-blue-950"
+						class="rounded-xs border p-1.5 text-[10.5px] {isCrossplotCecInRange
+							? 'border-blue-200 bg-blue-50/70 text-blue-950'
+							: 'border-amber-200 bg-amber-50/70 text-amber-950'}"
 					>
-						<div class="font-semibold">
-							Applied clay CEC: {workbench.saturationParams.cecClay.toFixed(4)} meq/g
+						<div class="flex items-center justify-between gap-2 font-semibold">
+							<span>Effective clay CEC (used on Run)</span>
+							<span class="mono-num">
+								{crossplotCalibration
+									? `${crossplotCalibration.cec.toFixed(4)} meq/g`
+									: '—'}
+							</span>
 						</div>
-						{#if isCrossplotCalibrationStale}
-							<div class="mt-0.5 text-amber-800">
-								The fit, reference depth, or clay density has changed. Apply the
-								current fit again before running saturation.
+						<div class="mt-0.5 text-[9.5px] opacity-85">
+							{bqvCalibrationSelection.label}{#if bqvFitDepthRange}
+								({bqvFitDepthRange.min.toFixed(1)}–{bqvFitDepthRange.max.toFixed(1)}
+								{depthDisplay.unit}){/if} · n = {bqvFit.points.length}{#if bqvFit.r2 !== null},
+								R² = {bqvFit.r2.toFixed(3)}{/if}
+						</div>
+						{#if bqvCalibrationSelection.source === 'brush' && workbench.useBrushedCalculationFilter}
+							<div class="mt-1 text-[9.5px] font-medium text-amber-800">
+								Tip: Pin this selection below to lock the calibration and run
+								saturation across the full interval.
 							</div>
 						{/if}
 					</div>
@@ -1703,12 +2400,169 @@
 				{/if}
 
 				<div
-					class="mt-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px] text-[var(--text-secondary)]"
+					class="mt-1 space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px] text-[var(--text-secondary)]"
 				>
-					<div class="mb-1 flex items-center justify-between gap-2">
+					<!-- Calibration Interval Selector -->
+					<div class="flex items-center justify-between gap-1.5">
 						<span class="font-semibold text-[var(--text-primary)]"
-							>Fit interval and line</span
+							>Calibration Interval</span
 						>
+						<div
+							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[9.5px]"
+						>
+							{#each [
+								['selection', 'Selection'],
+								['zone', 'By Zone'],
+								['depth', 'By Depth MD']
+							] as const as [modeKey, modeLbl]}
+								<button
+									type="button"
+									class="rounded-xs px-1.5 py-0.5 font-medium transition-colors {(workbench
+										.saturationParams.bqvIntervalMode ?? 'selection') === modeKey
+										? 'bg-blue-600 text-white'
+										: 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+									onclick={() =>
+										(workbench.saturationParams.bqvIntervalMode = modeKey)}
+								>
+									{modeLbl}
+								</button>
+							{/each}
+						</div>
+					</div>
+
+					{#if (workbench.saturationParams.bqvIntervalMode ?? 'selection') === 'selection'}
+						{#if workbench.brushedDepthIndices.size > 0}
+							<div
+								class="flex items-center justify-between gap-2 rounded-xs border border-blue-200 bg-blue-50/70 px-1.5 py-1 text-[10px] text-blue-950"
+							>
+								<span>
+									Live selection:
+									<strong class="mono-num">{bqvFit.points.length}</strong> valid
+									pts{#if bqvFitDepthRange}
+										({bqvFitDepthRange.min.toFixed(1)}–{bqvFitDepthRange.max.toFixed(
+											1
+										)}
+										{depthDisplay.unit}){/if}
+								</span>
+								<button
+									type="button"
+									disabled={bqvFit.points.length < 2}
+									onclick={pinBqvSelection}
+									title="Lock the BQv calibration to these samples and clear the global interval selection so Run applies to the whole well"
+									class="shrink-0 rounded-xs border border-blue-600 bg-blue-600 px-1.5 py-0.5 text-[9.5px] font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-45"
+								>
+									Pin &amp; Clear Selection
+								</button>
+							</div>
+						{:else if workbench.saturationParams.bqvPinnedIndices?.length}
+							<div
+								class="flex items-center justify-between gap-2 rounded-xs border border-emerald-200 bg-emerald-50/70 px-1.5 py-1 text-[10px] text-emerald-950"
+							>
+								<span>
+									Pinned calibration:
+									<strong class="mono-num">{bqvFit.points.length}</strong> pts{#if bqvFitDepthRange}
+										({bqvFitDepthRange.min.toFixed(1)}–{bqvFitDepthRange.max.toFixed(
+											1
+										)}
+										{depthDisplay.unit}){/if}
+								</span>
+								<button
+									type="button"
+									onclick={() =>
+										(workbench.saturationParams.bqvPinnedIndices = null)}
+									title="Unpin selection and revert calibration to all visible samples"
+									class="shrink-0 font-semibold text-emerald-800 hover:underline"
+								>
+									Unpin
+								</button>
+							</div>
+						{:else}
+							<div class="text-[9.5px] text-[var(--text-muted)]">
+								Using all visible samples. Drag <strong>Select Interval</strong> on
+								water-bearing sand (or lasso on the BQv plot) and click
+								<strong>Pin &amp; Clear Selection</strong> to lock the fit while
+								running saturation on the full well.
+							</div>
+						{/if}
+					{:else if workbench.saturationParams.bqvIntervalMode === 'zone'}
+						<label class="block space-y-0.5">
+							<span class="block text-[9.5px] text-[var(--text-muted)]"
+								>Water-Bearing Zone / Formation</span
+							>
+							<select
+								class="w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-1 text-[11px] text-[var(--text-primary)] focus:outline-hidden"
+								bind:value={workbench.saturationParams.bqvSelectedZone}
+							>
+								<option value={null}>-- All Visible Samples --</option>
+								{#each availableZoneNames as zName}
+									<option value={zName}>{zName}</option>
+								{/each}
+							</select>
+						</label>
+					{:else}
+						<div class="space-y-1">
+							<div class="grid grid-cols-2 gap-1.5">
+								<label class="block">
+									<span class="block text-[9.5px] text-[var(--text-muted)]"
+										>Top Depth ({depthDisplay.unit})</span
+									>
+									<input
+										type="number"
+										step="0.5"
+										class="mono-num w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)]"
+										placeholder="e.g. 2400"
+										bind:value={workbench.saturationParams.bqvTopDepth}
+									/>
+								</label>
+								<label class="block">
+									<span class="block text-[9.5px] text-[var(--text-muted)]"
+										>Bottom Depth ({depthDisplay.unit})</span
+									>
+									<input
+										type="number"
+										step="0.5"
+										class="mono-num w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-primary)]"
+										placeholder="e.g. 2500"
+										bind:value={workbench.saturationParams.bqvBottomDepth}
+									/>
+								</label>
+							</div>
+							<div class="flex items-center justify-between gap-2">
+								{#if workbench.brushedDepthIndices.size > 0}
+									<button
+										type="button"
+										onclick={captureSelectionToBqvDepthRange}
+										title="Populate Top and Bottom MD from the current interval selection and clear the global selection"
+										class="rounded-xs border border-blue-300 bg-blue-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-800 hover:bg-blue-100"
+									>
+										← Use Selected Interval
+									</button>
+								{:else}
+									<span class="text-[9.5px] text-[var(--text-muted)]"
+										>Leave blank to fit all visible depths.</span
+									>
+								{/if}
+								{#if workbench.saturationParams.bqvTopDepth !== null || workbench.saturationParams.bqvBottomDepth !== null}
+									<button
+										type="button"
+										onclick={() => {
+											workbench.saturationParams.bqvTopDepth = null;
+											workbench.saturationParams.bqvBottomDepth = null;
+										}}
+										class="text-[9.5px] font-semibold text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:underline"
+									>
+										Clear range
+									</button>
+								{/if}
+							</div>
+						</div>
+					{/if}
+
+					<!-- Fit Mode & Metrics -->
+					<div
+						class="flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-1.5"
+					>
+						<span class="font-semibold text-[var(--text-primary)]">Fit line</span>
 						<div class="flex items-center gap-1">
 							<button
 								type="button"
@@ -1773,36 +2627,44 @@
 								CEC.
 							{/if}
 						{:else}
-							Select an interval with at least two valid crossplot samples and a
-							positive fitted slope.
+							Select a calibration interval with at least two valid crossplot samples
+							and a positive fitted slope.
 						{/if}
 					</div>
-					<div class="mt-1 flex items-start justify-between gap-2">
+					<div class="flex items-start justify-between gap-2">
 						<span class="text-[9.5px]">
-							Lasso water-bearing and clean-shale samples on the BQv plot; depth/zone
-							filters also constrain the interval. Autofit fixes the intercept at
-							1/(a·Rw) from the active Rw source and optimizes slope only. Manual mode
-							lets you edit both; neither mode changes the configured Rw.
+							Autofit fixes the intercept at 1/(a·Rw) from the active Rw source and
+							optimizes slope only. Manual mode lets you edit both; neither mode
+							changes the configured Rw.
 						</span>
-						<button
-							type="button"
-							disabled={!bqvFit ||
-								!crossplotCalibration ||
-								crossplotCalibration.cec < 0.01 ||
-								crossplotCalibration.cec > 1.5}
-							onclick={applyCrossplotCalibration}
-							class="shrink-0 rounded-xs border border-blue-300 bg-white px-1.5 py-0.5 font-semibold text-blue-800 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-45"
-							title="Apply BQv slope as effective CEC at the reference depth"
-						>
-							Apply fit
-						</button>
+						{#if workbench.saturationParams.qvMethod === 'cec'}
+							<button
+								type="button"
+								disabled={!isCrossplotCecInRange}
+								onclick={copyCrossplotCecToManual}
+								class="shrink-0 rounded-xs border border-blue-300 bg-white px-1.5 py-0.5 font-semibold text-blue-800 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-45"
+								title="Copy the crossplot-implied CEC into the manual Clay CEC field"
+							>
+								Copy CEC
+							</button>
+						{/if}
 					</div>
-					{#if crossplotCalibration && (crossplotCalibration.cec < 0.01 || crossplotCalibration.cec > 1.5)}
-						<div class="mt-1 text-[var(--status-error)]">
+					{#if crossplotCalibration && !isCrossplotCecInRange}
+						<div class="text-[var(--status-error)]">
 							Implied CEC is outside the supported 0.01–1.5 meq/g range; adjust the
-							fit interval or reference depth.
+							calibration interval or reference depth.
 						</div>
 					{/if}
+					<button
+						type="button"
+						class="w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+						title="Switch right panel to the BQv Clay Conductivity crossplot"
+						onclick={() => {
+							workbench.crossplotTemplateOverride = 'bqv';
+						}}
+					>
+						📈 View BQv Crossplot
+					</button>
 				</div>
 			</ParameterSection>
 		{/if}

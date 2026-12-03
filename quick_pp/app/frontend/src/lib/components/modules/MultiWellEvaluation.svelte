@@ -3,6 +3,7 @@
 	import { PaneGroup, Pane, PaneResizer } from 'paneforge';
 	import { deleteJson, getJson, postJson } from '$lib/api/client';
 	import BatchEvaluationPlot from './BatchEvaluationPlot.svelte';
+	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
 	import CompactDataGrid, {
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
@@ -10,6 +11,9 @@
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { isMeterZonalSummaryColumn } from '$lib/utils/depthUnits';
+	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
+	import { carbonateParameters } from '$lib/utils/lithology';
 
 	type Curve = 'VCLAY' | 'PHIT' | 'PERM' | 'SWT';
 	type Metric = {
@@ -100,12 +104,16 @@
 	let summaryColumns = $derived.by((): GridColumn[] => {
 		const sample = wellData.zonalSummary[0];
 		if (!sample) return [];
-		return Object.keys(sample).map((key) => ({
-			key,
-			label: key,
-			numeric: typeof sample[key] === 'number',
-			decimals: 3
-		}));
+		return Object.keys(sample).map((key) => {
+			const isDepthOrThick = isMeterZonalSummaryColumn(key);
+			return {
+				key,
+				label: key,
+				unit: isDepthOrThick ? 'm' : undefined,
+				numeric: typeof sample[key] === 'number',
+				decimals: isDepthOrThick ? 1 : 3
+			};
+		});
 	});
 
 	function toggle(list: string[], value: string): string[] {
@@ -186,7 +194,7 @@
 				'Crossplot Qv calibration must be validated per well and is not supported in batch evaluation.'
 			);
 		}
-		const corrected = lp.logCorrectionMode !== 'none';
+		const corrected = lp.logCorrectionMode === 'hc';
 		const common = {
 			dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
 			dry_silt_point: [lp.drySiltNphi, lp.drySiltRhob],
@@ -203,8 +211,17 @@
 			coal_buffer_pts: Math.round(lp.coalBufferPts ?? 1),
 			coal_bridge_gap: Math.round(lp.coalBridgeGap ?? 2),
 			coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
+			coal_exclude_washout: lp.coalExcludeWashout ?? true,
+			coal_washout_dcali: lp.coalWashoutDcali ?? 2.5,
+			coal_gr_max: lp.coalUseGrGuard ? lp.coalGrMax : null,
 			badhole_treatment: lp.badholeTreatment,
-			use_hc_corrected: corrected
+			badhole_rhob_method: lp.badholeRhobMethod,
+			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
+			use_qaqc_rhob_recon: false,
+			use_hc_corrected: corrected,
+			use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
+			...carbonateParameters(lp),
+			...workbench.qcInputFlags
 		};
 		return {
 			well_names: [...wells],
@@ -253,7 +270,9 @@
 				rsh: sp.rsh,
 				swb: sp.swb,
 				rwb: sp.rwb,
-				use_thomas_stieber: ts.enabled && ts.useInSaturation
+				use_thomas_stieber: ts.enabled && ts.useInSaturation,
+				use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
+				...workbench.qcInputFlags
 			},
 			hc_correction:
 				lp.logCorrectionMode === 'hc'
@@ -263,7 +282,7 @@
 							water_point: [lp.fluidNphi, lp.fluidRhob],
 							rho_water: lp.rhoWater,
 							rho_hc: lp.rhoHc,
-							hi_hc: lp.hiHc,
+							hi_hc: effectiveHcHydrogenIndex(lp),
 							mode: lp.hcFluidMode,
 							use_apparent_elec_density: lp.hcUseApparentDensity,
 							correction_method: lp.hcCorrectionMethod,
@@ -281,19 +300,7 @@
 							vsh_tol: lp.hcVshTol
 						}
 					: null,
-			den_correction:
-				lp.logCorrectionMode === 'den'
-					? {
-							...common,
-							rho_water: lp.rhoWater,
-							sync_endpoints: lp.denCorrSyncEndpoints,
-							rho_ma: lp.denCorrRhoMa,
-							phin_sh: lp.denCorrPhinSh,
-							phid_sh: lp.denCorrPhidSh,
-							scope: lp.denCorrScope,
-							vsh_mismatch_threshold: lp.denCorrMismatchThreshold
-						}
-					: null,
+			den_correction: null,
 			thomas_stieber: ts.enabled
 				? {
 						...common,
@@ -424,6 +431,9 @@
 				settings independently per well and zone. This is not a pooled calibration. Depth
 				filters and brushed selections are not applied.
 			</p>
+			<div class="-mx-2 mt-2">
+				<InputConditioningBar scope="multi-well" onchange={clearPreview} />
+			</div>
 			<div class="mt-3 grid gap-3">
 				<fieldset class="rounded border border-[var(--border-hairline)] p-2">
 					<legend class="font-semibold">Wells ({wells.length})</legend>

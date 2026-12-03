@@ -1,5 +1,7 @@
 <script lang="ts">
-	import { gammaParameters } from '$lib/utils/lithology';
+	import { buildReportModelParams } from '$lib/utils/reportPayload';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
 	import { API_BASE, generateProjectReport, getJson, postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
@@ -33,6 +35,8 @@
 	let isRunningPreCheck = $state(false);
 
 	let isSingleWell = $derived(workbench.scope === 'single-well');
+	// Report cut-offs use the Reservoir Summary cutoff pair (PHIE/SWE or PHIT/SWT).
+	let satB = $derived(satBasisCurves(workbench.resSumParams.satBasis));
 	let activeCfg = $derived(
 		isSingleWell ? workbench.singleWellReportConfig : workbench.reportConfig
 	);
@@ -176,78 +180,11 @@
 				fwl_tvdss: workbench.saturationParams.fwl ?? projectData.shfParams.fwl ?? undefined,
 				min_depth: workbench.depthFilter ? workbench.depthFilter.min : undefined,
 				max_depth: workbench.depthFilter ? workbench.depthFilter.max : undefined,
-				model_params: {
-					litho_model_key: workbench.lithoParams.model,
-					gamma:
-						workbench.lithoParams.model === 'vsh_gr'
-							? gammaParameters(workbench.lithoParams)
-							: undefined,
-					litho_minerals: workbench.lithoParams.minerals,
-					litho_input_logs: workbench.lithoParams.inputLogs,
-					porosity_method_key: workbench.lithoParams.porosityMethod,
-					sonic_fluid_dt: workbench.lithoParams.sonicFluidDt,
-					use_hc_corrected: workbench.lithoParams.useHcCorrected,
-					gr_clean: workbench.lithoParams.grClean,
-					gr_clay: workbench.lithoParams.grClay,
-					rho_ma: workbench.lithoParams.drySandRhob,
-					nphi_clay: workbench.lithoParams.dryClayNphi,
-					rho_clay: workbench.lithoParams.dryClayRhob,
-					rho_fl: workbench.lithoParams.fluidRhob,
-					dry_sand_point: [-0.02, workbench.lithoParams.drySandRhob ?? 2.65],
-					dry_clay_point: [
-						workbench.lithoParams.dryClayNphi ?? 0.33,
-						workbench.lithoParams.dryClayRhob ?? 2.7
-					],
-					dry_silt_point: (workbench.lithoParams as any).drySiltPoint ?? undefined,
-					silt_line_angle: (workbench.lithoParams as any).siltLineAngle ?? 119.0,
-					fluid_point: [1.0, workbench.lithoParams.fluidRhob ?? 1.0],
-					fzi_cutoffs: projectData.fziCutoffs,
-					fziCutoffs: projectData.fziCutoffs,
-					fwl: workbench.saturationParams.fwl ?? projectData.shfParams.fwl ?? undefined,
-					badhole_treatment: workbench.lithoParams.badholeTreatment,
-					use_hole_sections: workbench.badholeParams.useHoleSections,
-					cali_threshold: workbench.badholeParams.caliThreshold,
-					bitsize_default: workbench.badholeParams.bitsizeDefault,
-					drho_threshold: workbench.badholeParams.drhoThreshold,
-					rhob_min: workbench.badholeParams.rhobMin,
-					env_corr_params: { ...workbench.envCorrParams },
-					sw_model_key: workbench.saturationParams.method,
-					sw_a: workbench.saturationParams.a,
-					sw_m: workbench.saturationParams.m,
-					sw_n: workbench.saturationParams.n,
-					water_salinity: workbench.saturationParams.waterSalinity,
-					rw_val: workbench.saturationParams.rwPickett,
-					sw_rsh: workbench.saturationParams.rsh,
-					sw_swb: workbench.saturationParams.swb,
-					sw_rwb: workbench.saturationParams.rwb,
-					scal_params: { ...workbench.scalParams },
-					core_corrected: workbench.scalParams.core_corrected,
-					core_lithology: workbench.scalParams.core_lithology,
-					net_confining_stress: workbench.scalParams.net_confining_stress,
-					mean_pore_pressure: workbench.scalParams.mean_pore_pressure,
-					compaction_coeff: workbench.scalParams.compaction_coeff,
-					perm_compaction_coeff: workbench.scalParams.perm_compaction_coeff,
-					klinkenberg_method: workbench.scalParams.klinkenberg_method,
-					core_poro_amb_mean: workbench.scalParams.core_poro_amb_mean,
-					core_poro_res_mean: workbench.scalParams.core_poro_res_mean,
-					core_perm_air_mean: workbench.scalParams.core_perm_air_mean,
-					core_perm_liq_mean: workbench.scalParams.core_perm_liq_mean,
-					ift_lab: workbench.scalParams.ift_lab,
-					theta_lab: workbench.scalParams.theta_lab,
-					ift_res: workbench.scalParams.ift_res,
-					theta_res: workbench.scalParams.theta_res,
-					ift: workbench.scalParams.ift_res,
-					theta: workbench.scalParams.theta_res,
-					pc_scaling_applied: workbench.scalParams.pc_scaling_applied,
-					pc_scale_factor: workbench.scalParams.pc_scale_factor,
-					pc_lab_input: workbench.scalParams.pc_lab_input,
-					pc_res_output: workbench.scalParams.pc_res_output,
-					volumetric_summary: projectData.volumetricResult,
-					volumetric_params: { ...workbench.multiWellVolumetrics },
-					...wellData.buildCoreShiftConfigExtra()
-				},
+				model_params: buildReportModelParams(),
 				sections: activeCfg.sections,
 				cutoffs: activeCfg.cutoffs,
+				sat_basis: normalizeSatBasis(workbench.resSumParams.satBasis),
+				depth_unit: depthDisplay.unit,
 				include_ai_commentary: withAi
 			};
 
@@ -537,6 +474,32 @@
 				{/if}
 			</div>
 
+			<div
+				class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
+			>
+				<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
+					<span class="text-[var(--text-primary)]">Cutoff Pair</span>
+					<span class="mono-num text-[var(--text-muted)]">
+						{satB.phi} / {satB.sw}
+					</span>
+				</div>
+				<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+					{#each [['effective', 'Effective · PHIE / SWE'], ['total', 'Total · PHIT / SWT']] as [bKey, bLbl]}
+						<button
+							type="button"
+							class="flex-1 px-1.5 py-0.5 text-[10px] font-semibold transition-colors {normalizeSatBasis(
+								workbench.resSumParams.satBasis
+							) === bKey
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+							onclick={() => {
+								workbench.resSumParams.satBasis = bKey as 'effective' | 'total';
+							}}>{bLbl}</button
+						>
+					{/each}
+				</div>
+			</div>
+
 			<NumericScrubber
 				label="Max Shale Cutoff (Vsh,max)"
 				bind:value={activeCfg.cutoffs.vsh}
@@ -546,7 +509,7 @@
 				step={0.02}
 			/>
 			<NumericScrubber
-				label="Min Effective Porosity (Φe,min)"
+				label="Min Porosity ({satB.phi},min)"
 				bind:value={activeCfg.cutoffs.phie}
 				unit="v/v"
 				min={0.01}
@@ -554,7 +517,7 @@
 				step={0.005}
 			/>
 			<NumericScrubber
-				label="Max Water Saturation (Sw,max)"
+				label="Max Water Saturation ({satB.sw},max)"
 				bind:value={activeCfg.cutoffs.sw}
 				unit="v/v"
 				min={0.1}
@@ -806,7 +769,7 @@
 
 		{#if reportError}
 			<div
-				class="m-2 rounded-sm border border-red-200 bg-red-50 p-2 text-xs text-[var(--status-error)]"
+				class="m-2 rounded-sm border border-red-200 bg-red-50 p-2 text-xs whitespace-pre-line text-[var(--status-error)]"
 			>
 				{reportError}
 			</div>

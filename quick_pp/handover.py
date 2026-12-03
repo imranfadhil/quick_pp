@@ -1093,6 +1093,7 @@ def _process_single_well_bundle(
             "CPERM": None,
             "CPORE_AMB": None,
             "CPERM_AIR": None,
+            "FACIES": s_info.get("facies") or "",
             "DESCRIPTION": s_info.get("description") or "",
             "REMARK": s_info.get("remark") or "",
         }
@@ -1129,7 +1130,12 @@ def _process_single_well_bundle(
                         }
                     )
 
-        if has_meas or wide_entry["DESCRIPTION"] or wide_entry["REMARK"]:
+        if (
+            has_meas
+            or wide_entry["FACIES"]
+            or wide_entry["DESCRIPTION"]
+            or wide_entry["REMARK"]
+        ):
             rca_wide_rows.append(wide_entry)
 
         # Relative permeability table per sample
@@ -1208,6 +1214,7 @@ def _process_single_well_bundle(
                     "CPERM": cperm_v,
                     "CPORE_AMB": cpore_amb_v,
                     "CPERM_AIR": cperm_air_v,
+                    "FACIES": "",
                     "DESCRIPTION": "",
                     "REMARK": "Extracted from well log core curves",
                 }
@@ -1575,6 +1582,7 @@ def build_handover_archive_bytes(
                     "CPERM",
                     "CPORE_AMB",
                     "CPERM_AIR",
+                    "FACIES",
                     "DESCRIPTION",
                     "REMARK",
                 ]
@@ -3022,6 +3030,7 @@ def import_handover_archive(
                             "DEPTH",
                             "TVD",
                             "TVDSS",
+                            "FACIES",
                             "DESCRIPTION",
                             "REMARK",
                             "CPORE",
@@ -3071,6 +3080,14 @@ def import_handover_archive(
                                     s_entry: Dict[str, Any] = {
                                         "sample_name": s_name,
                                         "depth": float(r[d_col]),
+                                        "facies": str(
+                                            r.get("FACIES")
+                                            if pd.notna(r.get("FACIES"))
+                                            else r.get("facies")
+                                            if pd.notna(r.get("facies"))
+                                            else ""
+                                        ).strip()
+                                        or None,
                                         "description": str(
                                             r.get("DESCRIPTION")
                                             if pd.notna(r.get("DESCRIPTION"))

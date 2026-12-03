@@ -1,5 +1,7 @@
 <script lang="ts">
-	import { gammaParameters } from '$lib/utils/lithology';
+	import { buildReportModelParams } from '$lib/utils/reportPayload';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { normalizeSatBasis } from '$lib/utils/satBasis';
 	import { API_BASE, generateProjectReport, postJson } from '$lib/api/client';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { appStatus } from '$lib/state/status.svelte';
@@ -250,45 +252,18 @@
 						: activeCfg.reportTitle,
 					author: activeCfg.author,
 					company: activeCfg.company,
+					field_name: activeCfg.fieldName.trim() || projectData.summary?.name || undefined,
 					well_names: targetWells,
 					zones: activeZones,
 					target_zones: activeZones,
+					fwl_tvdss: workbench.saturationParams.fwl ?? projectData.shfParams.fwl ?? undefined,
 					min_depth: workbench.depthFilter ? workbench.depthFilter.min : undefined,
 					max_depth: workbench.depthFilter ? workbench.depthFilter.max : undefined,
-					model_params: {
-						litho_model_key: workbench.lithoParams.model,
-						gamma: workbench.lithoParams.model === 'vsh_gr'
-							? gammaParameters(workbench.lithoParams) : undefined,
-						litho_minerals: workbench.lithoParams.minerals,
-						litho_input_logs: workbench.lithoParams.inputLogs,
-						porosity_method_key: workbench.lithoParams.porosityMethod,
-						sonic_fluid_dt: workbench.lithoParams.sonicFluidDt,
-						use_hc_corrected: workbench.lithoParams.useHcCorrected,
-						gr_clean: workbench.lithoParams.grClean,
-						gr_clay: workbench.lithoParams.grClay,
-						rho_ma: workbench.lithoParams.drySandRhob,
-						nphi_clay: workbench.lithoParams.dryClayNphi,
-						rho_clay: workbench.lithoParams.dryClayRhob,
-						rho_fl: workbench.lithoParams.fluidRhob,
-						badhole_treatment: workbench.lithoParams.badholeTreatment,
-						use_hole_sections: workbench.badholeParams.useHoleSections,
-						cali_threshold: workbench.badholeParams.caliThreshold,
-						bitsize_default: workbench.badholeParams.bitsizeDefault,
-						drho_threshold: workbench.badholeParams.drhoThreshold,
-						rhob_min: workbench.badholeParams.rhobMin,
-						env_corr_params: { ...workbench.envCorrParams },
-						sw_model_key: workbench.saturationParams.method,
-						sw_a: workbench.saturationParams.a,
-						sw_m: workbench.saturationParams.m,
-						sw_n: workbench.saturationParams.n,
-						water_salinity: workbench.saturationParams.waterSalinity,
-						rw_val: workbench.saturationParams.rwPickett,
-						sw_rsh: workbench.saturationParams.rsh,
-						sw_swb: workbench.saturationParams.swb,
-						sw_rwb: workbench.saturationParams.rwb
-					},
+					model_params: buildReportModelParams(),
 					sections: activeCfg.sections,
 					cutoffs: activeCfg.cutoffs,
+					sat_basis: normalizeSatBasis(workbench.resSumParams.satBasis),
+					depth_unit: depthDisplay.unit,
 					include_ai_commentary: activeCfg.includeAiSummary
 				}
 			);
@@ -464,15 +439,15 @@
 				</h2>
 				<p class="mb-4 text-xs leading-relaxed text-[var(--text-secondary)]">
 					{#if isSingleWell}
-						Generate a focused 6-section single-well petrophysical evaluation dossier for
-						<strong>{workbench.wellId || 'the active well'}</strong>, including curve QC,
-						clay/porosity crossplots, Pickett plot &amp; fluid contacts, zonal Net Pay
-						summaries, and a 5-track composite CPI log plot.
+						Generate a focused 7-section single-well petrophysical evaluation dossier for
+						<strong>{workbench.wellId || 'the active well'}</strong>, including borehole
+						env/HC QC, clay/porosity crossplots, Pickett plot &amp; fluid contacts, zonal Net
+						Pay summaries, automated gate checks, and a multi-track composite CPI log plot.
 					{:else}
-						Compile a complete 10-chapter multi-well field petrophysical evaluation dossier
-						with multi-well normalization diagnostics, FZI/HFU rock typing, Leverett-J
-						capillary pressure fits, field-wide P10/P50/P90 Net Pay summaries, and per-well
-						CPI appendices.
+						Compile a complete 11-section multi-well field petrophysical evaluation dossier
+						with borehole env/HC diagnostics, rock typing &amp; permeability transform parity,
+						Leverett-J / Pseudo-J SHF fits, field-wide P10/P50/P90 Net Pay summaries, and
+						per-well CPI appendices.
 					{/if}
 				</p>
 				<div class="flex items-center justify-center gap-2">

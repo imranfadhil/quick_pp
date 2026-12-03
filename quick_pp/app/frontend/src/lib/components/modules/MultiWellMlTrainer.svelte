@@ -3,7 +3,9 @@
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
 	import { authState } from '$lib/state/auth.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
@@ -93,14 +95,6 @@
 			mp.selectedWells = mp.selectedWells.filter((w) => w !== wellName);
 		} else {
 			mp.selectedWells = [...mp.selectedWells, wellName];
-		}
-	}
-
-	function toggleZone(zoneName: string) {
-		if (workbench.selectedZones.includes(zoneName)) {
-			workbench.selectedZones = workbench.selectedZones.filter((z) => z !== zoneName);
-		} else {
-			workbench.selectedZones = [...workbench.selectedZones, zoneName];
 		}
 	}
 
@@ -368,32 +362,16 @@
 			title="2. Zone & Flag Filters"
 			badge={workbench.selectedZones.length > 0 ? `${workbench.selectedZones.length} Zones` : 'All Zones'}
 		>
-			{#if projectData.allZones.length > 0}
-				<div class="mb-1 flex items-center justify-between text-[10px]">
-					<span class="font-medium text-[var(--text-secondary)]">Include Zones (empty = all):</span>
-					{#if workbench.selectedZones.length > 0}
-						<button
-							type="button"
-							onclick={() => (workbench.selectedZones = [])}
-							class="text-[10px] font-semibold text-[var(--accent-primary)] hover:underline"
-						>
-							Clear ({workbench.selectedZones.length})
-						</button>
-					{/if}
-				</div>
-				<div class="mb-2 flex flex-wrap gap-1">
-					{#each projectData.allZones as z}
-						{@const active = workbench.selectedZones.includes(z)}
-						<button
-							type="button"
-							onclick={() => toggleZone(z)}
-							class="rounded-xs border px-1.5 py-0.5 text-[10px] font-medium transition-colors {active
-								? 'border-[var(--accent-primary)] bg-blue-600 text-white font-semibold'
-								: 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
-						>
-							{z}
-						</button>
-					{/each}
+			{#if projectData.orderedZones.length > 0}
+				<div class="mb-2">
+					<ZoneFilterPicker
+						zones={projectData.orderedZones}
+						selected={workbench.selectedZones}
+						onchange={(next) => (workbench.selectedZones = next)}
+						variant="chips"
+						depthUnit={depthDisplay.unit}
+						title="Include Zones (empty = all):"
+					/>
 				</div>
 			{/if}
 

@@ -38,6 +38,9 @@ from quick_pp.database.models import (
     HoleSection as ORMHoleSection,
 )
 from quick_pp.database.models import (
+    MudGasPeak as ORMMudGasPeak,
+)
+from quick_pp.database.models import (
     Perforation as ORMPerforation,
 )
 from quick_pp.database.models import (
@@ -377,6 +380,24 @@ class Project(object):
 
             logger.debug(f"Processed well '{well_obj.name}' for project '{self.name}'.")
 
+            # Auto-seed a default hole section from LAS metadata if the well has none yet
+            try:
+                if well_obj.get_hole_sections().empty:
+                    extracted_meta = las.extract_las_metadata(
+                        parsed["header_data_dict"], fallback_well_name=well_name
+                    )
+                    seeded_sec = las.build_default_hole_section_from_metadata(
+                        extracted_meta,
+                        df=parsed["well_data"],
+                        depth_uom=depth_uom or well_obj.depth_uom,
+                    )
+                    if seeded_sec:
+                        well_obj.add_hole_sections([seeded_sec])
+            except Exception as hs_exc:
+                logger.debug(
+                    f"Skipping default hole section auto-seed for well '{well_name}': {hs_exc}"
+                )
+
         # Optimization 4: Single flush for all wells at the end
         processed_count = len(parsed_files)
         if new_wells or parsed_files:
@@ -637,6 +658,8 @@ class Project(object):
                 well_obj.add_perforations(ancillary_data["perforations"])
             if "hole_sections" in ancillary_data:
                 well_obj.add_hole_sections(ancillary_data["hole_sections"])
+            if "mud_gas_peaks" in ancillary_data:
+                well_obj.add_mud_gas_peaks(ancillary_data["mud_gas_peaks"])
             if "core_data" in ancillary_data:
                 for core_sample_data in ancillary_data["core_data"]:
                     well_obj.add_core_sample_with_measurements(**core_sample_data)
@@ -1241,7 +1264,8 @@ class Well(object):
         if merged_df.empty:
             return merge_summary
 
-        # Auto-derive TVDSS = TVD - DF_elevation (or TVD = TVDSS + DF_elevation) when TVD or TVDSS is present
+        # Auto-derive TVDSS = TVD - DF_elevation (or TVD = TVDSS + DF_elevation) when TVD or TVDSS is present.
+        # Normalize negative-down / negative-subsea conventions to positive-down first so derived TVD stays positive-down.
         df_elev_val = (
             las.extract_well_df_elevation(
                 self.header_data,
@@ -1258,6 +1282,19 @@ class Well(object):
             "TVDSS" in merged_df.columns
             and pd.to_numeric(merged_df["TVDSS"], errors="coerce").notna().any()
         )
+        if has_tvdss_col:
+            s_tvdss_norm = pd.to_numeric(merged_df["TVDSS"], errors="coerce")
+            if (s_tvdss_norm.dropna() < 0).mean() > 0.8:
+                merged_df["TVDSS"] = -s_tvdss_norm
+        if has_tvd_col:
+            s_tvd_norm = pd.to_numeric(merged_df["TVD"], errors="coerce")
+            if (s_tvd_norm.dropna() < 0).mean() > 0.8:
+                merged_df["TVD"] = (
+                    pd.to_numeric(merged_df["TVDSS"], errors="coerce")
+                    + float(df_elev_val)
+                    if has_tvdss_col
+                    else -s_tvd_norm
+                )
         appended_list = list(merge_summary.get("appended_curves") or [])
         if has_tvd_col and not has_tvdss_col:
             merged_df["TVDSS"] = pd.to_numeric(
@@ -2341,8 +2378,10 @@ class Well(object):
         Args:
             contacts (List[Dict[str, Any]]): A list of dictionaries, where each
                                               dictionary represents a contact and contains
-                                              'name' or 'contact_type', and 'depth'.
-                                              Optional keys: 'zone', 'fault_block', 'source', 'remarks'.
+                                              'name' or 'contact_type', and 'depth' (MDDF).
+                                              Optional keys: 'tvdss', 'zone', 'fault_block', 'source', 'remarks'.
+                                              'tvdss' should be provided in metres (TVDss); when absent the column
+                                              is left NULL (legacy behaviour preserved).
             replace (bool): If True, deletes all existing fluid contacts for this well before inserting.
             clean_zones (Optional[List[str]]): Specific zones under purview to clear before inserting.
                                                If None and replace=False, defaults to cleaning all zones
@@ -2405,9 +2444,18 @@ class Well(object):
             except (TypeError, ValueError):
                 continue
 
+            tvdss_raw = contact_data.get("tvdss")
+            tvdss_val: Optional[float] = None
+            if tvdss_raw is not None:
+                try:
+                    tvdss_val = float(tvdss_raw)
+                except (TypeError, ValueError):
+                    pass
+
             parsed_contacts[(c_name, round(d_val, 4))] = {
                 "name": c_name,
                 "depth": d_val,
+                "tvdss": tvdss_val,
                 "zone": zone,
                 "contact_type": c_type or c_name,
                 "fault_block": fb,
@@ -2450,6 +2498,7 @@ class Well(object):
                 well_id=self.well_id,
                 name=item["name"],
                 depth=item["depth"],
+                tvdss=item.get("tvdss"),
                 zone=item["zone"],
                 contact_type=item["contact_type"],
                 fault_block=item["fault_block"],
@@ -2464,7 +2513,11 @@ class Well(object):
             pass
 
     def get_fluid_contacts(self) -> pd.DataFrame:
-        """Retrieves all fluid contacts for the well as a DataFrame."""
+        """Retrieves all fluid contacts for the well as a DataFrame.
+
+        Returns columns: contact_id, name, depth (MDDF), tvdss (TVDss, may be NaN),
+        zone, contact_type, fault_block, source, remarks.
+        """
         try:
             self.db_session.expire(self._orm_well, ["fluid_contacts"])
         except Exception:
@@ -2473,6 +2526,7 @@ class Well(object):
         cols = [
             "name",
             "depth",
+            "tvdss",
             "zone",
             "contact_type",
             "fault_block",
@@ -2487,6 +2541,7 @@ class Well(object):
                 "contact_id": c.contact_id,
                 "name": c.name,
                 "depth": c.depth,
+                "tvdss": getattr(c, "tvdss", None),
                 "zone": c.zone,
                 "contact_type": c.contact_type or c.name,
                 "fault_block": c.fault_block,
@@ -2890,6 +2945,210 @@ class Well(object):
         logger.debug(f"Retrieved {len(df)} perforations for well '{self.name}'.")
         return df
 
+    def _ensure_mud_gas_peak_schema(self):
+        """Ensure the `mud_gas_peaks` table exists on existing databases."""
+        try:
+            bind = self.db_session.get_bind()
+            ORMMudGasPeak.__table__.create(bind=bind, checkfirst=True)
+        except Exception as exc:
+            logger.debug(f"Mud gas peak schema check note: {exc}")
+
+    def add_mud_gas_peaks(
+        self, peaks: List[Dict[str, Any]], replace: bool = False
+    ) -> None:
+        """Add, update, or replace discrete mud-gas chromatograph peaks/shows for the well."""
+        self._ensure_mud_gas_peak_schema()
+        logger.info(
+            f"Adding/updating {len(peaks or [])} mud gas peaks for well '{self.name}' (replace={replace})."
+        )
+        if replace:
+            self.db_session.execute(
+                delete(ORMMudGasPeak).where(ORMMudGasPeak.well_id == self.well_id)
+            )
+            self.db_session.flush()
+
+        def _opt_nonneg(val: Any) -> Optional[float]:
+            if val is None or val == "":
+                return None
+            try:
+                f = float(val)
+                return f if np.isfinite(f) and f >= 0.0 else None
+            except (TypeError, ValueError):
+                return None
+
+        def _opt_float(val: Any) -> Optional[float]:
+            if val is None or val == "":
+                return None
+            try:
+                f = float(val)
+                return f if np.isfinite(f) else None
+            except (TypeError, ValueError):
+                return None
+
+        existing_rows: List[ORMMudGasPeak] = []
+        if not replace:
+            existing_rows = list(
+                self.db_session.scalars(
+                    select(ORMMudGasPeak).where(ORMMudGasPeak.well_id == self.well_id)
+                )
+            )
+
+        for idx, row in enumerate(peaks or []):
+            if not isinstance(row, dict):
+                continue
+            depth_val = _opt_float(
+                row.get("depth")
+                if row.get("depth") is not None
+                else row.get("top", row.get("depth_top", row.get("md")))
+            )
+            if depth_val is None:
+                continue
+            bot_val = _opt_float(
+                row.get("depth_bottom")
+                if row.get("depth_bottom") is not None
+                else row.get("bottom", row.get("base"))
+            )
+            if bot_val is not None and bot_val < depth_val:
+                depth_val, bot_val = bot_val, depth_val
+            name_raw = str(row.get("name") or row.get("show_name") or "").strip()
+            name_val = (
+                name_raw
+                if name_raw and name_raw.lower() not in ("nan", "none")
+                else f"Peak-{idx + 1}"
+            )
+            rem_raw = str(row.get("remarks") or row.get("remark") or "").strip()
+            rem_val = (
+                rem_raw if rem_raw and rem_raw.lower() not in ("nan", "none") else None
+            )
+
+            fields = {
+                "name": name_val,
+                "depth": float(depth_val),
+                "depth_bottom": float(bot_val) if bot_val is not None else None,
+                "tgas": _opt_nonneg(row.get("tgas", row.get("tg"))),
+                "c1": _opt_nonneg(row.get("c1")),
+                "c2": _opt_nonneg(row.get("c2")),
+                "c3": _opt_nonneg(row.get("c3")),
+                "ic4": _opt_nonneg(row.get("ic4")),
+                "nc4": _opt_nonneg(row.get("nc4")),
+                "c4": _opt_nonneg(row.get("c4")),
+                "ic5": _opt_nonneg(row.get("ic5")),
+                "nc5": _opt_nonneg(row.get("nc5")),
+                "c5": _opt_nonneg(row.get("c5")),
+                "remarks": rem_val,
+            }
+
+            matched = None
+            if not replace:
+                for ex in existing_rows:
+                    if abs(float(ex.depth) - fields["depth"]) <= 1e-3 and (
+                        (ex.name or "") == fields["name"]
+                    ):
+                        matched = ex
+                        break
+            if matched is not None:
+                for k, v in fields.items():
+                    setattr(matched, k, v)
+            else:
+                obj = ORMMudGasPeak(well_id=self.well_id, **fields)
+                self.db_session.add(obj)
+                existing_rows.append(obj)
+
+        self.db_session.flush()
+
+    def get_mud_gas_peaks(self) -> pd.DataFrame:
+        """Retrieves all discrete mud-gas peaks/shows for the well as a DataFrame."""
+        cols = [
+            "peak_id",
+            "name",
+            "depth",
+            "depth_bottom",
+            "tgas",
+            "c1",
+            "c2",
+            "c3",
+            "ic4",
+            "nc4",
+            "c4",
+            "ic5",
+            "nc5",
+            "c5",
+            "remarks",
+        ]
+        try:
+            self._ensure_mud_gas_peak_schema()
+            peaks = list(
+                self.db_session.scalars(
+                    select(ORMMudGasPeak)
+                    .where(ORMMudGasPeak.well_id == self.well_id)
+                    .order_by(ORMMudGasPeak.depth)
+                )
+            )
+        except Exception:
+            try:
+                self.db_session.rollback()
+            except Exception:
+                pass
+            peaks = []
+
+        if not peaks:
+            return pd.DataFrame(columns=cols)
+
+        data = [
+            {
+                "peak_id": int(p.peak_id),
+                "name": p.name or "",
+                "depth": float(p.depth),
+                "depth_bottom": float(p.depth_bottom)
+                if p.depth_bottom is not None
+                else None,
+                "tgas": float(p.tgas) if p.tgas is not None else None,
+                "c1": float(p.c1) if p.c1 is not None else None,
+                "c2": float(p.c2) if p.c2 is not None else None,
+                "c3": float(p.c3) if p.c3 is not None else None,
+                "ic4": float(p.ic4) if p.ic4 is not None else None,
+                "nc4": float(p.nc4) if p.nc4 is not None else None,
+                "c4": float(p.c4) if p.c4 is not None else None,
+                "ic5": float(p.ic5) if p.ic5 is not None else None,
+                "nc5": float(p.nc5) if p.nc5 is not None else None,
+                "c5": float(p.c5) if p.c5 is not None else None,
+                "remarks": p.remarks or "",
+            }
+            for p in peaks
+        ]
+        return pd.DataFrame(data).sort_values(by=["depth"]).reset_index(drop=True)
+
+    def _ensure_hole_section_schema(self):
+        """Ensure the `hole_sections` table and all extended columns exist."""
+        try:
+            bind = self.db_session.get_bind()
+            ORMHoleSection.__table__.create(bind=bind, checkfirst=True)
+            from sqlalchemy import inspect as sa_inspect
+            from sqlalchemy import text
+
+            inspector = sa_inspect(bind)
+            existing_cols = {c["name"] for c in inspector.get_columns("hole_sections")}
+            migrations = [
+                ("bht", "REAL"),
+                ("bht_depth", "REAL"),
+                ("rm", "REAL"),
+                ("rm_temp", "REAL"),
+                ("rmc", "REAL"),
+                ("rmc_temp", "REAL"),
+                ("filtrate_density", "REAL"),
+                ("kcl_pct", "REAL"),
+                ("barite", "BOOLEAN"),
+            ]
+            missing = [(cn, cd) for cn, cd in migrations if cn not in existing_cols]
+            if missing:
+                for cn, cd in missing:
+                    self.db_session.execute(
+                        text(f'ALTER TABLE "hole_sections" ADD COLUMN "{cn}" {cd}')
+                    )
+                self.db_session.flush()
+        except Exception:
+            pass
+
     def add_hole_sections(
         self, hole_sections: List[Dict[str, Any]], replace: bool = False
     ):
@@ -2898,18 +3157,14 @@ class Well(object):
         Args:
             hole_sections (List[Dict[str, Any]]): List of hole section dicts containing
                 'name' (optional), 'top', 'bottom', 'bit_size', 'mud_type', 'mud_weight',
-                'mud_salinity', 'rmf', 'rmf_temp'.
+                'mud_salinity', 'rmf', 'rmf_temp', 'bht', 'bht_depth', 'rm', 'rm_temp',
+                'rmc', 'rmc_temp', 'filtrate_density', 'kcl_pct', 'barite'.
             replace (bool): If True, deletes all existing hole sections for this well before inserting.
         """
         logger.info(
             f"Adding/updating {len(hole_sections or [])} hole sections for well '{self.name}' (replace={replace})."
         )
-        try:
-            ORMHoleSection.__table__.create(
-                bind=self.db_session.get_bind(), checkfirst=True
-            )
-        except Exception:
-            pass
+        self._ensure_hole_section_schema()
 
         def _opt_float(val: Any) -> Optional[float]:
             if val is None or str(val).strip() in ("", "nan", "None"):
@@ -2919,6 +3174,20 @@ class Well(object):
                 return round(f, 6) if np.isfinite(f) else None
             except (TypeError, ValueError):
                 return None
+
+        def _opt_bool(val: Any) -> Optional[bool]:
+            if val is None:
+                return None
+            if isinstance(val, bool):
+                return val
+            s = str(val).strip().lower()
+            if s in ("", "nan", "none"):
+                return None
+            if s in ("1", "true", "yes", "y", "barite", "t"):
+                return True
+            if s in ("0", "false", "no", "n", "f"):
+                return False
+            return None
 
         dedup_sections: Dict[tuple, Dict[str, Any]] = {}
         for idx, sec_data in enumerate(hole_sections or []):
@@ -2951,15 +3220,17 @@ class Well(object):
                 t_val, b_val = b_val, t_val
 
             bs_val = _opt_float(
-                sec_data.get("bit_size", sec_data.get("bit_size_in", sec_data.get("bs")))
+                sec_data.get(
+                    "bit_size", sec_data.get("bit_size_in", sec_data.get("bs"))
+                )
             )
             default_label = (
-                f'{bs_val:g}" Section' if bs_val and bs_val > 0 else f"Section-{idx + 1}"
+                f'{bs_val:g}" Section'
+                if bs_val and bs_val > 0
+                else f"Section-{idx + 1}"
             )
             s_name = str(
-                sec_data.get("name")
-                or sec_data.get("section_name")
-                or default_label
+                sec_data.get("name") or sec_data.get("section_name") or default_label
             ).strip()
             if not s_name:
                 s_name = default_label
@@ -2985,6 +3256,29 @@ class Well(object):
             rmf_temp_val = _opt_float(
                 sec_data.get("rmf_temp", sec_data.get("rmf_temp_c"))
             )
+            bht_val = _opt_float(sec_data.get("bht", sec_data.get("bht_c")))
+            bht_depth_val = _opt_float(sec_data.get("bht_depth"))
+            rm_val = _opt_float(sec_data.get("rm"))
+            rm_temp_val = _opt_float(sec_data.get("rm_temp", sec_data.get("rm_temp_c")))
+            rmc_val = _opt_float(sec_data.get("rmc"))
+            rmc_temp_val = _opt_float(
+                sec_data.get("rmc_temp", sec_data.get("rmc_temp_c"))
+            )
+            filt_den_val = _opt_float(
+                sec_data.get(
+                    "filtrate_density",
+                    sec_data.get(
+                        "obm_base_density", sec_data.get("mud_filtrate_density")
+                    ),
+                )
+            )
+            kcl_val = _opt_float(
+                sec_data.get(
+                    "kcl_pct",
+                    sec_data.get("mud_potassium_pct", sec_data.get("kcl")),
+                )
+            )
+            barite_val = _opt_bool(sec_data.get("barite", sec_data.get("has_barite")))
 
             dedup_sections[(s_name, t_val, b_val)] = {
                 "name": s_name,
@@ -2996,6 +3290,15 @@ class Well(object):
                 "mud_salinity": sal_val,
                 "rmf": rmf_val,
                 "rmf_temp": rmf_temp_val,
+                "bht": bht_val,
+                "bht_depth": bht_depth_val,
+                "rm": rm_val,
+                "rm_temp": rm_temp_val,
+                "rmc": rmc_val,
+                "rmc_temp": rmc_temp_val,
+                "filtrate_density": filt_den_val,
+                "kcl_pct": kcl_val,
+                "barite": barite_val,
             }
 
         if not dedup_sections and not replace:
@@ -3031,9 +3334,7 @@ class Well(object):
     def get_hole_sections(self) -> pd.DataFrame:
         """Retrieves all hole sections for the well as a DataFrame."""
         try:
-            ORMHoleSection.__table__.create(
-                bind=self.db_session.get_bind(), checkfirst=True
-            )
+            self._ensure_hole_section_schema()
             secs = self._orm_well.hole_sections
         except Exception:
             try:
@@ -3052,6 +3353,15 @@ class Well(object):
             "mud_salinity",
             "rmf",
             "rmf_temp",
+            "bht",
+            "bht_depth",
+            "rm",
+            "rm_temp",
+            "rmc",
+            "rmc_temp",
+            "filtrate_density",
+            "kcl_pct",
+            "barite",
         ]
         if not secs:
             return pd.DataFrame(columns=cols)
@@ -3069,6 +3379,27 @@ class Well(object):
                 else None,
                 "rmf": float(s.rmf) if s.rmf is not None else None,
                 "rmf_temp": float(s.rmf_temp) if s.rmf_temp is not None else None,
+                "bht": float(s.bht) if getattr(s, "bht", None) is not None else None,
+                "bht_depth": float(s.bht_depth)
+                if getattr(s, "bht_depth", None) is not None
+                else None,
+                "rm": float(s.rm) if getattr(s, "rm", None) is not None else None,
+                "rm_temp": float(s.rm_temp)
+                if getattr(s, "rm_temp", None) is not None
+                else None,
+                "rmc": float(s.rmc) if getattr(s, "rmc", None) is not None else None,
+                "rmc_temp": float(s.rmc_temp)
+                if getattr(s, "rmc_temp", None) is not None
+                else None,
+                "filtrate_density": float(s.filtrate_density)
+                if getattr(s, "filtrate_density", None) is not None
+                else None,
+                "kcl_pct": float(s.kcl_pct)
+                if getattr(s, "kcl_pct", None) is not None
+                else None,
+                "barite": bool(s.barite)
+                if getattr(s, "barite", None) is not None
+                else None,
             }
             for s in secs
         ]
@@ -3081,6 +3412,7 @@ class Well(object):
         sample_name: str,
         depth: float,
         measurements: Optional[List[Dict[str, Any]]] = None,
+        facies: Optional[str] = None,
         description: Optional[str] = None,
         remark: Optional[str] = None,
         relperm_data: Optional[List[Dict[str, Any]]] = None,
@@ -3134,6 +3466,7 @@ class Well(object):
                 well_id=self.well_id,
                 sample_name=sample_name,
                 depth=depth_val,
+                facies=facies,
                 description=description,
                 remark=remark,
             )
@@ -3150,6 +3483,8 @@ class Well(object):
                 )
                 if not conflict_depth:
                     orm_sample.depth = depth_val
+            if facies is not None:
+                orm_sample.facies = facies
             if description is not None:
                 orm_sample.description = description
             if remark is not None:
@@ -3378,10 +3713,20 @@ class Well(object):
                     )
                 except (TypeError, ValueError):
                     pass
+            raw_facies = s.get(
+                "facies",
+                s.get("FACIES", s.get("lithofacies", s.get("geological_facies"))),
+            )
+            facies_val: Optional[str] = None
+            if raw_facies is not None:
+                f_str = str(raw_facies).strip()
+                if f_str and f_str.lower() not in ("nan", "none"):
+                    facies_val = f_str
             dedup_by_key[key] = {
                 "sample_name": sname,
                 "depth": depth_val,
                 "measurements": meas_list,
+                "facies": facies_val,
                 "description": s.get("description"),
                 "remark": s.get("remark"),
             }
@@ -3390,13 +3735,22 @@ class Well(object):
 
         if not append:
             # Clear all existing RCA measurements for this well, and remove any core sample that has no SCAL data
-            for orm_sample in list(self._orm_well.core_samples):
+            existing_orm_samples = list(
+                self.db_session.scalars(
+                    select(ORMCoreSample).where(ORMCoreSample.well_id == self.well_id)
+                ).all()
+            )
+            for orm_sample in existing_orm_samples:
                 orm_sample.measurements.clear()
+                orm_sample.facies = None
                 if (
                     not orm_sample.capillary_pressure_data
                     and not orm_sample.relperm_data
                 ):
-                    self.db_session.delete(orm_sample)
+                    if orm_sample in self._orm_well.core_samples:
+                        self._orm_well.core_samples.remove(orm_sample)
+                    else:
+                        self.db_session.delete(orm_sample)
             self.db_session.flush()
 
         for item in parsed_samples:
@@ -3404,6 +3758,7 @@ class Well(object):
                 sample_name=item["sample_name"],
                 depth=item["depth"],
                 measurements=item["measurements"],
+                facies=item["facies"],
                 description=item["description"],
                 remark=item["remark"],
                 relperm_data=None,
@@ -3791,6 +4146,7 @@ class Well(object):
             sample_dict = {
                 "sample_name": sample_name,
                 "depth": first_row["DEPTH"],
+                "facies": first_row.get("FACIES"),
                 "description": first_row.get("DESCRIPTION"),
                 "remark": first_row.get("REMARK"),
             }
@@ -3850,6 +4206,7 @@ class Well(object):
                 "sample_id": sample.sample_id,
                 "sample_name": sample.sample_name,
                 "depth": sample.depth,
+                "facies": sample.facies,
                 "description": sample.description,
                 "remark": sample.remark,
             }
@@ -3934,6 +4291,7 @@ class Well(object):
             "well_surveys": self.get_well_surveys(),
             "perforations": self.get_perforations(),
             "hole_sections": self.get_hole_sections(),
+            "mud_gas_peaks": self.get_mud_gas_peaks(),
             "core_data": self.get_core_data(),
         }
         return ancillary_data

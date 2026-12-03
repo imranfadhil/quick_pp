@@ -2,8 +2,11 @@
 	import { postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
+	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 
@@ -44,6 +47,8 @@
 	} | null>(null);
 
 	// Cutoff Sensitivity & PRMS Optimization state
+	// Cutoff & volumetric pair chosen for Reservoir Summary (PHIE/SWE or PHIT/SWT).
+	let satB = $derived(satBasisCurves(rp.satBasis));
 	let isAnalyzingSensitivity = $state(false);
 	let sensitivityTargetPct = $state(95);
 	let sensitivityData = $state<any>(null);
@@ -64,6 +69,7 @@
 		cutoffsAppliedMessage = null;
 		try {
 			const payload = {
+				sat_basis: satB.basis,
 				percentile: sensitivityTargetPct,
 				min_depth: workbench.depthFilter?.min ?? null,
 				max_depth: workbench.depthFilter?.max ?? null,
@@ -187,12 +193,14 @@
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/reservoir_summary`,
 				{
 					lithology_model: workbench.lithoParams.model,
+					sat_basis: satB.basis,
 					cut_offs: {
 						VSHALE: rp.vshMax,
-						PHIT: rp.phitMin,
-						SWT: rp.swtMax,
+						[satB.phi]: rp.phitMin,
+						[satB.sw]: rp.swtMax,
 						...(rp.applyPermCutoff && rp.permMin != null ? { PERM: rp.permMin } : {})
 					},
+					perm_source: rp.permSource,
 					include_upscaling: rp.includeUpscaling,
 					cell_size: rp.cellSize,
 					by_zone: rp.byZone,
@@ -281,6 +289,23 @@
 		await wellData.saveModuleComputed('ressum', 'Pay Flags Saved ✓');
 	}
 
+	const BLOCKED_CURVES = ['PHIT_BLK', 'PHIE_BLK', 'VCLAY_BLK', 'PERM_BLK', 'SWT_BLK', 'SWE_BLK'];
+	let hasBlockedCurves = $derived(BLOCKED_CURVES.some((c) => Boolean(wellData.curves[c])));
+	let hasPermTrans = $derived(Boolean(wellData.curves['PERM_TRANS']));
+
+	async function clearBlockedCurves() {
+		const present = BLOCKED_CURVES.filter((c) => Boolean(wellData.curves[c]));
+		if (present.length > 0) {
+			await wellData.clearCalculatedCurves({
+				scope: 'full',
+				curves: present,
+				persist: true
+			});
+		}
+		upscaledCellCount = null;
+		blockedCells = [];
+	}
+
 	async function runVolumetricMc() {
 		wellData.isCalculating = true;
 		wellData.lastError = null;
@@ -357,6 +382,37 @@
 	<div class="flex-1 overflow-y-auto">
 		<SavedParamsIndicator modules={['ressum']} />
 		<ParameterSection title="Net Rock & Net Pay Cutoffs" badge="Live Flag Strip">
+			<div
+				class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
+			>
+				<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
+					<span class="text-[var(--text-primary)]">Cutoff Pair</span>
+					<span class="mono-num text-[var(--text-muted)]">
+						{satB.phi} / {satB.sw}
+					</span>
+				</div>
+				<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+					{#each [['effective', 'Effective · PHIE / SWE'], ['total', 'Total · PHIT / SWT']] as [bKey, bLbl]}
+						<button
+							type="button"
+							class="flex-1 px-1.5 py-0.5 text-[10px] font-semibold transition-colors {normalizeSatBasis(
+								rp.satBasis
+							) === bKey
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+							onclick={() => {
+								if (rp.satBasis === bKey) return;
+								rp.satBasis = bKey as 'effective' | 'total';
+								executeResSum(false);
+							}}>{bLbl}</button
+						>
+					{/each}
+				</div>
+				<div class="mt-1 text-[9.5px] leading-snug text-[var(--text-muted)]">
+					Applies porosity &amp; Sw cutoffs on the chosen pair. Cutoff values are not
+					converted when switching; HCPV is identical on both.
+				</div>
+			</div>
 			<NumericScrubber
 				label="Max Shale (Vsh,max)"
 				bind:value={rp.vshMax}
@@ -367,7 +423,7 @@
 				onrun={() => executeResSum(false)}
 			/>
 			<NumericScrubber
-				label="Min Porosity (Φ,min)"
+				label="Min Porosity ({satB.phi},min)"
 				bind:value={rp.phitMin}
 				unit="v/v"
 				min={0.0}
@@ -376,7 +432,7 @@
 				onrun={() => executeResSum(false)}
 			/>
 			<NumericScrubber
-				label="Max Water Sat (Sw,max)"
+				label="Max Water Sat ({satB.sw},max)"
 				bind:value={rp.swtMax}
 				unit="v/v"
 				min={0.1}
@@ -423,7 +479,7 @@
 						onclick={runCutoffsSensitivity}
 						disabled={isAnalyzingSensitivity}
 						class="flex items-center gap-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-medium text-[var(--text-primary)] hover:bg-slate-200 transition-colors disabled:opacity-50 cursor-pointer"
-						title="Run empirical cutoff sensitivity analysis (Vsh, PHIT, Swt sweeps vs HCPV)"
+						title="Run empirical cutoff sensitivity analysis (Vsh, {satB.phi}, {satB.sw} sweeps vs HCPV)"
 					>
 						{#if isAnalyzingSensitivity}
 							<span class="inline-block h-2.5 w-2.5 animate-spin rounded-full border border-current border-t-transparent"></span>
@@ -752,7 +808,51 @@
 						<span>By Zone</span>
 					</label>
 				{/if}
+				{#if hasBlockedCurves}
+					<button
+						type="button"
+						disabled={wellData.isCalculating}
+						onclick={clearBlockedCurves}
+						title="Clear saved blocked curves (*_BLK) from this well"
+						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
+					>
+						↺ Reset *_BLK
+					</button>
+				{/if}
 			</div>
+
+			{#if hasPermTrans}
+				<div class="mt-1 flex items-center justify-between text-[11px]">
+					<span class="text-[var(--text-secondary)]">Perm Curve Source:</span>
+					<div class="flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[10px]">
+						<button
+							type="button"
+							onclick={() => {
+								rp.permSource = 'auto';
+								executeResSum(false);
+							}}
+							class="rounded-xs px-1.5 py-0.5 font-medium {rp.permSource !== 'perm'
+								? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-2xs'
+								: 'text-[var(--text-secondary)]'}"
+						>
+							PERM_TRANS (Core)
+						</button>
+						<button
+							type="button"
+							onclick={() => {
+								rp.permSource = 'perm';
+								executeResSum(false);
+							}}
+							title="Bypass PERM_TRANS and use log-evaluated PERM"
+							class="rounded-xs px-1.5 py-0.5 font-medium {rp.permSource === 'perm'
+								? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-2xs'
+								: 'text-[var(--text-secondary)]'}"
+						>
+							Log PERM
+						</button>
+					</div>
+				</div>
+			{/if}
 
 			{#if rp.includeUpscaling}
 				{#if !rp.byZone}
@@ -854,7 +954,7 @@
 							class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-0 pr-5 pl-1 text-[10px] font-medium"
 						>
 							<option value="stoiip">STOIIP (MMbbl)</option>
-							<option value="net">Net Pay (m)</option>
+							<option value="net">Net Pay ({depthDisplay.unit})</option>
 							<option value="phit">Porosity Φ (v/v)</option>
 							<option value="swt">Water Sat Sw (v/v)</option>
 							<option value="bvhc">BVHC (v/v)</option>
@@ -877,7 +977,12 @@
 										rp.uncMetric === 'stoiip'
 											? (z.stoiip_p10_mmbbl ?? z.STOIIP_MMBBL_P90)
 											: rp.uncMetric === 'net'
-												? z.net_p10
+												? z.net_p10 != null
+													? depthFromMeters(
+															Number(z.net_p10),
+															depthDisplay.unit
+														)
+													: null
 												: rp.uncMetric === 'phit'
 													? z.av_phit_p10
 													: rp.uncMetric === 'swt'
@@ -887,7 +992,12 @@
 										rp.uncMetric === 'stoiip'
 											? (z.stoiip_p50_mmbbl ?? z.STOIIP_MMBBL_P50)
 											: rp.uncMetric === 'net'
-												? z.net
+												? z.net != null
+													? depthFromMeters(
+															Number(z.net),
+															depthDisplay.unit
+														)
+													: null
 												: rp.uncMetric === 'phit'
 													? (z.av_phit_p50 ?? z.av_phit)
 													: rp.uncMetric === 'swt'
@@ -897,7 +1007,12 @@
 										rp.uncMetric === 'stoiip'
 											? (z.stoiip_p90_mmbbl ?? z.STOIIP_MMBBL_P10)
 											: rp.uncMetric === 'net'
-												? z.net_p90
+												? z.net_p90 != null
+													? depthFromMeters(
+															Number(z.net_p90),
+															depthDisplay.unit
+														)
+													: null
 												: rp.uncMetric === 'phit'
 													? z.av_phit_p90
 													: rp.uncMetric === 'swt'

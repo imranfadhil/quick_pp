@@ -4,6 +4,7 @@
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import {
@@ -11,9 +12,27 @@
 		DEFAULT_VOLUMETRIC_ZONE_CONFIG,
 		type VolumetricZoneParamConfig
 	} from '$lib/state/workbench.svelte';
+	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
+	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
 
 	const mv = workbench.multiWellVolumetrics;
+	const makeContactBinding = (field: 'goc' | 'owc' | 'gwc') => ({
+		get: () =>
+			mv[field] != null
+				? Number(depthFromMeters(Number(mv[field]), depthDisplay.unit).toFixed(1))
+				: 0,
+		set: (val: number) => {
+			if (Number.isFinite(val)) {
+				mv[field] = Number(depthToMeters(val, depthDisplay.unit).toFixed(2));
+			}
+		}
+	});
+	const gocBinding = makeContactBinding('goc');
+	const owcBinding = makeContactBinding('owc');
+	const gwcBinding = makeContactBinding('gwc');
+	// Cut-offs share the Reservoir Summary pair (PHIE/SWE or PHIT/SWT).
+	let satB = $derived(satBasisCurves(workbench.resSumParams.satBasis));
 
 	let isCalculating = $state(false);
 	let isSaved = $state(false);
@@ -42,6 +61,7 @@
 		cutoffsAppliedMessage = null;
 		try {
 			const payload = {
+				sat_basis: satB.basis,
 				percentile: sensitivityTargetPct,
 				well_names:
 					projectData.selectedWellNames.length > 0
@@ -256,8 +276,8 @@
 		}
 
 		const hasShf = allCurves.has('SHF') || allCurves.has('SW_SHF') || !!projectData.shfResult?.shf;
-		const hasSw = hasShf || allCurves.has('SWT') || allCurves.has('SWE') || allCurves.has('SW') || allCurves.has('SW_ARCHIE');
-		const hasPhi = allCurves.has('PHIT') || allCurves.has('PHIE') || allCurves.has('POROSITY');
+		const hasSw = hasShf || allCurves.has(satB.sw);
+		const hasPhi = allCurves.has(satB.phi);
 		const hasVsh = allCurves.has('VCLAY') || allCurves.has('VSHALE') || allCurves.has('VSH');
 		const hasPerm = allCurves.has('PERM_TRANS') || allCurves.has('PERM');
 
@@ -320,10 +340,11 @@
 			}
 
 			const payload = {
+				sat_basis: satB.basis,
 				cut_offs: {
 					VSHALE: mv.vshMax,
-					PHIT: mv.phitMin,
-					SWT: mv.swtMax
+					[satB.phi]: mv.phitMin,
+					[satB.sw]: mv.swtMax
 				},
 				mode: mv.mode,
 				compute_oil: mv.computeOil,
@@ -335,6 +356,7 @@
 				gwc: isInherit ? null : mv.gwc,
 				contacts_by_zone: mv.contactsByZone,
 				saturation_method: mv.saturationMethod,
+				perm_source: mv.permSource,
 				fwl_uncertainty: mv.fwlUncertainty,
 				crest_depth: mv.crestDepth,
 				hypsometry_model: mv.hypsometryModel,
@@ -519,16 +541,56 @@
 					</div>
 					<div class="mt-1 flex flex-col gap-0.5 text-[10.5px]">
 						{#if step5ShfContacts.gwc != null}
-							<div>Gas-Water Contact (GWC / FWL): <span class="font-bold">{step5ShfContacts.gwc} m</span></div>
+							<div>
+								Gas-Water Contact (GWC / FWL): <span class="font-bold"
+									>{fmtNum(
+										depthFromMeters(
+											Number(step5ShfContacts.gwc),
+											depthDisplay.unit
+										),
+										1
+									)} {depthDisplay.unit}</span
+								>
+							</div>
 						{/if}
 						{#if step5ShfContacts.goc != null}
-							<div>Gas-Oil Contact (GOC): <span class="font-bold">{step5ShfContacts.goc} m</span></div>
+							<div>
+								Gas-Oil Contact (GOC): <span class="font-bold"
+									>{fmtNum(
+										depthFromMeters(
+											Number(step5ShfContacts.goc),
+											depthDisplay.unit
+										),
+										1
+									)} {depthDisplay.unit}</span
+								>
+							</div>
 						{/if}
 						{#if step5ShfContacts.owc != null}
-							<div>Oil-Water Contact (OWC / FWL): <span class="font-bold">{step5ShfContacts.owc} m</span></div>
+							<div>
+								Oil-Water Contact (OWC / FWL): <span class="font-bold"
+									>{fmtNum(
+										depthFromMeters(
+											Number(step5ShfContacts.owc),
+											depthDisplay.unit
+										),
+										1
+									)} {depthDisplay.unit}</span
+								>
+							</div>
 						{/if}
 						{#if step5ShfContacts.gwc == null && step5ShfContacts.owc == null && step5ShfContacts.fwl != null}
-							<div>Free Water Level (FWL): <span class="font-bold">{step5ShfContacts.fwl} m</span></div>
+							<div>
+								Free Water Level (FWL): <span class="font-bold"
+									>{fmtNum(
+										depthFromMeters(
+											Number(step5ShfContacts.fwl),
+											depthDisplay.unit
+										),
+										1
+									)} {depthDisplay.unit}</span
+								>
+							</div>
 						{/if}
 						{#if step5ShfContacts.gwc == null && step5ShfContacts.owc == null && step5ShfContacts.fwl == null}
 							<div class="text-[10px] text-slate-600 italic">
@@ -539,7 +601,15 @@
 					<div class="mt-1 flex items-center justify-between text-[9.5px] text-blue-700 border-t border-blue-200/60 pt-0.5">
 						<span>Source: {step5ShfContacts.source}</span>
 						{#if step5ShfContacts.fwl != null}
-							<span>FWL: {step5ShfContacts.fwl} m</span>
+							<span
+								>FWL: {fmtNum(
+									depthFromMeters(
+										Number(step5ShfContacts.fwl),
+										depthDisplay.unit
+									),
+									1
+								)} {depthDisplay.unit}</span
+							>
 						{/if}
 					</div>
 				</div>
@@ -550,27 +620,27 @@
 					</span>
 					<NumericScrubber
 						label="Gas-Oil Contact (GOC TVDSS)"
-						bind:value={mv.goc}
-						unit="m"
-						min={-5000}
+						bind:value={gocBinding.get, gocBinding.set}
+						unit={depthDisplay.unit}
+						min={depthDisplay.unit === 'ft' ? -16500 : -5000}
 						max={0}
-						step={5}
+						step={depthDisplay.unit === 'ft' ? 10 : 5}
 					/>
 					<NumericScrubber
 						label="Oil-Water Contact (OWC TVDSS)"
-						bind:value={mv.owc}
-						unit="m"
-						min={-5000}
+						bind:value={owcBinding.get, owcBinding.set}
+						unit={depthDisplay.unit}
+						min={depthDisplay.unit === 'ft' ? -16500 : -5000}
 						max={0}
-						step={5}
+						step={depthDisplay.unit === 'ft' ? 10 : 5}
 					/>
 					<NumericScrubber
 						label="Gas-Water Contact (GWC TVDSS)"
-						bind:value={mv.gwc}
-						unit="m"
-						min={-5000}
+						bind:value={gwcBinding.get, gwcBinding.set}
+						unit={depthDisplay.unit}
+						min={depthDisplay.unit === 'ft' ? -16500 : -5000}
 						max={0}
-						step={5}
+						step={depthDisplay.unit === 'ft' ? 10 : 5}
 					/>
 				</div>
 			{/if}
@@ -601,6 +671,32 @@
 						onclick={() => (mv.saturationMethod = 'shf')}
 					>
 						SHF Physics
+					</button>
+				</div>
+			</div>
+
+			<div class="flex items-center justify-between py-1 text-xs">
+				<span class="font-medium text-[var(--text-secondary)]">Perm Source:</span>
+				<div class="flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[10.5px]">
+					<button
+						type="button"
+						title="Prefer core-calibrated PERM_TRANS when saved on wells, falling back to log PERM"
+						class="rounded-xs px-2 py-0.5 font-medium transition-colors {mv.permSource !== 'perm'
+							? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-xs'
+							: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						onclick={() => (mv.permSource = 'auto')}
+					>
+						Auto (PERM_TRANS)
+					</button>
+					<button
+						type="button"
+						title="Bypass PERM_TRANS and evaluate permeability statistics on log-derived PERM"
+						class="rounded-xs px-2 py-0.5 font-medium transition-colors {mv.permSource === 'perm'
+							? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-xs'
+							: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						onclick={() => (mv.permSource = 'perm')}
+					>
+						Log PERM Only
 					</button>
 				</div>
 			</div>
@@ -705,6 +801,32 @@
 				</div>
 			</div>
 
+			<div
+				class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
+			>
+				<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
+					<span class="text-[var(--text-primary)]">Cutoff Pair</span>
+					<span class="mono-num text-[var(--text-muted)]">
+						{satB.phi} / {satB.sw}
+					</span>
+				</div>
+				<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+					{#each [['effective', 'Effective · PHIE / SWE'], ['total', 'Total · PHIT / SWT']] as [bKey, bLbl]}
+						<button
+							type="button"
+							class="flex-1 px-1.5 py-0.5 text-[10px] font-semibold transition-colors {normalizeSatBasis(
+								workbench.resSumParams.satBasis
+							) === bKey
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+							onclick={() => {
+								workbench.resSumParams.satBasis = bKey as 'effective' | 'total';
+							}}>{bLbl}</button
+						>
+					{/each}
+				</div>
+			</div>
+
 			<NumericScrubber
 				label="Max Shale (Vsh,max)"
 				bind:value={mv.vshMax}
@@ -714,7 +836,7 @@
 				step={0.02}
 			/>
 			<NumericScrubber
-				label="Min Porosity (Φ,min)"
+				label="Min Porosity ({satB.phi},min)"
 				bind:value={mv.phitMin}
 				unit="v/v"
 				min={0.01}
@@ -722,7 +844,7 @@
 				step={0.005}
 			/>
 			<NumericScrubber
-				label="Max Water Sat (Sw,max)"
+				label="Max Water Sat ({satB.sw},max)"
 				bind:value={mv.swtMax}
 				unit="v/v"
 				min={0.10}

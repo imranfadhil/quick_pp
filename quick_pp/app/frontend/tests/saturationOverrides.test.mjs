@@ -128,3 +128,61 @@ test('manual overrides in saturation are isolated per well and do not leak acros
 		await server.close();
 	}
 });
+
+test('saturation manual overrides persist directly at well level and survive zone changes and hard refresh', async () => {
+	const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
+	const originalFetch = globalThis.fetch;
+	try {
+		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
+		const { moduleParams } = await server.ssrLoadModule('/src/lib/state/moduleParams.svelte.ts');
+
+		const persistedConfig = { module_params: {} };
+		globalThis.fetch = async (url, init) => {
+			const sUrl = String(url);
+			const body = JSON.parse(init?.body ?? '{}');
+			if (sUrl.includes('/config')) {
+				Object.assign(persistedConfig, body.extra ?? {});
+				return new Response(
+					JSON.stringify({ saved: true, persisted: true, config: persistedConfig }),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+		};
+
+		workbench.projectId = 'proj-1';
+		workbench.wellId = 'Well_B';
+		workbench.selectedZones = ['ZoneB'];
+		workbench.depthFilter = null;
+
+		const satOv = {
+			id: 'ov-sat-1',
+			top: 3100.0,
+			bottom: 3150.0,
+			fluidType: 'WATER',
+			swtMode: 'force_water_leg',
+			enabled: true,
+			comment: 'below OWC'
+		};
+		workbench.saturationParams.manualOverrides = [satOv];
+		const ok = await wellData.saveWellManualOverrides('saturation', [satOv], false);
+		assert.equal(ok, true);
+		assert.equal(persistedConfig.saturation_manual_overrides.length, 1);
+
+		// Simulate hard refresh (whole well, empty memory caches)
+		workbench.selectedZones = [];
+		workbench.wellManualOverrides = {};
+		workbench.saturationParams.manualOverrides = [];
+		moduleParams.applyForCurrentSelection(persistedConfig);
+
+		assert.deepEqual(
+			workbench.saturationParams.manualOverrides.map((o) => o.id),
+			['ov-sat-1']
+		);
+		assert.equal(workbench.saturationParams.manualOverrides[0].comment, 'below OWC');
+	} finally {
+		globalThis.fetch = originalFetch;
+		await server.close();
+	}
+});

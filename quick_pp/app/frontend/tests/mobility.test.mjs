@@ -71,7 +71,7 @@ test('mobility markers use the existing permeability track geometry and retain r
 		{ depth: 1002, mobility: MOBILITY_RANGE[1], details: '' }
 	];
 	const trace = buildMobilityTrace(points);
-	assert.equal(trace.xaxis, 'x5');
+	assert.equal(trace.xaxis, 'x6');
 	assert.equal(trace.yaxis, 'y');
 	assert.deepEqual(trace.x, [PERMEABILITY_TRACK_RANGE[0], 10, PERMEABILITY_TRACK_RANGE[1]]);
 	assert.deepEqual(trace.y, [1000, 1001, 1002]);

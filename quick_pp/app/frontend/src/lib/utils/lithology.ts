@@ -4,13 +4,17 @@ import { salinityFromRmf } from './fluidUnits.ts';
 type GammaParams = Pick<LithoEndpointParams,
 	'model' | 'gammaSource' | 'gammaCurve' | 'thoriumCurve' | 'potassiumCurve' |
 	'cgrThCoefficient' | 'cgrKCoefficient' | 'grClean' | 'grClay' |
-	'gammaClean' | 'gammaShale' | 'gammaEndpoints'>;
+	'gammaClean' | 'gammaShale' | 'gammaEndpoints' |
+	'spCurve' | 'spClean' | 'spShale' | 'spDetrend' | 'spPolarity'>;
 
-const GAMMA_CALIB_MODELS = new Set(['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd']);
+const GAMMA_CALIB_MODELS = new Set(['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate']);
 
 export function gammaKey(lp: GammaParams): string {
 	if (!GAMMA_CALIB_MODELS.has(lp.model) || lp.gammaSource === 'gr') return 'gr';
-	return lp.gammaSource === 'cgr' ? `curve:${lp.gammaCurve.toUpperCase()}` : 'derived_cgr';
+	if (lp.gammaSource === 'cgr') return `curve:${lp.gammaCurve.toUpperCase()}`;
+	if (lp.gammaSource === 'sp') return `sp:${(lp.spCurve || 'SP').toUpperCase()}`;
+	if (lp.gammaSource === 'min_gr_sp') return 'min_gr_sp';
+	return 'derived_cgr';
 }
 
 export function gammaEndpoints(lp: GammaParams): { clean: number; shale: number } {
@@ -50,7 +54,8 @@ export function selectGamma(
 
 export function selectedGamma(lp: GammaParams, curves: Record<string, number[]>): number[] {
 	const key = gammaKey(lp);
-	if (key === 'gr') return curves['GR'] ?? [];
+	if (key === 'gr' || lp.gammaSource === 'min_gr_sp') return curves['GR'] ?? [];
+	if (lp.gammaSource === 'sp') return curves[(lp.spCurve || 'SP').toUpperCase()] ?? [];
 	if (lp.gammaSource === 'cgr') return curves[lp.gammaCurve.toUpperCase()] ?? [];
 	const th = curves[lp.thoriumCurve.toUpperCase()] ?? [];
 	const k = curves[lp.potassiumCurve.toUpperCase()] ?? [];
@@ -65,6 +70,8 @@ export function selectedGamma(lp: GammaParams, curves: Record<string, number[]>)
 
 export function gammaLabel(lp: GammaParams): string {
 	if (gammaKey(lp) === 'gr') return 'GR';
+	if (lp.gammaSource === 'sp') return (lp.spCurve || 'SP').toUpperCase();
+	if (lp.gammaSource === 'min_gr_sp') return 'min(GR, SP)';
 	return lp.gammaSource === 'cgr' ? lp.gammaCurve.toUpperCase() : 'Derived CGR';
 }
 
@@ -125,7 +132,27 @@ export function calibrateGamma(
 }
 
 export function thomasStieberAvailable(lithologyModel: string, hasThomasStieber: boolean): boolean {
-	return lithologyModel !== 'vsh_bulk' && hasThomasStieber;
+	return lithologyModel !== 'vsh_bulk' && lithologyModel !== 'carbonate' && hasThomasStieber;
+}
+
+export function carbonateParameters(lp: LithoEndpointParams) {
+	return {
+		carbonate_model: lp.carbonateModel,
+		carbonate_type: lp.carbonateType,
+		carbonate_method: lp.carbonateMethod,
+		carbonate_vclay_source: lp.carbonateVclaySource,
+		carbonate_linearize_pef: lp.carbonateLinearizePef,
+		dry_calc_point: [lp.dryCalcNphi, lp.dryCalcRhob] as [number, number],
+		dry_dolo_point: [lp.dryDoloNphi, lp.dryDoloRhob] as [number, number],
+		pef_calc: lp.pefCalc,
+		pef_dolo: lp.pefDolo,
+		pef_clay: lp.pefClay,
+		pef_fluid: lp.pefFluid,
+		compute_vug_porosity: lp.computeVugPorosity,
+		vug_poro_model: lp.vugPoroModel,
+		vug_alpha: lp.vugAlpha,
+		vug_p: lp.vugP
+	};
 }
 
 export function gammaParameters(lp: LithoEndpointParams) {
@@ -134,10 +161,15 @@ export function gammaParameters(lp: LithoEndpointParams) {
 		gamma_curve: lp.gammaCurve,
 		thorium_curve: lp.thoriumCurve,
 		potassium_curve: lp.potassiumCurve,
-		gamma_clean: lp.gammaSource === 'gr' ? lp.grClean : lp.gammaClean,
-		gamma_shale: lp.gammaSource === 'gr' ? lp.grClay : lp.gammaShale,
+		gamma_clean: lp.gammaSource === 'gr' || lp.gammaSource === 'min_gr_sp' ? lp.grClean : lp.gammaClean,
+		gamma_shale: lp.gammaSource === 'gr' || lp.gammaSource === 'min_gr_sp' ? lp.grClay : lp.gammaShale,
 		cgr_th_coefficient: lp.cgrThCoefficient,
-		cgr_k_coefficient: lp.cgrKCoefficient
+		cgr_k_coefficient: lp.cgrKCoefficient,
+		sp_curve: lp.spCurve || 'SP',
+		sp_clean: lp.spClean,
+		sp_shale: lp.spShale,
+		sp_detrend: lp.spDetrend,
+		sp_polarity: lp.spPolarity
 	};
 }
 

@@ -71,6 +71,7 @@ def badhole_flagging(
     rugosity_window: int = 21,
     rhob_trend_factor: float = 0.05,
     cali_spike_threshold: float = 0.5,
+    cali_deriv_threshold: float = 0.0,
 ) -> pd.DataFrame:
     """Generate a BADHOLE flag based on caliper, DRHO, density/neutron pad standoff bounds, and rugosity spikes.
 
@@ -105,6 +106,8 @@ def badhole_flagging(
         rugosity_window (int, optional): Rolling window size (samples) for rugosity trend. Defaults to 21.
         rhob_trend_factor (float, optional): Fractional drop below rolling RHOB mean to flag spike. Defaults to 0.05.
         cali_spike_threshold (float, optional): Local caliper deviation from rolling median (inches). Defaults to 0.5.
+        cali_deriv_threshold (float, optional): Minimum absolute caliper depth derivative to flag rugose washout edges
+            (0.0 disables derivative flagging). Defaults to 0.0.
 
     Returns:
         pd.DataFrame: DataFrame with added `'BADHOLE'` (0 or 1), `'BS'`, and `'DCALI'` columns.
@@ -369,6 +372,26 @@ def badhole_flagging(
                 & (np.abs(cali_s - cali_trend) > float(cali_spike_threshold))
             ).to_numpy()
             rugosity_flag |= cali_spike
+        if (
+            "CALI" in return_df.columns
+            and "DEPTH" in return_df.columns
+            and float(cali_deriv_threshold) > 0
+            and n_rows >= 3
+        ):
+            cali_arr = pd.to_numeric(return_df["CALI"], errors="coerce").to_numpy(
+                dtype=float
+            )
+            dept_arr = pd.to_numeric(return_df["DEPTH"], errors="coerce").to_numpy(
+                dtype=float
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                d_cali = np.abs(np.gradient(cali_arr))
+                d_dept = np.abs(np.gradient(dept_arr))
+                cali_deriv = np.where(d_dept > 1e-6, d_cali / d_dept, 0.0)
+            deriv_spike = np.isfinite(cali_deriv) & (
+                cali_deriv > float(cali_deriv_threshold)
+            )
+            rugosity_flag |= deriv_spike
 
     combined_flag = cali_flag | drho_flag | bounds_flag | rugosity_flag
     return_df["BADHOLE"] = np.where(combined_flag, 1, 0)
@@ -421,7 +444,7 @@ def neu_den_xplot_hc_correction(
 
     Crossplot coordinates are expressed in the barycentric (porosity, clay)
     frame of the matrix (A), dry clay (C) and water (D) triangle, see
-    :func:`quick_pp.utils.nd_triangle_coords`. This makes the result independent
+    `quick_pp.utils.nd_triangle_coords`. This makes the result independent
     of whether the dry clay is heavier or lighter than the matrix.
 
     For Sand-Silt-Clay (SSC) models (``model="ssc"``), the effective 100% shale
@@ -447,7 +470,7 @@ def neu_den_xplot_hc_correction(
           ``C + (1 - vsh_gr)(A - C)``.
         * ``target_mode="bulk"`` (default): ``vsh_gr`` is treated as bulk clay
           volume; the target is the iso-Vcl line through ``A + vsh_gr (C - A)``
-          parallel to D-A. Consistent with :func:`den_correction`.
+          parallel to D-A. Consistent with `den_correction`.
 
     Corrected points never move backwards along the ray (flagged points already
     on the shaly side of the target are left unchanged) and never cross the
@@ -464,7 +487,7 @@ def neu_den_xplot_hc_correction(
         water_point (tuple, optional): (NPHI, RHOB) of the formation water (D). Defaults to (1.0, 1.0).
         corr_angle (float, optional): Correction angle in degrees counter-clockwise from the
             positive NPHI axis (tan = dRHOB / dNPHI). See
-            :func:`neu_den_xplot_hc_correction_angle`. Defaults to 50.
+            `neu_den_xplot_hc_correction_angle`. Defaults to 50.
         buffer (float, optional): Flagging tolerance as crossplot distance along A-C. Only widens
             the strict flagging region. Defaults to 0.0.
         target_mode (str, optional): 'bulk' or 'solid'. Defaults to 'bulk'.
@@ -584,6 +607,42 @@ def neu_den_xplot_hc_correction(
     return nphi_corrected, rhob_corrected, flag.astype(float)
 
 
+def estimate_hc_hydrogen_index(rho_hc, fluid_type: str = "auto"):
+    """Estimate the hydrocarbon hydrogen index (HI) from true HC density.
+
+    Uses the Gaymard & Poupon (1968) two-regime linear simplification:
+
+    * gas: ``HI = 2.2 * rho_hc``
+    * oil: ``HI = rho_hc + 0.3`` (capped at 1.05)
+
+    With ``fluid_type="auto"`` the regime is chosen by density (gas when
+    ``rho_hc <= 0.25`` g/cc). Both regimes give 0.55 at 0.25 g/cc, so the auto
+    switch is continuous. ``"gas"`` or ``"oil"`` force a regime, which matters
+    for dense gas / light condensate (about 0.25-0.4 g/cc) where density alone
+    is ambiguous.
+
+    Args:
+        rho_hc (float or np.ndarray): True (not apparent) HC density in g/cc.
+        fluid_type (str, optional): ``"auto"``, ``"gas"`` or ``"oil"``. Defaults to ``"auto"``.
+
+    Returns:
+        float or np.ndarray: Estimated hydrogen index (v/v).
+    """
+    ft = (fluid_type or "auto").lower()
+    if ft not in ("auto", "gas", "oil"):
+        raise ValueError("fluid_type must be 'auto', 'gas' or 'oil'.")
+    rho = np.asarray(rho_hc, dtype=float)
+    gas = 2.2 * rho
+    oil = np.minimum(rho + 0.3, 1.05)
+    if ft == "gas":
+        hi = gas
+    elif ft == "oil":
+        hi = oil
+    else:
+        hi = np.where(rho <= 0.25, gas, oil)
+    return float(hi) if hi.ndim == 0 else hi
+
+
 def neu_den_xplot_hc_correction_angle(rho_water=1.0, rho_hc=0.3, HI_hc=None):
     """Estimate the hydrocarbon correction angle on the NPHI-RHOB crossplot.
 
@@ -591,7 +650,7 @@ def neu_den_xplot_hc_correction_angle(rho_water=1.0, rho_hc=0.3, HI_hc=None):
     RHOB by ``phi * Shc * (rho_water - rho_hc)``. The correction vector therefore
     satisfies ``tan(angle) = dRHOB / dNPHI = (rho_water - rho_hc) / (1 - HI_hc)``,
     with the angle measured counter-clockwise from the positive NPHI (horizontal)
-    axis, the same convention used by :func:`neu_den_xplot_hc_correction`.
+    axis, the same convention used by `neu_den_xplot_hc_correction`.
 
     The neutron excavation effect is not modelled; in gas zones the real NPHI
     depression is larger, so the effective angle may be somewhat shallower.
@@ -601,7 +660,8 @@ def neu_den_xplot_hc_correction_angle(rho_water=1.0, rho_hc=0.3, HI_hc=None):
         rho_hc (float, optional): Hydrocarbon density (gas: 0.1-0.3, oil: 0.4-0.8 g/cc). Defaults to 0.3.
         HI_hc (float, optional): Hydrogen Index of the hydrocarbon (gas: 0.2-0.7, oil: 0.8-1.0).
             If None, it is estimated with the gas relation ``2.2 * rho_hc`` capped at 1.0
-            (liquids). Defaults to None.
+            (liquids). Use `estimate_hc_hydrogen_index` for a gas/oil-aware estimate.
+            Defaults to None.
 
     Returns:
         float or np.ndarray: The hydrocarbon correction angle in degrees (90 for
@@ -629,22 +689,31 @@ def invaded_zone_hc_correction(
     hc_flag,
     lithology_coeff=1.0,
     target_mode="bulk",
+    mud_type="WBM",
+    hi_mf=None,
+    dry_silt_point=(),
+    model="sand_shale",
 ):
     """Correct NPHI/RHOB using the standard invaded-zone saturation iteration.
 
     The invaded-zone hydrocarbon saturation is searched from 0 to 1 in 0.01
     increments. For each candidate, the mud-filtrate and hydrocarbon mixing
-    terms plus neutron excavation effect are calculated; the candidate whose
-    corrected density-neutron shale volume is closest to the GR target is used.
+    terms plus Segesman-Liu neutron excavation effect are calculated; the
+    candidate whose corrected density-neutron shale volume is closest to the GR
+    target is used.
 
-    Density porosity is estimated from the dry-sand density endpoint and
-    mud-filtrate density; the corrected VSH_DN is evaluated in the matrix /
-    clay / mud-filtrate crossplot triangle. ``target_mode="bulk"`` (default)
-    compares bulk clay volume; ``"solid"`` compares the clay fraction of solids.
+    Supports both WBM (brine filtrate) and OBM/SBM (base-oil filtrate, default
+    ``hi_mf = 1.0`` and oil apparent electron-density factor), as well as
+    ``model="ssc"`` via ``dry_silt_point`` and clay-adjusted matrix density for
+    ``phi_dn``. ``target_mode="bulk"`` (default) compares bulk clay volume;
+    ``"solid"`` compares the clay fraction of solids.
     """
     target_mode = str(target_mode).strip().lower()
     if target_mode not in ("bulk", "solid"):
         raise ValueError("target_mode must be 'bulk' or 'solid'")
+    mud_str = str(mud_type or "WBM").strip().upper()
+    is_obm = mud_str in ("OBM", "SBM")
+    model_str = str(model or "sand_shale").strip().lower()
 
     nphi = np.asarray(nphi, dtype=float)
     rhob = np.asarray(rhob, dtype=float)
@@ -663,25 +732,54 @@ def invaded_zone_hc_correction(
         raise ValueError("Hydrocarbon density must be non-negative.")
     hc_flag = hc_flag & np.isfinite(rho_hc) & np.isfinite(nphi) & np.isfinite(rhob)
 
-    salinity = float(salinity_ppm) / 1_000_000.0
-    hw = float(rho_mf) * (1.0 - salinity)
+    salinity = 0.0 if is_obm else float(salinity_ppm) / 1_000_000.0
+    if hi_mf is not None and np.isfinite(float(hi_mf)):
+        hw = float(hi_mf)
+    elif is_obm:
+        hw = 1.0  # OBM/SBM base oil HI is ~1.0 even when rho_mf ~ 0.78-0.85 g/cc
+    else:
+        hw = float(rho_mf) * (1.0 - salinity)
     if hw <= 0:
         raise ValueError("Mud-filtrate hydrogen index must be positive.")
+
+    # Resolve effective shale endpoint for SSC models (Silt boundary intersection)
+    eff_clay_pt = (float(dry_clay_point[0]), float(dry_clay_point[1]))
+    if (
+        model_str == "ssc"
+        and dry_silt_point is not None
+        and len(dry_silt_point) == 2
+        and all(v is not None for v in dry_silt_point)
+    ):
+        sand_pt = (float(dry_sand_point[0]), float(dry_sand_point[1]))
+        silt_pt = (float(dry_silt_point[0]), float(dry_silt_point[1]))
+        b_eff = line_intersection(
+            (sand_pt, eff_clay_pt), ((hw, float(rho_mf)), silt_pt)
+        )
+        if all(np.isfinite(coord) for coord in b_eff):
+            eff_clay_pt = (float(b_eff[0]), float(b_eff[1]))
+
     light_hc = rho_hc <= 0.25
     hh = np.where(light_hc, 2.2 * rho_hc, rho_hc + 0.3)
+    mf_app_term = (
+        1.19 * float(rho_mf) + 0.032
+        if is_obm
+        else (1.19 - 0.16 * salinity) * float(rho_mf)
+    )
     coeff_a = np.where(
         light_hc,
-        (1.19 - 0.16 * salinity) * rho_mf - 1.33 * rho_hc,
-        (1.19 - 0.16 * salinity) * rho_mf - 1.19 * rho_hc - 0.032,
+        mf_app_term - 1.33 * rho_hc,
+        mf_app_term - 1.19 * rho_hc - 0.032,
     )
     coeff_b = 1.0 - hh / hw
-    matrix_density = float(dry_sand_point[1])
-    if abs(matrix_density - rho_mf) < 1e-8:
-        raise ValueError("Dry-sand density must differ from mud-filtrate density.")
-    phi_d = (matrix_density - rhob) / (matrix_density - rho_mf)
-    phi_dn = np.maximum(0.5 * (phi_d + nphi), 0.0)
     target_vsh = np.clip(vsh_gr, 0.0, 1.0)
     target_vsh = np.where(np.isfinite(target_vsh), target_vsh, 0.0)
+    rho_sand = float(dry_sand_point[1])
+    rho_clay = float(dry_clay_point[1])
+    matrix_density = (1.0 - target_vsh) * rho_sand + target_vsh * rho_clay
+    if np.any(np.abs(matrix_density - rho_mf) < 1e-8):
+        raise ValueError("Matrix density must differ from mud-filtrate density.")
+    phi_d = (matrix_density - rhob) / (matrix_density - rho_mf)
+    phi_dn = np.maximum(0.5 * (phi_d + nphi), 0.0)
 
     corrected_nphi = nphi.copy()
     corrected_rhob = rhob.copy()
@@ -689,19 +787,31 @@ def invaded_zone_hc_correction(
     best_error = np.full(nphi.shape, np.inf, dtype=float)
     best_angle = np.full(nphi.shape, np.nan, dtype=float)
 
+    # Segesman & Liu (1971) excavation baseline at 100% mud filtrate (S_hi = 0)
+    # so pure water/filtrate zones produce zero hydrocarbon excavation delta.
+    base_excavation = (
+        lithology_coeff
+        * np.maximum(1.0 - hw, 0.0)
+        * (2.0 * phi_dn**2 * hw + 0.04 * phi_dn)
+    )
+
     for saturation in np.linspace(0.0, 1.0, 101):
         mixed_hi = saturation * hh + (1.0 - saturation) * hw
         delta_rhob = coeff_a * phi_dn * saturation
-        delta_nphi = coeff_b * phi_dn * saturation + lithology_coeff * mixed_hi * (
-            2.0 * phi_dn**2 * mixed_hi + 0.04 * phi_dn
+        raw_excavation = (
+            lithology_coeff
+            * np.maximum(1.0 - mixed_hi, 0.0)
+            * (2.0 * phi_dn**2 * mixed_hi + 0.04 * phi_dn)
         )
+        excavation = np.maximum(raw_excavation - base_excavation, 0.0)
+        delta_nphi = coeff_b * phi_dn * saturation + excavation
         candidate_nphi = nphi + delta_nphi
         candidate_rhob = rhob + delta_rhob
         phi, vcl = nd_triangle_coords(
             candidate_nphi,
             candidate_rhob,
             dry_sand_point,
-            dry_clay_point,
+            eff_clay_pt,
             (hw, float(rho_mf)),
         )
         candidate_vsh = (
@@ -732,13 +842,125 @@ def invaded_zone_hc_correction(
     )
 
 
+def sxo_hc_correction(
+    nphi,
+    rhob,
+    sxo,
+    rho_ma=2.65,
+    rho_mf=1.0,
+    hi_mf=1.0,
+    rho_hc=0.25,
+    hi_hc=None,
+    use_apparent_hc_density: bool = True,
+    lithology_coeff: float = 1.0,
+    vsh=None,
+    rhob_sh=2.70,
+    shale_cutoff: float | None = 0.50,
+):
+    """Strip flushed-zone residual hydrocarbons (1 - Sxo) directly from NPHI and RHOB.
+
+    Implements the flushed-zone mixing equations without requiring ``VSH_GR``
+    anchoring (suitable for radioactive/feldspathic sands and carbonates):
+
+    * ``delta_rhob = phi * (1 - Sxo) * (rho_mf - rho_hc_eff)``
+    * ``delta_nphi = phi * (1 - Sxo) * (hi_mf - hi_hc) + delta_phi_Nex``
+
+    where ``Sxo`` is clamped to ``[0, 1]`` and ``delta_phi_Nex`` is the
+    Segesman & Liu (1971) excavation excess above the filtrate baseline.
+    Confirmed water zones (``Sxo >= 1.0``) and non-reservoir shales
+    (``vsh >= shale_cutoff``) are returned unchanged.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+            ``(nphi_corr, rhob_corr, hc_flag, shc_inv)``.
+    """
+    nphi_arr = np.asarray(nphi, dtype=float)
+    rhob_arr = np.asarray(rhob, dtype=float)
+    shape = nphi_arr.shape
+    sxo_arr = np.clip(np.broadcast_to(np.asarray(sxo, dtype=float), shape), 0.0, 1.0)
+    shc = 1.0 - sxo_arr
+
+    rho_ma_arr = np.broadcast_to(np.asarray(rho_ma, dtype=float), shape)
+    rho_mf_arr = np.broadcast_to(np.asarray(rho_mf, dtype=float), shape)
+    hi_mf_arr = np.broadcast_to(np.asarray(hi_mf, dtype=float), shape)
+    rho_hc_arr = np.broadcast_to(np.asarray(rho_hc, dtype=float), shape)
+    if hi_hc is None:
+        hi_hc_arr = np.where(
+            rho_hc_arr <= 0.25, 2.2 * rho_hc_arr, np.minimum(rho_hc_arr + 0.3, 1.05)
+        )
+    else:
+        hi_hc_arr = np.broadcast_to(np.asarray(hi_hc, dtype=float), shape)
+
+    if use_apparent_hc_density:
+        # Schlumberger density-tool apparent electron density (matches fluid_type.py):
+        # rho_b,app = 1.0704 * rho_e - 0.1883  (~1.335*rho_g - 0.188 for gas,
+        # ~1.190*rho_o - 0.188 for oil), floored at 0.0 for ultra-light gas.
+        rho_hc_eff = np.maximum(
+            np.where(
+                rho_hc_arr <= 0.25,
+                1.335 * rho_hc_arr - 0.188,
+                1.190 * rho_hc_arr - 0.188,
+            ),
+            0.0,
+        )
+    else:
+        rho_hc_eff = rho_hc_arr
+
+    if vsh is not None:
+        vsh_arr = np.clip(
+            np.broadcast_to(np.asarray(vsh, dtype=float), shape), 0.0, 1.0
+        )
+        vsh_clean = np.where(np.isfinite(vsh_arr), vsh_arr, 0.0)
+        rhob_sh_arr = np.broadcast_to(np.asarray(rhob_sh, dtype=float), shape)
+        rho_ma_eff = (1.0 - vsh_clean) * rho_ma_arr + vsh_clean * rhob_sh_arr
+    else:
+        vsh_arr = None
+        rho_ma_eff = rho_ma_arr
+
+    rho_fl = sxo_arr * rho_mf_arr + shc * rho_hc_eff
+    denom = np.maximum(rho_ma_eff - rho_fl, 0.1)
+    phi = np.clip((rho_ma_eff - rhob_arr) / denom, 0.0, 0.60)
+
+    mixed_hi = sxo_arr * hi_mf_arr + shc * hi_hc_arr
+    base_exc = (
+        float(lithology_coeff)
+        * np.maximum(1.0 - hi_mf_arr, 0.0)
+        * (2.0 * phi**2 * hi_mf_arr + 0.04 * phi)
+    )
+    raw_exc = (
+        float(lithology_coeff)
+        * np.maximum(1.0 - mixed_hi, 0.0)
+        * (2.0 * phi**2 * mixed_hi + 0.04 * phi)
+    )
+    exc = np.maximum(raw_exc - base_exc, 0.0)
+
+    delta_rhob = phi * shc * (rho_mf_arr - rho_hc_eff)
+    delta_nphi = phi * shc * (hi_mf_arr - hi_hc_arr) + exc
+
+    active = (
+        np.isfinite(nphi_arr)
+        & np.isfinite(rhob_arr)
+        & np.isfinite(sxo_arr)
+        & (shc > 1e-4)
+        & (phi > 1e-4)
+    )
+    if vsh_arr is not None and shale_cutoff is not None:
+        active = active & (~np.isfinite(vsh_arr) | (vsh_arr < float(shale_cutoff)))
+
+    nphi_corr = np.where(active, nphi_arr + delta_nphi, nphi_arr)
+    rhob_corr = np.where(active, rhob_arr + delta_rhob, rhob_arr)
+    hc_flag = active.astype(float)
+    shc_out = np.where(active, shc, np.nan)
+    return nphi_corr, rhob_corr, hc_flag, shc_out
+
+
 def den_correction_params_from_endpoints(
     dry_sand_point: tuple, dry_clay_point: tuple, rho_water: float = 1.0
 ):
-    """Derive :func:`den_correction` parameters consistent with crossplot endpoints.
+    """Derive `den_correction` parameters consistent with crossplot endpoints.
 
     Maps the dry sand (A), dry clay (C) and water (rho_water) crossplot points to
-    ``(rho_ma, phin_sh, phid_sh)`` such that :func:`den_correction` reproduces the
+    ``(rho_ma, phin_sh, phid_sh)`` such that `den_correction` reproduces the
     linear three-component (matrix-clay-water) mixing model exactly, with
     ``vsh_gr`` interpreted as bulk clay volume.
 
@@ -783,7 +1005,7 @@ def den_correction(
         * ``nphi`` must be water-filled or already **hydrocarbon-corrected**
           (e.g. NPHI_HC). Gas-depressed NPHI yields an artificially high RHOB
           (in clean sand ``phid = nphi``).
-        * Use :func:`den_correction_params_from_endpoints` to derive
+        * Use `den_correction_params_from_endpoints` to derive
           ``rho_ma``, ``phin_sh`` and ``phid_sh`` consistent with the
           neutron-density crossplot endpoints.
 
@@ -812,6 +1034,593 @@ def den_correction(
     # Estimate phid assuming vsh_gr = vsh_dn = (phin - phid) / (phin_sh - phid_sh)
     phid = nphi - (phin_sh - phid_sh) * vsh_gr
     return rho_ma - (rho_ma - rho_water) * phid
+
+
+def _fit_predict_ridge(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_eval: np.ndarray,
+    alpha: float = 1.0,
+) -> np.ndarray:
+    """Fit a robustly standardized L2-regularized linear model and predict on X_eval."""
+    center = np.median(X_train, axis=0)
+    q75, q25 = np.percentile(X_train, [75, 25], axis=0)
+    scale = (q75 - q25) / 1.349
+    std = np.std(X_train, axis=0)
+    scale = np.where(scale > 1e-6, scale, np.where(std > 1e-6, std, 1.0))
+
+    Z_tr = (X_train - center) / scale
+    Z_ev = (X_eval - center) / scale
+
+    y_mean = float(np.mean(y_train))
+    y_c = y_train - y_mean
+    n_feat = Z_tr.shape[1]
+    reg = max(float(alpha), 1e-6) * np.eye(n_feat, dtype=float)
+    lhs = Z_tr.T @ Z_tr + reg
+    rhs = Z_tr.T @ y_c
+    try:
+        coef = np.linalg.solve(lhs, rhs)
+    except np.linalg.LinAlgError:
+        coef, *_ = np.linalg.lstsq(lhs, rhs, rcond=None)
+    return y_mean + Z_ev @ coef
+
+
+def _block_cv_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
+    """Compute blind validation metrics (RMSE, MAE, R2, bias) on finite pairs."""
+    ok = np.isfinite(y_true) & np.isfinite(y_pred)
+    n = int(ok.sum())
+    if n == 0:
+        return {
+            "count": 0,
+            "rmse": None,
+            "mae": None,
+            "r2": None,
+            "bias": None,
+        }
+    yt = y_true[ok]
+    yp = y_pred[ok]
+    err = yp - yt
+    rmse = float(np.sqrt(np.mean(err**2)))
+    mae = float(np.mean(np.abs(err)))
+    bias = float(np.mean(err))
+    ss_tot = float(np.sum((yt - np.mean(yt)) ** 2))
+    r2 = float(1.0 - np.sum(err**2) / ss_tot) if ss_tot > 1e-12 else None
+    return {
+        "count": n,
+        "rmse": round(rmse, 4),
+        "mae": round(mae, 4),
+        "r2": round(r2, 4) if r2 is not None else None,
+        "bias": round(bias, 4),
+    }
+
+
+def _reconstruct_rhob_multivariate(
+    rhob: np.ndarray,
+    good_hole: np.ndarray,
+    predictors: list[tuple[str, np.ndarray]],
+    ridge_alpha: float = 1.0,
+    min_train_samples: int = 12,
+    rhob_clip: tuple[float, float] = (1.65, 2.98),
+) -> tuple[np.ndarray, list[str], dict] | None:
+    """Train a good-hole Ridge regression for RHOB with 5-block depth cross-validation."""
+    if not predictors:
+        return None
+
+    # Keep predictors that have adequate coverage on good_hole samples
+    usable: list[tuple[str, np.ndarray]] = []
+    for name, arr in predictors:
+        if int((good_hole & np.isfinite(arr)).sum()) >= min_train_samples:
+            usable.append((name, arr))
+    if not usable:
+        return None
+    # Do not fit depth alone without at least one physical log curve
+    if len(usable) == 1 and usable[0][0] == "DEPTH":
+        return None
+
+    X_all = np.column_stack([arr for _, arr in usable])
+    row_has_x = np.all(np.isfinite(X_all), axis=1)
+    train_mask = good_hole & row_has_x
+    train_idx = np.flatnonzero(train_mask)
+    if train_idx.size < min_train_samples:
+        return None
+
+    # Contiguous 5-block cross-validation (avoids depth-autocorrelation leakage)
+    n_blocks = min(5, max(2, train_idx.size // 4))
+    blocks = np.array_split(train_idx, n_blocks)
+    cv_pred = np.full(train_idx.size, np.nan, dtype=float)
+    pos = 0
+    for b_idx in range(n_blocks):
+        val_i = blocks[b_idx]
+        tr_i = np.concatenate([blocks[k] for k in range(n_blocks) if k != b_idx])
+        if tr_i.size < max(4, len(usable) + 1) or val_i.size == 0:
+            pos += val_i.size
+            continue
+        preds = _fit_predict_ridge(
+            X_all[tr_i], rhob[tr_i], X_all[val_i], alpha=ridge_alpha
+        )
+        cv_pred[pos : pos + val_i.size] = np.clip(preds, rhob_clip[0], rhob_clip[1])
+        pos += val_i.size
+
+    metrics = _block_cv_metrics(rhob[train_idx], cv_pred)
+
+    # Final fit on all good-hole samples
+    rhob_syn = np.full_like(rhob, np.nan, dtype=float)
+    if row_has_x.any():
+        pred_all = _fit_predict_ridge(
+            X_all[train_idx], rhob[train_idx], X_all[row_has_x], alpha=ridge_alpha
+        )
+        rhob_syn[row_has_x] = np.clip(pred_all, rhob_clip[0], rhob_clip[1])
+
+    return rhob_syn, [name for name, _ in usable], metrics
+
+
+def _reconstruct_rhob_gardner(
+    rhob: np.ndarray,
+    good_hole: np.ndarray,
+    dtc: np.ndarray,
+    min_train_samples: int = 10,
+    rhob_clip: tuple[float, float] = (1.65, 2.98),
+) -> tuple[np.ndarray, dict, float, float, bool] | None:
+    """Reconstruct RHOB from compressional slowness (DTC in us/ft) via locally calibrated Gardner."""
+    dtc_ok = np.isfinite(dtc) & (dtc >= 35.0) & (dtc <= 220.0)
+    if not dtc_ok.any():
+        return None
+
+    # Guard good-hole calibration against sonic cycle skips (>25 us/ft above rolling median)
+    dtc_s = pd.Series(np.where(dtc_ok, dtc, np.nan))
+    med_dtc = dtc_s.rolling(window=11, center=True, min_periods=3).median().to_numpy()
+    no_cycle_skip = (~np.isfinite(med_dtc)) | ((dtc - med_dtc) <= 25.0)
+
+    train_mask = good_hole & dtc_ok & no_cycle_skip & (rhob > 1.0)
+    train_idx = np.flatnonzero(train_mask)
+
+    vp_ft_s = np.where(dtc_ok, 1e6 / np.clip(dtc, 35.0, 220.0), np.nan)
+    log_vp = np.where(dtc_ok, np.log(vp_ft_s), np.nan)
+
+    def _fit_ab(idx: np.ndarray) -> tuple[float, float]:
+        x = log_vp[idx]
+        y = np.log(rhob[idx])
+        xm = float(np.mean(x))
+        ym = float(np.mean(y))
+        denom = float(np.sum((x - xm) ** 2))
+        if denom < 1e-8:
+            b_val = 0.25
+        else:
+            b_val = float(np.clip(np.sum((x - xm) * (y - ym)) / denom, 0.05, 0.50))
+        log_a = ym - b_val * xm
+        return float(np.exp(log_a)), b_val
+
+    if train_idx.size >= min_train_samples:
+        calibrated = True
+        n_blocks = min(5, max(2, train_idx.size // 4))
+        blocks = np.array_split(train_idx, n_blocks)
+        cv_pred = np.full(train_idx.size, np.nan, dtype=float)
+        pos = 0
+        for b_idx in range(n_blocks):
+            val_i = blocks[b_idx]
+            tr_i = np.concatenate([blocks[k] for k in range(n_blocks) if k != b_idx])
+            if tr_i.size < 4 or val_i.size == 0:
+                pos += val_i.size
+                continue
+            a_f, b_f = _fit_ab(tr_i)
+            cv_pred[pos : pos + val_i.size] = np.clip(
+                a_f * (vp_ft_s[val_i] ** b_f), rhob_clip[0], rhob_clip[1]
+            )
+            pos += val_i.size
+        metrics = _block_cv_metrics(rhob[train_idx], cv_pred)
+        a_final, b_final = _fit_ab(train_idx)
+    else:
+        # Standard Gardner in ft/s: RHOB = 0.23 * Vp(ft/s)^0.25
+        calibrated = False
+        a_final, b_final = 0.23, 0.25
+        eval_idx = np.flatnonzero(good_hole & dtc_ok)
+        if eval_idx.size > 0:
+            pred_eval = np.clip(
+                a_final * (vp_ft_s[eval_idx] ** b_final), rhob_clip[0], rhob_clip[1]
+            )
+            metrics = _block_cv_metrics(rhob[eval_idx], pred_eval)
+        else:
+            metrics = _block_cv_metrics(np.array([]), np.array([]))
+
+    rhob_syn = np.full_like(rhob, np.nan, dtype=float)
+    rhob_syn[dtc_ok] = np.clip(
+        a_final * (vp_ft_s[dtc_ok] ** b_final), rhob_clip[0], rhob_clip[1]
+    )
+    return rhob_syn, metrics, a_final, b_final, calibrated
+
+
+def reconstruct_badhole_rhob(
+    rhob,
+    badhole_mask,
+    coal_mask=None,
+    nphi=None,
+    vsh_gr=None,
+    gr=None,
+    dtc=None,
+    rt=None,
+    depth=None,
+    dcali=None,
+    hc_flag=None,
+    method: str = "auto",
+    include_nphi: bool = False,
+    ridge_alpha: float = 1.0,
+    rho_ma: float = 2.68,
+    phin_sh: float = 0.35,
+    phid_sh: float = 0.05,
+    rho_water: float = 1.0,
+    rhob_clip: tuple[float, float] = (1.65, 2.98),
+    min_train_samples: int = 12,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Reconstruct bulk density (RHOB) across badhole / washout intervals with blind good-hole QC.
+
+    Produces both a continuous synthetic curve (``rhob_syn``) for visual good-hole validation
+    and a spliced curve (``rhob_corr``) that replaces ``rhob`` only on ``badhole_mask & ~coal_mask``.
+
+    Supported methods:
+        * ``"auto"``: Prefers good-hole multivariate Ridge regression (using washout-tolerant logs
+          such as ``DTC``, ``GR``/``VSH_GR``, ``log10(RT)``, ``DEPTH``) when blind validation passes
+          (``R² >= 0.20`` and ``RMSE <= 0.18 g/cc``), then locally calibrated Gardner (from ``DTC``),
+          then physics ``den_correction`` (``NPHI + VSH_GR``).
+        * ``"multivariate"``: Good-hole Ridge regression with 5-block depth cross-validation.
+        * ``"gardner"``: Locally calibrated Gardner (``RHOB = a * Vp^b``) from ``DTC`` (us/ft).
+        * ``"den_correction"``: Physics reconstruction from ``NPHI`` and ``VSH_GR``/``GR``.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+            - ``rhob_corr``: Spliced RHOB (reconstructed in badhole, original elsewhere).
+            - ``rhob_syn``: Continuous synthetic RHOB across all valid depths for QC.
+            - ``recon_flag``: 1.0 where ``rhob`` was reconstructed/spliced, 0.0 elsewhere.
+            - ``summary``: Diagnostics dict including method used, blind good-hole RMSE/MAE/R²/bias,
+              badhole delta stats, and petrophysical guardrail warnings.
+    """
+    rhob_arr = np.asarray(rhob, dtype=float).ravel()
+    n = rhob_arr.size
+    bh = np.asarray(badhole_mask, dtype=bool).ravel()
+    if bh.size != n:
+        bh = np.broadcast_to(bh, (n,)).astype(bool)
+    if coal_mask is not None:
+        coal = np.asarray(coal_mask, dtype=bool).ravel()
+        if coal.size != n:
+            coal = np.broadcast_to(coal, (n,)).astype(bool)
+    else:
+        coal = np.zeros(n, dtype=bool)
+
+    def _opt_arr(v) -> np.ndarray | None:
+        if v is None:
+            return None
+        arr = np.asarray(v, dtype=float).ravel()
+        if arr.size != n:
+            return None
+        return arr
+
+    nphi_arr = _opt_arr(nphi)
+    vsh_arr = _opt_arr(vsh_gr)
+    gr_arr = _opt_arr(gr)
+    dtc_arr = _opt_arr(dtc)
+    rt_arr = _opt_arr(rt)
+    depth_arr = _opt_arr(depth)
+    dcali_arr = _opt_arr(dcali)
+    hc_arr = _opt_arr(hc_flag)
+
+    method_req = (method or "auto").strip().lower()
+    if method_req not in ("auto", "multivariate", "gardner", "den_correction"):
+        raise ValueError(
+            f"Unsupported badhole RHOB reconstruction method '{method}'. "
+            "Expected one of: 'auto', 'multivariate', 'gardner', 'den_correction'."
+        )
+
+    good_hole = (
+        (~bh)
+        & (~coal)
+        & np.isfinite(rhob_arr)
+        & (rhob_arr >= 1.70)
+        & (rhob_arr <= 3.05)
+    )
+    active_splice = bh & (~coal)
+
+    # Assemble candidate washout-tolerant predictors for multivariate Ridge
+    mv_predictors: list[tuple[str, np.ndarray]] = []
+    if dtc_arr is not None:
+        dtc_clean = np.where((dtc_arr >= 35.0) & (dtc_arr <= 220.0), dtc_arr, np.nan)
+        if np.isfinite(dtc_clean).any():
+            mv_predictors.append(("DTC", dtc_clean))
+    if gr_arr is not None and np.isfinite(gr_arr).any():
+        mv_predictors.append(("GR", gr_arr))
+    elif vsh_arr is not None and np.isfinite(vsh_arr).any():
+        mv_predictors.append(("VSH_GR", np.clip(vsh_arr, 0.0, 1.0)))
+    if rt_arr is not None:
+        rt_log = np.where(rt_arr > 0.0, np.log10(np.clip(rt_arr, 0.05, 1e5)), np.nan)
+        if np.isfinite(rt_log).any():
+            mv_predictors.append(("log10(RT)", rt_log))
+    if include_nphi and nphi_arr is not None:
+        nphi_clean = np.where(
+            (nphi_arr >= -0.05) & (nphi_arr <= 0.65), nphi_arr, np.nan
+        )
+        if np.isfinite(nphi_clean).any():
+            mv_predictors.append(("NPHI", nphi_clean))
+    if depth_arr is not None and np.isfinite(depth_arr).any():
+        d_fin = depth_arr[np.isfinite(depth_arr)]
+        if d_fin.size > 1 and float(np.ptp(d_fin)) > 1e-3:
+            mv_predictors.append(("DEPTH", depth_arr))
+
+    def _run_den_corr() -> tuple[np.ndarray, list[str], dict] | None:
+        if nphi_arr is None or (vsh_arr is None and gr_arr is None):
+            return None
+        vsh_use = vsh_arr
+        if vsh_use is None and gr_arr is not None:
+            vsh_use = np.asarray(estimate_vsh_gr(gr_arr), dtype=float).ravel()
+        valid_dc = np.isfinite(nphi_arr) & np.isfinite(vsh_use)
+        if not valid_dc.any():
+            return None
+        syn = np.full(n, np.nan, dtype=float)
+        syn[valid_dc] = np.clip(
+            np.asarray(
+                den_correction(
+                    nphi_arr[valid_dc],
+                    vsh_gr=np.clip(vsh_use[valid_dc], 0.0, 1.0),
+                    phin_sh=phin_sh,
+                    phid_sh=phid_sh,
+                    rho_ma=rho_ma,
+                    rho_water=rho_water,
+                ),
+                dtype=float,
+            ),
+            rhob_clip[0],
+            rhob_clip[1],
+        )
+        # Exclude HC-flagged pay intervals from den_correction's good-hole blind QC
+        # (since den_correction assumes water-filled NPHI, gas crossover would skew RMSE).
+        eval_gh = good_hole
+        if hc_arr is not None:
+            gh_water = good_hole & (~(np.isfinite(hc_arr) & (hc_arr >= 0.5)))
+            if int(gh_water.sum()) >= 5:
+                eval_gh = gh_water
+        metrics = _block_cv_metrics(rhob_arr[eval_gh], syn[eval_gh])
+        return syn, ["NPHI", "VSH_GR"], metrics
+
+    rhob_syn = np.full(n, np.nan, dtype=float)
+    method_used = method_req
+    predictors_used: list[str] = []
+    qc_metrics = _block_cv_metrics(np.array([]), np.array([]))
+    gardner_info: dict = {}
+    warnings_list: list[str] = []
+
+    if method_req == "multivariate":
+        res = _reconstruct_rhob_multivariate(
+            rhob_arr,
+            good_hole,
+            mv_predictors,
+            ridge_alpha=ridge_alpha,
+            min_train_samples=min_train_samples,
+            rhob_clip=rhob_clip,
+        )
+        if res is None:
+            raise ValueError(
+                "Multivariate RHOB reconstruction requires at least "
+                f"{min_train_samples} good-hole samples with valid predictors (DTC, GR, or RT)."
+            )
+        rhob_syn, predictors_used, qc_metrics = res
+        method_used = "multivariate"
+    elif method_req == "gardner":
+        if dtc_arr is None:
+            raise ValueError(
+                "Gardner RHOB reconstruction requires a DTC/DT sonic curve."
+            )
+        res_g = _reconstruct_rhob_gardner(
+            rhob_arr,
+            good_hole,
+            dtc_arr,
+            min_train_samples=min(10, min_train_samples),
+            rhob_clip=rhob_clip,
+        )
+        if res_g is None:
+            raise ValueError(
+                "No valid DTC samples (35-220 us/ft) for Gardner reconstruction."
+            )
+        rhob_syn, qc_metrics, a_g, b_g, cal_g = res_g
+        predictors_used = ["DTC"]
+        method_used = "gardner"
+        gardner_info = {
+            "gardner_a": round(a_g, 5),
+            "gardner_b": round(b_g, 4),
+            "gardner_calibrated": cal_g,
+        }
+    elif method_req == "den_correction":
+        res_d = _run_den_corr()
+        if res_d is None:
+            raise ValueError(
+                "NPHI + VSH_GR (den_correction) reconstruction requires NPHI and GR/VSH_GR."
+            )
+        rhob_syn, predictors_used, qc_metrics = res_d
+        method_used = "den_correction"
+    else:
+        # Auto hierarchy: Multivariate (DTC/GR/RT) -> Calibrated Gardner -> den_correction
+        chosen = False
+        # Prefer multivariate when DTC is present or >=2 physical predictors exist
+        phys_names = [nm for nm, _ in mv_predictors if nm != "DEPTH"]
+        if len(phys_names) >= 2 or "DTC" in phys_names:
+            res_mv = _reconstruct_rhob_multivariate(
+                rhob_arr,
+                good_hole,
+                mv_predictors,
+                ridge_alpha=ridge_alpha,
+                min_train_samples=min_train_samples,
+                rhob_clip=rhob_clip,
+            )
+            if res_mv is not None:
+                syn_mv, preds_mv, m_mv = res_mv
+                r2_ok = m_mv["r2"] is not None and m_mv["r2"] >= 0.20
+                rmse_ok = m_mv["rmse"] is not None and m_mv["rmse"] <= 0.18
+                covers_bh = (not active_splice.any()) or np.isfinite(
+                    syn_mv[active_splice]
+                ).any()
+                if r2_ok and rmse_ok and covers_bh:
+                    rhob_syn, predictors_used, qc_metrics = syn_mv, preds_mv, m_mv
+                    method_used = "multivariate"
+                    chosen = True
+
+        if not chosen and dtc_arr is not None:
+            res_g = _reconstruct_rhob_gardner(
+                rhob_arr,
+                good_hole,
+                dtc_arr,
+                min_train_samples=min(10, min_train_samples),
+                rhob_clip=rhob_clip,
+            )
+            if res_g is not None:
+                syn_g, m_g, a_g, b_g, cal_g = res_g
+                covers_bh = (not active_splice.any()) or np.isfinite(
+                    syn_g[active_splice]
+                ).any()
+                rmse_ok = m_g["rmse"] is None or m_g["rmse"] <= 0.22
+                if covers_bh and rmse_ok:
+                    rhob_syn, predictors_used, qc_metrics = syn_g, ["DTC"], m_g
+                    method_used = "gardner"
+                    gardner_info = {
+                        "gardner_a": round(a_g, 5),
+                        "gardner_b": round(b_g, 4),
+                        "gardner_calibrated": cal_g,
+                    }
+                    chosen = True
+
+        if not chosen:
+            res_d = _run_den_corr()
+            if res_d is not None:
+                rhob_syn, predictors_used, qc_metrics = res_d
+                method_used = "den_correction"
+                chosen = True
+
+        if not chosen:
+            # Last resort: relax R2 threshold on multivariate if anything fits
+            res_mv = _reconstruct_rhob_multivariate(
+                rhob_arr,
+                good_hole,
+                mv_predictors,
+                ridge_alpha=ridge_alpha,
+                min_train_samples=min(6, min_train_samples),
+                rhob_clip=rhob_clip,
+            )
+            if res_mv is not None:
+                rhob_syn, predictors_used, qc_metrics = res_mv
+                method_used = "multivariate"
+                chosen = True
+
+        if not chosen:
+            raise ValueError(
+                "Unable to reconstruct badhole RHOB: provide DTC, GR+RT, or NPHI+GR/VSH_GR."
+            )
+
+    # Fill any isolated badhole gaps (e.g. missing DTC on a few washout rows) with den_correction
+    gap_filled = 0
+    if active_splice.any() and method_used != "den_correction":
+        missing_bh = active_splice & (~np.isfinite(rhob_syn))
+        if missing_bh.any():
+            res_fb = _run_den_corr()
+            if res_fb is not None:
+                syn_fb = res_fb[0]
+                fill_mask = missing_bh & np.isfinite(syn_fb)
+                if fill_mask.any():
+                    rhob_syn[fill_mask] = syn_fb[fill_mask]
+                    gap_filled = int(fill_mask.sum())
+
+    splice_ok = active_splice & np.isfinite(rhob_syn)
+    rhob_corr = np.where(splice_ok, rhob_syn, rhob_arr)
+    recon_flag = splice_ok.astype(float)
+
+    # Petrophysical guardrail warnings
+    hc_risk_count = 0
+    nphi_washout_risk_count = 0
+    uses_nphi = method_used == "den_correction" or (
+        method_used == "multivariate" and "NPHI" in predictors_used
+    )
+    if uses_nphi and splice_ok.any():
+        # 1. Potential HC/gas sand inside badhole where water-filled NPHI assumption fails
+        hc_risk = np.zeros(n, dtype=bool)
+        if hc_arr is not None:
+            hc_risk |= np.isfinite(hc_arr) & (hc_arr >= 0.5)
+        if rt_arr is not None and good_hole.any():
+            rt_good = rt_arr[good_hole & np.isfinite(rt_arr) & (rt_arr > 0)]
+            if rt_good.size >= 5:
+                rt_thresh = max(10.0, 3.0 * float(np.median(rt_good)))
+                rt_elev = np.isfinite(rt_arr) & (rt_arr >= rt_thresh)
+                if vsh_arr is not None:
+                    rt_elev &= (~np.isfinite(vsh_arr)) | (vsh_arr < 0.45)
+                hc_risk |= rt_elev
+        if nphi_arr is not None and vsh_arr is not None:
+            # Very low NPHI in clean badhole sand can indicate gas excavation
+            hc_risk |= (
+                np.isfinite(nphi_arr)
+                & np.isfinite(vsh_arr)
+                & (vsh_arr < 0.30)
+                & (nphi_arr < 0.08)
+            )
+        hc_risk_count = int((splice_ok & hc_risk).sum())
+        if hc_risk_count > 0:
+            warnings_list.append(
+                f"{hc_risk_count} badhole sample(s) show elevated RT or gas-depressed NPHI; "
+                "NPHI-based RHOB reconstruction can overestimate density (underestimate porosity) in HC zones. "
+                "Prefer Sonic (Gardner) or Multivariate Ridge without NPHI."
+            )
+
+        # 2. Severe washout where NPHI itself may be borehole-inflated
+        wash_risk = np.zeros(n, dtype=bool)
+        if dcali_arr is not None:
+            wash_risk |= np.isfinite(dcali_arr) & (dcali_arr > 4.0)
+        if nphi_arr is not None:
+            wash_risk |= np.isfinite(nphi_arr) & (nphi_arr > 0.42)
+        nphi_washout_risk_count = int((splice_ok & wash_risk).sum())
+        if nphi_washout_risk_count > 0:
+            warnings_list.append(
+                f"{nphi_washout_risk_count} badhole sample(s) have severe washout (DCALI > 4 in or NPHI > 0.42); "
+                "NPHI may be borehole-inflated and propagate high porosity into reconstructed RHOB."
+            )
+
+    if qc_metrics["rmse"] is not None and qc_metrics["rmse"] > 0.12:
+        warnings_list.append(
+            f"Good-hole blind validation RMSE is elevated ({qc_metrics['rmse']:.3f} g/cc); "
+            "inspect RHOB_SYN vs RHOB in gauge hole before relying on reconstructed intervals."
+        )
+    if qc_metrics["r2"] is not None and qc_metrics["r2"] < 0.30:
+        warnings_list.append(
+            f"Good-hole blind validation R² is low ({qc_metrics['r2']:.2f}); "
+            "consider switching reconstruction method or using 'Ignore / Nullify' for severe washouts."
+        )
+
+    valid_rhob_n = int((np.isfinite(rhob_arr) | splice_ok).sum())
+    n_recon = int(splice_ok.sum())
+    delta_ok = splice_ok & np.isfinite(rhob_arr)
+    if delta_ok.any():
+        drhob = rhob_corr[delta_ok] - rhob_arr[delta_ok]
+        mean_drhob = round(float(np.mean(drhob)), 4)
+        mean_abs_drhob = round(float(np.mean(np.abs(drhob))), 4)
+    else:
+        mean_drhob = 0.0
+        mean_abs_drhob = 0.0
+
+    summary = {
+        "method_requested": method_req,
+        "method_used": method_used,
+        "predictors_used": predictors_used,
+        "reconstructed_count": n_recon,
+        "badhole_count": int(active_splice.sum()),
+        "valid_count": valid_rhob_n,
+        "reconstructed_pct": round((n_recon / valid_rhob_n) * 100.0, 1)
+        if valid_rhob_n > 0
+        else 0.0,
+        "good_hole_count": int(good_hole.sum()),
+        "good_hole_rmse": qc_metrics["rmse"],
+        "good_hole_mae": qc_metrics["mae"],
+        "good_hole_r2": qc_metrics["r2"],
+        "good_hole_bias": qc_metrics["bias"],
+        "mean_drhob": mean_drhob,
+        "mean_abs_drhob": mean_abs_drhob,
+        "gap_filled_with_den_corr": gap_filled,
+        "hc_risk_count": hc_risk_count,
+        "nphi_washout_risk_count": nphi_washout_risk_count,
+        "warnings": warnings_list,
+        **gardner_info,
+    }
+    return rhob_corr, rhob_syn, recon_flag, summary
 
 
 def quick_qc(well_data, return_fig=False):
@@ -1203,6 +2012,8 @@ def normalize_by_zone(
         return_report (bool, optional): If True, returns `(normalized_df, report_df)`
             containing per-well, per-zone, per-log shift, scale, and quantile diagnostics.
             Defaults to False.
+        exclude_badhole (bool, optional): If True, excludes rows flagged by `BADHOLE` when
+            computing zone quantile/histogram statistics. Defaults to False.
 
     Returns:
         pd.DataFrame | tuple[pd.DataFrame, pd.DataFrame]: A copy of `df` with normalized
@@ -1391,12 +2202,352 @@ def normalize_by_zone(
 stratigraphic_normalization = normalize_by_zone
 
 
+_NON_CONDUCTIVE_MUD_TOKENS = (
+    "OBM",
+    "SOBM",
+    "SBM",
+    "OIL",
+    "SYNTHETIC",
+    "INVERT",
+    "AIR",
+    "FOAM",
+    "GAS",
+    "MIST",
+)
+
+
+def is_conductive_mud(mud_type: str | None) -> bool:
+    """Return True unless ``mud_type`` explicitly indicates a non-conductive mud (OBM/SBM/air)."""
+    if mud_type is None:
+        return True
+    norm = str(mud_type).strip().upper()
+    if not norm:
+        return True
+    if any(tok in norm for tok in ("WBM", "WATER", "BRINE", "FRESH", "KCL", "POLYMER")):
+        return True
+    return not any(tok in norm for tok in _NON_CONDUCTIVE_MUD_TOKENS)
+
+
+def sp_baseline_shift(
+    sp,
+    depth=None,
+    shale_mask=None,
+    method: str = "linear",
+    polarity: str = "normal",
+    percentile: float = 90.0,
+    window: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Remove shale-baseline drift from a Spontaneous Potential (SP) curve.
+
+    Shifts the SP curve so the impermeable shale baseline sits at 0 mV, returning
+    ``(sp_norm, sp_baseline)``. In standard water-based mud wells where mud filtrate
+    is fresher than formation water (``polarity='normal'``), permeable sands deflect
+    negatively relative to the shale baseline.
+
+    Args:
+        sp (array-like): Raw SP log in millivolts (mV).
+        depth (array-like, optional): Depth array matching ``sp``. Uses sample index if omitted.
+        shale_mask (array-like of bool, optional): Boolean mask marking shale intervals.
+            When provided, the baseline is fitted directly to the shale samples (works
+            for both normal and reversed SP polarity).
+        method (str, optional): Baseline model: ``'linear'`` (default, removes linear depth
+            drift), ``'constant'`` (single shale baseline shift), or ``'piecewise'``
+            (rolling shale envelope to track run-to-run step shifts / nonlinear drift).
+        polarity (str, optional): ``'normal'`` (Rmf > Rw, negative sand deflection; shale at
+            upper envelope) or ``'reversed'`` (Rmf < Rw, positive sand deflection; shale at
+            lower envelope). Ignored when ``shale_mask`` is supplied. Defaults to ``'normal'``.
+        percentile (float, optional): Shale-envelope percentile in ``(50, 100]`` used when
+            ``shale_mask`` is None. Defaults to 90.0.
+        window (int, optional): Rolling window length (samples) for ``method='piecewise'``.
+            Auto-selected from curve length when omitted.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: ``(sp_norm, sp_baseline)`` arrays in mV.
+    """
+    sp_arr = np.asarray(sp, dtype=float).ravel()
+    n = sp_arr.size
+    if n == 0:
+        return np.array([], dtype=float), np.array([], dtype=float)
+
+    method_l = (method or "linear").strip().lower()
+    if method_l not in ("constant", "linear", "piecewise"):
+        raise ValueError(
+            f"Unsupported method '{method}'. Choose from 'constant', 'linear', or 'piecewise'."
+        )
+    polarity_l = (polarity or "normal").strip().lower()
+    if polarity_l not in ("normal", "reversed"):
+        raise ValueError(
+            f"Unsupported polarity '{polarity}'. Choose from 'normal' or 'reversed'."
+        )
+    if not (50.0 < float(percentile) <= 100.0):
+        raise ValueError(f"percentile must be in (50, 100], got {percentile}.")
+
+    if depth is None:
+        z_arr = np.arange(n, dtype=float)
+    else:
+        z_arr = np.asarray(depth, dtype=float).ravel()
+        if z_arr.size != n:
+            raise ValueError("depth must have the same length as sp.")
+
+    valid = np.isfinite(sp_arr) & np.isfinite(z_arr)
+    if not np.any(valid):
+        nan_arr = np.full(n, np.nan, dtype=float)
+        return nan_arr.copy(), nan_arr
+
+    q_pct = float(percentile) if polarity_l == "normal" else (100.0 - float(percentile))
+
+    shale_valid = None
+    if shale_mask is not None:
+        sm = np.asarray(shale_mask, dtype=bool).ravel()
+        if sm.size != n:
+            raise ValueError("shale_mask must have the same length as sp.")
+        shale_valid = valid & sm
+
+    if method_l == "constant":
+        if shale_valid is not None and np.any(shale_valid):
+            base_val = float(np.nanmedian(sp_arr[shale_valid]))
+        else:
+            base_val = float(np.nanpercentile(sp_arr[valid], q_pct))
+        sp_baseline = np.full(n, base_val, dtype=float)
+    elif method_l == "linear":
+        if shale_valid is not None and int(np.sum(shale_valid)) >= 2:
+            z_fit = z_arr[shale_valid]
+            y_fit = sp_arr[shale_valid]
+            # Mild outlier rejection on shale points to ignore isolated spikes
+            if y_fit.size >= 6:
+                med = float(np.median(y_fit))
+                mad = float(np.median(np.abs(y_fit - med)))
+                if mad > 1e-6:
+                    keep = np.abs(y_fit - med) <= 3.5 * 1.4826 * mad
+                    if int(np.sum(keep)) >= 2:
+                        z_fit = z_fit[keep]
+                        y_fit = y_fit[keep]
+        else:
+            order = np.argsort(z_arr[valid])
+            z_ord = z_arr[valid][order]
+            y_ord = sp_arr[valid][order]
+            n_valid = y_ord.size
+            if n_valid < 4:
+                z_fit = z_ord
+                y_fit = y_ord
+            else:
+                n_bins = min(max(n_valid // 25, 4), 20)
+                n_bins = min(n_bins, max(n_valid // 2, 2))
+                splits = np.array_split(np.arange(n_valid), n_bins)
+                z_anchors = []
+                y_anchors = []
+                for idx in splits:
+                    if idx.size == 0:
+                        continue
+                    z_anchors.append(float(np.median(z_ord[idx])))
+                    y_anchors.append(float(np.percentile(y_ord[idx], q_pct)))
+                z_fit = np.asarray(z_anchors, dtype=float)
+                y_fit = np.asarray(y_anchors, dtype=float)
+
+        if z_fit.size >= 2 and (np.max(z_fit) - np.min(z_fit)) > 1e-9:
+            slope, intercept = np.polyfit(z_fit, y_fit, 1)
+            # When shale_mask was not provided, reject pure-sand bins that sit far
+            # inside the sand deflection side of the shale envelope and refit.
+            if shale_valid is None and z_fit.size >= 4:
+                for _ in range(3):
+                    resid = y_fit - (slope * z_fit + intercept)
+                    scale = float(np.median(np.abs(resid))) * 1.4826
+                    thresh = max(5.0, 2.5 * scale)
+                    if polarity_l == "normal":
+                        keep = resid >= -thresh
+                    else:
+                        keep = resid <= thresh
+                    if int(np.sum(keep)) >= 2 and int(np.sum(keep)) < z_fit.size:
+                        z_fit = z_fit[keep]
+                        y_fit = y_fit[keep]
+                        if (np.max(z_fit) - np.min(z_fit)) > 1e-9:
+                            slope, intercept = np.polyfit(z_fit, y_fit, 1)
+                    else:
+                        break
+            sp_baseline = slope * z_arr + intercept
+        else:
+            base_val = float(np.nanmedian(y_fit)) if y_fit.size else 0.0
+            sp_baseline = np.full(n, base_val, dtype=float)
+    else:
+        # method_l == "piecewise": rolling shale envelope tracks nonlinear / step drift
+        win = int(window) if window is not None else max(21, min(201, (n // 5) | 1))
+        win = max(3, min(win, n))
+        if shale_valid is not None and int(np.sum(shale_valid)) >= 2:
+            shale_s = pd.Series(np.where(shale_valid, sp_arr, np.nan))
+            roll = shale_s.rolling(win, center=True, min_periods=1).median()
+            sp_baseline = roll.interpolate(limit_direction="both").to_numpy(dtype=float)
+        else:
+            sp_s = pd.Series(sp_arr)
+            roll = sp_s.rolling(win, center=True, min_periods=1).quantile(q_pct / 100.0)
+            sp_baseline = roll.interpolate(limit_direction="both").to_numpy(dtype=float)
+
+    sp_norm = np.where(np.isfinite(sp_arr), sp_arr - sp_baseline, np.nan)
+    return sp_norm, sp_baseline
+
+
+def assess_sp_qc(
+    sp,
+    depth=None,
+    mud_type: str | None = None,
+    rmf: float | None = None,
+    shale_mask=None,
+    polarity: str = "normal",
+    min_deflection_mv: float = 10.0,
+    spike_tol_mv: float = 35.0,
+    flatline_window: int = 15,
+) -> dict:
+    """Assess Spontaneous Potential (SP) curve quality and applicability for Rw / Vsh.
+
+    Flags the primary SP limitations:
+    - Non-conductive mud systems (OBM / SOBM / SBM / air-drilled holes)
+    - Weak salinity contrast (``Rmf ≈ Rw``, flat SP deflection < ``min_deflection_mv``)
+    - Flatlines / dead electrode and electrical spikes (e.g., rig welding / stray currents)
+    - Missing mud filtrate resistivity (``rmf``) required for quantitative Rw estimation
+
+    Args:
+        sp (array-like): SP log in millivolts (mV).
+        depth (array-like, optional): Depth array matching ``sp``.
+        mud_type (str, optional): Drilling mud type (e.g., ``'WBM'``, ``'OBM'``, ``'SBM'``).
+        rmf (float, optional): Mud filtrate resistivity in ohm.m (checked for Rw usability).
+        shale_mask (array-like of bool, optional): Optional shale mask for baseline detrending.
+        polarity (str, optional): ``'normal'`` or ``'reversed'``. Defaults to ``'normal'``.
+        min_deflection_mv (float, optional): Minimum |SSP| deflection in mV to confirm
+            usable salinity contrast. Defaults to 10.0.
+        spike_tol_mv (float, optional): Absolute deviation tolerance (mV) for spike detection.
+            Defaults to 35.0.
+        flatline_window (int, optional): Minimum constant-sample run for flatline detection.
+            Defaults to 15.
+
+    Returns:
+        dict: Diagnostic summary with ``usable``, ``usable_for_vsh``, ``usable_for_rw``,
+        ``mud_compatible``, ``has_rmf``, ``valid_fraction``, ``flatline_fraction``,
+        ``spike_count``, ``estimated_ssp_mv``, ``sp_span_mv``, ``weak_salinity_contrast``,
+        and ``warnings``.
+    """
+    sp_arr = np.asarray(sp, dtype=float).ravel()
+    n = sp_arr.size
+    warnings_list: list[str] = []
+
+    mud_ok = is_conductive_mud(mud_type)
+    if not mud_ok:
+        warnings_list.append(
+            f"Non-conductive mud type ('{mud_type}'): SP requires conductive water-based mud."
+        )
+
+    has_rmf = rmf is not None and np.isfinite(rmf) and float(rmf) > 0.0
+    if not has_rmf:
+        warnings_list.append(
+            "Valid RMF not provided: SP can still be used for qualitative/Vsh checks, but Rw estimation requires RMF."
+        )
+
+    if n == 0:
+        warnings_list.append("SP curve is empty.")
+        return {
+            "usable": False,
+            "usable_for_vsh": False,
+            "usable_for_rw": False,
+            "mud_compatible": mud_ok,
+            "has_rmf": has_rmf,
+            "valid_fraction": 0.0,
+            "flatline_fraction": 0.0,
+            "spike_count": 0,
+            "estimated_ssp_mv": None,
+            "sp_span_mv": 0.0,
+            "weak_salinity_contrast": True,
+            "warnings": warnings_list,
+        }
+
+    valid = np.isfinite(sp_arr)
+    valid_fraction = float(np.mean(valid))
+    if valid_fraction < 0.1:
+        warnings_list.append(
+            f"SP curve has insufficient valid coverage ({valid_fraction * 100:.1f}%)."
+        )
+
+    flat_mask = detect_flatline(sp_arr, window=max(2, int(flatline_window)))
+    spike_mask = detect_spikes(sp_arr, tol=float(spike_tol_mv))
+    flatline_fraction = float(np.mean(flat_mask)) if n > 0 else 0.0
+    spike_count = int(np.sum(spike_mask))
+
+    if spike_count > 0:
+        warnings_list.append(
+            f"Detected {spike_count} erratic SP spike(s) (possible rig electrical interference or magnetized tool)."
+        )
+
+    estimated_ssp_mv: float | None = None
+    sp_span_mv = 0.0
+    weak_contrast = True
+
+    if np.any(valid):
+        sp_norm, _ = sp_baseline_shift(
+            sp_arr,
+            depth=depth,
+            shale_mask=shale_mask,
+            method="linear",
+            polarity=polarity,
+        )
+        norm_valid = sp_norm[np.isfinite(sp_norm)]
+        if norm_valid.size > 0:
+            p05 = float(np.percentile(norm_valid, 5))
+            p95 = float(np.percentile(norm_valid, 95))
+            sp_span_mv = float(max(0.0, p95 - p05))
+            polarity_l = (polarity or "normal").strip().lower()
+            estimated_ssp_mv = p05 if polarity_l == "normal" else p95
+            weak_contrast = abs(estimated_ssp_mv) < float(
+                min_deflection_mv
+            ) and sp_span_mv < float(min_deflection_mv)
+            if weak_contrast:
+                warnings_list.append(
+                    f"Weak SP deflection ({estimated_ssp_mv:.1f} mV, span {sp_span_mv:.1f} mV < {min_deflection_mv:.1f} mV): "
+                    "salinity contrast between Rmf and Rw may be too small (Rmf ≈ Rw)."
+                )
+            elif (
+                polarity_l == "normal"
+                and abs(p95) > 2.0 * max(abs(p05), 1.0)
+                and p95 > float(min_deflection_mv)
+            ):
+                warnings_list.append(
+                    f"Dominant positive SP deflection (+{p95:.1f} mV) detected under normal polarity: "
+                    "check for reversed SP (salt-saturated mud, Rmf < Rw)."
+                )
+
+    is_dead_flatline = bool(
+        flatline_fraction >= 0.8 and (weak_contrast or sp_span_mv < 1e-6)
+    )
+    if is_dead_flatline:
+        warnings_list.append(
+            f"SP curve is flatlined across {flatline_fraction * 100:.1f}% of samples (possible dead electrode or OBM)."
+        )
+
+    usable = bool(
+        mud_ok and valid_fraction >= 0.1 and not is_dead_flatline and not weak_contrast
+    )
+    return {
+        "usable": usable,
+        "usable_for_vsh": usable,
+        "usable_for_rw": bool(usable and has_rmf),
+        "mud_compatible": mud_ok,
+        "has_rmf": has_rmf,
+        "valid_fraction": round(valid_fraction, 4),
+        "flatline_fraction": round(flatline_fraction, 4),
+        "spike_count": spike_count,
+        "estimated_ssp_mv": round(estimated_ssp_mv, 2)
+        if estimated_ssp_mv is not None
+        else None,
+        "sp_span_mv": round(sp_span_mv, 2),
+        "weak_salinity_contrast": weak_contrast,
+        "warnings": warnings_list,
+    }
+
+
 # Environmental / borehole corrections live in ``quick_pp.borehole_corrections``;
 # re-exported here for backward compatibility.
 from quick_pp.borehole_corrections import (  # noqa: E402, F401
     ENV_QC_REASON_BITS,
     ENV_QC_STATUS,
+    K_FRACTION_IN_KCL,
     TOOL_PROFILES,
+    VENDOR_CORRECTED_MNEMONICS,
     ToolProfile,
     apply_environmental_corrections,
     classify_invasion_profile,
@@ -1405,10 +2556,16 @@ from quick_pp.borehole_corrections import (  # noqa: E402, F401
     detect_flatline,
     detect_sonic_cycle_skip,
     detect_spikes,
+    detect_vendor_corrected_curves,
     get_tool_profile,
     gr_borehole_correction,
     invert_invasion_profile,
     nphi_environmental_correction,
+    nphi_matrix_conversion,
     resistivity_borehole_correction,
     resistivity_invasion_correction,
+)
+from quick_pp.depth_alignment import (  # noqa: E402, F401
+    apply_depth_alignment,
+    evaluate_depth_alignment,
 )

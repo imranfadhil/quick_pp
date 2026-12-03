@@ -71,6 +71,8 @@ export const PETRO_COLORS = {
 	rt: '#DC2626',
 	rm: '#2563EB',
 	rs: '#0D9488',
+	rxo: '#D97706',
+	rxoEst: '#B45309',
 	rmed: '#2563EB',
 	rshal: '#0D9488',
 	rtMod: '#9333EA',
@@ -491,6 +493,42 @@ export const STANDARD_CURVE_META: Record<string, CurveMeta> = {
 		color: PETRO_COLORS.rs,
 		logScale: true
 	},
+	RXO: {
+		mnemonic: 'RXO',
+		label: 'Flushed-Zone Resistivity',
+		unit: 'ohm.m',
+		min: 0.2,
+		max: 2000,
+		color: PETRO_COLORS.rxo,
+		logScale: true
+	},
+	RXOZ: {
+		mnemonic: 'RXOZ',
+		label: 'Flushed-Zone Resistivity',
+		unit: 'ohm.m',
+		min: 0.2,
+		max: 2000,
+		color: PETRO_COLORS.rxo,
+		logScale: true
+	},
+	MSFL: {
+		mnemonic: 'MSFL',
+		label: 'Micro-Spherically Focused Resistivity',
+		unit: 'ohm.m',
+		min: 0.2,
+		max: 2000,
+		color: PETRO_COLORS.rxo,
+		logScale: true
+	},
+	RXO_EST: {
+		mnemonic: 'RXO_EST',
+		label: 'Inverted Flushed-Zone Resistivity',
+		unit: 'ohm.m',
+		min: 0.2,
+		max: 2000,
+		color: PETRO_COLORS.rxoEst,
+		logScale: true
+	},
 	RMED: {
 		mnemonic: 'RMED',
 		label: 'Medium Resistivity',
@@ -579,6 +617,8 @@ export const STANDARD_CURVE_META: Record<string, CurveMeta> = {
 	PHIT: { mnemonic: 'PHIT', label: 'Total Porosity', unit: 'v/v', min: 0, max: 0.4, color: PETRO_COLORS.phit, reversed: true },
 	PHIE: { mnemonic: 'PHIE', label: 'Effective Porosity', unit: 'v/v', min: 0, max: 0.4, color: PETRO_COLORS.phie, reversed: true },
 	PHID: { mnemonic: 'PHID', label: 'Density Porosity', unit: 'v/v', min: 0, max: 0.4, color: PETRO_COLORS.phid, reversed: true },
+	PHIS: { mnemonic: 'PHIS', label: 'Sonic Porosity', unit: 'v/v', min: 0, max: 0.4, color: PETRO_COLORS.dt, reversed: true },
+	PHI_VUG: { mnemonic: 'PHI_VUG', label: 'Secondary / Vug Porosity', unit: 'v/v', min: 0, max: 0.25, color: '#9333EA', reversed: true },
 	PHID_RAW_100: { mnemonic: 'PHID_RAW_100', label: 'Density Porosity (rho_fl = 1.0)', unit: 'v/v', min: 0, max: 0.4, color: '#94A3B8', reversed: true },
 	RHO_FL: { mnemonic: 'RHO_FL', label: 'Apparent Fluid Density', unit: 'g/cc', min: 0.5, max: 1.2, color: PETRO_COLORS.rhoFl },
 	RHO_MF: { mnemonic: 'RHO_MF', label: 'Mud Filtrate Density', unit: 'g/cc', min: 0.5, max: 1.2, color: PETRO_COLORS.rhoMf },

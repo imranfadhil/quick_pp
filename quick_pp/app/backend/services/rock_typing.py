@@ -17,22 +17,65 @@ from quick_pp.app.backend.utils.utils import sanitize_list
 router = APIRouter(prefix="/database/projects/{project_id}", tags=["Rock Typing"])
 
 
+def _resolve_vsh_series(
+    df: pd.DataFrame, index: pd.Index, vsh_curve: str = "auto"
+) -> Tuple[pd.Series, str]:
+    """Resolve shale/clay volume fraction series in [0, 1] and report resolved curve name."""
+    pref = str(vsh_curve or "auto").strip().upper()
+    default_order = ("VSHALE", "VSH", "VSH_GR", "VSH_DN", "VSH_TS", "VCLAY", "VCL")
+    if pref in ("VCLAY", "VCL"):
+        cand_order = ("VCLAY", "VCL", "VSHALE", "VSH", "VSH_GR", "VSH_DN", "VSH_TS")
+    elif pref == "VSH_GR":
+        cand_order = ("VSH_GR", "VSHALE", "VSH", "VSH_DN", "VSH_TS", "VCLAY", "VCL")
+    elif pref == "VSH_DN":
+        cand_order = ("VSH_DN", "VSHALE", "VSH", "VSH_GR", "VSH_TS", "VCLAY", "VCL")
+    elif pref in ("VSHALE", "VSH"):
+        cand_order = ("VSHALE", "VSH", "VSH_GR", "VSH_DN", "VSH_TS", "VCLAY", "VCL")
+    else:
+        cand_order = default_order
+
+    vsh_s = pd.Series(np.nan, index=index, dtype=float)
+    primary_lbl = "VSHALE" if pref == "AUTO" else pref
+    for vcol in cand_order:
+        if vcol in df.columns:
+            vs_cand = pd.to_numeric(df.loc[index, vcol], errors="coerce")
+            valid_vs = vs_cand.dropna()
+            if not valid_vs.empty:
+                if float(valid_vs.quantile(0.98)) > 1.5:
+                    vs_cand = vs_cand / 100.0
+                primary_lbl = vcol
+                vsh_s = vs_cand.clip(0.0, 1.0)
+                break
+    if vsh_s.isna().all() and "VCLAY" in df.columns and "VSILT" in df.columns:
+        vcl_c = pd.to_numeric(df.loc[index, "VCLAY"], errors="coerce")
+        vsl_c = pd.to_numeric(df.loc[index, "VSILT"], errors="coerce")
+        vsh_s = (vcl_c.fillna(0.0) + vsl_c.fillna(0.0)).clip(0.0, 1.0)
+        vsh_s.loc[vcl_c.isna() & vsl_c.isna()] = np.nan
+        primary_lbl = "VCLAY+VSILT"
+    return vsh_s, primary_lbl
+
+
 def _compute_fzi_data_sync(
     project_id: int,
     dt_matrix: float = 47.6,
     dt_fluid: float = 189.0,
     data_source: str = "auto",
+    vsh_curve: str = "auto",
+    log_poro_curve: str = "PHIE",
 ) -> dict:
     """Helper to compute FZI / rock typing data (including sonic & secondary porosity if available) synchronously.
 
     data_source:
         - 'core': strictly Core Data (CPORE & CPERM)
-        - 'log': strictly Calculated Logs (PHIT & PERM)
+        - 'log': strictly Calculated Logs (PHIE & PERM by default, or PHIT & PERM when log_poro_curve='PHIT')
         - 'auto': combined fallback across available columns
     """
     src_norm = str(data_source or "auto").strip().lower()
     if src_norm not in ("core", "log", "auto"):
         src_norm = "auto"
+    poro_pref = (
+        "PHIT" if str(log_poro_curve or "PHIE").strip().upper() == "PHIT" else "PHIE"
+    )
 
     with get_db() as session:
         proj = db_objects.Project.load(session, project_id=project_id)
@@ -49,9 +92,14 @@ def _compute_fzi_data_sync(
     phis_list = []
     phi_sec_list = []
     vsh_list = []
+    nphi_list = []
+    rhob_list = []
+    vsh_labels_seen = []
+    poro_labels_seen = []
     coal_flags_list = []
     zones_list = []
     rock_flags_list = []
+    facies_list = []
     sonic_wells = []
     tvd_wells = []
     no_tvd_wells = []
@@ -63,13 +111,20 @@ def _compute_fzi_data_sync(
         poro_candidates = ("CPORE", "CORE_POR")
         perm_candidates = ("CPERM", "CORE_PERM")
     elif src_norm == "log":
-        poro_candidates = ("PHIT", "PHIE", "POROSITY", "POR")
-        perm_candidates = ("PERM", "KLOGH", "PERMEABILITY", "K", "PERM_TRANS")
+        poro_candidates = (
+            ("PHIT", "PHIE", "POROSITY", "POR")
+            if poro_pref == "PHIT"
+            else ("PHIE", "PHIT", "POROSITY", "POR")
+        )
+        perm_candidates = ("PERM", "KLOGH", "PERMEABILITY", "K")
     else:
-        poro_candidates = ("PHIT", "PHIE", "CPORE", "POROSITY", "POR", "CORE_POR")
+        poro_candidates = (
+            ("PHIT", "PHIE", "CPORE", "POROSITY", "POR", "CORE_POR")
+            if poro_pref == "PHIT"
+            else ("PHIE", "PHIT", "CPORE", "POROSITY", "POR", "CORE_POR")
+        )
         perm_candidates = (
             "PERM",
-            "PERM_TRANS",
             "KLOGH",
             "PERMEABILITY",
             "K",
@@ -83,15 +138,53 @@ def _compute_fzi_data_sync(
             continue
         any_non_empty_well = True
         available_cols.update(df.columns)
-        if any(
-            col in df.columns and df[col].notna().any() for col in perm_candidates
-        ):
+        if any(col in df.columns and df[col].notna().any() for col in perm_candidates):
             any_real_perm = True
         loaded_wells.append((well_name, df))
 
+    litho_endpoints_found: Optional[dict] = None
     with get_db() as session:
         proj = db_objects.Project.load(session, project_id=project_id)
         for well_name, df in loaded_wells:
+            if litho_endpoints_found is None:
+                try:
+                    w_obj = proj.get_well(well_name)
+                    orm_w = getattr(w_obj, "_orm_well", w_obj)
+                    cfg = dict(getattr(orm_w, "config_data", None) or {})
+                    if not cfg and hasattr(w_obj, "config"):
+                        cfg = dict(getattr(w_obj.config, "__dict__", None) or {})
+                    if isinstance(cfg, dict) and (
+                        cfg.get("dry_sand_point") or cfg.get("dry_clay_point")
+                    ):
+                        litho_endpoints_found = {
+                            "model": str(cfg.get("litho_model_key") or "ssc").lower(),
+                            "dry_sand_point": (
+                                list(cfg["dry_sand_point"])
+                                if cfg.get("dry_sand_point") is not None
+                                else None
+                            ),
+                            "dry_silt_point": (
+                                list(cfg["dry_silt_point"])
+                                if cfg.get("dry_silt_point") is not None
+                                else None
+                            ),
+                            "dry_clay_point": (
+                                list(cfg["dry_clay_point"])
+                                if cfg.get("dry_clay_point") is not None
+                                else None
+                            ),
+                            "fluid_point": (
+                                list(cfg["fluid_point"])
+                                if cfg.get("fluid_point") is not None
+                                else None
+                            ),
+                            "silt_line_angle": cfg.get("silt_line_angle"),
+                            "use_hc_corrected": bool(
+                                cfg.get("use_hc_corrected", False)
+                            ),
+                        }
+                except Exception:
+                    pass
 
             # Load ancillary data (formation tops)
             try:
@@ -174,15 +267,19 @@ def _compute_fzi_data_sync(
                         phit_col = "_EST_PHIT"
                     elif "NPHI" in df.columns and df["NPHI"].notna().any():
                         df = df.copy()
-                        df["_EST_PHIT"] = pd.to_numeric(df["NPHI"], errors="coerce").clip(
-                            0.001, 0.45
-                        )
+                        df["_EST_PHIT"] = pd.to_numeric(
+                            df["NPHI"], errors="coerce"
+                        ).clip(0.001, 0.45)
                         phit_col = "_EST_PHIT"
 
                 if phit_col and not perm_col and not any_real_perm:
-                    phit_s = pd.to_numeric(df[phit_col], errors="coerce").clip(0.001, 0.45)
+                    phit_s = pd.to_numeric(df[phit_col], errors="coerce").clip(
+                        0.001, 0.45
+                    )
                     df = df.copy()
-                    df["_EST_PERM"] = (10.0 ** (14.0 * phit_s - 1.5)).clip(0.001, 10000.0)
+                    df["_EST_PERM"] = (10.0 ** (14.0 * phit_s - 1.5)).clip(
+                        0.001, 10000.0
+                    )
                     perm_col = "_EST_PERM"
 
             if not phit_col or not perm_col:
@@ -190,14 +287,38 @@ def _compute_fzi_data_sync(
 
             cpore_s = pd.to_numeric(df[phit_col], errors="coerce")
             cpore_s = cpore_s.where(cpore_s > 0, np.nan)
+            # Do not backfill zero/null PHIE shale points with PHIT (or vice versa) when the primary log curve exists
+            other_log_phi = (
+                "PHIT"
+                if phit_col == "PHIE"
+                else ("PHIE" if phit_col == "PHIT" else None)
+            )
             for fallback_pcol in poro_candidates:
-                if fallback_pcol != phit_col and fallback_pcol in df.columns:
+                if (
+                    fallback_pcol != phit_col
+                    and fallback_pcol != other_log_phi
+                    and fallback_pcol in df.columns
+                ):
                     fp_s = pd.to_numeric(df[fallback_pcol], errors="coerce")
                     fp_s = fp_s.where(fp_s > 0, np.nan)
                     cpore_s = cpore_s.combine_first(fp_s)
             if cpore_s.notna().any() and float(cpore_s.median()) > 1.0:
                 cpore_s = cpore_s / 100.0
             cpore = cpore_s.dropna()
+            if len(cpore) > 0:
+                resolved_col_lbl = (
+                    "CPORE"
+                    if phit_col in ("CPORE", "CORE_POR")
+                    else (
+                        "PHIE"
+                        if phit_col == "PHIE"
+                        else (
+                            "PHIT" if phit_col in ("PHIT", "_EST_PHIT") else poro_pref
+                        )
+                    )
+                )
+                if resolved_col_lbl not in poro_labels_seen:
+                    poro_labels_seen.append(resolved_col_lbl)
 
             cperm_s = pd.to_numeric(df[perm_col], errors="coerce")
             cperm_s = cperm_s.where(cperm_s > 0, np.nan)
@@ -298,7 +419,8 @@ def _compute_fzi_data_sync(
                         "DEPT_TVD",
                         "DEPTH_TVD",
                     )
-                    if c in df.columns and pd.to_numeric(df[c], errors="coerce").notna().sum() >= 2
+                    if c in df.columns
+                    and pd.to_numeric(df[c], errors="coerce").notna().sum() >= 2
                 ),
                 None,
             )
@@ -317,27 +439,56 @@ def _compute_fzi_data_sync(
             else:
                 zones = ["Unknown"] * len(cpore)
 
-            # Resolve Vshale/Vclay and Coal/Non-Reservoir flags at common_index
-            vsh_s = pd.Series(np.nan, index=common_index, dtype=float)
-            for vcol in ("VSHALE", "VSH", "VSH_GR", "VSH_DN", "VSH_TS", "VCLAY", "VCL"):
-                if vcol in df.columns:
-                    vs_cand = pd.to_numeric(df.loc[common_index, vcol], errors="coerce")
-                    if vs_cand.notna().any():
-                        vsh_s = vsh_s.combine_first(vs_cand.clip(0.0, 1.0))
-            if (
-                vsh_s.isna().all()
-                and "VCLAY" in df.columns
-                and "VSILT" in df.columns
+            # Resolve Vshale/Vclay, NPHI/RHOB, and Coal/Non-Reservoir flags at common_index
+            vsh_s, vsh_lbl_w = _resolve_vsh_series(
+                df, common_index, vsh_curve=vsh_curve
+            )
+            if vsh_s.notna().any() and vsh_lbl_w not in vsh_labels_seen:
+                vsh_labels_seen.append(vsh_lbl_w)
+
+            nphi_s = pd.Series(np.nan, index=common_index, dtype=float)
+            for ncol in (
+                "NPHI_HC",
+                "NPHI_ENV_CORR",
+                "NPHI_NORM",
+                "NPHI",
+                "TNPH",
+                "NPOR",
+                "PHIN",
+                "CNCF",
             ):
-                vcl_c = pd.to_numeric(df.loc[common_index, "VCLAY"], errors="coerce")
-                vsl_c = pd.to_numeric(df.loc[common_index, "VSILT"], errors="coerce")
-                vsh_s = (vcl_c.fillna(0.0) + vsl_c.fillna(0.0)).clip(0.0, 1.0)
-                vsh_s.loc[vcl_c.isna() & vsl_c.isna()] = np.nan
+                if ncol in df.columns:
+                    nc_s = pd.to_numeric(df.loc[common_index, ncol], errors="coerce")
+                    valid_nc = nc_s.dropna()
+                    if not valid_nc.empty:
+                        if float(valid_nc.quantile(0.98)) > 1.5:
+                            nc_s = nc_s / 100.0
+                        nphi_s = nc_s
+                        break
+
+            rhob_s = pd.Series(np.nan, index=common_index, dtype=float)
+            for rcol in (
+                "RHOB_HC",
+                "RHOB_DEN_CORR",
+                "RHOB_ENV_CORR",
+                "RHOB_NORM",
+                "RHOB",
+                "RHOZ",
+                "DEN",
+                "ZDEN",
+            ):
+                if rcol in df.columns:
+                    rc_s = pd.to_numeric(df.loc[common_index, rcol], errors="coerce")
+                    if rc_s.notna().any():
+                        rhob_s = rc_s
+                        break
 
             coal_s = pd.Series(0, index=common_index, dtype=int)
             for ccol in ("COAL_FLAG", "VCOAL"):
                 if ccol in df.columns:
-                    cs = pd.to_numeric(df.loc[common_index, ccol], errors="coerce").fillna(0.0)
+                    cs = pd.to_numeric(
+                        df.loc[common_index, ccol], errors="coerce"
+                    ).fillna(0.0)
                     coal_s = np.maximum(coal_s, (cs >= 0.5).astype(int))
             if "RES_FLAG" in df.columns:
                 res_s = pd.to_numeric(df.loc[common_index, "RES_FLAG"], errors="coerce")
@@ -364,6 +515,22 @@ def _compute_fzi_data_sync(
             else:
                 rock_flags = [None] * len(cpore)
 
+            if "CORE_FACIES" in df.columns:
+                raw_fac_vals = df.loc[common_index, "CORE_FACIES"].tolist()
+                facies_vals = []
+                for fv in raw_fac_vals:
+                    if fv is not None and not pd.isna(fv):
+                        f_str = str(fv).strip()
+                        facies_vals.append(
+                            f_str
+                            if f_str and f_str.lower() not in ("nan", "none")
+                            else None
+                        )
+                    else:
+                        facies_vals.append(None)
+            else:
+                facies_vals = [None] * len(cpore)
+
             well_names.extend([well_name] * len(cpore))
             depths_list.extend(depths.tolist())
             tvd_list.append(tvd_s)
@@ -372,9 +539,12 @@ def _compute_fzi_data_sync(
             phis_list.append(phis_s)
             phi_sec_list.append(phi_sec_s)
             vsh_list.append(vsh_s)
+            nphi_list.append(nphi_s)
+            rhob_list.append(rhob_s)
             coal_flags_list.extend(coal_s.tolist())
             zones_list.extend(zones)
             rock_flags_list.extend(rock_flags)
+            facies_list.extend(facies_vals)
 
         if not any_non_empty_well:
             raise ValueError(f"No data for project {project_id}")
@@ -383,15 +553,15 @@ def _compute_fzi_data_sync(
             if src_norm == "core":
                 raise ValueError(
                     "No Core Data (CPORE & CPERM) pairs found in the selected project wells. "
-                    "Switch Input Data Source to 'Calculated Logs (PHIT & PERM)' or import RCA core data."
+                    f"Switch Input Data Source to 'Calculated Logs ({poro_pref} & PERM)' or import RCA core data."
                 )
             if src_norm == "log":
                 raise ValueError(
-                    "No Calculated Log (PHIT & PERM) pairs found in the selected project wells. "
-                    "Compute and save Porosity (PHIT) and Permeability (PERM) first, or switch Input Data Source to 'Core Data (CPORE & CPERM)'."
+                    f"No Calculated Log ({poro_pref} & PERM) pairs found in the selected project wells. "
+                    f"Compute and save Porosity ({poro_pref}) and Permeability (PERM) first, or switch Input Data Source to 'Core Data (CPORE & CPERM)'."
                 )
             raise ValueError(
-                f"PHIT or PERM columns not found in project data. Available: {sorted(available_cols)}",
+                f"PHIE/PHIT or PERM columns not found in project data. Available: {sorted(available_cols)}",
             )
 
         phit_all = pd.concat(cpore_list).tolist() if cpore_list else []
@@ -399,6 +569,8 @@ def _compute_fzi_data_sync(
         phis_all = pd.concat(phis_list).tolist() if phis_list else []
         phi_sec_all = pd.concat(phi_sec_list).tolist() if phi_sec_list else []
         vsh_all = pd.concat(vsh_list).tolist() if vsh_list else []
+        nphi_all = pd.concat(nphi_list).tolist() if nphi_list else []
+        rhob_all = pd.concat(rhob_list).tolist() if rhob_list else []
         tvd_all = pd.concat(tvd_list).tolist() if tvd_list else []
 
         phit_all = sanitize_list(phit_all)
@@ -406,6 +578,8 @@ def _compute_fzi_data_sync(
         phis_all = sanitize_list(phis_all)
         phi_sec_all = sanitize_list(phi_sec_all)
         vsh_all = sanitize_list(vsh_all)
+        nphi_all = sanitize_list(nphi_all)
+        rhob_all = sanitize_list(rhob_all)
         tvd_all = sanitize_list(tvd_all)
         depths_list = sanitize_list(depths_list)
         rock_flags_list = [
@@ -419,13 +593,38 @@ def _compute_fzi_data_sync(
             for x in rock_flags_list
         ]
 
+        resolved_vsh_lbl = (
+            vsh_labels_seen[0]
+            if vsh_labels_seen
+            else (
+                "VSHALE"
+                if str(vsh_curve or "auto").strip().lower() == "auto"
+                else str(vsh_curve).strip().upper()
+            )
+        )
+
+        resolved_poro_lbl = (
+            "CPORE"
+            if src_norm == "core"
+            else (
+                poro_pref
+                if poro_pref in poro_labels_seen
+                else (poro_labels_seen[0] if poro_labels_seen else poro_pref)
+            )
+        )
+
         return {
             "data_source": src_norm,
-            "poro_label": "CPORE" if src_norm == "core" else "PHIT",
+            "log_poro_curve": poro_pref,
+            "poro_label": resolved_poro_lbl,
             "perm_label": "CPERM" if src_norm == "core" else "PERM",
+            "vsh_label": resolved_vsh_lbl,
+            "litho_endpoints": litho_endpoints_found,
             "phit": phit_all,
             "perm": perm_all,
             "vsh": vsh_all,
+            "nphi": nphi_all,
+            "rhob": rhob_all,
             "coal_flags": coal_flags_list,
             "phis": phis_all,
             "phi_sec": phi_sec_all,
@@ -438,6 +637,7 @@ def _compute_fzi_data_sync(
             "well_names": well_names,
             "depths": depths_list,
             "rock_flags": rock_flags_list,
+            "facies": facies_list,
         }
 
 

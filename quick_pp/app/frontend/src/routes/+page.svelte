@@ -3,6 +3,7 @@
 	import { replaceState } from '$app/navigation';
 	import { browser } from '$app/environment';
 	import { PaneGroup, Pane, PaneResizer } from 'paneforge';
+	import { setLayoutPresetHandler } from '$lib/state/layoutActions';
 
 	import LogTrackCanvas from '$lib/components/workbench/LogTrackCanvas.svelte';
 	import StickPlotCanvas from '$lib/components/workbench/StickPlotCanvas.svelte';
@@ -50,8 +51,12 @@
 	import { currentSelection, moduleParams, selectionKey } from '$lib/state/moduleParams.svelte';
 	import { projectParams, zoneSelectionKey } from '$lib/state/projectParams.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { isMeterZonalSummaryColumn } from '$lib/utils/depthUnits';
 	import { isCrossplotAvailable } from '$lib/utils/crossplots';
 	import { computeEnvCorrQcSummary } from '$lib/utils/envCorrQc';
+	import { computeHcCorrQcSummary, resolveHcQcFiltrate } from '$lib/utils/hcCorrQc';
+	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
+	import { computeDepthAlignmentQcSummary } from '$lib/utils/depthAlignmentQc';
 	import { gammaLabel } from '$lib/utils/lithology';
 	import { buildTempPressurePlot } from '$lib/utils/tempPressureProfile';
 
@@ -845,7 +850,8 @@
 					config: wellData.config,
 					survey: wellData.survey,
 					pressureTests: wellData.pressureTests,
-					tops: wellData.tops
+					tops: wellData.tops,
+					holeSections: wellData.holeSections
 				}).summary;
 				if (tp.tableKind === 'mdt') {
 					const pDec = workbench.presPlotUnit === 'MPa' ? 2 : 1;
@@ -970,6 +976,53 @@
 				}
 			}
 
+			if (workbench.effectiveCrossplot === 'depth-alignment-qc') {
+				const da = computeDepthAlignmentQcSummary({
+					curves: wellData.curves,
+					depthsMeters: wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
+					indices: wellData.visibleIndices,
+					depthUnit: depthDisplay.unit,
+					referenceCurve: workbench.depthAlignParams.referenceCurve,
+					maxShiftM: workbench.depthAlignParams.maxShiftM,
+					excludeBadhole: workbench.depthAlignParams.excludeBadhole
+				});
+				if (da.rows.length > 0) {
+					return {
+						title: `Inter-Log Depth Alignment QC vs ${da.referenceCurve} (n=${da.totalSamples} | Off-Depth: ${da.offDepthCount}, Minor: ${da.minorCount})`,
+						columns: [
+							{ key: 'CURVE', label: 'Curve' },
+							{ key: 'SAMPLES', label: 'Samples', numeric: true, decimals: 0 },
+							{
+								key: 'SHIFT_DISPLAY',
+								label: 'Bulk Δz (+Down)',
+								unit: depthDisplay.unit,
+								numeric: true,
+								decimals: 3
+							},
+							{
+								key: 'SHIFT_SAMPLES',
+								label: 'Shift',
+								unit: 'samp',
+								numeric: true,
+								decimals: 2
+							},
+							{
+								key: 'P95_DRIFT_DISPLAY',
+								label: 'P95 |Drift|',
+								unit: depthDisplay.unit,
+								numeric: true,
+								decimals: 3
+							},
+							{ key: 'PEAK_CORR', label: 'Peak NCC', numeric: true, decimals: 3 },
+							{ key: 'ZERO_CORR', label: 'Zero-Lag NCC', numeric: true, decimals: 3 },
+							{ key: 'CONFIDENCE', label: 'Conf', numeric: true, decimals: 3 },
+							{ key: 'STATUS', label: 'Status' }
+						],
+						rows: da.rows
+					};
+				}
+			}
+
 			if (workbench.effectiveCrossplot === 'env-corr-qc') {
 				const eq = computeEnvCorrQcSummary(
 					wellData.curves,
@@ -1035,7 +1088,7 @@
 							{ key: 'SAMPLES', label: 'Samples', numeric: true, decimals: 0 },
 							{
 								key: 'GOOD_PCT',
-								label: 'Good',
+								label: 'Unchanged',
 								unit: '%',
 								numeric: true,
 								decimals: 1
@@ -1062,6 +1115,91 @@
 							{ key: 'DOMINANT_REASON', label: 'Dominant Flag' }
 						],
 						rows: eq.rows
+					};
+				}
+			}
+
+			if (workbench.effectiveCrossplot === 'hc-corr-qc') {
+				const lp = workbench.lithoParams;
+				const filt = resolveHcQcFiltrate(
+					wellData.holeSections,
+					wellData.header,
+					workbench.envCorrParams,
+					lp.rhoWater
+				);
+				const hq = computeHcCorrQcSummary(
+					wellData.curves,
+					wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
+					wellData.visibleIndices,
+					{
+						logCorrectionMode: lp.logCorrectionMode,
+						hcCorrectionMethod: lp.hcCorrectionMethod,
+						hcFluidMode: lp.hcFluidMode,
+						model: lp.model,
+						drySandNphi: lp.drySandNphi,
+						drySandRhob: lp.drySandRhob,
+						drySiltNphi: lp.drySiltNphi,
+						drySiltRhob: lp.drySiltRhob,
+						dryClayNphi: lp.dryClayNphi,
+						dryClayRhob: lp.dryClayRhob,
+						fluidNphi: lp.fluidNphi,
+						fluidRhob: lp.fluidRhob,
+						rhoWater: lp.rhoWater,
+						rhoHc: lp.rhoHc,
+						hiHc: effectiveHcHydrogenIndex(lp),
+						hcShaleCutoff: lp.hcShaleCutoff ?? 0.5,
+						enableCoalFlagging: lp.enableCoalFlagging,
+						coalRhobMax: lp.coalRhobMax,
+						coalNphiMin: lp.coalNphiMin,
+						useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
+						confidenceWeighting: workbench.envCorrParams.confidenceWeighting,
+						useNormalizedLogs: lp.useNormalizedLogs,
+						useRawOriLogs: !lp.useEditedLogs,
+						useApparentElecDensity: lp.hcUseApparentDensity,
+						mudType: filt.mudType,
+						mudFiltrateDensity: filt.mudFiltrateDensity,
+						mudFiltrateSalinity: filt.mudFiltrateSalinity
+					},
+					wellData.coreSamples
+				);
+				if (hq.totalSamples > 0) {
+					const angleSuffix =
+						hq.meanEffAngleDeg !== null ? ` | θ=${hq.meanEffAngleDeg.toFixed(1)}°` : '';
+					const coreSuffix =
+						hq.coreCount > 0 && hq.coreRmseRaw !== null && hq.coreRmseHc !== null
+							? ` | Core RMSE ${hq.coreRmseRaw.toFixed(3)}→${hq.coreRmseHc.toFixed(3)}`
+							: '';
+					if (workbench.hcQcSummaryTab === 'regimes') {
+						return {
+							title: `NPHI–RHOB ${hq.activeMode === 'den' ? 'Density' : 'HC'} Correction QC Regimes (n=${hq.totalSamples} | ${hq.methodLabel} | QC ${hq.passCount}/${hq.assertions.length} Pass${coreSuffix})`,
+							columns: [
+								{ key: 'REGIME', label: 'Regime' },
+								{ key: 'SAMPLES', label: 'Samples', numeric: true, decimals: 0 },
+								{ key: 'SHARE_PCT', label: 'Share', unit: '%', numeric: true, decimals: 1 },
+								{ key: 'MEAN_DNPHI', label: 'Mean ΔNPHI', unit: 'v/v', numeric: true, decimals: 4 },
+								{ key: 'MEAN_DRHOB', label: 'Mean ΔRHOB', unit: 'g/cc', numeric: true, decimals: 4 },
+								{ key: 'MEAN_DPHIT', label: 'Mean ΔPHIT', unit: 'v/v', numeric: true, decimals: 4 },
+								{ key: 'MEAN_SHI', label: 'Mean S_hi', numeric: true, decimals: 3 },
+								{ key: 'STATUS', label: 'QC' },
+								{ key: 'DETAIL', label: 'Diagnostic Summary' }
+							],
+							rows: hq.regimeRows
+						};
+					}
+					return {
+						title: `NPHI–RHOB ${hq.activeMode === 'den' ? 'Density' : 'HC'} Correction QC Summary (n=${hq.totalSamples} | Flagged ${hq.flaggedPct}%${angleSuffix}${coreSuffix})`,
+						columns: [
+							{ key: 'CURVE', label: 'Curve / Metric' },
+							{ key: 'SAMPLES', label: 'Samples', numeric: true, decimals: 0 },
+							{ key: 'FLAGGED_PCT', label: 'Flagged', unit: '%', numeric: true, decimals: 1 },
+							{ key: 'MEAN_DELTA_HC', label: 'Mean Δ (HC)', numeric: true, decimals: 4 },
+							{ key: 'P95_ABS_DELTA', label: 'P95 |Δ|', numeric: true, decimals: 4 },
+							{ key: 'MAX_ABS_DELTA', label: 'Max |Δ|', numeric: true, decimals: 4 },
+							{ key: 'WATER_MAX_ABS', label: 'Water Max |Δ|', numeric: true, decimals: 4 },
+							{ key: 'OOB_PCT', label: 'OOB', unit: '%', numeric: true, decimals: 1 },
+							{ key: 'UNIT', label: 'Unit' }
+						],
+						rows: hq.curveRows
 					};
 				}
 			}
@@ -1116,24 +1254,27 @@
 							workbench.singleWellStep === 'scal')))
 			) {
 				const cc = wellData.coreComparison;
+				const activePoro = cc.activePoroCurve;
+				const errKey = activePoro === 'PHIE' ? 'ERR_PHIE' : 'ERR_PHIT';
+				const relErrKey = activePoro === 'PHIE' ? 'REL_ERR_PHIE' : 'REL_ERR_PHIT';
 				return {
-					title: `Core vs. Estimated Depth Error Comparison (n=${cc.rows.length} | Φ RMSE=${cc.poro.rmse ?? '—'}, K log₁₀RMSE=${cc.perm.log10_rmse ?? '—'})`,
+					title: `Core vs. Estimated Depth Error Comparison (n=${cc.rows.length} | ${activePoro} RMSE=${cc.poro.rmse ?? '—'}, K log₁₀RMSE=${cc.perm.log10_rmse ?? '—'})`,
 					columns: [
 						{ key: 'DEPTH', label: 'Depth', unit: 'm', numeric: true, decimals: 2 },
 						{ key: 'SHIFT_M', label: 'ΔDepth', unit: 'm', numeric: true, decimals: 2 },
 						{ key: 'SAMPLE', label: 'Sample' },
 						{ key: 'ZONE', label: 'Zone' },
 						{ key: 'CPORE', label: 'CPORE', unit: 'v/v', numeric: true, decimals: 3 },
-						{ key: 'PHIT', label: 'PHIT', unit: 'v/v', numeric: true, decimals: 3 },
+						{ key: activePoro, label: activePoro, unit: 'v/v', numeric: true, decimals: 3 },
 						{
-							key: 'ERR_PHIT',
-							label: 'ΔPHIT',
+							key: errKey,
+							label: `Δ${activePoro}`,
 							unit: 'v/v',
 							numeric: true,
 							decimals: 4
 						},
 						{
-							key: 'REL_ERR_PHIT',
+							key: relErrKey,
 							label: 'Φ Err',
 							unit: '%',
 							numeric: true,
@@ -1163,15 +1304,16 @@
 
 			if (wellData.zonalSummary.length > 0) {
 				const sample = wellData.zonalSummary[0];
-				const cols: GridColumn[] = Object.keys(sample).map((k) => ({
-					key: k,
-					label: k,
-					numeric: typeof sample[k] === 'number',
-					decimals:
-						k.toLowerCase().includes('thick') || k.toLowerCase().includes('depth')
-							? 1
-							: 3
-				}));
+				const cols: GridColumn[] = Object.keys(sample).map((k) => {
+					const isDepthOrThick = isMeterZonalSummaryColumn(k);
+					return {
+						key: k,
+						label: k,
+						unit: isDepthOrThick ? 'm' : undefined,
+						numeric: typeof sample[k] === 'number',
+						decimals: isDepthOrThick ? 1 : 3
+					};
+				});
 				return {
 					title: 'Zonal Reservoir Summary',
 					columns: cols,
@@ -1185,7 +1327,8 @@
 				const phit = wellData.curves['PHIT'] ?? [];
 				const phie = wellData.curves['PHIE'] ?? [];
 				const vcl = wellData.curves['VCLAY'] ?? wellData.curves['GR'] ?? [];
-				const sw = wellData.curves['SWT'] ?? wellData.curves['SWE'] ?? [];
+				// Zone Sw average is on the total basis (SWT, PHIT); SWE is not substituted for it.
+				const sw = wellData.curves['SWT'] ?? [];
 
 				const zoneRows = sorted.map((t, idx) => {
 					const topD = t.depth;
@@ -1243,7 +1386,7 @@
 						{ key: 'PHIT', label: 'PHIT', unit: 'v/v', numeric: true, decimals: 3 },
 						{
 							key: 'PHIE_QC',
-							label: 'PHIE (QC)',
+							label: 'PHIE',
 							unit: 'v/v',
 							numeric: true,
 							decimals: 3
@@ -1281,6 +1424,93 @@
 			};
 		}
 	);
+
+	// ─── Pane layout API refs ───────────────────────────────────────────────
+	// bind:this gives us the component instance with collapse/expand/setLayout methods
+	let layoutGroup = $state<{ setLayout: (l: number[]) => void } | undefined>(undefined);
+	let leftPane    = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);
+	let rightPane   = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);
+	// Named layout presets: [left%, center%, right%] plus optional side-pane collapse intent.
+	// Collapse intent lives with the preset so the toolbar button and the auto-preset
+	// path behave identically (e.g. the square preset always means "full center").
+	type LayoutTuple = [number, number, number];
+	type LayoutPreset = { layout: LayoutTuple; collapseLeft?: boolean; collapseRight?: boolean };
+	const LAYOUT_PRESETS: Record<string, LayoutPreset> = {
+		'1:2:1':  { layout: [25, 50, 25] },
+		'1:2:2':  { layout: [20, 40, 40] },
+		'center': { layout: [14, 72, 14], collapseLeft: true, collapseRight: true },
+	};
+
+	function applyLayoutPreset(key: string, opts?: { collapseLeft?: boolean; collapseRight?: boolean }) {
+		// Handle special collapse/expand-only actions from the toolbar
+		if (key === '__collapse-left')  { leftPane?.collapse();  workbench.leftPaneCollapsed  = true;  workbench.activeLayoutPreset = null; return; }
+		if (key === '__expand-left')    { leftPane?.expand();    workbench.leftPaneCollapsed  = false; workbench.activeLayoutPreset = null; return; }
+		if (key === '__collapse-right') { rightPane?.collapse(); workbench.rightPaneCollapsed = true;  workbench.activeLayoutPreset = null; return; }
+		if (key === '__expand-right')   { rightPane?.expand();   workbench.rightPaneCollapsed = false; workbench.activeLayoutPreset = null; return; }
+
+		const preset = LAYOUT_PRESETS[key] ?? LAYOUT_PRESETS['1:2:1'];
+		const collapseLeft = opts?.collapseLeft ?? preset.collapseLeft ?? false;
+		const collapseRight = opts?.collapseRight ?? preset.collapseRight ?? false;
+
+		workbench.activeLayoutPreset = key;
+		if (workbench.leftPaneCollapsed && !collapseLeft)   { leftPane?.expand();  workbench.leftPaneCollapsed  = false; }
+		if (workbench.rightPaneCollapsed && !collapseRight) { rightPane?.expand(); workbench.rightPaneCollapsed = false; }
+		layoutGroup?.setLayout(preset.layout);
+		if (collapseLeft)  { leftPane?.collapse();  workbench.leftPaneCollapsed  = true; }
+		if (collapseRight) { rightPane?.collapse(); workbench.rightPaneCollapsed = true; }
+	}
+
+	// Register the handler so WorkflowStepper can call it via layoutActions
+	setLayoutPresetHandler(applyLayoutPreset);
+
+	// Context-sensitive auto-preset: fires whenever scope / step changes
+	let _lastAutoPresetKey = '';
+	$effect(() => {
+		const scope = workbench.scope;
+		const swStep = workbench.singleWellStep;
+		const mwStep = workbench.multiWellStep;
+
+		let key: string;
+		// Report mode keeps the Inspector visible and only hides the right pane, so it
+		// overrides the 'center' preset's own collapseLeft intent.
+		const collapseLeft = false;
+		let collapseRight = false;
+
+		if (scope === 'single-well') {
+			switch (swStep) {
+				case 'report':
+					key = 'center';
+					collapseRight = true;
+					break;
+				default:
+					key = '1:2:1';
+			}
+		} else {
+			switch (mwStep) {
+				case 'report':
+					key = 'center';
+					collapseRight = true;
+					break;
+				case 'fpt':
+				case 'swirr-corr':
+				case 'shf':
+				case 'ml-training':
+				case 'rt-classifier':
+				case 'volumetrics':
+				case 'inventory':
+					key = '1:2:2';
+					break;
+				default:
+					key = '1:2:1';
+			}
+		}
+
+		const trigger = `${scope}|${swStep}|${mwStep}`;
+		if (trigger === _lastAutoPresetKey) return;
+		_lastAutoPresetKey = trigger;
+		applyLayoutPreset(key, { collapseLeft, collapseRight });
+	});
+
 </script>
 
 <div class="flex h-full w-full flex-col overflow-hidden">
@@ -1311,9 +1541,20 @@
 			direction="horizontal"
 			autoSaveId="quick-pp-3pane-layout"
 			class="min-h-0 w-full flex-1"
+			bind:this={layoutGroup}
 		>
 			<!-- LEFT PANE (25% default width): Parameter Inspector -->
-			<Pane defaultSize={25} minSize={18} maxSize={42} class="h-full overflow-hidden">
+			<Pane
+				bind:this={leftPane}
+				collapsible
+				collapsedSize={0}
+				defaultSize={25}
+				minSize={18}
+				maxSize={42}
+				class="h-full overflow-hidden"
+				onCollapse={() => (workbench.leftPaneCollapsed = true)}
+				onExpand={() => (workbench.leftPaneCollapsed = false)}
+			>
 				<div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
 					{#if workbench.scope === 'multi-well' || workbench.singleWellStep !== 'ancillary'}
 						<div
@@ -1403,8 +1644,20 @@
 			</Pane>
 
 			<PaneResizer
-				class="w-[3px] cursor-col-resize bg-[var(--border-hairline)] transition-colors hover:bg-[var(--accent-primary)] active:bg-[var(--accent-primary)]"
-			/>
+				class="relative w-[3px] cursor-col-resize bg-[var(--border-hairline)] transition-colors hover:bg-[var(--accent-primary)] active:bg-[var(--accent-primary)]"
+			>
+				<!-- Left-pane collapse/expand chevron -->
+				<button
+					type="button"
+					title={workbench.leftPaneCollapsed ? 'Expand Inspector' : 'Collapse Inspector'}
+					onclick={() => {
+						if (workbench.leftPaneCollapsed) { leftPane?.expand(); workbench.leftPaneCollapsed = false; workbench.activeLayoutPreset = null; }
+						else { leftPane?.collapse(); workbench.leftPaneCollapsed = true; workbench.activeLayoutPreset = null; }
+					}}
+					class="absolute top-1/2 left-1/2 z-10 flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[10px] text-[var(--text-muted)] opacity-0 shadow-sm transition-opacity hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] group-hover:opacity-100 [.group:hover_&]:opacity-100"
+					style="opacity: 1;"
+				>{workbench.leftPaneCollapsed ? '›' : '‹'}</button>
+			</PaneResizer>
 
 			{#if isReportMode}
 				<!-- REPORT WORKBENCH (75% default width): Live A4 Preview & Markdown Editor -->
@@ -1426,11 +1679,32 @@
 				</Pane>
 
 				<PaneResizer
-					class="w-[3px] cursor-col-resize bg-[var(--border-hairline)] transition-colors hover:bg-[var(--accent-primary)] active:bg-[var(--accent-primary)]"
-				/>
+					class="relative w-[3px] cursor-col-resize bg-[var(--border-hairline)] transition-colors hover:bg-[var(--accent-primary)] active:bg-[var(--accent-primary)]"
+				>
+					<!-- Right-pane collapse/expand chevron -->
+					<button
+						type="button"
+						title={workbench.rightPaneCollapsed ? 'Expand Crossplot/Grid' : 'Collapse Crossplot/Grid'}
+						onclick={() => {
+							if (workbench.rightPaneCollapsed) { rightPane?.expand(); workbench.rightPaneCollapsed = false; workbench.activeLayoutPreset = null; }
+							else { rightPane?.collapse(); workbench.rightPaneCollapsed = true; workbench.activeLayoutPreset = null; }
+						}}
+						class="absolute top-1/2 left-1/2 z-10 flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[10px] text-[var(--text-muted)] shadow-sm transition-opacity hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
+						style="opacity: 1;"
+					>{workbench.rightPaneCollapsed ? '‹' : '›'}</button>
+				</PaneResizer>
 
 				<!-- RIGHT PANE (30% default width): Crossplot & Zonal Data Grid -->
-				<Pane defaultSize={30} minSize={20} class="h-full overflow-hidden">
+				<Pane
+					bind:this={rightPane}
+					collapsible
+					collapsedSize={0}
+					defaultSize={30}
+					minSize={20}
+					class="h-full overflow-hidden"
+					onCollapse={() => (workbench.rightPaneCollapsed = true)}
+					onExpand={() => (workbench.rightPaneCollapsed = false)}
+				>
 					{#if isVolumetricsMode}
 						<VolumetricsRightPanel />
 					{:else if workbench.rightPaneTab === 'missing'}

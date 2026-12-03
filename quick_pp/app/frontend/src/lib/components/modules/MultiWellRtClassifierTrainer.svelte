@@ -3,10 +3,13 @@
 	import { API_BASE, api, authHeaders } from '$lib/api/client';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import {
 		projectData,
 		type DrtFeatureKey,
 		type DrtMethod,
+		type LogPoroCurve,
 		type PhiKDataSource
 	} from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
@@ -57,7 +60,8 @@
 	> = {
 		fzi: { label: 'FZI / RQI', shortName: 'FZI', higherIsBetter: true, unit: '' },
 		winland: { label: 'Winland R35', shortName: 'R35', higherIsBetter: true, unit: 'μm' },
-		lucia: { label: 'Lucia RFN', shortName: 'RFN', higherIsBetter: false, unit: 'RFN' }
+		lucia: { label: 'Lucia RFN', shortName: 'RFN', higherIsBetter: false, unit: 'RFN' },
+		vshale: { label: 'Vshale DRT', shortName: 'Vsh', higherIsBetter: false, unit: 'v/v' }
 	};
 
 	let customModelName = $state<string>('');
@@ -91,14 +95,6 @@
 		projectData.drtSelectedFeatures = [...features];
 		projectData.drtIncludePef = features.includes('PEF');
 		projectData.drtIncludeVdl = features.includes('VDL');
-	}
-
-	function toggleZoneFilter(zone: string) {
-		if (workbench.selectedZones.includes(zone)) {
-			workbench.selectedZones = workbench.selectedZones.filter((z) => z !== zone);
-		} else {
-			workbench.selectedZones = [...workbench.selectedZones, zone];
-		}
 	}
 
 	async function loadSavedClassifierModels() {
@@ -149,7 +145,11 @@
 								? projectData.selectedWellNames
 								: null,
 						method,
+						vsh_curve: projectData.drtVshCurve,
+						propagate_vsh_cutoff_to_logs:
+							method === 'vshale' && projectData.drtPropagateVshToLogs,
 						data_source: projectData.drtDataSource,
+						log_poro_curve: projectData.drtLogPoroCurve,
 						cutoffs: sortedCutoffs,
 						higher_is_better: meta.higherIsBetter,
 						auto_find_cutoffs: false,
@@ -194,13 +194,17 @@
 				projectData.rtSavedModelsStatus = (data as any).diagnostics.models_status;
 			}
 			const counts = (data as any).rock_type_counts ?? (data as any).flag_counts ?? {};
+			const resLogPoroCurve: LogPoroCurve =
+				((data as any).log_poro_curve as LogPoroCurve | undefined) ??
+				projectData.drtLogPoroCurve;
 			projectData.rockTypingResult = {
 				method: (data as any).method ?? method,
 				data_source: (data as any).data_source ?? projectData.drtDataSource,
+				log_poro_curve: resLogPoroCurve,
 				poro_label:
 					(data as any).poro_label ??
 					((data as any).data_source === 'log' || projectData.drtDataSource === 'log'
-						? 'PHIT'
+						? resLogPoroCurve
 						: 'CPORE'),
 				perm_label:
 					(data as any).perm_label ??
@@ -373,7 +377,7 @@
 			title="Target DRT Labels & Log Features"
 			badge="{projectData.drtDataSource === 'core'
 				? 'Core (CPORE & CPERM)'
-				: 'Log (PHIT & PERM)'} · {projectData.drtSelectedFeatures
+				: `Log (${projectData.drtLogPoroCurve} & PERM)`} · {projectData.drtSelectedFeatures
 				.length}/{ALL_RT_FEATURES.length} Inputs"
 			defaultOpen={false}
 		>
@@ -387,7 +391,9 @@
 							Target DRT Ground-Truth Label Source:
 						</span>
 						<span class="mono-num text-[9px] text-[var(--text-muted)]">
-							{projectData.drtDataSource === 'core' ? 'CPORE & CPERM' : 'PHIT & PERM'}
+							{projectData.drtDataSource === 'core'
+								? 'CPORE & CPERM'
+								: `${projectData.drtLogPoroCurve} & PERM`}
 						</span>
 					</div>
 					<div class="grid grid-cols-2 gap-1">
@@ -425,14 +431,38 @@
 								<span
 									class="mono-num py-0.2 rounded-xs bg-indigo-100/80 px-1 text-[8.5px] font-semibold text-indigo-800"
 								>
-									PHIT &amp; PERM
+									{projectData.drtLogPoroCurve} &amp; PERM
 								</span>
 							</div>
 							<span class="mono-num mt-0.5 text-[8.5px] opacity-80">
-								{projectData.wellsWithLogPhiK.length}/{projectData.activeWells
-									.length} wells with PHIT &amp; PERM
+								{(projectData.drtLogPoroCurve === 'PHIE'
+									? projectData.wellsWithPhiePhiK.length
+									: projectData.wellsWithPhitPhiK.length)}/{projectData.activeWells
+									.length} wells with {projectData.drtLogPoroCurve} &amp; PERM
 							</span>
 						</button>
+					</div>
+					<div class="mt-1.5 flex items-center justify-between gap-2 text-[9.5px]">
+						<span class="text-[var(--text-secondary)]">
+							Estimated Log Porosity Curve:
+						</span>
+						<div
+							class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						>
+							{#each [['PHIE', `Effective porosity (${projectData.wellsWithPhiePhiK.length} wells)`], ['PHIT', `Total porosity (${projectData.wellsWithPhitPhiK.length} wells)`]] as [cKey, cTip]}
+								<button
+									type="button"
+									title={cTip}
+									onclick={() => (projectData.drtLogPoroCurve = cKey as LogPoroCurve)}
+									class="h-5 px-2 font-mono text-[9.5px] font-semibold transition-colors {projectData.drtLogPoroCurve ===
+									cKey
+										? 'bg-emerald-600 text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{cKey}
+								</button>
+							{/each}
+						</div>
 					</div>
 					<div class="mt-1 text-[9px] leading-snug text-[var(--text-secondary)]">
 						{#if projectData.drtDataSource === 'core'}
@@ -449,7 +479,7 @@
 							>
 							DRT labels derived from
 							<strong class="mono-num text-[var(--text-primary)]"
-								>Calculated Logs (PHIT &amp; PERM)</strong
+								>Calculated Logs ({projectData.drtLogPoroCurve} &amp; PERM)</strong
 							>.
 						{/if}
 					</div>
@@ -642,33 +672,18 @@
 						Restricts training &amp; validation samples to active zone filters, depth
 						filter bounds, and evaluated reservoir intervals.
 					</div>
-					{#if projectData.allZones.length > 0}
-						<div class="flex flex-wrap items-center gap-1 pt-0.5">
-							<span class="text-[9px] font-medium text-[var(--text-muted)]"
-								>Zones:</span
-							>
-							<button
-								type="button"
-								onclick={() => (workbench.selectedZones = [])}
-								class="rounded-xs border px-1 py-0.5 text-[9px] {workbench
-									.selectedZones.length === 0
-									? 'border-slate-700 bg-slate-800 font-semibold text-white'
-									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
-							>
-								All Zones
-							</button>
-							{#each projectData.allZones as z}
-								{@const zActive = workbench.selectedZones.includes(z)}
-								<button
-									type="button"
-									onclick={() => toggleZoneFilter(z)}
-									class="rounded-xs border px-1 py-0.5 text-[9px] {zActive
-										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
-										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
-								>
-									{z}
-								</button>
-							{/each}
+					{#if projectData.orderedZones.length > 0}
+						<div class="pt-0.5">
+							<ZoneFilterPicker
+								zones={projectData.orderedZones}
+								selected={workbench.selectedZones}
+								onchange={(next) => (workbench.selectedZones = next)}
+								variant="chips"
+								compact
+								showAllZonesChip
+								depthUnit={depthDisplay.unit}
+								title="Zones:"
+							/>
 						</div>
 					{/if}
 					{#if classifierDiag?.focused_interval}

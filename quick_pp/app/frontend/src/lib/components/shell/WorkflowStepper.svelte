@@ -165,7 +165,7 @@
 		{
 			id: 'rock-typing',
 			num: 3,
-			label: 'Rock Typing (FZI)',
+			label: 'Rock Typing',
 			readyCheck: () => projectData.rockTypingResult !== null
 		},
 		{
@@ -236,7 +236,7 @@
 	class="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 select-none"
 >
 	<!-- Dynamic Workflow Step Tabs -->
-	<div class="flex items-center gap-1 overflow-x-auto">
+	<div class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
 		<div class="flex items-center gap-1 mr-1">
 			<span class="text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
 				Workflow:
@@ -491,7 +491,7 @@
 	</div>
 
 	<!-- Right Pane Mode Switcher & Clear Calculated Curves -->
-	<div class="flex items-center gap-2">
+	<div class="flex shrink-0 items-center gap-2">
 		{#if workbench.scope === 'single-well' && wellData.calculatedCurvesPresent.length > 0}
 			<div class="relative">
 				<button
@@ -753,6 +753,7 @@
 				</button>
 			{/if}
 		</div>
+
 		{/if}
 	</div>
 </nav>

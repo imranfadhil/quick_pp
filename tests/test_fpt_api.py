@@ -319,10 +319,12 @@ def test_zone_resolution_from_well_logs_and_unit_alignment():
     assert src == "stored"
 
     # Case 2: Resolved from well_df ZONES curve with depth in meters
-    wdf_m = pd.DataFrame({
-        "DEPTH": np.linspace(2400.0, 2500.0, 101),
-        "ZONES": ["Fulmar"] * 60 + ["Skagerrak"] * 41,
-    })
+    wdf_m = pd.DataFrame(
+        {
+            "DEPTH": np.linspace(2400.0, 2500.0, 101),
+            "ZONES": ["Fulmar"] * 60 + ["Skagerrak"] * 41,
+        }
+    )
     z_m, src_m = _resolve_fpt_point_zone(2420.0, None, wdf_m, [])
     assert z_m == "Fulmar"
     assert src_m == "well_logs"
@@ -388,7 +390,9 @@ def test_tvdss_feet_unit_reconciliation_preventing_inflation(fpt_client):
     does not shoot to 26542 ft (~3.28x / 4x) when analyzed in display unit 'ft'.
     """
     pid, session = fpt_client
-    w = Well(db_session=session, project_id=pid, name="21-25-2", uwi="21-25-2", depth_uom="m")
+    w = Well(
+        db_session=session, project_id=pid, name="21-25-2", uwi="21-25-2", depth_uom="m"
+    )
     w.save()
 
     # Pressure tests with MD in metres (2491.7 m) and TVDSS stored in feet (8090.0 ft)
@@ -410,8 +414,16 @@ def test_tvdss_feet_unit_reconciliation_preventing_inflation(fpt_client):
 
     # When analyzed in feet ('ft'):
     # TVDSS should display as 8090 ft, NOT shoot to 26542 ft!
-    res_ft = _analyze(pid, well_names=["21-25-2"], depth_unit="ft", pressure_unit="psi", n_simulations=100)
-    p0_ft = next(p for p in res_ft["points"] if p["md"] == pytest.approx(2491.7, abs=0.1))
+    res_ft = _analyze(
+        pid,
+        well_names=["21-25-2"],
+        depth_unit="ft",
+        pressure_unit="psi",
+        n_simulations=100,
+    )
+    p0_ft = next(
+        p for p in res_ft["points"] if p["md"] == pytest.approx(2491.7, abs=0.1)
+    )
     assert p0_ft["tvdss_display"] == pytest.approx(8090.0, abs=1.0)
     assert p0_ft["tvdss_display"] < 10000.0  # Must not shoot to ~26542 ft!
 
@@ -440,5 +452,486 @@ def test_resolve_well_tvd_array_unit_alignment():
     assert resolved_m == pytest.approx(expected_m, abs=0.5)
 
 
+def test_zone_groups_pool_communicating_zones_and_fan_out_contacts(fpt_client):
+    """Communicating zones (Upper-A oil-only, Upper-B water-only) grouped into one pressure system
+    yield a joint OWC contact, while an isolated Deep-C compartment remains independent."""
+    pid, session = fpt_client
+    w = Well(db_session=session, project_id=pid, name="GRP-1", uwi="GRP-1")
+    w.save()
+    depths = np.linspace(1490.0, 1850.0, 181)
+    proj = Project.load(session, project_id=pid)
+    df_new = pd.DataFrame(
+        {"DEPTH": depths, "WELL_NAME": "GRP-1", "GR": 50.0, "ZONES": "Upper-A"}
+    )
+    proj.update_data(df_new)
+    proj.save()
+    w.add_well_surveys(
+        [{"md": 0.0, "inc": 0.0, "azim": 0.0}, {"md": 2000.0, "inc": 0.0, "azim": 0.0}]
+    )
+
+    owc_upper = 1520.0
+    p_owc_upper = 2500.0
+    owc_deep = 1815.0
+    p_owc_deep = 3600.0  # +~660 psi step vs upper hydrostatic
+
+    w.add_pressure_tests(
+        # Upper-A: oil leg only
+        [
+            {
+                "depth": z,
+                "pressure": p_owc_upper + PSI_PER_M_OIL * (z - owc_upper),
+                "fluid_type": "OIL",
+                "zone": "Upper-A",
+            }
+            for z in (1500.0, 1506.0, 1512.0)
+        ]
+        # Upper-B: communicating aquifer only (same pressure system)
+        + [
+            {
+                "depth": z,
+                "pressure": p_owc_upper + PSI_PER_M_WATER * (z - owc_upper),
+                "fluid_type": "WATER",
+                "zone": "Upper-B",
+            }
+            for z in (1525.0, 1532.0, 1540.0)
+        ]
+        # Deep-C: isolated overpressured compartment
+        + [
+            {
+                "depth": z,
+                "pressure": p_owc_deep + PSI_PER_M_OIL * (z - owc_deep),
+                "fluid_type": "OIL",
+                "zone": "Deep-C",
+            }
+            for z in (1800.0, 1805.0, 1810.0)
+        ]
+        + [
+            {
+                "depth": z,
+                "pressure": p_owc_deep + PSI_PER_M_WATER * (z - owc_deep),
+                "fluid_type": "WATER",
+                "zone": "Deep-C",
+            }
+            for z in (1820.0, 1828.0, 1836.0)
+        ]
+    )
+    session.commit()
+    session.expire_all()
+
+    # 1. Ungrouped: Upper-A & Upper-B have no OWC individually
+    r_sep = _analyze(pid, well_names=["GRP-1"], group_by_zone=True, n_simulations=100)
+    assert set(r_sep["by_zone"].keys()) == {"Upper-A", "Upper-B", "Deep-C"}
+    assert "OWC" not in r_sep["by_zone"]["Upper-A"]["contacts"]
+    assert "OWC" not in r_sep["by_zone"]["Upper-B"]["contacts"]
+    assert r_sep["by_zone"]["Deep-C"]["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(
+        owc_deep, abs=0.2
+    )
+
+    # 2. Grouped: Upper-A + Upper-B share "Upper System" and resolve OWC = 1520 m
+    r_grp = _analyze(
+        pid,
+        well_names=["GRP-1"],
+        group_by_zone=True,
+        zone_groups=[{"name": "Upper System", "zones": ["Upper-A", "Upper-B"]}],
+        n_simulations=100,
+    )
+    assert r_grp["available_zones"] == ["Deep-C", "Upper-A", "Upper-B"]
+    assert r_grp["available_groups"] == ["Upper System", "Deep-C"]
+    assert set(r_grp["by_zone"].keys()) == {"Upper System", "Deep-C"}
+    upper_res = r_grp["by_zone"]["Upper System"]
+    assert upper_res["member_zones"] == ["Upper-A", "Upper-B"]
+    assert upper_res["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(
+        owc_upper, abs=0.2
+    )
+    assert upper_res["zone_offsets"] == []
+
+    # Points preserve raw geological zone while carrying resolved zone_group
+    upper_pts = [p for p in r_grp["points"] if p["zone_group"] == "Upper System"]
+    assert {p["zone"] for p in upper_pts} == {"Upper-A", "Upper-B"}
+
+    # 3. Shared excess-pressure baseline reveals the overpressure step in Deep-C vs Upper System
+    upper_w_exc = [
+        p["excess_pressure"]
+        for p in r_grp["points"]
+        if p["zone"] == "Upper-B" and p["fluid_type"] == "WATER"
+    ]
+    deep_w_exc = [
+        p["excess_pressure"]
+        for p in r_grp["points"]
+        if p["zone"] == "Deep-C" and p["fluid_type"] == "WATER"
+    ]
+    assert np.mean(np.abs(deep_w_exc)) > 100.0 or np.mean(np.abs(upper_w_exc)) > 100.0
+    assert abs(np.mean(deep_w_exc) - np.mean(upper_w_exc)) > 500.0
+
+    # In per_group mode, both compartments center their water points near 0 excess pressure
+    r_pg = _analyze(
+        pid,
+        well_names=["GRP-1"],
+        group_by_zone=True,
+        zone_groups=[{"name": "Upper System", "zones": ["Upper-A", "Upper-B"]}],
+        excess_reference_mode="per_group",
+        n_simulations=100,
+    )
+    for z_chk in ("Upper-B", "Deep-C"):
+        exc = [
+            p["excess_pressure"]
+            for p in r_pg["points"]
+            if p["zone"] == z_chk and p["fluid_type"] == "WATER"
+        ]
+        assert np.max(np.abs(exc)) < 1.0
+
+    # 4. Grouping hydraulically disconnected zones (Upper-B + Deep-C) triggers offset diagnostic
+    r_bad = _analyze(
+        pid,
+        well_names=["GRP-1"],
+        group_by_zone=True,
+        zone_groups=[{"name": "Bad Pool", "zones": ["Upper-B", "Deep-C"]}],
+        n_simulations=100,
+    )
+    bad_res = r_bad["by_zone"]["Bad Pool"]
+    assert len(bad_res["zone_offsets"]) >= 1
+    assert any(
+        "pressure offset between grouped zones" in w for w in bad_res["warnings"]
+    )
+
+    # 5. Zone-tagged apply-contacts writes contacts for each member zone without clobbering Deep-C
+    r_apply_u = fpt_service.fpt_apply_contacts(
+        pid,
+        fpt_service.FPTApplyContactsRequest(
+            contacts={"OWC": owc_upper},
+            well_names=["GRP-1"],
+            owc_name="FWL",
+            zones=["Upper-A", "Upper-B"],
+            group_name="Upper System",
+        ),
+    )
+    assert r_apply_u["n_wells_written"] == 1
+    r_apply_d = fpt_service.fpt_apply_contacts(
+        pid,
+        fpt_service.FPTApplyContactsRequest(
+            contacts={"OWC": owc_deep},
+            well_names=["GRP-1"],
+            owc_name="FWL",
+            zones=["Deep-C"],
+            group_name="Deep-C",
+        ),
+    )
+    assert r_apply_d["n_wells_written"] == 1
+    session.expire_all()
+    fc_df = Project.load(session, project_id=pid).get_well("GRP-1").get_fluid_contacts()
+    assert set(fc_df["zone"]) == {"Upper-A", "Upper-B", "Deep-C"}
+    assert fc_df.loc[fc_df["zone"] == "Upper-A", "tvdss"].iloc[0] == pytest.approx(
+        owc_upper, abs=0.1
+    )
+    assert fc_df.loc[fc_df["zone"] == "Upper-B", "tvdss"].iloc[0] == pytest.approx(
+        owc_upper, abs=0.1
+    )
+    assert fc_df.loc[fc_df["zone"] == "Deep-C", "tvdss"].iloc[0] == pytest.approx(
+        owc_deep, abs=0.1
+    )
 
 
+def test_per_group_allowed_fluids_and_override_isolation(fpt_client):
+    """Each compartment can use its own fluid system (e.g. Gas+Water vs Oil+Water) and
+    compartment overrides do not leak into other compartments."""
+    pid, session = fpt_client
+    w = Well(db_session=session, project_id=pid, name="FL-1", uwi="FL-1")
+    w.save()
+    w.add_well_surveys(
+        [{"md": 0.0, "inc": 0.0, "azim": 0.0}, {"md": 2500.0, "inc": 0.0, "azim": 0.0}]
+    )
+    psi_m_gas = 0.09 / 0.3048
+    w.add_pressure_tests(
+        # Zone G: Gas + Water (GWC = 1210 m)
+        [
+            {
+                "depth": z,
+                "pressure": 2000.0 + psi_m_gas * (z - 1210.0),
+                "fluid_type": "GAS",
+                "zone": "Zone-G",
+            }
+            for z in (1195.0, 1200.0, 1205.0)
+        ]
+        + [
+            {
+                "depth": z,
+                "pressure": 2000.0 + PSI_PER_M_WATER * (z - 1210.0),
+                "fluid_type": "WATER",
+                "zone": "Zone-G",
+            }
+            for z in (1215.0, 1220.0, 1225.0)
+        ]
+        # Zone O: Oil + Water (OWC = 1610 m)
+        + [
+            {
+                "depth": z,
+                "pressure": 3000.0 + PSI_PER_M_OIL * (z - 1610.0),
+                "fluid_type": "OIL",
+                "zone": "Zone-O",
+            }
+            for z in (1595.0, 1600.0, 1605.0)
+        ]
+        + [
+            {
+                "depth": z,
+                "pressure": 3000.0 + PSI_PER_M_WATER * (z - 1610.0),
+                "fluid_type": "WATER",
+                "zone": "Zone-O",
+            }
+            for z in (1615.0, 1620.0, 1625.0)
+        ]
+    )
+    session.commit()
+    session.expire_all()
+
+    res = _analyze(
+        pid,
+        well_names=["FL-1"],
+        group_by_zone=True,
+        allowed_fluids=["OIL", "WATER"],
+        allowed_fluids_by_zone={"Zone-G": ["GAS", "WATER"]},
+        overrides_by_zone={"Zone-O": {"OIL": {"density_gcc": 0.80}}},
+        manual_overrides={},
+        n_simulations=100,
+    )
+    assert "GWC" in res["by_zone"]["Zone-G"]["contacts"]
+    assert res["by_zone"]["Zone-G"]["contacts"]["GWC"]["tvdss_p50"] == pytest.approx(
+        1210.0, abs=0.2
+    )
+    assert "OWC" in res["by_zone"]["Zone-O"]["contacts"]
+    assert res["by_zone"]["Zone-O"]["gradients"]["OIL"]["density_gcc"] == pytest.approx(
+        0.80, abs=0.01
+    )
+    # Zone-G gas gradient unaffected by Zone-O override
+    assert res["by_zone"]["Zone-G"]["gradients"]["GAS"]["method"] == "ols"
+
+
+def test_shared_regional_water_line_across_systems(fpt_client):
+    """When two separate HC compartments each have only 1 water point on a common regional
+    aquifer, shared_regional_water=True pools them to resolve contacts for both systems while
+    keeping HC gradients independent, centering excess pressure on the regional aquifer, and
+    allowing explicit per-compartment WATER overrides."""
+    pid, session = fpt_client
+    w = Well(db_session=session, project_id=pid, name="REG-1", uwi="REG-1")
+    w.save()
+    w.add_well_surveys(
+        [{"md": 0.0, "inc": 0.0, "azim": 0.0}, {"md": 2500.0, "inc": 0.0, "azim": 0.0}]
+    )
+
+    # Regional aquifer: P_w(z) = 2000 + PSI_PER_M_WATER * (z - 1400)
+    def p_aquifer(z: float) -> float:
+        return 2000.0 + PSI_PER_M_WATER * (z - 1400.0)
+
+    psi_m_gas = 0.08 / 0.3048
+    gwc_s1 = 1380.0
+    owc_s2 = 1540.0
+
+    w.add_pressure_tests(
+        # System 1: Gas + 1 water point
+        [
+            {
+                "depth": z,
+                "pressure": p_aquifer(gwc_s1) + psi_m_gas * (z - gwc_s1),
+                "fluid_type": "GAS",
+                "zone": "Sys1",
+            }
+            for z in (1350.0, 1360.0, 1370.0)
+        ]
+        + [
+            {
+                "depth": 1400.0,
+                "pressure": p_aquifer(1400.0),
+                "fluid_type": "WATER",
+                "zone": "Sys1",
+            }
+        ]
+        # System 2: Oil + 1 water point on same regional aquifer
+        + [
+            {
+                "depth": z,
+                "pressure": p_aquifer(owc_s2) + PSI_PER_M_OIL * (z - owc_s2),
+                "fluid_type": "OIL",
+                "zone": "Sys2",
+            }
+            for z in (1510.0, 1520.0, 1530.0)
+        ]
+        + [
+            {
+                "depth": 1560.0,
+                "pressure": p_aquifer(1560.0),
+                "fluid_type": "WATER",
+                "zone": "Sys2",
+            }
+        ]
+    )
+    session.commit()
+    session.expire_all()
+
+    # 1. Without shared_regional_water: neither system can compute a contact (only 1 water pt each)
+    r_off = _analyze(
+        pid,
+        well_names=["REG-1"],
+        group_by_zone=True,
+        allowed_fluids=["GAS", "OIL", "WATER"],
+        shared_regional_water=False,
+        n_simulations=100,
+    )
+    assert "GWC" not in r_off["by_zone"]["Sys1"]["contacts"]
+    assert "OWC" not in r_off["by_zone"]["Sys2"]["contacts"]
+    assert r_off["regional_water"] is None
+
+    # 2. With shared_regional_water=True: regional water fit unlocks both GWC (Sys1) & OWC (Sys2)
+    r_on = _analyze(
+        pid,
+        well_names=["REG-1"],
+        group_by_zone=True,
+        allowed_fluids=["GAS", "OIL", "WATER"],
+        shared_regional_water=True,
+        n_simulations=100,
+    )
+    assert r_on["shared_regional_water"] is True
+    rw = r_on["regional_water"]
+    assert rw is not None
+    assert rw["n_points"] == 2
+    assert rw["gradient"] == pytest.approx(PSI_PER_M_WATER, abs=1e-3)
+    assert len(rw["plot_line"]) == 2
+    assert rw["offsets"] == []
+
+    # Both compartments resolve accurate contacts while keeping HC gradients independent
+    assert r_on["by_zone"]["Sys1"]["contacts"]["GWC"]["tvdss_p50"] == pytest.approx(
+        gwc_s1, abs=0.2
+    )
+    assert r_on["by_zone"]["Sys2"]["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(
+        owc_s2, abs=0.2
+    )
+    assert r_on["by_zone"]["Sys1"]["gradients"]["WATER"]["method"].startswith(
+        "regional"
+    )
+
+    # Shared excess-pressure baseline centers on the regional aquifer (water points ~ 0 excess)
+    assert r_on["shared_reference"]["source_group"] == "Regional Aquifer"
+    water_exc = [
+        p["excess_pressure"] for p in r_on["points"] if p["fluid_type"] == "WATER"
+    ]
+    assert np.max(np.abs(water_exc)) < 0.5
+
+    # 3. Explicit per-compartment WATER override still takes precedence over regional water
+    r_ov = _analyze(
+        pid,
+        well_names=["REG-1"],
+        group_by_zone=True,
+        allowed_fluids=["GAS", "OIL", "WATER"],
+        shared_regional_water=True,
+        overrides_by_zone={"Sys2": {"WATER": {"density_gcc": 1.10}}},
+        n_simulations=100,
+    )
+    assert r_ov["by_zone"]["Sys2"]["gradients"]["WATER"][
+        "density_gcc"
+    ] == pytest.approx(1.10, abs=0.01)
+    assert r_ov["by_zone"]["Sys2"]["gradients"]["WATER"]["method"] == "fixed_gradient"
+    assert r_ov["by_zone"]["Sys1"]["gradients"]["WATER"]["method"].startswith(
+        "regional"
+    )
+
+
+def test_group_by_well_preserves_per_well_systems_and_contacts(fpt_client):
+    """When comparing 2 wells with group_by_well=True, each well's saved pressure systems,
+    overrides, and per-well regional water remain isolated side-by-side even if raw zone names
+    overlap, while group_by_well=False pools across wells."""
+    pid, session = fpt_client
+    wa = Well(db_session=session, project_id=pid, name="CMP-A", uwi="CMP-A")
+    wb = Well(db_session=session, project_id=pid, name="CMP-B", uwi="CMP-B")
+    wa.save()
+    wb.save()
+    for w in (wa, wb):
+        w.add_well_surveys(
+            [
+                {"md": 0.0, "inc": 0.0, "azim": 0.0},
+                {"md": 2500.0, "inc": 0.0, "azim": 0.0},
+            ]
+        )
+
+    owc_a, p_a = 1420.0, 2200.0
+    owc_b, p_b = 1450.0, 2020.0  # Depleted / distinct fault block (-~180 psi)
+
+    wa.add_pressure_tests(
+        [
+            {
+                "depth": z,
+                "pressure": p_a + PSI_PER_M_OIL * (z - owc_a),
+                "fluid_type": "OIL",
+                "zone": "S1",
+            }
+            for z in (1400.0, 1408.0, 1415.0)
+        ]
+        + [
+            {
+                "depth": z,
+                "pressure": p_a + PSI_PER_M_WATER * (z - owc_a),
+                "fluid_type": "WATER",
+                "zone": "S2",
+            }
+            for z in (1425.0, 1435.0, 1445.0)
+        ]
+    )
+    wb.add_pressure_tests(
+        [
+            {
+                "depth": z,
+                "pressure": p_b + PSI_PER_M_OIL * (z - owc_b),
+                "fluid_type": "OIL",
+                "zone": "S1",
+            }
+            for z in (1425.0, 1435.0, 1442.0)
+        ]
+        + [
+            {
+                "depth": z,
+                "pressure": p_b + PSI_PER_M_WATER * (z - owc_b),
+                "fluid_type": "WATER",
+                "zone": "S2",
+            }
+            for z in (1455.0, 1465.0, 1475.0)
+        ]
+    )
+    session.commit()
+    session.expire_all()
+
+    r_cmp = _analyze(
+        pid,
+        well_names=["CMP-A", "CMP-B"],
+        group_by_zone=True,
+        group_by_well=True,
+        zone_groups=[
+            {"name": "CMP-A · System 1", "zones": ["S1", "S2"], "well_name": "CMP-A"},
+            {"name": "CMP-B · System 1", "zones": ["S1", "S2"], "well_name": "CMP-B"},
+        ],
+        overrides_by_zone={"CMP-A · System 1": {"OIL": {"density_gcc": 0.78}}},
+        n_simulations=100,
+    )
+    assert set(r_cmp["by_zone"].keys()) == {"CMP-A · System 1", "CMP-B · System 1"}
+    assert r_cmp["by_zone"]["CMP-A · System 1"]["well_name"] == "CMP-A"
+    assert r_cmp["by_zone"]["CMP-B · System 1"]["well_name"] == "CMP-B"
+    assert r_cmp["by_zone"]["CMP-A · System 1"]["contacts"]["OWC"][
+        "tvdss_p50"
+    ] == pytest.approx(owc_a, abs=1.0)
+    assert r_cmp["by_zone"]["CMP-B · System 1"]["contacts"]["OWC"][
+        "tvdss_p50"
+    ] == pytest.approx(owc_b, abs=0.3)
+    # Override on CMP-A does not leak into CMP-B
+    assert r_cmp["by_zone"]["CMP-A · System 1"]["gradients"]["OIL"][
+        "density_gcc"
+    ] == pytest.approx(0.78, abs=0.01)
+    assert r_cmp["by_zone"]["CMP-B · System 1"]["gradients"]["OIL"]["method"] == "ols"
+
+    # With group_by_well=False and un-scoped zone group, both wells pool into one compartment
+    r_pool = _analyze(
+        pid,
+        well_names=["CMP-A", "CMP-B"],
+        group_by_zone=True,
+        group_by_well=False,
+        zone_groups=[{"name": "Field System", "zones": ["S1", "S2"]}],
+        n_simulations=100,
+    )
+    assert set(r_pool["by_zone"].keys()) == {"Field System"}
+    assert r_pool["by_zone"]["Field System"]["n_points"] == 12

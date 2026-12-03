@@ -93,6 +93,185 @@ def test_invaded_zone_correction_leaves_unflagged_samples_unchanged():
     assert np.isnan(angle[0])
 
 
+@pytest.mark.parametrize("salinity_ppm,rho_mf", [(0.0, 1.0), (100_000.0, 1.06)])
+def test_invaded_zone_excavation_water_zone_null_check(salinity_ppm, rho_mf):
+    """Water-zone point with lithology_coeff=1.0 must select S_hi=0 and stay unchanged."""
+    sal = salinity_ppm / 1_000_000.0
+    hw = rho_mf * (1.0 - sal)
+    phi = 0.28
+    # Clean water-bearing sand on the (SAND, CLAY, (hw, rho_mf)) water line (Vcl = 0)
+    nphi_wet = (1.0 - phi) * SAND[0] + phi * hw
+    rhob_wet = (1.0 - phi) * SAND[1] + phi * rho_mf
+
+    nphi_c, rhob_c, sat, _ = invaded_zone_hc_correction(
+        nphi=np.array([nphi_wet]),
+        rhob=np.array([rhob_wet]),
+        vsh_gr=np.array([0.0]),
+        rho_hc=np.array([0.15]),
+        rho_mf=rho_mf,
+        salinity_ppm=salinity_ppm,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=np.array([True]),
+        lithology_coeff=1.0,
+    )
+    assert sat[0] == pytest.approx(0.0, abs=1e-6)
+    assert nphi_c[0] == pytest.approx(nphi_wet, abs=1e-6)
+    assert rhob_c[0] == pytest.approx(rhob_wet, abs=1e-6)
+
+
+def test_invaded_zone_excavation_positive_in_gas_sand():
+    """Segesman-Liu excavation term adds a realistic positive NPHI shift in gas sands."""
+    nphi_no_ex, rhob_no_ex, sat_no_ex, _ = invaded_zone_hc_correction(
+        nphi=np.array([0.10]),
+        rhob=np.array([2.25]),
+        vsh_gr=np.array([0.0]),
+        rho_hc=np.array([0.15]),
+        rho_mf=1.0,
+        salinity_ppm=0.0,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=np.array([True]),
+        lithology_coeff=0.0,
+    )
+    nphi_ex, rhob_ex, sat_ex, _ = invaded_zone_hc_correction(
+        nphi=np.array([0.10]),
+        rhob=np.array([2.25]),
+        vsh_gr=np.array([0.0]),
+        rho_hc=np.array([0.15]),
+        rho_mf=1.0,
+        salinity_ppm=0.0,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=np.array([True]),
+        lithology_coeff=1.0,
+    )
+    # Gas crossover restored: both NPHI and RHOB increase
+    assert nphi_ex[0] > 0.10
+    assert rhob_ex[0] > 2.25
+    # With excavation included, less S_hi is required to restore NPHI back to the water line
+    assert 0.0 < sat_ex[0] < sat_no_ex[0]
+    assert nphi_ex[0] < nphi_no_ex[0] + 0.05
+
+
+def test_invaded_zone_obm_and_ssc_support():
+    # OBM filtrate (rho_mf=0.82, default HI_mf=1.0) in gas sand restores NPHI and RHOB
+    nphi_c, rhob_c, sat, _ = invaded_zone_hc_correction(
+        nphi=np.array([0.08]),
+        rhob=np.array([2.20]),
+        vsh_gr=np.array([0.0]),
+        rho_hc=np.array([0.15]),
+        rho_mf=0.82,
+        salinity_ppm=0.0,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=np.array([True]),
+        lithology_coeff=1.0,
+        mud_type="OBM",
+    )
+    assert sat[0] > 0.0
+    assert nphi_c[0] > 0.08
+    assert rhob_c[0] > 2.20
+
+    # SSC model targets Silt line intersection instead of Dry Clay when vsh_gr > 0
+    silt = (0.09, 2.68)
+    n_ss, r_ss, s_ss, _ = invaded_zone_hc_correction(
+        nphi=np.array([0.10]),
+        rhob=np.array([2.25]),
+        vsh_gr=np.array([0.25]),
+        rho_hc=np.array([0.15]),
+        rho_mf=1.0,
+        salinity_ppm=0.0,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=np.array([True]),
+        lithology_coeff=1.0,
+        model="sand_shale",
+    )
+    n_ssc, r_ssc, s_ssc, _ = invaded_zone_hc_correction(
+        nphi=np.array([0.10]),
+        rhob=np.array([2.25]),
+        vsh_gr=np.array([0.25]),
+        rho_hc=np.array([0.15]),
+        rho_mf=1.0,
+        salinity_ppm=0.0,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=np.array([True]),
+        lithology_coeff=1.0,
+        dry_silt_point=silt,
+        model="ssc",
+    )
+    assert s_ssc[0] != s_ss[0]
+    assert n_ssc[0] > 0.10 and r_ssc[0] > 2.25
+
+
+def test_sxo_hc_correction_water_null_gas_restoration_and_shale_protection():
+    from quick_pp.qaqc import sxo_hc_correction
+
+    # Row 0: 100% water (Sxo=1.0) -> unchanged
+    # Row 1: Gas sand (Sxo=0.55) -> NPHI & RHOB both increase
+    # Row 2: Shale (Vsh=0.75 >= cutoff 0.50) -> protected/unchanged even if Sxo < 1
+    nphi = np.array([0.25, 0.12, 0.34])
+    rhob = np.array([2.24, 2.15, 2.55])
+    sxo = np.array([1.0, 0.55, 0.70])
+    vsh = np.array([0.05, 0.05, 0.75])
+
+    nc, rc, flag, shc = sxo_hc_correction(
+        nphi=nphi,
+        rhob=rhob,
+        sxo=sxo,
+        rho_ma=2.65,
+        rho_mf=1.0,
+        hi_mf=1.0,
+        rho_hc=0.18,
+        hi_hc=0.40,
+        lithology_coeff=1.0,
+        vsh=vsh,
+        shale_cutoff=0.50,
+    )
+    # Water zone null check
+    assert flag[0] == 0.0
+    assert nc[0] == pytest.approx(nphi[0], abs=1e-10)
+    assert rc[0] == pytest.approx(rhob[0], abs=1e-10)
+    # Gas crossover restoration
+    assert flag[1] == 1.0
+    assert nc[1] > nphi[1]
+    assert rc[1] > rhob[1]
+    assert shc[1] == pytest.approx(0.45, abs=1e-6)
+    # Shale protection
+    assert flag[2] == 0.0
+    assert nc[2] == pytest.approx(nphi[2], abs=1e-10)
+    assert rc[2] == pytest.approx(rhob[2], abs=1e-10)
+
+
+def test_sxo_hc_correction_oil_apparent_density_and_positive_nphi():
+    from quick_pp.qaqc import sxo_hc_correction
+
+    # Oil sand (rho_hc=0.80, hi_hc=0.90) in freshwater WBM (rho_mf=1.0, hi_mf=1.0):
+    # Schlumberger apparent oil density is 1.19*0.80 - 0.188 = 0.764 g/cc -> strong
+    # positive RHOB restoration AND positive NPHI restoration (angle < 90 deg).
+    nphi = np.array([0.22])
+    rhob = np.array([2.24])
+    nc, rc, flag, shc = sxo_hc_correction(
+        nphi=nphi,
+        rhob=rhob,
+        sxo=np.array([0.45]),
+        rho_ma=2.65,
+        rho_mf=1.0,
+        hi_mf=1.0,
+        rho_hc=0.80,
+        hi_hc=0.90,
+        use_apparent_hc_density=True,
+        lithology_coeff=1.0,
+    )
+    assert flag[0] == 1.0
+    assert nc[0] > nphi[0] + 0.01
+    assert rc[0] > rhob[0] + 0.025
+    angle = math.degrees(math.atan2(rc[0] - rhob[0], nc[0] - nphi[0]))
+    assert 0.0 < angle < 90.0
+
+
 # --------------------------------------------------------------------------- core
 @pytest.mark.parametrize("phi,sg", [(0.25, 0.5), (0.30, 0.8), (0.10, 0.6), (0.05, 0.9)])
 def test_clean_gas_sand_exact_recovery(phi, sg):
@@ -280,6 +459,7 @@ def test_per_sample_correction_angles_are_supported():
 
 def test_ssc_hc_correction_targets_silt_endpoint():
     from quick_pp.utils import line_intersection
+
     silt = (0.09, 2.68)
     b_eff = line_intersection((SAND, CLAY), (WATER, silt))
     target_vsh = 0.25

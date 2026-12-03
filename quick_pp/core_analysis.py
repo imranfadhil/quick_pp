@@ -12,7 +12,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-from scipy.optimize import curve_fit
+from scipy.optimize import curve_fit, lsq_linear
 from tqdm import tqdm
 
 from quick_pp import logger
@@ -126,13 +126,17 @@ def pc_xplot(sw, pc, label=None, ylim=None):
 
 
 def pc_xplot_plotly(sw, pc, label=None, ylim=None, fig=go.Figure()):
-    """Generate J-Sw cross plot using Plotly.
+    """Generate Pc-Sw cross plot using Plotly.
 
     Args:
-        sw (float): Core water saturation (frac).
-        pc (float): Capillary pressure (psi).
-        label (str, optional): Label for the data group. Defaults to ''.
+        sw (array-like): Core water saturation (frac).
+        pc (array-like): Capillary pressure (psi).
+        label (str, optional): Label for the data group. Defaults to None.
         ylim (tuple, optional): Range for the y axis in (min, max) format. Defaults to None.
+        fig (go.Figure, optional): Existing Plotly figure to append traces to.
+
+    Returns:
+        go.Figure: Updated Plotly figure.
     """
     fig.add_trace(go.Scatter(x=sw, y=pc, name=label))
     fig.update_layout(
@@ -166,9 +170,10 @@ def j_xplot(
         a (float, optional): a constant in j=a*sw^b. Defaults to None.
         b (float, optional): b constant in j=a*sw^b. Defaults to None.
         core_group (array-like, optional): Grouping for core samples to be used for coloring. Defaults to None.
-        label (str, optional): Label for the data group. Defaults to ''.
-        ylim (tuple, optional): Range for the y axis in (min, max) format. Defaults to None.
+        label (str, optional): Label for the data group. Defaults to None.
         log_log (bool, optional): Whether to plot log-log or not. Defaults to False.
+        ax (matplotlib.axes.Axes, optional): Matplotlib axes to draw on. Defaults to None.
+        ylim (tuple, optional): Range for the y axis in (min, max) format. Defaults to None.
     """
     ax = ax or plt.gca()
 
@@ -216,12 +221,20 @@ def j_xplot(
 
 
 # Best-fit functions
-def _robust_fit_j_logspace(sw, j, dampen_outliers=True):
+def _robust_fit_j_logspace(sw, j, dampen_outliers=True, a_max=50.0):
     """Robust log-space IRLS fit for Leverett-J curve J = a * Swn^(-b) with outlier and asymptote dampening.
+
+    Args:
+        sw: Water saturation (or normalized water saturation) values.
+        j: Leverett-J or Pseudo-J values.
+        dampen_outliers (bool, optional): Apply Tukey/Huber IRLS and asymptote dampening. Defaults to True.
+        a_max (float, optional): Upper bound for multiplier constant ``a``. Use a larger value
+            (e.g. ``1e7``) for simplified height-form Pseudo-J ``h * sqrt(k / phi)``. Defaults to 50.0.
 
     Returns:
         tuple: (a, b, weights, sw_clean, j_clean)
     """
+    a_upper = max(float(a_max), 1.0)
     sw_arr = np.asarray(sw, dtype=float)
     j_arr = np.asarray(j, dtype=float)
     mask = np.isfinite(sw_arr) & np.isfinite(j_arr) & (sw_arr > 0) & (j_arr > 0)
@@ -231,19 +244,29 @@ def _robust_fit_j_logspace(sw, j, dampen_outliers=True):
         return 0.2, 0.3, np.ones(len(sw_arr), dtype=float), sw_arr, j_arr
 
     x = -np.log(np.clip(sw_arr, 1e-6, 1.0))
-    y = np.log(np.clip(j_arr, 1e-8, 1e8))
+    y = np.log(np.clip(j_arr, 1e-8, 1e12))
 
     if float(np.std(x)) < 1e-8:
-        a_const = float(np.clip(np.exp(np.median(y)), 1e-4, 50.0))
+        a_const = float(np.clip(np.exp(np.median(y)), 1e-4, a_upper))
         return round(a_const, 4), 0.5, np.ones(len(sw_arr), dtype=float), sw_arr, j_arr
 
     # Fast path for exact or near-noiseless synthetic power-law curves
     slope_ols, intercept_ols = np.polyfit(x, y, 1)
     resid_ols = y - (intercept_ols + slope_ols * x)
-    if not dampen_outliers or len(sw_arr) <= 5 and float(np.max(np.abs(resid_ols))) < 0.05:
-        a_ols = float(np.clip(np.exp(intercept_ols), 1e-4, 50.0))
+    if (
+        not dampen_outliers
+        or len(sw_arr) <= 5
+        and float(np.max(np.abs(resid_ols))) < 0.05
+    ):
+        a_ols = float(np.clip(np.exp(intercept_ols), 1e-4, a_upper))
         b_ols = float(np.clip(slope_ols, 0.02, 5.0))
-        return round(a_ols, 4), round(b_ols, 4), np.ones(len(sw_arr), dtype=float), sw_arr, j_arr
+        return (
+            round(a_ols, 4),
+            round(b_ols, 4),
+            np.ones(len(sw_arr), dtype=float),
+            sw_arr,
+            j_arr,
+        )
 
     # Dampen capillary asymptote pile-ups (Swn <= 0.055 at Swirr and Swn >= 0.90 below entry pressure)
     interior_mask = (sw_arr > 0.055) & (sw_arr < 0.90)
@@ -304,7 +327,7 @@ def _robust_fit_j_logspace(sw, j, dampen_outliers=True):
             b = float(np.clip(b_new, 0.05, 3.0))
         alpha = float(y_bar - b * x_bar)
 
-    a_val = float(np.clip(np.exp(alpha), 1e-4, 50.0))
+    a_val = float(np.clip(np.exp(alpha), 1e-4, a_upper))
     b_val = float(np.clip(b, 0.05, 3.0))
     return round(a_val, 4), round(b_val, 4), weights, sw_arr, j_arr
 
@@ -332,16 +355,24 @@ def fit_j_curve(sw, j, dampen_outliers=True):
 def skelt_harrison_xplot(
     sw, pc, gw, ghc, a, b, c, d, core_group=None, label=None, ylim=None, ax=None
 ):
-    """Generate Skelt-Harrison curve.
+    """Generate Skelt-Harrison capillary pressure curve crossplot.
 
     Args:
-        pc (float): Capillary pressure (psi).
-        sw (float): Core water saturation (frac).
-        h (float): Height above free water level (ft).
-        a (float): a constant from the best-fit curve. Related to Swirr.
-        b (float): b constant from the best-fit curve. Related to HAFWL.
-        c (float): c constant from the best-fit curve. Related to PTSD.
-        d (float): d constant from the best-fit curve. Related to entry pressure.
+        sw (array-like): Core water saturation (frac).
+        pc (array-like): Capillary pressure (psi).
+        gw (float): Formation water density (g/cc).
+        ghc (float): Hydrocarbon density (g/cc).
+        a (float): Constant from the best-fit curve (related to Swirr).
+        b (float): Constant from the best-fit curve (related to HAFWL).
+        c (float): Constant from the best-fit curve (related to PTSD).
+        d (float): Constant from the best-fit curve (related to entry pressure).
+        core_group (array-like, optional): Grouping for core samples used for coloring. Defaults to None.
+        label (str, optional): Legend label for the fitted curve. Defaults to None.
+        ylim (tuple, optional): Range for the y axis in `(min, max)` format. Defaults to None.
+        ax (matplotlib.axes.Axes, optional): Matplotlib axes to draw on. Defaults to None.
+
+    Returns:
+        matplotlib.axes.Axes: Axes containing the Skelt-Harrison plot.
     """
     ax = ax or plt.gca()
     ax.scatter(sw, pc, marker=".", c=core_group, cmap="Set1")
@@ -408,7 +439,9 @@ def fit_skelt_harrison_curve(sw, h):
         h_arr = h_arr[mask]
         if len(sw_arr) < 4:
             a_est = round(
-                float(np.clip(1.0 - np.nanmin(sw_arr) if len(sw_arr) else 0.85, 0.1, 0.98)),
+                float(
+                    np.clip(1.0 - np.nanmin(sw_arr) if len(sw_arr) else 0.85, 0.1, 0.98)
+                ),
                 3,
             )
             b_est = round(
@@ -492,40 +525,342 @@ def fit_cuddy_curve(bvw, pc):
         return 0.12, 0.35
 
 
-def perm_transform(poro, a, b):
+def perm_transform(poro, a, b, equation_type="power_law"):
     """Transform porosity to permeability using a and b constants.
 
     Args:
-        poro (float): Core porosity (frac).
-        a (float): a constant from the best-fit curve.
-        b (float): b constant from the best-fit curve.
+        poro (float or np.ndarray): Porosity (frac).
+        a (float): Multiplier constant from the best-fit curve.
+        b (float): Exponent or semi-log slope constant from the best-fit curve.
+        equation_type (str, optional): ``'power_law'`` (``a * poro**b``) or
+            ``'semilog_exp'`` (``a * 10**(b * poro)``). Defaults to ``'power_law'``.
 
     Returns:
-        float: Permeability (mD).
+        float or np.ndarray: Permeability (mD).
     """
+    eq = str(equation_type or "power_law").strip().lower()
+    if eq in ("semilog_exp", "semilog", "exponential"):
+        is_scalar = np.isscalar(poro)
+        exp_arg = np.clip(float(b) * np.asarray(poro, dtype=float), -20.0, 20.0)
+        res = float(a) * (10.0**exp_arg)
+        return float(res) if is_scalar else res
     return a * poro**b
 
 
-def fit_poroperm_curve(poro, perm):
+MULTIVARIATE_PREDICTOR_ORDER = ("VSHALE", "SWIRR", "DT")
+
+
+def _transform_extra_predictor(name: str, values: np.ndarray) -> np.ndarray:
+    """Transform an auxiliary permeability predictor into log10(K) regression space.
+
+    - ``VSHALE``: linear (``10^(c * VSHALE)``), well-behaved at VSHALE == 0.
+    - ``SWIRR``: log10 (``SWIRR^c``), matching Timur/Coates/Tixier power-law form.
+    - ``DT``: linear in us/ft (``10^(c * DT)``).
+    """
+    key = str(name).strip().upper()
+    arr = np.asarray(values, dtype=float)
+    if key == "SWIRR":
+        return np.log10(np.clip(arr, 1e-3, 1.0))
+    return arr
+
+
+def eval_multivariate_poroperm(
+    poro,
+    a: float,
+    b: float,
+    equation_type: str = "power_law",
+    extra_values: dict | None = None,
+    extra_coeffs: dict | None = None,
+):
+    """Evaluate univariate or multivariate log-linear permeability transform.
+
+    Supports both porosity forms:
+    - ``power_law``: ``K = a * poro^b * prod_i(term_i)``
+    - ``semilog_exp``: ``K = a * 10^(b * poro) * prod_i(term_i)``
+
+    where each auxiliary predictor term is:
+    - ``VSHALE``: ``10^(c_vsh * VSHALE)``
+    - ``SWIRR``: ``SWIRR^(c_swirr)``
+    - ``DT``: ``10^(c_dt * DT)``
+    """
+    is_scalar = np.isscalar(poro)
+    poro_arr = np.asarray(poro, dtype=float)
+    eq = str(equation_type or "power_law").strip().lower()
+    a_safe = max(float(a), 1e-16)
+    log_k = np.full(poro_arr.shape, np.log10(a_safe), dtype=float)
+    if eq in ("semilog_exp", "semilog", "exponential"):
+        log_k = log_k + float(b) * poro_arr
+    else:
+        log_k = log_k + float(b) * np.log10(np.clip(poro_arr, 1e-6, None))
+
+    if extra_coeffs and extra_values:
+        for pred_name, coeff in extra_coeffs.items():
+            key = str(pred_name).strip().upper()
+            if key not in extra_values or extra_values[key] is None:
+                continue
+            c_val = float(coeff)
+            if not np.isfinite(c_val) or c_val == 0.0:
+                continue
+            x_t = _transform_extra_predictor(
+                key, np.asarray(extra_values[key], dtype=float)
+            )
+            log_k = log_k + c_val * x_t
+
+    res = np.power(10.0, np.clip(log_k, -12.0, 12.0))
+    return float(res) if is_scalar else res
+
+
+def fit_multivariate_poroperm(
+    poro,
+    perm,
+    equation_type: str = "power_law",
+    extra_values: dict | None = None,
+    constrain_physical: bool = True,
+) -> dict:
+    """Fit univariate or multivariate log-linear permeability transform in log10(K) space.
+
+    Args:
+        poro: Porosity array (fraction, > 0).
+        perm: Permeability array (mD, > 0).
+        equation_type: ``'power_law'`` or ``'semilog_exp'``.
+        extra_values: Optional mapping of predictor name (``'VSHALE'``, ``'SWIRR'``,
+            ``'DT'``) to 1-D array aligned with ``poro`` and ``perm``.
+        constrain_physical: When True (default), enforces physical sign bounds
+            (``b >= 0``, ``c_VSHALE <= 0``, ``c_SWIRR <= 0``; ``DT`` unconstrained).
+
+    Returns:
+        dict with keys ``a``, ``b``, ``c`` (VSHALE slope if active), ``extra_coeffs``,
+        ``predictor_medians``, ``r2``, ``r2_adj``, ``rmse``, ``count``, ``physical_warning``.
+    """
+    eq = (
+        "semilog_exp"
+        if str(equation_type or "power_law").strip().lower()
+        in ("semilog_exp", "semilog", "exponential")
+        else "power_law"
+    )
+    poro_arr = np.asarray(poro, dtype=float)
+    perm_arr = np.asarray(perm, dtype=float)
+    raw_extra = {
+        str(k).strip().upper(): np.asarray(v, dtype=float)
+        for k, v in (extra_values or {}).items()
+        if v is not None
+    }
+    ordered_extra = [k for k in MULTIVARIATE_PREDICTOR_ORDER if k in raw_extra]
+    for k in raw_extra:
+        if k not in ordered_extra:
+            ordered_extra.append(k)
+
+    valid = (
+        np.isfinite(poro_arr) & np.isfinite(perm_arr) & (poro_arr > 0) & (perm_arr > 0)
+    )
+    for k in ordered_extra:
+        arr = raw_extra[k]
+        if len(arr) != len(poro_arr):
+            continue
+        valid = valid & np.isfinite(arr)
+        if k in ("SWIRR", "DT"):
+            valid = valid & (arr > 0)
+
+    p_v = poro_arr[valid]
+    k_v = perm_arr[valid]
+    extra_v = {
+        k: raw_extra[k][valid]
+        for k in ordered_extra
+        if len(raw_extra[k]) == len(poro_arr)
+    }
+    count_n = int(len(p_v))
+    predictor_medians = {
+        k: round(float(np.median(arr)), 4) for k, arr in extra_v.items() if len(arr) > 0
+    }
+
+    default_a, default_b = (0.05, 14.0) if eq == "semilog_exp" else (1.0, 1.0)
+    extra_coeffs: dict[str, float] = dict.fromkeys(ordered_extra, 0.0)
+
+    if count_n == 0:
+        return {
+            "a": default_a,
+            "b": default_b,
+            "c": extra_coeffs.get("VSHALE"),
+            "extra_coeffs": extra_coeffs,
+            "predictor_medians": predictor_medians,
+            "r2": None,
+            "r2_adj": None,
+            "rmse": None,
+            "count": 0,
+            "physical_warning": False,
+        }
+
+    if count_n == 1:
+        a_single = float(f"{max(1e-8, float(k_v[0])):.4g}")
+        return {
+            "a": a_single,
+            "b": 0.0,
+            "c": extra_coeffs.get("VSHALE"),
+            "extra_coeffs": extra_coeffs,
+            "predictor_medians": predictor_medians,
+            "r2": None,
+            "r2_adj": None,
+            "rmse": None,
+            "count": 1,
+            "physical_warning": False,
+        }
+
+    y = np.log10(np.clip(k_v, 1e-6, None))
+    x_phi = p_v if eq == "semilog_exp" else np.log10(np.clip(p_v, 1e-6, None))
+
+    # Build design columns; drop degenerate (near-constant) predictors or when N is too small
+    cols: list[np.ndarray] = [np.ones(count_n, dtype=float)]
+    col_names: list[str] = ["INTERCEPT"]
+    col_scales: list[float] = [1.0]
+    lb: list[float] = [-16.0]
+    ub: list[float] = [16.0]
+
+    phi_std = float(np.std(x_phi))
+    if phi_std > 1e-8:
+        cols.append(x_phi / phi_std)
+        col_names.append("PHI")
+        col_scales.append(phi_std)
+        lb.append(0.0 if constrain_physical else -np.inf)
+        ub.append(np.inf)
+
+    # Allow extra predictors only when we have enough samples (N >= params + 1) and variance
+    for k in ordered_extra:
+        if k not in extra_v:
+            continue
+        if count_n < len(cols) + 2:
+            continue
+        xk = _transform_extra_predictor(k, extra_v[k])
+        xk_std = float(np.std(xk))
+        if xk_std <= 1e-6:
+            continue
+        cols.append(xk / xk_std)
+        col_names.append(k)
+        col_scales.append(xk_std)
+        if constrain_physical and k in ("VSHALE", "SWIRR"):
+            lb.append(-np.inf)
+            ub.append(0.0)
+        else:
+            lb.append(-np.inf)
+            ub.append(np.inf)
+
+    X = np.column_stack(cols)
+    if len(cols) == 1:
+        log10_a = float(np.median(y))
+        beta_map = {"INTERCEPT": log10_a}
+    else:
+        try:
+            if constrain_physical:
+                sol = lsq_linear(X, y, bounds=(lb, ub))
+                beta_scaled = sol.x
+            else:
+                beta_scaled, _, _, _ = np.linalg.lstsq(X, y, rcond=None)
+            beta_map = {
+                name: float(val / scale)
+                for name, val, scale in zip(
+                    col_names, beta_scaled, col_scales, strict=True
+                )
+            }
+        except Exception as e:
+            logger.warning(f"Multivariate poroperm fit failed, using fallback: {e}")
+            beta_map = {"INTERCEPT": float(np.median(y))}
+
+    log10_a_fit = float(np.clip(beta_map.get("INTERCEPT", 0.0), -16.0, 16.0))
+    a_raw = float(10.0**log10_a_fit)
+    a_val = (
+        round(a_raw, 2)
+        if (eq == "power_law" and a_raw >= 1.0 and a_raw < 1e7)
+        else float(f"{max(1e-12, a_raw):.4g}")
+    )
+    b_val = round(float(beta_map.get("PHI", 0.0)), 3)
+    for k in ordered_extra:
+        raw_c = float(beta_map.get(k, 0.0))
+        # Use 4 decimals for DT (since DT is ~50-120 us/ft, slope is ~0.01-0.05) and 3 decimals otherwise
+        extra_coeffs[k] = round(raw_c, 4 if k == "DT" else 3)
+
+    pred_k = eval_multivariate_poroperm(
+        p_v,
+        a_val,
+        b_val,
+        equation_type=eq,
+        extra_values=extra_v,
+        extra_coeffs=extra_coeffs,
+    )
+    log_k_pred = np.log10(np.clip(pred_k, 1e-6, None))
+    ss_res = float(np.sum((y - log_k_pred) ** 2))
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    r2_val = round(1.0 - ss_res / ss_tot, 4) if ss_tot > 1e-12 else 0.0
+    rmse_val = round(float(np.sqrt(ss_res / count_n)), 4)
+
+    n_predictors = max(1, len(cols) - 1)
+    if count_n > n_predictors + 1 and ss_tot > 1e-12:
+        r2_adj_val = round(
+            1.0
+            - (1.0 - (1.0 - ss_res / ss_tot))
+            * (count_n - 1)
+            / (count_n - n_predictors - 1),
+            4,
+        )
+    else:
+        r2_adj_val = r2_val
+
+    physical_warning = bool(
+        b_val < 0.0
+        or extra_coeffs.get("VSHALE", 0.0) > 0.0
+        or extra_coeffs.get("SWIRR", 0.0) > 0.0
+    )
+
+    return {
+        "a": a_val,
+        "b": b_val,
+        "c": extra_coeffs.get("VSHALE"),
+        "extra_coeffs": extra_coeffs,
+        "predictor_medians": predictor_medians,
+        "r2": r2_val,
+        "r2_adj": r2_adj_val,
+        "rmse": rmse_val,
+        "count": count_n,
+        "physical_warning": physical_warning,
+    }
+
+
+def fit_poroperm_curve(poro, perm, equation_type="power_law"):
     """Estimate a and b constants of best fit given core porosity and permeability values.
 
     Args:
-        poro (float): Core porosity (frac).
-        perm (float): Core permeability (mD).
+        poro (array-like): Core porosity (frac).
+        perm (array-like): Core permeability (mD).
+        equation_type (str, optional): ``'power_law'`` (``K = a * poro^b``) or
+            ``'semilog_exp'`` (``K = a * 10^(b * poro)``). Defaults to ``'power_law'``.
 
     Returns:
         tuple: a and b constants from the best-fit curve.
     """
     try:
-        # Filter out non-positive values which are invalid for logarithmic fitting
-        valid_data = (poro > 0) & (perm > 0)
+        poro_arr = np.asarray(poro, dtype=float)
+        perm_arr = np.asarray(perm, dtype=float)
+        valid_data = (
+            np.isfinite(poro_arr)
+            & np.isfinite(perm_arr)
+            & (poro_arr > 0)
+            & (perm_arr > 0)
+        )
         if not np.any(valid_data):
             logger.warning("No valid data points for poroperm curve fitting.")
             return 1, 1
 
-        popt, _ = curve_fit(
-            power_law_func, poro[valid_data], perm[valid_data], nan_policy="omit"
-        )
+        eq = str(equation_type or "power_law").strip().lower()
+        p_v = poro_arr[valid_data]
+        k_v = perm_arr[valid_data]
+        if eq in ("semilog_exp", "semilog", "exponential"):
+            if len(p_v) < 2 or float(np.std(p_v)) <= 1e-8:
+                return round(float(np.median(k_v)), 4), 0.0
+            b_slope, log10_a = np.polyfit(p_v, np.log10(np.clip(k_v, 1e-6, None)), 1)
+            a_raw = float(np.clip(10.0**log10_a, 1e-8, 1e8))
+            a_val = float(f"{a_raw:.4g}")
+            b_val = round(float(b_slope), 3)
+            return a_val, b_val
+
+        popt, _ = curve_fit(power_law_func, p_v, k_v, nan_policy="omit")
         a = [round(c) for c in popt][0]
         b = [round(c, 3) for c in popt][1]
         return a, b
@@ -573,7 +908,7 @@ def leverett_j(pc, ift, theta, perm, phit):
         float or np.ndarray: Leverett J value.
     """
     return (
-        0.21665
+        Config.LEVERETT_J_CONST
         * pc
         / (ift * abs(np.cos(np.radians(theta))))
         * (np.maximum(perm, 0.0) / np.maximum(phit, 1e-6)) ** (0.5)
@@ -715,6 +1050,353 @@ def sw_shf_leverett_j(
     return shf
 
 
+def calc_pseudo_j(
+    depth,
+    fwl,
+    perm,
+    poro,
+    gw=1.05,
+    ghc=0.80,
+    ift=30.0,
+    theta=30.0,
+    unit="metric",
+    formulation="leverett_pc",
+):
+    """Compute log-derived Pseudo-J function at open-hole log depths.
+
+    Inverts the capillary-pressure / height-above-FWL relationship directly from
+    wireline logs without laboratory SCAL capillary pressure curves:
+
+    1. Height above FWL: $h = \\max(\\text{TVDSS}_{\\text{FWL}} - \\text{TVDSS}, 0)$.
+    2. Buoyancy capillary pressure: $P_c = c_{\\text{unit}} (\\rho_w - \\rho_{hc}) h$,
+       where $c_{\\text{unit}} = 0.433$ psi/ft (imperial) or $0.433 \\times 3.28084$ psi/m (metric).
+    3. Pseudo-J formulation:
+       - ``'leverett_pc'`` (default, dimensionless, directly comparable to lab SCAL Leverett-J):
+         $$J_{\\text{pseudo}} = 0.2166 \\cdot \\frac{P_c}{\\sigma |\\cos\\theta|} \\sqrt{\\frac{k}{\\phi}}$$
+       - ``'height'`` (simplified single-fluid-leg form, omitting $\\Delta\\rho$ and $\\sigma\\cos\\theta$):
+         $$J_{\\text{pseudo}} = h \\sqrt{\\frac{k}{\\phi}}$$
+
+    Args:
+        depth (float or array-like): True vertical depth subsea (TVDSS, m or ft).
+        fwl (float or array-like): Free Water Level (TVDSS, same unit as ``depth``).
+        perm (float or array-like): Core-calibrated transform permeability ``PERM_TRANS`` (mD).
+        poro (float or array-like): Porosity (``PHIE`` or ``PHIT``, fraction).
+        gw (float or array-like, optional): Formation water density (g/cc). Defaults to 1.05.
+        ghc (float or array-like, optional): Hydrocarbon density (g/cc). Defaults to 0.80.
+        ift (float or array-like, optional): Reservoir interfacial tension (dynes/cm). Defaults to 30.0.
+        theta (float or array-like, optional): Contact angle (degrees). Defaults to 30.0.
+        unit (str, optional): ``'metric'``/``'m'`` or ``'imperial'``/``'ft'``. Defaults to ``'metric'``.
+        formulation (str, optional): ``'leverett_pc'`` or ``'height'``. Defaults to ``'leverett_pc'``.
+
+    Returns:
+        float, np.ndarray, or pd.Series: Pseudo-J values (NaN where $h \\le 0$, $k \\le 0$, or $\\phi \\le 0$).
+    """
+    is_scalar = (
+        np.isscalar(depth)
+        and np.isscalar(fwl)
+        and np.isscalar(perm)
+        and np.isscalar(poro)
+    )
+    depth_is_series = isinstance(depth, pd.Series)
+    depth_arr = np.asarray(depth, dtype=float)
+    fwl_arr = np.asarray(fwl, dtype=float)
+    perm_arr = np.asarray(perm, dtype=float)
+    poro_arr = np.asarray(poro, dtype=float)
+
+    h = fwl_arr - depth_arr
+    valid = (
+        np.isfinite(h)
+        & np.isfinite(perm_arr)
+        & np.isfinite(poro_arr)
+        & (h > 0.0)
+        & (perm_arr > 0.0)
+        & (poro_arr > 0.0)
+    )
+    sqrt_kp = np.where(
+        valid, np.sqrt(np.maximum(perm_arr, 0.0) / np.maximum(poro_arr, 1e-6)), np.nan
+    )
+
+    form = str(formulation or "leverett_pc").strip().lower()
+    if form in ("height", "simplified", "h_sqrt_k_phi"):
+        j_val = np.where(valid, h * sqrt_kp, np.nan)
+    else:
+        conv = (
+            0.433 * 3.28084
+            if str(unit or "metric").strip().lower() in ("metric", "m")
+            else 0.433
+        )
+        delta_rho = np.maximum(
+            np.asarray(gw, dtype=float) - np.asarray(ghc, dtype=float), 1e-6
+        )
+        pc = np.where(valid, h * delta_rho * conv, np.nan)
+        ift_arr = np.maximum(np.asarray(ift, dtype=float), 1e-6)
+        cos_theta = np.maximum(
+            np.abs(np.cos(np.radians(np.asarray(theta, dtype=float)))), 1e-6
+        )
+        j_val = np.where(
+            valid,
+            Config.LEVERETT_J_CONST * pc / (ift_arr * cos_theta) * sqrt_kp,
+            np.nan,
+        )
+
+    if is_scalar:
+        return float(j_val)
+    if depth_is_series:
+        return pd.Series(j_val, index=depth.index)
+    return j_val
+
+
+def sw_shf_pseudo_j(
+    perm,
+    poro,
+    depth,
+    fwl,
+    a,
+    b,
+    gw=1.05,
+    ghc=0.80,
+    ift=30.0,
+    theta=30.0,
+    phie=None,
+    swirr=0.0,
+    unit="metric",
+    formulation="leverett_pc",
+    clip=True,
+):
+    """Evaluate water saturation from a fitted Pseudo-J Saturation-Height Function.
+
+    Inverts $J_{\\text{pseudo}} = a \\cdot S_w^{-b}$ (or $a \\cdot S_{wn}^{-b}$ when ``swirr > 0``):
+      $$S_{w,\\text{SHF}} = S_{wirr} + (1 - S_{wirr}) \\left(\\frac{a}{J_{\\text{pseudo}}}\\right)^{1/b}$$
+
+    Supports both ``'leverett_pc'`` (buoyancy-scaled dimensionless Leverett-J) and
+    ``'height'`` (simplified $h\\sqrt{k/\\phi}$) formulations.
+    """
+    form = str(formulation or "leverett_pc").strip().lower()
+    if form not in ("height", "simplified", "h_sqrt_k_phi"):
+        return sw_shf_leverett_j(
+            perm=perm,
+            phit=poro,
+            depth=depth,
+            fwl=fwl,
+            ift=ift,
+            theta=theta,
+            gw=gw,
+            ghc=ghc,
+            a=a,
+            b=b,
+            phie=phie,
+            swirr=swirr,
+            unit=unit,
+            clip=clip,
+        )
+
+    is_scalar = (
+        np.isscalar(perm)
+        and np.isscalar(poro)
+        and np.isscalar(depth)
+        and np.isscalar(fwl)
+        and np.isscalar(a)
+        and np.isscalar(b)
+    )
+    depth_is_series = isinstance(depth, pd.Series)
+    h = np.asarray(fwl, dtype=float) - np.asarray(depth, dtype=float)
+    j_val = calc_pseudo_j(
+        depth=depth,
+        fwl=fwl,
+        perm=perm,
+        poro=poro,
+        unit=unit,
+        formulation="height",
+    )
+    b_abs = np.abs(np.asarray(b, dtype=float))
+    a_arr = np.asarray(a, dtype=float)
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        shf = np.where(
+            (h > 0) & np.isfinite(j_val) & (j_val > 0) & (a_arr > 0) & (b_abs > 0),
+            (a_arr / j_val) ** (1.0 / b_abs),
+            1.0,
+        )
+
+    if swirr is not None:
+        shf = swirr + (1.0 - swirr) * shf
+
+    if phie is not None:
+        swb = np.clip(1.0 - (phie / np.maximum(poro, 1e-6)), 0.0, 1.0)
+        shf = shf * (1.0 - swb) + swb
+
+    if clip:
+        shf = np.where(h <= 0, 1.0, np.clip(shf, 0.0, 1.0))
+
+    if is_scalar:
+        return float(shf)
+    if depth_is_series:
+        return pd.Series(shf, index=depth.index)
+    return shf
+
+
+def fit_pseudo_j_params(
+    log_df: pd.DataFrame,
+    sat_col: str = "SW",
+    j_col: str = "J_PSEUDO",
+    rock_flag_col: str = "ROCK_FLAG",
+    fit_scope: str = "per_rt",
+    formulation: str = "leverett_pc",
+    use_binning: bool = True,
+    n_bins: int = 25,
+    min_points: int = 4,
+    dampen_outliers: bool = True,
+) -> dict:
+    """Fit Pseudo-J power-law parameters ``J_pseudo = a * Sw^(-b)`` per rock type or globally.
+
+    Uses optional equal-count quantile binning in ``log(J_pseudo)`` space to prevent
+    thick homogeneous pay intervals from dominating transition-zone leverage, followed
+    by robust IRLS log-space regression.
+
+    Returns:
+        dict with keys:
+          - ``fits``: mapping ``str(rf) -> {a, b, rmse, r2, sw_rmse, count, sw_iqr, sw_span}``
+          - ``binned_points``: list of ``{rock_flag, sw, j, count}`` bin centroids for plotting
+          - ``warnings``: list of diagnostic warning strings (e.g., narrow transition zone)
+    """
+    form = str(formulation or "leverett_pc").strip().lower()
+    a_max = 1e7 if form in ("height", "simplified", "h_sqrt_k_phi") else 50.0
+    scope = (
+        "global" if str(fit_scope or "per_rt").strip().lower() == "global" else "per_rt"
+    )
+
+    if (
+        log_df is None
+        or log_df.empty
+        or sat_col not in log_df.columns
+        or j_col not in log_df.columns
+    ):
+        return {
+            "fits": {},
+            "binned_points": [],
+            "warnings": ["No valid log samples for Pseudo-J fitting."],
+        }
+
+    work = log_df.copy()
+    work[sat_col] = pd.to_numeric(work[sat_col], errors="coerce")
+    work[j_col] = pd.to_numeric(work[j_col], errors="coerce")
+    if rock_flag_col not in work.columns or scope == "global":
+        work["_RF_FIT"] = 1
+    else:
+        work["_RF_FIT"] = pd.to_numeric(work[rock_flag_col], errors="coerce")
+    work = work[
+        work[sat_col].notna()
+        & work[j_col].notna()
+        & work["_RF_FIT"].notna()
+        & (work[sat_col] > 0.0)
+        & (work[sat_col] <= 1.0)
+        & (work[j_col] > 0.0)
+    ].copy()
+    if work.empty:
+        return {
+            "fits": {},
+            "binned_points": [],
+            "warnings": ["No valid positive (Sw, J_pseudo) pairs after filtering."],
+        }
+
+    work["_RF_FIT"] = work["_RF_FIT"].round().astype(int)
+    fits: dict = {}
+    binned_points: list[dict] = []
+    warnings: list[str] = []
+
+    for rf_val, grp in work.groupby("_RF_FIT"):
+        sw_raw = grp[sat_col].to_numpy(dtype=float)
+        j_raw = grp[j_col].to_numpy(dtype=float)
+        n_raw = int(len(sw_raw))
+        if n_raw < max(2, int(min_points)):
+            warnings.append(
+                f"RT {int(rf_val)} has only {n_raw} valid log sample(s) (minimum {min_points}) — skipped."
+            )
+            continue
+
+        sw_iqr = float(np.percentile(sw_raw, 75) - np.percentile(sw_raw, 25))
+        sw_span = float(np.percentile(sw_raw, 95) - np.percentile(sw_raw, 5))
+        if sw_iqr < 0.06:
+            scope_lbl = "Global fit" if scope == "global" else f"RT {int(rf_val)}"
+            warnings.append(
+                f"{scope_lbl}: narrow saturation spread (IQR={sw_iqr:.3f}) — limited transition-zone coverage may make exponent b sensitive."
+            )
+
+        sw_fit_arr = sw_raw
+        j_fit_arr = j_raw
+        n_bins_eff = min(max(6, min(int(n_bins), 60)), max(3, n_raw // 2))
+        if use_binning and n_raw >= 10:
+            log_j = np.log(np.clip(j_raw, 1e-8, 1e12))
+            edges = np.quantile(log_j, np.linspace(0.0, 1.0, n_bins_eff + 1))
+            edges = np.unique(edges)
+            if len(edges) >= 4:
+                b_sw = []
+                b_j = []
+                for bi in range(len(edges) - 1):
+                    lo = edges[bi]
+                    hi = edges[bi + 1]
+                    if bi == len(edges) - 2:
+                        m_bin = (log_j >= lo) & (log_j <= hi)
+                    else:
+                        m_bin = (log_j >= lo) & (log_j < hi)
+                    cnt = int(np.sum(m_bin))
+                    if cnt >= 2:
+                        med_sw = float(np.median(sw_raw[m_bin]))
+                        med_j = float(np.median(j_raw[m_bin]))
+                        b_sw.append(med_sw)
+                        b_j.append(med_j)
+                        binned_points.append(
+                            {
+                                "rock_flag": int(rf_val),
+                                "sw": round(med_sw, 5),
+                                "j": round(med_j, 5),
+                                "count": cnt,
+                            }
+                        )
+                if len(b_sw) >= 3:
+                    sw_fit_arr = np.asarray(b_sw, dtype=float)
+                    j_fit_arr = np.asarray(b_j, dtype=float)
+
+        a_val, b_val, _, _, _ = _robust_fit_j_logspace(
+            sw_fit_arr, j_fit_arr, dampen_outliers=dampen_outliers, a_max=a_max
+        )
+
+        # Evaluate fit diagnostics against all raw points in the group
+        j_pred = np.clip(
+            a_val * np.power(np.clip(sw_raw, 1e-4, 1.0), -b_val), 1e-8, 1e12
+        )
+        y_log = np.log(np.clip(j_raw, 1e-8, 1e12))
+        yp_log = np.log(j_pred)
+        ss_res_log = float(np.sum((y_log - yp_log) ** 2))
+        ss_tot_log = float(np.sum((y_log - float(np.mean(y_log))) ** 2))
+        r2_log = max(0.0, 1.0 - ss_res_log / ss_tot_log) if ss_tot_log > 1e-12 else 0.0
+
+        sw_pred = np.clip(
+            np.power(
+                np.clip(a_val / np.maximum(j_raw, 1e-8), 1e-12, 1e12),
+                1.0 / max(b_val, 1e-4),
+            ),
+            0.0,
+            1.0,
+        )
+        sw_rmse = float(np.sqrt(np.mean((sw_raw - sw_pred) ** 2)))
+        j_rmse = float(np.sqrt(np.mean((j_raw - j_pred) ** 2)))
+
+        fits[str(int(rf_val))] = {
+            "a": round(float(a_val), 4),
+            "b": round(float(b_val), 4),
+            "rmse": round(sw_rmse, 4),
+            "sw_rmse": round(sw_rmse, 4),
+            "j_rmse": round(j_rmse, 4),
+            "r2": round(r2_log, 4),
+            "count": n_raw,
+            "sw_iqr": round(sw_iqr, 4),
+            "sw_span": round(sw_span, 4),
+        }
+
+    return {"fits": fits, "binned_points": binned_points, "warnings": warnings}
+
+
 def sw_shf_cuddy(phit, depth, fwl, gw, ghc, a, b, unit="imperial", clip=True):
     """Estimate water saturation based on Cuddy's saturation height function.
 
@@ -771,7 +1453,7 @@ def sw_shf_choo(perm, phit, phie, depth, fwl, ift, theta, gw, ghc, b0=0.4):
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         shf = 10 ** ((2 * b0 - 1) * np.log10(1 + swb**-1) + np.log10(1 + swb)) / (
             (
-                0.2166
+                Config.LEVERETT_J_CONST
                 * (pc / (ift * abs(np.cos(np.radians(theta)))))
                 * (perm / phit) ** (0.5)
             )
@@ -1152,7 +1834,9 @@ def apply_autocorrelation_correction(data, shifted_core_data, replace_core_data=
     corrected_core_df.rename(columns={"DEPTH_CORRECTED": "DEPTH"}, inplace=True)
 
     corrected_core_df["REMARKS"] = corrected_core_df.apply(
-        lambda row: f"Corrected from {row['ORIGINAL_DEPTH']:.2f} (Shift: {row['DEPTH_SHIFT']:.2f})",
+        lambda row: (
+            f"Corrected from {row['ORIGINAL_DEPTH']:.2f} (Shift: {row['DEPTH_SHIFT']:.2f})"
+        ),
         axis=1,
     )
 
@@ -1758,7 +2442,9 @@ def auto_j_params(
             dtype=float,
         )
         rf_idx = np.arange(k_groups, dtype=float)
-        cov_rf_mu = float(np.sum((rf_idx - np.mean(rf_idx)) * (mu_vals - np.mean(mu_vals))))
+        cov_rf_mu = float(
+            np.sum((rf_idx - np.mean(rf_idx)) * (mu_vals - np.mean(mu_vals)))
+        )
 
         # Order from lowest J curve to highest J curve following physical rock-type progression
         if cov_rf_mu >= 0.0:
@@ -1766,7 +2452,9 @@ def auto_j_params(
         else:
             order = list(range(k_groups - 1, -1, -1))
 
-        sqrt_counts = np.array([np.sqrt(max(r["count"], 1)) for r in group_records], dtype=float)
+        sqrt_counts = np.array(
+            [np.sqrt(max(r["count"], 1)) for r in group_records], dtype=float
+        )
         b_raw = np.array([r["b"] for r in group_records], dtype=float)
         b_shared = float(
             np.clip(np.sum(sqrt_counts * b_raw) / np.sum(sqrt_counts), 0.15, 2.2)
@@ -1778,7 +2466,11 @@ def auto_j_params(
         # Initialize monotonic endpoints R_j (at Swn=1, u=0) and L_j (at Swn=0.01, u=u_max)
         mu_ordered = np.array([mu_vals[idx] for idx in order], dtype=float)
         mu_mono = np.zeros(k_groups, dtype=float)
-        mu_mono[0] = float(np.min(mu_ordered)) if mu_ordered[0] > np.median(mu_ordered) else float(mu_ordered[0])
+        mu_mono[0] = (
+            float(np.min(mu_ordered))
+            if mu_ordered[0] > np.median(mu_ordered)
+            else float(mu_ordered[0])
+        )
         for j_i in range(1, k_groups):
             mu_mono[j_i] = max(float(mu_ordered[j_i]), mu_mono[j_i - 1] + delta * 1.2)
         # Re-center monotonic mid-levels to match the empirical mean level
@@ -1932,7 +2624,9 @@ def auto_skelt_harrison_params(core_data, excluded_samples=None, cluster_by=None
 
     params_list = []
     for group_key, data in core_data.groupby(grouping_cols):
-        clean_data = data.dropna(subset=[sw_col, "H"]).query(f"{sw_col} >= 0 and H >= 0")
+        clean_data = data.dropna(subset=[sw_col, "H"]).query(
+            f"{sw_col} >= 0 and H >= 0"
+        )
         if len(clean_data) < 2:
             continue
 

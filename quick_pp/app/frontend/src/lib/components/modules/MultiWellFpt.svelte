@@ -10,6 +10,7 @@
 		type FptOverride,
 		type FptPhase
 	} from '$lib/state/fpt.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { zoneSelectionLabel } from '$lib/state/projectParams.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
@@ -17,23 +18,48 @@
 
 	let owcName = $state<'FWL' | 'OWC'>('FWL');
 	let confirmWrite = $state(false);
+	let showGroupEditor = $state(false);
 
 	const PHASE_LABEL: Record<FptPhase, string> = { GAS: 'Gas', OIL: 'Oil', WATER: 'Water' };
 
-	// Reset module state when switching projects; restore saved settings for the zone selection
+	// Reset module state when switching projects; isolate & restore saved settings per well scope
 	let lastProjectId: string | null = null;
+	let lastWellScopeId: string = '';
 	$effect(() => {
 		const pid = workbench.projectId;
 		const _gen = projectData.projectModuleParams;
+		const _wellCount = projectData.wells.length;
+		const _selWells = [...projectData.selectedWellNames];
 		void workbench.selectedZones;
 		untrack(() => {
+			if (!pid) return;
 			if (pid !== lastProjectId) {
 				lastProjectId = pid;
+				lastWellScopeId = '';
 				fpt.reset();
 			}
-			fpt.restoreSettings();
+			const nextWellScopeId = `${pid}|${fpt.wellScopeKey()}`;
+			if (nextWellScopeId !== lastWellScopeId) {
+				const prev = lastWellScopeId || null;
+				lastWellScopeId = nextWellScopeId;
+				fpt.switchScope(prev);
+			} else {
+				fpt.restoreSettings(false, false);
+			}
 		});
 		void _gen;
+		void _wellCount;
+		void _selWells;
+	});
+
+	// Keep FPT depth unit synchronized with the global depthDisplay preference
+	$effect(() => {
+		const globalUnit = depthDisplay.unit;
+		untrack(() => {
+			if (fpt.depthUnit !== globalUnit) {
+				fpt.depthUnit = globalUnit;
+			}
+		});
 	});
 
 	// Debounced live re-analysis whenever scope or settings change
@@ -47,13 +73,19 @@
 			n: fpt.nSimulations,
 			zf: fpt.useZoneFilter,
 			gz: fpt.groupZones,
+			gw: fpt.groupByWell,
+			zg: $state.snapshot(fpt.zoneGroups),
 			az: fpt.activeZone,
 			zones: workbench.selectedZones,
 			wells: projectData.selectedWellNames,
 			ov: $state.snapshot(fpt.overrides),
 			ovz: $state.snapshot(fpt.overridesByZone),
 			ref: fpt.refDensity,
-			fluids: $state.snapshot(fpt.allowedFluids)
+			erm: fpt.excessRefMode,
+			srw: fpt.sharedRegionalWater,
+			srww: $state.snapshot(fpt.sharedRegionalWaterByWell),
+			fluids: $state.snapshot(fpt.allowedFluids),
+			fluidz: $state.snapshot(fpt.allowedFluidsByZone)
 		});
 		if (!workbench.projectId) return;
 		void sig;
@@ -69,12 +101,17 @@
 	let res = $derived(fpt.result);
 	let currentOverrides = $derived(fpt.getOverridesForZone());
 	let availableZones = $derived(fpt.availableZones);
+	let availableGroups = $derived(fpt.availableGroups);
+	let activeAllowedFluids = $derived(fpt.getAllowedFluids());
+	let activeFluidSystem = $derived(fpt.getFluidSystem());
+	let activeGroupCount = $derived(fpt.zoneGroups.filter((g) => g.zones.length > 0).length);
+	let ungroupedZones = $derived(availableZones.filter((z) => !fpt.groupForZone(z)));
 
-	let zoneCounts = $derived.by(() => {
+	let groupCounts = $derived.by(() => {
 		const map: Record<string, number> = {};
 		for (const p of res?.points ?? []) {
-			const z = (p.zone || 'Unzoned').trim();
-			map[z] = (map[z] ?? 0) + 1;
+			const g = (p.zone_group || p.zone || 'Unzoned').trim();
+			map[g] = (map[g] ?? 0) + 1;
 		}
 		return map;
 	});
@@ -85,7 +122,7 @@
 			fpt.activeZone !== 'ALL'
 				? allPts.filter(
 						(p) =>
-							(p.zone || 'Unzoned').trim().toUpperCase() ===
+							(p.zone_group || p.zone || 'Unzoned').trim().toUpperCase() ===
 							fpt.activeZone.trim().toUpperCase()
 				  )
 				: allPts;
@@ -197,53 +234,276 @@
 				</div>
 			{/if}
 
-			<!-- Zone / Compartment Selector -->
-			{#if availableZones.length > 1}
+			<!-- Multi-Well Fit Mode (Compare per-well interpretations vs Pool across wells) -->
+			{#if (fpt.scopeWells()?.length ?? projectData.wells.length) > 1}
+				<div
+					class="mt-1.5 flex items-center justify-between gap-1 border-t border-[var(--border-hairline)] pt-1.5 text-[9.5px]"
+				>
+					<div
+						class="flex h-5 items-center rounded-xs border border-[var(--border-hairline)] bg-white p-0.5"
+					>
+						<button
+							type="button"
+							onclick={() => fpt.setGroupByWell(true)}
+							class="h-4 rounded-xs px-1.5 font-semibold transition-colors {fpt.groupByWell
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+							title="Keep each well's saved pressure systems, gradients & contacts separate side-by-side"
+						>
+							Separate by well
+						</button>
+						<button
+							type="button"
+							onclick={() => fpt.setGroupByWell(false)}
+							class="h-4 rounded-xs px-1.5 font-semibold transition-colors {!fpt.groupByWell
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+							title="Pool matching zones / groups across selected wells into joint field-wide fits"
+						>
+							Pool across wells
+						</button>
+					</div>
+					<button
+						type="button"
+						onclick={() => fpt.syncFromIndividualWells()}
+						class="h-5 rounded-xs border border-sky-200 bg-sky-50 px-1.5 text-[9px] font-semibold text-sky-800 hover:bg-sky-100"
+						title="Re-import saved groups, overrides & water settings from each selected well"
+					>
+						↻ Sync wells
+					</button>
+				</div>
+			{/if}
+
+			<!-- Zone / Pressure System Selector -->
+			{#if availableZones.length > 1 || fpt.zoneGroups.length > 0}
 				<div
 					class="mt-1.5 flex flex-col gap-1 border-t border-[var(--border-hairline)] pt-1.5"
 				>
-					<div class="flex items-center justify-between text-[10px]">
+					<div class="flex items-center justify-between gap-1 text-[10px]">
 						<span class="font-semibold text-[var(--text-primary)]"
-							>Fitting Zone / Compartment:</span
+							>Pressure System / Zone:</span
 						>
-						<label
-							class="flex cursor-pointer items-center gap-1 text-[9.5px] text-[var(--text-muted)]"
-							title="Fit gradients and contacts independently per zone"
-						>
-							<input type="checkbox" bind:checked={fpt.groupZones} class="h-3 w-3" />
-							<span>Group by zone</span>
-						</label>
+						<div class="flex items-center gap-1.5">
+							<label
+								class="flex cursor-pointer items-center gap-1 text-[9.5px] text-[var(--text-muted)]"
+								title="Fit gradients and contacts per zone or pressure group"
+							>
+								<input type="checkbox" bind:checked={fpt.groupZones} class="h-3 w-3" />
+								<span>By zone</span>
+							</label>
+							{#if fpt.groupZones && availableZones.length > 1}
+								<button
+									type="button"
+									onclick={() => (showGroupEditor = !showGroupEditor)}
+									class="rounded-xs border px-1.5 py-0.5 text-[9px] font-semibold transition-colors {showGroupEditor ||
+									activeGroupCount > 0
+										? 'border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100'
+										: 'border-[var(--border-hairline)] bg-white text-[var(--text-secondary)] hover:bg-slate-50'}"
+									title="Group communicating zones that share a single pressure system"
+								>
+									{activeGroupCount > 0
+										? `Groups (${activeGroupCount})`
+										: 'Group zones'}
+									{showGroupEditor ? '▴' : '▾'}
+								</button>
+							{/if}
+						</div>
 					</div>
-					<div class="flex flex-wrap gap-1">
-						<button
-							type="button"
-							onclick={() => (fpt.activeZone = 'ALL')}
-							class="rounded-xs px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {fpt.activeZone ===
-							'ALL'
-								? 'bg-[var(--accent-primary)] text-white'
-								: 'bg-slate-100 text-[var(--text-secondary)] hover:bg-slate-200'}"
-						>
-							All Zones ({res?.points?.length ?? 0})
-						</button>
-						{#each availableZones as z (z)}
+					{#if fpt.groupZones && availableGroups.length > 0}
+						<div class="flex flex-wrap gap-1">
 							<button
 								type="button"
-								onclick={() => (fpt.activeZone = z)}
-								class="rounded-xs px-1.5 py-0.5 text-[9.5px] font-medium transition-colors {fpt.activeZone ===
-								z
-									? 'bg-[var(--accent-primary)] font-semibold text-white'
+								onclick={() => (fpt.activeZone = 'ALL')}
+								class="rounded-xs px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {fpt.activeZone ===
+								'ALL'
+									? 'bg-[var(--accent-primary)] text-white'
 									: 'bg-slate-100 text-[var(--text-secondary)] hover:bg-slate-200'}"
 							>
-								{z} ({zoneCounts[z] ?? 0})
+								All ({res?.points?.length ?? 0})
 							</button>
-						{/each}
-					</div>
+							{#each availableGroups as g (g)}
+								{@const members = fpt.memberZonesOf(g)}
+								{@const isMulti = members.length > 1}
+								{@const hasOffset =
+									(res?.by_zone?.[g]?.zone_offsets?.length ?? 0) > 0}
+								<button
+									type="button"
+									onclick={() => (fpt.activeZone = g)}
+									title={isMulti
+										? `Shared pressure system: ${members.join(', ')}`
+										: g}
+									class="flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[9.5px] font-medium transition-colors {fpt.activeZone ===
+									g
+										? 'bg-[var(--accent-primary)] font-semibold text-white'
+										: 'bg-slate-100 text-[var(--text-secondary)] hover:bg-slate-200'}"
+								>
+									<span>{g}</span>
+									{#if isMulti}
+										<span
+											class="rounded-xs px-0.5 text-[8.5px] {fpt.activeZone ===
+											g
+												? 'bg-white/20 text-white'
+												: 'bg-sky-100 text-sky-800'}"
+										>
+											{members.length}z
+										</span>
+									{/if}
+									{#if hasOffset}
+										<span
+											class={fpt.activeZone === g
+												? 'text-amber-200'
+												: 'text-amber-600'}
+											title="Pressure offset detected across grouped zones"
+											>⚠</span
+										>
+									{/if}
+									<span class="opacity-75">({groupCounts[g] ?? 0})</span>
+								</button>
+							{/each}
+						</div>
+					{/if}
+
+					{#if fpt.groupZones && availableGroups.length > 1}
+						<label
+							class="mt-0.5 flex cursor-pointer items-center justify-between gap-1 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 py-1 text-[9.5px] text-[var(--text-secondary)] hover:bg-slate-50"
+							title="Pool valid Water points across all pressure systems into one regional aquifer line while keeping Gas and Oil fitted independently per system"
+						>
+							<span class="flex items-center gap-1.5">
+								<input
+									type="checkbox"
+									bind:checked={fpt.sharedRegionalWater}
+									class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] focus:ring-0"
+								/>
+								<span class="font-medium text-[var(--text-primary)]"
+									>Shared regional water line</span
+								>
+							</span>
+							{#if fpt.sharedRegionalWater && res?.regional_water}
+								<span class="mono-num text-[9px] font-semibold text-blue-700">
+									ρ {fmtNum(res.regional_water.density_gcc, 3)} · n={res
+										.regional_water.n_points}
+								</span>
+							{/if}
+						</label>
+					{/if}
+
+					<!-- Inline Zone Group Manager -->
+					{#if showGroupEditor && fpt.groupZones}
+						<div
+							class="mt-1 space-y-1.5 rounded-xs border border-sky-200 bg-white p-1.5 text-[10px]"
+						>
+							<div class="flex items-center justify-between gap-1">
+								<span class="font-semibold text-[var(--text-primary)]"
+									>Shared Pressure Systems</span
+								>
+								<div class="flex items-center gap-1">
+									<button
+										type="button"
+										onclick={() => fpt.createZoneGroup()}
+										class="rounded-xs border border-[var(--accent-primary)] bg-blue-50 px-1.5 py-0.5 text-[9px] font-semibold text-[var(--accent-primary)] hover:bg-blue-100"
+									>
+										+ New Group
+									</button>
+									{#if fpt.zoneGroups.length > 0}
+										<button
+											type="button"
+											onclick={() => fpt.resetZoneGroups()}
+											class="rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 py-0.5 text-[9px] text-[var(--text-muted)] hover:bg-slate-50 hover:text-[var(--text-primary)]"
+											title="Remove all custom zone groups"
+										>
+											Reset
+										</button>
+									{/if}
+								</div>
+							</div>
+							<p class="text-[9px] leading-snug text-[var(--text-muted)]">
+								Pool hydraulically communicating zones into one group for joint
+								gradient &amp; contact fitting. Ungrouped zones remain independent.
+							</p>
+							{#if fpt.zoneGroups.length === 0}
+								<div
+									class="rounded-xs border border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-center text-[9.5px] text-[var(--text-muted)]"
+								>
+									No custom groups yet. Click <strong>+ New Group</strong> to
+									combine zones.
+								</div>
+							{:else}
+								<div class="space-y-1.5">
+									{#each fpt.zoneGroups as grp (grp.id)}
+										<div
+											class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
+										>
+											<div class="mb-1 flex items-center gap-1">
+												<input
+													type="text"
+													value={grp.name}
+													onchange={(e) =>
+														fpt.renameZoneGroup(
+															grp.id,
+															(e.currentTarget as HTMLInputElement)
+																.value
+														)}
+													placeholder="Group name"
+													class="h-5 flex-1 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[10px] font-semibold text-[var(--text-primary)]"
+												/>
+												<span
+													class="mono-num text-[9px] text-[var(--text-muted)]"
+												>
+													{grp.zones.length}z
+												</span>
+												<button
+													type="button"
+													onclick={() => fpt.deleteZoneGroup(grp.id)}
+													class="h-5 w-5 rounded-xs text-[11px] text-[var(--text-muted)] hover:bg-red-50 hover:text-red-600"
+													title="Delete group (ungroup its zones)"
+												>
+													×
+												</button>
+											</div>
+											<div class="flex flex-wrap gap-1">
+												{#each availableZones as z (z)}
+													{@const owner = fpt.groupForZone(z)}
+													{@const inThis = owner?.id === grp.id}
+													{@const inOther = owner && owner.id !== grp.id}
+													<button
+														type="button"
+														onclick={() =>
+															fpt.toggleZoneInGroup(grp.id, z)}
+														title={inThis
+															? `Remove ${z} from ${grp.name}`
+															: inOther
+																? `Move ${z} from ${owner.name} to ${grp.name}`
+																: `Add ${z} to ${grp.name}`}
+														class="rounded-xs border px-1.5 py-0.5 text-[9px] transition-colors {inThis
+															? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] font-semibold text-white'
+															: inOther
+																? 'border-amber-200 bg-amber-50 text-amber-800 hover:border-amber-300'
+																: 'border-[var(--border-hairline)] bg-white text-[var(--text-secondary)] hover:bg-slate-50'}"
+													>
+														{inThis ? '✓ ' : '+ '}{z}{#if inOther}
+															<span class="opacity-70">
+																({owner.name})</span
+															>{/if}
+													</button>
+												{/each}
+											</div>
+										</div>
+									{/each}
+								</div>
+							{/if}
+							{#if ungroupedZones.length > 0 && fpt.zoneGroups.length > 0}
+								<div class="text-[9px] text-[var(--text-muted)]">
+									Independent: {ungroupedZones.join(', ')}
+								</div>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/if}
 
 			<p class="mt-1 text-[9.5px] leading-snug text-[var(--text-muted)]">
 				TVDSS is resolved per well from a TVDSS/TVD curve or directional survey (same
-				reference as SHF). Points are grouped and fitted independently per reservoir zone.
+				reference as SHF). Points are fitted per zone or custom pressure system.
 			</p>
 		</div>
 
@@ -267,7 +527,12 @@
 				<label class="flex flex-col gap-0.5">
 					<span class="text-[var(--text-muted)]">Depth unit (TVDSS)</span>
 					<select
-						bind:value={fpt.depthUnit}
+						value={fpt.depthUnit}
+						onchange={(e) => {
+							const next = e.currentTarget.value === 'ft' ? 'ft' : 'm';
+							fpt.depthUnit = next;
+							depthDisplay.setUnit(next);
+						}}
 						class="h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[11px]"
 					>
 						<option value="m">m</option>
@@ -308,20 +573,35 @@
 			<div
 				class="mb-2 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10.5px]"
 			>
-				<div class="flex items-center justify-between">
-					<span class="font-semibold text-[var(--text-primary)]"
-						>Reservoir Fluid System</span
-					>
-					<span class="mono-num text-[9px] text-[var(--text-muted)]">
-						{fpt.allowedFluids.map((f) => PHASE_LABEL[f]).join(' + ')}
+				<div class="flex items-center justify-between gap-1">
+					<span class="font-semibold text-[var(--text-primary)]">
+						Fluid System
+						{#if fpt.activeZone !== 'ALL'}
+							<span class="font-normal text-sky-700">({fpt.activeZone})</span>
+						{/if}
 					</span>
+					<div class="flex items-center gap-1.5">
+						{#if fpt.hasCustomFluidSystem()}
+							<button
+								type="button"
+								onclick={() => fpt.resetFluidSystem()}
+								class="text-[9px] font-medium text-blue-600 hover:underline"
+								title="Inherit global fluid system"
+							>
+								Reset
+							</button>
+						{/if}
+						<span class="mono-num text-[9px] text-[var(--text-muted)]">
+							{activeAllowedFluids.map((f) => PHASE_LABEL[f]).join(' + ')}
+						</span>
+					</div>
 				</div>
 				<!-- Presets -->
 				<div class="mt-1 grid grid-cols-3 gap-1">
 					<button
 						type="button"
 						onclick={() => fpt.setFluidSystem('OIL_WATER')}
-						class="h-5 rounded-xs border px-1 text-[9.5px] font-semibold transition-colors {fpt.fluidSystem ===
+						class="h-5 rounded-xs border px-1 text-[9.5px] font-semibold transition-colors {activeFluidSystem ===
 						'OIL_WATER'
 							? 'border-emerald-400 bg-emerald-50 text-emerald-800'
 							: 'border-[var(--border-hairline)] bg-white text-[var(--text-secondary)] hover:bg-slate-50'}"
@@ -332,7 +612,7 @@
 					<button
 						type="button"
 						onclick={() => fpt.setFluidSystem('GAS_WATER')}
-						class="h-5 rounded-xs border px-1 text-[9.5px] font-semibold transition-colors {fpt.fluidSystem ===
+						class="h-5 rounded-xs border px-1 text-[9.5px] font-semibold transition-colors {activeFluidSystem ===
 						'GAS_WATER'
 							? 'border-rose-400 bg-rose-50 text-rose-800'
 							: 'border-[var(--border-hairline)] bg-white text-[var(--text-secondary)] hover:bg-slate-50'}"
@@ -343,7 +623,7 @@
 					<button
 						type="button"
 						onclick={() => fpt.setFluidSystem('GAS_OIL_WATER')}
-						class="h-5 rounded-xs border px-1 text-[9.5px] font-semibold transition-colors {fpt.fluidSystem ===
+						class="h-5 rounded-xs border px-1 text-[9.5px] font-semibold transition-colors {activeFluidSystem ===
 						'GAS_OIL_WATER'
 							? 'border-sky-400 bg-sky-50 text-sky-800'
 							: 'border-[var(--border-hairline)] bg-white text-[var(--text-secondary)] hover:bg-slate-50'}"
@@ -362,7 +642,7 @@
 							{@const active = fpt.isFluidAllowed(ph)}
 							<label
 								class="flex cursor-pointer items-center gap-1"
-								title="Enable or disable {PHASE_LABEL[ph]} in the reservoir"
+								title="Enable or disable {PHASE_LABEL[ph]} in {fpt.activeZone !== 'ALL' ? fpt.activeZone : 'the reservoir'}"
 							>
 								<input
 									type="checkbox"
@@ -421,7 +701,7 @@
 				<label class="mt-0.5 flex items-center gap-1.5">
 					<input type="checkbox" bind:checked={fpt.autoAssignFluids} class="h-3 w-3" />
 					<span
-						>Suggest phase for unassigned points (constrained to {fpt.allowedFluids
+						>Suggest phase for unassigned points (constrained to {activeAllowedFluids
 							.map((f) => PHASE_LABEL[f])
 							.join(' / ')})</span
 					>
@@ -469,19 +749,62 @@
 			defaultOpen={false}
 		>
 			{#if fpt.activeZone === 'ALL' && res?.by_zone && Object.keys(res.by_zone).length > 1}
-				<!-- Multi-zone summary list -->
+				<!-- Multi-compartment summary list -->
 				<div class="space-y-2">
+					{#if fpt.sharedRegionalWater && res.regional_water}
+						{@const rw = res.regional_water}
+						<div
+							class="rounded-xs border border-blue-200 bg-blue-50/70 p-1.5 text-[10px]"
+							style="border-left: 3px solid {FPT_FLUID_COLORS.WATER}"
+						>
+							<div class="flex items-center justify-between">
+								<span class="font-semibold text-blue-900"
+									>Regional Aquifer (Shared Water)</span
+								>
+								<span class="mono-num text-[9px] text-blue-700">
+									{rw.method} · n={rw.n_points}{rw.r_squared !== null
+										? ` · R² ${fmtNum(rw.r_squared, 3)}`
+										: ''}
+								</span>
+							</div>
+							<div class="mono-num mt-0.5 flex items-center justify-between text-[10px] text-blue-950">
+								<span
+									>dP/dz <strong>{fmtNum(rw.gradient, 4)}</strong>
+									<span class="text-blue-700">{rw.gradient_unit}</span></span
+								>
+								<span>ρ <strong>{fmtNum(rw.density_gcc, 3)}</strong> g/cc</span>
+							</div>
+							{#if rw.offsets?.length}
+								<div class="mt-0.5 text-[9px] text-amber-800">
+									{#each rw.offsets as off (off.zone_a + off.zone_b)}
+										<div>
+											⚠ {fmtNum(off.delta_p, 1)} {off.unit} water offset between
+											{off.zone_a} &amp; {off.zone_b}
+										</div>
+									{/each}
+								</div>
+							{/if}
+						</div>
+					{/if}
 					{#each Object.entries(res.by_zone) as [zName, zRes] (zName)}
+						{@const members = zRes.member_zones ?? []}
 						<div
 							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10.5px]"
 						>
 							<div
-								class="mb-1 flex items-center justify-between border-b border-[var(--border-hairline)] pb-1"
+								class="mb-1 flex items-center justify-between gap-1 border-b border-[var(--border-hairline)] pb-1"
 							>
-								<span class="font-semibold text-[var(--text-primary)]"
-									>Zone: {zName}</span
-								>
-								<div class="flex items-center gap-1.5">
+								<div class="min-w-0">
+									<div class="truncate font-semibold text-[var(--text-primary)]">
+										{zName}
+									</div>
+									{#if members.length > 1}
+										<div class="truncate text-[9px] text-[var(--text-muted)]">
+											Zones: {members.join(', ')}
+										</div>
+									{/if}
+								</div>
+								<div class="flex shrink-0 items-center gap-1.5">
 									<span class="mono-num text-[9.5px] text-[var(--text-muted)]"
 										>{zRes.n_points} pts</span
 									>
@@ -496,7 +819,7 @@
 							</div>
 							{#if Object.keys(zRes.gradients).length === 0}
 								<div class="text-[9.5px] text-[var(--text-muted)]">
-									No fitted gradients in this zone
+									No fitted gradients in this compartment
 								</div>
 							{:else}
 								<div class="space-y-1">
@@ -527,21 +850,45 @@
 									{/each}
 								</div>
 							{/if}
+							{#if zRes.zone_offsets?.length}
+								<div
+									class="mt-1 rounded-xs border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[9px] text-amber-800"
+								>
+									{#each zRes.zone_offsets as off (off.phase + off.zone_a + off.zone_b)}
+										<div>
+											⚠ {PHASE_LABEL[off.phase]} offset: {fmtNum(
+												off.delta_p,
+												1
+											)}
+											{off.unit} between {off.zone_a} &amp; {off.zone_b}
+										</div>
+									{/each}
+								</div>
+							{/if}
 						</div>
 					{/each}
 				</div>
 			{:else}
 				{#if fpt.activeZone !== 'ALL'}
+					{@const activeMembers = fpt.memberZonesOf(fpt.activeZone)}
 					<div
-						class="mb-1.5 flex items-center justify-between rounded-xs border border-sky-200 bg-sky-50 px-2 py-1 text-[10px] text-sky-900"
+						class="mb-1.5 flex items-center justify-between gap-1 rounded-xs border border-sky-200 bg-sky-50 px-2 py-1 text-[10px] text-sky-900"
 					>
-						<span>Zone: <strong>{fpt.activeZone}</strong></span>
+						<span class="truncate">
+							{activeMembers.length > 1 ? 'System' : 'Zone'}:
+							<strong>{fpt.activeZone}</strong>
+							{#if activeMembers.length > 1}
+								<span class="text-[9px] text-sky-700"
+									>({activeMembers.join(', ')})</span
+								>
+							{/if}
+						</span>
 						<button
 							type="button"
 							onclick={() => (fpt.activeZone = 'ALL')}
-							class="text-[9.5px] font-medium text-sky-700 hover:underline"
+							class="shrink-0 text-[9.5px] font-medium text-sky-700 hover:underline"
 						>
-							← View All Zones
+							← View All
 						</button>
 					</div>
 				{/if}
@@ -751,10 +1098,12 @@
 					? (res?.by_zone?.[fpt.activeZone]?.contacts ?? res?.contacts)
 					: null}
 			{@const allZoneContacts =
-				fpt.activeZone === 'ALL' && res?.by_zone
-					? Object.entries(res.by_zone).flatMap(([zn, zr]) =>
-							Object.values(zr.contacts || {}).map((c) => ({ zone: zn, contact: c }))
-						)
+				fpt.activeZone === 'ALL'
+					? res?.by_zone && Object.keys(res.by_zone).length > 0
+						? Object.entries(res.by_zone).flatMap(([zn, zr]) =>
+								Object.values(zr.contacts || {}).map((c) => ({ zone: zn, contact: c }))
+							)
+						: Object.values(res?.contacts || {}).map((c) => ({ zone: 'ALL', contact: c }))
 					: []}
 			{@const showList =
 				fpt.activeZone !== 'ALL'
@@ -787,7 +1136,7 @@
 							>
 								<div class="flex items-center justify-between">
 									<span class="font-semibold text-[var(--text-primary)]">
-										{#if fpt.activeZone === 'ALL'}<span
+										{#if fpt.activeZone === 'ALL' && item.zone !== 'ALL'}<span
 												class="mr-1 font-bold text-slate-500"
 												>[{item.zone}]</span
 											>{/if}
@@ -843,6 +1192,8 @@
 									<div class="mt-0.5 text-[9.5px] text-amber-700">⚠ {w}</div>
 								{/each}
 								{#if c.contact_type === 'OWC' || c.contact_type === 'GWC'}
+									{@const shfMembers =
+										item.zone !== 'ALL' ? fpt.memberZonesOf(item.zone) : []}
 									<button
 										type="button"
 										onclick={() =>
@@ -850,12 +1201,14 @@
 												c.contact_type as 'OWC' | 'GWC',
 												item.zone !== 'ALL' ? item.zone : undefined
 											)}
-										class="mt-1 h-5.5 w-full rounded-xs border border-emerald-300 bg-emerald-50 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100"
-										title="Set the multi-well SHF free water level to this contact (P50, m TVDSS)"
+										class="mt-1 h-5.5 w-full truncate rounded-xs border border-emerald-300 bg-emerald-50 px-1.5 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100"
+										title="Set the multi-well SHF free water level to this contact (P50, m TVDSS){shfMembers.length > 1 ? ` for zones: ${shfMembers.join(', ')}` : ''}"
 									>
-										Apply as FWL to SHF ({item.zone !== 'ALL'
-											? `Zone: ${item.zone} · `
-											: ''}{fmtNum(c.tvdss_p50_m, 1)} m TVDSS)
+										Apply as FWL to SHF ({shfMembers.length > 1
+											? `${shfMembers.length} zones: ${shfMembers.join(', ')} · `
+											: item.zone !== 'ALL'
+												? `Zone: ${item.zone} · `
+												: ''}{fmtNum(c.tvdss_p50_m, 1)} m TVDSS)
 									</button>
 								{/if}
 							</div>
@@ -991,8 +1344,32 @@
 				<div
 					class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
 				>
-					<div class="font-semibold text-[var(--text-primary)]">
-						Excess Pressure Reference
+					<div class="flex items-center justify-between gap-1">
+						<span class="font-semibold text-[var(--text-primary)]">
+							Excess Pressure Reference
+						</span>
+						{#if fpt.groupZones && availableGroups.length > 1}
+							<div
+								class="flex h-4.5 items-center rounded-xs border border-[var(--border-hairline)] bg-white p-0.5 text-[9px]"
+							>
+								{#each [['shared', 'Shared'], ['per_group', 'Per-group']] as [k, lbl] (k)}
+									<button
+										type="button"
+										onclick={() =>
+											(fpt.excessRefMode = k as 'shared' | 'per_group')}
+										class="h-3.5 rounded-xs px-1 font-medium {fpt.excessRefMode ===
+										k
+											? 'bg-[var(--accent-primary)] text-white'
+											: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+										title={k === 'shared'
+											? 'Single common baseline across all compartments so pressure breaks stand out'
+											: 'Each compartment referenced to its own water gradient'}
+									>
+										{lbl}
+									</button>
+								{/each}
+							</div>
+						{/if}
 					</div>
 					<label class="mt-1 flex items-center justify-between gap-1 text-[10px]">
 						<span class="text-[var(--text-muted)]"
@@ -1010,11 +1387,20 @@
 						/>
 					</label>
 					{#if res}
+						{@const dispRef =
+							fpt.excessRefMode === 'shared' && res.shared_reference
+								? res.shared_reference
+								: res.reference}
 						<p class="mono-num mt-1 text-[9.5px] text-[var(--text-muted)]">
-							Datum {fmtNum(res.reference.datum_tvdss, 1)}
-							{res.units.depth} @ {fmtNum(res.reference.datum_pressure, 1)}
-							{res.units.pressure} · {fmtNum(res.reference.gradient, 4)}
+							Datum {fmtNum(dispRef.datum_tvdss, 1)}
+							{res.units.depth} @ {fmtNum(dispRef.datum_pressure, 1)}
+							{res.units.pressure} · {fmtNum(dispRef.gradient, 4)}
 							{res.units.gradient}
+							{#if fpt.excessRefMode === 'shared' && res.shared_reference?.source_group && availableGroups.length > 1}
+								<span class="text-sky-700">
+									· ref: {res.shared_reference.source_group}
+								</span>
+							{/if}
 						</p>
 					{/if}
 				</div>
@@ -1057,7 +1443,7 @@
 			type="button"
 			disabled={!workbench.projectId}
 			onclick={() => fpt.saveSettings()}
-			title="Save units, regression and manual overrides for the current zone selection"
+			title="Save units, zone groups, regression and overrides for {fpt.settingsLabel()}"
 			class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45"
 		>
 			Save Settings

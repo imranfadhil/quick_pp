@@ -44,6 +44,7 @@ def test_fwl_tier_hierarchy(sample_gas_df):
     mock_contact.well_id = 101
     mock_contact.name = "Murdoch FWL"
     mock_contact.depth = 3697.0
+    mock_contact.tvdss = None
     mock_contact.zone = "West Phalian B"
     mock_contact.contact_type = "FWL"
     mock_contact.fault_block = "Block-A"
@@ -89,6 +90,7 @@ def test_phase_aware_gas_fluid_densities(sample_gas_df):
     mock_contact.well_id = 101
     mock_contact.name = "GWC"
     mock_contact.depth = 3697.0
+    mock_contact.tvdss = None
     mock_contact.zone = "West Phalian B"
     mock_contact.contact_type = "GWC"
     mock_contact.fault_block = None

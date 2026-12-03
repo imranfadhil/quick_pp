@@ -1,14 +1,14 @@
 {% set is_single_well = (report_type == 'SINGLE_WELL_CPI') %}
 {% set sec_num = '4' if is_single_well else '6' %}
-{% set sec_heading = 'Water Saturation ($S_w$), Pickett Plot & Fluid Contacts' if is_single_well else 'Fluid Contacts & Water Saturation ($S_w$)' %}
+{% set sec_heading = 'Water Saturation ($S_w$), Pickett/Hingle Plots & Fluid Contacts' if is_single_well else 'Fluid Contacts & Water Saturation ($S_w$)' %}
 # {{ sec_num }}. {{ sec_heading }}
 
 ### {{ sec_num }}.1 Electrical Properties, Formation Water Resistivity & Saturation Equation
 
-* **Saturation Model:** `{{ sw_params.model_name }}`
+* **Saturation Model:** `{{ sw_params.model_name }}` (Evaluation Basis: `{{ 'Total (PHIT / SWT)' if sat_basis|default('effective') == 'total' else 'Effective (PHIE / SWE)' }}`)
 * **Free Water Level ($FWL$):** ${{ "%.1f"|format(sw_params.fwl) }}\text{ m TVDss}$ (Basis: `{{ sw_params.fwl_basis }}`)
 * **Formation Water Salinity & Resistivity:** ${{ sw_params.salinity|int }}\text{ ppm NaCl equivalent}$, $R_w = {{ "%.3f"|format(sw_params.rw) }}\text{ }\Omega\cdot\text{m} \text{ @ } {{ "%.1f"|format(sw_params.temp) }}^\circ\text{C}$ ({{ sw_params.temp_basis }}).
-* **Electrical Tortuosity, Cementation & Saturation Exponents:** $a = {{ sw_params.a }}$, $m = {{ sw_params.m }}$, $n = {{ sw_params.n }}$
+* **Electrical Tortuosity, Cementation & Saturation Exponents:** $a = {{ sw_params.a }}$, {% if sw_params.continuous_m_applied %}continuous $m(\phi)$ via **{{ sw_params.continuous_m_label }}** (`M_CALC` P50 $= {{ "%.2f"|format(sw_params.m_calc_p50) if sw_params.m_calc_p50 is not none else sw_params.m }}`, P10–P90: {{ ("%.2f"|format(sw_params.m_calc_p10) ~ "–" ~ "%.2f"|format(sw_params.m_calc_p90)) if sw_params.m_calc_p10 is not none and sw_params.m_calc_p90 is not none else "—" }}){% else %}$m = {{ sw_params.m }}${% endif %}, $n = {{ sw_params.n }}$
 
 {% if sw_params.model_key == 'waxman_smits' %}
 $$S_w^n + B \cdot Q_v \cdot R_w \cdot S_w^{n-1} = \frac{a \cdot R_w}{\phi_t^m \cdot R_t} \quad \text{(Active Waxman-Smits Shaly-Sand)}$$
@@ -25,15 +25,22 @@ $$S_w = \left(\frac{a \cdot R_w}{\phi_t^m \cdot R_t}\right)^{1/n} \quad \text{(A
 
 | Parameter | Symbol | Value | Unit | Basis / Calibration |
 | :--- | :---: | :---: | :---: | :--- |
-| Tortuosity Factor | $a$ | {{ sw_params.a }} | unitless | Electrical Tortuosity / Pickett Plot |
+| Tortuosity Factor | $a$ | {{ sw_params.a }} | unitless | Electrical Tortuosity / Pickett & Hingle Plots |
+{% if sw_params.continuous_m_applied %}
+| Continuous Cementation Exponent | $m(\phi)$ | {{ "%.2f"|format(sw_params.m_calc_p50) if sw_params.m_calc_p50 is not none else sw_params.m }} (P50) | unitless | {{ sw_params.continuous_m_label }} (`M_CALC` P10–P90: {{ ("%.2f"|format(sw_params.m_calc_p10) ~ "–" ~ "%.2f"|format(sw_params.m_calc_p90)) if sw_params.m_calc_p10 is not none and sw_params.m_calc_p90 is not none else "—" }}) |
+{% else %}
 | Cementation Exponent | $m$ | {{ sw_params.m }} | unitless | Formation Factor ($F = a / \phi^m$) |
+{% endif %}
 | Saturation Exponent | $n$ | {{ sw_params.n }} | unitless | Resistivity Index ($RI = S_w^{-n}$) |
-| Formation Water Resistivity | $R_w$ | {{ "%.3f"|format(sw_params.rw) }} | $\Omega\cdot\text{m}$ | Water Zone Pickett $S_w = 100\%$ Ro Trend |
+| Formation Water Resistivity | $R_w$ | {{ "%.3f"|format(sw_params.rw) }} | $\Omega\cdot\text{m}$ | Water Zone Pickett / Hingle $S_w = 100\%$ $R_o$ Trend |
 | Formation Temperature | $T_{res}$ | {{ "%.1f"|format(sw_params.temp) }} | $^\circ\text{C}$ | {{ sw_params.temp_basis }} |
 | Free Water Level | $FWL$ | {{ "%.1f"|format(sw_params.fwl) }} | $\text{m TVDss}$ | {{ sw_params.fwl_basis }} |
 {% if sw_params.model_key == 'waxman_smits' %}
 | Clay Counter-Ion Conductance | $B$ | {{ sw_params.b_conductance }} | $\text{L}\cdot\text{equiv}^{-1}\cdot\Omega^{-1}\cdot\text{m}^{-1}$ | Juhasz (1981) Empirical Model @ $T_{res}$ & $R_w$ |
 | Cation Exchange Capacity / Pore Vol | $Q_v$ | {{ sw_params.qv }} | $\text{meq/mL}$ | {{ sw_params.qv_method }} |
+{% if sw_params.qv_method_key in ('crossplot', 'cec') %}
+| Dry-Clay CEC Calibration | $CEC_{clay}$ | {{ "%.1f"|format(sw_params.cec) }} | $\text{meq/100g}$ | {% if sw_params.qv_method_key == 'crossplot' %}Crossplot $BQ_v$ slope{% if sw_params.bqv_slope is not none %} $= {{ "%.4f"|format(sw_params.bqv_slope) }}${% endif %}{% if sw_params.bqv_ref_depth is not none %} @ ${{ "%.1f"|format(sw_params.bqv_ref_depth) }}\text{ m}${% endif %}{% if sw_params.bqv_interval %} ({{ sw_params.bqv_interval }}){% endif %}{% else %}Laboratory / Direct Clay CEC{% endif %} |
+{% endif %}
 | Shale Porosity | $\phi_{sh}$ | {{ sw_params.phish }} | $\text{v/v}$ | Clay-Bound Water ($CBW$) Partitioning Endpoint |
 {% elif sw_params.model_key == 'dual_water' %}
 | Bound Water Resistivity | $R_{wb}$ | {{ "%.3f"|format(sw_params.rwb) }} | $\Omega\cdot\text{m}$ | Dual Water Bound-Water Calibration |
@@ -52,7 +59,7 @@ $$S_w = \left(\frac{a \cdot R_w}{\phi_t^m \cdot R_t}\right)^{1/n} \quad \text{(A
 
 {% if assets.pickett_shf_plot %}
 
-![Figure {{ sec_num }}.1: Pickett Plot & Water Saturation Profile vs. Free Water Level]({{ assets.pickett_shf_plot }})
+![Figure {{ sec_num }}.1: Log-Log Pickett Plot, Linear Hingle Matrix/Ro QC Plot & Water Saturation Profile vs. Free Water Level]({{ assets.pickett_shf_plot }})
 {% endif %}
 
 ### {{ sec_num }}.2 Multi-Well & Zonal Fluid Contacts, Proved Column & Uncertainty Brackets
@@ -101,6 +108,16 @@ Formation Pressure Tester (RFT/MDT/XPT) data were gathered across the evaluated 
 {% if fpt_summary.filter_note %}
 > **Station screening:** {{ fpt_summary.filter_note }} Only stations inside the target reservoir zones, with valid quality and plausible pressure, enter the regime table and gradient fits.
 {% endif %}
+{% if fpt_summary.grouped_compartments and fpt_summary.compartment_summary %}
+* **Pressure Compartment Grouping (Excess Reference Mode: `{{ fpt_summary.excess_ref_mode|default('shared') }}`):** {% for cs in fpt_summary.compartment_summary %}**{{ cs.name }}** (`{{ cs.zones|join(', ') }}`, $n={{ cs.n_stations }}$){{ "; " if not loop.last else "." }}{% endfor %}
+{% endif %}
+{% if fpt_summary.offset_warnings and fpt_summary.offset_warnings|length > 0 %}
+
+> **Hydraulic Compartmentalization Alert:** Systematic inter-zone pressure offsets were detected across pooled zones:
+{% for ow in fpt_summary.offset_warnings %}
+> * **{{ ow.compartment }}:** {{ ow.message }}
+{% endfor %}
+{% endif %}
 
 #### Table {{ sec_num }}.3: Multi-Well Formation Pressure Regimes & Fitted Fluid Gradients
 
@@ -144,5 +161,37 @@ Formation Pressure Tester (RFT/MDT/XPT) data were gathered across the evaluated 
 {% if assets.fpt_pressure_plot %}
 
 ![Figure {{ sec_num }}.2: {{ "Well" if is_single_well else "Multi-Well" }} Formation Pressure vs. TVDss & Fluid Gradient Regimes]({{ assets.fpt_pressure_plot }})
+{% endif %}
+{% endif %}
+
+{% if mud_gas_summary is defined and mud_gas_summary.has_data %}
+### {{ sec_num }}.4 Mud-Gas Chromatograph & Haworth / Pixler Hydrocarbon Fluid Typing
+
+Continuous mud-gas chromatograph logs (`C1`–`C5`, `TGAS`) and/or discrete gas-show peaks were evaluated using **Haworth (1985)** Wetness ($W_h$), Balance ($B_h$), and Character ($C_h$) ratios alongside **Pixler (1969)** $C_1/C_2$ and $C_1/C_3$ fluid diagnostic windows:
+
+$$W_h = 100 \frac{C_2 + C_3 + C_4 + C_5}{\sum_{i=1}^5 C_i}, \quad B_h = \frac{C_1 + C_2}{C_3 + C_4 + C_5}, \quad C_h = \frac{C_4 + C_5}{C_3}$$
+
+{% if mud_gas_summary.has_curves %}
+* **Target-Zone Mud-Gas Summary ($n = {{ mud_gas_summary.n_log_samples }}$ samples):** Median $W_h = {{ "%.1f"|format(mud_gas_summary.median_wh) if mud_gas_summary.median_wh is not none else "—" }}\%$, $B_h = {{ "%.2f"|format(mud_gas_summary.median_bh) if mud_gas_summary.median_bh is not none else "—" }}$, $C_h = {{ "%.2f"|format(mud_gas_summary.median_ch) if mud_gas_summary.median_ch is not none else "—" }}$, Pixler $C_1/C_2 = {{ "%.2f"|format(mud_gas_summary.median_c1_c2) if mud_gas_summary.median_c1_c2 is not none else "—" }}$, $C_1/C_3 = {{ "%.2f"|format(mud_gas_summary.median_c1_c3) if mud_gas_summary.median_c1_c3 is not none else "—" }}$.
+{% endif %}
+{% if mud_gas_summary.hc_type_counts %}
+* **Haworth Fluid Class Breakdown (`HC_TYPE_FLAG`):** {% for cls_name, cls_cnt in mud_gas_summary.hc_type_counts.items() %}`{{ cls_name }}`: {{ cls_cnt }} samples{{ ", " if not loop.last else "." }}{% endfor %}
+{% endif %}
+{% if mud_gas_summary.obm_caveat %}
+> [!NOTE]
+> **OBM/SBM Partitioning Caveat:** Oil- or synthetic-based drilling mud is present in one or more hole sections. Heavy alkane solubility ($C_3\text{–}C_5$) in base oil can suppress apparent wetness ($W_h$) and elevate $B_h$; cross-validate mud-gas diagnoses against wireline density-neutron crossover and FPT fluid gradients.
+{% endif %}
+
+{% if mud_gas_summary.peaks_table and mud_gas_summary.peaks_table|length > 0 %}
+| Well | Depth (m MD) | Zone | Total Gas | $W_h$ (%) | $B_h$ | $C_h$ | $C_1/C_2$ | $C_1/C_3$ | Haworth Diagnosis |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+{% for pk in mud_gas_summary.peaks_table %}
+| **{{ pk.well_name }}** | {{ "%.1f"|format(pk.depth) }} | {{ pk.zone }} | {{ "%.1f"|format(pk.tgas) }} | {{ "%.1f"|format(pk.wh) if pk.wh is not none else "—" }} | {{ "%.2f"|format(pk.bh) if pk.bh is not none else "—" }} | {{ "%.2f"|format(pk.ch) if pk.ch is not none else "—" }} | {{ "%.2f"|format(pk.c1_c2) if pk.c1_c2 is not none else "—" }} | {{ "%.2f"|format(pk.c1_c3) if pk.c1_c3 is not none else "—" }} | **{{ pk.diagnosis }}** |
+{% endfor %}
+{% endif %}
+
+{% if assets.mud_gas_plot %}
+
+![Figure {{ sec_num }}.3: Mud-Gas Chromatograph Haworth (Wh/Bh) & Pixler (C1/C2 vs C1/C3) Fluid Typing]({{ assets.mud_gas_plot }})
 {% endif %}
 {% endif %}

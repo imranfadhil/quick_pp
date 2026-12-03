@@ -1,8 +1,10 @@
 <script lang="ts">
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import { downloadHandoverPackage } from '$lib/api/client';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtDepth } from '$lib/utils/formatters';
 
 	let isExportingHandover = $state(false);
@@ -521,7 +523,15 @@
 				>
 					<div class="text-[10px] text-[var(--text-muted)]">Field Min Depth</div>
 					<div class="mono-num font-semibold text-[var(--text-primary)]">
-						{fmtDepth(projectData.summary?.min_depth)}
+						{projectData.summary?.min_depth != null
+							? fmtDepth(
+									depthFromMeters(
+										projectData.summary.min_depth,
+										depthDisplay.unit
+									),
+									depthDisplay.unit
+								)
+							: '—'}
 					</div>
 				</div>
 				<div
@@ -529,7 +539,15 @@
 				>
 					<div class="text-[10px] text-[var(--text-muted)]">Field Max Depth</div>
 					<div class="mono-num font-semibold text-[var(--text-primary)]">
-						{fmtDepth(projectData.summary?.max_depth)}
+						{projectData.summary?.max_depth != null
+							? fmtDepth(
+									depthFromMeters(
+										projectData.summary.max_depth,
+										depthDisplay.unit
+									),
+									depthDisplay.unit
+								)
+							: '—'}
 					</div>
 				</div>
 			</div>
@@ -730,7 +748,9 @@
 						<tr class="h-6 border-b border-[var(--border-hairline)]">
 							<th class="px-1.5 font-semibold">Well</th>
 							<th class="px-1 text-right font-semibold">
-								{projectData.inventorySelectedZone ? 'Top' : 'Rows'}
+								{projectData.inventorySelectedZone
+									? `Top (${depthDisplay.unit})`
+									: 'Rows'}
 							</th>
 							{#each KEY_CURVES as kc}
 								<th
@@ -865,7 +885,10 @@
 									>
 										{#if activeZone}
 											{#if zoneTopD !== null}
-												{zoneTopD.toFixed(1)}
+												{depthFromMeters(
+													zoneTopD,
+													depthDisplay.unit
+												).toFixed(1)}
 											{:else if zonePenetrated}
 												✓
 											{:else}
@@ -896,7 +919,7 @@
 														: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: No TVD curve or directional survey — SHF & Stick Plot disabled for this well`
 													: kc === 'TVDSS'
 														? has
-															? `${w.name}${activeZone ? ` [${activeZone}]` : ''}: TVDSS available (TVD − DF elevation${w.df_elev != null ? ` [${w.df_elev}m]` : ''})`
+															? `${w.name}${activeZone ? ` [${activeZone}]` : ''}: TVDSS available (TVD − DF elevation${w.df_elev != null ? ` [${depthFromMeters(Number(w.df_elev), depthDisplay.unit).toFixed(1)}${depthDisplay.unit}]` : ''})`
 															: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: No TVDSS / TVD curve or directional survey`
 														: `${w.name}${activeZone ? ` [${activeZone}]` : ''}: ${kc} ${has ? 'available' : 'missing'}`}
 										>
@@ -985,13 +1008,19 @@
 								{@const topsTooltip =
 									(w.formation_tops ?? []).length > 0
 										? (w.formation_tops ?? [])
-												.map((t) => `${t.name}: ${t.depth ?? '—'}m`)
+												.map(
+													(t) =>
+														`${t.name}: ${t.depth != null ? `${depthFromMeters(Number(t.depth), depthDisplay.unit).toFixed(1)}${depthDisplay.unit}` : '—'}`
+												)
 												.join(' | ')
 										: (w.zones ?? []).join(', ') || 'No formation tops'}
 								{@const contactsTooltip =
 									contactsList.length > 0
 										? contactsList
-												.map((c) => `${c.type} @ ${c.depth ?? '—'}m`)
+												.map(
+													(c) =>
+														`${c.type} @ ${c.depth != null ? `${depthFromMeters(Number(c.depth), depthDisplay.unit).toFixed(1)}${depthDisplay.unit}` : '—'}`
+												)
 												.join(' | ')
 										: 'No fluid contacts'}
 								<tr

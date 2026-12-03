@@ -1,6 +1,8 @@
 <script lang="ts">
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 
 	const mv = workbench.multiWellVolumetrics;
@@ -1092,7 +1094,9 @@
 										<tr class="h-7 hover:bg-[var(--bg-subtle)]/40">
 											<td class="px-2 font-medium">Gas-Oil Contact (GOC)</td>
 											<td class="mono-num px-2 font-bold text-blue-800">
-												{activeResult?.contacts?.goc != null ? `${activeResult.contacts.goc} m` : 'Not Encountered / Above Top'}
+												{activeResult?.contacts?.goc != null
+													? `${fmtNum(depthFromMeters(Number(activeResult.contacts.goc), depthDisplay.unit), 1)} ${depthDisplay.unit}`
+													: 'Not Encountered / Above Top'}
 											</td>
 											<td class="px-2 font-medium text-amber-800">Gas Cap (Free Gas)</td>
 											<td class="px-2 text-[11px] text-[var(--text-secondary)]">
@@ -1104,7 +1108,9 @@
 										<tr class="h-7 hover:bg-[var(--bg-subtle)]/40">
 											<td class="px-2 font-medium">Oil-Water Contact (OWC)</td>
 											<td class="mono-num px-2 font-bold text-blue-800">
-												{activeResult?.contacts?.owc != null ? `${activeResult.contacts.owc} m` : 'Not Encountered / Below TD'}
+												{activeResult?.contacts?.owc != null
+													? `${fmtNum(depthFromMeters(Number(activeResult.contacts.owc), depthDisplay.unit), 1)} ${depthDisplay.unit}`
+													: 'Not Encountered / Below TD'}
 											</td>
 											<td class="px-2 font-medium text-amber-800">Oil Leg (STOIIP)</td>
 											<td class="px-2 text-[11px] text-[var(--text-secondary)]">
@@ -1116,9 +1122,9 @@
 										<td class="px-2 font-medium">Free Water Level / Aquifer</td>
 										<td class="mono-num px-2 text-[var(--text-muted)]">
 											{activeResult?.contacts?.gwc != null
-												? `Below ${activeResult.contacts.gwc} m`
+												? `Below ${fmtNum(depthFromMeters(Number(activeResult.contacts.gwc), depthDisplay.unit), 1)} ${depthDisplay.unit}`
 												: activeResult?.contacts?.owc != null
-													? `Below ${activeResult.contacts.owc} m`
+													? `Below ${fmtNum(depthFromMeters(Number(activeResult.contacts.owc), depthDisplay.unit), 1)} ${depthDisplay.unit}`
 													: 'Below Reservoir Base'}
 										</td>
 										<td class="px-2 font-medium text-slate-500">Water Leg / Aquifer</td>
@@ -1316,11 +1322,15 @@
 								<tr class="h-6 border-b border-[var(--border-hairline)]">
 									<th class="px-2 font-semibold">Formation</th>
 									<th class="px-1 text-center font-semibold">Wells</th>
-									<th class="px-2 text-right font-semibold">Net Pay (m)</th>
+									<th class="px-2 text-right font-semibold"
+										>Net Pay ({depthDisplay.unit})</th
+									>
 									<th class="px-2 text-right font-semibold">NTG</th>
 									<th class="px-2 text-right font-semibold">Φe (v/v)</th>
 									<th class="px-2 text-right font-semibold">Sw (v/v)</th>
-									<th class="px-2 text-right font-semibold">HCPT (m)</th>
+									<th class="px-2 text-right font-semibold"
+										>HCPT ({depthDisplay.unit})</th
+									>
 									{#if isOil}
 										<th class="px-2 text-right font-semibold bg-amber-50/50">1P STOIIP</th>
 										<th class="px-2 text-right font-semibold bg-amber-50/70 text-amber-900">2P STOIIP</th>
@@ -1339,11 +1349,31 @@
 									<tr class="h-7 hover:bg-[var(--bg-subtle)]/50">
 										<td class="px-2 font-medium">{z.zone}</td>
 										<td class="px-1 text-center mono-num text-[var(--text-muted)]">{z.well_count}</td>
-										<td class="mono-num px-2 text-right">{fmtNum(z.mean_net_pay, 1)}</td>
+										<td class="mono-num px-2 text-right"
+											>{z.mean_net_pay != null
+												? fmtNum(
+														depthFromMeters(
+															Number(z.mean_net_pay),
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'}</td
+										>
 										<td class="mono-num px-2 text-right">{fmtNum(z.ntg_pay, 2)}</td>
 										<td class="mono-num px-2 text-right">{fmtNum(z.mean_phie, 3)}</td>
 										<td class="mono-num px-2 text-right">{fmtNum(z.mean_sw, 3)}</td>
-										<td class="mono-num px-2 text-right font-medium">{fmtNum(z.mean_hcpt, 2)}</td>
+										<td class="mono-num px-2 text-right font-medium"
+											>{z.mean_hcpt != null
+												? fmtNum(
+														depthFromMeters(
+															Number(z.mean_hcpt),
+															depthDisplay.unit
+														),
+														2
+													)
+												: '—'}</td
+										>
 										{#if isOil}
 											<td class="mono-num px-2 text-right bg-amber-50/30">{fmtNum(z.stoiip?.p90, 2)}</td>
 											<td class="mono-num px-2 text-right font-bold text-amber-900 bg-amber-50/50">{fmtNum(z.stoiip?.p50, 2)}</td>
@@ -1414,8 +1444,12 @@
 									<th class="px-2 font-semibold">Well</th>
 									<th class="px-2 font-semibold">Zone</th>
 									<th class="px-2 text-center font-semibold">Flag</th>
-									<th class="px-2 text-right font-semibold">Gross (m)</th>
-									<th class="px-2 text-right font-semibold">Net (m)</th>
+									<th class="px-2 text-right font-semibold"
+										>Gross ({depthDisplay.unit})</th
+									>
+									<th class="px-2 text-right font-semibold"
+										>Net ({depthDisplay.unit})</th
+									>
 									<th class="px-2 text-right font-semibold">NTG</th>
 									<th class="px-2 text-right font-semibold">Φt (v/v)</th>
 									<th class="px-2 text-right font-semibold">Sw (v/v)</th>
@@ -1423,7 +1457,9 @@
 										<th class="px-2 text-right font-semibold text-purple-700 bg-purple-50/50">Sw SHF (v/v)</th>
 									{/if}
 									<th class="px-2 text-right font-semibold">K (mD)</th>
-									<th class="px-2 text-right font-semibold">HCPT (m)</th>
+									<th class="px-2 text-right font-semibold"
+										>HCPT ({depthDisplay.unit})</th
+									>
 								</tr>
 							</thead>
 							<tbody class="divide-y divide-[var(--border-hairline)]">
@@ -1445,8 +1481,28 @@
 												{flagName}
 											</span>
 										</td>
-										<td class="mono-num px-2 text-right">{fmtNum(w.gross, 1)}</td>
-										<td class="mono-num px-2 text-right font-medium {flagName === 'PAY' ? 'text-blue-700' : ''}">{fmtNum(w.net ?? w.net_pay, 1)}</td>
+										<td class="mono-num px-2 text-right"
+											>{w.gross != null
+												? fmtNum(
+														depthFromMeters(
+															Number(w.gross),
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'}</td
+										>
+										<td class="mono-num px-2 text-right font-medium {flagName === 'PAY' ? 'text-blue-700' : ''}"
+											>{(w.net ?? w.net_pay) != null
+												? fmtNum(
+														depthFromMeters(
+															Number(w.net ?? w.net_pay),
+															depthDisplay.unit
+														),
+														1
+													)
+												: '—'}</td
+										>
 										<td class="mono-num px-2 text-right">{fmtNum(w.ntg ?? w.ntg_pay, 2)}</td>
 										<td class="mono-num px-2 text-right">{fmtNum(w.phit ?? w.phie, 3)}</td>
 										<td class="mono-num px-2 text-right">{fmtNum(w.sw, 3)}</td>
@@ -1454,7 +1510,17 @@
 											<td class="mono-num px-2 text-right text-purple-800 bg-purple-50/30">{w.sw_shf !== undefined && w.sw_shf !== null ? fmtNum(w.sw_shf, 3) : '—'}</td>
 										{/if}
 										<td class="mono-num px-2 text-right">{fmtNum(w.perm_geom, 1)}</td>
-										<td class="mono-num px-2 text-right font-bold {flagName === 'PAY' ? 'text-emerald-800' : 'text-slate-500'}">{fmtNum(w.hcpt, 2)}</td>
+										<td class="mono-num px-2 text-right font-bold {flagName === 'PAY' ? 'text-emerald-800' : 'text-slate-500'}"
+											>{w.hcpt != null
+												? fmtNum(
+														depthFromMeters(
+															Number(w.hcpt),
+															depthDisplay.unit
+														),
+														2
+													)
+												: '—'}</td
+										>
 									</tr>
 								{/each}
 							</tbody>

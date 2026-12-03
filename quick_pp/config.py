@@ -13,6 +13,12 @@ of default values without altering the core logic of the functions.
 class Config:
     """A class to hold static configuration data for the quick_pp library."""
 
+    # Leverett J-function unit-conversion constant for field units, so that J is dimensionless:
+    #   J = LEVERETT_J_CONST * Pc[psi] / (sigma[dyne/cm] * |cos(theta)|) * sqrt(k[mD] / phi[frac])
+    # Derived from 1 psi = 68947.57 dyne/cm^2 and sqrt(1 mD) = sqrt(9.869233e-12 cm^2) = 3.14157e-6 cm.
+    # It already contains the RQI 0.0314 (sqrt(mD) -> um) factor; do NOT apply 0.0314 on top of it.
+    LEVERETT_J_CONST = 0.2166
+
     # Default cutoffs for reservoir summary calculations
     RESSUM_CUTOFFS = {"VSHALE": 0.4, "PHIT": 0.05, "SWT": 0.95}
 
@@ -46,7 +52,21 @@ class Config:
             "min": 0,
             "max": 200,
         },
-        "RT": {"name": "True Resistivity", "unit": "ohm.m", "min": 0, "max": 2000},
+        "RT": {"name": "True Resistivity", "unit": "ohm.m", "min": 0.2, "max": 2000},
+        "RM": {"name": "Medium Resistivity", "unit": "ohm.m", "min": 0.2, "max": 2000},
+        "RS": {"name": "Shallow Resistivity", "unit": "ohm.m", "min": 0.2, "max": 2000},
+        "RXO": {
+            "name": "Flushed-Zone Resistivity",
+            "unit": "ohm.m",
+            "min": 0.2,
+            "max": 2000,
+        },
+        "RXO_EST": {
+            "name": "Inverted Flushed-Zone Resistivity",
+            "unit": "ohm.m",
+            "min": 0.2,
+            "max": 2000,
+        },
         "RT_ENV_CORR": {
             "name": "Environmentally Corrected Resistivity",
             "unit": "ohm.m",
@@ -142,11 +162,84 @@ class Config:
         "HC_FLAG": {"name": "Hydrocarbon Flag", "unit": "unitless", "min": 0, "max": 1},
         "GAS_FLAG": {"name": "Gas Flag", "unit": "unitless", "min": 0, "max": 1},
         "OIL_FLAG": {"name": "Oil Flag", "unit": "unitless", "min": 0, "max": 1},
-        "UNC_FLAG": {"name": "Unconfirmed Hydrocarbon Flag", "unit": "unitless", "min": 0, "max": 1},
+        "UNC_FLAG": {
+            "name": "Unconfirmed Hydrocarbon Flag",
+            "unit": "unitless",
+            "min": 0,
+            "max": 1,
+        },
         "VOIL": {"name": "Bulk Volume Oil", "unit": "v/v", "min": 0, "max": 0.5},
         "VGAS": {"name": "Bulk Volume Gas", "unit": "v/v", "min": 0, "max": 0.5},
-        "VUNC": {"name": "Bulk Volume Unconfirmed Hydrocarbon", "unit": "v/v", "min": 0, "max": 0.5},
-        "RHO_HC": {"name": "Apparent Hydrocarbon Density", "unit": "g/cc", "min": 0.0, "max": 1.5},
+        "VUNC": {
+            "name": "Bulk Volume Unconfirmed Hydrocarbon",
+            "unit": "v/v",
+            "min": 0,
+            "max": 0.5,
+        },
+        "RHO_HC": {
+            "name": "Apparent Hydrocarbon Density",
+            "unit": "g/cc",
+            "min": 0.0,
+            "max": 1.5,
+        },
+        "TGAS": {"name": "Total Mud Gas", "unit": "ppm", "min": 0, "max": 1000000},
+        "C1": {"name": "Methane (C1)", "unit": "ppm", "min": 0, "max": 1000000},
+        "C2": {"name": "Ethane (C2)", "unit": "ppm", "min": 0, "max": 500000},
+        "C3": {"name": "Propane (C3)", "unit": "ppm", "min": 0, "max": 200000},
+        "IC4": {"name": "Iso-Butane (iC4)", "unit": "ppm", "min": 0, "max": 100000},
+        "NC4": {"name": "Normal Butane (nC4)", "unit": "ppm", "min": 0, "max": 100000},
+        "C4": {"name": "Total Butanes (C4)", "unit": "ppm", "min": 0, "max": 200000},
+        "IC5": {"name": "Iso-Pentane (iC5)", "unit": "ppm", "min": 0, "max": 100000},
+        "NC5": {"name": "Normal Pentane (nC5)", "unit": "ppm", "min": 0, "max": 100000},
+        "C5": {"name": "Total Pentanes (C5)", "unit": "ppm", "min": 0, "max": 200000},
+        "GAS_WH": {
+            "name": "Haworth Gas Wetness Ratio (Wh)",
+            "unit": "%",
+            "min": 0,
+            "max": 100,
+        },
+        "GAS_BH": {
+            "name": "Haworth Gas Balance Ratio (Bh)",
+            "unit": "ratio",
+            "min": 0.01,
+            "max": 1000,
+        },
+        "GAS_CH": {
+            "name": "Haworth Gas Character Ratio (Ch)",
+            "unit": "ratio",
+            "min": 0,
+            "max": 10,
+        },
+        "GAS_GQR": {
+            "name": "Gas Quality Ratio (GQR)",
+            "unit": "ratio",
+            "min": 0,
+            "max": 3,
+        },
+        "GQ_FLAG": {
+            "name": "Gas Quality QC Flag",
+            "unit": "unitless",
+            "min": 0,
+            "max": 1,
+        },
+        "HC_TYPE_FLAG": {
+            "name": "Haworth Hydrocarbon Type Flag",
+            "unit": "unitless",
+            "min": 0,
+            "max": 6,
+        },
+        "GAS_C1_C2": {
+            "name": "Pixler C1/C2 Ratio",
+            "unit": "ratio",
+            "min": 0.1,
+            "max": 1000,
+        },
+        "GAS_C1_C3": {
+            "name": "Pixler C1/C3 Ratio",
+            "unit": "ratio",
+            "min": 0.1,
+            "max": 1000,
+        },
         "PEF": {"name": "Photoelectric Factor", "unit": "b/e", "min": 0, "max": 10},
         "DTC": {
             "name": "Compressional Slowness",
@@ -189,6 +282,13 @@ class Config:
         "RHOM": {"name": "Matrix Density", "unit": "g/cc", "min": 2.0, "max": 3.1},
         "PHIT": {"name": "Total Porosity", "unit": "v/v", "min": 0, "max": 0.5},
         "PHIE": {"name": "Effective Porosity", "unit": "v/v", "min": 0, "max": 0.5},
+        "PHIS": {"name": "Sonic Porosity", "unit": "v/v", "min": 0, "max": 0.5},
+        "PHI_VUG": {
+            "name": "Secondary / Separate-Vug Porosity",
+            "unit": "v/v",
+            "min": 0,
+            "max": 0.5,
+        },
         "PHIT_COMP": {
             "name": "Upscaled Composite Total Porosity",
             "unit": "v/v",
@@ -509,7 +609,7 @@ class Config:
 
     # Default endpoints for the Carbonate Density-PEF crossplot model.
     CARB_DEN_PEF_ENDPOINTS = {
-        "FLUID_POINT": (1.0, 1.0),
+        "FLUID_POINT": (0.36, 1.0),
         "DRY_CALC_POINT": (5.08, 2.71),
         "DRY_DOLO_POINT": (3.14, 2.87),
         "DRY_CLAY_POINT": (2.2, 2.78),
@@ -901,17 +1001,43 @@ class Config:
             "AHT90",
             "RES_DEEP",
         ],
-        "RMED": ["RMED", "RILM", "LLM", "AT60", "AT30", "ILM", "RM"],
+        "RMED": [
+            "RMED",
+            "RILM",
+            "LLM",
+            "AT60",
+            "AT30",
+            "AHT60",
+            "AHT30",
+            "ILM",
+            "RM",
+            "RLA3",
+            "RLA4",
+            "RESM",
+        ],
         "RSHA": [
             "RSHA",
-            "MSFL",
-            "RXO",
+            "RSHAL",
+            "RS",
             "RLL3",
             "AT10",
+            "AHT10",
+            "AT20",
+            "AHT20",
             "SFL",
+            "LLS",
+            "RLA1",
+            "RESS",
+        ],
+        "RXO": [
+            "RXO",
             "RXOZ",
-            "RS",
-            "RSHAL",
+            "MSFL",
+            "RMLL",
+            "MLL",
+            "MCFL",
+            "MICRO",
+            "RFOC",
         ],
         "NPHI": [
             "NPHI",
@@ -928,9 +1054,19 @@ class Config:
         "DTC": ["DTC", "DT", "DTCO", "AC", "DT4P", "DTCOMP"],
         "DTS": ["DTS", "DTSM", "DT4S", "DTSH"],
         "PEF": ["PEF", "PEFZ", "PE", "PEDN"],
-        "CALI": ["CALI", "HCAL", "CAL", "C1", "CALX"],
+        "CALI": ["CALI", "HCAL", "CAL", "CALX", "CALS"],
         "BS": ["BS", "BIT", "BITSIZE"],
         "SP": ["SP", "SSP"],
+        "TGAS": ["TGAS", "TG", "TOTGAS", "TOTAL_GAS", "GAS_TOT", "TG_PPM"],
+        "C1": ["C1", "METH", "METHANE", "CH4", "GAS_C1", "C1_PPM"],
+        "C2": ["C2", "ETH", "ETHANE", "C2H6", "GAS_C2", "C2_PPM"],
+        "C3": ["C3", "PROP", "PROPANE", "C3H8", "GAS_C3", "C3_PPM"],
+        "IC4": ["IC4", "IBUT", "IBUTANE", "ISO_BUTANE", "IC4H10", "I_C4", "GAS_IC4"],
+        "NC4": ["NC4", "NBUT", "NBUTANE", "N_BUTANE", "NC4H10", "N_C4", "GAS_NC4"],
+        "C4": ["C4", "BUT", "BUTANE", "C4H10", "GAS_C4", "TOT_C4"],
+        "IC5": ["IC5", "IPEN", "IPENTANE", "ISO_PENTANE", "IC5H12", "I_C5", "GAS_IC5"],
+        "NC5": ["NC5", "NPEN", "NPENTANE", "N_PENTANE", "NC5H12", "N_C5", "GAS_NC5"],
+        "C5": ["C5", "PENT", "PENTANE", "C5H12", "GAS_C5", "TOT_C5"],
         "CPORE": ["CPORE", "CPOR", "CORE_POR", "CORE_POROSITY", "POR_CORE"],
         "CPERM": [
             "CPERM",
@@ -976,9 +1112,11 @@ class Config:
             "AT90",
             "AF90",
             "HRLT",
+            "HRLD",
             "RTRUE",
             "AHT90",
             "RES_DEEP",
+            "RLA5",
         ),
         "RM": (
             "RM",
@@ -992,23 +1130,33 @@ class Config:
             "AT30",
             "AHT60",
             "AHT30",
+            "RLA3",
+            "RLA4",
+            "RESM",
         ),
         "RS": (
             "RS",
             "RSHA",
             "RSHAL",
-            "RXO",
-            "RXOZ",
-            "MSFL",
-            "RMLL",
-            "RFOC",
-            "SFL",
             "LLS",
+            "SFL",
             "RLL3",
+            "RLA1",
             "AT10",
             "AHT10",
             "AHT20",
             "AT20",
+            "RESS",
+        ),
+        "RXO": (
+            "RXO",
+            "RXOZ",
+            "MSFL",
+            "RMLL",
+            "MLL",
+            "MCFL",
+            "MICRO",
+            "RFOC",
         ),
         "NPHI": (
             "NPHI",
@@ -1025,9 +1173,19 @@ class Config:
         "DTC": ("DTC", "DT", "DTCO", "AC", "DT4P", "DTCOMP"),
         "DTS": ("DTS", "DTSM", "DT4S", "DTSH"),
         "PEF": ("PEF", "PEFZ", "PE", "PEDN", "PEFA"),
-        "CALI": ("CALI", "HCAL", "CAL", "C1", "CALX"),
+        "CALI": ("CALI", "HCAL", "CAL", "CALX", "CALS"),
         "BS": ("BS", "BIT", "BITSIZE"),
         "SP": ("SP", "SSP"),
+        "TGAS": ("TGAS", "TG", "TOTGAS", "TOTAL_GAS", "GAS_TOT"),
+        "C1": ("C1", "METH", "METHANE", "CH4", "GAS_C1"),
+        "C2": ("C2", "ETH", "ETHANE", "C2H6", "GAS_C2"),
+        "C3": ("C3", "PROP", "PROPANE", "C3H8", "GAS_C3"),
+        "IC4": ("IC4", "IBUT", "IBUTANE", "I_C4", "GAS_IC4"),
+        "NC4": ("NC4", "NBUT", "NBUTANE", "N_C4", "GAS_NC4"),
+        "C4": ("C4", "BUT", "BUTANE", "GAS_C4"),
+        "IC5": ("IC5", "IPEN", "IPENTANE", "I_C5", "GAS_IC5"),
+        "NC5": ("NC5", "NPEN", "NPENTANE", "N_C5", "GAS_NC5"),
+        "C5": ("C5", "PENT", "PENTANE", "GAS_C5"),
         "CPORE": ("CPORE", "CPOR", "CORE_POR", "CORE_POROSITY", "POR_CORE"),
         "CPERM": (
             "CPERM",
@@ -1077,7 +1235,9 @@ class Config:
             for alias in aliases:
                 alias_upper = alias.upper()
                 if alias_upper in col_map:
-                    candidate_s = pd.to_numeric(df[col_map[alias_upper]], errors="coerce")
+                    candidate_s = pd.to_numeric(
+                        df[col_map[alias_upper]], errors="coerce"
+                    )
                     if candidate_s.notna().any():
                         df[canon] = candidate_s
                         col_map[canon_upper] = canon

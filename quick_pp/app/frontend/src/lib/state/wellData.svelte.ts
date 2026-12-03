@@ -1,14 +1,20 @@
 import { api, postJson, saveAncillaryItems } from '$lib/api/client';
 import type { CoreComparisonMetrics, CurveSummaryStats } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
-import { workbench } from './workbench.svelte';
+import { workbench, type FluidSwtOverride, type LithoOverride } from './workbench.svelte';
+import { normalizeAndSortOverrides } from '$lib/utils/manualOverrides';
+import { satCurvesForMethod } from '$lib/utils/satBasis';
+import type { MudGasPeakItem } from '$lib/utils/mudGas';
 import { calibrateGamma, gammaEndpoints, gammaKey, gammaLabel, selectedGamma, setGammaEndpoints, syncHeaderToLithoParams } from '$lib/utils/lithology';
+import { syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
 import {
 	selectSpliceInterval,
 	validateSpliceInterval,
 	type SpliceInterval
 } from '$lib/utils/spliceIntervals';
 import {
+	clone,
+	extractWellManualOverrides,
 	isParamModuleKey,
 	moduleParams,
 	snapshotModuleParams,
@@ -27,7 +33,9 @@ export interface FluidContact {
 	id: string;
 	type: 'GOC' | 'OWC' | 'FWL' | 'GWC' | string;
 	name?: string;
-	depth: number;
+	depth: number;      // TVDss (m) – used for all depth comparisons
+	depth_md?: number;  // MDDF (m) – for log-track display only
+	tvdss?: number | null;
 }
 
 export interface PerforationItem {
@@ -49,6 +57,15 @@ export interface HoleSectionItem {
 	mud_salinity?: number | null;
 	rmf?: number | null;
 	rmf_temp?: number | null;
+	bht?: number | null;
+	bht_depth?: number | null;
+	rm?: number | null;
+	rm_temp?: number | null;
+	rmc?: number | null;
+	rmc_temp?: number | null;
+	filtrate_density?: number | null;
+	kcl_pct?: number | null;
+	barite?: boolean | null;
 }
 
 export type CurveEditOperation =
@@ -75,6 +92,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 		shortLabel: 'QAQC',
 		curves: [
 			'BADHOLE',
+			'BADHOLE_BASE',
 			'BAD_HOLE',
 			'BAD_HOLE_FLAG',
 			'BS',
@@ -82,6 +100,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'GR_ENV_CORR',
 			'NPHI_ENV_CORR',
 			'RHOB_ENV_CORR',
+			'PEF_ENV_CORR',
 			'RT_ENV_CORR',
 			'CALI_ENV_CORR',
 			'DT_ENV_CORR',
@@ -96,7 +115,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'ENV_RM',
 			'ENV_RMF',
 			'ENV_RW',
-			...['GR', 'NPHI', 'RHOB', 'RT', 'DT'].flatMap((l) => [
+			...['GR', 'NPHI', 'RHOB', 'PEF', 'RT', 'DT'].flatMap((l) => [
 				`${l}_QC_CONF`,
 				`${l}_QC_STATUS`,
 				`${l}_SIGMA`,
@@ -104,6 +123,12 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			]),
 			'GR_NORM',
 			'NPHI_NORM',
+			'RHOB_NORM',
+			'DTC_NORM',
+			'DT_NORM',
+			'RT_NORM',
+			'RD_NORM',
+			'CGR_NORM',
 			'NPHI_HC',
 			'RHOB_HC',
 			'HC_FLAG',
@@ -218,6 +243,9 @@ export const CALCULATED_CURVE_GROUPS: Record<
 		curves: [
 			'PERM',
 			'PERM_TRANS',
+			'PERM_CLOUD_P10',
+			'PERM_CLOUD_P50',
+			'PERM_CLOUD_P90',
 			'ROCK_FLAG',
 			'ROCK_FLAG_ML',
 			'FZI',
@@ -244,6 +272,11 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'SWT_SIMANDOUX',
 			'SWT_INDONESIAN',
 			'SWT_DUAL_WATER',
+			'SWE_ARCHIE',
+			'SWE_WAXMAN',
+			'SWE_SIMANDOUX',
+			'SWE_INDONESIAN',
+			'SWE_DUAL_WATER',
 			'SW_ARCHIE',
 			'SW_WAXMAN',
 			'SW_SIMANDOUX',
@@ -266,7 +299,15 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'SWIRR',
 			'SW_P10',
 			'SW_P50',
-			'SW_P90'
+			'SW_P90',
+			'GAS_WH',
+			'GAS_BH',
+			'GAS_CH',
+			'GAS_GQR',
+			'GQ_FLAG',
+			'HC_TYPE_FLAG',
+			'GAS_C1_C2',
+			'GAS_C1_C3'
 		]
 	},
 	source_rock: {
@@ -286,6 +327,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'VCLAY_BLK',
 			'PERM_BLK',
 			'SWT_BLK',
+			'SWE_BLK',
 			'BVHC_P10',
 			'BVHC_P50',
 			'BVHC_P90'
@@ -426,6 +468,7 @@ class WellDataState {
 	contacts = $state<FluidContact[]>([]);
 	perforations = $state<PerforationItem[]>([]);
 	holeSections = $state<HoleSectionItem[]>([]);
+	mudGasPeaks = $state<MudGasPeakItem[]>([]);
 	coreSamples = $state<Record<string, any>[]>([]);
 	originalCoreSamples = $state.raw<Record<string, any>[]>([]);
 	originalScalPc = $state.raw<Record<string, any>[]>([]);
@@ -502,6 +545,17 @@ class WellDataState {
 	pendingModuleCurves = $state<Record<string, string[]>>({});
 	/** Parameter + selection snapshots captured when each module was last computed (persisted on Save). */
 	pendingParamSnapshots: Partial<Record<ParamModuleKey, ModuleParamsSnapshot>> = {};
+	private _overrideSaveInFlight: Record<string, boolean> = {};
+	private _overrideSaveQueued: Record<
+		string,
+		{
+			pid: string | number;
+			wid: string;
+			kind: 'litho' | 'saturation';
+			overrides: (LithoOverride | FluidSwtOverride)[];
+			bypass: boolean;
+		}
+	> = {};
 
 	// Fine-grained curve selectors: Svelte 5 checks === reference equality on $derived values,
 	// so updating CPORE/CPERM or VSH_GR/VSH_DN in this.curves will NOT invalidate downstream
@@ -523,7 +577,20 @@ class WellDataState {
 		this.curves['VCOAL'] ?? this.curves['COAL_FLAG'] ?? WellDataState.EMPTY_ARR
 	);
 	hcFlagCurve = $derived(this.curves['HC_FLAG'] ?? WellDataState.EMPTY_ARR);
-	swCurve = $derived(this.curves['SWT'] ?? this.curves['SWE'] ?? WellDataState.EMPTY_ARR);
+	/** Total water saturation (SWT, on PHIT). Never substituted with SWE; use `satCurves` for basis-aware access. */
+	swCurve = $derived(this.curves['SWT'] ?? WellDataState.EMPTY_ARR);
+	/** Water saturation / porosity pair for the active saturation model (exact curves, no cross-basis fallback). */
+	satCurves = $derived.by(() => {
+		const bc = satCurvesForMethod(workbench.saturationParams.method);
+		return {
+			basis: bc,
+			sw: this.curves[bc.sw] ?? WellDataState.EMPTY_ARR,
+			phi: this.curves[bc.phi] ?? WellDataState.EMPTY_ARR,
+			otherSw: this.curves[bc.otherSw] ?? WellDataState.EMPTY_ARR,
+			otherPhi: this.curves[bc.otherPhi] ?? WellDataState.EMPTY_ARR
+		};
+	});
+	phieCurve = $derived(this.curves['PHIE'] ?? WellDataState.EMPTY_ARR);
 	phitCurve = $derived(this.curves['PHIT'] ?? WellDataState.EMPTY_ARR);
 	permCurve = $derived(
 		this.curves['PERM'] ?? this.curves['PERM_TRANS'] ?? WellDataState.EMPTY_ARR
@@ -712,7 +779,31 @@ class WellDataState {
 		// 5. Mnemonic aliasing when the raw source curve is also present in the well
 		// (e.g. RT renamed from RDEEP; RDEEP is kept as raw curve in data)
 		if (up === 'RT') {
-			const rawCandidate = ['RDEEP', 'RTRUE', 'RD', 'LLD', 'ILD', 'HRLD', 'AT90'].find(
+			const rawCandidate = ['RDEEP', 'RTRUE', 'RD', 'LLD', 'ILD', 'HRLD', 'AT90', 'RLA5'].find(
+				(r) => r !== up && Boolean(this.curves[r])
+			);
+			if (rawCandidate) {
+				return { edited: true, reason: 'renamed', source: rawCandidate };
+			}
+		}
+		if (up === 'RM') {
+			const rawCandidate = ['RMED', 'ILM', 'RILM', 'LLM', 'RLA3', 'AT30', 'AT60'].find(
+				(r) => r !== up && Boolean(this.curves[r])
+			);
+			if (rawCandidate) {
+				return { edited: true, reason: 'renamed', source: rawCandidate };
+			}
+		}
+		if (up === 'RS') {
+			const rawCandidate = ['RSHAL', 'RSHA', 'LLS', 'SFL', 'RLA1', 'AT10'].find(
+				(r) => r !== up && Boolean(this.curves[r])
+			);
+			if (rawCandidate) {
+				return { edited: true, reason: 'renamed', source: rawCandidate };
+			}
+		}
+		if (up === 'RXO') {
+			const rawCandidate = ['MSFL', 'RXOZ', 'RMLL', 'MLL', 'MCFL', 'RFOC'].find(
 				(r) => r !== up && Boolean(this.curves[r])
 			);
 			if (rawCandidate) {
@@ -801,6 +892,7 @@ class WellDataState {
 
 	coreComparison = $derived.by(() => {
 		const dept = this.deptCurve;
+		const phieArr = this.phieCurve;
 		const phitArr = this.phitCurve;
 		const permArr = this.permCurve;
 		const cporeArr = this.cporeCurve;
@@ -887,6 +979,10 @@ class WellDataState {
 			SAMPLE: string;
 			ZONE: string;
 			CPORE: number | null;
+			PHIE: number | null;
+			ERR_PHIE: number | null;
+			ABS_ERR_PHIE: number | null;
+			REL_ERR_PHIE: number | null;
 			PHIT: number | null;
 			ERR_PHIT: number | null;
 			ABS_ERR_PHIT: number | null;
@@ -911,6 +1007,12 @@ class WellDataState {
 			const ck = normPerm(cpermArr[idx]) ?? matchedPlug?.cperm ?? null;
 			if (cp === null && ck === null) continue;
 
+			const phieVal =
+				typeof phieArr[idx] === 'number' &&
+				Number.isFinite(phieArr[idx]) &&
+				phieArr[idx] >= 0
+					? phieArr[idx]
+					: null;
 			const phitVal =
 				typeof phitArr[idx] === 'number' &&
 				Number.isFinite(phitArr[idx]) &&
@@ -918,6 +1020,11 @@ class WellDataState {
 					? phitArr[idx]
 					: null;
 			const permVal = normPerm(permArr[idx]);
+
+			const errPhie = cp !== null && phieVal !== null ? phieVal - cp : null;
+			const absErrPhie = errPhie !== null ? Math.abs(errPhie) : null;
+			const relErrPhie =
+				errPhie !== null && cp !== null && cp > 1e-4 ? (errPhie / cp) * 100 : null;
 
 			const errPhit = cp !== null && phitVal !== null ? phitVal - cp : null;
 			const absErrPhit = errPhit !== null ? Math.abs(errPhit) : null;
@@ -942,6 +1049,10 @@ class WellDataState {
 				SAMPLE: matchedPlug?.sample_name ?? `C-${autoSampleCounter++}`,
 				ZONE: resolveZone(idx, d),
 				CPORE: cp,
+				PHIE: phieVal,
+				ERR_PHIE: errPhie,
+				ABS_ERR_PHIE: absErrPhie,
+				REL_ERR_PHIE: relErrPhie,
 				PHIT: phitVal,
 				ERR_PHIT: errPhit,
 				ABS_ERR_PHIT: absErrPhit,
@@ -956,70 +1067,90 @@ class WellDataState {
 			});
 		}
 
-		// Compute Porosity (PHIT vs CPORE) error stats
-		const poroRows = rows.filter(
-			(r) => r.CPORE !== null && r.PHIT !== null && r.ERR_PHIT !== null
-		);
-		const poroStats = {
-			count: poroRows.length,
-			rmse: null as number | null,
-			mae: null as number | null,
-			bias: null as number | null,
-			mape: null as number | null,
-			r2: null as number | null,
-			pearson_r: null as number | null,
-			within_2pu_pct: null as number | null,
-			slope: 1.0,
-			intercept: 0.0
-		};
-		if (poroRows.length > 0) {
-			const n = poroRows.length;
-			const diffs = poroRows.map((r) => r.ERR_PHIT!);
-			const cpores = poroRows.map((r) => r.CPORE!);
-			const phits = poroRows.map((r) => r.PHIT!);
-			const sqSum = diffs.reduce((acc, v) => acc + v * v, 0);
-			const absSum = diffs.reduce((acc, v) => acc + Math.abs(v), 0);
-			const biasSum = diffs.reduce((acc, v) => acc + v, 0);
-			const mapeVals = poroRows
-				.map((r) => (r.REL_ERR_PHIT !== null ? Math.abs(r.REL_ERR_PHIT) : null))
-				.filter((v): v is number => v !== null);
-			const within2pu = diffs.filter((d) => Math.abs(d) <= 0.02).length;
+		// Compute Porosity (PHIE vs CPORE and PHIT vs CPORE) error stats
+		const computePoroStats = (curve: 'PHIE' | 'PHIT') => {
+			const valKey = curve === 'PHIE' ? 'PHIE' : 'PHIT';
+			const errKey = curve === 'PHIE' ? 'ERR_PHIE' : 'ERR_PHIT';
+			const relKey = curve === 'PHIE' ? 'REL_ERR_PHIE' : 'REL_ERR_PHIT';
+			const poroRows = rows.filter(
+				(r) => r.CPORE !== null && r[valKey] !== null && r[errKey] !== null
+			);
+			const stats = {
+				curve,
+				count: poroRows.length,
+				rmse: null as number | null,
+				mae: null as number | null,
+				bias: null as number | null,
+				mape: null as number | null,
+				r2: null as number | null,
+				pearson_r: null as number | null,
+				within_2pu_pct: null as number | null,
+				slope: 1.0,
+				intercept: 0.0
+			};
+			if (poroRows.length > 0) {
+				const n = poroRows.length;
+				const diffs = poroRows.map((r) => r[errKey]!);
+				const cpores = poroRows.map((r) => r.CPORE!);
+				const phis = poroRows.map((r) => r[valKey]!);
+				const sqSum = diffs.reduce((acc, v) => acc + v * v, 0);
+				const absSum = diffs.reduce((acc, v) => acc + Math.abs(v), 0);
+				const biasSum = diffs.reduce((acc, v) => acc + v, 0);
+				const mapeVals = poroRows
+					.map((r) => (r[relKey] !== null ? Math.abs(r[relKey]!) : null))
+					.filter((v): v is number => v !== null);
+				const within2pu = diffs.filter((d) => Math.abs(d) <= 0.02).length;
 
-			poroStats.rmse = Number(Math.sqrt(sqSum / n).toFixed(4));
-			poroStats.mae = Number((absSum / n).toFixed(4));
-			poroStats.bias = Number((biasSum / n).toFixed(4));
-			poroStats.mape =
-				mapeVals.length > 0
-					? Number((mapeVals.reduce((a, b) => a + b, 0) / mapeVals.length).toFixed(1))
-					: null;
-			poroStats.within_2pu_pct = Number(((within2pu / n) * 100).toFixed(1));
+				stats.rmse = Number(Math.sqrt(sqSum / n).toFixed(4));
+				stats.mae = Number((absSum / n).toFixed(4));
+				stats.bias = Number((biasSum / n).toFixed(4));
+				stats.mape =
+					mapeVals.length > 0
+						? Number((mapeVals.reduce((a, b) => a + b, 0) / mapeVals.length).toFixed(1))
+						: null;
+				stats.within_2pu_pct = Number(((within2pu / n) * 100).toFixed(1));
 
-			if (n > 1) {
-				const meanX = cpores.reduce((a, b) => a + b, 0) / n;
-				const meanY = phits.reduce((a, b) => a + b, 0) / n;
-				const ssTot = cpores.reduce((acc, x) => acc + Math.pow(x - meanX, 2), 0);
-				if (ssTot > 1e-12) {
-					poroStats.r2 = Number((1 - sqSum / ssTot).toFixed(3));
-				}
-				let cov = 0;
-				let varX = 0;
-				let varY = 0;
-				for (let i = 0; i < n; i++) {
-					const dx = cpores[i] - meanX;
-					const dy = phits[i] - meanY;
-					cov += dx * dy;
-					varX += dx * dx;
-					varY += dy * dy;
-				}
-				if (varX > 1e-12) {
-					poroStats.slope = cov / varX;
-					poroStats.intercept = meanY - poroStats.slope * meanX;
-				}
-				if (varX > 1e-12 && varY > 1e-12) {
-					poroStats.pearson_r = Number((cov / Math.sqrt(varX * varY)).toFixed(3));
+				if (n > 1) {
+					const meanX = cpores.reduce((a, b) => a + b, 0) / n;
+					const meanY = phis.reduce((a, b) => a + b, 0) / n;
+					const ssTot = cpores.reduce((acc, x) => acc + Math.pow(x - meanX, 2), 0);
+					if (ssTot > 1e-12) {
+						stats.r2 = Number((1 - sqSum / ssTot).toFixed(3));
+					}
+					let cov = 0;
+					let varX = 0;
+					let varY = 0;
+					for (let i = 0; i < n; i++) {
+						const dx = cpores[i] - meanX;
+						const dy = phis[i] - meanY;
+						cov += dx * dy;
+						varX += dx * dx;
+						varY += dy * dy;
+					}
+					if (varX > 1e-12) {
+						stats.slope = cov / varX;
+						stats.intercept = meanY - stats.slope * meanX;
+					}
+					if (varX > 1e-12 && varY > 1e-12) {
+						stats.pearson_r = Number((cov / Math.sqrt(varX * varY)).toFixed(3));
+					}
 				}
 			}
+			return stats;
+		};
+
+		const poroPhie = computePoroStats('PHIE');
+		const poroPhit = computePoroStats('PHIT');
+		let activePoroCurve: 'PHIE' | 'PHIT' = workbench.corePoroCurve;
+		let poroFallbackUsed = false;
+		if (activePoroCurve === 'PHIE' && poroPhie.count === 0 && poroPhit.count > 0) {
+			activePoroCurve = 'PHIT';
+			poroFallbackUsed = true;
+		} else if (activePoroCurve === 'PHIT' && poroPhit.count === 0 && poroPhie.count > 0) {
+			activePoroCurve = 'PHIE';
+			poroFallbackUsed = true;
 		}
+		const poroStats = activePoroCurve === 'PHIE' ? poroPhie : poroPhit;
 
 		// Compute Permeability (PERM vs CPERM) error stats
 		const permRows = rows.filter(
@@ -1097,6 +1228,12 @@ class WellDataState {
 		return {
 			rows,
 			poro: poroStats,
+			poroPhie,
+			poroPhit,
+			activePoroCurve,
+			poroFallbackUsed,
+			hasPhie: poroPhie.count > 0,
+			hasPhit: poroPhit.count > 0,
 			perm: permStats
 		};
 	});
@@ -1208,8 +1345,12 @@ class WellDataState {
 			const d1 = D[0] * rhob - D[1] * nphi;
 			const varX = (d0 * xdiff1 - d1 * xdiff0) / div;
 			const varY = (d0 * ydiff1 - d1 * ydiff0) / div;
-			const sign = varY > C[1] ? -1.0 : 1.0;
-			const projLen = sign * Math.hypot(varX - C[0], varY - C[1]);
+			const dxCa = A[0] - C[0];
+			const dyCa = A[1] - C[1];
+			const rayDot = (nphi - D[0]) * (varX - D[0]) + (rhob - D[1]) * (varY - D[1]);
+			const projRay = ((varX - C[0]) * dxCa + (varY - C[1]) * dyCa) / rockLen;
+			const projOrtho = ((nphi - C[0]) * dxCa + (rhob - C[1]) * dyCa) / rockLen;
+			const projLen = Number.isFinite(projRay) && rayDot >= 0 ? projRay : projOrtho;
 			const projClamped = Math.max(0.0, Math.min(rockLen, projLen));
 			const ptRatio = projClamped / rockLen;
 
@@ -1575,8 +1716,22 @@ class WellDataState {
 				if (hasPositiveCurve('VANKE')) detectedMinerals.push('ANKERITE');
 				if (hasPositiveCurve('VKERO')) detectedMinerals.push('KEROGEN');
 				if (detectedMinerals.length > 0) {
-					workbench.lithoParams.model = 'multi_mineral';
-					workbench.lithoParams.minerals = detectedMinerals;
+					const pureCarbonate = detectedMinerals.every((m) =>
+						['CALCITE', 'DOLOMITE', 'SHALE', 'COAL'].includes(m)
+					);
+					if (pureCarbonate && (data.config?.litho_model_key === 'carbonate' || !hasPositiveCurve('VSAND'))) {
+						workbench.lithoParams.model = 'carbonate';
+						workbench.lithoParams.carbonateModel =
+							hasPositiveCurve('VCALC') && hasPositiveCurve('VDOLO') ? 'double' : 'single';
+						if (!hasPositiveCurve('VCALC') && hasPositiveCurve('VDOLO')) {
+							workbench.lithoParams.carbonateType = 'dolostone';
+						} else {
+							workbench.lithoParams.carbonateType = 'limestone';
+						}
+					} else {
+						workbench.lithoParams.model = 'multi_mineral';
+						workbench.lithoParams.minerals = detectedMinerals;
+					}
 				}
 			} else if (hasPositiveCurve('VSAND') || hasPositiveCurve('VSILT')) {
 				if (workbench.lithoParams.model === 'multi_mineral') {
@@ -1741,12 +1896,17 @@ class WellDataState {
 			this.zonesColumn = zCol;
 			this.stats = enrichedStats;
 			this.tops = (data.tops || []).sort((a, b) => a.depth - b.depth);
-			this.contacts = (data.contacts || []).map((c) => ({
-				id: c.id,
-				type: c.type || c.name || 'OWC',
-				name: c.name || c.type || 'OWC',
-				depth: c.depth
-			}));
+			this.contacts = (data.contacts || []).map((c) => {
+				const cx = c as any;
+				return {
+					id: cx.id,
+					type: cx.type || cx.name || 'OWC',
+					name: cx.name || cx.type || 'OWC',
+					depth: cx.depth,
+					depth_md: cx.depth_md ?? cx.depth,
+					tvdss: cx.tvdss ?? null
+				};
+			});
 			this.perforations = (((data as any).perforations || []) as any[])
 				.map((p: any, i: number) => ({
 					id: String(p.id ?? `perf-${i}`),
@@ -1757,6 +1917,29 @@ class WellDataState {
 				}))
 				.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
 				.sort((a, b) => a.top - b.top);
+			const optGasNum = (v: any): number | null =>
+				v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null;
+			this.mudGasPeaks = (((data as any).mud_gas_peaks || []) as any[])
+				.map((p: any, i: number) => ({
+					id: String(p.id ?? `mgp-${i}`),
+					peak_id: p.peak_id != null ? Number(p.peak_id) : null,
+					name: String(p.name ?? `Show-${i + 1}`),
+					depth: Number(p.depth),
+					depth_bottom: optGasNum(p.depth_bottom),
+					tgas: optGasNum(p.tgas),
+					c1: optGasNum(p.c1),
+					c2: optGasNum(p.c2),
+					c3: optGasNum(p.c3),
+					ic4: optGasNum(p.ic4),
+					nc4: optGasNum(p.nc4),
+					c4: optGasNum(p.c4),
+					ic5: optGasNum(p.ic5),
+					nc5: optGasNum(p.nc5),
+					c5: optGasNum(p.c5),
+					remarks: String(p.remarks ?? '')
+				}))
+				.filter((p) => Number.isFinite(p.depth))
+				.sort((a, b) => a.depth - b.depth);
 			this.holeSections = (((data as any).hole_sections || []) as any[])
 				.map((s: any, i: number) => ({
 					id: String(s.id ?? `hs-${i}`),
@@ -1780,7 +1963,31 @@ class WellDataState {
 					rmf_temp:
 						s.rmf_temp != null && Number.isFinite(Number(s.rmf_temp))
 							? Number(s.rmf_temp)
-							: null
+							: null,
+					bht: s.bht != null && Number.isFinite(Number(s.bht)) ? Number(s.bht) : null,
+					bht_depth:
+						s.bht_depth != null && Number.isFinite(Number(s.bht_depth))
+							? Number(s.bht_depth)
+							: null,
+					rm: s.rm != null && Number.isFinite(Number(s.rm)) ? Number(s.rm) : null,
+					rm_temp:
+						s.rm_temp != null && Number.isFinite(Number(s.rm_temp))
+							? Number(s.rm_temp)
+							: null,
+					rmc: s.rmc != null && Number.isFinite(Number(s.rmc)) ? Number(s.rmc) : null,
+					rmc_temp:
+						s.rmc_temp != null && Number.isFinite(Number(s.rmc_temp))
+							? Number(s.rmc_temp)
+							: null,
+					filtrate_density:
+						s.filtrate_density != null && Number.isFinite(Number(s.filtrate_density))
+							? Number(s.filtrate_density)
+							: null,
+					kcl_pct:
+						s.kcl_pct != null && Number.isFinite(Number(s.kcl_pct))
+							? Number(s.kcl_pct)
+							: null,
+					barite: typeof s.barite === 'boolean' ? s.barite : s.barite != null ? Boolean(s.barite) : null
 				}))
 				.filter((s) => Number.isFinite(s.top) && Number.isFinite(s.bottom))
 				.sort((a, b) => a.top - b.top);
@@ -1880,9 +2087,31 @@ class WellDataState {
 			moduleParams.reset();
 			workbench.brushedDepthIndices = new Set();
 			workbench.useBrushedCalculationFilter = false;
+			workbench.saturationParams.bqvPinnedIndices = null;
+			workbench.saturationParams.bqvTopDepth = null;
+			workbench.saturationParams.bqvBottomDepth = null;
+			workbench.saturationParams.bqvSelectedZone = null;
 			workbench.tsParams.enabled = false;
-			workbench.saturationParams.manualOverrides = workbench.getWellManualOverrides(wellName);
-			workbench.lithoParams.manualOverrides = workbench.getWellLithoManualOverrides(wellName);
+			const restoredSatOv = extractWellManualOverrides(this.config, 'saturation');
+			if (restoredSatOv.found) {
+				workbench.saturationParams.manualOverrides = restoredSatOv.overrides;
+				workbench.setWellManualOverrides(wellName, restoredSatOv.overrides);
+				if (restoredSatOv.bypass !== undefined) {
+					workbench.saturationParams.bypassManualOverrides = restoredSatOv.bypass;
+				}
+			} else {
+				workbench.saturationParams.manualOverrides = workbench.getWellManualOverrides(wellName);
+			}
+			const restoredLithoOv = extractWellManualOverrides(this.config, 'litho');
+			if (restoredLithoOv.found) {
+				workbench.lithoParams.manualOverrides = restoredLithoOv.overrides;
+				workbench.setWellLithoManualOverrides(wellName, restoredLithoOv.overrides);
+				if (restoredLithoOv.bypass !== undefined) {
+					workbench.lithoParams.bypassManualOverrides = restoredLithoOv.bypass;
+				}
+			} else {
+				workbench.lithoParams.manualOverrides = workbench.getWellLithoManualOverrides(wellName);
+			}
 
 			// Restore persisted SCAL, Core Overburden/Klinkenberg & Pc scaling parameters from well config
 			const cfgAny = (this.config || {}) as Record<string, any>;
@@ -2326,6 +2555,7 @@ class WellDataState {
 	 */
 	private static readonly WORKFLOW_MODULE_ORDER = [
 		'qaqc-edit',
+		'qaqc-align',
 		'qaqc-badhole',
 		'qaqc-env',
 		'source_rock',
@@ -2338,6 +2568,7 @@ class WellDataState {
 
 	private static readonly WORKFLOW_MODULE_LABELS: Record<string, string> = {
 		'qaqc-edit': 'QAQC Edits',
+		'qaqc-align': 'Depth Alignment',
 		'qaqc-badhole': 'Badhole Flags',
 		'qaqc-env': 'Env Corrections',
 		source_rock: 'Source Rock & TOC',
@@ -2547,7 +2778,10 @@ class WellDataState {
 
 			// Persist the parameters used for each saved module, keyed by the selection active at compute time
 			const paramModules = Array.from(new Set([...pendingModules, moduleKey]));
-			await this.persistModuleParams(paramModules);
+			const hasParamEntries = paramModules.some(
+				(k) => isParamModuleKey(k) && Boolean(this.pendingParamSnapshots[k])
+			);
+			const paramsSaved = hasParamEntries ? await this.persistModuleParams(paramModules) : true;
 
 			const upstreamLabels = pendingModules
 				.filter((k) => k !== moduleKey)
@@ -2564,14 +2798,130 @@ class WellDataState {
 				finalLabel = `${cleanBase} (+ ${upstreamLabels.join(', ')}) ✓`;
 			}
 
-			this.lastSavedMessage = finalLabel;
-			appStatus.success(finalLabel, wid);
+			if (paramsSaved) {
+				this.lastSavedMessage = finalLabel;
+				appStatus.success(finalLabel, wid);
+			} else {
+				this.lastSavedMessage = `${finalLabel.replace(/\s*✓$/, '')} (curves saved; parameters failed)`;
+			}
 			return true;
 		} catch (e: any) {
 			this.lastError = e?.message || 'Failed to save computed curves';
 			return false;
 		} finally {
 			this.isSaving = false;
+		}
+	}
+
+	/**
+	 * Directly persist well-scoped manual overrides (`litho_manual_overrides` or
+	 * `saturation_manual_overrides`) to `well.config_data` so intervals survive hard refreshes
+	 * regardless of active zone/depth filters or pending curve saves.
+	 */
+	async saveWellManualOverrides(
+		kind: 'litho' | 'saturation',
+		overrides: (LithoOverride | FluidSwtOverride)[],
+		bypass?: boolean
+	): Promise<boolean> {
+		const pid = workbench.projectId;
+		const wid = workbench.wellId;
+		if (!pid || !wid) return false;
+
+		const normalized = normalizeAndSortOverrides(clone(overrides ?? []));
+		const effectiveBypass =
+			typeof bypass === 'boolean'
+				? bypass
+				: kind === 'litho'
+					? Boolean(workbench.lithoParams.bypassManualOverrides)
+					: Boolean(workbench.saturationParams.bypassManualOverrides);
+
+		if (kind === 'litho') {
+			workbench.setWellLithoManualOverrides(wid, normalized as LithoOverride[]);
+		} else {
+			workbench.setWellManualOverrides(wid, normalized as FluidSwtOverride[]);
+		}
+
+		const topKey = kind === 'litho' ? 'litho_manual_overrides' : 'saturation_manual_overrides';
+		const bypassKey =
+			kind === 'litho'
+				? 'litho_bypass_manual_overrides'
+				: 'saturation_bypass_manual_overrides';
+
+		this.config = {
+			...this.config,
+			[topKey]: normalized,
+			[bypassKey]: effectiveBypass
+		};
+
+		// Keep any pending compute-time parameter snapshot in sync so bottom Save never writes stale overrides
+		const modKey: ParamModuleKey = kind === 'litho' ? 'litho-poro' : 'saturation';
+		const pendingSnap = this.pendingParamSnapshots[modKey];
+		if (pendingSnap?.params) {
+			if (
+				kind === 'litho' &&
+				pendingSnap.params.litho &&
+				typeof pendingSnap.params.litho === 'object'
+			) {
+				pendingSnap.params.litho.manualOverrides = clone(normalized);
+				pendingSnap.params.litho.bypassManualOverrides = effectiveBypass;
+			} else if (kind === 'saturation') {
+				pendingSnap.params.manualOverrides = clone(normalized);
+				pendingSnap.params.bypassManualOverrides = effectiveBypass;
+			}
+		}
+
+		const queueKey = `${pid}::${wid}::${kind}`;
+		this._overrideSaveQueued[queueKey] = {
+			pid,
+			wid,
+			kind,
+			overrides: normalized,
+			bypass: effectiveBypass
+		};
+		if (this._overrideSaveInFlight[queueKey]) {
+			return true;
+		}
+
+		this._overrideSaveInFlight[queueKey] = true;
+		let allOk = true;
+		try {
+			while (this._overrideSaveQueued[queueKey]) {
+				const job = this._overrideSaveQueued[queueKey];
+				delete this._overrideSaveQueued[queueKey];
+				const jTopKey =
+					job.kind === 'litho' ? 'litho_manual_overrides' : 'saturation_manual_overrides';
+				const jBypassKey =
+					job.kind === 'litho'
+						? 'litho_bypass_manual_overrides'
+						: 'saturation_bypass_manual_overrides';
+				try {
+					const res = await postJson<any>(
+						`/quick_pp/workspace/projects/${encodeURIComponent(String(job.pid))}/wells/${encodeURIComponent(job.wid)}/config`,
+						{
+							extra: {
+								[jTopKey]: job.overrides,
+								[jBypassKey]: job.bypass
+							}
+						}
+					);
+					if (res?.persisted === false && !res?.demo_mode) {
+						allOk = false;
+						appStatus.warn(
+							'Manual overrides were only stored in session memory (well record not found in DB).',
+							job.wid
+						);
+					}
+				} catch (e: any) {
+					allOk = false;
+					appStatus.warn(
+						`Manual overrides could not be saved: ${e?.message ?? e}`,
+						job.wid
+					);
+				}
+			}
+			return allOk;
+		} finally {
+			this._overrideSaveInFlight[queueKey] = false;
 		}
 	}
 
@@ -2588,12 +2938,39 @@ class WellDataState {
 		const wid = workbench.wellId;
 		if (!pid || !wid) return false;
 		const entries: Array<{ module: ParamModuleKey } & ModuleParamsSnapshot> = [];
+		const configOverrideSync: Record<string, any> = {};
 		for (const k of new Set([...moduleKeys, ...forceCurrent])) {
 			if (!isParamModuleKey(k)) continue;
-			const snap =
+			const rawSnap =
 				this.pendingParamSnapshots[k] ??
 				(forceCurrent.includes(k) ? snapshotModuleParams(k) : undefined);
-			if (snap) entries.push({ module: k, ...snap });
+			if (!rawSnap) continue;
+			const snap = clone(rawSnap);
+			// Always sync live well-level manual overrides & bypass flags so non-recomputing edits (e.g. comments) are never lost
+			if (k === 'litho-poro') {
+				const liveOvs = normalizeAndSortOverrides(
+					clone(workbench.lithoParams.manualOverrides ?? [])
+				);
+				const liveBypass = Boolean(workbench.lithoParams.bypassManualOverrides);
+				if (snap.params?.litho && typeof snap.params.litho === 'object') {
+					snap.params.litho.manualOverrides = liveOvs;
+					snap.params.litho.bypassManualOverrides = liveBypass;
+				}
+				configOverrideSync.litho_manual_overrides = liveOvs;
+				configOverrideSync.litho_bypass_manual_overrides = liveBypass;
+			} else if (k === 'saturation') {
+				const liveOvs = normalizeAndSortOverrides(
+					clone(workbench.saturationParams.manualOverrides ?? [])
+				);
+				const liveBypass = Boolean(workbench.saturationParams.bypassManualOverrides);
+				if (snap.params && typeof snap.params === 'object') {
+					snap.params.manualOverrides = liveOvs;
+					snap.params.bypassManualOverrides = liveBypass;
+				}
+				configOverrideSync.saturation_manual_overrides = liveOvs;
+				configOverrideSync.saturation_bypass_manual_overrides = liveBypass;
+			}
+			entries.push({ module: k, ...snap });
 		}
 		if (entries.length === 0) return false;
 		try {
@@ -2611,8 +2988,19 @@ class WellDataState {
 			);
 			// Ignore late responses if the user switched wells meanwhile
 			if (workbench.wellId !== wid) return false;
+			if (res?.saved === false) {
+				appStatus.warn('Parameters were not saved by the server.', wid);
+				return false;
+			}
+			if (res?.persisted === false && !res?.demo_mode) {
+				appStatus.warn(
+					'Parameters were only stored in session memory (well record not found in DB).',
+					wid
+				);
+				return false;
+			}
 			const mp = (res?.module_params ?? {}) as ModuleParamsMap;
-			this.config = { ...this.config, module_params: mp };
+			this.config = { ...this.config, ...configOverrideSync, module_params: mp };
 			for (const e of entries) {
 				delete this.pendingParamSnapshots[e.module];
 			}
@@ -3090,7 +3478,13 @@ class WellDataState {
 			}
 			this.pendingModuleCurves = nextPending;
 
-			if (groupSet.has('ressum') || clearedSet.has('PHIT') || clearedSet.has('SWT')) {
+			if (
+				groupSet.has('ressum') ||
+				clearedSet.has('PHIT') ||
+				clearedSet.has('SWT') ||
+				clearedSet.has('PHIE') ||
+				clearedSet.has('SWE')
+			) {
 				this.zonalSummary = [];
 				this.zonalSummarySource = null;
 				this.ressumCutoffsSensitivity = null;
@@ -3237,31 +3631,149 @@ class WellDataState {
 		this.committedBaseCurves = { ...this.committedBaseCurves, [src]: [...this.curves[src]] };
 	}
 
-	async restoreCurveSnapshot(curveName: string, persist: boolean = false) {
+	get oriBackedUpCurves(): string[] {
+		const out: string[] = [];
+		for (const key of Object.keys(this.curves)) {
+			const up = key.trim().toUpperCase();
+			if (
+				up.endsWith('_ORI') &&
+				up !== 'CPORE_ORI' &&
+				up !== 'CPERM_ORI' &&
+				up.length > 4
+			) {
+				const base = up.slice(0, -4);
+				if (!['DEPTH', 'DEPT', 'WELL_NAME', 'ZONES'].includes(base)) {
+					out.push(base);
+				}
+			}
+		}
+		return out.sort();
+	}
+
+	async restoreCurveSnapshot(
+		curveName: string,
+		persist: boolean = false,
+		dropOri: boolean = true
+	) {
 		const src = curveName.trim().toUpperCase();
 		const oriName = src.endsWith('_ORI') ? null : `${src}_ORI`;
 		const orig = (oriName ? this.curves[oriName] : undefined) ?? this.originalCurves[src];
 		if (!orig) return;
 		const deptArr = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
-		this.curves = { ...this.curves, [src]: [...orig] };
-		this.committedBaseCurves = { ...this.committedBaseCurves, [src]: [...orig] };
-		this.stats = { ...this.stats, [src]: computeSummaryStats(orig, deptArr) };
+		const nextCurves = { ...this.curves, [src]: [...orig] };
+		const nextCommitted = { ...this.committedBaseCurves, [src]: [...orig] };
+		const nextStats = { ...this.stats, [src]: computeSummaryStats(orig, deptArr) };
+		if (dropOri && oriName && nextCurves[oriName]) {
+			delete nextCurves[oriName];
+			delete nextCommitted[oriName];
+			delete nextStats[oriName];
+		}
+		this.curves = nextCurves;
+		this.committedBaseCurves = nextCommitted;
+		this.stats = nextStats;
+
+		const clearSet = new Set([src, ...(oriName ? [oriName] : [])]);
+		const nextPending: Record<string, string[]> = {};
+		for (const [mKey, cols] of Object.entries(this.pendingModuleCurves)) {
+			const rem = cols.filter((col) => !clearSet.has(col));
+			if (rem.length > 0) nextPending[mKey] = rem;
+		}
+		this.pendingModuleCurves = nextPending;
 
 		if (persist && workbench.projectId && workbench.wellId) {
-			await postJson(
-				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
-				{
-					action: 'save_values',
-					curve: src,
-					target_curve: src,
-					depths: deptArr,
-					values: orig.map((v) => (Number.isFinite(v) ? v : null)),
-					save: true
-				}
-			);
+			if (oriName) {
+				await postJson(
+					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/qaqc/reset`,
+					{
+						action: 'restore_ori',
+						well_names: [workbench.wellId],
+						curves: [src],
+						drop_ori: dropOri,
+						save: true
+					}
+				);
+			} else {
+				await postJson(
+					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/curve_edit`,
+					{
+						action: 'save_values',
+						curve: src,
+						target_curve: src,
+						depths: deptArr,
+						values: orig.map((v) => (Number.isFinite(v) ? v : null)),
+						save: true
+					}
+				);
+			}
 			this.lastSavedMessage = `Restored ${src} ✓`;
 		}
 		appStatus.info(`Restored original values for ${src}`, workbench.wellId ?? undefined);
+	}
+
+	async restoreMultipleCurvesFromOri(
+		curves?: string[],
+		persist: boolean = true,
+		dropOri: boolean = true
+	): Promise<string[]> {
+		const candidates =
+			curves && curves.length > 0
+				? curves.map((c) => c.trim().toUpperCase().replace(/_ORI$/, ''))
+				: this.oriBackedUpCurves;
+		const deptArr = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
+		const nextCurves = { ...this.curves };
+		const nextCommitted = { ...this.committedBaseCurves };
+		const nextStats = { ...this.stats };
+		const restored: string[] = [];
+
+		for (const base of candidates) {
+			const oriName = `${base}_ORI`;
+			const orig = nextCurves[oriName] ?? this.originalCurves[base];
+			if (!orig) continue;
+			nextCurves[base] = [...orig];
+			nextCommitted[base] = [...orig];
+			nextStats[base] = computeSummaryStats(orig, deptArr);
+			if (dropOri && nextCurves[oriName]) {
+				delete nextCurves[oriName];
+				delete nextCommitted[oriName];
+				delete nextStats[oriName];
+			}
+			restored.push(base);
+		}
+		if (restored.length === 0) return [];
+
+		this.curves = nextCurves;
+		this.committedBaseCurves = nextCommitted;
+		this.stats = nextStats;
+
+		const clearSet = new Set(restored.flatMap((b) => [b, `${b}_ORI`]));
+		const nextPending: Record<string, string[]> = {};
+		for (const [mKey, cols] of Object.entries(this.pendingModuleCurves)) {
+			const rem = cols.filter((col) => !clearSet.has(col));
+			if (rem.length > 0) nextPending[mKey] = rem;
+		}
+		this.pendingModuleCurves = nextPending;
+
+		if (persist && workbench.projectId && workbench.wellId) {
+			this.isCalculating = true;
+			try {
+				await postJson(
+					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/qaqc/reset`,
+					{
+						action: 'restore_ori',
+						well_names: [workbench.wellId],
+						curves: restored,
+						drop_ori: dropOri,
+						save: true
+					}
+				);
+			} finally {
+				this.isCalculating = false;
+			}
+		}
+		const msg = `Restored ${restored.join(', ')} to raw baseline ✓`;
+		this.lastSavedMessage = msg;
+		appStatus.success(msg, workbench.wellId ?? undefined);
+		return restored;
 	}
 
 	/**
@@ -3599,6 +4111,16 @@ class WellDataState {
 			...updates
 		};
 		syncHeaderToLithoParams(updates, workbench.lithoParams);
+		if (
+			'water_depth' in updates ||
+			'gl_elev' in updates ||
+			'kb_elev' in updates ||
+			'df_elev' in updates ||
+			'datum_unit' in updates ||
+			'water_depth_unit' in updates
+		) {
+			syncHeaderToEnvParams(this.header, workbench.envCorrParams);
+		}
 		if (persist && pid && wid) {
 			const res = await postJson<any>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/config`,
@@ -3967,20 +4489,32 @@ class WellDataState {
 
 	/**
 	 * Grid-search + local refinement to find the optimal Shift Δd (and optional Stretch factor s)
-	 * that minimizes error / maximizes correlation against log PHIT and/or PERM.
+	 * that minimizes error / maximizes correlation against log PHIE (or PHIT) and/or PERM.
 	 */
 	autoOptimizeCoreDepthShift(opts?: {
 		allowStretch?: boolean;
 		target?: 'poro' | 'perm' | 'combined';
 		maxShiftM?: number;
+		poroCurve?: 'PHIE' | 'PHIT';
 	}) {
 		const allowStretch = opts?.allowStretch ?? false;
 		const target = opts?.target ?? 'poro';
 		const maxShift = opts?.maxShiftM ?? 5.0;
 
 		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
+		const phieArr = this.curves['PHIE'] ?? [];
 		const phitArr = this.curves['PHIT'] ?? [];
 		const permArr = this.curves['PERM'] ?? this.curves['PERM_TRANS'] ?? [];
+
+		const hasFinite = (arr: number[]) =>
+			arr.length === dept.length && arr.some((v) => typeof v === 'number' && Number.isFinite(v));
+		let activePoroCurve: 'PHIE' | 'PHIT' = opts?.poroCurve ?? workbench.corePoroCurve;
+		if (activePoroCurve === 'PHIE' && !hasFinite(phieArr) && hasFinite(phitArr)) {
+			activePoroCurve = 'PHIT';
+		} else if (activePoroCurve === 'PHIT' && !hasFinite(phitArr) && hasFinite(phieArr)) {
+			activePoroCurve = 'PHIE';
+		}
+		const poroArr = activePoroCurve === 'PHIE' ? phieArr : phitArr;
 
 		const allPlugs = this.getBaseCorePlugs();
 		const activePlugs = this.getActiveBaseCorePlugs();
@@ -4019,8 +4553,8 @@ class WellDataState {
 
 			for (const p of plugs) {
 				const sd = pivot + (p.raw_depth - pivot) * stretch + delta;
-				if (p.porosity !== null && phitArr.length === dept.length) {
-					const logPhi = sampleLogAt(phitArr, sd, false);
+				if (p.porosity !== null && poroArr.length === dept.length) {
+					const logPhi = sampleLogAt(poroArr, sd, false);
 					if (logPhi !== null) {
 						const diff = logPhi - p.porosity;
 						poroSqErr += diff * diff;
@@ -4107,8 +4641,14 @@ class WellDataState {
 		this.coreStretchFactor = Number(bestStretch.toFixed(4));
 		this.applyCoreDepthTransform();
 
+		const matchBasis =
+			target === 'perm'
+				? 'PERM × CPERM'
+				: target === 'combined'
+					? `${activePoroCurve} & PERM`
+					: `${activePoroCurve} × CPORE`;
 		appStatus.success(
-			`Auto-matched core depth: Δd = ${this.coreShiftDelta >= 0 ? '+' : ''}${this.coreShiftDelta.toFixed(2)}m` +
+			`Auto-matched core depth (${matchBasis}): Δd = ${this.coreShiftDelta >= 0 ? '+' : ''}${this.coreShiftDelta.toFixed(2)}m` +
 				(allowStretch ? `, stretch = ${this.coreStretchFactor.toFixed(3)}×` : ''),
 			workbench.wellId ?? undefined
 		);
@@ -4670,12 +5210,27 @@ class WellDataState {
 			'CALI',
 			'BS',
 			'RT',
+			'RT_ENV_CORR',
 			'RD',
 			'RDEP',
+			'RDEEP',
+			'LLD',
 			'RM',
 			'RMED',
+			'ILM',
+			'RLA3',
 			'RS',
 			'RSHAL',
+			'RSHA',
+			'LLS',
+			'SFL',
+			'RLA1',
+			'RXO',
+			'RXOZ',
+			'MSFL',
+			'RMLL',
+			'MLL',
+			'RXO_EST',
 			'RT_MOD',
 			'NPHI',
 			'RHOB',
@@ -4711,6 +5266,9 @@ class WellDataState {
 			'PHIT_SAND',
 			'PERM',
 			'PERM_TRANS',
+			'PERM_CLOUD_P10',
+			'PERM_CLOUD_P50',
+			'PERM_CLOUD_P90',
 			'CPERM',
 			'CORE_PERM',
 			'CPERM_AIR',

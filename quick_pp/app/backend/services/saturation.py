@@ -20,6 +20,7 @@ from quick_pp.saturation import (
     estimate_b_waxman_smits,
     estimate_qv,
     estimate_qvn,
+    estimate_rw_from_sp,
     estimate_rw_temperature_salinity,
     estimate_temperature_gradient,
     optimize_fwl,
@@ -230,13 +231,72 @@ async def estimate_rw_at_depth_(inputs: RwDepthInput) -> List[Dict[str, float]]:
         tvd = np.asarray([row["tvd"] for row in p["data"]], dtype=float)
         args = (p["surface_temp"], p["gradient"], p["meas_system"])
         temp = np.atleast_1d(formation_temperature_c(tvd, *args))
-        rw = np.atleast_1d(
-            estimate_rw_at_depth(tvd, p["water_salinity"], *args)
-        )
+        rw = np.atleast_1d(estimate_rw_at_depth(tvd, p["water_salinity"], *args))
         return [
             {"TEMP_C": _safe_float(t), "RW": _safe_float(r)}
             for t, r in zip(temp, rw, strict=False)
         ]
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Error processing request: {e}"
+        ) from e
+
+
+class RwFromSPInput(BaseModel):
+    ssp: float = Field(
+        ..., description="Static SP deflection relative to shale baseline (mV)"
+    )
+    rmf: float = Field(
+        ..., gt=0.0, description="Mud filtrate resistivity (ohm.m) at rmf_temp_c"
+    )
+    rmf_temp_c: float = Field(25.0, description="Temperature of RMF measurement (degC)")
+    formation_temp_c: float = Field(80.0, description="Formation temperature (degC)")
+    mud_type: Optional[str] = Field(
+        None,
+        description="Optional mud type (e.g., 'WBM', 'OBM') for applicability validation",
+    )
+    min_deflection_mv: float = Field(
+        10.0,
+        ge=0.0,
+        description="Minimum |SSP| deflection (mV) before warning of weak salinity contrast",
+    )
+
+
+@router.post(
+    "/rw_from_sp",
+    summary="Estimate Rw from Static SP (SSP) deflection",
+    description=(
+        "Estimate formation water resistivity (Rw) and equivalent NaCl salinity from a "
+        "clean, water-bearing sand SSP deflection using the Schlumberger SP-2 / "
+        "Bateman-Konen workflow. Validates conductive mud compatibility and warns on "
+        "weak salinity contrast."
+    ),
+    operation_id="estimate_rw_from_sp",
+)
+async def estimate_rw_from_sp_endpoint(inputs: RwFromSPInput) -> Dict[str, Any]:
+    """Return Rw, intermediate resistivities, equivalent salinity, and QC warnings."""
+    try:
+        details = estimate_rw_from_sp(
+            ssp=inputs.ssp,
+            rmf=inputs.rmf,
+            rmf_temp_c=inputs.rmf_temp_c,
+            formation_temp_c=inputs.formation_temp_c,
+            mud_type=inputs.mud_type,
+            min_deflection_mv=inputs.min_deflection_mv,
+            return_details=True,
+        )
+        return {
+            "RW": _safe_float(details["rw"]),
+            "RW_75F": _safe_float(details["rw_75f"]),
+            "RMF_TF": _safe_float(details["rmf_tf"]),
+            "RMFE": _safe_float(details["rmfe"]),
+            "RWE": _safe_float(details["rwe"]),
+            "KC": _safe_float(details["kc"]),
+            "SALINITY_PPM": _safe_float(details["salinity_ppm"]),
+            "warnings": list(details["warnings"]),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Error processing request: {e}"
@@ -548,8 +608,12 @@ class OptimizeFWLInput(BaseModel):
         default=None,
         description="Optional (fwl_min, fwl_max) search range in TVD/TVDSS",
     )
-    ift: float = Field(30.0, gt=0.0, description="Reservoir interfacial tension (dynes/cm)")
-    theta: float = Field(30.0, ge=0.0, le=180.0, description="Reservoir contact angle (deg)")
+    ift: float = Field(
+        30.0, gt=0.0, description="Reservoir interfacial tension (dynes/cm)"
+    )
+    theta: float = Field(
+        30.0, ge=0.0, le=180.0, description="Reservoir contact angle (deg)"
+    )
     gw: float = Field(1.05, gt=0.0, description="Formation water density (g/cc)")
     ghc: float = Field(0.80, gt=0.0, description="Hydrocarbon density (g/cc)")
     swirr: Optional[Union[float, str]] = Field(
@@ -563,9 +627,15 @@ class OptimizeFWLInput(BaseModel):
     well_col: str = Field("WELL_NAME", description="Well name column name")
     vshale_col: str = Field("VSHALE", description="Shale volume column name")
     phit_cutoff: float = Field(0.03, ge=0.0, description="Minimum porosity cutoff")
-    perm_cutoff: float = Field(0.01, ge=0.0, description="Minimum permeability cutoff (mD)")
-    vshale_cutoff: float = Field(0.50, ge=0.0, le=1.0, description="Maximum shale volume cutoff")
-    loss: str = Field("rmse", description="Objective loss ('rmse', 'mae', 'huber', or 'bvw')")
+    perm_cutoff: float = Field(
+        0.01, ge=0.0, description="Minimum permeability cutoff (mD)"
+    )
+    vshale_cutoff: float = Field(
+        0.50, ge=0.0, le=1.0, description="Maximum shale volume cutoff"
+    )
+    loss: str = Field(
+        "rmse", description="Objective loss ('rmse', 'mae', 'huber', or 'bvw')"
+    )
     pore_volume_weighted: bool = Field(
         False, description="Weight residuals by pore volume (PHIT)"
     )
@@ -663,7 +733,4 @@ async def optimize_fwl_endpoint(inputs: OptimizeFWLInput):
             "data": res["df"].replace({np.nan: None}).to_dict(orient="records"),
         }
     except Exception as e:
-        raise HTTPException(
-            status_code=400, detail=f"Error optimizing FWL: {e}"
-        ) from e
-
+        raise HTTPException(status_code=400, detail=f"Error optimizing FWL: {e}") from e

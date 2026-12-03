@@ -2,9 +2,11 @@ import type { MultiWellStep, SingleWellStep } from '../state/workbench.svelte';
 
 export type CrossplotId =
 	| 'nphi-rhob'
+	| 'rhob-pef'
 	| 'mn-plot'
 	| 'thomas-stieber'
 	| 'phi-k'
+	| 'perm-parity'
 	| 'pickett'
 	| 'sw-comparison'
 	| 'porosity-comparison'
@@ -12,9 +14,13 @@ export type CrossplotId =
 	| 'bqv'
 	| 'water-leg-m'
 	| 'fluid-typing'
+	| 'mud-gas'
 	| 'histogram'
 	| 'curve-depth'
+	| 'depth-alignment-qc'
 	| 'env-corr-qc'
+	| 'rhob-recon-qc'
+	| 'hc-corr-qc'
 	| 'temp-pressure'
 	| 'enhanced-vs-raw'
 	| 'mw-distribution'
@@ -67,9 +73,19 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc', 'toc'] }
 	},
 	{
+		id: 'depth-alignment-qc',
+		label: 'Inter-Log Depth Alignment QC',
+		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'] }
+	},
+	{
 		id: 'env-corr-qc',
 		label: 'Borehole Env Correction QC',
 		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc'] }
+	},
+	{
+		id: 'rhob-recon-qc',
+		label: 'Badhole RHOB Reconstruction QC',
+		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc', 'litho-poro'] }
 	},
 	{
 		id: 'temp-pressure',
@@ -86,12 +102,25 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	},
 	{
 		id: 'nphi-rhob',
-		label: 'NPHI vs. RHOB (SSC)',
+		label: 'NPHI vs. RHOB (Litho)',
 		single: {
 			group: 'Step 3 · Lithology & Porosity',
 			steps: ['litho-poro'],
 			autoFor: ['litho-poro']
 		}
+	},
+	{
+		id: 'rhob-pef',
+		label: 'RHOB vs. PEF / U (Carbonate)',
+		single: {
+			group: 'Step 3 · Lithology & Porosity',
+			steps: ['litho-poro']
+		}
+	},
+	{
+		id: 'hc-corr-qc',
+		label: 'NPHI–RHOB HC Correction QC',
+		single: { group: 'Step 3 · Lithology & Porosity', steps: ['litho-poro'] }
 	},
 	{
 		id: 'mn-plot',
@@ -135,7 +164,16 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 		multi: {
 			group: 'Steps 3–4 · Rock Typing & Perm Transform',
 			steps: ['rock-typing', 'perm-transform', 'rt-classifier'],
-			autoFor: ['rock-typing', 'perm-transform', 'rt-classifier']
+			autoFor: ['rock-typing', 'rt-classifier']
+		}
+	},
+	{
+		id: 'perm-parity',
+		label: 'Core Parity — CPERM vs. PERM_TRANS',
+		multi: {
+			group: 'Steps 3–4 · Rock Typing & Perm Transform',
+			steps: ['perm-transform'],
+			autoFor: ['perm-transform']
 		}
 	},
 	{
@@ -150,7 +188,7 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	},
 	{
 		id: 'pickett',
-		label: 'Pickett Plot (Rt vs Φ)',
+		label: 'Pickett / Hingle Plot (Rt vs Φ)',
 		single: { group: 'Step 5 · Saturation', steps: ['saturation', 'toc'] }
 	},
 	{
@@ -166,6 +204,11 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'fluid-typing',
 		label: 'Fluid Typing (NPHI vs RHOB / ρ_hc)',
+		single: { group: 'Step 5 · Saturation', steps: ['saturation'] }
+	},
+	{
+		id: 'mud-gas',
+		label: 'Mud Gas Analysis (Haworth Wh/Bh/Ch)',
 		single: { group: 'Step 5 · Saturation', steps: ['saturation'] }
 	},
 	{
@@ -236,7 +279,13 @@ export function resolveCrossplot(
 export function crossplotLabel(id: CrossplotId, drtMethod: string): string {
 	if (id === 'phi-k') {
 		const method =
-			drtMethod === 'winland' ? 'Winland R35' : drtMethod === 'lucia' ? 'Lucia RFN' : 'FZI';
+			drtMethod === 'winland'
+				? 'Winland R35'
+				: drtMethod === 'lucia'
+					? 'Lucia RFN'
+					: drtMethod === 'vshale'
+						? 'Vshale DRT'
+						: 'FZI';
 		return `Porosity vs. Perm (${method})`;
 	}
 	return CROSSPLOTS.find((plot) => plot.id === id)!.label;

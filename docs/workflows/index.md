@@ -31,9 +31,9 @@ flowchart TD
         direction TB
         subgraph MW_Seq["Primary Sequential Workflow (Steps 1–7)"]
             MW1["1. Field Inventory"] --> MW2["2. Data & Field QA/QC (Norm)"]
-            MW2 --> MW3["3. Rock Typing (FZI / r35 / RFN)"]
-            MW3 --> MW4["4. Perm Transform (PERM_TRANS)"]
-            MW4 --> MW5["5. Saturation Height (SHF)"]
+            MW2 --> MW3["3. Rock Typing (FZI / r35 / RFN / Vsh)"]
+            MW3 --> MW4["4. Perm Transform (Power-Law / Semi-Log / Cloud)"]
+            MW4 --> MW5["5. Saturation Height (SHF / Pseudo-J)"]
             MW5 --> MW6["6. Volumetric Assessment"]
             MW6 --> MW7["7. FDP Report"]
         end
@@ -74,13 +74,13 @@ The right-pane crossplot selector shows only plots supported by the active singl
 
 | Step Category | Stepper ID | UI Component | Markdown Anchor | Primary Petrophysical Function |
 | :--- | :--- | :--- | :--- | :--- |
-| **Step 1** | `ancillary` | `InspectorAncillary.svelte` | [`#sw-step-1-ancillary`](single_well.md#sw-step-1-ancillary) | Well header ($R_{mf}$, BHT, datum), depth-zoned Hole Sections (`BS`, mud program), tops, core/SCAL/FPT tables & minimum curvature trajectory (`TVD`, `TVDSS`) |
-| **Step 2** | `qaqc` | `InspectorQaqc.svelte` | [`#sw-step-2-qaqc`](single_well.md#sw-step-2-qaqc) | 4-criterion bad-hole flagging, borehole environmental & radial invasion corrections (`*_ENV_CORR`, `*_SIGMA`, `*_QC_CONF`), P&T/Invasion QC plots, imputation, resolution enhancement & curve splicing |
-| **Step 3** | `litho-poro` | `InspectorLithoPoro.svelte` | [`#sw-step-3-litho-poro`](single_well.md#sw-step-3-litho-poro) | $V_{\text{sh}}$, SSC ternary, Thomas-Stieber ($V_{\text{lam}}, V_{\text{disp}}, V_{\text{str}}$), multi-mineral SLSQP, $\phi_t$, $\phi_e$, continuous $\rho_{fl}$, coal flagging & reversible manual overrides |
+| **Step 1** | `ancillary` | `InspectorAncillary.svelte` | [`#sw-step-1-ancillary`](single_well.md#sw-step-1-ancillary) | Well header ($R_{mf}$, BHT, datum), depth-zoned Hole Sections (`BS`, mud program, KCl/barite), tops, RCA core + facies, mud-gas peaks, SCAL/FPT tables & minimum curvature trajectory (`TVD`, `TVDSS`) |
+| **Step 2** | `qaqc` | `InspectorQaqc.svelte` | [`#sw-step-2-qaqc`](single_well.md#sw-step-2-qaqc) | 4-criterion bad-hole flagging, borehole env & 2–4 curve radial invasion corrections (`*_ENV_CORR`, `*_SIGMA`, `*_QC_CONF`), inter-log depth alignment QC, SP baseline QC, P&T/Invasion QC plots, imputation, resolution enhancement & splicing |
+| **Step 3** | `litho-poro` | `InspectorLithoPoro.svelte` | [`#sw-step-3-litho-poro`](single_well.md#sw-step-3-litho-poro) | $V_{\text{sh}}$ (GR/CGR/SP/min GR-SP), SSC ternary, Single/Double-Mineral Carbonate (N-D / PEF-$U$ + vug porosity), Thomas-Stieber, multi-mineral SLSQP, bad-hole RHOB reconstruction, NPHI-RHOB HC correction (skipping coal/badhole), $\phi_t$, $\phi_e$ (default core parity), continuous $\rho_{fl}$ & reversible manual overrides |
 | **Step 4** | `perm` | `InspectorPerm.svelte` | [`#sw-step-4-perm`](single_well.md#sw-step-4-perm) | Empirical single-well permeability: Choo, Kozeny-Carman, Timur, Tixier & Coates-Dumanoir (with optional Thomas-Stieber thin-bed weighting & core calibration) |
-| **Step 5** | `saturation` | `InspectorSaturation.svelte` | [`#sw-step-5-saturation`](single_well.md#sw-step-5-saturation) | Archie, Waxman-Smits ($Q_v, B$), Simandoux, Indonesian, Dual Water, water-leg $m$ calibration, continuous $m(\phi)$, fluid typing & manual overrides |
-| **Step 6** | `ressum` | `InspectorResSum.svelte` | [`#sw-step-6-ressum`](single_well.md#sw-step-6-ressum) | Net Reservoir / Net Pay cutoffs (optional $k_{\text{cut}}$), PRMS 95% HCPV cutoff sensitivity, zonal summation, Cardwell-Parsons log blocking & stochastic log uncertainty |
-| **Step 7** | `report` | `InspectorReport.svelte` | [`#sw-step-7-report`](single_well.md#sw-step-7-report) | Automated Single-Well CPI report with log QC/invasion audit, subsurface gate checks (`CHK-01`+) & A4 PDF export |
+| **Step 5** | `saturation` | `InspectorSaturation.svelte` | [`#sw-step-5-saturation`](single_well.md#sw-step-5-saturation) | Archie, Waxman-Smits ($Q_v, B$, crossplot-calibrated CEC/$BQ_v$), Simandoux, Indonesian, Dual Water, SP $R_w$, Pickett & Hingle plots, water-leg $m$ & empirical sandstone/carbonate $m(\phi)$, HCPV-conserved `SWE`/`SWT`, Haworth/Pixler mud-gas fluid typing & manual overrides |
+| **Step 6** | `ressum` | `InspectorResSum.svelte` | [`#sw-step-6-ressum`](single_well.md#sw-step-6-ressum) | Net Reservoir / Net Pay cutoffs on Effective (`PHIE`/`SWE`, default) or Total (`PHIT`/`SWT`) basis (optional $k_{\text{cut}}$), PRMS 95% HCPV cutoff sensitivity, zonal summation, Cardwell-Parsons log blocking & stochastic log uncertainty |
+| **Step 7** | `report` | `InspectorReport.svelte` | [`#sw-step-7-report`](single_well.md#sw-step-7-report) | Automated Single-Well CPI report with log QC/invasion/depth-alignment/badhole-RHOB/HC/Hingle/mud-gas audits, subsurface gate checks (`CHK-01`–`CHK-13`), `m`/`ft` depth unit support & A4 PDF export |
 | **Standalone** | `scal` | `InspectorScal.svelte` | [`#sw-standalone-core-pc`](single_well.md#sw-standalone-core-pc) | **Core & Pc Prep**: Core depth shifting, overburden/Klinkenberg corrections, lab-to-res $P_c$ scaling & multi-log grain-density ($\rho_{ma}$) correlation |
 | **Standalone** | `toc` | `InspectorToc.svelte` | [`#sw-standalone-source-rock`](single_well.md#sw-standalone-source-rock) | **Source Rock & TOC**: Passey $\Delta\log R$, Hood LOM maturity, core geochemical calibration & log overlays |
 
@@ -90,9 +90,9 @@ The right-pane crossplot selector shows only plots supported by the active singl
 | :--- | :--- | :--- | :--- | :--- |
 | **Step 1** | `inventory` | `MultiWellInventory.svelte` | [`#mw-step-1-inventory`](multi_well.md#mw-step-1-inventory) | Multi-well completeness audit, canonical mnemonic aliasing & bulk LAS/ancillary ingestion |
 | **Step 2** | `qaqc` | `MultiWellQaqc.svelte` | [`#mw-step-2-qaqc`](multi_well.md#mw-step-2-qaqc) | Key-well stratigraphic quantile normalization, multi-well bad-hole/environmental conditioning & pooled missing-data imputation |
-| **Step 3** | `rock-typing` | `MultiWellRockTyping.svelte` | [`#mw-step-3-rock-typing`](multi_well.md#mw-step-3-rock-typing) | Discrete Rock Typing (`ROCK_FLAG`) on Core or Logs via Amaefule FZI / RQI, Winland $r_{35}$, Lucia RFN & GMM/Lorenz cutoffs |
-| **Step 4** | `perm-transform` | `MultiWellPermTransform.svelte` | [`#mw-step-4-perm-transform`](multi_well.md#mw-step-4-perm-transform) | Rock-type partitioned power-law poro-perm regressions ($k = a_k \cdot \phi^{b_k}$) generating field-wide `PERM_TRANS` |
-| **Step 5** | `shf` | `MultiWellShf.svelte` | [`#mw-step-5-shf`](multi_well.md#mw-step-5-shf) | Saturation-Height Modeling (Leverett $J$ / Skelt-Harrison), Stick Plot geological correlation, fluid contacts/limits & log reconciliation |
+| **Step 3** | `rock-typing` | `MultiWellRockTyping.svelte` | [`#mw-step-3-rock-typing`](multi_well.md#mw-step-3-rock-typing) | Discrete Rock Typing (`ROCK_FLAG`) on Core or Logs (`PHIE` default / `PHIT`) via Amaefule FZI, Winland $r_{35}$, Lucia RFN, Vshale DRT & GMM/Lorenz cutoffs, plus Core Facies vs. DRT concordance QC |
+| **Step 4** | `perm-transform` | `MultiWellPermTransform.svelte` | [`#mw-step-4-perm-transform`](multi_well.md#mw-step-4-perm-transform) | Per-RT or Global Power-Law ($k = a_k \phi^{b_k}$), Semi-Log Exponential, Multivariate, and Geostatistical Cloud Transform ($p$-field simulation with P10/P50/P90) generating field-wide `PERM_TRANS` |
+| **Step 5** | `shf` | `MultiWellShf.svelte` | [`#mw-step-5-shf`](multi_well.md#mw-step-5-shf) | Saturation-Height Modeling (Reservoir-rebased Leverett $J$, Log-Calibrated Pseudo-$J$, Skelt-Harrison, Global or Per-RT), Stick Plot correlation, fluid contacts/limits & log reconciliation |
 | **Step 6** | `volumetrics` | `MultiWellVolumetrics.svelte` | [`#mw-step-6-volumetrics`](multi_well.md#mw-step-6-volumetrics) | Probabilistic LHS STOIIP/GIIP (`AREA` / `GRV`, Log-Average vs. 1D Hypsometric SHF), PRMS cutoff sensitivity, inherited contacts & Tornado |
 | **Step 7** | `report` | `InspectorReport.svelte` | [`#mw-step-7-report`](multi_well.md#mw-step-7-report) | Field Development Plan (`FDP_FULL`, `QAQC_SUMMARY`, `RESSUM_ONLY`) dossier, subsurface gate-check audit & A4 PDF export |
 | **Standalone** | `batch-evaluation` | `MultiWellEvaluation.svelte` | [`#mw-standalone-batch-evaluation`](multi_well.md#mw-standalone-batch-evaluation) | Preview and apply isolated single-well calculations by well and zone |

@@ -84,12 +84,17 @@ _FIGURE_TITLES = {
     "fig_2_1_inventory_heatmap.png": "Figure 2.1 · Multi-Well Data Inventory Matrix",
     "fig_3_1_qaqc_norm_plot.png": "Figure 3.1 · QA/QC and Normalization Audit",
     "fig_3_2_env_corr_qc_plot.png": "Figure 3.2 · Borehole Environment, Sensor Corrections and Radial Invasion QC",
+    "fig_3_3_depth_alignment_qc_plot.png": "Figure 3.3 · Inter-Log Depth Alignment, Correlogram and Run Tie-In QC",
+    "fig_3_4_badhole_rhob_qc_plot.png": "Figure 3.4 · Bad-Hole Density Reconstruction QC (Good-Hole Parity and Washout Repair)",
     "fig_4_1_nd_crossplot.png": "Figure 4.1 · Neutron-Density Crossplot and Core-to-Log Calibration",
+    "fig_4_2_hc_corr_qc_plot.png": "Figure 4.2 · NPHI-RHOB Hydrocarbon Correction QC and Displacement Audit",
     "fig_4_2_core_calibration.png": "Figure 4.2 · Core Overburden Calibration",
-    "fig_5_1_perm_crossplot.png": "Figure 5.1 · Porosity-Permeability by Rock Type and Lorenz Plot",
-    "fig_6_1_pickett_shf_plot.png": "Figure 6.1 · Pickett Plot and Saturation Profile",
+    "fig_5_1_perm_crossplot.png": "Figure 5.1 · Rock Typing, Core Permeability Parity and Lorenz Plot",
+    "fig_5_2_facies_drt_qc_plot.png": "Figure 5.2 · Geological Core Facies vs Estimated DRT Concordance QC",
+    "fig_6_1_pickett_shf_plot.png": "Figure 6.1 · Pickett, Hingle and Saturation Profile",
     "fig_6_2_fpt_pressure_plot.png": "Figure 6.2 · Formation Pressure and Fluid Gradients",
-    "fig_7_1_shf_scal_plot.png": "Figure 7.1 · Leverett J-Function and Relative Permeability",
+    "fig_6_3_mud_gas_plot.png": "Figure 6.3 · Mud-Gas Chromatograph Haworth and Pixler Fluid Typing",
+    "fig_7_1_shf_scal_plot.png": "Figure 7.1 · Saturation-Height J-Function and Relative Permeability",
     "fig_8_1_uncertainty_plot.png": "Figure 8.1 · Cut-off Sensitivity and HCPT Distribution",
     "fig_9_1_upscaling_plot.png": "Figure 9.1 · Fine-Scale vs Blocked Logs",
 }
@@ -97,10 +102,14 @@ _FIGURE_TITLES = {
 _SINGLE_WELL_FIGURE_TITLES = {
     "fig_3_1_qaqc_norm_plot.png": "Figure 2.1 · Well Curve Distributions and Borehole Washout Audit",
     "fig_3_2_env_corr_qc_plot.png": "Figure 2.2 · Borehole Environment, Sensor Corrections and Radial Invasion QC",
+    "fig_3_3_depth_alignment_qc_plot.png": "Figure 2.3 · Inter-Log Depth Alignment, Correlogram and Run Tie-In QC",
+    "fig_3_4_badhole_rhob_qc_plot.png": "Figure 2.4 · Bad-Hole Density Reconstruction QC",
     "fig_4_1_nd_crossplot.png": "Figure 3.1 · Neutron-Density Crossplot and Core-to-Log Calibration",
+    "fig_4_2_hc_corr_qc_plot.png": "Figure 3.2 · NPHI-RHOB Hydrocarbon Correction QC and Displacement Audit",
     "fig_4_2_core_calibration.png": "Figure 3.2 · Core Overburden Calibration",
-    "fig_6_1_pickett_shf_plot.png": "Figure 4.1 · Pickett Plot and Saturation Profile",
+    "fig_6_1_pickett_shf_plot.png": "Figure 4.1 · Pickett, Hingle and Saturation Profile",
     "fig_6_2_fpt_pressure_plot.png": "Figure 4.2 · Formation Pressure and Fluid Gradients",
+    "fig_6_3_mud_gas_plot.png": "Figure 4.3 · Mud-Gas Chromatograph Haworth and Pixler Fluid Typing",
     "fig_8_1_uncertainty_plot.png": "Figure 5.1 · Cut-off Sensitivity and HCPT Distribution",
 }
 
@@ -138,10 +147,13 @@ def _save_fig(
     url_prefix: Optional[str] = None,
     dpi: int = 140,
     report_type: Optional[str] = None,
+    header_override: Optional[str] = None,
 ) -> str:
     out_dir = _resolve_output_dir(output_dir)
     out_path = out_dir / filename
-    header = _resolve_figure_header(filename, report_type=report_type)
+    header = header_override or _resolve_figure_header(
+        filename, report_type=report_type
+    )
     if header:
         # Standard header band shared by all report figures (same wording style as the plotly CPI header).
         fig.text(
@@ -245,6 +257,28 @@ def _get_numeric_series(
             s = pd.to_numeric(df[col], errors="coerce")
             return s.fillna(default) if not np.isnan(default) else s
     return pd.Series(default, index=df.index, dtype=float)
+
+
+def _sat_basis_names(cutoffs: Optional[Dict[str, Any]]) -> Tuple[str, str, str]:
+    """Return (basis, porosity curve, saturation curve) from a report cut-off dict.
+
+    The dict may carry ``sat_basis`` ('effective' default, or 'total'). The pair is exact: PHIE/SWE for
+    effective, PHIT/SWT for total. Plots must not substitute one basis for the other.
+    """
+    basis = str((cutoffs or {}).get("sat_basis") or "effective").strip().lower()
+    if basis == "total":
+        return "total", "PHIT", "SWT"
+    return "effective", "PHIE", "SWE"
+
+
+def _basis_cutoff_value(
+    cutoffs: Optional[Dict[str, Any]], key: str, default: float
+) -> float:
+    """Read a generic cut-off ('vsh', 'phie', 'sw') as float, ignoring non-numeric metadata like sat_basis."""
+    try:
+        return float((cutoffs or {}).get(key, default))
+    except (TypeError, ValueError):
+        return float(default)
 
 
 GENERIC_PLACEHOLDER_ZONES = {
@@ -857,12 +891,27 @@ def generate_env_corr_qc_plot(
     ax_nd.grid(True, linestyle=":", alpha=0.5)
     ax_nd.legend(loc="lower right", fontsize=6.8)
 
-    # Panel 3: Deep Resistivity Raw vs RT_ENV_CORR + RXO_EST & Fluid Resistivities
+    # Panel 3: 4-Channel Resistivity (RT, RM, RS, RXO) + RT_ENV_CORR + RXO_EST & Fluid Resistivities
     rt_raw = _get_numeric_series(win, "RT", "RD").clip(lower=0.05).to_numpy(dtype=float)
     rt_corr = (
         _get_numeric_series(win, "RT_ENV_CORR").clip(lower=0.05).to_numpy(dtype=float)
     )
     rt_sig = _get_numeric_series(win, "RT_SIGMA").to_numpy(dtype=float)
+    rm_raw = (
+        _get_numeric_series(win, "RM", "RMED", "ILM")
+        .clip(lower=0.05)
+        .to_numpy(dtype=float)
+    )
+    rs_raw = (
+        _get_numeric_series(win, "RS", "RSHAL", "RSHA", "LLS", "SFL", "RLA1")
+        .clip(lower=0.05)
+        .to_numpy(dtype=float)
+    )
+    rxo_raw = (
+        _get_numeric_series(win, "RXO", "RXOZ", "MSFL", "RMLL", "MLL", "MCFL")
+        .clip(lower=0.05)
+        .to_numpy(dtype=float)
+    )
     rxo_est = _get_numeric_series(win, "RXO_EST").clip(lower=0.05).to_numpy(dtype=float)
     env_rw = _get_numeric_series(win, "ENV_RW").clip(lower=0.01).to_numpy(dtype=float)
     env_rmf = _get_numeric_series(win, "ENV_RMF").clip(lower=0.01).to_numpy(dtype=float)
@@ -874,8 +923,8 @@ def generate_env_corr_qc_plot(
             d,
             color="#64748b",
             linestyle="--",
-            lw=0.9,
-            alpha=0.8,
+            lw=0.85,
+            alpha=0.75,
             label="RT Raw",
         )
         has_rt_any = True
@@ -888,24 +937,58 @@ def generate_env_corr_qc_plot(
             )
         ax_rt.plot(rt_corr, d, color="#dc2626", lw=1.3, label="RT_ENV_CORR")
         has_rt_any = True
+    if np.isfinite(rm_raw).any():
+        ax_rt.plot(
+            rm_raw,
+            d,
+            color="#2563eb",
+            linestyle="--",
+            lw=0.85,
+            alpha=0.8,
+            label="RM (Med)",
+        )
+        has_rt_any = True
+    if np.isfinite(rs_raw).any():
+        ax_rt.plot(
+            rs_raw,
+            d,
+            color="#0d9488",
+            linestyle=":",
+            lw=0.9,
+            alpha=0.85,
+            label="RS (Shal)",
+        )
+        has_rt_any = True
+    if np.isfinite(rxo_raw).any():
+        ax_rt.plot(
+            rxo_raw,
+            d,
+            color="#d97706",
+            linestyle="-.",
+            lw=0.95,
+            alpha=0.9,
+            label="RXO (Micro)",
+        )
+        has_rt_any = True
     if np.isfinite(rxo_est).any():
         ax_rt.plot(
             rxo_est,
             d,
-            color="#0891b2",
-            linestyle="-.",
-            lw=1.05,
+            color="#92400e",
+            linestyle="--",
+            lw=0.95,
+            alpha=0.85,
             label="RXO_EST",
         )
         has_rt_any = True
     if np.isfinite(env_rw).any():
-        ax_rt.plot(env_rw, d, color="#1d4ed8", linestyle=":", lw=1.0, label="ENV_RW")
+        ax_rt.plot(env_rw, d, color="#1d4ed8", linestyle=":", lw=0.95, label="ENV_RW")
     if np.isfinite(env_rmf).any():
-        ax_rt.plot(env_rmf, d, color="#059669", linestyle=":", lw=1.0, label="ENV_RMF")
+        ax_rt.plot(env_rmf, d, color="#059669", linestyle=":", lw=0.95, label="ENV_RMF")
     if has_rt_any:
         ax_rt.set_xscale("log")
         ax_rt.set_xlim(0.02, 500.0)
-        ax_rt.legend(loc="lower right", fontsize=6.5)
+        ax_rt.legend(loc="lower right", fontsize=6.0, ncol=2)
     else:
         ax_rt.text(
             0.5, 0.5, "No Resistivity / Invasion curves", ha="center", va="center"
@@ -913,7 +996,7 @@ def generate_env_corr_qc_plot(
     ax_rt.set_ylim(d_max, d_min)
     ax_rt.tick_params(labelleft=False)
     ax_rt.set_xlabel("Resistivity (Ω·m)", fontsize=8.0, fontweight="bold")
-    ax_rt.set_title("Rt / Rxo & Invasion", fontsize=9.0, fontweight="bold")
+    ax_rt.set_title("Rt / Rm / Rs / Rxo & Invasion", fontsize=9.0, fontweight="bold")
     ax_rt.grid(True, which="both", linestyle=":", alpha=0.5)
 
     # Panel 4: Per-Curve Sensor QC Status Breakdown & Mean Confidence + Invasion Box
@@ -921,7 +1004,7 @@ def generate_env_corr_qc_plot(
         (env_corr_summary or {}).get("curve_table") or []
     )
     if not curve_rows:
-        for lg in ("GR", "NPHI", "RHOB", "RT", "DT"):
+        for lg in ("GR", "NPHI", "RHOB", "PEF", "RT", "DT"):
             st_c, cf_c = f"{lg}_QC_STATUS", f"{lg}_QC_CONF"
             if st_c in sub_all.columns:
                 st_s = pd.to_numeric(sub_all[st_c], errors="coerce")
@@ -951,7 +1034,7 @@ def generate_env_corr_qc_plot(
         y_pos = np.arange(len(labels))
 
         ax_cf.barh(
-            y_pos, good_v, height=0.52, color="#10b981", alpha=0.88, label="Good"
+            y_pos, good_v, height=0.52, color="#10b981", alpha=0.88, label="Unchanged"
         )
         ax_cf.barh(
             y_pos,
@@ -1034,6 +1117,367 @@ def generate_env_corr_qc_plot(
     return _save_fig(fig, "fig_3_2_env_corr_qc_plot.png", output_dir, url_prefix)
 
 
+def generate_depth_alignment_qc_plot(
+    df: pd.DataFrame,
+    well_names: Optional[List[str]] = None,
+    depth_alignment_summary: Optional[Dict[str, Any]] = None,
+    target_zones: Optional[Sequence[str]] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+    url_prefix: Optional[str] = None,
+    fig_index: Optional[int] = None,
+) -> Optional[str]:
+    """Generate a 3-panel Inter-Log Depth Alignment & Run Tie-In QC composite figure.
+
+    Left: Scaled Reference vs. Focal Curve overlay (with shifted preview when off-depth).
+    Center: Sliding-window local drift profile ``Δz(z)`` along depth with aligned tolerance band.
+    Right (top/bottom): Bed-boundary cross-correlograms ``NCC(Δz)`` and per-curve bulk shift bars.
+    """
+    if df is None or df.empty or "DEPTH" not in df.columns:
+        return None
+
+    sub_all = df.copy()
+    if well_names and "WELL_NAME" in sub_all.columns:
+        allowed_w = {str(w) for w in well_names}
+        sub_all = sub_all[sub_all["WELL_NAME"].astype(str).isin(allowed_w)]
+    if target_zones and "ZONES" in sub_all.columns:
+        tz_up = {str(z).strip().upper() for z in target_zones if str(z).strip()}
+        if tz_up:
+            z_filt = sub_all[
+                sub_all["ZONES"].astype(str).str.strip().str.upper().isin(tz_up)
+            ]
+            if len(z_filt) >= 30:
+                sub_all = z_filt
+
+    if sub_all.empty:
+        return None
+
+    # Pick focal well (well with worst shift from summary, else first well)
+    focal_well = None
+    da_sum = depth_alignment_summary or {}
+    focal_rep = da_sum.get("focal_report")
+    if "WELL_NAME" in sub_all.columns:
+        avail_wells = [str(w) for w in sub_all["WELL_NAME"].dropna().unique()]
+        focal_well = str(
+            da_sum.get("focal_well") or (avail_wells[0] if avail_wells else "WELL")
+        )
+        w_sub = sub_all[sub_all["WELL_NAME"].astype(str) == focal_well].copy()
+        if w_sub.empty and avail_wells:
+            focal_well = avail_wells[0]
+            w_sub = sub_all[sub_all["WELL_NAME"].astype(str) == focal_well].copy()
+    else:
+        focal_well = well_names[0] if well_names else "WELL"
+        w_sub = sub_all.copy()
+
+    w_sub["DEPTH"] = pd.to_numeric(w_sub["DEPTH"], errors="coerce")
+    w_sub = w_sub.dropna(subset=["DEPTH"]).sort_values("DEPTH").reset_index(drop=True)
+    if len(w_sub) < 20:
+        return None
+
+    if not focal_rep or not focal_rep.get("curves"):
+        from quick_pp.depth_alignment import evaluate_depth_alignment
+
+        ref_c = str(da_sum.get("reference_curve") or "GR")
+        max_sh = float(da_sum.get("max_shift_m") or 3.0)
+        win_sz = float(da_sum.get("window_size_m") or 40.0)
+        focal_rep = evaluate_depth_alignment(
+            w_sub,
+            ref_curve=ref_c,
+            max_shift=max_sh,
+            window_size=win_sz,
+            window_step=max(5.0, win_sz / 4.0),
+            depth_unit="m",
+        )
+
+    curves_diag: List[Dict[str, Any]] = list(focal_rep.get("curves") or [])
+    if not curves_diag:
+        return None
+
+    ref_curve = str(focal_rep.get("reference_curve") or "GR")
+    step_m = float(focal_rep.get("step_m") or 0.1524)
+    tol_m = max(0.55 * step_m, 0.08)
+    off_m = max(1.50 * step_m, 0.23)
+
+    # Pick focal curve to highlight on depth tracks (worst off-depth -> minor -> first)
+    off_rows = [r for r in curves_diag if r.get("status") == "OFF_DEPTH"]
+    min_rows = [r for r in curves_diag if r.get("status") == "MINOR"]
+    if off_rows:
+        focus_diag = max(
+            off_rows, key=lambda r: abs(float(r.get("suggested_shift_m") or 0.0))
+        )
+    elif min_rows:
+        focus_diag = max(
+            min_rows, key=lambda r: abs(float(r.get("suggested_shift_m") or 0.0))
+        )
+    else:
+        focus_diag = curves_diag[0]
+    focus_curve = str(focus_diag["curve"])
+    focus_shift_m = float(focus_diag.get("suggested_shift_m") or 0.0)
+
+    curve_palette = {
+        "GR": "#15803d",
+        "RHOB": "#dc2626",
+        "NPHI": "#2563eb",
+        "PEF": "#9333ea",
+        "RT": "#b91c1c",
+        "RM": "#ea580c",
+        "RXO": "#0d9488",
+        "DTC": "#0284c7",
+        "DT": "#0284c7",
+        "DTS": "#4f46e5",
+    }
+
+    def _norm01(s: pd.Series, cname: str) -> np.ndarray:
+        arr = pd.to_numeric(s, errors="coerce").to_numpy(dtype=float)
+        if cname.upper() in ("RT", "RD", "RDEP", "LLD", "RM", "RXO", "MSFL", "RS"):
+            arr = np.where(arr > 0, np.log10(np.clip(arr, 1e-3, 1e5)), np.nan)
+        fin = arr[np.isfinite(arr)]
+        if fin.size < 4:
+            return np.full_like(arr, np.nan)
+        lo, hi = np.percentile(fin, [2.0, 98.0])
+        span = max(float(hi - lo), 1e-9)
+        return np.clip((arr - lo) / span, -0.08, 1.08)
+
+    with matplotlib.rc_context(_FRONTEND_RC):
+        fig = Figure(figsize=(12.2, 6.2))
+        gs = fig.add_gridspec(
+            2,
+            3,
+            width_ratios=[1.05, 1.05, 1.35],
+            height_ratios=[1.05, 0.95],
+            wspace=0.26,
+            hspace=0.34,
+            left=0.065,
+            right=0.98,
+            top=0.89,
+            bottom=0.09,
+        )
+        ax_ov = fig.add_subplot(gs[:, 0])
+        ax_dr = fig.add_subplot(gs[:, 1], sharey=ax_ov)
+        ax_cc = fig.add_subplot(gs[0, 2])
+        ax_bar = fig.add_subplot(gs[1, 2])
+
+        z = w_sub["DEPTH"].to_numpy(dtype=float)
+        z_min, z_max = float(z.min()), float(z.max())
+        ref_col_c = curve_palette.get(ref_curve, "#15803d")
+        foc_col_c = curve_palette.get(focus_curve, "#2563eb")
+
+        # Panel 1: Scaled Curve Overlay (+ Shifted Preview)
+        if ref_curve in w_sub.columns:
+            ax_ov.plot(
+                _norm01(w_sub[ref_curve], ref_curve),
+                z,
+                color=ref_col_c,
+                lw=1.3,
+                label=f"{ref_curve} (Ref)",
+            )
+        if focus_curve in w_sub.columns:
+            foc_n = _norm01(w_sub[focus_curve], focus_curve)
+            ax_ov.plot(
+                foc_n,
+                z,
+                color=foc_col_c,
+                lw=1.15,
+                alpha=0.55 if abs(focus_shift_m) > 0.05 else 0.9,
+                label=f"{focus_curve} (Raw)",
+            )
+            if abs(focus_shift_m) > 0.05:
+                ax_ov.plot(
+                    foc_n,
+                    z + focus_shift_m,
+                    color=foc_col_c,
+                    lw=1.4,
+                    ls="--",
+                    label=f"{focus_curve} ({focus_shift_m:+.2f} m)",
+                )
+        ax_ov.set_ylim(z_max, z_min)
+        ax_ov.set_xlim(-0.10, 1.10)
+        ax_ov.set_ylabel("Measured Depth (m)", fontsize=8.5, fontweight="bold")
+        ax_ov.set_xlabel(
+            "Normalized Response (P2–P98)", fontsize=8.0, fontweight="bold"
+        )
+        ax_ov.set_title(
+            f"{focal_well}: {ref_curve} vs {focus_curve}",
+            fontsize=9.0,
+            fontweight="bold",
+        )
+        ax_ov.legend(loc="lower right", fontsize=6.8)
+        ax_ov.grid(True, linestyle=":", alpha=0.5)
+
+        # Panel 2: Sliding-Window Local Drift Profile Δz(z)
+        wins = focus_diag.get("windows") or []
+        max_bound = max(
+            abs(focus_shift_m) * 1.45,
+            float(focus_diag.get("p95_abs_drift_m") or 0.0) * 1.45,
+            off_m * 1.8,
+            0.6,
+        )
+        ax_dr.axvspan(
+            -tol_m,
+            tol_m,
+            color="#10b981",
+            alpha=0.12,
+            label=f"Aligned (±{tol_m:.2f} m)",
+        )
+        ax_dr.axvline(0.0, color="#0f172a", lw=0.9, alpha=0.7)
+        ax_dr.axvline(
+            focus_shift_m,
+            color=foc_col_c,
+            lw=1.4,
+            ls="--",
+            label=f"Bulk Δz = {focus_shift_m:+.2f} m",
+        )
+        if wins:
+            w_z = np.array([float(w["depth_m"]) for w in wins], dtype=float)
+            w_s = np.array([float(w["shift_m"]) for w in wins], dtype=float)
+            w_c = [
+                "#94a3b8"
+                if float(w.get("confidence", 0.0)) < 0.35
+                else (
+                    "#dc2626"
+                    if abs(float(w["shift_m"])) > off_m
+                    else ("#d97706" if abs(float(w["shift_m"])) > tol_m else "#059669")
+                )
+                for w in wins
+            ]
+            ax_dr.plot(w_s, w_z, color="#475569", lw=1.0, alpha=0.75)
+            ax_dr.scatter(
+                w_s, w_z, c=w_c, s=22, zorder=4, edgecolors="#ffffff", linewidths=0.5
+            )
+        ax_dr.set_xlim(-max_bound, max_bound)
+        ax_dr.set_xlabel("Local Shift Δz (m, +Down)", fontsize=8.0, fontweight="bold")
+        ax_dr.set_title(
+            f"{focus_curve} Sliding-Window Drift Δz(z)", fontsize=9.0, fontweight="bold"
+        )
+        ax_dr.tick_params(labelleft=False)
+        ax_dr.legend(loc="lower right", fontsize=6.8)
+        ax_dr.grid(True, linestyle=":", alpha=0.5)
+
+        # Panel 3a (Top Right): Bed-Boundary Cross-Correlograms NCC(Δz)
+        ax_cc.axvspan(-tol_m, tol_m, color="#10b981", alpha=0.10)
+        ax_cc.axvline(0.0, color="#0f172a", lw=0.8, alpha=0.6)
+        for c_row in curves_diag:
+            cg = c_row.get("correlogram") or {}
+            lags_m = cg.get("lags_m") or []
+            corrs = cg.get("corrs") or []
+            if not lags_m or not corrs:
+                continue
+            cname = str(c_row["curve"])
+            ccol = curve_palette.get(cname, "#334155")
+            is_foc = cname == focus_curve
+            sh_m = float(c_row.get("suggested_shift_m") or 0.0)
+            pk_c = float(c_row.get("peak_corr") or 0.0)
+            ax_cc.plot(
+                lags_m,
+                corrs,
+                color=ccol,
+                lw=1.9 if is_foc else 1.1,
+                alpha=0.95 if is_foc else 0.68,
+                label=f"{cname} ({sh_m:+.2f} m)",
+            )
+            ax_cc.scatter(
+                [sh_m],
+                [pk_c],
+                color=ccol,
+                s=32 if is_foc else 18,
+                zorder=5,
+                edgecolors="#ffffff",
+                linewidths=0.6,
+            )
+        ax_cc.set_xlabel(
+            "Candidate Depth Shift Δz (m)", fontsize=8.0, fontweight="bold"
+        )
+        ax_cc.set_ylabel("Boundary NCC", fontsize=8.0, fontweight="bold")
+        ax_cc.set_title(
+            f"Bed-Boundary Cross-Correlogram vs {ref_curve}",
+            fontsize=9.0,
+            fontweight="bold",
+        )
+        ax_cc.legend(loc="upper right", fontsize=6.4, ncol=2)
+        ax_cc.grid(True, linestyle=":", alpha=0.5)
+
+        # Panel 3b (Bottom Right): Per-Curve Bulk Shift Summary Bars
+        bar_rows = list(da_sum.get("curve_table") or [])
+        if not bar_rows:
+            bar_rows = [
+                {
+                    "curve": r["curve"],
+                    "shift_m": r["suggested_shift_m"],
+                    "confidence": r["confidence"],
+                    "status": r["status"],
+                }
+                for r in curves_diag
+            ]
+        # Deduplicate by curve keeping worst shift across multi-well reports
+        by_curve: Dict[str, Dict[str, Any]] = {}
+        for br in bar_rows:
+            ck = str(br["curve"])
+            if ck not in by_curve or abs(float(br.get("shift_m") or 0.0)) > abs(
+                float(by_curve[ck].get("shift_m") or 0.0)
+            ):
+                by_curve[ck] = br
+        plot_bars = list(by_curve.values())
+        y_idx = np.arange(len(plot_bars))
+        sh_vals = np.array(
+            [float(r.get("shift_m") or 0.0) for r in plot_bars], dtype=float
+        )
+        b_colors = [
+            "#ef4444"
+            if r.get("status") == "OFF_DEPTH"
+            else (
+                "#f59e0b"
+                if r.get("status") == "MINOR"
+                else ("#94a3b8" if r.get("status") == "LOW_SIGNAL" else "#10b981")
+            )
+            for r in plot_bars
+        ]
+        ax_bar.axvspan(-tol_m, tol_m, color="#10b981", alpha=0.10)
+        ax_bar.axvline(0.0, color="#0f172a", lw=0.9)
+        ax_bar.barh(y_idx, sh_vals, height=0.52, color=b_colors, alpha=0.88)
+        bar_lim = max(
+            float(np.max(np.abs(sh_vals))) * 1.45 if len(sh_vals) else 0.5,
+            off_m * 1.6,
+            0.45,
+        )
+        ax_bar.set_xlim(-bar_lim, bar_lim)
+        ax_bar.set_yticks(y_idx)
+        ax_bar.set_yticklabels(
+            [str(r["curve"]) for r in plot_bars], fontsize=8.0, fontweight="bold"
+        )
+        ax_bar.invert_yaxis()
+        for i_b, br in enumerate(plot_bars):
+            sv = float(br.get("shift_m") or 0.0)
+            cf = float(br.get("confidence") or 0.0)
+            offset = 0.03 * bar_lim if sv >= 0 else -0.03 * bar_lim
+            ax_bar.text(
+                sv + offset,
+                i_b,
+                f"{sv:+.2f}m (C={cf:.2f})",
+                va="center",
+                ha="left" if sv >= 0 else "right",
+                fontsize=6.8,
+                fontweight="bold",
+                color="#0f172a",
+            )
+        ax_bar.set_xlabel(
+            "Suggested Bulk Shift Δz (m, +Down)", fontsize=8.0, fontweight="bold"
+        )
+        ax_bar.set_title("Sensor Run Tie-In Summary", fontsize=9.0, fontweight="bold")
+        ax_bar.grid(True, axis="x", linestyle=":", alpha=0.5)
+
+    header_override = None
+    if fig_index is not None:
+        eff_rt = str(_ACTIVE_REPORT_TYPE.get() or "FDP_FULL").upper()
+        sec_p = "2" if eff_rt == "SINGLE_WELL_CPI" else "3"
+        header_override = f"Figure {sec_p}.{int(fig_index)} · Inter-Log Depth Alignment, Correlogram and Run Tie-In QC"
+    return _save_fig(
+        fig,
+        "fig_3_3_depth_alignment_qc_plot.png",
+        output_dir,
+        url_prefix,
+        header_override=header_override,
+    )
+
+
 def generate_nd_crossplot(
     df: pd.DataFrame,
     well_names: Optional[List[str]] = None,
@@ -1048,6 +1492,7 @@ def generate_nd_crossplot(
     fluid_point: Tuple[float, float] = (1.0, 1.0),
     silt_line_angle: float = 119.0,
     use_hc_corrected: bool = False,
+    core_poro_curve: str = "PHIE",
 ) -> str:
     """Generate Figure 4.1: Neutron-Density Crossplot, Core Porosity Calibration & Matrix Grain Density (RHOMA) QC.
 
@@ -1219,6 +1664,50 @@ def generate_nd_crossplot(
                 zorder=6,
                 label=f"Dry Clay ({C[0]:.2f}, {C[1]:.2f})",
             )
+        elif str(litho_model).lower() == "carbonate":
+            # Carbonate (Calcite / Dolomite / Clay) Ternary Endpoints & Matrix Lines
+            D = fluid_point or (1.0, 1.0)
+            calc_pt = (0.0, 2.71)
+            dolo_pt = (0.01, 2.87)
+            C = dry_clay_point or (0.33, 2.70)
+            ax1.plot(
+                [D[0], calc_pt[0]],
+                [D[1], calc_pt[1]],
+                color="#1d4ed8",
+                lw=1.4,
+                label="Calcite Line (2.71 g/cc)",
+            )
+            ax1.plot(
+                [D[0], dolo_pt[0]],
+                [D[1], dolo_pt[1]],
+                color="#7c3aed",
+                lw=1.4,
+                linestyle="--",
+                label="Dolomite Line (2.87 g/cc)",
+            )
+            ax1.plot(
+                [D[0], C[0]],
+                [D[1], C[1]],
+                color="#dc2626",
+                lw=1.1,
+                linestyle=":",
+                label=f"Clay Line ({C[1]:.2f} g/cc)",
+            )
+            ax1.plot(
+                [calc_pt[0], dolo_pt[0]],
+                [calc_pt[1], dolo_pt[1]],
+                color="#0f172a",
+                lw=1.3,
+                label="Carbonate Matrix Line",
+            )
+            ax1.scatter(
+                [calc_pt[0], dolo_pt[0], C[0]],
+                [calc_pt[1], dolo_pt[1], C[1]],
+                c=["#1d4ed8", "#7c3aed", "#dc2626"],
+                marker="D",
+                s=50,
+                zorder=6,
+            )
         else:
             # Fallback Standard Quartz / Calcite / Dolomite lithology lines
             phi_grid = np.linspace(0.0, 0.40, 50)
@@ -1265,32 +1754,72 @@ def generate_nd_crossplot(
     else:
         ax1.text(0.5, 0.5, "NPHI / RHOB curves not available", ha="center", va="center")
 
-    # Panel 2: Core vs Log Porosity Calibration (strictly where both CPORE and PHIT are non-null)
-    phit = _get_numeric_series(cal_sub, "PHIT", "PHIE")
-    cpore = _get_numeric_series(cal_sub, "CPORE", "CORE_PORO")
-    cp_frac = np.where(cpore > 1.0, cpore / 100.0, cpore)
-    cmask = (
-        np.isfinite(cp_frac) & np.isfinite(phit) & (cp_frac > 0.005) & (cp_frac < 0.48)
-    )
-    if np.sum(cmask) < 3 and cal_sub is not sub:
-        # Fallback to full well/field overlapping CPORE & PHIT if target_zones had <3 overlapping plugs
-        phit_all = _get_numeric_series(sub, "PHIT", "PHIE")
-        cpore_all = _get_numeric_series(sub, "CPORE", "CORE_PORO")
-        cp_frac_all = np.where(cpore_all > 1.0, cpore_all / 100.0, cpore_all)
-        cmask_all = (
-            np.isfinite(cp_frac_all)
-            & np.isfinite(phit_all)
-            & (cp_frac_all > 0.005)
-            & (cp_frac_all < 0.48)
+    # Panel 2: Core vs Log Porosity Calibration (primary PHIE, fallback PHIT if <3 overlaps)
+    pref_pcurve = str(core_poro_curve or "PHIE").strip().upper()
+    p_order = ("PHIT", "PHIE") if pref_pcurve == "PHIT" else ("PHIE", "PHIT")
+
+    def _pick_poro_parity_arrays(frame: pd.DataFrame):
+        cp_s = _get_numeric_series(frame, "CPORE", "CORE_PORO")
+        cp_f = np.where(cp_s > 1.0, cp_s / 100.0, cp_s)
+        coal_ok = (
+            (
+                _get_numeric_series(frame, "COAL_FLAG")
+                .fillna(0.0)
+                .to_numpy(dtype=float)
+                < 0.5
+            )
+            if "COAL_FLAG" in frame.columns
+            else np.ones(len(frame), dtype=bool)
         )
-        if np.sum(cmask_all) >= 3:
-            cp_frac, phit, cmask = cp_frac_all, phit_all, cmask_all
+        bh_ok = (
+            (
+                _get_numeric_series(frame, "BADHOLE").fillna(0.0).to_numpy(dtype=float)
+                < 0.5
+            )
+            if "BADHOLE" in frame.columns
+            else np.ones(len(frame), dtype=bool)
+        )
+        for col_cand in p_order:
+            if col_cand not in frame.columns:
+                continue
+            lg_s = _get_numeric_series(frame, col_cand)
+            m_clean = (
+                np.isfinite(cp_f)
+                & np.isfinite(lg_s.to_numpy(dtype=float))
+                & (cp_f > 0.005)
+                & (cp_f < 0.48)
+                & coal_ok
+                & bh_ok
+            )
+            if int(np.sum(m_clean)) >= 3:
+                return cp_f, lg_s.to_numpy(dtype=float), m_clean, col_cand
+            m_all = (
+                np.isfinite(cp_f)
+                & np.isfinite(lg_s.to_numpy(dtype=float))
+                & (cp_f > 0.005)
+                & (cp_f < 0.48)
+            )
+            if int(np.sum(m_all)) >= 3:
+                return cp_f, lg_s.to_numpy(dtype=float), m_all, col_cand
+        return (
+            cp_f,
+            np.full(len(frame), np.nan),
+            np.zeros(len(frame), dtype=bool),
+            p_order[0],
+        )
+
+    cp_frac, log_poro_arr, cmask, active_pcurve = _pick_poro_parity_arrays(cal_sub)
+    if np.sum(cmask) < 3 and cal_sub is not sub:
+        cp_frac, log_poro_arr, cmask, active_pcurve = _pick_poro_parity_arrays(sub)
 
     if np.sum(cmask) >= 3:
         cx = cp_frac[cmask]
-        ly = phit.to_numpy(dtype=float)[cmask]
-        rmse = float(np.sqrt(np.mean((ly - cx) ** 2)))
-        ss_res = float(np.sum((ly - cx) ** 2))
+        ly = log_poro_arr[cmask]
+        err = ly - cx
+        rmse = float(np.sqrt(np.mean(err**2)))
+        bias = float(np.mean(err))
+        within_2pu = float(100.0 * np.mean(np.abs(err) <= 0.02))
+        ss_res = float(np.sum(err**2))
         ss_tot = float(np.sum((cx - np.mean(cx)) ** 2))
         r2 = max(0.0, 1.0 - ss_res / max(ss_tot, 1e-9))
 
@@ -1299,25 +1828,42 @@ def generate_nd_crossplot(
             ly,
             color="#059669",
             s=24,
-            alpha=0.8,
+            alpha=0.82,
             edgecolors="#064e3b",
-            label=f"Valid Overlapping Plugs (n={len(cx)})",
+            label=f"Plugs (n={len(cx)}, ±2 p.u.={within_2pu:.0f}%)",
         )
-        ax2.plot([0, 0.4], [0, 0.4], "k--", lw=1.3, label="1:1 Parity Line")
+        grid_p = np.array([0.0, 0.40])
+        ax2.plot(grid_p, grid_p, "k--", lw=1.25, label="1:1 Parity")
+        ax2.plot(
+            grid_p,
+            np.clip(grid_p + 0.02, 0, 0.40),
+            color="#64748b",
+            ls=":",
+            lw=0.95,
+            label="±0.02 v/v (±2 p.u.)",
+        )
+        ax2.plot(
+            grid_p, np.clip(grid_p - 0.02, 0, 0.40), color="#64748b", ls=":", lw=0.95
+        )
         ax2.set_xlim(0.0, 0.40)
         ax2.set_ylim(0.0, 0.40)
         ax2.set_xlabel(
-            "Overburden-Corrected Core Porosity (v/v)",
+            "Core Porosity CPORE (v/v)",
             fontsize=8.5,
             fontweight="bold",
         )
-        ax2.set_ylabel("Log Total Porosity PHIT (v/v)", fontsize=8.5, fontweight="bold")
+        y_lbl = (
+            "Log Effective Porosity PHIE (v/v)"
+            if active_pcurve == "PHIE"
+            else "Log Total Porosity PHIT (v/v)"
+        )
+        ax2.set_ylabel(y_lbl, fontsize=8.5, fontweight="bold")
         ax2.set_title(
-            f"Core-to-Log Calibration (R²={r2:.2f}, RMSE={rmse:.3f})",
-            fontsize=9.0,
+            f"CPORE vs {active_pcurve} (R²={r2:.2f}, RMSE={rmse:.3f}, Bias={bias:+.3f})",
+            fontsize=8.5,
             fontweight="bold",
         )
-        ax2.legend(loc="upper left", fontsize=7.5)
+        ax2.legend(loc="upper left", fontsize=7.0)
         ax2.grid(True, linestyle=":", alpha=0.5)
     else:
         _plot_porosity_histogram(ax2, cal_sub)
@@ -1373,6 +1919,310 @@ def generate_nd_crossplot(
         _plot_porosity_histogram(ax3, cal_sub)
 
     return _save_fig(fig, "fig_4_1_nd_crossplot.png", output_dir, url_prefix)
+
+
+def generate_hc_corr_qc_plot(
+    df: pd.DataFrame,
+    well_names: Optional[List[str]] = None,
+    hc_corr_summary: Optional[Dict[str, Any]] = None,
+    target_zones: Optional[Sequence[str]] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+    url_prefix: Optional[str] = None,
+) -> Optional[str]:
+    """Generate Figure 4.2 (Single-Well 3.2): NPHI–RHOB Hydrocarbon Correction QC & Displacement Audit.
+
+    3 panels:
+      1. Compatible limestone-scale Before vs After crossover depth track on focal well.
+      2. 2D NPHI–RHOB displacement vector crossplot (Pre-HC -> Post-HC) for flagged HC samples.
+      3. Correction impact summary (ΔRHOB / ΔNPHI distributions + Raw vs HC CPORE RMSE & QC badges).
+    """
+    if df is None or df.empty:
+        return None
+    if "NPHI_HC" not in df.columns or "RHOB_HC" not in df.columns:
+        return None
+
+    sub = _ensure_df_well_filter(df, well_names)
+    if target_zones and "ZONES" in sub.columns and sub["ZONES"].notna().any():
+        tz_set = {str(z).strip().upper() for z in target_zones if z}
+        tz_df = sub[sub["ZONES"].astype(str).str.strip().str.upper().isin(tz_set)]
+        if len(tz_df) >= 15:
+            sub = tz_df
+    if sub.empty:
+        return None
+
+    # Pick focal well with the most HC-flagged samples (fallback first well)
+    focal_well = well_names[0] if well_names else "WELL"
+    w_sub = sub
+    if "WELL_NAME" in sub.columns:
+        avail = [str(w) for w in sub["WELL_NAME"].dropna().unique()]
+        if avail:
+            best_w, best_n = avail[0], -1
+            for wn in avail:
+                wf = sub[sub["WELL_NAME"].astype(str) == wn]
+                fl_n = (
+                    int((_get_numeric_series(wf, "HC_FLAG").fillna(0.0) >= 0.5).sum())
+                    if "HC_FLAG" in wf.columns
+                    else int(_get_numeric_series(wf, "NPHI_HC").notna().sum())
+                )
+                if fl_n > best_n:
+                    best_n, best_w = fl_n, wn
+            focal_well = best_w
+            w_sub = sub[sub["WELL_NAME"].astype(str) == focal_well].copy()
+
+    d_min, d_max = _resolve_target_depth_window(
+        w_sub, target_zones=target_zones, max_span=320.0
+    )
+    if "DEPTH" in w_sub.columns:
+        d_s = pd.to_numeric(w_sub["DEPTH"], errors="coerce")
+        win = (
+            w_sub[(d_s >= d_min) & (d_s <= d_max)]
+            .dropna(subset=["DEPTH"])
+            .sort_values("DEPTH")
+        )
+        if win.empty:
+            win = w_sub.dropna(subset=["DEPTH"]).sort_values("DEPTH")
+    else:
+        win = w_sub
+    if win.empty:
+        return None
+
+    d = (
+        pd.to_numeric(win["DEPTH"], errors="coerce").to_numpy(dtype=float)
+        if "DEPTH" in win.columns
+        else np.arange(len(win), dtype=float)
+    )
+    nphi_pre = _get_numeric_series(win, "NPHI_ENV_CORR", "NPHI").to_numpy(dtype=float)
+    rhob_pre = _get_numeric_series(win, "RHOB_ENV_CORR", "RHOB").to_numpy(dtype=float)
+    nphi_hc = _get_numeric_series(win, "NPHI_HC").to_numpy(dtype=float)
+    rhob_hc = _get_numeric_series(win, "RHOB_HC").to_numpy(dtype=float)
+    if not (np.isfinite(nphi_hc).any() and np.isfinite(rhob_hc).any()):
+        return None
+
+    hc_s = hc_corr_summary or {}
+    method_lbl = str(hc_s.get("method") or "crossplot")
+
+    fig = Figure(figsize=(12.4, 4.9))
+    gs = GridSpec(1, 3, figure=fig, width_ratios=[1.05, 1.15, 0.95], wspace=0.28)
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax2 = fig.add_subplot(gs[0, 1])
+    ax3 = fig.add_subplot(gs[0, 2])
+
+    # Panel 1: Compatible Limestone Scale Before/After Crossover on Focal Well
+    rhob_pre_s = 0.45 - ((rhob_pre - 1.95) / 1.0) * 0.60
+    rhob_hc_s = 0.45 - ((rhob_hc - 1.95) / 1.0) * 0.60
+    ax1.plot(nphi_pre, d, color="#93c5fd", ls="--", lw=0.95, label="NPHI Pre-HC")
+    ax1.plot(rhob_pre_s, d, color="#fca5a5", ls="--", lw=0.95, label="RHOB Pre-HC")
+    ax1.fill_betweenx(
+        d,
+        nphi_pre,
+        rhob_pre_s,
+        where=np.isfinite(nphi_pre) & np.isfinite(rhob_pre_s) & (nphi_pre < rhob_pre_s),
+        color="#fde047",
+        alpha=0.38,
+        label="Pre-HC Crossover",
+    )
+    ax1.plot(nphi_hc, d, color="#1d4ed8", lw=1.25, label="NPHI_HC")
+    ax1.plot(rhob_hc_s, d, color="#b91c1c", lw=1.25, label="RHOB_HC")
+    ax1.fill_betweenx(
+        d,
+        nphi_hc,
+        rhob_hc_s,
+        where=np.isfinite(nphi_hc) & np.isfinite(rhob_hc_s) & (nphi_hc < rhob_hc_s),
+        color="#22c55e",
+        alpha=0.28,
+        label="Post-HC Residual",
+    )
+    ax1.set_xlim(0.45, -0.15)
+    if np.isfinite(d).any():
+        ax1.set_ylim(float(np.nanmax(d)), float(np.nanmin(d)))
+    ax1.set_xlabel(
+        "Compatible NPHI / Scaled RHOB (v/v)", fontsize=8.0, fontweight="bold"
+    )
+    ax1.set_ylabel("Measured Depth (m)", fontsize=8.0, fontweight="bold")
+    ax1.set_title(
+        f"{focal_well}: Pre vs Post-HC Crossover", fontsize=8.8, fontweight="bold"
+    )
+    ax1.legend(loc="lower right", fontsize=6.2, ncol=2)
+    ax1.grid(True, linestyle=":", alpha=0.5)
+
+    # Panel 2: 2D NPHI-RHOB Displacement Vectors across Target Dataset
+    np_all = _get_numeric_series(sub, "NPHI_ENV_CORR", "NPHI").to_numpy(dtype=float)
+    rb_all = _get_numeric_series(sub, "RHOB_ENV_CORR", "RHOB").to_numpy(dtype=float)
+    nh_all = _get_numeric_series(sub, "NPHI_HC").to_numpy(dtype=float)
+    rh_all = _get_numeric_series(sub, "RHOB_HC").to_numpy(dtype=float)
+    fl_all = (
+        _get_numeric_series(sub, "HC_FLAG").fillna(0.0).to_numpy(dtype=float)
+        if "HC_FLAG" in sub.columns
+        else (np.abs(nh_all - np_all) > 1e-3).astype(float)
+    )
+    v_all = (
+        np.isfinite(np_all)
+        & np.isfinite(rb_all)
+        & np.isfinite(nh_all)
+        & np.isfinite(rh_all)
+    )
+    m_hc = v_all & (fl_all >= 0.5)
+    m_bg = v_all & ~m_hc
+
+    phi_grid = np.linspace(0.0, 0.40, 40)
+    ax2.plot(
+        phi_grid - 0.02 * (1 - phi_grid),
+        2.65 * (1 - phi_grid) + 1.0 * phi_grid,
+        "k-",
+        lw=1.1,
+        label="Quartz (2.65)",
+    )
+    ax2.plot(
+        phi_grid,
+        2.71 * (1 - phi_grid) + 1.0 * phi_grid,
+        "b--",
+        lw=0.95,
+        alpha=0.75,
+        label="Calcite (2.71)",
+    )
+    if np.any(m_bg):
+        idx_bg = np.where(m_bg)[0]
+        if len(idx_bg) > 500:
+            idx_bg = idx_bg[np.linspace(0, len(idx_bg) - 1, 500, dtype=int)]
+        ax2.scatter(
+            np_all[idx_bg],
+            rb_all[idx_bg],
+            color="#cbd5e1",
+            s=8,
+            alpha=0.45,
+            label="Unflagged / Water",
+        )
+    if np.any(m_hc):
+        idx_hc = np.where(m_hc)[0]
+        if len(idx_hc) > 180:
+            idx_hc = idx_hc[np.linspace(0, len(idx_hc) - 1, 180, dtype=int)]
+        ax2.scatter(
+            np_all[idx_hc],
+            rb_all[idx_hc],
+            color="#f59e0b",
+            s=16,
+            alpha=0.75,
+            label="Pre-HC Flagged",
+        )
+        ax2.scatter(
+            nh_all[idx_hc],
+            rh_all[idx_hc],
+            color="#059669",
+            s=16,
+            alpha=0.85,
+            label="Post-HC Corrected",
+        )
+        ax2.quiver(
+            np_all[idx_hc],
+            rb_all[idx_hc],
+            nh_all[idx_hc] - np_all[idx_hc],
+            rh_all[idx_hc] - rb_all[idx_hc],
+            angles="xy",
+            scale_units="xy",
+            scale=1.0,
+            color="#334155",
+            alpha=0.45,
+            width=0.0035,
+            headwidth=3.2,
+        )
+    ax2.set_xlim(-0.05, 0.45)
+    ax2.set_ylim(2.90, 1.85)
+    ax2.set_xlabel("NPHI (v/v)", fontsize=8.0, fontweight="bold")
+    ax2.set_ylabel("RHOB (g/cc)", fontsize=8.0, fontweight="bold")
+    ax2.set_title(f"HC Shift Vectors ({method_lbl})", fontsize=8.8, fontweight="bold")
+    ax2.legend(loc="lower left", fontsize=6.4)
+    ax2.grid(True, linestyle=":", alpha=0.5)
+
+    # Panel 3: Correction Impact (ΔRHOB / ΔNPHI or Core RMSE Raw vs HC) + QC Summary Box
+    dn_vals = (nh_all - np_all)[m_hc] if np.any(m_hc) else np.array([], dtype=float)
+    dr_vals = (rh_all - rb_all)[m_hc] if np.any(m_hc) else np.array([], dtype=float)
+    rmse_raw = hc_s.get("core_rmse_raw")
+    rmse_hc = hc_s.get("core_rmse_hc")
+    if rmse_raw is not None and rmse_hc is not None:
+        bars = ax3.bar(
+            ["Pre-HC\nvs CPORE", "Post-HC\nvs CPORE"],
+            [float(rmse_raw), float(rmse_hc)],
+            color=["#f59e0b", "#059669"],
+            width=0.52,
+            alpha=0.88,
+        )
+        for br in bars:
+            hv = br.get_height()
+            ax3.text(
+                br.get_x() + br.get_width() / 2.0,
+                hv + 0.001,
+                f"{hv:.4f}",
+                ha="center",
+                va="bottom",
+                fontsize=7.8,
+                fontweight="bold",
+            )
+        ax3.set_ylabel("Core Porosity RMSE (v/v)", fontsize=8.0, fontweight="bold")
+        ax3.set_title(
+            f"Core RMSE Impact (n={hc_s.get('core_n', 0)})",
+            fontsize=8.8,
+            fontweight="bold",
+        )
+        ax3.set_ylim(0, max(float(rmse_raw), float(rmse_hc), 0.02) * 1.35)
+    elif len(dr_vals) >= 3:
+        ax3.hist(
+            dr_vals,
+            bins=22,
+            color="#059669",
+            alpha=0.72,
+            edgecolor="#064e3b",
+            label="ΔRHOB (g/cc)",
+        )
+        ax3.axvline(
+            float(np.mean(dr_vals)),
+            color="#dc2626",
+            ls="--",
+            lw=1.3,
+            label=f"Mean Δρb={np.mean(dr_vals):+.3f}",
+        )
+        ax3.set_xlabel("ΔRHOB = RHOB_HC − RHOB (g/cc)", fontsize=8.0, fontweight="bold")
+        ax3.set_ylabel("Flagged Samples", fontsize=8.0, fontweight="bold")
+        ax3.set_title("HC Density Shift Distribution", fontsize=8.8, fontweight="bold")
+        ax3.legend(loc="upper right", fontsize=6.8)
+    else:
+        ax3.text(
+            0.5, 0.5, "Minimal HC shift samples", ha="center", va="center", fontsize=8.5
+        )
+        ax3.set_title("HC Correction Impact", fontsize=8.8, fontweight="bold")
+    ax3.grid(True, linestyle=":", alpha=0.5)
+
+    # Compact diagnostic badge box
+    lines = [
+        f"Flagged: {hc_s.get('flagged_pct', 0.0):.1f}% ({hc_s.get('flagged_count', 0)} pts)",
+    ]
+    if len(dn_vals) > 0 and len(dr_vals) > 0:
+        lines.append(
+            f"Mean ΔNPHI: {np.mean(dn_vals):+.3f} | ΔRHOB: {np.mean(dr_vals):+.3f}"
+        )
+    if hc_s.get("mean_shc_inv") is not None:
+        lines.append(f"Mean Shc_inv: {float(hc_s['mean_shc_inv']):.2f} v/v")
+    n_pass = int(hc_s.get("qc_pass_count") or 0)
+    n_warn = int(hc_s.get("qc_warn_count") or 0)
+    n_fail = int(hc_s.get("qc_fail_count") or 0)
+    if (n_pass + n_warn + n_fail) > 0:
+        lines.append(f"Auto-QC: {n_pass} Pass / {n_warn} Warn / {n_fail} Fail")
+    ax3.text(
+        0.04,
+        0.96,
+        "\n".join(lines),
+        transform=ax3.transAxes,
+        va="top",
+        ha="left",
+        fontsize=6.8,
+        bbox={
+            "boxstyle": "round,pad=0.35",
+            "facecolor": "#f8fafc",
+            "edgecolor": "#cbd5e1",
+            "alpha": 0.92,
+        },
+    )
+
+    return _save_fig(fig, "fig_4_2_hc_corr_qc_plot.png", output_dir, url_prefix)
 
 
 def _plot_porosity_histogram(ax: Any, sub: pd.DataFrame) -> None:
@@ -1460,23 +2310,12 @@ def generate_rock_typing_perm_plot(
     rock_types: Optional[List[Dict[str, Any]]] = None,
     fzi_cutoffs: Optional[List[float]] = None,
     target_zones: Optional[Sequence[str]] = None,
+    rt_summary: Optional[Dict[str, Any]] = None,
+    perm_transform_summary: Optional[Dict[str, Any]] = None,
     output_dir: Optional[Union[str, Path]] = None,
     url_prefix: Optional[str] = None,
 ) -> str:
-    """Generate Figure 5.1: Core/Log Porosity-Permeability Crossplot by Rock Type & Lorenz SMLP.
-
-    Args:
-        df (pd.DataFrame): Multi-well log DataFrame containing porosity and permeability curves.
-        well_names (Optional[List[str]]): Optional subset of well names to filter.
-        rock_types (Optional[List[Dict[str, Any]]]): Optional list of rock type definitions.
-        fzi_cutoffs (Optional[List[float]]): Configured FZI cutoff boundaries. Defaults to [0.5, 1.5, 3.0].
-        target_zones (Optional[Sequence[str]]): Optional target reservoir zone names to focus rock typing.
-        output_dir (Optional[Union[str, Path]]): Directory where the rendered PNG will be written.
-        url_prefix (Optional[str]): Optional URL prefix to prepend to the returned filename.
-
-    Returns:
-        str: File path or URL to the generated `fig_5_1_perm_crossplot.png`.
-    """
+    """Generate Figure 5.1: Porosity-Permeability by Rock Type, Core Perm Parity (CPERM vs PERM_TRANS) & SMLP."""
     sub = _ensure_df_well_filter(df, well_names)
     if target_zones and "ZONES" in sub.columns and sub["ZONES"].notna().any():
         tz_set = {str(z).strip().upper() for z in target_zones if z}
@@ -1484,28 +2323,70 @@ def generate_rock_typing_perm_plot(
         if not tz_df.empty:
             sub = tz_df
 
-    fig = Figure(figsize=(11.0, 4.5))
-    gs = GridSpec(1, 2, figure=fig, width_ratios=[1.2, 1.0], wspace=0.28)
-    ax1 = fig.add_subplot(gs[0, 0])
-    ax2 = fig.add_subplot(gs[0, 1])
+    rt_sum = rt_summary or {}
+    rt_method = str(rt_sum.get("method") or "fzi").strip().lower()
+    rt_ind = str(rt_sum.get("indicator") or "FZI")
+    pt_sum = perm_transform_summary or {}
+    log_poro_pref = (
+        str(pt_sum.get("log_poro_curve") or rt_sum.get("log_poro_curve") or "PHIE")
+        .strip()
+        .upper()
+    )
 
-    phi = _get_numeric_series(sub, "CPORE", "PHIE", "PHIT")
+    # Check if we have overlapping CPERM vs PERM_TRANS / PERM_TRANSFORM / PERM for a dedicated parity panel
+    ck_par = _get_numeric_series(sub, "CPERM", "CORE_PERM")
+    pt_par_col = None
+    for cand_pt in ("PERM_TRANS", "PERM_TRANSFORM", "PERM"):
+        if (
+            cand_pt in sub.columns
+            and pd.to_numeric(sub[cand_pt], errors="coerce").notna().any()
+        ):
+            pt_par_col = cand_pt
+            break
+    pred_par = (
+        _get_numeric_series(sub, pt_par_col)
+        if pt_par_col is not None
+        else pd.Series(np.nan, index=sub.index)
+    )
+    par_mask = ck_par.notna() & pred_par.notna() & (ck_par > 1e-3) & (pred_par > 1e-3)
+    show_parity_panel = int(par_mask.sum()) >= 3
+
+    if show_parity_panel:
+        fig = Figure(figsize=(13.2, 4.6))
+        gs = GridSpec(1, 3, figure=fig, width_ratios=[1.15, 1.05, 0.95], wspace=0.28)
+        ax1 = fig.add_subplot(gs[0, 0])
+        ax_par = fig.add_subplot(gs[0, 1])
+        ax2 = fig.add_subplot(gs[0, 2])
+    else:
+        fig = Figure(figsize=(11.0, 4.5))
+        gs = GridSpec(1, 2, figure=fig, width_ratios=[1.2, 1.0], wspace=0.28)
+        ax1 = fig.add_subplot(gs[0, 0])
+        ax_par = None
+        ax2 = fig.add_subplot(gs[0, 1])
+
+    phi_cands = ("PHIT", "PHIE") if log_poro_pref == "PHIT" else ("PHIE", "PHIT")
+    phi = (
+        _get_numeric_series(sub, "CPORE", *phi_cands)
+        if rt_method != "vshale"
+        else _get_numeric_series(sub, *phi_cands)
+    )
     if phi.notna().any() and (phi > 1.0).any():
         phi = pd.Series(np.where(phi > 1.0, phi / 100.0, phi), index=sub.index)
-    perm = _get_numeric_series(sub, "CPERM", "PERM")
+    perm = (
+        _get_numeric_series(sub, "CPERM", "PERM_TRANS", "PERM_TRANSFORM", "PERM")
+        if rt_method != "vshale"
+        else _get_numeric_series(sub, "PERM_TRANS", "PERM_TRANSFORM", "PERM")
+    )
 
     if not (phi.notna() & perm.notna()).any():
-        phi = _get_numeric_series(sub, "PHIE", "PHIT")
-        perm = _get_numeric_series(sub, "PERM")
+        phi = _get_numeric_series(sub, *phi_cands)
+        perm = _get_numeric_series(sub, "PERM_TRANS", "PERM_TRANSFORM", "PERM")
 
     valid = phi.notna() & perm.notna() & (phi > 0.01) & (phi < 0.48) & (perm > 1e-3)
 
     if valid.any():
         p_arr = phi[valid].to_numpy(dtype=float)
         k_arr = perm[valid].to_numpy(dtype=float)
-        rqi = 0.0314 * np.sqrt(k_arr / np.clip(p_arr, 1e-4, 0.99))
-        phiz = p_arr / np.clip(1.0 - p_arr, 1e-4, 1.0)
-        fzi = rqi / np.clip(phiz, 1e-4, 100.0)
 
         # Parse and resolve cutoffs
         cutoffs: List[float] = []
@@ -1523,10 +2404,44 @@ def generate_rock_typing_perm_plot(
                         cutoffs.append(val)
             cutoffs = sorted(cutoffs)
         if not cutoffs:
-            cutoffs = [0.5, 1.5, 3.0]
+            cutoffs = [0.15, 0.30, 0.45] if rt_method == "vshale" else [0.5, 1.5, 3.0]
 
-        rt_bins = np.digitize(fzi, bins=cutoffs) + 1
-        n_rts = len(cutoffs) + 1
+        has_saved_rf = (
+            "ROCK_FLAG" in sub.columns
+            and pd.to_numeric(sub.loc[valid, "ROCK_FLAG"], errors="coerce").ge(1).sum()
+            >= 5
+        )
+        if rt_method == "vshale" and has_saved_rf:
+            rt_bins = (
+                pd.to_numeric(sub.loc[valid, "ROCK_FLAG"], errors="coerce")
+                .fillna(1)
+                .astype(int)
+                .to_numpy()
+            )
+            n_rts = max(int(np.max(rt_bins)), len(cutoffs) + 1)
+        elif rt_method == "vshale":
+            vsh_s = _get_numeric_series(
+                sub.loc[valid], "VSHALE", "VCLAY", "VSH_GR", "VSH_DN"
+            ).fillna(0.5)
+            vsh_arr = vsh_s.to_numpy(dtype=float)
+            if np.nanpercentile(vsh_arr, 98) > 1.5:
+                vsh_arr = vsh_arr / 100.0
+            rt_bins = np.digitize(vsh_arr, bins=cutoffs, right=True) + 1
+            n_rts = len(cutoffs) + 1
+        elif rt_method == "winland":
+            r35 = 10.0 ** (
+                0.732
+                + 0.588 * np.log10(np.clip(k_arr, 1e-4, None))
+                - 0.864 * np.log10(np.clip(p_arr * 100.0, 0.1, 100.0))
+            )
+            rt_bins = np.digitize(r35, bins=cutoffs) + 1
+            n_rts = len(cutoffs) + 1
+        else:
+            rqi = 0.0314 * np.sqrt(k_arr / np.clip(p_arr, 1e-4, 0.99))
+            phiz = p_arr / np.clip(1.0 - p_arr, 1e-4, 1.0)
+            fzi = rqi / np.clip(phiz, 1e-4, 100.0)
+            rt_bins = np.digitize(fzi, bins=cutoffs) + 1
+            n_rts = len(cutoffs) + 1
 
         if len(p_arr) > 2000:
             idx = np.linspace(0, len(p_arr) - 1, 2000, dtype=int)
@@ -1539,12 +2454,16 @@ def generate_rock_typing_perm_plot(
         for rt_code in range(1, n_rts + 1):
             mask = rt_plot == rt_code
             color = PALETTE[(rt_code - 1) % len(PALETTE)]
-            if rt_code == 1:
-                lbl = f"RT1 (FZI < {cutoffs[0]:.2f})"
-            elif rt_code == n_rts:
-                lbl = f"RT{rt_code} (FZI ≥ {cutoffs[-1]:.2f})"
+            if rt_code == 1 and cutoffs:
+                op_l = "≤" if rt_method in ("vshale", "lucia") else "<"
+                lbl = f"RT1 ({rt_ind} {op_l} {cutoffs[0]:.2f})"
+            elif rt_code == n_rts and cutoffs:
+                op_h = ">" if rt_method in ("vshale", "lucia") else "≥"
+                lbl = f"RT{rt_code} ({rt_ind} {op_h} {cutoffs[-1]:.2f})"
+            elif 0 <= rt_code - 2 < len(cutoffs) - 1:
+                lbl = f"RT{rt_code} ({cutoffs[rt_code - 2]:.2f}–{cutoffs[rt_code - 1]:.2f})"
             else:
-                lbl = f"RT{rt_code} ({cutoffs[rt_code - 2]:.2f} ≤ FZI < {cutoffs[rt_code - 1]:.2f})"
+                lbl = f"RT{rt_code}"
 
             if np.any(mask):
                 ax1.scatter(
@@ -1556,33 +2475,216 @@ def generate_rock_typing_perm_plot(
                     label=lbl,
                 )
 
-        # Plot explicit cutoff boundary curves so points and cutoffs align perfectly
-        for _i, c_val in enumerate(cutoffs):
-            k_cutoff = 1014.24 * (c_val**2) * (phi_line**3) / ((1.0 - phi_line) ** 2)
-            ax1.plot(
-                phi_line,
-                k_cutoff,
-                color="#334155",
-                linestyle="--",
-                lw=1.1,
-                alpha=0.85,
-                label=f"Cutoff {c_val:.2f} µm",
+        # Plot explicit FZI Kozeny-Carman boundary curves when FZI method is active
+        if rt_method == "fzi":
+            for _i, c_val in enumerate(cutoffs):
+                k_cutoff = (
+                    1014.24 * (c_val**2) * (phi_line**3) / ((1.0 - phi_line) ** 2)
+                )
+                ax1.plot(
+                    phi_line,
+                    k_cutoff,
+                    color="#334155",
+                    linestyle="--",
+                    lw=1.1,
+                    alpha=0.85,
+                    label=f"Cutoff {c_val:.2f} µm",
+                )
+
+        # Overlay Cloud Transform P10/P50/P90 conditional envelope when active
+        if str(pt_sum.get("equation_type") or "").lower() in ("cloud_transform", "cloud"):
+            p10_s = _get_numeric_series(sub, "PERM_CLOUD_P10")
+            p50_s = _get_numeric_series(sub, "PERM_CLOUD_P50")
+            p90_s = _get_numeric_series(sub, "PERM_CLOUD_P90")
+            phi_c = _get_numeric_series(sub, *phi_cands)
+            cm = (
+                phi_c.notna()
+                & p10_s.notna()
+                & p50_s.notna()
+                & p90_s.notna()
+                & (phi_c > 0.01)
+                & (p10_s > 1e-4)
+                & (p90_s > 1e-4)
             )
+            if int(cm.sum()) >= 5:
+                order = np.argsort(phi_c[cm].to_numpy(dtype=float))
+                x_env = phi_c[cm].to_numpy(dtype=float)[order]
+                y10 = p10_s[cm].to_numpy(dtype=float)[order]
+                y50 = p50_s[cm].to_numpy(dtype=float)[order]
+                y90 = p90_s[cm].to_numpy(dtype=float)[order]
+                # Bin into ~25 porosity quantiles for a clean smooth envelope
+                n_bins = min(25, max(5, len(x_env) // 10))
+                splits = np.array_split(np.arange(len(x_env)), n_bins)
+                bx = np.array([float(np.median(x_env[s])) for s in splits if len(s) > 0])
+                b10 = np.array([float(np.median(y10[s])) for s in splits if len(s) > 0])
+                b50 = np.array([float(np.median(y50[s])) for s in splits if len(s) > 0])
+                b90 = np.array([float(np.median(y90[s])) for s in splits if len(s) > 0])
+                ax1.fill_between(
+                    bx,
+                    b10,
+                    b90,
+                    color="#0ea5e9",
+                    alpha=0.18,
+                    label="Cloud P10–P90 Band",
+                )
+                ax1.plot(
+                    bx,
+                    b50,
+                    color="#0284c7",
+                    lw=1.6,
+                    linestyle="-",
+                    label="Cloud P50 Median",
+                )
 
         ax1.set_yscale("log")
         ax1.set_xlim(0.0, 0.40)
         ax1.set_ylim(1e-2, 1e4)
-        ax1.set_xlabel("Porosity Φ (v/v)", fontsize=9, fontweight="bold")
-        ax1.set_ylabel("Permeability K (mD)", fontsize=9, fontweight="bold")
+        ax1.set_xlabel(
+            f"Porosity ({log_poro_pref} / CPORE, v/v)", fontsize=8.5, fontweight="bold"
+        )
+        ax1.set_ylabel("Permeability K (mD)", fontsize=8.5, fontweight="bold")
         ax1.set_title(
-            "Porosity-Permeability by FZI Rock Type",
-            fontsize=9.0,
+            f"Porosity-Permeability by {rt_ind} Rock Type",
+            fontsize=8.8,
             fontweight="bold",
         )
-        ax1.legend(loc="lower right", fontsize=7.0)
+        ax1.legend(loc="lower right", fontsize=6.6)
         ax1.grid(True, which="both", linestyle=":", alpha=0.5)
 
-        # Panel 2: Stratigraphic Modified Lorenz Plot (Ordered by stratigraphic depth on key cored/evaluated well)
+        # Optional Panel 2: Core Permeability Parity (CPERM vs PERM_TRANS / PERM)
+        if ax_par is not None:
+            kx_raw = ck_par[par_mask].to_numpy(dtype=float)
+            ky_raw = pred_par[par_mask].to_numpy(dtype=float)
+            lx = np.log10(kx_raw)
+            ly = np.log10(ky_raw)
+            diff_k = ly - lx
+            rmse_k = float(np.sqrt(np.mean(diff_k**2)))
+            bias_k = float(np.mean(diff_k))
+            fac_k = float(10.0**rmse_k)
+            w_half = float(100.0 * np.mean(np.abs(diff_k) <= 0.5))
+            ss_rk = float(np.sum(diff_k**2))
+            ss_tk = float(np.sum((lx - np.mean(lx)) ** 2))
+            r2_k = max(0.0, 1.0 - ss_rk / max(ss_tk, 1e-9))
+
+            if "ROCK_FLAG" in sub.columns:
+                rf_par = (
+                    pd.to_numeric(sub.loc[par_mask, "ROCK_FLAG"], errors="coerce")
+                    .fillna(0)
+                    .astype(int)
+                    .to_numpy()
+                )
+                uniq_rf = sorted({int(v) for v in rf_par if v >= 1})
+                if uniq_rf:
+                    for rf_u in uniq_rf:
+                        m_u = rf_par == rf_u
+                        ax_par.scatter(
+                            kx_raw[m_u],
+                            ky_raw[m_u],
+                            color=PALETTE[(rf_u - 1) % len(PALETTE)],
+                            s=20,
+                            alpha=0.82,
+                            edgecolors="#0f172a",
+                            linewidths=0.35,
+                            label=f"RT{rf_u}",
+                        )
+                    m_oth = rf_par < 1
+                    if np.any(m_oth):
+                        ax_par.scatter(
+                            kx_raw[m_oth],
+                            ky_raw[m_oth],
+                            color="#64748b",
+                            s=16,
+                            alpha=0.6,
+                            label="Other",
+                        )
+                else:
+                    ax_par.scatter(
+                        kx_raw,
+                        ky_raw,
+                        color="#2563eb",
+                        s=20,
+                        alpha=0.8,
+                        label=f"Plugs (n={len(kx_raw)})",
+                    )
+            else:
+                ax_par.scatter(
+                    kx_raw,
+                    ky_raw,
+                    color="#2563eb",
+                    s=20,
+                    alpha=0.8,
+                    label=f"Plugs (n={len(kx_raw)})",
+                )
+
+            lo_k = min(float(np.min(kx_raw)), float(np.min(ky_raw)), 0.01) * 0.5
+            hi_k = max(float(np.max(kx_raw)), float(np.max(ky_raw)), 100.0) * 2.0
+            lo_k = max(lo_k, 1e-3)
+            hi_k = min(hi_k, 1e5)
+            k_grid = np.logspace(np.log10(lo_k), np.log10(hi_k), 60)
+            ax_par.plot(k_grid, k_grid, "k--", lw=1.25, label="1:1 Parity")
+            ax_par.plot(
+                k_grid,
+                k_grid * (10**0.5),
+                color="#64748b",
+                ls="--",
+                lw=0.85,
+                alpha=0.75,
+                label="±0.5 dec (×3.2)",
+            )
+            ax_par.plot(
+                k_grid,
+                k_grid / (10**0.5),
+                color="#64748b",
+                ls="--",
+                lw=0.85,
+                alpha=0.75,
+            )
+            ax_par.plot(
+                k_grid,
+                k_grid * 10.0,
+                color="#94a3b8",
+                ls=":",
+                lw=0.8,
+                alpha=0.7,
+                label="±1.0 dec (×10)",
+            )
+            ax_par.plot(
+                k_grid, k_grid / 10.0, color="#94a3b8", ls=":", lw=0.8, alpha=0.7
+            )
+            ax_par.set_xscale("log")
+            ax_par.set_yscale("log")
+            ax_par.set_xlim(lo_k, hi_k)
+            ax_par.set_ylim(lo_k, hi_k)
+            ax_par.set_xlabel(
+                "Core Permeability CPERM (mD)", fontsize=8.5, fontweight="bold"
+            )
+            ax_par.set_ylabel(
+                f"Predicted {pt_par_col} (mD)", fontsize=8.5, fontweight="bold"
+            )
+            ax_par.set_title(
+                f"CPERM vs {pt_par_col} (R²={r2_k:.2f}, {fac_k:.1f}×, ±0.5d={w_half:.0f}%)",
+                fontsize=8.3,
+                fontweight="bold",
+            )
+            ax_par.text(
+                0.04,
+                0.96,
+                f"n={len(kx_raw)} | RMSE={rmse_k:.2f} dec\nBias={bias_k:+.2f} dec",
+                transform=ax_par.transAxes,
+                va="top",
+                ha="left",
+                fontsize=6.8,
+                bbox={
+                    "boxstyle": "round,pad=0.28",
+                    "facecolor": "#f8fafc",
+                    "edgecolor": "#cbd5e1",
+                    "alpha": 0.9,
+                },
+            )
+            ax_par.legend(loc="lower right", fontsize=6.2, ncol=2)
+            ax_par.grid(True, which="both", linestyle=":", alpha=0.5)
+
+        # Panel 2/3: Stratigraphic Modified Lorenz Plot (Ordered by stratigraphic depth on key cored/evaluated well)
         well_col = (
             sub["WELL_NAME"]
             if "WELL_NAME" in sub.columns
@@ -1604,11 +2706,11 @@ def generate_rock_typing_perm_plot(
                 .sort_values("DEPTH")
                 .reset_index(drop=True)
             )
-            w_p = _get_numeric_series(w_sub, "CPORE", "PHIE", "PHIT").to_numpy(
-                dtype=float
-            )
+            w_p = _get_numeric_series(w_sub, "CPORE", *phi_cands).to_numpy(dtype=float)
             w_p = np.where(w_p > 1.0, w_p / 100.0, w_p)
-            w_k = _get_numeric_series(w_sub, "CPERM", "PERM").to_numpy(dtype=float)
+            w_k = _get_numeric_series(
+                w_sub, "PERM_TRANS", "PERM_TRANSFORM", "CPERM", "PERM"
+            ).to_numpy(dtype=float)
             d_vals = pd.to_numeric(w_sub["DEPTH"], errors="coerce").to_numpy(
                 dtype=float
             )
@@ -1644,17 +2746,17 @@ def generate_rock_typing_perm_plot(
         ax2.set_xlim(0, 1)
         ax2.set_ylim(0, 1)
         ax2.set_xlabel(
-            "Cumulative Storage Capacity Σ(Φ·h) [frac]", fontsize=9, fontweight="bold"
+            "Cumulative Storage Capacity Σ(Φ·h) [frac]", fontsize=8.5, fontweight="bold"
         )
         ax2.set_ylabel(
-            "Cumulative Flow Capacity Σ(K·h) [frac]", fontsize=9, fontweight="bold"
+            "Cumulative Flow Capacity Σ(K·h) [frac]", fontsize=8.5, fontweight="bold"
         )
         ax2.set_title(
-            f"Stratigraphic Modified Lorenz Plot (SMLP — {key_well})",
-            fontsize=9.0,
+            f"Lorenz Plot (SMLP — {key_well})",
+            fontsize=8.8,
             fontweight="bold",
         )
-        ax2.legend(loc="lower right", fontsize=7.5)
+        ax2.legend(loc="lower right", fontsize=7.0)
         ax2.grid(True, linestyle=":", alpha=0.5)
     else:
         ax1.text(
@@ -1664,6 +2766,8 @@ def generate_rock_typing_perm_plot(
             ha="center",
             va="center",
         )
+        if ax_par is not None:
+            ax_par.axis("off")
         ax2.axis("off")
 
     return _save_fig(fig, "fig_5_1_perm_crossplot.png", output_dir, url_prefix)
@@ -1679,13 +2783,15 @@ def generate_pickett_plot(
     fwl: Optional[float] = None,
     fwl_basis: Optional[str] = None,
     target_zones: Optional[Sequence[str]] = None,
+    sat_basis: str = "effective",
+    depth_unit: str = "m",
     output_dir: Optional[Union[str, Path]] = None,
     url_prefix: Optional[str] = None,
 ) -> str:
-    """Generate Figure 6.1: Log-Log Pickett Plot & Saturation vs Depth / FWL Profile.
+    """Generate Figure 6.1: Log-Log Pickett Plot, Linear Hingle Plot & Saturation vs Depth / FWL Profile.
 
     Args:
-        df (pd.DataFrame): Multi-well log DataFrame containing `RT`, `PHIT`, `SWT`, and optional `SHF`.
+        df (pd.DataFrame): Multi-well log DataFrame containing `RT`, `PHIT`/`PHIE`, `SWE`/`SWT`, and optional `SHF`.
         well_names (Optional[List[str]]): Optional subset of well names to filter.
         rw (float): Formation water resistivity in `ohm.m`. Defaults to 0.08.
         a (float): Tortuosity factor. Defaults to 1.0.
@@ -1693,7 +2799,9 @@ def generate_pickett_plot(
         n (float): Saturation exponent. Defaults to 2.0.
         fwl (Optional[float]): Optional Free Water Level depth (`m`) to overlay on the saturation profile.
         fwl_basis (Optional[str]): Source / basis of the FWL value (e.g. 'Log Transition Zone', 'Fluid Contacts DB').
-        target_zones (Optional[Sequence[str]]): Optional target reservoir zone names to focus Pickett evaluation.
+        target_zones (Optional[Sequence[str]]): Optional target reservoir zone names to focus Pickett/Hingle evaluation.
+        sat_basis (str): Active saturation basis (`'effective'` for `PHIE`/`SWE` or `'total'` for `PHIT`/`SWT`). Defaults to `'effective'`.
+        depth_unit (str): Display depth unit (`'m'` or `'ft'`). Defaults to `'m'`.
         output_dir (Optional[Union[str, Path]]): Directory where the rendered PNG will be written.
         url_prefix (Optional[str]): Optional URL prefix to prepend to the returned filename.
 
@@ -1707,13 +2815,24 @@ def generate_pickett_plot(
         if not tz_df.empty:
             sub = tz_df
 
-    fig = Figure(figsize=(11.8, 4.5))
-    gs = GridSpec(1, 2, figure=fig, width_ratios=[1.15, 1.0], wspace=0.38)
+    _, sat_phi_name, sat_sw_name = _sat_basis_names({"sat_basis": sat_basis})
+    d_scale = 3.28084 if str(depth_unit).lower() == "ft" else 1.0
+    d_unit_lbl = "ft" if str(depth_unit).lower() == "ft" else "m"
+
+    fig = Figure(figsize=(14.4, 4.6))
+    gs = GridSpec(1, 3, figure=fig, width_ratios=[1.1, 1.05, 0.95], wspace=0.34)
     ax1 = fig.add_subplot(gs[0, 0])
-    ax2 = fig.add_subplot(gs[0, 1])
+    ax_hingle = fig.add_subplot(gs[0, 1])
+    ax2 = fig.add_subplot(gs[0, 2])
 
     rt = _get_numeric_series(sub, "RT_ENV_CORR", "RT", "RD")
-    phit = _get_numeric_series(sub, "PHIT", "PHIE")
+    phi_cands = ("PHIE", "PHIT") if sat_phi_name == "PHIE" else ("PHIT", "PHIE")
+    phit = _get_numeric_series(sub, *phi_cands)
+    active_phi_lbl = (
+        phi_cands[0]
+        if (phi_cands[0] in sub.columns and pd.to_numeric(sub[phi_cands[0]], errors="coerce").notna().any())
+        else phi_cands[1]
+    )
     vclay = _get_numeric_series(sub, "VCLAY", "GR_ENV_CORR", "GR")
 
     valid = rt.notna() & phit.notna() & (rt > 0.05) & (phit > 0.02) & (phit < 0.45)
@@ -1730,9 +2849,9 @@ def generate_pickett_plot(
             idx = np.linspace(0, len(rt_v) - 1, 2200, dtype=int)
             rt_v, phi_v, c_v = rt_v[idx], phi_v[idx], c_v[idx]
 
-        sc = ax1.scatter(rt_v, phi_v, c=c_v, cmap="YlGnBu_r", s=13, alpha=0.65)
-        cbar = fig.colorbar(sc, ax=ax1, pad=0.03, fraction=0.046)
-        cbar.set_label("VCLAY (v/v)", fontsize=8.5, fontweight="bold")
+        sc = ax1.scatter(rt_v, phi_v, c=c_v, cmap="YlGnBu_r", s=12, alpha=0.65)
+        cbar = fig.colorbar(sc, ax=ax1, pad=0.02, fraction=0.046)
+        cbar.set_label("VCLAY (v/v)", fontsize=8.0, fontweight="bold")
 
         phi_grid = np.logspace(np.log10(0.02), np.log10(0.45), 60)
         for sw_iso, col, ls in [
@@ -1746,7 +2865,7 @@ def generate_pickett_plot(
                 phi_grid,
                 color=col,
                 linestyle=ls,
-                lw=1.5,
+                lw=1.4,
                 label=f"Sw = {int(sw_iso * 100)}%",
             )
 
@@ -1754,15 +2873,54 @@ def generate_pickett_plot(
         ax1.set_yscale("log")
         ax1.set_xlim(0.1, 1000.0)
         ax1.set_ylim(0.02, 0.50)
-        ax1.set_xlabel("True Resistivity Rt (Ω·m)", fontsize=9, fontweight="bold")
-        ax1.set_ylabel("Porosity Φ (v/v)", fontsize=9, fontweight="bold")
+        ax1.set_xlabel("True Resistivity Rt (Ω·m)", fontsize=8.5, fontweight="bold")
+        ax1.set_ylabel(f"Porosity {active_phi_lbl} (v/v)", fontsize=8.5, fontweight="bold")
         ax1.set_title(
-            f"Pickett Plot (Rw={rw:.3f} Ω·m, a={a:.1f}, m={m:.1f}, n={n:.1f})",
-            fontsize=9.0,
+            f"Pickett Plot (Rw={rw:.3f}, a={a:.1f}, m={m:.2f}, n={n:.1f})",
+            fontsize=8.6,
             fontweight="bold",
         )
-        ax1.legend(loc="lower left", fontsize=7.5)
+        ax1.legend(loc="lower left", fontsize=7.0)
         ax1.grid(True, which="both", linestyle=":", alpha=0.5)
+
+        # Panel 2: Linear Hingle Plot (Rt^(-1/m) vs Porosity)
+        m_eff = max(float(m), 0.5)
+        y_hingle = np.power(np.clip(rt_v, 1e-3, None), -1.0 / m_eff)
+        ax_hingle.scatter(
+            phi_v,
+            y_hingle,
+            c=c_v,
+            cmap="YlGnBu_r",
+            s=12,
+            alpha=0.65,
+        )
+        phi_lin = np.linspace(0.0, min(0.45, max(0.35, float(np.nanpercentile(phi_v, 98)) * 1.15)), 50)
+        y_cap = max(float(np.nanpercentile(y_hingle, 98)) * 1.25, 0.25)
+        for sw_iso, col, ls in [
+            (1.0, "#1d4ed8", "-"),
+            (0.5, "#059669", "--"),
+            (0.2, "#dc2626", ":"),
+        ]:
+            slope_iso = ((sw_iso**n) / max(a * rw, 1e-6)) ** (1.0 / m_eff)
+            ax_hingle.plot(
+                phi_lin,
+                slope_iso * phi_lin,
+                color=col,
+                linestyle=ls,
+                lw=1.4,
+                label=f"Sw = {int(sw_iso * 100)}%",
+            )
+        ax_hingle.set_xlim(0.0, float(phi_lin[-1]))
+        ax_hingle.set_ylim(0.0, y_cap)
+        ax_hingle.set_xlabel(f"Porosity {active_phi_lbl} (v/v)", fontsize=8.5, fontweight="bold")
+        ax_hingle.set_ylabel(f"Rt^(-1/m)  [m={m_eff:.2f}]", fontsize=8.5, fontweight="bold")
+        ax_hingle.set_title(
+            "Hingle Linear Plot (Matrix & Ro Intercept QC)",
+            fontsize=8.6,
+            fontweight="bold",
+        )
+        ax_hingle.legend(loc="upper left", fontsize=7.0)
+        ax_hingle.grid(True, linestyle=":", alpha=0.5)
     else:
         ax1.text(
             0.5,
@@ -1771,29 +2929,41 @@ def generate_pickett_plot(
             ha="center",
             va="center",
         )
+        ax_hingle.axis("off")
 
-    # Panel 2: Water Saturation vs Depth & Free Water Level (FWL)
+    # Panel 3: Water Saturation vs Depth & Free Water Level (FWL)
     depth = _get_numeric_series(sub, "TVDSS", "TVD", "DEPTH")
     depth_label = (
-        "Depth TVDss (m)"
+        f"Depth TVDss ({d_unit_lbl})"
         if "TVDSS" in sub.columns
-        else ("Depth TVD (m)" if "TVD" in sub.columns else "Depth (m)")
+        else (f"Depth TVD ({d_unit_lbl})" if "TVD" in sub.columns else f"Depth ({d_unit_lbl})")
     )
-    swt = _get_numeric_series(sub, "SWT", "SW")
+    sw_cands = ("SWE", "SWT", "SW") if sat_sw_name == "SWE" else ("SWT", "SWE", "SW")
+    swt = _get_numeric_series(sub, *sw_cands)
+    active_sw_lbl = (
+        sw_cands[0]
+        if (sw_cands[0] in sub.columns and pd.to_numeric(sub[sw_cands[0]], errors="coerce").notna().any())
+        else sat_sw_name
+    )
     shf = _get_numeric_series(sub, "SHF")
     if (depth.notna() & swt.notna()).any():
         d_mask = depth.notna() & swt.notna()
-        d_arr = depth[d_mask].to_numpy(dtype=float)
+        d_arr = depth[d_mask].to_numpy(dtype=float) * d_scale
         sw_arr = swt[d_mask].to_numpy(dtype=float)
         if len(d_arr) > 2000:
             idx = np.linspace(0, len(d_arr) - 1, 2000, dtype=int)
             d_arr, sw_arr = d_arr[idx], sw_arr[idx]
         ax2.scatter(
-            sw_arr, d_arr, color="#2563eb", s=8, alpha=0.45, label="Log Sw (SWT)"
+            sw_arr,
+            d_arr,
+            color="#2563eb",
+            s=8,
+            alpha=0.45,
+            label=f"Log Sw ({active_sw_lbl})",
         )
         if (depth.notna() & shf.notna()).any():
             s_mask = depth.notna() & shf.notna()
-            sd_arr = depth[s_mask].to_numpy(dtype=float)
+            sd_arr = depth[s_mask].to_numpy(dtype=float) * d_scale
             shf_arr = shf[s_mask].to_numpy(dtype=float)
             if len(sd_arr) > 1500:
                 idx = np.linspace(0, len(sd_arr) - 1, 1500, dtype=int)
@@ -1802,24 +2972,25 @@ def generate_pickett_plot(
                 shf_arr, sd_arr, color="#dc2626", s=8, alpha=0.45, label="Capillary SHF"
             )
         if fwl is not None and np.isfinite(fwl):
+            fwl_disp = float(fwl) * d_scale
             fwl_basis_label = f" [{fwl_basis}]" if fwl_basis else ""
             ax2.axhline(
-                float(fwl),
+                fwl_disp,
                 color="#0f172a",
                 linestyle="--",
                 lw=1.5,
-                label=f"FWL: {float(fwl):.1f} m{fwl_basis_label}",
+                label=f"FWL: {fwl_disp:.1f} {d_unit_lbl}{fwl_basis_label}",
             )
         ax2.invert_yaxis()
         ax2.set_xlim(0.0, 1.05)
-        ax2.set_xlabel("Water Saturation Sw (v/v)", fontsize=9, fontweight="bold")
-        ax2.set_ylabel(depth_label, fontsize=9, fontweight="bold")
+        ax2.set_xlabel(f"Water Saturation {active_sw_lbl} (v/v)", fontsize=8.5, fontweight="bold")
+        ax2.set_ylabel(depth_label, fontsize=8.5, fontweight="bold")
         ax2.set_title(
-            "Water Saturation Profile & Contact Reconciliation",
-            fontsize=9.0,
+            "Saturation Profile & Contact Reconciliation",
+            fontsize=8.6,
             fontweight="bold",
         )
-        ax2.legend(loc="lower left", fontsize=7.5)
+        ax2.legend(loc="lower left", fontsize=7.0)
         ax2.grid(True, linestyle=":", alpha=0.5)
     else:
         ax2.axis("off")
@@ -1867,35 +3038,42 @@ def generate_shf_j_function_plot(
     ax1 = fig.add_subplot(gs[0, 0])
     ax2 = fig.add_subplot(gs[0, 1])
 
-    # Panel 1: Leverett J-Function vs Sw by Rock Type
-    j_grid = np.linspace(0.05, 8.0, 80)
-    # Only curves backed by a saved per-rock-type fit are drawn. Each entry is
-    # (label, a, b, colour); `shf_params["fit_rows"]` carries the saved workbench parameters.
-    rt_fits: List[Tuple[str, float, float, str]] = []
-    fit_rows = (shf_params or {}).get("fit_rows") or []
+    # Panel 1: Leverett J-Function / Pseudo-J vs Sw by Rock Type
+    shf_dict = shf_params or {}
+    cal_src = str(shf_dict.get("calibration_source") or "scal").strip().lower()
+    pj_form = str(shf_dict.get("pseudo_j_form") or "leverett_pc").strip().lower()
+    is_height_form = cal_src == "pseudo_j" and pj_form == "height"
+    sat_col_pref = str(shf_dict.get("sat_col") or "SWE")
+    phi_col_pref = str(shf_dict.get("poro_col") or "PHIE")
+
+    # Each entry: (label, a, b, swirr, colour) where J = a * Swn^(-|b|) and Sw = swirr + (1 - swirr) * Swn
+    rt_fits: List[Tuple[str, float, float, float, str]] = []
+    fit_rows = shf_dict.get("fit_rows") or []
     for i, fr in enumerate(fit_rows):
         try:
             a_p, b_p = float(fr["a"]), float(fr["b"])
+            swi_p = float(fr.get("swirr") or 0.0)
         except (TypeError, ValueError, KeyError):
             continue
         n_sc = int(fr.get("n_scal") or 0)
+        rf_lbl = str(fr.get("rock_flag"))
+        tag_lbl = "Global" if rf_lbl.lower() == "global" else f"RT{rf_lbl}"
         suffix = f", n={n_sc}" if n_sc else ", borrowed"
         rt_fits.append(
-            (f"RT{fr.get('rock_flag')}{suffix}", a_p, b_p, PALETTE[i % len(PALETTE)])
+            (f"{tag_lbl}{suffix}", a_p, b_p, swi_p, PALETTE[i % len(PALETTE)])
         )
     fits_are_saved = bool(rt_fits)
     if not rt_fits:
-        # No saved fit: a single clearly labelled generic curve so the panel is never silently invented.
-        rt_fits = [("Generic fallback (uncalibrated)", 0.22, -0.50, "#94a3b8")]
+        rt_fits = [("Generic fallback (uncalibrated)", 0.22, 0.50, 0.0, "#94a3b8")]
 
-    # Plot actual project data points if Sw, Phi, Perm, and Depth exist
-    sw_s = _get_numeric_series(sub, "SWT", "SW")
-    phi_s = _get_numeric_series(sub, "CPORE", "PHIE", "PHIT")
+    # Plot actual project continuous log points (never sparse CPERM) using matching pair & formulation
+    # Exact SHF pair columns (no SWT/SWE or PHIE/PHIT substitution).
+    sw_s = _get_numeric_series(sub, sat_col_pref)
+    phi_s = _get_numeric_series(sub, phi_col_pref)
     phi_s = pd.Series(np.where(phi_s > 1.0, phi_s / 100.0, phi_s), index=sub.index)
-    k_s = _get_numeric_series(sub, "CPERM", "PERM")
+    k_s = _get_numeric_series(sub, "PERM_TRANS", "PERM_TRANSFORM", "PERM")
     d_s = _get_numeric_series(sub, "TVDSS", "TVD", "DEPTH")
 
-    shf_dict = shf_params or {}
     ift_val = float(shf_dict.get("ift", 30.0))
     theta_val = float(shf_dict.get("theta", 30.0))
     gw_val = float(shf_dict.get("gw", 1.05))
@@ -1903,6 +3081,7 @@ def generate_shf_j_function_plot(
     d_rho = max(gw_val - ghc_val, 0.05)
     sigma_cos = max(abs(ift_val * math.cos(math.radians(theta_val))), 1.0)
 
+    j_pts_plotted = np.array([], dtype=float)
     if (
         fwl is not None
         and (sw_s.notna() & phi_s.notna() & k_s.notna() & d_s.notna()).any()
@@ -1923,51 +3102,113 @@ def generate_shf_j_function_plot(
             k_pts = k_s[v_mask].to_numpy(dtype=float)
             depth_pts = d_s[v_mask].to_numpy(dtype=float)
             h_pts = np.maximum(float(fwl) - depth_pts, 0.2)
-            pc_psi = 0.433 * d_rho * h_pts * 3.28084
-            j_pts = 0.21645 * (pc_psi / sigma_cos) * np.sqrt(k_pts / phi_pts)
-            valid_j = (j_pts > 0.01) & (j_pts < 12.0)
+            if is_height_form:
+                j_pts = h_pts * np.sqrt(k_pts / phi_pts)
+                valid_j = np.isfinite(j_pts) & (j_pts > 0.1) & (j_pts < 1e6)
+            else:
+                pc_psi = 0.433 * d_rho * h_pts * 3.28084
+                j_pts = (
+                    Config.LEVERETT_J_CONST
+                    * (pc_psi / sigma_cos)
+                    * np.sqrt(k_pts / phi_pts)
+                )
+                valid_j = np.isfinite(j_pts) & (j_pts > 0.01) & (j_pts < 25.0)
             if valid_j.sum() >= 5:
-                sub_n = min(valid_j.sum(), 400)
-                idx_j = np.linspace(0, valid_j.sum() - 1, sub_n, dtype=int)
+                sub_n = min(int(valid_j.sum()), 400)
+                idx_j = np.linspace(0, int(valid_j.sum()) - 1, sub_n, dtype=int)
+                j_pts_plotted = j_pts[valid_j][idx_j]
+                sw_pts_plotted = sw_pts[valid_j][idx_j]
+                pt_lbl = (
+                    f"Log Pseudo-J ({sat_col_pref}, n={sub_n})"
+                    if cal_src == "pseudo_j"
+                    else f"Log/Res-Scaled J ({sat_col_pref}, n={sub_n})"
+                )
                 ax1.scatter(
-                    sw_pts[valid_j][idx_j],
-                    j_pts[valid_j][idx_j],
+                    sw_pts_plotted,
+                    j_pts_plotted,
                     color="#94a3b8",
                     s=11,
                     alpha=0.45,
                     edgecolors="none",
-                    label=f"Measured Log/Plug J(Sw) (n={sub_n})",
+                    label=pt_lbl,
                 )
 
-    for label, a_param, b_param, col in rt_fits:
-        sw_j = np.clip(a_param * (j_grid**b_param), 0.05, 1.0)
+    if is_height_form:
+        j_hi = (
+            max(float(np.nanpercentile(j_pts_plotted, 98)) * 1.3, 50.0)
+            if len(j_pts_plotted)
+            else 500.0
+        )
+        j_lo = (
+            max(float(np.nanpercentile(j_pts_plotted, 2)) * 0.5, 0.5)
+            if len(j_pts_plotted)
+            else 1.0
+        )
+        j_grid = np.logspace(np.log10(j_lo), np.log10(j_hi), 100)
+    else:
+        j_hi = (
+            max(float(np.nanpercentile(j_pts_plotted, 98)) * 1.2, 8.0)
+            if len(j_pts_plotted)
+            else 8.0
+        )
+        j_hi = min(j_hi, 20.0)
+        j_grid = np.linspace(0.05, j_hi, 100)
+
+    # Correct Leverett / Pseudo-J inversion: J = a * Swn^(-|b|) => Swn = (a / J)^(1/|b|), Sw = swirr + (1 - swirr)*Swn
+    for label, a_param, b_param, swi_param, col in rt_fits:
+        b_abs = max(abs(b_param), 1e-3)
+        a_pos = max(a_param, 1e-6)
+        swn_j = np.clip(
+            (a_pos / np.clip(j_grid, 1e-6, None)) ** (1.0 / b_abs), 0.0, 1.0
+        )
+        sw_j = np.clip(swi_param + (1.0 - swi_param) * swn_j, 0.0, 1.0)
         ax1.plot(
             sw_j,
             j_grid,
             color=col,
             lw=2.0,
-            label=f"{label}: Sw={a_param:.2f}·J^({b_param:.2f})",
+            label=f"{label}: a={a_param:.2f}, b={b_abs:.2f}"
+            + (f", Swi={swi_param:.2f}" if swi_param > 0 else ""),
         )
 
     ax1.set_xlim(0.0, 1.0)
-    ax1.set_ylim(0.0, 8.0)
-    ax1.set_xlabel("Water Saturation Sw (v/v)", fontsize=9, fontweight="bold")
-    ax1.set_ylabel(
-        "Leverett J-Function J(Sw) [dimensionless]", fontsize=9, fontweight="bold"
+    if is_height_form:
+        ax1.set_yscale("log")
+        ax1.set_ylim(j_lo, j_hi)
+        ax1.set_ylabel(
+            "Pseudo-J Height Index h·√(K/φ)", fontsize=8.5, fontweight="bold"
+        )
+    else:
+        ax1.set_ylim(0.0, j_hi)
+        ax1.set_ylabel(
+            "Pseudo-J Function J_pseudo [dim.]"
+            if cal_src == "pseudo_j"
+            else "Leverett J-Function J(Sw) [dim.]",
+            fontsize=8.5,
+            fontweight="bold",
+        )
+    ax1.set_xlabel(
+        f"Water Saturation {sat_col_pref} (v/v)", fontsize=8.5, fontweight="bold"
     )
-    ax1.set_title(
-        "Capillary Pressure Leverett J-Function by Rock Type"
-        if fits_are_saved
-        else "Leverett J-Function (no saved rock-type fit; generic curve)",
-        fontsize=9.0,
-        fontweight="bold",
-    )
-    ax1.legend(loc="upper right", fontsize=7.0)
-    ax1.grid(True, linestyle=":", alpha=0.5)
+    if cal_src == "pseudo_j":
+        p1_title = (
+            "Log-Calibrated Pseudo-J SHF (Height h·√(K/φ))"
+            if is_height_form
+            else "Log-Calibrated Pseudo-J SHF (Leverett Pc)"
+        )
+    else:
+        p1_title = (
+            "Reservoir-Rebased Leverett J-Function by Rock Type"
+            if fits_are_saved
+            else "Leverett J-Function (no saved rock-type fit; generic curve)"
+        )
+    ax1.set_title(p1_title, fontsize=8.8, fontweight="bold")
+    ax1.legend(loc="upper right", fontsize=6.6)
+    ax1.grid(True, which="both", linestyle=":", alpha=0.5)
 
     # Panel 2: Project SCAL Water-Oil Relative Permeability Curves (Corey or LET)
     scal = scal_params or {}
-    model_type = str(scal.get("model", "corey")).lower()
+    model_type = str(scal.get("model", "let")).lower()
     swirr = float(scal.get("swirr", 0.15))
     sor = float(scal.get("sor", 0.20))
     krw0 = float(scal.get("krw_max", 0.45))
@@ -2064,18 +3305,20 @@ def generate_uncertainty_cutoff_plot(
             sub = tz_sub
 
     cut = cutoffs or {"vsh": 0.40, "phie": 0.08, "sw": 0.60}
-    vsh_cut = float(cut.get("vsh", cut.get("VSHALE", 0.40)))
-    phi_cut = float(cut.get("phie", cut.get("PHIT", 0.08)))
-    sw_cut = float(cut.get("sw", cut.get("SWT", 0.60)))
+    sat_basis_name, phi_name, sw_name = _sat_basis_names(cut)
+    vsh_cut = _basis_cutoff_value(cut, "vsh", cut.get("VSHALE", 0.40))
+    phi_cut = _basis_cutoff_value(cut, "phie", cut.get(phi_name, 0.08))
+    sw_cut = _basis_cutoff_value(cut, "sw", cut.get(sw_name, 0.60))
 
     fig = Figure(figsize=(10.5, 4.5))
     gs = GridSpec(1, 2, figure=fig, wspace=0.28)
     ax1 = fig.add_subplot(gs[0, 0])
     ax2 = fig.add_subplot(gs[0, 1])
 
-    phie = _get_numeric_series(sub, "PHIE", "PHIT").to_numpy(dtype=float)
+    # Basis curves exactly (the generic `phie`/`swt` names below hold PHIE/SWE or PHIT/SWT).
+    phie = _get_numeric_series(sub, phi_name).to_numpy(dtype=float)
     vclay = _get_numeric_series(sub, "VCLAY").to_numpy(dtype=float)
-    swt = _get_numeric_series(sub, "SWT", "SW").to_numpy(dtype=float)
+    swt = _get_numeric_series(sub, sw_name).to_numpy(dtype=float)
     n_wells = max(
         1, int(sub["WELL_NAME"].nunique()) if "WELL_NAME" in sub.columns else 1
     )
@@ -2238,6 +3481,7 @@ def generate_upscaling_comparison_plot(
     """
     from quick_pp.upscaling import expand_blocked_logs, upscale_logs
 
+    _basis_name, phi_name, sw_name = _sat_basis_names(cutoffs)
     sub = _trim_to_logged_interval(_ensure_df_well_filter(df, [well_name]))
     fig = Figure(figsize=(10.8, 5.2))
     gs = GridSpec(1, 3, figure=fig, wspace=0.18)
@@ -2268,8 +3512,9 @@ def generate_upscaling_comparison_plot(
         {
             "DEPTH": _get_numeric_series(sub_win, "DEPTH"),
             "VCLAY": _get_numeric_series(sub_win, "VCLAY", "VSHALE"),
-            "PHIT": _get_numeric_series(sub_win, "PHIE", "PHIT"),
-            "SWT": _get_numeric_series(sub_win, "SWT", "SW", "SHF"),
+            # Generic upscaler columns PHIT/SWT hold the basis curves (PHIE/SWE or PHIT/SWT).
+            "PHIT": _get_numeric_series(sub_win, phi_name),
+            "SWT": _get_numeric_series(sub_win, sw_name),
             "PERM": _get_numeric_series(sub_win, "PERM", "PERM_TRANS").clip(lower=1e-2),
             "ZONES": sub_win["ZONES"].fillna("Target").astype(str)
             if "ZONES" in sub_win.columns
@@ -2282,8 +3527,8 @@ def generate_upscaling_comparison_plot(
             {
                 "DEPTH": _get_numeric_series(sub_win, "DEPTH"),
                 "VCLAY": _get_numeric_series(sub_win, "VCLAY", "VSHALE"),
-                "PHIT": _get_numeric_series(sub_win, "PHIE", "PHIT"),
-                "SWT": _get_numeric_series(sub_win, "SWT", "SW", "SHF"),
+                "PHIT": _get_numeric_series(sub_win, phi_name),
+                "SWT": _get_numeric_series(sub_win, sw_name),
                 "PERM": _get_numeric_series(sub_win, "PERM", "PERM_TRANS").clip(
                     lower=1e-2
                 ),
@@ -2402,6 +3647,7 @@ def _render_cpi_with_plotly(
     filename: str,
     zones: Optional[List[str]] = None,
     cutoffs: Optional[Dict[str, float]] = None,
+    use_hc_corrected: bool = False,
     output_dir: Optional[Union[str, Path]] = None,
     url_prefix: Optional[str] = None,
     width: int = 1500,
@@ -2420,8 +3666,13 @@ def _render_cpi_with_plotly(
         from quick_pp.plotter.well_log import plotly_log
 
         plot_df = df.copy()
-        for base_c in ("GR", "RT", "NPHI", "RHOB"):
-            env_c = f"{base_c}_ENV_CORR"
+        for base_c, env_c in (
+            ("GR", "GR_ENV_CORR"),
+            ("RT", "RT_ENV_CORR"),
+            ("NPHI", "NPHI_ENV_CORR"),
+            ("RHOB", "RHOB_ENV_CORR"),
+            ("DTC", "DT_ENV_CORR"),
+        ):
             if (
                 env_c in plot_df.columns
                 and pd.to_numeric(plot_df[env_c], errors="coerce").notna().any()
@@ -2434,19 +3685,50 @@ def _render_cpi_with_plotly(
                 plot_df[base_c] = pd.to_numeric(
                     plot_df[env_c], errors="coerce"
                 ).combine_first(raw_c)
+        if (
+            use_hc_corrected
+            and "NPHI_HC" in plot_df.columns
+            and "RHOB_HC" in plot_df.columns
+        ):
+            n_hc = pd.to_numeric(plot_df["NPHI_HC"], errors="coerce")
+            r_hc = pd.to_numeric(plot_df["RHOB_HC"], errors="coerce")
+            if n_hc.notna().any():
+                plot_df["NPHI"] = n_hc.combine_first(
+                    pd.to_numeric(plot_df.get("NPHI"), errors="coerce")
+                )
+            if r_hc.notna().any():
+                plot_df["RHOB"] = r_hc.combine_first(
+                    pd.to_numeric(plot_df.get("RHOB"), errors="coerce")
+                )
+        if "PERM_TRANS" not in plot_df.columns and "PERM_TRANSFORM" in plot_df.columns:
+            plot_df["PERM_TRANS"] = pd.to_numeric(
+                plot_df["PERM_TRANSFORM"], errors="coerce"
+            )
+        if (
+            ("BS" not in plot_df.columns or plot_df["BS"].isna().all())
+            and "ENV_BS" in plot_df.columns
+            and pd.to_numeric(plot_df["ENV_BS"], errors="coerce").notna().any()
+        ):
+            plot_df["BS"] = pd.to_numeric(plot_df["ENV_BS"], errors="coerce")
 
         fig = plotly_log(plot_df, well_name=str(well_name), depth_uom="m")
 
         cut = cutoffs or {}
+        _cpi_basis, _cpi_phi, _cpi_sw = _sat_basis_names(cut)
         cut_txt = (
-            f"Net cut-offs: Vsh \u2264 {float(cut.get('vsh', 0.40)):.2f}, "
-            f"\u03c6e \u2265 {float(cut.get('phie', 0.08)):.2f}, "
-            f"Sw \u2264 {float(cut.get('sw', 0.65)):.2f}"
+            f"Net cut-offs ({_cpi_basis} basis): Vsh \u2264 {_basis_cutoff_value(cut, 'vsh', 0.40):.2f}, "
+            f"{_cpi_phi} \u2265 {_basis_cutoff_value(cut, 'phie', 0.08):.2f}, "
+            f"{_cpi_sw} \u2264 {_basis_cutoff_value(cut, 'sw', 0.65):.2f}"
         )
         d = pd.to_numeric(df["DEPTH"], errors="coerce").dropna()
         zone_txt = f" | Target zones: {', '.join(zones)}" if zones else ""
+        fig_prefix = (
+            "Figure 6.1 \u00b7 "
+            if str(_ACTIVE_REPORT_TYPE.get() or "").upper() == "SINGLE_WELL_CPI"
+            else ""
+        )
         header = (
-            f"<b>{well_name} \u2014 Composite Petrophysical Evaluation (CPI)</b><br>"
+            f"<b>{fig_prefix}{well_name} \u2014 Composite Petrophysical Evaluation (CPI)</b><br>"
             f"<span style='font-size:11px'>{d.min():.1f}\u2013{d.max():.1f} m MD"
             f"{zone_txt} | {cut_txt}</span>"
         )
@@ -2464,6 +3746,7 @@ def _render_cpi_with_plotly(
             },
             margin={"l": 70, "r": 10, "t": 70, "b": 20},
             paper_bgcolor="white",
+            plot_bgcolor="rgba(0,0,0,0)",
         )
 
         out_path = _resolve_output_dir(output_dir) / filename
@@ -2495,6 +3778,7 @@ def generate_well_cpi_plot(
     well_name: str,
     zones: Optional[List[str]] = None,
     cutoffs: Optional[Dict[str, float]] = None,
+    use_hc_corrected: bool = False,
     output_dir: Optional[Union[str, Path]] = None,
     url_prefix: Optional[str] = None,
 ) -> str:
@@ -2550,7 +3834,17 @@ def generate_well_cpi_plot(
     )
     # Guard against uninterpreted / empty wells: verify valid curves exist in target window
     valid_curves = 0
-    for curve in ("GR", "RT", "NPHI", "RHOB", "PHIT", "PHIE", "PERM", "SWT"):
+    for curve in (
+        "GR",
+        "RT",
+        "NPHI",
+        "RHOB",
+        "PHIT",
+        "PHIE",
+        "PERM",
+        "PERM_TRANS",
+        "SWT",
+    ):
         s = _get_numeric_series(sub_full, curve)
         if s.notna().sum() >= 5:
             valid_curves += 1
@@ -2564,6 +3858,7 @@ def generate_well_cpi_plot(
         filename,
         zones=zones,
         cutoffs=cutoffs,
+        use_hc_corrected=use_hc_corrected,
         output_dir=output_dir,
         url_prefix=url_prefix,
     )
@@ -2573,9 +3868,10 @@ def generate_well_cpi_plot(
     d_full = pd.to_numeric(sub_full["DEPTH"], errors="coerce").to_numpy(dtype=float)
 
     cut = cutoffs or {"vsh": 0.40, "phie": 0.08, "sw": 0.65}
-    vsh_cut = float(cut.get("vsh", cut.get("VSHALE", 0.40)))
-    phi_cut = float(cut.get("phie", cut.get("PHIT", 0.08)))
-    sw_cut = float(cut.get("sw", cut.get("SWT", 0.65)))
+    _cpi_basis, cpi_phi_name, cpi_sw_name = _sat_basis_names(cut)
+    vsh_cut = _basis_cutoff_value(cut, "vsh", cut.get("VSHALE", 0.40))
+    phi_cut = _basis_cutoff_value(cut, "phie", cut.get(cpi_phi_name, 0.08))
+    sw_cut = _basis_cutoff_value(cut, "sw", cut.get(cpi_sw_name, 0.65))
 
     # Downsample continuous log tracks if needed while preserving all discrete CPORE/CPERM rows on sub_full
     if len(sub_full) > 2500:
@@ -2632,7 +3928,33 @@ def generate_well_cpi_plot(
     ax.set_xlim(0, 150)
     ax.set_xlabel("GR (gAPI)", fontsize=8.5, fontweight="bold", color="#15803d")
     ax.set_ylabel("Depth (m MD)", fontsize=9.5, fontweight="bold")
-    ax.set_title("Track 1\nGamma Ray", fontsize=8.5, fontweight="bold")
+    sp_s = _get_numeric_series(sub, "SP_NORM", "SP")
+    sp_arr = sp_s.to_numpy(dtype=float)
+    if np.isfinite(sp_arr).any():
+        sp_fin = sp_arr[np.isfinite(sp_arr)]
+        sp_lo = float(np.percentile(sp_fin, 1))
+        sp_hi = float(np.percentile(sp_fin, 99))
+        span = max(100.0, (sp_hi - sp_lo) * 1.25)
+        mid = 0.5 * (sp_lo + sp_hi)
+        r_lo = float(np.floor((mid - 0.5 * span) / 20.0) * 20.0)
+        r_hi = float(np.ceil((mid + 0.5 * span) / 20.0) * 20.0)
+        ax_sp = ax.twiny()
+        ax_sp.plot(
+            sp_arr,
+            d,
+            color="#0f766e",
+            lw=0.95,
+            linestyle="--",
+            alpha=0.85,
+            label="SP",
+        )
+        if r_hi > r_lo:
+            ax_sp.set_xlim(r_lo, r_hi)
+        ax_sp.set_xlabel("SP (mV)", fontsize=7.5, fontweight="bold", color="#0f766e")
+        ax_sp.tick_params(axis="x", labelsize=7, colors="#0f766e")
+        ax.set_title("Track 1\nGR & SP", fontsize=8.5, fontweight="bold", pad=22)
+    else:
+        ax.set_title("Track 1\nGamma Ray", fontsize=8.5, fontweight="bold")
 
     # Track 2: Deep Resistivity RT
     ax = axes[1]
@@ -2655,15 +3977,48 @@ def generate_well_cpi_plot(
                 label="RT Raw",
             )
         ax.plot(rt, d, color="#dc2626", lw=1.1, label="RT")
+    rm_s = (
+        _get_numeric_series(sub, "RM", "RMED", "ILM")
+        .clip(lower=0.1)
+        .to_numpy(dtype=float)
+    )
+    rs_s = (
+        _get_numeric_series(sub, "RS", "RSHAL", "RSHA", "LLS", "SFL")
+        .clip(lower=0.1)
+        .to_numpy(dtype=float)
+    )
+    rxo_s = (
+        _get_numeric_series(sub, "RXO", "RXOZ", "MSFL", "RMLL")
+        .clip(lower=0.1)
+        .to_numpy(dtype=float)
+    )
+    if np.isfinite(rm_s).any():
+        ax.plot(
+            rm_s, d, color="#2563eb", lw=0.8, linestyle="--", alpha=0.75, label="RM"
+        )
+    if np.isfinite(rs_s).any():
+        ax.plot(rs_s, d, color="#0d9488", lw=0.8, linestyle=":", alpha=0.8, label="RS")
+    if np.isfinite(rxo_s).any():
+        ax.plot(
+            rxo_s, d, color="#d97706", lw=0.85, linestyle="-.", alpha=0.85, label="RXO"
+        )
     ax.set_xscale("log")
     ax.set_xlim(0.2, 200.0)
-    ax.set_xlabel("RT (Ω·m)", fontsize=8.5, fontweight="bold", color="#dc2626")
+    ax.set_xlabel("RT / RXO (Ω·m)", fontsize=8.5, fontweight="bold", color="#dc2626")
     ax.set_title("Track 2\nResistivity", fontsize=8.5, fontweight="bold")
 
-    # Track 3: RHOB & NPHI with Yellow Clean Sand / HC Crossover Fill
+    # Track 3: RHOB & NPHI (honoring NPHI_HC/RHOB_HC when use_hc_corrected=True) with Yellow Crossover Fill
     ax = axes[2]
-    nphi = _get_numeric_series(sub, "NPHI_ENV_CORR", "NPHI").to_numpy(dtype=float)
-    rhob = _get_numeric_series(sub, "RHOB_ENV_CORR", "RHOB").to_numpy(dtype=float)
+    if use_hc_corrected and "NPHI_HC" in sub.columns and "RHOB_HC" in sub.columns:
+        nphi = _get_numeric_series(sub, "NPHI_HC", "NPHI_ENV_CORR", "NPHI").to_numpy(
+            dtype=float
+        )
+        rhob = _get_numeric_series(sub, "RHOB_HC", "RHOB_ENV_CORR", "RHOB").to_numpy(
+            dtype=float
+        )
+    else:
+        nphi = _get_numeric_series(sub, "NPHI_ENV_CORR", "NPHI").to_numpy(dtype=float)
+        rhob = _get_numeric_series(sub, "RHOB_ENV_CORR", "RHOB").to_numpy(dtype=float)
     if np.isfinite(nphi).any():
         ax.plot(nphi, d, color="#2563eb", lw=1.1, linestyle="--", label="NPHI")
     if np.isfinite(rhob).any():
@@ -2708,15 +4063,30 @@ def generate_well_cpi_plot(
     ax.set_xlabel("Porosity Φ (v/v)", fontsize=8.5, fontweight="bold", color="#1d4ed8")
     ax.set_title("Track 4\nPorosity & Core", fontsize=8.5, fontweight="bold")
 
-    # Track 5: Permeability & Core CPERM
+    # Track 5: Permeability (PERM & PERM_TRANS) & Core CPERM
     ax = axes[4]
-    perm = (
-        _get_numeric_series(sub, "PERM", "PERM_TRANS")
+    perm_log = (
+        _get_numeric_series(sub, "PERM").clip(lower=1e-2).to_numpy(dtype=float)
+        if "PERM" in sub.columns
+        else np.full(len(sub), np.nan)
+    )
+    perm_tr = (
+        _get_numeric_series(sub, "PERM_TRANS", "PERM_TRANSFORM")
         .clip(lower=1e-2)
         .to_numpy(dtype=float)
     )
-    if np.isfinite(perm).any():
-        ax.plot(perm, d, color="#059669", lw=1.1, label="PERM")
+    if np.isfinite(perm_log).any():
+        ax.plot(
+            perm_log,
+            d,
+            color="#64748b" if np.isfinite(perm_tr).any() else "#059669",
+            lw=0.9 if np.isfinite(perm_tr).any() else 1.1,
+            linestyle="--" if np.isfinite(perm_tr).any() else "-",
+            alpha=0.75 if np.isfinite(perm_tr).any() else 1.0,
+            label="PERM",
+        )
+    if np.isfinite(perm_tr).any():
+        ax.plot(perm_tr, d, color="#059669", lw=1.2, label="PERM_TRANS")
     if "CPERM" in sub_full.columns:
         ck = _get_numeric_series(sub_full, "CPERM").to_numpy(dtype=float)
         km = np.isfinite(ck) & (ck > 0)
@@ -2731,7 +4101,8 @@ def generate_well_cpi_plot(
 
     # Track 6: Water Saturation SWT, SHF, Net Reservoir (Green) & Net Pay (Dark Green / Red) Shading
     ax = axes[5]
-    swt = _get_numeric_series(sub, "SWT", "SW").to_numpy(dtype=float)
+    swt = _get_numeric_series(sub, cpi_sw_name).to_numpy(dtype=float)
+    phi_basis_arr = _get_numeric_series(sub, cpi_phi_name).to_numpy(dtype=float)
     shf = _get_numeric_series(sub, "SHF").to_numpy(dtype=float)
     if "SW_P10" in sub.columns and "SW_P90" in sub.columns:
         s10 = _get_numeric_series(sub, "SW_P10").to_numpy(dtype=float)
@@ -2739,8 +4110,8 @@ def generate_well_cpi_plot(
         ax.fill_betweenx(d, s10, s90, color="#ddd6fe", alpha=0.55)
 
     res_flag = (
-        np.isfinite(phie)
-        & (phie >= phi_cut)
+        np.isfinite(phi_basis_arr)
+        & (phi_basis_arr >= phi_cut)
         & (np.where(np.isfinite(vclay), vclay, 0.2) <= vsh_cut)
     )
     pay_flag = res_flag & np.isfinite(swt) & (swt <= sw_cut)
@@ -2757,7 +4128,7 @@ def generate_well_cpi_plot(
             label="Net Reservoir",
         )
     if np.isfinite(swt).any():
-        ax.plot(swt, d, color="#1d4ed8", lw=1.2, label="SWT")
+        ax.plot(swt, d, color="#1d4ed8", lw=1.2, label=cpi_sw_name)
         # Dark green hydrocarbon saturation shading for Net Pay intervals
         ax.fill_betweenx(
             d,
@@ -2917,15 +4288,23 @@ def generate_fpt_pressure_plot(
                 zorder=3,
             )
 
-    # Plot fluid gradients if present in fpt_summary
+    # Plot fluid gradients if present in fpt_summary (respecting compartments/groups)
     grad_rows = (fpt_summary or {}).get("fpt_gradient_rows", [])
     grad_colors = {"Gas": "#ea580c", "Oil": "#16a34a", "Water": "#2563eb"}
+    comp_styles = ["--", "-.", ":", "-"]
+    seen_comps: List[str] = []
     tvdss_all = [float(p["tvdss"]) for p in valid_points]
     z_min, z_max = (min(tvdss_all), max(tvdss_all)) if tvdss_all else (2000.0, 3000.0)
     z_eval = np.linspace(max(0.0, z_min - 25.0), z_max + 25.0, 50)
 
     for g in grad_rows:
+        if g.get("accepted") is False:
+            continue
         fl = g.get("fluid_type", "")
+        comp_lbl = str(g.get("compartment") or g.get("zone") or "")
+        if comp_lbl not in seen_comps:
+            seen_comps.append(comp_lbl)
+        ls = comp_styles[seen_comps.index(comp_lbl) % len(comp_styles)]
         col = grad_colors.get(fl, "#64748b")
         g_psi_m = (
             g.get("gradient_psi_ft", 0.0) / 0.3048
@@ -2936,13 +4315,14 @@ def generate_fpt_pressure_plot(
         if datum_p and g_psi_m > 0:
             ref_z = (fpt_summary or {}).get("fwl", z_max)
             p_line = datum_p + g_psi_m * (z_eval - ref_z)
+            prefix_lbl = f"[{comp_lbl}] " if len(seen_comps) > 1 and comp_lbl else ""
             ax1.plot(
                 p_line,
                 z_eval,
                 color=col,
-                linestyle="--",
+                linestyle=ls,
                 lw=1.8,
-                label=f"{fl} Trend ({g.get('density_gcc', 0.0):.2f} g/cc)",
+                label=f"{prefix_lbl}{fl} ({g.get('density_gcc', 0.0):.2f} g/cc)",
                 zorder=2,
             )
 
@@ -2968,10 +4348,13 @@ def generate_fpt_pressure_plot(
         "Formation Pressure vs. TVDss & Fluid Regimes", fontsize=10.0, fontweight="bold"
     )
     ax1.grid(True, linestyle=":", alpha=0.55)
-    ax1.legend(loc="lower left", fontsize=7.5)
+    ax1.legend(loc="lower left", fontsize=7.2)
 
-    # Panel 2: Excess Pressure / Hydraulic Head
-    ref_grad_psi_m = 1.4206  # 0.433 psi/ft normal hydrostatic reference
+    # Panel 2: Excess Pressure / Hydraulic Head (honor shared regional reference if fitted)
+    shared_ref = (fpt_summary or {}).get("shared_reference") or {}
+    ref_grad_psi_m = float(shared_ref.get("gradient_psi_m") or 1.4206)
+    ref_intercept = float(shared_ref.get("intercept_psi") or 0.0)
+    ref_label = str(shared_ref.get("label") or "hydrostatic 0.433 psi/ft")
     for wn in wells:
         w_val = sorted(
             [p for p in valid_points if p["well_name"] == wn],
@@ -2981,7 +4364,8 @@ def generate_fpt_pressure_plot(
             z_pts = [float(p["tvdss"]) for p in w_val]
             p_pts = [float(p["pressure"]) for p in w_val]
             p_excess = [
-                p - ref_grad_psi_m * z for p, z in zip(p_pts, z_pts, strict=False)
+                p - (ref_grad_psi_m * z + ref_intercept)
+                for p, z in zip(p_pts, z_pts, strict=False)
             ]
             color = well_color_map[wn]
             ax2.plot(
@@ -2998,8 +4382,8 @@ def generate_fpt_pressure_plot(
 
     ax2.invert_yaxis()
     ax2.set_xlabel(
-        "Excess Pressure P* (psi relative to hydrostatic)",
-        fontsize=9.5,
+        f"Excess Pressure P* (psi rel. to {ref_label})",
+        fontsize=9.0,
         fontweight="bold",
     )
     ax2.set_ylabel("Depth (m TVDss)", fontsize=9.5, fontweight="bold")
@@ -3017,3 +4401,342 @@ def generate_fpt_pressure_plot(
         y=0.98,
     )
     return _save_fig(fig, "fig_6_2_fpt_pressure_plot.png", output_dir, url_prefix)
+
+
+def generate_badhole_rhob_qc_plot(
+    df: pd.DataFrame,
+    well_names: Optional[List[str]] = None,
+    badhole_rhob_summary: Optional[Dict[str, Any]] = None,
+    target_zones: Optional[Sequence[str]] = None,
+    depth_unit: str = "m",
+    output_dir: Optional[Union[str, Path]] = None,
+    url_prefix: Optional[str] = None,
+) -> str:
+    """Generate Figure 3.4: Bad-Hole RHOB Reconstruction QC (Good-Hole Parity & Washout Repair).
+
+    Args:
+        df (pd.DataFrame): Multi-well log DataFrame containing `RHOB`, `RHOB_SYN`, `RHOB_DEN_CORR`, `BADHOLE`.
+        well_names (Optional[List[str]]): Optional subset of well names to filter.
+        badhole_rhob_summary (Optional[Dict[str, Any]]): Summary metrics dict from `build_report_context`.
+        target_zones (Optional[Sequence[str]]): Optional target reservoir zone names.
+        depth_unit (str): Display depth unit (`'m'` or `'ft'`). Defaults to `'m'`.
+        output_dir (Optional[Union[str, Path]]): Output directory for rendered PNG.
+        url_prefix (Optional[str]): Optional URL prefix to prepend to filename.
+
+    Returns:
+        str: File path or URL to `fig_3_4_badhole_rhob_qc_plot.png`.
+    """
+    sub = _ensure_df_well_filter(df, well_names)
+    if target_zones and "ZONES" in sub.columns and sub["ZONES"].notna().any():
+        tz_set = {str(z).strip().upper() for z in target_zones if z}
+        tz_df = sub[sub["ZONES"].astype(str).str.strip().str.upper().isin(tz_set)]
+        if not tz_df.empty:
+            sub = tz_df
+
+    d_scale = 3.28084 if str(depth_unit).lower() == "ft" else 1.0
+    d_unit_lbl = "ft" if str(depth_unit).lower() == "ft" else "m"
+
+    fig = Figure(figsize=(11.8, 4.6))
+    gs = GridSpec(1, 2, figure=fig, width_ratios=[1.0, 1.15], wspace=0.32)
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax2 = fig.add_subplot(gs[0, 1])
+
+    rhob_raw = _get_numeric_series(sub, "RHOB_ORI", "RHOB_ENV_CORR", "RHOB")
+    rhob_syn = _get_numeric_series(sub, "RHOB_SYN")
+    rhob_corr = _get_numeric_series(sub, "RHOB_DEN_CORR")
+    bh_flag = _get_numeric_series(sub, "BADHOLE", "BAD_HOLE").fillna(0.0) >= 0.5
+    coal_flag = _get_numeric_series(sub, "COAL_FLAG").fillna(0.0) >= 0.5
+    good_mask = rhob_raw.notna() & rhob_syn.notna() & (~bh_flag) & (~coal_flag)
+
+    if good_mask.any():
+        x = rhob_raw[good_mask].to_numpy(dtype=float)
+        y = rhob_syn[good_mask].to_numpy(dtype=float)
+        if len(x) > 2000:
+            idx = np.linspace(0, len(x) - 1, 2000, dtype=int)
+            x, y = x[idx], y[idx]
+        ax1.scatter(x, y, s=11, alpha=0.55, color="#0284c7", label="Good-Hole Samples")
+        lo = min(float(np.nanpercentile(x, 1)), 1.95)
+        hi = max(float(np.nanpercentile(x, 99)), 2.85)
+        ax1.plot([lo, hi], [lo, hi], "k--", lw=1.2, label="1:1 Parity")
+        ax1.plot([lo, hi], [lo + 0.05, hi + 0.05], ":", color="#64748b", lw=1.0, label="±0.05 g/cc")
+        ax1.plot([lo, hi], [lo - 0.05, hi - 0.05], ":", color="#64748b", lw=1.0)
+        summary = badhole_rhob_summary or {}
+        r2_s = summary.get("good_hole_r2")
+        rmse_s = summary.get("good_hole_rmse")
+        stat_txt = (
+            f"Good-Hole R²={r2_s:.2f}, RMSE={rmse_s:.3f} g/cc"
+            if r2_s is not None and rmse_s is not None
+            else f"n={int(good_mask.sum())} good-hole samples"
+        )
+        ax1.set_title(f"Good-Hole Calibration ({stat_txt})", fontsize=8.8, fontweight="bold")
+        ax1.set_xlabel("Measured RHOB (g/cc)", fontsize=8.5, fontweight="bold")
+        ax1.set_ylabel("Synthetic RHOB_SYN (g/cc)", fontsize=8.5, fontweight="bold")
+        ax1.legend(loc="upper left", fontsize=7.2)
+        ax1.grid(True, linestyle=":", alpha=0.5)
+    else:
+        ax1.text(0.5, 0.5, "RHOB_SYN unavailable", ha="center", va="center")
+
+    # Panel 2: Depth track of RHOB vs RHOB_DEN_CORR with BADHOLE / COAL shading
+    depth_s = _get_numeric_series(sub, "DEPTH")
+    if depth_s.notna().any() and rhob_raw.notna().any() and rhob_corr.notna().any():
+        # Focus on the primary well with most reconstructed points
+        plot_sub = sub
+        if "WELL_NAME" in sub.columns and sub["WELL_NAME"].nunique() > 1:
+            best_w = (
+                sub.groupby("WELL_NAME")
+                .apply(lambda g: int((_get_numeric_series(g, "DEN_CORR_FLAG").fillna(0) >= 0.5).sum()))
+                .idxmax()
+            )
+            plot_sub = sub[sub["WELL_NAME"] == best_w]
+        d_vals = _get_numeric_series(plot_sub, "DEPTH").to_numpy(dtype=float) * d_scale
+        r_raw = _get_numeric_series(plot_sub, "RHOB_ORI", "RHOB_ENV_CORR", "RHOB").to_numpy(dtype=float)
+        r_cor = _get_numeric_series(plot_sub, "RHOB_DEN_CORR").to_numpy(dtype=float)
+        bh_p = (_get_numeric_series(plot_sub, "BADHOLE", "BAD_HOLE").fillna(0.0) >= 0.5).to_numpy()
+        ax2.plot(r_raw, d_vals, color="#94a3b8", lw=1.1, label="Original RHOB")
+        ax2.plot(r_cor, d_vals, color="#dc2626", lw=1.3, label="Reconstructed RHOB_DEN_CORR")
+        if bh_p.any():
+            ax2.fill_betweenx(
+                d_vals,
+                1.85,
+                2.95,
+                where=bh_p,
+                color="#f59e0b",
+                alpha=0.18,
+                label="BADHOLE Interval",
+            )
+        ax2.invert_yaxis()
+        ax2.set_xlim(1.85, 2.95)
+        ax2.set_xlabel("Bulk Density (g/cc)", fontsize=8.5, fontweight="bold")
+        ax2.set_ylabel(f"Measured Depth ({d_unit_lbl} MD)", fontsize=8.5, fontweight="bold")
+        ax2.set_title("Washout Repair Profile (Raw vs Reconstructed RHOB)", fontsize=8.8, fontweight="bold")
+        ax2.legend(loc="lower left", fontsize=7.2)
+        ax2.grid(True, linestyle=":", alpha=0.5)
+    else:
+        ax2.axis("off")
+
+    return _save_fig(fig, "fig_3_4_badhole_rhob_qc_plot.png", output_dir, url_prefix)
+
+
+def generate_facies_drt_qc_plot(
+    facies_drt_summary: Dict[str, Any],
+    output_dir: Optional[Union[str, Path]] = None,
+    url_prefix: Optional[str] = None,
+) -> str:
+    """Generate Figure 5.2: Geological Core Facies vs Estimated DRT Concordance Heatmap & FZI Summary.
+
+    Args:
+        facies_drt_summary (Dict[str, Any]): Output dictionary from `compute_facies_drt_comparison`.
+        output_dir (Optional[Union[str, Path]]): Output directory for rendered PNG.
+        url_prefix (Optional[str]): Optional URL prefix to prepend to filename.
+
+    Returns:
+        str: File path or URL to `fig_5_2_facies_drt_qc_plot.png`.
+    """
+    fig = Figure(figsize=(11.8, 4.5))
+    gs = GridSpec(1, 2, figure=fig, width_ratios=[1.2, 1.0], wspace=0.35)
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax2 = fig.add_subplot(gs[0, 1])
+
+    cont = (facies_drt_summary or {}).get("contingency") or {}
+    row_labels = cont.get("facies_names") or cont.get("row_labels") or []
+    col_labels = cont.get("drt_labels") or cont.get("col_labels") or []
+    norm_rows = cont.get("norm_row") or cont.get("row_pct") or []
+    counts = cont.get("counts") or []
+    metrics = (facies_drt_summary or {}).get("metrics") or {}
+
+    if row_labels and col_labels and norm_rows:
+        mat = np.asarray(norm_rows, dtype=float)
+        if np.nanmax(mat) <= 1.01:
+            mat = mat * 100.0
+        im = ax1.imshow(mat, cmap="YlGnBu", vmin=0.0, vmax=100.0, aspect="auto")
+        ax1.set_xticks(range(len(col_labels)))
+        ax1.set_xticklabels([f"DRT {c}" for c in col_labels], fontsize=8)
+        ax1.set_yticks(range(len(row_labels)))
+        ax1.set_yticklabels([str(r)[:22] for r in row_labels], fontsize=8)
+        for i in range(mat.shape[0]):
+            for j in range(mat.shape[1]):
+                val = mat[i, j]
+                cnt = counts[i][j] if i < len(counts) and j < len(counts[i]) else 0
+                if cnt > 0:
+                    txt_col = "#ffffff" if val >= 55.0 else "#0f172a"
+                    ax1.text(
+                        j,
+                        i,
+                        f"{val:.0f}%\n({cnt})",
+                        ha="center",
+                        va="center",
+                        fontsize=7.2,
+                        color=txt_col,
+                        fontweight="bold",
+                    )
+        cbar = fig.colorbar(im, ax=ax1, pad=0.02, fraction=0.046)
+        cbar.set_label("Row Share (%)", fontsize=8)
+        rho_s = metrics.get("spearman_rho")
+        kap_s = metrics.get("weighted_kappa")
+        sub_t = (
+            f"Spearman ρ={rho_s:.2f}, Weighted κ={kap_s:.2f}"
+            if rho_s is not None and kap_s is not None
+            else "Row-Normalized Contingency"
+        )
+        ax1.set_title(f"Core Facies × Estimated DRT ({sub_t})", fontsize=8.8, fontweight="bold")
+        ax1.set_xlabel("Estimated Discrete Rock Type (DRT)", fontsize=8.5, fontweight="bold")
+        ax1.set_ylabel("Core Geological Facies", fontsize=8.5, fontweight="bold")
+    else:
+        ax1.text(0.5, 0.5, "Insufficient Facies × DRT overlap", ha="center", va="center")
+
+    per_f = (facies_drt_summary or {}).get("per_facies") or []
+    if per_f:
+        f_names = [str(r.get("facies", ""))[:18] for r in per_f]
+        k_meds = [float(r.get("median_perm") or r.get("median_fzi") or 0.0) for r in per_f]
+        metric_lbl = (
+            "Median Core Perm (mD)"
+            if any(r.get("median_perm") for r in per_f)
+            else "Median FZI (µm)"
+        )
+        y_pos = np.arange(len(f_names))
+        bars = ax2.barh(
+            y_pos,
+            [max(v, 1e-3) for v in k_meds],
+            color=[PALETTE[i % len(PALETTE)] for i in range(len(f_names))],
+            alpha=0.85,
+        )
+        ax2.set_yticks(y_pos)
+        ax2.set_yticklabels(f_names, fontsize=8)
+        ax2.invert_yaxis()
+        if max(k_meds, default=0.0) > 10.0:
+            ax2.set_xscale("log")
+        ax2.set_xlabel(metric_lbl, fontsize=8.5, fontweight="bold")
+        ax2.set_title("Per-Facies Petrophysical Ranking", fontsize=8.8, fontweight="bold")
+        ax2.grid(True, axis="x", linestyle=":", alpha=0.5)
+        for bar, r in zip(bars, per_f, strict=False):
+            n_pt = int(r.get("overlap_count", r.get("count", 0)))
+            ax2.text(
+                bar.get_width() * 1.05,
+                bar.get_y() + bar.get_height() / 2.0,
+                f"n={n_pt}",
+                va="center",
+                fontsize=7.2,
+                color="#334155",
+            )
+    else:
+        ax2.axis("off")
+
+    return _save_fig(fig, "fig_5_2_facies_drt_qc_plot.png", output_dir, url_prefix)
+
+
+def generate_mud_gas_plot(
+    df: pd.DataFrame,
+    well_names: Optional[List[str]] = None,
+    mud_gas_summary: Optional[Dict[str, Any]] = None,
+    target_zones: Optional[Sequence[str]] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+    url_prefix: Optional[str] = None,
+) -> str:
+    """Generate Figure 6.3: Mud-Gas Chromatograph Haworth (Wh/Bh/Ch) & Pixler (C1/C2 vs C1/C3) Fluid Typing.
+
+    Args:
+        df (pd.DataFrame): Multi-well log DataFrame with `GAS_WH`, `GAS_BH`, `GAS_CH`, `GAS_C1_C2`, `GAS_C1_C3`.
+        well_names (Optional[List[str]]): Optional subset of well names to filter.
+        mud_gas_summary (Optional[Dict[str, Any]]): Summary dict including peak records from `build_report_context`.
+        target_zones (Optional[Sequence[str]]): Optional target reservoir zone names.
+        output_dir (Optional[Union[str, Path]]): Output directory for rendered PNG.
+        url_prefix (Optional[str]): Optional URL prefix to prepend to filename.
+
+    Returns:
+        str: File path or URL to `fig_6_3_mud_gas_plot.png`.
+    """
+    sub = _ensure_df_well_filter(df, well_names)
+    if target_zones and "ZONES" in sub.columns and sub["ZONES"].notna().any():
+        tz_set = {str(z).strip().upper() for z in target_zones if z}
+        tz_df = sub[sub["ZONES"].astype(str).str.strip().str.upper().isin(tz_set)]
+        if not tz_df.empty:
+            sub = tz_df
+
+    fig = Figure(figsize=(11.8, 4.5))
+    gs = GridSpec(1, 2, figure=fig, width_ratios=[1.05, 1.0], wspace=0.32)
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax2 = fig.add_subplot(gs[0, 1])
+
+    wh = _get_numeric_series(sub, "GAS_WH")
+    bh = _get_numeric_series(sub, "GAS_BH")
+    c12 = _get_numeric_series(sub, "GAS_C1_C2")
+    c13 = _get_numeric_series(sub, "GAS_C1_C3")
+
+    peaks = (mud_gas_summary or {}).get("peaks_table") or []
+    pk_wh = [float(p["wh"]) for p in peaks if p.get("wh") is not None and p.get("bh") is not None]
+    pk_bh = [float(p["bh"]) for p in peaks if p.get("wh") is not None and p.get("bh") is not None]
+    pk_c12 = [float(p["c1_c2"]) for p in peaks if p.get("c1_c2") is not None and p.get("c1_c3") is not None]
+    pk_c13 = [float(p["c1_c3"]) for p in peaks if p.get("c1_c2") is not None and p.get("c1_c3") is not None]
+
+    # Panel 1: Haworth Wetness (Wh) vs Balance (Bh)
+    m_hb = wh.notna() & bh.notna() & (wh >= 0) & (bh > 0)
+    if m_hb.any() or pk_wh:
+        if m_hb.any():
+            xv = wh[m_hb].to_numpy(dtype=float)
+            yv = bh[m_hb].to_numpy(dtype=float)
+            if len(xv) > 2000:
+                idx = np.linspace(0, len(xv) - 1, 2000, dtype=int)
+                xv, yv = xv[idx], yv[idx]
+            ax1.scatter(xv, yv, s=12, alpha=0.55, color="#0ea5e9", label="Log Mud-Gas Samples")
+        if pk_wh:
+            ax1.scatter(
+                pk_wh,
+                pk_bh,
+                s=46,
+                marker="D",
+                color="#dc2626",
+                edgecolors="#0f172a",
+                zorder=5,
+                label="Gas Show Peaks",
+            )
+        ax1.axvline(0.5, color="#64748b", linestyle=":", lw=1.0)
+        ax1.axvline(17.5, color="#16a34a", linestyle="--", lw=1.1, label="Oil/Gas Wh=17.5%")
+        ax1.axvline(40.0, color="#9333ea", linestyle="--", lw=1.0, label="Residual Wh=40%")
+        ax1.axhline(100.0, color="#ea580c", linestyle=":", lw=1.0)
+        ax1.set_yscale("log")
+        ax1.set_xlim(0.0, 65.0)
+        ax1.set_ylim(0.1, 1000.0)
+        ax1.set_xlabel("Haworth Wetness Ratio Wh (%)", fontsize=8.5, fontweight="bold")
+        ax1.set_ylabel("Haworth Balance Ratio Bh", fontsize=8.5, fontweight="bold")
+        ax1.set_title("Haworth Gas Ratio Fluid Diagnostic (Wh vs Bh)", fontsize=8.8, fontweight="bold")
+        ax1.legend(loc="upper right", fontsize=7.0)
+        ax1.grid(True, which="both", linestyle=":", alpha=0.5)
+    else:
+        ax1.text(0.5, 0.5, "Haworth Wh/Bh curves unavailable", ha="center", va="center")
+
+    # Panel 2: Pixler C1/C2 vs C1/C3
+    m_px = c12.notna() & c13.notna() & (c12 > 0) & (c13 > 0)
+    if m_px.any() or pk_c12:
+        if m_px.any():
+            xv = c12[m_px].to_numpy(dtype=float)
+            yv = c13[m_px].to_numpy(dtype=float)
+            if len(xv) > 2000:
+                idx = np.linspace(0, len(xv) - 1, 2000, dtype=int)
+                xv, yv = xv[idx], yv[idx]
+            ax2.scatter(xv, yv, s=12, alpha=0.55, color="#10b981", label="Log Samples")
+        if pk_c12:
+            ax2.scatter(
+                pk_c12,
+                pk_c13,
+                s=46,
+                marker="D",
+                color="#dc2626",
+                edgecolors="#0f172a",
+                zorder=5,
+                label="Gas Show Peaks",
+            )
+        ax2.axvspan(2.0, 15.0, color="#16a34a", alpha=0.08, label="Pixler Oil Window (C1/C2: 2–15)")
+        ax2.axvspan(15.0, 65.0, color="#ea580c", alpha=0.08, label="Pixler Gas Window (C1/C2: 15–65)")
+        ax2.set_xscale("log")
+        ax2.set_yscale("log")
+        ax2.set_xlim(1.0, 200.0)
+        ax2.set_ylim(1.0, 500.0)
+        ax2.set_xlabel("Pixler Ratio C1 / C2", fontsize=8.5, fontweight="bold")
+        ax2.set_ylabel("Pixler Ratio C1 / C3", fontsize=8.5, fontweight="bold")
+        ax2.set_title("Pixler Hydrocarbon Typing (C1/C2 vs C1/C3)", fontsize=8.8, fontweight="bold")
+        ax2.legend(loc="lower right", fontsize=7.0)
+        ax2.grid(True, which="both", linestyle=":", alpha=0.5)
+    else:
+        ax2.axis("off")
+
+    return _save_fig(fig, "fig_6_3_mud_gas_plot.png", output_dir, url_prefix)

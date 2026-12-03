@@ -5,6 +5,8 @@
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { satCurvesForMethod } from '$lib/utils/satBasis';
+	import { findActiveOverrideAtDepth } from '$lib/utils/manualOverrides';
 	import {
 		GR_EARTH_SHADE_BANDS,
 		LITHOLOGY_TRACK_SPECS,
@@ -17,13 +19,78 @@
 		type LithologyTrackSpec
 	} from '$lib/utils/petrophysicsColors';
 	import { fmtNum, fmtPerm } from '$lib/utils/formatters';
-	import { depthAxisTicks, depthFromMeters } from '$lib/utils/depthUnits';
-	import { scaleLithologyForPlot } from '$lib/utils/lithologyPlot';
+	import { depthAxisTicks, depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
+	import { scaleLithologyForPlot, stackFluidPoreVolumes } from '$lib/utils/lithologyPlot';
 	import {
 		buildMobilityPoints,
 		buildMobilityTrace,
 		PERMEABILITY_TRACK_RANGE
 	} from '$lib/utils/mobility';
+	import {
+		POROSITY_TRACK_RANGE,
+		RHOB_SCALES,
+		getTrackLayout,
+		buildCaliBsFillSeries,
+		caliInToTrack1X,
+		rhobToTrack3X,
+		type RhobScalePreset
+	} from '$lib/utils/trackLayout';
+	import {
+		fpt,
+		FPT_FLUID_COLORS,
+		type FptPhase,
+		type FptResult
+	} from '$lib/state/fpt.svelte';
+	import {
+		buildFptTrackPlotItems,
+		computeFptTrackXRange,
+		lookupFptAtCursorDepth,
+		type FptOverlayScope,
+		type FptTrackMode
+	} from '$lib/utils/fptLogTrack';
+	import {
+		computeHaworthGasAnalysis,
+		extractCurveUnitsFromHeader,
+		HAWORTH_CLASSES,
+		resolveMudGasCurves
+	} from '$lib/utils/mudGas';
+	import {
+		buildMudGasTrackPlotItems,
+		lookupMudGasAtCursorDepth,
+		type MudGasTrackMode
+	} from '$lib/utils/mudGasLogTrack';
+	import WellPlotExportPanel from './WellPlotExportPanel.svelte';
+	import quickPpLogo from '$lib/assets/logo.png';
+	import { authState } from '$lib/state/auth.svelte';
+	import {
+		DUAL_DEPTH_WIDTH,
+		PERF_COLUMN_WIDTH,
+		PLOT_MARGIN,
+		SINGLE_DEPTH_WIDTH,
+		STATIC_EXPORT_WIDTH,
+		ZONE_COLUMN_WIDTH,
+		blockToImage,
+		buildExportHeaderBlock,
+		buildGutterDecor,
+		buildHtmlDepthAxis,
+		buildInteractiveHtml,
+		collectPageCss,
+		composeStaticPng,
+		computePerfColumnLayout,
+		computeStaticSize,
+		computeZoneColumnLayout,
+		downloadBlob,
+		logoToDataUrl,
+		makeStepTickFn,
+		measureBlock,
+		sanitizeFilename,
+		scaleDepthStep,
+		simplifyDepthPairs,
+		type ExportRequest,
+		type PlotPerfItem,
+		type PlotZoneItem
+	} from '$lib/utils/wellPlotExport';
+	import type { DepthTickFn } from '$lib/utils/wellPlotExport';
 
 	let plotContainer = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
@@ -39,6 +106,22 @@
 		PlotlyLib.relayout(plotContainer, {
 			'yaxis.tickvals': tickvals,
 			'yaxis.ticktext': ticktext
+		});
+	}
+
+	function updateFptAxisRange(range: [number, number]) {
+		if (!plotContainer || !PlotlyLib || !fptTrackVisible || !fptOverlayResult) return;
+		const nextX = computeFptTrackXRange(
+			fptOverlayResult,
+			fptTrackMode,
+			range,
+			effectiveDepthIndex,
+			mdToTvdss,
+			tvdssToMd,
+			fptOverlayScope === 'well' ? workbench.wellId : null
+		);
+		PlotlyLib.relayout(plotContainer, {
+			'xaxis9.range': nextX
 		});
 	}
 	// Depth index mode ('MD' vs 'TVDSS') and dual-depth track display
@@ -182,11 +265,19 @@
 	);
 
 	let showDualDepth = $derived(hasTvdss && showTvdssTrack);
-	let depthGutterWidth = $derived(showDualDepth ? 116 : 56);
+	let showZoneColumn = $derived(wellData.tops.length > 0);
+	let showPerfColumn = $derived(
+		wellData.perforations.some((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
+	);
+	let depthTrackWidth = $derived(showDualDepth ? DUAL_DEPTH_WIDTH : SINGLE_DEPTH_WIDTH);
+	let zoneTrackWidth = $derived(showZoneColumn ? ZONE_COLUMN_WIDTH : 0);
+	let perfTrackWidth = $derived(showPerfColumn ? PERF_COLUMN_WIDTH : 0);
+	let depthGutterWidth = $derived(depthTrackWidth + zoneTrackWidth + perfTrackWidth);
 
-	// Track actual Plotly plot area left/right insets for pixel-accurate header & overlay alignment
-	let plotAreaLeft = $state(56);
+	// Track actual Plotly plot area left/right/height insets for pixel-accurate header & overlay alignment
+	let plotAreaLeft = $state(SINGLE_DEPTH_WIDTH);
 	let plotAreaRight = $state(8);
+	let plotAreaHeight = $state(600);
 
 	$effect(() => {
 		plotAreaLeft = depthGutterWidth;
@@ -199,8 +290,17 @@
 		if (size && typeof size.l === 'number' && typeof size.w === 'number') {
 			plotAreaLeft = size.l;
 			plotAreaRight = Math.max(0, plotContainer.clientWidth - (size.l + size.w));
+			if (typeof size.h === 'number' && size.h > 0) {
+				plotAreaHeight = size.h;
+			}
 		} else {
 			plotAreaLeft = depthGutterWidth;
+			if (plotContainer.clientHeight > 0) {
+				plotAreaHeight = Math.max(
+					100,
+					plotContainer.clientHeight - PLOT_MARGIN.t - PLOT_MARGIN.b
+				);
+			}
 		}
 	}
 
@@ -231,10 +331,107 @@
 	let showTsOverlay = $state(true);
 	let showDtc = $state(true);
 	let showSpectralGr = $state(true);
+	let showSp = $state(true);
 	let showToc = $state(true);
+	let showFluidInPore = $state(true);
 	let showEnvCorrections = $state(true);
 	let showMobility = $state(true);
-	let showTopLabels = $state(true);
+	let showFptTrack = $state(true);
+	let fptTrackMode = $state<FptTrackMode>('excess');
+	let fptOverlayScope = $state<FptOverlayScope>('well');
+	let showFptContacts = $state(true);
+	let fptOverlayResult = $state<FptResult | null>(null);
+	let fptOverlayLoading = $state(false);
+
+	let projectHasAnyFpt = $derived(
+		wellData.pressureTests.length > 0 ||
+			projectData.wells.some((w: any) => Number(w?.pressure_test_count ?? 0) > 0)
+	);
+	let fptTrackVisible = $derived(
+		showFptTrack &&
+			(wellData.pressureTests.length > 0 ||
+				(fptOverlayScope === 'field' && (fptOverlayResult?.points?.length ?? 0) > 0))
+	);
+
+	// Conditional Mud Gas (Haworth 1985) track beside Saturation (auto-shown when C1-C3 logs or PDF peaks exist)
+	let showMudGasTrack = $state(true);
+	let mudGasTrackMode = $state<MudGasTrackMode>('flag');
+	let mudGasCurveUnits = $derived.by(() => extractCurveUnitsFromHeader(wellData.header));
+	let mudGasDetection = $derived.by(() =>
+		resolveMudGasCurves(wellData.curves, mudGasCurveUnits)
+	);
+	let hasAncillaryMudGasPeaks = $derived(
+		(wellData.mudGasPeaks || []).some(
+			(p) => Number.isFinite(p.depth) && p.c1 != null && p.c2 != null && p.c3 != null
+		)
+	);
+	let hasAnyMudGas = $derived(mudGasDetection.available || hasAncillaryMudGasPeaks);
+	let mudGasTrackVisible = $derived(showMudGasTrack && hasAnyMudGas);
+	let mudGasAnalysis = $derived.by(() => {
+		if (!mudGasDetection.available) return null;
+		return computeHaworthGasAnalysis(wellData.curves, wellData.visibleIndices, {
+			minTotalGas: workbench.saturationParams.mudGasMinTotal ?? 0,
+			curveUnits: mudGasCurveUnits
+		});
+	});
+	let hasObmHoleSection = $derived(
+		(wellData.holeSections || []).some((sec) => {
+			const mt = String(sec.mud_type ?? '').trim().toUpperCase();
+			return mt === 'OBM' || mt === 'SBM';
+		})
+	);
+
+	let trackLayout = $derived(getTrackLayout(fptTrackVisible, mudGasTrackVisible));
+
+	let fptOverlaySeq = 0;
+	$effect(() => {
+		const pid = workbench.projectId;
+		const wellId = workbench.wellId;
+		const ptCount = wellData.pressureTests.length;
+		const du = depthDisplay.unit;
+		const scope = fptOverlayScope;
+		const rev = fpt.overlayRevision;
+		const _modParams = projectData.projectModuleParams;
+		const enabled = showFptTrack;
+		void rev;
+		void _modParams;
+
+		if (!pid || !enabled || (scope === 'well' && ptCount === 0)) {
+			fptOverlaySeq++;
+			fptOverlayResult = null;
+			fptOverlayLoading = false;
+			return;
+		}
+		const seq = ++fptOverlaySeq;
+		fptOverlayLoading = true;
+		untrack(() => {
+			void fpt.fetchOverlayAnalysis(wellId, scope, du).then((res) => {
+				if (seq !== fptOverlaySeq) return;
+				fptOverlayResult = res;
+				fptOverlayLoading = false;
+			});
+		});
+	});
+
+	let fptXRangeDisplay = $derived.by<[number, number]>(() => {
+		if (!fptOverlayResult) {
+			return fptTrackMode === 'excess' ? [-100, 100] : [0, 5000];
+		}
+		return computeFptTrackXRange(
+			fptOverlayResult,
+			fptTrackMode,
+			yRange,
+			effectiveDepthIndex,
+			mdToTvdss,
+			tvdssToMd,
+			fptOverlayScope === 'well' ? workbench.wellId : null
+		);
+	});
+	let rhobScale = $state<RhobScalePreset>('standard');
+	let activeRhobScale = $derived(RHOB_SCALES[rhobScale]);
+	function toggleRhobScale() {
+		rhobScale = rhobScale === 'standard' ? 'unconsolidated' : 'standard';
+	}
 	let showInspectionLine = $state(false);
 	let isInspectionLocked = $state(false);
 	let lockedDepth = $state<number | null>(null);
@@ -268,56 +465,142 @@
 	});
 
 	let activeOverridesCount = $derived(
-		(workbench.saturationParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		).length
+		workbench.saturationParams.bypassManualOverrides
+			? 0
+			: (workbench.saturationParams.manualOverrides ?? []).filter(
+					(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
+				).length
 	);
 	let hasActiveOverrides = $derived(activeOverridesCount > 0);
 
 	let activeLithoOverridesCount = $derived(
-		(workbench.lithoParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		).length
+		workbench.lithoParams.bypassManualOverrides
+			? 0
+			: (workbench.lithoParams.manualOverrides ?? []).filter(
+					(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
+				).length
 	);
 	let hasActiveLithoOverrides = $derived(activeLithoOverridesCount > 0);
 
-	let currentDepthOverride = $derived.by(() => {
-		if (activeInspectionDepth === null) return null;
-		const overrides = (workbench.saturationParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		);
-		const d = activeInspectionDepth;
-		return (
-			overrides.find(
-				(o) => d >= Math.min(o.top, o.bottom) && d <= Math.max(o.top, o.bottom)
-			) ?? null
-		);
-	});
+	let currentDepthOverride = $derived.by(() =>
+		findActiveOverrideAtDepth(
+			workbench.saturationParams.manualOverrides,
+			activeInspectionDepth,
+			workbench.saturationParams.bypassManualOverrides
+		)
+	);
 
-	let currentDepthLithoOverride = $derived.by(() => {
-		if (activeInspectionDepth === null) return null;
-		const overrides = (workbench.lithoParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		);
-		const d = activeInspectionDepth;
-		return (
-			overrides.find(
-				(o) => d >= Math.min(o.top, o.bottom) && d <= Math.max(o.top, o.bottom)
-			) ?? null
-		);
-	});
+	let currentDepthLithoOverride = $derived.by(() =>
+		findActiveOverrideAtDepth(
+			workbench.lithoParams.manualOverrides,
+			activeInspectionDepth,
+			workbench.lithoParams.bypassManualOverrides
+		)
+	);
 
 	const DTC_ALIASES = ['DTC', 'DT', 'DTCO', 'AC', 'DT4P'] as const;
+	const RT_ALIASES = [
+		'RT',
+		'RD',
+		'RDEP',
+		'RDEEP',
+		'LLD',
+		'RILD',
+		'ILD',
+		'AT90',
+		'AF90',
+		'AHT90',
+		'HRLT',
+		'HRLD',
+		'RESD',
+		'RLA5'
+	] as const;
+	const RM_ALIASES = [
+		'RM',
+		'RMED',
+		'RILM',
+		'ILM',
+		'LLM',
+		'LL8',
+		'M2R6',
+		'AT60',
+		'AT30',
+		'AHT60',
+		'AHT30',
+		'RLA3',
+		'RLA4',
+		'RESM'
+	] as const;
+	const RS_ALIASES = [
+		'RS',
+		'RSHAL',
+		'RSHA',
+		'LLS',
+		'SFL',
+		'RLL3',
+		'RLA1',
+		'AT10',
+		'AHT10',
+		'AT20',
+		'AHT20',
+		'RESS'
+	] as const;
+	const RXO_ALIASES = ['RXO', 'RXOZ', 'MSFL', 'RMLL', 'MLL', 'MCFL', 'MICRO', 'RFOC'] as const;
+	const PEF_ALIASES = ['PEF', 'PE', 'PEFZ', 'PEFA'] as const;
+	const DRHO_ALIASES = ['DRHO', 'HDRA', 'DCOR', 'RHOC'] as const;
 
-	let hasDtc = $derived.by(() => {
-		for (const mnem of DTC_ALIASES) {
+	function hasCurveData(
+		aliases: readonly string[],
+		predicate?: (v: number) => boolean
+	): boolean {
+		for (const mnem of aliases) {
 			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
+			if (
+				arr &&
+				arr.some(
+					(v) => typeof v === 'number' && Number.isFinite(v) && (!predicate || predicate(v))
+				)
+			) {
 				return true;
 			}
 		}
 		return false;
-	});
+	}
+
+	let hasCali = $derived(hasCurveData(['CALI']));
+	let hasBs = $derived(hasCurveData(['BS']));
+	let hasBadhole = $derived(hasCurveData(['BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG'], (v) => v >= 0.5));
+	let hasGr = $derived(hasCurveData(['GR']));
+	let hasRt = $derived(hasCurveData(RT_ALIASES, (v) => v > 0));
+	let hasRm = $derived(hasCurveData(RM_ALIASES, (v) => v > 0));
+	let hasRs = $derived(hasCurveData(RS_ALIASES, (v) => v > 0));
+	let hasRxo = $derived(hasCurveData(RXO_ALIASES, (v) => v > 0));
+	let hasRxoEst = $derived(hasCurveData(['RXO_EST'], (v) => v > 0));
+	let hasRhob = $derived(hasCurveData(['RHOB']));
+	let hasNphi = $derived(hasCurveData(['NPHI']));
+	let hasDtc = $derived(hasCurveData(DTC_ALIASES, (v) => v > 0));
+	let hasPef = $derived(hasCurveData(PEF_ALIASES, (v) => v >= 0));
+	let hasDrho = $derived(hasCurveData(DRHO_ALIASES));
+	let hasRhobDenCorr = $derived(
+		hasCurveData(['RHOB_DEN_CORR']) && hasCurveData(['DEN_CORR_FLAG'], (v) => v >= 0.5)
+	);
+	let hasRhobSyn = $derived(hasRhobDenCorr && hasCurveData(['RHOB_SYN']));
+	let hasPhie = $derived(hasCurveData(['PHIE']));
+	let hasCorePor = $derived(
+		hasCurveData(['CPORE', 'CORE_PORO'], (v) => v > 0) ||
+			wellData.coreSamples.some((s) => {
+				const p = Number(s.porosity ?? s.CPORE ?? s.poro);
+				return Number.isFinite(p) && p > 0;
+			})
+	);
+	let hasPermTrans = $derived(hasCurveData(['PERM_TRANS'], (v) => v > 0));
+	let hasCorePerm = $derived(
+		hasCurveData(['CPERM', 'CORE_PERM'], (v) => v > 0) ||
+			wellData.coreSamples.some((s) => {
+				const k = Number(s.permeability ?? s.CPERM ?? s.perm);
+				return Number.isFinite(k) && k > 0;
+			})
+	);
 
 	const POTA_ALIASES = [
 		'POTA',
@@ -380,6 +663,43 @@
 	});
 
 	let hasSpectralGr = $derived(hasPota || hasThor || hasUran || hasCgr);
+	const SP_ALIASES = ['SP_NORM', 'SP', 'SSP'] as const;
+	let spCurveKey = $derived.by<string | null>(() => {
+		for (const mnem of SP_ALIASES) {
+			const arr = wellData.curves[mnem];
+			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v))) {
+				return mnem;
+			}
+		}
+		return null;
+	});
+	let hasSp = $derived(spCurveKey !== null);
+	let spTrackRange = $derived.by<{ min: number; max: number }>(() => {
+		if (!spCurveKey) return { min: -160, max: 40 };
+		const arr = wellData.curves[spCurveKey];
+		if (!arr || arr.length === 0) return { min: -160, max: 40 };
+		const vis = wellData.visibleIndices;
+		const vals: number[] = [];
+		if (vis.length > 0) {
+			for (const i of vis) {
+				const v = arr[i];
+				if (typeof v === 'number' && Number.isFinite(v)) vals.push(v);
+			}
+		} else {
+			for (const v of arr) {
+				if (typeof v === 'number' && Number.isFinite(v)) vals.push(v);
+			}
+		}
+		if (vals.length === 0) return { min: -160, max: 40 };
+		vals.sort((a, b) => a - b);
+		const p01 = vals[Math.floor((vals.length - 1) * 0.01)];
+		const p99 = vals[Math.floor((vals.length - 1) * 0.99)];
+		const span = Math.max(100, (p99 - p01) * 1.25);
+		const mid = 0.5 * (p01 + p99);
+		const rLo = Math.floor((mid - 0.5 * span) / 20) * 20;
+		const rHi = Math.ceil((mid + 0.5 * span) / 20) * 20;
+		return rHi > rLo ? { min: rLo, max: rHi } : { min: -160, max: 40 };
+	});
 	let hasTocCurves = $derived.by(() => {
 		const toc = wellData.curves['TOC'];
 		const dlr = wellData.curves['DELTA_LOG_R'];
@@ -388,6 +708,24 @@
 			(dlr && dlr.some((v) => typeof v === 'number' && Number.isFinite(v)))
 		);
 	});
+	let activeModelSat = $derived(satCurvesForMethod(workbench.saturationParams.method));
+	let hasFluidCurves = $derived.by(() => {
+		void wellData.curves;
+		const hasHc = ['VOIL', 'VGAS'].some((m) =>
+			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
+		);
+		const hasSw = ['SWT', activeModelSat.sw].some((m) =>
+			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
+		);
+		return hasHc || hasSw;
+	});
+	let hasPhitCurve = $derived(
+		Boolean(wellData.curves['PHIT']?.some((v) => typeof v === 'number' && Number.isFinite(v)))
+	);
+	let hasFluidToggle = $derived(hasFluidCurves || hasPhitCurve);
+	let poroHeaderLabels = $derived(
+		[hasPhitCurve && 'PHIT', hasPhie && 'PHIE', hasCorePor && 'CORE'].filter(Boolean) as string[]
+	);
 	const ENV_CORRECTION_CURVES = [
 		'GR_ENV_CORR',
 		'RT_ENV_CORR',
@@ -399,6 +737,27 @@
 			wellData.curves[mnemonic]?.some((value) => Number.isFinite(value))
 		)
 	);
+
+	let trackHeaderHeight = $derived.by(() => {
+		const track2Rows =
+			(hasRt ? 1 : 0) +
+			(hasRm ? 1 : 0) +
+			(hasRs ? 1 : 0) +
+			(hasRxo || (showEnvCorrections && hasRxoEst) ? 1 : 0) +
+			1 +
+			(showToc && hasCurveData(['DELTA_LOG_R']) ? 1 : 0);
+		const track3Rows =
+			(hasRhob || hasRhobDenCorr ? 1 : 0) +
+			(hasRhobDenCorr ? 1 : 0) +
+			(hasNphi ? 1 : 0) +
+			(hasDtc && showDtc ? 1 : 0) +
+			(hasPef ? 1 : 0) +
+			(hasDrho ? 1 : 0);
+		const maxRows = Math.max(track2Rows, track3Rows);
+		if (maxRows >= 6) return 76;
+		if (maxRows === 5) return 68;
+		return 62;
+	});
 
 	let hasTsComputed = $derived.by(() => {
 		const vlam = wellData.curves['VSH_LAM'];
@@ -517,6 +876,35 @@
 			yRange = [newMax, newMin];
 			PlotlyLib.relayout(plotContainer, { 'yaxis.range': [newMax, newMin] });
 			workbench.targetScrollDepth = null;
+		}
+	});
+
+	// Zoom to targetScrollInterval when user locates a manual override row
+	$effect(() => {
+		const interval = workbench.targetScrollInterval;
+		if (
+			interval !== null &&
+			Number.isFinite(interval.top) &&
+			Number.isFinite(interval.bottom) &&
+			PlotlyLib &&
+			plotContainer &&
+			plotReady
+		) {
+			const rawTop = Math.min(interval.top, interval.bottom);
+			const rawBot = Math.max(interval.top, interval.bottom);
+			const tPlot = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawTop) : rawTop;
+			const bPlot = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawBot) : rawBot;
+			const lo = Math.min(tPlot, bPlot);
+			const hi = Math.max(tPlot, bPlot);
+			const pad = Math.max(10, (hi - lo) * 0.35);
+			const dr = getDefaultDepthRange();
+			const fullMin = Math.min(dr[0], dr[1]);
+			const fullMax = Math.max(dr[0], dr[1]);
+			const newMin = Math.max(fullMin, lo - pad);
+			const newMax = Math.min(fullMax, hi + pad);
+			yRange = [newMax, newMin];
+			PlotlyLib.relayout(plotContainer, { 'yaxis.range': [newMax, newMin] });
+			workbench.targetScrollInterval = null;
 		}
 	});
 
@@ -650,6 +1038,12 @@
 				continue;
 			}
 			if (
+				activeModel === 'carbonate' &&
+				!['VCLAY', 'VCALC', 'VDOLO', ...(coalEnabled ? ['VCOAL'] : [])].includes(spec.mnemonic)
+			) {
+				continue;
+			}
+			if (
 				(activeModel === 'sand_shale' ||
 					activeModel === 'vsh_nd' ||
 					activeModel === 'vsh_gr' ||
@@ -772,11 +1166,21 @@
 		hasMl: boolean;
 	} {
 		const method = projectData.drtMethod;
-		const indicatorLabel = method === 'winland' ? 'R35' : method === 'lucia' ? 'RFN' : 'FZI';
+		const indicatorLabel =
+			method === 'winland'
+				? 'R35'
+				: method === 'lucia'
+					? 'RFN'
+					: method === 'vshale'
+						? (projectData.rockTypingResult?.vsh_label ?? 'VSHALE')
+						: 'FZI';
 		const rawRf = wellData.curves['ROCK_FLAG'] ?? wellData.curves['DRT'];
 		const rawMl = wellData.curves['ROCK_FLAG_ML'];
 		const rawInd =
 			wellData.curves[indicatorLabel] ??
+			(method === 'vshale'
+				? (wellData.curves['VSHALE'] ?? wellData.curves['VCLAY'] ?? wellData.curves['VSH_GR'])
+				: undefined) ??
 			wellData.curves['FZI'] ??
 			wellData.curves['R35'] ??
 			wellData.curves['RFN'];
@@ -803,7 +1207,13 @@
 			const depthToMl = new Map<number, number>();
 			const depthToInd = new Map<number, number>();
 			const indArr =
-				method === 'winland' ? rtRes.r35 : method === 'lucia' ? rtRes.rfn : rtRes.fzi;
+				method === 'winland'
+					? rtRes.r35
+					: method === 'lucia'
+						? rtRes.rfn
+						: method === 'vshale'
+							? rtRes.vsh
+							: rtRes.fzi;
 
 			if (Array.isArray(rtRes.well_names)) {
 				for (let j = 0; j < rtRes.well_names.length; j++) {
@@ -1007,7 +1417,7 @@
 					const key = `${d.toFixed(3)}_${normP.toFixed(5)}`;
 					if (!seenPoro.has(key)) {
 						seenPoro.add(key);
-						cporeX.push(normP * 2.0);
+						cporeX.push(normP);
 						cporeY.push(d);
 						cporeCustom.push([normP, label]);
 					}
@@ -1065,7 +1475,7 @@
 				const lbl = formatLogDepth(pt.d, 2);
 				if (pt.p !== null) {
 					const normP = pt.p > 1 ? pt.p / 100 : pt.p;
-					cporeX.push(normP * 2.0);
+					cporeX.push(normP);
 					cporeY.push(pt.d);
 					cporeCustom.push([normP, lbl]);
 				}
@@ -1436,35 +1846,122 @@
 		}
 		const cali = pick('CALI');
 		const bs = pick('BS');
-		if (bs.some((v) => v !== null)) {
-			const bsDec = decimateSvg(bs);
+		const hasBsCurve = bs.some((v) => v !== null);
+		const hasCaliCurve = cali.some((v) => v !== null);
+		const bsDec = hasBsCurve ? decimateSvg(bs) : [];
+		const caliDec = hasCaliCurve ? decimateSvg(cali) : [];
+
+		// Right-half (x = 100..200) CALI vs BS shading:
+		// rose/red for washout (CALI > BS), teal for mudcake / tight hole (CALI < BS)
+		if (hasBsCurve && hasCaliCurve) {
+			const caliFill = buildCaliBsFillSeries(caliDec, bsDec, svgDepth);
+			if (caliFill.hasWashout) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'CALI_WASHOUT_BASE',
+					x: caliFill.bsX,
+					y: caliFill.y,
+					xaxis: 'x',
+					yaxis: 'y',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'CALI_WASHOUT',
+					x: caliFill.washoutX,
+					y: caliFill.y,
+					xaxis: 'x',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(239, 68, 68, 0.30)',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+			}
+			if (caliFill.hasMudcake) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'CALI_MUDCAKE_BASE',
+					x: caliFill.bsX,
+					y: caliFill.y,
+					xaxis: 'x',
+					yaxis: 'y',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'CALI_MUDCAKE',
+					x: caliFill.mudcakeX,
+					y: caliFill.y,
+					xaxis: 'x',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(13, 148, 136, 0.28)',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+			}
+		}
+
+		if (hasBsCurve) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
 				name: 'BS',
-				x: bsDec.map((v) => (v !== null ? (v - 6) * 20 : null)),
+				x: bsDec.map((v) => caliInToTrack1X(v)),
 				customdata: bsDec,
 				y: svgDepth,
 				xaxis: 'x',
 				yaxis: 'y',
-				line: { color: '#64748B', width: 1.0, dash: '4px,2px' },
+				line: { color: '#475569', width: 1.05, dash: '4px,2px' },
 				hovertemplate: 'BS: %{customdata:.2f} in<extra></extra>'
 			});
 		}
-		if (cali.length) {
-			const caliDec = decimateSvg(cali);
+		if (hasCaliCurve) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
 				name: 'CALI',
-				x: caliDec.map((v) => (v !== null ? (v - 6) * 20 : null)), // normalized onto 0-200 track (6-16 in)
+				x: caliDec.map((v) => caliInToTrack1X(v)), // mapped onto right half 100-200 (6-16 in)
 				customdata: caliDec,
 				y: svgDepth,
 				xaxis: 'x',
 				yaxis: 'y',
-				line: { color: PETRO_COLORS.cali, width: 1.1, dash: 'dot' },
+				line: { color: '#1E293B', width: 1.15 },
 				hovertemplate: 'CALI: %{customdata:.2f} in<extra></extra>'
 			});
+		}
+		if (hasSp && showSp && spCurveKey) {
+			const spArr = pick(spCurveKey);
+			if (spArr.some((v) => v !== null)) {
+				const spDec = decimateSvg(spArr);
+				const { min: spLo, max: spHi } = spTrackRange;
+				const spSpan = Math.max(1e-6, spHi - spLo);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: spCurveKey === 'SP_NORM' ? 'SP_NORM' : 'SP',
+					x: spDec.map((v) =>
+						v !== null ? Math.max(0, Math.min(200, ((v - spLo) / spSpan) * 200)) : null
+					),
+					customdata: spDec,
+					y: svgDepth,
+					xaxis: 'x',
+					yaxis: 'y',
+					line: { color: PETRO_COLORS.sp, width: 1.25, dash: 'dash' },
+					hovertemplate: `${spCurveKey === 'SP_NORM' ? 'SP (detrended)' : 'SP'}: %{customdata:.1f} mV<extra></extra>`
+				});
+			}
 		}
 		const badholeArr =
 			pick('BADHOLE').length > 0
@@ -1514,37 +2011,50 @@
 		}
 
 		// Track 2 (xaxis2): Resistivity (Log 0.2 - 2000 ohm.m)
-		// Industry standard: Deep (RT, solid red), Medium (RM, dashed blue), Shallow (RS, dotted teal)
+		// Industry standard 4-curve radial array:
+		// Deep (RT, solid red), Medium (RM, dashed blue), Shallow (RS, dotted teal), Flushed-Zone (RXO, dash-dot amber)
 		const resistivitySpecs: Array<{
 			primary: string;
-			aliases: string[];
+			aliases: readonly string[];
 			color: string;
 			dash: string;
 			width: number;
 		}> = [
 			{
 				primary: 'RT',
-				aliases: ['RD', 'RDEP', 'RDEEP', 'LLD', 'RILD'],
+				aliases: RT_ALIASES.slice(1),
 				color: PETRO_COLORS.rt,
 				dash: 'solid',
 				width: 1.4
 			},
 			{
 				primary: 'RM',
-				aliases: ['RMED', 'RILM', 'ILM', 'LLM', 'LL8', 'M2R6'],
+				aliases: RM_ALIASES.slice(1),
 				color: PETRO_COLORS.rm,
 				dash: '4px,2px',
 				width: 1.3
 			},
 			{
 				primary: 'RS',
-				aliases: ['RSHAL', 'RSHA', 'RXO', 'RXOZ', 'MSFL', 'RMLL', 'RFOC', 'SFL', 'LLS'],
+				aliases: RS_ALIASES.slice(1),
 				color: PETRO_COLORS.rs,
 				dash: 'dot',
+				width: 1.25
+			},
+			{
+				primary: 'RXO',
+				aliases: RXO_ALIASES.slice(1),
+				color: PETRO_COLORS.rxo,
+				dash: 'dashdot',
 				width: 1.25
 			}
 		];
 
+		const resolvedRes: Array<{
+			spec: (typeof resistivitySpecs)[number];
+			activeMnem: string;
+			arr: Array<number | null>;
+		}> = [];
 		for (const spec of resistivitySpecs) {
 			let activeMnem = spec.primary;
 			let arr = pick(spec.primary);
@@ -1559,21 +2069,46 @@
 				}
 			}
 			if (arr.some((v) => v !== null && v > 0)) {
-				const dimForTs = tsOverlayActive && spec.primary !== 'RT';
-				const arrDec = decimateSvg(arr);
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: activeMnem,
-					x: arrDec.map((v) => (v !== null && v > 0 ? v : null)),
-					y: svgDepth,
-					xaxis: 'x2',
-					yaxis: 'y',
-					opacity: dimForTs ? 0.22 : 1.0,
-					line: { color: spec.color, width: spec.width, dash: spec.dash },
-					hovertemplate: `${activeMnem}: %{x:.2f} ohm.m<extra></extra>`
-				});
+				resolvedRes.push({ spec, activeMnem, arr });
 			}
+		}
+
+		// Deduplicate legacy alias copies where RS was cloned identically from RXO
+		const rxoEntry = resolvedRes.find((r) => r.spec.primary === 'RXO');
+		for (const item of resolvedRes) {
+			if (item.spec.primary === 'RS' && rxoEntry) {
+				let same = true;
+				let compared = 0;
+				for (let k = 0; k < item.arr.length; k++) {
+					const a = item.arr[k];
+					const b = rxoEntry.arr[k];
+					if (a !== null && b !== null) {
+						compared++;
+						if (Math.abs(a - b) > 1e-6 * Math.max(1, Math.abs(a))) {
+							same = false;
+							break;
+						}
+					} else if (a !== b) {
+						same = false;
+						break;
+					}
+				}
+				if (same && compared > 0) continue;
+			}
+			const dimForTs = tsOverlayActive && item.spec.primary !== 'RT';
+			const arrDec = decimateSvg(item.arr);
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: item.activeMnem,
+				x: arrDec.map((v) => (v !== null && v > 0 ? v : null)),
+				y: svgDepth,
+				xaxis: 'x2',
+				yaxis: 'y',
+				opacity: dimForTs ? 0.22 : 1.0,
+				line: { color: item.spec.color, width: item.spec.width, dash: item.spec.dash },
+				hovertemplate: `${item.activeMnem}: %{x:.2f} ohm.m<extra></extra>`
+			});
 		}
 
 		const rtEnvCorr = pick('RT_ENV_CORR');
@@ -1588,6 +2123,22 @@
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.rt, width: 1.7, dash: 'dash' },
 				hovertemplate: 'RT_ENV_CORR: %{x:.2f} ohm.m<extra></extra>'
+			});
+		}
+
+		const rxoEst = pick('RXO_EST');
+		if (showEnvCorrections && rxoEst.some((v) => v !== null && v > 0)) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'RXO_EST',
+				x: decimateSvg(rxoEst).map((v) => (v !== null && v > 0 ? v : null)),
+				y: svgDepth,
+				xaxis: 'x2',
+				yaxis: 'y',
+				opacity: tsOverlayActive ? 0.22 : 0.9,
+				line: { color: PETRO_COLORS.rxoEst, width: 1.35, dash: '3px,2px' },
+				hovertemplate: 'RXO_EST: %{x:.2f} ohm.m<extra></extra>'
 			});
 		}
 
@@ -1678,7 +2229,7 @@
 		}
 		let pef = pick('PEF');
 		if (!pef.some((v) => v !== null && v >= 0)) {
-			for (const alias of ['PE', 'PEFZ', 'PEFA']) {
+			for (const alias of PEF_ALIASES.slice(1)) {
 				const alt = pick(alias);
 				if (alt.some((v) => v !== null && v >= 0)) {
 					pef = alt;
@@ -1688,7 +2239,7 @@
 		}
 		let drho = pick('DRHO');
 		if (!drho.some((v) => v !== null)) {
-			for (const alias of ['HDRA', 'DCOR', 'RHOC']) {
+			for (const alias of DRHO_ALIASES.slice(1)) {
 				const alt = pick(alias);
 				if (alt.some((v) => v !== null)) {
 					drho = alt;
@@ -1696,9 +2247,7 @@
 				}
 			}
 		}
-		const rhobAsNphi = rhob.map((r) =>
-			r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
-		);
+		const rhobAsNphi = rhob.map((r) => rhobToTrack3X(r, rhobScale));
 		const dtcAsNphi = dtc.map((v) =>
 			v !== null && v > 0 ? 0.45 - ((140 - v) / (140 - 40)) * 0.6 : null
 		);
@@ -1865,9 +2414,7 @@
 			});
 		}
 		if (showEnvCorrections && rhobEnvCorr.some((v) => v !== null)) {
-			const rhobEnvAsNphi = rhobEnvCorr.map((r) =>
-				r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
-			);
+			const rhobEnvAsNphi = rhobEnvCorr.map((r) => rhobToTrack3X(r, rhobScale));
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
@@ -1888,9 +2435,7 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'RHOB_ENH',
-				x: rhobEnhDec.map((r) =>
-					r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
-				),
+				x: rhobEnhDec.map((r) => rhobToTrack3X(r, rhobScale)),
 				customdata: rhobEnhDec,
 				y: svgDepth,
 				xaxis: 'x3',
@@ -1935,9 +2480,7 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'RHOB_HC',
-					x: rhobHcDec.map((r) =>
-						r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
-					),
+					x: rhobHcDec.map((r) => rhobToTrack3X(r, rhobScale)),
 					customdata: rhobHcDec,
 					y: svgDepth,
 					xaxis: 'x3',
@@ -1947,8 +2490,45 @@
 				});
 			}
 		}
+		// Overlay badhole-reconstructed RHOB_DEN_CORR and continuous RHOB_SYN QC curve on Track 3 when present
+		const rhobDenCorr = pick('RHOB_DEN_CORR');
+		const denCorrFlag = pick('DEN_CORR_FLAG');
+		if (
+			rhobDenCorr.some((v) => v !== null) &&
+			denCorrFlag.some((v) => v !== null && v >= 0.5)
+		) {
+			const rhobSyn = pick('RHOB_SYN');
+			if (rhobSyn.some((v) => v !== null)) {
+				const rhobSynDec = decimateSvg(rhobSyn);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RHOB_SYN',
+					x: rhobSynDec.map((r) => rhobToTrack3X(r, rhobScale)),
+					customdata: rhobSynDec,
+					y: svgDepth,
+					xaxis: 'x3',
+					yaxis: 'y',
+					line: { color: 'rgba(217, 119, 6, 0.45)', width: 1.0, dash: 'dot' },
+					hovertemplate: 'RHOB_SYN (QC): %{customdata:.3f} g/cc<extra></extra>'
+				});
+			}
+			const rhobDenDec = decimateSvg(rhobDenCorr);
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'RHOB_DEN_CORR',
+				x: rhobDenDec.map((r) => rhobToTrack3X(r, rhobScale)),
+				customdata: rhobDenDec,
+				y: svgDepth,
+				xaxis: 'x3',
+				yaxis: 'y',
+				line: { color: '#D97706', width: 1.35, dash: '4px,2px' },
+				hovertemplate: 'RHOB_DEN_CORR: %{customdata:.3f} g/cc<extra></extra>'
+			});
+		}
 
-		// Track 4 (xaxis4): Evaluated Lithology & Porosity (stacked mineral volumes + PHIT + CPORE)
+		// Track 4 (xaxis4): Evaluated Lithology (stacked mineral volumes, 0 -> 1 v/v matrix)
 		const phit = pick('PHIT');
 		const phitConstructed = pick('PHIT_CONSTRUCTED');
 		const phie = pick('PHIE');
@@ -1956,7 +2536,15 @@
 		const lithoToPlot = activeLithoSpecs;
 		if (lithoToPlot.length > 0) {
 			const rawLithArrs = lithoToPlot.map(({ arr }) => decimateSvg(arr));
-			const decLithArrs = scaleLithologyForPlot(rawLithArrs, decimateSvg(phit));
+			const decPhitForLitho = decimateSvg(phit);
+			const includePoreInLitho =
+				showFluidInPore &&
+				decPhitForLitho.some((v) => v !== null && Number.isFinite(v));
+			const decLithArrs = scaleLithologyForPlot(
+				rawLithArrs,
+				decPhitForLitho,
+				includePoreInLitho
+			);
 			const hasLithAt = (idx: number) =>
 				idx >= 0 &&
 				idx < svgDepth.length &&
@@ -2032,12 +2620,16 @@
 					mode: 'lines',
 					name: spec.mnemonic,
 					x: svgDepth.map((_, i) => (hasLithAt(i) ? nextStrokeCum[i] : null)),
-					customdata: rawArr,
+					customdata: includePoreInLitho
+						? decArr.map((bulk, i) => [bulk, rawArr[i]])
+						: decArr,
 					y: svgDepth,
 					xaxis: 'x4',
 					yaxis: 'y',
 					line: { color: spec.strokeHex, width: 0.9 },
-					hovertemplate: `${spec.mnemonic} (${spec.shortLabel}): %{customdata:.3f} v/v<extra></extra>`
+					hovertemplate: includePoreInLitho
+						? `${spec.mnemonic} (${spec.shortLabel}): %{customdata[0]:.3f} v/v bulk (%{customdata[1]:.3f} matrix)<extra></extra>`
+						: `${spec.mnemonic} (${spec.shortLabel}): %{customdata:.3f} v/v (matrix)<extra></extra>`
 				});
 
 				cumFillVol = nextFillCum;
@@ -2047,9 +2639,111 @@
 			traces.push(...strokeTraces);
 		}
 
-		// Scale porosity curves (0 -> 0.5 v/v) onto Track 4's [0, 1] x-axis for 2x contrast while keeping customdata in true v/v
-		const scalePoro = (arr: (number | null)[]): (number | null)[] =>
-			arr.map((v) => (v !== null && Number.isFinite(v) ? v * 2.0 : null));
+		// Pore fluids stacked on top of the mineral matrix so the lithology track reads
+		// as "matrix + hydrocarbon + water = 1 v/v". VOIL / VGAS are bulk v/v volumes
+		// (already PHIT x (1 - Sw)), so they are drawn as-is; water is the residual
+		// pore volume PHIT x Sw and is stacked last.
+		const hydrocarbonCurves = ['VOIL', 'VGAS'] as const;
+		const hydrocarbonArrs = hydrocarbonCurves.map((m) => pick(m));
+		const decPhitForFluid = decimateSvg(phit);
+		// Water band = PHIT x SWT (total basis). SWE is never substituted here because PHIT x SWE is invalid.
+		const swArr = pick('SWT');
+		const decSw = decimateSvg(swArr);
+		const hasFluidData =
+			hydrocarbonArrs.some((arr) => arr.some((v) => v !== null)) ||
+			swArr.some((v) => v !== null);
+		if (showFluidInPore && hasFluidData) {
+			// Water band = PHIT x Sw (residual pore volume).
+			const waterArr: (number | null)[] = decPhitForFluid.map((phi, i) => {
+				const sw = decSw[i];
+				return phi !== null && sw !== null && Number.isFinite(sw) ? phi * sw : null;
+			});
+			const decHydrocarbonArrs = hydrocarbonArrs.map((arr) => decimateSvg(arr));
+			const stack = stackFluidPoreVolumes(decHydrocarbonArrs, decPhitForFluid, waterArr);
+			const bandNames = [...hydrocarbonCurves, 'VWATER'];
+			const bandRgba: Record<string, string> = {
+				VOIL: 'rgba(22, 163, 74, 0.55)',
+				VGAS: 'rgba(220, 38, 38, 0.55)',
+				VWATER: 'rgba(56, 189, 248, 0.32)'
+			};
+
+			// Zero-pinch the fluid stack onto the same depth grid as the mineral fills so
+			// 'tonexty' fills never bridge a null interval.
+			const fluidDepth: number[] = [];
+			const fluidBase: number[] = [];
+			const fluidTops: number[][] = bandNames.map(() => []);
+			const hasFluidAt = (idx: number) =>
+				idx >= 0 &&
+				idx < svgDepth.length &&
+				stack.base[idx] !== null &&
+				Number.isFinite(stack.base[idx]!);
+
+			for (let i = 0; i < svgDepth.length; i++) {
+				const d = svgDepth[i];
+				if (hasFluidAt(i)) {
+					const b = stack.base[i]!;
+					if (!hasFluidAt(i - 1)) {
+						fluidDepth.push(d);
+						fluidBase.push(b);
+						for (const arr of fluidTops) arr.push(b);
+					}
+					fluidDepth.push(d);
+					fluidBase.push(b);
+					for (let f = 0; f < bandNames.length; f++) {
+						const t = stack.tops[f][i];
+						fluidTops[f].push(t !== null && Number.isFinite(t) ? t : b);
+					}
+					if (!hasFluidAt(i + 1)) {
+						fluidDepth.push(d);
+						fluidBase.push(b);
+						for (const arr of fluidTops) arr.push(b);
+					}
+				} else {
+					const prev = fluidBase.length ? fluidBase[fluidBase.length - 1] : 0;
+					fluidDepth.push(d);
+					fluidBase.push(prev);
+					for (const arr of fluidTops) arr.push(prev);
+				}
+			}
+
+			// Invisible base line at the matrix top; the first fluid fill stacks against it.
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'FLUID_BASE',
+				x: fluidBase,
+				y: fluidDepth,
+				xaxis: 'x4',
+				yaxis: 'y',
+				line: { width: 0, color: 'rgba(0,0,0,0)' },
+				hoverinfo: 'skip',
+				showlegend: false
+			});
+
+			for (let f = 0; f < bandNames.length; f++) {
+				const mnemonic = bandNames[f];
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${mnemonic}_PORE_FILL`,
+					x: fluidTops[f],
+					y: fluidDepth,
+					xaxis: 'x4',
+					yaxis: 'y',
+					// 'tonexty' fills back to the previous trace (matrix top, then each fluid band),
+					// so the stack reads as matrix -> oil -> gas -> water without gaps.
+					fill: 'tonexty',
+					fillcolor: bandRgba[mnemonic],
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+			}
+		}
+
+		// Track 5 (xaxis5): porosity in true v/v on its own 0 -> 0.5 axis.
+		// customdata always carries the true v/v value for hover precision.
+		const poroTrackX = (arr: (number | null)[]): (number | null)[] => arr;
 
 		if (phit.some((v) => v !== null)) {
 			const phitDec = decimateSvg(phit);
@@ -2057,10 +2751,10 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIT',
-				x: scalePoro(phitDec),
+				x: poroTrackX(phitDec),
 				customdata: phitDec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.phit, width: 1.6 },
 				hovertemplate: 'PHIT: %{customdata:.3f} v/v<extra></extra>'
@@ -2076,10 +2770,10 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIT_CONSTRUCTED',
-				x: scalePoro(phitConstructedDec),
+				x: poroTrackX(phitConstructedDec),
 				customdata: phitConstructedDec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: 'rgba(71, 85, 105, 0.72)', width: 1.2, dash: '5px,3px' },
 				hovertemplate: 'PHIT (constructed): %{customdata:.3f} v/v<extra></extra>'
@@ -2090,14 +2784,14 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'PHIE (QC)',
-				x: scalePoro(phieDec),
+				name: 'PHIE',
+				x: poroTrackX(phieDec),
 				customdata: phieDec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.phie, width: 1.2, dash: '4px,3px' },
-				hovertemplate: 'PHIE (QC): %{customdata:.3f} v/v<extra></extra>'
+				hovertemplate: 'PHIE: %{customdata:.3f} v/v<extra></extra>'
 			});
 		}
 
@@ -2114,7 +2808,7 @@
 							Number.isFinite(p) &&
 							ps !== null &&
 							Number.isFinite(ps)
-							? p * 2.0
+							? p
 							: null;
 					});
 					const upliftTopRaw = svgDepth.map((_, i) => {
@@ -2124,7 +2818,7 @@
 							Number.isFinite(p) &&
 							ps !== null &&
 							Number.isFinite(ps)
-							? Math.max(p, ps) * 2.0
+							? Math.max(p, ps)
 							: null;
 					});
 					const upliftPinched = buildPairPinchedFill(
@@ -2139,7 +2833,7 @@
 						name: 'PHIT_SAND_BASE',
 						x: upliftPinched.baseX,
 						y: upliftPinched.y,
-						xaxis: 'x4',
+						xaxis: 'x5',
 						yaxis: 'y',
 						line: { width: 0, color: 'rgba(0,0,0,0)' },
 						hoverinfo: 'skip',
@@ -2151,7 +2845,7 @@
 						name: 'PHIT_SAND_UPLIFT',
 						x: upliftPinched.topX,
 						y: upliftPinched.y,
-						xaxis: 'x4',
+						xaxis: 'x5',
 						yaxis: 'y',
 						fill: 'tonextx',
 						fillcolor: 'rgba(4, 120, 87, 0.32)',
@@ -2164,10 +2858,10 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'PHIT_SAND',
-					x: scalePoro(psandFill),
+					x: poroTrackX(psandFill),
 					customdata: psandFill,
 					y: svgDepth,
-					xaxis: 'x4',
+					xaxis: 'x5',
 					yaxis: 'y',
 					line: { color: PETRO_COLORS.phitSand, width: 2.2, dash: '6px,3px' },
 					hovertemplate: 'PHIT_SAND (TS): %{customdata:.3f} v/v<extra></extra>'
@@ -2175,7 +2869,7 @@
 			}
 		}
 
-		// Upscaled blocked porosity & P10/P90 uncertainty on Track 4 (scaled 0 -> 0.5)
+		// Upscaled blocked porosity & P10/P90 uncertainty on Track 5 (true v/v)
 		const phitBlk = pick('PHIT_BLK');
 		if (phitBlk.some((v) => v !== null)) {
 			const phitBlkDec = decimateSvg(phitBlk);
@@ -2183,10 +2877,10 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIT_BLK',
-				x: scalePoro(phitBlkDec),
+				x: poroTrackX(phitBlkDec),
 				customdata: phitBlkDec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
 				hovertemplate: 'PHIT_BLK: %{customdata:.3f} v/v<extra></extra>'
@@ -2201,10 +2895,10 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIT_P10',
-				x: scalePoro(phitP10Dec),
+				x: poroTrackX(phitP10Dec),
 				customdata: phitP10Dec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
 				hovertemplate: 'PHIT P10: %{customdata:.3f}<extra></extra>'
@@ -2213,17 +2907,45 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PHIT_P90',
-				x: scalePoro(phitP90Dec),
+				x: poroTrackX(phitP90Dec),
 				customdata: phitP90Dec,
 				y: svgDepth,
-				xaxis: 'x4',
+				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
 				hovertemplate: 'PHIT P90: %{customdata:.3f}<extra></extra>'
 			});
 		}
 
-		// Track 4: Total Organic Carbon (TOC wt%, scaled 0 -> 10 wt% across [0, 1] for visual overlay)
+		// Core porosity plugs plotted on the porosity axis (true v/v, same 0 -> 0.5 scale).
+		const { cporeX, cporeY, cporeCustom, cpermX, cpermY, cpermCustom } = buildCoreMarkerData(
+			indices,
+			plotDepthsAll
+		);
+		if (cporeX.length > 0) {
+			cporeTraceIdx = traces.length;
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: 'CPORE',
+				x: cporeX,
+				customdata: cporeCustom,
+				y: cporeY,
+				xaxis: 'x5',
+				yaxis: 'y',
+				marker: {
+					color: PETRO_COLORS.core,
+					size: 6,
+					symbol: 'circle',
+					line: { color: '#FFFFFF', width: 0.9 }
+				},
+				hovertemplate:
+					'Core Poro: %{customdata[0]:.3f} v/v (%{customdata[1]})<extra></extra>'
+			});
+		}
+
+		// Track 4 (xaxis4): Total Organic Carbon (TOC wt%, scaled 0 -> 10 wt% across [0, 1]).
+		// TOC stays on the lithology axis: it is a kerogen/matrix overlay, not a v/v porosity curve.
 		const tocVals = pick('TOC');
 		if (showToc && tocVals.some((v) => v !== null)) {
 			const tocDec = decimateSvg(tocVals);
@@ -2245,34 +2967,7 @@
 			});
 		}
 
-		// Core Porosity & Core Permeability discrete points (filtered to non-null finite plugs)
-		const { cporeX, cporeY, cporeCustom, cpermX, cpermY, cpermCustom } = buildCoreMarkerData(
-			indices,
-			plotDepthsAll
-		);
-		if (cporeX.length > 0) {
-			cporeTraceIdx = traces.length;
-			traces.push({
-				type: 'scatter',
-				mode: 'markers',
-				name: 'CPORE',
-				x: cporeX,
-				customdata: cporeCustom,
-				y: cporeY,
-				xaxis: 'x4',
-				yaxis: 'y',
-				marker: {
-					color: PETRO_COLORS.core,
-					size: 6,
-					symbol: 'circle',
-					line: { color: '#FFFFFF', width: 0.9 }
-				},
-				hovertemplate:
-					'Core Poro: %{customdata[0]:.3f} v/v (%{customdata[1]})<extra></extra>'
-			});
-		}
-
-		// Track 5 (xaxis5): Permeability (Log 0.01 - 10000 mD) + PERM_TRANS + PERM_BLK + CPERM points
+		// Track 6 (xaxis6): Permeability (Log 0.01 - 10000 mD) + PERM_TRANS + PERM_BLK + CPERM points
 		const perm = pick('PERM');
 		if (perm.some((v) => v !== null && v > 0)) {
 			const permDec = decimateSvg(perm);
@@ -2282,7 +2977,7 @@
 				name: 'PERM',
 				x: permDec.map((v) => (v !== null && v > 0 ? v : null)),
 				y: svgDepth,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.perm, width: 1.5 },
 				hovertemplate: 'PERM: %{x:.2f} mD<extra></extra>'
@@ -2320,7 +3015,7 @@
 				name: 'PERM_TRANS',
 				x: permTransDec.map((v) => (v !== null && v > 0 ? v : null)),
 				y: svgDepth,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				line: { color: '#7C3AED', width: 1.6, dash: '4px,2px' },
 				hovertemplate: 'PERM_TRANS: %{x:.2f} mD<extra></extra>'
@@ -2337,7 +3032,7 @@
 				name: 'PERM_P10',
 				x: permP10Dec.map((v) => (v !== null && v > 0 ? v : null)),
 				y: svgDepth,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				line: { color: '#D97706', width: 1.0, dash: 'dot' },
 				hovertemplate: 'PERM P10: %{x:.2f} mD<extra></extra>'
@@ -2348,7 +3043,7 @@
 				name: 'PERM_P90',
 				x: permP90Dec.map((v) => (v !== null && v > 0 ? v : null)),
 				y: svgDepth,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				line: { color: '#D97706', width: 1.0, dash: 'dot' },
 				hovertemplate: 'PERM P90: %{x:.2f} mD<extra></extra>'
@@ -2363,7 +3058,7 @@
 				name: 'PERM_BLK',
 				x: permBlkDec.map((v) => (v !== null && v > 0 ? v : null)),
 				y: svgDepth,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
 				hovertemplate: 'PERM_BLK: %{x:.2f} mD<extra></extra>'
@@ -2378,7 +3073,7 @@
 				x: cpermX,
 				customdata: cpermCustom,
 				y: cpermY,
-				xaxis: 'x5',
+				xaxis: 'x6',
 				yaxis: 'y',
 				marker: {
 					color: PETRO_COLORS.core,
@@ -2399,7 +3094,7 @@
 			);
 		}
 
-		// Track 6 (xaxis6): Discrete Rock Type (ROCK_FLAG) small track between PERM and SW
+		// Track 7 (xaxis7): Discrete Rock Type (ROCK_FLAG) small track between PERM and SW
 		// Emulates ROCK_FLAG from well_log_config.py (one-hot color-filled bands + ROCK_FLAG_0 warm background)
 		// and improves it with zero-bleed stepped ('hv') rectangular blocks, unified ROCK_TYPE_PALETTE colors,
 		// a stepped reservoir-quality staircase curve, and rich DRT + indicator (FZI / R35 / RFN) hover tooltips.
@@ -2470,7 +3165,7 @@
 					name: 'ROCK_FLAG_0',
 					x: rfFillFlags.map((f) => (f === 0 ? 1 : 0)),
 					y: rfFillDepth,
-					xaxis: 'x6',
+					xaxis: 'x7',
 					yaxis: 'y',
 					fill: 'tozerox',
 					fillcolor: ROCK_FLAG_0_COLOR,
@@ -2488,7 +3183,7 @@
 					name: `ROCK_FLAG_${flagVal}`,
 					x: rfFillFlags.map((f) => (f === flagVal ? 1 : 0)),
 					y: rfFillDepth,
-					xaxis: 'x6',
+					xaxis: 'x7',
 					yaxis: 'y',
 					fill: 'tozerox',
 					fillcolor: getRockTypeFillRgba(flagVal, 0.82),
@@ -2528,28 +3223,31 @@
 				x: stepX,
 				text: hoverText,
 				y: svgDepth,
-				xaxis: 'x6',
+				xaxis: 'x7',
 				yaxis: 'y',
 				line: { color: 'rgba(15, 23, 42, 0.78)', width: 1.15, shape: 'hv' },
 				hovertemplate: '<b>Rock Type:</b> %{text}<extra></extra>'
 			});
 		}
 
-		// Track 7 (xaxis7): Fluid Saturation (SWT/SWE 1.0 -> 0.0), SWT_BLK, SW_P10/P90 & Pay Flag
-		const swt = pick('SWT').length ? pick('SWT') : pick('SWE');
-		if (swt.some((v) => v !== null)) {
-			const swtDec = decimateSvg(swt);
-			const swtClamped = swtDec.map((v) =>
+		// Track 8 (xaxis8): Fluid Saturation (1.0 -> 0.0).
+		// Plots only the single active curve for the chosen saturation model (SWT for Archie/Waxman-Smits/Dual Water;
+		// SWE for Simandoux/Indonesian), with water & hydrocarbon phase fills anchored to that curve.
+		const satB = satCurvesForMethod(workbench.saturationParams.method);
+		const swActive = pick(satB.sw);
+		if (swActive.some((v) => v !== null)) {
+			const swDec = decimateSvg(swActive);
+			const swClamped = swDec.map((v) =>
 				v !== null && Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : null
 			);
 
-			// Fluid Phase Shading (Gas: Red, Oil: Green, Unconfirmed: Amber) from Sw to 1.0
+			// Fluid Phase Shading (Gas: Red, Oil: Green, Unconfirmed: Amber) from active Sw to 1.0
 			// Bridge single-sample dropout holes in flags where Sw <= 0.65 to maintain smooth visual fills
 			const bridgeFlagDropouts = (flags: (number | null)[]) => {
 				const res = [...flags];
 				for (let i = 1; i < res.length - 1; i++) {
 					if (res[i] !== 1 && res[i - 1] === 1 && res[i + 1] === 1) {
-						const sw = swtClamped[i];
+						const sw = swClamped[i];
 						if (sw !== null && sw <= 0.65) {
 							res[i] = 1;
 						}
@@ -2562,8 +3260,8 @@
 			const uncFlagDec = bridgeFlagDropouts(decimateSvg(pick('UNC_FLAG')));
 
 			if (gasFlagDec.some((v) => v === 1)) {
-				const gasBase = swtClamped.map((_, i) => (gasFlagDec[i] === 1 ? 1.0 : null));
-				const gasTop = swtClamped.map((sw, i) =>
+				const gasBase = swClamped.map((_, i) => (gasFlagDec[i] === 1 ? 1.0 : null));
+				const gasTop = swClamped.map((sw, i) =>
 					gasFlagDec[i] === 1 && sw !== null ? sw : null
 				);
 				const gasPinched = buildPairPinchedFill(gasBase, gasTop, svgDepth, 1.0);
@@ -2573,7 +3271,7 @@
 					name: 'GAS_BASE',
 					x: gasPinched.baseX,
 					y: gasPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					line: { width: 0, color: 'rgba(0,0,0,0)' },
 					hoverinfo: 'skip',
@@ -2585,7 +3283,7 @@
 					name: 'GAS_PAY_SHADE',
 					x: gasPinched.topX,
 					y: gasPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					fill: 'tonextx',
 					fillcolor: 'rgba(239, 68, 68, 0.65)',
@@ -2596,8 +3294,8 @@
 			}
 
 			if (oilFlagDec.some((v) => v === 1)) {
-				const oilBase = swtClamped.map((_, i) => (oilFlagDec[i] === 1 ? 1.0 : null));
-				const oilTop = swtClamped.map((sw, i) =>
+				const oilBase = swClamped.map((_, i) => (oilFlagDec[i] === 1 ? 1.0 : null));
+				const oilTop = swClamped.map((sw, i) =>
 					oilFlagDec[i] === 1 && sw !== null ? sw : null
 				);
 				const oilPinched = buildPairPinchedFill(oilBase, oilTop, svgDepth, 1.0);
@@ -2607,7 +3305,7 @@
 					name: 'OIL_BASE',
 					x: oilPinched.baseX,
 					y: oilPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					line: { width: 0, color: 'rgba(0,0,0,0)' },
 					hoverinfo: 'skip',
@@ -2619,7 +3317,7 @@
 					name: 'OIL_PAY_SHADE',
 					x: oilPinched.topX,
 					y: oilPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					fill: 'tonextx',
 					fillcolor: 'rgba(34, 197, 94, 0.65)',
@@ -2630,8 +3328,8 @@
 			}
 
 			if (uncFlagDec.some((v) => v === 1)) {
-				const uncBase = swtClamped.map((_, i) => (uncFlagDec[i] === 1 ? 1.0 : null));
-				const uncTop = swtClamped.map((sw, i) =>
+				const uncBase = swClamped.map((_, i) => (uncFlagDec[i] === 1 ? 1.0 : null));
+				const uncTop = swClamped.map((sw, i) =>
 					uncFlagDec[i] === 1 && sw !== null ? sw : null
 				);
 				const uncPinched = buildPairPinchedFill(uncBase, uncTop, svgDepth, 1.0);
@@ -2641,7 +3339,7 @@
 					name: 'UNC_BASE',
 					x: uncPinched.baseX,
 					y: uncPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					line: { width: 0, color: 'rgba(0,0,0,0)' },
 					hoverinfo: 'skip',
@@ -2653,7 +3351,7 @@
 					name: 'UNC_PAY_SHADE',
 					x: uncPinched.topX,
 					y: uncPinched.y,
-					xaxis: 'x7',
+					xaxis: 'x8',
 					yaxis: 'y',
 					fill: 'tonextx',
 					fillcolor: 'rgba(245, 158, 11, 0.55)',
@@ -2663,14 +3361,14 @@
 				});
 			}
 
-			const swtPinched = buildZeroPinchedFill(swtClamped, svgDepth, 0);
+			const swPinched = buildZeroPinchedFill(swClamped, svgDepth, 0);
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SWT_FILL',
-				x: swtPinched.x,
-				y: swtPinched.y,
-				xaxis: 'x7',
+				name: 'SW_FILL',
+				x: swPinched.x,
+				y: swPinched.y,
+				xaxis: 'x8',
 				yaxis: 'y',
 				fill: 'tozerox',
 				fillcolor: PETRO_COLORS.waterFill,
@@ -2681,31 +3379,34 @@
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SWT',
-				x: swtDec,
+				name: satB.sw,
+				x: swDec,
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: PETRO_COLORS.water, width: 1.5 },
-				hovertemplate: 'Sw: %{x:.3f} v/v<extra></extra>'
+				hovertemplate: `${satB.sw}: %{x:.3f} v/v<extra></extra>`
 			});
 		}
-		const swtBlk = pick('SWT_BLK');
+		// Block log on the active basis only; the other basis block log is not drawn.
+		const swBlkMnem = `${satB.sw}_BLK`;
+		const swtBlk = pick(swBlkMnem);
 		if (swtBlk.some((v) => v !== null)) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SWT_BLK',
+				name: swBlkMnem,
 				x: decimateSvg(swtBlk),
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
-				hovertemplate: 'SWT_BLK: %{x:.3f} v/v<extra></extra>'
+				hovertemplate: `${swBlkMnem}: %{x:.3f} v/v<extra></extra>`
 			});
 		}
-		const swP10 = pick('SW_P10');
-		const swP90 = pick('SW_P90');
+		// SW_P10/P90 are produced on the total (SWT) basis, so they are only drawn on the total basis.
+		const swP10 = satB.basis === 'total' ? pick('SW_P10') : [];
+		const swP90 = satB.basis === 'total' ? pick('SW_P90') : [];
 		if (swP10.some((v) => v !== null) && swP90.some((v) => v !== null)) {
 			traces.push({
 				type: 'scatter',
@@ -2713,7 +3414,7 @@
 				name: 'SW_P10',
 				x: decimateSvg(swP10),
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
 				hovertemplate: 'Sw P10: %{x:.3f}<extra></extra>'
@@ -2724,7 +3425,7 @@
 				name: 'SW_P90',
 				x: decimateSvg(swP90),
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
 				hovertemplate: 'Sw P90: %{x:.3f}<extra></extra>'
@@ -2739,7 +3440,7 @@
 				name: shfMnem,
 				x: decimateSvg(shf),
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#DC2626', width: 1.35, dash: '4px,2px' },
 				hovertemplate: `${shfMnem}: %{x:.3f} v/v<extra></extra>`
@@ -2753,7 +3454,7 @@
 				name: 'SWIRR',
 				x: decimateSvg(swirr),
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#D97706', width: 1.35, dash: '2px,2px' },
 				hovertemplate: 'SWIRR: %{x:.3f} v/v<extra></extra>'
@@ -2769,7 +3470,7 @@
 				name: 'PAY_FILL',
 				x: payPinched.x,
 				y: payPinched.y,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				fill: 'tozerox',
 				fillcolor: 'rgba(22, 163, 74, 0.65)',
@@ -2783,7 +3484,7 @@
 				name: 'PAY',
 				x: payDec,
 				y: svgDepth,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#15803D', width: 0.5 },
 				hovertemplate: 'Pay Flag: %{x}<extra></extra>'
@@ -2791,12 +3492,16 @@
 		}
 
 		// Active Manual Overrides Indicator on Track 7
-		const activeOverrides = (workbench.saturationParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		);
+		const activeOverrides = workbench.saturationParams.bypassManualOverrides
+			? []
+			: (workbench.saturationParams.manualOverrides ?? []).filter(
+					(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
+				);
 		for (const ov of activeOverrides) {
-			const t = Math.min(ov.top, ov.bottom);
-			const b = Math.max(ov.top, ov.bottom);
+			const rawT = Math.min(ov.top, ov.bottom);
+			const rawB = Math.max(ov.top, ov.bottom);
+			const t = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawT) : rawT;
+			const b = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawB) : rawB;
 			const flLabel = ov.fluidType && ov.fluidType !== 'AUTO' ? ov.fluidType : 'Auto';
 			const swtLabel = ov.swtMode && ov.swtMode !== 'keep' ? ov.swtMode : 'Model';
 			traces.push({
@@ -2804,21 +3509,25 @@
 				mode: 'lines',
 				name: `OVERRIDE_${ov.id}`,
 				showlegend: false,
-				xaxis: 'x7',
+				xaxis: 'x8',
 				yaxis: 'y',
 				x: [0.03, 0.03],
 				y: [t, b],
 				line: { color: '#8B5CF6', width: 4.0, dash: 'solid' },
-				hovertemplate: `<b>Manual Override</b><br>Fluid: ${flLabel}<br>SWT: ${swtLabel}<extra></extra>`
+				hovertemplate: `<b>Manual Override</b><br>Fluid: ${flLabel}<br>${satB.sw}: ${swtLabel}<extra></extra>`
 			});
 		}
 
-		const activeLithoOverrides = (workbench.lithoParams.manualOverrides ?? []).filter(
-			(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
-		);
+		const activeLithoOverrides = workbench.lithoParams.bypassManualOverrides
+			? []
+			: (workbench.lithoParams.manualOverrides ?? []).filter(
+					(o) => o.enabled !== false && Number.isFinite(o.top) && Number.isFinite(o.bottom)
+				);
 		for (const ov of activeLithoOverrides) {
-			const t = Math.min(ov.top, ov.bottom);
-			const b = Math.max(ov.top, ov.bottom);
+			const rawT = Math.min(ov.top, ov.bottom);
+			const rawB = Math.max(ov.top, ov.bottom);
+			const t = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawT) : rawT;
+			const b = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawB) : rawB;
 			const coalLabel = ov.coalMode === 'flag' ? 'Coal' : ov.coalMode === 'clear' ? 'Clear Coal' : 'Auto';
 			const bhLabel = ov.badholeMode === 'flag' ? 'Badhole' : ov.badholeMode === 'clear' ? 'Clear Badhole' : 'Auto';
 			const strokeColor = ov.coalMode === 'flag' ? '#0F172A' : (ov.badholeMode === 'flag' ? '#DC2626' : '#6366F1');
@@ -2881,27 +3590,10 @@
 				line: { color: 'rgba(37, 99, 235, 0.8)', width: 1, dash: 'dash' },
 				layer: 'above'
 			});
-			if (showTopLabels) {
-				annotations.push({
-					xref: 'paper',
-					yref: 'y',
-					x: 0.003,
-					y: topD,
-					xanchor: 'left',
-					yanchor: 'bottom',
-					text: `▲ ${sortedTops[i].name} (${formatLogDepth(topD)})`,
-					showarrow: false,
-					captureevents: false,
-					font: { family: 'JetBrains Mono, monospace', size: 9, color: '#1E40AF' },
-					bgcolor: 'rgba(239, 246, 255, 0.94)',
-					bordercolor: '#BFDBFE',
-					borderwidth: 1,
-					borderpad: 1.5
-				});
-			}
 		}
 
-		// Perforation intervals: translucent band across all tracks + hoverable perf-gun strip on Track 1 left edge
+		// Perforation / DST intervals: subtle translucent tint across all tracks
+		// (the vertical orange bar and labels live in the dedicated PERF / DST left-gutter rail)
 		const perfList = [...wellData.perforations]
 			.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
 			.sort((a, b) => a.top - b.top);
@@ -2910,12 +3602,6 @@
 			const rawPBot = Math.max(perf.top, perf.bottom);
 			const pTop = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawPTop) : rawPTop;
 			const pBot = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawPBot) : rawPBot;
-			const thick = pBot - pTop;
-			const descTxt = perf.description ? `<br>${perf.description}` : '';
-			const hoverTxt =
-				`<b>Perforation: ${perf.name}</b><br>` +
-				`MD: ${formatLogDepth(pTop)} – ${formatLogDepth(pBot)}<br>` +
-				`Thickness: ${formatLogDepth(thick)}${descTxt}`;
 			shapes.push({
 				type: 'rect',
 				xref: 'paper',
@@ -2928,52 +3614,6 @@
 				line: { width: 0 },
 				layer: 'below'
 			});
-			shapes.push({
-				type: 'rect',
-				xref: 'paper',
-				yref: 'y',
-				x0: 0,
-				x1: 0.006,
-				y0: pTop,
-				y1: pBot,
-				fillcolor: '#EA580C',
-				line: { color: '#9A3412', width: 0.5 },
-				layer: 'above'
-			});
-			const nSamples = Math.max(2, Math.min(40, Math.ceil(thick / 0.5) + 1));
-			const perfY: number[] = [];
-			for (let k = 0; k < nSamples; k++) {
-				perfY.push(pTop + (thick * k) / (nSamples - 1));
-			}
-			traces.push({
-				type: 'scatter',
-				mode: 'markers',
-				name: `PERF_${perf.name}`,
-				x: perfY.map(() => 6),
-				y: perfY,
-				xaxis: 'x',
-				yaxis: 'y',
-				marker: { color: '#EA580C', size: 5, symbol: 'triangle-right', line: { width: 0 } },
-				text: perfY.map(() => hoverTxt),
-				hovertemplate: '%{text}<extra></extra>',
-				showlegend: false
-			});
-			annotations.push({
-				xref: 'paper',
-				yref: 'y',
-				x: 0.144,
-				y: (pTop + pBot) / 2,
-				xanchor: 'right',
-				yanchor: 'middle',
-				text: `▶▶ ${perf.name}`,
-				hovertext: hoverTxt,
-				showarrow: false,
-				font: { family: 'JetBrains Mono, monospace', size: 8.5, color: '#9A3412' },
-				bgcolor: 'rgba(255, 247, 237, 0.92)',
-				bordercolor: '#FDBA74',
-				borderwidth: 1,
-				borderpad: 1
-			});
 		}
 
 		const gridColor = '#E2E8F0';
@@ -2985,6 +3625,58 @@
 			showticklabels: false,
 			fixedrange: true
 		};
+
+		// Track 9 (xaxis9): Formation Pressure Test (FPT) track placed right next to PERM / Mobility
+		let fptAxisConfig: any = null;
+		if (fptTrackVisible && fptOverlayResult && trackLayout.fpt) {
+			const logDepthsArr = (wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? []) as number[];
+			const fptBuild = buildFptTrackPlotItems({
+				res: fptOverlayResult,
+				mode: fptTrackMode,
+				depthIndex: effectiveDepthIndex,
+				visibleDepthRangeM: currentYRange,
+				fptDomain: trackLayout.fpt.domain,
+				activeWellName: workbench.wellId,
+				scope: fptOverlayScope,
+				showFullWidthContacts: showFptContacts,
+				showHydrostatic: fpt.showHydrostaticLine,
+				hydrostaticDensity: fpt.hydrostaticDensity,
+				mdToTvdss,
+				tvdssToMd,
+				formatDepth: (depthM) => formatLogDepth(depthM, 1),
+				logDepths: logDepthsArr,
+				logCurves: wellData.curves
+			});
+			traces.push(...fptBuild.traces);
+			shapes.push(...fptBuild.shapes);
+			annotations.push(...fptBuild.annotations);
+			fptAxisConfig = {
+				...axisCommon,
+				domain: trackLayout.fpt.domain,
+				range: fptBuild.xRange
+			};
+		}
+
+		// Track 10 (xaxis10): Mud Gas (Haworth 1985) Fluid Type & Wh/Bh track beside Track 8 (SAT)
+		let mudGasAxisConfig: any = null;
+		if (mudGasTrackVisible && trackLayout.mudGas) {
+			const mgBuild = buildMudGasTrackPlotItems({
+				analysis: mudGasAnalysis,
+				ancillaryPeaks: wellData.mudGasPeaks || [],
+				mode: mudGasTrackMode,
+				depthIndex: effectiveDepthIndex,
+				minTotalGas: workbench.saturationParams.mudGasMinTotal ?? 0,
+				mdToTvdss,
+				formatDepth: (depthM) => formatLogDepth(depthM, 1)
+			});
+			traces.push(...mgBuild.traces);
+			shapes.push(...mgBuild.shapes);
+			mudGasAxisConfig = {
+				...axisCommon,
+				...mgBuild.axisConfig,
+				domain: trackLayout.mudGas.domain
+			};
+		}
 
 		const layout: any = {
 			autosize: true,
@@ -3011,13 +3703,13 @@
 			},
 			xaxis: {
 				...axisCommon,
-				domain: [0.0, 0.146],
+				domain: trackLayout.gr.domain,
 				range: [0, 200],
 				dtick: 50
 			},
 			xaxis2: {
 				...axisCommon,
-				domain: [0.156, 0.302],
+				domain: trackLayout.res.domain,
 				type: 'log',
 				range: [Math.log10(0.2), Math.log10(2000)],
 				dtick: 1,
@@ -3032,19 +3724,27 @@
 			},
 			xaxis3: {
 				...axisCommon,
-				domain: [0.312, 0.458],
+				domain: trackLayout.porLogs.domain,
 				range: [0.45, -0.15],
 				dtick: 0.15
 			},
 			xaxis4: {
 				...axisCommon,
-				domain: [0.468, 0.614],
+				domain: trackLayout.litho.domain,
 				range: [0, 1],
 				dtick: 0.25
 			},
+			// Track 5: dedicated porosity axis in true v/v. The old combined lithology
+			// track stretched porosity x2 so it could share a single 0 -> 1 axis.
 			xaxis5: {
 				...axisCommon,
-				domain: [0.624, 0.77],
+				domain: trackLayout.porosity.domain,
+				range: [POROSITY_TRACK_RANGE[0], POROSITY_TRACK_RANGE[1]],
+				dtick: 0.1
+			},
+			xaxis6: {
+				...axisCommon,
+				domain: trackLayout.perm.domain,
 				type: 'log',
 				range: PERMEABILITY_TRACK_RANGE.map(Math.log10),
 				dtick: 1,
@@ -3057,19 +3757,21 @@
 					gridwidth: 1
 				}
 			},
-			xaxis6: {
+			xaxis7: {
 				...axisCommon,
-				domain: [0.78, 0.844],
+				domain: trackLayout.drt.domain,
 				range: [0, 1],
 				showgrid: false,
 				zeroline: false
 			},
-			xaxis7: {
+			xaxis8: {
 				...axisCommon,
-				domain: [0.854, 1.0],
+				domain: trackLayout.sat.domain,
 				range: [1, 0],
 				dtick: 0.25
-			}
+			},
+			...(fptAxisConfig ? { xaxis9: fptAxisConfig } : {}),
+			...(mudGasAxisConfig ? { xaxis10: mudGasAxisConfig } : {})
 		};
 
 		return { traces, layout };
@@ -3095,6 +3797,9 @@
 		'HURA.',
 		'CALI',
 		'BS',
+		'SP',
+		'SP_NORM',
+		'SSP',
 		'BADHOLE',
 		'BAD_HOLE',
 		'BAD_HOLE_FLAG',
@@ -3105,6 +3810,14 @@
 		'RDEEP',
 		'LLD',
 		'RILD',
+		'ILD',
+		'AT90',
+		'AF90',
+		'AHT90',
+		'HRLT',
+		'HRLD',
+		'RESD',
+		'RLA5',
 		'RM',
 		'RMED',
 		'RILM',
@@ -3112,16 +3825,34 @@
 		'LLM',
 		'LL8',
 		'M2R6',
+		'AT60',
+		'AT30',
+		'AHT60',
+		'AHT30',
+		'RLA3',
+		'RLA4',
+		'RESM',
 		'RS',
 		'RSHAL',
 		'RSHA',
+		'RLL3',
+		'RLA1',
+		'AT10',
+		'AHT10',
+		'AT20',
+		'AHT20',
+		'RESS',
+		'SFL',
+		'LLS',
 		'RXO',
 		'RXOZ',
 		'MSFL',
 		'RMLL',
+		'MLL',
+		'MCFL',
+		'MICRO',
 		'RFOC',
-		'SFL',
-		'LLS',
+		'RXO_EST',
 		'RT_MOD',
 		'NPHI',
 		'RHOB',
@@ -3142,6 +3873,8 @@
 		'RHOC',
 		'NPHI_HC',
 		'RHOB_HC',
+		'RHOB_DEN_CORR',
+		'RHOB_SYN',
 		'PHIT',
 		'PHIE',
 		'PHIT_SAND',
@@ -3173,12 +3906,16 @@
 		'SWT',
 		'SWE',
 		'SWT_BLK',
+		'SWE_BLK',
 		'SW_P10',
 		'SW_P90',
 		'SHF',
 		'SW_SHF',
 		'SWIRR',
 		'PAY_FLAGS',
+		'VOIL',
+		'VGAS',
+		'VWATER',
 		// Resolution-enhanced overlays: track their data so re-running the
 		// enhancement (e.g. on a new selection) forces a Plotly re-render.
 		'GR_ENH',
@@ -3210,12 +3947,27 @@
 			tops,
 			perforations,
 			showDtc,
+			rhobScale,
 			showSpectralGr,
+			showSp,
+			spTrackRange,
 			showToc,
+			showFluidInPore,
 			showEnvCorrections,
 			showMobility,
 			mobilityData,
-			showTopLabels,
+			fptTrackVisible,
+			fptOverlayResult,
+			fptTrackMode,
+			fptOverlayScope,
+			showFptContacts,
+			fpt.showHydrostaticLine,
+			fpt.hydrostaticDensity,
+			mudGasTrackVisible,
+			mudGasTrackMode,
+			mudGasAnalysis,
+			wellData.mudGasPeaks,
+			workbench.saturationParams.mudGasMinTotal,
 			depthDisplay.unit,
 			effectiveDepthIndex,
 			showDualDepth,
@@ -3225,6 +3977,7 @@
 			workbench.lithoParams.model,
 			workbench.lithoParams.minerals,
 			workbench.lithoParams.enableCoalFlagging,
+			workbench.saturationParams.method,
 			projectData.drtMethod,
 			projectData.activeDrtCutoffs,
 			projectData.rockTypingResult,
@@ -3372,7 +4125,12 @@
 						});
 						(plotContainer as any).on('plotly_relayout', (ev: any) => {
 							cancelAnimationFrame(relayoutRaf);
-							if (ev?.['yaxis.tickvals'] !== undefined) return;
+							if (
+								ev?.['yaxis.tickvals'] !== undefined ||
+								ev?.['xaxis9.range'] !== undefined
+							) {
+								return;
+							}
 							const nextRange = extractRelayoutRange(ev);
 							if (
 								nextRange &&
@@ -3381,6 +4139,7 @@
 							) {
 								yRange = [nextRange[0], nextRange[1]];
 								updateDepthTicks(yRange);
+								updateFptAxisRange(yRange);
 							}
 							relayoutRaf = requestAnimationFrame(() => {
 								syncPlotBounds();
@@ -3439,8 +4198,11 @@
 		pct: number;
 	}
 
-	let depthGutterTicks = $derived.by(() => {
-		const [d0, d1] = yRange;
+	function computeDepthGutterTicks(
+		range: readonly [number, number],
+		tickFn: DepthTickFn = depthAxisTicks
+	) {
+		const [d0, d1] = range;
 		if (!Number.isFinite(d0) || !Number.isFinite(d1) || d0 === d1) {
 			return {
 				primary: [] as GutterTick[],
@@ -3462,7 +4224,7 @@
 		}
 
 		// 1. Primary Ticks
-		const primaryAxis = depthAxisTicks([viewMin, viewMax], unit);
+		const primaryAxis = tickFn([viewMin, viewMax], unit);
 		const primaryTicks: GutterTick[] = [];
 		const primaryMinor: number[] = [];
 
@@ -3518,7 +4280,7 @@
 			}
 
 			if (Number.isFinite(secMinM) && Number.isFinite(secMaxM) && secMaxM > secMinM) {
-				const secAxis = depthAxisTicks([secMinM, secMaxM], unit);
+				const secAxis = tickFn([secMinM, secMaxM], unit);
 				for (let j = 0; j < secAxis.tickvals.length; j++) {
 					const secValM = secAxis.tickvals[j];
 					const primEquivM =
@@ -3537,7 +4299,344 @@
 		}
 
 		return { primary: primaryTicks, primaryMinor, secondary: secondaryTicks };
+	}
+
+	let depthGutterTicks = $derived.by(() => computeDepthGutterTicks(yRange));
+
+	// Deduplicated, sorted formation zones in active plot depth units (meters) for the dedicated ZONES column
+	let sortedPlotZones = $derived.by<PlotZoneItem[]>(() => {
+		if (!wellData.tops.length) return [];
+		const seen = new Set<string>();
+		const sorted = [...wellData.tops]
+			.sort((a, b) => a.depth - b.depth)
+			.filter((t) => {
+				const key = `${t.name.trim().toUpperCase()}@${t.depth.toFixed(1)}`;
+				if (seen.has(key)) return false;
+				seen.add(key);
+				return true;
+			});
+		return sorted.map((t, i) => {
+			const rawTopD = t.depth;
+			const rawBotD = i + 1 < sorted.length ? sorted[i + 1].depth : wellData.depthRange.max;
+			const topM = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawTopD) : rawTopD;
+			const botM = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawBotD) : rawBotD;
+			const tooltip = hasTvdss
+				? `${t.name} — ${formatLogDepth(rawTopD)} MD · ${formatLogDepth(mdToTvdss(rawTopD))} TVDSS`
+				: `${t.name} — ${formatLogDepth(rawTopD)}`;
+			return {
+				name: t.name,
+				topM,
+				botM,
+				color: ZONE_BAND_COLORS[i % ZONE_BAND_COLORS.length],
+				tooltip
+			};
+		});
 	});
+
+	let zoneColumnLayout = $derived.by(() =>
+		showZoneColumn
+			? computeZoneColumnLayout(sortedPlotZones, yRange, plotAreaHeight)
+			: { bands: [], lines: [], labels: [] }
+	);
+
+	// Sorted perforation / DST intervals in active plot depth units (meters) for the dedicated PERF / DST rail
+	let sortedPlotPerfs = $derived.by<PlotPerfItem[]>(() => {
+		if (!wellData.perforations.length) return [];
+		return [...wellData.perforations]
+			.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
+			.sort((a, b) => Math.min(a.top, a.bottom) - Math.min(b.top, b.bottom))
+			.map((p) => {
+				const rawTop = Math.min(p.top, p.bottom);
+				const rawBot = Math.max(p.top, p.bottom);
+				const topM = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawTop) : rawTop;
+				const botM = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawBot) : rawBot;
+				const thick = Math.abs(rawBot - rawTop);
+				const tvdssTxt = hasTvdss
+					? ` · TVDSS ${formatLogDepth(mdToTvdss(rawTop))}–${formatLogDepth(mdToTvdss(rawBot))}`
+					: '';
+				const descTxt = p.description ? ` — ${p.description}` : '';
+				return {
+					name: p.name,
+					topM: Math.min(topM, botM),
+					botM: Math.max(topM, botM),
+					tooltip: `${p.name}: ${formatLogDepth(rawTop)}–${formatLogDepth(rawBot)} MD (${formatLogDepth(thick)})${tvdssTxt}${descTxt}`
+				};
+			});
+	});
+
+	let perfColumnLayout = $derived.by(() =>
+		showPerfColumn ? computePerfColumnLayout(sortedPlotPerfs, yRange, plotAreaHeight) : []
+	);
+
+	// ---- Export (PNG / interactive HTML) ----
+	let headerEl = $state<HTMLElement | null>(null);
+	let exportBusy = $state(false);
+	let exportError = $state('');
+	let exportCurrentRange = $derived<[number, number]>([
+		Math.min(yRange[0], yRange[1]),
+		Math.max(yRange[0], yRange[1])
+	]);
+	let exportFullRange = $derived.by<[number, number]>(() => {
+		const r = getDefaultDepthRange();
+		return [Math.min(r[0], r[1]), Math.max(r[0], r[1])];
+	});
+	let exportFitPlotHeight = $derived(
+		Math.max(
+			100,
+			(plotContainer?.clientHeight ?? 800) - PLOT_MARGIN.t - PLOT_MARGIN.b
+		)
+	);
+
+	/** Fluid contacts are an HTML overlay in the app, so redraw them as Plotly shapes for export. */
+	function exportContactDecor(top: number, bottom: number) {
+		const shapes: any[] = [];
+		const annotations: any[] = [];
+		if (!workbench.logShowContacts) return { shapes, annotations };
+		for (const contact of wellData.contacts) {
+			const plotD =
+				effectiveDepthIndex === 'TVDSS' ? contact.depth : tvdssToMd(contact.depth);
+			if (!Number.isFinite(plotD) || plotD < top || plotD > bottom) continue;
+			shapes.push({
+				type: 'line',
+				xref: 'paper',
+				yref: 'y',
+				x0: 0,
+				x1: 1,
+				y0: plotD,
+				y1: plotD,
+				line: { color: 'rgba(225, 29, 72, 0.9)', width: 2, dash: 'dot' },
+				layer: 'above'
+			});
+			annotations.push({
+				xref: 'paper',
+				yref: 'y',
+				x: 0.997,
+				y: plotD,
+				xanchor: 'right',
+				yanchor: 'bottom',
+				text: `◆ ${contact.type} (${formatLogDepth(contact.depth)})`,
+				showarrow: false,
+				captureevents: false,
+				font: { family: 'JetBrains Mono, monospace', size: 9, color: '#9F1239' },
+				bgcolor: 'rgba(255, 241, 242, 0.95)',
+				bordercolor: '#FECDD3',
+				borderwidth: 1,
+				borderpad: 1.5
+			});
+		}
+		return { shapes, annotations };
+	}
+
+	async function runWellPlotExport(req: ExportRequest) {
+		if (!PlotlyLib || !plotContainer || !headerEl) return;
+		exportBusy = true;
+		exportError = '';
+		try {
+			const { traces, layout } = untrack(() => buildTracesAndLayout());
+			if (!traces.length) throw new Error('Nothing to export: no visible data.');
+
+			// 1. Resolve the depth range in plot units (meters), top < bottom.
+			const full = untrack(() => getDefaultDepthRange());
+			const fullTop = Math.min(full[0], full[1]);
+			const fullBottom = Math.max(full[0], full[1]);
+			let top: number;
+			let bottom: number;
+			if (req.rangeMode === 'full') {
+				[top, bottom] = [fullTop, fullBottom];
+			} else if (req.rangeMode === 'custom') {
+				const t = depthToMeters(req.customTop ?? NaN, depthDisplay.unit);
+				const b = depthToMeters(req.customBottom ?? NaN, depthDisplay.unit);
+				if (!Number.isFinite(t) || !Number.isFinite(b) || b <= t) {
+					throw new Error('Invalid top / bottom depth.');
+				}
+				top = Math.max(fullTop, t);
+				bottom = Math.min(fullBottom, b);
+				if (bottom <= top) throw new Error('Top / bottom is outside the well interval.');
+			} else {
+				top = Math.min(yRange[0], yRange[1]);
+				bottom = Math.max(yRange[0], yRange[1]);
+			}
+			const span = bottom - top;
+			if (!Number.isFinite(span) || span <= 0) throw new Error('Empty depth range.');
+
+			const unit = depthDisplay.unit;
+			const well = workbench.wellId ?? 'well';
+			const rangeText = `${depthFromMeters(top, unit).toFixed(1)}–${depthFromMeters(bottom, unit).toFixed(1)} ${unit}`;
+			const now = new Date();
+			const pad2 = (n: number) => String(n).padStart(2, '0');
+			const stamp = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())} ${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+			const logoSrc = await logoToDataUrl(quickPpLogo);
+			const projectName =
+				projectData.projects.find(
+					(p) => String(p.project_id) === String(workbench.projectId)
+				)?.name ??
+				projectData.summary?.name ??
+				undefined;
+			const exporter =
+				authState.user?.full_name?.trim() || authState.user?.username || undefined;
+			const makeTitle = (scaleLabel: string) => ({
+				project: projectName,
+				main: well,
+				fields: [
+					{ label: `Interval (${effectiveDepthIndex})`, value: rangeText },
+					{ label: 'Scale', value: scaleLabel }
+				],
+				exportedBy: exporter,
+				exportedAt: stamp,
+				version: authState.appVersion || undefined,
+				logoSrc
+			});
+			const baseName = sanitizeFilename(
+				`${well}_${effectiveDepthIndex}_${depthFromMeters(top, unit).toFixed(0)}-${depthFromMeters(bottom, unit).toFixed(0)}${unit}`
+			);
+			const css = collectPageCss();
+			const contacts = exportContactDecor(top, bottom);
+			const viewRange: [number, number] = [bottom, top]; // reversed: shallow at the top
+			const stdMargin = { r: PLOT_MARGIN.r, t: PLOT_MARGIN.t, b: PLOT_MARGIN.b, autoexpand: false };
+
+			if (req.format === 'png') {
+				const depthW = depthTrackWidth;
+				const zoneW = zoneTrackWidth;
+				const perfW = perfTrackWidth;
+				const gutterW = depthW + zoneW + perfW;
+				const width = STATIC_EXPORT_WIDTH;
+				const header = buildExportHeaderBlock({
+					headerEl,
+					width,
+					gutterWidth: gutterW,
+					rightPad: PLOT_MARGIN.r,
+					collapseDual: false,
+					title: makeTitle(req.scaleDenominator ? `1:${req.scaleDenominator}` : 'Fit to screen')
+				});
+				const headerHeight = measureBlock(header, width);
+				const size = computeStaticSize({
+					spanM: span,
+					scaleDenominator: req.scaleDenominator,
+					fitPlotHeightPx: exportFitPlotHeight,
+					dpi: req.dpi,
+					headerHeightPx: headerHeight
+				});
+				if (!size.ok) throw new Error(size.reason);
+
+				const tickFn: DepthTickFn = req.scaleDenominator
+					? makeStepTickFn(scaleDepthStep(req.scaleDenominator, unit))
+					: depthAxisTicks;
+				const gutterTicks = untrack(() => computeDepthGutterTicks(viewRange, tickFn));
+				const plotAreaH = Math.max(40, size.plotCssHeight - PLOT_MARGIN.t - PLOT_MARGIN.b);
+				const zones = untrack(() => sortedPlotZones);
+				const zoneLayout = showZoneColumn
+					? computeZoneColumnLayout(zones, viewRange, plotAreaH)
+					: null;
+				const perfs = untrack(() => sortedPlotPerfs);
+				const perfLayout = showPerfColumn
+					? computePerfColumnLayout(perfs, viewRange, plotAreaH)
+					: null;
+				const gutter = buildGutterDecor(
+					gutterTicks,
+					showDualDepth,
+					depthW,
+					zoneLayout,
+					zoneW,
+					perfLayout,
+					perfW
+				);
+				const exportLayout = {
+					...layout,
+					autosize: false,
+					width,
+					height: size.plotCssHeight,
+					margin: { l: gutterW, ...stdMargin },
+					yaxis: {
+						...layout.yaxis,
+						range: viewRange,
+						tickmode: 'array',
+						...tickFn(viewRange, unit)
+					},
+					shapes: [...(layout.shapes ?? []), ...gutter.shapes, ...contacts.shapes],
+					annotations: [
+						...(layout.annotations ?? []),
+						...gutter.annotations,
+						...contacts.annotations
+					]
+				};
+
+				const headerImg = await blockToImage(header, width, headerHeight, css);
+				const plotDataUrl: string = await PlotlyLib.toImage(
+					{ data: traces, layout: exportLayout },
+					{ format: 'png', width, height: size.plotCssHeight, scale: size.pixelRatio }
+				);
+				const blob = await composeStaticPng({
+					headerImg,
+					headerHeight,
+					plotDataUrl,
+					cssWidth: width,
+					plotCssHeight: size.plotCssHeight,
+					pixelRatio: size.pixelRatio
+				});
+				const scaleTag = req.scaleDenominator ? `_1to${req.scaleDenominator}` : '';
+				downloadBlob(blob, `${baseName}${scaleTag}.png`);
+			} else {
+				const depthW = depthTrackWidth;
+				const zoneW = zoneTrackWidth;
+				const perfW = perfTrackWidth;
+				const gutterW = depthW + zoneW + perfW;
+				const width = Math.max(960, plotContainer.clientWidth + 0);
+				const height = Math.max(500, plotContainer.clientHeight);
+				const header = buildExportHeaderBlock({
+					headerEl,
+					width,
+					gutterWidth: gutterW,
+					rightPad: PLOT_MARGIN.r,
+					collapseDual: false,
+					title: makeTitle('Interactive')
+				});
+				const exportLayout = {
+					...layout,
+					autosize: false,
+					width,
+					height,
+					margin: { l: gutterW, ...stdMargin },
+					yaxis: buildHtmlDepthAxis(layout.yaxis ?? {}, viewRange, [fullBottom, fullTop], unit),
+					shapes: [...(layout.shapes ?? []), ...contacts.shapes],
+					annotations: [...(layout.annotations ?? []), ...contacts.annotations]
+				};
+				const mdTvdssPairs = showDualDepth
+					? untrack(() => simplifyDepthPairs(depthMappingPairs.byMd))
+					: [];
+				const zones = showZoneColumn ? untrack(() => sortedPlotZones) : [];
+				const perfs = showPerfColumn ? untrack(() => sortedPlotPerfs) : [];
+				const plotlyModule: any = await import('plotly.js-dist-min/plotly.min.js?raw');
+				const html = buildInteractiveHtml({
+					title: `${well} well log`,
+					css,
+					headerBlock: header,
+					width,
+					height,
+					plotlySource: plotlyModule.default as string,
+					data: traces,
+					layout: exportLayout,
+					imageFilename: baseName,
+					gutter: {
+						unit,
+						effectiveDepthIndex,
+						showDualDepth,
+						depthTrackWidth: depthW,
+						zoneTrackWidth: zoneW,
+						perfTrackWidth: perfW,
+						mdTvdssPairs,
+						zones,
+						perfs
+					}
+				});
+				downloadBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), `${baseName}.html`);
+			}
+		} catch (err) {
+			console.error('Well plot export failed', err);
+			exportError = err instanceof Error ? err.message : String(err);
+		} finally {
+			exportBusy = false;
+		}
+	}
 
 	// Convert a depth interval [top, bottom] to clipped CSS { topPct, heightPct } inside [0, 100]%
 	function intervalToOverlayBox(
@@ -3699,6 +4798,44 @@
 	}
 
 	let readout = $derived(wellData.getReadoutAtDepth(activeInspectionDepth));
+	let fptCursorInfo = $derived.by(() => {
+		if (!fptTrackVisible || !fptOverlayResult || !showInspectionLine || activeInspectionDepth === null) {
+			return null;
+		}
+		const cursorPlotD =
+			effectiveDepthIndex === 'TVDSS'
+				? mdToTvdss(activeInspectionDepth)
+				: activeInspectionDepth;
+		const curLogFluid: FptPhase | null =
+			readout.GAS_FLAG !== null && readout.GAS_FLAG !== undefined && readout.GAS_FLAG > 0
+				? 'GAS'
+				: readout.OIL_FLAG !== null && readout.OIL_FLAG !== undefined && readout.OIL_FLAG > 0
+					? 'OIL'
+					: readout.SWT !== null && readout.SWT !== undefined && readout.SWT >= 0.7
+						? 'WATER'
+						: null;
+		return lookupFptAtCursorDepth(
+			cursorPlotD,
+			fptOverlayResult,
+			effectiveDepthIndex,
+			workbench.wellId,
+			mdToTvdss,
+			tvdssToMd,
+			curLogFluid
+		);
+	});
+
+	let mudGasCursorInfo = $derived.by(() => {
+		if (!mudGasTrackVisible || !showInspectionLine || activeInspectionDepth === null) {
+			return null;
+		}
+		return lookupMudGasAtCursorDepth(
+			activeInspectionDepth,
+			mudGasAnalysis,
+			wellData.mudGasPeaks || [],
+			workbench.saturationParams.mudGasMinTotal ?? 0
+		);
+	});
 
 	let inspectionPct = $derived(
 		showInspectionLine && activeInspectionDepth !== null
@@ -3828,21 +4965,6 @@
 		<div class="flex shrink-0 items-center gap-2">
 			<label
 				class="flex items-center gap-1 text-[10px] text-[var(--text-secondary)]"
-				title="Changes the single-well log, working interval, filter, and meter-valued tables; other plots and exports retain their own units"
-			>
-				Log / interval
-				<select
-					value={depthDisplay.unit}
-					onchange={(e) =>
-						depthDisplay.setUnit(e.currentTarget.value === 'ft' ? 'ft' : 'm')}
-					class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px]"
-				>
-					<option value="m">m</option>
-					<option value="ft">ft</option>
-				</select>
-			</label>
-			<label
-				class="flex items-center gap-1 text-[10px] text-[var(--text-secondary)]"
 				title="Select primary vertical depth index: MD (Measured Depth) or TVDSS (True Vertical Depth Sub-Sea)"
 			>
 				Index
@@ -3872,7 +4994,7 @@
 			{#if mobilityData.points.length > 0 || mobilityData.outsideRange > 0}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide formation pressure test mobility on Track 5"
+					title="Show or hide formation pressure test mobility on Track 6"
 				>
 					<input
 						type="checkbox"
@@ -3952,10 +5074,23 @@
 					<span style="color: {PETRO_COLORS.pota}" class="font-medium">SGR</span>
 				</label>
 			{/if}
+			{#if hasSp}
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
+					title="Toggle Spontaneous Potential (SP) on Track 1"
+				>
+					<input
+						type="checkbox"
+						bind:checked={showSp}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-violet-600 focus:ring-0"
+					/>
+					<span style="color: {PETRO_COLORS.sp}" class="font-medium">SP</span>
+				</label>
+			{/if}
 			{#if hasTocCurves}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Toggle Total Organic Carbon (TOC) and Passey R_poro overlays on Track 4 and Track 2"
+					title="Toggle Total Organic Carbon (TOC) and Passey R_poro overlays on Track 4 (kerogen) and Track 2"
 				>
 					<input
 						type="checkbox"
@@ -3965,17 +5100,61 @@
 					<span class="font-medium text-emerald-700 dark:text-emerald-400">TOC</span>
 				</label>
 			{/if}
-			{#if wellData.tops.length > 0}
+			{#if hasFluidToggle}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide formation top names on track 1"
+					title="Checked: solid lithology (1 − PHIT) + pore space / fluids = 1 v/v. Unchecked: lithology matrix only (0–1 v/v)."
 				>
 					<input
 						type="checkbox"
-						bind:checked={showTopLabels}
+						bind:checked={showFluidInPore}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-sky-600 focus:ring-0"
+					/>
+					<span class="font-medium text-sky-700 dark:text-sky-400">Fluid</span>
+				</label>
+			{/if}
+			{#if projectHasAnyFpt}
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
+					title="Show or hide Formation Pressure Test (FPT) track next to Permeability/Mobility"
+				>
+					<input
+						type="checkbox"
+						bind:checked={showFptTrack}
+						onchange={() => {
+							if (showFptTrack && wellData.pressureTests.length === 0) {
+								fptOverlayScope = 'field';
+							}
+						}}
 						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-blue-600 focus:ring-0"
 					/>
-					<span class="font-medium text-blue-600 dark:text-blue-400">Tops</span>
+					<span class="font-medium text-blue-700 dark:text-blue-400">FPT</span>
+				</label>
+			{/if}
+			{#if fptTrackVisible}
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
+					title="Show full-width FPT contact lines (GOC / OWC / GWC) and P10–P90 bands across all tracks"
+				>
+					<input
+						type="checkbox"
+						bind:checked={showFptContacts}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-sky-600 focus:ring-0"
+					/>
+					<span class="font-medium text-sky-700 dark:text-sky-400">FPT Contacts</span>
+				</label>
+			{/if}
+			{#if hasAnyMudGas}
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
+					title="Show or hide Mud Gas (Haworth 1985) fluid-type track beside Saturation"
+				>
+					<input
+						type="checkbox"
+						bind:checked={showMudGasTrack}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-orange-600 focus:ring-0"
+					/>
+					<span class="font-medium text-orange-700 dark:text-orange-400">Mud Gas</span>
 				</label>
 			{/if}
 			{#if wellData.contacts.length > 0}
@@ -4036,6 +5215,17 @@
 			>
 				{intervalSelectMode ? 'Selecting Interval (Drag)' : 'Select Interval'}
 			</button>
+			<WellPlotExportPanel
+				unit={depthDisplay.unit}
+				indexLabel={effectiveDepthIndex}
+				currentRange={exportCurrentRange}
+				fullRange={exportFullRange}
+				fitPlotHeightPx={exportFitPlotHeight}
+				disabled={!plotReady || wellData.isLoading}
+				busy={exportBusy}
+				error={exportError}
+				onexport={runWellPlotExport}
+			/>
 			<button
 				type="button"
 				onclick={resetZoom}
@@ -4048,72 +5238,127 @@
 
 	<!-- Vertically Stacked Petrophysical Track Scale Headers (aligned with Plotly track domains) -->
 	<div
+		bind:this={headerEl}
 		style="padding-left: {plotAreaLeft}px; padding-right: {plotAreaRight}px;"
 		class="relative flex shrink-0 items-stretch border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[9px] leading-tight"
 	>
-		<!-- Depth Track Scale Header (placed in the left gutter area: 0 to plotAreaLeft) -->
+		<!-- Depth & Zones Track Scale Header (placed in the left gutter area: 0 to plotAreaLeft) -->
 		<div
 			style="width: {plotAreaLeft}px;"
 			class="absolute top-0 bottom-0 left-0 flex border-r border-slate-300 bg-slate-50 font-sans select-none"
 		>
-			{#if showDualDepth}
-				<!-- Column 1: Primary Depth Header -->
+			<div style="width: {depthTrackWidth}px;" class="flex h-full shrink-0">
+				{#if showDualDepth}
+					<!-- Column 1: Primary Depth Header -->
+					<div
+						class="flex w-1/2 flex-col items-center justify-center border-r border-slate-200 px-0.5 py-1 text-center"
+					>
+						<span class="text-[8.5px] leading-tight font-bold text-slate-800">
+							{effectiveDepthIndex === 'TVDSS' ? 'TVDSS' : 'Reference'}
+						</span>
+						<span class="text-[7.5px] font-medium text-slate-500">
+							({depthDisplay.unit.toUpperCase()})
+						</span>
+					</div>
+					<!-- Column 2: Secondary Depth Header -->
+					<div
+						class="flex w-1/2 flex-col items-center justify-center bg-sky-50/50 px-0.5 py-1 text-center"
+					>
+						<span class="text-[8.5px] leading-tight font-bold text-sky-900">
+							{effectiveDepthIndex === 'TVDSS' ? 'Reference' : 'TVDSS'}
+						</span>
+						<span class="text-[7.5px] font-medium text-sky-600">
+							({depthDisplay.unit.toUpperCase()})
+						</span>
+					</div>
+				{:else}
+					<div class="flex w-full flex-col items-center justify-center px-1 py-1 text-center">
+						<span class="text-[8.5px] leading-tight font-bold text-slate-800">
+							{effectiveDepthIndex === 'TVDSS' ? 'TVDSS' : 'DEPTH'}
+						</span>
+						<span class="text-[7.5px] font-medium text-slate-500">
+							({depthDisplay.unit.toUpperCase()})
+						</span>
+					</div>
+				{/if}
+			</div>
+			{#if showZoneColumn}
 				<div
-					class="flex w-1/2 flex-col items-center justify-center border-r border-slate-200 px-0.5 py-1 text-center"
+					style="width: {zoneTrackWidth}px;"
+					class="flex h-full shrink-0 flex-col items-center justify-center border-l border-slate-300 bg-slate-50/90 px-1 py-1 text-center"
 				>
-					<span class="text-[8.5px] leading-tight font-bold text-slate-800">
-						{effectiveDepthIndex === 'TVDSS' ? 'TVDSS' : 'Reference'}
+					<span class="text-[8.5px] leading-tight font-bold tracking-wide text-blue-900">
+						ZONES
 					</span>
-					<span class="text-[7.5px] font-medium text-slate-500">
-						({depthDisplay.unit.toUpperCase()})
-					</span>
+					<span class="text-[7.5px] font-medium text-slate-500">Tops</span>
 				</div>
-				<!-- Column 2: Secondary Depth Header -->
+			{/if}
+			{#if showPerfColumn}
 				<div
-					class="flex w-1/2 flex-col items-center justify-center bg-sky-50/50 px-0.5 py-1 text-center"
+					style="width: {perfTrackWidth}px;"
+					class="flex h-full shrink-0 flex-col items-center justify-center border-l border-slate-300 bg-orange-50/50 px-0.5 py-1 text-center"
 				>
-					<span class="text-[8.5px] leading-tight font-bold text-sky-900">
-						{effectiveDepthIndex === 'TVDSS' ? 'Reference' : 'TVDSS'}
+					<span class="text-[8px] leading-tight font-bold tracking-wide text-orange-800">
+						PERF
 					</span>
-					<span class="text-[7.5px] font-medium text-sky-600">
-						({depthDisplay.unit.toUpperCase()})
-					</span>
-				</div>
-			{:else}
-				<div class="flex w-full flex-col items-center justify-center px-1 py-1 text-center">
-					<span class="text-[8.5px] leading-tight font-bold text-slate-800">
-						{effectiveDepthIndex === 'TVDSS' ? 'TVDSS' : 'DEPTH'}
-					</span>
-					<span class="text-[7.5px] font-medium text-slate-500">
-						({depthDisplay.unit.toUpperCase()})
-					</span>
+					<span class="text-[7px] font-medium text-orange-700/80">DST</span>
 				</div>
 			{/if}
 		</div>
 
-		<div class="relative flex h-[62px] w-full">
-			<!-- Track 1: GR (0 - 200 gAPI) & CALI / BS (6 - 16 in) -->
+		<div style="height: {trackHeaderHeight}px;" class="relative flex w-full">
+			<!-- Track 1: GR (0 - 200 gAPI) & right-half CALI / BS (6 - 16 in) -->
 			<div
-				style="left: 0%; width: 14.6%;"
+				style="left: {trackLayout.gr.left}%; width: {trackLayout.gr.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
-				<div
-					class="mono-num flex items-center justify-between text-[8px] font-medium whitespace-nowrap"
-					style="color: {PETRO_COLORS.cali}"
-				>
-					<span>6</span>
-					<span class="font-sans text-[8px] font-semibold">
-						CALI{#if wellData.curves['BS']}
-							/ BS{/if} (in)
-						{#if wellData.curves['BADHOLE']}
-							<span
-								class="rounded-2xs ml-0.5 bg-red-100 px-0.5 text-[7.5px] font-bold text-red-700"
-								>BH</span
-							>
+				{#if hasCali || hasBs || hasBadhole}
+					<div class="-mx-1 flex items-center">
+						<!-- Left half: compact CALI-BS shade legend & BH flag -->
+						<div class="flex w-1/2 items-center gap-1 overflow-hidden px-1 text-[7px] leading-none">
+							{#if hasCali && hasBs}
+								<span
+									class="inline-flex items-center gap-0.5 font-semibold text-red-700"
+									title="Washout: CALI > BS (rose fill)"
+								>
+									<span
+										class="rounded-2xs inline-block h-1.5 w-1.5 border border-red-400 bg-red-500/35"
+									></span>WO
+								</span>
+								<span
+									class="inline-flex items-center gap-0.5 font-semibold text-teal-700"
+									title="Mudcake / tight hole: CALI < BS (teal fill)"
+								>
+									<span
+										class="rounded-2xs inline-block h-1.5 w-1.5 border border-teal-500 bg-teal-500/35"
+									></span>MC
+								</span>
+							{/if}
+							{#if hasBadhole}
+								<span
+									class="rounded-2xs bg-red-100 px-0.5 text-[7px] font-bold text-red-700"
+									title="Badhole flag (red strip on right edge)">BH</span
+								>
+							{/if}
+						</div>
+						<!-- Right half: CALI / BS (6 - 16 in) aligned with x = 100..200 -->
+						{#if hasCali || hasBs}
+							<div class="flex w-1/2 flex-col border-l border-slate-300/80 px-0.5">
+								<div
+									class="mono-num flex items-center justify-between text-[7.5px] font-medium whitespace-nowrap"
+									style="color: {PETRO_COLORS.cali}"
+								>
+									<span>6</span>
+									<span class="font-sans text-[7.5px] font-semibold">
+										{hasCali && hasBs ? 'CALI/BS' : hasCali ? 'CALI' : 'BS'}
+									</span>
+									<span>16</span>
+								</div>
+								<div class="mt-0.5 h-0 w-full border-t border-slate-600"></div>
+							</div>
 						{/if}
-					</span>
-					<span>16</span>
-				</div>
+					</div>
+				{/if}
 				{#if hasSpectralGr && showSpectralGr}
 					<div
 						class="flex items-center justify-between px-0.5 text-[7px] leading-none font-semibold"
@@ -4129,50 +5374,73 @@
 						{/if}
 					</div>
 				{/if}
-				<div class="flex flex-col">
-					<div
-						class="mono-num flex items-center justify-between font-semibold whitespace-nowrap"
-						style="color: {PETRO_COLORS.gr}"
-					>
-						<span>0</span>
-						<span class="font-sans text-[9.5px] font-bold">
-							{#if hasSpectralGr && showSpectralGr}
-								GR / SGR (gAPI) ►
-							{:else}
-								GR (gAPI) ►
-							{/if}
-						</span>
-						<span>200</span>
+				{#if hasSp && showSp}
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between text-[7.5px] leading-none font-semibold whitespace-nowrap"
+							style="color: {PETRO_COLORS.sp}"
+						>
+							<span>{spTrackRange.min}</span>
+							<span class="font-sans text-[7.5px] font-semibold">
+								{spCurveKey === 'SP_NORM' ? 'SP_NORM' : 'SP'} (mV)
+							</span>
+							<span>{spTrackRange.max}</span>
+						</div>
+						<div
+							class="mt-0.5 h-0 w-full border-t border-dashed"
+							style="border-color: {PETRO_COLORS.sp}"
+						></div>
 					</div>
-					<div
-						class="h-0.5 w-full rounded-full"
-						style="background: {PETRO_COLORS.gr}"
-					></div>
-				</div>
+				{/if}
+				{#if hasGr || (!hasCali && !hasBs && !hasSp && !hasSpectralGr)}
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between font-semibold whitespace-nowrap"
+							style="color: {PETRO_COLORS.gr}"
+						>
+							<span>0</span>
+							<span class="font-sans text-[9.5px] font-bold">
+								{#if hasSpectralGr && showSpectralGr}
+									GR / SGR (gAPI) ►
+								{:else}
+									GR (gAPI) ►
+								{/if}
+							</span>
+							<span>200</span>
+						</div>
+						<div
+							class="h-0.5 w-full rounded-full"
+							style="background: {PETRO_COLORS.gr}"
+						></div>
+					</div>
+				{/if}
 			</div>
 
-			<!-- Track 2: RT, RM, RS (0.2 - 2000 ohm.m, 4-decade log scale) -->
+			<!-- Track 2: RT, RM, RS, RXO (0.2 - 2000 ohm.m, 4-decade log scale) -->
 			<div
-				style="left: 15.6%; width: 14.6%;"
+				style="left: {trackLayout.res.left}%; width: {trackLayout.res.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
-				<!-- Deep Resistivity: RT (solid red) -->
-				<div class="flex flex-col">
-					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-						style="color: {PETRO_COLORS.rt}"
-					>
-						<span>0.2</span>
-						<span class="font-sans text-[8px] font-bold">RT (Ω·m) ►</span>
-						<span>2000</span>
+				{#if hasRt || (!hasRm && !hasRs && !hasRxo && !(showEnvCorrections && hasRxoEst))}
+					<!-- Deep Resistivity: RT (solid red) -->
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+							style="color: {PETRO_COLORS.rt}"
+						>
+							<span>0.2</span>
+							<span class="font-sans text-[8px] font-bold">RT (Ω·m) ►</span>
+							<span>2000</span>
+						</div>
+						<div
+							class="mt-[1px] h-[1.5px] w-full"
+							style="background: {PETRO_COLORS.rt}"
+						></div>
 					</div>
-					<div
-						class="mt-[1px] h-[1.5px] w-full"
-						style="background: {PETRO_COLORS.rt}"
-					></div>
-				</div>
+				{/if}
 
 				{#if tsOverlayActive && wellData.curves['RT_MOD']}
+					{@const dimmedResList = [hasRm && 'RM', hasRs && 'RS', hasRxo && 'RXO'].filter(Boolean)}
 					<!-- Hagiwara Modeled Resistivity: RT_MOD (dashed purple) -->
 					<div class="flex flex-col">
 						<div
@@ -4189,17 +5457,15 @@
 						></div>
 					</div>
 
-					<!-- Dimmed RM / RS & Log Decade Ticks -->
+					<!-- Dimmed secondary resistivities & Log Decade Ticks -->
 					<div class="flex flex-col">
-						<div
-							class="mono-num flex items-center justify-between text-[7.5px] leading-none font-medium whitespace-nowrap opacity-45"
-						>
-							<span style="color: {PETRO_COLORS.rm}">RM</span>
-							<span class="font-sans text-[7.5px] text-slate-500"
-								>RM / RS (dimmed)</span
+						{#if dimmedResList.length > 0}
+							<div
+								class="mono-num flex items-center justify-center text-[7.5px] leading-none font-medium whitespace-nowrap text-slate-500 opacity-55"
 							>
-							<span style="color: {PETRO_COLORS.rs}">RS</span>
-						</div>
+								<span class="font-sans">{dimmedResList.join(' / ')} (dimmed)</span>
+							</div>
+						{/if}
 						<div
 							class="mono-num relative h-2.5 w-full text-[7px] font-medium text-slate-500"
 						>
@@ -4218,52 +5484,82 @@
 						</div>
 					</div>
 				{:else}
-					<!-- Medium Resistivity: RM (dashed blue) -->
-					<div class="flex flex-col">
-						<div
-							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-							style="color: {PETRO_COLORS.rm}"
-						>
-							<span>0.2</span>
-							<span class="font-sans text-[8px] font-bold">RM (Ω·m) ►</span>
-							<span>2000</span>
+					{#if hasRm}
+						<!-- Medium Resistivity: RM (dashed blue) -->
+						<div class="flex flex-col">
+							<div
+								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+								style="color: {PETRO_COLORS.rm}"
+							>
+								<span>0.2</span>
+								<span class="font-sans text-[8px] font-bold">RM (Ω·m) ►</span>
+								<span>2000</span>
+							</div>
+							<div
+								class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
+								style="border-color: {PETRO_COLORS.rm}"
+							></div>
 						</div>
-						<div
-							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
-							style="border-color: {PETRO_COLORS.rm}"
-						></div>
-					</div>
+					{/if}
 
-					<!-- Shallow Resistivity: RS (dotted teal) + Log Decade Ticks -->
-					<div class="flex flex-col">
-						<div
-							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-							style="color: {PETRO_COLORS.rs}"
-						>
-							<span>0.2</span>
-							<span class="font-sans text-[8px] font-bold">RS (Ω·m) ►</span>
-							<span>2000</span>
+					{#if hasRs}
+						<!-- Shallow Resistivity: RS (dotted teal) -->
+						<div class="flex flex-col">
+							<div
+								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+								style="color: {PETRO_COLORS.rs}"
+							>
+								<span>0.2</span>
+								<span class="font-sans text-[8px] font-bold">RS (Ω·m) ►</span>
+								<span>2000</span>
+							</div>
+							<div
+								class="mt-[1px] h-0 w-full border-t-[1.5px] border-dotted"
+								style="border-color: {PETRO_COLORS.rs}"
+							></div>
 						</div>
-						<div
-							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dotted"
-							style="border-color: {PETRO_COLORS.rs}"
-						></div>
-						<div
-							class="mono-num relative h-2.5 w-full text-[7px] font-medium text-slate-500"
-						>
-							{#each [[1, '1'], [10, '10'], [100, '100'], [1000, '1k']] as [val, lbl]}
-								{@const pct =
-									((Math.log10(Number(val)) - Math.log10(0.2)) /
-										(Math.log10(2000) - Math.log10(0.2))) *
-									100}
-								<span
-									style="left: {pct}%;"
-									class="absolute bottom-0 -translate-x-1/2 leading-none"
+					{/if}
+
+					{#if hasRxo || (showEnvCorrections && hasRxoEst)}
+						<!-- Flushed-Zone Resistivity: RXO / RXO_EST (dash-dot amber) -->
+						<div class="flex flex-col">
+							<div
+								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+								style="color: {hasRxo ? PETRO_COLORS.rxo : PETRO_COLORS.rxoEst}"
+							>
+								<span>0.2</span>
+								<span class="font-sans text-[8px] font-bold"
+									>{hasRxo
+										? showEnvCorrections && hasRxoEst
+											? 'RXO / EST ►'
+											: 'RXO (Ω·m) ►'
+										: 'RXO_EST ►'}</span
 								>
-									{lbl}
-								</span>
-							{/each}
+								<span>2000</span>
+							</div>
+							<div
+								class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
+								style="border-color: {hasRxo ? PETRO_COLORS.rxo : PETRO_COLORS.rxoEst}"
+							></div>
 						</div>
+					{/if}
+
+					<!-- Log Decade Ticks -->
+					<div
+						class="mono-num relative h-2.5 w-full text-[7px] font-medium text-slate-500"
+					>
+						{#each [[1, '1'], [10, '10'], [100, '100'], [1000, '1k']] as [val, lbl]}
+							{@const pct =
+								((Math.log10(Number(val)) - Math.log10(0.2)) /
+									(Math.log10(2000) - Math.log10(0.2))) *
+								100}
+							<span
+								style="left: {pct}%;"
+								class="absolute bottom-0 -translate-x-1/2 leading-none"
+							>
+								{lbl}
+							</span>
+						{/each}
 					</div>
 
 					{#if showToc && wellData.curves['DELTA_LOG_R']?.some((v) => v !== null)}
@@ -4284,42 +5580,81 @@
 				{/if}
 			</div>
 
-			<!-- Track 3: Vertically Stacked RHOB (1.95 -> 2.95), NPHI (0.45 -> -0.15), PEF (0 -> 10), DRHO (-0.25 -> 0.25) -->
+			<!-- Track 3: Vertically Stacked RHOB, RHOB_DEN_CORR, NPHI, DTC, PEF, DRHO (present curves only) -->
 			<div
-				style="left: 31.2%; width: 14.6%;"
+				style="left: {trackLayout.porLogs.left}%; width: {trackLayout.porLogs.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
-				<!-- Row 1: RHOB (1.95 -> 2.95 g/cc, increases left to right, solid red) -->
-				<div class="flex flex-col">
-					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-						style="color: {PETRO_COLORS.rhob}"
+				{#if hasRhob || hasRhobDenCorr || (!hasNphi && !(hasDtc && showDtc) && !hasPef && !hasDrho)}
+					<!-- Row 1: RHOB (clickable scale toggle: Standard 1.95–2.95 ↔ Unconsolidated Sandstone 1.85–2.85 g/cc) -->
+					<button
+						type="button"
+						onclick={toggleRhobScale}
+						title="RHOB scale: {activeRhobScale.label}. Click to toggle between Standard (1.95–2.95) and Unconsolidated Sandstone (1.85–2.85 g/cc)."
+						class="group -mx-0.5 flex w-[calc(100%+4px)] cursor-pointer flex-col rounded-2xs px-0.5 text-left transition-colors hover:bg-red-50/80"
 					>
-						<span>1.95</span>
-						<span class="font-sans text-[8px] font-bold">RHOB (g/cc) ►</span>
-						<span>2.95</span>
-					</div>
-					<div
-						class="mt-[1px] h-[1.5px] w-full"
-						style="background: {PETRO_COLORS.rhob}"
-					></div>
-				</div>
+						<div
+							class="mono-num flex w-full items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+							style="color: {PETRO_COLORS.rhob}"
+						>
+							<span>{activeRhobScale.min.toFixed(2)}</span>
+							<span class="inline-flex items-center gap-0.5 font-sans text-[8px] font-bold">
+								<span>RHOB (g/cc) ►</span>
+								<span
+									data-export-hide
+									class="text-[7px] font-normal opacity-55 transition-opacity group-hover:opacity-100"
+									>⇄</span
+								>
+							</span>
+							<span>{activeRhobScale.max.toFixed(2)}</span>
+						</div>
+						<div
+							class="mt-[1px] h-[1.5px] w-full"
+							style="background: {PETRO_COLORS.rhob}"
+						></div>
+					</button>
+				{/if}
 
-				<!-- Row 2: NPHI (0.45 <- -0.15 v/v, increases right to left, dashed blue) -->
-				<div class="flex flex-col">
+				{#if hasRhobDenCorr}
+					<!-- Row 1b: Badhole-reconstructed RHOB_DEN_CORR (dashed amber) & optional RHOB_SYN QC curve -->
 					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-						style="color: {PETRO_COLORS.nphi}"
+						class="flex flex-col"
+						title={hasRhobSyn
+							? 'RHOB_DEN_CORR (dashed amber): badhole-reconstructed density · RHOB_SYN (dotted amber): continuous synthetic QC curve'
+							: 'RHOB_DEN_CORR (dashed amber): badhole-reconstructed density'}
 					>
-						<span>0.45</span>
-						<span class="font-sans text-[8px] font-bold">◄ NPHI (v/v)</span>
-						<span>-0.15</span>
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-[#D97706]"
+						>
+							<span>{activeRhobScale.min.toFixed(2)}</span>
+							<span class="font-sans text-[7.5px] font-bold">
+								{hasRhobSyn ? 'RHOB_DEN_CORR / SYN ►' : 'RHOB_DEN_CORR ►'}
+							</span>
+							<span>{activeRhobScale.max.toFixed(2)}</span>
+						</div>
+						<div
+							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed border-[#D97706]"
+						></div>
 					</div>
-					<div
-						class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
-						style="border-color: {PETRO_COLORS.nphi}"
-					></div>
-				</div>
+				{/if}
+
+				{#if hasNphi}
+					<!-- Row 2: NPHI (0.45 <- -0.15 v/v, increases right to left, dashed blue) -->
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+							style="color: {PETRO_COLORS.nphi}"
+						>
+							<span>0.45</span>
+							<span class="font-sans text-[8px] font-bold">◄ NPHI (v/v)</span>
+							<span>-0.15</span>
+						</div>
+						<div
+							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
+							style="border-color: {PETRO_COLORS.nphi}"
+						></div>
+					</div>
+				{/if}
 
 				{#if hasDtc && showDtc}
 					<!-- Row 2b: DTC (140 <- 40 us/ft, increases right to left, dash-dot emerald) -->
@@ -4339,42 +5674,46 @@
 					</div>
 				{/if}
 
-				<!-- Row 3: PEF (0 -> 10 b/e, increases left to right, light dotted purple) -->
-				<div class="flex flex-col opacity-75">
-					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-medium whitespace-nowrap"
-						style="color: {PETRO_COLORS.pef}"
-					>
-						<span>0</span>
-						<span class="font-sans text-[8px] font-semibold">PEF (b/e) ►</span>
-						<span>10</span>
+				{#if hasPef}
+					<!-- Row 3: PEF (0 -> 10 b/e, increases left to right, light dotted purple) -->
+					<div class="flex flex-col opacity-75">
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-medium whitespace-nowrap"
+							style="color: {PETRO_COLORS.pef}"
+						>
+							<span>0</span>
+							<span class="font-sans text-[8px] font-semibold">PEF (b/e) ►</span>
+							<span>10</span>
+						</div>
+						<div
+							class="mt-[1px] h-0 w-full border-t border-dotted"
+							style="border-color: {PETRO_COLORS.pef}"
+						></div>
 					</div>
-					<div
-						class="mt-[1px] h-0 w-full border-t border-dotted"
-						style="border-color: {PETRO_COLORS.pef}"
-					></div>
-				</div>
+				{/if}
 
-				<!-- Row 4: DRHO (-0.25 -> 0.25 g/cc, increases left to right, light dotted amber with zero-fill) -->
-				<div class="flex flex-col opacity-80">
-					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-medium whitespace-nowrap"
-						style="color: {PETRO_COLORS.drho}"
-					>
-						<span>-0.25</span>
-						<span class="font-sans text-[8px] font-semibold">DRHO (g/cc) ►</span>
-						<span>0.25</span>
+				{#if hasDrho}
+					<!-- Row 4: DRHO (-0.25 -> 0.25 g/cc, increases left to right, light dotted amber with zero-fill) -->
+					<div class="flex flex-col opacity-80">
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-medium whitespace-nowrap"
+							style="color: {PETRO_COLORS.drho}"
+						>
+							<span>-0.25</span>
+							<span class="font-sans text-[8px] font-semibold">DRHO (g/cc) ►</span>
+							<span>0.25</span>
+						</div>
+						<div
+							class="mt-[1px] h-0 w-full border-t border-dotted"
+							style="border-color: {PETRO_COLORS.drho}"
+						></div>
 					</div>
-					<div
-						class="mt-[1px] h-0 w-full border-t border-dotted"
-						style="border-color: {PETRO_COLORS.drho}"
-					></div>
-				</div>
+				{/if}
 			</div>
 
-			<!-- Track 4: LITH (0 -> 1 v/v) & PHIT / CPORE (0 -> 0.5 v/v) -->
+			<!-- Track 4: LITH (0 -> 1 v/v matrix) + kerogen TOC overlay -->
 			<div
-				style="left: 46.8%; width: 14.6%;"
+				style="left: {trackLayout.litho.left}%; width: {trackLayout.litho.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				{#if tsOverlayActive}
@@ -4458,20 +5797,6 @@
 							<div class="mt-0.5 h-[1.5px] w-full bg-slate-400"></div>
 						{/if}
 					</div>
-					<div class="flex flex-col">
-						<div
-							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-							style="color: {PETRO_COLORS.phie}"
-						>
-							<span>0</span>
-							<span class="font-sans text-[8px] font-bold">PHIT / CORE ►</span>
-							<span>0.5</span>
-						</div>
-						<div
-							class="mt-0.5 h-[1.5px] w-full"
-							style="background: {PETRO_COLORS.phit}"
-						></div>
-					</div>
 					{#if showToc && wellData.curves['TOC']?.some((v) => v !== null)}
 						<div class="flex flex-col">
 							<div
@@ -4485,11 +5810,117 @@
 						</div>
 					{/if}
 				{/if}
+				{#if showFluidInPore && hasFluidCurves}
+					<div
+						class="mt-0.5 flex flex-wrap items-center justify-center gap-1"
+						title="Bulk rock view: matrix (1 − PHIT) + pore fluids (VOIL / VGAS / VWATER) = 1 v/v."
+					>
+						{#each [{ key: 'VOIL', label: 'OIL', color: PETRO_COLORS.oil, show: wellData.curves['VOIL']?.some((v) => v !== null) }, { key: 'VGAS', label: 'GAS', color: PETRO_COLORS.gas, show: wellData.curves['VGAS']?.some((v) => v !== null) }, { key: 'SW', label: 'WATER', color: PETRO_COLORS.water, show: hasFluidCurves }] as fluid (fluid.key)}
+							{#if fluid.show}
+								<span
+									class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[7px] leading-tight font-semibold text-slate-700 shadow-2xs"
+								>
+									<span
+										class="rounded-2xs inline-block h-1.5 w-1.5 border border-slate-300"
+										style="background-color: {fluid.color};"
+									></span>
+									<span>{fluid.label}</span>
+								</span>
+							{/if}
+						{/each}
+					</div>
+				{:else if showFluidInPore && hasPhitCurve}
+					<div
+						class="mt-0.5 flex items-center justify-center"
+						title="Bulk rock view: solid matrix (1 − PHIT) + unfilled pore space = 1 v/v."
+					>
+						<span
+							class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[7px] leading-tight font-semibold text-slate-600 shadow-2xs"
+						>
+							<span
+								class="rounded-2xs inline-block h-1.5 w-1.5 border border-slate-300 bg-white"
+							></span>
+							<span>PORE</span>
+						</span>
+					</div>
+				{:else if !showFluidInPore && hasPhitCurve}
+					<div
+						class="mt-0.5 flex items-center justify-center"
+						title="Matrix-only view: mineral volumes normalized across 0–1 v/v (pore space excluded)."
+					>
+						<span
+							class="rounded-2xs inline-flex items-center border border-slate-200/80 bg-slate-50 px-1 py-0 text-[7px] leading-tight font-medium text-slate-500"
+						>
+							Matrix only (0–1)
+						</span>
+					</div>
+				{/if}
+			</div>
+			<!-- Track 5: PHIT / PHIE / CORE (0 -> 0.5 v/v true scale, present curves only) -->
+			<div
+				style="left: {trackLayout.porosity.left}%; width: {trackLayout.porosity.width}%;"
+				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
+			>
+				<div
+					class="mono-num flex items-center justify-between font-semibold whitespace-nowrap"
+					style="color: {PETRO_COLORS.phie}"
+				>
+					<span class="text-[7px]">0</span>
+					<span class="font-sans text-[7.5px] font-bold">
+						{poroHeaderLabels.length > 0 ? poroHeaderLabels.join('/') : 'POROSITY'} ►
+					</span>
+					<span class="text-[7px]">0.5</span>
+				</div>
+				<div class="flex flex-col">
+					<div
+						class="mono-num relative h-3 w-full text-[7.5px] font-medium text-slate-500"
+					>
+						{#each [[0.1, '.1'], [0.2, '.2'], [0.3, '.3'], [0.4, '.4']] as [val, lbl]}
+							{@const pct =
+								((Number(val) - POROSITY_TRACK_RANGE[0]) /
+									(POROSITY_TRACK_RANGE[1] - POROSITY_TRACK_RANGE[0])) *
+								100}
+							<span
+								style="left: {pct}%;"
+								class="absolute bottom-0.5 -translate-x-1/2 leading-none"
+							>
+								{lbl}
+							</span>
+							<span
+								style="left: {pct}%; background: {PETRO_COLORS.phit};"
+								class="absolute bottom-0 h-1 w-[1px] -translate-x-1/2 opacity-70"
+							></span>
+						{/each}
+					</div>
+					<div class="flex w-full items-center gap-0.5">
+						{#if hasPhitCurve || poroHeaderLabels.length === 0}
+							<div
+								class="h-[1.5px] flex-1"
+								style="background: {PETRO_COLORS.phit}"
+								title="PHIT (total porosity, solid blue)"
+							></div>
+						{/if}
+						{#if hasPhie}
+							<div
+								class="h-0 flex-1 border-t-[1.5px] border-dashed"
+								style="border-color: {PETRO_COLORS.phie}"
+								title="PHIE (effective porosity, dashed blue)"
+							></div>
+						{/if}
+						{#if hasCorePor}
+							<div
+								class="h-[1.5px] flex-1 border-t-[1.5px] border-dashed"
+								style="border-color: {PETRO_COLORS.core}"
+								title="CPORE (core plugs)"
+							></div>
+						{/if}
+					</div>
+				</div>
 			</div>
 
-			<!-- Track 5: PERM & PERM_TRANS (0.01 - 10000 mD, 6-decade log scale) -->
+			<!-- Track 6: PERM & PERM_TRANS (0.01 - 10000 mD, 6-decade log scale) -->
 			<div
-				style="left: 62.4%; width: 14.6%;"
+				style="left: {trackLayout.perm.left}%; width: {trackLayout.perm.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
 				<div
@@ -4498,7 +5929,7 @@
 				>
 					<span>0.01</span>
 					<span class="font-sans text-[8.5px] font-bold">
-						PERM / CORE{#if wellData.curves['PERM_TRANS']}<span style="color: #7C3AED">
+						PERM{#if hasCorePerm} / CORE{/if}{#if hasPermTrans}<span style="color: #7C3AED">
 								/ P_TR</span
 							>{/if} (mD) ►
 					</span>
@@ -4537,7 +5968,7 @@
 					</div>
 					<div class="flex w-full items-center gap-0.5">
 						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.perm}"></div>
-						{#if wellData.curves['PERM_TRANS']}
+						{#if hasPermTrans}
 							<div
 								class="h-[1.5px] flex-1 border-t border-dashed border-[#7C3AED]"
 							></div>
@@ -4546,9 +5977,96 @@
 				</div>
 			</div>
 
-			<!-- Track 6: ROCK_FLAG / DRT (Compact Rock Type Track between PERM and SW) -->
+			<!-- Track 6B: FPT Formation / Excess Pressure, Gradients & Contacts (next to PERM/Mobility) -->
+			{#if fptTrackVisible && trackLayout.fpt}
+				{@const fptPu = fptOverlayResult?.units?.pressure ?? fpt.pressureUnit}
+				{@const xLo = fptXRangeDisplay[0]}
+				{@const xHi = fptXRangeDisplay[1]}
+				{@const xMid = 0.5 * (xLo + xHi)}
+				<div
+					style="left: {trackLayout.fpt.left}%; width: {trackLayout.fpt.width}%;"
+					class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 bg-sky-50/25 px-1 py-0.5"
+				>
+					<div class="flex items-center justify-between gap-0.5 whitespace-nowrap">
+						<span class="font-sans text-[8px] font-bold text-sky-900">
+							FPT {fptTrackMode === 'excess' ? 'EXC' : 'P'} ({fptPu})
+						</span>
+						<div class="flex items-center gap-0.5 text-[7px]">
+							<button
+								type="button"
+								onclick={() =>
+									(fptTrackMode =
+										fptTrackMode === 'excess' ? 'pressure' : 'excess')}
+								class="rounded-2xs border border-sky-300 bg-white px-1 py-0 font-semibold text-sky-800 hover:bg-sky-100"
+								title="Switch between Excess Pressure (best gradient separation) and Formation Pressure"
+							>
+								{fptTrackMode === 'excess' ? 'Exc' : 'P'}
+							</button>
+							<button
+								type="button"
+								onclick={() =>
+									(fptOverlayScope =
+										fptOverlayScope === 'well' ? 'field' : 'well')}
+								class="rounded-2xs border px-1 py-0 font-semibold {fptOverlayScope ===
+								'field'
+									? 'border-indigo-400 bg-indigo-50 text-indigo-800'
+									: 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100'}"
+								title={fptOverlayScope === 'well'
+									? 'Showing this well FPT analysis — click to overlay Field-wide gradients & offset wells'
+									: 'Showing Field-wide FPT analysis + offset wells — click to show this well only'}
+							>
+								{fptOverlayScope === 'well' ? 'Well' : 'Field'}
+							</button>
+						</div>
+					</div>
+					<div
+						class="flex items-center justify-between text-[7.5px] leading-none whitespace-nowrap text-slate-600"
+					>
+						<span class="flex items-center gap-1 font-semibold">
+							<span style="color: {FPT_FLUID_COLORS.GAS}">●G</span>
+							<span style="color: {FPT_FLUID_COLORS.OIL}">●O</span>
+							<span style="color: {FPT_FLUID_COLORS.WATER}">●W</span>
+						</span>
+						{#if fptOverlayLoading}
+							<span class="text-[7px] text-sky-600">loading…</span>
+						{:else if effectiveDepthIndex === 'MD'}
+							<span
+								class="text-[7px] text-slate-500"
+								title="Gradients mapped along well trajectory via TVDSS(MD)">MD~</span
+							>
+						{:else}
+							<span class="text-[7px] text-slate-500">TVDSS</span>
+						{/if}
+					</div>
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between text-[7.5px] leading-none font-medium text-slate-600"
+						>
+							<span>{fmtNum(xLo, 0)}</span>
+							<span class="opacity-75">{fmtNum(xMid, 0)}</span>
+							<span>{fmtNum(xHi, 0)}</span>
+						</div>
+						<div class="mt-0.5 flex h-[1.5px] w-full gap-0.5">
+							<div
+								class="flex-1"
+								style="background: {FPT_FLUID_COLORS.GAS}"
+							></div>
+							<div
+								class="flex-1"
+								style="background: {FPT_FLUID_COLORS.OIL}"
+							></div>
+							<div
+								class="flex-1"
+								style="background: {FPT_FLUID_COLORS.WATER}"
+							></div>
+						</div>
+					</div>
+				</div>
+			{/if}
+
+			<!-- Track 7: ROCK_FLAG / DRT (Compact Rock Type Track between PERM and SW) -->
 			<div
-				style="left: 78.0%; width: 6.4%;"
+				style="left: {trackLayout.drt.left}%; width: {trackLayout.drt.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 bg-slate-50/40 px-0.5 py-0.5"
 				title="Discrete Rock Type (ROCK_FLAG) — {activeRockTypeInfo.indicatorLabel} ({activeRockTypeInfo.isPreview
 					? 'Live Preview from PHIT & PERM'
@@ -4592,19 +6110,26 @@
 				{/if}
 			</div>
 
-			<!-- Track 7: SW (1.0 <- 0.0 v/v), Fluid Types & Pay / Override Flags -->
+			<!-- Track 8: SW (1.0 <- 0.0 v/v), Fluid Types & Pay / Override Flags -->
 			<div
-				style="left: 85.4%; width: 14.6%;"
+				style="left: {trackLayout.sat.left}%; width: {trackLayout.sat.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
-				<!-- Top row: Saturation Scale & Curves (SW, SWIRR, SHF) -->
+				<!-- Top row: Saturation Scale & Curves (active model SWT/SWE, SWIRR, SHF) -->
 				<div class="flex flex-col">
 					<div
 						class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-slate-700"
 					>
 						<span>1.0</span>
 						<span class="inline-flex items-center gap-1 font-sans text-[8px] font-bold">
-							<span style="color: {PETRO_COLORS.water}">◄ SW</span>
+							<span style="color: {PETRO_COLORS.water}">◄ {activeModelSat.sw}</span>
+							{#if !wellData.curves[activeModelSat.sw]?.some((v) => Number.isFinite(v))}
+								<span
+									class="text-[#B45309] font-semibold"
+									title="The active model curve ({activeModelSat.sw}) is not available. Re-run Saturation."
+									>· missing</span
+								>
+							{/if}
 							{#if wellData.curves['SWIRR']}
 								<span class="text-[#D97706] font-semibold" title="Irreducible Water Saturation (dotted orange)">· SWIRR</span>
 							{/if}
@@ -4615,7 +6140,7 @@
 						<span>0.0</span>
 					</div>
 					<div class="mt-0.5 flex w-full items-center gap-0.5">
-						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.water}" title="SW (solid blue)"></div>
+						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.water}" title="{activeModelSat.sw} (solid blue)"></div>
 						{#if wellData.curves['SWIRR']}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dotted border-[#D97706]" title="SWIRR (dotted orange)"></div>
 						{/if}
@@ -4685,6 +6210,94 @@
 					</span>
 				</div>
 			</div>
+
+			<!-- Track 9: Mud Gas (Haworth 1985) Fluid Type & Wh/Bh Crossover -->
+			{#if mudGasTrackVisible && trackLayout.mudGas}
+				<div
+					style="left: {trackLayout.mudGas.left}%; width: {trackLayout.mudGas.width}%;"
+					class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-r border-slate-200/70 bg-orange-50/20 px-0.5 py-0.5"
+				>
+					<div class="flex items-center justify-between gap-0.5 leading-none">
+						<button
+							type="button"
+							onclick={() => (workbench.crossplotTemplateOverride = 'mud-gas')}
+							class="truncate text-[8px] font-bold text-orange-800 hover:underline"
+							title="Haworth (1985) Mud Gas Fluid Typing — click to open 4-track Mud Gas plot"
+						>
+							MUD GAS
+						</button>
+						<button
+							type="button"
+							onclick={() =>
+								(mudGasTrackMode = mudGasTrackMode === 'flag' ? 'ratios' : 'flag')}
+							class="rounded-2xs border border-orange-300/80 bg-white/90 px-1 py-0 text-[7px] font-bold text-orange-800 hover:bg-orange-100"
+							title="Toggle between Haworth Fluid Flag (+ ΣGas hairline) and Wh/Bh log crossover"
+						>
+							{mudGasTrackMode === 'flag' ? 'FLAG' : 'Wh/Bh'}
+						</button>
+					</div>
+
+					{#if mudGasTrackMode === 'flag'}
+						<div class="flex flex-wrap items-center justify-center gap-0.5 text-[6.5px] leading-tight">
+							{#each [
+								[1, 'DG'],
+								[2, 'G'],
+								[4, 'C'],
+								[3, 'HG'],
+								[5, 'O'],
+								[6, 'RO']
+							] as [code, abbr]}
+								{@const meta = HAWORTH_CLASSES[code as number]}
+								<span
+									class="inline-flex items-center gap-0.5 font-semibold text-slate-700"
+									title={meta.label}
+								>
+									<span
+										class="inline-block h-1.5 w-1.5 rounded-2xs"
+										style="background: {meta.color}"
+									></span>
+									<span>{abbr}</span>
+								</span>
+							{/each}
+						</div>
+						<div class="flex items-center justify-between border-t border-slate-200/70 pt-0.5 text-[6.5px] leading-none text-slate-600">
+							<span class="mono-num" title="Normalized log Total Gas hairline (10 to 100,000 ppm)">ΣG 10–10⁵</span>
+							{#if hasObmHoleSection}
+								<span
+									class="rounded-2xs bg-amber-100 px-0.5 font-bold text-amber-900"
+									title="OBM/SBM detected in hole sections: heavier gases may partition into mud oil"
+								>
+									OBM
+								</span>
+							{:else if !mudGasDetection.available && hasAncillaryMudGasPeaks}
+								<span
+									class="rounded-2xs bg-slate-200/80 px-0.5 font-bold text-slate-700"
+									title="Discrete PDF / ancillary peaks"
+								>
+									PDF
+								</span>
+							{:else if mudGasDetection.completeness === 'c1_c3'}
+								<span
+									class="rounded-2xs bg-amber-100 px-0.5 font-bold text-amber-900"
+									title="C1–C3 only (Character Ratio Ch unavailable)"
+								>
+									C1-3
+								</span>
+							{/if}
+						</div>
+					{:else}
+						<div class="flex items-center justify-center gap-1 text-[7px] font-bold leading-none">
+							<span class="text-red-600">Wh%</span>
+							<span class="text-teal-700">Bh</span>
+						</div>
+						<div class="mono-num flex items-center justify-between border-t border-slate-200/70 pt-0.5 text-[7px] leading-none text-slate-600">
+							<span>0.1</span>
+							<span>10</span>
+							<span>1k</span>
+						</div>
+					{/if}
+				</div>
+			{/if}
 		</div>
 	</div>
 
@@ -4720,60 +6333,180 @@
 			</div>
 		{/if}
 
-		<!-- Interactive Depth Gutter Overlay (MD & TVDSS tracks) -->
+		<!-- Interactive Depth & Zones Gutter Overlay (MD, TVDSS & dedicated ZONES tracks) -->
 		<div
 			style="width: {plotAreaLeft}px;"
 			class="pointer-events-none absolute top-[6px] bottom-[8px] left-0 overflow-hidden border-r border-slate-300 bg-white select-none"
 		>
-			{#if showDualDepth}
-				<!-- Primary Depth Column (Left) -->
-				<div class="absolute top-0 bottom-0 left-0 w-1/2 border-r border-slate-200">
-					{#each depthGutterTicks.primary as tick (tick.key)}
-						<div
-							style="top: {tick.pct}%;"
-							class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-0.5 pl-1 font-mono text-[8.5px] font-medium text-slate-800"
-						>
-							<span class="truncate leading-none">{tick.text}</span>
-							<div class="h-[1px] w-2 shrink-0 bg-slate-400"></div>
-						</div>
-					{/each}
-					{#each depthGutterTicks.primaryMinor as minPct, idx (`pmin_${idx}`)}
-						<div
-							style="top: {minPct}%;"
-							class="absolute right-0 h-[1px] w-1 -translate-y-1/2 bg-slate-300"
-						></div>
-					{/each}
-				</div>
+			<div style="width: {depthTrackWidth}px;" class="absolute top-0 bottom-0 left-0">
+				{#if showDualDepth}
+					<!-- Primary Depth Column (Left) -->
+					<div class="absolute top-0 bottom-0 left-0 w-1/2 border-r border-slate-200">
+						{#each depthGutterTicks.primary as tick (tick.key)}
+							<div
+								style="top: {tick.pct}%;"
+								class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-0.5 pl-1 font-mono text-[8.5px] font-medium text-slate-800"
+							>
+								<span class="truncate leading-none">{tick.text}</span>
+								<div class="h-[1px] w-2 shrink-0 bg-slate-400"></div>
+							</div>
+						{/each}
+						{#each depthGutterTicks.primaryMinor as minPct, idx (`pmin_${idx}`)}
+							<div
+								style="top: {minPct}%;"
+								class="absolute right-0 h-[1px] w-1 -translate-y-1/2 bg-slate-300"
+							></div>
+						{/each}
+					</div>
 
-				<!-- Secondary Depth Column (Right: TVDSS or MD) -->
-				<div class="absolute top-0 right-0 bottom-0 w-1/2 bg-sky-50/20">
-					{#each depthGutterTicks.secondary as tick (tick.key)}
+					<!-- Secondary Depth Column (Right: TVDSS or MD) -->
+					<div class="absolute top-0 right-0 bottom-0 w-1/2 bg-sky-50/20">
+						{#each depthGutterTicks.secondary as tick (tick.key)}
+							<div
+								style="top: {tick.pct}%;"
+								class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-1 pl-0.5 font-mono text-[8.5px] font-medium text-sky-900"
+							>
+								<div class="h-[1px] w-2 shrink-0 bg-sky-400"></div>
+								<span class="ml-auto truncate leading-none">{tick.text}</span>
+							</div>
+						{/each}
+					</div>
+				{:else}
+					<!-- Single Column Depth Track -->
+					<div class="absolute inset-0">
+						{#each depthGutterTicks.primary as tick (tick.key)}
+							<div
+								style="top: {tick.pct}%;"
+								class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-1 pl-1.5 font-mono text-[8.5px] font-medium text-slate-800"
+							>
+								<span class="truncate leading-none">{tick.text}</span>
+								<div class="h-[1px] w-2.5 shrink-0 bg-slate-400"></div>
+							</div>
+						{/each}
+						{#each depthGutterTicks.primaryMinor as minPct, idx (`smin_${idx}`)}
+							<div
+								style="top: {minPct}%;"
+								class="absolute right-0 h-[1px] w-1.5 -translate-y-1/2 bg-slate-300"
+							></div>
+						{/each}
+					</div>
+				{/if}
+			</div>
+
+			{#if showZoneColumn}
+				<!-- Dedicated Formation Zones Column (between Depth and GR) -->
+				<div
+					style="left: {depthTrackWidth}px; width: {zoneTrackWidth}px;"
+					class="absolute top-0 bottom-0 overflow-hidden border-l border-slate-300 bg-white"
+				>
+					{#each zoneColumnLayout.bands as band (band.key)}
 						<div
-							style="top: {tick.pct}%;"
-							class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-1 pl-0.5 font-mono text-[8.5px] font-medium text-sky-900"
+							style="top: {band.topPct}%; height: {band.heightPct}%; background: {band.color};"
+							class="absolute right-0 left-0"
+						></div>
+					{/each}
+					{#each zoneColumnLayout.lines as linePct, lIdx (`zline_${lIdx}`)}
+						<div
+							style="top: {linePct}%;"
+							class="absolute right-0 left-0 border-t border-dashed border-blue-600/75"
+						></div>
+					{/each}
+					<svg
+						viewBox="0 0 {zoneTrackWidth} {Math.max(40, Math.round(plotAreaHeight))}"
+						preserveAspectRatio="none"
+						class="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+					>
+						{#each zoneColumnLayout.labels as lbl (lbl.key)}
+							{#if !lbl.pinned}
+								{@const y1 = (lbl.labelPct / 100) * Math.max(40, plotAreaHeight)}
+								{@const y2 = (lbl.topPct / 100) * Math.max(40, plotAreaHeight)}
+								{#if lbl.shifted}
+									<line
+										x1={zoneTrackWidth - 9}
+										y1={y1}
+										x2={zoneTrackWidth}
+										y2={y2}
+										stroke="rgba(37, 99, 235, 0.75)"
+										stroke-width="0.9"
+									/>
+								{:else}
+									<line
+										x1={zoneTrackWidth - 5}
+										y1={y2}
+										x2={zoneTrackWidth}
+										y2={y2}
+										stroke="rgba(37, 99, 235, 0.9)"
+										stroke-width="1.2"
+									/>
+								{/if}
+							{/if}
+						{/each}
+					</svg>
+					{#each zoneColumnLayout.labels as lbl (lbl.key)}
+						<div
+							style="top: {lbl.labelPct}%;"
+							title={lbl.tooltip}
+							class="pointer-events-auto absolute right-[9px] left-[3px] -translate-y-1/2 truncate rounded-2xs bg-white/80 px-0.5 font-mono text-[8.5px] leading-[1.05] font-semibold {lbl.pinned
+								? 'text-slate-600'
+								: 'text-blue-900'}"
 						>
-							<div class="h-[1px] w-2 shrink-0 bg-sky-400"></div>
-							<span class="ml-auto truncate leading-none">{tick.text}</span>
+							{lbl.name}
 						</div>
 					{/each}
 				</div>
-			{:else}
-				<!-- Single Column Depth Track -->
-				<div class="absolute inset-0">
-					{#each depthGutterTicks.primary as tick (tick.key)}
+			{/if}
+
+			{#if showPerfColumn}
+				<!-- Dedicated Slim Perforation / DST Rail (between Zones and GR) -->
+				<div
+					style="left: {depthTrackWidth + zoneTrackWidth}px; width: {perfTrackWidth}px;"
+					class="absolute top-0 bottom-0 overflow-hidden border-l border-slate-300 bg-white"
+				>
+					{#each zoneColumnLayout.lines as linePct, lIdx (`pline_${lIdx}`)}
 						<div
-							style="top: {tick.pct}%;"
-							class="absolute right-0 left-0 flex -translate-y-1/2 items-center justify-between pr-1 pl-1.5 font-mono text-[8.5px] font-medium text-slate-800"
-						>
-							<span class="truncate leading-none">{tick.text}</span>
-							<div class="h-[1px] w-2.5 shrink-0 bg-slate-400"></div>
-						</div>
-					{/each}
-					{#each depthGutterTicks.primaryMinor as minPct, idx (`smin_${idx}`)}
-						<div
-							style="top: {minPct}%;"
-							class="absolute right-0 h-[1px] w-1.5 -translate-y-1/2 bg-slate-300"
+							style="top: {linePct}%;"
+							class="absolute right-0 left-0 border-t border-dashed border-blue-600/40"
 						></div>
+					{/each}
+					{#each perfColumnLayout as perf (perf.key)}
+						<div
+							style="top: {perf.topPct}%; height: {perf.heightPct}%;"
+							class="absolute right-0 left-0 bg-orange-600/8"
+						></div>
+						<div
+							style="top: {perf.topPct}%; height: {perf.heightPct}%;"
+							title={perf.tooltip}
+							class="pointer-events-auto absolute right-0 w-[5px] border-y border-l border-orange-900/80 bg-orange-600"
+						></div>
+					{/each}
+					<svg
+						viewBox="0 0 {perfTrackWidth} {Math.max(40, Math.round(plotAreaHeight))}"
+						preserveAspectRatio="none"
+						class="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+					>
+						{#each perfColumnLayout as perf (perf.key)}
+							{#if perf.shifted}
+								{@const y1 = (perf.labelPct / 100) * Math.max(40, plotAreaHeight)}
+								{@const y2 = (perf.midPct / 100) * Math.max(40, plotAreaHeight)}
+								<line
+									x1={perfTrackWidth - 8}
+									y1={y1}
+									x2={perfTrackWidth - 5}
+									y2={y2}
+									stroke="rgba(234, 88, 12, 0.85)"
+									stroke-width="0.9"
+								/>
+							{/if}
+						{/each}
+					</svg>
+					{#each perfColumnLayout as perf (perf.key)}
+						<div
+							style="top: {perf.labelPct}%;"
+							title={perf.tooltip}
+							class="pointer-events-auto absolute right-[7px] left-[2px] -translate-y-1/2 truncate rounded-2xs border border-orange-300 bg-orange-50/95 px-0.5 font-mono text-[8px] leading-[1.05] font-bold text-orange-900"
+						>
+							{perf.name}
+						</div>
 					{/each}
 				</div>
 			{/if}
@@ -4912,7 +6645,7 @@
 				>
 					<!-- Track 1: Lithology / GR / CALI -->
 					<div
-						style="left: 0.0%; width: 14.6%;"
+						style="left: {trackLayout.gr.left}%; width: {trackLayout.gr.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5000,7 +6733,7 @@
 
 					<!-- Track 2: Resistivity -->
 					<div
-						style="left: 15.6%; width: 14.6%;"
+						style="left: {trackLayout.res.left}%; width: {trackLayout.res.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5014,9 +6747,22 @@
 						<div class="flex items-center justify-between">
 							<span class="font-bold" style="color: {PETRO_COLORS.rt}">RT</span>
 							<span class="mono-num font-semibold"
-								>{fmtNum(readout.RT ?? readout.RD ?? readout.RDEP, 2)}</span
+								>{fmtNum(
+									readout.RT ?? readout.RD ?? readout.RDEP ?? readout.RDEEP ?? readout.LLD,
+									2
+								)}</span
 							>
 						</div>
+						{#if showEnvCorrections && readout.RT_ENV_CORR !== null && readout.RT_ENV_CORR !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold" style="color: {PETRO_COLORS.rt}"
+									>RT_ENV</span
+								>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.RT_ENV_CORR, 2)}</span
+								>
+							</div>
+						{/if}
 						{#if tsOverlayActive && readout.RT_MOD !== null && readout.RT_MOD !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold" style="color: {PETRO_COLORS.rtMod}"
@@ -5027,19 +6773,52 @@
 								>
 							</div>
 						{/if}
-						{#if (readout.RM ?? readout.RMED) !== null && (readout.RM ?? readout.RMED) !== undefined}
+						{#if (readout.RM ?? readout.RMED ?? readout.ILM ?? readout.RLA3) !== null && (readout.RM ?? readout.RMED ?? readout.ILM ?? readout.RLA3) !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold" style="color: {PETRO_COLORS.rm}">RM</span>
 								<span class="mono-num font-semibold"
-									>{fmtNum(readout.RM ?? readout.RMED, 2)}</span
+									>{fmtNum(readout.RM ?? readout.RMED ?? readout.ILM ?? readout.RLA3, 2)}</span
 								>
 							</div>
 						{/if}
-						{#if (readout.RS ?? readout.RSHAL) !== null && (readout.RS ?? readout.RSHAL) !== undefined}
+						{#if (readout.RS ?? readout.RSHAL ?? readout.RSHA ?? readout.LLS ?? readout.SFL ?? readout.RLA1) !== null && (readout.RS ?? readout.RSHAL ?? readout.RSHA ?? readout.LLS ?? readout.SFL ?? readout.RLA1) !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold" style="color: {PETRO_COLORS.rs}">RS</span>
 								<span class="mono-num font-semibold"
-									>{fmtNum(readout.RS ?? readout.RSHAL, 2)}</span
+									>{fmtNum(
+										readout.RS ??
+											readout.RSHAL ??
+											readout.RSHA ??
+											readout.LLS ??
+											readout.SFL ??
+											readout.RLA1,
+										2
+									)}</span
+								>
+							</div>
+						{/if}
+						{#if (readout.RXO ?? readout.RXOZ ?? readout.MSFL ?? readout.RMLL ?? readout.MLL) !== null && (readout.RXO ?? readout.RXOZ ?? readout.MSFL ?? readout.RMLL ?? readout.MLL) !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold" style="color: {PETRO_COLORS.rxo}">RXO</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(
+										readout.RXO ??
+											readout.RXOZ ??
+											readout.MSFL ??
+											readout.RMLL ??
+											readout.MLL,
+										2
+									)}</span
+								>
+							</div>
+						{/if}
+						{#if showEnvCorrections && readout.RXO_EST !== null && readout.RXO_EST !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold" style="color: {PETRO_COLORS.rxoEst}"
+									>RXO_EST</span
+								>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.RXO_EST, 2)}</span
 								>
 							</div>
 						{/if}
@@ -5047,7 +6826,7 @@
 
 					<!-- Track 3: Density / Neutron / Sonic -->
 					<div
-						style="left: 31.2%; width: 14.6%;"
+						style="left: {trackLayout.porLogs.left}%; width: {trackLayout.porLogs.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5090,6 +6869,15 @@
 								>
 							</div>
 						{/if}
+						{#if readout.RHOB_DEN_CORR !== null && readout.RHOB_DEN_CORR !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold text-amber-700">RHOB_DEN</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.RHOB_DEN_CORR, 3)}
+									<span class="text-[7px] text-slate-600">g/cc</span></span
+								>
+							</div>
+						{/if}
 						{#if hasDtc && showDtc && (readout.DTC ?? readout.DT ?? readout.DTCO ?? readout.AC ?? readout.DT4P) !== null && (readout.DTC ?? readout.DT ?? readout.DTCO ?? readout.AC ?? readout.DT4P) !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold" style="color: {PETRO_COLORS.dt}">DTC</span>
@@ -5122,9 +6910,9 @@
 						{/if}
 					</div>
 
-					<!-- Track 4: Lithology & Porosity -->
+					<!-- Track 4: Lithology (mineral volumes + kerogen TOC overlay) -->
 					<div
-						style="left: 46.8%; width: 14.6%;"
+						style="left: {trackLayout.litho.left}%; width: {trackLayout.litho.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5132,7 +6920,7 @@
 						<div
 							class="flex items-center justify-between border-b border-slate-300 pb-0.5 font-bold text-slate-700"
 						>
-							<span>T4 · LITH & PORO</span>
+							<span>T4 · LITH</span>
 							<span class="text-[7.5px] text-slate-600">v/v</span>
 						</div>
 						{#if tsOverlayActive && readout.VSH_LAM !== null && readout.VSH_LAM !== undefined}
@@ -5255,6 +7043,40 @@
 								{/if}
 							</div>
 						{/if}
+						{#if readout.TOC !== null && readout.TOC !== undefined}
+							<div
+								class="flex items-center justify-between border-t border-slate-200 pt-0.5 text-emerald-800"
+							>
+								<span class="font-bold">TOC</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.TOC, 2)}
+									<span class="text-[7px]">wt%</span></span
+								>
+							</div>
+						{/if}
+						{#if readout.DELTA_LOG_R !== null && readout.DELTA_LOG_R !== undefined}
+							<div class="flex items-center justify-between text-slate-700">
+								<span class="font-bold">ΔlogR</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.DELTA_LOG_R, 3)}</span
+								>
+							</div>
+						{/if}
+					</div>
+
+					<!-- Track 5: Porosity (true v/v on a 0 -> 0.5 scale) -->
+					<div
+						style="left: {trackLayout.porosity.left}%; width: {trackLayout.porosity.width}%;"
+						class="absolute {isAbove
+							? 'bottom-0'
+							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
+					>
+						<div
+							class="flex items-center justify-between border-b border-slate-300 pb-0.5 font-bold text-slate-700"
+						>
+							<span>T5 · PORO</span>
+							<span class="text-[7.5px] text-slate-600">v/v</span>
+						</div>
 						<div
 							class="mt-0.5 flex items-center justify-between border-t border-slate-300 pt-0.5"
 						>
@@ -5266,7 +7088,7 @@
 						</div>
 						{#if readout.PHIE !== null && readout.PHIE !== undefined}
 							<div class="flex items-center justify-between text-slate-600">
-								<span class="font-bold">PHIE (QC)</span>
+								<span class="font-bold">PHIE</span>
 								<span class="mono-num font-semibold"
 									>{fmtNum(readout.PHIE, 3)}
 									<span class="text-[7px]">v/v</span></span
@@ -5293,30 +7115,11 @@
 								>
 							</div>
 						{/if}
-						{#if readout.TOC !== null && readout.TOC !== undefined}
-							<div
-								class="flex items-center justify-between border-t border-slate-200 pt-0.5 text-emerald-800"
-							>
-								<span class="font-bold">TOC</span>
-								<span class="mono-num font-semibold"
-									>{fmtNum(readout.TOC, 2)}
-									<span class="text-[7px]">wt%</span></span
-								>
-							</div>
-						{/if}
-						{#if readout.DELTA_LOG_R !== null && readout.DELTA_LOG_R !== undefined}
-							<div class="flex items-center justify-between text-slate-700">
-								<span class="font-bold">ΔlogR</span>
-								<span class="mono-num font-semibold"
-									>{fmtNum(readout.DELTA_LOG_R, 3)}</span
-								>
-							</div>
-						{/if}
 					</div>
 
-					<!-- Track 5: Permeability -->
+					<!-- Track 6: Permeability -->
 					<div
-						style="left: 62.4%; width: 14.6%;"
+						style="left: {trackLayout.perm.left}%; width: {trackLayout.perm.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5324,7 +7127,7 @@
 						<div
 							class="flex items-center justify-between border-b border-slate-300 pb-0.5 font-bold text-slate-700"
 						>
-							<span>T5 · PERM</span>
+							<span>T6 · PERM</span>
 							<span class="text-[7.5px] text-slate-600">mD</span>
 						</div>
 						<div class="flex items-center justify-between">
@@ -5357,9 +7160,69 @@
 						{/if}
 					</div>
 
-					<!-- Track 6: Discrete Rock Type (DRT / ROCK_FLAG) -->
+					<!-- Track 6B: FPT Formation Pressure & Fluid QC -->
+					{#if fptTrackVisible && trackLayout.fpt}
+						{@const fptPu = fptOverlayResult?.units?.pressure ?? fpt.pressureUnit}
+						<div
+							style="left: {trackLayout.fpt.left}%; width: {trackLayout.fpt.width}%;"
+							class="absolute {isAbove
+								? 'bottom-0'
+								: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
+						>
+							<div
+								class="flex items-center justify-between border-b border-slate-300 pb-0.5 font-bold text-slate-700"
+							>
+								<span>FPT</span>
+								<span class="text-[7.5px] text-slate-600">{fptPu}</span>
+							</div>
+							{#if fptCursorInfo}
+								{@const pt = fptCursorInfo.point}
+								<div class="flex items-center justify-between">
+									<span class="font-bold text-slate-700">P</span>
+									<span class="mono-num font-semibold"
+										>{fmtNum(pt.pressure_display, 1)}</span
+									>
+								</div>
+								{#if pt.excess_pressure !== null && Number.isFinite(pt.excess_pressure)}
+									<div class="flex items-center justify-between">
+										<span class="font-bold text-sky-700">Exc</span>
+										<span class="mono-num font-semibold"
+											>{fmtNum(pt.excess_pressure, 1)}</span
+										>
+									</div>
+								{/if}
+								<div class="flex items-center justify-between">
+									<span
+										class="font-bold"
+										style="color: {FPT_FLUID_COLORS[pt.fluid_type]}"
+										>{pt.fluid_type}</span
+									>
+									<span class="text-[7px] text-slate-600">{pt.test_quality}</span>
+								</div>
+								{#if pt.mobility !== null && pt.mobility !== undefined}
+									<div class="flex items-center justify-between text-pink-700">
+										<span class="font-bold">Mob</span>
+										<span class="mono-num font-semibold"
+											>{fmtNum(pt.mobility, 2)}</span
+										>
+									</div>
+								{/if}
+								{#if fptCursorInfo.mismatch && fptCursorInfo.logFluid}
+									<div
+										class="rounded-2xs bg-amber-100 px-1 py-0 text-[7px] font-bold text-amber-900"
+									>
+										⚠ Log: {fptCursorInfo.logFluid}
+									</div>
+								{/if}
+							{:else}
+								<span class="text-[7.5px] text-slate-500">No station nearby</span>
+							{/if}
+						</div>
+					{/if}
+
+					<!-- Track 7: Discrete Rock Type (DRT / ROCK_FLAG) -->
 					<div
-						style="left: 78.0%; width: 6.4%;"
+						style="left: {trackLayout.drt.left}%; width: {trackLayout.drt.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col items-center gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-0.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5383,9 +7246,9 @@
 						{/if}
 					</div>
 
-					<!-- Track 7: Water Saturation & Pay -->
+					<!-- Track 8: Water Saturation & Pay -->
 					<div
-						style="left: 85.4%; width: 14.6%;"
+						style="left: {trackLayout.sat.left}%; width: {trackLayout.sat.width}%;"
 						class="absolute {isAbove
 							? 'bottom-0'
 							: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-slate-300 bg-white/95 px-1.5 py-1 text-[8px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
@@ -5393,7 +7256,7 @@
 						<div
 							class="flex items-center justify-between border-b border-slate-300 pb-0.5 font-bold text-slate-700"
 						>
-							<span>T7 · SAT</span>
+							<span>T8 · SAT</span>
 							{#if readout.GAS_FLAG !== null && readout.GAS_FLAG !== undefined && readout.GAS_FLAG > 0}
 								<span
 									class="rounded-2xs border border-red-300 bg-red-100 px-1 py-0 text-[7px] font-bold text-red-700"
@@ -5417,9 +7280,9 @@
 							{/if}
 						</div>
 						<div class="flex items-center justify-between">
-							<span class="font-bold" style="color: {PETRO_COLORS.water}">SW</span>
+							<span class="font-bold" style="color: {PETRO_COLORS.water}">{activeModelSat.sw}</span>
 							<span class="mono-num font-semibold"
-								>{fmtNum(readout.SWT ?? readout.SWE ?? readout.SW, 3)}
+								>{fmtNum(readout[activeModelSat.sw] ?? (activeModelSat.sw === 'SWT' ? readout.SW : null), 3)}
 								<span class="text-[7px] text-slate-400">v/v</span></span
 							>
 						</div>
@@ -5501,6 +7364,71 @@
 							</div>
 						{/if}
 					</div>
+
+					<!-- Track 9: Mud Gas (Haworth) Fluid Hover Readout -->
+					{#if mudGasTrackVisible && trackLayout.mudGas}
+						<div
+							style="left: {trackLayout.mudGas.left}%; width: {trackLayout.mudGas.width}%;"
+							class="absolute {isAbove
+								? 'bottom-0'
+								: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-orange-300 bg-white/95 px-1 py-1 text-[7.5px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
+						>
+							<div class="flex items-center justify-between border-b border-orange-200 pb-0.5 font-bold text-orange-800">
+								<span>GAS</span>
+								{#if mudGasCursorInfo}
+									<span
+										class="rounded-2xs px-1 py-0 text-[6.5px] font-bold text-white"
+										style="background: {mudGasCursorInfo.hcMeta.color}"
+									>
+										{mudGasCursorInfo.hcMeta.shortLabel}
+									</span>
+								{/if}
+							</div>
+							{#if mudGasCursorInfo}
+								{#if mudGasCursorInfo.peakName}
+									<div class="truncate text-[7px] font-semibold text-slate-700">
+										◆ {mudGasCursorInfo.peakName}
+									</div>
+								{/if}
+								<div class="mono-num flex items-center justify-between text-[7px]">
+									<span class="text-red-700">Wh</span>
+									<span class="font-semibold"
+										>{mudGasCursorInfo.wh !== null ? `${mudGasCursorInfo.wh.toFixed(1)}%` : '—'}</span
+									>
+								</div>
+								<div class="mono-num flex items-center justify-between text-[7px]">
+									<span class="text-teal-700">Bh</span>
+									<span class="font-semibold"
+										>{mudGasCursorInfo.bh !== null ? mudGasCursorInfo.bh.toFixed(1) : '—'}</span
+									>
+								</div>
+								{#if mudGasCursorInfo.ch !== null}
+									<div class="mono-num flex items-center justify-between text-[7px]">
+										<span class="text-purple-700">Ch</span>
+										<span class="font-semibold">{mudGasCursorInfo.ch.toFixed(2)}</span>
+									</div>
+								{/if}
+								{#if mudGasCursorInfo.totalGas !== null}
+									<div class="mono-num flex items-center justify-between text-[7px] text-slate-600">
+										<span>ΣG</span>
+										<span>{Math.round(mudGasCursorInfo.totalGas).toLocaleString()}</span>
+									</div>
+								{/if}
+								{#if mudGasCursorInfo.gqr !== null}
+									<div
+										class="mono-num flex items-center justify-between text-[6.5px] {mudGasCursorInfo.gqFlag === 1
+											? 'text-emerald-700'
+											: 'font-bold text-amber-700'}"
+									>
+										<span>GQR</span>
+										<span>{mudGasCursorInfo.gqr.toFixed(2)}</span>
+									</div>
+								{/if}
+							{:else}
+								<span class="text-[7px] text-slate-400">No show</span>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/if}
 		</div>

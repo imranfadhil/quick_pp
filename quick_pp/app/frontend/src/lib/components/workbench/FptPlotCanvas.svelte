@@ -12,6 +12,7 @@
 		type FptPoint,
 		type FptQuality
 	} from '$lib/state/fpt.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 
 	interface Props {
@@ -100,12 +101,16 @@
 			? fpt.availableZones
 			: [...new Set(res.points.map((p) => (p.zone || 'Unzoned').trim()))].sort();
 		const zoneIdx = new Map(allZones.map((z, i) => [z, i]));
+		const allGroups = fpt.availableGroups.length
+			? fpt.availableGroups
+			: [...new Set(res.points.map((p) => (p.zone_group || p.zone || 'Unzoned').trim()))].sort();
+		const groupIdx = new Map(allGroups.map((g, i) => [g, i]));
 
 		const pts = res.points.filter((p) => {
 			if (p.tvdss_display === null || xOf(p) === null) return false;
 			if (fpt.filterPlotToActiveZone && fpt.activeZone !== 'ALL') {
 				return (
-					(p.zone || 'Unzoned').trim().toUpperCase() ===
+					(p.zone_group || p.zone || 'Unzoned').trim().toUpperCase() ===
 					fpt.activeZone.trim().toUpperCase()
 				);
 			}
@@ -113,10 +118,10 @@
 		});
 
 		const hover =
-			'<b>%{customdata[1]}</b> · MD %{customdata[2]:.1f} m<br>' +
+			`<b>%{customdata[1]}</b> · MD %{customdata[2]:.1f} ${du}<br>` +
 			`TVDSS %{y:.2f} ${du}<br>` +
 			(mode === 'excess' ? `Excess %{x:.2f} ${pu}` : `P %{x:.2f} ${pu}`) +
-			'<br>%{customdata[3]} · %{customdata[4]}<br>Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}<extra></extra>';
+			'<br>%{customdata[3]} · %{customdata[4]}<br>Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}%{customdata[7]}<extra></extra>';
 
 		const mkTrace = (name: string, group: FptPoint[], color: string | string[], valid: boolean) => {
 			if (!group.length) return;
@@ -126,15 +131,23 @@
 				name,
 				x: group.map(xOf),
 				y: group.map((p) => p.tvdss_display),
-				customdata: group.map((p) => [
-					p.id,
-					p.well_name,
-					p.md,
-					p.fluid_type,
-					p.test_quality,
-					p.mobility ?? '—',
-					p.zone || '—'
-				]),
+				customdata: group.map((p) => {
+					const rawZ = p.zone || '—';
+					const grpZ = p.zone_group && p.zone_group !== 'ALL' ? p.zone_group : '';
+					const grpSuffix = grpZ && grpZ.toUpperCase() !== rawZ.toUpperCase() ? ` · System ${grpZ}` : '';
+					return [
+						p.id,
+						p.well_name,
+						typeof p.md === 'number' && Number.isFinite(p.md)
+							? depthFromMeters(p.md, du)
+							: p.md,
+						p.fluid_type,
+						p.test_quality,
+						p.mobility ?? '—',
+						rawZ,
+						grpSuffix
+					];
+				}),
 				hovertemplate: hover,
 				marker: {
 					size: group.map((p) => (sel.has(p.id) ? 11 : 8)),
@@ -167,6 +180,11 @@
 				const g = valid.filter((p) => p.well_name === w);
 				mkTrace(`${w} (${g.length})`, g, WELL_PALETTE[(wellIdx.get(w) ?? 0) % WELL_PALETTE.length], true);
 			}
+		} else if (fpt.colorBy === 'group') {
+			for (const grp of allGroups) {
+				const g = valid.filter((p) => (p.zone_group || p.zone || 'Unzoned').trim() === grp);
+				mkTrace(`${grp} (${g.length})`, g, ZONE_PALETTE[(groupIdx.get(grp) ?? 0) % ZONE_PALETTE.length], true);
+			}
 		} else {
 			for (const z of allZones) {
 				const g = valid.filter((p) => (p.zone || 'Unzoned').trim() === z);
@@ -195,14 +213,48 @@
 			zoneEntries.push(['', { gradients: res.gradients, contacts: res.contacts, plot_lines: res.plot_lines, reference: res.reference }]);
 		}
 
+		const sharedRef = fpt.excessRefMode === 'shared' && res.shared_reference ? res.shared_reference : null;
+		const rw = res.regional_water;
+		const rwLine = rw?.plot_line;
+		const showUnifiedRegionalWater = Boolean(
+			res.shared_regional_water && rw && rwLine?.length && zoneEntries.length > 1
+		);
+
+		if (showUnifiedRegionalWater && rw && rwLine) {
+			const rwRef = sharedRef ?? res.reference;
+			const ys = rwLine.map((pt: [number, number]) => pt[1]);
+			const xs =
+				mode === 'excess' && rwRef
+					? ys.map((z: number) => rw.gradient * z + rw.intercept - (rwRef.datum_pressure + rwRef.gradient * (z - rwRef.datum_tvdss)))
+					: rwLine.map((pt: [number, number]) => pt[0]);
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: `Regional Water ${fmtNum(rw.gradient, 4)} · ρ ${fmtNum(rw.density_gcc, 3)}`,
+				x: xs,
+				y: ys,
+				hoverinfo: 'skip',
+				line: {
+					color: FPT_FLUID_COLORS.WATER,
+					width: 2.0,
+					dash: rw.method.includes('manual') ? 'dash' : rw.method.includes('fixed_gradient') ? 'dashdot' : 'solid'
+				}
+			});
+		}
+
 		for (const [zName, zRes] of zoneEntries) {
-			const zRef = zRes.reference ?? res.reference;
+			const zRef = sharedRef ?? zRes.reference ?? res.reference;
 			const zPrefix = zoneEntries.length > 1 && zName ? `[${zName}] ` : '';
+			const zScope = zName || undefined;
 			for (const ph of FPT_PHASES) {
-				if (!fpt.isFluidAllowed(ph)) continue;
+				if (!fpt.isFluidAllowed(ph, zScope)) continue;
 				const g = zRes.gradients?.[ph];
 				const ln = zRes.plot_lines?.[ph];
 				if (!g || !ln) continue;
+				// Avoid drawing duplicate regional water lines over every compartment when viewing ALL
+				if (showUnifiedRegionalWater && ph === 'WATER' && g.method?.startsWith('regional')) {
+					continue;
+				}
 				const ys = ln.map((pt: [number, number]) => pt[1]);
 				const xs =
 					mode === 'excess'
@@ -218,7 +270,11 @@
 					line: {
 						color: FPT_FLUID_COLORS[ph],
 						width: 1.8,
-						dash: g.method === 'manual' ? 'dash' : g.method === 'fixed_gradient' ? 'dashdot' : 'solid'
+						dash: g.method === 'manual' || g.method?.includes('manual')
+							? 'dash'
+							: g.method === 'fixed_gradient' || g.method?.includes('fixed_gradient')
+								? 'dashdot'
+								: 'solid'
 					}
 				});
 			}
@@ -228,7 +284,7 @@
 				if (!c) continue;
 				const upFl = (c as any).upper_fluid as FptPhase;
 				const loFl = (c as any).lower_fluid as FptPhase;
-				if (!fpt.isFluidAllowed(upFl) || !fpt.isFluidAllowed(loFl)) continue;
+				if (!fpt.isFluidAllowed(upFl, zScope) || !fpt.isFluidAllowed(loFl, zScope)) continue;
 				const color = FPT_FLUID_COLORS[(c as any).lower_fluid as FptFluid] ?? '#3B82F6';
 				if ((c as any).tvdss_p90 > (c as any).tvdss_p10) {
 					shapes.push({
@@ -306,7 +362,7 @@
 				const zHi = zMax + pad;
 				const rhoHydro = fpt.hydrostaticDensity ?? 1.03;
 				const gradHydro = densityToGradient(rhoHydro, pu, du);
-				const zRef = res.reference;
+				const zRef = sharedRef ?? res.reference;
 				const xs =
 					mode === 'excess' && zRef
 						? [zLo, zHi].map((z) => gradHydro * z - (zRef.datum_pressure + zRef.gradient * (z - zRef.datum_tvdss)))
@@ -392,10 +448,14 @@
 		void fpt.activeZone;
 		void fpt.filterPlotToActiveZone;
 		void fpt.groupZones;
+		void fpt.zoneGroups;
+		void fpt.excessRefMode;
+		void fpt.sharedRegionalWater;
 		void mode;
 		void fpt.showHydrostaticLine;
 		void fpt.hydrostaticDensity;
 		void fpt.allowedFluids;
+		void fpt.allowedFluidsByZone;
 		void fpt.fluidSystem;
 		let cancelled = false;
 		const rafId = requestAnimationFrame(() => {
@@ -497,10 +557,12 @@
 				</button>
 			{/if}
 			<div class="flex h-5 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[10px]">
-				{#each [['fluid', 'Fluid'], ['well', 'Well'], ['zone', 'Zone']] as [k, lbl] (k)}
+				{#each (fpt.hasCustomGroups
+					? [['fluid', 'Fluid'], ['well', 'Well'], ['zone', 'Zone'], ['group', 'System']]
+					: [['fluid', 'Fluid'], ['well', 'Well'], ['zone', 'Zone']]) as [k, lbl] (k)}
 					<button
 						type="button"
-						onclick={() => (fpt.colorBy = k as 'fluid' | 'well' | 'zone')}
+						onclick={() => (fpt.colorBy = k as 'fluid' | 'well' | 'zone' | 'group')}
 						class="h-4 rounded-xs px-1.5 font-medium {fpt.colorBy === k
 							? 'bg-[var(--accent-primary)] text-white'
 							: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"

@@ -9,6 +9,7 @@
 	import { appStatus } from '$lib/state/status.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { METERS_PER_FOOT } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 
 	type StressProfileRow = {
@@ -34,10 +35,12 @@
 	});
 
 	const stressDepthCurves = $derived(
-		Object.keys(wellData.curves).filter((curve) => ['TVD', 'DEPT', 'DEPTH'].includes(curve))
+		['TVD', 'TVDSS', 'DEPT', 'DEPTH'].filter((curve) => curve in wellData.curves)
 	);
 	const stressRhobCurves = $derived(
-		Object.keys(wellData.curves).filter((curve) => /RHOB|DEN/i.test(curve))
+		Object.keys(wellData.curves).filter(
+			(curve) => /RHOB|DEN/i.test(curve) && !/(FLAG|QC_|DELTA|SIGMA|STATUS|CONF)/i.test(curve)
+		)
 	);
 	const stressDtcCurves = $derived(
 		Object.keys(wellData.curves).filter((curve) => /^(DTC|DTCO|DT|AC)$/i.test(curve))
@@ -45,6 +48,28 @@
 	const stressDtsCurves = $derived(
 		Object.keys(wellData.curves).filter((curve) => /^(DTS|DTSM|DTSS)$/i.test(curve))
 	);
+
+	$effect(() => {
+		void workbench.projectId;
+		void workbench.wellId;
+		stressProfile = null;
+	});
+
+	$effect(() => {
+		const sp = workbench.scalParams;
+		if (stressDepthCurves.length > 0 && !stressDepthCurves.includes(sp.stress_tvd_curve)) {
+			sp.stress_tvd_curve = stressDepthCurves.includes('TVD') ? 'TVD' : stressDepthCurves[0];
+		}
+		if (stressRhobCurves.length > 0 && !stressRhobCurves.includes(sp.stress_rhob_curve)) {
+			sp.stress_rhob_curve = stressRhobCurves.includes('RHOB') ? 'RHOB' : stressRhobCurves[0];
+		}
+		if (sp.stress_dtc_curve && !stressDtcCurves.includes(sp.stress_dtc_curve)) {
+			sp.stress_dtc_curve = stressDtcCurves[0] ?? '';
+		}
+		if (sp.stress_dts_curve && !stressDtsCurves.includes(sp.stress_dts_curve)) {
+			sp.stress_dts_curve = stressDtsCurves[0] ?? '';
+		}
+	});
 
 	const canSaveScal = $derived(
 		Boolean(workbench.projectId && workbench.wellId) &&
@@ -82,10 +107,11 @@
 	function setStressDepthUnit(unit: 'm' | 'ft') {
 		const sp = workbench.scalParams;
 		if (sp.stress_depth_unit === unit) return;
-		sp.stress_pore_pressure_gradient =
+		const nextGrad =
 			unit === 'ft'
-				? sp.stress_pore_pressure_gradient * 0.3048
-				: sp.stress_pore_pressure_gradient / 0.3048;
+				? sp.stress_pore_pressure_gradient * METERS_PER_FOOT
+				: sp.stress_pore_pressure_gradient / METERS_PER_FOOT;
+		sp.stress_pore_pressure_gradient = Number(nextGrad.toFixed(4));
 		sp.stress_depth_unit = unit;
 		scalPendingSave = true;
 	}
@@ -108,6 +134,11 @@
 			throw new Error('Selected sonic curves must align with the well depth grid.');
 		}
 
+		const porePressureGradientPsiPerM =
+			sp.stress_depth_unit === 'ft'
+				? sp.stress_pore_pressure_gradient / METERS_PER_FOOT
+				: sp.stress_pore_pressure_gradient;
+
 		const nullable = (values: number[]) =>
 			values.map((value) => (Number.isFinite(value) ? value : null));
 		const result = await postJson<{ data: StressProfileRow[] }>(
@@ -118,8 +149,9 @@
 				rhob: nullable(rhob),
 				dtc: dtc ? nullable(dtc) : null,
 				dts: dts ? nullable(dts) : null,
-				depth_unit: sp.stress_depth_unit,
-				pore_pressure_gradient: sp.stress_pore_pressure_gradient,
+				// Well depth curves in wellData.curves are always stored internally in meters.
+				depth_unit: 'm',
+				pore_pressure_gradient: porePressureGradientPsiPerM,
 				biot_coefficient: sp.stress_biot_coefficient,
 				poisson_ratio: sp.stress_poisson_ratio
 			}
@@ -1324,7 +1356,7 @@
 					</div>
 					<div class="mt-1 grid grid-cols-2 gap-1">
 						<label class="text-[9px] text-[var(--text-muted)]">
-							Depth units
+							Gradient units
 							<select
 								value={workbench.scalParams.stress_depth_unit}
 								onchange={(event) =>
@@ -1335,8 +1367,8 @@
 									)}
 								class="mt-0.5 h-6 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px] text-[var(--text-primary)]"
 							>
-								<option value="m">meters</option>
-								<option value="ft">feet</option>
+								<option value="m">meters (psi/m)</option>
+								<option value="ft">feet (psi/ft)</option>
 							</select>
 						</label>
 						<label class="text-[9px] text-[var(--text-muted)]">
@@ -1872,7 +1904,7 @@
 			)}
 			class="h-7 shrink-0 rounded-sm border border-emerald-600 bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700 disabled:border-[var(--border-hairline)] disabled:bg-[var(--bg-surface)] disabled:text-[var(--text-muted)] disabled:opacity-45"
 		>
-			{wellData.isSaving ? 'Saving...' : 'Save Core &amp; Pc'}
+			{wellData.isSaving ? 'Saving...' : 'Save Core & Pc'}
 		</button>
 	</div>
 </div>

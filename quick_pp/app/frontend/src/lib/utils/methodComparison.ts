@@ -1,7 +1,7 @@
 import { postJson } from '$lib/api/client';
 import { wellData } from '$lib/state/wellData.svelte';
 import { workbench } from '$lib/state/workbench.svelte';
-import { fluidDensityParameters, thomasStieberAvailable } from '$lib/utils/lithology';
+import { carbonateParameters, fluidDensityParameters, thomasStieberAvailable } from '$lib/utils/lithology';
 
 export interface MethodComparison {
 	/** Continuous rho_fl engine QC curves (RHO_FL, RHO_MF, SXO_EST, PHID_RAW_100, RHO_FL_TIER). */
@@ -11,6 +11,11 @@ export interface MethodComparison {
 	errors: Partial<Record<string, string>>;
 	rhom?: (number | null)[] | null;
 	rho_fluid?: number | null;
+	rhob_raw?: (number | null)[] | null;
+	rhob_used?: (number | null)[] | null;
+	phit?: (number | null)[] | null;
+	phie?: (number | null)[] | null;
+	coal_mask?: boolean[] | null;
 	vshale?: (number | null)[] | null;
 }
 
@@ -23,10 +28,15 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 		save: false
 	};
 	if (kind === 'porosity') {
+		const activeOverrides = lp.bypassManualOverrides
+			? []
+			: (lp.manualOverrides ?? []).filter((o) => o.enabled !== false);
 		return {
 			method: lp.porosityMethod,
 			lithology_model: lp.model,
-			use_hc_corrected: lp.logCorrectionMode !== 'none',
+			use_hc_corrected: lp.logCorrectionMode === 'hc',
+			use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
+			...workbench.qcInputFlags,
 			dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
 			dry_silt_point: [lp.drySiltNphi, lp.drySiltRhob],
 			dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
@@ -44,7 +54,15 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 			coal_buffer_pts: Math.round(lp.coalBufferPts ?? 1),
 			coal_bridge_gap: Math.round(lp.coalBridgeGap ?? 2),
 			coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
+			coal_exclude_washout: lp.coalExcludeWashout ?? true,
+			coal_washout_dcali: lp.coalWashoutDcali ?? 2.5,
+			coal_gr_max: lp.coalUseGrGuard ? lp.coalGrMax : null,
 			badhole_treatment: lp.badholeTreatment,
+			badhole_rhob_method: lp.badholeRhobMethod,
+			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
+			use_qaqc_rhob_recon: false,
+			manual_overrides: activeOverrides.length ? activeOverrides : undefined,
+			...carbonateParameters(lp),
 			...filter
 		};
 	}
@@ -87,6 +105,11 @@ export function comparisonKey(kind: 'porosity' | 'permeability') {
 					Object.entries(wellData.curves).filter(
 						([name]) =>
 							name.startsWith('V') ||
+							name.endsWith('_ORI') ||
+							name.endsWith('_ENV_CORR') ||
+							name.endsWith('_QC_CONF') ||
+							name.endsWith('_NORM') ||
+							name.endsWith('_ENH') ||
 							[
 								'DEPT',
 								'DEPTH',

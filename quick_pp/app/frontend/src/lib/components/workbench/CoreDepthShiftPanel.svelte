@@ -1,6 +1,8 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
+	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 
 	interface Props {
@@ -36,15 +38,16 @@
 		return pct > 0 ? `+${pct.toFixed(1)}% Stretch` : `${pct.toFixed(1)}% Compress`;
 	});
 
-	function handleDeltaChange(newDelta: number) {
-		if (!Number.isFinite(newDelta)) return;
+	function handleDeltaDisplayChange(newDisplayDelta: number) {
+		if (!Number.isFinite(newDisplayDelta)) return;
 		wellData.coreShiftMode = 'affine';
-		wellData.coreShiftDelta = Number(newDelta.toFixed(3));
+		wellData.coreShiftDelta = Number(depthToMeters(newDisplayDelta, depthDisplay.unit).toFixed(4));
 		scheduleCoreTransform();
 	}
 
-	function nudgeDelta(step: number) {
-		handleDeltaChange(wellData.coreShiftDelta + step);
+	function nudgeDeltaDisplay(stepDisplay: number) {
+		const curDisplay = depthFromMeters(wellData.coreShiftDelta, depthDisplay.unit);
+		handleDeltaDisplayChange(curDisplay + stepDisplay);
 	}
 
 	function handleStretchChange(newStretch: number) {
@@ -56,7 +59,9 @@
 
 	function handlePivotChange(val: string) {
 		const num = parseFloat(val);
-		wellData.corePivotDepth = Number.isFinite(num) ? num : null;
+		wellData.corePivotDepth = Number.isFinite(num)
+			? Number(depthToMeters(num, depthDisplay.unit).toFixed(4))
+			: null;
 		if (wellData.coreShiftDirty || wellData.coreStretchFactor !== 1.0) {
 			wellData.applyCoreDepthTransform();
 		}
@@ -106,8 +111,9 @@
 	function updateTiePoint(idx: number, key: 'coreDepth' | 'logDepth', rawVal: string) {
 		const num = parseFloat(rawVal);
 		if (!Number.isFinite(num)) return;
+		const meters = Number(depthToMeters(num, depthDisplay.unit).toFixed(4));
 		const next = [...wellData.coreTiePoints];
-		next[idx] = { ...next[idx], [key]: num };
+		next[idx] = { ...next[idx], [key]: meters };
 		wellData.coreTiePoints = next;
 		wellData.coreShiftMode = 'tie-points';
 		wellData.applyCoreDepthTransform();
@@ -171,10 +177,11 @@
 					Preview Active
 				</span>
 			{:else if wellData.coreShiftApplied}
+				{@const dispDelta = depthFromMeters(wellData.coreShiftDelta, depthDisplay.unit)}
 				<span
 					class="rounded-2xs border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 font-mono text-[9.5px] font-bold text-emerald-800"
 				>
-					Saved ({wellData.coreShiftDelta >= 0 ? '+' : ''}{fmtNum(wellData.coreShiftDelta, 2)}m)
+					Saved ({dispDelta >= 0 ? '+' : ''}{fmtNum(dispDelta, 2)}{depthDisplay.unit})
 				</span>
 			{/if}
 		</div>
@@ -189,10 +196,10 @@
 						Depth Shift Δd <span class="text-[var(--text-muted)]">(+ deeper / − shallower)</span>
 					</span>
 					<div class="flex items-center gap-0.5">
-						{#each [-0.5, -0.1, 0.1, 0.5] as step}
+						{#each depthDisplay.unit === 'ft' ? [-2, -0.5, 0.5, 2] : [-0.5, -0.1, 0.1, 0.5] as step}
 							<button
 								type="button"
-								onclick={() => nudgeDelta(step)}
+								onclick={() => nudgeDeltaDisplay(step)}
 								class="mono-num h-4 rounded-2xs border border-[var(--border-hairline)] bg-white px-1 text-[9.5px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
 							>
 								{step > 0 ? `+${step}` : step}
@@ -203,21 +210,33 @@
 				<div class="flex items-center gap-1.5">
 					<input
 						type="range"
-						min="-10"
-						max="10"
-						step="0.05"
-						value={wellData.coreShiftDelta}
-						oninput={(e) => handleDeltaChange(parseFloat((e.currentTarget as HTMLInputElement).value))}
+						min={depthDisplay.unit === 'ft' ? -30 : -10}
+						max={depthDisplay.unit === 'ft' ? 30 : 10}
+						step={depthDisplay.unit === 'ft' ? 0.1 : 0.05}
+						value={Number(
+							depthFromMeters(wellData.coreShiftDelta, depthDisplay.unit).toFixed(2)
+						)}
+						oninput={(e) =>
+							handleDeltaDisplayChange(
+								parseFloat((e.currentTarget as HTMLInputElement).value)
+							)}
 						class="h-1.5 min-w-0 flex-1 cursor-pointer accent-[var(--accent-primary)]"
 					/>
 					<input
 						type="number"
-						step="0.05"
-						value={wellData.coreShiftDelta}
-						onchange={(e) => handleDeltaChange(parseFloat((e.currentTarget as HTMLInputElement).value))}
+						step={depthDisplay.unit === 'ft' ? 0.1 : 0.05}
+						value={Number(
+							depthFromMeters(wellData.coreShiftDelta, depthDisplay.unit).toFixed(2)
+						)}
+						onchange={(e) =>
+							handleDeltaDisplayChange(
+								parseFloat((e.currentTarget as HTMLInputElement).value)
+							)}
 						class="mono-num h-6 w-16 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-right text-xs font-semibold"
 					/>
-					<span class="mono-num text-[10px] text-[var(--text-muted)]">m</span>
+					<span class="mono-num text-[10px] text-[var(--text-muted)]"
+						>{depthDisplay.unit}</span
+					>
 				</div>
 			</div>
 
@@ -270,11 +289,20 @@
 						<input
 							type="number"
 							step="0.5"
-							value={wellData.effectiveCorePivotDepth}
+							value={wellData.effectiveCorePivotDepth != null
+								? Number(
+										depthFromMeters(
+											wellData.effectiveCorePivotDepth,
+											depthDisplay.unit
+										).toFixed(2)
+									)
+								: ''}
 							onchange={(e) => handlePivotChange((e.currentTarget as HTMLInputElement).value)}
 							class="mono-num h-5 w-20 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-right text-[11px]"
 						/>
-						<span class="mono-num text-[10px] text-[var(--text-muted)]">m</span>
+						<span class="mono-num text-[10px] text-[var(--text-muted)]"
+							>{depthDisplay.unit}</span
+						>
 						{#if wellData.corePivotDepth !== null}
 							<button
 								type="button"
@@ -299,7 +327,7 @@
 						bind:value={autoTarget}
 						class="h-5 rounded-2xs border border-blue-200 bg-white px-1 py-0 text-[10px] font-medium text-slate-800"
 					>
-						<option value="poro">PHIT × CPORE</option>
+						<option value="poro">{wellData.coreComparison.activePoroCurve} × CPORE</option>
 						<option value="perm">PERM × CPERM</option>
 						<option value="combined">Combined Φ &amp; K</option>
 					</select>
@@ -317,7 +345,8 @@
 					onclick={() =>
 						wellData.autoOptimizeCoreDepthShift({
 							allowStretch: allowAutoStretch,
-							target: autoTarget
+							target: autoTarget,
+							poroCurve: wellData.coreComparison.activePoroCurve
 						})}
 					class="h-5 rounded-xs bg-blue-600 px-2 text-[10px] font-semibold text-white hover:bg-blue-700"
 				>
@@ -358,22 +387,30 @@
 						<thead class="bg-[var(--bg-subtle)] text-[9.5px] font-semibold text-[var(--text-secondary)]">
 							<tr class="border-b border-[var(--border-hairline)]">
 								<th class="px-1.5 py-0.5 text-left">#</th>
-								<th class="px-1.5 py-0.5 text-right">Core Depth (m)</th>
-								<th class="px-1.5 py-0.5 text-right">Log Depth (m)</th>
-								<th class="px-1.5 py-0.5 text-right">ΔShift (m)</th>
+								<th class="px-1.5 py-0.5 text-right"
+									>Core Depth ({depthDisplay.unit})</th
+								>
+								<th class="px-1.5 py-0.5 text-right"
+									>Log Depth ({depthDisplay.unit})</th
+								>
+								<th class="px-1.5 py-0.5 text-right"
+									>ΔShift ({depthDisplay.unit})</th
+								>
 								<th class="w-6 px-1 py-0.5"></th>
 							</tr>
 						</thead>
 						<tbody class="divide-y divide-[var(--border-hairline)]">
 							{#each wellData.coreTiePoints as tp, idx}
-								{@const shift = tp.logDepth - tp.coreDepth}
+								{@const coreDisp = depthFromMeters(tp.coreDepth, depthDisplay.unit)}
+								{@const logDisp = depthFromMeters(tp.logDepth, depthDisplay.unit)}
+								{@const shiftDisp = logDisp - coreDisp}
 								<tr>
 									<td class="mono-num px-1.5 py-0.5 text-[var(--text-muted)]">{idx + 1}</td>
 									<td class="px-1 py-0.5 text-right">
 										<input
 											type="number"
 											step="any"
-											value={tp.coreDepth}
+											value={Number(coreDisp.toFixed(2))}
 											onchange={(e) =>
 												updateTiePoint(
 													idx,
@@ -387,7 +424,7 @@
 										<input
 											type="number"
 											step="any"
-											value={tp.logDepth}
+											value={Number(logDisp.toFixed(2))}
 											onchange={(e) =>
 												updateTiePoint(
 													idx,
@@ -398,7 +435,7 @@
 										/>
 									</td>
 									<td class="mono-num px-1.5 py-0.5 text-right font-semibold text-blue-700">
-										{shift >= 0 ? '+' : ''}{fmtNum(shift, 2)}
+										{shiftDisp >= 0 ? '+' : ''}{fmtNum(shiftDisp, 2)}
 									</td>
 									<td class="px-1 py-0.5 text-center">
 										<button
@@ -424,7 +461,7 @@
 	>
 		<div class="mono-num flex flex-wrap items-center gap-2 text-[var(--text-secondary)]">
 			<span>
-				Φ RMSE: <strong class="text-[var(--text-primary)]">{fmtNum(wellData.coreComparison.poro.rmse, 4)}</strong>
+				{wellData.coreComparison.activePoroCurve} RMSE: <strong class="text-[var(--text-primary)]">{fmtNum(wellData.coreComparison.poro.rmse, 4)}</strong>
 				(R² <strong class="text-emerald-700">{fmtNum(wellData.coreComparison.poro.r2, 3)}</strong>)
 			</span>
 			<span>

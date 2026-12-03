@@ -74,13 +74,23 @@ def read_las_file_fast(file_object, depth_uom=None):
 
     # Convert depth unit if depth_uom requested
     if depth_uom and len(las_header.curves) > 0:
-        raw_d_unit = str(getattr(las_header.curves[0], "unit", "") or "").strip().lower()
+        raw_d_unit = (
+            str(getattr(las_header.curves[0], "unit", "") or "").strip().lower()
+        )
         target_d_unit = str(depth_uom).strip().lower()
-        if raw_d_unit in ("ft", "f", "feet") and target_d_unit in ("m", "meter", "meters"):
+        if raw_d_unit in ("ft", "f", "feet") and target_d_unit in (
+            "m",
+            "meter",
+            "meters",
+        ):
             df["DEPTH"] = df["DEPTH"] * 0.3048
             meta_dict["depth_unit"] = "m"
             meta_dict["datum_unit"] = "m"
-        elif raw_d_unit in ("m", "meter", "meters") and target_d_unit in ("ft", "f", "feet"):
+        elif raw_d_unit in ("m", "meter", "meters") and target_d_unit in (
+            "ft",
+            "f",
+            "feet",
+        ):
             df["DEPTH"] = df["DEPTH"] / 0.3048
             meta_dict["depth_unit"] = "ft"
             meta_dict["datum_unit"] = "ft"
@@ -131,7 +141,9 @@ def read_las_files(las_files, depth_uom=None):
                     f.seek(0)
                 df, well_header = read_las_file_welly(f, depth_uom)
             except Exception as e:
-                logger.error(f"[read_las_files] Exception for {getattr(f, 'name', f)} | {e} ")
+                logger.error(
+                    f"[read_las_files] Exception for {getattr(f, 'name', f)} | {e} "
+                )
                 if hasattr(f, "seek"):
                     f.seek(0)
                 df, well_header, _ = read_las_file_mmap(f)
@@ -690,9 +702,24 @@ def build_las_object(
                 )
 
         for las_mnem, keys, unit_val, descr in (
-            ("EKB", ("kb_elev", "kb_elevation", "EKB"), d_unit, "KELLY BUSHING ELEVATION"),
-            ("EDF", ("df_elev", "dfe_elevation", "EDF"), d_unit, "DRILL FLOOR ELEVATION"),
-            ("EGL", ("gl_elev", "ground_elevation", "EGL"), d_unit, "GROUND LEVEL ELEVATION"),
+            (
+                "EKB",
+                ("kb_elev", "kb_elevation", "EKB"),
+                d_unit,
+                "KELLY BUSHING ELEVATION",
+            ),
+            (
+                "EDF",
+                ("df_elev", "dfe_elevation", "EDF"),
+                d_unit,
+                "DRILL FLOOR ELEVATION",
+            ),
+            (
+                "EGL",
+                ("gl_elev", "ground_elevation", "EGL"),
+                d_unit,
+                "GROUND LEVEL ELEVATION",
+            ),
             ("WDEP", ("water_depth", "WDEP"), d_unit, "WATER DEPTH"),
             ("X", ("x_coord", "X"), "m", "X COORDINATE"),
             ("Y", ("y_coord", "Y"), "m", "Y COORDINATE"),
@@ -721,10 +748,16 @@ def build_las_object(
     depths = df["DEPTH"].to_numpy(dtype=float)
     if len(depths) > 0:
         las_file.well.STRT = lasio.HeaderItem(
-            "STRT", unit=depth_uom, value=round(float(depths[0]), 4), descr="START DEPTH"
+            "STRT",
+            unit=depth_uom,
+            value=round(float(depths[0]), 4),
+            descr="START DEPTH",
         )
         las_file.well.STOP = lasio.HeaderItem(
-            "STOP", unit=depth_uom, value=round(float(depths[-1]), 4), descr="STOP DEPTH"
+            "STOP",
+            unit=depth_uom,
+            value=round(float(depths[-1]), 4),
+            descr="STOP DEPTH",
         )
         if len(depths) > 1:
             diffs = np.diff(depths)
@@ -825,21 +858,39 @@ def export_to_las_string(
     try:
         data_arr = getattr(las_file, "data", None)
         if data_arr is not None and len(las_file.curves) > 0 and len(data_arr) > 20:
-            strt_val = round(float(las_file.well.STRT.value), 4) if hasattr(las_file.well, "STRT") else 0.0
-            stop_val = round(float(las_file.well.STOP.value), 4) if hasattr(las_file.well, "STOP") else 0.0
-            step_val = round(float(las_file.well.STEP.value), 4) if hasattr(las_file.well, "STEP") else 0.0
+            strt_val = (
+                round(float(las_file.well.STRT.value), 4)
+                if hasattr(las_file.well, "STRT")
+                else 0.0
+            )
+            stop_val = (
+                round(float(las_file.well.STOP.value), 4)
+                if hasattr(las_file.well, "STOP")
+                else 0.0
+            )
+            step_val = (
+                round(float(las_file.well.STEP.value), 4)
+                if hasattr(las_file.well, "STEP")
+                else 0.0
+            )
 
             hdr_buf = io.StringIO()
             las_file.data = data_arr[:1]
-            las_file.write(hdr_buf, version=2.0, STRT=strt_val, STOP=stop_val, STEP=step_val)
+            las_file.write(
+                hdr_buf, version=2.0, STRT=strt_val, STOP=stop_val, STEP=step_val
+            )
             las_file.data = data_arr
 
             hdr_str = hdr_buf.getvalue()
             ascii_idx = hdr_str.find("~A")
             if ascii_idx != -1:
                 hdr_end = hdr_str.find("\n", ascii_idx)
-                header_part = hdr_str[:hdr_end + 1]
-                null_val = float(las_file.well.NULL.value) if hasattr(las_file.well, "NULL") else -999.25
+                header_part = hdr_str[: hdr_end + 1]
+                null_val = (
+                    float(las_file.well.NULL.value)
+                    if hasattr(las_file.well, "NULL")
+                    else -999.25
+                )
                 mat = np.nan_to_num(data_arr, nan=null_val)
                 data_buf = io.BytesIO()
                 np.savetxt(data_buf, mat, fmt=" %11.5f")
@@ -887,7 +938,9 @@ def export_to_las(
     """
     if folder:
         os.makedirs(folder, exist_ok=True)
-    well_path = os.path.join(folder, f"{well_name}.las") if folder else f"{well_name}.las"
+    well_path = (
+        os.path.join(folder, f"{well_name}.las") if folder else f"{well_name}.las"
+    )
     las_str = export_to_las_string(
         well_data=well_data,
         well_name=well_name,
@@ -1013,14 +1066,22 @@ def _parse_coordinate_value(val: Any) -> Optional[float]:
         return None
     if isinstance(val, (int, float, np.number)):
         fval = float(val)
-        return None if (np.isnan(fval) or np.isinf(fval) or fval in SENTINEL_NULLS) else fval
+        return (
+            None
+            if (np.isnan(fval) or np.isinf(fval) or fval in SENTINEL_NULLS)
+            else fval
+        )
     s = str(val).strip()
     if not s:
         return None
     # Try simple float first if no DMS indicators
     try:
         fval = float(s)
-        return None if (np.isnan(fval) or np.isinf(fval) or fval in SENTINEL_NULLS) else fval
+        return (
+            None
+            if (np.isnan(fval) or np.isinf(fval) or fval in SENTINEL_NULLS)
+            else fval
+        )
     except ValueError:
         pass
     # Extract numbers for DMS / DM / decimal+hemisphere patterns
@@ -1075,9 +1136,7 @@ def _las_header_to_dataframe(las_header: lasio.LASFile) -> pd.DataFrame:
                     "descr": str(getattr(item, "descr", "") or "").strip(),
                 }
             )
-    return pd.DataFrame(
-        rows, columns=["section", "mnemonic", "unit", "value", "descr"]
-    )
+    return pd.DataFrame(rows, columns=["section", "mnemonic", "unit", "value", "descr"])
 
 
 def extract_las_metadata(
@@ -1246,7 +1305,9 @@ def extract_las_metadata(
                         continue
                     return s
             # Also check direct_meta (case-insensitive)
-            dm_val = direct_meta.get(a) if a in direct_meta else direct_meta.get(a.lower())
+            dm_val = (
+                direct_meta.get(a) if a in direct_meta else direct_meta.get(a.lower())
+            )
             if _is_meaningful_header_val(dm_val):
                 s = re.split(r"\s{2,}:\s*", str(dm_val).strip())[0].strip()
                 if not _is_meaningful_header_val(s):
@@ -1263,7 +1324,9 @@ def extract_las_metadata(
                 fval = _parse_float_safe(item.get("value"))
                 if fval is not None and fval not in SENTINEL_NULLS:
                     return fval, (item.get("unit") or None)
-            dm_val = direct_meta.get(a) if a in direct_meta else direct_meta.get(a.lower())
+            dm_val = (
+                direct_meta.get(a) if a in direct_meta else direct_meta.get(a.lower())
+            )
             if dm_val is not None and not isinstance(dm_val, (dict, list)):
                 fval = _parse_float_safe(dm_val)
                 if fval is not None and fval not in SENTINEL_NULLS:
@@ -1277,7 +1340,9 @@ def extract_las_metadata(
                 cval = _parse_coordinate_value(item.get("value"))
                 if cval is not None and cval not in SENTINEL_NULLS:
                     return cval
-            dm_val = direct_meta.get(a) if a in direct_meta else direct_meta.get(a.lower())
+            dm_val = (
+                direct_meta.get(a) if a in direct_meta else direct_meta.get(a.lower())
+            )
             if dm_val is not None and not isinstance(dm_val, (dict, list)):
                 cval = _parse_coordinate_value(dm_val)
                 if cval is not None and cval not in SENTINEL_NULLS:
@@ -1343,10 +1408,10 @@ def extract_las_metadata(
         ]
     )
     gl_elev, gl_unit = _find_float(
-        ["GL", "EGL", "GLE", "SEABED", "GL_ELEV", "ELEV_GL", "ground_elevation"]
+        ["GL", "EGL", "GLE", "GL_ELEV", "ELEV_GL", "ground_elevation"]
     )
     water_depth, wd_unit = _find_float(
-        ["WD", "WDEP", "WATER_DEPTH", "WTRD", "SEA_DEPTH"]
+        ["WD", "WDEP", "WATER_DEPTH", "WTRD", "SEA_DEPTH", "SEABED"]
     )
     apd, apd_unit = _find_float(["APD", "ELZ", "EPD"])
 
@@ -1359,27 +1424,83 @@ def extract_las_metadata(
         null_v = _parse_float_safe(raw_null) if raw_null is not None else -999.25
 
     datum_unit = (
-        kb_unit
-        or df_unit
-        or gl_unit
-        or start_unit
-        or _find_str(["datum_unit", "depth_unit"])
-        or "m"
-    ).strip().lower()
+        (
+            kb_unit
+            or df_unit
+            or gl_unit
+            or wd_unit
+            or start_unit
+            or _find_str(["datum_unit", "depth_unit"])
+            or "m"
+        )
+        .strip()
+        .lower()
+    )
     if datum_unit in ("ft", "f", "feet", "foot"):
         datum_unit = "ft"
     else:
         datum_unit = "m"
 
+    def _conv_to_datum(
+        val: Optional[float], src_unit: Optional[str]
+    ) -> Optional[float]:
+        if val is None or not src_unit:
+            return val
+        u_norm = src_unit.strip().lower()
+        is_ft = u_norm in ("ft", "f", "feet", "foot")
+        is_m = u_norm in ("m", "meter", "meters", "metre", "metres")
+        if is_ft and datum_unit == "m":
+            return round(float(val) * 0.3048, 4)
+        if is_m and datum_unit == "ft":
+            return round(float(val) / 0.3048, 4)
+        return val
+
+    kb_elev = _conv_to_datum(kb_elev, kb_unit)
+    df_elev = _conv_to_datum(df_elev, df_unit)
+    gl_elev = _conv_to_datum(gl_elev, gl_unit)
+    water_depth = _conv_to_datum(water_depth, wd_unit)
+
+    # Infer offshore water_depth when LAS stores seabed in GL:
+    # 1) Subsea elevation below MSL (gl_elev < 0, e.g. -255 ft -> WD = 255 ft)
+    # 2) Positive depth exceeding rig datum KB/DFE (physically impossible onshore, e.g. KB=109 ft, GL=117 ft)
+    if water_depth is None and gl_elev is not None:
+        rig_ref = df_elev if df_elev is not None else kb_elev
+        if gl_elev < 0:
+            water_depth = round(abs(float(gl_elev)), 4)
+        elif rig_ref is not None and rig_ref > 0 and gl_elev > rig_ref:
+            water_depth = round(float(gl_elev), 4)
+
     bht, bht_u = _find_float(["BHT", "BHWT", "BLI", "TEMP", "MAX_BHT", "BHTEMP"])
     bht_unit = bht_u or _find_str(["bht_unit"]) or "degC"
+    bht_depth, _ = _find_float(["BHT_DEPTH", "BHTD", "TEMP_DEPTH", "TD_BHT", "TDL"])
     surface_temp, _ = _find_float(
         ["ST", "SUFT", "MST", "SURF_TEMP", "SURFACE_TEMP", "BHT_SURF"]
     )
+    seabed_temp_c, _ = _find_float(
+        ["SEABED_TEMP", "SEABED_TEMP_C", "SBT", "MUDLINE_TEMP"]
+    )
     bit_size, _ = _find_float(["BS", "BIT", "BITSIZE", "BIT_SIZE"])
+    rm, _ = _find_float(["RM", "RMS", "MUD_RES"])
+    rm_temp, rm_t_u = _find_float(["RMT", "RM_TEMP", "RMST", "MUD_TEMP"])
+    if rm_temp is not None and (
+        str(rm_t_u or "").strip().lower() in ("f", "degf", "deg f", "°f")
+        or (not rm_t_u and rm_temp > 60.0)
+    ):
+        rm_temp = round((rm_temp - 32.0) * 5.0 / 9.0, 2)
     rmf, _ = _find_float(["RMF", "RMFS"])
-    rmf_temp, _ = _find_float(["RMFT", "RMF_TEMP", "RMFST"])
+    rmf_temp, rmf_t_u = _find_float(["RMFT", "RMF_TEMP", "RMFST"])
+    if rmf_temp is not None and (
+        str(rmf_t_u or "").strip().lower() in ("f", "degf", "deg f", "°f")
+        or (not rmf_t_u and rmf_temp > 60.0)
+    ):
+        rmf_temp = round((rmf_temp - 32.0) * 5.0 / 9.0, 2)
     rmc, _ = _find_float(["RMC", "RMCS"])
+    rmc_temp, rmc_t_u = _find_float(["RMCT", "RMC_TEMP", "RMCST"])
+    if rmc_temp is not None and (
+        str(rmc_t_u or "").strip().lower() in ("f", "degf", "deg f", "°f")
+        or (not rmc_t_u and rmc_temp > 60.0)
+    ):
+        rmc_temp = round((rmc_temp - 32.0) * 5.0 / 9.0, 2)
     mud_density, _ = _find_float(
         ["MW", "FD", "DFD", "MDEN", "MUD_WEIGHT", "MUD_DENSITY", "MUDW", "MUDD"]
     )
@@ -1389,19 +1510,32 @@ def extract_las_metadata(
     mud_filtrate_density, _ = _find_float(
         ["MF_DENSITY", "MUD_FILTRATE_DENSITY", "MFDEN", "MF_RHO", "MFRHO"]
     )
-    mud_type_raw = _find_str(
-        ["MUD_TYPE", "MUDTYPE", "MUD_SYSTEM", "MUDSYS", "MUD"]
-    )
+    mud_type_raw = _find_str(["MUD_TYPE", "MUDTYPE", "MUD_SYSTEM", "MUDSYS", "MUD"])
     mud_type = None
     if mud_type_raw:
         _mt = str(mud_type_raw).strip().upper()
-        if "OBM" in _mt or "SBM" in _mt or "OIL" in _mt or "SYNTH" in _mt:
+        if "SBM" in _mt or "SYNTH" in _mt:
+            mud_type = "SBM"
+        elif "OBM" in _mt or "OIL" in _mt:
             mud_type = "OBM"
         elif "WBM" in _mt or "WATER" in _mt or "FRESH" in _mt or "BRINE" in _mt:
             mud_type = "WBM"
     obm_base_density, _ = _find_float(
         ["OBM_DENSITY", "OBM_BASE_DENSITY", "BASE_OIL_DENSITY", "SBM_DENSITY"]
     )
+    kcl_pct, _ = _find_float(["KCL", "KCL_PCT", "MUD_KCL", "POTASSIUM", "MUD_K"])
+    barite_raw = _find_str(
+        ["BARITE", "BARITE_MUD", "WEIGHTING_AGENT", "MUD_WEIGHT_AGENT"]
+    )
+    barite: Optional[bool] = None
+    if barite_raw:
+        _br = str(barite_raw).strip().lower()
+        if any(tok in _br for tok in ("barite", "baso4", "true", "yes", "1")):
+            barite = True
+        elif _br in ("false", "no", "0", "none", "unweighted"):
+            barite = False
+    elif mud_type_raw and "BARITE" in str(mud_type_raw).upper():
+        barite = True
 
     lat_aliases = ["LATI", "LAT", "LATITUDE", "SURF_LAT", "SLAT", "Y_LAT"]
     lon_aliases = [
@@ -1437,7 +1571,9 @@ def extract_las_metadata(
     meta = WellHeaderMetadata(
         uwi=clean_uwi,
         well_name=clean_well_name,
-        field=_find_str(["FLD", "FIELD", "FN", "FIELD_NAME", "FIELD-NAME", "FIELDNAME"]),
+        field=_find_str(
+            ["FLD", "FIELD", "FN", "FIELD_NAME", "FIELD-NAME", "FIELDNAME"]
+        ),
         company=_find_str(
             ["COMP", "COMPANY", "OPERATOR", "OPER", "CN", "COMPANY_NAME"]
         ),
@@ -1532,18 +1668,25 @@ def extract_las_metadata(
         null_val=null_v if null_v is not None else -999.25,
         bht=bht,
         bht_unit=bht_unit,
+        bht_depth=bht_depth,
         surface_temp=surface_temp,
+        seabed_temp_c=seabed_temp_c,
         bit_size=bit_size,
         bs=bit_size,
+        rm=rm,
+        rm_temp=rm_temp,
         rmf=rmf,
         rmf_temp=rmf_temp,
         rmc=rmc,
+        rmc_temp=rmc_temp,
         mud_density=mud_density,
         mud_weight=mud_density,
         mud_filtrate_salinity=mud_filtrate_salinity,
         mud_filtrate_density=mud_filtrate_density,
         mud_type=mud_type,
         obm_base_density=obm_base_density,
+        kcl_pct=kcl_pct,
+        barite=barite,
         raw_well_header=_sanitize_json_value(
             {
                 k: v.get("value")
@@ -1566,6 +1709,258 @@ def extract_las_metadata(
     out_d["dfe_elevation"] = out_d.get("df_elev")
     out_d["field_name"] = out_d.get("field")
     return MetadataDict(out_d)
+
+
+def build_default_hole_section_from_metadata(
+    meta: Optional[Dict[str, Any]],
+    df: Optional[pd.DataFrame] = None,
+    depth_uom: Optional[str] = None,
+    section_name: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build a default HoleSection dict from extracted LAS/DLIS header metadata and log depth span.
+
+    Returns ``None`` only when no valid depth interval ``[top, bottom]`` can be determined.
+    """
+    m = dict(meta or {})
+
+    def _f(val: Any) -> Optional[float]:
+        if val is None or str(val).strip() in ("", "nan", "None"):
+            return None
+        try:
+            fv = float(val)
+            return fv if np.isfinite(fv) else None
+        except (TypeError, ValueError):
+            return None
+
+    top_v: Optional[float] = None
+    bot_v: Optional[float] = None
+    if isinstance(df, pd.DataFrame) and not df.empty:
+        d_col = (
+            "DEPTH"
+            if "DEPTH" in df.columns
+            else ("DEPT" if "DEPT" in df.columns else None)
+        )
+        if d_col is not None:
+            d_ser = pd.to_numeric(df[d_col], errors="coerce").dropna()
+            if not d_ser.empty:
+                top_v = round(float(d_ser.min()), 2)
+                bot_v = round(float(d_ser.max()), 2)
+
+    if top_v is None or bot_v is None:
+        sd = _f(m.get("start_depth"))
+        ed = _f(m.get("stop_depth"))
+        if sd is not None and ed is not None:
+            src_u = str(m.get("source_depth_unit") or m.get("datum_unit") or "").lower()
+            tgt_u = str(depth_uom or "").lower()
+            if src_u.startswith("f") and tgt_u.startswith("m"):
+                sd *= 0.3048
+                ed *= 0.3048
+            elif src_u.startswith("m") and tgt_u.startswith("f"):
+                sd /= 0.3048
+                ed /= 0.3048
+            top_v = round(min(sd, ed), 2)
+            bot_v = round(max(sd, ed), 2)
+
+    if (
+        top_v is None
+        or bot_v is None
+        or not (np.isfinite(top_v) and np.isfinite(bot_v))
+    ):
+        return None
+    if bot_v < top_v:
+        top_v, bot_v = bot_v, top_v
+
+    bs = _f(m.get("bit_size") if m.get("bit_size") is not None else m.get("bs"))
+    if bs is None and isinstance(df, pd.DataFrame) and "BS" in df.columns:
+        bs_ser = pd.to_numeric(df["BS"], errors="coerce").dropna()
+        bs_pos = bs_ser[(bs_ser > 1.0) & (bs_ser < 40.0)]
+        if not bs_pos.empty:
+            bs = round(float(bs_pos.median()), 3)
+    if bs is not None and bs > 40.0:
+        # Millimetres -> inches
+        bs = round(bs / 25.4, 3)
+
+    mt_raw = str(m.get("mud_type") or "WBM").strip().upper()
+    if mt_raw in ("OBM", "OIL", "OIL-BASED", "OIL_BASED"):
+        mud_type = "OBM"
+    elif mt_raw in ("SBM", "SYNTHETIC", "SOBM"):
+        mud_type = "SBM"
+    else:
+        mud_type = "WBM"
+
+    mw = _f(
+        m.get("mud_weight") if m.get("mud_weight") is not None else m.get("mud_density")
+    )
+    if mw is not None:
+        if 0 < mw <= 3.0:
+            mw = round(mw * 8.3454, 2)  # g/cc -> ppg
+        elif mw > 500.0:
+            mw = round((mw / 1000.0) * 8.3454, 2)  # kg/m3 -> ppg
+        else:
+            mw = round(mw, 2)
+
+    bht = _f(m.get("bht"))
+    if bht is not None:
+        bht_u = str(m.get("bht_unit") or "degC").strip().lower()
+        if bht_u in ("degf", "f", "°f", "deg f", "fahrenheit"):
+            bht = round((bht - 32.0) * 5.0 / 9.0, 2)
+        else:
+            bht = round(bht, 2)
+
+    bht_depth = _f(m.get("bht_depth"))
+    if bht_depth is not None:
+        src_u = str(m.get("source_depth_unit") or m.get("datum_unit") or "").lower()
+        tgt_u = str(depth_uom or "").lower()
+        if src_u.startswith("f") and tgt_u.startswith("m"):
+            bht_depth *= 0.3048
+        elif src_u.startswith("m") and tgt_u.startswith("f"):
+            bht_depth /= 0.3048
+        bht_depth = round(bht_depth, 2)
+    elif bht is not None:
+        bht_depth = bot_v
+
+    def _temp_c(val: Any) -> Optional[float]:
+        tv = _f(val)
+        if tv is None:
+            return None
+        if tv > 60.0:
+            return round((tv - 32.0) * 5.0 / 9.0, 2)
+        return round(tv, 2)
+
+    rmf = _f(m.get("rmf"))
+    rmf_temp = _temp_c(m.get("rmf_temp"))
+    rm = _f(m.get("rm"))
+    rm_temp = _temp_c(m.get("rm_temp"))
+    rmc = _f(m.get("rmc"))
+    rmc_temp = _temp_c(m.get("rmc_temp"))
+    sal = _f(m.get("mud_filtrate_salinity"))
+    if sal is None and rmf is not None and rmf > 0 and mud_type == "WBM":
+        try:
+            from quick_pp.porosity import salinity_from_rmf
+
+            sal = round(
+                float(
+                    salinity_from_rmf(rmf, rmf_temp if rmf_temp is not None else 25.0)
+                ),
+                0,
+            )
+        except Exception:
+            sal = None
+
+    filt_den = _f(
+        m.get("obm_base_density")
+        if m.get("obm_base_density") is not None
+        else m.get("mud_filtrate_density")
+    )
+    kcl_pct = _f(m.get("kcl_pct"))
+    barite_val = m.get("barite")
+    barite = bool(barite_val) if isinstance(barite_val, bool) else None
+
+    name = (section_name or "").strip()
+    if not name:
+        name = f'{bs:g}" Section' if (bs is not None and bs > 0) else "Default Section"
+
+    return {
+        "name": name,
+        "top": top_v,
+        "bottom": bot_v,
+        "bit_size": bs,
+        "mud_type": mud_type,
+        "mud_weight": mw,
+        "mud_salinity": sal,
+        "rmf": round(rmf, 4) if rmf is not None and rmf > 0 else None,
+        "rmf_temp": rmf_temp,
+        "bht": bht,
+        "bht_depth": bht_depth,
+        "rm": round(rm, 4) if rm is not None and rm > 0 else None,
+        "rm_temp": rm_temp,
+        "rmc": round(rmc, 4) if rmc is not None and rmc > 0 else None,
+        "rmc_temp": rmc_temp,
+        "filtrate_density": round(filt_den, 4)
+        if filt_den is not None and filt_den > 0
+        else None,
+        "kcl_pct": round(kcl_pct, 2) if kcl_pct is not None and kcl_pct >= 0 else None,
+        "barite": barite,
+    }
+
+
+def build_default_hole_sections_from_runs(
+    well_runs: List[Dict[str, Any]],
+    spliced_df: Optional[pd.DataFrame] = None,
+    primary_meta: Optional[Dict[str, Any]] = None,
+    depth_uom: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Build initial default HoleSection row(s) for one or more imported runs of a well.
+
+    If multiple runs cover distinct depth intervals or distinct bit sizes, seeds one
+    section per distinct run; otherwise consolidates into a single default section.
+    """
+    if not well_runs or len(well_runs) == 1:
+        sec = build_default_hole_section_from_metadata(
+            primary_meta or (well_runs[0].get("metadata") if well_runs else {}),
+            df=spliced_df
+            if spliced_df is not None
+            else (well_runs[0].get("well_data") if well_runs else None),
+            depth_uom=depth_uom,
+        )
+        return [sec] if sec else []
+
+    per_run_secs: List[Dict[str, Any]] = []
+    for _idx, r in enumerate(well_runs):
+        sec = build_default_hole_section_from_metadata(
+            r.get("metadata") or primary_meta,
+            df=r.get("well_data"),
+            depth_uom=depth_uom,
+        )
+        if sec:
+            per_run_secs.append(sec)
+
+    if not per_run_secs:
+        sec = build_default_hole_section_from_metadata(
+            primary_meta, df=spliced_df, depth_uom=depth_uom
+        )
+        return [sec] if sec else []
+
+    # Check whether runs actually represent distinct hole sections (non-identical spans or bit sizes)
+    unique_secs: List[Dict[str, Any]] = []
+    for sec in sorted(per_run_secs, key=lambda x: (x["top"], x["bottom"])):
+        merged_into_prev = False
+        if unique_secs:
+            prev = unique_secs[-1]
+            span = max(prev["bottom"] - prev["top"], sec["bottom"] - sec["top"], 1.0)
+            overlap = min(prev["bottom"], sec["bottom"]) - max(prev["top"], sec["top"])
+            same_bs = (
+                prev["bit_size"] is None
+                or sec["bit_size"] is None
+                or abs(prev["bit_size"] - sec["bit_size"]) < 0.05
+            )
+            if overlap / span > 0.75 and same_bs:
+                # Same interval pass: expand bounds and fill missing fields
+                prev["top"] = min(prev["top"], sec["top"])
+                prev["bottom"] = max(prev["bottom"], sec["bottom"])
+                for k, v in sec.items():
+                    if (
+                        k not in ("name", "top", "bottom")
+                        and prev.get(k) is None
+                        and v is not None
+                    ):
+                        prev[k] = v
+                if prev.get("bit_size") and prev["name"] == "Default Section":
+                    prev["name"] = f'{prev["bit_size"]:g}" Section'
+                merged_into_prev = True
+        if not merged_into_prev:
+            unique_secs.append(sec)
+
+    # Disambiguate duplicate names
+    seen_names: Dict[str, int] = {}
+    for sec in unique_secs:
+        base_n = sec["name"]
+        cnt = seen_names.get(base_n, 0) + 1
+        seen_names[base_n] = cnt
+        if cnt > 1:
+            sec["name"] = f"{base_n} ({cnt})"
+
+    return unique_secs
 
 
 def extract_well_df_elevation(
@@ -1591,7 +1986,9 @@ def extract_well_df_elevation(
     )
 
     meta_dict: Dict[str, Any] = {}
-    if header_data is not None and (not isinstance(header_data, dict) or bool(header_data)):
+    if header_data is not None and (
+        not isinstance(header_data, dict) or bool(header_data)
+    ):
         try:
             meta_dict = dict(extract_las_metadata(header_data))
         except Exception:
@@ -1634,15 +2031,19 @@ def extract_well_df_elevation(
     if elev_val is None:
         return None
 
-    datum_unit = str(
-        ovr_dict.get("datum_unit")
-        or ovr_dict.get("depth_unit")
-        or cfg_dict.get("datum_unit")
-        or cfg_dict.get("depth_unit")
-        or meta_dict.get("datum_unit")
-        or hdr_dict.get("datum_unit")
-        or "m"
-    ).strip().lower()
+    datum_unit = (
+        str(
+            ovr_dict.get("datum_unit")
+            or ovr_dict.get("depth_unit")
+            or cfg_dict.get("datum_unit")
+            or cfg_dict.get("depth_unit")
+            or meta_dict.get("datum_unit")
+            or hdr_dict.get("datum_unit")
+            or "m"
+        )
+        .strip()
+        .lower()
+    )
 
     if target_depth_uom:
         target_u = str(target_depth_uom).strip().lower()
@@ -1700,9 +2101,13 @@ def normalize_las3_to_las2_stream(
     - Optional `~Core_Definition` / `~Core_Data` and `~Tops_Definition` / `~Tops_Data`
     """
     delim_match = re.search(
-        r"^\s*(?:DELIM|DLM)\s*\.\s*(\S+)", text_content, flags=re.IGNORECASE | re.MULTILINE
+        r"^\s*(?:DELIM|DLM)\s*\.\s*(\S+)",
+        text_content,
+        flags=re.IGNORECASE | re.MULTILINE,
     )
-    delim_code = delim_match.group(1).split(":")[0].strip().upper() if delim_match else "SPACE"
+    delim_code = (
+        delim_match.group(1).split(":")[0].strip().upper() if delim_match else "SPACE"
+    )
     sep_map = {"COMMA": ",", "TAB": "\t", "SPACE": r"\s+"}
     sep = sep_map.get(delim_code, r"\s+")
 
@@ -1744,19 +2149,25 @@ def normalize_las3_to_las2_stream(
         elif t_up.startswith(("~C", "~LOG_DEFINITION")):
             if "~CORE" in t_up:
                 core_def_lines = [
-                    ln for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")
+                    ln
+                    for ln in body.splitlines()
+                    if ln.strip() and not ln.strip().startswith("#")
                 ]
             else:
                 las2_header_blocks.append(f"~Curve\n{body}")
         elif "~CORE_DEFINITION" in t_up:
             core_def_lines = [
-                ln for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")
+                ln
+                for ln in body.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
             ]
         elif "~CORE_DATA" in t_up:
             core_data_body = body
         elif "~TOPS_DEFINITION" in t_up:
             tops_def_lines = [
-                ln for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")
+                ln
+                for ln in body.splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
             ]
         elif "~TOPS_DATA" in t_up:
             tops_data_body = body
@@ -1878,7 +2289,9 @@ def fast_read_las(
     if is_las3:
         full_text = raw_bytes.decode("utf-8", errors="ignore")
         las3_info = normalize_las3_to_las2_stream(full_text)
-        las_header = lasio.read(io.StringIO(las3_info["las2_header_str"]), ignore_data=True)
+        las_header = lasio.read(
+            io.StringIO(las3_info["las2_header_str"]), ignore_data=True
+        )
         las_header._las3_core_df = las3_info["core_df"]
         las_header._las3_tops_df = las3_info["tops_df"]
         las_header._is_las3 = True
@@ -1946,12 +2359,15 @@ def fast_read_las(
                 names=curve_names,
                 dtype=dtypes,
                 na_values=list({null_val, *SENTINEL_NULLS}),
-                 comment="#",
+                comment="#",
                 engine="c",
                 on_bad_lines="warn",
             )
             if not df.empty and len(df.columns) == len(curve_names):
-                if df.columns[0].upper() in ("DEPT", "MD", "DEPTH") and df.columns[0] != "DEPTH":
+                if (
+                    df.columns[0].upper() in ("DEPT", "MD", "DEPTH")
+                    and df.columns[0] != "DEPTH"
+                ):
                     df = df.rename(columns={df.columns[0]: "DEPTH"})
                 return las_header, df
         except Exception as e:
@@ -1965,7 +2381,11 @@ def fast_read_las(
         if pd.api.types.is_numeric_dtype(df[col]):
             df[col] = df[col].replace(list({null_val, *SENTINEL_NULLS}), np.nan)
             df[col] = df[col].astype(np.float64 if i == 0 else np.float32)
-    if not df.empty and df.columns[0].upper() in ("DEPT", "MD", "DEPTH") and df.columns[0] != "DEPTH":
+    if (
+        not df.empty
+        and df.columns[0].upper() in ("DEPT", "MD", "DEPTH")
+        and df.columns[0] != "DEPTH"
+    ):
         df = df.rename(columns={df.columns[0]: "DEPTH"})
     return las_full, df
 
@@ -1973,10 +2393,13 @@ def fast_read_las(
 def mnemonic_mapper(
     curves_or_columns: Union[List[str], pd.DataFrame],
     custom_mapping: Optional[Dict[str, str]] = None,
+    curve_units: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     """Map raw vendor curve mnemonics to standard `quick_pp` mnemonics.
 
     Preserves unique mappings and avoids colliding with an already-present target mnemonic.
+    When `curve_units` is provided, disambiguates 4-arm caliper `C1` (in/mm) from mud-gas
+    methane `C1` (ppm/%/u).
     """
     if isinstance(curves_or_columns, pd.DataFrame):
         raw_cols = [str(c) for c in curves_or_columns.columns]
@@ -1988,17 +2411,31 @@ def mnemonic_mapper(
         for k, v in (custom_mapping or {}).items()
         if k and v
     }
+    units_up = {
+        str(k).strip().upper(): str(v or "").strip().upper()
+        for k, v in (curve_units or {}).items()
+    }
+    caliper_length_units = {"IN", "IN.", "INCH", "INCHES", "MM", "CM"}
     existing_up = {c.strip().upper() for c in raw_cols}
     assigned_targets: set[str] = set()
     mapping: Dict[str, str] = {}
 
     # First pass: exact canonical names keep their identity
+    # (unless C1 carries caliper length units and no CALI curve exists in the file)
     for col in raw_cols:
         col_up = col.strip().upper()
         if col_up in custom_up:
             target = custom_up[col_up]
             mapping[col] = target
             assigned_targets.add(target)
+        elif (
+            col_up == "C1"
+            and units_up.get(col_up, "") in caliper_length_units
+            and "CALI" not in existing_up
+            and "CALI" not in assigned_targets
+        ):
+            mapping[col] = "CALI"
+            assigned_targets.add("CALI")
         elif col_up in Config.MNEMONIC_ALIASES:
             mapping[col] = col_up
             assigned_targets.add(col_up)
@@ -2009,7 +2446,11 @@ def mnemonic_mapper(
             continue
         col_up = col.strip().upper()
         resolved = Config.resolve_mnemonic_alias(col_up)
-        if resolved != col_up and resolved not in assigned_targets and resolved not in existing_up:
+        if (
+            resolved != col_up
+            and resolved not in assigned_targets
+            and resolved not in existing_up
+        ):
             mapping[col] = resolved
             assigned_targets.add(resolved)
         else:
@@ -2162,7 +2603,7 @@ def merge_well_curves_with_dedup(
         inc_indexed = inc_clean.set_index("DEPTH").reindex(union_depths)
     else:
         union_depths = inc_clean["DEPTH"].to_numpy(dtype=np.float64)
-        base_indexed = pd.DataFrame(index= pd.Index(union_depths, name="DEPTH"))
+        base_indexed = pd.DataFrame(index=pd.Index(union_depths, name="DEPTH"))
         inc_indexed = inc_clean.set_index("DEPTH")
 
     # Preserve WELL_NAME / UWI metadata columns across all union depths
@@ -2209,8 +2650,11 @@ def merge_well_curves_with_dedup(
                     candidate_cols.append(actual_col)
 
             identical = next(
-                (cand for cand in candidate_cols
-                 if _curves_are_identical(base_indexed[cand], inc_series)),
+                (
+                    cand
+                    for cand in candidate_cols
+                    if _curves_are_identical(base_indexed[cand], inc_series)
+                ),
                 None,
             )
             if identical is not None:
@@ -2235,9 +2679,7 @@ def merge_well_curves_with_dedup(
 
     merged_out = base_indexed.reset_index()
     # Keep DEPTH, WELL_NAME, UWI at the front
-    front_cols = [
-        c for c in ("WELL_NAME", "UWI", "DEPTH") if c in merged_out.columns
-    ]
+    front_cols = [c for c in ("WELL_NAME", "UWI", "DEPTH") if c in merged_out.columns]
     other_cols = [c for c in merged_out.columns if c not in front_cols]
     merged_out = merged_out[front_cols + other_cols]
     return merged_out, summary
@@ -2265,8 +2707,13 @@ def standardize_curve_units(
         return pd.DataFrame(), {}, {}
 
     out_df = df.copy()
-    units_in = {str(k).strip().upper(): str(v or "").strip() for k, v in (curve_units or {}).items()}
-    col_map = mnemonic_mapper(out_df, custom_mapping=custom_mnemonic_map)
+    units_in = {
+        str(k).strip().upper(): str(v or "").strip()
+        for k, v in (curve_units or {}).items()
+    }
+    col_map = mnemonic_mapper(
+        out_df, custom_mapping=custom_mnemonic_map, curve_units=units_in
+    )
 
     # Map units and handle any duplicate target mnemonics within the same file
     std_units: Dict[str, str] = {}
@@ -2278,7 +2725,10 @@ def standardize_curve_units(
     for col_idx, orig_col in enumerate(out_df.columns):
         orig_str = str(orig_col)
         mapped_raw = col_map.get(orig_str, orig_str)
-        base_target = re.sub(r":\d+$", "", str(mapped_raw).strip()).strip() or str(mapped_raw).strip()
+        base_target = (
+            re.sub(r":\d+$", "", str(mapped_raw).strip()).strip()
+            or str(mapped_raw).strip()
+        )
         target_up = base_target.upper()
         s_col = out_df.iloc[:, col_idx]
         u_str = units_in.get(orig_str.strip().upper(), units_in.get(target_up, ""))
@@ -2301,8 +2751,11 @@ def standardize_curve_units(
         else:
             # Check if identical to an already-seen column with the same base mnemonic in this file
             identical = next(
-                (name for name, prev_s in seen_series_by_base[target_up]
-                 if _curves_are_identical(prev_s, s_col)),
+                (
+                    name
+                    for name, prev_s in seen_series_by_base[target_up]
+                    if _curves_are_identical(prev_s, s_col)
+                ),
                 None,
             )
             if identical is not None:
@@ -2440,6 +2893,42 @@ def standardize_curve_units(
             out_df[scol] = s.astype(np.float32)
             std_units[scol] = std_units.get(scol) or "us/ft"
 
+    # 5. Mud-gas concentration standardization (% / fraction -> ppm)
+    mud_gas_bases = {"TGAS", "C1", "C2", "C3", "IC4", "NC4", "C4", "IC5", "NC5", "C5"}
+    for gcol in list(out_df.columns):
+        base_gcol = re.sub(r"_\d+$", "", str(gcol).strip().upper())
+        if base_gcol not in mud_gas_bases:
+            continue
+        raw_u = std_units.get(gcol, "").strip().upper()
+        s = pd.to_numeric(out_df[gcol], errors="coerce")
+        if raw_u in ("%", "PCT", "PERCENT", "VOL%", "MOL%", "%VOL", "%MOL"):
+            out_df[gcol] = (s * 10_000.0).astype(np.float32)
+            conversions[gcol] = {
+                "curve": gcol,
+                "from_unit": raw_u,
+                "to_unit": "ppm",
+                "factor": 10_000.0,
+                "badge": f"{gcol}: {raw_u} -> ppm",
+            }
+            std_units[gcol] = "ppm"
+        elif raw_u in ("V/V", "FRAC", "MOL/MOL", "VOL/VOL"):
+            out_df[gcol] = (s * 1_000_000.0).astype(np.float32)
+            conversions[gcol] = {
+                "curve": gcol,
+                "from_unit": raw_u,
+                "to_unit": "ppm",
+                "factor": 1_000_000.0,
+                "badge": f"{gcol}: {raw_u} -> ppm",
+            }
+            std_units[gcol] = "ppm"
+        elif raw_u in ("PPM", "PPMV", "PPMM", "PPM_V", "PPM_M"):
+            out_df[gcol] = s.astype(np.float32)
+            std_units[gcol] = "ppm"
+        else:
+            out_df[gcol] = s.astype(np.float32)
+            if not std_units.get(gcol):
+                std_units[gcol] = "ppm"
+
     # Downcast remaining numeric petrophysical curves to float32 (keep DEPTH, TVD, TVDSS as float64)
     for col in out_df.columns:
         if col in ("DEPTH", "TVD", "TVDSS", "WELL_NAME", "UWI"):
@@ -2451,7 +2940,12 @@ def standardize_curve_units(
         used_names = {str(c).upper() for c in out_df.columns}
         for col_idx, original, target, unit in lineage_sources:
             raw_name = None
-            if original.strip().upper() != target.upper() and target.upper() not in ("DEPTH", "DEPT", "WELL_NAME", "UWI"):
+            if original.strip().upper() != target.upper() and target.upper() not in (
+                "DEPTH",
+                "DEPT",
+                "WELL_NAME",
+                "UWI",
+            ):
                 base = re.sub(r":(\d+)$", r"_\1", original.strip().upper())
                 if base in used_names or base in ("DEPTH", "DEPT", "WELL_NAME", "UWI"):
                     base = f"RAW_{base}"
@@ -2463,12 +2957,14 @@ def standardize_curve_units(
                 out_df[raw_name] = df.iloc[:, col_idx].to_numpy()
                 std_units[raw_name] = unit
                 used_names.add(raw_name.upper())
-            curve_lineage.append({
-                "source_mnemonic": original,
-                "source_unit": unit,
-                "stored_curve": target,
-                "raw_curve": raw_name,
-            })
+            curve_lineage.append(
+                {
+                    "source_mnemonic": original,
+                    "source_unit": unit,
+                    "stored_curve": target,
+                    "raw_curve": raw_name,
+                }
+            )
 
     return out_df, std_units, conversions
 
@@ -2513,11 +3009,15 @@ def compute_curve_qaqc(
     for col in df.columns:
         if col in ("WELL_NAME", "UWI"):
             continue
-        s = pd.to_numeric(df[col], errors="coerce").replace(list(SENTINEL_NULLS), np.nan)
+        s = pd.to_numeric(df[col], errors="coerce").replace(
+            list(SENTINEL_NULLS), np.nan
+        )
         valid = s.dropna()
         valid_count = int(len(valid))
         null_count = int(total_rows - valid_count)
-        completeness = round((valid_count / total_rows) * 100.0, 2) if total_rows > 0 else 0.0
+        completeness = (
+            round((valid_count / total_rows) * 100.0, 2) if total_rows > 0 else 0.0
+        )
 
         warnings: List[str] = []
         min_v = round(float(valid.min()), 4) if valid_count > 0 else None
@@ -2525,11 +3025,7 @@ def compute_curve_qaqc(
 
         # Flatline check (>10m constant value) on continuous logs (skip binary flags)
         col_up = str(col).upper()
-        if (
-            col_up != "DEPTH"
-            and "FLAG" not in col_up
-            and valid_count >= window_pts
-        ):
+        if col_up != "DEPTH" and "FLAG" not in col_up and valid_count >= window_pts:
             roll_std = s.rolling(window=window_pts, min_periods=window_pts).std()
             flat_count = int((roll_std == 0.0).sum())
             if flat_count > 0 or (valid_count > 10 and float(valid.std()) == 0.0):
@@ -2541,7 +3037,9 @@ def compute_curve_qaqc(
             if col_up == "RT":
                 oob = int((valid <= 0.0).sum())
                 if oob > 0:
-                    warnings.append(f"Out-of-bounds physics: {oob} pts with RT <= 0 {u_lbl}")
+                    warnings.append(
+                        f"Out-of-bounds physics: {oob} pts with RT <= 0 {u_lbl}"
+                    )
             else:
                 oob = int(((valid < lo) | (valid > hi)).sum())
                 if oob > 0:
@@ -2667,7 +3165,9 @@ def splice_and_regularize_runs(
         out_df[k] = v
 
     for c in all_curves:
-        stacked = np.column_stack([ir[c].to_numpy(dtype=np.float64) for ir in interp_runs])
+        stacked = np.column_stack(
+            [ir[c].to_numpy(dtype=np.float64) for ir in interp_runs]
+        )
         if mode == "keep_first":
             merged_c = np.full(len(target_grid), np.nan, dtype=np.float32)
             for col_idx in range(stacked.shape[1]):
@@ -2771,7 +3271,9 @@ def inspect_dlis(
             # Iterate over Frames
             for fr in getattr(lf, "frames", []):
                 fr_name = str(getattr(fr, "name", "0"))
-                idx_type = str(getattr(fr, "index_type", "BOREHOLE-DEPTH") or "BOREHOLE-DEPTH")
+                idx_type = str(
+                    getattr(fr, "index_type", "BOREHOLE-DEPTH") or "BOREHOLE-DEPTH"
+                )
                 idx_ch_name = str(getattr(fr, "index", "DEPTH") or "DEPTH")
 
                 scalar_chs: List[str] = []
@@ -2796,10 +3298,19 @@ def inspect_dlis(
                         auto_conv = None
                         t_unit = ch_unit
                         u_up = ch_unit.upper()
-                        if target_mnem == "DEPTH" and u_up in ("0.1 IN", "0.1IN", "FT", "F"):
+                        if target_mnem == "DEPTH" and u_up in (
+                            "0.1 IN",
+                            "0.1IN",
+                            "FT",
+                            "F",
+                        ):
                             t_unit = "m"
                             auto_conv = f"{ch_unit} -> m"
-                        elif target_mnem in ("NPHI", "PHIT", "PHIE") and u_up in ("%", "PU", "P.U."):
+                        elif target_mnem in ("NPHI", "PHIT", "PHIE") and u_up in (
+                            "%",
+                            "PU",
+                            "P.U.",
+                        ):
                             t_unit = "v/v"
                             auto_conv = f"{ch_unit} -> v/v"
                         elif target_mnem == "RHOB" and u_up in ("KG/M3", "KGM3"):
@@ -2856,8 +3367,12 @@ def inspect_dlis(
                         frame_name=fr_name,
                         index_type=idx_type,
                         index_channel=idx_ch_name,
-                        start_depth=round(start_d * d_scale, 4) if start_d is not None else None,
-                        stop_depth=round(stop_d * d_scale, 4) if stop_d is not None else None,
+                        start_depth=round(start_d * d_scale, 4)
+                        if start_d is not None
+                        else None,
+                        stop_depth=round(stop_d * d_scale, 4)
+                        if stop_d is not None
+                        else None,
                         step=round(step_d * d_scale, 4) if step_d is not None else None,
                         depth_unit="m" if d_scale != 1.0 else depth_raw_unit,
                         scalar_channels=scalar_chs,
@@ -2895,7 +3410,9 @@ def inspect_dlis(
         }
     )
     fallback_stem = Path(filename).stem if filename else p.stem
-    well_meta_dict = extract_las_metadata(combined_header, fallback_well_name=fallback_stem)
+    well_meta_dict = extract_las_metadata(
+        combined_header, fallback_well_name=fallback_stem
+    )
     if frames_info:
         sel = next((f for f in frames_info if f.selected), frames_info[0])
         well_meta_dict["start_depth"] = sel.start_depth
@@ -2976,7 +3493,10 @@ def inspect_lis(
                     if not record.isstructured():
                         continue
                     table = record.table(simple=True)
-                    field_names = {str(name).strip().upper(): name for name in table.dtype.names or ()}
+                    field_names = {
+                        str(name).strip().upper(): name
+                        for name in table.dtype.names or ()
+                    }
                     if "MNEM" not in field_names or "VALU" not in field_names:
                         continue
                     for row in table:
@@ -2999,20 +3519,24 @@ def inspect_lis(
                 scalar_channels: List[str] = []
                 step = _parse_float_safe(getattr(dfsr, "spacing", None))
                 unit_upper = index_unit.upper()
-                is_depth_index = Config.resolve_mnemonic_alias(index_mnemonic) == "DEPTH"
+                is_depth_index = (
+                    Config.resolve_mnemonic_alias(index_mnemonic) == "DEPTH"
+                )
                 depth_scale = (
-                    0.00254 if unit_upper in (".1IN", ".1 IN", "0.1IN", "0.1 IN")
-                    else 0.3048 if unit_upper in ("FT", "F", "FEET", "FOOT")
-                    else 0.0254 if unit_upper in ("IN", "IN.", "INCH", "INCHES")
+                    0.00254
+                    if unit_upper in (".1IN", ".1 IN", "0.1IN", "0.1 IN")
+                    else 0.3048
+                    if unit_upper in ("FT", "F", "FEET", "FOOT")
+                    else 0.0254
+                    if unit_upper in ("IN", "IN.", "INCH", "INCHES")
                     else 1.0
                 )
                 sample_rates = sorted(dfsr.sample_rates()) or [None]
-                overview = lis.curves(
-                    logical_file, dfsr, sample_rate=sample_rates[0]
-                )
+                overview = lis.curves(logical_file, dfsr, sample_rate=sample_rates[0])
                 index_field = next(
                     (
-                        field for field in overview.dtype.names or ()
+                        field
+                        for field in overview.dtype.names or ()
                         if field.strip().upper() == index_mnemonic.upper()
                     ),
                     None,
@@ -3057,12 +3581,23 @@ def inspect_lis(
                     auto_conversion = None
                     unit_upper = raw_unit.upper()
                     if target_mnemonic == "DEPTH" and unit_upper in (
-                        ".1IN", ".1 IN", "0.1IN", "0.1 IN", "FT", "F", "FEET", "FOOT"
+                        ".1IN",
+                        ".1 IN",
+                        "0.1IN",
+                        "0.1 IN",
+                        "FT",
+                        "F",
+                        "FEET",
+                        "FOOT",
                     ):
                         target_unit = "m"
                         auto_conversion = f"{raw_unit} -> m"
                     elif target_mnemonic in ("NPHI", "PHIT", "PHIE") and unit_upper in (
-                        "%", "PU", "P.U.", "PERCENT", "PCT"
+                        "%",
+                        "PU",
+                        "P.U.",
+                        "PERCENT",
+                        "PCT",
                     ):
                         target_unit = "v/v"
                         auto_conversion = f"{raw_unit} -> v/v"
@@ -3075,7 +3610,9 @@ def inspect_lis(
                             target_mnemonic=target_mnemonic,
                             raw_unit=raw_unit,
                             target_unit=target_unit,
-                            description=str(getattr(channel, "long_name", "") or "").strip(),
+                            description=str(
+                                getattr(channel, "long_name", "") or ""
+                            ).strip(),
                             auto_conversion=auto_conversion,
                         )
                     )
@@ -3084,7 +3621,9 @@ def inspect_lis(
                     DlisFrameInfo(
                         logical_file_index=lf_idx,
                         frame_name=frame_name,
-                        index_type="BOREHOLE-DEPTH" if is_depth_index else index_mnemonic,
+                        index_type="BOREHOLE-DEPTH"
+                        if is_depth_index
+                        else index_mnemonic,
                         index_channel=index_mnemonic,
                         start_depth=(
                             round(start_depth * depth_scale, 4)
@@ -3106,7 +3645,11 @@ def inspect_lis(
     if not frames:
         if index_warnings:
             issue_summary = "; ".join(
-                re.sub(r"\s+", " ", warning).strip().split(" Where:")[0].replace("Problem:", "").strip()
+                re.sub(r"\s+", " ", warning)
+                .strip()
+                .split(" Where:")[0]
+                .replace("Problem:", "")
+                .strip()
                 for warning in index_warnings
             )
             raise ValueError(
@@ -3138,7 +3681,11 @@ def inspect_lis(
     qaqc_warnings = []
     if index_warnings:
         issue_summary = "; ".join(
-            re.sub(r"\s+", " ", warning).strip().split(" Where:")[0].replace("Problem:", "").strip()
+            re.sub(r"\s+", " ", warning)
+            .strip()
+            .split(" Where:")[0]
+            .replace("Problem:", "")
+            .strip()
             for warning in index_warnings
         )
         qaqc_warnings.append(
@@ -3219,7 +3766,9 @@ def read_lis_frame(
     logical_files, _ = _load_lis_file(lis, p)
     with logical_files:
         if logical_file_idx >= len(logical_files):
-            raise ValueError(f"LIS logical file index {logical_file_idx} is out of range")
+            raise ValueError(
+                f"LIS logical file index {logical_file_idx} is out of range"
+            )
         logical_file = logical_files[logical_file_idx]
         dfsrs = list(logical_file.data_format_specs())
         if dfsr_idx >= len(dfsrs):
@@ -3251,7 +3800,8 @@ def read_lis_frame(
             current_df = current_df.loc[:, ~current_df.columns.duplicated()]
             index_col = next(
                 (
-                    column for column in current_df.columns
+                    column
+                    for column in current_df.columns
                     if column.upper() == index_mnemonic.upper()
                 ),
                 None,
@@ -3265,13 +3815,16 @@ def read_lis_frame(
             if absent_value is not None:
                 current_df = current_df.replace(absent_value, np.nan)
             current_df = current_df.replace(list(SENTINEL_NULLS), np.nan)
-            current_df = current_df.drop_duplicates(subset=[index_mnemonic], keep="last")
+            current_df = current_df.drop_duplicates(
+                subset=[index_mnemonic], keep="last"
+            )
 
             if merged_df is None:
                 merged_df = current_df
                 continue
             duplicate_curves = [
-                column for column in current_df.columns
+                column
+                for column in current_df.columns
                 if column != index_mnemonic and column in merged_df.columns
             ]
             if duplicate_curves:
@@ -3283,7 +3836,9 @@ def read_lis_frame(
     if merged_df is None or merged_df.empty:
         raise ValueError(f"No log data found in {filename or p.name}")
 
-    merged_df = merged_df.sort_values(index_mnemonic, kind="stable").reset_index(drop=True)
+    merged_df = merged_df.sort_values(index_mnemonic, kind="stable").reset_index(
+        drop=True
+    )
     df, std_units, _ = standardize_curve_units(
         merged_df,
         curve_units=curve_units,
@@ -3391,7 +3946,11 @@ def read_dlis_frame(
             if ch_name in (raw_curves.dtype.names or ()):
                 arr = np.asarray(raw_curves[ch_name])
                 if arr.ndim == 1:
-                    is_idx = ch_name.upper() in ("DEPTH", "DEPT", str(target_frame.index).upper())
+                    is_idx = ch_name.upper() in (
+                        "DEPTH",
+                        "DEPT",
+                        str(target_frame.index).upper(),
+                    )
                     arr_f = arr.astype(np.float64 if is_idx else np.float32)
                     for nv in SENTINEL_NULLS:
                         arr_f[np.isclose(arr_f, nv, atol=1e-3)] = np.nan
@@ -3406,7 +3965,12 @@ def read_dlis_frame(
             custom_mnemonic_map=custom_mnemonic_map,
         )
         if "WELL_NAME" not in df.columns:
-            df.insert(0, "WELL_NAME", meta_dict.get("well_name") or (Path(filename).stem if filename else p.stem))
+            df.insert(
+                0,
+                "WELL_NAME",
+                meta_dict.get("well_name")
+                or (Path(filename).stem if filename else p.stem),
+            )
         if meta_dict.get("uwi") and "UWI" not in df.columns:
             df.insert(0, "UWI", meta_dict["uwi"])
 

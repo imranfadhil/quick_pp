@@ -1,5 +1,10 @@
 {% set is_single_well = (report_type == 'SINGLE_WELL_CPI') %}
 {% set focal_well = (well_names[0] if well_names else 'Active Well') %}
+{% set is_total_basis = (sat_basis|default('effective') == 'total') %}
+{% set phi_sub = 't' if is_total_basis else 'e' %}
+{% set sw_sub = 'wt' if is_total_basis else 'we' %}
+{% set du = depth_unit|default('m') %}
+{% set ds = depth_scale|default(1.0) %}
 {% if is_single_well %}
 # 1. Well Petrophysical Evaluation Summary — `{{ focal_well }}`
 
@@ -23,17 +28,17 @@ This Single-Well Computer-Processed Interpretation (CPI) & Formation Evaluation 
 {% endfor %}
 {% endif %}
 
-### Table 1.1: Zonal Net Reservoir & Net Pay Summary — Well `{{ focal_well }}`
+### Table 1.1: Zonal Net Reservoir & Net Pay Summary — Well `{{ focal_well }}` (Basis: `{{ 'Total (PHIT / SWT)' if is_total_basis else 'Effective (PHIE / SWE)' }}`)
 
-| Zone | Interval (m MD) | Interval (m TVDss) | Gross (m) | Net Res (m) | $NTG_{res}$ | $\bar{V}_{sh,res}$ | $\bar{\phi}_{e,res}$ | $K_{geom,res}$ (mD) | Net Pay (m) | $NTG_{pay}$ | $\bar{\phi}_{e,pay}$ | $\bar{S}_{w,pay}$ | $HCPT$ (m) |
+| Zone | Interval ({{ du }} MD) | Interval ({{ du }} TVDss) | Gross ({{ du }}) | Net Res ({{ du }}) | $NTG_{res}$ | $\bar{V}_{sh,res}$ | $\bar{\phi}_{ {{ phi_sub }},res}$ | $K_{geom,res}$ (mD) | Net Pay ({{ du }}) | $NTG_{pay}$ | $\bar{\phi}_{ {{ phi_sub }},pay}$ | $\bar{S}_{ {{ sw_sub }},pay}$ | $HCPT$ ({{ du }}) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 {% if well_zonal_summary %}
 {% for r in well_zonal_summary %}
-| **{{ r.zone }}** | `{{ "%.1f"|format(r.top) }}–{{ "%.1f"|format(r.bottom) }}` | {{ ("`" ~ "%.1f"|format(r.top_tvdss) ~ "–" ~ "%.1f"|format(r.bottom_tvdss) ~ "`") if r.top_tvdss is not none and r.bottom_tvdss is not none else "No TVD" }} | {{ "%.1f"|format(r.gross) }} | {{ "%.1f"|format(r.net_res) }} | {{ "%.2f"|format(r.ntg_res) }} | {{ "%.3f"|format(r.vsh_res) if r.net_res > 0 else "—" }} | {{ "%.3f"|format(r.phie_res) if r.net_res > 0 else "—" }} | {{ "%.1f"|format(r.perm_geom_res) if r.net_res > 0 else "—" }} | {{ "%.1f"|format(r.net_pay) }} | {{ "%.2f"|format(r.ntg) }} | {{ "%.3f"|format(r.phie) if r.net_pay > 0 else "—" }} | {{ "%.3f"|format(r.sw) if r.net_pay > 0 else "—" }} | **{{ "%.2f"|format(r.hcpt) }}** |
+| **{{ r.zone }}** | `{{ "%.1f"|format(r.top * ds) }}–{{ "%.1f"|format(r.bottom * ds) }}` | {{ ("`" ~ "%.1f"|format(r.top_tvdss * ds) ~ "–" ~ "%.1f"|format(r.bottom_tvdss * ds) ~ "`") if r.top_tvdss is not none and r.bottom_tvdss is not none else "No TVD" }} | {{ "%.1f"|format(r.gross * ds) }} | {{ "%.1f"|format(r.net_res * ds) }} | {{ "%.2f"|format(r.ntg_res) }} | {{ "%.3f"|format(r.vsh_res) if r.net_res > 0 else "—" }} | {{ "%.3f"|format(r.phie_res) if r.net_res > 0 else "—" }} | {{ "%.1f"|format(r.perm_geom_res) if r.net_res > 0 else "—" }} | {{ "%.1f"|format(r.net_pay * ds) }} | {{ "%.2f"|format(r.ntg) }} | {{ "%.3f"|format(r.phie) if r.net_pay > 0 else "—" }} | {{ "%.3f"|format(r.sw) if r.net_pay > 0 else "—" }} | **{{ "%.2f"|format(r.hcpt * ds) }}** |
 {% endfor %}
 {% else %}
 {% for z in zonal_summary %}
-| **{{ z.zone }}** | Full Interval | — | {{ "%.1f"|format(z.gross) }} | {{ "%.1f"|format(z.net_res) }} | {{ "%.2f"|format(z.ntg_res) }} | {{ "%.3f"|format(z.vsh_res) if z.net_res > 0 else "—" }} | {{ "%.3f"|format(z.phie_res) if z.net_res > 0 else "—" }} | {{ "%.1f"|format(z.perm_geom_res) if z.net_res > 0 else "—" }} | {{ "%.1f"|format(z.net_pay) }} | {{ "%.2f"|format(z.ntg) }} | {{ "%.3f"|format(z.phie) if z.net_pay > 0 else "—" }} | {{ "%.3f"|format(z.sw) if z.net_pay > 0 else "—" }} | **{{ "%.2f"|format(z.hcpt) }}** |
+| **{{ z.zone }}** | Full Interval | — | {{ "%.1f"|format(z.gross * ds) }} | {{ "%.1f"|format(z.net_res * ds) }} | {{ "%.2f"|format(z.ntg_res) }} | {{ "%.3f"|format(z.vsh_res) if z.net_res > 0 else "—" }} | {{ "%.3f"|format(z.phie_res) if z.net_res > 0 else "—" }} | {{ "%.1f"|format(z.perm_geom_res) if z.net_res > 0 else "—" }} | {{ "%.1f"|format(z.net_pay * ds) }} | {{ "%.2f"|format(z.ntg) }} | {{ "%.3f"|format(z.phie) if z.net_pay > 0 else "—" }} | {{ "%.3f"|format(z.sw) if z.net_pay > 0 else "—" }} | **{{ "%.2f"|format(z.hcpt * ds) }}** |
 {% endfor %}
 {% endif %}
 
@@ -60,11 +65,11 @@ This technical petrophysical evaluation report documents the deterministic and p
 {% endfor %}
 {% endif %}
 
-### Table 1.1: Field-Wide Zonal Net Reservoir & Net Pay Summary (Thickness & Pore-Volume Weighted)
+### Table 1.1: Field-Wide Zonal Net Reservoir & Net Pay Summary (Thickness & Pore-Volume Weighted; Basis: `{{ 'Total (PHIT / SWT)' if is_total_basis else 'Effective (PHIE / SWE)' }}`)
 
-| Zone | Wells | Mean Gross (m) | Mean Net Res (m) | $NTG_{res}$ | $\bar{V}_{sh,res}$ | $\bar{\phi}_{e,res}$ | $K_{geom,res}$ (mD) | Mean Net Pay (m) | $NTG_{pay}$ | $\bar{\phi}_{e,pay}$ | $\bar{S}_{w,pay}$ | Mean $HCPT$ (m) |
+| Zone | Wells | Mean Gross ({{ du }}) | Mean Net Res ({{ du }}) | $NTG_{res}$ | $\bar{V}_{sh,res}$ | $\bar{\phi}_{ {{ phi_sub }},res}$ | $K_{geom,res}$ (mD) | Mean Net Pay ({{ du }}) | $NTG_{pay}$ | $\bar{\phi}_{ {{ phi_sub }},pay}$ | $\bar{S}_{ {{ sw_sub }},pay}$ | Mean $HCPT$ ({{ du }}) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 {% for z in zonal_summary %}
-| **{{ z.zone }}** | {{ z.well_count }} | {{ "%.1f"|format(z.gross) }} | {{ "%.1f"|format(z.net_res) }} | {{ "%.2f"|format(z.ntg_res) }} | {{ "%.3f"|format(z.vsh_res) if z.net_res > 0 else "—" }} | {{ "%.3f"|format(z.phie_res) if z.net_res > 0 else "—" }} | {{ "%.1f"|format(z.perm_geom_res) if z.net_res > 0 else "—" }} | {{ "%.1f"|format(z.net_pay) }} | {{ "%.2f"|format(z.ntg) }} | {{ "%.3f"|format(z.phie) if z.net_pay > 0 else "—" }} | {{ "%.3f"|format(z.sw) if z.net_pay > 0 else "—" }} | **{{ "%.2f"|format(z.hcpt) }}** |
+| **{{ z.zone }}** | {{ z.well_count }} | {{ "%.1f"|format(z.gross * ds) }} | {{ "%.1f"|format(z.net_res * ds) }} | {{ "%.2f"|format(z.ntg_res) }} | {{ "%.3f"|format(z.vsh_res) if z.net_res > 0 else "—" }} | {{ "%.3f"|format(z.phie_res) if z.net_res > 0 else "—" }} | {{ "%.1f"|format(z.perm_geom_res) if z.net_res > 0 else "—" }} | {{ "%.1f"|format(z.net_pay * ds) }} | {{ "%.2f"|format(z.ntg) }} | {{ "%.3f"|format(z.phie) if z.net_pay > 0 else "—" }} | {{ "%.3f"|format(z.sw) if z.net_pay > 0 else "—" }} | **{{ "%.2f"|format(z.hcpt * ds) }}** |
 {% endfor %}
 {% endif %}

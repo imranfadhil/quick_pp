@@ -9,7 +9,7 @@
  *            overbalance / underbalance shading) + Single-Well RFT/MDT pressure_tests vs. TVDSS.
  */
 
-import type { EnvQcParamsInput } from './envCorrQc.ts';
+import { parseHeaderWaterDepthMeters, type EnvQcParamsInput } from './envCorrQc.ts';
 import { computeMinimumCurvature } from './trajectory.ts';
 
 export type TempDisplayUnit = 'degC' | 'degF';
@@ -106,6 +106,7 @@ export interface BuildTempPressurePlotOptions {
 	survey?: Array<Record<string, any>>;
 	pressureTests?: Array<Record<string, any>>;
 	tops?: Array<{ name: string; depth: number }>;
+	holeSections?: Array<Record<string, any>>;
 }
 
 function resolveDatumElevationMeters(
@@ -138,28 +139,14 @@ function resolveDatumElevationMeters(
 function resolveEnvironmentGeometry(
 	envParams: EnvQcParamsInput,
 	header: Record<string, any>,
-	depthUnit: 'm' | 'ft',
+	_depthUnit: 'm' | 'ft',
 	kbM: number
 ) {
-	const hdrDatumFt = String(header?.datum_unit ?? '')
-		.trim()
-		.toLowerCase()
-		.startsWith('f');
-	const hdrWd = Number(header?.water_depth);
-	const paramWd = isFiniteNum(envParams.waterDepth) ? envParams.waterDepth : 0;
-	const offshore =
-		Boolean(envParams.offshore && paramWd > 0) ||
-		(!envParams.offshore && Number.isFinite(hdrWd) && hdrWd > 0 && paramWd > 0);
-	const wdM =
-		envParams.offshore && paramWd > 0
-			? depthUnit === 'ft'
-				? paramWd / M_TO_FT
-				: paramWd
-			: offshore && Number.isFinite(hdrWd) && hdrWd > 0
-				? hdrDatumFt
-					? hdrWd / M_TO_FT
-					: hdrWd
-				: 0;
+	const hdrWdM = parseHeaderWaterDepthMeters(header);
+	const paramWdM =
+		isFiniteNum(envParams.waterDepth) && envParams.waterDepth > 0 ? envParams.waterDepth : 0;
+	const wdM = envParams.offshore ? (paramWdM > 0 ? paramWdM : (hdrWdM ?? 0)) : 0;
+	const offshore = Boolean(envParams.offshore && wdM > 0);
 	// In TVD (from KB/DF), seabed is at water_depth + air_gap (KB).
 	// In TVDSS (below MSL), seabed is directly at water_depth!
 	const seabedTvdM = offshore ? wdM + kbM : 0;
@@ -229,7 +216,8 @@ export function buildTempPressurePlot(opts: BuildTempPressurePlotOptions): {
 		config = {},
 		survey = [],
 		pressureTests = [],
-		tops = []
+		tops = [],
+		holeSections = []
 	} = opts;
 
 	const tempLabel = tempUnit === 'degF' ? '°F' : '°C';
@@ -675,43 +663,87 @@ export function buildTempPressurePlot(opts: BuildTempPressurePlotOptions): {
 		});
 	}
 
-	// Header BHT anchor point (projected onto TVDSS)
+	// Hole Section BHT anchor points (with fallback to legacy header BHT)
 	let bhtDisplay: number | null = null;
 	let bhtTvdssDisplay: number | null = null;
-	const rawBht = parseOptionalFinite(header?.bht);
-	if (rawBht !== null && rawBht > 0) {
-		const bhtC = normalizeTempToC(rawBht, header?.bht_unit || 'degC');
-		bhtDisplay = Number(cToDisplayTemp(bhtC, tempUnit).toFixed(1));
-		const rawBhtDepth = parseOptionalFinite(header?.bht_depth);
-		let bhtMdM: number | null = null;
-		if (rawBhtDepth !== null && rawBhtDepth > 0) {
-			bhtMdM = hdrDatumFt ? rawBhtDepth / M_TO_FT : rawBhtDepth;
-		} else {
-			const finiteDepths = depthsMeters.filter(isFiniteNum);
-			if (finiteDepths.length > 0) bhtMdM = Math.max(...finiteDepths);
-		}
-		if (bhtMdM !== null) {
-			const { tvdssM: bhtTvdssM } = interpolateAtMdM(bhtMdM);
-			bhtTvdssDisplay = Number(toDispDepth(bhtTvdssM).toFixed(1));
-			const bhtMdDisp = Number(toDispDepth(bhtMdM).toFixed(1));
-			traces.push({
-				type: 'scatter',
-				mode: 'markers',
-				name: 'Header BHT',
-				x: [bhtDisplay],
-				y: [bhtTvdssDisplay],
-				text: [`MD: ${bhtMdDisp} ${depthUnit}`],
-				xaxis: 'x',
-				yaxis: 'y',
-				marker: {
-					color: '#B91C1C',
-					symbol: 'diamond',
-					size: 9,
-					line: { color: '#FFFFFF', width: 1.2 }
-				},
-				showlegend: true,
-				hovertemplate: `Header BHT: %{x:.1f} ${tempLabel}<br>TVDSS: %{y:.1f} ${depthUnit} (%{text})<extra></extra>`
-			});
+	const secBhtPoints: Array<{ tempDisp: number; tvdssDisp: number; label: string; mdM: number }> = [];
+	for (const sec of holeSections) {
+		const rawSecBht = parseOptionalFinite(sec?.bht);
+		if (rawSecBht === null || rawSecBht <= 0) continue;
+		const secBhtC = normalizeTempToC(rawSecBht, 'degC');
+		const secMdM = parseOptionalFinite(sec?.bht_depth) ?? parseOptionalFinite(sec?.bottom);
+		if (secMdM === null || secMdM <= 0) continue;
+		const { tvdssM: secTvdssM } = interpolateAtMdM(secMdM);
+		const tempDisp = Number(cToDisplayTemp(secBhtC, tempUnit).toFixed(1));
+		const tvdssDisp = Number(toDispDepth(secTvdssM).toFixed(1));
+		const mdDisp = Number(toDispDepth(secMdM).toFixed(1));
+		const secName = sec?.name ? `${sec.name} · ` : '';
+		secBhtPoints.push({
+			tempDisp,
+			tvdssDisp,
+			label: `${secName}MD: ${mdDisp} ${depthUnit}`,
+			mdM: secMdM
+		});
+	}
+	if (secBhtPoints.length > 0) {
+		secBhtPoints.sort((a, b) => a.mdM - b.mdM);
+		const deepestBht = secBhtPoints[secBhtPoints.length - 1];
+		bhtDisplay = deepestBht.tempDisp;
+		bhtTvdssDisplay = deepestBht.tvdssDisp;
+		traces.push({
+			type: 'scatter',
+			mode: 'markers',
+			name: 'Section BHT',
+			x: secBhtPoints.map((p) => p.tempDisp),
+			y: secBhtPoints.map((p) => p.tvdssDisp),
+			text: secBhtPoints.map((p) => p.label),
+			xaxis: 'x',
+			yaxis: 'y',
+			marker: {
+				color: '#B91C1C',
+				symbol: 'diamond',
+				size: 9,
+				line: { color: '#FFFFFF', width: 1.2 }
+			},
+			showlegend: true,
+			hovertemplate: `Section BHT: %{x:.1f} ${tempLabel}<br>TVDSS: %{y:.1f} ${depthUnit} (%{text})<extra></extra>`
+		});
+	} else {
+		const rawBht = parseOptionalFinite(header?.bht);
+		if (rawBht !== null && rawBht > 0) {
+			const bhtC = normalizeTempToC(rawBht, header?.bht_unit || 'degC');
+			bhtDisplay = Number(cToDisplayTemp(bhtC, tempUnit).toFixed(1));
+			const rawBhtDepth = parseOptionalFinite(header?.bht_depth);
+			let bhtMdM: number | null = null;
+			if (rawBhtDepth !== null && rawBhtDepth > 0) {
+				bhtMdM = hdrDatumFt ? rawBhtDepth / M_TO_FT : rawBhtDepth;
+			} else {
+				const finiteDepths = depthsMeters.filter(isFiniteNum);
+				if (finiteDepths.length > 0) bhtMdM = Math.max(...finiteDepths);
+			}
+			if (bhtMdM !== null) {
+				const { tvdssM: bhtTvdssM } = interpolateAtMdM(bhtMdM);
+				bhtTvdssDisplay = Number(toDispDepth(bhtTvdssM).toFixed(1));
+				const bhtMdDisp = Number(toDispDepth(bhtMdM).toFixed(1));
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: 'Header BHT',
+					x: [bhtDisplay],
+					y: [bhtTvdssDisplay],
+					text: [`MD: ${bhtMdDisp} ${depthUnit}`],
+					xaxis: 'x',
+					yaxis: 'y',
+					marker: {
+						color: '#B91C1C',
+						symbol: 'diamond',
+						size: 9,
+						line: { color: '#FFFFFF', width: 1.2 }
+					},
+					showlegend: true,
+					hovertemplate: `Header BHT: %{x:.1f} ${tempLabel}<br>TVDSS: %{y:.1f} ${depthUnit} (%{text})<extra></extra>`
+				});
+			}
 		}
 	}
 

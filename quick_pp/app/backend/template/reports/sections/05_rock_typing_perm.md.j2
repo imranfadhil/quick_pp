@@ -1,39 +1,71 @@
 # 5. Rock Typing & Permeability Modeling
 
-### 5.1 Hydraulic Flow Units (FZI / DRT) & Permeability Transforms
+{% set rt_method = (rt_summary.method if rt_summary and rt_summary.method else 'fzi')|lower %}
+{% set rt_ind = rt_summary.indicator if rt_summary and rt_summary.indicator else 'FZI' %}
+{% set rt_unit = rt_summary.indicator_unit if rt_summary and rt_summary.indicator_unit else 'µm' %}
+{% set rt_poro_lbl = rt_summary.log_poro_curve if rt_summary and rt_summary.log_poro_curve else 'PHIE' %}
+### 5.1 {{ rt_summary.method_label if rt_summary and rt_summary.method_label else 'Hydraulic Flow Units (FZI / DRT)' }} & Permeability Transforms
 
-Rock typing and continuous permeability ($K$) prediction were established using **{{ rt_summary.basis if rt_summary else 'Routine Core Analysis (RCA) & Log-Derived Hydraulic Flow Units' }}** via the Reservoir Quality Index ($RQI$), Normalized Porosity ($\phi_z$), Flow Zone Indicator ($FZI$), and Discrete Rock Typing ($DRT$) formulation:
+Rock typing and continuous permeability ($K$) prediction were established using **{{ rt_summary.basis if rt_summary else 'Routine Core Analysis (RCA) & Log-Derived Hydraulic Flow Units' }}** (log porosity basis: `{{ rt_poro_lbl }}`):
 
+{% if rt_method == 'vshale' %}
+$$DRT = \text{bin}\!\left(V_{sh},\; \text{cut-offs}\right), \quad \text{lower } V_{sh} \Rightarrow \text{higher reservoir quality (DRT 1)}$$
+{% elif rt_method == 'winland' %}
+$$\log_{10}(R_{35}) = 0.732 + 0.588\log_{10}(K) - 0.864\log_{10}(100\,\phi_e)$$
+{% elif rt_method == 'lucia' %}
+$$RFN = \text{Lucia Rock Fabric Number}(\phi_e, K)$$
+{% else %}
 $$RQI = 0.0314 \sqrt{\frac{K}{\phi_e}}, \quad \phi_z = \frac{\phi_e}{1 - \phi_e}, \quad FZI = \frac{RQI}{\phi_z}$$
+{% endif %}
 
-Discrete Rock Types (DRT) are assigned by binning $FZI$ at the cut-offs below ({{ rt_summary.cutoff_source if rt_summary and rt_summary.cutoff_source else 'unspecified source' }}).
+Discrete Rock Types (DRT) are assigned by binning {{ rt_ind }} at the cut-offs below ({{ rt_summary.cutoff_source if rt_summary and rt_summary.cutoff_source else 'unspecified source' }}).{% if rt_summary and rt_summary.phi_k_separation and rt_summary.phi_k_separation.grouped_r2 is not none %} Grouped rock-type $\phi$-$K$ regression achieves **$R^2 = {{ "%.2f"|format(rt_summary.phi_k_separation.grouped_r2) }}$** vs. global ungrouped $R^2 = {{ "%.2f"|format(rt_summary.phi_k_separation.global_r2) }}$ ($\Delta R^2 = {{ "%+.2f"|format(rt_summary.phi_k_separation.r2_gain|default(0.0)) }}$).{% endif %}
 
-| Rock Type | $DRT$ / Class | FZI Range ($\mu\text{m}$) | Samples ($n$) | Sample Share (%) | Semi-Log Porosity-Permeability Transform | Regression $R^2$ |
+| Rock Type | $DRT$ / Class | {{ rt_ind }} Range{% if rt_unit %} ({{ rt_unit }}){% endif %} | Samples ($n$) | Sample Share (%) | Semi-Log Porosity-Permeability Transform | Regression $R^2$ |
 | :--- | :---: | :---: | :---: | :---: | :--- | :---: |
 {% for rt in rock_types %}
 | **{{ rt.name }}** | {{ rt.code }} | {{ rt.fzi_range }} | {{ rt.n_samples if rt.n_samples is defined else "—" }} | {{ ("%.1f"|format(rt.share_pct) ~ "%") if rt.share_pct is not none else "—" }} | {% if rt.slope is not none and rt.intercept is not none %}$\log_{10}(K) = {{ rt.slope }} \cdot \phi_e + ({{ rt.intercept }})${% else %}Insufficient data (fewer than 3 samples or no porosity spread){% endif %} | {{ ("%.2f"|format(rt.r2)) if rt.r2 is not none else "—" }} |
 {% endfor %}
 
 {% if saved_flag_rows %}
-#### Table 5.1b: Saved Workbench `ROCK_FLAG` Classes — Power-Law Permeability Transform ($K = a\,\phi^{b}$)
+{% set is_cloud = (perm_transform_summary and perm_transform_summary.equation_type == 'cloud_transform') %}
+#### Table 5.1b: Saved Workbench Permeability Transform — {{ perm_transform_summary.equation_label if perm_transform_summary and perm_transform_summary.equation_label else 'Power-Law Permeability Transform ($K = a\\,\\phi^{b}$)' }}
 
-The classes below come from the `ROCK_FLAG` curve saved by the workbench on the same samples, so they reflect the cut-offs and classifier actually used (including any ML propagation) rather than the FZI re-binning above.
+The classes below reflect the active workbench permeability transform scope (`{{ perm_transform_summary.fit_scope|default('per_rt') }}`, log porosity basis: `{{ perm_transform_summary.log_poro_curve|default('PHIE') }}`{% if perm_transform_summary and perm_transform_summary.extra_predictors and not is_cloud %}, extra predictors: `{{ perm_transform_summary.extra_predictors|join(', ') }}`{% endif %}).
 
-| `ROCK_FLAG` | Samples ($n$) | Sample Share (%) | $\sum K$ Share (%) | $a$ | $b$ | Regression $R^2$ ($\log_{10}K$) | Transform Source |
+{% if is_cloud %}
+{% set cl = perm_transform_summary.cloud %}
+* **Geostatistical Cloud Transform Configuration:** Conditional CDF estimator `{{ cl.estimator|default('kernel') }}` ({{ cl.n_bins|default(10) }} bins), 1D vertical variogram `{{ cl.variogram_model|default('exponential') }}` (range $= {{ "%.1f"|format(cl.vertical_range_m|default(5.0)) }}\text{ m}$, nugget $= {{ "%.2f"|format(cl.nugget|default(0.1)) }}$), $N = {{ cl.n_realizations|default(25) }}$ $p$-field realizations, core conditioning `{{ 'Enabled' if cl.condition_to_core else 'Off' }}`, variance scale $= {{ "%.2f"|format(cl.variance_scale|default(1.0)) }}${% if cl.co_variable %}, co-variable `{{ cl.co_variable }}`{% endif %}.
+
+| `ROCK_FLAG` / Scope | Samples ($n$) | Sample Share (%) | $\sum K$ Share (%) | Cloud P10 (mD) | Cloud P50 (mD) | Cloud P90 (mD) | Transform Source |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+{% for f in saved_flag_rows %}
+| **{{ f.rock_flag }}** | {{ f.n_samples }} | {{ "%.1f"|format(f.share_pct) }}% | {{ "%.1f"|format(f.kh_pct) }}% | {{ "%.2f"|format(f.cloud_p10) if f.cloud_p10 is not none else "—" }} | {{ "%.2f"|format(f.cloud_p50) if f.cloud_p50 is not none else "—" }} | {{ "%.2f"|format(f.cloud_p90) if f.cloud_p90 is not none else "—" }} | {{ f.source }} |
+{% endfor %}
+
+{% if cl and cl.qc_metrics %}
+{% set cqc = cl.qc_metrics %}
+* **Cloud Heterogeneity & Calibration QC ($n_{core} = {{ cqc.get('core_count', cqc.get('n_core', 0)) }}, n_{sim} = {{ cqc.get('sim_count', cqc.get('n_sim', 0)) }}$):** Lorenz $L_c$ (Core vs. Sim) $= {{ "%.2f"|format(cqc.get('lorenz_core')) if cqc.get('lorenz_core') is not none else "—" }}$ vs. ${{ "%.2f"|format(cqc.get('lorenz_sim')) if cqc.get('lorenz_sim') is not none else "—" }}$; $\sigma(\log_{10}K)$ $= {{ "%.2f"|format(cqc.get('core_log_std')) if cqc.get('core_log_std') is not none else "—" }}$ vs. ${{ "%.2f"|format(cqc.get('sim_log_std')) if cqc.get('sim_log_std') is not none else "—" }}${% if cqc.get('variance_ratio') is not none %} (Var Ratio $= {{ "%.2f"|format(cqc.get('variance_ratio')) }}$){% endif %}{% if cqc.get('ks_pvalue') is not none %}; KS $p = {{ "%.3f"|format(cqc.get('ks_pvalue')) }}${% endif %}{% if cqc.get('p10_p90_coverage') is not none %}; P10–P90 envelope coverage $= {{ "%.1f"|format(cqc.get('p10_p90_coverage') * 100.0 if cqc.get('p10_p90_coverage') <= 1.0 else cqc.get('p10_p90_coverage')) }}\%$ (target $\approx 80\%$){% endif %}.
+{% endif %}
+{% else %}
+| `ROCK_FLAG` / Scope | Samples ($n$) | Sample Share (%) | $\sum K$ Share (%) | $a$ | $b$ | Regression $R^2$ ($\log_{10}K$) | Transform Source |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 {% for f in saved_flag_rows %}
 | **{{ f.rock_flag }}** | {{ f.n_samples }} | {{ "%.1f"|format(f.share_pct) }}% | {{ "%.1f"|format(f.kh_pct) }}% | {{ f.a if f.a is not none else "—" }} | {{ f.b if f.b is not none else "—" }} | {{ ("%.2f"|format(f.r2)) if f.r2 is not none else "—" }} | {{ f.source }} |
 {% endfor %}
+{% endif %}
 
 {% endif %}
 {% if poro_params.core_perm_count > 0 or poro_params.core_shift_applied or poro_params.core_corrected %}
-### 5.2 Core Permeability Calibration (`PERM` $\times$ `CPERM`) & Data Lineage
+### 5.2 Core Permeability Calibration (`{{ poro_params.core_perm_curve|default('PERM_TRANS') }}` $\times$ `CPERM`) & Data Lineage
 
 | Calibration / Lineage Parameter | Symbol | Value | Unit | Basis / Reference |
 | :--- | :---: | :---: | :---: | :--- |
 {% if poro_params.core_perm_count > 0 %}
-| Overlapping Core Perm Plugs | $N_{perm,cal}$ | {{ poro_params.core_perm_count }} | plugs | Target-Zone `PERM` $\times$ `CPERM` Parity |
-| Log-Core Permeability Parity | $R^2$ / $\text{RMSE}_{\log_{10}}$ | {{ "%.2f"|format(poro_params.core_perm_r2) }} / {{ "%.3f"|format(poro_params.core_perm_log_rmse) }} | $\text{dec}$ | Multiplicative Factor Error $= {{ "%.2f"|format(poro_params.core_perm_factor_err) }}\times$ |
+| Overlapping Core Perm Plugs | $N_{perm,cal}$ | {{ poro_params.core_perm_count }} | plugs | Target-Zone `{{ poro_params.core_perm_curve|default('PERM_TRANS') }}` $\times$ `CPERM` Parity |
+| Core Permeability Parity | $R^2$ / $\text{RMSE}_{\log_{10}}$ | {{ "%.2f"|format(poro_params.core_perm_r2) }} / {{ "%.3f"|format(poro_params.core_perm_log_rmse) }} | $\text{dec}$ | Factor Error $= {{ "%.2f"|format(poro_params.core_perm_factor_err) }}\times$, Bias $= {{ "%+.2f"|format(poro_params.core_perm_bias_dec|default(0.0)) }}\text{ dec}$, Within $\pm 0.5\text{ dec} = {{ "%.0f"|format(poro_params.core_perm_within_half_dec_pct|default(0.0)) }}\%$ |
+{% if poro_params.core_perm_is_transform and poro_params.core_perm_log_stats and poro_params.core_perm_log_stats.count >= 3 %}
+| Secondary Single-Well Log `PERM` Parity | $R^2$ / Factor Error | {{ "%.2f"|format(poro_params.core_perm_log_stats.r2) }} / {{ "%.2f"|format(poro_params.core_perm_log_stats.factor_err) }}$\times$ | $\text{dec}$ | `PERM` $\times$ `CPERM` ($n = {{ poro_params.core_perm_log_stats.count }}$ plugs, Within $\pm 0.5\text{ dec} = {{ "%.0f"|format(poro_params.core_perm_log_stats.within_half_dec_pct) }}\%$) |
+{% endif %}
 {% endif %}
 {% if poro_params.core_shift_applied %}
 | Core-to-Log Depth Shift | $\Delta d_{core}$ / $s_{core}$ | {{ "%+.2f"|format(poro_params.core_shift_delta) }} m / {{ "%.3f"|format(poro_params.core_stretch_factor) }}$\times$ | $\text{m}$ | {{ poro_params.core_shift_mode_label }} (`RAW_DEPTH` $\to$ `DEPTH`, `CPERM_UNSHIFTED` $\to$ `CPERM`) |
@@ -46,10 +78,10 @@ The classes below come from the `ROCK_FLAG` curve saved by the workbench on the 
 {% if well_core_parity and (poro_params.core_perm_r2 < 0.40 or poro_params.core_perm_count == 0) and not is_single_well %}
 #### Well-by-Well Core-to-Log Permeability Parity Diagnostics
 
-| Well Name | Valid Plugs | Applied Shift (m) | $R^2$ ($\log_{10} K$) | RMSE ($\text{dec}$) | Factor Error | Parity Status | Diagnostic Recommendation |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Well Name | Active Curve | Valid Plugs | Applied Shift (m) | $R^2$ ($\log_{10} K$) | RMSE ($\text{dec}$) | Bias ($\text{dec}$) | Factor Error | Within $\pm 0.5\text{ dec}$ | Parity Status | Diagnostic Recommendation |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 {% for wp in well_core_parity %}
-| **{{ wp.well_name }}** | {{ wp.n_perm_plugs if wp.n_perm_plugs is defined else wp.n_plugs }} | {{ "%+.2f"|format(wp.mean_shift_m) }} | {{ "%.2f"|format(wp.r2_perm if wp.r2_perm is defined else 0.0) }} | {{ "%.3f"|format(wp.rmse_log_perm if wp.rmse_log_perm is defined else 0.0) }} | {{ "%.2f"|format(wp.factor_err_perm if wp.factor_err_perm is defined else 1.0) }}× | **{{ wp.perm_status if wp.perm_status is defined else wp.status }}** | {{ wp.perm_recommendation if wp.perm_recommendation is defined else wp.recommendation }} |
+| **{{ wp.well_name }}** | `{{ wp.perm_curve|default('PERM_TRANS') }}` | {{ wp.n_perm_plugs if wp.n_perm_plugs is defined else wp.n_plugs }} | {{ "%+.2f"|format(wp.mean_shift_m) }} | {{ "%.2f"|format(wp.r2_perm if wp.r2_perm is defined else 0.0) }} | {{ "%.3f"|format(wp.rmse_log_perm if wp.rmse_log_perm is defined else 0.0) }} | {{ "%+.2f"|format(wp.bias_log_perm|default(0.0)) }} | {{ "%.2f"|format(wp.factor_err_perm if wp.factor_err_perm is defined else 1.0) }}× | {{ "%.0f"|format(wp.within_half_dec_pct|default(0.0)) }}% | **{{ wp.perm_status if wp.perm_status is defined else wp.status }}** | {{ wp.perm_recommendation if wp.perm_recommendation is defined else wp.recommendation }} |
 {% endfor %}
 {% endif %}
 
@@ -63,5 +95,29 @@ The classes below come from the `ROCK_FLAG` curve saved by the workbench on the 
 
 {% if assets.perm_crossplot %}
 
-![Figure 5.1: Core/Log Porosity-Permeability Crossplot by Rock Type & Stratigraphic Modified Lorenz Plot]({{ assets.perm_crossplot }})
+![Figure 5.1: Rock Typing Porosity-Permeability Crossplot, Core Permeability Parity & Stratigraphic Modified Lorenz Plot]({{ assets.perm_crossplot }})
+{% endif %}
+
+{% if facies_drt_summary is defined and facies_drt_summary.has_facies %}
+### 5.3 Geological Core Facies vs. Estimated DRT Concordance QC
+
+Described core geological facies (`CORE_FACIES`, $n = {{ facies_drt_summary.n_overlap|default(facies_drt_summary.n_samples|default(0)) }}$ overlapping samples across **{{ facies_drt_summary.n_unique_facies|default(0) }}** facies classes) were cross-checked against estimated petrophysical rock types (`ROCK_FLAG`):
+
+{% if facies_drt_summary.metrics %}
+{% set fm = facies_drt_summary.metrics %}
+* **Ordinal & Categorical Concordance:** Spearman $\rho = {{ "%.2f"|format(fm.spearman_rho) if fm.spearman_rho is not none else "—" }}$, Kendall $\tau = {{ "%.2f"|format(fm.kendall_tau) if fm.kendall_tau is not none else "—" }}$, Weighted Cohen's $\kappa = {{ "%.2f"|format(fm.weighted_kappa) if fm.weighted_kappa is not none else "—" }}$, Normalized Mutual Information (NMI) $= {{ "%.2f"|format(fm.nmi) if fm.nmi is not none else "—" }}$, Cramér's $V = {{ "%.2f"|format(fm.cramers_v) if fm.cramers_v is not none else "—" }}$, Exact / $\pm 1$ DRT Agreement $= {{ "%.1f"|format(fm.exact_agreement_pct) if fm.exact_agreement_pct is not none else "—" }}\%$ / ${{ "%.1f"|format(fm.within_one_agreement_pct) if fm.within_one_agreement_pct is not none else "—" }}\%$.
+{% endif %}
+
+{% if facies_drt_summary.per_facies %}
+| Core Geological Facies | Ordinal Rank | Samples ($n$) | Modal DRT | Modal Purity (%) | Median $\phi$ (v/v) | Median $K$ (mD) | Median FZI (µm) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+{% for pf in facies_drt_summary.per_facies %}
+| **{{ pf.get('facies', '—') }}** | {{ pf.get('rank') if pf.get('rank') is not none else "—" }} | {{ pf.get('overlap_count', pf.get('count', 0)) }} | {{ ("DRT " ~ pf.get('dominant_drt')) if pf.get('dominant_drt') is not none else "—" }} | {{ ("%.1f"|format(pf.get('purity_pct')) ~ "%") if pf.get('purity_pct') is not none else "—" }} | {{ "%.3f"|format(pf.get('median_phit')) if pf.get('median_phit') is not none else "—" }} | {{ "%.2f"|format(pf.get('median_perm')) if pf.get('median_perm') is not none else "—" }} | {{ "%.2f"|format(pf.get('median_fzi')) if pf.get('median_fzi') is not none else "—" }} |
+{% endfor %}
+{% endif %}
+
+{% if assets.facies_drt_plot %}
+
+![Figure 5.2: Geological Core Facies vs. Estimated DRT Contingency Heatmap & Petrophysical Ranking]({{ assets.facies_drt_plot }})
+{% endif %}
 {% endif %}

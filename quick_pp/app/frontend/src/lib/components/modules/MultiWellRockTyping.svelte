@@ -4,7 +4,9 @@
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
 	import { appStatus } from '$lib/state/status.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { zoneSelectionLabel } from '$lib/state/projectParams.svelte';
 	import {
 		projectData,
@@ -12,7 +14,10 @@
 		type DrtFeatureKey,
 		type DrtMethod,
 		type DrtPropagationMode,
+		type DrtVshCurve,
+		type LogPoroCurve,
 		type PhiKDataSource,
+		type RockTypingColorBy,
 		type RockTypingPlotView
 	} from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
@@ -116,6 +121,23 @@
 			description:
 				'Carbonate Rock Fabric Number (RFN 0.5–4.0): Class 1 Grainstone (0.5–1.5), Class 2 Packstone (1.5–2.5), Class 3 Mud-Dominated (2.5–4.0) (DRT 1 = lowest RFN).',
 			higherIsBetter: false
+		},
+		vshale: {
+			label: 'Vshale DRT',
+			shortName: 'Vsh',
+			badge: 'Clastic Sand–Shale',
+			cutoffTitle: 'Vshale / Vclay Boundary Cutoffs',
+			cutoffLabel: 'Vsh Cutoff',
+			addLabel: '+ Add Vshale Boundary',
+			computeLabel: 'Compute Vshale DRT (⌘+Enter)',
+			unit: 'v/v',
+			min: 0.01,
+			max: 0.95,
+			step: 0.01,
+			formula: 'DRT 1 (Clean Sand): Vsh < c₁  ···  DRT k: Vsh ≥ cₖ₋₁',
+			description:
+				'Clastic shale/clay volume rock typing (clean sand → silty sand → shaly sand). Lower Vshale indicates better reservoir quality (DRT 1 = lowest Vshale). Supports GMM & Modified Lorenz cutoff detection.',
+			higherIsBetter: false
 		}
 	};
 
@@ -124,7 +146,10 @@
 	let carbonateDiag = $derived(diagnostics?.carbonate ?? null);
 	let lorenzDiag = $derived(diagnostics?.lorenz ?? null);
 	let gmmDiag = $derived(diagnostics?.gmm ?? null);
+	let phiKSepDiag = $derived(diagnostics?.phi_k_separation ?? null);
 	let classifierDiag = $derived(diagnostics?.classifier ?? null);
+	let faciesDiag = $derived(diagnostics?.facies_comparison ?? null);
+	let hasFaciesData = $derived(Boolean(faciesDiag?.has_facies));
 	let activeKScores = $derived<Array<Record<string, any>>>(
 		projectData.drtCutoffMethod === 'lorenz'
 			? (lorenzDiag?.k_scores ?? diagnostics?.k_scores ?? [])
@@ -151,9 +176,31 @@
 	);
 
 	function selectDrtMethod(m: DrtMethod) {
+		if (m === 'vshale') {
+			const cleanVsh = projectData.vshaleCutoffs.filter(
+				(c) => Number.isFinite(c) && c >= 0.02 && c <= 0.98
+			);
+			if (cleanVsh.length === 0 || cleanVsh.length !== projectData.vshaleCutoffs.length) {
+				projectData.vshaleCutoffs =
+					cleanVsh.length > 0 ? cleanVsh : [0.12, 0.25, 0.4];
+			}
+		}
 		if (projectData.drtMethod === m && projectData.rockTypingResult?.method === m) return;
+		const methodChanged = projectData.drtMethod !== m;
 		projectData.drtMethod = m;
 		projectData.drtClassifierPropagated = false;
+		if (methodChanged) {
+			projectData.drtPropagationMode = 'cutoff_only';
+			const selModel = savedModelsList.find(
+				(sm) => sm.model_key === projectData.drtSelectedSavedModelKey
+			);
+			if (selModel?.drt_method && selModel.drt_method !== m) {
+				projectData.drtSelectedSavedModelKey = '';
+			}
+		}
+		if (projectData.rockTypingResult && !projectData.isComputingMultiWell) {
+			void executeRockTyping(false, false, false, null);
+		}
 	}
 
 	function selectDrtDataSource(src: PhiKDataSource) {
@@ -161,6 +208,25 @@
 		projectData.drtDataSource = src;
 		projectData.drtClassifierPropagated = false;
 	}
+
+	function selectDrtLogPoroCurve(curve: LogPoroCurve) {
+		if (projectData.drtLogPoroCurve === curve) return;
+		projectData.drtLogPoroCurve = curve;
+		projectData.drtClassifierPropagated = false;
+		if (
+			projectData.drtDataSource === 'log' &&
+			projectData.rockTypingResult &&
+			!projectData.isComputingMultiWell
+		) {
+			void executeRockTyping(false, false, false, null);
+		}
+	}
+
+	let drtLogCurveWellsCount = $derived(
+		projectData.drtLogPoroCurve === 'PHIE'
+			? projectData.wellsWithPhiePhiK.length
+			: projectData.wellsWithPhitPhiK.length
+	);
 
 	function selectCutoffMethod(cm: DrtCutoffMethod) {
 		projectData.drtCutoffMethod = cm;
@@ -177,8 +243,14 @@
 		const targetCutoffsCount = k - 1;
 		const cur = [...projectData.activeDrtCutoffs];
 		while (cur.length < targetCutoffsCount) {
-			const last = cur[cur.length - 1] ?? 1.0;
-			cur.push(Number((last * 1.5).toFixed(2)));
+			const last = cur[cur.length - 1] ?? (projectData.drtMethod === 'vshale' ? 0.15 : 1.0);
+			const nextStep =
+				projectData.drtMethod === 'vshale'
+					? Math.min(0.95, Number((last + 0.12).toFixed(2)))
+					: projectData.drtMethod === 'lucia'
+						? Math.min(4.0, Number((last + 0.5).toFixed(2)))
+						: Number((last * 1.5).toFixed(2));
+			cur.push(nextStep);
 		}
 		if (cur.length > targetCutoffsCount) {
 			cur.length = targetCutoffsCount;
@@ -188,11 +260,13 @@
 
 	function addCutoff() {
 		const cur = projectData.activeDrtCutoffs;
-		const last = cur[cur.length - 1] ?? 1.0;
+		const last = cur[cur.length - 1] ?? (projectData.drtMethod === 'vshale' ? 0.15 : 1.0);
 		const nextVal =
-			projectData.drtMethod === 'lucia'
-				? Math.min(4.0, Number((last + 0.5).toFixed(2)))
-				: Number((last * 1.8).toFixed(2));
+			projectData.drtMethod === 'vshale'
+				? Math.min(0.95, Number((last + 0.12).toFixed(2)))
+				: projectData.drtMethod === 'lucia'
+					? Math.min(4.0, Number((last + 0.5).toFixed(2)))
+					: Number((last * 1.8).toFixed(2));
 		projectData.activeDrtCutoffs = [...cur, nextVal];
 	}
 
@@ -262,14 +336,6 @@
 		projectData.drtIncludeVdl = features.includes('VDL');
 	}
 
-	function toggleZoneFilter(zone: string) {
-		if (workbench.selectedZones.includes(zone)) {
-			workbench.selectedZones = workbench.selectedZones.filter((z) => z !== zone);
-		} else {
-			workbench.selectedZones = [...workbench.selectedZones, zone];
-		}
-	}
-
 	async function loadSavedClassifierModels() {
 		if (!workbench.projectId) return;
 		try {
@@ -288,6 +354,13 @@
 
 	onMount(() => {
 		loadSavedClassifierModels();
+		const recompute = () => executeRockTyping(false, false, false, null);
+		projectData.onRockTypingRecompute = recompute;
+		return () => {
+			if (projectData.onRockTypingRecompute === recompute) {
+				projectData.onRockTypingRecompute = null;
+			}
+		};
 	});
 
 	async function saveTrainedClassifierModel() {
@@ -501,6 +574,18 @@
 		try {
 			const method = projectData.drtMethod;
 			const meta = DRT_METHOD_META[method];
+			if (method === 'vshale') {
+				const validVshCuts = projectData.vshaleCutoffs.filter(
+					(c) => Number.isFinite(c) && c > 0 && c < 1
+				);
+				if (
+					validVshCuts.length === 0 ||
+					validVshCuts.length !== projectData.vshaleCutoffs.length
+				) {
+					projectData.vshaleCutoffs =
+						validVshCuts.length > 0 ? validVshCuts : [0.12, 0.25, 0.4];
+				}
+			}
 			const sortedCutoffs = [...projectData.activeDrtCutoffs].sort((a, b) => a - b);
 			const activeMinDepth =
 				workbench.depthFilter?.min != null ? workbench.depthFilter.min : null;
@@ -519,7 +604,11 @@
 								? projectData.selectedWellNames
 								: null,
 						method,
+						vsh_curve: projectData.drtVshCurve,
+						propagate_vsh_cutoff_to_logs:
+							method === 'vshale' && projectData.drtPropagateVshToLogs,
 						data_source: projectData.drtDataSource,
+						log_poro_curve: projectData.drtLogPoroCurve,
 						cutoffs: sortedCutoffs,
 						higher_is_better: meta.higherIsBetter,
 						auto_find_cutoffs: autoFindCutoffs,
@@ -551,6 +640,12 @@
 						non_res_phit_cutoff: projectData.drtNonResPhitCutoff,
 						non_res_vsh_cutoff: projectData.drtNonResVshCutoff,
 						non_res_perm_cutoff: projectData.drtNonResPermCutoff,
+						facies_rank_map:
+							Object.keys(projectData.faciesRankMap).length > 0
+								? projectData.faciesRankMap
+								: null,
+						facies_auto_rank_by: projectData.faciesAutoRankBy,
+						save_core_facies_code: projectData.saveCoreFaciesCode,
 						save: false
 					} as any
 				}
@@ -558,7 +653,11 @@
 			if (error || !data) {
 				throw new Error(String((error as any)?.detail ?? 'Rock typing calculation failed'));
 			}
-			if (autoFindCutoffs && Array.isArray(data.cutoffs) && data.cutoffs.length > 0) {
+			if (
+				Array.isArray(data.cutoffs) &&
+				data.cutoffs.length > 0 &&
+				(autoFindCutoffs || method === 'vshale')
+			) {
 				projectData.activeDrtCutoffs = data.cutoffs.map((c: number) =>
 					Number(Number(c).toFixed(3))
 				);
@@ -566,23 +665,32 @@
 			if ((data as any).diagnostics?.models_status) {
 				projectData.rtSavedModelsStatus = (data as any).diagnostics.models_status;
 			}
+			const fcDiagRes = (data as any).diagnostics?.facies_comparison;
+			if (fcDiagRes?.has_facies && fcDiagRes?.rank_map) {
+				projectData.faciesRankMap = { ...fcDiagRes.rank_map };
+			}
 			projectData.drtClassifierPropagated = Boolean(
 				(data as any).diagnostics?.classifier?.propagated
 			);
 			const counts = (data as any).rock_type_counts ?? (data as any).flag_counts ?? {};
+			const resLogPoroCurve: LogPoroCurve =
+				((data as any).log_poro_curve as LogPoroCurve | undefined) ??
+				projectData.drtLogPoroCurve;
 			projectData.rockTypingResult = {
 				method: (data as any).method ?? method,
 				data_source: (data as any).data_source ?? projectData.drtDataSource,
+				log_poro_curve: resLogPoroCurve,
 				poro_label:
 					(data as any).poro_label ??
 					((data as any).data_source === 'log' || projectData.drtDataSource === 'log'
-						? 'PHIT'
+						? resLogPoroCurve
 						: 'CPORE'),
 				perm_label:
 					(data as any).perm_label ??
 					((data as any).data_source === 'log' || projectData.drtDataSource === 'log'
 						? 'PERM'
 						: 'CPERM'),
+				vsh_label: (data as any).vsh_label ?? 'VSHALE',
 				optimal_k: (data as any).optimal_k,
 				selected_k: (data as any).selected_k,
 				cutoff_method: (data as any).cutoff_method ?? projectData.drtCutoffMethod,
@@ -612,6 +720,7 @@
 				const r35Arr = (data.data as any).r35;
 				const rfnArr = (data.data as any).rfn;
 				const phiSecArr = (data.data as any).phi_sec;
+				const faciesCodeArr = (data.data as any).facies_codes;
 				const wDepths: number[] = [];
 				const wRf: (number | null)[] = [];
 				const wRfCut: (number | null)[] = [];
@@ -621,6 +730,7 @@
 				const wR35: (number | null)[] = [];
 				const wRfn: (number | null)[] = [];
 				const wPhiSec: (number | null)[] = [];
+				const wFaciesCode: (number | null)[] = [];
 				for (let i = 0; i < wnArr.length; i++) {
 					if (wnArr[i] === workbench.wellId) {
 						wDepths.push(dArr[i]);
@@ -632,6 +742,7 @@
 						wR35.push(r35Arr?.[i] ?? null);
 						wRfn.push(rfnArr?.[i] ?? null);
 						wPhiSec.push(phiSecArr?.[i] ?? null);
+						wFaciesCode.push(faciesCodeArr?.[i] ?? null);
 					}
 				}
 				if (wDepths.length > 0) {
@@ -651,6 +762,9 @@
 					}
 					if (wVdl.some((v) => v !== null)) {
 						mergedPayload.VDL = wVdl;
+					}
+					if (wFaciesCode.some((v) => v !== null)) {
+						mergedPayload.CORE_FACIES_CODE = wFaciesCode;
 					}
 					wellData.mergeComputedCurves(mergedPayload);
 				}
@@ -709,6 +823,50 @@
 		projectData.rockTypingPlotView = view;
 	}
 
+	function recomputeWithActiveState() {
+		if (!projectData.rockTypingResult || projectData.isComputingMultiWell) return;
+		const activeSm = savedModelsList.find(
+			(sm) => sm.model_key === projectData.drtSelectedSavedModelKey
+		);
+		const canUseSaved =
+			projectData.drtClassifierPropagated &&
+			projectData.drtSelectedSavedModelKey &&
+			(!activeSm?.drt_method || activeSm.drt_method === projectData.drtMethod);
+		void executeRockTyping(
+			false,
+			Boolean(projectData.drtClassifierPropagated && classifierDiag?.trained && !canUseSaved),
+			Boolean(canUseSaved || (projectData.drtClassifierPropagated && classifierDiag?.trained)),
+			canUseSaved ? projectData.drtSelectedSavedModelKey : null
+		);
+	}
+
+	function handleFaciesRankInput(faciesName: string, rawVal: string) {
+		const parsed = Math.max(1, Math.round(Number(rawVal)));
+		if (!Number.isFinite(parsed)) return;
+		projectData.faciesRankMap = {
+			...projectData.faciesRankMap,
+			[faciesName]: parsed
+		};
+		recomputeWithActiveState();
+	}
+
+	function shiftFaciesRank(faciesName: string, delta: -1 | 1) {
+		const cur = Number(projectData.faciesRankMap[faciesName] ?? 1);
+		const next = Math.max(1, cur + delta);
+		if (next === cur) return;
+		projectData.faciesRankMap = {
+			...projectData.faciesRankMap,
+			[faciesName]: next
+		};
+		recomputeWithActiveState();
+	}
+
+	function autoRankFaciesBy(metric: 'fzi' | 'perm') {
+		projectData.faciesAutoRankBy = metric;
+		projectData.faciesRankMap = {};
+		recomputeWithActiveState();
+	}
+
 	async function saveRockTyping() {
 		await projectData.saveMultiWellComputed('rock-typing');
 	}
@@ -721,10 +879,10 @@
 			title="Rock Typing Method (DRT)"
 			badge="{projectData.drtDataSource === 'core'
 				? 'Core (CPORE & CPERM)'
-				: 'Log (PHIT & PERM)'} · {activeMeta.badge}"
+				: `Log (${projectData.drtLogPoroCurve} & PERM)`} · {activeMeta.badge}"
 			defaultOpen={false}
 		>
-			<!-- Input Data Source Selector (Core CPORE/CPERM vs Calculated Log PHIT/PERM) -->
+			<!-- Input Data Source Selector (Core CPORE/CPERM vs Calculated Log PHIE/PHIT & PERM) -->
 			<div
 				class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
 			>
@@ -737,7 +895,7 @@
 							Computed on:
 							<strong class="text-[var(--text-primary)]">
 								{projectData.rockTypingResult.data_source === 'log'
-									? 'Log (PHIT & PERM)'
+									? `Log (${projectData.rockTypingResult.poro_label ?? projectData.drtLogPoroCurve} & PERM)`
 									: 'Core (CPORE & CPERM)'}
 							</strong>
 						{:else}
@@ -780,14 +938,37 @@
 							<span
 								class="mono-num py-0.2 rounded-xs bg-indigo-100/80 px-1 text-[8.5px] font-semibold text-indigo-800"
 							>
-								PHIT &amp; PERM
+								{projectData.drtLogPoroCurve} &amp; PERM
 							</span>
 						</div>
 						<span class="mono-num mt-0.5 text-[8.5px] opacity-80">
-							{projectData.wellsWithLogPhiK.length}/{projectData.activeWells.length} wells
-							with PHIT &amp; PERM
+							{drtLogCurveWellsCount}/{projectData.activeWells.length} wells with
+							{projectData.drtLogPoroCurve} &amp; PERM
 						</span>
 					</button>
+				</div>
+				<div class="mt-1.5 flex items-center justify-between gap-2 text-[9.5px]">
+					<span class="text-[var(--text-secondary)]">
+						Estimated Log Porosity Curve:
+					</span>
+					<div
+						class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						title="Select estimated log porosity curve (PHIE effective porosity is default; toggle PHIT for total porosity)"
+					>
+						{#each [['PHIE', `Effective porosity (${projectData.wellsWithPhiePhiK.length} wells)`], ['PHIT', `Total porosity (${projectData.wellsWithPhitPhiK.length} wells)`]] as [cKey, cTip]}
+							<button
+								type="button"
+								title={cTip}
+								onclick={() => selectDrtLogPoroCurve(cKey as LogPoroCurve)}
+								class="h-5 px-2 font-mono text-[9.5px] font-semibold transition-colors {projectData.drtLogPoroCurve ===
+								cKey
+									? 'bg-emerald-600 text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{cKey}
+							</button>
+						{/each}
+					</div>
 				</div>
 				<div class="mt-1 text-[9px] leading-snug text-[var(--text-secondary)]">
 					{#if projectData.drtDataSource === 'core'}
@@ -799,27 +980,33 @@
 						{#if projectData.wellsWithCorePhiK.length === 0}
 							<span class="font-semibold text-amber-700">
 								No selected wells have RCA core data — switch to Calculated Logs
-								(PHIT &amp; PERM).
+								({projectData.drtLogPoroCurve} &amp; PERM).
 							</span>
 						{/if}
 					{:else}
 						Modelling <span class="mono-num font-semibold">{activeMeta.shortName}</span>
 						and cutoff DRT labels strictly from
 						<strong class="mono-num text-[var(--text-primary)]"
-							>Calculated Logs (PHIT &amp; PERM)</strong
+							>Calculated Logs ({projectData.drtLogPoroCurve} &amp; PERM)</strong
 						>.
-						{#if projectData.wellsWithLogPhiK.length === 0}
+						{#if drtLogCurveWellsCount === 0 && projectData.wellsWithLogPhiK.length > 0}
 							<span class="font-semibold text-amber-700">
-								No selected wells have both PHIT and PERM curves — switch to Core
-								Data (CPORE &amp; CPERM).
+								No selected wells have {projectData.drtLogPoroCurve} — will fall back
+								to {projectData.drtLogPoroCurve === 'PHIE' ? 'PHIT' : 'PHIE'} or toggle
+								above.
+							</span>
+						{:else if projectData.wellsWithLogPhiK.length === 0}
+							<span class="font-semibold text-amber-700">
+								No selected wells have both {projectData.drtLogPoroCurve} and PERM
+								curves — switch to Core Data (CPORE &amp; CPERM).
 							</span>
 						{/if}
 					{/if}
 				</div>
 			</div>
 
-			<div class="grid grid-cols-3 gap-1">
-				{#each [['fzi', 'FZI / RQI'], ['winland', 'Winland R35'], ['lucia', 'Lucia RFN']] as [m, lbl]}
+			<div class="grid grid-cols-4 gap-1">
+				{#each [['fzi', 'FZI / RQI'], ['winland', 'Winland R35'], ['lucia', 'Lucia RFN'], ['vshale', 'Vshale']] as [m, lbl]}
 					<button
 						type="button"
 						onclick={() => selectDrtMethod(m as DrtMethod)}
@@ -844,20 +1031,96 @@
 				</p>
 			</div>
 
-			<!-- Quick Crossplot View Switcher -->
-			<div class="mt-1.5 grid grid-cols-5 gap-1">
-				{#each [['phi-k', 'Φ–K'], ['lorenz', 'Lorenz'], ['gmm', 'GMM'], ['carbonate', 'Φ_sec'], ['classifier', 'ML Matrix']] as [vKey, vLbl]}
-					<button
-						type="button"
-						onclick={() => setPlotView(vKey as RockTypingPlotView)}
-						class="h-5 rounded-xs border text-[9.5px] font-medium transition-colors {projectData.rockTypingPlotView ===
-						vKey
-							? 'border-slate-800 bg-slate-800 text-white'
-							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+			{#if projectData.drtMethod === 'vshale'}
+				<div
+					class="mt-1.5 space-y-1.5 rounded-xs border border-blue-200/80 bg-blue-50/40 p-1.5 text-[10px]"
+				>
+					<div class="flex items-center justify-between gap-2">
+						<span class="font-semibold text-[var(--text-primary)]">
+							Shale / Clay Curve Input:
+						</span>
+						<select
+							bind:value={projectData.drtVshCurve}
+							class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-primary)]"
+						>
+							<option value="auto">Auto (VSHALE → VCLAY)</option>
+							<option value="VSHALE">VSHALE (Total Shale)</option>
+							<option value="VCLAY">VCLAY (Clay Volume)</option>
+							<option value="VSH_GR">VSH_GR (Gamma Ray Vsh)</option>
+							<option value="VSH_DN">VSH_DN (Neu-Den Vsh)</option>
+						</select>
+					</div>
+					<label
+						class="flex cursor-pointer items-center justify-between gap-2 text-[10px] font-medium text-[var(--text-primary)]"
 					>
-						{vLbl}
-					</button>
-				{/each}
+						<span>Apply Vshale Cutoffs Directly Across Full Well Logs</span>
+						<input
+							type="checkbox"
+							bind:checked={projectData.drtPropagateVshToLogs}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] accent-[var(--accent-primary)]"
+						/>
+					</label>
+					<div class="text-[9px] leading-snug text-[var(--text-secondary)]">
+						{#if projectData.drtPropagateVshToLogs}
+							Deterministically populates <span class="mono-num font-semibold"
+								>ROCK_FLAG_CUTOFF</span
+							> across all wells' continuous Vshale logs without requiring ML.
+						{:else}
+							Classifies strictly at the selected <span class="mono-num font-semibold"
+								>{projectData.drtDataSource === 'core'
+									? 'Core (CPORE & CPERM)'
+									: `Log (${projectData.drtLogPoroCurve} & PERM)`}</span
+							> depths (toggle above to apply directly across all log depths).
+						{/if}
+					</div>
+				</div>
+			{/if}
+
+			<!-- Quick Crossplot View Switcher & Shading Mode -->
+			<div class="mt-1.5 space-y-1">
+				<div class="grid grid-cols-4 gap-0.5">
+					{#each [['phi-k', 'Φ–K'], ['vsh-k', 'Vsh–K'], ['neuden-vsh', 'ΦN–ρb'], ['lorenz', 'Lorenz'], ['gmm', 'GMM'], ['carbonate', 'Φ_sec'], ['classifier', 'ML'], ['facies', 'Facies QC']] as [vKey, vLbl]}
+						<button
+							type="button"
+							onclick={() => setPlotView(vKey as RockTypingPlotView)}
+							class="h-5 rounded-xs border text-[9px] font-medium transition-colors {projectData.rockTypingPlotView ===
+							vKey
+								? 'border-slate-800 bg-slate-800 text-white'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+						>
+							{vLbl}
+						</button>
+					{/each}
+				</div>
+				{#if projectData.rockTypingPlotView === 'phi-k' || projectData.rockTypingPlotView === 'neuden-vsh'}
+					<div class="flex items-center justify-between gap-1.5 pt-0.5 text-[9.5px]">
+						<span class="font-medium text-[var(--text-secondary)]">Point Shading:</span>
+						<div class="grid grid-cols-3 gap-1">
+							{#each [['drt', 'DRT'], ['vshale', 'Vshale'], ['facies', 'Facies']] as [cKey, cLbl]}
+								<button
+									type="button"
+									disabled={cKey === 'facies' && !hasFaciesData}
+									title={cKey === 'facies' && !hasFaciesData
+										? 'Import or enter geological Facies in Well & Ancillary → RCA first'
+										: `Shade points by ${cLbl}`}
+									onclick={() =>
+										(projectData.rockTypingColorBy = cKey as RockTypingColorBy)}
+									class="h-5 rounded-xs border px-2 text-[9px] font-medium transition-colors disabled:opacity-40 {projectData.rockTypingColorBy ===
+									cKey
+										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									{cLbl}
+								</button>
+							{/each}
+						</div>
+					</div>
+				{/if}
+				{#if projectData.rockTypingPlotView === 'neuden-vsh'}
+					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[9px] leading-snug text-[var(--text-secondary)]">
+						Sand–Shale line &amp; cutoff rays are for visual reference only — optimal groups (<span class="mono-num font-semibold">k</span>) and cutoffs are computed directly from the selected Vshale curve.
+					</div>
+				{/if}
 			</div>
 		</ParameterSection>
 
@@ -972,10 +1235,11 @@
 			</div>
 		</ParameterSection>
 
-		<ParameterSection
-			title="Carbonate Interparticle vs. Vuggy (Lucia RFN)"
-			badge={hasSonicCurvesInProject ? 'Φ_sec = Φ_T − Φ_sonic' : 'Optional Sonic'}
-		>
+		{#if projectData.drtMethod !== 'vshale'}
+			<ParameterSection
+				title="Carbonate Interparticle vs. Vuggy (Lucia RFN)"
+				badge={hasSonicCurvesInProject ? 'Φ_sec = Φ_T − Φ_sonic' : 'Optional Sonic'}
+			>
 			<div class="space-y-1.5">
 				<div
 					class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px] text-[var(--text-secondary)]"
@@ -1065,6 +1329,7 @@
 				{/if}
 			</div>
 		</ParameterSection>
+		{/if}
 
 		<ParameterSection
 			title={activeMeta.cutoffTitle}
@@ -1087,6 +1352,15 @@
 								<NumericScrubber
 									label={`${activeMeta.cutoffLabel} ${i + 1}`}
 									bind:value={projectData.luciaCutoffs[i]}
+									unit={activeMeta.unit}
+									min={activeMeta.min}
+									max={activeMeta.max}
+									step={activeMeta.step}
+								/>
+							{:else if projectData.drtMethod === 'vshale'}
+								<NumericScrubber
+									label={`${activeMeta.cutoffLabel} ${i + 1}`}
+									bind:value={projectData.vshaleCutoffs[i]}
 									unit={activeMeta.unit}
 									min={activeMeta.min}
 									max={activeMeta.max}
@@ -1168,7 +1442,7 @@
 				{#if projectData.drtIncludeNonReservoir}
 					<div class="space-y-1 pt-0.5">
 						<NumericScrubber
-							label="Min Reservoir Porosity (PHIT Cutoff)"
+							label={`Min Reservoir Porosity (${projectData.drtLogPoroCurve} Cutoff)`}
 							bind:value={projectData.drtNonResPhitCutoff}
 							unit="v/v"
 							min={0.0}
@@ -1345,33 +1619,18 @@
 						Restricts ML DRT propagation to active zone filters, depth filter bounds,
 						and evaluated reservoir intervals.
 					</div>
-					{#if projectData.allZones.length > 0}
-						<div class="flex flex-wrap items-center gap-1 pt-0.5">
-							<span class="text-[9px] font-medium text-[var(--text-muted)]"
-								>Zones:</span
-							>
-							<button
-								type="button"
-								onclick={() => (workbench.selectedZones = [])}
-								class="rounded-xs border px-1 py-0.5 text-[9px] {workbench
-									.selectedZones.length === 0
-									? 'border-slate-700 bg-slate-800 font-semibold text-white'
-									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
-							>
-								All Zones
-							</button>
-							{#each projectData.allZones as z}
-								{@const zActive = workbench.selectedZones.includes(z)}
-								<button
-									type="button"
-									onclick={() => toggleZoneFilter(z)}
-									class="rounded-xs border px-1 py-0.5 text-[9px] {zActive
-										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
-										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'}"
-								>
-									{z}
-								</button>
-							{/each}
+					{#if projectData.orderedZones.length > 0}
+						<div class="pt-0.5">
+							<ZoneFilterPicker
+								zones={projectData.orderedZones}
+								selected={workbench.selectedZones}
+								onchange={(next) => (workbench.selectedZones = next)}
+								variant="chips"
+								compact
+								showAllZonesChip
+								depthUnit={depthDisplay.unit}
+								title="Zones:"
+							/>
 						</div>
 					{/if}
 					{#if classifierDiag?.focused_interval}
@@ -1642,20 +1901,273 @@
 			</div>
 		</ParameterSection>
 
+		{#if projectData.rockTypingResult}
+			<ParameterSection
+				title="Geological Facies Comparison (1..N)"
+				badge={hasFaciesData
+					? `${faciesDiag.n_unique_facies} facies · ${faciesDiag.n_overlap} plugs${
+							faciesDiag.metrics?.spearman_rho != null
+								? ` · ρ=${Number(faciesDiag.metrics.spearman_rho).toFixed(2)}`
+								: ''
+						}`
+					: 'No Core Facies'}
+				defaultOpen={hasFaciesData}
+			>
+				{#if hasFaciesData}
+					<div class="space-y-1.5 text-[10px]">
+						<div class="flex flex-wrap items-center justify-between gap-1">
+							<span class="text-[9.5px] text-[var(--text-secondary)]">
+								Ordinal rank <strong class="text-[var(--text-primary)]">1..N</strong> (lower = better quality; ties group sub-facies)
+							</span>
+							<div class="flex items-center gap-1">
+								<button
+									type="button"
+									disabled={projectData.isComputingMultiWell}
+									onclick={() => autoRankFaciesBy('fzi')}
+									title="Auto-rank string facies 1..N descending by median FZI"
+									class="h-5 rounded-xs border px-1.5 text-[9px] font-medium transition-colors disabled:opacity-45 {projectData.faciesAutoRankBy ===
+									'fzi'
+										? 'border-[var(--accent-primary)] bg-blue-50 text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									Auto: FZI
+								</button>
+								<button
+									type="button"
+									disabled={projectData.isComputingMultiWell}
+									onclick={() => autoRankFaciesBy('perm')}
+									title="Auto-rank string facies 1..N descending by geometric-mean permeability"
+									class="h-5 rounded-xs border px-1.5 text-[9px] font-medium transition-colors disabled:opacity-45 {projectData.faciesAutoRankBy ===
+									'perm'
+										? 'border-[var(--accent-primary)] bg-blue-50 text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									Auto: K
+								</button>
+								<button
+									type="button"
+									onclick={() => setPlotView('facies')}
+									class="h-5 rounded-xs border border-blue-200 bg-blue-50 px-1.5 text-[9px] font-semibold text-blue-700 hover:bg-blue-100"
+								>
+									Facies QC →
+								</button>
+							</div>
+						</div>
+
+						<!-- Ordinal Agreement Metrics -->
+						{#if faciesDiag.metrics}
+							{@const fm = faciesDiag.metrics}
+							<div
+								class="grid grid-cols-3 gap-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[9.5px]"
+							>
+								<div
+									class="flex flex-col"
+									title="Spearman rank correlation between ordinal Facies rank (1..N) and estimated DRT (higher positive = stronger monotonic alignment)"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">Spearman ρ</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{fm.spearman_rho != null ? Number(fm.spearman_rho).toFixed(3) : '—'}
+									</span>
+								</div>
+								<div
+									class="flex flex-col"
+									title="Kendall rank correlation τb between ordinal Facies rank and estimated DRT"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">Kendall τb</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{fm.kendall_tau != null ? Number(fm.kendall_tau).toFixed(3) : '—'}
+									</span>
+								</div>
+								<div
+									class="flex flex-col"
+									title="Quadratic weighted Cohen's κ penalizing large ordinal rank discrepancies"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">Weighted κ</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{fm.weighted_kappa != null ? Number(fm.weighted_kappa).toFixed(3) : '—'}
+									</span>
+								</div>
+								<div
+									class="flex flex-col"
+									title="Exact rank-to-DRT match percentage"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">Exact Match</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{fm.exact_agreement_pct != null ? `${fm.exact_agreement_pct}%` : '—'}
+									</span>
+								</div>
+								<div
+									class="flex flex-col"
+									title="Percentage of plugs within ±1 ordinal class of estimated DRT"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">Within ±1</span>
+									<span class="mono-num font-semibold text-emerald-700">
+										{fm.within_one_agreement_pct != null
+											? `${fm.within_one_agreement_pct}%`
+											: '—'}
+									</span>
+								</div>
+								<div
+									class="flex flex-col"
+									title="Normalized Mutual Information (0..1) and Cramér's V measuring scale-free facies-to-DRT association"
+								>
+									<span class="text-[8.5px] text-[var(--text-muted)]">NMI / V</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{fm.nmi != null ? Number(fm.nmi).toFixed(2) : '—'} / {fm.cramers_v != null
+											? Number(fm.cramers_v).toFixed(2)
+											: '—'}
+									</span>
+								</div>
+							</div>
+						{/if}
+
+						<!-- Editable Ordinal Mapping Table -->
+						<div class="overflow-x-auto rounded-xs border border-[var(--border-hairline)]">
+							<table class="w-full border-collapse text-left text-[9.5px]">
+								<thead class="bg-[var(--bg-subtle)] text-[8.5px] text-[var(--text-secondary)]">
+									<tr>
+										<th class="px-1.5 py-1">Rank</th>
+										<th class="px-1.5 py-1">Facies</th>
+										<th class="px-1 py-1 text-right">n</th>
+										<th class="px-1 py-1 text-right">FZI</th>
+										<th class="px-1 py-1 text-right">K (mD)</th>
+										<th class="px-1.5 py-1 text-right">Dom. DRT</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-[var(--border-hairline)] bg-[var(--bg-surface)]">
+									{#each faciesDiag.per_facies ?? [] as row (row.facies)}
+										<tr class="hover:bg-slate-50/70">
+											<td class="px-1 py-0.5 whitespace-nowrap">
+												<div class="inline-flex items-center gap-0.5">
+													<input
+														type="number"
+														min="1"
+														step="1"
+														value={projectData.faciesRankMap[row.facies] ?? row.rank}
+														onchange={(e) =>
+															handleFaciesRankInput(row.facies, e.currentTarget.value)}
+														class="mono-num h-5 w-9 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-center text-[9.5px] font-semibold"
+													/>
+													<button
+														type="button"
+														title="Move better (lower rank)"
+														disabled={(projectData.faciesRankMap[row.facies] ?? row.rank) <= 1}
+														onclick={() => shiftFaciesRank(row.facies, -1)}
+														class="h-5 w-4 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] text-[8.5px] leading-none hover:bg-slate-200 disabled:opacity-35"
+													>
+														↑
+													</button>
+													<button
+														type="button"
+														title="Move poorer (higher rank)"
+														onclick={() => shiftFaciesRank(row.facies, 1)}
+														class="h-5 w-4 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] text-[8.5px] leading-none hover:bg-slate-200"
+													>
+														↓
+													</button>
+												</div>
+											</td>
+											<td class="max-w-[90px] truncate px-1.5 py-0.5 font-medium text-[var(--text-primary)]" title={row.facies}>
+												<span class="inline-flex items-center gap-1">
+													<span
+														style="background-color: {getRockTypeColor(row.rank)}"
+														class="inline-block h-2 w-2 shrink-0 rounded-full"
+													></span>
+													<span class="truncate">{row.facies}</span>
+												</span>
+											</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[var(--text-secondary)]">
+												{row.count}
+											</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[var(--text-secondary)]">
+												{row.median_fzi != null ? Number(row.median_fzi).toFixed(2) : '—'}
+											</td>
+											<td class="mono-num px-1 py-0.5 text-right text-[var(--text-secondary)]">
+												{row.geom_mean_perm != null
+													? Number(row.geom_mean_perm) >= 10
+														? Number(row.geom_mean_perm).toFixed(1)
+														: Number(row.geom_mean_perm).toFixed(2)
+													: '—'}
+											</td>
+											<td class="mono-num px-1.5 py-0.5 text-right whitespace-nowrap">
+												{#if row.dominant_drt != null}
+													<span class="font-semibold text-[var(--text-primary)]">
+														{Number(row.dominant_drt) === 0
+															? 'DRT 0'
+															: `DRT ${row.dominant_drt}`}
+													</span>
+													{#if row.purity_pct != null}
+														<span class="text-[8.5px] text-[var(--text-muted)]">
+															({row.purity_pct}%)
+														</span>
+													{/if}
+												{:else}
+													—
+												{/if}
+											</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+
+						<!-- Optional CORE_FACIES_CODE curve persistence -->
+						<label
+							class="flex cursor-pointer items-center gap-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[9.5px] text-[var(--text-secondary)]"
+							title="When clicking Save All Wells, also write the ordinal CORE_FACIES_CODE (1..N) curve alongside ROCK_FLAG"
+						>
+							<input
+								type="checkbox"
+								bind:checked={projectData.saveCoreFaciesCode}
+								class="h-3 w-3 rounded-xs accent-[var(--accent-primary)]"
+							/>
+							<span>
+								Also save <span class="mono-num font-semibold text-[var(--text-primary)]">CORE_FACIES_CODE</span> curve on Save All Wells
+							</span>
+						</label>
+					</div>
+				{:else}
+					<div class="text-[9.5px] leading-snug text-[var(--text-muted)]">
+						No geological <span class="mono-num font-semibold">Facies</span> labels found on RCA plugs in the selected wells/zones. Import or edit Facies in <strong>Well &amp; Ancillary → RCA</strong> to compare against estimated DRTs.
+					</div>
+				{/if}
+			</ParameterSection>
+		{/if}
+
 		{#if projectData.rockTypingResult?.rock_type_counts}
 			<ParameterSection
 				title="Active Discrete Rock Type (DRT) Counts"
 				badge="{(projectData.rockTypingResult.data_source ?? projectData.drtDataSource) ===
 				'log'
-					? 'Log: PHIT & PERM'
+					? `Log: ${projectData.rockTypingResult.poro_label ?? projectData.drtLogPoroCurve} & PERM`
 					: 'Core: CPORE & CPERM'} · {projectData.drtClassifierPropagated
 					? projectData.drtPropagationMode === 'full_ml'
 						? 'Full ML Predicted'
 						: `${activeMeta.shortName} + ML Fill`
 					: projectData.luciaVuggyOverride && projectData.drtMethod !== 'lucia'
 						? `${activeMeta.shortName} + RFN Override`
-						: `${activeMeta.shortName} Cutoffs Only`}"
+						: diagnostics?.direct_vsh_log_propagated
+							? `${activeMeta.shortName} Direct Log Cutoffs`
+							: `${activeMeta.shortName} Cutoffs Only`}"
 			>
+				{#if phiKSepDiag && phiKSepDiag.grouped_r2 !== null && phiKSepDiag.grouped_r2 !== undefined}
+					<div
+						class="mb-1.5 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]"
+					>
+						<span class="text-[var(--text-secondary)]">Φ–log₁₀(K) Separation R²:</span>
+						<span class="mono-num font-semibold text-[var(--text-primary)]">
+							Global {Number(phiKSepDiag.global_r2 ?? 0).toFixed(2)} → Grouped
+							<strong class="text-emerald-700"
+								>{Number(phiKSepDiag.grouped_r2).toFixed(2)}</strong
+							>
+							{#if Number(phiKSepDiag.r2_gain ?? 0) > 0}
+								<span class="text-[9.5px] text-emerald-700">
+									(+{Number(phiKSepDiag.r2_gain).toFixed(2)})
+								</span>
+							{/if}
+						</span>
+					</div>
+				{/if}
 				<div class="space-y-1">
 					{#each Object.entries(projectData.rockTypingResult.rock_type_counts) as [drt, count]}
 						{@const rangeLbl = formatDrtRange(drt)}
@@ -1700,13 +2212,25 @@
 		<button
 			type="button"
 			disabled={projectData.isComputingMultiWell || projectData.isSavingMultiWell}
-			onclick={() =>
-				executeRockTyping(
+			onclick={() => {
+				const activeSm = savedModelsList.find(
+					(sm) => sm.model_key === projectData.drtSelectedSavedModelKey
+				);
+				const canUseSaved =
+					projectData.drtClassifierPropagated &&
+					projectData.drtSelectedSavedModelKey &&
+					(!activeSm?.drt_method || activeSm.drt_method === projectData.drtMethod);
+				void executeRockTyping(
 					false,
-					Boolean(classifierDiag?.trained && !projectData.drtSelectedSavedModelKey),
-					projectData.drtClassifierPropagated,
-					projectData.drtSelectedSavedModelKey || null
-				)}
+					Boolean(
+						projectData.drtClassifierPropagated &&
+						classifierDiag?.trained &&
+						!canUseSaved
+					),
+					Boolean(canUseSaved || (projectData.drtClassifierPropagated && classifierDiag?.trained)),
+					canUseSaved ? projectData.drtSelectedSavedModelKey : null
+				);
+			}}
 			class="h-7 w-full rounded-sm bg-[var(--accent-primary)] text-xs font-medium text-white transition-opacity hover:opacity-95 disabled:opacity-50"
 		>
 			{projectData.isComputingMultiWell ? 'Computing...' : activeMeta.computeLabel}

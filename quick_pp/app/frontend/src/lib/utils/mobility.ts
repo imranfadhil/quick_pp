@@ -32,7 +32,8 @@ export function buildMobilityTrace(
 		}),
 		y: points.map((point) => point.depth),
 		customdata: points.map((point) => [point.mobility, point.details, formatDepth(point.depth)]),
-		xaxis: 'x5',
+		// Permeability track (xaxis6); the porosity split shifted the perm axis by one.
+		xaxis: 'x6',
 		yaxis: 'y',
 		marker: {
 			color: '#DB2777',

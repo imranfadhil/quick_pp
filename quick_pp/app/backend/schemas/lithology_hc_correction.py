@@ -7,9 +7,12 @@ from pydantic import BaseModel, Field
 
 
 class HCCorrectionData(BaseModel):
-    gr: float = Field(..., description="Gamma Ray value (API units)")
+    gr: Optional[float] = Field(None, description="Gamma Ray value (API units)")
     nphi: float = Field(..., description="Neutron porosity (fraction)")
     rhob: float = Field(..., description="Bulk density (g/cm^3)")
+    vsh_gr: Optional[float] = Field(
+        None, description="Calibrated Vshale from Gamma Ray (fraction, 0-1)"
+    )
 
 
 class LithologyHCCorrectionInput(BaseModel):

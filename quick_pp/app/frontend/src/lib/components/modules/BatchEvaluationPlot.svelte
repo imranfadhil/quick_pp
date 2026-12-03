@@ -1,4 +1,7 @@
 <script lang="ts">
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
+
 	type Curve = 'VCLAY' | 'PHIT' | 'PERM' | 'SWT';
 	type Point = { DEPTH: number; before: number | null; after: number | null };
 	type Props = {
@@ -106,7 +109,7 @@
 		</div>
 		<p class="mt-1 text-[var(--text-secondary)]">
 			<span class="text-slate-500">━ Existing</span> &nbsp;
-			<span class="text-blue-600">━ Preview</span> &nbsp;·&nbsp; MD (m), increasing downward. PERM
+			<span class="text-blue-600">━ Preview</span> &nbsp;·&nbsp; MD ({depthDisplay.unit}), increasing downward. PERM
 			is logarithmic; non-positive values are omitted.
 		</p>
 		<p class="mt-1 text-[var(--text-secondary)]">
@@ -154,7 +157,7 @@
 						y={y(depth) + 4}
 						text-anchor="end"
 						font-size="12"
-						fill="#64748b">{depth.toFixed(2)}</text
+						fill="#64748b">{depthFromMeters(depth, depthDisplay.unit).toFixed(2)}</text
 					>
 				{/each}
 				{#each tracks as curve, index}
