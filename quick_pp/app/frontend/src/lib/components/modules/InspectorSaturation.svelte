@@ -24,6 +24,15 @@
 		resolveDepthToMeters
 	} from '$lib/utils/waterLegCalibration';
 	import {
+		CARBONATE_M_MODEL_IDS,
+		EMPIRICAL_M_MODELS,
+		SANDSTONE_M_MODEL_IDS,
+		computeAverageEmpiricalM,
+		formatEmpiricalFormula,
+		isEmpiricalMModel,
+		isUnitAContinuousMModel
+	} from '$lib/utils/continuousM';
+	import {
 		fillMissingCurve,
 		estimateTempAndRw,
 		estimateBqvReferenceRw,
@@ -263,39 +272,35 @@
 		};
 	});
 
-	let averageBoraiM = $derived.by(() => {
+	let activeEmpiricalMeta = $derived(
+		isEmpiricalMModel(workbench.saturationParams.continuousMModel)
+			? EMPIRICAL_M_MODELS[workbench.saturationParams.continuousMModel]
+			: null
+	);
+
+	let activeEmpiricalAvgM = $derived.by(() => {
+		const model = workbench.saturationParams.continuousMModel;
+		if (!isEmpiricalMModel(model)) return 2.0;
 		const phit = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
-		const indices =
-			wellData.visibleIndices.length > 0 ? wellData.visibleIndices : phit.map((_, i) => i);
-		let sum = 0;
-		let count = 0;
-		for (const i of indices) {
-			const p = phit[i];
-			if (Number.isFinite(p) && p > 0.01 && p < 0.6) {
-				const m = Math.max(1.0, Math.min(3.5, 2.2 - 0.035 / (p + 0.042)));
-				sum += m;
-				count++;
-			}
-		}
-		return count > 0 ? Number((sum / count).toFixed(3)) : 2.0;
+		return computeAverageEmpiricalM(
+			model,
+			phit,
+			wellData.visibleIndices,
+			workbench.saturationParams.waterSalinity
+		);
 	});
 
-	let averageShellLuciaM = $derived.by(() => {
-		const phit = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
-		const indices =
-			wellData.visibleIndices.length > 0 ? wellData.visibleIndices : phit.map((_, i) => i);
-		let sum = 0;
-		let count = 0;
-		for (const i of indices) {
-			const p = phit[i];
-			if (Number.isFinite(p) && p > 0.01 && p < 0.6) {
-				const m = Math.max(1.0, Math.min(3.5, 1.87 + 0.019 / Math.max(p, 0.005)));
-				sum += m;
-				count++;
-			}
-		}
-		return count > 0 ? Number((sum / count).toFixed(3)) : 2.0;
+	let activeEmpiricalFormula = $derived.by(() => {
+		const model = workbench.saturationParams.continuousMModel;
+		if (!isEmpiricalMModel(model)) return '';
+		return formatEmpiricalFormula(model, workbench.saturationParams.waterSalinity);
 	});
+
+	let empiricalUnitAGuardActive = $derived(
+		workbench.saturationParams.applyContinuousM &&
+			isUnitAContinuousMModel(workbench.saturationParams.continuousMModel) &&
+			Math.abs(workbench.saturationParams.a - 1.0) > 1e-3
+	);
 
 	let waterLegCalibResult = $derived.by(() => {
 		const deptAll = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
@@ -1520,18 +1525,14 @@
 		<ParameterSection
 			title="Cementation Exponent m(Φ) Models"
 			badge={workbench.saturationParams.applyContinuousM
-				? workbench.saturationParams.continuousMModel === 'borai'
-					? 'Borai Continuous'
-					: workbench.saturationParams.continuousMModel === 'shell_lucia'
-						? 'Shell/Lucia Continuous'
-						: 'Calibrated Continuous'
-				: workbench.saturationParams.continuousMModel === 'borai'
-					? `Borai (Avg ${averageBoraiM})`
-					: workbench.saturationParams.continuousMModel === 'shell_lucia'
-						? `Shell/Lucia (Avg ${averageShellLuciaM})`
-						: workbench.saturationParams.waterLegCalibratedM
-							? `Calibrated m = ${workbench.saturationParams.waterLegCalibratedM}`
-							: 'Water Leg / Empirical'}
+				? activeEmpiricalMeta
+					? `${activeEmpiricalMeta.shortLabel} Continuous`
+					: 'Calibrated Continuous'
+				: activeEmpiricalMeta
+					? `${activeEmpiricalMeta.shortLabel} (Avg ${activeEmpiricalAvgM})`
+					: workbench.saturationParams.waterLegCalibratedM
+						? `Calibrated m = ${workbench.saturationParams.waterLegCalibratedM}`
+						: 'Water Leg / Empirical'}
 		>
 			<div class="space-y-2 text-xs">
 				<label class="block space-y-1">
@@ -1542,13 +1543,21 @@
 						class="w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-1 text-[11px] text-[var(--text-primary)] focus:outline-hidden"
 						bind:value={workbench.saturationParams.continuousMModel}
 					>
-						<option value="calibrated"
-							>Water-Leg Linear Calibration (m = a·Φ + b)</option
-						>
-						<option value="borai">Borai (1987) Empirical [Carbonates/Tight]</option>
-						<option value="shell_lucia"
-							>Shell / Lucia (1983) Empirical [Carbonates]</option
-						>
+						<optgroup label="Data-Driven">
+							<option value="calibrated"
+								>Water-Leg Linear Calibration (m = a·Φ + b)</option
+							>
+						</optgroup>
+						<optgroup label="Sandstone / Clastic (a = 1.0)">
+							{#each SANDSTONE_M_MODEL_IDS as id}
+								<option value={id}>{EMPIRICAL_M_MODELS[id].optionLabel}</option>
+							{/each}
+						</optgroup>
+						<optgroup label="Carbonate (a = 1.0)">
+							{#each CARBONATE_M_MODEL_IDS as id}
+								<option value={id}>{EMPIRICAL_M_MODELS[id].optionLabel}</option>
+							{/each}
+						</optgroup>
 					</select>
 				</label>
 
@@ -1724,72 +1733,48 @@
 								: 2.0})
 						</button>
 					</div>
-				{:else if workbench.saturationParams.continuousMModel === 'borai'}
+				{:else if activeEmpiricalMeta}
 					<div
-						class="space-y-1.5 rounded-xs border border-emerald-200/60 bg-emerald-50/40 p-2 text-[11px] dark:border-emerald-900/60 dark:bg-emerald-950/20"
+						class="space-y-1.5 rounded-xs border p-2 text-[11px] {activeEmpiricalMeta.group ===
+						'sandstone'
+							? 'border-sky-200/70 bg-sky-50/40 dark:border-sky-900/60 dark:bg-sky-950/20'
+							: activeEmpiricalMeta.cardTone === 'emerald'
+								? 'border-emerald-200/60 bg-emerald-50/40 dark:border-emerald-900/60 dark:bg-emerald-950/20'
+								: 'border-amber-200/60 bg-amber-50/40 dark:border-amber-900/60 dark:bg-amber-950/20'}"
 					>
-						<div class="flex items-center justify-between text-[11px]">
-							<span class="font-semibold text-emerald-900 dark:text-emerald-300"
-								>Borai (1987) Correlation</span
+						<div class="flex items-center justify-between gap-1 text-[11px]">
+							<span class="font-semibold text-[var(--text-primary)]"
+								>{activeEmpiricalMeta.label}</span
 							>
-							<span class="mono-num font-bold text-emerald-800 dark:text-emerald-200"
-								>Avg m = {averageBoraiM}</span
+							<span class="mono-num shrink-0 font-bold text-[var(--text-primary)]"
+								>Avg m = {activeEmpiricalAvgM}</span
 							>
 						</div>
-						<div class="font-mono text-[10.5px] text-emerald-950 dark:text-emerald-300">
-							m(Φ) = 2.2 − 0.035 / (Φ + 0.042)
+						<div class="font-mono text-[10.5px] text-[var(--text-primary)]">
+							{activeEmpiricalFormula}
 						</div>
-						<div
-							class="text-[9.5px] leading-tight text-emerald-800/80 dark:text-emerald-400"
-						>
-							Accounts for reduced cementation in low-porosity carbonates and
-							clastics.
+						<div class="text-[9.5px] leading-tight text-[var(--text-secondary)]">
+							{activeEmpiricalMeta.description}
 						</div>
 					</div>
 
 					<div class="flex gap-1.5 pt-1">
 						<button
 							type="button"
-							class="flex-1 rounded-xs border border-emerald-500/40 bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white shadow-xs hover:bg-emerald-700"
+							class="flex-1 rounded-xs border px-2 py-1 text-[11px] font-medium text-white shadow-xs {activeEmpiricalMeta.group ===
+							'sandstone'
+								? 'border-sky-500/40 bg-sky-600 hover:bg-sky-700'
+								: activeEmpiricalMeta.cardTone === 'emerald'
+									? 'border-emerald-500/40 bg-emerald-600 hover:bg-emerald-700'
+									: 'border-amber-500/40 bg-amber-600 hover:bg-amber-700'}"
 							onclick={() => {
-								workbench.saturationParams.m = averageBoraiM;
+								workbench.saturationParams.m = activeEmpiricalAvgM;
+								if (Math.abs(workbench.saturationParams.a - 1.0) > 1e-3) {
+									workbench.saturationParams.a = 1.0;
+								}
 							}}
 						>
-							Apply Borai Avg m ({averageBoraiM})
-						</button>
-					</div>
-				{:else if workbench.saturationParams.continuousMModel === 'shell_lucia'}
-					<div
-						class="space-y-1.5 rounded-xs border border-amber-200/60 bg-amber-50/40 p-2 text-[11px] dark:border-amber-900/60 dark:bg-amber-950/20"
-					>
-						<div class="flex items-center justify-between text-[11px]">
-							<span class="font-semibold text-amber-900 dark:text-amber-300"
-								>Shell / Lucia (1983) Correlation</span
-							>
-							<span class="mono-num font-bold text-amber-800 dark:text-amber-200"
-								>Avg m = {averageShellLuciaM}</span
-							>
-						</div>
-						<div class="font-mono text-[10.5px] text-amber-950 dark:text-amber-300">
-							m(Φ) = 1.87 + 0.019 / Φ
-						</div>
-						<div
-							class="text-[9.5px] leading-tight text-amber-800/80 dark:text-amber-400"
-						>
-							Models increasing tortuosity & cementation exponent as carbonate matrix
-							porosity tightens.
-						</div>
-					</div>
-
-					<div class="flex gap-1.5 pt-1">
-						<button
-							type="button"
-							class="flex-1 rounded-xs border border-amber-500/40 bg-amber-600 px-2 py-1 text-[11px] font-medium text-white shadow-xs hover:bg-amber-700"
-							onclick={() => {
-								workbench.saturationParams.m = averageShellLuciaM;
-							}}
-						>
-							Apply Shell/Lucia Avg m ({averageShellLuciaM})
+							Apply {activeEmpiricalMeta.shortLabel} Avg m ({activeEmpiricalAvgM}, a = 1)
 						</button>
 					</div>
 				{/if}
@@ -1817,15 +1802,32 @@
 							bind:checked={workbench.saturationParams.applyContinuousM}
 						/>
 						<span>
-							{#if workbench.saturationParams.continuousMModel === 'borai'}
-								Use Continuous Borai m(Φ) in Saturation Models
-							{:else if workbench.saturationParams.continuousMModel === 'shell_lucia'}
-								Use Continuous Shell/Lucia m(Φ) in Saturation Models
+							{#if activeEmpiricalMeta}
+								Use Continuous {activeEmpiricalMeta.shortLabel} m(Φ) in Saturation Models
 							{:else}
 								Use Continuous Calibrated m(Φ) in Saturation Models
 							{/if}
 						</span>
 					</label>
+
+					{#if empiricalUnitAGuardActive}
+						<div
+							class="flex items-center justify-between gap-1.5 rounded-xs border border-amber-300/70 bg-amber-50/70 px-2 py-1 text-[10px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/30 dark:text-amber-300"
+						>
+							<span class="leading-tight">
+								Empirical m(Φ) models assume <b>a = 1.0</b> (enforced on compute to avoid double-counting a = {workbench.saturationParams.a.toFixed(2)}).
+							</span>
+							<button
+								type="button"
+								class="shrink-0 rounded-xs border border-amber-500/50 bg-amber-600 px-1.5 py-0.5 text-[9.5px] font-medium text-white hover:bg-amber-700"
+								onclick={() => {
+									workbench.saturationParams.a = 1.0;
+								}}
+							>
+								Set a = 1
+							</button>
+						</div>
+					{/if}
 				</div>
 			</div>
 		</ParameterSection>

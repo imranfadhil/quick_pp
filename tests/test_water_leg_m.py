@@ -5,7 +5,14 @@ from quick_pp.saturation import (
     calibrate_water_leg_m,
     compute_continuous_m,
     estimate_m_borai,
+    estimate_m_byrnes_cluff,
+    estimate_m_humble,
+    estimate_m_sethi,
+    estimate_m_shell,
     estimate_m_shell_lucia,
+    estimate_m_tixier,
+    estimate_m_unconsolidated,
+    is_unit_a_continuous_m_model,
 )
 
 
@@ -40,7 +47,72 @@ def test_compute_continuous_m():
     assert np.all(m_bor > 1.9) and np.all(m_bor < 2.2)
 
     m_sh = compute_continuous_m(phi, method="shell_lucia")
+    m_sh_alias = compute_continuous_m(phi, method="shell")
+    assert np.allclose(m_sh, m_sh_alias)
     assert np.all(m_sh > 1.9) and np.all(m_sh < 2.1)
+
+    m_sethi = compute_continuous_m(phi, method="sethi")
+    assert np.allclose(m_sethi, [1.90, 1.80])
+
+    m_humble = compute_continuous_m(phi, method="humble")
+    assert np.allclose(m_humble, m_sethi, atol=0.015)
+
+    m_tixier = compute_continuous_m(phi, method="tixier")
+    assert np.allclose(m_tixier, estimate_m_tixier(phi))
+
+    m_uncons = compute_continuous_m(phi, method="unconsolidated")
+    assert np.allclose(m_uncons, [1.73, 1.65])
+
+    m_bc = compute_continuous_m(phi, method="byrnes_cluff", salinity_ppm=200000.0)
+    assert np.allclose(m_bc, estimate_m_byrnes_cluff(phi, salinity_ppm=200000.0))
+
+
+def test_sandstone_m_models():
+    phi = np.array([0.03, 0.08, 0.18, 0.30, 0.38])
+
+    # Sethi (1979) decreases linearly with porosity and matches Humble a=1 equivalent closely
+    m_sethi = estimate_m_sethi(phi)
+    m_humble = estimate_m_humble(phi)
+    assert np.all(np.diff(m_sethi) < 0)
+    assert np.allclose(m_sethi, m_humble, atol=0.015)
+
+    # Exact algebraic equivalence: F = a * phi^(-m0) == phi^(-m_eq)
+    assert np.allclose(0.62 * phi ** (-2.15), phi ** (-m_humble), rtol=1e-6)
+    m_tixier = estimate_m_tixier(phi)
+    assert np.allclose(0.81 * phi ** (-2.0), phi ** (-m_tixier), rtol=1e-6)
+
+    # Unconsolidated loose sand yields lower m (1.53–1.65) in high-porosity sands
+    m_uncons = estimate_m_unconsolidated(np.array([0.25, 0.30, 0.35, 0.40]))
+    assert np.allclose(m_uncons, [1.65, 1.61, 1.57, 1.53])
+
+    # Byrnes & Cluff (2009) tight gas sandstone drops at low phi and plateaus at 1.95
+    m_bc_high = estimate_m_byrnes_cluff(
+        np.array([0.03, 0.06, 0.12, 0.25]), salinity_ppm=200000.0
+    )
+    m_bc_low = estimate_m_byrnes_cluff(
+        np.array([0.03, 0.06, 0.12, 0.25]), salinity_ppm=20000.0
+    )
+    assert m_bc_high[0] < m_bc_high[1] <= m_bc_high[2] == pytest.approx(1.95)
+    assert m_bc_high[3] == pytest.approx(1.95)
+    # Lower salinity gives lower apparent m at low porosity
+    assert m_bc_low[0] < m_bc_high[0]
+    assert pytest.approx(m_bc_high[0], abs=0.01) == 0.16 * np.log(3.0) + 1.57
+    assert pytest.approx(m_bc_low[0], abs=0.01) == 0.23 * np.log(3.0) + 1.25
+
+    # Shell alias parity and unit-a classification
+    assert np.allclose(estimate_m_shell(phi), estimate_m_shell_lucia(phi))
+    assert not is_unit_a_continuous_m_model("calibrated")
+    for meth in (
+        "sethi",
+        "humble",
+        "tixier",
+        "unconsolidated",
+        "byrnes_cluff",
+        "borai",
+        "shell",
+        "shell_lucia",
+    ):
+        assert is_unit_a_continuous_m_model(meth)
 
 
 def test_calibrate_water_leg_m_tortuosity_factor():

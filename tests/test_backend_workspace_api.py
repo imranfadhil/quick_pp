@@ -1922,6 +1922,57 @@ def test_saturation_model_comparison_curves_and_archie_default(client_and_projec
         assert len(body["data"]["SWT_ARCHIE"]) == 10
 
 
+def test_saturation_continuous_sandstone_m_and_unit_a_guard(client_and_project):
+    """Verify sandstone empirical continuous m(phi) models and automatic a=1.0 guard."""
+    client, pid = client_and_project
+    endpoint = f"/quick_pp/workspace/projects/{pid}/wells/Well-A/saturation"
+    phit = np.linspace(0.05, 0.30, 10)
+    base_payload = {
+        "depths": np.linspace(1000.0, 1009.0, 10).tolist(),
+        "phit": phit.tolist(),
+        "phie": (phit * 0.85).tolist(),
+        "vclay": np.full(10, 0.10).tolist(),
+        "rt": np.full(10, 12.0).tolist(),
+        "rw_mode": "pickett",
+        "rw": 0.05,
+        "apply_continuous_m": True,
+        "continuous_m_model": "sethi",
+        "save": False,
+    }
+
+    # With a = 1.0: no unit-a warning, M_CALC matches Sethi (2.05 - phit)
+    resp_unit_a = client.post(endpoint, json={**base_payload, "a": 1.0})
+    assert resp_unit_a.status_code == 200, resp_unit_a.text
+    body_unit_a = resp_unit_a.json()
+    np.testing.assert_allclose(body_unit_a["data"]["M_CALC"], 2.05 - phit, atol=1e-4)
+    assert not any("double-counting" in w for w in body_unit_a.get("warnings", []))
+
+    # With a = 0.62: backend enforces a = 1.0 to prevent double-counting and emits a warning
+    resp_non_unit_a = client.post(endpoint, json={**base_payload, "a": 0.62})
+    assert resp_non_unit_a.status_code == 200, resp_non_unit_a.text
+    body_non_unit_a = resp_non_unit_a.json()
+    np.testing.assert_allclose(
+        body_non_unit_a["data"]["SWT_ARCHIE"],
+        body_unit_a["data"]["SWT_ARCHIE"],
+        atol=1e-6,
+    )
+    assert any("a = 1.0" in w for w in body_non_unit_a.get("warnings", []))
+
+    # Byrnes & Cluff tight gas sandstone model responds to water_salinity
+    resp_bc = client.post(
+        endpoint,
+        json={
+            **base_payload,
+            "a": 1.0,
+            "continuous_m_model": "byrnes_cluff",
+            "water_salinity": 200000.0,
+        },
+    )
+    assert resp_bc.status_code == 200, resp_bc.text
+    m_bc = np.asarray(resp_bc.json()["data"]["M_CALC"], dtype=float)
+    assert m_bc[0] < m_bc[-1] <= 1.9501
+
+
 def test_saturation_manual_overrides_fluid_type_and_swt(client_and_project):
     """Verify manual interval overrides update FLUID_TYPE, flags, SWT, and coupled volumetrics."""
     client, pid = client_and_project

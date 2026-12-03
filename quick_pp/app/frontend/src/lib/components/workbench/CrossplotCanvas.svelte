@@ -42,6 +42,14 @@
 	} from '$lib/utils/hcCorrQc';
 	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
 	import {
+		CARBONATE_M_MODEL_IDS,
+		EMPIRICAL_M_MODELS,
+		SANDSTONE_M_MODEL_IDS,
+		evaluateEmpiricalM,
+		isEmpiricalMModel,
+		type EmpiricalContinuousMModel
+	} from '$lib/utils/continuousM';
+	import {
 		buildDepthAlignmentQcPlot,
 		computeDepthAlignmentQcSummary
 	} from '$lib/utils/depthAlignmentQc';
@@ -4705,10 +4713,10 @@
 			const mCalcCurve = wellData.curves['M_CALC'] ?? wellData.curves['M_CONTINUOUS'] ?? [];
 			const phitRaw = wellData.curves['PHIT'] ?? [];
 			const qvCurve = wellData.curves['QV'] ?? wellData.curves['QVN'] ?? [];
+			const isEmpiricalActive = isEmpiricalMModel(sp.continuousMModel);
 			const isContinuousM =
 				sp.applyContinuousM &&
-				(sp.continuousMModel === 'borai' ||
-					sp.continuousMModel === 'shell_lucia' ||
+				(isEmpiricalActive ||
 					(Number.isFinite(sp.waterLegFitSlope) &&
 						Number.isFinite(sp.waterLegFitIntercept)) ||
 					mCalcCurve.length > 0);
@@ -4727,14 +4735,8 @@
 				if (isContinuousM) {
 					if (Number.isFinite(mCalcCurve[idx]) && mCalcCurve[idx] > 0) {
 						mVal = mCalcCurve[idx];
-					} else if (sp.continuousMModel === 'borai' && Number.isFinite(phi) && phi > 0) {
-						mVal = Math.max(1.0, Math.min(3.5, 2.2 - 0.035 / (phi + 0.042)));
-					} else if (
-						sp.continuousMModel === 'shell_lucia' &&
-						Number.isFinite(phi) &&
-						phi > 0
-					) {
-						mVal = Math.max(1.0, Math.min(3.5, 1.87 + 0.019 / Math.max(phi, 0.005)));
+					} else if (isEmpiricalMModel(sp.continuousMModel) && Number.isFinite(phi) && phi > 0) {
+						mVal = evaluateEmpiricalM(sp.continuousMModel, phi, sp.waterSalinity);
 					} else if (
 						Number.isFinite(sp.waterLegFitSlope) &&
 						Number.isFinite(sp.waterLegFitIntercept) &&
@@ -4798,7 +4800,11 @@
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: isContinuousM ? 'm (Calibrated continuous)' : 'm (Archie)',
+					name: isContinuousM
+						? isEmpiricalMModel(sp.continuousMModel)
+							? `m (${EMPIRICAL_M_MODELS[sp.continuousMModel].shortLabel} continuous)`
+							: 'm (Calibrated continuous)'
+						: 'm (Archie)',
 					x: mX,
 					y: mY.map(toDispDepth),
 					xaxis: 'x3',
@@ -5666,44 +5672,38 @@
 				hoverinfo: 'skip'
 			});
 
-			// 4. Borai (1987) Empirical Model
+			// 4. Lithology-grouped Empirical Reference Curves
 			const phiGrid = Array.from({ length: 40 }, (_, i) => 0.02 + i * 0.01);
-			const mBorai = phiGrid.map((p) =>
-				Math.max(1.0, Math.min(3.5, 2.2 - 0.035 / (p + 0.042)))
-			);
-			const isBoraiActive = sp.continuousMModel === 'borai';
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: `Borai (1987) Ref${isBoraiActive ? ' [Active]' : ''}`,
-				x: phiGrid,
-				y: mBorai,
-				line: {
-					color: '#059669',
-					width: isBoraiActive ? 2.5 : 1.5,
-					dash: isBoraiActive ? 'solid' : 'dot'
-				},
-				hoverinfo: 'skip'
-			});
+			const activeModel = sp.continuousMModel;
+			let refModelIds: EmpiricalContinuousMModel[];
+			if (isEmpiricalMModel(activeModel)) {
+				refModelIds =
+					EMPIRICAL_M_MODELS[activeModel].group === 'sandstone'
+						? SANDSTONE_M_MODEL_IDS
+						: CARBONATE_M_MODEL_IDS;
+			} else {
+				// Calibrated mode: show representative sandstone and carbonate envelopes for comparison
+				refModelIds = ['sethi', 'byrnes_cluff', 'borai', 'shell_lucia'];
+			}
 
-			// 5. Shell / Lucia (1983) Empirical Model
-			const mShellLucia = phiGrid.map((p) =>
-				Math.max(1.0, Math.min(3.5, 1.87 + 0.019 / Math.max(p, 0.005)))
-			);
-			const isShellActive = sp.continuousMModel === 'shell_lucia';
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: `Shell / Lucia (1983) Ref${isShellActive ? ' [Active]' : ''}`,
-				x: phiGrid,
-				y: mShellLucia,
-				line: {
-					color: '#D97706',
-					width: isShellActive ? 2.5 : 1.5,
-					dash: isShellActive ? 'solid' : 'dot'
-				},
-				hoverinfo: 'skip'
-			});
+			for (const modelId of refModelIds) {
+				const meta = EMPIRICAL_M_MODELS[modelId];
+				const isActive = activeModel === modelId;
+				const mVals = phiGrid.map((p) => evaluateEmpiricalM(modelId, p, sp.waterSalinity));
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${meta.shortLabel} Ref${isActive ? ' [Active]' : ''}`,
+					x: phiGrid,
+					y: mVals,
+					line: {
+						color: meta.color,
+						width: isActive ? 2.5 : 1.5,
+						dash: isActive ? 'solid' : 'dot'
+					},
+					hoverinfo: 'skip'
+				});
+			}
 
 			// 6. Archie default m = 2.0 Reference
 			traces.push({

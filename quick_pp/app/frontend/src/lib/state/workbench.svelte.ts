@@ -4,6 +4,7 @@ import type { HcQcImpactTrack, HcQcSummaryTab, HcQcViewMode } from '../utils/hcC
 import type { DepthAlignViewMode } from '../utils/depthAlignmentQc';
 import type { PressureDisplayUnit, TempDisplayUnit } from '../utils/tempPressureProfile';
 import { normalizeAndSortOverrides } from '../utils/manualOverrides';
+import type { ContinuousMModel } from '../utils/continuousM';
 
 export type SingleWellStep =
 	| 'ancillary'
@@ -313,7 +314,7 @@ export interface SaturationModelParams {
 	waterLegCalibratedM: number | null;
 	waterLegFitSlope: number | null;
 	waterLegFitIntercept: number | null;
-	continuousMModel: 'calibrated' | 'borai' | 'shell_lucia';
+	continuousMModel: ContinuousMModel;
 	applyContinuousM: boolean;
 	bypassManualOverrides?: boolean;
 	manualOverrides?: FluidSwtOverride[];

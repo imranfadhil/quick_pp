@@ -862,31 +862,53 @@ def estimate_m_star(m_apparent, b_parameter, qv, rw, phi):
     return m_star
 
 
-def estimate_m_borai(phi):
+UNIT_A_CONTINUOUS_M_MODELS = frozenset(
+    {
+        "borai",
+        "shell",
+        "shell_lucia",
+        "lucia",
+        "sethi",
+        "humble",
+        "tixier",
+        "unconsolidated",
+        "byrnes_cluff",
+    }
+)
+
+
+def is_unit_a_continuous_m_model(method):
+    """Return True if a continuous m(phi) model is formulated for tortuosity factor a = 1.0."""
+    return str(method or "calibrated").lower().strip() in UNIT_A_CONTINUOUS_M_MODELS
+
+
+def estimate_m_borai(phi, min_m=1.0, max_m=3.5):
     """Estimate cementation exponent m using Borai (1987) correlation.
 
     Borai, A.M. (1987), 'A New Correlation for Cementation Factor in Low-Porosity Reservoirs',
     SPE Formation Evaluation, 2(4), pp. 495–499.
 
+    Formulated for a = 1.0 in low-porosity carbonates:
     m = 2.2 - 0.035 / (phi + 0.042)
 
     Args:
         phi (np.ndarray or float): Total or effective porosity [fraction].
+        min_m (float): Lower clip bound. Default 1.0.
+        max_m (float): Upper clip bound. Default 3.5.
 
     Returns:
         np.ndarray or float: Cementation exponent m.
     """
     phi_arr = np.asarray(phi, dtype=float)
     m = 2.2 - 0.035 / (np.maximum(phi_arr, 1e-4) + 0.042)
-    return np.clip(m, 1.0, 3.5)
+    return np.clip(m, min_m, max_m)
 
 
-def estimate_m_shell_lucia(phi, min_m=1.0, max_m=3.5):
-    """Estimate cementation exponent m using the Shell / Lucia (1983) empirical correlation.
+def estimate_m_shell(phi, min_m=1.0, max_m=3.5):
+    """Estimate cementation exponent m using the Shell low-porosity carbonate formula.
 
-    Lucia, F.J. (1983), 'Petrophysical parameters estimated from visual descriptions of carbonate rocks:
-    A field classification of carbonate pore space', JPT, 35(3), pp. 629–637.
-    Widely referenced Shell empirical correlation for tight/carbonate reservoirs:
+    Widely referenced Shell empirical correlation for tight, unfractured carbonates
+    (formulated for a = 1.0):
     m = 1.87 + 0.019 / phi
 
     Args:
@@ -903,6 +925,135 @@ def estimate_m_shell_lucia(phi, min_m=1.0, max_m=3.5):
     return np.clip(m, min_m, max_m)
 
 
+def estimate_m_shell_lucia(phi, min_m=1.0, max_m=3.5):
+    """Backward-compatible alias for :func:`estimate_m_shell`."""
+    return estimate_m_shell(phi, min_m=min_m, max_m=max_m)
+
+
+def estimate_m_sethi(phi, c1=2.05, c2=1.0, min_m=1.0, max_m=3.5):
+    """Estimate cementation exponent m using Sethi (1979) variable-m relation for sandstones.
+
+    Sethi, D.K. (1979), 'Some Considerations About the Formation Resistivity Factor-Porosity
+    Relationships', SPWLA 20th Annual Logging Symposium.
+
+    Formulated for a = 1.0 across clean granular sandstones (compacted to soft sands):
+    m = 2.05 - phi  (numerically matches the Humble a=1 equivalent within +-0.01 over phi in [0.03, 0.38])
+
+    Args:
+        phi (np.ndarray or float): Total or effective porosity [fraction].
+        c1 (float): Zero-porosity intercept. Defaults to 2.05.
+        c2 (float): Porosity slope magnitude. Defaults to 1.0.
+        min_m (float): Lower clip bound. Default 1.0.
+        max_m (float): Upper clip bound. Default 3.5.
+
+    Returns:
+        np.ndarray or float: Cementation exponent m.
+    """
+    phi_arr = np.asarray(phi, dtype=float)
+    safe_phi = np.clip(phi_arr, 0.0, 0.65)
+    m = float(c1) - float(c2) * safe_phi
+    return np.clip(m, min_m, max_m)
+
+
+def estimate_m_humble(phi, a=0.62, m0=2.15, min_m=1.0, max_m=3.5):
+    """Estimate a = 1.0 equivalent cementation exponent m from the Winsauer/Humble formula.
+
+    Converts F = a * phi^(-m0) into an equivalent unit-tortuosity form F = phi^(-m(phi)):
+    m(phi) = m0 - ln(a) / ln(phi)
+
+    Defaults to the Humble sandstone parameters (a = 0.62, m0 = 2.15).
+
+    Args:
+        phi (np.ndarray or float): Total or effective porosity [fraction].
+        a (float): Tortuosity factor being absorbed into m(phi). Defaults to 0.62.
+        m0 (float): Base Humble cementation exponent. Defaults to 2.15.
+        min_m (float): Lower clip bound. Default 1.0.
+        max_m (float): Upper clip bound. Default 3.5.
+
+    Returns:
+        np.ndarray or float: Equivalent a = 1.0 cementation exponent m.
+    """
+    phi_arr = np.asarray(phi, dtype=float)
+    safe_phi = np.clip(phi_arr, 0.005, 0.65)
+    m = float(m0) - np.log(max(float(a), 1e-6)) / np.log(safe_phi)
+    return np.clip(m, min_m, max_m)
+
+
+def estimate_m_tixier(phi, a=0.81, m0=2.0, min_m=1.0, max_m=3.5):
+    """Estimate a = 1.0 equivalent cementation exponent m from the Tixier consolidated sandstone formula.
+
+    Converts F = 0.81 * phi^(-2.0) into an equivalent unit-tortuosity form:
+    m(phi) = 2.0 - ln(0.81) / ln(phi)
+
+    Args:
+        phi (np.ndarray or float): Total or effective porosity [fraction].
+        a (float): Tortuosity factor being absorbed into m(phi). Defaults to 0.81.
+        m0 (float): Base cementation exponent. Defaults to 2.0.
+        min_m (float): Lower clip bound. Default 1.0.
+        max_m (float): Upper clip bound. Default 3.5.
+
+    Returns:
+        np.ndarray or float: Equivalent a = 1.0 cementation exponent m.
+    """
+    return estimate_m_humble(phi, a=a, m0=m0, min_m=min_m, max_m=max_m)
+
+
+def estimate_m_unconsolidated(phi, c1=1.85, c2=0.8, min_m=1.0, max_m=3.5):
+    """Estimate cementation exponent m for unconsolidated / high-porosity loose sandstones.
+
+    Linear compaction trend (a = 1.0) calibrated for friable / unconsolidated sands
+    (m ~ 1.53–1.65 for phi = 0.25–0.40, rising smoothly toward 1.73 at phi = 0.15):
+    m = 1.85 - 0.8 * phi
+
+    Args:
+        phi (np.ndarray or float): Total or effective porosity [fraction].
+        c1 (float): Zero-porosity intercept. Defaults to 1.85.
+        c2 (float): Porosity slope magnitude. Defaults to 0.8.
+        min_m (float): Lower clip bound. Default 1.0.
+        max_m (float): Upper clip bound. Default 3.5.
+
+    Returns:
+        np.ndarray or float: Cementation exponent m.
+    """
+    return estimate_m_sethi(phi, c1=c1, c2=c2, min_m=min_m, max_m=max_m)
+
+
+def estimate_m_byrnes_cluff(
+    phi, salinity_ppm=35000.0, cap_m=1.95, min_m=1.0, max_m=3.5
+):
+    """Estimate cementation exponent m using Byrnes & Cluff (2009) tight gas sandstone correlation.
+
+    Byrnes, A.P., Cluff, R.M., & Webb, J.C. (2009), 'Analysis of Critical Permeability,
+    Capillary Pressure, and Electrical Properties for Mesaverde Tight Gas Sandstones'.
+
+    Models the drop in apparent m below ~10–12% porosity due to slot-like pores and surface
+    conductance in tight gas sandstones (formulated for a = 1.0), with smooth log-salinity
+    interpolation between the published 20,000 ppm (0.23 * ln(100*phi) + 1.25) and
+    200,000 ppm (0.16 * ln(100*phi) + 1.57) NaCl brine trends, capped at ``cap_m`` (~1.95)
+    at higher porosities where tight sandstones flatten out.
+
+    Args:
+        phi (np.ndarray or float): Total or effective porosity [fraction].
+        salinity_ppm (float): Formation water NaCl salinity [ppm]. Defaults to 35000.0.
+        cap_m (float): Upper plateau for moderate/high porosity. Defaults to 1.95.
+        min_m (float): Lower clip bound. Default 1.0.
+        max_m (float): Upper clip bound. Default 3.5.
+
+    Returns:
+        np.ndarray or float: Cementation exponent m.
+    """
+    phi_arr = np.asarray(phi, dtype=float)
+    safe_phi = np.maximum(phi_arr, 0.005)
+    sal = max(float(salinity_ppm) if salinity_ppm is not None else 35000.0, 100.0)
+    # Log-linear interpolation between 20,000 ppm (t=0) and 200,000 ppm (t=1)
+    t = float(np.clip((np.log10(sal) - np.log10(20000.0)) / 1.0, 0.0, 1.0))
+    slope_ln = 0.23 + (0.16 - 0.23) * t
+    intercept_1pct = 1.25 + (1.57 - 1.25) * t
+    m = slope_ln * np.log(100.0 * safe_phi) + intercept_1pct
+    m = np.minimum(m, float(cap_m))
+    return np.clip(m, min_m, max_m)
+
+
 def compute_continuous_m(
     phi,
     method="calibrated",
@@ -911,22 +1062,29 @@ def compute_continuous_m(
     default_m=2.0,
     min_m=1.0,
     max_m=3.5,
+    salinity_ppm=35000.0,
 ):
     """Compute continuous depth-by-depth cementation exponent m(phi).
 
     Supports:
       - 'calibrated': Linear regression trend from water-leg calibration: m = slope * phi + intercept
-      - 'borai': Borai (1987) correlation: m = 2.2 - 0.035 / (phi + 0.042)
-      - 'shell_lucia': Shell / Lucia (1983) correlation: m = 1.87 + 0.019 / phi
+      - 'sethi': Sethi (1979) / Humble Eq. general sandstone: m = 2.05 - phi (a = 1)
+      - 'humble': Winsauer/Humble a=1 equivalent: m = 2.15 - ln(0.62) / ln(phi) (a = 1)
+      - 'tixier': Tixier consolidated sandstone a=1 equivalent: m = 2.0 - ln(0.81) / ln(phi) (a = 1)
+      - 'unconsolidated': Unconsolidated / high-porosity loose sand: m = 1.85 - 0.8 * phi (a = 1)
+      - 'byrnes_cluff': Byrnes & Cluff (2009) tight gas sandstone (salinity-aware, a = 1)
+      - 'borai': Borai (1987) low-porosity carbonate: m = 2.2 - 0.035 / (phi + 0.042) (a = 1)
+      - 'shell' / 'shell_lucia': Shell tight carbonate formula: m = 1.87 + 0.019 / phi (a = 1)
 
     Args:
         phi (np.ndarray or float): Porosity [fraction].
-        method (str): 'calibrated', 'borai', or 'shell_lucia'.
+        method (str): Model identifier.
         slope (float, optional): Linear slope for 'calibrated'.
         intercept (float, optional): Linear intercept for 'calibrated'.
         default_m (float): Fallback scalar cementation exponent.
         min_m (float): Lower clip bound.
         max_m (float): Upper clip bound.
+        salinity_ppm (float): Water salinity [ppm] used by 'byrnes_cluff'. Defaults to 35000.0.
 
     Returns:
         np.ndarray: Continuous cementation exponent array.
@@ -934,9 +1092,21 @@ def compute_continuous_m(
     phi_arr = np.asarray(phi, dtype=float)
     meth = str(method or "calibrated").lower().strip()
     if meth == "borai":
-        return estimate_m_borai(phi_arr)
+        return estimate_m_borai(phi_arr, min_m=min_m, max_m=max_m)
     elif meth in ("shell_lucia", "shell", "lucia"):
-        return estimate_m_shell_lucia(phi_arr, min_m=min_m, max_m=max_m)
+        return estimate_m_shell(phi_arr, min_m=min_m, max_m=max_m)
+    elif meth == "sethi":
+        return estimate_m_sethi(phi_arr, min_m=min_m, max_m=max_m)
+    elif meth == "humble":
+        return estimate_m_humble(phi_arr, min_m=min_m, max_m=max_m)
+    elif meth == "tixier":
+        return estimate_m_tixier(phi_arr, min_m=min_m, max_m=max_m)
+    elif meth == "unconsolidated":
+        return estimate_m_unconsolidated(phi_arr, min_m=min_m, max_m=max_m)
+    elif meth == "byrnes_cluff":
+        return estimate_m_byrnes_cluff(
+            phi_arr, salinity_ppm=salinity_ppm, min_m=min_m, max_m=max_m
+        )
     else:
         s = float(slope) if slope is not None else 0.0
         ic = float(intercept) if intercept is not None else float(default_m)
@@ -1032,8 +1202,8 @@ def calibrate_water_leg_m(
             np.sqrt(a * rw_arr[diff_mask]) * diff[diff_mask]
         )
         valid_mask = diff_mask
-    elif method in ("shell_lucia", "shell", "lucia"):
-        calc_m = estimate_m_shell_lucia(phit_arr)
+    elif is_unit_a_continuous_m_model(method):
+        calc_m = compute_continuous_m(phit_arr, method=method)
     else:
         calc_m = estimate_m_borai(phit_arr)
 

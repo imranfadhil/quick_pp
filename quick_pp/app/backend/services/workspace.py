@@ -152,6 +152,7 @@ from quick_pp.saturation import (
     extract_fluid_contacts_and_limits,
     fit_swirr_correlation,
     indonesian_saturation,
+    is_unit_a_continuous_m_model,
     optimize_fwl,
     simandoux_saturation,
     swe_from_swt,
@@ -2704,7 +2705,13 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
     continuous_m_model: str = Field(
         "calibrated",
-        description="Continuous m model: 'calibrated' (water-leg fit), 'borai' (1987), or 'shell_lucia' (1983)",
+        description=(
+            "Continuous m model: 'calibrated' (water-leg fit), "
+            "'sethi' (1979 general sandstone), 'humble' (Winsauer/Humble a=1 eq.), "
+            "'tixier' (consolidated sandstone a=1 eq.), 'unconsolidated' (loose high-phi sand), "
+            "'byrnes_cluff' (2009 tight gas sand), 'borai' (1987 carbonate), "
+            "or 'shell' / 'shell_lucia' (Shell tight carbonate)"
+        ),
     )
     apply_continuous_m: bool = Field(
         False,
@@ -9145,8 +9152,14 @@ def workspace_saturation(
                 detail=f"Unsupported Qv estimation method: {req.qv_method}",
             )
 
-        # Determine continuous m if requested (water-leg calibrated, Borai, or Shell/Lucia)
+        # Determine continuous m if requested (water-leg calibrated or empirical sandstone/carbonate models)
         m_calc_s = pd.Series(float(req.m), index=df.index, dtype=float)
+        m_calc_phie_s = pd.Series(float(req.m), index=df.index, dtype=float)
+        enforce_unit_a = bool(
+            req.apply_continuous_m
+            and is_unit_a_continuous_m_model(req.continuous_m_model)
+        )
+        a_eff = 1.0 if enforce_unit_a else float(req.a)
         if req.apply_continuous_m and phit.notna().any():
             phi_raw = phit.to_numpy(dtype=float)
             m_calc_arr = compute_continuous_m(
@@ -9155,8 +9168,22 @@ def workspace_saturation(
                 slope=req.water_leg_slope,
                 intercept=req.water_leg_intercept,
                 default_m=float(req.m),
+                salinity_ppm=salinity_ppm,
             )
             m_calc_s = pd.Series(m_calc_arr, index=df.index, dtype=float)
+            if phie_eval.notna().any():
+                phie_raw = phie_eval.to_numpy(dtype=float)
+                m_calc_phie_arr = compute_continuous_m(
+                    phie_raw,
+                    method=req.continuous_m_model,
+                    slope=req.water_leg_slope,
+                    intercept=req.water_leg_intercept,
+                    default_m=float(req.m),
+                    salinity_ppm=salinity_ppm,
+                )
+                m_calc_phie_s = pd.Series(m_calc_phie_arr, index=df.index, dtype=float)
+            else:
+                m_calc_phie_s = m_calc_s
 
         # 3. Archie SWT (strictly depth-aligned)
         swt_archie_s = pd.Series(np.nan, index=df.index, dtype=float)
@@ -9178,7 +9205,7 @@ def workspace_saturation(
                 rt[archie_mask].to_numpy(dtype=float),
                 rw_s[archie_mask].to_numpy(dtype=float),
                 phit[archie_mask].to_numpy(dtype=float),
-                req.a,
+                a_eff,
                 m_archie_arg,
                 req.n,
             )
@@ -9220,7 +9247,7 @@ def workspace_saturation(
         swt_simandoux_s = pd.Series(np.nan, index=df.index, dtype=float)
         if shale_mask.any():
             m_sim_arg = (
-                m_calc_s[shale_mask].to_numpy(dtype=float)
+                m_calc_phie_s[shale_mask].to_numpy(dtype=float)
                 if req.apply_continuous_m
                 else float(req.m)
             )
@@ -9230,7 +9257,7 @@ def workspace_saturation(
                 phie_eval[shale_mask].to_numpy(dtype=float),
                 shale_volume[shale_mask].clip(0.0, 1.0).to_numpy(dtype=float),
                 float(req.rsh),
-                float(req.a),
+                a_eff,
                 m_sim_arg,
             )
             swe_simandoux = np.clip(
@@ -9258,7 +9285,7 @@ def workspace_saturation(
         swt_indonesian_s = pd.Series(np.nan, index=df.index, dtype=float)
         if indonesian_mask.any():
             m_ind_arg = (
-                m_calc_s[indonesian_mask].to_numpy(dtype=float)
+                m_calc_phie_s[indonesian_mask].to_numpy(dtype=float)
                 if req.apply_continuous_m
                 else float(req.m)
             )
@@ -9268,7 +9295,7 @@ def workspace_saturation(
                 phie_eval[indonesian_mask].to_numpy(dtype=float),
                 shale_volume[indonesian_mask].clip(0.0, 1.0).to_numpy(dtype=float),
                 np.full(int(indonesian_mask.sum()), float(req.rsh), dtype=float),
-                float(req.a),
+                a_eff,
                 m_ind_arg,
                 float(req.n),
             )
@@ -9294,7 +9321,7 @@ def workspace_saturation(
                 rt[dual_water_mask].to_numpy(dtype=float),
                 rw_s[dual_water_mask].to_numpy(dtype=float),
                 phit[dual_water_mask].to_numpy(dtype=float),
-                float(req.a),
+                a_eff,
                 m_dw_arg,
                 float(req.n),
                 float(req.swb),
@@ -9372,6 +9399,11 @@ def workspace_saturation(
         primary_swe = swe_curves[req.method.lower()]
         effective_basis = resolved_sat_basis == "effective"
         sat_warnings: List[str] = []
+        if enforce_unit_a and abs(float(req.a) - 1.0) > 1e-3:
+            sat_warnings.append(
+                f"Continuous empirical m(phi) model '{req.continuous_m_model}' is formulated for "
+                f"a = 1.0; enforced a = 1.0 (instead of a = {float(req.a):.2f}) to avoid double-counting tortuosity."
+            )
         if req.method.lower() == "dual_water":
             swb_curve = (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(
                 0.0, 1.0

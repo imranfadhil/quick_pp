@@ -769,9 +769,10 @@
 						Solves for Total Water Saturation (SWT) and Effective Water Saturation (SWE) via
 						Archie, Waxman-Smits (Qv from CEC, Juhasz Qvn, or crossplot), Simandoux,
 						Indonesian, or Dual Water models (with optional Thomas-Stieber RSAND_TS tensor
-						inputs). Supports water-leg m calibration, continuous empirical m(φ) models (Borai,
-						Shell/Lucia), gravity-segregated reservoir fluid typing, and well-scoped manual
-						overrides.
+						inputs). Supports water-leg m calibration, continuous empirical m(φ) models for
+						sandstones (Sethi/Humble Eq., Tixier, Unconsolidated, Byrnes &amp; Cluff tight gas)
+						and carbonates (Borai, Shell), gravity-segregated reservoir fluid typing, and
+						well-scoped manual overrides.
 					</p>
 
 					<div
@@ -788,7 +789,7 @@
 							Waxman-Smits: 1 / Rt = (φ_t^m* · Swt^n* / a*) · (1 / Rw + B · Qv / Swt)<br />
 							Simandoux: 1 / Rt = (V_sh / R_sh)·Sw + (φ_e^m / (a·Rw))·Sw^n<br />
 							Indonesian: 1 / √Rt = [√(V_sh^(2 - V_sh) / R_sh) + √(φ_e^m / (a·Rw))] · Sw^(n/2)<br />
-							Water-Leg m &amp; Borai (1987): m = ln(Rw / Rt) / ln(φ_t) &nbsp;|&nbsp; m = 2.2 - 0.035 / (φ_t + 0.042)<br />
+							Water-Leg m: m = ln(a·Rw / Rt) / ln(φ) &nbsp;|&nbsp; Sethi (1979): m = 2.05 − φ &nbsp;|&nbsp; Borai (1987): m = 2.2 − 0.035 / (φ + 0.042)<br />
 							Basis: φ_t · (1 − Swt) = φ_e · (1 − Swe) &nbsp;|&nbsp; Swb = 1 − φ_e / φ_t &nbsp;|&nbsp; Swe = (Swt − Swb) / (1 − Swb)
 						</div>
 					</div>
