@@ -1158,7 +1158,7 @@
 							}}
 							class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
 						>
-							Account Security & Password
+							Account Profile & Security
 						</button>
 
 						<div class="my-1 border-t border-[var(--border-hairline)]"></div>

@@ -146,6 +146,16 @@ class AuthState {
 		await goto('/login');
 	}
 
+	async updateOwnProfile(fullName: string): Promise<{ user: AuthUser; message?: string }> {
+		const res = await patchJson<{ user: AuthUser; message?: string }>('/quick_pp/auth/me', {
+			full_name: fullName.trim()
+		});
+		if (res?.user) {
+			this.user = res.user;
+		}
+		return res;
+	}
+
 	getProjectRole(projectId: string | number | null): 'admin' | 'editor' | 'viewer' {
 		if (!this.user) return 'viewer';
 		if (this.user.role === 'admin') return 'admin';

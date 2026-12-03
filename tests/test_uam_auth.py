@@ -190,6 +190,20 @@ def test_cognito_uam_full_lifecycle(uam_client):
     r_forbidden = client.get("/quick_pp/uam/users", headers=user_headers)
     assert r_forbidden.status_code == 403
 
+    # Standard user can update their own full_name via PATCH /quick_pp/auth/me
+    r_prof = client.patch(
+        "/quick_pp/auth/me",
+        headers=user_headers,
+        json={"full_name": "  Senior Field Geologist  "},
+    )
+    assert r_prof.status_code == 200
+    assert r_prof.json()["user"]["full_name"] == "Senior Field Geologist"
+    assert r_prof.json()["user"]["username"] == "geologist1"
+
+    r_me_after = client.get("/quick_pp/auth/me", headers=user_headers)
+    assert r_me_after.status_code == 200
+    assert r_me_after.json()["user"]["full_name"] == "Senior Field Geologist"
+
     # 10. Admin can reset user MFA, disable user, and view audit logs
     r_reset_mfa = client.post(
         f"/quick_pp/uam/users/{invited_user_id}/reset-mfa", headers=admin_headers
@@ -213,5 +227,23 @@ def test_cognito_uam_full_lifecycle(uam_client):
     # Audit log has recorded events
     r_audit = client.get("/quick_pp/uam/audit-logs", headers=admin_headers)
     assert r_audit.status_code == 200
-    assert len(r_audit.json()["logs"]) >= 5
+    audit_logs = r_audit.json()["logs"]
+    assert len(audit_logs) >= 5
+    assert any(
+        log["action"] == "PROF_UPD"
+        and log["changes"].get("full_name") == "Senior Field Geologist"
+        for log in audit_logs
+    )
 
+
+def test_patch_auth_me_requires_auth_and_blocks_demo_mode(uam_client, monkeypatch):
+    client, _, _ = uam_client
+
+    # Unauthenticated request is rejected
+    r_unauth = client.patch("/quick_pp/auth/me", json={"full_name": "Should Fail"})
+    assert r_unauth.status_code == 401
+
+    # Demo mode rejects self-service profile edits
+    monkeypatch.setenv("QPP_DEMO_MODE", "true")
+    r_demo = client.patch("/quick_pp/auth/me", json={"full_name": "Demo Override"})
+    assert r_demo.status_code == 403

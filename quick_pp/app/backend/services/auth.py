@@ -55,27 +55,41 @@ router = APIRouter(tags=["Authentication & UAM"])
 
 class LoginRequest(BaseModel):
     username: str = Field(..., description="Username or email address")
-    password: Optional[str] = Field(None, description="User password or temporary password")
+    password: Optional[str] = Field(
+        None, description="User password or temporary password"
+    )
     invite_token: Optional[str] = Field(
         None, description="Optional one-time invite token from invitation URL"
     )
 
 
 class NewPasswordChallengeRequest(BaseModel):
-    challenge_token: str = Field(..., description="Challenge token from NEW_PASSWORD_REQUIRED")
+    challenge_token: str = Field(
+        ..., description="Challenge token from NEW_PASSWORD_REQUIRED"
+    )
     new_password: str = Field(..., description="New permanent password")
     full_name: Optional[str] = Field(None, description="Optional user full name")
 
 
 class MfaVerifyChallengeRequest(BaseModel):
-    challenge_token: str = Field(..., description="Challenge token from MFA_SETUP or SOFTWARE_TOKEN_MFA")
+    challenge_token: str = Field(
+        ..., description="Challenge token from MFA_SETUP or SOFTWARE_TOKEN_MFA"
+    )
     totp_code: str = Field(..., description="6-digit code from Authenticator app")
 
 
 class ChangeOwnPasswordRequest(BaseModel):
     current_password: str
     new_password: str
-    totp_code: str = Field(..., description="6-digit MFA code to confirm password change")
+    totp_code: str = Field(
+        ..., description="6-digit MFA code to confirm password change"
+    )
+
+
+class UpdateOwnProfileRequest(BaseModel):
+    full_name: str = Field(
+        ..., max_length=255, description="User full name / display name"
+    )
 
 
 class ProjectRoleAssignment(BaseModel):
@@ -90,7 +104,9 @@ class AdminInviteUserRequest(BaseModel):
     role: str = Field("user", description="Global role: 'user' or 'admin'")
     project_assignments: List[ProjectRoleAssignment] = Field(default_factory=list)
     custom_temp_password: Optional[str] = Field(None)
-    base_url: Optional[str] = Field(None, description="Frontend origin URL for building invite link")
+    base_url: Optional[str] = Field(
+        None, description="Frontend origin URL for building invite link"
+    )
 
 
 class AdminUpdateUserRequest(BaseModel):
@@ -156,7 +172,9 @@ def _build_mfa_setup_payload(session, user: db_models.User) -> Dict[str, Any]:
     }
 
 
-def _build_invite_url(request: Request, base_url: Optional[str], username: str, invite_token: str) -> str:
+def _build_invite_url(
+    request: Request, base_url: Optional[str], username: str, invite_token: str
+) -> str:
     origin = (
         (base_url or "").strip().rstrip("/")
         or os.environ.get("PUBLIC_URL", "").strip().rstrip("/")
@@ -195,7 +213,9 @@ def auth_bootstrap_status():
         )
         return {
             "is_first_run": is_first_run,
-            "admin_username": admin_user.username if is_first_run and admin_user else None,
+            "admin_username": admin_user.username
+            if is_first_run and admin_user
+            else None,
             "default_password_hint": (
                 "QuickPP@Admin2026! (or QPP_ADMIN_PASSWORD in .env)"
                 if is_first_run
@@ -283,7 +303,11 @@ def auth_login(req: LoginRequest):
             }
 
         # Challenge 2: MFA not yet configured -> MFA_SETUP
-        if user.status == "MFA_SETUP_REQUIRED" or not user.mfa_enabled or not user.mfa_secret:
+        if (
+            user.status == "MFA_SETUP_REQUIRED"
+            or not user.mfa_enabled
+            or not user.mfa_secret
+        ):
             return _build_mfa_setup_payload(session, user)
 
         # Challenge 3: Standard MFA verification -> SOFTWARE_TOKEN_MFA
@@ -499,6 +523,47 @@ def auth_me(current_user: Dict[str, Any] = Depends(get_current_user)):
     return {"user": current_user, "version": __version__}
 
 
+@router.patch("/auth/me", summary="Update current authenticated user profile")
+def auth_update_me(
+    req: UpdateOwnProfileRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Allow an authenticated user to update their own display name (`full_name`)."""
+    if is_demo_mode():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Profile editing is disabled in public demo mode.",
+        )
+
+    new_full_name = req.full_name.strip()
+    with get_db() as session:
+        user = session.get(db_models.User, int(current_user["user_id"]))
+        if not user:
+            raise HTTPException(status_code=404, detail="User not found")
+
+        old_full_name = user.full_name or ""
+        user.full_name = new_full_name
+        session.add(user)
+        session.flush()
+
+        record_audit_event(
+            session,
+            user_id=user.user_id,
+            action="PROF_UPD",
+            table_name="users",
+            record_id=str(user.user_id),
+            changes={
+                "by": "self",
+                "old_full_name": old_full_name,
+                "full_name": new_full_name,
+            },
+        )
+        return {
+            "user": serialize_user(user, session=session),
+            "message": "Profile updated successfully.",
+        }
+
+
 @router.post("/auth/logout", summary="Sign out and clear session cookie")
 def auth_logout(request: Request, response: Response):
     """Clear authentication cookie."""
@@ -506,7 +571,9 @@ def auth_logout(request: Request, response: Response):
     return {"status": "LOGGED_OUT"}
 
 
-@router.post("/auth/change-password", summary="Change own password with MFA verification")
+@router.post(
+    "/auth/change-password", summary="Change own password with MFA verification"
+)
 def auth_change_own_password(
     req: ChangeOwnPasswordRequest,
     current_user: Dict[str, Any] = Depends(get_current_user),
@@ -522,7 +589,9 @@ def auth_change_own_password(
             raise HTTPException(status_code=404, detail="User not found")
 
         if not verify_password(req.current_password, user.hashed_password):
-            raise HTTPException(status_code=400, detail="Current password is incorrect.")
+            raise HTTPException(
+                status_code=400, detail="Current password is incorrect."
+            )
 
         if not user.mfa_secret or not verify_totp_code(user.mfa_secret, req.totp_code):
             raise HTTPException(status_code=400, detail="Invalid 6-digit MFA code.")
@@ -561,7 +630,10 @@ def uam_list_users(admin: Dict[str, Any] = Depends(require_admin)):
         }
 
 
-@router.post("/uam/users/invite", summary="Invite a new user with temporary password & invite link (Admin only)")
+@router.post(
+    "/uam/users/invite",
+    summary="Invite a new user with temporary password & invite link (Admin only)",
+)
 def uam_invite_user(
     req: AdminInviteUserRequest,
     request: Request,
@@ -583,7 +655,8 @@ def uam_invite_user(
     if not ok:
         raise HTTPException(
             status_code=400,
-            detail="Temporary password does not meet policy: " + " ".join(policy_errors),
+            detail="Temporary password does not meet policy: "
+            + " ".join(policy_errors),
         )
 
     with get_db() as session:
@@ -786,10 +859,13 @@ def uam_update_user(
         if req.role is not None:
             new_role = req.role.strip().lower()
             if new_role not in ("user", "admin"):
-                raise HTTPException(status_code=400, detail="Role must be 'user' or 'admin'")
+                raise HTTPException(
+                    status_code=400, detail="Role must be 'user' or 'admin'"
+                )
             if is_self and new_role != "admin":
                 raise HTTPException(
-                    status_code=400, detail="You cannot demote your own administrator account."
+                    status_code=400,
+                    detail="You cannot demote your own administrator account.",
                 )
             user.role = new_role
             changes["role"] = new_role
@@ -797,7 +873,8 @@ def uam_update_user(
         if req.is_active is not None:
             if is_self and not req.is_active:
                 raise HTTPException(
-                    status_code=400, detail="You cannot disable your own administrator account."
+                    status_code=400,
+                    detail="You cannot disable your own administrator account.",
                 )
             user.is_active = 1 if req.is_active else 0
             if not req.is_active:
@@ -823,7 +900,9 @@ def uam_update_user(
             session.flush()
 
             for pa in req.project_assignments:
-                p_role = pa.role if pa.role in ("viewer", "editor", "admin") else "viewer"
+                p_role = (
+                    pa.role if pa.role in ("viewer", "editor", "admin") else "viewer"
+                )
                 if session.get(db_models.Project, pa.project_id):
                     session.add(
                         db_models.ProjectMember(
@@ -832,7 +911,9 @@ def uam_update_user(
                             role=p_role,
                         )
                     )
-            changes["project_assignments"] = [pa.model_dump() for pa in req.project_assignments]
+            changes["project_assignments"] = [
+                pa.model_dump() for pa in req.project_assignments
+            ]
 
         session.add(user)
         session.flush()
@@ -926,7 +1007,8 @@ def uam_upsert_project_member(
     """Assign or update a user's project role ('viewer', 'editor', 'admin')."""
     if req.role not in ("viewer", "editor", "admin"):
         raise HTTPException(
-            status_code=400, detail="Project role must be 'viewer', 'editor', or 'admin'"
+            status_code=400,
+            detail="Project role must be 'viewer', 'editor', or 'admin'",
         )
     with get_db() as session:
         proj = session.get(db_models.Project, project_id)
@@ -953,7 +1035,12 @@ def uam_upsert_project_member(
             record_id=f"{project_id}:{req.user_id}",
             changes={"username": user.username, "project": proj.name, "role": req.role},
         )
-        return {"message": "Project member updated", "project_id": project_id, "user_id": req.user_id, "role": req.role}
+        return {
+            "message": "Project member updated",
+            "project_id": project_id,
+            "user_id": req.user_id,
+            "role": req.role,
+        }
 
 
 @router.delete(
@@ -974,7 +1061,9 @@ def uam_remove_project_member(
         return {"message": "Member removed from project"}
 
 
-@router.get("/uam/audit-logs", summary="Get recent security and UAM audit events (Admin only)")
+@router.get(
+    "/uam/audit-logs", summary="Get recent security and UAM audit events (Admin only)"
+)
 def uam_list_audit_logs(
     limit: int = Query(50, ge=1, le=200),
     admin: Dict[str, Any] = Depends(require_admin),
@@ -1005,4 +1094,3 @@ def uam_list_audit_logs(
                 for log_row, uname in rows
             ]
         }
-
