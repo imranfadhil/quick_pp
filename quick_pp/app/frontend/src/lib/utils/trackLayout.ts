@@ -152,3 +152,23 @@ export function buildCaliBsFillSeries(
 
 	return { y, bsX, washoutX, mudcakeX, hasWashout, hasMudcake };
 }
+
+export type RhobScalePreset = 'standard' | 'unconsolidated';
+
+export const RHOB_SCALES: Record<RhobScalePreset, { min: number; max: number; label: string }> = {
+	standard: { min: 1.95, max: 2.95, label: 'Standard (1.95–2.95 g/cc)' },
+	unconsolidated: { min: 1.85, max: 2.85, label: 'Unconsolidated Sandstone (1.85–2.85 g/cc)' }
+};
+
+/**
+ * Map a bulk density value (g/cc) onto Track 3's NPHI axis [0.45 -> -0.15 v/v]
+ * using the selected RHOB scale preset.
+ */
+export function rhobToTrack3X(
+	valGcc: number | null | undefined,
+	scale: RhobScalePreset = 'standard'
+): number | null {
+	if (valGcc === null || valGcc === undefined || !Number.isFinite(valGcc)) return null;
+	const { min, max } = RHOB_SCALES[scale];
+	return 0.45 - ((valGcc - min) / (max - min)) * 0.6;
+}

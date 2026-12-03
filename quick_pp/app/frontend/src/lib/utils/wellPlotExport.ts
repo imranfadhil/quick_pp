@@ -1035,6 +1035,7 @@ export function buildExportHeaderBlock(opts: {
 	const block = document.createElement('div');
 	block.style.cssText = `width:${width}px;background:#fff;box-sizing:border-box;`;
 	const clone = headerEl.cloneNode(true) as HTMLElement;
+	clone.querySelectorAll('[data-export-hide]').forEach((el) => el.remove());
 	clone.style.paddingLeft = `${gutterWidth}px`;
 	clone.style.paddingRight = `${rightPad}px`;
 	const gutterCell = clone.firstElementChild as HTMLElement | null;

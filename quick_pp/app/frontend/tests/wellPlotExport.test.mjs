@@ -453,3 +453,28 @@ test('LogTrackCanvas SSR renders PERF/DST rail when perforations exist and colla
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
 	}
 });
+
+test('rhobToTrack3X maps Standard (1.95-2.95) and Unconsolidated Sandstone (1.85-2.85) scales onto Track 3', async () => {
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const { rhobToTrack3X } = await server.ssrLoadModule('/src/lib/utils/trackLayout.ts');
+		const near = (a, b) => Math.abs(a - b) < 1e-9;
+
+		// Standard 1.95..2.95 -> NPHI 0.45..-0.15
+		assert.ok(near(rhobToTrack3X(1.95, 'standard'), 0.45));
+		assert.ok(near(rhobToTrack3X(2.95, 'standard'), -0.15));
+		assert.ok(near(rhobToTrack3X(2.70, 'standard'), 0.0));
+
+		// Unconsolidated sandstone 1.85..2.85 -> NPHI 0.45..-0.15
+		assert.ok(near(rhobToTrack3X(1.85, 'unconsolidated'), 0.45));
+		assert.ok(near(rhobToTrack3X(2.85, 'unconsolidated'), -0.15));
+		// Quartz matrix (2.65 g/cc) aligns with limestone-calibrated NPHI = -0.03 v/v
+		assert.ok(near(rhobToTrack3X(2.65, 'unconsolidated'), -0.03));
+		assert.equal(rhobToTrack3X(null, 'unconsolidated'), null);
+	} finally {
+		await server.close();
+	}
+});

@@ -28,9 +28,12 @@
 	} from '$lib/utils/mobility';
 	import {
 		POROSITY_TRACK_RANGE,
+		RHOB_SCALES,
 		TRACK_LAYOUT,
 		buildCaliBsFillSeries,
-		caliInToTrack1X
+		caliInToTrack1X,
+		rhobToTrack3X,
+		type RhobScalePreset
 	} from '$lib/utils/trackLayout';
 	import WellPlotExportPanel from './WellPlotExportPanel.svelte';
 	import quickPpLogo from '$lib/assets/logo.png';
@@ -293,6 +296,11 @@
 	let showFluidInPore = $state(true);
 	let showEnvCorrections = $state(true);
 	let showMobility = $state(true);
+	let rhobScale = $state<RhobScalePreset>('standard');
+	let activeRhobScale = $derived(RHOB_SCALES[rhobScale]);
+	function toggleRhobScale() {
+		rhobScale = rhobScale === 'standard' ? 'unconsolidated' : 'standard';
+	}
 	let showInspectionLine = $state(false);
 	let isInspectionLocked = $state(false);
 	let lockedDepth = $state<number | null>(null);
@@ -2050,9 +2058,7 @@
 				}
 			}
 		}
-		const rhobAsNphi = rhob.map((r) =>
-			r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
-		);
+		const rhobAsNphi = rhob.map((r) => rhobToTrack3X(r, rhobScale));
 		const dtcAsNphi = dtc.map((v) =>
 			v !== null && v > 0 ? 0.45 - ((140 - v) / (140 - 40)) * 0.6 : null
 		);
@@ -2219,9 +2225,7 @@
 			});
 		}
 		if (showEnvCorrections && rhobEnvCorr.some((v) => v !== null)) {
-			const rhobEnvAsNphi = rhobEnvCorr.map((r) =>
-				r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
-			);
+			const rhobEnvAsNphi = rhobEnvCorr.map((r) => rhobToTrack3X(r, rhobScale));
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
@@ -2242,9 +2246,7 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'RHOB_ENH',
-				x: rhobEnhDec.map((r) =>
-					r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
-				),
+				x: rhobEnhDec.map((r) => rhobToTrack3X(r, rhobScale)),
 				customdata: rhobEnhDec,
 				y: svgDepth,
 				xaxis: 'x3',
@@ -2289,9 +2291,7 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'RHOB_HC',
-					x: rhobHcDec.map((r) =>
-						r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
-					),
+					x: rhobHcDec.map((r) => rhobToTrack3X(r, rhobScale)),
 					customdata: rhobHcDec,
 					y: svgDepth,
 					xaxis: 'x3',
@@ -2315,9 +2315,7 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'RHOB_SYN',
-					x: rhobSynDec.map((r) =>
-						r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
-					),
+					x: rhobSynDec.map((r) => rhobToTrack3X(r, rhobScale)),
 					customdata: rhobSynDec,
 					y: svgDepth,
 					xaxis: 'x3',
@@ -2331,9 +2329,7 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'RHOB_DEN_CORR',
-				x: rhobDenDec.map((r) =>
-					r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
-				),
+				x: rhobDenDec.map((r) => rhobToTrack3X(r, rhobScale)),
 				customdata: rhobDenDec,
 				y: svgDepth,
 				xaxis: 'x3',
@@ -3708,6 +3704,7 @@
 			tops,
 			perforations,
 			showDtc,
+			rhobScale,
 			showSpectralGr,
 			showSp,
 			spTrackRange,
@@ -5236,21 +5233,33 @@
 				style="left: {TRACK_LAYOUT.porLogs.left}%; width: {TRACK_LAYOUT.porLogs.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
-				<!-- Row 1: RHOB (1.95 -> 2.95 g/cc, increases left to right, solid red) -->
-				<div class="flex flex-col">
+				<!-- Row 1: RHOB (clickable scale toggle: Standard 1.95–2.95 ↔ Unconsolidated Sandstone 1.85–2.85 g/cc) -->
+				<button
+					type="button"
+					onclick={toggleRhobScale}
+					title="RHOB scale: {activeRhobScale.label}. Click to toggle between Standard (1.95–2.95) and Unconsolidated Sandstone (1.85–2.85 g/cc)."
+					class="group -mx-0.5 flex w-[calc(100%+4px)] cursor-pointer flex-col rounded-2xs px-0.5 text-left transition-colors hover:bg-red-50/80"
+				>
 					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+						class="mono-num flex w-full items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
 						style="color: {PETRO_COLORS.rhob}"
 					>
-						<span>1.95</span>
-						<span class="font-sans text-[8px] font-bold">RHOB (g/cc) ►</span>
-						<span>2.95</span>
+						<span>{activeRhobScale.min.toFixed(2)}</span>
+						<span class="inline-flex items-center gap-0.5 font-sans text-[8px] font-bold">
+							<span>RHOB (g/cc) ►</span>
+							<span
+								data-export-hide
+								class="text-[7px] font-normal opacity-55 transition-opacity group-hover:opacity-100"
+								>⇄</span
+							>
+						</span>
+						<span>{activeRhobScale.max.toFixed(2)}</span>
 					</div>
 					<div
 						class="mt-[1px] h-[1.5px] w-full"
 						style="background: {PETRO_COLORS.rhob}"
 					></div>
-				</div>
+				</button>
 
 				<!-- Row 2: NPHI (0.45 <- -0.15 v/v, increases right to left, dashed blue) -->
 				<div class="flex flex-col">
