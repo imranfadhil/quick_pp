@@ -44,6 +44,39 @@ export const TRACK_LAYOUT_WITH_FPT = {
 export type TrackKey = keyof typeof TRACK_LAYOUT;
 export type TrackKeyWithFpt = keyof typeof TRACK_LAYOUT_WITH_FPT;
 
+/**
+ * 9-track layout appending the Mud Gas (Haworth) fluid-type track directly beside Track 8 (SAT).
+ * Widths: 12.1 + 12.1 + 12.1 + 11.7 + 10.7 + 12.1 + 5.0 + 11.2 + 6.6 = 93.6%, plus 8 x 0.8% gaps = 6.4% -> 100.0%.
+ */
+export const TRACK_LAYOUT_WITH_MUD_GAS = {
+	gr: { left: 0, width: 12.1, domain: [0, 0.121] },
+	res: { left: 12.9, width: 12.1, domain: [0.129, 0.25] },
+	porLogs: { left: 25.8, width: 12.1, domain: [0.258, 0.379] },
+	litho: { left: 38.7, width: 11.7, domain: [0.387, 0.504] },
+	porosity: { left: 51.2, width: 10.7, domain: [0.512, 0.619] },
+	perm: { left: 62.7, width: 12.1, domain: [0.627, 0.748] },
+	drt: { left: 75.6, width: 5.0, domain: [0.756, 0.806] },
+	sat: { left: 81.4, width: 11.2, domain: [0.814, 0.926] },
+	mudGas: { left: 93.4, width: 6.6, domain: [0.934, 1] }
+} as const satisfies Record<string, TrackLayoutEntry>;
+
+/**
+ * 10-track layout with both FPT (next to PERM) and Mud Gas (next to SAT).
+ * Widths: 10.8 + 10.8 + 10.8 + 10.4 + 9.6 + 10.4 + 11.2 + 4.5 + 9.4 + 5.8 = 93.7%, plus 9 x 0.7% gaps = 6.3% -> 100.0%.
+ */
+export const TRACK_LAYOUT_WITH_FPT_AND_MUD_GAS = {
+	gr: { left: 0, width: 10.8, domain: [0, 0.108] },
+	res: { left: 11.5, width: 10.8, domain: [0.115, 0.223] },
+	porLogs: { left: 23.0, width: 10.8, domain: [0.23, 0.338] },
+	litho: { left: 34.5, width: 10.4, domain: [0.345, 0.449] },
+	porosity: { left: 45.6, width: 9.6, domain: [0.456, 0.552] },
+	perm: { left: 55.9, width: 10.4, domain: [0.559, 0.663] },
+	fpt: { left: 67.0, width: 11.2, domain: [0.67, 0.782] },
+	drt: { left: 78.9, width: 4.5, domain: [0.789, 0.834] },
+	sat: { left: 84.1, width: 9.4, domain: [0.841, 0.935] },
+	mudGas: { left: 94.2, width: 5.8, domain: [0.942, 1] }
+} as const satisfies Record<string, TrackLayoutEntry>;
+
 export interface ActiveTrackLayout {
 	gr: TrackLayoutEntry;
 	res: TrackLayoutEntry;
@@ -54,13 +87,20 @@ export interface ActiveTrackLayout {
 	fpt: TrackLayoutEntry | null;
 	drt: TrackLayoutEntry;
 	sat: TrackLayoutEntry;
+	mudGas: TrackLayoutEntry | null;
 }
 
-export function getTrackLayout(showFpt: boolean): ActiveTrackLayout {
-	if (!showFpt) {
-		return { ...TRACK_LAYOUT, fpt: null };
+export function getTrackLayout(showFpt: boolean, showMudGas = false): ActiveTrackLayout {
+	if (showFpt && showMudGas) {
+		return { ...TRACK_LAYOUT_WITH_FPT_AND_MUD_GAS };
 	}
-	return { ...TRACK_LAYOUT_WITH_FPT };
+	if (showMudGas) {
+		return { ...TRACK_LAYOUT_WITH_MUD_GAS, fpt: null };
+	}
+	if (showFpt) {
+		return { ...TRACK_LAYOUT_WITH_FPT, mudGas: null };
+	}
+	return { ...TRACK_LAYOUT, fpt: null, mudGas: null };
 }
 
 /**

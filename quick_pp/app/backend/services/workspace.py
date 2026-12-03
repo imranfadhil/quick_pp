@@ -10541,7 +10541,6 @@ def workspace_saturation(
 
         norm_mg_source = str(req.mud_gas_source or "auto").strip().lower()
         has_log_gas_core = {"C1", "C2", "C3"}.issubset(detected_gas_keys)
-        used_ancillary_mud_gas = False
         norm_ft_method = (req.fluid_typing_method or "neutron_density").lower().strip()
 
         if norm_ft_method == "mud_gas" and (
@@ -10566,7 +10565,6 @@ def workspace_saturation(
                     fluid_in_df[g_col] = g_ser
                     detected_gas_keys.add(g_col)
                 if {"C1", "C2", "C3"}.issubset(detected_gas_keys):
-                    used_ancillary_mud_gas = True
                     sat_warnings.append(
                         f"Using {len(anc_peaks)} discrete ancillary mud-gas peak(s) "
                         f"(±{float(req.mud_gas_peak_window_m or 5.0):.1f} m window for point peaks)."

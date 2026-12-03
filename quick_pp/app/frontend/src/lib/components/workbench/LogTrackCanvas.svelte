@@ -48,6 +48,17 @@
 		type FptOverlayScope,
 		type FptTrackMode
 	} from '$lib/utils/fptLogTrack';
+	import {
+		computeHaworthGasAnalysis,
+		extractCurveUnitsFromHeader,
+		HAWORTH_CLASSES,
+		resolveMudGasCurves
+	} from '$lib/utils/mudGas';
+	import {
+		buildMudGasTrackPlotItems,
+		lookupMudGasAtCursorDepth,
+		type MudGasTrackMode
+	} from '$lib/utils/mudGasLogTrack';
 	import WellPlotExportPanel from './WellPlotExportPanel.svelte';
 	import quickPpLogo from '$lib/assets/logo.png';
 	import { authState } from '$lib/state/auth.svelte';
@@ -341,7 +352,36 @@
 			(wellData.pressureTests.length > 0 ||
 				(fptOverlayScope === 'field' && (fptOverlayResult?.points?.length ?? 0) > 0))
 	);
-	let trackLayout = $derived(getTrackLayout(fptTrackVisible));
+
+	// Conditional Mud Gas (Haworth 1985) track beside Saturation (auto-shown when C1-C3 logs or PDF peaks exist)
+	let showMudGasTrack = $state(true);
+	let mudGasTrackMode = $state<MudGasTrackMode>('flag');
+	let mudGasCurveUnits = $derived.by(() => extractCurveUnitsFromHeader(wellData.header));
+	let mudGasDetection = $derived.by(() =>
+		resolveMudGasCurves(wellData.curves, mudGasCurveUnits)
+	);
+	let hasAncillaryMudGasPeaks = $derived(
+		(wellData.mudGasPeaks || []).some(
+			(p) => Number.isFinite(p.depth) && p.c1 != null && p.c2 != null && p.c3 != null
+		)
+	);
+	let hasAnyMudGas = $derived(mudGasDetection.available || hasAncillaryMudGasPeaks);
+	let mudGasTrackVisible = $derived(showMudGasTrack && hasAnyMudGas);
+	let mudGasAnalysis = $derived.by(() => {
+		if (!mudGasDetection.available) return null;
+		return computeHaworthGasAnalysis(wellData.curves, wellData.visibleIndices, {
+			minTotalGas: workbench.saturationParams.mudGasMinTotal ?? 0,
+			curveUnits: mudGasCurveUnits
+		});
+	});
+	let hasObmHoleSection = $derived(
+		(wellData.holeSections || []).some((sec) => {
+			const mt = String(sec.mud_type ?? '').trim().toUpperCase();
+			return mt === 'OBM' || mt === 'SBM';
+		})
+	);
+
+	let trackLayout = $derived(getTrackLayout(fptTrackVisible, mudGasTrackVisible));
 
 	let fptOverlaySeq = 0;
 	$effect(() => {
@@ -3617,6 +3657,27 @@
 			};
 		}
 
+		// Track 10 (xaxis10): Mud Gas (Haworth 1985) Fluid Type & Wh/Bh track beside Track 8 (SAT)
+		let mudGasAxisConfig: any = null;
+		if (mudGasTrackVisible && trackLayout.mudGas) {
+			const mgBuild = buildMudGasTrackPlotItems({
+				analysis: mudGasAnalysis,
+				ancillaryPeaks: wellData.mudGasPeaks || [],
+				mode: mudGasTrackMode,
+				depthIndex: effectiveDepthIndex,
+				minTotalGas: workbench.saturationParams.mudGasMinTotal ?? 0,
+				mdToTvdss,
+				formatDepth: (depthM) => formatLogDepth(depthM, 1)
+			});
+			traces.push(...mgBuild.traces);
+			shapes.push(...mgBuild.shapes);
+			mudGasAxisConfig = {
+				...axisCommon,
+				...mgBuild.axisConfig,
+				domain: trackLayout.mudGas.domain
+			};
+		}
+
 		const layout: any = {
 			autosize: true,
 			margin: { l: depthGutterWidth, r: 8, t: 6, b: 8, autoexpand: false },
@@ -3709,7 +3770,8 @@
 				range: [1, 0],
 				dtick: 0.25
 			},
-			...(fptAxisConfig ? { xaxis9: fptAxisConfig } : {})
+			...(fptAxisConfig ? { xaxis9: fptAxisConfig } : {}),
+			...(mudGasAxisConfig ? { xaxis10: mudGasAxisConfig } : {})
 		};
 
 		return { traces, layout };
@@ -3901,6 +3963,11 @@
 			showFptContacts,
 			fpt.showHydrostaticLine,
 			fpt.hydrostaticDensity,
+			mudGasTrackVisible,
+			mudGasTrackMode,
+			mudGasAnalysis,
+			wellData.mudGasPeaks,
+			workbench.saturationParams.mudGasMinTotal,
 			depthDisplay.unit,
 			effectiveDepthIndex,
 			showDualDepth,
@@ -4758,6 +4825,18 @@
 		);
 	});
 
+	let mudGasCursorInfo = $derived.by(() => {
+		if (!mudGasTrackVisible || !showInspectionLine || activeInspectionDepth === null) {
+			return null;
+		}
+		return lookupMudGasAtCursorDepth(
+			activeInspectionDepth,
+			mudGasAnalysis,
+			wellData.mudGasPeaks || [],
+			workbench.saturationParams.mudGasMinTotal ?? 0
+		);
+	});
+
 	let inspectionPct = $derived(
 		showInspectionLine && activeInspectionDepth !== null
 			? depthToPercent(
@@ -5063,6 +5142,19 @@
 						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-sky-600 focus:ring-0"
 					/>
 					<span class="font-medium text-sky-700 dark:text-sky-400">FPT Contacts</span>
+				</label>
+			{/if}
+			{#if hasAnyMudGas}
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
+					title="Show or hide Mud Gas (Haworth 1985) fluid-type track beside Saturation"
+				>
+					<input
+						type="checkbox"
+						bind:checked={showMudGasTrack}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-orange-600 focus:ring-0"
+					/>
+					<span class="font-medium text-orange-700 dark:text-orange-400">Mud Gas</span>
 				</label>
 			{/if}
 			{#if wellData.contacts.length > 0}
@@ -6118,6 +6210,94 @@
 					</span>
 				</div>
 			</div>
+
+			<!-- Track 9: Mud Gas (Haworth 1985) Fluid Type & Wh/Bh Crossover -->
+			{#if mudGasTrackVisible && trackLayout.mudGas}
+				<div
+					style="left: {trackLayout.mudGas.left}%; width: {trackLayout.mudGas.width}%;"
+					class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-r border-slate-200/70 bg-orange-50/20 px-0.5 py-0.5"
+				>
+					<div class="flex items-center justify-between gap-0.5 leading-none">
+						<button
+							type="button"
+							onclick={() => (workbench.crossplotTemplateOverride = 'mud-gas')}
+							class="truncate text-[8px] font-bold text-orange-800 hover:underline"
+							title="Haworth (1985) Mud Gas Fluid Typing — click to open 4-track Mud Gas plot"
+						>
+							MUD GAS
+						</button>
+						<button
+							type="button"
+							onclick={() =>
+								(mudGasTrackMode = mudGasTrackMode === 'flag' ? 'ratios' : 'flag')}
+							class="rounded-2xs border border-orange-300/80 bg-white/90 px-1 py-0 text-[7px] font-bold text-orange-800 hover:bg-orange-100"
+							title="Toggle between Haworth Fluid Flag (+ ΣGas hairline) and Wh/Bh log crossover"
+						>
+							{mudGasTrackMode === 'flag' ? 'FLAG' : 'Wh/Bh'}
+						</button>
+					</div>
+
+					{#if mudGasTrackMode === 'flag'}
+						<div class="flex flex-wrap items-center justify-center gap-0.5 text-[6.5px] leading-tight">
+							{#each [
+								[1, 'DG'],
+								[2, 'G'],
+								[4, 'C'],
+								[3, 'HG'],
+								[5, 'O'],
+								[6, 'RO']
+							] as [code, abbr]}
+								{@const meta = HAWORTH_CLASSES[code as number]}
+								<span
+									class="inline-flex items-center gap-0.5 font-semibold text-slate-700"
+									title={meta.label}
+								>
+									<span
+										class="inline-block h-1.5 w-1.5 rounded-2xs"
+										style="background: {meta.color}"
+									></span>
+									<span>{abbr}</span>
+								</span>
+							{/each}
+						</div>
+						<div class="flex items-center justify-between border-t border-slate-200/70 pt-0.5 text-[6.5px] leading-none text-slate-600">
+							<span class="mono-num" title="Normalized log Total Gas hairline (10 to 100,000 ppm)">ΣG 10–10⁵</span>
+							{#if hasObmHoleSection}
+								<span
+									class="rounded-2xs bg-amber-100 px-0.5 font-bold text-amber-900"
+									title="OBM/SBM detected in hole sections: heavier gases may partition into mud oil"
+								>
+									OBM
+								</span>
+							{:else if !mudGasDetection.available && hasAncillaryMudGasPeaks}
+								<span
+									class="rounded-2xs bg-slate-200/80 px-0.5 font-bold text-slate-700"
+									title="Discrete PDF / ancillary peaks"
+								>
+									PDF
+								</span>
+							{:else if mudGasDetection.completeness === 'c1_c3'}
+								<span
+									class="rounded-2xs bg-amber-100 px-0.5 font-bold text-amber-900"
+									title="C1–C3 only (Character Ratio Ch unavailable)"
+								>
+									C1-3
+								</span>
+							{/if}
+						</div>
+					{:else}
+						<div class="flex items-center justify-center gap-1 text-[7px] font-bold leading-none">
+							<span class="text-red-600">Wh%</span>
+							<span class="text-teal-700">Bh</span>
+						</div>
+						<div class="mono-num flex items-center justify-between border-t border-slate-200/70 pt-0.5 text-[7px] leading-none text-slate-600">
+							<span>0.1</span>
+							<span>10</span>
+							<span>1k</span>
+						</div>
+					{/if}
+				</div>
+			{/if}
 		</div>
 	</div>
 
@@ -7184,6 +7364,71 @@
 							</div>
 						{/if}
 					</div>
+
+					<!-- Track 9: Mud Gas (Haworth) Fluid Hover Readout -->
+					{#if mudGasTrackVisible && trackLayout.mudGas}
+						<div
+							style="left: {trackLayout.mudGas.left}%; width: {trackLayout.mudGas.width}%;"
+							class="absolute {isAbove
+								? 'bottom-0'
+								: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-orange-300 bg-white/95 px-1 py-1 text-[7.5px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
+						>
+							<div class="flex items-center justify-between border-b border-orange-200 pb-0.5 font-bold text-orange-800">
+								<span>GAS</span>
+								{#if mudGasCursorInfo}
+									<span
+										class="rounded-2xs px-1 py-0 text-[6.5px] font-bold text-white"
+										style="background: {mudGasCursorInfo.hcMeta.color}"
+									>
+										{mudGasCursorInfo.hcMeta.shortLabel}
+									</span>
+								{/if}
+							</div>
+							{#if mudGasCursorInfo}
+								{#if mudGasCursorInfo.peakName}
+									<div class="truncate text-[7px] font-semibold text-slate-700">
+										◆ {mudGasCursorInfo.peakName}
+									</div>
+								{/if}
+								<div class="mono-num flex items-center justify-between text-[7px]">
+									<span class="text-red-700">Wh</span>
+									<span class="font-semibold"
+										>{mudGasCursorInfo.wh !== null ? `${mudGasCursorInfo.wh.toFixed(1)}%` : '—'}</span
+									>
+								</div>
+								<div class="mono-num flex items-center justify-between text-[7px]">
+									<span class="text-teal-700">Bh</span>
+									<span class="font-semibold"
+										>{mudGasCursorInfo.bh !== null ? mudGasCursorInfo.bh.toFixed(1) : '—'}</span
+									>
+								</div>
+								{#if mudGasCursorInfo.ch !== null}
+									<div class="mono-num flex items-center justify-between text-[7px]">
+										<span class="text-purple-700">Ch</span>
+										<span class="font-semibold">{mudGasCursorInfo.ch.toFixed(2)}</span>
+									</div>
+								{/if}
+								{#if mudGasCursorInfo.totalGas !== null}
+									<div class="mono-num flex items-center justify-between text-[7px] text-slate-600">
+										<span>ΣG</span>
+										<span>{Math.round(mudGasCursorInfo.totalGas).toLocaleString()}</span>
+									</div>
+								{/if}
+								{#if mudGasCursorInfo.gqr !== null}
+									<div
+										class="mono-num flex items-center justify-between text-[6.5px] {mudGasCursorInfo.gqFlag === 1
+											? 'text-emerald-700'
+											: 'font-bold text-amber-700'}"
+									>
+										<span>GQR</span>
+										<span>{mudGasCursorInfo.gqr.toFixed(2)}</span>
+									</div>
+								{/if}
+							{:else}
+								<span class="text-[7px] text-slate-400">No show</span>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/if}
 		</div>
