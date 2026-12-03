@@ -41,6 +41,13 @@
 		fitBqvCrossplotWithFixedIntercept,
 		resolveBqvCalibrationIndices
 	} from '$lib/utils/saturation';
+	import {
+		computeHaworthGasAnalysis,
+		evaluateMudGasPeaks,
+		extractCurveUnitsFromHeader,
+		HAWORTH_CLASSES,
+		resolveMudGasCurves
+	} from '$lib/utils/mudGas';
 
 	// Default reference depth is the bottom of the active filtered interval (or well max depth)
 	let spCurveAvailable = $derived.by(() => {
@@ -267,18 +274,45 @@
 		return Boolean(hasDtc && hasDts);
 	});
 
-	let hasMudGas = $derived.by(() => {
-		const curves = wellData.curves;
-		const c1 = ['C1', 'c1'].some((c) =>
-			curves[c]?.some((v: any) => typeof v === 'number' && Number.isFinite(v) && v > 0)
-		);
-		const c2 = ['C2', 'c2'].some((c) =>
-			curves[c]?.some((v: any) => typeof v === 'number' && Number.isFinite(v) && v > 0)
-		);
-		const c3 = ['C3', 'c3'].some((c) =>
-			curves[c]?.some((v: any) => typeof v === 'number' && Number.isFinite(v) && v > 0)
-		);
-		return Boolean(c1 && c2 && c3);
+	let mudGasCurveUnits = $derived.by(() => extractCurveUnitsFromHeader(wellData.header));
+	let mudGasDetection = $derived.by(() =>
+		resolveMudGasCurves(wellData.curves, mudGasCurveUnits)
+	);
+	let evaluatedAncillaryPeaks = $derived.by(() =>
+		evaluateMudGasPeaks(wellData.mudGasPeaks || [], workbench.saturationParams.mudGasMinTotal ?? 0)
+	);
+	let validAncillaryPeakCount = $derived.by(
+		() => evaluatedAncillaryPeaks.filter((ep) => ep.total !== null && ep.total > 0).length
+	);
+	let hasAncillaryMudGas = $derived(validAncillaryPeakCount > 0);
+	let hasMudGas = $derived(mudGasDetection.available || hasAncillaryMudGas);
+	let activeMudGasUsingAncillary = $derived.by(() => {
+		const src = workbench.saturationParams.mudGasSource ?? 'auto';
+		if (src === 'ancillary') return hasAncillaryMudGas;
+		if (src === 'log') return false;
+		return !mudGasDetection.available && hasAncillaryMudGas;
+	});
+	let hasObmHoleSection = $derived.by(() =>
+		(wellData.holeSections || []).some((sec) => {
+			const mt = String(sec.mud_type ?? '').trim().toUpperCase();
+			return mt === 'OBM' || mt === 'SBM';
+		})
+	);
+	let mudGasSummary = $derived.by(() => {
+		if (!mudGasDetection.available) return null;
+		return computeHaworthGasAnalysis(wellData.curves, wellData.visibleIndices, {
+			minTotalGas: workbench.saturationParams.mudGasMinTotal ?? 0,
+			curveUnits: mudGasCurveUnits
+		});
+	});
+	let ancillaryPeakClassCounts = $derived.by(() => {
+		const counts: Record<number, number> = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
+		for (const ep of evaluatedAncillaryPeaks) {
+			if (ep.total !== null && ep.total > 0) {
+				counts[ep.hcTypeFlag] = (counts[ep.hcTypeFlag] ?? 0) + 1;
+			}
+		}
+		return counts;
 	});
 
 	let satWarnings = $state<string[]>([]);
@@ -506,6 +540,9 @@
 						gas_crossover_cutoff: sp.gasCrossoverCutoff,
 						rho_hc_cutoff: sp.rhoHcCutoff,
 						vp_vs_cutoff: sp.vpVsCutoff,
+						mud_gas_min_total: sp.mudGasMinTotal ?? 0,
+						mud_gas_source: sp.mudGasSource ?? 'auto',
+						mud_gas_peak_window_m: sp.mudGasPeakWindowM ?? 5.0,
 						sw_pay_cutoff: sp.swPayCutoff,
 						phit_cutoff: sp.phitCutoff,
 						vsh_cutoff: sp.vshCutoff,
@@ -960,7 +997,11 @@
 						Dipole Sonic (Vp / Vs) {hasDipoleSonic ? '' : '[No DTC/DTS]'}
 					</option>
 					<option value="mud_gas" disabled={!hasMudGas}>
-						Mud Gas Ratios (Haworth) {hasMudGas ? '' : '[No C1-C5]'}
+						Mud Gas Ratios (Haworth) {mudGasDetection.available
+							? `[${mudGasDetection.completeness === 'full_c1_c5' ? 'C1-C5' : mudGasDetection.completeness === 'c1_c4' ? 'C1-C4' : 'C1-C3'}${hasAncillaryMudGas ? ` + ${validAncillaryPeakCount} Peaks` : ''}]`
+							: hasAncillaryMudGas
+								? `[${validAncillaryPeakCount} Ancillary Peak${validAncillaryPeakCount === 1 ? '' : 's'}]`
+								: '[No C1-C3 / Peaks]'}
 					</option>
 					<option value="oil_only">All Oil (No Gas)</option>
 					<option value="gas_only">All Gas (No Oil)</option>
@@ -1009,10 +1050,166 @@
 					Compressional to shear ratio: Gas when Vp/Vs ≤ cutoff (&lt; 1.60 in clastics).
 				</div>
 			{:else if workbench.saturationParams.fluidTypingMethod === 'mud_gas'}
+				<div class="grid grid-cols-[1fr_130px] items-center gap-x-2 py-0.5">
+					<span class="text-xs font-medium text-[var(--text-primary)]">Data Source</span>
+					<select
+						bind:value={workbench.saturationParams.mudGasSource}
+						onchange={() => executeSaturation(false)}
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+					>
+						<option value="auto">Auto (Log → Peaks)</option>
+						<option value="log" disabled={!mudGasDetection.available}>
+							Log Curves {mudGasDetection.available ? '' : '[None]'}
+						</option>
+						<option value="ancillary" disabled={!hasAncillaryMudGas}>
+							Ancillary Peaks ({validAncillaryPeakCount})
+						</option>
+					</select>
+				</div>
+				{#if activeMudGasUsingAncillary}
+					<NumericScrubber
+						label="Peak Half-Window"
+						bind:value={workbench.saturationParams.mudGasPeakWindowM}
+						unit="m"
+						min={0.5}
+						max={25}
+						step={0.5}
+						decimals={1}
+					/>
+				{/if}
+				<NumericScrubber
+					label="Min Total Gas"
+					bind:value={workbench.saturationParams.mudGasMinTotal}
+					unit="ppm"
+					min={0}
+					max={50000}
+					step={100}
+					decimals={0}
+				/>
 				<div
-					class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px] text-[var(--text-secondary)]"
+					class="space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px] text-[var(--text-secondary)]"
 				>
-					Uses Haworth (1985) mud gas chromatography ratios (C1–C5) from mud logs.
+					<div class="flex flex-wrap items-center justify-between gap-1">
+						<span class="font-semibold text-[var(--text-primary)]">
+							{activeMudGasUsingAncillary
+								? `Ancillary Peaks (${validAncillaryPeakCount})`
+								: 'Haworth (1985) Log Curves'}
+						</span>
+						<div class="flex items-center gap-1">
+							<button
+								type="button"
+								onclick={() => {
+									workbench.singleWellStep = 'ancillary';
+									workbench.ancillarySubTab = 'mud_gas';
+								}}
+								class="rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--text-secondary)] hover:bg-slate-100"
+							>
+								Edit Peaks
+							</button>
+							<button
+								type="button"
+								onclick={() => (workbench.crossplotTemplateOverride = 'mud-gas')}
+								class="rounded-2xs border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-700 hover:bg-blue-100"
+							>
+								Open Plot
+							</button>
+						</div>
+					</div>
+					{#if !activeMudGasUsingAncillary}
+						<div class="flex flex-wrap gap-1 font-mono text-[9px]">
+							{#each [
+								['TG', mudGasDetection.hasTotalGas],
+								['C1', Boolean(mudGasDetection.matched.c1)],
+								['C2', Boolean(mudGasDetection.matched.c2)],
+								['C3', Boolean(mudGasDetection.matched.c3)],
+								[
+									mudGasDetection.c4Mode === 'split' ? 'i/nC4' : 'C4',
+									mudGasDetection.c4Mode !== 'none'
+								],
+								[
+									mudGasDetection.c5Mode === 'split' ? 'i/nC5' : 'C5',
+									mudGasDetection.c5Mode !== 'none'
+								]
+							] as [lbl, present]}
+								<span
+									class="rounded-2xs px-1 py-0.5 {present
+										? 'bg-emerald-100 text-emerald-800'
+										: 'bg-slate-200/70 text-slate-400 line-through'}"
+								>
+									{lbl}
+								</span>
+							{/each}
+						</div>
+						{#if mudGasSummary && mudGasSummary.validSamples > 0}
+							<div class="grid grid-cols-3 gap-1 border-t border-[var(--border-hairline)] pt-1 font-mono text-[9px]">
+								<div>
+									<span class="text-[var(--text-muted)]">Wh</span>
+									<span class="font-semibold text-[var(--text-primary)]">
+										{mudGasSummary.medianWh != null ? `${mudGasSummary.medianWh.toFixed(1)}%` : '—'}
+									</span>
+								</div>
+								<div>
+									<span class="text-[var(--text-muted)]">Bh</span>
+									<span class="font-semibold text-[var(--text-primary)]">
+										{mudGasSummary.medianBh != null ? mudGasSummary.medianBh.toFixed(1) : '—'}
+									</span>
+								</div>
+								<div>
+									<span class="text-[var(--text-muted)]">Ch</span>
+									<span class="font-semibold text-[var(--text-primary)]">
+										{mudGasSummary.medianCh != null ? mudGasSummary.medianCh.toFixed(2) : '—'}
+									</span>
+								</div>
+							</div>
+							{#if mudGasSummary.gqrPassPct !== null}
+								<div class="text-[9.5px] text-[var(--text-muted)]">
+									GQR QC (0.8–1.2): <span class="mono-num font-semibold text-[var(--text-primary)]">{mudGasSummary.gqrPassPct.toFixed(0)}%</span> valid
+								</div>
+							{/if}
+							<div class="flex flex-wrap gap-1 pt-0.5 text-[9px]">
+								{#each [1, 2, 4, 3, 5, 6] as code}
+									{@const cnt = mudGasSummary.classCounts[code] ?? 0}
+									{#if cnt > 0}
+										{@const meta = HAWORTH_CLASSES[code]}
+										<span
+											class="inline-flex items-center gap-1 rounded-2xs bg-[var(--bg-surface)] px-1 py-0.5 border border-[var(--border-hairline)]"
+										>
+											<span class="h-1.5 w-1.5 rounded-full" style="background:{meta.color}"></span>
+											<span>{meta.shortLabel}: {cnt}</span>
+										</span>
+									{/if}
+								{/each}
+							</div>
+						{/if}
+						{#each mudGasDetection.warnings as mgWarn}
+							<div class="rounded-2xs bg-amber-50 px-1.5 py-0.5 text-[9.5px] text-amber-900">
+								{mgWarn}
+							</div>
+						{/each}
+					{:else}
+						<div class="text-[9.5px] text-[var(--text-muted)]">
+							Projecting {validAncillaryPeakCount} PDF/ancillary peak{validAncillaryPeakCount === 1 ? '' : 's'} onto pay depths (intervals fill Top–Bot; point peaks use ±{workbench.saturationParams.mudGasPeakWindowM ?? 5} m).
+						</div>
+						<div class="flex flex-wrap gap-1 pt-0.5 text-[9px]">
+							{#each [1, 2, 4, 3, 5, 6] as code}
+								{@const cnt = ancillaryPeakClassCounts[code] ?? 0}
+								{#if cnt > 0}
+									{@const meta = HAWORTH_CLASSES[code]}
+									<span
+										class="inline-flex items-center gap-1 rounded-2xs bg-[var(--bg-surface)] px-1 py-0.5 border border-[var(--border-hairline)]"
+									>
+										<span class="h-1.5 w-1.5 rounded-full" style="background:{meta.color}"></span>
+										<span>{meta.shortLabel}: {cnt}</span>
+									</span>
+								{/if}
+							{/each}
+						</div>
+					{/if}
+					{#if hasObmHoleSection}
+						<div class="rounded-2xs bg-amber-50 px-1.5 py-0.5 text-[9.5px] text-amber-900">
+							OBM/SBM detected in hole sections: heavier gases (C3–C5) can dissolve in base oil and bias Haworth ratios.
+						</div>
+					{/if}
 				</div>
 			{/if}
 

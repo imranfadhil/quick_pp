@@ -83,12 +83,14 @@ from quick_pp.conditioning import (  # noqa: E402
     plot_resolution_qc,
 )
 from quick_pp.fluid_type import (  # noqa: E402
+    HAWORTH_HC_TYPES,
     FluidContactResult,
     FluidGradientResult,
     FormationPressureAnalyzer,
     classify_fluid_types,
     density_to_gradient,
     fix_fluid_segregation,
+    gas_composition_analysis,
     gradient_to_density,
 )
 from quick_pp.geostatistics import (  # noqa: E402
@@ -292,6 +294,8 @@ __all__ = [
     "fit_swirr_correlation",
     "fit_vertical_variogram",
     "fix_fluid_segregation",
+    "gas_composition_analysis",
+    "HAWORTH_HC_TYPES",
     "fluid_type",
     "generate_swof_table",
     "geom_upscale",

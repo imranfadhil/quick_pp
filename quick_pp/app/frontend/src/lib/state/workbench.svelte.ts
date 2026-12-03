@@ -326,6 +326,9 @@ export interface SaturationModelParams {
 	gasCrossoverCutoff: number;
 	rhoHcCutoff: number;
 	vpVsCutoff: number;
+	mudGasMinTotal: number;
+	mudGasSource: 'auto' | 'log' | 'ancillary';
+	mudGasPeakWindowM: number;
 	swPayCutoff: number;
 	phitCutoff: number;
 	vshCutoff: number;
@@ -860,7 +863,7 @@ class WorkbenchState {
 	scope = $state<'single-well' | 'multi-well'>('single-well');
 	singleWellStep = $state<SingleWellStep>('ancillary');
 	ancillarySubTab = $state<
-		'hole_sections' | 'tops' | 'contacts' | 'perfs' | 'core' | 'scal' | 'pressure' | 'survey'
+		'hole_sections' | 'tops' | 'contacts' | 'perfs' | 'mud_gas' | 'core' | 'scal' | 'pressure' | 'survey'
 	>('hole_sections');
 	multiWellStep = $state<MultiWellStep>('inventory');
 	batchEvaluationAffectedProjects = $state<string[]>([]);
@@ -1016,6 +1019,7 @@ class WorkbenchState {
 		| 'formation_tops'
 		| 'fluid_contacts'
 		| 'perforations'
+		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
 		| 'pressure_tests'
@@ -1045,6 +1049,7 @@ class WorkbenchState {
 			| 'formation_tops'
 			| 'fluid_contacts'
 			| 'perforations'
+			| 'mud_gas_peaks'
 			| 'core_samples'
 			| 'scal_pc'
 			| 'pressure_tests'
@@ -1278,6 +1283,9 @@ class WorkbenchState {
 		gasCrossoverCutoff: 0.04,
 		rhoHcCutoff: 0.40,
 		vpVsCutoff: 1.60,
+		mudGasMinTotal: 0,
+		mudGasSource: 'auto',
+		mudGasPeakWindowM: 5.0,
 		swPayCutoff: 0.65,
 		phitCutoff: 0.05,
 		vshCutoff: 0.50,

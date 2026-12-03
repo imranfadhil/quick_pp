@@ -4,6 +4,7 @@ import { appStatus } from './status.svelte';
 import { workbench, type FluidSwtOverride, type LithoOverride } from './workbench.svelte';
 import { normalizeAndSortOverrides } from '$lib/utils/manualOverrides';
 import { satCurvesForMethod } from '$lib/utils/satBasis';
+import type { MudGasPeakItem } from '$lib/utils/mudGas';
 import { calibrateGamma, gammaEndpoints, gammaKey, gammaLabel, selectedGamma, setGammaEndpoints, syncHeaderToLithoParams } from '$lib/utils/lithology';
 import { syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
 import {
@@ -298,7 +299,15 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'SWIRR',
 			'SW_P10',
 			'SW_P50',
-			'SW_P90'
+			'SW_P90',
+			'GAS_WH',
+			'GAS_BH',
+			'GAS_CH',
+			'GAS_GQR',
+			'GQ_FLAG',
+			'HC_TYPE_FLAG',
+			'GAS_C1_C2',
+			'GAS_C1_C3'
 		]
 	},
 	source_rock: {
@@ -459,6 +468,7 @@ class WellDataState {
 	contacts = $state<FluidContact[]>([]);
 	perforations = $state<PerforationItem[]>([]);
 	holeSections = $state<HoleSectionItem[]>([]);
+	mudGasPeaks = $state<MudGasPeakItem[]>([]);
 	coreSamples = $state<Record<string, any>[]>([]);
 	originalCoreSamples = $state.raw<Record<string, any>[]>([]);
 	originalScalPc = $state.raw<Record<string, any>[]>([]);
@@ -1907,6 +1917,29 @@ class WellDataState {
 				}))
 				.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
 				.sort((a, b) => a.top - b.top);
+			const optGasNum = (v: any): number | null =>
+				v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null;
+			this.mudGasPeaks = (((data as any).mud_gas_peaks || []) as any[])
+				.map((p: any, i: number) => ({
+					id: String(p.id ?? `mgp-${i}`),
+					peak_id: p.peak_id != null ? Number(p.peak_id) : null,
+					name: String(p.name ?? `Show-${i + 1}`),
+					depth: Number(p.depth),
+					depth_bottom: optGasNum(p.depth_bottom),
+					tgas: optGasNum(p.tgas),
+					c1: optGasNum(p.c1),
+					c2: optGasNum(p.c2),
+					c3: optGasNum(p.c3),
+					ic4: optGasNum(p.ic4),
+					nc4: optGasNum(p.nc4),
+					c4: optGasNum(p.c4),
+					ic5: optGasNum(p.ic5),
+					nc5: optGasNum(p.nc5),
+					c5: optGasNum(p.c5),
+					remarks: String(p.remarks ?? '')
+				}))
+				.filter((p) => Number.isFinite(p.depth))
+				.sort((a, b) => a.depth - b.depth);
 			this.holeSections = (((data as any).hole_sections || []) as any[])
 				.map((s: any, i: number) => ({
 					id: String(s.id ?? `hs-${i}`),

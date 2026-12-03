@@ -22,12 +22,14 @@
 		resolveHeaderSurfaceAndWaterDepth
 	} from '$lib/utils/envCorrQc';
 	import { computeMinimumCurvature, interpolateTrajectoryOnGrid } from '$lib/utils/trajectory';
+	import { evaluateMudGasPeaks } from '$lib/utils/mudGas';
 
 	type AncillaryTab =
 		| 'hole_sections'
 		| 'tops'
 		| 'contacts'
 		| 'perfs'
+		| 'mud_gas'
 		| 'core'
 		| 'scal'
 		| 'pressure'
@@ -324,6 +326,24 @@
 	let newPressPerm = $state<number | null>(null);
 	let newPressTemp = $state<number | null>(null);
 	let newPressRemarks = $state('');
+	// Discrete mud-gas peak / show quick-entry drafts (for PDF mud-log transcription)
+	let newGasBottom = $state<number | null>(null);
+	let newGasTg = $state<number | null>(null);
+	let newGasC1 = $state<number | null>(null);
+	let newGasC2 = $state<number | null>(null);
+	let newGasC3 = $state<number | null>(null);
+	let newGasIc4 = $state<number | null>(null);
+	let newGasNc4 = $state<number | null>(null);
+	let newGasC4 = $state<number | null>(null);
+	let newGasIc5 = $state<number | null>(null);
+	let newGasNc5 = $state<number | null>(null);
+	let newGasC5 = $state<number | null>(null);
+	let newGasRemarks = $state('');
+	let showSplitGasIsomers = $state(true);
+
+	let evaluatedMudGasPeaks = $derived.by(() =>
+		evaluateMudGasPeaks(wellData.mudGasPeaks || [], workbench.saturationParams.mudGasMinTotal ?? 0)
+	);
 
 	// Keep quick-entry drafts aligned if user switches display unit (e.g. m <-> ft)
 	let previousDepthUnit = depthDisplay.unit;
@@ -568,6 +588,36 @@
 		{ key: 'test_quality', label: 'QC', editable: true }
 	];
 
+	let mudGasCols = $derived<GridColumn[]>(
+		showSplitGasIsomers
+			? [
+					{ key: 'name', label: 'Show', editable: true },
+					{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 1, editable: true },
+					{ key: 'depth_bottom', label: 'Bot', unit: 'm', numeric: true, decimals: 1, editable: true },
+					{ key: 'tgas', label: 'TG', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'c1', label: 'C1', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'c2', label: 'C2', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'c3', label: 'C3', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'ic4', label: 'iC4', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'nc4', label: 'nC4', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'ic5', label: 'iC5', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'nc5', label: 'nC5', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'remarks', label: 'Notes', editable: true }
+				]
+			: [
+					{ key: 'name', label: 'Show', editable: true },
+					{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 1, editable: true },
+					{ key: 'depth_bottom', label: 'Bot', unit: 'm', numeric: true, decimals: 1, editable: true },
+					{ key: 'tgas', label: 'TG', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'c1', label: 'C1', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'c2', label: 'C2', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'c3', label: 'C3', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'c4', label: 'C4', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'c5', label: 'C5', unit: 'ppm', numeric: true, decimals: 0, editable: true },
+					{ key: 'remarks', label: 'Notes', editable: true }
+				]
+	);
+
 	/** Parse an optional numeric input (blank / invalid -> null). */
 	function optNum(v: unknown): number | null {
 		if (v === null || v === undefined || (typeof v === 'string' && v.trim() === ''))
@@ -797,6 +847,47 @@
 			newPerfTop = null;
 			newPerfBottom = null;
 			newPerfDesc = '';
+		} else if (activeTab === 'mud_gas') {
+			const botM =
+				newGasBottom !== null && Number.isFinite(newGasBottom)
+					? depthToMeters(Number(newGasBottom), depthDisplay.unit)
+					: null;
+			const dTop = botM !== null ? Math.min(depthM, botM) : depthM;
+			const dBot = botM !== null ? Math.max(depthM, botM) : null;
+			wellData.mudGasPeaks = [
+				...wellData.mudGasPeaks,
+				{
+					id: `mgp-${Date.now()}`,
+					name: newName.trim() || `Show-${wellData.mudGasPeaks.length + 1}`,
+					depth: dTop,
+					depth_bottom: dBot,
+					tgas: optNum(newGasTg),
+					c1: optNum(newGasC1),
+					c2: optNum(newGasC2),
+					c3: optNum(newGasC3),
+					ic4: showSplitGasIsomers ? optNum(newGasIc4) : null,
+					nc4: showSplitGasIsomers ? optNum(newGasNc4) : null,
+					c4: !showSplitGasIsomers ? optNum(newGasC4) : null,
+					ic5: showSplitGasIsomers ? optNum(newGasIc5) : null,
+					nc5: showSplitGasIsomers ? optNum(newGasNc5) : null,
+					c5: !showSplitGasIsomers ? optNum(newGasC5) : null,
+					remarks: newGasRemarks.trim()
+				}
+			].sort((a, b2) => a.depth - b2.depth);
+			newName = '';
+			newDepth = null;
+			newGasBottom = null;
+			newGasTg = null;
+			newGasC1 = null;
+			newGasC2 = null;
+			newGasC3 = null;
+			newGasIc4 = null;
+			newGasNc4 = null;
+			newGasC4 = null;
+			newGasIc5 = null;
+			newGasNc5 = null;
+			newGasC5 = null;
+			newGasRemarks = '';
 		} else if (activeTab === 'core') {
 			let por = newVal1 !== null ? Number(newVal1) : null;
 			if (por !== null && Number.isFinite(por) && por > 1.0) por /= 100.0;
@@ -899,6 +990,8 @@
 				wellData.contacts = wellData.contacts.filter((_, i) => !removeSet.has(i));
 			} else if (activeTab === 'perfs') {
 				wellData.perforations = wellData.perforations.filter((_, i) => !removeSet.has(i));
+			} else if (activeTab === 'mud_gas') {
+				wellData.mudGasPeaks = wellData.mudGasPeaks.filter((_, i) => !removeSet.has(i));
 			} else if (activeTab === 'core') {
 				wellData.coreSamples = wellData.coreSamples.filter((_, i) => !removeSet.has(i));
 				wellData.syncCoreCurvesFromSamples();
@@ -1012,6 +1105,35 @@
 				.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom));
 			wellData.perforations = [...wellData.perforations, ...mapped].sort(
 				(a, b) => a.top - b.top
+			);
+		} else if (activeTab === 'mud_gas') {
+			const mapped = pastedRows
+				.map((r, i) => {
+					const d = optNum(r.depth ?? r.top ?? r.md);
+					const b = optNum(r.depth_bottom ?? r.bottom ?? r.base);
+					return {
+						id: `mgp-${now}-${i}`,
+						name: String(
+							r.name ?? r.show_name ?? `Show-${wellData.mudGasPeaks.length + i + 1}`
+						).trim(),
+						depth: d ?? Number.NaN,
+						depth_bottom: b,
+						tgas: optNum(r.tgas ?? r.tg),
+						c1: optNum(r.c1),
+						c2: optNum(r.c2),
+						c3: optNum(r.c3),
+						ic4: optNum(r.ic4),
+						nc4: optNum(r.nc4),
+						c4: optNum(r.c4),
+						ic5: optNum(r.ic5),
+						nc5: optNum(r.nc5),
+						c5: optNum(r.c5),
+						remarks: String(r.remarks ?? r.remark ?? '').trim()
+					};
+				})
+				.filter((p) => Number.isFinite(p.depth));
+			wellData.mudGasPeaks = [...wellData.mudGasPeaks, ...mapped].sort(
+				(a, b) => a.depth - b.depth
 			);
 		} else if (activeTab === 'core') {
 			const mapped = pastedRows
@@ -1239,6 +1361,54 @@
 				if (projectData.stickPlotResult) {
 					void projectData.loadStickPlot(true);
 				}
+			} else if (activeTab === 'mud_gas') {
+				wellData.mudGasPeaks = wellData.mudGasPeaks
+					.filter((p) => Number.isFinite(Number(p.depth)))
+					.map((p, idx) => {
+						const d = Number(p.depth);
+						const b = optNum(p.depth_bottom);
+						return {
+							id: p.id || `mgp-${idx}`,
+							peak_id: p.peak_id ?? null,
+							name: String(p.name || '').trim() || `Show-${idx + 1}`,
+							depth: b !== null ? Math.min(d, b) : d,
+							depth_bottom: b !== null ? Math.max(d, b) : null,
+							tgas: optNum(p.tgas),
+							c1: optNum(p.c1),
+							c2: optNum(p.c2),
+							c3: optNum(p.c3),
+							ic4: optNum(p.ic4),
+							nc4: optNum(p.nc4),
+							c4: optNum(p.c4),
+							ic5: optNum(p.ic5),
+							nc5: optNum(p.nc5),
+							c5: optNum(p.c5),
+							remarks: String(p.remarks ?? '').trim()
+						};
+					})
+					.sort((a, b) => a.depth - b.depth);
+				await saveAncillaryItems(
+					workbench.projectId,
+					workbench.wellId,
+					'mud_gas_peaks',
+					'mud_gas_peaks',
+					wellData.mudGasPeaks.map((p) => ({
+						name: p.name,
+						depth: p.depth,
+						depth_bottom: p.depth_bottom ?? null,
+						tgas: p.tgas ?? null,
+						c1: p.c1 ?? null,
+						c2: p.c2 ?? null,
+						c3: p.c3 ?? null,
+						ic4: p.ic4 ?? null,
+						nc4: p.nc4 ?? null,
+						c4: p.c4 ?? null,
+						ic5: p.ic5 ?? null,
+						nc5: p.nc5 ?? null,
+						c5: p.c5 ?? null,
+						remarks: p.remarks ?? ''
+					}))
+				);
 			} else if (activeTab === 'core') {
 				for (const r of wellData.coreSamples) {
 					if (
@@ -2004,29 +2174,31 @@
 		{/if}
 	</div>
 
-	<!-- Sub-navigation Tabs (2-row 4-col grid for clear labels across all 8 ancillary tables) -->
+	<!-- Sub-navigation Tabs (3-row 3-col grid across all 9 ancillary tables) -->
 	<div
-		class="grid shrink-0 grid-cols-4 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[10px] font-semibold"
+		class="grid shrink-0 grid-cols-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[10px] font-semibold"
 	>
-		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
+		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
 			<button
 				type="button"
 				onclick={() => setActiveTab(key as AncillaryTab)}
-				class="h-6.5 truncate border-r border-b border-[var(--border-hairline)] px-1 transition-colors [&:nth-child(4n)]:border-r-0 [&:nth-child(n+5)]:border-b-0 {activeTab ===
+				class="h-6.5 truncate border-r border-b border-[var(--border-hairline)] px-1 transition-colors [&:nth-child(3n)]:border-r-0 [&:nth-child(n+7)]:border-b-0 {activeTab ===
 				key
 					? 'bg-[var(--bg-surface)] font-bold text-[var(--accent-primary)] shadow-[inset_0_-2px_0_var(--accent-primary)]'
 					: 'text-[var(--text-secondary)] hover:bg-slate-200/60'}"
 				title={key === 'hole_sections'
 					? 'Hole Sections & Mud Program (Bit Size, Mud Type, Mud Weight, Salinity, Rmf)'
-					: key === 'core'
-						? 'Routine Core Analysis (CPORE, CPERM, CGD, Facies)'
-						: key === 'scal'
-							? 'SCAL Capillary Pressure (Multiple Pc & Sw pairs per sample/depth)'
-							: key === 'perfs'
-								? 'Perforation intervals (Name, Top, Bottom, Description)'
-								: key === 'pressure'
-									? 'Formation pressure tests (Depth, Pressure, Mobility, Permeability, Temperature, Remarks)'
-									: lbl}
+					: key === 'mud_gas'
+						? 'Discrete Mud-Gas Peaks / Shows transcribed from PDF mud logs (Depth, TG, C1–C5)'
+						: key === 'core'
+							? 'Routine Core Analysis (CPORE, CPERM, CGD, Facies)'
+							: key === 'scal'
+								? 'SCAL Capillary Pressure (Multiple Pc & Sw pairs per sample/depth)'
+								: key === 'perfs'
+									? 'Perforation intervals (Name, Top, Bottom, Description)'
+									: key === 'pressure'
+										? 'Formation pressure tests (Depth, Pressure, Mobility, Permeability, Temperature, Remarks)'
+										: lbl}
 			>
 				{lbl}
 			</button>
@@ -2198,6 +2370,108 @@
 				bind:value={newPerfDesc}
 				class="h-6 min-w-0 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
 			/>
+		{:else if activeTab === 'mud_gas'}
+			<input
+				type="text"
+				placeholder="Show"
+				bind:value={newName}
+				class="h-6 w-16 min-w-0 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="Depth"
+				title="Peak or Top MD ({depthDisplay.unit})"
+				bind:value={newDepth}
+				class="mono-num h-6 w-18 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="Bot"
+				title="Optional Interval Bottom MD ({depthDisplay.unit})"
+				bind:value={newGasBottom}
+				class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="TG"
+				title="Total Gas (ppm, optional)"
+				bind:value={newGasTg}
+				class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="C1"
+				title="Methane C1 (ppm)"
+				bind:value={newGasC1}
+				class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="C2"
+				title="Ethane C2 (ppm)"
+				bind:value={newGasC2}
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="C3"
+				title="Propane C3 (ppm)"
+				bind:value={newGasC3}
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			{#if showSplitGasIsomers}
+				<input
+					type="number"
+					step="any"
+					placeholder="iC4"
+					bind:value={newGasIc4}
+					class="mono-num h-6 w-13 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+				/>
+				<input
+					type="number"
+					step="any"
+					placeholder="nC4"
+					bind:value={newGasNc4}
+					class="mono-num h-6 w-13 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+				/>
+				<input
+					type="number"
+					step="any"
+					placeholder="iC5"
+					bind:value={newGasIc5}
+					class="mono-num h-6 w-13 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+				/>
+				<input
+					type="number"
+					step="any"
+					placeholder="nC5"
+					bind:value={newGasNc5}
+					class="mono-num h-6 w-13 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+				/>
+			{:else}
+				<input
+					type="number"
+					step="any"
+					placeholder="C4"
+					title="Total Butanes C4 (ppm)"
+					bind:value={newGasC4}
+					class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+				/>
+				<input
+					type="number"
+					step="any"
+					placeholder="C5"
+					title="Total Pentanes C5 (ppm)"
+					bind:value={newGasC5}
+					class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+				/>
+			{/if}
 		{:else if activeTab === 'core'}
 			<input
 				type="text"
@@ -2544,6 +2818,78 @@
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
 			/>
+		{:else if activeTab === 'mud_gas'}
+			<div class="flex h-full flex-col">
+				<div
+					class="flex flex-wrap items-center justify-between gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[10px]"
+				>
+					<label class="inline-flex items-center gap-1 text-[var(--text-secondary)]">
+						<input type="checkbox" bind:checked={showSplitGasIsomers} class="h-3 w-3" />
+						<span>Split i/nC4 &amp; i/nC5</span>
+					</label>
+					<div class="flex items-center gap-1">
+						<button
+							type="button"
+							onclick={() => workbench.openImporter('mud_gas_peaks')}
+							class="rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--text-secondary)] hover:bg-slate-100"
+						>
+							Import CSV/Excel
+						</button>
+						<button
+							type="button"
+							onclick={() => {
+								workbench.singleWellStep = 'saturation';
+								workbench.crossplotTemplateOverride = 'mud-gas';
+							}}
+							disabled={wellData.mudGasPeaks.length === 0}
+							class="rounded-2xs border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-40"
+						>
+							Haworth Plot
+						</button>
+					</div>
+				</div>
+				{#if evaluatedMudGasPeaks.length > 0}
+					<div
+						class="max-h-28 overflow-y-auto border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[9.5px]"
+					>
+						<div class="mb-0.5 font-semibold text-[var(--text-primary)]">
+							Live Haworth (1985) Preview (ppm)
+						</div>
+						<div class="space-y-0.5">
+							{#each evaluatedMudGasPeaks as ep}
+								<div
+									class="flex items-center justify-between gap-1.5 rounded-2xs bg-[var(--bg-surface)] px-1.5 py-0.5 border border-[var(--border-hairline)]"
+								>
+									<span class="truncate font-medium text-[var(--text-primary)]">
+										{ep.peak.name} ({depthFromMeters(ep.peak.depth, depthDisplay.unit).toFixed(1)}{ep.peak.depth_bottom != null ? `–${depthFromMeters(ep.peak.depth_bottom, depthDisplay.unit).toFixed(1)}` : ''} {depthDisplay.unit})
+									</span>
+									<span class="mono-num shrink-0 text-[9px] text-[var(--text-muted)]">
+										Wh:{ep.wh != null ? `${ep.wh.toFixed(1)}%` : '—'} · Bh:{ep.bh != null ? ep.bh.toFixed(1) : '—'} · Ch:{ep.ch != null ? ep.ch.toFixed(2) : '—'}
+									</span>
+									<span
+										class="inline-flex shrink-0 items-center gap-1 rounded-2xs px-1 py-0.25 text-[9px] font-semibold text-white"
+										style="background:{ep.hcMeta.color}"
+									>
+										{ep.hcMeta.shortLabel}
+									</span>
+								</div>
+							{/each}
+						</div>
+					</div>
+				{/if}
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={mudGasCols}
+						bind:rows={wellData.mudGasPeaks}
+						editable={true}
+						emptyMessage="No discrete mud-gas peaks. Transcribe gas peaks from PDF mud logs above, paste from Excel, or import CSV/Excel."
+						oncellchange={() => saveCurrentTab()}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+			</div>
 		{:else if activeTab === 'core'}
 			<CompactDataGrid
 				columns={CORE_COLS}

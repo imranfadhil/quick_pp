@@ -162,11 +162,84 @@ class Config:
         "HC_FLAG": {"name": "Hydrocarbon Flag", "unit": "unitless", "min": 0, "max": 1},
         "GAS_FLAG": {"name": "Gas Flag", "unit": "unitless", "min": 0, "max": 1},
         "OIL_FLAG": {"name": "Oil Flag", "unit": "unitless", "min": 0, "max": 1},
-        "UNC_FLAG": {"name": "Unconfirmed Hydrocarbon Flag", "unit": "unitless", "min": 0, "max": 1},
+        "UNC_FLAG": {
+            "name": "Unconfirmed Hydrocarbon Flag",
+            "unit": "unitless",
+            "min": 0,
+            "max": 1,
+        },
         "VOIL": {"name": "Bulk Volume Oil", "unit": "v/v", "min": 0, "max": 0.5},
         "VGAS": {"name": "Bulk Volume Gas", "unit": "v/v", "min": 0, "max": 0.5},
-        "VUNC": {"name": "Bulk Volume Unconfirmed Hydrocarbon", "unit": "v/v", "min": 0, "max": 0.5},
-        "RHO_HC": {"name": "Apparent Hydrocarbon Density", "unit": "g/cc", "min": 0.0, "max": 1.5},
+        "VUNC": {
+            "name": "Bulk Volume Unconfirmed Hydrocarbon",
+            "unit": "v/v",
+            "min": 0,
+            "max": 0.5,
+        },
+        "RHO_HC": {
+            "name": "Apparent Hydrocarbon Density",
+            "unit": "g/cc",
+            "min": 0.0,
+            "max": 1.5,
+        },
+        "TGAS": {"name": "Total Mud Gas", "unit": "ppm", "min": 0, "max": 1000000},
+        "C1": {"name": "Methane (C1)", "unit": "ppm", "min": 0, "max": 1000000},
+        "C2": {"name": "Ethane (C2)", "unit": "ppm", "min": 0, "max": 500000},
+        "C3": {"name": "Propane (C3)", "unit": "ppm", "min": 0, "max": 200000},
+        "IC4": {"name": "Iso-Butane (iC4)", "unit": "ppm", "min": 0, "max": 100000},
+        "NC4": {"name": "Normal Butane (nC4)", "unit": "ppm", "min": 0, "max": 100000},
+        "C4": {"name": "Total Butanes (C4)", "unit": "ppm", "min": 0, "max": 200000},
+        "IC5": {"name": "Iso-Pentane (iC5)", "unit": "ppm", "min": 0, "max": 100000},
+        "NC5": {"name": "Normal Pentane (nC5)", "unit": "ppm", "min": 0, "max": 100000},
+        "C5": {"name": "Total Pentanes (C5)", "unit": "ppm", "min": 0, "max": 200000},
+        "GAS_WH": {
+            "name": "Haworth Gas Wetness Ratio (Wh)",
+            "unit": "%",
+            "min": 0,
+            "max": 100,
+        },
+        "GAS_BH": {
+            "name": "Haworth Gas Balance Ratio (Bh)",
+            "unit": "ratio",
+            "min": 0.01,
+            "max": 1000,
+        },
+        "GAS_CH": {
+            "name": "Haworth Gas Character Ratio (Ch)",
+            "unit": "ratio",
+            "min": 0,
+            "max": 10,
+        },
+        "GAS_GQR": {
+            "name": "Gas Quality Ratio (GQR)",
+            "unit": "ratio",
+            "min": 0,
+            "max": 3,
+        },
+        "GQ_FLAG": {
+            "name": "Gas Quality QC Flag",
+            "unit": "unitless",
+            "min": 0,
+            "max": 1,
+        },
+        "HC_TYPE_FLAG": {
+            "name": "Haworth Hydrocarbon Type Flag",
+            "unit": "unitless",
+            "min": 0,
+            "max": 6,
+        },
+        "GAS_C1_C2": {
+            "name": "Pixler C1/C2 Ratio",
+            "unit": "ratio",
+            "min": 0.1,
+            "max": 1000,
+        },
+        "GAS_C1_C3": {
+            "name": "Pixler C1/C3 Ratio",
+            "unit": "ratio",
+            "min": 0.1,
+            "max": 1000,
+        },
         "PEF": {"name": "Photoelectric Factor", "unit": "b/e", "min": 0, "max": 10},
         "DTC": {
             "name": "Compressional Slowness",
@@ -981,9 +1054,19 @@ class Config:
         "DTC": ["DTC", "DT", "DTCO", "AC", "DT4P", "DTCOMP"],
         "DTS": ["DTS", "DTSM", "DT4S", "DTSH"],
         "PEF": ["PEF", "PEFZ", "PE", "PEDN"],
-        "CALI": ["CALI", "HCAL", "CAL", "C1", "CALX"],
+        "CALI": ["CALI", "HCAL", "CAL", "CALX", "CALS"],
         "BS": ["BS", "BIT", "BITSIZE"],
         "SP": ["SP", "SSP"],
+        "TGAS": ["TGAS", "TG", "TOTGAS", "TOTAL_GAS", "GAS_TOT", "TG_PPM"],
+        "C1": ["C1", "METH", "METHANE", "CH4", "GAS_C1", "C1_PPM"],
+        "C2": ["C2", "ETH", "ETHANE", "C2H6", "GAS_C2", "C2_PPM"],
+        "C3": ["C3", "PROP", "PROPANE", "C3H8", "GAS_C3", "C3_PPM"],
+        "IC4": ["IC4", "IBUT", "IBUTANE", "ISO_BUTANE", "IC4H10", "I_C4", "GAS_IC4"],
+        "NC4": ["NC4", "NBUT", "NBUTANE", "N_BUTANE", "NC4H10", "N_C4", "GAS_NC4"],
+        "C4": ["C4", "BUT", "BUTANE", "C4H10", "GAS_C4", "TOT_C4"],
+        "IC5": ["IC5", "IPEN", "IPENTANE", "ISO_PENTANE", "IC5H12", "I_C5", "GAS_IC5"],
+        "NC5": ["NC5", "NPEN", "NPENTANE", "N_PENTANE", "NC5H12", "N_C5", "GAS_NC5"],
+        "C5": ["C5", "PENT", "PENTANE", "C5H12", "GAS_C5", "TOT_C5"],
         "CPORE": ["CPORE", "CPOR", "CORE_POR", "CORE_POROSITY", "POR_CORE"],
         "CPERM": [
             "CPERM",
@@ -1090,9 +1173,19 @@ class Config:
         "DTC": ("DTC", "DT", "DTCO", "AC", "DT4P", "DTCOMP"),
         "DTS": ("DTS", "DTSM", "DT4S", "DTSH"),
         "PEF": ("PEF", "PEFZ", "PE", "PEDN", "PEFA"),
-        "CALI": ("CALI", "HCAL", "CAL", "C1", "CALX"),
+        "CALI": ("CALI", "HCAL", "CAL", "CALX", "CALS"),
         "BS": ("BS", "BIT", "BITSIZE"),
         "SP": ("SP", "SSP"),
+        "TGAS": ("TGAS", "TG", "TOTGAS", "TOTAL_GAS", "GAS_TOT"),
+        "C1": ("C1", "METH", "METHANE", "CH4", "GAS_C1"),
+        "C2": ("C2", "ETH", "ETHANE", "C2H6", "GAS_C2"),
+        "C3": ("C3", "PROP", "PROPANE", "C3H8", "GAS_C3"),
+        "IC4": ("IC4", "IBUT", "IBUTANE", "I_C4", "GAS_IC4"),
+        "NC4": ("NC4", "NBUT", "NBUTANE", "N_C4", "GAS_NC4"),
+        "C4": ("C4", "BUT", "BUTANE", "GAS_C4"),
+        "IC5": ("IC5", "IPEN", "IPENTANE", "I_C5", "GAS_IC5"),
+        "NC5": ("NC5", "NPEN", "NPENTANE", "N_C5", "GAS_NC5"),
+        "C5": ("C5", "PENT", "PENTANE", "GAS_C5"),
         "CPORE": ("CPORE", "CPOR", "CORE_POR", "CORE_POROSITY", "POR_CORE"),
         "CPERM": (
             "CPERM",
@@ -1142,7 +1235,9 @@ class Config:
             for alias in aliases:
                 alias_upper = alias.upper()
                 if alias_upper in col_map:
-                    candidate_s = pd.to_numeric(df[col_map[alias_upper]], errors="coerce")
+                    candidate_s = pd.to_numeric(
+                        df[col_map[alias_upper]], errors="coerce"
+                    )
                     if candidate_s.notna().any():
                         df[canon] = candidate_s
                         col_map[canon_upper] = canon

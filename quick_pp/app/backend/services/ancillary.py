@@ -650,6 +650,74 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "zone",
         ],
     },
+    "mud_gas": {
+        "WELL_NAME": ["well", "well_name", "wellname", "uwi", "wellbore", "well_id"],
+        "SHOW_NAME": [
+            "name",
+            "show_name",
+            "show",
+            "peak",
+            "peak_name",
+            "zone",
+            "interval",
+            "reservoir",
+            "id",
+        ],
+        "DEPTH": [
+            "depth",
+            "depth_md",
+            "md",
+            "top",
+            "top_md",
+            "depth_top",
+            "peak_depth",
+            "from",
+            "depth_m",
+            "depth_ft",
+            "start_depth",
+        ],
+        "DEPTH_BOTTOM": [
+            "depth_bottom",
+            "bottom",
+            "base",
+            "bottom_md",
+            "base_md",
+            "depth_base",
+            "to",
+            "end_depth",
+            "bottom_m",
+            "bottom_ft",
+        ],
+        "TGAS": [
+            "tgas",
+            "tg",
+            "total_gas",
+            "totgas",
+            "gas_total",
+            "gas_tot",
+            "tg_ppm",
+            "total_gas_ppm",
+            "total_gas_pct",
+        ],
+        "C1": ["c1", "methane", "meth", "ch4", "c1_ppm", "c1_pct", "gas_c1"],
+        "C2": ["c2", "ethane", "eth", "c2h6", "c2_ppm", "c2_pct", "gas_c2"],
+        "C3": ["c3", "propane", "prop", "c3h8", "c3_ppm", "c3_pct", "gas_c3"],
+        "IC4": ["ic4", "ibutane", "ibut", "iso_butane", "i_c4", "ic4h10", "ic4_ppm"],
+        "NC4": ["nc4", "nbutane", "nbut", "n_butane", "n_c4", "nc4h10", "nc4_ppm"],
+        "C4": ["c4", "butane", "but", "c4h10", "tot_c4", "total_c4", "c4_ppm"],
+        "IC5": ["ic5", "ipentane", "ipen", "iso_pentane", "i_c5", "ic5h12", "ic5_ppm"],
+        "NC5": ["nc5", "npentane", "npen", "n_pentane", "n_c5", "nc5h12", "nc5_ppm"],
+        "C5": ["c5", "pentane", "pent", "c5h12", "tot_c5", "total_c5", "c5_ppm"],
+        "REMARKS": [
+            "remarks",
+            "remark",
+            "comment",
+            "comments",
+            "notes",
+            "fluorescence",
+            "description",
+        ],
+    },
 }
 
 UNIT_EXTRACT_PATTERN = re.compile(r"[\(\[\{]\s*([a-zA-Z0-9/%.\-\^]+)\s*[\)\]\}]")
@@ -2518,6 +2586,191 @@ def delete_perforation_project(
 
 
 # ==============================================================================
+# Mud Gas Peaks / Shows (Discrete PDF Mud-Log Transcriptions) Endpoints
+# ==============================================================================
+
+
+@router.get(
+    "/mud_gas_peaks",
+    summary="List discrete mud-gas peaks/shows for a project (optional well_name)",
+    tags=["Mud Gas"],
+)
+@router.get(
+    "/wells/{well_name}/mud_gas_peaks",
+    include_in_schema=False,
+)
+def list_mud_gas_peaks_project(project_id: int, well_name: Optional[str] = None):
+    from quick_pp.app.backend.services.workspace import _ephemeral_well_configs
+    from quick_pp.app.backend.utils.auth import is_demo_mode
+
+    def _clean_records(df: pd.DataFrame) -> List[Dict[str, Any]]:
+        if df is None or df.empty:
+            return []
+        return [
+            {
+                k: (None if isinstance(v, float) and not np.isfinite(v) else v)
+                for k, v in rec.items()
+            }
+            for rec in df.to_dict(orient="records")
+        ]
+
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            if well_name:
+                if is_demo_mode():
+                    eph = _ephemeral_well_configs.get((project_id, well_name))
+                    if isinstance(eph, dict) and "mud_gas_peaks" in eph:
+                        return {"mud_gas_peaks": list(eph["mud_gas_peaks"])}
+                well = proj.get_well(well_name)
+                return {"mud_gas_peaks": _clean_records(well.get_mud_gas_peaks())}
+            all_rows = []
+            for wn in proj.get_well_names():
+                try:
+                    if is_demo_mode():
+                        eph = _ephemeral_well_configs.get((project_id, wn))
+                        if isinstance(eph, dict) and "mud_gas_peaks" in eph:
+                            for r in eph["mud_gas_peaks"]:
+                                all_rows.append({**r, "well_name": wn})
+                            continue
+                    well = proj.get_well(wn)
+                    for r in _clean_records(well.get_mud_gas_peaks()):
+                        r["well_name"] = wn
+                        all_rows.append(r)
+                except Exception:
+                    continue
+            return {"mud_gas_peaks": all_rows}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to list mud gas peaks: {e}"
+        ) from e
+
+
+@router.post(
+    "/mud_gas_peaks",
+    summary="Add or replace discrete mud-gas peaks/shows for a well",
+    tags=["Mud Gas"],
+)
+@router.post(
+    "/wells/{well_name}/mud_gas_peaks",
+    include_in_schema=False,
+)
+def add_mud_gas_peaks_project(
+    project_id: int,
+    well_name: Optional[str] = None,
+    payload: Dict[str, Any] = Body(...),
+):
+    from quick_pp.app.backend.services.workspace import _ephemeral_well_configs
+    from quick_pp.app.backend.utils.auth import is_demo_mode
+
+    if not isinstance(payload, dict) or (
+        "mud_gas_peaks" not in payload and "peaks" not in payload
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Payload must be a dict with key 'mud_gas_peaks' (or 'peaks').",
+        )
+    peaks = (
+        payload.get("mud_gas_peaks")
+        if "mud_gas_peaks" in payload
+        else payload.get("peaks")
+    )
+    peaks = peaks or []
+    replace_mode = bool(payload.get("replace", False))
+    target_well = well_name or payload.get("well_name")
+    if not target_well:
+        raise HTTPException(
+            status_code=400,
+            detail="well_name must be provided as query parameter or in payload",
+        )
+    try:
+        if is_demo_mode():
+            eph = _ephemeral_well_configs.setdefault((project_id, str(target_well)), {})
+            if replace_mode or "mud_gas_peaks" not in eph:
+                eph["mud_gas_peaks"] = list(peaks)
+            else:
+                eph["mud_gas_peaks"] = list(eph["mud_gas_peaks"]) + list(peaks)
+            return {"created": peaks}
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            well = proj.get_well(str(target_well))
+            well.add_mud_gas_peaks(peaks, replace=replace_mode)
+        invalidate_well_cache(project_id=project_id, well_name=str(target_well))
+        return {"created": peaks}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to save mud gas peaks: {e}"
+        ) from e
+
+
+@router.delete(
+    "/mud_gas_peaks/{peak_identifier}",
+    summary="Delete a mud-gas peak by ID or name (requires well_name)",
+    tags=["Mud Gas"],
+)
+@router.delete(
+    "/wells/{well_name}/mud_gas_peaks/{peak_identifier}",
+    include_in_schema=False,
+)
+def delete_mud_gas_peak_project(
+    project_id: int, peak_identifier: str, well_name: Optional[str] = None
+):
+    from quick_pp.app.backend.services.workspace import _ephemeral_well_configs
+    from quick_pp.app.backend.utils.auth import is_demo_mode
+
+    target_well = well_name
+    if not target_well:
+        raise HTTPException(
+            status_code=400,
+            detail="well_name query parameter is required to delete a mud gas peak",
+        )
+    try:
+        if is_demo_mode():
+            eph = _ephemeral_well_configs.get((project_id, str(target_well)))
+            if isinstance(eph, dict) and isinstance(eph.get("mud_gas_peaks"), list):
+                eph["mud_gas_peaks"] = [
+                    p
+                    for p in eph["mud_gas_peaks"]
+                    if str(p.get("peak_id", "")) != str(peak_identifier)
+                    and str(p.get("name", "")) != str(peak_identifier)
+                ]
+            return {"deleted": peak_identifier}
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            well = proj.get_well(str(target_well))
+            well._ensure_mud_gas_peak_schema()
+            filters = [db_objects.ORMMudGasPeak.well_id == well.well_id]
+            if str(peak_identifier).isdigit():
+                filters.append(
+                    or_(
+                        db_objects.ORMMudGasPeak.peak_id == int(peak_identifier),
+                        db_objects.ORMMudGasPeak.name == peak_identifier,
+                    )
+                )
+            else:
+                filters.append(db_objects.ORMMudGasPeak.name == peak_identifier)
+            orm_peaks = list(
+                session.scalars(select(db_objects.ORMMudGasPeak).where(*filters)).all()
+            )
+            if not orm_peaks:
+                raise ValueError(f"Mud gas peak '{peak_identifier}' not found")
+            for p in orm_peaks:
+                session.delete(p)
+        invalidate_well_cache(project_id=project_id, well_name=str(target_well))
+        return {"deleted": peak_identifier}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to delete mud gas peak: {e}"
+        ) from e
+
+
+# ==============================================================================
 # Hole Sections (Mud Program) Endpoints
 # ==============================================================================
 
@@ -2775,11 +3028,18 @@ def _convert_ancillary_numeric(
         "DEPTH",
         "DEPTH_TOP",
         "DEPTH_BASE",
+        "DEPTH_BOTTOM",
         "TOP",
         "BOTTOM",
         "BHT_DEPTH",
     ) and u in ("ft", "feet"):
         return num * 0.3048
+    if t in ("TGAS", "C1", "C2", "C3", "IC4", "NC4", "C4", "IC5", "NC5", "C5"):
+        if u in ("%", "pct", "percent", "vol%", "mol%", "%vol", "%mol"):
+            return num * 10_000.0
+        if u in ("v/v", "frac", "mol/mol", "vol/vol"):
+            return num * 1_000_000.0
+        return num
     if t in ("CPORE", "SW", "CSAT_WATER", "CSAT_OIL"):
         if u in ("%", "pct", "percent") or (not u and num > 1.0 and num <= 100.0):
             return num / 100.0
@@ -3195,6 +3455,114 @@ def commit_ancillary_data(
                     if perfs_payload:
                         well.add_perforations(perfs_payload, replace=should_replace)
                         summary_by_well[wn] = len(perfs_payload)
+
+                elif dtype in ("mud_gas", "mud_gas_peaks", "gas_peaks"):
+                    name_col, _ = col_map.get("SHOW_NAME", ("name", None))
+                    depth_col, depth_unit = col_map.get("DEPTH", ("depth", None))
+                    bot_col, bot_unit = col_map.get(
+                        "DEPTH_BOTTOM", ("depth_bottom", None)
+                    )
+                    tgas_col, tgas_unit = col_map.get("TGAS", ("tgas", None))
+                    c1_col, c1_unit = col_map.get("C1", ("c1", None))
+                    c2_col, c2_unit = col_map.get("C2", ("c2", None))
+                    c3_col, c3_unit = col_map.get("C3", ("c3", None))
+                    ic4_col, ic4_unit = col_map.get("IC4", ("ic4", None))
+                    nc4_col, nc4_unit = col_map.get("NC4", ("nc4", None))
+                    c4_col, c4_unit = col_map.get("C4", ("c4", None))
+                    ic5_col, ic5_unit = col_map.get("IC5", ("ic5", None))
+                    nc5_col, nc5_unit = col_map.get("NC5", ("nc5", None))
+                    c5_col, c5_unit = col_map.get("C5", ("c5", None))
+                    rem_col, _ = col_map.get("REMARKS", ("remarks", None))
+
+                    peaks_payload = []
+                    for idx, r in enumerate(w_rows):
+                        d_v = _convert_ancillary_numeric(
+                            r.get(depth_col), depth_unit, "DEPTH"
+                        )
+                        if d_v is None:
+                            continue
+                        b_v = (
+                            _convert_ancillary_numeric(
+                                r.get(bot_col), bot_unit, "DEPTH_BOTTOM"
+                            )
+                            if bot_col in r
+                            else None
+                        )
+                        p_name = (
+                            str(r.get(name_col, "")).strip()
+                            if name_col in r and r.get(name_col) is not None
+                            else ""
+                        )
+                        if not p_name or p_name.lower() in ("nan", "none"):
+                            p_name = f"Show-{idx + 1}"
+                        rem_val = (
+                            str(r.get(rem_col, "")).strip()
+                            if rem_col in r and r.get(rem_col) is not None
+                            else ""
+                        )
+                        if rem_val.lower() in ("nan", "none"):
+                            rem_val = ""
+                        peaks_payload.append(
+                            {
+                                "name": p_name,
+                                "depth": d_v,
+                                "depth_bottom": b_v,
+                                "tgas": _convert_ancillary_numeric(
+                                    r.get(tgas_col), tgas_unit, "TGAS"
+                                )
+                                if tgas_col in r
+                                else None,
+                                "c1": _convert_ancillary_numeric(
+                                    r.get(c1_col), c1_unit, "C1"
+                                )
+                                if c1_col in r
+                                else None,
+                                "c2": _convert_ancillary_numeric(
+                                    r.get(c2_col), c2_unit, "C2"
+                                )
+                                if c2_col in r
+                                else None,
+                                "c3": _convert_ancillary_numeric(
+                                    r.get(c3_col), c3_unit, "C3"
+                                )
+                                if c3_col in r
+                                else None,
+                                "ic4": _convert_ancillary_numeric(
+                                    r.get(ic4_col), ic4_unit, "IC4"
+                                )
+                                if ic4_col in r
+                                else None,
+                                "nc4": _convert_ancillary_numeric(
+                                    r.get(nc4_col), nc4_unit, "NC4"
+                                )
+                                if nc4_col in r
+                                else None,
+                                "c4": _convert_ancillary_numeric(
+                                    r.get(c4_col), c4_unit, "C4"
+                                )
+                                if c4_col in r
+                                else None,
+                                "ic5": _convert_ancillary_numeric(
+                                    r.get(ic5_col), ic5_unit, "IC5"
+                                )
+                                if ic5_col in r
+                                else None,
+                                "nc5": _convert_ancillary_numeric(
+                                    r.get(nc5_col), nc5_unit, "NC5"
+                                )
+                                if nc5_col in r
+                                else None,
+                                "c5": _convert_ancillary_numeric(
+                                    r.get(c5_col), c5_unit, "C5"
+                                )
+                                if c5_col in r
+                                else None,
+                                "remarks": rem_val,
+                            }
+                        )
+                    if peaks_payload:
+                        well.add_mud_gas_peaks(peaks_payload, replace=should_replace)
+                        summary_by_well[wn] = len(peaks_payload)
 
                 elif dtype in ("hole_sections", "mud_program"):
                     name_col, _ = col_map.get("SECTION_NAME", ("name", None))

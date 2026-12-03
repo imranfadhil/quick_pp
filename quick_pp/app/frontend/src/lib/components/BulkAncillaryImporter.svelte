@@ -6,6 +6,7 @@
     | 'formation_tops'
     | 'fluid_contacts'
     | 'perforations'
+    | 'mud_gas_peaks'
     | 'pressure_tests'
     | 'core_samples'
     | 'scal_pc'
@@ -66,6 +67,7 @@
     formation_tops: 'tops',
     fluid_contacts: 'contacts',
     perforations: 'perforations',
+    mud_gas_peaks: 'mud_gas',
     pressure_tests: 'pressures',
     core_samples: 'rca',
     scal_pc: 'scal',
@@ -77,6 +79,7 @@
     formation_tops: 'Map columns for Well Name (or select Target Well), Formation/Marker Name, and Measured Depth (MD).',
     fluid_contacts: 'Map columns for Well Name (or select Target Well), Contact Type (OWC/GOC/GWC/FWL), and Depth.',
     perforations: 'Map columns for Well Name (or select Target Well), Perforation Name, Top MD, Bottom MD, and Description.',
+    mud_gas_peaks: 'Map columns for discrete mud-gas peaks/shows (e.g. transcribed from PDF mud logs): Peak Depth (MD), optional Bottom MD, TGAS, C1–C3 (required), plus optional IC4/NC4 or C4, IC5/NC5 or C5 (% auto-converted to ppm).',
     pressure_tests: 'Map columns for Well Name (or select Target Well), Test Depth and Formation Pressure, plus optional Mobility, Permeability, Temperature and Remarks.',
     core_samples: 'Map columns for Well Name (or select Target Well), Plug Depth, Core Porosity (CPORE), Permeability (CPERM), and Geological Facies.',
     scal_pc: 'Map columns for Well Name (or select Target Well), Capillary Pressure (PC), and Water Saturation (SW).',
@@ -117,6 +120,23 @@
       { key: 'TOP', label: 'TOP — Perforation Top MD *', required: true },
       { key: 'BOTTOM', label: 'BOTTOM — Perforation Bottom MD *', required: true },
       { key: 'DESCRIPTION', label: 'DESCRIPTION — Gun / Shot Density / Comment' }
+    ],
+    mud_gas_peaks: [
+      { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },
+      { key: 'SHOW_NAME', label: 'SHOW_NAME — Peak / Show / Zone Name' },
+      { key: 'DEPTH', label: 'DEPTH — Peak or Top Depth MD *', required: true },
+      { key: 'DEPTH_BOTTOM', label: 'DEPTH_BOTTOM — Optional Interval Bottom MD' },
+      { key: 'TGAS', label: 'TGAS — Total Gas (ppm; % auto-converted)' },
+      { key: 'C1', label: 'C1 — Methane (ppm; % auto-converted)' },
+      { key: 'C2', label: 'C2 — Ethane (ppm; % auto-converted)' },
+      { key: 'C3', label: 'C3 — Propane (ppm; % auto-converted)' },
+      { key: 'IC4', label: 'IC4 — Iso-Butane (ppm)' },
+      { key: 'NC4', label: 'NC4 — Normal Butane (ppm)' },
+      { key: 'C4', label: 'C4 — Total Butanes (if not split)' },
+      { key: 'IC5', label: 'IC5 — Iso-Pentane (ppm)' },
+      { key: 'NC5', label: 'NC5 — Normal Pentane (ppm)' },
+      { key: 'C5', label: 'C5 — Total Pentanes (if not split)' },
+      { key: 'REMARKS', label: 'REMARKS — Show Notes / Fluorescence / PDF Ref' }
     ],
     pressure_tests: [
       { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },

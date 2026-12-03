@@ -791,6 +791,98 @@ def _load_well_hole_sections(project_id: int, well_name: str) -> List[Dict[str, 
     return []
 
 
+def _load_well_mud_gas_peaks(project_id: int, well_name: str) -> List[Dict[str, Any]]:
+    """Load discrete ancillary mud-gas peaks/shows for a well from ephemeral config or DB."""
+    if _isolated_evaluation.get() is not None:
+        return []
+    eph = _ephemeral_well_configs.get(
+        (project_id, well_name)
+    ) or _ephemeral_well_configs.get(
+        (project_id, resolve_db_well_name(project_id, well_name))
+    )
+    if isinstance(eph, dict) and isinstance(eph.get("mud_gas_peaks"), list):
+        return list(eph["mud_gas_peaks"])
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            well_obj = proj.get_well(resolve_db_well_name(project_id, well_name))
+            pk_df = well_obj.get_mud_gas_peaks()
+            if isinstance(pk_df, pd.DataFrame) and not pk_df.empty:
+                return pk_df.to_dict(orient="records")
+    except Exception:
+        pass
+    return []
+
+
+def _synthesize_mud_gas_from_peaks(
+    depths: pd.Series,
+    peaks: List[Dict[str, Any]],
+    point_half_window_m: float = 5.0,
+) -> Dict[str, pd.Series]:
+    """Project discrete ancillary mud-gas peaks/intervals onto a well's depth grid.
+
+    - Interval peaks (`depth` to `depth_bottom`) populate all samples inside `[depth, depth_bottom]`.
+    - Single-depth point peaks (`depth_bottom is None`) populate samples within
+      `depth ± point_half_window_m`, breaking ties in favor of the nearest peak.
+    """
+    d_arr = pd.to_numeric(depths, errors="coerce").to_numpy(dtype=float)
+    n = len(d_arr)
+    fields = ("TGAS", "C1", "C2", "C3", "IC4", "NC4", "C4", "IC5", "NC5", "C5")
+    arrays = {f: np.full(n, np.nan, dtype=float) for f in fields}
+    best_dist = np.full(n, np.inf, dtype=float)
+    half_win = max(float(point_half_window_m or 5.0), 0.1)
+
+    for peak in peaks or []:
+        if not isinstance(peak, dict):
+            continue
+        d_top_raw = peak.get("depth")
+        if d_top_raw is None:
+            continue
+        try:
+            d_top = float(d_top_raw)
+        except (TypeError, ValueError):
+            continue
+        if not np.isfinite(d_top):
+            continue
+        d_bot_raw = peak.get("depth_bottom")
+        d_bot = None
+        if d_bot_raw is not None and pd.notna(d_bot_raw):
+            try:
+                val_b = float(d_bot_raw)
+                if np.isfinite(val_b) and val_b > d_top:
+                    d_bot = val_b
+            except (TypeError, ValueError):
+                d_bot = None
+
+        if d_bot is not None:
+            mask = np.isfinite(d_arr) & (d_arr >= d_top) & (d_arr <= d_bot)
+            # Interval peaks have priority (distance 0) inside their span
+            dist = np.where(mask, 0.0, np.inf)
+        else:
+            dist = np.abs(d_arr - d_top)
+            mask = np.isfinite(d_arr) & (dist <= half_win)
+
+        take = mask & (dist <= best_dist)
+        if not np.any(take):
+            continue
+        best_dist = np.where(take, dist, best_dist)
+        for f in fields:
+            raw_v = peak.get(f.lower(), peak.get(f))
+            if raw_v is not None and pd.notna(raw_v):
+                try:
+                    fv = float(raw_v)
+                    if np.isfinite(fv) and fv >= 0.0:
+                        arrays[f][take] = fv
+                except (TypeError, ValueError):
+                    pass
+
+    return {
+        f: pd.Series(arr, index=depths.index, dtype=float)
+        for f, arr in arrays.items()
+        if np.isfinite(arr).any()
+    }
+
+
 def _synthesize_bitsize_series(
     depths: pd.Series, hole_sections: List[Dict[str, Any]]
 ) -> pd.Series:
@@ -3089,6 +3181,18 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         1.60,
         description="Compressional to shear velocity ratio (Vp/Vs) cutoff below which fluid is gas",
     )
+    mud_gas_min_total: float = Field(
+        0.0,
+        description="Minimum total mud-gas concentration (ppm) for Haworth gas composition classification",
+    )
+    mud_gas_source: str = Field(
+        "auto",
+        description="Mud-gas data source when fluid_typing_method='mud_gas': 'auto' (log curves with ancillary peak fallback), 'log', or 'ancillary'",
+    )
+    mud_gas_peak_window_m: float = Field(
+        5.0,
+        description="Half-window (m) around single-depth ancillary mud-gas peaks when projecting onto log depths",
+    )
     sw_pay_cutoff: float = Field(
         0.65,
         description="Maximum water saturation for hydrocarbon pay (SWE when sat_basis='effective', SWT when 'total')",
@@ -4205,6 +4309,49 @@ def workspace_well_bundle(
             if p.get("top") is not None
         ]
 
+        mg_peaks_raw = (
+            list(eph_cfg["mud_gas_peaks"])
+            if (
+                isinstance(eph_cfg, dict)
+                and isinstance(eph_cfg.get("mud_gas_peaks"), list)
+            )
+            else _df_or_list(ancillary.get("mud_gas_peaks"))
+        )
+
+        def _opt_gas_num(val: Any) -> Optional[float]:
+            if val is None:
+                return None
+            try:
+                f = float(val)
+                return f if np.isfinite(f) else None
+            except (TypeError, ValueError):
+                return None
+
+        mud_gas_peaks = [
+            {
+                "id": f"mgp-{i}-{p.get('peak_id', i)}",
+                "peak_id": int(p["peak_id"])
+                if p.get("peak_id") is not None and str(p.get("peak_id")).isdigit()
+                else None,
+                "name": str(p.get("name") or f"Show-{i + 1}"),
+                "depth": float(p.get("depth", 0.0)),
+                "depth_bottom": _opt_gas_num(p.get("depth_bottom")),
+                "tgas": _opt_gas_num(p.get("tgas")),
+                "c1": _opt_gas_num(p.get("c1")),
+                "c2": _opt_gas_num(p.get("c2")),
+                "c3": _opt_gas_num(p.get("c3")),
+                "ic4": _opt_gas_num(p.get("ic4")),
+                "nc4": _opt_gas_num(p.get("nc4")),
+                "c4": _opt_gas_num(p.get("c4")),
+                "ic5": _opt_gas_num(p.get("ic5")),
+                "nc5": _opt_gas_num(p.get("nc5")),
+                "c5": _opt_gas_num(p.get("c5")),
+                "remarks": str(p.get("remarks") or ""),
+            }
+            for i, p in enumerate(mg_peaks_raw)
+            if p.get("depth") is not None
+        ]
+
         hs_raw = (
             list(eph_cfg["hole_sections"])
             if (
@@ -4499,6 +4646,7 @@ def workspace_well_bundle(
                 "contacts": contacts,
                 "perforations": perforations,
                 "hole_sections": hole_sections,
+                "mud_gas_peaks": mud_gas_peaks,
                 "core_samples": core_samples_list,
                 "scal_pc": scal_pc_list,
                 "pressure_tests": _df_or_list(ancillary.get("pressure_tests")),
@@ -10346,13 +10494,118 @@ def workspace_saturation(
             if cand:
                 fluid_in_df[col_name] = pd.to_numeric(df[cand], errors="coerce")
 
-        for c_gas in ["C1", "C2", "C3", "IC4", "NC4", "IC5", "NC5"]:
-            cand = next((c for c in (c_gas, c_gas.lower()) if c in df.columns), None)
-            if cand:
-                fluid_in_df[c_gas] = pd.to_numeric(df[cand], errors="coerce")
+        gas_aliases = {
+            "TGAS": ("TGAS", "TG", "TOTGAS", "TOTAL_GAS", "GAS_TOT"),
+            "C1": ("C1", "METH", "METHANE", "CH4", "GAS_C1"),
+            "C2": ("C2", "ETH", "ETHANE", "C2H6", "GAS_C2"),
+            "C3": ("C3", "PROP", "PROPANE", "C3H8", "GAS_C3"),
+            "IC4": ("IC4", "IBUT", "IBUTANE", "I_C4", "GAS_IC4"),
+            "NC4": ("NC4", "NBUT", "NBUTANE", "N_C4", "GAS_NC4"),
+            "C4": ("C4", "BUT", "BUTANE", "GAS_C4"),
+            "IC5": ("IC5", "IPEN", "IPENTANE", "I_C5", "GAS_IC5"),
+            "NC5": ("NC5", "NPEN", "NPENTANE", "N_C5", "GAS_NC5"),
+            "C5": ("C5", "PENT", "PENTANE", "GAS_C5"),
+        }
+        df_cols_upper = {str(c).upper(): c for c in df.columns}
+        curve_units_upper: Dict[str, str] = {}
+        try:
+            with get_db() as _u_session:
+                _u_proj = db_objects.Project.load(_u_session, project_id=project_id)
+                if well_name in set(_u_proj.get_well_names()):
+                    _u_well = _u_proj.get_well(well_name)
+                    curve_units_upper = {
+                        str(c.mnemonic).upper(): str(c.unit or "").strip().upper()
+                        for c in _u_well._orm_well.curves
+                    }
+        except Exception:
+            curve_units_upper = {}
+        caliper_units = {"IN", "IN.", "INCH", "INCHES", "MM", "CM"}
+
+        detected_gas_keys: set[str] = set()
+        for canon_gas, aliases in gas_aliases.items():
+            for cand_up in aliases:
+                actual_col = df_cols_upper.get(cand_up)
+                if not actual_col:
+                    continue
+                # Guard against 4-arm caliper curves named C1/C2 (units in/mm)
+                if (
+                    cand_up in ("C1", "C2")
+                    and curve_units_upper.get(cand_up, "") in caliper_units
+                ):
+                    continue
+                s_num = pd.to_numeric(df[actual_col], errors="coerce")
+                if s_num.notna().any():
+                    fluid_in_df[canon_gas] = s_num
+                    detected_gas_keys.add(canon_gas)
+                    break
+
+        norm_mg_source = str(req.mud_gas_source or "auto").strip().lower()
+        has_log_gas_core = {"C1", "C2", "C3"}.issubset(detected_gas_keys)
+        used_ancillary_mud_gas = False
+        norm_ft_method = (req.fluid_typing_method or "neutron_density").lower().strip()
+
+        if norm_ft_method == "mud_gas" and (
+            norm_mg_source == "ancillary"
+            or (norm_mg_source == "auto" and not has_log_gas_core)
+        ):
+            anc_peaks = _load_well_mud_gas_peaks(project_id, well_name)
+            if anc_peaks:
+                # Clear log gas columns if user explicitly forced ancillary peaks
+                if norm_mg_source == "ancillary":
+                    for k_clear in list(detected_gas_keys):
+                        fluid_in_df.drop(
+                            columns=[k_clear], inplace=True, errors="ignore"
+                        )
+                    detected_gas_keys.clear()
+                synth_gas = _synthesize_mud_gas_from_peaks(
+                    depth,
+                    anc_peaks,
+                    point_half_window_m=float(req.mud_gas_peak_window_m or 5.0),
+                )
+                for g_col, g_ser in synth_gas.items():
+                    fluid_in_df[g_col] = g_ser
+                    detected_gas_keys.add(g_col)
+                if {"C1", "C2", "C3"}.issubset(detected_gas_keys):
+                    used_ancillary_mud_gas = True
+                    sat_warnings.append(
+                        f"Using {len(anc_peaks)} discrete ancillary mud-gas peak(s) "
+                        f"(±{float(req.mud_gas_peak_window_m or 5.0):.1f} m window for point peaks)."
+                    )
 
         from quick_pp.fluid_type import classify_fluid_types
         from quick_pp.saturation import extract_fluid_contacts_and_limits
+
+        if norm_ft_method == "mud_gas":
+            has_c4_curve = bool(detected_gas_keys & {"IC4", "NC4", "C4"})
+            has_c5_curve = bool(detected_gas_keys & {"IC5", "NC5", "C5"})
+            if not has_c4_curve and not has_c5_curve:
+                sat_warnings.append(
+                    "Mud gas analysis running in C1–C3 mode (no C4/C5 curves): Character Ratio (Ch) "
+                    "cannot be computed to separate Condensate from High-GOR Oil."
+                )
+            elif not has_c5_curve:
+                sat_warnings.append(
+                    "Pentanes (IC5/NC5 or C5) not found; Haworth Wetness and Character ratios are "
+                    "computed from C1–C4 only and may slightly underestimate oil heaviness."
+                )
+            if "TGAS" not in detected_gas_keys:
+                sat_warnings.append(
+                    "No Total Gas (TGAS/TG) curve found; Gas Quality Ratio (GQR) QC cannot be verified."
+                )
+            try:
+                hs_mud = _load_well_hole_sections(project_id, well_name)
+                obm_secs = [
+                    s
+                    for s in (hs_mud or [])
+                    if str(s.get("mud_type") or "").strip().upper() in ("OBM", "SBM")
+                ]
+                if obm_secs:
+                    sat_warnings.append(
+                        "Oil-/synthetic-based mud (OBM/SBM) detected in hole sections; heavier gas "
+                        "components (C3–C5) can partition into base oil and bias Haworth ratios."
+                    )
+            except Exception:
+                pass
 
         classified = classify_fluid_types(
             df=fluid_in_df,
@@ -10363,6 +10616,7 @@ def workspace_saturation(
             crossover_cutoff=float(req.gas_crossover_cutoff),
             rho_hc_cutoff=float(req.rho_hc_cutoff),
             vp_vs_cutoff=float(req.vp_vs_cutoff),
+            min_total_gas=float(req.mud_gas_min_total),
             allow_unconfirmed=bool(req.allow_unconfirmed),
             enforce_segregation=bool(req.enforce_fluid_segregation),
             sw_col="SWT",
@@ -10383,6 +10637,19 @@ def workspace_saturation(
         bvhc_s = classified["BVHC"].copy()
         rho_hc_s = classified["RHO_HC"].copy()
         fluid_type_s = classified["FLUID_TYPE"].copy()
+        mud_gas_output_cols: Dict[str, pd.Series] = {}
+        for mg_col in (
+            "GAS_WH",
+            "GAS_BH",
+            "GAS_CH",
+            "GAS_GQR",
+            "GQ_FLAG",
+            "HC_TYPE_FLAG",
+            "GAS_C1_C2",
+            "GAS_C1_C3",
+        ):
+            if mg_col in classified.columns:
+                mud_gas_output_cols[mg_col] = classified[mg_col].copy()
 
         # Apply manual interactive overrides if provided. Override values (fixed, cap, floor) are in the
         # active basis (SWE when effective, SWT when total); the other basis is re-derived afterwards
@@ -10542,6 +10809,7 @@ def workspace_saturation(
                 "RHO_HC": rho_hc_s,
                 "VCL_OVER_PHI": vcl_phi_s,
                 "CWA": cwa_s,
+                **mud_gas_output_cols,
             }
         )
 
@@ -10563,6 +10831,9 @@ def workspace_saturation(
             save_sat_cols.insert(2, "SWE")
         if rho_hc_s.notna().any():
             save_sat_cols.append("RHO_HC")
+        for mg_col, mg_series in mud_gas_output_cols.items():
+            if mg_series.notna().any():
+                save_sat_cols.append(mg_col)
         if req.phit is not None:
             save_sat_cols.append("PHIT")
         if req.phie is not None:
@@ -10631,6 +10902,7 @@ def workspace_saturation(
                 "gas_crossover_cutoff": float(req.gas_crossover_cutoff),
                 "rho_hc_cutoff": float(req.rho_hc_cutoff),
                 "vp_vs_cutoff": float(req.vp_vs_cutoff),
+                "mud_gas_min_total": float(req.mud_gas_min_total),
                 "sw_pay_cutoff": float(req.sw_pay_cutoff),
                 "phit_cutoff": float(req.phit_cutoff),
                 "vsh_cutoff": float(req.vsh_cutoff),
@@ -10664,6 +10936,10 @@ def workspace_saturation(
                 "VGAS": _curve_summary_stats(vgas_s),
                 "VUNC": _curve_summary_stats(vunc_s),
                 "RHO_HC": _curve_summary_stats(rho_hc_s),
+                **{
+                    mg_col: _curve_summary_stats(mg_series)
+                    for mg_col, mg_series in mud_gas_output_cols.items()
+                },
             },
             **dataframe_to_columnar(out_df),
         }
@@ -11830,7 +12106,9 @@ def _execute_workspace_rock_typing(
     well_full_updates: Dict[str, pd.DataFrame] = {}
     well_dfs: List[pd.DataFrame] = []
     binned_lookup: Dict[Tuple[str, float], int] = {}
-    ml_lookup: Dict[Tuple[str, float], Tuple[Optional[int], Optional[float], Optional[float]]] = {}
+    ml_lookup: Dict[
+        Tuple[str, float], Tuple[Optional[int], Optional[float], Optional[float]]
+    ] = {}
 
     if run_ml or req.include_non_reservoir or direct_vsh_log_prop:
         try:
@@ -12380,16 +12658,9 @@ def _execute_workspace_rock_typing(
                     and np.isnan(cb_v)
                 ):
                     cb_v = 0.0
-                ml_v = (
-                    float(m_hit[0]) if (m_hit and m_hit[0] is not None) else np.nan
-                )
-                vdl_v = (
-                    float(m_hit[2]) if (m_hit and m_hit[2] is not None) else np.nan
-                )
-                if (
-                    not req.apply_classifier_propagation
-                    or prop_mode == "cutoff_only"
-                ):
+                ml_v = float(m_hit[0]) if (m_hit and m_hit[0] is not None) else np.nan
+                vdl_v = float(m_hit[2]) if (m_hit and m_hit[2] is not None) else np.nan
+                if not req.apply_classifier_propagation or prop_mode == "cutoff_only":
                     act_v = cb_v
                 elif prop_mode == "full_ml":
                     act_v = ml_v if not np.isnan(ml_v) else cb_v

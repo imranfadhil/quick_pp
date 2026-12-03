@@ -2393,10 +2393,13 @@ def fast_read_las(
 def mnemonic_mapper(
     curves_or_columns: Union[List[str], pd.DataFrame],
     custom_mapping: Optional[Dict[str, str]] = None,
+    curve_units: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     """Map raw vendor curve mnemonics to standard `quick_pp` mnemonics.
 
     Preserves unique mappings and avoids colliding with an already-present target mnemonic.
+    When `curve_units` is provided, disambiguates 4-arm caliper `C1` (in/mm) from mud-gas
+    methane `C1` (ppm/%/u).
     """
     if isinstance(curves_or_columns, pd.DataFrame):
         raw_cols = [str(c) for c in curves_or_columns.columns]
@@ -2408,17 +2411,31 @@ def mnemonic_mapper(
         for k, v in (custom_mapping or {}).items()
         if k and v
     }
+    units_up = {
+        str(k).strip().upper(): str(v or "").strip().upper()
+        for k, v in (curve_units or {}).items()
+    }
+    caliper_length_units = {"IN", "IN.", "INCH", "INCHES", "MM", "CM"}
     existing_up = {c.strip().upper() for c in raw_cols}
     assigned_targets: set[str] = set()
     mapping: Dict[str, str] = {}
 
     # First pass: exact canonical names keep their identity
+    # (unless C1 carries caliper length units and no CALI curve exists in the file)
     for col in raw_cols:
         col_up = col.strip().upper()
         if col_up in custom_up:
             target = custom_up[col_up]
             mapping[col] = target
             assigned_targets.add(target)
+        elif (
+            col_up == "C1"
+            and units_up.get(col_up, "") in caliper_length_units
+            and "CALI" not in existing_up
+            and "CALI" not in assigned_targets
+        ):
+            mapping[col] = "CALI"
+            assigned_targets.add("CALI")
         elif col_up in Config.MNEMONIC_ALIASES:
             mapping[col] = col_up
             assigned_targets.add(col_up)
@@ -2694,7 +2711,9 @@ def standardize_curve_units(
         str(k).strip().upper(): str(v or "").strip()
         for k, v in (curve_units or {}).items()
     }
-    col_map = mnemonic_mapper(out_df, custom_mapping=custom_mnemonic_map)
+    col_map = mnemonic_mapper(
+        out_df, custom_mapping=custom_mnemonic_map, curve_units=units_in
+    )
 
     # Map units and handle any duplicate target mnemonics within the same file
     std_units: Dict[str, str] = {}
@@ -2873,6 +2892,42 @@ def standardize_curve_units(
         else:
             out_df[scol] = s.astype(np.float32)
             std_units[scol] = std_units.get(scol) or "us/ft"
+
+    # 5. Mud-gas concentration standardization (% / fraction -> ppm)
+    mud_gas_bases = {"TGAS", "C1", "C2", "C3", "IC4", "NC4", "C4", "IC5", "NC5", "C5"}
+    for gcol in list(out_df.columns):
+        base_gcol = re.sub(r"_\d+$", "", str(gcol).strip().upper())
+        if base_gcol not in mud_gas_bases:
+            continue
+        raw_u = std_units.get(gcol, "").strip().upper()
+        s = pd.to_numeric(out_df[gcol], errors="coerce")
+        if raw_u in ("%", "PCT", "PERCENT", "VOL%", "MOL%", "%VOL", "%MOL"):
+            out_df[gcol] = (s * 10_000.0).astype(np.float32)
+            conversions[gcol] = {
+                "curve": gcol,
+                "from_unit": raw_u,
+                "to_unit": "ppm",
+                "factor": 10_000.0,
+                "badge": f"{gcol}: {raw_u} -> ppm",
+            }
+            std_units[gcol] = "ppm"
+        elif raw_u in ("V/V", "FRAC", "MOL/MOL", "VOL/VOL"):
+            out_df[gcol] = (s * 1_000_000.0).astype(np.float32)
+            conversions[gcol] = {
+                "curve": gcol,
+                "from_unit": raw_u,
+                "to_unit": "ppm",
+                "factor": 1_000_000.0,
+                "badge": f"{gcol}: {raw_u} -> ppm",
+            }
+            std_units[gcol] = "ppm"
+        elif raw_u in ("PPM", "PPMV", "PPMM", "PPM_V", "PPM_M"):
+            out_df[gcol] = s.astype(np.float32)
+            std_units[gcol] = "ppm"
+        else:
+            out_df[gcol] = s.astype(np.float32)
+            if not std_units.get(gcol):
+                std_units[gcol] = "ppm"
 
     # Downcast remaining numeric petrophysical curves to float32 (keep DEPTH, TVD, TVDSS as float64)
     for col in out_df.columns:

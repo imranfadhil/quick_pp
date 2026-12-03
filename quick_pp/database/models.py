@@ -193,6 +193,12 @@ class Well(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    mud_gas_peaks: Mapped[List["MudGasPeak"]] = relationship(
+        "MudGasPeak",
+        back_populates="well",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
     __table_args__ = (UniqueConstraint("project_id", "uwi", name="uq_project_id_uwi"),)
 
@@ -317,6 +323,39 @@ class Perforation(Base):
 
     def __repr__(self):
         return f"<Perforation(perf_id={self.perf_id}, well_id={self.well_id}, name='{self.name}', top={self.top}, bottom={self.bottom})>"
+
+
+class MudGasPeak(Base):
+    """Discrete mud-gas chromatograph peak or show interval (e.g. transcribed from PDF mud logs)."""
+
+    __tablename__ = "mud_gas_peaks"
+
+    peak_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    well_id: Mapped[int] = mapped_column(
+        ForeignKey("wells.well_id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    depth: Mapped[float] = mapped_column(REAL, nullable=False)
+    depth_bottom: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    tgas: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    c1: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    c2: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    c3: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    ic4: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    nc4: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    c4: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    ic5: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    nc5: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    c5: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    well: Mapped["Well"] = relationship("Well", back_populates="mud_gas_peaks")
+
+    def __repr__(self):
+        return (
+            f"<MudGasPeak(peak_id={self.peak_id}, well_id={self.well_id}, "
+            f"name='{self.name}', depth={self.depth}, c1={self.c1})>"
+        )
 
 
 class HoleSection(Base):

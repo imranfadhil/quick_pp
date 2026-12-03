@@ -320,6 +320,12 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 					done: `Hole sections saved (${wellName})`,
 					detail: wellName
 				};
+			case 'mud_gas_peaks':
+				return {
+					active: `Saving mud gas peaks (${wellName})...`,
+					done: `Mud gas peaks saved (${wellName})`,
+					detail: wellName
+				};
 			case 'core_samples':
 				return {
 					active: `Saving core plug samples (${wellName})...`,
@@ -686,6 +692,7 @@ export async function saveAncillaryItems(
 		| 'fluid_contacts'
 		| 'perforations'
 		| 'hole_sections'
+		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
 		| 'pressure_tests'
@@ -695,6 +702,7 @@ export async function saveAncillaryItems(
 		| 'contacts'
 		| 'perforations'
 		| 'hole_sections'
+		| 'mud_gas_peaks'
 		| 'samples'
 		| 'pc_data'
 		| 'tests'
@@ -743,6 +751,7 @@ export async function deleteAncillaryItem(
 		| 'fluid_contacts'
 		| 'perforations'
 		| 'hole_sections'
+		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
 		| 'pressure_tests',

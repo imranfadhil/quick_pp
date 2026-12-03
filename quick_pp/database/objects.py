@@ -38,6 +38,9 @@ from quick_pp.database.models import (
     HoleSection as ORMHoleSection,
 )
 from quick_pp.database.models import (
+    MudGasPeak as ORMMudGasPeak,
+)
+from quick_pp.database.models import (
     Perforation as ORMPerforation,
 )
 from quick_pp.database.models import (
@@ -655,6 +658,8 @@ class Project(object):
                 well_obj.add_perforations(ancillary_data["perforations"])
             if "hole_sections" in ancillary_data:
                 well_obj.add_hole_sections(ancillary_data["hole_sections"])
+            if "mud_gas_peaks" in ancillary_data:
+                well_obj.add_mud_gas_peaks(ancillary_data["mud_gas_peaks"])
             if "core_data" in ancillary_data:
                 for core_sample_data in ancillary_data["core_data"]:
                     well_obj.add_core_sample_with_measurements(**core_sample_data)
@@ -2940,6 +2945,179 @@ class Well(object):
         logger.debug(f"Retrieved {len(df)} perforations for well '{self.name}'.")
         return df
 
+    def _ensure_mud_gas_peak_schema(self):
+        """Ensure the `mud_gas_peaks` table exists on existing databases."""
+        try:
+            bind = self.db_session.get_bind()
+            ORMMudGasPeak.__table__.create(bind=bind, checkfirst=True)
+        except Exception as exc:
+            logger.debug(f"Mud gas peak schema check note: {exc}")
+
+    def add_mud_gas_peaks(
+        self, peaks: List[Dict[str, Any]], replace: bool = False
+    ) -> None:
+        """Add, update, or replace discrete mud-gas chromatograph peaks/shows for the well."""
+        self._ensure_mud_gas_peak_schema()
+        logger.info(
+            f"Adding/updating {len(peaks or [])} mud gas peaks for well '{self.name}' (replace={replace})."
+        )
+        if replace:
+            self.db_session.execute(
+                delete(ORMMudGasPeak).where(ORMMudGasPeak.well_id == self.well_id)
+            )
+            self.db_session.flush()
+
+        def _opt_nonneg(val: Any) -> Optional[float]:
+            if val is None or val == "":
+                return None
+            try:
+                f = float(val)
+                return f if np.isfinite(f) and f >= 0.0 else None
+            except (TypeError, ValueError):
+                return None
+
+        def _opt_float(val: Any) -> Optional[float]:
+            if val is None or val == "":
+                return None
+            try:
+                f = float(val)
+                return f if np.isfinite(f) else None
+            except (TypeError, ValueError):
+                return None
+
+        existing_rows: List[ORMMudGasPeak] = []
+        if not replace:
+            existing_rows = list(
+                self.db_session.scalars(
+                    select(ORMMudGasPeak).where(ORMMudGasPeak.well_id == self.well_id)
+                )
+            )
+
+        for idx, row in enumerate(peaks or []):
+            if not isinstance(row, dict):
+                continue
+            depth_val = _opt_float(
+                row.get("depth")
+                if row.get("depth") is not None
+                else row.get("top", row.get("depth_top", row.get("md")))
+            )
+            if depth_val is None:
+                continue
+            bot_val = _opt_float(
+                row.get("depth_bottom")
+                if row.get("depth_bottom") is not None
+                else row.get("bottom", row.get("base"))
+            )
+            if bot_val is not None and bot_val < depth_val:
+                depth_val, bot_val = bot_val, depth_val
+            name_raw = str(row.get("name") or row.get("show_name") or "").strip()
+            name_val = (
+                name_raw
+                if name_raw and name_raw.lower() not in ("nan", "none")
+                else f"Peak-{idx + 1}"
+            )
+            rem_raw = str(row.get("remarks") or row.get("remark") or "").strip()
+            rem_val = (
+                rem_raw if rem_raw and rem_raw.lower() not in ("nan", "none") else None
+            )
+
+            fields = {
+                "name": name_val,
+                "depth": float(depth_val),
+                "depth_bottom": float(bot_val) if bot_val is not None else None,
+                "tgas": _opt_nonneg(row.get("tgas", row.get("tg"))),
+                "c1": _opt_nonneg(row.get("c1")),
+                "c2": _opt_nonneg(row.get("c2")),
+                "c3": _opt_nonneg(row.get("c3")),
+                "ic4": _opt_nonneg(row.get("ic4")),
+                "nc4": _opt_nonneg(row.get("nc4")),
+                "c4": _opt_nonneg(row.get("c4")),
+                "ic5": _opt_nonneg(row.get("ic5")),
+                "nc5": _opt_nonneg(row.get("nc5")),
+                "c5": _opt_nonneg(row.get("c5")),
+                "remarks": rem_val,
+            }
+
+            matched = None
+            if not replace:
+                for ex in existing_rows:
+                    if abs(float(ex.depth) - fields["depth"]) <= 1e-3 and (
+                        (ex.name or "") == fields["name"]
+                    ):
+                        matched = ex
+                        break
+            if matched is not None:
+                for k, v in fields.items():
+                    setattr(matched, k, v)
+            else:
+                obj = ORMMudGasPeak(well_id=self.well_id, **fields)
+                self.db_session.add(obj)
+                existing_rows.append(obj)
+
+        self.db_session.flush()
+
+    def get_mud_gas_peaks(self) -> pd.DataFrame:
+        """Retrieves all discrete mud-gas peaks/shows for the well as a DataFrame."""
+        cols = [
+            "peak_id",
+            "name",
+            "depth",
+            "depth_bottom",
+            "tgas",
+            "c1",
+            "c2",
+            "c3",
+            "ic4",
+            "nc4",
+            "c4",
+            "ic5",
+            "nc5",
+            "c5",
+            "remarks",
+        ]
+        try:
+            self._ensure_mud_gas_peak_schema()
+            peaks = list(
+                self.db_session.scalars(
+                    select(ORMMudGasPeak)
+                    .where(ORMMudGasPeak.well_id == self.well_id)
+                    .order_by(ORMMudGasPeak.depth)
+                )
+            )
+        except Exception:
+            try:
+                self.db_session.rollback()
+            except Exception:
+                pass
+            peaks = []
+
+        if not peaks:
+            return pd.DataFrame(columns=cols)
+
+        data = [
+            {
+                "peak_id": int(p.peak_id),
+                "name": p.name or "",
+                "depth": float(p.depth),
+                "depth_bottom": float(p.depth_bottom)
+                if p.depth_bottom is not None
+                else None,
+                "tgas": float(p.tgas) if p.tgas is not None else None,
+                "c1": float(p.c1) if p.c1 is not None else None,
+                "c2": float(p.c2) if p.c2 is not None else None,
+                "c3": float(p.c3) if p.c3 is not None else None,
+                "ic4": float(p.ic4) if p.ic4 is not None else None,
+                "nc4": float(p.nc4) if p.nc4 is not None else None,
+                "c4": float(p.c4) if p.c4 is not None else None,
+                "ic5": float(p.ic5) if p.ic5 is not None else None,
+                "nc5": float(p.nc5) if p.nc5 is not None else None,
+                "c5": float(p.c5) if p.c5 is not None else None,
+                "remarks": p.remarks or "",
+            }
+            for p in peaks
+        ]
+        return pd.DataFrame(data).sort_values(by=["depth"]).reset_index(drop=True)
+
     def _ensure_hole_section_schema(self):
         """Ensure the `hole_sections` table and all extended columns exist."""
         try:
@@ -4113,6 +4291,7 @@ class Well(object):
             "well_surveys": self.get_well_surveys(),
             "perforations": self.get_perforations(),
             "hole_sections": self.get_hole_sections(),
+            "mud_gas_peaks": self.get_mud_gas_peaks(),
             "core_data": self.get_core_data(),
         }
         return ancillary_data

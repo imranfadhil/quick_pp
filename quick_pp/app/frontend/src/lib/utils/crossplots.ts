@@ -14,6 +14,7 @@ export type CrossplotId =
 	| 'bqv'
 	| 'water-leg-m'
 	| 'fluid-typing'
+	| 'mud-gas'
 	| 'histogram'
 	| 'curve-depth'
 	| 'depth-alignment-qc'
@@ -203,6 +204,11 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'fluid-typing',
 		label: 'Fluid Typing (NPHI vs RHOB / ρ_hc)',
+		single: { group: 'Step 5 · Saturation', steps: ['saturation'] }
+	},
+	{
+		id: 'mud-gas',
+		label: 'Mud Gas Analysis (Haworth Wh/Bh/Ch)',
 		single: { group: 'Step 5 · Saturation', steps: ['saturation'] }
 	},
 	{

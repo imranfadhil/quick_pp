@@ -18,6 +18,7 @@
 		| 'formation_tops'
 		| 'fluid_contacts'
 		| 'perforations'
+		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
 		| 'pressure_tests'
@@ -66,7 +67,17 @@
 		'SW',
 		'VSH',
 		'VCLAY',
-		'PERM'
+		'PERM',
+		'TGAS',
+		'C1',
+		'C2',
+		'C3',
+		'IC4',
+		'NC4',
+		'C4',
+		'IC5',
+		'NC5',
+		'C5'
 	];
 
 	async function handleFileSelect(e: Event) {
@@ -372,6 +383,7 @@
 					['formation_tops', 'Formation Tops'],
 					['fluid_contacts', 'Fluid Contacts'],
 					['perforations', 'Perforations'],
+					['mud_gas_peaks', 'Mud Gas Peaks'],
 					['core_samples', 'RCA Core Plugs'],
 					['scal_pc', 'SCAL (Pc)'],
 					['pressure_tests', 'Pressure Tests'],

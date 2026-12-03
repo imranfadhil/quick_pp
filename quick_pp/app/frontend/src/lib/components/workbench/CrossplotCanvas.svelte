@@ -92,6 +92,11 @@
 	import PermeabilityComparisonCanvas from '$lib/components/workbench/PermeabilityComparisonCanvas.svelte';
 	import { getJson } from '$lib/api/client';
 	import { satCurvesForMethod } from '$lib/utils/satBasis';
+	import {
+		buildMudGasPlotData,
+		computeHaworthGasAnalysis,
+		extractCurveUnitsFromHeader
+	} from '$lib/utils/mudGas';
 
 	let plotEl = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
@@ -278,6 +283,10 @@
 				)
 					? null
 					: 'No valid NPHI and RHOB samples in the current selection. Ensure porosity logs are loaded and saturation is run.';
+			case 'mud-gas':
+				return hasTrace(() => true)
+					? null
+					: 'No mud-gas log curves (C1–C3) or ancillary mud-gas peaks in the current selection. Import a mud-gas LAS/CSV log or enter PDF gas peaks under Ancillary → Mud Gas.';
 			case 'bqv':
 				return hasTrace((name) => name === 'Log samples')
 					? null
@@ -7162,6 +7171,30 @@
 			return { traces, layout: baseLayout };
 		}
 
+		if (effectiveMode === 'mud-gas') {
+			const unitMap = extractCurveUnitsFromHeader(wellData.header);
+			const minTg = workbench.saturationParams.mudGasMinTotal ?? 0;
+			const analysis = computeHaworthGasAnalysis(wellData.curves, indices, {
+				minTotalGas: minTg,
+				curveUnits: unitMap
+			});
+			const filterMin = workbench.depthFilter?.min ?? null;
+			const filterMax = workbench.depthFilter?.max ?? null;
+			const visiblePeaks = (wellData.mudGasPeaks || []).filter((pk) => {
+				if (filterMin !== null && pk.depth < filterMin) return false;
+				if (filterMax !== null && pk.depth > filterMax) return false;
+				return true;
+			});
+			return buildMudGasPlotData(
+				analysis,
+				depthDisplay.unit,
+				(m) => depthFromMeters(m, depthDisplay.unit),
+				baseLayout,
+				visiblePeaks,
+				minTg
+			);
+		}
+
 		function buildScalCurveFitTraces() {
 			const sp = projectData.shfParams;
 			const sr = projectData.shfResult;
@@ -10451,6 +10484,30 @@
 			void workbench.saturationParams.continuousMModel;
 			void workbench.saturationParams.waterLegFitSlope;
 			void workbench.saturationParams.waterLegFitIntercept;
+		} else if (mode === 'mud-gas') {
+			void wellData.curves['DEPT'];
+			void wellData.curves['DEPTH'];
+			void wellData.curves['TGAS'];
+			void wellData.curves['TG'];
+			void wellData.curves['C1'];
+			void wellData.curves['C2'];
+			void wellData.curves['C3'];
+			void wellData.curves['IC4'];
+			void wellData.curves['NC4'];
+			void wellData.curves['C4'];
+			void wellData.curves['IC5'];
+			void wellData.curves['NC5'];
+			void wellData.curves['C5'];
+			void wellData.curves['GAS_WH'];
+			void wellData.curves['GAS_BH'];
+			void wellData.curves['GAS_CH'];
+			void wellData.curves['HC_TYPE_FLAG'];
+			void wellData.header;
+			void wellData.mudGasPeaks;
+			void wellData.visibleIndices;
+			void depthDisplay.unit;
+			void workbench.saturationParams.mudGasMinTotal;
+			void workbench.depthFilter;
 		} else if (mode === 'water-leg-m') {
 			void wellData.curves['DEPT'];
 			void wellData.curves['DEPTH'];

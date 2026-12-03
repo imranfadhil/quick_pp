@@ -338,63 +338,252 @@ def fluid_contact_plot(
     logger.debug("Fluid contact plot created successfully")
 
 
-def gas_composition_analysis(c1, c2, c3, ic4, nc4, ic5, nc5):
-    """Analyze hydrocarbon type based on gas composition (Haworth 1985).
+HAWORTH_HC_TYPES: Dict[int, str] = {
+    0: "Non Representative Sample",
+    1: "Non Productive Dry Gas",
+    2: "Potentially Productive Gas",
+    3: "Potentially Productive High GOR Oil",
+    4: "Potentially Productive Condensate",
+    5: "Potentially Productive Oil",
+    6: "Residual / Heavy Oil",
+}
 
-    Hydrocarbon type flag (HC_TYPE_FLAG) is classified into 6 categories:
-    0: Non Representative Sample
-    1: Non Productive Dry Gas
-    2: Potentially Productive Gas
-    3: Potentially Productive High GOR Oil
-    4: Potentially Productive Condensate
-    5: Potentially Productive Oil
 
-    Gas quality flag (GQ_FLAG) is classified into 2 categories:
-    0: Not within the range of 0.8 to 1.2
-    1: Within the range of 0.8 to 1.2
+def _coerce_gas_array(
+    values: Any,
+    length: int,
+) -> Tuple[np.ndarray, bool]:
+    """Coerce a gas component input to a 1-D float64 array with negatives masked to NaN.
+
+    Returns ``(array, has_any_finite)``.
+    """
+    if values is None:
+        return np.full(length, np.nan, dtype=float), False
+    arr = np.asarray(values, dtype=float)
+    if arr.ndim == 0:
+        arr = np.full(length, float(arr), dtype=float)
+    elif arr.ndim != 1:
+        raise ValueError("Gas composition inputs must be scalars or 1-D arrays.")
+    elif len(arr) != length:
+        raise ValueError(
+            f"Gas composition input length mismatch: expected {length}, got {len(arr)}."
+        )
+    arr = np.where(np.isfinite(arr) & (arr >= 0.0), arr, np.nan)
+    return arr, bool(np.isfinite(arr).any())
+
+
+def _combine_gas_isomers(
+    lumped: Any,
+    iso_part: Any,
+    norm_part: Any,
+    length: int,
+) -> Tuple[np.ndarray, bool]:
+    """Resolve total C4 or C5 from lumped and/or split isomer curves."""
+    lumped_arr, has_lumped = _coerce_gas_array(lumped, length)
+    iso_arr, has_iso = _coerce_gas_array(iso_part, length)
+    norm_arr, has_norm = _coerce_gas_array(norm_part, length)
+
+    has_split = has_iso or has_norm
+    if has_split:
+        split_valid = np.isfinite(iso_arr) | np.isfinite(norm_arr)
+        split_sum = np.where(
+            split_valid,
+            np.where(np.isfinite(iso_arr), iso_arr, 0.0)
+            + np.where(np.isfinite(norm_arr), norm_arr, 0.0),
+            np.nan,
+        )
+    else:
+        split_sum = np.full(length, np.nan, dtype=float)
+
+    if has_lumped and has_split:
+        # Prefer split sum where available, falling back to lumped total
+        combined = np.where(np.isfinite(split_sum), split_sum, lumped_arr)
+        return combined, bool(np.isfinite(combined).any())
+    if has_split:
+        return split_sum, True
+    if has_lumped:
+        return lumped_arr, True
+    return np.full(length, np.nan, dtype=float), False
+
+
+def gas_composition_analysis(
+    c1,
+    c2,
+    c3,
+    ic4=None,
+    nc4=None,
+    ic5=None,
+    nc5=None,
+    *,
+    c4=None,
+    c5=None,
+    tg=None,
+    min_total_gas: float = 0.0,
+) -> pd.DataFrame:
+    """Analyze hydrocarbon type based on mud-gas composition (Haworth et al., 1985).
+
+    Supports full split chromatograph logs (``C1..C3, IC4, NC4, IC5, NC5``),
+    lumped ``C4`` / ``C5`` curves, and pragmatic partial datasets (``C1–C4`` or
+    ``C1–C3``). When ``C4`` and ``C5`` are both absent, ``Character Ratio`` is
+    returned as ``NaN`` rather than fabricating a zero ratio.
+
+    Hydrocarbon type flag (``HC_TYPE_FLAG``) categories:
+    0: Non Representative Sample (below ``min_total_gas``, missing data, or ambiguous)
+    1: Non Productive Dry Gas (``Wh < 0.5`` or ``Bh > 100``)
+    2: Potentially Productive Gas (``0.5 <= Wh <= 17.5`` and ``Wh <= Bh <= 100``)
+    3: Potentially Productive High GOR Oil (``0.5 <= Wh <= 17.5``, ``Wh > Bh``, ``Ch >= 0.5``)
+    4: Potentially Productive Condensate (``0.5 <= Wh <= 17.5``, ``Wh > Bh``, ``Ch < 0.5``)
+    5: Potentially Productive Oil (``17.5 < Wh <= 40`` and ``Wh > Bh``)
+    6: Residual / Heavy Oil (``Wh > 40``)
+
+    Gas quality flag (``GQ_FLAG``) requires an independent Total Gas (``tg``) channel:
+    ``GQR = TG / (C1 + 2*C2 + 3*C3 + 4*C4 + 5*C5)``.
+    ``1`` when ``0.8 <= GQR <= 1.2``, ``0`` when out of range, and ``NaN`` when ``tg`` is not provided.
 
     Args:
-        c1 (array-like): Concentration of methane in ppm.
-        c2 (array-like): Concentration of ethane in ppm.
-        c3 (array-like): Concentration of propane in ppm.
-        ic4 (array-like): Concentration of isobutane in ppm.
-        nc4 (array-like): Concentration of normal butane in ppm.
-        ic5 (array-like): Concentration of isopentane in ppm.
-        nc5 (array-like): Concentration of normal pentane in ppm.
+        c1 (array-like or scalar): Methane concentration (ppm or consistent units).
+        c2 (array-like or scalar): Ethane concentration.
+        c3 (array-like or scalar): Propane concentration.
+        ic4 (array-like or scalar, optional): Iso-butane concentration.
+        nc4 (array-like or scalar, optional): Normal butane concentration.
+        ic5 (array-like or scalar, optional): Iso-pentane concentration.
+        nc5 (array-like or scalar, optional): Normal pentane concentration.
+        c4 (array-like or scalar, optional): Total butane concentration (used if split isomers absent/NaN).
+        c5 (array-like or scalar, optional): Total pentane concentration (used if split isomers absent/NaN).
+        tg (array-like or scalar, optional): Independent Total Gas detector reading (methane-equivalent ppm)
+            for Gas Quality Ratio (GQR) QC.
+        min_total_gas (float, optional): Minimum total chromatograph gas ``C1+...+C5`` required for
+            classification; samples below this threshold remain ``HC_TYPE_FLAG = 0``. Defaults to 0.0.
 
     Returns:
-        pd.DataFrame: Gas composition analysis.
+        pd.DataFrame: Gas composition analysis preserving the input Series index when applicable.
     """
-    logger.debug("Performing gas composition analysis using Haworth 1985 method")
-    total = c1 + c2 + c3 + ic4 + nc4 + ic5 + nc5
+    logger.debug("Performing gas composition analysis using Haworth (1985) method")
 
-    # Gas Quality Ratio and flag
-    gqr = total / (c1 + 2 * c2 + 3 * c3 + 4 * (ic4 + nc4) + 5 * (ic5 + nc5))
-    gq_flag = np.where((gqr > 0.8) & (gqr < 1.2), 1, 0)
-    logger.debug(f"Gas quality ratio range: {np.min(gqr):.3f} - {np.max(gqr):.3f}")
+    # Preserve input index if any argument is a pandas Series
+    out_index = None
+    for candidate in (c1, c2, c3, ic4, nc4, ic5, nc5, c4, c5, tg):
+        if isinstance(candidate, pd.Series):
+            out_index = candidate.index
+            break
 
-    # Wetness ratio
-    wh = (c2 + c3 + ic4 + nc4 + ic5 + nc5) / total * 100
-    # Balance ration
-    bal = (c1 + c2) / (c3 + ic4 + nc4 + ic5 + nc5)
-    # Character ratio
-    ch = (ic4 + nc4 + ic5 + nc5) / c3
+    c1_raw = np.asarray(c1, dtype=float)
+    if c1_raw.ndim == 0:
+        length = 1
+    elif c1_raw.ndim == 1:
+        length = len(c1_raw)
+    else:
+        raise ValueError("Gas composition inputs must be scalars or 1-D arrays.")
 
-    hc_type_dict = {
-        0: "Non Representative Sample",
-        1: "Non Productive Dry Gas",
-        2: "Potentially Productive Gas",
-        3: "Potentially Productive High GOR Oil",
-        4: "Potentially Productive Condensate",
-        5: "Potentially Productive Oil",
-    }
-    hc_type = np.zeros(1 if isinstance(c1, int) else len(c1))
-    hc_type = np.where((wh < 5) & (bal > 100), 1, hc_type)
-    hc_type = np.where((wh > 5) & (wh < 17.5) & (wh < bal) & (bal < 100), 2, hc_type)
-    hc_type = np.where((wh > 5) & (wh < 17.5) & (wh > bal) & (ch > 0.5), 3, hc_type)
-    hc_type = np.where((wh > 5) & (wh < 17.5) & (wh > bal) & (ch < 0.5), 4, hc_type)
-    hc_type = np.where((wh > 17.5) & (wh < 40) & (wh > bal), 5, hc_type)
+    c1_arr, _ = _coerce_gas_array(c1, length)
+    c2_arr, _ = _coerce_gas_array(c2, length)
+    c3_arr, _ = _coerce_gas_array(c3, length)
+    c4_arr, has_c4 = _combine_gas_isomers(c4, ic4, nc4, length)
+    c5_arr, has_c5 = _combine_gas_isomers(c5, ic5, nc5, length)
+    tg_arr, has_tg = _coerce_gas_array(tg, length)
 
+    # Core row validity requires finite C1, C2, C3
+    core_valid = np.isfinite(c1_arr) & np.isfinite(c2_arr) & np.isfinite(c3_arr)
+    c4_eff = np.where(np.isfinite(c4_arr), c4_arr, 0.0)
+    c5_eff = np.where(np.isfinite(c5_arr), c5_arr, 0.0)
+
+    total = np.where(core_valid, c1_arr + c2_arr + c3_arr + c4_eff + c5_eff, np.nan)
+    heavy_sum = np.where(core_valid, c3_arr + c4_eff + c5_eff, np.nan)
+    c2_plus = np.where(core_valid, c2_arr + c3_arr + c4_eff + c5_eff, np.nan)
+    c4_c5_sum = np.where(core_valid, c4_eff + c5_eff, np.nan)
+
+    # Gas Quality Ratio (requires independent Total Gas channel)
+    weighted_sum = np.where(
+        core_valid,
+        c1_arr + 2.0 * c2_arr + 3.0 * c3_arr + 4.0 * c4_eff + 5.0 * c5_eff,
+        np.nan,
+    )
+    gqr = np.full(length, np.nan, dtype=float)
+    if has_tg:
+        valid_gqr = (
+            np.isfinite(tg_arr) & np.isfinite(weighted_sum) & (weighted_sum > 0.0)
+        )
+        np.divide(tg_arr, weighted_sum, out=gqr, where=valid_gqr)
+        gq_flag = np.where(
+            np.isfinite(gqr),
+            np.where((gqr >= 0.8) & (gqr <= 1.2), 1.0, 0.0),
+            np.nan,
+        )
+        finite_gqr = gqr[np.isfinite(gqr)]
+        if finite_gqr.size > 0:
+            logger.debug(
+                f"Gas quality ratio range: {np.min(finite_gqr):.3f} - {np.max(finite_gqr):.3f}"
+            )
+    else:
+        gq_flag = np.full(length, np.nan, dtype=float)
+
+    # Haworth (1985) Wetness Ratio Wh (%)
+    wh = np.full(length, np.nan, dtype=float)
+    valid_total = np.isfinite(total) & (total > 0.0)
+    np.divide(c2_plus * 100.0, total, out=wh, where=valid_total)
+
+    # Haworth (1985) Balance Ratio Bh
+    bal = np.full(length, np.nan, dtype=float)
+    valid_bal = valid_total & np.isfinite(heavy_sum) & (heavy_sum > 0.0)
+    np.divide(c1_arr + c2_arr, heavy_sum, out=bal, where=valid_bal)
+    # Pure methane / methane+ethane with zero C3+ is infinitely dry (Bh -> inf)
+    pure_light = valid_total & (heavy_sum == 0.0) & ((c1_arr + c2_arr) > 0.0)
+    bal = np.where(pure_light, np.inf, bal)
+
+    # Haworth (1985) Character Ratio Ch = (C4 + C5) / C3
+    # Only valid when at least C4 or C5 is measured and C3 > 0
+    ch = np.full(length, np.nan, dtype=float)
+    has_c4_or_c5 = has_c4 or has_c5
+    if has_c4_or_c5:
+        row_has_heavy = np.isfinite(c4_arr) | np.isfinite(c5_arr)
+        valid_ch = valid_total & row_has_heavy & (c3_arr > 0.0)
+        np.divide(c4_c5_sum, c3_arr, out=ch, where=valid_ch)
+
+    # Pixler ratios (C1/C2, C1/C3, C1/C4, C1/C5) for companion diagnostics
+    def _safe_ratio(num: np.ndarray, den: np.ndarray) -> np.ndarray:
+        out_r = np.full(length, np.nan, dtype=float)
+        mask = valid_total & np.isfinite(num) & np.isfinite(den) & (den > 0.0)
+        np.divide(num, den, out=out_r, where=mask)
+        return out_r
+
+    c1_c2 = _safe_ratio(c1_arr, c2_arr)
+    c1_c3 = _safe_ratio(c1_arr, c3_arr)
+    c1_c4 = (
+        _safe_ratio(c1_arr, c4_arr) if has_c4 else np.full(length, np.nan, dtype=float)
+    )
+    c1_c5 = (
+        _safe_ratio(c1_arr, c5_arr) if has_c5 else np.full(length, np.nan, dtype=float)
+    )
+
+    # Minimum show amplitude gate
+    min_tg = max(float(min_total_gas or 0.0), 0.0)
+    has_show = valid_total & (total >= min_tg)
+
+    hc_type = np.zeros(length, dtype=int)
+    # 1: Very dry / Non-productive dry gas (Wh < 0.5, or 0.5 <= Wh <= 17.5 with Bh > 100)
+    dry_mask = has_show & ((wh < 0.5) | ((wh <= 17.5) & (bal > 100.0)))
+    hc_type = np.where(dry_mask, 1, hc_type)
+
+    # 2: Potentially Productive Gas (0.5 <= Wh <= 17.5 and Wh <= Bh <= 100)
+    prod_gas_mask = has_show & (wh >= 0.5) & (wh <= 17.5) & (wh <= bal) & (bal <= 100.0)
+    hc_type = np.where(prod_gas_mask, 2, hc_type)
+
+    # 3 & 4: Wet gas / Condensate vs High-GOR Oil (0.5 <= Wh <= 17.5 and Wh > Bh)
+    # Resolved via Character Ratio Ch (Ch >= 0.5 -> High GOR Oil, Ch < 0.5 -> Condensate)
+    trans_mask = has_show & (wh >= 0.5) & (wh <= 17.5) & (wh > bal) & np.isfinite(ch)
+    hc_type = np.where(trans_mask & (ch >= 0.5), 3, hc_type)
+    hc_type = np.where(trans_mask & (ch < 0.5), 4, hc_type)
+
+    # 5: Potentially Productive Oil (17.5 < Wh <= 40 and Wh > Bh)
+    oil_mask = has_show & (wh > 17.5) & (wh <= 40.0) & (wh > bal)
+    hc_type = np.where(oil_mask, 5, hc_type)
+
+    # 6: Residual / Heavy Oil (Wh > 40)
+    res_oil_mask = has_show & (wh > 40.0)
+    hc_type = np.where(res_oil_mask, 6, hc_type)
+
+    # Replace non-finite Balance Ratio (inf from pure C1) with capped NaN/inf? Keep inf for math,
+    # downstream JSON serializers convert inf -> null safely.
     result_df = pd.DataFrame(
         {
             "Gas Quality Ratio": gqr,
@@ -402,9 +591,14 @@ def gas_composition_analysis(c1, c2, c3, ic4, nc4, ic5, nc5):
             "Wetness Ratio": wh,
             "Balance Ratio": bal,
             "Character Ratio": ch,
-            "Hydrocarbon Type": [hc_type_dict[x] for x in hc_type],
+            "Hydrocarbon Type": [HAWORTH_HC_TYPES[int(x)] for x in hc_type],
             "HC_TYPE_FLAG": hc_type,
-        }
+            "C1_C2": c1_c2,
+            "C1_C3": c1_c3,
+            "C1_C4": c1_c4,
+            "C1_C5": c1_c5,
+        },
+        index=out_index,
     )
 
     logger.debug(
@@ -629,8 +823,12 @@ def classify_fluid_types(
     c3_col: Optional[str] = "C3",
     ic4_col: Optional[str] = "IC4",
     nc4_col: Optional[str] = "NC4",
+    c4_col: Optional[str] = "C4",
     ic5_col: Optional[str] = "IC5",
     nc5_col: Optional[str] = "NC5",
+    c5_col: Optional[str] = "C5",
+    tg_col: Optional[str] = "TGAS",
+    min_total_gas: float = 0.0,
     cutoff_sw_col: Optional[str] = None,
     cutoff_phi_col: Optional[str] = None,
 ) -> pd.DataFrame:
@@ -833,38 +1031,120 @@ def classify_fluid_types(
         else:
             is_oil = is_hc & ~is_gas
     elif norm_method == "mud_gas":
-        gas_cols = [c1_col, c2_col, c3_col, ic4_col, nc4_col, ic5_col, nc5_col]
-        missing_cols = [
-            c
-            for c in gas_cols
-            if c is None
-            or c not in out.columns
-            or not pd.to_numeric(out[c], errors="coerce").notna().any()
+        c1_s = _resolve(c1_col, ["C1", "c1", "METH", "METHANE", "CH4"])
+        c2_s = _resolve(c2_col, ["C2", "c2", "ETH", "ETHANE", "C2H6"])
+        c3_s = _resolve(c3_col, ["C3", "c3", "PROP", "PROPANE", "C3H8"])
+        missing_core = [
+            label
+            for label, s in (("C1", c1_s), ("C2", c2_s), ("C3", c3_s))
+            if not s.notna().any()
         ]
-        if missing_cols:
+        if missing_core:
             raise ValueError(
-                f"Mud gas fluid typing requires valid gas chromatography logs (C1-C5), "
-                f"but required curves are missing or empty: {', '.join(str(c) for c in missing_cols)}."
+                f"Mud gas fluid typing requires valid gas chromatography logs (at least C1–C3), "
+                f"but required curves are missing or empty: {', '.join(missing_core)}."
             )
+
+        ic4_s = _resolve(ic4_col, ["IC4", "ic4", "IBUT", "I_C4"])
+        nc4_s = _resolve(nc4_col, ["NC4", "nc4", "NBUT", "N_C4"])
+        c4_s = _resolve(c4_col, ["C4", "c4", "BUT", "BUTANE"])
+        ic5_s = _resolve(ic5_col, ["IC5", "ic5", "IPEN", "I_C5"])
+        nc5_s = _resolve(nc5_col, ["NC5", "nc5", "NPEN", "N_C5"])
+        c5_s = _resolve(c5_col, ["C5", "c5", "PENT", "PENTANE"])
+        tg_s = _resolve(tg_col, ["TGAS", "TG", "TOTGAS", "TOTAL_GAS", "GAS"])
+
+        # Interpolate coarse mud-gas curves (e.g., 0.5–1.0 m mud log merged onto 0.1524 m wireline)
+        # across short internal gaps (<= 2.5 m) so pay samples between mud-log stations stay populated.
+        depth_col = next(
+            (c for c in ("DEPTH", "DEPT", "TVDSS", "TVD") if c in out.columns), None
+        )
+        depth_vals = (
+            pd.to_numeric(out[depth_col], errors="coerce").to_numpy(dtype=float)
+            if depth_col is not None
+            else None
+        )
+
+        def _interp_coarse_gas(series: pd.Series, max_gap_m: float = 2.5) -> pd.Series:
+            if not series.notna().any() or depth_vals is None or len(series) < 3:
+                return series
+            valid_mask = series.notna().to_numpy() & np.isfinite(depth_vals)
+            if valid_mask.all() or valid_mask.sum() < 2:
+                return series
+            valid_d = depth_vals[valid_mask]
+            valid_v = series.to_numpy(dtype=float)[valid_mask]
+            order = np.argsort(valid_d)
+            valid_d = valid_d[order]
+            valid_v = valid_v[order]
+            # Only fill interior points whose flanking mud-gas stations are <= max_gap_m apart
+            idx_right = np.searchsorted(valid_d, depth_vals)
+            inside = (
+                (~valid_mask)
+                & np.isfinite(depth_vals)
+                & (idx_right > 0)
+                & (idx_right < len(valid_d))
+            )
+            if not inside.any():
+                return series
+            left_d = valid_d[idx_right[inside] - 1]
+            right_d = valid_d[idx_right[inside]]
+            close_enough = (right_d - left_d) <= max_gap_m
+            if not close_enough.any():
+                return series
+            filled = series.to_numpy(dtype=float).copy()
+            inside_indices = np.flatnonzero(inside)[close_enough]
+            filled[inside_indices] = np.interp(
+                depth_vals[inside_indices], valid_d, valid_v
+            )
+            return pd.Series(filled, index=series.index, dtype=float)
+
+        c1_i = _interp_coarse_gas(c1_s)
+        c2_i = _interp_coarse_gas(c2_s)
+        c3_i = _interp_coarse_gas(c3_s)
+        ic4_i = _interp_coarse_gas(ic4_s) if ic4_s.notna().any() else None
+        nc4_i = _interp_coarse_gas(nc4_s) if nc4_s.notna().any() else None
+        c4_i = _interp_coarse_gas(c4_s) if c4_s.notna().any() else None
+        ic5_i = _interp_coarse_gas(ic5_s) if ic5_s.notna().any() else None
+        nc5_i = _interp_coarse_gas(nc5_s) if nc5_s.notna().any() else None
+        c5_i = _interp_coarse_gas(c5_s) if c5_s.notna().any() else None
+        tg_i = _interp_coarse_gas(tg_s) if tg_s.notna().any() else None
+
         try:
             g_res = gas_composition_analysis(
-                out[c1_col],
-                out[c2_col],
-                out[c3_col],
-                out[ic4_col],
-                out[nc4_col],
-                out[ic5_col],
-                out[nc5_col],
+                c1_i,
+                c2_i,
+                c3_i,
+                ic4=ic4_i,
+                nc4=nc4_i,
+                ic5=ic5_i,
+                nc5=nc5_i,
+                c4=c4_i,
+                c5=c5_i,
+                tg=tg_i,
+                min_total_gas=float(min_total_gas),
             )
-            hc_flag_type = g_res["HC_TYPE_FLAG"]
-            is_gas = is_hc & (hc_flag_type.isin([1, 2]))
+            hc_flag_type = (
+                g_res["HC_TYPE_FLAG"].reindex(out.index).fillna(0).astype(int)
+            )
+            # In-situ reservoir phase mapping:
+            # Gas phase: 1 (Dry Gas), 2 (Productive Gas), 4 (Condensate)
+            # Oil phase: 3 (High GOR Oil), 5 (Productive Oil), 6 (Residual/Heavy Oil)
+            # Unconfirmed: 0 (Non Representative / below threshold / ambiguous without Ch)
+            is_gas = is_hc & hc_flag_type.isin([1, 2, 4])
             if allow_unconfirmed:
-                is_oil = is_hc & (hc_flag_type.isin([4, 5]))
-                is_unc = is_hc & (
-                    hc_flag_type.isin([0, 3]) | ~hc_flag_type.isin([1, 2, 4, 5])
-                )
+                is_oil = is_hc & hc_flag_type.isin([3, 5, 6])
+                is_unc = is_hc & ~is_gas & ~is_oil
             else:
                 is_oil = is_hc & ~is_gas
+
+            # Attach Haworth & Pixler curves to output DataFrame for plotting and QC
+            out["GAS_WH"] = g_res["Wetness Ratio"].reindex(out.index)
+            out["GAS_BH"] = g_res["Balance Ratio"].reindex(out.index)
+            out["GAS_CH"] = g_res["Character Ratio"].reindex(out.index)
+            out["GAS_GQR"] = g_res["Gas Quality Ratio"].reindex(out.index)
+            out["GQ_FLAG"] = g_res["GQ_FLAG"].reindex(out.index)
+            out["HC_TYPE_FLAG"] = hc_flag_type
+            out["GAS_C1_C2"] = g_res["C1_C2"].reindex(out.index)
+            out["GAS_C1_C3"] = g_res["C1_C3"].reindex(out.index)
         except Exception as e_mg:
             raise ValueError(f"Mud gas analysis failed: {e_mg}") from e_mg
     elif norm_method == "oil_only":
