@@ -1583,11 +1583,11 @@ def swirr_xplot(swt, phit, c=0.0125, label="", log_log=False, title=""):
 
 
 def rt_phit_xplot(rt, phit, m=2, rw=0.01):
-    """Generate an Rt vs. PHIT (Hingle) plot.
+    """Generate a log-log Rt vs. PHIT crossplot (transposed Pickett plot).
 
-    This plot is useful for visualizing the relationship between true resistivity
-    and total porosity, often used for identifying water-bearing zones and estimating
-    formation water resistivity (Rw) and cementation exponent (m).
+    Visualizes the log-log relationship between true resistivity (y-axis) and
+    total porosity (x-axis) with a single Archie Ro (Sw = 100%) reference line.
+    For a true linear-porosity vs. Rt^(-1/m) Hingle plot, use :func:`hingle_plot`.
 
     Args:
         rt (np.ndarray or float): True resistivity or deep resistivity log [ohm.m].
@@ -1596,16 +1596,16 @@ def rt_phit_xplot(rt, phit, m=2, rw=0.01):
         rw (float, optional): Formation water resistivity for the iso-line [ohm.m]. Defaults to 0.01.
 
     Returns:
-        matplotlib.figure.Figure: The generated RT vs PHIT plot.
+        matplotlib.figure.Figure: The generated log-log RT vs PHIT plot.
     """
     fig, ax = plt.subplots()
     ax.set_title("RT vs PHIT")
     ax.scatter(phit, rt, marker=".")
 
     # Add iso-lines
-    phit_i = np.arange(0, 1, 1 / len(phit))
-    rt_i = phit_i**-m * rw
-    ax.plot(phit_i, rt_i, "r--", alpha=0.5, label=f"m= {m} \nrw= {rw}")
+    phit_i = np.geomspace(1e-2, 1.0, 200)
+    rt_i = phit_i ** (-abs(m)) * rw
+    ax.plot(phit_i, rt_i, "r--", alpha=0.5, label=f"m= {abs(m)} \nrw= {rw}")
 
     ax.set_ylabel("RT (ohm.m)")
     ax.set_xlabel("PHIT (frac)")
@@ -1635,6 +1635,215 @@ def rt_phit_xplot(rt, phit, m=2, rw=0.01):
     return fig
 
 
+def _hingle_rt_ticks(x_max: float, m: float, min_gap_frac: float = 0.08):
+    """Select non-overlapping Rt tick locations on a linear Rt^(-1/m) axis."""
+    candidates = [
+        np.inf,
+        1000.0,
+        500.0,
+        200.0,
+        100.0,
+        50.0,
+        25.0,
+        10.0,
+        5.0,
+        2.0,
+        1.0,
+        0.5,
+        0.2,
+        0.1,
+        0.05,
+        0.02,
+        0.01,
+    ]
+    min_gap = max(x_max * min_gap_frac, 1e-9)
+    positions = []
+    labels = []
+    last_x = -np.inf
+    for rt_val in candidates:
+        x_val = 0.0 if np.isinf(rt_val) else float(rt_val) ** (-1.0 / m)
+        if x_val > x_max * 1.02:
+            continue
+        if x_val - last_x < min_gap:
+            continue
+        positions.append(x_val)
+        if np.isinf(rt_val):
+            labels.append("∞")
+        elif rt_val >= 1:
+            labels.append(f"{int(rt_val)}")
+        else:
+            labels.append(f"{rt_val:g}")
+        last_x = x_val
+    return positions, labels
+
+
+def hingle_plot(
+    rt,
+    poro,
+    a: float = 1.0,
+    m: float = 2.0,
+    n: float = 2.0,
+    rw: float = 0.05,
+    poro_type: str = "PHIT",
+    matrix_val: Optional[float] = None,
+    fluid_val: Optional[float] = None,
+    sw_lines=(1.0, 0.5, 0.2),
+    color=None,
+    title: str = "Hingle Plot",
+):
+    """Generate a true Hingle plot (linear porosity or porosity log vs. Rt^(-1/m)).
+
+    Linearizes Archie's equation as:
+        Rt^(-1/m) = (Sw^n / (a * Rw))^(1/m) * phi
+
+    When plotted against a raw linear porosity log (``RHOB`` or ``DTC``), the
+    iso-Sw rays fan out linearly from the zero-porosity matrix intercept at
+    ``Rt^(-1/m) = 0`` (``Rt = inf``), allowing simultaneous QC of matrix
+    properties (rho_ma or dt_ma) and formation water resistivity (Rw).
+
+    Args:
+        rt (np.ndarray or Sequence[float]): True resistivity log [ohm.m].
+        poro (np.ndarray or Sequence[float]): Porosity log (``PHIT``, ``PHIE``,
+            ``NPHI`` in v/v) or raw porosity log (``RHOB`` in g/cc, ``DTC`` in us/ft).
+        a (float, optional): Tortuosity factor. Defaults to 1.0.
+        m (float, optional): Cementation exponent (> 0). Defaults to 2.0.
+        n (float, optional): Saturation exponent (> 0). Defaults to 2.0.
+        rw (float, optional): Formation water resistivity [ohm.m] (> 0). Defaults to 0.05.
+        poro_type (str, optional): Porosity axis type: ``'PHIT'``, ``'PHIE'``,
+            ``'NPHI'``, ``'RHOB'``, or ``'DTC'``. Defaults to ``'PHIT'``.
+        matrix_val (float, optional): Zero-porosity matrix intercept. Defaults to
+            ``0.0`` for porosity logs, ``2.65`` g/cc for ``RHOB``, and
+            ``55.5`` us/ft for ``DTC``.
+        fluid_val (float, optional): Fluid endpoint corresponding to phi = 1.0.
+            Defaults to ``1.0`` for porosity logs, ``1.0`` g/cc for ``RHOB``,
+            and ``189.0`` us/ft for ``DTC``.
+        sw_lines (Sequence[float], optional): Iso-Sw lines to draw (fractions in (0, 1]).
+            Defaults to ``(1.0, 0.5, 0.2)``.
+        color (np.ndarray, optional): Optional array for marker coloring (e.g. VCLAY or GR).
+        title (str, optional): Plot title. Defaults to ``'Hingle Plot'``.
+
+    Returns:
+        matplotlib.figure.Figure: The generated Hingle plot figure.
+    """
+    if a <= 0 or m <= 0 or n <= 0 or rw <= 0:
+        raise ValueError("Archie parameters a, m, n, and rw must be strictly positive.")
+
+    ptype = poro_type.strip().upper()
+    defaults = {
+        "PHIT": (0.0, 1.0, "Total Porosity PHIT (v/v)"),
+        "PHIE": (0.0, 1.0, "Effective Porosity PHIE (v/v)"),
+        "NPHI": (0.0, 1.0, "Neutron Porosity NPHI (v/v)"),
+        "RHOB": (2.65, 1.0, "Bulk Density RHOB (g/cc)"),
+        "DTC": (55.5, 189.0, "Compressional Slowness DTC (us/ft)"),
+    }
+    if ptype not in defaults:
+        raise ValueError(
+            f"Unsupported poro_type '{poro_type}'. Choose from {sorted(defaults)}."
+        )
+
+    default_mat, default_fl, y_label = defaults[ptype]
+    mat = default_mat if matrix_val is None else float(matrix_val)
+    fl = default_fl if fluid_val is None else float(fluid_val)
+    if np.isclose(fl, mat):
+        raise ValueError("fluid_val and matrix_val must be distinct.")
+
+    rt_arr = np.asarray(rt, dtype=float)
+    poro_arr = np.asarray(poro, dtype=float)
+    valid = np.isfinite(rt_arr) & (rt_arr > 0) & np.isfinite(poro_arr)
+    if ptype in ("PHIT", "PHIE", "NPHI"):
+        valid &= poro_arr >= 0
+
+    x_vals = rt_arr[valid] ** (-1.0 / m)
+    y_vals = poro_arr[valid]
+
+    logger.debug(
+        f"Creating Hingle plot (poro_type={ptype}, a={a}, m={m}, n={n}, rw={rw}, mat={mat}, fl={fl})"
+    )
+
+    fig, ax = plt.subplots(figsize=(6, 5))
+    ax.set_title(title)
+
+    if color is not None:
+        c_arr = np.asarray(color, dtype=float)
+        sc = ax.scatter(
+            x_vals,
+            y_vals,
+            c=c_arr[valid],
+            cmap="YlGnBu",
+            s=14,
+            alpha=0.85,
+            label="Log Data",
+        )
+        fig.colorbar(sc, ax=ax, pad=0.02)
+    else:
+        ax.scatter(x_vals, y_vals, marker=".", color="#2563EB", alpha=0.8, label="Log Data")
+
+    # Determine x-axis range robustly so outliers don't crush the reservoir cloud
+    phi_ref = 0.40
+    x_water_ref = ((1.0 / (a * rw)) ** (1.0 / m)) * phi_ref
+    if x_vals.size > 0:
+        p98 = float(np.percentile(x_vals, 98))
+        x_max = max(p98 * 1.15, x_water_ref * 0.6, 0.1)
+    else:
+        x_max = max(x_water_ref * 1.1, 1.0)
+
+    # Iso-Sw rays fanning linearly from (x=0, y=mat)
+    phi_ray = 0.45
+    palette = ["#2563EB", "#D97706", "#16A34A", "#9333EA", "#DC2626"]
+    for idx_sw, sw in enumerate(sw_lines):
+        if sw <= 0:
+            continue
+        x_end = ((sw**n) / (a * rw)) ** (1.0 / m) * phi_ray
+        y_end = mat + phi_ray * (fl - mat)
+        is_ro = np.isclose(sw, 1.0)
+        lbl = f"Sw={sw * 100:.0f}% (Ro)" if is_ro else f"Sw={sw * 100:.0f}%"
+        ax.plot(
+            [0.0, x_end],
+            [mat, y_end],
+            color=palette[idx_sw % len(palette)],
+            linestyle="-" if is_ro else "--",
+            linewidth=1.5 if is_ro else 1.2,
+            label=lbl,
+        )
+
+    if ptype in ("RHOB", "DTC"):
+        unit = "g/cc" if ptype == "RHOB" else "us/ft"
+        sym = "ρma" if ptype == "RHOB" else "Δtma"
+        ax.scatter(
+            [0.0],
+            [mat],
+            marker="D",
+            s=45,
+            color="#DC2626",
+            zorder=5,
+            label=f"{sym}={mat:g} {unit}",
+        )
+
+    ax.set_xlim(0.0, x_max)
+    if ptype == "RHOB":
+        y_top = min(float(np.nanmin(y_vals)) - 0.05 if y_vals.size else 1.9, mat - 0.40 * abs(fl - mat))
+        y_bot = max(float(np.nanmax(y_vals)) + 0.05 if y_vals.size else 2.95, mat + 0.15)
+        ax.set_ylim(y_bot, y_top)  # Inverted: porosity increases upward
+    elif ptype == "DTC":
+        y_bot = min(float(np.nanmin(y_vals)) - 5.0 if y_vals.size else 40.0, mat - 5.0)
+        y_top = max(float(np.nanmax(y_vals)) + 5.0 if y_vals.size else 130.0, mat + 0.40 * (fl - mat))
+        ax.set_ylim(y_bot, y_top)
+    else:
+        y_top = max(float(np.nanmax(y_vals)) * 1.1 if y_vals.size else 0.4, 0.4)
+        ax.set_ylim(0.0, min(y_top, 1.0))
+
+    tick_pos, tick_lbl = _hingle_rt_ticks(x_max, m)
+    ax.set_xticks(tick_pos)
+    ax.set_xticklabels(tick_lbl)
+    ax.set_xlabel(f"True Resistivity Rt (ohm.m) [linear in Rt^(-1/m), m={m:g}]")
+    ax.set_ylabel(y_label)
+    ax.grid(True, which="major", linestyle="--", linewidth=0.5, color="gray", alpha=0.6)
+    ax.legend(loc="best")
+    fig.tight_layout()
+    logger.debug("Hingle plot created")
+    return fig
+
+
 def pickett_plot(rt, phit, m=-2, min_rw=0.1, shift=0.2, title="Pickett Plot"):
     """Generate a Pickett plot (log-log of Rt vs. PHIT).
 
@@ -1650,7 +1859,7 @@ def pickett_plot(rt, phit, m=-2, min_rw=0.1, shift=0.2, title="Pickett Plot"):
         title (str, optional): Title for the plot. Defaults to 'Pickett Plot'.
 
     Returns:
-        None: The function generates a plot but does not return any object.
+        matplotlib.figure.Figure: The generated Pickett plot figure.
     """
     logger.debug(f"Creating Pickett plot with m={m}, min_rw={min_rw}")
     m = m if m < 0 else -m
@@ -1658,7 +1867,7 @@ def pickett_plot(rt, phit, m=-2, min_rw=0.1, shift=0.2, title="Pickett Plot"):
     ax.set_title(title)
     ax.scatter(rt, phit, marker=".", color="b")
     # Add iso-lines
-    phit_i = np.arange(0, 1, 1 / len(phit))
+    phit_i = np.geomspace(1e-2, 1.0, 200)
     for i in np.geomspace(1, 5, num=5):
         c = min_rw + (i - 1) * shift
         sw = round(min_rw / c * 100)
@@ -1694,6 +1903,7 @@ def pickett_plot(rt, phit, m=-2, min_rw=0.1, shift=0.2, title="Pickett Plot"):
     ax.grid(True, which="minor", linestyle=":", linewidth="0.3", color="gray")
     fig.tight_layout()
     logger.debug("Pickett plot created")
+    return fig
 
 
 def RI_plot(sw, rt, ro):

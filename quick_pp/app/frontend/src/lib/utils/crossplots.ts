@@ -188,7 +188,7 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	},
 	{
 		id: 'pickett',
-		label: 'Pickett Plot (Rt vs Φ)',
+		label: 'Pickett / Hingle Plot (Rt vs Φ)',
 		single: { group: 'Step 5 · Saturation', steps: ['saturation', 'toc'] }
 	},
 	{

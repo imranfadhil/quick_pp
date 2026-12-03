@@ -97,6 +97,14 @@
 		computeHaworthGasAnalysis,
 		extractCurveUnitsFromHeader
 	} from '$lib/utils/mudGas';
+	import {
+		buildHingleRtTicks,
+		computeHingleXMax,
+		defaultHingleEndpoints,
+		hingleIsoSwRay,
+		hingleX,
+		type HingleYAxis
+	} from '$lib/utils/hingle';
 
 	let plotEl = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
@@ -109,6 +117,11 @@
 	let shfView = $state<'scal_fit' | 'height_profile'>('height_profile');
 	let shfLogScale = $state<boolean>(false);
 	let swirrLogY = $state<boolean>(false);
+	// Pickett / Hingle sub-view and Hingle Y-axis / matrix intercept overrides
+	let pickettView = $state<'pickett' | 'hingle'>('pickett');
+	let hingleYAxis = $state<HingleYAxis>('PHIT');
+	let hingleRhoMaOverride = $state<number | null>(null);
+	let hingleDtMaOverride = $state<number | null>(null);
 	// Mud/fluid system for the M-N plot: freshwater (WBM) vs saltwater mud.
 	// Drives the fluid endpoints (DT_fluid, rho_fluid) used to auto-calculate M and N.
 	let mnMudType = $state<'fresh' | 'salt'>('fresh');
@@ -6940,11 +6953,160 @@
 		}
 
 		if (effectiveMode === 'pickett') {
-			const phiArr = wellData.curves['PHIT'] ?? [];
 			const rtArr = wellData.curves['RT'] ?? [];
 			const colorCurve = wellData.curves['VCLAY'] !== undefined ? 'VCLAY' : 'GR';
 			const vclArr = wellData.curves['VCLAY'] ?? wellData.curves['GR'] ?? [];
+			const sp = workbench.saturationParams;
 
+			if (pickettView === 'hingle') {
+				const activeYAxis: HingleYAxis =
+					hingleYAxis === 'RHOB' && wellData.curves['RHOB']?.length
+						? 'RHOB'
+						: hingleYAxis === 'DTC' && wellData.curves['DTC']?.length
+							? 'DTC'
+							: 'PHIT';
+				const yArr = wellData.curves[activeYAxis] ?? [];
+				const spec = defaultHingleEndpoints(activeYAxis, workbench.lithoParams);
+				const matrixVal =
+					activeYAxis === 'RHOB' &&
+					hingleRhoMaOverride !== null &&
+					Number.isFinite(hingleRhoMaOverride)
+						? hingleRhoMaOverride
+						: activeYAxis === 'DTC' &&
+							  hingleDtMaOverride !== null &&
+							  Number.isFinite(hingleDtMaOverride)
+							? hingleDtMaOverride
+							: spec.matrixVal;
+				const fluidVal = spec.fluidVal;
+				const mEff = Number.isFinite(sp.m) && sp.m > 0 ? sp.m : 2.0;
+
+				const xs: number[] = [];
+				const ys: number[] = [];
+				const cols: number[] = [];
+				const customIdx: number[] = [];
+				const hoverRt: string[] = [];
+
+				for (const idx of indices) {
+					const rt = rtArr[idx];
+					const yv = yArr[idx];
+					if (
+						Number.isFinite(rt) &&
+						rt > 0 &&
+						Number.isFinite(yv) &&
+						(activeYAxis !== 'PHIT' || yv >= 0)
+					) {
+						const hx = hingleX(rt, mEff);
+						if (!Number.isFinite(hx)) continue;
+						xs.push(hx);
+						ys.push(yv);
+						cols.push(Number.isFinite(vclArr[idx]) ? vclArr[idx] : 0.2);
+						customIdx.push(idx);
+						hoverRt.push(`Rt: ${rt.toFixed(2)} ohm.m (Rt^-1/m: ${hx.toFixed(3)})`);
+					}
+				}
+
+				const yFmt = activeYAxis === 'PHIT' ? ':.3f' : activeYAxis === 'RHOB' ? ':.3f' : ':.1f';
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: `Hingle (${activeYAxis} vs Rt^-1/m)`,
+					x: xs,
+					y: ys,
+					text: hoverRt,
+					customdata: customIdx,
+					marker: {
+						size: 5.5,
+						color: cols,
+						colorscale: 'YlGnBu',
+						showscale: true,
+						opacity: 0.85,
+						colorbar: {
+							title: { text: colorCurve, font: { size: 9 } },
+							thickness: 10,
+							len: 0.75,
+							tickfont: { family: 'JetBrains Mono', size: 8 }
+						}
+					},
+					hovertemplate: `%{text}<br>${activeYAxis}: %{y${yFmt}} ${spec.unit}<extra></extra>`
+				});
+
+				// Archie Iso-Saturation rays fanning linearly from (0, matrixVal)
+				for (const [sw, label, col] of [
+					[1.0, 'Sw=100% (Ro)', '#2563EB'],
+					[0.5, 'Sw=50%', '#D97706'],
+					[0.2, 'Sw=20%', '#16A34A']
+				] as const) {
+					const ray = hingleIsoSwRay({
+						a: sp.a,
+						m: mEff,
+						n: sp.n,
+						rw: sp.rwPickett,
+						sw,
+						matrixVal,
+						fluidVal,
+						phiMax: 0.45
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: label,
+						x: ray.x,
+						y: ray.y,
+						line: { color: col, width: 1.5, dash: sw === 1.0 ? 'solid' : 'dash' }
+					});
+				}
+
+				if (activeYAxis === 'RHOB' || activeYAxis === 'DTC') {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `${spec.matrixSymbol}=${matrixVal.toFixed(activeYAxis === 'RHOB' ? 2 : 1)} ${spec.unit}`,
+						x: [0],
+						y: [matrixVal],
+						marker: {
+							symbol: 'diamond',
+							size: 9,
+							color: '#DC2626',
+							line: { color: '#FFFFFF', width: 1 }
+						},
+						hovertemplate: `${spec.matrixSymbol}: %{y${yFmt}} ${spec.unit} (Φ=0, Rt=∞)<extra></extra>`
+					});
+				}
+
+				const xMax = computeHingleXMax(xs, sp.a, mEff, sp.rwPickett);
+				const ticks = buildHingleRtTicks(xMax, mEff);
+				baseLayout.xaxis.title = {
+					text: `True Resistivity Rt (ohm.m) · linear in Rt^(-1/m), m=${mEff.toFixed(2)}`
+				};
+				baseLayout.xaxis.type = 'linear';
+				baseLayout.xaxis.range = [0, xMax];
+				baseLayout.xaxis.tickmode = 'array';
+				baseLayout.xaxis.tickvals = ticks.tickvals;
+				baseLayout.xaxis.ticktext = ticks.ticktext;
+
+				baseLayout.yaxis.title = { text: spec.yTitle };
+				baseLayout.yaxis.type = 'linear';
+				if (activeYAxis === 'RHOB') {
+					const dataMin = ys.length ? Math.min(...ys) : 1.95;
+					const dataMax = ys.length ? Math.max(...ys) : 2.9;
+					const yTop = Math.min(dataMin - 0.05, matrixVal - 0.4 * Math.abs(fluidVal - matrixVal));
+					const yBot = Math.max(dataMax + 0.05, matrixVal + 0.15);
+					// Inverted Y-axis so porosity increases upward (standard Hingle convention)
+					baseLayout.yaxis.range = [yBot, yTop];
+				} else if (activeYAxis === 'DTC') {
+					const dataMin = ys.length ? Math.min(...ys) : 45;
+					const dataMax = ys.length ? Math.max(...ys) : 125;
+					const yBot = Math.min(dataMin - 5, matrixVal - 5);
+					const yTop = Math.max(dataMax + 5, matrixVal + 0.4 * (fluidVal - matrixVal));
+					baseLayout.yaxis.range = [yBot, yTop];
+				} else {
+					const dataMax = ys.length ? Math.max(...ys) : 0.35;
+					baseLayout.yaxis.range = [0, Math.min(Math.max(dataMax * 1.1, 0.4), 1.0)];
+				}
+				return { traces, layout: baseLayout };
+			}
+
+			const phiArr = wellData.curves['PHIT'] ?? [];
 			const xs: number[] = [];
 			const ys: number[] = [];
 			const cols: number[] = [];
@@ -6985,7 +7147,6 @@
 			});
 
 			// Archie Iso-Saturation lines (Sw = 100%, 50%, 20%): Rt = (a * Rw) / (Sw^n * phi^m)
-			const sp = workbench.saturationParams;
 			const phiLine = [0.02, 0.4];
 			for (const [sw, label, col] of [
 				[1.0, 'Sw=100% (Ro)', '#2563EB'],
@@ -10565,7 +10726,13 @@
 			void wellData.tops;
 			void depthDisplay.unit;
 		} else if (mode === 'pickett') {
+			void pickettView;
+			void hingleYAxis;
+			void hingleRhoMaOverride;
+			void hingleDtMaOverride;
 			void wellData.curves['PHIT'];
+			void wellData.curves['RHOB'];
+			void wellData.curves['DTC'];
 			void wellData.curves['RT'];
 			void wellData.curves['VCLAY'];
 			void wellData.curves['GR'];
@@ -10573,6 +10740,13 @@
 			void workbench.saturationParams.a;
 			void workbench.saturationParams.m;
 			void workbench.saturationParams.n;
+			void workbench.lithoParams.model;
+			void workbench.lithoParams.carbonateType;
+			void workbench.lithoParams.drySandRhob;
+			void workbench.lithoParams.dryCalcRhob;
+			void workbench.lithoParams.dryDoloRhob;
+			void workbench.lithoParams.fluidRhob;
+			void workbench.lithoParams.sonicFluidDt;
 		} else if (mode === 'relperm') {
 			void workbench.scalResult;
 			void workbench.scalParams.swirr;
@@ -12004,6 +12178,101 @@
 						{lbl}
 					</button>
 				{/each}
+			</div>
+		{:else if effectiveMode === 'pickett'}
+			{@const hasRhobCurve = (wellData.curves['RHOB']?.length ?? 0) > 0}
+			{@const hasDtcCurve = (wellData.curves['DTC']?.length ?? 0) > 0}
+			{@const hingleDefaults = defaultHingleEndpoints(hingleYAxis, workbench.lithoParams)}
+			<div class="flex flex-wrap items-center gap-1">
+				{#each [['pickett', 'Pickett (Log-Log)'], ['hingle', 'Hingle (Linear)']] as [vKey, vLbl]}
+					<button
+						type="button"
+						onclick={() => (pickettView = vKey as 'pickett' | 'hingle')}
+						class="h-5 rounded-xs border px-1.5 text-[10px] font-medium transition-colors {pickettView ===
+						vKey
+							? 'border-blue-600 bg-blue-600 text-white'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					>
+						{vLbl}
+					</button>
+				{/each}
+				{#if pickettView === 'hingle'}
+					<span class="ml-1 text-[10px] text-[var(--text-muted)]">Y:</span>
+					{#each [
+						['PHIT', 'PHIT', true],
+						['RHOB', 'RHOB', hasRhobCurve],
+						['DTC', 'DTC', hasDtcCurve]
+					] as [yKey, yLbl, available]}
+						<button
+							type="button"
+							disabled={!available}
+							title={available
+								? `Plot ${yLbl} on Hingle Y-axis`
+								: `${yLbl} curve not available in this well`}
+							onclick={() => (hingleYAxis = yKey as HingleYAxis)}
+							class="h-5 rounded-xs border px-1.5 text-[10px] font-medium transition-colors {!available
+								? 'cursor-not-allowed border-[var(--border-hairline)] bg-slate-50 text-slate-300'
+								: hingleYAxis === yKey
+									? 'border-indigo-600 bg-indigo-600 text-white'
+									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{yLbl}
+						</button>
+					{/each}
+					{#if hingleYAxis === 'RHOB' && hasRhobCurve}
+						<label class="ml-1 flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
+							<span>ρma</span>
+							<input
+								type="number"
+								step="0.01"
+								min="2.0"
+								max="3.2"
+								value={hingleRhoMaOverride ?? hingleDefaults.matrixVal}
+								oninput={(e) => {
+									const v = Number((e.currentTarget as HTMLInputElement).value);
+									hingleRhoMaOverride = Number.isFinite(v) ? v : null;
+								}}
+								class="h-5 w-14 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] text-[var(--text-primary)]"
+							/>
+						</label>
+						{#if hingleRhoMaOverride !== null}
+							<button
+								type="button"
+								title="Reset ρma to lithology model default"
+								onclick={() => (hingleRhoMaOverride = null)}
+								class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px] text-[var(--text-secondary)] hover:bg-slate-100"
+							>
+								↺
+							</button>
+						{/if}
+					{:else if hingleYAxis === 'DTC' && hasDtcCurve}
+						<label class="ml-1 flex items-center gap-1 text-[10px] text-[var(--text-muted)]">
+							<span>Δtma</span>
+							<input
+								type="number"
+								step="0.5"
+								min="30"
+								max="100"
+								value={hingleDtMaOverride ?? hingleDefaults.matrixVal}
+								oninput={(e) => {
+									const v = Number((e.currentTarget as HTMLInputElement).value);
+									hingleDtMaOverride = Number.isFinite(v) ? v : null;
+								}}
+								class="h-5 w-14 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] text-[var(--text-primary)]"
+							/>
+						</label>
+						{#if hingleDtMaOverride !== null}
+							<button
+								type="button"
+								title="Reset Δtma to lithology model default"
+								onclick={() => (hingleDtMaOverride = null)}
+								class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px] text-[var(--text-secondary)] hover:bg-slate-100"
+							>
+								↺
+							</button>
+						{/if}
+					{/if}
+				{/if}
 			</div>
 		{:else if effectiveMode === 'shf'}
 			{@const isPseudoJToolbar =
