@@ -4422,12 +4422,15 @@ def workspace_well_bundle(
                             pc_item["pc_res"] = pc_float
                         scal_pc_list.append(pc_item)
 
-                # Include in RCA list if it has RCA measurements or if it's an empty sample stub without SCAL Pc
+                facies_raw = sdict.get("facies")
+                facies_str = str(facies_raw).strip() if facies_raw is not None else ""
+                # Include in RCA list if it has RCA measurements, facies, or if it's an empty sample stub without SCAL Pc
                 if (
                     poro_val is not None
                     or perm_val is not None
                     or grain_density_val is not None
                     or qv_val is not None
+                    or bool(facies_str)
                     or not has_pc
                 ):
                     eff_raw_d = raw_depth_val if raw_depth_val is not None else s_depth
@@ -4444,6 +4447,7 @@ def workspace_well_bundle(
                         "porosity": poro_val,
                         "permeability": perm_val,
                         "grain_density": grain_density_val,
+                        "facies": facies_str or None,
                     }
                     if qv_val is not None:
                         sample_entry["qv"] = qv_val

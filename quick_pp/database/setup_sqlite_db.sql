@@ -215,6 +215,7 @@ CREATE TABLE IF NOT EXISTS "core_samples" (
     "well_id" INTEGER NOT NULL REFERENCES "wells"("well_id") ON DELETE CASCADE,
     "sample_name" TEXT NOT NULL,
     "depth" REAL NOT NULL,
+    "facies" TEXT,
     "description" TEXT,
     "remark" TEXT,
     UNIQUE("well_id", "sample_name", "depth")

@@ -3028,15 +3028,17 @@ class Well(object):
                 t_val, b_val = b_val, t_val
 
             bs_val = _opt_float(
-                sec_data.get("bit_size", sec_data.get("bit_size_in", sec_data.get("bs")))
+                sec_data.get(
+                    "bit_size", sec_data.get("bit_size_in", sec_data.get("bs"))
+                )
             )
             default_label = (
-                f'{bs_val:g}" Section' if bs_val and bs_val > 0 else f"Section-{idx + 1}"
+                f'{bs_val:g}" Section'
+                if bs_val and bs_val > 0
+                else f"Section-{idx + 1}"
             )
             s_name = str(
-                sec_data.get("name")
-                or sec_data.get("section_name")
-                or default_label
+                sec_data.get("name") or sec_data.get("section_name") or default_label
             ).strip()
             if not s_name:
                 s_name = default_label
@@ -3065,9 +3067,7 @@ class Well(object):
             bht_val = _opt_float(sec_data.get("bht", sec_data.get("bht_c")))
             bht_depth_val = _opt_float(sec_data.get("bht_depth"))
             rm_val = _opt_float(sec_data.get("rm"))
-            rm_temp_val = _opt_float(
-                sec_data.get("rm_temp", sec_data.get("rm_temp_c"))
-            )
+            rm_temp_val = _opt_float(sec_data.get("rm_temp", sec_data.get("rm_temp_c")))
             rmc_val = _opt_float(sec_data.get("rmc"))
             rmc_temp_val = _opt_float(
                 sec_data.get("rmc_temp", sec_data.get("rmc_temp_c"))
@@ -3086,9 +3086,7 @@ class Well(object):
                     sec_data.get("mud_potassium_pct", sec_data.get("kcl")),
                 )
             )
-            barite_val = _opt_bool(
-                sec_data.get("barite", sec_data.get("has_barite"))
-            )
+            barite_val = _opt_bool(sec_data.get("barite", sec_data.get("has_barite")))
 
             dedup_sections[(s_name, t_val, b_val)] = {
                 "name": s_name,
@@ -3222,6 +3220,7 @@ class Well(object):
         sample_name: str,
         depth: float,
         measurements: Optional[List[Dict[str, Any]]] = None,
+        facies: Optional[str] = None,
         description: Optional[str] = None,
         remark: Optional[str] = None,
         relperm_data: Optional[List[Dict[str, Any]]] = None,
@@ -3275,6 +3274,7 @@ class Well(object):
                 well_id=self.well_id,
                 sample_name=sample_name,
                 depth=depth_val,
+                facies=facies,
                 description=description,
                 remark=remark,
             )
@@ -3291,6 +3291,8 @@ class Well(object):
                 )
                 if not conflict_depth:
                     orm_sample.depth = depth_val
+            if facies is not None:
+                orm_sample.facies = facies
             if description is not None:
                 orm_sample.description = description
             if remark is not None:
@@ -3519,10 +3521,20 @@ class Well(object):
                     )
                 except (TypeError, ValueError):
                     pass
+            raw_facies = s.get(
+                "facies",
+                s.get("FACIES", s.get("lithofacies", s.get("geological_facies"))),
+            )
+            facies_val: Optional[str] = None
+            if raw_facies is not None:
+                f_str = str(raw_facies).strip()
+                if f_str and f_str.lower() not in ("nan", "none"):
+                    facies_val = f_str
             dedup_by_key[key] = {
                 "sample_name": sname,
                 "depth": depth_val,
                 "measurements": meas_list,
+                "facies": facies_val,
                 "description": s.get("description"),
                 "remark": s.get("remark"),
             }
@@ -3531,13 +3543,22 @@ class Well(object):
 
         if not append:
             # Clear all existing RCA measurements for this well, and remove any core sample that has no SCAL data
-            for orm_sample in list(self._orm_well.core_samples):
+            existing_orm_samples = list(
+                self.db_session.scalars(
+                    select(ORMCoreSample).where(ORMCoreSample.well_id == self.well_id)
+                ).all()
+            )
+            for orm_sample in existing_orm_samples:
                 orm_sample.measurements.clear()
+                orm_sample.facies = None
                 if (
                     not orm_sample.capillary_pressure_data
                     and not orm_sample.relperm_data
                 ):
-                    self.db_session.delete(orm_sample)
+                    if orm_sample in self._orm_well.core_samples:
+                        self._orm_well.core_samples.remove(orm_sample)
+                    else:
+                        self.db_session.delete(orm_sample)
             self.db_session.flush()
 
         for item in parsed_samples:
@@ -3545,6 +3566,7 @@ class Well(object):
                 sample_name=item["sample_name"],
                 depth=item["depth"],
                 measurements=item["measurements"],
+                facies=item["facies"],
                 description=item["description"],
                 remark=item["remark"],
                 relperm_data=None,
@@ -3932,6 +3954,7 @@ class Well(object):
             sample_dict = {
                 "sample_name": sample_name,
                 "depth": first_row["DEPTH"],
+                "facies": first_row.get("FACIES"),
                 "description": first_row.get("DESCRIPTION"),
                 "remark": first_row.get("REMARK"),
             }
@@ -3991,6 +4014,7 @@ class Well(object):
                 "sample_id": sample.sample_id,
                 "sample_name": sample.sample_name,
                 "depth": sample.depth,
+                "facies": sample.facies,
                 "description": sample.description,
                 "remark": sample.remark,
             }

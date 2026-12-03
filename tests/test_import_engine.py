@@ -52,7 +52,9 @@ COSTA_DIR = REPO_ROOT / "notebooks" / "data" / "01_raw" / "COSTA"
 app = FastAPI()
 app.include_router(api_router)
 app.include_router(import_logs_router, prefix="/api/v1", tags=["Log Import Engine v1"])
-app.include_router(import_ancillary_router, prefix="/api/v1", tags=["Ancillary Import Engine v1"])
+app.include_router(
+    import_ancillary_router, prefix="/api/v1", tags=["Ancillary Import Engine v1"]
+)
 
 client = TestClient(app)
 
@@ -106,7 +108,9 @@ def test_fast_read_las_costa_feet_conversion():
 @pytest.mark.parametrize(
     ("target_unit", "expected"), [("m", [304.8, 305.1048]), ("ft", [1000, 1001])]
 )
-def test_log_import_converts_depth_index_from_feet(tmp_path, mnemonic, wrapped, target_unit, expected):
+def test_log_import_converts_depth_index_from_feet(
+    tmp_path, mnemonic, wrapped, target_unit, expected
+):
     las_text = f"""~Version
 VERS. 2.0 : VERSION
 WRAP. {"YES" if wrapped else "NO"} : WRAPPED
@@ -193,13 +197,15 @@ def test_log_import_persists_converted_depths(tmp_path, monkeypatch):
         json={
             "project_id": project_id,
             "target_depth_uom": "m",
-            "files": [{
-                "file_id": info["file_id"],
-                "filename": info["filename"],
-                "metadata_overrides": info["metadata"],
-                "mnemonic_map": {depth_curve["raw_mnemonic"]: "DEPTH"},
-                "unit_map": {depth_curve["raw_mnemonic"]: depth_curve["raw_unit"]},
-            }],
+            "files": [
+                {
+                    "file_id": info["file_id"],
+                    "filename": info["filename"],
+                    "metadata_overrides": info["metadata"],
+                    "mnemonic_map": {depth_curve["raw_mnemonic"]: "DEPTH"},
+                    "unit_map": {depth_curve["raw_mnemonic"]: depth_curve["raw_unit"]},
+                }
+            ],
         },
     )
     assert commit.status_code == 200, commit.text
@@ -297,7 +303,9 @@ GR.API : GAMMA RAY
         files=[("files", ("23-21-7.las", las_bytes, "text/plain"))],
     )
     assert legacy_upload.status_code == 409
-    assert "UWI '1127' already belongs to well '23-21-2'" in legacy_upload.json()["detail"]
+    assert (
+        "UWI '1127' already belongs to well '23-21-2'" in legacy_upload.json()["detail"]
+    )
 
     with test_db() as session:
         project = Project.load(session, project_id=project_id)
@@ -338,7 +346,9 @@ def test_mnemonic_mapper_and_unit_standardization():
         "NPHI": "%",
         "DTC": "us/m",
     }
-    std_df, std_units, conversions = standardize_curve_units(mapped_df, units_in, target_depth_uom="m")
+    std_df, std_units, conversions = standardize_curve_units(
+        mapped_df, units_in, target_depth_uom="m"
+    )
     assert "DEPTH" in conversions
     assert np.isclose(std_df["DEPTH"].iloc[0], 304.8, atol=1e-3)
     assert "RHOB" in conversions
@@ -368,10 +378,12 @@ NPHI.V/V : EXISTING NEUTRON
 1000 20 0.1
 1001 30 0.2
 """)
-    result = _parse_single_log_file_worker({
-        "file_path": str(path),
-        "mnemonic_map": {"TNPH": "NPHI", "NPHI": "NPHI"},
-    })
+    result = _parse_single_log_file_worker(
+        {
+            "file_path": str(path),
+            "mnemonic_map": {"TNPH": "NPHI", "NPHI": "NPHI"},
+        }
+    )
     data = result["well_data"]
     assert data["NPHI"].tolist() == pytest.approx([0.2, 0.3])
     assert data["NPHI_1"].tolist() == pytest.approx([0.1, 0.2])
@@ -380,8 +392,11 @@ NPHI.V/V : EXISTING NEUTRON
     entries = {item["source_mnemonic"]: item for item in result["curve_lineage"]}
     assert entries["DEPT"]["stored_curve"] == "DEPTH"
     assert entries["TNPH"] == {
-        "source_mnemonic": "TNPH", "source_unit": "%",
-        "stored_curve": "NPHI", "raw_curve": "TNPH", "stored_unit": "v/v",
+        "source_mnemonic": "TNPH",
+        "source_unit": "%",
+        "stored_curve": "NPHI",
+        "raw_curve": "TNPH",
+        "stored_unit": "v/v",
     }
     assert entries["NPHI"]["stored_curve"] == "NPHI_1"
     assert entries["NPHI"]["raw_curve"] == "RAW_NPHI"
@@ -405,9 +420,12 @@ TNPH.% : NEUTRON
 1000 20
 1001 30
 """)
-    result = _parse_single_log_file_worker({
-        "file_path": str(path), "excluded_curves": ["TNPH"],
-    })
+    result = _parse_single_log_file_worker(
+        {
+            "file_path": str(path),
+            "excluded_curves": ["TNPH"],
+        }
+    )
     assert "TNPH" not in result["well_data"]
     assert "NPHI" not in result["well_data"]
     assert all(item["source_mnemonic"] != "TNPH" for item in result["curve_lineage"])
@@ -462,10 +480,13 @@ TNPH.% : NEUTRON
         )
         assert inspected.status_code == 200, inspected.text
         info = inspected.json()["files"][0]
-        response = client.post("/api/v1/import/logs/commit", json={
-            "project_id": project_id,
-            "files": [{"file_id": info["file_id"], "filename": filename}],
-        })
+        response = client.post(
+            "/api/v1/import/logs/commit",
+            json={
+                "project_id": project_id,
+                "files": [{"file_id": info["file_id"], "filename": filename}],
+            },
+        )
         assert response.status_code == 200, response.text
         return response.json()["wells"][0]
 
@@ -477,7 +498,11 @@ TNPH.% : NEUTRON
         (second, "NPHI_1", "TNPH_1"),
         (repeated, "NPHI_1", "TNPH_1"),
     ):
-        entry = next(item for item in result["curve_lineage"] if item["source_mnemonic"] == "TNPH")
+        entry = next(
+            item
+            for item in result["curve_lineage"]
+            if item["source_mnemonic"] == "TNPH"
+        )
         assert (entry["stored_curve"], entry["raw_curve"]) == (name, raw)
 
     def batch_las(first, second):
@@ -498,22 +523,31 @@ TNPH.% : NEUTRON
 1001 {second}
 """.encode()
 
-    inspected = client.post("/api/v1/import/logs/inspect", files=[
-        ("files", ("batch-a.las", batch_las(60, 70), "text/plain")),
-        ("files", ("batch-b.las", batch_las(80, 90), "text/plain")),
-    ])
-    assert inspected.status_code == 200, inspected.text
-    response = client.post("/api/v1/import/logs/commit", json={
-        "project_id": project_id,
-        "files": [
-            {"file_id": info["file_id"], "filename": info["filename"]}
-            for info in inspected.json()["files"]
+    inspected = client.post(
+        "/api/v1/import/logs/inspect",
+        files=[
+            ("files", ("batch-a.las", batch_las(60, 70), "text/plain")),
+            ("files", ("batch-b.las", batch_las(80, 90), "text/plain")),
         ],
-    })
+    )
+    assert inspected.status_code == 200, inspected.text
+    response = client.post(
+        "/api/v1/import/logs/commit",
+        json={
+            "project_id": project_id,
+            "files": [
+                {"file_id": info["file_id"], "filename": info["filename"]}
+                for info in inspected.json()["files"]
+            ],
+        },
+    )
     assert response.status_code == 200, response.text
     batch = response.json()["wells"][0]["curve_lineage"]
     batch_entries = [item for item in batch if item["source_mnemonic"] == "TNPH"]
-    assert [(item["filename"], item["stored_curve"], item["raw_curve"]) for item in batch_entries] == [
+    assert [
+        (item["filename"], item["stored_curve"], item["raw_curve"])
+        for item in batch_entries
+    ] == [
         ("batch-a.las", "NPHI_2", "TNPH_2"),
         ("batch-b.las", "NPHI_1_1", "TNPH_1_1"),
     ]
@@ -550,7 +584,9 @@ def test_parse_volve_rca_xls_with_title_and_unit_row():
     assert detected_hdr == 3
     assert len(df) > 100
     assert unit_row_map.get("Depth") == "m"
-    mappings, detected = resolve_ancillary_columns(headers, "rca", unit_row=unit_row_map)
+    mappings, detected = resolve_ancillary_columns(
+        headers, "rca", unit_row=unit_row_map
+    )
     assert detected["depth"] == "Depth"
     assert detected["cpore"] is not None
     assert detected["cperm"] is not None
@@ -608,7 +644,9 @@ def test_minimum_curvature_survey_calculation():
     ]
     traj = compute_survey_minimum_curvature(surveys, kb_elevation=25.0)
     assert len(traj) == 4
-    assert {"md", "inc", "azim", "tvd", "tvdss", "dx", "dy", "dls"}.issubset(traj.columns)
+    assert {"md", "inc", "azim", "tvd", "tvdss", "dx", "dy", "dls"}.issubset(
+        traj.columns
+    )
     assert np.isclose(traj.loc[1, "tvd"], 500.0, atol=1e-2)
     assert np.isclose(traj.loc[1, "tvdss"], 475.0, atol=1e-2)
     # Inclined section should have TVD < MD and positive Easting (dx > 0)
@@ -661,15 +699,21 @@ def test_multi_run_splicing_and_regularization():
             "GR": [50.0, 52.0, 54.0, 56.0],
         }
     )
-    spliced_last = splice_and_regularize_runs([run1, run2], overlap_mode="keep_last", target_step=0.5)
+    spliced_last = splice_and_regularize_runs(
+        [run1, run2], overlap_mode="keep_last", target_step=0.5
+    )
     assert np.isclose(spliced_last["DEPTH"].min(), 100.0)
     assert np.isclose(spliced_last["DEPTH"].max(), 102.5)
     # At depth 101.0, keep_last should take run2 (50.0)
     val_101 = spliced_last.loc[np.isclose(spliced_last["DEPTH"], 101.0), "GR"].iloc[0]
     assert np.isclose(val_101, 50.0, atol=1e-2)
     # Missing data gap in RHOB at 100.5 and 101.0 must remain NaN (not interpolated) by default
-    rhob_100_5 = spliced_last.loc[np.isclose(spliced_last["DEPTH"], 100.5), "RHOB"].iloc[0]
-    rhob_101_0 = spliced_last.loc[np.isclose(spliced_last["DEPTH"], 101.0), "RHOB"].iloc[0]
+    rhob_100_5 = spliced_last.loc[
+        np.isclose(spliced_last["DEPTH"], 100.5), "RHOB"
+    ].iloc[0]
+    rhob_101_0 = spliced_last.loc[
+        np.isclose(spliced_last["DEPTH"], 101.0), "RHOB"
+    ].iloc[0]
     assert np.isnan(rhob_100_5)
     assert np.isnan(rhob_101_0)
 
@@ -793,14 +837,18 @@ def test_lis_inspect_read_and_api_upload(tmp_path, monkeypatch):
     assert file_info["format"] == "LIS79"
     assert file_info["metadata"]["well_name"] == "legacy"
     assert file_info["dlis_frames"][0]["frame_name"] == "LIS-LF0-DFSR0"
-    depth_curve = next(curve for curve in file_info["curves"] if curve["raw_mnemonic"] == "DEPT")
+    depth_curve = next(
+        curve for curve in file_info["curves"] if curve["raw_mnemonic"] == "DEPT"
+    )
     assert depth_curve["target_mnemonic"] == "DEPTH"
     assert depth_curve["unit_conversion_applied"] is True
 
     staged_path = log_import_service._STAGED_FILES[file_info["file_id"]]["path"]
     parser_info = inspect_lis(staged_path, filename=file_info["filename"])
     direct_df, _, _ = read_lis_frame(
-        staged_path, frame_name=parser_info["frames"][0].frame_name, filename=file_info["filename"]
+        staged_path,
+        frame_name=parser_info["frames"][0].frame_name,
+        filename=file_info["filename"],
     )
     assert direct_df["DEPTH"].tolist() == pytest.approx([2.54, 2.5527, 2.5654])
 
@@ -864,7 +912,10 @@ def test_lis_inspect_read_and_api_upload(tmp_path, monkeypatch):
     )
     assert partial_inspection.status_code == 200, partial_inspection.text
     partial_file = partial_inspection.json()["files"][0]
-    assert any("indexing stopped early" in warning.lower() for warning in partial_file["qaqc_warnings"])
+    assert any(
+        "indexing stopped early" in warning.lower()
+        for warning in partial_file["qaqc_warnings"]
+    )
     log_import_service._STAGED_FILES.pop(partial_file["file_id"], None)
 
     def load_truncated_without_log_sets(_path, error_handler=None):
@@ -888,7 +939,9 @@ def test_lis_inspect_read_and_api_upload(tmp_path, monkeypatch):
 
 def test_api_two_pass_log_inspect_and_commit_with_int64_headers():
     # Create project
-    res_proj = client.post("/quick_pp/database/projects", json={"name": "ImportEngineTestProj"})
+    res_proj = client.post(
+        "/quick_pp/database/projects", json={"name": "ImportEngineTestProj"}
+    )
     assert res_proj.status_code == 200
     pid = res_proj.json()["project_id"]
 
@@ -984,7 +1037,9 @@ TNPH.%      : Thermal Neutron Porosity
         "filename": "rca_test.csv",
         "core_snap_tolerance_m": 0.08,
     }
-    res_anc_commit = client.post("/api/v1/import/ancillary/commit", json=anc_commit_payload)
+    res_anc_commit = client.post(
+        "/api/v1/import/ancillary/commit", json=anc_commit_payload
+    )
     assert res_anc_commit.status_code == 200
     assert res_anc_commit.json()["total_committed"] == 2
 
@@ -1012,7 +1067,9 @@ TNPH.%      : Thermal Neutron Porosity
         "file_content_base64": base64.b64encode(scal_wide_csv).decode("ascii"),
         "filename": "scal_wide.csv",
     }
-    res_scal_commit = client.post("/api/v1/import/ancillary/commit", json=scal_commit_payload)
+    res_scal_commit = client.post(
+        "/api/v1/import/ancillary/commit", json=scal_commit_payload
+    )
     assert res_scal_commit.status_code == 200
     assert res_scal_commit.json()["total_committed"] == 5
 
@@ -1107,8 +1164,114 @@ def test_rca_bulk_import_grain_density_reaches_bundle():
     assert core["P-2"]["grain_density"] == pytest.approx(2.68)
 
 
+def test_rca_bulk_import_facies_reaches_bundle():
+    """Geological Facies string column imported via bulk RCA must map to FACIES and surface on the well bundle."""
+    res_proj = client.post(
+        "/quick_pp/database/projects", json={"name": "RcaFaciesTestProj"}
+    )
+    assert res_proj.status_code == 200
+    pid = res_proj.json()["project_id"]
+    well_name = "RCA-FACIES-WELL"
+    res_well = client.post(
+        f"/quick_pp/database/projects/{pid}/wells",
+        json={"name": well_name, "uwi": "RCA-FACIES-UWI"},
+    )
+    assert res_well.status_code == 200
+
+    las_bytes = (
+        "~Version\n"
+        "VERS. 2.0 : CWLS LOG ASCII STANDARD\n"
+        "WRAP. NO  : ONE LINE PER DEPTH STEP\n"
+        "~Well\n"
+        "STRT.M 2000.0 : START DEPTH\n"
+        "STOP.M 2001.5 : STOP DEPTH\n"
+        "STEP.M 0.5 : STEP\n"
+        "NULL. -999.25 : NULL VALUE\n"
+        f"WELL. {well_name} : WELL\n"
+        "~Curve\n"
+        "DEPT.M : Depth\n"
+        "GR.GAPI : Gamma Ray\n"
+        "~Ascii\n"
+        "2000.0 45.0\n"
+        "2000.5 50.0\n"
+        "2001.0 55.0\n"
+        "2001.5 60.0\n"
+    ).encode("utf-8")
+    res_inspect = client.post(
+        "/api/v1/import/logs/inspect",
+        files=[("files", ("rca_facies_well.las", las_bytes, "text/plain"))],
+    )
+    assert res_inspect.status_code == 200
+    f_info = res_inspect.json()["files"][0]
+    res_log_commit = client.post(
+        "/api/v1/import/logs/commit",
+        json={
+            "project_id": pid,
+            "files": [
+                {
+                    "file_id": f_info["file_id"],
+                    "filename": "rca_facies_well.las",
+                    "metadata": f_info["metadata"],
+                    "curve_mappings": {"DEPT": "DEPTH", "GR": "GR"},
+                    "unit_overrides": {"DEPT": "m", "GR": "gAPI"},
+                }
+            ],
+        },
+    )
+    assert res_log_commit.status_code == 200, res_log_commit.text
+
+    rca_csv = (
+        b"Sample,Depth (m),Porosity (%),Permeability (mD),Facies,Description\n"
+        b"F-1,2000.02,22.0,150.0,Cross-bedded Sandstone,Clean medium grain\n"
+        b"F-2,2000.51,14.5,12.0,Bioturbated Siltstone,Fine argillaceous\n"
+        b"F-3,2001.00,18.0,60.0,,Missing facies plug\n"
+    )
+    res_prev = client.post(
+        "/api/v1/import/ancillary/preview",
+        files={"file": ("rca_facies.csv", rca_csv, "text/csv")},
+        data={"data_type": "rca"},
+    )
+    assert res_prev.status_code == 200
+    prev_json = res_prev.json()
+    assert prev_json["detected"]["facies"] == "Facies"
+    assert prev_json["detected"]["description"] == "Description"
+
+    commit_payload = {
+        "project_id": pid,
+        "well_name": well_name,
+        "data_type": "rca",
+        "column_mappings": prev_json["column_mappings"],
+        "file_content_base64": base64.b64encode(rca_csv).decode("ascii"),
+        "filename": "rca_facies.csv",
+        "core_snap_tolerance_m": 0.08,
+    }
+    res_commit = client.post("/api/v1/import/ancillary/commit", json=commit_payload)
+    assert res_commit.status_code == 200, res_commit.text
+    assert res_commit.json()["total_committed"] == 3
+
+    bundle = client.get(f"/quick_pp/workspace/projects/{pid}/wells/{well_name}/bundle")
+    assert bundle.status_code == 200, bundle.text
+    core = {s["sample_name"]: s for s in bundle.json()["core_samples"]}
+    assert core["F-1"]["facies"] == "Cross-bedded Sandstone"
+    assert core["F-1"]["description"] == "Clean medium grain"
+    assert core["F-2"]["facies"] == "Bioturbated Siltstone"
+    assert core["F-3"]["facies"] is None
+
+    # Core sample list endpoint should also expose facies
+    list_res = client.get(
+        f"/quick_pp/database/projects/{pid}/wells/{well_name}/core_samples"
+    )
+    assert list_res.status_code == 200
+    listed = {s["sample_name"]: s for s in list_res.json()["core_samples"]}
+    assert listed["F-1"]["facies"] == "Cross-bedded Sandstone"
+    assert listed["F-2"]["facies"] == "Bioturbated Siltstone"
+    assert listed["F-3"]["facies"] is None
+
+
 def test_well_header_dms_coords_and_bundle_metadata():
-    res_proj = client.post("/quick_pp/database/projects", json={"name": "HeaderMetadataTestProj"})
+    res_proj = client.post(
+        "/quick_pp/database/projects", json={"name": "HeaderMetadataTestProj"}
+    )
     assert res_proj.status_code == 200
     pid = res_proj.json()["project_id"]
 
@@ -1235,7 +1398,9 @@ GR  .GAPI : Gamma Ray
 
 
 def test_same_well_las_import_append_skip_identical_and_suffix_different():
-    res_proj = client.post("/quick_pp/database/projects", json={"name": "SameWellMergeTestProj"})
+    res_proj = client.post(
+        "/quick_pp/database/projects", json={"name": "SameWellMergeTestProj"}
+    )
     assert res_proj.status_code == 200
     pid = res_proj.json()["project_id"]
 
@@ -1302,7 +1467,13 @@ NPHI.V/V    : Neutron Porosity
         "/api/v1/import/logs/commit",
         json={
             "project_id": pid,
-            "files": [{"file_id": f1_info["file_id"], "filename": "merge_1.las", "metadata": f1_info["metadata"]}],
+            "files": [
+                {
+                    "file_id": f1_info["file_id"],
+                    "filename": "merge_1.las",
+                    "metadata": f1_info["metadata"],
+                }
+            ],
         },
     )
     assert res_commit_1.status_code == 200
@@ -1322,7 +1493,13 @@ NPHI.V/V    : Neutron Porosity
         "/api/v1/import/logs/commit",
         json={
             "project_id": pid,
-            "files": [{"file_id": f2_info["file_id"], "filename": "merge_2.las", "metadata": f2_info["metadata"]}],
+            "files": [
+                {
+                    "file_id": f2_info["file_id"],
+                    "filename": "merge_2.las",
+                    "metadata": f2_info["metadata"],
+                }
+            ],
         },
     )
     assert res_commit_2.status_code == 200

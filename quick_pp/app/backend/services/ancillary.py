@@ -525,11 +525,26 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "sat_water",
         ],
         "CSAT_OIL": ["so", "oil_saturation", "so_core", "sat_oil"],
+        "FACIES": [
+            "facies",
+            "geological_facies",
+            "geologist_facies",
+            "geo_facies",
+            "core_facies",
+            "lithofacies",
+            "sedimentary_facies",
+            "facies_name",
+            "facies_code",
+            "facies_class",
+            "facies_type",
+            "facies_id",
+            "rock_facies",
+            "depositional_facies",
+        ],
         "DESCRIPTION": [
             "description",
             "lithological_description",
             "lithology",
-            "facies",
             "rock_type",
             "desc",
         ],
@@ -1712,6 +1727,7 @@ def list_core_samples_project(project_id: int, well_name: Optional[str] = None):
                     {
                         "sample_name": k,
                         "depth": v["depth"],
+                        "facies": v.get("facies"),
                         "description": v.get("description"),
                     }
                     for k, v in core_data.items()
@@ -1728,6 +1744,7 @@ def list_core_samples_project(project_id: int, well_name: Optional[str] = None):
                                 "well_name": wn,
                                 "sample_name": k,
                                 "depth": v.get("depth"),
+                                "facies": v.get("facies"),
                                 "description": v.get("description"),
                             }
                         )
@@ -1824,6 +1841,7 @@ def add_core_sample_project(
                 sample_name=payload["sample_name"],
                 depth=float(payload["depth"]),
                 measurements=meas_list,
+                facies=payload.get("facies"),
                 description=payload.get("description"),
                 remark=payload.get("remark"),
                 relperm_data=payload.get("relperm_data"),
@@ -1984,6 +2002,7 @@ def get_core_sample_project(
             sample_out = {
                 "sample_name": sample_name,
                 "depth": sample.get("depth"),
+                "facies": sample.get("facies"),
                 "description": sample.get("description"),
                 "measurements": sample.get("measurements").to_dict(orient="records")
                 if hasattr(sample.get("measurements"), "to_dict")
@@ -3332,6 +3351,7 @@ def commit_ancillary_data(
                     qv_col, qv_unit = col_map.get("QV", (None, None))
                     sw_col, sw_unit = col_map.get("CSAT_WATER", (None, None))
                     so_col, so_unit = col_map.get("CSAT_OIL", (None, None))
+                    facies_col, _ = col_map.get("FACIES", (None, None))
                     desc_col, _ = col_map.get("DESCRIPTION", (None, None))
                     rem_col, _ = col_map.get("REMARK", (None, None))
 
@@ -3343,6 +3363,14 @@ def commit_ancillary_data(
                         s_name = str(r.get(s_col, "")).strip() if s_col else ""
                         if not s_name or s_name.lower() in ("nan", "none"):
                             s_name = f"S-{idx + 1}"
+                        raw_facies = r.get(facies_col) if facies_col else None
+                        facies_str = (
+                            str(raw_facies).strip()
+                            if raw_facies is not None and pd.notna(raw_facies)
+                            else ""
+                        )
+                        if facies_str.lower() in ("nan", "none"):
+                            facies_str = ""
                         raw_samples.append(
                             {
                                 "sample_name": s_name,
@@ -3382,6 +3410,7 @@ def commit_ancillary_data(
                                 )
                                 if so_col
                                 else None,
+                                "facies": facies_str or None,
                                 "description": str(r.get(desc_col, "")).strip()
                                 if desc_col and r.get(desc_col) is not None
                                 else None,
@@ -3486,6 +3515,10 @@ def commit_ancillary_data(
                                     else None,
                                     "permeability": float(s_row["permeability"])
                                     if pd.notna(s_row.get("permeability"))
+                                    else None,
+                                    "facies": str(s_row["facies"]).strip()
+                                    if pd.notna(s_row.get("facies"))
+                                    and str(s_row.get("facies")).strip()
                                     else None,
                                     "description": s_row.get("description")
                                     if pd.notna(s_row.get("description"))

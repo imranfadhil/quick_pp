@@ -72,7 +72,9 @@ router = APIRouter(prefix="/database", tags=["Database"])
 # Maps key "{project_id}_{well_name}_{tolerance}" -> (timestamp, pd.DataFrame)
 _merged_data_cache: Dict[str, tuple[float, pd.DataFrame]] = {}
 _cache_ttl = 1800  # 30 minutes
-_cache_max_entries = 12 if os.environ.get("QPP_DEMO_MODE", "").lower() in ("1", "true", "yes") else 50
+_cache_max_entries = (
+    12 if os.environ.get("QPP_DEMO_MODE", "").lower() in ("1", "true", "yes") else 50
+)
 _merge_locks: Dict[str, threading.Lock] = {}
 _merge_locks_guard = threading.Lock()
 MAX_DEMO_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB cap per file in demo mode
@@ -1086,9 +1088,7 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                             "kcl_pct": round(float(skcl), 2)
                             if skcl is not None
                             else None,
-                            "barite": bool(sbarite)
-                            if sbarite is not None
-                            else None,
+                            "barite": bool(sbarite) if sbarite is not None else None,
                         }
                     )
             except Exception:
@@ -1806,6 +1806,9 @@ def get_well_data(
                     sample_entry = {
                         "sample_name": name,
                         "depth": s.get("depth"),
+                        "facies": s.get("facies"),
+                        "description": s.get("description"),
+                        "remark": s.get("remark"),
                         "measurements": measurements,
                     }
                     # Canonical flattened keys (first match wins).

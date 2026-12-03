@@ -1342,6 +1342,74 @@ def test_bundle_surfaces_rca_grain_density(client_and_project, monkeypatch):
     assert by_name["PLUG-GD-1"]["permeability"] == pytest.approx(120.0)
 
 
+def test_bundle_surfaces_and_updates_rca_facies(client_and_project, monkeypatch):
+    """Geological facies saved via Data Ancillary RCA batch endpoint must persist and surface on the well bundle."""
+    client, pid = client_and_project
+    from quick_pp.app.backend.services import ancillary as anc_service
+
+    monkeypatch.setattr(anc_service, "get_db", ws_service.get_db)
+    r = client.post(
+        f"/quick_pp/database/projects/{pid}/wells/Well-A/core_samples",
+        json={
+            "samples": [
+                {
+                    "sample_name": "PLUG-F-1",
+                    "depth": 1002.0,
+                    "porosity": 0.21,
+                    "permeability": 120.0,
+                    "facies": "Channel Sand",
+                },
+                {
+                    "sample_name": "PLUG-F-2",
+                    "depth": 1006.0,
+                    "porosity": 0.14,
+                    "permeability": 8.0,
+                    "facies": "Muddy Heterolithics",
+                },
+            ]
+        },
+    )
+    assert r.status_code == 200, r.text
+    db_service.invalidate_well_cache()
+
+    r_bundle = client.get(f"/quick_pp/workspace/projects/{pid}/wells/Well-A/bundle")
+    assert r_bundle.status_code == 200, r_bundle.text
+    by_name = {s["sample_name"]: s for s in r_bundle.json()["core_samples"]}
+    assert by_name["PLUG-F-1"]["facies"] == "Channel Sand"
+    assert by_name["PLUG-F-2"]["facies"] == "Muddy Heterolithics"
+
+    # Editing and clearing facies from Data Ancillary must persist
+    r_upd = client.post(
+        f"/quick_pp/database/projects/{pid}/wells/Well-A/core_samples",
+        json={
+            "samples": [
+                {
+                    "sample_name": "PLUG-F-1",
+                    "depth": 1002.0,
+                    "porosity": 0.21,
+                    "permeability": 120.0,
+                    "facies": "Upper Shoreface",
+                },
+                {
+                    "sample_name": "PLUG-F-2",
+                    "depth": 1006.0,
+                    "porosity": 0.14,
+                    "permeability": 8.0,
+                    "facies": "",
+                },
+            ]
+        },
+    )
+    assert r_upd.status_code == 200, r_upd.text
+    db_service.invalidate_well_cache()
+
+    r_bundle2 = client.get(f"/quick_pp/workspace/projects/{pid}/wells/Well-A/bundle")
+    assert r_bundle2.status_code == 200, r_bundle2.text
+    by_name2 = {s["sample_name"]: s for s in r_bundle2.json()["core_samples"]}
+    assert by_name2["PLUG-F-1"]["facies"] == "Upper Shoreface"
+    assert by_name2["PLUG-F-2"]["facies"] is None
+
+
 def test_end_to_end_workspace_compute_workflow(client_and_project):
     client, pid = client_and_project
 

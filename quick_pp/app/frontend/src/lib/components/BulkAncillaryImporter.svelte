@@ -78,7 +78,7 @@
     fluid_contacts: 'Map columns for Well Name (or select Target Well), Contact Type (OWC/GOC/GWC/FWL), and Depth.',
     perforations: 'Map columns for Well Name (or select Target Well), Perforation Name, Top MD, Bottom MD, and Description.',
     pressure_tests: 'Map columns for Well Name (or select Target Well), Test Depth and Formation Pressure, plus optional Mobility, Permeability, Temperature and Remarks.',
-    core_samples: 'Map columns for Well Name (or select Target Well), Plug Depth, Core Porosity (CPORE), and Permeability (CPERM).',
+    core_samples: 'Map columns for Well Name (or select Target Well), Plug Depth, Core Porosity (CPORE), Permeability (CPERM), and Geological Facies.',
     scal_pc: 'Map columns for Well Name (or select Target Well), Capillary Pressure (PC), and Water Saturation (SW).',
     well_surveys: 'Map columns for Well Name (or select Target Well), Measured Depth (MD), Inclination (INC), and Azimuth (AZIM).'
   };
@@ -144,7 +144,8 @@
       { key: 'QV', label: 'QV — Cation Exchange Capacity per PV (meq/mL)' },
       { key: 'CSAT_WATER', label: 'CSAT_WATER — Core Water Saturation (Sw)' },
       { key: 'CSAT_OIL', label: 'CSAT_OIL — Core Oil Saturation (So)' },
-      { key: 'DESCRIPTION', label: 'DESCRIPTION — Lithology / Facies Description' },
+      { key: 'FACIES', label: 'FACIES — Geological Facies (Core Description / Lithofacies)' },
+      { key: 'DESCRIPTION', label: 'DESCRIPTION — Lithological Description' },
       { key: 'REMARK', label: 'REMARK — Remarks / Rock Type / Quality' }
     ],
     scal_pc: [

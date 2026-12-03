@@ -178,6 +178,7 @@ class DBConnector:
                         self._migrate_pressure_test_columns()
                         self._migrate_fluid_contact_columns()
                         self._migrate_hole_section_columns()
+                        self._migrate_core_sample_columns()
                         self._migrate_unique_indices()
                     finally:
                         try:
@@ -192,6 +193,7 @@ class DBConnector:
                 self._migrate_pressure_test_columns()
                 self._migrate_fluid_contact_columns()
                 self._migrate_hole_section_columns()
+                self._migrate_core_sample_columns()
                 self._migrate_unique_indices()
         except Exception as exc:
             if "readonly" in str(exc).lower() or os.environ.get(
@@ -277,7 +279,10 @@ class DBConnector:
                 ("fault_block", "VARCHAR(100)"),
                 ("source", "VARCHAR(100)"),
                 ("remarks", "TEXT"),
-                ("tvdss", "REAL"),  # True Vertical Depth Sub-Sea (m); NULL for legacy rows
+                (
+                    "tvdss",
+                    "REAL",
+                ),  # True Vertical Depth Sub-Sea (m); NULL for legacy rows
             ]
             with DBConnector._engine.begin() as conn:
                 for col_name, col_def in migrations:
@@ -358,6 +363,27 @@ class DBConnector:
                                 f'ALTER TABLE "hole_sections" ADD COLUMN "{col_name}" {col_def}'
                             )
                         )
+        except Exception:
+            pass
+
+    def _migrate_core_sample_columns(self):
+        """Ensure existing `core_samples` tables have the geological `facies` column."""
+        if DBConnector._engine is None:
+            return
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy import text
+
+        try:
+            inspector = sa_inspect(DBConnector._engine)
+            if not inspector.has_table("core_samples"):
+                return
+            existing_cols = {c["name"] for c in inspector.get_columns("core_samples")}
+            if "facies" in existing_cols:
+                return
+            with DBConnector._engine.begin() as conn:
+                conn.execute(
+                    text('ALTER TABLE "core_samples" ADD COLUMN "facies" TEXT')
+                )
         except Exception:
             pass
 
@@ -599,6 +625,7 @@ class DBConnector:
                             "well_id" INTEGER NOT NULL REFERENCES "wells"("well_id") ON DELETE CASCADE,
                             "sample_name" TEXT NOT NULL,
                             "depth" REAL NOT NULL,
+                            "facies" TEXT,
                             "description" TEXT,
                             "remark" TEXT,
                             UNIQUE("well_id", "sample_name", "depth")

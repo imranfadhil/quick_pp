@@ -313,6 +313,7 @@
 	let newHoleBarite = $state<boolean>(false);
 	let newVal1 = $state<number | null>(0.2);
 	let newVal2 = $state<number | null>(100);
+	let newCoreFacies = $state('');
 	let newScalPc = $state<number | null>(15);
 	let newScalSw = $state<number | null>(0.35);
 	let newScalCpore = $state<number | null>(null);
@@ -481,6 +482,7 @@
 			editable: true
 		},
 		{ key: 'qv', label: 'QV', unit: 'meq/mL', numeric: true, decimals: 3, editable: true },
+		{ key: 'facies', label: 'Facies', editable: true },
 		{ key: 'rock_type', label: 'Rock Type', editable: false }
 	];
 
@@ -807,11 +809,13 @@
 					depth: depthM,
 					porosity: Number.isFinite(por) ? por : null,
 					permeability: Number.isFinite(perm) ? perm : null,
+					facies: newCoreFacies.trim() || null,
 					rock_type: projectData.classifyRockType(por, perm)
 				}
 			];
 			newName = '';
 			newDepth = null;
+			newCoreFacies = '';
 		} else if (activeTab === 'scal') {
 			// Keep sample_name, depth, cpore, cperm sticky so user can enter multiple (Pc, Sw) pairs for the same plug
 			const lastScal =
@@ -1025,6 +1029,17 @@
 						gdRaw !== null && gdRaw !== undefined && Number.isFinite(Number(gdRaw))
 							? Number(gdRaw)
 							: null;
+					const qvRaw = r.qv ?? r.QV ?? r.qv_core ?? r.QV_CORE ?? null;
+					const qv =
+						qvRaw !== null && qvRaw !== undefined && Number.isFinite(Number(qvRaw))
+							? Number(qvRaw)
+							: null;
+					const faciesRaw =
+						r.facies ?? r.FACIES ?? r.lithofacies ?? r.geological_facies ?? null;
+					const facies =
+						faciesRaw !== null && faciesRaw !== undefined && String(faciesRaw).trim() !== ''
+							? String(faciesRaw).trim()
+							: null;
 					return {
 						sample_name: String(
 							r.sample_name || `S-${wellData.coreSamples.length + i + 1}`
@@ -1033,6 +1048,8 @@
 						porosity: por,
 						permeability: perm,
 						grain_density: gd,
+						qv,
+						facies,
 						rock_type: projectData.classifyRockType(por, perm)
 					};
 				})
@@ -1230,6 +1247,10 @@
 						Number(r.porosity) > 1.0
 					) {
 						r.porosity = Number(r.porosity) / 100.0;
+					}
+					if (r.facies !== null && r.facies !== undefined) {
+						const fTrim = String(r.facies).trim();
+						r.facies = fTrim || null;
 					}
 					r.rock_type = projectData.classifyRockType(r.porosity, r.permeability);
 				}
@@ -1998,7 +2019,7 @@
 				title={key === 'hole_sections'
 					? 'Hole Sections & Mud Program (Bit Size, Mud Type, Mud Weight, Salinity, Rmf)'
 					: key === 'core'
-						? 'Routine Core Analysis (CPORE, CPERM, CGD)'
+						? 'Routine Core Analysis (CPORE, CPERM, CGD, Facies)'
 						: key === 'scal'
 							? 'SCAL Capillary Pressure (Multiple Pc & Sw pairs per sample/depth)'
 							: key === 'perfs'
@@ -2205,6 +2226,13 @@
 				placeholder="CPERM"
 				bind:value={newVal2}
 				class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="text"
+				placeholder="Facies"
+				title="Geological Facies (optional)"
+				bind:value={newCoreFacies}
+				class="h-6 min-w-[72px] flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
 			/>
 		{:else if activeTab === 'scal'}
 			<input
@@ -2521,7 +2549,7 @@
 				columns={CORE_COLS}
 				bind:rows={wellData.coreSamples}
 				editable={true}
-				emptyMessage="No RCA core plugs (CPORE, CPERM, CGD). Add above or paste from Excel."
+				emptyMessage="No RCA core plugs (CPORE, CPERM, CGD, Facies). Add above or paste from Excel."
 				oncellchange={handleCoreCellChange}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
