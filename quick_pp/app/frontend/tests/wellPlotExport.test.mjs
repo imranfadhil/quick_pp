@@ -478,3 +478,68 @@ test('rhobToTrack3X maps Standard (1.95-2.95) and Unconsolidated Sandstone (1.85
 		await server.close();
 	}
 });
+
+test('LogTrackCanvas hides absent curves from track headers and annotates active RHOB_DEN_CORR', async () => {
+	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
+	globalThis.cancelAnimationFrame = () => {};
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
+		const { default: LogTrackCanvas } = await server.ssrLoadModule(
+			'/src/lib/components/workbench/LogTrackCanvas.svelte'
+		);
+		const { render } = await server.ssrLoadModule('svelte/server');
+
+		// Well with RT, RM, RXO, RHOB, RHOB_DEN_CORR, NPHI, DTC — but NO RS, PEF, DRHO, or CORE
+		wellData.coreSamples = [];
+		wellData.curves = {
+			DEPT: [1000, 1050, 1100],
+			GR: [45, 60, 55],
+			RT: [20, 30, 25],
+			RM: [18, 28, 24],
+			RXO: [12, 15, 14],
+			RHOB: [2.2, 2.3, 2.25],
+			RHOB_DEN_CORR: [2.35, 2.3, 2.25],
+			DEN_CORR_FLAG: [1, 0, 0],
+			NPHI: [0.25, 0.22, 0.24],
+			DTC: [85, 80, 82],
+			PHIT: [0.22, 0.2, 0.21],
+			PERM: [50, 40, 45]
+		};
+		workbench.cursorDepth = 1050;
+
+		const sparseHtml = render(LogTrackCanvas).body;
+		assert.match(sparseHtml, /RT \(Ω·m\)/);
+		assert.match(sparseHtml, /RM \(Ω·m\)/);
+		assert.match(sparseHtml, /RXO \(Ω·m\)/);
+		assert.match(sparseHtml, /RHOB_DEN_CORR ►/);
+		assert.doesNotMatch(sparseHtml, /RS \(Ω·m\)/);
+		assert.doesNotMatch(sparseHtml, /PEF \(b\/e\)/);
+		assert.doesNotMatch(sparseHtml, /DRHO \(g\/cc\)/);
+		assert.doesNotMatch(sparseHtml, /CALI\/BS/);
+		assert.doesNotMatch(sparseHtml, /\/CORE/);
+
+		// Now populate alias curves (LLS -> RS, PEFZ -> PEF, DRHO, RHOB_SYN, CPORE)
+		wellData.curves = {
+			...wellData.curves,
+			LLS: [15, 20, 18],
+			PEFZ: [2.1, 2.3, 2.2],
+			DRHO: [0.02, 0.01, 0.03],
+			RHOB_SYN: [2.34, 2.29, 2.26],
+			CPORE: [0.21, 0.19, 0.2]
+		};
+		const richHtml = render(LogTrackCanvas).body;
+		assert.match(richHtml, /RS \(Ω·m\)/);
+		assert.match(richHtml, /PEF \(b\/e\)/);
+		assert.match(richHtml, /DRHO \(g\/cc\)/);
+		assert.match(richHtml, /RHOB_DEN_CORR \/ SYN ►/);
+		assert.match(richHtml, /PHIT\/CORE/);
+	} finally {
+		await server.close();
+		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
+	}
+});

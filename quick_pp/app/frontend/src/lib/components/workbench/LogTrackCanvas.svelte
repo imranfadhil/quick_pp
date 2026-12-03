@@ -368,34 +368,108 @@
 	);
 
 	const DTC_ALIASES = ['DTC', 'DT', 'DTCO', 'AC', 'DT4P'] as const;
+	const RT_ALIASES = [
+		'RT',
+		'RD',
+		'RDEP',
+		'RDEEP',
+		'LLD',
+		'RILD',
+		'ILD',
+		'AT90',
+		'AF90',
+		'AHT90',
+		'HRLT',
+		'HRLD',
+		'RESD',
+		'RLA5'
+	] as const;
+	const RM_ALIASES = [
+		'RM',
+		'RMED',
+		'RILM',
+		'ILM',
+		'LLM',
+		'LL8',
+		'M2R6',
+		'AT60',
+		'AT30',
+		'AHT60',
+		'AHT30',
+		'RLA3',
+		'RLA4',
+		'RESM'
+	] as const;
+	const RS_ALIASES = [
+		'RS',
+		'RSHAL',
+		'RSHA',
+		'LLS',
+		'SFL',
+		'RLL3',
+		'RLA1',
+		'AT10',
+		'AHT10',
+		'AT20',
+		'AHT20',
+		'RESS'
+	] as const;
 	const RXO_ALIASES = ['RXO', 'RXOZ', 'MSFL', 'RMLL', 'MLL', 'MCFL', 'MICRO', 'RFOC'] as const;
+	const PEF_ALIASES = ['PEF', 'PE', 'PEFZ', 'PEFA'] as const;
+	const DRHO_ALIASES = ['DRHO', 'HDRA', 'DCOR', 'RHOC'] as const;
 
-	let hasRxo = $derived.by(() => {
-		for (const mnem of RXO_ALIASES) {
+	function hasCurveData(
+		aliases: readonly string[],
+		predicate?: (v: number) => boolean
+	): boolean {
+		for (const mnem of aliases) {
 			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
+			if (
+				arr &&
+				arr.some(
+					(v) => typeof v === 'number' && Number.isFinite(v) && (!predicate || predicate(v))
+				)
+			) {
 				return true;
 			}
 		}
 		return false;
-	});
+	}
 
-	let hasRxoEst = $derived.by(() => {
-		const arr = wellData.curves['RXO_EST'];
-		return Boolean(
-			arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)
-		);
-	});
-
-	let hasDtc = $derived.by(() => {
-		for (const mnem of DTC_ALIASES) {
-			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
-				return true;
-			}
-		}
-		return false;
-	});
+	let hasCali = $derived(hasCurveData(['CALI']));
+	let hasBs = $derived(hasCurveData(['BS']));
+	let hasBadhole = $derived(hasCurveData(['BADHOLE', 'BAD_HOLE', 'BAD_HOLE_FLAG'], (v) => v >= 0.5));
+	let hasGr = $derived(hasCurveData(['GR']));
+	let hasRt = $derived(hasCurveData(RT_ALIASES, (v) => v > 0));
+	let hasRm = $derived(hasCurveData(RM_ALIASES, (v) => v > 0));
+	let hasRs = $derived(hasCurveData(RS_ALIASES, (v) => v > 0));
+	let hasRxo = $derived(hasCurveData(RXO_ALIASES, (v) => v > 0));
+	let hasRxoEst = $derived(hasCurveData(['RXO_EST'], (v) => v > 0));
+	let hasRhob = $derived(hasCurveData(['RHOB']));
+	let hasNphi = $derived(hasCurveData(['NPHI']));
+	let hasDtc = $derived(hasCurveData(DTC_ALIASES, (v) => v > 0));
+	let hasPef = $derived(hasCurveData(PEF_ALIASES, (v) => v >= 0));
+	let hasDrho = $derived(hasCurveData(DRHO_ALIASES));
+	let hasRhobDenCorr = $derived(
+		hasCurveData(['RHOB_DEN_CORR']) && hasCurveData(['DEN_CORR_FLAG'], (v) => v >= 0.5)
+	);
+	let hasRhobSyn = $derived(hasRhobDenCorr && hasCurveData(['RHOB_SYN']));
+	let hasPhie = $derived(hasCurveData(['PHIE']));
+	let hasCorePor = $derived(
+		hasCurveData(['CPORE', 'CORE_PORO'], (v) => v > 0) ||
+			wellData.coreSamples.some((s) => {
+				const p = Number(s.porosity ?? s.CPORE ?? s.poro);
+				return Number.isFinite(p) && p > 0;
+			})
+	);
+	let hasPermTrans = $derived(hasCurveData(['PERM_TRANS'], (v) => v > 0));
+	let hasCorePerm = $derived(
+		hasCurveData(['CPERM', 'CORE_PERM'], (v) => v > 0) ||
+			wellData.coreSamples.some((s) => {
+				const k = Number(s.permeability ?? s.CPERM ?? s.perm);
+				return Number.isFinite(k) && k > 0;
+			})
+	);
 
 	const POTA_ALIASES = [
 		'POTA',
@@ -518,6 +592,9 @@
 		Boolean(wellData.curves['PHIT']?.some((v) => typeof v === 'number' && Number.isFinite(v)))
 	);
 	let hasFluidToggle = $derived(hasFluidCurves || hasPhitCurve);
+	let poroHeaderLabels = $derived(
+		[hasPhitCurve && 'PHIT', hasPhie && 'PHIE', hasCorePor && 'CORE'].filter(Boolean) as string[]
+	);
 	const ENV_CORRECTION_CURVES = [
 		'GR_ENV_CORR',
 		'RT_ENV_CORR',
@@ -529,6 +606,27 @@
 			wellData.curves[mnemonic]?.some((value) => Number.isFinite(value))
 		)
 	);
+
+	let trackHeaderHeight = $derived.by(() => {
+		const track2Rows =
+			(hasRt ? 1 : 0) +
+			(hasRm ? 1 : 0) +
+			(hasRs ? 1 : 0) +
+			(hasRxo || (showEnvCorrections && hasRxoEst) ? 1 : 0) +
+			1 +
+			(showToc && hasCurveData(['DELTA_LOG_R']) ? 1 : 0);
+		const track3Rows =
+			(hasRhob || hasRhobDenCorr ? 1 : 0) +
+			(hasRhobDenCorr ? 1 : 0) +
+			(hasNphi ? 1 : 0) +
+			(hasDtc && showDtc ? 1 : 0) +
+			(hasPef ? 1 : 0) +
+			(hasDrho ? 1 : 0);
+		const maxRows = Math.max(track2Rows, track3Rows);
+		if (maxRows >= 6) return 76;
+		if (maxRows === 5) return 68;
+		return 62;
+	});
 
 	let hasTsComputed = $derived.by(() => {
 		const vlam = wellData.curves['VSH_LAM'];
@@ -1786,75 +1884,35 @@
 		// Deep (RT, solid red), Medium (RM, dashed blue), Shallow (RS, dotted teal), Flushed-Zone (RXO, dash-dot amber)
 		const resistivitySpecs: Array<{
 			primary: string;
-			aliases: string[];
+			aliases: readonly string[];
 			color: string;
 			dash: string;
 			width: number;
 		}> = [
 			{
 				primary: 'RT',
-				aliases: [
-					'RD',
-					'RDEP',
-					'RDEEP',
-					'LLD',
-					'RILD',
-					'ILD',
-					'AT90',
-					'AF90',
-					'AHT90',
-					'HRLT',
-					'HRLD',
-					'RESD',
-					'RLA5'
-				],
+				aliases: RT_ALIASES.slice(1),
 				color: PETRO_COLORS.rt,
 				dash: 'solid',
 				width: 1.4
 			},
 			{
 				primary: 'RM',
-				aliases: [
-					'RMED',
-					'RILM',
-					'ILM',
-					'LLM',
-					'LL8',
-					'M2R6',
-					'AT60',
-					'AT30',
-					'AHT60',
-					'AHT30',
-					'RLA3',
-					'RLA4',
-					'RESM'
-				],
+				aliases: RM_ALIASES.slice(1),
 				color: PETRO_COLORS.rm,
 				dash: '4px,2px',
 				width: 1.3
 			},
 			{
 				primary: 'RS',
-				aliases: [
-					'RSHAL',
-					'RSHA',
-					'LLS',
-					'SFL',
-					'RLL3',
-					'RLA1',
-					'AT10',
-					'AHT10',
-					'AT20',
-					'AHT20',
-					'RESS'
-				],
+				aliases: RS_ALIASES.slice(1),
 				color: PETRO_COLORS.rs,
 				dash: 'dot',
 				width: 1.25
 			},
 			{
 				primary: 'RXO',
-				aliases: ['RXOZ', 'MSFL', 'RMLL', 'MLL', 'MCFL', 'MICRO', 'RFOC'],
+				aliases: RXO_ALIASES.slice(1),
 				color: PETRO_COLORS.rxo,
 				dash: 'dashdot',
 				width: 1.25
@@ -2040,7 +2098,7 @@
 		}
 		let pef = pick('PEF');
 		if (!pef.some((v) => v !== null && v >= 0)) {
-			for (const alias of ['PE', 'PEFZ', 'PEFA']) {
+			for (const alias of PEF_ALIASES.slice(1)) {
 				const alt = pick(alias);
 				if (alt.some((v) => v !== null && v >= 0)) {
 					pef = alt;
@@ -2050,7 +2108,7 @@
 		}
 		let drho = pick('DRHO');
 		if (!drho.some((v) => v !== null)) {
-			for (const alias of ['HDRA', 'DCOR', 'RHOC']) {
+			for (const alias of DRHO_ALIASES.slice(1)) {
 				const alt = pick(alias);
 				if (alt.some((v) => v !== null)) {
 					drho = alt;
@@ -4963,55 +5021,59 @@
 			{/if}
 		</div>
 
-		<div class="relative flex h-[62px] w-full">
+		<div style="height: {trackHeaderHeight}px;" class="relative flex w-full">
 			<!-- Track 1: GR (0 - 200 gAPI) & right-half CALI / BS (6 - 16 in) -->
 			<div
 				style="left: {TRACK_LAYOUT.gr.left}%; width: {TRACK_LAYOUT.gr.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
-				<div class="-mx-1 flex items-center">
-					<!-- Left half: compact CALI-BS shade legend & BH flag -->
-					<div class="flex w-1/2 items-center gap-1 overflow-hidden px-1 text-[7px] leading-none">
-						{#if wellData.curves['CALI'] && wellData.curves['BS']}
-							<span
-								class="inline-flex items-center gap-0.5 font-semibold text-red-700"
-								title="Washout: CALI > BS (rose fill)"
-							>
+				{#if hasCali || hasBs || hasBadhole}
+					<div class="-mx-1 flex items-center">
+						<!-- Left half: compact CALI-BS shade legend & BH flag -->
+						<div class="flex w-1/2 items-center gap-1 overflow-hidden px-1 text-[7px] leading-none">
+							{#if hasCali && hasBs}
 								<span
-									class="rounded-2xs inline-block h-1.5 w-1.5 border border-red-400 bg-red-500/35"
-								></span>WO
-							</span>
-							<span
-								class="inline-flex items-center gap-0.5 font-semibold text-teal-700"
-								title="Mudcake / tight hole: CALI < BS (teal fill)"
-							>
+									class="inline-flex items-center gap-0.5 font-semibold text-red-700"
+									title="Washout: CALI > BS (rose fill)"
+								>
+									<span
+										class="rounded-2xs inline-block h-1.5 w-1.5 border border-red-400 bg-red-500/35"
+									></span>WO
+								</span>
 								<span
-									class="rounded-2xs inline-block h-1.5 w-1.5 border border-teal-500 bg-teal-500/35"
-								></span>MC
-							</span>
-						{/if}
-						{#if wellData.curves['BADHOLE']}
-							<span
-								class="rounded-2xs bg-red-100 px-0.5 text-[7px] font-bold text-red-700"
-								title="Badhole flag (red strip on right edge)">BH</span
-							>
-						{/if}
-					</div>
-					<!-- Right half: CALI / BS (6 - 16 in) aligned with x = 100..200 -->
-					<div class="flex w-1/2 flex-col border-l border-slate-300/80 px-0.5">
-						<div
-							class="mono-num flex items-center justify-between text-[7.5px] font-medium whitespace-nowrap"
-							style="color: {PETRO_COLORS.cali}"
-						>
-							<span>6</span>
-							<span class="font-sans text-[7.5px] font-semibold">
-								CALI{#if wellData.curves['BS']}/BS{/if}
-							</span>
-							<span>16</span>
+									class="inline-flex items-center gap-0.5 font-semibold text-teal-700"
+									title="Mudcake / tight hole: CALI < BS (teal fill)"
+								>
+									<span
+										class="rounded-2xs inline-block h-1.5 w-1.5 border border-teal-500 bg-teal-500/35"
+									></span>MC
+								</span>
+							{/if}
+							{#if hasBadhole}
+								<span
+									class="rounded-2xs bg-red-100 px-0.5 text-[7px] font-bold text-red-700"
+									title="Badhole flag (red strip on right edge)">BH</span
+								>
+							{/if}
 						</div>
-						<div class="mt-0.5 h-0 w-full border-t border-slate-600"></div>
+						<!-- Right half: CALI / BS (6 - 16 in) aligned with x = 100..200 -->
+						{#if hasCali || hasBs}
+							<div class="flex w-1/2 flex-col border-l border-slate-300/80 px-0.5">
+								<div
+									class="mono-num flex items-center justify-between text-[7.5px] font-medium whitespace-nowrap"
+									style="color: {PETRO_COLORS.cali}"
+								>
+									<span>6</span>
+									<span class="font-sans text-[7.5px] font-semibold">
+										{hasCali && hasBs ? 'CALI/BS' : hasCali ? 'CALI' : 'BS'}
+									</span>
+									<span>16</span>
+								</div>
+								<div class="mt-0.5 h-0 w-full border-t border-slate-600"></div>
+							</div>
+						{/if}
 					</div>
-				</div>
+				{/if}
 				{#if hasSpectralGr && showSpectralGr}
 					<div
 						class="flex items-center justify-between px-0.5 text-[7px] leading-none font-semibold"
@@ -5045,50 +5107,55 @@
 						></div>
 					</div>
 				{/if}
-				<div class="flex flex-col">
-					<div
-						class="mono-num flex items-center justify-between font-semibold whitespace-nowrap"
-						style="color: {PETRO_COLORS.gr}"
-					>
-						<span>0</span>
-						<span class="font-sans text-[9.5px] font-bold">
-							{#if hasSpectralGr && showSpectralGr}
-								GR / SGR (gAPI) ►
-							{:else}
-								GR (gAPI) ►
-							{/if}
-						</span>
-						<span>200</span>
+				{#if hasGr || (!hasCali && !hasBs && !hasSp && !hasSpectralGr)}
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between font-semibold whitespace-nowrap"
+							style="color: {PETRO_COLORS.gr}"
+						>
+							<span>0</span>
+							<span class="font-sans text-[9.5px] font-bold">
+								{#if hasSpectralGr && showSpectralGr}
+									GR / SGR (gAPI) ►
+								{:else}
+									GR (gAPI) ►
+								{/if}
+							</span>
+							<span>200</span>
+						</div>
+						<div
+							class="h-0.5 w-full rounded-full"
+							style="background: {PETRO_COLORS.gr}"
+						></div>
 					</div>
-					<div
-						class="h-0.5 w-full rounded-full"
-						style="background: {PETRO_COLORS.gr}"
-					></div>
-				</div>
+				{/if}
 			</div>
 
-			<!-- Track 2: RT, RM, RS (0.2 - 2000 ohm.m, 4-decade log scale) -->
+			<!-- Track 2: RT, RM, RS, RXO (0.2 - 2000 ohm.m, 4-decade log scale) -->
 			<div
 				style="left: {TRACK_LAYOUT.res.left}%; width: {TRACK_LAYOUT.res.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
-				<!-- Deep Resistivity: RT (solid red) -->
-				<div class="flex flex-col">
-					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-						style="color: {PETRO_COLORS.rt}"
-					>
-						<span>0.2</span>
-						<span class="font-sans text-[8px] font-bold">RT (Ω·m) ►</span>
-						<span>2000</span>
+				{#if hasRt || (!hasRm && !hasRs && !hasRxo && !(showEnvCorrections && hasRxoEst))}
+					<!-- Deep Resistivity: RT (solid red) -->
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+							style="color: {PETRO_COLORS.rt}"
+						>
+							<span>0.2</span>
+							<span class="font-sans text-[8px] font-bold">RT (Ω·m) ►</span>
+							<span>2000</span>
+						</div>
+						<div
+							class="mt-[1px] h-[1.5px] w-full"
+							style="background: {PETRO_COLORS.rt}"
+						></div>
 					</div>
-					<div
-						class="mt-[1px] h-[1.5px] w-full"
-						style="background: {PETRO_COLORS.rt}"
-					></div>
-				</div>
+				{/if}
 
 				{#if tsOverlayActive && wellData.curves['RT_MOD']}
+					{@const dimmedResList = [hasRm && 'RM', hasRs && 'RS', hasRxo && 'RXO'].filter(Boolean)}
 					<!-- Hagiwara Modeled Resistivity: RT_MOD (dashed purple) -->
 					<div class="flex flex-col">
 						<div
@@ -5105,19 +5172,15 @@
 						></div>
 					</div>
 
-					<!-- Dimmed RM / RS / RXO & Log Decade Ticks -->
+					<!-- Dimmed secondary resistivities & Log Decade Ticks -->
 					<div class="flex flex-col">
-						<div
-							class="mono-num flex items-center justify-between text-[7.5px] leading-none font-medium whitespace-nowrap opacity-45"
-						>
-							<span style="color: {PETRO_COLORS.rm}">RM</span>
-							<span class="font-sans text-[7.5px] text-slate-500"
-								>RM / RS{hasRxo ? ' / RXO' : ''} (dimmed)</span
+						{#if dimmedResList.length > 0}
+							<div
+								class="mono-num flex items-center justify-center text-[7.5px] leading-none font-medium whitespace-nowrap text-slate-500 opacity-55"
 							>
-							<span style="color: {hasRxo ? PETRO_COLORS.rxo : PETRO_COLORS.rs}"
-								>{hasRxo ? 'RXO' : 'RS'}</span
-							>
-						</div>
+								<span class="font-sans">{dimmedResList.join(' / ')} (dimmed)</span>
+							</div>
+						{/if}
 						<div
 							class="mono-num relative h-2.5 w-full text-[7px] font-medium text-slate-500"
 						>
@@ -5136,37 +5199,41 @@
 						</div>
 					</div>
 				{:else}
-					<!-- Medium Resistivity: RM (dashed blue) -->
-					<div class="flex flex-col">
-						<div
-							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-							style="color: {PETRO_COLORS.rm}"
-						>
-							<span>0.2</span>
-							<span class="font-sans text-[8px] font-bold">RM (Ω·m) ►</span>
-							<span>2000</span>
+					{#if hasRm}
+						<!-- Medium Resistivity: RM (dashed blue) -->
+						<div class="flex flex-col">
+							<div
+								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+								style="color: {PETRO_COLORS.rm}"
+							>
+								<span>0.2</span>
+								<span class="font-sans text-[8px] font-bold">RM (Ω·m) ►</span>
+								<span>2000</span>
+							</div>
+							<div
+								class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
+								style="border-color: {PETRO_COLORS.rm}"
+							></div>
 						</div>
-						<div
-							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
-							style="border-color: {PETRO_COLORS.rm}"
-						></div>
-					</div>
+					{/if}
 
-					<!-- Shallow Resistivity: RS (dotted teal) -->
-					<div class="flex flex-col">
-						<div
-							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-							style="color: {PETRO_COLORS.rs}"
-						>
-							<span>0.2</span>
-							<span class="font-sans text-[8px] font-bold">RS (Ω·m) ►</span>
-							<span>2000</span>
+					{#if hasRs}
+						<!-- Shallow Resistivity: RS (dotted teal) -->
+						<div class="flex flex-col">
+							<div
+								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+								style="color: {PETRO_COLORS.rs}"
+							>
+								<span>0.2</span>
+								<span class="font-sans text-[8px] font-bold">RS (Ω·m) ►</span>
+								<span>2000</span>
+							</div>
+							<div
+								class="mt-[1px] h-0 w-full border-t-[1.5px] border-dotted"
+								style="border-color: {PETRO_COLORS.rs}"
+							></div>
 						</div>
-						<div
-							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dotted"
-							style="border-color: {PETRO_COLORS.rs}"
-						></div>
-					</div>
+					{/if}
 
 					{#if hasRxo || (showEnvCorrections && hasRxoEst)}
 						<!-- Flushed-Zone Resistivity: RXO / RXO_EST (dash-dot amber) -->
@@ -5228,54 +5295,81 @@
 				{/if}
 			</div>
 
-			<!-- Track 3: Vertically Stacked RHOB (1.95 -> 2.95), NPHI (0.45 -> -0.15), PEF (0 -> 10), DRHO (-0.25 -> 0.25) -->
+			<!-- Track 3: Vertically Stacked RHOB, RHOB_DEN_CORR, NPHI, DTC, PEF, DRHO (present curves only) -->
 			<div
 				style="left: {TRACK_LAYOUT.porLogs.left}%; width: {TRACK_LAYOUT.porLogs.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
 			>
-				<!-- Row 1: RHOB (clickable scale toggle: Standard 1.95–2.95 ↔ Unconsolidated Sandstone 1.85–2.85 g/cc) -->
-				<button
-					type="button"
-					onclick={toggleRhobScale}
-					title="RHOB scale: {activeRhobScale.label}. Click to toggle between Standard (1.95–2.95) and Unconsolidated Sandstone (1.85–2.85 g/cc)."
-					class="group -mx-0.5 flex w-[calc(100%+4px)] cursor-pointer flex-col rounded-2xs px-0.5 text-left transition-colors hover:bg-red-50/80"
-				>
-					<div
-						class="mono-num flex w-full items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-						style="color: {PETRO_COLORS.rhob}"
+				{#if hasRhob || hasRhobDenCorr || (!hasNphi && !(hasDtc && showDtc) && !hasPef && !hasDrho)}
+					<!-- Row 1: RHOB (clickable scale toggle: Standard 1.95–2.95 ↔ Unconsolidated Sandstone 1.85–2.85 g/cc) -->
+					<button
+						type="button"
+						onclick={toggleRhobScale}
+						title="RHOB scale: {activeRhobScale.label}. Click to toggle between Standard (1.95–2.95) and Unconsolidated Sandstone (1.85–2.85 g/cc)."
+						class="group -mx-0.5 flex w-[calc(100%+4px)] cursor-pointer flex-col rounded-2xs px-0.5 text-left transition-colors hover:bg-red-50/80"
 					>
-						<span>{activeRhobScale.min.toFixed(2)}</span>
-						<span class="inline-flex items-center gap-0.5 font-sans text-[8px] font-bold">
-							<span>RHOB (g/cc) ►</span>
-							<span
-								data-export-hide
-								class="text-[7px] font-normal opacity-55 transition-opacity group-hover:opacity-100"
-								>⇄</span
-							>
-						</span>
-						<span>{activeRhobScale.max.toFixed(2)}</span>
-					</div>
-					<div
-						class="mt-[1px] h-[1.5px] w-full"
-						style="background: {PETRO_COLORS.rhob}"
-					></div>
-				</button>
+						<div
+							class="mono-num flex w-full items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+							style="color: {PETRO_COLORS.rhob}"
+						>
+							<span>{activeRhobScale.min.toFixed(2)}</span>
+							<span class="inline-flex items-center gap-0.5 font-sans text-[8px] font-bold">
+								<span>RHOB (g/cc) ►</span>
+								<span
+									data-export-hide
+									class="text-[7px] font-normal opacity-55 transition-opacity group-hover:opacity-100"
+									>⇄</span
+								>
+							</span>
+							<span>{activeRhobScale.max.toFixed(2)}</span>
+						</div>
+						<div
+							class="mt-[1px] h-[1.5px] w-full"
+							style="background: {PETRO_COLORS.rhob}"
+						></div>
+					</button>
+				{/if}
 
-				<!-- Row 2: NPHI (0.45 <- -0.15 v/v, increases right to left, dashed blue) -->
-				<div class="flex flex-col">
+				{#if hasRhobDenCorr}
+					<!-- Row 1b: Badhole-reconstructed RHOB_DEN_CORR (dashed amber) & optional RHOB_SYN QC curve -->
 					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
-						style="color: {PETRO_COLORS.nphi}"
+						class="flex flex-col"
+						title={hasRhobSyn
+							? 'RHOB_DEN_CORR (dashed amber): badhole-reconstructed density · RHOB_SYN (dotted amber): continuous synthetic QC curve'
+							: 'RHOB_DEN_CORR (dashed amber): badhole-reconstructed density'}
 					>
-						<span>0.45</span>
-						<span class="font-sans text-[8px] font-bold">◄ NPHI (v/v)</span>
-						<span>-0.15</span>
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-[#D97706]"
+						>
+							<span>{activeRhobScale.min.toFixed(2)}</span>
+							<span class="font-sans text-[7.5px] font-bold">
+								{hasRhobSyn ? 'RHOB_DEN_CORR / SYN ►' : 'RHOB_DEN_CORR ►'}
+							</span>
+							<span>{activeRhobScale.max.toFixed(2)}</span>
+						</div>
+						<div
+							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed border-[#D97706]"
+						></div>
 					</div>
-					<div
-						class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
-						style="border-color: {PETRO_COLORS.nphi}"
-					></div>
-				</div>
+				{/if}
+
+				{#if hasNphi}
+					<!-- Row 2: NPHI (0.45 <- -0.15 v/v, increases right to left, dashed blue) -->
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap"
+							style="color: {PETRO_COLORS.nphi}"
+						>
+							<span>0.45</span>
+							<span class="font-sans text-[8px] font-bold">◄ NPHI (v/v)</span>
+							<span>-0.15</span>
+						</div>
+						<div
+							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
+							style="border-color: {PETRO_COLORS.nphi}"
+						></div>
+					</div>
+				{/if}
 
 				{#if hasDtc && showDtc}
 					<!-- Row 2b: DTC (140 <- 40 us/ft, increases right to left, dash-dot emerald) -->
@@ -5295,37 +5389,41 @@
 					</div>
 				{/if}
 
-				<!-- Row 3: PEF (0 -> 10 b/e, increases left to right, light dotted purple) -->
-				<div class="flex flex-col opacity-75">
-					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-medium whitespace-nowrap"
-						style="color: {PETRO_COLORS.pef}"
-					>
-						<span>0</span>
-						<span class="font-sans text-[8px] font-semibold">PEF (b/e) ►</span>
-						<span>10</span>
+				{#if hasPef}
+					<!-- Row 3: PEF (0 -> 10 b/e, increases left to right, light dotted purple) -->
+					<div class="flex flex-col opacity-75">
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-medium whitespace-nowrap"
+							style="color: {PETRO_COLORS.pef}"
+						>
+							<span>0</span>
+							<span class="font-sans text-[8px] font-semibold">PEF (b/e) ►</span>
+							<span>10</span>
+						</div>
+						<div
+							class="mt-[1px] h-0 w-full border-t border-dotted"
+							style="border-color: {PETRO_COLORS.pef}"
+						></div>
 					</div>
-					<div
-						class="mt-[1px] h-0 w-full border-t border-dotted"
-						style="border-color: {PETRO_COLORS.pef}"
-					></div>
-				</div>
+				{/if}
 
-				<!-- Row 4: DRHO (-0.25 -> 0.25 g/cc, increases left to right, light dotted amber with zero-fill) -->
-				<div class="flex flex-col opacity-80">
-					<div
-						class="mono-num flex items-center justify-between text-[8px] leading-none font-medium whitespace-nowrap"
-						style="color: {PETRO_COLORS.drho}"
-					>
-						<span>-0.25</span>
-						<span class="font-sans text-[8px] font-semibold">DRHO (g/cc) ►</span>
-						<span>0.25</span>
+				{#if hasDrho}
+					<!-- Row 4: DRHO (-0.25 -> 0.25 g/cc, increases left to right, light dotted amber with zero-fill) -->
+					<div class="flex flex-col opacity-80">
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-medium whitespace-nowrap"
+							style="color: {PETRO_COLORS.drho}"
+						>
+							<span>-0.25</span>
+							<span class="font-sans text-[8px] font-semibold">DRHO (g/cc) ►</span>
+							<span>0.25</span>
+						</div>
+						<div
+							class="mt-[1px] h-0 w-full border-t border-dotted"
+							style="border-color: {PETRO_COLORS.drho}"
+						></div>
 					</div>
-					<div
-						class="mt-[1px] h-0 w-full border-t border-dotted"
-						style="border-color: {PETRO_COLORS.drho}"
-					></div>
-				</div>
+				{/if}
 			</div>
 
 			<!-- Track 4: LITH (0 -> 1 v/v matrix) + kerogen TOC overlay -->
@@ -5473,7 +5571,7 @@
 					</div>
 				{/if}
 			</div>
-			<!-- Track 5: PHIT / PHIE / CORE (0 -> 0.5 v/v true scale, PS overlay aware) -->
+			<!-- Track 5: PHIT / PHIE / CORE (0 -> 0.5 v/v true scale, present curves only) -->
 			<div
 				style="left: {TRACK_LAYOUT.porosity.left}%; width: {TRACK_LAYOUT.porosity.width}%;"
 				class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/70 px-1 py-0.5"
@@ -5483,7 +5581,9 @@
 					style="color: {PETRO_COLORS.phie}"
 				>
 					<span class="text-[7px]">0</span>
-					<span class="font-sans text-[7.5px] font-bold">PHIT/PHIE/CORE ►</span>
+					<span class="font-sans text-[7.5px] font-bold">
+						{poroHeaderLabels.length > 0 ? poroHeaderLabels.join('/') : 'POROSITY'} ►
+					</span>
 					<span class="text-[7px]">0.5</span>
 				</div>
 				<div class="flex flex-col">
@@ -5508,21 +5608,27 @@
 						{/each}
 					</div>
 					<div class="flex w-full items-center gap-0.5">
-						<div
-							class="h-[1.5px] flex-1"
-							style="background: {PETRO_COLORS.phit}"
-							title="PHIT (total porosity, solid blue)"
-						></div>
-						<div
-							class="h-0 flex-1 border-t-[1.5px] border-dashed"
-							style="border-color: {PETRO_COLORS.phie}"
-							title="PHIE (effective porosity, dashed blue)"
-						></div>
-						<div
-							class="h-[1.5px] flex-1 border-t-[1.5px] border-dashed"
-							style="border-color: {PETRO_COLORS.core}"
-							title="CPORE (core plugs)"
-						></div>
+						{#if hasPhitCurve || poroHeaderLabels.length === 0}
+							<div
+								class="h-[1.5px] flex-1"
+								style="background: {PETRO_COLORS.phit}"
+								title="PHIT (total porosity, solid blue)"
+							></div>
+						{/if}
+						{#if hasPhie}
+							<div
+								class="h-0 flex-1 border-t-[1.5px] border-dashed"
+								style="border-color: {PETRO_COLORS.phie}"
+								title="PHIE (effective porosity, dashed blue)"
+							></div>
+						{/if}
+						{#if hasCorePor}
+							<div
+								class="h-[1.5px] flex-1 border-t-[1.5px] border-dashed"
+								style="border-color: {PETRO_COLORS.core}"
+								title="CPORE (core plugs)"
+							></div>
+						{/if}
 					</div>
 				</div>
 			</div>
@@ -5538,7 +5644,7 @@
 				>
 					<span>0.01</span>
 					<span class="font-sans text-[8.5px] font-bold">
-						PERM / CORE{#if wellData.curves['PERM_TRANS']}<span style="color: #7C3AED">
+						PERM{#if hasCorePerm} / CORE{/if}{#if hasPermTrans}<span style="color: #7C3AED">
 								/ P_TR</span
 							>{/if} (mD) ►
 					</span>
@@ -5577,7 +5683,7 @@
 					</div>
 					<div class="flex w-full items-center gap-0.5">
 						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.perm}"></div>
-						{#if wellData.curves['PERM_TRANS']}
+						{#if hasPermTrans}
 							<div
 								class="h-[1.5px] flex-1 border-t border-dashed border-[#7C3AED]"
 							></div>
