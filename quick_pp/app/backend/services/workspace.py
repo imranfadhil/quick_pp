@@ -9676,6 +9676,7 @@ def workspace_permeability_comparison(
             )
         curves: Dict[str, Any] = {}
         errors: Dict[str, str] = {}
+        phit_out: Optional[List[Any]] = None
         for method in ("choo", "kozeny_carman", "timur", "tixier", "coates"):
             isolated = _IsolatedEvaluation(project_id, well_name, baseline.copy())
             token = _isolated_evaluation.set(isolated)
@@ -9686,17 +9687,38 @@ def workspace_permeability_comparison(
                     req.model_copy(update={"method": method, "save": False}),
                 )
                 curves[method] = result["data"]["PERM"]
+                if phit_out is None and "PHIT" in result["data"]:
+                    phit_out = result["data"]["PHIT"]
             except HTTPException as exc:
                 if exc.status_code != 400:
                     raise
                 errors[method] = str(exc.detail)
             finally:
                 _isolated_evaluation.reset(token)
+        phie_out = (
+            _sanitize_for_json(
+                pd.to_numeric(baseline["PHIE"], errors="coerce").tolist()
+            )
+            if "PHIE" in baseline.columns
+            else None
+        )
+        coal_mask = pd.Series(False, index=baseline.index, dtype=bool)
+        if "COAL_FLAG" in baseline.columns:
+            coal_mask = coal_mask | (
+                pd.to_numeric(baseline["COAL_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+            )
+        if "VCOAL" in baseline.columns:
+            coal_mask = coal_mask | (
+                pd.to_numeric(baseline["VCOAL"], errors="coerce").fillna(0.0) >= 0.5
+            )
         return {
             "depth": _sanitize_for_json(baseline["DEPTH"].tolist()),
             "curves": curves,
             "errors": errors,
             "vshale": _comparison_vshale(baseline, req.lithology_model),
+            "phit": phit_out,
+            "phie": phie_out,
+            "coal_mask": coal_mask.astype(bool).tolist(),
         }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

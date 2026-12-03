@@ -7,36 +7,116 @@
 	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { comparisonMetrics } from '$lib/utils/porosityComparison';
 	import { comparisonKey } from '$lib/utils/methodComparison';
-	import { comparisonPlotConfig, comparisonLeadingAxis, comparisonXAxis } from '$lib/utils/comparisonPlot';
+	import { comparisonPlotConfig, POROSITY_RANGE } from '$lib/utils/comparisonPlot';
+	import { PETRO_COLORS } from '$lib/utils/petrophysicsColors';
 
 	const methods = [
-		{ key: 'den', label: 'Density', color: '#2563eb' },
-		{ key: 'neu_den', label: 'N-D crossplot', color: '#9333ea' },
-		{ key: 'sonic_wyllie', label: 'Sonic Wyllie', color: '#ea580c' },
-		{ key: 'sonic_hunt_raymer', label: 'Sonic Hunt-Raymer', color: '#c2410c' },
-		{ key: 'avg_weighted', label: 'N-D weighted', color: '#059669' },
-		{ key: 'avg_arithmetic', label: 'N-D arithmetic', color: '#0891b2' },
-		{ key: 'avg_gaymard', label: 'N-D RMS', color: '#be185d' }
+		{ key: 'den', label: 'Density', shortLabel: 'Density', color: '#2563eb' },
+		{ key: 'neu_den', label: 'N-D crossplot', shortLabel: 'N-D xplot', color: '#9333ea' },
+		{ key: 'sonic_wyllie', label: 'Sonic Wyllie', shortLabel: 'Wyllie', color: '#ea580c' },
+		{ key: 'sonic_hunt_raymer', label: 'Sonic Hunt-Raymer', shortLabel: 'H-Raymer', color: '#c2410c' },
+		{ key: 'avg_weighted', label: 'N-D weighted', shortLabel: 'N-D wtd', color: '#059669' },
+		{ key: 'avg_arithmetic', label: 'N-D arithmetic', shortLabel: 'N-D arith', color: '#0891b2' },
+		{ key: 'avg_gaymard', label: 'N-D RMS', shortLabel: 'N-D RMS', color: '#be185d' }
 	] as const;
 	type Method = (typeof methods)[number]['key'];
+
+	const PORO_COMP_MARGIN_L = 62;
+	const PORO_COMP_MARGIN_R = 12;
+
+	interface PoroCompHeaderItem {
+		traceName: string;
+		label: string;
+		title?: string;
+		color: string;
+		kind: 'solid' | 'dashed' | 'dotted' | 'marker';
+		emphasized?: boolean;
+	}
+
+	interface PoroCompHeaderTrack {
+		key: string;
+		title: string;
+		subtitle?: string;
+		leftLabel: string;
+		rightLabel: string;
+		domain: [number, number];
+		items: PoroCompHeaderItem[];
+	}
 
 	let selected = $state<Method[]>(['den', 'neu_den']);
 	const result = $derived(wellData.porosityComparison);
 	let error = $state<string | null>(null);
 	let plotEl = $state<HTMLDivElement | null>(null);
 	let plotly: typeof import('plotly.js-dist-min') | null = $state(null);
+	let headerTracks = $state<PoroCompHeaderTrack[]>([]);
+	let hiddenTraces = $state<Record<string, boolean>>({});
 	const stale = $derived(result !== null && wellData.porosityComparisonKey !== comparisonKey('porosity'));
 	const unsupported = $derived(workbench.lithoParams.model === 'vsh_bulk' || workbench.useBrushedCalculationFilter);
 	const core = $derived(wellData.coreComparison.rows
 		.filter((row) => row.CPORE !== null)
 		.map((row) => ({ depth: wellData.deptCurve[row.logIndex], porosity: row.CPORE! })));
+
+	const coalDepthSet = $derived.by(() => {
+		const coalFlag = wellData.curves['COAL_FLAG'] ?? [];
+		const vcoal = wellData.curves['VCOAL'] ?? [];
+		const out = new Set<number>();
+		for (let i = 0; i < wellData.deptCurve.length; i++) {
+			if (
+				(Number.isFinite(coalFlag[i]) && coalFlag[i] >= 0.5) ||
+				(Number.isFinite(vcoal[i]) && vcoal[i] >= 0.5)
+			) {
+				out.add(wellData.deptCurve[i]);
+			}
+		}
+		if (result?.coal_mask) {
+			for (let i = 0; i < result.coal_mask.length && i < result.depth.length; i++) {
+				if (result.coal_mask[i]) out.add(result.depth[i]);
+			}
+		}
+		return out;
+	});
+
 	const excludedDepths = $derived.by(() => {
 		const flags = wellData.curves['BADHOLE'] ?? wellData.curves['BAD_HOLE'] ?? wellData.curves['BAD_HOLE_FLAG'] ?? [];
-		const coal = wellData.curves['COAL_FLAG'] ?? [];
-		return new Set(wellData.deptCurve.filter((_, i) =>
-			(Number.isFinite(flags[i]) && flags[i] >= 0.5) || (Number.isFinite(coal[i]) && coal[i] >= 0.5)
-		));
+		const out = new Set<number>(coalDepthSet);
+		for (let i = 0; i < wellData.deptCurve.length; i++) {
+			if (Number.isFinite(flags[i]) && flags[i] >= 0.5) {
+				out.add(wellData.deptCurve[i]);
+			}
+		}
+		return out;
 	});
+
+	function toggleTrace(traceName: string) {
+		const nextHidden = !hiddenTraces[traceName];
+		hiddenTraces = { ...hiddenTraces, [traceName]: nextHidden };
+		if (!plotly || !plotEl) return;
+		const data: any[] = (plotEl as any)?.data ?? [];
+		const indicesToUpdate: number[] = [];
+		for (let i = 0; i < data.length; i++) {
+			if (data[i]?.name === traceName) indicesToUpdate.push(i);
+		}
+		if (indicesToUpdate.length > 0) {
+			void plotly.restyle(
+				plotEl,
+				{ visible: nextHidden ? 'legendonly' : true },
+				indicesToUpdate
+			);
+		}
+	}
+
+	function percentile(arr: number[], p: number): number {
+		if (arr.length === 0) return NaN;
+		const sorted = [...arr].sort((a, b) => a - b);
+		const pos = Math.max(0, Math.min(sorted.length - 1, (sorted.length - 1) * p));
+		const lo = Math.floor(pos);
+		const hi = Math.ceil(pos);
+		return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
+	}
+
+	function finiteNums(arr: (number | null)[]): number[] {
+		return arr.filter((v): v is number => v !== null && Number.isFinite(v));
+	}
 
 	$effect(() => {
 		if (!browser) return;
@@ -59,116 +139,410 @@
 	$effect(() => {
 		if (!plotEl || !plotly || !result || stale || unsupported) return;
 		const unit = depthDisplay.unit;
-		const depth = result.depth.map((d) => depthFromMeters(d, unit));
+		const depthM = result.depth;
+		const depth = depthM.map((d) => depthFromMeters(d, unit));
 		const traces: Record<string, unknown>[] = [];
 
-		const rhom = result.rhom ?? [];
-		const rhomX: (number | null)[] = [];
-		const rhomY: number[] = [];
-		for (let i = 0; i < depth.length; i++) {
-			const value = rhom[i];
-			if (typeof value === 'number' && Number.isFinite(value)) {
-				rhomX.push(value);
-				rhomY.push(depth[i]);
+		// Coal mask aligned to result.depth (server coal_mask takes precedence, with curve fallback)
+		const coalMaskAt = (i: number): boolean => {
+			if (result.coal_mask && i < result.coal_mask.length) {
+				return Boolean(result.coal_mask[i]);
 			}
-		}
-		if (rhomX.length) {
-			traces.push({
-				type: 'scatter', mode: 'lines', name: 'RHOM', xaxis: 'x', yaxis: 'y',
-				x: rhomX, y: rhomY, connectgaps: false,
-				line: { color: '#0f766e', width: 1.5 }
-			});
-		}
-		const rhoFluid = result.rho_fluid;
-		if (typeof rhoFluid === 'number' && Number.isFinite(rhoFluid) && depth.length) {
-			traces.push({
-				type: 'scatter', mode: 'lines', name: 'RHO_FLUID', xaxis: 'x', yaxis: 'y',
-				x: [rhoFluid, rhoFluid], y: [depth[0], depth[depth.length - 1]],
-				line: { color: '#b45309', width: 1.5, dash: 'dash' }
-			});
-		}
-
-		// Continuous rho_fl engine diagnostics are QC outputs, so they live here rather than on the
-		// well plot: RHO_FL / RHO_MF share the density axis (x), while the PHID_RAW_100 vs PHID
-		// shift is drawn on the porosity axis (x2).
-		const diagnostics = result.rho_fl_diagnostics ?? {};
-		const diagnosticSeries = (name: string) => {
-			const values = diagnostics[name];
-			if (!values) return null;
-			const xs: number[] = [];
-			const ys: number[] = [];
-			for (let i = 0; i < values.length && i < depth.length; i++) {
-				const value = values[i];
-				if (typeof value === 'number' && Number.isFinite(value)) {
-					xs.push(value);
-					ys.push(depth[i]);
-				}
-			}
-			return xs.length ? { xs, ys } : null;
+			return coalDepthSet.has(depthM[i]);
 		};
-		const rhoFlSeries = diagnosticSeries('RHO_FL');
-		if (rhoFlSeries) {
+
+		// Map wellData curves onto result.depth as fallback if backend payload predates rhob_raw/rhob_used
+		const depthToWellIdx = new Map<number, number>();
+		if (!result.rhob_raw || !result.rhob_used) {
+			for (let j = 0; j < wellData.deptCurve.length; j++) {
+				depthToWellIdx.set(wellData.deptCurve[j], j);
+			}
+		}
+		const fallbackCurveAt = (curve: number[] | undefined, i: number): number | null => {
+			if (!curve) return null;
+			const idx = depthToWellIdx.get(depthM[i]);
+			if (idx === undefined) return null;
+			const v = curve[idx];
+			return typeof v === 'number' && Number.isFinite(v) ? v : null;
+		};
+
+		const maskSeries = (
+			values: (number | null)[] | undefined | null,
+			minVal = -Infinity,
+			maxVal = Infinity
+		): (number | null)[] => {
+			if (!values) return [];
+			const out: (number | null)[] = [];
+			for (let i = 0; i < depth.length; i++) {
+				if (coalMaskAt(i)) {
+					out.push(null);
+					continue;
+				}
+				const v = values[i];
+				out.push(typeof v === 'number' && Number.isFinite(v) && v >= minVal && v <= maxVal ? v : null);
+			}
+			return out;
+		};
+
+		const diagnostics = result.rho_fl_diagnostics ?? {};
+		const rhoFlX = maskSeries(diagnostics['RHO_FL'], 0.1, 2.0);
+		const rhoMfX = maskSeries(diagnostics['RHO_MF'], 0.1, 2.0);
+		const rhoFlFinite = finiteNums(rhoFlX);
+		const rhoMfFinite = finiteNums(rhoMfX);
+		const hasFluidTrack = rhoFlFinite.length > 0 || rhoMfFinite.length > 0;
+
+		const domains = hasFluidTrack
+			? {
+					fluid: [0.0, 0.16] as [number, number],
+					density: [0.185, 0.475] as [number, number],
+					poro: [0.5, 1.0] as [number, number]
+				}
+			: {
+					fluid: null,
+					density: [0.0, 0.36] as [number, number],
+					poro: [0.39, 1.0] as [number, number]
+				};
+
+		const densityAxisRef = hasFluidTrack ? 'x2' : 'x';
+		const poroAxisRef = hasFluidTrack ? 'x3' : 'x2';
+
+		// --- Optional Track 1: Fluid Density (RHO_FL, RHO_MF, RHO_FLUID) ---
+		const rhoFluid = result.rho_fluid;
+		let fluidRangeMin = 0.5;
+		let fluidRangeMax = 1.2;
+		if (hasFluidTrack) {
+			if (rhoFlFinite.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RHO_FL',
+					xaxis: 'x',
+					yaxis: 'y',
+					x: rhoFlX,
+					y: depth,
+					connectgaps: false,
+					line: { color: PETRO_COLORS.rhoFl, width: 1.6, dash: '6px,3px' },
+					hovertemplate: `Depth: %{y:.2f} ${unit}<br>RHO_FL: %{x:.3f} g/cc<extra></extra>`
+				});
+			}
+			if (rhoMfFinite.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RHO_MF',
+					xaxis: 'x',
+					yaxis: 'y',
+					x: rhoMfX,
+					y: depth,
+					connectgaps: false,
+					line: { color: PETRO_COLORS.rhoMf, width: 1.2, dash: '2px,3px' },
+					hovertemplate: `Depth: %{y:.2f} ${unit}<br>RHO_MF: %{x:.3f} g/cc<extra></extra>`
+				});
+			}
+			if (typeof rhoFluid === 'number' && Number.isFinite(rhoFluid) && depth.length) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RHO_FLUID',
+					xaxis: 'x',
+					yaxis: 'y',
+					x: [rhoFluid, rhoFluid],
+					y: [depth[0], depth[depth.length - 1]],
+					line: { color: '#b45309', width: 1.2, dash: 'dash' },
+					hovertemplate: `RHO_FLUID: %{x:.3f} g/cc<extra></extra>`
+				});
+			}
+			const allFluid = [
+				...rhoFlFinite,
+				...rhoMfFinite,
+				...(typeof rhoFluid === 'number' && Number.isFinite(rhoFluid) ? [rhoFluid] : [])
+			];
+			if (allFluid.length > 0) {
+				const lo = Math.min(...allFluid);
+				const hi = Math.max(...allFluid);
+				fluidRangeMin = Math.max(0.2, Math.min(0.5, Math.floor((lo - 0.05) * 10) / 10));
+				fluidRangeMax = Math.min(1.5, Math.max(1.2, Math.ceil((hi + 0.05) * 10) / 10));
+			}
+		}
+
+		// --- Bulk & Matrix Density Track: RHOB (raw), RHOB (used), RHOM ---
+		const fallbackRawCurve = wellData.curves['RHOB_ORI'] ?? wellData.curves['RHOB'];
+		const fallbackUsedCurve =
+			(workbench.lithoParams.badholeTreatment === 'reconstruct' && wellData.curves['RHOB_DEN_CORR']) ||
+			(workbench.enhanceParams.useEnhancedLogs && wellData.curves['RHOB_ENH']) ||
+			(workbench.lithoParams.logCorrectionMode === 'hc' && wellData.curves['RHOB_HC']) ||
+			wellData.curves['RHOB'];
+
+		const rhobRawSource: (number | null)[] =
+			result.rhob_raw ?? depthM.map((_, i) => fallbackCurveAt(fallbackRawCurve, i));
+		const rhobUsedSource: (number | null)[] =
+			result.rhob_used ?? depthM.map((_, i) => fallbackCurveAt(fallbackUsedCurve, i));
+
+		const rhobRawX = maskSeries(rhobRawSource, 1.0, 3.5);
+		const rhobUsedX = maskSeries(rhobUsedSource, 1.0, 3.5);
+		const rhomX = maskSeries(result.rhom, 1.0, 3.5);
+
+		const rhobRawFinite = finiteNums(rhobRawX);
+		const rhobUsedFinite = finiteNums(rhobUsedX);
+		const rhomFinite = finiteNums(rhomX);
+
+		if (rhobRawFinite.length > 0) {
 			traces.push({
-				type: 'scatter', mode: 'lines', name: 'RHO_FL', xaxis: 'x', yaxis: 'y',
-				x: rhoFlSeries.xs, y: rhoFlSeries.ys, connectgaps: false,
-				line: { color: '#0891b2', width: 1.6, dash: '6px,3px' }
+				type: 'scatter',
+				mode: 'lines',
+				name: 'RHOB (raw)',
+				xaxis: densityAxisRef,
+				yaxis: 'y',
+				x: rhobRawX,
+				y: depth,
+				connectgaps: false,
+				line: { color: '#f87171', width: 1.3, dash: 'dash' },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>RHOB (raw): %{x:.3f} g/cc<extra></extra>`
 			});
 		}
-		const rhoMfSeries = diagnosticSeries('RHO_MF');
-		if (rhoMfSeries) {
+		if (rhobUsedFinite.length > 0) {
 			traces.push({
-				type: 'scatter', mode: 'lines', name: 'RHO_MF', xaxis: 'x', yaxis: 'y',
-				x: rhoMfSeries.xs, y: rhoMfSeries.ys, connectgaps: false,
-				line: { color: '#7c3aed', width: 1.0, dash: '2px,3px' }
+				type: 'scatter',
+				mode: 'lines',
+				name: 'RHOB (used)',
+				xaxis: densityAxisRef,
+				yaxis: 'y',
+				x: rhobUsedX,
+				y: depth,
+				connectgaps: false,
+				line: { color: PETRO_COLORS.rhob, width: 1.6 },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>RHOB (used): %{x:.3f} g/cc<extra></extra>`
 			});
 		}
-		const phidRawSeries = diagnosticSeries('PHID_RAW_100');
-		if (phidRawSeries) {
+		if (rhomFinite.length > 0) {
 			traces.push({
-				type: 'scatter', mode: 'lines', name: 'PHID (rho_fl=1.0)', xaxis: 'x2', yaxis: 'y',
-				x: phidRawSeries.xs, y: phidRawSeries.ys, connectgaps: false,
-				line: { color: '#94a3b8', width: 1.0, dash: '3px,3px' }
-			});
-		}
-		const phidSeries = diagnosticSeries('PHID');
-		if (phidSeries) {
-			traces.push({
-				type: 'scatter', mode: 'lines', name: 'PHID (corrected)', xaxis: 'x2', yaxis: 'y',
-				x: phidSeries.xs, y: phidSeries.ys, connectgaps: false,
-				line: { color: '#1d4ed8', width: 1.5 }
+				type: 'scatter',
+				mode: 'lines',
+				name: 'RHOM',
+				xaxis: densityAxisRef,
+				yaxis: 'y',
+				x: rhomX,
+				y: depth,
+				connectgaps: false,
+				line: { color: '#0f766e', width: 1.5 },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>RHOM: %{x:.3f} g/cc<extra></extra>`
 			});
 		}
 
-		for (const m of methods.filter((item) => selected.includes(item.key) && result?.curves[item.key])) {
+		// Standard petrophysical bulk/matrix density range [1.95, 2.95], gently expanded if data falls outside
+		const allDensity = [...rhobRawFinite, ...rhobUsedFinite, ...rhomFinite];
+		let denRangeMin = 1.95;
+		let denRangeMax = 2.95;
+		if (allDensity.length > 0) {
+			const p01 = allDensity.length >= 20 ? percentile(allDensity, 0.01) : Math.min(...allDensity);
+			const p99 = allDensity.length >= 20 ? percentile(allDensity, 0.99) : Math.max(...allDensity);
+			if (p01 < denRangeMin) {
+				denRangeMin = Math.max(1.5, Math.floor((p01 - 0.05) * 20) / 20);
+			}
+			if (p99 > denRangeMax) {
+				denRangeMax = Math.min(3.2, Math.ceil((p99 + 0.05) * 20) / 20);
+			}
+		}
+
+		// --- Total Porosity Track ---
+		const phidRawX = maskSeries(diagnostics['PHID_RAW_100'], -0.1, 1.0);
+		const phidCorrX = maskSeries(diagnostics['PHID'], -0.1, 1.0);
+		const phidRawFinite = finiteNums(phidRawX);
+		const phidCorrFinite = finiteNums(phidCorrX);
+
+		if (phidRawFinite.length > 0) {
 			traces.push({
-				type: 'scatter', mode: 'lines', name: m.label, xaxis: 'x2', yaxis: 'y',
-				x: result!.curves[m.key], y: depth, connectgaps: false,
-				line: { color: m.color, width: m.key === workbench.lithoParams.porosityMethod ? 3 : 1.5 }
+				type: 'scatter',
+				mode: 'lines',
+				name: 'PHID (rho_fl=1.0)',
+				xaxis: poroAxisRef,
+				yaxis: 'y',
+				x: phidRawX,
+				y: depth,
+				connectgaps: false,
+				line: { color: '#94a3b8', width: 1.1, dash: '3px,3px' },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>PHID (ρ_fl=1.0): %{x:.3f} v/v<extra></extra>`
 			});
 		}
-		const availableDepths = new Set(result.depth);
-		const matched = core.filter((sample) => availableDepths.has(sample.depth));
-		traces.push({
-			type: 'scatter', mode: 'markers', name: 'CPORE', xaxis: 'x2', yaxis: 'y',
-			x: matched.map((sample) => sample.porosity),
-			y: matched.map((sample) => depthFromMeters(sample.depth, unit)),
-			marker: { color: '#111827', symbol: 'circle', size: 7 }
+		if (phidCorrFinite.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'PHID (corrected)',
+				xaxis: poroAxisRef,
+				yaxis: 'y',
+				x: phidCorrX,
+				y: depth,
+				connectgaps: false,
+				line: { color: '#1d4ed8', width: 1.4, dash: 'dash' },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>PHID (corr): %{x:.3f} v/v<extra></extra>`
+			});
+		}
+
+		const plottedMethods = methods.filter(
+			(item) => selected.includes(item.key) && result?.curves[item.key]
+		);
+		for (const m of plottedMethods) {
+			const methodX = maskSeries(result.curves[m.key], -0.1, 1.0);
+			const isActive = m.key === workbench.lithoParams.porosityMethod;
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: m.label,
+				xaxis: poroAxisRef,
+				yaxis: 'y',
+				x: methodX,
+				y: depth,
+				connectgaps: false,
+				opacity: isActive ? 1.0 : 0.8,
+				line: { color: m.color, width: isActive ? 2.4 : 1.4 },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>${m.label}: %{x:.3f} v/v<extra></extra>`
+			});
+		}
+
+		const availableDepths = new Set(depthM);
+		const matched = core.filter(
+			(sample) => availableDepths.has(sample.depth) && !coalDepthSet.has(sample.depth)
+		);
+		if (matched.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: 'CPORE',
+				xaxis: poroAxisRef,
+				yaxis: 'y',
+				x: matched.map((sample) => sample.porosity),
+				y: matched.map((sample) => depthFromMeters(sample.depth, unit)),
+				marker: {
+					color: '#0f172a',
+					symbol: 'circle',
+					size: 6.5,
+					line: { color: '#ffffff', width: 0.6 }
+				},
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>CPORE: %{x:.3f} v/v<extra></extra>`
+			});
+		}
+
+		// Preserve user-toggled curve visibility from per-track headers without re-triggering this effect on toggle
+		const currentHidden = untrack(() => hiddenTraces);
+		for (const t of traces) {
+			const tName = t.name as string | undefined;
+			if (tName && currentHidden[tName]) {
+				t.visible = 'legendonly';
+			}
+		}
+
+		// Build pixel-aligned per-track header metadata
+		const nextHeaderTracks: PoroCompHeaderTrack[] = [];
+		if (hasFluidTrack && domains.fluid) {
+			nextHeaderTracks.push({
+				key: 'fluid',
+				title: 'Fluid ρ (g/cc)',
+				leftLabel: String(Number(fluidRangeMin.toFixed(2))),
+				rightLabel: String(Number(fluidRangeMax.toFixed(2))),
+				domain: domains.fluid,
+				items: [
+					...(rhoFlFinite.length > 0
+						? [{ traceName: 'RHO_FL', label: 'RHO_FL', title: 'Continuous apparent fluid density (RHO_FL)', color: PETRO_COLORS.rhoFl, kind: 'dashed' as const }]
+						: []),
+					...(rhoMfFinite.length > 0
+						? [{ traceName: 'RHO_MF', label: 'RHO_MF', title: 'Mud filtrate density (RHO_MF)', color: PETRO_COLORS.rhoMf, kind: 'dotted' as const }]
+						: []),
+					...(typeof rhoFluid === 'number' && Number.isFinite(rhoFluid)
+						? [{ traceName: 'RHO_FLUID', label: `ρ_fl (${rhoFluid.toFixed(2)})`, title: `Static fluid density (${rhoFluid.toFixed(2)} g/cc)`, color: '#b45309', kind: 'dashed' as const }]
+						: [])
+				]
+			});
+		}
+		nextHeaderTracks.push({
+			key: 'density',
+			title: hasFluidTrack ? 'Bulk & Matrix ρ (g/cc)' : 'Density (g/cc)',
+			subtitle:
+				!hasFluidTrack && typeof rhoFluid === 'number' && Number.isFinite(rhoFluid)
+					? `ρ_fl=${rhoFluid.toFixed(2)}`
+					: undefined,
+			leftLabel: String(Number(denRangeMin.toFixed(2))),
+			rightLabel: String(Number(denRangeMax.toFixed(2))),
+			domain: domains.density,
+			items: [
+				...(rhobRawFinite.length > 0
+					? [{ traceName: 'RHOB (raw)', label: 'RHOB raw', title: 'Original pre-correction bulk density (RHOB)', color: '#f87171', kind: 'dashed' as const }]
+					: []),
+				...(rhobUsedFinite.length > 0
+					? [{ traceName: 'RHOB (used)', label: 'RHOB used', title: 'Actual corrected/reconstructed RHOB used in porosity calculation', color: PETRO_COLORS.rhob, kind: 'solid' as const }]
+					: []),
+				...(rhomFinite.length > 0
+					? [{ traceName: 'RHOM', label: 'RHOM', title: 'Matrix grain density (RHOM)', color: '#0f766e', kind: 'solid' as const }]
+					: [])
+			]
 		});
+		nextHeaderTracks.push({
+			key: 'poro',
+			title: 'Total Porosity (v/v)',
+			leftLabel: String(POROSITY_RANGE[0]),
+			rightLabel: String(POROSITY_RANGE[1]),
+			domain: domains.poro,
+			items: [
+				...plottedMethods.map((m) => ({
+					traceName: m.label,
+					label: m.shortLabel,
+					title: `${m.label}${m.key === workbench.lithoParams.porosityMethod ? ' (Active)' : ''}`,
+					color: m.color,
+					kind: 'solid' as const,
+					emphasized: m.key === workbench.lithoParams.porosityMethod
+				})),
+				...(phidCorrFinite.length > 0
+					? [{ traceName: 'PHID (corrected)', label: 'PHID corr', title: 'Density porosity with continuous RHO_FL', color: '#1d4ed8', kind: 'dashed' as const }]
+					: []),
+				...(phidRawFinite.length > 0
+					? [{ traceName: 'PHID (rho_fl=1.0)', label: 'PHID 1.0', title: 'Density porosity at constant ρ_fl = 1.0 g/cc', color: '#94a3b8', kind: 'dotted' as const }]
+					: []),
+				...(matched.length > 0
+					? [{ traceName: 'CPORE', label: 'CPORE', title: 'Core porosity plugs (CPORE)', color: '#0f172a', kind: 'marker' as const }]
+					: [])
+			]
+		});
+		headerTracks = nextHeaderTracks;
 
-		const leading = comparisonLeadingAxis('porosity', result.rho_fluid);
-		void plotly.react(plotEl, traces, {
-			margin: { l: 55, r: 12, t: 34, b: 48 },
-			xaxis: { ...leading, domain: [0, 0.24], anchor: 'y' },
-			xaxis2: { ...comparisonXAxis('porosity'), domain: [0.34, 1], anchor: 'y' },
-			yaxis: { title: { text: `Depth (${unit})` }, autorange: 'reversed' },
-			showlegend: true,
-			legend: {
-				orientation: 'h', x: 0, y: 1.02, xanchor: 'left', yanchor: 'bottom',
-				font: { family: 'Inter', size: 10, color: '#334155' }
+		const axisCommon = {
+			showgrid: true,
+			gridcolor: '#e2e8f0',
+			zeroline: false,
+			automargin: false,
+			tickfont: { family: 'JetBrains Mono', size: 10, color: '#64748b' },
+			anchor: 'y',
+			fixedrange: true
+		};
+
+		const layout: Record<string, unknown> = {
+			dragmode: 'pan',
+			margin: { l: PORO_COMP_MARGIN_L, r: PORO_COMP_MARGIN_R, t: 6, b: 24 },
+			yaxis: {
+				title: { text: `Depth (${unit})`, standoff: 6 },
+				autorange: 'reversed',
+				automargin: false,
+				showgrid: true,
+				gridcolor: '#e2e8f0',
+				tickfont: { family: 'JetBrains Mono', size: 10, color: '#64748b' },
+				titlefont: { family: 'Inter', size: 11, color: '#0f172a' }
 			},
-			paper_bgcolor: 'rgba(0,0,0,0)', plot_bgcolor: 'rgba(0,0,0,0)',
-			autosize: true, uirevision: `${workbench.wellId}-${unit}`
-		}, comparisonPlotConfig).catch((e: unknown) => {
+			showlegend: false,
+			paper_bgcolor: 'rgba(0,0,0,0)',
+			plot_bgcolor: 'rgba(0,0,0,0)',
+			autosize: true,
+			uirevision: `${workbench.wellId}-${unit}-${hasFluidTrack ? '3t' : '2t'}`
+		};
+
+		if (hasFluidTrack && domains.fluid) {
+			layout.xaxis = { ...axisCommon, domain: domains.fluid, range: [fluidRangeMin, fluidRangeMax] };
+			layout.xaxis2 = { ...axisCommon, domain: domains.density, range: [denRangeMin, denRangeMax] };
+			layout.xaxis3 = { ...axisCommon, domain: domains.poro, range: POROSITY_RANGE };
+		} else {
+			layout.xaxis = { ...axisCommon, domain: domains.density, range: [denRangeMin, denRangeMax] };
+			layout.xaxis2 = { ...axisCommon, domain: domains.poro, range: POROSITY_RANGE };
+		}
+
+		void plotly.react(plotEl, traces, layout, comparisonPlotConfig).catch((e: unknown) => {
 			error = `Could not render comparison plot: ${e instanceof Error ? e.message : String(e)}`;
 		});
 	});
@@ -213,6 +587,84 @@
 				</label>
 			{/each}
 		</div>
+		{#if headerTracks.length > 0}
+			<div class="flex shrink-0 items-stretch border-y border-slate-200 bg-slate-50/90 select-none">
+				<div
+					style="width: {PORO_COMP_MARGIN_L}px;"
+					class="flex shrink-0 flex-col items-center justify-center border-r border-slate-200/80 px-1 py-1 text-center"
+				>
+					<span class="text-[8.5px] font-bold tracking-wide text-slate-700">DEPTH</span>
+					<span class="mono-num text-[8px] font-medium text-slate-500">({depthDisplay.unit})</span>
+				</div>
+				<div class="relative min-h-[58px] flex-1" style="margin-right: {PORO_COMP_MARGIN_R}px;">
+					{#each headerTracks as track (track.key)}
+						<div
+							style="left: {(track.domain[0] * 100).toFixed(3)}%; width: {(
+								(track.domain[1] - track.domain[0]) *
+								100
+							).toFixed(3)}%;"
+							class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-x border-slate-200/80 bg-white/95 px-1 py-0.5"
+						>
+							<div class="flex items-center justify-center gap-1 truncate">
+								<span class="truncate text-[8.5px] leading-tight font-bold text-slate-800" title={track.title}>
+									{track.title}
+								</span>
+								{#if track.subtitle}
+									<span class="mono-num shrink-0 rounded-2xs bg-amber-50 px-1 text-[7.5px] font-medium text-amber-800">
+										{track.subtitle}
+									</span>
+								{/if}
+							</div>
+							<div class="my-0.5 flex flex-wrap items-center justify-center gap-x-1.5 gap-y-0.5">
+								{#each track.items as item (item.traceName)}
+									{@const isHidden = Boolean(hiddenTraces[item.traceName])}
+									<button
+										type="button"
+										onclick={() => toggleTrace(item.traceName)}
+										title="{item.title ?? item.label} (click to {isHidden ? 'show' : 'hide'})"
+										class="inline-flex cursor-pointer items-center gap-0.5 rounded-2xs px-0.5 text-[8px] leading-none transition-opacity hover:bg-slate-100 {isHidden
+											? 'line-through opacity-35'
+											: ''} {item.emphasized
+											? 'bg-slate-100/90 font-bold text-slate-900 ring-1 ring-slate-300/80'
+											: 'font-medium text-slate-700'}"
+									>
+										{#if item.kind === 'marker'}
+											<span
+												class="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+												style="background: {item.color};"
+											></span>
+										{:else if item.kind === 'dashed'}
+											<span
+												class="inline-block w-2.5 shrink-0 border-t-[1.5px] border-dashed"
+												style="border-color: {item.color};"
+											></span>
+										{:else if item.kind === 'dotted'}
+											<span
+												class="inline-block w-2.5 shrink-0 border-t-[1.5px] border-dotted"
+												style="border-color: {item.color};"
+											></span>
+										{:else}
+											<span
+												class="inline-block w-2.5 shrink-0 {item.emphasized ? 'h-[2px]' : 'h-[1.5px]'}"
+												style="background: {item.color};"
+											></span>
+										{/if}
+										<span class="whitespace-nowrap">{item.label}</span>
+									</button>
+								{/each}
+							</div>
+							<div
+								class="mono-num flex items-center justify-between border-t border-slate-100 pt-0.5 text-[7.5px] leading-none font-medium text-slate-500"
+							>
+								<span>{track.leftLabel}</span>
+								<span class="text-[6.5px] text-slate-400">►</span>
+								<span>{track.rightLabel}</span>
+							</div>
+						</div>
+					{/each}
+				</div>
+			</div>
+		{/if}
 		<div bind:this={plotEl} class="min-h-64 flex-1"></div>
 		<div class="overflow-x-auto">
 			<table class="w-full text-left text-[10px]">
@@ -231,8 +683,7 @@
 		{/each}
 		<p class="mt-1 text-[10px] text-[var(--text-secondary)]">
 			* Active method. Core markers are shown at their matched log depths (nearest sample within 0.5 m).
-			Metrics exclude flagged coal and badhole samples; bias = PHIT − CPORE. Compare with care:
-			depth alignment, scale and measurement conditions can affect differences.
+			Coal intervals are excluded from plot tracks; metrics exclude flagged coal and badhole samples; bias = PHIT − CPORE.
 		</p>
 	{/if}
 </div>

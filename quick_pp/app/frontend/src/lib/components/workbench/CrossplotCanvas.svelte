@@ -46,6 +46,11 @@
 		computeRhobReconQcSummary,
 		type RhobReconQcParamsInput
 	} from '$lib/utils/rhobReconQc';
+	import {
+		TRACK_HEADER_MARGIN_L,
+		TRACK_HEADER_MARGIN_R,
+		type TrackHeaderSpec
+	} from '$lib/utils/trackHeader';
 	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
 	import {
 		CARBONATE_M_MODEL_IDS,
@@ -106,8 +111,8 @@
 	let showVshCalibDrawer = $state<boolean>(false);
 	let emptyPlotMessage = $state<string | null>(null);
 
-	const SW_COMP_MARGIN_L = 62;
-	const SW_COMP_MARGIN_R = 12;
+	const SW_COMP_MARGIN_L = TRACK_HEADER_MARGIN_L;
+	const SW_COMP_MARGIN_R = TRACK_HEADER_MARGIN_R;
 	const SW_COMP_DOMAINS = {
 		res: [0.0, 0.16] as [number, number],
 		m: [0.185, 0.305] as [number, number],
@@ -117,24 +122,7 @@
 		sw: [0.795, 1.0] as [number, number]
 	};
 
-	interface SwCompHeaderItem {
-		traceName: string;
-		label: string;
-		title?: string;
-		color: string;
-		kind: 'solid' | 'dashed' | 'dotted' | 'marker' | 'diamond' | 'fill';
-		emphasized?: boolean;
-	}
-
-	interface SwCompHeaderTrack {
-		key: string;
-		title: string;
-		leftLabel: string;
-		rightLabel: string;
-		reversed?: boolean;
-		domain: [number, number];
-		items: SwCompHeaderItem[];
-	}
+	type SwCompHeaderTrack = TrackHeaderSpec;
 
 	let swCompHeaderTracks = $state<SwCompHeaderTrack[]>([]);
 	let swCompHiddenTraces = $state<Record<string, boolean>>({});
@@ -1020,8 +1008,17 @@
 				params: buildHcQcParams(),
 				coreSamples: wellData.coreSamples
 			});
+			for (const t of hcPlot.traces) {
+				if (t?.name && swCompHiddenTraces[t.name]) {
+					t.visible = 'legendonly';
+				}
+			}
 			hcPlot.layout.uirevision = `hc-corr-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.hcQcViewMode}-${workbench.hcQcImpactTrack}-${workbench.hcQcShowFluidProps}-${workbench.lithoParams.logCorrectionMode}-${workbench.lithoParams.hcCorrectionMethod}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
-			return { traces: hcPlot.traces, layout: hcPlot.layout };
+			return {
+				traces: hcPlot.traces,
+				layout: hcPlot.layout,
+				swCompHeaderTracks: hcPlot.headerTracks
+			};
 		}
 
 		if (effectiveMode === 'rhob-recon-qc') {
@@ -1035,8 +1032,17 @@
 				params: buildRhobReconQcParams(),
 				coreSamples: wellData.coreSamples
 			});
+			for (const t of reconPlot.traces) {
+				if (t?.name && swCompHiddenTraces[t.name]) {
+					t.visible = 'legendonly';
+				}
+			}
 			reconPlot.layout.uirevision = `rhob-recon-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.rhobReconQcViewMode}-${workbench.rhobReconQcImpactTrack}-${workbench.badholeRhobParams.method}-${workbench.lithoParams.badholeRhobMethod}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
-			return { traces: reconPlot.traces, layout: reconPlot.layout };
+			return {
+				traces: reconPlot.traces,
+				layout: reconPlot.layout,
+				swCompHeaderTracks: reconPlot.headerTracks
+			};
 		}
 
 		if (effectiveMode === 'enhanced-vs-raw') {
@@ -1145,7 +1151,7 @@
 				};
 			});
 
-			baseLayout.dragmode = 'zoom';
+			baseLayout.dragmode = 'pan';
 			baseLayout.margin = { ...baseLayout.margin, t: 52 };
 			baseLayout.legend = { orientation: 'h', y: -0.12, font: { size: 9 } };
 			baseLayout.uirevision = `enhanced-vs-raw-${workbench.projectId}-${workbench.wellId}-${dUnit}`;
@@ -1192,8 +1198,9 @@
 			baseLayout.xaxis.title = { text: unit ? `Curve value (${unit})` : 'Curve value' };
 			baseLayout.xaxis.fixedrange = true;
 			baseLayout.yaxis.autorange = 'reversed';
+			baseLayout.yaxis.fixedrange = false;
 			baseLayout.yaxis.title = { text: `Depth (${dUnit})` };
-			baseLayout.dragmode = 'zoom';
+			baseLayout.dragmode = 'pan';
 			baseLayout.uirevision = `curve-depth-${workbench.projectId}-${workbench.wellId}-${selected}-${dUnit}`;
 			return { traces, layout: baseLayout };
 		}
@@ -7835,8 +7842,11 @@
 				});
 			}
 
+			baseLayout.dragmode = 'pan';
 			baseLayout.xaxis.title = { text: 'Water Saturation Sw (v/v)' };
 			baseLayout.xaxis.range = [0, 1];
+			baseLayout.xaxis.fixedrange = true;
+			baseLayout.yaxis.fixedrange = false;
 			baseLayout.yaxis.title = { text: `Height Above FWL — HAFWL (${dUnit} TVDSS)` };
 			return { traces, layout: baseLayout };
 		}
@@ -8263,6 +8273,7 @@
 				const poroLim = buildPoroParityTraces('x', 'y');
 				buildPoroDepthErrorTraces('x2', 'y2');
 
+				baseLayout.dragmode = 'pan';
 				baseLayout.xaxis.domain = [0, 0.48];
 				baseLayout.xaxis.title = { text: 'Core Porosity CPORE (v/v)' };
 				baseLayout.xaxis.range = [0, poroLim];
@@ -8289,6 +8300,7 @@
 				const [minExp, maxExp] = buildPermParityTraces('x', 'y');
 				buildPermDepthErrorTraces('x2', 'y2');
 
+				baseLayout.dragmode = 'pan';
 				baseLayout.xaxis.domain = [0, 0.48];
 				baseLayout.xaxis.type = 'log';
 				baseLayout.xaxis.range = [minExp, maxExp];
@@ -8321,7 +8333,7 @@
 				buildPoroDepthErrorTraces('x', 'y');
 				buildPermDepthErrorTraces('x2', 'y2');
 
-				baseLayout.dragmode = 'zoom';
+				baseLayout.dragmode = 'pan';
 				baseLayout.xaxis.domain = [0, 0.45];
 				baseLayout.xaxis.fixedrange = true;
 				baseLayout.xaxis.zeroline = true;
@@ -8737,6 +8749,7 @@
 
 				baseLayout.xaxis.domain = [0, 0.47];
 				baseLayout.xaxis.range = [-0.03, 1.03];
+				baseLayout.dragmode = 'pan';
 				baseLayout.xaxis.title = { text: 'VSH_DN (Density-Neutron, v/v)' };
 				baseLayout.yaxis.range = [-0.03, 1.03];
 				baseLayout.yaxis.title = { text: 'VSH_GR (Gamma Ray, v/v)' };
@@ -8784,7 +8797,7 @@
 				buildVshDepthOverlayTraces('x', 'y');
 				buildVshDepthResidualTraces('x2', 'y2');
 
-				baseLayout.dragmode = 'zoom';
+				baseLayout.dragmode = 'pan';
 				baseLayout.xaxis.domain = [0, 0.46];
 				baseLayout.xaxis.range = [0, 1];
 				baseLayout.xaxis.fixedrange = true;
@@ -10360,17 +10373,23 @@
 				applyBrushedSelectionOverlay(res.traces);
 				return res;
 			});
-			swCompHeaderTracks = mode === 'sw-comparison' ? (nextSwHeaders ?? []) : [];
+			swCompHeaderTracks =
+				mode === 'sw-comparison' || mode === 'hc-corr-qc' || mode === 'rhob-recon-qc'
+					? (nextSwHeaders ?? [])
+					: [];
 			emptyPlotMessage = untrack(() => getEmptyPlotMessage(mode, traces));
 			layout.autosize = true;
 			const depthPlot =
 				(mode === 'depth-alignment-qc' && workbench.depthAlignViewMode === 'drift') ||
 				mode === 'env-corr-qc' ||
 				(mode === 'hc-corr-qc' && workbench.hcQcViewMode !== 'vectors') ||
+				(mode === 'rhob-recon-qc' && workbench.rhobReconQcViewMode !== 'parity') ||
+				mode === 'enhanced-vs-raw' ||
 				mode === 'temp-pressure' ||
 				mode === 'curve-depth' ||
 				mode === 'sw-comparison' ||
 				mode === 'toc-tracks' ||
+				(mode === 'shf' && !(workbench.scope === 'multi-well' && shfView === 'scal_fit')) ||
 				(mode === 'core-qc' && workbench.coreQcView !== 'dual') ||
 				(mode === 'vsh-qc' && workbench.vshQcView !== 'gr-fit');
 			if (depthPlot && !layout.uirevision) {
@@ -10389,6 +10408,7 @@
 				mode !== 'depth-alignment-qc' &&
 				mode !== 'env-corr-qc' &&
 				mode !== 'hc-corr-qc' &&
+				mode !== 'rhob-recon-qc' &&
 				mode !== 'temp-pressure'
 			) {
 				layout.legend = {
@@ -12515,7 +12535,7 @@
 			{spectralNote}
 		</p>
 	{/if}
-	{#if effectiveMode === 'sw-comparison' && swCompHeaderTracks.length > 0}
+	{#if (effectiveMode === 'sw-comparison' || effectiveMode === 'hc-corr-qc' || effectiveMode === 'rhob-recon-qc') && swCompHeaderTracks.length > 0}
 		<div
 			class="flex shrink-0 items-stretch border-b border-slate-200 bg-slate-50/90 select-none"
 		>
@@ -12603,6 +12623,16 @@
 							<span class="text-[6.5px] text-slate-400">{track.reversed ? '◄' : '►'}</span>
 							<span>{track.rightLabel}</span>
 						</div>
+						{#if track.secondaryLeftLabel && track.secondaryRightLabel}
+							<div
+								class="mono-num flex items-center justify-between pt-0.5 text-[7.5px] leading-none font-medium"
+								style="color: {track.secondaryColor ?? '#64748B'};"
+							>
+								<span>{track.secondaryLeftLabel}</span>
+								<span class="text-[6.5px] opacity-75">{track.secondaryReversed ? '◄' : '►'}</span>
+								<span>{track.secondaryRightLabel}</span>
+							</div>
+						{/if}
 					</div>
 				{/each}
 			</div>

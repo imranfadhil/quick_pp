@@ -11,6 +11,11 @@ export interface MethodComparison {
 	errors: Partial<Record<string, string>>;
 	rhom?: (number | null)[] | null;
 	rho_fluid?: number | null;
+	rhob_raw?: (number | null)[] | null;
+	rhob_used?: (number | null)[] | null;
+	phit?: (number | null)[] | null;
+	phie?: (number | null)[] | null;
+	coal_mask?: boolean[] | null;
 	vshale?: (number | null)[] | null;
 }
 

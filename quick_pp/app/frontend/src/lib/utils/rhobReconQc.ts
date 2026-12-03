@@ -11,6 +11,12 @@
  */
 
 import { depthFromMeters, type DepthUnit } from './depthUnits';
+import {
+	TRACK_HEADER_MARGIN_L,
+	TRACK_HEADER_MARGIN_R,
+	type TrackHeaderItem,
+	type TrackHeaderSpec
+} from './trackHeader';
 
 export type RhobReconQcViewMode = 'depth' | 'parity' | 'residuals';
 export type RhobReconQcImpactTrack = 'phit' | 'delta';
@@ -472,13 +478,14 @@ export interface BuildRhobReconQcPlotArgs {
 export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	traces: any[];
 	layout: any;
+	headerTracks: TrackHeaderSpec[];
 } {
 	const { curves, depthsMeters, indices, depthUnit, viewMode, impactTrack, params, coreSamples } =
 		args;
 	const unitLbl = depthUnit === 'ft' ? 'ft' : 'm';
 	const rhobRawInfo = resolveRawRhob(curves, params);
 	if (!rhobRawInfo || indices.length === 0) {
-		return { traces: [], layout: {} };
+		return { traces: [], layout: {}, headerTracks: [] };
 	}
 
 	const rhobRaw = rhobRawInfo.values;
@@ -663,7 +670,8 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 					font: { size: 9 }
 				},
 				hovermode: 'closest'
-			}
+			},
+			headerTracks: []
 		};
 	}
 
@@ -853,6 +861,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 		return {
 			traces,
 			layout: {
+				dragmode: 'pan',
 				margin: { l: 54, r: 18, t: 34, b: 46 },
 				paper_bgcolor: 'white',
 				plot_bgcolor: '#FAFAFA',
@@ -862,11 +871,13 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 					domain: [0, 0.52],
 					title: { text: 'Residual / ΔRHOB Recovery (g/cc)', font: { size: 9.5 } },
 					gridcolor: '#E2E8F0',
+					fixedrange: true,
 					zeroline: false
 				},
 				yaxis: {
 					title: { text: `Depth (${unitLbl})`, font: { size: 10 } },
 					range: [maxD, minD],
+					fixedrange: false,
 					gridcolor: '#E2E8F0'
 				},
 				xaxis2: {
@@ -913,7 +924,8 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 					font: { size: 8.5 }
 				},
 				hovermode: 'closest'
-			}
+			},
+			headerTracks: []
 		};
 	}
 
@@ -1222,61 +1234,259 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	}
 
 	const caliMax = hasCali
-		? Math.max(16, ...caliVals.filter((v): v is number => v !== null).map((v) => v + 1))
+		? Math.max(16, Math.ceil(Math.max(...caliVals.filter((v): v is number => v !== null)) + 1))
 		: 16;
+	const hasDcaliOnly = !hasCali && Boolean(dcali && indices.some((i) => isNum(dcali[i])));
+	const hasBs = hasCali && bsVals.some((v) => v !== null);
+	const hasRhobSyn = Boolean(rhobSyn && rhobSyn.some((v) => isNum(v)));
+	const hasRhobCorr = Boolean(rhobCorr && rhobCorr.some((v) => isNum(v)));
+	const corePtsCount =
+		impactTrack === 'phit'
+			? extractCorePoints(coreSamples, curves, depthsMeters, indices).length
+			: 0;
+
+	const track1Items: TrackHeaderItem[] = hasCali
+		? [
+				{ traceName: 'CALI', label: 'CALI', title: 'Caliper (in)', color: '#B45309', kind: 'solid' },
+				...(hasBs
+					? [
+							{
+								traceName: 'Bit Size (BS)',
+								label: 'BS',
+								title: 'Bit Size (in)',
+								color: '#64748B',
+								kind: 'dashed' as const
+							}
+						]
+					: [])
+			]
+		: hasDcaliOnly
+			? [{ traceName: 'DCALI', label: 'DCALI', title: 'Caliper Excess (in)', color: '#B45309', kind: 'solid' }]
+			: [{ traceName: 'BADHOLE Flag', label: 'BADHOLE', title: 'Badhole Flag', color: '#DC2626', kind: 'fill' }];
+
+	const track2Items: TrackHeaderItem[] = [
+		...(grInfo
+			? [{ traceName: grInfo.name, label: grInfo.name, title: `${grInfo.name} (gAPI)`, color: '#15803D', kind: 'solid' as const }]
+			: []),
+		...(dtcInfo
+			? [
+					{
+						traceName: `${dtcInfo.name} (140→40)`,
+						label: dtcInfo.name,
+						title: `${dtcInfo.name} (140→40 µs/ft)`,
+						color: '#7C3AED',
+						kind: 'dashed' as const
+					}
+				]
+			: nphiInfo
+				? [
+						{
+							traceName: `${nphiInfo.name} (0.45→-0.15)`,
+							label: nphiInfo.name,
+							title: `${nphiInfo.name} (0.45→-0.15 v/v)`,
+							color: '#2563EB',
+							kind: 'dashed' as const
+						}
+					]
+				: [])
+	];
+
+	const track3Items: TrackHeaderItem[] = [
+		{
+			traceName: `Raw ${rhobRawInfo.name}`,
+			label: 'Raw',
+			title: `Raw ${rhobRawInfo.name} (g/cc)`,
+			color: '#991B1B',
+			kind: 'solid'
+		},
+		...(hasRhobSyn
+			? [
+					{
+						traceName: 'RHOB_SYN (QC)',
+						label: 'SYN',
+						title: 'Continuous synthetic RHOB_SYN for good-hole blind QC',
+						color: '#0D9488',
+						kind: 'dotted' as const
+					}
+				]
+			: []),
+		...(hasRhobCorr
+			? [
+					{
+						traceName: 'RHOB_DEN_CORR (Badhole)',
+						label: 'Recon',
+						title: 'Badhole-reconstructed RHOB_DEN_CORR',
+						color: '#D97706',
+						kind: 'solid' as const,
+						emphasized: true
+					}
+				]
+			: [])
+	];
+
+	const track4Items: TrackHeaderItem[] =
+		impactTrack === 'phit'
+			? [
+					{
+						traceName: 'PHID (Raw RHOB)',
+						label: 'Raw',
+						title: 'Apparent density porosity from raw RHOB',
+						color: '#94A3B8',
+						kind: 'dotted'
+					},
+					...(hasRhobCorr
+						? [
+								{
+									traceName: 'PHID (Reconstructed)',
+									label: 'Recon',
+									title: 'Apparent density porosity from reconstructed RHOB',
+									color: '#0F766E',
+									kind: 'solid' as const,
+									emphasized: true
+								}
+							]
+						: []),
+					...(corePtsCount > 0
+						? [
+								{
+									traceName: `Core CPORE (${corePtsCount})`,
+									label: 'CPORE',
+									title: `Core porosity plugs (n=${corePtsCount})`,
+									color: '#1E293B',
+									kind: 'marker' as const
+								}
+							]
+						: [])
+				]
+			: [
+					...(hasRhobSyn
+						? [
+								{
+									traceName: 'Good-Hole Residual',
+									label: 'Res',
+									title: 'Good-hole residual (RHOB_SYN − RHOB)',
+									color: '#0F766E',
+									kind: 'solid' as const
+								}
+							]
+						: []),
+					...(hasRhobCorr
+						? [
+								{
+									traceName: 'Badhole ΔRHOB',
+									label: 'ΔRHOB',
+									title: 'Badhole recovery (RHOB_DEN_CORR − RHOB)',
+									color: '#D97706',
+									kind: 'solid' as const,
+									emphasized: true
+								}
+							]
+						: [])
+				];
+
+	const dcaliMax = hasDcaliOnly
+		? Math.max(
+				4,
+				Math.ceil(
+					Math.max(
+						...indices.map((i) => (isNum(dcali?.[i]) ? dcali![i]! : 0))
+					)
+				)
+			)
+		: 6;
+
+	const headerTracks: TrackHeaderSpec[] = [
+		{
+			key: 'borehole',
+			title: hasCali ? 'Borehole (in)' : hasDcaliOnly ? 'DCALI (in)' : 'Badhole',
+			leftLabel: hasCali ? '6' : hasDcaliOnly ? '-1' : '0',
+			rightLabel: hasCali ? String(caliMax) : hasDcaliOnly ? String(dcaliMax) : '1',
+			domain: [0.0, 0.21],
+			items: track1Items
+		},
+		{
+			key: 'predictors',
+			title: dtcInfo ? 'GR · DTC' : nphiInfo ? 'GR · NPHI' : 'Gamma Ray',
+			leftLabel: '0',
+			rightLabel: '150',
+			secondaryLeftLabel: dtcInfo ? '140' : nphiInfo ? '0.45' : undefined,
+			secondaryRightLabel: dtcInfo ? '40' : nphiInfo ? '-0.15' : undefined,
+			secondaryReversed: Boolean(dtcInfo || nphiInfo),
+			secondaryColor: dtcInfo ? '#7C3AED' : nphiInfo ? '#2563EB' : undefined,
+			domain: [0.24, 0.46],
+			items: track2Items
+		},
+		{
+			key: 'rhob',
+			title: 'Bulk Density (g/cc)',
+			leftLabel: '1.85',
+			rightLabel: '2.95',
+			domain: [0.49, 0.74],
+			items: track3Items
+		},
+		{
+			key: 'impact',
+			title: impactTrack === 'phit' ? 'PHID (v/v) + Core' : 'Residual / ΔRHOB',
+			leftLabel: impactTrack === 'phit' ? '0.45' : '-0.25',
+			rightLabel: impactTrack === 'phit' ? '0' : '+0.85',
+			reversed: impactTrack === 'phit',
+			domain: [0.77, 1.0],
+			items: track4Items
+		}
+	];
+
+	const baseTrackXAxis = {
+		anchor: 'y',
+		side: 'bottom',
+		title: undefined,
+		automargin: false,
+		showgrid: true,
+		gridcolor: '#E2E8F0',
+		zeroline: false,
+		fixedrange: true,
+		tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
+	};
 
 	return {
 		traces,
+		headerTracks,
 		layout: {
-			margin: { l: 52, r: 12, t: 32, b: 42 },
-			paper_bgcolor: 'white',
-			plot_bgcolor: '#FAFAFA',
+			dragmode: 'pan',
+			showlegend: false,
+			margin: { l: TRACK_HEADER_MARGIN_L, r: TRACK_HEADER_MARGIN_R, t: 6, b: 24 },
+			paper_bgcolor: '#FFFFFF',
+			plot_bgcolor: '#FFFFFF',
 			font: { family: 'Inter, system-ui, sans-serif', size: 9.5, color: '#1E293B' },
 			shapes,
 			yaxis: {
-				title: { text: `Depth (${unitLbl})`, font: { size: 10 } },
+				title: { text: `Depth (${unitLbl})`, standoff: 6, font: { size: 10, color: '#334155' } },
 				range: [maxD, minD],
-				gridcolor: '#E2E8F0'
+				automargin: false,
+				fixedrange: false,
+				showgrid: true,
+				gridcolor: '#E2E8F0',
+				zeroline: false,
+				tickfont: { family: 'JetBrains Mono', size: 9.5, color: '#64748B' }
 			},
 			xaxis: {
+				...baseTrackXAxis,
 				domain: [0.0, 0.21],
-				range: hasCali ? [6, caliMax] : undefined,
-				title: { text: hasCali ? 'CALI / BS (in)' : 'Badhole', font: { size: 9 } },
-				gridcolor: '#E2E8F0',
-				side: 'top'
+				range: hasCali ? [6, caliMax] : hasDcaliOnly ? [-1, dcaliMax] : [0, 1]
 			},
 			xaxis2: {
+				...baseTrackXAxis,
 				domain: [0.24, 0.46],
-				range: [0, 150],
-				title: {
-					text: dtcInfo ? 'GR (gAPI) · DTC' : nphiInfo ? 'GR · NPHI' : 'GR (gAPI)',
-					font: { size: 9 }
-				},
-				gridcolor: '#E2E8F0',
-				side: 'top'
+				range: [0, 150]
 			},
 			xaxis3: {
+				...baseTrackXAxis,
 				domain: [0.49, 0.74],
-				range: [1.85, 2.95],
-				title: { text: 'RHOB Raw / Syn / Recon (g/cc)', font: { size: 9 } },
-				gridcolor: '#E2E8F0',
-				side: 'top'
+				range: [1.85, 2.95]
 			},
 			xaxis4: {
+				...baseTrackXAxis,
 				domain: [0.77, 1.0],
-				range: impactTrack === 'phit' ? [0.45, 0.0] : [-0.25, 0.85],
-				title: {
-					text: impactTrack === 'phit' ? 'PHID (v/v) + Core' : 'Residual / ΔRHOB (g/cc)',
-					font: { size: 9 }
-				},
-				gridcolor: '#E2E8F0',
-				side: 'top'
-			},
-			legend: {
-				orientation: 'h',
-				y: -0.09,
-				x: 0,
-				font: { size: 8.5 }
+				range: impactTrack === 'phit' ? [0.45, 0.0] : [-0.25, 0.85]
 			},
 			hovermode: 'y unified'
 		}

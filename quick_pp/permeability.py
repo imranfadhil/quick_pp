@@ -59,6 +59,9 @@ def timur_permeability(phit, Swirr):
     established on 155 sandstone samples from 3 different oil fields in North
     America. Best suited for sandstones.
 
+    In percent units: ``k = 0.136 * phi_pct**4.4 / Swirr_pct**2``.
+    For fraction (v/v) inputs: ``k = 0.136 * (100 * phi)**4.4 / (100 * Swirr)**2``.
+
     Args:
         phit (np.ndarray or float): Porosity in fraction.
         Swirr (np.ndarray or float): Irreducible water saturation in fraction.
@@ -67,7 +70,7 @@ def timur_permeability(phit, Swirr):
         float: Permeability in mD.
     """
     logger.debug("Calculating Timur permeability (1968)")
-    permeability = 0.136 * phit**4.4 / Swirr**2
+    permeability = 0.136 * (phit * 100.0) ** 4.4 / (Swirr * 100.0) ** 2
     logger.debug(
         f"Timur permeability range: {permeability.min():.3e} - {permeability.max():.3e} mD"
     )
@@ -78,6 +81,8 @@ def coates_permeability(phie, Swirr, a=1):
     """Estimate permeability based on Coates (1974). Suitable for
     sandstones, including shaly formations.
 
+    For fraction (v/v) inputs: ``k = (100 * phie**2 / a * (1 - Swirr) / Swirr)**2``.
+
     Args:
         phie (np.ndarray or float): Effective porosity in fraction.
         Swirr (np.ndarray or float): Irreducible water saturation in fraction.
@@ -87,7 +92,7 @@ def coates_permeability(phie, Swirr, a=1):
         float: Coates permeability in mD.
     """
     logger.debug(f"Calculating Coates permeability with constant a={a}")
-    permeability = (phie**2 / a * (1 - Swirr) / Swirr) ** 2
+    permeability = (100.0 * phie**2 / a * (1 - Swirr) / Swirr) ** 2
     logger.debug(
         f"Coates permeability range: {permeability.min():.3e} - {permeability.max():.3e} mD"
     )
@@ -98,6 +103,8 @@ def tixier_permeability(phit, Swirr):
     """Estimate permeability based on Tixier (1949). Suitable for clean formations
     at irreducible water saturation.
 
+    For fraction (v/v) inputs: ``k = (250 * phit**3 / Swirr)**2 = 62500 * phit**6 / Swirr**2``.
+
     Args:
         phit (np.ndarray or float): Porosity in fraction.
         Swirr (np.ndarray or float): Irreducible water saturation in fraction.
@@ -106,7 +113,7 @@ def tixier_permeability(phit, Swirr):
         float: Permeability in mD
     """
     logger.debug("Calculating Tixier permeability (1949)")
-    permeability = 62.5 * phit**6 / Swirr**2
+    permeability = (250.0 * phit**3 / Swirr) ** 2
     logger.debug(
         f"Tixier permeability range: {permeability.min():.3e} - {permeability.max():.3e} mD"
     )

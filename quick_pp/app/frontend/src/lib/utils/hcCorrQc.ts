@@ -12,6 +12,14 @@
  *   SSC / Sand–Shale triangle and fluid correction angle guide lines.
  */
 
+import {
+	formatTrackLogTick,
+	TRACK_HEADER_MARGIN_L,
+	TRACK_HEADER_MARGIN_R,
+	type TrackHeaderItem,
+	type TrackHeaderSpec
+} from './trackHeader';
+
 export type HcQcViewMode = 'crossover' | 'tracks' | 'delta' | 'vectors';
 export type HcQcImpactTrack = 'phit' | 'vsh';
 export type HcQcSummaryTab = 'curves' | 'regimes';
@@ -1310,6 +1318,7 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 	layout: Record<string, any>;
 	trackCount: number;
 	hasCorrected: boolean;
+	headerTracks: TrackHeaderSpec[];
 } {
 	const {
 		curves,
@@ -1400,7 +1409,8 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				margin: { l: 54, r: 14, t: 40, b: 40 }
 			},
 			trackCount: 0,
-			hasCorrected
+			hasCorrected,
+			headerTracks: []
 		};
 	}
 
@@ -1768,7 +1778,8 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				shapes
 			},
 			trackCount: 1,
-			hasCorrected
+			hasCorrected,
+			headerTracks: []
 		};
 	}
 
@@ -1810,7 +1821,8 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 			traces,
 			layout: { autosize: true, paper_bgcolor: '#FFFFFF', plot_bgcolor: '#FFFFFF' },
 			trackCount: 0,
-			hasCorrected
+			hasCorrected,
+			headerTracks: []
 		};
 	}
 
@@ -1927,26 +1939,22 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 		return { xref: `x${idx}`, layoutKey: `xaxis${idx}` };
 	};
 
-	const hasBottomAxis =
-		viewMode === 'crossover' || (viewMode !== 'delta' && hasShcInv && !showFluidProps);
-
 	const layout: Record<string, any> = {
 		autosize: true,
 		paper_bgcolor: '#FFFFFF',
 		plot_bgcolor: '#FFFFFF',
 		dragmode: 'pan',
-		margin: { l: 54, r: 12, t: 48, b: hasBottomAxis ? 52 : 38 },
-		legend: {
-			orientation: 'h',
-			x: 0,
-			y: hasBottomAxis ? -0.12 : -0.07,
-			xanchor: 'left',
-			yanchor: 'top',
-			font: { family: 'Inter', size: 9.5, color: '#334155' }
-		},
+		showlegend: false,
+		margin: { l: TRACK_HEADER_MARGIN_L, r: TRACK_HEADER_MARGIN_R, t: 6, b: 24 },
 		yaxis: {
-			title: { text: `Depth (${depthUnit})`, font: { family: 'Inter', size: 11, color: '#334155' } },
+			title: {
+				text: `Depth (${depthUnit})`,
+				standoff: 6,
+				font: { family: 'Inter', size: 10, color: '#334155' }
+			},
 			autorange: 'reversed',
+			automargin: false,
+			fixedrange: false,
 			showgrid: true,
 			gridcolor: '#E2E8F0',
 			zeroline: false,
@@ -1954,6 +1962,7 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 		},
 		shapes: [] as Record<string, any>[]
 	};
+	const headerTracks: TrackHeaderSpec[] = [];
 
 	// Self-contained closed polygon ribbon helpers (zero cross-gap chord artifacts)
 	type RibbonSample = { low: number; high: number; y: number };
@@ -2209,22 +2218,18 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 		layout[xLayoutKey] = {
 			domain,
 			anchor: 'y',
-			side: 'top',
+			side: 'bottom',
 			range: [XOVER_NPHI_LEFT, XOVER_NPHI_RIGHT],
 			showgrid: true,
 			gridcolor: '#E2E8F0',
 			zeroline: false,
+			automargin: false,
 			fixedrange: true,
-			title: {
-				text: titleTop,
-				font: { family: 'Inter', size: 10, color: '#2563EB' }
-			},
-			tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#2563EB' },
-			linecolor: '#2563EB',
-			tickcolor: '#2563EB'
+			title: undefined,
+			tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 		};
 
-		// Secondary bottom axis showing true RHOB scale [1.95 -> 2.95]
+		// Secondary invisible overlay axis keeping true RHOB scale [1.95 -> 2.95] locked
 		const bottomAx = allocOverlayAxis();
 		traces.push({
 			type: 'scatter',
@@ -2243,16 +2248,43 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 			side: 'bottom',
 			range: [XOVER_RHOB_LEFT, XOVER_RHOB_RIGHT],
 			showgrid: false,
+			showticklabels: false,
 			zeroline: false,
+			automargin: false,
 			fixedrange: true,
-			title: {
-				text: titleBottom,
-				font: { family: 'Inter', size: 9, color: '#DC2626' }
-			},
-			tickfont: { family: 'JetBrains Mono', size: 8, color: '#DC2626' },
-			linecolor: '#DC2626',
-			tickcolor: '#DC2626'
+			title: undefined
 		};
+
+		headerTracks.push({
+			key: showLegend ? 'xover_raw' : 'xover_hc',
+			title: showLegend ? 'Before (Raw N–D)' : 'After (HC N–D)',
+			leftLabel: String(XOVER_NPHI_LEFT),
+			rightLabel: String(XOVER_NPHI_RIGHT),
+			reversed: true,
+			secondaryLeftLabel: String(XOVER_RHOB_LEFT),
+			secondaryRightLabel: String(XOVER_RHOB_RIGHT),
+			secondaryReversed: false,
+			secondaryColor: '#DC2626',
+			domain,
+			items: [
+				{
+					traceName: showLegend ? 'NPHI' : 'NPHI_HC',
+					label: showLegend ? 'NPHI' : 'NPHI_HC',
+					title: titleTop,
+					color: '#2563EB',
+					kind: showLegend ? 'dotted' : 'solid',
+					emphasized: !showLegend
+				},
+				{
+					traceName: showLegend ? 'RHOB' : 'RHOB_HC',
+					label: showLegend ? 'RHOB' : 'RHOB_HC',
+					title: titleBottom,
+					color: '#DC2626',
+					kind: showLegend ? 'dotted' : 'solid',
+					emphasized: !showLegend
+				}
+			]
+		});
 	};
 
 	// Build each track
@@ -2347,20 +2379,30 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 			layout[xLayoutKey] = {
 				domain,
 				anchor: 'y',
-				side: 'top',
+				side: 'bottom',
 				range: [0, xMax],
 				showgrid: true,
 				gridcolor: '#E2E8F0',
 				zeroline: false,
+				automargin: false,
 				fixedrange: true,
-				title: {
-					text: useVsh ? 'VSH_GR · Flags' : `${grHit?.name ?? 'GR'} · Flags`,
-					font: { family: 'Inter', size: 10, color: '#15803D' }
-				},
-				tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#15803D' },
-				linecolor: '#15803D',
-				tickcolor: '#15803D'
+				title: undefined,
+				tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 			};
+			headerTracks.push({
+				key: 'context',
+				title: useVsh ? 'VSH_GR · Flags' : `${grHit?.name ?? 'GR'} · Flags`,
+				leftLabel: '0',
+				rightLabel: String(xMax),
+				domain,
+				items: [
+					...(useVsh
+						? [{ traceName: 'VSH_GR', label: 'VSH_GR', title: 'Gamma-ray shale volume (v/v)', color: '#15803D', kind: 'solid' as const }]
+						: grHit
+							? [{ traceName: grHit.name, label: grHit.name, title: `${grHit.name} (gAPI)`, color: '#15803D', kind: 'solid' as const }]
+							: [])
+				]
+			});
 		} else if (track.key === 'driver') {
 			if (showFluidProps) {
 				if (hasDynamicFluid) {
@@ -2460,20 +2502,41 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				layout[xLayoutKey] = {
 					domain,
 					anchor: 'y',
-					side: 'top',
+					side: 'bottom',
 					range: [0, 1.25],
 					showgrid: true,
 					gridcolor: '#E2E8F0',
 					zeroline: false,
+					automargin: false,
 					fixedrange: true,
-					title: {
-						text: hasDynamicFluid ? 'ρ_hc · HI_hc (P-T)' : 'ρ_hc · HI_hc (Const)',
-						font: { family: 'Inter', size: 10, color: '#7C3AED' }
-					},
-					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#7C3AED' },
-					linecolor: '#7C3AED',
-					tickcolor: '#7C3AED'
+					title: undefined,
+					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 				};
+				const fluidItems: TrackHeaderItem[] = hasDynamicFluid
+					? [
+							...(rhoHHit
+								? [{ traceName: `${rhoHHit.name} (g/cc)`, label: 'ρ_hc', title: `${rhoHHit.name} (g/cc)`, color: '#7C3AED', kind: 'solid' as const }]
+								: []),
+							...(hiHHit
+								? [{ traceName: `${hiHHit.name} (v/v)`, label: 'HI_hc', title: `${hiHHit.name} (v/v)`, color: '#0891B2', kind: 'dashed' as const }]
+								: []),
+							...(rhoWHit
+								? [{ traceName: 'RHO_W (g/cc)', label: 'ρ_w', title: 'RHO_W (g/cc)', color: '#2563EB', kind: 'dotted' as const }]
+								: [])
+						]
+					: [
+							{ traceName: `ρ_hc = ${params.rhoHc.toFixed(2)} g/cc`, label: `ρ_hc ${params.rhoHc.toFixed(2)}`, color: '#7C3AED', kind: 'solid' },
+							{ traceName: `HI_hc = ${params.hiHc.toFixed(2)} v/v`, label: `HI ${params.hiHc.toFixed(2)}`, color: '#0891B2', kind: 'dashed' },
+							{ traceName: `ρ_w = ${params.rhoWater.toFixed(2)} g/cc`, label: `ρ_w ${params.rhoWater.toFixed(2)}`, color: '#2563EB', kind: 'dotted' }
+						];
+				headerTracks.push({
+					key: 'driver',
+					title: hasDynamicFluid ? 'Fluid (P–T)' : 'Fluid (Const)',
+					leftLabel: '0',
+					rightLabel: '1.25',
+					domain,
+					items: fluidItems
+				});
 			} else {
 				let minPos = 0.2;
 				let maxPos = 200;
@@ -2533,23 +2596,19 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				layout[xLayoutKey] = {
 					domain,
 					anchor: 'y',
-					side: 'top',
+					side: 'bottom',
 					type: 'log',
 					range: [logMin, logMax],
 					showgrid: true,
 					gridcolor: '#E2E8F0',
 					zeroline: false,
+					automargin: false,
 					fixedrange: true,
-					title: {
-						text: hasShcInv ? 'Rt (Ω·m)' : 'Rt · Rxo (Ω·m)',
-						font: { family: 'Inter', size: 10, color: '#B91C1C' }
-					},
-					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#B91C1C' },
-					linecolor: '#B91C1C',
-					tickcolor: '#B91C1C'
+					title: undefined,
+					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 				};
 
-				// Overlay SHC_INV (1 - Sxo) on bottom axis when available
+				// Overlay SHC_INV (1 - Sxo) on secondary axis when available
 				if (hasShcInv && shcInvArr) {
 					const shiAx = allocOverlayAxis();
 					const shiSlot = mapSlots((idx) => {
@@ -2583,17 +2642,36 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 						side: 'bottom',
 						range: [0, 1],
 						showgrid: false,
+						showticklabels: false,
 						zeroline: false,
+						automargin: false,
 						fixedrange: true,
-						title: {
-							text: 'S_hi (1−Sxo)',
-							font: { family: 'Inter', size: 9, color: '#059669' }
-						},
-						tickfont: { family: 'JetBrains Mono', size: 8, color: '#059669' },
-						linecolor: '#059669',
-						tickcolor: '#059669'
+						title: undefined
 					};
 				}
+
+				const resItems: TrackHeaderItem[] = [
+					...(rtHit
+						? [{ traceName: rtHit.name, label: rtHit.name, title: `${rtHit.name} (Ω·m)`, color: '#B91C1C', kind: 'solid' as const }]
+						: []),
+					...(rxoHit
+						? [{ traceName: rxoHit.name, label: rxoHit.name, title: `${rxoHit.name} (Ω·m)`, color: '#0D9488', kind: 'dotted' as const }]
+						: []),
+					...(hasShcInv && shcInvArr
+						? [{ traceName: 'S_hi (1−Sxo)', label: 'S_hi', title: 'Flushed-zone hydrocarbon saturation (1 − Sxo)', color: '#059669', kind: 'solid' as const }]
+						: [])
+				];
+				headerTracks.push({
+					key: 'driver',
+					title: hasShcInv ? 'Rt · S_hi' : 'Resistivity (Ω·m)',
+					leftLabel: formatTrackLogTick(logMin),
+					rightLabel: formatTrackLogTick(logMax),
+					secondaryLeftLabel: hasShcInv && shcInvArr ? '0' : undefined,
+					secondaryRightLabel: hasShcInv && shcInvArr ? '1' : undefined,
+					secondaryColor: hasShcInv && shcInvArr ? '#059669' : undefined,
+					domain,
+					items: resItems
+				});
 			}
 		} else if (track.key === 'xover_raw') {
 			buildCrossoverTrack(
@@ -2659,17 +2737,28 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 			layout[xLayoutKey] = {
 				domain,
 				anchor: 'y',
-				side: 'top',
+				side: 'bottom',
 				range: [0.45, -0.05],
 				showgrid: true,
 				gridcolor: '#E2E8F0',
 				zeroline: false,
+				automargin: false,
 				fixedrange: true,
-				title: { text: 'NPHI (v/v)', font: { family: 'Inter', size: 10, color: '#2563EB' } },
-				tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#2563EB' },
-				linecolor: '#2563EB',
-				tickcolor: '#2563EB'
+				title: undefined,
+				tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 			};
+			headerTracks.push({
+				key: 'nphi',
+				title: 'NPHI (v/v)',
+				leftLabel: '0.45',
+				rightLabel: '-0.05',
+				reversed: true,
+				domain,
+				items: [
+					{ traceName: `${rawNphiHit.name} (raw)`, label: 'Raw', color: '#64748B', kind: 'dotted' },
+					{ traceName: 'NPHI_HC', label: 'NPHI_HC', color: '#2563EB', kind: 'solid', emphasized: true }
+				]
+			});
 		} else if (track.key === 'rhob') {
 			addSignedRibbon(xref, rhobHcSlot, rhobRawSlot, 'a_gt_b', 'rgba(16, 185, 129, 0.30)');
 			addSignedRibbon(xref, rhobRawSlot, rhobHcSlot, 'a_gt_b', 'rgba(239, 68, 68, 0.28)');
@@ -2703,17 +2792,27 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 			layout[xLayoutKey] = {
 				domain,
 				anchor: 'y',
-				side: 'top',
+				side: 'bottom',
 				range: [1.95, 2.95],
 				showgrid: true,
 				gridcolor: '#E2E8F0',
 				zeroline: false,
+				automargin: false,
 				fixedrange: true,
-				title: { text: 'RHOB (g/cc)', font: { family: 'Inter', size: 10, color: '#DC2626' } },
-				tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#DC2626' },
-				linecolor: '#DC2626',
-				tickcolor: '#DC2626'
+				title: undefined,
+				tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 			};
+			headerTracks.push({
+				key: 'rhob',
+				title: 'RHOB (g/cc)',
+				leftLabel: '1.95',
+				rightLabel: '2.95',
+				domain,
+				items: [
+					{ traceName: `${rawRhobHit.name} (raw)`, label: 'Raw', color: '#64748B', kind: 'dotted' },
+					{ traceName: 'RHOB_HC', label: 'RHOB_HC', color: '#DC2626', kind: 'solid', emphasized: true }
+				]
+			});
 		} else if (track.key === 'impact') {
 			if (impactTrack === 'vsh') {
 				if (vshGrArr) {
@@ -2765,20 +2864,30 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				layout[xLayoutKey] = {
 					domain,
 					anchor: 'y',
-					side: 'top',
+					side: 'bottom',
 					range: [0, 1],
 					showgrid: true,
 					gridcolor: '#E2E8F0',
 					zeroline: false,
+					automargin: false,
 					fixedrange: true,
-					title: {
-						text: 'VSH_DN vs VSH_GR',
-						font: { family: 'Inter', size: 10, color: '#EA580C' }
-					},
-					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#EA580C' },
-					linecolor: '#EA580C',
-					tickcolor: '#EA580C'
+					title: undefined,
+					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 				};
+				headerTracks.push({
+					key: 'impact',
+					title: 'VSH_DN vs VSH_GR',
+					leftLabel: '0',
+					rightLabel: '1',
+					domain,
+					items: [
+						...(vshGrArr
+							? [{ traceName: 'VSH_GR (target)', label: 'VSH_GR', color: '#15803D', kind: 'dashed' as const }]
+							: []),
+						{ traceName: 'VSH_DN (raw)', label: 'Raw', color: '#94A3B8', kind: 'dotted' },
+						{ traceName: 'VSH_DN (HC)', label: 'HC', color: '#EA580C', kind: 'solid', emphasized: true }
+					]
+				});
 			} else {
 				// PHIT Raw vs. PHIT HC + Core CPORE dots
 				addSignedRibbon(
@@ -2840,20 +2949,31 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				layout[xLayoutKey] = {
 					domain,
 					anchor: 'y',
-					side: 'top',
+					side: 'bottom',
 					range: [0.45, 0],
 					showgrid: true,
 					gridcolor: '#E2E8F0',
 					zeroline: false,
+					automargin: false,
 					fixedrange: true,
-					title: {
-						text: corePts.length > 0 ? 'PHIT · CPORE (v/v)' : 'PHIT Impact (v/v)',
-						font: { family: 'Inter', size: 10, color: '#0F766E' }
-					},
-					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#0F766E' },
-					linecolor: '#0F766E',
-					tickcolor: '#0F766E'
+					title: undefined,
+					tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 				};
+				headerTracks.push({
+					key: 'impact',
+					title: corePts.length > 0 ? 'PHIT · CPORE (v/v)' : 'PHIT Impact (v/v)',
+					leftLabel: '0.45',
+					rightLabel: '0',
+					reversed: true,
+					domain,
+					items: [
+						{ traceName: 'PHIT (raw)', label: 'Raw', color: '#64748B', kind: 'dotted' },
+						{ traceName: 'PHIT (HC)', label: 'HC', color: '#0F766E', kind: 'solid', emphasized: true },
+						...(corePts.length > 0
+							? [{ traceName: `CPORE (${corePts.length})`, label: 'CPORE', color: '#1E293B', kind: 'marker' as const }]
+							: [])
+					]
+				});
 			}
 		} else if (track.key === 'dnphi' || track.key === 'drhob' || track.key === 'dimpact') {
 			const zeroSlot = yDisplay.map((y) => (y !== null ? 0 : null));
@@ -2951,19 +3071,28 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 			layout[xLayoutKey] = {
 				domain,
 				anchor: 'y',
-				side: 'top',
+				side: 'bottom',
 				range: [-span, span],
 				showgrid: true,
 				gridcolor: '#E2E8F0',
 				zeroline: false,
+				automargin: false,
 				fixedrange: true,
-				title: { text: label, font: { family: 'Inter', size: 10, color } },
-				tickfont: { family: 'JetBrains Mono', size: 8.5, color },
-				linecolor: color,
-				tickcolor: color
+				title: undefined,
+				tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 			};
+			headerTracks.push({
+				key: track.key,
+				title: label,
+				leftLabel: `-${span}`,
+				rightLabel: `+${span}`,
+				domain,
+				items: [
+					{ traceName: label, label: label.split(' ')[0], title: label, color, kind: 'solid', emphasized: true }
+				]
+			});
 		}
 	});
 
-	return { traces, layout, trackCount, hasCorrected };
+	return { traces, layout, trackCount, hasCorrected, headerTracks };
 }
