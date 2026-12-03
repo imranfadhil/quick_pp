@@ -2241,6 +2241,47 @@
 				});
 			}
 		}
+		// Overlay badhole-reconstructed RHOB_DEN_CORR and continuous RHOB_SYN QC curve on Track 3 when present
+		const rhobDenCorr = pick('RHOB_DEN_CORR');
+		const denCorrFlag = pick('DEN_CORR_FLAG');
+		if (
+			rhobDenCorr.some((v) => v !== null) &&
+			denCorrFlag.some((v) => v !== null && v >= 0.5)
+		) {
+			const rhobSyn = pick('RHOB_SYN');
+			if (rhobSyn.some((v) => v !== null)) {
+				const rhobSynDec = decimateSvg(rhobSyn);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'RHOB_SYN',
+					x: rhobSynDec.map((r) =>
+						r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
+					),
+					customdata: rhobSynDec,
+					y: svgDepth,
+					xaxis: 'x3',
+					yaxis: 'y',
+					line: { color: 'rgba(217, 119, 6, 0.45)', width: 1.0, dash: 'dot' },
+					hovertemplate: 'RHOB_SYN (QC): %{customdata:.3f} g/cc<extra></extra>'
+				});
+			}
+			const rhobDenDec = decimateSvg(rhobDenCorr);
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'RHOB_DEN_CORR',
+				x: rhobDenDec.map((r) =>
+					r !== null ? 0.45 - ((r - 1.95) / (2.95 - 1.95)) * 0.6 : null
+				),
+				customdata: rhobDenDec,
+				y: svgDepth,
+				xaxis: 'x3',
+				yaxis: 'y',
+				line: { color: '#D97706', width: 1.35, dash: '4px,2px' },
+				hovertemplate: 'RHOB_DEN_CORR: %{customdata:.3f} g/cc<extra></extra>'
+			});
+		}
 
 		// Track 4 (xaxis4): Evaluated Lithology (stacked mineral volumes, 0 -> 1 v/v matrix)
 		const phit = pick('PHIT');
@@ -3530,6 +3571,8 @@
 		'RHOC',
 		'NPHI_HC',
 		'RHOB_HC',
+		'RHOB_DEN_CORR',
+		'RHOB_SYN',
 		'PHIT',
 		'PHIE',
 		'PHIT_SAND',
@@ -6152,6 +6195,15 @@
 								<span class="mono-num font-semibold"
 									>{fmtNum(readout.NPHI_HC, 3)}
 									<span class="text-[7px] text-slate-600">v/v</span></span
+								>
+							</div>
+						{/if}
+						{#if readout.RHOB_DEN_CORR !== null && readout.RHOB_DEN_CORR !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold text-amber-700">RHOB_DEN</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.RHOB_DEN_CORR, 3)}
+									<span class="text-[7px] text-slate-600">g/cc</span></span
 								>
 							</div>
 						{/if}

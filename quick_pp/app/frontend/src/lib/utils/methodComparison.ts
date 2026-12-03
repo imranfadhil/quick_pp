@@ -29,7 +29,7 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 		return {
 			method: lp.porosityMethod,
 			lithology_model: lp.model,
-			use_hc_corrected: lp.logCorrectionMode !== 'none',
+			use_hc_corrected: lp.logCorrectionMode === 'hc',
 			use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 			...workbench.qcInputFlags,
 			dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
@@ -49,7 +49,13 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 			coal_buffer_pts: Math.round(lp.coalBufferPts ?? 1),
 			coal_bridge_gap: Math.round(lp.coalBridgeGap ?? 2),
 			coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
+			coal_exclude_washout: lp.coalExcludeWashout ?? true,
+			coal_washout_dcali: lp.coalWashoutDcali ?? 2.5,
+			coal_gr_max: lp.coalUseGrGuard ? lp.coalGrMax : null,
 			badhole_treatment: lp.badholeTreatment,
+			badhole_rhob_method: lp.badholeRhobMethod,
+			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
+			use_qaqc_rhob_recon: lp.badholeRhobUseQaqc,
 			manual_overrides: activeOverrides.length ? activeOverrides : undefined,
 			...carbonateParameters(lp),
 			...filter

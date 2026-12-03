@@ -218,6 +218,12 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 					done: `HC correction updated (${wellName})`,
 					detail: wellName
 				};
+			case 'badhole_rhob_reconstruct':
+				return {
+					active: `Reconstructing badhole RHOB (${wellName})...`,
+					done: `Badhole RHOB reconstructed (${wellName})`,
+					detail: wellName
+				};
 			case 'lithology':
 				return {
 					active: `Computing lithology model (${wellName})...`,

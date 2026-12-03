@@ -574,7 +574,10 @@ function legacyWellEntry(
 			fluidRhob: fR,
 			minerals: Array.isArray(cfg.litho_minerals) ? cfg.litho_minerals : undefined,
 			inputLogs: Array.isArray(cfg.litho_input_logs) ? cfg.litho_input_logs : undefined,
-			badholeTreatment: cfg.badhole_treatment
+			badholeTreatment:
+				cfg.badhole_treatment === 'vsh_gr' || cfg.badhole_treatment === 'gr'
+					? 'reconstruct'
+					: cfg.badhole_treatment
 		});
 		return { params: { litho }, selection: wellSel, label: 'Whole well (legacy)', saved_at: '' };
 	}

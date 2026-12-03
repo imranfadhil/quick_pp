@@ -78,7 +78,20 @@ export interface ActiveReportState {
 	updated_at?: string | null;
 }
 
-export type BadholeTreatmentMode = 'none' | 'vsh_gr' | 'interpolate' | 'ignore';
+export type BadholeTreatmentMode = 'reconstruct' | 'interpolate' | 'ignore' | 'none';
+export type BadholeRhobReconstructMethod = 'auto' | 'multivariate' | 'gardner' | 'den_correction';
+
+export interface BadholeRhobReconstructParams {
+	method: BadholeRhobReconstructMethod;
+	includeNphi: boolean;
+	ridgeAlpha: number;
+	syncEndpoints: boolean;
+	rhoMa: number;
+	phinSh: number;
+	phidSh: number;
+	rhoWater: number;
+	excludeCoal: boolean;
+}
 
 export interface BadholeFlaggingParams {
 	useCali: boolean;
@@ -201,7 +214,14 @@ export interface LithoEndpointParams {
 	coalBufferPts: number;
 	coalBridgeGap: number;
 	coalAdaptiveShoulder: boolean;
+	coalExcludeWashout: boolean;
+	coalWashoutDcali: number;
+	coalUseGrGuard: boolean;
+	coalGrMax: number;
 	badholeTreatment: BadholeTreatmentMode;
+	badholeRhobMethod: BadholeRhobReconstructMethod;
+	badholeRhobIncludeNphi: boolean;
+	badholeRhobUseQaqc: boolean;
 	/** Continuous apparent fluid density (RHO_FL) engine mode. */
 	fluidDensityMode: 'static' | 'zonal_coupled' | 'iterative_sxo';
 	fluidDensityUseHoleSections: boolean;
@@ -1122,7 +1142,14 @@ class WorkbenchState {
 		coalBufferPts: 1,
 		coalBridgeGap: 2,
 		coalAdaptiveShoulder: true,
-		badholeTreatment: 'vsh_gr',
+		coalExcludeWashout: true,
+		coalWashoutDcali: 2.5,
+		coalUseGrGuard: false,
+		coalGrMax: 90,
+		badholeTreatment: 'reconstruct',
+		badholeRhobMethod: 'auto',
+		badholeRhobIncludeNphi: false,
+		badholeRhobUseQaqc: true,
 		fluidDensityMode: 'static',
 		fluidDensityUseHoleSections: true,
 		fluidDensityMudType: 'WBM',
@@ -1181,6 +1208,18 @@ class WorkbenchState {
 		rhobTrendFactor: 0.05,
 		caliSpikeThreshold: 0.5,
 		caliDerivThreshold: 0.0
+	});
+
+	badholeRhobParams = $state<BadholeRhobReconstructParams>({
+		method: 'auto',
+		includeNphi: false,
+		ridgeAlpha: 1.0,
+		syncEndpoints: true,
+		rhoMa: 2.65,
+		phinSh: 0.33,
+		phidSh: 0.05,
+		rhoWater: 1.0,
+		excludeCoal: true
 	});
 
 	saturationParams = $state<SaturationModelParams>({

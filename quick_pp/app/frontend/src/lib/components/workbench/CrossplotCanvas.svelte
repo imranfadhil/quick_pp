@@ -1596,7 +1596,7 @@
 		if (effectiveMode === 'nphi-rhob') {
 			const useEnh = workbench.enhanceParams.useEnhancedLogs;
 			const useHc =
-				workbench.lithoParams.logCorrectionMode !== 'none' &&
+				workbench.lithoParams.logCorrectionMode === 'hc' &&
 				(workbench.lithoParams.enableHcCorrection || workbench.lithoParams.useHcCorrected);
 			const baselineParams = {
 				useRawOriLogs: !workbench.lithoParams.useEditedLogs,
@@ -1622,12 +1622,31 @@
 					: useHc && hasFiniteCurve(wellData.curves['NPHI_HC'])
 						? wellData.curves['NPHI_HC']!
 						: baseNphi;
-			const rhobArr =
+			const baseRhobPlot =
 				useEnh && hasFiniteCurve(wellData.curves['RHOB_ENH'])
 					? wellData.curves['RHOB_ENH']!
 					: useHc && hasFiniteCurve(wellData.curves['RHOB_HC'])
 						? wellData.curves['RHOB_HC']!
 						: baseRhob;
+			const useBhReconRhob =
+				workbench.lithoParams.badholeTreatment === 'reconstruct' &&
+				hasFiniteCurve(wellData.curves['RHOB_DEN_CORR']) &&
+				hasFiniteCurve(wellData.curves['DEN_CORR_FLAG']);
+			const rhobArr = useBhReconRhob
+				? baseRhobPlot.map((v, i) => {
+						const df = wellData.curves['DEN_CORR_FLAG']?.[i];
+						const rv = wellData.curves['RHOB_DEN_CORR']?.[i];
+						return df !== null &&
+							df !== undefined &&
+							Number.isFinite(df) &&
+							df >= 0.5 &&
+							rv !== null &&
+							rv !== undefined &&
+							Number.isFinite(rv)
+							? rv
+							: v;
+					})
+				: baseRhobPlot;
 			const grArr =
 				workbench.envCorrParams.useEnvCorrected && hasFiniteCurve(wellData.curves['GR_ENV_CORR'])
 					? wellData.curves['GR_ENV_CORR']!
@@ -1795,10 +1814,9 @@
 							'Raw HC (Pre-Shift)<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
 					});
 				}
-			} else if (
-				useHc &&
-				workbench.lithoParams.logCorrectionMode === 'den' &&
-				wellData.curves['RHOB_HC'] &&
+			}
+			if (
+				useBhReconRhob &&
 				denFlagArr.length > 0
 			) {
 				const rawDenXs: number[] = [];
@@ -1824,7 +1842,7 @@
 					traces.push({
 						type: 'scatter',
 						mode: 'markers',
-						name: `Raw RHOB Pre-Correction (${rawDenXs.length})`,
+						name: `Raw Badhole RHOB (${rawDenXs.length})`,
 						x: rawDenXs,
 						y: rawDenYs,
 						customdata: rawDenIdx,
@@ -1835,7 +1853,7 @@
 							line: { color: '#D97706', width: 1.1 }
 						},
 						hovertemplate:
-							'Raw RHOB (Pre-DenCorr)<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
+							'Raw Badhole RHOB (Pre-Reconstruct)<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
 					});
 				}
 			}
@@ -2014,7 +2032,7 @@
 			const lp = workbench.lithoParams;
 			const useU = lp.carbonateLinearizePef;
 			const useHc =
-				lp.logCorrectionMode !== 'none' && (lp.enableHcCorrection || lp.useHcCorrected);
+				lp.logCorrectionMode === 'hc' && (lp.enableHcCorrection || lp.useHcCorrected);
 			const pefArr = wellData.curves['PEF'] ?? [];
 			const rhobArr =
 				useHc && wellData.curves['RHOB_HC']
@@ -9223,7 +9241,9 @@
 			void wellData.curves['BAD_HOLE'];
 			void wellData.curves['BAD_HOLE_FLAG'];
 			void wellData.curves['HC_FLAG'];
+			void wellData.curves['RHOB_DEN_CORR'];
 			void wellData.curves['DEN_CORR_FLAG'];
+			void workbench.lithoParams.badholeTreatment;
 			void workbench.envCorrParams.useEnvCorrected;
 			void workbench.envCorrParams.confidenceWeighting;
 			void workbench.lithoParams.useEditedLogs;

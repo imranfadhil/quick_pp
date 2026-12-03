@@ -1034,6 +1034,586 @@ def den_correction(
     return rho_ma - (rho_ma - rho_water) * phid
 
 
+def _fit_predict_ridge(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_eval: np.ndarray,
+    alpha: float = 1.0,
+) -> np.ndarray:
+    """Fit a robustly standardized L2-regularized linear model and predict on X_eval."""
+    center = np.median(X_train, axis=0)
+    q75, q25 = np.percentile(X_train, [75, 25], axis=0)
+    scale = (q75 - q25) / 1.349
+    std = np.std(X_train, axis=0)
+    scale = np.where(scale > 1e-6, scale, np.where(std > 1e-6, std, 1.0))
+
+    Z_tr = (X_train - center) / scale
+    Z_ev = (X_eval - center) / scale
+
+    y_mean = float(np.mean(y_train))
+    y_c = y_train - y_mean
+    n_feat = Z_tr.shape[1]
+    reg = max(float(alpha), 1e-6) * np.eye(n_feat, dtype=float)
+    lhs = Z_tr.T @ Z_tr + reg
+    rhs = Z_tr.T @ y_c
+    try:
+        coef = np.linalg.solve(lhs, rhs)
+    except np.linalg.LinAlgError:
+        coef, *_ = np.linalg.lstsq(lhs, rhs, rcond=None)
+    return y_mean + Z_ev @ coef
+
+
+def _block_cv_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
+    """Compute blind validation metrics (RMSE, MAE, R2, bias) on finite pairs."""
+    ok = np.isfinite(y_true) & np.isfinite(y_pred)
+    n = int(ok.sum())
+    if n == 0:
+        return {
+            "count": 0,
+            "rmse": None,
+            "mae": None,
+            "r2": None,
+            "bias": None,
+        }
+    yt = y_true[ok]
+    yp = y_pred[ok]
+    err = yp - yt
+    rmse = float(np.sqrt(np.mean(err**2)))
+    mae = float(np.mean(np.abs(err)))
+    bias = float(np.mean(err))
+    ss_tot = float(np.sum((yt - np.mean(yt)) ** 2))
+    r2 = float(1.0 - np.sum(err**2) / ss_tot) if ss_tot > 1e-12 else None
+    return {
+        "count": n,
+        "rmse": round(rmse, 4),
+        "mae": round(mae, 4),
+        "r2": round(r2, 4) if r2 is not None else None,
+        "bias": round(bias, 4),
+    }
+
+
+def _reconstruct_rhob_multivariate(
+    rhob: np.ndarray,
+    good_hole: np.ndarray,
+    predictors: list[tuple[str, np.ndarray]],
+    ridge_alpha: float = 1.0,
+    min_train_samples: int = 12,
+    rhob_clip: tuple[float, float] = (1.65, 2.98),
+) -> tuple[np.ndarray, list[str], dict] | None:
+    """Train a good-hole Ridge regression for RHOB with 5-block depth cross-validation."""
+    if not predictors:
+        return None
+
+    # Keep predictors that have adequate coverage on good_hole samples
+    usable: list[tuple[str, np.ndarray]] = []
+    for name, arr in predictors:
+        if int((good_hole & np.isfinite(arr)).sum()) >= min_train_samples:
+            usable.append((name, arr))
+    if not usable:
+        return None
+    # Do not fit depth alone without at least one physical log curve
+    if len(usable) == 1 and usable[0][0] == "DEPTH":
+        return None
+
+    X_all = np.column_stack([arr for _, arr in usable])
+    row_has_x = np.all(np.isfinite(X_all), axis=1)
+    train_mask = good_hole & row_has_x
+    train_idx = np.flatnonzero(train_mask)
+    if train_idx.size < min_train_samples:
+        return None
+
+    # Contiguous 5-block cross-validation (avoids depth-autocorrelation leakage)
+    n_blocks = min(5, max(2, train_idx.size // 4))
+    blocks = np.array_split(train_idx, n_blocks)
+    cv_pred = np.full(train_idx.size, np.nan, dtype=float)
+    pos = 0
+    for b_idx in range(n_blocks):
+        val_i = blocks[b_idx]
+        tr_i = np.concatenate([blocks[k] for k in range(n_blocks) if k != b_idx])
+        if tr_i.size < max(4, len(usable) + 1) or val_i.size == 0:
+            pos += val_i.size
+            continue
+        preds = _fit_predict_ridge(
+            X_all[tr_i], rhob[tr_i], X_all[val_i], alpha=ridge_alpha
+        )
+        cv_pred[pos : pos + val_i.size] = np.clip(preds, rhob_clip[0], rhob_clip[1])
+        pos += val_i.size
+
+    metrics = _block_cv_metrics(rhob[train_idx], cv_pred)
+
+    # Final fit on all good-hole samples
+    rhob_syn = np.full_like(rhob, np.nan, dtype=float)
+    if row_has_x.any():
+        pred_all = _fit_predict_ridge(
+            X_all[train_idx], rhob[train_idx], X_all[row_has_x], alpha=ridge_alpha
+        )
+        rhob_syn[row_has_x] = np.clip(pred_all, rhob_clip[0], rhob_clip[1])
+
+    return rhob_syn, [name for name, _ in usable], metrics
+
+
+def _reconstruct_rhob_gardner(
+    rhob: np.ndarray,
+    good_hole: np.ndarray,
+    dtc: np.ndarray,
+    min_train_samples: int = 10,
+    rhob_clip: tuple[float, float] = (1.65, 2.98),
+) -> tuple[np.ndarray, dict, float, float, bool] | None:
+    """Reconstruct RHOB from compressional slowness (DTC in us/ft) via locally calibrated Gardner."""
+    dtc_ok = np.isfinite(dtc) & (dtc >= 35.0) & (dtc <= 220.0)
+    if not dtc_ok.any():
+        return None
+
+    # Guard good-hole calibration against sonic cycle skips (>25 us/ft above rolling median)
+    dtc_s = pd.Series(np.where(dtc_ok, dtc, np.nan))
+    med_dtc = dtc_s.rolling(window=11, center=True, min_periods=3).median().to_numpy()
+    no_cycle_skip = (~np.isfinite(med_dtc)) | ((dtc - med_dtc) <= 25.0)
+
+    train_mask = good_hole & dtc_ok & no_cycle_skip & (rhob > 1.0)
+    train_idx = np.flatnonzero(train_mask)
+
+    vp_ft_s = np.where(dtc_ok, 1e6 / np.clip(dtc, 35.0, 220.0), np.nan)
+    log_vp = np.where(dtc_ok, np.log(vp_ft_s), np.nan)
+
+    def _fit_ab(idx: np.ndarray) -> tuple[float, float]:
+        x = log_vp[idx]
+        y = np.log(rhob[idx])
+        xm = float(np.mean(x))
+        ym = float(np.mean(y))
+        denom = float(np.sum((x - xm) ** 2))
+        if denom < 1e-8:
+            b_val = 0.25
+        else:
+            b_val = float(np.clip(np.sum((x - xm) * (y - ym)) / denom, 0.05, 0.50))
+        log_a = ym - b_val * xm
+        return float(np.exp(log_a)), b_val
+
+    if train_idx.size >= min_train_samples:
+        calibrated = True
+        n_blocks = min(5, max(2, train_idx.size // 4))
+        blocks = np.array_split(train_idx, n_blocks)
+        cv_pred = np.full(train_idx.size, np.nan, dtype=float)
+        pos = 0
+        for b_idx in range(n_blocks):
+            val_i = blocks[b_idx]
+            tr_i = np.concatenate([blocks[k] for k in range(n_blocks) if k != b_idx])
+            if tr_i.size < 4 or val_i.size == 0:
+                pos += val_i.size
+                continue
+            a_f, b_f = _fit_ab(tr_i)
+            cv_pred[pos : pos + val_i.size] = np.clip(
+                a_f * (vp_ft_s[val_i] ** b_f), rhob_clip[0], rhob_clip[1]
+            )
+            pos += val_i.size
+        metrics = _block_cv_metrics(rhob[train_idx], cv_pred)
+        a_final, b_final = _fit_ab(train_idx)
+    else:
+        # Standard Gardner in ft/s: RHOB = 0.23 * Vp(ft/s)^0.25
+        calibrated = False
+        a_final, b_final = 0.23, 0.25
+        eval_idx = np.flatnonzero(good_hole & dtc_ok)
+        if eval_idx.size > 0:
+            pred_eval = np.clip(
+                a_final * (vp_ft_s[eval_idx] ** b_final), rhob_clip[0], rhob_clip[1]
+            )
+            metrics = _block_cv_metrics(rhob[eval_idx], pred_eval)
+        else:
+            metrics = _block_cv_metrics(np.array([]), np.array([]))
+
+    rhob_syn = np.full_like(rhob, np.nan, dtype=float)
+    rhob_syn[dtc_ok] = np.clip(
+        a_final * (vp_ft_s[dtc_ok] ** b_final), rhob_clip[0], rhob_clip[1]
+    )
+    return rhob_syn, metrics, a_final, b_final, calibrated
+
+
+def reconstruct_badhole_rhob(
+    rhob,
+    badhole_mask,
+    coal_mask=None,
+    nphi=None,
+    vsh_gr=None,
+    gr=None,
+    dtc=None,
+    rt=None,
+    depth=None,
+    dcali=None,
+    hc_flag=None,
+    method: str = "auto",
+    include_nphi: bool = False,
+    ridge_alpha: float = 1.0,
+    rho_ma: float = 2.68,
+    phin_sh: float = 0.35,
+    phid_sh: float = 0.05,
+    rho_water: float = 1.0,
+    rhob_clip: tuple[float, float] = (1.65, 2.98),
+    min_train_samples: int = 12,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+    """Reconstruct bulk density (RHOB) across badhole / washout intervals with blind good-hole QC.
+
+    Produces both a continuous synthetic curve (``rhob_syn``) for visual good-hole validation
+    and a spliced curve (``rhob_corr``) that replaces ``rhob`` only on ``badhole_mask & ~coal_mask``.
+
+    Supported methods:
+        * ``"auto"``: Prefers good-hole multivariate Ridge regression (using washout-tolerant logs
+          such as ``DTC``, ``GR``/``VSH_GR``, ``log10(RT)``, ``DEPTH``) when blind validation passes
+          (``R² >= 0.20`` and ``RMSE <= 0.18 g/cc``), then locally calibrated Gardner (from ``DTC``),
+          then physics ``den_correction`` (``NPHI + VSH_GR``).
+        * ``"multivariate"``: Good-hole Ridge regression with 5-block depth cross-validation.
+        * ``"gardner"``: Locally calibrated Gardner (``RHOB = a * Vp^b``) from ``DTC`` (us/ft).
+        * ``"den_correction"``: Physics reconstruction from ``NPHI`` and ``VSH_GR``/``GR``.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
+            - ``rhob_corr``: Spliced RHOB (reconstructed in badhole, original elsewhere).
+            - ``rhob_syn``: Continuous synthetic RHOB across all valid depths for QC.
+            - ``recon_flag``: 1.0 where ``rhob`` was reconstructed/spliced, 0.0 elsewhere.
+            - ``summary``: Diagnostics dict including method used, blind good-hole RMSE/MAE/R²/bias,
+              badhole delta stats, and petrophysical guardrail warnings.
+    """
+    rhob_arr = np.asarray(rhob, dtype=float).ravel()
+    n = rhob_arr.size
+    bh = np.asarray(badhole_mask, dtype=bool).ravel()
+    if bh.size != n:
+        bh = np.broadcast_to(bh, (n,)).astype(bool)
+    if coal_mask is not None:
+        coal = np.asarray(coal_mask, dtype=bool).ravel()
+        if coal.size != n:
+            coal = np.broadcast_to(coal, (n,)).astype(bool)
+    else:
+        coal = np.zeros(n, dtype=bool)
+
+    def _opt_arr(v) -> np.ndarray | None:
+        if v is None:
+            return None
+        arr = np.asarray(v, dtype=float).ravel()
+        if arr.size != n:
+            return None
+        return arr
+
+    nphi_arr = _opt_arr(nphi)
+    vsh_arr = _opt_arr(vsh_gr)
+    gr_arr = _opt_arr(gr)
+    dtc_arr = _opt_arr(dtc)
+    rt_arr = _opt_arr(rt)
+    depth_arr = _opt_arr(depth)
+    dcali_arr = _opt_arr(dcali)
+    hc_arr = _opt_arr(hc_flag)
+
+    method_req = (method or "auto").strip().lower()
+    if method_req not in ("auto", "multivariate", "gardner", "den_correction"):
+        raise ValueError(
+            f"Unsupported badhole RHOB reconstruction method '{method}'. "
+            "Expected one of: 'auto', 'multivariate', 'gardner', 'den_correction'."
+        )
+
+    good_hole = (
+        (~bh)
+        & (~coal)
+        & np.isfinite(rhob_arr)
+        & (rhob_arr >= 1.70)
+        & (rhob_arr <= 3.05)
+    )
+    active_splice = bh & (~coal)
+
+    # Assemble candidate washout-tolerant predictors for multivariate Ridge
+    mv_predictors: list[tuple[str, np.ndarray]] = []
+    if dtc_arr is not None:
+        dtc_clean = np.where((dtc_arr >= 35.0) & (dtc_arr <= 220.0), dtc_arr, np.nan)
+        if np.isfinite(dtc_clean).any():
+            mv_predictors.append(("DTC", dtc_clean))
+    if gr_arr is not None and np.isfinite(gr_arr).any():
+        mv_predictors.append(("GR", gr_arr))
+    elif vsh_arr is not None and np.isfinite(vsh_arr).any():
+        mv_predictors.append(("VSH_GR", np.clip(vsh_arr, 0.0, 1.0)))
+    if rt_arr is not None:
+        rt_log = np.where(rt_arr > 0.0, np.log10(np.clip(rt_arr, 0.05, 1e5)), np.nan)
+        if np.isfinite(rt_log).any():
+            mv_predictors.append(("log10(RT)", rt_log))
+    if include_nphi and nphi_arr is not None:
+        nphi_clean = np.where(
+            (nphi_arr >= -0.05) & (nphi_arr <= 0.65), nphi_arr, np.nan
+        )
+        if np.isfinite(nphi_clean).any():
+            mv_predictors.append(("NPHI", nphi_clean))
+    if depth_arr is not None and np.isfinite(depth_arr).any():
+        d_fin = depth_arr[np.isfinite(depth_arr)]
+        if d_fin.size > 1 and float(np.ptp(d_fin)) > 1e-3:
+            mv_predictors.append(("DEPTH", depth_arr))
+
+    def _run_den_corr() -> tuple[np.ndarray, list[str], dict] | None:
+        if nphi_arr is None or (vsh_arr is None and gr_arr is None):
+            return None
+        vsh_use = vsh_arr
+        if vsh_use is None and gr_arr is not None:
+            vsh_use = np.asarray(estimate_vsh_gr(gr_arr), dtype=float).ravel()
+        valid_dc = np.isfinite(nphi_arr) & np.isfinite(vsh_use)
+        if not valid_dc.any():
+            return None
+        syn = np.full(n, np.nan, dtype=float)
+        syn[valid_dc] = np.clip(
+            np.asarray(
+                den_correction(
+                    nphi_arr[valid_dc],
+                    vsh_gr=np.clip(vsh_use[valid_dc], 0.0, 1.0),
+                    phin_sh=phin_sh,
+                    phid_sh=phid_sh,
+                    rho_ma=rho_ma,
+                    rho_water=rho_water,
+                ),
+                dtype=float,
+            ),
+            rhob_clip[0],
+            rhob_clip[1],
+        )
+        metrics = _block_cv_metrics(rhob_arr[good_hole], syn[good_hole])
+        return syn, ["NPHI", "VSH_GR"], metrics
+
+    rhob_syn = np.full(n, np.nan, dtype=float)
+    method_used = method_req
+    predictors_used: list[str] = []
+    qc_metrics = _block_cv_metrics(np.array([]), np.array([]))
+    gardner_info: dict = {}
+    warnings_list: list[str] = []
+
+    if method_req == "multivariate":
+        res = _reconstruct_rhob_multivariate(
+            rhob_arr,
+            good_hole,
+            mv_predictors,
+            ridge_alpha=ridge_alpha,
+            min_train_samples=min_train_samples,
+            rhob_clip=rhob_clip,
+        )
+        if res is None:
+            raise ValueError(
+                "Multivariate RHOB reconstruction requires at least "
+                f"{min_train_samples} good-hole samples with valid predictors (DTC, GR, or RT)."
+            )
+        rhob_syn, predictors_used, qc_metrics = res
+        method_used = "multivariate"
+    elif method_req == "gardner":
+        if dtc_arr is None:
+            raise ValueError(
+                "Gardner RHOB reconstruction requires a DTC/DT sonic curve."
+            )
+        res_g = _reconstruct_rhob_gardner(
+            rhob_arr,
+            good_hole,
+            dtc_arr,
+            min_train_samples=min(10, min_train_samples),
+            rhob_clip=rhob_clip,
+        )
+        if res_g is None:
+            raise ValueError(
+                "No valid DTC samples (35-220 us/ft) for Gardner reconstruction."
+            )
+        rhob_syn, qc_metrics, a_g, b_g, cal_g = res_g
+        predictors_used = ["DTC"]
+        method_used = "gardner"
+        gardner_info = {
+            "gardner_a": round(a_g, 5),
+            "gardner_b": round(b_g, 4),
+            "gardner_calibrated": cal_g,
+        }
+    elif method_req == "den_correction":
+        res_d = _run_den_corr()
+        if res_d is None:
+            raise ValueError(
+                "NPHI + VSH_GR (den_correction) reconstruction requires NPHI and GR/VSH_GR."
+            )
+        rhob_syn, predictors_used, qc_metrics = res_d
+        method_used = "den_correction"
+    else:
+        # Auto hierarchy: Multivariate (DTC/GR/RT) -> Calibrated Gardner -> den_correction
+        chosen = False
+        # Prefer multivariate when DTC is present or >=2 physical predictors exist
+        phys_names = [nm for nm, _ in mv_predictors if nm != "DEPTH"]
+        if len(phys_names) >= 2 or "DTC" in phys_names:
+            res_mv = _reconstruct_rhob_multivariate(
+                rhob_arr,
+                good_hole,
+                mv_predictors,
+                ridge_alpha=ridge_alpha,
+                min_train_samples=min_train_samples,
+                rhob_clip=rhob_clip,
+            )
+            if res_mv is not None:
+                syn_mv, preds_mv, m_mv = res_mv
+                r2_ok = m_mv["r2"] is not None and m_mv["r2"] >= 0.20
+                rmse_ok = m_mv["rmse"] is not None and m_mv["rmse"] <= 0.18
+                covers_bh = (not active_splice.any()) or np.isfinite(
+                    syn_mv[active_splice]
+                ).any()
+                if r2_ok and rmse_ok and covers_bh:
+                    rhob_syn, predictors_used, qc_metrics = syn_mv, preds_mv, m_mv
+                    method_used = "multivariate"
+                    chosen = True
+
+        if not chosen and dtc_arr is not None:
+            res_g = _reconstruct_rhob_gardner(
+                rhob_arr,
+                good_hole,
+                dtc_arr,
+                min_train_samples=min(10, min_train_samples),
+                rhob_clip=rhob_clip,
+            )
+            if res_g is not None:
+                syn_g, m_g, a_g, b_g, cal_g = res_g
+                covers_bh = (not active_splice.any()) or np.isfinite(
+                    syn_g[active_splice]
+                ).any()
+                rmse_ok = m_g["rmse"] is None or m_g["rmse"] <= 0.22
+                if covers_bh and rmse_ok:
+                    rhob_syn, predictors_used, qc_metrics = syn_g, ["DTC"], m_g
+                    method_used = "gardner"
+                    gardner_info = {
+                        "gardner_a": round(a_g, 5),
+                        "gardner_b": round(b_g, 4),
+                        "gardner_calibrated": cal_g,
+                    }
+                    chosen = True
+
+        if not chosen:
+            res_d = _run_den_corr()
+            if res_d is not None:
+                rhob_syn, predictors_used, qc_metrics = res_d
+                method_used = "den_correction"
+                chosen = True
+
+        if not chosen:
+            # Last resort: relax R2 threshold on multivariate if anything fits
+            res_mv = _reconstruct_rhob_multivariate(
+                rhob_arr,
+                good_hole,
+                mv_predictors,
+                ridge_alpha=ridge_alpha,
+                min_train_samples=min(6, min_train_samples),
+                rhob_clip=rhob_clip,
+            )
+            if res_mv is not None:
+                rhob_syn, predictors_used, qc_metrics = res_mv
+                method_used = "multivariate"
+                chosen = True
+
+        if not chosen:
+            raise ValueError(
+                "Unable to reconstruct badhole RHOB: provide DTC, GR+RT, or NPHI+GR/VSH_GR."
+            )
+
+    # Fill any isolated badhole gaps (e.g. missing DTC on a few washout rows) with den_correction
+    gap_filled = 0
+    if active_splice.any() and method_used != "den_correction":
+        missing_bh = active_splice & (~np.isfinite(rhob_syn))
+        if missing_bh.any():
+            res_fb = _run_den_corr()
+            if res_fb is not None:
+                syn_fb = res_fb[0]
+                fill_mask = missing_bh & np.isfinite(syn_fb)
+                if fill_mask.any():
+                    rhob_syn[fill_mask] = syn_fb[fill_mask]
+                    gap_filled = int(fill_mask.sum())
+
+    splice_ok = active_splice & np.isfinite(rhob_syn)
+    rhob_corr = np.where(splice_ok, rhob_syn, rhob_arr)
+    recon_flag = splice_ok.astype(float)
+
+    # Petrophysical guardrail warnings
+    hc_risk_count = 0
+    nphi_washout_risk_count = 0
+    uses_nphi = method_used == "den_correction" or (
+        method_used == "multivariate" and "NPHI" in predictors_used
+    )
+    if uses_nphi and splice_ok.any():
+        # 1. Potential HC/gas sand inside badhole where water-filled NPHI assumption fails
+        hc_risk = np.zeros(n, dtype=bool)
+        if hc_arr is not None:
+            hc_risk |= np.isfinite(hc_arr) & (hc_arr >= 0.5)
+        if rt_arr is not None and good_hole.any():
+            rt_good = rt_arr[good_hole & np.isfinite(rt_arr) & (rt_arr > 0)]
+            if rt_good.size >= 5:
+                rt_thresh = max(10.0, 3.0 * float(np.median(rt_good)))
+                rt_elev = np.isfinite(rt_arr) & (rt_arr >= rt_thresh)
+                if vsh_arr is not None:
+                    rt_elev &= (~np.isfinite(vsh_arr)) | (vsh_arr < 0.45)
+                hc_risk |= rt_elev
+        if nphi_arr is not None and vsh_arr is not None:
+            # Very low NPHI in clean badhole sand can indicate gas excavation
+            hc_risk |= (
+                np.isfinite(nphi_arr)
+                & np.isfinite(vsh_arr)
+                & (vsh_arr < 0.30)
+                & (nphi_arr < 0.08)
+            )
+        hc_risk_count = int((splice_ok & hc_risk).sum())
+        if hc_risk_count > 0:
+            warnings_list.append(
+                f"{hc_risk_count} badhole sample(s) show elevated RT or gas-depressed NPHI; "
+                "NPHI-based RHOB reconstruction can overestimate density (underestimate porosity) in HC zones. "
+                "Prefer Sonic (Gardner) or Multivariate Ridge without NPHI."
+            )
+
+        # 2. Severe washout where NPHI itself may be borehole-inflated
+        wash_risk = np.zeros(n, dtype=bool)
+        if dcali_arr is not None:
+            wash_risk |= np.isfinite(dcali_arr) & (dcali_arr > 4.0)
+        if nphi_arr is not None:
+            wash_risk |= np.isfinite(nphi_arr) & (nphi_arr > 0.42)
+        nphi_washout_risk_count = int((splice_ok & wash_risk).sum())
+        if nphi_washout_risk_count > 0:
+            warnings_list.append(
+                f"{nphi_washout_risk_count} badhole sample(s) have severe washout (DCALI > 4 in or NPHI > 0.42); "
+                "NPHI may be borehole-inflated and propagate high porosity into reconstructed RHOB."
+            )
+
+    if qc_metrics["rmse"] is not None and qc_metrics["rmse"] > 0.12:
+        warnings_list.append(
+            f"Good-hole blind validation RMSE is elevated ({qc_metrics['rmse']:.3f} g/cc); "
+            "inspect RHOB_SYN vs RHOB in gauge hole before relying on reconstructed intervals."
+        )
+    if qc_metrics["r2"] is not None and qc_metrics["r2"] < 0.30:
+        warnings_list.append(
+            f"Good-hole blind validation R² is low ({qc_metrics['r2']:.2f}); "
+            "consider switching reconstruction method or using 'Ignore / Nullify' for severe washouts."
+        )
+
+    valid_rhob_n = int((np.isfinite(rhob_arr) | splice_ok).sum())
+    n_recon = int(splice_ok.sum())
+    delta_ok = splice_ok & np.isfinite(rhob_arr)
+    if delta_ok.any():
+        drhob = rhob_corr[delta_ok] - rhob_arr[delta_ok]
+        mean_drhob = round(float(np.mean(drhob)), 4)
+        mean_abs_drhob = round(float(np.mean(np.abs(drhob))), 4)
+    else:
+        mean_drhob = 0.0
+        mean_abs_drhob = 0.0
+
+    summary = {
+        "method_requested": method_req,
+        "method_used": method_used,
+        "predictors_used": predictors_used,
+        "reconstructed_count": n_recon,
+        "badhole_count": int(active_splice.sum()),
+        "valid_count": valid_rhob_n,
+        "reconstructed_pct": round((n_recon / valid_rhob_n) * 100.0, 1)
+        if valid_rhob_n > 0
+        else 0.0,
+        "good_hole_count": int(good_hole.sum()),
+        "good_hole_rmse": qc_metrics["rmse"],
+        "good_hole_mae": qc_metrics["mae"],
+        "good_hole_r2": qc_metrics["r2"],
+        "good_hole_bias": qc_metrics["bias"],
+        "mean_drhob": mean_drhob,
+        "mean_abs_drhob": mean_abs_drhob,
+        "gap_filled_with_den_corr": gap_filled,
+        "hc_risk_count": hc_risk_count,
+        "nphi_washout_risk_count": nphi_washout_risk_count,
+        "warnings": warnings_list,
+        **gardner_info,
+    }
+    return rhob_corr, rhob_syn, recon_flag, summary
+
+
 def quick_qc(well_data, return_fig=False):
     """Perform a quick quality control analysis on processed well data.
 

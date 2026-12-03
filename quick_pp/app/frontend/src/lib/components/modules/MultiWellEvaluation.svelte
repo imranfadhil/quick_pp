@@ -194,7 +194,7 @@
 				'Crossplot Qv calibration must be validated per well and is not supported in batch evaluation.'
 			);
 		}
-		const corrected = lp.logCorrectionMode !== 'none';
+		const corrected = lp.logCorrectionMode === 'hc';
 		const common = {
 			dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
 			dry_silt_point: [lp.drySiltNphi, lp.drySiltRhob],
@@ -211,7 +211,13 @@
 			coal_buffer_pts: Math.round(lp.coalBufferPts ?? 1),
 			coal_bridge_gap: Math.round(lp.coalBridgeGap ?? 2),
 			coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
+			coal_exclude_washout: lp.coalExcludeWashout ?? true,
+			coal_washout_dcali: lp.coalWashoutDcali ?? 2.5,
+			coal_gr_max: lp.coalUseGrGuard ? lp.coalGrMax : null,
 			badhole_treatment: lp.badholeTreatment,
+			badhole_rhob_method: lp.badholeRhobMethod,
+			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
+			use_qaqc_rhob_recon: lp.badholeRhobUseQaqc,
 			use_hc_corrected: corrected,
 			use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 			...carbonateParameters(lp),
@@ -294,19 +300,7 @@
 							vsh_tol: lp.hcVshTol
 						}
 					: null,
-			den_correction:
-				lp.logCorrectionMode === 'den'
-					? {
-							...common,
-							rho_water: lp.rhoWater,
-							sync_endpoints: lp.denCorrSyncEndpoints,
-							rho_ma: lp.denCorrRhoMa,
-							phin_sh: lp.denCorrPhinSh,
-							phid_sh: lp.denCorrPhidSh,
-							scope: lp.denCorrScope,
-							vsh_mismatch_threshold: lp.denCorrMismatchThreshold
-						}
-					: null,
+			den_correction: null,
 			thomas_stieber: ts.enabled
 				? {
 						...common,

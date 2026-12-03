@@ -1164,6 +1164,149 @@
 		workbench.setBrushedIndices(flaggedIndices);
 	}
 
+	// Badhole RHOB Reconstruction diagnostics summary
+	let rhobReconSummary = $state<{
+		method_requested: string;
+		method_used: string;
+		predictors_used: string[];
+		reconstructed_count: number;
+		badhole_count: number;
+		valid_count: number;
+		reconstructed_pct: number;
+		good_hole_count: number;
+		good_hole_rmse: number | null;
+		good_hole_mae: number | null;
+		good_hole_r2: number | null;
+		good_hole_bias: number | null;
+		mean_drhob: number;
+		mean_abs_drhob: number;
+		hc_risk_count: number;
+		nphi_washout_risk_count: number;
+		warnings: string[];
+		gardner_a?: number;
+		gardner_b?: number;
+		gardner_calibrated?: boolean;
+	} | null>(null);
+
+	let activeRhobReconStats = $derived.by(() => {
+		const flag = wellData.curves['DEN_CORR_FLAG'];
+		const corr = wellData.curves['RHOB_DEN_CORR'];
+		const indices = wellData.visibleIndices;
+		if (!flag || !corr || indices.length === 0) {
+			return { present: false, count: 0, total: indices.length, pct: 0 };
+		}
+		let count = 0;
+		for (const idx of indices) {
+			if (Number.isFinite(flag[idx]) && flag[idx] >= 0.5) count++;
+		}
+		return {
+			present: true,
+			count,
+			total: indices.length,
+			pct: indices.length > 0 ? (count / indices.length) * 100 : 0
+		};
+	});
+
+	let hasSonicForRecon = $derived(
+		['DTC', 'DT', 'DTCO', 'AC'].some((c) => Boolean(wellData.curves[c]))
+	);
+	let hasRtForRecon = $derived(
+		['RT', 'RD', 'RDEP', 'LLD', 'ILD', 'RESD', 'AT90'].some((c) => Boolean(wellData.curves[c]))
+	);
+
+	async function runBadholeRhobReconstruct(persist: boolean = false) {
+		if (!workbench.projectId || !workbench.wellId) return;
+		wellData.isCalculating = true;
+		wellData.lastError = null;
+		try {
+			const rp = workbench.badholeRhobParams;
+			const lp = workbench.lithoParams;
+			const activeOverrides = lp.bypassManualOverrides
+				? []
+				: (lp.manualOverrides ?? []).filter((o) => o.enabled !== false);
+			const res = await postJson<any>(
+				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/badhole_rhob_reconstruct`,
+				{
+					method: rp.method,
+					include_nphi: rp.includeNphi,
+					ridge_alpha: rp.ridgeAlpha,
+					use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
+					dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
+					dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
+					rho_water: rp.syncEndpoints ? lp.fluidRhob : rp.rhoWater,
+					sync_endpoints: rp.syncEndpoints,
+					rho_ma: rp.rhoMa,
+					phin_sh: rp.phinSh,
+					phid_sh: rp.phidSh,
+					gr_clean: lp.gammaSource === 'gr' ? lp.grClean : lp.gammaClean,
+					gr_clay: lp.gammaSource === 'gr' ? lp.grClay : lp.gammaShale,
+					gamma_source: lp.gammaSource,
+					gamma_curve: lp.gammaCurve,
+					thorium_curve: lp.thoriumCurve,
+					potassium_curve: lp.potassiumCurve,
+					gamma_clean: lp.gammaClean,
+					gamma_shale: lp.gammaShale,
+					cgr_th_coefficient: lp.cgrThCoefficient,
+					cgr_k_coefficient: lp.cgrKCoefficient,
+					enable_coal_flagging: rp.excludeCoal,
+					coal_rhob_max: lp.coalRhobMax,
+					coal_nphi_min: lp.coalNphiMin,
+					coal_window_size: Math.round(lp.coalWindowSize),
+					coal_trend_factor: lp.coalTrendFactor,
+					coal_buffer_pts: Math.round(lp.coalBufferPts ?? 1),
+					coal_bridge_gap: Math.round(lp.coalBridgeGap ?? 2),
+					coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
+					coal_exclude_washout: lp.coalExcludeWashout ?? true,
+					coal_washout_dcali: lp.coalWashoutDcali ?? 2.5,
+					coal_gr_max: lp.coalUseGrGuard ? lp.coalGrMax : null,
+					manual_overrides: activeOverrides.length > 0 ? activeOverrides : undefined,
+					...workbench.qcInputFlags,
+					min_depth: workbench.depthFilter?.min ?? null,
+					max_depth: workbench.depthFilter?.max ?? null,
+					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+					save: persist
+				}
+			);
+			if (res?.data) {
+				wellData.mergeComputedCurves(res.data, res.stats);
+				wellData.markModuleComputed('qaqc-rhob-recon', res.data);
+			}
+			if (res?.reconstruct_summary) {
+				rhobReconSummary = res.reconstruct_summary;
+			}
+			if (persist) {
+				if (wellData.hasPendingComputed('qaqc-rhob-recon')) {
+					await wellData.saveModuleComputed('qaqc-rhob-recon', 'Reconstructed RHOB Saved ✓');
+				} else {
+					wellData.lastSavedMessage = 'Reconstructed RHOB Saved ✓';
+				}
+			}
+		} catch (e: any) {
+			wellData.lastError = e?.message || 'Badhole RHOB reconstruction error';
+		} finally {
+			wellData.isCalculating = false;
+		}
+	}
+
+	async function saveBadholeRhobReconstruct() {
+		await wellData.saveModuleComputed('qaqc-rhob-recon', 'Reconstructed RHOB Saved ✓');
+	}
+
+	const RHOB_RECON_CURVES = ['RHOB_DEN_CORR', 'RHOB_SYN', 'DEN_CORR_FLAG'];
+
+	async function revertBadholeRhobReconstruct() {
+		const present = RHOB_RECON_CURVES.filter((c) => Boolean(wellData.curves[c]));
+		if (present.length > 0) {
+			const persist = !wellData.hasPendingComputed('qaqc-rhob-recon');
+			await wellData.clearCalculatedCurves({
+				scope: 'full',
+				curves: present,
+				persist
+			});
+		}
+		rhobReconSummary = null;
+	}
+
 	async function runEnvCorrections(persist: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
 		const selectionIndices = wellData.getBrushedCalculationIndices();
@@ -3292,6 +3435,282 @@
 						disabled={wellData.isCalculating || wellData.isSaving}
 						onclick={revertBadholeFlagging}
 						title="Clear BADHOLE, BS, and DCALI curves from this well"
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-slate-100 disabled:opacity-50"
+					>
+						Reset
+					</button>
+				{/if}
+			</div>
+		</ParameterSection>
+
+		<ParameterSection
+			title="Badhole RHOB Reconstruction"
+			badge={activeRhobReconStats.present && activeRhobReconStats.count > 0
+				? `${activeRhobReconStats.count} pts (${fmtNum(activeRhobReconStats.pct, 1)}%)`
+				: rhobReconSummary
+					? `${rhobReconSummary.method_used} · ${rhobReconSummary.reconstructed_count} pts`
+					: 'RHOB Repair'}
+			defaultOpen={false}
+		>
+			<div
+				class="mb-1.5 rounded-xs bg-[var(--bg-subtle)] px-2 py-1 text-[10px] leading-snug text-[var(--text-secondary)]"
+			>
+				Reconstructs washout-corrupted <span class="mono-num font-semibold">RHOB</span> only inside
+				flagged <span class="mono-num font-semibold">BADHOLE</span> (excluding coal) into
+				<span class="mono-num font-semibold">RHOB_DEN_CORR</span> + continuous
+				<span class="mono-num font-semibold">RHOB_SYN</span> for blind good-hole QC. Leaves
+				<span class="mono-num font-semibold">RHOB_HC</span> untouched so HC Correction and badhole
+				repair run cleanly together.
+			</div>
+
+			<div
+				class="mb-1.5 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]"
+			>
+				<div class="flex items-center gap-1.5">
+					<span
+						class="inline-block h-2 w-2 rounded-full {activeRhobReconStats.count > 0
+							? 'bg-amber-600'
+							: activeBadholeStats.count > 0
+								? 'bg-red-500'
+								: 'bg-slate-300'}"
+					></span>
+					{#if activeRhobReconStats.present}
+						<span>
+							Reconstructed: <strong class="mono-num text-amber-800">{activeRhobReconStats.count}</strong>
+							/ {activeBadholeStats.count} badhole pts
+						</span>
+					{:else if activeBadholeStats.count > 0}
+						<span>
+							<strong class="mono-num text-red-700">{activeBadholeStats.count}</strong> badhole pts ready
+						</span>
+					{:else}
+						<span class="text-[var(--text-muted)]">Flag BADHOLE above first (or auto-detect)</span>
+					{/if}
+				</div>
+				<button
+					type="button"
+					onclick={() => (workbench.singleWellStep = 'litho-poro')}
+					class="text-[10px] font-semibold text-blue-700 hover:underline"
+				>
+					Litho/Poro →
+				</button>
+			</div>
+
+			<div class="grid grid-cols-[1fr_148px] items-center gap-x-2 py-0.5">
+				<span class="text-xs font-medium text-[var(--text-primary)]">Method</span>
+				<select
+					bind:value={workbench.badholeRhobParams.method}
+					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+				>
+					<option value="auto">Auto (Ridge → Gardner → N-GR)</option>
+					<option value="multivariate">Good-Hole Ridge (Multivariate)</option>
+					<option value="gardner" disabled={!hasSonicForRecon}>
+						Calibrated Gardner (Sonic{hasSonicForRecon ? '' : ' — No DTC'})
+					</option>
+					<option value="den_correction">NPHI + VSH_GR (den_correction)</option>
+				</select>
+			</div>
+
+			{#if workbench.badholeRhobParams.method === 'auto' || workbench.badholeRhobParams.method === 'multivariate'}
+				<div class="my-1 flex flex-wrap items-center gap-1 text-[9.5px] text-[var(--text-secondary)]">
+					<span>Available washout-tolerant inputs:</span>
+					<span
+						class="rounded-xs px-1 py-0.5 mono-num font-semibold {hasSonicForRecon
+							? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+							: 'bg-slate-100 text-slate-500'}"
+					>
+						DTC {hasSonicForRecon ? '✓' : '—'}
+					</span>
+					<span
+						class="rounded-xs px-1 py-0.5 mono-num font-semibold {hasRtForRecon
+							? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+							: 'bg-slate-100 text-slate-500'}"
+					>
+						RT {hasRtForRecon ? '✓' : '—'}
+					</span>
+				</div>
+				<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+					<input
+						type="checkbox"
+						bind:checked={workbench.badholeRhobParams.includeNphi}
+						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+					/>
+					<span>Include NPHI in Ridge predictors (off avoids washout NPHI bias)</span>
+				</label>
+				<NumericScrubber
+					label="Ridge regularization (α)"
+					bind:value={workbench.badholeRhobParams.ridgeAlpha}
+					min={0.05}
+					max={50.0}
+					step={0.1}
+					decimals={2}
+				/>
+			{/if}
+
+			{#if workbench.badholeRhobParams.method === 'den_correction'}
+				<div
+					class="my-1 rounded-xs border border-amber-200 bg-amber-50/75 px-2 py-1 text-[10px] leading-snug text-amber-950"
+				>
+					Assumes water-filled <span class="mono-num">NPHI</span>. Avoid in washed-out gas/light-oil
+					sands or severe washouts where <span class="mono-num">NPHI</span> is borehole-inflated.
+				</div>
+				<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+					<input
+						type="checkbox"
+						bind:checked={workbench.badholeRhobParams.syncEndpoints}
+						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+					/>
+					<span>Sync ρma, ΦN,sh &amp; ΦD,sh with Litho Endpoints</span>
+				</label>
+				{#if !workbench.badholeRhobParams.syncEndpoints}
+					<NumericScrubber
+						label="Matrix Density (ρma)"
+						bind:value={workbench.badholeRhobParams.rhoMa}
+						unit="g/cc"
+						min={2.55}
+						max={2.90}
+						step={0.01}
+					/>
+					<NumericScrubber
+						label="Shale Neutron (ΦN,sh)"
+						bind:value={workbench.badholeRhobParams.phinSh}
+						unit="v/v"
+						min={0.15}
+						max={0.55}
+						step={0.01}
+					/>
+					<NumericScrubber
+						label="Shale Density Poro (ΦD,sh)"
+						bind:value={workbench.badholeRhobParams.phidSh}
+						unit="v/v"
+						min={-0.05}
+						max={0.25}
+						step={0.005}
+						decimals={3}
+					/>
+					<NumericScrubber
+						label="Water Density (ρw)"
+						bind:value={workbench.badholeRhobParams.rhoWater}
+						unit="g/cc"
+						min={0.90}
+						max={1.25}
+						step={0.01}
+					/>
+				{/if}
+			{/if}
+
+			<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+				<input
+					type="checkbox"
+					bind:checked={workbench.badholeRhobParams.excludeCoal}
+					class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+				/>
+				<span>Protect coal seams from washout overwrite</span>
+			</label>
+
+			{#if rhobReconSummary}
+				{@const rmseVal = rhobReconSummary.good_hole_rmse}
+				{@const r2Val = rhobReconSummary.good_hole_r2}
+				<div class="mt-1.5 space-y-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5 text-[10px]">
+					<div class="flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]">
+						<span>
+							Used: <strong class="text-[var(--text-primary)]">{rhobReconSummary.method_used}</strong>
+							({rhobReconSummary.predictors_used.join(', ')})
+						</span>
+						<span class="mono-num text-[var(--text-muted)]">
+							{rhobReconSummary.good_hole_count} good-hole pts
+						</span>
+					</div>
+					<div class="grid grid-cols-4 gap-1 text-center">
+						<div class="rounded-xs bg-[var(--bg-app)] p-1">
+							<div class="text-[9px] text-[var(--text-muted)]">Blind RMSE</div>
+							<div
+								class="mono-num font-bold {rmseVal === null
+									? 'text-slate-500'
+									: rmseVal <= 0.06
+										? 'text-emerald-700'
+										: rmseVal <= 0.12
+											? 'text-amber-700'
+											: 'text-red-700'}"
+							>
+								{rmseVal !== null ? `${fmtNum(rmseVal, 3)}` : '—'}
+							</div>
+						</div>
+						<div class="rounded-xs bg-[var(--bg-app)] p-1">
+							<div class="text-[9px] text-[var(--text-muted)]">Blind R²</div>
+							<div
+								class="mono-num font-bold {r2Val === null
+									? 'text-slate-500'
+									: r2Val >= 0.6
+										? 'text-emerald-700'
+										: r2Val >= 0.3
+											? 'text-amber-700'
+											: 'text-red-700'}"
+							>
+								{r2Val !== null ? fmtNum(r2Val, 2) : '—'}
+							</div>
+						</div>
+						<div class="rounded-xs bg-[var(--bg-app)] p-1">
+							<div class="text-[9px] text-[var(--text-muted)]">Reconstructed</div>
+							<div class="mono-num font-bold text-amber-800">
+								{rhobReconSummary.reconstructed_count}
+							</div>
+						</div>
+						<div class="rounded-xs bg-[var(--bg-app)] p-1">
+							<div class="text-[9px] text-[var(--text-muted)]">Mean Δρb</div>
+							<div class="mono-num font-bold text-blue-800">
+								{rhobReconSummary.mean_drhob >= 0 ? '+' : ''}{fmtNum(rhobReconSummary.mean_drhob, 2)}
+							</div>
+						</div>
+					</div>
+					{#if rhobReconSummary.gardner_a != null && rhobReconSummary.gardner_b != null}
+						<div class="text-[9.5px] text-[var(--text-secondary)] mono-num">
+							Gardner ({rhobReconSummary.gardner_calibrated ? 'local fit' : 'default'}): ρb = {fmtNum(rhobReconSummary.gardner_a, 4)} · Vp^{fmtNum(rhobReconSummary.gardner_b, 3)}
+						</div>
+					{/if}
+					{#if rhobReconSummary.warnings?.length > 0}
+						<div class="space-y-1">
+							{#each rhobReconSummary.warnings as warn}
+								<div class="rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[9.5px] leading-snug text-amber-950">
+									⚠️ {warn}
+								</div>
+							{/each}
+						</div>
+					{/if}
+				</div>
+			{/if}
+
+			<div class="mt-1.5 flex gap-1.5">
+				<button
+					type="button"
+					disabled={wellData.isCalculating || wellData.isSaving}
+					onclick={() => runBadholeRhobReconstruct(false)}
+					class="h-7 flex-1 rounded-sm bg-amber-600 px-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+				>
+					{wellData.isCalculating ? 'Reconstructing...' : 'Reconstruct RHOB'}
+				</button>
+				<button
+					type="button"
+					disabled={wellData.isCalculating ||
+						wellData.isSaving ||
+						!wellData.hasPendingComputed('qaqc-rhob-recon')}
+					onclick={saveBadholeRhobReconstruct}
+					title={wellData.hasPendingComputed('qaqc-rhob-recon')
+						? wellData.getPendingSaveTooltip(
+								'qaqc-rhob-recon',
+								'Save RHOB_DEN_CORR, RHOB_SYN, and DEN_CORR_FLAG to the well'
+							)
+						: 'Click Reconstruct RHOB first to preview before saving'}
+					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
+				>
+					{wellData.isSaving ? 'Saving...' : 'Save'}
+				</button>
+				{#if activeRhobReconStats.present || wellData.hasPendingComputed('qaqc-rhob-recon')}
+					<button
+						type="button"
+						disabled={wellData.isCalculating || wellData.isSaving}
+						onclick={revertBadholeRhobReconstruct}
+						title="Clear RHOB_DEN_CORR, RHOB_SYN, and DEN_CORR_FLAG from this well"
 						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-slate-100 disabled:opacity-50"
 					>
 						Reset

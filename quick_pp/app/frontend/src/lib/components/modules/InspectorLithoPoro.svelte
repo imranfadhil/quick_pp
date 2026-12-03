@@ -187,21 +187,30 @@
 		}[];
 	} | null>(null);
 
-	let denSummary = $state<{
-		scope: string;
-		sync_endpoints: boolean;
-		corrected_count: number;
+	let badholeRhobSummary = $state<{
+		source?: string;
+		method_requested: string;
+		method_used: string;
+		predictors_used: string[];
+		reconstructed_count: number;
+		badhole_count: number;
 		valid_count: number;
-		corrected_pct: number;
-		rho_ma: number;
-		phin_sh: number;
-		phid_sh: number;
-		gr_clean: number | null;
-		gr_clay: number | null;
-		mean_vsh_gr: number | null;
+		reconstructed_pct: number;
+		good_hole_count: number;
+		good_hole_rmse: number | null;
+		good_hole_mae: number | null;
+		good_hole_r2: number | null;
+		good_hole_bias: number | null;
 		mean_drhob: number;
 		mean_abs_drhob: number;
+		hc_risk_count: number;
+		nphi_washout_risk_count: number;
+		warnings: string[];
 	} | null>(null);
+
+	let hasQaqcRhobRecon = $derived(
+		Boolean(wellData.curves['RHOB_DEN_CORR'] && wellData.curves['DEN_CORR_FLAG'])
+	);
 
 	let mmSummary = $state<{
 		chi2_mean: number | null;
@@ -243,7 +252,7 @@
 	/** Visible indices paired with finite NPHI and RHOB in the active depth/zone filter. */
 	const activeLithoIndices = $derived.by(() => {
 		const indices = wellData.visibleIndices;
-		const useHc = workbench.lithoParams.logCorrectionMode !== 'none';
+		const useHc = workbench.lithoParams.logCorrectionMode === 'hc';
 		const nphi = (useHc ? wellData.curves['NPHI_HC'] : undefined) ?? wellData.curves['NPHI'];
 		const rhob = (useHc ? wellData.curves['RHOB_HC'] : undefined) ?? wellData.curves['RHOB'];
 		if (!nphi || !rhob) return indices;
@@ -357,10 +366,10 @@
 
 	const isSandstoneNphiScale = $derived(workbench.envCorrParams.nphiMatrixTo === 'sandstone');
 
-	function setLogCorrectionMode(mode: 'none' | 'hc' | 'den') {
+	function setLogCorrectionMode(mode: 'none' | 'hc') {
 		workbench.lithoParams.logCorrectionMode = mode;
-		workbench.lithoParams.enableHcCorrection = mode !== 'none';
-		workbench.lithoParams.useHcCorrected = mode !== 'none';
+		workbench.lithoParams.enableHcCorrection = mode === 'hc';
+		workbench.lithoParams.useHcCorrected = mode === 'hc';
 		executeLithoPoro(false);
 	}
 
@@ -462,11 +471,31 @@
 	});
 
 	const BADHOLE_TREATMENT_LABELS: Record<string, string> = {
-		vsh_gr: 'Litho from GR',
+		reconstruct: 'Reconstruct RHOB',
 		interpolate: 'Interpolate',
 		ignore: 'Ignore (NaN)',
 		none: 'Use Normally'
 	};
+
+	let activeOverrideCount = $derived.by(() => {
+		if (workbench.lithoParams.bypassManualOverrides) return 0;
+		return (workbench.lithoParams.manualOverrides ?? []).filter((o) => o.enabled !== false).length;
+	});
+
+	function selectFlaggedBadholeInLasso() {
+		const bh =
+			wellData.curves['BADHOLE'] ??
+			wellData.curves['BAD_HOLE'] ??
+			wellData.curves['BAD_HOLE_FLAG'];
+		if (!bh) return;
+		const flaggedIndices: number[] = [];
+		for (const idx of wellData.visibleIndices) {
+			if (Number.isFinite(bh[idx]) && bh[idx] >= 0.5) {
+				flaggedIndices.push(idx);
+			}
+		}
+		workbench.setBrushedIndices(flaggedIndices);
+	}
 
 	$effect(() => {
 		const pid = workbench.projectId ? String(workbench.projectId) : '';
@@ -668,7 +697,14 @@
 		wellData.isCalculating = true;
 		wellData.lastError = null;
 		const lp = workbench.lithoParams;
-		const useCorrected = lp.logCorrectionMode !== 'none';
+		if (lp.logCorrectionMode === 'den') {
+			// Migrate legacy 'den' logCorrectionMode cleanly into Badhole RHOB Reconstruction
+			lp.logCorrectionMode = 'none';
+		}
+		if ((lp.badholeTreatment as string) === 'vsh_gr' || (lp.badholeTreatment as string) === 'gr') {
+			lp.badholeTreatment = 'reconstruct';
+		}
+		const useCorrected = lp.logCorrectionMode === 'hc';
 		lp.enableHcCorrection = useCorrected;
 		lp.useHcCorrected = useCorrected;
 
@@ -696,7 +732,13 @@
 			coal_buffer_pts: Math.round(lp.coalBufferPts ?? 1),
 			coal_bridge_gap: Math.round(lp.coalBridgeGap ?? 2),
 			coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
+			coal_exclude_washout: lp.coalExcludeWashout ?? true,
+			coal_washout_dcali: lp.coalWashoutDcali ?? 2.5,
+			coal_gr_max: lp.coalUseGrGuard ? lp.coalGrMax : null,
 			badhole_treatment: lp.badholeTreatment,
+			badhole_rhob_method: lp.badholeRhobMethod,
+			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
+			use_qaqc_rhob_recon: lp.badholeRhobUseQaqc,
 			manual_overrides: activeOverrides
 		};
 		const gammaArgs = gammaParameters(lp);
@@ -743,9 +785,8 @@
 		};
 
 		try {
-			// 1. Mutually exclusive NPHI/RHOB Log Correction: HC Correction OR Density Correction
+			// 1. Optional Hydrocarbon Correction (independent of Badhole RHOB Reconstruction)
 			if (lp.logCorrectionMode === 'hc') {
-				denSummary = null;
 				const filt = resolveHcFiltrate();
 				const hcData = await postJson<any>(
 					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/hc_correction`,
@@ -795,51 +836,11 @@
 						hcSummary = (hcData as any).hc_summary;
 					}
 				}
-			} else if (lp.logCorrectionMode === 'den') {
-				hcSummary = null;
-				const denData = await postJson<any>(
-					`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/den_correction`,
-					{
-						dry_sand_point: activeMin1Point,
-						dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
-						rho_water: lp.rhoWater,
-						sync_endpoints: lp.denCorrSyncEndpoints,
-						rho_ma: lp.denCorrRhoMa,
-						phin_sh: lp.denCorrPhinSh,
-						phid_sh: lp.denCorrPhidSh,
-						scope: lp.denCorrScope,
-						vsh_mismatch_threshold: lp.denCorrMismatchThreshold,
-						gr_clean: lp.gammaSource === 'gr' ? lp.grClean : lp.gammaClean,
-						gr_clay: lp.gammaSource === 'gr' ? lp.grClay : lp.gammaShale,
-						...gammaArgs,
-						enable_coal_flagging: lp.enableCoalFlagging,
-						coal_rhob_max: lp.coalRhobMax,
-						coal_nphi_min: lp.coalNphiMin,
-						coal_window_size: Math.round(lp.coalWindowSize),
-						coal_trend_factor: lp.coalTrendFactor,
-						coal_buffer_pts: Math.round(lp.coalBufferPts ?? 1),
-						coal_bridge_gap: Math.round(lp.coalBridgeGap ?? 2),
-						coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
-						...filterArgs
-					}
-				);
-				if (runId !== lithoPoroRunId) return;
-				if (denData?.data) Object.assign(batchedCurves, denData.data);
-				if (denData?.stats) Object.assign(batchedStats, denData.stats);
-				if (denData?.den_summary) {
-					denSummary = denData.den_summary;
-				}
 			} else {
 				hcSummary = null;
-				denSummary = null;
 				const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
-				if (dept.length > 0) {
-					if (wellData.curves['HC_FLAG']) {
-						batchedCurves['HC_FLAG'] = new Array(dept.length).fill(0);
-					}
-					if (wellData.curves['DEN_CORR_FLAG']) {
-						batchedCurves['DEN_CORR_FLAG'] = new Array(dept.length).fill(0);
-					}
+				if (dept.length > 0 && wellData.curves['HC_FLAG']) {
+					batchedCurves['HC_FLAG'] = new Array(dept.length).fill(0);
 				}
 			}
 
@@ -900,6 +901,7 @@
 				} else {
 					carbSummary = null;
 				}
+				badholeRhobSummary = (lithData as any).badhole_rhob_summary ?? null;
 			}
 
 			// 3. Porosity Estimation
@@ -940,6 +942,9 @@
 				wellData.poroGrainDensityProvenance =
 					(poroData as any).grain_density_correlation ?? null;
 				vugSummary = lp.model === 'carbonate' ? ((poroData as any).vug_summary ?? null) : null;
+				if ((poroData as any).badhole_rhob_summary) {
+					badholeRhobSummary = (poroData as any).badhole_rhob_summary;
+				}
 			}
 
 			// 4. Optional Thomas-Stieber Laminated Shaly-Sand (clastic only; batched into same single merge)
@@ -2394,11 +2399,714 @@
 			</div>
 		</ParameterSection>
 
+		<ParameterSection
+			title="Coal Flagging"
+			badge={workbench.lithoParams.enableCoalFlagging ? 'Active' : 'Off'}
+			defaultOpen={false}
+		>
+			<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+				<input
+					type="checkbox"
+					bind:checked={workbench.lithoParams.enableCoalFlagging}
+					class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+				/>
+				<span>Enable Coal Flagging (VCOAL / Φ=0)</span>
+			</label>
+
+			{#if workbench.lithoParams.enableCoalFlagging}
+				<NumericScrubber
+					label="Max Bulk Density (RHOB)"
+					bind:value={workbench.lithoParams.coalRhobMax}
+					unit="g/cc"
+					min={1.2}
+					max={2.3}
+					step={0.02}
+					onrun={() => executeLithoPoro(false)}
+				/>
+				<NumericScrubber
+					label="Min Neutron (NPHI)"
+					bind:value={workbench.lithoParams.coalNphiMin}
+					unit="v/v"
+					min={0.15}
+					max={0.65}
+					step={0.01}
+					onrun={() => executeLithoPoro(false)}
+				/>
+				<NumericScrubber
+					label="Trend Deviation Factor"
+					bind:value={workbench.lithoParams.coalTrendFactor}
+					min={0.0}
+					max={0.25}
+					step={0.01}
+					decimals={2}
+					onrun={() => executeLithoPoro(false)}
+				/>
+				<NumericScrubber
+					label="Rolling Window"
+					bind:value={workbench.lithoParams.coalWindowSize}
+					unit="pts"
+					min={5}
+					max={101}
+					step={2}
+					decimals={0}
+					onrun={() => executeLithoPoro(false)}
+				/>
+				<NumericScrubber
+					label="Boundary Buffer"
+					bind:value={workbench.lithoParams.coalBufferPts}
+					unit="pts"
+					min={0}
+					max={5}
+					step={1}
+					decimals={0}
+					onrun={() => executeLithoPoro(false)}
+				/>
+				<NumericScrubber
+					label="Gap Bridging"
+					bind:value={workbench.lithoParams.coalBridgeGap}
+					unit="pts"
+					min={0}
+					max={6}
+					step={1}
+					decimals={0}
+					onrun={() => executeLithoPoro(false)}
+				/>
+				<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+					<input
+						type="checkbox"
+						bind:checked={workbench.lithoParams.coalAdaptiveShoulder}
+						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						onchange={() => executeLithoPoro(false)}
+					/>
+					<span>Adaptive Shoulder Recovery</span>
+				</label>
+				<div class="mt-1 space-y-1 border-t border-[var(--border-hairline)] pt-1.5">
+					<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+						<input
+							type="checkbox"
+							bind:checked={workbench.lithoParams.coalExcludeWashout}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+							onchange={() => executeLithoPoro(false)}
+						/>
+						<span>Exclude Caliper Washouts (DCALI Guard)</span>
+					</label>
+					{#if workbench.lithoParams.coalExcludeWashout}
+						<NumericScrubber
+							label="Washout DCALI Cutoff"
+							bind:value={workbench.lithoParams.coalWashoutDcali}
+							unit="in"
+							min={0.5}
+							max={10.0}
+							step={0.25}
+							decimals={2}
+							onrun={() => executeLithoPoro(false)}
+						/>
+					{/if}
+					<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+						<input
+							type="checkbox"
+							bind:checked={workbench.lithoParams.coalUseGrGuard}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+							onchange={() => executeLithoPoro(false)}
+						/>
+						<span>Exclude High-GR Shales (Max GR Guard)</span>
+					</label>
+					{#if workbench.lithoParams.coalUseGrGuard}
+						<NumericScrubber
+							label="Max GR for Coal"
+							bind:value={workbench.lithoParams.coalGrMax}
+							unit="gAPI"
+							min={30}
+							max={180}
+							step={5}
+							decimals={0}
+							onrun={() => executeLithoPoro(false)}
+						/>
+					{/if}
+				</div>
+			{/if}
+		</ParameterSection>
+
+		<ParameterSection
+			title="Manual Overrides (Coal & Badhole)"
+			badge={(workbench.lithoParams.manualOverrides?.length ?? 0) > 0
+				? workbench.lithoParams.bypassManualOverrides
+					? `Bypassed (${workbench.lithoParams.manualOverrides?.length ?? 0})`
+					: `${(workbench.lithoParams.manualOverrides ?? []).filter((o) => o.enabled !== false).length} Active`
+				: 'None'}
+			defaultOpen={(workbench.lithoParams.manualOverrides?.length ?? 0) > 0}
+		>
+			<div class="space-y-2">
+				{#if brushedDepthBounds}
+					<div
+						class="flex items-center justify-between rounded-xs border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 text-[9.5px] text-indigo-900"
+					>
+						<span class="font-medium">
+							Brushed interval active:
+							<span class="mono-num font-semibold">
+								{depthFromMeters(brushedDepthBounds.min, depthDisplay.unit).toFixed(1)}–{depthFromMeters(
+									brushedDepthBounds.max,
+									depthDisplay.unit
+								).toFixed(1)}
+								{depthDisplay.unit}
+							</span>
+						</span>
+						<span class="text-[9px] text-indigo-700">Quick actions apply here</span>
+					</div>
+				{/if}
+
+				<!-- Quick Actions Toolbar -->
+				<div class="flex flex-wrap items-center gap-1">
+					<button
+						type="button"
+						onclick={() => addManualOverride({ coalMode: 'flag', badholeMode: 'keep' })}
+						title="Flag interval as Coal (VCOAL=1, other minerals=0, PHIT=0)"
+						class="rounded-xs border border-slate-700 bg-slate-800 px-2 py-1 text-[10.5px] font-semibold text-white hover:bg-slate-900"
+					>
+						+ Flag Coal
+					</button>
+
+					<button
+						type="button"
+						onclick={() => addManualOverride({ coalMode: 'clear', badholeMode: 'keep' })}
+						title="Clear / prevent coal flagging across interval"
+						class="rounded-xs border border-slate-300 bg-slate-100 px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-200"
+					>
+						+ Clear Coal
+					</button>
+
+					<button
+						type="button"
+						onclick={() => addManualOverride({ coalMode: 'keep', badholeMode: 'flag' })}
+						title="Flag interval as Badhole / Washout"
+						class="rounded-xs border border-red-300 bg-red-50/80 px-2 py-1 text-[10.5px] font-semibold text-red-800 hover:bg-red-100/80"
+					>
+						+ Flag Badhole
+					</button>
+
+					<button
+						type="button"
+						onclick={() => addManualOverride({ coalMode: 'keep', badholeMode: 'clear' })}
+						title="Clear / force good hole across interval"
+						class="rounded-xs border border-emerald-300 bg-emerald-50/80 px-2 py-1 text-[10.5px] font-medium text-emerald-800 hover:bg-emerald-100/80"
+					>
+						+ Clear Badhole
+					</button>
+
+					<button
+						type="button"
+						onclick={() => addManualOverride()}
+						title="Add a new custom depth interval override"
+						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-focus)]"
+					>
+						+ Add Interval
+					</button>
+
+					{#if (workbench.lithoParams.manualOverrides?.length ?? 0) > 0}
+						<button
+							type="button"
+							onclick={() => {
+								workbench.lithoParams.bypassManualOverrides =
+									!workbench.lithoParams.bypassManualOverrides;
+								syncOverridesToWell(workbench.lithoParams.manualOverrides ?? []);
+								executeLithoPoro(false);
+							}}
+							title={workbench.lithoParams.bypassManualOverrides
+								? 'Manual overrides are bypassed (turned off). Click to re-enable.'
+								: 'Temporarily turn off all manual overrides without deleting them'}
+							class="rounded-xs border px-2 py-1 text-[10px] font-semibold transition-colors {workbench
+								.lithoParams.bypassManualOverrides
+								? 'border-amber-400 bg-amber-100 text-amber-900'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						>
+							{workbench.lithoParams.bypassManualOverrides ? '○ Overrides Off' : '✓ Overrides On'}
+						</button>
+						{#if confirmClearOverrides}
+							<span class="ml-auto inline-flex items-center gap-1">
+								<button
+									type="button"
+									onclick={clearAllOverrides}
+									class="rounded-xs border border-red-400 bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-red-700"
+								>
+									Confirm Clear?
+								</button>
+								<button
+									type="button"
+									onclick={() => (confirmClearOverrides = false)}
+									title="Cancel"
+									class="rounded-xs px-1 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+								>
+									✕
+								</button>
+							</span>
+						{:else}
+							<button
+								type="button"
+								onclick={armConfirmClearOverrides}
+								title="Clear all manual overrides"
+								class="ml-auto text-[10px] font-medium text-red-600 hover:underline"
+							>
+								Clear All
+							</button>
+						{/if}
+					{/if}
+				</div>
+
+				{#if workbench.lithoParams.bypassManualOverrides && (workbench.lithoParams.manualOverrides?.length ?? 0) > 0}
+					<div
+						class="rounded-xs border border-amber-300 bg-amber-50 px-2 py-1 text-[9.5px] font-medium text-amber-900"
+					>
+						Overrides are currently bypassed — click <strong>Overrides Off</strong> above to re-apply them.
+					</div>
+				{:else if lithoOverrideDiagnostics.overlapCount > 0 || lithoOverrideDiagnostics.outOfRangeCount > 0}
+					<div
+						class="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-xs border border-amber-300 bg-amber-50/80 px-2 py-1 text-[9.5px] text-amber-900"
+					>
+						{#if lithoOverrideDiagnostics.overlapCount > 0}
+							<span>
+								⚠ {lithoOverrideDiagnostics.overlapCount} overlapping intervals (lower/narrower row wins)
+							</span>
+						{/if}
+						{#if lithoOverrideDiagnostics.outOfRangeCount > 0}
+							<span>
+								⚠ {lithoOverrideDiagnostics.outOfRangeCount} outside well depth range
+							</span>
+						{/if}
+					</div>
+				{/if}
+
+				<!-- Overrides Table -->
+				{#if (workbench.lithoParams.manualOverrides?.length ?? 0) === 0}
+					<div
+						class="rounded-xs border border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] p-2 text-center text-[10.5px] text-[var(--text-muted)]"
+					>
+						No manual overrides applied. Use buttons above to flag or clear coal seams and badhole intervals.
+					</div>
+				{:else}
+					<div
+						bind:this={overrideTableContainer}
+						class="max-h-60 overflow-x-auto overflow-y-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] transition-opacity {workbench
+							.lithoParams.bypassManualOverrides
+							? 'opacity-50'
+							: ''}"
+					>
+						<table class="w-full border-collapse text-left text-[10px]">
+							<thead
+								class="sticky top-0 z-10 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] shadow-2xs"
+							>
+								<tr>
+									<th class="w-6 px-1.5 py-1 text-center">
+										<input
+											type="checkbox"
+											checked={allOverridesActive}
+											onchange={(e) =>
+												toggleAllOverrides(e.currentTarget.checked)}
+											title="Toggle all overrides"
+											class="rounded-2xs h-3 w-3 text-[var(--accent-primary)]"
+										/>
+									</th>
+									<th
+										class="px-1.5 py-1 font-semibold whitespace-nowrap"
+										title="Automatically sorted shallow to deep (broader intervals first, narrower sub-intervals win)"
+									>
+										↑ Depth ({depthDisplay.unit})
+									</th>
+									<th class="px-1 py-1 font-semibold whitespace-nowrap"
+										>Coal Action</th
+									>
+									<th class="px-1 py-1 font-semibold whitespace-nowrap"
+										>Badhole Action</th
+									>
+									<th
+										class="w-6 px-1 py-1 text-center font-semibold"
+										title="Notes">💬</th
+									>
+									<th
+										class="w-6 px-1 py-1 text-center font-semibold"
+										title="Delete">×</th
+									>
+								</tr>
+							</thead>
+							<tbody class="divide-y divide-[var(--border-hairline)]">
+								{#each workbench.lithoParams.manualOverrides ?? [] as ov (ov.id)}
+									{@const isOverlap = lithoOverrideDiagnostics.overlappingIds.has(ov.id)}
+									{@const isOutOfRange = lithoOverrideDiagnostics.outOfRangeIds.has(ov.id)}
+									{@const isCursorMatch = cursorLithoOverrideId === ov.id}
+									{@const isFlashed = recentlyMovedOverrideId === ov.id}
+									{@const zoneName = findZoneForInterval(ov.top, ov.bottom, wellData.tops)}
+									{@const thicknessLabel = formatIntervalThickness(ov.top, ov.bottom, depthDisplay.unit)}
+									<tr
+										data-override-id={ov.id}
+										class="transition-colors hover:bg-slate-500/5 {ov.enabled ===
+										false
+											? 'bg-slate-100/50 line-through opacity-50'
+											: isFlashed
+												? 'bg-amber-100/70'
+												: isCursorMatch
+													? 'bg-indigo-50/75 shadow-[inset_2px_0_0_#4f46e5]'
+													: 'bg-[var(--bg-surface)]'}"
+									>
+										<td class="px-1.5 py-1 text-center align-top">
+											<input
+												type="checkbox"
+												checked={ov.enabled !== false}
+												onchange={() => toggleManualOverride(ov.id)}
+												title="Enable/disable override"
+												class="rounded-2xs mt-0.5 h-3 w-3 text-[var(--accent-primary)]"
+											/>
+										</td>
+										<td class="px-1 py-1 whitespace-nowrap">
+											<div class="flex items-center gap-0.5">
+												<input
+													type="number"
+													step="0.5"
+													value={Number(
+														depthFromMeters(
+															ov.top,
+															depthDisplay.unit
+														).toFixed(2)
+													)}
+													onchange={(e) => {
+														const v = Number(e.currentTarget.value);
+														if (Number.isFinite(v)) {
+															updateManualOverride(ov.id, {
+																top: Number(
+																	depthToMeters(
+																		v,
+																		depthDisplay.unit
+																	).toFixed(3)
+																)
+															});
+														}
+													}}
+													title="Top Depth ({depthDisplay.unit})"
+													class="mono-num rounded-2xs h-5 w-14 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
+												/>
+												<span class="text-[9px] text-[var(--text-muted)]"
+													>-</span
+												>
+												<input
+													type="number"
+													step="0.5"
+													value={Number(
+														depthFromMeters(
+															ov.bottom,
+															depthDisplay.unit
+														).toFixed(2)
+													)}
+													onchange={(e) => {
+														const v = Number(e.currentTarget.value);
+														if (Number.isFinite(v)) {
+															updateManualOverride(ov.id, {
+																bottom: Number(
+																	depthToMeters(
+																		v,
+																		depthDisplay.unit
+																	).toFixed(3)
+																)
+															});
+														}
+													}}
+													title="Bottom Depth ({depthDisplay.unit})"
+													class="mono-num rounded-2xs h-5 w-14 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
+												/>
+												<button
+													type="button"
+													onclick={() => workbench.zoomToDepthInterval(ov.top, ov.bottom)}
+													title="Zoom well log to this interval"
+													class="rounded-2xs ml-0.5 px-0.5 text-[10px] leading-none text-[var(--text-muted)] hover:bg-indigo-100 hover:text-indigo-700"
+												>
+													⌖
+												</button>
+											</div>
+											<div class="mt-0.5 flex items-center gap-1 text-[8.5px] text-[var(--text-muted)]">
+												<span class="mono-num">{thicknessLabel}</span>
+												{#if zoneName}
+													<span class="max-w-[74px] truncate" title="Zone: {zoneName}">
+														· {zoneName}
+													</span>
+												{/if}
+												{#if isOverlap}
+													<span
+														class="rounded-2xs bg-amber-100 px-1 font-semibold text-amber-800"
+														title="Overlaps another enabled override — lower/narrower row takes precedence"
+													>
+														⚠ overlap
+													</span>
+												{/if}
+												{#if isOutOfRange}
+													<span
+														class="rounded-2xs bg-red-100 px-1 font-semibold text-red-700"
+														title="Interval falls outside the well's logged depth range"
+													>
+														⚠ range
+													</span>
+												{/if}
+											</div>
+										</td>
+										<td class="px-1 py-1 align-top">
+											<select
+												value={ov.coalMode ?? 'keep'}
+												onchange={(e) =>
+													updateManualOverride(ov.id, {
+														coalMode: e.currentTarget.value as any
+													})}
+												class="rounded-2xs h-5.5 w-full border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[9.5px] font-semibold text-[var(--text-primary)]"
+											>
+												<option value="keep">Keep (Auto)</option>
+												<option value="flag">⬛ Flag Coal</option>
+												<option value="clear">⚪ Clear (Not Coal)</option>
+											</select>
+										</td>
+										<td class="px-1 py-1 align-top">
+											<select
+												value={ov.badholeMode ?? 'keep'}
+												onchange={(e) =>
+													updateManualOverride(ov.id, {
+														badholeMode: e.currentTarget.value as any
+													})}
+												class="rounded-2xs h-5.5 w-full border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[9.5px] font-semibold text-[var(--text-primary)]"
+											>
+												<option value="keep">Keep (Auto)</option>
+												<option value="flag">🔴 Flag Badhole</option>
+												<option value="clear">🟢 Clear (Good Hole)</option>
+											</select>
+										</td>
+										<td class="px-1 py-1 text-center align-top">
+											<button
+												type="button"
+												onclick={() => toggleNoteRow(ov.id)}
+												title={ov.comment
+													? `Comment: ${ov.comment}`
+													: 'Add note/reason'}
+												class="rounded-2xs p-0.5 text-[10px] hover:bg-slate-200/60 {ov.comment
+													? 'font-bold text-indigo-600'
+													: 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'}"
+											>
+												{ov.comment ? '💬' : '✏️'}
+											</button>
+										</td>
+										<td class="px-1 py-1 text-center align-top">
+											<button
+												type="button"
+												onclick={() => removeManualOverride(ov.id)}
+												title="Delete override"
+												class="rounded-2xs p-0.5 text-xs font-bold text-[var(--text-muted)] hover:bg-red-50 hover:text-red-600"
+											>
+												×
+											</button>
+										</td>
+									</tr>
+									{#if expandedOverrideNotes[ov.id]}
+										<tr
+											class="border-b border-[var(--border-hairline)] bg-indigo-50/20"
+										>
+											<td colspan="6" class="px-2 py-1">
+												<div class="flex items-center gap-1.5 text-[9.5px]">
+													<span
+														class="font-medium text-[var(--text-muted)]"
+														>Reason:</span
+													>
+													<input
+														type="text"
+														placeholder="Optional comment/reason (e.g. false coal spike, caliper washout missed, core-verified seam)..."
+														value={ov.comment ?? ''}
+														onchange={(e) =>
+															updateManualOverride(
+																ov.id,
+																{ comment: e.currentTarget.value },
+																{ recompute: false }
+															)}
+														class="rounded-2xs h-5 flex-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[9.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
+													/>
+												</div>
+											</td>
+										</tr>
+									{/if}
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				{/if}
+			</div>
+		</ParameterSection>
+
+		<ParameterSection
+			title="Badhole Interval Treatment"
+			badge={badholeStats.present && badholeStats.count > 0
+				? `${badholeStats.count} pts · ${BADHOLE_TREATMENT_LABELS[workbench.lithoParams.badholeTreatment] ?? 'Active'}`
+				: BADHOLE_TREATMENT_LABELS[workbench.lithoParams.badholeTreatment] ?? 'Reconstruct RHOB'}
+			defaultOpen={badholeStats.count > 0}
+		>
+			<div class="mb-1.5 flex items-center justify-between gap-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px]">
+				<div class="flex flex-wrap items-center gap-1.5">
+					<span
+						class="inline-block h-2 w-2 rounded-full {badholeStats.count > 0
+							? 'bg-red-600'
+							: badholeStats.present
+								? 'bg-emerald-500'
+								: 'bg-slate-300'}"
+					></span>
+					{#if badholeStats.present}
+						<span class="text-[var(--text-primary)]">
+							BADHOLE: <strong class="mono-num text-red-700">{badholeStats.count}</strong> / {badholeStats.total} ({fmtNum(badholeStats.pct, 1)}%)
+						</span>
+					{:else}
+						<span class="text-[var(--text-muted)]">No BADHOLE flag curve yet</span>
+					{/if}
+					{#if activeOverrideCount > 0}
+						<span class="rounded-xs bg-indigo-100 px-1 py-0.25 text-[9px] font-semibold text-indigo-800">
+							{activeOverrideCount} override{activeOverrideCount === 1 ? '' : 's'}
+						</span>
+					{/if}
+				</div>
+				<div class="flex shrink-0 items-center gap-1.5">
+					{#if badholeStats.count > 0}
+						<button
+							type="button"
+							onclick={selectFlaggedBadholeInLasso}
+							title="Highlight all flagged badhole depths across log tracks and crossplot"
+							class="rounded-xs border border-red-200 bg-red-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-red-700 hover:bg-red-100"
+						>
+							Brush ({badholeStats.count})
+						</button>
+					{/if}
+					<button
+						type="button"
+						onclick={() => (workbench.singleWellStep = 'qaqc')}
+						class="text-[10px] font-semibold text-blue-700 hover:underline"
+					>
+						QAQC →
+					</button>
+				</div>
+			</div>
+
+			<div class="grid grid-cols-[1fr_148px] items-center gap-x-2 py-0.5">
+				<span class="text-xs font-medium text-[var(--text-primary)]">Badhole Action</span>
+				<select
+					bind:value={workbench.lithoParams.badholeTreatment}
+					onchange={() => executeLithoPoro(false)}
+					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+				>
+					<option value="reconstruct">Reconstruct RHOB (Badhole)</option>
+					<option value="interpolate">Interpolate Intervals</option>
+					<option value="ignore">Ignore / Nullify (Φ=0, Sw=1)</option>
+					<option value="none">Use Normally</option>
+				</select>
+			</div>
+
+			{#if workbench.lithoParams.badholeTreatment === 'reconstruct'}
+				<div class="mt-1.5 space-y-1.5 rounded-xs border border-amber-200 bg-amber-50/50 p-1.5">
+					{#if hasQaqcRhobRecon}
+						<label class="flex items-center gap-1.5 cursor-pointer text-[10.5px] font-medium text-amber-950">
+							<input
+								type="checkbox"
+								bind:checked={workbench.lithoParams.badholeRhobUseQaqc}
+								onchange={() => executeLithoPoro(false)}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-amber-600"
+							/>
+							<span>Reuse QAQC <span class="mono-num font-semibold">RHOB_DEN_CORR</span> curve</span>
+						</label>
+					{/if}
+
+					{#if !hasQaqcRhobRecon || !workbench.lithoParams.badholeRhobUseQaqc}
+						<div class="grid grid-cols-[1fr_140px] items-center gap-x-2">
+							<span class="text-[11px] font-medium text-[var(--text-primary)]">RHOB Method</span>
+							<select
+								bind:value={workbench.lithoParams.badholeRhobMethod}
+								onchange={() => executeLithoPoro(false)}
+								class="h-6.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[11px] font-medium text-[var(--text-primary)]"
+							>
+								<option value="auto">Auto (Ridge → Gardner → N-GR)</option>
+								<option value="multivariate">Good-Hole Ridge</option>
+								<option value="gardner" disabled={!hasSonicCurve}>
+									Calibrated Gardner{hasSonicCurve ? '' : ' (No DTC)'}
+								</option>
+								<option value="den_correction">NPHI + VSH_GR</option>
+							</select>
+						</div>
+
+						{#if workbench.lithoParams.badholeRhobMethod === 'auto' || workbench.lithoParams.badholeRhobMethod === 'multivariate'}
+							<label class="flex items-center gap-1.5 cursor-pointer text-[10px] font-medium text-[var(--text-secondary)]">
+								<input
+									type="checkbox"
+									bind:checked={workbench.lithoParams.badholeRhobIncludeNphi}
+									onchange={() => executeLithoPoro(false)}
+									class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-amber-600"
+								/>
+								<span>Include NPHI in Ridge predictors</span>
+							</label>
+						{/if}
+					{/if}
+
+					{#if badholeRhobSummary}
+						{@const rmseVal = badholeRhobSummary.good_hole_rmse}
+						{@const r2Val = badholeRhobSummary.good_hole_r2}
+						<div class="rounded-xs border border-amber-200/80 bg-[var(--bg-surface)] p-1.5 text-[9.5px]">
+							<div class="mb-1 flex items-center justify-between text-[var(--text-secondary)]">
+								<span>
+									{badholeRhobSummary.source === 'qaqc' ? 'QAQC Curve' : badholeRhobSummary.method_used}
+									{#if badholeRhobSummary.predictors_used?.length}
+										· <span class="mono-num">{badholeRhobSummary.predictors_used.join(', ')}</span>
+									{/if}
+								</span>
+								<span class="mono-num font-semibold text-amber-800">
+									{badholeRhobSummary.reconstructed_count} pts
+								</span>
+							</div>
+							<div class="grid grid-cols-3 gap-1 text-center">
+								<div class="rounded-xs bg-[var(--bg-app)] p-0.5">
+									<div class="text-[8.5px] text-[var(--text-muted)]">Blind RMSE</div>
+									<div class="mono-num font-bold {rmseVal === null ? 'text-slate-500' : rmseVal <= 0.06 ? 'text-emerald-700' : rmseVal <= 0.12 ? 'text-amber-700' : 'text-red-700'}">
+										{rmseVal !== null ? fmtNum(rmseVal, 3) : '—'}
+									</div>
+								</div>
+								<div class="rounded-xs bg-[var(--bg-app)] p-0.5">
+									<div class="text-[8.5px] text-[var(--text-muted)]">Blind R²</div>
+									<div class="mono-num font-bold {r2Val === null ? 'text-slate-500' : r2Val >= 0.6 ? 'text-emerald-700' : r2Val >= 0.3 ? 'text-amber-700' : 'text-red-700'}">
+										{r2Val !== null ? fmtNum(r2Val, 2) : '—'}
+									</div>
+								</div>
+								<div class="rounded-xs bg-[var(--bg-app)] p-0.5">
+									<div class="text-[8.5px] text-[var(--text-muted)]">Mean Δρb</div>
+									<div class="mono-num font-bold text-blue-800">
+										{badholeRhobSummary.mean_drhob >= 0 ? '+' : ''}{fmtNum(badholeRhobSummary.mean_drhob, 2)}
+									</div>
+								</div>
+							</div>
+							{#if badholeRhobSummary.warnings?.length > 0}
+								<div class="mt-1 space-y-0.5">
+									{#each badholeRhobSummary.warnings as warn}
+										<div class="rounded-xs border border-amber-300 bg-amber-50 px-1 py-0.5 text-[9px] leading-snug text-amber-950">
+											⚠️ {warn}
+										</div>
+									{/each}
+								</div>
+							{/if}
+						</div>
+					{/if}
+				</div>
+			{/if}
+
+			<div class="mt-1 rounded-xs bg-[var(--bg-subtle)] px-2 py-1 text-[10px] leading-snug text-[var(--text-secondary)]">
+				{#if workbench.lithoParams.badholeTreatment === 'reconstruct'}
+					Splices reconstructed <span class="mono-num font-semibold">RHOB_DEN_CORR</span> into flagged badhole intervals (excluding coal) <strong>before</strong> running Lithology and Porosity — honoring active fluid density, matrix endpoints, and HC Correction in good hole simultaneously.
+				{:else if workbench.lithoParams.badholeTreatment === 'interpolate'}
+					Linearly interpolates mineral volumes and porosity (<span class="mono-num">PHIT</span>, <span class="mono-num">PHIE</span>) across flagged washout intervals from adjacent good-hole depths.
+				{:else if workbench.lithoParams.badholeTreatment === 'ignore'}
+					Nullifies lithology volumes (<span class="mono-num">NaN</span>) and zeroes porosity (<span class="mono-num">PHIT</span>/<span class="mono-num">PHIE</span> = 0, emulating coal so <span class="mono-num">PERM</span> = 0.001 mD and <span class="mono-num">SWT</span> = 1) in flagged badhole intervals, excluding them from Core QC.
+				{:else}
+					Evaluates NPHI/RHOB normally without overriding washout intervals.
+				{/if}
+			</div>
+		</ParameterSection>
+
 		{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate'].includes(workbench.lithoParams.model) || (workbench.lithoParams.model !== 'vsh_bulk' && wellData.vshComparison.allGood.count > 0)}
 			{@const vStat = wellData.vshComparison.active}
 			<ParameterSection
 				title="Vshale Calibration (VSH_GR × VSH_DN)"
 				badge={vStat.rmse !== null ? `RMSE=${fmtNum(vStat.rmse, 3)} · n=${vStat.count}` : `n=${vStat.count}`}
+				defaultOpen={false}
 			>
 				{#if ['vsh_gr', 'ssc', 'sand_shale', 'vsh_nd', 'carbonate'].includes(workbench.lithoParams.model)}
 					<GammaSource onchange={() => {
@@ -2452,34 +3160,42 @@
 		{/if}
 
 		<ParameterSection
-			title="NPHI / RHOB Log Correction"
+			title="Hydrocarbon Correction"
 			badge={workbench.lithoParams.logCorrectionMode === 'hc'
 				? hcSummary
 					? `HC · ${hcSummary.hc_flagged_count} pts`
 					: `HC · ${gammaLabel(workbench.lithoParams)} (${fmtNum(gammaEndpoints(workbench.lithoParams).clean, 0)}–${fmtNum(gammaEndpoints(workbench.lithoParams).shale, 0)})`
-				: workbench.lithoParams.logCorrectionMode === 'den'
-					? denSummary
-						? `Den · ${denSummary.corrected_count} pts`
-						: `Den · ${gammaLabel(workbench.lithoParams)} (${fmtNum(gammaEndpoints(workbench.lithoParams).clean, 0)}–${fmtNum(gammaEndpoints(workbench.lithoParams).shale, 0)})`
-					: 'Off'}
+				: 'Off'}
+			defaultOpen={workbench.lithoParams.logCorrectionMode === 'hc'}
 		>
-			<div class="mb-1.5 grid grid-cols-3 gap-1">
+			{#if !badholeStats.present}
+				<div class="mb-1.5 flex items-center justify-between gap-1.5 rounded-xs border border-amber-200 bg-amber-50/75 px-2 py-1 text-[9.5px] leading-snug text-amber-950">
+					<span>
+						⚠️ No <span class="mono-num font-semibold">BADHOLE</span> curve flagged yet — unflagged washouts can mimic gas crossover and cause false HC shifts.
+					</span>
+					<button
+						type="button"
+						onclick={() => (workbench.singleWellStep = 'qaqc')}
+						class="shrink-0 rounded-xs border border-amber-300 bg-white px-1.5 py-0.5 font-semibold text-amber-900 hover:bg-amber-100"
+					>
+						QAQC →
+					</button>
+				</div>
+			{/if}
+			<div class="mb-1.5 grid grid-cols-2 gap-1">
 				{#each [
-					['none', 'Off', 'Use raw NPHI & RHOB logs without HC or density reconstruction'],
-					['hc', 'HC Correction', 'Shift HC-flagged (NPHI, RHOB) along fluid angle to match VSH_GR'],
-					['den', 'Density Corr', 'Reconstruct RHOB from NPHI and calibrated VSH_GR (den_correction)']
+					['none', 'Off', 'Use raw/conditioned NPHI & RHOB without hydrocarbon correction'],
+					['hc', 'HC Correction', 'Shift HC-flagged good-hole (NPHI, RHOB) for light hydrocarbon effects']
 				] as [mKey, mLbl, mTip]}
 					<button
 						type="button"
 						title={mTip}
-						onclick={() => setLogCorrectionMode(mKey as 'none' | 'hc' | 'den')}
+						onclick={() => setLogCorrectionMode(mKey as 'none' | 'hc')}
 						class="h-6 rounded-xs border px-1.5 text-[10.5px] font-semibold transition-colors {workbench.lithoParams.logCorrectionMode ===
 						mKey
 							? mKey === 'hc'
 								? 'border-emerald-700 bg-emerald-700 text-white'
-								: mKey === 'den'
-									? 'border-amber-600 bg-amber-600 text-white'
-									: 'border-slate-700 bg-slate-700 text-white'
+								: 'border-slate-700 bg-slate-700 text-white'
 							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
 					>
 						{mLbl}
@@ -2909,686 +3625,14 @@
 				>
 					Open NPHI–RHOB HC Correction QC Plot →
 				</button>
-			{:else if workbench.lithoParams.logCorrectionMode === 'den'}
-				<div class="my-1.5 rounded-xs border border-amber-200 bg-amber-50/75 px-2 py-1 text-[10px] leading-snug text-amber-950">
-					Reconstructs <span class="mono-num font-semibold">RHOB</span> from <span class="mono-num font-semibold">NPHI</span> and calibrated <span class="mono-num font-semibold">VSH_GR</span> (<span class="mono-num font-semibold">{fmtNum(workbench.lithoParams.grClean, 1)}–{fmtNum(workbench.lithoParams.grClay, 1)} gAPI</span>) via <span class="mono-num">ΦD = NPHI − (ΦN,sh − ΦD,sh)·VSH_GR</span>. Avoid in gas-excavated sands.
-				</div>
-
-				<div class="grid grid-cols-[1fr_148px] items-center gap-x-2 py-0.5">
-					<span class="text-xs font-medium text-[var(--text-primary)]">Correction Scope</span>
-					<select
-						bind:value={workbench.lithoParams.denCorrScope}
-						onchange={() => executeLithoPoro(false)}
-						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
-					>
-						<option value="vsh_mismatch">|ΔVsh| Mismatch &gt; Cutoff</option>
-						<option value="badhole_only">Badhole / Washout Only</option>
-						<option value="full">Whole Interval</option>
-					</select>
-				</div>
-
-				{#if workbench.lithoParams.denCorrScope === 'vsh_mismatch'}
-					<NumericScrubber
-						label="Min |VSH_DN − VSH_GR|"
-						bind:value={workbench.lithoParams.denCorrMismatchThreshold}
-						unit="v/v"
-						min={0.03}
-						max={0.45}
-						step={0.01}
-						decimals={2}
-						onrun={() => executeLithoPoro(false)}
-					/>
-				{/if}
-
-				<NumericScrubber
-					label="Water Density (ρw)"
-					bind:value={workbench.lithoParams.rhoWater}
-					unit="g/cc"
-					min={0.9}
-					max={1.25}
-					step={0.01}
-					onrun={() => executeLithoPoro(false)}
-				/>
-
-				<label class="mt-1 flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
-					<input
-						type="checkbox"
-						bind:checked={workbench.lithoParams.denCorrSyncEndpoints}
-						onchange={() => executeLithoPoro(false)}
-						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
-					/>
-					<span>Sync ρma, ΦN,sh &amp; ΦD,sh with Crossplot Endpoints (A &amp; C)</span>
-				</label>
-
-				{#if !workbench.lithoParams.denCorrSyncEndpoints}
-					<NumericScrubber
-						label="Matrix Density (ρma)"
-						bind:value={workbench.lithoParams.denCorrRhoMa}
-						unit="g/cc"
-						min={2.55}
-						max={2.85}
-						step={0.01}
-						onrun={() => executeLithoPoro(false)}
-					/>
-					<NumericScrubber
-						label="Shale Neutron (ΦN,sh)"
-						bind:value={workbench.lithoParams.denCorrPhinSh}
-						unit="v/v"
-						min={0.15}
-						max={0.55}
-						step={0.01}
-						onrun={() => executeLithoPoro(false)}
-					/>
-					<NumericScrubber
-						label="Shale Density Poro (ΦD,sh)"
-						bind:value={workbench.lithoParams.denCorrPhidSh}
-						unit="v/v"
-						min={-0.05}
-						max={0.25}
-						step={0.005}
-						decimals={3}
-						onrun={() => executeLithoPoro(false)}
-					/>
-				{/if}
-
-				{#if denSummary}
-					<div class="mt-1.5 rounded-sm border border-amber-200 bg-amber-50/50 p-1.5 text-[10px]">
-						<div class="grid grid-cols-4 gap-1 text-center">
-							<div>
-								<div class="text-[var(--text-muted)]">Reconstructed</div>
-								<div class="mono-num font-bold text-slate-800">
-									{denSummary.corrected_count} ({fmtNum(denSummary.corrected_pct, 1)}%)
-								</div>
-							</div>
-							<div>
-								<div class="text-[var(--text-muted)]">Eff. ρma / ΦN,sh</div>
-								<div class="mono-num font-bold text-slate-800">
-									{fmtNum(denSummary.rho_ma, 2)} / {fmtNum(denSummary.phin_sh, 2)}
-								</div>
-							</div>
-							<div>
-								<div class="text-[var(--text-muted)]">Mean Vsh,GR</div>
-								<div class="mono-num font-bold text-amber-900">
-									{denSummary.mean_vsh_gr !== null ? fmtNum(denSummary.mean_vsh_gr, 3) : '—'}
-								</div>
-							</div>
-							<div>
-								<div class="text-[var(--text-muted)]">Mean Δρb / |Δρb|</div>
-								<div class="mono-num font-bold text-blue-800">
-									{denSummary.mean_drhob >= 0 ? '+' : ''}{fmtNum(denSummary.mean_drhob, 2)} / {fmtNum(denSummary.mean_abs_drhob, 2)}
-								</div>
-							</div>
-						</div>
-					</div>
-				{/if}
-				<button
-					type="button"
-					onclick={() => {
-						workbench.crossplotTemplateOverride = 'hc-corr-qc';
-						if (
-							workbench.rightPaneTab === 'grid' ||
-							workbench.rightPaneTab === 'missing'
-						) {
-							workbench.rightPaneTab = 'split';
-						}
-					}}
-					title="Open the NPHI–RHOB Log Correction QC plot in the right pane"
-					class="mt-1.5 h-6 w-full rounded-xs border border-amber-200 bg-amber-50/80 px-2 text-[10.5px] font-semibold text-amber-900 hover:bg-amber-100"
-				>
-					Open NPHI–RHOB Correction QC Plot →
-				</button>
 			{/if}
-		</ParameterSection>
-
-		<ParameterSection
-			title="Coal Flagging"
-			badge={workbench.lithoParams.enableCoalFlagging ? 'Active' : 'Off'}
-		>
-			<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
-				<input
-					type="checkbox"
-					bind:checked={workbench.lithoParams.enableCoalFlagging}
-					class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
-				/>
-				<span>Enable Coal Flagging (VCOAL / Φ=0)</span>
-			</label>
-
-			{#if workbench.lithoParams.enableCoalFlagging}
-				<NumericScrubber
-					label="Max Bulk Density (RHOB)"
-					bind:value={workbench.lithoParams.coalRhobMax}
-					unit="g/cc"
-					min={1.2}
-					max={2.3}
-					step={0.02}
-					onrun={() => executeLithoPoro(false)}
-				/>
-				<NumericScrubber
-					label="Min Neutron (NPHI)"
-					bind:value={workbench.lithoParams.coalNphiMin}
-					unit="v/v"
-					min={0.15}
-					max={0.65}
-					step={0.01}
-					onrun={() => executeLithoPoro(false)}
-				/>
-				<NumericScrubber
-					label="Trend Deviation Factor"
-					bind:value={workbench.lithoParams.coalTrendFactor}
-					min={0.0}
-					max={0.25}
-					step={0.01}
-					decimals={2}
-					onrun={() => executeLithoPoro(false)}
-				/>
-				<NumericScrubber
-					label="Rolling Window"
-					bind:value={workbench.lithoParams.coalWindowSize}
-					unit="pts"
-					min={5}
-					max={101}
-					step={2}
-					decimals={0}
-					onrun={() => executeLithoPoro(false)}
-				/>
-				<NumericScrubber
-					label="Boundary Buffer"
-					bind:value={workbench.lithoParams.coalBufferPts}
-					unit="pts"
-					min={0}
-					max={5}
-					step={1}
-					decimals={0}
-					onrun={() => executeLithoPoro(false)}
-				/>
-				<NumericScrubber
-					label="Gap Bridging"
-					bind:value={workbench.lithoParams.coalBridgeGap}
-					unit="pts"
-					min={0}
-					max={6}
-					step={1}
-					decimals={0}
-					onrun={() => executeLithoPoro(false)}
-				/>
-				<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
-					<input
-						type="checkbox"
-						bind:checked={workbench.lithoParams.coalAdaptiveShoulder}
-						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
-						onchange={() => executeLithoPoro(false)}
-					/>
-					<span>Adaptive Shoulder Recovery</span>
-				</label>
-			{/if}
-		</ParameterSection>
-
-		<ParameterSection
-			title="Badhole Interval Treatment"
-			badge={badholeStats.present && badholeStats.count > 0
-				? `${badholeStats.count} pts · ${BADHOLE_TREATMENT_LABELS[workbench.lithoParams.badholeTreatment] ?? 'Active'}`
-				: BADHOLE_TREATMENT_LABELS[workbench.lithoParams.badholeTreatment] ?? 'GR Fallback'}
-		>
-			<div class="mb-1.5 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px]">
-				<div class="flex items-center gap-1.5">
-					<span
-						class="inline-block h-2 w-2 rounded-full {badholeStats.count > 0
-							? 'bg-red-600'
-							: badholeStats.present
-								? 'bg-emerald-500'
-								: 'bg-slate-300'}"
-					></span>
-					{#if badholeStats.present}
-						<span class="text-[var(--text-primary)]">
-							BADHOLE: <strong class="mono-num text-red-700">{badholeStats.count}</strong> / {badholeStats.total} ({fmtNum(badholeStats.pct, 1)}%)
-						</span>
-					{:else}
-						<span class="text-[var(--text-muted)]">No BADHOLE flag curve yet</span>
-					{/if}
-				</div>
-				<button
-					type="button"
-					onclick={() => (workbench.singleWellStep = 'qaqc')}
-					class="text-[10px] font-semibold text-blue-700 hover:underline"
-				>
-					Configure in QAQC →
-				</button>
-			</div>
-
-			<div class="grid grid-cols-[1fr_148px] items-center gap-x-2 py-0.5">
-				<span class="text-xs font-medium text-[var(--text-primary)]">Badhole Action</span>
-				<select
-					bind:value={workbench.lithoParams.badholeTreatment}
-					onchange={() => executeLithoPoro(false)}
-					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
-				>
-					<option value="vsh_gr">Lithology from GR</option>
-					<option value="interpolate">Interpolate Intervals</option>
-					<option value="ignore">Ignore / Nullify (Φ=0, Sw=1)</option>
-					<option value="none">Use Normally</option>
-				</select>
-			</div>
-
-			<div class="mt-1 rounded-xs bg-[var(--bg-subtle)] px-2 py-1 text-[10px] leading-snug text-[var(--text-secondary)]">
-				{#if workbench.lithoParams.badholeTreatment === 'vsh_gr'}
-					Uses <strong>Vsh from GR</strong> (<span class="mono-num">VCLAY</span>, <span class="mono-num">VSAND = 1 − VCLAY</span>) and reconstructs washout-affected <span class="mono-num">RHOB</span> / <span class="mono-num">PHIT</span> from GR &amp; NPHI in flagged badhole intervals.
-				{:else if workbench.lithoParams.badholeTreatment === 'interpolate'}
-					Linearly interpolates mineral volumes and porosity (<span class="mono-num">PHIT</span>, <span class="mono-num">PHIE</span>) across flagged washout intervals from adjacent good-hole depths.
-				{:else if workbench.lithoParams.badholeTreatment === 'ignore'}
-					Nullifies lithology volumes (<span class="mono-num">NaN</span>) and zeroes porosity (<span class="mono-num">PHIT</span>/<span class="mono-num">PHIE</span> = 0, emulating coal so <span class="mono-num">PERM</span> = 0.001 mD and <span class="mono-num">SWT</span> = 1) in flagged badhole intervals, excluding them from Core QC.
-				{:else}
-					Evaluates NPHI/RHOB normally without overriding washout intervals.
-				{/if}
-			</div>
-		</ParameterSection>
-
-		<ParameterSection
-			title="Manual Overrides (Coal & Badhole)"
-			badge={(workbench.lithoParams.manualOverrides?.length ?? 0) > 0
-				? workbench.lithoParams.bypassManualOverrides
-					? `Bypassed (${workbench.lithoParams.manualOverrides?.length ?? 0})`
-					: `${(workbench.lithoParams.manualOverrides ?? []).filter((o) => o.enabled !== false).length} Active`
-				: 'None'}
-		>
-			<div class="space-y-2">
-				{#if brushedDepthBounds}
-					<div
-						class="flex items-center justify-between rounded-xs border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 text-[9.5px] text-indigo-900"
-					>
-						<span class="font-medium">
-							Brushed interval active:
-							<span class="mono-num font-semibold">
-								{depthFromMeters(brushedDepthBounds.min, depthDisplay.unit).toFixed(1)}–{depthFromMeters(
-									brushedDepthBounds.max,
-									depthDisplay.unit
-								).toFixed(1)}
-								{depthDisplay.unit}
-							</span>
-						</span>
-						<span class="text-[9px] text-indigo-700">Quick actions apply here</span>
-					</div>
-				{/if}
-
-				<!-- Quick Actions Toolbar -->
-				<div class="flex flex-wrap items-center gap-1">
-					<button
-						type="button"
-						onclick={() => addManualOverride({ coalMode: 'flag', badholeMode: 'keep' })}
-						title="Flag interval as Coal (VCOAL=1, other minerals=0, PHIT=0)"
-						class="rounded-xs border border-slate-700 bg-slate-800 px-2 py-1 text-[10.5px] font-semibold text-white hover:bg-slate-900"
-					>
-						+ Flag Coal
-					</button>
-
-					<button
-						type="button"
-						onclick={() => addManualOverride({ coalMode: 'clear', badholeMode: 'keep' })}
-						title="Clear / prevent coal flagging across interval"
-						class="rounded-xs border border-slate-300 bg-slate-100 px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-200"
-					>
-						+ Clear Coal
-					</button>
-
-					<button
-						type="button"
-						onclick={() => addManualOverride({ coalMode: 'keep', badholeMode: 'flag' })}
-						title="Flag interval as Badhole / Washout"
-						class="rounded-xs border border-red-300 bg-red-50/80 px-2 py-1 text-[10.5px] font-semibold text-red-800 hover:bg-red-100/80"
-					>
-						+ Flag Badhole
-					</button>
-
-					<button
-						type="button"
-						onclick={() => addManualOverride({ coalMode: 'keep', badholeMode: 'clear' })}
-						title="Clear / force good hole across interval"
-						class="rounded-xs border border-emerald-300 bg-emerald-50/80 px-2 py-1 text-[10.5px] font-medium text-emerald-800 hover:bg-emerald-100/80"
-					>
-						+ Clear Badhole
-					</button>
-
-					<button
-						type="button"
-						onclick={() => addManualOverride()}
-						title="Add a new custom depth interval override"
-						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-focus)]"
-					>
-						+ Add Interval
-					</button>
-
-					{#if (workbench.lithoParams.manualOverrides?.length ?? 0) > 0}
-						<button
-							type="button"
-							onclick={() => {
-								workbench.lithoParams.bypassManualOverrides =
-									!workbench.lithoParams.bypassManualOverrides;
-								syncOverridesToWell(workbench.lithoParams.manualOverrides ?? []);
-								executeLithoPoro(false);
-							}}
-							title={workbench.lithoParams.bypassManualOverrides
-								? 'Manual overrides are bypassed (turned off). Click to re-enable.'
-								: 'Temporarily turn off all manual overrides without deleting them'}
-							class="rounded-xs border px-2 py-1 text-[10px] font-semibold transition-colors {workbench
-								.lithoParams.bypassManualOverrides
-								? 'border-amber-400 bg-amber-100 text-amber-900'
-								: 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
-						>
-							{workbench.lithoParams.bypassManualOverrides ? '○ Overrides Off' : '✓ Overrides On'}
-						</button>
-						{#if confirmClearOverrides}
-							<span class="ml-auto inline-flex items-center gap-1">
-								<button
-									type="button"
-									onclick={clearAllOverrides}
-									class="rounded-xs border border-red-400 bg-red-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-red-700"
-								>
-									Confirm Clear?
-								</button>
-								<button
-									type="button"
-									onclick={() => (confirmClearOverrides = false)}
-									title="Cancel"
-									class="rounded-xs px-1 py-0.5 text-[10px] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-								>
-									✕
-								</button>
-							</span>
-						{:else}
-							<button
-								type="button"
-								onclick={armConfirmClearOverrides}
-								title="Clear all manual overrides"
-								class="ml-auto text-[10px] font-medium text-red-600 hover:underline"
-							>
-								Clear All
-							</button>
-						{/if}
-					{/if}
-				</div>
-
-				{#if workbench.lithoParams.bypassManualOverrides && (workbench.lithoParams.manualOverrides?.length ?? 0) > 0}
-					<div
-						class="rounded-xs border border-amber-300 bg-amber-50 px-2 py-1 text-[9.5px] font-medium text-amber-900"
-					>
-						Overrides are currently bypassed — click <strong>Overrides Off</strong> above to re-apply them.
-					</div>
-				{:else if lithoOverrideDiagnostics.overlapCount > 0 || lithoOverrideDiagnostics.outOfRangeCount > 0}
-					<div
-						class="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-xs border border-amber-300 bg-amber-50/80 px-2 py-1 text-[9.5px] text-amber-900"
-					>
-						{#if lithoOverrideDiagnostics.overlapCount > 0}
-							<span>
-								⚠ {lithoOverrideDiagnostics.overlapCount} overlapping intervals (lower/narrower row wins)
-							</span>
-						{/if}
-						{#if lithoOverrideDiagnostics.outOfRangeCount > 0}
-							<span>
-								⚠ {lithoOverrideDiagnostics.outOfRangeCount} outside well depth range
-							</span>
-						{/if}
-					</div>
-				{/if}
-
-				<!-- Overrides Table -->
-				{#if (workbench.lithoParams.manualOverrides?.length ?? 0) === 0}
-					<div
-						class="rounded-xs border border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] p-2 text-center text-[10.5px] text-[var(--text-muted)]"
-					>
-						No manual overrides applied. Use buttons above to flag or clear coal seams and badhole intervals.
-					</div>
-				{:else}
-					<div
-						bind:this={overrideTableContainer}
-						class="max-h-60 overflow-x-auto overflow-y-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] transition-opacity {workbench
-							.lithoParams.bypassManualOverrides
-							? 'opacity-50'
-							: ''}"
-					>
-						<table class="w-full border-collapse text-left text-[10px]">
-							<thead
-								class="sticky top-0 z-10 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] shadow-2xs"
-							>
-								<tr>
-									<th class="w-6 px-1.5 py-1 text-center">
-										<input
-											type="checkbox"
-											checked={allOverridesActive}
-											onchange={(e) =>
-												toggleAllOverrides(e.currentTarget.checked)}
-											title="Toggle all overrides"
-											class="rounded-2xs h-3 w-3 text-[var(--accent-primary)]"
-										/>
-									</th>
-									<th
-										class="px-1.5 py-1 font-semibold whitespace-nowrap"
-										title="Automatically sorted shallow to deep (broader intervals first, narrower sub-intervals win)"
-									>
-										↑ Depth ({depthDisplay.unit})
-									</th>
-									<th class="px-1 py-1 font-semibold whitespace-nowrap"
-										>Coal Action</th
-									>
-									<th class="px-1 py-1 font-semibold whitespace-nowrap"
-										>Badhole Action</th
-									>
-									<th
-										class="w-6 px-1 py-1 text-center font-semibold"
-										title="Notes">💬</th
-									>
-									<th
-										class="w-6 px-1 py-1 text-center font-semibold"
-										title="Delete">×</th
-									>
-								</tr>
-							</thead>
-							<tbody class="divide-y divide-[var(--border-hairline)]">
-								{#each workbench.lithoParams.manualOverrides ?? [] as ov (ov.id)}
-									{@const isOverlap = lithoOverrideDiagnostics.overlappingIds.has(ov.id)}
-									{@const isOutOfRange = lithoOverrideDiagnostics.outOfRangeIds.has(ov.id)}
-									{@const isCursorMatch = cursorLithoOverrideId === ov.id}
-									{@const isFlashed = recentlyMovedOverrideId === ov.id}
-									{@const zoneName = findZoneForInterval(ov.top, ov.bottom, wellData.tops)}
-									{@const thicknessLabel = formatIntervalThickness(ov.top, ov.bottom, depthDisplay.unit)}
-									<tr
-										data-override-id={ov.id}
-										class="transition-colors hover:bg-slate-500/5 {ov.enabled ===
-										false
-											? 'bg-slate-100/50 line-through opacity-50'
-											: isFlashed
-												? 'bg-amber-100/70'
-												: isCursorMatch
-													? 'bg-indigo-50/75 shadow-[inset_2px_0_0_#4f46e5]'
-													: 'bg-[var(--bg-surface)]'}"
-									>
-										<td class="px-1.5 py-1 text-center align-top">
-											<input
-												type="checkbox"
-												checked={ov.enabled !== false}
-												onchange={() => toggleManualOverride(ov.id)}
-												title="Enable/disable override"
-												class="rounded-2xs mt-0.5 h-3 w-3 text-[var(--accent-primary)]"
-											/>
-										</td>
-										<td class="px-1 py-1 whitespace-nowrap">
-											<div class="flex items-center gap-0.5">
-												<input
-													type="number"
-													step="0.5"
-													value={Number(
-														depthFromMeters(
-															ov.top,
-															depthDisplay.unit
-														).toFixed(2)
-													)}
-													onchange={(e) => {
-														const v = Number(e.currentTarget.value);
-														if (Number.isFinite(v)) {
-															updateManualOverride(ov.id, {
-																top: Number(
-																	depthToMeters(
-																		v,
-																		depthDisplay.unit
-																	).toFixed(3)
-																)
-															});
-														}
-													}}
-													title="Top Depth ({depthDisplay.unit})"
-													class="mono-num rounded-2xs h-5 w-14 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
-												/>
-												<span class="text-[9px] text-[var(--text-muted)]"
-													>-</span
-												>
-												<input
-													type="number"
-													step="0.5"
-													value={Number(
-														depthFromMeters(
-															ov.bottom,
-															depthDisplay.unit
-														).toFixed(2)
-													)}
-													onchange={(e) => {
-														const v = Number(e.currentTarget.value);
-														if (Number.isFinite(v)) {
-															updateManualOverride(ov.id, {
-																bottom: Number(
-																	depthToMeters(
-																		v,
-																		depthDisplay.unit
-																	).toFixed(3)
-																)
-															});
-														}
-													}}
-													title="Bottom Depth ({depthDisplay.unit})"
-													class="mono-num rounded-2xs h-5 w-14 border border-[var(--border-hairline)] bg-[var(--bg-app)] px-0.5 text-right text-[9.5px] font-semibold"
-												/>
-												<button
-													type="button"
-													onclick={() => workbench.zoomToDepthInterval(ov.top, ov.bottom)}
-													title="Zoom well log to this interval"
-													class="rounded-2xs ml-0.5 px-0.5 text-[10px] leading-none text-[var(--text-muted)] hover:bg-indigo-100 hover:text-indigo-700"
-												>
-													⌖
-												</button>
-											</div>
-											<div class="mt-0.5 flex items-center gap-1 text-[8.5px] text-[var(--text-muted)]">
-												<span class="mono-num">{thicknessLabel}</span>
-												{#if zoneName}
-													<span class="max-w-[74px] truncate" title="Zone: {zoneName}">
-														· {zoneName}
-													</span>
-												{/if}
-												{#if isOverlap}
-													<span
-														class="rounded-2xs bg-amber-100 px-1 font-semibold text-amber-800"
-														title="Overlaps another enabled override — lower/narrower row takes precedence"
-													>
-														⚠ overlap
-													</span>
-												{/if}
-												{#if isOutOfRange}
-													<span
-														class="rounded-2xs bg-red-100 px-1 font-semibold text-red-700"
-														title="Interval falls outside the well's logged depth range"
-													>
-														⚠ range
-													</span>
-												{/if}
-											</div>
-										</td>
-										<td class="px-1 py-1 align-top">
-											<select
-												value={ov.coalMode ?? 'keep'}
-												onchange={(e) =>
-													updateManualOverride(ov.id, {
-														coalMode: e.currentTarget.value as any
-													})}
-												class="rounded-2xs h-5.5 w-full border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[9.5px] font-semibold text-[var(--text-primary)]"
-											>
-												<option value="keep">Keep (Auto)</option>
-												<option value="flag">⬛ Flag Coal</option>
-												<option value="clear">⚪ Clear (Not Coal)</option>
-											</select>
-										</td>
-										<td class="px-1 py-1 align-top">
-											<select
-												value={ov.badholeMode ?? 'keep'}
-												onchange={(e) =>
-													updateManualOverride(ov.id, {
-														badholeMode: e.currentTarget.value as any
-													})}
-												class="rounded-2xs h-5.5 w-full border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[9.5px] font-semibold text-[var(--text-primary)]"
-											>
-												<option value="keep">Keep (Auto)</option>
-												<option value="flag">🔴 Flag Badhole</option>
-												<option value="clear">🟢 Clear (Good Hole)</option>
-											</select>
-										</td>
-										<td class="px-1 py-1 text-center align-top">
-											<button
-												type="button"
-												onclick={() => toggleNoteRow(ov.id)}
-												title={ov.comment
-													? `Comment: ${ov.comment}`
-													: 'Add note/reason'}
-												class="rounded-2xs p-0.5 text-[10px] hover:bg-slate-200/60 {ov.comment
-													? 'font-bold text-indigo-600'
-													: 'text-[var(--text-muted)] hover:text-[var(--text-secondary)]'}"
-											>
-												{ov.comment ? '💬' : '✏️'}
-											</button>
-										</td>
-										<td class="px-1 py-1 text-center align-top">
-											<button
-												type="button"
-												onclick={() => removeManualOverride(ov.id)}
-												title="Delete override"
-												class="rounded-2xs p-0.5 text-xs font-bold text-[var(--text-muted)] hover:bg-red-50 hover:text-red-600"
-											>
-												×
-											</button>
-										</td>
-									</tr>
-									{#if expandedOverrideNotes[ov.id]}
-										<tr
-											class="border-b border-[var(--border-hairline)] bg-indigo-50/20"
-										>
-											<td colspan="6" class="px-2 py-1">
-												<div class="flex items-center gap-1.5 text-[9.5px]">
-													<span
-														class="font-medium text-[var(--text-muted)]"
-														>Reason:</span
-													>
-													<input
-														type="text"
-														placeholder="Optional comment/reason (e.g. false coal spike, caliper washout missed, core-verified seam)..."
-														value={ov.comment ?? ''}
-														onchange={(e) =>
-															updateManualOverride(
-																ov.id,
-																{ comment: e.currentTarget.value },
-																{ recompute: false }
-															)}
-														class="rounded-2xs h-5 flex-1 border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[9.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
-													/>
-												</div>
-											</td>
-										</tr>
-									{/if}
-								{/each}
-							</tbody>
-						</table>
-					</div>
-				{/if}
-			</div>
 		</ParameterSection>
 
 		{#if workbench.lithoParams.model !== 'carbonate'}
 		<ParameterSection
 			title="Thomas-Stieber Thin-Bed & Resistivity"
 			badge={workbench.tsParams.enabled ? 'TS Active' : 'On-Demand'}
+			defaultOpen={workbench.tsParams.enabled}
 		>
 			<div class="mb-1.5 flex items-center justify-between rounded-xs border border-teal-200 bg-teal-50/70 px-2 py-1 text-[10px] text-teal-950">
 				<span class="font-medium">
@@ -3768,6 +3812,7 @@
 		<ParameterSection
 			title="Pre-Trained PIML & Conformal Prediction"
 			badge={`CI=${Math.round((1 - conformalAlpha) * 100)}%`}
+			defaultOpen={false}
 		>
 			<div class="mb-1.5 flex items-center justify-between rounded-xs border border-indigo-200 bg-indigo-50/70 px-2 py-1 text-[10px] text-indigo-900">
 				<span class="font-semibold">

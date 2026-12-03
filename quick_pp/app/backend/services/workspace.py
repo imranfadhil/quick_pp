@@ -120,6 +120,7 @@ from quick_pp.qaqc import (
     invaded_zone_hc_correction,
     neu_den_xplot_hc_correction,
     neu_den_xplot_hc_correction_angle,
+    reconstruct_badhole_rhob,
     stratigraphic_normalization,
     sxo_hc_correction,
 )
@@ -608,9 +609,13 @@ def _compute_coal_mask(
     coal_bridge_gap: int = 2,
     coal_adaptive_shoulder: bool = True,
     coal_max_adaptive_pts: int = 2,
+    coal_exclude_washout: bool = False,
+    coal_washout_dcali: float = 2.5,
+    coal_gr_max: Optional[float] = None,
 ) -> pd.Series:
     """Compute boolean mask for coal intervals using raw NPHI and RHOB logs, with
-    boundary buffering, gap bridging, and adaptive shoulder recovery.
+    boundary buffering, gap bridging, adaptive shoulder recovery, and optional
+    caliper-washout / high-GR shale guards.
     """
     if not enable_coal_flagging:
         return pd.Series(False, index=df.index, dtype=bool)
@@ -651,6 +656,32 @@ def _compute_coal_mask(
             .fillna(False)
             .to_numpy(dtype=bool)
         )
+
+    # Guard against washed-out shales being misclassified as coal seams
+    if coal_exclude_washout and base_mask.any():
+        dcali_s: Optional[pd.Series] = None
+        if "DCALI" in df.columns:
+            dcali_s = pd.to_numeric(df["DCALI"], errors="coerce")
+        elif "CALI" in df.columns and "BS" in df.columns:
+            dcali_s = pd.to_numeric(df["CALI"], errors="coerce") - pd.to_numeric(
+                df["BS"], errors="coerce"
+            )
+        if dcali_s is not None and dcali_s.notna().any():
+            washout_excl = (
+                (dcali_s >= float(coal_washout_dcali))
+                .fillna(False)
+                .to_numpy(dtype=bool)
+            )
+            base_mask = base_mask & (~washout_excl)
+
+    if coal_gr_max is not None and base_mask.any():
+        gr_col = _resolve_log_column(df, "GR", use_hc_corrected=False)
+        if gr_col is not None:
+            gr_raw = pd.to_numeric(df[gr_col], errors="coerce")
+            high_gr_excl = (
+                (gr_raw > float(coal_gr_max)).fillna(False).to_numpy(dtype=bool)
+            )
+            base_mask = base_mask & (~high_gr_excl)
 
     if buf > 0 or gap > 0 or adaptive:
         refined = refine_coal_mask(
@@ -1347,6 +1378,9 @@ def _resolve_baseline_coal_mask(
     coal_buffer_pts: int = 1,
     coal_bridge_gap: int = 2,
     coal_adaptive_shoulder: bool = True,
+    coal_exclude_washout: bool = False,
+    coal_washout_dcali: float = 2.5,
+    coal_gr_max: Optional[float] = None,
 ) -> pd.Series:
     """Resolve pristine baseline boolean mask for coal intervals prior to interactive manual overrides."""
     if enable_coal_flagging:
@@ -1360,6 +1394,9 @@ def _resolve_baseline_coal_mask(
             coal_buffer_pts=coal_buffer_pts,
             coal_bridge_gap=coal_bridge_gap,
             coal_adaptive_shoulder=coal_adaptive_shoulder,
+            coal_exclude_washout=coal_exclude_washout,
+            coal_washout_dcali=coal_washout_dcali,
+            coal_gr_max=coal_gr_max,
         )
     for col in ("COAL_FLAG_BASE", "COAL_FLAG_RAW"):
         if col in df.columns:
@@ -2113,6 +2150,22 @@ class WorkspaceHCCorrectionRequest(
         True,
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
+    coal_exclude_washout: bool = Field(
+        False,
+        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+    )
+    coal_washout_dcali: float = Field(
+        2.5,
+        ge=0.5,
+        le=12.0,
+        description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
+    )
+    coal_gr_max: Optional[float] = Field(
+        None,
+        gt=0.0,
+        le=300.0,
+        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
     badhole_treatment: str = Field(
         "none",
         description="How to treat BADHOLE intervals: 'none', 'vsh_gr', 'interpolate', or 'ignore'",
@@ -2170,12 +2223,115 @@ class WorkspaceDenCorrectionRequest(
         True,
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
+    coal_exclude_washout: bool = Field(
+        False,
+        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+    )
+    coal_washout_dcali: float = Field(
+        2.5,
+        ge=0.5,
+        le=12.0,
+        description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
+    )
+    coal_gr_max: Optional[float] = Field(
+        None,
+        gt=0.0,
+        le=300.0,
+        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
     protect_hc_rows: bool = Field(
         True,
         description=(
             "Skip samples already flagged by hydrocarbon correction (HC_FLAG == 1) and "
             "preserve their NPHI_HC/RHOB_HC/HC_FLAG values"
         ),
+    )
+
+
+class WorkspaceBadholeRhobReconstructRequest(
+    WorkspaceFilterBase, GammaParameters, QcWeightedInputsMixin
+):
+    """QAQC curve-level bulk density (RHOB) reconstruction across badhole / washout intervals."""
+
+    method: Literal["auto", "multivariate", "gardner", "den_correction"] = Field(
+        "auto",
+        description=(
+            "Reconstruction method: 'auto' (Ridge -> Calibrated Gardner -> NPHI+VSH_GR), "
+            "'multivariate' (good-hole Ridge regression), 'gardner' (calibrated sonic), "
+            "or 'den_correction' (physics NPHI + VSH_GR)."
+        ),
+    )
+    include_nphi: bool = Field(
+        False,
+        description=(
+            "Include NPHI as a predictor in multivariate Ridge regression. Off by default "
+            "to prevent borehole-inflated NPHI in severe washouts from biasing RHOB."
+        ),
+    )
+    ridge_alpha: float = Field(
+        1.0,
+        gt=0.0,
+        le=1000.0,
+        description="L2 regularization strength for multivariate Ridge",
+    )
+    use_enhanced_logs: bool = Field(
+        False, description="Prefer *_ENH curves when present"
+    )
+    dry_sand_point: Tuple[float, float] = Field((-0.02, 2.65))
+    dry_clay_point: Tuple[float, float] = Field((0.33, 2.7))
+    rho_water: float = Field(1.0, description="Water density (g/cc)")
+    sync_endpoints: bool = Field(
+        True,
+        description="Synchronize rho_ma, phin_sh, and phid_sh with dry_sand_point and dry_clay_point",
+    )
+    rho_ma: float = Field(2.65, description="Matrix density override (g/cc)")
+    phin_sh: float = Field(0.33, description="Shale neutron porosity override (v/v)")
+    phid_sh: float = Field(0.05, description="Shale density porosity override (v/v)")
+    gr_clean: Optional[float] = Field(None, description="Clean sand GR endpoint (API)")
+    gr_clay: Optional[float] = Field(None, description="Shale GR endpoint (API)")
+    enable_coal_flagging: bool = Field(
+        True, description="Exclude flagged coal seams from badhole RHOB reconstruction"
+    )
+    coal_rhob_max: float = Field(2.0, description="Max bulk density for coal (g/cc)")
+    coal_nphi_min: float = Field(
+        0.30, description="Min neutron porosity for coal (v/v)"
+    )
+    coal_window_size: int = Field(41, description="Rolling window size for coal trend")
+    coal_trend_factor: float = Field(
+        0.05, description="Rolling trend deviation factor for coal (0 = threshold only)"
+    )
+    coal_buffer_pts: int = Field(
+        1, ge=0, le=10, description="Buffer samples at top and bottom of coal seam"
+    )
+    coal_bridge_gap: int = Field(
+        2,
+        ge=0,
+        le=10,
+        description="Maximum sample gap to bridge between adjacent coal seams",
+    )
+    coal_adaptive_shoulder: bool = Field(
+        True,
+        description="Enable adaptive gradient shoulder recovery for coal boundaries",
+    )
+    coal_exclude_washout: bool = Field(
+        False,
+        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+    )
+    coal_washout_dcali: float = Field(
+        2.5,
+        ge=0.5,
+        le=12.0,
+        description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
+    )
+    coal_gr_max: Optional[float] = Field(
+        None,
+        gt=0.0,
+        le=300.0,
+        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    manual_overrides: Optional[List[Dict[str, Any]]] = Field(
+        None,
+        description="Optional manual coal/badhole interval overrides",
     )
 
 
@@ -2278,9 +2434,39 @@ class WorkspaceLithologyRequest(
         True,
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
+    coal_exclude_washout: bool = Field(
+        False,
+        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+    )
+    coal_washout_dcali: float = Field(
+        2.5,
+        ge=0.5,
+        le=12.0,
+        description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
+    )
+    coal_gr_max: Optional[float] = Field(
+        None,
+        gt=0.0,
+        le=300.0,
+        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
     badhole_treatment: str = Field(
         "none",
-        description="How to treat BADHOLE intervals: 'none', 'vsh_gr', 'interpolate', or 'ignore'",
+        description="How to treat BADHOLE intervals: 'none', 'reconstruct', 'vsh_gr', 'interpolate', or 'ignore'",
+    )
+    badhole_rhob_method: Literal[
+        "auto", "multivariate", "gardner", "den_correction"
+    ] = Field(
+        "auto",
+        description="RHOB reconstruction method when badhole_treatment == 'reconstruct'",
+    )
+    badhole_rhob_include_nphi: bool = Field(
+        False,
+        description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction",
+    )
+    use_qaqc_rhob_recon: bool = Field(
+        True,
+        description="Reuse QAQC RHOB_DEN_CORR curve when present and badhole_treatment == 'reconstruct'",
     )
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
@@ -2456,9 +2642,39 @@ class WorkspacePorosityRequest(
         True,
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
+    coal_exclude_washout: bool = Field(
+        False,
+        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+    )
+    coal_washout_dcali: float = Field(
+        2.5,
+        ge=0.5,
+        le=12.0,
+        description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
+    )
+    coal_gr_max: Optional[float] = Field(
+        None,
+        gt=0.0,
+        le=300.0,
+        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
     badhole_treatment: str = Field(
         "none",
-        description="How to treat BADHOLE intervals: 'none', 'vsh_gr', 'interpolate', or 'ignore'",
+        description="How to treat BADHOLE intervals: 'none', 'reconstruct', 'vsh_gr', 'interpolate', or 'ignore'",
+    )
+    badhole_rhob_method: Literal[
+        "auto", "multivariate", "gardner", "den_correction"
+    ] = Field(
+        "auto",
+        description="RHOB reconstruction method when badhole_treatment == 'reconstruct'",
+    )
+    badhole_rhob_include_nphi: bool = Field(
+        False,
+        description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction",
+    )
+    use_qaqc_rhob_recon: bool = Field(
+        True,
+        description="Reuse QAQC RHOB_DEN_CORR curve when present and badhole_treatment == 'reconstruct'",
     )
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
@@ -4470,6 +4686,9 @@ def workspace_hc_correction(
             coal_buffer_pts=req.coal_buffer_pts,
             coal_bridge_gap=req.coal_bridge_gap,
             coal_adaptive_shoulder=req.coal_adaptive_shoulder,
+            coal_exclude_washout=req.coal_exclude_washout,
+            coal_washout_dcali=req.coal_washout_dcali,
+            coal_gr_max=req.coal_gr_max,
         )
         if (
             not req.enable_coal_flagging
@@ -4809,7 +5028,6 @@ def workspace_hc_correction(
             "NPHI_HC": nphi_hc_full,
             "RHOB_HC": rhob_hc_full,
             "HC_FLAG": hc_flag_full,
-            "DEN_CORR_FLAG": pd.Series(0.0, index=df.index, dtype=float),
         }
         if req.correction_method in ("invaded_zone_standard", "sxo_flushed_zone"):
             out_cols_dict["SHC_INV"] = invaded_saturation_full
@@ -5014,6 +5232,9 @@ def workspace_den_correction(
                 coal_buffer_pts=req.coal_buffer_pts,
                 coal_bridge_gap=req.coal_bridge_gap,
                 coal_adaptive_shoulder=req.coal_adaptive_shoulder,
+                coal_exclude_washout=req.coal_exclude_washout,
+                coal_washout_dcali=req.coal_washout_dcali,
+                coal_gr_max=req.coal_gr_max,
             )
         else:
             coal_mask = pd.Series(False, index=df.index, dtype=bool)
@@ -5153,6 +5374,370 @@ def workspace_den_correction(
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Density correction failed: {e}"
+        ) from e
+
+
+def _resolve_active_matrix_endpoints_for_den_corr(
+    req: Any, lith_model: str = ""
+) -> Tuple[Tuple[float, float], Tuple[float, float], float]:
+    """Return endpoint-consistent (dry_matrix_point, dry_clay_point, rho_water) for den_correction."""
+    lm = (lith_model or "").strip().lower()
+    if hasattr(req, "fluid_point") and req.fluid_point and len(req.fluid_point) > 1:
+        rho_w = float(req.fluid_point[1])
+    else:
+        rho_w = float(getattr(req, "rho_water", 1.0))
+
+    if lm == "carbonate":
+        carb_model = getattr(req, "carbonate_model", "double")
+        carb_type = getattr(req, "carbonate_type", "limestone")
+        if carb_model == "single" and carb_type == "dolostone":
+            min1_pt = tuple(
+                float(v) for v in getattr(req, "dry_dolo_point", (0.01, 2.87))
+            )
+        else:
+            min1_pt = tuple(
+                float(v) for v in getattr(req, "dry_calc_point", (0.0, 2.71))
+            )
+        raw_clay = getattr(req, "dry_clay_point", None)
+        clay_n = (
+            float(raw_clay[0])
+            if (raw_clay and raw_clay[0] is not None)
+            else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][0])
+        )
+        clay_r = (
+            float(raw_clay[1])
+            if (raw_clay and raw_clay[1] is not None)
+            else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1])
+        )
+        return (min1_pt[0], min1_pt[1]), (clay_n, clay_r), rho_w
+
+    raw_sand = getattr(req, "dry_sand_point", (-0.02, 2.65))
+    sand_n = float(raw_sand[0]) if (raw_sand and raw_sand[0] is not None) else -0.02
+    sand_r = float(raw_sand[1]) if (raw_sand and raw_sand[1] is not None) else 2.65
+    raw_clay = getattr(req, "dry_clay_point", (0.33, 2.7))
+    clay_n = float(raw_clay[0]) if (raw_clay and raw_clay[0] is not None) else 0.33
+    clay_r = float(raw_clay[1]) if (raw_clay and raw_clay[1] is not None) else 2.7
+    return (sand_n, sand_r), (clay_n, clay_r), rho_w
+
+
+def _prepare_badhole_reconstructed_rhob(
+    df: pd.DataFrame,
+    req: Any,
+    badhole_mask: pd.Series,
+    coal_mask: pd.Series,
+    lith_model: str = "",
+    method: str = "auto",
+    include_nphi: bool = False,
+    ridge_alpha: float = 1.0,
+    use_existing_qaqc: bool = True,
+) -> Tuple[pd.Series, pd.Series, pd.Series, Dict[str, Any]]:
+    """Prepare badhole-reconstructed RHOB curves (RHOB_DEN_CORR, RHOB_SYN, DEN_CORR_FLAG) and QC summary.
+
+    When ``use_existing_qaqc`` is True and a QAQC-computed ``RHOB_DEN_CORR`` + ``DEN_CORR_FLAG``
+    already covers the active badhole depths, those curves are reused verbatim; otherwise
+    :func:`reconstruct_badhole_rhob` is executed using the well's good-hole intervals and
+    active endpoints.
+    """
+    use_enh = bool(getattr(req, "use_enhanced_logs", False))
+    rhob_col = _resolve_log_column(
+        df, "RHOB", use_hc_corrected=False, use_enhanced=use_enh
+    )
+    if rhob_col is None:
+        raise ValueError("RHOB curve is required for badhole RHOB reconstruction")
+    rhob_raw = pd.to_numeric(df[rhob_col], errors="coerce")
+    active_bh = badhole_mask & (~coal_mask)
+
+    if (
+        use_existing_qaqc
+        and "RHOB_DEN_CORR" in df.columns
+        and "DEN_CORR_FLAG" in df.columns
+    ):
+        existing_corr = pd.to_numeric(df["RHOB_DEN_CORR"], errors="coerce")
+        existing_flag = pd.to_numeric(df["DEN_CORR_FLAG"], errors="coerce").fillna(0.0)
+        reusable = (existing_flag >= 0.5) & existing_corr.notna()
+        if (not active_bh.any()) or (active_bh & reusable).any():
+            rhob_syn_s = (
+                pd.to_numeric(df["RHOB_SYN"], errors="coerce")
+                if "RHOB_SYN" in df.columns
+                else pd.Series(np.nan, index=df.index, dtype=float)
+            )
+            splice_mask = active_bh & existing_corr.notna()
+            rhob_corr_s = rhob_raw.copy()
+            rhob_corr_s.loc[splice_mask] = existing_corr.loc[splice_mask]
+            flag_s = pd.Series(0.0, index=df.index, dtype=float)
+            flag_s.loc[splice_mask] = 1.0
+
+            good_hole = (
+                (~badhole_mask)
+                & (~coal_mask)
+                & rhob_raw.notna()
+                & (rhob_raw >= 1.70)
+                & (rhob_raw <= 3.05)
+            )
+            qc_rmse = qc_mae = qc_r2 = qc_bias = None
+            if rhob_syn_s.notna().any() and good_hole.any():
+                ok = good_hole & rhob_syn_s.notna()
+                if ok.any():
+                    yt = rhob_raw.loc[ok].to_numpy(dtype=float)
+                    yp = rhob_syn_s.loc[ok].to_numpy(dtype=float)
+                    err = yp - yt
+                    qc_rmse = round(float(np.sqrt(np.mean(err**2))), 4)
+                    qc_mae = round(float(np.mean(np.abs(err))), 4)
+                    qc_bias = round(float(np.mean(err)), 4)
+                    ss_tot = float(np.sum((yt - np.mean(yt)) ** 2))
+                    if ss_tot > 1e-12:
+                        qc_r2 = round(float(1.0 - np.sum(err**2) / ss_tot), 4)
+
+            delta_ok = splice_mask & rhob_raw.notna()
+            mean_drhob = (
+                round(
+                    float((rhob_corr_s.loc[delta_ok] - rhob_raw.loc[delta_ok]).mean()),
+                    4,
+                )
+                if delta_ok.any()
+                else 0.0
+            )
+            mean_abs_drhob = (
+                round(
+                    float(
+                        (rhob_corr_s.loc[delta_ok] - rhob_raw.loc[delta_ok])
+                        .abs()
+                        .mean()
+                    ),
+                    4,
+                )
+                if delta_ok.any()
+                else 0.0
+            )
+            n_valid = int((rhob_raw.notna() | splice_mask).sum())
+            n_recon = int(splice_mask.sum())
+            summary: Dict[str, Any] = {
+                "source": "qaqc",
+                "method_requested": method,
+                "method_used": "qaqc_curve",
+                "predictors_used": ["RHOB_DEN_CORR"],
+                "reconstructed_count": n_recon,
+                "badhole_count": int(active_bh.sum()),
+                "valid_count": n_valid,
+                "reconstructed_pct": round((n_recon / n_valid) * 100.0, 1)
+                if n_valid > 0
+                else 0.0,
+                "good_hole_count": int(good_hole.sum()),
+                "good_hole_rmse": qc_rmse,
+                "good_hole_mae": qc_mae,
+                "good_hole_r2": qc_r2,
+                "good_hole_bias": qc_bias,
+                "mean_drhob": mean_drhob,
+                "mean_abs_drhob": mean_abs_drhob,
+                "hc_risk_count": 0,
+                "nphi_washout_risk_count": 0,
+                "warnings": [],
+            }
+            return rhob_corr_s, rhob_syn_s, flag_s, summary
+
+    nphi_col = _resolve_log_column(
+        df, "NPHI", use_hc_corrected=False, use_enhanced=use_enh
+    )
+    nphi_arr = (
+        pd.to_numeric(df[nphi_col], errors="coerce").to_numpy(dtype=float)
+        if nphi_col is not None
+        else None
+    )
+    gr_col = _resolve_log_column(df, "GR", use_hc_corrected=False, use_enhanced=use_enh)
+    gr_arr = (
+        pd.to_numeric(df[gr_col], errors="coerce").to_numpy(dtype=float)
+        if gr_col is not None
+        else None
+    )
+    vsh_gr_s = _compute_vsh_from_request(df, req, use_enhanced=use_enh)
+    vsh_arr = vsh_gr_s.to_numpy(dtype=float) if vsh_gr_s.notna().any() else None
+    dtc_col = next((c for c in ("DTC", "DT", "DTCO", "AC") if c in df.columns), None)
+    dtc_arr = (
+        pd.to_numeric(df[dtc_col], errors="coerce").to_numpy(dtype=float)
+        if dtc_col is not None
+        else None
+    )
+    rt_col = next(
+        (
+            c
+            for c in ("RT", "RD", "RDEP", "LLD", "ILD", "RESD", "AT90")
+            if c in df.columns
+        ),
+        None,
+    )
+    rt_arr = (
+        pd.to_numeric(df[rt_col], errors="coerce").to_numpy(dtype=float)
+        if rt_col is not None
+        else None
+    )
+    depth_arr = (
+        pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
+        if "DEPTH" in df.columns
+        else None
+    )
+    dcali_arr = (
+        pd.to_numeric(df["DCALI"], errors="coerce").to_numpy(dtype=float)
+        if "DCALI" in df.columns
+        else None
+    )
+    hc_arr = (
+        pd.to_numeric(df["HC_FLAG"], errors="coerce").to_numpy(dtype=float)
+        if "HC_FLAG" in df.columns
+        else None
+    )
+
+    min1_pt, clay_pt, rho_w = _resolve_active_matrix_endpoints_for_den_corr(
+        req, lith_model=lith_model
+    )
+    sync_ep = bool(getattr(req, "sync_endpoints", True))
+    if sync_ep:
+        try:
+            rho_ma_val, phin_sh_val, phid_sh_val = den_correction_params_from_endpoints(
+                min1_pt, clay_pt, rho_water=rho_w
+            )
+        except ValueError:
+            rho_ma_val, phin_sh_val, phid_sh_val = min1_pt[1], clay_pt[0], 0.05
+    else:
+        rho_ma_val = float(getattr(req, "rho_ma", min1_pt[1]))
+        phin_sh_val = float(getattr(req, "phin_sh", clay_pt[0]))
+        phid_sh_val = float(getattr(req, "phid_sh", 0.05))
+
+    rhob_corr_np, rhob_syn_np, flag_np, summary = reconstruct_badhole_rhob(
+        rhob=rhob_raw.to_numpy(dtype=float),
+        badhole_mask=badhole_mask.to_numpy(dtype=bool),
+        coal_mask=coal_mask.to_numpy(dtype=bool),
+        nphi=nphi_arr,
+        vsh_gr=vsh_arr,
+        gr=gr_arr,
+        dtc=dtc_arr,
+        rt=rt_arr,
+        depth=depth_arr,
+        dcali=dcali_arr,
+        hc_flag=hc_arr,
+        method=method,
+        include_nphi=include_nphi,
+        ridge_alpha=ridge_alpha,
+        rho_ma=rho_ma_val,
+        phin_sh=phin_sh_val,
+        phid_sh=phid_sh_val,
+        rho_water=rho_w,
+    )
+    summary["source"] = "inline"
+    summary["rho_ma"] = round(rho_ma_val, 4)
+    summary["phin_sh"] = round(phin_sh_val, 4)
+    summary["phid_sh"] = round(phid_sh_val, 4)
+
+    return (
+        pd.Series(rhob_corr_np, index=df.index, dtype=float),
+        pd.Series(rhob_syn_np, index=df.index, dtype=float),
+        pd.Series(flag_np, index=df.index, dtype=float),
+        summary,
+    )
+
+
+@router.post(
+    "/wells/{well_name}/badhole_rhob_reconstruct",
+    summary="Reconstruct badhole-affected RHOB using good-hole calibrated Ridge, Gardner sonic, or NPHI+VSH_GR",
+)
+def workspace_badhole_rhob_reconstruct(
+    project_id: int, well_name: str, req: WorkspaceBadholeRhobReconstructRequest
+) -> Dict[str, Any]:
+    """QAQC curve-level bulk density reconstruction across flagged BADHOLE (excluding coal) intervals.
+
+    Produces RHOB_DEN_CORR (spliced), RHOB_SYN (continuous synthetic for good-hole QC),
+    and DEN_CORR_FLAG without modifying RHOB_HC, NPHI_HC, or HC_FLAG.
+    """
+    try:
+        df = _get_filtered_well_df(
+            project_id, well_name, req.min_depth, req.max_depth, req.zones
+        )
+        df = _apply_qc_weighted_inputs(df, req)
+
+        baseline_coal = _resolve_baseline_coal_mask(
+            df,
+            enable_coal_flagging=bool(req.enable_coal_flagging),
+            coal_rhob_max=req.coal_rhob_max,
+            coal_nphi_min=req.coal_nphi_min,
+            coal_window_size=req.coal_window_size,
+            coal_trend_factor=req.coal_trend_factor,
+            coal_buffer_pts=req.coal_buffer_pts,
+            coal_bridge_gap=req.coal_bridge_gap,
+            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
+            coal_exclude_washout=req.coal_exclude_washout,
+            coal_washout_dcali=req.coal_washout_dcali,
+            coal_gr_max=req.coal_gr_max,
+        )
+        baseline_badhole = _resolve_baseline_badhole_mask(
+            df, auto_detect_if_missing=True
+        )
+        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
+            df, baseline_coal, baseline_badhole, req.manual_overrides
+        )
+
+        rhob_corr_s, rhob_syn_s, flag_s, summary = _prepare_badhole_reconstructed_rhob(
+            df=df,
+            req=req,
+            badhole_mask=badhole_mask,
+            coal_mask=coal_mask,
+            lith_model="",
+            method=req.method,
+            include_nphi=bool(req.include_nphi),
+            ridge_alpha=float(req.ridge_alpha),
+            use_existing_qaqc=False,
+        )
+        summary["source"] = "qaqc"
+
+        out_df = pd.DataFrame(
+            {
+                "DEPTH": df["DEPTH"],
+                "RHOB_DEN_CORR": rhob_corr_s,
+                "RHOB_SYN": rhob_syn_s,
+                "DEN_CORR_FLAG": flag_s,
+            }
+        )
+        save_cols = ["RHOB_DEN_CORR", "RHOB_SYN", "DEN_CORR_FLAG"]
+        valid_save = rhob_corr_s.notna() | rhob_syn_s.notna()
+        saved_rows = 0
+        if req.save:
+            saved_rows = _save_curves_to_well(
+                project_id, well_name, out_df.loc[valid_save, ["DEPTH"] + save_cols]
+            )
+        else:
+            _update_in_memory_well_cache(
+                project_id, well_name, out_df.loc[valid_save, ["DEPTH"] + save_cols]
+            )
+
+        _record_well_model_config(
+            project_id,
+            well_name,
+            {
+                "qaqc_badhole_rhob": {
+                    "method": req.method,
+                    "method_used": summary.get("method_used"),
+                    "include_nphi": bool(req.include_nphi),
+                    "ridge_alpha": float(req.ridge_alpha),
+                    "good_hole_rmse": summary.get("good_hole_rmse"),
+                    "good_hole_r2": summary.get("good_hole_r2"),
+                    "reconstructed_count": summary.get("reconstructed_count"),
+                }
+            },
+            persist_db=bool(req.save),
+        )
+
+        stats_out = {col: _curve_summary_stats(out_df[col]) for col in save_cols}
+        return {
+            "well_name": well_name,
+            "reconstruct_summary": summary,
+            "saved": req.save,
+            "saved_rows": saved_rows,
+            "stats": stats_out,
+            **dataframe_to_columnar(out_df),
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Badhole RHOB reconstruction failed: {e}"
         ) from e
 
 
@@ -5486,7 +6071,14 @@ def _batch_evaluate_zone(
         lithology_data = lithology_result["data"]
         extra_lithology = {
             col: lithology_data[col]
-            for col in ("PROJ_NPHI", "PROJ_RHOB", "PHIT_CONSTRUCTED")
+            for col in (
+                "PROJ_NPHI",
+                "PROJ_RHOB",
+                "PHIT_CONSTRUCTED",
+                "RHOB_DEN_CORR",
+                "RHOB_SYN",
+                "DEN_CORR_FLAG",
+            )
             if col in lithology_data
         }
         if extra_lithology:
@@ -5972,8 +6564,64 @@ def workspace_lithology(
         out_df = pd.DataFrame({"DEPTH": df["DEPTH"]})
         crossplot_meta: Dict[str, Any] = {}
         carbonate_summary: Optional[Dict[str, Any]] = None
+        badhole_rhob_summary: Optional[Dict[str, Any]] = None
+        bh_recon_curves: Dict[str, pd.Series] = {}
         save_cols: List[str] = []
         requested_logs: List[str] = []
+
+        enable_coal = bool(req.enable_coal_flagging)
+        baseline_coal = _resolve_baseline_coal_mask(
+            df,
+            enable_coal_flagging=enable_coal,
+            coal_rhob_max=req.coal_rhob_max,
+            coal_nphi_min=req.coal_nphi_min,
+            coal_window_size=req.coal_window_size,
+            coal_trend_factor=req.coal_trend_factor,
+            coal_buffer_pts=req.coal_buffer_pts,
+            coal_bridge_gap=req.coal_bridge_gap,
+            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
+            coal_exclude_washout=req.coal_exclude_washout,
+            coal_washout_dcali=req.coal_washout_dcali,
+            coal_gr_max=req.coal_gr_max,
+        )
+        bh_mode = (req.badhole_treatment or "none").strip().lower()
+        baseline_badhole = _resolve_baseline_badhole_mask(
+            df, auto_detect_if_missing=(bh_mode != "none")
+        )
+        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
+            df, baseline_coal, baseline_badhole, req.manual_overrides
+        )
+        active_badhole = badhole_mask & (~coal_mask)
+
+        # Badhole RHOB reconstruction splices repaired RHOB on active_badhole BEFORE
+        # lithology modeling, leaving good-hole (including HC-corrected) intervals untouched.
+        if bh_mode == "reconstruct" and active_badhole.any():
+            rhob_corr_s, rhob_syn_s, den_flag_s, badhole_rhob_summary = (
+                _prepare_badhole_reconstructed_rhob(
+                    df=df,
+                    req=req,
+                    badhole_mask=badhole_mask,
+                    coal_mask=coal_mask,
+                    lith_model=model,
+                    method=req.badhole_rhob_method,
+                    include_nphi=bool(req.badhole_rhob_include_nphi),
+                    use_existing_qaqc=bool(req.use_qaqc_rhob_recon),
+                )
+            )
+            splice_bh = active_badhole & rhob_corr_s.notna()
+            if splice_bh.any():
+                df = df.copy()
+                for rhob_target_col in ("RHOB", "RHOB_ENH", "RHOB_HC"):
+                    if rhob_target_col in df.columns:
+                        df[rhob_target_col] = pd.to_numeric(
+                            df[rhob_target_col], errors="coerce"
+                        )
+                        df.loc[splice_bh, rhob_target_col] = rhob_corr_s.loc[splice_bh]
+            bh_recon_curves = {
+                "RHOB_DEN_CORR": rhob_corr_s,
+                "RHOB_SYN": rhob_syn_s,
+                "DEN_CORR_FLAG": den_flag_s,
+            }
 
         if model == "ssc":
             nphi, rhob = _select_nphi_rhob(
@@ -6656,27 +7304,6 @@ def workspace_lithology(
         else:
             raise ValueError(f"Unsupported lithology model: {req.model}")
 
-        enable_coal = bool(req.enable_coal_flagging)
-        baseline_coal = _resolve_baseline_coal_mask(
-            df,
-            enable_coal_flagging=enable_coal,
-            coal_rhob_max=req.coal_rhob_max,
-            coal_nphi_min=req.coal_nphi_min,
-            coal_window_size=req.coal_window_size,
-            coal_trend_factor=req.coal_trend_factor,
-            coal_buffer_pts=req.coal_buffer_pts,
-            coal_bridge_gap=req.coal_bridge_gap,
-            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-        )
-        # Badhole interval treatment for lithology volumes
-        bh_mode = (req.badhole_treatment or "none").strip().lower()
-        baseline_badhole = _resolve_baseline_badhole_mask(
-            df, auto_detect_if_missing=(bh_mode != "none")
-        )
-        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
-            df, baseline_coal, baseline_badhole, req.manual_overrides
-        )
-
         coal_flag_s = pd.Series(np.nan, index=df.index, dtype=float)
         coal_flag_s.loc[valid_mask] = np.where(coal_mask.loc[valid_mask], 1.0, 0.0)
         out_df["COAL_FLAG"] = coal_flag_s
@@ -6709,7 +7336,6 @@ def workspace_lithology(
                 out_df["VCOAL"] = pd.Series(0.0, index=df.index, dtype=float)
                 out_df.loc[~valid_mask, "VCOAL"] = np.nan
 
-        active_badhole = badhole_mask & (~coal_mask)
         out_df["BADHOLE"] = np.where(badhole_mask, 1.0, 0.0)
         if "BADHOLE" not in save_cols:
             save_cols.append("BADHOLE")
@@ -6719,7 +7345,13 @@ def workspace_lithology(
         if "BADHOLE_BASE" not in save_cols:
             save_cols.append("BADHOLE_BASE")
 
-        if bh_mode != "none" and active_badhole.any():
+        if bh_recon_curves:
+            for rcol, rser in bh_recon_curves.items():
+                out_df[rcol] = rser
+                if rcol not in save_cols:
+                    save_cols.append(rcol)
+
+        if bh_mode not in ("none", "reconstruct") and active_badhole.any():
             if bh_mode in ("vsh_gr", "gr"):
                 vsh_bh_s = _compute_vsh_from_request(
                     df, req, use_enhanced=req.use_enhanced_logs
@@ -6727,24 +7359,22 @@ def workspace_lithology(
                 bh_gr = active_badhole & vsh_bh_s.notna()
                 if bh_gr.any():
                     vsh_v = vsh_bh_s.loc[bh_gr].to_numpy(dtype=float)
-                    phin_sh = (
-                        float(req.dry_clay_point[0])
-                        if (req.dry_clay_point and req.dry_clay_point[0] is not None)
-                        else 0.33
+                    min1_pt_bh, clay_pt_bh, rho_fl = (
+                        _resolve_active_matrix_endpoints_for_den_corr(
+                            req, lith_model=model
+                        )
                     )
-                    rho_ma_sand = (
-                        float(req.dry_sand_point[1])
-                        if (req.dry_sand_point and req.dry_sand_point[1] is not None)
-                        else 2.65
-                    )
-                    rho_fl = (
-                        float(req.fluid_point[1])
-                        if (req.fluid_point and len(req.fluid_point) > 1)
-                        else 1.0
+                    phin_sh = clay_pt_bh[0]
+                    rho_ma_clean = min1_pt_bh[1]
+                    nphi_bh_col = _resolve_log_column(
+                        df,
+                        "NPHI",
+                        use_hc_corrected=False,
+                        use_enhanced=req.use_enhanced_logs,
                     )
                     nphi_raw_s = (
-                        pd.to_numeric(df["NPHI"], errors="coerce")
-                        if "NPHI" in df.columns
+                        pd.to_numeric(df[nphi_bh_col], errors="coerce")
+                        if nphi_bh_col is not None
                         else pd.Series(np.nan, index=df.index, dtype=float)
                     )
                     nphi_bh = (
@@ -6762,78 +7392,60 @@ def workspace_lithology(
                         pd.to_numeric(df.loc[bh_gr, "GR"], errors="coerce")
                         .fillna(50.0)
                         .to_numpy(dtype=float)
+                        if "GR" in df.columns
+                        else np.full(len(vsh_v), 50.0)
                     )
-                    # Endpoint-consistent den_correction parameters (honours the
-                    # matrix-clay-fluid triangle instead of a fixed phid_sh).
+                    # Endpoint-consistent den_correction parameters honouring the
+                    # active clastic or carbonate matrix-clay-fluid triangle.
                     try:
                         rho_ma_dc, phin_sh_dc, phid_sh_dc = (
                             den_correction_params_from_endpoints(
-                                (
-                                    float(req.dry_sand_point[0]),
-                                    rho_ma_sand,
-                                )
-                                if (
-                                    req.dry_sand_point
-                                    and req.dry_sand_point[0] is not None
-                                )
-                                else (-0.02, rho_ma_sand),
-                                (
-                                    phin_sh,
-                                    float(req.dry_clay_point[1]),
-                                )
-                                if (
-                                    req.dry_clay_point
-                                    and req.dry_clay_point[1] is not None
-                                )
-                                else (phin_sh, 2.7),
-                                rho_water=rho_fl,
+                                min1_pt_bh, clay_pt_bh, rho_water=rho_fl
                             )
                         )
                     except ValueError:
-                        rho_ma_dc, phin_sh_dc, phid_sh_dc = rho_ma_sand, phin_sh, 0.05
-                    rhob_rec = np.asarray(
-                        den_correction(
-                            nphi_bh,
-                            gr_bh,
-                            vsh_gr=vsh_v,
-                            phin_sh=phin_sh_dc,
-                            phid_sh=phid_sh_dc,
-                            rho_ma=rho_ma_dc,
-                            rho_water=rho_fl,
+                        rho_ma_dc, phin_sh_dc, phid_sh_dc = rho_ma_clean, phin_sh, 0.05
+                    rhob_rec = np.clip(
+                        np.asarray(
+                            den_correction(
+                                nphi_bh,
+                                gr_bh,
+                                vsh_gr=vsh_v,
+                                phin_sh=phin_sh_dc,
+                                phid_sh=phid_sh_dc,
+                                rho_ma=rho_ma_dc,
+                                rho_water=rho_fl,
+                            ),
+                            dtype=float,
                         ),
-                        dtype=float,
+                        1.65,
+                        2.98,
                     )
-                    if model == "carbonate":
-                        rho_c_bh = (
-                            float(req.dry_dolo_point[1])
-                            if (
-                                req.carbonate_model == "single"
-                                and req.carbonate_type == "dolostone"
-                            )
-                            else float(req.dry_calc_point[1])
-                        )
-                        rho_cl_bh = (
-                            float(req.dry_clay_point[1])
-                            if (
-                                req.dry_clay_point and req.dry_clay_point[1] is not None
-                            )
-                            else float(
-                                Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1]
-                            )
-                        )
-                        rho_ma_bh = (1.0 - vsh_v) * rho_c_bh + vsh_v * rho_cl_bh
-                    else:
-                        rho_ma_bh = np.asarray(
-                            rho_matrix(vsand=1.0 - vsh_v, vclay=vsh_v), dtype=float
-                        )
-                        rho_ma_bh = np.where(
-                            (rho_ma_bh > 1.2) & np.isfinite(rho_ma_bh),
-                            rho_ma_bh,
-                            rho_ma_sand,
-                        )
+                    # Persist reconstructed RHOB for track visual QC
+                    rhob_qc_col = _resolve_log_column(
+                        df,
+                        "RHOB",
+                        use_hc_corrected=False,
+                        use_enhanced=req.use_enhanced_logs,
+                    )
+                    rhob_den_s = (
+                        pd.to_numeric(df[rhob_qc_col], errors="coerce").copy()
+                        if rhob_qc_col is not None
+                        else pd.Series(np.nan, index=df.index, dtype=float)
+                    )
+                    rhob_den_s.loc[bh_gr] = rhob_rec
+                    den_flag_s = pd.Series(0.0, index=df.index, dtype=float)
+                    den_flag_s.loc[bh_gr] = 1.0
+                    out_df["RHOB_DEN_CORR"] = rhob_den_s
+                    out_df["DEN_CORR_FLAG"] = den_flag_s
+                    for rcol in ("RHOB_DEN_CORR", "DEN_CORR_FLAG"):
+                        if rcol not in save_cols:
+                            save_cols.append(rcol)
+
+                    # Consistent density porosity directly from den_correction's matrix-fluid frame
                     phit_bh = np.clip(
                         np.asarray(
-                            density_porosity(rhob_rec, rho_ma_bh, rho_fl), dtype=float
+                            density_porosity(rhob_rec, rho_ma_dc, rho_fl), dtype=float
                         ),
                         0.0,
                         0.45,
@@ -7057,6 +7669,7 @@ def workspace_lithology(
             "stats": stats,
             "multi_mineral_summary": mm_summary,
             "carbonate_summary": carbonate_summary,
+            "badhole_rhob_summary": badhole_rhob_summary,
             **dataframe_to_columnar(out_df),
         }
     except ValueError as e:
@@ -7449,11 +8062,61 @@ def workspace_porosity(
             project_id, well_name, req.min_depth, req.max_depth, req.zones
         )
         df = _apply_qc_weighted_inputs(df, req)
+        lith_model = (req.lithology_model or "").lower()
+        enable_coal = bool(req.enable_coal_flagging)
+        baseline_coal = _resolve_baseline_coal_mask(
+            df,
+            enable_coal_flagging=enable_coal,
+            coal_rhob_max=req.coal_rhob_max,
+            coal_nphi_min=req.coal_nphi_min,
+            coal_window_size=req.coal_window_size,
+            coal_trend_factor=req.coal_trend_factor,
+            coal_buffer_pts=req.coal_buffer_pts,
+            coal_bridge_gap=req.coal_bridge_gap,
+            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
+            coal_exclude_washout=req.coal_exclude_washout,
+            coal_washout_dcali=req.coal_washout_dcali,
+            coal_gr_max=req.coal_gr_max,
+        )
+        bh_mode = (req.badhole_treatment or "none").strip().lower()
+        baseline_badhole = _resolve_baseline_badhole_mask(
+            df, auto_detect_if_missing=(bh_mode != "none")
+        )
+        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
+            df, baseline_coal, baseline_badhole, req.manual_overrides
+        )
+        active_badhole = badhole_mask & (~coal_mask)
+
+        badhole_rhob_summary: Optional[Dict[str, Any]] = None
+        bh_recon_curves: Dict[str, pd.Series] = {}
         nphi, rhob = _select_nphi_rhob(
             df,
             use_hc_corrected=req.use_hc_corrected,
             use_enhanced=req.use_enhanced_logs,
         )
+        if bh_mode == "reconstruct" and active_badhole.any():
+            rhob_corr_s, rhob_syn_s, den_flag_s, badhole_rhob_summary = (
+                _prepare_badhole_reconstructed_rhob(
+                    df=df,
+                    req=req,
+                    badhole_mask=badhole_mask,
+                    coal_mask=coal_mask,
+                    lith_model=lith_model,
+                    method=req.badhole_rhob_method,
+                    include_nphi=bool(req.badhole_rhob_include_nphi),
+                    use_existing_qaqc=bool(req.use_qaqc_rhob_recon),
+                )
+            )
+            splice_bh = active_badhole & rhob_corr_s.notna()
+            if splice_bh.any():
+                rhob = rhob.copy()
+                rhob.loc[splice_bh] = rhob_corr_s.loc[splice_bh]
+            bh_recon_curves = {
+                "RHOB_DEN_CORR": rhob_corr_s,
+                "RHOB_SYN": rhob_syn_s,
+                "DEN_CORR_FLAG": den_flag_s,
+            }
+
         valid_mask = nphi.notna() & rhob.notna()
         if not valid_mask.any():
             raise ValueError(
@@ -7475,7 +8138,6 @@ def workspace_porosity(
         nphi_v = nphi_s.to_numpy(dtype=float)
         rhob_v = rhob_s.to_numpy(dtype=float)
 
-        lith_model = (req.lithology_model or "").lower()
         if lith_model == "ssc":
             candidate_min_cols = ("VSAND", "VSILT", "VCLAY", "VCOAL")
         elif lith_model == "carbonate":
@@ -7704,6 +8366,20 @@ def workspace_porosity(
                     pre_hc_rhob_arr = pd.to_numeric(
                         df.loc[valid_mask, pre_hc_rhob_col], errors="coerce"
                     ).to_numpy(dtype=float)
+                    if bh_mode == "reconstruct" and "RHOB_DEN_CORR" in bh_recon_curves:
+                        bh_valid_mask = active_badhole.loc[valid_mask].to_numpy(
+                            dtype=bool
+                        )
+                        bh_recon_arr = (
+                            bh_recon_curves["RHOB_DEN_CORR"]
+                            .loc[valid_mask]
+                            .to_numpy(dtype=float)
+                        )
+                        pre_hc_rhob_arr = np.where(
+                            bh_valid_mask & np.isfinite(bh_recon_arr),
+                            bh_recon_arr,
+                            pre_hc_rhob_arr,
+                        )
                     rho_fl_rhob_v = np.where(
                         np.isfinite(pre_hc_rhob_arr), pre_hc_rhob_arr, rhob_v
                     )
@@ -7928,35 +8604,13 @@ def workspace_porosity(
         phit_sh_s.loc[valid_mask] = np.clip(phit_sh_v, 0.0, 1.0)
         rhom_s.loc[valid_mask] = rho_ma
 
-        enable_coal = bool(req.enable_coal_flagging)
-        baseline_coal = _resolve_baseline_coal_mask(
-            df,
-            enable_coal_flagging=enable_coal,
-            coal_rhob_max=req.coal_rhob_max,
-            coal_nphi_min=req.coal_nphi_min,
-            coal_window_size=req.coal_window_size,
-            coal_trend_factor=req.coal_trend_factor,
-            coal_buffer_pts=req.coal_buffer_pts,
-            coal_bridge_gap=req.coal_bridge_gap,
-            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-        )
-        bh_mode = (req.badhole_treatment or "none").strip().lower()
-        baseline_badhole = _resolve_baseline_badhole_mask(
-            df, auto_detect_if_missing=(bh_mode != "none")
-        )
-        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
-            df, baseline_coal, baseline_badhole, req.manual_overrides
-        )
-
         active_coal = valid_mask & coal_mask
         if active_coal.any():
             phit_s.loc[active_coal] = 0.0
             phie_s.loc[active_coal] = 0.0
             phid_s.loc[active_coal] = 0.0
 
-        active_badhole = badhole_mask & (~coal_mask)
-
-        if bh_mode != "none" and active_badhole.any():
+        if bh_mode not in ("none", "reconstruct") and active_badhole.any():
             if bh_mode in ("vsh_gr", "gr"):
                 vsh_bh_s = _compute_vsh_from_request(
                     df, req, use_enhanced=req.use_enhanced_logs
@@ -7973,21 +8627,27 @@ def workspace_porosity(
                 bh_gr = active_badhole & vsh_bh_s.notna()
                 if bh_gr.any():
                     vsh_v = vsh_bh_s.loc[bh_gr].to_numpy(dtype=float)
-                    phin_sh = (
-                        float(req.dry_clay_point[0])
-                        if (req.dry_clay_point and req.dry_clay_point[0] is not None)
-                        else 0.33
+                    min1_pt_bh, clay_pt_bh, rho_fl_scalar = (
+                        _resolve_active_matrix_endpoints_for_den_corr(
+                            req, lith_model=lith_model
+                        )
                     )
-                    rho_ma_sand = (
-                        float(req.dry_sand_point[1])
-                        if (req.dry_sand_point and req.dry_sand_point[1] is not None)
-                        else 2.65
-                    )
-                    rho_fl = (
-                        float(req.fluid_point[1])
-                        if (req.fluid_point and len(req.fluid_point) > 1)
-                        else 1.0
-                    )
+                    phin_sh = clay_pt_bh[0]
+                    rho_ma_clean = min1_pt_bh[1]
+                    # Honor continuous fluid density engine if active, else scalar fluid_point
+                    if "RHO_FL" in rho_fl_curves:
+                        rho_fl_full_s = pd.Series(
+                            rho_fl_scalar, index=df.index, dtype=float
+                        )
+                        rho_fl_full_s.loc[valid_mask] = np.where(
+                            np.isfinite(rho_fl_curves["RHO_FL"]),
+                            rho_fl_curves["RHO_FL"],
+                            rho_fl_scalar,
+                        )
+                        rho_fl_use = rho_fl_full_s.loc[bh_gr].to_numpy(dtype=float)
+                    else:
+                        rho_fl_use = rho_fl_scalar
+
                     nphi_bh = (
                         nphi.loc[bh_gr]
                         .clip(0.0, 0.42)
@@ -8006,64 +8666,43 @@ def workspace_porosity(
                         if "GR" in df.columns
                         else np.full(len(vsh_v), 50.0)
                     )
-                    # Endpoint-consistent den_correction parameters (honours the
-                    # matrix-clay-fluid triangle instead of a fixed phid_sh).
+                    # Endpoint-consistent den_correction parameters honouring the
+                    # active clastic or carbonate matrix-clay-fluid triangle.
                     try:
                         rho_ma_dc, phin_sh_dc, phid_sh_dc = (
                             den_correction_params_from_endpoints(
-                                (
-                                    float(req.dry_sand_point[0]),
-                                    rho_ma_sand,
-                                )
-                                if (
-                                    req.dry_sand_point
-                                    and req.dry_sand_point[0] is not None
-                                )
-                                else (-0.02, rho_ma_sand),
-                                (
-                                    phin_sh,
-                                    float(req.dry_clay_point[1]),
-                                )
-                                if (
-                                    req.dry_clay_point
-                                    and req.dry_clay_point[1] is not None
-                                )
-                                else (phin_sh, 2.7),
-                                rho_water=rho_fl,
+                                min1_pt_bh, clay_pt_bh, rho_water=rho_fl_scalar
                             )
                         )
                     except ValueError:
-                        rho_ma_dc, phin_sh_dc, phid_sh_dc = rho_ma_sand, phin_sh, 0.05
-                    rhob_rec = np.asarray(
-                        den_correction(
-                            nphi_bh,
-                            gr_bh,
-                            vsh_gr=vsh_v,
-                            phin_sh=phin_sh_dc,
-                            phid_sh=phid_sh_dc,
-                            rho_ma=rho_ma_dc,
-                            rho_water=rho_fl,
+                        rho_ma_dc, phin_sh_dc, phid_sh_dc = rho_ma_clean, phin_sh, 0.05
+                    rhob_rec = np.clip(
+                        np.asarray(
+                            den_correction(
+                                nphi_bh,
+                                gr_bh,
+                                vsh_gr=vsh_v,
+                                phin_sh=phin_sh_dc,
+                                phid_sh=phid_sh_dc,
+                                rho_ma=rho_ma_dc,
+                                rho_water=rho_fl_use,
+                            ),
+                            dtype=float,
                         ),
-                        dtype=float,
+                        1.65,
+                        2.98,
                     )
+                    # Record reconstructed RHOB for track visual QC
+                    rhob_den_s = rhob.copy()
+                    rhob_den_s.loc[bh_gr] = rhob_rec
+                    den_flag_s = pd.Series(0.0, index=df.index, dtype=float)
+                    den_flag_s.loc[bh_gr] = 1.0
+                    bh_recon_curves["RHOB_DEN_CORR"] = rhob_den_s
+                    bh_recon_curves["DEN_CORR_FLAG"] = den_flag_s
+
                     if lith_model == "carbonate":
-                        rho_c_bh = (
-                            float(req.dry_dolo_point[1])
-                            if (
-                                req.carbonate_model == "single"
-                                and req.carbonate_type == "dolostone"
-                            )
-                            else float(req.dry_calc_point[1])
-                        )
-                        rho_cl_bh = (
-                            float(req.dry_clay_point[1])
-                            if (
-                                req.dry_clay_point and req.dry_clay_point[1] is not None
-                            )
-                            else float(
-                                Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1]
-                            )
-                        )
+                        rho_c_bh = min1_pt_bh[1]
+                        rho_cl_bh = clay_pt_bh[1]
                         rho_ma_bh = (1.0 - vsh_v) * rho_c_bh + vsh_v * rho_cl_bh
                     else:
                         rho_ma_bh = np.asarray(
@@ -8072,21 +8711,22 @@ def workspace_porosity(
                         rho_ma_bh = np.where(
                             (rho_ma_bh > 1.2) & np.isfinite(rho_ma_bh),
                             rho_ma_bh,
-                            rho_ma_sand,
+                            rho_ma_clean,
                         )
+                    # Consistent density porosity directly in den_correction's matrix-fluid frame
                     phid_bh = np.clip(
                         np.asarray(
-                            density_porosity(rhob_rec, rho_ma_bh, rho_fl), dtype=float
+                            density_porosity(rhob_rec, rho_ma_dc, rho_fl_use),
+                            dtype=float,
                         ),
                         0.0,
                         0.45,
                     )
-                    phit_sh_bh = np.clip(
-                        np.asarray(
-                            estimate_shale_porosity(nphi_bh, phid_bh), dtype=float
-                        ),
-                        0.0,
-                        0.45,
+                    # Endpoint-consistent wet clay porosity (avoids squaring Vsh in PHIE)
+                    phit_sh_bh = np.full(
+                        len(vsh_v),
+                        float(np.clip(phin_sh_dc - phid_sh_dc, 0.05, 0.45)),
+                        dtype=float,
                     )
                     phit_bh = phid_bh
                     if req.method.startswith("avg_"):
@@ -8094,9 +8734,9 @@ def workspace_porosity(
                             porosity_correction_averaging(
                                 nphi_bh,
                                 rhob_rec,
-                                rho_ma_bh,
+                                rho_ma_dc,
                                 method=req.method[4:],
-                                rho_fluid=rho_fl,
+                                rho_fluid=rho_fl_use,
                             ),
                             0.0,
                             1.0,
@@ -8187,6 +8827,8 @@ def workspace_porosity(
             _col = pd.Series(np.nan, index=df.index, dtype=float)
             _col.loc[valid_mask] = _arr
             out_df[_name] = _col
+        for _rcol, _rser in bh_recon_curves.items():
+            out_df[_rcol] = _rser
 
         # Carbonate secondary / separate-vug porosity (PHIS & PHI_VUG) when DTC/DT is available
         vug_curves: List[str] = []
@@ -8337,6 +8979,10 @@ def workspace_porosity(
                 "PHID_RAW_100",
                 "RHO_FL_TIER",
             ]
+        if bh_recon_curves:
+            save_poro_cols = save_poro_cols + [
+                c for c in bh_recon_curves if c not in save_poro_cols
+            ]
         save_row_mask = valid_mask | active_badhole
         should_clear_nulls = req.method.startswith("sonic_") or bh_mode in (
             "ignore",
@@ -8396,6 +9042,7 @@ def workspace_porosity(
             "core_metrics": core_metrics,
             "grain_density_correlation": gdc_provenance,
             "vug_summary": vug_summary,
+            "badhole_rhob_summary": badhole_rhob_summary,
             "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
             "rho_fl_pre_hc_rerouted": rho_fl_pre_hc_rerouted,
             "stats": {
@@ -8404,6 +9051,9 @@ def workspace_porosity(
                 "PHID": _curve_summary_stats(phid_s),
                 **{name: _curve_summary_stats(out_df[name]) for name in vug_curves},
                 **{name: _curve_summary_stats(out_df[name]) for name in rho_fl_curves},
+                **{
+                    name: _curve_summary_stats(out_df[name]) for name in bh_recon_curves
+                },
             },
             **dataframe_to_columnar(out_df),
         }
