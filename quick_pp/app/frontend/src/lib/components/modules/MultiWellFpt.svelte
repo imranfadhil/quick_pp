@@ -73,6 +73,7 @@
 			n: fpt.nSimulations,
 			zf: fpt.useZoneFilter,
 			gz: fpt.groupZones,
+			gw: fpt.groupByWell,
 			zg: $state.snapshot(fpt.zoneGroups),
 			az: fpt.activeZone,
 			zones: workbench.selectedZones,
@@ -82,6 +83,7 @@
 			ref: fpt.refDensity,
 			erm: fpt.excessRefMode,
 			srw: fpt.sharedRegionalWater,
+			srww: $state.snapshot(fpt.sharedRegionalWaterByWell),
 			fluids: $state.snapshot(fpt.allowedFluids),
 			fluidz: $state.snapshot(fpt.allowedFluidsByZone)
 		});
@@ -229,6 +231,46 @@
 				>
 					{counts.missing} point(s) lack TVDSS (no TVD/TVDSS curve, survey or TVDSS override)
 					— ignored.
+				</div>
+			{/if}
+
+			<!-- Multi-Well Fit Mode (Compare per-well interpretations vs Pool across wells) -->
+			{#if (fpt.scopeWells()?.length ?? projectData.wells.length) > 1}
+				<div
+					class="mt-1.5 flex items-center justify-between gap-1 border-t border-[var(--border-hairline)] pt-1.5 text-[9.5px]"
+				>
+					<div
+						class="flex h-5 items-center rounded-xs border border-[var(--border-hairline)] bg-white p-0.5"
+					>
+						<button
+							type="button"
+							onclick={() => fpt.setGroupByWell(true)}
+							class="h-4 rounded-xs px-1.5 font-semibold transition-colors {fpt.groupByWell
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+							title="Keep each well's saved pressure systems, gradients & contacts separate side-by-side"
+						>
+							Separate by well
+						</button>
+						<button
+							type="button"
+							onclick={() => fpt.setGroupByWell(false)}
+							class="h-4 rounded-xs px-1.5 font-semibold transition-colors {!fpt.groupByWell
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+							title="Pool matching zones / groups across selected wells into joint field-wide fits"
+						>
+							Pool across wells
+						</button>
+					</div>
+					<button
+						type="button"
+						onclick={() => fpt.syncFromIndividualWells()}
+						class="h-5 rounded-xs border border-sky-200 bg-sky-50 px-1.5 text-[9px] font-semibold text-sky-800 hover:bg-sky-100"
+						title="Re-import saved groups, overrides & water settings from each selected well"
+					>
+						↻ Sync wells
+					</button>
 				</div>
 			{/if}
 

@@ -11,8 +11,6 @@ import { METERS_PER_FOOT, type DepthUnit } from '$lib/utils/depthUnits';
 import { appStatus } from './status.svelte';
 import { projectData } from './projectData.svelte';
 import {
-	resolveMatchingProjectParamsEntry,
-	zoneSelectionKey,
 	zoneSelectionLabel
 } from './projectParams.svelte';
 import { workbench } from './workbench.svelte';
@@ -30,6 +28,8 @@ export interface FptZoneGroup {
 	id: string;
 	name: string;
 	zones: string[];
+	/** Optional well restriction when comparing multiple wells side-by-side. */
+	well_name?: string;
 }
 
 export interface FptZoneOffset {
@@ -141,6 +141,7 @@ export interface ZoneAnalysisResult {
 	warnings: string[];
 	n_points: number;
 	member_zones?: string[];
+	well_name?: string | null;
 	allowed_fluids?: FptPhase[];
 	zone_offsets?: FptZoneOffset[];
 }
@@ -206,6 +207,8 @@ class FptState {
 	nSimulations = $state<number>(2000);
 	useZoneFilter = $state<boolean>(true);
 	groupZones = $state<boolean>(true);
+	/** Keep each well's pressure systems separate when viewing 2+ wells (Compare) vs pooling across wells (Field-wide). */
+	groupByWell = $state<boolean>(true);
 	zoneGroups = $state<FptZoneGroup[]>([]);
 	activeZone = $state<string>('ALL');
 	filterPlotToActiveZone = $state<boolean>(false);
@@ -217,6 +220,8 @@ class FptState {
 	excessRefMode = $state<FptExcessRefMode>('shared');
 	/** Pool valid WATER points across all compartments into one shared regional aquifer line while keeping HC fits per compartment. */
 	sharedRegionalWater = $state<boolean>(false);
+	/** Per-well shared regional water flags inherited when comparing multiple wells. */
+	sharedRegionalWaterByWell = $state<Record<string, boolean>>({});
 	/** Normal hydrostatic baseline reference from surface (P = 0 @ TVDSS = 0). */
 	showHydrostaticLine = $state<boolean>(true);
 	hydrostaticDensity = $state<number>(1.03);
@@ -478,7 +483,12 @@ class FptState {
 		if (this.colorBy === 'group') this.colorBy = 'fluid';
 	}
 
-	buildZoneGroupsPayload(): Array<{ name: string; zones: string[]; allowed_fluids?: FptPhase[] }> {
+	buildZoneGroupsPayload(): Array<{
+		name: string;
+		zones: string[];
+		well_name?: string;
+		allowed_fluids?: FptPhase[];
+	}> {
 		return this.zoneGroups
 			.filter((g) => g.name.trim() && g.zones.length > 0)
 			.map((g) => {
@@ -488,6 +498,7 @@ class FptState {
 				return {
 					name,
 					zones: [...g.zones],
+					...(this.groupByWell && g.well_name ? { well_name: g.well_name } : {}),
 					...(explicitFluids?.length ? { allowed_fluids: [...explicitFluids] } : {})
 				};
 			});
@@ -523,29 +534,24 @@ class FptState {
 		return norm.length === 1 ? `well:${norm[0]}` : `wells:${norm.join('+')}`;
 	}
 
-	/** Storage key for `module_params.fpt` combining well scope and zone selection. */
-	settingsKey(
-		wells: string[] | null = this.scopeWells(),
-		zones: string[] | null | undefined = workbench.selectedZones
-	): string {
-		const wKey = this.wellScopeKey(wells);
-		const zKey = zoneSelectionKey(zones);
-		return wKey === 'all' ? zKey : `${wKey}|${zKey}`;
+	/** Storage key for `module_params.fpt`: keyed strictly by well scope so zone-filter changes never break saved settings. */
+	settingsKey(wells: string[] | null = this.scopeWells()): string {
+		return this.wellScopeKey(wells);
 	}
 
-	/** Human-readable label for the active well + zone scope. */
-	settingsLabel(
-		wells: string[] | null = this.scopeWells(),
-		zones: string[] | null | undefined = workbench.selectedZones
-	): string {
-		const zLbl = zoneSelectionLabel(zones);
-		if (!wells || wells.length === 0) return `All wells · ${zLbl}`;
+	/** Human-readable label for the active well scope. */
+	settingsLabel(wells: string[] | null = this.scopeWells()): string {
+		if (!wells || wells.length === 0) return 'All wells';
 		const norm = [...new Set(wells.map((w) => w.trim()).filter(Boolean))].sort();
-		const wLbl =
-			norm.length === 1
-				? norm[0]
-				: `${norm.length} wells (${norm.slice(0, 2).join(', ')}${norm.length > 2 ? '…' : ''})`;
-		return `${wLbl} · ${zLbl}`;
+		return norm.length === 1
+			? norm[0]
+			: `${norm.length} wells (${norm.slice(0, 2).join(', ')}${norm.length > 2 ? '…' : ''})`;
+	}
+
+	/** Number of wells currently targeted by the active scope. */
+	activeWellCount(): number {
+		const w = this.scopeWells();
+		return w ? w.length : projectData.wells.length;
 	}
 
 	/** Reset only per-scope interpretation settings (preserving display preferences like units/method). */
@@ -559,6 +565,7 @@ class FptState {
 		this.activeZone = 'ALL';
 		this.filterPlotToActiveZone = false;
 		this.sharedRegionalWater = false;
+		this.sharedRegionalWaterByWell = {};
 		this.refDensity = null;
 		this.selectedIds = [];
 		this.lastApplied = null;
@@ -572,6 +579,7 @@ class FptState {
 		if (Object.keys(this.allowedFluidsByZone).length > 0) return true;
 		if (FPT_PHASES.some((ph) => this.overrides[ph]?.enabled)) return true;
 		if (this.sharedRegionalWater) return true;
+		if (Object.keys(this.sharedRegionalWaterByWell).length > 0) return true;
 		if (this.refDensity !== null) return true;
 		if (this.fluidSystem !== 'OIL_WATER') return true;
 		return false;
@@ -584,13 +592,17 @@ class FptState {
 		if (Number.isFinite(p.nSimulations)) this.nSimulations = p.nSimulations;
 		if (typeof p.useZoneFilter === 'boolean') this.useZoneFilter = p.useZoneFilter;
 		if (typeof p.groupZones === 'boolean') this.groupZones = p.groupZones;
+		if (typeof p.groupByWell === 'boolean') this.groupByWell = p.groupByWell;
 		if (Array.isArray(p.zoneGroups)) {
 			this.zoneGroups = p.zoneGroups
 				.filter((g: any) => g && typeof g.name === 'string' && Array.isArray(g.zones))
 				.map((g: any, idx: number) => ({
 					id: typeof g.id === 'string' && g.id ? g.id : `grp_restored_${idx}`,
 					name: g.name,
-					zones: g.zones.map((z: any) => String(z).trim()).filter(Boolean)
+					zones: g.zones.map((z: any) => String(z).trim()).filter(Boolean),
+					...(typeof g.well_name === 'string' && g.well_name.trim()
+						? { well_name: g.well_name.trim() }
+						: {})
 				}));
 		} else {
 			this.zoneGroups = [];
@@ -625,6 +637,15 @@ class FptState {
 			this.excessRefMode = p.excessRefMode;
 		}
 		this.sharedRegionalWater = Boolean(p.sharedRegionalWater);
+		if (p.sharedRegionalWaterByWell && typeof p.sharedRegionalWaterByWell === 'object') {
+			const cleanSrw: Record<string, boolean> = {};
+			for (const [wn, flag] of Object.entries(p.sharedRegionalWaterByWell)) {
+				if (wn && flag) cleanSrw[wn] = true;
+			}
+			this.sharedRegionalWaterByWell = cleanSrw;
+		} else {
+			this.sharedRegionalWaterByWell = {};
+		}
 		if (typeof p.showHydrostaticLine === 'boolean') this.showHydrostaticLine = p.showHydrostaticLine;
 		if (Number.isFinite(p.hydrostaticDensity)) this.hydrostaticDensity = p.hydrostaticDensity;
 		if (Array.isArray(p.allowedFluids) && p.allowedFluids.length > 0) {
@@ -647,56 +668,253 @@ class FptState {
 		if (typeof p.autoAssignFluids === 'boolean') this.autoAssignFluids = p.autoAssignFluids;
 	}
 
-	/** Filter saved `module_params.fpt` entries to the active well scope and resolve the best zone match. */
+	/**
+	 * Resolve the latest saved `module_params.fpt` entry matching the active well scope,
+	 * regardless of zone-filter selection (supports new well-only keys and legacy zone-suffixed keys).
+	 */
 	private resolveScopedSavedEntry(
 		modMap: Record<string, any> | undefined,
-		wells: string[] | null = this.scopeWells(),
-		zones: string[] | null | undefined = workbench.selectedZones
+		wells: string[] | null = this.scopeWells()
 	): { entry: any; key: string } | null {
 		if (!modMap || typeof modMap !== 'object' || Object.keys(modMap).length === 0) return null;
 		const targetWellKey = this.wellScopeKey(wells);
-		const matchingByZoneKey: Record<string, any> = {};
-		const rawKeyLookup: Record<string, string> = {};
+		let best: { entry: any; key: string; ts: number; exactKey: boolean } | null = null;
 
 		for (const [rawKey, entry] of Object.entries(modMap)) {
 			if (!entry || typeof entry !== 'object') continue;
 			let entryWellKey: string;
-			let entryZoneKey: string;
 			if (rawKey.startsWith('well:') || rawKey.startsWith('wells:')) {
 				const sep = rawKey.indexOf('|');
 				entryWellKey = sep >= 0 ? rawKey.slice(0, sep) : rawKey;
-				entryZoneKey = sep >= 0 ? rawKey.slice(sep + 1) : 'all';
+			} else if (rawKey === 'all') {
+				const savedWells = Array.isArray(entry.selection?.well_names)
+					? entry.selection.well_names
+					: null;
+				entryWellKey = this.wellScopeKey(savedWells);
 			} else {
 				// Legacy zones-only key: infer well scope from recorded selection.well_names
 				const savedWells = Array.isArray(entry.selection?.well_names)
 					? entry.selection.well_names
 					: null;
 				entryWellKey = this.wellScopeKey(savedWells);
-				entryZoneKey = rawKey;
 			}
 			if (entryWellKey !== targetWellKey) continue;
-			// Prefer newer entry if both legacy and new key exist for the same zoneKey
-			const existing = matchingByZoneKey[entryZoneKey];
+			const ts = new Date(entry.saved_at || 0).getTime() || 0;
+			const exactKey = rawKey === targetWellKey;
 			if (
-				!existing ||
-				new Date(entry.saved_at || 0).getTime() >= new Date(existing.saved_at || 0).getTime()
+				!best ||
+				ts > best.ts ||
+				(ts === best.ts && exactKey && !best.exactKey)
 			) {
-				matchingByZoneKey[entryZoneKey] = entry;
-				rawKeyLookup[entryZoneKey] = rawKey;
+				best = { entry, key: rawKey, ts, exactKey };
 			}
 		}
 
-		if (Object.keys(matchingByZoneKey).length === 0) return null;
-		const resolved = resolveMatchingProjectParamsEntry(matchingByZoneKey, zones);
-		if (!resolved) return null;
-		return { entry: resolved.entry, key: rawKeyLookup[resolved.key] ?? resolved.key };
+		return best ? { entry: best.entry, key: best.key } : null;
 	}
 
 	/**
-	 * Transition cleanly between well scopes (e.g. well-by-well QC -> another well -> all wells).
+	 * Compose a multi-well view by merging each selected well's saved (or in-session draft)
+	 * individual interpretation (zone groups, manual overrides, fluid systems, regional water).
+	 */
+	composeFromPerWellSettings(
+		targetWells: string[] | null = this.scopeWells(),
+		separateByWell: boolean = this.groupByWell
+	): boolean {
+		const pid = workbench.projectId;
+		if (!pid) return false;
+		const candidates =
+			targetWells && targetWells.length > 0
+				? [...new Set(targetWells.map((w) => w.trim()).filter(Boolean))]
+				: projectData.wells.map((w) => w.name);
+		if (candidates.length <= 1) return false;
+
+		const modMap = (projectData.projectModuleParams as any)?.fpt;
+		const perWellParams: Array<{ wn: string; params: Record<string, any> }> = [];
+		for (const wn of candidates) {
+			const draft = this.sessionDrafts.get(`${pid}|well:${wn}`);
+			const saved = this.resolveScopedSavedEntry(modMap, [wn])?.entry?.params;
+			const params = draft ?? saved;
+			if (params && typeof params === 'object') {
+				perWellParams.push({ wn, params });
+			}
+		}
+		if (perWellParams.length === 0) return false;
+
+		const composedGroups: FptZoneGroup[] = [];
+		const composedOverridesByZone: Record<string, Record<FptPhase, FptOverride>> = {};
+		const composedFluidsByZone: Record<string, FptPhase[]> = {};
+		const composedSrwByWell: Record<string, boolean> = {};
+		const allAllowedFluids = new Set<FptPhase>();
+
+		// Detect group name collisions across wells for pooled mode
+		const groupNameCounts = new Map<string, number>();
+		for (const { params } of perWellParams) {
+			if (!Array.isArray(params.zoneGroups)) continue;
+			for (const g of params.zoneGroups) {
+				const k = String(g?.name || '').trim().toUpperCase();
+				if (k) groupNameCounts.set(k, (groupNameCounts.get(k) ?? 0) + 1);
+			}
+		}
+
+		const mergeWellGlobalOv = (
+			baseOv: Record<FptPhase, FptOverride>,
+			wellGlobalOv: any
+		): Record<FptPhase, FptOverride> => {
+			if (!wellGlobalOv || typeof wellGlobalOv !== 'object') return baseOv;
+			const out = { ...baseOv };
+			for (const ph of FPT_PHASES) {
+				if (!out[ph]?.enabled && wellGlobalOv[ph]?.enabled) {
+					out[ph] = { ...DEFAULT_OVERRIDES()[ph], ...wellGlobalOv[ph] };
+				}
+			}
+			return out;
+		};
+
+		let idxCounter = 0;
+		for (const { wn, params } of perWellParams) {
+			const wellFluids: FptPhase[] =
+				Array.isArray(params.allowedFluids) && params.allowedFluids.length > 0
+					? params.allowedFluids
+					: ['OIL', 'WATER'];
+			for (const fl of wellFluids) allAllowedFluids.add(fl);
+			if (params.sharedRegionalWater) {
+				composedSrwByWell[wn] = true;
+			}
+
+			const mapName = (rawName: string): string => {
+				const clean = rawName.trim();
+				if (separateByWell) return `${wn} · ${clean}`;
+				return (groupNameCounts.get(clean.toUpperCase()) ?? 0) > 1 ? `${wn} · ${clean}` : clean;
+			};
+
+			const wellOvByZone =
+				params.overridesByZone && typeof params.overridesByZone === 'object'
+					? (params.overridesByZone as Record<string, any>)
+					: {};
+			const wellFlByZone =
+				params.allowedFluidsByZone && typeof params.allowedFluidsByZone === 'object'
+					? (params.allowedFluidsByZone as Record<string, any>)
+					: {};
+
+			const mappedGroupNames = new Set<string>();
+			if (Array.isArray(params.zoneGroups)) {
+				for (const g of params.zoneGroups) {
+					const rawGName = String(g?.name || '').trim();
+					const zones = Array.isArray(g?.zones)
+						? g.zones.map((z: any) => String(z).trim()).filter(Boolean)
+						: [];
+					if (!rawGName || zones.length === 0) continue;
+					const outName = mapName(rawGName);
+					mappedGroupNames.add(rawGName.toUpperCase());
+					composedGroups.push({
+						id: `grp_composed_${idxCounter++}_${wn}`,
+						name: outName,
+						zones,
+						...(separateByWell ? { well_name: wn } : {})
+					});
+
+					// Carry over overrides for this group (falling back to well's global overrides)
+					const ovKey = this.findKeyCI(wellOvByZone, rawGName);
+					const def = DEFAULT_OVERRIDES();
+					let gOv: Record<FptPhase, FptOverride> = ovKey
+						? {
+								GAS: { ...def.GAS, ...(wellOvByZone[ovKey]?.GAS ?? {}) },
+								OIL: { ...def.OIL, ...(wellOvByZone[ovKey]?.OIL ?? {}) },
+								WATER: { ...def.WATER, ...(wellOvByZone[ovKey]?.WATER ?? {}) }
+							}
+						: def;
+					gOv = mergeWellGlobalOv(gOv, params.overrides);
+					if (FPT_PHASES.some((ph) => gOv[ph]?.enabled)) {
+						composedOverridesByZone[outName] = gOv;
+					}
+
+					// Carry over fluid system for this group (falling back to well's allowedFluids)
+					const flKey = this.findKeyCI(wellFlByZone, rawGName);
+					const gFl = flKey && Array.isArray(wellFlByZone[flKey]) ? wellFlByZone[flKey] : wellFluids;
+					if (gFl.length > 0) {
+						composedFluidsByZone[outName] = [...gFl] as FptPhase[];
+						for (const fl of gFl as FptPhase[]) allAllowedFluids.add(fl);
+					}
+				}
+			}
+
+			// Carry over per-zone overrides & fluid systems for ungrouped zones on this well
+			for (const [rawZ, ovVal] of Object.entries(wellOvByZone)) {
+				if (!rawZ || mappedGroupNames.has(rawZ.trim().toUpperCase())) continue;
+				const def = DEFAULT_OVERRIDES();
+				const mergedOv: Record<FptPhase, FptOverride> = {
+					GAS: { ...def.GAS, ...((ovVal as any)?.GAS ?? {}) },
+					OIL: { ...def.OIL, ...((ovVal as any)?.OIL ?? {}) },
+					WATER: { ...def.WATER, ...((ovVal as any)?.WATER ?? {}) }
+				};
+				if (FPT_PHASES.some((ph) => mergedOv[ph]?.enabled)) {
+					composedOverridesByZone[separateByWell ? `${wn} · ${rawZ}` : rawZ] = mergedOv;
+				}
+			}
+			for (const [rawZ, flVal] of Object.entries(wellFlByZone)) {
+				if (!rawZ || mappedGroupNames.has(rawZ.trim().toUpperCase())) continue;
+				if (Array.isArray(flVal) && flVal.length > 0) {
+					composedFluidsByZone[separateByWell ? `${wn} · ${rawZ}` : rawZ] = [
+						...(flVal as FptPhase[])
+					];
+					for (const fl of flVal as FptPhase[]) allAllowedFluids.add(fl);
+				}
+			}
+		}
+
+		const firstP = perWellParams[0].params;
+		if (firstP.pressureUnit) this.pressureUnit = firstP.pressureUnit;
+		if (firstP.method) this.method = firstP.method;
+		this.zoneGroups = composedGroups;
+		this.overridesByZone = composedOverridesByZone;
+		this.allowedFluidsByZone = composedFluidsByZone;
+		this.sharedRegionalWaterByWell = composedSrwByWell;
+		this.sharedRegionalWater = !separateByWell && Object.keys(composedSrwByWell).length > 0;
+		const mergedAllowed = FPT_PHASES.filter((p) => allAllowedFluids.has(p));
+		if (mergedAllowed.length > 0) {
+			this.allowedFluids = mergedAllowed;
+			this.fluidSystem = this.inferFluidSystem(mergedAllowed);
+		}
+		this.groupZones = true;
+		const names = perWellParams.map((x) => x.wn);
+		this.statusMsg = `Loaded saved interpretations from ${names.length} well(s): ${names.join(', ')}`;
+		return true;
+	}
+
+	/** Re-sync the current multi-well view from individual wells' saved interpretations. */
+	syncFromIndividualWells(): void {
+		const pid = workbench.projectId;
+		if (!pid || this.activeWellCount() <= 1) return;
+		this.analyzeSeq++;
+		this.resetInterpretationState();
+		const ok = this.composeFromPerWellSettings(this.scopeWells(), this.groupByWell);
+		if (!ok) {
+			this.statusMsg = `No saved individual-well FPT settings found for ${this.settingsLabel()}`;
+		}
+		this.settingsLoadedKey = `${pid}|${this.settingsKey()}`;
+	}
+
+	/** Toggle between comparing wells separately vs pooling across wells in multi-well view. */
+	setGroupByWell(separate: boolean): void {
+		if (this.groupByWell === separate) return;
+		this.groupByWell = separate;
+		if (this.activeWellCount() > 1) {
+			// Re-compose if we haven't saved an explicit override for this multi-well combination
+			const modMap = (projectData.projectModuleParams as any)?.fpt;
+			const hasExplicitMulti = Boolean(this.resolveScopedSavedEntry(modMap));
+			if (!hasExplicitMulti) {
+				this.resetInterpretationState();
+				this.composeFromPerWellSettings(this.scopeWells(), separate);
+			}
+		}
+	}
+
+	/**
+	 * Transition cleanly between well scopes (e.g. well-by-well QC -> another well -> multi-well compare).
 	 * Stashes any unsaved in-session interpretation for the outgoing well scope, cancels stale
-	 * in-flight requests, resets interpretation state, and restores saved/draft settings for the
-	 * incoming well scope.
+	 * in-flight requests, resets interpretation state, and restores saved/draft settings (or auto-composes
+	 * per-well saved interpretations when viewing 2+ wells together).
 	 */
 	switchScope(prevWellScopeId: string | null): void {
 		const pid = workbench.projectId;
@@ -716,12 +934,23 @@ class FptState {
 			return;
 		}
 		const restored = this.restoreSettings(true, false);
-		if (!restored) {
-			const modMap = (projectData.projectModuleParams as any)?.fpt;
-			// Only mark loaded if module_params is already populated; otherwise allow late async load to restore
-			this.settingsLoadedKey = modMap ? `${pid}|${this.settingsKey()}` : '';
-			this.statusMsg = `Clean interpretation scope: ${this.settingsLabel()}`;
+		if (restored) return;
+
+		// When viewing 2+ wells with no explicit multi-well save yet, automatically carry forward
+		// each selected well's individual saved interpretation so lines & contacts persist together!
+		if (this.activeWellCount() > 1) {
+			const composed = this.composeFromPerWellSettings(this.scopeWells(), this.groupByWell);
+			if (composed) {
+				const modMap = (projectData.projectModuleParams as any)?.fpt;
+				this.settingsLoadedKey = modMap ? `${pid}|${this.settingsKey()}` : '';
+				return;
+			}
 		}
+
+		const modMap = (projectData.projectModuleParams as any)?.fpt;
+		// Only mark loaded if module_params is already populated; otherwise allow late async load to restore
+		this.settingsLoadedKey = modMap ? `${pid}|${this.settingsKey()}` : '';
+		this.statusMsg = `Clean interpretation scope: ${this.settingsLabel()}`;
 	}
 
 	private base(): string | null {
@@ -833,6 +1062,7 @@ class FptState {
 				zones: this.scopeZones(),
 				active_zone: this.activeZone !== 'ALL' ? this.activeZone : null,
 				group_by_zone: this.groupZones,
+				group_by_well: this.groupByWell,
 				zone_groups: zoneGroupsPayload.length > 0 ? zoneGroupsPayload : null,
 				pressure_unit: this.pressureUnit,
 				depth_unit: this.depthUnit,
@@ -847,6 +1077,10 @@ class FptState {
 					Object.keys(allowedByZonePayload).length > 0 ? allowedByZonePayload : null,
 				excess_reference_mode: this.excessRefMode,
 				shared_regional_water: this.sharedRegionalWater,
+				shared_regional_water_by_well:
+					Object.keys(this.sharedRegionalWaterByWell).length > 0
+						? this.sharedRegionalWaterByWell
+						: null,
 				ref_water_gradient:
 					this.refDensity !== null && Number.isFinite(Number(this.refDensity))
 						? densityToGradient(Number(this.refDensity), this.pressureUnit, this.depthUnit)
@@ -1093,6 +1327,7 @@ class FptState {
 			nSimulations: this.nSimulations,
 			useZoneFilter: this.useZoneFilter,
 			groupZones: this.groupZones,
+			groupByWell: this.groupByWell,
 			zoneGroups: $state.snapshot(this.zoneGroups),
 			activeZone: this.activeZone,
 			overrides: $state.snapshot(this.overrides),
@@ -1100,6 +1335,7 @@ class FptState {
 			refDensity: this.refDensity,
 			excessRefMode: this.excessRefMode,
 			sharedRegionalWater: this.sharedRegionalWater,
+			sharedRegionalWaterByWell: $state.snapshot(this.sharedRegionalWaterByWell),
 			showHydrostaticLine: this.showHydrostaticLine,
 			hydrostaticDensity: this.hydrostaticDensity,
 			allowedFluids: $state.snapshot(this.allowedFluids),
@@ -1119,19 +1355,29 @@ class FptState {
 		};
 	}
 
-	/** Restore saved settings matching the current well + zone scope. */
+	/** Restore saved settings matching the current well scope (or compose from per-well saves when viewing 2+ wells). */
 	restoreSettings(force = false, triggerAnalyze = true): boolean {
 		const modMap = (projectData.projectModuleParams as any)?.fpt;
-		const resolved = this.resolveScopedSavedEntry(modMap);
-		const p = resolved?.entry?.params;
-		if (!p) return false;
 		const key = `${workbench.projectId}|${this.settingsKey()}`;
 		if (!force && this.settingsLoadedKey === key) return false;
-		this.settingsLoadedKey = key;
-		this.applySnapshot(p);
-		this.statusMsg = `Restored saved FPT settings (${resolved?.entry?.label ?? this.settingsLabel()})`;
-		if (triggerAnalyze) void this.analyze();
-		return true;
+		const resolved = this.resolveScopedSavedEntry(modMap);
+		const p = resolved?.entry?.params;
+		if (p) {
+			this.settingsLoadedKey = key;
+			this.applySnapshot(p);
+			this.statusMsg = `Restored saved FPT settings (${resolved?.entry?.label ?? this.settingsLabel()})`;
+			if (triggerAnalyze) void this.analyze();
+			return true;
+		}
+		if (this.activeWellCount() > 1 && modMap) {
+			const composed = this.composeFromPerWellSettings(this.scopeWells(), this.groupByWell);
+			this.settingsLoadedKey = key;
+			if (composed) {
+				if (triggerAnalyze) void this.analyze();
+				return true;
+			}
+		}
+		return false;
 	}
 
 	async saveSettings(): Promise<void> {
@@ -1207,7 +1453,7 @@ class FptState {
 
 		// Resolve saved settings or active session draft for this exact well / field scope
 		const draft = this.sessionDrafts.get(`${pid}|${wKey}`);
-		const saved = this.resolveScopedSavedEntry(modMap, targetWells, null)?.entry?.params;
+		const saved = this.resolveScopedSavedEntry(modMap, targetWells)?.entry?.params;
 		const params: Record<string, any> = draft ?? saved ?? {};
 
 		const pu: FptPressureUnit = params.pressureUnit || this.pressureUnit || 'psi';

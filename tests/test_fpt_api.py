@@ -804,7 +804,9 @@ def test_shared_regional_water_line_across_systems(fpt_client):
     assert r_on["by_zone"]["Sys2"]["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(
         owc_s2, abs=0.2
     )
-    assert r_on["by_zone"]["Sys1"]["gradients"]["WATER"]["method"].startswith("regional")
+    assert r_on["by_zone"]["Sys1"]["gradients"]["WATER"]["method"].startswith(
+        "regional"
+    )
 
     # Shared excess-pressure baseline centers on the regional aquifer (water points ~ 0 excess)
     assert r_on["shared_reference"]["source_group"] == "Regional Aquifer"
@@ -823,9 +825,113 @@ def test_shared_regional_water_line_across_systems(fpt_client):
         overrides_by_zone={"Sys2": {"WATER": {"density_gcc": 1.10}}},
         n_simulations=100,
     )
-    assert r_ov["by_zone"]["Sys2"]["gradients"]["WATER"]["density_gcc"] == pytest.approx(
-        1.10, abs=0.01
-    )
+    assert r_ov["by_zone"]["Sys2"]["gradients"]["WATER"][
+        "density_gcc"
+    ] == pytest.approx(1.10, abs=0.01)
     assert r_ov["by_zone"]["Sys2"]["gradients"]["WATER"]["method"] == "fixed_gradient"
-    assert r_ov["by_zone"]["Sys1"]["gradients"]["WATER"]["method"].startswith("regional")
+    assert r_ov["by_zone"]["Sys1"]["gradients"]["WATER"]["method"].startswith(
+        "regional"
+    )
 
+
+def test_group_by_well_preserves_per_well_systems_and_contacts(fpt_client):
+    """When comparing 2 wells with group_by_well=True, each well's saved pressure systems,
+    overrides, and per-well regional water remain isolated side-by-side even if raw zone names
+    overlap, while group_by_well=False pools across wells."""
+    pid, session = fpt_client
+    wa = Well(db_session=session, project_id=pid, name="CMP-A", uwi="CMP-A")
+    wb = Well(db_session=session, project_id=pid, name="CMP-B", uwi="CMP-B")
+    wa.save()
+    wb.save()
+    for w in (wa, wb):
+        w.add_well_surveys(
+            [
+                {"md": 0.0, "inc": 0.0, "azim": 0.0},
+                {"md": 2500.0, "inc": 0.0, "azim": 0.0},
+            ]
+        )
+
+    owc_a, p_a = 1420.0, 2200.0
+    owc_b, p_b = 1450.0, 2020.0  # Depleted / distinct fault block (-~180 psi)
+
+    wa.add_pressure_tests(
+        [
+            {
+                "depth": z,
+                "pressure": p_a + PSI_PER_M_OIL * (z - owc_a),
+                "fluid_type": "OIL",
+                "zone": "S1",
+            }
+            for z in (1400.0, 1408.0, 1415.0)
+        ]
+        + [
+            {
+                "depth": z,
+                "pressure": p_a + PSI_PER_M_WATER * (z - owc_a),
+                "fluid_type": "WATER",
+                "zone": "S2",
+            }
+            for z in (1425.0, 1435.0, 1445.0)
+        ]
+    )
+    wb.add_pressure_tests(
+        [
+            {
+                "depth": z,
+                "pressure": p_b + PSI_PER_M_OIL * (z - owc_b),
+                "fluid_type": "OIL",
+                "zone": "S1",
+            }
+            for z in (1425.0, 1435.0, 1442.0)
+        ]
+        + [
+            {
+                "depth": z,
+                "pressure": p_b + PSI_PER_M_WATER * (z - owc_b),
+                "fluid_type": "WATER",
+                "zone": "S2",
+            }
+            for z in (1455.0, 1465.0, 1475.0)
+        ]
+    )
+    session.commit()
+    session.expire_all()
+
+    r_cmp = _analyze(
+        pid,
+        well_names=["CMP-A", "CMP-B"],
+        group_by_zone=True,
+        group_by_well=True,
+        zone_groups=[
+            {"name": "CMP-A · System 1", "zones": ["S1", "S2"], "well_name": "CMP-A"},
+            {"name": "CMP-B · System 1", "zones": ["S1", "S2"], "well_name": "CMP-B"},
+        ],
+        overrides_by_zone={"CMP-A · System 1": {"OIL": {"density_gcc": 0.78}}},
+        n_simulations=100,
+    )
+    assert set(r_cmp["by_zone"].keys()) == {"CMP-A · System 1", "CMP-B · System 1"}
+    assert r_cmp["by_zone"]["CMP-A · System 1"]["well_name"] == "CMP-A"
+    assert r_cmp["by_zone"]["CMP-B · System 1"]["well_name"] == "CMP-B"
+    assert r_cmp["by_zone"]["CMP-A · System 1"]["contacts"]["OWC"][
+        "tvdss_p50"
+    ] == pytest.approx(owc_a, abs=1.0)
+    assert r_cmp["by_zone"]["CMP-B · System 1"]["contacts"]["OWC"][
+        "tvdss_p50"
+    ] == pytest.approx(owc_b, abs=0.3)
+    # Override on CMP-A does not leak into CMP-B
+    assert r_cmp["by_zone"]["CMP-A · System 1"]["gradients"]["OIL"][
+        "density_gcc"
+    ] == pytest.approx(0.78, abs=0.01)
+    assert r_cmp["by_zone"]["CMP-B · System 1"]["gradients"]["OIL"]["method"] == "ols"
+
+    # With group_by_well=False and un-scoped zone group, both wells pool into one compartment
+    r_pool = _analyze(
+        pid,
+        well_names=["CMP-A", "CMP-B"],
+        group_by_zone=True,
+        group_by_well=False,
+        zone_groups=[{"name": "Field System", "zones": ["S1", "S2"]}],
+        n_simulations=100,
+    )
+    assert set(r_pool["by_zone"].keys()) == {"Field System"}
+    assert r_pool["by_zone"]["Field System"]["n_points"] == 12
