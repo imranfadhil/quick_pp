@@ -472,7 +472,6 @@ export function buildFptTrackPlotItems(opts: FptLogTrackBuildOptions): FptLogTra
 	}
 
 	// 4. Per-compartment Gradient Lines + Inline Density Callouts + Full-Width Contacts
-	const seenContacts = new Set<string>();
 	const toMeters = (zDisp: number) => (du === 'ft' ? zDisp * 0.3048 : zDisp);
 
 	for (const [zName, zRes] of zoneEntries) {
@@ -547,66 +546,18 @@ export function buildFptTrackPlotItems(opts: FptLogTrackBuildOptions): FptLogTra
 				text: `${PHASE_SHORT[ph]} ${g.density_gcc.toFixed(2)}`
 			});
 		}
+	}
 
-		// Full-width fluid contact lines + P10–P90 bands
-		if (showFullWidthContacts) {
-			for (const cRaw of Object.values(zRes.contacts ?? {})) {
-				const c = cRaw as FptContact | undefined;
-				if (!c || !Number.isFinite(c.tvdss_p50_m)) continue;
-				const dedupKey = `${c.contact_type}:${Math.round(c.tvdss_p50_m * 10)}`;
-				if (seenContacts.has(dedupKey)) continue;
-				seenContacts.add(dedupKey);
-
-				const yP50 = depthIndex === 'TVDSS' ? c.tvdss_p50_m : tvdssToMd(c.tvdss_p50_m);
-				const yP10 = depthIndex === 'TVDSS' ? c.tvdss_p10_m : tvdssToMd(c.tvdss_p10_m);
-				const yP90 = depthIndex === 'TVDSS' ? c.tvdss_p90_m : tvdssToMd(c.tvdss_p90_m);
-				if (!Number.isFinite(yP50)) continue;
-
-				const color = FPT_FLUID_COLORS[c.lower_fluid] ?? '#3B82F6';
-				if (Number.isFinite(yP10) && Number.isFinite(yP90) && Math.abs(yP90 - yP10) > 0.05) {
-					shapes.push({
-						type: 'rect',
-						xref: 'paper',
-						yref: 'y',
-						x0: 0,
-						x1: 1,
-						y0: Math.min(yP10, yP90),
-						y1: Math.max(yP10, yP90),
-						fillcolor: color,
-						opacity: 0.08,
-						line: { width: 0 },
-						layer: 'below'
-					});
-				}
-				shapes.push({
-					type: 'line',
-					xref: 'paper',
-					yref: 'y',
-					x0: 0,
-					x1: 1,
-					y0: yP50,
-					y1: yP50,
-					line: { color, width: 1.5, dash: 'dash' },
-					layer: 'above'
-				});
-				annotations.push({
-					xref: 'paper',
-					yref: 'y',
-					x: fptDomain[1] - 0.002,
-					y: yP50,
-					xanchor: 'right',
-					yanchor: 'bottom',
-					showarrow: false,
-					captureevents: false,
-					font: { family: 'JetBrains Mono, monospace', size: 8, color: '#0F172A' },
-					bgcolor: 'rgba(255, 255, 255, 0.92)',
-					bordercolor: color,
-					borderwidth: 1,
-					borderpad: 1.5,
-					text: `<b>${grpPrefix}${c.label}</b> ${formatDepth(c.tvdss_p50_m)}`
-				});
-			}
-		}
+	if (showFullWidthContacts) {
+		const contactItems = buildFptContactPlotItems({
+			res,
+			depthIndex,
+			labelX: fptDomain[1] - 0.002,
+			tvdssToMd,
+			formatDepth
+		});
+		shapes.push(...contactItems.shapes);
+		annotations.push(...contactItems.annotations);
 	}
 
 	// 5. Pressure Stations (offset wells faded in Field mode, active well bold + mismatch halo)
@@ -785,4 +736,304 @@ export function lookupFptAtCursorDepth(
 			best.fluid_type !== logFluid
 	);
 	return { point: best, distM: bestDist, logFluid, mismatch };
+}
+
+export interface FptContactPlotOptions {
+	res: FptResult;
+	depthIndex: 'MD' | 'TVDSS';
+	labelX: number;
+	tvdssToMd: (tvdss: number) => number;
+	formatDepth: (depthM: number) => string;
+	filterContact?: (contact: FptContact) => boolean;
+}
+
+/**
+ * Build full-width FPT fluid contact lines, P10–P90 uncertainty bands, and labels.
+ * Used both inside `buildFptTrackPlotItems` and standalone when the FPT track itself is
+ * hidden (e.g., stations live in an adjacent zone) while a projected contact crosses
+ * through the active zone.
+ */
+export function buildFptContactPlotItems(opts: FptContactPlotOptions): {
+	shapes: any[];
+	annotations: any[];
+} {
+	const { res, depthIndex, labelX, tvdssToMd, formatDepth, filterContact } = opts;
+	const shapes: any[] = [];
+	const annotations: any[] = [];
+	const seenContacts = new Set<string>();
+
+	const zoneEntries: Array<[string, any]> = [];
+	if (res.by_zone && Object.keys(res.by_zone).length > 0) {
+		for (const [zn, zr] of Object.entries(res.by_zone)) {
+			zoneEntries.push([zn, zr]);
+		}
+	} else {
+		zoneEntries.push(['', { contacts: res.contacts }]);
+	}
+
+	for (const [zName, zRes] of zoneEntries) {
+		const grpPrefix = zoneEntries.length > 1 && zName ? `[${zName}] ` : '';
+		for (const cRaw of Object.values(zRes.contacts ?? {})) {
+			const c = cRaw as FptContact | undefined;
+			if (!c || !Number.isFinite(c.tvdss_p50_m)) continue;
+			if (filterContact && !filterContact(c)) continue;
+			const dedupKey = `${c.contact_type}:${Math.round(c.tvdss_p50_m * 10)}`;
+			if (seenContacts.has(dedupKey)) continue;
+			seenContacts.add(dedupKey);
+
+			const yP50 = depthIndex === 'TVDSS' ? c.tvdss_p50_m : tvdssToMd(c.tvdss_p50_m);
+			const yP10 = depthIndex === 'TVDSS' ? c.tvdss_p10_m : tvdssToMd(c.tvdss_p10_m);
+			const yP90 = depthIndex === 'TVDSS' ? c.tvdss_p90_m : tvdssToMd(c.tvdss_p90_m);
+			if (!Number.isFinite(yP50)) continue;
+
+			const color = FPT_FLUID_COLORS[c.lower_fluid] ?? '#3B82F6';
+			if (Number.isFinite(yP10) && Number.isFinite(yP90) && Math.abs(yP90 - yP10) > 0.05) {
+				shapes.push({
+					type: 'rect',
+					xref: 'paper',
+					yref: 'y',
+					x0: 0,
+					x1: 1,
+					y0: Math.min(yP10, yP90),
+					y1: Math.max(yP10, yP90),
+					fillcolor: color,
+					opacity: 0.08,
+					line: { width: 0 },
+					layer: 'below'
+				});
+			}
+			shapes.push({
+				type: 'line',
+				xref: 'paper',
+				yref: 'y',
+				x0: 0,
+				x1: 1,
+				y0: yP50,
+				y1: yP50,
+				line: { color, width: 1.5, dash: 'dash' },
+				layer: 'above'
+			});
+			annotations.push({
+				xref: 'paper',
+				yref: 'y',
+				x: labelX,
+				y: yP50,
+				xanchor: 'right',
+				yanchor: 'bottom',
+				showarrow: false,
+				captureevents: false,
+				font: { family: 'JetBrains Mono, monospace', size: 8, color: '#0F172A' },
+				bgcolor: 'rgba(255, 255, 255, 0.92)',
+				bordercolor: color,
+				borderwidth: 1,
+				borderpad: 1.5,
+				text: `<b>${grpPrefix}${c.label}</b> ${formatDepth(c.tvdss_p50_m)}`
+			});
+		}
+	}
+
+	return { shapes, annotations };
+}
+
+function finiteNum(value: unknown): number | null {
+	if (typeof value !== 'number' && typeof value !== 'string') return null;
+	if (typeof value === 'string' && !value.trim()) return null;
+	const n = Number(value);
+	return Number.isFinite(n) ? n : null;
+}
+
+function tvdssInSpans(tvdss: number, spans: readonly [number, number][]): boolean {
+	for (const [lo, hi] of spans) {
+		if (tvdss >= lo && tvdss <= hi) return true;
+	}
+	return false;
+}
+
+function tvdssIntervalOverlapsSpans(
+	lo: number,
+	hi: number,
+	spans: readonly [number, number][]
+): boolean {
+	const a = Math.min(lo, hi);
+	const b = Math.max(lo, hi);
+	for (const [sLo, sHi] of spans) {
+		if (a <= sHi && b >= sLo) return true;
+	}
+	return false;
+}
+
+export interface ActiveZoneFptFilterOptions {
+	hasActiveFilter: boolean;
+	selectedZones: readonly string[];
+	hasDepthFilter: boolean;
+	isDepthInActiveFilter: (md: number) => boolean;
+	activeTvdssSpans: readonly [number, number][];
+	tvdssToMd: (tvdss: number) => number;
+}
+
+/**
+ * Check whether any raw well pressure test record falls inside the active zone/depth filter.
+ * Uses MD directly when present, falling back to `tvdssToMd(tvdss)` or stored zone name only
+ * when depth coordinates are absent.
+ */
+export function hasWellPressureTestInActiveFilter(
+	tests: readonly Record<string, any>[],
+	opts: ActiveZoneFptFilterOptions
+): boolean {
+	if (!tests || tests.length === 0) return false;
+	const allowedZonesUpper = new Set(
+		opts.selectedZones.map((z) => String(z).trim().toUpperCase()).filter(Boolean)
+	);
+	for (const t of tests) {
+		if (!t) continue;
+		const md = finiteNum(t.depth ?? t.md ?? t.MD ?? t.DEPTH);
+		const tvdss = finiteNum(t.tvdss ?? t.TVDSS);
+		if (!opts.hasActiveFilter) {
+			if (md !== null || tvdss !== null) return true;
+			continue;
+		}
+		if (md !== null) {
+			if (opts.isDepthInActiveFilter(md)) return true;
+			continue;
+		}
+		if (tvdss !== null) {
+			if (
+				opts.activeTvdssSpans.length > 0
+					? tvdssInSpans(tvdss, opts.activeTvdssSpans)
+					: opts.isDepthInActiveFilter(opts.tvdssToMd(tvdss))
+			) {
+				return true;
+			}
+			continue;
+		}
+		if (!opts.hasDepthFilter && allowedZonesUpper.size > 0 && typeof t.zone === 'string') {
+			if (allowedZonesUpper.has(t.zone.trim().toUpperCase())) return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * Check whether an FPT fluid contact (P50 depth or P10–P90 uncertainty band) intersects
+ * the active zone / depth filter.
+ */
+export function isFptContactInActiveFilter(
+	contact: FptContact,
+	opts: Pick<
+		ActiveZoneFptFilterOptions,
+		'hasActiveFilter' | 'isDepthInActiveFilter' | 'activeTvdssSpans' | 'tvdssToMd'
+	>
+): boolean {
+	if (!contact || !Number.isFinite(contact.tvdss_p50_m)) return false;
+	if (!opts.hasActiveFilter) return true;
+	const p50 = contact.tvdss_p50_m;
+	const hasBand = Number.isFinite(contact.tvdss_p10_m) && Number.isFinite(contact.tvdss_p90_m);
+	if (opts.activeTvdssSpans.length > 0) {
+		if (tvdssInSpans(p50, opts.activeTvdssSpans)) return true;
+		if (hasBand && tvdssIntervalOverlapsSpans(contact.tvdss_p10_m, contact.tvdss_p90_m, opts.activeTvdssSpans)) {
+			return true;
+		}
+		return false;
+	}
+	if (opts.isDepthInActiveFilter(opts.tvdssToMd(p50))) return true;
+	if (hasBand) {
+		const md10 = opts.tvdssToMd(contact.tvdss_p10_m);
+		const md90 = opts.tvdssToMd(contact.tvdss_p90_m);
+		if (opts.isDepthInActiveFilter(md10) || opts.isDepthInActiveFilter(md90)) return true;
+	}
+	return false;
+}
+
+/**
+ * Determine whether analyzed FPT overlay data has stations and/or fluid contacts
+ * in the active zone / depth filter.
+ *
+ * For offset wells in `field` scope, stations are matched against `activeTvdssSpans`
+ * (structural TVDSS) rather than offset-well MD.
+ */
+export function hasFptOverlayDataInActiveFilter(
+	res: FptResult | null,
+	opts: ActiveZoneFptFilterOptions & {
+		scope: FptOverlayScope;
+		activeWellName: string | null;
+	}
+): { hasStations: boolean; hasContacts: boolean } {
+	if (!res) return { hasStations: false, hasContacts: false };
+	const allowedZonesUpper = new Set(
+		opts.selectedZones.map((z) => String(z).trim().toUpperCase()).filter(Boolean)
+	);
+
+	let hasStations = false;
+	for (const p of res.points ?? []) {
+		const isActiveWell = !opts.activeWellName || p.well_name === opts.activeWellName;
+		if (!isActiveWell && (opts.scope !== 'field' || p.test_quality !== 'VALID')) {
+			continue;
+		}
+		const md = finiteNum(p.md);
+		const tvdss = finiteNum(p.tvdss);
+		if (!opts.hasActiveFilter) {
+			if (md !== null || tvdss !== null) {
+				hasStations = true;
+				break;
+			}
+			continue;
+		}
+		if (isActiveWell) {
+			if (md !== null) {
+				if (opts.isDepthInActiveFilter(md)) {
+					hasStations = true;
+					break;
+				}
+			} else if (tvdss !== null) {
+				const hit =
+					opts.activeTvdssSpans.length > 0
+						? tvdssInSpans(tvdss, opts.activeTvdssSpans)
+						: opts.isDepthInActiveFilter(opts.tvdssToMd(tvdss));
+				if (hit) {
+					hasStations = true;
+					break;
+				}
+			} else if (!opts.hasDepthFilter && allowedZonesUpper.size > 0 && p.zone) {
+				if (allowedZonesUpper.has(p.zone.trim().toUpperCase())) {
+					hasStations = true;
+					break;
+				}
+			}
+		} else {
+			// Offset well in Field scope: compare in TVDSS, never offset-well MD
+			if (tvdss !== null && opts.activeTvdssSpans.length > 0) {
+				if (tvdssInSpans(tvdss, opts.activeTvdssSpans)) {
+					hasStations = true;
+					break;
+				}
+			} else if (
+				opts.activeTvdssSpans.length === 0 &&
+				!opts.hasDepthFilter &&
+				allowedZonesUpper.size > 0 &&
+				p.zone
+			) {
+				if (allowedZonesUpper.has(p.zone.trim().toUpperCase())) {
+					hasStations = true;
+					break;
+				}
+			}
+		}
+	}
+
+	let hasContacts = false;
+	const zoneEntries: any[] =
+		res.by_zone && Object.keys(res.by_zone).length > 0
+			? Object.values(res.by_zone)
+			: [{ contacts: res.contacts }];
+	outer: for (const zRes of zoneEntries) {
+		for (const cRaw of Object.values(zRes?.contacts ?? {})) {
+			const c = cRaw as FptContact | undefined;
+			if (c && isFptContactInActiveFilter(c, opts)) {
+				hasContacts = true;
+				break outer;
+			}
+		}
+	}
+
+	return { hasStations, hasContacts };
 }

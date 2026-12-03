@@ -29,7 +29,10 @@
 	import {
 		POROSITY_TRACK_RANGE,
 		RHOB_SCALES,
+		buildActiveDepthSpans,
 		getTrackLayout,
+		hasCurveDataInIndices,
+		isIntervalInActiveFilter,
 		buildCaliBsFillSeries,
 		caliInToTrack1X,
 		rhobToTrack3X,
@@ -42,8 +45,12 @@
 		type FptResult
 	} from '$lib/state/fpt.svelte';
 	import {
+		buildFptContactPlotItems,
 		buildFptTrackPlotItems,
 		computeFptTrackXRange,
+		hasFptOverlayDataInActiveFilter,
+		hasWellPressureTestInActiveFilter,
+		isFptContactInActiveFilter,
 		lookupFptAtCursorDepth,
 		type FptOverlayScope,
 		type FptTrackMode
@@ -264,11 +271,35 @@
 		depthIndex === 'TVDSS' && hasTvdss ? 'TVDSS' : 'MD'
 	);
 
+	let activeMdSpans = $derived.by(() =>
+		buildActiveDepthSpans(wellData.deptCurve, wellData.visibleIndices)
+	);
+	let activeTvdssSpans = $derived.by<Array<[number, number]>>(() =>
+		activeMdSpans.map(([lo, hi]) => {
+			const t0 = mdToTvdss(lo);
+			const t1 = mdToTvdss(hi);
+			return [Math.min(t0, t1), Math.max(t0, t1)];
+		})
+	);
+	function isIntervalActive(topDepth: number, bottomDepth: number): boolean {
+		return isIntervalInActiveFilter(topDepth, bottomDepth, {
+			hasActiveFilter: wellData.hasActiveFilter,
+			isDepthInActiveFilter: (d) => wellData.isDepthInActiveFilter(d),
+			activeMdSpans
+		});
+	}
+
 	let showDualDepth = $derived(hasTvdss && showTvdssTrack);
 	let showZoneColumn = $derived(wellData.tops.length > 0);
-	let showPerfColumn = $derived(
-		wellData.perforations.some((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
+	let activePerforations = $derived(
+		wellData.perforations.filter(
+			(p) =>
+				Number.isFinite(p.top) &&
+				Number.isFinite(p.bottom) &&
+				isIntervalActive(p.top, p.bottom)
+		)
 	);
+	let showPerfColumn = $derived(activePerforations.length > 0);
 	let depthTrackWidth = $derived(showDualDepth ? DUAL_DEPTH_WIDTH : SINGLE_DEPTH_WIDTH);
 	let zoneTrackWidth = $derived(showZoneColumn ? ZONE_COLUMN_WIDTH : 0);
 	let perfTrackWidth = $derived(showPerfColumn ? PERF_COLUMN_WIDTH : 0);
@@ -343,30 +374,46 @@
 	let fptOverlayResult = $state<FptResult | null>(null);
 	let fptOverlayLoading = $state(false);
 
-	let projectHasAnyFpt = $derived(
-		wellData.pressureTests.length > 0 ||
-			projectData.wells.some((w: any) => Number(w?.pressure_test_count ?? 0) > 0)
+	let fptActiveFilterOpts = $derived({
+		hasActiveFilter: wellData.hasActiveFilter,
+		selectedZones: workbench.selectedZones,
+		hasDepthFilter: Boolean(workbench.depthFilter),
+		isDepthInActiveFilter: (md: number) => wellData.isDepthInActiveFilter(md),
+		activeTvdssSpans,
+		tvdssToMd
+	});
+	let otherWellsHaveFpt = $derived(
+		projectData.wells.some(
+			(w: any) =>
+				w?.name !== workbench.wellId &&
+				Number(w?.pressure_test_count ?? w?.pressure_tests_count ?? 0) > 0
+		)
 	);
-	let fptTrackVisible = $derived(
-		showFptTrack &&
-			(wellData.pressureTests.length > 0 ||
-				(fptOverlayScope === 'field' && (fptOverlayResult?.points?.length ?? 0) > 0))
+	let hasWellFptInActiveZone = $derived(
+		hasWellPressureTestInActiveFilter(wellData.pressureTests, fptActiveFilterOpts)
 	);
+	let fptOverlayPresence = $derived(
+		hasFptOverlayDataInActiveFilter(fptOverlayResult, {
+			...fptActiveFilterOpts,
+			scope: fptOverlayScope,
+			activeWellName: workbench.wellId
+		})
+	);
+	let hasFptInActiveZone = $derived(
+		fptOverlayScope === 'field'
+			? hasWellFptInActiveZone || fptOverlayPresence.hasStations
+			: hasWellFptInActiveZone
+	);
+	let hasFptContactsInActiveZone = $derived(fptOverlayPresence.hasContacts);
+	let fptTrackVisible = $derived(showFptTrack && hasFptInActiveZone);
 
-	// Conditional Mud Gas (Haworth 1985) track beside Saturation (auto-shown when C1-C3 logs or PDF peaks exist)
+	// Conditional Mud Gas (Haworth 1985) track beside Saturation (auto-shown when C1-C3 logs or PDF peaks exist in the active zone)
 	let showMudGasTrack = $state(true);
 	let mudGasTrackMode = $state<MudGasTrackMode>('flag');
 	let mudGasCurveUnits = $derived.by(() => extractCurveUnitsFromHeader(wellData.header));
 	let mudGasDetection = $derived.by(() =>
 		resolveMudGasCurves(wellData.curves, mudGasCurveUnits)
 	);
-	let hasAncillaryMudGasPeaks = $derived(
-		(wellData.mudGasPeaks || []).some(
-			(p) => Number.isFinite(p.depth) && p.c1 != null && p.c2 != null && p.c3 != null
-		)
-	);
-	let hasAnyMudGas = $derived(mudGasDetection.available || hasAncillaryMudGasPeaks);
-	let mudGasTrackVisible = $derived(showMudGasTrack && hasAnyMudGas);
 	let mudGasAnalysis = $derived.by(() => {
 		if (!mudGasDetection.available) return null;
 		return computeHaworthGasAnalysis(wellData.curves, wellData.visibleIndices, {
@@ -374,10 +421,32 @@
 			curveUnits: mudGasCurveUnits
 		});
 	});
+	let activeMudGasPeaks = $derived(
+		(wellData.mudGasPeaks || []).filter((p) => {
+			if (!Number.isFinite(p.depth) || p.c1 == null || p.c2 == null || p.c3 == null) {
+				return false;
+			}
+			const bot =
+				p.depth_bottom != null &&
+				Number.isFinite(Number(p.depth_bottom)) &&
+				Number(p.depth_bottom) > p.depth
+					? Number(p.depth_bottom)
+					: p.depth;
+			return isIntervalActive(p.depth, bot);
+		})
+	);
+	let hasContinuousMudGas = $derived(Boolean(mudGasAnalysis && mudGasAnalysis.validSamples > 0));
+	let hasAncillaryMudGasPeaks = $derived(activeMudGasPeaks.length > 0);
+	let hasAnyMudGas = $derived(hasContinuousMudGas || hasAncillaryMudGasPeaks);
+	let mudGasTrackVisible = $derived(showMudGasTrack && hasAnyMudGas);
 	let hasObmHoleSection = $derived(
 		(wellData.holeSections || []).some((sec) => {
 			const mt = String(sec.mud_type ?? '').trim().toUpperCase();
-			return mt === 'OBM' || mt === 'SBM';
+			if (mt !== 'OBM' && mt !== 'SBM') return false;
+			if (Number.isFinite(sec.top) && Number.isFinite(sec.bottom)) {
+				return isIntervalActive(sec.top, sec.bottom);
+			}
+			return true;
 		})
 	);
 
@@ -388,15 +457,17 @@
 		const pid = workbench.projectId;
 		const wellId = workbench.wellId;
 		const ptCount = wellData.pressureTests.length;
+		const otherHasFpt = otherWellsHaveFpt;
 		const du = depthDisplay.unit;
 		const scope = fptOverlayScope;
 		const rev = fpt.overlayRevision;
 		const _modParams = projectData.projectModuleParams;
-		const enabled = showFptTrack;
+		const enabled = showFptTrack || showFptContacts;
+		const hasSource = scope === 'well' ? ptCount > 0 : ptCount > 0 || otherHasFpt;
 		void rev;
 		void _modParams;
 
-		if (!pid || !enabled || (scope === 'well' && ptCount === 0)) {
+		if (!pid || !enabled || !hasSource) {
 			fptOverlaySeq++;
 			fptOverlayResult = null;
 			fptOverlayLoading = false;
@@ -553,18 +624,13 @@
 		aliases: readonly string[],
 		predicate?: (v: number) => boolean
 	): boolean {
-		for (const mnem of aliases) {
-			const arr = wellData.curves[mnem];
-			if (
-				arr &&
-				arr.some(
-					(v) => typeof v === 'number' && Number.isFinite(v) && (!predicate || predicate(v))
-				)
-			) {
-				return true;
-			}
-		}
-		return false;
+		return hasCurveDataInIndices(
+			wellData.curves,
+			aliases,
+			wellData.visibleIndices,
+			wellData.hasActiveFilter,
+			predicate
+		);
 	}
 
 	let hasCali = $derived(hasCurveData(['CALI']));
@@ -576,6 +642,7 @@
 	let hasRs = $derived(hasCurveData(RS_ALIASES, (v) => v > 0));
 	let hasRxo = $derived(hasCurveData(RXO_ALIASES, (v) => v > 0));
 	let hasRxoEst = $derived(hasCurveData(['RXO_EST'], (v) => v > 0));
+	let hasRtMod = $derived(hasCurveData(['RT_MOD'], (v) => v > 0));
 	let hasRhob = $derived(hasCurveData(['RHOB']));
 	let hasNphi = $derived(hasCurveData(['NPHI']));
 	let hasDtc = $derived(hasCurveData(DTC_ALIASES, (v) => v > 0));
@@ -589,6 +656,8 @@
 	let hasCorePor = $derived(
 		hasCurveData(['CPORE', 'CORE_PORO'], (v) => v > 0) ||
 			wellData.coreSamples.some((s) => {
+				const rawD = Number(s.depth ?? s.DEPTH);
+				if (!Number.isFinite(rawD) || !wellData.isDepthInActiveFilter(rawD)) return false;
 				const p = Number(s.porosity ?? s.CPORE ?? s.poro);
 				return Number.isFinite(p) && p > 0;
 			})
@@ -597,6 +666,8 @@
 	let hasCorePerm = $derived(
 		hasCurveData(['CPERM', 'CORE_PERM'], (v) => v > 0) ||
 			wellData.coreSamples.some((s) => {
+				const rawD = Number(s.depth ?? s.DEPTH);
+				if (!Number.isFinite(rawD) || !wellData.isDepthInActiveFilter(rawD)) return false;
 				const k = Number(s.permeability ?? s.CPERM ?? s.perm);
 				return Number.isFinite(k) && k > 0;
 			})
@@ -617,57 +688,25 @@
 	const URAN_ALIASES = ['URAN', 'URAN.', 'HURA', 'HURA.', 'U', 'U.', 'URA'] as const;
 
 	let hasPota = $derived.by(() => {
-		for (const mnem of POTA_ALIASES) {
-			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
-				return true;
-			}
-		}
+		if (hasCurveData(POTA_ALIASES, (v) => v > 0)) return true;
 		for (const key of Object.keys(wellData.curves)) {
 			const clean = key.toUpperCase().replace(/\.+$/, '').trim();
 			if (clean === 'POTA' || clean === 'HFKO' || clean === 'POT' || clean === 'K') {
-				const arr = wellData.curves[key];
-				if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
-					return true;
-				}
+				if (hasCurveData([key], (v) => v > 0)) return true;
 			}
 		}
 		return false;
 	});
 
-	let hasThor = $derived.by(() => {
-		for (const mnem of THOR_ALIASES) {
-			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
-				return true;
-			}
-		}
-		return false;
-	});
-
-	let hasUran = $derived.by(() => {
-		for (const mnem of URAN_ALIASES) {
-			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
-				return true;
-			}
-		}
-		return false;
-	});
-
-	let hasCgr = $derived.by(() => {
-		const arr = wellData.curves['CGR'];
-		return Boolean(
-			arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)
-		);
-	});
+	let hasThor = $derived(hasCurveData(THOR_ALIASES, (v) => v > 0));
+	let hasUran = $derived(hasCurveData(URAN_ALIASES, (v) => v > 0));
+	let hasCgr = $derived(hasCurveData(['CGR'], (v) => v > 0));
 
 	let hasSpectralGr = $derived(hasPota || hasThor || hasUran || hasCgr);
 	const SP_ALIASES = ['SP_NORM', 'SP', 'SSP'] as const;
 	let spCurveKey = $derived.by<string | null>(() => {
 		for (const mnem of SP_ALIASES) {
-			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v))) {
+			if (hasCurveData([mnem])) {
 				return mnem;
 			}
 		}
@@ -700,28 +739,19 @@
 		const rHi = Math.ceil((mid + 0.5 * span) / 20) * 20;
 		return rHi > rLo ? { min: rLo, max: rHi } : { min: -160, max: 40 };
 	});
-	let hasTocCurves = $derived.by(() => {
-		const toc = wellData.curves['TOC'];
-		const dlr = wellData.curves['DELTA_LOG_R'];
-		return Boolean(
-			(toc && toc.some((v) => typeof v === 'number' && Number.isFinite(v))) ||
-			(dlr && dlr.some((v) => typeof v === 'number' && Number.isFinite(v)))
-		);
-	});
+	let hasToc = $derived(hasCurveData(['TOC']));
+	let hasDeltaLogR = $derived(hasCurveData(['DELTA_LOG_R']));
+	let hasTocCurves = $derived(hasToc || hasDeltaLogR);
 	let activeModelSat = $derived(satCurvesForMethod(workbench.saturationParams.method));
-	let hasFluidCurves = $derived.by(() => {
-		void wellData.curves;
-		const hasHc = ['VOIL', 'VGAS'].some((m) =>
-			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
-		);
-		const hasSw = ['SWT', activeModelSat.sw].some((m) =>
-			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
-		);
-		return hasHc || hasSw;
-	});
-	let hasPhitCurve = $derived(
-		Boolean(wellData.curves['PHIT']?.some((v) => typeof v === 'number' && Number.isFinite(v)))
+	let hasActiveModelSw = $derived(hasCurveData([activeModelSat.sw]));
+	let hasSwirr = $derived(hasCurveData(['SWIRR']));
+	let hasShf = $derived(hasCurveData(['SHF', 'SW_SHF']));
+	let hasVoil = $derived(hasCurveData(['VOIL']));
+	let hasVgas = $derived(hasCurveData(['VGAS']));
+	let hasFluidCurves = $derived(
+		hasVoil || hasVgas || hasCurveData(['SWT', activeModelSat.sw])
 	);
+	let hasPhitCurve = $derived(hasCurveData(['PHIT']));
 	let hasFluidToggle = $derived(hasFluidCurves || hasPhitCurve);
 	let poroHeaderLabels = $derived(
 		[hasPhitCurve && 'PHIT', hasPhie && 'PHIE', hasCorePor && 'CORE'].filter(Boolean) as string[]
@@ -732,11 +762,7 @@
 		'NPHI_ENV_CORR',
 		'RHOB_ENV_CORR'
 	] as const;
-	let hasEnvCorrections = $derived.by(() =>
-		ENV_CORRECTION_CURVES.some((mnemonic) =>
-			wellData.curves[mnemonic]?.some((value) => Number.isFinite(value))
-		)
-	);
+	let hasEnvCorrections = $derived(hasCurveData(ENV_CORRECTION_CURVES));
 
 	let trackHeaderHeight = $derived.by(() => {
 		const track2Rows =
@@ -745,7 +771,7 @@
 			(hasRs ? 1 : 0) +
 			(hasRxo || (showEnvCorrections && hasRxoEst) ? 1 : 0) +
 			1 +
-			(showToc && hasCurveData(['DELTA_LOG_R']) ? 1 : 0);
+			(showToc && hasDeltaLogR ? 1 : 0);
 		const track3Rows =
 			(hasRhob || hasRhobDenCorr ? 1 : 0) +
 			(hasRhobDenCorr ? 1 : 0) +
@@ -759,23 +785,10 @@
 		return 62;
 	});
 
-	let hasTsComputed = $derived.by(() => {
-		const vlam = wellData.curves['VSH_LAM'];
-		const psand = wellData.curves['PHIT_SAND'];
-		const vstr = wellData.curves['VSH_STR'];
-		return Boolean(
-			(vlam && vlam.some((v) => Number.isFinite(v))) ||
-			(psand && psand.some((v) => Number.isFinite(v))) ||
-			(vstr && vstr.some((v) => Number.isFinite(v)))
-		);
-	});
+	let hasTsComputed = $derived(hasCurveData(['VSH_LAM', 'PHIT_SAND', 'VSH_STR']));
 
 	const ENHANCED_CURVES = ['GR_ENH', 'NPHI_ENH', 'RHOB_ENH'] as const;
-	let hasEnhancedLogs = $derived.by(() =>
-		ENHANCED_CURVES.some((mnemonic) =>
-			wellData.curves[mnemonic]?.some((value) => Number.isFinite(value))
-		)
-	);
+	let hasEnhancedLogs = $derived(hasCurveData(ENHANCED_CURVES));
 	let showEnhancedOverlay = $state(true);
 	let enhancedOverlayActive = $derived(hasEnhancedLogs && showEnhancedOverlay);
 
@@ -794,6 +807,18 @@
 		depth: number;
 		plotDepth?: number;
 	} | null>(null);
+
+	let hasContactsInActiveZone = $derived(
+		draggingMarker?.kind === 'contact' ||
+			wellData.contacts.some((c) => {
+				if (!Number.isFinite(c.depth)) return false;
+				if (!wellData.hasActiveFilter) return true;
+				if (activeTvdssSpans.length > 0) {
+					return activeTvdssSpans.some(([lo, hi]) => c.depth >= lo && c.depth <= hi);
+				}
+				return wellData.isDepthInActiveFilter(tvdssToMd(c.depth));
+			})
+	);
 
 	// Interactive Depth Interval Selection state (Well Plot -> Crossplot brushing)
 	let intervalSelectMode = $state<boolean>(false);
@@ -3594,9 +3619,7 @@
 
 		// Perforation / DST intervals: subtle translucent tint across all tracks
 		// (the vertical orange bar and labels live in the dedicated PERF / DST left-gutter rail)
-		const perfList = [...wellData.perforations]
-			.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
-			.sort((a, b) => a.top - b.top);
+		const perfList = [...activePerforations].sort((a, b) => a.top - b.top);
 		for (const perf of perfList) {
 			const rawPTop = Math.min(perf.top, perf.bottom);
 			const rawPBot = Math.max(perf.top, perf.bottom);
@@ -3655,6 +3678,19 @@
 				domain: trackLayout.fpt.domain,
 				range: fptBuild.xRange
 			};
+		} else if (showFptContacts && fptOverlayResult && hasFptContactsInActiveZone) {
+			// FPT track hidden (no stations in active zone), but a projected fluid contact crosses
+			// through the active zone — keep its full-width line & P10–P90 band across Tracks 1–8.
+			const contactItems = buildFptContactPlotItems({
+				res: fptOverlayResult,
+				depthIndex: effectiveDepthIndex,
+				labelX: 0.998,
+				tvdssToMd,
+				formatDepth: (depthM) => formatLogDepth(depthM, 1),
+				filterContact: (c) => isFptContactInActiveFilter(c, fptActiveFilterOpts)
+			});
+			shapes.push(...contactItems.shapes);
+			annotations.push(...contactItems.annotations);
 		}
 
 		// Track 10 (xaxis10): Mud Gas (Haworth 1985) Fluid Type & Wh/Bh track beside Track 8 (SAT)
@@ -3662,7 +3698,7 @@
 		if (mudGasTrackVisible && trackLayout.mudGas) {
 			const mgBuild = buildMudGasTrackPlotItems({
 				analysis: mudGasAnalysis,
-				ancillaryPeaks: wellData.mudGasPeaks || [],
+				ancillaryPeaks: activeMudGasPeaks,
 				mode: mudGasTrackMode,
 				depthIndex: effectiveDepthIndex,
 				minTotalGas: workbench.saturationParams.mudGasMinTotal ?? 0,
@@ -3946,6 +3982,7 @@
 			visIndices,
 			tops,
 			perforations,
+			showPerfColumn,
 			showDtc,
 			rhobScale,
 			showSpectralGr,
@@ -3957,6 +3994,7 @@
 			showMobility,
 			mobilityData,
 			fptTrackVisible,
+			hasFptContactsInActiveZone,
 			fptOverlayResult,
 			fptTrackMode,
 			fptOverlayScope,
@@ -3966,7 +4004,7 @@
 			mudGasTrackVisible,
 			mudGasTrackMode,
 			mudGasAnalysis,
-			wellData.mudGasPeaks,
+			activeMudGasPeaks,
 			workbench.saturationParams.mudGasMinTotal,
 			depthDisplay.unit,
 			effectiveDepthIndex,
@@ -4341,9 +4379,8 @@
 
 	// Sorted perforation / DST intervals in active plot depth units (meters) for the dedicated PERF / DST rail
 	let sortedPlotPerfs = $derived.by<PlotPerfItem[]>(() => {
-		if (!wellData.perforations.length) return [];
-		return [...wellData.perforations]
-			.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
+		if (!activePerforations.length) return [];
+		return [...activePerforations]
 			.sort((a, b) => Math.min(a.top, a.bottom) - Math.min(b.top, b.bottom))
 			.map((p) => {
 				const rawTop = Math.min(p.top, p.bottom);
@@ -4832,7 +4869,7 @@
 		return lookupMudGasAtCursorDepth(
 			activeInspectionDepth,
 			mudGasAnalysis,
-			wellData.mudGasPeaks || [],
+			activeMudGasPeaks,
 			workbench.saturationParams.mudGasMinTotal ?? 0
 		);
 	});
@@ -5113,7 +5150,7 @@
 					<span class="font-medium text-sky-700 dark:text-sky-400">Fluid</span>
 				</label>
 			{/if}
-			{#if projectHasAnyFpt}
+			{#if hasFptInActiveZone || (fptOverlayScope === 'field' && fptOverlayLoading)}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
 					title="Show or hide Formation Pressure Test (FPT) track next to Permeability/Mobility"
@@ -5121,17 +5158,24 @@
 					<input
 						type="checkbox"
 						bind:checked={showFptTrack}
-						onchange={() => {
-							if (showFptTrack && wellData.pressureTests.length === 0) {
-								fptOverlayScope = 'field';
-							}
-						}}
 						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-blue-600 focus:ring-0"
 					/>
 					<span class="font-medium text-blue-700 dark:text-blue-400">FPT</span>
 				</label>
+			{:else if otherWellsHaveFpt && fptOverlayScope === 'well'}
+				<button
+					type="button"
+					onclick={() => {
+						fptOverlayScope = 'field';
+						showFptTrack = true;
+					}}
+					class="flex h-5 items-center gap-1 rounded-sm border border-blue-200 bg-blue-50/60 px-1.5 text-[10px] font-medium text-blue-700 hover:bg-blue-100/70 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300"
+					title="No FPT stations in this well's active zone — click to overlay offset-well Field FPT data"
+				>
+					<span>FPT (Field)</span>
+				</button>
 			{/if}
-			{#if fptTrackVisible}
+			{#if hasFptContactsInActiveZone}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
 					title="Show full-width FPT contact lines (GOC / OWC / GWC) and P10–P90 bands across all tracks"
@@ -5157,7 +5201,7 @@
 					<span class="font-medium text-orange-700 dark:text-orange-400">Mud Gas</span>
 				</label>
 			{/if}
-			{#if wellData.contacts.length > 0}
+			{#if hasContactsInActiveZone}
 				<label
 					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
 					title="Show or hide fluid contact marker lines across well plot tracks"
@@ -5439,7 +5483,7 @@
 					</div>
 				{/if}
 
-				{#if tsOverlayActive && wellData.curves['RT_MOD']}
+				{#if tsOverlayActive && hasRtMod}
 					{@const dimmedResList = [hasRm && 'RM', hasRs && 'RS', hasRxo && 'RXO'].filter(Boolean)}
 					<!-- Hagiwara Modeled Resistivity: RT_MOD (dashed purple) -->
 					<div class="flex flex-col">
@@ -5562,7 +5606,7 @@
 						{/each}
 					</div>
 
-					{#if showToc && wellData.curves['DELTA_LOG_R']?.some((v) => v !== null)}
+					{#if showToc && hasDeltaLogR}
 						<div class="flex flex-col">
 							<div
 								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-sky-700"
@@ -5797,7 +5841,7 @@
 							<div class="mt-0.5 h-[1.5px] w-full bg-slate-400"></div>
 						{/if}
 					</div>
-					{#if showToc && wellData.curves['TOC']?.some((v) => v !== null)}
+					{#if showToc && hasToc}
 						<div class="flex flex-col">
 							<div
 								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-emerald-700"
@@ -5815,7 +5859,7 @@
 						class="mt-0.5 flex flex-wrap items-center justify-center gap-1"
 						title="Bulk rock view: matrix (1 − PHIT) + pore fluids (VOIL / VGAS / VWATER) = 1 v/v."
 					>
-						{#each [{ key: 'VOIL', label: 'OIL', color: PETRO_COLORS.oil, show: wellData.curves['VOIL']?.some((v) => v !== null) }, { key: 'VGAS', label: 'GAS', color: PETRO_COLORS.gas, show: wellData.curves['VGAS']?.some((v) => v !== null) }, { key: 'SW', label: 'WATER', color: PETRO_COLORS.water, show: hasFluidCurves }] as fluid (fluid.key)}
+						{#each [{ key: 'VOIL', label: 'OIL', color: PETRO_COLORS.oil, show: hasVoil }, { key: 'VGAS', label: 'GAS', color: PETRO_COLORS.gas, show: hasVgas }, { key: 'SW', label: 'WATER', color: PETRO_COLORS.water, show: hasFluidCurves }] as fluid (fluid.key)}
 							{#if fluid.show}
 								<span
 									class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[7px] leading-tight font-semibold text-slate-700 shadow-2xs"
@@ -6123,17 +6167,17 @@
 						<span>1.0</span>
 						<span class="inline-flex items-center gap-1 font-sans text-[8px] font-bold">
 							<span style="color: {PETRO_COLORS.water}">◄ {activeModelSat.sw}</span>
-							{#if !wellData.curves[activeModelSat.sw]?.some((v) => Number.isFinite(v))}
+							{#if !hasActiveModelSw}
 								<span
 									class="text-[#B45309] font-semibold"
 									title="The active model curve ({activeModelSat.sw}) is not available. Re-run Saturation."
 									>· missing</span
 								>
 							{/if}
-							{#if wellData.curves['SWIRR']}
+							{#if hasSwirr}
 								<span class="text-[#D97706] font-semibold" title="Irreducible Water Saturation (dotted orange)">· SWIRR</span>
 							{/if}
-							{#if wellData.curves['SHF'] || wellData.curves['SW_SHF']}
+							{#if hasShf}
 								<span class="text-[#DC2626] font-semibold" title="Saturation Height Model (dashed red)">· SHF</span>
 							{/if}
 						</span>
@@ -6141,10 +6185,10 @@
 					</div>
 					<div class="mt-0.5 flex w-full items-center gap-0.5">
 						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.water}" title="{activeModelSat.sw} (solid blue)"></div>
-						{#if wellData.curves['SWIRR']}
+						{#if hasSwirr}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dotted border-[#D97706]" title="SWIRR (dotted orange)"></div>
 						{/if}
-						{#if wellData.curves['SHF'] || wellData.curves['SW_SHF']}
+						{#if hasShf}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dashed border-[#DC2626]" title="SHF (dashed red)"></div>
 						{/if}
 					</div>

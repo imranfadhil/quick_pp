@@ -248,3 +248,104 @@ export function rhobToTrack3X(
 	const { min, max } = RHOB_SCALES[scale];
 	return 0.45 - ((valGcc - min) / (max - min)) * 0.6;
 }
+
+/**
+ * Build contiguous [minDepth, maxDepth] spans from `visibleIndices` over `depths`.
+ * Handles non-contiguous multi-zone selections as separate spans.
+ */
+export function buildActiveDepthSpans(
+	depths: readonly (number | null | undefined)[],
+	visibleIndices: readonly number[]
+): Array<[number, number]> {
+	if (!depths.length || !visibleIndices.length) return [];
+	const spans: Array<[number, number]> = [];
+	let prevIdx = -2;
+	let curLo = Infinity;
+	let curHi = -Infinity;
+
+	for (let k = 0; k < visibleIndices.length; k++) {
+		const idx = visibleIndices[k];
+		const d = depths[idx];
+		if (typeof d !== 'number' || !Number.isFinite(d)) continue;
+		if (idx === prevIdx + 1 && Number.isFinite(curLo)) {
+			if (d < curLo) curLo = d;
+			if (d > curHi) curHi = d;
+		} else {
+			if (Number.isFinite(curLo) && Number.isFinite(curHi)) {
+				spans.push([curLo, curHi]);
+			}
+			curLo = d;
+			curHi = d;
+		}
+		prevIdx = idx;
+	}
+	if (Number.isFinite(curLo) && Number.isFinite(curHi)) {
+		spans.push([curLo, curHi]);
+	}
+	return spans;
+}
+
+/**
+ * Return true if the depth interval [topDepth, bottomDepth] overlaps the active
+ * zone / depth filter. Supports point intervals (top === bottom) and intervals
+ * spanning across one or more active zones.
+ */
+export function isIntervalInActiveFilter(
+	topDepth: number,
+	bottomDepth: number,
+	opts: {
+		hasActiveFilter: boolean;
+		isDepthInActiveFilter: (depth: number) => boolean;
+		activeMdSpans: readonly [number, number][];
+	}
+): boolean {
+	if (!Number.isFinite(topDepth) || !Number.isFinite(bottomDepth)) return false;
+	if (!opts.hasActiveFilter) return true;
+	const lo = Math.min(topDepth, bottomDepth);
+	const hi = Math.max(topDepth, bottomDepth);
+	if (
+		opts.isDepthInActiveFilter(lo) ||
+		opts.isDepthInActiveFilter(hi) ||
+		opts.isDepthInActiveFilter(0.5 * (lo + hi))
+	) {
+		return true;
+	}
+	for (const [sLo, sHi] of opts.activeMdSpans) {
+		if (lo <= sHi && hi >= sLo) return true;
+	}
+	return false;
+}
+
+/**
+ * Return true if any curve matching `aliases` has at least one finite value
+ * (optionally matching `predicate`) within `visibleIndices` (the active zone/depth filter).
+ */
+export function hasCurveDataInIndices(
+	curves: Record<string, readonly (number | null | undefined)[] | undefined>,
+	aliases: readonly string[],
+	visibleIndices: readonly number[],
+	hasActiveFilter: boolean,
+	predicate?: (v: number) => boolean
+): boolean {
+	const useVisible = hasActiveFilter || visibleIndices.length > 0;
+	for (const mnem of aliases) {
+		const arr = curves[mnem];
+		if (!arr || arr.length === 0) continue;
+		if (useVisible) {
+			for (let k = 0; k < visibleIndices.length; k++) {
+				const v = arr[visibleIndices[k]];
+				if (typeof v === 'number' && Number.isFinite(v) && (!predicate || predicate(v))) {
+					return true;
+				}
+			}
+		} else {
+			for (let i = 0; i < arr.length; i++) {
+				const v = arr[i];
+				if (typeof v === 'number' && Number.isFinite(v) && (!predicate || predicate(v))) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}

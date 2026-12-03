@@ -543,3 +543,69 @@ test('LogTrackCanvas hides absent curves from track headers and annotates active
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
 	}
 });
+
+test('LogTrackCanvas hides FPT, Mud Gas, PERF, and curve headers when data exists only in inactive zones', async () => {
+	const previousCancelAnimationFrame = globalThis.cancelAnimationFrame;
+	globalThis.cancelAnimationFrame = () => {};
+	const server = await createServer({
+		server: { middlewareMode: true },
+		appType: 'custom'
+	});
+	try {
+		const { wellData } = await server.ssrLoadModule('/src/lib/state/wellData.svelte.ts');
+		const { workbench } = await server.ssrLoadModule('/src/lib/state/workbench.svelte.ts');
+		const { default: LogTrackCanvas } = await server.ssrLoadModule(
+			'/src/lib/components/workbench/LogTrackCanvas.svelte'
+		);
+		const { render } = await server.ssrLoadModule('svelte/server');
+
+		// Zone-A (1000..1050): has FPT stations, Mud Gas peak, PERF interval, DTC, PEF, CORE
+		// Zone-B (1100..1150): has only GR, RT, RHOB, NPHI, PHIT, PERM
+		wellData.tops = [
+			{ id: 't1', name: 'Zone-A', depth: 1000 },
+			{ id: 't2', name: 'Zone-B', depth: 1100 }
+		];
+		wellData.zonesColumn = ['Zone-A', 'Zone-A', 'Zone-B', 'Zone-B'];
+		wellData.pressureTests = [{ depth: 1020, pressure: 2050, mobility: 25 }];
+		wellData.perforations = [{ id: 'p1', name: 'DST-1', top: 1010, bottom: 1040 }];
+		wellData.mudGasPeaks = [{ id: 'mg1', depth: 1025, c1: 5000, c2: 500, c3: 100 }];
+		wellData.coreSamples = [{ depth: 1030, porosity: 0.22, permeability: 120 }];
+		wellData.curves = {
+			DEPT: [1000, 1050, 1100, 1150],
+			GR: [45, 55, 60, 65],
+			RT: [20, 25, 10, 12],
+			RHOB: [2.25, 2.3, 2.35, 2.4],
+			NPHI: [0.24, 0.22, 0.2, 0.18],
+			DTC: [85, 82, null, null],
+			PEF: [2.4, 2.5, null, null],
+			PHIT: [0.22, 0.2, 0.18, 0.17],
+			PERM: [80, 60, 20, 15]
+		};
+
+		// Filter to Zone-B (inactive Zone-A holds FPT, Mud Gas, PERF, DTC, PEF, CORE)
+		workbench.selectedZones = ['Zone-B'];
+		workbench.depthFilter = null;
+		const zoneBHtml = render(LogTrackCanvas).body;
+		assert.doesNotMatch(zoneBHtml, /FPT EXC/);
+		assert.doesNotMatch(zoneBHtml, /MUD GAS/);
+		assert.doesNotMatch(zoneBHtml, />PERF</);
+		assert.doesNotMatch(zoneBHtml, /DTC \(µs\/ft\)/);
+		assert.doesNotMatch(zoneBHtml, /PEF \(b\/e\)/);
+		assert.doesNotMatch(zoneBHtml, /PHIT\/CORE/);
+
+		// Switch to Zone-A -> all tracks and curve headers present in Zone-A appear
+		workbench.selectedZones = ['Zone-A'];
+		const zoneAHtml = render(LogTrackCanvas).body;
+		assert.match(zoneAHtml, /FPT EXC/);
+		assert.match(zoneAHtml, /MUD GAS/);
+		assert.match(zoneAHtml, />PERF</);
+		assert.match(zoneAHtml, /DTC \(µs\/ft\)/);
+		assert.match(zoneAHtml, /PEF \(b\/e\)/);
+		assert.match(zoneAHtml, /PHIT\/CORE/);
+
+		workbench.selectedZones = [];
+	} finally {
+		await server.close();
+		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
+	}
+});
