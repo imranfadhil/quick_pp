@@ -152,6 +152,7 @@ export interface LithoEndpointParams {
 	shaleSolidDensity: number;
 	shalePorosity: number;
 	shaleIneffectiveFraction: number;
+	phitSource: 'method' | 'multi_mineral';
 	porosityMethod: 'neu_den' | 'den' | 'sonic_wyllie' | 'sonic_hunt_raymer' | 'avg_weighted' | 'avg_arithmetic' | 'avg_gaymard';
 	sonicFluidDt: number;
 	logCorrectionMode: 'none' | 'hc' | 'den';
@@ -1109,6 +1110,7 @@ class WorkbenchState {
 		shaleSolidDensity: 2.7,
 		shalePorosity: 0.2,
 		shaleIneffectiveFraction: 1,
+		phitSource: 'method',
 		porosityMethod: 'den',
 		sonicFluidDt: 190,
 		logCorrectionMode: 'none',

@@ -925,6 +925,7 @@
 					},
 					body: {
 						method: lp.porosityMethod,
+						phit_source: lp.model === 'multi_mineral' ? lp.phitSource : 'method',
 						sonic_fluid_dt: lp.sonicFluidDt,
 						lithology_model: lp.model,
 						use_hc_corrected: useCorrected,
@@ -1664,6 +1665,24 @@
 					<option value="avg_gaymard">N-D RMS (Gaymard/gas)</option>
 				</select>
 			</div>
+			{#if workbench.lithoParams.model === 'multi_mineral'}
+				<div class="grid grid-cols-[1fr_118px] items-center gap-x-2 py-0.5">
+					<span class="text-xs font-medium text-[var(--text-primary)]">PHIT Source</span>
+					<select
+						bind:value={workbench.lithoParams.phitSource}
+						onchange={() => executeLithoPoro(false)}
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+					>
+						<option value="method">Porosity Method</option>
+						<option value="multi_mineral">Multi-Mineral Solver</option>
+					</select>
+				</div>
+				{#if workbench.lithoParams.phitSource === 'multi_mineral'}
+					<p class="text-[10px] text-[var(--text-secondary)]">
+						PHIT uses the solver's PHIT_CONSTRUCTED; the Porosity Method fills any gaps.
+					</p>
+				{/if}
+			{/if}
 			{#if workbench.lithoParams.porosityMethod.startsWith('sonic_')}
 				<NumericScrubber label="Fluid sonic transit time" bind:value={workbench.lithoParams.sonicFluidDt} unit="µs/ft" min={1} max={1000} step={1} onrun={() => executeLithoPoro(false)} />
 				<p class="text-[10px] text-[var(--text-secondary)]">Matrix transit time is weighted by lithology; DTC or DT is required.</p>

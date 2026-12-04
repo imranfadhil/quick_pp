@@ -2724,6 +2724,14 @@ class WorkspacePorosityRequest(
     sonic_fluid_dt: float = Field(
         190.0, gt=0, allow_inf_nan=False, description="Fluid sonic transit time (us/ft)"
     )
+    phit_source: Literal["method", "multi_mineral"] = Field(
+        "method",
+        description=(
+            "Source of PHIT: 'method' uses the selected porosity method; 'multi_mineral' "
+            "uses the solver-constructed PHIT_CONSTRUCTED curve (falls back to the method "
+            "result where it is missing)"
+        ),
+    )
 
     @field_validator("method", mode="before")
     @classmethod
@@ -8871,6 +8879,28 @@ def workspace_porosity(
         else:
             phit_v = phid_v
 
+        phit_source_used = "method"
+        phit_source_fallback_count = 0
+        if req.phit_source == "multi_mineral":
+            if "PHIT_CONSTRUCTED" not in df.columns:
+                raise ValueError(
+                    "PHIT source 'multi_mineral' requires PHIT_CONSTRUCTED; run the "
+                    "Multi-Mineral lithology model first"
+                )
+            constructed_v = pd.to_numeric(
+                df.loc[valid_mask, "PHIT_CONSTRUCTED"], errors="coerce"
+            ).to_numpy(dtype=float)
+            use_constructed = np.isfinite(constructed_v)
+            if not use_constructed.any():
+                raise ValueError(
+                    "PHIT_CONSTRUCTED has no valid values; rerun the Multi-Mineral model"
+                )
+            phit_v = np.where(
+                use_constructed, constructed_v, np.asarray(phit_v, dtype=float)
+            )
+            phit_source_used = "multi_mineral"
+            phit_source_fallback_count = int((~use_constructed).sum())
+
         vclay_mat = norm_kwargs.get(
             "vclay", np.zeros(n_valid, dtype=float)
         ) + norm_kwargs.get("vkaol", np.zeros(n_valid, dtype=float))
@@ -9302,6 +9332,7 @@ def workspace_porosity(
             well_name,
             {
                 "porosity_method_key": req.method.lower(),
+                "phit_source": phit_source_used,
                 "sonic_fluid_dt": req.sonic_fluid_dt,
                 "litho_model_key": lith_model if lith_model else None,
                 "use_hc_corrected": req.use_hc_corrected,
@@ -9334,6 +9365,8 @@ def workspace_porosity(
         return {
             "well_name": well_name,
             "method": req.method,
+            "phit_source": phit_source_used,
+            "phit_source_fallback_count": phit_source_fallback_count,
             "badhole_treatment": bh_mode,
             "badhole_count": int(active_badhole.sum()),
             "saved": req.save,

@@ -78,6 +78,7 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 			shaleSolidDensity: 2.7,
 			shalePorosity: 0.2,
 			shaleIneffectiveFraction: 1,
+			phitSource: 'method',
 			porosityMethod: 'den',
 			sonicFluidDt: 190,
 			logCorrectionMode: 'none',
@@ -554,6 +555,12 @@ function legacyWellEntry(
 						? cfg.porosity_method_key
 						: cfg.porosity_method_key
 						? 'neu_den'
+						: undefined,
+			phitSource:
+				cfg.phit_source === 'multi_mineral'
+					? 'multi_mineral'
+					: cfg.phit_source
+						? 'method'
 						: undefined,
 			sonicFluidDt: num(cfg.sonic_fluid_dt),
 			grClean: num(cfg.gr_clean ?? (cfg.litho_model_key === 'vsh_bulk' && cfg.bulk_shale?.gamma_source === 'gr' ? cfg.bulk_shale?.gamma_clean : undefined)),

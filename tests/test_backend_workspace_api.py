@@ -3660,3 +3660,50 @@ def test_phase3_standalone_rest_api_alignment(client_and_project):
     assert row0["NPHI_ENV_CORR"] == pytest.approx(0.24, abs=1e-6)
     assert row0["PEF_ENV_CORR"] is None
     assert row0["PEF_QC_STATUS"] == 2
+
+
+def test_porosity_phit_source_requires_multi_mineral_constructed(client_and_project):
+    client, pid = client_and_project
+    base = f"/quick_pp/workspace/projects/{pid}/wells/Well-A"
+    assert client.post(f"{base}/lithology", json={"model": "ssc"}).status_code == 200
+    response = client.post(
+        f"{base}/porosity",
+        json={
+            "method": "den",
+            "lithology_model": "ssc",
+            "phit_source": "multi_mineral",
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "PHIT_CONSTRUCTED" in response.text
+
+
+def test_porosity_phit_source_uses_multi_mineral_constructed(client_and_project):
+    client, pid = client_and_project
+    base = f"/quick_pp/workspace/projects/{pid}/wells/Well-A"
+    lith = client.post(f"{base}/lithology", json={"model": "multi_mineral"})
+    assert lith.status_code == 200, lith.text
+    constructed = np.array(lith.json()["data"]["PHIT_CONSTRUCTED"], dtype=float)
+    assert np.isfinite(constructed).any()
+
+    result = client.post(
+        f"{base}/porosity",
+        json={
+            "method": "den",
+            "lithology_model": "multi_mineral",
+            "phit_source": "multi_mineral",
+        },
+    )
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert body["phit_source"] == "multi_mineral"
+    phit = np.array(body["data"]["PHIT"], dtype=float)
+    mask = np.isfinite(constructed)
+    assert phit[mask] == pytest.approx(np.clip(constructed[mask], 0, 1), abs=1e-6)
+
+    default = client.post(
+        f"{base}/porosity",
+        json={"method": "den", "lithology_model": "multi_mineral"},
+    )
+    assert default.status_code == 200, default.text
+    assert default.json()["phit_source"] == "method"

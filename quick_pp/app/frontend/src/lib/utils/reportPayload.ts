@@ -65,6 +65,7 @@ export function buildReportModelParams(): Record<string, unknown> {
 		litho_minerals: lp.minerals,
 		litho_input_logs: lp.inputLogs,
 		porosity_method_key: lp.porosityMethod,
+		phit_source: lp.model === 'multi_mineral' ? lp.phitSource : 'method',
 		sonic_fluid_dt: lp.sonicFluidDt,
 		use_hc_corrected: lp.useHcCorrected,
 		hc_correction_method: lp.hcCorrectionMethod,
