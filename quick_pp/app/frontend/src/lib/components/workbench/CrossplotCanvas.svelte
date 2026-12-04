@@ -114,8 +114,8 @@
 	// Active draggable endpoint on NPHI-RHOB or Thomas-Stieber plot
 	let activeEndpointKey = $state<'sand' | 'silt' | 'clay' | 'calc' | 'dolo' | 'ts-sand' | 'ts-shale' | null>(null);
 
-	// SHF crossplot sub-view ('height_profile' shows Sw vs HAFWL; 'scal_fit' shows SCAL J / Pc / BVW curve fits)
-	let shfView = $state<'scal_fit' | 'height_profile'>('height_profile');
+	// SHF crossplot sub-view ('height_profile' = Sw vs HAFWL; 'scal_fit' = SCAL/Pseudo-J fits; 'fwl_diag' = FWL sensitivity & well tilt)
+	let shfView = $state<'scal_fit' | 'height_profile' | 'fwl_diag'>('height_profile');
 	let shfLogScale = $state<boolean>(false);
 	let swirrLogY = $state<boolean>(false);
 	// Pickett / Hingle sub-view and Hingle Y-axis / matrix intercept overrides
@@ -347,6 +347,13 @@
 				return hasTrace((name) => name === 'Core grain density')
 					? null
 					: 'No core grain density (CGD) paired with a GR/CGR driver in the selection. Add grain density in Well & Ancillary → RCA and check the driver log.';
+			case 'shf':
+				if (workbench.scope === 'multi-well' && shfView === 'fwl_diag') {
+					return traces.length > 0
+						? null
+						: 'Run "Optimize FWL & Contacts" in the left panel to view the FWL sensitivity loss curve and per-well tilt diagnostics.';
+				}
+				return null;
 			default:
 				return null;
 		}
@@ -8472,6 +8479,335 @@
 			const scal = sr?.scal_data;
 			const isPseudoJMode = (sp.calibrationSource ?? 'scal') === 'pseudo_j';
 
+			if (workbench.scope === 'multi-well' && shfView === 'fwl_diag') {
+				const opt = projectData.shfOptResult;
+				if (!opt) {
+					baseLayout.xaxis.title = { text: `Candidate FWL (${dUnit} TVDSS)` };
+					baseLayout.yaxis.title = { text: 'Objective Loss' };
+					return { traces: [], layout: baseLayout };
+				}
+
+				const activeSys =
+					projectData.shfOptParams.solvePerZone &&
+					sp.activeSystem &&
+					sp.activeSystem !== 'ALL'
+						? sp.activeSystem
+						: null;
+
+				// Resolve system-specific or global grid profile & well metrics
+				const sysProfiles = opt.system_grid_profiles ?? {};
+				const sysWellMap = opt.system_well_metrics ?? {};
+				const matchedSysKey = activeSys
+					? Object.keys(sysProfiles).find(
+							(k) => k.trim().toUpperCase() === activeSys.trim().toUpperCase()
+						)
+					: undefined;
+
+				const gridProfile: Array<{ fwl: number; objective_loss: number }> =
+					matchedSysKey && Array.isArray(sysProfiles[matchedSysKey]) && sysProfiles[matchedSysKey].length > 0
+						? sysProfiles[matchedSysKey]
+						: Array.isArray(opt.grid_profile)
+							? opt.grid_profile
+							: [];
+
+				const sysMetricRow = matchedSysKey
+					? (opt.zone_metrics ?? []).find(
+							(r: any) =>
+								String(r?.zone || '').trim().toUpperCase() ===
+								matchedSysKey.trim().toUpperCase()
+						)
+					: null;
+
+				const refFwlM: number =
+					typeof sysMetricRow?.fwl === 'number'
+						? sysMetricRow.fwl
+						: typeof opt.fwl === 'number'
+							? opt.fwl
+							: sp.fwl;
+				const refOwcM: number | null =
+					typeof sysMetricRow?.owc === 'number'
+						? sysMetricRow.owc
+						: typeof opt.owc === 'number'
+							? opt.owc
+							: null;
+				const refContactType: string =
+					sysMetricRow?.contact_type ?? (sp.fluidSystem === 'gas' ? 'GWC' : 'OWC');
+				const sysPriorObj = matchedSysKey
+					? projectData.getShfSystemMdtPrior(matchedSysKey)
+					: null;
+				const mdtFwlM: number | null =
+					typeof sysMetricRow?.mdt_fwl === 'number' && Number.isFinite(sysMetricRow.mdt_fwl)
+						? sysMetricRow.mdt_fwl
+						: sysPriorObj
+							? sysPriorObj.fwl
+							: typeof opt.mdt_fwl === 'number' && Number.isFinite(opt.mdt_fwl)
+								? opt.mdt_fwl
+								: null;
+				const mdtTolM: number | null =
+					typeof sysMetricRow?.mdt_tolerance === 'number' &&
+					Number.isFinite(sysMetricRow.mdt_tolerance) &&
+					sysMetricRow.mdt_tolerance > 0
+						? sysMetricRow.mdt_tolerance
+						: sysPriorObj?.tolerance && sysPriorObj.tolerance > 0
+							? sysPriorObj.tolerance
+							: projectData.shfOptParams.mdtTolerance &&
+								  projectData.shfOptParams.mdtTolerance > 0
+								? projectData.shfOptParams.mdtTolerance
+								: null;
+
+				const wellRowsRaw: any[] =
+					matchedSysKey && Array.isArray(sysWellMap[matchedSysKey]) && sysWellMap[matchedSysKey].length > 0
+						? sysWellMap[matchedSysKey]
+						: Array.isArray(opt.well_metrics)
+							? opt.well_metrics
+							: [];
+
+				const hasWellBars = wellRowsRaw.length > 0;
+				const diagTraces: any[] = [];
+				const diagShapes: any[] = [];
+				const diagAnnotations: any[] = [];
+
+				if (gridProfile.length > 0) {
+					const xs = gridProfile.map((p) => toDispDepth(Number(p.fwl)));
+					const ys = gridProfile.map((p) => Number(p.objective_loss));
+					const yMin = Math.min(...ys);
+					const yMax = Math.max(...ys);
+
+					diagTraces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: matchedSysKey ? `${matchedSysKey} Loss` : 'Field Loss',
+						x: xs,
+						y: ys,
+						xaxis: 'x',
+						yaxis: 'y',
+						line: { color: '#2563EB', width: 2 },
+						fill: 'tozeroy',
+						fillcolor: 'rgba(37, 99, 235, 0.08)',
+						hovertemplate: `FWL: %{x:.1f} ${dUnit}<br>Loss: %{y:.4f}<extra></extra>`
+					});
+
+					const fwlDisp = toDispDepth(refFwlM);
+					diagShapes.push({
+						type: 'line',
+						xref: 'x',
+						yref: 'y',
+						x0: fwlDisp,
+						x1: fwlDisp,
+						y0: yMin,
+						y1: yMax,
+						line: { color: '#1D4ED8', width: 2, dash: 'dash' }
+					});
+					diagAnnotations.push({
+						xref: 'x',
+						yref: 'y',
+						x: fwlDisp,
+						y: yMax,
+						xanchor: 'left',
+						yanchor: 'top',
+						showarrow: false,
+						text: ` FWL ${fwlDisp.toFixed(1)}${dUnit}`,
+						font: { family: 'JetBrains Mono', size: 9, color: '#1D4ED8' },
+						bgcolor: 'rgba(239, 246, 255, 0.9)'
+					});
+
+					if (refOwcM !== null && Number.isFinite(refOwcM)) {
+						const owcDisp = toDispDepth(refOwcM);
+						const owcCol = refContactType === 'GWC' ? '#DC2626' : '#15803D';
+						diagShapes.push({
+							type: 'line',
+							xref: 'x',
+							yref: 'y',
+							x0: owcDisp,
+							x1: owcDisp,
+							y0: yMin,
+							y1: yMax,
+							line: { color: owcCol, width: 1.5, dash: 'dot' }
+						});
+						diagAnnotations.push({
+							xref: 'x',
+							yref: 'y',
+							x: owcDisp,
+							y: yMin + (yMax - yMin) * 0.82,
+							xanchor: 'right',
+							yanchor: 'top',
+							showarrow: false,
+							text: `${refContactType} ${owcDisp.toFixed(1)}${dUnit} `,
+							font: { family: 'JetBrains Mono', size: 8.5, color: owcCol },
+							bgcolor: 'rgba(255, 255, 255, 0.85)'
+						});
+					}
+
+					if (mdtFwlM !== null) {
+						const mdtDisp = toDispDepth(mdtFwlM);
+						if (mdtTolM !== null && mdtTolM > 0) {
+							const loDisp = toDispDepth(mdtFwlM - mdtTolM);
+							const hiDisp = toDispDepth(mdtFwlM + mdtTolM);
+							diagShapes.push({
+								type: 'rect',
+								xref: 'x',
+								yref: 'y',
+								x0: loDisp,
+								x1: hiDisp,
+								y0: yMin,
+								y1: yMax,
+								fillcolor: 'rgba(124, 58, 237, 0.12)',
+								line: { width: 0 },
+								layer: 'below'
+							});
+						}
+						diagShapes.push({
+							type: 'line',
+							xref: 'x',
+							yref: 'y',
+							x0: mdtDisp,
+							x1: mdtDisp,
+							y0: yMin,
+							y1: yMax,
+							line: { color: '#7C3AED', width: 1.6, dash: 'dashdot' }
+						});
+						diagAnnotations.push({
+							xref: 'x',
+							yref: 'y',
+							x: mdtDisp,
+							y: yMin + (yMax - yMin) * 0.65,
+							xanchor: 'left',
+							yanchor: 'top',
+							showarrow: false,
+							text:
+								mdtTolM !== null && mdtTolM > 0
+									? ` MDT ${mdtDisp.toFixed(1)} ±${toDispDepth(mdtTolM).toFixed(1)}${dUnit}`
+									: ` MDT ${mdtDisp.toFixed(1)}${dUnit}`,
+							font: { family: 'JetBrains Mono', size: 8.5, color: '#7C3AED' },
+							bgcolor: 'rgba(245, 243, 255, 0.9)'
+						});
+					}
+				}
+
+				if (hasWellBars) {
+					const sortedW = [...wellRowsRaw].sort((a, b) => {
+						const oa = Number(
+							a.fwl_offset_from_system ?? a.fwl_offset_from_global ?? 0
+						);
+						const ob = Number(
+							b.fwl_offset_from_system ?? b.fwl_offset_from_global ?? 0
+						);
+						return oa - ob;
+					});
+					const wellLabels = sortedW.map((r) => String(r.well_name ?? r.WELL_NAME ?? 'Well'));
+					const offsetsM = sortedW.map((r) =>
+						Number(r.fwl_offset_from_system ?? r.fwl_offset_from_global ?? 0)
+					);
+					const offsetsDisp = offsetsM.map((m) => toDispDepth(m));
+					const barColors = offsetsM.map((m) =>
+						Math.abs(m) <= 3.0 ? '#16A34A' : Math.abs(m) <= 8.0 ? '#D97706' : '#DC2626'
+					);
+					const hoverText = sortedW.map((r, idx) => {
+						const fw = Number(r.fwl_well ?? refFwlM);
+						const nS = Number(r.n_samples ?? 0);
+						const sign = offsetsDisp[idx] >= 0 ? '+' : '';
+						return (
+							`<b>${wellLabels[idx]}</b><br>` +
+							`Well FWL: ${toDispDepth(fw).toFixed(1)} ${dUnit}<br>` +
+							`Offset: ${sign}${offsetsDisp[idx].toFixed(1)} ${dUnit}<br>` +
+							`Samples: ${nS}`
+						);
+					});
+
+					diagTraces.push({
+						type: 'bar',
+						orientation: 'h',
+						name: 'Well ΔFWL',
+						x: offsetsDisp,
+						y: wellLabels,
+						xaxis: 'x2',
+						yaxis: 'y2',
+						marker: { color: barColors, opacity: 0.85 },
+						text: hoverText,
+						hovertemplate: '%{text}<extra></extra>',
+						showlegend: false
+					});
+
+					diagShapes.push({
+						type: 'line',
+						xref: 'x2',
+						yref: 'y2',
+						x0: 0,
+						x1: 0,
+						y0: -0.5,
+						y1: wellLabels.length - 0.5,
+						line: { color: '#334155', width: 1.2 }
+					});
+				}
+
+				const scopeTitle = matchedSysKey
+					? `FWL Sensitivity — ${matchedSysKey}`
+					: 'FWL Sensitivity — Field-Wide';
+				const layoutDiag: any = {
+					autosize: true,
+					paper_bgcolor: '#FFFFFF',
+					plot_bgcolor: '#F8FAFC',
+					margin: { l: hasWellBars ? 72 : 52, r: 16, t: 28, b: 36 },
+					showlegend: false,
+					dragmode: 'pan',
+					hovermode: 'closest',
+					title: {
+						text: scopeTitle,
+						font: { family: 'Inter', size: 11, color: '#0F172A' },
+						x: 0.02,
+						xanchor: 'left'
+					},
+					xaxis: {
+						domain: [0, 1],
+						anchor: 'y',
+						title: {
+							text: `Candidate FWL (${dUnit} TVDSS)`,
+							font: { family: 'Inter', size: 9.5, color: '#475569' }
+						},
+						showgrid: true,
+						gridcolor: '#E2E8F0',
+						tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#475569' }
+					},
+					yaxis: {
+						domain: hasWellBars ? [0.54, 0.96] : [0.08, 0.96],
+						anchor: 'x',
+						title: {
+							text: `Loss (${String(projectData.shfOptParams.optLoss ?? 'bvw').toUpperCase()})`,
+							font: { family: 'Inter', size: 9.5, color: '#475569' }
+						},
+						showgrid: true,
+						gridcolor: '#E2E8F0',
+						tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#475569' }
+					},
+					shapes: diagShapes,
+					annotations: diagAnnotations
+				};
+
+				if (hasWellBars) {
+					layoutDiag.xaxis2 = {
+						domain: [0, 1],
+						anchor: 'y2',
+						title: {
+							text: `Per-Well FWL Offset ΔFWL (${dUnit}: green ≤ ${toDispDepth(3).toFixed(0)}, amber ≤ ${toDispDepth(8).toFixed(0)}, red > ${toDispDepth(8).toFixed(0)})`,
+							font: { family: 'Inter', size: 9, color: '#475569' }
+						},
+						showgrid: true,
+						gridcolor: '#E2E8F0',
+						zeroline: true,
+						zerolinecolor: '#475569',
+						tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#475569' }
+					};
+					layoutDiag.yaxis2 = {
+						domain: [0.06, 0.38],
+						anchor: 'x2',
+						automargin: true,
+						tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#334155' }
+					};
+				}
+
+				return { traces: diagTraces, layout: layoutDiag };
+			}
+
 			if (workbench.scope === 'multi-well' && shfView === 'scal_fit') {
 				if (isPseudoJMode) {
 					return buildPseudoJTraces();
@@ -8490,6 +8826,15 @@
 				const minD = workbench.depthFilter?.min ?? -Infinity;
 				const maxD = workbench.depthFilter?.max ?? Infinity;
 
+				const activeSys =
+					projectData.shfOptParams.solvePerZone &&
+					sp.activeSystem &&
+					sp.activeSystem !== 'ALL'
+						? sp.activeSystem
+						: null;
+				const activeSysMembers = activeSys
+					? new Set(projectData.shfMemberZonesOf(activeSys).map((z) => z.toUpperCase()))
+					: null;
 				const allowedZones =
 					workbench.selectedZones.length > 0 ? new Set(workbench.selectedZones) : null;
 				const grouped = new Map<number, { sw: number[]; hafwl: number[] }>();
@@ -8498,12 +8843,13 @@
 					if (allowedWells && wn && !allowedWells.has(wn)) return;
 					const zn = sr.zones?.[i];
 					if (allowedZones && zn && !allowedZones.has(zn)) return;
+					if (activeSysMembers && (!zn || !activeSysMembers.has(zn.toUpperCase()))) return;
 					if (typeof d === 'number' && (d < minD || d > maxD)) return;
 					const s = sr.shf[i];
 					const rf = sr.rock_flags[i] ?? 1;
 					const effFwl =
-						zn && (sp.fwlByZone?.[zn] ?? sr.fwl_by_zone?.[zn]) !== undefined
-							? Number(sp.fwlByZone?.[zn] ?? sr.fwl_by_zone?.[zn])
+						projectData.shfOptParams.solvePerZone && zn
+							? projectData.getShfSystemFwl(projectData.shfSystemNameForZone(zn))
 							: fwl;
 					const tvdssVal = sr.tvd?.[i] ?? d;
 					const h = typeof tvdssVal === 'number' ? effFwl - tvdssVal : NaN;
@@ -11004,6 +11350,10 @@
 			void projectData.shfParams.model;
 			void projectData.shfParams.jSatMode;
 			void projectData.shfParams.swirrSource;
+			void projectData.shfParams.zoneGroups;
+			void projectData.shfParams.activeSystem;
+			void projectData.shfParams.fwlByZone;
+			void projectData.shfOptParams.solvePerZone;
 			void workbench.scalResult;
 			void workbench.scalParams.model;
 			void workbench.scalParams.swirr;
@@ -11093,6 +11443,7 @@
 			void projectData.shfParams.fwl;
 			void projectData.shfParams.fwlByZone;
 			void projectData.shfParams.model;
+			void projectData.shfOptResult;
 			void projectData.swirrConfig.plugRtOverrides;
 			void projectData.swirrConfig.pointRtOverrides;
 			void projectData.swirrConfig.plugFluidOverrides;
@@ -11135,7 +11486,11 @@
 				mode === 'curve-depth' ||
 				mode === 'sw-comparison' ||
 				mode === 'toc-tracks' ||
-				(mode === 'shf' && !(workbench.scope === 'multi-well' && shfView === 'scal_fit')) ||
+				(mode === 'shf' &&
+					!(
+						workbench.scope === 'multi-well' &&
+						(shfView === 'scal_fit' || shfView === 'fwl_diag')
+					)) ||
 				(mode === 'core-qc' && workbench.coreQcView !== 'dual') ||
 				(mode === 'vsh-qc' && workbench.vshQcView !== 'gr-fit');
 			if (depthPlot && !layout.uirevision) {
@@ -12515,7 +12870,7 @@
 					? (projectData.shfResult?.scal_data?.pc?.length ?? 0)
 					: 0}
 			<div class="flex items-center gap-1">
-				{#each [['scal_fit', isPseudoJToolbar ? 'Pseudo-J Fit' : 'SCAL Curve Fit'], ['height_profile', 'Sw vs. Height']] as [vKey, vLbl]}
+				{#each [['scal_fit', isPseudoJToolbar ? 'Pseudo-J Fit' : 'SCAL Curve Fit'], ['height_profile', 'Sw vs. Height'], ...(workbench.scope === 'multi-well' ? [['fwl_diag', 'FWL Diagnostics']] : [])] as [vKey, vLbl]}
 					<button
 						type="button"
 						onclick={() => (shfView = vKey as any)}

@@ -4,17 +4,70 @@
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { appStatus } from '$lib/state/status.svelte';
-	import { projectData } from '$lib/state/projectData.svelte';
+	import { projectData, type ShfFluidSystemMode } from '$lib/state/projectData.svelte';
 	import { projectParams } from '$lib/state/projectParams.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 
 	// Multi-well FWL & Contact Optimizer state
-	// Optimizer settings live in shared project state so they are saved/restored per zone selection
+	// Optimizer settings & diagnostics live in shared project state so CrossplotCanvas can render FWL Diagnostics
 	const so = projectData.shfOptParams;
-	let fwlOptResult = $state<any>(null);
+	let fwlOptResult = $derived(projectData.shfOptResult);
+	let showGroupEditor = $state(false);
+
+	// Dry-run Contact Commit Preview modal state
+	let showContactModal = $state(false);
+	let isPreviewingContacts = $state(false);
+	let contactPreviewRows = $state<any[]>([]);
+	let contactPreviewError = $state<string | null>(null);
+	let contactCutoffs = $state({
+		swPay: 0.65,
+		swWater: 0.9,
+		phitMin: 0.05,
+		vshMax: 0.5,
+		requirePay: true,
+		preserveNonShf: true
+	});
+	let selectedCommitSystems = $state<string[]>([]);
+
+	let contactPreviewSystems = $derived.by(() => {
+		const seen = new Set<string>();
+		const out: string[] = [];
+		for (const r of contactPreviewRows) {
+			const z = String(r?.zone ?? 'Unzoned').trim() || 'Unzoned';
+			if (!seen.has(z)) {
+				seen.add(z);
+				out.push(z);
+			}
+		}
+		return out;
+	});
+
+	let filteredContactPreviewRows = $derived.by(() => {
+		if (selectedCommitSystems.length === 0) return [];
+		const allowed = new Set(selectedCommitSystems.map((s) => s.toUpperCase()));
+		return contactPreviewRows.filter((r) =>
+			allowed.has(String(r?.zone ?? 'Unzoned').trim().toUpperCase())
+		);
+	});
+
+	let dUnit = $derived(depthDisplay.unit);
+	function toDispDepth(meters: number, decimals: number = 1): number {
+		if (!Number.isFinite(meters)) return 0;
+		return Number(depthFromMeters(meters, dUnit).toFixed(decimals));
+	}
+	function fromDispDepth(displayVal: number): number {
+		if (!Number.isFinite(displayVal)) return 0;
+		return Number(depthToMeters(displayVal, dUnit).toFixed(2));
+	}
+	function fmtDispDepth(meters: number | null | undefined, decimals: number = 1): string {
+		if (meters === null || meters === undefined || !Number.isFinite(Number(meters))) return '—';
+		return fmtNum(depthFromMeters(Number(meters), dUnit), decimals);
+	}
 
 	let calculatedZones = $derived.by(() => {
 		const sr = projectData.shfResult;
@@ -39,6 +92,11 @@
 		}
 
 		for (const zn of Object.keys(projectData.shfParams.fwlByZone)) {
+			// Skip custom group names from raw zone list
+			const isGrpName = (projectData.shfParams.zoneGroups ?? []).some(
+				(g) => g.name.trim().toUpperCase() === zn.trim().toUpperCase()
+			);
+			if (isGrpName) continue;
 			if (!allowedZones || allowedZones.has(zn)) {
 				found.add(zn);
 			}
@@ -46,6 +104,117 @@
 
 		return Array.from(found).sort();
 	});
+
+	/** All zones available for grouping (stratigraphically ordered when metadata exists). */
+	let availableZones = $derived.by(() => {
+		const allowedSet =
+			workbench.selectedZones.length > 0 ? new Set(workbench.selectedZones) : null;
+		const rawPool = new Set<string>();
+		for (const z of projectData.stickPlotResult?.available_zones ?? []) {
+			if (z && z !== 'ALL' && z !== 'Unknown') rawPool.add(z);
+		}
+		for (const z of projectData.allZones ?? []) {
+			if (z && z !== 'ALL' && z !== 'Unknown') rawPool.add(z);
+		}
+		for (const z of calculatedZones) {
+			if (z && z !== 'ALL' && z !== 'Unknown') rawPool.add(z);
+		}
+		const filtered = allowedSet
+			? Array.from(rawPool).filter((z) => allowedSet.has(z))
+			: Array.from(rawPool);
+
+		// Order stratigraphically using projectData.orderedZones if available
+		const orderIndex = new Map<string, number>();
+		(projectData.orderedZones ?? []).forEach((item, idx) => {
+			if (item?.name) orderIndex.set(item.name, idx);
+		});
+		return filtered.sort((a, b) => {
+			const ia = orderIndex.get(a);
+			const ib = orderIndex.get(b);
+			if (ia !== undefined && ib !== undefined) return ia - ib;
+			if (ia !== undefined) return -1;
+			if (ib !== undefined) return 1;
+			return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+		});
+	});
+
+	let activeGroupCount = $derived(
+		(projectData.shfParams.zoneGroups ?? []).filter((g) => g.zones.length > 0).length
+	);
+	let ungroupedZones = $derived(
+		availableZones.filter((z) => !projectData.shfGroupForZone(z))
+	);
+	let fptImportCandidate = $derived(projectData.getFptGroupsForShfImport());
+
+	/** Ordered list of hydraulic systems (custom groups + independent zones). */
+	let availableSystems = $derived.by(() => {
+		const out: Array<{ name: string; members: string[]; isGroup: boolean }> = [];
+		const coveredUpper = new Set<string>();
+		const availUpper = new Set(availableZones.map((z) => z.toUpperCase()));
+
+		for (const grp of projectData.shfParams.zoneGroups ?? []) {
+			const name = grp.name.trim();
+			const members = grp.zones.filter((z) =>
+				availUpper.size === 0 ? true : availUpper.has(z.toUpperCase())
+			);
+			if (!name || members.length === 0) continue;
+			out.push({ name, members, isGroup: true });
+			for (const mz of members) coveredUpper.add(mz.toUpperCase());
+		}
+
+		for (const z of availableZones) {
+			if (!coveredUpper.has(z.toUpperCase())) {
+				out.push({ name: z, members: [z], isGroup: false });
+			}
+		}
+
+		// Sort systems stratigraphically by their shallowest member zone
+		const posMap = new Map(availableZones.map((z, i) => [z.toUpperCase(), i]));
+		out.sort((a, b) => {
+			const pa = Math.min(...a.members.map((m) => posMap.get(m.toUpperCase()) ?? 9999));
+			const pb = Math.min(...b.members.map((m) => posMap.get(m.toUpperCase()) ?? 9999));
+			return pa - pb;
+		});
+		return out;
+	});
+
+	let optMetricsBySystem = $derived.by(() => {
+		const map = new Map<string, any>();
+		for (const row of fwlOptResult?.zone_metrics ?? []) {
+			if (row?.zone) map.set(String(row.zone).trim().toUpperCase(), row);
+		}
+		return map;
+	});
+
+	const FLUID_DOT_COLOR: Record<ShfFluidSystemMode, string> = {
+		gas: '#EF4444',
+		oil: '#10B981',
+		gas_oil_water: '#F59E0B',
+		auto: '#64748B'
+	};
+
+	let isPullingFptPriors = $state(false);
+	async function handlePullFptPriors() {
+		isPullingFptPriors = true;
+		try {
+			await projectData.pullFptPriorsForShf();
+		} catch (e: any) {
+			projectData.error = e?.message || 'Failed to pull FPT priors';
+		} finally {
+			isPullingFptPriors = false;
+		}
+	}
+
+	function updateSystemGocDisplay(systemName: string, rawDispVal: string) {
+		const trimmed = rawDispVal.trim();
+		if (!trimmed) {
+			projectData.setShfSystemGoc(systemName, null);
+			return;
+		}
+		const num = Number(trimmed);
+		if (!Number.isFinite(num)) return;
+		projectData.setShfSystemGoc(systemName, fromDispDepth(num));
+	}
 
 	let contactHeaderLabel = $derived.by(() => {
 		const fs = projectData.shfParams.fluidSystem ?? 'auto';
@@ -202,17 +371,15 @@
 		void projectData.persistProjectParams([], ['shf']);
 	}
 
-	function updateZoneFwl(zone: string, rawVal: string) {
-		const num = Number(rawVal);
+	function updateSystemFwlDisplay(systemName: string, rawDispVal: string) {
+		const num = Number(rawDispVal);
 		if (!Number.isFinite(num)) return;
-		projectData.shfParams.fwlByZone = {
-			...projectData.shfParams.fwlByZone,
-			[zone]: Number(num.toFixed(2))
-		};
+		projectData.setShfSystemFwl(systemName, fromDispDepth(num));
 	}
 
 	function clearZoneFwls() {
 		projectData.shfParams.fwlByZone = {};
+		projectData.shfParams.activeSystem = 'ALL';
 	}
 
 	async function executeShf(resetFits: boolean = false, markDirty: boolean = true) {
@@ -264,7 +431,22 @@
 					: null;
 			const customFits = inMemoryFits ?? restoredFits;
 			const fwlByZonePayload =
-				sp.fwlByZone && Object.keys(sp.fwlByZone).length > 0 ? sp.fwlByZone : null;
+				so.solvePerZone && sp.fwlByZone && Object.keys(sp.fwlByZone).length > 0
+					? sp.fwlByZone
+					: null;
+			const zoneGroupsPayload = so.solvePerZone
+				? projectData.buildShfZoneGroupsPayload()
+				: [];
+			const fluidByZonePayload =
+				so.solvePerZone &&
+				sp.fluidSystemByZone &&
+				Object.keys(sp.fluidSystemByZone).length > 0
+					? sp.fluidSystemByZone
+					: null;
+			const gocByZonePayload =
+				so.solvePerZone && sp.gocByZone && Object.keys(sp.gocByZone).length > 0
+					? sp.gocByZone
+					: null;
 			const data = await postJson<any>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/shf/compute`,
 				{
@@ -286,11 +468,15 @@
 					pseudo_j_n_bins: sp.pseudoJNBins ?? 25,
 					fit_scope: fitScope,
 					j_sat_mode: jSatMode,
-					unit: sp.unit ?? 'metric',
+					unit: 'metric',
 					drt_method: projectData.drtMethod,
 					cutoffs: [...projectData.activeDrtCutoffs].sort((a, b) => a - b),
 					fwl: sp.fwl,
 					fwl_by_zone: fwlByZonePayload,
+					goc: sp.fluidSystem === 'gas_oil_water' ? sp.goc : null,
+					goc_by_zone: gocByZonePayload,
+					zone_groups: zoneGroupsPayload.length > 0 ? zoneGroupsPayload : null,
+					fluid_system_by_zone: fluidByZonePayload,
 					ift: sp.ift,
 					theta: sp.theta,
 					gw: sp.gw,
@@ -379,18 +565,46 @@
 				'TVD is required for FWL optimization. None of the selected wells have a TVD curve or directional survey (TVD is never assumed equal to MD).';
 			return;
 		}
-		projectData.isComputingMultiWell = true;
-		projectData.error = null;
-		try {
-			const sp = projectData.shfParams;
+		const sp = projectData.shfParams;
+		const isIterativePj =
+			(sp.calibrationSource ?? 'scal') === 'pseudo_j' && Boolean(so.iterativePseudoJ);
+		const maxIters = isIterativePj ? 3 : 1;
+
+		const runSingleOptPass = async () => {
 			const activeZonesPayload =
 				workbench.selectedZones.length > 0
 					? workbench.selectedZones
-					: calculatedZones.length > 0
-						? calculatedZones
+					: availableZones.length > 0
+						? availableZones
 						: null;
+			const zoneGroupsPayload = so.solvePerZone
+				? projectData.buildShfZoneGroupsPayload()
+				: [];
+			const fluidByZonePayload =
+				so.solvePerZone &&
+				sp.fluidSystemByZone &&
+				Object.keys(sp.fluidSystemByZone).length > 0
+					? sp.fluidSystemByZone
+					: null;
+			const gocByZonePayload =
+				so.solvePerZone && sp.gocByZone && Object.keys(sp.gocByZone).length > 0
+					? sp.gocByZone
+					: null;
+			const mdtPriorsPayload: Record<string, { fwl: number; tolerance?: number }> = {};
+			if (so.useMdtPrior && so.solvePerZone && sp.mdtPriorsByZone) {
+				for (const [k, p] of Object.entries(sp.mdtPriorsByZone)) {
+					if (p && Number.isFinite(p.fwl)) {
+						mdtPriorsPayload[k] = {
+							fwl: p.fwl,
+							...(p.tolerance !== undefined && Number.isFinite(p.tolerance)
+								? { tolerance: p.tolerance }
+								: {})
+						};
+					}
+				}
+			}
 			const res = await postJson<any>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/optimize_fwl`,
+				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId!)}/optimize_fwl`,
 				{
 					well_names: validTvdWells,
 					zones: activeZonesPayload,
@@ -398,6 +612,12 @@
 					shm_params: projectData.shfResult?.fits ?? null,
 					loss: so.optLoss,
 					solve_per_zone: so.solvePerZone,
+					zone_groups: zoneGroupsPayload.length > 0 ? zoneGroupsPayload : null,
+					fluid_system_by_zone: fluidByZonePayload,
+					goc: sp.fluidSystem === 'gas_oil_water' ? sp.goc : null,
+					goc_by_zone: gocByZonePayload,
+					mdt_priors_by_zone:
+						Object.keys(mdtPriorsPayload).length > 0 ? mdtPriorsPayload : null,
 					pay_weighted: so.payWeighted ?? true,
 					ift: sp.ift,
 					theta: sp.theta,
@@ -408,14 +628,21 @@
 					ift_gas: sp.iftGas ?? 70.0,
 					use_fluid_typing: sp.useFluidTyping ?? true,
 					mdt_fwl: so.useMdtPrior ? so.mdtFwl : null,
+					mdt_tolerance:
+						so.useMdtPrior &&
+						so.mdtTolerance !== null &&
+						so.mdtTolerance !== undefined &&
+						so.mdtTolerance > 0
+							? so.mdtTolerance
+							: null,
 					mdt_weight: so.mdtWeight,
 					pore_volume_weighted: so.poreVolumeWeighted,
 					equal_well_weights: so.equalWellWeights,
 					pseudo_j_pair: sp.calibrationSource === 'pseudo_j' ? sp.pseudoJPair : null,
-					unit: sp.unit ?? 'metric'
+					unit: 'metric'
 				}
 			);
-			fwlOptResult = res;
+			projectData.shfOptResult = res;
 			if (typeof res?.fwl === 'number' && Number.isFinite(res.fwl)) {
 				projectData.shfParams.fwl = Number(res.fwl.toFixed(2));
 			}
@@ -425,48 +652,177 @@
 				typeof res.fwl_by_zone === 'object' &&
 				Object.keys(res.fwl_by_zone).length > 0
 			) {
-				projectData.shfParams.fwlByZone = { ...res.fwl_by_zone };
+				projectData.shfParams.fwlByZone = {
+					...res.fwl_by_zone,
+					...(res.fwl_by_group ?? {})
+				};
 			} else {
 				projectData.shfParams.fwlByZone = {};
 			}
+			return res;
+		};
+
+		projectData.isComputingMultiWell = true;
+		projectData.error = null;
+		let completedIters = 0;
+		let finalDeltaM = 0;
+		try {
+			for (let iter = 0; iter < maxIters; iter++) {
+				const prevGlobalFwl = projectData.shfParams.fwl;
+				const prevByZone = { ...(projectData.shfParams.fwlByZone ?? {}) };
+
+				await runSingleOptPass();
+				completedIters = iter + 1;
+
+				// Compute max FWL shift across global & system FWLs
+				let maxShift = Math.abs(projectData.shfParams.fwl - prevGlobalFwl);
+				if (so.solvePerZone) {
+					for (const [k, v] of Object.entries(projectData.shfParams.fwlByZone ?? {})) {
+						if (typeof prevByZone[k] === 'number' && Number.isFinite(v)) {
+							maxShift = Math.max(maxShift, Math.abs(v - prevByZone[k]));
+						}
+					}
+				}
+				finalDeltaM = maxShift;
+
+				if (isIterativePj && iter < maxIters - 1) {
+					// Refit Pseudo-J a,b using updated FWL before next FWL pass
+					await executeShf(true, false);
+					if (projectData.error) break;
+					projectData.isComputingMultiWell = true;
+					if (maxShift < 0.5) break;
+				}
+			}
+			void projectData.persistProjectParams([], ['shf']);
 		} catch (e: any) {
 			projectData.error = e?.message || 'FWL optimization error';
 		} finally {
 			projectData.isComputingMultiWell = false;
 		}
+		if (!projectData.error && (projectData.shfResult || isIterativePj)) {
+			await executeShf(isIterativePj, true);
+			if (isIterativePj && !projectData.error) {
+				appStatus.success(
+					`Iterative FWL ↔ Pseudo-J converged in ${completedIters} pass(es) (ΔFWL = ${fmtDispDepth(finalDeltaM, 1)} ${dUnit}).`
+				);
+			}
+		}
 	}
 
 	let isSavingContacts = $state(false);
-	async function saveContactsToAncillary() {
+
+	function buildContactsRequestPayload(saveFlag: boolean) {
+		const sp = projectData.shfParams;
+		const zoneGroupsPayload = so.solvePerZone
+			? projectData.buildShfZoneGroupsPayload()
+			: [];
+		const fluidByZonePayload =
+			so.solvePerZone &&
+			sp.fluidSystemByZone &&
+			Object.keys(sp.fluidSystemByZone).length > 0
+				? sp.fluidSystemByZone
+				: null;
+		return {
+			well_names: projectData.wellsWithTvd.map((w) => w.name),
+			zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+			save: saveFlag,
+			clean_slate: true,
+			replace: !contactCutoffs.preserveNonShf,
+			preserve_non_shf_contacts: contactCutoffs.preserveNonShf,
+			selected_systems:
+				saveFlag && selectedCommitSystems.length > 0 ? selectedCommitSystems : null,
+			sw_pay_cutoff: contactCutoffs.swPay,
+			sw_water_cutoff: contactCutoffs.swWater,
+			phit_cutoff: contactCutoffs.phitMin,
+			vsh_cutoff: contactCutoffs.vshMax,
+			require_pay: contactCutoffs.requirePay,
+			fluid_system: sp.fluidSystem ?? 'auto',
+			fwl: sp.fwl,
+			fwl_by_zone:
+				so.solvePerZone && sp.fwlByZone && Object.keys(sp.fwlByZone).length > 0
+					? sp.fwlByZone
+					: null,
+			goc: sp.fluidSystem === 'gas_oil_water' ? sp.goc : null,
+			goc_by_zone:
+				so.solvePerZone && sp.gocByZone && Object.keys(sp.gocByZone).length > 0
+					? sp.gocByZone
+					: null,
+			zone_groups: zoneGroupsPayload.length > 0 ? zoneGroupsPayload : null,
+			fluid_system_by_zone: fluidByZonePayload
+		};
+	}
+
+	async function openContactPreviewModal(refreshOnly: boolean = false) {
 		if (!workbench.projectId) return;
-		isSavingContacts = true;
+		if (!refreshOnly) showContactModal = true;
+		isPreviewingContacts = true;
+		contactPreviewError = null;
 		try {
 			const res = await postJson<any>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/contacts/extract_and_save`,
-				{
-					well_names: projectData.wellsWithTvd.map((w) => w.name),
-					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
-					save: true,
-					clean_slate: true,
-					replace: false,
-					fluid_system: projectData.shfParams.fluidSystem ?? 'auto',
-					fwl: projectData.shfParams.fwl,
-					fwl_by_zone:
-						projectData.shfParams.fwlByZone &&
-						Object.keys(projectData.shfParams.fwlByZone).length > 0
-							? projectData.shfParams.fwlByZone
-							: null
-				}
+				buildContactsRequestPayload(false)
+			);
+			const rows: any[] = Array.isArray(res?.contacts) ? res.contacts : [];
+			contactPreviewRows = rows;
+			const foundSys = Array.from(
+				new Set(rows.map((r) => String(r?.zone ?? 'Unzoned').trim() || 'Unzoned'))
+			);
+			if (!refreshOnly || selectedCommitSystems.length === 0) {
+				selectedCommitSystems = foundSys;
+			} else {
+				const foundUp = new Set(foundSys.map((s) => s.toUpperCase()));
+				selectedCommitSystems = selectedCommitSystems.filter((s) =>
+					foundUp.has(s.toUpperCase())
+				);
+				if (selectedCommitSystems.length === 0) selectedCommitSystems = foundSys;
+			}
+		} catch (e: any) {
+			contactPreviewError = e?.message || 'Failed to preview extracted contacts';
+			contactPreviewRows = [];
+		} finally {
+			isPreviewingContacts = false;
+		}
+	}
+
+	function toggleCommitSystem(sysName: string) {
+		const exists = selectedCommitSystems.some(
+			(s) => s.toUpperCase() === sysName.toUpperCase()
+		);
+		if (exists) {
+			selectedCommitSystems = selectedCommitSystems.filter(
+				(s) => s.toUpperCase() !== sysName.toUpperCase()
+			);
+		} else {
+			selectedCommitSystems = [...selectedCommitSystems, sysName];
+		}
+	}
+
+	function contactBadgeClass(cType: string): string {
+		const t = (cType || '').toUpperCase();
+		if (t.startsWith('G')) return 'border-red-200 bg-red-50 text-red-700';
+		if (t.startsWith('O')) return 'border-emerald-200 bg-emerald-50 text-emerald-800';
+		return 'border-blue-200 bg-blue-50 text-blue-700';
+	}
+
+	async function commitPreviewedContacts() {
+		if (!workbench.projectId || filteredContactPreviewRows.length === 0) return;
+		isSavingContacts = true;
+		contactPreviewError = null;
+		try {
+			const res = await postJson<any>(
+				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/contacts/extract_and_save`,
+				buildContactsRequestPayload(true)
 			);
 			const count = res.saved_count ?? res.contacts_count ?? 0;
+			showContactModal = false;
 			appStatus.success(
-				`Saved ${count} fluid contacts (ODT, OWC, FWL, etc.) to well ancillary data.`
+				`Committed ${count} fluid contact(s) to well ancillary data${contactCutoffs.preserveNonShf ? ' (FPT/Manual contacts preserved)' : ''}.`
 			);
 			if (workbench.projectId) {
 				await projectData.selectProject(workbench.projectId);
 			}
 		} catch (e: any) {
-			projectData.error = e?.message || 'Failed to save fluid contacts';
+			contactPreviewError = e?.message || 'Failed to commit fluid contacts';
 		} finally {
 			isSavingContacts = false;
 		}
@@ -505,10 +861,268 @@
 			{/if}
 		{/if}
 
+		<!-- Hydraulic System / Zone Grouping Strip (mirrors MultiWellFpt) -->
+		{#if availableZones.length > 1 || (projectData.shfParams.zoneGroups ?? []).length > 0}
+			<div
+				class="border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 py-2 text-[10px]"
+			>
+				<div class="flex items-center justify-between gap-1">
+					<span class="font-semibold text-[var(--text-primary)]">
+						Hydraulic System / Contacts
+					</span>
+					<div
+						class="flex h-5 items-center rounded-xs border border-[var(--border-hairline)] bg-white p-0.5 text-[9.5px]"
+					>
+						<button
+							type="button"
+							onclick={() => {
+								so.solvePerZone = false;
+								projectData.shfParams.activeSystem = 'ALL';
+							}}
+							class="h-4 rounded-xs px-1.5 font-semibold transition-colors {!so.solvePerZone
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+							title="Fit a single shared Free Water Level across all selected zones"
+						>
+							Field-Wide
+						</button>
+						<button
+							type="button"
+							onclick={() => (so.solvePerZone = true)}
+							class="h-4 rounded-xs px-1.5 font-semibold transition-colors {so.solvePerZone
+								? 'bg-[var(--accent-primary)] text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+							title="Group communicating zones into hydraulic systems and solve contacts per system"
+						>
+							By System
+						</button>
+					</div>
+				</div>
+
+				{#if so.solvePerZone}
+					<div class="mt-1.5 flex items-center justify-between gap-1">
+						<span class="text-[9.5px] text-[var(--text-muted)]">
+							{availableSystems.length} system{availableSystems.length === 1 ? '' : 's'}
+							({availableZones.length}z)
+						</span>
+						<div class="flex items-center gap-1">
+							{#if fptImportCandidate}
+								<button
+									type="button"
+									onclick={() => projectData.importShfGroupsFromFpt()}
+									class="rounded-xs border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-800 hover:bg-emerald-100"
+									title="Import {fptImportCandidate.groups.length} hydraulic zone group(s) from {fptImportCandidate.sourceLabel}"
+								>
+									↓ From FPT ({fptImportCandidate.groups.length})
+								</button>
+							{/if}
+							<button
+								type="button"
+								onclick={() => (showGroupEditor = !showGroupEditor)}
+								class="rounded-xs border px-1.5 py-0.5 text-[9px] font-semibold transition-colors {showGroupEditor ||
+								activeGroupCount > 0
+									? 'border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100'
+									: 'border-[var(--border-hairline)] bg-white text-[var(--text-secondary)] hover:bg-slate-50'}"
+								title="Group hydraulically communicating zones into a shared FWL & contact system"
+							>
+								{activeGroupCount > 0
+									? `Groups (${activeGroupCount})`
+									: 'Group zones'}
+								{showGroupEditor ? '▴' : '▾'}
+							</button>
+						</div>
+					</div>
+
+					<!-- Active System Pill Bar -->
+					{#if availableSystems.length > 0}
+						<div class="mt-1.5 flex flex-wrap gap-1">
+							<button
+								type="button"
+								onclick={() => (projectData.shfParams.activeSystem = 'ALL')}
+								class="rounded-xs px-1.5 py-0.5 text-[9.5px] font-semibold transition-colors {(projectData
+									.shfParams.activeSystem || 'ALL') === 'ALL'
+									? 'bg-[var(--accent-primary)] text-white'
+									: 'bg-slate-100 text-[var(--text-secondary)] hover:bg-slate-200'}"
+							>
+								All ({availableSystems.length})
+							</button>
+							{#each availableSystems as sys (sys.name)}
+								{@const isActive =
+									(projectData.shfParams.activeSystem || 'ALL').toUpperCase() ===
+									sys.name.toUpperCase()}
+								{@const sysFluid = projectData.getShfSystemFluid(sys.name)}
+								{@const sysMetric = optMetricsBySystem.get(sys.name.toUpperCase())}
+								{@const hasSpreadWarn =
+									typeof sysMetric?.fwl_well_spread === 'number' &&
+									sysMetric.fwl_well_spread > 5.0}
+								<button
+									type="button"
+									onclick={() => (projectData.shfParams.activeSystem = sys.name)}
+									title={sys.isGroup
+										? `Shared hydraulic system: ${sys.members.join(', ')}${hasSpreadWarn ? ` · ⚠ ${fmtDispDepth(sysMetric.fwl_well_spread, 1)} ${dUnit} well FWL spread` : ''}`
+										: `${sys.name}${hasSpreadWarn ? ` · ⚠ ${fmtDispDepth(sysMetric.fwl_well_spread, 1)} ${dUnit} well FWL spread` : ''}`}
+									class="flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[9.5px] font-medium transition-colors {isActive
+										? 'bg-[var(--accent-primary)] font-semibold text-white'
+										: 'bg-slate-100 text-[var(--text-secondary)] hover:bg-slate-200'}"
+								>
+									<span
+										class="inline-block h-1.5 w-1.5 rounded-full"
+										style="background-color: {isActive
+											? '#FFFFFF'
+											: FLUID_DOT_COLOR[sysFluid]}"
+									></span>
+									<span>{sys.name}</span>
+									{#if sys.members.length > 1}
+										<span
+											class="rounded-xs px-0.5 text-[8.5px] {isActive
+												? 'bg-white/20 text-white'
+												: 'bg-sky-100 text-sky-800'}"
+										>
+											{sys.members.length}z
+										</span>
+									{/if}
+									{#if hasSpreadWarn}
+										<span
+											class={isActive ? 'text-amber-200' : 'text-amber-600'}
+											title="Per-well optimal FWLs diverge by {fmtDispDepth(
+												sysMetric.fwl_well_spread,
+												1
+											)} {dUnit} — check for fault compartmentalization or tilt"
+										>
+											⚠
+										</span>
+									{/if}
+								</button>
+							{/each}
+						</div>
+					{/if}
+
+					<!-- Inline Hydraulic System Group Manager -->
+					{#if showGroupEditor}
+						<div
+							class="mt-1.5 space-y-1.5 rounded-xs border border-sky-200 bg-white p-1.5 text-[10px]"
+						>
+							<div class="flex items-center justify-between gap-1">
+								<span class="font-semibold text-[var(--text-primary)]">
+									Shared Hydraulic Systems
+								</span>
+								<div class="flex items-center gap-1">
+									<button
+										type="button"
+										onclick={() => projectData.createShfZoneGroup()}
+										class="rounded-xs border border-[var(--accent-primary)] bg-blue-50 px-1.5 py-0.5 text-[9px] font-semibold text-[var(--accent-primary)] hover:bg-blue-100"
+									>
+										+ New Group
+									</button>
+									{#if (projectData.shfParams.zoneGroups ?? []).length > 0}
+										<button
+											type="button"
+											onclick={() => projectData.resetShfZoneGroups()}
+											class="rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 py-0.5 text-[9px] text-[var(--text-muted)] hover:bg-slate-50 hover:text-[var(--text-primary)]"
+											title="Remove all custom zone groups"
+										>
+											Reset
+										</button>
+									{/if}
+								</div>
+							</div>
+							<p class="text-[9px] leading-snug text-[var(--text-muted)]">
+								Pool communicating zones that share one Free Water Level &amp; fluid
+								column. Ungrouped zones are solved independently.
+							</p>
+							{#if (projectData.shfParams.zoneGroups ?? []).length === 0}
+								<div
+									class="rounded-xs border border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-center text-[9.5px] text-[var(--text-muted)]"
+								>
+									No custom systems yet. Click <strong>+ New Group</strong>
+									{#if fptImportCandidate}
+										or <strong>↓ From FPT</strong>
+									{/if}
+									to combine communicating zones.
+								</div>
+							{:else}
+								<div class="space-y-1.5">
+									{#each projectData.shfParams.zoneGroups as grp (grp.id)}
+										<div
+											class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
+										>
+											<div class="mb-1 flex items-center gap-1">
+												<input
+													type="text"
+													value={grp.name}
+													onchange={(e) =>
+														projectData.renameShfZoneGroup(
+															grp.id,
+															(e.currentTarget as HTMLInputElement)
+																.value
+														)}
+													placeholder="System name"
+													class="h-5 flex-1 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[10px] font-semibold text-[var(--text-primary)]"
+												/>
+												<span
+													class="mono-num text-[9px] text-[var(--text-muted)]"
+												>
+													{grp.zones.length}z
+												</span>
+												<button
+													type="button"
+													onclick={() =>
+														projectData.deleteShfZoneGroup(grp.id)}
+													class="h-5 w-5 rounded-xs text-[11px] text-[var(--text-muted)] hover:bg-red-50 hover:text-red-600"
+													title="Delete group (ungroup its zones)"
+												>
+													×
+												</button>
+											</div>
+											<div class="flex flex-wrap gap-1">
+												{#each availableZones as z (z)}
+													{@const owner = projectData.shfGroupForZone(z)}
+													{@const inThis = owner?.id === grp.id}
+													{@const inOther = owner && owner.id !== grp.id}
+													<button
+														type="button"
+														onclick={() =>
+															projectData.toggleZoneInShfGroup(
+																grp.id,
+																z
+															)}
+														title={inThis
+															? `Remove ${z} from ${grp.name}`
+															: inOther
+																? `Move ${z} from ${owner.name} to ${grp.name}`
+																: `Add ${z} to ${grp.name}`}
+														class="rounded-xs border px-1.5 py-0.5 text-[9px] transition-colors {inThis
+															? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] font-semibold text-white'
+															: inOther
+																? 'border-amber-200 bg-amber-50 text-amber-800 hover:border-amber-300'
+																: 'border-[var(--border-hairline)] bg-white text-[var(--text-secondary)] hover:bg-slate-50'}"
+													>
+														{inThis ? '✓ ' : '+ '}{z}{#if inOther}
+															<span class="opacity-70">
+																({owner.name})</span
+															>{/if}
+													</button>
+												{/each}
+											</div>
+										</div>
+									{/each}
+								</div>
+							{/if}
+							{#if ungroupedZones.length > 0 && (projectData.shfParams.zoneGroups ?? []).length > 0}
+								<div class="text-[9px] text-[var(--text-muted)]">
+									Independent: {ungroupedZones.join(', ')}
+								</div>
+							{/if}
+						</div>
+					{/if}
+				{/if}
+			</div>
+		{/if}
+
 		<ParameterSection
 			title="SHF Method & Multi-Well FWL Optimizer"
 			badge={fwlOptResult
-				? `FWL=${fmtNum(fwlOptResult.fwl, 1)}m`
+				? `FWL=${fmtDispDepth(fwlOptResult.fwl, 1)}${dUnit}`
 				: projectData.shfParams.calibrationSource === 'pseudo_j'
 					? 'Pseudo-J (Logs)'
 					: MODEL_META[projectData.shfParams.model].badge}
@@ -676,11 +1290,13 @@
 						<div class="mt-1.5 space-y-0.5">
 							<NumericScrubber
 								label="HAFWL Min"
-								bind:value={projectData.shfParams.pseudoJHMin}
-								unit="m"
+								value={toDispDepth(projectData.shfParams.pseudoJHMin, 1)}
+								onchange={(v) =>
+									(projectData.shfParams.pseudoJHMin = fromDispDepth(v))}
+								unit={dUnit}
 								min={0}
-								max={50}
-								step={0.5}
+								max={dUnit === 'ft' ? 160 : 50}
+								step={dUnit === 'ft' ? 1.0 : 0.5}
 								decimals={1}
 							/>
 							<NumericScrubber
@@ -794,7 +1410,7 @@
 						}}
 						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 					/>
-					<span class="font-semibold text-[var(--text-primary)]">Per-Zone FWL</span>
+					<span class="font-semibold text-[var(--text-primary)]">Per-System FWL</span>
 				</label>
 				<label class="flex cursor-pointer items-center gap-1">
 					<input
@@ -831,24 +1447,86 @@
 					/>
 					<span>MDT Prior</span>
 				</label>
+				{#if (projectData.shfParams.calibrationSource ?? 'scal') === 'pseudo_j'}
+					<label
+						class="flex cursor-pointer items-center gap-1"
+						title="Alternate FWL optimization and Pseudo-J (a, b) refitting up to 3 passes to eliminate initial-FWL bias"
+					>
+						<input
+							type="checkbox"
+							bind:checked={so.iterativePseudoJ}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						/>
+						<span class="font-medium text-blue-800">Iterative Pseudo-J</span>
+					</label>
+				{/if}
 			</div>
 
 			{#if so.useMdtPrior}
-				<div class="grid grid-cols-2 gap-x-2">
+				{@const mdtPriorCount = Object.keys(projectData.shfParams.mdtPriorsByZone ?? {}).length}
+				<div
+					class="mt-1.5 space-y-1.5 rounded-xs border border-violet-200 bg-violet-50/45 p-1.5 text-[10px]"
+				>
+					<div class="flex items-center justify-between gap-1">
+						<span class="font-semibold text-violet-900">
+							FPT / MDT Contact Priors
+							{#if mdtPriorCount > 0}
+								<span class="mono-num font-normal text-violet-700">
+									({mdtPriorCount} keyed)
+								</span>
+							{/if}
+						</span>
+						<div class="flex items-center gap-1">
+							<button
+								type="button"
+								disabled={isPullingFptPriors || projectData.isComputingMultiWell}
+								onclick={handlePullFptPriors}
+								title="Query FPT pressure-gradient analysis and import P50 contacts + P10–P90 tolerance bounds per system"
+								class="rounded-xs border border-violet-400 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-violet-800 hover:bg-violet-100 disabled:opacity-50"
+							>
+								{isPullingFptPriors ? 'Pulling…' : '↓ Pull FPT (P10–P90)'}
+							</button>
+							{#if mdtPriorCount > 0}
+								<button
+									type="button"
+									onclick={() => projectData.clearShfMdtPriors()}
+									class="rounded-xs border border-[var(--border-hairline)] bg-white px-1 py-0.5 text-[9px] text-[var(--text-muted)] hover:text-red-600"
+									title="Clear per-system FPT priors"
+								>
+									×
+								</button>
+							{/if}
+						</div>
+					</div>
+					<div class="grid grid-cols-2 gap-x-2">
+						<NumericScrubber
+							label="MDT FWL (TVDSS)"
+							value={toDispDepth(so.mdtFwl, 1)}
+							onchange={(v) => (so.mdtFwl = fromDispDepth(v))}
+							unit="{dUnit} TVDSS"
+							min={0}
+							max={dUnit === 'ft' ? 35000 : 10000}
+							step={dUnit === 'ft' ? 10.0 : 5.0}
+							decimals={1}
+						/>
+						<NumericScrubber
+							label="Prior Weight"
+							bind:value={so.mdtWeight}
+							min={0.1}
+							max={10.0}
+							step={0.2}
+						/>
+					</div>
 					<NumericScrubber
-						label="MDT FWL (TVDSS)"
-						bind:value={so.mdtFwl}
-						unit="m TVDSS"
+						label="± Bound Tol (0 = soft)"
+						value={so.mdtTolerance ? toDispDepth(so.mdtTolerance, 1) : 0}
+						onchange={(v) =>
+							(so.mdtTolerance = v > 0 ? fromDispDepth(v) : null)}
+						unit={dUnit}
 						min={0}
-						max={10000}
-						step={5.0}
-					/>
-					<NumericScrubber
-						label="Prior Weight"
-						bind:value={so.mdtWeight}
-						min={0.1}
-						max={10.0}
-						step={0.2}
+						max={dUnit === 'ft' ? 500 : 150}
+						step={dUnit === 'ft' ? 5.0 : 1.0}
+						decimals={1}
 					/>
 				</div>
 			{/if}
@@ -863,8 +1541,10 @@
 				class="mt-1.5 h-7 w-full rounded-sm border border-blue-600 bg-blue-50 px-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
 			>
 				{so.solvePerZone
-					? 'Optimize Per-Zone FWL & Contacts (TVDSS)'
-					: 'Optimize Field FWL & Contacts (TVDSS)'}
+					? activeGroupCount > 0
+						? `Optimize ${availableSystems.length} System FWL & Contacts (${dUnit})`
+						: `Optimize Per-Zone FWL & Contacts (${dUnit})`
+					: `Optimize Field FWL & Contacts (${dUnit})`}
 			</button>
 
 			{#if fwlOptResult}
@@ -874,19 +1554,22 @@
 					<div>
 						<span class="text-[var(--text-muted)]">Field Fallback FWL (TVDSS):</span>
 						<div class="mono-num font-bold text-blue-700">
-							{fmtNum(fwlOptResult.fwl, 2)} m TVDSS
+							{fmtDispDepth(fwlOptResult.fwl, 1)} {dUnit} TVDSS
 						</div>
 					</div>
 					<div>
 						<span class="text-[var(--text-muted)]">{contactHeaderLabel} (TVDSS):</span>
 						<div class="mono-num font-semibold">
-							{fmtNum(fwlOptResult.owc, 1)} / {fmtNum(fwlOptResult.ttz, 1)} m
+							{fmtDispDepth(fwlOptResult.owc, 1)} / {fmtDispDepth(
+								fwlOptResult.ttz,
+								1
+							)} {dUnit}
 						</div>
 					</div>
 					<div>
 						<span class="text-[var(--text-muted)]">Transition Zone:</span>
 						<div class="mono-num font-semibold">
-							{fmtNum(fwlOptResult.transition_zone_thickness, 1)} m
+							{fmtDispDepth(fwlOptResult.transition_zone_thickness, 1)} {dUnit}
 						</div>
 					</div>
 					<div>
@@ -898,112 +1581,232 @@
 							)}
 						</div>
 					</div>
+					{#if typeof fwlOptResult.fwl_reconciliation_diff === 'number' && Number.isFinite(fwlOptResult.fwl_reconciliation_diff)}
+						{@const diffM = fwlOptResult.fwl_reconciliation_diff}
+						<div
+							class="col-span-2 flex items-center justify-between border-t border-[var(--border-hairline)] pt-1"
+						>
+							<span class="text-[var(--text-muted)]">Δ(SHF − MDT FWL):</span>
+							<span
+								class="mono-num font-semibold {Math.abs(diffM) <= 3.0
+									? 'text-emerald-700'
+									: Math.abs(diffM) <= 8.0
+										? 'text-amber-700'
+										: 'text-red-700'}"
+							>
+								{diffM >= 0 ? '+' : ''}{fmtDispDepth(diffM, 1)} {dUnit}
+							</span>
+						</div>
+					{/if}
 				</div>
 			{/if}
 
-			{#if (so.solvePerZone || Object.keys(projectData.shfParams.fwlByZone).length > 0) && ((fwlOptResult?.zone_metrics && fwlOptResult.zone_metrics.length > 0) || calculatedZones.length > 0)}
-				{@const zoneRows =
-					fwlOptResult?.zone_metrics && fwlOptResult.zone_metrics.length > 0
-						? fwlOptResult.zone_metrics.filter(
-								(zr: any) =>
-									calculatedZones.length === 0 ||
-									calculatedZones.includes(zr.zone)
-							)
-						: calculatedZones.map((zn) => ({
-								zone: zn,
-								fwl:
-									projectData.shfParams.fwlByZone[zn] ??
-									projectData.shfParams.fwl,
-								owc: null,
-								ttz: null,
-								rmse: null
-							}))}
-				{#if zoneRows.length > 0}
-					<div class="mt-2">
-						<div
-							class="mb-1 flex items-center justify-between text-[10px] text-[var(--text-secondary)]"
-						>
-							<span class="font-semibold text-[var(--text-primary)]"
-								>Per-Zone FWL & Contacts (TVDSS)</span
+			{#if (so.solvePerZone || Object.keys(projectData.shfParams.fwlByZone).length > 0) && availableSystems.length > 0}
+				{@const systemRows = availableSystems.map((sys) => {
+					const m = optMetricsBySystem.get(sys.name.toUpperCase());
+					return {
+						name: sys.name,
+						members: sys.members,
+						isGroup: sys.isGroup,
+						fwl: projectData.getShfSystemFwl(sys.name),
+						owc: m?.owc ?? null,
+						ttz: m?.ttz ?? null,
+						contactType: m?.contact_type ?? null,
+						rmse: m?.rmse ?? null,
+						wellSpread: m?.fwl_well_spread ?? null
+					};
+				})}
+				<div class="mt-2">
+					<div
+						class="mb-1 flex items-center justify-between text-[10px] text-[var(--text-secondary)]"
+					>
+						<span class="font-semibold text-[var(--text-primary)]">
+							System FWL &amp; Contacts ({dUnit} TVDSS)
+						</span>
+						{#if Object.keys(projectData.shfParams.fwlByZone).length > 0}
+							<button
+								type="button"
+								onclick={clearZoneFwls}
+								class="text-[10px] font-medium text-blue-700 hover:underline"
 							>
-							{#if Object.keys(projectData.shfParams.fwlByZone).length > 0}
-								<button
-									type="button"
-									onclick={clearZoneFwls}
-									class="text-[10px] font-medium text-blue-700 hover:underline"
-								>
-									Use Single Global FWL
-								</button>
-							{/if}
-						</div>
-						<div class="overflow-x-auto border border-[var(--border-hairline)]">
-							<table class="w-full border-collapse text-left text-[10px]">
-								<thead class="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
-									<tr class="h-5 border-b border-[var(--border-hairline)]">
-										<th class="px-1.5 font-semibold">Zone</th>
-										<th class="px-1 text-right font-semibold">FWL (m TVDSS)</th>
-										<th class="px-1 text-right font-semibold"
-											>{contactHeaderLabel} (TVDSS)</th
+								Clear Per-System
+							</button>
+						{/if}
+					</div>
+					<div class="overflow-x-auto border border-[var(--border-hairline)]">
+						<table class="w-full border-collapse text-left text-[10px]">
+							<thead class="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+								<tr class="h-5 border-b border-[var(--border-hairline)]">
+									<th class="px-1.5 font-semibold">System</th>
+									<th class="px-1 text-center font-semibold">Fluid</th>
+									<th class="px-1 text-right font-semibold">FWL ({dUnit})</th>
+									<th class="px-1 text-right font-semibold">
+										{contactHeaderLabel}
+									</th>
+									<th class="px-1 text-right font-semibold">RMSE</th>
+								</tr>
+							</thead>
+							<tbody class="divide-y divide-[var(--border-hairline)]">
+								{#each systemRows as sRow (sRow.name)}
+									{@const isSelectedSys =
+										(
+											projectData.shfParams.activeSystem || 'ALL'
+										).toUpperCase() === sRow.name.toUpperCase()}
+									{@const sysFl = projectData.getShfSystemFluid(sRow.name)}
+									{@const sysPrior = projectData.getShfSystemMdtPrior(sRow.name)}
+									{@const sysGoc = projectData.getShfSystemGoc(sRow.name)}
+									<tr
+										onclick={() =>
+											(projectData.shfParams.activeSystem = isSelectedSys
+												? 'ALL'
+												: sRow.name)}
+										class="h-6 cursor-pointer transition-colors {isSelectedSys
+											? 'bg-blue-50/80'
+											: 'hover:bg-slate-50'}"
+									>
+										<td
+											class="max-w-[92px] truncate px-1.5 font-semibold"
+											title={sRow.isGroup
+												? `${sRow.name}: ${sRow.members.join(', ')}${sysPrior ? ` · FPT P50 ${fmtDispDepth(sysPrior.fwl, 1)}${dUnit}${sysPrior.tolerance ? ` ± ${fmtDispDepth(sysPrior.tolerance, 1)}${dUnit}` : ''}` : ''}`
+												: `${sRow.name}${sysPrior ? ` · FPT P50 ${fmtDispDepth(sysPrior.fwl, 1)}${dUnit}${sysPrior.tolerance ? ` ± ${fmtDispDepth(sysPrior.tolerance, 1)}${dUnit}` : ''}` : ''}`}
 										>
-										<th class="px-1.5 text-right font-semibold">RMSE</th>
-									</tr>
-								</thead>
-								<tbody class="divide-y divide-[var(--border-hairline)]">
-									{#each zoneRows as zRow}
-										{@const activeZfwl =
-											projectData.shfParams.fwlByZone[zRow.zone] ??
-											zRow.fwl ??
-											projectData.shfParams.fwl}
-										<tr class="h-6">
-											<td
-												class="max-w-[90px] truncate px-1.5 font-semibold"
-												title={zRow.zone}
+											<span class="truncate">{sRow.name}</span>
+											{#if sRow.members.length > 1}
+												<span
+													class="ml-0.5 rounded-xs bg-sky-100 px-0.5 text-[8.5px] font-semibold text-sky-800"
+												>
+													{sRow.members.length}z
+												</span>
+											{/if}
+											{#if sysPrior && so.useMdtPrior}
+												<span
+													class="ml-0.5 rounded-xs bg-violet-100 px-0.5 text-[8px] font-bold text-violet-800"
+													title="FPT P50: {fmtDispDepth(sysPrior.fwl, 1)} {dUnit}{sysPrior.tolerance ? ` (±${fmtDispDepth(sysPrior.tolerance, 1)} ${dUnit})` : ''}"
+												>
+													MDT
+												</span>
+											{/if}
+											{#if typeof sRow.wellSpread === 'number' && sRow.wellSpread > 5.0}
+												<span
+													class="ml-0.5 text-amber-600"
+													title="Per-well FWL spread: {fmtDispDepth(
+														sRow.wellSpread,
+														1
+													)} {dUnit}"
+												>
+													⚠
+												</span>
+											{/if}
+										</td>
+										<td
+											class="px-0.5 text-center"
+											onclick={(e) => e.stopPropagation()}
+										>
+											<select
+												value={sysFl}
+												onchange={(e) => {
+													const nextFl = (
+														e.currentTarget as HTMLSelectElement
+													).value as ShfFluidSystemMode;
+													projectData.setShfSystemFluid(
+														sRow.name,
+														nextFl
+													);
+													if (
+														nextFl === 'gas_oil_water' &&
+														projectData.getShfSystemGoc(sRow.name) ===
+															null
+													) {
+														projectData.setShfSystemGoc(
+															sRow.name,
+															Math.max(0, sRow.fwl - 25)
+														);
+													}
+												}}
+												aria-label="Fluid system for {sRow.name}"
+												class="h-5 rounded-xs border border-[var(--border-hairline)] bg-white px-0.5 text-[9.5px] font-medium"
 											>
-												{zRow.zone}
-											</td>
-											<td class="px-1 text-right">
+												<option value="auto">Auto</option>
+												<option value="oil">Oil</option>
+												<option value="gas">Gas</option>
+												<option value="gas_oil_water">3-Ph</option>
+											</select>
+										</td>
+										<td
+											class="px-1 text-right"
+											onclick={(e) => e.stopPropagation()}
+										>
+											<div class="flex flex-col items-end gap-0.5 py-0.5">
 												<input
 													type="number"
-													step="1.0"
-													value={activeZfwl}
+													step={dUnit === 'ft' ? '5.0' : '1.0'}
+													value={toDispDepth(sRow.fwl, 1)}
 													onchange={(e) =>
-														updateZoneFwl(
-															zRow.zone,
+														updateSystemFwlDisplay(
+															sRow.name,
 															(e.currentTarget as HTMLInputElement)
 																.value
 														)}
-													class="mono-num h-5 w-16 rounded-xs border border-[var(--border-hairline)] px-1 text-right text-[10px] font-semibold text-blue-700"
+													class="mono-num h-5 w-16 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-right text-[10px] font-semibold text-blue-700"
 												/>
-											</td>
-											<td
-												class="mono-num px-1 text-right text-[var(--text-secondary)]"
-											>
-												{zRow.owc != null
-													? `${fmtNum(zRow.owc, 0)} / ${fmtNum(zRow.ttz, 0)}`
-													: '—'}
-											</td>
-											<td class="mono-num px-1.5 text-right">
-												{zRow.rmse != null ? fmtNum(zRow.rmse, 3) : '—'}
-											</td>
-										</tr>
-									{/each}
-								</tbody>
-							</table>
-						</div>
+												{#if sysFl === 'gas_oil_water'}
+													<div class="flex items-center gap-0.5">
+														<span class="text-[8.5px] font-bold text-red-600"
+															>GOC</span
+														>
+														<input
+															type="number"
+															step={dUnit === 'ft' ? '5.0' : '1.0'}
+															value={sysGoc !== null
+																? toDispDepth(sysGoc, 1)
+																: ''}
+															placeholder="GOC"
+															onchange={(e) =>
+																updateSystemGocDisplay(
+																	sRow.name,
+																	(
+																		e.currentTarget as HTMLInputElement
+																	).value
+																)}
+															class="mono-num h-4.5 w-14 rounded-xs border border-red-200 bg-red-50/40 px-1 text-right text-[9.5px] font-semibold text-red-700"
+														/>
+													</div>
+												{/if}
+											</div>
+										</td>
+										<td
+											class="mono-num px-1 text-right text-[var(--text-secondary)]"
+										>
+											{sRow.owc != null
+												? `${fmtDispDepth(sRow.owc, 0)} / ${fmtDispDepth(sRow.ttz, 0)}`
+												: '—'}
+										</td>
+										<td class="mono-num px-1 text-right">
+											{sRow.rmse != null ? fmtNum(sRow.rmse, 3) : '—'}
+										</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
 					</div>
-				{/if}
+				</div>
 			{/if}
 			<button
 				type="button"
-				onclick={saveContactsToAncillary}
-				disabled={isSavingContacts || projectData.isComputingMultiWell}
+				onclick={() => openContactPreviewModal(false)}
+				disabled={isSavingContacts ||
+					isPreviewingContacts ||
+					projectData.isComputingMultiWell ||
+					projectData.wellsWithTvd.length === 0}
 				class="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-sm border border-emerald-600 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
-				title="Extract and commit discrete zonal contacts (ODT, OUT, OWC, FWL, WUT, GOC, GWC) with full lineage to well ancillary data"
+				title="Preview extracted fluid limits & contacts (ODT, OUT, OWC, FWL, WUT, GOC, GWC) before committing to well ancillary data"
 			>
-				{#if isSavingContacts}
-					Saving Contacts...
+				{#if isPreviewingContacts}
+					Extracting Preview...
+				{:else if isSavingContacts}
+					Committing Contacts...
 				{:else}
-					Commit Contacts to Well Ancillary
+					Preview &amp; Commit Contacts to Ancillary
 				{/if}
 			</button>
 		</ParameterSection>
@@ -1020,11 +1823,13 @@
 							? 'Gas–Water (GWC)'
 							: projectData.shfParams.fluidSystem === 'oil'
 								? 'Oil–Water (OWC)'
-								: 'Auto (From Logs)'}
+								: projectData.shfParams.fluidSystem === 'gas_oil_water'
+									? '3-Phase (GOC + OWC)'
+									: 'Auto (From Logs)'}
 					</span>
 				</div>
-				<div class="grid grid-cols-3 gap-1">
-					{#each [['auto', 'Auto (Logs)'], ['gas', 'Gas–Water'], ['oil', 'Oil–Water']] as [sysKey, sysLabel]}
+				<div class="grid grid-cols-4 gap-1">
+					{#each [['auto', 'Auto'], ['oil', 'Oil–Wtr'], ['gas', 'Gas–Wtr'], ['gas_oil_water', '3-Phase']] as [sysKey, sysLabel]}
 						<button
 							type="button"
 							onclick={() => {
@@ -1032,6 +1837,14 @@
 								if (sysKey === 'gas') {
 									projectData.shfParams.ift =
 										projectData.shfParams.iftGas ?? 70.0;
+								} else if (
+									sysKey === 'gas_oil_water' &&
+									projectData.shfParams.goc === null
+								) {
+									projectData.shfParams.goc = Math.max(
+										0,
+										Number((projectData.shfParams.fwl - 25).toFixed(1))
+									);
 								}
 							}}
 							class="h-6 rounded-sm border px-1 text-[10px] font-medium {projectData
@@ -1060,18 +1873,36 @@
 				label={projectData.shfParams.fluidSystem === 'gas'
 					? 'Free Water Level — GWC (TVDSS)'
 					: 'Free Water Level — FWL (TVDSS)'}
-				bind:value={projectData.shfParams.fwl}
-				unit="m TVDSS"
+				value={toDispDepth(projectData.shfParams.fwl, 1)}
+				onchange={(v) => (projectData.shfParams.fwl = fromDispDepth(v))}
+				unit="{dUnit} TVDSS"
 				min={0}
-				max={10000}
-				step={1.0}
+				max={dUnit === 'ft' ? 35000 : 10000}
+				step={dUnit === 'ft' ? 5.0 : 1.0}
+				decimals={1}
 			/>
 
-			{#if projectData.shfParams.fluidSystem === 'gas' || projectData.shfParams.fluidSystem === 'auto'}
+			{#if projectData.shfParams.fluidSystem === 'gas_oil_water'}
 				<NumericScrubber
-					label={projectData.shfParams.fluidSystem === 'auto'
-						? 'Gas IFT (Gas intervals)'
-						: 'Gas IFT (σ_gw)'}
+					label="Gas-Oil Contact — GOC (TVDSS)"
+					value={toDispDepth(
+						projectData.shfParams.goc ?? Math.max(0, projectData.shfParams.fwl - 25),
+						1
+					)}
+					onchange={(v) => (projectData.shfParams.goc = fromDispDepth(v))}
+					unit="{dUnit} TVDSS"
+					min={0}
+					max={dUnit === 'ft' ? 35000 : 10000}
+					step={dUnit === 'ft' ? 5.0 : 1.0}
+					decimals={1}
+				/>
+			{/if}
+
+			{#if projectData.shfParams.fluidSystem === 'gas' || projectData.shfParams.fluidSystem === 'auto' || projectData.shfParams.fluidSystem === 'gas_oil_water'}
+				<NumericScrubber
+					label={projectData.shfParams.fluidSystem === 'gas'
+						? 'Gas IFT (σ_gw)'
+						: 'Gas IFT (Gas cap / intervals)'}
 					bind:value={projectData.shfParams.iftGas}
 					unit="dyn/cm"
 					min={20.0}
@@ -1079,9 +1910,9 @@
 					step={1.0}
 				/>
 				<NumericScrubber
-					label={projectData.shfParams.fluidSystem === 'auto'
-						? 'Gas Gradient (ggas)'
-						: 'Gas Gradient (ghc)'}
+					label={projectData.shfParams.fluidSystem === 'gas'
+						? 'Gas Gradient (ghc)'
+						: 'Gas Gradient (ggas)'}
 					bind:value={projectData.shfParams.ggas}
 					unit="g/cc"
 					min={0.05}
@@ -1090,7 +1921,7 @@
 				/>
 			{/if}
 
-			{#if projectData.shfParams.fluidSystem === 'oil' || projectData.shfParams.fluidSystem === 'auto'}
+			{#if projectData.shfParams.fluidSystem === 'oil' || projectData.shfParams.fluidSystem === 'auto' || projectData.shfParams.fluidSystem === 'gas_oil_water'}
 				<NumericScrubber
 					label={projectData.shfParams.fluidSystem === 'auto'
 						? 'Oil IFT (Oil intervals)'
@@ -1419,4 +2250,249 @@
 			{projectData.isSavingMultiWell ? 'Saving...' : 'Save All Wells'}
 		</button>
 	</div>
+
+	<!-- Dry-Run Contact Commit Preview Modal -->
+	{#if showContactModal}
+		<div
+			class="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+			role="dialog"
+			aria-modal="true"
+			aria-label="Preview and Commit Fluid Contacts"
+		>
+			<div
+				class="flex max-h-[82vh] w-full max-w-2xl flex-col overflow-hidden rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] shadow-xl"
+			>
+				<!-- Modal Header -->
+				<div
+					class="flex items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2"
+				>
+					<div>
+						<div class="text-xs font-bold text-[var(--text-primary)]">
+							Preview &amp; Commit Fluid Contacts
+						</div>
+						<div class="text-[10px] text-[var(--text-muted)]">
+							Dry-run extraction across {projectData.wellsWithTvd.length} well(s) ·
+							Depths shown in {dUnit} TVDSS
+						</div>
+					</div>
+					<button
+						type="button"
+						onclick={() => (showContactModal = false)}
+						class="h-6 w-6 rounded-xs text-sm text-[var(--text-muted)] hover:bg-slate-200 hover:text-[var(--text-primary)]"
+						aria-label="Close modal"
+					>
+						×
+					</button>
+				</div>
+
+				<!-- Extraction Cutoffs & Replace Policy -->
+				<div
+					class="space-y-2 border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 py-2 text-[10px]"
+				>
+					<div class="grid grid-cols-5 items-end gap-2">
+						<label class="flex flex-col gap-0.5">
+							<span class="text-[var(--text-muted)]">Sw Pay &lt;</span>
+							<input
+								type="number"
+								step="0.05"
+								min="0.1"
+								max="0.95"
+								bind:value={contactCutoffs.swPay}
+								class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-right text-[10.5px]"
+							/>
+						</label>
+						<label class="flex flex-col gap-0.5">
+							<span class="text-[var(--text-muted)]">Sw Water ≥</span>
+							<input
+								type="number"
+								step="0.05"
+								min="0.5"
+								max="1.0"
+								bind:value={contactCutoffs.swWater}
+								class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-right text-[10.5px]"
+							/>
+						</label>
+						<label class="flex flex-col gap-0.5">
+							<span class="text-[var(--text-muted)]">PHIT ≥</span>
+							<input
+								type="number"
+								step="0.01"
+								min="0.01"
+								max="0.3"
+								bind:value={contactCutoffs.phitMin}
+								class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-right text-[10.5px]"
+							/>
+						</label>
+						<label class="flex flex-col gap-0.5">
+							<span class="text-[var(--text-muted)]">VSH ≤</span>
+							<input
+								type="number"
+								step="0.05"
+								min="0.1"
+								max="1.0"
+								bind:value={contactCutoffs.vshMax}
+								class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-right text-[10.5px]"
+							/>
+						</label>
+						<button
+							type="button"
+							disabled={isPreviewingContacts}
+							onclick={() => openContactPreviewModal(true)}
+							class="h-6 rounded-xs border border-[var(--accent-primary)] bg-blue-50 px-2 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-100 disabled:opacity-50"
+						>
+							{isPreviewingContacts ? 'Updating…' : '↻ Re-preview'}
+						</button>
+					</div>
+
+					<div class="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+						<label class="flex cursor-pointer items-center gap-1.5">
+							<input
+								type="checkbox"
+								bind:checked={contactCutoffs.preserveNonShf}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+							/>
+							<span class="font-semibold text-emerald-800">
+								Preserve FPT / MDT / Manual contacts (replace SHF/Log contacts only)
+							</span>
+						</label>
+						<label class="flex cursor-pointer items-center gap-1.5">
+							<input
+								type="checkbox"
+								bind:checked={contactCutoffs.requirePay}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+							/>
+							<span class="text-[var(--text-secondary)]">Require confirmed pay</span>
+						</label>
+					</div>
+
+					{#if contactPreviewSystems.length > 1}
+						<div class="flex flex-wrap items-center gap-1 border-t border-[var(--border-hairline)] pt-1.5">
+							<span class="mr-1 font-semibold text-[var(--text-secondary)]">
+								Systems to commit:
+							</span>
+							{#each contactPreviewSystems as sysName (sysName)}
+								{@const isChecked = selectedCommitSystems.some(
+									(s) => s.toUpperCase() === sysName.toUpperCase()
+								)}
+								<button
+									type="button"
+									onclick={() => toggleCommitSystem(sysName)}
+									class="rounded-xs border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors {isChecked
+										? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
+										: 'border-[var(--border-hairline)] bg-white text-[var(--text-muted)] hover:bg-slate-50'}"
+								>
+									{isChecked ? '✓ ' : ''}{sysName}
+								</button>
+							{/each}
+						</div>
+					{/if}
+				</div>
+
+				<!-- Preview Table Body -->
+				<div class="flex-1 overflow-y-auto p-3">
+					{#if contactPreviewError}
+						<div
+							class="rounded-xs border border-red-200 bg-red-50 p-2 text-[11px] text-red-800"
+						>
+							{contactPreviewError}
+						</div>
+					{:else if isPreviewingContacts}
+						<div class="py-8 text-center text-xs text-[var(--text-muted)]">
+							Extracting fluid limits and contacts across selected wells…
+						</div>
+					{:else if filteredContactPreviewRows.length === 0}
+						<div
+							class="rounded-xs border border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] py-6 text-center text-xs text-[var(--text-muted)]"
+						>
+							No contacts matched the current cutoffs and system selection. Adjust
+							cutoffs above and click <strong>↻ Re-preview</strong>.
+						</div>
+					{:else}
+						<div class="overflow-x-auto border border-[var(--border-hairline)]">
+							<table class="w-full border-collapse text-left text-[10.5px]">
+								<thead
+									class="sticky top-0 bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+								>
+									<tr class="h-6 border-b border-[var(--border-hairline)]">
+										<th class="px-2 font-semibold">Well</th>
+										<th class="px-2 font-semibold">System / Zone</th>
+										<th class="px-2 font-semibold">Type</th>
+										<th class="px-2 text-right font-semibold">
+											Depth ({dUnit} TVDSS)
+										</th>
+										<th class="px-2 font-semibold">Source</th>
+									</tr>
+								</thead>
+								<tbody class="divide-y divide-[var(--border-hairline)]">
+									{#each filteredContactPreviewRows as row, idx (`${row.well_name}_${row.zone}_${row.contact_type}_${idx}`)}
+										<tr class="h-6 hover:bg-slate-50">
+											<td class="px-2 font-semibold text-[var(--text-primary)]">
+												{row.well_name}
+											</td>
+											<td class="px-2 text-[var(--text-secondary)]">
+												{row.zone || '—'}
+											</td>
+											<td class="px-2">
+												<span
+													class="mono-num inline-block rounded-xs border px-1 py-0.2 text-[9px] font-bold {contactBadgeClass(
+														row.contact_type
+													)}"
+												>
+													{row.contact_type}
+												</span>
+											</td>
+											<td class="mono-num px-2 text-right font-semibold">
+												{fmtDispDepth(row.depth, 1)}
+											</td>
+											<td
+												class="max-w-[220px] truncate px-2 text-[10px] text-[var(--text-muted)]"
+												title={row.remarks || row.source}
+											>
+												{row.source}
+											</td>
+										</tr>
+									{/each}
+								</tbody>
+							</table>
+						</div>
+					{/if}
+				</div>
+
+				<!-- Modal Footer -->
+				<div
+					class="flex items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 py-2"
+				>
+					<span class="text-[10.5px] text-[var(--text-secondary)]">
+						<strong>{filteredContactPreviewRows.length}</strong> contact(s) ready to commit
+						{#if !contactCutoffs.preserveNonShf}
+							<span class="ml-1 font-semibold text-amber-700">
+								· ⚠ Replaces all contacts in scope
+							</span>
+						{/if}
+					</span>
+					<div class="flex items-center gap-2">
+						<button
+							type="button"
+							onclick={() => (showContactModal = false)}
+							class="h-7 rounded-xs border border-[var(--border-hairline)] bg-white px-3 text-xs font-medium text-[var(--text-secondary)] hover:bg-slate-50"
+						>
+							Cancel
+						</button>
+						<button
+							type="button"
+							disabled={isSavingContacts ||
+								isPreviewingContacts ||
+								filteredContactPreviewRows.length === 0}
+							onclick={commitPreviewedContacts}
+							class="h-7 rounded-xs bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+						>
+							{isSavingContacts
+								? 'Committing...'
+								: `Commit ${filteredContactPreviewRows.length} Contact(s)`}
+						</button>
+					</div>
+				</div>
+			</div>
+		</div>
+	{/if}
 </div>

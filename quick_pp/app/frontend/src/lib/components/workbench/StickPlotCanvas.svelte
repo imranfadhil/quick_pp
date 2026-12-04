@@ -2,6 +2,7 @@
 	import { untrack, onDestroy } from 'svelte';
 	import { browser } from '$app/environment';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { appStatus } from '$lib/state/status.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
@@ -603,21 +604,40 @@
 
 	function resolveEffectiveFwl(zoneFilter: string, wellZones: string[]): number | null {
 		const sp = projectData.shfParams;
+		if (!projectData.shfOptParams.solvePerZone) {
+			return Number.isFinite(sp.fwl) && sp.fwl > 0 ? Number(sp.fwl) : null;
+		}
 		const fwlByZone = sp.fwlByZone ?? projectData.shfResult?.fwl_by_zone ?? {};
-		if (
-			zoneFilter !== 'ALL' &&
-			zoneFilter !== 'SELECTED' &&
-			fwlByZone[zoneFilter] !== undefined
-		) {
-			return Number(fwlByZone[zoneFilter]);
+		if (zoneFilter !== 'ALL' && zoneFilter !== 'SELECTED') {
+			const grp = projectData.shfGroupForZone(zoneFilter);
+			if (grp && fwlByZone[grp.name] !== undefined) {
+				return Number(fwlByZone[grp.name]);
+			}
+			if (fwlByZone[zoneFilter] !== undefined) {
+				return Number(fwlByZone[zoneFilter]);
+			}
 		}
 		for (const z of wellZones) {
-			if (z && z !== 'ALL' && z !== 'SELECTED' && fwlByZone[z] !== undefined) {
+			if (!z || z === 'ALL' || z === 'SELECTED') continue;
+			const grp = projectData.shfGroupForZone(z);
+			if (grp && fwlByZone[grp.name] !== undefined) {
+				return Number(fwlByZone[grp.name]);
+			}
+			if (fwlByZone[z] !== undefined) {
 				return Number(fwlByZone[z]);
 			}
 		}
 		return Number.isFinite(sp.fwl) && sp.fwl > 0 ? Number(sp.fwl) : null;
 	}
+
+	const SYSTEM_BRACKET_COLORS = [
+		'#0284C7',
+		'#7C3AED',
+		'#D97706',
+		'#059669',
+		'#DB2777',
+		'#4F46E5'
+	];
 
 	/**
 	 * Continuous SHF fallback evaluator for stick plot depths where saved/cached SHF is missing or sparse
@@ -787,6 +807,49 @@
 	let activeInspectionTvd = $derived(
 		isInspectionLocked && lockedTvd !== null ? lockedTvd : cursorTvd
 	);
+
+	let activePickTargetSystem = $derived.by(() => {
+		if (!projectData.shfOptParams.solvePerZone) return null;
+		const sys = (projectData.shfParams.activeSystem || 'ALL').trim();
+		return sys && sys !== 'ALL' ? sys : null;
+	});
+
+	let activePickTargetIs3Phase = $derived.by(() => {
+		if (activePickTargetSystem) {
+			return projectData.getShfSystemFluid(activePickTargetSystem) === 'gas_oil_water';
+		}
+		return projectData.shfParams.fluidSystem === 'gas_oil_water';
+	});
+
+	function setFwlFromInspection() {
+		if (activeInspectionTvd === null || !Number.isFinite(activeInspectionTvd)) return;
+		if (workbench.stickPlotDatumMode === 'flattened') return;
+		const tvdM = Number(activeInspectionTvd.toFixed(2));
+		const dispStr = `${depthFromMeters(tvdM, depthDisplay.unit).toFixed(1)} ${depthDisplay.unit}`;
+		if (activePickTargetSystem) {
+			projectData.setShfSystemFwl(activePickTargetSystem, tvdM);
+			appStatus.success(`Set ${activePickTargetSystem} FWL to ${dispStr} TVDSS.`);
+		} else {
+			projectData.shfParams.fwl = tvdM;
+			appStatus.success(`Set Field FWL to ${dispStr} TVDSS.`);
+		}
+		void projectData.persistProjectParams([], ['shf']);
+	}
+
+	function setGocFromInspection() {
+		if (activeInspectionTvd === null || !Number.isFinite(activeInspectionTvd)) return;
+		if (workbench.stickPlotDatumMode === 'flattened') return;
+		const tvdM = Number(activeInspectionTvd.toFixed(2));
+		const dispStr = `${depthFromMeters(tvdM, depthDisplay.unit).toFixed(1)} ${depthDisplay.unit}`;
+		if (activePickTargetSystem) {
+			projectData.setShfSystemGoc(activePickTargetSystem, tvdM);
+			appStatus.success(`Set ${activePickTargetSystem} GOC to ${dispStr} TVDSS.`);
+		} else {
+			projectData.shfParams.goc = tvdM;
+			appStatus.success(`Set Field GOC to ${dispStr} TVDSS.`);
+		}
+		void projectData.persistProjectParams([], ['shf']);
+	}
 
 	function depthToPercent(depth: number): number | null {
 		const range = yRange ?? defaultYRange;
@@ -1445,6 +1508,16 @@
 
 			// Fluid Contact Background Shading Bands & Contact Lines (Consistent: Red=Gas, Green=Oil, Blue=Water)
 			if (workbench.stickPlotShowContacts) {
+				const sp = projectData.shfParams;
+				const activeShfSys = (sp.activeSystem || 'ALL').trim();
+				const customGroups = (sp.zoneGroups ?? []).filter(
+					(g) => g.name.trim() && g.zones.length > 0
+				);
+				const hasPerZoneFwls = Object.keys(sp.fwlByZone ?? {}).length > 0;
+				const useSystemContacts =
+					projectData.shfOptParams.solvePerZone &&
+					(customGroups.length > 0 || hasPerZoneFwls);
+
 				const contactMap: Record<string, number> = {};
 				for (const c of w.contacts || []) {
 					if (Number.isFinite(c.tvd)) {
@@ -1455,7 +1528,7 @@
 				const wellTopTvd = isFlattened ? w.min_tvd - datumDepth : w.min_tvd;
 				const wellBotTvd = isFlattened ? w.max_tvd - datumDepth : w.max_tvd;
 
-				const fs = projectData.shfParams.fluidSystem ?? 'auto';
+				const fs = sp.fluidSystem ?? 'auto';
 				const hasGasLog = Boolean(
 					w.gas_flag?.some((f) => f === 1) ||
 					(w.bvg && w.bvg.some((v) => v !== null && Number(v) > 0.005))
@@ -1497,19 +1570,353 @@
 							: (contactMap['FWL'] ?? effFwl)!
 						: null;
 
+				const shfGlobalGoc =
+					fs === 'gas_oil_water' &&
+					typeof sp.goc === 'number' &&
+					Number.isFinite(sp.goc)
+						? isFlattened
+							? sp.goc - datumDepth
+							: sp.goc
+						: null;
+
 				const isGasRegime =
 					fs === 'gas_water' ||
 					fs === 'gas' ||
 					(fs === 'auto' && hasGasLog && !hasOilLog) ||
-					(gwc !== null && owc === null && goc === null);
+					(fs !== 'gas_oil_water' && gwc !== null && owc === null && goc === null);
 
 				const isOilRegime =
 					fs === 'oil_water' ||
 					fs === 'oil' ||
 					(fs === 'auto' && hasOilLog && !hasGasLog) ||
-					(owc !== null && gwc === null && goc === null);
+					(fs !== 'gas_oil_water' && owc !== null && gwc === null && goc === null);
 
-				if (isGasRegime) {
+				if (useSystemContacts) {
+					// Per-System Clipped Fluid Bands, Group Brackets & Labeled FWL Lines
+					const wellZoneNames = new Set<string>();
+					for (const zn of w.zones || []) {
+						if (zn && zn !== 'ALL' && zn !== 'Unknown') wellZoneNames.add(zn);
+					}
+					for (const tp of w.tops || []) {
+						if (tp?.name) wellZoneNames.add(tp.name);
+					}
+					const scopedZones = Array.from(wellZoneNames).filter(
+						(z) =>
+							(!activeSet || activeSet.has(z)) &&
+							(!globalSelectedZones || globalSelectedZones.has(z))
+					);
+
+					const wellSystems: Array<{
+						name: string;
+						members: string[];
+						isGroup: boolean;
+						groupIdx: number;
+					}> = [];
+					const coveredUpper = new Set<string>();
+
+					customGroups.forEach((grp, gIdx) => {
+						const presentMembers = grp.zones.filter((mz) =>
+							scopedZones.some((sz) => sz.toUpperCase() === mz.toUpperCase())
+						);
+						if (presentMembers.length > 0) {
+							wellSystems.push({
+								name: grp.name.trim(),
+								members: presentMembers,
+								isGroup: true,
+								groupIdx: gIdx
+							});
+							for (const pm of presentMembers) coveredUpper.add(pm.toUpperCase());
+						}
+					});
+
+					for (const sz of scopedZones) {
+						if (!coveredUpper.has(sz.toUpperCase())) {
+							wellSystems.push({
+								name: sz,
+								members: [sz],
+								isGroup: false,
+								groupIdx: -1
+							});
+						}
+					}
+
+					const renderedSysFwls: number[] = [];
+					for (const sys of wellSystems) {
+						const sysBounds = getWellMultiZoneBounds(w, new Set(sys.members));
+						if (
+							!sysBounds ||
+							!Number.isFinite(sysBounds.startTvd) ||
+							!Number.isFinite(sysBounds.endTvd) ||
+							sysBounds.endTvd <= sysBounds.startTvd
+						) {
+							continue;
+						}
+						const sysTopEff = isFlattened
+							? sysBounds.startTvd - datumDepth
+							: sysBounds.startTvd;
+						const sysBotEff = isFlattened
+							? sysBounds.endTvd - datumDepth
+							: sysBounds.endTvd;
+						const isFocused =
+							activeShfSys === 'ALL' ||
+							activeShfSys.toUpperCase() === sys.name.toUpperCase();
+						const fillAlpha = isFocused ? 0.13 : 0.04;
+
+						const sysFwl = projectData.getShfSystemFwl(sys.name);
+						const sysFwlEff = isFlattened ? sysFwl - datumDepth : sysFwl;
+						const sysFluid = projectData.getShfSystemFluid(sys.name);
+						const sysGoc =
+							sysFluid === 'gas_oil_water'
+								? projectData.getShfSystemGoc(sys.name)
+								: null;
+						const sysGocEff =
+							sysGoc !== null && Number.isFinite(sysGoc)
+								? isFlattened
+									? sysGoc - datumDepth
+									: sysGoc
+								: null;
+						const sysPrior = projectData.shfOptParams.useMdtPrior
+							? projectData.getShfSystemMdtPrior(sys.name)
+							: null;
+
+						const wtrFillColor = `rgba(37, 99, 235, ${fillAlpha})`;
+						if (sysFluid === 'gas_oil_water' && sysGocEff !== null) {
+							// 3-Phase clipped bands: Red Gas Cap -> Green Oil Leg -> Blue Water
+							const gasBot = Math.min(sysBotEff, sysGocEff, sysFwlEff);
+							if (gasBot > sysTopEff) {
+								shapes.push({
+									type: 'rect',
+									xref: axisRefB,
+									yref: 'y',
+									x0: 0,
+									x1: xMax,
+									y0: sysTopEff,
+									y1: gasBot,
+									fillcolor: `rgba(239, 68, 68, ${fillAlpha})`,
+									line: { width: 0 },
+									layer: 'below'
+								});
+							}
+							const oilTop = Math.max(sysTopEff, sysGocEff);
+							const oilBot = Math.min(sysBotEff, sysFwlEff);
+							if (oilBot > oilTop) {
+								shapes.push({
+									type: 'rect',
+									xref: axisRefB,
+									yref: 'y',
+									x0: 0,
+									x1: xMax,
+									y0: oilTop,
+									y1: oilBot,
+									fillcolor: `rgba(22, 163, 74, ${fillAlpha})`,
+									line: { width: 0 },
+									layer: 'below'
+								});
+							}
+							const wtrTop = Math.max(sysTopEff, sysFwlEff);
+							if (sysBotEff > wtrTop) {
+								shapes.push({
+									type: 'rect',
+									xref: axisRefB,
+									yref: 'y',
+									x0: 0,
+									x1: xMax,
+									y0: wtrTop,
+									y1: sysBotEff,
+									fillcolor: wtrFillColor,
+									line: { width: 0 },
+									layer: 'below'
+								});
+							}
+							// GOC dashed red line
+							const gocNear =
+								sysGocEff >= sysTopEff - 15 && sysGocEff <= sysBotEff + 15;
+							if (gocNear || (activeShfSys !== 'ALL' && isFocused)) {
+								shapes.push({
+									type: 'line',
+									xref: axisRefB,
+									yref: 'y',
+									x0: 0,
+									x1: xMax,
+									y0: sysGocEff,
+									y1: sysGocEff,
+									line: {
+										color: '#DC2626',
+										width: isFocused ? 1.6 : 1.0,
+										dash: 'dash'
+									},
+									opacity: isFocused ? 0.95 : 0.45
+								});
+								annotations.push({
+									xref: axisRefB,
+									yref: 'y',
+									x: xMax * 0.04,
+									y: sysGocEff,
+									xanchor: 'left',
+									yanchor: 'bottom',
+									showarrow: false,
+									text: `${sys.name} GOC ${depthFromMeters(sysGoc!, depthDisplay.unit).toFixed(0)}${depthDisplay.unit}`,
+									font: {
+										family: 'JetBrains Mono',
+										size: isFocused ? 8 : 7,
+										color: '#DC2626'
+									},
+									bgcolor: 'rgba(254, 242, 242, 0.88)',
+									opacity: isFocused ? 1.0 : 0.65
+								});
+							}
+						} else {
+							// Check whether this system interval has gas logs when fluid is 'auto'
+							let sysHasGas = sysFluid === 'gas';
+							if (sysFluid === 'auto' && w.gas_flag) {
+								const mSet = new Set(sys.members.map((m) => m.toUpperCase()));
+								for (let k = 0; k < w.tvd.length; k++) {
+									const zItem = (w.zones?.[k] ?? '').toUpperCase();
+									if (mSet.has(zItem) && w.gas_flag[k] === 1) {
+										sysHasGas = true;
+										break;
+									}
+								}
+							}
+							const hcFillColor = sysHasGas
+								? `rgba(239, 68, 68, ${fillAlpha})`
+								: `rgba(22, 163, 74, ${fillAlpha})`;
+
+							// Clipped HC band above system FWL
+							const hcBot = Math.min(sysBotEff, sysFwlEff);
+							if (hcBot > sysTopEff) {
+								shapes.push({
+									type: 'rect',
+									xref: axisRefB,
+									yref: 'y',
+									x0: 0,
+									x1: xMax,
+									y0: sysTopEff,
+									y1: hcBot,
+									fillcolor: hcFillColor,
+									line: { width: 0 },
+									layer: 'below'
+								});
+							}
+							// Clipped Water band below system FWL
+							const wtrTop = Math.max(sysTopEff, sysFwlEff);
+							if (sysBotEff > wtrTop) {
+								shapes.push({
+									type: 'rect',
+									xref: axisRefB,
+									yref: 'y',
+									x0: 0,
+									x1: xMax,
+									y0: wtrTop,
+									y1: sysBotEff,
+									fillcolor: wtrFillColor,
+									line: { width: 0 },
+									layer: 'below'
+								});
+							}
+						}
+
+						// Subtle FPT/MDT Prior reference line if active for this system
+						if (sysPrior && Number.isFinite(sysPrior.fwl)) {
+							const mdtEff = isFlattened ? sysPrior.fwl - datumDepth : sysPrior.fwl;
+							const spanPadMdt = Math.max(15, (sysBotEff - sysTopEff) * 0.25);
+							if (
+								mdtEff >= sysTopEff - spanPadMdt &&
+								mdtEff <= sysBotEff + spanPadMdt
+							) {
+								shapes.push({
+									type: 'line',
+									xref: axisRefB,
+									yref: 'y',
+									x0: 0,
+									x1: xMax,
+									y0: mdtEff,
+									y1: mdtEff,
+									line: {
+										color: '#7C3AED',
+										width: isFocused ? 1.3 : 0.9,
+										dash: 'dashdot'
+									},
+									opacity: isFocused ? 0.85 : 0.35
+								});
+							}
+						}
+
+						// Left-edge color-coded system bracket strip for multi-zone groups or focused system
+						if (sys.isGroup || (activeShfSys !== 'ALL' && isFocused)) {
+							const bracketColor =
+								sys.groupIdx >= 0
+									? SYSTEM_BRACKET_COLORS[
+											sys.groupIdx % SYSTEM_BRACKET_COLORS.length
+										]
+									: '#2563EB';
+							shapes.push({
+								type: 'rect',
+								xref: axisRefB,
+								yref: 'y',
+								x0: 0,
+								x1: xMax * 0.022,
+								y0: sysTopEff,
+								y1: sysBotEff,
+								fillcolor: bracketColor,
+								opacity: isFocused ? 0.85 : 0.3,
+								line: { width: 0 },
+								layer: 'above'
+							});
+						}
+
+						// Draw system FWL line when within or near its stratigraphic window (or when explicitly focused)
+						const spanPad = Math.max(15, (sysBotEff - sysTopEff) * 0.25);
+						const fwlNearSystem =
+							sysFwlEff >= sysTopEff - spanPad && sysFwlEff <= sysBotEff + spanPad;
+						const shouldDrawFwl =
+							Number.isFinite(sysFwl) &&
+							(fwlNearSystem || (activeShfSys !== 'ALL' && isFocused)) &&
+							!renderedSysFwls.some((prev) => Math.abs(prev - sysFwlEff) < 0.8);
+
+						if (shouldDrawFwl) {
+							renderedSysFwls.push(sysFwlEff);
+							const lineCol =
+								sys.groupIdx >= 0
+									? SYSTEM_BRACKET_COLORS[
+											sys.groupIdx % SYSTEM_BRACKET_COLORS.length
+										]
+									: '#1D4ED8';
+							shapes.push({
+								type: 'line',
+								xref: axisRefB,
+								yref: 'y',
+								x0: 0,
+								x1: xMax,
+								y0: sysFwlEff,
+								y1: sysFwlEff,
+								line: {
+									color: lineCol,
+									width: isFocused ? 1.8 : 1.1,
+									dash: 'dash'
+								},
+								opacity: isFocused ? 1.0 : 0.45
+							});
+							annotations.push({
+								xref: axisRefB,
+								yref: 'y',
+								x: xMax * 0.04,
+								y: sysFwlEff,
+								xanchor: 'left',
+								yanchor: 'top',
+								showarrow: false,
+								text: `${sys.name} FWL ${depthFromMeters(sysFwl, depthDisplay.unit).toFixed(0)}${depthDisplay.unit}`,
+								font: {
+									family: 'JetBrains Mono',
+									size: isFocused ? 8.5 : 7.5,
+									color: lineCol
+								},
+								bgcolor: 'rgba(255, 255, 255, 0.88)',
+								opacity: isFocused ? 1.0 : 0.65
+							});
+						}
+					}
+				} else if (isGasRegime) {
 					// 1. Gas-Water Regime: Red for Gas above GWC/FWL, Blue for Water below
 					const gasWaterContact = gwc ?? gdt ?? fwl ?? wellBotTvd;
 					if (gasWaterContact > wellTopTvd) {
@@ -1572,8 +1979,9 @@
 						});
 					}
 				} else {
-					// 3. Mixed Regime (Gas Cap over Oil Leg over Water)
-					const gasBase = goc ?? gdt ?? gwc ?? (fwl !== null ? fwl - 15 : wellTopTvd);
+					// 3. Mixed / 3-Phase Regime (Gas Cap over Oil Leg over Water)
+					const gasBase =
+						shfGlobalGoc ?? goc ?? gdt ?? gwc ?? (fwl !== null ? fwl - 15 : wellTopTvd);
 					const oilBase = owc ?? fwl ?? wellBotTvd;
 
 					// Red for Gas
@@ -1659,9 +2067,10 @@
 					});
 				}
 
-				// Modeled Contact Line from SHF (GWC for Gas, OWC for Oil)
+				// Modeled Contact Line from SHF (GWC for Gas, OWC for Oil) — global mode only
 				const optContactTvd = projectData.shfResult?.owc;
 				if (
+					!useSystemContacts &&
 					typeof optContactTvd === 'number' &&
 					Number.isFinite(optContactTvd) &&
 					!renderedContactTvds.some((tv) => Math.abs(tv - optContactTvd) < 1.0)
@@ -1697,8 +2106,62 @@
 					});
 				}
 
-				// Active Field / Zone FWL Line from SHF module
-				if (effFwl !== null && Number.isFinite(effFwl)) {
+				// Active Global Field FWL (and optional 3-Phase GOC & MDT Prior) Lines
+				if (!useSystemContacts && shfGlobalGoc !== null) {
+					shapes.push({
+						type: 'line',
+						xref: axisRefB,
+						yref: 'y',
+						x0: 0,
+						x1: xMax,
+						y0: shfGlobalGoc,
+						y1: shfGlobalGoc,
+						line: { color: '#DC2626', width: 1.7, dash: 'dash' }
+					});
+					annotations.push({
+						xref: axisRefB,
+						yref: 'y',
+						x: xMax * 0.04,
+						y: shfGlobalGoc,
+						xanchor: 'left',
+						yanchor: 'bottom',
+						showarrow: false,
+						text: `GOC ${depthFromMeters(sp.goc!, depthDisplay.unit).toFixed(0)}${depthDisplay.unit}`,
+						font: { family: 'JetBrains Mono', size: 8.5, color: '#DC2626' },
+						bgcolor: 'rgba(254, 242, 242, 0.9)'
+					});
+				}
+				if (
+					!useSystemContacts &&
+					projectData.shfOptParams.useMdtPrior &&
+					Number.isFinite(projectData.shfOptParams.mdtFwl)
+				) {
+					const mdtVal = projectData.shfOptParams.mdtFwl;
+					const mdtEff = isFlattened ? mdtVal - datumDepth : mdtVal;
+					shapes.push({
+						type: 'line',
+						xref: axisRefB,
+						yref: 'y',
+						x0: 0,
+						x1: xMax,
+						y0: mdtEff,
+						y1: mdtEff,
+						line: { color: '#7C3AED', width: 1.4, dash: 'dashdot' }
+					});
+					annotations.push({
+						xref: axisRefB,
+						yref: 'y',
+						x: rightLabelX,
+						y: mdtEff,
+						xanchor: 'right',
+						yanchor: 'top',
+						showarrow: false,
+						text: `MDT ${depthFromMeters(mdtVal, depthDisplay.unit).toFixed(0)}${depthDisplay.unit}`,
+						font: { family: 'JetBrains Mono', size: 8, color: '#7C3AED' },
+						bgcolor: 'rgba(245, 243, 255, 0.88)'
+					});
+				}
+				if (!useSystemContacts && effFwl !== null && Number.isFinite(effFwl)) {
 					const fwlEff = isFlattened ? effFwl - datumDepth : effFwl;
 					shapes.push({
 						type: 'line',
@@ -1945,6 +2408,7 @@
 			paper_bgcolor: '#FFFFFF',
 			plot_bgcolor: '#F8FAFC',
 			hovermode: 'closest',
+			dragmode: 'pan',
 			showlegend: false,
 			yaxis: {
 				title: {
@@ -2069,6 +2533,16 @@
 		void projectData.shfParams.swirrSource;
 		void projectData.shfParams.fwl;
 		void projectData.shfParams.fwlByZone;
+		void projectData.shfParams.goc;
+		void projectData.shfParams.gocByZone;
+		void projectData.shfParams.mdtPriorsByZone;
+		void projectData.shfParams.zoneGroups;
+		void projectData.shfParams.activeSystem;
+		void projectData.shfParams.fluidSystem;
+		void projectData.shfParams.fluidSystemByZone;
+		void projectData.shfOptParams.solvePerZone;
+		void projectData.shfOptParams.useMdtPrior;
+		void projectData.shfOptParams.mdtFwl;
 		void projectData.shfParams.ift;
 		void projectData.shfParams.theta;
 		void projectData.shfParams.gw;
@@ -2637,8 +3111,30 @@
 									<span>
 										{isInspectionLocked ? '🔒 ' : ''}
 										{workbench.stickPlotDatumMode === 'flattened' ? 'Rel Depth:' : 'TVDSS:'}
-										{activeInspectionTvd !== null ? `${activeInspectionTvd.toFixed(1)}m` : '—'}
+										{activeInspectionTvd !== null
+											? `${depthFromMeters(activeInspectionTvd, depthDisplay.unit).toFixed(1)}${depthDisplay.unit}`
+											: '—'}
 									</span>
+									{#if isInspectionLocked && activeInspectionTvd !== null && workbench.stickPlotDatumMode !== 'flattened'}
+										<button
+											type="button"
+											onclick={setFwlFromInspection}
+											class="ml-1 cursor-pointer rounded-xs border border-blue-400 bg-blue-600 px-1.5 py-0 text-[7.5px] font-bold text-white hover:bg-blue-700"
+											title="Snap {activePickTargetSystem ?? 'Field'} Free Water Level to this locked TVDSS depth"
+										>
+											Set {activePickTargetSystem ? `${activePickTargetSystem} ` : ''}FWL
+										</button>
+										{#if activePickTargetIs3Phase}
+											<button
+												type="button"
+												onclick={setGocFromInspection}
+												class="cursor-pointer rounded-xs border border-red-400 bg-red-600 px-1.5 py-0 text-[7.5px] font-bold text-white hover:bg-red-700"
+												title="Snap {activePickTargetSystem ?? 'Field'} Gas-Oil Contact to this locked TVDSS depth"
+											>
+												Set GOC
+											</button>
+										{/if}
+									{/if}
 									{#if isInspectionLocked}
 										<button
 											type="button"

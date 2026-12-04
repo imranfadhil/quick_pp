@@ -67,15 +67,33 @@ export interface MultiWellQaqcParams {
 	};
 }
 
+export type ShfFluidSystemMode = 'auto' | 'oil' | 'gas' | 'gas_oil_water';
+
+export interface ShfMdtPrior {
+	fwl: number;
+	p10?: number;
+	p90?: number;
+	tolerance?: number;
+	source?: string;
+}
+
+export interface ShfZoneGroup {
+	id: string;
+	name: string;
+	zones: string[];
+}
+
 export interface ShfOptimizerParams {
 	optLoss: 'rmse' | 'mae' | 'huber' | 'bvw' | 'bvo';
 	solvePerZone: boolean;
 	useMdtPrior: boolean;
 	mdtFwl: number;
+	mdtTolerance?: number | null;
 	mdtWeight: number;
 	poreVolumeWeighted: boolean;
 	equalWellWeights: boolean;
 	payWeighted?: boolean;
+	iterativePseudoJ?: boolean;
 }
 
 export interface MlTrainerParams {
@@ -698,11 +716,23 @@ class ProjectDataState {
 		unit: 'metric' as 'metric' | 'imperial',
 		fwl: 2500.0,
 		fwlByZone: {} as Record<string, number>,
+		goc: null as number | null,
+		gocByZone: {} as Record<string, number>,
+		mdtPriorsByZone: {} as Record<string, ShfMdtPrior>,
+		zoneGroups: [] as ShfZoneGroup[],
+		activeSystem: 'ALL' as string,
+		fluidSystemByZone: {} as Record<string, ShfFluidSystemMode>,
 		ift: 30.0,
 		theta: 30.0,
 		gw: 1.05,
 		ghc: 0.8,
-		fluidSystem: 'auto' as 'auto' | 'gas' | 'oil' | 'gas_water' | 'oil_water',
+		fluidSystem: 'auto' as
+			| 'auto'
+			| 'gas'
+			| 'oil'
+			| 'gas_water'
+			| 'oil_water'
+			| 'gas_oil_water',
 		useFluidTyping: true,
 		ggas: 0.15,
 		iftGas: 70.0
@@ -826,11 +856,16 @@ class ProjectDataState {
 		solvePerZone: false,
 		useMdtPrior: false,
 		mdtFwl: 3925.0,
+		mdtTolerance: null,
 		mdtWeight: 1.0,
 		poreVolumeWeighted: true,
 		equalWellWeights: true,
-		payWeighted: true
+		payWeighted: true,
+		iterativePseudoJ: false
 	});
+
+	/** Latest multi-well FWL & contact optimization diagnostics (shared with CrossplotCanvas). */
+	shfOptResult = $state.raw<any>(null);
 
 	mlTrainerParams = $state<MlTrainerParams>({
 		architecture: 'clastic',
@@ -911,6 +946,7 @@ class ProjectDataState {
 			}
 		>;
 		fwl_by_zone?: Record<string, number>;
+		fwl_by_group?: Record<string, number>;
 		owc?: number | null;
 		gwc?: number | null;
 		contact?: number | null;
@@ -1437,7 +1473,83 @@ class ProjectDataState {
 				}
 				break;
 			case 'shf':
+				this.shfParams.zoneGroups = [];
+				this.shfParams.fluidSystemByZone = {};
+				this.shfParams.goc = null;
+				this.shfParams.gocByZone = {};
+				this.shfParams.mdtPriorsByZone = {};
+				this.shfParams.activeSystem = 'ALL';
 				assignKnown(this.shfParams, p.shfParams);
+				if (Array.isArray(p.shfParams?.zoneGroups)) {
+					this.shfParams.zoneGroups = p.shfParams.zoneGroups
+						.filter(
+							(g: any) =>
+								g && typeof g.name === 'string' && Array.isArray(g.zones)
+						)
+						.map((g: any, idx: number) => ({
+							id:
+								typeof g.id === 'string' && g.id
+									? g.id
+									: `shf_grp_restored_${idx}`,
+							name: String(g.name).trim(),
+							zones: g.zones.map((z: any) => String(z).trim()).filter(Boolean)
+						}));
+				} else {
+					this.shfParams.zoneGroups = [];
+				}
+				if (
+					p.shfParams?.fluidSystemByZone &&
+					typeof p.shfParams.fluidSystemByZone === 'object'
+				) {
+					const cleanFl: Record<string, ShfFluidSystemMode> = {};
+					for (const [k, v] of Object.entries(p.shfParams.fluidSystemByZone)) {
+						const norm = String(v || '').trim().toLowerCase();
+						if (
+							k &&
+							(norm === 'auto' ||
+								norm === 'oil' ||
+								norm === 'gas' ||
+								norm === 'gas_oil_water')
+						) {
+							cleanFl[k] = norm as ShfFluidSystemMode;
+						}
+					}
+					this.shfParams.fluidSystemByZone = cleanFl;
+				} else {
+					this.shfParams.fluidSystemByZone = {};
+				}
+				if (p.shfParams?.gocByZone && typeof p.shfParams.gocByZone === 'object') {
+					const cleanGoc: Record<string, number> = {};
+					for (const [k, v] of Object.entries(p.shfParams.gocByZone)) {
+						const n = Number(v);
+						if (k && Number.isFinite(n)) cleanGoc[k] = n;
+					}
+					this.shfParams.gocByZone = cleanGoc;
+				}
+				if (
+					p.shfParams?.mdtPriorsByZone &&
+					typeof p.shfParams.mdtPriorsByZone === 'object'
+				) {
+					const cleanPriors: Record<string, ShfMdtPrior> = {};
+					for (const [k, v] of Object.entries(p.shfParams.mdtPriorsByZone)) {
+						const pv = v as any;
+						if (k && pv && typeof pv === 'object' && Number.isFinite(Number(pv.fwl))) {
+							cleanPriors[k] = {
+								fwl: Number(pv.fwl),
+								...(Number.isFinite(Number(pv.p10)) ? { p10: Number(pv.p10) } : {}),
+								...(Number.isFinite(Number(pv.p90)) ? { p90: Number(pv.p90) } : {}),
+								...(Number.isFinite(Number(pv.tolerance))
+									? { tolerance: Number(pv.tolerance) }
+									: {}),
+								...(typeof pv.source === 'string' ? { source: pv.source } : {})
+							};
+						}
+					}
+					this.shfParams.mdtPriorsByZone = cleanPriors;
+				}
+				if (!this.shfParams.activeSystem) {
+					this.shfParams.activeSystem = 'ALL';
+				}
 				assignKnown(this.shfOptParams, p.shfOpt);
 				this.shfSavedFits = p.fits && typeof p.fits === 'object' ? clone(p.fits) : null;
 				break;
@@ -1471,6 +1583,14 @@ class ProjectDataState {
 		this.pendingProjectParamSnapshots = {};
 		this.permTransformSavedFits = null;
 		this.shfSavedFits = null;
+		this.shfParams.zoneGroups = [];
+		this.shfParams.fluidSystemByZone = {};
+		this.shfParams.activeSystem = 'ALL';
+		this.shfParams.fwlByZone = {};
+		this.shfParams.goc = null;
+		this.shfParams.gocByZone = {};
+		this.shfParams.mdtPriorsByZone = {};
+		this.shfOptParams.mdtTolerance = null;
 		projectParams.reset();
 	}
 
@@ -1741,6 +1861,13 @@ class ProjectDataState {
 		this.shfParams.unit = 'metric';
 		this.shfParams.fwl = 2500.0;
 		this.shfParams.fwlByZone = {};
+		this.shfParams.goc = null;
+		this.shfParams.gocByZone = {};
+		this.shfParams.mdtPriorsByZone = {};
+		this.shfParams.zoneGroups = [];
+		this.shfParams.activeSystem = 'ALL';
+		this.shfParams.fluidSystemByZone = {};
+		this.shfOptParams.mdtTolerance = null;
 		this.shfParams.ift = 30.0;
 		this.shfParams.theta = 30.0;
 		this.shfParams.gw = 1.05;
@@ -1750,7 +1877,9 @@ class ProjectDataState {
 		this.shfParams.ggas = 0.15;
 		this.shfParams.iftGas = 70.0;
 		this.shfOptParams.solvePerZone = false;
+		this.shfOptParams.iterativePseudoJ = false;
 		this.shfResult = null;
+		this.shfOptResult = null;
 		this.shfSavedFits = null;
 		if (workbench.projectId) {
 			await projectParams.deleteAllForModule(workbench.projectId, 'shf', this.projectModuleParams);
@@ -3143,6 +3272,551 @@ class ProjectDataState {
 		void this.persistProjectParams([], ['swirr-corr', 'shf']);
 	}
 
+	// ---- SHF Hydraulic System / Zone Grouping Helpers ----
+
+	private findKeyCI<T>(rec: Record<string, T> | undefined | null, key: string): string | undefined {
+		if (!rec) return undefined;
+		const target = key.trim().toUpperCase();
+		return Object.keys(rec).find((k) => k.trim().toUpperCase() === target);
+	}
+
+	shfGroupForZone(rawZone: string): ShfZoneGroup | null {
+		const target = (rawZone || '').trim().toUpperCase();
+		if (!target) return null;
+		return (
+			(this.shfParams.zoneGroups ?? []).find((g) =>
+				g.zones.some((z) => z.trim().toUpperCase() === target)
+			) ?? null
+		);
+	}
+
+	shfSystemNameForZone(rawZone: string): string {
+		const grp = this.shfGroupForZone(rawZone);
+		return grp ? grp.name : rawZone;
+	}
+
+	shfMemberZonesOf(systemOrZone: string): string[] {
+		const target = (systemOrZone || '').trim();
+		if (!target || target === 'ALL') return [];
+		const targetUp = target.toUpperCase();
+		const grp = (this.shfParams.zoneGroups ?? []).find(
+			(g) => g.name.trim().toUpperCase() === targetUp
+		);
+		if (grp && grp.zones.length > 0) {
+			return [...new Set(grp.zones.filter(Boolean))];
+		}
+		return [target];
+	}
+
+	createShfZoneGroup(zones: string[] = [], name?: string): ShfZoneGroup {
+		const cleanZones = [...new Set(zones.map((z) => z.trim()).filter(Boolean))];
+		const cleanUpper = new Set(cleanZones.map((z) => z.toUpperCase()));
+		const existingGroups = this.shfParams.zoneGroups ?? [];
+		const updated = existingGroups.map((g) => ({
+			...g,
+			zones: g.zones.filter((z) => !cleanUpper.has(z.trim().toUpperCase()))
+		}));
+		const usedNames = new Set(updated.map((g) => g.name.trim().toUpperCase()));
+		let groupName = (name ?? '').trim();
+		if (!groupName) {
+			if (cleanZones.length > 0 && cleanZones.length <= 2) {
+				groupName = cleanZones.join(' + ');
+			} else {
+				let idx = updated.length + 1;
+				while (usedNames.has(`System ${idx}`.toUpperCase())) idx++;
+				groupName = `System ${idx}`;
+			}
+		}
+		const id = `shf_grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+		const newGroup: ShfZoneGroup = { id, name: groupName, zones: cleanZones };
+		this.shfParams.zoneGroups = [...updated, newGroup];
+		this.shfOptParams.solvePerZone = true;
+		return newGroup;
+	}
+
+	renameShfZoneGroup(id: string, nextName: string): void {
+		const trimmed = nextName.trim();
+		if (!trimmed) return;
+		const existing = (this.shfParams.zoneGroups ?? []).find((g) => g.id === id);
+		if (!existing) return;
+		const oldName = existing.name;
+		if (oldName === trimmed) return;
+
+		this.shfParams.zoneGroups = (this.shfParams.zoneGroups ?? []).map((g) =>
+			g.id === id ? { ...g, name: trimmed } : g
+		);
+
+		const fwlKey = this.findKeyCI(this.shfParams.fwlByZone, oldName);
+		if (fwlKey) {
+			const nextFwl = { ...this.shfParams.fwlByZone };
+			nextFwl[trimmed] = nextFwl[fwlKey];
+			if (fwlKey !== trimmed) delete nextFwl[fwlKey];
+			this.shfParams.fwlByZone = nextFwl;
+		}
+		const flKey = this.findKeyCI(this.shfParams.fluidSystemByZone, oldName);
+		if (flKey) {
+			const nextFl = { ...this.shfParams.fluidSystemByZone };
+			nextFl[trimmed] = nextFl[flKey];
+			if (flKey !== trimmed) delete nextFl[flKey];
+			this.shfParams.fluidSystemByZone = nextFl;
+		}
+		if (
+			(this.shfParams.activeSystem || 'ALL').trim().toUpperCase() ===
+			oldName.trim().toUpperCase()
+		) {
+			this.shfParams.activeSystem = trimmed;
+		}
+	}
+
+	toggleZoneInShfGroup(groupId: string, rawZone: string): void {
+		const zClean = rawZone.trim();
+		if (!zClean) return;
+		const zUp = zClean.toUpperCase();
+		const groups = this.shfParams.zoneGroups ?? [];
+		const target = groups.find((g) => g.id === groupId);
+		if (!target) return;
+		const alreadyInTarget = target.zones.some((z) => z.trim().toUpperCase() === zUp);
+
+		this.shfParams.zoneGroups = groups.map((g) => {
+			if (g.id === groupId) {
+				return {
+					...g,
+					zones: alreadyInTarget
+						? g.zones.filter((z) => z.trim().toUpperCase() !== zUp)
+						: [...g.zones, zClean]
+				};
+			}
+			return alreadyInTarget
+				? g
+				: { ...g, zones: g.zones.filter((z) => z.trim().toUpperCase() !== zUp) };
+		});
+
+		// Sync FWL onto newly added member zone if group already has an FWL
+		if (!alreadyInTarget) {
+			const grpFwlKey = this.findKeyCI(this.shfParams.fwlByZone, target.name);
+			if (grpFwlKey && Number.isFinite(this.shfParams.fwlByZone[grpFwlKey])) {
+				this.shfParams.fwlByZone = {
+					...this.shfParams.fwlByZone,
+					[zClean]: this.shfParams.fwlByZone[grpFwlKey]
+				};
+			}
+			if ((this.shfParams.activeSystem || 'ALL').trim().toUpperCase() === zUp) {
+				this.shfParams.activeSystem = target.name;
+			}
+		}
+	}
+
+	deleteShfZoneGroup(id: string): void {
+		const target = (this.shfParams.zoneGroups ?? []).find((g) => g.id === id);
+		if (!target) return;
+		this.shfParams.zoneGroups = (this.shfParams.zoneGroups ?? []).filter((g) => g.id !== id);
+		if (
+			(this.shfParams.activeSystem || 'ALL').trim().toUpperCase() ===
+			target.name.trim().toUpperCase()
+		) {
+			this.shfParams.activeSystem = 'ALL';
+		}
+	}
+
+	resetShfZoneGroups(): void {
+		this.shfParams.zoneGroups = [];
+		this.shfParams.activeSystem = 'ALL';
+	}
+
+	getShfSystemFwl(systemName: string): number {
+		const map = this.shfParams.fwlByZone ?? {};
+		const k = this.findKeyCI(map, systemName);
+		if (k !== undefined && Number.isFinite(map[k])) return map[k];
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			const mk = this.findKeyCI(map, mz);
+			if (mk !== undefined && Number.isFinite(map[mk])) return map[mk];
+		}
+		return this.shfParams.fwl;
+	}
+
+	setShfSystemFwl(systemName: string, fwlMeters: number): void {
+		if (!Number.isFinite(fwlMeters)) return;
+		const rounded = Number(fwlMeters.toFixed(2));
+		const next = { ...(this.shfParams.fwlByZone ?? {}) };
+		next[systemName] = rounded;
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			next[mz] = rounded;
+		}
+		this.shfParams.fwlByZone = next;
+	}
+
+	getShfSystemFluid(systemName: string): ShfFluidSystemMode {
+		const map = this.shfParams.fluidSystemByZone ?? {};
+		const k = this.findKeyCI(map, systemName);
+		if (k && map[k]) return map[k];
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			const mk = this.findKeyCI(map, mz);
+			if (mk && map[mk]) return map[mk];
+		}
+		const globalFs = this.shfParams.fluidSystem ?? 'auto';
+		if (globalFs === 'gas_oil_water') return 'gas_oil_water';
+		if (globalFs === 'gas' || globalFs === 'gas_water') return 'gas';
+		if (globalFs === 'oil' || globalFs === 'oil_water') return 'oil';
+		return 'auto';
+	}
+
+	setShfSystemFluid(systemName: string, fs: ShfFluidSystemMode): void {
+		const next = { ...(this.shfParams.fluidSystemByZone ?? {}) };
+		next[systemName] = fs;
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			next[mz] = fs;
+		}
+		this.shfParams.fluidSystemByZone = next;
+	}
+
+	getShfSystemGoc(systemName: string): number | null {
+		const map = this.shfParams.gocByZone ?? {};
+		const k = this.findKeyCI(map, systemName);
+		if (k !== undefined && Number.isFinite(map[k])) return map[k];
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			const mk = this.findKeyCI(map, mz);
+			if (mk !== undefined && Number.isFinite(map[mk])) return map[mk];
+		}
+		return typeof this.shfParams.goc === 'number' && Number.isFinite(this.shfParams.goc)
+			? this.shfParams.goc
+			: null;
+	}
+
+	setShfSystemGoc(systemName: string, gocMeters: number | null): void {
+		const next = { ...(this.shfParams.gocByZone ?? {}) };
+		const members = this.shfMemberZonesOf(systemName);
+		if (gocMeters === null || !Number.isFinite(gocMeters)) {
+			delete next[systemName];
+			for (const mz of members) delete next[mz];
+		} else {
+			const rounded = Number(gocMeters.toFixed(2));
+			next[systemName] = rounded;
+			for (const mz of members) next[mz] = rounded;
+		}
+		this.shfParams.gocByZone = next;
+	}
+
+	getShfSystemMdtPrior(systemName: string): ShfMdtPrior | null {
+		const map = this.shfParams.mdtPriorsByZone ?? {};
+		const k = this.findKeyCI(map, systemName);
+		if (k && map[k] && Number.isFinite(map[k].fwl)) return map[k];
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			const mk = this.findKeyCI(map, mz);
+			if (mk && map[mk] && Number.isFinite(map[mk].fwl)) return map[mk];
+		}
+		return null;
+	}
+
+	setShfSystemMdtPrior(systemName: string, prior: ShfMdtPrior | null): void {
+		const next = { ...(this.shfParams.mdtPriorsByZone ?? {}) };
+		const members = this.shfMemberZonesOf(systemName);
+		if (!prior || !Number.isFinite(prior.fwl)) {
+			delete next[systemName];
+			for (const mz of members) delete next[mz];
+		} else {
+			const clean: ShfMdtPrior = {
+				fwl: Number(prior.fwl.toFixed(2)),
+				...(prior.p10 !== undefined && Number.isFinite(prior.p10)
+					? { p10: Number(prior.p10.toFixed(2)) }
+					: {}),
+				...(prior.p90 !== undefined && Number.isFinite(prior.p90)
+					? { p90: Number(prior.p90.toFixed(2)) }
+					: {}),
+				...(prior.tolerance !== undefined && Number.isFinite(prior.tolerance)
+					? { tolerance: Number(prior.tolerance.toFixed(2)) }
+					: {}),
+				...(prior.source ? { source: prior.source } : {})
+			};
+			next[systemName] = clean;
+			for (const mz of members) next[mz] = clean;
+		}
+		this.shfParams.mdtPriorsByZone = next;
+	}
+
+	clearShfMdtPriors(): void {
+		this.shfParams.mdtPriorsByZone = {};
+		this.shfOptParams.mdtTolerance = null;
+	}
+
+	buildShfZoneGroupsPayload(): Array<{
+		name: string;
+		zones: string[];
+		fluid_system?: string;
+		goc?: number;
+		mdt_fwl?: number;
+		mdt_tolerance?: number;
+	}> {
+		return (this.shfParams.zoneGroups ?? [])
+			.filter((g) => g.name.trim() && g.zones.length > 0)
+			.map((g) => {
+				const name = g.name.trim();
+				const flKey = this.findKeyCI(this.shfParams.fluidSystemByZone, name);
+				const flOv = flKey ? this.shfParams.fluidSystemByZone[flKey] : undefined;
+				const gocVal = this.getShfSystemGoc(name);
+				const mdtPrior = this.shfOptParams.useMdtPrior
+					? this.getShfSystemMdtPrior(name)
+					: null;
+				return {
+					name,
+					zones: [...g.zones],
+					...(flOv ? { fluid_system: flOv } : {}),
+					...(flOv === 'gas_oil_water' && gocVal !== null ? { goc: gocVal } : {}),
+					...(mdtPrior ? { mdt_fwl: mdtPrior.fwl } : {}),
+					...(mdtPrior?.tolerance ? { mdt_tolerance: mdtPrior.tolerance } : {})
+				};
+			});
+	}
+
+	/**
+	 * Fetch live FPT contact analysis (P10 / P50 / P90 TVDSS in meters) and populate
+	 * per-system SHF MDT priors (with P10–P90 half-band tolerance) and 3-phase GOCs.
+	 */
+	async pullFptPriorsForShf(): Promise<number> {
+		const pid = workbench.projectId;
+		if (!pid) return 0;
+		const validWells = this.wellsWithTvd.map((w) => w.name);
+		const zoneGroupsPayload = (this.shfParams.zoneGroups ?? [])
+			.filter((g) => g.name.trim() && g.zones.length > 0)
+			.map((g) => ({ name: g.name.trim(), zones: [...g.zones] }));
+
+		// Fallback to saved FPT zone groups if SHF has none defined yet
+		let fptGroupsToSend = zoneGroupsPayload;
+		if (fptGroupsToSend.length === 0) {
+			const fptSaved = this.getFptGroupsForShfImport();
+			if (fptSaved?.groups?.length) {
+				fptGroupsToSend = fptSaved.groups.map((g) => ({
+					name: g.name,
+					zones: [...g.zones]
+				}));
+			}
+		}
+
+		const res = await postJson<any>(
+			`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/fpt/analyze`,
+			{
+				well_names: validWells.length > 0 ? validWells : null,
+				zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+				pressure_unit: 'psi',
+				depth_unit: 'm',
+				method: 'ols',
+				n_simulations: 2000,
+				group_zones: true,
+				group_by_well: false,
+				zone_groups: fptGroupsToSend.length > 0 ? fptGroupsToSend : null
+			}
+		);
+
+		const extractWaterContact = (
+			contactsObj: Record<string, any> | undefined | null
+		): ShfMdtPrior | null => {
+			if (!contactsObj || typeof contactsObj !== 'object') return null;
+			const c = contactsObj.OWC ?? contactsObj.GWC;
+			if (!c || typeof c !== 'object') return null;
+			const p50 = Number(c.tvdss_p50_m ?? c.tvdss_p50);
+			if (!Number.isFinite(p50)) return null;
+			const p10 = Number(c.tvdss_p10_m ?? c.tvdss_p10);
+			const p90 = Number(c.tvdss_p90_m ?? c.tvdss_p90);
+			const hasBand = Number.isFinite(p10) && Number.isFinite(p90);
+			const tol = hasBand ? Math.max(1.0, Math.abs(p90 - p10) / 2.0) : undefined;
+			return {
+				fwl: Number(p50.toFixed(2)),
+				...(hasBand ? { p10: Number(p10.toFixed(2)), p90: Number(p90.toFixed(2)) } : {}),
+				...(tol !== undefined ? { tolerance: Number(tol.toFixed(2)) } : {}),
+				source: `FPT ${c.contact_type ?? 'OWC/GWC'} (P50)`
+			};
+		};
+
+		let importedCount = 0;
+		const nextPriors = { ...(this.shfParams.mdtPriorsByZone ?? {}) };
+		const nextGoc = { ...(this.shfParams.gocByZone ?? {}) };
+		const nextFluid = { ...(this.shfParams.fluidSystemByZone ?? {}) };
+
+		if (res?.by_zone && typeof res.by_zone === 'object') {
+			for (const [zName, zRes] of Object.entries<any>(res.by_zone)) {
+				const prior = extractWaterContact(zRes?.contacts);
+				if (prior) {
+					nextPriors[zName] = prior;
+					for (const mz of this.shfMemberZonesOf(zName)) {
+						nextPriors[mz] = prior;
+					}
+					importedCount++;
+				}
+				const gocC = zRes?.contacts?.GOC;
+				const gocP50 = Number(gocC?.tvdss_p50_m ?? gocC?.tvdss_p50);
+				if (Number.isFinite(gocP50)) {
+					nextGoc[zName] = Number(gocP50.toFixed(2));
+					for (const mz of this.shfMemberZonesOf(zName)) {
+						nextGoc[mz] = Number(gocP50.toFixed(2));
+					}
+					if (prior) {
+						nextFluid[zName] = 'gas_oil_water';
+						for (const mz of this.shfMemberZonesOf(zName)) {
+							nextFluid[mz] = 'gas_oil_water';
+						}
+					}
+				}
+			}
+		}
+
+		// Global fallback contact
+		const globalPrior = extractWaterContact(res?.contacts);
+		if (globalPrior) {
+			this.shfOptParams.mdtFwl = globalPrior.fwl;
+			this.shfOptParams.mdtTolerance = globalPrior.tolerance ?? null;
+			if (importedCount === 0) importedCount = 1;
+		}
+		const globalGocC = res?.contacts?.GOC;
+		const globalGocP50 = Number(globalGocC?.tvdss_p50_m ?? globalGocC?.tvdss_p50);
+		if (Number.isFinite(globalGocP50)) {
+			this.shfParams.goc = Number(globalGocP50.toFixed(2));
+		}
+
+		if (importedCount > 0) {
+			this.shfParams.mdtPriorsByZone = nextPriors;
+			this.shfParams.gocByZone = nextGoc;
+			this.shfParams.fluidSystemByZone = nextFluid;
+			this.shfOptParams.useMdtPrior = true;
+			appStatus.success(
+				`Imported ${importedCount} FPT contact prior(s) with P10–P90 uncertainty bounds into SHF.`
+			);
+			void this.persistProjectParams([], ['shf']);
+		} else {
+			appStatus.warn(
+				'No valid FPT fluid contacts (OWC/GWC) could be derived from project pressure tests.'
+			);
+		}
+		return importedCount;
+	}
+
+	/** Inspect saved FPT module parameters for reusable hydraulic zone groups & fluid systems. */
+	getFptGroupsForShfImport(): {
+		groups: Array<{ name: string; zones: string[]; fluidSystem?: ShfFluidSystemMode }>;
+		sourceLabel: string;
+	} | null {
+		const fptMap = (this.projectModuleParams as any)?.fpt;
+		if (!fptMap || typeof fptMap !== 'object') return null;
+
+		const mapFptFluids = (fluids: unknown): ShfFluidSystemMode | undefined => {
+			if (!Array.isArray(fluids) || fluids.length === 0) return undefined;
+			const set = new Set(fluids.map((x) => String(x).toUpperCase()));
+			if (set.has('GAS') && set.has('OIL') && set.has('WATER')) return 'gas_oil_water';
+			if (set.has('GAS') && !set.has('OIL')) return 'gas';
+			if (set.has('OIL') && !set.has('GAS')) return 'oil';
+			return 'auto';
+		};
+
+		// Prefer the field-wide ('all') or multi-well entry, falling back to most recent entry with zoneGroups
+		const entries = Object.entries(fptMap)
+			.filter(([, entry]: [string, any]) => entry && typeof entry === 'object')
+			.map(([key, entry]: [string, any]) => ({
+				key,
+				entry,
+				ts: new Date(entry.saved_at || 0).getTime() || 0,
+				groups: Array.isArray(entry.params?.zoneGroups)
+					? entry.params.zoneGroups.filter(
+							(g: any) =>
+								g &&
+								typeof g.name === 'string' &&
+								Array.isArray(g.zones) &&
+								g.zones.length > 0
+						)
+					: []
+			}))
+			.filter((e) => e.groups.length > 0);
+
+		if (entries.length === 0) return null;
+
+		entries.sort((a, b) => {
+			const aField = a.key === 'all' || a.key.startsWith('wells:') ? 1 : 0;
+			const bField = b.key === 'all' || b.key.startsWith('wells:') ? 1 : 0;
+			if (aField !== bField) return bField - aField;
+			return b.ts - a.ts;
+		});
+
+		const chosen = entries[0];
+		const flByZone = chosen.entry.params?.allowedFluidsByZone ?? {};
+		const merged = new Map<
+			string,
+			{ name: string; zones: string[]; fluidSystem?: ShfFluidSystemMode }
+		>();
+		for (const g of chosen.groups) {
+			// Strip optional well prefix ("WELL · GroupName" -> "GroupName") when pooling into field SHF
+			const rawName = String(g.name).trim();
+			const cleanName = rawName.includes(' · ')
+				? rawName.split(' · ').slice(1).join(' · ').trim()
+				: rawName;
+			if (!cleanName) continue;
+			const zones: string[] = g.zones.map((z: any) => String(z).trim()).filter(Boolean);
+			const flKey = this.findKeyCI(flByZone, rawName) ?? this.findKeyCI(flByZone, cleanName);
+			const fs = flKey ? mapFptFluids(flByZone[flKey]) : undefined;
+			const existing = merged.get(cleanName.toUpperCase());
+			if (existing) {
+				existing.zones = [...new Set([...existing.zones, ...zones])];
+				if (!existing.fluidSystem && fs) existing.fluidSystem = fs;
+			} else {
+				merged.set(cleanName.toUpperCase(), {
+					name: cleanName,
+					zones: [...new Set(zones)],
+					fluidSystem: fs
+				});
+			}
+		}
+
+		// Ensure zones remain disjoint across imported groups
+		const seenZones = new Set<string>();
+		const finalGroups: Array<{
+			name: string;
+			zones: string[];
+			fluidSystem?: ShfFluidSystemMode;
+		}> = [];
+		for (const grp of merged.values()) {
+			const uniqueZones = grp.zones.filter((z) => {
+				const u = z.toUpperCase();
+				if (seenZones.has(u)) return false;
+				seenZones.add(u);
+				return true;
+			});
+			if (uniqueZones.length > 0) {
+				finalGroups.push({ ...grp, zones: uniqueZones });
+			}
+		}
+
+		if (finalGroups.length === 0) return null;
+		return {
+			groups: finalGroups,
+			sourceLabel: chosen.key === 'all' ? 'FPT (All wells)' : `FPT (${chosen.key})`
+		};
+	}
+
+	importShfGroupsFromFpt(): number {
+		const imported = this.getFptGroupsForShfImport();
+		if (!imported || imported.groups.length === 0) {
+			appStatus.warn('No saved FPT zone groups found in this project.');
+			return 0;
+		}
+		const now = Date.now().toString(36);
+		this.shfParams.zoneGroups = imported.groups.map((g, idx) => ({
+			id: `shf_fpt_${now}_${idx}`,
+			name: g.name,
+			zones: g.zones
+		}));
+		const nextFl = { ...(this.shfParams.fluidSystemByZone ?? {}) };
+		for (const g of imported.groups) {
+			if (g.fluidSystem) {
+				nextFl[g.name] = g.fluidSystem;
+				for (const z of g.zones) nextFl[z] = g.fluidSystem;
+			}
+		}
+		this.shfParams.fluidSystemByZone = nextFl;
+		this.shfOptParams.solvePerZone = true;
+		this.shfParams.activeSystem = 'ALL';
+		appStatus.success(
+			`Imported ${imported.groups.length} hydraulic system(s) from ${imported.sourceLabel}.`
+		);
+		void this.persistProjectParams([], ['shf']);
+		return imported.groups.length;
+	}
+
 	setPlugRtOverride(plugId: string, rt: number | 'auto') {
 		const id = this.normalizeScalPlugId(plugId);
 		if (!id) return;
@@ -3817,6 +4491,7 @@ class ProjectDataState {
 		this.swirrResult = null;
 		this.swirrApplyResult = null;
 		this.shfResult = null;
+		this.shfOptResult = null;
 		this.volumetricResult = null;
 		this.stickPlotResult = null;
 		wellData.curves = {};
@@ -3864,6 +4539,7 @@ class ProjectDataState {
 			this.rockTypingResult = null;
 			this.permTransformResult = null;
 			this.shfResult = null;
+		this.shfOptResult = null;
 		this.volumetricResult = null;
 			this.stickPlotResult = null;
 		}

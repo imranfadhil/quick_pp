@@ -2339,12 +2339,18 @@ class Well(object):
         logger.debug(f"Retrieved {len(df)} formation tops for well '{self.name}'.")
         return df
 
-    def delete_fluid_contacts(self, zones: Optional[List[str]] = None) -> int:
+    def delete_fluid_contacts(
+        self,
+        zones: Optional[List[str]] = None,
+        exclude_source_substrings: Optional[List[str]] = None,
+    ) -> int:
         """Deletes fluid contacts for the well, optionally filtered by zone(s).
 
         Args:
             zones (Optional[List[str]]): If provided, only deletes contacts belonging to these zones.
                                          If None, deletes all fluid contacts for this well.
+            exclude_source_substrings (Optional[List[str]]): Optional case-insensitive source
+                substrings to preserve (e.g. ``["FPT", "MDT", "Manual"]``).
 
         Returns:
             int: Number of deleted contact records.
@@ -2354,6 +2360,34 @@ class Well(object):
             clean_z = [str(z).strip() for z in zones if str(z).strip()]
             if clean_z:
                 query = query.filter(ORMFluidContact.zone.in_(clean_z))
+        if exclude_source_substrings:
+            tokens = [
+                str(t).strip().lower()
+                for t in exclude_source_substrings
+                if str(t).strip()
+            ]
+            if tokens:
+                rows_to_delete = [
+                    row
+                    for row in query.all()
+                    if not any(
+                        tok in str(row.source or "").lower() for tok in tokens
+                    )
+                ]
+                deleted_count = 0
+                for row in rows_to_delete:
+                    self.db_session.delete(row)
+                    deleted_count += 1
+                self.db_session.flush()
+                try:
+                    self.db_session.expire(self._orm_well, ["fluid_contacts"])
+                except Exception:
+                    pass
+                logger.info(
+                    f"Deleted {deleted_count} fluid contacts for well '{self.name}' "
+                    f"(zones={zones}, preserved_tokens={tokens})."
+                )
+                return deleted_count
         deleted_count = query.delete(synchronize_session="fetch")
         self.db_session.flush()
         try:

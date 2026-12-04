@@ -3819,6 +3819,30 @@ def _normalize_scal_id_key(raw_key: Any) -> str:
     return k
 
 
+class ShfZoneGroupSpec(BaseModel):
+    name: str = Field(..., description="Hydraulic system / zone group display name")
+    zones: List[str] = Field(
+        default_factory=list,
+        description="Member zone names sharing one FWL and fluid column",
+    )
+    fluid_system: Optional[str] = Field(
+        None,
+        description="Optional per-system fluid override: 'auto', 'oil', 'gas', or 'gas_oil_water'",
+    )
+    mdt_fwl: Optional[float] = Field(
+        None,
+        description="Optional per-system MDT/FPT FWL prior (m TVDSS)",
+    )
+    mdt_tolerance: Optional[float] = Field(
+        None,
+        description="Optional per-system MDT/FPT half-band tolerance (m, e.g. |P90-P10|/2)",
+    )
+    goc: Optional[float] = Field(
+        None,
+        description="Optional per-system Gas-Oil Contact depth (m TVDSS) for 3-phase systems",
+    )
+
+
 class WorkspaceShfRequest(BaseModel):
     well_names: Optional[List[str]] = Field(
         None, description="Optional subset of well names to include"
@@ -3850,6 +3874,22 @@ class WorkspaceShfRequest(BaseModel):
     fwl_by_zone: Optional[Dict[str, float]] = Field(
         None,
         description="Optional per-zone FWL mapping (zone -> FWL depth). Overrides global `fwl` per zone.",
+    )
+    zone_groups: Optional[List[ShfZoneGroupSpec]] = Field(
+        None,
+        description="Optional hydraulic zone groups sharing one FWL and fluid system",
+    )
+    fluid_system_by_zone: Optional[Dict[str, str]] = Field(
+        None,
+        description="Optional per-zone/system fluid regime overrides ('auto', 'oil', 'gas', 'gas_oil_water')",
+    )
+    goc: Optional[float] = Field(
+        None,
+        description="Optional global Gas-Oil Contact depth (m TVDSS) for 3-phase gas-oil-water systems",
+    )
+    goc_by_zone: Optional[Dict[str, float]] = Field(
+        None,
+        description="Optional per-zone/system Gas-Oil Contact depth mapping (m TVDSS)",
     )
     ift: float = Field(30.0)
     theta: float = Field(30.0)
@@ -13128,10 +13168,14 @@ def _execute_workspace_rock_typing_explain(
         )
 
         # Resolve log porosity curves (PHIE and PHIT) for CPORE vs log sanity plot & mismatch check
-        def _norm_phi(col_name: str) -> pd.Series:
-            if col_name not in w_copy.columns:
-                return pd.Series(np.nan, index=core_idx, dtype=float)
-            s = pd.to_numeric(w_copy.loc[core_idx, col_name], errors="coerce")
+        def _norm_phi(
+            col_name: str,
+            _w_df: pd.DataFrame = w_copy,
+            _idx: pd.Index = core_idx,
+        ) -> pd.Series:
+            if col_name not in _w_df.columns:
+                return pd.Series(np.nan, index=_idx, dtype=float)
+            s = pd.to_numeric(_w_df.loc[_idx, col_name], errors="coerce")
             valid_s = s.dropna()
             if not valid_s.empty and float(valid_s.median()) > 1.0:
                 s = s / 100.0
@@ -13416,7 +13460,7 @@ def _execute_workspace_rock_typing_explain(
         vals_all: List[float] = []
         y_all: List[int] = []
         by_rt: Dict[int, List[float]] = {lbl: [] for lbl in labels}
-        rt_totals: Dict[int, int] = {lbl: 0 for lbl in labels}
+        rt_totals: Dict[int, int] = dict.fromkeys(labels, 0)
 
         for p in active_pts:
             lbl = int(p["drt"])
@@ -15479,6 +15523,118 @@ def _eval_swirr_scalar_from_config(
     return float(swirr_rqi(phi, k, a=a_v, b=b_v, swirr_min=s_min, swirr_max=s_max))
 
 
+def _expand_shf_zone_group_maps(
+    fwl_by_zone: Optional[Dict[str, float]],
+    fluid_system_by_zone: Optional[Dict[str, str]],
+    zone_groups: Optional[List[ShfZoneGroupSpec]],
+    goc_by_zone: Optional[Dict[str, float]] = None,
+) -> Tuple[Dict[str, float], Dict[str, str], Dict[str, float]]:
+    """Expand group-level FWL, GOC, and fluid_system overrides onto every member zone."""
+    fwl_map: Dict[str, float] = {}
+    if fwl_by_zone:
+        for zk, zv in fwl_by_zone.items():
+            if zv is not None and math.isfinite(float(zv)):
+                fwl_map[str(zk).strip()] = float(zv)
+
+    fluid_map: Dict[str, str] = {}
+    if fluid_system_by_zone:
+        for zk, fv in fluid_system_by_zone.items():
+            zk_clean = str(zk or "").strip()
+            fv_norm = str(fv or "").strip().lower()
+            if zk_clean and fv_norm:
+                fluid_map[zk_clean] = fv_norm
+
+    goc_map: Dict[str, float] = {}
+    if goc_by_zone:
+        for zk, gv in goc_by_zone.items():
+            if gv is not None and math.isfinite(float(gv)):
+                goc_map[str(zk).strip()] = float(gv)
+
+    for grp in zone_groups or []:
+        gname = str(grp.name or "").strip()
+        members = [str(z).strip() for z in (grp.zones or []) if str(z).strip()]
+        if not gname or not members:
+            continue
+        g_fwl = fwl_map.get(gname)
+        if g_fwl is None:
+            for mz in members:
+                if mz in fwl_map:
+                    g_fwl = fwl_map[mz]
+                    break
+        if g_fwl is not None:
+            fwl_map[gname] = g_fwl
+            for mz in members:
+                fwl_map[mz] = g_fwl
+
+        g_fl = str(grp.fluid_system or "").strip().lower() or fluid_map.get(gname, "")
+        if g_fl:
+            fluid_map[gname] = g_fl
+            for mz in members:
+                fluid_map[mz] = g_fl
+
+        g_goc = (
+            float(grp.goc)
+            if (grp.goc is not None and math.isfinite(float(grp.goc)))
+            else goc_map.get(gname)
+        )
+        if g_goc is None:
+            for mz in members:
+                if mz in goc_map:
+                    g_goc = goc_map[mz]
+                    break
+        if g_goc is not None:
+            goc_map[gname] = g_goc
+            for mz in members:
+                goc_map[mz] = g_goc
+
+    return fwl_map, fluid_map, goc_map
+
+
+def _resolve_sample_3phase_props(
+    tvd_f: float,
+    eff_fwl: float,
+    zone_fl_mode: str,
+    eff_goc: Optional[float],
+    gw: float,
+    goil: float,
+    ggas: float,
+    ift_oil: float,
+    ift_gas: float,
+    use_fluid_typing: bool,
+    gas_v: int,
+    rho_v: Any,
+) -> Tuple[float, float]:
+    """Resolve effective hydrocarbon density & IFT at a single depth, supporting 2-phase and continuous 3-phase GOC."""
+    if zone_fl_mode in ("gas_oil_water", "3phase", "3_phase", "oil_gas", "gas-oil-water"):
+        if eff_goc is not None and math.isfinite(eff_goc) and tvd_f < eff_goc:
+            if eff_goc >= eff_fwl:
+                return float(ggas), float(ift_gas)
+            h_tot = max(eff_fwl - tvd_f, 1e-6)
+            h_oil = eff_fwl - eff_goc
+            h_gas = max(eff_goc - tvd_f, 0.0)
+            eff_delta_rho = (h_oil * (gw - goil) + h_gas * (gw - ggas)) / h_tot
+            return float(gw - eff_delta_rho), float(ift_gas)
+        return float(goil), float(ift_oil)
+
+    if zone_fl_mode in ("gas", "gas_water", "gas-water"):
+        is_gas = True
+    elif zone_fl_mode in ("oil", "oil_water", "oil-water"):
+        is_gas = False
+    else:
+        is_gas = bool(use_fluid_typing) and (
+            (gas_v == 1) or (pd.notna(rho_v) and 0.02 < float(rho_v) <= 0.40)
+        )
+    sample_ghc = float(ggas) if is_gas else float(goil)
+    if (
+        bool(use_fluid_typing)
+        and pd.notna(rho_v)
+        and 0.05 <= float(rho_v) <= 0.95
+    ):
+        sample_ghc = float(rho_v)
+    sample_ift = float(ift_gas) if is_gas else float(ift_oil)
+    return sample_ghc, sample_ift
+
+
 def _build_pseudo_j_dataset(
     project_id: int,
     req: WorkspaceShfRequest,
@@ -15491,6 +15647,8 @@ def _build_pseudo_j_dataset(
     max_d_filter: Optional[float],
     conv: float,
     max_plot_points: int = 3500,
+    fluid_zone_map: Optional[Dict[str, str]] = None,
+    goc_zone_map: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Build log-derived Pseudo-J dataset strictly from PERM_TRANS and PHIE-SWE (or PHIT-SWT).
 
@@ -15798,21 +15956,26 @@ def _build_pseudo_j_dataset(
             if h_f < h_min:
                 continue
 
-            is_gas = str(
-                getattr(req, "fluid_system", "auto") or "auto"
-            ).strip().lower() == "gas" or (
-                bool(getattr(req, "use_fluid_typing", True))
-                and ((gas_v == 1) or (pd.notna(rho_v) and 0.02 < float(rho_v) <= 0.40))
+            zone_fl_mode = (
+                (fluid_zone_map or {}).get(zn_clean)
+                or str(getattr(req, "fluid_system", "auto") or "auto").strip().lower()
             )
-            sample_ghc = float(getattr(req, "ggas", 0.15)) if is_gas else float(req.ghc)
-            if (
-                bool(getattr(req, "use_fluid_typing", True))
-                and pd.notna(rho_v)
-                and 0.05 <= float(rho_v) <= 0.95
-            ):
-                sample_ghc = float(rho_v)
-            sample_ift = (
-                float(getattr(req, "ift_gas", 70.0)) if is_gas else float(req.ift)
+            eff_goc = (goc_zone_map or {}).get(zn_clean)
+            if eff_goc is None and getattr(req, "goc", None) is not None:
+                eff_goc = float(req.goc)
+            sample_ghc, sample_ift = _resolve_sample_3phase_props(
+                tvd_f=tvd_f,
+                eff_fwl=eff_fwl,
+                zone_fl_mode=zone_fl_mode,
+                eff_goc=eff_goc,
+                gw=float(req.gw),
+                goil=float(req.ghc),
+                ggas=float(getattr(req, "ggas", 0.15)),
+                ift_oil=float(req.ift),
+                ift_gas=float(getattr(req, "ift_gas", 70.0)),
+                use_fluid_typing=bool(getattr(req, "use_fluid_typing", True)),
+                gas_v=int(gas_v),
+                rho_v=rho_v,
             )
 
             pc_f = float(h_f * max(float(req.gw) - sample_ghc, 1e-4) * conv)
@@ -16678,11 +16841,12 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         }
                     )
 
-        fwl_zone_map: Dict[str, float] = {}
-        if req.fwl_by_zone:
-            for zk, zv in req.fwl_by_zone.items():
-                if zv is not None and math.isfinite(float(zv)):
-                    fwl_zone_map[str(zk).strip()] = float(zv)
+        fwl_zone_map, fluid_zone_map, goc_zone_map = _expand_shf_zone_group_maps(
+            req.fwl_by_zone,
+            getattr(req, "fluid_system_by_zone", None),
+            getattr(req, "zone_groups", None),
+            getattr(req, "goc_by_zone", None),
+        )
 
         try:
             well_dfs = _load_multi_well_dfs(project_id, well_names=req.well_names)
@@ -16734,6 +16898,8 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     min_d_filter=min_d_filter,
                     max_d_filter=max_d_filter,
                     conv=conv,
+                    fluid_zone_map=fluid_zone_map,
+                    goc_zone_map=goc_zone_map,
                 )
             pseudo_j_df_full = pj_bundle["df"]
             pj_plot_df = pj_bundle["plot_df"]
@@ -17428,31 +17594,29 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         a = float(fit_p.get("a", 0.2))
                         b = abs(float(fit_p.get("b", 0.3)))
 
-                        # Resolve effective hydrocarbon gradient & IFT based on fluid system and single-well logs
-                        is_gas = str(
-                            getattr(req, "fluid_system", "auto") or "auto"
-                        ).strip().lower() == "gas" or (
-                            bool(getattr(req, "use_fluid_typing", True))
-                            and (
-                                (gas_v == 1)
-                                or (pd.notna(rho_v) and 0.02 < float(rho_v) <= 0.40)
-                            )
+                        # Resolve effective hydrocarbon gradient & IFT (2-phase or continuous 3-phase GOC)
+                        zone_fl_mode = (
+                            fluid_zone_map.get(zn_clean)
+                            or str(getattr(req, "fluid_system", "auto") or "auto")
+                            .strip()
+                            .lower()
                         )
-                        sample_ghc = (
-                            float(getattr(req, "ggas", 0.15))
-                            if is_gas
-                            else float(req.ghc)
-                        )
-                        if (
-                            bool(getattr(req, "use_fluid_typing", True))
-                            and pd.notna(rho_v)
-                            and 0.05 <= float(rho_v) <= 0.95
-                        ):
-                            sample_ghc = float(rho_v)
-                        sample_ift = (
-                            float(getattr(req, "ift_gas", 70.0))
-                            if is_gas
-                            else float(req.ift)
+                        eff_goc = goc_zone_map.get(zn_clean)
+                        if eff_goc is None and getattr(req, "goc", None) is not None:
+                            eff_goc = float(req.goc)
+                        sample_ghc, sample_ift = _resolve_sample_3phase_props(
+                            tvd_f=tvd_f,
+                            eff_fwl=eff_fwl,
+                            zone_fl_mode=zone_fl_mode,
+                            eff_goc=eff_goc,
+                            gw=float(req.gw),
+                            goil=float(req.ghc),
+                            ggas=float(getattr(req, "ggas", 0.15)),
+                            ift_oil=float(req.ift),
+                            ift_gas=float(getattr(req, "ift_gas", 70.0)),
+                            use_fluid_typing=bool(getattr(req, "use_fluid_typing", True)),
+                            gas_v=int(gas_v),
+                            rho_v=rho_v,
                         )
 
                         if calibration_source == "pseudo_j":
@@ -19336,6 +19500,26 @@ class WorkspaceOptimizeFwlRequest(BaseModel):
     mdt_weight: Optional[float] = Field(None)
     solve_per_well: bool = Field(True)
     solve_per_zone: bool = Field(True)
+    zone_groups: Optional[List[ShfZoneGroupSpec]] = Field(
+        None,
+        description="Optional hydraulic zone groups sharing one FWL and fluid column",
+    )
+    fluid_system_by_zone: Optional[Dict[str, str]] = Field(
+        None,
+        description="Optional per-zone/system fluid regime overrides ('auto', 'oil', 'gas', 'gas_oil_water')",
+    )
+    goc: Optional[float] = Field(
+        None,
+        description="Optional global Gas-Oil Contact depth (m TVDSS) for 3-phase systems",
+    )
+    goc_by_zone: Optional[Dict[str, float]] = Field(
+        None,
+        description="Optional per-zone/system Gas-Oil Contact depth mapping (m TVDSS)",
+    )
+    mdt_priors_by_zone: Optional[Dict[str, Dict[str, float]]] = Field(
+        None,
+        description="Optional per-zone/system MDT/FPT priors mapping to {'fwl': p50_m, 'tolerance': half_band_m}",
+    )
     pay_weighted: bool = Field(True)
     optimize_shm_params: bool = Field(False)
     pseudo_j_pair: Optional[str] = Field(
@@ -21383,6 +21567,11 @@ def workspace_optimize_fwl(
             if req.mdt_weight is not None
             else float(req.mdt_penalty_weight)
         )
+        zone_groups_payload = (
+            [g.model_dump(exclude_none=True) for g in req.zone_groups]
+            if req.zone_groups
+            else None
+        )
         res = optimize_fwl(
             df=combined,
             depth_col="TVD",
@@ -21407,6 +21596,11 @@ def workspace_optimize_fwl(
             solve_per_zone=req.solve_per_zone,
             pay_weighted=req.pay_weighted,
             zone_col="ZONES",
+            zone_groups=zone_groups_payload,
+            fluid_system_by_zone=req.fluid_system_by_zone,
+            goc=req.goc,
+            goc_by_zone=req.goc_by_zone,
+            mdt_priors_by_zone=req.mdt_priors_by_zone,
             optimize_shm_params=req.optimize_shm_params,
             unit=req.unit,
         )
@@ -21461,6 +21655,7 @@ def workspace_optimize_fwl(
             "project_id": project_id,
             "fwl": round(float(res["fwl"]), 2),
             "fwl_by_zone": res.get("fwl_by_zone", {}),
+            "fwl_by_group": res.get("fwl_by_group", {}),
             "owc": round(float(res["owc"]), 2),
             "ttz": round(float(res["ttz"]), 2),
             "capillary_entry_height": round(float(res["capillary_entry_height"]), 2),
@@ -21477,6 +21672,8 @@ def workspace_optimize_fwl(
             "well_metrics": dataframe_to_records(res["well_metrics"].round(4)),
             "zone_metrics": zone_metrics_records,
             "grid_profile": dataframe_to_records(res["grid_profile"].round(4)),
+            "system_grid_profiles": res.get("system_grid_profiles", {}),
+            "system_well_metrics": res.get("system_well_metrics", {}),
             "fluid_contacts": contacts_records,
             "saved": req.save,
             "saved_wells": saved_wells,
@@ -21522,6 +21719,28 @@ class WorkspaceExtractContactsRequest(BaseModel):
     fwl_by_zone: Optional[Dict[str, float]] = Field(
         None, description="Per-zone Free Water Level mapping"
     )
+    zone_groups: Optional[List[ShfZoneGroupSpec]] = Field(
+        None,
+        description="Optional hydraulic zone groups so contacts are extracted & saved per communicating system",
+    )
+    fluid_system_by_zone: Optional[Dict[str, str]] = Field(
+        None,
+        description="Optional per-zone/system fluid regime overrides ('auto', 'oil', 'gas', 'gas_oil_water')",
+    )
+    goc: Optional[float] = Field(
+        None, description="Optional global Gas-Oil Contact TVDSS (m)"
+    )
+    goc_by_zone: Optional[Dict[str, float]] = Field(
+        None, description="Optional per-zone/system Gas-Oil Contact mapping (m TVDSS)"
+    )
+    preserve_non_shf_contacts: bool = Field(
+        True,
+        description="When clean_slate is enabled, preserve FPT/MDT/Pressure/Manual contacts instead of deleting them",
+    )
+    selected_systems: Optional[List[str]] = Field(
+        None,
+        description="Optional subset of extracted system/zone names to commit",
+    )
 
 
 @router.post(
@@ -21543,14 +21762,22 @@ def workspace_extract_and_save_contacts(
         if req.zones and "ZONES" in comb.columns:
             comb = comb[comb["ZONES"].isin(req.zones)]
 
-        fwl_dict: Dict[str, float] = {}
-        if req.fwl_by_zone:
-            fwl_dict.update(
-                {str(k): float(v) for k, v in req.fwl_by_zone.items() if v is not None}
-            )
+        fwl_dict, fluid_zone_map_ext, goc_dict_ext = _expand_shf_zone_group_maps(
+            req.fwl_by_zone,
+            req.fluid_system_by_zone,
+            req.zone_groups,
+            req.goc_by_zone,
+        )
         if req.fwl is not None:
             fwl_dict["default"] = float(req.fwl)
+        if req.goc is not None and math.isfinite(float(req.goc)):
+            goc_dict_ext["default"] = float(req.goc)
 
+        zone_groups_ext = (
+            [g.model_dump(exclude_none=True) for g in req.zone_groups]
+            if req.zone_groups
+            else None
+        )
         contacts_df = extract_fluid_contacts_and_limits(
             df=comb,
             sw_pay_cutoff=req.sw_pay_cutoff,
@@ -21561,7 +21788,17 @@ def workspace_extract_and_save_contacts(
             require_pay=req.require_pay,
             fluid_system=req.fluid_system or "auto",
             fwl_dict=fwl_dict or None,
+            goc_dict=goc_dict_ext or None,
+            zone_groups=zone_groups_ext,
+            fluid_system_by_zone=fluid_zone_map_ext or None,
         )
+
+        if req.selected_systems and not contacts_df.empty and "zone" in contacts_df.columns:
+            sel_sys_up = {str(s).strip().upper() for s in req.selected_systems if str(s).strip()}
+            if sel_sys_up:
+                contacts_df = contacts_df[
+                    contacts_df["zone"].fillna("").astype(str).str.strip().str.upper().isin(sel_sys_up)
+                ]
 
         saved_count = 0
         if req.save:
@@ -21572,6 +21809,26 @@ def workspace_extract_and_save_contacts(
                     if req.zones
                     else None
                 )
+                if zones_purview and req.zone_groups:
+                    purview_up = {z.upper() for z in zones_purview}
+                    for grp in req.zone_groups:
+                        gname = str(grp.name or "").strip()
+                        if gname and any(
+                            str(mz).strip().upper() in purview_up
+                            for mz in (grp.zones or [])
+                        ):
+                            if gname not in zones_purview:
+                                zones_purview.append(gname)
+                if req.selected_systems:
+                    zones_purview = [
+                        str(s).strip() for s in req.selected_systems if str(s).strip()
+                    ]
+
+                preserve_tokens = (
+                    ["FPT", "MDT", "RFT", "Pressure", "Manual"]
+                    if (req.preserve_non_shf_contacts and not req.replace)
+                    else None
+                )
 
                 # Clean slate for target wells in the zones under purview
                 if req.clean_slate or req.replace:
@@ -21579,9 +21836,14 @@ def workspace_extract_and_save_contacts(
                         try:
                             w = proj.get_well(str(wn))
                             if req.replace or not zones_purview:
-                                w.delete_fluid_contacts()
+                                w.delete_fluid_contacts(
+                                    exclude_source_substrings=preserve_tokens
+                                )
                             else:
-                                w.delete_fluid_contacts(zones=zones_purview)
+                                w.delete_fluid_contacts(
+                                    zones=zones_purview,
+                                    exclude_source_substrings=preserve_tokens,
+                                )
                         except Exception:
                             continue
 
