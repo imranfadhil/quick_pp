@@ -5,6 +5,7 @@ import {
 	fitBqvCrossplotWithFixedIntercept,
 	resolveBqvCalibrationIndices
 } from '../src/lib/utils/saturation.ts';
+import { resolveSampleFlags } from '../src/lib/utils/crossplotFlags.ts';
 
 const depths = [2000, 2010, 2020, 2400, 2410, 2420, 2430];
 const visibleIndices = [0, 1, 2, 3, 4, 5, 6];
@@ -148,4 +149,36 @@ test('pinned water-bearing calibration preserves water-sand BQv slope after brus
 	);
 	assert.ok(fitWhole.slope !== null);
 	assert.notEqual(Math.round(fitWhole.slope), 4);
+});
+
+test('fitBqvCrossplot excludes coal and badhole flagged samples from regression when flags are provided', () => {
+	// True water-sand line y = 10 + 4 * x at indices 0..3; coal at 4 and badhole at 5 are strong outliers
+	const phi = [0.2, 0.2, 0.2, 0.2, 0.35, 0.4];
+	const vclay = [0.1, 0.2, 0.3, 0.4, 0.05, 0.1];
+	const m = 2;
+	const rt = vclay.map((v, i) => {
+		if (i === 4) return 500; // coal high resistivity
+		if (i === 5) return 0.15; // badhole washout low resistivity
+		const x = v / phi[i];
+		const y = 10 + 4 * x;
+		return 1 / (y * Math.pow(phi[i], m));
+	});
+	const d = [2400, 2410, 2420, 2430, 2440, 2450];
+	const allIdx = [0, 1, 2, 3, 4, 5];
+	const flags = resolveSampleFlags(
+		{
+			COAL_FLAG: [0, 0, 0, 0, 1, 0],
+			BADHOLE: [0, 0, 0, 0, 0, 1]
+		},
+		{ enableCoalFlagging: true }
+	);
+
+	const fitClean = fitBqvCrossplot(rt, phi, vclay, d, allIdx, m, flags);
+	assert.equal(fitClean.points.length, 4);
+	assert.ok(fitClean.slope !== null && Math.abs(fitClean.slope - 4) < 1e-6);
+	assert.ok(fitClean.intercept !== null && Math.abs(fitClean.intercept - 10) < 1e-6);
+
+	const fitUnfiltered = fitBqvCrossplot(rt, phi, vclay, d, allIdx, m);
+	assert.equal(fitUnfiltered.points.length, 6);
+	assert.ok(fitUnfiltered.slope !== null && Math.abs(fitUnfiltered.slope - 4) > 0.5);
 });

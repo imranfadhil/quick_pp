@@ -1,13 +1,24 @@
 import type { SaturationModelParams } from '$lib/state/workbench.svelte';
 import type { DepthUnit } from '$lib/utils/depthUnits';
-import { estimateTempAndRw } from '$lib/utils/saturation';
+import { estimateTempAndRw } from './saturation.ts';
+import { classifySampleFlag, type ResolvedSampleFlags } from './crossplotFlags.ts';
 
-export interface WaterLegCalibrationResult {
-	xs: number[]; // porosity points
-	ys: number[]; // inverted m points
+export interface WaterLegFlaggedPoints {
+	xs: number[];
+	ys: number[];
 	vshs: number[];
 	depths: number[];
 	customIdx: number[];
+}
+
+export interface WaterLegCalibrationResult {
+	xs: number[]; // porosity points (unflagged, used for fit)
+	ys: number[]; // inverted m points (unflagged, used for fit)
+	vshs: number[];
+	depths: number[];
+	customIdx: number[];
+	coal: WaterLegFlaggedPoints;
+	badhole: WaterLegFlaggedPoints;
 	meanM: number;
 	medianM: number;
 	slope: number;
@@ -79,14 +90,24 @@ export function calculateWaterLegCalibration(
 	indices: number[],
 	depthUnit: DepthUnit,
 	sp: SaturationModelParams,
-	resolveZoneAtDepth?: (d: number) => string
+	resolveZoneAtDepth?: (d: number) => string,
+	flags?: ResolvedSampleFlags
 ): WaterLegCalibrationResult {
+	const emptyFlagged = (): WaterLegFlaggedPoints => ({
+		xs: [],
+		ys: [],
+		vshs: [],
+		depths: [],
+		customIdx: []
+	});
 	const emptyResult: WaterLegCalibrationResult = {
 		xs: [],
 		ys: [],
 		vshs: [],
 		depths: [],
 		customIdx: [],
+		coal: emptyFlagged(),
+		badhole: emptyFlagged(),
 		meanM: 2.0,
 		medianM: 2.0,
 		slope: 0,
@@ -138,6 +159,8 @@ export function calculateWaterLegCalibration(
 	const vshs: number[] = [];
 	const depths: number[] = [];
 	const customIdx: number[] = [];
+	const coal = emptyFlagged();
+	const badhole = emptyFlagged();
 
 	const aFactor = Number.isFinite(sp.a) && sp.a > 0 ? sp.a : 1.0;
 	const rsh = Math.max(1e-3, sp.rsh || 2.0);
@@ -174,16 +197,35 @@ export function calculateWaterLegCalibration(
 		}
 
 		if (mVal !== null && Number.isFinite(mVal) && mVal >= 1.0 && mVal <= 3.5) {
-			xs.push(phi);
-			ys.push(mVal);
-			vshs.push(vsh);
-			depths.push(d);
-			customIdx.push(idx);
+			const flag = flags ? classifySampleFlag(flags, idx) : 'normal';
+			if (flag === 'coal') {
+				coal.xs.push(phi);
+				coal.ys.push(mVal);
+				coal.vshs.push(vsh);
+				coal.depths.push(d);
+				coal.customIdx.push(idx);
+			} else if (flag === 'badhole') {
+				badhole.xs.push(phi);
+				badhole.ys.push(mVal);
+				badhole.vshs.push(vsh);
+				badhole.depths.push(d);
+				badhole.customIdx.push(idx);
+			} else {
+				xs.push(phi);
+				ys.push(mVal);
+				vshs.push(vsh);
+				depths.push(d);
+				customIdx.push(idx);
+			}
 		}
 	}
 
 	if (xs.length === 0) {
-		return emptyResult;
+		return {
+			...emptyResult,
+			coal,
+			badhole
+		};
 	}
 
 	// Fewer than 3 valid points: return the same defaults as the Python reference
@@ -196,6 +238,8 @@ export function calculateWaterLegCalibration(
 			vshs,
 			depths,
 			customIdx,
+			coal,
+			badhole,
 			validCount: xs.length
 		};
 	}
@@ -240,6 +284,8 @@ export function calculateWaterLegCalibration(
 		vshs,
 		depths,
 		customIdx,
+		coal,
+		badhole,
 		meanM: Number(meanM.toFixed(3)),
 		medianM: Number(medianM.toFixed(3)),
 		slope: Number(slope.toFixed(3)),

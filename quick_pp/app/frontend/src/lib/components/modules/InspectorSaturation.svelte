@@ -23,6 +23,7 @@
 		calculateWaterLegCalibration,
 		resolveDepthToMeters
 	} from '$lib/utils/waterLegCalibration';
+	import { resolveSampleFlags } from '$lib/utils/crossplotFlags';
 	import {
 		CARBONATE_M_MODEL_IDS,
 		EMPIRICAL_M_MODELS,
@@ -185,13 +186,15 @@
 			workbench.lithoParams.model !== 'vsh_bulk' &&
 			workbench.tsParams.useInSaturation &&
 			Boolean(phitSand?.some((value) => Number.isFinite(value)));
+		const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 		const fit = fitBqvCrossplot(
 			useTs ? fillMissingCurve(wellData.curves['RSAND_TS'], rawRt) : rawRt,
 			useTs ? fillMissingCurve(phitSand, rawPhit) : rawPhit,
 			useTs ? fillMissingCurve(wellData.curves['VSH_DIS'], rawVclay) : rawVclay,
 			wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
 			bqvCalibrationSelection.indices,
-			workbench.saturationParams.m
+			workbench.saturationParams.m,
+			sampleFlags
 		);
 		const sp = workbench.saturationParams;
 		const intercept =
@@ -411,6 +414,7 @@
 			[];
 		const vshRaw = wellData.curves['VSHALE'] ?? wellData.curves['VCLAY'] ?? [];
 		const rwCurve = wellData.curves['RW'] ?? [];
+		const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 		return calculateWaterLegCalibration(
 			deptAll,
 			phitRaw,
@@ -420,7 +424,8 @@
 			wellData.visibleIndices,
 			depthDisplay.unit,
 			workbench.saturationParams,
-			(d: number) => wellData.resolveZoneAtDepth(d)
+			(d: number) => wellData.resolveZoneAtDepth(d),
+			sampleFlags
 		);
 	});
 

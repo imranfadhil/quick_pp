@@ -20,6 +20,15 @@
 	} from '$lib/utils/permTransform';
 	import { crossplotGroups, crossplotLabel, resolveCrossplot } from '$lib/utils/crossplots';
 	import {
+		BADHOLE_MARKER,
+		COAL_MARKER,
+		buildBadholeFlagTrace,
+		buildCoalFlagTrace,
+		classifySampleFlag,
+		isFlaggedTraceName,
+		resolveSampleFlags
+	} from '$lib/utils/crossplotFlags';
+	import {
 		spectralCrossplotPoints,
 		spectralPlotNote,
 		spectralYAxisRange
@@ -267,12 +276,7 @@
 					? null
 					: 'No multi-well distribution data. Load wells and run Data & QAQC.';
 			case 'nphi-rhob':
-				return hasTrace(
-					(name) =>
-						name.startsWith('Log Data') ||
-						name.startsWith('Coal Flagged') ||
-						name.startsWith('Badhole Flagged')
-				)
+				return hasTrace((name) => name.startsWith('Log Data') || isFlaggedTraceName(name))
 					? null
 					: 'No paired NPHI and RHOB values in the current selection. Load the curves or adjust the filters.';
 			case 'rhob-pef':
@@ -280,26 +284,34 @@
 					(name) =>
 						name.startsWith('Log Data') ||
 						name.startsWith('Barite / High PEF') ||
-						name.startsWith('Badhole Flagged')
+						isFlaggedTraceName(name)
 				)
 					? null
 					: 'No paired PEF and RHOB values in the current selection. Load a PEF curve or switch to NPHI–RHOB.';
 			case 'mn-plot':
-				return hasTrace((name) => name === 'Log Data (M-N)')
+				return hasTrace((name) => name === 'Log Data (M-N)' || isFlaggedTraceName(name))
 					? null
 					: 'No paired NPHI and RHOB values in the current selection. M-N auto-calculates from RHOB, NPHI and sonic (DTC); load the curves or adjust the filters.';
 			case 'thomas-stieber':
-				return hasTrace((name) => name.startsWith('Log Data'))
+				return hasTrace((name) => name.startsWith('Log Data') || isFlaggedTraceName(name))
 					? null
 					: 'No paired porosity and shale-volume values in the current selection. Calculate them or adjust the filters.';
 			case 'pickett':
-				return hasTrace((name) => name === 'Pickett (Rt vs Φ)')
+				return hasTrace(
+					(name) =>
+						name === 'Pickett (Rt vs Φ)' ||
+						name.startsWith('Hingle (') ||
+						isFlaggedTraceName(name)
+				)
 					? null
 					: 'No valid RT and PHIT pairs in the current selection. Load or calculate the curves, or adjust the filters.';
 			case 'fluid-typing':
 				return hasTrace(
 					(name) =>
-						name?.includes('Pay') || name?.includes('Leg') || name?.includes('Non-Pay')
+						name?.includes('Pay') ||
+						name?.includes('Leg') ||
+						name?.includes('Non-Pay') ||
+						isFlaggedTraceName(name)
 				)
 					? null
 					: 'No valid NPHI and RHOB samples in the current selection. Ensure porosity logs are loaded and saturation is run.';
@@ -308,7 +320,12 @@
 					? null
 					: 'No mud-gas log curves (C1–C3) or ancillary mud-gas peaks in the current selection. Import a mud-gas LAS/CSV log or enter PDF gas peaks under Ancillary → Mud Gas.';
 			case 'bqv':
-				return hasTrace((name) => name === 'Log samples')
+				return hasTrace(
+					(name) =>
+						name === 'Log samples' ||
+						name === 'Other visible samples' ||
+						isFlaggedTraceName(name)
+				)
 					? null
 					: 'No valid RT, porosity and shale-volume samples in the current selection. Check the curves and filters.';
 			case 'sw-comparison':
@@ -316,7 +333,7 @@
 					? null
 					: 'No saturation or shale-volume data in the current selection. Calculate the curves or adjust the filters.';
 			case 'water-leg-m':
-				return hasTrace((name) => name === 'Water-leg samples')
+				return hasTrace((name) => name === 'Water-leg samples' || isFlaggedTraceName(name))
 					? null
 					: 'No valid water-leg samples in the selected interval. Select a 100% water zone or adjust the depth filter.';
 			case 'toc-tracks':
@@ -340,7 +357,7 @@
 			case 'th-k':
 			case 'pef-k':
 			case 'pef-th-k':
-				return hasTrace((name) => name === 'Spectral log samples')
+				return hasTrace((name) => name === 'Spectral log samples' || isFlaggedTraceName(name))
 					? null
 					: 'No valid paired spectral log values in the selection. Check POTA (%), THOR (ppm), PEF and the depth filters; Th/K requires positive K and Th.';
 			case 'grain-density':
@@ -512,7 +529,18 @@
 		const phiKey = useTs && tsPhit !== undefined ? 'PHIT_SAND' : 'PHIT';
 		const params = workbench.saturationParams;
 		const m = params.m;
-		const allFit = fitBqvCrossplot(rtArr, phiArr, vclArr, dept, visibleIndices, m);
+		const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
+		const allRawFit = fitBqvCrossplot(rtArr, phiArr, vclArr, dept, visibleIndices, m);
+		const normalPoints = [];
+		const coalPoints = [];
+		const badholePoints = [];
+		for (const pt of allRawFit.points) {
+			const flag = classifySampleFlag(sampleFlags, pt.index);
+			if (flag === 'coal') coalPoints.push(pt);
+			else if (flag === 'badhole') badholePoints.push(pt);
+			else normalPoints.push(pt);
+		}
+		const allFit = { ...allRawFit, points: normalPoints };
 		const selection = resolveBqvCalibrationIndices(visibleIndices, {
 			mode: params.bqvIntervalMode ?? 'selection',
 			brushedIndices: workbench.brushedDepthIndices,
@@ -523,7 +551,15 @@
 			depths: dept,
 			resolveZoneAtDepth: (d: number) => wellData.resolveZoneAtDepth(d)
 		});
-		const selectedFit = fitBqvCrossplot(rtArr, phiArr, vclArr, dept, selection.indices, m);
+		const selectedFit = fitBqvCrossplot(
+			rtArr,
+			phiArr,
+			vclArr,
+			dept,
+			selection.indices,
+			m,
+			sampleFlags
+		);
 		const defaultReferenceDepth = visibleIndices.reduce(
 			(maxDepth, index) =>
 				Number.isFinite(dept[index]) ? Math.max(maxDepth, dept[index]) : maxDepth,
@@ -552,7 +588,18 @@
 						params.bqvManualIntercept
 					)
 				: anchoredAutoFit;
-		return { allFit, fit, selection, rtKey, phiKey, vclKey, m, referenceRw };
+		return {
+			allFit,
+			coalPoints,
+			badholePoints,
+			fit,
+			selection,
+			rtKey,
+			phiKey,
+			vclKey,
+			m,
+			referenceRw
+		};
 	});
 
 	let bqvPlotSummary = $derived.by(() => {
@@ -560,6 +607,8 @@
 		const depths = points.map((point) => point.depth);
 		return {
 			visibleCount: bqvPlotData.allFit.points.length,
+			coalCount: bqvPlotData.coalPoints.length,
+			badholeCount: bqvPlotData.badholePoints.length,
 			fitCount: points.length,
 			minDepth: depths.length > 0 ? Math.min(...depths) : null,
 			maxDepth: depths.length > 0 ? Math.max(...depths) : null,
@@ -709,26 +758,86 @@
 				},
 				indices
 			);
-			const dispDepths = points.depths.map(toDispDepthOrNull);
+			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
+			const normX: number[] = [];
+			const normY: number[] = [];
+			const normDepths: (number | null)[] = [];
+			const normIdx: number[] = [];
+			const coalX: number[] = [];
+			const coalY: number[] = [];
+			const coalDepths: (number | null)[] = [];
+			const coalIdx: number[] = [];
+			const bhX: number[] = [];
+			const bhY: number[] = [];
+			const bhDepths: (number | null)[] = [];
+			const bhIdx: number[] = [];
+
+			for (let i = 0; i < points.x.length; i++) {
+				const idx = points.customdata[i];
+				const dispD = toDispDepthOrNull(points.depths[i]);
+				const flag = classifySampleFlag(sampleFlags, idx);
+				if (flag === 'coal') {
+					coalX.push(points.x[i]);
+					coalY.push(points.y[i]);
+					coalDepths.push(dispD);
+					coalIdx.push(idx);
+				} else if (flag === 'badhole') {
+					bhX.push(points.x[i]);
+					bhY.push(points.y[i]);
+					bhDepths.push(dispD);
+					bhIdx.push(idx);
+				} else {
+					normX.push(points.x[i]);
+					normY.push(points.y[i]);
+					normDepths.push(dispD);
+					normIdx.push(idx);
+				}
+			}
+
+			const fmtDepthLabel = (depth: number | null) =>
+				depth === null ? 'Depth unavailable' : `Depth: ${fmtNum(depth, 2)} ${dUnit}`;
+
 			traces.push({
 				type: 'scatter',
 				mode: 'markers',
 				name: 'Spectral log samples',
-				x: points.x,
-				y: points.y,
-				customdata: points.customdata,
-				text: dispDepths.map((depth) =>
-					depth === null ? 'Depth unavailable' : `Depth: ${fmtNum(depth, 2)} ${dUnit}`
-				),
+				x: normX,
+				y: normY,
+				customdata: normIdx,
+				text: normDepths.map(fmtDepthLabel),
 				marker: {
 					size: 5.5,
-					color: dispDepths,
+					color: normDepths,
 					colorscale: 'Viridis',
 					opacity: 0.82,
 					colorbar: { title: { text: `Depth (${dUnit})` }, thickness: 10 }
 				},
 				hovertemplate: '%{text}<br>X: %{x:.3g}<br>Y: %{y:.3g}<extra></extra>'
 			});
+
+			if (coalX.length > 0) {
+				traces.push(
+					buildCoalFlagTrace({
+						x: coalX,
+						y: coalY,
+						customdata: coalIdx,
+						text: coalDepths.map(fmtDepthLabel),
+						hovertemplate: 'COAL<br>%{text}<br>X: %{x:.3g}<br>Y: %{y:.3g}<extra></extra>'
+					})
+				);
+			}
+
+			if (bhX.length > 0) {
+				traces.push(
+					buildBadholeFlagTrace({
+						x: bhX,
+						y: bhY,
+						customdata: bhIdx,
+						text: bhDepths.map(fmtDepthLabel),
+						hovertemplate: 'BADHOLE<br>%{text}<br>X: %{x:.3g}<br>Y: %{y:.3g}<extra></extra>'
+					})
+				);
+			}
 			const refX: number[] = [];
 			const refY: number[] = [];
 			const refNames: string[] = [];
@@ -1252,19 +1361,50 @@
 							: 'GR'
 					: workbench.selectedQaqcCurve || 'GR';
 			const raw = wellData.curves[curveName] ?? [];
-			const vals = indices.map((i) => raw[i]).filter((v) => Number.isFinite(v));
+			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
+			const vals: number[] = [];
+			const normalVals: number[] = [];
+			const coalVals: number[] = [];
+			const badholeVals: number[] = [];
+			for (const i of indices) {
+				const v = raw[i];
+				if (!Number.isFinite(v)) continue;
+				vals.push(v);
+				const flag = classifySampleFlag(sampleFlags, i);
+				if (flag === 'coal') coalVals.push(v);
+				else if (flag === 'badhole') badholeVals.push(v);
+				else normalVals.push(v);
+			}
+			const hasFlaggedHist = coalVals.length > 0 || badholeVals.length > 0;
 			const st = wellData.stats[curveName];
 			const oriName = !curveName.endsWith('_ORI') ? `${curveName}_ORI` : null;
 			const oriRaw = oriName ? wellData.curves[oriName] : undefined;
+			let hasOriTrace = false;
+
+			// Align bin edges across good-hole, coal, and badhole traces
+			let sharedBins: { start: number; end: number; size: number } | undefined;
+			if (hasFlaggedHist && vals.length > 1) {
+				let minV = Infinity;
+				let maxV = -Infinity;
+				for (const v of vals) {
+					if (v < minV) minV = v;
+					if (v > maxV) maxV = v;
+				}
+				if (Number.isFinite(minV) && Number.isFinite(maxV) && maxV > minV) {
+					const step = (maxV - minV) / 40;
+					sharedBins = { start: minV, end: maxV + step * 1e-6, size: step };
+				}
+			}
 
 			if (oriRaw && oriRaw.length > 0) {
 				const oriVals = indices.map((i) => oriRaw[i]).filter((v) => Number.isFinite(v));
 				if (oriVals.length > 0) {
+					hasOriTrace = true;
 					traces.push({
 						type: 'histogram',
 						name: `${oriName} (Original)`,
 						x: oriVals,
-						nbinsx: 40,
+						...(sharedBins ? { xbins: sharedBins } : { nbinsx: 40 }),
 						marker: {
 							color: 'rgba(148, 163, 184, 0.45)',
 							line: { color: '#64748B', width: 1 }
@@ -1274,16 +1414,58 @@
 				}
 			}
 
-			traces.push({
-				type: 'histogram',
-				name: curveName,
-				x: vals,
-				nbinsx: 40,
-				marker: {
-					color: 'rgba(37, 99, 235, 0.7)',
-					line: { color: '#1D4ED8', width: 1 }
+			if (hasFlaggedHist) {
+				if (normalVals.length > 0) {
+					traces.push({
+						type: 'histogram',
+						name: `${curveName} (Good Hole)`,
+						x: normalVals,
+						...(sharedBins ? { xbins: sharedBins } : { nbinsx: 40 }),
+						marker: {
+							color: 'rgba(37, 99, 235, 0.7)',
+							line: { color: '#1D4ED8', width: 1 }
+						}
+					});
 				}
-			});
+				if (badholeVals.length > 0) {
+					traces.push({
+						type: 'histogram',
+						name: `Badhole Flagged (${badholeVals.length})`,
+						x: badholeVals,
+						...(sharedBins ? { xbins: sharedBins } : { nbinsx: 40 }),
+						marker: {
+							color: 'rgba(220, 38, 38, 0.65)',
+							line: { color: '#B91C1C', width: 1 }
+						}
+					});
+				}
+				if (coalVals.length > 0) {
+					traces.push({
+						type: 'histogram',
+						name: `Coal Flagged (${coalVals.length})`,
+						x: coalVals,
+						...(sharedBins ? { xbins: sharedBins } : { nbinsx: 40 }),
+						marker: {
+							color: 'rgba(30, 41, 59, 0.85)',
+							line: { color: '#0F172A', width: 1 }
+						}
+					});
+				}
+				if (!hasOriTrace) {
+					baseLayout.barmode = 'stack';
+				}
+			} else {
+				traces.push({
+					type: 'histogram',
+					name: curveName,
+					x: vals,
+					nbinsx: 40,
+					marker: {
+						color: 'rgba(37, 99, 235, 0.7)',
+						line: { color: '#1D4ED8', width: 1 }
+					}
+				});
+			}
 
 			if (st) {
 				for (const [label, val, col] of [
@@ -1771,12 +1953,7 @@
 				workbench.envCorrParams.useEnvCorrected && hasFiniteCurve(wellData.curves['GR_ENV_CORR'])
 					? wellData.curves['GR_ENV_CORR']!
 					: (wellData.curves['GR'] ?? []);
-			const coalFlagArr = wellData.curves['COAL_FLAG'] ?? wellData.curves['VCOAL'] ?? [];
-			const badholeFlagArr =
-				wellData.curves['BADHOLE'] ??
-				wellData.curves['BAD_HOLE'] ??
-				wellData.curves['BAD_HOLE_FLAG'] ??
-				[];
+			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 
 			const xs: number[] = [];
 			const ys: number[] = [];
@@ -1790,29 +1967,17 @@
 			const badholeIdx: number[] = [];
 			let minRhob = 1.85;
 
-			const hasManualCoalOverride =
-				!workbench.lithoParams.bypassManualOverrides &&
-				(workbench.lithoParams.manualOverrides ?? []).some(
-					(o) => o.enabled !== false && o.coalMode === 'flag'
-				);
-			const showCoalFlags = workbench.lithoParams.enableCoalFlagging || hasManualCoalOverride;
-
 			for (const idx of indices) {
 				const x = nphiArr[idx];
 				const y = rhobArr[idx];
 				if (typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y)) {
 					if (y < minRhob && y > 0.8) minRhob = y;
-					const isCoal =
-						showCoalFlags &&
-						Number.isFinite(coalFlagArr[idx]) &&
-						coalFlagArr[idx] >= 0.5;
-					const isBadhole =
-						Number.isFinite(badholeFlagArr[idx]) && badholeFlagArr[idx] >= 0.5;
-					if (isCoal) {
+					const flag = classifySampleFlag(sampleFlags, idx);
+					if (flag === 'coal') {
 						coalXs.push(x);
 						coalYs.push(y);
 						coalIdx.push(idx);
-					} else if (isBadhole) {
+					} else if (flag === 'badhole') {
 						badholeXs.push(x);
 						badholeYs.push(y);
 						badholeIdx.push(idx);
@@ -1849,41 +2014,25 @@
 			});
 
 			if (coalXs.length > 0) {
-				traces.push({
-					type: 'scatter',
-					mode: 'markers',
-					name: `Coal Flagged (${coalXs.length})`,
-					x: coalXs,
-					y: coalYs,
-					customdata: coalIdx,
-					marker: {
-						size: 6.5,
-						color: '#1E293B',
-						symbol: 'square',
-						opacity: 0.9,
-						line: { color: '#0F172A', width: 1 }
-					},
-					hovertemplate: 'COAL<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
-				});
+				traces.push(
+					buildCoalFlagTrace({
+						x: coalXs,
+						y: coalYs,
+						customdata: coalIdx,
+						hovertemplate: 'COAL<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
+					})
+				);
 			}
 
 			if (badholeXs.length > 0) {
-				traces.push({
-					type: 'scatter',
-					mode: 'markers',
-					name: `Badhole Flagged (${badholeXs.length})`,
-					x: badholeXs,
-					y: badholeYs,
-					customdata: badholeIdx,
-					marker: {
-						size: 6.5,
-						color: 'rgba(220, 38, 38, 0.25)',
-						symbol: 'circle',
-						opacity: 0.9,
-						line: { color: '#DC2626', width: 1.5 }
-					},
-					hovertemplate: 'BADHOLE<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
-				});
+				traces.push(
+					buildBadholeFlagTrace({
+						x: badholeXs,
+						y: badholeYs,
+						customdata: badholeIdx,
+						hovertemplate: 'BADHOLE<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
+					})
+				);
 			}
 
 			// Show pre-correction HC-flagged or Den-corrected baseline points when Log Correction is active
@@ -2159,11 +2308,7 @@
 					? wellData.curves['RHOB_HC']
 					: (wellData.curves['RHOB'] ?? []);
 			const grArr = wellData.curves['GR'] ?? [];
-			const badholeFlagArr =
-				wellData.curves['BADHOLE'] ??
-				wellData.curves['BAD_HOLE'] ??
-				wellData.curves['BAD_HOLE_FLAG'] ??
-				[];
+			const sampleFlags = resolveSampleFlags(wellData.curves, lp);
 
 			const xs: number[] = [];
 			const ys: number[] = [];
@@ -2171,8 +2316,13 @@
 			const customIdx: number[] = [];
 			const bariteXs: number[] = [];
 			const bariteYs: number[] = [];
+			const bariteIdx: number[] = [];
+			const coalXs: number[] = [];
+			const coalYs: number[] = [];
+			const coalIdx: number[] = [];
 			const badholeXs: number[] = [];
 			const badholeYs: number[] = [];
+			const badholeIdx: number[] = [];
 			let minRhob = 1.9;
 			let maxX = useU ? 16 : 8;
 
@@ -2183,13 +2333,19 @@
 				const x = useU ? pef * rhob : pef;
 				if (rhob < minRhob && rhob > 0.8) minRhob = rhob;
 				if (x > maxX && x < (useU ? 35 : 15)) maxX = x;
-				const isBadhole = Number.isFinite(badholeFlagArr[idx]) && badholeFlagArr[idx] >= 0.5;
-				if (pef > 10.0) {
+				const flag = classifySampleFlag(sampleFlags, idx);
+				if (flag === 'coal') {
+					coalXs.push(x);
+					coalYs.push(rhob);
+					coalIdx.push(idx);
+				} else if (pef > 10.0) {
 					bariteXs.push(x);
 					bariteYs.push(rhob);
-				} else if (isBadhole) {
+					bariteIdx.push(idx);
+				} else if (flag === 'badhole') {
 					badholeXs.push(x);
 					badholeYs.push(rhob);
+					badholeIdx.push(idx);
 				} else {
 					xs.push(x);
 					ys.push(rhob);
@@ -2217,15 +2373,28 @@
 				hovertemplate: `${useU ? 'U' : 'PEF'}=%{x:.2f}, RHOB=%{y:.3f} g/cc<extra></extra>`
 			});
 
+			if (coalXs.length > 0) {
+				traces.push(
+					buildCoalFlagTrace({
+						type: 'scattergl',
+						x: coalXs,
+						y: coalYs,
+						customdata: coalIdx,
+						hovertemplate: `COAL<br>${useU ? 'U' : 'PEF'}=%{x:.2f}, RHOB=%{y:.3f} g/cc<extra></extra>`
+					})
+				);
+			}
+
 			if (badholeXs.length > 0) {
-				traces.push({
-					type: 'scattergl',
-					mode: 'markers',
-					name: `Badhole Flagged (${badholeXs.length})`,
-					x: badholeXs,
-					y: badholeYs,
-					marker: { size: 5.5, color: '#DC2626', symbol: 'x', opacity: 0.65 }
-				});
+				traces.push(
+					buildBadholeFlagTrace({
+						type: 'scattergl',
+						x: badholeXs,
+						y: badholeYs,
+						customdata: badholeIdx,
+						hovertemplate: `BADHOLE<br>${useU ? 'U' : 'PEF'}=%{x:.2f}, RHOB=%{y:.3f} g/cc<extra></extra>`
+					})
+				);
 			}
 
 			if (bariteXs.length > 0) {
@@ -2235,7 +2404,9 @@
 					name: `Barite / High PEF > 10 (${bariteXs.length})`,
 					x: bariteXs,
 					y: bariteYs,
-					marker: { size: 6, color: '#D97706', symbol: 'triangle-up', opacity: 0.85 }
+					customdata: bariteIdx,
+					marker: { size: 6, color: '#D97706', symbol: 'triangle-up', opacity: 0.85 },
+					hovertemplate: `Barite / High PEF<br>${useU ? 'U' : 'PEF'}=%{x:.2f}, RHOB=%{y:.3f} g/cc<extra></extra>`
 				});
 			}
 
@@ -2307,11 +2478,18 @@
 			const vshTsArr = wellData.curves['VSH_TS'];
 			const vclayArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
 			const grArr = wellData.curves['GR'] ?? [];
+			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 
 			const xs: number[] = [];
 			const ys: number[] = [];
 			const colors: number[] = [];
 			const customIdx: number[] = [];
+			const coalXs: number[] = [];
+			const coalYs: number[] = [];
+			const coalIdx: number[] = [];
+			const badholeXs: number[] = [];
+			const badholeYs: number[] = [];
+			const badholeIdx: number[] = [];
 
 			let maxBulkVclay = 0;
 			for (const idx of indices) {
@@ -2332,10 +2510,21 @@
 					}
 				}
 				if (Number.isFinite(vsh) && Number.isFinite(phi)) {
-					xs.push(vsh);
-					ys.push(phi);
-					colors.push(Number.isFinite(grArr[idx]) ? grArr[idx] : vsh * 150);
-					customIdx.push(idx);
+					const flag = classifySampleFlag(sampleFlags, idx);
+					if (flag === 'coal') {
+						coalXs.push(vsh);
+						coalYs.push(phi);
+						coalIdx.push(idx);
+					} else if (flag === 'badhole') {
+						badholeXs.push(vsh);
+						badholeYs.push(phi);
+						badholeIdx.push(idx);
+					} else {
+						xs.push(vsh);
+						ys.push(phi);
+						colors.push(Number.isFinite(grArr[idx]) ? grArr[idx] : vsh * 150);
+						customIdx.push(idx);
+					}
 				}
 			}
 
@@ -2360,6 +2549,28 @@
 				},
 				hovertemplate: 'Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
 			});
+
+			if (coalXs.length > 0) {
+				traces.push(
+					buildCoalFlagTrace({
+						x: coalXs,
+						y: coalYs,
+						customdata: coalIdx,
+						hovertemplate: 'COAL<br>Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
+					})
+				);
+			}
+
+			if (badholeXs.length > 0) {
+				traces.push(
+					buildBadholeFlagTrace({
+						x: badholeXs,
+						y: badholeYs,
+						customdata: badholeIdx,
+						hovertemplate: 'BADHOLE<br>Vsh: %{x:.3f} v/v<br>PHIT: %{y:.3f} v/v<extra></extra>'
+					})
+				);
+			}
 
 			const phiSand = workbench.tsParams.drySandPoro;
 			const phiShale = workbench.tsParams.dryShalePoro;
@@ -4688,10 +4899,17 @@
 				const permArr = wellData.curves['PERM'] ?? [];
 				const cporeArr = wellData.curves['CPORE'] ?? [];
 				const cpermArr = wellData.curves['CPERM'] ?? [];
+				const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 
 				const lx: number[] = [];
 				const ly: number[] = [];
 				const lIdx: number[] = [];
+				const coalLx: number[] = [];
+				const coalLy: number[] = [];
+				const coalLIdx: number[] = [];
+				const bhLx: number[] = [];
+				const bhLy: number[] = [];
+				const bhLIdx: number[] = [];
 				const cx: number[] = [];
 				const cy: number[] = [];
 				const cIdx: number[] = [];
@@ -4700,9 +4918,20 @@
 					const p = logPhiArr[idx];
 					const k = permArr[idx];
 					if (Number.isFinite(p) && Number.isFinite(k) && k > 0) {
-						lx.push(p);
-						ly.push(k);
-						lIdx.push(idx);
+						const flag = classifySampleFlag(sampleFlags, idx);
+						if (flag === 'coal') {
+							coalLx.push(p);
+							coalLy.push(k);
+							coalLIdx.push(idx);
+						} else if (flag === 'badhole') {
+							bhLx.push(p);
+							bhLy.push(k);
+							bhLIdx.push(idx);
+						} else {
+							lx.push(p);
+							ly.push(k);
+							lIdx.push(idx);
+						}
 					}
 					const cp = cporeArr[idx];
 					const ck = cpermArr[idx];
@@ -4730,6 +4959,26 @@
 						customdata: lIdx,
 						marker: { size: 5, color: PETRO_COLORS.perm, opacity: 0.7 }
 					});
+				}
+				if (coalLx.length > 0 && mwPrecomputeSource !== 'core') {
+					traces.push(
+						buildCoalFlagTrace({
+							x: coalLx,
+							y: coalLy,
+							customdata: coalLIdx,
+							hovertemplate: `COAL<br>${fallbackLogPoroLbl}: %{x:.3f} v/v<br>PERM: %{y:.2f} mD<extra></extra>`
+						})
+					);
+				}
+				if (bhLx.length > 0 && mwPrecomputeSource !== 'core') {
+					traces.push(
+						buildBadholeFlagTrace({
+							x: bhLx,
+							y: bhLy,
+							customdata: bhLIdx,
+							hovertemplate: `BADHOLE<br>${fallbackLogPoroLbl}: %{x:.3f} v/v<br>PERM: %{y:.2f} mD<extra></extra>`
+						})
+					);
 				}
 				if (cx.length > 0 && mwPrecomputeSource !== 'log') {
 					traces.push({
@@ -6777,6 +7026,7 @@
 			const phitRaw = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
 			const rwCurve = wellData.curves['RW'] ?? [];
 
+			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 			const calib = calculateWaterLegCalibration(
 				deptAll,
 				phitRaw,
@@ -6786,9 +7036,11 @@
 				indices,
 				depthDisplay.unit,
 				sp,
-				(d: number) => wellData.resolveZoneAtDepth(d)
+				(d: number) => wellData.resolveZoneAtDepth(d),
+				sampleFlags
 			);
-			const { xs, ys, vshs, depths, customIdx, meanM, slope, intercept, r2 } = calib;
+			const { xs, ys, vshs, depths, customIdx, coal, badhole, meanM, slope, intercept, r2 } =
+				calib;
 
 			if (calib.validCount > 0) {
 				sp.waterLegCalibratedM = calib.meanM;
@@ -6825,6 +7077,36 @@
 				},
 				hovertemplate: '%{text}<extra></extra>'
 			});
+
+			if (coal.xs.length > 0) {
+				traces.push(
+					buildCoalFlagTrace({
+						x: coal.xs,
+						y: coal.ys,
+						customdata: coal.customIdx,
+						text: coal.depths.map(
+							(d, i) =>
+								`COAL (excluded from fit)<br>Depth: ${toDispDepth(d).toFixed(2)} ${dUnit}<br>Φ: ${coal.xs[i].toFixed(3)}<br>m: ${coal.ys[i].toFixed(2)}<br>Vsh: ${coal.vshs[i].toFixed(2)}`
+						),
+						hovertemplate: '%{text}<extra></extra>'
+					})
+				);
+			}
+
+			if (badhole.xs.length > 0) {
+				traces.push(
+					buildBadholeFlagTrace({
+						x: badhole.xs,
+						y: badhole.ys,
+						customdata: badhole.customIdx,
+						text: badhole.depths.map(
+							(d, i) =>
+								`BADHOLE (excluded from fit)<br>Depth: ${toDispDepth(d).toFixed(2)} ${dUnit}<br>Φ: ${badhole.xs[i].toFixed(3)}<br>m: ${badhole.ys[i].toFixed(2)}<br>Vsh: ${badhole.vshs[i].toFixed(2)}`
+						),
+						hovertemplate: '%{text}<extra></extra>'
+					})
+				);
+			}
 
 			// 2. Linear Regression Fit
 			if (xs.length >= 3) {
@@ -6933,8 +7215,10 @@
 		}
 
 		if (effectiveMode === 'bqv') {
-			const { allFit, fit, selection, rtKey, phiKey, vclKey, m } = bqvPlotData;
+			const { allFit, coalPoints, badholePoints, fit, selection, rtKey, phiKey, vclKey, m } =
+				bqvPlotData;
 			const isSubset = selection.source !== 'all';
+			const hasFlagged = coalPoints.length > 0 || badholePoints.length > 0;
 			const xs = allFit.points.map((point) => point.x);
 			const ys = allFit.points.map((point) => point.y);
 			const depths = allFit.points.map((point) => point.depth);
@@ -6944,7 +7228,7 @@
 				type: 'scatter',
 				mode: 'markers',
 				name: isSubset ? 'Other visible samples' : 'Log samples',
-				showlegend: false,
+				showlegend: hasFlagged,
 				x: xs,
 				y: ys,
 				customdata: customIdx,
@@ -6965,7 +7249,7 @@
 					type: 'scatter',
 					mode: 'markers',
 					name: selection.label,
-					showlegend: false,
+					showlegend: hasFlagged,
 					x: fit.points.map((point) => point.x),
 					y: fit.points.map((point) => point.y),
 					customdata: fit.points.map((point) => point.index),
@@ -6980,6 +7264,34 @@
 						`${selection.label}<br>Depth: %{text:.2f} ${dUnit}<br>${vclKey}/${phiKey}: %{x:.4f}<br>` +
 						`1/(${rtKey}·${phiKey}<sup>${m}</sup>): %{y:.4f} 1/ohm·m<extra></extra>`
 				});
+			}
+
+			if (coalPoints.length > 0) {
+				traces.push(
+					buildCoalFlagTrace({
+						x: coalPoints.map((p) => p.x),
+						y: coalPoints.map((p) => p.y),
+						customdata: coalPoints.map((p) => p.index),
+						text: coalPoints.map((p) => toDispDepth(p.depth)),
+						hovertemplate:
+							`COAL (excluded from fit)<br>Depth: %{text:.2f} ${dUnit}<br>${vclKey}/${phiKey}: %{x:.4f}<br>` +
+							`1/(${rtKey}·${phiKey}<sup>${m}</sup>): %{y:.4f} 1/ohm·m<extra></extra>`
+					})
+				);
+			}
+
+			if (badholePoints.length > 0) {
+				traces.push(
+					buildBadholeFlagTrace({
+						x: badholePoints.map((p) => p.x),
+						y: badholePoints.map((p) => p.y),
+						customdata: badholePoints.map((p) => p.index),
+						text: badholePoints.map((p) => toDispDepth(p.depth)),
+						hovertemplate:
+							`BADHOLE (excluded from fit)<br>Depth: %{text:.2f} ${dUnit}<br>${vclKey}/${phiKey}: %{x:.4f}<br>` +
+							`1/(${rtKey}·${phiKey}<sup>${m}</sup>): %{y:.4f} 1/ohm·m<extra></extra>`
+					})
+				);
 			}
 
 			if (fit.slope !== null && fit.intercept !== null) {
@@ -7005,8 +7317,8 @@
 				});
 			}
 
-			baseLayout.showlegend = false;
-			baseLayout.margin.t = 10;
+			baseLayout.showlegend = hasFlagged;
+			baseLayout.margin.t = hasFlagged ? 32 : 10;
 			baseLayout.xaxis.title = { text: `${vclKey} / ${phiKey} (v/v)` };
 			baseLayout.xaxis.range = [0, 5];
 			baseLayout.yaxis.title = {
@@ -7063,10 +7375,18 @@
 				return Math.min(Math.max(dtc, 40), 220);
 			};
 
+			const sampleFlags = resolveSampleFlags(wellData.curves, lp);
+
 			const xs: number[] = [];
 			const ys: number[] = [];
 			const cols: number[] = [];
 			const customIdx: number[] = [];
+			const coalXs: number[] = [];
+			const coalYs: number[] = [];
+			const coalIdx: number[] = [];
+			const badholeXs: number[] = [];
+			const badholeYs: number[] = [];
+			const badholeIdx: number[] = [];
 			let sonicMeasured = 0;
 			let total = 0;
 
@@ -7088,10 +7408,21 @@
 				m = Math.min(Math.max(m, -0.5), 2.0);
 				n = Math.min(Math.max(n, -0.5), 2.0);
 
-				xs.push(n);
-				ys.push(m);
-				cols.push(Number.isFinite(vclArr[idx]) ? vclArr[idx] : 0.2);
-				customIdx.push(idx);
+				const flag = classifySampleFlag(sampleFlags, idx);
+				if (flag === 'coal') {
+					coalXs.push(n);
+					coalYs.push(m);
+					coalIdx.push(idx);
+				} else if (flag === 'badhole') {
+					badholeXs.push(n);
+					badholeYs.push(m);
+					badholeIdx.push(idx);
+				} else {
+					xs.push(n);
+					ys.push(m);
+					cols.push(Number.isFinite(vclArr[idx]) ? vclArr[idx] : 0.2);
+					customIdx.push(idx);
+				}
 			}
 
 			traces.push({
@@ -7116,6 +7447,28 @@
 				},
 				hovertemplate: 'N: %{x:.3f}<br>M: %{y:.3f}<extra></extra>'
 			});
+
+			if (coalXs.length > 0) {
+				traces.push(
+					buildCoalFlagTrace({
+						x: coalXs,
+						y: coalYs,
+						customdata: coalIdx,
+						hovertemplate: 'COAL<br>N: %{x:.3f}<br>M: %{y:.3f}<extra></extra>'
+					})
+				);
+			}
+
+			if (badholeXs.length > 0) {
+				traces.push(
+					buildBadholeFlagTrace({
+						x: badholeXs,
+						y: badholeYs,
+						customdata: badholeIdx,
+						hovertemplate: 'BADHOLE<br>N: %{x:.3f}<br>M: %{y:.3f}<extra></extra>'
+					})
+				);
+			}
 
 			// Mineral identification endpoints, derived from canonical matrix
 			// properties (rho_ma, NPHI_ma, DT_ma) so they track the selected mud
@@ -7190,6 +7543,7 @@
 			const colorCurve = wellData.curves['VCLAY'] !== undefined ? 'VCLAY' : 'GR';
 			const vclArr = wellData.curves['VCLAY'] ?? wellData.curves['GR'] ?? [];
 			const sp = workbench.saturationParams;
+			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 
 			if (pickettView === 'hingle') {
 				const activeYAxis: HingleYAxis =
@@ -7218,6 +7572,14 @@
 				const cols: number[] = [];
 				const customIdx: number[] = [];
 				const hoverRt: string[] = [];
+				const coalXs: number[] = [];
+				const coalYs: number[] = [];
+				const coalIdx: number[] = [];
+				const coalHover: string[] = [];
+				const badholeXs: number[] = [];
+				const badholeYs: number[] = [];
+				const badholeIdx: number[] = [];
+				const badholeHover: string[] = [];
 
 				for (const idx of indices) {
 					const rt = rtArr[idx];
@@ -7230,11 +7592,25 @@
 					) {
 						const hx = hingleX(rt, mEff);
 						if (!Number.isFinite(hx)) continue;
-						xs.push(hx);
-						ys.push(yv);
-						cols.push(Number.isFinite(vclArr[idx]) ? vclArr[idx] : 0.2);
-						customIdx.push(idx);
-						hoverRt.push(`Rt: ${rt.toFixed(2)} ohm.m (Rt^-1/m: ${hx.toFixed(3)})`);
+						const rtInfo = `Rt: ${rt.toFixed(2)} ohm.m (Rt^-1/m: ${hx.toFixed(3)})`;
+						const flag = classifySampleFlag(sampleFlags, idx);
+						if (flag === 'coal') {
+							coalXs.push(hx);
+							coalYs.push(yv);
+							coalIdx.push(idx);
+							coalHover.push(rtInfo);
+						} else if (flag === 'badhole') {
+							badholeXs.push(hx);
+							badholeYs.push(yv);
+							badholeIdx.push(idx);
+							badholeHover.push(rtInfo);
+						} else {
+							xs.push(hx);
+							ys.push(yv);
+							cols.push(Number.isFinite(vclArr[idx]) ? vclArr[idx] : 0.2);
+							customIdx.push(idx);
+							hoverRt.push(rtInfo);
+						}
 					}
 				}
 
@@ -7262,6 +7638,30 @@
 					},
 					hovertemplate: `%{text}<br>${activeYAxis}: %{y${yFmt}} ${spec.unit}<extra></extra>`
 				});
+
+				if (coalXs.length > 0) {
+					traces.push(
+						buildCoalFlagTrace({
+							x: coalXs,
+							y: coalYs,
+							customdata: coalIdx,
+							text: coalHover,
+							hovertemplate: `COAL<br>%{text}<br>${activeYAxis}: %{y${yFmt}} ${spec.unit}<extra></extra>`
+						})
+					);
+				}
+
+				if (badholeXs.length > 0) {
+					traces.push(
+						buildBadholeFlagTrace({
+							x: badholeXs,
+							y: badholeYs,
+							customdata: badholeIdx,
+							text: badholeHover,
+							hovertemplate: `BADHOLE<br>%{text}<br>${activeYAxis}: %{y${yFmt}} ${spec.unit}<extra></extra>`
+						})
+					);
+				}
 
 				// Archie Iso-Saturation rays fanning linearly from (0, matrixVal)
 				for (const [sw, label, col] of [
@@ -7306,7 +7706,9 @@
 					});
 				}
 
-				const xMax = computeHingleXMax(xs, sp.a, mEff, sp.rwPickett);
+				const allXs = [...xs, ...coalXs, ...badholeXs];
+				const allYs = [...ys, ...coalYs, ...badholeYs];
+				const xMax = computeHingleXMax(xs.length ? xs : allXs, sp.a, mEff, sp.rwPickett);
 				const ticks = buildHingleRtTicks(xMax, mEff);
 				baseLayout.xaxis.title = {
 					text: `True Resistivity Rt (ohm.m) · linear in Rt^(-1/m), m=${mEff.toFixed(2)}`
@@ -7320,20 +7722,20 @@
 				baseLayout.yaxis.title = { text: spec.yTitle };
 				baseLayout.yaxis.type = 'linear';
 				if (activeYAxis === 'RHOB') {
-					const dataMin = ys.length ? Math.min(...ys) : 1.95;
-					const dataMax = ys.length ? Math.max(...ys) : 2.9;
+					const dataMin = allYs.length ? Math.min(...allYs) : 1.95;
+					const dataMax = allYs.length ? Math.max(...allYs) : 2.9;
 					const yTop = Math.min(dataMin - 0.05, matrixVal - 0.4 * Math.abs(fluidVal - matrixVal));
 					const yBot = Math.max(dataMax + 0.05, matrixVal + 0.15);
 					// Inverted Y-axis so porosity increases upward (standard Hingle convention)
 					baseLayout.yaxis.range = [yBot, yTop];
 				} else if (activeYAxis === 'DTC') {
-					const dataMin = ys.length ? Math.min(...ys) : 45;
-					const dataMax = ys.length ? Math.max(...ys) : 125;
+					const dataMin = allYs.length ? Math.min(...allYs) : 45;
+					const dataMax = allYs.length ? Math.max(...allYs) : 125;
 					const yBot = Math.min(dataMin - 5, matrixVal - 5);
 					const yTop = Math.max(dataMax + 5, matrixVal + 0.4 * (fluidVal - matrixVal));
 					baseLayout.yaxis.range = [yBot, yTop];
 				} else {
-					const dataMax = ys.length ? Math.max(...ys) : 0.35;
+					const dataMax = allYs.length ? Math.max(...allYs) : 0.35;
 					baseLayout.yaxis.range = [0, Math.min(Math.max(dataMax * 1.1, 0.4), 1.0)];
 				}
 				return { traces, layout: baseLayout };
@@ -7344,15 +7746,32 @@
 			const ys: number[] = [];
 			const cols: number[] = [];
 			const customIdx: number[] = [];
+			const coalXs: number[] = [];
+			const coalYs: number[] = [];
+			const coalIdx: number[] = [];
+			const badholeXs: number[] = [];
+			const badholeYs: number[] = [];
+			const badholeIdx: number[] = [];
 
 			for (const idx of indices) {
 				const rt = rtArr[idx];
 				const phi = phiArr[idx];
 				if (Number.isFinite(rt) && rt > 0 && Number.isFinite(phi) && phi > 0.005) {
-					xs.push(rt);
-					ys.push(phi);
-					cols.push(Number.isFinite(vclArr[idx]) ? vclArr[idx] : 0.2);
-					customIdx.push(idx);
+					const flag = classifySampleFlag(sampleFlags, idx);
+					if (flag === 'coal') {
+						coalXs.push(rt);
+						coalYs.push(phi);
+						coalIdx.push(idx);
+					} else if (flag === 'badhole') {
+						badholeXs.push(rt);
+						badholeYs.push(phi);
+						badholeIdx.push(idx);
+					} else {
+						xs.push(rt);
+						ys.push(phi);
+						cols.push(Number.isFinite(vclArr[idx]) ? vclArr[idx] : 0.2);
+						customIdx.push(idx);
+					}
 				}
 			}
 
@@ -7378,6 +7797,28 @@
 				},
 				hovertemplate: 'Rt: %{x:.2f} ohm.m<br>Φ: %{y:.3f} v/v<extra></extra>'
 			});
+
+			if (coalXs.length > 0) {
+				traces.push(
+					buildCoalFlagTrace({
+						x: coalXs,
+						y: coalYs,
+						customdata: coalIdx,
+						hovertemplate: 'COAL<br>Rt: %{x:.2f} ohm.m<br>Φ: %{y:.3f} v/v<extra></extra>'
+					})
+				);
+			}
+
+			if (badholeXs.length > 0) {
+				traces.push(
+					buildBadholeFlagTrace({
+						x: badholeXs,
+						y: badholeYs,
+						customdata: badholeIdx,
+						hovertemplate: 'BADHOLE<br>Rt: %{x:.2f} ohm.m<br>Φ: %{y:.3f} v/v<extra></extra>'
+					})
+				);
+			}
 
 			// Archie Iso-Saturation lines (Sw = 100%, 50%, 20%): Rt = (a * Rw) / (Sw^n * phi^m)
 			const phiLine = [0.02, 0.4];
@@ -7424,6 +7865,8 @@
 			const vshCutoff = workbench.saturationParams.vshCutoff ?? 0.5;
 			const swPayCutoff = workbench.saturationParams.swPayCutoff ?? 0.65;
 
+			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
+
 			const gasXs: number[] = [],
 				gasYs: number[] = [],
 				gasCustom: number[] = [];
@@ -7439,11 +7882,32 @@
 			const otherXs: number[] = [],
 				otherYs: number[] = [],
 				otherCustom: number[] = [];
+			const coalXs: number[] = [],
+				coalYs: number[] = [],
+				coalCustom: number[] = [];
+			const badholeXs: number[] = [],
+				badholeYs: number[] = [],
+				badholeCustom: number[] = [];
+			let minRhob = 1.8;
 
 			for (const idx of indices) {
 				const x = nphiArr[idx];
 				const y = rhobArr[idx];
 				if (Number.isFinite(x) && Number.isFinite(y)) {
+					if (y < minRhob && y > 0.8) minRhob = y;
+					const flag = classifySampleFlag(sampleFlags, idx);
+					if (flag === 'coal') {
+						coalXs.push(x);
+						coalYs.push(y);
+						coalCustom.push(idx);
+						continue;
+					}
+					if (flag === 'badhole') {
+						badholeXs.push(x);
+						badholeYs.push(y);
+						badholeCustom.push(idx);
+						continue;
+					}
 					const ftStr = String(fluidTypeArr[idx] ?? '');
 					if (gasFlag[idx] === 1 || ftStr === 'GAS') {
 						gasXs.push(x);
@@ -7545,6 +8009,26 @@
 						'Non-Pay<br>NPHI: %{x:.3f} v/v<br>RHOB: %{y:.3f} g/cc<extra></extra>'
 				});
 			}
+			if (coalXs.length > 0) {
+				traces.push(
+					buildCoalFlagTrace({
+						x: coalXs,
+						y: coalYs,
+						customdata: coalCustom,
+						hovertemplate: 'COAL<br>NPHI: %{x:.3f} v/v<br>RHOB: %{y:.3f} g/cc<extra></extra>'
+					})
+				);
+			}
+			if (badholeXs.length > 0) {
+				traces.push(
+					buildBadholeFlagTrace({
+						x: badholeXs,
+						y: badholeYs,
+						customdata: badholeCustom,
+						hovertemplate: 'BADHOLE<br>NPHI: %{x:.3f} v/v<br>RHOB: %{y:.3f} g/cc<extra></extra>'
+					})
+				);
+			}
 
 			// Clean Sandstone Reference Matrix Line (rho_ma = 2.65, rho_fl = 1.0)
 			const refNphi = [-0.05, 0.4];
@@ -7561,7 +8045,7 @@
 			baseLayout.xaxis.title = { text: 'Neutron Porosity NPHI (v/v)' };
 			baseLayout.xaxis.range = [-0.05, 0.5];
 			baseLayout.yaxis.title = { text: 'Bulk Density RHOB (g/cc)' };
-			baseLayout.yaxis.range = [3.0, 1.8]; // Inverted bulk density standard in petrophysics
+			baseLayout.yaxis.range = [3.0, Math.min(1.8, Math.max(1.0, minRhob - 0.1))]; // Inverted bulk density standard in petrophysics
 			return { traces, layout: baseLayout };
 		}
 
@@ -8923,6 +9407,65 @@
 			const permRows = cc.rows.filter(
 				(r) => r.CPERM !== null && r.PERM !== null && r.LOG10_ERR_PERM !== null
 			);
+			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
+			const coreFlagSuffix = (logIndex: number) => {
+				const f = classifySampleFlag(sampleFlags, logIndex);
+				return f === 'badhole' ? ' · ⚠ BADHOLE log depth' : f === 'coal' ? ' · COAL log depth' : '';
+			};
+			let coreBhLegendShown = false;
+			let coreCoalLegendShown = false;
+			const pushCoreFlagHalos = (
+				rows: typeof poroRows,
+				getX: (r: (typeof poroRows)[number]) => number,
+				getY: (r: (typeof poroRows)[number]) => number,
+				xAxis: string,
+				yAxis: string
+			) => {
+				const bhRows = rows.filter((r) => classifySampleFlag(sampleFlags, r.logIndex) === 'badhole');
+				const coalRows = rows.filter((r) => classifySampleFlag(sampleFlags, r.logIndex) === 'coal');
+				if (bhRows.length > 0) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `Badhole Log Depth (${bhRows.length})`,
+						legendgroup: 'core-badhole',
+						showlegend: !coreBhLegendShown,
+						x: bhRows.map(getX),
+						y: bhRows.map(getY),
+						xaxis: xAxis,
+						yaxis: yAxis,
+						hoverinfo: 'skip',
+						marker: {
+							size: 11.5,
+							color: 'rgba(220, 38, 38, 0.12)',
+							symbol: 'circle-open',
+							line: { color: '#DC2626', width: 2 }
+						}
+					});
+					coreBhLegendShown = true;
+				}
+				if (coalRows.length > 0) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `Coal Log Depth (${coalRows.length})`,
+						legendgroup: 'core-coal',
+						showlegend: !coreCoalLegendShown,
+						x: coalRows.map(getX),
+						y: coalRows.map(getY),
+						xaxis: xAxis,
+						yaxis: yAxis,
+						hoverinfo: 'skip',
+						marker: {
+							size: 11.5,
+							color: 'rgba(30, 41, 59, 0.12)',
+							symbol: 'square-open',
+							line: { color: '#0F172A', width: 2 }
+						}
+					});
+					coreCoalLegendShown = true;
+				}
+			};
 
 			const buildPoroParityTraces = (xAxis: string, yAxis: string) => {
 				const maxP = Math.max(
@@ -9003,7 +9546,7 @@
 						const err = getErrPhi(r)!;
 						const rel = getRelErrPhi(r);
 						return (
-							`${r.SAMPLE} @ ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE})<br>` +
+							`${r.SAMPLE} @ ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE})${coreFlagSuffix(r.logIndex)}<br>` +
 							`CPORE: ${fmtNum(r.CPORE, 4)} v/v | ${activePoro}: ${fmtNum(phi, 4)} v/v<br>` +
 							`Error (${activePoro}−CPORE): ${err >= 0 ? '+' : ''}${fmtNum(err, 4)} v/v (${fmtNum(rel, 1)}%)`
 						);
@@ -9018,6 +9561,14 @@
 						line: { color: '#0F172A', width: 0.8 }
 					}
 				});
+
+				pushCoreFlagHalos(
+					poroRows,
+					(r) => r.CPORE!,
+					(r) => getPhi(r)!,
+					xAxis,
+					yAxis
+				);
 
 				return lim;
 			};
@@ -9116,7 +9667,7 @@
 					customdata: permRows.map((r) => r.logIndex),
 					text: permRows.map(
 						(r) =>
-							`${r.SAMPLE} @ ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE})<br>` +
+							`${r.SAMPLE} @ ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE})${coreFlagSuffix(r.logIndex)}<br>` +
 							`CPERM: ${fmtNum(r.CPERM, 2)} mD | PERM: ${fmtNum(r.PERM, 2)} mD<br>` +
 							`log10 Error: ${r.LOG10_ERR_PERM! >= 0 ? '+' : ''}${fmtNum(r.LOG10_ERR_PERM, 3)} dec (${fmtNum(r.FACTOR_PERM, 2)}×)`
 					),
@@ -9131,6 +9682,14 @@
 						line: { color: '#0F172A', width: 0.8 }
 					}
 				});
+
+				pushCoreFlagHalos(
+					permRows,
+					(r) => r.CPERM!,
+					(r) => r.PERM!,
+					xAxis,
+					yAxis
+				);
 
 				return [minExp, maxExp] as const;
 			};
@@ -9430,6 +9989,11 @@
 			const shaleRows = allRows.filter((r) => r.REGIME === 'clean_shale');
 			const transRows = allRows.filter((r) => r.REGIME === 'transition');
 			const exclRows = allRows.filter((r) => r.REGIME === 'excluded');
+			const coalExclRows = exclRows.filter((r) => r.REGIME_LABEL.startsWith('Coal'));
+			const badholeExclRows = exclRows.filter((r) => r.REGIME_LABEL.startsWith('Badhole'));
+			const hcExclRows = exclRows.filter(
+				(r) => !r.REGIME_LABEL.startsWith('Coal') && !r.REGIME_LABEL.startsWith('Badhole')
+			);
 
 			const buildVshParityTraces = (xAxis: string, yAxis: string) => {
 				traces.push({
@@ -9471,43 +10035,45 @@
 
 				const groups: Array<{
 					name: string;
+					legendgroup: string;
 					rows: typeof allRows;
-					color: string;
-					symbol: string;
-					size: number;
-					opacity: number;
+					marker: Record<string, any>;
 				}> = [
 					{
 						name: 'Silty / Transition',
+						legendgroup: 'vsh-trans',
 						rows: transRows,
-						color: '#64748B',
-						symbol: 'circle',
-						size: 5,
-						opacity: 0.45
+						marker: { size: 5, symbol: 'circle', color: '#64748B', opacity: 0.45 }
 					},
 					{
-						name: 'Excluded (HC/Badhole)',
-						rows: exclRows,
-						color: '#CBD5E1',
-						symbol: 'x',
-						size: 4.5,
-						opacity: 0.45
+						name: `HC Sand (Excluded, ${hcExclRows.length})`,
+						legendgroup: 'vsh-hc-excl',
+						rows: hcExclRows,
+						marker: { size: 4.5, symbol: 'x', color: '#94A3B8', opacity: 0.55 }
+					},
+					{
+						name: `Badhole Flagged (${badholeExclRows.length})`,
+						legendgroup: 'vsh-badhole',
+						rows: badholeExclRows,
+						marker: { ...BADHOLE_MARKER }
+					},
+					{
+						name: `Coal Flagged (${coalExclRows.length})`,
+						legendgroup: 'vsh-coal',
+						rows: coalExclRows,
+						marker: { ...COAL_MARKER }
 					},
 					{
 						name: 'Clean Water Sand',
+						legendgroup: 'vsh-sand',
 						rows: sandRows,
-						color: '#D97706',
-						symbol: 'diamond',
-						size: 6.5,
-						opacity: 0.88
+						marker: { size: 6.5, symbol: 'diamond', color: '#D97706', opacity: 0.88 }
 					},
 					{
 						name: 'Clean Shale',
+						legendgroup: 'vsh-shale',
 						rows: shaleRows,
-						color: '#059669',
-						symbol: 'circle',
-						size: 6.5,
-						opacity: 0.88
+						marker: { size: 6.5, symbol: 'circle', color: '#059669', opacity: 0.88 }
 					}
 				];
 
@@ -9517,6 +10083,8 @@
 						type: 'scatter',
 						mode: 'markers',
 						name: g.name,
+						legendgroup: g.legendgroup,
+						showlegend: xAxis === 'x',
 						x: g.rows.map((r) => r.VSH_DN),
 						y: g.rows.map((r) => r.VSH_GR),
 						xaxis: xAxis,
@@ -9529,12 +10097,7 @@
 								`ΔVsh (GR−DN): ${r.ERR_VSH >= 0 ? '+' : ''}${fmtNum(r.ERR_VSH, 3)} v/v`
 						),
 						hovertemplate: '%{text}<extra></extra>',
-						marker: {
-							size: g.size,
-							symbol: g.symbol,
-							color: g.color,
-							opacity: g.opacity
-						}
+						marker: g.marker
 					});
 				}
 			};
@@ -9546,29 +10109,70 @@
 					allRows.reduce((max, row) => Math.max(max, row.GR), 0)
 				);
 
-				for (const [name, subset, col, sym, sz, op] of [
-					['Silty / Transition', transRows, '#64748B', 'circle', 5, 0.45],
-					['Excluded (HC/Badhole)', exclRows, '#CBD5E1', 'x', 4.5, 0.4],
-					['Clean Water Sand', sandRows, '#D97706', 'diamond', 6.5, 0.88],
-					['Clean Shale', shaleRows, '#059669', 'circle', 6.5, 0.88]
-				] as const) {
-					if (subset.length === 0) continue;
+				const grGroups: Array<{
+					name: string;
+					legendgroup: string;
+					rows: typeof allRows;
+					marker: Record<string, any>;
+				}> = [
+					{
+						name: 'Silty / Transition',
+						legendgroup: 'vsh-trans',
+						rows: transRows,
+						marker: { size: 5, symbol: 'circle', color: '#64748B', opacity: 0.45 }
+					},
+					{
+						name: `HC Sand (Excluded, ${hcExclRows.length})`,
+						legendgroup: 'vsh-hc-excl',
+						rows: hcExclRows,
+						marker: { size: 4.5, symbol: 'x', color: '#94A3B8', opacity: 0.55 }
+					},
+					{
+						name: `Badhole Flagged (${badholeExclRows.length})`,
+						legendgroup: 'vsh-badhole',
+						rows: badholeExclRows,
+						marker: { ...BADHOLE_MARKER }
+					},
+					{
+						name: `Coal Flagged (${coalExclRows.length})`,
+						legendgroup: 'vsh-coal',
+						rows: coalExclRows,
+						marker: { ...COAL_MARKER }
+					},
+					{
+						name: 'Clean Water Sand',
+						legendgroup: 'vsh-sand',
+						rows: sandRows,
+						marker: { size: 6.5, symbol: 'diamond', color: '#D97706', opacity: 0.88 }
+					},
+					{
+						name: 'Clean Shale',
+						legendgroup: 'vsh-shale',
+						rows: shaleRows,
+						marker: { size: 6.5, symbol: 'circle', color: '#059669', opacity: 0.88 }
+					}
+				];
+
+				for (const g of grGroups) {
+					if (g.rows.length === 0) continue;
 					traces.push({
 						type: 'scatter',
 						mode: 'markers',
-						name,
-						x: subset.map((r) => r.GR),
-						y: subset.map((r) => r.VSH_DN),
+						name: g.name,
+						legendgroup: g.legendgroup,
+						showlegend: xAxis === 'x',
+						x: g.rows.map((r) => r.GR),
+						y: g.rows.map((r) => r.VSH_DN),
 						xaxis: xAxis,
 						yaxis: yAxis,
-						customdata: subset.map((r) => r.logIndex),
-						text: subset.map(
+						customdata: g.rows.map((r) => r.logIndex),
+						text: g.rows.map(
 							(r) =>
 								`Depth: ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE}) · ${r.REGIME_LABEL}<br>` +
 								`${sourceLabel}: ${fmtNum(r.GR, 1)} gAPI | VSH_DN: ${fmtNum(r.VSH_DN, 3)} | VSH_GR: ${fmtNum(r.VSH_GR, 3)}`
 						),
 						hovertemplate: '%{text}<extra></extra>',
-						marker: { size: sz, symbol: sym, color: col, opacity: op }
+						marker: g.marker
 					});
 				}
 
@@ -10850,7 +11454,20 @@
 		void workbench.brushedDepthIndices;
 		void depthDisplay.unit;
 
+		const touchSampleFlagDeps = () => {
+			void wellData.curves['COAL_FLAG'];
+			void wellData.curves['COAL_FLAG_BASE'];
+			void wellData.curves['VCOAL'];
+			void wellData.curves['BADHOLE'];
+			void wellData.curves['BAD_HOLE'];
+			void wellData.curves['BAD_HOLE_FLAG'];
+			void workbench.lithoParams.enableCoalFlagging;
+			void workbench.lithoParams.bypassManualOverrides;
+			void workbench.lithoParams.manualOverrides;
+		};
+
 		if (mode === 'th-k' || mode === 'pef-k' || mode === 'pef-th-k') {
+			touchSampleFlagDeps();
 			void spectralReferences;
 			void wellData.curves['POTA'];
 			void wellData.curves['THOR'];
@@ -10862,6 +11479,7 @@
 			void wellData.curves['DEPT'];
 			void wellData.curves['DEPTH'];
 		} else if (mode === 'core-qc') {
+			touchSampleFlagDeps();
 			void wellData.coreComparison;
 			void workbench.coreQcView;
 			void workbench.corePoroCurve;
@@ -10957,16 +11575,16 @@
 			void workbench.lithoParams.fluidRhob;
 			void workbench.lithoParams.siltLineAngle;
 			void workbench.lithoParams.enableCoalFlagging;
+			void workbench.lithoParams.bypassManualOverrides;
+			void workbench.lithoParams.manualOverrides;
 			void workbench.lithoParams.coalRhobMax;
 			void workbench.lithoParams.coalNphiMin;
 		} else if (mode === 'rhob-pef') {
+			touchSampleFlagDeps();
 			void wellData.curves['PEF'];
 			void wellData.curves['RHOB'];
 			void wellData.curves['RHOB_HC'];
 			void wellData.curves['GR'];
-			void wellData.curves['BADHOLE'];
-			void wellData.curves['BAD_HOLE'];
-			void wellData.curves['BAD_HOLE_FLAG'];
 			void workbench.lithoParams.logCorrectionMode;
 			void workbench.lithoParams.enableHcCorrection;
 			void workbench.lithoParams.useHcCorrected;
@@ -10980,6 +11598,7 @@
 			void workbench.lithoParams.pefClay;
 			void workbench.lithoParams.pefFluid;
 		} else if (mode === 'thomas-stieber') {
+			touchSampleFlagDeps();
 			void wellData.curves['PHIT'];
 			void wellData.curves['VSH_TS'];
 			void wellData.curves['VCLAY'];
@@ -10988,6 +11607,7 @@
 			void workbench.tsParams.drySandPoro;
 			void workbench.tsParams.dryShalePoro;
 		} else if (mode === 'histogram') {
+			touchSampleFlagDeps();
 			const cName = workbench.selectedQaqcCurve || 'GR';
 			void wellData.curves[cName];
 			void wellData.curves[`${cName}_ORI`];
@@ -11242,6 +11862,7 @@
 			void workbench.saturationParams.mudGasMinTotal;
 			void workbench.depthFilter;
 		} else if (mode === 'water-leg-m') {
+			touchSampleFlagDeps();
 			void wellData.curves['DEPT'];
 			void wellData.curves['DEPTH'];
 			void wellData.curves['RT'];
@@ -11270,6 +11891,7 @@
 			void wellData.tops;
 			void wellData.visibleIndices;
 		} else if (mode === 'bqv') {
+			touchSampleFlagDeps();
 			void wellData.curves['RT'];
 			void wellData.curves['PHIT'];
 			void wellData.curves['VCLAY'];
@@ -11298,6 +11920,7 @@
 			void wellData.tops;
 			void depthDisplay.unit;
 		} else if (mode === 'pickett') {
+			touchSampleFlagDeps();
 			void pickettView;
 			void hingleYAxis;
 			void hingleRhoMaOverride;
@@ -11386,6 +12009,7 @@
 			void projectData.luciaCutoffs;
 			void projectData.vshaleCutoffs;
 		} else {
+			touchSampleFlagDeps();
 			void wellData.curves;
 			void projectData.selectedWellNames;
 			void workbench.selectedZones;
@@ -13372,6 +13996,11 @@
 					{bqvPlotSummary.selectionLabel} —
 					<strong>{bqvPlotSummary.fitCount}</strong> valid of {bqvPlotSummary.visibleCount}
 				</span>
+				{#if bqvPlotSummary.coalCount > 0 || bqvPlotSummary.badholeCount > 0}
+					<span class="text-slate-600">
+						(Excl: {#if bqvPlotSummary.coalCount > 0}Coal <strong>{bqvPlotSummary.coalCount}</strong>{/if}{#if bqvPlotSummary.coalCount > 0 && bqvPlotSummary.badholeCount > 0} · {/if}{#if bqvPlotSummary.badholeCount > 0}BH <strong>{bqvPlotSummary.badholeCount}</strong>{/if})
+					</span>
+				{/if}
 				{#if bqvPlotSummary.minDepth !== null && bqvPlotSummary.maxDepth !== null}
 					<span class="text-[var(--text-muted)]">
 						({fmtDepth(
