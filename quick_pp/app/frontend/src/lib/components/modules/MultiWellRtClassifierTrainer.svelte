@@ -25,6 +25,24 @@
 		{ key: 'NPHI', label: 'NPHI', short: 'NPHI', title: 'Neutron Porosity (v/v)' },
 		{ key: 'RHOB', label: 'RHOB', short: 'RHOB', title: 'Bulk Density (g/cc)' },
 		{
+			key: 'NPHI_HC',
+			label: 'NPHI_HC',
+			short: 'NPHI_HC',
+			title: 'Hydrocarbon-corrected Neutron Porosity (v/v)'
+		},
+		{
+			key: 'RHOB_HC',
+			label: 'RHOB_HC',
+			short: 'RHOB_HC',
+			title: 'Hydrocarbon-corrected Bulk Density (g/cc)'
+		},
+		{
+			key: 'RHOB_DEN_CORR',
+			label: 'RHOB_DC',
+			short: 'RHOB_DC',
+			title: 'Density-corrected Bulk Density (RHOB_DEN_CORR, g/cc)'
+		},
+		{
 			key: 'LOG_RT',
 			label: 'log₁₀(RT)',
 			short: 'log(RT)',
@@ -115,9 +133,67 @@
 
 	onMount(() => {
 		workbench.crossplotTemplateOverride = 'phi-k';
-		projectData.rockTypingPlotView = 'classifier';
+		if (projectData.rockTypingPlotView !== 'explain') {
+			projectData.rockTypingPlotView =
+				!classifierDiag && projectData.drtDataSource === 'core' ? 'explain' : 'classifier';
+		}
 		loadSavedClassifierModels();
+		loadCoreExclusions();
 	});
+
+	let newExclWell = $state<string>('');
+	let newExclDepth = $state<string>('');
+	let coreExclSummary = $derived<Record<string, any> | null>(
+		((diagnostics as any)?.core_exclusions as Record<string, any> | null) ?? null
+	);
+
+	async function loadCoreExclusions() {
+		if (!workbench.projectId) return;
+		try {
+			const res = await fetch(
+				`${API_BASE}/quick_pp/workspace/projects/${workbench.projectId}/core_exclusions`,
+				{ headers: authHeaders() }
+			);
+			if (res.ok) {
+				const payload = await res.json();
+				projectData.coreManualExclusions = payload.exclusions ?? [];
+			}
+		} catch {
+			// ignore
+		}
+	}
+
+	async function saveCoreExclusions(next: typeof projectData.coreManualExclusions) {
+		if (!workbench.projectId) return;
+		const res = await fetch(
+			`${API_BASE}/quick_pp/workspace/projects/${workbench.projectId}/core_exclusions`,
+			{
+				method: 'PUT',
+				headers: { 'Content-Type': 'application/json', ...authHeaders() },
+				body: JSON.stringify({ exclusions: next })
+			}
+		);
+		if (res.ok) {
+			const payload = await res.json();
+			projectData.coreManualExclusions = payload.exclusions ?? next;
+		} else {
+			projectData.error = 'Failed to save core exclusions';
+		}
+	}
+
+	async function addCoreExclusion() {
+		const depth = Number(newExclDepth);
+		if (!newExclWell || !Number.isFinite(depth)) return;
+		await saveCoreExclusions([
+			...projectData.coreManualExclusions,
+			{ well_name: newExclWell, depth, tol: 0.02 }
+		]);
+		newExclDepth = '';
+	}
+
+	async function removeCoreExclusion(idx: number) {
+		await saveCoreExclusions(projectData.coreManualExclusions.filter((_, i) => i !== idx));
+	}
 
 	async function trainAndValidateClassifier() {
 		if (!workbench.projectId) return;
@@ -150,6 +226,10 @@
 							method === 'vshale' && projectData.drtPropagateVshToLogs,
 						data_source: projectData.drtDataSource,
 						log_poro_curve: projectData.drtLogPoroCurve,
+						exclude_badhole_core: projectData.drtExcludeBadholeCore,
+						exclude_poro_mismatch: projectData.drtExcludePoroMismatch,
+						poro_mismatch_curve: projectData.drtPoroMismatchCurve,
+						poro_mismatch_threshold: projectData.drtPoroMismatchThreshold,
 						cutoffs: sortedCutoffs,
 						higher_is_better: meta.higherIsBetter,
 						auto_find_cutoffs: false,
@@ -219,7 +299,9 @@
 				rock_type_counts: counts
 			};
 			workbench.crossplotTemplateOverride = 'phi-k';
-			projectData.rockTypingPlotView = 'classifier';
+			if (projectData.rockTypingPlotView !== 'explain') {
+				projectData.rockTypingPlotView = 'classifier';
+			}
 		} catch (e: any) {
 			projectData.error = e?.message || 'Rock type classifier training error';
 		} finally {
@@ -373,6 +455,29 @@
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
 	<div class="flex-1 overflow-y-auto">
 		<SavedParamsIndicator modules={['rt-classifier']} />
+		<div
+			class="flex items-center justify-between gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50 px-2 py-1 text-[9.5px]"
+		>
+			<span class="font-semibold text-[var(--text-secondary)]">Right Pane View:</span>
+			<div class="flex items-center gap-1">
+				{#each [['explain', 'Explainability'], ['classifier', 'ML Matrix'], ['phi-k', 'Φ–K']] as [vKey, vLbl]}
+					<button
+						type="button"
+						onclick={() => {
+							workbench.crossplotTemplateOverride = 'phi-k';
+							workbench.rightPaneTab = 'crossplot';
+							projectData.rockTypingPlotView = vKey as any;
+						}}
+						class="h-5 rounded-xs border px-1.5 text-[9px] font-medium transition-colors {projectData.rockTypingPlotView ===
+						vKey
+							? 'border-blue-600 bg-blue-600 text-white'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					>
+						{vLbl}
+					</button>
+				{/each}
+			</div>
+		</div>
 		<ParameterSection
 			title="Target DRT Labels & Log Features"
 			badge="{projectData.drtDataSource === 'core'
@@ -530,6 +635,95 @@
 						· K&lt;{projectData.drtNonResPermCutoff}
 					</span>
 				</div>
+
+				<!-- Core QC exclusions (core source only) -->
+				{#if projectData.drtDataSource === 'core'}
+					<div
+						class="space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[9.5px]"
+					>
+						<div class="flex items-center justify-between">
+							<span class="font-semibold text-[var(--text-primary)]">Core Point Exclusions</span>
+							{#if coreExclSummary}
+								<span class="mono-num text-[8.5px] text-[var(--text-muted)]">
+									last run: {coreExclSummary.total ?? 0} excluded ({coreExclSummary.badhole ?? 0} badhole ·
+									{coreExclSummary.poro_mismatch ?? 0} mismatch · {coreExclSummary.manual ?? 0} manual)
+								</span>
+							{/if}
+						</div>
+						<label class="flex items-center gap-1.5 text-[var(--text-secondary)]">
+							<input type="checkbox" bind:checked={projectData.drtExcludeBadholeCore} />
+							Exclude core points in BADHOLE intervals
+						</label>
+						<div class="flex flex-wrap items-center gap-1.5 text-[var(--text-secondary)]">
+							<label class="flex items-center gap-1.5">
+								<input type="checkbox" bind:checked={projectData.drtExcludePoroMismatch} />
+								Exclude if |CPORE −
+							</label>
+							<select
+								bind:value={projectData.drtPoroMismatchCurve}
+								disabled={!projectData.drtExcludePoroMismatch}
+								class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[9.5px]"
+							>
+								<option value="PHIE">PHIE</option>
+								<option value="PHIT">PHIT</option>
+							</select>
+							<span>| &gt;</span>
+							<input
+								type="number"
+								min="0"
+								max="0.5"
+								step="0.01"
+								bind:value={projectData.drtPoroMismatchThreshold}
+								disabled={!projectData.drtExcludePoroMismatch}
+								class="mono-num h-5 w-14 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[9.5px]"
+							/>
+							<span class="text-[var(--text-muted)]">v/v</span>
+						</div>
+						<div class="space-y-1 border-t border-[var(--border-hairline)] pt-1">
+							<div class="text-[8.5px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
+								Manual exclusions (project-level, all modules)
+							</div>
+							<div class="flex items-center gap-1">
+								<select
+									bind:value={newExclWell}
+									class="h-5 min-w-0 flex-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[9.5px]"
+								>
+									<option value="">Well…</option>
+									{#each projectData.wells as w}
+										<option value={w.name}>{w.name}</option>
+									{/each}
+								</select>
+								<input
+									type="number"
+									step="any"
+									placeholder="Depth"
+									bind:value={newExclDepth}
+									class="mono-num h-5 w-20 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[9.5px]"
+								/>
+								<button
+									type="button"
+									onclick={addCoreExclusion}
+									class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 font-medium hover:bg-[var(--bg-subtle)]"
+								>
+									Add
+								</button>
+							</div>
+							{#each projectData.coreManualExclusions as ex, i}
+								<div
+									class="mono-num flex items-center justify-between rounded-xs bg-[var(--bg-surface)] px-1.5 py-0.5"
+								>
+									<span>{ex.well_name} @ {ex.depth}</span>
+									<button
+										type="button"
+										title="Remove exclusion"
+										onclick={() => removeCoreExclusion(i)}
+										class="text-[var(--text-muted)] hover:text-red-600">✕</button
+									>
+								</div>
+							{/each}
+						</div>
+					</div>
+				{/if}
 
 				<!-- 1. Selectable Log Features -->
 				<div

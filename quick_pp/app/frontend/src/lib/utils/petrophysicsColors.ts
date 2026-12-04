@@ -677,7 +677,7 @@ export function getCurveUnit(mnemonic: string): string {
 	return '';
 }
 
-export const ROCK_FLAG_0_COLOR = 'hsl(30, 70%, 97%)';
+export const ROCK_FLAG_0_COLOR = 'rgba(148, 163, 184, 0.28)';
 export const ROCK_FLAG_0_ACCENT = '#94A3B8';
 
 export function getRockTypeColor(rockFlag: number | string | null | undefined): string {
@@ -693,7 +693,7 @@ export function getRockTypeFillRgba(
 	alpha: number = 0.78
 ): string {
 	const num = Number(rockFlag);
-	if (!Number.isFinite(num) || num <= 0) return 'rgba(252, 246, 240, 0.85)';
+	if (!Number.isFinite(num) || num <= 0) return 'rgba(148, 163, 184, 0.28)';
 	const hex = getRockTypeColor(num);
 	if (hex.startsWith('#') && hex.length === 7) {
 		const r = parseInt(hex.slice(1, 3), 16);

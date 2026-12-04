@@ -124,6 +124,10 @@ const ROCK_TYPING_PARAM_KEYS = [
 	'drtNonResPhitCutoff',
 	'drtNonResVshCutoff',
 	'drtNonResPermCutoff',
+	'drtExcludeBadholeCore',
+	'drtExcludePoroMismatch',
+	'drtPoroMismatchCurve',
+	'drtPoroMismatchThreshold',
 	'faciesRankMap',
 	'faciesAutoRankBy',
 	'saveCoreFaciesCode'
@@ -142,6 +146,10 @@ const RT_CLASSIFIER_PARAM_KEYS = [
 	'drtNonResPhitCutoff',
 	'drtNonResVshCutoff',
 	'drtNonResPermCutoff',
+	'drtExcludeBadholeCore',
+	'drtExcludePoroMismatch',
+	'drtPoroMismatchCurve',
+	'drtPoroMismatchThreshold',
 	'faciesRankMap',
 	'faciesAutoRankBy',
 	'saveCoreFaciesCode'
@@ -365,6 +373,7 @@ export type RockTypingPlotView =
 	| 'gmm'
 	| 'carbonate'
 	| 'classifier'
+	| 'explain'
 	| 'facies';
 export type DrtClassifierModel = 'random_forest' | 'extra_trees' | 'gradient_boosting';
 export type DrtPropagationMode = 'cutoff_only' | 'fill_missing' | 'full_ml';
@@ -372,6 +381,9 @@ export type DrtFeatureKey =
 	| 'GR'
 	| 'NPHI'
 	| 'RHOB'
+	| 'NPHI_HC'
+	| 'RHOB_HC'
+	| 'RHOB_DEN_CORR'
 	| 'LOG_RT'
 	| 'PEF'
 	| 'VDL'
@@ -455,6 +467,14 @@ class ProjectDataState {
 	drtNonResPhitCutoff = $state<number>(0.05);
 	drtNonResVshCutoff = $state<number>(0.50);
 	drtNonResPermCutoff = $state<number>(0.01);
+	drtExcludeBadholeCore = $state<boolean>(true);
+	drtExcludePoroMismatch = $state<boolean>(false);
+	drtPoroMismatchCurve = $state<'PHIE' | 'PHIT'>('PHIE');
+	drtPoroMismatchThreshold = $state<number>(0.05);
+	/** Project-level manual core exclusions (persisted server-side in project config). */
+	coreManualExclusions = $state<
+		Array<{ well_name: string; depth: number; tol?: number; note?: string }>
+	>([]);
 	faciesRankMap = $state<Record<string, number>>({});
 	faciesAutoRankBy = $state<'fzi' | 'perm'>('fzi');
 	saveCoreFaciesCode = $state<boolean>(false);

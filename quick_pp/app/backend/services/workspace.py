@@ -3408,6 +3408,20 @@ class WorkspaceRockTypingRequest(BaseModel):
         "PHIE",
         description="Preferred calculated log porosity curve when data_source=='log' (and for non-reservoir gating): 'PHIE' (effective porosity, default) or 'PHIT' (total porosity)",
     )
+    exclude_badhole_core: bool = Field(
+        True,
+        description="Exclude core points located in BADHOLE-flagged intervals (core source only)",
+    )
+    exclude_poro_mismatch: bool = Field(
+        False,
+        description="Exclude core points where |CPORE - log porosity| exceeds poro_mismatch_threshold",
+    )
+    poro_mismatch_curve: str = Field(
+        "PHIE", description="Log porosity curve for mismatch QC: 'PHIE' or 'PHIT'"
+    )
+    poro_mismatch_threshold: float = Field(
+        0.05, description="Max allowed |CPORE - log porosity| (v/v)"
+    )
     method: str = Field(
         "fzi",
         description="Rock typing method: 'fzi' (Kozeny-Carman FZI), 'winland' (Winland R35), 'lucia' (Lucia RFN), or 'vshale' (Shale/Clay Volume Vshale)",
@@ -11775,6 +11789,10 @@ def _execute_workspace_rock_typing(
         data_source=data_source,
         vsh_curve=req.vsh_curve,
         log_poro_curve=log_poro_curve,
+        exclude_badhole_core=req.exclude_badhole_core,
+        exclude_poro_mismatch=req.exclude_poro_mismatch,
+        poro_mismatch_curve=req.poro_mismatch_curve,
+        poro_mismatch_threshold=req.poro_mismatch_threshold,
     )
     poro_label = (
         "CPORE"
@@ -12170,6 +12188,7 @@ def _execute_workspace_rock_typing(
                 binned_lookup[(str(wn), round(float(d), 4))] = int(rf_b)
 
         well_dfs: List[pd.DataFrame] = []
+        unevaluated_wells: List[str] = []
         total_well_samples = 0
         focused_well_samples = 0
         focused_min_depths: List[float] = []
@@ -12179,6 +12198,18 @@ def _execute_workspace_rock_typing(
             w_df = _get_merged_dataframe_sync(project_id, str(wn))
             if w_df.empty or "DEPTH" not in w_df.columns:
                 continue
+            has_eval_poro = any(
+                c in w_df.columns
+                and pd.to_numeric(w_df[c], errors="coerce").notna().any()
+                for c in ("PHIT", "PHIE", "POROSITY", "POR", "PHIT_CONSTRUCTED")
+            )
+            has_eval_vsh = any(
+                c in w_df.columns
+                and pd.to_numeric(w_df[c], errors="coerce").notna().any()
+                for c in ("VSHALE", "VSH", "VSH_GR", "VSH_DN", "VSH_TS", "VCLAY", "VCL")
+            )
+            if not has_eval_poro and not has_eval_vsh:
+                unevaluated_wells.append(str(wn))
             w_copy, f_mask, f_info = _populate_well_zones_and_focused_mask(
                 project_id=project_id,
                 well_name=str(wn),
@@ -12395,6 +12426,9 @@ def _execute_workspace_rock_typing(
                 vdl_all = clf_res["vdl"]
 
                 propagated_uncored_count = 0
+                unevaluated_well_set = set(unevaluated_wells)
+                unevaluated_ml_total = 0
+                unevaluated_ml_res_count = 0
                 for cw, cd, cb, is_foc, is_nr, prf, pcf, vdl_v in zip(
                     comb_wells,
                     comb_depths,
@@ -12450,6 +12484,10 @@ def _execute_workspace_rock_typing(
                         log_rock_flags_cutoff.append(cb_int)
                         log_rock_flags_ml.append(prf_int)
                         log_vdl.append(vdl_flt)
+                        if cw in unevaluated_well_set and prf_int is not None:
+                            unevaluated_ml_total += 1
+                            if prf_int >= 1:
+                                unevaluated_ml_res_count += 1
 
                     was_cored = (cw, dk) in binned_lookup
                     if not was_cored and (
@@ -12545,7 +12583,11 @@ def _execute_workspace_rock_typing(
                     },
                     "class_metrics": clf_res["class_metrics"],
                     "feature_importances": clf_res["feature_importances"],
+                    "val_misclassified": clf_res.get("val_misclassified") or [],
                     "comparison": comparison,
+                    "unevaluated_wells": unevaluated_wells,
+                    "unevaluated_ml_total": int(unevaluated_ml_total),
+                    "unevaluated_ml_res_count": int(unevaluated_ml_res_count),
                     "models_status": get_saved_rt_classifiers_status(),
                 }
             else:
@@ -12857,6 +12899,7 @@ def _execute_workspace_rock_typing(
         "saved_wells": saved_wells,
         "diagnostics": {
             "data_source": data_source,
+            "core_exclusions": raw_fzi_data.get("core_exclusions"),
             "log_poro_curve": log_poro_curve,
             "poro_label": poro_label,
             "perm_label": perm_label,
@@ -12954,6 +12997,589 @@ def _execute_workspace_rock_typing(
             "log_rock_flags_ml": log_rock_flags_ml,
             "log_vdl": log_vdl,
         },
+    }
+
+
+@router.post(
+    "/rock_typing/explain",
+    summary="Inspect raw relationships between input log features, core datapoints, exclusions, and target DRT labels",
+)
+def workspace_rock_typing_explain(
+    project_id: int, req: WorkspaceRockTypingRequest
+) -> Dict[str, Any]:
+    """Return core-depth feature distributions, discriminability scores, pairwise scatter points,
+    CPORE vs. log porosity QC data, and per-RT summary statistics for RT classifier explainability."""
+    try:
+        return _sanitize_for_json(_execute_workspace_rock_typing_explain(project_id, req))
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Rock typing explainability failed: {e}"
+        ) from e
+
+
+def _execute_workspace_rock_typing_explain(
+    project_id: int, req: WorkspaceRockTypingRequest
+) -> Dict[str, Any]:
+    from scipy import stats as scipy_stats
+    from sklearn.feature_selection import mutual_info_classif
+
+    from quick_pp.app.backend.services.rock_typing import _manual_exclusion_lookup
+    from quick_pp.rock_type import (
+        _extract_rt_classifier_features,
+        _normalize_rt_feature_name,
+    )
+
+    data_source = (
+        "log" if str(req.data_source or "core").strip().lower() == "log" else "core"
+    )
+    if data_source != "core":
+        return {
+            "supported": False,
+            "data_source": data_source,
+            "reason": "Core Explainability inspects core-depth datapoints (CPORE & CPERM) against input logs. Switch Target DRT Label Source to Core Data to use this view.",
+        }
+
+    method = _normalize_drt_method(req.method)
+    qc_poro_curve = (
+        "PHIT"
+        if str(req.poro_mismatch_curve or "PHIE").strip().upper() == "PHIT"
+        else "PHIE"
+    )
+    poro_mismatch_threshold = max(0.0, float(req.poro_mismatch_threshold))
+
+    with get_db() as session:
+        proj_tmp = db_objects.Project.load(session, project_id=project_id)
+        all_proj_wells = [str(w) for w in proj_tmp.get_well_names()]
+
+    if req.well_names:
+        allowed_set = {str(w) for w in req.well_names}
+        target_wells = [w for w in all_proj_wells if w in allowed_set]
+    else:
+        target_wells = all_proj_wells
+
+    if not target_wells:
+        raise ValueError(f"No wells found for project {project_id}")
+
+    # Determine ordered requested features
+    if req.selected_features is not None and len(req.selected_features) > 0:
+        requested_features: List[str] = []
+        for sf in req.selected_features:
+            nf = _normalize_rt_feature_name(sf)
+            if nf and nf not in requested_features:
+                requested_features.append(nf)
+    else:
+        requested_features = ["GR", "NPHI", "RHOB", "LOG_RT"]
+        if req.include_pef:
+            requested_features.append("PEF")
+        if req.include_vdl:
+            requested_features.append("VDL")
+
+    manual_lookup = _manual_exclusion_lookup(project_id)
+    has_zone_or_depth_filter = bool(
+        req.zones or req.min_depth is not None or req.max_depth is not None
+    )
+
+    raw_rows: List[Dict[str, Any]] = []
+    for wn in target_wells:
+        w_df = _get_merged_dataframe_sync(project_id, wn)
+        if w_df.empty or "DEPTH" not in w_df.columns:
+            continue
+
+        w_copy, f_mask, _ = _populate_well_zones_and_focused_mask(
+            project_id=project_id,
+            well_name=wn,
+            w_df=w_df,
+            req_zones=req.zones,
+            req_min_depth=req.min_depth,
+            req_max_depth=req.max_depth,
+            propagate_focused_only=has_zone_or_depth_filter,
+            proj_obj=None,
+        )
+
+        # Core porosity & permeability
+        cpore_s = pd.Series(np.nan, index=w_copy.index, dtype=float)
+        for pcol in ("CPORE", "CORE_POR"):
+            if pcol in w_copy.columns:
+                ps = pd.to_numeric(w_copy[pcol], errors="coerce")
+                ps = ps.where(ps > 0, np.nan)
+                cpore_s = cpore_s.combine_first(ps)
+        if cpore_s.notna().any() and float(cpore_s.median()) > 1.0:
+            cpore_s = cpore_s / 100.0
+
+        cperm_s = pd.Series(np.nan, index=w_copy.index, dtype=float)
+        for kcol in ("CPERM", "CORE_PERM"):
+            if kcol in w_copy.columns:
+                ks = pd.to_numeric(w_copy[kcol], errors="coerce")
+                ks = ks.where(ks > 0, np.nan)
+                cperm_s = cperm_s.combine_first(ks)
+
+        core_mask = cpore_s.notna() & cperm_s.notna() & (cpore_s > 0) & (cpore_s < 1.0)
+        if has_zone_or_depth_filter:
+            core_mask = core_mask & f_mask
+        core_idx = w_copy.index[core_mask]
+        if len(core_idx) == 0:
+            continue
+
+        # Extract exact RT classifier features on the full well DataFrame for parity with training
+        candidates_map, _vdl_s = _extract_rt_classifier_features(
+            w_copy, dt_matrix=req.dt_matrix, dt_fluid=req.dt_fluid
+        )
+
+        # Resolve log porosity curves (PHIE and PHIT) for CPORE vs log sanity plot & mismatch check
+        def _norm_phi(col_name: str) -> pd.Series:
+            if col_name not in w_copy.columns:
+                return pd.Series(np.nan, index=core_idx, dtype=float)
+            s = pd.to_numeric(w_copy.loc[core_idx, col_name], errors="coerce")
+            valid_s = s.dropna()
+            if not valid_s.empty and float(valid_s.median()) > 1.0:
+                s = s / 100.0
+            return s
+
+        phie_c = _norm_phi("PHIE")
+        phit_c = _norm_phi("PHIT")
+        log_poro_c = phit_c if qc_poro_curve == "PHIT" else phie_c
+
+        # Resolve Vshale, Coal, Sonic porosity for exact DRT label parity
+        vsh_c, _ = _resolve_vsh_series(w_copy, core_idx, vsh_curve=req.vsh_curve)
+
+        coal_c = pd.Series(0, index=core_idx, dtype=int)
+        for ccol in ("COAL_FLAG", "VCOAL"):
+            if ccol in w_copy.columns:
+                cs = pd.to_numeric(w_copy.loc[core_idx, ccol], errors="coerce").fillna(0.0)
+                coal_c = np.maximum(coal_c, (cs >= 0.5).astype(int))
+        if "RES_FLAG" in w_copy.columns:
+            rs = pd.to_numeric(w_copy.loc[core_idx, "RES_FLAG"], errors="coerce")
+            coal_c = np.maximum(coal_c, (rs.notna() & (rs <= 0)).astype(int))
+
+        # Sonic porosity (PHIS) if present
+        phis_c = pd.Series(np.nan, index=core_idx, dtype=float)
+        sec_col = next(
+            (
+                c
+                for c in ("PHI_SEC", "PHIS_SEC", "SPI", "VUG_POR")
+                if c in w_copy.columns and w_copy[c].notna().any()
+            ),
+            None,
+        )
+        phis_col = next(
+            (
+                c
+                for c in ("PHIS", "PHI_SONIC", "PHISONIC", "SPOR")
+                if c in w_copy.columns and w_copy[c].notna().any()
+            ),
+            None,
+        )
+        dt_col = next(
+            (
+                c
+                for c in ("DT", "DTC", "AC", "DTCO", "DT4P")
+                if c in w_copy.columns and w_copy[c].notna().any()
+            ),
+            None,
+        )
+        if sec_col is not None:
+            sec_raw = pd.to_numeric(w_copy.loc[core_idx, sec_col], errors="coerce")
+            v_sec = sec_raw.notna()
+            if v_sec.any():
+                sec_clamped = np.clip(sec_raw.loc[v_sec], 0.0, cpore_s.loc[core_idx].loc[v_sec])
+                phis_c.loc[v_sec] = np.clip(
+                    cpore_s.loc[core_idx].loc[v_sec] - sec_clamped, 0.0, 0.99
+                )
+        elif phis_col is not None:
+            ps_raw = pd.to_numeric(w_copy.loc[core_idx, phis_col], errors="coerce")
+            v_ps = ps_raw.notna()
+            if v_ps.any():
+                phis_c.loc[v_ps] = np.clip(ps_raw.loc[v_ps], 0.0, 0.99)
+        elif dt_col is not None:
+            dt_raw = pd.to_numeric(w_copy.loc[core_idx, dt_col], errors="coerce")
+            v_dt = dt_raw.notna() & (dt_raw > 0)
+            if v_dt.any():
+                dt_vals = dt_raw.loc[v_dt].copy()
+                if float(dt_vals.median()) > 135.0:
+                    dt_vals = dt_vals / 3.28084
+                denom = max(float(req.dt_fluid) - float(req.dt_matrix), 1.0)
+                phis_c.loc[v_dt] = ((dt_vals - float(req.dt_matrix)) / denom).clip(
+                    0.001, 0.60
+                )
+
+        # Core exclusion reason (mirrors _compute_fzi_data_sync priority)
+        reason_c = pd.Series("", index=core_idx, dtype=object)
+        if req.exclude_badhole_core:
+            bh_c = pd.Series(False, index=core_idx)
+            for bcol in ("BADHOLE", "BADHOLE_BASE", "BAD_HOLE", "BAD_HOLE_FLAG"):
+                if bcol in w_copy.columns:
+                    bs = pd.to_numeric(w_copy.loc[core_idx, bcol], errors="coerce")
+                    bh_c = bh_c | (bs.fillna(0.0) >= 0.5)
+            reason_c = reason_c.where(~bh_c | (reason_c != ""), "badhole")
+
+        if req.exclude_poro_mismatch:
+            diff_c = (cpore_s.loc[core_idx] - log_poro_c).abs()
+            mm_c = diff_c.notna() & (diff_c > poro_mismatch_threshold)
+            reason_c = reason_c.where(~mm_c | (reason_c != ""), "poro_mismatch")
+
+        man_list = manual_lookup.get(wn) or []
+        if man_list:
+            dnum_c = pd.to_numeric(w_copy.loc[core_idx, "DEPTH"], errors="coerce")
+            man_mask = pd.Series(False, index=core_idx)
+            for m_d, m_tol in man_list:
+                man_mask = man_mask | ((dnum_c - m_d).abs() <= m_tol)
+            reason_c = reason_c.where(~man_mask | (reason_c != ""), "manual")
+
+        depths_c = pd.to_numeric(w_copy.loc[core_idx, "DEPTH"], errors="coerce")
+        zones_c = (
+            w_copy.loc[core_idx, "ZONES"].fillna("Unknown").astype(str)
+            if "ZONES" in w_copy.columns
+            else pd.Series("Unknown", index=core_idx)
+        )
+
+        # Slice feature series at core_idx
+        feat_cols_c = {
+            fname: candidates_map[fname].loc[core_idx]
+            for fname in requested_features
+            if fname in candidates_map
+        }
+
+        for ix in core_idx:
+            dv = depths_c.loc[ix]
+            if pd.isna(dv) or not np.isfinite(float(dv)):
+                continue
+            f_vals: Dict[str, Optional[float]] = {}
+            for fname in requested_features:
+                fs = feat_cols_c.get(fname)
+                if fs is None:
+                    f_vals[fname] = None
+                else:
+                    v = fs.loc[ix]
+                    f_vals[fname] = (
+                        round(float(v), 5)
+                        if (pd.notna(v) and np.isfinite(float(v)))
+                        else None
+                    )
+            r_str = str(reason_c.loc[ix])
+            phie_v = phie_c.loc[ix]
+            phit_v = phit_c.loc[ix]
+            lp_v = log_poro_c.loc[ix]
+            vsh_v = vsh_c.loc[ix]
+            phis_v = phis_c.loc[ix]
+            raw_rows.append(
+                {
+                    "well_name": wn,
+                    "depth": round(float(dv), 4),
+                    "zone": str(zones_c.loc[ix]),
+                    "cpore": float(cpore_s.loc[ix]),
+                    "cperm": float(cperm_s.loc[ix]),
+                    "phie": round(float(phie_v), 5)
+                    if (pd.notna(phie_v) and np.isfinite(float(phie_v)))
+                    else None,
+                    "phit": round(float(phit_v), 5)
+                    if (pd.notna(phit_v) and np.isfinite(float(phit_v)))
+                    else None,
+                    "log_poro": round(float(lp_v), 5)
+                    if (pd.notna(lp_v) and np.isfinite(float(lp_v)))
+                    else None,
+                    "vsh": float(vsh_v)
+                    if (pd.notna(vsh_v) and np.isfinite(float(vsh_v)))
+                    else np.nan,
+                    "phis": float(phis_v)
+                    if (pd.notna(phis_v) and np.isfinite(float(phis_v)))
+                    else np.nan,
+                    "coal": int(coal_c.loc[ix]),
+                    "excluded_reason": r_str if r_str else None,
+                    "features": f_vals,
+                }
+            )
+
+    if not raw_rows:
+        raise ValueError(
+            "No Core Data (CPORE & CPERM) datapoints found in the selected wells / active interval."
+        )
+
+    # Compute DRT target labels across all core points (active + excluded) using exact rock typing rules
+    phit_arr = np.asarray([r["cpore"] for r in raw_rows], dtype=float)
+    perm_arr = np.asarray([r["cperm"] for r in raw_rows], dtype=float)
+    vsh_arr = np.asarray([r["vsh"] for r in raw_rows], dtype=float)
+    phis_arr = np.asarray([r["phis"] for r in raw_rows], dtype=float)
+    coal_arr = np.asarray([r["coal"] for r in raw_rows], dtype=int)
+    active_row_mask = np.asarray(
+        [r["excluded_reason"] is None for r in raw_rows], dtype=bool
+    )
+
+    phi_sec_arr, phi_ip_arr = calc_secondary_porosity(phit_arr, phis_arr)
+    has_valid_phi_sec = bool(np.isfinite(phi_sec_arr).any())
+    valid_mask = (phit_arr > 0) & (phit_arr < 1.0) & (perm_arr > 0)
+
+    if method == "winland":
+        active_arr = np.where(valid_mask, calc_r35(phit_arr, perm_arr), np.nan)
+        default_hib = True
+    elif method == "lucia":
+        pore_for_rfn = (
+            phi_ip_arr
+            if (req.use_interparticle_porosity and has_valid_phi_sec)
+            else phit_arr
+        )
+        active_arr = np.where(valid_mask, calc_rfn(pore_for_rfn, perm_arr), np.nan)
+        default_hib = False
+    elif method == "vshale":
+        active_arr = vsh_arr
+        default_hib = False
+    else:
+        active_arr = np.where(valid_mask, calc_fzi(phit_arr, perm_arr), np.nan)
+        default_hib = True
+
+    higher_is_better = (
+        False
+        if method == "vshale"
+        else (
+            req.higher_is_better
+            if req.higher_is_better is not None
+            else default_hib
+        )
+    )
+
+    cutoffs = sorted(float(c) for c in (req.cutoffs or []))
+    if method == "vshale":
+        valid_c = [c for c in cutoffs if 0.005 <= c <= 0.995]
+        cutoffs = valid_c if valid_c else [0.12, 0.25, 0.4]
+
+    rf_arr = np.asarray(
+        rock_typing(active_arr, cut_offs=cutoffs, higher_is_better=higher_is_better),
+        dtype=float,
+    )
+    if method == "vshale" and (coal_arr >= 1).any():
+        rf_arr = np.where(
+            (coal_arr >= 1) & np.isfinite(rf_arr),
+            0.0 if req.include_non_reservoir else float(len(cutoffs) + 1),
+            rf_arr,
+        )
+
+    if req.lucia_vuggy_override and has_valid_phi_sec and method != "vshale":
+        carb_res = apply_lucia_rfn_override(
+            phit_arr,
+            perm_arr,
+            phis=phis_arr,
+            phi_sec=phi_sec_arr,
+            primary_rock_flags=rf_arr,
+            lucia_cutoffs=req.lucia_cutoffs if req.lucia_cutoffs else [1.5, 2.5, 3.5],
+            phi_sec_cutoff=req.phi_sec_cutoff,
+            use_interparticle_porosity=req.use_interparticle_porosity,
+        )
+        rf_arr = np.asarray(carb_res["overridden_rock_flags"], dtype=float)
+
+    if req.include_non_reservoir:
+        worst_bin = float(len(cutoffs) + 1)
+        high_vsh_sample = np.isfinite(vsh_arr) & (
+            vsh_arr > float(req.non_res_vsh_cutoff)
+        )
+        worst_bin_gate = (rf_arr >= worst_bin) if method != "vshale" else False
+        non_res_mask = valid_mask & (
+            worst_bin_gate
+            | (phit_arr <= float(req.non_res_phit_cutoff))
+            | (perm_arr <= float(req.non_res_perm_cutoff))
+            | high_vsh_sample
+            | (coal_arr >= 1)
+        )
+        if non_res_mask.any():
+            rf_arr = np.where(non_res_mask, 0.0, rf_arr)
+
+    points: List[Dict[str, Any]] = []
+    for idx_r, row in enumerate(raw_rows):
+        rf_v = rf_arr[idx_r]
+        drt_val = int(rf_v) if (np.isfinite(rf_v) and rf_v >= 0) else None
+        points.append(
+            {
+                "well_name": row["well_name"],
+                "depth": row["depth"],
+                "zone": row["zone"],
+                "drt": drt_val,
+                "cpore": round(float(row["cpore"]), 5),
+                "cperm": round(float(row["cperm"]), 5),
+                "phie": row["phie"],
+                "phit": row["phit"],
+                "log_poro": row["log_poro"],
+                "excluded_reason": row["excluded_reason"],
+                "features": row["features"],
+            }
+        )
+
+    active_pts = [
+        p for p in points if p["excluded_reason"] is None and p["drt"] is not None
+    ]
+    labels = sorted({int(p["drt"]) for p in active_pts if p["drt"] is not None})
+    all_labels = sorted({int(p["drt"]) for p in points if p["drt"] is not None})
+    n_active = len(active_pts)
+
+    # Compute per-feature univariate discriminability (eta^2, ANOVA F/p, Mutual Information) and per-RT stats
+    feature_stats: List[Dict[str, Any]] = []
+    for fname in requested_features:
+        vals_all: List[float] = []
+        y_all: List[int] = []
+        by_rt: Dict[int, List[float]] = {lbl: [] for lbl in labels}
+        rt_totals: Dict[int, int] = {lbl: 0 for lbl in labels}
+
+        for p in active_pts:
+            lbl = int(p["drt"])
+            rt_totals[lbl] = rt_totals.get(lbl, 0) + 1
+            fv = p["features"].get(fname)
+            if fv is not None and np.isfinite(float(fv)):
+                f_flt = float(fv)
+                vals_all.append(f_flt)
+                y_all.append(lbl)
+                by_rt.setdefault(lbl, []).append(f_flt)
+
+        valid_count = len(vals_all)
+        missing_pct = (
+            round(100.0 * (n_active - valid_count) / n_active, 2)
+            if n_active > 0
+            else 100.0
+        )
+
+        eta_sq: Optional[float] = None
+        anova_f: Optional[float] = None
+        anova_p: Optional[float] = None
+        mi_score: Optional[float] = None
+
+        non_empty_groups = [
+            np.asarray(by_rt[lbl], dtype=float)
+            for lbl in labels
+            if len(by_rt.get(lbl, [])) > 0
+        ]
+        if valid_count >= 2 and len(non_empty_groups) >= 2:
+            x_arr = np.asarray(vals_all, dtype=float)
+            y_arr = np.asarray(y_all, dtype=int)
+            grand_mean = float(np.mean(x_arr))
+            ss_total = float(np.sum((x_arr - grand_mean) ** 2))
+            if ss_total > 1e-15:
+                ss_between = float(
+                    sum(
+                        len(g) * (float(np.mean(g)) - grand_mean) ** 2
+                        for g in non_empty_groups
+                    )
+                )
+                eta_sq = round(float(np.clip(ss_between / ss_total, 0.0, 1.0)), 4)
+                k_grp = len(non_empty_groups)
+                df_within = valid_count - k_grp
+                if df_within > 0:
+                    ss_within = max(0.0, ss_total - ss_between)
+                    ms_between = ss_between / (k_grp - 1)
+                    ms_within = ss_within / df_within
+                    if ms_within > 1e-15:
+                        f_val = float(ms_between / ms_within)
+                        anova_f = round(f_val, 3)
+                        anova_p = float(scipy_stats.f.sf(f_val, k_grp - 1, df_within))
+            else:
+                eta_sq = 0.0
+
+            if valid_count >= 6:
+                try:
+                    n_nb = min(3, max(1, valid_count - 2))
+                    mi_arr = mutual_info_classif(
+                        x_arr.reshape(-1, 1),
+                        y_arr,
+                        discrete_features=False,
+                        n_neighbors=n_nb,
+                        random_state=42,
+                    )
+                    if len(mi_arr) > 0 and np.isfinite(float(mi_arr[0])):
+                        mi_score = round(max(0.0, float(mi_arr[0])), 4)
+                except Exception:
+                    mi_score = None
+
+        per_rt_rows: List[Dict[str, Any]] = []
+        for lbl in labels:
+            grp_vals = by_rt.get(lbl, [])
+            tot_lbl = rt_totals.get(lbl, 0)
+            vc = len(grp_vals)
+            mp = round(100.0 * (tot_lbl - vc) / tot_lbl, 1) if tot_lbl > 0 else 100.0
+            if vc > 0:
+                ga = np.asarray(grp_vals, dtype=float)
+                q1, med, q3 = np.percentile(ga, [25, 50, 75])
+                per_rt_rows.append(
+                    {
+                        "drt": lbl,
+                        "count": tot_lbl,
+                        "valid_count": vc,
+                        "missing_pct": mp,
+                        "mean": round(float(np.mean(ga)), 4),
+                        "std": round(float(np.std(ga, ddof=1)), 4) if vc > 1 else 0.0,
+                        "min": round(float(np.min(ga)), 4),
+                        "q1": round(float(q1), 4),
+                        "median": round(float(med), 4),
+                        "q3": round(float(q3), 4),
+                        "max": round(float(np.max(ga)), 4),
+                    }
+                )
+            else:
+                per_rt_rows.append(
+                    {
+                        "drt": lbl,
+                        "count": tot_lbl,
+                        "valid_count": 0,
+                        "missing_pct": mp,
+                        "mean": None,
+                        "std": None,
+                        "min": None,
+                        "q1": None,
+                        "median": None,
+                        "q3": None,
+                        "max": None,
+                    }
+                )
+
+        feature_stats.append(
+            {
+                "feature": fname,
+                "eta_squared": eta_sq,
+                "anova_f": anova_f,
+                "anova_p": anova_p,
+                "mutual_info": mi_score,
+                "valid_count": valid_count,
+                "total_active": n_active,
+                "missing_pct": missing_pct,
+                "per_rt": per_rt_rows,
+            }
+        )
+
+    # Sort by eta_squared desc, then mutual_info desc, then valid_count desc
+    feature_stats.sort(
+        key=lambda d: (
+            d["eta_squared"] if d["eta_squared"] is not None else -1.0,
+            d["mutual_info"] if d["mutual_info"] is not None else -1.0,
+            d["valid_count"],
+        ),
+        reverse=True,
+    )
+
+    n_bh = sum(1 for p in points if p["excluded_reason"] == "badhole")
+    n_mm = sum(1 for p in points if p["excluded_reason"] == "poro_mismatch")
+    n_man = sum(1 for p in points if p["excluded_reason"] == "manual")
+    n_excl = n_bh + n_mm + n_man
+
+    return {
+        "supported": True,
+        "data_source": "core",
+        "method": method,
+        "cutoffs": cutoffs,
+        "poro_mismatch_curve": qc_poro_curve,
+        "poro_mismatch_threshold": poro_mismatch_threshold,
+        "exclude_badhole_core": bool(req.exclude_badhole_core),
+        "exclude_poro_mismatch": bool(req.exclude_poro_mismatch),
+        "labels": labels,
+        "all_labels": all_labels,
+        "features": requested_features,
+        "ranked_features": [fs["feature"] for fs in feature_stats],
+        "feature_stats": feature_stats,
+        "counts": {
+            "total_core": len(points),
+            "active": int(active_row_mask.sum()),
+            "active_labeled": n_active,
+            "excluded": n_excl,
+            "excluded_badhole": n_bh,
+            "excluded_poro_mismatch": n_mm,
+            "excluded_manual": n_man,
+        },
+        "points": points,
     }
 
 
@@ -21729,6 +22355,28 @@ def _load_project_module_params(project_id: int) -> Tuple[Dict[str, Any], bool]:
         except Exception:
             pass
     return dict(_ephemeral_project_module_params.get(project_id) or {}), False
+
+
+@router.get(
+    "/core_exclusions",
+    summary="Get project-level manual core-point exclusions",
+)
+async def workspace_get_core_exclusions(project_id: int) -> Dict[str, Any]:
+    from .rock_typing import get_core_exclusions
+
+    return await get_core_exclusions(project_id)
+
+
+@router.put(
+    "/core_exclusions",
+    summary="Replace project-level manual core-point exclusions",
+)
+async def workspace_put_core_exclusions(
+    project_id: int, payload: Dict[str, Any]
+) -> Dict[str, Any]:
+    from .rock_typing import put_core_exclusions
+
+    return await put_core_exclusions(project_id, payload)
 
 
 @router.get(

@@ -235,16 +235,42 @@
 			projectData.selectedWellNames.length < projectData.wells.length
 	);
 
-	let orderedZones = $derived(
-		buildOrderedZones({
+	// In single-well scope only the active well's zones are offered; otherwise zones from
+	// other wells leak into the picker and into the selection.
+	let orderedZones = $derived.by(() => {
+		if (workbench.scope === 'single-well') {
+			const activeSummary = projectData.wells.find((w) => w.name === workbench.wellId);
+			const tops = wellData.tops?.length
+				? wellData.tops
+				: (activeSummary?.formation_tops?.length
+						? activeSummary.formation_tops
+						: (activeSummary?.zones ?? []).map((name) => ({ name, depth: null })));
+			return buildOrderedZones({
+				scope: 'single-well',
+				wellTops: tops,
+				projectWells: activeSummary ? [activeSummary] : [],
+				includeProjectZones: false
+			});
+		}
+		return buildOrderedZones({
 			scope: workbench.scope,
 			wellTops: wellData.tops,
 			projectWells: projectData.wells,
 			allZones: projectData.allZones
-		})
-	);
+		});
+	});
 
 	let orderedZoneNames = $derived(orderedZones.map((z) => z.name));
+
+	// Drop stale zone selections when switching scope/well so they don't filter on zones the
+	// active well doesn't have.
+	$effect(() => {
+		if (workbench.scope !== 'single-well' || orderedZoneNames.length === 0) return;
+		const valid = new Set(orderedZoneNames);
+		const current = workbench.selectedZones;
+		const kept = current.filter((z) => valid.has(z));
+		if (kept.length !== current.length) workbench.selectedZones = kept;
+	});
 
 	let filterSummaryText = $derived.by(() => {
 		const parts: string[] = [];

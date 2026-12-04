@@ -90,6 +90,7 @@
 	import VshCalibrationPanel from '$lib/components/workbench/VshCalibrationPanel.svelte';
 	import PorosityComparisonCanvas from '$lib/components/workbench/PorosityComparisonCanvas.svelte';
 	import PermeabilityComparisonCanvas from '$lib/components/workbench/PermeabilityComparisonCanvas.svelte';
+	import RtExplainabilityCanvas from '$lib/components/workbench/RtExplainabilityCanvas.svelte';
 	import { getJson } from '$lib/api/client';
 	import { satCurvesForMethod } from '$lib/utils/satBasis';
 	import {
@@ -188,6 +189,12 @@
 	});
 
 	let effectiveMode = $derived(workbench.effectiveCrossplot);
+	let isRtExplainView = $derived(
+		effectiveMode === 'phi-k' &&
+			workbench.scope === 'multi-well' &&
+			(workbench.multiWellStep === 'rock-typing' || workbench.multiWellStep === 'rt-classifier') &&
+			projectData.rockTypingPlotView === 'explain'
+	);
 	let autoMode = $derived(resolveCrossplot(workbench.crossplotContext, 'auto'));
 	let plotGroups = $derived(crossplotGroups(workbench.crossplotContext));
 	let spectralNote = $derived.by(() => {
@@ -2566,75 +2573,188 @@
 				const qc = cDiag.qc;
 				const hist = qc?.histogram;
 				const qcTraces: any[] = [];
+				const qcShapes: any[] = [];
+				const qcAnnotations: any[] = [];
+
+				const effRange = Number(vDiag?.active_range ?? cDiag.vertical_range);
+				const effNugget = Number(vDiag?.active_nugget ?? cDiag.nugget);
+				const rawModel = String(vDiag?.model ?? cDiag.variogram_model ?? 'exponential');
+				const modelLabel = rawModel.charAt(0).toUpperCase() + rawModel.slice(1);
+
+				const expLags = vDiag?.lags ?? [];
+				const expGamma = vDiag?.semivariance ?? [];
+				const modLags = vDiag?.model_lags ?? [];
+				const modGamma = vDiag?.model_gamma ?? [];
+
+				const maxLagPlot = Math.max(
+					modLags.length ? Math.max(...modLags) : 0,
+					expLags.length ? Math.max(...expLags) : 0,
+					Number.isFinite(effRange) && effRange > 0 ? effRange * 2.5 : 10,
+					1
+				);
+				const maxGammaObs = Math.max(
+					1.0,
+					expGamma.length ? Math.max(...expGamma) : 0,
+					modGamma.length ? Math.max(...modGamma) : 0
+				);
+				const yMaxVar = Math.max(1.25, maxGammaObs * 1.15);
 
 				// Left panel (x / y): 1D Vertical Experimental & Fitted Semivariogram
-				if (vDiag?.lags?.length) {
+				if (expLags.length) {
+					const counts = vDiag?.lag_counts ?? [];
+					const maxCnt = counts.length ? Math.max(...counts, 1) : 1;
+					const markerSizes = expLags.map((_, idx) => {
+						const cnt = counts[idx];
+						if (!Number.isFinite(cnt) || maxCnt <= 1) return 7.5;
+						return 6.5 + 4.5 * Math.sqrt(Math.max(0, cnt) / maxCnt);
+					});
 					qcTraces.push({
 						type: 'scatter',
 						mode: 'markers',
 						name: 'Experimental γ(h)',
-						x: vDiag.lags,
-						y: vDiag.semivariance,
+						x: expLags,
+						y: expGamma,
 						xaxis: 'x',
 						yaxis: 'y',
-						text: vDiag.lags.map(
+						text: expLags.map(
 							(lag, idx) =>
-								`Lag h: ${fmtNum(lag, 2)}<br>γ(h): ${fmtNum(vDiag.semivariance[idx], 3)}<br>Pairs: ${vDiag.lag_counts?.[idx] ?? '—'}`
+								`<b>Experimental Lag</b><br>Lag h: ${fmtNum(lag, 2)}<br>Semivariance γ(h): ${fmtNum(expGamma[idx], 3)}<br>Pairs: ${counts[idx] != null ? counts[idx].toLocaleString() : '—'}`
 						),
 						hovertemplate: '%{text}<extra></extra>',
 						marker: {
-							size: 7,
+							size: markerSizes,
 							color: '#7C3AED',
-							line: { color: '#FFFFFF', width: 1 }
+							opacity: 0.9,
+							line: { color: '#FFFFFF', width: 1.2 }
 						}
 					});
 				}
-				if (vDiag?.model_lags?.length) {
+				if (modLags.length) {
 					qcTraces.push({
 						type: 'scatter',
 						mode: 'lines',
-						name: `${vDiag.model} (a=${fmtNum(cDiag.vertical_range, 2)}, C₀=${fmtNum(cDiag.nugget, 2)})`,
-						x: vDiag.model_lags,
-						y: vDiag.model_gamma,
+						name: `${modelLabel} Fit`,
+						x: modLags,
+						y: modGamma,
 						xaxis: 'x',
 						yaxis: 'y',
-						line: { color: '#0F172A', width: 2.4 }
-					});
-					const maxLagPlot = vDiag.model_lags[vDiag.model_lags.length - 1] ?? 10;
-					qcTraces.push({
-						type: 'scatter',
-						mode: 'lines',
-						name: 'Unit Sill (σ²=1)',
-						x: [0, maxLagPlot],
-						y: [1.0, 1.0],
-						xaxis: 'x',
-						yaxis: 'y',
-						line: { color: '#94A3B8', width: 1.1, dash: 'dash' },
-						hoverinfo: 'skip'
+						line: { color: '#0F172A', width: 2.2 },
+						hovertemplate: `<b>${modelLabel} Model</b><br>Lag h: %{x:.2f}<br>γ(h): %{y:.3f}<extra></extra>`
 					});
 				}
 
-				// Right panel (x2 / y2): Reference vs Simulated log10(K) Empirical CDF & Density
+				// Unit Sill reference line (γ = 1.0) & Active Range indicator (h = a)
+				qcShapes.push({
+					type: 'line',
+					xref: 'x',
+					yref: 'y',
+					x0: 0,
+					x1: maxLagPlot,
+					y0: 1.0,
+					y1: 1.0,
+					line: { color: '#94A3B8', width: 1.2, dash: 'dash' }
+				});
+				qcAnnotations.push({
+					text: 'Sill = 1.0',
+					x: maxLagPlot * 0.99,
+					y: 1.0,
+					xref: 'x',
+					yref: 'y',
+					xanchor: 'right',
+					yanchor: 'bottom',
+					yshift: 2,
+					showarrow: false,
+					font: { family: 'JetBrains Mono', size: 9, color: '#64748B' }
+				});
+				if (Number.isFinite(effRange) && effRange > 0 && effRange <= maxLagPlot * 0.98) {
+					const placeLeft = effRange > maxLagPlot * 0.72;
+					qcShapes.push({
+						type: 'line',
+						xref: 'x',
+						yref: 'y',
+						x0: effRange,
+						x1: effRange,
+						y0: 0,
+						y1: 1.0,
+						line: { color: '#0D9488', width: 1.2, dash: 'dot' }
+					});
+					qcAnnotations.push({
+						text: `a=${fmtNum(effRange, 2)}`,
+						x: effRange,
+						y: 0.04,
+						xref: 'x',
+						yref: 'y',
+						xanchor: placeLeft ? 'right' : 'left',
+						xshift: placeLeft ? -4 : 4,
+						yanchor: 'bottom',
+						showarrow: false,
+						bgcolor: 'rgba(255,255,255,0.85)',
+						borderpad: 1,
+						font: { family: 'JetBrains Mono', size: 9, color: '#0F766E' }
+					});
+				}
+				if (vDiag?.warning) {
+					qcAnnotations.push({
+						text: `⚠ ${vDiag.warning.length > 52 ? vDiag.warning.slice(0, 50) + '…' : vDiag.warning}`,
+						x: 0.215,
+						y: 0.98,
+						xref: 'paper',
+						yref: 'paper',
+						xanchor: 'center',
+						yanchor: 'top',
+						showarrow: false,
+						bgcolor: 'rgba(254, 243, 199, 0.92)',
+						bordercolor: '#F59E0B',
+						borderwidth: 0.8,
+						borderpad: 3,
+						font: { family: 'Inter', size: 9, color: '#92400E' }
+					});
+				}
+
+				// Right panel (x2 / y2 + y3): Reference vs Simulated log10(K) PDF & Empirical CDF
+				let maxDensity = 0.5;
 				if (hist?.log_k_centers?.length) {
+					const kMdLabels = hist.log_k_centers.map((lk) => {
+						const kVal = Math.pow(10, lk);
+						if (!Number.isFinite(kVal)) return '—';
+						if (kVal < 0.01) return kVal.toExponential(1);
+						if (kVal < 10) return fmtNum(kVal, 2);
+						return fmtNum(kVal, 1);
+					});
+					maxDensity = Math.max(
+						...(hist.core_density ?? [0]),
+						...(hist.sim_density ?? [0]),
+						0.1
+					);
 					qcTraces.push({
 						type: 'bar',
-						name: 'Ref log₁₀(K) Density',
+						name: 'Ref PDF',
 						x: hist.log_k_centers,
 						y: hist.core_density,
+						customdata: kMdLabels,
 						xaxis: 'x2',
 						yaxis: 'y2',
-						opacity: 0.4,
-						marker: { color: '#2563EB' }
+						marker: {
+							color: 'rgba(13, 148, 136, 0.30)',
+							line: { color: 'rgba(15, 118, 110, 0.78)', width: 0.9 }
+						},
+						hovertemplate:
+							'log₁₀(K): %{x:.2f} (%{customdata} mD)<br>Ref PDF: %{y:.3f}<extra></extra>'
 					});
 					qcTraces.push({
 						type: 'bar',
-						name: 'Sim Cloud Density',
+						name: 'Sim Cloud PDF',
 						x: hist.log_k_centers,
 						y: hist.sim_density,
+						customdata: kMdLabels,
 						xaxis: 'x2',
 						yaxis: 'y2',
-						opacity: 0.4,
-						marker: { color: '#7C3AED' }
+						marker: {
+							color: 'rgba(124, 58, 237, 0.28)',
+							line: { color: 'rgba(109, 40, 217, 0.78)', width: 0.9 }
+						},
+						hovertemplate:
+							'log₁₀(K): %{x:.2f} (%{customdata} mD)<br>Sim Cloud PDF: %{y:.3f}<extra></extra>'
 					});
 					qcTraces.push({
 						type: 'scatter',
@@ -2642,9 +2762,12 @@
 						name: 'Ref CDF',
 						x: hist.log_k_centers,
 						y: hist.core_cdf,
+						customdata: kMdLabels,
 						xaxis: 'x2',
 						yaxis: 'y3',
-						line: { color: '#1D4ED8', width: 2.2 }
+						line: { color: '#0F766E', width: 2.3 },
+						hovertemplate:
+							'log₁₀(K): %{x:.2f} (%{customdata} mD)<br>Ref CDF: %{y:.1%}<extra></extra>'
 					});
 					qcTraces.push({
 						type: 'scatter',
@@ -2652,82 +2775,183 @@
 						name: 'Sim Cloud CDF',
 						x: hist.log_k_centers,
 						y: hist.sim_cdf,
+						customdata: kMdLabels,
 						xaxis: 'x2',
 						yaxis: 'y3',
-						line: { color: '#7C3AED', width: 2.2, dash: 'dash' }
+						line: { color: '#7C3AED', width: 2.3, dash: 'dash' },
+						hovertemplate:
+							'log₁₀(K): %{x:.2f} (%{customdata} mD)<br>Sim Cloud CDF: %{y:.1%}<extra></extra>'
+					});
+
+					// P50 (CDF = 0.5) horizontal guide across Panel 2
+					qcShapes.push({
+						type: 'line',
+						xref: 'paper',
+						yref: 'y3',
+						x0: 0.55,
+						x1: 1.0,
+						y0: 0.5,
+						y1: 0.5,
+						line: { color: '#CBD5E1', width: 1, dash: 'dot' }
+					});
+					qcAnnotations.push({
+						text: 'P50',
+						x: 0.555,
+						y: 0.5,
+						xref: 'paper',
+						yref: 'y3',
+						xanchor: 'left',
+						yanchor: 'bottom',
+						yshift: 1,
+						showarrow: false,
+						font: { family: 'JetBrains Mono', size: 8.5, color: '#94A3B8' }
+					});
+				} else {
+					qcAnnotations.push({
+						text: 'No distribution samples available',
+						x: 0.775,
+						y: 0.5,
+						xref: 'paper',
+						yref: 'paper',
+						xanchor: 'center',
+						yanchor: 'middle',
+						showarrow: false,
+						font: { family: 'Inter', size: 11, color: '#94A3B8' }
 					});
 				}
 
 				const varRatioStr =
 					qc?.variance_ratio != null ? fmtNum(qc.variance_ratio, 2) : '—';
-				const ksStr = qc?.ks_pvalue != null ? fmtNum(qc.ks_pvalue, 3) : '—';
+				const ksDisplay =
+					qc?.ks_pvalue != null
+						? qc.ks_pvalue < 0.001
+							? '<0.001'
+							: `=${fmtNum(qc.ks_pvalue, 3)}`
+						: '=—';
 				const lcStr =
 					qc?.lorenz_core != null && qc?.lorenz_sim != null
 						? `Lc ${fmtNum(qc.lorenz_core, 2)} vs ${fmtNum(qc.lorenz_sim, 2)}`
 						: '';
+				const pairsSuffix =
+					vDiag?.pair_count != null && vDiag.pair_count > 0
+						? ` · n=${vDiag.pair_count.toLocaleString()}`
+						: '';
+
+				qcAnnotations.push(
+					{
+						text: `<b>1D Vertical Variogram</b><br><span style="font-size:9.5px;color:#64748B">${modelLabel} · a=${fmtNum(effRange, 2)} · C₀=${fmtNum(effNugget, 2)}${pairsSuffix}</span>`,
+						x: 0.215,
+						y: 1.03,
+						xref: 'paper',
+						yref: 'paper',
+						xanchor: 'center',
+						yanchor: 'bottom',
+						align: 'center',
+						showarrow: false,
+						font: { family: 'Inter', size: 11, color: '#0F172A' }
+					},
+					{
+						text: `<b>Distribution Parity</b><br><span style="font-size:9.5px;color:#64748B">σ² ratio=${varRatioStr} · KS p${ksDisplay}${lcStr ? ` · ${lcStr}` : ''}</span>`,
+						x: 0.775,
+						y: 1.03,
+						xref: 'paper',
+						yref: 'paper',
+						xanchor: 'center',
+						yanchor: 'bottom',
+						align: 'center',
+						showarrow: false,
+						font: { family: 'Inter', size: 11, color: '#0F172A' }
+					}
+				);
 
 				const cloudQcLayout: any = {
 					...baseLayout,
+					dragmode: 'zoom',
 					barmode: 'overlay',
-					margin: { l: 52, r: 48, t: 38, b: 44 },
+					bargap: 0.08,
+					margin: { l: 54, r: 54, t: 56, b: 84 },
 					legend: {
 						orientation: 'h',
-						y: -0.2,
 						x: 0.5,
+						y: -0.22,
 						xanchor: 'center',
-						font: { size: 9.5 }
+						yanchor: 'top',
+						bgcolor: 'rgba(255,255,255,0.9)',
+						tracegroupgap: 10,
+						font: { family: 'Inter', size: 10, color: '#334155' }
 					},
 					xaxis: {
-						domain: [0, 0.44],
-						title: { text: 'Vertical Lag h (depth units)', font: { size: 10.5 } },
-						gridcolor: '#E2E8F0'
+						...baseLayout.xaxis,
+						domain: [0, 0.43],
+						range: [-maxLagPlot * 0.02, maxLagPlot * 1.04],
+						showline: true,
+						linecolor: '#CBD5E1',
+						linewidth: 1,
+						title: {
+							text: 'Vertical Lag h (depth units)',
+							font: { family: 'Inter', size: 10.5, color: '#0F172A' },
+							standoff: 8
+						}
 					},
 					yaxis: {
+						...baseLayout.yaxis,
 						domain: [0, 1],
-						title: { text: 'Semivariance γ(h)', font: { size: 10.5 } },
-						rangemode: 'tozero',
-						gridcolor: '#E2E8F0'
+						range: [-0.04, yMaxVar],
+						showline: true,
+						linecolor: '#CBD5E1',
+						linewidth: 1,
+						title: {
+							text: 'Semivariance γ(h)',
+							font: { family: 'Inter', size: 10.5, color: '#0F172A' },
+							standoff: 6
+						}
 					},
 					xaxis2: {
-						domain: [0.54, 1],
+						...baseLayout.xaxis,
+						domain: [0.55, 1.0],
 						anchor: 'y2',
-						title: { text: 'log₁₀(Permeability, mD)', font: { size: 10.5 } },
-						gridcolor: '#E2E8F0'
+						showline: true,
+						linecolor: '#CBD5E1',
+						linewidth: 1,
+						title: {
+							text: 'log₁₀(Permeability, mD)',
+							font: { family: 'Inter', size: 10.5, color: '#0F172A' },
+							standoff: 8
+						}
 					},
 					yaxis2: {
+						...baseLayout.yaxis,
 						domain: [0, 1],
 						anchor: 'x2',
-						title: { text: 'PDF Density', font: { size: 10.5 } },
-						rangemode: 'tozero',
-						gridcolor: '#E2E8F0'
+						range: [0, maxDensity * 1.15],
+						showline: true,
+						linecolor: '#CBD5E1',
+						linewidth: 1,
+						title: {
+							text: 'PDF Density',
+							font: { family: 'Inter', size: 10.5, color: '#0F172A' },
+							standoff: 6
+						}
 					},
 					yaxis3: {
+						...baseLayout.yaxis,
+						anchor: 'x2',
 						overlaying: 'y2',
 						side: 'right',
 						range: [0, 1.05],
-						title: { text: 'CDF', font: { size: 10 } },
-						showgrid: false
-					},
-					annotations: [
-						{
-							text: `<b>1D Vertical Variogram</b> (${vDiag?.model ?? 'exp'})`,
-							x: 0.22,
-							y: 1.08,
-							xref: 'paper',
-							yref: 'paper',
-							showarrow: false,
-							font: { size: 11, color: '#0F172A' }
-						},
-						{
-							text: `<b>Distribution Parity</b> (σ² ratio=${varRatioStr}, KS p=${ksStr}${lcStr ? `, ${lcStr}` : ''})`,
-							x: 0.77,
-							y: 1.08,
-							xref: 'paper',
-							yref: 'paper',
-							showarrow: false,
-							font: { size: 11, color: '#0F172A' }
+						tickvals: [0, 0.2, 0.4, 0.6, 0.8, 1.0],
+						showgrid: false,
+						showline: true,
+						linecolor: '#CBD5E1',
+						linewidth: 1,
+						title: {
+							text: 'CDF',
+							font: { family: 'Inter', size: 10.5, color: '#0F172A' },
+							standoff: 6
 						}
-					]
+					},
+					shapes: qcShapes,
+					annotations: qcAnnotations
 				};
 				return { traces: qcTraces, layout: cloudQcLayout };
 			}
@@ -3844,7 +4068,9 @@
 
 				if (
 					(projectData.rockTypingPlotView === 'classifier' ||
-						workbench.multiWellStep === 'rt-classifier') &&
+						(workbench.multiWellStep === 'rt-classifier' &&
+							projectData.rockTypingPlotView !== 'phi-k' &&
+							projectData.rockTypingPlotView !== 'explain')) &&
 					diag.classifier?.contingency_table
 				) {
 					const ct = diag.classifier.contingency_table;
@@ -10921,9 +11147,16 @@
 			const hasTraceColorbar = traces.some(
 				(t: any) => Boolean(t?.marker?.showscale || t?.marker?.colorbar)
 			);
+			const isCloudQcPlot =
+				mode === 'phi-k' &&
+				workbench.scope === 'multi-well' &&
+				workbench.multiWellStep === 'perm-transform' &&
+				projectData.permTransformPlotView === 'cloud-qc' &&
+				Boolean(projectData.permTransformResult?.cloud_diagnostics);
 			if (
 				visibleLegendTraces > 5 &&
 				!hasTraceColorbar &&
+				!isCloudQcPlot &&
 				mode !== 'sw-comparison' &&
 				mode !== 'depth-alignment-qc' &&
 				mode !== 'env-corr-qc' &&
@@ -11942,7 +12175,7 @@
 			</div>
 		{:else if effectiveMode === 'phi-k' && workbench.scope === 'multi-well' && (workbench.multiWellStep === 'rock-typing' || workbench.multiWellStep === 'rt-classifier')}
 			<div class="flex items-center gap-1">
-				{#each [['phi-k', 'Φ–K'], ['vsh-k', 'Vsh–K'], ['neuden-vsh', 'ΦN–ρb'], ['lorenz', 'Lorenz'], ['gmm', 'GMM / BIC'], ['carbonate', 'Φ_sec Vug'], ['classifier', 'ML Matrix'], ['facies', 'Facies QC']] as [rvKey, rvLbl]}
+				{#each [['phi-k', 'Φ–K'], ['vsh-k', 'Vsh–K'], ['neuden-vsh', 'ΦN–ρb'], ['lorenz', 'Lorenz'], ['gmm', 'GMM / BIC'], ['carbonate', 'Φ_sec Vug'], ['classifier', 'ML Matrix'], ['explain', 'Explain'], ['facies', 'Facies QC']] as [rvKey, rvLbl]}
 					<button
 						type="button"
 						onclick={() => (projectData.rockTypingPlotView = rvKey as any)}
@@ -13285,7 +13518,8 @@
 	<div
 		class="relative min-h-0 flex-1 overflow-hidden"
 		style:display={effectiveMode === 'porosity-comparison' ||
-		effectiveMode === 'permeability-comparison'
+		effectiveMode === 'permeability-comparison' ||
+		isRtExplainView
 			? 'none'
 			: undefined}
 	>
@@ -13319,6 +13553,8 @@
 		<div class="min-h-0 flex-1"><PorosityComparisonCanvas /></div>
 	{:else if effectiveMode === 'permeability-comparison'}
 		<div class="min-h-0 flex-1"><PermeabilityComparisonCanvas /></div>
+	{:else if isRtExplainView}
+		<div class="min-h-0 flex-1"><RtExplainabilityCanvas /></div>
 	{/if}
 
 	{#if projectData.selectedScalPointIds.length > 0}

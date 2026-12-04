@@ -7,6 +7,7 @@
 	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
 	import { appStatus } from '$lib/state/status.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { zoneSelectionLabel } from '$lib/state/projectParams.svelte';
 	import {
 		projectData,
@@ -148,6 +149,47 @@
 	let gmmDiag = $derived(diagnostics?.gmm ?? null);
 	let phiKSepDiag = $derived(diagnostics?.phi_k_separation ?? null);
 	let classifierDiag = $derived(diagnostics?.classifier ?? null);
+	let activeWellPropSummary = $derived.by(() => {
+		const rt = projectData.rockTypingResult;
+		const wid = workbench.wellId;
+		if (!rt || !wid || !Array.isArray(rt.log_well_names) || !Array.isArray(rt.log_rock_flags)) {
+			return null;
+		}
+		let total = 0;
+		let resCount = 0;
+		let nonResCount = 0;
+		let resMinM: number | null = null;
+		let resMaxM: number | null = null;
+		const depths = rt.log_depths ?? [];
+		for (let i = 0; i < rt.log_well_names.length; i++) {
+			if (rt.log_well_names[i] !== wid) continue;
+			const rf = rt.log_rock_flags[i];
+			if (rf === null || rf === undefined || !Number.isFinite(rf)) continue;
+			total++;
+			const rInt = Math.round(rf);
+			if (rInt >= 1) {
+				resCount++;
+				const d = depths[i];
+				if (typeof d === 'number' && Number.isFinite(d)) {
+					if (resMinM === null || d < resMinM) resMinM = d;
+					if (resMaxM === null || d > resMaxM) resMaxM = d;
+				}
+			} else if (rInt === 0) {
+				nonResCount++;
+			}
+		}
+		if (total === 0) return null;
+		return {
+			wellId: wid,
+			total,
+			resCount,
+			nonResCount,
+			resPct: Number(((resCount / total) * 100).toFixed(1)),
+			nonResPct: Number(((nonResCount / total) * 100).toFixed(1)),
+			resMinM,
+			resMaxM
+		};
+	});
 	let faciesDiag = $derived(diagnostics?.facies_comparison ?? null);
 	let hasFaciesData = $derived(Boolean(faciesDiag?.has_facies));
 	let activeKScores = $derived<Array<Record<string, any>>>(
@@ -1079,7 +1121,7 @@
 			<!-- Quick Crossplot View Switcher & Shading Mode -->
 			<div class="mt-1.5 space-y-1">
 				<div class="grid grid-cols-4 gap-0.5">
-					{#each [['phi-k', 'Φ–K'], ['vsh-k', 'Vsh–K'], ['neuden-vsh', 'ΦN–ρb'], ['lorenz', 'Lorenz'], ['gmm', 'GMM'], ['carbonate', 'Φ_sec'], ['classifier', 'ML'], ['facies', 'Facies QC']] as [vKey, vLbl]}
+					{#each [['phi-k', 'Φ–K'], ['vsh-k', 'Vsh–K'], ['neuden-vsh', 'ΦN–ρb'], ['lorenz', 'Lorenz'], ['gmm', 'GMM'], ['carbonate', 'Φ_sec'], ['classifier', 'ML'], ['explain', 'Explain'], ['facies', 'Facies QC']] as [vKey, vLbl]}
 						<button
 							type="button"
 							onclick={() => setPlotView(vKey as RockTypingPlotView)}
@@ -1651,7 +1693,11 @@
 							</span>
 							{#if fi.min_depth !== null && fi.max_depth !== null}
 								<span class="mono-num font-medium text-[var(--text-primary)]">
-									{fi.min_depth}–{fi.max_depth} m
+									{depthFromMeters(fi.min_depth, depthDisplay.unit).toFixed(1)}–{depthFromMeters(
+										fi.max_depth,
+										depthDisplay.unit
+									).toFixed(1)}
+									{depthDisplay.unit}
 								</span>
 							{/if}
 						</div>
@@ -1705,6 +1751,66 @@
 								</div>
 							</div>
 						</div>
+
+						{#if activeWellPropSummary}
+							<div
+								class="rounded-xs border border-slate-200 bg-[var(--bg-surface)] px-1.5 py-1 text-[9px] text-[var(--text-secondary)]"
+							>
+								<div class="flex items-center justify-between gap-1">
+									<span class="font-semibold text-[var(--text-primary)]">
+										Active well ({activeWellPropSummary.wellId}):
+									</span>
+									<span class="mono-num font-semibold text-[var(--text-primary)]">
+										{activeWellPropSummary.total.toLocaleString()} pts
+									</span>
+								</div>
+								<div class="mt-0.5 flex flex-wrap items-center justify-between gap-1">
+									<span class="mono-num">
+										<strong class="text-emerald-700"
+											>{activeWellPropSummary.resCount.toLocaleString()}</strong
+										>
+										Res ({activeWellPropSummary.resPct}%) ·
+										<strong class="text-slate-600"
+											>{activeWellPropSummary.nonResCount.toLocaleString()}</strong
+										>
+										DRT 0 ({activeWellPropSummary.nonResPct}%)
+									</span>
+									{#if activeWellPropSummary.resMinM !== null && activeWellPropSummary.resMaxM !== null}
+										<span
+											class="mono-num text-[8.5px] text-[var(--text-muted)]"
+											title="Depth range where DRT 1+ reservoir rock types occur in this well"
+										>
+											Res: {depthFromMeters(
+												activeWellPropSummary.resMinM,
+												depthDisplay.unit
+											).toFixed(0)}–{depthFromMeters(
+												activeWellPropSummary.resMaxM,
+												depthDisplay.unit
+											).toFixed(0)}
+											{depthDisplay.unit}
+										</span>
+									{/if}
+								</div>
+							</div>
+						{/if}
+
+						{#if Array.isArray(classifierDiag?.unevaluated_wells) && classifierDiag.unevaluated_wells.length > 0 && Number(classifierDiag.unevaluated_ml_total ?? 0) > 0}
+							<div
+								class="rounded-xs border border-amber-200 bg-amber-50/80 px-1.5 py-1 text-[8.5px] leading-snug text-amber-900"
+								title={classifierDiag.unevaluated_wells.join(', ')}
+							>
+								<strong>{classifierDiag.unevaluated_wells.length} unevaluated well{classifierDiag.unevaluated_wells.length === 1 ? '' : 's'}</strong>
+								lack PHIT/VSHALE (non-res gate skipped &amp; missing features imputed):
+								<span class="mono-num font-semibold"
+									>{Number(classifierDiag.unevaluated_ml_res_count ?? 0).toLocaleString()}</span
+								>
+								Res /
+								<span class="mono-num"
+									>{Number(classifierDiag.unevaluated_ml_total ?? 0).toLocaleString()}</span
+								>
+								total pts in the field summary.
+							</div>
+						{/if}
 
 						{#if comp.per_drt?.length}
 							<div class="overflow-x-auto">

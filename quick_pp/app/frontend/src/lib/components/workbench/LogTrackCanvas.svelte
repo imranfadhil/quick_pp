@@ -1186,6 +1186,7 @@
 		indicatorValues: (number | null)[];
 		indicatorLabel: string;
 		uniqueFlags: number[];
+		hasZero: boolean;
 		maxFlag: number;
 		isPreview: boolean;
 		hasMl: boolean;
@@ -1224,13 +1225,16 @@
 		});
 		let isPreview = false;
 
-		// Check projectData.rockTypingResult for full-log ML predictions and core-depth indicators if not yet merged into wellData.curves
+		// Prefer active projectData.rockTypingResult for the current well over stale DB curves when available
 		const rtRes = projectData.rockTypingResult;
 		const deptAll = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
 		if (rtRes && workbench.wellId) {
 			const depthToFlag = new Map<number, number>();
+			const depthToFlagExact = new Map<number, number>();
 			const depthToMl = new Map<number, number>();
+			const depthToMlExact = new Map<number, number>();
 			const depthToInd = new Map<number, number>();
+			let hasLogResForWell = false;
 			const indArr =
 				method === 'winland'
 					? rtRes.r35
@@ -1243,7 +1247,8 @@
 			if (Array.isArray(rtRes.well_names)) {
 				for (let j = 0; j < rtRes.well_names.length; j++) {
 					if (rtRes.well_names[j] === workbench.wellId) {
-						const dKey = Math.round(Number(rtRes.depths[j]) * 100);
+						const dNum = Number(rtRes.depths[j]);
+						const dKey = Math.round(dNum * 100);
 						const rfVal = rtRes.rock_flags?.[j];
 						if (typeof rfVal === 'number' && Number.isFinite(rfVal) && rfVal >= 0) {
 							depthToFlag.set(dKey, Math.round(rfVal));
@@ -1263,32 +1268,56 @@
 			if (Array.isArray(rtRes.log_well_names) && Array.isArray(rtRes.log_depths)) {
 				for (let j = 0; j < rtRes.log_well_names.length; j++) {
 					if (rtRes.log_well_names[j] === workbench.wellId) {
-						const dKey = Math.round(Number(rtRes.log_depths[j]) * 100);
+						hasLogResForWell = true;
+						const dNum = Number(rtRes.log_depths[j]);
+						const dKey = Math.round(dNum * 100);
+						const dKeyExact = Math.round(dNum * 1000);
 						const rfVal = rtRes.log_rock_flags?.[j];
 						if (typeof rfVal === 'number' && Number.isFinite(rfVal) && rfVal >= 0) {
-							depthToFlag.set(dKey, Math.round(rfVal));
+							const roundedRf = Math.round(rfVal);
+							depthToFlag.set(dKey, roundedRf);
+							depthToFlagExact.set(dKeyExact, roundedRf);
 						}
 						const mlVal = rtRes.log_rock_flags_ml?.[j];
 						if (typeof mlVal === 'number' && Number.isFinite(mlVal) && mlVal >= 0) {
-							depthToMl.set(dKey, Math.round(mlVal));
+							const roundedMl = Math.round(mlVal);
+							depthToMl.set(dKey, roundedMl);
+							depthToMlExact.set(dKeyExact, roundedMl);
 						}
 					}
 				}
 			}
 
-			if (depthToFlag.size > 0) {
-				flags = indices.map((i, idx) => {
-					const cur = flags[idx];
-					if (cur !== null && cur >= 0) return cur;
-					return depthToFlag.get(Math.round(Number(deptAll[i]) * 100)) ?? cur;
+			if (hasLogResForWell) {
+				flags = indices.map((i) => {
+					const dNum = Number(deptAll[i]);
+					return (
+						depthToFlagExact.get(Math.round(dNum * 1000)) ??
+						depthToFlag.get(Math.round(dNum * 100)) ??
+						null
+					);
 				});
-			}
-			if (depthToMl.size > 0) {
-				mlFlags = indices.map((i, idx) => {
-					const cur = mlFlags[idx];
-					if (cur !== null && cur >= 0) return cur;
-					return depthToMl.get(Math.round(Number(deptAll[i]) * 100)) ?? null;
+				mlFlags = indices.map((i) => {
+					const dNum = Number(deptAll[i]);
+					return (
+						depthToMlExact.get(Math.round(dNum * 1000)) ??
+						depthToMl.get(Math.round(dNum * 100)) ??
+						null
+					);
 				});
+			} else {
+				if (depthToFlag.size > 0) {
+					flags = indices.map((i, idx) => {
+						const matched = depthToFlag.get(Math.round(Number(deptAll[i]) * 100));
+						return matched !== undefined ? matched : flags[idx];
+					});
+				}
+				if (depthToMl.size > 0) {
+					mlFlags = indices.map((i, idx) => {
+						const matched = depthToMl.get(Math.round(Number(deptAll[i]) * 100));
+						return matched !== undefined ? matched : mlFlags[idx];
+					});
+				}
 			}
 			if (depthToInd.size > 0 && !indicatorValues.some((v) => v !== null)) {
 				indicatorValues = indices.map(
@@ -1311,8 +1340,8 @@
 			}
 		}
 
-		// Live fallback calculation from PHIT & PERM if ROCK_FLAG is still absent
-		if (!flags.some((v) => v !== null && v >= 1)) {
+		// Live fallback calculation from PHIT & PERM if ROCK_FLAG is completely absent (do not overwrite valid DRT 0 intervals)
+		if (!flags.some((v) => v !== null && v >= 0)) {
 			const phitCurve = wellData.curves['PHIT'];
 			const permCurve =
 				wellData.curves['PERM'] ??
@@ -1380,8 +1409,10 @@
 		}
 
 		const uniqueSet = new Set<number>();
+		let hasZero = false;
 		for (const v of flags) {
 			if (v !== null && v >= 1) uniqueSet.add(v);
+			else if (v === 0) hasZero = true;
 		}
 		const uniqueFlags = Array.from(uniqueSet).sort((a, b) => a - b);
 		const maxFlag = Math.max(
@@ -1396,6 +1427,7 @@
 			indicatorValues,
 			indicatorLabel,
 			uniqueFlags,
+			hasZero,
 			maxFlag,
 			isPreview,
 			hasMl
@@ -3124,7 +3156,7 @@
 		// and improves it with zero-bleed stepped ('hv') rectangular blocks, unified ROCK_TYPE_PALETTE colors,
 		// a stepped reservoir-quality staircase curve, and rich DRT + indicator (FZI / R35 / RFN) hover tooltips.
 		const rtInfo = activeRockTypeInfo;
-		if (rtInfo.uniqueFlags.length > 0) {
+		if (rtInfo.uniqueFlags.length > 0 || rtInfo.hasZero) {
 			const sampleFlagAt = (sIdx: number): number => {
 				const g = sampleGrid[sIdx];
 				if (!g || g.visIdx < 0) return -1;
@@ -4019,6 +4051,8 @@
 			projectData.drtMethod,
 			projectData.activeDrtCutoffs,
 			projectData.rockTypingResult,
+			projectData.drtClassifierPropagated,
+			projectData.drtPropagationMode,
 			renderGen,
 			...NON_CORE_TRACK_MNEMONICS.map((m) => curves[m])
 		];
@@ -4835,6 +4869,35 @@
 	}
 
 	let readout = $derived(wellData.getReadoutAtDepth(activeInspectionDepth));
+	let inspectionRockFlag = $derived.by<number | null>(() => {
+		if (activeInspectionDepth !== null && activeRockTypeInfo.flags.length > 0) {
+			const vis = wellData.visibleIndices;
+			const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+			let bestIdx = -1;
+			let bestDist = Infinity;
+			for (let k = 0; k < vis.length && k < activeRockTypeInfo.flags.length; k++) {
+				const d = deptArr[vis[k]];
+				if (typeof d === 'number' && Number.isFinite(d)) {
+					const dist = Math.abs(d - activeInspectionDepth);
+					if (dist < bestDist) {
+						bestDist = dist;
+						bestIdx = k;
+					}
+				}
+			}
+			if (bestIdx >= 0 && bestDist <= 0.5) {
+				const f = activeRockTypeInfo.flags[bestIdx];
+				if (f !== null && f !== undefined && Number.isFinite(f) && f >= 0) {
+					return Math.round(f);
+				}
+			}
+		}
+		const fallback = readout.ROCK_FLAG ?? readout.ROCK_FLAG_ML ?? readout.DRT;
+		if (fallback !== null && fallback !== undefined && Number.isFinite(Number(fallback)) && Number(fallback) >= 0) {
+			return Math.round(Number(fallback));
+		}
+		return null;
+	});
 	let fptCursorInfo = $derived.by(() => {
 		if (!fptTrackVisible || !fptOverlayResult || !showInspectionLine || activeInspectionDepth === null) {
 			return null;
@@ -6128,8 +6191,17 @@
 						{activeRockTypeInfo.indicatorLabel}{activeRockTypeInfo.hasMl ? ' · ML' : ''}
 					</span>
 				</div>
-				{#if activeRockTypeInfo.uniqueFlags.length > 0}
+				{#if activeRockTypeInfo.uniqueFlags.length > 0 || activeRockTypeInfo.hasZero}
 					<div class="flex flex-wrap items-center justify-center gap-0.5 px-0.5">
+						{#if activeRockTypeInfo.hasZero}
+							<span
+								class="mono-num rounded-2xs inline-flex h-3 min-w-[12px] items-center justify-center px-0.5 text-[7px] font-bold text-white shadow-2xs"
+								style="background-color: {getRockTypeColor(0)}"
+								title="DRT 0 (Non-Reservoir)"
+							>
+								0
+							</span>
+						{/if}
 						{#each activeRockTypeInfo.uniqueFlags.slice(0, 6) as rf (rf)}
 							<span
 								class="mono-num rounded-2xs inline-flex h-3 min-w-[12px] items-center justify-center px-0.5 text-[7px] font-bold text-white shadow-2xs"
@@ -6141,6 +6213,9 @@
 						{/each}
 					</div>
 					<div class="flex h-0.5 w-full overflow-hidden rounded-full">
+						{#if activeRockTypeInfo.hasZero}
+							<div class="h-full flex-1" style="background: {getRockTypeColor(0)}"></div>
+						{/if}
 						{#each activeRockTypeInfo.uniqueFlags as rf (rf)}
 							<div
 								class="h-full flex-1"
@@ -7275,15 +7350,15 @@
 							class="border-b border-slate-300 pb-0.5 text-[7.5px] font-bold text-slate-700"
 							>DRT</span
 						>
-						{#if (readout.ROCK_FLAG ?? readout.ROCK_FLAG_ML ?? readout.DRT) !== null && (readout.ROCK_FLAG ?? readout.ROCK_FLAG_ML ?? readout.DRT) !== undefined && Number(readout.ROCK_FLAG ?? readout.ROCK_FLAG_ML ?? readout.DRT) >= 1}
-							{@const rfVal = Math.round(
-								Number(readout.ROCK_FLAG ?? readout.ROCK_FLAG_ML ?? readout.DRT)
-							)}
+						{#if inspectionRockFlag !== null}
 							<span
 								class="mono-num rounded-2xs mt-0.5 px-1 py-0 text-[8px] font-bold text-white shadow-2xs"
-								style="background-color: {getRockTypeColor(rfVal)}"
+								style="background-color: {getRockTypeColor(inspectionRockFlag)}"
+								title={inspectionRockFlag === 0
+									? 'DRT 0 (Non-Reservoir)'
+									: `DRT ${inspectionRockFlag}`}
 							>
-								{rfVal}
+								{inspectionRockFlag === 0 ? '0 (NR)' : inspectionRockFlag}
 							</span>
 						{:else}
 							<span class="mt-0.5 text-[7.5px] text-slate-600">—</span>
