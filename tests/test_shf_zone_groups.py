@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from quick_pp.app.backend.services.database import dataframe_to_records
 from quick_pp.app.backend.services.workspace import (
     ShfZoneGroupSpec,
     _expand_shf_zone_group_maps,
@@ -158,6 +159,12 @@ def test_optimize_fwl_with_zone_groups():
     assert all(
         "fwl_offset_from_system" in item for item in sys_well_metrics["Upper Sand"]
     )
+    # Regression: dataframe_to_records must serialize list-valued member_zones & bool is_group cleanly
+    zm_records = dataframe_to_records(zm.round(4))
+    assert len(zm_records) == 2
+    upper_rec = next(r for r in zm_records if r["zone"] == "Upper Sand")
+    assert upper_rec["member_zones"] == ["Z1", "Z2"]
+    assert upper_rec["is_group"] is True
 
 
 def test_extract_fluid_contacts_brackets_across_grouped_zones():

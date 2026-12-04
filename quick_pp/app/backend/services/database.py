@@ -1865,8 +1865,12 @@ def _sanitize_for_json(obj):
         return obj
     elif isinstance(obj, dict):
         return {k: _sanitize_for_json(v) for k, v in obj.items()}
-    elif isinstance(obj, (list, tuple)):
+    elif isinstance(obj, (list, tuple, set)):
         return [_sanitize_for_json(item) for item in obj]
+    elif isinstance(obj, np.ndarray):
+        return [_sanitize_for_json(item) for item in obj.tolist()]
+    elif isinstance(obj, np.bool_):
+        return bool(obj)
     elif isinstance(obj, (np.floating, np.integer)):
         # Handle numpy types
         if isinstance(obj, np.floating) and (np.isnan(obj) or np.isinf(obj)):
@@ -1877,7 +1881,9 @@ def _sanitize_for_json(obj):
 
 def _series_to_py_list(series: pd.Series) -> list:
     """Convert a pandas Series to a native Python list with NaN/Inf mapped to None."""
-    if pd.api.types.is_numeric_dtype(series):
+    if pd.api.types.is_bool_dtype(series):
+        return [None if pd.isna(x) else bool(x) for x in series.tolist()]
+    elif pd.api.types.is_numeric_dtype(series):
         arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64)
         finite = np.isfinite(arr)
         py_vals = arr.tolist()
@@ -1886,12 +1892,15 @@ def _series_to_py_list(series: pd.Series) -> list:
         s = series.dt.strftime("%Y-%m-%dT%H:%M:%S")
         return [None if pd.isna(x) else str(x) for x in s.tolist()]
     else:
-        return [
-            None
-            if pd.isna(x)
-            else (_sanitize_for_json(x) if isinstance(x, np.generic) else x)
-            for x in series.tolist()
-        ]
+        out = []
+        for x in series.tolist():
+            if isinstance(x, (list, tuple, dict, set, np.ndarray)):
+                out.append(_sanitize_for_json(x))
+            elif pd.isna(x):
+                out.append(None)
+            else:
+                out.append(_sanitize_for_json(x) if isinstance(x, np.generic) else x)
+        return out
 
 
 def dataframe_to_columnar(df: pd.DataFrame) -> Dict[str, Any]:

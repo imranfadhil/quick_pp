@@ -8,7 +8,6 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthAxisTicks, depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
-	import { evalPermTransformEquation, getFitExtraCoeffs } from '$lib/utils/permTransform';
 
 	let plotContainer = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
@@ -604,10 +603,14 @@
 
 	function resolveEffectiveFwl(zoneFilter: string, wellZones: string[]): number | null {
 		const sp = projectData.shfParams;
+		const fallback = Number.isFinite(sp.fwl) && sp.fwl > 0 ? Number(sp.fwl) : null;
 		if (!projectData.shfOptParams.solvePerZone) {
-			return Number.isFinite(sp.fwl) && sp.fwl > 0 ? Number(sp.fwl) : null;
+			return fallback;
 		}
-		const fwlByZone = sp.fwlByZone ?? projectData.shfResult?.fwl_by_zone ?? {};
+		const fwlByZone = sp.fwlByZone ?? projectData.shfResult?.fwl_by_zone;
+		if (!fwlByZone || Object.keys(fwlByZone).length === 0) {
+			return fallback;
+		}
 		if (zoneFilter !== 'ALL' && zoneFilter !== 'SELECTED') {
 			const grp = projectData.shfGroupForZone(zoneFilter);
 			if (grp && fwlByZone[grp.name] !== undefined) {
@@ -617,8 +620,10 @@
 				return Number(fwlByZone[zoneFilter]);
 			}
 		}
+		const seen = new Set<string>();
 		for (const z of wellZones) {
-			if (!z || z === 'ALL' || z === 'SELECTED') continue;
+			if (!z || z === 'ALL' || z === 'SELECTED' || seen.has(z)) continue;
+			seen.add(z);
 			const grp = projectData.shfGroupForZone(z);
 			if (grp && fwlByZone[grp.name] !== undefined) {
 				return Number(fwlByZone[grp.name]);
@@ -627,7 +632,7 @@
 				return Number(fwlByZone[z]);
 			}
 		}
-		return Number.isFinite(sp.fwl) && sp.fwl > 0 ? Number(sp.fwl) : null;
+		return fallback;
 	}
 
 	const SYSTEM_BRACKET_COLORS = [
@@ -638,120 +643,6 @@
 		'#DB2777',
 		'#4F46E5'
 	];
-
-	/**
-	 * Continuous SHF fallback evaluator for stick plot depths where saved/cached SHF is missing or sparse
-	 * (e.g. when Rock Typing or SHF was previously computed only at core plug depths).
-	 */
-	function evalContinuousShfFallback(
-		phit: number | null,
-		tvd: number,
-		effFwl: number | null
-	): number | null {
-		if (phit === null || !Number.isFinite(phit) || phit <= 0.005) return 1.0;
-		if (effFwl === null || !Number.isFinite(effFwl)) return null;
-		const hAboveFwl = effFwl - tvd;
-		if (hAboveFwl <= 0) return 1.0;
-
-		const sp = projectData.shfParams;
-		const model = projectData.shfResult?.model ?? sp.model ?? 'leverett_j';
-		const conv = (sp.unit ?? 'metric') === 'metric' ? 0.433 * 3.28084 : 0.433;
-		const gradPsi = Math.max(1e-4, ((sp.gw ?? 1.05) - (sp.ghc ?? 0.8)) * conv);
-		const pc = Math.max(1e-4, hAboveFwl * gradPsi);
-
-		// Estimate permeability from porosity using permTransformResult fits or Timur-Coates correlation
-		let permEst = Math.max(0.05, 0.15 * Math.pow(10, 12.5 * phit));
-		const ptRes = untrack(() => projectData.permTransformResult);
-		const ptFits = ptRes?.fits;
-		if (ptRes && (ptRes.global_fit || (ptFits && Object.keys(ptFits).length > 0))) {
-			const isGlobalPt = (ptRes.fit_scope ?? 'per_rt') === 'global';
-			const activeFit = isGlobalPt
-				? (ptRes.global_fit ?? (ptFits ? Object.values(ptFits)[0] : undefined))
-				: (ptFits ? Object.values(ptFits)[0] : ptRes.global_fit);
-			if (activeFit && Number.isFinite(activeFit.a) && Number.isFinite(activeFit.b)) {
-				const ptExtraPreds = ptRes.extra_predictors ?? [];
-				const ptExtraCoeffs = getFitExtraCoeffs(activeFit, ptExtraPreds);
-				const refVals =
-					ptExtraPreds.length > 0
-						? {
-								VSHALE: activeFit.predictor_medians?.['VSHALE'] ?? 0.15,
-								SWIRR: activeFit.predictor_medians?.['SWIRR'] ?? 0.25,
-								DT: activeFit.predictor_medians?.['DT'] ?? 70.0
-							}
-						: null;
-				const rawPerm = evalPermTransformEquation(
-					Math.max(1e-4, phit),
-					activeFit.a,
-					activeFit.b,
-					ptRes.equation_type ?? 'power_law',
-					ptExtraPreds,
-					ptExtraCoeffs,
-					refVals
-				);
-				if (rawPerm !== null && Number.isFinite(rawPerm) && rawPerm > 0) {
-					permEst = Math.max(0.01, rawPerm);
-				}
-			}
-		}
-
-		// Determine Rock Type from active DRT cutoffs (FZI / Winland / Lucia)
-		let rt = 1;
-		const cutoffs = untrack(() => projectData.activeDrtCutoffs) || [];
-		if (cutoffs.length > 0) {
-			const phiz = phit / Math.max(1.0 - phit, 0.01);
-			const rqi = 0.0314 * Math.sqrt(permEst / Math.max(phit, 0.005));
-			const fzi = rqi / Math.max(phiz, 0.01);
-			// Higher FZI = better rock (RT 1 = highest FZI)
-			const sortedCutoffs = [...cutoffs].sort((a, b) => b - a);
-			rt = 1;
-			for (const c of sortedCutoffs) {
-				if (fzi < c) rt++;
-			}
-		}
-
-		const fits = projectData.shfResult?.fits || {};
-		const fitKeys = Object.keys(fits);
-		const fit =
-			fits[String(rt)] ??
-			(fitKeys.length > 0 ? fits[fitKeys[Math.min(rt - 1, fitKeys.length - 1)]] : null);
-
-		const a = fit && Number.isFinite(fit.a) && fit.a > 0 ? Number(fit.a) : 0.22;
-		const b =
-			fit && Number.isFinite(fit.b) && Math.abs(fit.b) > 0 ? Math.abs(Number(fit.b)) : 0.35;
-
-		if (model === 'skelt_harrison') {
-			const c = fit && Number.isFinite(fit.c) ? Number(fit.c) : 1.5;
-			const d = fit && Number.isFinite(fit.d) ? Number(fit.d) : 0.5;
-			const sw =
-				1.0 - a * Math.exp(-Math.pow(Math.max(b, 1e-4) / Math.max(hAboveFwl + d, 1e-4), c));
-			return Math.max(0.02, Math.min(1.0, sw));
-		}
-		if (model === 'cuddy') {
-			const bvw = a * Math.pow(pc, -b);
-			return Math.max(0.02, Math.min(1.0, bvw / Math.max(phit, 0.01)));
-		}
-
-		// Leverett-J: J = 0.2166 * Pc * sqrt(k / phi) / (ift * cos(theta))
-		const iftCos = Math.max(
-			1e-4,
-			(sp.ift || 30.0) * Math.cos(((sp.theta ?? 30.0) * Math.PI) / 180.0)
-		);
-		const jVal = (0.2166 * pc * Math.sqrt(permEst / Math.max(phit, 0.005))) / iftCos;
-		if (jVal <= 1e-6) return 1.0;
-		const swn = Math.max(0.0, Math.min(1.0, Math.pow(jVal / Math.max(a, 1e-4), -1.0 / b)));
-		const useRawSw = (sp.jSatMode ?? 'swn') === 'sw';
-		if (useRawSw) {
-			return Math.max(0.02, Math.min(1.0, swn));
-		}
-		const swirrVal =
-			(sp.swirrSource ?? 'poro_perm') === 'poro_perm'
-				? projectData.evalSwirrValue(phit, permEst, rt)
-				: Math.min(
-						0.25,
-						Math.max(0.04, 0.08 * Math.pow(permEst / Math.max(phit, 0.01), -0.12))
-					);
-		return Math.max(swirrVal, Math.min(1.0, swirrVal + swn * (1.0 - swirrVal)));
-	}
 
 	let lastZoneFilter = $state<string>(workbench.stickPlotZoneFilter);
 	let lastSelectedZones = $state<string>(workbench.selectedZones.join(','));
@@ -1051,20 +942,6 @@
 			const liveVal = findNearestDepthValue(wShfMap.depths, wShfMap.values, md, 2.5);
 			if (liveVal !== undefined) shf = liveVal;
 		}
-		if (
-			(shf === null || shf === undefined || !Number.isFinite(shf)) &&
-			phit !== null &&
-			Number.isFinite(phit)
-		) {
-			const activeZone = workbench.stickPlotZoneFilter;
-			const sampleFwl = resolveEffectiveFwl(activeZone !== 'ALL' ? activeZone : zn, [
-				zn,
-				...w.zones
-			]);
-			if (sampleFwl !== null) {
-				shf = evalContinuousShfFallback(phit, tvdVal, sampleFwl);
-			}
-		}
 
 		const bvoh =
 			phit !== null && shf !== null && Number.isFinite(phit) && Number.isFinite(shf)
@@ -1077,7 +954,7 @@
 		);
 
 		const activeZone = workbench.stickPlotZoneFilter;
-		const fwl = resolveEffectiveFwl(activeZone !== 'ALL' ? activeZone : zn, [zn, ...w.zones]);
+		const fwl = resolveEffectiveFwl(activeZone !== 'ALL' ? activeZone : zn, [zn]);
 
 		return {
 			well: w.well_name,
@@ -1153,6 +1030,47 @@
 		let maxTvd = -Infinity;
 
 		const xMax = 0.4;
+		const spGlobal = projectData.shfParams;
+		const solvePerZoneActive = projectData.shfOptParams.solvePerZone;
+		const globalFwlFallback =
+			Number.isFinite(spGlobal.fwl) && spGlobal.fwl > 0 ? Number(spGlobal.fwl) : null;
+		const fwlByZoneRaw = spGlobal.fwlByZone ?? projectData.shfResult?.fwl_by_zone ?? {};
+
+		// O(1) lookup maps built once per render instead of per sample
+		const zoneToFwlMap = new Map<string, number>();
+		if (solvePerZoneActive) {
+			for (const [k, v] of Object.entries(fwlByZoneRaw)) {
+				if (k && typeof v === 'number' && Number.isFinite(v)) {
+					zoneToFwlMap.set(k.trim().toUpperCase(), v);
+				}
+			}
+			for (const grp of spGlobal.zoneGroups ?? []) {
+				const gName = grp.name.trim();
+				const gFwl = zoneToFwlMap.get(gName.toUpperCase());
+				if (gFwl !== undefined) {
+					for (const mz of grp.zones) {
+						zoneToFwlMap.set(mz.trim().toUpperCase(), gFwl);
+					}
+				}
+			}
+		}
+		const explicitSystemKeysUpper = new Set<string>();
+		if (solvePerZoneActive) {
+			for (const k of Object.keys(spGlobal.fwlByZone ?? {})) {
+				explicitSystemKeysUpper.add(k.trim().toUpperCase());
+			}
+			for (const k of Object.keys(spGlobal.fluidSystemByZone ?? {})) {
+				explicitSystemKeysUpper.add(k.trim().toUpperCase());
+			}
+			for (const k of Object.keys(spGlobal.gocByZone ?? {})) {
+				explicitSystemKeysUpper.add(k.trim().toUpperCase());
+			}
+			if (projectData.shfOptParams.useMdtPrior) {
+				for (const k of Object.keys(spGlobal.mdtPriorsByZone ?? {})) {
+					explicitSystemKeysUpper.add(k.trim().toUpperCase());
+				}
+			}
+		}
 
 		wells.forEach((w, wIdx) => {
 			const axisRefA = showLogs ? (wIdx === 0 ? 'x' : `x${2 * wIdx + 1}`) : null;
@@ -1216,7 +1134,15 @@
 			const fillBvohArr: number[] = [];
 			const fillVcoalArr: number[] = [];
 			let prevValidTvd: number | null = null;
-			const wellEffFwl = resolveEffectiveFwl(activeZone, w.zones);
+			const wellEffFwl =
+				activeZone !== 'ALL' && activeZone !== 'SELECTED'
+					? (zoneToFwlMap.get(activeZone.toUpperCase()) ?? globalFwlFallback)
+					: globalFwlFallback;
+			// Single-pass per-zone TVD bounds & gas flag collected during the main sample loop (O(N), zero extra scans)
+			const wellZoneStats = new Map<
+				string,
+				{ minTvd: number; maxTvd: number; hasGas: boolean }
+			>();
 
 			for (let i = 0; i < w.tvd.length; i++) {
 				const tvd = w.tvd[i];
@@ -1286,26 +1212,14 @@
 				const grVal = w.gr ? w.gr[i] : null;
 				const vcoalVal = w.vcoal ? w.vcoal[i] : null;
 
-				// Prefer live SHF from projectData.shfResult if available (nearest-depth lookup within 2.5m),
-				// then saved w.shf[i], and fall back to continuous model evaluation when SHF is sparse/null
+				// Display computed live SHF (projectData.shfResult) or saved w.shf[i] only —
+				// never synthesize client-side fallback SHF curves on uncomputed intervals.
 				let shf = w.shf[i];
 				if (wShfMap && md !== null) {
 					const liveVal = findNearestDepthValue(wShfMap.depths, wShfMap.values, md, 2.5);
 					if (liveVal !== undefined) {
 						shf = liveVal;
 					}
-				}
-				if (
-					(shf === null || shf === undefined || !Number.isFinite(shf)) &&
-					phit !== null &&
-					Number.isFinite(phit)
-				) {
-					const sampleFwl =
-						resolveEffectiveFwl(activeZone !== 'ALL' ? activeZone : zn, [
-							zn,
-							...w.zones
-						]) ?? wellEffFwl;
-					shf = evalContinuousShfFallback(phit, tvd, sampleFwl);
 				}
 
 				const bvoh =
@@ -1316,6 +1230,20 @@
 				const isGas =
 					(w.gas_flag && w.gas_flag[i] === 1) ||
 					(w.bvg && w.bvg[i] !== null && Number(w.bvg[i]) > 0.005);
+
+				// Track single-pass per-zone bounds & gas indicator for fast system overlay rendering
+				if (zn && zn !== 'ALL' && zn !== 'Unknown') {
+					const zUp = zn.toUpperCase();
+					let zStat = wellZoneStats.get(zUp);
+					if (!zStat) {
+						zStat = { minTvd: tvd, maxTvd: tvd, hasGas: Boolean(isGas) };
+						wellZoneStats.set(zUp, zStat);
+					} else {
+						if (tvd < zStat.minTvd) zStat.minTvd = tvd;
+						if (tvd > zStat.maxTvd) zStat.maxTvd = tvd;
+						if (isGas) zStat.hasGas = true;
+					}
+				}
 				const bvoVal = bvo !== null && Number.isFinite(bvo) ? Math.max(0, bvo) : 0;
 				const gasVal = isGas ? bvoVal : 0;
 				const oilVal = !isGas ? bvoVal : 0;
@@ -1524,7 +1452,7 @@
 						contactMap[c.type.toUpperCase()] = c.tvd;
 					}
 				}
-				const effFwl = resolveEffectiveFwl(activeZone, w.zones);
+				const effFwl = wellEffFwl;
 				const wellTopTvd = isFlattened ? w.min_tvd - datumDepth : w.min_tvd;
 				const wellBotTvd = isFlattened ? w.max_tvd - datumDepth : w.max_tvd;
 
@@ -1592,19 +1520,31 @@
 					(fs !== 'gas_oil_water' && owc !== null && gwc === null && goc === null);
 
 				if (useSystemContacts) {
-					// Per-System Clipped Fluid Bands, Group Brackets & Labeled FWL Lines
-					const wellZoneNames = new Set<string>();
-					for (const zn of w.zones || []) {
-						if (zn && zn !== 'ALL' && zn !== 'Unknown') wellZoneNames.add(zn);
+					// Fast O(T) top-based bounds lookup per well (sorted once per well instead of per system)
+					const topZoneBounds = new Map<string, { startTvd: number; endTvd: number }>();
+					if (w.tops && w.tops.length > 0) {
+						const sortedTops = [...w.tops]
+							.filter((t) => Number.isFinite(t.depth) && Number.isFinite(t.tvd))
+							.sort((a, b) => a.depth - b.depth);
+						for (let ti = 0; ti < sortedTops.length; ti++) {
+							const top = sortedTops[ti];
+							const tUp = top.name.trim().toUpperCase();
+							let nextTvd = w.max_tvd ?? top.tvd + 200;
+							for (let tj = ti + 1; tj < sortedTops.length; tj++) {
+								if (sortedTops[tj].depth > top.depth + 0.5) {
+									nextTvd = sortedTops[tj].tvd;
+									break;
+								}
+							}
+							const prev = topZoneBounds.get(tUp);
+							if (!prev) {
+								topZoneBounds.set(tUp, { startTvd: top.tvd, endTvd: nextTvd });
+							} else {
+								if (top.tvd < prev.startTvd) prev.startTvd = top.tvd;
+								if (nextTvd > prev.endTvd) prev.endTvd = nextTvd;
+							}
+						}
 					}
-					for (const tp of w.tops || []) {
-						if (tp?.name) wellZoneNames.add(tp.name);
-					}
-					const scopedZones = Array.from(wellZoneNames).filter(
-						(z) =>
-							(!activeSet || activeSet.has(z)) &&
-							(!globalSelectedZones || globalSelectedZones.has(z))
-					);
 
 					const wellSystems: Array<{
 						name: string;
@@ -1613,11 +1553,16 @@
 						groupIdx: number;
 					}> = [];
 					const coveredUpper = new Set<string>();
+					const activeSysUp = activeShfSys.toUpperCase();
 
+					// 1. Always include custom multi-zone groups present in this well
 					customGroups.forEach((grp, gIdx) => {
-						const presentMembers = grp.zones.filter((mz) =>
-							scopedZones.some((sz) => sz.toUpperCase() === mz.toUpperCase())
-						);
+						const presentMembers = grp.zones.filter((mz) => {
+							const mu = mz.trim().toUpperCase();
+							if (activeSet && !activeSet.has(mz)) return false;
+							if (globalSelectedZones && !globalSelectedZones.has(mz)) return false;
+							return wellZoneStats.has(mu) || topZoneBounds.has(mu);
+						});
 						if (presentMembers.length > 0) {
 							wellSystems.push({
 								name: grp.name.trim(),
@@ -1625,38 +1570,98 @@
 								isGroup: true,
 								groupIdx: gIdx
 							});
-							for (const pm of presentMembers) coveredUpper.add(pm.toUpperCase());
+							for (const pm of presentMembers) coveredUpper.add(pm.trim().toUpperCase());
 						}
 					});
 
-					for (const sz of scopedZones) {
-						if (!coveredUpper.has(sz.toUpperCase())) {
-							wellSystems.push({
-								name: sz,
-								members: [sz],
-								isGroup: false,
-								groupIdx: -1
+					// 2. Include ungrouped zones ONLY when they have an explicit override or are focused
+					// (prevents rendering 80+ identical fallback rects/lines per well that freeze Plotly SVG)
+					const candidateUngrouped: string[] = [];
+					const seenCand = new Set<string>();
+					for (const zKey of [
+						...Array.from(wellZoneStats.keys()),
+						...Array.from(topZoneBounds.keys())
+					]) {
+						if (coveredUpper.has(zKey) || seenCand.has(zKey)) continue;
+						seenCand.add(zKey);
+						const isFocusedZone = activeSysUp !== 'ALL' && zKey === activeSysUp;
+						if (isFocusedZone || explicitSystemKeysUpper.has(zKey)) {
+							candidateUngrouped.push(zKey);
+						}
+					}
+					// Cap ungrouped per-system overlays per well to keep Plotly SVG layout snappy
+					const maxUngroupedOverlays = 14;
+					for (const zKey of candidateUngrouped.slice(0, maxUngroupedOverlays)) {
+						// Recover original casing if available
+						const origName =
+							w.tops?.find((t) => t.name.trim().toUpperCase() === zKey)?.name ?? zKey;
+						wellSystems.push({
+							name: origName,
+							members: [origName],
+							isGroup: false,
+							groupIdx: -1
+						});
+					}
+
+					// Base subtle global shading underneath when ungrouped zones aren't individually drawn
+					if (wellSystems.length === 0 || activeShfSys === 'ALL') {
+						const baseContact = owc ?? fwl ?? wellBotTvd;
+						if (baseContact > wellTopTvd) {
+							shapes.push({
+								type: 'rect',
+								xref: axisRefB,
+								yref: 'y',
+								x0: 0,
+								x1: xMax,
+								y0: wellTopTvd,
+								y1: Math.min(wellBotTvd, baseContact),
+								fillcolor: isGasRegime
+									? 'rgba(239, 68, 68, 0.05)'
+									: 'rgba(22, 163, 74, 0.05)',
+								line: { width: 0 },
+								layer: 'below'
+							});
+						}
+						if (wellBotTvd > baseContact) {
+							shapes.push({
+								type: 'rect',
+								xref: axisRefB,
+								yref: 'y',
+								x0: 0,
+								x1: xMax,
+								y0: Math.max(wellTopTvd, baseContact),
+								y1: wellBotTvd,
+								fillcolor: 'rgba(37, 99, 235, 0.05)',
+								line: { width: 0 },
+								layer: 'below'
 							});
 						}
 					}
 
 					const renderedSysFwls: number[] = [];
 					for (const sys of wellSystems) {
-						const sysBounds = getWellMultiZoneBounds(w, new Set(sys.members));
-						if (
-							!sysBounds ||
-							!Number.isFinite(sysBounds.startTvd) ||
-							!Number.isFinite(sysBounds.endTvd) ||
-							sysBounds.endTvd <= sysBounds.startTvd
-						) {
+						let startTvd = Infinity;
+						let endTvd = -Infinity;
+						let sysHasGasFromLogs = false;
+						for (const mz of sys.members) {
+							const mu = mz.trim().toUpperCase();
+							const tb = topZoneBounds.get(mu);
+							const zs = wellZoneStats.get(mu);
+							if (tb) {
+								if (tb.startTvd < startTvd) startTvd = tb.startTvd;
+								if (tb.endTvd > endTvd) endTvd = tb.endTvd;
+							}
+							if (zs) {
+								if (zs.minTvd < startTvd) startTvd = zs.minTvd;
+								if (zs.maxTvd > endTvd) endTvd = zs.maxTvd;
+								if (zs.hasGas) sysHasGasFromLogs = true;
+							}
+						}
+						if (!Number.isFinite(startTvd) || !Number.isFinite(endTvd) || endTvd <= startTvd) {
 							continue;
 						}
-						const sysTopEff = isFlattened
-							? sysBounds.startTvd - datumDepth
-							: sysBounds.startTvd;
-						const sysBotEff = isFlattened
-							? sysBounds.endTvd - datumDepth
-							: sysBounds.endTvd;
+						const sysTopEff = isFlattened ? startTvd - datumDepth : startTvd;
+						const sysBotEff = isFlattened ? endTvd - datumDepth : endTvd;
 						const isFocused =
 							activeShfSys === 'ALL' ||
 							activeShfSys.toUpperCase() === sys.name.toUpperCase();
@@ -1766,18 +1771,8 @@
 								});
 							}
 						} else {
-							// Check whether this system interval has gas logs when fluid is 'auto'
-							let sysHasGas = sysFluid === 'gas';
-							if (sysFluid === 'auto' && w.gas_flag) {
-								const mSet = new Set(sys.members.map((m) => m.toUpperCase()));
-								for (let k = 0; k < w.tvd.length; k++) {
-									const zItem = (w.zones?.[k] ?? '').toUpperCase();
-									if (mSet.has(zItem) && w.gas_flag[k] === 1) {
-										sysHasGas = true;
-										break;
-									}
-								}
-							}
+							const sysHasGas =
+								sysFluid === 'gas' || (sysFluid === 'auto' && sysHasGasFromLogs);
 							const hcFillColor = sysHasGas
 								? `rgba(239, 68, 68, ${fillAlpha})`
 								: `rgba(22, 163, 74, ${fillAlpha})`;
@@ -2523,14 +2518,16 @@
 		return { traces, layout };
 	}
 
+	let stickPlotDebounceId: ReturnType<typeof setTimeout> | null = null;
+	onDestroy(() => {
+		if (stickPlotDebounceId) clearTimeout(stickPlotDebounceId);
+	});
+
 	$effect(() => {
 		if (!PlotlyLib || !plotContainer) return;
 		void orderedWells;
 		void trackDomains;
 		void liveShfLookup;
-		void projectData.shfParams.model;
-		void projectData.shfParams.jSatMode;
-		void projectData.shfParams.swirrSource;
 		void projectData.shfParams.fwl;
 		void projectData.shfParams.fwlByZone;
 		void projectData.shfParams.goc;
@@ -2543,11 +2540,6 @@
 		void projectData.shfOptParams.solvePerZone;
 		void projectData.shfOptParams.useMdtPrior;
 		void projectData.shfOptParams.mdtFwl;
-		void projectData.shfParams.ift;
-		void projectData.shfParams.theta;
-		void projectData.shfParams.gw;
-		void projectData.shfParams.ghc;
-		void projectData.shfResult?.fits;
 		void workbench.stickPlotZoneFilter;
 		void workbench.stickPlotShowPhit;
 		void workbench.stickPlotShowContacts;
@@ -2560,74 +2552,91 @@
 		void workbench.depthFilter;
 		void depthDisplay.unit;
 
-		const { traces, layout } = buildStickPlot();
-		untrack(() =>
-			PlotlyLib.react(plotContainer, traces, layout, {
-				responsive: true,
-				displaylogo: false,
-				scrollZoom: true,
-				modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d']
-			})
-		).then(() => {
-			syncPlotBounds();
-			if (!eventsBound && plotContainer) {
-				eventsBound = true;
-				(plotContainer as any).on('plotly_hover', (ev: any) => {
-					const pt = ev?.points?.[0];
-					const cd = pt?.customdata;
-					if (cd && typeof cd === 'object') {
-						if (cd.well) hoveredWellName = cd.well;
-						if (typeof cd.tvd === 'number' && !isInspectionLocked) {
-							cursorTvd = cd.tvd;
+		const runRender = () => {
+			if (!PlotlyLib || !plotContainer) return;
+			const { traces, layout } = untrack(() => buildStickPlot());
+			untrack(() =>
+				PlotlyLib.react(plotContainer, traces, layout, {
+					responsive: true,
+					displaylogo: false,
+					scrollZoom: true,
+					modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d']
+				})
+			).then(() => {
+				syncPlotBounds();
+				if (!eventsBound && plotContainer) {
+					eventsBound = true;
+					(plotContainer as any).on('plotly_hover', (ev: any) => {
+						const pt = ev?.points?.[0];
+						const cd = pt?.customdata;
+						if (cd && typeof cd === 'object') {
+							if (cd.well) hoveredWellName = cd.well;
+							if (typeof cd.tvd === 'number' && !isInspectionLocked) {
+								cursorTvd = cd.tvd;
+							}
+							const fwl = resolveEffectiveFwl(workbench.stickPlotZoneFilter, [cd.zone]);
+							hoverReadout = {
+								well: cd.well,
+								tvd: cd.tvd,
+								md: cd.md,
+								zone: cd.zone,
+								bvo: cd.bvo,
+								bvoh: cd.bvoh,
+								phit: cd.phit,
+								swt: cd.swt,
+								shf: cd.shf,
+								hafwl: fwl !== null && typeof cd.tvd === 'number' ? fwl - cd.tvd : null,
+								gr: typeof cd.gr === 'number' ? cd.gr : null,
+								vcoal: typeof cd.vcoal === 'number' ? cd.vcoal : null,
+								isGas: Boolean(cd.isGas)
+							};
+							if (typeof cd.md === 'number') {
+								workbench.cursorDepth = cd.md;
+							}
 						}
-						const fwl = resolveEffectiveFwl(workbench.stickPlotZoneFilter, [cd.zone]);
-						hoverReadout = {
-							well: cd.well,
-							tvd: cd.tvd,
-							md: cd.md,
-							zone: cd.zone,
-							bvo: cd.bvo,
-							bvoh: cd.bvoh,
-							phit: cd.phit,
-							swt: cd.swt,
-							shf: cd.shf,
-							hafwl: fwl !== null && typeof cd.tvd === 'number' ? fwl - cd.tvd : null,
-							gr: typeof cd.gr === 'number' ? cd.gr : null,
-							vcoal: typeof cd.vcoal === 'number' ? cd.vcoal : null,
-							isGas: Boolean(cd.isGas)
-						};
-						if (typeof cd.md === 'number') {
-							workbench.cursorDepth = cd.md;
+					});
+					(plotContainer as any).on('plotly_relayout', (ev: any) => {
+						let nextRange: [number, number] | null = null;
+						if (
+							typeof ev?.['yaxis.range[0]'] === 'number' &&
+							typeof ev?.['yaxis.range[1]'] === 'number'
+						) {
+							nextRange = [ev['yaxis.range[0]'], ev['yaxis.range[1]']];
+						} else if (
+							Array.isArray(ev?.['yaxis.range']) &&
+							ev['yaxis.range'].length === 2
+						) {
+							nextRange = [ev['yaxis.range'][0], ev['yaxis.range'][1]];
 						}
-					}
-				});
-				(plotContainer as any).on('plotly_relayout', (ev: any) => {
-					let nextRange: [number, number] | null = null;
-					if (
-						typeof ev?.['yaxis.range[0]'] === 'number' &&
-						typeof ev?.['yaxis.range[1]'] === 'number'
-					) {
-						nextRange = [ev['yaxis.range[0]'], ev['yaxis.range[1]']];
-					} else if (
-						Array.isArray(ev?.['yaxis.range']) &&
-						ev['yaxis.range'].length === 2
-					) {
-						nextRange = [ev['yaxis.range'][0], ev['yaxis.range'][1]];
-					}
-					if (nextRange) {
-						yRange = nextRange;
-						if (depthDisplay.unit === 'ft' && PlotlyLib && plotContainer) {
-							const { tickvals, ticktext } = depthAxisTicks(nextRange, 'ft');
-							PlotlyLib.relayout(plotContainer, {
-								'yaxis.tickmode': 'array',
-								'yaxis.tickvals': tickvals,
-								'yaxis.ticktext': ticktext
-							});
+						if (nextRange) {
+							yRange = nextRange;
+							if (depthDisplay.unit === 'ft' && PlotlyLib && plotContainer) {
+								const { tickvals, ticktext } = depthAxisTicks(nextRange, 'ft');
+								PlotlyLib.relayout(plotContainer, {
+									'yaxis.tickmode': 'array',
+									'yaxis.tickvals': tickvals,
+									'yaxis.ticktext': ticktext
+								});
+							}
 						}
-					}
-				});
+					});
+				}
+			});
+		};
+
+		if (stickPlotDebounceId) clearTimeout(stickPlotDebounceId);
+		const isInitialRender = !(plotContainer as any)._fullLayout;
+		if (isInitialRender) {
+			runRender();
+		} else {
+			stickPlotDebounceId = setTimeout(runRender, 150);
+		}
+		return () => {
+			if (stickPlotDebounceId) {
+				clearTimeout(stickPlotDebounceId);
+				stickPlotDebounceId = null;
 			}
-		});
+		};
 	});
 </script>
 

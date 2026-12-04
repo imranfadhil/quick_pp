@@ -18,6 +18,8 @@
 	const so = projectData.shfOptParams;
 	let fwlOptResult = $derived(projectData.shfOptResult);
 	let showGroupEditor = $state(false);
+	let showAllUngroupedSystems = $state(false);
+	let groupZoneSearch = $state('');
 
 	// Dry-run Contact Commit Preview modal state
 	let showContactModal = $state(false);
@@ -141,9 +143,23 @@
 	let activeGroupCount = $derived(
 		(projectData.shfParams.zoneGroups ?? []).filter((g) => g.zones.length > 0).length
 	);
+	let zoneOwnerMap = $derived.by(() => {
+		const map = new Map<string, (typeof projectData.shfParams.zoneGroups)[number]>();
+		for (const g of projectData.shfParams.zoneGroups ?? []) {
+			for (const z of g.zones) {
+				map.set(z.trim().toUpperCase(), g);
+			}
+		}
+		return map;
+	});
 	let ungroupedZones = $derived(
-		availableZones.filter((z) => !projectData.shfGroupForZone(z))
+		availableZones.filter((z) => !zoneOwnerMap.has(z.toUpperCase()))
 	);
+	let filteredEditorZones = $derived.by(() => {
+		const q = groupZoneSearch.trim().toLowerCase();
+		if (!q) return availableZones;
+		return availableZones.filter((z) => z.toLowerCase().includes(q));
+	});
 	let fptImportCandidate = $derived(projectData.getFptGroupsForShfImport());
 
 	/** Ordered list of hydraulic systems (custom groups + independent zones). */
@@ -184,6 +200,85 @@
 			if (row?.zone) map.set(String(row.zone).trim().toUpperCase(), row);
 		}
 		return map;
+	});
+
+	/** Systems with custom groups, explicit overrides, optimizer metrics, or current focus (keeps UI compact for 80+ zone projects). */
+	let displayedSystems = $derived.by(() => {
+		if (showAllUngroupedSystems || availableSystems.length <= 15) return availableSystems;
+		const sp = projectData.shfParams;
+		const activeUp = (sp.activeSystem || 'ALL').trim().toUpperCase();
+		const explicitKeys = new Set<string>();
+		for (const k of Object.keys(sp.fwlByZone ?? {})) explicitKeys.add(k.trim().toUpperCase());
+		for (const k of Object.keys(sp.fluidSystemByZone ?? {}))
+			explicitKeys.add(k.trim().toUpperCase());
+		for (const k of Object.keys(sp.gocByZone ?? {})) explicitKeys.add(k.trim().toUpperCase());
+		for (const k of Object.keys(sp.mdtPriorsByZone ?? {}))
+			explicitKeys.add(k.trim().toUpperCase());
+
+		const filtered = availableSystems.filter((sys) => {
+			const up = sys.name.toUpperCase();
+			return (
+				sys.isGroup ||
+				up === activeUp ||
+				explicitKeys.has(up) ||
+				optMetricsBySystem.has(up)
+			);
+		});
+		return filtered.length > 0 ? filtered : availableSystems.slice(0, 12);
+	});
+	let hiddenUngroupedCount = $derived(
+		Math.max(0, availableSystems.length - displayedSystems.length)
+	);
+
+	/** Target scope & button label for Optimize FWL based on selected hydraulic system. */
+	let optimizeTarget = $derived.by(() => {
+		const activeSys = (projectData.shfParams.activeSystem || 'ALL').trim();
+		if (!so.solvePerZone) {
+			return {
+				mode: 'global' as const,
+				systemName: null as string | null,
+				zones:
+					workbench.selectedZones.length > 0
+						? [...workbench.selectedZones]
+						: availableZones.length > 0
+							? [...availableZones]
+							: null,
+				label: `Optimize Field FWL & Contacts (${dUnit})`
+			};
+		}
+		if (activeSys && activeSys !== 'ALL') {
+			const members = projectData.shfMemberZonesOf(activeSys);
+			return {
+				mode: 'single_system' as const,
+				systemName: activeSys,
+				zones: members.length > 0 ? members : [activeSys],
+				label: `Optimize "${activeSys}" (${members.length || 1}z, ${dUnit})`
+			};
+		}
+		if (activeGroupCount > 0 && !showAllUngroupedSystems) {
+			const groupedMembers = Array.from(
+				new Set(
+					(projectData.shfParams.zoneGroups ?? []).flatMap((g) => g.zones).filter(Boolean)
+				)
+			);
+			return {
+				mode: 'grouped_systems' as const,
+				systemName: null as string | null,
+				zones: groupedMembers.length > 0 ? groupedMembers : null,
+				label: `Optimize ${activeGroupCount} Grouped System${activeGroupCount === 1 ? '' : 's'} (${dUnit})`
+			};
+		}
+		return {
+			mode: 'all_systems' as const,
+			systemName: null as string | null,
+			zones:
+				workbench.selectedZones.length > 0
+					? [...workbench.selectedZones]
+					: availableZones.length > 0
+						? [...availableZones]
+						: null,
+			label: `Optimize ${availableSystems.length} System${availableSystems.length === 1 ? '' : 's'} (${dUnit})`
+		};
 	});
 
 	const FLUID_DOT_COLOR: Record<ShfFluidSystemMode, string> = {
@@ -570,13 +665,9 @@
 			(sp.calibrationSource ?? 'scal') === 'pseudo_j' && Boolean(so.iterativePseudoJ);
 		const maxIters = isIterativePj ? 3 : 1;
 
+		const targetSnap = optimizeTarget;
 		const runSingleOptPass = async () => {
-			const activeZonesPayload =
-				workbench.selectedZones.length > 0
-					? workbench.selectedZones
-					: availableZones.length > 0
-						? availableZones
-						: null;
+			const activeZonesPayload = targetSnap.zones;
 			const zoneGroupsPayload = so.solvePerZone
 				? projectData.buildShfZoneGroupsPayload()
 				: [];
@@ -642,8 +733,51 @@
 					unit: 'metric'
 				}
 			);
-			projectData.shfOptResult = res;
-			if (typeof res?.fwl === 'number' && Number.isFinite(res.fwl)) {
+			const prevOpt = projectData.shfOptResult;
+			if (targetSnap.mode === 'single_system' && prevOpt && typeof prevOpt === 'object') {
+				// Merge single-system optimization results into existing diagnostics without wiping other systems
+				const mergedZoneMetrics = [
+					...(Array.isArray(prevOpt.zone_metrics) ? prevOpt.zone_metrics : []).filter(
+						(r: any) =>
+							!(Array.isArray(res?.zone_metrics) ? res.zone_metrics : []).some(
+								(nr: any) =>
+									String(nr?.zone || '').toUpperCase() ===
+									String(r?.zone || '').toUpperCase()
+							)
+					),
+					...(Array.isArray(res?.zone_metrics) ? res.zone_metrics : [])
+				];
+				projectData.shfOptResult = {
+					...prevOpt,
+					...res,
+					fwl: typeof prevOpt.fwl === 'number' ? prevOpt.fwl : res.fwl,
+					fwl_by_zone: {
+						...(prevOpt.fwl_by_zone ?? {}),
+						...(res.fwl_by_zone ?? {})
+					},
+					fwl_by_group: {
+						...(prevOpt.fwl_by_group ?? {}),
+						...(res.fwl_by_group ?? {})
+					},
+					zone_metrics: mergedZoneMetrics,
+					system_grid_profiles: {
+						...(prevOpt.system_grid_profiles ?? {}),
+						...(res.system_grid_profiles ?? {})
+					},
+					system_well_metrics: {
+						...(prevOpt.system_well_metrics ?? {}),
+						...(res.system_well_metrics ?? {})
+					}
+				};
+			} else {
+				projectData.shfOptResult = res;
+			}
+
+			if (
+				targetSnap.mode !== 'single_system' &&
+				typeof res?.fwl === 'number' &&
+				Number.isFinite(res.fwl)
+			) {
 				projectData.shfParams.fwl = Number(res.fwl.toFixed(2));
 			}
 			if (
@@ -652,11 +786,18 @@
 				typeof res.fwl_by_zone === 'object' &&
 				Object.keys(res.fwl_by_zone).length > 0
 			) {
-				projectData.shfParams.fwlByZone = {
-					...res.fwl_by_zone,
-					...(res.fwl_by_group ?? {})
-				};
-			} else {
+				projectData.shfParams.fwlByZone =
+					targetSnap.mode === 'single_system' || targetSnap.mode === 'grouped_systems'
+						? {
+								...(projectData.shfParams.fwlByZone ?? {}),
+								...res.fwl_by_zone,
+								...(res.fwl_by_group ?? {})
+							}
+						: {
+								...res.fwl_by_zone,
+								...(res.fwl_by_group ?? {})
+							};
+			} else if (!so.solvePerZone) {
 				projectData.shfParams.fwlByZone = {};
 			}
 			return res;
@@ -699,13 +840,20 @@
 		} finally {
 			projectData.isComputingMultiWell = false;
 		}
-		if (!projectData.error && (projectData.shfResult || isIterativePj)) {
-			await executeShf(isIterativePj, true);
-			if (isIterativePj && !projectData.error) {
+		if (!projectData.error && isIterativePj) {
+			await executeShf(true, true);
+			if (!projectData.error) {
 				appStatus.success(
 					`Iterative FWL ↔ Pseudo-J converged in ${completedIters} pass(es) (ΔFWL = ${fmtDispDepth(finalDeltaM, 1)} ${dUnit}).`
 				);
 			}
+		} else if (!projectData.error) {
+			const doneLabel = targetSnap.systemName
+				? `"${targetSnap.systemName}" FWL (${fmtDispDepth(projectData.getShfSystemFwl(targetSnap.systemName), 1)} ${dUnit} TVDSS)`
+				: `FWL (${fmtDispDepth(projectData.shfParams.fwl, 1)} ${dUnit} TVDSS)`;
+			appStatus.success(
+				`Optimized ${doneLabel}. Click Compute SHF to update SHF curves.`
+			);
 		}
 	}
 
@@ -933,9 +1081,9 @@
 						</div>
 					</div>
 
-					<!-- Active System Pill Bar -->
+					<!-- Active System Pill Bar (compact & scrollable for high-zone-count projects) -->
 					{#if availableSystems.length > 0}
-						<div class="mt-1.5 flex flex-wrap gap-1">
+						<div class="mt-1.5 flex max-h-24 flex-wrap gap-1 overflow-y-auto pr-0.5">
 							<button
 								type="button"
 								onclick={() => (projectData.shfParams.activeSystem = 'ALL')}
@@ -946,7 +1094,7 @@
 							>
 								All ({availableSystems.length})
 							</button>
-							{#each availableSystems as sys (sys.name)}
+							{#each displayedSystems as sys (sys.name)}
 								{@const isActive =
 									(projectData.shfParams.activeSystem || 'ALL').toUpperCase() ===
 									sys.name.toUpperCase()}
@@ -994,6 +1142,24 @@
 									{/if}
 								</button>
 							{/each}
+							{#if hiddenUngroupedCount > 0}
+								<button
+									type="button"
+									onclick={() => (showAllUngroupedSystems = true)}
+									class="rounded-xs border border-dashed border-slate-300 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-slate-600 hover:bg-slate-100"
+									title="Show all {availableSystems.length} systems including {hiddenUngroupedCount} ungrouped zones"
+								>
+									+{hiddenUngroupedCount} ungrouped
+								</button>
+							{:else if showAllUngroupedSystems && availableSystems.length > 15}
+								<button
+									type="button"
+									onclick={() => (showAllUngroupedSystems = false)}
+									class="rounded-xs border border-slate-300 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-slate-600 hover:bg-slate-100"
+								>
+									Collapse ungrouped
+								</button>
+							{/if}
 						</div>
 					{/if}
 
@@ -1030,6 +1196,14 @@
 								Pool communicating zones that share one Free Water Level &amp; fluid
 								column. Ungrouped zones are solved independently.
 							</p>
+							{#if availableZones.length > 15 && (projectData.shfParams.zoneGroups ?? []).length > 0}
+								<input
+									type="text"
+									bind:value={groupZoneSearch}
+									placeholder="Filter {availableZones.length} zones..."
+									class="h-5.5 w-full rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[9.5px] text-[var(--text-primary)]"
+								/>
+							{/if}
 							{#if (projectData.shfParams.zoneGroups ?? []).length === 0}
 								<div
 									class="rounded-xs border border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-center text-[9.5px] text-[var(--text-muted)]"
@@ -1074,9 +1248,9 @@
 													×
 												</button>
 											</div>
-											<div class="flex flex-wrap gap-1">
-												{#each availableZones as z (z)}
-													{@const owner = projectData.shfGroupForZone(z)}
+											<div class="flex max-h-28 flex-wrap gap-1 overflow-y-auto pr-0.5">
+												{#each filteredEditorZones as z (z)}
+													{@const owner = zoneOwnerMap.get(z.toUpperCase())}
 													{@const inThis = owner?.id === grp.id}
 													{@const inOther = owner && owner.id !== grp.id}
 													<button
@@ -1540,11 +1714,7 @@
 					: 'Optimize Free Water Level (FWL) & fluid contacts in TVDSS using wells with valid TVDSS'}
 				class="mt-1.5 h-7 w-full rounded-sm border border-blue-600 bg-blue-50 px-2 text-xs font-semibold text-blue-800 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
 			>
-				{so.solvePerZone
-					? activeGroupCount > 0
-						? `Optimize ${availableSystems.length} System FWL & Contacts (${dUnit})`
-						: `Optimize Per-Zone FWL & Contacts (${dUnit})`
-					: `Optimize Field FWL & Contacts (${dUnit})`}
+				{optimizeTarget.label}
 			</button>
 
 			{#if fwlOptResult}
@@ -1601,8 +1771,8 @@
 				</div>
 			{/if}
 
-			{#if (so.solvePerZone || Object.keys(projectData.shfParams.fwlByZone).length > 0) && availableSystems.length > 0}
-				{@const systemRows = availableSystems.map((sys) => {
+			{#if (so.solvePerZone || Object.keys(projectData.shfParams.fwlByZone).length > 0) && displayedSystems.length > 0}
+				{@const systemRows = displayedSystems.map((sys) => {
 					const m = optMetricsBySystem.get(sys.name.toUpperCase());
 					return {
 						name: sys.name,
@@ -1633,7 +1803,7 @@
 							</button>
 						{/if}
 					</div>
-					<div class="overflow-x-auto border border-[var(--border-hairline)]">
+					<div class="max-h-56 overflow-x-auto overflow-y-auto border border-[var(--border-hairline)]">
 						<table class="w-full border-collapse text-left text-[10px]">
 							<thead class="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
 								<tr class="h-5 border-b border-[var(--border-hairline)]">

@@ -9321,6 +9321,21 @@
 					: null;
 				const allowedZones =
 					workbench.selectedZones.length > 0 ? new Set(workbench.selectedZones) : null;
+				const fwlLookup = new Map<string, number>();
+				if (projectData.shfOptParams.solvePerZone) {
+					const rawMap = sp.fwlByZone ?? sr.fwl_by_zone ?? {};
+					for (const [k, v] of Object.entries(rawMap)) {
+						if (k && typeof v === 'number' && Number.isFinite(v)) {
+							fwlLookup.set(k.trim().toUpperCase(), v);
+						}
+					}
+					for (const grp of sp.zoneGroups ?? []) {
+						const gf = fwlLookup.get(grp.name.trim().toUpperCase());
+						if (gf !== undefined) {
+							for (const mz of grp.zones) fwlLookup.set(mz.trim().toUpperCase(), gf);
+						}
+					}
+				}
 				const grouped = new Map<number, { sw: number[]; hafwl: number[] }>();
 				sr.depths.forEach((d, i) => {
 					const wn = sr.well_names?.[i];
@@ -9333,7 +9348,7 @@
 					const rf = sr.rock_flags[i] ?? 1;
 					const effFwl =
 						projectData.shfOptParams.solvePerZone && zn
-							? projectData.getShfSystemFwl(projectData.shfSystemNameForZone(zn))
+							? (fwlLookup.get(zn.trim().toUpperCase()) ?? fwl)
 							: fwl;
 					const tvdssVal = sr.tvd?.[i] ?? d;
 					const h = typeof tvdssVal === 'number' ? effFwl - tvdssVal : NaN;
