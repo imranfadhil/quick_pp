@@ -14,8 +14,12 @@
 	import {
 		buildOrderedZones,
 		collectTopMetadataValues,
+		extractZoneNamesFromKeys,
 		formatZoneFilterSummary,
-		formatZoneFilterTooltip
+		formatZoneFilterTooltip,
+		getZoneItemDisplayLabel,
+		getZoneItemKey,
+		resolveSelectedZoneKeys
 	} from '$lib/utils/zoneFilter';
 
 	let isResettingDemo = $state(false);
@@ -236,8 +240,9 @@
 			projectData.selectedWellNames.length < projectData.wells.length
 	);
 
-	// In single-well scope only the active well's zones are offered; otherwise zones from
-	// other wells leak into the picker and into the selection.
+	// In single-well scope only the active well's tops are offered, preserving every distinct
+	// depth occurrence so fault-repeated picks stay in true borehole depth order.
+	// In multi-well scope, zones are ordered by cross-well stratigraphic consensus over activeWells.
 	let orderedZones = $derived.by(() => {
 		if (workbench.scope === 'single-well') {
 			const activeSummary = projectData.wells.find((w) => w.name === workbench.wellId);
@@ -250,18 +255,43 @@
 				scope: 'single-well',
 				wellTops: tops,
 				projectWells: activeSummary ? [activeSummary] : [],
-				includeProjectZones: false
+				includeProjectZones: false,
+				preserveRepeatedTops: true
 			});
 		}
 		return buildOrderedZones({
 			scope: workbench.scope,
 			wellTops: wellData.tops,
-			projectWells: projectData.wells,
-			allZones: projectData.allZones
+			projectWells: projectData.activeWells,
+			allZones: hasWellFilter ? [] : projectData.allZones
 		});
 	});
 
 	let orderedZoneNames = $derived(orderedZones.map((z) => z.name));
+	let orderedZoneKeys = $derived(orderedZones.map(getZoneItemKey));
+	let orderedZoneLabelMap = $derived(
+		new Map(orderedZones.map((z) => [getZoneItemKey(z), getZoneItemDisplayLabel(z)]))
+	);
+
+	let activeZonePickerSelection = $derived.by(() => {
+		if (workbench.scope === 'single-well') {
+			const ownKeys =
+				workbench.selectedZoneKeysWellId === workbench.wellId
+					? workbench.selectedZoneKeys
+					: [];
+			return resolveSelectedZoneKeys(orderedZones, workbench.selectedZones, ownKeys);
+		}
+		return workbench.selectedZones;
+	});
+
+	function handleZonePickerChange(nextKeys: string[]) {
+		if (workbench.scope === 'single-well') {
+			const nextNames = extractZoneNamesFromKeys(orderedZones, nextKeys);
+			workbench.setSingleWellZoneSelection(workbench.wellId, nextKeys, nextNames);
+		} else {
+			workbench.setZoneNames(nextKeys);
+		}
+	}
 
 	let scopedTopMeta = $derived.by(() => {
 		if (workbench.scope === 'single-well') {
@@ -315,7 +345,25 @@
 	// items the active well doesn't have.
 	$effect(() => {
 		if (workbench.scope !== 'single-well') return;
-		if (orderedZoneNames.length > 0) {
+		if (
+			workbench.selectedZoneKeys.length > 0 &&
+			workbench.selectedZoneKeysWellId !== workbench.wellId
+		) {
+			workbench.selectedZoneKeys = [];
+			workbench.selectedZoneKeysWellId = null;
+		}
+		if (orderedZoneKeys.length > 0) {
+			if (
+				workbench.selectedZoneKeys.length > 0 &&
+				workbench.selectedZoneKeysWellId === workbench.wellId
+			) {
+				const validKeys = new Set(orderedZoneKeys);
+				const keptKeys = workbench.selectedZoneKeys.filter((k) => validKeys.has(k));
+				if (keptKeys.length !== workbench.selectedZoneKeys.length) {
+					const keptNames = extractZoneNamesFromKeys(orderedZones, keptKeys);
+					workbench.setSingleWellZoneSelection(workbench.wellId, keptKeys, keptNames);
+				}
+			}
 			const valid = new Set(orderedZoneNames);
 			const current = workbench.selectedZones;
 			const kept = current.filter((z) => valid.has(z));
@@ -359,8 +407,14 @@
 				sel.length <= 2 ? `Sys: ${sel.join(', ')}` : `Systems: ${sel.length}`
 			);
 		}
-		if (workbench.selectedZones.length > 0) {
-			parts.push(formatZoneFilterSummary(orderedZoneNames, workbench.selectedZones));
+		if (activeZonePickerSelection.length > 0) {
+			parts.push(
+				formatZoneFilterSummary(
+					orderedZoneKeys,
+					activeZonePickerSelection,
+					orderedZoneLabelMap
+				)
+			);
 		}
 		if (workbench.depthFilter) {
 			parts.push(
@@ -388,8 +442,14 @@
 				`Pressure Systems (${workbench.selectedPressureSystems.length}): ${workbench.selectedPressureSystems.join(', ')}`
 			);
 		}
-		if (workbench.selectedZones.length > 0) {
-			lines.push(formatZoneFilterTooltip(orderedZoneNames, workbench.selectedZones));
+		if (activeZonePickerSelection.length > 0) {
+			lines.push(
+				formatZoneFilterTooltip(
+					orderedZoneKeys,
+					activeZonePickerSelection,
+					orderedZoneLabelMap
+				)
+			);
 		}
 		if (workbench.depthFilter) {
 			lines.push(
@@ -1130,8 +1190,8 @@
 				{#if orderedZones.length > 0}
 					<ZoneFilterPicker
 						zones={orderedZones}
-						selected={workbench.selectedZones}
-						onchange={(next) => (workbench.selectedZones = next)}
+						selected={activeZonePickerSelection}
+						onchange={handleZonePickerChange}
 						variant="list"
 						depthUnit={depthDisplay.unit}
 						title="Formation Zones"

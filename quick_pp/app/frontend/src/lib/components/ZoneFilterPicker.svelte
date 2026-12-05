@@ -6,6 +6,8 @@
 		fillGapsBetweenSelected,
 		getShiftPreviewSet,
 		getZoneGapInfo,
+		getZoneItemDisplayLabel,
+		getZoneItemKey,
 		invertZoneSelection,
 		selectZoneRange,
 		type OrderedZoneItem
@@ -43,61 +45,77 @@
 	let rangeTo = $state('');
 	let showChipRangeBar = $state(false);
 
-	let orderedNames = $derived(zones.map((z) => z.name));
+	let orderedKeys = $derived(zones.map(getZoneItemKey));
+	let labelByKey = $derived(
+		new Map(zones.map((z) => [getZoneItemKey(z), getZoneItemDisplayLabel(z)]))
+	);
 	let selectedSet = $derived(new Set(selected));
 
 	let visibleZones = $derived.by(() => {
 		const q = searchQuery.trim().toLowerCase();
 		if (!q) return zones;
-		return zones.filter((z) => z.name.toLowerCase().includes(q));
+		return zones.filter(
+			(z) =>
+				z.name.toLowerCase().includes(q) ||
+				((z.occurrenceCount ?? 1) > 1 && `#${z.occurrence}`.includes(q)) ||
+				(z.faultBlocks ?? []).some((fb) => fb.toLowerCase().includes(q))
+		);
 	});
 
-	let visibleNames = $derived(visibleZones.map((z) => z.name));
+	let visibleKeys = $derived(visibleZones.map(getZoneItemKey));
 
 	let selectedInListCount = $derived(
-		orderedNames.reduce((acc, name) => acc + (selectedSet.has(name) ? 1 : 0), 0)
+		orderedKeys.reduce((acc, key) => acc + (selectedSet.has(key) ? 1 : 0), 0)
 	);
 
-	let gapInfo = $derived(getZoneGapInfo(orderedNames, selected));
+	let gapInfo = $derived(getZoneGapInfo(orderedKeys, selected));
 
 	let shiftPreviewSet = $derived(
 		isShiftHeld && anchorZone && hoveredZone
-			? getShiftPreviewSet(visibleNames, anchorZone, hoveredZone)
+			? getShiftPreviewSet(visibleKeys, anchorZone, hoveredZone)
 			: new Set<string>()
 	);
 
 	let shiftPreviewWillSelect = $derived(anchorZone ? selectedSet.has(anchorZone) : true);
 
 	let rangeCount = $derived.by(() => {
-		const a = orderedNames.indexOf(rangeFrom);
-		const b = orderedNames.indexOf(rangeTo);
+		const a = orderedKeys.indexOf(rangeFrom);
+		const b = orderedKeys.indexOf(rangeTo);
 		if (a === -1 || b === -1) return 0;
 		return Math.abs(b - a) + 1;
 	});
 
-	// Keep range dropdown defaults valid when available zones change
+	// Keep range dropdown defaults valid when available zones change; initialize to active selection span when present
 	$effect(() => {
-		if (orderedNames.length === 0) {
+		if (orderedKeys.length === 0) {
 			rangeFrom = '';
 			rangeTo = '';
 			return;
 		}
-		if (!rangeFrom || !orderedNames.includes(rangeFrom)) {
-			rangeFrom = orderedNames[0];
+		if (!rangeFrom || !orderedKeys.includes(rangeFrom)) {
+			const firstSel = orderedKeys.find((k) => selectedSet.has(k));
+			rangeFrom = firstSel ?? orderedKeys[0];
 		}
-		if (!rangeTo || !orderedNames.includes(rangeTo)) {
-			rangeTo = orderedNames[orderedNames.length - 1];
+		if (!rangeTo || !orderedKeys.includes(rangeTo)) {
+			let lastSel: string | undefined;
+			for (let i = orderedKeys.length - 1; i >= 0; i--) {
+				if (selectedSet.has(orderedKeys[i])) {
+					lastSel = orderedKeys[i];
+					break;
+				}
+			}
+			rangeTo = lastSel ?? orderedKeys[orderedKeys.length - 1];
 		}
-		if (anchorZone && !orderedNames.includes(anchorZone)) {
+		if (anchorZone && !orderedKeys.includes(anchorZone)) {
 			anchorZone = null;
 		}
 	});
 
-	function handleZoneClick(name: string, shiftKey: boolean) {
+	function handleZoneClick(key: string, shiftKey: boolean) {
 		const res = applyZoneClick({
-			orderedNames: visibleNames,
+			orderedNames: visibleKeys,
 			selected,
-			clicked: name,
+			clicked: key,
 			anchor: anchorZone,
 			shiftKey
 		});
@@ -108,7 +126,7 @@
 	function handleRangeApply(mode: 'replace' | 'add') {
 		if (!rangeFrom || !rangeTo) return;
 		const next = selectZoneRange({
-			orderedNames,
+			orderedNames: orderedKeys,
 			selected,
 			fromZone: rangeFrom,
 			toZone: rangeTo,
@@ -119,19 +137,19 @@
 	}
 
 	function handleFillGaps() {
-		const next = fillGapsBetweenSelected(orderedNames, selected);
+		const next = fillGapsBetweenSelected(orderedKeys, selected);
 		onchange(next);
 	}
 
 	function handleSelectAllVisible() {
 		const nextSet = new Set(selected);
-		for (const name of visibleNames) nextSet.add(name);
-		const next = orderedNames.filter((n) => nextSet.has(n));
+		for (const key of visibleKeys) nextSet.add(key);
+		const next = orderedKeys.filter((k) => nextSet.has(k));
 		onchange(next);
 	}
 
 	function handleInvert() {
-		onchange(invertZoneSelection(orderedNames, selected));
+		onchange(invertZoneSelection(orderedKeys, selected));
 	}
 
 	function handleClear() {
@@ -143,6 +161,16 @@
 		if (item.depth === null || !Number.isFinite(item.depth)) return '';
 		const prefix = item.depthSource === 'median' ? '~' : '';
 		return `${prefix}${fmtDepth(depthFromMeters(item.depth, depthUnit), depthUnit)}`;
+	}
+
+	function formatOptionLabel(item: OrderedZoneItem): string {
+		if ((item.occurrenceCount ?? 1) > 1 && item.occurrence != null) {
+			const depthLabel = formatItemDepth(item);
+			return depthLabel
+				? `${item.name} (#${item.occurrence} · ${depthLabel})`
+				: `${item.name} (#${item.occurrence})`;
+		}
+		return item.name;
 	}
 </script>
 
@@ -223,8 +251,8 @@
 						bind:value={rangeFrom}
 						class="h-6 min-w-0 flex-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[11px] text-[var(--text-primary)]"
 					>
-						{#each zones as z (z.name)}
-							<option value={z.name}>{z.name}</option>
+						{#each zones as z (getZoneItemKey(z))}
+							<option value={getZoneItemKey(z)}>{formatOptionLabel(z)}</option>
 						{/each}
 					</select>
 					<span class="shrink-0 text-[10px] text-[var(--text-muted)]">→</span>
@@ -233,8 +261,8 @@
 						bind:value={rangeTo}
 						class="h-6 min-w-0 flex-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[11px] text-[var(--text-primary)]"
 					>
-						{#each zones as z (z.name)}
-							<option value={z.name}>{z.name}</option>
+						{#each zones as z (getZoneItemKey(z))}
+							<option value={getZoneItemKey(z)}>{formatOptionLabel(z)}</option>
 						{/each}
 					</select>
 				</div>
@@ -290,7 +318,8 @@
 			>
 				<span class="truncate">
 					{gapInfo.missingCount} unselected between
-					<strong>{gapInfo.firstZone}</strong> &amp; <strong>{gapInfo.lastZone}</strong>
+					<strong>{labelByKey.get(gapInfo.firstZone ?? '') ?? gapInfo.firstZone}</strong> &amp;
+					<strong>{labelByKey.get(gapInfo.lastZone ?? '') ?? gapInfo.lastZone}</strong>
 				</span>
 				<button
 					type="button"
@@ -314,22 +343,26 @@
 					No zones match "{searchQuery}"
 				</div>
 			{:else}
-				{#each visibleZones as z, idx (z.name)}
-					{@const isSelected = selectedSet.has(z.name)}
-					{@const prevSelected = idx > 0 && selectedSet.has(visibleZones[idx - 1].name)}
+				{#each visibleZones as z, idx (getZoneItemKey(z))}
+					{@const itemKey = getZoneItemKey(z)}
+					{@const isSelected = selectedSet.has(itemKey)}
+					{@const prevSelected =
+						idx > 0 && selectedSet.has(getZoneItemKey(visibleZones[idx - 1]))}
 					{@const nextSelected =
-						idx < visibleZones.length - 1 && selectedSet.has(visibleZones[idx + 1].name)}
-					{@const inPreview = shiftPreviewSet.has(z.name)}
+						idx < visibleZones.length - 1 &&
+						selectedSet.has(getZoneItemKey(visibleZones[idx + 1]))}
+					{@const inPreview = shiftPreviewSet.has(itemKey)}
 					{@const depthLabel = formatItemDepth(z)}
+					{@const isRepeated = (z.occurrenceCount ?? 1) > 1 && z.occurrence != null}
 					<button
 						type="button"
 						role="checkbox"
 						aria-checked={isSelected}
-						onclick={(e) => handleZoneClick(z.name, e.shiftKey)}
-						onmouseenter={() => (hoveredZone = z.name)}
+						onclick={(e) => handleZoneClick(itemKey, e.shiftKey)}
+						onmouseenter={() => (hoveredZone = itemKey)}
 						title={z.inActiveWell
-							? `${z.name}${depthLabel ? ` (${depthLabel})` : ''} — Shift+click to select range`
-							: `${z.name}${depthLabel ? ` (project median ${depthLabel})` : ''} — Shift+click to select range`}
+							? `${getZoneItemDisplayLabel(z)}${depthLabel ? ` (${depthLabel})` : ''}${isRepeated ? ' — fault-repeated pick' : ''} — Shift+click to select range`
+							: `${z.name}${depthLabel ? ` (project median ${depthLabel})` : ''}${z.hasRepeats ? ' — fault-repeated in some wells' : ''} — Shift+click to select range`}
 						class="relative flex w-full cursor-pointer items-center justify-between gap-1.5 px-1.5 py-0.5 text-left text-xs transition-colors {inPreview
 							? shiftPreviewWillSelect
 								? 'bg-blue-100/80 text-blue-900'
@@ -370,6 +403,14 @@
 							>
 								{z.name}
 							</span>
+							{#if isRepeated}
+								<span
+									class="mono-num shrink-0 rounded-xs border border-amber-300/80 bg-amber-50 px-1 text-[9px] font-semibold text-amber-800"
+									title="Fault-repeated pick #{z.occurrence} of {z.occurrenceCount}"
+								>
+									#{z.occurrence}
+								</span>
+							{/if}
 						</span>
 						{#if depthLabel}
 							<span class="mono-num shrink-0 text-[10px] text-[var(--text-muted)]">
@@ -411,7 +452,9 @@
 					<button
 						type="button"
 						onclick={handleFillGaps}
-						title="Select all zones between {gapInfo.firstZone} and {gapInfo.lastZone}"
+						title="Select all zones between {labelByKey.get(gapInfo.firstZone ?? '') ??
+							gapInfo.firstZone} and {labelByKey.get(gapInfo.lastZone ?? '') ??
+							gapInfo.lastZone}"
 						class="rounded-xs border border-blue-200 bg-blue-50 px-1 py-0.25 text-[9px] font-semibold text-blue-700 hover:bg-blue-100"
 					>
 						Fill {gapInfo.missingCount} between
@@ -447,8 +490,8 @@
 					bind:value={rangeFrom}
 					class="h-5 min-w-0 flex-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px]"
 				>
-					{#each zones as z (z.name)}
-						<option value={z.name}>{z.name}</option>
+					{#each zones as z (getZoneItemKey(z))}
+						<option value={getZoneItemKey(z)}>{formatOptionLabel(z)}</option>
 					{/each}
 				</select>
 				<span class="text-[9px] text-[var(--text-muted)]">→</span>
@@ -457,8 +500,8 @@
 					bind:value={rangeTo}
 					class="h-5 min-w-0 flex-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px]"
 				>
-					{#each zones as z (z.name)}
-						<option value={z.name}>{z.name}</option>
+					{#each zones as z (getZoneItemKey(z))}
+						<option value={getZoneItemKey(z)}>{formatOptionLabel(z)}</option>
 					{/each}
 				</select>
 				<button
@@ -499,15 +542,16 @@
 					All Zones
 				</button>
 			{/if}
-			{#each zones as z (z.name)}
-				{@const active = selectedSet.has(z.name)}
-				{@const inPreview = shiftPreviewSet.has(z.name)}
+			{#each zones as z (getZoneItemKey(z))}
+				{@const itemKey = getZoneItemKey(z)}
+				{@const active = selectedSet.has(itemKey)}
+				{@const inPreview = shiftPreviewSet.has(itemKey)}
 				{@const depthLabel = formatItemDepth(z)}
 				<button
 					type="button"
-					onclick={(e) => handleZoneClick(z.name, e.shiftKey)}
-					onmouseenter={() => (hoveredZone = z.name)}
-					title="{z.name}{depthLabel ? ` (${depthLabel})` : ''} — Shift+click for range"
+					onclick={(e) => handleZoneClick(itemKey, e.shiftKey)}
+					onmouseenter={() => (hoveredZone = itemKey)}
+					title="{getZoneItemDisplayLabel(z)}{depthLabel ? ` (${depthLabel})` : ''}{z.hasRepeats ? ' · fault-repeated in some wells' : ''} — Shift+click for range"
 					class="rounded-xs border transition-colors {compact
 						? 'px-1 py-0.5 text-[9px]'
 						: 'px-1.5 py-0.5 text-[10px] font-medium'} {inPreview
@@ -520,7 +564,7 @@
 								: 'border-[var(--accent-primary)] bg-blue-600 font-semibold text-white'
 							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
 				>
-					{z.name}
+					{getZoneItemDisplayLabel(z)}
 				</button>
 			{/each}
 		</div>

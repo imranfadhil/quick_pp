@@ -996,8 +996,8 @@
 				wellData.tops = wellData.tops.filter((_, i) => !removeSet.has(i));
 				if (workbench.selectedZones.length > 0) {
 					const remainingNames = new Set(wellData.tops.map((t) => t.name));
-					workbench.selectedZones = workbench.selectedZones.filter((z) =>
-						remainingNames.has(z)
+					workbench.setZoneNames(
+						workbench.selectedZones.filter((z) => remainingNames.has(z))
 					);
 				}
 			} else if (activeTab === 'contacts') {

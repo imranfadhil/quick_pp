@@ -5,13 +5,18 @@ import {
 	buildOrderedZones,
 	collectTopMetadataValues,
 	deriveCompartmentGroupsFromTops,
+	extractZoneNamesFromKeys,
 	fillGapsBetweenSelected,
 	formatZoneFilterSummary,
 	formatZoneFilterTooltip,
 	getContiguousZoneSpans,
 	getShiftPreviewSet,
 	getZoneGapInfo,
+	getZoneItemDisplayLabel,
+	getZoneItemKey,
 	invertZoneSelection,
+	resolveSelectedZoneKeys,
+	resolveTopKeysForWell,
 	selectZoneRange,
 	topMatchesBlockSystemFilter
 } from '../src/lib/utils/zoneFilter.ts';
@@ -339,4 +344,175 @@ test('deriveCompartmentGroupsFromTops groups by (fault_block, pressure_system) a
 		northOnly.map((g) => g.name),
 		['North · Upper', 'North · Lower']
 	);
+});
+
+test('single-well buildOrderedZones preserves fault-repeated picks in true depth order without skipping on range select', () => {
+	// Mirrors BAYAN-107 fault-repeated S7.* picks interleaved with C1_* picks (in meters)
+	const wellTops = [
+		{ name: 'S7.4B', depth: 1467.76 }, // ~4815.5 ft (#1)
+		{ name: 'S7.5T', depth: 1474.62 }, // ~4838.0 ft (#1)
+		{ name: 'S7.2B', depth: 1576.73 }, // ~5173.0 ft
+		{ name: 'C1_1', depth: 1585.72 }, // ~5202.5 ft
+		{ name: 'C1_1a', depth: 1603.71 }, // ~5261.5 ft
+		{ name: 'S7.4B', depth: 1613.92 }, // ~5295.0 ft (#2)
+		{ name: 'S7.5T', depth: 1616.96 }, // ~5305.0 ft (#2)
+		{ name: 'C1_1b', depth: 1627.48 }, // ~5339.5 ft
+		{ name: 'C1_3', depth: 1691.64 } // ~5550.0 ft
+	];
+
+	const ordered = buildOrderedZones({
+		scope: 'single-well',
+		wellTops,
+		includeProjectZones: false
+	});
+
+	// All 9 occurrences preserved in exact borehole depth order
+	assert.equal(ordered.length, 9);
+	assert.deepEqual(
+		ordered.map(getZoneItemDisplayLabel),
+		[
+			'S7.4B (#1)',
+			'S7.5T (#1)',
+			'S7.2B',
+			'C1_1',
+			'C1_1a',
+			'S7.4B (#2)',
+			'S7.5T (#2)',
+			'C1_1b',
+			'C1_3'
+		]
+	);
+
+	// Keys match resolveTopKeysForWell identically so wellData depth filtering stays in sync
+	const { topKeys, repeatedNames } = resolveTopKeysForWell(wellTops);
+	assert.deepEqual(ordered.map(getZoneItemKey), topKeys);
+	assert.deepEqual([...repeatedNames].sort(), ['S7.4B', 'S7.5T']);
+
+	const orderedKeys = ordered.map(getZoneItemKey);
+	const labelMap = new Map(ordered.map((z) => [getZoneItemKey(z), getZoneItemDisplayLabel(z)]));
+
+	// Range S7.2B -> C1_3 includes S7.4B (#2) & S7.5T (#2) with NO skipped zones and excludes #1 repeats
+	const lowerRange = selectZoneRange({
+		orderedNames: orderedKeys,
+		selected: [],
+		fromZone: 'S7.2B',
+		toZone: 'C1_3',
+		mode: 'replace'
+	});
+	assert.deepEqual(
+		lowerRange.map((k) => labelMap.get(k)),
+		['S7.2B', 'C1_1', 'C1_1a', 'S7.4B (#2)', 'S7.5T (#2)', 'C1_1b', 'C1_3']
+	);
+	assert.equal(
+		formatZoneFilterSummary(orderedKeys, lowerRange, labelMap),
+		'Zones: S7.2B → C1_3 (7)'
+	);
+
+	// Range S7.4B (#1) -> C1_1 excludes deeper S7.4B (#2) and S7.5T (#2)
+	const upperRange = selectZoneRange({
+		orderedNames: orderedKeys,
+		selected: [],
+		fromZone: orderedKeys[0], // S7.4B (#1)
+		toZone: 'C1_1',
+		mode: 'replace'
+	});
+	assert.deepEqual(
+		upperRange.map((k) => labelMap.get(k)),
+		['S7.4B (#1)', 'S7.5T (#1)', 'S7.2B', 'C1_1']
+	);
+	assert.equal(
+		formatZoneFilterSummary(orderedKeys, upperRange, labelMap),
+		'Zones: S7.4B (#1) → C1_1 (4)'
+	);
+	assert.equal(
+		formatZoneFilterTooltip(orderedKeys, upperRange, labelMap),
+		'Selected zones (4): S7.4B (#1), S7.5T (#1), S7.2B, C1_1'
+	);
+
+	// Helper round-trips between occurrence keys and plain zone names
+	assert.deepEqual(
+		extractZoneNamesFromKeys(ordered, lowerRange),
+		['S7.2B', 'C1_1', 'C1_1a', 'S7.4B', 'S7.5T', 'C1_1b', 'C1_3']
+	);
+	assert.deepEqual(resolveSelectedZoneKeys(ordered, ['S7.4B'], []), [
+		orderedKeys[0],
+		orderedKeys[5]
+	]);
+	assert.deepEqual(resolveSelectedZoneKeys(ordered, ['S7.4B'], [orderedKeys[5]]), [
+		orderedKeys[5]
+	]);
+});
+
+test('multi-well buildOrderedZones uses stratigraphic consensus to prevent structural-offset inversion', () => {
+	// W1 (crest, shallow): A (1000) -> B (1050) -> C (1100)
+	// W2 (flank, deep):    A (1500) -> C (1600)  (B absent)
+	// Raw medians would be B=1050, A=1250, C=1350 (inverted: B -> A -> C).
+	// Stratigraphic consensus must keep A -> B -> C so range A -> C never skips B.
+	const ordered = buildOrderedZones({
+		scope: 'multi-well',
+		projectWells: [
+			{
+				name: 'W1_Crest',
+				formation_tops: [
+					{ name: 'A', depth: 1000 },
+					{ name: 'B', depth: 1050 },
+					{ name: 'C', depth: 1100 }
+				]
+			},
+			{
+				name: 'W2_Flank',
+				formation_tops: [
+					{ name: 'A', depth: 1500 },
+					{ name: 'C', depth: 1600 }
+				]
+			}
+		],
+		allZones: ['A', 'B', 'C']
+	});
+
+	assert.deepEqual(
+		ordered.map((z) => z.name),
+		['A', 'B', 'C']
+	);
+});
+
+test('multi-well stratigraphic consensus abstains on fault-repeated pairs so faulted wells do not scramble order', () => {
+	const ordered = buildOrderedZones({
+		scope: 'multi-well',
+		projectWells: [
+			{
+				name: 'W1_Normal',
+				formation_tops: [
+					{ name: 'C1_1', depth: 1500 },
+					{ name: 'S7.4B', depth: 1550 },
+					{ name: 'C1_2', depth: 1600 }
+				]
+			},
+			{
+				name: 'W2_Normal',
+				formation_tops: [
+					{ name: 'C1_1', depth: 1520 },
+					{ name: 'S7.4B', depth: 1570 },
+					{ name: 'C1_2', depth: 1620 }
+				]
+			},
+			{
+				name: 'W3_FaultRepeated',
+				formation_tops: [
+					{ name: 'S7.4B', depth: 1467 }, // repeat #1 above C1_1
+					{ name: 'C1_1', depth: 1586 },
+					{ name: 'S7.4B', depth: 1614 }, // repeat #2 below C1_1
+					{ name: 'C1_2', depth: 1658 }
+				]
+			}
+		],
+		allZones: ['C1_1', 'S7.4B', 'C1_2']
+	});
+
+	assert.deepEqual(
+		ordered.map((z) => z.name),
+		['C1_1', 'S7.4B', 'C1_2']
+	);
+	assert.equal(ordered.find((z) => z.name === 'S7.4B')?.hasRepeats, true);
+	assert.equal(ordered.find((z) => z.name === 'C1_1')?.hasRepeats, false);
 });

@@ -367,7 +367,7 @@
 					<ZoneFilterPicker
 						zones={projectData.orderedZones}
 						selected={workbench.selectedZones}
-						onchange={(next) => (workbench.selectedZones = next)}
+						onchange={(next) => workbench.setZoneNames(next)}
 						variant="chips"
 						depthUnit={depthDisplay.unit}
 						title="Include Zones (empty = all):"

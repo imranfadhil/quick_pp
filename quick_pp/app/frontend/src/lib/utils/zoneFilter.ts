@@ -17,8 +17,10 @@ export interface ZoneWellInput {
 }
 
 export interface OrderedZoneItem {
+	/** Stable unique identifier for selection/keying (zone name normally, or `${name}@${depth.toFixed(2)}` for fault-repeated picks in single-well mode). */
+	key?: string;
 	name: string;
-	/** Representative top depth in meters (shallowest top in active well or median across project wells). */
+	/** Representative top depth in meters (active well top in single-well or cross-well median in multi-well). */
 	depth: number | null;
 	/** Where `depth` came from: active well top or cross-well median. */
 	depthSource: 'well' | 'median' | null;
@@ -26,10 +28,16 @@ export interface OrderedZoneItem {
 	inActiveWell: boolean;
 	/** Number of project wells containing this zone. */
 	wellCount: number;
-	/** Distinct fault blocks / compartments tagged on tops for this zone. */
+	/** Distinct fault blocks / compartments tagged on tops for this zone (or this occurrence). */
 	faultBlocks?: string[];
-	/** Distinct pressure systems tagged on tops for this zone. */
+	/** Distinct pressure systems tagged on tops for this zone (or this occurrence). */
 	pressureSystems?: string[];
+	/** 1-based depth occurrence index when a zone repeats in the same well (fault-repeated picks). */
+	occurrence?: number;
+	/** Total depth occurrences for this zone name in the active well (>1 for fault-repeated picks). */
+	occurrenceCount?: number;
+	/** True in multi-well mode when at least one well contains multiple depth picks for this zone. */
+	hasRepeats?: boolean;
 }
 
 export interface BuildOrderedZonesOptions {
@@ -39,6 +47,132 @@ export interface BuildOrderedZonesOptions {
 	allZones?: ReadonlyArray<string> | null;
 	/** When false in single-well mode, only zones present in `wellTops` are included. Defaults to true. */
 	includeProjectZones?: boolean;
+	/**
+	 * When true in single-well mode, preserve each distinct `(name, depth)` top occurrence
+	 * in borehole depth order instead of collapsing fault-repeated picks to their shallowest depth.
+	 * Defaults to `scope === 'single-well' && !includeProjectZones`.
+	 */
+	preserveRepeatedTops?: boolean;
+}
+
+/** Build a stable occurrence key for a top pick at a specific depth (in meters). */
+export function zoneOccurrenceKey(name: string, depth: number | null | undefined): string {
+	const clean = (name ?? '').trim();
+	if (typeof depth === 'number' && Number.isFinite(depth)) {
+		return `${clean}@${depth.toFixed(2)}`;
+	}
+	return clean;
+}
+
+/** Return the selection key for an `OrderedZoneItem`. */
+export function getZoneItemKey(item: Pick<OrderedZoneItem, 'key' | 'name'>): string {
+	return item.key ?? item.name;
+}
+
+/** Return a human-readable label for an `OrderedZoneItem` (adds `(#n)` when fault-repeated). */
+export function getZoneItemDisplayLabel(
+	item: Pick<OrderedZoneItem, 'name' | 'occurrence' | 'occurrenceCount'>
+): string {
+	if ((item.occurrenceCount ?? 1) > 1 && item.occurrence != null) {
+		return `${item.name} (#${item.occurrence})`;
+	}
+	return item.name;
+}
+
+/**
+ * Resolve every top in a well into depth-sorted occurrences and assign each top its canonical
+ * picker key (plain `name` for unique tops, `${name}@${depth.toFixed(2)}` for fault-repeated tops).
+ * Shared between `buildOrderedZones` and `wellData` depth filtering so keys always match exactly.
+ */
+export function resolveTopKeysForWell<T extends ZoneTopInput>(
+	tops: ReadonlyArray<T> | null | undefined
+): {
+	sortedTops: T[];
+	topKeys: string[];
+	repeatedNames: Set<string>;
+} {
+	const valid = (tops ?? []).filter(
+		(t): t is T => Boolean(t?.name && t.name.trim()) && typeof t.depth === 'number' && Number.isFinite(t.depth)
+	);
+	const sortedTops = [...valid].sort((a, b) => (a.depth as number) - (b.depth as number));
+
+	// Count distinct depth buckets (0.1 m tolerance matching LogTrackCanvas deduplication) per zone name
+	const bucketsByName = new Map<string, Set<string>>();
+	for (const t of sortedTops) {
+		const name = t.name.trim();
+		const bucket = (t.depth as number).toFixed(1);
+		let s = bucketsByName.get(name);
+		if (!s) {
+			s = new Set<string>();
+			bucketsByName.set(name, s);
+		}
+		s.add(bucket);
+	}
+
+	const repeatedNames = new Set<string>();
+	for (const [name, buckets] of bucketsByName.entries()) {
+		if (buckets.size > 1) repeatedNames.add(name);
+	}
+
+	// Track canonical representative depth per (name, 0.1m bucket) so near-identical duplicates share one key
+	const canonicalDepthByBucket = new Map<string, number>();
+	const topKeys = sortedTops.map((t) => {
+		const name = t.name.trim();
+		if (!repeatedNames.has(name)) return name;
+		const bKey = `${name.toLowerCase()}@${(t.depth as number).toFixed(1)}`;
+		let canonDepth = canonicalDepthByBucket.get(bKey);
+		if (canonDepth === undefined) {
+			canonDepth = t.depth as number;
+			canonicalDepthByBucket.set(bKey, canonDepth);
+		}
+		return zoneOccurrenceKey(name, canonDepth);
+	});
+
+	return { sortedTops, topKeys, repeatedNames };
+}
+
+/**
+ * Map active zone selection state (`selectedKeys` if present, otherwise `selectedNames`)
+ * onto the valid keys of `orderedZones`.
+ */
+export function resolveSelectedZoneKeys(
+	orderedZones: ReadonlyArray<OrderedZoneItem>,
+	selectedNames: ReadonlyArray<string>,
+	selectedKeys?: ReadonlyArray<string> | null
+): string[] {
+	if (orderedZones.length === 0) return [];
+	if (selectedKeys && selectedKeys.length > 0) {
+		const validKeySet = new Set(orderedZones.map(getZoneItemKey));
+		const kept = selectedKeys.filter((k) => validKeySet.has(k));
+		if (kept.length > 0) return kept;
+	}
+	if (selectedNames.length === 0) return [];
+	const nameSet = new Set(selectedNames);
+	return orderedZones.filter((z) => nameSet.has(z.name)).map(getZoneItemKey);
+}
+
+/**
+ * Extract deduplicated plain zone names (in stratigraphic order) from selected occurrence keys.
+ */
+export function extractZoneNamesFromKeys(
+	orderedZones: ReadonlyArray<OrderedZoneItem>,
+	selectedKeys: ReadonlyArray<string>
+): string[] {
+	if (selectedKeys.length === 0) return [];
+	const keyToName = new Map<string, string>();
+	for (const z of orderedZones) {
+		keyToName.set(getZoneItemKey(z), z.name);
+	}
+	const seen = new Set<string>();
+	const names: string[] = [];
+	for (const k of selectedKeys) {
+		const name = keyToName.get(k) ?? k;
+		if (!seen.has(name)) {
+			seen.add(name);
+			names.push(name);
+		}
+	}
+	return names;
 }
 
 export interface ContiguousZoneSpan {
@@ -87,9 +221,136 @@ function normalizeOrderedSelection(
 }
 
 /**
+ * Order depth-bearing zones by cross-well stratigraphic consensus (pairwise majority precedence
+ * within wells), breaking ties (and any cycles from conflicting fault blocks) by representative
+ * depth ascending then natural name order.
+ *
+ * A well only votes `u -> v` when every occurrence of `u` in that well is strictly shallower than
+ * every occurrence of `v` in that well; fault-repeated wells where `u` and `v` interleave abstain
+ * on that pair so they never corrupt clean stratigraphic order from other wells.
+ */
+function sortItemsByStratigraphicConsensus(
+	depthItems: OrderedZoneItem[],
+	wellDepthBounds: ReadonlyArray<Map<string, { min: number; max: number }>>
+): OrderedZoneItem[] {
+	const n = depthItems.length;
+	if (n <= 1 || wellDepthBounds.length === 0) {
+		return [...depthItems].sort((a, b) => {
+			if (a.depth! !== b.depth!) return a.depth! - b.depth!;
+			return compareNatural(a.name, b.name);
+		});
+	}
+
+	const idxByName = new Map<string, number>();
+	for (let i = 0; i < n; i++) {
+		idxByName.set(depthItems[i].name, i);
+	}
+
+	// Pairwise vote counts: votes[u * n + v] = number of wells where u is strictly shallower than v
+	const votes = new Int32Array(n * n);
+	for (const bounds of wellDepthBounds) {
+		const entries: Array<{ idx: number; min: number; max: number }> = [];
+		for (const [name, b] of bounds.entries()) {
+			const idx = idxByName.get(name);
+			if (idx !== undefined) entries.push({ idx, min: b.min, max: b.max });
+		}
+		if (entries.length < 2) continue;
+		entries.sort((a, b) => a.min - b.min);
+		for (let i = 0; i < entries.length; i++) {
+			const ei = entries[i];
+			for (let j = i + 1; j < entries.length; j++) {
+				const ej = entries[j];
+				if (ei.max < ej.min) {
+					votes[ei.idx * n + ej.idx] += 1;
+				} else if (ej.max < ei.min) {
+					votes[ej.idx * n + ei.idx] += 1;
+				}
+			}
+		}
+	}
+
+	// Build consensus DAG/graph edges u -> v where votes(u -> v) > votes(v -> u)
+	const outEdges: Array<Array<{ to: number; weight: number }>> = Array.from({ length: n }, () => []);
+	const inDegree = new Int32Array(n);
+	const inWeight = new Int32Array(n);
+
+	for (let u = 0; u < n; u++) {
+		for (let v = u + 1; v < n; v++) {
+			const wuv = votes[u * n + v];
+			const wvu = votes[v * n + u];
+			if (wuv > wvu) {
+				const margin = wuv - wvu;
+				outEdges[u].push({ to: v, weight: margin });
+				inDegree[v] += 1;
+				inWeight[v] += margin;
+			} else if (wvu > wuv) {
+				const margin = wvu - wuv;
+				outEdges[v].push({ to: u, weight: margin });
+				inDegree[u] += 1;
+				inWeight[u] += margin;
+			}
+		}
+	}
+
+	const compareByDepthThenName = (aIdx: number, bIdx: number): number => {
+		const a = depthItems[aIdx];
+		const b = depthItems[bIdx];
+		if (a.depth! !== b.depth!) return a.depth! - b.depth!;
+		return compareNatural(a.name, b.name);
+	};
+
+	const emitted = new Uint8Array(n);
+	const result: OrderedZoneItem[] = [];
+
+	for (let step = 0; step < n; step++) {
+		// Prefer available nodes with inDegree === 0, choosing shallowest representative depth first
+		let best = -1;
+		for (let i = 0; i < n; i++) {
+			if (emitted[i] || inDegree[i] !== 0) continue;
+			if (best === -1 || compareByDepthThenName(i, best) < 0) {
+				best = i;
+			}
+		}
+
+		// Cycle fallback (e.g. conflicting fault blocks across wells): pick node with weakest incoming precedence
+		if (best === -1) {
+			for (let i = 0; i < n; i++) {
+				if (emitted[i]) continue;
+				if (best === -1) {
+					best = i;
+					continue;
+				}
+				if (inWeight[i] !== inWeight[best]) {
+					if (inWeight[i] < inWeight[best]) best = i;
+				} else if (inDegree[i] !== inDegree[best]) {
+					if (inDegree[i] < inDegree[best]) best = i;
+				} else if (compareByDepthThenName(i, best) < 0) {
+					best = i;
+				}
+			}
+		}
+
+		emitted[best] = 1;
+		result.push(depthItems[best]);
+		for (const edge of outEdges[best]) {
+			if (!emitted[edge.to]) {
+				inDegree[edge.to] -= 1;
+				inWeight[edge.to] -= edge.weight;
+			}
+		}
+	}
+
+	return result;
+}
+
+/**
  * Build a stratigraphically ordered list of zones (shallow -> deep).
- * - In `single-well` scope, active-well top depth takes precedence, falling back to median project top depth.
- * - In `multi-well` scope, median top depth across project wells takes precedence, falling back to active-well top depth.
+ * - In `single-well` scope with `preserveRepeatedTops` (default when `includeProjectZones` is false),
+ *   every distinct `(name, depth)` pick is preserved in exact borehole depth order so fault-repeated
+ *   sections are never collapsed to their shallowest pick or skipped during range selection.
+ * - In `multi-well` scope, cross-well stratigraphic consensus ordering (pairwise majority precedence
+ *   within wells) takes precedence over raw median depth, preventing structural depth offsets and
+ *   partial well coverage from inverting stratigraphic order.
  * - Zones without depth metadata are placed after depth-ordered zones in natural-numeric order.
  */
 export function buildOrderedZones(options: BuildOrderedZonesOptions): OrderedZoneItem[] {
@@ -98,18 +359,154 @@ export function buildOrderedZones(options: BuildOrderedZonesOptions): OrderedZon
 		wellTops = [],
 		projectWells = [],
 		allZones = [],
-		includeProjectZones = true
+		includeProjectZones = true,
+		preserveRepeatedTops = scope === 'single-well' && !includeProjectZones
 	} = options;
+
+	// Single-well per-occurrence mode: preserve every distinct (name, depth) pick in true borehole order
+	if (scope === 'single-well' && preserveRepeatedTops) {
+		const { sortedTops, topKeys, repeatedNames } = resolveTopKeysForWell(wellTops);
+		const wellPresence = new Map<string, number>();
+		for (const well of projectWells ?? []) {
+			const seen = new Set<string>();
+			for (const t of well?.formation_tops ?? []) {
+				const n = t?.name?.trim();
+				if (n) seen.add(n);
+			}
+			for (const z of well?.zones ?? []) {
+				const n = z?.trim();
+				if (n) seen.add(n);
+			}
+			for (const n of seen) wellPresence.set(n, (wellPresence.get(n) ?? 0) + 1);
+		}
+
+		// Merge co-depth duplicates that map to the same canonical key while preserving depth order
+		const byKey = new Map<
+			string,
+			{
+				key: string;
+				name: string;
+				depth: number;
+				blocks: Set<string>;
+				systems: Set<string>;
+			}
+		>();
+		const orderedEntries: Array<{
+			key: string;
+			name: string;
+			depth: number;
+			blocks: Set<string>;
+			systems: Set<string>;
+		}> = [];
+
+		for (let i = 0; i < sortedTops.length; i++) {
+			const top = sortedTops[i];
+			const name = top.name.trim();
+			const key = topKeys[i];
+			const fb = typeof top.fault_block === 'string' ? top.fault_block.trim() : '';
+			const ps = typeof top.pressure_system === 'string' ? top.pressure_system.trim() : '';
+
+			let entry = byKey.get(key);
+			if (!entry) {
+				entry = {
+					key,
+					name,
+					depth: top.depth as number,
+					blocks: new Set<string>(),
+					systems: new Set<string>()
+				};
+				byKey.set(key, entry);
+				orderedEntries.push(entry);
+			}
+			if (fb) entry.blocks.add(fb);
+			if (ps) entry.systems.add(ps);
+		}
+
+		const totalOccByName = new Map<string, number>();
+		for (const entry of orderedEntries) {
+			totalOccByName.set(entry.name, (totalOccByName.get(entry.name) ?? 0) + 1);
+		}
+		const seenOccByName = new Map<string, number>();
+		const emittedNames = new Set<string>();
+
+		const items: OrderedZoneItem[] = orderedEntries.map((entry) => {
+			const occIdx = (seenOccByName.get(entry.name) ?? 0) + 1;
+			seenOccByName.set(entry.name, occIdx);
+			const occCount = totalOccByName.get(entry.name) ?? 1;
+			emittedNames.add(entry.name);
+			return {
+				key: entry.key,
+				name: entry.name,
+				depth: entry.depth,
+				depthSource: 'well',
+				inActiveWell: true,
+				wellCount: wellPresence.get(entry.name) ?? 1,
+				faultBlocks: Array.from(entry.blocks).sort(compareNatural),
+				pressureSystems: Array.from(entry.systems).sort(compareNatural),
+				occurrence: occIdx,
+				occurrenceCount: occCount,
+				hasRepeats: repeatedNames.has(entry.name)
+			};
+		});
+
+		// Append any depth-less tops from wellTops (e.g. zones-curve-only wells)
+		const noDepthBlocks = new Map<string, Set<string>>();
+		const noDepthSystems = new Map<string, Set<string>>();
+		const noDepthNames = new Set<string>();
+		for (const top of wellTops ?? []) {
+			const name = top?.name?.trim();
+			if (!name || emittedNames.has(name)) continue;
+			if (typeof top.depth === 'number' && Number.isFinite(top.depth)) continue;
+			noDepthNames.add(name);
+			const fb = typeof top.fault_block === 'string' ? top.fault_block.trim() : '';
+			const ps = typeof top.pressure_system === 'string' ? top.pressure_system.trim() : '';
+			if (fb) {
+				let s = noDepthBlocks.get(name);
+				if (!s) {
+					s = new Set<string>();
+					noDepthBlocks.set(name, s);
+				}
+				s.add(fb);
+			}
+			if (ps) {
+				let s = noDepthSystems.get(name);
+				if (!s) {
+					s = new Set<string>();
+					noDepthSystems.set(name, s);
+				}
+				s.add(ps);
+			}
+		}
+		for (const name of Array.from(noDepthNames).sort(compareNatural)) {
+			items.push({
+				key: name,
+				name,
+				depth: null,
+				depthSource: null,
+				inActiveWell: true,
+				wellCount: wellPresence.get(name) ?? 1,
+				faultBlocks: Array.from(noDepthBlocks.get(name) ?? []).sort(compareNatural),
+				pressureSystems: Array.from(noDepthSystems.get(name) ?? []).sort(compareNatural),
+				occurrence: 1,
+				occurrenceCount: 1,
+				hasRepeats: false
+			});
+		}
+
+		return items;
+	}
 
 	const activeWellDepths = new Map<string, number>();
 	const activeWellSet = new Set<string>();
 	const zoneNames = new Set<string>();
 	const blocksByZone = new Map<string, Set<string>>();
 	const systemsByZone = new Map<string, Set<string>>();
+	const repeatedInAnyWell = new Set<string>();
 
 	const recordTopTags = (top: ZoneTopInput | null | undefined) => {
-		const name = top?.name;
-		if (!name || !name.trim()) return;
+		if (!top) return;
+		const name = top.name?.trim();
+		if (!name) return;
 		const fb = typeof top.fault_block === 'string' ? top.fault_block.trim() : '';
 		const ps = typeof top.pressure_system === 'string' ? top.pressure_system.trim() : '';
 		if (fb) {
@@ -130,9 +527,10 @@ export function buildOrderedZones(options: BuildOrderedZonesOptions): OrderedZon
 		}
 	};
 
+	const activeWellDepthList = new Map<string, number[]>();
 	for (const top of wellTops ?? []) {
-		const name = top?.name;
-		if (!name || !name.trim()) continue;
+		const name = top?.name?.trim();
+		if (!name) continue;
 		zoneNames.add(name);
 		activeWellSet.add(name);
 		recordTopTags(top);
@@ -141,54 +539,86 @@ export function buildOrderedZones(options: BuildOrderedZonesOptions): OrderedZon
 			if (prev === undefined || top.depth < prev) {
 				activeWellDepths.set(name, top.depth);
 			}
+			const arr = activeWellDepthList.get(name);
+			if (arr) arr.push(top.depth);
+			else activeWellDepthList.set(name, [top.depth]);
 		}
 	}
 
 	const projectDepthSamples = new Map<string, number[]>();
 	const wellPresence = new Map<string, number>();
+	const wellDepthBounds: Array<Map<string, { min: number; max: number }>> = [];
 
 	for (const well of projectWells ?? []) {
 		const seenInWell = new Set<string>();
-		const wellMinDepthByZone = new Map<string, number>();
+		const wellDepthsByZone = new Map<string, number[]>();
+		const wellBucketsByZone = new Map<string, Set<string>>();
 
 		for (const top of well?.formation_tops ?? []) {
-			const name = top?.name;
-			if (!name || !name.trim()) continue;
+			const name = top?.name?.trim();
+			if (!name) continue;
 			seenInWell.add(name);
 			if (includeProjectZones || scope === 'multi-well') {
 				zoneNames.add(name);
 				recordTopTags(top);
 			}
 			if (typeof top.depth === 'number' && Number.isFinite(top.depth)) {
-				const prev = wellMinDepthByZone.get(name);
-				if (prev === undefined || top.depth < prev) {
-					wellMinDepthByZone.set(name, top.depth);
+				const arr = wellDepthsByZone.get(name);
+				if (arr) arr.push(top.depth);
+				else wellDepthsByZone.set(name, [top.depth]);
+
+				let bSet = wellBucketsByZone.get(name);
+				if (!bSet) {
+					bSet = new Set<string>();
+					wellBucketsByZone.set(name, bSet);
 				}
+				bSet.add(top.depth.toFixed(1));
 			}
 		}
 
 		for (const z of well?.zones ?? []) {
-			if (!z || !z.trim()) continue;
-			seenInWell.add(z);
+			const clean = z?.trim();
+			if (!clean) continue;
+			seenInWell.add(clean);
 			if (includeProjectZones || scope === 'multi-well') {
-				zoneNames.add(z);
+				zoneNames.add(clean);
 			}
 		}
 
 		for (const name of seenInWell) {
 			wellPresence.set(name, (wellPresence.get(name) ?? 0) + 1);
 		}
-		for (const [name, depth] of wellMinDepthByZone.entries()) {
-			const arr = projectDepthSamples.get(name);
-			if (arr) arr.push(depth);
-			else projectDepthSamples.set(name, [depth]);
+		const bounds = new Map<string, { min: number; max: number }>();
+		for (const [name, depths] of wellDepthsByZone.entries()) {
+			const minD = Math.min(...depths);
+			const maxD = Math.max(...depths);
+			bounds.set(name, { min: minD, max: maxD });
+			if ((wellBucketsByZone.get(name)?.size ?? 0) > 1) {
+				repeatedInAnyWell.add(name);
+			}
+			const repDepth = median(depths);
+			if (repDepth !== null) {
+				const arr = projectDepthSamples.get(name);
+				if (arr) arr.push(repDepth);
+				else projectDepthSamples.set(name, [repDepth]);
+			}
 		}
+		if (bounds.size > 0) wellDepthBounds.push(bounds);
+	}
+
+	if (wellDepthBounds.length === 0 && activeWellDepthList.size > 0) {
+		const bounds = new Map<string, { min: number; max: number }>();
+		for (const [name, depths] of activeWellDepthList.entries()) {
+			bounds.set(name, { min: Math.min(...depths), max: Math.max(...depths) });
+		}
+		wellDepthBounds.push(bounds);
 	}
 
 	if (includeProjectZones || scope === 'multi-well') {
 		for (const z of allZones ?? []) {
-			if (!z || !z.trim()) continue;
-			zoneNames.add(z);
+			const clean = z?.trim();
+			if (!clean) continue;
+			zoneNames.add(clean);
 		}
 	}
 
@@ -218,14 +648,24 @@ export function buildOrderedZones(options: BuildOrderedZonesOptions): OrderedZon
 		}
 
 		items.push({
+			key: name,
 			name,
 			depth,
 			depthSource,
 			inActiveWell: activeWellSet.has(name),
 			wellCount: wellPresence.get(name) ?? (activeWellSet.has(name) ? 1 : 0),
 			faultBlocks: Array.from(blocksByZone.get(name) ?? []).sort(compareNatural),
-			pressureSystems: Array.from(systemsByZone.get(name) ?? []).sort(compareNatural)
+			pressureSystems: Array.from(systemsByZone.get(name) ?? []).sort(compareNatural),
+			hasRepeats: repeatedInAnyWell.has(name)
 		});
+	}
+
+	if (scope === 'multi-well') {
+		const withDepth = items.filter((z) => z.depth !== null && Number.isFinite(z.depth));
+		const withoutDepth = items
+			.filter((z) => z.depth === null || !Number.isFinite(z.depth))
+			.sort((a, b) => compareNatural(a.name, b.name));
+		return [...sortItemsByStratigraphicConsensus(withDepth, wellDepthBounds), ...withoutDepth];
 	}
 
 	items.sort((a, b) => {
@@ -460,19 +900,21 @@ export function getContiguousZoneSpans(
  */
 export function formatZoneFilterSummary(
 	orderedNames: ReadonlyArray<string>,
-	selected: ReadonlyArray<string>
+	selected: ReadonlyArray<string>,
+	labelMap?: ReadonlyMap<string, string>
 ): string {
+	const lbl = (k: string) => labelMap?.get(k) ?? k;
 	const uniqueSelected = [...new Set(selected)];
 	if (uniqueSelected.length === 0) return '';
-	if (uniqueSelected.length === 1) return `Zones: ${uniqueSelected[0]}`;
+	if (uniqueSelected.length === 1) return `Zones: ${lbl(uniqueSelected[0])}`;
 
 	const spans = getContiguousZoneSpans(orderedNames, uniqueSelected);
 	const coveredBySpans = spans.reduce((sum, s) => sum + s.count, 0);
 
 	if (spans.length === 1 && coveredBySpans === uniqueSelected.length) {
 		const s = spans[0];
-		if (s.count === 2) return `Zones: ${s.start}, ${s.end}`;
-		return `Zones: ${s.start} → ${s.end} (${s.count})`;
+		if (s.count === 2) return `Zones: ${lbl(s.start)}, ${lbl(s.end)}`;
+		return `Zones: ${lbl(s.start)} → ${lbl(s.end)} (${s.count})`;
 	}
 
 	if (uniqueSelected.length === 2) {
@@ -481,7 +923,7 @@ export function formatZoneFilterSummary(
 			new Set(uniqueSelected),
 			uniqueSelected
 		);
-		return `Zones: ${orderedTwo.join(', ')}`;
+		return `Zones: ${orderedTwo.map(lbl).join(', ')}`;
 	}
 
 	if (orderedNames.length > 0) {
@@ -495,8 +937,10 @@ export function formatZoneFilterSummary(
  */
 export function formatZoneFilterTooltip(
 	orderedNames: ReadonlyArray<string>,
-	selected: ReadonlyArray<string>
+	selected: ReadonlyArray<string>,
+	labelMap?: ReadonlyMap<string, string>
 ): string {
+	const lbl = (k: string) => labelMap?.get(k) ?? k;
 	const uniqueSelected = [...new Set(selected)];
 	if (uniqueSelected.length === 0) return 'All zones included';
 	const ordered = normalizeOrderedSelection(
@@ -504,7 +948,7 @@ export function formatZoneFilterTooltip(
 		new Set(uniqueSelected),
 		uniqueSelected
 	);
-	return `Selected zones (${ordered.length}): ${ordered.join(', ')}`;
+	return `Selected zones (${ordered.length}): ${ordered.map(lbl).join(', ')}`;
 }
 
 export interface TopMetadataSummary {

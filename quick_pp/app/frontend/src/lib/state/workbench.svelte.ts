@@ -898,8 +898,28 @@ class WorkbenchState {
 	// Global depth & zone filter
 	depthFilter = $state<{ min: number; max: number } | null>(null);
 	selectedZones = $state<string[]>([]);
+	/** Single-well occurrence-specific zone keys (e.g. `S7.4B@1613.92`) for fault-repeated picks. */
+	selectedZoneKeys = $state<string[]>([]);
+	/** Well ID owning `selectedZoneKeys` so switching wells never applies stale depth keys. */
+	selectedZoneKeysWellId = $state<string | null>(null);
 	selectedBlocks = $state<string[]>([]);
 	selectedPressureSystems = $state<string[]>([]);
+
+	setSingleWellZoneSelection(
+		wellId: string | null,
+		keys: string[],
+		zoneNames: string[]
+	) {
+		this.selectedZoneKeys = keys;
+		this.selectedZoneKeysWellId = keys.length > 0 ? wellId : null;
+		this.selectedZones = zoneNames;
+	}
+
+	setZoneNames(zoneNames: string[]) {
+		this.selectedZones = zoneNames;
+		this.selectedZoneKeys = [];
+		this.selectedZoneKeysWellId = null;
+	}
 
 	// Synchronized cursor & crossplot lasso brushing
 	cursorDepth = $state<number | null>(null);
@@ -1731,6 +1751,8 @@ class WorkbenchState {
 	clearFilters() {
 		this.depthFilter = null;
 		this.selectedZones = [];
+		this.selectedZoneKeys = [];
+		this.selectedZoneKeysWellId = null;
 		this.selectedBlocks = [];
 		this.selectedPressureSystems = [];
 		this.brushedDepthIndices = new Set();

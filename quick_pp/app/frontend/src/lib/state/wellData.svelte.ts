@@ -12,6 +12,7 @@ import {
 	validateSpliceInterval,
 	type SpliceInterval
 } from '$lib/utils/spliceIntervals';
+import { resolveTopKeysForWell } from '$lib/utils/zoneFilter';
 import {
 	clone,
 	extractWellManualOverrides,
@@ -610,11 +611,16 @@ class WellDataState {
 		this.curves['DELTA_LOG_R'] ?? WellDataState.EMPTY_ARR
 	);
 
-	// Derived filtered indices based on workbench.depthFilter, selectedZones, selectedBlocks, and selectedPressureSystems
+	// Derived filtered indices based on workbench.depthFilter, selectedZones (and per-occurrence
+	// selectedZoneKeys for fault-repeated picks), selectedBlocks, and selectedPressureSystems
 	visibleIndices = $derived.by(() => {
 		const dept = this.deptCurve;
 		const hasDepthFilter = !!workbench.depthFilter;
-		const hasZoneFilter = workbench.selectedZones.length > 0;
+		const useOccurrenceKeys =
+			workbench.scope === 'single-well' &&
+			workbench.selectedZoneKeys.length > 0 &&
+			workbench.selectedZoneKeysWellId === workbench.wellId;
+		const hasZoneFilter = workbench.selectedZones.length > 0 || useOccurrenceKeys;
 		const hasBlockFilter = workbench.selectedBlocks.length > 0;
 		const hasSystemFilter = workbench.selectedPressureSystems.length > 0;
 		if (!hasDepthFilter && !hasZoneFilter && !hasBlockFilter && !hasSystemFilter) {
@@ -623,31 +629,48 @@ class WellDataState {
 		const minD = workbench.depthFilter?.min ?? -Infinity;
 		const maxD = workbench.depthFilter?.max ?? Infinity;
 		const allowedZones = new Set(workbench.selectedZones);
+		const allowedZoneKeys = useOccurrenceKeys ? new Set(workbench.selectedZoneKeys) : null;
 		const allowedBlocks = new Set(workbench.selectedBlocks.map((b) => b.trim().toUpperCase()));
 		const allowedSystems = new Set(
 			workbench.selectedPressureSystems.map((s) => s.trim().toUpperCase())
 		);
 
-		// Determine active formation top for each depth
-		const sortedTops = [...this.tops].sort((a, b) => a.depth - b.depth);
+		// Determine active formation top (and its canonical occurrence key) for each depth
+		const { sortedTops, topKeys } = resolveTopKeysForWell(this.tops);
 
 		return dept.reduce<number[]>((acc, d, i) => {
 			if (d === null || d === undefined || Number.isNaN(d)) return acc;
 			if (d < minD || d > maxD) return acc;
 
-			let activeTop: FormationTop | null = null;
+			let activeTopIdx = -1;
 			if ((hasZoneFilter || hasBlockFilter || hasSystemFilter) && sortedTops.length > 0) {
 				for (let t = sortedTops.length - 1; t >= 0; t--) {
 					if (d >= sortedTops[t].depth) {
-						activeTop = sortedTops[t];
+						activeTopIdx = t;
+						// If multiple tops share the exact same depth, prefer the one matching ZONES column
+						const zHint = this.zonesColumn[i]?.trim();
+						if (zHint && sortedTops[t].name.trim() !== zHint) {
+							const targetD = sortedTops[t].depth;
+							for (let k = t - 1; k >= 0 && Math.abs(sortedTops[k].depth - targetD) <= 1e-4; k--) {
+								if (sortedTops[k].name.trim() === zHint) {
+									activeTopIdx = k;
+									break;
+								}
+							}
+						}
 						break;
 					}
 				}
 			}
+			const activeTop = activeTopIdx !== -1 ? sortedTops[activeTopIdx] : null;
 
 			if (hasZoneFilter) {
-				const zName = this.zonesColumn[i] ?? activeTop?.name ?? null;
-				if (!zName || !allowedZones.has(zName)) return acc;
+				if (allowedZoneKeys && activeTopIdx !== -1) {
+					if (!allowedZoneKeys.has(topKeys[activeTopIdx])) return acc;
+				} else {
+					const zName = this.zonesColumn[i] ?? activeTop?.name ?? null;
+					if (!zName || !allowedZones.has(zName)) return acc;
+				}
 			}
 			if (hasBlockFilter) {
 				const fb = (activeTop?.fault_block ?? '').trim().toUpperCase();
@@ -666,6 +689,9 @@ class WellDataState {
 		return Boolean(
 			workbench.depthFilter ||
 				workbench.selectedZones.length > 0 ||
+				(workbench.scope === 'single-well' &&
+					workbench.selectedZoneKeys.length > 0 &&
+					workbench.selectedZoneKeysWellId === workbench.wellId) ||
 				workbench.selectedBlocks.length > 0 ||
 				workbench.selectedPressureSystems.length > 0
 		);
@@ -700,9 +726,14 @@ class WellDataState {
 
 	isDepthInActiveFilter(d: number): boolean {
 		if (!Number.isFinite(d)) return false;
+		const useOccurrenceKeys =
+			workbench.scope === 'single-well' &&
+			workbench.selectedZoneKeys.length > 0 &&
+			workbench.selectedZoneKeysWellId === workbench.wellId;
 		if (
 			!workbench.depthFilter &&
 			workbench.selectedZones.length === 0 &&
+			!useOccurrenceKeys &&
 			workbench.selectedBlocks.length === 0 &&
 			workbench.selectedPressureSystems.length === 0
 		) {
@@ -713,20 +744,31 @@ class WellDataState {
 			const maxD = workbench.depthFilter.max ?? Infinity;
 			if (d < minD || d > maxD) return false;
 		}
-		if (workbench.selectedZones.length > 0) {
+		const needsTops =
+			useOccurrenceKeys ||
+			workbench.selectedBlocks.length > 0 ||
+			workbench.selectedPressureSystems.length > 0;
+		let activeTop: FormationTop | null = null;
+		let activeTopKey: string | null = null;
+		if (needsTops) {
+			const { sortedTops, topKeys } = resolveTopKeysForWell(this.tops);
+			for (let t = sortedTops.length - 1; t >= 0; t--) {
+				if (d >= sortedTops[t].depth) {
+					activeTop = sortedTops[t];
+					activeTopKey = topKeys[t];
+					break;
+				}
+			}
+		}
+		if (useOccurrenceKeys && activeTopKey !== null) {
+			const allowedKeys = new Set(workbench.selectedZoneKeys);
+			if (!allowedKeys.has(activeTopKey)) return false;
+		} else if (workbench.selectedZones.length > 0) {
 			const zName = this.resolveZoneAtDepth(d);
 			const allowed = new Set(workbench.selectedZones.map((z) => z.trim()));
 			if (!zName || !allowed.has(zName)) return false;
 		}
 		if (workbench.selectedBlocks.length > 0 || workbench.selectedPressureSystems.length > 0) {
-			const sortedTops = [...this.tops].sort((a, b) => a.depth - b.depth);
-			let activeTop: FormationTop | null = null;
-			for (let t = sortedTops.length - 1; t >= 0; t--) {
-				if (d >= sortedTops[t].depth) {
-					activeTop = sortedTops[t];
-					break;
-				}
-			}
 			if (workbench.selectedBlocks.length > 0) {
 				const allowedBlocks = new Set(
 					workbench.selectedBlocks.map((b) => b.trim().toUpperCase())

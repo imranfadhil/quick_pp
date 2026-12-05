@@ -1131,14 +1131,6 @@ class ProjectDataState {
 			selectedPressureSystems: workbench.selectedPressureSystems
 		})
 	);
-	orderedZones = $derived<OrderedZoneItem[]>(
-		buildOrderedZones({
-			scope: 'multi-well',
-			wellTops: wellData.tops,
-			projectWells: this.wells,
-			allZones: this.allZones
-		})
-	);
 	allCurves = $derived<string[]>(this.summary?.all_curves ?? []);
 
 	static readonly COMPUTED_CURVE_KEYS = [
@@ -1255,6 +1247,18 @@ class ProjectDataState {
 		this.selectedWellNames.length > 0
 			? this.wells.filter((w) => this.selectedWellNames.includes(w.name))
 			: this.wells
+	);
+	orderedZones = $derived<OrderedZoneItem[]>(
+		buildOrderedZones({
+			scope: 'multi-well',
+			wellTops: wellData.tops,
+			projectWells: this.activeWells,
+			allZones:
+				this.selectedWellNames.length > 0 &&
+				this.selectedWellNames.length < this.wells.length
+					? []
+					: this.allZones
+		})
 	);
 	wellsWithCorePhiK = $derived<WellSummaryItem[]>(
 		this.activeWells.filter((w) => this.wellHasCorePhiK(w))
