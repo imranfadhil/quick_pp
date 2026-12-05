@@ -26,6 +26,33 @@ import pandas as pd
 from quick_pp import __version__ as quick_pp_version
 from quick_pp import logger
 from quick_pp.config import Config
+from quick_pp.deliverables.context import (
+    DeliverablesOptions,
+    resolve_deliverables_context,
+)
+from quick_pp.deliverables.dynamic_model import (
+    build_dynamic_model_deliverables,
+    build_rt_to_satnum_mapping,
+)
+from quick_pp.deliverables.formats.excel import (
+    build_dynamic_workbook_bytes,
+    build_static_workbook_bytes,
+    build_styled_workbook_bytes,
+)
+from quick_pp.deliverables.formats.petrel import (
+    format_petrel_well_heads_ascii,
+    format_petrel_well_tops_ascii,
+    generate_petrel_import_guide_md,
+)
+from quick_pp.deliverables.static_model import (
+    build_core_calibration_audit,
+    build_static_model_deliverables,
+    select_clean_cpi_columns,
+)
+from quick_pp.deliverables.uncertainty_matrix import (
+    build_petrophysical_uncertainty_matrix,
+)
+from quick_pp.deliverables.validators import run_preflight_validation
 from quick_pp.las_handler import (
     _las_header_to_dataframe,
     _sanitize_json_value,
@@ -117,15 +144,26 @@ def _compute_well_zonal_summary(
     well_df: pd.DataFrame,
     tops_df: pd.DataFrame,
     cutoffs: Optional[Dict[str, float]] = None,
+    poro_sat_basis: str = "auto",
 ) -> pd.DataFrame:
-    """Compute zonal reservoir summary for a well if CPI curves are present."""
+    """Compute zonal reservoir summary for a well if CPI curves are present.
+
+    Honors TVD-based true vertical thickness (TVT) when `TVD` is available, prefers
+    core-calibrated `PERM_TRANS` over empirical `PERM`, and aligns porosity/saturation
+    pairs (`PHIE`/`SWE` vs. `PHIT`/`SWT`) to the active basis contract.
+    """
     if well_df is None or well_df.empty or "DEPTH" not in well_df.columns:
         return pd.DataFrame()
 
     df = well_df.sort_values("DEPTH").reset_index(drop=True)
     depths = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
+    tvd_arr = (
+        pd.to_numeric(df["TVD"], errors="coerce").to_numpy(dtype=float)
+        if "TVD" in df.columns and df["TVD"].notna().sum() >= 2
+        else None
+    )
 
-    # Resolve VSHALE / VCLAY, PHIT / PHIE, SWT / SWE, PERM
+    # Resolve VSHALE / VCLAY, PHIE/PHIT, SWE/SWT, PERM_TRANS/PERM
     vsh_col = next(
         (
             c
@@ -134,20 +172,36 @@ def _compute_well_zonal_summary(
         ),
         None,
     )
+    basis_l = str(poro_sat_basis or "auto").strip().lower()
+    has_eff_pair = (
+        "PHIE" in df.columns
+        and df["PHIE"].notna().any()
+        and "SWE" in df.columns
+        and df["SWE"].notna().any()
+    )
+    use_eff = basis_l.startswith("eff") or (basis_l == "auto" and has_eff_pair)
+
+    if use_eff:
+        phi_order = ("PHIE", "PHIT")
+        sw_order = ("SWE", "SWT", "SW_WS", "SW_ARCHIE", "SHF")
+    else:
+        phi_order = ("PHIT", "PHIE")
+        sw_order = ("SWT", "SWE", "SW_WS", "SW_ARCHIE", "SHF")
+
     phi_col = next(
-        (c for c in ("PHIT", "PHIE") if c in df.columns and df[c].notna().any()),
+        (c for c in phi_order if c in df.columns and df[c].notna().any()),
         None,
     )
     sw_col = next(
-        (
-            c
-            for c in ("SWT", "SWE", "SW_WS", "SW_ARCHIE", "SHF")
-            if c in df.columns and df[c].notna().any()
-        ),
+        (c for c in sw_order if c in df.columns and df[c].notna().any()),
         None,
     )
     perm_col = next(
-        (c for c in ("PERM", "PERM_TRANS") if c in df.columns and df[c].notna().any()),
+        (
+            c
+            for c in ("PERM_TRANS", "PERM_TRANSFORM", "PERM")
+            if c in df.columns and df[c].notna().any()
+        ),
         None,
     )
 
@@ -188,7 +242,7 @@ def _compute_well_zonal_summary(
 
     active_cutoffs = dict(Config.RESSUM_CUTOFFS)
     if isinstance(cutoffs, dict):
-        for k in ("VSHALE", "PHIT", "SWT"):
+        for k in ("VSHALE", "PHIT", "PHIE", "SWT", "SWE", "PERM"):
             if k in cutoffs and cutoffs[k] is not None:
                 active_cutoffs[k] = float(cutoffs[k])
 
@@ -201,6 +255,7 @@ def _compute_well_zonal_summary(
             perm=perm,
             zones=zones,
             cutoffs=active_cutoffs,
+            tvd=tvd_arr,
         )
         if not res_df.empty:
             res_df.insert(0, "WELL_NAME", well_name)
@@ -629,6 +684,10 @@ def _process_single_well_bundle(
     w: Dict[str, Any],
     include_las: bool,
     root_prefix: str,
+    curve_set: str = "all",
+    poro_sat_basis: str = "auto",
+    tvdss_sign: str = "positive_down",
+    unit_system: str = "FIELD",
 ) -> Dict[str, Any]:
     """Process an individual well bundle into standardized tabular rows and LAS files."""
     w_name = str(w.get("name") or "UNKNOWN_WELL")
@@ -667,6 +726,11 @@ def _process_single_well_bundle(
     pressure_df: pd.DataFrame = (
         w["pressure_tests"].copy()
         if isinstance(w.get("pressure_tests"), pd.DataFrame)
+        else pd.DataFrame()
+    )
+    mud_gas_df: pd.DataFrame = (
+        w["mud_gas_peaks"].copy()
+        if isinstance(w.get("mud_gas_peaks"), pd.DataFrame)
         else pd.DataFrame()
     )
     core_data: Dict[str, Any] = dict(w.get("core_data") or {})
@@ -784,14 +848,29 @@ def _process_single_well_bundle(
     # 1. Export continuous LAS 2.0 file
     if include_las and not w_df.empty and "DEPTH" in w_df.columns:
         try:
+            las_df = w_df.copy()
+            if str(curve_set or "all").strip().lower() == "cpi_clean":
+                clean_cols = select_clean_cpi_columns(
+                    las_df, poro_sat_basis=poro_sat_basis, include_uncertainty=True
+                )
+                if clean_cols:
+                    las_df = las_df[clean_cols].copy()
+            if tvdss_sign == "negative_down" and "TVDSS" in las_df.columns:
+                las_df["TVDSS"] = -pd.to_numeric(las_df["TVDSS"], errors="coerce")
+
+            las_params = dict(w_cfg)
+            las_params.setdefault("PORO_SAT_BASIS", str(poro_sat_basis).upper())
+            las_params.setdefault("UNIT_SYSTEM", str(unit_system).upper())
+            las_params.setdefault("TVDSS_SIGN", str(tvdss_sign))
+
             las_str = export_to_las_string(
-                well_data=w_df,
+                well_data=las_df,
                 well_name=w_name,
                 vars_units=curve_units or None,
                 vars_descr=curve_descriptions or None,
                 uwi=w_uwi,
                 depth_uom=w_uom,
-                parameters=w_cfg,
+                parameters=las_params,
                 well_header=w_hdr,
             )
             files_to_write.append(
@@ -961,6 +1040,58 @@ def _process_single_well_bundle(
                     "MUD_SALINITY": _opt_hs_float(row.get("mud_salinity"), 2),
                     "RMF": _opt_hs_float(row.get("rmf"), 6),
                     "RMF_TEMP": _opt_hs_float(row.get("rmf_temp"), 2),
+                    "BHT": _opt_hs_float(row.get("bht"), 2),
+                    "BHT_DEPTH": _opt_hs_float(row.get("bht_depth"), 4),
+                    "RM": _opt_hs_float(row.get("rm"), 6),
+                    "RM_TEMP": _opt_hs_float(row.get("rm_temp"), 2),
+                    "RMC": _opt_hs_float(row.get("rmc"), 6),
+                    "RMC_TEMP": _opt_hs_float(row.get("rmc_temp"), 2),
+                    "FILTRATE_DENSITY": _opt_hs_float(row.get("filtrate_density"), 4),
+                    "KCL_PCT": _opt_hs_float(row.get("kcl_pct"), 3),
+                    "BARITE": bool(row.get("barite"))
+                    if row.get("barite") is not None and pd.notna(row.get("barite"))
+                    else None,
+                    "DEPTH_UOM": w_uom,
+                }
+            )
+
+    # 3d. Collect Mud Gas Chromatograph Peaks (with interpolated TVD & TVDSS)
+    mud_gas_rows: List[Dict[str, Any]] = []
+    if not mud_gas_df.empty and "depth" in mud_gas_df.columns:
+        mg_mds = pd.to_numeric(mud_gas_df["depth"], errors="coerce").to_numpy(dtype=float)
+        mg_tvds = _interpolate_tvd(mg_mds, w_df, surveys_df)
+
+        def _opt_mg(v: Any, nd: int = 4) -> Optional[float]:
+            if v is None or pd.isna(v):
+                return None
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return round(f, nd) if np.isfinite(f) else None
+
+        for (_, row), tvd_val in zip(mud_gas_df.iterrows(), mg_tvds, strict=False):
+            tvd_clean = round(float(tvd_val), 4) if np.isfinite(tvd_val) else None
+            mud_gas_rows.append(
+                {
+                    "WELL_NAME": w_name,
+                    "UWI": w_uwi,
+                    "PEAK_NAME": str(row.get("name") or ""),
+                    "DEPTH": round(float(row["depth"]), 4),
+                    "DEPTH_BOTTOM": _opt_mg(row.get("depth_bottom"), 4),
+                    "TVD": tvd_clean,
+                    "TVDSS": _calc_tvdss(tvd_clean),
+                    "TGAS": _opt_mg(row.get("tgas"), 4),
+                    "C1": _opt_mg(row.get("c1"), 4),
+                    "C2": _opt_mg(row.get("c2"), 4),
+                    "C3": _opt_mg(row.get("c3"), 4),
+                    "IC4": _opt_mg(row.get("ic4"), 4),
+                    "NC4": _opt_mg(row.get("nc4"), 4),
+                    "C4": _opt_mg(row.get("c4"), 4),
+                    "IC5": _opt_mg(row.get("ic5"), 4),
+                    "NC5": _opt_mg(row.get("nc5"), 4),
+                    "C5": _opt_mg(row.get("c5"), 4),
+                    "REMARKS": str(row.get("remarks") or ""),
                     "DEPTH_UOM": w_uom,
                 }
             )
@@ -1277,6 +1408,7 @@ def _process_single_well_bundle(
         well_df=w_df,
         tops_df=tops_df,
         cutoffs=w_cfg.get("ressum_cutoffs"),
+        poro_sat_basis=poro_sat_basis,
     )
 
     # 8. Well Overview & Parameters Manifest
@@ -1335,6 +1467,7 @@ def _process_single_well_bundle(
         "contacts_rows": contacts_rows,
         "perfs_rows": perfs_rows,
         "hole_sections_rows": hole_sections_rows,
+        "mud_gas_rows": mud_gas_rows,
         "surveys_rows": surveys_rows,
         "pressure_rows": pressure_rows,
         "rca_wide_rows": rca_wide_rows,
@@ -1354,6 +1487,7 @@ def build_handover_archive_bytes(
     include_las: bool = True,
     include_excel: bool = True,
     project_config: Optional[Dict[str, Any]] = None,
+    options: Optional[DeliverablesOptions] = None,
 ) -> bytes:
     """Build an in-memory `.zip` handover archive from a list of well bundles.
 
@@ -1381,14 +1515,72 @@ def build_handover_archive_bytes(
     Returns:
         bytes: Complete `.zip` archive bytes ready for writing to disk or streaming over HTTP.
     """
+    opts = options or DeliverablesOptions(
+        include_las=include_las,
+        include_excel=include_excel,
+    )
+    profile = opts.normalized_profile()
+    effective_include_las = bool(include_las and opts.include_las)
+    effective_include_excel = bool(include_excel and opts.include_excel)
+
+    deliv_ctx = resolve_deliverables_context(
+        project_name=project_name,
+        project_description=project_description,
+        wells_bundle=wells_bundle,
+        project_config=project_config,
+        options=opts,
+    )
+
+    # Precompute SATNUM map so SATNUM curve is embedded directly in exported LAS files & SHF table
+    satnum_map: Dict[int, int] = {}
+    try:
+        satnum_map, _ = build_rt_to_satnum_mapping(deliv_ctx)
+    except Exception as e:
+        logger.debug(f"Could not precompute SATNUM map: {e}")
+
+    # Propagate SATNUM curve onto a shallow copy of each bundle's data for LAS writing
+    if satnum_map:
+        satnum_by_well = {
+            w_ctx.name: w_ctx.df["SATNUM"]
+            for w_ctx in deliv_ctx.wells
+            if "SATNUM" in w_ctx.df.columns
+        }
+        enriched_bundles: List[Dict[str, Any]] = []
+        for b in wells_bundle:
+            b_copy = dict(b)
+            b_name = str(b.get("name") or "")
+            if (
+                b_name in satnum_by_well
+                and isinstance(b.get("data"), pd.DataFrame)
+                and len(b["data"]) == len(satnum_by_well[b_name])
+                and "SATNUM" not in b["data"].columns
+            ):
+                df_c = b["data"].copy()
+                df_c["SATNUM"] = satnum_by_well[b_name].to_numpy()
+                b_copy["data"] = df_c
+            enriched_bundles.append(b_copy)
+    else:
+        enriched_bundles = wells_bundle
+
+    # Profile-specific LAS writing control: dynamic_model focuses on simulator decks + tables
+    write_well_las = effective_include_las and profile != "dynamic_model"
+
     safe_proj = _sanitize_name(project_name)
-    root_prefix = f"{safe_proj}_Handover"
+    root_suffix = (
+        "Static_Model"
+        if profile == "static_model"
+        else "Dynamic_Model"
+        if profile == "dynamic_model"
+        else "Handover"
+    )
+    root_prefix = f"{safe_proj}_{root_suffix}"
 
     all_headers_rows: List[Dict[str, Any]] = []
     all_tops_rows: List[Dict[str, Any]] = []
     all_contacts_rows: List[Dict[str, Any]] = []
     all_perfs_rows: List[Dict[str, Any]] = []
     all_hole_sections_rows: List[Dict[str, Any]] = []
+    all_mud_gas_rows: List[Dict[str, Any]] = []
     all_surveys_rows: List[Dict[str, Any]] = []
     all_pressure_rows: List[Dict[str, Any]] = []
     all_rca_wide_rows: List[Dict[str, Any]] = []
@@ -1404,20 +1596,34 @@ def build_handover_archive_bytes(
         zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
     ) as zf:
         # Concurrently process wells in parallel to avoid Cloudflare/gateway timeouts
-        if len(wells_bundle) > 1:
+        if len(enriched_bundles) > 1:
             max_w = min(8, os.cpu_count() or 4)
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_w) as pool:
                 processed_wells = list(
                     pool.map(
                         lambda b: _process_single_well_bundle(
-                            b, include_las, root_prefix
+                            b,
+                            write_well_las,
+                            root_prefix,
+                            curve_set=opts.curve_set,
+                            poro_sat_basis=deliv_ctx.poro_sat_basis,
+                            tvdss_sign=deliv_ctx.units.tvdss_sign,
+                            unit_system=deliv_ctx.units.unit_system,
                         ),
-                        wells_bundle,
+                        enriched_bundles,
                     )
                 )
-        elif len(wells_bundle) == 1:
+        elif len(enriched_bundles) == 1:
             processed_wells = [
-                _process_single_well_bundle(wells_bundle[0], include_las, root_prefix)
+                _process_single_well_bundle(
+                    enriched_bundles[0],
+                    write_well_las,
+                    root_prefix,
+                    curve_set=opts.curve_set,
+                    poro_sat_basis=deliv_ctx.poro_sat_basis,
+                    tvdss_sign=deliv_ctx.units.tvdss_sign,
+                    unit_system=deliv_ctx.units.unit_system,
+                )
             ]
         else:
             processed_wells = []
@@ -1432,6 +1638,7 @@ def build_handover_archive_bytes(
             all_contacts_rows.extend(pw["contacts_rows"])
             all_perfs_rows.extend(pw["perfs_rows"])
             all_hole_sections_rows.extend(pw["hole_sections_rows"])
+            all_mud_gas_rows.extend(pw.get("mud_gas_rows", []))
             all_surveys_rows.extend(pw["surveys_rows"])
             all_pressure_rows.extend(pw["pressure_rows"])
             all_rca_wide_rows.extend(pw["rca_wide_rows"])
@@ -1545,6 +1752,42 @@ def build_handover_archive_bytes(
                     "MUD_SALINITY",
                     "RMF",
                     "RMF_TEMP",
+                    "BHT",
+                    "BHT_DEPTH",
+                    "RM",
+                    "RM_TEMP",
+                    "RMC",
+                    "RMC_TEMP",
+                    "FILTRATE_DENSITY",
+                    "KCL_PCT",
+                    "BARITE",
+                    "DEPTH_UOM",
+                ]
+            )
+        )
+        mud_gas_out_df = (
+            pd.DataFrame(all_mud_gas_rows)
+            if all_mud_gas_rows
+            else pd.DataFrame(
+                columns=[
+                    "WELL_NAME",
+                    "UWI",
+                    "PEAK_NAME",
+                    "DEPTH",
+                    "DEPTH_BOTTOM",
+                    "TVD",
+                    "TVDSS",
+                    "TGAS",
+                    "C1",
+                    "C2",
+                    "C3",
+                    "IC4",
+                    "NC4",
+                    "C4",
+                    "IC5",
+                    "NC5",
+                    "C5",
+                    "REMARKS",
                     "DEPTH_UOM",
                 ]
             )
@@ -1724,6 +1967,11 @@ def build_handover_archive_bytes(
             f"{root_prefix}/04_core_and_pressure/pressure_tests_mdt.csv",
             pressure_out_df.to_csv(index=False),
         )
+        if not mud_gas_out_df.empty:
+            zf.writestr(
+                f"{root_prefix}/04_core_and_pressure/mud_gas_peaks.csv",
+                mud_gas_out_df.to_csv(index=False),
+            )
         zf.writestr(
             f"{root_prefix}/05_scal_and_sim/scal_capillary_pressure.csv",
             scal_pc_out_df.to_csv(index=False),
@@ -1733,13 +1981,72 @@ def build_handover_archive_bytes(
             scal_rp_out_df.to_csv(index=False),
         )
 
-        # Generate default Eclipse SWOF deck
+        # Build Static, Dynamic, Uncertainty, Core Audit & Pre-Flight Validation Gates
+        static_bundle = None
+        dynamic_bundle = None
+        uncertainty_bundle = None
+        validation_report = None
+        core_audit_df = pd.DataFrame()
+
         try:
-            swof_res = generate_swof_table(n_points=21, model="corey")
-            zf.writestr(
-                f"{root_prefix}/05_scal_and_sim/eclipse_swof.inc",
-                swof_res["swof_keyword"],
-            )
+            core_audit_df = build_core_calibration_audit(deliv_ctx)
+        except Exception as e:
+            logger.debug(f"Could not compute core calibration audit: {e}")
+
+        if profile in ("full_handover", "static_model", "dynamic_model"):
+            try:
+                static_bundle = build_static_model_deliverables(
+                    deliv_ctx, satnum_map=satnum_map
+                )
+            except Exception as e:
+                logger.warning(f"Failed to build static model deliverables: {e}")
+
+        if profile in ("full_handover", "dynamic_model", "static_model"):
+            try:
+                shf_for_dyn = (
+                    static_bundle.shf_table_df
+                    if static_bundle is not None
+                    else pd.DataFrame()
+                )
+                dynamic_bundle = build_dynamic_model_deliverables(
+                    deliv_ctx, shf_df=shf_for_dyn
+                )
+            except Exception as e:
+                logger.warning(f"Failed to build dynamic model deliverables: {e}")
+
+        if static_bundle is not None and dynamic_bundle is not None:
+            try:
+                validation_report = run_preflight_validation(
+                    deliv_ctx, static_bundle, dynamic_bundle
+                )
+            except Exception as e:
+                logger.warning(f"Failed to run pre-flight validation gates: {e}")
+
+        if (
+            opts.include_uncertainty_scenarios
+            and profile in ("full_handover", "static_model", "dynamic_model")
+            and static_bundle is not None
+        ):
+            try:
+                uncertainty_bundle = build_petrophysical_uncertainty_matrix(
+                    deliv_ctx, static_bundle, dynamic_bundle
+                )
+            except Exception as e:
+                logger.warning(f"Failed to build uncertainty matrix: {e}")
+
+        # Write calibrated multi-SATNUM Eclipse SWOF deck into 05_scal_and_sim (replacing legacy default)
+        try:
+            if dynamic_bundle is not None and dynamic_bundle.eclipse_swof_inc:
+                zf.writestr(
+                    f"{root_prefix}/05_scal_and_sim/eclipse_swof.inc",
+                    dynamic_bundle.eclipse_swof_inc,
+                )
+            else:
+                swof_res = generate_swof_table(n_points=21, model="corey")
+                zf.writestr(
+                    f"{root_prefix}/05_scal_and_sim/eclipse_swof.inc",
+                    swof_res["swof_keyword"],
+                )
         except Exception as e:
             logger.debug(f"Could not generate SWOF table: {e}")
 
@@ -1753,6 +2060,178 @@ def build_handover_archive_bytes(
             overview_out_df.to_csv(index=False),
         )
 
+        # Write 07_static_model/ deliverables
+        if profile in ("full_handover", "static_model") and static_bundle is not None:
+            zf.writestr(
+                f"{root_prefix}/07_static_model/reservoir_summary_well_zone.csv",
+                static_bundle.ressum_well_zone_df.to_csv(index=False),
+            )
+            zf.writestr(
+                f"{root_prefix}/07_static_model/reservoir_summary_well_zone_rt.csv",
+                static_bundle.ressum_well_zone_rt_df.to_csv(index=False),
+            )
+            zf.writestr(
+                f"{root_prefix}/07_static_model/shf_parameters.csv",
+                static_bundle.shf_table_df.to_csv(index=False),
+            )
+            zf.writestr(
+                f"{root_prefix}/07_static_model/Upscaling_and_QC_Spec.md",
+                static_bundle.upscaling_qc_spec_md,
+            )
+            if not static_bundle.blocked_logs_df.empty:
+                zf.writestr(
+                    f"{root_prefix}/07_static_model/blocked_well_logs.csv",
+                    static_bundle.blocked_logs_df.to_csv(index=False),
+                )
+            if not static_bundle.upscaling_bias_qc_df.empty:
+                zf.writestr(
+                    f"{root_prefix}/07_static_model/upscaling_bias_qc.csv",
+                    static_bundle.upscaling_bias_qc_df.to_csv(index=False),
+                )
+            if effective_include_las and static_bundle.blocked_by_well:
+                for b_wname, b_df in static_bundle.blocked_by_well.items():
+                    try:
+                        safe_bw = _sanitize_name(b_wname)
+                        b_las = export_to_las_string(
+                            well_data=b_df,
+                            well_name=b_wname,
+                            parameters={
+                                "DATASET_TYPE": "BLOCKED_STATIC_CPI",
+                                "PORO_SAT_BASIS": deliv_ctx.poro_sat_basis,
+                                "UNIT_SYSTEM": deliv_ctx.units.unit_system,
+                                "CELL_SIZE": opts.cell_size or 2.0,
+                            },
+                        )
+                        zf.writestr(
+                            f"{root_prefix}/07_static_model/blocked_las/{safe_bw}_blocked.las",
+                            b_las,
+                        )
+                    except Exception as b_exc:
+                        logger.debug(
+                            f"Could not write blocked LAS for well '{b_wname}': {b_exc}"
+                        )
+            for qc_wname, png_bytes in static_bundle.qc_plot_pngs.items():
+                safe_qw = _sanitize_name(qc_wname)
+                zf.writestr(
+                    f"{root_prefix}/07_static_model/qc_plots/upscaling_qc_{safe_qw}.png",
+                    png_bytes,
+                )
+            # Petrel-ready ASCII exports & guide
+            zf.writestr(
+                f"{root_prefix}/07_static_model/petrel/Well_Heads_Petrel.txt",
+                format_petrel_well_heads_ascii(headers_out_df, deliv_ctx),
+            )
+            zf.writestr(
+                f"{root_prefix}/07_static_model/petrel/Well_Tops_Petrel.txt",
+                format_petrel_well_tops_ascii(tops_out_df, deliv_ctx),
+            )
+            zf.writestr(
+                f"{root_prefix}/07_static_model/petrel/Petrel_Import_Guide.md",
+                generate_petrel_import_guide_md(deliv_ctx),
+            )
+
+        # Write 08_dynamic_model/ deliverables
+        if profile in ("full_handover", "dynamic_model") and dynamic_bundle is not None:
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/RT_to_SATNUM_Mapping.csv",
+                dynamic_bundle.rt_satnum_df.to_csv(index=False),
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/SATNUM_Endpoints_ENDSCALE.csv",
+                dynamic_bundle.endpoints_df.to_csv(index=False),
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/Fluid_Contacts_EQUIL.csv",
+                dynamic_bundle.equil_df.to_csv(index=False),
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/k_phi_Transforms_by_RT.csv",
+                dynamic_bundle.k_phi_df.to_csv(index=False),
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/Rock_Compressibility.csv",
+                dynamic_bundle.rock_comp_df.to_csv(index=False),
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/kh_Reconciliation.csv",
+                dynamic_bundle.kh_reconciliation_df.to_csv(index=False),
+            )
+            # Eclipse / Intersect / tNavigator include decks
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/eclipse/SWOF.inc",
+                dynamic_bundle.eclipse_swof_inc,
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/eclipse/SGOF.inc",
+                dynamic_bundle.eclipse_sgof_inc,
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/eclipse/SWFN_SGFN_SOF3.inc",
+                dynamic_bundle.eclipse_three_phase_inc,
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/eclipse/JFUNC.inc",
+                dynamic_bundle.eclipse_jfunc_inc,
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/eclipse/ENDSCALE.inc",
+                dynamic_bundle.eclipse_endscale_inc,
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/eclipse/EQUIL.inc",
+                dynamic_bundle.eclipse_equil_inc,
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/eclipse/ROCK.inc",
+                dynamic_bundle.eclipse_rock_inc,
+            )
+            if dynamic_bundle.eclipse_ehystr_inc:
+                zf.writestr(
+                    f"{root_prefix}/08_dynamic_model/eclipse/EHYSTR.inc",
+                    dynamic_bundle.eclipse_ehystr_inc,
+                )
+            # CMG IMEX / GEM decks
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/cmg/rockfluid_swt_slt.inc",
+                dynamic_bundle.cmg_rockfluid_inc,
+            )
+            zf.writestr(
+                f"{root_prefix}/08_dynamic_model/cmg/rock_cpor.inc",
+                dynamic_bundle.cmg_rock_inc,
+            )
+
+        if validation_report is not None:
+            zf.writestr(
+                f"{root_prefix}/06_summaries_and_audit/PreFlight_Gate_Checks.csv",
+                validation_report.to_dataframe().to_csv(index=False),
+            )
+            if not validation_report.reconciliation_df.empty:
+                zf.writestr(
+                    f"{root_prefix}/06_summaries_and_audit/Static_Dynamic_Reconciliation.csv",
+                    validation_report.reconciliation_df.to_csv(index=False),
+                )
+        if not core_audit_df.empty:
+            zf.writestr(
+                f"{root_prefix}/06_summaries_and_audit/Core_Calibration_Audit.csv",
+                core_audit_df.to_csv(index=False),
+            )
+
+        # Write 09_uncertainty_and_scenarios/ deliverables
+        if uncertainty_bundle is not None:
+            zf.writestr(
+                f"{root_prefix}/09_uncertainty_and_scenarios/Petrophysical_Uncertainty_Matrix.csv",
+                uncertainty_bundle.matrix_df.to_csv(index=False),
+            )
+            zf.writestr(
+                f"{root_prefix}/09_uncertainty_and_scenarios/Low_Base_High_Scenarios.csv",
+                uncertainty_bundle.scenarios_df.to_csv(index=False),
+            )
+            if uncertainty_bundle.tornado_png:
+                zf.writestr(
+                    f"{root_prefix}/09_uncertainty_and_scenarios/tornado_sensitivity.png",
+                    uncertainty_bundle.tornado_png,
+                )
+
         # Build JSON Manifest
         exported_at = datetime.datetime.now(datetime.timezone.utc).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
@@ -1762,12 +2241,22 @@ def build_handover_archive_bytes(
             "project_description": project_description or "",
             "exported_at": exported_at,
             "quick_pp_version": quick_pp_version,
+            "export_profile": profile,
+            "unit_system": deliv_ctx.units.unit_system,
+            "tvdss_sign": deliv_ctx.units.tvdss_sign,
+            "poro_sat_basis": deliv_ctx.poro_sat_basis,
+            "basis_contract_banner": deliv_ctx.basis_contract_banner,
+            "satnum_map": {str(k): int(v) for k, v in satnum_map.items()},
+            "preflight_validation": validation_report.to_dict()
+            if validation_report is not None
+            else None,
             "inventory_counts": {
                 "wells": len(well_names_exported),
                 "formation_tops": int(len(tops_out_df)),
                 "fluid_contacts": int(len(contacts_out_df)),
                 "perforations": int(len(perfs_out_df)),
                 "hole_sections": int(len(hole_sections_out_df)),
+                "mud_gas_peaks": int(len(mud_gas_out_df)),
                 "well_surveys": int(len(surveys_out_df)),
                 "core_rca_samples": int(len(rca_wide_out_df)),
                 "core_measurements_long": int(len(rca_long_out_df)),
@@ -1775,6 +2264,17 @@ def build_handover_archive_bytes(
                 "scal_pc_points": int(len(scal_pc_out_df)),
                 "scal_relperm_points": int(len(scal_rp_out_df)),
                 "reservoir_summary_rows": int(len(ressum_out_df)),
+                "static_ressum_well_zone_rows": int(
+                    len(static_bundle.ressum_well_zone_df)
+                )
+                if static_bundle is not None
+                else 0,
+                "shf_parameter_rows": int(len(static_bundle.shf_table_df))
+                if static_bundle is not None
+                else 0,
+                "blocked_cells": int(len(static_bundle.blocked_logs_df))
+                if static_bundle is not None
+                else 0,
             },
             "project_parameters": _sanitize_json_value(dict(project_config or {})),
             "wells": params_manifest_wells,
@@ -1784,10 +2284,9 @@ def build_handover_archive_bytes(
             json.dumps(manifest_data, indent=2, default=str),
         )
 
-        # Build Multi-Tab Master Excel Workbook (.xlsx) if openpyxl is available
-        if include_excel:
+        # Build Styled Multi-Tab Excel Workbooks (.xlsx) if openpyxl is available
+        if effective_include_excel:
             try:
-                excel_buf = io.BytesIO()
                 params_rows = []
                 for wn, wmeta in params_manifest_wells.items():
                     flat_p = {
@@ -1819,53 +2318,111 @@ def build_handover_archive_bytes(
                     else pd.DataFrame(columns=["SECTION", "PARAMETERS_JSON"])
                 )
 
-                with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
-                    overview_out_df.to_excel(
-                        writer, sheet_name="Wells_Overview", index=False
-                    )
-                    headers_out_df.to_excel(
-                        writer, sheet_name="Well_Headers", index=False
-                    )
-                    ressum_out_df.to_excel(
-                        writer, sheet_name="Reservoir_Summary", index=False
-                    )
-                    tops_out_df.to_excel(
-                        writer, sheet_name="Formation_Tops", index=False
-                    )
-                    contacts_out_df.to_excel(
-                        writer, sheet_name="Fluid_Contacts", index=False
-                    )
-                    perfs_out_df.to_excel(
-                        writer, sheet_name="Perforations", index=False
-                    )
-                    hole_sections_out_df.to_excel(
-                        writer, sheet_name="Hole_Sections", index=False
-                    )
-                    rca_wide_out_df.to_excel(writer, sheet_name="Core_RCA", index=False)
-                    rca_long_out_df.to_excel(
-                        writer, sheet_name="Core_Measurements_Long", index=False
-                    )
-                    scal_pc_out_df.to_excel(
-                        writer, sheet_name="SCAL_Capillary_Pressure", index=False
-                    )
-                    scal_rp_out_df.to_excel(
-                        writer, sheet_name="SCAL_RelPerm", index=False
-                    )
-                    pressure_out_df.to_excel(
-                        writer, sheet_name="Pressure_Tests", index=False
-                    )
-                    surveys_out_df.to_excel(
-                        writer, sheet_name="Well_Surveys", index=False
-                    )
-                    params_df.to_excel(writer, sheet_name="CPI_Parameters", index=False)
-                    proj_params_df.to_excel(
-                        writer, sheet_name="Project_Parameters", index=False
-                    )
+                # 1. Master Workbook (for full_handover & petrophysics_archive — keeps all legacy sheets + styled cover)
+                if profile in ("full_handover", "petrophysics_archive"):
+                    master_sheets = [
+                        ("Wells_Overview", overview_out_df),
+                        ("Well_Headers", headers_out_df),
+                        ("Reservoir_Summary", ressum_out_df),
+                        ("Formation_Tops", tops_out_df),
+                        ("Fluid_Contacts", contacts_out_df),
+                        ("Perforations", perfs_out_df),
+                        ("Hole_Sections", hole_sections_out_df),
+                        ("Core_RCA", rca_wide_out_df),
+                        ("Core_Measurements_Long", rca_long_out_df),
+                        ("SCAL_Capillary_Pressure", scal_pc_out_df),
+                        ("SCAL_RelPerm", scal_rp_out_df),
+                        ("Pressure_Tests", pressure_out_df),
+                        ("Well_Surveys", surveys_out_df),
+                        ("CPI_Parameters", params_df),
+                        ("Project_Parameters", proj_params_df),
+                    ]
+                    if not mud_gas_out_df.empty:
+                        master_sheets.append(("Mud_Gas_Peaks", mud_gas_out_df))
+                    if not core_audit_df.empty:
+                        master_sheets.append(("Core_Calibration_Audit", core_audit_df))
+                    if static_bundle is not None and profile == "full_handover":
+                        master_sheets.extend(
+                            [
+                                ("Static_Ressum_WZ", static_bundle.ressum_well_zone_df),
+                                ("Static_Ressum_RT", static_bundle.ressum_well_zone_rt_df),
+                                ("SHF_Parameters", static_bundle.shf_table_df),
+                            ]
+                        )
+                        if not static_bundle.upscaling_bias_qc_df.empty:
+                            master_sheets.append(
+                                ("Upscaling_Bias_QC", static_bundle.upscaling_bias_qc_df)
+                            )
+                    if dynamic_bundle is not None and profile == "full_handover":
+                        master_sheets.extend(
+                            [
+                                ("RT_to_SATNUM", dynamic_bundle.rt_satnum_df),
+                                ("SATNUM_Endpoints", dynamic_bundle.endpoints_df),
+                                ("Fluid_Contacts_EQUIL", dynamic_bundle.equil_df),
+                                ("k_phi_Transforms", dynamic_bundle.k_phi_df),
+                                ("Rock_Compressibility", dynamic_bundle.rock_comp_df),
+                                ("kh_Reconciliation", dynamic_bundle.kh_reconciliation_df),
+                            ]
+                        )
+                    if uncertainty_bundle is not None and profile == "full_handover":
+                        master_sheets.extend(
+                            [
+                                ("Uncertainty_Matrix", uncertainty_bundle.matrix_df),
+                                ("Low_Base_High_Scenarios", uncertainty_bundle.scenarios_df),
+                            ]
+                        )
+                    if validation_report is not None and profile == "full_handover":
+                        master_sheets.append(
+                            ("PreFlight_Gate_Checks", validation_report.to_dataframe())
+                        )
+                        if not validation_report.reconciliation_df.empty:
+                            master_sheets.append(
+                                ("Static_Dynamic_Recon", validation_report.reconciliation_df)
+                            )
 
-                zf.writestr(
-                    f"{root_prefix}/06_summaries_and_audit/{safe_proj}_Master_Workbook.xlsx",
-                    excel_buf.getvalue(),
-                )
+                    master_xlsx = build_styled_workbook_bytes(
+                        title="Master Petrophysical Handover Workbook",
+                        ctx=deliv_ctx,
+                        sheets=master_sheets,
+                        validation_report=validation_report,
+                    )
+                    if master_xlsx:
+                        zf.writestr(
+                            f"{root_prefix}/06_summaries_and_audit/{safe_proj}_Master_Workbook.xlsx",
+                            master_xlsx,
+                        )
+
+                # 2. Audience-specific Static Model Workbook
+                if profile in ("full_handover", "static_model") and static_bundle is not None:
+                    static_xlsx = build_static_workbook_bytes(
+                        ctx=deliv_ctx,
+                        static_bundle=static_bundle,
+                        uncertainty_bundle=uncertainty_bundle,
+                        validation_report=validation_report,
+                        well_headers_df=headers_out_df,
+                        tops_df=tops_out_df,
+                        contacts_df=contacts_out_df,
+                        core_audit_df=core_audit_df,
+                    )
+                    if static_xlsx:
+                        zf.writestr(
+                            f"{root_prefix}/07_static_model/{safe_proj}_Static_Model_Handover.xlsx",
+                            static_xlsx,
+                        )
+
+                # 3. Audience-specific Dynamic Model Workbook
+                if profile in ("full_handover", "dynamic_model") and dynamic_bundle is not None:
+                    dynamic_xlsx = build_dynamic_workbook_bytes(
+                        ctx=deliv_ctx,
+                        dynamic_bundle=dynamic_bundle,
+                        uncertainty_bundle=uncertainty_bundle,
+                        validation_report=validation_report,
+                    )
+                    if dynamic_xlsx:
+                        zf.writestr(
+                            f"{root_prefix}/08_dynamic_model/{safe_proj}_Dynamic_Model_Handover.xlsx",
+                            dynamic_xlsx,
+                        )
             except Exception as e:
                 logger.debug(
                     f"Skipping Master Excel Workbook generation (openpyxl optional): {e}"
@@ -1946,6 +2503,37 @@ def collect_well_handover_dict(
                 "mud_salinity",
                 "rmf",
                 "rmf_temp",
+                "bht",
+                "bht_depth",
+                "rm",
+                "rm_temp",
+                "rmc",
+                "rmc_temp",
+                "filtrate_density",
+                "kcl_pct",
+                "barite",
+            ]
+        )
+    )
+    mud_gas_df = (
+        well_obj.get_mud_gas_peaks()
+        if hasattr(well_obj, "get_mud_gas_peaks")
+        else pd.DataFrame(
+            columns=[
+                "name",
+                "depth",
+                "depth_bottom",
+                "tgas",
+                "c1",
+                "c2",
+                "c3",
+                "ic4",
+                "nc4",
+                "c4",
+                "ic5",
+                "nc5",
+                "c5",
+                "remarks",
             ]
         )
     )
@@ -1984,6 +2572,7 @@ def collect_well_handover_dict(
         "fluid_contacts": well_obj.get_fluid_contacts(),
         "perforations": perfs_df,
         "hole_sections": hole_sections_df,
+        "mud_gas_peaks": mud_gas_df,
         "well_surveys": well_obj.get_well_surveys(),
         "pressure_tests": well_obj.get_pressure_tests(),
         "core_data": well_obj.get_core_data(),
@@ -2034,6 +2623,7 @@ def inspect_handover_archive(zip_source: Any) -> Dict[str, Any]:
             if n.endswith(".las")
             and not n.endswith("_RCA.las")
             and not n.endswith("_MDT.las")
+            and not n.endswith("_blocked.las")
         ]
         well_names = (
             list(manifest_data.get("wells", {}).keys())
@@ -2250,6 +2840,7 @@ def import_handover_archive(
             if n.endswith(".las")
             and not n.endswith("_RCA.las")
             and not n.endswith("_MDT.las")
+            and not n.endswith("_blocked.las")
         ]
         imported_wells: Dict[str, Any] = {}
         for las_entry in las_entries:

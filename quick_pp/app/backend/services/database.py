@@ -2860,6 +2860,287 @@ def export_project_handover(
         ) from e
 
 
+def _persist_project_deliverables_config(
+    project_id: int, patch: Dict[str, Any]
+) -> bool:
+    """Persist deliverable export settings into `projects.config_data['deliverables']`."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from quick_pp.app.backend.services.workspace import _ephemeral_well_configs
+
+    clean_patch = _sanitize_for_json(patch)
+    if not isinstance(clean_patch, dict) or not clean_patch:
+        return False
+
+    persisted = False
+    if not is_demo_mode():
+        try:
+            with get_db() as session:
+                proj = session.get(db_models.Project, project_id)
+                if proj is not None:
+                    cfg = (
+                        dict(proj.config_data)
+                        if isinstance(proj.config_data, dict)
+                        else {}
+                    )
+                    deliv = (
+                        dict(cfg.get("deliverables"))
+                        if isinstance(cfg.get("deliverables"), dict)
+                        else {}
+                    )
+                    deliv.update(clean_patch)
+                    cfg["deliverables"] = _sanitize_for_json(deliv)
+                    proj.config_data = cfg
+                    flag_modified(proj, "config_data")
+                    session.add(proj)
+                    persisted = True
+        except Exception as exc:
+            logger.debug(f"Could not persist project deliverables config: {exc}")
+            persisted = False
+
+    if not persisted:
+        eph_key = (project_id, "__PROJECT__")
+        cur_eph = dict(_ephemeral_well_configs.get(eph_key) or {})
+        deliv = (
+            dict(cur_eph.get("deliverables"))
+            if isinstance(cur_eph.get("deliverables"), dict)
+            else {}
+        )
+        deliv.update(clean_patch)
+        cur_eph["deliverables"] = deliv
+        _ephemeral_well_configs[eph_key] = cur_eph
+
+    return persisted
+
+
+def _parse_deliverables_options(payload: Dict[str, Any]):
+    """Convert incoming JSON payload into a normalized `DeliverablesOptions` instance."""
+    from quick_pp.deliverables import DeliverablesOptions
+
+    raw_satnum = payload.get("satnum_mapping")
+    satnum_map: Optional[Dict[int, int]] = None
+    if isinstance(raw_satnum, dict) and raw_satnum:
+        satnum_map = {}
+        for k, v in raw_satnum.items():
+            try:
+                satnum_map[int(float(k))] = int(float(v))
+            except (TypeError, ValueError):
+                continue
+
+    raw_rock = payload.get("rock_compressibility")
+    rock_comp = (
+        [r for r in raw_rock if isinstance(r, dict)]
+        if isinstance(raw_rock, list)
+        else None
+    )
+
+    raw_dst = payload.get("dst_well_tests")
+    dst_tests = (
+        [d for d in raw_dst if isinstance(d, dict)]
+        if isinstance(raw_dst, list)
+        else None
+    )
+
+    cell_sz = payload.get("cell_size", 2.0)
+    try:
+        cell_sz_f: Optional[float] = float(cell_sz) if cell_sz is not None else 2.0
+    except (TypeError, ValueError):
+        cell_sz_f = 2.0
+
+    try:
+        omega_f = float(payload.get("perm_omega", 0.33))
+    except (TypeError, ValueError):
+        omega_f = 0.33
+
+    return DeliverablesOptions(
+        profile=str(payload.get("profile") or "full_handover"),
+        unit_system=str(payload.get("unit_system") or "FIELD"),
+        tvdss_sign=str(payload.get("tvdss_sign") or "positive_down"),
+        simulator=str(payload.get("simulator") or "eclipse"),
+        curve_set=str(payload.get("curve_set") or "all"),
+        poro_sat_basis=str(payload.get("poro_sat_basis") or "auto"),
+        include_las=bool(payload.get("include_las", True)),
+        include_excel=bool(payload.get("include_excel", True)),
+        include_blocked_logs=bool(payload.get("include_blocked_logs", True)),
+        include_qc_plots=bool(payload.get("include_qc_plots", True)),
+        include_uncertainty_scenarios=bool(
+            payload.get("include_uncertainty_scenarios", True)
+        ),
+        cell_size=cell_sz_f,
+        perm_upscale_method=str(payload.get("perm_upscale_method") or "geometric"),
+        perm_omega=omega_f,
+        satnum_mapping=satnum_map,
+        rock_compressibility=rock_comp,
+        dst_well_tests=dst_tests,
+    )
+
+
+@router.post(
+    "/projects/{project_id}/export/preflight",
+    summary="Run Pre-Flight Subsurface Gate Checks before Static/Dynamic Deliverables Export",
+)
+def preflight_project_deliverables(
+    project_id: int,
+    payload: Optional[Dict[str, Any]] = None,
+):
+    """Evaluate all 8 pre-flight gate checks, detected RTs/SATNUMs, EQUIL compartments, and Static-Dynamic reconciliation."""
+    from quick_pp.deliverables import (
+        build_dynamic_model_deliverables,
+        build_rt_to_satnum_mapping,
+        build_static_model_deliverables,
+        resolve_deliverables_context,
+        run_preflight_validation,
+    )
+
+    body = dict(payload or {})
+    try:
+        raw_wells = body.get("wells")
+        filter_list: Optional[List[str]] = None
+        if isinstance(raw_wells, list) and raw_wells:
+            filter_list = [str(w).strip() for w in raw_wells if str(w).strip()]
+        elif isinstance(raw_wells, str) and raw_wells.strip():
+            filter_list = [w.strip() for w in raw_wells.split(",") if w.strip()]
+
+        proj_name, proj_desc, wells_bundle, proj_cfg = (
+            _collect_project_handover_bundles(
+                project_id=project_id, well_names_filter=filter_list
+            )
+        )
+        if not wells_bundle:
+            raise ValueError("No matching wells found for pre-flight check.")
+
+        opts = _parse_deliverables_options(body)
+        # Skip PNG generation during fast pre-flight preview
+        opts.include_qc_plots = False
+
+        ctx = resolve_deliverables_context(
+            project_name=proj_name,
+            project_description=proj_desc,
+            wells_bundle=wells_bundle,
+            project_config=proj_cfg,
+            options=opts,
+        )
+        satnum_map, _ = build_rt_to_satnum_mapping(ctx)
+        static_bundle = build_static_model_deliverables(ctx, satnum_map=satnum_map)
+        dynamic_bundle = build_dynamic_model_deliverables(
+            ctx, shf_df=static_bundle.shf_table_df
+        )
+        report = run_preflight_validation(ctx, static_bundle, dynamic_bundle)
+
+        return _sanitize_for_json(
+            {
+                "project_id": project_id,
+                "project_name": proj_name,
+                "wells_count": len(ctx.wells),
+                "well_names": [w.name for w in ctx.wells],
+                "unit_system": ctx.units.unit_system,
+                "tvdss_sign": ctx.units.tvdss_sign,
+                "poro_sat_basis": ctx.poro_sat_basis,
+                "basis_contract_banner": ctx.basis_contract_banner,
+                "satnum_map": {str(k): int(v) for k, v in dynamic_bundle.satnum_map.items()},
+                "rt_satnum_rows": dynamic_bundle.rt_satnum_df.replace(
+                    {np.nan: None}
+                ).to_dict(orient="records"),
+                "equil_compartments": dynamic_bundle.equil_df.replace(
+                    {np.nan: None}
+                ).to_dict(orient="records"),
+                "rock_compressibility": dynamic_bundle.rock_comp_df.replace(
+                    {np.nan: None}
+                ).to_dict(orient="records"),
+                "saved_deliverables_config": ctx.deliverables_config,
+                "validation": report.to_dict(),
+            }
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to run deliverables pre-flight: {e}"
+        ) from e
+
+
+@router.post(
+    "/projects/{project_id}/export/deliverables",
+    summary="Export Static, Dynamic, or Full Subsurface Model Deliverables (.zip)",
+)
+def export_project_deliverables(
+    project_id: int,
+    payload: Optional[Dict[str, Any]] = None,
+):
+    """Build and stream profile-specific Static / Dynamic / Full deliverables package (.zip) and persist settings."""
+    from quick_pp.handover import _sanitize_name, build_handover_archive_bytes
+
+    body = dict(payload or {})
+    try:
+        raw_wells = body.get("wells")
+        filter_list: Optional[List[str]] = None
+        if isinstance(raw_wells, list) and raw_wells:
+            filter_list = [str(w).strip() for w in raw_wells if str(w).strip()]
+        elif isinstance(raw_wells, str) and raw_wells.strip():
+            filter_list = [w.strip() for w in raw_wells.split(",") if w.strip()]
+
+        opts = _parse_deliverables_options(body)
+        if body.get("persist_settings", True):
+            persist_patch: Dict[str, Any] = {
+                "unit_system": opts.unit_system,
+                "tvdss_sign": opts.tvdss_sign,
+                "simulator": opts.simulator,
+                "poro_sat_basis": opts.poro_sat_basis,
+                "curve_set": opts.curve_set,
+                "cell_size": opts.cell_size,
+            }
+            if opts.satnum_mapping is not None:
+                persist_patch["satnum_mapping"] = {
+                    str(k): int(v) for k, v in opts.satnum_mapping.items()
+                }
+            if opts.rock_compressibility is not None:
+                persist_patch["rock_compressibility"] = opts.rock_compressibility
+            if opts.dst_well_tests is not None:
+                persist_patch["dst_well_tests"] = opts.dst_well_tests
+            _persist_project_deliverables_config(project_id, persist_patch)
+
+        proj_name, proj_desc, wells_bundle, proj_cfg = (
+            _collect_project_handover_bundles(
+                project_id=project_id, well_names_filter=filter_list
+            )
+        )
+        if not wells_bundle:
+            raise ValueError("No matching wells found to export.")
+
+        zip_bytes = build_handover_archive_bytes(
+            project_name=proj_name,
+            project_description=proj_desc,
+            wells_bundle=wells_bundle,
+            include_las=opts.include_las,
+            include_excel=opts.include_excel,
+            project_config=proj_cfg,
+            options=opts,
+        )
+        profile = opts.normalized_profile()
+        suffix = (
+            "Static_Model"
+            if profile == "static_model"
+            else "Dynamic_Model"
+            if profile == "dynamic_model"
+            else "Handover"
+        )
+        filename = f"{_sanitize_name(proj_name)}_{suffix}.zip"
+        return ZipStreamingResponse(
+            io.BytesIO(zip_bytes),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": str(len(zip_bytes)),
+            },
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to export deliverables package: {e}"
+        ) from e
+
+
 @router.get(
     "/projects/{project_id}/wells/{well_name}/export_las",
     summary="Export evaluated well logs and CPI parameters as a LAS 2.0 file",

@@ -1031,6 +1031,17 @@ class WorkbenchState {
 	workflowGuideOpen = $state<boolean>(false);
 	workflowGuideScope = $state<'single-well' | 'multi-well'>('single-well');
 	workflowGuideTargetAnchor = $state<string | null>(null);
+	deliverablesExportOpen = $state<boolean>(false);
+	deliverablesExportDefaultProfile = $state<
+		'full_handover' | 'static_model' | 'dynamic_model' | 'petrophysics_archive' | null
+	>(null);
+
+	openDeliverablesExport(
+		defaultProfile?: 'full_handover' | 'static_model' | 'dynamic_model' | 'petrophysics_archive'
+	) {
+		this.deliverablesExportDefaultProfile = defaultProfile ?? null;
+		this.deliverablesExportOpen = true;
+	}
 
 	openWorkflowGuide(scope?: 'single-well' | 'multi-well', anchor?: string) {
 		this.workflowGuideScope = scope ?? this.scope;

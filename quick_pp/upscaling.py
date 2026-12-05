@@ -32,6 +32,7 @@ __all__ = [
     "arith_upscale",
     "block_logs",
     "cardwell_parsons_bounds",
+    "compute_upscaling_bias_qc",
     "expand_blocked_logs",
     "geom_upscale",
     "harm_upscale",
@@ -398,6 +399,7 @@ def upscale_logs(
     net_only: bool = False,
     net_flag_type: str = "reservoir",
     return_step_log: bool = False,
+    poro_sat_basis: str = "auto",
 ) -> pd.DataFrame:
     """Upscale (block) fine-scale petrophysical CPI logs to static geomodel / simulator cellular grid resolution.
 
@@ -482,16 +484,31 @@ def upscale_logs(
     phie_c = _find_col(work, [phie_col] if phie_col else ["PHIE", "phie"])
     sw_c = _find_col(work, [sw_col] if sw_col else ["SWT", "SW", "swt", "sw"])
     swe_c = _find_col(work, [swe_col] if swe_col else ["SWE", "swe"])
-    perm_c = _find_col(work, [perm_col] if perm_col else ["PERM", "PERM_TRANS", "perm"])
+    perm_c = _find_col(
+        work,
+        [perm_col] if perm_col else ["PERM_TRANS", "PERM_TRANSFORM", "PERM", "perm"],
+    )
 
-    # Compute fine-scale rock/reservoir/pay flags if Vshale, PHIT, SWT are available
+    # Resolve primary porosity/saturation pair for cutoff flagging and BVHC based on basis contract
+    basis_norm = str(poro_sat_basis or "auto").strip().lower()
+    if basis_norm.startswith("eff") and phie_c is not None and swe_c is not None:
+        flag_phi_c, flag_sw_c = phie_c, swe_c
+    elif basis_norm.startswith("tot") and phi_c is not None and sw_c is not None:
+        flag_phi_c, flag_sw_c = phi_c, sw_c
+    else:
+        flag_phi_c = phi_c if phi_c is not None else phie_c
+        flag_sw_c = sw_c if sw_c is not None else swe_c
+
+    # Compute fine-scale rock/reservoir/pay flags if Vshale, porosity, and saturation are available
     cutoffs = cutoffs or {"VSHALE": 0.4, "PHIT": 0.01, "SWT": 0.9}
-    has_flag_inputs = (vsh_c is not None) and (phi_c is not None) and (sw_c is not None)
+    has_flag_inputs = (
+        (vsh_c is not None) and (flag_phi_c is not None) and (flag_sw_c is not None)
+    )
     if has_flag_inputs:
         r_flag, res_flag, p_flag = flag_interval(
             work[vsh_c].to_numpy(dtype=float),
-            work[phi_c].to_numpy(dtype=float),
-            work[sw_c].to_numpy(dtype=float),
+            work[flag_phi_c].to_numpy(dtype=float),
+            work[flag_sw_c].to_numpy(dtype=float),
             cutoffs,
             perm=work[perm_c].to_numpy(dtype=float) if perm_c else None,
         )
@@ -505,6 +522,8 @@ def upscale_logs(
 
     # Detect additional volumetric/continuous columns to upscale arithmetically
     default_arith_candidates = [
+        "TVD",
+        "TVDSS",
         "VCLAY",
         "VSHALE",
         "VSAND",
@@ -533,7 +552,19 @@ def upscale_logs(
                 arith_cols.append(found)
 
     # Detect discrete/categorical facies or rock-type columns
-    default_facies_candidates = ["ROCK_TYPE", "RT", "FZI_RT", "R35_RT", "LUCIA_RT", "FACIES", "LITHOLOGY"]
+    default_facies_candidates = [
+        "ROCK_FLAG",
+        "ROCK_FLAG_CORE",
+        "ROCK_FLAG_PRED",
+        "SATNUM",
+        "ROCK_TYPE",
+        "RT",
+        "FZI_RT",
+        "R35_RT",
+        "LUCIA_RT",
+        "FACIES",
+        "LITHOLOGY",
+    ]
     disc_cols: List[str] = []
     for cand in default_facies_candidates + list(facies_cols or []):
         found = _find_col(work, [cand])
@@ -653,6 +684,7 @@ def upscale_logs(
             "NET": round(net_res_h, 4),
             "NET_PAY": round(net_pay_h, 4),
             "NTG": round(ntg_res, 4) if np.isfinite(ntg_res) else np.nan,
+            "NTG_RES": round(ntg_res, 4) if np.isfinite(ntg_res) else np.nan,
             "NTG_PAY": round(ntg_pay, 4) if np.isfinite(ntg_pay) else np.nan,
             "N_SAMPLES": int(idx_arr.size),
         }
@@ -696,11 +728,21 @@ def upscale_logs(
             else:
                 row[swe_c] = 1.0 if net_only else np.nan
 
-        # 4. Bulk Volume Hydrocarbon (BVHC) & Bulk Volume Water (BVW)
-        if phi_c is not None and sw_c is not None:
-            if np.isfinite(phi_blk) and np.isfinite(sw_blk):
-                row["BVW"] = float(phi_blk * sw_blk)
-                row["BVHC"] = float(phi_blk * (1.0 - sw_blk))
+        # 4. Bulk Volume Hydrocarbon (BVHC) & Bulk Volume Water (BVW) using contract basis pair
+        bvhc_phi = (
+            phie_blk
+            if (flag_phi_c == phie_c and phie_c is not None)
+            else phi_blk
+        )
+        bvhc_sw = (
+            row.get(swe_c, np.nan)
+            if (flag_sw_c == swe_c and swe_c is not None)
+            else sw_blk
+        )
+        if flag_phi_c is not None and flag_sw_c is not None:
+            if np.isfinite(bvhc_phi) and np.isfinite(bvhc_sw):
+                row["BVW"] = float(bvhc_phi * bvhc_sw)
+                row["BVHC"] = float(bvhc_phi * (1.0 - bvhc_sw))
             else:
                 row["BVW"] = np.nan
                 row["BVHC"] = np.nan
@@ -759,8 +801,10 @@ def upscale_logs(
             if dc not in row:
                 row[dc] = majority_upscale(dc_arr[act_idx] if has_act else dc_arr[idx_arr], h_act if has_act else h_all)
 
-        # Cell-level flags
-        row["ROCK_FLAG"] = int(net_rock_h > 0)
+        # Cell-level flags (preserve discrete ROCK_FLAG rock-type curve if present in input)
+        row["NET_ROCK_FLAG"] = int(net_rock_h > 0)
+        if "ROCK_FLAG" not in disc_arrays:
+            row["ROCK_FLAG"] = int(net_rock_h > 0)
         row["RES_FLAG"] = int(net_res_h > 0)
         row["PAY_FLAG"] = int(net_pay_h > 0)
 
@@ -999,4 +1043,211 @@ def plot_upscaled_logs(
 
     axes[0].invert_yaxis()
     return fig
+
+
+def compute_upscaling_bias_qc(
+    fine_df: pd.DataFrame,
+    blocked_df: pd.DataFrame,
+    depth_col: str = "DEPTH",
+    zone_col: Optional[str] = "ZONES",
+    phi_col: Optional[str] = None,
+    sw_col: Optional[str] = None,
+    perm_col: Optional[str] = None,
+    well_name: str = "",
+    sw_warn_su: float = 0.03,
+    sw_fail_su: float = 0.05,
+    phi_warn_rel_pct: float = 5.0,
+    hcpv_warn_pct: float = 2.0,
+    hcpv_fail_pct: float = 5.0,
+) -> pd.DataFrame:
+    """Quantify Well-to-Grid upscaling bias between fine-scale CPI logs and blocked cellular logs.
+
+    Flags thin-bed porosity loss (`|delta_phi| / phi_fine >= phi_warn_rel_pct`), water saturation
+    inflation (`|delta_sw| >= 0.03` v/v warn / `>= 0.05` v/v fail), and HCPV conservation drift
+    (`2%` warn / `5%` fail) per Well x Zone.
+
+    Returns:
+        pd.DataFrame: Per-zone bias QC summary table with `QC_STATUS` (`PASS`, `WARN`, `FAIL`) and
+        human-readable `QC_NOTES`.
+    """
+    if fine_df is None or fine_df.empty or blocked_df is None or blocked_df.empty:
+        return pd.DataFrame()
+
+    f_d_col = _find_col(fine_df, [depth_col, "DEPTH", "TVD", "TVDSS"])
+    if f_d_col is None:
+        return pd.DataFrame()
+
+    z_col = (
+        _find_col(fine_df, [zone_col, "ZONES", "ZONE"])
+        if zone_col
+        else None
+    )
+    b_z_col = _find_col(blocked_df, [z_col, "ZONES", "ZONE"]) if z_col else None
+
+    p_col = _find_col(
+        fine_df,
+        [phi_col] if phi_col else ["PHIE", "PHIT", "PHI"],
+    )
+    if p_col and p_col not in blocked_df.columns:
+        p_col = _find_col(blocked_df, ["PHIE", "PHIT", "PHI"])
+
+    s_col = _find_col(
+        fine_df,
+        [sw_col] if sw_col else ["SWE", "SWT", "SW"],
+    )
+    if s_col and s_col not in blocked_df.columns:
+        s_col = _find_col(blocked_df, ["SWE", "SWT", "SW"])
+
+    k_col = _find_col(
+        fine_df,
+        [perm_col] if perm_col else ["PERM_TRANS", "PERM_TRANSFORM", "PERM"],
+    )
+    if k_col and k_col not in blocked_df.columns:
+        k_col = _find_col(blocked_df, ["PERM_TRANS", "PERM_TRANSFORM", "PERM"])
+
+    fine_work = fine_df.sort_values(f_d_col).reset_index(drop=True).copy()
+    fine_work["_h"] = _infer_sample_thickness(
+        pd.to_numeric(fine_work[f_d_col], errors="coerce").to_numpy(dtype=float)
+    )
+    if z_col is None or b_z_col is None:
+        fine_work["_qc_zone"] = "ALL"
+        blk_work = blocked_df.copy()
+        blk_work["_qc_zone"] = "ALL"
+    else:
+        fine_work["_qc_zone"] = fine_work[z_col].fillna("UNZONED").astype(str)
+        blk_work = blocked_df.copy()
+        blk_work["_qc_zone"] = blk_work[b_z_col].fillna("UNZONED").astype(str)
+
+    rows: List[Dict[str, Any]] = []
+    for z_name, f_grp in fine_work.groupby("_qc_zone", sort=False):
+        b_grp = blk_work[blk_work["_qc_zone"] == z_name]
+        if b_grp.empty:
+            continue
+
+        h_f = f_grp["_h"].to_numpy(dtype=float)
+        if "GROSS" in b_grp.columns:
+            h_b = pd.to_numeric(b_grp["GROSS"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+        elif "TOP" in b_grp.columns and "BOTTOM" in b_grp.columns:
+            h_b = (
+                pd.to_numeric(b_grp["BOTTOM"], errors="coerce")
+                - pd.to_numeric(b_grp["TOP"], errors="coerce")
+            ).abs().fillna(0.0).to_numpy(dtype=float)
+        else:
+            h_b = np.ones(len(b_grp), dtype=float)
+
+        # Weight blocked properties by NET thickness when NTG_RES is present and cells were net-averaged
+        ntg_b = (
+            pd.to_numeric(b_grp["NTG_RES"], errors="coerce").to_numpy(dtype=float)
+            if "NTG_RES" in b_grp.columns
+            else pd.to_numeric(b_grp["NTG"], errors="coerce").to_numpy(dtype=float)
+            if "NTG" in b_grp.columns
+            else np.ones(len(b_grp), dtype=float)
+        )
+        w_b = np.where(np.isfinite(h_b) & (h_b > 0), h_b, 0.0)
+
+        phi_f_mean = np.nan
+        phi_b_mean = np.nan
+        sw_f_mean = np.nan
+        sw_b_mean = np.nan
+        hcpv_f = np.nan
+        hcpv_b = np.nan
+        k_f_geom = np.nan
+        k_b_geom = np.nan
+
+        if p_col and p_col in f_grp.columns and p_col in b_grp.columns:
+            pf = pd.to_numeric(f_grp[p_col], errors="coerce").to_numpy(dtype=float)
+            pb = pd.to_numeric(b_grp[p_col], errors="coerce").to_numpy(dtype=float)
+            phi_f_mean = arith_upscale(pf, h_f)
+            phi_b_mean = arith_upscale(pb, w_b)
+
+            if s_col and s_col in f_grp.columns and s_col in b_grp.columns:
+                sf = pd.to_numeric(f_grp[s_col], errors="coerce").to_numpy(dtype=float)
+                sb = pd.to_numeric(b_grp[s_col], errors="coerce").to_numpy(dtype=float)
+                sw_f_mean = pore_volume_upscale(sf, pf, h_f)
+                sw_b_mean = pore_volume_upscale(sb, pb, w_b)
+                m_f = np.isfinite(pf) & np.isfinite(sf) & np.isfinite(h_f) & (h_f > 0)
+                m_b = np.isfinite(pb) & np.isfinite(sb) & np.isfinite(w_b) & (w_b > 0)
+                hcpv_f = float(np.sum(pf[m_f] * (1.0 - sf[m_f]) * h_f[m_f])) if np.any(m_f) else np.nan
+                hcpv_b = float(np.sum(pb[m_b] * (1.0 - sb[m_b]) * w_b[m_b])) if np.any(m_b) else np.nan
+
+        if k_col and k_col in f_grp.columns and k_col in b_grp.columns:
+            kf = pd.to_numeric(f_grp[k_col], errors="coerce").to_numpy(dtype=float)
+            kb = pd.to_numeric(b_grp[k_col], errors="coerce").to_numpy(dtype=float)
+            k_f_geom = geom_upscale(kf, h_f)
+            k_b_geom = geom_upscale(kb, w_b)
+
+        delta_phi = (
+            float(phi_b_mean - phi_f_mean)
+            if np.isfinite(phi_f_mean) and np.isfinite(phi_b_mean)
+            else np.nan
+        )
+        delta_phi_rel_pct = (
+            float(100.0 * delta_phi / phi_f_mean)
+            if np.isfinite(delta_phi) and phi_f_mean > 1e-6
+            else np.nan
+        )
+        delta_sw_su = (
+            float(sw_b_mean - sw_f_mean)
+            if np.isfinite(sw_f_mean) and np.isfinite(sw_b_mean)
+            else np.nan
+        )
+        delta_hcpv_pct = (
+            float(100.0 * (hcpv_b - hcpv_f) / hcpv_f)
+            if np.isfinite(hcpv_f) and np.isfinite(hcpv_b) and hcpv_f > 1e-6
+            else np.nan
+        )
+        delta_log10_k = (
+            float(np.log10(k_b_geom) - np.log10(k_f_geom))
+            if np.isfinite(k_f_geom) and np.isfinite(k_b_geom) and k_f_geom > 0 and k_b_geom > 0
+            else np.nan
+        )
+        mean_ntg_res = (
+            float(arith_upscale(ntg_b, w_b)) if np.any(np.isfinite(ntg_b)) else np.nan
+        )
+
+        status = "PASS"
+        notes: List[str] = []
+        if np.isfinite(delta_sw_su):
+            if abs(delta_sw_su) >= float(sw_fail_su):
+                status = "FAIL"
+                notes.append(f"Sw bias {delta_sw_su:+.3f} v/v (>= {sw_fail_su:.2f} s.u.)")
+            elif abs(delta_sw_su) >= float(sw_warn_su):
+                status = "WARN" if status == "PASS" else status
+                notes.append(f"Sw bias {delta_sw_su:+.3f} v/v (>= {sw_warn_su:.2f} s.u.)")
+        if np.isfinite(delta_phi_rel_pct) and abs(delta_phi_rel_pct) >= float(phi_warn_rel_pct):
+            status = "WARN" if status == "PASS" else status
+            notes.append(f"Porosity drift {delta_phi_rel_pct:+.1f}% (thin-bed loss check)")
+        if np.isfinite(delta_hcpv_pct):
+            if abs(delta_hcpv_pct) >= float(hcpv_fail_pct):
+                status = "FAIL"
+                notes.append(f"HCPV drift {delta_hcpv_pct:+.1f}% (>= {hcpv_fail_pct:.1f}%)")
+            elif abs(delta_hcpv_pct) >= float(hcpv_warn_pct):
+                status = "WARN" if status == "PASS" else status
+                notes.append(f"HCPV drift {delta_hcpv_pct:+.1f}% (>= {hcpv_warn_pct:.1f}%)")
+
+        rows.append(
+            {
+                "WELL_NAME": well_name,
+                "ZONE": str(z_name),
+                "N_FINE_SAMPLES": int(len(f_grp)),
+                "N_BLOCKED_CELLS": int(len(b_grp)),
+                "NTG_RES_BLOCKED": round(mean_ntg_res, 4) if np.isfinite(mean_ntg_res) else np.nan,
+                "PHI_FINE": round(phi_f_mean, 4) if np.isfinite(phi_f_mean) else np.nan,
+                "PHI_BLOCKED": round(phi_b_mean, 4) if np.isfinite(phi_b_mean) else np.nan,
+                "DELTA_PHI_REL_PCT": round(delta_phi_rel_pct, 2) if np.isfinite(delta_phi_rel_pct) else np.nan,
+                "SW_FINE": round(sw_f_mean, 4) if np.isfinite(sw_f_mean) else np.nan,
+                "SW_BLOCKED": round(sw_b_mean, 4) if np.isfinite(sw_b_mean) else np.nan,
+                "DELTA_SW_SU": round(delta_sw_su, 4) if np.isfinite(delta_sw_su) else np.nan,
+                "HCPV_FINE": round(hcpv_f, 4) if np.isfinite(hcpv_f) else np.nan,
+                "HCPV_BLOCKED": round(hcpv_b, 4) if np.isfinite(hcpv_b) else np.nan,
+                "DELTA_HCPV_PCT": round(delta_hcpv_pct, 2) if np.isfinite(delta_hcpv_pct) else np.nan,
+                "K_GEOM_FINE": round(k_f_geom, 4) if np.isfinite(k_f_geom) else np.nan,
+                "K_GEOM_BLOCKED": round(k_b_geom, 4) if np.isfinite(k_b_geom) else np.nan,
+                "DELTA_LOG10_K": round(delta_log10_k, 3) if np.isfinite(delta_log10_k) else np.nan,
+                "QC_STATUS": status,
+                "QC_NOTES": "; ".join(notes) if notes else "Within tolerance",
+            }
+        )
+
+    return pd.DataFrame(rows)
 

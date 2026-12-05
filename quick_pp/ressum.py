@@ -23,6 +23,7 @@ __all__ = [
     "arith_upscale",
     "block_logs",
     "calc_reservoir_summary",
+    "calc_reservoir_summary_wide",
     "calc_stochastic_reservoir_summary",
     "calculate_volume",
     "cardwell_parsons_bounds",
@@ -94,6 +95,7 @@ def _weighted_zone_metrics(group: pd.DataFrame, omega: float = 0.33) -> pd.Serie
         av_perm_am = float(
             np.sum(perm[perm_valid] * h[perm_valid]) / np.sum(h[perm_valid])
         )
+        kh_sum = float(np.sum(perm[perm_valid] * h[perm_valid]))
         perm_pos = perm_valid & (perm > 0)
         if np.any(perm_pos):
             h_pos = h[perm_pos]
@@ -126,6 +128,13 @@ def _weighted_zone_metrics(group: pd.DataFrame, omega: float = 0.33) -> pd.Serie
         av_perm_hm = np.nan
         av_perm_pw = np.nan
         kv_kh_ratio = np.nan
+        kh_sum = np.nan
+
+    # Integrated hydrocarbon pore volume thickness: sum(phi * (1 - sw) * h)
+    hcpv_mask = np.isfinite(bvhc) & np.isfinite(h) & (h > 0)
+    hcpv_thickness = (
+        float(np.sum(bvhc[hcpv_mask] * h[hcpv_mask])) if np.any(hcpv_mask) else np.nan
+    )
 
     return pd.Series(
         {
@@ -138,8 +147,33 @@ def _weighted_zone_metrics(group: pd.DataFrame, omega: float = 0.33) -> pd.Serie
             "av_perm_hm": av_perm_hm,
             "av_perm_pw": av_perm_pw,
             "kv_kh_ratio": kv_kh_ratio,
+            "kh_sum": kh_sum,
+            "hcpv_thickness": hcpv_thickness,
         }
     )
+
+
+def _infer_sample_thickness_1d(values: np.ndarray) -> np.ndarray:
+    """Infer positive per-sample thickness from a depth or TVD array."""
+    arr = np.asarray(values, dtype=float)
+    n = len(arr)
+    if n == 0:
+        return np.empty(0, dtype=float)
+    if n == 1:
+        return np.ones(1, dtype=float)
+    diffs = pd.Series(arr).diff()
+    pos_diffs = diffs.abs().dropna()
+    pos_diffs = pos_diffs[pos_diffs > 0]
+    step = float(pos_diffs.median()) if len(pos_diffs) > 0 else 1.0
+    if (diffs.dropna() > 0).all() and not np.allclose(diffs.dropna(), step):
+        return diffs.bfill().fillna(step).abs().to_numpy(dtype=float)
+    if (diffs.dropna() >= 0).all() and np.any(diffs.dropna() > 0):
+        # Handles mildly deviated or flat TVD intervals cleanly without negative thickness
+        h_out = diffs.abs().to_numpy(dtype=float)
+        if np.isnan(h_out[0]):
+            h_out[0] = step
+        return h_out
+    return np.full(n, float(step), dtype=float)
 
 
 def calc_reservoir_summary(
@@ -153,6 +187,7 @@ def calc_reservoir_summary(
     h=None,
     omega: float = 0.33,
     fluid_type=None,
+    tvd=None,
 ):
     """Calculate reservoir summary based on cutoffs on vshale, phit, and swt.
 
@@ -200,19 +235,31 @@ def calc_reservoir_summary(
             "zones": zones,
         }
     )
-    diffs = df["depth"].diff()
-    step = diffs.mean()
-    if pd.isna(step) or step <= 0:
-        pos_diffs = diffs.abs().dropna()
-        pos_diffs = pos_diffs[pos_diffs > 0]
-        step = float(pos_diffs.median()) if len(pos_diffs) > 0 else 1.0
+    use_tvd = False
+    if tvd is not None:
+        tvd_arr = np.asarray(tvd, dtype=float)
+        if len(tvd_arr) == len(df) and np.isfinite(tvd_arr).sum() >= 2:
+            tvd_span = float(np.nanmax(tvd_arr) - np.nanmin(tvd_arr))
+            if tvd_span > 0:
+                df["_tvd"] = tvd_arr
+                use_tvd = True
 
+    thickness_col = "_tvd" if use_tvd else "depth"
     if h is not None:
         df["h"] = np.asarray(h, dtype=float)
-    elif (diffs.dropna() > 0).all() and not np.allclose(diffs.dropna(), step):
-        df["h"] = diffs.bfill().fillna(step).abs()
     else:
-        df["h"] = float(step)
+        diffs = df[thickness_col].diff()
+        step = diffs.mean()
+        if pd.isna(step) or step <= 0:
+            pos_diffs = diffs.abs().dropna()
+            pos_diffs = pos_diffs[pos_diffs > 0]
+            step = float(pos_diffs.median()) if len(pos_diffs) > 0 else 1.0
+        if (diffs.dropna() >= 0).all() and not np.allclose(
+            diffs.dropna(), step, rtol=1e-4, atol=1e-6
+        ):
+            df["h"] = diffs.bfill().fillna(step).abs()
+        else:
+            df["h"] = float(step)
 
     df["bvhc"] = df["phit"] * (1 - df["swt"])
     if fluid_type is not None:
@@ -242,6 +289,8 @@ def calc_reservoir_summary(
         "av_perm_hm",
         "av_perm_pw",
         "kv_kh_ratio",
+        "kh_sum",
+        "hcpv_thickness",
     ]
 
     ressum_df = pd.DataFrame()
@@ -306,8 +355,19 @@ def calc_reservoir_summary(
         )
         temp_df["flag"] = flag
 
-        # Calculate gross thickness and ensure discrete sample summation net does not exceed (bottom - top)
-        temp_df["gross"] = temp_df["bottom"] - temp_df["top"]
+        # Calculate gross thickness (TVT when tvd is provided, otherwise MD) and cap discrete net <= gross
+        if use_tvd:
+            gross_tvd = (
+                df.groupby(["zones"])[["_tvd"]]
+                .agg(lambda x: float(np.nanmax(x) - np.nanmin(x)))
+                .reset_index()
+                .rename(columns={"_tvd": "gross"})
+            )
+            temp_df = temp_df.merge(
+                gross_tvd[["zones", "gross"]], on=["zones"], how="left", validate="1:1"
+            )
+        else:
+            temp_df["gross"] = temp_df["bottom"] - temp_df["top"]
         temp_df["net"] = np.minimum(temp_df["net"], temp_df["gross"])
 
         # Calculate net-to-gross ratio
@@ -364,6 +424,8 @@ def calc_reservoir_summary(
         "av_perm_hm",
         "av_perm_pw",
         "kv_kh_ratio",
+        "kh_sum",
+        "hcpv_thickness",
         "av_phit_pay",
         "av_sw_pay",
         "av_perm_arith_pay",
@@ -376,6 +438,236 @@ def calc_reservoir_summary(
         f"Reservoir summary calculation completed with {len(ressum_df)} summary rows"
     )
     return ressum_df[cols]
+
+
+def calc_reservoir_summary_wide(
+    depth,
+    vshale,
+    phi,
+    sw,
+    perm,
+    zones,
+    cutoffs=None,
+    tvd=None,
+    tvdss=None,
+    rock_type=None,
+    well_name: str = "",
+    fluid_type=None,
+    omega: float = 0.33,
+    depth_scale: float = 1.0,
+    poro_sat_basis: str = "EFFECTIVE",
+) -> pd.DataFrame:
+    """Compute a wide Geomodeler Petrophysical Summary Table (one row per Well x Zone [x Rock_Type]).
+
+    Computes TVT-integrated gross/net thicknesses (when `tvd` is available, else MD with explicit
+    `THICKNESS_BASIS`), Net Reservoir (`NTG_RES`, no Sw cutoff — safe for dynamic water leg) vs.
+    Net Pay (`NTG_PAY`, volumetric reporting), porosity-weighted `Sw_Avg`, directional permeabilities
+    (`K_Geom`, `K_Arith`, `K_Harm`, `Kv_Kh`), integrated flow capacity (`KH_Sum`, `KH_Sum_Res`),
+    and integrated hydrocarbon pore-volume thickness (`HCPV_Thickness`).
+
+    Args:
+        depth: Measured depth array.
+        vshale: Shale/clay volume fraction array.
+        phi: Porosity fraction array (`PHIE` or `PHIT`, matching `poro_sat_basis`).
+        sw: Water saturation fraction array (`SWE` or `SWT`, matching `poro_sat_basis`).
+        perm: Permeability array (mD).
+        zones: Zone label array.
+        cutoffs: Cutoff dict `{"VSHALE": ..., "PHIT": ..., "SWT": ...[, "PERM": ...]}`.
+        tvd: Optional TVD array for true vertical thickness (TVT) integration.
+        tvdss: Optional TVDSS array for structural top/base reporting.
+        rock_type: Optional discrete rock type array; when supplied, groups by `Zone x Rock_Type`.
+        well_name: Well identifier written to `WELL_NAME`.
+        fluid_type: Optional fluid phase array passed to `flag_interval`.
+        omega: Cardwell-Parsons permeability exponent. Defaults to `0.33`.
+        depth_scale: Linear conversion factor applied to depths/thicknesses/KH_Sum/HCPV_Thickness
+            (e.g., `3.280839895` for metres -> feet). Defaults to `1.0`.
+        poro_sat_basis: Standardized contract label (`"EFFECTIVE"` or `"TOTAL"`).
+
+    Returns:
+        pd.DataFrame: Wide petrophysical summary table ready for Static Model handover.
+    """
+    basis_norm = (
+        "TOTAL"
+        if str(poro_sat_basis or "EFFECTIVE").strip().upper().startswith("TOT")
+        else "EFFECTIVE"
+    )
+    poro_col_out = "PHIT_AVG" if basis_norm == "TOTAL" else "PHIE_AVG"
+    scale = float(depth_scale) if depth_scale and float(depth_scale) > 0 else 1.0
+
+    depth_arr = np.asarray(depth, dtype=float) * scale
+    n = len(depth_arr)
+    if n == 0:
+        return pd.DataFrame()
+
+    use_tvd = False
+    tvd_arr = np.full(n, np.nan, dtype=float)
+    if tvd is not None:
+        cand_tvd = np.asarray(tvd, dtype=float)
+        if len(cand_tvd) == n and np.isfinite(cand_tvd).sum() >= 2:
+            if float(np.nanmax(cand_tvd) - np.nanmin(cand_tvd)) > 0:
+                tvd_arr = cand_tvd * scale
+                use_tvd = True
+
+    tvdss_arr = np.full(n, np.nan, dtype=float)
+    if tvdss is not None:
+        cand_tvdss = np.asarray(tvdss, dtype=float)
+        if len(cand_tvdss) == n:
+            tvdss_arr = cand_tvdss * scale
+
+    thickness_basis = "TVT" if use_tvd else "MD"
+    h_arr = _infer_sample_thickness_1d(tvd_arr if use_tvd else depth_arr)
+
+    df = pd.DataFrame(
+        {
+            "depth": depth_arr,
+            "tvd": tvd_arr,
+            "tvdss": tvdss_arr,
+            "h": h_arr,
+            "vshale": np.asarray(vshale, dtype=float),
+            "phit": np.asarray(phi, dtype=float),
+            "swt": np.asarray(sw, dtype=float),
+            "perm": np.asarray(perm, dtype=float),
+            "zones": pd.Series(zones).fillna("UNZONED").astype(str).to_numpy(),
+        }
+    )
+    df["bvhc"] = df["phit"] * (1.0 - df["swt"])
+
+    cutoffs_eff = cutoffs or {"VSHALE": 0.4, "PHIT": 0.01, "SWT": 0.9}
+    if fluid_type is not None:
+        df["fluid_type"] = fluid_type
+    r_flag, res_flag, p_flag = flag_interval(
+        df["vshale"].to_numpy(dtype=float),
+        df["phit"].to_numpy(dtype=float),
+        df["swt"].to_numpy(dtype=float),
+        cutoffs_eff,
+        fluid_type=df["fluid_type"].to_numpy() if "fluid_type" in df.columns else None,
+        perm=df["perm"].to_numpy(dtype=float),
+    )
+    df["rock_flag"] = r_flag
+    df["res_flag"] = res_flag
+    df["pay_flag"] = p_flag
+
+    group_cols = ["zones"]
+    has_rt = False
+    if rock_type is not None:
+        rt_series = pd.to_numeric(pd.Series(rock_type), errors="coerce")
+        if len(rt_series) == n and rt_series.notna().any():
+            df["rock_type"] = rt_series.round().astype("Int64")
+            group_cols = ["zones", "rock_type"]
+            has_rt = True
+
+    rows = []
+    for grp_key, grp in df.groupby(group_cols, sort=False, dropna=True):
+        if has_rt:
+            z_name, rt_val = grp_key
+        else:
+            z_name, rt_val = (grp_key[0] if isinstance(grp_key, tuple) else grp_key), None
+
+        top_md = float(np.nanmin(grp["depth"]))
+        base_md = float(np.nanmax(grp["depth"]))
+        valid_tvdss = grp["tvdss"].dropna()
+        top_tvdss = float(valid_tvdss.min()) if not valid_tvdss.empty else np.nan
+        base_tvdss = float(valid_tvdss.max()) if not valid_tvdss.empty else np.nan
+
+        if has_rt:
+            # For Well x Zone x RT rows, rock types may be interleaved; integrate sample thickness directly
+            gross_tvt = float(np.nansum(grp["h"]))
+        elif use_tvd:
+            valid_tvd = grp["tvd"].dropna()
+            gross_tvt = (
+                float(valid_tvd.max() - valid_tvd.min())
+                if len(valid_tvd) >= 2
+                else float(np.nansum(grp["h"]))
+            )
+        else:
+            gross_tvt = max(0.0, base_md - top_md)
+
+        net_res_tvt = float(
+            np.nansum(np.where(grp["res_flag"] == 1, grp["h"], 0.0))
+        )
+        net_pay_tvt = float(
+            np.nansum(np.where(grp["pay_flag"] == 1, grp["h"], 0.0))
+        )
+        if not has_rt and gross_tvt > 0:
+            net_res_tvt = min(net_res_tvt, gross_tvt)
+            net_pay_tvt = min(net_pay_tvt, net_res_tvt)
+
+        ntg_res = float(np.clip(net_res_tvt / gross_tvt, 0.0, 1.0)) if gross_tvt > 0 else np.nan
+        ntg_pay = float(np.clip(net_pay_tvt / gross_tvt, 0.0, 1.0)) if gross_tvt > 0 else np.nan
+
+        pay_grp = grp[grp["pay_flag"] == 1]
+        res_grp = grp[grp["res_flag"] == 1]
+
+        pay_m = (
+            _weighted_zone_metrics(pay_grp, omega=omega)
+            if not pay_grp.empty
+            else pd.Series(dtype=float)
+        )
+        res_m = (
+            _weighted_zone_metrics(res_grp, omega=omega)
+            if not res_grp.empty
+            else pd.Series(dtype=float)
+        )
+
+        # Compute exact integrated KH_Sum and HCPV_Thickness scaled consistently with net_pay_tvt
+        rec = {
+            "WELL_NAME": well_name,
+            "ZONE": str(z_name),
+        }
+        if has_rt:
+            rec["ROCK_TYPE"] = int(rt_val) if pd.notna(rt_val) else None
+        rec.update(
+            {
+                "TOP_MD": round(top_md, 3),
+                "BASE_MD": round(base_md, 3),
+                "TOP_TVDSS": round(top_tvdss, 3) if np.isfinite(top_tvdss) else np.nan,
+                "BASE_TVDSS": round(base_tvdss, 3) if np.isfinite(base_tvdss) else np.nan,
+                "GROSS_TVT": round(gross_tvt, 3),
+                "NET_RES_TVT": round(net_res_tvt, 3),
+                "NET_PAY_TVT": round(net_pay_tvt, 3),
+                "NTG_RES": round(ntg_res, 4) if np.isfinite(ntg_res) else np.nan,
+                "NTG_PAY": round(ntg_pay, 4) if np.isfinite(ntg_pay) else np.nan,
+                poro_col_out: round(float(pay_m["av_phit"]), 4)
+                if "av_phit" in pay_m and np.isfinite(pay_m["av_phit"])
+                else np.nan,
+                "SW_AVG": round(float(pay_m["av_swt"]), 4)
+                if "av_swt" in pay_m and np.isfinite(pay_m["av_swt"])
+                else np.nan,
+                "VSH_AVG": round(float(pay_m["av_vshale"]), 4)
+                if "av_vshale" in pay_m and np.isfinite(pay_m["av_vshale"])
+                else np.nan,
+                "K_GEOM": round(float(pay_m["av_perm_gm"]), 4)
+                if "av_perm_gm" in pay_m and np.isfinite(pay_m["av_perm_gm"])
+                else np.nan,
+                "K_ARITH": round(float(pay_m["av_perm_am"]), 4)
+                if "av_perm_am" in pay_m and np.isfinite(pay_m["av_perm_am"])
+                else np.nan,
+                "K_HARM": round(float(pay_m["av_perm_hm"]), 4)
+                if "av_perm_hm" in pay_m and np.isfinite(pay_m["av_perm_hm"])
+                else np.nan,
+                "KV_KH": round(float(pay_m["kv_kh_ratio"]), 4)
+                if "kv_kh_ratio" in pay_m and np.isfinite(pay_m["kv_kh_ratio"])
+                else np.nan,
+                "KH_SUM": round(float(pay_m["kh_sum"]), 3)
+                if "kh_sum" in pay_m and np.isfinite(pay_m["kh_sum"])
+                else 0.0,
+                "KH_SUM_RES": round(float(res_m["kh_sum"]), 3)
+                if "kh_sum" in res_m and np.isfinite(res_m["kh_sum"])
+                else 0.0,
+                "HCPV_THICKNESS": round(float(pay_m["hcpv_thickness"]), 4)
+                if "hcpv_thickness" in pay_m and np.isfinite(pay_m["hcpv_thickness"])
+                else 0.0,
+                "THICKNESS_BASIS": thickness_basis,
+                "PORO_SAT_BASIS": basis_norm,
+            }
+        )
+        rows.append(rec)
+
+    out_df = pd.DataFrame(rows)
+    if not out_df.empty:
+        sort_cols = ["TOP_MD", "ROCK_TYPE"] if has_rt else ["TOP_MD"]
+        out_df = out_df.sort_values(sort_cols, ignore_index=True)
+    return out_df
 
 
 def flag_interval(vshale, phit, swt, cutoffs: dict, fluid_type=None, perm=None):

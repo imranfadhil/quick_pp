@@ -58,6 +58,11 @@ __all__ = [
     "brooks_corey_relperm",
     "corey_relperm",
     "correct_core_data",
+    "estimate_rock_compressibility",
+    "extract_endscale_endpoints",
+    "generate_jfunc_table",
+    "generate_sgof_table",
+    "generate_swfn_sgfn_tables",
     "dean_stark_cbw_correction",
     "dean_stark_saturation_correction",
     "estimate_cbw_from_qv",
@@ -1051,6 +1056,8 @@ def generate_swof_table(
     pc_entry: float = 1.5,
     pc_exponent: float = 1.5,
     pc_max: float = 50.0,
+    pc_values: Optional[Sequence[float]] = None,
+    drainage_to_sw1: bool = False,
 ) -> Dict[str, Any]:
     """Generate a simulator-ready Water-Oil Relative Permeability & Capillary Pressure (`SWOF`) table.
 
@@ -1068,9 +1075,13 @@ def generate_swof_table(
         nw, no: Corey exponents.
         lam: Brooks-Corey $\\lambda$ exponent.
         lw, ew, tw, lo, eo, to: LET parameters.
-        pc_entry: Capillary entry pressure $P_{ce}$ (psi). Defaults to 1.5.
+        pc_entry: Capillary entry pressure $P_{ce}$ (psi or bar). Defaults to 1.5.
         pc_exponent: Capillary pressure pore-throat exponent. Defaults to 1.5.
-        pc_max: Maximum clipped capillary pressure at $S_{wirr}$ (psi). Defaults to 50.0.
+        pc_max: Maximum clipped capillary pressure at $S_{wirr}$. Defaults to 50.0.
+        pc_values: Optional pre-computed drainage $P_c(S_w)$ array matching the generated `SW` grid
+            (e.g. from SHF Leverett-J or lab-to-reservoir SCAL conversion).
+        drainage_to_sw1: When True (and `pc_values` is None), decays drainage $P_c$ smoothly
+            all the way to `Sw = 1.0` instead of zeroing at `1 - Sor`.
 
     Returns:
         dict: `{"table": pd.DataFrame, "swof_keyword": str}`
@@ -1078,7 +1089,12 @@ def generate_swof_table(
     sw_max_mobile = max(1.0 - float(sor), float(swirr) + 0.05)
     sw_grid = np.linspace(float(swirr), sw_max_mobile, max(int(n_points), 5))
     if sw_max_mobile < 1.0:
-        sw_grid = np.append(sw_grid, 1.0)
+        if drainage_to_sw1 and (1.0 - sw_max_mobile) > 0.08:
+            # Add intermediate transition points between 1 - Sor and 1.0 for smooth drainage Pc
+            tail = np.linspace(sw_max_mobile, 1.0, 5)[1:]
+            sw_grid = np.concatenate([sw_grid, tail])
+        else:
+            sw_grid = np.append(sw_grid, 1.0)
 
     m = model.strip().lower()
     if m == "brooks_corey":
@@ -1113,21 +1129,36 @@ def generate_swof_table(
     krw = rp["krw"].copy()
     kro = rp["kro"].copy()
     if sw_max_mobile < 1.0:
+        # Linearly ramp krw from krw_max at (1 - Sor) to 1.0 at Sw = 1.0; kro stays 0
+        above_mob = sw_grid > sw_max_mobile + 1e-9
+        if np.any(above_mob):
+            frac_tail = (sw_grid[above_mob] - sw_max_mobile) / max(
+                1.0 - sw_max_mobile, 1e-6
+            )
+            krw[above_mob] = float(krw_max) + (1.0 - float(krw_max)) * frac_tail
+            kro[above_mob] = 0.0
         krw[-1] = 1.0
         kro[-1] = 0.0
 
-    swn_pc = np.clip(
-        (sw_grid - float(swirr)) / max(1.0 - float(swirr), 1e-6), 1e-3, 1.0
-    )
-    pcow = np.where(
-        sw_grid >= sw_max_mobile,
-        0.0,
-        np.clip(
+    if pc_values is not None and len(pc_values) == len(sw_grid):
+        pcow = np.asarray(pc_values, dtype=float).copy()
+        pcow = np.clip(pcow, 0.0, max(float(pc_max), float(np.nanmax(pcow)) if np.any(np.isfinite(pcow)) else float(pc_max)))
+        # Enforce monotonic non-increasing capillary pressure with Sw
+        pcow = np.minimum.accumulate(pcow)
+    else:
+        swn_pc = np.clip(
+            (sw_grid - float(swirr)) / max(1.0 - float(swirr), 1e-6), 1e-3, 1.0
+        )
+        raw_pc = np.clip(
             float(pc_entry) * np.power(swn_pc, -1.0 / max(float(pc_exponent), 0.1)),
             0.0,
             float(pc_max),
-        ),
-    )
+        )
+        if drainage_to_sw1:
+            pcow = np.where(sw_grid >= 1.0 - 1e-9, 0.0, raw_pc)
+        else:
+            pcow = np.where(sw_grid >= sw_max_mobile, 0.0, raw_pc)
+        pcow = np.minimum.accumulate(pcow)
 
     table_df = pd.DataFrame(
         {
@@ -1148,6 +1179,248 @@ def generate_swof_table(
     return {
         "table": table_df,
         "swof_keyword": "\n".join(lines),
+    }
+
+
+def generate_sgof_table(
+    n_points: int = 21,
+    swirr: float = 0.15,
+    sgc: float = 0.05,
+    sorg: float = 0.15,
+    krg_max: float = 0.85,
+    krog_max: float = 0.90,
+    ng: float = 2.5,
+    nog: float = 2.5,
+    pcog_entry: float = 0.5,
+    pcog_exponent: float = 1.5,
+    pcog_max: float = 35.0,
+    pcog_values: Optional[Sequence[float]] = None,
+) -> Dict[str, Any]:
+    """Generate a simulator-ready Gas-Oil Relative Permeability & Capillary Pressure (`SGOF`) table.
+
+    Produces strictly increasing `SG` from `0.0` through `sgc` up to `1 - swirr`, with
+    monotonically non-decreasing `KRG`, non-increasing `KROG`, and non-decreasing `PCOG`.
+    """
+    sg_max = max(1.0 - float(swirr), float(sgc) + 0.10)
+    sg_max_mobile = max(sg_max - float(sorg), float(sgc) + 0.05)
+
+    pts = [0.0]
+    if float(sgc) > 1e-4:
+        pts.append(float(sgc))
+    mobile_pts = np.linspace(float(sgc), sg_max_mobile, max(int(n_points) - 2, 5))
+    sg_grid = np.unique(np.concatenate([pts, mobile_pts, [sg_max]]))
+
+    sgn_g = np.clip((sg_grid - float(sgc)) / max(sg_max - float(sgc), 1e-6), 0.0, 1.0)
+    sgn_o = np.clip((sg_max_mobile - sg_grid) / max(sg_max_mobile, 1e-6), 0.0, 1.0)
+
+    krg = np.clip(float(krg_max) * np.power(sgn_g, max(float(ng), 0.1)), 0.0, 1.0)
+    krog = np.clip(float(krog_max) * np.power(sgn_o, max(float(nog), 0.1)), 0.0, 1.0)
+    krg[sg_grid <= float(sgc) + 1e-9] = 0.0
+    krog[sg_grid >= sg_max_mobile - 1e-9] = 0.0
+
+    if pcog_values is not None and len(pcog_values) == len(sg_grid):
+        pcog = np.maximum.accumulate(np.maximum(np.asarray(pcog_values, dtype=float), 0.0))
+    else:
+        s_liq_norm = np.clip(
+            (sg_max - sg_grid) / max(sg_max, 1e-6), 1e-3, 1.0
+        )
+        pcog = np.where(
+            sg_grid <= 1e-9,
+            0.0,
+            np.clip(
+                float(pcog_entry) * np.power(s_liq_norm, -1.0 / max(float(pcog_exponent), 0.1)),
+                0.0,
+                float(pcog_max),
+            ),
+        )
+        pcog = np.maximum.accumulate(pcog)
+
+    table_df = pd.DataFrame(
+        {
+            "SG": np.round(sg_grid, 4),
+            "KRG": np.round(krg, 5),
+            "KROG": np.round(krog, 5),
+            "PCOG": np.round(pcog, 4),
+        }
+    )
+    lines = ["SGOF", "--   SG       KRG      KROG      PCOG"]
+    for _, row in table_df.iterrows():
+        lines.append(
+            f"  {row['SG']:7.4f}  {row['KRG']:8.5f}  {row['KROG']:8.5f}  {row['PCOG']:8.4f}"
+        )
+    lines.append("/")
+    return {"table": table_df, "sgof_keyword": "\n".join(lines)}
+
+
+def generate_swfn_sgfn_tables(
+    swof_df: pd.DataFrame,
+    sgof_df: pd.DataFrame,
+) -> Dict[str, Any]:
+    """Derive 3-phase `SWFN`, `SGFN`, and `SOF3` tables from `SWOF` and `SGOF` DataFrames."""
+    swfn_df = swof_df[["SW", "KRW", "PCOW"]].copy()
+    sgfn_df = sgof_df[["SG", "KRG", "PCOG"]].copy()
+
+    # Build SOF3 table on oil saturation SO = 1 - Sw - Sg_min (strictly increasing)
+    sw_vals = swof_df["SW"].to_numpy(dtype=float)
+    so_from_w = np.clip(1.0 - sw_vals, 0.0, 1.0)
+    krow_vals = swof_df["KROW"].to_numpy(dtype=float)
+    sg_vals = sgof_df["SG"].to_numpy(dtype=float)
+    so_from_g = np.clip(1.0 - float(np.min(sw_vals)) - sg_vals, 0.0, 1.0)
+    krog_vals = sgof_df["KROG"].to_numpy(dtype=float)
+
+    # Sort ascending by SO for interpolation
+    w_ord = np.argsort(so_from_w)
+    g_ord = np.argsort(so_from_g)
+    so_grid = np.unique(np.round(np.concatenate([[0.0], so_from_w, so_from_g]), 4))
+    so_grid = so_grid[so_grid <= 1.0 - float(np.min(sw_vals)) + 1e-6]
+    krow_interp = np.interp(so_grid, so_from_w[w_ord], krow_vals[w_ord])
+    krog_interp = np.interp(so_grid, so_from_g[g_ord], krog_vals[g_ord])
+    krow_interp = np.maximum.accumulate(krow_interp)
+    krog_interp = np.maximum.accumulate(krog_interp)
+    sof3_df = pd.DataFrame(
+        {
+            "SO": np.round(so_grid, 4),
+            "KROW": np.round(krow_interp, 5),
+            "KROG": np.round(krog_interp, 5),
+        }
+    )
+    return {"swfn": swfn_df, "sgfn": sgfn_df, "sof3": sof3_df}
+
+
+def generate_jfunc_table(
+    sw_grid: Sequence[float],
+    a: float,
+    b: float,
+    sw_min: float = 0.05,
+    j_max: float = 50.0,
+) -> pd.DataFrame:
+    """Build a monotonic dimensionless ``J(Sw)`` table from Leverett-J power-law constants.
+
+    Supports both parameter conventions unambiguously based on the sign of ``b``:
+    - ``b > 0`` (standard ``quick_pp`` convention from ``auto_j_params`` / ``sw_shf_leverett_j``):
+      ``J = a * Swn^(-b)``  <=>  ``Swn = (a / J)^(1 / b)``.
+    - ``b < 0`` (external inverse convention):
+      ``Swn = a * J^b``  <=>  ``J = (Swn / a)^(1 / b)``.
+    """
+    sw_arr = np.asarray(sw_grid, dtype=float)
+    a_safe = max(float(a), 1e-6)
+    b_safe = float(b) if abs(float(b)) > 1e-6 else 0.5
+    swn = np.clip((sw_arr - float(sw_min)) / max(1.0 - float(sw_min), 1e-6), 1e-3, 1.0)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        if b_safe > 0.0:
+            j_vals = a_safe * np.power(swn, -b_safe)
+        else:
+            j_vals = np.power(np.maximum(swn / a_safe, 1e-9), 1.0 / b_safe)
+    j_vals = np.where(np.isfinite(j_vals), np.clip(j_vals, 0.0, float(j_max)), float(j_max))
+    j_vals = np.where(sw_arr >= 1.0 - 1e-9, 0.0, j_vals)
+    # Enforce monotonically non-increasing J as Sw increases
+    j_vals = np.minimum.accumulate(j_vals)
+    return pd.DataFrame({"SW": np.round(sw_arr, 4), "J": np.round(j_vals, 5)})
+
+
+def extract_endscale_endpoints(
+    swof_df: pd.DataFrame,
+    sgof_df: Optional[pd.DataFrame] = None,
+    satnum: int = 1,
+    swcr: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Extract Eclipse/Intersect `ENDSCALE` saturation & relperm endpoints from `SWOF` / `SGOF` tables."""
+    sw = swof_df["SW"].to_numpy(dtype=float)
+    krw = swof_df["KRW"].to_numpy(dtype=float)
+    krow = swof_df["KROW"].to_numpy(dtype=float)
+    pcow = swof_df["PCOW"].to_numpy(dtype=float)
+
+    swl = float(sw[0])
+    swu = float(sw[-1])
+    mob_w_idx = np.flatnonzero(krw > 1e-6)
+    swcr_val = (
+        float(swcr)
+        if swcr is not None
+        else float(sw[max(mob_w_idx[0] - 1, 0)])
+        if mob_w_idx.size > 0
+        else swl
+    )
+    zero_o_idx = np.flatnonzero(krow <= 1e-6)
+    sw_at_sor = float(sw[zero_o_idx[0]]) if zero_o_idx.size > 0 else swu
+    sowcr = max(0.0, round(1.0 - sw_at_sor, 4))
+    krwr_at_sor = float(krw[zero_o_idx[0]]) if zero_o_idx.size > 0 else float(krw[-1])
+    krocw = float(krow[0])
+    pc_max = float(np.nanmax(pcow)) if pcow.size > 0 else 0.0
+    pos_pc = pcow[pcow > 1e-6]
+    pd_entry = float(pos_pc[-1]) if pos_pc.size > 0 else 0.0
+
+    ep: Dict[str, Any] = {
+        "SATNUM": int(satnum),
+        "SWL": round(swl, 4),
+        "SWCR": round(swcr_val, 4),
+        "SWU": round(swu, 4),
+        "SOWCR": round(sowcr, 4),
+        "KRWR": round(krwr_at_sor, 5),
+        "KRW_MAX_SWU": round(float(krw[-1]), 5),
+        "KROCW": round(krocw, 5),
+        "PC_MAX": round(pc_max, 4),
+        "PD_ENTRY": round(pd_entry, 4),
+    }
+
+    if sgof_df is not None and not sgof_df.empty:
+        sg = sgof_df["SG"].to_numpy(dtype=float)
+        krg = sgof_df["KRG"].to_numpy(dtype=float)
+        krog = sgof_df["KROG"].to_numpy(dtype=float)
+        mob_g = np.flatnonzero(krg > 1e-6)
+        sgcr = float(sg[max(mob_g[0] - 1, 0)]) if mob_g.size > 0 else 0.0
+        zero_og = np.flatnonzero(krog <= 1e-6)
+        sg_at_sorg = float(sg[zero_og[0]]) if zero_og.size > 0 else float(sg[-1])
+        sogcr = max(0.0, round(1.0 - swl - sg_at_sorg, 4))
+        ep.update(
+            {
+                "SGL": round(float(sg[0]), 4),
+                "SGCR": round(sgcr, 4),
+                "SGU": round(float(sg[-1]), 4),
+                "SOGCR": round(sogcr, 4),
+                "KRGR": round(float(krg[-1]), 5),
+            }
+        )
+    return ep
+
+
+def estimate_rock_compressibility(
+    porosity: float,
+    lithology: str = "sandstone",
+    method: str = "newman",
+) -> Dict[str, Any]:
+    """Estimate pore-volume compressibility $c_r$ ($1/\\text{psi}$) via Hall (1953) or Newman (1973).
+
+    Used as an explicitly flagged empirical fallback when triaxial/hydrostatic lab core
+    compressibility measurements are not available.
+    """
+    phi = float(np.clip(porosity, 0.02, 0.45))
+    lith = str(lithology or "sandstone").strip().lower()
+    meth = str(method or "newman").strip().lower()
+
+    if meth == "hall":
+        # Hall (1953) consolidated sandstone correlation: cr = 1.782 / phi^0.438 * 1e-6 (1/psi)
+        cr = 1.782e-6 * (phi**-0.438)
+        formula = "Hall (1953): cr = 1.782e-6 * phi^(-0.438)"
+    elif "carb" in lith or "lime" in lith or "dolo" in lith:
+        # Newman (1973) limestone/carbonate correlation
+        cr = 0.8535e-6 / ((1.0 + 2.47664 * phi) ** 0.9299) * (1.0 / max(phi, 0.03))
+        cr = float(np.clip(cr, 2.0e-6, 1.5e-5))
+        formula = "Newman (1973) Limestone"
+    elif "friable" in lith or "unconsol" in lith:
+        # Newman (1973) friable sandstone
+        cr = 5.28e-5 / ((1.0 + 13.0 * phi) ** 1.1)
+        cr = float(np.clip(cr, 5.0e-6, 3.0e-5))
+        formula = "Newman (1973) Friable Sandstone"
+    else:
+        # Newman (1973) consolidated sandstone: cr = 97.32e-6 / (1 + 55.8721 * phi)^1.42859
+        cr = 97.32e-6 / ((1.0 + 55.8721 * phi) ** 1.42859)
+        formula = "Newman (1973) Consolidated Sandstone"
+
+    return {
+        "cr_inv_psi": float(round(cr, 9)),
+        "method": formula,
+        "source": "EMPIRICAL_CORRELATION",
+        "porosity_ref": round(phi, 4),
     }
 
 

@@ -1048,10 +1048,46 @@
 					<button
 						type="button"
 						disabled={!workbench.projectId || projectData.wells.length === 0}
+						onclick={() => {
+							showExportMenu = false;
+							workbench.openDeliverablesExport('full_handover');
+						}}
+						class="block w-full px-3 py-1.5 text-left text-xs font-semibold text-blue-700 hover:bg-blue-50/80 disabled:opacity-40"
+					>
+						📦 Static &amp; Dynamic Deliverables Builder...
+					</button>
+					<div class="grid grid-cols-2 gap-1 px-2.5 pb-1">
+						<button
+							type="button"
+							disabled={!workbench.projectId || projectData.wells.length === 0}
+							onclick={() => {
+								showExportMenu = false;
+								workbench.openDeliverablesExport('static_model');
+							}}
+							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-left text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+						>
+							Static Model...
+						</button>
+						<button
+							type="button"
+							disabled={!workbench.projectId || projectData.wells.length === 0}
+							onclick={() => {
+								showExportMenu = false;
+								workbench.openDeliverablesExport('dynamic_model');
+							}}
+							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-left text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+						>
+							Dynamic Model...
+						</button>
+					</div>
+					<div class="my-1 border-t border-[var(--border-hairline)]"></div>
+					<button
+						type="button"
+						disabled={!workbench.projectId || projectData.wells.length === 0}
 						onclick={exportProjectHandoverZip}
 						class="block w-full px-3 py-1.5 text-left text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
 					>
-						Project Handover Package (.zip)
+						Quick Handover Package (.zip)
 					</button>
 					<button
 						type="button"

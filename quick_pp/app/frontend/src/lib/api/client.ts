@@ -178,6 +178,18 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 			done: 'Well log files imported'
 		};
 	}
+	if (path.endsWith('/export/preflight')) {
+		return {
+			active: 'Running Subsurface Pre-Flight Gate Checks...',
+			done: 'Pre-Flight Gate Checks completed'
+		};
+	}
+	if (path.endsWith('/export/deliverables')) {
+		return {
+			active: 'Building Static / Dynamic Deliverables (.zip)...',
+			done: 'Deliverables Package (.zip) downloaded'
+		};
+	}
 	if (path.endsWith('/export')) {
 		return {
 			active: 'Building Handover Package (.zip)...',
@@ -892,6 +904,131 @@ export async function deleteFluidContacts(
 	return deleteJson(
 		`/quick_pp/workspace/projects/${encodeURIComponent(String(projectId))}/fluid_contacts${qs ? `?${qs}` : ''}`
 	);
+}
+
+export interface DeliverablesExportPayload {
+	profile?: 'full_handover' | 'static_model' | 'dynamic_model' | 'petrophysics_archive';
+	wells?: string[];
+	unit_system?: 'FIELD' | 'METRIC';
+	tvdss_sign?: 'positive_down' | 'negative_down';
+	simulator?: 'eclipse' | 'cmg';
+	curve_set?: 'all' | 'cpi_clean';
+	poro_sat_basis?: 'auto' | 'effective' | 'total';
+	include_las?: boolean;
+	include_excel?: boolean;
+	include_blocked_logs?: boolean;
+	include_qc_plots?: boolean;
+	include_uncertainty_scenarios?: boolean;
+	cell_size?: number;
+	perm_upscale_method?: 'geometric' | 'arithmetic' | 'harmonic' | 'power_law';
+	perm_omega?: number;
+	satnum_mapping?: Record<string, number>;
+	rock_compressibility?: Array<{
+		rocknum?: number;
+		label?: string;
+		p_ref?: number;
+		p_ref_uom?: string;
+		cr?: number;
+		cr_uom?: string;
+		source?: string;
+	}>;
+	dst_well_tests?: Array<{
+		well_name: string;
+		interval?: string;
+		top_md?: number;
+		bottom_md?: number;
+		kh_dst: number;
+		kh_uom?: string;
+		remarks?: string;
+	}>;
+	persist_settings?: boolean;
+}
+
+export interface GateCheckItem {
+	code: string;
+	category: string;
+	status: 'PASS' | 'WARN' | 'FAIL';
+	message: string;
+	mitigation?: string;
+	metrics?: Record<string, any>;
+}
+
+export interface DeliverablesPreflightResponse {
+	project_id: number;
+	project_name: string;
+	wells_count: number;
+	well_names: string[];
+	unit_system: 'FIELD' | 'METRIC';
+	tvdss_sign: 'positive_down' | 'negative_down';
+	poro_sat_basis: 'EFFECTIVE' | 'TOTAL';
+	basis_contract_banner: string;
+	satnum_map: Record<string, number>;
+	rt_satnum_rows: Array<Record<string, any>>;
+	equil_compartments: Array<Record<string, any>>;
+	rock_compressibility: Array<Record<string, any>>;
+	saved_deliverables_config: Record<string, any>;
+	validation: {
+		overall_status: 'PASS' | 'WARN' | 'FAIL';
+		pass_count: number;
+		warn_count: number;
+		fail_count: number;
+		checks: GateCheckItem[];
+		reconciliation_rows: Array<Record<string, any>>;
+	};
+}
+
+/**
+ * Run Pre-Flight Subsurface Gate Checks prior to Static / Dynamic Deliverables export.
+ */
+export async function runDeliverablesPreflight(
+	projectId: string | number,
+	payload?: DeliverablesExportPayload
+): Promise<DeliverablesPreflightResponse> {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/export/preflight`;
+	const res = await trackedFetch(
+		url,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+			body: JSON.stringify(payload ?? {})
+		},
+		'Failed to run pre-flight gate checks'
+	);
+	return res.json();
+}
+
+/**
+ * Build and download a profile-specific Static, Dynamic, or Full Deliverables Package (.zip).
+ */
+export async function downloadDeliverablesPackage(
+	projectId: string | number,
+	payload: DeliverablesExportPayload
+): Promise<void> {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/export/deliverables`;
+	const res = await trackedFetch(
+		url,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+			body: JSON.stringify(payload)
+		},
+		'Failed to export deliverables package'
+	);
+	const blob = await res.blob();
+	const cd = res.headers.get('Content-Disposition') || '';
+	const match = cd.match(/filename="?([^"]+)"?/i);
+	const filename = match?.[1] || `project_${projectId}_Deliverables.zip`;
+
+	const a = document.createElement('a');
+	const objUrl = URL.createObjectURL(blob);
+	a.href = objUrl;
+	a.download = filename;
+	document.body.appendChild(a);
+	a.click();
+	a.remove();
+	URL.revokeObjectURL(objUrl);
 }
 
 /**

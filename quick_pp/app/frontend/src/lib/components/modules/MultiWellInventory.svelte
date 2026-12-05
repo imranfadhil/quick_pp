@@ -686,16 +686,25 @@
 				</button>
 				<button
 					type="button"
+					disabled={!workbench.projectId || projectData.wells.length === 0}
+					onclick={() => workbench.openDeliverablesExport('full_handover')}
+					title="Open Static & Dynamic Model Deliverables Export Builder with Pre-Flight QA/QC Gate Checks"
+					class="h-7 w-full rounded-sm border border-blue-300 bg-blue-50 px-2.5 text-xs font-semibold text-blue-950 hover:bg-blue-100 disabled:opacity-45"
+				>
+					📦 Export Static / Dynamic Deliverables...
+				</button>
+				<button
+					type="button"
 					disabled={!workbench.projectId ||
 						projectData.wells.length === 0 ||
 						isExportingHandover}
 					onclick={handleExportHandover}
-					title="Export Handover Package (.zip) with LAS 2.0, Tops, Surveys, Core RCA, SCAL, Excel Workbook & Loader Scripts"
-					class="h-7 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45"
+					title="Quick-export complete Handover Package (.zip) with default settings"
+					class="h-7 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45"
 				>
 					{isExportingHandover
 						? 'Building Handover (.zip)...'
-						: '⬇ Export Handover Package (.zip)'}
+						: '⬇ Quick Export Handover (.zip)'}
 				</button>
 			</div>
 		</ParameterSection>
