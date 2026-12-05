@@ -3302,6 +3302,18 @@ class WorkspaceReservoirSummaryRequest(WorkspaceFilterBase):
     omega: float = Field(0.33)
     include_uncertainty: bool = Field(False)
     n_samples: int = Field(100)
+    saturation_method: Optional[str] = Field(
+        None,
+        description="Active saturation method ('waxman_smits', 'archie', etc.) for CPI uncertainty propagation",
+    )
+    param_bounds: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Optional LHS parameter uncertainty bounds for a, m, n, rw, rw_scale, rho_ma, rho_sh",
+    )
+    water_salinity: Optional[float] = Field(
+        None,
+        description="Formation water salinity [ppm NaCl] when Rw is derived from temperature & salinity",
+    )
     save: bool = Field(False, description="Persist cutoffs into well config")
 
 
@@ -11325,12 +11337,6 @@ def workspace_reservoir_summary(
         df = df.copy()
         df["ZONES"] = zones
 
-        if req.include_uncertainty and req.sat_basis == "effective":
-            raise ValueError(
-                "Uncertainty (P10/P50/P90) reservoir summary is currently computed on the total basis "
-                "(PHIT/SWT). Switch the saturation basis to 'total' to run it."
-            )
-
         fluid_type_col = next(
             (
                 c
@@ -11443,10 +11449,19 @@ def workspace_reservoir_summary(
             }
 
         if req.include_uncertainty:
+            lith_key = (req.lithology_model or "ssc").lower().strip()
+            unc_model = "carbonate" if lith_key in ("carbonate", "carb") else "ssc"
+            sat_key = (req.saturation_method or "waxman_smits").lower().strip()
+            unc_sat_method = "archie" if sat_key == "archie" else "waxman_smits"
             unc_res = calc_stochastic_reservoir_summary(
                 df=df,
                 cutoffs=lib_cutoffs,
+                model=unc_model,
+                saturation_method=unc_sat_method,
                 n_samples=req.n_samples,
+                param_bounds=req.param_bounds,
+                sat_basis=req.sat_basis,
+                water_salinity=req.water_salinity,
             )
             cpi_cols = [
                 c
@@ -11455,6 +11470,9 @@ def workspace_reservoir_summary(
                     "SW_P10",
                     "SW_P50",
                     "SW_P90",
+                    "SWE_P10",
+                    "SWE_P50",
+                    "SWE_P90",
                     "PHIT_P10",
                     "PHIT_P50",
                     "PHIT_P90",
@@ -11479,8 +11497,14 @@ def workspace_reservoir_summary(
             if pay_sum_df.empty:
                 pay_sum_df = unc_sum_df
             response["uncertainty"] = {
+                "sat_basis": req.sat_basis,
+                "model": unc_model,
+                "saturation_method": unc_sat_method,
                 "summary": dataframe_to_records(unc_sum_df),
                 "zone_summary": dataframe_to_records(pay_sum_df),
+                "hcpv_by_zone": unc_res["hcpv_by_zone"],
+                "well_totals": unc_res["well_totals"],
+                "sensitivity": unc_res["sensitivity"],
                 "volumetrics": unc_res["volumetrics"],
                 "cpi": dataframe_to_columnar(unc_res["cpi_df"][cpi_cols].round(4)),
             }

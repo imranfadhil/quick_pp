@@ -3120,34 +3120,38 @@
 				});
 			}
 		}
-		const phitP10 = pick('PHIT_P10');
-		const phitP90 = pick('PHIT_P90');
-		if (phitP10.some((v) => v !== null) && phitP90.some((v) => v !== null)) {
-			const phitP10Dec = decimateSvg(phitP10);
-			const phitP90Dec = decimateSvg(phitP90);
+		const useEffUnc = workbench.resSumParams.satBasis === 'effective';
+		const phiP10Key = useEffUnc ? 'PHIE_P10' : 'PHIT_P10';
+		const phiP90Key = useEffUnc ? 'PHIE_P90' : 'PHIT_P90';
+		const phiUncLabel = useEffUnc ? 'PHIE' : 'PHIT';
+		const phiP10 = pick(phiP10Key);
+		const phiP90 = pick(phiP90Key);
+		if (phiP10.some((v) => v !== null) && phiP90.some((v) => v !== null)) {
+			const phiP10Dec = decimateSvg(phiP10);
+			const phiP90Dec = decimateSvg(phiP90);
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'PHIT_P10',
-				x: poroTrackX(phitP10Dec),
-				customdata: phitP10Dec,
+				name: phiP10Key,
+				x: poroTrackX(phiP10Dec),
+				customdata: phiP10Dec,
 				y: svgDepth,
 				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
-				hovertemplate: 'PHIT P10: %{customdata:.3f}<extra></extra>'
+				hovertemplate: `${phiUncLabel} P10: %{customdata:.3f}<extra></extra>`
 			});
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'PHIT_P90',
-				x: poroTrackX(phitP90Dec),
-				customdata: phitP90Dec,
+				name: phiP90Key,
+				x: poroTrackX(phiP90Dec),
+				customdata: phiP90Dec,
 				y: svgDepth,
 				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
-				hovertemplate: 'PHIT P90: %{customdata:.3f}<extra></extra>'
+				hovertemplate: `${phiUncLabel} P90: %{customdata:.3f}<extra></extra>`
 			});
 		}
 
@@ -3642,31 +3646,32 @@
 				});
 			}
 		}
-		// SW_P10/P90 are produced on the total (SWT) basis, so they are only drawn on the total basis.
-		const swP10 = satB.basis === 'total' ? pick('SW_P10') : [];
-		const swP90 = satB.basis === 'total' ? pick('SW_P90') : [];
+		const swP10Key = satB.basis === 'effective' ? 'SWE_P10' : 'SW_P10';
+		const swP90Key = satB.basis === 'effective' ? 'SWE_P90' : 'SW_P90';
+		const swP10 = pick(swP10Key);
+		const swP90 = pick(swP90Key);
 		if (swP10.some((v) => v !== null) && swP90.some((v) => v !== null)) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SW_P10',
+				name: swP10Key,
 				x: decimateSvg(swP10),
 				y: svgDepth,
 				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
-				hovertemplate: 'Sw P10: %{x:.3f}<extra></extra>'
+				hovertemplate: `${satB.sw} P10: %{x:.3f}<extra></extra>`
 			});
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SW_P90',
+				name: swP90Key,
 				x: decimateSvg(swP90),
 				y: svgDepth,
 				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
-				hovertemplate: 'Sw P90: %{x:.3f}<extra></extra>'
+				hovertemplate: `${satB.sw} P90: %{x:.3f}<extra></extra>`
 			});
 		}
 		const shf = pick('SHF').length ? pick('SHF') : pick('SW_SHF');
@@ -4130,6 +4135,8 @@
 		'PHIT_BLK',
 		'PHIT_P10',
 		'PHIT_P90',
+		'PHIE_P10',
+		'PHIE_P90',
 		'VCLAY',
 		'VSHALE',
 		'VSILT',
@@ -4158,6 +4165,8 @@
 		'SWE_BLK',
 		'SW_P10',
 		'SW_P90',
+		'SWE_P10',
+		'SWE_P90',
 		'SHF',
 		'SW_SHF',
 		'SWIRR',

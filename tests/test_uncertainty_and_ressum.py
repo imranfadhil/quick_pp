@@ -216,8 +216,46 @@ def test_lhs_volumetric_and_log_uncertainty_module():
     assert "av_swt_p10" in summary_df.columns
     assert "av_swt_p50" in summary_df.columns
     assert "av_swt_p90" in summary_df.columns
+    assert "hcpv_p10" in summary_df.columns
+    assert "hcpv_p50" in summary_df.columns
+    assert "hcpv_p90" in summary_df.columns
+    assert "ntg_p50" in summary_df.columns
     assert "stoiip_p50_mmbbl" in summary_df.columns
     assert "ZONE_A" in stoch_res["volumetrics"]
+    assert "ZONE_A" in stoch_res["hcpv_by_zone"]
+    wt = stoch_res["well_totals"]
+    assert wt["hcpv_low"] <= wt["hcpv_p50"] <= wt["hcpv_high"]
+    assert wt["net_low"] <= wt["net_p50"] <= wt["net_high"]
+    assert len(stoch_res["sensitivity"]) >= 1
+    assert abs(sum(s["variance_pct"] for s in stoch_res["sensitivity"]) - 100.0) <= 1.0
+
+    # 6. Effective basis (PHIE / SWE) + salinity-derived Rw with rw_scale
+    stoch_eff = calc_stochastic_reservoir_summary(
+        well_df,
+        model="ssc",
+        saturation_method="waxman_smits",
+        sat_basis="effective",
+        water_salinity=35000.0,
+        param_bounds={
+            "a": 1.0,
+            "m": (1.85, 2.15, 2.0, 0.075),
+            "n": (1.85, 2.15, 2.0, 0.075),
+            "rw_scale": (0.8, 1.2, 1.0, 0.1),
+            "rho_ma": (2.62, 2.68, 2.65, 0.015),
+            "rho_sh": (2.62, 2.74, 2.68, 0.03),
+        },
+        n_samples=40,
+        seed=42,
+    )
+    cpi_eff = stoch_eff["cpi_df"]
+    assert "SWE_P10" in cpi_eff.columns and "SWE_P90" in cpi_eff.columns
+    assert np.all(cpi_eff["SWE_P10"] <= cpi_eff["SWE_P50"] + 1e-9)
+    assert np.all(cpi_eff["SWE_P50"] <= cpi_eff["SWE_P90"] + 1e-9)
+    assert (
+        stoch_eff["well_totals"]["hcpv_low"]
+        <= stoch_eff["well_totals"]["hcpv_p50"]
+        <= stoch_eff["well_totals"]["hcpv_high"]
+    )
 
 
 def test_log_blocking_and_upscaling_static_geomodeling_handover():

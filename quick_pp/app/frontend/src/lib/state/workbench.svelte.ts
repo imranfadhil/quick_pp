@@ -532,15 +532,17 @@ export interface ResSumParams {
 	omega: number;
 	includeUncertainty: boolean;
 	nSamples: number;
-	uncMetric: 'stoiip' | 'net' | 'phit' | 'swt' | 'bvhc';
-	areaMean: number;
-	areaStd: number;
-	thickMean: number;
-	thickStd: number;
-	ntgMean: number;
-	poroMean: number;
-	swMean: number;
-	boP50: number;
+	uncMetric: 'hcpv' | 'net' | 'ntg' | 'phit' | 'swt' | 'bvhc';
+	/** Relative ±% uncertainty around Step 5 Rw (or salinity-derived Rw(z)). */
+	uncRwRelPct: number;
+	/** ± half-range uncertainty around Step 5 cementation exponent m. */
+	uncMHalf: number;
+	/** ± half-range uncertainty around Step 5 saturation exponent n. */
+	uncNHalf: number;
+	/** ± half-range uncertainty [g/cc] around Step 3 matrix density rho_ma. */
+	uncRhoMaHalf: number;
+	/** ± half-range uncertainty [g/cc] around Step 3 shale density rho_sh. */
+	uncRhoShHalf: number;
 }
 
 export interface VolumetricPercentiles {
@@ -1496,16 +1498,13 @@ class WorkbenchState {
 		permMethod: 'geometric',
 		omega: 0.33,
 		includeUncertainty: false,
-		nSamples: 300,
-		uncMetric: 'stoiip',
-		areaMean: 640.0,
-		areaStd: 80.0,
-		thickMean: 25.0,
-		thickStd: 4.0,
-		ntgMean: 0.65,
-		poroMean: 0.18,
-		swMean: 0.28,
-		boP50: 1.22
+		nSamples: 200,
+		uncMetric: 'hcpv',
+		uncRwRelPct: 20,
+		uncMHalf: 0.15,
+		uncNHalf: 0.15,
+		uncRhoMaHalf: 0.03,
+		uncRhoShHalf: 0.06
 	});
 
 	multiWellVolumetrics = $state<MultiWellVolumetricsState>({
