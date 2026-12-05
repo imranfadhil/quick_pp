@@ -6,6 +6,8 @@
 export interface ZoneTopInput {
 	name: string;
 	depth: number | null | undefined;
+	fault_block?: string | null;
+	pressure_system?: string | null;
 }
 
 export interface ZoneWellInput {
@@ -24,6 +26,10 @@ export interface OrderedZoneItem {
 	inActiveWell: boolean;
 	/** Number of project wells containing this zone. */
 	wellCount: number;
+	/** Distinct fault blocks / compartments tagged on tops for this zone. */
+	faultBlocks?: string[];
+	/** Distinct pressure systems tagged on tops for this zone. */
+	pressureSystems?: string[];
 }
 
 export interface BuildOrderedZonesOptions {
@@ -98,12 +104,38 @@ export function buildOrderedZones(options: BuildOrderedZonesOptions): OrderedZon
 	const activeWellDepths = new Map<string, number>();
 	const activeWellSet = new Set<string>();
 	const zoneNames = new Set<string>();
+	const blocksByZone = new Map<string, Set<string>>();
+	const systemsByZone = new Map<string, Set<string>>();
+
+	const recordTopTags = (top: ZoneTopInput | null | undefined) => {
+		const name = top?.name;
+		if (!name || !name.trim()) return;
+		const fb = typeof top.fault_block === 'string' ? top.fault_block.trim() : '';
+		const ps = typeof top.pressure_system === 'string' ? top.pressure_system.trim() : '';
+		if (fb) {
+			let s = blocksByZone.get(name);
+			if (!s) {
+				s = new Set<string>();
+				blocksByZone.set(name, s);
+			}
+			s.add(fb);
+		}
+		if (ps) {
+			let s = systemsByZone.get(name);
+			if (!s) {
+				s = new Set<string>();
+				systemsByZone.set(name, s);
+			}
+			s.add(ps);
+		}
+	};
 
 	for (const top of wellTops ?? []) {
 		const name = top?.name;
 		if (!name || !name.trim()) continue;
 		zoneNames.add(name);
 		activeWellSet.add(name);
+		recordTopTags(top);
 		if (typeof top.depth === 'number' && Number.isFinite(top.depth)) {
 			const prev = activeWellDepths.get(name);
 			if (prev === undefined || top.depth < prev) {
@@ -125,6 +157,7 @@ export function buildOrderedZones(options: BuildOrderedZonesOptions): OrderedZon
 			seenInWell.add(name);
 			if (includeProjectZones || scope === 'multi-well') {
 				zoneNames.add(name);
+				recordTopTags(top);
 			}
 			if (typeof top.depth === 'number' && Number.isFinite(top.depth)) {
 				const prev = wellMinDepthByZone.get(name);
@@ -189,7 +222,9 @@ export function buildOrderedZones(options: BuildOrderedZonesOptions): OrderedZon
 			depth,
 			depthSource,
 			inActiveWell: activeWellSet.has(name),
-			wellCount: wellPresence.get(name) ?? (activeWellSet.has(name) ? 1 : 0)
+			wellCount: wellPresence.get(name) ?? (activeWellSet.has(name) ? 1 : 0),
+			faultBlocks: Array.from(blocksByZone.get(name) ?? []).sort(compareNatural),
+			pressureSystems: Array.from(systemsByZone.get(name) ?? []).sort(compareNatural)
 		});
 	}
 
@@ -470,4 +505,207 @@ export function formatZoneFilterTooltip(
 		uniqueSelected
 	);
 	return `Selected zones (${ordered.length}): ${ordered.join(', ')}`;
+}
+
+export interface TopMetadataSummary {
+	blocks: string[];
+	pressureSystems: string[];
+	hasUnassignedBlock: boolean;
+	hasUnassignedSystem: boolean;
+}
+
+/**
+ * Collect distinct fault blocks and pressure systems across formation tops.
+ * Preserves case of first occurrence while deduplicating case-insensitively.
+ */
+export function collectTopMetadataValues(options: {
+	wellTops?: ReadonlyArray<ZoneTopInput> | null;
+	projectWells?: ReadonlyArray<ZoneWellInput> | null;
+	includeProjectWells?: boolean;
+}): TopMetadataSummary {
+	const { wellTops = [], projectWells = [], includeProjectWells = true } = options;
+	const blockMap = new Map<string, string>();
+	const sysMap = new Map<string, string>();
+	let totalTops = 0;
+	let unassignedBlockCount = 0;
+	let unassignedSysCount = 0;
+
+	const ingest = (tops: ReadonlyArray<ZoneTopInput> | null | undefined) => {
+		for (const top of tops ?? []) {
+			if (!top?.name || !top.name.trim()) continue;
+			totalTops++;
+			const fb = typeof top.fault_block === 'string' ? top.fault_block.trim() : '';
+			const ps = typeof top.pressure_system === 'string' ? top.pressure_system.trim() : '';
+			if (fb) {
+				const k = fb.toUpperCase();
+				if (!blockMap.has(k)) blockMap.set(k, fb);
+			} else {
+				unassignedBlockCount++;
+			}
+			if (ps) {
+				const k = ps.toUpperCase();
+				if (!sysMap.has(k)) sysMap.set(k, ps);
+			} else {
+				unassignedSysCount++;
+			}
+		}
+	};
+
+	ingest(wellTops);
+	if (includeProjectWells) {
+		for (const w of projectWells ?? []) {
+			ingest(w?.formation_tops);
+		}
+	}
+
+	const blocks = Array.from(blockMap.values()).sort(compareNatural);
+	const pressureSystems = Array.from(sysMap.values()).sort(compareNatural);
+	return {
+		blocks,
+		pressureSystems,
+		hasUnassignedBlock: totalTops > 0 && blocks.length > 0 && unassignedBlockCount > 0,
+		hasUnassignedSystem: totalTops > 0 && pressureSystems.length > 0 && unassignedSysCount > 0
+	};
+}
+
+/**
+ * Check whether a formation top matches active fault-block and pressure-system filters.
+ * Empty filter arrays match everything. 'Unassigned' matches null/blank tags.
+ */
+export function topMatchesBlockSystemFilter(
+	top: Pick<ZoneTopInput, 'fault_block' | 'pressure_system'> | null | undefined,
+	selectedBlocks: ReadonlyArray<string>,
+	selectedPressureSystems: ReadonlyArray<string>
+): boolean {
+	if (selectedBlocks.length > 0) {
+		const allowed = new Set(selectedBlocks.map((b) => b.trim().toUpperCase()));
+		const fb = typeof top?.fault_block === 'string' ? top.fault_block.trim().toUpperCase() : '';
+		if (fb ? !allowed.has(fb) : !allowed.has('UNASSIGNED')) return false;
+	}
+	if (selectedPressureSystems.length > 0) {
+		const allowed = new Set(selectedPressureSystems.map((s) => s.trim().toUpperCase()));
+		const ps =
+			typeof top?.pressure_system === 'string' ? top.pressure_system.trim().toUpperCase() : '';
+		if (ps ? !allowed.has(ps) : !allowed.has('UNASSIGNED')) return false;
+	}
+	return true;
+}
+
+export interface TopsDerivedCompartmentGroup {
+	name: string;
+	zones: string[];
+	fault_block: string | null;
+	pressure_system: string | null;
+	wells: string[];
+}
+
+/**
+ * Derive suggested hydraulic/pressure compartment groups from formation tops'
+ * (fault_block, pressure_system) tags.
+ *
+ * Grouping rules:
+ * - Both fault_block and pressure_system set -> "<fault_block> · <pressure_system>"
+ * - Only pressure_system set -> "<pressure_system>"
+ * - Only fault_block set -> "<fault_block>"
+ * - Neither set -> excluded (remains independent per-zone)
+ */
+export function deriveCompartmentGroupsFromTops(
+	wells: ReadonlyArray<ZoneWellInput> | null | undefined,
+	options?: {
+		mode?: 'block_system' | 'system' | 'block';
+		selectedBlocks?: ReadonlyArray<string>;
+		selectedPressureSystems?: ReadonlyArray<string>;
+	}
+): TopsDerivedCompartmentGroup[] {
+	const mode = options?.mode ?? 'block_system';
+	const selBlocks = options?.selectedBlocks ?? [];
+	const selSystems = options?.selectedPressureSystems ?? [];
+
+	const groups = new Map<
+		string,
+		{
+			name: string;
+			zones: Set<string>;
+			fault_block: string | null;
+			pressure_system: string | null;
+			wells: Set<string>;
+			minDepth: number;
+		}
+	>();
+
+	for (const w of wells ?? []) {
+		const wn = (w?.name ?? '').trim();
+		for (const top of w?.formation_tops ?? []) {
+			const zName = (top?.name ?? '').trim();
+			if (!zName) continue;
+			if (!topMatchesBlockSystemFilter(top, selBlocks, selSystems)) continue;
+
+			const fb = typeof top.fault_block === 'string' && top.fault_block.trim() ? top.fault_block.trim() : null;
+			const ps =
+				typeof top.pressure_system === 'string' && top.pressure_system.trim()
+					? top.pressure_system.trim()
+					: null;
+
+			let groupLabel: string | null = null;
+			let groupFb: string | null = null;
+			let groupPs: string | null = null;
+			if (mode === 'system') {
+				if (!ps) continue;
+				groupLabel = ps;
+				groupPs = ps;
+			} else if (mode === 'block') {
+				if (!fb) continue;
+				groupLabel = fb;
+				groupFb = fb;
+			} else {
+				if (fb && ps) {
+					groupLabel = `${fb} · ${ps}`;
+					groupFb = fb;
+					groupPs = ps;
+				} else if (ps) {
+					groupLabel = ps;
+					groupPs = ps;
+				} else if (fb) {
+					groupLabel = fb;
+					groupFb = fb;
+				} else {
+					continue;
+				}
+			}
+
+			const key = groupLabel.toUpperCase();
+			let entry = groups.get(key);
+			if (!entry) {
+				entry = {
+					name: groupLabel,
+					zones: new Set<string>(),
+					fault_block: groupFb,
+					pressure_system: groupPs,
+					wells: new Set<string>(),
+					minDepth: Infinity
+				};
+				groups.set(key, entry);
+			}
+			entry.zones.add(zName);
+			if (wn) entry.wells.add(wn);
+			if (typeof top.depth === 'number' && Number.isFinite(top.depth) && top.depth < entry.minDepth) {
+				entry.minDepth = top.depth;
+			}
+		}
+	}
+
+	return Array.from(groups.values())
+		.sort((a, b) => {
+			if (a.minDepth !== b.minDepth && Number.isFinite(a.minDepth) && Number.isFinite(b.minDepth)) {
+				return a.minDepth - b.minDepth;
+			}
+			return compareNatural(a.name, b.name);
+		})
+		.map((g) => ({
+			name: g.name,
+			zones: Array.from(g.zones),
+			fault_block: g.fault_block,
+			pressure_system: g.pressure_system,
+			wells: Array.from(g.wells).sort(compareNatural)
+		}));
 }

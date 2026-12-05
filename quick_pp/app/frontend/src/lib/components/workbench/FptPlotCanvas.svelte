@@ -105,6 +105,14 @@
 			? fpt.availableGroups
 			: [...new Set(res.points.map((p) => (p.zone_group || p.zone || 'Unzoned').trim()))].sort();
 		const groupIdx = new Map(allGroups.map((g, i) => [g, i]));
+		const allBlocks = [
+			...new Set(res.points.map((p) => (p.fault_block || 'Unassigned').trim()))
+		].sort();
+		const blockIdx = new Map(allBlocks.map((b, i) => [b, i]));
+		const allSystems = [
+			...new Set(res.points.map((p) => (p.pressure_system || 'Unassigned').trim()))
+		].sort();
+		const systemIdx = new Map(allSystems.map((s, i) => [s, i]));
 
 		const pts = res.points.filter((p) => {
 			if (p.tvdss_display === null || xOf(p) === null) return false;
@@ -134,7 +142,11 @@
 				customdata: group.map((p) => {
 					const rawZ = p.zone || '—';
 					const grpZ = p.zone_group && p.zone_group !== 'ALL' ? p.zone_group : '';
-					const grpSuffix = grpZ && grpZ.toUpperCase() !== rawZ.toUpperCase() ? ` · System ${grpZ}` : '';
+					const tagParts: string[] = [];
+					if (p.fault_block) tagParts.push(`Block ${p.fault_block}`);
+					if (p.pressure_system) tagParts.push(`PS ${p.pressure_system}`);
+					if (grpZ && grpZ.toUpperCase() !== rawZ.toUpperCase()) tagParts.push(`Group ${grpZ}`);
+					const grpSuffix = tagParts.length > 0 ? ` · ${tagParts.join(' · ')}` : '';
 					return [
 						p.id,
 						p.well_name,
@@ -184,6 +196,16 @@
 			for (const grp of allGroups) {
 				const g = valid.filter((p) => (p.zone_group || p.zone || 'Unzoned').trim() === grp);
 				mkTrace(`${grp} (${g.length})`, g, ZONE_PALETTE[(groupIdx.get(grp) ?? 0) % ZONE_PALETTE.length], true);
+			}
+		} else if (fpt.colorBy === 'block') {
+			for (const blk of allBlocks) {
+				const g = valid.filter((p) => (p.fault_block || 'Unassigned').trim() === blk);
+				mkTrace(`${blk} (${g.length})`, g, ZONE_PALETTE[(blockIdx.get(blk) ?? 0) % ZONE_PALETTE.length], true);
+			}
+		} else if (fpt.colorBy === 'system') {
+			for (const sys of allSystems) {
+				const g = valid.filter((p) => (p.pressure_system || 'Unassigned').trim() === sys);
+				mkTrace(`${sys} (${g.length})`, g, ZONE_PALETTE[(systemIdx.get(sys) ?? 0) % ZONE_PALETTE.length], true);
 			}
 		} else {
 			for (const z of allZones) {
@@ -557,12 +579,18 @@
 				</button>
 			{/if}
 			<div class="flex h-5 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[10px]">
-				{#each (fpt.hasCustomGroups
-					? [['fluid', 'Fluid'], ['well', 'Well'], ['zone', 'Zone'], ['group', 'System']]
-					: [['fluid', 'Fluid'], ['well', 'Well'], ['zone', 'Zone']]) as [k, lbl] (k)}
+				{#each [
+					['fluid', 'Fluid'],
+					['well', 'Well'],
+					['zone', 'Zone'],
+					...(fpt.availableBlocks.length > 0 ? [['block', 'Block']] : []),
+					...(fpt.availablePressureSystems.length > 0 ? [['system', 'P-Sys']] : []),
+					...(fpt.hasCustomGroups ? [['group', 'Group']] : [])
+				] as [k, lbl] (k)}
 					<button
 						type="button"
-						onclick={() => (fpt.colorBy = k as 'fluid' | 'well' | 'zone' | 'group')}
+						onclick={() =>
+							(fpt.colorBy = k as 'fluid' | 'well' | 'zone' | 'group' | 'block' | 'system')}
 						class="h-4 rounded-xs px-1.5 font-medium {fpt.colorBy === k
 							? 'bg-[var(--accent-primary)] text-white'
 							: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"

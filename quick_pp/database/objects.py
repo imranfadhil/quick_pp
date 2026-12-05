@@ -2298,7 +2298,31 @@ class Well(object):
                 d_val = float(top_data["depth"])
             except (TypeError, ValueError):
                 continue
-            dedup_tops[(t_name.lower(), round(d_val, 4))] = (t_name, d_val)
+
+            def _opt_top_str(val: Any) -> Optional[str]:
+                if val is None:
+                    return None
+                s = str(val).strip()
+                if not s or s.lower() in ("nan", "none", "null"):
+                    return None
+                return s
+
+            fb_val = _opt_top_str(
+                top_data.get("fault_block")
+                if "fault_block" in top_data
+                else top_data.get("block")
+            )
+            ps_val = _opt_top_str(
+                top_data.get("pressure_system")
+                if "pressure_system" in top_data
+                else top_data.get("system")
+            )
+            dedup_tops[(t_name.lower(), round(d_val, 4))] = (
+                t_name,
+                d_val,
+                fb_val,
+                ps_val,
+            )
 
         if not dedup_tops and not replace:
             return
@@ -2319,11 +2343,13 @@ class Well(object):
                     self.db_session.delete(et)
         self.db_session.flush()
 
-        for t_name, d_val in dedup_tops.values():
+        for t_name, d_val, fb_val, ps_val in dedup_tops.values():
             orm_top = ORMFormationTop(
                 well_id=self.well_id,
                 name=t_name,
                 depth=d_val,
+                fault_block=fb_val,
+                pressure_system=ps_val,
             )
             self.db_session.add(orm_top)
         self.db_session.flush()
@@ -2332,9 +2358,19 @@ class Well(object):
         """Retrieves all formation tops for the well as a DataFrame."""
         tops = self._orm_well.formation_tops
         if not tops:
-            return pd.DataFrame(columns=["name", "depth"])
+            return pd.DataFrame(
+                columns=["name", "depth", "fault_block", "pressure_system"]
+            )
 
-        data = [{"name": top.name, "depth": top.depth} for top in tops]
+        data = [
+            {
+                "name": top.name,
+                "depth": top.depth,
+                "fault_block": top.fault_block,
+                "pressure_system": top.pressure_system,
+            }
+            for top in tops
+        ]
         df = pd.DataFrame(data).sort_values(by="depth").reset_index(drop=True)
         logger.debug(f"Retrieved {len(df)} formation tops for well '{self.name}'.")
         return df
@@ -2370,9 +2406,7 @@ class Well(object):
                 rows_to_delete = [
                     row
                     for row in query.all()
-                    if not any(
-                        tok in str(row.source or "").lower() for tok in tokens
-                    )
+                    if not any(tok in str(row.source or "").lower() for tok in tokens)
                 ]
                 deleted_count = 0
                 for row in rows_to_delete:

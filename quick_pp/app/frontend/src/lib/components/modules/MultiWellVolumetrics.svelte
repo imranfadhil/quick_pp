@@ -69,7 +69,13 @@
 						: projectData.activeWells.length > 0
 							? projectData.activeWells.map((w) => w.name)
 							: null,
-				zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null
+				zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+				fault_blocks:
+					workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+				pressure_systems:
+					workbench.selectedPressureSystems.length > 0
+						? workbench.selectedPressureSystems
+						: null
 			};
 			const res = await postJson<any>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/multi_well_volumetrics/cutoffs_sensitivity`,
@@ -381,6 +387,12 @@
 							? projectData.activeWells.map((w) => w.name)
 							: null,
 				zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+				fault_blocks:
+					workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+				pressure_systems:
+					workbench.selectedPressureSystems.length > 0
+						? workbench.selectedPressureSystems
+						: null,
 				zone_params: zoneParamsPayload,
 				n_samples: mv.nSamples,
 				seed: mv.seed,

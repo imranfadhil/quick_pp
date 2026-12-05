@@ -1778,7 +1778,9 @@ def hingle_plot(
         )
         fig.colorbar(sc, ax=ax, pad=0.02)
     else:
-        ax.scatter(x_vals, y_vals, marker=".", color="#2563EB", alpha=0.8, label="Log Data")
+        ax.scatter(
+            x_vals, y_vals, marker=".", color="#2563EB", alpha=0.8, label="Log Data"
+        )
 
     # Determine x-axis range robustly so outliers don't crush the reservoir cloud
     phi_ref = 0.40
@@ -1823,12 +1825,20 @@ def hingle_plot(
 
     ax.set_xlim(0.0, x_max)
     if ptype == "RHOB":
-        y_top = min(float(np.nanmin(y_vals)) - 0.05 if y_vals.size else 1.9, mat - 0.40 * abs(fl - mat))
-        y_bot = max(float(np.nanmax(y_vals)) + 0.05 if y_vals.size else 2.95, mat + 0.15)
+        y_top = min(
+            float(np.nanmin(y_vals)) - 0.05 if y_vals.size else 1.9,
+            mat - 0.40 * abs(fl - mat),
+        )
+        y_bot = max(
+            float(np.nanmax(y_vals)) + 0.05 if y_vals.size else 2.95, mat + 0.15
+        )
         ax.set_ylim(y_bot, y_top)  # Inverted: porosity increases upward
     elif ptype == "DTC":
         y_bot = min(float(np.nanmin(y_vals)) - 5.0 if y_vals.size else 40.0, mat - 5.0)
-        y_top = max(float(np.nanmax(y_vals)) + 5.0 if y_vals.size else 130.0, mat + 0.40 * (fl - mat))
+        y_top = max(
+            float(np.nanmax(y_vals)) + 5.0 if y_vals.size else 130.0,
+            mat + 0.40 * (fl - mat),
+        )
         ax.set_ylim(y_bot, y_top)
     else:
         y_top = max(float(np.nanmax(y_vals)) * 1.1 if y_vals.size else 0.4, 0.4)
@@ -2641,11 +2651,16 @@ def _normalize_zone_groups(
     dict[str, float],
     dict[str, float],
     dict[str, float],
+    dict[tuple[str, str], str],
+    dict[str, str],
+    dict[str, str],
 ]:
     """Parse zone-group specifications into lookup maps for hydraulic-system analysis.
 
     Returns:
-        (zone_to_group_ci, group_members, group_fluid_system, group_mdt_fwl, group_mdt_tol, group_goc)
+        (zone_to_group_ci, group_members, group_fluid_system, group_mdt_fwl,
+         group_mdt_tol, group_goc, block_zone_to_group_ci, group_fault_block,
+         group_pressure_system)
     """
     zone_to_group: dict[str, str] = {}
     group_members: dict[str, list[str]] = {}
@@ -2653,6 +2668,9 @@ def _normalize_zone_groups(
     group_mdt_fwl: dict[str, float] = {}
     group_mdt_tol: dict[str, float] = {}
     group_goc: dict[str, float] = {}
+    block_zone_to_group: dict[tuple[str, str], str] = {}
+    group_fault_block: dict[str, str] = {}
+    group_pressure_system: dict[str, str] = {}
 
     if not zone_groups:
         return (
@@ -2662,6 +2680,9 @@ def _normalize_zone_groups(
             group_mdt_fwl,
             group_mdt_tol,
             group_goc,
+            block_zone_to_group,
+            group_fault_block,
+            group_pressure_system,
         )
 
     for spec in zone_groups:
@@ -2682,15 +2703,30 @@ def _normalize_zone_groups(
         if not raw_name or not clean_zones:
             continue
         group_members[raw_name] = clean_zones
-        for z_str in clean_zones:
-            zone_to_group[z_str.upper()] = raw_name
+        fb_raw = str(spec.get("fault_block") or "").strip()
+        ps_raw = str(spec.get("pressure_system") or "").strip()
+        if fb_raw:
+            group_fault_block[raw_name] = fb_raw
+            for z_str in clean_zones:
+                block_zone_to_group[(fb_raw.upper(), z_str.upper())] = raw_name
+        else:
+            for z_str in clean_zones:
+                zone_to_group[z_str.upper()] = raw_name
+        if ps_raw:
+            group_pressure_system[raw_name] = ps_raw
 
         fl_raw = str(spec.get("fluid_system") or "").strip().lower()
         if fl_raw in ("gas", "gas_water", "gas-water"):
             group_fluid_system[raw_name] = "gas"
         elif fl_raw in ("oil", "oil_water", "oil-water"):
             group_fluid_system[raw_name] = "oil"
-        elif fl_raw in ("gas_oil_water", "3phase", "3_phase", "oil_gas", "gas-oil-water"):
+        elif fl_raw in (
+            "gas_oil_water",
+            "3phase",
+            "3_phase",
+            "oil_gas",
+            "gas-oil-water",
+        ):
             group_fluid_system[raw_name] = "gas_oil_water"
         elif fl_raw == "auto":
             group_fluid_system[raw_name] = "auto"
@@ -2716,6 +2752,9 @@ def _normalize_zone_groups(
         group_mdt_fwl,
         group_mdt_tol,
         group_goc,
+        block_zone_to_group,
+        group_fault_block,
+        group_pressure_system,
     )
 
 
@@ -3042,6 +3081,9 @@ def optimize_fwl(
         group_mdt_fwl_map,
         group_mdt_tol_map,
         group_goc_map,
+        block_zone_to_group_ci,
+        group_fault_block_map,
+        group_pressure_system_map,
     ) = _normalize_zone_groups(zone_groups)
     fluid_by_key_ci: dict[str, str] = {}
     for zk, fv in (fluid_system_by_zone or {}).items():
@@ -3053,7 +3095,13 @@ def optimize_fwl(
             fluid_by_key_ci[zk_clean] = "gas"
         elif fv_norm in ("oil", "oil_water", "oil-water"):
             fluid_by_key_ci[zk_clean] = "oil"
-        elif fv_norm in ("gas_oil_water", "3phase", "3_phase", "oil_gas", "gas-oil-water"):
+        elif fv_norm in (
+            "gas_oil_water",
+            "3phase",
+            "3_phase",
+            "oil_gas",
+            "gas-oil-water",
+        ):
             fluid_by_key_ci[zk_clean] = "gas_oil_water"
         elif fv_norm == "auto":
             fluid_by_key_ci[zk_clean] = "auto"
@@ -3117,8 +3165,16 @@ def optimize_fwl(
                 ghc_sample_arr[idx_z] = float(ghc)
                 ift_sample_arr[idx_z] = float(ift)
             elif ov_fl == "gas_oil_water":
-                sys_goc_i = goc_by_key_ci.get(sys_n.upper()) or goc_by_key_ci.get(rz_up) or global_goc_val
-                if sys_goc_i is not None and np.isfinite(depth_arr[idx_z]) and depth_arr[idx_z] < sys_goc_i:
+                sys_goc_i = (
+                    goc_by_key_ci.get(sys_n.upper())
+                    or goc_by_key_ci.get(rz_up)
+                    or global_goc_val
+                )
+                if (
+                    sys_goc_i is not None
+                    and np.isfinite(depth_arr[idx_z])
+                    and depth_arr[idx_z] < sys_goc_i
+                ):
                     ghc_sample_arr[idx_z] = float(ggas)
                     ift_sample_arr[idx_z] = float(ift_gas)
                 else:
@@ -3560,10 +3616,57 @@ def optimize_fwl(
     )
     if solve_per_zone and resolved_zone_col is not None:
         zones_raw = work_df[resolved_zone_col].fillna("Unknown").astype(str).to_numpy()
-        systems_raw = np.array(
-            [zone_to_group_ci.get(z.strip().upper(), z.strip()) for z in zones_raw],
-            dtype=object,
+        fb_col_opt = next(
+            (c for c in ("FAULT_BLOCK", "fault_block") if c in work_df.columns),
+            None,
         )
+        ps_col_opt = next(
+            (c for c in ("PRESSURE_SYSTEM", "pressure_system") if c in work_df.columns),
+            None,
+        )
+        blocks_raw = (
+            work_df[fb_col_opt]
+            .where(work_df[fb_col_opt].notna(), "")
+            .astype(str)
+            .str.strip()
+            .to_numpy()
+            if fb_col_opt
+            else np.array([""] * len(work_df), dtype=object)
+        )
+        psys_raw = (
+            work_df[ps_col_opt]
+            .where(work_df[ps_col_opt].notna(), "")
+            .astype(str)
+            .str.strip()
+            .to_numpy()
+            if ps_col_opt
+            else np.array([""] * len(work_df), dtype=object)
+        )
+        # Detect zones spanning multiple distinct fault blocks so same-named sands
+        # in separate fault blocks do not collide into one FWL.
+        zone_distinct_blocks: dict[str, set[str]] = {}
+        for z_v, fb_v in zip(zones_raw, blocks_raw, strict=False):
+            z_u = z_v.strip().upper()
+            if z_u and fb_v:
+                zone_distinct_blocks.setdefault(z_u, set()).add(fb_v.upper())
+        multi_block_zones = {
+            z_u for z_u, bs in zone_distinct_blocks.items() if len(bs) > 1
+        }
+
+        resolved_systems_list = []
+        for z_v, fb_v in zip(zones_raw, blocks_raw, strict=False):
+            z_c = z_v.strip()
+            z_u = z_c.upper()
+            fb_u = fb_v.upper()
+            if fb_u and (fb_u, z_u) in block_zone_to_group_ci:
+                resolved_systems_list.append(block_zone_to_group_ci[(fb_u, z_u)])
+            elif z_u in zone_to_group_ci:
+                resolved_systems_list.append(zone_to_group_ci[z_u])
+            elif fb_v and z_u in multi_block_zones:
+                resolved_systems_list.append(f"{fb_v} · {z_c}")
+            else:
+                resolved_systems_list.append(z_c)
+        systems_raw = np.array(resolved_systems_list, dtype=object)
         sw_shm_full = sw_shm_full.copy()
         hafwl = hafwl.copy()
         pc_res = pc_res.copy()
@@ -3571,8 +3674,7 @@ def optimize_fwl(
         unique_systems = [
             s
             for s in pd.unique(systems_raw)
-            if str(s).strip()
-            and str(s).strip().upper() not in ("NAN", "NONE", "<NA>")
+            if str(s).strip() and str(s).strip().upper() not in ("NAN", "NONE", "<NA>")
         ]
         unique_systems.sort(
             key=lambda sn: float(
@@ -3593,7 +3695,9 @@ def optimize_fwl(
                 }
             )
             member_zones = (
-                list(group_members_map[sys_str]) if is_custom_grp else members_in_data or [sys_str]
+                list(group_members_map[sys_str])
+                if is_custom_grp
+                else members_in_data or [sys_str]
             )
 
             z_mask = res_mask & (systems_raw == sys_str)
@@ -3626,9 +3730,7 @@ def optimize_fwl(
                     if sys_prior_rec is not None:
                         break
             sys_mdt_prior = (
-                sys_prior_rec["fwl"]
-                if sys_prior_rec is not None
-                else mdt_fwl
+                sys_prior_rec["fwl"] if sys_prior_rec is not None else mdt_fwl
             )
             sys_mdt_tol = (
                 sys_prior_rec.get("tolerance")
@@ -3657,7 +3759,11 @@ def optimize_fwl(
                 if sys_goc_val is None:
                     sys_goc_val = global_goc_val
 
-            if sys_mdt_prior is not None and sys_mdt_tol is not None and sys_mdt_tol > 0:
+            if (
+                sys_mdt_prior is not None
+                and sys_mdt_tol is not None
+                and sys_mdt_tol > 0
+            ):
                 z_low = float(sys_mdt_prior) - abs(float(sys_mdt_tol))
                 z_high = float(sys_mdt_prior) + abs(float(sys_mdt_tol))
             elif sys_mdt_prior is not None:
@@ -3700,14 +3806,16 @@ def optimize_fwl(
             z_r = float(z_grid[min(len(z_grid) - 1, z_best_i + 2)])
             if z_r > z_l:
                 z_opt = minimize_scalar(
-                    lambda f, _mask=z_mask, _weights=z_w, _p=sys_mdt_prior, _sp=z_span, _g=sys_goc_val: _compute_loss(
-                        float(f),
-                        cand_params=active_shm_params,
-                        subset_mask=_mask,
-                        subset_weights=_weights,
-                        prior_fwl=_p,
-                        prior_span=_sp,
-                        active_goc=_g,
+                    lambda f, _mask=z_mask, _weights=z_w, _p=sys_mdt_prior, _sp=z_span, _g=sys_goc_val: (
+                        _compute_loss(
+                            float(f),
+                            cand_params=active_shm_params,
+                            subset_mask=_mask,
+                            subset_weights=_weights,
+                            prior_fwl=_p,
+                            prior_span=_sp,
+                            active_goc=_g,
+                        )
                     ),
                     bounds=(z_l, z_r),
                     method="bounded",
@@ -3870,8 +3978,24 @@ def optimize_fwl(
 
             fwl_rounded = round(float(fwl_zone_opt), 2)
             fwl_by_group[sys_str] = fwl_rounded
+            sys_fb_vals = sorted(
+                {str(b).strip() for b in blocks_raw[z_mask] if str(b).strip()}
+            )
+            sys_ps_vals = sorted(
+                {str(s).strip() for s in psys_raw[z_mask] if str(s).strip()}
+            )
+            sys_fb = group_fault_block_map.get(sys_str) or (
+                sys_fb_vals[0] if len(sys_fb_vals) == 1 else None
+            )
+            sys_ps = group_pressure_system_map.get(sys_str) or (
+                sys_ps_vals[0] if len(sys_ps_vals) == 1 else None
+            )
             for mz in member_zones:
-                fwl_by_zone[str(mz)] = fwl_rounded
+                mz_str = str(mz).strip()
+                if sys_fb:
+                    fwl_by_zone[f"{sys_fb}::{mz_str}"] = fwl_rounded
+                if mz_str.upper() not in multi_block_zones:
+                    fwl_by_zone[mz_str] = fwl_rounded
             fwl_by_zone[sys_str] = fwl_rounded
 
             zone_rows.append(
@@ -3879,6 +4003,8 @@ def optimize_fwl(
                     "zone": sys_str,
                     "is_group": is_custom_grp,
                     "member_zones": member_zones,
+                    "fault_block": sys_fb,
+                    "pressure_system": sys_ps,
                     "wells_count": wells_in_sys,
                     "fwl_well_spread": fwl_well_spread,
                     "fluid_system": sys_fluid_label,
@@ -3886,9 +4012,15 @@ def optimize_fwl(
                     "d_min": round(z_d_min, 2),
                     "d_max": round(z_d_max, 2),
                     "fwl": fwl_rounded,
-                    "goc": round(float(sys_goc_val), 2) if sys_goc_val is not None else None,
-                    "mdt_fwl": round(float(sys_mdt_prior), 2) if sys_mdt_prior is not None else None,
-                    "mdt_tolerance": round(float(sys_mdt_tol), 2) if sys_mdt_tol is not None else None,
+                    "goc": round(float(sys_goc_val), 2)
+                    if sys_goc_val is not None
+                    else None,
+                    "mdt_fwl": round(float(sys_mdt_prior), 2)
+                    if sys_mdt_prior is not None
+                    else None,
+                    "mdt_tolerance": round(float(sys_mdt_tol), 2)
+                    if sys_mdt_tol is not None
+                    else None,
                     "fwl_reconciliation_diff": (
                         round(float(fwl_zone_opt - float(sys_mdt_prior)), 2)
                         if sys_mdt_prior is not None
@@ -4172,6 +4304,9 @@ def extract_fluid_contacts_and_limits(
         _,
         _,
         group_goc_map,
+        block_zone_to_group_ci,
+        _,
+        _,
     ) = _normalize_zone_groups(zone_groups)
     goc_lookup_ci: dict[str, float] = {}
     for gk, gv in (goc_dict or {}).items():
@@ -4193,13 +4328,22 @@ def extract_fluid_contacts_and_limits(
     # Group by well and optionally system/zone
     group_cols = [w_col]
     if z_name_col:
-        if zone_to_group_ci:
-            work_df["_SYSTEM_CALC"] = (
-                work_df[z_name_col]
-                .fillna("Unknown")
+        if zone_to_group_ci or block_zone_to_group_ci:
+            z_vals_c = work_df[z_name_col].fillna("Unknown").astype(str).tolist()
+            fb_vals_c = (
+                work_df[fb_col]
+                .where(work_df[fb_col].notna(), "")
                 .astype(str)
-                .map(lambda z: zone_to_group_ci.get(z.strip().upper(), z.strip()))
+                .str.strip()
+                .tolist()
+                if fb_col and fb_col in work_df.columns
+                else [""] * len(work_df)
             )
+            work_df["_SYSTEM_CALC"] = [
+                block_zone_to_group_ci.get((fb_v.upper(), z_v.strip().upper()))
+                or zone_to_group_ci.get(z_v.strip().upper(), z_v.strip())
+                for z_v, fb_v in zip(z_vals_c, fb_vals_c, strict=False)
+            ]
             group_cols.append("_SYSTEM_CALC")
         else:
             group_cols.append(z_name_col)
@@ -4271,7 +4415,8 @@ def extract_fluid_contacts_and_limits(
             is_gas = np.zeros(len(depths), dtype=bool)
             is_oil = is_hc
         elif (
-            fl_sys_norm in ("gas_oil_water", "3phase", "3_phase", "oil_gas", "gas-oil-water")
+            fl_sys_norm
+            in ("gas_oil_water", "3phase", "3_phase", "oil_gas", "gas-oil-water")
             and z_goc_val is not None
         ):
             is_gas = is_hc & (depths < z_goc_val)

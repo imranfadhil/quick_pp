@@ -12,6 +12,7 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
+	import { topMatchesBlockSystemFilter } from '$lib/utils/zoneFilter';
 
 	// Multi-well FWL & Contact Optimizer state
 	// Optimizer settings & diagnostics live in shared project state so CrossplotCanvas can render FWL Diagnostics
@@ -111,6 +112,23 @@
 	let availableZones = $derived.by(() => {
 		const allowedSet =
 			workbench.selectedZones.length > 0 ? new Set(workbench.selectedZones) : null;
+		const hasBlockSysFilter =
+			workbench.selectedBlocks.length > 0 || workbench.selectedPressureSystems.length > 0;
+		const blockSysMatchingZones = hasBlockSysFilter
+			? new Set(
+					projectData.wells.flatMap((w) =>
+						(w.formation_tops ?? [])
+							.filter((t) =>
+								topMatchesBlockSystemFilter(
+									t,
+									workbench.selectedBlocks,
+									workbench.selectedPressureSystems
+								)
+							)
+							.map((t) => t.name)
+					)
+				)
+			: null;
 		const rawPool = new Set<string>();
 		for (const z of projectData.stickPlotResult?.available_zones ?? []) {
 			if (z && z !== 'ALL' && z !== 'Unknown') rawPool.add(z);
@@ -121,9 +139,11 @@
 		for (const z of calculatedZones) {
 			if (z && z !== 'ALL' && z !== 'Unknown') rawPool.add(z);
 		}
-		const filtered = allowedSet
-			? Array.from(rawPool).filter((z) => allowedSet.has(z))
-			: Array.from(rawPool);
+		const filtered = Array.from(rawPool).filter((z) => {
+			if (allowedSet && !allowedSet.has(z)) return false;
+			if (blockSysMatchingZones && !blockSysMatchingZones.has(z)) return false;
+			return true;
+		});
 
 		// Order stratigraphically using projectData.orderedZones if available
 		const orderIndex = new Map<string, number>();
@@ -547,6 +567,12 @@
 				{
 					well_names: validTvdWells,
 					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+					fault_blocks:
+						workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+					pressure_systems:
+						workbench.selectedPressureSystems.length > 0
+							? workbench.selectedPressureSystems
+							: null,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
 					model: effModel,
@@ -699,6 +725,12 @@
 				{
 					well_names: validTvdWells,
 					zones: activeZonesPayload,
+					fault_blocks:
+						workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+					pressure_systems:
+						workbench.selectedPressureSystems.length > 0
+							? workbench.selectedPressureSystems
+							: null,
 					model: sp.calibrationSource === 'pseudo_j' ? 'leverett_j' : sp.model,
 					shm_params: projectData.shfResult?.fits ?? null,
 					loss: so.optLoss,
@@ -1054,6 +1086,16 @@
 							({availableZones.length}z)
 						</span>
 						<div class="flex items-center gap-1">
+							{#if projectData.topsCompartmentGroups.length > 0}
+								<button
+									type="button"
+									onclick={() => projectData.importShfGroupsFromTops()}
+									class="rounded-xs border border-indigo-300 bg-indigo-50 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-800 hover:bg-indigo-100"
+									title="Auto-populate {projectData.topsCompartmentGroups.length} hydraulic system(s) from Formation Tops Fault Block & Pressure System tags"
+								>
+									↓ From Tops ({projectData.topsCompartmentGroups.length})
+								</button>
+							{/if}
 							{#if fptImportCandidate}
 								<button
 									type="button"

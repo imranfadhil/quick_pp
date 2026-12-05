@@ -27,6 +27,8 @@ export interface FormationTop {
 	id: string;
 	name: string;
 	depth: number;
+	fault_block?: string | null;
+	pressure_system?: string | null;
 }
 
 export interface FluidContact {
@@ -608,36 +610,52 @@ class WellDataState {
 		this.curves['DELTA_LOG_R'] ?? WellDataState.EMPTY_ARR
 	);
 
-	// Derived filtered indices based on workbench.depthFilter and workbench.selectedZones
+	// Derived filtered indices based on workbench.depthFilter, selectedZones, selectedBlocks, and selectedPressureSystems
 	visibleIndices = $derived.by(() => {
 		const dept = this.deptCurve;
 		const hasDepthFilter = !!workbench.depthFilter;
 		const hasZoneFilter = workbench.selectedZones.length > 0;
-		if (!hasDepthFilter && !hasZoneFilter) {
+		const hasBlockFilter = workbench.selectedBlocks.length > 0;
+		const hasSystemFilter = workbench.selectedPressureSystems.length > 0;
+		if (!hasDepthFilter && !hasZoneFilter && !hasBlockFilter && !hasSystemFilter) {
 			return dept.map((_, i) => i);
 		}
 		const minD = workbench.depthFilter?.min ?? -Infinity;
 		const maxD = workbench.depthFilter?.max ?? Infinity;
 		const allowedZones = new Set(workbench.selectedZones);
+		const allowedBlocks = new Set(workbench.selectedBlocks.map((b) => b.trim().toUpperCase()));
+		const allowedSystems = new Set(
+			workbench.selectedPressureSystems.map((s) => s.trim().toUpperCase())
+		);
 
-		// Determine zone for each depth either from ZONES column or sorted tops
+		// Determine active formation top for each depth
 		const sortedTops = [...this.tops].sort((a, b) => a.depth - b.depth);
 
 		return dept.reduce<number[]>((acc, d, i) => {
 			if (d === null || d === undefined || Number.isNaN(d)) return acc;
 			if (d < minD || d > maxD) return acc;
 
-			if (hasZoneFilter) {
-				let zName = this.zonesColumn[i] ?? null;
-				if (!zName && sortedTops.length > 0) {
-					for (let t = sortedTops.length - 1; t >= 0; t--) {
-						if (d >= sortedTops[t].depth) {
-							zName = sortedTops[t].name;
-							break;
-						}
+			let activeTop: FormationTop | null = null;
+			if ((hasZoneFilter || hasBlockFilter || hasSystemFilter) && sortedTops.length > 0) {
+				for (let t = sortedTops.length - 1; t >= 0; t--) {
+					if (d >= sortedTops[t].depth) {
+						activeTop = sortedTops[t];
+						break;
 					}
 				}
+			}
+
+			if (hasZoneFilter) {
+				const zName = this.zonesColumn[i] ?? activeTop?.name ?? null;
 				if (!zName || !allowedZones.has(zName)) return acc;
+			}
+			if (hasBlockFilter) {
+				const fb = (activeTop?.fault_block ?? '').trim().toUpperCase();
+				if (fb ? !allowedBlocks.has(fb) : !allowedBlocks.has('UNASSIGNED')) return acc;
+			}
+			if (hasSystemFilter) {
+				const ps = (activeTop?.pressure_system ?? '').trim().toUpperCase();
+				if (ps ? !allowedSystems.has(ps) : !allowedSystems.has('UNASSIGNED')) return acc;
 			}
 			acc.push(i);
 			return acc;
@@ -645,7 +663,12 @@ class WellDataState {
 	});
 
 	hasActiveFilter = $derived.by(() => {
-		return Boolean(workbench.depthFilter || workbench.selectedZones.length > 0);
+		return Boolean(
+			workbench.depthFilter ||
+				workbench.selectedZones.length > 0 ||
+				workbench.selectedBlocks.length > 0 ||
+				workbench.selectedPressureSystems.length > 0
+		);
 	});
 
 	resolveZoneAtDepth(d: number): string {
@@ -677,7 +700,14 @@ class WellDataState {
 
 	isDepthInActiveFilter(d: number): boolean {
 		if (!Number.isFinite(d)) return false;
-		if (!workbench.depthFilter && workbench.selectedZones.length === 0) return true;
+		if (
+			!workbench.depthFilter &&
+			workbench.selectedZones.length === 0 &&
+			workbench.selectedBlocks.length === 0 &&
+			workbench.selectedPressureSystems.length === 0
+		) {
+			return true;
+		}
 		if (workbench.depthFilter) {
 			const minD = workbench.depthFilter.min ?? -Infinity;
 			const maxD = workbench.depthFilter.max ?? Infinity;
@@ -687,6 +717,30 @@ class WellDataState {
 			const zName = this.resolveZoneAtDepth(d);
 			const allowed = new Set(workbench.selectedZones.map((z) => z.trim()));
 			if (!zName || !allowed.has(zName)) return false;
+		}
+		if (workbench.selectedBlocks.length > 0 || workbench.selectedPressureSystems.length > 0) {
+			const sortedTops = [...this.tops].sort((a, b) => a.depth - b.depth);
+			let activeTop: FormationTop | null = null;
+			for (let t = sortedTops.length - 1; t >= 0; t--) {
+				if (d >= sortedTops[t].depth) {
+					activeTop = sortedTops[t];
+					break;
+				}
+			}
+			if (workbench.selectedBlocks.length > 0) {
+				const allowedBlocks = new Set(
+					workbench.selectedBlocks.map((b) => b.trim().toUpperCase())
+				);
+				const fb = (activeTop?.fault_block ?? '').trim().toUpperCase();
+				if (fb ? !allowedBlocks.has(fb) : !allowedBlocks.has('UNASSIGNED')) return false;
+			}
+			if (workbench.selectedPressureSystems.length > 0) {
+				const allowedSystems = new Set(
+					workbench.selectedPressureSystems.map((s) => s.trim().toUpperCase())
+				);
+				const ps = (activeTop?.pressure_system ?? '').trim().toUpperCase();
+				if (ps ? !allowedSystems.has(ps) : !allowedSystems.has('UNASSIGNED')) return false;
+			}
 		}
 		return true;
 	}
@@ -4151,7 +4205,12 @@ class WellDataState {
 					workbench.wellId,
 					'formation_tops',
 					'tops',
-					this.tops.map((t) => ({ name: t.name, depth: t.depth }))
+					this.tops.map((t) => ({
+						name: t.name,
+						depth: t.depth,
+						fault_block: t.fault_block ?? null,
+						pressure_system: t.pressure_system ?? null
+					}))
 				);
 				if (movedTop) {
 					appStatus.success(

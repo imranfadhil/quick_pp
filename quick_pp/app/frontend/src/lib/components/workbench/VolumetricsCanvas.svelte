@@ -1412,12 +1412,75 @@
 							</tbody>
 						</table>
 					</div>
+
+					{#each [
+						{ title: 'Rollup by Fault Block / Compartment', rows: activeResult.block_summary ?? [] },
+						{ title: 'Rollup by Pressure System', rows: activeResult.pressure_system_summary ?? [] }
+					] as rollup (rollup.title)}
+						{#if rollup.rows.length > 0}
+							<div class="mt-3">
+								<h5 class="mb-1 text-[11px] font-bold text-[var(--text-primary)]">
+									{rollup.title}
+								</h5>
+								<div class="overflow-x-auto border border-[var(--border-hairline)]">
+									<table class="w-full border-collapse text-left text-xs">
+										<thead class="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
+											<tr class="h-6 border-b border-[var(--border-hairline)]">
+												<th class="px-2 font-semibold">Group</th>
+												<th class="px-1 text-center font-semibold">Wells</th>
+												<th class="px-1 text-center font-semibold">Zones</th>
+												<th class="px-2 text-right font-semibold">Net Pay ({depthDisplay.unit})</th>
+												<th class="px-2 text-right font-semibold">NTG</th>
+												<th class="px-2 text-right font-semibold">Φe</th>
+												<th class="px-2 text-right font-semibold">Sw</th>
+												<th class="px-2 text-right font-semibold">HCPT ({depthDisplay.unit})</th>
+												{#if isOil}
+													<th class="px-2 text-right font-semibold bg-amber-50/50">1P STOIIP</th>
+													<th class="px-2 text-right font-semibold bg-amber-50/70 text-amber-900">2P STOIIP</th>
+													<th class="px-2 text-right font-semibold bg-amber-50/50">3P STOIIP</th>
+												{:else}
+													<th class="px-2 text-right font-semibold bg-blue-50/50">1P GIIP</th>
+													<th class="px-2 text-right font-semibold bg-blue-50/70 text-blue-900">2P GIIP</th>
+													<th class="px-2 text-right font-semibold bg-blue-50/50">3P GIIP</th>
+												{/if}
+											</tr>
+										</thead>
+										<tbody class="divide-y divide-[var(--border-hairline)]">
+											{#each rollup.rows as r (r.label)}
+												<tr class="h-6 hover:bg-[var(--bg-subtle)]/50">
+													<td class="px-2 font-semibold">{r.label}</td>
+													<td class="mono-num px-1 text-center text-[var(--text-muted)]">{r.well_count}</td>
+													<td class="mono-num px-1 text-center text-[var(--text-muted)]" title={r.zones.join(', ')}>{r.zone_count}</td>
+													<td class="mono-num px-2 text-right">{fmtNum(depthFromMeters(Number(r.mean_net_pay), depthDisplay.unit), 1)}</td>
+													<td class="mono-num px-2 text-right">{fmtNum(r.ntg_pay, 2)}</td>
+													<td class="mono-num px-2 text-right">{fmtNum(r.mean_phie, 3)}</td>
+													<td class="mono-num px-2 text-right">{fmtNum(r.mean_sw, 3)}</td>
+													<td class="mono-num px-2 text-right font-medium">{fmtNum(depthFromMeters(Number(r.mean_hcpt), depthDisplay.unit), 2)}</td>
+													{#if isOil}
+														<td class="mono-num px-2 text-right bg-amber-50/30">{fmtNum(r.stoiip?.p90, 2)}</td>
+														<td class="mono-num px-2 text-right font-bold text-amber-900 bg-amber-50/50">{fmtNum(r.stoiip?.p50, 2)}</td>
+														<td class="mono-num px-2 text-right bg-amber-50/30">{fmtNum(r.stoiip?.p10, 2)}</td>
+													{:else}
+														<td class="mono-num px-2 text-right bg-blue-50/30">{fmtNum(r.giip?.p90, 2)}</td>
+														<td class="mono-num px-2 text-right font-bold text-blue-900 bg-blue-50/50">{fmtNum(r.giip?.p50, 2)}</td>
+														<td class="mono-num px-2 text-right bg-blue-50/30">{fmtNum(r.giip?.p10, 2)}</td>
+													{/if}
+												</tr>
+											{/each}
+										</tbody>
+									</table>
+								</div>
+							</div>
+						{/if}
+					{/each}
 				</div>
 			{/if}
 
 			<!-- TAB 4: Well-by-Well Matrix -->
 			{#if mv.activeTab === 'well_matrix'}
 				{@const hasShf = activeResult.well_summary.some((w) => w.sw_shf !== undefined && w.sw_shf !== null)}
+				{@const hasBlockCol = activeResult.well_summary.some((w) => Boolean(w.fault_block))}
+				{@const hasSysCol = activeResult.well_summary.some((w) => Boolean(w.pressure_system))}
 				<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 shadow-xs">
 					<div class="mb-2 flex items-center justify-between text-xs">
 						<div>
@@ -1443,6 +1506,12 @@
 								<tr class="h-6 border-b border-[var(--border-hairline)]">
 									<th class="px-2 font-semibold">Well</th>
 									<th class="px-2 font-semibold">Zone</th>
+									{#if hasBlockCol}
+										<th class="px-2 font-semibold">Block</th>
+									{/if}
+									{#if hasSysCol}
+										<th class="px-2 font-semibold">P-System</th>
+									{/if}
 									<th class="px-2 text-center font-semibold">Flag</th>
 									<th class="px-2 text-right font-semibold"
 										>Gross ({depthDisplay.unit})</th
@@ -1468,6 +1537,12 @@
 									<tr class="h-6 hover:bg-[var(--bg-subtle)]/50">
 										<td class="px-2 font-semibold text-slate-800">{w.well_name}</td>
 										<td class="px-2 font-medium">{w.zone}</td>
+										{#if hasBlockCol}
+											<td class="px-2 text-[11px] text-indigo-700">{w.fault_block ?? '—'}</td>
+										{/if}
+										{#if hasSysCol}
+											<td class="px-2 text-[11px] text-teal-700">{w.pressure_system ?? '—'}</td>
+										{/if}
 										<td class="px-2 text-center">
 											<span class="inline-block rounded-xs px-1.5 py-0.2 text-[10px] font-bold {
 												flagName === 'PAY'

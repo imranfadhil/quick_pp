@@ -298,6 +298,8 @@
 	// New item quick-entry drafts (expressed directly in depthDisplay.unit)
 	let newName = $state('');
 	let newDepth = $state<number | null>(null);
+	let newTopBlock = $state('');
+	let newTopSystem = $state('');
 	let newPerfTop = $state<number | null>(null);
 	let newPerfBottom = $state<number | null>(null);
 	let newPerfDesc = $state('');
@@ -458,7 +460,9 @@
 
 	const TOP_COLS: GridColumn[] = [
 		{ key: 'name', label: 'Formation / Zone', editable: true },
-		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 1, editable: true }
+		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 1, editable: true },
+		{ key: 'fault_block', label: 'Block', editable: true },
+		{ key: 'pressure_system', label: 'Pressure System', editable: true }
 	];
 
 	const CONTACT_COLS: GridColumn[] = [
@@ -816,12 +820,22 @@
 
 		if (activeTab === 'tops') {
 			const name = newName.trim() || `Zone-${wellData.tops.length + 1}`;
+			const fb = newTopBlock.trim() || null;
+			const ps = newTopSystem.trim() || null;
 			wellData.tops = [
 				...wellData.tops,
-				{ id: `top-${Date.now()}`, name, depth: depthM }
+				{
+					id: `top-${Date.now()}`,
+					name,
+					depth: depthM,
+					fault_block: fb,
+					pressure_system: ps
+				}
 			].sort((a, b) => a.depth - b.depth);
 			newName = '';
 			newDepth = null;
+			newTopBlock = '';
+			newTopSystem = '';
 		} else if (activeTab === 'contacts') {
 			const type = (newName.trim() || 'OWC').toUpperCase();
 			wellData.contacts = [
@@ -1064,11 +1078,18 @@
 				(a, b) => a.top - b.top
 			);
 		} else if (activeTab === 'tops') {
+			const optTopTag = (v: any): string | null => {
+				if (v === null || v === undefined) return null;
+				const s = String(v).trim();
+				return s && !['nan', 'none', 'null'].includes(s.toLowerCase()) ? s : null;
+			};
 			const mapped = pastedRows
 				.map((r, i) => ({
 					id: `top-${now}-${i}`,
 					name: String(r.name || `Zone-${wellData.tops.length + i + 1}`).trim(),
-					depth: Number(r.depth ?? 0)
+					depth: Number(r.depth ?? 0),
+					fault_block: optTopTag(r.fault_block ?? r.block ?? r.compartment),
+					pressure_system: optTopTag(r.pressure_system ?? r.system)
 				}))
 				.filter((t) => Number.isFinite(t.depth));
 			wellData.tops = [...wellData.tops, ...mapped].sort((a, b) => a.depth - b.depth);
@@ -1310,13 +1331,34 @@
 					}))
 				);
 			} else if (activeTab === 'tops') {
+				const normTag = (v: any): string | null => {
+					if (v === null || v === undefined) return null;
+					const s = String(v).trim();
+					return s && !['nan', 'none', 'null'].includes(s.toLowerCase()) ? s : null;
+				};
+				wellData.tops = wellData.tops
+					.map((t) => ({
+						...t,
+						name: String(t.name || '').trim(),
+						depth: Number(t.depth),
+						fault_block: normTag(t.fault_block),
+						pressure_system: normTag(t.pressure_system)
+					}))
+					.filter((t) => t.name && Number.isFinite(t.depth))
+					.sort((a, b) => a.depth - b.depth);
 				await saveAncillaryItems(
 					workbench.projectId,
 					workbench.wellId,
 					'formation_tops',
 					'tops',
-					wellData.tops.map((t) => ({ name: t.name, depth: Number(t.depth) }))
+					wellData.tops.map((t) => ({
+						name: t.name,
+						depth: Number(t.depth),
+						fault_block: t.fault_block ?? null,
+						pressure_system: t.pressure_system ?? null
+					}))
 				);
+				projectData.syncWellTopsInSummary(workbench.wellId, wellData.tops);
 			} else if (activeTab === 'contacts') {
 				await saveAncillaryItems(
 					workbench.projectId,
@@ -2325,10 +2367,52 @@
 				/>
 				<span>Barite</span>
 			</label>
-		{:else if activeTab === 'tops' || activeTab === 'contacts'}
+		{:else if activeTab === 'tops'}
 			<input
 				type="text"
-				placeholder={activeTab === 'tops' ? 'Top Name (e.g. Hugin)' : 'OWC / GOC / FWL'}
+				placeholder="Top Name (e.g. Hugin)"
+				bind:value={newName}
+				class="h-6 min-w-0 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="Depth"
+				aria-label="Depth ({depthDisplay.unit})"
+				title="Depth ({depthDisplay.unit})"
+				bind:value={newDepth}
+				class="mono-num h-6 w-20 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-right text-xs"
+			/>
+			<input
+				type="text"
+				list="qpp-top-blocks-datalist"
+				placeholder="Block (opt)"
+				title="Optional Fault Block / Compartment"
+				bind:value={newTopBlock}
+				class="h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<input
+				type="text"
+				list="qpp-top-systems-datalist"
+				placeholder="System (opt)"
+				title="Optional Pressure System"
+				bind:value={newTopSystem}
+				class="h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<datalist id="qpp-top-blocks-datalist">
+				{#each projectData.allBlocks as blk (blk)}
+					<option value={blk}></option>
+				{/each}
+			</datalist>
+			<datalist id="qpp-top-systems-datalist">
+				{#each projectData.allPressureSystems as sys (sys)}
+					<option value={sys}></option>
+				{/each}
+			</datalist>
+		{:else if activeTab === 'contacts'}
+			<input
+				type="text"
+				placeholder="OWC / GOC / FWL"
 				bind:value={newName}
 				class="h-6 min-w-0 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
 			/>

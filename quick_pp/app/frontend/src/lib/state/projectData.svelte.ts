@@ -9,7 +9,15 @@ import {
 	resolvePlugLabAndResPc,
 	type ScalFluidSystem
 } from '$lib/utils/poreThroat';
-import { buildOrderedZones, type OrderedZoneItem } from '$lib/utils/zoneFilter';
+import {
+	buildOrderedZones,
+	collectTopMetadataValues,
+	deriveCompartmentGroupsFromTops,
+	topMatchesBlockSystemFilter,
+	type OrderedZoneItem,
+	type TopMetadataSummary,
+	type TopsDerivedCompartmentGroup
+} from '$lib/utils/zoneFilter';
 import {
 	isProjectParamModuleKey,
 	PROJECT_PARAM_MODULE_KEYS,
@@ -81,6 +89,8 @@ export interface ShfZoneGroup {
 	id: string;
 	name: string;
 	zones: string[];
+	fault_block?: string | null;
+	pressure_system?: string | null;
 }
 
 export interface ShfOptimizerParams {
@@ -1026,7 +1036,13 @@ class ProjectDataState {
 			top_reservoir_tvd: number;
 			cum_hcpv: number;
 			contacts: Array<{ type: string; name: string; depth: number; tvd: number }>;
-			tops: Array<{ name: string; depth: number; tvd: number }>;
+			tops: Array<{
+				name: string;
+				depth: number;
+				tvd: number;
+				fault_block?: string | null;
+				pressure_system?: string | null;
+			}>;
 			perforations?: Array<{
 				name: string;
 				top: number;
@@ -1099,6 +1115,22 @@ class ProjectDataState {
 		)
 	);
 	allZones = $derived<string[]>(this.summary?.all_zones ?? []);
+	topMetadata = $derived<TopMetadataSummary>(
+		collectTopMetadataValues({
+			wellTops: wellData.tops,
+			projectWells: this.wells,
+			includeProjectWells: true
+		})
+	);
+	allBlocks = $derived<string[]>(this.topMetadata.blocks);
+	allPressureSystems = $derived<string[]>(this.topMetadata.pressureSystems);
+	topsCompartmentGroups = $derived<TopsDerivedCompartmentGroup[]>(
+		deriveCompartmentGroupsFromTops(this.wells, {
+			mode: 'block_system',
+			selectedBlocks: workbench.selectedBlocks,
+			selectedPressureSystems: workbench.selectedPressureSystems
+		})
+	);
 	orderedZones = $derived<OrderedZoneItem[]>(
 		buildOrderedZones({
 			scope: 'multi-well',
@@ -3541,6 +3573,8 @@ class ProjectDataState {
 	buildShfZoneGroupsPayload(): Array<{
 		name: string;
 		zones: string[];
+		fault_block?: string;
+		pressure_system?: string;
 		fluid_system?: string;
 		goc?: number;
 		mdt_fwl?: number;
@@ -3559,6 +3593,10 @@ class ProjectDataState {
 				return {
 					name,
 					zones: [...g.zones],
+					...(g.fault_block?.trim() ? { fault_block: g.fault_block.trim() } : {}),
+					...(g.pressure_system?.trim()
+						? { pressure_system: g.pressure_system.trim() }
+						: {}),
 					...(flOv ? { fluid_system: flOv } : {}),
 					...(flOv === 'gas_oil_water' && gocVal !== null ? { goc: gocVal } : {}),
 					...(mdtPrior ? { mdt_fwl: mdtPrior.fwl } : {}),
@@ -3815,6 +3853,96 @@ class ProjectDataState {
 		);
 		void this.persistProjectParams([], ['shf']);
 		return imported.groups.length;
+	}
+
+	importShfGroupsFromTops(mode: 'block_system' | 'system' | 'block' = 'block_system'): number {
+		const derived = deriveCompartmentGroupsFromTops(this.wells, {
+			mode,
+			selectedBlocks: workbench.selectedBlocks,
+			selectedPressureSystems: workbench.selectedPressureSystems
+		});
+		if (derived.length === 0) {
+			appStatus.warn('No formation tops with Fault Block or Pressure System tags found.');
+			return 0;
+		}
+		const now = Date.now().toString(36);
+		this.shfParams.zoneGroups = derived.map((g, idx) => ({
+			id: `shf_tops_${now}_${idx}`,
+			name: g.name,
+			zones: g.zones,
+			fault_block: g.fault_block,
+			pressure_system: g.pressure_system
+		}));
+		this.shfOptParams.solvePerZone = true;
+		this.shfParams.activeSystem = 'ALL';
+		appStatus.success(
+			`Populated ${derived.length} hydraulic system(s) from Formation Tops.`
+		);
+		void this.persistProjectParams([], ['shf']);
+		return derived.length;
+	}
+
+	/** Keep cached project summary in sync immediately after editing a well's formation tops. */
+	syncWellTopsInSummary(
+		wellName: string,
+		tops: ReadonlyArray<{
+			name: string;
+			depth: number;
+			fault_block?: string | null;
+			pressure_system?: string | null;
+		}>
+	) {
+		if (!this.summary?.wells || !wellName) return;
+		const nextWells = this.summary.wells.map((w) => {
+			if (w.name !== wellName) return w;
+			const nextTops = tops.map((t) => ({
+				name: t.name,
+				depth: t.depth,
+				fault_block: t.fault_block ?? null,
+				pressure_system: t.pressure_system ?? null
+			}));
+			const nextZones = Array.from(new Set(nextTops.map((t) => t.name).filter(Boolean)));
+			return {
+				...w,
+				formation_tops: nextTops,
+				formation_tops_count: nextTops.length,
+				formation_top_count: nextTops.length,
+				zones: nextZones.length > 0 ? nextZones : w.zones
+			};
+		});
+		const allZ = new Set<string>(this.summary.all_zones ?? []);
+		for (const t of tops) {
+			if (t.name) allZ.add(t.name);
+		}
+		this.summary = {
+			...this.summary,
+			wells: nextWells,
+			all_zones: Array.from(allZ)
+		};
+	}
+
+	/** Filter wells to those having at least one top matching active Block/Pressure System filters. */
+	wellsMatchingBlockSystemFilter(
+		wellNames?: ReadonlyArray<string> | null
+	): string[] {
+		const hasBlock = workbench.selectedBlocks.length > 0;
+		const hasSys = workbench.selectedPressureSystems.length > 0;
+		const baseWells =
+			wellNames && wellNames.length > 0
+				? this.wells.filter((w) => wellNames.includes(w.name))
+				: this.wells;
+		if (!hasBlock && !hasSys) return baseWells.map((w) => w.name);
+		return baseWells
+			.filter((w) =>
+				(w.formation_tops ?? []).some((t) =>
+					topMatchesBlockSystemFilter(
+						t,
+						workbench.selectedBlocks,
+						workbench.selectedPressureSystems
+					)
+				)
+			)
+			.map((w) => w.name);
 	}
 
 	setPlugRtOverride(plugId: string, rt: number | 'auto') {

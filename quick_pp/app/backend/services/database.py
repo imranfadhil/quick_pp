@@ -799,7 +799,8 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
 
             # 3. Formation tops (zones) per well
             tops_stmt = text(
-                "SELECT well_id, name, depth FROM formation_tops WHERE well_id IN :well_ids ORDER BY depth"
+                "SELECT well_id, name, depth, fault_block, pressure_system "
+                "FROM formation_tops WHERE well_id IN :well_ids ORDER BY depth"
             ).bindparams(bindparam("well_ids", expanding=True))
             top_rows = session.execute(tops_stmt, {"well_ids": well_ids}).fetchall()
             zones_by_well: Dict[int, List[str]] = {wid: [] for wid in well_ids}
@@ -808,15 +809,27 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
             }
             tops_count_by_well: Dict[int, int] = dict.fromkeys(well_ids, 0)
             all_zones_set = set()
-            for wid, top_name, top_depth in top_rows:
+            for wid, top_name, top_depth, top_fb, top_ps in top_rows:
                 tops_count_by_well[wid] = tops_count_by_well.get(wid, 0) + 1
                 if top_name:
+                    fb_clean = (
+                        str(top_fb).strip()
+                        if top_fb is not None and str(top_fb).strip()
+                        else None
+                    )
+                    ps_clean = (
+                        str(top_ps).strip()
+                        if top_ps is not None and str(top_ps).strip()
+                        else None
+                    )
                     tops_list_by_well.setdefault(wid, []).append(
                         {
                             "name": str(top_name),
                             "depth": round(float(top_depth), 2)
                             if top_depth is not None
                             else None,
+                            "fault_block": fb_clean,
+                            "pressure_system": ps_clean,
                         }
                     )
                 if top_name and top_name not in zones_by_well.setdefault(wid, []):
@@ -1778,7 +1791,13 @@ def get_well_data(
                 contacts_df = well.get_fluid_contacts()
                 pressure_df = well.get_pressure_tests()
                 core_raw = well.get_core_data()
-                tops = tops_df.to_dict(orient="records") if not tops_df.empty else []
+                tops = (
+                    tops_df.astype(object)
+                    .where(pd.notna(tops_df), None)
+                    .to_dict(orient="records")
+                    if not tops_df.empty
+                    else []
+                )
                 contacts = (
                     contacts_df.to_dict(orient="records")
                     if not contacts_df.empty
@@ -2234,7 +2253,15 @@ def _get_merged_dataframe_sync(
                         )
                         return (1 if has_res_kw else 0, len(s), s)
 
-                    tops_zone_df = tops_p[["depth", "top_name"]].dropna().copy()
+                    top_merge_cols = ["depth", "top_name"]
+                    for opt_col in ("top_fault_block", "top_pressure_system"):
+                        if opt_col in tops_p.columns:
+                            top_merge_cols.append(opt_col)
+                    tops_zone_df = (
+                        tops_p[top_merge_cols]
+                        .dropna(subset=["depth", "top_name"])
+                        .copy()
+                    )
                     if not tops_zone_df.empty:
                         tops_zone_df["_spec"] = tops_zone_df["top_name"].map(
                             _top_specificity
@@ -2252,6 +2279,18 @@ def _get_merged_dataframe_sync(
                             direction="backward",
                         )
                         merged["zones"] = z_merged["top_name"].ffill()
+                        # Map fault_block & pressure_system strictly from each sample's active top
+                        # interval (no blind ffill so untagged markers do not inherit upstream values).
+                        if (
+                            "top_fault_block" in z_merged.columns
+                            and z_merged["top_fault_block"].notna().any()
+                        ):
+                            merged["fault_block"] = z_merged["top_fault_block"]
+                        if (
+                            "top_pressure_system" in z_merged.columns
+                            and z_merged["top_pressure_system"].notna().any()
+                        ):
+                            merged["pressure_system"] = z_merged["top_pressure_system"]
                 elif "top_name" in merged.columns:
                     merged["zones"] = merged["top_name"].ffill()
 
@@ -2743,7 +2782,9 @@ def _collect_project_handover_bundles(
                     "header": eph_hdr,
                     "config": eph_cfg,
                     "data": eph_df,
-                    "formation_tops": pd.DataFrame(columns=["name", "depth"]),
+                    "formation_tops": pd.DataFrame(
+                        columns=["name", "depth", "fault_block", "pressure_system"]
+                    ),
                     "fluid_contacts": pd.DataFrame(columns=["name", "depth"]),
                     "perforations": pd.DataFrame(
                         columns=["name", "top", "bottom", "description"]
@@ -3037,7 +3078,9 @@ def preflight_project_deliverables(
                 "tvdss_sign": ctx.units.tvdss_sign,
                 "poro_sat_basis": ctx.poro_sat_basis,
                 "basis_contract_banner": ctx.basis_contract_banner,
-                "satnum_map": {str(k): int(v) for k, v in dynamic_bundle.satnum_map.items()},
+                "satnum_map": {
+                    str(k): int(v) for k, v in dynamic_bundle.satnum_map.items()
+                },
                 "rt_satnum_rows": dynamic_bundle.rt_satnum_df.replace(
                     {np.nan: None}
                 ).to_dict(orient="records"),

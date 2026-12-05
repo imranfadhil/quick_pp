@@ -82,6 +82,12 @@
 				{
 					well_names: activeWellSubset(),
 					zones: activeZoneSubset(),
+					fault_blocks:
+						workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+					pressure_systems:
+						workbench.selectedPressureSystems.length > 0
+							? workbench.selectedPressureSystems
+							: null,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
 					active_curve: workbench.selectedQaqcCurve || 'GR',
@@ -106,6 +112,8 @@
 		void workbench.mwQaqcExcludeBadhole;
 		void projectData.selectedWellNames;
 		void workbench.selectedZones;
+		void workbench.selectedBlocks;
+		void workbench.selectedPressureSystems;
 		void workbench.depthFilter;
 
 		if (pid && wellCount > 0) {
@@ -144,6 +152,12 @@
 				{
 					well_names: activeWellSubset(),
 					zones: activeZoneSubset(),
+					fault_blocks:
+						workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+					pressure_systems:
+						workbench.selectedPressureSystems.length > 0
+							? workbench.selectedPressureSystems
+							: null,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
 					logs: qp.normLogs,
@@ -305,6 +319,12 @@
 				{
 					well_names: activeWellSubset(),
 					zones: activeZoneSubset(),
+					fault_blocks:
+						workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+					pressure_systems:
+						workbench.selectedPressureSystems.length > 0
+							? workbench.selectedPressureSystems
+							: null,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
 					use_cali: bp.useCali,
@@ -364,6 +384,12 @@
 				{
 					well_names: activeWellSubset(),
 					zones: activeZoneSubset(),
+					fault_blocks:
+						workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+					pressure_systems:
+						workbench.selectedPressureSystems.length > 0
+							? workbench.selectedPressureSystems
+							: null,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
 					use_hole_sections: qp.envUseHoleSections,
@@ -559,7 +585,13 @@
 					Group Distributions By
 				</div>
 				<div class="grid grid-cols-3 gap-1">
-					{#each [['well', 'By Well'], ['zone', 'By Zone'], ['well_zone', 'Well × Zone']] as [gKey, gLbl]}
+					{#each [
+						['well', 'By Well'],
+						['zone', 'By Zone'],
+						['well_zone', 'Well × Zone'],
+						...(projectData.allBlocks.length > 0 ? [['fault_block', 'By Block']] : []),
+						...(projectData.allPressureSystems.length > 0 ? [['pressure_system', 'By P-Sys']] : [])
+					] as [gKey, gLbl]}
 						<button
 							type="button"
 							onclick={() => (workbench.mwQaqcGroupBy = gKey as any)}

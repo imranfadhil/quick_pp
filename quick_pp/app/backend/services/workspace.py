@@ -1879,6 +1879,12 @@ class WorkspaceFilterBase(BaseModel):
     min_depth: Optional[float] = Field(None, description="Minimum depth filter")
     max_depth: Optional[float] = Field(None, description="Maximum depth filter")
     zones: Optional[List[str]] = Field(None, description="List of zone names to filter")
+    fault_blocks: Optional[List[str]] = Field(
+        None, description="Optional fault block / compartment filter"
+    )
+    pressure_systems: Optional[List[str]] = Field(
+        None, description="Optional pressure system filter"
+    )
     save: bool = Field(
         False, description="Persist computed curves to the database immediately"
     )
@@ -3841,6 +3847,14 @@ class ShfZoneGroupSpec(BaseModel):
         None,
         description="Optional per-system Gas-Oil Contact depth (m TVDSS) for 3-phase systems",
     )
+    fault_block: Optional[str] = Field(
+        None,
+        description="Optional fault block / compartment scope so identical zone names in different blocks do not collide",
+    )
+    pressure_system: Optional[str] = Field(
+        None,
+        description="Optional pressure system tag associated with this hydraulic group",
+    )
 
 
 class WorkspaceShfRequest(BaseModel):
@@ -3928,6 +3942,14 @@ class WorkspaceShfRequest(BaseModel):
     zones: Optional[List[str]] = Field(
         None,
         description="Optional subset of zones to filter SCAL core data",
+    )
+    fault_blocks: Optional[List[str]] = Field(
+        None,
+        description="Optional fault block / compartment filter",
+    )
+    pressure_systems: Optional[List[str]] = Field(
+        None,
+        description="Optional pressure system filter",
     )
     min_depth: Optional[float] = Field(
         None,
@@ -4334,6 +4356,20 @@ def workspace_well_bundle(
                 "id": f"top-{i}-{t.get('name', i)}",
                 "name": str(t.get("name", "")),
                 "depth": float(t.get("depth", 0.0)),
+                "fault_block": (
+                    str(t.get("fault_block")).strip()
+                    if t.get("fault_block") is not None
+                    and not pd.isna(t.get("fault_block"))
+                    and str(t.get("fault_block")).strip()
+                    else None
+                ),
+                "pressure_system": (
+                    str(t.get("pressure_system")).strip()
+                    if t.get("pressure_system") is not None
+                    and not pd.isna(t.get("pressure_system"))
+                    and str(t.get("pressure_system")).strip()
+                    else None
+                ),
             }
             for i, t in enumerate(tops_raw)
             if t.get("depth") is not None
@@ -13050,7 +13086,9 @@ def workspace_rock_typing_explain(
     """Return core-depth feature distributions, discriminability scores, pairwise scatter points,
     CPORE vs. log porosity QC data, and per-RT summary statistics for RT classifier explainability."""
     try:
-        return _sanitize_for_json(_execute_workspace_rock_typing_explain(project_id, req))
+        return _sanitize_for_json(
+            _execute_workspace_rock_typing_explain(project_id, req)
+        )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except Exception as e:
@@ -13191,7 +13229,9 @@ def _execute_workspace_rock_typing_explain(
         coal_c = pd.Series(0, index=core_idx, dtype=int)
         for ccol in ("COAL_FLAG", "VCOAL"):
             if ccol in w_copy.columns:
-                cs = pd.to_numeric(w_copy.loc[core_idx, ccol], errors="coerce").fillna(0.0)
+                cs = pd.to_numeric(w_copy.loc[core_idx, ccol], errors="coerce").fillna(
+                    0.0
+                )
                 coal_c = np.maximum(coal_c, (cs >= 0.5).astype(int))
         if "RES_FLAG" in w_copy.columns:
             rs = pd.to_numeric(w_copy.loc[core_idx, "RES_FLAG"], errors="coerce")
@@ -13227,7 +13267,9 @@ def _execute_workspace_rock_typing_explain(
             sec_raw = pd.to_numeric(w_copy.loc[core_idx, sec_col], errors="coerce")
             v_sec = sec_raw.notna()
             if v_sec.any():
-                sec_clamped = np.clip(sec_raw.loc[v_sec], 0.0, cpore_s.loc[core_idx].loc[v_sec])
+                sec_clamped = np.clip(
+                    sec_raw.loc[v_sec], 0.0, cpore_s.loc[core_idx].loc[v_sec]
+                )
                 phis_c.loc[v_sec] = np.clip(
                     cpore_s.loc[core_idx].loc[v_sec] - sec_clamped, 0.0, 0.99
                 )
@@ -13375,11 +13417,7 @@ def _execute_workspace_rock_typing_explain(
     higher_is_better = (
         False
         if method == "vshale"
-        else (
-            req.higher_is_better
-            if req.higher_is_better is not None
-            else default_hib
-        )
+        else (req.higher_is_better if req.higher_is_better is not None else default_hib)
     )
 
     cutoffs = sorted(float(c) for c in (req.cutoffs or []))
@@ -15529,7 +15567,12 @@ def _expand_shf_zone_group_maps(
     zone_groups: Optional[List[ShfZoneGroupSpec]],
     goc_by_zone: Optional[Dict[str, float]] = None,
 ) -> Tuple[Dict[str, float], Dict[str, str], Dict[str, float]]:
-    """Expand group-level FWL, GOC, and fluid_system overrides onto every member zone."""
+    """Expand group-level FWL, GOC, and fluid_system overrides onto every member zone.
+
+    When a group specifies `fault_block`, member keys are expanded as `<fault_block>::<zone>`
+    (and `<group_name>`) so the same stratigraphic zone name in two different fault blocks
+    never overwrites one another.
+    """
     fwl_map: Dict[str, float] = {}
     if fwl_by_zone:
         for zk, zv in fwl_by_zone.items():
@@ -15553,24 +15596,34 @@ def _expand_shf_zone_group_maps(
     for grp in zone_groups or []:
         gname = str(grp.name or "").strip()
         members = [str(z).strip() for z in (grp.zones or []) if str(z).strip()]
+        g_fb = str(getattr(grp, "fault_block", None) or "").strip() or None
         if not gname or not members:
             continue
         g_fwl = fwl_map.get(gname)
         if g_fwl is None:
             for mz in members:
+                if g_fb and f"{g_fb}::{mz}" in fwl_map:
+                    g_fwl = fwl_map[f"{g_fb}::{mz}"]
+                    break
                 if mz in fwl_map:
                     g_fwl = fwl_map[mz]
                     break
         if g_fwl is not None:
             fwl_map[gname] = g_fwl
             for mz in members:
-                fwl_map[mz] = g_fwl
+                if g_fb:
+                    fwl_map[f"{g_fb}::{mz}"] = g_fwl
+                else:
+                    fwl_map[mz] = g_fwl
 
         g_fl = str(grp.fluid_system or "").strip().lower() or fluid_map.get(gname, "")
         if g_fl:
             fluid_map[gname] = g_fl
             for mz in members:
-                fluid_map[mz] = g_fl
+                if g_fb:
+                    fluid_map[f"{g_fb}::{mz}"] = g_fl
+                else:
+                    fluid_map[mz] = g_fl
 
         g_goc = (
             float(grp.goc)
@@ -15579,15 +15632,112 @@ def _expand_shf_zone_group_maps(
         )
         if g_goc is None:
             for mz in members:
+                if g_fb and f"{g_fb}::{mz}" in goc_map:
+                    g_goc = goc_map[f"{g_fb}::{mz}"]
+                    break
                 if mz in goc_map:
                     g_goc = goc_map[mz]
                     break
         if g_goc is not None:
             goc_map[gname] = g_goc
             for mz in members:
-                goc_map[mz] = g_goc
+                if g_fb:
+                    goc_map[f"{g_fb}::{mz}"] = g_goc
+                else:
+                    goc_map[mz] = g_goc
 
     return fwl_map, fluid_map, goc_map
+
+
+def _lookup_shf_compartment_value(
+    val_map: Optional[Dict[str, Any]],
+    zn: str,
+    fb: Optional[str] = None,
+    ps: Optional[str] = None,
+) -> Any:
+    """Resolve an FWL/GOC/fluid-system override by most-specific compartment key first."""
+    if not val_map:
+        return None
+    fb_c = (
+        str(fb).strip()
+        if (fb is not None and not pd.isna(fb) and str(fb).strip())
+        else ""
+    )
+    ps_c = (
+        str(ps).strip()
+        if (ps is not None and not pd.isna(ps) and str(ps).strip())
+        else ""
+    )
+    zn_c = str(zn or "").strip()
+    candidates: List[str] = []
+    if fb_c and ps_c:
+        candidates.append(f"{fb_c} · {ps_c}")
+    if fb_c and zn_c:
+        candidates.append(f"{fb_c}::{zn_c}")
+        candidates.append(f"{fb_c} · {zn_c}")
+    if ps_c:
+        candidates.append(ps_c)
+    if zn_c:
+        candidates.append(zn_c)
+    if fb_c:
+        candidates.append(fb_c)
+    for cand in candidates:
+        if cand in val_map:
+            return val_map[cand]
+    lower_map = {str(k).strip().upper(): v for k, v in val_map.items()}
+    for cand in candidates:
+        v = lower_map.get(cand.upper())
+        if v is not None:
+            return v
+    return None
+
+
+def _filter_df_by_block_and_system(
+    df: pd.DataFrame,
+    fault_blocks: Optional[List[str]] = None,
+    pressure_systems: Optional[List[str]] = None,
+) -> pd.DataFrame:
+    """Filter a DataFrame by optional FAULT_BLOCK and PRESSURE_SYSTEM lists (supports 'Unassigned')."""
+    out = df
+    if fault_blocks:
+        allowed_fb = {
+            str(b).strip().upper() for b in fault_blocks if b and str(b).strip()
+        }
+        if allowed_fb:
+            if "FAULT_BLOCK" in out.columns:
+                s = (
+                    out["FAULT_BLOCK"]
+                    .where(out["FAULT_BLOCK"].notna(), "")
+                    .astype(str)
+                    .str.strip()
+                    .str.upper()
+                )
+                mask = s.isin(allowed_fb)
+                if "UNASSIGNED" in allowed_fb:
+                    mask = mask | (s == "")
+                out = out[mask]
+            elif "UNASSIGNED" not in allowed_fb:
+                out = out.iloc[0:0]
+    if pressure_systems:
+        allowed_ps = {
+            str(p).strip().upper() for p in pressure_systems if p and str(p).strip()
+        }
+        if allowed_ps:
+            if "PRESSURE_SYSTEM" in out.columns:
+                s = (
+                    out["PRESSURE_SYSTEM"]
+                    .where(out["PRESSURE_SYSTEM"].notna(), "")
+                    .astype(str)
+                    .str.strip()
+                    .str.upper()
+                )
+                mask = s.isin(allowed_ps)
+                if "UNASSIGNED" in allowed_ps:
+                    mask = mask | (s == "")
+                out = out[mask]
+            elif "UNASSIGNED" not in allowed_ps:
+                out = out.iloc[0:0]
+    return out
 
 
 def _resolve_sample_3phase_props(
@@ -15605,7 +15755,13 @@ def _resolve_sample_3phase_props(
     rho_v: Any,
 ) -> Tuple[float, float]:
     """Resolve effective hydrocarbon density & IFT at a single depth, supporting 2-phase and continuous 3-phase GOC."""
-    if zone_fl_mode in ("gas_oil_water", "3phase", "3_phase", "oil_gas", "gas-oil-water"):
+    if zone_fl_mode in (
+        "gas_oil_water",
+        "3phase",
+        "3_phase",
+        "oil_gas",
+        "gas-oil-water",
+    ):
         if eff_goc is not None and math.isfinite(eff_goc) and tvd_f < eff_goc:
             if eff_goc >= eff_fwl:
                 return float(ggas), float(ift_gas)
@@ -15625,11 +15781,7 @@ def _resolve_sample_3phase_props(
             (gas_v == 1) or (pd.notna(rho_v) and 0.02 < float(rho_v) <= 0.40)
         )
     sample_ghc = float(ggas) if is_gas else float(goil)
-    if (
-        bool(use_fluid_typing)
-        and pd.notna(rho_v)
-        and 0.05 <= float(rho_v) <= 0.95
-    ):
+    if bool(use_fluid_typing) and pd.notna(rho_v) and 0.05 <= float(rho_v) <= 0.95:
         sample_ghc = float(rho_v)
     sample_ift = float(ift_gas) if is_gas else float(ift_oil)
     return sample_ghc, sample_ift
@@ -15810,6 +15962,20 @@ def _build_pseudo_j_dataset(
             if "ZONES" in w_sorted.columns
             else ["Unknown"] * len(w_sorted)
         )
+        fb_list_w = (
+            w_sorted["FAULT_BLOCK"]
+            .where(w_sorted["FAULT_BLOCK"].notna(), None)
+            .tolist()
+            if "FAULT_BLOCK" in w_sorted.columns
+            else [None] * len(w_sorted)
+        )
+        ps_list_w = (
+            w_sorted["PRESSURE_SYSTEM"]
+            .where(w_sorted["PRESSURE_SYSTEM"].notna(), None)
+            .tolist()
+            if "PRESSURE_SYSTEM" in w_sorted.columns
+            else [None] * len(w_sorted)
+        )
 
         # Zone-level FWL overrides from formation tops
         top_fwl_intervals: List[Tuple[float, float, float]] = []
@@ -15870,6 +16036,8 @@ def _build_pseudo_j_dataset(
             swirr_v,
             rf_v,
             zn_v,
+            fb_v,
+            ps_v,
             gas_v,
             rho_v,
         ) in zip(
@@ -15882,6 +16050,8 @@ def _build_pseudo_j_dataset(
             swirr_s.tolist(),
             rf_s.tolist(),
             z_list_w,
+            fb_list_w,
+            ps_list_w,
             gas_flag_s_w.tolist(),
             rho_hc_s_w.tolist(),
             strict=False,
@@ -15943,7 +16113,7 @@ def _build_pseudo_j_dataset(
             if highest_flag is not None and rf_int_v == highest_flag:
                 continue
 
-            eff_fwl = fwl_zone_map.get(zn_clean)
+            eff_fwl = _lookup_shf_compartment_value(fwl_zone_map, zn_clean, fb_v, ps_v)
             if eff_fwl is None and top_fwl_intervals:
                 for t_start, t_end, fwl_ov in top_fwl_intervals:
                     if t_start <= md_f < t_end:
@@ -15957,10 +16127,10 @@ def _build_pseudo_j_dataset(
                 continue
 
             zone_fl_mode = (
-                (fluid_zone_map or {}).get(zn_clean)
+                _lookup_shf_compartment_value(fluid_zone_map, zn_clean, fb_v, ps_v)
                 or str(getattr(req, "fluid_system", "auto") or "auto").strip().lower()
             )
-            eff_goc = (goc_zone_map or {}).get(zn_clean)
+            eff_goc = _lookup_shf_compartment_value(goc_zone_map, zn_clean, fb_v, ps_v)
             if eff_goc is None and getattr(req, "goc", None) is not None:
                 eff_goc = float(req.goc)
             sample_ghc, sample_ift = _resolve_sample_3phase_props(
@@ -16849,7 +17019,12 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
         )
 
         try:
-            well_dfs = _load_multi_well_dfs(project_id, well_names=req.well_names)
+            well_dfs = _load_multi_well_dfs(
+                project_id,
+                well_names=req.well_names,
+                fault_blocks=getattr(req, "fault_blocks", None),
+                pressure_systems=getattr(req, "pressure_systems", None),
+            )
         except Exception:
             well_dfs = []
 
@@ -17451,6 +17626,20 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     if "ZONES" in w_sorted.columns
                     else ["Unknown"] * len(w_sorted)
                 )
+                fb_list_w = (
+                    w_sorted["FAULT_BLOCK"]
+                    .where(w_sorted["FAULT_BLOCK"].notna(), None)
+                    .tolist()
+                    if "FAULT_BLOCK" in w_sorted.columns
+                    else [None] * len(w_sorted)
+                )
+                ps_list_w = (
+                    w_sorted["PRESSURE_SYSTEM"]
+                    .where(w_sorted["PRESSURE_SYSTEM"].notna(), None)
+                    .tolist()
+                    if "PRESSURE_SYSTEM" in w_sorted.columns
+                    else [None] * len(w_sorted)
+                )
 
                 # Build co-depth-aware zone interval FWL overrides from formation_tops if fwl_zone_map is used
                 top_fwl_intervals: List[Tuple[float, float, float]] = []
@@ -17511,13 +17700,27 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                 swirr_list_w = swirr_curve_s.tolist()
                 well_rows_shf: List[Dict[str, Any]] = []
 
-                for md_v, tvd_v, p_v, k_v, rf_v, zn_v, gas_v, rho_v, swirr_cv in zip(
+                for (
+                    md_v,
+                    tvd_v,
+                    p_v,
+                    k_v,
+                    rf_v,
+                    zn_v,
+                    fb_v,
+                    ps_v,
+                    gas_v,
+                    rho_v,
+                    swirr_cv,
+                ) in zip(
                     md_arr.tolist(),
                     tvd_arr_w.tolist(),
                     p_list_w,
                     k_list_w,
                     rf_list_w,
                     z_list_w,
+                    fb_list_w,
+                    ps_list_w,
                     gas_list_w,
                     rho_list_w,
                     swirr_list_w,
@@ -17565,7 +17768,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     )
 
                     zn_clean = str(zn_v or "Unknown").strip()
-                    eff_fwl = fwl_zone_map.get(zn_clean)
+                    eff_fwl = _lookup_shf_compartment_value(
+                        fwl_zone_map, zn_clean, fb_v, ps_v
+                    )
                     if eff_fwl is None and top_fwl_intervals:
                         for t_start, t_end, fwl_ov in top_fwl_intervals:
                             if t_start <= float(md_v) < t_end:
@@ -17596,12 +17801,16 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
 
                         # Resolve effective hydrocarbon gradient & IFT (2-phase or continuous 3-phase GOC)
                         zone_fl_mode = (
-                            fluid_zone_map.get(zn_clean)
+                            _lookup_shf_compartment_value(
+                                fluid_zone_map, zn_clean, fb_v, ps_v
+                            )
                             or str(getattr(req, "fluid_system", "auto") or "auto")
                             .strip()
                             .lower()
                         )
-                        eff_goc = goc_zone_map.get(zn_clean)
+                        eff_goc = _lookup_shf_compartment_value(
+                            goc_zone_map, zn_clean, fb_v, ps_v
+                        )
                         if eff_goc is None and getattr(req, "goc", None) is not None:
                             eff_goc = float(req.goc)
                         sample_ghc, sample_ift = _resolve_sample_3phase_props(
@@ -17614,7 +17823,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                             ggas=float(getattr(req, "ggas", 0.15)),
                             ift_oil=float(req.ift),
                             ift_gas=float(getattr(req, "ift_gas", 70.0)),
-                            use_fluid_typing=bool(getattr(req, "use_fluid_typing", True)),
+                            use_fluid_typing=bool(
+                                getattr(req, "use_fluid_typing", True)
+                            ),
                             gas_v=int(gas_v),
                             rho_v=rho_v,
                         )
@@ -18072,6 +18283,8 @@ class WorkspaceStratNormalizationRequest(BaseModel):
 class WorkspaceMultiWellDistributionsRequest(BaseModel):
     well_names: Optional[List[str]] = Field(None)
     zones: Optional[List[str]] = Field(None)
+    fault_blocks: Optional[List[str]] = Field(None)
+    pressure_systems: Optional[List[str]] = Field(None)
     min_depth: Optional[float] = Field(None)
     max_depth: Optional[float] = Field(None)
     active_curve: str = Field("GR")
@@ -18079,7 +18292,8 @@ class WorkspaceMultiWellDistributionsRequest(BaseModel):
         default_factory=lambda: ["GR", "RT", "NPHI", "RHOB", "DTC", "CALI", "PEF"]
     )
     group_by: str = Field(
-        "well", description="Grouping mode: 'well', 'zone', or 'well_zone'"
+        "well",
+        description="Grouping mode: 'well', 'zone', 'well_zone', 'fault_block', 'pressure_system', or 'block_system'",
     )
     exclude_badhole: bool = Field(False)
     max_points_per_well: int = Field(800, ge=100, le=5000)
@@ -18187,6 +18401,8 @@ def _load_multi_well_dfs(
     min_depth: Optional[float] = None,
     max_depth: Optional[float] = None,
     zones: Optional[List[str]] = None,
+    fault_blocks: Optional[List[str]] = None,
+    pressure_systems: Optional[List[str]] = None,
 ) -> List[pd.DataFrame]:
     """Load merged DataFrames across project wells with ZONES populated from formation_tops if needed."""
     proj_summary = get_project_summary(project_id)
@@ -18258,6 +18474,11 @@ def _load_multi_well_dfs(
 
         if allowed_zones:
             wdf = wdf[wdf["ZONES"].isin(allowed_zones)]
+
+        if fault_blocks or pressure_systems:
+            wdf = _filter_df_by_block_and_system(
+                wdf, fault_blocks=fault_blocks, pressure_systems=pressure_systems
+            )
 
         if not wdf.empty:
             dfs.append(wdf)
@@ -18507,6 +18728,8 @@ def workspace_impute(
 class WorkspaceStickPlotRequest(BaseModel):
     well_names: Optional[List[str]] = Field(None)
     zones: Optional[List[str]] = Field(None)
+    fault_blocks: Optional[List[str]] = Field(None)
+    pressure_systems: Optional[List[str]] = Field(None)
     min_depth: Optional[float] = Field(None)
     max_depth: Optional[float] = Field(None)
     max_points_per_well: int = Field(4000, ge=100, le=10000)
@@ -18891,6 +19114,8 @@ def workspace_stick_plot(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No wells found or remaining after filters.")
@@ -19146,12 +19371,29 @@ def workspace_stick_plot(
                     t_name = str(t.get("name") or "").strip()
                     if not t_name:
                         continue
-                    top_items.append(
-                        {
-                            "name": t_name,
-                            "depth": round(t_md, 2),
-                        }
+                    t_fb = (
+                        str(t.get("fault_block")).strip()
+                        if t.get("fault_block") is not None
+                        and not pd.isna(t.get("fault_block"))
+                        and str(t.get("fault_block")).strip()
+                        else None
                     )
+                    t_ps = (
+                        str(t.get("pressure_system")).strip()
+                        if t.get("pressure_system") is not None
+                        and not pd.isna(t.get("pressure_system"))
+                        and str(t.get("pressure_system")).strip()
+                        else None
+                    )
+                    top_entry: Dict[str, Any] = {
+                        "name": t_name,
+                        "depth": round(t_md, 2),
+                    }
+                    if t_fb is not None:
+                        top_entry["fault_block"] = t_fb
+                    if t_ps is not None:
+                        top_entry["pressure_system"] = t_ps
+                    top_items.append(top_entry)
                     ancillary_mds.append(t_md)
                     all_zones_set.add(t_name)
 
@@ -19473,6 +19715,8 @@ def workspace_stick_plot(
 class WorkspaceOptimizeFwlRequest(BaseModel):
     well_names: Optional[List[str]] = Field(None)
     zones: Optional[List[str]] = Field(None)
+    fault_blocks: Optional[List[str]] = Field(None)
+    pressure_systems: Optional[List[str]] = Field(None)
     model: str = Field("leverett_j")
     shm_params: Optional[Dict[str, Any]] = Field(None)
     ift: float = Field(30.0)
@@ -20393,6 +20637,8 @@ def workspace_stratigraphic_normalization(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No log data available across selected project wells.")
@@ -20459,6 +20705,8 @@ def workspace_multi_well_distributions(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No well data available for the selected filters.")
@@ -20546,6 +20794,44 @@ def workspace_multi_well_distributions(
             group_cols = ["ZONES"]
         elif group_mode == "well_zone":
             group_cols = ["WELL_NAME", "ZONES"]
+        elif group_mode in ("fault_block", "block"):
+            if "FAULT_BLOCK" not in combined.columns:
+                combined["FAULT_BLOCK"] = "Unassigned"
+            else:
+                combined["FAULT_BLOCK"] = (
+                    combined["FAULT_BLOCK"]
+                    .fillna("Unassigned")
+                    .replace("", "Unassigned")
+                )
+            group_cols = ["FAULT_BLOCK"]
+        elif group_mode in ("pressure_system", "system"):
+            if "PRESSURE_SYSTEM" not in combined.columns:
+                combined["PRESSURE_SYSTEM"] = "Unassigned"
+            else:
+                combined["PRESSURE_SYSTEM"] = (
+                    combined["PRESSURE_SYSTEM"]
+                    .fillna("Unassigned")
+                    .replace("", "Unassigned")
+                )
+            group_cols = ["PRESSURE_SYSTEM"]
+        elif group_mode in ("block_system", "compartment"):
+            if "FAULT_BLOCK" not in combined.columns:
+                combined["FAULT_BLOCK"] = "Unassigned"
+            else:
+                combined["FAULT_BLOCK"] = (
+                    combined["FAULT_BLOCK"]
+                    .fillna("Unassigned")
+                    .replace("", "Unassigned")
+                )
+            if "PRESSURE_SYSTEM" not in combined.columns:
+                combined["PRESSURE_SYSTEM"] = "Unassigned"
+            else:
+                combined["PRESSURE_SYSTEM"] = (
+                    combined["PRESSURE_SYSTEM"]
+                    .fillna("Unassigned")
+                    .replace("", "Unassigned")
+                )
+            group_cols = ["FAULT_BLOCK", "PRESSURE_SYSTEM"]
         else:
             group_cols = ["WELL_NAME"]
 
@@ -20562,12 +20848,21 @@ def workspace_multi_well_distributions(
         for grp_key, grp_df in combined.groupby(group_cols, sort=False, dropna=False):
             if not isinstance(grp_key, tuple):
                 grp_key = (grp_key,)
-            well_label = str(grp_key[0]) if group_mode != "zone" else "ALL_WELLS"
-            zone_label = (
-                str(grp_key[0])
-                if group_mode == "zone"
-                else (str(grp_key[1]) if len(grp_key) > 1 else "ALL")
-            )
+            if group_mode == "zone":
+                well_label = "ALL_WELLS"
+                zone_label = str(grp_key[0])
+            elif group_mode in ("fault_block", "block"):
+                well_label = str(grp_key[0])
+                zone_label = "ALL"
+            elif group_mode in ("pressure_system", "system"):
+                well_label = "ALL_WELLS"
+                zone_label = str(grp_key[0])
+            elif group_mode in ("block_system", "compartment"):
+                well_label = str(grp_key[0])
+                zone_label = str(grp_key[1]) if len(grp_key) > 1 else "ALL"
+            else:
+                well_label = str(grp_key[0])
+                zone_label = str(grp_key[1]) if len(grp_key) > 1 else "ALL"
 
             total_n = len(grp_df)
             bh_n = int(grp_df["_BADHOLE_INT"].sum())
@@ -20831,6 +21126,8 @@ def workspace_multi_well_badhole_flagging(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No wells available for batch badhole flagging.")
@@ -20936,6 +21233,8 @@ def workspace_multi_well_environmental_corrections(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No wells available for batch environmental corrections.")
@@ -21005,6 +21304,8 @@ def workspace_multi_well_conditioning(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No wells available for batch conditioning.")
@@ -21449,7 +21750,12 @@ def workspace_optimize_fwl(
 
         dfs = []
         skipped_no_tvd_wells: List[str] = []
-        for wdf in _load_multi_well_dfs(project_id, well_names=well_names):
+        for wdf in _load_multi_well_dfs(
+            project_id,
+            well_names=well_names,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
+        ):
             wn = str(wdf["WELL_NAME"].iloc[0])
             wdf = wdf.copy()
             tvd_col = next(
@@ -21793,11 +22099,22 @@ def workspace_extract_and_save_contacts(
             fluid_system_by_zone=fluid_zone_map_ext or None,
         )
 
-        if req.selected_systems and not contacts_df.empty and "zone" in contacts_df.columns:
-            sel_sys_up = {str(s).strip().upper() for s in req.selected_systems if str(s).strip()}
+        if (
+            req.selected_systems
+            and not contacts_df.empty
+            and "zone" in contacts_df.columns
+        ):
+            sel_sys_up = {
+                str(s).strip().upper() for s in req.selected_systems if str(s).strip()
+            }
             if sel_sys_up:
                 contacts_df = contacts_df[
-                    contacts_df["zone"].fillna("").astype(str).str.strip().str.upper().isin(sel_sys_up)
+                    contacts_df["zone"]
+                    .fillna("")
+                    .astype(str)
+                    .str.strip()
+                    .str.upper()
+                    .isin(sel_sys_up)
                 ]
 
         saved_count = 0
@@ -21851,11 +22168,61 @@ def workspace_extract_and_save_contacts(
                     for wn, grp in contacts_df.groupby("well_name"):
                         try:
                             w = proj.get_well(str(wn))
+                            c_recs = grp.to_dict(orient="records")
+                            try:
+                                w_tops = w.get_formation_tops()
+                            except Exception:
+                                w_tops = pd.DataFrame()
+                            if (
+                                isinstance(w_tops, pd.DataFrame)
+                                and not w_tops.empty
+                                and "fault_block" in w_tops.columns
+                            ):
+                                tops_sorted = w_tops.dropna(
+                                    subset=["depth"]
+                                ).sort_values("depth")
+                                fb_by_zone = {}
+                                for _, tr in tops_sorted.iterrows():
+                                    tn = str(tr.get("name") or "").strip().upper()
+                                    tfb = (
+                                        str(tr.get("fault_block")).strip()
+                                        if pd.notna(tr.get("fault_block"))
+                                        and str(tr.get("fault_block")).strip()
+                                        else None
+                                    )
+                                    if tn and tfb and tn not in fb_by_zone:
+                                        fb_by_zone[tn] = tfb
+                                for rec in c_recs:
+                                    if rec.get("fault_block"):
+                                        continue
+                                    fb_match = None
+                                    z_tag = str(rec.get("zone") or "").strip().upper()
+                                    if z_tag and z_tag in fb_by_zone:
+                                        fb_match = fb_by_zone[z_tag]
+                                    elif rec.get("depth") is not None:
+                                        try:
+                                            cd = float(rec["depth"])
+                                            above = tops_sorted[
+                                                tops_sorted["depth"] <= cd + 1e-6
+                                            ]
+                                            if not above.empty:
+                                                raw_fb = above.iloc[-1].get(
+                                                    "fault_block"
+                                                )
+                                                if (
+                                                    pd.notna(raw_fb)
+                                                    and str(raw_fb).strip()
+                                                ):
+                                                    fb_match = str(raw_fb).strip()
+                                        except Exception:
+                                            pass
+                                    if fb_match:
+                                        rec["fault_block"] = fb_match
                             w.add_fluid_contacts(
-                                grp.to_dict(orient="records"),
+                                c_recs,
                                 replace=False,
                             )
-                            saved_count += len(grp)
+                            saved_count += len(c_recs)
                         except Exception:
                             continue
 
@@ -25509,6 +25876,8 @@ def workspace_multi_well_cutoffs_sensitivity(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not well_dfs:
             raise ValueError("No wells found or selected in project.")
@@ -25559,6 +25928,8 @@ def workspace_multi_well_volumetrics(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not well_dfs:
             raise ValueError(
@@ -26267,10 +26638,36 @@ def workspace_multi_well_volumetrics(
                                     else 0.0
                                 )
 
+                    z_row_mask = zones == z_name
+                    z_fb_val = None
+                    if "FAULT_BLOCK" in wdf.columns and z_row_mask.any():
+                        fb_vals = (
+                            wdf.loc[z_row_mask, "FAULT_BLOCK"]
+                            .dropna()
+                            .astype(str)
+                            .str.strip()
+                        )
+                        fb_vals = fb_vals[fb_vals != ""]
+                        if not fb_vals.empty:
+                            z_fb_val = str(fb_vals.iloc[0])
+                    z_ps_val = None
+                    if "PRESSURE_SYSTEM" in wdf.columns and z_row_mask.any():
+                        ps_vals = (
+                            wdf.loc[z_row_mask, "PRESSURE_SYSTEM"]
+                            .dropna()
+                            .astype(str)
+                            .str.strip()
+                        )
+                        ps_vals = ps_vals[ps_vals != ""]
+                        if not ps_vals.empty:
+                            z_ps_val = str(ps_vals.iloc[0])
+
                     well_records.append(
                         {
                             "well_name": wn,
                             "zone": z_name,
+                            "fault_block": z_fb_val,
+                            "pressure_system": z_ps_val,
                             "flag": flag_label,
                             "top": round(top_v, 2),
                             "bottom": round(bot_v, 2),
@@ -26840,9 +27237,29 @@ def workspace_multi_well_volumetrics(
                 lhs_df["rf_gas"].to_numpy(), "rf_gas", "Gas Recovery Factor", "fraction"
             )
 
+            z_fbs = sorted(
+                {
+                    str(r["fault_block"]).strip()
+                    for r in well_records
+                    if r.get("zone") == z_name
+                    and r.get("fault_block")
+                    and str(r["fault_block"]).strip()
+                }
+            )
+            z_pss = sorted(
+                {
+                    str(r["pressure_system"]).strip()
+                    for r in well_records
+                    if r.get("zone") == z_name
+                    and r.get("pressure_system")
+                    and str(r["pressure_system"]).strip()
+                }
+            )
             zonal_summaries.append(
                 {
                     "zone": z_name,
+                    "fault_block": ", ".join(z_fbs) if z_fbs else None,
+                    "pressure_system": ", ".join(z_pss) if z_pss else None,
                     "well_count": w_count,
                     "regime": regime_label,
                     "contacts": zc,
@@ -27200,6 +27617,107 @@ def workspace_multi_well_volumetrics(
         except Exception as exc:
             logger.debug(f"cutoffs_analysis in multi_well_volumetrics skipped: {exc}")
 
+        # Rollups by Fault Block, Pressure System, and (Fault Block × Pressure System)
+        def _build_vol_rollup(
+            key_fn,
+            require_tagged: bool = True,
+        ) -> List[Dict[str, Any]]:
+            pay_recs = [r for r in well_records if (r.get("flag") or "PAY") == "PAY"]
+            src_recs = pay_recs if pay_recs else well_records
+            buckets: Dict[str, List[Dict[str, Any]]] = {}
+            has_any_tag = False
+            for r in src_recs:
+                k = key_fn(r)
+                if k:
+                    has_any_tag = True
+                    buckets.setdefault(k, []).append(r)
+                else:
+                    buckets.setdefault("Unassigned", []).append(r)
+            if require_tagged and not has_any_tag:
+                return []
+
+            z_by_name = {z["zone"]: z for z in zonal_summaries}
+            out_rows: List[Dict[str, Any]] = []
+            for label in sorted(buckets.keys(), key=lambda x: (x == "Unassigned", x)):
+                rows = buckets[label]
+                w_set = sorted({r["well_name"] for r in rows if r.get("well_name")})
+                z_set = sorted({r["zone"] for r in rows if r.get("zone")})
+                st_p90 = st_p50 = st_p10 = ro_p50 = 0.0
+                gi_p90 = gi_p50 = gi_p10 = rg_p50 = 0.0
+                for zn in z_set:
+                    zs = z_by_name.get(zn)
+                    if not zs:
+                        continue
+                    total_z_wells = max(
+                        1,
+                        len({r["well_name"] for r in src_recs if r.get("zone") == zn}),
+                    )
+                    bucket_z_wells = len(
+                        {r["well_name"] for r in rows if r.get("zone") == zn}
+                    )
+                    share = bucket_z_wells / total_z_wells
+                    st = zs.get("stoiip") or {}
+                    ro = zs.get("rec_oil") or {}
+                    gi = zs.get("giip") or {}
+                    rg = zs.get("rec_gas") or {}
+                    st_p90 += float(st.get("p90") or 0.0) * share
+                    st_p50 += float(st.get("p50") or 0.0) * share
+                    st_p10 += float(st.get("p10") or 0.0) * share
+                    ro_p50 += float(ro.get("p50") or 0.0) * share
+                    gi_p90 += float(gi.get("p90") or 0.0) * share
+                    gi_p50 += float(gi.get("p50") or 0.0) * share
+                    gi_p10 += float(gi.get("p10") or 0.0) * share
+                    rg_p50 += float(rg.get("p50") or 0.0) * share
+                out_rows.append(
+                    {
+                        "label": label,
+                        "well_count": len(w_set),
+                        "zone_count": len(z_set),
+                        "zones": z_set,
+                        "mean_gross": round(
+                            float(np.mean([r.get("gross", 0.0) for r in rows])), 2
+                        ),
+                        "mean_net_pay": round(
+                            float(np.mean([r.get("net_pay", 0.0) for r in rows])), 2
+                        ),
+                        "ntg_pay": round(
+                            float(np.mean([r.get("ntg_pay", 0.0) for r in rows])), 3
+                        ),
+                        "mean_phie": round(
+                            float(np.mean([r.get("phie", 0.0) for r in rows])), 3
+                        ),
+                        "mean_sw": round(
+                            float(np.mean([r.get("sw", 0.0) for r in rows])), 3
+                        ),
+                        "mean_hcpt": round(
+                            float(np.mean([r.get("hcpt", 0.0) for r in rows])), 2
+                        ),
+                        "stoiip": {
+                            "p90": round(st_p90, 2),
+                            "p50": round(st_p50, 2),
+                            "p10": round(st_p10, 2),
+                        },
+                        "rec_oil": {"p50": round(ro_p50, 2)},
+                        "giip": {
+                            "p90": round(gi_p90, 2),
+                            "p50": round(gi_p50, 2),
+                            "p10": round(gi_p10, 2),
+                        },
+                        "rec_gas": {"p50": round(rg_p50, 2)},
+                    }
+                )
+            return out_rows
+
+        block_summary = _build_vol_rollup(lambda r: r.get("fault_block"))
+        pressure_system_summary = _build_vol_rollup(lambda r: r.get("pressure_system"))
+        compartment_summary = _build_vol_rollup(
+            lambda r: (
+                f"{r['fault_block']} · {r['pressure_system']}"
+                if r.get("fault_block") and r.get("pressure_system")
+                else (r.get("pressure_system") or r.get("fault_block"))
+            )
+        )
+
         return _sanitize_for_json(
             {
                 "project_id": project_id,
@@ -27212,6 +27730,9 @@ def workspace_multi_well_volumetrics(
                 "n_samples": n_samples,
                 "well_summary": well_records,
                 "zonal_summary": zonal_summaries,
+                "block_summary": block_summary,
+                "pressure_system_summary": pressure_system_summary,
+                "compartment_summary": compartment_summary,
                 "field_totals": field_totals,
                 "contacts": assumptions_register["contacts"],
                 "assumptions_register": assumptions_register,

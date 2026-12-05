@@ -28,6 +28,8 @@ export interface WellSummaryItem {
 		name: string;
 		depth: number | null;
 		base_depth?: number | null;
+		fault_block?: string | null;
+		pressure_system?: string | null;
 		curves?: string[];
 		computed_curves?: string[];
 	}>;
@@ -110,7 +112,13 @@ export interface WellBundleResponse {
 	columns: string[];
 	curves: Record<string, (number | string | null)[]>;
 	stats: Record<string, CurveSummaryStats>;
-	tops: Array<{ id: string; name: string; depth: number }>;
+	tops: Array<{
+		id: string;
+		name: string;
+		depth: number;
+		fault_block?: string | null;
+		pressure_system?: string | null;
+	}>;
 	contacts: Array<{ id: string; type: string; name: string; depth: number }>;
 	core_samples: Array<Record<string, any>>;
 	pressure_tests: Array<Record<string, any>>;

@@ -13,6 +13,7 @@
 	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
 	import {
 		buildOrderedZones,
+		collectTopMetadataValues,
 		formatZoneFilterSummary,
 		formatZoneFilterTooltip
 	} from '$lib/utils/zoneFilter';
@@ -262,14 +263,78 @@
 
 	let orderedZoneNames = $derived(orderedZones.map((z) => z.name));
 
-	// Drop stale zone selections when switching scope/well so they don't filter on zones the
-	// active well doesn't have.
+	let scopedTopMeta = $derived.by(() => {
+		if (workbench.scope === 'single-well') {
+			const activeSummary = projectData.wells.find((w) => w.name === workbench.wellId);
+			const tops = wellData.tops?.length
+				? wellData.tops
+				: (activeSummary?.formation_tops ?? []);
+			return collectTopMetadataValues({
+				wellTops: tops,
+				projectWells: [],
+				includeProjectWells: false
+			});
+		}
+		return collectTopMetadataValues({
+			wellTops: wellData.tops,
+			projectWells: projectData.wells,
+			includeProjectWells: true
+		});
+	});
+
+	let blockOptions = $derived(
+		scopedTopMeta.hasUnassignedBlock
+			? [...scopedTopMeta.blocks, 'Unassigned']
+			: scopedTopMeta.blocks
+	);
+	let pressureSystemOptions = $derived(
+		scopedTopMeta.hasUnassignedSystem
+			? [...scopedTopMeta.pressureSystems, 'Unassigned']
+			: scopedTopMeta.pressureSystems
+	);
+
+	function toggleBlockFilter(block: string) {
+		if (workbench.selectedBlocks.includes(block)) {
+			workbench.selectedBlocks = workbench.selectedBlocks.filter((b) => b !== block);
+		} else {
+			workbench.selectedBlocks = [...workbench.selectedBlocks, block];
+		}
+	}
+
+	function togglePressureSystemFilter(sys: string) {
+		if (workbench.selectedPressureSystems.includes(sys)) {
+			workbench.selectedPressureSystems = workbench.selectedPressureSystems.filter(
+				(s) => s !== sys
+			);
+		} else {
+			workbench.selectedPressureSystems = [...workbench.selectedPressureSystems, sys];
+		}
+	}
+
+	// Drop stale zone/block/system selections when switching scope/well so they don't filter on
+	// items the active well doesn't have.
 	$effect(() => {
-		if (workbench.scope !== 'single-well' || orderedZoneNames.length === 0) return;
-		const valid = new Set(orderedZoneNames);
-		const current = workbench.selectedZones;
-		const kept = current.filter((z) => valid.has(z));
-		if (kept.length !== current.length) workbench.selectedZones = kept;
+		if (workbench.scope !== 'single-well') return;
+		if (orderedZoneNames.length > 0) {
+			const valid = new Set(orderedZoneNames);
+			const current = workbench.selectedZones;
+			const kept = current.filter((z) => valid.has(z));
+			if (kept.length !== current.length) workbench.selectedZones = kept;
+		}
+		if (workbench.selectedBlocks.length > 0) {
+			const validB = new Set(blockOptions);
+			const keptB = workbench.selectedBlocks.filter((b) => validB.has(b));
+			if (keptB.length !== workbench.selectedBlocks.length) {
+				workbench.selectedBlocks = keptB;
+			}
+		}
+		if (workbench.selectedPressureSystems.length > 0) {
+			const validS = new Set(pressureSystemOptions);
+			const keptS = workbench.selectedPressureSystems.filter((s) => validS.has(s));
+			if (keptS.length !== workbench.selectedPressureSystems.length) {
+				workbench.selectedPressureSystems = keptS;
+			}
+		}
 	});
 
 	let filterSummaryText = $derived.by(() => {
@@ -280,6 +345,18 @@
 				sel.length > 0 && sel.length <= 2
 					? `Wells: ${sel.join(', ')}`
 					: `Wells: ${sel.length}/${projectData.wells.length}`
+			);
+		}
+		if (workbench.selectedBlocks.length > 0) {
+			const sel = workbench.selectedBlocks;
+			parts.push(
+				sel.length <= 2 ? `Block: ${sel.join(', ')}` : `Blocks: ${sel.length}`
+			);
+		}
+		if (workbench.selectedPressureSystems.length > 0) {
+			const sel = workbench.selectedPressureSystems;
+			parts.push(
+				sel.length <= 2 ? `Sys: ${sel.join(', ')}` : `Systems: ${sel.length}`
 			);
 		}
 		if (workbench.selectedZones.length > 0) {
@@ -303,6 +380,14 @@
 				`Wells (${projectData.selectedWellNames.length}/${projectData.wells.length}): ${projectData.selectedWellNames.join(', ') || 'None'}`
 			);
 		}
+		if (workbench.selectedBlocks.length > 0) {
+			lines.push(`Fault Blocks (${workbench.selectedBlocks.length}): ${workbench.selectedBlocks.join(', ')}`);
+		}
+		if (workbench.selectedPressureSystems.length > 0) {
+			lines.push(
+				`Pressure Systems (${workbench.selectedPressureSystems.length}): ${workbench.selectedPressureSystems.join(', ')}`
+			);
+		}
 		if (workbench.selectedZones.length > 0) {
 			lines.push(formatZoneFilterTooltip(orderedZoneNames, workbench.selectedZones));
 		}
@@ -315,7 +400,11 @@
 	});
 
 	let hasActiveFilter = $derived(
-		hasWellFilter || workbench.selectedZones.length > 0 || workbench.depthFilter !== null
+		hasWellFilter ||
+			workbench.selectedZones.length > 0 ||
+			workbench.selectedBlocks.length > 0 ||
+			workbench.selectedPressureSystems.length > 0 ||
+			workbench.depthFilter !== null
 	);
 
 	let sortedProjects = $derived.by(() => {
@@ -957,6 +1046,86 @@
 						/>
 					</label>
 				</div>
+
+				{#if blockOptions.length > 0}
+					<div class="mb-2.5">
+						<div class="mb-1 flex items-center justify-between">
+							<span class="text-[10px] font-semibold text-[var(--text-muted)] uppercase">
+								Fault Block / Compartment
+								{#if workbench.selectedBlocks.length > 0}
+									<span class="mono-num text-[var(--accent-primary)]">
+										({workbench.selectedBlocks.length}/{blockOptions.length})
+									</span>
+								{/if}
+							</span>
+							{#if workbench.selectedBlocks.length > 0}
+								<button
+									type="button"
+									onclick={() => (workbench.selectedBlocks = [])}
+									class="text-[10px] font-medium text-slate-600 hover:underline"
+								>
+									Clear
+								</button>
+							{/if}
+						</div>
+						<div class="flex flex-wrap gap-1">
+							{#each blockOptions as blk (blk)}
+								{@const active = workbench.selectedBlocks.includes(blk)}
+								<button
+									type="button"
+									onclick={() => toggleBlockFilter(blk)}
+									class="rounded-xs border px-1.5 py-0.5 text-[10px] font-medium transition-colors {active
+										? 'border-indigo-500 bg-indigo-600 text-white'
+										: blk === 'Unassigned'
+											? 'border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									{blk}
+								</button>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
+				{#if pressureSystemOptions.length > 0}
+					<div class="mb-2.5">
+						<div class="mb-1 flex items-center justify-between">
+							<span class="text-[10px] font-semibold text-[var(--text-muted)] uppercase">
+								Pressure System
+								{#if workbench.selectedPressureSystems.length > 0}
+									<span class="mono-num text-[var(--accent-primary)]">
+										({workbench.selectedPressureSystems.length}/{pressureSystemOptions.length})
+									</span>
+								{/if}
+							</span>
+							{#if workbench.selectedPressureSystems.length > 0}
+								<button
+									type="button"
+									onclick={() => (workbench.selectedPressureSystems = [])}
+									class="text-[10px] font-medium text-slate-600 hover:underline"
+								>
+									Clear
+								</button>
+							{/if}
+						</div>
+						<div class="flex flex-wrap gap-1">
+							{#each pressureSystemOptions as sys (sys)}
+								{@const active = workbench.selectedPressureSystems.includes(sys)}
+								<button
+									type="button"
+									onclick={() => togglePressureSystemFilter(sys)}
+									class="rounded-xs border px-1.5 py-0.5 text-[10px] font-medium transition-colors {active
+										? 'border-teal-500 bg-teal-600 text-white'
+										: sys === 'Unassigned'
+											? 'border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									{sys}
+								</button>
+							{/each}
+						</div>
+					</div>
+				{/if}
 
 				{#if orderedZones.length > 0}
 					<ZoneFilterPicker

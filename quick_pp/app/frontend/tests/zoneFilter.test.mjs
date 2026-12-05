@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
 	applyZoneClick,
 	buildOrderedZones,
+	collectTopMetadataValues,
+	deriveCompartmentGroupsFromTops,
 	fillGapsBetweenSelected,
 	formatZoneFilterSummary,
 	formatZoneFilterTooltip,
@@ -10,7 +12,8 @@ import {
 	getShiftPreviewSet,
 	getZoneGapInfo,
 	invertZoneSelection,
-	selectZoneRange
+	selectZoneRange,
+	topMatchesBlockSystemFilter
 } from '../src/lib/utils/zoneFilter.ts';
 
 test('buildOrderedZones sorts stratigraphically by active well depth in single-well mode', () => {
@@ -220,5 +223,120 @@ test('formatZoneFilterSummary collapses contiguous spans and formats tooltip in 
 	assert.equal(
 		formatZoneFilterTooltip(ordered, ['Drake', 'Tarbert', 'Etive']),
 		'Selected zones (3): Tarbert, Etive, Drake'
+	);
+});
+
+test('collectTopMetadataValues deduplicates fault blocks & pressure systems and detects unassigned tops', () => {
+	const empty = collectTopMetadataValues({
+		projectWells: [{ name: 'W1', formation_tops: [{ name: 'A', depth: 1000 }] }]
+	});
+	assert.deepEqual(empty.blocks, []);
+	assert.deepEqual(empty.pressureSystems, []);
+	assert.equal(empty.hasUnassignedBlock, false);
+	assert.equal(empty.hasUnassignedSystem, false);
+
+	const mixed = collectTopMetadataValues({
+		projectWells: [
+			{
+				name: 'W1',
+				formation_tops: [
+					{ name: 'Sand-A', depth: 1000, fault_block: 'Block-North', pressure_system: 'Upper' },
+					{ name: 'Seal', depth: 1050, fault_block: 'block-north', pressure_system: null }
+				]
+			},
+			{
+				name: 'W2',
+				formation_tops: [
+					{ name: 'Overburden', depth: 900, fault_block: null, pressure_system: null },
+					{ name: 'Sand-A', depth: 1020, fault_block: 'Block-South', pressure_system: 'Lower' }
+				]
+			}
+		]
+	});
+	assert.deepEqual(mixed.blocks, ['Block-North', 'Block-South']);
+	assert.deepEqual(mixed.pressureSystems, ['Lower', 'Upper']);
+	assert.equal(mixed.hasUnassignedBlock, true);
+	assert.equal(mixed.hasUnassignedSystem, true);
+});
+
+test('topMatchesBlockSystemFilter matches case-insensitively and supports Unassigned', () => {
+	const tagged = { fault_block: 'Block-North', pressure_system: 'Upper' };
+	const untagged = { fault_block: null, pressure_system: null };
+
+	assert.equal(topMatchesBlockSystemFilter(tagged, [], []), true);
+	assert.equal(topMatchesBlockSystemFilter(untagged, [], []), true);
+	assert.equal(topMatchesBlockSystemFilter(tagged, ['block-north'], ['UPPER']), true);
+	assert.equal(topMatchesBlockSystemFilter(tagged, ['Block-South'], []), false);
+	assert.equal(topMatchesBlockSystemFilter(untagged, ['Block-North'], []), false);
+	assert.equal(topMatchesBlockSystemFilter(untagged, ['Unassigned'], []), true);
+	assert.equal(topMatchesBlockSystemFilter(untagged, [], ['Unassigned']), true);
+});
+
+test('deriveCompartmentGroupsFromTops groups by (fault_block, pressure_system) and ignores untagged tops', () => {
+	const wells = [
+		{
+			name: 'W1',
+			formation_tops: [
+				{ name: 'Overburden', depth: 900 },
+				{ name: 'Sand-A1', depth: 1000, fault_block: 'North', pressure_system: 'Upper' },
+				{ name: 'Sand-A2', depth: 1030, fault_block: 'North', pressure_system: 'Upper' },
+				{ name: 'Sand-B1', depth: 1200, fault_block: 'North', pressure_system: 'Lower' }
+			]
+		},
+		{
+			name: 'W2',
+			formation_tops: [
+				{ name: 'Sand-A1', depth: 1050, fault_block: 'South', pressure_system: 'Upper' },
+				{ name: 'Sand-C1', depth: 1300, fault_block: null, pressure_system: 'Deep-Sys' }
+			]
+		}
+	];
+
+	const groups = deriveCompartmentGroupsFromTops(wells);
+	assert.deepEqual(
+		groups.map((g) => ({
+			name: g.name,
+			zones: g.zones,
+			fault_block: g.fault_block,
+			pressure_system: g.pressure_system,
+			wells: g.wells
+		})),
+		[
+			{
+				name: 'North · Upper',
+				zones: ['Sand-A1', 'Sand-A2'],
+				fault_block: 'North',
+				pressure_system: 'Upper',
+				wells: ['W1']
+			},
+			{
+				name: 'South · Upper',
+				zones: ['Sand-A1'],
+				fault_block: 'South',
+				pressure_system: 'Upper',
+				wells: ['W2']
+			},
+			{
+				name: 'North · Lower',
+				zones: ['Sand-B1'],
+				fault_block: 'North',
+				pressure_system: 'Lower',
+				wells: ['W1']
+			},
+			{
+				name: 'Deep-Sys',
+				zones: ['Sand-C1'],
+				fault_block: null,
+				pressure_system: 'Deep-Sys',
+				wells: ['W2']
+			}
+		]
+	);
+
+	// Filtering to North excludes South and untagged Deep-Sys
+	const northOnly = deriveCompartmentGroupsFromTops(wells, { selectedBlocks: ['North'] });
+	assert.deepEqual(
+		northOnly.map((g) => g.name),
+		['North · Upper', 'North · Lower']
 	);
 });

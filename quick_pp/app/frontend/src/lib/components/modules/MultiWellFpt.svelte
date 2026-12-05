@@ -77,6 +77,8 @@
 			zg: $state.snapshot(fpt.zoneGroups),
 			az: fpt.activeZone,
 			zones: workbench.selectedZones,
+			blocks: workbench.selectedBlocks,
+			systems: workbench.selectedPressureSystems,
 			wells: projectData.selectedWellNames,
 			ov: $state.snapshot(fpt.overrides),
 			ovz: $state.snapshot(fpt.overridesByZone),
@@ -397,6 +399,27 @@
 									>Shared Pressure Systems</span
 								>
 								<div class="flex items-center gap-1">
+									{#if projectData.topsCompartmentGroups.length > 0}
+										<button
+											type="button"
+											onclick={() => fpt.importZoneGroupsFromTops()}
+											class="rounded-xs border border-indigo-300 bg-indigo-50 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-800 hover:bg-indigo-100"
+											title="Auto-populate pressure systems from Formation Tops Fault Block & Pressure System tags"
+										>
+											↓ From Tops ({projectData.topsCompartmentGroups.length})
+										</button>
+									{/if}
+									{#if activeGroupCount > 0}
+										<button
+											type="button"
+											disabled={fpt.isSaving}
+											onclick={() => fpt.syncZoneGroupsToTops()}
+											class="rounded-xs border border-teal-300 bg-teal-50 px-1.5 py-0.5 text-[9px] font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50"
+											title="Write these FPT pressure system group names back to matching Formation Tops"
+										>
+											↑ Sync to Tops
+										</button>
+									{/if}
 									<button
 										type="button"
 										onclick={() => fpt.createZoneGroup()}

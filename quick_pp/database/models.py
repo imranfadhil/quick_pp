@@ -213,6 +213,8 @@ class FormationTop(Base):
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     depth: Mapped[float] = mapped_column(REAL, nullable=False)
+    fault_block: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    pressure_system: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
 
     well: Mapped["Well"] = relationship("Well", back_populates="formation_tops")
 
@@ -221,7 +223,11 @@ class FormationTop(Base):
     )
 
     def __repr__(self):
-        return f"<FormationTop(top_id={self.top_id}, well_id={self.well_id}, name='{self.name}', depth={self.depth})>"
+        return (
+            f"<FormationTop(top_id={self.top_id}, well_id={self.well_id}, "
+            f"name='{self.name}', depth={self.depth}, "
+            f"fault_block='{self.fault_block}', pressure_system='{self.pressure_system}')>"
+        )
 
 
 class FluidContact(Base):

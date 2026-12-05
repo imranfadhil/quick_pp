@@ -49,6 +49,8 @@ async def get_j_data(project_id: int, cutoffs: str = Query("0.1,1.0,3.0")):
             perm_list = []
             phit_list = []
             zones_list = []
+            fault_blocks_list = []
+            pressure_systems_list = []
             rock_flags_list = []
             for well_name in all_well_names:
                 try:
@@ -62,6 +64,53 @@ async def get_j_data(project_id: int, cutoffs: str = Query("0.1,1.0,3.0")):
                 core_data = ancillary["core_data"]
                 if not isinstance(core_data, dict):
                     continue
+
+                tops_raw = ancillary.get("formation_tops")
+                tops_sorted = []
+                if isinstance(tops_raw, pd.DataFrame) and not tops_raw.empty:
+                    for _, tr in (
+                        tops_raw.dropna(subset=["depth"])
+                        .sort_values("depth")
+                        .iterrows()
+                    ):
+                        tn = str(tr.get("name") or "").strip()
+                        if not tn:
+                            continue
+                        tfb = (
+                            str(tr.get("fault_block")).strip()
+                            if pd.notna(tr.get("fault_block"))
+                            and str(tr.get("fault_block")).strip()
+                            else None
+                        )
+                        tps = (
+                            str(tr.get("pressure_system")).strip()
+                            if pd.notna(tr.get("pressure_system"))
+                            and str(tr.get("pressure_system")).strip()
+                            else None
+                        )
+                        tops_sorted.append(
+                            {
+                                "depth": float(tr["depth"]),
+                                "name": tn,
+                                "fault_block": tfb,
+                                "pressure_system": tps,
+                            }
+                        )
+
+                def _resolve_core_top(d_val: float, _tops=tops_sorted):
+                    matched = None
+                    for t in _tops:
+                        if t["depth"] <= d_val + 1e-6:
+                            matched = t
+                        else:
+                            break
+                    if matched is None:
+                        return "Unknown", None, None
+                    return (
+                        matched["name"],
+                        matched["fault_block"],
+                        matched["pressure_system"],
+                    )
 
                 for _, sample in core_data.items():
                     depth = sample.get("depth")
@@ -110,6 +159,7 @@ async def get_j_data(project_id: int, cutoffs: str = Query("0.1,1.0,3.0")):
                     pc_vals = pc_vals.loc[common_index]
                     sw_vals = sw_vals.loc[common_index]
 
+                    c_zone, c_fb, c_ps = _resolve_core_top(float(depth))
                     for i in range(len(pc_vals)):
                         pc_list.append(pc_vals.iloc[i])
                         sw_list.append(sw_vals.iloc[i])
@@ -117,7 +167,9 @@ async def get_j_data(project_id: int, cutoffs: str = Query("0.1,1.0,3.0")):
                         phit_list.append(phit)
                         well_names.append(well_name)
                         depths_list.append(depth)
-                        zones_list.append("Unknown")
+                        zones_list.append(c_zone)
+                        fault_blocks_list.append(c_fb)
+                        pressure_systems_list.append(c_ps)
                         rock_flags_list.append(None)
 
             if cutoffs:
@@ -148,6 +200,8 @@ async def get_j_data(project_id: int, cutoffs: str = Query("0.1,1.0,3.0")):
                 "perm": perm_list,
                 "phit": phit_list,
                 "zones": zones_list,
+                "fault_blocks": fault_blocks_list,
+                "pressure_systems": pressure_systems_list,
                 "well_names": well_names,
                 "depths": depths_list,
                 "rock_flags": rock_flags_list,
@@ -406,7 +460,6 @@ async def save_shf(project_id: int, payload: dict):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to save SHF: {e}") from e
-
 
 
 @router.post(

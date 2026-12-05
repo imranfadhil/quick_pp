@@ -38,9 +38,7 @@ def test_well_delete_clears_tops_and_surveys_before_reupload():
     )
     assert surveys_res.status_code == 200
 
-    delete_res = client.delete(
-        f"/quick_pp/database/projects/{pid}/wells/{well_name}"
-    )
+    delete_res = client.delete(f"/quick_pp/database/projects/{pid}/wells/{well_name}")
     assert delete_res.status_code == 200
 
     reupload_res = client.post(
@@ -274,9 +272,13 @@ def test_robust_unique_constraints():
         },
     )
     assert res.status_code == 200
-    tops_res = client.get(
-        f"/quick_pp/database/projects/{pid}/wells/{well_name}/formation_tops"
-    ).json().get("tops", [])
+    tops_res = (
+        client.get(
+            f"/quick_pp/database/projects/{pid}/wells/{well_name}/formation_tops"
+        )
+        .json()
+        .get("tops", [])
+    )
     heimdal_depths = sorted([t["depth"] for t in tops_res if t["name"] == "Heimdal"])
     assert len(heimdal_depths) == 2
     assert abs(heimdal_depths[0] - 1000.0) < 0.1
@@ -287,16 +289,30 @@ def test_robust_unique_constraints():
         f"/quick_pp/database/projects/{pid}/wells/{well_name}/fluid_contacts",
         json={
             "contacts": [
-                {"name": "OWC", "depth": 1200.0, "zone": "Zone-1", "contact_type": "OWC"},
-                {"name": "OWC", "depth": 1400.0, "zone": "Zone-2", "contact_type": "OWC"},
+                {
+                    "name": "OWC",
+                    "depth": 1200.0,
+                    "zone": "Zone-1",
+                    "contact_type": "OWC",
+                },
+                {
+                    "name": "OWC",
+                    "depth": 1400.0,
+                    "zone": "Zone-2",
+                    "contact_type": "OWC",
+                },
             ],
             "replace": False,
         },
     )
     assert res.status_code == 200
-    contacts_res = client.get(
-        f"/quick_pp/database/projects/{pid}/wells/{well_name}/fluid_contacts"
-    ).json().get("fluid_contacts", [])
+    contacts_res = (
+        client.get(
+            f"/quick_pp/database/projects/{pid}/wells/{well_name}/fluid_contacts"
+        )
+        .json()
+        .get("fluid_contacts", [])
+    )
     owc_depths = sorted([c["depth"] for c in contacts_res if "OWC" in c["name"]])
     assert len(owc_depths) == 2
 
@@ -312,9 +328,13 @@ def test_robust_unique_constraints():
         },
     )
     assert res.status_code == 200
-    tests_res = client.get(
-        f"/quick_pp/database/projects/{pid}/wells/{well_name}/pressure_tests"
-    ).json().get("pressure_tests", [])
+    tests_res = (
+        client.get(
+            f"/quick_pp/database/projects/{pid}/wells/{well_name}/pressure_tests"
+        )
+        .json()
+        .get("pressure_tests", [])
+    )
     tests_at_2000 = [t for t in tests_res if abs(t["depth"] - 2000.0) < 0.1]
     assert len(tests_at_2000) == 2
     pressures_at_2000 = sorted([t["pressure"] for t in tests_at_2000])
@@ -352,9 +372,11 @@ def test_robust_unique_constraints():
     )
     assert res3.status_code == 200
 
-    samples_res = client.get(
-        f"/quick_pp/database/projects/{pid}/wells/{well_name}/core_samples"
-    ).json().get("core_samples", [])
+    samples_res = (
+        client.get(f"/quick_pp/database/projects/{pid}/wells/{well_name}/core_samples")
+        .json()
+        .get("core_samples", [])
+    )
     assert len(samples_res) >= 3
 
     # 6. Capillary Pressure: Plateau at Sw = 0.12 across multiple pressure steps (50 & 100 psi)
@@ -365,8 +387,18 @@ def test_robust_unique_constraints():
             "sample_name": "Plug-1",
             "depth": 1500.0,
             "pc_data": [
-                {"saturation": 0.12, "pressure": 50.0, "experiment_type": "micp", "cycle": "drainage"},
-                {"saturation": 0.12, "pressure": 100.0, "experiment_type": "micp", "cycle": "drainage"},
+                {
+                    "saturation": 0.12,
+                    "pressure": 50.0,
+                    "experiment_type": "micp",
+                    "cycle": "drainage",
+                },
+                {
+                    "saturation": 0.12,
+                    "pressure": 100.0,
+                    "experiment_type": "micp",
+                    "cycle": "drainage",
+                },
             ],
             "append": True,
         },
@@ -413,9 +445,11 @@ def test_ancillary_commit_import_modes():
     assert res_rca_1.json()["import_mode"] == "merge"
 
     # Verify initial samples
-    samples = client.get(
-        f"/quick_pp/database/projects/{pid}/wells/{well_name}/core_samples"
-    ).json().get("core_samples", [])
+    samples = (
+        client.get(f"/quick_pp/database/projects/{pid}/wells/{well_name}/core_samples")
+        .json()
+        .get("core_samples", [])
+    )
     assert len(samples) == 2
     depths = sorted([s["depth"] for s in samples])
     assert abs(depths[0] - 1000.0) < 0.1
@@ -444,9 +478,11 @@ def test_ancillary_commit_import_modes():
     assert res_rca_2.status_code == 200
 
     # Verify all 3 samples are present: shallow (1000m, 1005m) preserved and deeper (1010m) appended!
-    samples_merged = client.get(
-        f"/quick_pp/database/projects/{pid}/wells/{well_name}/core_samples"
-    ).json().get("core_samples", [])
+    samples_merged = (
+        client.get(f"/quick_pp/database/projects/{pid}/wells/{well_name}/core_samples")
+        .json()
+        .get("core_samples", [])
+    )
     assert len(samples_merged) == 3
     merged_depths = sorted([s["depth"] for s in samples_merged])
     assert abs(merged_depths[0] - 1000.0) < 0.1
@@ -474,9 +510,11 @@ def test_ancillary_commit_import_modes():
     assert res_rca_3.status_code == 200
 
     # In "replace" mode, previous samples are wiped and only the new one remains
-    samples_replaced = client.get(
-        f"/quick_pp/database/projects/{pid}/wells/{well_name}/core_samples"
-    ).json().get("core_samples", [])
+    samples_replaced = (
+        client.get(f"/quick_pp/database/projects/{pid}/wells/{well_name}/core_samples")
+        .json()
+        .get("core_samples", [])
+    )
     assert len(samples_replaced) == 1
     assert abs(samples_replaced[0]["depth"] - 2000.0) < 0.1
 
@@ -521,7 +559,14 @@ def test_rca_import_with_qv_without_cperm():
     detail = res_detail.json().get("core_sample")
     assert detail is not None
     meas = detail.get("measurements", [])
-    qv_meas = next((m for m in meas if m.get("property") == "QV" or m.get("property_name") == "QV"), None)
+    qv_meas = next(
+        (
+            m
+            for m in meas
+            if m.get("property") == "QV" or m.get("property_name") == "QV"
+        ),
+        None,
+    )
     assert qv_meas is not None
     assert abs(qv_meas["value"] - 0.35) < 1e-4
 
@@ -614,7 +659,9 @@ def test_hole_sections_crud_import_and_downstream_manual_override():
 
     # Seed depth-indexed log curves across two hole sections (1000-1500m and 1500-2000m)
     depths = np.linspace(1000.0, 2000.0, 41)
-    cali = np.where(depths < 1500.0, 12.4, 8.6)  # in-gauge for 12.25" upper & 8.5" lower!
+    cali = np.where(
+        depths < 1500.0, 12.4, 8.6
+    )  # in-gauge for 12.25" upper & 8.5" lower!
     df = pd.DataFrame(
         {
             "DEPTH": depths,
@@ -665,7 +712,9 @@ def test_hole_sections_crud_import_and_downstream_manual_override():
             "data_type": "hole_sections",
             "import_mode": "replace",
             "column_mappings": mappings,
-            "file_content_base64": base64.b64encode(csv_text.encode("utf-8")).decode("ascii"),
+            "file_content_base64": base64.b64encode(csv_text.encode("utf-8")).decode(
+                "ascii"
+            ),
             "filename": "hole_sections.csv",
         },
     )
@@ -788,5 +837,259 @@ def test_hole_sections_crud_import_and_downstream_manual_override():
     assert poro_manual["data"]["RHO_MF"][-1] < 0.88
 
 
+def test_formation_tops_fault_block_and_pressure_system_roundtrip_and_fpt():
+    """Verify fault_block & pressure_system default to None, persist via API & bulk import,
+    map onto merged well intervals without blind ffill bleed, and propagate through FPT."""
+    import pandas as pd
 
+    from quick_pp.app.backend.services.database import _get_merged_dataframe_sync
+    from quick_pp.app.backend.utils.db import get_db
+    from quick_pp.database import objects as db_objects
 
+    project_name = f"TopsBlockSys-{uuid4().hex}"
+    w1 = f"W1-{uuid4().hex[:6]}"
+    w2 = f"W2-{uuid4().hex[:6]}"
+    pid = client.post(
+        "/quick_pp/database/projects", json={"name": project_name}
+    ).json()["project_id"]
+    for wn in (w1, w2):
+        assert (
+            client.post(
+                f"/quick_pp/database/projects/{pid}/wells",
+                json={"name": wn, "uwi": f"UWI-{wn}"},
+            ).status_code
+            == 200
+        )
+
+    # Seed log curves so merged DataFrame and FPT TVDSS inversion work
+    with get_db() as session:
+        proj = db_objects.Project.load(session, project_id=pid)
+        for wn in (w1, w2):
+            well = proj.get_well(wn)
+            depths = [1000.0, 1020.0, 1040.0, 1060.0, 1080.0, 1100.0, 1120.0, 1140.0]
+            well.update_data(
+                pd.DataFrame(
+                    {
+                        "DEPTH": depths,
+                        "TVDSS": depths,
+                        "GR": [40.0] * len(depths),
+                    }
+                )
+            )
+            well.save()
+
+    # 1. Save tops with mix of tagged and untagged rows (blank string normalizes to None)
+    r1 = client.post(
+        f"/quick_pp/database/projects/{pid}/wells/{w1}/formation_tops",
+        json={
+            "replace": True,
+            "tops": [
+                {
+                    "name": "Sand-A",
+                    "depth": 1000.0,
+                    "fault_block": "Block-North",
+                    "pressure_system": "Upper-Sys",
+                },
+                {
+                    "name": "Shale-Seal",
+                    "depth": 1050.0,
+                    "fault_block": "Block-North",
+                    "pressure_system": "",
+                },
+                {
+                    "name": "Sand-B",
+                    "depth": 1100.0,
+                    "fault_block": "Block-North",
+                    "pressure_system": "Lower-Sys",
+                },
+            ],
+        },
+    )
+    assert r1.status_code == 200
+
+    # W2 has same Sand-A name but in Block-South (and an untagged Overburden top)
+    r2 = client.post(
+        f"/quick_pp/database/projects/{pid}/wells/{w2}/formation_tops",
+        json={
+            "replace": True,
+            "tops": [
+                {"name": "Overburden", "depth": 950.0},
+                {
+                    "name": "Sand-A",
+                    "depth": 1000.0,
+                    "fault_block": "Block-South",
+                    "pressure_system": "Upper-Sys",
+                },
+            ],
+        },
+    )
+    assert r2.status_code == 200
+
+    # Verify GET returns expected values & None defaults
+    tops_w1 = client.get(
+        f"/quick_pp/database/projects/{pid}/wells/{w1}/formation_tops"
+    ).json()["tops"]
+    assert tops_w1[0]["fault_block"] == "Block-North"
+    assert tops_w1[0]["pressure_system"] == "Upper-Sys"
+    assert tops_w1[1]["fault_block"] == "Block-North"
+    assert tops_w1[1]["pressure_system"] is None
+
+    tops_w2 = client.get(
+        f"/quick_pp/database/projects/{pid}/wells/{w2}/formation_tops"
+    ).json()["tops"]
+    assert tops_w2[0]["fault_block"] is None
+    assert tops_w2[0]["pressure_system"] is None
+    assert tops_w2[1]["fault_block"] == "Block-South"
+    assert tops_w2[1]["pressure_system"] == "Upper-Sys"
+
+    # 2. Verify active-interval DataFrame mapping does NOT blindly ffill pressure_system through Shale-Seal
+    merged_w1 = _get_merged_dataframe_sync(pid, w1)
+    row_sand_a = merged_w1[merged_w1["DEPTH"] == 1020.0].iloc[0]
+    row_seal = merged_w1[merged_w1["DEPTH"] == 1060.0].iloc[0]
+    row_sand_b = merged_w1[merged_w1["DEPTH"] == 1120.0].iloc[0]
+    assert row_sand_a["FAULT_BLOCK"] == "Block-North"
+    assert row_sand_a["PRESSURE_SYSTEM"] == "Upper-Sys"
+    assert row_seal["FAULT_BLOCK"] == "Block-North"
+    assert pd.isna(row_seal["PRESSURE_SYSTEM"])
+    assert row_sand_b["PRESSURE_SYSTEM"] == "Lower-Sys"
+
+    # 3. Verify project summary includes fault_block & pressure_system on formation_tops
+    summary = client.get(f"/quick_pp/database/projects/{pid}/summary").json()
+    w1_sum = next(w for w in summary["wells"] if w["name"] == w1)
+    assert w1_sum["formation_tops"][0]["fault_block"] == "Block-North"
+    assert w1_sum["formation_tops"][0]["pressure_system"] == "Upper-Sys"
+
+    # 4. Seed pressure tests across W1 & W2 and verify FPT points + filtering + apply-contacts fault_block
+    assert (
+        client.post(
+            f"/quick_pp/database/projects/{pid}/wells/{w1}/pressure_tests",
+            json={
+                "tests": [
+                    {"depth": 1010.0, "pressure": 2100.0, "fluid_type": "OIL"},
+                    {"depth": 1030.0, "pressure": 2120.0, "fluid_type": "OIL"},
+                    {"depth": 1045.0, "pressure": 2145.0, "fluid_type": "WATER"},
+                    {"depth": 1110.0, "pressure": 2400.0, "fluid_type": "WATER"},
+                ]
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"/quick_pp/database/projects/{pid}/wells/{w2}/pressure_tests",
+            json={
+                "tests": [
+                    {"depth": 1015.0, "pressure": 2250.0, "fluid_type": "OIL"},
+                    {"depth": 1035.0, "pressure": 2270.0, "fluid_type": "OIL"},
+                ]
+            },
+        ).status_code
+        == 200
+    )
+
+    fpt_pts_res = client.get(f"/quick_pp/workspace/projects/{pid}/fpt/points")
+    assert fpt_pts_res.status_code == 200
+    fpt_pts_data = fpt_pts_res.json()
+    assert set(fpt_pts_data["fault_blocks"]) == {"Block-North", "Block-South"}
+    assert set(fpt_pts_data["pressure_systems"]) == {"Lower-Sys", "Upper-Sys"}
+
+    # Filter FPT analysis strictly to Block-North & Upper-Sys
+    fpt_an = client.post(
+        f"/quick_pp/workspace/projects/{pid}/fpt/analyze",
+        json={
+            "fault_blocks": ["Block-North"],
+            "pressure_systems": ["Upper-Sys"],
+            "n_simulations": 0,
+        },
+    )
+    assert fpt_an.status_code == 200
+    an_data = fpt_an.json()
+    assert an_data["n_points"] == 3
+    assert all(p["fault_block"] == "Block-North" for p in an_data["points"])
+    assert all(p["pressure_system"] == "Upper-Sys" for p in an_data["points"])
+
+    # Apply contact with fault_block tag and verify FluidContact stores fault_block
+    apply_res = client.post(
+        f"/quick_pp/workspace/projects/{pid}/fpt/apply-contacts",
+        json={
+            "contacts": {"OWC": 1040.0},
+            "well_names": [w1],
+            "zones": ["Sand-A"],
+            "group_name": "Block-North · Upper-Sys",
+            "fault_block": "Block-North",
+        },
+    )
+    assert apply_res.status_code == 200
+    contacts_w1 = client.get(
+        f"/quick_pp/database/projects/{pid}/wells/{w1}/fluid_contacts"
+    ).json()["fluid_contacts"]
+    assert any(
+        c.get("zone") == "Sand-A" and c.get("fault_block") == "Block-North"
+        for c in contacts_w1
+    )
+
+    # 5. Verify multi-well QAQC distributions group_by fault_block/pressure_system & block filtering
+    dist_fb = client.post(
+        f"/quick_pp/workspace/projects/{pid}/multi_well_qaqc/distributions",
+        json={"active_curve": "GR", "group_by": "fault_block"},
+    )
+    assert dist_fb.status_code == 200
+    fb_labels = {r["WELL_NAME"] for r in dist_fb.json()["group_stats"]}
+    assert {"Block-North", "Block-South"}.issubset(fb_labels)
+
+    dist_filtered = client.post(
+        f"/quick_pp/workspace/projects/{pid}/multi_well_qaqc/distributions",
+        json={
+            "active_curve": "GR",
+            "group_by": "fault_block",
+            "fault_blocks": ["Block-North"],
+            "pressure_systems": ["Upper-Sys"],
+        },
+    )
+    assert dist_filtered.status_code == 200
+    assert {r["WELL_NAME"] for r in dist_filtered.json()["group_stats"]} == {
+        "Block-North"
+    }
+
+    # 6. Verify multi-well volumetrics includes fault_block/pressure_system rollups & respects filters
+    from quick_pp.app.backend.services.database import invalidate_well_cache
+
+    with get_db() as session:
+        proj = db_objects.Project.load(session, project_id=pid)
+        for wn in (w1, w2):
+            well = proj.get_well(wn)
+            depths = [1000.0, 1020.0, 1040.0, 1060.0, 1080.0, 1100.0, 1120.0, 1140.0]
+            well.update_data(
+                pd.DataFrame(
+                    {
+                        "DEPTH": depths,
+                        "TVDSS": depths,
+                        "GR": [40.0] * len(depths),
+                        "VCLAY": [0.1] * len(depths),
+                        "PHIT": [0.22] * len(depths),
+                        "PHIE": [0.20] * len(depths),
+                        "SWT": [0.25] * len(depths),
+                        "SWE": [0.25] * len(depths),
+                    }
+                )
+            )
+            well.save()
+    invalidate_well_cache(project_id=pid)
+
+    vol_res = client.post(
+        f"/quick_pp/workspace/projects/{pid}/multi_well_volumetrics",
+        json={"n_samples": 100, "seed": 42},
+    )
+    assert vol_res.status_code == 200, vol_res.text
+    vol_data = vol_res.json()
+    block_labels = {r["label"] for r in vol_data["block_summary"]}
+    ps_labels = {r["label"] for r in vol_data["pressure_system_summary"]}
+    assert {"Block-North", "Block-South"}.issubset(block_labels)
+    assert "Upper-Sys" in ps_labels
+
+    vol_north = client.post(
+        f"/quick_pp/workspace/projects/{pid}/multi_well_volumetrics",
+        json={"n_samples": 100, "seed": 42, "fault_blocks": ["Block-North"]},
+    )
+    assert vol_north.status_code == 200, vol_north.text
+    assert {r["label"] for r in vol_north.json()["block_summary"]} == {"Block-North"}

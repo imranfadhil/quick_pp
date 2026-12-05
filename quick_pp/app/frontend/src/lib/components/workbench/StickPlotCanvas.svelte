@@ -8,6 +8,7 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthAxisTicks, depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtDepth, fmtNum } from '$lib/utils/formatters';
+	import { topMatchesBlockSystemFilter } from '$lib/utils/zoneFilter';
 
 	let plotContainer = $state<HTMLDivElement | null>(null);
 	let PlotlyLib: any = $state(null);
@@ -28,6 +29,8 @@
 		tvd: number | null;
 		md: number | null;
 		zone: string | null;
+		fault_block?: string | null;
+		pressure_system?: string | null;
 		bvo: number | null;
 		bvoh: number | null;
 		phit: number | null;
@@ -146,16 +149,34 @@
 
 	let activeZoneSet = $derived.by(() => {
 		const filter = workbench.stickPlotZoneFilter;
+		let baseSet: Set<string> | null = null;
 		if (filter === 'SELECTED') {
-			return workbench.selectedZones.length > 0 ? new Set(workbench.selectedZones) : null;
+			baseSet = workbench.selectedZones.length > 0 ? new Set(workbench.selectedZones) : null;
+		} else if (filter !== 'ALL') {
+			baseSet = new Set([filter]);
+		} else if (workbench.selectedZones.length > 0) {
+			baseSet = new Set(workbench.selectedZones);
 		}
-		if (filter !== 'ALL') {
-			return new Set([filter]);
+		const hasBlockSys =
+			workbench.selectedBlocks.length > 0 || workbench.selectedPressureSystems.length > 0;
+		if (!hasBlockSys) return baseSet;
+		const matchingZones = new Set<string>();
+		for (const w of projectData.stickPlotResult?.wells ?? []) {
+			for (const t of w.tops ?? []) {
+				if (
+					t.name &&
+					topMatchesBlockSystemFilter(
+						t,
+						workbench.selectedBlocks,
+						workbench.selectedPressureSystems
+					)
+				) {
+					matchingZones.add(t.name);
+				}
+			}
 		}
-		if (workbench.selectedZones.length > 0) {
-			return new Set(workbench.selectedZones);
-		}
-		return null;
+		if (!baseSet) return matchingZones;
+		return new Set(Array.from(baseSet).filter((z) => matchingZones.has(z)));
 	});
 
 	let activeZoneLabel = $derived.by(() => {
@@ -522,6 +543,53 @@
 		};
 	}
 
+	function getWellPrimaryBlock(
+		w: NonNullable<typeof projectData.stickPlotResult>['wells'][number]
+	): string | null {
+		for (const t of w.tops ?? []) {
+			if (t.fault_block && t.fault_block.trim()) {
+				return t.fault_block.trim();
+			}
+		}
+		return null;
+	}
+
+	function resolveTopTagsAtDepth(
+		w: NonNullable<typeof projectData.stickPlotResult>['wells'][number] | undefined,
+		md: number | null,
+		zoneName: string | null
+	): { fault_block: string | null; pressure_system: string | null } {
+		const tops = w?.tops ?? [];
+		if (tops.length === 0) return { fault_block: null, pressure_system: null };
+		if (typeof md === 'number' && Number.isFinite(md)) {
+			const sorted = [...tops]
+				.filter((t) => Number.isFinite(t.depth))
+				.sort((a, b) => a.depth - b.depth);
+			let matched: (typeof tops)[number] | null = null;
+			for (const t of sorted) {
+				if (t.depth <= md + 1e-6) matched = t;
+				else break;
+			}
+			if (matched) {
+				return {
+					fault_block: matched.fault_block?.trim() || null,
+					pressure_system: matched.pressure_system?.trim() || null
+				};
+			}
+		}
+		if (zoneName) {
+			const zUp = zoneName.trim().toUpperCase();
+			const found = tops.find((t) => t.name.trim().toUpperCase() === zUp);
+			if (found) {
+				return {
+					fault_block: found.fault_block?.trim() || null,
+					pressure_system: found.pressure_system?.trim() || null
+				};
+			}
+		}
+		return { fault_block: null, pressure_system: null };
+	}
+
 	// Filtered & sorted wells
 	let orderedWells = $derived.by(() => {
 		const rawWells = projectData.stickPlotResult?.wells ?? [];
@@ -534,11 +602,39 @@
 				? new Set(projectData.selectedWellNames)
 				: null;
 
-		const filtered = allowedSet
-			? rawWells.filter((w) => allowedSet.has(w.well_name))
-			: [...rawWells];
+		const hasBlockSys =
+			workbench.selectedBlocks.length > 0 || workbench.selectedPressureSystems.length > 0;
+		const filtered = rawWells.filter((w) => {
+			if (allowedSet && !allowedSet.has(w.well_name)) return false;
+			if (hasBlockSys) {
+				const tops = w.tops ?? [];
+				const hasMatch = tops.some((t) =>
+					topMatchesBlockSystemFilter(
+						t,
+						workbench.selectedBlocks,
+						workbench.selectedPressureSystems
+					)
+				);
+				if (!hasMatch) return false;
+			}
+			return true;
+		});
 
 		const sortMode = workbench.stickPlotSortMode;
+		if (sortMode === 'fault-block') {
+			return [...filtered].sort((a, b) => {
+				const ba = getWellPrimaryBlock(a) ?? '\uffff';
+				const bb = getWellPrimaryBlock(b) ?? '\uffff';
+				if (ba !== bb) {
+					return ba.localeCompare(bb, undefined, { numeric: true, sensitivity: 'base' });
+				}
+				const ma = wellZoneMetrics.get(a.well_name);
+				const mb = wellZoneMetrics.get(b.well_name);
+				const tvdA = ma?.topTvd ?? a.top_reservoir_tvd;
+				const tvdB = mb?.topTvd ?? b.top_reservoir_tvd;
+				return tvdA - tvdB;
+			});
+		}
 		if (sortMode === 'crest-tvd') {
 			return [...filtered].sort((a, b) => {
 				const ma = wellZoneMetrics.get(a.well_name);
@@ -585,6 +681,38 @@
 		});
 	});
 
+	/** Contiguous Fault Block banner spans aligned to trackDomains (shown when any well has a fault_block). */
+	let faultBlockHeaderSpans = $derived.by(() => {
+		const hasAnyBlock = orderedWells.some((w) => getWellPrimaryBlock(w) !== null);
+		if (!hasAnyBlock || orderedWells.length === 0) return [];
+		const spans: Array<{
+			label: string;
+			isUnassigned: boolean;
+			leftPct: number;
+			widthPct: number;
+			wellCount: number;
+		}> = [];
+		for (let i = 0; i < orderedWells.length; i++) {
+			const rawBlk = getWellPrimaryBlock(orderedWells[i]);
+			const label = rawBlk ?? 'Unassigned';
+			const dom = trackDomains[i] ?? [0, 1];
+			const prev = spans[spans.length - 1];
+			if (prev && prev.label.toUpperCase() === label.toUpperCase()) {
+				prev.widthPct = Math.max(2, (dom[1] - prev.leftPct / 100) * 100);
+				prev.wellCount++;
+			} else {
+				spans.push({
+					label,
+					isUnassigned: rawBlk === null,
+					leftPct: dom[0] * 100,
+					widthPct: Math.max(2, (dom[1] - dom[0]) * 100),
+					wellCount: 1
+				});
+			}
+		}
+		return spans;
+	});
+
 	let minTrackWidth = $derived(workbench.stickPlotShowLogs ? 160 : 100);
 	let totalPlotMinWidth = $derived(Math.max(100, orderedWells.length * minTrackWidth));
 
@@ -601,7 +729,12 @@
 		workbench.stickPlotSortMode = 'custom';
 	}
 
-	function resolveEffectiveFwl(zoneFilter: string, wellZones: string[]): number | null {
+	function resolveEffectiveFwl(
+		zoneFilter: string,
+		wellZones: string[],
+		faultBlock?: string | null,
+		pressureSystem?: string | null
+	): number | null {
 		const sp = projectData.shfParams;
 		const fallback = Number.isFinite(sp.fwl) && sp.fwl > 0 ? Number(sp.fwl) : null;
 		if (!projectData.shfOptParams.solvePerZone) {
@@ -611,26 +744,54 @@
 		if (!fwlByZone || Object.keys(fwlByZone).length === 0) {
 			return fallback;
 		}
+		const fb = faultBlock?.trim() || '';
+		const ps = pressureSystem?.trim() || '';
+		const lookupKey = (key: string): number | null => {
+			if (fwlByZone[key] !== undefined && Number.isFinite(Number(fwlByZone[key]))) {
+				return Number(fwlByZone[key]);
+			}
+			const kUp = key.trim().toUpperCase();
+			for (const [k, v] of Object.entries(fwlByZone)) {
+				if (k.trim().toUpperCase() === kUp && Number.isFinite(Number(v))) {
+					return Number(v);
+				}
+			}
+			return null;
+		};
+		if (fb && ps) {
+			const hit = lookupKey(`${fb} · ${ps}`);
+			if (hit !== null) return hit;
+		}
 		if (zoneFilter !== 'ALL' && zoneFilter !== 'SELECTED') {
+			if (fb) {
+				const hitBlockZone = lookupKey(`${fb}::${zoneFilter}`) ?? lookupKey(`${fb} · ${zoneFilter}`);
+				if (hitBlockZone !== null) return hitBlockZone;
+			}
 			const grp = projectData.shfGroupForZone(zoneFilter);
 			if (grp && fwlByZone[grp.name] !== undefined) {
 				return Number(fwlByZone[grp.name]);
 			}
-			if (fwlByZone[zoneFilter] !== undefined) {
-				return Number(fwlByZone[zoneFilter]);
-			}
+			const hitDirect = lookupKey(zoneFilter);
+			if (hitDirect !== null) return hitDirect;
 		}
 		const seen = new Set<string>();
 		for (const z of wellZones) {
 			if (!z || z === 'ALL' || z === 'SELECTED' || seen.has(z)) continue;
 			seen.add(z);
+			if (fb) {
+				const hitBlockZone = lookupKey(`${fb}::${z}`) ?? lookupKey(`${fb} · ${z}`);
+				if (hitBlockZone !== null) return hitBlockZone;
+			}
 			const grp = projectData.shfGroupForZone(z);
 			if (grp && fwlByZone[grp.name] !== undefined) {
 				return Number(fwlByZone[grp.name]);
 			}
-			if (fwlByZone[z] !== undefined) {
-				return Number(fwlByZone[z]);
-			}
+			const hitDirect = lookupKey(z);
+			if (hitDirect !== null) return hitDirect;
+		}
+		if (ps) {
+			const hitPs = lookupKey(ps);
+			if (hitPs !== null) return hitPs;
 		}
 		return fallback;
 	}
@@ -843,6 +1004,8 @@
 		tvd: number | null;
 		md: number | null;
 		zone: string | null;
+		fault_block?: string | null;
+		pressure_system?: string | null;
 		bvo: number | null;
 		bvoh: number | null;
 		phit: number | null;
@@ -954,13 +1117,21 @@
 		);
 
 		const activeZone = workbench.stickPlotZoneFilter;
-		const fwl = resolveEffectiveFwl(activeZone !== 'ALL' ? activeZone : zn, [zn]);
+		const topTags = resolveTopTagsAtDepth(w, md, zn);
+		const fwl = resolveEffectiveFwl(
+			activeZone !== 'ALL' ? activeZone : zn,
+			[zn],
+			topTags.fault_block,
+			topTags.pressure_system
+		);
 
 		return {
 			well: w.well_name,
 			tvd: effTvd,
 			md,
 			zone: zn,
+			fault_block: topTags.fault_block,
+			pressure_system: topTags.pressure_system,
 			bvo,
 			bvoh,
 			phit,
@@ -1555,12 +1726,32 @@
 					const coveredUpper = new Set<string>();
 					const activeSysUp = activeShfSys.toUpperCase();
 
-					// 1. Always include custom multi-zone groups present in this well
+					// 1. Always include custom multi-zone groups present in this well (scoped by fault_block when tagged)
+					const wellZoneBlocks = new Map<string, Set<string>>();
+					for (const top of w.tops ?? []) {
+						const tu = top.name?.trim().toUpperCase();
+						const fb = top.fault_block?.trim().toUpperCase();
+						if (tu && fb) {
+							let bs = wellZoneBlocks.get(tu);
+							if (!bs) {
+								bs = new Set();
+								wellZoneBlocks.set(tu, bs);
+							}
+							bs.add(fb);
+						}
+					}
 					customGroups.forEach((grp, gIdx) => {
+						const grpFbUp = (grp.fault_block ?? '').trim().toUpperCase();
 						const presentMembers = grp.zones.filter((mz) => {
 							const mu = mz.trim().toUpperCase();
 							if (activeSet && !activeSet.has(mz)) return false;
 							if (globalSelectedZones && !globalSelectedZones.has(mz)) return false;
+							if (grpFbUp) {
+								const zBlocks = wellZoneBlocks.get(mu);
+								if (zBlocks && zBlocks.size > 0 && !zBlocks.has(grpFbUp)) {
+									return false;
+								}
+							}
 							return wellZoneStats.has(mu) || topZoneBounds.has(mu);
 						});
 						if (presentMembers.length > 0) {
@@ -2574,12 +2765,21 @@
 							if (typeof cd.tvd === 'number' && !isInspectionLocked) {
 								cursorTvd = cd.tvd;
 							}
-							const fwl = resolveEffectiveFwl(workbench.stickPlotZoneFilter, [cd.zone]);
+							const hoveredWellObj = orderedWells.find((w) => w.well_name === cd.well);
+							const hTags = resolveTopTagsAtDepth(hoveredWellObj, cd.md, cd.zone);
+							const fwl = resolveEffectiveFwl(
+								workbench.stickPlotZoneFilter,
+								[cd.zone],
+								hTags.fault_block,
+								hTags.pressure_system
+							);
 							hoverReadout = {
 								well: cd.well,
 								tvd: cd.tvd,
 								md: cd.md,
 								zone: cd.zone,
+								fault_block: hTags.fault_block,
+								pressure_system: hTags.pressure_system,
 								bvo: cd.bvo,
 								bvoh: cd.bvoh,
 								phit: cd.phit,
@@ -2680,6 +2880,9 @@
 					class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-0 pr-5 pl-1.5 text-[10.5px] font-medium text-[var(--text-primary)]"
 				>
 					<option value="crest-tvd">Crest → Flank (Top TVDSS)</option>
+					{#if projectData.allBlocks.length > 0}
+						<option value="fault-block">Group by Fault Block</option>
+					{/if}
 					<option value="chronological">Chronological (Well Date)</option>
 					<option value="project">Project Order</option>
 					<option value="custom">Custom Order (◀/▶)</option>
@@ -2859,6 +3062,28 @@
 	<!-- Scrollable Middle Region for Header Strip & Plot Canvas -->
 	<div class="flex min-h-0 flex-1 flex-col overflow-x-auto overflow-y-hidden">
 		<div style="min-width: {totalPlotMinWidth}px;" class="flex min-h-full flex-1 flex-col">
+			<!-- Optional Fault Block Grouping Banner Strip (aligned with Plotly subplot domains) -->
+			{#if faultBlockHeaderSpans.length > 0}
+				<div
+					style="padding-left: {plotAreaLeft}px; padding-right: {plotAreaRight}px;"
+					class="flex shrink-0 items-stretch border-b border-[var(--border-hairline)] bg-indigo-50/40 text-[9px] leading-tight"
+				>
+					<div class="relative flex h-5 w-full">
+						{#each faultBlockHeaderSpans as span, sIdx (`${span.label}-${sIdx}`)}
+							<div
+								style="left: {span.leftPct}%; width: {span.widthPct}%;"
+								title="Fault Block / Compartment: {span.label} ({span.wellCount} well{span.wellCount === 1 ? '' : 's'})"
+								class="absolute inset-y-0 flex items-center justify-center truncate border-x px-1 text-[8.5px] font-bold tracking-wide uppercase {span.isUnassigned
+									? 'border-slate-200 bg-slate-100/70 text-slate-500'
+									: 'border-indigo-200 bg-indigo-100/70 text-indigo-800'}"
+							>
+								<span class="truncate">{span.label}</span>
+							</div>
+						{/each}
+					</div>
+				</div>
+			{/if}
+
 			<!-- Per-Well Track Header Strip (aligned with Plotly subplot domains) -->
 			<div
 				style="padding-left: {plotAreaLeft}px; padding-right: {plotAreaRight}px;"
@@ -3199,6 +3424,26 @@
 														</span>
 													{/if}
 												</div>
+												{#if r.fault_block || r.pressure_system}
+													<div class="mb-0.5 flex flex-wrap gap-0.5 text-[6.5px]">
+														{#if r.fault_block}
+															<span
+																class="rounded-2xs truncate bg-indigo-50 px-1 py-0 font-semibold text-indigo-700"
+																title="Fault Block: {r.fault_block}"
+															>
+																{r.fault_block}
+															</span>
+														{/if}
+														{#if r.pressure_system}
+															<span
+																class="rounded-2xs truncate bg-teal-50 px-1 py-0 font-semibold text-teal-700"
+																title="Pressure System: {r.pressure_system}"
+															>
+																{r.pressure_system}
+															</span>
+														{/if}
+													</div>
+												{/if}
 
 												{#if r.statusText}
 													<!-- Muted Status when outside logged curves -->

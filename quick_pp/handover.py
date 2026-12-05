@@ -895,6 +895,12 @@ def _process_single_well_bundle(
                     "TVD": tvd_clean,
                     "TVDSS": _calc_tvdss(tvd_clean),
                     "DEPTH_UOM": w_uom,
+                    "FAULT_BLOCK": str(row.get("fault_block") or "")
+                    if pd.notna(row.get("fault_block"))
+                    else "",
+                    "PRESSURE_SYSTEM": str(row.get("pressure_system") or "")
+                    if pd.notna(row.get("pressure_system"))
+                    else "",
                 }
             )
 
@@ -1058,7 +1064,9 @@ def _process_single_well_bundle(
     # 3d. Collect Mud Gas Chromatograph Peaks (with interpolated TVD & TVDSS)
     mud_gas_rows: List[Dict[str, Any]] = []
     if not mud_gas_df.empty and "depth" in mud_gas_df.columns:
-        mg_mds = pd.to_numeric(mud_gas_df["depth"], errors="coerce").to_numpy(dtype=float)
+        mg_mds = pd.to_numeric(mud_gas_df["depth"], errors="coerce").to_numpy(
+            dtype=float
+        )
         mg_tvds = _interpolate_tvd(mg_mds, w_df, surveys_df)
 
         def _opt_mg(v: Any, nd: int = 4) -> Optional[float]:
@@ -2345,13 +2353,19 @@ def build_handover_archive_bytes(
                         master_sheets.extend(
                             [
                                 ("Static_Ressum_WZ", static_bundle.ressum_well_zone_df),
-                                ("Static_Ressum_RT", static_bundle.ressum_well_zone_rt_df),
+                                (
+                                    "Static_Ressum_RT",
+                                    static_bundle.ressum_well_zone_rt_df,
+                                ),
                                 ("SHF_Parameters", static_bundle.shf_table_df),
                             ]
                         )
                         if not static_bundle.upscaling_bias_qc_df.empty:
                             master_sheets.append(
-                                ("Upscaling_Bias_QC", static_bundle.upscaling_bias_qc_df)
+                                (
+                                    "Upscaling_Bias_QC",
+                                    static_bundle.upscaling_bias_qc_df,
+                                )
                             )
                     if dynamic_bundle is not None and profile == "full_handover":
                         master_sheets.extend(
@@ -2361,14 +2375,20 @@ def build_handover_archive_bytes(
                                 ("Fluid_Contacts_EQUIL", dynamic_bundle.equil_df),
                                 ("k_phi_Transforms", dynamic_bundle.k_phi_df),
                                 ("Rock_Compressibility", dynamic_bundle.rock_comp_df),
-                                ("kh_Reconciliation", dynamic_bundle.kh_reconciliation_df),
+                                (
+                                    "kh_Reconciliation",
+                                    dynamic_bundle.kh_reconciliation_df,
+                                ),
                             ]
                         )
                     if uncertainty_bundle is not None and profile == "full_handover":
                         master_sheets.extend(
                             [
                                 ("Uncertainty_Matrix", uncertainty_bundle.matrix_df),
-                                ("Low_Base_High_Scenarios", uncertainty_bundle.scenarios_df),
+                                (
+                                    "Low_Base_High_Scenarios",
+                                    uncertainty_bundle.scenarios_df,
+                                ),
                             ]
                         )
                     if validation_report is not None and profile == "full_handover":
@@ -2377,7 +2397,10 @@ def build_handover_archive_bytes(
                         )
                         if not validation_report.reconciliation_df.empty:
                             master_sheets.append(
-                                ("Static_Dynamic_Recon", validation_report.reconciliation_df)
+                                (
+                                    "Static_Dynamic_Recon",
+                                    validation_report.reconciliation_df,
+                                )
                             )
 
                     master_xlsx = build_styled_workbook_bytes(
@@ -2393,7 +2416,10 @@ def build_handover_archive_bytes(
                         )
 
                 # 2. Audience-specific Static Model Workbook
-                if profile in ("full_handover", "static_model") and static_bundle is not None:
+                if (
+                    profile in ("full_handover", "static_model")
+                    and static_bundle is not None
+                ):
                     static_xlsx = build_static_workbook_bytes(
                         ctx=deliv_ctx,
                         static_bundle=static_bundle,
@@ -2411,7 +2437,10 @@ def build_handover_archive_bytes(
                         )
 
                 # 3. Audience-specific Dynamic Model Workbook
-                if profile in ("full_handover", "dynamic_model") and dynamic_bundle is not None:
+                if (
+                    profile in ("full_handover", "dynamic_model")
+                    and dynamic_bundle is not None
+                ):
                     dynamic_xlsx = build_dynamic_workbook_bytes(
                         ctx=deliv_ctx,
                         dynamic_bundle=dynamic_bundle,
@@ -3097,6 +3126,29 @@ def import_handover_archive(
                         ),
                         tops_df.columns[3] if len(tops_df.columns) > 3 else "MD",
                     )
+                    fb_col = next(
+                        (
+                            c
+                            for c in tops_df.columns
+                            if c.upper()
+                            in ("FAULT_BLOCK", "FAULTBLOCK", "BLOCK", "COMPARTMENT")
+                        ),
+                        None,
+                    )
+                    ps_col = next(
+                        (
+                            c
+                            for c in tops_df.columns
+                            if c.upper()
+                            in (
+                                "PRESSURE_SYSTEM",
+                                "SYSTEM",
+                                "HYDRAULIC_SYSTEM",
+                                "RESERVOIR_SYSTEM",
+                            )
+                        ),
+                        None,
+                    )
                     for wn, group in tops_df.groupby(wn_col):
                         wn_str = str(wn).strip()
                         w_obj = imported_wells.get(wn_str) or (
@@ -3108,12 +3160,25 @@ def import_handover_archive(
                             t_list = []
                             for _, r in group.iterrows():
                                 if pd.notna(r[top_col]) and pd.notna(r[d_col]):
-                                    t_list.append(
-                                        {
-                                            "name": str(r[top_col]).strip(),
-                                            "depth": float(r[d_col]),
-                                        }
-                                    )
+                                    t_item: Dict[str, Any] = {
+                                        "name": str(r[top_col]).strip(),
+                                        "depth": float(r[d_col]),
+                                    }
+                                    if fb_col and pd.notna(r[fb_col]):
+                                        fb_s = str(r[fb_col]).strip()
+                                        if fb_s and fb_s.lower() not in (
+                                            "nan",
+                                            "none",
+                                        ):
+                                            t_item["fault_block"] = fb_s
+                                    if ps_col and pd.notna(r[ps_col]):
+                                        ps_s = str(r[ps_col]).strip()
+                                        if ps_s and ps_s.lower() not in (
+                                            "nan",
+                                            "none",
+                                        ):
+                                            t_item["pressure_system"] = ps_s
+                                    t_list.append(t_item)
                             if t_list:
                                 w_obj.add_formation_tops(
                                     t_list, replace=overwrite_existing_wells

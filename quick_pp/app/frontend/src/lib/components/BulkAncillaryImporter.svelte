@@ -76,7 +76,7 @@
 
   const DATA_TYPE_DESCRIPTIONS: Record<string, string> = {
     hole_sections: 'Map columns for Well Name (or select Target Well), Top MD, Bottom MD, Bit Size (in), Mud Type (WBM/OBM/SBM), Mud Weight (ppg), Mud Salinity (ppm), and Rmf.',
-    formation_tops: 'Map columns for Well Name (or select Target Well), Formation/Marker Name, and Measured Depth (MD).',
+    formation_tops: 'Map columns for Well Name (or select Target Well), Formation/Marker Name, Measured Depth (MD), and optional Fault Block & Pressure System.',
     fluid_contacts: 'Map columns for Well Name (or select Target Well), Contact Type (OWC/GOC/GWC/FWL), and Depth.',
     perforations: 'Map columns for Well Name (or select Target Well), Perforation Name, Top MD, Bottom MD, and Description.',
     mud_gas_peaks: 'Map columns for discrete mud-gas peaks/shows (e.g. transcribed from PDF mud logs): Peak Depth (MD), optional Bottom MD, TGAS, C1–C3 (required), plus optional IC4/NC4 or C4, IC5/NC5 or C5 (% auto-converted to ppm).',
@@ -103,7 +103,9 @@
       { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },
       { key: 'TOP_NAME', label: 'TOP_NAME — Formation / Marker Name *', required: true },
       { key: 'MD', label: 'MD — Measured Depth *', required: true },
-      { key: 'TVD', label: 'TVD — True Vertical Depth' }
+      { key: 'TVD', label: 'TVD — True Vertical Depth' },
+      { key: 'FAULT_BLOCK', label: 'FAULT_BLOCK — Fault Block / Compartment (optional)' },
+      { key: 'PRESSURE_SYSTEM', label: 'PRESSURE_SYSTEM — Pressure System (optional)' }
     ],
     fluid_contacts: [
       { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },

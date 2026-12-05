@@ -74,6 +74,23 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "tvd_m",
             "tvd_ft",
         ],
+        "FAULT_BLOCK": [
+            "fault_block",
+            "faultblock",
+            "block",
+            "compartment",
+            "compartment_block",
+            "segment",
+            "panel",
+        ],
+        "PRESSURE_SYSTEM": [
+            "pressure_system",
+            "pressuresystem",
+            "system",
+            "hydraulic_system",
+            "reservoir_system",
+            "sand_group",
+        ],
     },
     "surveys": {
         "WELL_NAME": ["well", "well_name", "wellname", "uwi", "wellbore", "well_id"],
@@ -1347,7 +1364,8 @@ def list_formation_tops_project(project_id: int, well_name: Optional[str] = None
             if well_name:
                 well = proj.get_well(well_name)
                 tops_df = well.get_formation_tops()
-                return {"tops": tops_df.to_dict(orient="records")}
+                clean_df = tops_df.astype(object).where(pd.notna(tops_df), None)
+                return {"tops": clean_df.to_dict(orient="records")}
 
             # aggregate across all wells
             all_rows = []
@@ -1356,7 +1374,8 @@ def list_formation_tops_project(project_id: int, well_name: Optional[str] = None
                     well = proj.get_well(wn)
                     df = well.get_formation_tops()
                     if not df.empty:
-                        for r in df.to_dict(orient="records"):
+                        clean_df = df.astype(object).where(pd.notna(df), None)
+                        for r in clean_df.to_dict(orient="records"):
                             r["well_name"] = wn
                             all_rows.append(r)
                 except Exception:
@@ -1405,7 +1424,15 @@ def add_formation_tops_project(
             well.add_formation_tops(tops, replace=replace_mode)
         invalidate_well_cache(project_id=project_id, well_name=str(target_well))
         return {
-            "created": [{"name": t.get("name"), "depth": t.get("depth")} for t in tops]
+            "created": [
+                {
+                    "name": t.get("name"),
+                    "depth": t.get("depth"),
+                    "fault_block": t.get("fault_block"),
+                    "pressure_system": t.get("pressure_system"),
+                }
+                for t in tops
+            ]
         }
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
@@ -1514,13 +1541,15 @@ def list_fluid_contacts_project(project_id: int, well_name: Optional[str] = None
             if well_name:
                 well = proj.get_well(well_name)
                 df = well.get_fluid_contacts()
-                return {"fluid_contacts": df.to_dict(orient="records")}
+                clean_df = df.astype(object).where(pd.notna(df), None)
+                return {"fluid_contacts": clean_df.to_dict(orient="records")}
             all_rows = []
             for wn in proj.get_well_names():
                 try:
                     well = proj.get_well(wn)
                     df = well.get_fluid_contacts()
-                    for r in df.to_dict(orient="records"):
+                    clean_df = df.astype(object).where(pd.notna(df), None)
+                    for r in clean_df.to_dict(orient="records"):
                         r["well_name"] = wn
                         all_rows.append(r)
                 except Exception:
@@ -3255,12 +3284,35 @@ def commit_ancillary_data(
                     md_col, md_unit = col_map.get(
                         "MD", col_map.get("TVD", ("depth", None))
                     )
+                    fb_col, _ = col_map.get("FAULT_BLOCK", ("fault_block", None))
+                    ps_col, _ = col_map.get(
+                        "PRESSURE_SYSTEM", ("pressure_system", None)
+                    )
                     tops_payload = []
                     for r in w_rows:
                         t_name = str(r.get(name_col, "")).strip()
                         d_val = _convert_ancillary_numeric(r.get(md_col), md_unit, "MD")
                         if t_name and d_val is not None:
-                            tops_payload.append({"name": t_name, "depth": d_val})
+                            fb_raw = (
+                                str(r.get(fb_col, "")).strip() if fb_col in r else ""
+                            )
+                            ps_raw = (
+                                str(r.get(ps_col, "")).strip() if ps_col in r else ""
+                            )
+                            tops_payload.append(
+                                {
+                                    "name": t_name,
+                                    "depth": d_val,
+                                    "fault_block": fb_raw
+                                    if fb_raw
+                                    and fb_raw.lower() not in ("nan", "none", "null")
+                                    else None,
+                                    "pressure_system": ps_raw
+                                    if ps_raw
+                                    and ps_raw.lower() not in ("nan", "none", "null")
+                                    else None,
+                                }
+                            )
                     if tops_payload:
                         well.add_formation_tops(tops_payload, replace=should_replace)
                         summary_by_well[wn] = len(tops_payload)

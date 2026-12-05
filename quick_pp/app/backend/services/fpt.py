@@ -114,6 +114,14 @@ class FPTAnalysisRequest(BaseModel):
 
     well_names: Optional[List[str]] = None
     zones: Optional[List[str]] = None
+    fault_blocks: Optional[List[str]] = Field(
+        None,
+        description="Optional fault block / compartment filter (matches point fault_block derived from formation tops)",
+    )
+    pressure_systems: Optional[List[str]] = Field(
+        None,
+        description="Optional pressure system filter (matches point pressure_system derived from formation tops)",
+    )
     active_zone: Optional[str] = None
     group_by_zone: bool = True
     group_by_well: bool = Field(
@@ -193,19 +201,60 @@ class FPTApplyContactsRequest(BaseModel):
         None,
         description="Optional pressure system / group label recorded in contact remarks",
     )
+    fault_block: Optional[str] = Field(
+        None,
+        description="Optional fault block / compartment tag stored on written fluid contacts",
+    )
 
 
 # ---------------------------------------------------------------------------
 # Data collection
 # ---------------------------------------------------------------------------
-def _zone_for_md(md: float, tops: List[Dict[str, Any]]) -> str:
-    zone = ""
+def _top_for_md(md: float, tops: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    matched: Optional[Dict[str, Any]] = None
     for t in tops:
         if t["depth"] <= md + 1e-6:
-            zone = t["name"]
+            matched = t
         else:
             break
-    return zone
+    return matched
+
+
+def _zone_for_md(md: float, tops: List[Dict[str, Any]]) -> str:
+    matched = _top_for_md(md, tops)
+    return matched["name"] if matched else ""
+
+
+def _resolve_fpt_point_top_attrs(
+    md: float,
+    resolved_zone: str,
+    tops: List[Dict[str, Any]],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve optional fault_block and pressure_system for an FPT point from formation tops."""
+    if not tops:
+        return None, None
+    try:
+        top_depths = [float(t["depth"]) for t in tops if t.get("depth") is not None]
+        target_md = float(md)
+        if top_depths:
+            med_t = float(np.median(top_depths))
+            if med_t > 0:
+                ratio = target_md / med_t
+                if 2.8 < ratio < 3.6:  # md in ft, tops in m
+                    target_md *= 0.3048
+                elif 0.27 < ratio < 0.35:  # md in m, tops in ft
+                    target_md /= 0.3048
+        matched = _top_for_md(target_md, tops)
+        if matched is not None:
+            return matched.get("fault_block"), matched.get("pressure_system")
+        if resolved_zone:
+            z_up = resolved_zone.strip().upper()
+            for t in tops:
+                if str(t.get("name") or "").strip().upper() == z_up:
+                    return t.get("fault_block"), t.get("pressure_system")
+    except Exception:
+        pass
+    return None, None
 
 
 def _resolve_fpt_point_zone(
@@ -315,7 +364,22 @@ def _collect_fpt_points(
                 tops_df = well.get_formation_tops()
                 tops = sorted(
                     [
-                        {"name": str(r["name"]).strip(), "depth": float(r["depth"])}
+                        {
+                            "name": str(r["name"]).strip(),
+                            "depth": float(r["depth"]),
+                            "fault_block": (
+                                str(r["fault_block"]).strip()
+                                if pd.notna(r.get("fault_block"))
+                                and str(r.get("fault_block") or "").strip()
+                                else None
+                            ),
+                            "pressure_system": (
+                                str(r["pressure_system"]).strip()
+                                if pd.notna(r.get("pressure_system"))
+                                and str(r.get("pressure_system") or "").strip()
+                                else None
+                            ),
+                        }
                         for _, r in tops_df.iterrows()
                         if pd.notna(r.get("depth")) and str(r.get("name") or "").strip()
                     ],
@@ -373,6 +437,7 @@ def _collect_fpt_points(
                 z_name, z_src = _resolve_fpt_point_zone(
                     md, row.get("zone"), well_df, tops
                 )
+                pt_fb, pt_ps = _resolve_fpt_point_top_attrs(md, z_name, tops)
                 points.append(
                     {
                         "id": int(row["test_id"]),
@@ -388,6 +453,8 @@ def _collect_fpt_points(
                         "test_quality": row.get("test_quality") or "VALID",
                         "zone": z_name,
                         "zone_source": z_src,
+                        "fault_block": pt_fb,
+                        "pressure_system": pt_ps,
                         "remarks": row.get("remarks") or "",
                     }
                 )
@@ -420,6 +487,12 @@ def fpt_list_points(
                 "n_missing_tvdss": sum(1 for p in pts if p["tvdss"] is None),
                 "wells": sorted({p["well_name"] for p in pts}),
                 "zones": sorted({p["zone"] for p in pts if p["zone"]}),
+                "fault_blocks": sorted(
+                    {p["fault_block"] for p in pts if p.get("fault_block")}
+                ),
+                "pressure_systems": sorted(
+                    {p["pressure_system"] for p in pts if p.get("pressure_system")}
+                ),
                 "units": {"pressure": "psi", "depth": "m"},
             }
         )
@@ -1037,6 +1110,41 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 return False
 
             pts = [p for p in pts if _matches_zone(p.get("zone") or "")]
+        if req.fault_blocks:
+            allowed_fb_up = {
+                str(b).strip().upper() for b in req.fault_blocks if b and str(b).strip()
+            }
+            if allowed_fb_up:
+                pts = [
+                    p
+                    for p in pts
+                    if (
+                        str(p.get("fault_block") or "").strip().upper() in allowed_fb_up
+                        or (
+                            not str(p.get("fault_block") or "").strip()
+                            and "UNASSIGNED" in allowed_fb_up
+                        )
+                    )
+                ]
+        if req.pressure_systems:
+            allowed_ps_up = {
+                str(s).strip().upper()
+                for s in req.pressure_systems
+                if s and str(s).strip()
+            }
+            if allowed_ps_up:
+                pts = [
+                    p
+                    for p in pts
+                    if (
+                        str(p.get("pressure_system") or "").strip().upper()
+                        in allowed_ps_up
+                        or (
+                            not str(p.get("pressure_system") or "").strip()
+                            and "UNASSIGNED" in allowed_ps_up
+                        )
+                    )
+                ]
         if not pts:
             raise ValueError(
                 "No formation pressure points found for the selected wells / zones."
@@ -1392,6 +1500,12 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 "active_zone": active,
                 "available_zones": available_zones,
                 "available_groups": available_groups,
+                "available_blocks": sorted(
+                    {p["fault_block"] for p in pts if p.get("fault_block")}
+                ),
+                "available_pressure_systems": sorted(
+                    {p["pressure_system"] for p in pts if p.get("pressure_system")}
+                ),
             }
         )
     except ValueError as e:
@@ -1507,6 +1621,11 @@ def fpt_apply_contacts(project_id: int, req: FPTApplyContactsRequest) -> Dict[st
                     if req.group_name and req.group_name.strip()
                     else "Formation Pressure Test gradient intersection"
                 )
+                fb_tag = (
+                    req.fault_block.strip()
+                    if req.fault_block and req.fault_block.strip()
+                    else None
+                )
                 for name, z in contacts.items():
                     if tvd_ok[0] <= z <= tvd_ok[-1]:
                         md_c = float(np.interp(z, tvd_ok, md_ok))
@@ -1524,6 +1643,7 @@ def fpt_apply_contacts(project_id: int, req: FPTApplyContactsRequest) -> Dict[st
                                         ),  # TVDss – the authoritative contact depth
                                         "zone": z_tag,
                                         "contact_type": name,
+                                        "fault_block": fb_tag,
                                         "source": "FPT Analysis",
                                         "remarks": remarks_str,
                                     }
@@ -1541,6 +1661,7 @@ def fpt_apply_contacts(project_id: int, req: FPTApplyContactsRequest) -> Dict[st
                                         z, 3
                                     ),  # TVDss – the authoritative contact depth
                                     "contact_type": name,
+                                    "fault_block": fb_tag,
                                     "source": "FPT Analysis",
                                     "remarks": remarks_str,
                                 }

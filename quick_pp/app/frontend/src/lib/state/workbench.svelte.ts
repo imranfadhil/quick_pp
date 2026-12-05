@@ -642,6 +642,8 @@ export interface AssumptionsRegister {
 
 export interface ZonalVolumetricSummary {
 	zone: string;
+	fault_block?: string | null;
+	pressure_system?: string | null;
 	well_count: number;
 	mean_gross: number;
 	mean_net_res: number;
@@ -696,6 +698,23 @@ export interface FieldVolumetricTotals {
 	saturation_method?: 'log_average' | 'shf';
 }
 
+export interface VolumetricRollupRow {
+	label: string;
+	well_count: number;
+	zone_count: number;
+	zones: string[];
+	mean_gross: number;
+	mean_net_pay: number;
+	ntg_pay: number;
+	mean_phie: number;
+	mean_sw: number;
+	mean_hcpt: number;
+	stoiip: { p90: number; p50: number; p10: number };
+	rec_oil: { p50: number };
+	giip: { p90: number; p50: number; p10: number };
+	rec_gas: { p50: number };
+}
+
 export interface MultiWellVolumetricResult {
 	project_id: number;
 	mode: 'area' | 'grv';
@@ -704,6 +723,8 @@ export interface MultiWellVolumetricResult {
 	well_summary: Array<{
 		well_name: string;
 		zone: string;
+		fault_block?: string | null;
+		pressure_system?: string | null;
 		flag?: 'ALL' | 'ROCK' | 'RES' | 'PAY';
 		top: number;
 		bottom: number;
@@ -731,6 +752,9 @@ export interface MultiWellVolumetricResult {
 		};
 	}>;
 	zonal_summary: ZonalVolumetricSummary[];
+	block_summary?: VolumetricRollupRow[];
+	pressure_system_summary?: VolumetricRollupRow[];
+	compartment_summary?: VolumetricRollupRow[];
 	field_totals: FieldVolumetricTotals;
 	contacts?: {
 		goc: number | null;
@@ -872,6 +896,8 @@ class WorkbenchState {
 	// Global depth & zone filter
 	depthFilter = $state<{ min: number; max: number } | null>(null);
 	selectedZones = $state<string[]>([]);
+	selectedBlocks = $state<string[]>([]);
+	selectedPressureSystems = $state<string[]>([]);
 
 	// Synchronized cursor & crossplot lasso brushing
 	cursorDepth = $state<number | null>(null);
@@ -992,7 +1018,9 @@ class WorkbenchState {
 	vshSandCutoff = $state<number>(0.2);
 
 	// Multi-well QAQC distribution & visualization controls
-	mwQaqcGroupBy = $state<'well' | 'zone' | 'well_zone'>('well');
+	mwQaqcGroupBy = $state<
+		'well' | 'zone' | 'well_zone' | 'fault_block' | 'pressure_system' | 'block_system'
+	>('well');
 	mwQaqcPlotType = $state<'box' | 'violin' | 'histogram' | 'cdf' | 'nphi-rhob'>('box');
 	mwQaqcCompareMode = $state<'none' | 'norm' | 'corr'>('norm');
 	mwQaqcExcludeBadhole = $state<boolean>(false);
@@ -1000,7 +1028,7 @@ class WorkbenchState {
 
 	// Multi-well Center Pane view ('logs' | 'stick-plot') & Stick Plot controls
 	centerPaneMultiWellView = $state<'logs' | 'stick-plot'>('logs');
-	stickPlotSortMode = $state<'project' | 'crest-tvd' | 'chronological' | 'custom'>('crest-tvd');
+	stickPlotSortMode = $state<'project' | 'crest-tvd' | 'chronological' | 'fault-block' | 'custom'>('crest-tvd');
 	stickPlotCustomOrder = $state<string[]>([]);
 	stickPlotZoneFilter = $state<string>('ALL');
 	stickPlotShowPhit = $state<boolean>(false);
@@ -1704,6 +1732,8 @@ class WorkbenchState {
 	clearFilters() {
 		this.depthFilter = null;
 		this.selectedZones = [];
+		this.selectedBlocks = [];
+		this.selectedPressureSystems = [];
 		this.brushedDepthIndices = new Set();
 		this.useBrushedCalculationFilter = false;
 	}

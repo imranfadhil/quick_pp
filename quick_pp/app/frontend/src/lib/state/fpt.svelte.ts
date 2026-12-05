@@ -6,10 +6,12 @@
  * Module settings (units, regression method, manual gradient overrides) are stored in
  * `projects.config_data.module_params.fpt[zoneKey]`.
  */
-import { getJson, patchJson, postJson } from '$lib/api/client';
+import { getJson, patchJson, postJson, saveAncillaryItems } from '$lib/api/client';
 import { METERS_PER_FOOT, type DepthUnit } from '$lib/utils/depthUnits';
+import { deriveCompartmentGroupsFromTops } from '$lib/utils/zoneFilter';
 import { appStatus } from './status.svelte';
 import { projectData } from './projectData.svelte';
+import { wellData } from './wellData.svelte';
 import {
 	zoneSelectionLabel
 } from './projectParams.svelte';
@@ -92,6 +94,8 @@ export interface FptPoint {
 	zone: string;
 	zone_group?: string;
 	zone_source: 'stored' | 'well_logs' | 'tops' | 'missing';
+	fault_block?: string | null;
+	pressure_system?: string | null;
 	remarks: string;
 	tvdss_display: number | null;
 	pressure_display: number;
@@ -175,6 +179,8 @@ export interface FptResult {
 	active_zone?: string | null;
 	available_zones?: string[];
 	available_groups?: string[];
+	available_blocks?: string[];
+	available_pressure_systems?: string[];
 }
 
 export interface FptOverride {
@@ -238,7 +244,7 @@ class FptState {
 	result = $state<FptResult | null>(null);
 	pointEdits = $state<Record<string, PointEdit>>({});
 	selectedIds = $state<number[]>([]);
-	colorBy = $state<'fluid' | 'well' | 'zone' | 'group'>('fluid');
+	colorBy = $state<'fluid' | 'well' | 'zone' | 'group' | 'block' | 'system'>('fluid');
 
 	// Status
 	isLoading = $state<boolean>(false);
@@ -264,6 +270,8 @@ class FptState {
 			? this.result.available_groups
 			: (this.result?.available_zones ?? [])
 	);
+	availableBlocks = $derived(this.result?.available_blocks ?? []);
+	availablePressureSystems = $derived(this.result?.available_pressure_systems ?? []);
 	hasCustomGroups = $derived(this.zoneGroups.some((g) => g.zones.length > 0));
 
 	private findKeyCI<T>(rec: Record<string, T>, key: string): string | undefined {
@@ -481,6 +489,122 @@ class FptState {
 		this.zoneGroups = [];
 		this.activeZone = 'ALL';
 		if (this.colorBy === 'group') this.colorBy = 'fluid';
+	}
+
+	importZoneGroupsFromTops(mode: 'block_system' | 'system' | 'block' = 'block_system'): number {
+		const scopeWells = this.scopeWells();
+		const targetWells = scopeWells
+			? projectData.wells.filter((w) => scopeWells.includes(w.name))
+			: projectData.wells;
+		const derived = deriveCompartmentGroupsFromTops(targetWells, {
+			mode,
+			selectedBlocks: this.useZoneFilter ? workbench.selectedBlocks : [],
+			selectedPressureSystems: this.useZoneFilter ? workbench.selectedPressureSystems : []
+		});
+		if (derived.length === 0) {
+			appStatus.warn('No formation tops with Fault Block or Pressure System tags found.');
+			return 0;
+		}
+		const now = Date.now().toString(36);
+		this.zoneGroups = derived.map((g, idx) => ({
+			id: `fpt_tops_${now}_${idx}`,
+			name: g.name,
+			zones: g.zones,
+			...(g.wells.length === 1 && this.groupByWell ? { well_name: g.wells[0] } : {})
+		}));
+		this.groupZones = true;
+		this.activeZone = 'ALL';
+		appStatus.success(`Populated ${derived.length} pressure system(s) from Formation Tops.`);
+		return derived.length;
+	}
+
+	/** Write current FPT pressure-system group names back onto matching formation tops' `pressure_system`. */
+	async syncZoneGroupsToTops(): Promise<number> {
+		const pid = workbench.projectId;
+		if (!pid) return 0;
+		const activeGroups = this.zoneGroups.filter((g) => g.name.trim() && g.zones.length > 0);
+		if (activeGroups.length === 0) {
+			appStatus.warn('Define at least one FPT pressure group before syncing to Tops.');
+			return 0;
+		}
+		this.isSaving = true;
+		let updatedWells = 0;
+		try {
+			const scopeWells = this.scopeWells();
+			const targetWells = scopeWells
+				? projectData.wells.filter((w) => scopeWells.includes(w.name))
+				: projectData.wells;
+
+			for (const w of targetWells) {
+				const tops = w.formation_tops ?? [];
+				if (tops.length === 0) continue;
+				let changed = false;
+				const nextTops = tops
+					.filter((t) => t.name && typeof t.depth === 'number' && Number.isFinite(t.depth))
+					.map((t) => {
+						const tUp = t.name.trim().toUpperCase();
+						const match = activeGroups.find(
+							(g) =>
+								(!g.well_name || g.well_name === w.name) &&
+								g.zones.some((z) => z.trim().toUpperCase() === tUp)
+						);
+						if (!match) {
+							return {
+								name: t.name,
+								depth: Number(t.depth),
+								fault_block: t.fault_block ?? null,
+								pressure_system: t.pressure_system ?? null
+							};
+						}
+						// If group name is "Block · System", preserve Block and write System part; else write full group name
+						let nextFb = t.fault_block ?? null;
+						let nextPs = match.name.trim();
+						if (nextPs.includes(' · ')) {
+							const [fbPart, psPart] = nextPs.split(' · ', 2).map((s) => s.trim());
+							if (fbPart && psPart) {
+								if (!nextFb) nextFb = fbPart;
+								nextPs = psPart;
+							}
+						}
+						if (nextFb !== (t.fault_block ?? null) || nextPs !== (t.pressure_system ?? null)) {
+							changed = true;
+						}
+						return {
+							name: t.name,
+							depth: Number(t.depth),
+							fault_block: nextFb,
+							pressure_system: nextPs
+						};
+					});
+
+				if (changed && nextTops.length > 0) {
+					await saveAncillaryItems(pid, w.name, 'formation_tops', 'tops', nextTops);
+					projectData.syncWellTopsInSummary(w.name, nextTops);
+					if (workbench.wellId === w.name) {
+						wellData.tops = nextTops.map((t, i) => ({
+							id: `top-${i}-${t.name}`,
+							...t
+						}));
+					}
+					updatedWells++;
+				}
+			}
+
+			if (updatedWells > 0) {
+				this.statusMsg = `Synced pressure systems to Formation Tops for ${updatedWells} well(s) ✓`;
+				appStatus.success(this.statusMsg);
+				if (projectData.stickPlotResult) void projectData.loadStickPlot(true);
+				await this.analyze();
+			} else {
+				appStatus.info('Formation Tops already match the current FPT pressure systems.');
+			}
+			return updatedWells;
+		} catch (e: any) {
+			this.error = e?.message || 'Failed to sync FPT groups to Formation Tops';
+			return 0;
+		} finally {
+			this.isSaving = false;
+		}
 	}
 
 	buildZoneGroupsPayload(): Array<{
@@ -1060,6 +1184,14 @@ class FptState {
 			const body: Record<string, any> = {
 				well_names: this.scopeWells(),
 				zones: this.scopeZones(),
+				fault_blocks:
+					this.useZoneFilter && workbench.selectedBlocks.length > 0
+						? [...workbench.selectedBlocks]
+						: null,
+				pressure_systems:
+					this.useZoneFilter && workbench.selectedPressureSystems.length > 0
+						? [...workbench.selectedPressureSystems]
+						: null,
 				active_zone: this.activeZone !== 'ALL' ? this.activeZone : null,
 				group_by_zone: this.groupZones,
 				group_by_well: this.groupByWell,
@@ -1273,12 +1405,19 @@ class FptState {
 					}
 					if (!Object.keys(contacts).length) continue;
 					const members = this.memberZonesOf(gName);
+					const gPts = (this.result?.points ?? []).filter(
+						(p) => (p.zone_group || p.zone || '').trim().toUpperCase() === gName.trim().toUpperCase()
+					);
+					const gBlocks = [...new Set(gPts.map((p) => (p.fault_block ?? '').trim()).filter(Boolean))];
+					const gBlockTag = gBlocks.length === 1 ? gBlocks[0] : null;
+					const gWells = [...new Set(gPts.map((p) => p.well_name).filter(Boolean))];
 					const res = await postJson<any>(`${base}/apply-contacts`, {
 						contacts,
-						well_names: this.scopeWells(),
+						well_names: gBlockTag && gWells.length > 0 ? gWells : this.scopeWells(),
 						owc_name: owcName,
 						zones: members.length > 0 ? members : null,
-						group_name: gName
+						group_name: gName,
+						fault_block: gBlockTag
 					});
 					nCompartments++;
 					for (const w of res.wells ?? []) {
@@ -1300,12 +1439,22 @@ class FptState {
 			}
 			if (!Object.keys(contacts).length) return;
 			const members = targetZone && targetZone !== 'ALL' ? this.memberZonesOf(targetZone) : [];
+			const scopedPts = (this.result?.points ?? []).filter((p) => {
+				if (!targetZone || targetZone === 'ALL') return true;
+				return (p.zone_group || p.zone || '').trim().toUpperCase() === targetZone.trim().toUpperCase();
+			});
+			const scopedBlocks = [
+				...new Set(scopedPts.map((p) => (p.fault_block ?? '').trim()).filter(Boolean))
+			];
+			const scopedBlockTag = scopedBlocks.length === 1 ? scopedBlocks[0] : null;
+			const scopedWells = [...new Set(scopedPts.map((p) => p.well_name).filter(Boolean))];
 			const res = await postJson<any>(`${base}/apply-contacts`, {
 				contacts,
-				well_names: this.scopeWells(),
+				well_names: scopedBlockTag && scopedWells.length > 0 ? scopedWells : this.scopeWells(),
 				owc_name: owcName,
 				zones: members.length > 0 ? members : null,
-				group_name: targetZone && targetZone !== 'ALL' ? targetZone : null
+				group_name: targetZone && targetZone !== 'ALL' ? targetZone : null,
+				fault_block: scopedBlockTag
 			});
 			const skipped = (res.wells ?? []).filter((w: any) => !Object.keys(w.written ?? {}).length);
 			const scopeNote = members.length > 0 ? ` (${members.join(', ')})` : '';

@@ -106,9 +106,7 @@ def _make_synthetic_two_system_df() -> pd.DataFrame:
 
 def test_optimize_fwl_with_zone_groups():
     df = _make_synthetic_two_system_df()
-    zone_groups = [
-        {"name": "Upper Sand", "zones": ["Z1", "Z2"], "fluid_system": "oil"}
-    ]
+    zone_groups = [{"name": "Upper Sand", "zones": ["Z1", "Z2"], "fluid_system": "oil"}]
     res = optimize_fwl(
         df=df,
         depth_col="TVD",
@@ -199,7 +197,9 @@ def test_extract_fluid_contacts_brackets_across_grouped_zones():
         df=df,
         fluid_system="oil",
         fwl_dict={"Upper Sand": 1026.0},
-        zone_groups=[{"name": "Upper Sand", "zones": ["Z1", "Z2"], "fluid_system": "oil"}],
+        zone_groups=[
+            {"name": "Upper Sand", "zones": ["Z1", "Z2"], "fluid_system": "oil"}
+        ],
     )
 
     assert not contacts.empty
@@ -243,7 +243,14 @@ def test_effective_3phase_ghc_continuity_and_stacking():
     gw, goil, ggas = 1.05, 0.78, 0.15
     depths = np.array([1000.0, 1050.0, 1075.0])
     ghc_eff, ift_eff = effective_3phase_ghc_and_ift(
-        depths, fwl=fwl, goc=goc, gw=gw, goil=goil, ggas=ggas, ift_oil=30.0, ift_gas=70.0
+        depths,
+        fwl=fwl,
+        goc=goc,
+        gw=gw,
+        goil=goil,
+        ggas=ggas,
+        ift_oil=30.0,
+        ift_gas=70.0,
     )
     # Oil leg (z >= goc): exact oil properties
     assert ghc_eff[1] == pytest.approx(goil, abs=1e-6)
@@ -263,7 +270,14 @@ def test_3phase_goc_contacts_and_per_system_mdt_tolerance():
     depths = np.arange(1000.0, 1080.0, 1.0)
     fwl_true, goc_true = 1060.0, 1025.0
     ghc_eff, ift_eff = effective_3phase_ghc_and_ift(
-        depths, fwl=fwl_true, goc=goc_true, gw=1.05, goil=0.78, ggas=0.15, ift_oil=30.0, ift_gas=70.0
+        depths,
+        fwl=fwl_true,
+        goc=goc_true,
+        gw=1.05,
+        goil=0.78,
+        ggas=0.15,
+        ift_oil=30.0,
+        ift_gas=70.0,
     )
     sw = predict_sw_shm(
         df=None,
@@ -330,3 +344,124 @@ def test_3phase_goc_contacts_and_per_system_mdt_tolerance():
     assert {"GUT", "GDT", "GOC", "OUT", "ODT", "OWC", "WUT", "FWL"}.issubset(ctypes)
     goc_ext = float(contacts[contacts["contact_type"] == "GOC"]["depth"].iloc[0])
     assert goc_ext == pytest.approx(goc_true, abs=1.0)
+
+
+def test_optimize_fwl_separates_same_zone_across_fault_blocks():
+    """Verify same stratigraphic zone name ('Sand-A') in two different fault blocks solves
+    two independent FWLs and preserves composite block::zone keys without collision."""
+    from quick_pp.app.backend.services.workspace import (
+        ShfZoneGroupSpec,
+        _expand_shf_zone_group_maps,
+        _lookup_shf_compartment_value,
+    )
+
+    shm_params = {"a": 0.25, "b": 0.55}
+    rows = []
+    for wn, fb, fwl_true, d0, d1 in (
+        ("WELL-N", "Block-North", 1045.0, 1000.0, 1070.0),
+        ("WELL-S", "Block-South", 1125.0, 1070.0, 1150.0),
+    ):
+        depths = np.arange(d0, d1, 1.0)
+        sw = predict_sw_shm(
+            df=None,
+            fwl=fwl_true,
+            model="leverett_j",
+            shm_params=shm_params,
+            depth=depths,
+            phit=np.full(len(depths), 0.22),
+            perm=np.full(len(depths), 120.0),
+            ift=30.0,
+            theta=30.0,
+            gw=1.05,
+            ghc=0.78,
+            unit="metric",
+            clip=True,
+        )
+        for d, s in zip(depths, sw, strict=True):
+            rows.append(
+                {
+                    "WELL_NAME": wn,
+                    "DEPTH": float(d),
+                    "TVD": float(d),
+                    "TVDSS": float(d),
+                    "ZONES": "Sand-A",
+                    "FAULT_BLOCK": fb,
+                    "PRESSURE_SYSTEM": "Upper-Sys",
+                    "PHIT": 0.22,
+                    "PERM": 120.0,
+                    "VSH": 0.08,
+                    "VSHALE": 0.08,
+                    "SWT": float(s),
+                    "SW": float(s),
+                    "ROCK_FLAG": 1,
+                }
+            )
+    df = pd.DataFrame(rows)
+
+    res = optimize_fwl(
+        df=df,
+        depth_col="TVD",
+        sw_col="SWT",
+        model="leverett_j",
+        shm_params=shm_params,
+        ift=30.0,
+        theta=30.0,
+        gw=1.05,
+        ghc=0.78,
+        solve_per_zone=True,
+        zone_groups=[
+            {
+                "name": "Block-North · Upper-Sys",
+                "zones": ["Sand-A"],
+                "fault_block": "Block-North",
+                "pressure_system": "Upper-Sys",
+            },
+            {
+                "name": "Block-South · Upper-Sys",
+                "zones": ["Sand-A"],
+                "fault_block": "Block-South",
+                "pressure_system": "Upper-Sys",
+            },
+        ],
+        unit="metric",
+    )
+
+    zm = res["zone_metrics"]
+    assert len(zm) == 2
+    north_row = zm[zm["fault_block"] == "Block-North"].iloc[0]
+    south_row = zm[zm["fault_block"] == "Block-South"].iloc[0]
+    assert north_row["fwl"] == pytest.approx(1045.0, abs=2.5)
+    assert south_row["fwl"] == pytest.approx(1125.0, abs=2.5)
+    assert res["fwl_by_zone"]["Block-North::Sand-A"] == pytest.approx(1045.0, abs=2.5)
+    assert res["fwl_by_zone"]["Block-South::Sand-A"] == pytest.approx(1125.0, abs=2.5)
+
+    # Also verify _expand_shf_zone_group_maps + _lookup_shf_compartment_value keep them distinct
+    fwl_map, _, _ = _expand_shf_zone_group_maps(
+        fwl_by_zone={
+            "Block-North · Upper-Sys": 1045.0,
+            "Block-South · Upper-Sys": 1125.0,
+        },
+        fluid_system_by_zone=None,
+        zone_groups=[
+            ShfZoneGroupSpec(
+                name="Block-North · Upper-Sys",
+                zones=["Sand-A"],
+                fault_block="Block-North",
+                pressure_system="Upper-Sys",
+            ),
+            ShfZoneGroupSpec(
+                name="Block-South · Upper-Sys",
+                zones=["Sand-A"],
+                fault_block="Block-South",
+                pressure_system="Upper-Sys",
+            ),
+        ],
+    )
+    assert (
+        _lookup_shf_compartment_value(fwl_map, "Sand-A", "Block-North", "Upper-Sys")
+        == 1045.0
+    )
+    assert (
+        _lookup_shf_compartment_value(fwl_map, "Sand-A", "Block-South", "Upper-Sys")
+        == 1125.0
+    )
