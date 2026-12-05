@@ -66,7 +66,19 @@
 		lookupMudGasAtCursorDepth,
 		type MudGasTrackMode
 	} from '$lib/utils/mudGasLogTrack';
+	import { RotateCcw } from '@lucide/svelte';
 	import WellPlotExportPanel from './WellPlotExportPanel.svelte';
+	import WellPlotLayersPanel from './WellPlotLayersPanel.svelte';
+	import {
+		DEFAULT_LAYER_VALUES,
+		PINNED_LAYERS_STORAGE_KEY,
+		WELL_PLOT_PRESETS,
+		getContextLayerIds,
+		parsePinnedLayers,
+		togglePinnedLayer,
+		type WellPlotLayerId,
+		type WellPlotPresetId
+	} from '$lib/utils/wellPlotLayers';
 	import quickPpLogo from '$lib/assets/logo.png';
 	import { authState } from '$lib/state/auth.svelte';
 	import {
@@ -366,6 +378,8 @@
 	let showToc = $state(true);
 	let showFluidInPore = $state(true);
 	let showEnvCorrections = $state(true);
+	let showHcCorrection = $state(true);
+	let showLogBlocking = $state(true);
 	let showMobility = $state(true);
 	let showFptTrack = $state(true);
 	let fptTrackMode = $state<FptTrackMode>('excess');
@@ -792,6 +806,17 @@
 	let showEnhancedOverlay = $state(true);
 	let enhancedOverlayActive = $derived(hasEnhancedLogs && showEnhancedOverlay);
 
+	let hasHcCorrection = $derived(
+		workbench.lithoParams.enableHcCorrection && hasCurveData(['NPHI_HC', 'RHOB_HC'])
+	);
+	let hcCorrectionActive = $derived(hasHcCorrection && showHcCorrection);
+
+	let hasLogBlocking = $derived(
+		hasCurveData(['PHIT_BLK', `${activeModelSat.sw}_BLK`]) ||
+			hasCurveData(['PERM_BLK'], (v) => v > 0)
+	);
+	let logBlockingActive = $derived(hasLogBlocking && showLogBlocking);
+
 	let tsOverlayActive = $derived(workbench.tsParams.enabled && showTsOverlay && hasTsComputed);
 	let mobilityData = $derived.by(() =>
 		buildMobilityPoints(wellData.pressureTests, (depth) =>
@@ -819,6 +844,156 @@
 				return wellData.isDepthInActiveFilter(tvdssToMd(c.depth));
 			})
 	);
+
+	// User-pinnable quick toggles (persisted in localStorage) + categorized Layers popover bindings
+	let pinnedLayers = $state<WellPlotLayerId[]>(
+		browser ? parsePinnedLayers(window.localStorage.getItem(PINNED_LAYERS_STORAGE_KEY)) : []
+	);
+
+	function persistPinnedLayers(next: WellPlotLayerId[]) {
+		pinnedLayers = next;
+		if (browser) {
+			try {
+				window.localStorage.setItem(PINNED_LAYERS_STORAGE_KEY, JSON.stringify(next));
+			} catch {
+				// Ignore storage quota or privacy-mode errors
+			}
+		}
+	}
+
+	function handleTogglePin(id: WellPlotLayerId): { limitReached: boolean } {
+		const res = togglePinnedLayer(pinnedLayers, id);
+		if (!res.limitReached) {
+			persistPinnedLayers(res.pinned);
+		}
+		return { limitReached: res.limitReached };
+	}
+
+	function handleClearPins() {
+		persistPinnedLayers([]);
+	}
+
+	let layerAvailable = $derived<Record<WellPlotLayerId, boolean>>({
+		dualDepth: hasTvdss,
+		fptTrack: hasFptInActiveZone || (fptOverlayScope === 'field' && fptOverlayLoading),
+		mudGasTrack: hasAnyMudGas,
+		sp: hasSp,
+		spectralGr: hasSpectralGr,
+		dtc: hasDtc,
+		fluidInPore: hasFluidToggle,
+		toc: hasTocCurves,
+		mobility: mobilityData.points.length > 0 || mobilityData.outsideRange > 0,
+		envCorr: hasEnvCorrections,
+		hcCorr: hasHcCorrection,
+		enhancedLogs: hasEnhancedLogs,
+		logBlocking: hasLogBlocking,
+		tsOverlay: workbench.tsParams.enabled && hasTsComputed,
+		contacts: hasContactsInActiveZone,
+		fptContacts: hasFptContactsInActiveZone
+	});
+
+	let layerValues = $derived<Record<WellPlotLayerId, boolean>>({
+		dualDepth: showTvdssTrack,
+		fptTrack: showFptTrack,
+		mudGasTrack: showMudGasTrack,
+		sp: showSp,
+		spectralGr: showSpectralGr,
+		dtc: showDtc,
+		fluidInPore: showFluidInPore,
+		toc: showToc,
+		mobility: showMobility,
+		envCorr: showEnvCorrections,
+		hcCorr: showHcCorrection,
+		enhancedLogs: showEnhancedOverlay,
+		logBlocking: showLogBlocking,
+		tsOverlay: showTsOverlay,
+		contacts: workbench.logShowContacts,
+		fptContacts: showFptContacts
+	});
+
+	let contextLayerIds = $derived(
+		getContextLayerIds(workbench.scope, workbench.singleWellStep, workbench.multiWellStep)
+	);
+
+	function setPlotLayer(id: WellPlotLayerId, next: boolean) {
+		switch (id) {
+			case 'dualDepth':
+				showTvdssTrack = next;
+				break;
+			case 'fptTrack':
+				showFptTrack = next;
+				break;
+			case 'mudGasTrack':
+				showMudGasTrack = next;
+				break;
+			case 'sp':
+				showSp = next;
+				break;
+			case 'spectralGr':
+				showSpectralGr = next;
+				break;
+			case 'dtc':
+				showDtc = next;
+				break;
+			case 'fluidInPore':
+				showFluidInPore = next;
+				break;
+			case 'toc':
+				showToc = next;
+				break;
+			case 'mobility':
+				showMobility = next;
+				break;
+			case 'envCorr':
+				showEnvCorrections = next;
+				break;
+			case 'hcCorr':
+				showHcCorrection = next;
+				break;
+			case 'enhancedLogs':
+				showEnhancedOverlay = next;
+				break;
+			case 'logBlocking':
+				showLogBlocking = next;
+				break;
+			case 'tsOverlay':
+				showTsOverlay = next;
+				break;
+			case 'contacts':
+				workbench.logShowContacts = next;
+				break;
+			case 'fptContacts':
+				showFptContacts = next;
+				break;
+		}
+	}
+
+	function togglePlotLayer(id: WellPlotLayerId) {
+		setPlotLayer(id, !layerValues[id]);
+	}
+
+	function applyLayerPreset(presetId: WellPlotPresetId) {
+		const preset = WELL_PLOT_PRESETS.find((p) => p.id === presetId);
+		if (!preset) return;
+		for (const [id, val] of Object.entries(preset.values) as [WellPlotLayerId, boolean][]) {
+			if (layerAvailable[id]) {
+				setPlotLayer(id, val);
+			}
+		}
+	}
+
+	function resetAllLayers() {
+		for (const [id, val] of Object.entries(DEFAULT_LAYER_VALUES) as [WellPlotLayerId, boolean][]) {
+			setPlotLayer(id, val);
+		}
+	}
+
+	function handleSetFptScope(scope: 'well' | 'field', showTrack?: boolean) {
+		fptOverlayScope = scope;
+		if (showTrack !== undefined) {
+			showFptTrack = showTrack;
+		}
+	}
 
 	// Interactive Depth Interval Selection state (Well Plot -> Crossplot brushing)
 	let intervalSelectMode = $state<boolean>(false);
@@ -2515,7 +2690,7 @@
 				hovertemplate: `${activeDtcMnem}: %{customdata:.1f} µs/ft<extra></extra>`
 			});
 		}
-		if (workbench.lithoParams.enableHcCorrection) {
+		if (hcCorrectionActive) {
 			const nphiHc = pick('NPHI_HC');
 			const rhobHc = pick('RHOB_HC');
 			if (nphiHc.some((v) => v !== null)) {
@@ -2927,21 +3102,23 @@
 		}
 
 		// Upscaled blocked porosity & P10/P90 uncertainty on Track 5 (true v/v)
-		const phitBlk = pick('PHIT_BLK');
-		if (phitBlk.some((v) => v !== null)) {
-			const phitBlkDec = decimateSvg(phitBlk);
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: 'PHIT_BLK',
-				x: poroTrackX(phitBlkDec),
-				customdata: phitBlkDec,
-				y: svgDepth,
-				xaxis: 'x5',
-				yaxis: 'y',
-				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
-				hovertemplate: 'PHIT_BLK: %{customdata:.3f} v/v<extra></extra>'
-			});
+		if (logBlockingActive) {
+			const phitBlk = pick('PHIT_BLK');
+			if (phitBlk.some((v) => v !== null)) {
+				const phitBlkDec = decimateSvg(phitBlk);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PHIT_BLK',
+					x: poroTrackX(phitBlkDec),
+					customdata: phitBlkDec,
+					y: svgDepth,
+					xaxis: 'x5',
+					yaxis: 'y',
+					line: { color: '#0F172A', width: 1.5, shape: 'hv' },
+					hovertemplate: 'PHIT_BLK: %{customdata:.3f} v/v<extra></extra>'
+				});
+			}
 		}
 		const phitP10 = pick('PHIT_P10');
 		const phitP90 = pick('PHIT_P90');
@@ -3106,20 +3283,22 @@
 				hovertemplate: 'PERM P90: %{x:.2f} mD<extra></extra>'
 			});
 		}
-		const permBlk = pick('PERM_BLK');
-		if (permBlk.some((v) => v !== null && v > 0)) {
-			const permBlkDec = decimateSvg(permBlk);
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: 'PERM_BLK',
-				x: permBlkDec.map((v) => (v !== null && v > 0 ? v : null)),
-				y: svgDepth,
-				xaxis: 'x6',
-				yaxis: 'y',
-				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
-				hovertemplate: 'PERM_BLK: %{x:.2f} mD<extra></extra>'
-			});
+		if (logBlockingActive) {
+			const permBlk = pick('PERM_BLK');
+			if (permBlk.some((v) => v !== null && v > 0)) {
+				const permBlkDec = decimateSvg(permBlk);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PERM_BLK',
+					x: permBlkDec.map((v) => (v !== null && v > 0 ? v : null)),
+					y: svgDepth,
+					xaxis: 'x6',
+					yaxis: 'y',
+					line: { color: '#0F172A', width: 1.5, shape: 'hv' },
+					hovertemplate: 'PERM_BLK: %{x:.2f} mD<extra></extra>'
+				});
+			}
 		}
 		if (cpermX.length > 0) {
 			cpermTraceIdx = traces.length;
@@ -3446,20 +3625,22 @@
 			});
 		}
 		// Block log on the active basis only; the other basis block log is not drawn.
-		const swBlkMnem = `${satB.sw}_BLK`;
-		const swtBlk = pick(swBlkMnem);
-		if (swtBlk.some((v) => v !== null)) {
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: swBlkMnem,
-				x: decimateSvg(swtBlk),
-				y: svgDepth,
-				xaxis: 'x8',
-				yaxis: 'y',
-				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
-				hovertemplate: `${swBlkMnem}: %{x:.3f} v/v<extra></extra>`
-			});
+		if (logBlockingActive) {
+			const swBlkMnem = `${satB.sw}_BLK`;
+			const swtBlk = pick(swBlkMnem);
+			if (swtBlk.some((v) => v !== null)) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: swBlkMnem,
+					x: decimateSvg(swtBlk),
+					y: svgDepth,
+					xaxis: 'x8',
+					yaxis: 'y',
+					line: { color: '#0F172A', width: 1.5, shape: 'hv' },
+					hovertemplate: `${swBlkMnem}: %{x:.3f} v/v<extra></extra>`
+				});
+			}
 		}
 		// SW_P10/P90 are produced on the total (SWT) basis, so they are only drawn on the total basis.
 		const swP10 = satB.basis === 'total' ? pick('SW_P10') : [];
@@ -4043,6 +4224,8 @@
 			showDualDepth,
 			tsOverlayActive,
 			enhancedOverlayActive,
+			hcCorrectionActive,
+			logBlockingActive,
 			workbench.lithoParams.enableHcCorrection,
 			workbench.lithoParams.model,
 			workbench.lithoParams.minerals,
@@ -5051,10 +5234,10 @@
 					}
 				</style>
 			{/if}
-			<span class="font-semibold text-[var(--text-primary)]">
+			<span class="min-w-0 truncate font-semibold text-[var(--text-primary)]">
 				{workbench.wellId ?? 'No Well Selected'}
 			</span>
-			<span class="mono-num text-[var(--text-muted)]">
+			<span class="mono-num shrink-0 text-[var(--text-muted)]">
 				[{formatLogDepth(Math.min(yRange[0], yRange[1]))} – {formatLogDepth(
 					Math.max(yRange[0], yRange[1])
 				)}
@@ -5062,14 +5245,15 @@
 			</span>
 		</div>
 
-		<div class="flex shrink-0 items-center gap-2">
+		<div class="flex shrink-0 items-center gap-1.5">
 			<label
 				class="flex items-center gap-1 text-[10px] text-[var(--text-secondary)]"
 				title="Select primary vertical depth index: MD (Measured Depth) or TVDSS (True Vertical Depth Sub-Sea)"
 			>
-				Index
+				<span class="hidden xl:inline">Index</span>
 				<select
 					bind:value={depthIndex}
+					aria-label="Depth Index"
 					class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px] font-medium"
 				>
 					<option value="MD">MD</option>
@@ -5078,205 +5262,28 @@
 					>
 				</select>
 			</label>
-			{#if hasTvdss}
-				<label
-					class="flex cursor-pointer items-center gap-1 rounded-xs border border-sky-200 bg-sky-50/70 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-900"
-					title="Show dual depth tracks (MD and TVDSS side-by-side)"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showTvdssTrack}
-						class="h-3 w-3 rounded-xs border-sky-300 text-sky-700 focus:ring-0"
-					/>
-					<span>Dual Depth</span>
-				</label>
-			{/if}
-			{#if mobilityData.points.length > 0 || mobilityData.outsideRange > 0}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide formation pressure test mobility on Track 6"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showMobility}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-pink-600 focus:ring-0"
-					/>
-					<span class="font-medium text-pink-700">FPT mobility</span>
-				</label>
-				{#if showMobility && mobilityData.outsideRange > 0}
-					<span
-						class="text-[10px] font-medium text-pink-700"
-						title="Positive mobility values outside 0.01–10,000 mD/cP in the active depth filter are not shown."
-						>{mobilityData.outsideRange} mobility off-scale</span
-					>
-				{/if}
-			{/if}
-			{#if workbench.tsParams.enabled && hasTsComputed}
-				<label
-					class="flex cursor-pointer items-center gap-1 rounded-xs border border-teal-200 bg-teal-50/70 px-1.5 py-0.5 text-[10.5px] font-medium text-teal-900"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showTsOverlay}
-						class="h-3 w-3 rounded-xs border-teal-300 text-teal-700 focus:ring-0"
-					/>
-					<span>TS Overlay</span>
-				</label>
-			{/if}
-			{#if hasEnhancedLogs}
-				<label
-					class="flex cursor-pointer items-center gap-1 rounded-xs border border-indigo-200 bg-indigo-50/70 px-1.5 py-0.5 text-[10.5px] font-medium text-indigo-900"
-					title="Show or hide the resolution-enhanced GR, NPHI, and RHOB overlays"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showEnhancedOverlay}
-						class="h-3 w-3 rounded-xs border-indigo-300 text-indigo-700 focus:ring-0"
-					/>
-					<span>Enhanced Logs</span>
-				</label>
-			{/if}
-			{#if hasDtc}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showDtc}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-emerald-600 focus:ring-0"
-					/>
-					<span style="color: {PETRO_COLORS.dt}" class="font-medium">DTC</span>
-				</label>
-			{/if}
-			{#if hasEnvCorrections}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide environmental-correction overlays on GR, resistivity, neutron, and density tracks"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showEnvCorrections}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-amber-600 focus:ring-0"
-					/>
-					<span class="font-medium text-amber-700">Env Corr</span>
-				</label>
-			{/if}
-			{#if hasSpectralGr}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Toggle Spectral GR (POTA, THOR, URAN) on Track 1"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showSpectralGr}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-pink-600 focus:ring-0"
-					/>
-					<span style="color: {PETRO_COLORS.pota}" class="font-medium">SGR</span>
-				</label>
-			{/if}
-			{#if hasSp}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Toggle Spontaneous Potential (SP) on Track 1"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showSp}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-violet-600 focus:ring-0"
-					/>
-					<span style="color: {PETRO_COLORS.sp}" class="font-medium">SP</span>
-				</label>
-			{/if}
-			{#if hasTocCurves}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Toggle Total Organic Carbon (TOC) and Passey R_poro overlays on Track 4 (kerogen) and Track 2"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showToc}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-emerald-600 focus:ring-0"
-					/>
-					<span class="font-medium text-emerald-700 dark:text-emerald-400">TOC</span>
-				</label>
-			{/if}
-			{#if hasFluidToggle}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Checked: solid lithology (1 − PHIT) + pore space / fluids = 1 v/v. Unchecked: lithology matrix only (0–1 v/v)."
-				>
-					<input
-						type="checkbox"
-						bind:checked={showFluidInPore}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-sky-600 focus:ring-0"
-					/>
-					<span class="font-medium text-sky-700 dark:text-sky-400">Fluid</span>
-				</label>
-			{/if}
-			{#if hasFptInActiveZone || (fptOverlayScope === 'field' && fptOverlayLoading)}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide Formation Pressure Test (FPT) track next to Permeability/Mobility"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showFptTrack}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-blue-600 focus:ring-0"
-					/>
-					<span class="font-medium text-blue-700 dark:text-blue-400">FPT</span>
-				</label>
-			{:else if otherWellsHaveFpt && fptOverlayScope === 'well'}
-				<button
-					type="button"
-					onclick={() => {
-						fptOverlayScope = 'field';
-						showFptTrack = true;
-					}}
-					class="flex h-5 items-center gap-1 rounded-sm border border-blue-200 bg-blue-50/60 px-1.5 text-[10px] font-medium text-blue-700 hover:bg-blue-100/70 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300"
-					title="No FPT stations in this well's active zone — click to overlay offset-well Field FPT data"
-				>
-					<span>FPT (Field)</span>
-				</button>
-			{/if}
-			{#if hasFptContactsInActiveZone}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show full-width FPT contact lines (GOC / OWC / GWC) and P10–P90 bands across all tracks"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showFptContacts}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-sky-600 focus:ring-0"
-					/>
-					<span class="font-medium text-sky-700 dark:text-sky-400">FPT Contacts</span>
-				</label>
-			{/if}
-			{#if hasAnyMudGas}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide Mud Gas (Haworth 1985) fluid-type track beside Saturation"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showMudGasTrack}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-orange-600 focus:ring-0"
-					/>
-					<span class="font-medium text-orange-700 dark:text-orange-400">Mud Gas</span>
-				</label>
-			{/if}
-			{#if hasContactsInActiveZone}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide fluid contact marker lines across well plot tracks"
-				>
-					<input
-						type="checkbox"
-						bind:checked={workbench.logShowContacts}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-rose-600 focus:ring-0"
-					/>
-					<span class="font-medium text-rose-600 dark:text-rose-400">Contacts</span>
-				</label>
-			{/if}
+
+			<WellPlotLayersPanel
+				available={layerAvailable}
+				values={layerValues}
+				pinned={pinnedLayers}
+				scope={workbench.scope}
+				singleWellStep={workbench.singleWellStep}
+				multiWellStep={workbench.multiWellStep}
+				{contextLayerIds}
+				{fptOverlayScope}
+				{otherWellsHaveFpt}
+				mobilityOffScaleCount={mobilityData.outsideRange}
+				ontoggle={togglePlotLayer}
+				ontogglepin={handleTogglePin}
+				onclearpins={handleClearPins}
+				onapplypreset={applyLayerPreset}
+				onresetall={resetAllLayers}
+				onsetfptscope={handleSetFptScope}
+			/>
+
+			<span class="h-3.5 w-px bg-[var(--border-hairline)]" aria-hidden="true"></span>
+
 			<button
 				type="button"
 				title="Toggle horizontal cursor inspection line across all tracks (Shortcut: 'I' or 'C')"
@@ -5286,10 +5293,10 @@
 				}}
 				class="flex h-5 items-center gap-1 rounded-sm border px-1.5 text-[10px] font-semibold transition-colors {showInspectionLine
 					? 'border-indigo-600 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-950/60 dark:text-indigo-300'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800'}"
 			>
 				<svg
-					class="h-3 w-3"
+					class="h-3 w-3 shrink-0"
 					viewBox="0 0 24 24"
 					fill="none"
 					stroke="currentColor"
@@ -5298,7 +5305,7 @@
 					<path d="M4 12h16" stroke-width="2.5" />
 					<path d="M12 4v16" stroke-dasharray="2 2" stroke-width="1.5" />
 				</svg>
-				<span>{showInspectionLine ? 'Inspection ON' : 'Inspection'}</span>
+				<span>{showInspectionLine ? 'Inspect ON' : 'Inspect'}</span>
 			</button>
 			{#if showInspectionLine}
 				<button
@@ -5307,9 +5314,9 @@
 					onclick={toggleInspectionLock}
 					class="flex h-5 items-center gap-1 rounded-sm border px-1.5 text-[10px] font-semibold transition-colors {isInspectionLocked
 						? 'border-amber-500 bg-amber-50 text-amber-800 shadow-2xs dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-200'
-						: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+						: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800'}"
 				>
-					<span>{isInspectionLocked ? '🔒 Locked' : '🔓 Lock (Space)'}</span>
+					<span>{isInspectionLocked ? '🔒 Locked' : '🔓 Lock'}</span>
 				</button>
 			{/if}
 			<button
@@ -5318,9 +5325,9 @@
 				onclick={() => (intervalSelectMode = !intervalSelectMode)}
 				class="h-5 rounded-sm border px-1.5 text-[10px] font-semibold transition-colors {intervalSelectMode
 					? 'border-blue-600 bg-blue-600 text-white'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800'}"
 			>
-				{intervalSelectMode ? 'Selecting Interval (Drag)' : 'Select Interval'}
+				{intervalSelectMode ? 'Selecting (Drag)' : 'Interval'}
 			</button>
 			<WellPlotExportPanel
 				unit={depthDisplay.unit}
@@ -5336,9 +5343,11 @@
 			<button
 				type="button"
 				onclick={resetZoom}
-				class="h-5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
+				title="Reset Depth Zoom"
+				aria-label="Reset Depth Zoom"
+				class="flex h-5 w-5 items-center justify-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800"
 			>
-				Reset Depth Zoom
+				<RotateCcw class="h-3 w-3" />
 			</button>
 		</div>
 	</div>
@@ -6970,7 +6979,7 @@
 								<span class="text-[7px] text-slate-400">v/v</span></span
 							>
 						</div>
-						{#if workbench.lithoParams.enableHcCorrection && readout.RHOB_HC !== null && readout.RHOB_HC !== undefined}
+						{#if hcCorrectionActive && readout.RHOB_HC !== null && readout.RHOB_HC !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold text-red-700">RHOB_HC</span>
 								<span class="mono-num font-semibold"
@@ -6979,7 +6988,7 @@
 								>
 							</div>
 						{/if}
-						{#if workbench.lithoParams.enableHcCorrection && readout.NPHI_HC !== null && readout.NPHI_HC !== undefined}
+						{#if hcCorrectionActive && readout.NPHI_HC !== null && readout.NPHI_HC !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold text-blue-700">NPHI_HC</span>
 								<span class="mono-num font-semibold"
@@ -7225,6 +7234,15 @@
 								>
 							</div>
 						{/if}
+						{#if logBlockingActive && readout.PHIT_BLK !== null && readout.PHIT_BLK !== undefined}
+							<div class="flex items-center justify-between text-slate-700">
+								<span class="font-bold">PHIT_BLK</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.PHIT_BLK, 3)}
+									<span class="text-[7px]">v/v</span></span
+								>
+							</div>
+						{/if}
 						{#if (readout.CPORE ?? readout.CORE_PORO) !== null && (readout.CPORE ?? readout.CORE_PORO) !== undefined}
 							<div class="flex items-center justify-between text-cyan-700">
 								<span class="font-bold">CPORE</span>
@@ -7269,7 +7287,7 @@
 								>
 							</div>
 						{/if}
-						{#if readout.PERM_BLK !== null && readout.PERM_BLK !== undefined}
+						{#if logBlockingActive && readout.PERM_BLK !== null && readout.PERM_BLK !== undefined}
 							<div class="flex items-center justify-between text-slate-700">
 								<span class="font-bold">PERM_BLK</span>
 								<span class="mono-num font-semibold"
@@ -7405,6 +7423,15 @@
 								<span class="text-[7px] text-slate-400">v/v</span></span
 							>
 						</div>
+						{#if logBlockingActive && readout[`${activeModelSat.sw}_BLK`] !== null && readout[`${activeModelSat.sw}_BLK`] !== undefined}
+							<div class="flex items-center justify-between text-slate-700">
+								<span class="font-bold">{activeModelSat.sw}_BLK</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout[`${activeModelSat.sw}_BLK`], 3)}
+									<span class="text-[7px]">v/v</span></span
+								>
+							</div>
+						{/if}
 						{#if (readout.SHF ?? readout.SW_SHF) !== null && (readout.SHF ?? readout.SW_SHF) !== undefined}
 							<div class="flex items-center justify-between text-red-700">
 								<span class="font-bold">SHF</span>

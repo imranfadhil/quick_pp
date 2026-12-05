@@ -5283,6 +5283,8 @@ class WellDataState {
 			'RFN',
 			'SW',
 			'SWT',
+			'SWT_BLK',
+			'SWE_BLK',
 			'SWE',
 			'SWIRR',
 			'SHF',
