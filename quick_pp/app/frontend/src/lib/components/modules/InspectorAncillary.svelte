@@ -23,6 +23,11 @@
 	} from '$lib/utils/envCorrQc';
 	import { computeMinimumCurvature, interpolateTrajectoryOnGrid } from '$lib/utils/trajectory';
 	import { evaluateMudGasPeaks } from '$lib/utils/mudGas';
+	import {
+		applyBulkTopAssignment,
+		collectExistingBlockSystemPairs,
+		type BlockSystemPairPreset
+	} from '$lib/utils/zoneFilter';
 
 	type AncillaryTab =
 		| 'hole_sections'
@@ -300,6 +305,171 @@
 	let newDepth = $state<number | null>(null);
 	let newTopBlock = $state('');
 	let newTopSystem = $state('');
+
+	// Bulk assign state for Formation Tops (Block / Compartment & Pressure System)
+	let selectedTopIndices = $state<Set<number>>(new Set());
+	let bulkTopBlock = $state('');
+	let bulkTopSystem = $state('');
+	let bulkSyncSystemAcrossWells = $state(false);
+	let isApplyingBulkTops = $state(false);
+
+	let existingTopPairs = $derived(
+		collectExistingBlockSystemPairs({
+			wellTops: wellData.tops,
+			projectWells: projectData.wells
+		})
+	);
+
+	let targetTopRowsHaveTags = $derived.by(() => {
+		const targetAll = selectedTopIndices.size === 0;
+		let hasBlock = false;
+		let hasSystem = false;
+		for (let i = 0; i < wellData.tops.length; i++) {
+			if (!targetAll && !selectedTopIndices.has(i)) continue;
+			const t = wellData.tops[i];
+			if (t?.fault_block && t.fault_block.trim()) hasBlock = true;
+			if (t?.pressure_system && t.pressure_system.trim()) hasSystem = true;
+		}
+		return { hasBlock, hasSystem };
+	});
+
+	$effect(() => {
+		void workbench.wellId;
+		selectedTopIndices = new Set();
+	});
+
+	async function applyBulkTopTags(opts: {
+		faultBlock?: string | null;
+		pressureSystem?: string | null;
+		updateBlock: boolean;
+		updateSystem: boolean;
+		syncSystemAcrossWells?: boolean;
+	}) {
+		if (!workbench.projectId || !workbench.wellId || wellData.tops.length === 0) return;
+		if (!opts.updateBlock && !opts.updateSystem) return;
+		isApplyingBulkTops = true;
+		statusMsg = null;
+		try {
+			const hadSelection = selectedTopIndices.size > 0;
+			const targetCount = hadSelection ? selectedTopIndices.size : wellData.tops.length;
+			const { tops: nextTops, touchedZones } = applyBulkTopAssignment(
+				wellData.tops,
+				selectedTopIndices,
+				opts
+			);
+			wellData.tops = nextTops;
+			await saveCurrentTab();
+
+			let extraWellsUpdated = 0;
+			const cleanPs =
+				opts.pressureSystem && opts.pressureSystem.trim()
+					? opts.pressureSystem.trim()
+					: null;
+			if (
+				opts.syncSystemAcrossWells &&
+				opts.updateSystem &&
+				cleanPs &&
+				touchedZones.length > 0 &&
+				projectData.wells.length > 1
+			) {
+				const touchedUpper = new Set(touchedZones.map((z) => z.trim().toUpperCase()));
+				for (const w of projectData.wells) {
+					if (w.name === workbench.wellId) continue;
+					const wTops = (w.formation_tops ?? []).filter(
+						(t) => t.name && typeof t.depth === 'number' && Number.isFinite(t.depth)
+					);
+					if (wTops.length === 0) continue;
+					let wellChanged = false;
+					const updatedWTops = wTops.map((t) => {
+						const matchesZone = touchedUpper.has(t.name.trim().toUpperCase());
+						const curPs =
+							typeof t.pressure_system === 'string' && t.pressure_system.trim()
+								? t.pressure_system.trim()
+								: null;
+						const nextPs = matchesZone ? cleanPs : curPs;
+						if (nextPs !== curPs) wellChanged = true;
+						return {
+							name: t.name,
+							depth: Number(t.depth),
+							fault_block:
+								typeof t.fault_block === 'string' && t.fault_block.trim()
+									? t.fault_block.trim()
+									: null,
+							pressure_system: nextPs
+						};
+					});
+					if (wellChanged) {
+						await saveAncillaryItems(
+							workbench.projectId,
+							w.name,
+							'formation_tops',
+							'tops',
+							updatedWTops
+						);
+						projectData.syncWellTopsInSummary(w.name, updatedWTops);
+						extraWellsUpdated++;
+					}
+				}
+			}
+
+			if (projectData.stickPlotResult) {
+				void projectData.loadStickPlot(true);
+			}
+
+			const scopeLabel = hadSelection
+				? `${targetCount} selected top${targetCount === 1 ? '' : 's'}`
+				: `all ${targetCount} top${targetCount === 1 ? '' : 's'}`;
+			const syncNote =
+				extraWellsUpdated > 0
+					? ` + synced Pressure System to ${extraWellsUpdated} other well${extraWellsUpdated === 1 ? '' : 's'}`
+					: '';
+			const isClearing =
+				(!opts.updateBlock || !opts.faultBlock) &&
+				(!opts.updateSystem || !opts.pressureSystem);
+			statusMsg = isClearing
+				? `Cleared tags on ${scopeLabel} ✓`
+				: `Assigned tags to ${scopeLabel}${syncNote} ✓`;
+		} catch (e: any) {
+			statusMsg = e?.message || 'Bulk assignment failed';
+		} finally {
+			isApplyingBulkTops = false;
+		}
+	}
+
+	async function handleApplyBulkTopInputs() {
+		const fb = bulkTopBlock.trim();
+		const ps = bulkTopSystem.trim();
+		if (!fb && !ps) return;
+		await applyBulkTopTags({
+			faultBlock: fb || undefined,
+			pressureSystem: ps || undefined,
+			updateBlock: fb.length > 0,
+			updateSystem: ps.length > 0,
+			syncSystemAcrossWells: bulkSyncSystemAcrossWells
+		});
+	}
+
+	async function handleApplyTopPairChip(pair: BlockSystemPairPreset) {
+		if (pair.fault_block) bulkTopBlock = pair.fault_block;
+		if (pair.pressure_system) bulkTopSystem = pair.pressure_system;
+		await applyBulkTopTags({
+			faultBlock: pair.fault_block,
+			pressureSystem: pair.pressure_system,
+			updateBlock: pair.fault_block !== null,
+			updateSystem: pair.pressure_system !== null,
+			syncSystemAcrossWells: bulkSyncSystemAcrossWells && pair.pressure_system !== null
+		});
+	}
+
+	async function handleClearBulkTopTags(mode: 'block' | 'system' | 'both') {
+		await applyBulkTopTags({
+			faultBlock: null,
+			pressureSystem: null,
+			updateBlock: mode === 'block' || mode === 'both',
+			updateSystem: mode === 'system' || mode === 'both',
+			syncSystemAcrossWells: false
+		});
+	}
 	let newPerfTop = $state<number | null>(null);
 	let newPerfBottom = $state<number | null>(null);
 	let newPerfDesc = $state('');
@@ -2870,16 +3040,172 @@
 				ondeleteRows={handleDeleteRows}
 			/>
 		{:else if activeTab === 'tops'}
-			<CompactDataGrid
-				columns={TOP_COLS}
-				bind:rows={wellData.tops}
-				editable={true}
-				emptyMessage="No formation tops. Add above, drag markers on log, or paste from Excel."
-				oncellchange={() => saveCurrentTab()}
-				onpasteRows={handlePasteRows}
-				ondeleteRow={handleDeleteRow}
-				ondeleteRows={handleDeleteRows}
-			/>
+			<div class="flex h-full flex-col">
+				{#if wellData.tops.length > 0}
+					<div
+						class="shrink-0 space-y-1 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1.5 text-[10px]"
+					>
+						<!-- Row 1: Partial-Update Bulk Assign Controls -->
+						<div class="flex flex-wrap items-center gap-1">
+							<span
+								class="shrink-0 text-[9.5px] font-semibold tracking-wide text-[var(--text-muted)] uppercase"
+								title="Check or Shift+click rows in the table below, then assign Block and/or Pressure System. Blank inputs leave that column unchanged."
+							>
+								Bulk Assign:
+							</span>
+							<input
+								type="text"
+								list="qpp-top-blocks-datalist"
+								placeholder="Block (keep)"
+								title="Fault Block / Compartment (leave blank to keep existing)"
+								bind:value={bulkTopBlock}
+								onkeydown={(e) => {
+									if (e.key === 'Enter') handleApplyBulkTopInputs();
+								}}
+								class="h-5.5 min-w-0 flex-1 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[10.5px]"
+							/>
+							<input
+								type="text"
+								list="qpp-top-systems-datalist"
+								placeholder="Pressure System (keep)"
+								title="Pressure System (leave blank to keep existing)"
+								bind:value={bulkTopSystem}
+								onkeydown={(e) => {
+									if (e.key === 'Enter') handleApplyBulkTopInputs();
+								}}
+								class="h-5.5 min-w-0 flex-1 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[10.5px]"
+							/>
+							<button
+								type="button"
+								disabled={isApplyingBulkTops ||
+									(!bulkTopBlock.trim() && !bulkTopSystem.trim())}
+								onclick={handleApplyBulkTopInputs}
+								class="h-5.5 shrink-0 rounded-xs bg-[var(--accent-primary)] px-2 text-[10px] font-semibold text-white hover:bg-blue-700 disabled:opacity-40"
+								title={selectedTopIndices.size > 0
+									? `Apply entered Block/System values to the ${selectedTopIndices.size} selected top(s)`
+									: `Apply entered Block/System values to all ${wellData.tops.length} top(s) in this well`}
+							>
+								{selectedTopIndices.size > 0
+									? `Assign Selected (${selectedTopIndices.size})`
+									: `Assign All (${wellData.tops.length})`}
+							</button>
+							{#if targetTopRowsHaveTags.hasBlock || targetTopRowsHaveTags.hasSystem}
+								<div class="flex shrink-0 items-center gap-0.5">
+									{#if targetTopRowsHaveTags.hasBlock && targetTopRowsHaveTags.hasSystem}
+										<button
+											type="button"
+											disabled={isApplyingBulkTops}
+											onclick={() => handleClearBulkTopTags('block')}
+											title="Clear Fault Block on target rows"
+											class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[9.5px] text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+										>
+											Clr Blk
+										</button>
+										<button
+											type="button"
+											disabled={isApplyingBulkTops}
+											onclick={() => handleClearBulkTopTags('system')}
+											title="Clear Pressure System on target rows"
+											class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[9.5px] text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+										>
+											Clr Sys
+										</button>
+										<button
+											type="button"
+											disabled={isApplyingBulkTops}
+											onclick={() => handleClearBulkTopTags('both')}
+											title="Clear both Block and Pressure System on target rows"
+											class="h-5.5 rounded-xs border border-red-200 bg-red-50/70 px-1.5 text-[9.5px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-40"
+										>
+											Clear Both
+										</button>
+									{:else if targetTopRowsHaveTags.hasBlock}
+										<button
+											type="button"
+											disabled={isApplyingBulkTops}
+											onclick={() => handleClearBulkTopTags('block')}
+											title="Clear Fault Block on target rows"
+											class="h-5.5 rounded-xs border border-red-200 bg-red-50/70 px-1.5 text-[9.5px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-40"
+										>
+											Clear Block
+										</button>
+									{:else}
+										<button
+											type="button"
+											disabled={isApplyingBulkTops}
+											onclick={() => handleClearBulkTopTags('system')}
+											title="Clear Pressure System on target rows"
+											class="h-5.5 rounded-xs border border-red-200 bg-red-50/70 px-1.5 text-[9.5px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-40"
+										>
+											Clear System
+										</button>
+									{/if}
+								</div>
+							{/if}
+						</div>
+
+						<!-- Row 2: One-Click Existing (Block · System) Pair Chips -->
+						{#if existingTopPairs.length > 0}
+							<div class="flex flex-wrap items-center gap-1">
+								<span class="shrink-0 text-[9px] font-medium text-[var(--text-muted)]">
+									Quick pairs:
+								</span>
+								{#each existingTopPairs as pair (pair.label)}
+									<button
+										type="button"
+										disabled={isApplyingBulkTops}
+										onclick={() => handleApplyTopPairChip(pair)}
+										title={selectedTopIndices.size > 0
+											? `1-click assign "${pair.label}" to ${selectedTopIndices.size} selected top(s)`
+											: `1-click assign "${pair.label}" to all ${wellData.tops.length} top(s)`}
+										class="rounded-xs border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors disabled:opacity-40 {pair.fault_block &&
+										pair.pressure_system
+											? 'border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+											: pair.fault_block
+												? 'border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50'
+												: 'border-teal-200 bg-teal-50/70 text-teal-800 hover:bg-teal-100'}"
+									>
+										{pair.label}
+									</button>
+								{/each}
+							</div>
+						{/if}
+
+						<!-- Row 3: Opt-in Cross-Well Pressure System Propagation -->
+						{#if projectData.wells.length > 1 && bulkTopSystem.trim().length > 0}
+							<label
+								class="flex cursor-pointer items-center gap-1.5 text-[9.5px] text-[var(--text-secondary)]"
+								title="Updates pressure_system on matching zone names in other project wells without changing their fault_block"
+							>
+								<input
+									type="checkbox"
+									bind:checked={bulkSyncSystemAcrossWells}
+									class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-teal-600 focus:ring-0"
+								/>
+								<span>
+									Also apply Pressure System <strong class="text-teal-800"
+										>"{bulkTopSystem.trim()}"</strong
+									> to matching zone names across all {projectData.wells.length} project wells
+									(keeps each well's Block intact)
+								</span>
+							</label>
+						{/if}
+					</div>
+				{/if}
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={TOP_COLS}
+						bind:rows={wellData.tops}
+						bind:selectedIndices={selectedTopIndices}
+						editable={true}
+						emptyMessage="No formation tops. Add above, drag markers on log, or paste from Excel."
+						oncellchange={() => saveCurrentTab()}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+			</div>
 		{:else if activeTab === 'contacts'}
 			<CompactDataGrid
 				columns={CONTACT_COLS}

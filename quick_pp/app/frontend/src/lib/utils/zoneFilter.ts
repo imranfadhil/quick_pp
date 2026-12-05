@@ -1153,3 +1153,119 @@ export function deriveCompartmentGroupsFromTops(
 			wells: Array.from(g.wells).sort(compareNatural)
 		}));
 }
+
+export interface BlockSystemPairPreset {
+	label: string;
+	fault_block: string | null;
+	pressure_system: string | null;
+	count: number;
+}
+
+/**
+ * Collect distinct (fault_block, pressure_system) combinations already used across project tops
+ * for 1-click reuse chips in the Tops bulk-assign bar.
+ * Full pairs (both Block & Pressure System) are listed first, followed by single-tag presets.
+ */
+export function collectExistingBlockSystemPairs(options: {
+	wellTops?: ReadonlyArray<ZoneTopInput> | null;
+	projectWells?: ReadonlyArray<ZoneWellInput> | null;
+}): BlockSystemPairPreset[] {
+	const { wellTops = [], projectWells = [] } = options;
+	const map = new Map<string, BlockSystemPairPreset>();
+
+	const ingest = (tops: ReadonlyArray<ZoneTopInput> | null | undefined) => {
+		for (const top of tops ?? []) {
+			const fb =
+				typeof top?.fault_block === 'string' && top.fault_block.trim()
+					? top.fault_block.trim()
+					: null;
+			const ps =
+				typeof top?.pressure_system === 'string' && top.pressure_system.trim()
+					? top.pressure_system.trim()
+					: null;
+			if (!fb && !ps) continue;
+			const key = `${(fb ?? '').toUpperCase()}||${(ps ?? '').toUpperCase()}`;
+			const existing = map.get(key);
+			if (existing) {
+				existing.count++;
+			} else {
+				const label = fb && ps ? `${fb} · ${ps}` : (fb ?? ps ?? '');
+				map.set(key, { label, fault_block: fb, pressure_system: ps, count: 1 });
+			}
+		}
+	};
+
+	ingest(wellTops);
+	for (const w of projectWells ?? []) {
+		ingest(w?.formation_tops);
+	}
+
+	return Array.from(map.values()).sort((a, b) => {
+		const aFull = a.fault_block && a.pressure_system ? 0 : 1;
+		const bFull = b.fault_block && b.pressure_system ? 0 : 1;
+		if (aFull !== bFull) return aFull - bFull;
+		return compareNatural(a.label, b.label);
+	});
+}
+
+/**
+ * Apply bulk fault_block / pressure_system updates (or clears) onto target row indices.
+ * Only columns flagged via `updateBlock` / `updateSystem` are modified (partial-update semantics).
+ */
+export function applyBulkTopAssignment<T extends ZoneTopInput>(
+	tops: ReadonlyArray<T>,
+	targetIndices: ReadonlySet<number> | ReadonlyArray<number> | null,
+	opts: {
+		faultBlock?: string | null;
+		pressureSystem?: string | null;
+		updateBlock: boolean;
+		updateSystem: boolean;
+	}
+): { tops: T[]; updatedCount: number; touchedZones: string[] } {
+	const { updateBlock, updateSystem } = opts;
+	if (!updateBlock && !updateSystem) {
+		return { tops: [...tops], updatedCount: 0, touchedZones: [] };
+	}
+
+	const normTag = (v: string | null | undefined): string | null => {
+		if (v === null || v === undefined) return null;
+		const s = String(v).trim();
+		return s && !['nan', 'none', 'null'].includes(s.toLowerCase()) ? s : null;
+	};
+	const nextFb = normTag(opts.faultBlock);
+	const nextPs = normTag(opts.pressureSystem);
+
+	const idxSet =
+		targetIndices === null
+			? null
+			: targetIndices instanceof Set
+				? targetIndices
+				: new Set(targetIndices);
+	const applyAll = idxSet === null || idxSet.size === 0;
+
+	let updatedCount = 0;
+	const touched = new Set<string>();
+	const nextTops = tops.map((t, i) => {
+		if (!applyAll && !idxSet!.has(i)) return t;
+		const curFb = normTag(t.fault_block);
+		const curPs = normTag(t.pressure_system);
+		const finalFb = updateBlock ? nextFb : curFb;
+		const finalPs = updateSystem ? nextPs : curPs;
+		if (t.name?.trim()) touched.add(t.name.trim());
+		if (finalFb !== curFb || finalPs !== curPs) {
+			updatedCount++;
+			return {
+				...t,
+				fault_block: finalFb,
+				pressure_system: finalPs
+			};
+		}
+		return t;
+	});
+
+	return {
+		tops: nextTops,
+		updatedCount,
+		touchedZones: Array.from(touched)
+	};
+}

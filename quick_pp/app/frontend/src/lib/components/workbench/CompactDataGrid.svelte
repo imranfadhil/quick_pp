@@ -18,6 +18,7 @@
 	interface Props {
 		columns: GridColumn[];
 		rows: Record<string, any>[];
+		selectedIndices?: Set<number>;
 		stickyKey?: string;
 		editable?: boolean;
 		emptyMessage?: string;
@@ -31,6 +32,7 @@
 	let {
 		columns,
 		rows = $bindable([]),
+		selectedIndices = $bindable<Set<number>>(new Set()),
 		stickyKey,
 		editable = false,
 		emptyMessage = 'No records available.',
@@ -45,7 +47,6 @@
 	let editDraft = $state<string>('');
 	let editDepthUnit: DepthUnit = 'm';
 	let selectedRowIdx = $state<number | null>(null);
-	let selectedIndices = $state<Set<number>>(new Set());
 	let lastToggledIdx = $state<number | null>(null);
 	let confirmDeleteAll = $state<boolean>(false);
 	let displayLimit = $state<number>(300);

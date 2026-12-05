@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	applyBulkTopAssignment,
 	applyZoneClick,
 	buildOrderedZones,
+	collectExistingBlockSystemPairs,
 	collectTopMetadataValues,
 	deriveCompartmentGroupsFromTops,
 	extractZoneNamesFromKeys,
@@ -515,4 +517,86 @@ test('multi-well stratigraphic consensus abstains on fault-repeated pairs so fau
 	);
 	assert.equal(ordered.find((z) => z.name === 'S7.4B')?.hasRepeats, true);
 	assert.equal(ordered.find((z) => z.name === 'C1_1')?.hasRepeats, false);
+});
+
+test('collectExistingBlockSystemPairs lists full pairs first, deduplicates CI, and ignores untagged tops', () => {
+	const pairs = collectExistingBlockSystemPairs({
+		wellTops: [
+			{ name: 'Overburden', depth: 900, fault_block: null, pressure_system: null },
+			{ name: 'Sand-A', depth: 1000, fault_block: 'Block-North', pressure_system: 'Upper' },
+			{ name: 'Sand-A2', depth: 1030, fault_block: 'block-north', pressure_system: 'upper' },
+			{ name: 'Seal', depth: 1060, fault_block: 'Block-North', pressure_system: null }
+		],
+		projectWells: [
+			{
+				name: 'W2',
+				formation_tops: [
+					{ name: 'Sand-A', depth: 1020, fault_block: 'Block-South', pressure_system: 'Upper' },
+					{ name: 'Deep', depth: 1300, fault_block: null, pressure_system: 'Deep-Sys' }
+				]
+			}
+		]
+	});
+
+	assert.deepEqual(
+		pairs.map((p) => ({
+			label: p.label,
+			fault_block: p.fault_block,
+			pressure_system: p.pressure_system,
+			count: p.count
+		})),
+		[
+			{ label: 'Block-North · Upper', fault_block: 'Block-North', pressure_system: 'Upper', count: 2 },
+			{ label: 'Block-South · Upper', fault_block: 'Block-South', pressure_system: 'Upper', count: 1 },
+			{ label: 'Block-North', fault_block: 'Block-North', pressure_system: null, count: 1 },
+			{ label: 'Deep-Sys', fault_block: null, pressure_system: 'Deep-Sys', count: 1 }
+		]
+	);
+});
+
+test('applyBulkTopAssignment supports partial updates, selected subsets, assign-all, and clearing', () => {
+	const initial = [
+		{ name: 'Overburden', depth: 900, fault_block: null, pressure_system: null },
+		{ name: 'Sand-A1', depth: 1000, fault_block: null, pressure_system: null },
+		{ name: 'Sand-A2', depth: 1040, fault_block: null, pressure_system: null },
+		{ name: 'Sand-B1', depth: 1120, fault_block: null, pressure_system: null }
+	];
+
+	// 1. Empty selection -> Assign Block to ALL rows without touching pressure_system
+	const step1 = applyBulkTopAssignment(initial, new Set(), {
+		faultBlock: 'Block-North',
+		updateBlock: true,
+		updateSystem: false
+	});
+	assert.equal(step1.updatedCount, 4);
+	assert.equal(
+		step1.tops.every((t) => t.fault_block === 'Block-North' && t.pressure_system === null),
+		true
+	);
+
+	// 2. Selected indices [1, 2] -> Assign Pressure System only, preserving fault_block
+	const step2 = applyBulkTopAssignment(step1.tops, new Set([1, 2]), {
+		pressureSystem: 'Upper-Sys',
+		updateBlock: false,
+		updateSystem: true
+	});
+	assert.equal(step2.updatedCount, 2);
+	assert.deepEqual(step2.touchedZones, ['Sand-A1', 'Sand-A2']);
+	assert.equal(step2.tops[0].pressure_system, null);
+	assert.equal(step2.tops[1].fault_block, 'Block-North');
+	assert.equal(step2.tops[1].pressure_system, 'Upper-Sys');
+	assert.equal(step2.tops[2].pressure_system, 'Upper-Sys');
+	assert.equal(step2.tops[3].pressure_system, null);
+
+	// 3. Clear both tags on Overburden (index 0)
+	const step3 = applyBulkTopAssignment(step2.tops, new Set([0]), {
+		faultBlock: null,
+		pressureSystem: null,
+		updateBlock: true,
+		updateSystem: true
+	});
+	assert.equal(step3.updatedCount, 1);
+	assert.equal(step3.tops[0].fault_block, null);
+	assert.equal(step3.tops[0].pressure_system, null);
+	assert.equal(step3.tops[1].fault_block, 'Block-North');
 });
