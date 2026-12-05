@@ -469,6 +469,7 @@
 		void fpt.colorBy;
 		void fpt.activeZone;
 		void fpt.filterPlotToActiveZone;
+		void fpt.groupMode;
 		void fpt.groupZones;
 		void fpt.zoneGroups;
 		void fpt.excessRefMode;
@@ -585,7 +586,9 @@
 					['zone', 'Zone'],
 					...(fpt.availableBlocks.length > 0 ? [['block', 'Block']] : []),
 					...(fpt.availablePressureSystems.length > 0 ? [['system', 'P-Sys']] : []),
-					...(fpt.hasCustomGroups ? [['group', 'Group']] : [])
+					...(fpt.hasCustomGroups || fpt.availableGroups.length > 1
+						? [['group', fpt.hasCustomGroups ? 'Group' : 'Comp.']]
+						: [])
 				] as [k, lbl] (k)}
 					<button
 						type="button"

@@ -25,6 +25,14 @@ export type FptDepthUnit = DepthUnit;
 export type FptMethod = 'ols' | 'huber' | 'ransac';
 export type FptFluidSystem = 'OIL_WATER' | 'GAS_WATER' | 'GAS_OIL_WATER' | 'CUSTOM';
 export type FptExcessRefMode = 'shared' | 'per_group';
+export type FptGroupMode =
+	| 'tops'
+	| 'block_system'
+	| 'pressure_system'
+	| 'fault_block'
+	| 'zone'
+	| 'custom'
+	| 'none';
 
 export interface FptZoneGroup {
 	id: string;
@@ -32,6 +40,10 @@ export interface FptZoneGroup {
 	zones: string[];
 	/** Optional well restriction when comparing multiple wells side-by-side. */
 	well_name?: string;
+	/** Optional fault block scope so same-named zones in different fault blocks stay separate. */
+	fault_block?: string | null;
+	/** Optional pressure system label associated with this custom group. */
+	pressure_system?: string | null;
 }
 
 export interface FptZoneOffset {
@@ -146,6 +158,12 @@ export interface ZoneAnalysisResult {
 	n_points: number;
 	member_zones?: string[];
 	well_name?: string | null;
+	wells?: string[];
+	fault_block?: string | null;
+	pressure_system?: string | null;
+	fault_blocks?: string[];
+	pressure_systems?: string[];
+	source?: 'tops' | 'custom' | 'zone';
 	allowed_fluids?: FptPhase[];
 	zone_offsets?: FptZoneOffset[];
 }
@@ -177,6 +195,7 @@ export interface FptResult {
 	n_missing_tvdss: number;
 	by_zone?: Record<string, ZoneAnalysisResult>;
 	active_zone?: string | null;
+	group_mode?: FptGroupMode;
 	available_zones?: string[];
 	available_groups?: string[];
 	available_blocks?: string[];
@@ -212,7 +231,8 @@ class FptState {
 	method = $state<FptMethod>('ols');
 	nSimulations = $state<number>(2000);
 	useZoneFilter = $state<boolean>(true);
-	groupZones = $state<boolean>(true);
+	/** Live compartment grouping mode: Tops-driven by default, falling back to raw zone when untagged. */
+	groupMode = $state<FptGroupMode>('tops');
 	/** Keep each well's pressure systems separate when viewing 2+ wells (Compare) vs pooling across wells (Field-wide). */
 	groupByWell = $state<boolean>(true);
 	zoneGroups = $state<FptZoneGroup[]>([]);
@@ -272,7 +292,25 @@ class FptState {
 	);
 	availableBlocks = $derived(this.result?.available_blocks ?? []);
 	availablePressureSystems = $derived(this.result?.available_pressure_systems ?? []);
-	hasCustomGroups = $derived(this.zoneGroups.some((g) => g.zones.length > 0));
+	groupZones = $derived(this.groupMode !== 'none');
+	isTopsDrivenMode = $derived(
+		this.groupMode === 'tops' ||
+			this.groupMode === 'block_system' ||
+			this.groupMode === 'pressure_system' ||
+			this.groupMode === 'fault_block'
+	);
+	hasCustomGroups = $derived(
+		this.groupMode === 'custom' && this.zoneGroups.some((g) => g.zones.length > 0)
+	);
+
+	setGroupMode(mode: FptGroupMode): void {
+		if (this.groupMode === mode) return;
+		this.groupMode = mode;
+		this.activeZone = 'ALL';
+		if (mode === 'none' && this.colorBy === 'group') {
+			this.colorBy = 'fluid';
+		}
+	}
 
 	private findKeyCI<T>(rec: Record<string, T>, key: string): string | undefined {
 		const target = key.trim().toUpperCase();
@@ -361,8 +399,31 @@ class FptState {
 	}
 
 	// ---- Zone / Pressure System Grouping ----
-	groupForZone(rawZone: string): FptZoneGroup | null {
+	private groupScopeKey(g: Pick<FptZoneGroup, 'fault_block' | 'well_name'>): string {
+		const fb = (g.fault_block ?? '').trim().toUpperCase();
+		const wn = (g.well_name ?? '').trim().toUpperCase();
+		return `${wn}|${fb}`;
+	}
+
+	groupForZone(
+		rawZone: string,
+		faultBlock?: string | null,
+		wellName?: string | null
+	): FptZoneGroup | null {
 		const target = rawZone.trim().toUpperCase();
+		if (faultBlock !== undefined || wellName !== undefined) {
+			const scope = this.groupScopeKey({
+				fault_block: faultBlock ?? null,
+				well_name: wellName ?? undefined
+			});
+			return (
+				this.zoneGroups.find(
+					(g) =>
+						this.groupScopeKey(g) === scope &&
+						g.zones.some((z) => z.trim().toUpperCase() === target)
+				) ?? null
+			);
+		}
 		return (
 			this.zoneGroups.find((g) => g.zones.some((z) => z.trim().toUpperCase() === target)) ??
 			null
@@ -373,12 +434,14 @@ class FptState {
 		const target = (groupOrZone || '').trim();
 		if (!target || target === 'ALL' || target.toLowerCase() === 'unzoned') return [];
 		const targetUp = target.toUpperCase();
-		// Prefer explicit custom group definition
-		const grp = this.zoneGroups.find((g) => g.name.trim().toUpperCase() === targetUp);
-		if (grp && grp.zones.length > 0) {
-			return [...new Set(grp.zones.filter((z) => z && z.toLowerCase() !== 'unzoned'))];
+		// Prefer explicit custom group definition when in custom mode
+		if (this.groupMode === 'custom') {
+			const grp = this.zoneGroups.find((g) => g.name.trim().toUpperCase() === targetUp);
+			if (grp && grp.zones.length > 0) {
+				return [...new Set(grp.zones.filter((z) => z && z.toLowerCase() !== 'unzoned'))];
+			}
 		}
-		// Fallback to backend-resolved member_zones
+		// Use backend-resolved member_zones (live Tops or custom)
 		if (this.result?.by_zone) {
 			const k = this.findKeyCI(this.result.by_zone, target);
 			const members = k ? this.result.by_zone[k]?.member_zones : undefined;
@@ -389,18 +452,28 @@ class FptState {
 		return [target];
 	}
 
-	createZoneGroup(zones: string[] = [], name?: string): FptZoneGroup {
+	createZoneGroup(
+		zones: string[] = [],
+		name?: string,
+		meta: { fault_block?: string | null; pressure_system?: string | null } = {}
+	): FptZoneGroup {
 		const cleanZones = [...new Set(zones.map((z) => z.trim()).filter(Boolean))];
 		const cleanUpper = new Set(cleanZones.map((z) => z.toUpperCase()));
-		// Ensure disjointness by removing selected zones from existing groups
-		const updated = this.zoneGroups.map((g) => ({
-			...g,
-			zones: g.zones.filter((z) => !cleanUpper.has(z.trim().toUpperCase()))
-		}));
+		const fb = (meta.fault_block ?? '').trim() || null;
+		const ps = (meta.pressure_system ?? '').trim() || null;
+		const newScope = this.groupScopeKey({ fault_block: fb, well_name: undefined });
+		// Ensure disjointness within the same (well, fault_block) scope
+		const updated = this.zoneGroups.map((g) =>
+			this.groupScopeKey(g) === newScope
+				? { ...g, zones: g.zones.filter((z) => !cleanUpper.has(z.trim().toUpperCase())) }
+				: g
+		);
 		const usedNames = new Set(updated.map((g) => g.name.trim().toUpperCase()));
 		let groupName = (name ?? '').trim();
 		if (!groupName) {
-			if (cleanZones.length > 0 && cleanZones.length <= 2) {
+			if (fb && ps) {
+				groupName = `${fb} · ${ps}`;
+			} else if (cleanZones.length > 0 && cleanZones.length <= 2) {
 				groupName = cleanZones.join(' + ');
 			} else {
 				let idx = updated.length + 1;
@@ -409,10 +482,38 @@ class FptState {
 			}
 		}
 		const id = `grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-		const newGroup: FptZoneGroup = { id, name: groupName, zones: cleanZones };
+		const newGroup: FptZoneGroup = {
+			id,
+			name: groupName,
+			zones: cleanZones,
+			...(fb ? { fault_block: fb } : {}),
+			...(ps ? { pressure_system: ps } : {})
+		};
 		this.zoneGroups = [...updated, newGroup];
-		this.groupZones = true;
+		this.groupMode = 'custom';
 		return newGroup;
+	}
+
+	setZoneGroupMeta(
+		id: string,
+		patch: { fault_block?: string | null; pressure_system?: string | null }
+	): void {
+		this.zoneGroups = this.zoneGroups.map((g) => {
+			if (g.id !== id) return g;
+			const nextFb =
+				patch.fault_block !== undefined
+					? (patch.fault_block ?? '').trim() || null
+					: (g.fault_block ?? null);
+			const nextPs =
+				patch.pressure_system !== undefined
+					? (patch.pressure_system ?? '').trim() || null
+					: (g.pressure_system ?? null);
+			return {
+				...g,
+				fault_block: nextFb,
+				pressure_system: nextPs
+			};
+		});
 	}
 
 	renameZoneGroup(id: string, nextName: string): void {
@@ -452,6 +553,7 @@ class FptState {
 		const target = this.zoneGroups.find((g) => g.id === groupId);
 		if (!target) return;
 		const alreadyInTarget = target.zones.some((z) => z.trim().toUpperCase() === zUp);
+		const targetScope = this.groupScopeKey(target);
 
 		this.zoneGroups = this.zoneGroups.map((g) => {
 			if (g.id === groupId) {
@@ -462,10 +564,11 @@ class FptState {
 						: [...g.zones, zClean]
 				};
 			}
-			// Remove from any other group when adding to target
-			return alreadyInTarget
-				? g
-				: { ...g, zones: g.zones.filter((z) => z.trim().toUpperCase() !== zUp) };
+			// Remove from another group only when it shares the same (well, fault_block) scope
+			if (!alreadyInTarget && this.groupScopeKey(g) === targetScope) {
+				return { ...g, zones: g.zones.filter((z) => z.trim().toUpperCase() !== zUp) };
+			}
+			return g;
 		});
 
 		if (!alreadyInTarget && this.activeZone.trim().toUpperCase() === zUp) {
@@ -480,7 +583,7 @@ class FptState {
 		if (this.activeZone.trim().toUpperCase() === target.name.trim().toUpperCase()) {
 			this.activeZone = 'ALL';
 		}
-		if (this.colorBy === 'group' && !this.zoneGroups.some((g) => g.zones.length > 0)) {
+		if (this.colorBy === 'group' && this.groupMode === 'custom' && !this.zoneGroups.some((g) => g.zones.length > 0)) {
 			this.colorBy = 'fluid';
 		}
 	}
@@ -488,7 +591,7 @@ class FptState {
 	resetZoneGroups(): void {
 		this.zoneGroups = [];
 		this.activeZone = 'ALL';
-		if (this.colorBy === 'group') this.colorBy = 'fluid';
+		if (this.colorBy === 'group' && this.groupMode === 'custom') this.colorBy = 'fluid';
 	}
 
 	importZoneGroupsFromTops(mode: 'block_system' | 'system' | 'block' = 'block_system'): number {
@@ -510,21 +613,23 @@ class FptState {
 			id: `fpt_tops_${now}_${idx}`,
 			name: g.name,
 			zones: g.zones,
+			fault_block: g.fault_block ?? null,
+			pressure_system: g.pressure_system ?? null,
 			...(g.wells.length === 1 && this.groupByWell ? { well_name: g.wells[0] } : {})
 		}));
-		this.groupZones = true;
+		this.groupMode = 'custom';
 		this.activeZone = 'ALL';
-		appStatus.success(`Populated ${derived.length} pressure system(s) from Formation Tops.`);
+		appStatus.success(`Seeded ${derived.length} custom group(s) from Formation Tops.`);
 		return derived.length;
 	}
 
-	/** Write current FPT pressure-system group names back onto matching formation tops' `pressure_system`. */
-	async syncZoneGroupsToTops(): Promise<number> {
+	/** Promote current custom FPT groups back onto Formation Tops (`fault_block` & `pressure_system`) and optionally switch back to live Tops mode. */
+	async syncZoneGroupsToTops(switchToTopsMode = true): Promise<number> {
 		const pid = workbench.projectId;
 		if (!pid) return 0;
 		const activeGroups = this.zoneGroups.filter((g) => g.name.trim() && g.zones.length > 0);
 		if (activeGroups.length === 0) {
-			appStatus.warn('Define at least one FPT pressure group before syncing to Tops.');
+			appStatus.warn('Define at least one custom FPT group before promoting to Tops.');
 			return 0;
 		}
 		this.isSaving = true;
@@ -543,11 +648,22 @@ class FptState {
 					.filter((t) => t.name && typeof t.depth === 'number' && Number.isFinite(t.depth))
 					.map((t) => {
 						const tUp = t.name.trim().toUpperCase();
-						const match = activeGroups.find(
-							(g) =>
-								(!g.well_name || g.well_name === w.name) &&
-								g.zones.some((z) => z.trim().toUpperCase() === tUp)
-						);
+						const tFbUp = (t.fault_block ?? '').trim().toUpperCase();
+						// Match block-scoped groups strictly when top already has a fault block, else fall back to unscoped
+						const match =
+							activeGroups.find(
+								(g) =>
+									(!g.well_name || g.well_name === w.name) &&
+									Boolean((g.fault_block ?? '').trim()) &&
+									(g.fault_block ?? '').trim().toUpperCase() === tFbUp &&
+									g.zones.some((z) => z.trim().toUpperCase() === tUp)
+							) ??
+							activeGroups.find(
+								(g) =>
+									(!g.well_name || g.well_name === w.name) &&
+									(!tFbUp || !(g.fault_block ?? '').trim()) &&
+									g.zones.some((z) => z.trim().toUpperCase() === tUp)
+							);
 						if (!match) {
 							return {
 								name: t.name,
@@ -556,10 +672,9 @@ class FptState {
 								pressure_system: t.pressure_system ?? null
 							};
 						}
-						// If group name is "Block · System", preserve Block and write System part; else write full group name
-						let nextFb = t.fault_block ?? null;
-						let nextPs = match.name.trim();
-						if (nextPs.includes(' · ')) {
+						let nextFb = (match.fault_block ?? '').trim() || (t.fault_block ?? null);
+						let nextPs = (match.pressure_system ?? '').trim() || match.name.trim();
+						if (!match.pressure_system && nextPs.includes(' · ')) {
 							const [fbPart, psPart] = nextPs.split(' · ', 2).map((s) => s.trim());
 							if (fbPart && psPart) {
 								if (!nextFb) nextFb = fbPart;
@@ -591,12 +706,20 @@ class FptState {
 			}
 
 			if (updatedWells > 0) {
-				this.statusMsg = `Synced pressure systems to Formation Tops for ${updatedWells} well(s) ✓`;
+				if (switchToTopsMode) {
+					this.groupMode = 'tops';
+					this.activeZone = 'ALL';
+				}
+				this.statusMsg = `Promoted groups to Formation Tops for ${updatedWells} well(s) ✓`;
 				appStatus.success(this.statusMsg);
 				if (projectData.stickPlotResult) void projectData.loadStickPlot(true);
 				await this.analyze();
 			} else {
-				appStatus.info('Formation Tops already match the current FPT pressure systems.');
+				if (switchToTopsMode) {
+					this.groupMode = 'tops';
+					this.activeZone = 'ALL';
+				}
+				appStatus.info('Formation Tops already match the current FPT groups.');
 			}
 			return updatedWells;
 		} catch (e: any) {
@@ -611,6 +734,8 @@ class FptState {
 		name: string;
 		zones: string[];
 		well_name?: string;
+		fault_block?: string;
+		pressure_system?: string;
 		allowed_fluids?: FptPhase[];
 	}> {
 		return this.zoneGroups
@@ -619,10 +744,14 @@ class FptState {
 				const name = g.name.trim();
 				const flKey = this.findKeyCI(this.allowedFluidsByZone, name);
 				const explicitFluids = flKey ? this.allowedFluidsByZone[flKey] : undefined;
+				const fb = (g.fault_block ?? '').trim();
+				const ps = (g.pressure_system ?? '').trim();
 				return {
 					name,
 					zones: [...g.zones],
 					...(this.groupByWell && g.well_name ? { well_name: g.well_name } : {}),
+					...(fb ? { fault_block: fb } : {}),
+					...(ps ? { pressure_system: ps } : {}),
 					...(explicitFluids?.length ? { allowed_fluids: [...explicitFluids] } : {})
 				};
 			});
@@ -683,6 +812,7 @@ class FptState {
 		this.overrides = DEFAULT_OVERRIDES();
 		this.overridesByZone = {};
 		this.zoneGroups = [];
+		this.groupMode = 'tops';
 		this.allowedFluidsByZone = {};
 		this.allowedFluids = ['OIL', 'WATER'];
 		this.fluidSystem = 'OIL_WATER';
@@ -698,6 +828,7 @@ class FptState {
 	}
 
 	private hasNonDefaultInterpretation(): boolean {
+		if (this.groupMode !== 'tops') return true;
 		if (this.zoneGroups.length > 0) return true;
 		if (Object.keys(this.overridesByZone).length > 0) return true;
 		if (Object.keys(this.allowedFluidsByZone).length > 0) return true;
@@ -709,13 +840,30 @@ class FptState {
 		return false;
 	}
 
+	private resolveGroupModeFromSnapshot(p: Record<string, any>, groups: FptZoneGroup[]): FptGroupMode {
+		const validModes: FptGroupMode[] = [
+			'tops',
+			'block_system',
+			'pressure_system',
+			'fault_block',
+			'zone',
+			'custom',
+			'none'
+		];
+		if (typeof p.groupMode === 'string' && validModes.includes(p.groupMode as FptGroupMode)) {
+			return p.groupMode as FptGroupMode;
+		}
+		if (p.groupZones === false) return 'none';
+		if (groups.some((g) => g.zones.length > 0)) return 'custom';
+		return 'tops';
+	}
+
 	private applySnapshot(p: Record<string, any>): void {
 		if (p.pressureUnit) this.pressureUnit = p.pressureUnit;
 		if (p.depthUnit) this.depthUnit = p.depthUnit;
 		if (p.method) this.method = p.method;
 		if (Number.isFinite(p.nSimulations)) this.nSimulations = p.nSimulations;
 		if (typeof p.useZoneFilter === 'boolean') this.useZoneFilter = p.useZoneFilter;
-		if (typeof p.groupZones === 'boolean') this.groupZones = p.groupZones;
 		if (typeof p.groupByWell === 'boolean') this.groupByWell = p.groupByWell;
 		if (Array.isArray(p.zoneGroups)) {
 			this.zoneGroups = p.zoneGroups
@@ -726,11 +874,18 @@ class FptState {
 					zones: g.zones.map((z: any) => String(z).trim()).filter(Boolean),
 					...(typeof g.well_name === 'string' && g.well_name.trim()
 						? { well_name: g.well_name.trim() }
+						: {}),
+					...(typeof g.fault_block === 'string' && g.fault_block.trim()
+						? { fault_block: g.fault_block.trim() }
+						: {}),
+					...(typeof g.pressure_system === 'string' && g.pressure_system.trim()
+						? { pressure_system: g.pressure_system.trim() }
 						: {})
 				}));
 		} else {
 			this.zoneGroups = [];
 		}
+		this.groupMode = this.resolveGroupModeFromSnapshot(p, this.zoneGroups);
 		this.activeZone = p.activeZone || 'ALL';
 		const def = DEFAULT_OVERRIDES();
 		if (p.overrides) {
@@ -922,7 +1077,11 @@ class FptState {
 					: {};
 
 			const mappedGroupNames = new Set<string>();
-			if (Array.isArray(params.zoneGroups)) {
+			const wellMode = this.resolveGroupModeFromSnapshot(
+				params,
+				Array.isArray(params.zoneGroups) ? params.zoneGroups : []
+			);
+			if (wellMode === 'custom' && Array.isArray(params.zoneGroups)) {
 				for (const g of params.zoneGroups) {
 					const rawGName = String(g?.name || '').trim();
 					const zones = Array.isArray(g?.zones)
@@ -935,7 +1094,13 @@ class FptState {
 						id: `grp_composed_${idxCounter++}_${wn}`,
 						name: outName,
 						zones,
-						...(separateByWell ? { well_name: wn } : {})
+						...(separateByWell ? { well_name: wn } : {}),
+						...(typeof g?.fault_block === 'string' && g.fault_block.trim()
+							? { fault_block: g.fault_block.trim() }
+							: {}),
+						...(typeof g?.pressure_system === 'string' && g.pressure_system.trim()
+							? { pressure_system: g.pressure_system.trim() }
+							: {})
 					});
 
 					// Carry over overrides for this group (falling back to well's global overrides)
@@ -1000,7 +1165,10 @@ class FptState {
 			this.allowedFluids = mergedAllowed;
 			this.fluidSystem = this.inferFluidSystem(mergedAllowed);
 		}
-		this.groupZones = true;
+		this.groupMode =
+			composedGroups.length > 0
+				? 'custom'
+				: this.resolveGroupModeFromSnapshot(firstP, []);
 		const names = perWellParams.map((x) => x.wn);
 		this.statusMsg = `Loaded saved interpretations from ${names.length} well(s): ${names.join(', ')}`;
 		return true;
@@ -1193,9 +1361,13 @@ class FptState {
 						? [...workbench.selectedPressureSystems]
 						: null,
 				active_zone: this.activeZone !== 'ALL' ? this.activeZone : null,
-				group_by_zone: this.groupZones,
+				group_by_zone: this.groupMode !== 'none',
+				group_mode: this.groupMode,
 				group_by_well: this.groupByWell,
-				zone_groups: zoneGroupsPayload.length > 0 ? zoneGroupsPayload : null,
+				zone_groups:
+					this.groupMode === 'custom' && zoneGroupsPayload.length > 0
+						? zoneGroupsPayload
+						: null,
 				pressure_unit: this.pressureUnit,
 				depth_unit: this.depthUnit,
 				regression_method: this.method,
@@ -1352,7 +1524,7 @@ class FptState {
 		return c && Number.isFinite(c.tvdss_p50_m) ? c.tvdss_p50_m : null;
 	}
 
-	/** Push the FWL (OWC or GWC) into the multi-well SHF parameters (fanned out to all member zones of a group). */
+	/** Push the FWL (OWC or GWC) into the multi-well SHF parameters (block-scoped when compartment has a single fault_block). */
 	applyFwlToShf(key: 'OWC' | 'GWC', zone?: string): void {
 		const targetZone = zone ?? (this.activeZone !== 'ALL' ? this.activeZone : this.scopeZones()?.[0]);
 		const z = this.contactTvdssM(key, targetZone);
@@ -1360,16 +1532,23 @@ class FptState {
 		const fwl = Number(z.toFixed(2));
 		if (targetZone && targetZone !== 'ALL') {
 			const members = this.memberZonesOf(targetZone);
+			const bzKey = this.result?.by_zone
+				? this.findKeyCI(this.result.by_zone, targetZone)
+				: undefined;
+			const zRes = bzKey ? this.result?.by_zone?.[bzKey] : undefined;
+			const fbTag = (zRes?.fault_block ?? '').trim() || null;
 			if (members.length > 0) {
 				const nextMap = { ...projectData.shfParams.fwlByZone };
 				for (const mz of members) {
-					nextMap[mz] = fwl;
+					const mapKey = fbTag ? `${fbTag}::${mz}` : mz;
+					nextMap[mapKey] = fwl;
 				}
 				projectData.shfParams.fwlByZone = nextMap;
+				const blockNote = fbTag ? ` [${fbTag}]` : '';
 				this.lastApplied =
 					members.length > 1
-						? `FWL ${fwl} m TVDSS → SHF zones: ${members.join(', ')} (${targetZone})`
-						: `FWL ${fwl} m TVDSS → SHF zone '${members[0]}'`;
+						? `FWL ${fwl} m TVDSS → SHF${blockNote} zones: ${members.join(', ')} (${targetZone})`
+						: `FWL ${fwl} m TVDSS → SHF${blockNote} zone '${members[0]}'`;
 			} else {
 				projectData.shfParams.fwl = fwl;
 				this.lastApplied = `FWL ${fwl} m TVDSS → SHF (field-wide)`;
@@ -1388,10 +1567,10 @@ class FptState {
 		const targetZone = zone ?? this.activeZone;
 		this.isSaving = true;
 		try {
-			// When viewing ALL with multiple compartments, write each compartment tagged with its member zones
+			// When viewing ALL with multiple compartments, write each compartment tagged with its member zones & fault_block
 			if (
 				(!targetZone || targetZone === 'ALL') &&
-				this.groupZones &&
+				this.groupMode !== 'none' &&
 				this.result.by_zone &&
 				Object.keys(this.result.by_zone).length > 1
 			) {
@@ -1405,12 +1584,22 @@ class FptState {
 					}
 					if (!Object.keys(contacts).length) continue;
 					const members = this.memberZonesOf(gName);
-					const gPts = (this.result?.points ?? []).filter(
-						(p) => (p.zone_group || p.zone || '').trim().toUpperCase() === gName.trim().toUpperCase()
-					);
-					const gBlocks = [...new Set(gPts.map((p) => (p.fault_block ?? '').trim()).filter(Boolean))];
-					const gBlockTag = gBlocks.length === 1 ? gBlocks[0] : null;
-					const gWells = [...new Set(gPts.map((p) => p.well_name).filter(Boolean))];
+					const gBlockTag = (zRes.fault_block ?? '').trim() || null;
+					const gWells =
+						Array.isArray(zRes.wells) && zRes.wells.length > 0
+							? zRes.wells
+							: [
+									...new Set(
+										(this.result?.points ?? [])
+											.filter(
+												(p) =>
+													(p.zone_group || p.zone || '').trim().toUpperCase() ===
+													gName.trim().toUpperCase()
+											)
+											.map((p) => p.well_name)
+											.filter(Boolean)
+									)
+								];
 					const res = await postJson<any>(`${base}/apply-contacts`, {
 						contacts,
 						well_names: gBlockTag && gWells.length > 0 ? gWells : this.scopeWells(),
@@ -1439,15 +1628,29 @@ class FptState {
 			}
 			if (!Object.keys(contacts).length) return;
 			const members = targetZone && targetZone !== 'ALL' ? this.memberZonesOf(targetZone) : [];
-			const scopedPts = (this.result?.points ?? []).filter((p) => {
-				if (!targetZone || targetZone === 'ALL') return true;
-				return (p.zone_group || p.zone || '').trim().toUpperCase() === targetZone.trim().toUpperCase();
-			});
-			const scopedBlocks = [
-				...new Set(scopedPts.map((p) => (p.fault_block ?? '').trim()).filter(Boolean))
-			];
-			const scopedBlockTag = scopedBlocks.length === 1 ? scopedBlocks[0] : null;
-			const scopedWells = [...new Set(scopedPts.map((p) => p.well_name).filter(Boolean))];
+			const bzKey =
+				targetZone && targetZone !== 'ALL' && this.result?.by_zone
+					? this.findKeyCI(this.result.by_zone, targetZone)
+					: undefined;
+			const targetRes = bzKey ? this.result?.by_zone?.[bzKey] : undefined;
+			let scopedBlockTag = (targetRes?.fault_block ?? '').trim() || null;
+			let scopedWells: string[] =
+				Array.isArray(targetRes?.wells) && targetRes.wells.length > 0 ? targetRes.wells : [];
+			if (!scopedBlockTag || scopedWells.length === 0) {
+				const scopedPts = (this.result?.points ?? []).filter((p) => {
+					if (!targetZone || targetZone === 'ALL') return true;
+					return (p.zone_group || p.zone || '').trim().toUpperCase() === targetZone.trim().toUpperCase();
+				});
+				if (!scopedBlockTag) {
+					const scopedBlocks = [
+						...new Set(scopedPts.map((p) => (p.fault_block ?? '').trim()).filter(Boolean))
+					];
+					scopedBlockTag = scopedBlocks.length === 1 ? scopedBlocks[0] : null;
+				}
+				if (scopedWells.length === 0) {
+					scopedWells = [...new Set(scopedPts.map((p) => p.well_name).filter(Boolean))];
+				}
+			}
 			const res = await postJson<any>(`${base}/apply-contacts`, {
 				contacts,
 				well_names: scopedBlockTag && scopedWells.length > 0 ? scopedWells : this.scopeWells(),
@@ -1475,7 +1678,8 @@ class FptState {
 			method: this.method,
 			nSimulations: this.nSimulations,
 			useZoneFilter: this.useZoneFilter,
-			groupZones: this.groupZones,
+			groupMode: this.groupMode,
+			groupZones: this.groupMode !== 'none',
 			groupByWell: this.groupByWell,
 			zoneGroups: $state.snapshot(this.zoneGroups),
 			activeZone: this.activeZone,
@@ -1607,7 +1811,18 @@ class FptState {
 
 		const pu: FptPressureUnit = params.pressureUnit || this.pressureUnit || 'psi';
 		const method: FptMethod = params.method || 'ols';
-		const groupZones = typeof params.groupZones === 'boolean' ? params.groupZones : true;
+		const rawZoneGroups = Array.isArray(params.zoneGroups)
+			? params.zoneGroups.filter(
+					(g: any) =>
+						g &&
+						typeof g.name === 'string' &&
+						g.name.trim() &&
+						Array.isArray(g.zones) &&
+						g.zones.length > 0
+				)
+			: [];
+		const overlayGroupMode = this.resolveGroupModeFromSnapshot(params, rawZoneGroups);
+		const groupZones = overlayGroupMode !== 'none';
 		const excessRefMode: FptExcessRefMode =
 			params.excessRefMode === 'per_group' ? 'per_group' : 'shared';
 		const sharedRegionalWater = Boolean(params.sharedRegionalWater);
@@ -1625,27 +1840,23 @@ class FptState {
 			}
 		}
 
-		const zoneGroupsPayload = Array.isArray(params.zoneGroups)
-			? params.zoneGroups
-					.filter(
-						(g: any) =>
-							g &&
-							typeof g.name === 'string' &&
-							g.name.trim() &&
-							Array.isArray(g.zones) &&
-							g.zones.length > 0
-					)
-					.map((g: any) => {
+		const zoneGroupsPayload =
+			overlayGroupMode === 'custom'
+				? rawZoneGroups.map((g: any) => {
 						const name = String(g.name).trim();
 						const flKey = this.findKeyCI(allowedFluidsByZone, name);
 						const explicitFluids = flKey ? allowedFluidsByZone[flKey] : undefined;
+						const fb = typeof g.fault_block === 'string' ? g.fault_block.trim() : '';
+						const ps = typeof g.pressure_system === 'string' ? g.pressure_system.trim() : '';
 						return {
 							name,
 							zones: g.zones.map((z: any) => String(z).trim()).filter(Boolean),
+							...(fb ? { fault_block: fb } : {}),
+							...(ps ? { pressure_system: ps } : {}),
 							...(explicitFluids?.length ? { allowed_fluids: [...explicitFluids] } : {})
 						};
 					})
-			: [];
+				: [];
 
 		const buildOv = (ovRec: Record<string, any> | undefined): Record<string, any> => {
 			const out: Record<string, any> = {};
@@ -1684,6 +1895,7 @@ class FptState {
 			zones: null,
 			active_zone: null,
 			group_by_zone: groupZones,
+			group_mode: overlayGroupMode,
 			zone_groups: zoneGroupsPayload.length > 0 ? zoneGroupsPayload : null,
 			pressure_unit: pu,
 			depth_unit: depthUnit,

@@ -7,6 +7,7 @@
 		FPT_DENSITY_BOUNDS,
 		FPT_FLUID_COLORS,
 		FPT_PHASES,
+		type FptGroupMode,
 		type FptOverride,
 		type FptPhase
 	} from '$lib/state/fpt.svelte';
@@ -62,9 +63,19 @@
 		});
 	});
 
-	// Debounced live re-analysis whenever scope or settings change
+	// Debounced live re-analysis whenever scope, settings, or Tops Block/System tags change
 	let debounceId: ReturnType<typeof setTimeout> | null = null;
 	$effect(() => {
+		const topsSig = fpt.isTopsDrivenMode
+			? projectData.wells
+					.map(
+						(w) =>
+							`${w.name}:${(w.formation_tops ?? [])
+								.map((t) => `${t.name}|${t.fault_block ?? ''}|${t.pressure_system ?? ''}`)
+								.join(',')}`
+					)
+					.join(';')
+			: '';
 		const sig = JSON.stringify({
 			pid: workbench.projectId,
 			pu: fpt.pressureUnit,
@@ -72,14 +83,15 @@
 			m: fpt.method,
 			n: fpt.nSimulations,
 			zf: fpt.useZoneFilter,
-			gz: fpt.groupZones,
+			gm: fpt.groupMode,
 			gw: fpt.groupByWell,
-			zg: $state.snapshot(fpt.zoneGroups),
+			zg: fpt.groupMode === 'custom' ? $state.snapshot(fpt.zoneGroups) : null,
 			az: fpt.activeZone,
 			zones: workbench.selectedZones,
 			blocks: workbench.selectedBlocks,
 			systems: workbench.selectedPressureSystems,
 			wells: projectData.selectedWellNames,
+			topsSig,
 			ov: $state.snapshot(fpt.overrides),
 			ovz: $state.snapshot(fpt.overridesByZone),
 			ref: fpt.refDensity,
@@ -108,6 +120,36 @@
 	let activeFluidSystem = $derived(fpt.getFluidSystem());
 	let activeGroupCount = $derived(fpt.zoneGroups.filter((g) => g.zones.length > 0).length);
 	let ungroupedZones = $derived(availableZones.filter((z) => !fpt.groupForZone(z)));
+	let hasTopsTags = $derived(
+		fpt.availableBlocks.length > 0 ||
+			fpt.availablePressureSystems.length > 0 ||
+			projectData.topsCompartmentGroups.length > 0
+	);
+	let knownBlocks = $derived(
+		[
+			...new Set([
+				...projectData.allBlocks,
+				...fpt.availableBlocks
+			])
+		].sort()
+	);
+	let knownPressureSystems = $derived(
+		[
+			...new Set([
+				...projectData.allPressureSystems,
+				...fpt.availablePressureSystems
+			])
+		].sort()
+	);
+
+	function handleGroupModeChange(next: FptGroupMode) {
+		fpt.setGroupMode(next);
+		if (next === 'custom' && fpt.zoneGroups.length === 0) {
+			showGroupEditor = true;
+		} else if (next !== 'custom') {
+			showGroupEditor = false;
+		}
+	}
 
 	let groupCounts = $derived.by(() => {
 		const map: Record<string, number> = {};
@@ -276,24 +318,41 @@
 				</div>
 			{/if}
 
-			<!-- Zone / Pressure System Selector -->
-			{#if availableZones.length > 1 || fpt.zoneGroups.length > 0}
+			<!-- Compartment / Pressure System Grouping -->
+			{#if availableZones.length > 1 || availableGroups.length > 0 || fpt.zoneGroups.length > 0 || hasTopsTags}
 				<div
 					class="mt-1.5 flex flex-col gap-1 border-t border-[var(--border-hairline)] pt-1.5"
 				>
 					<div class="flex items-center justify-between gap-1 text-[10px]">
-						<span class="font-semibold text-[var(--text-primary)]"
-							>Pressure System / Zone:</span
-						>
-						<div class="flex items-center gap-1.5">
-							<label
-								class="flex cursor-pointer items-center gap-1 text-[9.5px] text-[var(--text-muted)]"
-								title="Fit gradients and contacts per zone or pressure group"
+						<div class="flex items-center gap-1">
+							<span class="font-semibold text-[var(--text-primary)]">Group by:</span>
+							<select
+								value={fpt.groupMode}
+								onchange={(e) =>
+									handleGroupModeChange(
+										(e.currentTarget as HTMLSelectElement).value as FptGroupMode
+									)}
+								class="h-5 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[9.5px] font-medium text-[var(--text-primary)]"
+								title="How FPT pressure stations are partitioned into compartments"
 							>
-								<input type="checkbox" bind:checked={fpt.groupZones} class="h-3 w-3" />
-								<span>By zone</span>
-							</label>
-							{#if fpt.groupZones && availableZones.length > 1}
+								<option value="tops">Tops (Block × Sys)</option>
+								<option value="pressure_system">Pressure System</option>
+								<option value="fault_block">Fault Block</option>
+								<option value="zone">Zone</option>
+								<option value="custom">Custom Groups</option>
+								<option value="none">All (Pooled)</option>
+							</select>
+						</div>
+						<div class="flex items-center gap-1">
+							{#if fpt.isTopsDrivenMode && hasTopsTags}
+								<span
+									class="rounded-xs border border-indigo-200 bg-indigo-50 px-1 py-0.5 text-[8.5px] font-semibold text-indigo-700"
+									title="Compartments stay live-synced with Formation Tops Fault Block & Pressure System tags"
+								>
+									Live · Tops
+								</span>
+							{/if}
+							{#if fpt.groupMode === 'custom'}
 								<button
 									type="button"
 									onclick={() => (showGroupEditor = !showGroupEditor)}
@@ -301,11 +360,11 @@
 									activeGroupCount > 0
 										? 'border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100'
 										: 'border-[var(--border-hairline)] bg-white text-[var(--text-secondary)] hover:bg-slate-50'}"
-									title="Group communicating zones that share a single pressure system"
+									title="Configure custom pressure system groups"
 								>
 									{activeGroupCount > 0
 										? `Groups (${activeGroupCount})`
-										: 'Group zones'}
+										: 'Edit groups'}
 									{showGroupEditor ? '▴' : '▾'}
 								</button>
 							{/if}
@@ -324,16 +383,21 @@
 								All ({res?.points?.length ?? 0})
 							</button>
 							{#each availableGroups as g (g)}
+								{@const zMeta = res?.by_zone?.[g]}
 								{@const members = fpt.memberZonesOf(g)}
 								{@const isMulti = members.length > 1}
-								{@const hasOffset =
-									(res?.by_zone?.[g]?.zone_offsets?.length ?? 0) > 0}
+								{@const hasOffset = (zMeta?.zone_offsets?.length ?? 0) > 0}
+								{@const metaHint = [
+									zMeta?.fault_block ? `Block: ${zMeta.fault_block}` : '',
+									zMeta?.pressure_system ? `System: ${zMeta.pressure_system}` : '',
+									members.length > 0 ? `Zones: ${members.join(', ')}` : ''
+								]
+									.filter(Boolean)
+									.join(' · ')}
 								<button
 									type="button"
 									onclick={() => (fpt.activeZone = g)}
-									title={isMulti
-										? `Shared pressure system: ${members.join(', ')}`
-										: g}
+									title={metaHint || g}
 									class="flex items-center gap-1 rounded-xs px-1.5 py-0.5 text-[9.5px] font-medium transition-colors {fpt.activeZone ===
 									g
 										? 'bg-[var(--accent-primary)] font-semibold text-white'
@@ -389,14 +453,24 @@
 						</label>
 					{/if}
 
-					<!-- Inline Zone Group Manager -->
-					{#if showGroupEditor && fpt.groupZones}
+					<!-- Inline Custom Group Manager (explicit override scratchpad) -->
+					{#if showGroupEditor && fpt.groupMode === 'custom'}
+						<datalist id="fpt-known-blocks">
+							{#each knownBlocks as b (b)}
+								<option value={b}></option>
+							{/each}
+						</datalist>
+						<datalist id="fpt-known-systems">
+							{#each knownPressureSystems as s (s)}
+								<option value={s}></option>
+							{/each}
+						</datalist>
 						<div
 							class="mt-1 space-y-1.5 rounded-xs border border-sky-200 bg-white p-1.5 text-[10px]"
 						>
 							<div class="flex items-center justify-between gap-1">
 								<span class="font-semibold text-[var(--text-primary)]"
-									>Shared Pressure Systems</span
+									>Custom Compartment Overrides</span
 								>
 								<div class="flex items-center gap-1">
 									{#if projectData.topsCompartmentGroups.length > 0}
@@ -404,20 +478,20 @@
 											type="button"
 											onclick={() => fpt.importZoneGroupsFromTops()}
 											class="rounded-xs border border-indigo-300 bg-indigo-50 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-800 hover:bg-indigo-100"
-											title="Auto-populate pressure systems from Formation Tops Fault Block & Pressure System tags"
+											title="Seed custom groups from current Formation Tops Fault Block & Pressure System tags"
 										>
-											↓ From Tops ({projectData.topsCompartmentGroups.length})
+											Seed from Tops ({projectData.topsCompartmentGroups.length})
 										</button>
 									{/if}
 									{#if activeGroupCount > 0}
 										<button
 											type="button"
 											disabled={fpt.isSaving}
-											onclick={() => fpt.syncZoneGroupsToTops()}
+											onclick={() => fpt.syncZoneGroupsToTops(true)}
 											class="rounded-xs border border-teal-300 bg-teal-50 px-1.5 py-0.5 text-[9px] font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50"
-											title="Write these FPT pressure system group names back to matching Formation Tops"
+											title="Write these custom Block & Pressure System assignments back to Formation Tops and switch to live Tops mode"
 										>
-											↑ Sync to Tops
+											↑ Promote to Tops
 										</button>
 									{/if}
 									<button
@@ -425,7 +499,7 @@
 										onclick={() => fpt.createZoneGroup()}
 										class="rounded-xs border border-[var(--accent-primary)] bg-blue-50 px-1.5 py-0.5 text-[9px] font-semibold text-[var(--accent-primary)] hover:bg-blue-100"
 									>
-										+ New Group
+										+ New
 									</button>
 									{#if fpt.zoneGroups.length > 0}
 										<button
@@ -440,15 +514,16 @@
 								</div>
 							</div>
 							<p class="text-[9px] leading-snug text-[var(--text-muted)]">
-								Pool hydraulically communicating zones into one group for joint
-								gradient &amp; contact fitting. Ungrouped zones remain independent.
+								Override Tops grouping temporarily to test communication hypotheses.
+								Optional Block tags keep same-named zones separate across fault
+								blocks. Ungrouped zones fall back to Tops / raw zone.
 							</p>
 							{#if fpt.zoneGroups.length === 0}
 								<div
 									class="rounded-xs border border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-center text-[9.5px] text-[var(--text-muted)]"
 								>
-									No custom groups yet. Click <strong>+ New Group</strong> to
-									combine zones.
+									No custom groups yet. Click <strong>+ New</strong> or
+									<strong>Seed from Tops</strong> to start.
 								</div>
 							{:else}
 								<div class="space-y-1.5">
@@ -483,9 +558,43 @@
 													×
 												</button>
 											</div>
+											<div class="mb-1 grid grid-cols-2 gap-1">
+												<input
+													type="text"
+													list="fpt-known-blocks"
+													value={grp.fault_block ?? ''}
+													onchange={(e) =>
+														fpt.setZoneGroupMeta(grp.id, {
+															fault_block: (
+																e.currentTarget as HTMLInputElement
+															).value
+														})}
+													placeholder="Fault Block (opt.)"
+													class="h-4.5 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[9px] text-[var(--text-primary)]"
+													title="Scope this group to points in a specific Fault Block"
+												/>
+												<input
+													type="text"
+													list="fpt-known-systems"
+													value={grp.pressure_system ?? ''}
+													onchange={(e) =>
+														fpt.setZoneGroupMeta(grp.id, {
+															pressure_system: (
+																e.currentTarget as HTMLInputElement
+															).value
+														})}
+													placeholder="Pressure System (opt.)"
+													class="h-4.5 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[9px] text-[var(--text-primary)]"
+													title="Pressure system tag written back when promoting to Tops"
+												/>
+											</div>
 											<div class="flex flex-wrap gap-1">
 												{#each availableZones as z (z)}
-													{@const owner = fpt.groupForZone(z)}
+													{@const owner = fpt.groupForZone(
+														z,
+														grp.fault_block ?? null,
+														grp.well_name ?? null
+													)}
 													{@const inThis = owner?.id === grp.id}
 													{@const inOther = owner && owner.id !== grp.id}
 													<button
@@ -516,7 +625,7 @@
 							{/if}
 							{#if ungroupedZones.length > 0 && fpt.zoneGroups.length > 0}
 								<div class="text-[9px] text-[var(--text-muted)]">
-									Independent: {ungroupedZones.join(', ')}
+									Unassigned to custom group: {ungroupedZones.join(', ')}
 								</div>
 							{/if}
 						</div>
@@ -526,7 +635,8 @@
 
 			<p class="mt-1 text-[9.5px] leading-snug text-[var(--text-muted)]">
 				TVDSS is resolved per well from a TVDSS/TVD curve or directional survey (same
-				reference as SHF). Points are fitted per zone or custom pressure system.
+				reference as SHF). Compartments follow Formation Tops Block / Pressure System tags
+				live, falling back to raw zone when untagged.
 			</p>
 		</div>
 

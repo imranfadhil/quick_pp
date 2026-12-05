@@ -3730,9 +3730,15 @@ class ProjectDataState {
 		return importedCount;
 	}
 
-	/** Inspect saved FPT module parameters for reusable hydraulic zone groups & fluid systems. */
+	/** Inspect saved FPT module parameters (or live Tops-driven FPT mode) for reusable hydraulic zone groups & fluid systems. */
 	getFptGroupsForShfImport(): {
-		groups: Array<{ name: string; zones: string[]; fluidSystem?: ShfFluidSystemMode }>;
+		groups: Array<{
+			name: string;
+			zones: string[];
+			fault_block?: string | null;
+			pressure_system?: string | null;
+			fluidSystem?: ShfFluidSystemMode;
+		}>;
 		sourceLabel: string;
 	} | null {
 		const fptMap = (this.projectModuleParams as any)?.fpt;
@@ -3747,14 +3753,11 @@ class ProjectDataState {
 			return 'auto';
 		};
 
-		// Prefer the field-wide ('all') or multi-well entry, falling back to most recent entry with zoneGroups
-		const entries = Object.entries(fptMap)
-			.filter(([, entry]: [string, any]) => entry && typeof entry === 'object')
-			.map(([key, entry]: [string, any]) => ({
-				key,
-				entry,
-				ts: new Date(entry.saved_at || 0).getTime() || 0,
-				groups: Array.isArray(entry.params?.zoneGroups)
+		const allEntries = Object.entries(fptMap)
+			.filter(([, entry]: [string, any]) => entry && typeof entry === 'object' && entry.params)
+			.map(([key, entry]: [string, any]) => {
+				const rawMode = String(entry.params?.groupMode || '').trim().toLowerCase();
+				const customGroups = Array.isArray(entry.params?.zoneGroups)
 					? entry.params.zoneGroups.filter(
 							(g: any) =>
 								g &&
@@ -3762,60 +3765,124 @@ class ProjectDataState {
 								Array.isArray(g.zones) &&
 								g.zones.length > 0
 						)
-					: []
-			}))
-			.filter((e) => e.groups.length > 0);
+					: [];
+				return {
+					key,
+					entry,
+					ts: new Date(entry.saved_at || 0).getTime() || 0,
+					groupMode: rawMode,
+					groups: customGroups
+				};
+			})
+			.sort((a, b) => {
+				const aField = a.key === 'all' || a.key.startsWith('wells:') ? 1 : 0;
+				const bField = b.key === 'all' || b.key.startsWith('wells:') ? 1 : 0;
+				if (aField !== bField) return bField - aField;
+				return b.ts - a.ts;
+			});
 
-		if (entries.length === 0) return null;
+		if (allEntries.length === 0) return null;
 
-		entries.sort((a, b) => {
-			const aField = a.key === 'all' || a.key.startsWith('wells:') ? 1 : 0;
-			const bField = b.key === 'all' || b.key.startsWith('wells:') ? 1 : 0;
-			if (aField !== bField) return bField - aField;
-			return b.ts - a.ts;
-		});
+		// Prefer the latest field-wide entry if it uses a Tops-driven mode or has custom groups
+		const topsModeEntry = allEntries.find((e) =>
+			['tops', 'block_system', 'pressure_system', 'fault_block'].includes(e.groupMode)
+		);
+		const customEntry = allEntries.find((e) => e.groups.length > 0 && (!e.groupMode || e.groupMode === 'custom'));
+		const chosen =
+			allEntries[0].groupMode && ['tops', 'block_system', 'pressure_system', 'fault_block'].includes(allEntries[0].groupMode)
+				? allEntries[0]
+				: (customEntry ?? topsModeEntry ?? null);
+		if (!chosen) return null;
 
-		const chosen = entries[0];
 		const flByZone = chosen.entry.params?.allowedFluidsByZone ?? {};
+
+		// When FPT is in a live Tops-driven mode, derive groups directly from Tops and overlay FPT fluid systems
+		if (['tops', 'block_system', 'pressure_system', 'fault_block'].includes(chosen.groupMode)) {
+			const topsMode: 'block_system' | 'system' | 'block' =
+				chosen.groupMode === 'pressure_system'
+					? 'system'
+					: chosen.groupMode === 'fault_block'
+						? 'block'
+						: 'block_system';
+			const derived = deriveCompartmentGroupsFromTops(this.wells, { mode: topsMode });
+			if (derived.length > 0) {
+				const groups = derived.map((d) => {
+					const flKey = this.findKeyCI(flByZone, d.name);
+					return {
+						name: d.name,
+						zones: d.zones,
+						fault_block: d.fault_block ?? null,
+						pressure_system: d.pressure_system ?? null,
+						fluidSystem: flKey ? mapFptFluids(flByZone[flKey]) : undefined
+					};
+				});
+				return {
+					groups,
+					sourceLabel:
+						chosen.key === 'all' ? 'FPT · Tops (All wells)' : `FPT · Tops (${chosen.key})`
+				};
+			}
+		}
+
+		if (chosen.groups.length === 0) return null;
+
 		const merged = new Map<
 			string,
-			{ name: string; zones: string[]; fluidSystem?: ShfFluidSystemMode }
+			{
+				name: string;
+				zones: string[];
+				fault_block?: string | null;
+				pressure_system?: string | null;
+				fluidSystem?: ShfFluidSystemMode;
+			}
 		>();
 		for (const g of chosen.groups) {
-			// Strip optional well prefix ("WELL · GroupName" -> "GroupName") when pooling into field SHF
 			const rawName = String(g.name).trim();
-			const cleanName = rawName.includes(' · ')
-				? rawName.split(' · ').slice(1).join(' · ').trim()
-				: rawName;
+			const wellPrefix = g.well_name ? `${String(g.well_name).trim()} · ` : '';
+			const cleanName =
+				wellPrefix && rawName.startsWith(wellPrefix)
+					? rawName.slice(wellPrefix.length).trim()
+					: rawName;
 			if (!cleanName) continue;
 			const zones: string[] = g.zones.map((z: any) => String(z).trim()).filter(Boolean);
+			const fb = g.fault_block ? String(g.fault_block).trim() : null;
+			const ps = g.pressure_system ? String(g.pressure_system).trim() : null;
 			const flKey = this.findKeyCI(flByZone, rawName) ?? this.findKeyCI(flByZone, cleanName);
-			const fs = flKey ? mapFptFluids(flByZone[flKey]) : undefined;
-			const existing = merged.get(cleanName.toUpperCase());
+			const fs =
+				(Array.isArray(g.allowed_fluids) && g.allowed_fluids.length > 0
+					? mapFptFluids(g.allowed_fluids)
+					: undefined) ?? (flKey ? mapFptFluids(flByZone[flKey]) : undefined);
+			const mergeKey = `${(fb ?? '').toUpperCase()}::${cleanName.toUpperCase()}`;
+			const existing = merged.get(mergeKey);
 			if (existing) {
 				existing.zones = [...new Set([...existing.zones, ...zones])];
 				if (!existing.fluidSystem && fs) existing.fluidSystem = fs;
 			} else {
-				merged.set(cleanName.toUpperCase(), {
+				merged.set(mergeKey, {
 					name: cleanName,
 					zones: [...new Set(zones)],
+					fault_block: fb,
+					pressure_system: ps,
 					fluidSystem: fs
 				});
 			}
 		}
 
-		// Ensure zones remain disjoint across imported groups
-		const seenZones = new Set<string>();
+		// Ensure zones remain disjoint within each fault block
+		const seenScopedZones = new Set<string>();
 		const finalGroups: Array<{
 			name: string;
 			zones: string[];
+			fault_block?: string | null;
+			pressure_system?: string | null;
 			fluidSystem?: ShfFluidSystemMode;
 		}> = [];
 		for (const grp of merged.values()) {
+			const fbKey = (grp.fault_block ?? '').toUpperCase();
 			const uniqueZones = grp.zones.filter((z) => {
-				const u = z.toUpperCase();
-				if (seenZones.has(u)) return false;
-				seenZones.add(u);
+				const scoped = `${fbKey}::${z.toUpperCase()}`;
+				if (seenScopedZones.has(scoped)) return false;
+				seenScopedZones.add(scoped);
 				return true;
 			});
 			if (uniqueZones.length > 0) {
@@ -3840,13 +3907,21 @@ class ProjectDataState {
 		this.shfParams.zoneGroups = imported.groups.map((g, idx) => ({
 			id: `shf_fpt_${now}_${idx}`,
 			name: g.name,
-			zones: g.zones
+			zones: g.zones,
+			fault_block: g.fault_block ?? null,
+			pressure_system: g.pressure_system ?? null
 		}));
 		const nextFl = { ...(this.shfParams.fluidSystemByZone ?? {}) };
 		for (const g of imported.groups) {
 			if (g.fluidSystem) {
 				nextFl[g.name] = g.fluidSystem;
-				for (const z of g.zones) nextFl[z] = g.fluidSystem;
+				for (const z of g.zones) {
+					if (g.fault_block) {
+						nextFl[`${g.fault_block}::${z}`] = g.fluidSystem;
+					} else {
+						nextFl[z] = g.fluidSystem;
+					}
+				}
 			}
 		}
 		this.shfParams.fluidSystemByZone = nextFl;

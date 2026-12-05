@@ -1296,9 +1296,7 @@ def _gather_and_analyze_fpt_data(
         int(project_id), "fpt", target_zones
     )
     saved_fpt_p = (
-        saved_fpt_entry.get("params")
-        if isinstance(saved_fpt_entry, dict)
-        else None
+        saved_fpt_entry.get("params") if isinstance(saved_fpt_entry, dict) else None
     ) or {}
     saved_group_zones = bool(saved_fpt_p.get("groupZones", False))
     saved_zone_groups = (
@@ -1306,41 +1304,69 @@ def _gather_and_analyze_fpt_data(
         if isinstance(saved_fpt_p.get("zoneGroups"), list)
         else []
     )
+    saved_group_mode = str(saved_fpt_p.get("groupMode") or "").strip().lower()
+    if not saved_group_mode:
+        if saved_group_zones and saved_zone_groups:
+            saved_group_mode = "custom"
+        elif "groupZones" in saved_fpt_p and not saved_group_zones:
+            saved_group_mode = "none"
     excess_ref_mode = str(saved_fpt_p.get("excessRefMode") or "shared").strip().lower()
 
     if len(valid_points) >= 2:
         try:
+            from quick_pp.app.backend.services.fpt import (
+                build_zone_group_lookup,
+                resolve_point_compartment,
+            )
             from quick_pp.fluid_type import FormationPressureAnalyzer
 
-            # Partition points into compartments when zone groups are saved
+            # Partition points into compartments from saved FPT mode/groups or live Tops Block/System tags
             compartments: List[Tuple[str, List[str], List[Dict[str, Any]]]] = []
-            if saved_group_zones and saved_zone_groups:
-                zone_to_group: Dict[str, Tuple[str, List[str]]] = {}
-                for grp in saved_zone_groups:
-                    if not isinstance(grp, dict):
-                        continue
-                    g_name = str(grp.get("name") or "").strip()
-                    g_zones = [
-                        str(z).strip() for z in (grp.get("zones") or []) if str(z).strip()
-                    ]
-                    if g_name and g_zones:
-                        for gz in g_zones:
-                            zone_to_group[gz.upper()] = (g_name, g_zones)
+            has_tops_tags = any(
+                str(p.get("fault_block") or "").strip()
+                or str(p.get("pressure_system") or "").strip()
+                for p in valid_points
+            )
+            effective_report_mode = (
+                saved_group_mode
+                if saved_group_mode
+                else ("tops" if has_tops_tags else "")
+            )
+            if effective_report_mode and effective_report_mode != "none":
+                lookup = (
+                    build_zone_group_lookup(saved_zone_groups)
+                    if effective_report_mode == "custom"
+                    else None
+                )
                 buckets: Dict[str, List[Dict[str, Any]]] = {}
-                bucket_zones: Dict[str, List[str]] = {}
+                bucket_zones: Dict[str, set[str]] = {}
                 for p in valid_points:
+                    g_name, _ = resolve_point_compartment(
+                        p, effective_report_mode, lookup=lookup, split_by_well=False
+                    )
+                    buckets.setdefault(g_name, []).append(p)
                     pz = str(p.get("zone") or "").strip()
-                    if pz.upper() in zone_to_group:
-                        g_name, g_zones = zone_to_group[pz.upper()]
-                        buckets.setdefault(g_name, []).append(p)
-                        bucket_zones[g_name] = g_zones
-                    else:
-                        key_z = pz or "Unassigned"
-                        buckets.setdefault(key_z, []).append(p)
-                        bucket_zones.setdefault(key_z, [key_z])
-                for b_name, b_pts in buckets.items():
+                    if pz:
+                        bucket_zones.setdefault(g_name, set()).add(pz)
+                declared_zones_map = (
+                    lookup.get("group_declared_zones", {}) if lookup else {}
+                )
+                ordered_names = [
+                    g for g in (lookup.get("group_order") or []) if g in buckets
+                ] + sorted(
+                    g
+                    for g in buckets
+                    if not lookup or g not in (lookup.get("group_order") or [])
+                )
+                for b_name in ordered_names:
+                    b_pts = buckets[b_name]
                     if len(b_pts) >= 2:
-                        compartments.append((b_name, bucket_zones.get(b_name, [b_name]), b_pts))
+                        z_set = set(bucket_zones.get(b_name, set())) | set(
+                            declared_zones_map.get(b_name, [])
+                        )
+                        compartments.append(
+                            (b_name, sorted(z_set) if z_set else [b_name], b_pts)
+                        )
             if not compartments:
                 compartments = [
                     (
@@ -1401,7 +1427,7 @@ def _gather_and_analyze_fpt_data(
                             "psi",
                             "m",
                         )
-                        for w_msg in (z_warns or []):
+                        for w_msg in z_warns or []:
                             offset_warnings.append(
                                 {
                                     "compartment": comp_name,
@@ -1409,7 +1435,7 @@ def _gather_and_analyze_fpt_data(
                                 }
                             )
                         if not z_warns:
-                            for o_item in (z_off or []):
+                            for o_item in z_off or []:
                                 if isinstance(o_item, dict) and o_item.get("warning"):
                                     offset_warnings.append(
                                         {
@@ -1443,7 +1469,9 @@ def _gather_and_analyze_fpt_data(
                     }.get(str(fl).upper())
                     n_fit = int(g_dict.get("n_points", 0))
                     reject_reason = ""
-                    if dens_bounds and not (dens_bounds[0] <= rho_gcc <= dens_bounds[1]):
+                    if dens_bounds and not (
+                        dens_bounds[0] <= rho_gcc <= dens_bounds[1]
+                    ):
                         reject_reason = (
                             f"density {rho_gcc:.3f} g/cc outside physical range "
                             f"{dens_bounds[0]:.2f}–{dens_bounds[1]:.2f}"
@@ -1471,11 +1499,7 @@ def _gather_and_analyze_fpt_data(
                     zone_label = (
                         comp_name
                         if len(compartments) > 1
-                        else (
-                            ", ".join(fit_zones)
-                            if fit_zones
-                            else comp_name
-                        )
+                        else (", ".join(fit_zones) if fit_zones else comp_name)
                     )
 
                     fpt_gradient_rows.append(
@@ -1496,7 +1520,10 @@ def _gather_and_analyze_fpt_data(
                     )
                     if not reject_reason:
                         comp_accepted_phases.add(fl.upper())
-                        if fl.upper() not in fitted_densities or n_fit > fitted_densities[fl.upper()].get("n_points", 0):
+                        if (
+                            fl.upper() not in fitted_densities
+                            or n_fit > fitted_densities[fl.upper()].get("n_points", 0)
+                        ):
                             fitted_densities[fl.upper()] = {
                                 "density_gcc": rho_gcc,
                                 "r_squared": r2,
@@ -1504,7 +1531,11 @@ def _gather_and_analyze_fpt_data(
                                 "gradient_psi_ft": g_psi_ft,
                                 "fluid_type": fl,
                             }
-                        if fl.upper() == "WATER" and shared_reference is None and g_psi_m > 0:
+                        if (
+                            fl.upper() == "WATER"
+                            and shared_reference is None
+                            and g_psi_m > 0
+                        ):
                             shared_reference = {
                                 "gradient_psi_m": round(g_psi_m, 4),
                                 "intercept_psi": round(intercept_v, 2),
@@ -1568,7 +1599,8 @@ def _gather_and_analyze_fpt_data(
         "filter_note": fpt_filter_note,
         "fwl_is_committed": fwl_is_committed,
         "rejected_fits": [r for r in fpt_gradient_rows if not r.get("accepted", True)],
-        "grouped_compartments": len(compartment_summary) > 1 or bool(saved_group_zones and saved_zone_groups),
+        "grouped_compartments": len(compartment_summary) > 1
+        or bool(saved_group_zones and saved_zone_groups),
         "compartment_summary": compartment_summary,
         "offset_warnings": offset_warnings,
         "excess_ref_mode": excess_ref_mode,
@@ -4167,7 +4199,9 @@ def build_report_context(
         saved_constrain = bool(saved_perm_p.get("permTransformConstrainPhysical", True))
         is_cloud_transform = saved_eq_type in ("cloud_transform", "cloud") or (
             "PERM_CLOUD_P50" in tz_sub_rt.columns
-            and pd.to_numeric(tz_sub_rt["PERM_CLOUD_P50"], errors="coerce").notna().any()
+            and pd.to_numeric(tz_sub_rt["PERM_CLOUD_P50"], errors="coerce")
+            .notna()
+            .any()
         )
         if is_cloud_transform:
             saved_eq_type = "cloud_transform"
@@ -4184,16 +4218,35 @@ def build_report_context(
         cloud_cfg: Dict[str, Any] = {}
         if is_cloud_transform:
             cloud_cfg = {
-                "estimator": str(saved_perm_p.get("permTransformCloudEstimator") or "kernel"),
-                "n_bins": int(_safe_float(saved_perm_p.get("permTransformCloudNBins"), 10)),
+                "estimator": str(
+                    saved_perm_p.get("permTransformCloudEstimator") or "kernel"
+                ),
+                "n_bins": int(
+                    _safe_float(saved_perm_p.get("permTransformCloudNBins"), 10)
+                ),
                 "bandwidth": saved_perm_p.get("permTransformCloudBandwidth"),
-                "variogram_model": str(saved_perm_p.get("permTransformCloudVariogramModel") or "exponential"),
-                "auto_variogram": bool(saved_perm_p.get("permTransformCloudAutoVariogram", True)),
-                "vertical_range_m": _safe_float(saved_perm_p.get("permTransformCloudVerticalRange"), 5.0),
-                "nugget": _safe_float(saved_perm_p.get("permTransformCloudNugget"), 0.1),
-                "n_realizations": int(_safe_float(saved_perm_p.get("permTransformCloudNRealizations"), 25)),
-                "condition_to_core": bool(saved_perm_p.get("permTransformCloudConditionToCore", True)),
-                "variance_scale": _safe_float(saved_perm_p.get("permTransformCloudVarianceScale"), 1.0),
+                "variogram_model": str(
+                    saved_perm_p.get("permTransformCloudVariogramModel")
+                    or "exponential"
+                ),
+                "auto_variogram": bool(
+                    saved_perm_p.get("permTransformCloudAutoVariogram", True)
+                ),
+                "vertical_range_m": _safe_float(
+                    saved_perm_p.get("permTransformCloudVerticalRange"), 5.0
+                ),
+                "nugget": _safe_float(
+                    saved_perm_p.get("permTransformCloudNugget"), 0.1
+                ),
+                "n_realizations": int(
+                    _safe_float(saved_perm_p.get("permTransformCloudNRealizations"), 25)
+                ),
+                "condition_to_core": bool(
+                    saved_perm_p.get("permTransformCloudConditionToCore", True)
+                ),
+                "variance_scale": _safe_float(
+                    saved_perm_p.get("permTransformCloudVarianceScale"), 1.0
+                ),
                 "co_variable": saved_perm_p.get("permTransformCloudCoVariable"),
                 "qc_metrics": None,
             }
@@ -4215,14 +4268,24 @@ def build_report_context(
                 s_ok = sim_qc.notna() & (sim_qc > 0)
                 if int(c_ok.sum()) >= 5 and int(s_ok.sum()) >= 5:
                     ov_m = c_ok & p10_qc.notna() & p90_qc.notna()
-                    p10_at = p10_qc[c_ok].to_numpy(dtype=float) if ov_m.sum() >= 3 else None
-                    p50_at = p50_qc[c_ok].to_numpy(dtype=float) if (c_ok & p50_qc.notna()).sum() >= 3 else None
-                    p90_at = p90_qc[c_ok].to_numpy(dtype=float) if ov_m.sum() >= 3 else None
+                    p10_at = (
+                        p10_qc[c_ok].to_numpy(dtype=float) if ov_m.sum() >= 3 else None
+                    )
+                    p50_at = (
+                        p50_qc[c_ok].to_numpy(dtype=float)
+                        if (c_ok & p50_qc.notna()).sum() >= 3
+                        else None
+                    )
+                    p90_at = (
+                        p90_qc[c_ok].to_numpy(dtype=float) if ov_m.sum() >= 3 else None
+                    )
                     qc_m = compute_cloud_qc_metrics(
                         phi_core=cp_qc[c_ok].to_numpy(dtype=float),
                         k_core=ck_qc[c_ok].to_numpy(dtype=float),
                         k_sim=sim_qc[s_ok].to_numpy(dtype=float),
-                        phi_sim=phi_sim_qc[s_ok].to_numpy(dtype=float) if phi_sim_qc[s_ok].notna().any() else None,
+                        phi_sim=phi_sim_qc[s_ok].to_numpy(dtype=float)
+                        if phi_sim_qc[s_ok].notna().any()
+                        else None,
                         k_p10_at_core=p10_at,
                         k_p50_at_core=p50_at,
                         k_p90_at_core=p90_at,
@@ -4412,18 +4475,30 @@ def build_report_context(
                         else row_f["source"]
                     )
                     if is_cloud_transform:
-                        p10_col = _col_series(tz_sub_rt.loc[rt_sel_mask], "PERM_CLOUD_P10", np.nan).to_numpy(dtype=float)
-                        p50_col = _col_series(tz_sub_rt.loc[rt_sel_mask], "PERM_CLOUD_P50", np.nan).to_numpy(dtype=float)
-                        p90_col = _col_series(tz_sub_rt.loc[rt_sel_mask], "PERM_CLOUD_P90", np.nan).to_numpy(dtype=float)
+                        p10_col = _col_series(
+                            tz_sub_rt.loc[rt_sel_mask], "PERM_CLOUD_P10", np.nan
+                        ).to_numpy(dtype=float)
+                        p50_col = _col_series(
+                            tz_sub_rt.loc[rt_sel_mask], "PERM_CLOUD_P50", np.nan
+                        ).to_numpy(dtype=float)
+                        p90_col = _col_series(
+                            tz_sub_rt.loc[rt_sel_mask], "PERM_CLOUD_P90", np.nan
+                        ).to_numpy(dtype=float)
                         v10 = p10_col[m_f]
                         v50 = p50_col[m_f]
                         v90 = p90_col[m_f]
                         v10 = v10[np.isfinite(v10) & (v10 > 0)]
                         v50 = v50[np.isfinite(v50) & (v50 > 0)]
                         v90 = v90[np.isfinite(v90) & (v90 > 0)]
-                        row_f["cloud_p10"] = round(float(np.median(v10)), 2) if len(v10) > 0 else None
-                        row_f["cloud_p50"] = round(float(np.median(v50)), 2) if len(v50) > 0 else None
-                        row_f["cloud_p90"] = round(float(np.median(v90)), 2) if len(v90) > 0 else None
+                        row_f["cloud_p10"] = (
+                            round(float(np.median(v10)), 2) if len(v10) > 0 else None
+                        )
+                        row_f["cloud_p50"] = (
+                            round(float(np.median(v50)), 2) if len(v50) > 0 else None
+                        )
+                        row_f["cloud_p90"] = (
+                            round(float(np.median(v90)), 2) if len(v90) > 0 else None
+                        )
                         saved_flag_rows.append(row_f)
                         continue
                     if fit_lookup_key in manual_fits:
@@ -4727,14 +4802,22 @@ def build_report_context(
             fac_perm = _col_series(fac_df, "CPERM", np.nan)
             if fac_perm.isna().all():
                 fac_perm = _col_series(fac_df, "PERM_TRANS", np.nan)
-            fac_fzi = _col_series(fac_df, "FZI", np.nan) if "FZI" in fac_df.columns else None
+            fac_fzi = (
+                _col_series(fac_df, "FZI", np.nan) if "FZI" in fac_df.columns else None
+            )
             fac_res = compute_facies_drt_comparison(
                 facies_list=fac_df["CORE_FACIES"].tolist(),
-                rock_flags=pd.to_numeric(fac_df["ROCK_FLAG"], errors="coerce").to_numpy(dtype=float),
+                rock_flags=pd.to_numeric(fac_df["ROCK_FLAG"], errors="coerce").to_numpy(
+                    dtype=float
+                ),
                 phit=fac_phi.to_numpy(dtype=float) if fac_phi.notna().any() else None,
                 perm=fac_perm.to_numpy(dtype=float) if fac_perm.notna().any() else None,
-                fzi=fac_fzi.to_numpy(dtype=float) if fac_fzi is not None and fac_fzi.notna().any() else None,
-                facies_rank_map=fac_rank_map if isinstance(fac_rank_map, dict) else None,
+                fzi=fac_fzi.to_numpy(dtype=float)
+                if fac_fzi is not None and fac_fzi.notna().any()
+                else None,
+                facies_rank_map=fac_rank_map
+                if isinstance(fac_rank_map, dict)
+                else None,
                 auto_rank_by=str(fac_auto_rank),
             )
             if isinstance(fac_res, dict) and fac_res.get("has_facies"):
@@ -4805,9 +4888,11 @@ def build_report_context(
             wn = well_name_by_id.get(r.well_id, f"Well-{r.well_id}")
             # Use TVDSS when stored (FPT-committed contacts); fall back to depth for legacy records.
             tvdss_val = getattr(r, "tvdss", None)
-            has_numeric_tvdss = isinstance(
-                tvdss_val, (int, float, np.integer, np.floating)
-            ) and not isinstance(tvdss_val, bool) and np.isfinite(float(tvdss_val))
+            has_numeric_tvdss = (
+                isinstance(tvdss_val, (int, float, np.integer, np.floating))
+                and not isinstance(tvdss_val, bool)
+                and np.isfinite(float(tvdss_val))
+            )
             cdepth_tvdss = (
                 round(float(tvdss_val), 1)
                 if has_numeric_tvdss
@@ -6026,9 +6111,13 @@ def build_report_context(
             else ("Density–PEF" if c_meth == "den_pef" else "Neutron–Density")
         )
         if c_mod == "single":
-            litho_model_display = f"Single-Mineral Carbonate ({c_type}–Clay, {c_meth_lbl})"
+            litho_model_display = (
+                f"Single-Mineral Carbonate ({c_type}–Clay, {c_meth_lbl})"
+            )
         else:
-            litho_model_display = f"Double-Mineral Carbonate (Calcite–Dolomite–Clay, {c_meth_lbl})"
+            litho_model_display = (
+                f"Double-Mineral Carbonate (Calcite–Dolomite–Clay, {c_meth_lbl})"
+            )
     elif resolved_litho_key == "multi_mineral":
         cfg_mins = merged_configs.get("litho_minerals")
         if not cfg_mins or not isinstance(cfg_mins, list):
@@ -6581,12 +6670,22 @@ def build_report_context(
     if has_hc_curves:
         if "COAL_FLAG" in tz_env_df.columns:
             hc_coal_skipped = int(
-                (pd.to_numeric(tz_env_df["COAL_FLAG"], errors="coerce").fillna(0.0) >= 0.5).sum()
+                (
+                    pd.to_numeric(tz_env_df["COAL_FLAG"], errors="coerce").fillna(0.0)
+                    >= 0.5
+                ).sum()
             )
-        bh_col_hc = "BADHOLE" if "BADHOLE" in tz_env_df.columns else ("BAD_HOLE" if "BAD_HOLE" in tz_env_df.columns else None)
+        bh_col_hc = (
+            "BADHOLE"
+            if "BADHOLE" in tz_env_df.columns
+            else ("BAD_HOLE" if "BAD_HOLE" in tz_env_df.columns else None)
+        )
         if bh_col_hc:
             hc_badhole_skipped = int(
-                (pd.to_numeric(tz_env_df[bh_col_hc], errors="coerce").fillna(0.0) >= 0.5).sum()
+                (
+                    pd.to_numeric(tz_env_df[bh_col_hc], errors="coerce").fillna(0.0)
+                    >= 0.5
+                ).sum()
             )
 
     hc_corr_summary: Dict[str, Any] = {
@@ -6632,7 +6731,9 @@ def build_report_context(
     )
     badhole_rhob_summary: Dict[str, Any] = {"applied": False}
     if has_rhob_recon:
-        r_raw_s = _select_conditioned_curve(tz_env_df, "RHOB", prefer_hc=False, weight_by_conf=False)
+        r_raw_s = _select_conditioned_curve(
+            tz_env_df, "RHOB", prefer_hc=False, weight_by_conf=False
+        )
         r_cor_s = pd.to_numeric(tz_env_df["RHOB_DEN_CORR"], errors="coerce")
         r_syn_s = (
             pd.to_numeric(tz_env_df["RHOB_SYN"], errors="coerce")
@@ -6640,7 +6741,8 @@ def build_report_context(
             else pd.Series(np.nan, index=tz_env_df.index)
         )
         den_fl_s = (
-            pd.to_numeric(tz_env_df["DEN_CORR_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+            pd.to_numeric(tz_env_df["DEN_CORR_FLAG"], errors="coerce").fillna(0.0)
+            >= 0.5
             if "DEN_CORR_FLAG" in tz_env_df.columns
             else ((r_cor_s - r_raw_s).abs() > 1e-3)
         )
@@ -6683,7 +6785,8 @@ def build_report_context(
             ),
             "include_nphi": bool(
                 bh_rhob_cfg.get(
-                    "include_nphi", merged_configs.get("badhole_rhob_include_nphi", False)
+                    "include_nphi",
+                    merged_configs.get("badhole_rhob_include_nphi", False),
                 )
             ),
             "good_hole_r2": round(float(gh_r2), 3) if gh_r2 is not None else None,
@@ -6965,9 +7068,25 @@ def build_report_context(
         if not pv_s.empty:
             pt_vug = _col_series(tz_env_df, "PHIT", np.nan)
             ps_vug = _col_series(tz_env_df, "PHIS", np.nan)
-            vf_mask = pt_vug.notna() & (pt_vug > 0.01) & pd.to_numeric(tz_env_df["PHI_VUG"], errors="coerce").notna()
+            vf_mask = (
+                pt_vug.notna()
+                & (pt_vug > 0.01)
+                & pd.to_numeric(tz_env_df["PHI_VUG"], errors="coerce").notna()
+            )
             vug_frac = (
-                round(float((pd.to_numeric(tz_env_df["PHI_VUG"], errors="coerce")[vf_mask] / pt_vug[vf_mask]).clip(0, 1).mean()), 3)
+                round(
+                    float(
+                        (
+                            pd.to_numeric(tz_env_df["PHI_VUG"], errors="coerce")[
+                                vf_mask
+                            ]
+                            / pt_vug[vf_mask]
+                        )
+                        .clip(0, 1)
+                        .mean()
+                    ),
+                    3,
+                )
                 if int(vf_mask.sum()) >= 3
                 else None
             )
@@ -6978,7 +7097,9 @@ def build_report_context(
                 "p": _safe_float(merged_configs.get("vug_p"), 2.0),
                 "mean_phi_vug": round(float(pv_s.mean()), 4),
                 "p90_phi_vug": round(float(pv_s.quantile(0.90)), 4),
-                "mean_phis": round(float(ps_vug.dropna().mean()), 4) if ps_vug.notna().any() else None,
+                "mean_phis": round(float(ps_vug.dropna().mean()), 4)
+                if ps_vug.notna().any()
+                else None,
                 "mean_vug_fraction": vug_frac,
                 "n_samples": int(len(pv_s)),
             }
@@ -7228,11 +7349,11 @@ def build_report_context(
     )
     cec_val = _safe_float(sw_cfg.get("cec") or merged_configs.get("cec"), 12.0)
     phish_val = _safe_float(sw_cfg.get("phish") or merged_configs.get("phish"), 0.25)
-    qv_method_raw = str(
-        sw_cfg.get("qv_method")
-        or merged_configs.get("qv_method")
-        or "qvn"
-    ).strip().lower()
+    qv_method_raw = (
+        str(sw_cfg.get("qv_method") or merged_configs.get("qv_method") or "qvn")
+        .strip()
+        .lower()
+    )
     qv_method_labels = {
         "crossplot": "Crossplot-Calibrated BQv (Shaly-Sand Water Leg)",
         "cec": "Laboratory CEC (Direct Clay Fraction Conversion)",
@@ -7244,9 +7365,9 @@ def build_report_context(
     bqv_interval_val = sw_cfg.get("bqv_interval", merged_configs.get("bqv_interval"))
 
     # Continuous Empirical Cementation Exponent m(phi) & M_CALC curve stats
-    cont_m_model = str(
-        merged_configs.get("continuous_m_model") or "constant"
-    ).strip().lower()
+    cont_m_model = (
+        str(merged_configs.get("continuous_m_model") or "constant").strip().lower()
+    )
     m_calc_s = (
         pd.to_numeric(tz_env_df["M_CALC"], errors="coerce").dropna()
         if not tz_env_df.empty and "M_CALC" in tz_env_df.columns
@@ -7283,19 +7404,31 @@ def build_report_context(
         "continuous_m_applied": cont_m_applied,
         "continuous_m_model": cont_m_model,
         "continuous_m_label": cont_m_labels.get(cont_m_model, cont_m_model.title()),
-        "m_calc_p10": round(float(m_calc_s.quantile(0.10)), 2) if not m_calc_s.empty else None,
-        "m_calc_p50": round(float(m_calc_s.quantile(0.50)), 2) if not m_calc_s.empty else None,
-        "m_calc_p90": round(float(m_calc_s.quantile(0.90)), 2) if not m_calc_s.empty else None,
+        "m_calc_p10": round(float(m_calc_s.quantile(0.10)), 2)
+        if not m_calc_s.empty
+        else None,
+        "m_calc_p50": round(float(m_calc_s.quantile(0.50)), 2)
+        if not m_calc_s.empty
+        else None,
+        "m_calc_p90": round(float(m_calc_s.quantile(0.90)), 2)
+        if not m_calc_s.empty
+        else None,
         "b_conductance": b_conductance,
         "qv": round(qv_val, 3),
         "cec": round(cec_val, 1),
         "phish": round(phish_val, 3),
         "qv_method": qv_method,
         "qv_method_key": qv_method_raw,
-        "bqv_slope": round(float(bqv_slope_val), 4) if isinstance(bqv_slope_val, (int, float)) else None,
-        "bqv_ref_depth": round(float(bqv_ref_depth_val), 1) if isinstance(bqv_ref_depth_val, (int, float)) else None,
+        "bqv_slope": round(float(bqv_slope_val), 4)
+        if isinstance(bqv_slope_val, (int, float))
+        else None,
+        "bqv_ref_depth": round(float(bqv_ref_depth_val), 1)
+        if isinstance(bqv_ref_depth_val, (int, float))
+        else None,
         "bqv_interval": bqv_interval_val,
-        "fluid_typing_method": str(merged_configs.get("fluid_typing_method") or "neutron_density"),
+        "fluid_typing_method": str(
+            merged_configs.get("fluid_typing_method") or "neutron_density"
+        ),
         "rsh": round(_safe_float(merged_configs.get("sw_rsh"), 2.0), 3),
         "swb": round(_safe_float(merged_configs.get("sw_swb"), 0.2), 3),
         "rwb": round(_safe_float(merged_configs.get("sw_rwb"), 0.1), 3),
@@ -7305,14 +7438,20 @@ def build_report_context(
     mud_gas_peaks_all: List[Dict[str, Any]] = []
     for w_meta in selected_wells_meta:
         wn_mg = str(w_meta.get("name") or "")
-        for pk in (w_meta.get("mud_gas_peaks") or []):
+        for pk in w_meta.get("mud_gas_peaks") or []:
             if not isinstance(pk, dict):
                 continue
             c1 = _safe_float(pk.get("c1"), 0.0)
             c2 = _safe_float(pk.get("c2"), 0.0)
             c3 = _safe_float(pk.get("c3"), 0.0)
-            c4 = _safe_float(pk.get("c4"), _safe_float(pk.get("ic4"), 0.0) + _safe_float(pk.get("nc4"), 0.0))
-            c5 = _safe_float(pk.get("c5"), _safe_float(pk.get("ic5"), 0.0) + _safe_float(pk.get("nc5"), 0.0))
+            c4 = _safe_float(
+                pk.get("c4"),
+                _safe_float(pk.get("ic4"), 0.0) + _safe_float(pk.get("nc4"), 0.0),
+            )
+            c5 = _safe_float(
+                pk.get("c5"),
+                _safe_float(pk.get("ic5"), 0.0) + _safe_float(pk.get("nc5"), 0.0),
+            )
             tot_c = c1 + c2 + c3 + c4 + c5
             wh_v = round(100.0 * (c2 + c3 + c4 + c5) / tot_c, 1) if tot_c > 0 else None
             bh_v = round((c1 + c2) / (c3 + c4 + c5), 2) if (c3 + c4 + c5) > 0 else None
@@ -7324,7 +7463,11 @@ def build_report_context(
             elif wh_v < 0.5:
                 diag_lbl = "Very Dry Gas"
             elif wh_v < 17.5:
-                diag_lbl = "Gas / Condensate" if (bh_v is not None and bh_v < wh_v) else "Dry to Wet Gas"
+                diag_lbl = (
+                    "Gas / Condensate"
+                    if (bh_v is not None and bh_v < wh_v)
+                    else "Dry to Wet Gas"
+                )
             elif wh_v <= 40.0:
                 diag_lbl = "Oil"
             else:
@@ -7354,19 +7497,45 @@ def build_report_context(
     )
     mud_gas_summary: Dict[str, Any] = {"has_data": False}
     if has_mg_curves or mud_gas_peaks_all:
-        wh_s = pd.to_numeric(tz_env_df["GAS_WH"], errors="coerce").dropna() if has_mg_curves else pd.Series(dtype=float)
-        bh_s = pd.to_numeric(tz_env_df["GAS_BH"], errors="coerce").dropna() if ("GAS_BH" in tz_env_df.columns and not tz_env_df.empty) else pd.Series(dtype=float)
-        ch_s = pd.to_numeric(tz_env_df["GAS_CH"], errors="coerce").dropna() if ("GAS_CH" in tz_env_df.columns and not tz_env_df.empty) else pd.Series(dtype=float)
-        c12_s = pd.to_numeric(tz_env_df["GAS_C1_C2"], errors="coerce").dropna() if ("GAS_C1_C2" in tz_env_df.columns and not tz_env_df.empty) else pd.Series(dtype=float)
-        c13_s = pd.to_numeric(tz_env_df["GAS_C1_C3"], errors="coerce").dropna() if ("GAS_C1_C3" in tz_env_df.columns and not tz_env_df.empty) else pd.Series(dtype=float)
+        wh_s = (
+            pd.to_numeric(tz_env_df["GAS_WH"], errors="coerce").dropna()
+            if has_mg_curves
+            else pd.Series(dtype=float)
+        )
+        bh_s = (
+            pd.to_numeric(tz_env_df["GAS_BH"], errors="coerce").dropna()
+            if ("GAS_BH" in tz_env_df.columns and not tz_env_df.empty)
+            else pd.Series(dtype=float)
+        )
+        ch_s = (
+            pd.to_numeric(tz_env_df["GAS_CH"], errors="coerce").dropna()
+            if ("GAS_CH" in tz_env_df.columns and not tz_env_df.empty)
+            else pd.Series(dtype=float)
+        )
+        c12_s = (
+            pd.to_numeric(tz_env_df["GAS_C1_C2"], errors="coerce").dropna()
+            if ("GAS_C1_C2" in tz_env_df.columns and not tz_env_df.empty)
+            else pd.Series(dtype=float)
+        )
+        c13_s = (
+            pd.to_numeric(tz_env_df["GAS_C1_C3"], errors="coerce").dropna()
+            if ("GAS_C1_C3" in tz_env_df.columns and not tz_env_df.empty)
+            else pd.Series(dtype=float)
+        )
         hc_dist: Dict[str, int] = {}
         if not tz_env_df.empty and "HC_TYPE_FLAG" in tz_env_df.columns:
             from quick_pp.fluid_type import HAWORTH_HC_TYPES
 
-            fl_vals = pd.to_numeric(tz_env_df["HC_TYPE_FLAG"], errors="coerce").dropna().astype(int)
+            fl_vals = (
+                pd.to_numeric(tz_env_df["HC_TYPE_FLAG"], errors="coerce")
+                .dropna()
+                .astype(int)
+            )
             for code_v, cnt_v in fl_vals.value_counts().items():
                 if int(code_v) > 0:
-                    hc_dist[str(HAWORTH_HC_TYPES.get(int(code_v), f"Code {code_v}"))] = int(cnt_v)
+                    hc_dist[
+                        str(HAWORTH_HC_TYPES.get(int(code_v), f"Code {code_v}"))
+                    ] = int(cnt_v)
         mud_gas_summary = {
             "has_data": True,
             "has_curves": bool(has_mg_curves),
@@ -7376,8 +7545,12 @@ def build_report_context(
             "median_wh": round(float(wh_s.median()), 1) if not wh_s.empty else None,
             "median_bh": round(float(bh_s.median()), 2) if not bh_s.empty else None,
             "median_ch": round(float(ch_s.median()), 2) if not ch_s.empty else None,
-            "median_c1_c2": round(float(c12_s.median()), 2) if not c12_s.empty else None,
-            "median_c1_c3": round(float(c13_s.median()), 2) if not c13_s.empty else None,
+            "median_c1_c2": round(float(c12_s.median()), 2)
+            if not c12_s.empty
+            else None,
+            "median_c1_c3": round(float(c13_s.median()), 2)
+            if not c13_s.empty
+            else None,
             "hc_type_counts": hc_dist,
             "obm_caveat": has_obm_hs,
         }
@@ -8113,7 +8286,9 @@ def validate_fdp_report_payload(context: Dict[str, Any]) -> List[Dict[str, str]]
     k_factor = _safe_float(poro_p.get("core_perm_factor_err"), 1.0)
     k_curve_lbl = str(poro_p.get("core_perm_curve") or "PERM_TRANS")
     k_half_pct = _safe_float(poro_p.get("core_perm_within_half_dec_pct"), 0.0)
-    pt_cloud_qc = ((context.get("perm_transform_summary") or {}).get("cloud") or {}).get("qc_metrics")
+    pt_cloud_qc = (
+        (context.get("perm_transform_summary") or {}).get("cloud") or {}
+    ).get("qc_metrics")
     cloud_note_suffix = ""
     if isinstance(pt_cloud_qc, dict):
         cov_c = pt_cloud_qc.get("p10_p90_coverage")
@@ -8174,9 +8349,11 @@ def validate_fdp_report_payload(context: Dict[str, Any]) -> List[Dict[str, str]]
         f_rho = fac_qc["metrics"].get("spearman_rho")
         f_kap = fac_qc["metrics"].get("weighted_kappa")
         if f_rho is not None:
-            fac_suffix = f" Facies–DRT Spearman ρ={f_rho:.2f}" + (
-                f", κ={f_kap:.2f}" if f_kap is not None else ""
-            ) + "."
+            fac_suffix = (
+                f" Facies–DRT Spearman ρ={f_rho:.2f}"
+                + (f", κ={f_kap:.2f}" if f_kap is not None else "")
+                + "."
+            )
     if generic_cut or (rts and n_unfit == len(rts)):
         chk10_status = "QA ALERT"
         chk10_measured = (

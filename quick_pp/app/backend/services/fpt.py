@@ -88,6 +88,17 @@ class AutoClassifyOptions(BaseModel):
     allowed_fluids: Optional[List[Literal["GAS", "OIL", "WATER"]]] = None
 
 
+FptGroupMode = Literal[
+    "tops",
+    "block_system",
+    "pressure_system",
+    "fault_block",
+    "zone",
+    "custom",
+    "none",
+]
+
+
 class FptZoneGroupSpec(BaseModel):
     """Named pressure system / compartment grouping one or more geological zones."""
 
@@ -102,6 +113,14 @@ class FptZoneGroupSpec(BaseModel):
     well_name: Optional[str] = Field(
         None,
         description="Optional well restriction so per-well groups stay scoped to their well in compare mode",
+    )
+    fault_block: Optional[str] = Field(
+        None,
+        description="Optional fault block / compartment scope so same-named zones in different fault blocks stay separate",
+    )
+    pressure_system: Optional[str] = Field(
+        None,
+        description="Optional pressure system tag associated with this group",
     )
     allowed_fluids: Optional[List[Literal["GAS", "OIL", "WATER"]]] = Field(
         None,
@@ -124,6 +143,14 @@ class FPTAnalysisRequest(BaseModel):
     )
     active_zone: Optional[str] = None
     group_by_zone: bool = True
+    group_mode: Optional[FptGroupMode] = Field(
+        None,
+        description=(
+            "Compartment grouping strategy: 'tops' / 'block_system' (live Block x Pressure System from formation tops, "
+            "falling back to raw zone for untagged points), 'pressure_system', 'fault_block', 'zone', 'custom' "
+            "(uses zone_groups), or 'none' (pool all). When omitted, inferred from group_by_zone and zone_groups."
+        ),
+    )
     group_by_well: bool = Field(
         False,
         description="Keep each well's pressure systems / zones separate when comparing multiple wells",
@@ -527,53 +554,220 @@ def _find_zone_override(
     return None
 
 
-def _build_zone_group_map(
-    zone_groups: Optional[List[FptZoneGroupSpec]],
-) -> Tuple[
-    Dict[str, str],
-    Dict[Tuple[str, str], str],
-    List[str],
-    Dict[str, List[str]],
-    Dict[str, List[str]],
-]:
-    """Build raw-zone -> group_name lookup (global and optional per-well), display order, declared zones, and per-group fluids."""
-    zone_to_group: Dict[str, str] = {}
+def _resolve_effective_group_mode(req: FPTAnalysisRequest) -> str:
+    """Resolve effective FPT grouping mode from explicit group_mode or legacy flags."""
+    if req.group_mode is not None:
+        return str(req.group_mode)
+    if not req.group_by_zone:
+        return "none"
+    if req.zone_groups:
+        return "custom"
+    return "tops"
+
+
+def format_tops_compartment_key(
+    raw_zone: Optional[str],
+    fault_block: Optional[str],
+    pressure_system: Optional[str],
+    mode: str = "tops",
+) -> Tuple[str, str]:
+    """Derive a live compartment name and source ('tops' | 'zone') from formation top tags.
+
+    Untagged points fall back to their raw geological zone so each untagged sand
+    keeps its own gradient instead of lumping unrelated sands together.
+    """
+    rz = str(raw_zone or "").strip() or "Unzoned"
+    fb = str(fault_block or "").strip() or None
+    ps = str(pressure_system or "").strip() or None
+
+    if mode in ("tops", "block_system"):
+        if fb and ps:
+            return f"{fb} · {ps}", "tops"
+        if fb:
+            return fb, "tops"
+        if ps:
+            return ps, "tops"
+        return rz, "zone"
+    if mode == "pressure_system":
+        return (ps, "tops") if ps else (rz, "zone")
+    if mode == "fault_block":
+        return (fb, "tops") if fb else (rz, "zone")
+    return rz, "zone"
+
+
+def build_zone_group_lookup(
+    zone_groups: Optional[List[Any]],
+) -> Dict[str, Any]:
+    """Build block-, system-, and well-aware lookup tables for custom FPT zone groups.
+
+    Accepts either `FptZoneGroupSpec` instances or raw dicts (e.g. from saved project
+    `module_params.fpt.zoneGroups`).
+    """
+    well_block_zone_to_group: Dict[Tuple[str, str, str], str] = {}
     well_zone_to_group: Dict[Tuple[str, str], str] = {}
+    block_system_zone_to_group: Dict[Tuple[str, str, str], str] = {}
+    block_zone_to_group: Dict[Tuple[str, str], str] = {}
+    system_zone_to_group: Dict[Tuple[str, str], str] = {}
+    zone_to_group: Dict[str, str] = {}
     group_order: List[str] = []
     group_declared_zones: Dict[str, List[str]] = {}
     group_allowed_fluids: Dict[str, List[str]] = {}
+    group_fault_block: Dict[str, str] = {}
+    group_pressure_system: Dict[str, str] = {}
+    group_well_name: Dict[str, str] = {}
+
     for spec in zone_groups or []:
-        g_name = str(spec.name or "").strip()
+        if isinstance(spec, dict):
+            raw_name = spec.get("name")
+            raw_zones = spec.get("zones") or []
+            raw_well = spec.get("well_name") or spec.get("wellName")
+            raw_fb = spec.get("fault_block") or spec.get("faultBlock")
+            raw_ps = spec.get("pressure_system") or spec.get("pressureSystem")
+            raw_fluids = spec.get("allowed_fluids") or spec.get("allowedFluids")
+        else:
+            raw_name = getattr(spec, "name", None)
+            raw_zones = getattr(spec, "zones", None) or []
+            raw_well = getattr(spec, "well_name", None)
+            raw_fb = getattr(spec, "fault_block", None)
+            raw_ps = getattr(spec, "pressure_system", None)
+            raw_fluids = getattr(spec, "allowed_fluids", None)
+
+        g_name = str(raw_name or "").strip()
         if not g_name:
             continue
-        clean_zones = [str(z).strip() for z in (spec.zones or []) if str(z).strip()]
+        clean_zones = [str(z).strip() for z in raw_zones if str(z).strip()]
         if not clean_zones:
             continue
-        w_scope = str(spec.well_name or "").strip().upper() or None
+
+        w_raw = str(raw_well or "").strip() or None
+        fb_raw = str(raw_fb or "").strip() or None
+        ps_raw = str(raw_ps or "").strip() or None
+        w_scope = w_raw.upper() if w_raw else None
+        fb_scope = fb_raw.upper() if fb_raw else None
+        ps_scope = ps_raw.upper() if ps_raw else None
+
         if g_name not in group_order:
             group_order.append(g_name)
         declared = group_declared_zones.setdefault(g_name, [])
+        if fb_raw:
+            group_fault_block[g_name] = fb_raw
+        if ps_raw:
+            group_pressure_system[g_name] = ps_raw
+        if w_raw:
+            group_well_name[g_name] = w_raw
+
         for z in clean_zones:
             z_up = z.upper()
+            registered = False
             if w_scope:
+                if (
+                    fb_scope
+                    and (w_scope, fb_scope, z_up) not in well_block_zone_to_group
+                ):
+                    well_block_zone_to_group[(w_scope, fb_scope, z_up)] = g_name
+                    registered = True
                 if (w_scope, z_up) not in well_zone_to_group:
                     well_zone_to_group[(w_scope, z_up)] = g_name
-                    if z not in declared:
-                        declared.append(z)
+                    registered = True
+            elif fb_scope and ps_scope:
+                if (fb_scope, ps_scope, z_up) not in block_system_zone_to_group:
+                    block_system_zone_to_group[(fb_scope, ps_scope, z_up)] = g_name
+                    registered = True
+                if (fb_scope, z_up) not in block_zone_to_group:
+                    block_zone_to_group[(fb_scope, z_up)] = g_name
+            elif fb_scope:
+                if (fb_scope, z_up) not in block_zone_to_group:
+                    block_zone_to_group[(fb_scope, z_up)] = g_name
+                    registered = True
+            elif ps_scope:
+                if (ps_scope, z_up) not in system_zone_to_group:
+                    system_zone_to_group[(ps_scope, z_up)] = g_name
+                    registered = True
+                if z_up not in zone_to_group:
+                    zone_to_group[z_up] = g_name
             else:
                 if z_up not in zone_to_group:
                     zone_to_group[z_up] = g_name
-                    if z not in declared:
-                        declared.append(z)
-        if spec.allowed_fluids:
-            group_allowed_fluids[g_name] = list(spec.allowed_fluids)
-    return (
-        zone_to_group,
-        well_zone_to_group,
-        group_order,
-        group_declared_zones,
-        group_allowed_fluids,
-    )
+                    registered = True
+
+            if registered and z not in declared:
+                declared.append(z)
+
+        if raw_fluids:
+            group_allowed_fluids[g_name] = list(raw_fluids)
+
+    return {
+        "well_block_zone_to_group": well_block_zone_to_group,
+        "well_zone_to_group": well_zone_to_group,
+        "block_system_zone_to_group": block_system_zone_to_group,
+        "block_zone_to_group": block_zone_to_group,
+        "system_zone_to_group": system_zone_to_group,
+        "zone_to_group": zone_to_group,
+        "group_order": group_order,
+        "group_declared_zones": group_declared_zones,
+        "group_allowed_fluids": group_allowed_fluids,
+        "group_fault_block": group_fault_block,
+        "group_pressure_system": group_pressure_system,
+        "group_well_name": group_well_name,
+    }
+
+
+def resolve_point_compartment(
+    point: Dict[str, Any],
+    group_mode: str,
+    lookup: Optional[Dict[str, Any]] = None,
+    split_by_well: bool = False,
+) -> Tuple[str, str]:
+    """Assign a pressure point to its compartment name and source ('tops' | 'custom' | 'zone')."""
+    raw_z = str(point.get("zone") or "").strip() or "Unzoned"
+    wn = str(point.get("well_name") or "").strip()
+    fb = str(point.get("fault_block") or "").strip() or None
+    ps = str(point.get("pressure_system") or "").strip() or None
+
+    if group_mode == "none":
+        return (wn or "ALL", "zone") if split_by_well else ("ALL", "zone")
+
+    if group_mode == "custom" and lookup:
+        z_up = raw_z.upper()
+        w_up = wn.upper() if wn else ""
+        fb_up = fb.upper() if fb else ""
+        ps_up = ps.upper() if ps else ""
+
+        if w_up and fb_up:
+            matched = lookup["well_block_zone_to_group"].get((w_up, fb_up, z_up))
+            if matched:
+                return matched, "custom"
+        if w_up:
+            matched = lookup["well_zone_to_group"].get((w_up, z_up))
+            if matched:
+                return matched, "custom"
+
+        matched_base: Optional[str] = None
+        if fb_up and ps_up:
+            matched_base = lookup["block_system_zone_to_group"].get(
+                (fb_up, ps_up, z_up)
+            )
+        if not matched_base and fb_up:
+            matched_base = lookup["block_zone_to_group"].get((fb_up, z_up))
+        if not matched_base and ps_up:
+            matched_base = lookup["system_zone_to_group"].get((ps_up, z_up))
+        if not matched_base:
+            matched_base = lookup["zone_to_group"].get(z_up)
+
+        if matched_base:
+            g_name = (
+                f"{wn} · {matched_base}" if (split_by_well and wn) else matched_base
+            )
+            return g_name, "custom"
+
+        # Ungrouped points fall back cleanly to live Tops tags else raw geological zone
+        base_grp, src = format_tops_compartment_key(raw_z, fb, ps, "tops")
+        g_name = f"{wn} · {base_grp}" if (split_by_well and wn) else base_grp
+        return g_name, src
+
+    base_grp, src = format_tops_compartment_key(raw_z, fb, ps, group_mode)
+    g_name = f"{wn} · {base_grp}" if (split_by_well and wn) else base_grp
+    return g_name, src
 
 
 def _resolve_compartment_fluids(
@@ -1175,24 +1369,29 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 for p in pts
             }
         )
-        (
-            zone_to_group,
-            well_zone_to_group,
-            group_order,
-            group_declared_zones,
-            group_allowed_fluids,
-        ) = _build_zone_group_map(req.zone_groups)
+        effective_group_mode = _resolve_effective_group_mode(req)
+        group_lookup = (
+            build_zone_group_lookup(req.zone_groups)
+            if effective_group_mode == "custom"
+            else build_zone_group_lookup(None)
+        )
+        group_order = group_lookup["group_order"]
+        group_declared_zones = group_lookup["group_declared_zones"]
+        group_allowed_fluids = group_lookup["group_allowed_fluids"]
+        group_declared_fb = group_lookup["group_fault_block"]
+        group_declared_ps = group_lookup["group_pressure_system"]
 
         distinct_wells = sorted(
             {str(p["well_name"]).strip() for p in pts if p.get("well_name")}
         )
         split_by_well = bool(req.group_by_well and len(distinct_wells) > 1)
 
-        if req.group_by_zone or split_by_well:
-            # Group points by custom pressure group (per-well or global) else by raw geological zone
+        if effective_group_mode != "none" or split_by_well:
+            # Group points according to effective_group_mode (live Tops tags, custom groups, or raw zone)
             zone_pts_map: Dict[str, List[Dict[str, Any]]] = {}
             group_member_zones: Dict[str, set[str]] = {}
             group_wells: Dict[str, set[str]] = {}
+            group_sources: Dict[str, str] = {}
             for p in pts:
                 raw_z = (
                     p["zone"].strip()
@@ -1200,22 +1399,17 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                     else "Unzoned"
                 )
                 wn = str(p.get("well_name") or "").strip()
-                if not req.group_by_zone and split_by_well:
-                    g_name = wn or "ALL"
-                else:
-                    matched_well_grp = well_zone_to_group.get(
-                        (wn.upper(), raw_z.upper())
-                    )
-                    if matched_well_grp:
-                        g_name = matched_well_grp
-                    else:
-                        base_grp = zone_to_group.get(raw_z.upper(), raw_z)
-                        g_name = (
-                            f"{wn} · {base_grp}" if (split_by_well and wn) else base_grp
-                        )
+                g_name, g_src = resolve_point_compartment(
+                    p,
+                    effective_group_mode,
+                    lookup=group_lookup,
+                    split_by_well=split_by_well,
+                )
                 p["zone_group"] = g_name
                 zone_pts_map.setdefault(g_name, []).append(p)
                 group_member_zones.setdefault(g_name, set()).add(raw_z)
+                if g_name not in group_sources:
+                    group_sources[g_name] = g_src
                 if wn:
                     group_wells.setdefault(g_name, set()).add(wn)
 
@@ -1294,6 +1488,33 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                     group_member_zones.get(g_name, {g_name})
                     | set(group_declared_zones.get(g_name, []))
                 )
+                g_blocks = sorted(
+                    {
+                        str(p.get("fault_block") or "").strip()
+                        for p in z_pts
+                        if str(p.get("fault_block") or "").strip()
+                    }
+                )
+                g_systems = sorted(
+                    {
+                        str(p.get("pressure_system") or "").strip()
+                        for p in z_pts
+                        if str(p.get("pressure_system") or "").strip()
+                    }
+                )
+                g_source = group_sources.get(g_name, "zone")
+                decl_fb = group_declared_fb.get(g_name)
+                decl_ps = group_declared_ps.get(g_name)
+                single_block_owner = (
+                    g_blocks[0]
+                    if len(g_blocks) == 1
+                    else (decl_fb if len(g_blocks) == 0 else None)
+                )
+                single_system_owner = (
+                    g_systems[0]
+                    if len(g_systems) == 1
+                    else (decl_ps if len(g_systems) == 0 else None)
+                )
                 by_zone_res[g_name] = {
                     "gradients": sub_res["gradients"],
                     "contacts": sub_res["contacts"],
@@ -1303,6 +1524,12 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                     "n_points": sub_res["n_points"],
                     "member_zones": member_list,
                     "well_name": single_well_owner,
+                    "wells": g_wells,
+                    "fault_block": single_block_owner,
+                    "pressure_system": single_system_owner,
+                    "fault_blocks": g_blocks,
+                    "pressure_systems": g_systems,
+                    "source": g_source,
                     "allowed_fluids": sub_res["allowed_fluids"],
                     "zone_offsets": sub_res["zone_offsets"],
                 }
@@ -1498,6 +1725,7 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 "n_missing_tvdss": n_missing,
                 "by_zone": by_zone_res,
                 "active_zone": active,
+                "group_mode": effective_group_mode,
                 "available_zones": available_zones,
                 "available_groups": available_groups,
                 "available_blocks": sorted(

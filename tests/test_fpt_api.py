@@ -935,3 +935,206 @@ def test_group_by_well_preserves_per_well_systems_and_contacts(fpt_client):
     )
     assert set(r_pool["by_zone"].keys()) == {"Field System"}
     assert r_pool["by_zone"]["Field System"]["n_points"] == 12
+
+
+def test_tops_driven_grouping_modes_and_block_aware_custom_groups(fpt_client):
+    """Live Tops-driven grouping separates same-named zones across fault blocks, falls back to raw
+    zone for untagged intervals, supports pressure_system / fault_block / zone / none modes, and
+    keeps block-scoped custom groups disjoint without zone-name collisions."""
+    pid, session = fpt_client
+
+    # Four wells: N1 & N2 in Block-North, S1 & S2 in Block-South.
+    # All four penetrate Sand-A (pressure_system="Upper") with distinct block OWCs;
+    # N1 also penetrates untagged Sand-C (fault_block=None, pressure_system=None).
+    specs = [
+        ("N1", "Block-North", "Upper", 1500.0, 2300.0),
+        ("N2", "Block-North", "Upper", 1500.0, 2300.0),
+        ("S1", "Block-South", "Upper", 1540.0, 2120.0),
+        ("S2", "Block-South", "Upper", 1540.0, 2120.0),
+    ]
+    for wn, fb, ps, owc_m, p_owc in specs:
+        w = Well(db_session=session, project_id=pid, name=wn, uwi=wn)
+        w.save()
+        w.add_well_surveys(
+            [
+                {"md": 0.0, "inc": 0.0, "azim": 0.0},
+                {"md": 2500.0, "inc": 0.0, "azim": 0.0},
+            ]
+        )
+        tops = [
+            {
+                "name": "Sand-A",
+                "depth": 1450.0,
+                "fault_block": fb,
+                "pressure_system": ps,
+            }
+        ]
+        if wn == "N1":
+            tops.append({"name": "Sand-C", "depth": 1700.0})
+        w.add_formation_tops(tops)
+
+        pts = []
+        if wn in ("N1", "S1"):
+            pts.extend(
+                {
+                    "depth": z,
+                    "pressure": p_owc + PSI_PER_M_OIL * (z - owc_m),
+                    "fluid_type": "OIL",
+                    "zone": "Sand-A",
+                }
+                for z in (owc_m - 25.0, owc_m - 15.0, owc_m - 5.0)
+            )
+        else:
+            pts.extend(
+                {
+                    "depth": z,
+                    "pressure": p_owc + PSI_PER_M_WATER * (z - owc_m),
+                    "fluid_type": "WATER",
+                    "zone": "Sand-A",
+                }
+                for z in (owc_m + 5.0, owc_m + 15.0, owc_m + 25.0)
+            )
+        if wn == "N1":
+            pts.extend(
+                [
+                    {
+                        "depth": 1710.0,
+                        "pressure": 2600.0,
+                        "fluid_type": "OIL",
+                        "zone": "Sand-C",
+                    },
+                    {
+                        "depth": 1720.0,
+                        "pressure": 2600.0 + PSI_PER_M_OIL * 10.0,
+                        "fluid_type": "OIL",
+                        "zone": "Sand-C",
+                    },
+                ]
+            )
+        w.add_pressure_tests(pts)
+
+    session.commit()
+    session.expire_all()
+
+    w_scope = ["N1", "N2", "S1", "S2"]
+
+    # 1. Default live Tops grouping ("tops"): separates Block-North & Block-South, falls back to Sand-C
+    r_tops = _analyze(pid, well_names=w_scope, group_by_well=False, n_simulations=100)
+    assert r_tops["group_mode"] == "tops"
+    assert set(r_tops["by_zone"].keys()) == {
+        "Block-North · Upper",
+        "Block-South · Upper",
+        "Sand-C",
+    }
+    bn = r_tops["by_zone"]["Block-North · Upper"]
+    bs = r_tops["by_zone"]["Block-South · Upper"]
+    sc = r_tops["by_zone"]["Sand-C"]
+
+    assert bn["fault_block"] == "Block-North"
+    assert bn["pressure_system"] == "Upper"
+    assert bn["wells"] == ["N1", "N2"]
+    assert bn["source"] == "tops"
+    assert bn["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(1500.0, abs=0.3)
+
+    assert bs["fault_block"] == "Block-South"
+    assert bs["pressure_system"] == "Upper"
+    assert bs["wells"] == ["S1", "S2"]
+    assert bs["source"] == "tops"
+    assert bs["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(1540.0, abs=0.3)
+
+    assert sc["fault_block"] is None
+    assert sc["pressure_system"] is None
+    assert sc["source"] == "zone"
+
+    # 2. Pressure System mode pools both blocks sharing pressure_system="Upper"
+    r_ps = _analyze(
+        pid,
+        well_names=w_scope,
+        group_mode="pressure_system",
+        group_by_well=False,
+        n_simulations=50,
+    )
+    assert set(r_ps["by_zone"].keys()) == {"Upper", "Sand-C"}
+    assert r_ps["by_zone"]["Upper"]["n_points"] == 12
+    assert r_ps["by_zone"]["Upper"]["fault_block"] is None
+    assert r_ps["by_zone"]["Upper"]["fault_blocks"] == ["Block-North", "Block-South"]
+
+    # 3. Fault Block mode groups strictly by fault_block
+    r_fb = _analyze(
+        pid,
+        well_names=w_scope,
+        group_mode="fault_block",
+        group_by_well=False,
+        n_simulations=50,
+    )
+    assert set(r_fb["by_zone"].keys()) == {"Block-North", "Block-South", "Sand-C"}
+
+    # 4. Zone mode ignores Block/System tags
+    r_z = _analyze(
+        pid,
+        well_names=w_scope,
+        group_mode="zone",
+        group_by_well=False,
+        n_simulations=50,
+    )
+    assert set(r_z["by_zone"].keys()) == {"Sand-A", "Sand-C"}
+    assert r_z["by_zone"]["Sand-A"]["source"] == "zone"
+
+    # 5. Orthogonal group_by_well=True splits live Tops compartments per well
+    r_well = _analyze(
+        pid,
+        well_names=["N1", "N2"],
+        group_mode="tops",
+        group_by_well=True,
+        n_simulations=50,
+    )
+    assert set(r_well["by_zone"].keys()) == {
+        "N1 · Block-North · Upper",
+        "N1 · Sand-C",
+        "N2 · Block-North · Upper",
+    }
+
+    # 6. Block-aware custom groups handle same-named Sand-A in two fault blocks without collision
+    r_custom = _analyze(
+        pid,
+        well_names=w_scope,
+        group_mode="custom",
+        group_by_well=False,
+        zone_groups=[
+            {
+                "name": "North Custom",
+                "zones": ["Sand-A"],
+                "fault_block": "Block-North",
+                "pressure_system": "Upper",
+            },
+            {
+                "name": "South Custom",
+                "zones": ["Sand-A"],
+                "fault_block": "Block-South",
+                "pressure_system": "Upper",
+            },
+        ],
+        n_simulations=100,
+    )
+    assert set(r_custom["by_zone"].keys()) == {"North Custom", "South Custom", "Sand-C"}
+    assert r_custom["by_zone"]["North Custom"]["source"] == "custom"
+    assert r_custom["by_zone"]["North Custom"]["fault_block"] == "Block-North"
+    assert r_custom["by_zone"]["North Custom"]["contacts"]["OWC"][
+        "tvdss_p50"
+    ] == pytest.approx(1500.0, abs=0.3)
+    assert r_custom["by_zone"]["South Custom"]["fault_block"] == "Block-South"
+    assert r_custom["by_zone"]["South Custom"]["contacts"]["OWC"][
+        "tvdss_p50"
+    ] == pytest.approx(1540.0, abs=0.3)
+
+    # 7. Pool-all mode ("none") fits globally with empty by_zone
+    r_none = _analyze(
+        pid,
+        well_names=w_scope,
+        group_mode="none",
+        group_by_well=False,
+        n_simulations=50,
+    )
+    assert r_none["group_mode"] == "none"
+    assert r_none["by_zone"] == {}
+    assert r_none["active_zone"] == "ALL"
