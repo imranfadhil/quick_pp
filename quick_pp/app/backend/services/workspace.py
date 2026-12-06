@@ -915,6 +915,107 @@ def _synthesize_bitsize_series(
     return pd.Series(bs_arr, index=depths.index, dtype=float)
 
 
+def _normalize_depth_unit(raw: Any) -> Optional[str]:
+    """Normalize a depth unit string to ``'ft'``, ``'m'``, or ``None``."""
+    if raw is None:
+        return None
+    u = str(raw).strip().lower().rstrip(".")
+    if u in ("ft", "f", "feet", "foot"):
+        return "ft"
+    if u in ("m", "meter", "metre", "meters", "metres"):
+        return "m"
+    return None
+
+
+def _load_well_depth_and_curve_units(
+    project_id: int, well_name: str
+) -> Tuple[Optional[str], Dict[str, str]]:
+    """Resolve well depth unit (``'m'``/``'ft'``/``None``) and upper-cased curve units."""
+    depth_unit: Optional[str] = None
+    curve_units: Dict[str, str] = {}
+    if _isolated_evaluation.get() is None:
+        try:
+            with get_db() as session:
+                proj = db_objects.Project.load(session, project_id=project_id)
+                db_wname = resolve_db_well_name(project_id, well_name)
+                if db_wname in set(proj.get_well_names()):
+                    well_obj = proj.get_well(db_wname)
+                    orm = getattr(well_obj, "_orm_well", None)
+                    if orm is not None:
+                        depth_unit = _normalize_depth_unit(orm.depth_uom)
+                        if isinstance(orm.header_data, dict):
+                            ovr = orm.header_data.get("header_overrides")
+                            if isinstance(ovr, dict):
+                                depth_unit = (
+                                    _normalize_depth_unit(
+                                        ovr.get("depth_unit")
+                                        or ovr.get("datum_unit")
+                                    )
+                                    or depth_unit
+                                )
+                            if depth_unit is None:
+                                meta = extract_las_metadata(
+                                    dict(orm.header_data), fallback_well_name=well_name
+                                )
+                                depth_unit = _normalize_depth_unit(
+                                    meta.get("depth_unit") or meta.get("datum_unit")
+                                )
+                        curve_units = {
+                            str(c.mnemonic).upper(): str(c.unit or "").strip()
+                            for c in (getattr(orm, "curves", None) or [])
+                            if getattr(c, "unit", None)
+                        }
+        except Exception as exc:
+            logger.debug(
+                f"[depth_unit] could not load depth/curve units for {well_name}: {exc}"
+            )
+    eph_hdr = _ephemeral_well_headers.get(
+        (project_id, well_name)
+    ) or _ephemeral_well_headers.get(
+        (project_id, resolve_db_well_name(project_id, well_name))
+    )
+    if isinstance(eph_hdr, dict):
+        depth_unit = (
+            _normalize_depth_unit(
+                eph_hdr.get("depth_unit")
+                or eph_hdr.get("depth_uom")
+                or eph_hdr.get("datum_unit")
+            )
+            or depth_unit
+        )
+        if isinstance(eph_hdr.get("curve_units"), dict):
+            for k, v in eph_hdr["curve_units"].items():
+                if v:
+                    curve_units[str(k).upper()] = str(v).strip()
+    return depth_unit, curve_units
+
+
+def _tvd_array_to_meters(
+    tvd: np.ndarray,
+    *,
+    tvd_unit: Optional[str] = None,
+    well_depth_unit: Optional[str] = None,
+    is_subsea: bool = False,
+) -> Tuple[np.ndarray, str]:
+    """Convert a TVD/TVDSS array to positive-down meters for P-T fluid modeling.
+
+    Returns ``(tvd_meters, resolved_source_unit)`` where ``resolved_source_unit``
+    is ``'ft'`` or ``'m'``.
+    """
+    arr = np.asarray(tvd, dtype=float).copy()
+    finite = arr[np.isfinite(arr)]
+    if is_subsea and finite.size > 0 and float((finite < 0).mean()) > 0.8:
+        arr = np.abs(arr)
+    eff_unit = (
+        _normalize_depth_unit(tvd_unit)
+        or _normalize_depth_unit(well_depth_unit)
+        or "m"
+    )
+    if eff_unit == "ft":
+        arr = arr * 0.3048
+    return arr, eff_unit
+
+
 def _compute_continuous_rho_fluid(
     df: pd.DataFrame,
     depth: pd.Series,
@@ -948,11 +1049,38 @@ def _compute_continuous_rho_fluid(
         ),
         None,
     )
+    header_curve_units = (
+        {
+            str(k).upper(): str(v).strip()
+            for k, v in header.get("curve_units", {}).items()
+            if v
+        }
+        if isinstance(header.get("curve_units"), dict)
+        else {}
+    )
+    well_depth_unit = _normalize_depth_unit(
+        header.get("depth_unit")
+        or header.get("depth_uom")
+        or header.get("datum_unit")
+    )
+    depth_m, _ = _tvd_array_to_meters(
+        depth.to_numpy(dtype=float),
+        tvd_unit=header_curve_units.get("DEPTH") or header_curve_units.get("DEPT"),
+        well_depth_unit=well_depth_unit,
+        is_subsea=False,
+    )
     if tvd_col is not None:
-        tvd_v = pd.to_numeric(df[tvd_col], errors="coerce").to_numpy(dtype=float)
-        tvd_v = np.where(np.isfinite(tvd_v), tvd_v, depth.to_numpy(dtype=float))
+        tvd_raw = pd.to_numeric(df[tvd_col], errors="coerce").to_numpy(dtype=float)
+        tvd_col_up = str(tvd_col).upper()
+        tvd_col_m, _ = _tvd_array_to_meters(
+            tvd_raw,
+            tvd_unit=header_curve_units.get(tvd_col_up),
+            well_depth_unit=well_depth_unit,
+            is_subsea=tvd_col_up in ("TVDSS", "TVD_SS", "DEPT_TVDSS", "DEPTH_TVDSS"),
+        )
+        tvd_m = np.where(np.isfinite(tvd_col_m), tvd_col_m, depth_m)
     else:
-        tvd_v = depth.to_numpy(dtype=float)
+        tvd_m = depth_m
 
     temp_curve = None
     pres_curve = None
@@ -968,7 +1096,7 @@ def _compute_continuous_rho_fluid(
             break
 
     fluids = estimate_fluid_properties(
-        tvd=tvd_v,
+        tvd=tvd_m,
         temp_grad=cfg.temp_grad,
         surf_temp=cfg.surf_temp,
         pres_grad=cfg.pres_grad,
@@ -1224,7 +1352,7 @@ def _compute_continuous_rho_fluid(
                 return estimate_continuous_rho_fluid(
                     rhob=rhob_v[mask],
                     rhoma=rho_ma[mask] if np.ndim(rho_ma) > 0 else rho_ma,
-                    tvd=tvd_v[mask],
+                    tvd=tvd_m[mask],
                     temp_c=temp_arr[mask],
                     pressure_mpa=pres_arr[mask],
                     mud_type=m_type,
@@ -1269,7 +1397,7 @@ def _compute_continuous_rho_fluid(
     result = estimate_continuous_rho_fluid(
         rhob=rhob_v,
         rhoma=rho_ma,
-        tvd=tvd_v,
+        tvd=tvd_m,
         temp_c=temp_arr,
         pressure_mpa=pres_arr,
         mud_type=mud_type,
@@ -4817,7 +4945,13 @@ def workspace_hc_correction(
         fluid_curves: Dict[str, np.ndarray] = {}
         tvd: Optional[np.ndarray] = None
         tvd_source: Optional[str] = None
+        tvd_unit_resolved: Optional[str] = None
         if req.mode == "dynamic":
+            well_depth_unit, curve_units_upper = _load_well_depth_and_curve_units(
+                project_id, well_name
+            )
+            tvd_unit_hint: Optional[str] = None
+            tvd_is_subsea = False
             curve_lookup = {str(column).upper(): column for column in df.columns}
             for name in (
                 "TVD",
@@ -4837,6 +4971,13 @@ def workspace_hc_correction(
                 if np.isfinite(candidate_tvd).any():
                     tvd = candidate_tvd
                     tvd_source = f"curve:{tvd_column}"
+                    tvd_unit_hint = curve_units_upper.get(str(tvd_column).upper())
+                    tvd_is_subsea = name in (
+                        "TVDSS",
+                        "DEPT_TVDSS",
+                        "DEPTH_TVDSS",
+                        "TVD_SS",
+                    )
                     break
             if tvd is None:
                 # Try resolving TVD from well directional survey table (same path as SHF/FPT)
@@ -4869,6 +5010,30 @@ def workspace_hc_correction(
                         if np.isfinite(survey_tvd).any():
                             tvd = survey_tvd
                             tvd_source = "directional_survey"
+                            tvd_is_subsea = True
+                            # _align_and_interp_depth scales ft target MD to a metric survey
+                            # (output in m), whereas matching units keep well_depth_unit.
+                            tvd_unit_hint = well_depth_unit
+                            if well_depth_unit == "ft":
+                                s_col_map = {
+                                    str(c).lower(): c for c in surveys_df.columns
+                                }
+                                s_md_col = s_col_map.get("md") or s_col_map.get("depth")
+                                if s_md_col is not None:
+                                    s_md_valid = pd.to_numeric(
+                                        surveys_df[s_md_col], errors="coerce"
+                                    ).dropna()
+                                    w_md_valid = md_vals[np.isfinite(md_vals)]
+                                    if (
+                                        not s_md_valid.empty
+                                        and w_md_valid.size > 0
+                                        and float(s_md_valid.median()) > 0
+                                    ):
+                                        ratio = float(np.median(w_md_valid)) / float(
+                                            s_md_valid.median()
+                                        )
+                                        if 2.7 < ratio < 3.7:
+                                            tvd_unit_hint = "m"
                 except Exception:
                     pass
             if tvd is None and req.allow_md_as_tvd:
@@ -4878,6 +5043,10 @@ def workspace_hc_correction(
                 if np.isfinite(md_fallback).any():
                     tvd = md_fallback
                     tvd_source = "md_vertical_fallback"
+                    tvd_unit_hint = curve_units_upper.get(
+                        "DEPTH"
+                    ) or curve_units_upper.get("DEPT")
+                    tvd_is_subsea = False
             if tvd is None:
                 raise ValueError(
                     "Dynamic fluid modeling requires at least one finite sample in a "
@@ -4885,6 +5054,12 @@ def workspace_hc_correction(
                     "(DEPT/DEPTH) cannot be used as a substitute unless vertical-well "
                     "fallback is explicitly enabled."
                 )
+            tvd_m, tvd_unit_resolved = _tvd_array_to_meters(
+                tvd,
+                tvd_unit=tvd_unit_hint,
+                well_depth_unit=well_depth_unit,
+                is_subsea=tvd_is_subsea,
+            )
             temp_candidates = (
                 ("TEMP", "TEMPERATURE", "ENV_TEMP_C")
                 if req.use_env_corrected
@@ -4920,7 +5095,7 @@ def workspace_hc_correction(
                 else None
             )
             fluid_curves = estimate_fluid_properties(
-                tvd=tvd,
+                tvd=tvd_m,
                 temp_grad=req.temp_grad,
                 surf_temp=req.surf_temp,
                 pres_grad=req.pres_grad,
@@ -5438,6 +5613,7 @@ def workspace_hc_correction(
         hc_summary = {
             "correction_method": req.correction_method,
             "tvd_source": tvd_source,
+            "tvd_unit": tvd_unit_resolved,
             "corr_angle": round(mean_corr_angle, 2),
             "hc_flagged_count": n_hc,
             "coal_excluded_count": int((valid_mask & coal_mask).sum()),
@@ -8809,6 +8985,21 @@ def workspace_porosity(
                         well_obj._orm_well.header_data, dict
                     ):
                         well_header = dict(well_obj._orm_well.header_data)
+                    if well_obj._orm_well:
+                        if well_obj._orm_well.depth_uom and not well_header.get(
+                            "depth_unit"
+                        ):
+                            well_header["depth_unit"] = well_obj._orm_well.depth_uom
+                        well_header.setdefault(
+                            "curve_units",
+                            {
+                                str(c.mnemonic).upper(): str(c.unit or "").strip()
+                                for c in (
+                                    getattr(well_obj._orm_well, "curves", None) or []
+                                )
+                                if getattr(c, "unit", None)
+                            },
+                        )
                     contacts_df = well_obj.get_fluid_contacts()
                     if isinstance(contacts_df, pd.DataFrame) and not contacts_df.empty:
                         contacts = contacts_df.to_dict(orient="records")

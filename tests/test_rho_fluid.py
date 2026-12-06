@@ -713,3 +713,120 @@ def test_continuous_rho_fluid_auto_selects_raw_rxo_and_honors_explicit_none():
         df=df, depth=df["DEPTH"], rhob_v=df["RHOB"].to_numpy(), rho_ma=np.full(n, RHO_MA), cfg=cfg_none
     )
     assert np.all(res_none["RHO_FL_TIER"] == RHO_FL_TIER_SW_FALLBACK)
+
+
+def test_dynamic_fluid_properties_convert_feet_tvd_to_meters(monkeypatch):
+    """Imperial (ft) TVD/TVDSS produces the exact same P-T fluid properties as metric (m)."""
+    import pandas as pd
+
+    import quick_pp.app.backend.services.workspace as ws_service
+    from quick_pp.app.backend.schemas.fluid_density import FluidDensityConfig
+    from quick_pp.app.backend.services.workspace import (
+        WorkspaceHCCorrectionRequest,
+        _compute_continuous_rho_fluid,
+        workspace_hc_correction,
+    )
+
+    n = 10
+    tvd_m = np.linspace(1200.0, 1600.0, n)
+    tvd_ft = tvd_m / 0.3048
+
+    def _make_df(depths: np.ndarray, tvdss_vals: np.ndarray) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "DEPTH": depths,
+                "TVDSS": tvdss_vals,
+                "GR": np.full(n, 25.0),
+                "NPHI": np.full(n, 0.16),
+                "RHOB": np.full(n, 2.22),
+                "RT": np.full(n, 35.0),
+                "RXO": np.full(n, 4.0),
+            }
+        )
+
+    df_m = _make_df(tvd_m, tvd_m)
+    df_ft = _make_df(tvd_ft, tvd_ft)
+    df_ft_neg = _make_df(tvd_ft, -tvd_ft)
+
+    monkeypatch.setattr(
+        ws_service, "_update_in_memory_well_cache", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        ws_service, "_record_well_model_config", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        ws_service, "_load_well_hole_sections", lambda *args, **kwargs: []
+    )
+
+    req = WorkspaceHCCorrectionRequest(
+        correction_method="crossplot",
+        mode="dynamic",
+        temp_grad=30.0,
+        surf_temp=25.0,
+        pres_grad=10.2,
+        surf_pres=0.1013,
+        gas_gravity=0.65,
+        oil_api=35.0,
+        gor=100.0,
+        salinity_ppm=16000.0,
+    )
+
+    monkeypatch.setattr(
+        ws_service, "_get_filtered_well_df", lambda *args, **kwargs: df_m.copy()
+    )
+    monkeypatch.setattr(
+        ws_service, "_load_well_depth_and_curve_units", lambda *args, **kwargs: ("m", {})
+    )
+    res_m = workspace_hc_correction(1, "W-M", req)
+
+    monkeypatch.setattr(
+        ws_service, "_get_filtered_well_df", lambda *args, **kwargs: df_ft.copy()
+    )
+    monkeypatch.setattr(
+        ws_service, "_load_well_depth_and_curve_units", lambda *args, **kwargs: ("ft", {})
+    )
+    res_ft = workspace_hc_correction(1, "W-FT", req)
+
+    monkeypatch.setattr(
+        ws_service, "_get_filtered_well_df", lambda *args, **kwargs: df_ft_neg.copy()
+    )
+    res_ft_neg = workspace_hc_correction(1, "W-FT-NEG", req)
+
+    assert res_m["hc_summary"]["tvd_unit"] == "m"
+    assert res_ft["hc_summary"]["tvd_unit"] == "ft"
+    assert res_ft_neg["hc_summary"]["tvd_unit"] == "ft"
+    assert res_ft["hc_summary"]["corr_angle"] == pytest.approx(
+        res_m["hc_summary"]["corr_angle"], abs=1e-4
+    )
+    for key in ("TEMP_FL", "PRES_FL", "RHO_W", "RHO_O", "RHO_G", "HI_W", "HI_O", "HI_G"):
+        np.testing.assert_allclose(res_ft["data"][key], res_m["data"][key], rtol=1e-6)
+        np.testing.assert_allclose(res_ft_neg["data"][key], res_m["data"][key], rtol=1e-6)
+
+    # Same invariance in _compute_continuous_rho_fluid
+    cfg = FluidDensityConfig(
+        mode="iterative_sxo",
+        mud_type="WBM",
+        mud_salinity_ppm=20000.0,
+        temp_grad=30.0,
+        surf_temp=25.0,
+        pres_grad=10.2,
+        surf_pres=0.1013,
+    )
+    rf_m = _compute_continuous_rho_fluid(
+        df=df_m,
+        depth=df_m["DEPTH"],
+        rhob_v=df_m["RHOB"].to_numpy(),
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg,
+        well_header={"depth_unit": "m"},
+    )
+    rf_ft = _compute_continuous_rho_fluid(
+        df=df_ft,
+        depth=df_ft["DEPTH"],
+        rhob_v=df_ft["RHOB"].to_numpy(),
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg,
+        well_header={"depth_unit": "ft"},
+    )
+    np.testing.assert_allclose(rf_ft["RHO_MF"], rf_m["RHO_MF"], rtol=1e-6)
+    np.testing.assert_allclose(rf_ft["RHO_FL"], rf_m["RHO_FL"], rtol=1e-6)

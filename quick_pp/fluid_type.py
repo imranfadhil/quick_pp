@@ -235,15 +235,11 @@ def estimate_fluid_properties(
         )
     bo = 0.972 + 0.00038 * bo_base**1.175
     rho_o_g = (rho_o0 + 0.0012 * gas_gravity * rs_eff) / bo
-    rho_o_p = (
+    rho_o = (
         rho_o_g
         + (0.00277 * pressure_mpa - 1.71e-7 * pressure_mpa**3) * (rho_o_g - 1.15) ** 2
         + 3.49e-4 * pressure_mpa
     )
-    if gor == 0:
-        rho_o = rho_o_p / (0.972 + 3.81e-4 * (temp_c + 17.78) ** 1.175)
-    else:
-        rho_o = rho_o_p
     rho_o_app = 1.190 * rho_o - 0.188
     w_h_o = 0.15 + 0.20 * (0.9 - rho_o) ** 2
     hi_o = np.clip(9.0 * rho_o * w_h_o, 0.0, 1.05)
