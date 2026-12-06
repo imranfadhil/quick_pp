@@ -549,25 +549,14 @@
 					</div>
 					<div class="mt-1.5 flex items-center justify-between gap-2 text-[9.5px]">
 						<span class="text-[var(--text-secondary)]">
-							Estimated Log Porosity Curve:
+							Estimated Log Porosity Curve (Project SSOT):
 						</span>
-						<div
-							class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						<span
+							class="mono-num rounded-xs border border-[var(--accent-primary)]/30 bg-blue-50/70 px-1.5 py-0.5 font-semibold text-[var(--accent-primary)]"
+							title="Controlled globally from the Top Bar Basis Contract toggle"
 						>
-							{#each [['PHIE', `Effective porosity (${projectData.wellsWithPhiePhiK.length} wells)`], ['PHIT', `Total porosity (${projectData.wellsWithPhitPhiK.length} wells)`]] as [cKey, cTip]}
-								<button
-									type="button"
-									title={cTip}
-									onclick={() => (projectData.drtLogPoroCurve = cKey as LogPoroCurve)}
-									class="h-5 px-2 font-mono text-[9.5px] font-semibold transition-colors {projectData.drtLogPoroCurve ===
-									cKey
-										? 'bg-emerald-600 text-white'
-										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
-								>
-									{cKey}
-								</button>
-							{/each}
-						</div>
+							{projectData.drtLogPoroCurve}
+						</span>
 					</div>
 					<div class="mt-1 text-[9px] leading-snug text-[var(--text-secondary)]">
 						{#if projectData.drtDataSource === 'core'}

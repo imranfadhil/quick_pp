@@ -3,7 +3,7 @@
 {% set rt_method = (rt_summary.method if rt_summary and rt_summary.method else 'fzi')|lower %}
 {% set rt_ind = rt_summary.indicator if rt_summary and rt_summary.indicator else 'FZI' %}
 {% set rt_unit = rt_summary.indicator_unit if rt_summary and rt_summary.indicator_unit else 'µm' %}
-{% set rt_poro_lbl = rt_summary.log_poro_curve if rt_summary and rt_summary.log_poro_curve else 'PHIE' %}
+{% set rt_poro_lbl = rt_summary.log_poro_curve if rt_summary and rt_summary.log_poro_curve else 'PHIT' %}
 ### 5.1 {{ rt_summary.method_label if rt_summary and rt_summary.method_label else 'Hydraulic Flow Units (FZI / DRT)' }} & Permeability Transforms
 
 Rock typing and continuous permeability ($K$) prediction were established using **{{ rt_summary.basis if rt_summary else 'Routine Core Analysis (RCA) & Log-Derived Hydraulic Flow Units' }}** (log porosity basis: `{{ rt_poro_lbl }}`):
@@ -30,7 +30,7 @@ Discrete Rock Types (DRT) are assigned by binning {{ rt_ind }} at the cut-offs b
 {% set is_cloud = (perm_transform_summary and perm_transform_summary.equation_type == 'cloud_transform') %}
 #### Table 5.1b: Saved Workbench Permeability Transform — {{ perm_transform_summary.equation_label if perm_transform_summary and perm_transform_summary.equation_label else 'Power-Law Permeability Transform ($K = a\\,\\phi^{b}$)' }}
 
-The classes below reflect the active workbench permeability transform scope (`{{ perm_transform_summary.fit_scope|default('per_rt') }}`, log porosity basis: `{{ perm_transform_summary.log_poro_curve|default('PHIE') }}`{% if perm_transform_summary and perm_transform_summary.extra_predictors and not is_cloud %}, extra predictors: `{{ perm_transform_summary.extra_predictors|join(', ') }}`{% endif %}).
+The classes below reflect the active workbench permeability transform scope (`{{ perm_transform_summary.fit_scope|default('per_rt') }}`, log porosity basis: `{{ perm_transform_summary.log_poro_curve|default('PHIT') }}`{% if perm_transform_summary and perm_transform_summary.extra_predictors and not is_cloud %}, extra predictors: `{{ perm_transform_summary.extra_predictors|join(', ') }}`{% endif %}).
 
 {% if is_cloud %}
 {% set cl = perm_transform_summary.cloud %}

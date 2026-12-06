@@ -15,7 +15,7 @@ $$h = TVD_{ss}(FWL) - TVD_{ss}, \quad J_{\text{pseudo}} = h \sqrt{\frac{K}{\phi}
 $$h = TVD_{ss}(FWL) - TVD_{ss}, \quad P_c = 1.4206\,(\rho_w - \rho_{hc})\,h, \quad J_{\text{pseudo}} = \frac{0.2166 \cdot P_c}{\sigma_{res}|\cos\theta_{res}|}\sqrt{\frac{K}{\phi}}, \quad S_{w,\text{SHF}} = S_{wirr} + (1 - S_{wirr})\left(\frac{a}{J_{\text{pseudo}}}\right)^{1/|b|}$$
 {% endif %}
 
-* **Pseudo-$J$ Calibration Pair & Permeability Basis:** Porosity/Saturation pair `{{ shf_params.pseudo_j_pair|default('phie_swe')|upper }}` (`{{ shf_params.poro_col|default('PHIE') }}` / `{{ shf_params.sat_col|default('SWE') }}`), permeability curve `{{ shf_params.perm_col|default('PERM_TRANS') }}`, quantile binning `{{ 'Enabled (' ~ shf_params.pseudo_j_config.n_bins ~ ' bins)' if shf_params.pseudo_j_config and shf_params.pseudo_j_config.use_binning else 'Off' }}`.
+* **Pseudo-$J$ Calibration Pair & Permeability Basis:** Porosity/Saturation pair `{{ shf_params.pseudo_j_pair|default('phit_swt')|upper }}` (`{{ shf_params.poro_col|default('PHIT') }}` / `{{ shf_params.sat_col|default('SWT') }}`), permeability curve `{{ shf_params.perm_col|default('PERM_TRANS') }}`, quantile binning `{{ 'Enabled (' ~ shf_params.pseudo_j_config.n_bins ~ ' bins)' if shf_params.pseudo_j_config and shf_params.pseudo_j_config.use_binning else 'Off' }}`.
 {% if pj_form != 'height' %}
 * **Reservoir Interfacial Tension & Wettability:** $(\sigma \cos\theta)_{res} = {{ "%.1f"|format(shf_params.ift_cos_theta) }}\text{ dynes/cm}$ ($\sigma_{res} = {{ shf_params.ift }}\text{ dynes/cm}$, $\theta_{res} = {{ shf_params.theta }}^\circ$).
 {% endif %}

@@ -125,7 +125,11 @@ async def put_core_exclusions(project_id: int, payload: dict) -> dict:
             with get_db() as session:
                 proj = session.get(db_models.Project, project_id)
                 if proj is not None:
-                    cfg = dict(proj.config_data) if isinstance(proj.config_data, dict) else {}
+                    cfg = (
+                        dict(proj.config_data)
+                        if isinstance(proj.config_data, dict)
+                        else {}
+                    )
                     cfg[CORE_EXCLUSIONS_CONFIG_KEY] = clean
                     proj.config_data = cfg
                     flag_modified(proj, "config_data")
@@ -146,24 +150,24 @@ def _compute_fzi_data_sync(
     dt_fluid: float = 189.0,
     data_source: str = "auto",
     vsh_curve: str = "auto",
-    log_poro_curve: str = "PHIE",
+    log_poro_curve: str = "PHIT",
     exclude_badhole_core: bool = False,
     exclude_poro_mismatch: bool = False,
-    poro_mismatch_curve: str = "PHIE",
+    poro_mismatch_curve: str = "PHIT",
     poro_mismatch_threshold: float = 0.05,
 ) -> dict:
     """Helper to compute FZI / rock typing data (including sonic & secondary porosity if available) synchronously.
 
     data_source:
         - 'core': strictly Core Data (CPORE & CPERM)
-        - 'log': strictly Calculated Logs (PHIE & PERM by default, or PHIT & PERM when log_poro_curve='PHIT')
+        - 'log': strictly Calculated Logs (PHIT & PERM by default, or PHIE & PERM when log_poro_curve='PHIE')
         - 'auto': combined fallback across available columns
     """
     src_norm = str(data_source or "auto").strip().lower()
     if src_norm not in ("core", "log", "auto"):
         src_norm = "auto"
     poro_pref = (
-        "PHIT" if str(log_poro_curve or "PHIE").strip().upper() == "PHIT" else "PHIE"
+        "PHIE" if str(log_poro_curve or "PHIT").strip().upper() == "PHIE" else "PHIT"
     )
 
     with get_db() as session:
@@ -434,9 +438,16 @@ def _compute_fzi_data_sync(
 
                 if exclude_badhole_core:
                     bh = pd.Series(False, index=common_index)
-                    for bcol in ("BADHOLE", "BADHOLE_BASE", "BAD_HOLE", "BAD_HOLE_FLAG"):
+                    for bcol in (
+                        "BADHOLE",
+                        "BADHOLE_BASE",
+                        "BAD_HOLE",
+                        "BAD_HOLE_FLAG",
+                    ):
                         if bcol in df.columns:
-                            bs = pd.to_numeric(df.loc[common_index, bcol], errors="coerce")
+                            bs = pd.to_numeric(
+                                df.loc[common_index, bcol], errors="coerce"
+                            )
                             bh = bh | (bs.fillna(0.0) >= 0.5)
                     reason = reason.where(~bh | (reason != ""), "badhole")
 
@@ -447,7 +458,9 @@ def _compute_fzi_data_sync(
                         else "PHIE"
                     )
                     if qc_col in df.columns:
-                        lp = pd.to_numeric(df.loc[common_index, qc_col], errors="coerce")
+                        lp = pd.to_numeric(
+                            df.loc[common_index, qc_col], errors="coerce"
+                        )
                         if lp.notna().any() and float(lp.median()) > 1.0:
                             lp = lp / 100.0
                         diff = (cpore - lp).abs()

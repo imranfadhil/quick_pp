@@ -34,6 +34,7 @@ from quick_pp.app.backend.services.database import (
     dataframe_to_columnar,
     dataframe_to_records,
     filter_merged_dataframe,
+    get_project_poro_sat_basis,
     get_project_summary,
     invalidate_well_cache,
     reset_demo_project_state,
@@ -46,6 +47,14 @@ from quick_pp.app.backend.services.rock_typing import (
 )
 from quick_pp.app.backend.utils.auth import is_demo_mode
 from quick_pp.app.backend.utils.db import get_db
+from quick_pp.basis import (
+    BasisContract,
+    basis_curve_names,
+    get_basis_contract,
+    native_saturation_basis,
+    parse_explicit_basis,
+    resolve_basis_cutoffs,
+)
 from quick_pp.conditioning import DEFAULT_NOISE_CAP_MULT, harmonize_nuclear_logs
 from quick_pp.config import Config
 from quick_pp.core_analysis import (
@@ -3034,6 +3043,13 @@ class WorkspacePermeabilityRequest(WorkspaceFilterBase):
     phit: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side PHIT array fallback"
     )
+    phie: Optional[List[Optional[float]]] = Field(
+        None, description="Optional client-side PHIE array fallback"
+    )
+    sat_basis: Optional[Literal["effective", "total"]] = Field(
+        None,
+        description="Optional basis override ('total' PHIT or 'effective' PHIE); defaults to project SSOT basis.",
+    )
     vclay: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side VCLAY array fallback"
     )
@@ -3145,6 +3161,13 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     phie: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side PHIE array fallback"
     )
+    sat_basis: Optional[Literal["effective", "total"]] = Field(
+        None,
+        description="Optional basis override ('total' PHIT or 'effective' PHIE); defaults to project SSOT basis.",
+    )
+    phie: Optional[List[Optional[float]]] = Field(
+        None, description="Optional client-side PHIE array fallback"
+    )
     vclay: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side VCLAY array fallback"
     )
@@ -3231,65 +3254,50 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
 
 
+def _resolve_project_basis_contract(
+    project_id: int, override: Optional[str] = None
+) -> BasisContract:
+    """Resolve the active BasisContract for a project, honoring explicit request override or project SSOT."""
+    explicit = parse_explicit_basis(override)
+    if explicit is not None:
+        return get_basis_contract(explicit)
+    return get_basis_contract(get_project_poro_sat_basis(project_id))
+
+
 def _native_sat_basis(method: str) -> Literal["effective", "total"]:
     """Return the native porosity/saturation basis of a saturation model."""
-    return (
-        "effective"
-        if str(method or "").strip().lower() in ("simandoux", "indonesian")
-        else "total"
-    )
+    return native_saturation_basis(method)
 
 
-def _basis_curve_names(sat_basis: str) -> Tuple[str, str]:
+def _basis_curve_names(sat_basis: Optional[str]) -> Tuple[str, str]:
     """Return (porosity curve, saturation curve) for a saturation basis."""
-    return ("PHIE", "SWE") if sat_basis == "effective" else ("PHIT", "SWT")
+    return basis_curve_names(sat_basis)
 
 
 def _resolve_basis_cutoffs(
-    cut_offs: Dict[str, float], sat_basis: str
+    cut_offs: Optional[Dict[str, float]], sat_basis: Optional[str]
 ) -> Tuple[Dict[str, float], str, str]:
-    """Validate cut-offs against the saturation basis and return library-style cut-offs.
-
-    Cut-offs must be keyed by the basis curves (PHIE/SWE or PHIT/SWT). The opposite-basis keys are
-    rejected rather than silently reinterpreted, because a PHIT cut-off is not interchangeable with
-    a PHIE cut-off (and likewise SWT/SWE).
-
-    Returns:
-        (cutoffs keyed VSHALE/PHIT/SWT[/PERM] for the generic ressum routines, phi curve, sw curve)
-    """
-    phi_name, sw_name = _basis_curve_names(sat_basis)
-    other_phi, other_sw = _basis_curve_names(
-        "total" if sat_basis == "effective" else "effective"
-    )
-    keys = {str(k).upper(): v for k, v in (cut_offs or {}).items()}
-    wrong = [k for k in (other_phi, other_sw) if k in keys]
-    missing = [k for k in ("VSHALE", phi_name, sw_name) if k not in keys]
-    if wrong or missing:
-        raise ValueError(
-            f"cut_offs must be defined on the '{sat_basis}' basis with keys VSHALE, {phi_name}, {sw_name}"
-            + (f" (missing: {', '.join(missing)})" if missing else "")
-            + (f" (remove {', '.join(wrong)}: opposite basis)" if wrong else "")
-            + "."
-        )
-    lib = {
-        "VSHALE": float(keys["VSHALE"]),
-        "PHIT": float(keys[phi_name]),
-        "SWT": float(keys[sw_name]),
-    }
-    if keys.get("PERM") is not None:
-        lib["PERM"] = float(keys["PERM"])
-    return lib, phi_name, sw_name
+    """Validate cut-offs against the saturation basis and return library-style cut-offs."""
+    contract = get_basis_contract(sat_basis)
+    effective_cutoffs = cut_offs
+    if not effective_cutoffs:
+        effective_cutoffs = {
+            "VSHALE": 0.4,
+            contract.phi_col: 0.05,
+            contract.sw_col: 0.8,
+        }
+    return resolve_basis_cutoffs(effective_cutoffs, contract.basis)
 
 
 class WorkspaceReservoirSummaryRequest(WorkspaceFilterBase):
     lithology_model: Optional[str] = Field(None, description="Active lithology model")
-    sat_basis: Literal["effective", "total"] = Field(
-        "effective",
-        description="Cut-off and averaging basis: 'effective' (PHIE/SWE) or 'total' (PHIT/SWT)",
+    sat_basis: Optional[Literal["effective", "total"]] = Field(
+        None,
+        description="Cut-off and averaging basis: 'total' (PHIT/SWT) or 'effective' (PHIE/SWE); defaults to project SSOT basis.",
     )
-    cut_offs: Dict[str, float] = Field(
-        default_factory=lambda: {"VSHALE": 0.4, "PHIE": 0.05, "SWE": 0.8},
-        description="Cut-offs keyed VSHALE plus PHIE/SWE (effective) or PHIT/SWT (total), and optional PERM",
+    cut_offs: Optional[Dict[str, float]] = Field(
+        None,
+        description="Cut-offs keyed VSHALE plus PHIT/SWT (total) or PHIE/SWE (effective), and optional PERM",
     )
     perm_source: Literal["auto", "perm_trans", "perm"] = Field(
         "auto",
@@ -3318,13 +3326,13 @@ class WorkspaceReservoirSummaryRequest(WorkspaceFilterBase):
 
 
 class WorkspaceMultiWellVolumetricsRequest(WorkspaceFilterBase):
-    sat_basis: Literal["effective", "total"] = Field(
-        "effective",
-        description="Cut-off and averaging basis: 'effective' (PHIE/SWE) or 'total' (PHIT/SWT)",
+    sat_basis: Optional[Literal["effective", "total"]] = Field(
+        None,
+        description="Cut-off and averaging basis: 'total' (PHIT/SWT) or 'effective' (PHIE/SWE); defaults to project SSOT basis.",
     )
-    cut_offs: Dict[str, float] = Field(
-        default_factory=lambda: {"VSHALE": 0.4, "PHIE": 0.05, "SWE": 0.8},
-        description="Cut-offs keyed VSHALE plus PHIE/SWE (effective) or PHIT/SWT (total)",
+    cut_offs: Optional[Dict[str, float]] = Field(
+        None,
+        description="Cut-offs keyed VSHALE plus PHIT/SWT (total) or PHIE/SWE (effective)",
     )
     mode: str = Field(
         "area",
@@ -3393,9 +3401,9 @@ class WorkspaceMultiWellVolumetricsRequest(WorkspaceFilterBase):
 
 
 class WorkspaceCutoffsSensitivityRequest(WorkspaceFilterBase):
-    sat_basis: Literal["effective", "total"] = Field(
-        "effective",
-        description="Sweep basis: 'effective' (PHIE/SWE) or 'total' (PHIT/SWT)",
+    sat_basis: Optional[Literal["effective", "total"]] = Field(
+        None,
+        description="Sweep basis: 'total' (PHIT/SWT) or 'effective' (PHIE/SWE); defaults to project SSOT basis.",
     )
     percentile: float = Field(
         95.0,
@@ -3422,9 +3430,9 @@ class WorkspaceRockTypingRequest(BaseModel):
         "core",
         description="Input data source for rock typing & RT classifier target labels: 'core' (CPORE & CPERM) or 'log' (PHIE/PHIT & PERM)",
     )
-    log_poro_curve: str = Field(
-        "PHIE",
-        description="Preferred calculated log porosity curve when data_source=='log' (and for non-reservoir gating): 'PHIE' (effective porosity, default) or 'PHIT' (total porosity)",
+    log_poro_curve: Optional[str] = Field(
+        None,
+        description="Preferred calculated log porosity curve ('PHIT' or 'PHIE'); defaults to project SSOT basis.",
     )
     exclude_badhole_core: bool = Field(
         True,
@@ -3434,8 +3442,9 @@ class WorkspaceRockTypingRequest(BaseModel):
         False,
         description="Exclude core points where |CPORE - log porosity| exceeds poro_mismatch_threshold",
     )
-    poro_mismatch_curve: str = Field(
-        "PHIE", description="Log porosity curve for mismatch QC: 'PHIE' or 'PHIT'"
+    poro_mismatch_curve: Optional[str] = Field(
+        None,
+        description="Log porosity curve for mismatch QC ('PHIT' or 'PHIE'); defaults to project SSOT basis.",
     )
     poro_mismatch_threshold: float = Field(
         0.05, description="Max allowed |CPORE - log porosity| (v/v)"
@@ -3619,9 +3628,9 @@ class WorkspacePermTransformRequest(BaseModel):
         "core",
         description="Input data source for fitting poro-perm curves: 'core' (CPORE & CPERM) or 'log' (PHIE/PHIT & PERM)",
     )
-    log_poro_curve: str = Field(
-        "PHIE",
-        description="Preferred calculated log porosity curve for log-mode fitting and continuous PERM_TRANS generation: 'PHIE' (effective porosity, default) or 'PHIT' (total porosity)",
+    log_poro_curve: Optional[str] = Field(
+        None,
+        description="Preferred calculated log porosity curve ('PHIT' or 'PHIE'); defaults to project SSOT basis.",
     )
     fit_scope: str = Field(
         "per_rt",
@@ -3979,9 +3988,9 @@ class WorkspaceShfRequest(BaseModel):
         "leverett_pc",
         description="Pseudo-J formulation: 'leverett_pc' (0.2166 * Pc/(sigma*cos(theta)) * sqrt(k/phi)) or 'height' (h * sqrt(k/phi))",
     )
-    pseudo_j_pair: str = Field(
-        "phie_swe",
-        description="Porosity-saturation curve pair for Pseudo-J: 'phie_swe' (default, PHIE & SWE) or 'phit_swt' (PHIT & SWT)",
+    pseudo_j_pair: Optional[str] = Field(
+        None,
+        description="Porosity-saturation curve pair for Pseudo-J: 'phit_swt' or 'phie_swe'; defaults to project SSOT basis.",
     )
     pseudo_j_vsh_max: float = Field(
         0.45,
@@ -9733,11 +9742,13 @@ def workspace_permeability(
         df = _get_filtered_well_df(
             project_id, well_name, req.min_depth, req.max_depth, req.zones
         )
+        basis_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
         df = _merge_request_fallback_curves(
             df,
             depths=req.depths,
             curve_arrays={
                 "PHIT": req.phit,
+                "PHIE": req.phie,
                 "VCLAY": req.vclay,
                 "VSHALE": req.vshale,
                 "VSILT": req.vsilt,
@@ -9747,12 +9758,32 @@ def workspace_permeability(
                 "VSH_STR": req.vsh_str,
             },
         )
-        if "PHIT" not in df.columns:
+        method = req.method.lower()
+        # Choo explicitly models clay/silt volumes on total porosity (PHIT);
+        # Timur/Tixier/Coates/Kozeny-Carman follow the project SSOT porosity curve (PHIT or PHIE).
+        if (
+            method != "choo"
+            and basis_contract.basis == "effective"
+            and "PHIE" in df.columns
+            and pd.to_numeric(df["PHIE"], errors="coerce").notna().any()
+        ):
+            active_phi_col = "PHIE"
+        elif (
+            "PHIT" in df.columns
+            and pd.to_numeric(df["PHIT"], errors="coerce").notna().any()
+        ):
+            active_phi_col = "PHIT"
+        elif (
+            "PHIE" in df.columns
+            and pd.to_numeric(df["PHIE"], errors="coerce").notna().any()
+        ):
+            active_phi_col = "PHIE"
+        else:
             raise ValueError(
-                "PHIT curve not found in well data. Compute and save porosity first."
+                f"{basis_contract.phi_col} curve not found in well data. Compute and save porosity first."
             )
 
-        phit = pd.to_numeric(df["PHIT"], errors="coerce")
+        phit = pd.to_numeric(df[active_phi_col], errors="coerce")
         use_ts = (
             bool(req.use_thomas_stieber)
             and "PHIT_SAND" in df.columns
@@ -9768,7 +9799,6 @@ def workspace_permeability(
             if (use_ts and "VSH_LAM" in df.columns)
             else pd.Series(0.0, index=df.index, dtype=float)
         )
-        method = req.method.lower()
         perm_s = pd.Series(np.nan, index=df.index, dtype=float)
         coal_or_zero_phi = phit.notna() & (phit <= 0.0)
         if "COAL_FLAG" in df.columns:
@@ -9911,6 +9941,8 @@ def workspace_permeability(
         return {
             "well_name": well_name,
             "method": method,
+            "sat_basis": basis_contract.basis,
+            "porosity_curve": active_phi_col,
             "saved": req.save,
             "saved_rows": saved_rows,
             "core_metrics": core_metrics,
@@ -11268,9 +11300,18 @@ def workspace_reservoir_summary(
                     "Bulk VSHALE is required for bulk-shale reservoir summary"
                 )
             vclay = pd.to_numeric(df["VSHALE"], errors="coerce")
-        # Porosity/saturation pair follows the selected basis. No cross-basis fallback.
+        # Porosity/saturation pair follows the active project SSOT basis (or explicit override). No cross-basis fallback.
+        active_basis_contract = _resolve_project_basis_contract(
+            project_id, req.sat_basis
+        )
+        active_sat_basis = active_basis_contract.basis
+        req_cut_offs = req.cut_offs or {
+            "VSHALE": 0.4,
+            active_basis_contract.phi_col: 0.05,
+            active_basis_contract.sw_col: 0.8,
+        }
         lib_cutoffs, phi_name, sw_name = _resolve_basis_cutoffs(
-            req.cut_offs, req.sat_basis
+            req_cut_offs, active_sat_basis
         )
         for needed in (phi_name, sw_name):
             if (
@@ -11278,8 +11319,8 @@ def workspace_reservoir_summary(
                 or not pd.to_numeric(df[needed], errors="coerce").notna().any()
             ):
                 raise ValueError(
-                    f"{needed} curve is required for the '{req.sat_basis}' basis reservoir summary. "
-                    "Run the porosity and saturation steps, or switch the saturation basis."
+                    f"{needed} curve is required for the '{active_sat_basis}' basis reservoir summary. "
+                    "Run the porosity and saturation steps, or switch the project basis contract."
                 )
         phit = pd.to_numeric(df[phi_name], errors="coerce")
         swt = pd.to_numeric(df[sw_name], errors="coerce")
@@ -11379,8 +11420,8 @@ def workspace_reservoir_summary(
             eph_cfg = _ephemeral_well_configs.setdefault(
                 (project_id, str(well_name)), {}
             )
-            eph_cfg["ressum_cutoffs"] = dict(req.cut_offs)
-            eph_cfg["ressum_sat_basis"] = req.sat_basis
+            eph_cfg["ressum_cutoffs"] = dict(req_cut_offs)
+            eph_cfg["ressum_sat_basis"] = active_sat_basis
             if not is_demo_mode():
                 try:
                     with get_db() as session:
@@ -11391,8 +11432,8 @@ def workspace_reservoir_summary(
                         )
                         if well_orm:
                             cfg_data = dict(well_orm.config_data or {})
-                            cfg_data["ressum_cutoffs"] = dict(req.cut_offs)
-                            cfg_data["ressum_sat_basis"] = req.sat_basis
+                            cfg_data["ressum_cutoffs"] = dict(req_cut_offs)
+                            cfg_data["ressum_sat_basis"] = active_sat_basis
                             well_orm.config_data = cfg_data
                             flag_modified(well_orm, "config_data")
                             session.commit()
@@ -11401,9 +11442,9 @@ def workspace_reservoir_summary(
 
         response: Dict[str, Any] = {
             "well_name": well_name,
-            "cut_offs": req.cut_offs,
+            "cut_offs": req_cut_offs,
             # Generic ressum columns (av_phit, av_swt, ...) hold these basis curves.
-            "sat_basis": req.sat_basis,
+            "sat_basis": active_sat_basis,
             "porosity_curve": phi_name,
             "saturation_curve": sw_name,
             "summary": dataframe_to_records(ressum_df),
@@ -11431,7 +11472,7 @@ def workspace_reservoir_summary(
                 return_step_log=False,
             )
             step_df = expand_blocked_logs(up_input, blocked_df, depth_col="DEPTH")
-            if req.sat_basis == "effective":
+            if active_sat_basis == "effective":
                 # The generic upscaler names its inputs PHIT/SWT; on the effective basis they hold
                 # PHIE/SWE, so rename outputs to avoid mislabelled PHIT_BLK/SWT_BLK curves.
                 _eff_rename = lambda cols: {  # noqa: E731
@@ -11460,7 +11501,7 @@ def workspace_reservoir_summary(
                 saturation_method=unc_sat_method,
                 n_samples=req.n_samples,
                 param_bounds=req.param_bounds,
-                sat_basis=req.sat_basis,
+                sat_basis=active_sat_basis,
                 water_salinity=req.water_salinity,
             )
             cpi_cols = [
@@ -11497,7 +11538,7 @@ def workspace_reservoir_summary(
             if pay_sum_df.empty:
                 pay_sum_df = unc_sum_df
             response["uncertainty"] = {
-                "sat_basis": req.sat_basis,
+                "sat_basis": active_sat_basis,
                 "model": unc_model,
                 "saturation_method": unc_sat_method,
                 "summary": dataframe_to_records(unc_sum_df),
@@ -11521,7 +11562,7 @@ def workspace_reservoir_summary(
                 porosity_col=phi_name,
                 saturation_col=sw_name,
             )
-            cutoffs_sens_data["sat_basis"] = req.sat_basis
+            cutoffs_sens_data["sat_basis"] = active_sat_basis
             cutoffs_sens_data["porosity_curve"] = phi_name
             cutoffs_sens_data["saturation_curve"] = sw_name
             response["cutoffs_sensitivity"] = _sanitize_for_json(cutoffs_sens_data)
@@ -11555,7 +11596,8 @@ def workspace_well_cutoffs_sensitivity(
 
         from quick_pp.ressum import cutoffs_analysis
 
-        phi_name, sw_name = _basis_curve_names(req.sat_basis)
+        active_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
+        phi_name, sw_name = active_contract.phi_col, active_contract.sw_col
         sens = cutoffs_analysis(
             df,
             percentile=req.percentile,
@@ -11564,7 +11606,7 @@ def workspace_well_cutoffs_sensitivity(
             porosity_col=phi_name,
             saturation_col=sw_name,
         )
-        sens["sat_basis"] = req.sat_basis
+        sens["sat_basis"] = active_contract.basis
         sens["porosity_curve"] = phi_name
         sens["saturation_curve"] = sw_name
         return _sanitize_for_json(sens)
@@ -11791,14 +11833,14 @@ def _compute_well_non_res_mask(
     phit_cutoff: float = 0.05,
     vsh_cutoff: float = 0.50,
     perm_cutoff: float = 0.01,
-    log_poro_curve: str = "PHIE",
+    log_poro_curve: str = "PHIT",
 ) -> pd.Series:
     """Compute boolean mask for non-reservoir depth rows (ROCK_FLAG = 0) on a well DataFrame."""
     if w_df.empty:
         return pd.Series(dtype=bool)
 
     poro_pref = (
-        "PHIT" if str(log_poro_curve or "PHIE").strip().upper() == "PHIT" else "PHIE"
+        "PHIE" if str(log_poro_curve or "PHIT").strip().upper() == "PHIE" else "PHIT"
     )
     poro_order = (
         ("PHIT", "PHIE", "POROSITY", "POR", "PHIT_CONSTRUCTED", "CPORE")
@@ -11877,11 +11919,11 @@ def _execute_workspace_rock_typing(
     data_source = (
         "log" if str(req.data_source or "core").strip().lower() == "log" else "core"
     )
-    log_poro_curve = (
-        "PHIT"
-        if str(req.log_poro_curve or "PHIE").strip().upper() == "PHIT"
-        else "PHIE"
-    )
+    basis_contract = _resolve_project_basis_contract(project_id, req.log_poro_curve)
+    log_poro_curve = basis_contract.phi_col
+    mismatch_curve = _resolve_project_basis_contract(
+        project_id, req.poro_mismatch_curve or req.log_poro_curve
+    ).phi_col
     raw_fzi_data = _compute_fzi_data_sync(
         project_id,
         dt_matrix=req.dt_matrix,
@@ -11891,7 +11933,7 @@ def _execute_workspace_rock_typing(
         log_poro_curve=log_poro_curve,
         exclude_badhole_core=req.exclude_badhole_core,
         exclude_poro_mismatch=req.exclude_poro_mismatch,
-        poro_mismatch_curve=req.poro_mismatch_curve,
+        poro_mismatch_curve=mismatch_curve,
         poro_mismatch_threshold=req.poro_mismatch_threshold,
     )
     poro_label = (
@@ -13144,11 +13186,9 @@ def _execute_workspace_rock_typing_explain(
         }
 
     method = _normalize_drt_method(req.method)
-    qc_poro_curve = (
-        "PHIT"
-        if str(req.poro_mismatch_curve or "PHIE").strip().upper() == "PHIT"
-        else "PHIE"
-    )
+    qc_poro_curve = _resolve_project_basis_contract(
+        project_id, req.poro_mismatch_curve or req.log_poro_curve
+    ).phi_col
     poro_mismatch_threshold = max(0.0, float(req.poro_mismatch_threshold))
 
     with get_db() as session:
@@ -13701,11 +13741,9 @@ def workspace_perm_transform_compute(
         data_source = (
             "log" if str(req.data_source or "core").strip().lower() == "log" else "core"
         )
-        log_poro_curve = (
-            "PHIT"
-            if str(req.log_poro_curve or "PHIE").strip().upper() == "PHIT"
-            else "PHIE"
-        )
+        log_poro_curve = _resolve_project_basis_contract(
+            project_id, req.log_poro_curve
+        ).phi_col
         vsh_curve = str(req.vsh_curve or "auto").strip() or "auto"
         constrain_physical = bool(req.constrain_physical)
         eq_raw_req = str(req.equation_type or "power_law").strip().lower()
@@ -15920,12 +15958,9 @@ def _build_pseudo_j_dataset(
     Enforces core-calibrated PERM_TRANS permeability to avoid resistivity-derived permeability
     circularity. Returns filtered log DataFrame, downsampled plot payload, and diagnostic warnings.
     """
-    pair = (
-        "phit_swt"
-        if str(getattr(req, "pseudo_j_pair", "phie_swe") or "phie_swe").strip().lower()
-        in ("phit_swt", "total", "phit")
-        else "phie_swe"
-    )
+    pair = _resolve_project_basis_contract(
+        project_id, getattr(req, "pseudo_j_pair", None)
+    ).pseudo_j_pair
     form = (
         "height"
         if str(getattr(req, "pseudo_j_form", "leverett_pc") or "leverett_pc")
@@ -16408,14 +16443,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             in ("height", "simplified", "h_sqrt_k_phi")
             else "leverett_pc"
         )
-        pseudo_j_pair = (
-            "phit_swt"
-            if str(getattr(req, "pseudo_j_pair", "phie_swe") or "phie_swe")
-            .strip()
-            .lower()
-            in ("phit_swt", "total", "phit")
-            else "phie_swe"
-        )
+        pseudo_j_pair = _resolve_project_basis_contract(
+            project_id, getattr(req, "pseudo_j_pair", None)
+        ).pseudo_j_pair
         model = str(req.model or "leverett_j").strip().lower()
         if calibration_source == "pseudo_j" or model not in (
             "leverett_j",
@@ -21903,7 +21933,9 @@ def workspace_optimize_fwl(
             if len(wdf) < 2:
                 skipped_no_tvd_wells.append(wn)
                 continue
-            opt_pair = str(getattr(req, "pseudo_j_pair", None) or "").strip().lower()
+            opt_pair = _resolve_project_basis_contract(
+                project_id, getattr(req, "pseudo_j_pair", None)
+            ).pseudo_j_pair
             if (
                 opt_pair == "phie_swe"
                 and "PHIE" in wdf.columns
@@ -24733,7 +24765,7 @@ class WorkspaceSwirrFitRequest(BaseModel):
 class WorkspaceSwirrApplyRequest(BaseModel):
     well_names: Optional[List[str]] = Field(None)
     config: Dict[str, Any] = Field(default_factory=dict)
-    phie_col: str = Field("PHIT")
+    phie_col: Optional[str] = Field(None)
     perm_col: str = Field("PERM_TRANS")
     rt_col: str = Field("ROCK_FLAG")
     drt_method: str = Field("fzi")
@@ -25688,7 +25720,7 @@ def workspace_swirr_apply(
         if not well_dfs:
             raise ValueError("No wells found in project to apply SWIRR.")
 
-        phie_pref = str(req.phie_col or "PHIT").strip().upper()
+        phie_pref = _resolve_project_basis_contract(project_id, req.phie_col).phi_col
         perm_pref = str(req.perm_col or "PERM_TRANS").strip().upper()
         rt_pref = str(req.rt_col or "ROCK_FLAG").strip().upper()
         cutoffs_list = sorted(float(c) for c in (req.cutoffs or [0.5, 1.2, 2.5, 5.0]))
@@ -26018,7 +26050,10 @@ def workspace_multi_well_cutoffs_sensitivity(
         merged_df = pd.concat(well_dfs, ignore_index=True)
         from quick_pp.ressum import cutoffs_analysis
 
-        phi_name, sw_name = _basis_curve_names(req.sat_basis)
+        active_sens_contract = _resolve_project_basis_contract(
+            project_id, req.sat_basis
+        )
+        phi_name, sw_name = active_sens_contract.phi_col, active_sens_contract.sw_col
         sens = cutoffs_analysis(
             merged_df,
             percentile=req.percentile,
@@ -26027,7 +26062,7 @@ def workspace_multi_well_cutoffs_sensitivity(
             porosity_col=phi_name,
             saturation_col=sw_name,
         )
-        sens["sat_basis"] = req.sat_basis
+        sens["sat_basis"] = active_sens_contract.basis
         sens["porosity_curve"] = phi_name
         sens["saturation_curve"] = sw_name
         return _sanitize_for_json(sens)
@@ -26069,8 +26104,15 @@ def workspace_multi_well_volumetrics(
                 "No wells with valid data found for volumetric evaluation."
             )
 
+        active_vol_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
+        active_vol_basis = active_vol_contract.basis
+        vol_cut_offs = req.cut_offs or {
+            "VSHALE": 0.4,
+            active_vol_contract.phi_col: 0.05,
+            active_vol_contract.sw_col: 0.8,
+        }
         cutoffs_dict, basis_phi_name, basis_sw_name = _resolve_basis_cutoffs(
-            req.cut_offs, req.sat_basis
+            vol_cut_offs, active_vol_basis
         )
         vsh_cut = cutoffs_dict["VSHALE"]
         phi_cut = cutoffs_dict["PHIT"]
@@ -26577,7 +26619,7 @@ def workspace_multi_well_volumetrics(
                 skipped_wells_basis.append(
                     {
                         "well": wn,
-                        "reason": f"{basis_phi_name} and/or {basis_sw_name} missing for sat_basis='{req.sat_basis}'",
+                        "reason": f"{basis_phi_name} and/or {basis_sw_name} missing for sat_basis='{active_vol_basis}'",
                     }
                 )
                 continue
@@ -27707,8 +27749,8 @@ def workspace_multi_well_volumetrics(
                         anc = {}
                     anc["volumetric_params"] = {
                         "mode": req.mode,
-                        "sat_basis": req.sat_basis,
-                        "cut_offs": req.cut_offs,
+                        "sat_basis": active_vol_basis,
+                        "cut_offs": vol_cut_offs,
                         "contact_source": req.contact_source,
                         "reservoir_type": req.reservoir_type,
                         "owc": req.owc,
@@ -27746,6 +27788,8 @@ def workspace_multi_well_volumetrics(
                 percentile=95.0,
                 plot=False,
                 return_dict=True,
+                porosity_col=basis_phi_name,
+                saturation_col=basis_sw_name,
             )
         except Exception as exc:
             logger.debug(f"cutoffs_analysis in multi_well_volumetrics skipped: {exc}")
@@ -27855,11 +27899,11 @@ def workspace_multi_well_volumetrics(
             {
                 "project_id": project_id,
                 "mode": req.mode,
-                "sat_basis": req.sat_basis,
+                "sat_basis": active_vol_basis,
                 "porosity_curve": basis_phi_name,
                 "saturation_curve": basis_sw_name,
                 "skipped_wells": skipped_wells_basis,
-                "cut_offs": req.cut_offs,
+                "cut_offs": vol_cut_offs,
                 "n_samples": n_samples,
                 "well_summary": well_records,
                 "zonal_summary": zonal_summaries,

@@ -906,6 +906,43 @@ export async function deleteFluidContacts(
 	);
 }
 
+export interface ProjectBasisResponse {
+	project_id: number;
+	poro_sat_basis: 'effective' | 'total';
+	label: 'EFFECTIVE' | 'TOTAL';
+	phi_col: 'PHIE' | 'PHIT';
+	sw_col: 'SWE' | 'SWT';
+	pseudo_j_pair: 'phie_swe' | 'phit_swt';
+	display_label: string;
+	short_label: string;
+	banner: string;
+	persisted?: boolean;
+}
+
+/**
+ * Fetch the canonical project-level porosity–saturation basis contract (SSOT).
+ */
+export async function getProjectBasis(
+	projectId: string | number
+): Promise<ProjectBasisResponse> {
+	return getJson<ProjectBasisResponse>(
+		`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/basis`
+	);
+}
+
+/**
+ * Persist the project-level porosity–saturation basis contract ('total' PHIT/SWT or 'effective' PHIE/SWE).
+ */
+export async function updateProjectBasis(
+	projectId: string | number,
+	poroSatBasis: 'effective' | 'total'
+): Promise<ProjectBasisResponse> {
+	return patchJson<ProjectBasisResponse>(
+		`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/basis`,
+		{ poro_sat_basis: poroSatBasis }
+	);
+}
+
 export interface DeliverablesExportPayload {
 	profile?: 'full_handover' | 'static_model' | 'dynamic_model' | 'petrophysics_archive';
 	wells?: string[];

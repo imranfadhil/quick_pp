@@ -65,7 +65,15 @@ def deliverables_db(monkeypatch):
             [{"name": "Zone_A", "depth": 2500.0}, {"name": "Zone_B", "depth": 2520.0}]
         )
         w.add_fluid_contacts(
-            [{"name": "FWL", "depth": 2520.0, "tvdss": 2490.0, "contact_type": "FWL", "zone": "Zone_A"}]
+            [
+                {
+                    "name": "FWL",
+                    "depth": 2520.0,
+                    "tvdss": 2490.0,
+                    "contact_type": "FWL",
+                    "zone": "Zone_A",
+                }
+            ]
         )
         proj.save()
         pid = int(proj.project_id)
@@ -81,7 +89,7 @@ def test_preflight_and_deliverables_export_endpoints_with_persistence(deliverabl
     assert pre["project_name"] == "API_Deliv_Proj"
     assert pre["unit_system"] == "FIELD"
     assert pre["tvdss_sign"] == "positive_down"
-    assert pre["poro_sat_basis"] == "EFFECTIVE"
+    assert pre["poro_sat_basis"] == "TOTAL"
     assert len(pre["validation"]["checks"]) == 8
     assert pre["satnum_map"] == {"1": 1, "2": 2}
     assert len(pre["rt_satnum_rows"]) == 2
@@ -117,14 +125,23 @@ def test_preflight_and_deliverables_export_endpoints_with_persistence(deliverabl
         },
     )
     assert resp.status_code == 200
-    assert "API_Deliv_Proj_Dynamic_Model.zip" in resp.headers.get("Content-Disposition", "")
+    assert "API_Deliv_Proj_Dynamic_Model.zip" in resp.headers.get(
+        "Content-Disposition", ""
+    )
     with zipfile.ZipFile(io.BytesIO(resp.body), "r") as zf:
         names = zf.namelist()
         assert any(n.endswith("08_dynamic_model/eclipse/SWOF.inc") for n in names)
         assert any(n.endswith("08_dynamic_model/eclipse/ROCK.inc") for n in names)
-        assert any(n.endswith("08_dynamic_model/cmg/rockfluid_swt_slt.inc") for n in names)
-        assert any(n.endswith("08_dynamic_model/API_Deliv_Proj_Dynamic_Model_Handover.xlsx") for n in names)
-        swof_txt = zf.read(next(n for n in names if n.endswith("08_dynamic_model/eclipse/SWOF.inc"))).decode("utf-8")
+        assert any(
+            n.endswith("08_dynamic_model/cmg/rockfluid_swt_slt.inc") for n in names
+        )
+        assert any(
+            n.endswith("08_dynamic_model/API_Deliv_Proj_Dynamic_Model_Handover.xlsx")
+            for n in names
+        )
+        swof_txt = zf.read(
+            next(n for n in names if n.endswith("08_dynamic_model/eclipse/SWOF.inc"))
+        ).decode("utf-8")
         assert "TABDIMS NTSFUN = 1" in swof_txt
 
     # 3. Verify settings were persisted in projects.config_data["deliverables"] and reloaded on next preflight
@@ -140,4 +157,6 @@ def test_preflight_and_deliverables_export_endpoints_with_persistence(deliverabl
         project_id=pid, well_name=None, wells=None, include_las=True, include_excel=True
     )
     assert legacy_resp.status_code == 200
-    assert "API_Deliv_Proj_Handover.zip" in legacy_resp.headers.get("Content-Disposition", "")
+    assert "API_Deliv_Proj_Handover.zip" in legacy_resp.headers.get(
+        "Content-Disposition", ""
+    )

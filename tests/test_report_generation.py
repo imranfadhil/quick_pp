@@ -918,6 +918,7 @@ def test_cpore_phie_cperm_perm_trans_hc_qc_and_pseudo_j_report_wiring(
             report_type="FDP_FULL",
             well_names=["WELL-A"],
             fwl_tvdss=fwl_tvdss,
+            sat_basis="effective",
             cutoffs={"vsh": 0.25, "phie": 0.14, "sw": 0.65},
             model_params={
                 "use_hc_corrected": True,
@@ -976,8 +977,14 @@ def test_cpore_phie_cperm_perm_trans_hc_qc_and_pseudo_j_report_wiring(
         assert hc_s["mean_shc_inv"] == pytest.approx(0.35, abs=0.01)
         assert len(hc_s["qc_assertions"]) >= 4
         assert "hc_corr_qc_plot" in res.asset_urls
-        assert Path(res.asset_urls["hc_corr_qc_plot"]).name == "fig_4_2_hc_corr_qc_plot.png"
-        assert "4.2 NPHI–RHOB Hydrocarbon Correction & Automated QC Audit" in res.markdown_content
+        assert (
+            Path(res.asset_urls["hc_corr_qc_plot"]).name
+            == "fig_4_2_hc_corr_qc_plot.png"
+        )
+        assert (
+            "4.2 NPHI–RHOB Hydrocarbon Correction & Automated QC Audit"
+            in res.markdown_content
+        )
 
         # 3. Pseudo-J SHF (height formulation, continuous PERM_TRANS despite sparse CPERM!)
         shf_p = ctx["shf_params"]
@@ -990,7 +997,10 @@ def test_cpore_phie_cperm_perm_trans_hc_qc_and_pseudo_j_report_wiring(
         assert shf_p["reconciliation_rmse"] < 0.02
         chk08 = next(c for c in ctx["gate_checks"] if c["id"] == "CHK-08")
         assert chk08["status"] == "PASS"
-        assert "Log-Calibrated Pseudo-$J$ Saturation-Height Function" in res.markdown_content
+        assert (
+            "Log-Calibrated Pseudo-$J$ Saturation-Height Function"
+            in res.markdown_content
+        )
 
         # 4. Vshale DRT & Global Semi-Log Perm Transform & CHK-10 PASS
         rt_s = ctx["rt_summary"]
@@ -1038,7 +1048,9 @@ def test_v039_enhancements_report_wiring(
     facies_arr = np.full(n, None, dtype=object)
     for idx in range(0, n, 4):
         rf = int(df.loc[idx, "ROCK_FLAG"])
-        facies_arr[idx] = {1: "Grainstone", 2: "Packstone", 3: "Wackestone"}.get(rf, "Wackestone")
+        facies_arr[idx] = {1: "Grainstone", 2: "Packstone", 3: "Wackestone"}.get(
+            rf, "Wackestone"
+        )
     df["CORE_FACIES"] = facies_arr
 
     mock_wells_meta = [
@@ -1183,7 +1195,10 @@ def test_v039_enhancements_report_wiring(
     # Core Facies vs DRT QC + heatmap
     assert ctx["facies_drt_summary"]["has_facies"] is True
     assert res.asset_urls.get("facies_drt_plot") is not None
-    assert "Geological Core Facies vs. Estimated DRT Concordance QC" in res.markdown_content
+    assert (
+        "Geological Core Facies vs. Estimated DRT Concordance QC"
+        in res.markdown_content
+    )
     # Continuous m + Crossplot CEC/BQv + Pickett/Hingle
     assert ctx["sw_params"]["continuous_m_applied"] is True
     assert "Sethi" in res.markdown_content
@@ -1198,5 +1213,3 @@ def test_v039_enhancements_report_wiring(
     assert ctx["depth_unit"] == "ft"
     assert "Interval (ft MD)" in res.markdown_content
     assert "Effective (PHIE / SWE)" in res.markdown_content
-
-

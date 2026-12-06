@@ -173,13 +173,21 @@ def _compute_well_zonal_summary(
         None,
     )
     basis_l = str(poro_sat_basis or "auto").strip().lower()
+    has_tot_pair = (
+        "PHIT" in df.columns
+        and df["PHIT"].notna().any()
+        and "SWT" in df.columns
+        and df["SWT"].notna().any()
+    )
     has_eff_pair = (
         "PHIE" in df.columns
         and df["PHIE"].notna().any()
         and "SWE" in df.columns
         and df["SWE"].notna().any()
     )
-    use_eff = basis_l.startswith("eff") or (basis_l == "auto" and has_eff_pair)
+    use_eff = basis_l.startswith("eff") or (
+        basis_l == "auto" and has_eff_pair and not has_tot_pair
+    )
 
     if use_eff:
         phi_order = ("PHIE", "PHIT")

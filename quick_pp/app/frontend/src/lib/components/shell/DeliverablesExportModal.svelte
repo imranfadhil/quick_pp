@@ -7,6 +7,7 @@
 	} from '$lib/api/client';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { satBasisCurves } from '$lib/utils/satBasis';
 
 	type ProfileId = 'full_handover' | 'static_model' | 'dynamic_model' | 'petrophysics_archive';
 	type ModalTab = 'preflight' | 'satnum' | 'rock_dst';
@@ -17,7 +18,8 @@
 	let tvdssSign = $state<'positive_down' | 'negative_down'>('positive_down');
 	let simulator = $state<'eclipse' | 'cmg'>('eclipse');
 	let curveSet = $state<'all' | 'cpi_clean'>('all');
-	let poroSatBasis = $state<'auto' | 'effective' | 'total'>('auto');
+	let basisContract = $derived(satBasisCurves(projectData.poroSatBasis));
+	let poroSatBasis = $derived(projectData.poroSatBasis);
 	let cellSize = $state<number>(2.0);
 	let permUpscaleMethod = $state<'geometric' | 'arithmetic' | 'harmonic' | 'power_law'>(
 		'geometric'
@@ -141,7 +143,7 @@
 		errorMsg = null;
 		try {
 			const payload = hydrateFromSaved
-				? { wells: selectedWellsSubset() }
+				? { wells: selectedWellsSubset(), poro_sat_basis: projectData.poroSatBasis }
 				: buildPayload();
 			const res = await runDeliverablesPreflight(workbench.projectId, payload);
 			preflight = res;
@@ -354,17 +356,17 @@
 						</select>
 					</label>
 
-					<label class="flex flex-col gap-0.5">
-						<span class="text-[10px] font-semibold text-[var(--text-secondary)]">Basis Contract</span>
-						<select
-							bind:value={poroSatBasis}
-							class="h-7 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[11px]"
+					<div class="flex flex-col gap-0.5">
+						<span class="text-[10px] font-semibold text-[var(--text-secondary)]"
+							>Basis Contract (SSOT)</span
 						>
-							<option value="auto">Auto (PHIE/SWE)</option>
-							<option value="effective">Effective (PHIE/SWE)</option>
-							<option value="total">Total (PHIT/SWT)</option>
-						</select>
-					</label>
+						<div
+							class="mono-num flex h-7 items-center justify-between rounded-xs border border-[var(--accent-primary)]/30 bg-blue-50/70 px-2 text-[11px] font-semibold text-[var(--accent-primary)]"
+							title="Controlled globally by the Project Basis Contract in the Top Bar"
+						>
+							<span>{basisContract.basisLabel}</span>
+						</div>
+					</div>
 
 					<label class="flex flex-col gap-0.5">
 						<span class="text-[10px] font-semibold text-[var(--text-secondary)]">LAS Curves</span>

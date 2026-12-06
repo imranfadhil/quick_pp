@@ -150,17 +150,29 @@ def test_unit_spec_field_default_and_metric_conversions():
     assert u_field.depth_unit == "ft"
     assert u_field.pressure_unit == "psi"
     assert u_field.kh_unit == "mD.ft"
-    assert u_field.convert_depth(100.0, source_uom="m") == pytest.approx(100.0 * M_TO_FT)
-    assert u_field.format_tvdss(2500.0, source_uom="m") == pytest.approx(2500.0 * M_TO_FT)
+    assert u_field.convert_depth(100.0, source_uom="m") == pytest.approx(
+        100.0 * M_TO_FT
+    )
+    assert u_field.format_tvdss(2500.0, source_uom="m") == pytest.approx(
+        2500.0 * M_TO_FT
+    )
 
     u_metric_petrel = get_unit_spec(unit_system="METRIC", tvdss_sign="negative_down")
     assert u_metric_petrel.depth_unit == "m"
     assert u_metric_petrel.pressure_unit == "bar"
     assert u_metric_petrel.kh_unit == "mD.m"
-    assert u_metric_petrel.convert_depth(100.0, source_uom="ft") == pytest.approx(100.0 * FT_TO_M)
-    assert u_metric_petrel.format_tvdss(2500.0, source_uom="m") == pytest.approx(-2500.0)
-    assert u_metric_petrel.pressure_from_psi(1000.0) == pytest.approx(1000.0 * PSI_TO_BAR)
-    assert u_metric_petrel.compressibility_from_inv_psi(5e-6) == pytest.approx(5e-6 * BAR_TO_PSI)
+    assert u_metric_petrel.convert_depth(100.0, source_uom="ft") == pytest.approx(
+        100.0 * FT_TO_M
+    )
+    assert u_metric_petrel.format_tvdss(2500.0, source_uom="m") == pytest.approx(
+        -2500.0
+    )
+    assert u_metric_petrel.pressure_from_psi(1000.0) == pytest.approx(
+        1000.0 * PSI_TO_BAR
+    )
+    assert u_metric_petrel.compressibility_from_inv_psi(5e-6) == pytest.approx(
+        5e-6 * BAR_TO_PSI
+    )
 
 
 def test_tvt_ressum_deviated_well_and_water_leg_protection():
@@ -179,7 +191,9 @@ def test_tvt_ressum_deviated_well_and_water_leg_protection():
         cutoffs=cutoffs,
         tvd=df["TVD"],
     )
-    za_pay = stacked[(stacked["zones"] == "Zone_A") & (stacked["flag"] == "pay")].iloc[0]
+    za_pay = stacked[(stacked["zones"] == "Zone_A") & (stacked["flag"] == "pay")].iloc[
+        0
+    ]
     assert za_pay["gross"] < 6.0  # ~4.75 m TVT vs ~9.5 m MD
     assert za_pay["kh_sum"] > 0.0
     assert za_pay["hcpv_thickness"] > 0.0
@@ -235,11 +249,18 @@ def test_upscaling_preserves_rock_flag_prefers_perm_trans_and_detects_bias():
     assert "NTG_RES" in blk.columns
     # Must prefer PERM_TRANS over PERM
     assert "PERM_TRANS" in blk.columns
-    assert blk.loc[blk["ZONES"] == "Zone_A", "PERM_TRANS"].iloc[0] == pytest.approx(200.0)
+    assert blk.loc[blk["ZONES"] == "Zone_A", "PERM_TRANS"].iloc[0] == pytest.approx(
+        200.0
+    )
 
     # Normal upscaling of uniform zones should PASS bias QC
     qc_ok = compute_upscaling_bias_qc(
-        df, blk, phi_col="PHIE", sw_col="SWE", perm_col="PERM_TRANS", well_name=w["name"]
+        df,
+        blk,
+        phi_col="PHIE",
+        sw_col="SWE",
+        perm_col="PERM_TRANS",
+        well_name=w["name"],
     )
     assert not qc_ok.empty
     assert (qc_ok["QC_STATUS"] == "PASS").all()
@@ -248,7 +269,12 @@ def test_upscaling_preserves_rock_flag_prefers_perm_trans_and_detects_bias():
     blk_biased = blk.copy()
     blk_biased["SWE"] = np.clip(blk_biased["SWE"] + 0.06, 0.0, 1.0)
     qc_fail = compute_upscaling_bias_qc(
-        df, blk_biased, phi_col="PHIE", sw_col="SWE", perm_col="PERM_TRANS", well_name=w["name"]
+        df,
+        blk_biased,
+        phi_col="PHIE",
+        sw_col="SWE",
+        perm_col="PERM_TRANS",
+        well_name=w["name"],
     )
     assert (qc_fail["QC_STATUS"] == "FAIL").all()
     assert qc_fail["DELTA_SW_SU"].iloc[0] >= 0.05
@@ -271,8 +297,18 @@ def test_static_deliverables_and_handover_archive_profiles():
                             "ghc": 0.320,
                             "fwl": 2455.0,
                             "fits": {
-                                "1": {"a": 0.25, "b": -0.55, "sw_min": 0.12, "rmse": 0.04},
-                                "2": {"a": 0.40, "b": -0.45, "sw_min": 0.18, "rmse": 0.05},
+                                "1": {
+                                    "a": 0.25,
+                                    "b": -0.55,
+                                    "sw_min": 0.12,
+                                    "rmse": 0.04,
+                                },
+                                "2": {
+                                    "a": 0.40,
+                                    "b": -0.45,
+                                    "sw_min": 0.18,
+                                    "rmse": 0.05,
+                                },
                             },
                         }
                     }
@@ -295,11 +331,13 @@ def test_static_deliverables_and_handover_archive_profiles():
         project_config=proj_cfg,
         options=opts,
     )
-    assert ctx.poro_sat_basis == "EFFECTIVE"
+    assert ctx.poro_sat_basis == "TOTAL"
     assert ctx.units.unit_system == "FIELD"
 
     clean_cols = select_clean_cpi_columns(w["data"], poro_sat_basis=ctx.poro_sat_basis)
-    assert "PHIE" in clean_cols and "PERM_TRANS" in clean_cols and "GR" not in clean_cols
+    assert (
+        "PHIT" in clean_cols and "PERM_TRANS" in clean_cols and "GR" not in clean_cols
+    )
 
     static_bundle = build_static_model_deliverables(ctx)
     assert len(static_bundle.ressum_well_zone_df) == 2
@@ -309,7 +347,7 @@ def test_static_deliverables_and_handover_archive_profiles():
     assert static_bundle.shf_table_df["FWL_TVDSS"].iloc[0] == pytest.approx(
         2455.0 * M_TO_FT, abs=0.05
     )
-    assert "Standardized Basis: Effective Porosity" in static_bundle.upscaling_qc_spec_md
+    assert "Standardized Basis: Total Porosity" in static_bundle.upscaling_qc_spec_md
     assert "NO `Sw` cutoff" in static_bundle.upscaling_qc_spec_md
     assert w["name"] in static_bundle.qc_plot_pngs
     assert static_bundle.qc_plot_pngs[w["name"]].startswith(b"\x89PNG")
@@ -329,35 +367,50 @@ def test_static_deliverables_and_handover_archive_profiles():
     )
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
         names = zf.namelist()
-        assert any(n.endswith("07_static_model/reservoir_summary_well_zone.csv") for n in names)
-        assert any(n.endswith("07_static_model/reservoir_summary_well_zone_rt.csv") for n in names)
+        assert any(
+            n.endswith("07_static_model/reservoir_summary_well_zone.csv") for n in names
+        )
+        assert any(
+            n.endswith("07_static_model/reservoir_summary_well_zone_rt.csv")
+            for n in names
+        )
         assert any(n.endswith("07_static_model/shf_parameters.csv") for n in names)
-        assert any(n.endswith("07_static_model/Upscaling_and_QC_Spec.md") for n in names)
+        assert any(
+            n.endswith("07_static_model/Upscaling_and_QC_Spec.md") for n in names
+        )
         assert any(n.endswith("07_static_model/blocked_well_logs.csv") for n in names)
         assert any(n.endswith("07_static_model/upscaling_bias_qc.csv") for n in names)
-        assert any(n.endswith("07_static_model/blocked_las/DEV-1_blocked.las") for n in names)
-        assert any(n.endswith("07_static_model/qc_plots/upscaling_qc_DEV-1.png") for n in names)
+        assert any(
+            n.endswith("07_static_model/blocked_las/DEV-1_blocked.las") for n in names
+        )
+        assert any(
+            n.endswith("07_static_model/qc_plots/upscaling_qc_DEV-1.png") for n in names
+        )
         assert any(n.endswith("04_core_and_pressure/mud_gas_peaks.csv") for n in names)
 
         # Verify clean CPI LAS excluded raw GR and embedded contract parameters
         las_entry = next(n for n in names if n.endswith("01_well_logs_las/DEV-1.las"))
         parsed_las = lasio.read(io.StringIO(zf.read(las_entry).decode("utf-8")))
         mnems = {c.mnemonic for c in parsed_las.curves}
-        assert "PHIE" in mnems and "PERM_TRANS" in mnems and "GR" not in mnems
-        assert parsed_las.params["PORO_SAT_BASIS"].value == "EFFECTIVE"
+        assert "PHIT" in mnems and "PERM_TRANS" in mnems and "GR" not in mnems
+        assert parsed_las.params["PORO_SAT_BASIS"].value == "TOTAL"
         assert parsed_las.params["UNIT_SYSTEM"].value == "FIELD"
 
         # Verify Hole Sections include extended fields (BHT, KCL_PCT, BARITE)
-        hs_entry = next(n for n in names if n.endswith("02_tops_and_contacts/hole_sections.csv"))
+        hs_entry = next(
+            n for n in names if n.endswith("02_tops_and_contacts/hole_sections.csv")
+        )
         hs_df = pd.read_csv(io.BytesIO(zf.read(hs_entry)))
-        assert "BHT" in hs_df.columns and float(hs_df["BHT"].iloc[0]) == pytest.approx(95.0)
+        assert "BHT" in hs_df.columns and float(hs_df["BHT"].iloc[0]) == pytest.approx(
+            95.0
+        )
         assert "BARITE" in hs_df.columns
 
         # Verify manifest metadata
         man_entry = next(n for n in names if n.endswith("CPI_Parameters_Manifest.json"))
         man = json.loads(zf.read(man_entry).decode("utf-8"))
         assert man["unit_system"] == "FIELD"
-        assert man["poro_sat_basis"] == "EFFECTIVE"
+        assert man["poro_sat_basis"] == "TOTAL"
         assert man["inventory_counts"]["mud_gas_peaks"] == 1
 
     # Inspecting the archive must NOT mistake *_blocked.las for an extra well

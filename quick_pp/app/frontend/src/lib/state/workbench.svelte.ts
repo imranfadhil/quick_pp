@@ -1033,7 +1033,7 @@ class WorkbenchState {
 		'swirr-corr' | 'pc-qc' | 'scal-fit' | 'pore-throat' | 'scal-drt' | 'relperm'
 	>('swirr-corr');
 	coreQcView = $state<'dual' | 'poro' | 'perm' | 'depth-error'>('dual');
-	corePoroCurve = $state<'PHIE' | 'PHIT'>('PHIE');
+	corePoroCurve = $state<'PHIE' | 'PHIT'>('PHIT');
 	vshQcView = $state<'dual' | 'gr-fit' | 'depth-error'>('dual');
 	vshCalibScope = $state<'shale_sand' | 'shale_only' | 'all' | 'brushed'>('shale_sand');
 	vshShaleCutoff = $state<number>(0.6);
@@ -1504,10 +1504,42 @@ class WorkbenchState {
 		clampNegative: true
 	});
 
+	/** Per-basis cutoff memory so switching between PHIT/SWT and PHIE/SWE preserves basis-appropriate cutoffs. */
+	resSumCutoffsByBasis: Record<'total' | 'effective', { phitMin: number; swtMax: number }> = {
+		total: { phitMin: 0.08, swtMax: 0.75 },
+		effective: { phitMin: 0.05, swtMax: 0.75 }
+	};
+	mwVolCutoffsByBasis: Record<'total' | 'effective', { phitMin: number; swtMax: number }> = {
+		total: { phitMin: 0.08, swtMax: 0.75 },
+		effective: { phitMin: 0.05, swtMax: 0.75 }
+	};
+
+	setSatBasis(nextBasis: 'effective' | 'total') {
+		const prev = this.resSumParams.satBasis;
+		if (prev !== nextBasis) {
+			this.resSumCutoffsByBasis[prev] = {
+				phitMin: this.resSumParams.phitMin,
+				swtMax: this.resSumParams.swtMax
+			};
+			this.mwVolCutoffsByBasis[prev] = {
+				phitMin: this.multiWellVolumetrics.phitMin,
+				swtMax: this.multiWellVolumetrics.swtMax
+			};
+			this.resSumParams.satBasis = nextBasis;
+			const nextRs = this.resSumCutoffsByBasis[nextBasis];
+			this.resSumParams.phitMin = nextRs.phitMin;
+			this.resSumParams.swtMax = nextRs.swtMax;
+			const nextMv = this.mwVolCutoffsByBasis[nextBasis];
+			this.multiWellVolumetrics.phitMin = nextMv.phitMin;
+			this.multiWellVolumetrics.swtMax = nextMv.swtMax;
+		}
+		this.corePoroCurve = nextBasis === 'effective' ? 'PHIE' : 'PHIT';
+	}
+
 	resSumParams = $state<ResSumParams>({
-		satBasis: 'effective',
+		satBasis: 'total',
 		vshMax: 0.4,
-		phitMin: 0.05,
+		phitMin: 0.08,
 		swtMax: 0.75,
 		permSource: 'auto',
 		applyPermCutoff: false,

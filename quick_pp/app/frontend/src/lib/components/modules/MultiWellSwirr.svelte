@@ -1995,21 +1995,18 @@
 				<div class="space-y-2">
 					<div class="grid grid-cols-3 gap-1.5">
 						<div>
-							<label
-								for="swirr-phie-col"
+							<span
 								class="mb-0.5 block text-[9px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
 							>
-								Porosity
-							</label>
-							<select
+								Porosity (SSOT)
+							</span>
+							<div
 								id="swirr-phie-col"
-								bind:value={projectData.swirrInputCols.phieCol}
-								class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] text-[var(--text-primary)]"
+								title="Controlled globally from the Top Bar Basis Contract toggle"
+								class="mono-num flex h-6 w-full items-center rounded-xs border border-[var(--accent-primary)]/30 bg-blue-50/70 px-1.5 font-mono text-[10px] font-semibold text-[var(--accent-primary)]"
 							>
-								{#each availablePoroCurves as c (c)}
-									<option value={c}>{c}</option>
-								{/each}
-							</select>
+								{projectData.swirrInputCols.phieCol}
+							</div>
 						</div>
 						<div>
 							<label

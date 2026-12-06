@@ -25,7 +25,9 @@ def _make_rich_well_bundle(name: str = "SIM-1") -> dict:
     md = np.linspace(2400.0, 2460.0, n)  # 60 m
     tvd = md.copy()
     datum_elev = 40.0
-    tvdss = tvd - datum_elev  # 2360 -> 2420 m TVDSS (FWL at 2400 m TVDSS -> 40 m oil column + 20 m water leg)
+    tvdss = (
+        tvd - datum_elev
+    )  # 2360 -> 2420 m TVDSS (FWL at 2400 m TVDSS -> 40 m oil column + 20 m water leg)
 
     zones = np.array(["Upper_Sand"] * 40 + ["Water_Leg"] * 21)
     # 3 Rock Types in reservoir: RT 1 (best), RT 2 (medium), RT 3 (tight)
@@ -44,7 +46,9 @@ def _make_rich_well_bundle(name: str = "SIM-1") -> dict:
     cperm_air = np.full(n, np.nan)
     plug_idx = np.arange(2, n, 3)
     rng = np.random.default_rng(123)
-    cpore[plug_idx] = np.clip(phie[plug_idx] + rng.normal(0, 0.015, size=len(plug_idx)), 0.05, 0.35)
+    cpore[plug_idx] = np.clip(
+        phie[plug_idx] + rng.normal(0, 0.015, size=len(plug_idx)), 0.05, 0.35
+    )
     cperm[plug_idx] = 1e4 * (cpore[plug_idx] ** 3.2)
     cperm_air[plug_idx] = cperm[plug_idx] / 0.80
 
@@ -105,11 +109,46 @@ def _make_rich_well_bundle(name: str = "SIM-1") -> dict:
         )
 
     scal_pc = [
-        {"sample_name": "P1", "depth": 2410.0, "pc": 200.0, "sw": 0.15, "experiment_type": "micp", "cycle": "drainage"},
-        {"sample_name": "P1", "depth": 2410.0, "pc": 80.0, "sw": 0.30, "experiment_type": "micp", "cycle": "drainage"},
-        {"sample_name": "P1", "depth": 2410.0, "pc": 15.0, "sw": 0.65, "experiment_type": "micp", "cycle": "drainage"},
-        {"sample_name": "P1", "depth": 2410.0, "pc": 4.0, "sw": 0.95, "experiment_type": "micp", "cycle": "drainage"},
-        {"sample_name": "P1", "depth": 2410.0, "pc": 12.0, "sw": 0.50, "experiment_type": "micp", "cycle": "imbibition"},
+        {
+            "sample_name": "P1",
+            "depth": 2410.0,
+            "pc": 200.0,
+            "sw": 0.15,
+            "experiment_type": "micp",
+            "cycle": "drainage",
+        },
+        {
+            "sample_name": "P1",
+            "depth": 2410.0,
+            "pc": 80.0,
+            "sw": 0.30,
+            "experiment_type": "micp",
+            "cycle": "drainage",
+        },
+        {
+            "sample_name": "P1",
+            "depth": 2410.0,
+            "pc": 15.0,
+            "sw": 0.65,
+            "experiment_type": "micp",
+            "cycle": "drainage",
+        },
+        {
+            "sample_name": "P1",
+            "depth": 2410.0,
+            "pc": 4.0,
+            "sw": 0.95,
+            "experiment_type": "micp",
+            "cycle": "drainage",
+        },
+        {
+            "sample_name": "P1",
+            "depth": 2410.0,
+            "pc": 12.0,
+            "sw": 0.50,
+            "experiment_type": "micp",
+            "cycle": "imbibition",
+        },
     ]
 
     return {
@@ -129,7 +168,10 @@ def _make_rich_well_bundle(name: str = "SIM-1") -> dict:
         },
         "data": df,
         "formation_tops": pd.DataFrame(
-            [{"name": "Upper_Sand", "depth": 2400.0}, {"name": "Water_Leg", "depth": 2440.0}]
+            [
+                {"name": "Upper_Sand", "depth": 2400.0},
+                {"name": "Water_Leg", "depth": 2440.0},
+            ]
         ),
         "fluid_contacts": pd.DataFrame(),
         "perforations": pd.DataFrame(),
@@ -158,9 +200,24 @@ def _make_shf_project_config(extra_deliverables: dict | None = None) -> dict:
                             "ghc": 0.320,
                             "fwl": 2400.0,
                             "fits": {
-                                "1": {"a": 0.28, "b": -0.55, "sw_min": 0.12, "rmse": 0.03},
-                                "2": {"a": 0.35, "b": -0.50, "sw_min": 0.16, "rmse": 0.04},
-                                "3": {"a": 0.45, "b": -0.45, "sw_min": 0.22, "rmse": 0.05},
+                                "1": {
+                                    "a": 0.28,
+                                    "b": -0.55,
+                                    "sw_min": 0.12,
+                                    "rmse": 0.03,
+                                },
+                                "2": {
+                                    "a": 0.35,
+                                    "b": -0.50,
+                                    "sw_min": 0.16,
+                                    "rmse": 0.04,
+                                },
+                                "3": {
+                                    "a": 0.45,
+                                    "b": -0.45,
+                                    "sw_min": 0.22,
+                                    "rmse": 0.05,
+                                },
                             },
                         }
                     }
@@ -201,7 +258,11 @@ def test_dynamic_satnum_lumping_shf_coupled_decks_and_unit_conversion():
 
     # FIELD unit system (default)
     ctx_f = resolve_deliverables_context(
-        "SimProj", "", [w], project_config=proj_cfg, options=DeliverablesOptions(unit_system="FIELD")
+        "SimProj",
+        "",
+        [w],
+        project_config=proj_cfg,
+        options=DeliverablesOptions(unit_system="FIELD"),
     )
     st_f = build_static_model_deliverables(ctx_f, satnum_map={1: 1, 2: 2, 3: 2})
     dyn_f = build_dynamic_model_deliverables(ctx_f, shf_df=st_f.shf_table_df)
@@ -229,11 +290,15 @@ def test_dynamic_satnum_lumping_shf_coupled_decks_and_unit_conversion():
 
     # k-phi transforms: verify R^2 and NOBP stress factor ~ 0.80
     assert not dyn_f.k_phi_df.empty
-    assert dyn_f.k_phi_df["STRESS_CORRECTION_FACTOR"].iloc[0] == pytest.approx(0.80, abs=0.01)
+    assert dyn_f.k_phi_df["STRESS_CORRECTION_FACTOR"].iloc[0] == pytest.approx(
+        0.80, abs=0.01
+    )
     assert dyn_f.k_phi_df["R2"].dropna().iloc[0] > 0.90
 
     # kh reconciliation: verify DST multiplier & fracture/high-perm diagnostic
-    upper_kh = dyn_f.kh_reconciliation_df[dyn_f.kh_reconciliation_df["INTERVAL"] == "Upper_Sand"].iloc[0]
+    upper_kh = dyn_f.kh_reconciliation_df[
+        dyn_f.kh_reconciliation_df["INTERVAL"] == "Upper_Sand"
+    ].iloc[0]
     assert upper_kh["KH_LOG"] > 0
     assert upper_kh["KH_CORE"] > 0
     assert upper_kh["KH_MDT"] > 0
@@ -256,7 +321,9 @@ def test_dynamic_satnum_lumping_shf_coupled_decks_and_unit_conversion():
     pc_m_max = float(dyn_m.swof_by_satnum[1]["PCOW"].max())
     assert pc_m_max == pytest.approx(pc_f_max * PSI_TO_BAR, rel=1e-2)
     assert dyn_m.equil_df["FWL_TVDSS"].iloc[0] == pytest.approx(-2400.0, abs=0.5)
-    assert dyn_m.rock_comp_df["CR"].iloc[0] == pytest.approx(5.2e-6 * BAR_TO_PSI, rel=1e-3)
+    assert dyn_m.rock_comp_df["CR"].iloc[0] == pytest.approx(
+        5.2e-6 * BAR_TO_PSI, rel=1e-3
+    )
     assert "UNIT SYSTEM: METRIC" in dyn_m.eclipse_swof_inc
 
 
@@ -264,7 +331,11 @@ def test_preflight_validators_gates_and_4stage_reconciliation():
     w = _make_rich_well_bundle()
     proj_cfg = _make_shf_project_config()
     ctx = resolve_deliverables_context(
-        "ValProj", "", [w], project_config=proj_cfg, options=DeliverablesOptions(unit_system="FIELD")
+        "ValProj",
+        "",
+        [w],
+        project_config=proj_cfg,
+        options=DeliverablesOptions(unit_system="FIELD", poro_sat_basis="effective"),
     )
     st = build_static_model_deliverables(ctx)
     dyn = build_dynamic_model_deliverables(ctx, shf_df=st.shf_table_df)
@@ -274,7 +345,9 @@ def test_preflight_validators_gates_and_4stage_reconciliation():
 
     assert by_code["GATE-01"].status == "PASS"  # EFFECTIVE basis matches micp SCAL
     assert by_code["GATE-02"].status == "PASS"  # Water leg retains NTG_RES > 0
-    assert by_code["GATE-03"].status == "PASS"  # All SWOF/SGOF monotonic & valid endpoints
+    assert (
+        by_code["GATE-03"].status == "PASS"
+    )  # All SWOF/SGOF monotonic & valid endpoints
     assert by_code["GATE-05"].status == "PASS"  # 3 SATNUMs <= 6
     assert by_code["GATE-06"].status == "PASS"  # Valid EQUIL & TVD/TVDSS
     assert not report.reconciliation_df.empty
@@ -347,16 +420,22 @@ def test_handover_zip_includes_dynamic_model_and_preflight():
             "08_dynamic_model/cmg/rockfluid_swt_slt.inc",
             "08_dynamic_model/cmg/rock_cpor.inc",
         ):
-            assert any(n.endswith(expected) for n in names), f"Missing {expected} in zip"
+            assert any(n.endswith(expected) for n in names), (
+                f"Missing {expected} in zip"
+            )
 
         # 05_scal_and_sim/eclipse_swof.inc must now contain the calibrated 3-SATNUM deck
-        legacy_swof = zf.read(next(n for n in names if n.endswith("05_scal_and_sim/eclipse_swof.inc"))).decode("utf-8")
+        legacy_swof = zf.read(
+            next(n for n in names if n.endswith("05_scal_and_sim/eclipse_swof.inc"))
+        ).decode("utf-8")
         assert "TABDIMS NTSFUN = 3" in legacy_swof
         assert "SHF_COUPLED_LEVERETT_J" in legacy_swof
 
         # Manifest embeds preflight_validation summary and satnum_map
         man = json.loads(
-            zf.read(next(n for n in names if n.endswith("CPI_Parameters_Manifest.json"))).decode("utf-8")
+            zf.read(
+                next(n for n in names if n.endswith("CPI_Parameters_Manifest.json"))
+            ).decode("utf-8")
         )
         assert man["satnum_map"] == {"1": 1, "2": 2, "3": 3}
         assert man["preflight_validation"]["overall_status"] in ("PASS", "WARN", "FAIL")
@@ -374,7 +453,12 @@ def test_quick_pp_positive_b_leverett_j_and_gate02_tight_water_leg():
     wl_idx = df.index[wl_mask][:10]
     df.loc[wl_idx, "PERM_TRANS"] = 0.02
     df.loc[wl_idx, "PERM"] = 0.02
-    w["config"]["ressum_cutoffs"] = {"VSHALE": 0.40, "PHIE": 0.08, "SWE": 0.65, "PERM": 0.1}
+    w["config"]["ressum_cutoffs"] = {
+        "VSHALE": 0.40,
+        "PHIE": 0.08,
+        "SWE": 0.65,
+        "PERM": 0.1,
+    }
 
     # Nested MultiWellShf schema: gw/ghc in g/cc, positive b (J = a * Swn^-b), RT 3 uncalibrated
     proj_cfg = {
@@ -404,15 +488,25 @@ def test_quick_pp_positive_b_leverett_j_and_gate02_tight_water_leg():
     }
 
     ctx = resolve_deliverables_context(
-        "BayanRepro", "", [w], project_config=proj_cfg, options=DeliverablesOptions(unit_system="FIELD")
+        "BayanRepro",
+        "",
+        [w],
+        project_config=proj_cfg,
+        options=DeliverablesOptions(unit_system="FIELD"),
     )
     st = build_static_model_deliverables(ctx)
     dyn = build_dynamic_model_deliverables(ctx, shf_df=st.shf_table_df)
 
     # 1. Verify gw=1.03 g/cc was converted via *0.4335 (~0.4465 psi/ft), not *0.3048 (~0.314)
-    assert st.shf_table_df["WATER_GRADIENT"].iloc[0] == pytest.approx(1.03 * 0.4335, abs=0.005)
+    assert st.shf_table_df["WATER_GRADIENT"].iloc[0] == pytest.approx(
+        1.03 * 0.4335, abs=0.005
+    )
     # Verify Petrel formula uses (a / J)^(1 / b) when b > 0
-    assert "(0.25 / J)^(1 / 1.2)" in str(st.shf_table_df.loc[st.shf_table_df["ROCK_TYPE"] == 1, "FORMULA_EXPRESSION"].iloc[0])
+    assert "(0.25 / J)^(1 / 1.2)" in str(
+        st.shf_table_df.loc[
+            st.shf_table_df["ROCK_TYPE"] == 1, "FORMULA_EXPRESSION"
+        ].iloc[0]
+    )
 
     # 2. Verify positive-b generate_jfunc_table produces high Pc at Swl (not crushed to ~0)
     pc_sn1 = dyn.swof_by_satnum[1]["PCOW"].to_numpy()

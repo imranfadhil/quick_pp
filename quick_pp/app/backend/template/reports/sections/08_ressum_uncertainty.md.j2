@@ -2,7 +2,7 @@
 {% set sec_num = '5' if is_single_well else '8' %}
 {% set sec_heading = 'Zonal Net Reservoir, Net Pay Summary & Cut-off Sensitivity' if is_single_well else 'Cut-offs, Sums & Averages (Reservoir Summary) & Uncertainty' %}
 {% set sub_heading = 'Zonal Net Reservoir & Net Pay Summary' if is_single_well else 'Well-by-Well Zonal Net Reservoir & Net Pay Summary' %}
-{% set is_total_basis = (sat_basis|default('effective') == 'total') %}
+{% set is_total_basis = (sat_basis|default('total') == 'total') %}
 {% set phi_sub = 't' if is_total_basis else 'e' %}
 {% set sw_sub = 'wt' if is_total_basis else 'we' %}
 {% set phi_lbl = 'Total Porosity' if is_total_basis else 'Effective Porosity' %}

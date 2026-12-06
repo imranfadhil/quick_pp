@@ -1,4 +1,5 @@
-import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, getJson, patchJson, postJson } from '$lib/api/client';
+import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, getJson, patchJson, postJson, updateProjectBasis } from '$lib/api/client';
+import { normalizeSatBasis, satBasisCurves, type SatBasis } from '$lib/utils/satBasis';
 import type { ProjectSummaryResponse, WellSummaryItem } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
 import { wellData } from './wellData.svelte';
@@ -187,6 +188,7 @@ export interface ProjectListItem {
 	project_id: number;
 	name: string;
 	description?: string;
+	poro_sat_basis?: SatBasis;
 	user_role?: 'admin' | 'editor' | 'viewer';
 	created_at?: string;
 }
@@ -432,12 +434,16 @@ class ProjectDataState {
 	// Track which multi-well modules have unsaved computed results / parameter edits
 	pendingMultiWellModules = $state<Record<string, boolean>>({});
 
+	// Canonical Project-Level SSOT Porosity–Saturation Basis Contract ('total' PHIT/SWT default | 'effective' PHIE/SWE)
+	poroSatBasis = $state<SatBasis>('total');
+	isUpdatingBasis = $state<boolean>(false);
+
 	// Field-level Multi-Well Parameters & Results
 	inventorySelectedZone = $state<string>('');
 	drtDataSource = $state<PhiKDataSource>('core');
-	drtLogPoroCurve = $state<LogPoroCurve>('PHIE');
+	drtLogPoroCurve = $state<LogPoroCurve>('PHIT');
 	permTransformDataSource = $state<PhiKDataSource>('core');
-	permTransformLogPoroCurve = $state<LogPoroCurve>('PHIE');
+	permTransformLogPoroCurve = $state<LogPoroCurve>('PHIT');
 	onRockTypingRecompute: (() => Promise<void> | void) | null = null;
 	onPermTransformRecompute: (() => Promise<void> | void) | null = null;
 	permTransformFitScope = $state<PermTransformFitScope>('per_rt');
@@ -709,7 +715,7 @@ class ProjectDataState {
 	shfParams = $state({
 		calibrationSource: 'scal' as 'scal' | 'pseudo_j',
 		pseudoJForm: 'leverett_pc' as 'leverett_pc' | 'height',
-		pseudoJPair: 'phie_swe' as 'phie_swe' | 'phit_swt',
+		pseudoJPair: 'phit_swt' as 'phie_swe' | 'phit_swt',
 		pseudoJVshMax: 0.45,
 		pseudoJPhiMin: 0.03,
 		pseudoJPermMin: 0.01,
@@ -1596,6 +1602,8 @@ class ProjectDataState {
 				assignKnown(this.mlTrainerParams, p);
 				break;
 		}
+		// Enforce project-level SSOT basis contract over any legacy per-module parameter snapshot
+		this.syncAllModulesToBasis(this.poroSatBasis);
 	}
 
 	snapshotProjectParams(module: ProjectParamModuleKey): ProjectParamsSnapshot {
@@ -1876,11 +1884,59 @@ class ProjectDataState {
 		appStatus.success('SCAL & Swirr fittings reset to regional defaults');
 	}
 
+	/** Synchronize all single-well and multi-well modules strictly to the project SSOT basis contract. */
+	syncAllModulesToBasis(basis: SatBasis) {
+		const norm = normalizeSatBasis(basis);
+		const c = satBasisCurves(norm);
+		this.poroSatBasis = norm;
+		workbench.setSatBasis(norm);
+		this.drtLogPoroCurve = c.phi;
+		this.permTransformLogPoroCurve = c.phi;
+		this.shfParams.pseudoJPair = c.pseudoJPair;
+		this.swirrInputCols.phieCol = c.phi;
+	}
+
+	/** Persist a new project-level SSOT basis contract ('total' PHIT/SWT or 'effective' PHIE/SWE). */
+	async setProjectBasis(nextBasis: SatBasis): Promise<void> {
+		const norm = normalizeSatBasis(nextBasis);
+		const prev = this.poroSatBasis;
+		this.syncAllModulesToBasis(norm);
+		const pid = workbench.projectId;
+		if (!pid) return;
+		this.isUpdatingBasis = true;
+		try {
+			const res = await updateProjectBasis(pid, norm);
+			const confirmed = normalizeSatBasis(res.poro_sat_basis);
+			this.syncAllModulesToBasis(confirmed);
+			if (this.summary) {
+				this.summary = {
+					...this.summary,
+					poro_sat_basis: confirmed
+				} as any;
+			}
+			const existing = this.projects.find((p) => String(p.project_id) === String(pid));
+			if (existing) {
+				this.upsertProject({ ...existing, poro_sat_basis: confirmed });
+			}
+			const c = satBasisCurves(confirmed);
+			if (prev !== confirmed) {
+				appStatus.info(
+					`Project basis contract set to ${c.basisLabel}. Re-run saved fits/summaries if previously computed on ${c.otherPhi}/${c.otherSw}.`
+				);
+			}
+		} catch (e: any) {
+			this.syncAllModulesToBasis(prev);
+			appStatus.error(e?.message || 'Failed to update project basis contract');
+		} finally {
+			this.isUpdatingBasis = false;
+		}
+	}
+
 	/** Reset SHF model parameters, Leverett-J fits, and FWL datum (optionally clearing SHF / SW_SHF curves). */
 	async resetShf(clearWellCurves: boolean = false): Promise<void> {
 		this.shfParams.calibrationSource = 'scal';
 		this.shfParams.pseudoJForm = 'leverett_pc';
-		this.shfParams.pseudoJPair = 'phie_swe';
+		this.shfParams.pseudoJPair = satBasisCurves(this.poroSatBasis).pseudoJPair;
 		this.shfParams.pseudoJVshMax = 0.45;
 		this.shfParams.pseudoJPhiMin = 0.03;
 		this.shfParams.pseudoJPermMin = 0.01;
@@ -4763,10 +4819,13 @@ class ProjectDataState {
 				(a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' })
 			);
 			this.summary = { ...data, wells: sortedAvailableWells };
+			const loadedBasis = normalizeSatBasis((data as any).poro_sat_basis);
+			this.syncAllModulesToBasis(loadedBasis);
 			this.upsertProject({
 				project_id: Number(data.project_id),
 				name: data.name,
-				description: data.description ?? undefined
+				description: data.description ?? undefined,
+				poro_sat_basis: loadedBasis
 			});
 			this.selectedWellNames = sortedAvailableWells.map((w) => w.name);
 
@@ -4782,8 +4841,10 @@ class ProjectDataState {
 			this.permTransformVshCurve = 'auto';
 			this.permTransformConstrainPhysical = true;
 			this.permTransformManualEdits = false;
-			// Saved multi-well parameters (applied on exact zone match) override these defaults
+			// Saved multi-well parameters (applied on exact zone match) override these defaults,
+			// then strict SSOT basis is re-enforced so legacy per-module snapshots cannot drift.
 			await this.loadProjectModuleParams(pidStr);
+			this.syncAllModulesToBasis(loadedBasis);
 			let targetWell =
 				preferredWell && availableWells.some((w) => w.name === preferredWell)
 					? preferredWell
@@ -4825,55 +4886,76 @@ class ProjectDataState {
 		await this.selectWell(list[nextIdx].name);
 	}
 
-	async createProject(name: string, description: string = '') {
+	async createProject(
+		name: string,
+		description: string = '',
+		poroSatBasis: SatBasis = 'total'
+	) {
+		const normBasis = normalizeSatBasis(poroSatBasis);
 		const { data, error } = await api.POST('/quick_pp/database/projects', {
-			body: { name: name.trim(), description }
+			body: { name: name.trim(), description, poro_sat_basis: normBasis } as any
 		});
 		if (error || !data) {
 			throw new Error(String((error as any)?.detail ?? 'Failed to create project'));
 		}
+		const savedBasis = normalizeSatBasis((data as any).poro_sat_basis ?? normBasis);
 		this.upsertProject({
 			project_id: Number(data.project_id),
 			name: data.name || name.trim(),
-			description
+			description,
+			poro_sat_basis: savedBasis
 		});
 		await this.loadProjects();
 		this.upsertProject({
 			project_id: Number(data.project_id),
 			name: data.name || name.trim(),
-			description
+			description,
+			poro_sat_basis: savedBasis
 		});
 		await this.selectProject(data.project_id);
 		return data;
 	}
 
-	async renameProject(projectId: string | number, name: string, description?: string) {
+	async renameProject(
+		projectId: string | number,
+		name: string,
+		description?: string,
+		poroSatBasis?: SatBasis
+	) {
 		const trimmed = name.trim();
 		if (!trimmed) throw new Error('Project name is required');
 		const payload: Record<string, any> = { name: trimmed };
 		if (description !== undefined) payload.description = description;
-		const res = await patchJson<{ project_id: number; name: string; description?: string }>(
-			`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}`,
-			payload
-		);
+		if (poroSatBasis !== undefined) payload.poro_sat_basis = normalizeSatBasis(poroSatBasis);
+		const res = await patchJson<{
+			project_id: number;
+			name: string;
+			description?: string;
+			poro_sat_basis?: SatBasis;
+		}>(`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}`, payload);
+		const resolvedBasis = normalizeSatBasis(res.poro_sat_basis ?? poroSatBasis ?? this.poroSatBasis);
 		this.upsertProject({
 			project_id: Number(res.project_id ?? projectId),
 			name: res.name || trimmed,
-			description: res.description ?? description
+			description: res.description ?? description,
+			poro_sat_basis: resolvedBasis
 		});
 		await this.loadProjects();
 		this.upsertProject({
 			project_id: Number(res.project_id ?? projectId),
 			name: res.name || trimmed,
-			description: res.description ?? description
+			description: res.description ?? description,
+			poro_sat_basis: resolvedBasis
 		});
 		if (String(workbench.projectId) === String(projectId)) {
+			this.syncAllModulesToBasis(resolvedBasis);
 			if (this.summary) {
 				this.summary = {
 					...this.summary,
 					name: res.name,
-					description: res.description ?? this.summary.description
-				};
+					description: res.description ?? this.summary.description,
+					poro_sat_basis: resolvedBasis
+				} as any;
 			} else {
 				await this.selectProject(projectId, workbench.wellId);
 			}

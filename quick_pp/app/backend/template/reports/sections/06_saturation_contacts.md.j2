@@ -5,7 +5,7 @@
 
 ### {{ sec_num }}.1 Electrical Properties, Formation Water Resistivity & Saturation Equation
 
-* **Saturation Model:** `{{ sw_params.model_name }}` (Evaluation Basis: `{{ 'Total (PHIT / SWT)' if sat_basis|default('effective') == 'total' else 'Effective (PHIE / SWE)' }}`)
+* **Saturation Model:** `{{ sw_params.model_name }}` (Evaluation Basis: `{{ 'Total (PHIT / SWT)' if sat_basis|default('total') == 'total' else 'Effective (PHIE / SWE)' }}`)
 * **Free Water Level ($FWL$):** ${{ "%.1f"|format(sw_params.fwl) }}\text{ m TVDss}$ (Basis: `{{ sw_params.fwl_basis }}`)
 * **Formation Water Salinity & Resistivity:** ${{ sw_params.salinity|int }}\text{ ppm NaCl equivalent}$, $R_w = {{ "%.3f"|format(sw_params.rw) }}\text{ }\Omega\cdot\text{m} \text{ @ } {{ "%.1f"|format(sw_params.temp) }}^\circ\text{C}$ ({{ sw_params.temp_basis }}).
 * **Electrical Tortuosity, Cementation & Saturation Exponents:** $a = {{ sw_params.a }}$, {% if sw_params.continuous_m_applied %}continuous $m(\phi)$ via **{{ sw_params.continuous_m_label }}** (`M_CALC` P50 $= {{ "%.2f"|format(sw_params.m_calc_p50) if sw_params.m_calc_p50 is not none else sw_params.m }}`, P10–P90: {{ ("%.2f"|format(sw_params.m_calc_p10) ~ "–" ~ "%.2f"|format(sw_params.m_calc_p90)) if sw_params.m_calc_p10 is not none and sw_params.m_calc_p90 is not none else "—" }}){% else %}$m = {{ sw_params.m }}${% endif %}, $n = {{ sw_params.n }}$

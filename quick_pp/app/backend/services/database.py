@@ -32,6 +32,13 @@ from quick_pp.app.backend.utils.auth import (
 )
 from quick_pp.app.backend.utils.db import get_db
 from quick_pp.app.backend.utils.utils import natural_sort_key, sanitize_filename
+from quick_pp.basis import (
+    DEFAULT_PORO_SAT_BASIS,
+    extract_project_basis,
+    get_basis_contract,
+    normalize_basis,
+    parse_explicit_basis,
+)
 from quick_pp.config import Config
 from quick_pp.database import models as db_models
 from quick_pp.database import objects as db_objects
@@ -195,11 +202,116 @@ async def health_check():
         raise HTTPException(status_code=500, detail=f"DB connection failed: {e}") from e
 
 
+def get_project_poro_sat_basis(
+    project_id: int,
+    session=None,
+    project_config: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolve the canonical project-level ``poro_sat_basis`` (``'total'`` or ``'effective'``).
+
+    Checks ephemeral demo/session overrides first, then ``projects.config_data['poro_sat_basis']``
+    (falling back to legacy ``deliverables.poro_sat_basis``), defaulting to ``'total'`` (PHIT/SWT).
+    """
+    from quick_pp.app.backend.services.workspace import _ephemeral_well_configs
+
+    eph = _ephemeral_well_configs.get((project_id, "__PROJECT__"))
+    if isinstance(eph, dict):
+        eph_basis = parse_explicit_basis(eph.get("poro_sat_basis"))
+        if eph_basis is not None:
+            return eph_basis
+        eph_deliv = eph.get("deliverables")
+        if isinstance(eph_deliv, dict):
+            eph_d_basis = parse_explicit_basis(eph_deliv.get("poro_sat_basis"))
+            if eph_d_basis is not None:
+                return eph_d_basis
+
+    if isinstance(project_config, dict):
+        return extract_project_basis(project_config, default=DEFAULT_PORO_SAT_BASIS)
+
+    def _read_from_session(sess) -> str:
+        try:
+            orm_proj = sess.get(db_models.Project, project_id)
+            if orm_proj is None:
+                return DEFAULT_PORO_SAT_BASIS
+            cfg = getattr(orm_proj, "config_data", None)
+            return extract_project_basis(
+                cfg if isinstance(cfg, dict) else None, default=DEFAULT_PORO_SAT_BASIS
+            )
+        except Exception:
+            return DEFAULT_PORO_SAT_BASIS
+
+    if session is not None:
+        return _read_from_session(session)
+
+    try:
+        with get_db() as sess:
+            return _read_from_session(sess)
+    except Exception:
+        return DEFAULT_PORO_SAT_BASIS
+
+
+def set_project_poro_sat_basis(project_id: int, basis_value: str) -> Dict[str, Any]:
+    """Persist the project-level SSOT ``poro_sat_basis`` (``'total'`` or ``'effective'``)."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from quick_pp.app.backend.services.workspace import _ephemeral_well_configs
+
+    norm_basis = normalize_basis(basis_value, strict=True)
+    contract = get_basis_contract(norm_basis)
+
+    persisted = False
+    if not is_demo_mode():
+        try:
+            with get_db() as session:
+                proj = session.get(db_models.Project, project_id)
+                if proj is None:
+                    raise HTTPException(status_code=404, detail="Project not found")
+                cfg = (
+                    dict(proj.config_data) if isinstance(proj.config_data, dict) else {}
+                )
+                cfg["poro_sat_basis"] = norm_basis
+                deliv = (
+                    dict(cfg.get("deliverables"))
+                    if isinstance(cfg.get("deliverables"), dict)
+                    else {}
+                )
+                deliv["poro_sat_basis"] = norm_basis
+                cfg["deliverables"] = _sanitize_for_json(deliv)
+                proj.config_data = _sanitize_for_json(cfg)
+                flag_modified(proj, "config_data")
+                session.add(proj)
+                persisted = True
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.debug(f"Could not persist project poro_sat_basis to DB: {exc}")
+            persisted = False
+
+    if not persisted:
+        eph_key = (project_id, "__PROJECT__")
+        cur_eph = dict(_ephemeral_well_configs.get(eph_key) or {})
+        cur_eph["poro_sat_basis"] = norm_basis
+        deliv = (
+            dict(cur_eph.get("deliverables"))
+            if isinstance(cur_eph.get("deliverables"), dict)
+            else {}
+        )
+        deliv["poro_sat_basis"] = norm_basis
+        cur_eph["deliverables"] = deliv
+        _ephemeral_well_configs[eph_key] = cur_eph
+
+    return {
+        "project_id": project_id,
+        **contract.to_dict(),
+        "persisted": persisted,
+    }
+
+
 @router.post("/projects", summary="Create or get project")
 async def create_project(payload: dict, request: Request):
     """Create a new project (or return existing by name).
 
-    Payload: {"name": "Project A", "description": "...", "created_by_user_id": 1}
+    Payload: {"name": "Project A", "description": "...", "poro_sat_basis": "total", "created_by_user_id": 1}
     """
     name = payload.get("name") if isinstance(payload, dict) else None
     if not name:
@@ -215,12 +327,24 @@ async def create_project(payload: dict, request: Request):
         )
 
     description = payload.get("description") if isinstance(payload, dict) else ""
+    raw_basis = payload.get("poro_sat_basis") if isinstance(payload, dict) else None
+    try:
+        proj_basis = (
+            normalize_basis(raw_basis, strict=True)
+            if raw_basis is not None and str(raw_basis).strip() != ""
+            else DEFAULT_PORO_SAT_BASIS
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve)) from ve
+
     current_user = get_current_user_optional(request)
     created_by = (
         payload.get("created_by_user_id") if isinstance(payload, dict) else None
     ) or (int(current_user["user_id"]) if current_user else None)
 
     try:
+        from sqlalchemy.orm.attributes import flag_modified
+
         with get_db() as session:
             proj = db_objects.Project(
                 db_session=session,
@@ -228,6 +352,22 @@ async def create_project(payload: dict, request: Request):
                 description=description,
                 created_by_user_id=created_by,
             )
+            cfg = (
+                dict(proj._orm_project.config_data)
+                if isinstance(getattr(proj._orm_project, "config_data", None), dict)
+                else {}
+            )
+            if "poro_sat_basis" not in cfg or raw_basis is not None:
+                cfg["poro_sat_basis"] = proj_basis
+                deliv = (
+                    dict(cfg.get("deliverables"))
+                    if isinstance(cfg.get("deliverables"), dict)
+                    else {}
+                )
+                deliv["poro_sat_basis"] = proj_basis
+                cfg["deliverables"] = deliv
+                proj._orm_project.config_data = cfg
+                flag_modified(proj._orm_project, "config_data")
             proj.save()
             if created_by is not None:
                 if not session.get(
@@ -241,7 +381,14 @@ async def create_project(payload: dict, request: Request):
                         )
                     )
                     session.flush()
-            return {"project_id": proj.project_id, "name": proj.name}
+            resolved_b = extract_project_basis(cfg, default=DEFAULT_PORO_SAT_BASIS)
+            return {
+                "project_id": proj.project_id,
+                "name": proj.name,
+                "poro_sat_basis": resolved_b,
+            }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Failed to create project: {e}"
@@ -286,6 +433,9 @@ async def list_projects(request: Request, response: Response = None):
                         "project_id": r.project_id,
                         "name": r.name,
                         "description": r.description,
+                        "poro_sat_basis": get_project_poro_sat_basis(
+                            r.project_id, session=session
+                        ),
                         "user_role": "admin"
                         if r.created_by == uid
                         else pms[r.project_id],
@@ -300,6 +450,9 @@ async def list_projects(request: Request, response: Response = None):
                     "project_id": r.project_id,
                     "name": r.name,
                     "description": r.description,
+                    "poro_sat_basis": get_project_poro_sat_basis(
+                        r.project_id, session=session
+                    ),
                     "user_role": "admin",
                 }
                 for r in rows
@@ -312,29 +465,83 @@ async def list_projects(request: Request, response: Response = None):
         ) from e
 
 
+@router.get(
+    "/projects/{project_id}/basis",
+    summary="Get the project-level porosity-saturation basis contract (SSOT)",
+)
+def get_project_basis_endpoint(project_id: int):
+    """Return the active project-level SSOT basis contract ('total' PHIT/SWT or 'effective' PHIE/SWE)."""
+    if project_id in _demo_deleted_projects:
+        raise HTTPException(status_code=404, detail="Project not found")
+    with get_db() as session:
+        orm_proj = session.get(db_models.Project, project_id)
+        if not orm_proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        basis_key = get_project_poro_sat_basis(project_id, session=session)
+    return {"project_id": project_id, **get_basis_contract(basis_key).to_dict()}
+
+
+@router.patch(
+    "/projects/{project_id}/basis",
+    summary="Update the project-level porosity-saturation basis contract (SSOT)",
+)
+async def update_project_basis_endpoint(project_id: int, payload: dict):
+    """Set the project-level SSOT basis contract ('total' for PHIT/SWT or 'effective' for PHIE/SWE)."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid payload")
+    raw_basis = (
+        payload.get("poro_sat_basis")
+        or payload.get("sat_basis")
+        or payload.get("basis")
+    )
+    if not raw_basis:
+        raise HTTPException(
+            status_code=400,
+            detail="poro_sat_basis ('total' or 'effective') is required",
+        )
+    if project_id in _demo_deleted_projects:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        return set_project_poro_sat_basis(project_id, str(raw_basis))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve)) from ve
+
+
 @router.patch("/projects/{project_id}", summary="Rename or update a project")
 async def update_project(project_id: int, payload: dict, request: Request):
-    """Rename a project and/or update its description.
+    """Rename a project, update its description, and/or update its SSOT poro_sat_basis.
 
-    Payload example: {"name": "Volve Field Phase 2", "description": "Updated description"}
+    Payload example: {"name": "Volve Field Phase 2", "description": "Updated description", "poro_sat_basis": "total"}
     """
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Invalid payload")
 
-    if is_demo_mode():
+    new_name = (payload.get("name") or "").strip()
+    new_desc = payload.get("description")
+    raw_basis = payload.get("poro_sat_basis")
+
+    if is_demo_mode() and (new_name or new_desc is not None):
         raise HTTPException(
             status_code=403,
             detail="Renaming pre-seeded showcase projects is disabled in the shared live demo.",
         )
 
-    new_name = (payload.get("name") or "").strip()
-    new_desc = payload.get("description")
-    if not new_name and new_desc is None:
+    if not new_name and new_desc is None and raw_basis is None:
         raise HTTPException(
-            status_code=400, detail="Project name or description is required"
+            status_code=400,
+            detail="Project name, description, or poro_sat_basis is required",
         )
 
+    parsed_basis: Optional[str] = None
+    if raw_basis is not None and str(raw_basis).strip() != "":
+        try:
+            parsed_basis = normalize_basis(str(raw_basis), strict=True)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+
     try:
+        from sqlalchemy.orm.attributes import flag_modified
+
         with get_db() as session:
             if project_id in _demo_deleted_projects:
                 raise HTTPException(status_code=404, detail="Project not found")
@@ -371,21 +578,39 @@ async def update_project(project_id: int, payload: dict, request: Request):
                         )
 
             if is_demo_mode():
-                _demo_project_overrides[project_id] = {
-                    "name": effective_name,
-                    "description": effective_desc,
-                }
+                if parsed_basis is not None:
+                    set_project_poro_sat_basis(project_id, parsed_basis)
             else:
                 orm_proj.name = effective_name
                 if new_desc is not None:
                     orm_proj.description = effective_desc
+                if parsed_basis is not None:
+                    cfg = (
+                        dict(orm_proj.config_data)
+                        if isinstance(orm_proj.config_data, dict)
+                        else {}
+                    )
+                    cfg["poro_sat_basis"] = parsed_basis
+                    deliv = (
+                        dict(cfg.get("deliverables"))
+                        if isinstance(cfg.get("deliverables"), dict)
+                        else {}
+                    )
+                    deliv["poro_sat_basis"] = parsed_basis
+                    cfg["deliverables"] = _sanitize_for_json(deliv)
+                    orm_proj.config_data = _sanitize_for_json(cfg)
+                    flag_modified(orm_proj, "config_data")
                 session.add(orm_proj)
                 session.flush()
 
+            resolved_basis = parsed_basis or get_project_poro_sat_basis(
+                project_id, session=session
+            )
             return {
                 "project_id": project_id,
                 "name": effective_name,
                 "description": effective_desc,
+                "poro_sat_basis": resolved_basis,
                 "updated": True,
             }
     except HTTPException:
@@ -745,11 +970,15 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                     session.expunge(w)
                     w.name = curr_name
                 orm_wells.append(w)
+            proj_basis = get_project_poro_sat_basis(project_id, session=session)
+            basis_contract_dict = get_basis_contract(proj_basis).to_dict()
             if not orm_wells:
                 return {
                     "project_id": proj.project_id,
                     "name": proj.name,
                     "description": proj.description,
+                    "poro_sat_basis": proj_basis,
+                    "basis_contract": basis_contract_dict,
                     "well_count": 0,
                     "total_depth_sum": 0.0,
                     "all_zones": [],
@@ -1428,6 +1657,8 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                     "project_id": int(proj.project_id),
                     "name": proj.name,
                     "description": proj.description,
+                    "poro_sat_basis": proj_basis,
+                    "basis_contract": basis_contract_dict,
                     "well_count": len(wells_summary),
                     "min_depth": min(
                         (
@@ -2931,6 +3162,10 @@ def _persist_project_deliverables_config(
                     )
                     deliv.update(clean_patch)
                     cfg["deliverables"] = _sanitize_for_json(deliv)
+                    explicit_b = parse_explicit_basis(clean_patch.get("poro_sat_basis"))
+                    if explicit_b is not None:
+                        cfg["poro_sat_basis"] = explicit_b
+                        cfg["deliverables"]["poro_sat_basis"] = explicit_b
                     proj.config_data = cfg
                     flag_modified(proj, "config_data")
                     session.add(proj)
@@ -2949,6 +3184,10 @@ def _persist_project_deliverables_config(
         )
         deliv.update(clean_patch)
         cur_eph["deliverables"] = deliv
+        explicit_b = parse_explicit_basis(clean_patch.get("poro_sat_basis"))
+        if explicit_b is not None:
+            cur_eph["poro_sat_basis"] = explicit_b
+            cur_eph["deliverables"]["poro_sat_basis"] = explicit_b
         _ephemeral_well_configs[eph_key] = cur_eph
 
     return persisted

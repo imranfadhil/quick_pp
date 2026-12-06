@@ -100,7 +100,7 @@ class StaticDeliverablesBundle:
 
 def select_clean_cpi_columns(
     df: pd.DataFrame,
-    poro_sat_basis: str = "EFFECTIVE",
+    poro_sat_basis: str = "TOTAL",
     include_uncertainty: bool = True,
 ) -> List[str]:
     """Return ordered subset of clean, final CPI columns present in ``df``."""
@@ -139,7 +139,9 @@ def build_static_reservoir_summaries(
         )
         tvdss_arr = None
         if "TVDSS" in df.columns and df["TVDSS"].notna().any():
-            raw_tvdss = pd.to_numeric(df["TVDSS"], errors="coerce").to_numpy(dtype=float)
+            raw_tvdss = pd.to_numeric(df["TVDSS"], errors="coerce").to_numpy(
+                dtype=float
+            )
             sign = -1.0 if ctx.units.tvdss_sign == "negative_down" else 1.0
             tvdss_arr = raw_tvdss * sign
 
@@ -252,7 +254,11 @@ def build_static_reservoir_summaries(
     ]
     wzrt_cols = wz_cols[:2] + ["ROCK_TYPE"] + wz_cols[2:]
 
-    wz_out = pd.concat(wz_dfs, ignore_index=True) if wz_dfs else pd.DataFrame(columns=wz_cols)
+    wz_out = (
+        pd.concat(wz_dfs, ignore_index=True)
+        if wz_dfs
+        else pd.DataFrame(columns=wz_cols)
+    )
     wzrt_out = (
         pd.concat(wzrt_dfs, ignore_index=True)
         if wzrt_dfs
@@ -312,7 +318,11 @@ def _render_upscaling_qc_plot(
 
         def _expand_col(col_name: str) -> np.ndarray:
             arr = np.full(len(fine_df), np.nan, dtype=float)
-            if col_name not in blocked_df.columns or "TOP" not in blocked_df.columns or "BOTTOM" not in blocked_df.columns:
+            if (
+                col_name not in blocked_df.columns
+                or "TOP" not in blocked_df.columns
+                or "BOTTOM" not in blocked_df.columns
+            ):
                 return arr
             for _, brow in blocked_df.iterrows():
                 top_v = float(brow["TOP"])
@@ -332,20 +342,47 @@ def _render_upscaling_qc_plot(
         for col_idx, (cname, xlabel, is_log, xlim) in enumerate(specs):
             ax_h = axes[0, col_idx]
             ax_s = axes[1, col_idx]
-            if not cname or cname not in fine_df.columns or cname not in blocked_df.columns:
-                ax_h.text(0.5, 0.5, "Curve unavailable", ha="center", va="center", color="#64748b")
-                ax_s.text(0.5, 0.5, "Curve unavailable", ha="center", va="center", color="#64748b")
+            if (
+                not cname
+                or cname not in fine_df.columns
+                or cname not in blocked_df.columns
+            ):
+                ax_h.text(
+                    0.5,
+                    0.5,
+                    "Curve unavailable",
+                    ha="center",
+                    va="center",
+                    color="#64748b",
+                )
+                ax_s.text(
+                    0.5,
+                    0.5,
+                    "Curve unavailable",
+                    ha="center",
+                    va="center",
+                    color="#64748b",
+                )
                 ax_h.set_title(xlabel, fontsize=9)
                 continue
 
-            f_vals = pd.to_numeric(fine_df[cname], errors="coerce").to_numpy(dtype=float)
-            b_vals = pd.to_numeric(blocked_df[cname], errors="coerce").to_numpy(dtype=float)
+            f_vals = pd.to_numeric(fine_df[cname], errors="coerce").to_numpy(
+                dtype=float
+            )
+            b_vals = pd.to_numeric(blocked_df[cname], errors="coerce").to_numpy(
+                dtype=float
+            )
             b_exp = _expand_col(cname)
 
             if is_log:
                 f_plot = np.log10(f_vals[np.isfinite(f_vals) & (f_vals > 0)])
                 b_plot = np.log10(b_vals[np.isfinite(b_vals) & (b_vals > 0)])
-                mask_xy = np.isfinite(f_vals) & (f_vals > 0) & np.isfinite(b_exp) & (b_exp > 0)
+                mask_xy = (
+                    np.isfinite(f_vals)
+                    & (f_vals > 0)
+                    & np.isfinite(b_exp)
+                    & (b_exp > 0)
+                )
                 x_sc = np.log10(f_vals[mask_xy])
                 y_sc = np.log10(b_exp[mask_xy])
             else:
@@ -357,9 +394,24 @@ def _render_upscaling_qc_plot(
 
             # Row 0: Overlay Histogram
             if f_plot.size > 0:
-                ax_h.hist(f_plot, bins=25, density=True, alpha=0.45, color="#94a3b8", label="Raw CPI")
+                ax_h.hist(
+                    f_plot,
+                    bins=25,
+                    density=True,
+                    alpha=0.45,
+                    color="#94a3b8",
+                    label="Raw CPI",
+                )
             if b_plot.size > 0:
-                ax_h.hist(b_plot, bins=20, density=True, histtype="step", lw=2.0, color="#1d4ed8", label="Blocked")
+                ax_h.hist(
+                    b_plot,
+                    bins=20,
+                    density=True,
+                    histtype="step",
+                    lw=2.0,
+                    color="#1d4ed8",
+                    label="Blocked",
+                )
             ax_h.set_title(f"Distribution: {xlabel}", fontsize=9, fontweight="bold")
             ax_h.set_xlabel(xlabel, fontsize=8)
             ax_h.set_ylabel("Density", fontsize=8)
@@ -370,13 +422,28 @@ def _render_upscaling_qc_plot(
 
             # Row 1: Raw vs Blocked Crossplot
             if x_sc.size > 0:
-                ax_s.scatter(x_sc, y_sc, s=10, alpha=0.35, color="#2563eb", edgecolors="none")
+                ax_s.scatter(
+                    x_sc, y_sc, s=10, alpha=0.35, color="#2563eb", edgecolors="none"
+                )
                 lo = float(min(np.nanmin(x_sc), np.nanmin(y_sc)))
                 hi = float(max(np.nanmax(x_sc), np.nanmax(y_sc)))
                 ax_s.plot([lo, hi], [lo, hi], "k--", lw=1.0, label="1:1")
                 if cname == sw_col:
-                    ax_s.plot([lo, hi], [lo + 0.03, hi + 0.03], color="#d97706", ls=":", lw=0.9, label="±3 s.u.")
-                    ax_s.plot([lo, hi], [lo - 0.03, hi - 0.03], color="#d97706", ls=":", lw=0.9)
+                    ax_s.plot(
+                        [lo, hi],
+                        [lo + 0.03, hi + 0.03],
+                        color="#d97706",
+                        ls=":",
+                        lw=0.9,
+                        label="±3 s.u.",
+                    )
+                    ax_s.plot(
+                        [lo, hi],
+                        [lo - 0.03, hi - 0.03],
+                        color="#d97706",
+                        ls=":",
+                        lw=0.9,
+                    )
             ax_s.set_title(f"Raw vs. Blocked: {cname}", fontsize=9, fontweight="bold")
             ax_s.set_xlabel(f"Raw {xlabel}", fontsize=8)
             ax_s.set_ylabel(f"Blocked {xlabel}", fontsize=8)
@@ -469,7 +536,9 @@ def build_blocked_logs_and_bias_qc(
             if png_bytes:
                 qc_pngs[w.name] = png_bytes
 
-    blocked_all = pd.concat(blocked_dfs, ignore_index=True) if blocked_dfs else pd.DataFrame()
+    blocked_all = (
+        pd.concat(blocked_dfs, ignore_index=True) if blocked_dfs else pd.DataFrame()
+    )
     bias_all = pd.concat(bias_dfs, ignore_index=True) if bias_dfs else pd.DataFrame()
     return blocked_all, blocked_by_well, bias_all, qc_pngs
 
@@ -536,15 +605,11 @@ def build_shf_parameter_table(
         or "scal"
     ).upper()
     fluid_sys = str(
-        shf_inner.get("fluidSystem")
-        or shf_inner.get("fluid_type")
-        or "oil"
+        shf_inner.get("fluidSystem") or shf_inner.get("fluid_type") or "oil"
     ).upper()
 
     ift = _safe_float(
-        shf_inner.get("ift")
-        or shf_inner.get("iftDynesCm")
-        or shf_raw.get("ift"),
+        shf_inner.get("ift") or shf_inner.get("iftDynesCm") or shf_raw.get("ift"),
         30.0 if fluid_sys != "GAS" else 50.0,
     )
     theta_deg = _safe_float(
@@ -568,16 +633,24 @@ def build_shf_parameter_table(
     elif 0.80 <= gw_raw <= 1.35:
         # Stored as fluid densities in g/cc (quick_pp MultiWellShf convention)
         gw_psi_ft = gw_raw * GCC_TO_PSI_PER_FT
-        ghc_gcc = ghc_raw if ghc_raw is not None else (0.75 if fluid_sys != "GAS" else 0.20)
+        ghc_gcc = (
+            ghc_raw if ghc_raw is not None else (0.75 if fluid_sys != "GAS" else 0.20)
+        )
         ghc_psi_ft = ghc_gcc * GCC_TO_PSI_PER_FT
     elif gw_raw > 1.35:
         # Stored in psi/m
         gw_psi_ft = gw_raw * 0.3048
-        ghc_psi_ft = (ghc_raw * 0.3048) if ghc_raw is not None else (0.32 if fluid_sys != "GAS" else 0.08)
+        ghc_psi_ft = (
+            (ghc_raw * 0.3048)
+            if ghc_raw is not None
+            else (0.32 if fluid_sys != "GAS" else 0.08)
+        )
     else:
         # Already in psi/ft
         gw_psi_ft = gw_raw
-        ghc_psi_ft = ghc_raw if ghc_raw is not None else (0.32 if fluid_sys != "GAS" else 0.08)
+        ghc_psi_ft = (
+            ghc_raw if ghc_raw is not None else (0.32 if fluid_sys != "GAS" else 0.08)
+        )
 
     delta_rho_gcc = (
         round((gw_psi_ft - ghc_psi_ft) / GCC_TO_PSI_PER_FT, 4)
@@ -600,9 +673,11 @@ def build_shf_parameter_table(
         for w in ctx.wells:
             if not w.fluid_contacts.empty:
                 for _, crow in w.fluid_contacts.iterrows():
-                    cname = str(
-                        crow.get("contact_type") or crow.get("name") or ""
-                    ).strip().upper()
+                    cname = (
+                        str(crow.get("contact_type") or crow.get("name") or "")
+                        .strip()
+                        .upper()
+                    )
                     if "FWL" in cname:
                         tvdss_v = _safe_float(crow.get("tvdss"))
                         if tvdss_v is not None:
@@ -632,9 +707,15 @@ def build_shf_parameter_table(
             used_swn_fits = True
         elif isinstance(raw_fits_blob.get("fits"), dict):
             raw_fits = raw_fits_blob["fits"]
-            j_sat_mode = str(
-                raw_fits_blob.get("j_sat_mode") or shf_inner.get("jSatMode") or "swn"
-            ).strip().lower()
+            j_sat_mode = (
+                str(
+                    raw_fits_blob.get("j_sat_mode")
+                    or shf_inner.get("jSatMode")
+                    or "swn"
+                )
+                .strip()
+                .lower()
+            )
             used_swn_fits = j_sat_mode != "sw"
         else:
             raw_fits = {
@@ -721,12 +802,16 @@ def build_shf_parameter_table(
                     "ROCK_TYPE": rt_int if rt_int is not None else str(rt_key),
                     "SATNUM": satnum_val,
                     "EQUATION_FORM": eq_form,
-                    "CALIBRATION_SOURCE": cal_src if is_calibrated else "UNSPECIFIED_FALLBACK",
+                    "CALIBRATION_SOURCE": cal_src
+                    if is_calibrated
+                    else "UNSPECIFIED_FALLBACK",
                     "FLUID_SYSTEM": fluid_sys,
                     "A": round(a_val, 6) if a_val is not None else None,
                     "B": round(b_val, 6) if b_val is not None else None,
                     "C": round(c_val, 6) if c_val is not None else None,
-                    "FWL_TVDSS": round(float(z_fwl_out), 3) if z_fwl_out is not None else None,
+                    "FWL_TVDSS": round(float(z_fwl_out), 3)
+                    if z_fwl_out is not None
+                    else None,
                     "WATER_GRADIENT": round(gw_out, 5) if gw_out is not None else None,
                     "HC_GRADIENT": round(ghc_out, 5) if ghc_out is not None else None,
                     "FLUID_DENSITY_DIFF": round(delta_rho_out, 4)
@@ -792,9 +877,17 @@ def generate_upscaling_qc_spec_md(
             "| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :--- |",
         ]
         for _, r in bias_qc_df.head(25).iterrows():
-            dphi = f"{r['DELTA_PHI_REL_PCT']:+.1f}%" if pd.notna(r.get("DELTA_PHI_REL_PCT")) else "—"
+            dphi = (
+                f"{r['DELTA_PHI_REL_PCT']:+.1f}%"
+                if pd.notna(r.get("DELTA_PHI_REL_PCT"))
+                else "—"
+            )
             dsw = f"{r['DELTA_SW_SU']:+.3f}" if pd.notna(r.get("DELTA_SW_SU")) else "—"
-            dhcpv = f"{r['DELTA_HCPV_PCT']:+.1f}%" if pd.notna(r.get("DELTA_HCPV_PCT")) else "—"
+            dhcpv = (
+                f"{r['DELTA_HCPV_PCT']:+.1f}%"
+                if pd.notna(r.get("DELTA_HCPV_PCT"))
+                else "—"
+            )
             bias_table_lines.append(
                 f"| `{r['WELL_NAME']}` | {r['ZONE']} | {r['N_BLOCKED_CELLS']} | {dphi} | {dsw} | {dhcpv} | **{r['QC_STATUS']}** | {r['QC_NOTES']} |"
             )
@@ -883,7 +976,9 @@ def build_core_calibration_audit(ctx: DeliverablesContext) -> pd.DataFrame:
             if np.sum(m) >= 3:
                 ss_res = float(np.sum((cp[m] - lp[m]) ** 2))
                 ss_tot = float(np.sum((cp[m] - np.mean(cp[m])) ** 2))
-                phi_r2 = round(float(1.0 - ss_res / ss_tot), 4) if ss_tot > 1e-12 else np.nan
+                phi_r2 = (
+                    round(float(1.0 - ss_res / ss_tot), 4) if ss_tot > 1e-12 else np.nan
+                )
                 phi_rmse = round(float(np.sqrt(np.mean((cp[m] - lp[m]) ** 2))), 4)
 
         k_r2_log = np.nan
@@ -896,19 +991,25 @@ def build_core_calibration_audit(ctx: DeliverablesContext) -> pd.DataFrame:
                 lck, llk = np.log10(ck[m]), np.log10(lk[m])
                 ss_res = float(np.sum((lck - llk) ** 2))
                 ss_tot = float(np.sum((lck - np.mean(lck)) ** 2))
-                k_r2_log = round(float(1.0 - ss_res / ss_tot), 4) if ss_tot > 1e-12 else np.nan
+                k_r2_log = (
+                    round(float(1.0 - ss_res / ss_tot), 4) if ss_tot > 1e-12 else np.nan
+                )
                 k_rmse_log = round(float(np.sqrt(np.mean((lck - llk) ** 2))), 4)
 
         poro_nobp_ratio = np.nan
         if "CPORE" in df.columns and "CPORE_AMB" in df.columns:
-            r_p = pd.to_numeric(df["CPORE"], errors="coerce") / pd.to_numeric(df["CPORE_AMB"], errors="coerce").replace(0, np.nan)
+            r_p = pd.to_numeric(df["CPORE"], errors="coerce") / pd.to_numeric(
+                df["CPORE_AMB"], errors="coerce"
+            ).replace(0, np.nan)
             r_p = r_p.replace([np.inf, -np.inf], np.nan).dropna()
             if not r_p.empty:
                 poro_nobp_ratio = round(float(r_p.median()), 4)
 
         perm_nobp_ratio = np.nan
         if "CPERM" in df.columns and "CPERM_AIR" in df.columns:
-            r_k = pd.to_numeric(df["CPERM"], errors="coerce") / pd.to_numeric(df["CPERM_AIR"], errors="coerce").replace(0, np.nan)
+            r_k = pd.to_numeric(df["CPERM"], errors="coerce") / pd.to_numeric(
+                df["CPERM_AIR"], errors="coerce"
+            ).replace(0, np.nan)
             r_k = r_k.replace([np.inf, -np.inf], np.nan).dropna()
             if not r_k.empty:
                 perm_nobp_ratio = round(float(r_k.median()), 4)
@@ -944,7 +1045,9 @@ def build_static_model_deliverables(
     """Orchestrate all Static Model (Geomodeler) deliverables from the SSOT context."""
     wz_df, wzrt_df = build_static_reservoir_summaries(ctx)
     shf_df = build_shf_parameter_table(ctx, satnum_map=satnum_map)
-    blocked_all, blocked_by_well, bias_qc_df, qc_pngs = build_blocked_logs_and_bias_qc(ctx)
+    blocked_all, blocked_by_well, bias_qc_df, qc_pngs = build_blocked_logs_and_bias_qc(
+        ctx
+    )
     spec_md = generate_upscaling_qc_spec_md(ctx, wz_df, bias_qc_df, shf_df)
 
     return StaticDeliverablesBundle(

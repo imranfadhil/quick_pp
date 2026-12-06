@@ -52,6 +52,7 @@ __version__ = "0.3.9"  # Need to be updated manually when releasing a new versio
 
 # Expose core petrophysical submodules and key public functions at top-level package namespace
 from quick_pp import (  # noqa: E402
+    basis,
     conditioning,
     depth_alignment,
     fluid_type,
@@ -66,6 +67,19 @@ from quick_pp import (  # noqa: E402
     source_rock,
     uncertainty,
     upscaling,
+)
+from quick_pp.basis import (  # noqa: E402
+    DEFAULT_PORO_SAT_BASIS,
+    EFFECTIVE_BASIS,
+    TOTAL_BASIS,
+    BasisContract,
+    basis_curve_names,
+    extract_project_basis,
+    get_basis_contract,
+    native_saturation_basis,
+    normalize_basis,
+    parse_explicit_basis,
+    resolve_basis_cutoffs,
 )
 from quick_pp.conditioning import (  # noqa: E402
     DEFAULT_LEGACY_SPECS,
@@ -307,6 +321,18 @@ __all__ = [
     "estimate_rw_from_sp",
     "evaluate_depth_alignment",
     "extract_fluid_contacts_and_limits",
+    "DEFAULT_PORO_SAT_BASIS",
+    "EFFECTIVE_BASIS",
+    "TOTAL_BASIS",
+    "BasisContract",
+    "basis",
+    "basis_curve_names",
+    "extract_project_basis",
+    "get_basis_contract",
+    "native_saturation_basis",
+    "normalize_basis",
+    "parse_explicit_basis",
+    "resolve_basis_cutoffs",
     "expand_blocked_logs",
     "fit_cloud_transform",
     "fit_grain_density_correlation",

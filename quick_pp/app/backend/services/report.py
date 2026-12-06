@@ -551,9 +551,11 @@ def _missing_report_curves(
     return missing
 
 
-def _sat_basis_names(sat_basis: str) -> Tuple[str, str]:
+def _sat_basis_names(sat_basis: Optional[str]) -> Tuple[str, str]:
     """(porosity, saturation) curve mnemonics for a saturation basis."""
-    return ("PHIE", "SWE") if sat_basis == "effective" else ("PHIT", "SWT")
+    from quick_pp.basis import basis_curve_names
+
+    return basis_curve_names(sat_basis)
 
 
 def _load_project_wells_fast(
@@ -1625,26 +1627,32 @@ def build_report_context(
     max_depth: Optional[float] = None,
     enabled_section_ids: Optional[set[str]] = None,
     model_params: Optional[Dict[str, Any]] = None,
-    sat_basis: str = "effective",
+    sat_basis: Optional[str] = None,
     depth_unit: str = "m",
 ) -> Dict[str, Any]:
     """Collect and compute all petrophysical tables, model parameters, and statistical digests for a project.
 
     ``sat_basis`` selects the porosity/saturation pair used for the cut-offs and for net, pay, FWL inference,
-    upscaling and Monte Carlo: 'effective' (PHIE / SWE) or 'total' (PHIT / SWT). The report never substitutes
-    one basis for the other; curves that were not saved are flagged in the anomaly list.
+    upscaling and Monte Carlo: 'total' (PHIT / SWT, project default) or 'effective' (PHIE / SWE). When omitted,
+    resolves from the project-level SSOT ``poro_sat_basis``. The report never substitutes one basis for the
+    other; curves that were not saved are flagged in the anomaly list.
     """
     from scipy.stats import linregress
 
-    sat_basis = str(sat_basis or "effective").strip().lower()
-    if sat_basis not in ("effective", "total"):
-        raise ValueError(f"sat_basis must be 'effective' or 'total', got '{sat_basis}'")
-    depth_unit = "ft" if str(depth_unit or "m").strip().lower() == "ft" else "m"
-    depth_scale = 3.28084 if depth_unit == "ft" else 1.0
-    sat_phi_name, sat_sw_name = _sat_basis_names(sat_basis)
-    sat_basis_curves = (sat_phi_name, sat_sw_name)
+    from quick_pp.app.backend.services.database import get_project_poro_sat_basis
+    from quick_pp.basis import get_basis_contract, normalize_basis, parse_explicit_basis
 
     pid = int(project_id)
+    explicit_basis = parse_explicit_basis(sat_basis) if sat_basis is not None else None
+    if sat_basis is not None and explicit_basis is None:
+        raise ValueError(f"sat_basis must be 'effective' or 'total', got '{sat_basis}'")
+    sat_basis = explicit_basis or normalize_basis(get_project_poro_sat_basis(pid))
+    basis_contract = get_basis_contract(sat_basis)
+    depth_unit = "ft" if str(depth_unit or "m").strip().lower() == "ft" else "m"
+    depth_scale = 3.28084 if depth_unit == "ft" else 1.0
+    sat_phi_name, sat_sw_name = basis_contract.phi_col, basis_contract.sw_col
+    sat_basis_curves = (sat_phi_name, sat_sw_name)
+
     project_name, selected_wells_meta = _load_project_wells_fast(pid, well_names)
 
     cut = cutoffs or {"vsh": 0.40, "phie": 0.08, "sw": 0.65}
@@ -1718,10 +1726,10 @@ def build_report_context(
     if req_perm_source not in ("auto", "perm_trans", "perm_transform", "perm"):
         req_perm_source = "auto"
     req_core_poro_curve = (
-        str(requested_model.get("core_poro_curve") or "PHIE").strip().upper()
+        str(requested_model.get("core_poro_curve") or sat_phi_name).strip().upper()
     )
     if req_core_poro_curve not in ("PHIE", "PHIT"):
-        req_core_poro_curve = "PHIE"
+        req_core_poro_curve = sat_phi_name
 
     combined_dfs: List[pd.DataFrame] = []
     unfiltered_dfs: List[pd.DataFrame] = []
@@ -3979,17 +3987,26 @@ def build_report_context(
     else:
         saved_rt_method = "fzi"
 
-    drt_log_poro_curve = (
-        str(
-            requested_model.get("drt_log_poro_curve")
-            or saved_rt_params.get("drtLogPoroCurve")
-            or "PHIE"
+    saved_rt_poro_raw = (
+        str(saved_rt_params.get("drtLogPoroCurve") or "").strip().upper()
+    )
+    if saved_rt_poro_raw in ("PHIE", "PHIT") and saved_rt_poro_raw != sat_phi_name:
+        anomaly_flags.append(
+            {
+                "severity": "WARNING",
+                "category": "Basis Contract",
+                "target": "Discrete Rock Typing (DRT)",
+                "message": (
+                    f"Saved DRT fit used {saved_rt_poro_raw}, which differs from the active project "
+                    f"SSOT basis ({basis_contract.display_label}). Re-run DRT under {sat_phi_name} to align."
+                ),
+            }
         )
-        .strip()
-        .upper()
+    drt_log_poro_curve = (
+        str(requested_model.get("drt_log_poro_curve") or sat_phi_name).strip().upper()
     )
     if drt_log_poro_curve not in ("PHIE", "PHIT"):
-        drt_log_poro_curve = "PHIE"
+        drt_log_poro_curve = sat_phi_name
     drt_vsh_curve = str(
         requested_model.get("drt_vsh_curve")
         or saved_rt_params.get("drtVshCurve")
@@ -4172,17 +4189,32 @@ def build_report_context(
             if isinstance(saved_perm_entry, dict)
             else None
         ) or {}
+        saved_pt_poro_raw = (
+            str(saved_perm_p.get("permTransformLogPoroCurve") or "").strip().upper()
+        )
+        if saved_pt_poro_raw in ("PHIE", "PHIT") and saved_pt_poro_raw != sat_phi_name:
+            anomaly_flags.append(
+                {
+                    "severity": "WARNING",
+                    "category": "Basis Contract",
+                    "target": "Permeability Transform",
+                    "message": (
+                        f"Saved permeability transform used {saved_pt_poro_raw}, which differs from the active "
+                        f"project SSOT basis ({basis_contract.display_label}). Re-run Perm Transform under {sat_phi_name}."
+                    ),
+                }
+            )
         pt_log_poro_curve = (
             str(
-                saved_perm_p.get("permTransformLogPoroCurve")
+                requested_model.get("pt_log_poro_curve")
                 or drt_log_poro_curve
-                or "PHIE"
+                or sat_phi_name
             )
             .strip()
             .upper()
         )
         if pt_log_poro_curve not in ("PHIE", "PHIT"):
-            pt_log_poro_curve = "PHIE"
+            pt_log_poro_curve = sat_phi_name
         saved_eq_type = (
             str(saved_perm_p.get("permTransformEquationType") or "power_law")
             .strip()
@@ -5637,22 +5669,44 @@ def build_report_context(
     )
     if shf_pseudo_j_form not in ("leverett_pc", "height"):
         shf_pseudo_j_form = "leverett_pc"
-    shf_pseudo_j_pair = (
+    saved_shf_pair_raw = (
         str(
             (
                 saved_fits_blob.get("pseudo_j_pair")
                 if isinstance(saved_fits_blob, dict)
                 else None
             )
-            or req_shf_sub.get("pseudoJPair", req_shf_sub.get("pseudo_j_pair"))
             or saved_shf_sub.get("pseudoJPair", saved_shf_sub.get("pseudo_j_pair"))
-            or "phie_swe"
+            or ""
+        )
+        .strip()
+        .lower()
+    )
+    if (
+        saved_shf_pair_raw in ("phie_swe", "phit_swt")
+        and saved_shf_pair_raw != basis_contract.pseudo_j_pair
+    ):
+        anomaly_flags.append(
+            {
+                "severity": "WARNING",
+                "category": "Basis Contract",
+                "target": "Saturation-Height Function (SHF)",
+                "message": (
+                    f"Saved Pseudo-J SHF fit used {saved_shf_pair_raw.upper()}, which differs from the active "
+                    f"project SSOT basis ({basis_contract.display_label}). Re-run SHF under {basis_contract.pseudo_j_pair.upper()}."
+                ),
+            }
+        )
+    shf_pseudo_j_pair = (
+        str(
+            req_shf_sub.get("pseudoJPair", req_shf_sub.get("pseudo_j_pair"))
+            or basis_contract.pseudo_j_pair
         )
         .strip()
         .lower()
     )
     if shf_pseudo_j_pair not in ("phie_swe", "phit_swt"):
-        shf_pseudo_j_pair = "phie_swe"
+        shf_pseudo_j_pair = basis_contract.pseudo_j_pair
     shf_fit_scope = (
         str(
             (
@@ -8664,7 +8718,7 @@ def get_compact_report_context(
     well_names: Optional[List[str]] = None,
     cutoffs: Optional[Dict[str, float]] = None,
     zones: Optional[List[str]] = None,
-    sat_basis: str = "effective",
+    sat_basis: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Return a JSON-serializable digest of the project's report context (excludes raw DataFrames)."""
     ctx = build_report_context(
@@ -8820,13 +8874,13 @@ def synthesize_domain_ai_commentary(
     c_rmse = _safe_float(poro_p.get("core_rmse"), 0.0)
     c_cal_cnt = int(poro_p.get("core_count", 0))
     c_tot_cnt = int(poro_p.get("total_core_count", 0))
-    c_pcurve = str(poro_p.get("core_poro_curve") or "PHIE").upper()
+    c_pcurve = str(poro_p.get("core_poro_curve") or "PHIT").upper()
     c_pcurve_desc = (
         "effective porosity ($\\phi_e$)"
         if c_pcurve == "PHIE"
         else "total porosity ($\\phi_t$)"
     )
-    if str(context.get("sat_basis") or "effective") == "total":
+    if str(context.get("sat_basis") or "total") == "total":
         basis_phi_txt = "total porosity ($\\phi_t$)"
         basis_sw_txt = "$S_{wt}$, total basis"
     else:
@@ -9311,8 +9365,8 @@ def _generate_all_report_plots_scoped(
     well_names: List[str] = context.get("well_names", [])
     wells_meta: List[Dict[str, Any]] = context.get("wells", [])
     sw_p = context.get("sw_params", {})
-    # Plots receive the cut-offs together with the basis so they select PHIE/SWE or PHIT/SWT exactly.
-    sat_basis = str(context.get("sat_basis") or "effective").strip().lower()
+    # Plots receive the cut-offs together with the basis so they select PHIT/SWT or PHIE/SWE exactly.
+    sat_basis = str(context.get("sat_basis") or "total").strip().lower()
     sat_phi_name, sat_sw_name = _sat_basis_names(sat_basis)
     cut = {
         **context.get("cutoffs", {"vsh": 0.40, "phie": 0.08, "sw": 0.60}),

@@ -16,6 +16,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from quick_pp.basis import (
+    DEFAULT_PORO_SAT_BASIS,
+    get_basis_contract,
+    parse_explicit_basis,
+)
 from quick_pp.config import Config
 from quick_pp.deliverables.units import UnitSpec, get_unit_spec
 from quick_pp.las_handler import extract_well_df_elevation
@@ -122,15 +127,7 @@ class DeliverablesContext:
 
     @property
     def basis_contract_banner(self) -> str:
-        if self.poro_sat_basis == "TOTAL":
-            return (
-                "Standardized Basis: Total Porosity (PHIT / SWT) from CPI logs -> "
-                "Static SHF/Ressum -> Dynamic SWOF/JFUNC."
-            )
-        return (
-            "Standardized Basis: Effective Porosity (PHIE / SWE) from CPI logs -> "
-            "Static SHF/Ressum -> Dynamic SWOF/JFUNC."
-        )
+        return get_basis_contract(self.poro_sat_basis).banner
 
 
 def _interpolate_tvd_series(
@@ -222,16 +219,32 @@ def _select_saved_module_entry(
     for cand in candidates:
         entry = mod_map.get(cand)
         if isinstance(entry, dict):
-            params = entry.get("params") if isinstance(entry.get("params"), dict) else entry
+            params = (
+                entry.get("params") if isinstance(entry.get("params"), dict) else entry
+            )
             return dict(params)
 
     # If mod_map itself is already a direct params payload (not keyed by scope), return it intact
-    if any(k in mod_map for k in ("shfParams", "fits", "jFits", "zone_groups", "zoneGroups", "permTransformEquationType")):
+    if any(
+        k in mod_map
+        for k in (
+            "shfParams",
+            "fits",
+            "jFits",
+            "zone_groups",
+            "zoneGroups",
+            "permTransformEquationType",
+        )
+    ):
         return dict(mod_map)
 
     first_val = next(iter(mod_map.values()))
     if isinstance(first_val, dict):
-        params = first_val.get("params") if isinstance(first_val.get("params"), dict) else first_val
+        params = (
+            first_val.get("params")
+            if isinstance(first_val.get("params"), dict)
+            else first_val
+        )
         return dict(params)
     return {}
 
@@ -241,36 +254,41 @@ def _resolve_poro_sat_basis(
     wells_bundle: List[Dict[str, Any]],
     shf_params: Dict[str, Any],
     deliverables_cfg: Dict[str, Any],
+    project_config: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Determine standardized Porosity/Saturation contract ('EFFECTIVE' or 'TOTAL')."""
-    req_norm = str(requested or "auto").strip().lower()
-    if req_norm in ("effective", "eff", "phie", "swe", "phie_swe"):
-        return "EFFECTIVE"
-    if req_norm in ("total", "tot", "phit", "swt", "phit_swt"):
-        return "TOTAL"
+    """Determine standardized Porosity/Saturation contract ('TOTAL' default, or 'EFFECTIVE')."""
+    explicit_req = parse_explicit_basis(requested)
+    if explicit_req is not None:
+        return get_basis_contract(explicit_req).label
 
-    # Check persisted deliverables config
-    saved_basis = str(deliverables_cfg.get("poro_sat_basis") or "").strip().lower()
-    if saved_basis in ("effective", "eff", "phie", "swe"):
-        return "EFFECTIVE"
-    if saved_basis in ("total", "tot", "phit", "swt"):
-        return "TOTAL"
+    # 1. Canonical project-level SSOT setting
+    if isinstance(project_config, dict):
+        proj_b = parse_explicit_basis(project_config.get("poro_sat_basis"))
+        if proj_b is not None:
+            return get_basis_contract(proj_b).label
 
-    # Check SHF calibration pair if saved
+    # 2. Persisted deliverables config (backward compatibility)
+    saved_basis = parse_explicit_basis(deliverables_cfg.get("poro_sat_basis"))
+    if saved_basis is not None:
+        return get_basis_contract(saved_basis).label
+
+    # 3. Saved SHF calibration pair if present
     shf_inner = (
         shf_params.get("shfParams")
         if isinstance(shf_params.get("shfParams"), dict)
         else shf_params
     )
-    pj_pair = str(
-        shf_inner.get("pseudoJPair") or shf_params.get("pseudo_j_pair") or ""
-    ).strip().lower()
+    pj_pair = (
+        str(shf_inner.get("pseudoJPair") or shf_params.get("pseudo_j_pair") or "")
+        .strip()
+        .lower()
+    )
     if pj_pair == "phit_swt":
         return "TOTAL"
     if pj_pair == "phie_swe":
         return "EFFECTIVE"
 
-    # Check actual well curves: prefer EFFECTIVE (PHIE/SWE) if present, else TOTAL (PHIT/SWT)
+    # 4. Well curves fallback: prefer TOTAL (PHIT/SWT, global default) if present, else EFFECTIVE (PHIE/SWE)
     has_phie = False
     has_swe = False
     has_phit = False
@@ -287,11 +305,11 @@ def _resolve_poro_sat_basis(
             if "SWT" in df.columns and df["SWT"].notna().any():
                 has_swt = True
 
-    if has_phie and has_swe:
-        return "EFFECTIVE"
-    if has_phit and has_swt and not (has_phie and has_swe):
+    if has_phit and has_swt:
         return "TOTAL"
-    return "EFFECTIVE"
+    if has_phie and has_swe and not (has_phit and has_swt):
+        return "EFFECTIVE"
+    return get_basis_contract(DEFAULT_PORO_SAT_BASIS).label
 
 
 def _resolve_well_columns(
@@ -347,7 +365,11 @@ def resolve_deliverables_context(
         unit_system=str(persisted_deliv.get("unit_system") or "FIELD"),
         tvdss_sign=str(persisted_deliv.get("tvdss_sign") or "positive_down"),
         simulator=str(persisted_deliv.get("simulator") or "eclipse"),
-        poro_sat_basis=str(persisted_deliv.get("poro_sat_basis") or "auto"),
+        poro_sat_basis=str(
+            proj_cfg.get("poro_sat_basis")
+            or persisted_deliv.get("poro_sat_basis")
+            or "auto"
+        ),
     )
 
     # Merge explicit option overrides on top of persisted deliverables config
@@ -384,7 +406,7 @@ def resolve_deliverables_context(
 
     units = get_unit_spec(unit_system=opts.unit_system, tvdss_sign=opts.tvdss_sign)
     basis = _resolve_poro_sat_basis(
-        opts.poro_sat_basis, wells_bundle, shf_params, merged_deliv
+        opts.poro_sat_basis, wells_bundle, shf_params, merged_deliv, proj_cfg
     )
 
     resolved_wells: List[ResolvedWellContext] = []
@@ -442,7 +464,9 @@ def resolve_deliverables_context(
         if not w_df.empty and "DEPTH" in w_df.columns:
             depths = pd.to_numeric(w_df["DEPTH"], errors="coerce").to_numpy(dtype=float)
             if "TVD" not in w_df.columns or w_df["TVD"].isna().all():
-                tvd_arr, has_true_tvd = _interpolate_tvd_series(depths, None, surveys_df)
+                tvd_arr, has_true_tvd = _interpolate_tvd_series(
+                    depths, None, surveys_df
+                )
                 if has_true_tvd:
                     w_df["TVD"] = tvd_arr
             if (
@@ -454,9 +478,8 @@ def resolve_deliverables_context(
                     pd.to_numeric(w_df["TVD"], errors="coerce") - datum_elev_f
                 ).round(4)
             if (
-                ("ZONES" not in w_df.columns or w_df["ZONES"].isna().all())
-                and not tops_df.empty
-            ):
+                "ZONES" not in w_df.columns or w_df["ZONES"].isna().all()
+            ) and not tops_df.empty:
                 w_df["ZONES"] = _assign_zones_from_tops(depths, tops_df)
 
         vsh_c, poro_c, sw_c, perm_c, rf_c = _resolve_well_columns(w_df, basis)

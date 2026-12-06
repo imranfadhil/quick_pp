@@ -3,15 +3,18 @@
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
 	import { calculateMethodComparison } from '$lib/utils/methodComparison';
+	import { satBasisCurves } from '$lib/utils/satBasis';
 
 	// Model parameters live in shared workbench state so they survive module switches and can be
 	// restored per zone / depth interval from saved well config.
 	const pp = workbench.permParams;
+	let basisContract = $derived(satBasisCurves(projectData.poroSatBasis));
 
 	let hasTsAvailable = $derived.by(() => {
 		const ps = wellData.curves['PHIT_SAND'];
@@ -35,6 +38,7 @@
 		wellData.lastError = null;
 		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
 		const phitArr = wellData.curves['PHIT'] ?? [];
+		const phieArr = wellData.curves['PHIE'] ?? [];
 		const vclayArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
 		const vsiltArr = wellData.curves['VSILT'] ?? [];
 		const phitSandArr = wellData.curves['PHIT_SAND'] ?? [];
@@ -63,6 +67,8 @@
 						use_thomas_stieber: useTs,
 						depths: cleanArr(deptArr) as number[] | undefined,
 						phit: cleanArr(phitArr),
+						phie: cleanArr(phieArr),
+						sat_basis: projectData.poroSatBasis,
 						vclay: cleanArr(vclayArr),
 						vshale: cleanArr(wellData.curves['VSHALE'] ?? []),
 						vsilt: cleanArr(vsiltArr),
@@ -130,6 +136,12 @@
 					<option value="tixier">Tixier</option>
 					<option value="coates">Coates-Dumanoir</option>
 				</select>
+			</div>
+			<div class="mt-1 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-1 text-[9.5px]">
+				<span class="text-[var(--text-muted)]">Porosity Input (Project SSOT)</span>
+				<span class="mono-num font-semibold text-[var(--accent-primary)]">
+					{pp.method === 'choo' ? 'PHIT (Choo clay-explicit)' : `${basisContract.phi} (${basisContract.basis})`}
+				</span>
 			</div>
 
 			{#if hasTsAvailable}

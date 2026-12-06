@@ -1,4 +1,4 @@
-{% set is_total_basis = (sat_basis|default('effective') == 'total') %}
+{% set is_total_basis = (sat_basis|default('total') == 'total') %}
 {% set phi_sub = 't' if is_total_basis else 'e' %}
 {% set sw_sub = 'wt' if is_total_basis else 'we' %}
 {% set phi_col_lbl = 'PHIT' if is_total_basis else 'PHIE' %}

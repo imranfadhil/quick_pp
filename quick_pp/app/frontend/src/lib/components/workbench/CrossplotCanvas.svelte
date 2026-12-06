@@ -13040,25 +13040,12 @@
 			{@const cc = wellData.coreComparison}
 			{@const activePoro = cc.activePoroCurve}
 			<div class="flex items-center gap-1">
-				<div
-					class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
-					title="Select log porosity curve compared against CPORE (PHIE for humidity-dried effective core porosity; PHIT for oven-dried total core porosity)"
+				<span
+					class="mono-num flex h-5 shrink-0 items-center rounded-xs border border-[var(--accent-primary)]/30 bg-blue-50/70 px-1.5 font-mono text-[10px] font-semibold whitespace-nowrap text-[var(--accent-primary)]"
+					title="Core-to-log porosity parity follows the global Project SSOT Basis Contract in the Top Bar ({activePoro})"
 				>
-					{#each [['PHIE', 'Effective porosity (recommended for humidity-dried CPORE)', !cc.hasPhie && cc.hasPhit], ['PHIT', 'Total porosity (use for oven-dried 105°C core plugs)', !cc.hasPhit && cc.hasPhie]] as [cKey, cTip, cDisabled]}
-						<button
-							type="button"
-							disabled={Boolean(cDisabled)}
-							title={cDisabled ? `${cKey} curve not available in current selection` : String(cTip)}
-							onclick={() => (workbench.corePoroCurve = cKey as 'PHIE' | 'PHIT')}
-							class="h-5 px-1.5 font-mono text-[10px] font-semibold whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-40 {activePoro ===
-							cKey
-								? 'bg-emerald-600 text-white'
-								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
-						>
-							{cKey}
-						</button>
-					{/each}
-				</div>
+					{activePoro} · SSOT
+				</span>
 				{#each [['dual', 'Dual', `Side-by-side ${activePoro}×CPORE and PERM×CPERM parity crossplots`], ['poro', 'Φ + Depth', `${activePoro}×CPORE parity crossplot + Δ${activePoro} vs. Depth`], ['perm', 'K + Depth', 'PERM×CPERM parity crossplot + Δlog10(K) vs. Depth'], ['depth-error', 'Depth Err', `Δ${activePoro} and Δlog10(K) residuals vs. Depth`]] as [vKey, vLbl, vTip]}
 					<button
 						type="button"
@@ -13182,36 +13169,12 @@
 					</button>
 				{/each}
 				{#if projectData.rockTypingPlotView === 'phi-k'}
-					<div
-						class="ml-0.5 flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
-						title="Select estimated log porosity curve for Calculated Logs rock typing (PHIE default; PHIT toggleable)"
+					<span
+						class="mono-num ml-0.5 flex h-5 shrink-0 items-center rounded-xs border border-[var(--accent-primary)]/30 bg-blue-50/70 px-1.5 font-mono text-[10px] font-semibold whitespace-nowrap text-[var(--accent-primary)]"
+						title="Log porosity curve follows the global Project SSOT Basis Contract in the Top Bar"
 					>
-						{#each [['PHIE', 'Effective porosity (default)'], ['PHIT', 'Total porosity']] as [cKey, cTip]}
-							<button
-								type="button"
-								title={cTip}
-								disabled={projectData.isComputingMultiWell}
-								onclick={() => {
-									if (projectData.drtLogPoroCurve === cKey) return;
-									projectData.drtLogPoroCurve = cKey as 'PHIE' | 'PHIT';
-									projectData.drtClassifierPropagated = false;
-									if (
-										projectData.drtDataSource === 'log' &&
-										projectData.rockTypingResult &&
-										!projectData.isComputingMultiWell
-									) {
-										void projectData.onRockTypingRecompute?.();
-									}
-								}}
-								class="h-5 px-1.5 font-mono text-[10px] font-semibold whitespace-nowrap transition-colors disabled:opacity-50 {projectData.drtLogPoroCurve ===
-								cKey
-									? 'bg-emerald-600 text-white'
-									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
-							>
-								{cKey}
-							</button>
-						{/each}
-					</div>
+						{projectData.drtLogPoroCurve} · SSOT
+					</span>
 				{/if}
 				{#if projectData.rockTypingPlotView === 'phi-k' || projectData.rockTypingPlotView === 'neuden-vsh'}
 					{@const hasFaciesShade = Boolean(
@@ -13246,24 +13209,12 @@
 			</div>
 		{:else if effectiveMode === 'phi-k' && workbench.scope === 'single-well'}
 			<div class="flex items-center gap-1">
-				<div
-					class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
-					title="Select log porosity curve on the Φ–K crossplot (PHIE default; PHIT toggleable)"
+				<span
+					class="mono-num flex h-5 shrink-0 items-center rounded-xs border border-[var(--accent-primary)]/30 bg-blue-50/70 px-1.5 font-mono text-[10px] font-semibold whitespace-nowrap text-[var(--accent-primary)]"
+					title="Φ–K crossplot porosity follows the global Project SSOT Basis Contract in the Top Bar"
 				>
-					{#each [['PHIE', 'Effective porosity (default)'], ['PHIT', 'Total porosity']] as [cKey, cTip]}
-						<button
-							type="button"
-							title={cTip}
-							onclick={() => (workbench.corePoroCurve = cKey as 'PHIE' | 'PHIT')}
-							class="h-5 px-1.5 font-mono text-[10px] font-semibold whitespace-nowrap transition-colors {workbench.corePoroCurve ===
-							cKey
-								? 'bg-emerald-600 text-white'
-								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
-						>
-							{cKey}
-						</button>
-					{/each}
-				</div>
+					{workbench.corePoroCurve} · SSOT
+				</span>
 				<button
 					type="button"
 					onclick={() => {

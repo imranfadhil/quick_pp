@@ -133,12 +133,12 @@ class ReportGenerationRequest(BaseModel):
         default=None,
         description="Optional section configuration overrides",
     )
-    sat_basis: Literal["effective", "total"] = Field(
-        "effective",
+    sat_basis: Optional[Literal["effective", "total"]] = Field(
+        default=None,
         description=(
             "Basis for the porosity and saturation cut-offs and for net/pay/volumetric evaluation: "
-            "'effective' (PHIE / SWE) or 'total' (PHIT / SWT). The 'phie' and 'sw' cut-off keys apply "
-            "to the curves of this basis."
+            "'total' (PHIT / SWT, project default) or 'effective' (PHIE / SWE). When omitted, "
+            "inherits the project SSOT poro_sat_basis."
         ),
     )
     depth_unit: Literal["m", "ft"] = Field(

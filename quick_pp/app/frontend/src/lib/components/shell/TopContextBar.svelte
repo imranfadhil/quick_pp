@@ -7,6 +7,7 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { type SatBasis } from '$lib/utils/satBasis';
 	import { downloadCsv, fmtDepth } from '$lib/utils/formatters';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { apiPost, downloadHandoverPackage, downloadWellLas } from '$lib/api/client';
@@ -42,8 +43,10 @@
 	let showUserMenu = $state(false);
 	let newProjName = $state('');
 	let newProjDesc = $state('');
+	let newProjBasis = $state<SatBasis>('total');
 	let editProjName = $state('');
 	let editProjDesc = $state('');
+	let editProjBasis = $state<SatBasis>('total');
 	let confirmDeleteProject = $state(false);
 	let editWellName = $state('');
 	let confirmDeleteWell = $state(false);
@@ -79,6 +82,7 @@
 		);
 		editProjName = activeProj?.name ?? projectData.summary?.name ?? '';
 		editProjDesc = activeProj?.description ?? projectData.summary?.description ?? '';
+		editProjBasis = projectData.poroSatBasis;
 		showManageProjectPopover = !showManageProjectPopover;
 	}
 
@@ -86,7 +90,12 @@
 		if (!workbench.projectId || !editProjName.trim()) return;
 		mgmtError = null;
 		try {
-			await projectData.renameProject(workbench.projectId, editProjName, editProjDesc);
+			await projectData.renameProject(
+				workbench.projectId,
+				editProjName,
+				editProjDesc,
+				editProjBasis
+			);
 			showManageProjectPopover = false;
 		} catch (e: any) {
 			mgmtError = e?.message || 'Failed to rename project';
@@ -155,9 +164,10 @@
 
 	async function createNewProject() {
 		if (!newProjName.trim()) return;
-		await projectData.createProject(newProjName.trim(), newProjDesc.trim());
+		await projectData.createProject(newProjName.trim(), newProjDesc.trim(), newProjBasis);
 		newProjName = '';
 		newProjDesc = '';
+		newProjBasis = 'total';
 		showNewProjectPopover = false;
 	}
 
@@ -622,6 +632,25 @@
 						bind:value={newProjDesc}
 						class="mb-2 h-7 w-full rounded-sm border border-[var(--border-hairline)] px-2 text-xs"
 					/>
+					<div class="mb-2">
+						<span class="mb-0.5 block text-[10px] font-medium text-[var(--text-muted)]">
+							Basis Contract (SSOT)
+						</span>
+						<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+							{#each [['total', 'Total · PHIT / SWT'], ['effective', 'Effective · PHIE / SWE']] as [bKey, bLbl]}
+								<button
+									type="button"
+									onclick={() => (newProjBasis = bKey as SatBasis)}
+									class="flex-1 px-1.5 py-1 text-[10px] font-semibold transition-colors {newProjBasis ===
+									bKey
+										? 'bg-[var(--accent-primary)] text-white'
+										: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									{bLbl}
+								</button>
+							{/each}
+						</div>
+					</div>
 					<div class="flex justify-end gap-1.5">
 						<button
 							type="button"
@@ -678,6 +707,26 @@
 							class="h-7 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs"
 						/>
 					</label>
+
+					<div class="mb-2">
+						<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+							Basis Contract (Project SSOT)
+						</span>
+						<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+							{#each [['total', 'Total · PHIT / SWT'], ['effective', 'Effective · PHIE / SWE']] as [bKey, bLbl]}
+								<button
+									type="button"
+									onclick={() => (editProjBasis = bKey as SatBasis)}
+									class="flex-1 px-1.5 py-1 text-[10px] font-semibold transition-colors {editProjBasis ===
+									bKey
+										? 'bg-[var(--accent-primary)] text-white'
+										: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									{bLbl}
+								</button>
+							{/each}
+						</div>
+					</div>
 
 					{#if mgmtError}
 						<div
@@ -940,6 +989,42 @@
 				×
 			</button>
 		{/if}
+
+		<!-- Always-visible Global Project SSOT Basis Contract Toggle (PHIT/SWT | PHIE/SWE) -->
+		<div
+			role="group"
+			aria-label="Global porosity-saturation basis contract"
+			title="Project-level SSOT Porosity–Saturation Basis Contract enforced across Core Parity, Permeability, DRT, SHF, Reservoir Summary, Volumetrics, Reports, and Deliverables"
+			class="flex h-7 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
+		>
+			<span class="px-1.5 text-[10px] font-medium text-[var(--text-muted)] uppercase"
+				>Basis</span
+			>
+			<button
+				type="button"
+				disabled={projectData.isUpdatingBasis}
+				aria-pressed={projectData.poroSatBasis === 'total'}
+				onclick={() => projectData.setProjectBasis('total')}
+				class="mono-num h-5.5 rounded-xs px-1.5 font-semibold transition-colors {projectData.poroSatBasis ===
+				'total'
+					? 'bg-[var(--accent-primary)] text-white'
+					: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+			>
+				PHIT/SWT
+			</button>
+			<button
+				type="button"
+				disabled={projectData.isUpdatingBasis}
+				aria-pressed={projectData.poroSatBasis === 'effective'}
+				onclick={() => projectData.setProjectBasis('effective')}
+				class="mono-num h-5.5 rounded-xs px-1.5 font-semibold transition-colors {projectData.poroSatBasis ===
+				'effective'
+					? 'bg-[var(--accent-primary)] text-white'
+					: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+			>
+				PHIE/SWE
+			</button>
+		</div>
 
 		<!-- Always-visible Global Depth Display Unit Toggle (m / ft) -->
 		<div

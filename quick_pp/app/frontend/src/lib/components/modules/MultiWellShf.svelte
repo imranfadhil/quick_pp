@@ -1441,29 +1441,22 @@
 					<div>
 						<div class="mb-1 flex items-center justify-between">
 							<span class="font-semibold text-[var(--text-primary)]">
-								Porosity – Saturation Pair
+								Porosity – Saturation Pair (Project SSOT)
 							</span>
 							<span class="mono-num text-[9px] text-[var(--text-muted)]">
 								k = PERM_TRANS only
 							</span>
 						</div>
-						<div class="grid grid-cols-2 gap-1">
-							{#each [['phie_swe', 'PHIE – SWE (Effective)'], ['phit_swt', 'PHIT – SWT (Total)']] as [pKey, pLbl]}
-								<button
-									type="button"
-									onclick={() => {
-										projectData.shfParams.pseudoJPair = pKey as
-											| 'phie_swe'
-											| 'phit_swt';
-									}}
-									class="h-6 rounded-sm border px-1 text-[10px] font-medium transition-colors {(projectData
-										.shfParams.pseudoJPair ?? 'phie_swe') === pKey
-										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
-										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
-								>
-									{pLbl}
-								</button>
-							{/each}
+						<div
+							class="flex items-center justify-between rounded-sm border border-[var(--accent-primary)]/30 bg-blue-50/70 px-2 py-1 text-[10px]"
+							title="Controlled globally from the Top Bar Basis Contract toggle"
+						>
+							<span class="mono-num font-semibold text-[var(--accent-primary)]">
+								{projectData.shfParams.pseudoJPair === 'phit_swt'
+									? 'PHIT – SWT (Total)'
+									: 'PHIE – SWE (Effective)'}
+							</span>
+							<span class="text-[9px] text-[var(--text-muted)]">Top Bar SSOT</span>
 						</div>
 					</div>
 

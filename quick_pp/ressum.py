@@ -169,7 +169,7 @@ def _infer_sample_thickness_1d(values: np.ndarray) -> np.ndarray:
         return diffs.bfill().fillna(step).abs().to_numpy(dtype=float)
     if (diffs.dropna() >= 0).all() and np.any(diffs.dropna() > 0):
         # Handles mildly deviated or flat TVD intervals cleanly without negative thickness
-        h_out = diffs.abs().to_numpy(dtype=float)
+        h_out = diffs.abs().to_numpy(dtype=float, copy=True)
         if np.isnan(h_out[0]):
             h_out[0] = step
         return h_out
@@ -455,7 +455,7 @@ def calc_reservoir_summary_wide(
     fluid_type=None,
     omega: float = 0.33,
     depth_scale: float = 1.0,
-    poro_sat_basis: str = "EFFECTIVE",
+    poro_sat_basis: str = "TOTAL",
 ) -> pd.DataFrame:
     """Compute a wide Geomodeler Petrophysical Summary Table (one row per Well x Zone [x Rock_Type]).
 
@@ -487,9 +487,9 @@ def calc_reservoir_summary_wide(
         pd.DataFrame: Wide petrophysical summary table ready for Static Model handover.
     """
     basis_norm = (
-        "TOTAL"
-        if str(poro_sat_basis or "EFFECTIVE").strip().upper().startswith("TOT")
-        else "EFFECTIVE"
+        "EFFECTIVE"
+        if str(poro_sat_basis or "TOTAL").strip().upper().startswith("EFF")
+        else "TOTAL"
     )
     poro_col_out = "PHIT_AVG" if basis_norm == "TOTAL" else "PHIE_AVG"
     scale = float(depth_scale) if depth_scale and float(depth_scale) > 0 else 1.0
@@ -561,7 +561,10 @@ def calc_reservoir_summary_wide(
         if has_rt:
             z_name, rt_val = grp_key
         else:
-            z_name, rt_val = (grp_key[0] if isinstance(grp_key, tuple) else grp_key), None
+            z_name, rt_val = (
+                (grp_key[0] if isinstance(grp_key, tuple) else grp_key),
+                None,
+            )
 
         top_md = float(np.nanmin(grp["depth"]))
         base_md = float(np.nanmax(grp["depth"]))
@@ -582,18 +585,22 @@ def calc_reservoir_summary_wide(
         else:
             gross_tvt = max(0.0, base_md - top_md)
 
-        net_res_tvt = float(
-            np.nansum(np.where(grp["res_flag"] == 1, grp["h"], 0.0))
-        )
-        net_pay_tvt = float(
-            np.nansum(np.where(grp["pay_flag"] == 1, grp["h"], 0.0))
-        )
+        net_res_tvt = float(np.nansum(np.where(grp["res_flag"] == 1, grp["h"], 0.0)))
+        net_pay_tvt = float(np.nansum(np.where(grp["pay_flag"] == 1, grp["h"], 0.0)))
         if not has_rt and gross_tvt > 0:
             net_res_tvt = min(net_res_tvt, gross_tvt)
             net_pay_tvt = min(net_pay_tvt, net_res_tvt)
 
-        ntg_res = float(np.clip(net_res_tvt / gross_tvt, 0.0, 1.0)) if gross_tvt > 0 else np.nan
-        ntg_pay = float(np.clip(net_pay_tvt / gross_tvt, 0.0, 1.0)) if gross_tvt > 0 else np.nan
+        ntg_res = (
+            float(np.clip(net_res_tvt / gross_tvt, 0.0, 1.0))
+            if gross_tvt > 0
+            else np.nan
+        )
+        ntg_pay = (
+            float(np.clip(net_pay_tvt / gross_tvt, 0.0, 1.0))
+            if gross_tvt > 0
+            else np.nan
+        )
 
         pay_grp = grp[grp["pay_flag"] == 1]
         res_grp = grp[grp["res_flag"] == 1]
@@ -621,7 +628,9 @@ def calc_reservoir_summary_wide(
                 "TOP_MD": round(top_md, 3),
                 "BASE_MD": round(base_md, 3),
                 "TOP_TVDSS": round(top_tvdss, 3) if np.isfinite(top_tvdss) else np.nan,
-                "BASE_TVDSS": round(base_tvdss, 3) if np.isfinite(base_tvdss) else np.nan,
+                "BASE_TVDSS": round(base_tvdss, 3)
+                if np.isfinite(base_tvdss)
+                else np.nan,
                 "GROSS_TVT": round(gross_tvt, 3),
                 "NET_RES_TVT": round(net_res_tvt, 3),
                 "NET_PAY_TVT": round(net_pay_tvt, 3),
@@ -692,9 +701,7 @@ def flag_interval(vshale, phit, swt, cutoffs: dict, fluid_type=None, perm=None):
     perm_cut = c_map.get("PERM", c_map.get("K", c_map.get("PERM_MIN")))
 
     if vsh_cut is None or phi_cut is None or sw_cut is None:
-        logger.error(
-            f"Invalid cutoffs format: missing required keys in {cutoffs}"
-        )
+        logger.error(f"Invalid cutoffs format: missing required keys in {cutoffs}")
         raise AssertionError(
             "cutoffs must contain at least: {VSHALE: x, PHIT: y, SWT: z}."
         )
@@ -706,9 +713,7 @@ def flag_interval(vshale, phit, swt, cutoffs: dict, fluid_type=None, perm=None):
     )
 
     rock_flag = np.where(vshale < float(vsh_cut), 1, 0)
-    reservoir_flag = np.where(
-        rock_flag == 1, np.where(phit > float(phi_cut), 1, 0), 0
-    )
+    reservoir_flag = np.where(rock_flag == 1, np.where(phit > float(phi_cut), 1, 0), 0)
 
     if perm_cut is not None and perm is not None:
         perm_val = np.asarray(perm, dtype=float)
@@ -1256,17 +1261,31 @@ def cutoffs_analysis(
         tuple[float, float, float] or dict: (optimal_vsh_cut, optimal_phit_cut, optimal_sw_cut),
                                             or full sensitivity dictionary when return_dict=True.
     """
-    logger.debug(f"Starting cutoffs sensitivity analysis (target percentile={percentile}%)")
+    logger.debug(
+        f"Starting cutoffs sensitivity analysis (target percentile={percentile}%)"
+    )
 
     c_cols = {str(c).strip().upper(): c for c in df.columns}
-    vsh_col = next((c_cols[k] for k in ("VSHALE", "VCLAY", "VSH", "VWCL") if k in c_cols), None)
-    phi_candidates = (str(porosity_col).strip().upper(),) if porosity_col else ("PHIT", "PHIE", "PHI", "POROSITY")
-    sw_candidates = (str(saturation_col).strip().upper(),) if saturation_col else ("SWT", "SW", "SWE")
+    vsh_col = next(
+        (c_cols[k] for k in ("VSHALE", "VCLAY", "VSH", "VWCL") if k in c_cols), None
+    )
+    phi_candidates = (
+        (str(porosity_col).strip().upper(),)
+        if porosity_col
+        else ("PHIT", "PHIE", "PHI", "POROSITY")
+    )
+    sw_candidates = (
+        (str(saturation_col).strip().upper(),)
+        if saturation_col
+        else ("SWT", "SW", "SWE")
+    )
     phi_col = next((c_cols[k] for k in phi_candidates if k in c_cols), None)
     sw_col = next((c_cols[k] for k in sw_candidates if k in c_cols), None)
 
     if not vsh_col or not phi_col or not sw_col:
-        logger.warning("cutoffs_analysis requires Vshale, PHIT, and SWT columns; returning defaults.")
+        logger.warning(
+            "cutoffs_analysis requires Vshale, PHIT, and SWT columns; returning defaults."
+        )
         if return_dict:
             return {
                 "optimal_cutoffs": {"vshale": 0.40, "phit": 0.05, "swt": 0.80},
@@ -1281,7 +1300,11 @@ def cutoffs_analysis(
 
     h_col = next((c_cols[k] for k in ("H", "THICKNESS", "DZ") if k in c_cols), None)
     if h_col:
-        h_arr = pd.to_numeric(df[h_col], errors="coerce").fillna(0.1524).to_numpy(dtype=float)
+        h_arr = (
+            pd.to_numeric(df[h_col], errors="coerce")
+            .fillna(0.1524)
+            .to_numpy(dtype=float)
+        )
     elif "DEPTH" in c_cols or "DEPT" in c_cols:
         d_col = c_cols.get("DEPTH", c_cols.get("DEPT"))
         d = pd.to_numeric(df[d_col], errors="coerce").to_numpy(dtype=float)
@@ -1292,11 +1315,21 @@ def cutoffs_analysis(
     else:
         h_arr = np.ones(len(df), dtype=float) * 0.1524
 
-    vsh_s = pd.to_numeric(df[vsh_col], errors="coerce").fillna(1.0).to_numpy(dtype=float)
-    phi_s = pd.to_numeric(df[phi_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    vsh_s = (
+        pd.to_numeric(df[vsh_col], errors="coerce").fillna(1.0).to_numpy(dtype=float)
+    )
+    phi_s = (
+        pd.to_numeric(df[phi_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    )
     sw_s = pd.to_numeric(df[sw_col], errors="coerce").fillna(1.0).to_numpy(dtype=float)
 
-    valid = np.isfinite(vsh_s) & np.isfinite(phi_s) & np.isfinite(sw_s) & np.isfinite(h_arr) & (h_arr > 0)
+    valid = (
+        np.isfinite(vsh_s)
+        & np.isfinite(phi_s)
+        & np.isfinite(sw_s)
+        & np.isfinite(h_arr)
+        & (h_arr > 0)
+    )
     if not np.any(valid):
         if return_dict:
             return {
@@ -1342,18 +1375,20 @@ def cutoffs_analysis(
     found_vsh = False
 
     for v_cut in vsh_steps:
-        m = (vsh <= v_cut)
+        m = vsh <= v_cut
         h_ret = float(np.sum(hcpv_sample[m]))
         n_ret = float(np.sum(h[m]))
         h_pct = (h_ret / total_hcpv * 100.0) if total_hcpv > 0 else 0.0
         ntg = (n_ret / total_gross) if total_gross > 0 else 0.0
-        vsh_results.append({
-            "cutoff": round(float(v_cut), 3),
-            "hcpv": round(h_ret, 2),
-            "hcpv_pct": round(h_pct, 1),
-            "net_pay": round(n_ret, 1),
-            "ntg": round(ntg, 3),
-        })
+        vsh_results.append(
+            {
+                "cutoff": round(float(v_cut), 3),
+                "hcpv": round(h_ret, 2),
+                "hcpv_pct": round(h_pct, 1),
+                "net_pay": round(n_ret, 1),
+                "ntg": round(ntg, 3),
+            }
+        )
         if not found_vsh and h_pct >= pct_target:
             optimal_vsh_cut = round(float(v_cut), 3)
             found_vsh = True
@@ -1374,13 +1409,15 @@ def cutoffs_analysis(
         n_ret = float(np.sum(h[m]))
         h_pct = (h_ret / total_hcpv * 100.0) if total_hcpv > 0 else 0.0
         ntg = (n_ret / total_gross) if total_gross > 0 else 0.0
-        phi_results.append({
-            "cutoff": round(float(p_cut), 3),
-            "hcpv": round(h_ret, 2),
-            "hcpv_pct": round(h_pct, 1),
-            "net_pay": round(n_ret, 1),
-            "ntg": round(ntg, 3),
-        })
+        phi_results.append(
+            {
+                "cutoff": round(float(p_cut), 3),
+                "hcpv": round(h_ret, 2),
+                "hcpv_pct": round(h_pct, 1),
+                "net_pay": round(n_ret, 1),
+                "ntg": round(ntg, 3),
+            }
+        )
 
     # Pick the largest phi cutoff that still retains >= target percentile of HCPV
     for r in phi_results:
@@ -1403,13 +1440,15 @@ def cutoffs_analysis(
         n_ret = float(np.sum(h[m]))
         h_pct = (h_ret / total_hcpv * 100.0) if total_hcpv > 0 else 0.0
         ntg = (n_ret / total_gross) if total_gross > 0 else 0.0
-        sw_results.append({
-            "cutoff": round(float(s_cut), 3),
-            "hcpv": round(h_ret, 2),
-            "hcpv_pct": round(h_pct, 1),
-            "net_pay": round(n_ret, 1),
-            "ntg": round(ntg, 3),
-        })
+        sw_results.append(
+            {
+                "cutoff": round(float(s_cut), 3),
+                "hcpv": round(h_ret, 2),
+                "hcpv_pct": round(h_pct, 1),
+                "net_pay": round(n_ret, 1),
+                "ntg": round(ntg, 3),
+            }
+        )
         if not found_sw and h_pct >= pct_target:
             optimal_sw_cut = round(float(s_cut), 3)
             found_sw = True
@@ -1425,21 +1464,51 @@ def cutoffs_analysis(
     if plot:
         try:
             fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-            axes[0].plot([r["cutoff"] for r in vsh_results], [r["hcpv_pct"] for r in vsh_results], "b-", label="HCPV %")
-            axes[0].axvline(optimal_vsh_cut, color="r", linestyle="--", label=f"Opt Vsh={optimal_vsh_cut}")
+            axes[0].plot(
+                [r["cutoff"] for r in vsh_results],
+                [r["hcpv_pct"] for r in vsh_results],
+                "b-",
+                label="HCPV %",
+            )
+            axes[0].axvline(
+                optimal_vsh_cut,
+                color="r",
+                linestyle="--",
+                label=f"Opt Vsh={optimal_vsh_cut}",
+            )
             axes[0].set_xlabel("Vshale Cutoff")
             axes[0].set_ylabel("HCPV Retained (%)")
             axes[0].grid(True)
             axes[0].legend()
 
-            axes[1].plot([r["cutoff"] for r in phi_results], [r["hcpv_pct"] for r in phi_results], "g-", label="HCPV %")
-            axes[1].axvline(optimal_phit_cut, color="r", linestyle="--", label=f"Opt PHIT={optimal_phit_cut}")
+            axes[1].plot(
+                [r["cutoff"] for r in phi_results],
+                [r["hcpv_pct"] for r in phi_results],
+                "g-",
+                label="HCPV %",
+            )
+            axes[1].axvline(
+                optimal_phit_cut,
+                color="r",
+                linestyle="--",
+                label=f"Opt PHIT={optimal_phit_cut}",
+            )
             axes[1].set_xlabel("PHIT Cutoff")
             axes[1].grid(True)
             axes[1].legend()
 
-            axes[2].plot([r["cutoff"] for r in sw_results], [r["hcpv_pct"] for r in sw_results], "m-", label="HCPV %")
-            axes[2].axvline(optimal_sw_cut, color="r", linestyle="--", label=f"Opt SWT={optimal_sw_cut}")
+            axes[2].plot(
+                [r["cutoff"] for r in sw_results],
+                [r["hcpv_pct"] for r in sw_results],
+                "m-",
+                label="HCPV %",
+            )
+            axes[2].axvline(
+                optimal_sw_cut,
+                color="r",
+                linestyle="--",
+                label=f"Opt SWT={optimal_sw_cut}",
+            )
             axes[2].set_xlabel("SWT Cutoff")
             axes[2].grid(True)
             axes[2].legend()

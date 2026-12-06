@@ -1,25 +1,36 @@
 <script lang="ts">
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { projectData } from '$lib/state/projectData.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
+	import { satBasisCurves } from '$lib/utils/satBasis';
 
-	type Curve = 'VCLAY' | 'PHIT' | 'PERM' | 'SWT';
+	type Curve = 'VCLAY' | 'PHIT' | 'PHIE' | 'PERM' | 'SWT' | 'SWE';
 	type Point = { DEPTH: number; before: number | null; after: number | null };
 	type Props = {
-		profiles: Record<Curve, Point[]>;
-		metrics: Record<Curve, { paired: number; valid: number }>;
+		profiles: Partial<Record<Curve, Point[]>>;
+		metrics: Partial<Record<Curve, { paired: number; valid: number }>>;
 		rows: number;
 		well: string;
 		zone: string;
 	};
 	let { profiles, metrics, rows, well, zone }: Props = $props();
+	let basisContract = $derived(satBasisCurves(projectData.poroSatBasis));
+	let phiCurve = $derived<Curve>(
+		basisContract.phi === 'PHIE' && (profiles.PHIE?.length ?? 0) > 0 ? 'PHIE' : 'PHIT'
+	);
+	let swCurve = $derived<Curve>(
+		basisContract.sw === 'SWE' && (profiles.SWE?.length ?? 0) > 0 ? 'SWE' : 'SWT'
+	);
 	let view = $state<'all' | Curve>('all');
 	let depthZoom = $state(1);
-	let tracks = $derived<Curve[]>(view === 'all' ? ['PHIT', 'PERM', 'SWT'] : [view]);
+	let tracks = $derived<Curve[]>(view === 'all' ? [phiCurve, 'PERM', swCurve] : [view]);
 	let sortedProfiles = $derived.by(() => ({
-		VCLAY: [...profiles.VCLAY].sort((a, b) => a.DEPTH - b.DEPTH),
-		PHIT: [...profiles.PHIT].sort((a, b) => a.DEPTH - b.DEPTH),
-		PERM: [...profiles.PERM].sort((a, b) => a.DEPTH - b.DEPTH),
-		SWT: [...profiles.SWT].sort((a, b) => a.DEPTH - b.DEPTH)
+		VCLAY: [...(profiles.VCLAY ?? [])].sort((a, b) => a.DEPTH - b.DEPTH),
+		PHIT: [...(profiles.PHIT ?? [])].sort((a, b) => a.DEPTH - b.DEPTH),
+		PHIE: [...(profiles.PHIE ?? [])].sort((a, b) => a.DEPTH - b.DEPTH),
+		PERM: [...(profiles.PERM ?? [])].sort((a, b) => a.DEPTH - b.DEPTH),
+		SWT: [...(profiles.SWT ?? [])].sort((a, b) => a.DEPTH - b.DEPTH),
+		SWE: [...(profiles.SWE ?? [])].sort((a, b) => a.DEPTH - b.DEPTH)
 	}));
 	let depths = $derived(
 		tracks.flatMap((curve) => sortedProfiles[curve].map((p) => p.DEPTH)).filter(Number.isFinite)
@@ -37,10 +48,12 @@
 		const result: Record<Curve, [number, number]> = {
 			VCLAY: [0, 1],
 			PHIT: [0, 1],
+			PHIE: [0, 1],
 			PERM: [0, 1],
-			SWT: [0, 1]
+			SWT: [0, 1],
+			SWE: [0, 1]
 		};
-		const curves: Curve[] = ['VCLAY', 'PHIT', 'PERM', 'SWT'];
+		const curves: Curve[] = ['VCLAY', 'PHIT', 'PHIE', 'PERM', 'SWT', 'SWE'];
 		for (const curve of curves) {
 			const values = sortedProfiles[curve]
 				.flatMap((p) => [transform(curve, p.before), transform(curve, p.after)])
@@ -99,10 +112,10 @@
 					bind:value={view}
 					class="ml-1 rounded border border-[var(--border-hairline)]"
 				>
-					<option value="all">PHIT + PERM + SWT</option>
-					<option value="PHIT">PHIT</option>
+					<option value="all">{phiCurve} + PERM + {swCurve}</option>
+					<option value={phiCurve}>{phiCurve}</option>
 					<option value="PERM">PERM</option>
-					<option value="SWT">SWT</option>
+					<option value={swCurve}>{swCurve}</option>
 					<option value="VCLAY">VCLAY</option>
 				</select>
 			</label>
@@ -114,9 +127,9 @@
 		</p>
 		<p class="mt-1 text-[var(--text-secondary)]">
 			{#each tracks as curve}
-				{curve}: {metrics[curve].paired} paired / {metrics[curve].valid} preview valid{metrics[
+				{curve}: {metrics[curve]?.paired ?? 0} paired / {metrics[curve]?.valid ?? 0} preview valid{(metrics[
 					curve
-				].paired === 0
+				]?.paired ?? 0) === 0
 					? ' (no paired existing values)'
 					: ''}{curve !== tracks[tracks.length - 1] ? ' · ' : ''}
 			{/each}

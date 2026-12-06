@@ -98,7 +98,7 @@ $$V_{sand} + V_{silt} + V_{clay} = 1, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\
 | Klinkenberg Slippage Pressure | $P_m$ | {{ "%.1f"|format(poro_params.mean_pore_pressure) }} | $\text{psi}$ | {{ poro_params.klinkenberg_method }} Correlation (`CPERM_AIR` / `CPERM_ORI` $\to$ `CPERM`) |
 {% endif %}
 {% if poro_params.core_count > 0 %}
-| Core-to-Log Porosity Parity (`CPORE` $\times$ `{{ poro_params.core_poro_curve|default('PHIE') }}`) | $R^2$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_r2) }} / {{ "%.3f"|format(poro_params.core_rmse) }} | $\text{v/v}$ | Bias $= {{ "%+.3f"|format(poro_params.core_bias) }}\text{ v/v}$, Within $\pm 2\text{ p.u.} = {{ "%.0f"|format(poro_params.core_within_2pu_pct|default(0.0)) }}\%$ |
+| Core-to-Log Porosity Parity (`CPORE` $\times$ `{{ poro_params.core_poro_curve|default('PHIT') }}`) | $R^2$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_r2) }} / {{ "%.3f"|format(poro_params.core_rmse) }} | $\text{v/v}$ | Bias $= {{ "%+.3f"|format(poro_params.core_bias) }}\text{ v/v}$, Within $\pm 2\text{ p.u.} = {{ "%.0f"|format(poro_params.core_within_2pu_pct|default(0.0)) }}\%$ |
 {% if poro_params.core_poro_curve == 'PHIE' and poro_params.core_phit_stats and poro_params.core_phit_stats.count >= 3 %}
 | Secondary Total Porosity Parity (`CPORE` $\times$ `PHIT`) | $R^2$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_phit_stats.r2) }} / {{ "%.3f"|format(poro_params.core_phit_stats.rmse) }} | $\text{v/v}$ | Bias $= {{ "%+.3f"|format(poro_params.core_phit_stats.bias) }}\text{ v/v}$ ($n = {{ poro_params.core_phit_stats.count }}$ plugs) |
 {% elif poro_params.core_poro_curve == 'PHIT' and poro_params.core_phie_stats and poro_params.core_phie_stats.count >= 3 %}

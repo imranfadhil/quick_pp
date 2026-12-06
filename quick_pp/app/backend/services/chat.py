@@ -902,8 +902,11 @@ def _synthesize_petrophysical_explanation(
                 )
 
         elif t_name == "get_project_report_context":
+            b_str = str(res.get("sat_basis") or "total").upper()
+            b_pair = "PHIT / SWT" if b_str == "TOTAL" else "PHIE / SWE"
             sections.append(
                 f"### 📋 Project Report Context (`{res.get('project_name')}`)\n"
+                f"- **Basis Contract (SSOT)**: `{b_str}` (`{b_pair}`)\n"
                 f"- **Evaluated Wells**: `{res.get('well_count', 0)}` (`{', '.join(res.get('well_names', []))}`)\n"
                 f"- **Fluid Contacts**: FWL = `{res.get('fluid_contacts', {}).get('fwl')} m`, "
                 f"OWC = `{res.get('fluid_contacts', {}).get('owc')} m`"
@@ -912,12 +915,16 @@ def _synthesize_petrophysical_explanation(
         elif t_name == "generate_petrophysical_report":
             st_sum = res.get("stats_summary") or {}
             assets = res.get("assets") or []
+            ctx_sum = res.get("context_summary") or {}
+            b_key = str(ctx_sum.get("sat_basis") or "total").lower()
+            phi_lbl = "PHIE" if b_key == "effective" else "PHIT"
+            sw_lbl = "SWE" if b_key == "effective" else "SWT"
             sections.append(
                 f"### 📄 FDP Petrophysical Evaluation Report Generated (`{res.get('report_id')}`)\n"
-                f"- **Report Template**: `{res.get('report_type', 'FDP_FULL')}`\n"
+                f"- **Report Template**: `{res.get('report_type', 'FDP_FULL')}` | **Basis Contract**: `{phi_lbl} / {sw_lbl}`\n"
                 f"- **Wells Included**: `{st_sum.get('well_count', 0)}` wells | **Zonal Pay Rows**: `{st_sum.get('ressum_row_count', 0)}`\n"
                 f"- **Mean Pay Metrics**: Net Pay = `{st_sum.get('mean_net_pay_m', '—')} m`, "
-                f"`PHIE = {st_sum.get('mean_phie_pay', '—')} v/v`, `Sw = {st_sum.get('mean_sw_pay', '—')} v/v`\n"
+                f"`{phi_lbl} = {st_sum.get('mean_phie_pay', '—')} v/v`, `{sw_lbl} = {st_sum.get('mean_sw_pay', '—')} v/v`\n"
                 f"- **High-DPI Figures Exported**: `{len(assets)}` PNG assets rendered and embedded in the Report Workbench."
             )
 
@@ -1233,8 +1240,22 @@ async def list_assistant_providers():
 )
 async def assistant_chat(req: AgentChatRequest):
     """Execute petrophysical MCP tools and return explanation, conformal bounds, computed curves, and UI actions."""
+    basis_ctx_str = "total (PHIT/SWT)"
+    if req.project_id is not None:
+        try:
+            from quick_pp.app.backend.services.database import (
+                get_project_poro_sat_basis,
+            )
+            from quick_pp.basis import get_basis_contract
+
+            bc = get_basis_contract(get_project_poro_sat_basis(int(req.project_id)))
+            basis_ctx_str = f"{bc.basis} ({bc.phi_col}/{bc.sw_col})"
+        except Exception:
+            pass
+
     context_summary = (
         f"Active Workbench Context: project_id={req.project_id}, well_name={req.well_name}, "
+        f"poro_sat_basis_contract={basis_ctx_str}, "
         f"scope={req.scope}, step={req.step}, depth_filter=({req.min_depth}, {req.max_depth}), "
         f"selected_zones={req.selected_zones}, conformal_alpha={req.alpha}"
     )

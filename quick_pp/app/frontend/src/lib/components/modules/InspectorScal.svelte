@@ -11,6 +11,9 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { METERS_PER_FOOT } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
+	import { satBasisCurves } from '$lib/utils/satBasis';
+
+	let scalBasis = $derived(satBasisCurves(projectData.poroSatBasis));
 
 	type StressProfileRow = {
 		DEPTH: number | null;
@@ -1467,6 +1470,18 @@
 				>
 					Save
 				</button>
+			</div>
+
+			<div
+				class="mt-1.5 rounded-sm border border-[var(--accent-primary)]/25 bg-blue-50/60 px-2 py-1.5 text-[9.5px] leading-snug text-slate-700"
+				title="Controlled globally from the Top Bar Basis Contract toggle"
+			>
+				<div class="flex items-center justify-between font-semibold text-[var(--accent-primary)]">
+					<span>Basis Contract (SSOT): {scalBasis.basisLabel}</span>
+					<span class="text-[9px] text-[var(--text-muted)]">Top Bar</span>
+				</div>
+				<div class="mt-0.5 text-[var(--text-secondary)]">{scalBasis.coreDryingNote}</div>
+				<div class="mt-0.5 text-[var(--text-secondary)]">{scalBasis.scalNote}</div>
 			</div>
 
 			{#if workbench.scalParams.core_poro_amb_mean !== null && workbench.scalParams.core_poro_res_mean !== null}
