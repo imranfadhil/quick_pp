@@ -13872,6 +13872,7 @@ def workspace_perm_transform_compute(
             Tuple[str, float],
             Tuple[Optional[float], Optional[float], Optional[float], Optional[float]],
         ] = {}
+        nr_pred_lookup: Dict[Tuple[str, float], bool] = {}
 
         rf_src = str(req.rock_flag_source or "").strip().lower()
         for wn in target_wells:
@@ -13956,8 +13957,9 @@ def workspace_perm_transform_compute(
                     if rcol in w_df.columns:
                         rs = pd.to_numeric(w_df[rcol], errors="coerce")
                         rs = rs.where(rs >= 0, np.nan)
-                        rf_s = rf_s.combine_first(rs)
-                        break
+                        if rs.notna().any():
+                            rf_s = rf_s.combine_first(rs)
+                            break
             elif rf_src == "full_ml":
                 for rcol in ("ROCK_FLAG_ML", "ROCK_FLAG", "ROCK_FLAG_CUTOFF", "DRT"):
                     if rcol in w_df.columns:
@@ -13984,13 +13986,25 @@ def workspace_perm_transform_compute(
                 if "COAL_FLAG" in w_df.columns
                 else pd.Series(0, index=w_df.index, dtype=int)
             )
+            nr_mask_s = (
+                _compute_well_non_res_mask(
+                    w_df,
+                    phit_cutoff=req.non_res_phit_cutoff,
+                    vsh_cutoff=req.non_res_vsh_cutoff,
+                    perm_cutoff=req.non_res_perm_cutoff,
+                    log_poro_curve=log_poro_curve,
+                )
+                if req.include_non_reservoir
+                else pd.Series(False, index=w_df.index, dtype=bool)
+            )
 
-            for d_v, p_v, v_v, s_v, dt_v in zip(
+            for d_v, p_v, v_v, s_v, dt_v, nr_v in zip(
                 d_series.tolist(),
                 phit_s.tolist(),
                 vsh_s.tolist(),
                 swirr_s.tolist(),
                 dt_s.tolist(),
+                nr_mask_s.tolist(),
                 strict=False,
             ):
                 if d_v is None or pd.isna(d_v):
@@ -14036,6 +14050,8 @@ def workspace_perm_transform_compute(
                     else None
                 )
                 log_pred_lookup[(str(wn), dk_w)] = (p_clean, v_clean, s_clean, dt_clean)
+                if bool(nr_v):
+                    nr_pred_lookup[(str(wn), dk_w)] = True
 
             well_resolved_cache.append(
                 (
@@ -14053,6 +14069,7 @@ def workspace_perm_transform_compute(
                         "rf_s": rf_s,
                         "zone_vals": zone_vals,
                         "coal_s": coal_s,
+                        "nr_mask_s": nr_mask_s,
                     },
                 )
             )
@@ -14177,14 +14194,28 @@ def workspace_perm_transform_compute(
 
         has_existing_zero = any(rf is not None and int(rf) == 0 for rf in rock_flags)
         use_non_res = bool(req.include_non_reservoir or has_existing_zero)
+        pt_method = str(req.method or "fzi").strip().lower()
         sorted_cuts = sorted(float(c) for c in req.cutoffs)
         worst_bin_val = len(sorted_cuts) + 1
+        use_worst_bin_gate = bool(use_non_res and pt_method != "vshale")
         coal_arr_pt = (
             np.asarray(
                 [int(v) if v is not None else 0 for v in coal_list_fit], dtype=int
             )
             if len(coal_list_fit) == len(phit_arr)
             else np.zeros_like(phit_arr, dtype=int)
+        )
+        vsh_arr_pt = fit_extra_arrays["VSHALE"]
+        nr_well_arr_pt = np.asarray(
+            [
+                bool(
+                    wn_f is not None
+                    and d_f is not None
+                    and nr_pred_lookup.get((str(wn_f), round(float(d_f), 4)), False)
+                )
+                for wn_f, d_f in zip(well_names, depths, strict=False)
+            ],
+            dtype=bool,
         )
 
         if not all(rf is not None for rf in rock_flags) and len(phit_arr) > 0:
@@ -14195,7 +14226,6 @@ def workspace_perm_transform_compute(
                 & np.isfinite(perm_arr)
                 & (perm_arr > 0)
             )
-            vsh_arr_pt = fit_extra_arrays["VSHALE"]
             ind_arr = np.full_like(phit_arr, np.nan, dtype=float)
             if np.any(valid_mask):
                 ind_vals, hib, _ = _eval_drt_indicator_scalar_or_array(
@@ -14216,11 +14246,24 @@ def workspace_perm_transform_compute(
                 dtype=float,
             )
             if use_non_res:
-                nr_fallback = valid_mask & (
+                worst_gate_arr = (
                     (rf_arr >= float(worst_bin_val))
+                    if use_worst_bin_gate
+                    else np.zeros_like(valid_mask, dtype=bool)
+                )
+                high_vsh_arr = (
+                    np.isfinite(vsh_arr_pt)
+                    & (vsh_arr_pt > float(req.non_res_vsh_cutoff))
+                    if req.include_non_reservoir
+                    else np.zeros_like(valid_mask, dtype=bool)
+                )
+                nr_fallback = valid_mask & (
+                    worst_gate_arr
                     | (phit_arr <= float(req.non_res_phit_cutoff))
                     | (perm_arr <= float(req.non_res_perm_cutoff))
+                    | high_vsh_arr
                     | (coal_arr_pt >= 1)
+                    | nr_well_arr_pt
                 )
                 rf_arr = np.where(nr_fallback, 0.0, rf_arr)
             rock_flags = [
@@ -14234,17 +14277,33 @@ def workspace_perm_transform_compute(
             rock_flags = [
                 0
                 if (
-                    rf_v is not None
+                    (rf_v is not None or bool(nr_w))
                     and (
-                        int(rf_v) >= worst_bin_val
+                        (
+                            use_worst_bin_gate
+                            and rf_v is not None
+                            and int(rf_v) >= worst_bin_val
+                        )
                         or (np.isfinite(p_v) and p_v <= float(req.non_res_phit_cutoff))
                         or (np.isfinite(k_v) and k_v <= float(req.non_res_perm_cutoff))
+                        or (
+                            req.include_non_reservoir
+                            and np.isfinite(v_v)
+                            and v_v > float(req.non_res_vsh_cutoff)
+                        )
                         or int(c_v) >= 1
+                        or bool(nr_w)
                     )
                 )
                 else rf_v
-                for rf_v, p_v, k_v, c_v in zip(
-                    rock_flags, phit_arr, perm_arr, coal_arr_pt, strict=False
+                for rf_v, p_v, k_v, v_v, c_v, nr_w in zip(
+                    rock_flags,
+                    phit_arr,
+                    perm_arr,
+                    vsh_arr_pt,
+                    coal_arr_pt,
+                    nr_well_arr_pt,
+                    strict=False,
                 )
             ]
 
@@ -14533,11 +14592,23 @@ def workspace_perm_transform_compute(
                     or (
                         p > float(req.non_res_phit_cutoff)
                         and k > float(req.non_res_perm_cutoff)
+                        and (
+                            not req.include_non_reservoir
+                            or not np.isfinite(v)
+                            or v <= float(req.non_res_vsh_cutoff)
+                        )
                         and int(c) == 0
+                        and not bool(nr_w)
                     )
                 )
-                for r, p, k, c in zip(
-                    rock_flags, phit_arr, perm_arr, coal_arr_pt, strict=False
+                for r, p, k, v, c, nr_w in zip(
+                    rock_flags,
+                    phit_arr,
+                    perm_arr,
+                    vsh_arr_pt,
+                    coal_arr_pt,
+                    nr_well_arr_pt,
+                    strict=False,
                 )
             ],
             dtype=bool,
@@ -14807,7 +14878,7 @@ def workspace_perm_transform_compute(
                         for k in req.fits.keys()
                         if str(k).isdigit()
                         and int(k) >= 1
-                        and (not use_non_res or int(k) < worst_bin_val)
+                        and (not use_worst_bin_gate or int(k) < worst_bin_val)
                     }
                     | set(unique_flags)
                 )
@@ -14890,6 +14961,7 @@ def workspace_perm_transform_compute(
                 rf_s_arr = pd.to_numeric(wd_s["rf_s"], errors="coerce").to_numpy(
                     dtype=float
                 )
+                nr_s_arr = wd_s["nr_mask_s"].to_numpy(dtype=bool)
                 cp_s_arr = pd.to_numeric(wd_s["core_phit_s"], errors="coerce").to_numpy(
                     dtype=float
                 )
@@ -14903,6 +14975,7 @@ def workspace_perm_transform_compute(
                 d_w = d_s_arr[valid_d_idx]
                 p_w = p_s_arr[valid_d_idx].copy()
                 rf_w = rf_s_arr[valid_d_idx].copy()
+                nr_w = nr_s_arr[valid_d_idx]
 
                 # Fill log porosity and rock flags from core_lookup if missing at core depths
                 for loc_i, _orig_i in enumerate(valid_d_idx):
@@ -14917,10 +14990,12 @@ def workspace_perm_transform_compute(
                     ):
                         rf_w[loc_i] = float(c_hit[2])
                     if (
-                        use_non_res
+                        use_worst_bin_gate
                         and np.isfinite(rf_w[loc_i])
                         and int(round(rf_w[loc_i])) >= worst_bin_val
                     ):
+                        rf_w[loc_i] = 0.0
+                    if req.include_non_reservoir and bool(nr_w[loc_i]):
                         rf_w[loc_i] = 0.0
 
                 # Build optional auxiliary log normal scores for collocated co-simulation
@@ -15071,6 +15146,7 @@ def workspace_perm_transform_compute(
                 v_v,
                 s_v,
                 dt_v,
+                nr_v,
             ) in zip(
                 wd["d_series"].tolist(),
                 wd["phit_s"].tolist(),
@@ -15083,6 +15159,7 @@ def workspace_perm_transform_compute(
                 wd["vsh_s"].tolist(),
                 wd["swirr_s"].tolist(),
                 wd["dt_s"].tolist(),
+                wd["nr_mask_s"].tolist(),
                 strict=False,
             ):
                 if d_v is None or pd.isna(d_v):
@@ -15160,7 +15237,13 @@ def workspace_perm_transform_compute(
                     rf_clean = int(round(float(rf_v)))
                 elif core_hit and core_hit[2] is not None:
                     rf_clean = core_hit[2]
-                if use_non_res and rf_clean is not None and rf_clean >= worst_bin_val:
+                if (
+                    use_worst_bin_gate
+                    and rf_clean is not None
+                    and rf_clean >= worst_bin_val
+                ):
+                    rf_clean = 0
+                if req.include_non_reservoir and bool(nr_v):
                     rf_clean = 0
 
                 z_clean = (
@@ -15168,14 +15251,6 @@ def workspace_perm_transform_compute(
                     if (z_v and z_v != "Unknown")
                     else (core_hit[3] if (core_hit and core_hit[3]) else z_v)
                 )
-
-                if (
-                    p_log is None
-                    and p_scatter is None
-                    and k_scatter is None
-                    and rf_clean is None
-                ):
-                    continue
 
                 rf_key = (
                     str(rf_clean) if (rf_clean is not None and rf_clean >= 1) else None
@@ -15224,6 +15299,32 @@ def workspace_perm_transform_compute(
                     if val is not None and math.isfinite(val):
                         pt_val = round(float(val), 6)
 
+                # Always write every depth row into by_well (with NaN where nullified) so
+                # in-memory cache and DB overwrite any stale PERM_TRANS remnants from prior runs.
+                row_save: Dict[str, Any] = {
+                    "DEPTH": float(d_v),
+                    "PERM_TRANS": pt_val if pt_val is not None else np.nan,
+                }
+                if is_cloud_transform:
+                    row_save["PERM_CLOUD_P10"] = (
+                        p10_val if p10_val is not None else np.nan
+                    )
+                    row_save["PERM_CLOUD_P50"] = (
+                        p50_val if p50_val is not None else np.nan
+                    )
+                    row_save["PERM_CLOUD_P90"] = (
+                        p90_val if p90_val is not None else np.nan
+                    )
+                by_well.setdefault(str(wn), []).append(row_save)
+
+                if (
+                    p_log is None
+                    and p_scatter is None
+                    and k_scatter is None
+                    and rf_clean is None
+                ):
+                    continue
+
                 out_well_names.append(str(wn))
                 out_depths.append(dk)
                 out_zones.append(z_clean)
@@ -15261,23 +15362,6 @@ def workspace_perm_transform_compute(
                     )
                     else None
                 )
-
-                if pt_val is not None or rf_clean == 0:
-                    row_save: Dict[str, Any] = {
-                        "DEPTH": float(d_v),
-                        "PERM_TRANS": pt_val if pt_val is not None else np.nan,
-                    }
-                    if is_cloud_transform:
-                        row_save["PERM_CLOUD_P10"] = (
-                            p10_val if p10_val is not None else np.nan
-                        )
-                        row_save["PERM_CLOUD_P50"] = (
-                            p50_val if p50_val is not None else np.nan
-                        )
-                        row_save["PERM_CLOUD_P90"] = (
-                            p90_val if p90_val is not None else np.nan
-                        )
-                    by_well.setdefault(str(wn), []).append(row_save)
 
         if not out_well_names:
             for idx_fb, (wn_c, d_c, z_c, p_c, k_c, rf_c) in enumerate(
@@ -15366,9 +15450,12 @@ def workspace_perm_transform_compute(
                 else:
                     out_phit_core.append(None)
                     out_perm_core.append(None)
-                if pt_val is not None and d_c is not None:
+                if d_c is not None:
                     by_well.setdefault(str(wn_c), []).append(
-                        {"DEPTH": float(d_c), "PERM_TRANS": pt_val}
+                        {
+                            "DEPTH": float(d_c),
+                            "PERM_TRANS": pt_val if pt_val is not None else np.nan,
+                        }
                     )
 
         if is_cloud_transform and global_cloud_model is not None:
@@ -15456,7 +15543,9 @@ def workspace_perm_transform_compute(
         saved_wells = 0
         if req.save:
             for wn, rows in by_well.items():
-                _save_curves_to_well(project_id, wn, pd.DataFrame(rows))
+                _save_curves_to_well(
+                    project_id, wn, pd.DataFrame(rows), clear_nulls=True
+                )
             saved_wells = len(by_well)
 
         return {
@@ -23959,14 +24048,34 @@ def workspace_save_multi_well_computed_curves(
 
         full_df = pd.DataFrame(cols).dropna(subset=["WELL_NAME", "DEPTH"])
         saved_wells = 0
+        is_perm_transform_mod = (
+            str(req.module or "").strip().lower() == "perm-transform"
+        )
         for wn, group_df in full_df.groupby("WELL_NAME", sort=False):
-            well_df = group_df.drop(columns=["WELL_NAME"]).dropna(
-                how="all", subset=saved_curve_names
-            )
+            well_df = group_df.drop(columns=["WELL_NAME"]).reset_index(drop=True)
+            if is_perm_transform_mod:
+                base_df = _get_merged_dataframe_sync(project_id, str(wn))
+                if not base_df.empty and "DEPTH" in base_df.columns:
+                    full_grid = pd.DataFrame(
+                        {"DEPTH": pd.to_numeric(base_df["DEPTH"], errors="coerce")}
+                    ).dropna(subset=["DEPTH"])
+                    if not full_grid.empty:
+                        full_grid["_DK"] = full_grid["DEPTH"].round(4)
+                        upd_g = well_df.copy()
+                        upd_g["_DK"] = pd.to_numeric(
+                            upd_g["DEPTH"], errors="coerce"
+                        ).round(4)
+                        upd_g = upd_g.dropna(subset=["_DK"]).drop_duplicates(
+                            subset=["_DK"], keep="last"
+                        )
+                        merged_g = full_grid.merge(
+                            upd_g.drop(columns=["DEPTH"], errors="ignore"),
+                            on="_DK",
+                            how="left",
+                        ).drop(columns=["_DK"], errors="ignore")
+                        well_df = merged_g.reset_index(drop=True)
             if not well_df.empty:
-                _save_curves_to_well(
-                    project_id, str(wn), well_df.reset_index(drop=True)
-                )
+                _save_curves_to_well(project_id, str(wn), well_df, clear_nulls=True)
                 saved_wells += 1
 
         return {

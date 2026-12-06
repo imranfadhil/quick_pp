@@ -3707,3 +3707,223 @@ def test_porosity_phit_source_uses_multi_mineral_constructed(client_and_project)
     )
     assert default.status_code == 200, default.text
     assert default.json()["phit_source"] == "method"
+
+
+def test_perm_transform_apply_fits_nullifies_newly_defined_non_reservoir(
+    client_and_project,
+):
+    """Apply Fits and Save All Wells must nullify PERM_TRANS at newly defined non-reservoir depths
+    in the response, in-memory well cache, and persisted DB (no remnants from prior runs)."""
+    client, pid = client_and_project
+    well_base = f"/quick_pp/workspace/projects/{pid}/wells/Well-A"
+
+    # 1. Compute Vshale (ramps 0.1 -> 0.9 with depth) and porosity (ramps high -> low with depth)
+    assert (
+        client.post(
+            f"{well_base}/lithology",
+            json={
+                "model": "vsh_gr",
+                "badhole_treatment": "none",
+                "gr_clean": 20.0,
+                "gr_clay": 120.0,
+                "save": True,
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"{well_base}/porosity",
+            json={"method": "density", "save": True},
+        ).status_code
+        == 200
+    )
+
+    # 2. Initial Rock Typing WITHOUT non-reservoir gate -> all 10 depths are reservoir (ROCK_FLAG >= 1)
+    r_rt1 = client.post(
+        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "propagate_vsh_cutoff_to_logs": True,
+            "include_non_reservoir": False,
+            "save": True,
+        },
+    )
+    assert r_rt1.status_code == 200, r_rt1.text
+
+    # Initial Perm Transform run -> populates PERM_TRANS across all depths and saves to DB
+    r_pt1 = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "fit_scope": "per_rt",
+            "equation_type": "power_law",
+            "include_non_reservoir": False,
+            "rock_flag_source": "cutoff_only",
+            "save": True,
+        },
+    )
+    assert r_pt1.status_code == 200, r_pt1.text
+    b_pt1 = r_pt1.json()
+    prior_fits = {
+        k: {"a": v["a"], "b": v["b"]}
+        for k, v in b_pt1["fits"].items()
+        if str(k).isdigit() and int(k) >= 1
+    }
+    assert len(prior_fits) >= 2
+
+    db_service.invalidate_well_cache()
+    df_initial = db_service._get_merged_dataframe_sync(pid, "Well-A")
+    assert df_initial["PERM_TRANS"].notna().sum() >= 8
+
+    # Identify depths that originally had PERM_TRANS and will become newly defined non-reservoir (VSHALE > 0.50)
+    vsh_cut = 0.50
+    nr_depths = {
+        round(float(d), 4)
+        for d, v in zip(df_initial["DEPTH"], df_initial["VSHALE"], strict=False)
+        if pd.notna(v) and float(v) > vsh_cut
+    }
+    nr_previously_populated = {
+        round(float(d), 4)
+        for d, v, k in zip(
+            df_initial["DEPTH"],
+            df_initial["VSHALE"],
+            df_initial["PERM_TRANS"],
+            strict=False,
+        )
+        if pd.notna(v) and float(v) > vsh_cut and pd.notna(k)
+    }
+    res_depths = {
+        round(float(d), 4)
+        for d, v in zip(df_initial["DEPTH"], df_initial["VSHALE"], strict=False)
+        if pd.notna(v) and float(v) <= vsh_cut
+    }
+    assert len(nr_previously_populated) >= 3
+    assert len(res_depths) >= 4
+
+    # 3. Apply Fits with newly tightened non-reservoir gate (even BEFORE re-running Rock Typing)
+    r_apply_direct = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "fit_scope": "per_rt",
+            "equation_type": "power_law",
+            "include_non_reservoir": True,
+            "non_res_phit_cutoff": 0.05,
+            "non_res_vsh_cutoff": vsh_cut,
+            "non_res_perm_cutoff": 0.01,
+            "rock_flag_source": "cutoff_only",
+            "fits": prior_fits,
+            "save": False,
+        },
+    )
+    assert r_apply_direct.status_code == 200, r_apply_direct.text
+    d_direct = r_apply_direct.json()["data"]
+    for depth_v, rf_v, pt_v in zip(
+        d_direct["depths"], d_direct["rock_flags"], d_direct["perm_pred"], strict=False
+    ):
+        dk = round(float(depth_v), 4)
+        if dk in nr_depths:
+            assert rf_v == 0, f"Expected DRT 0 at non-res depth {dk}, got {rf_v}"
+            assert pt_v is None, (
+                f"Expected null PERM_TRANS at non-res depth {dk}, got {pt_v}"
+            )
+        elif dk in res_depths:
+            assert pt_v is not None and pt_v > 0
+
+    # In-memory cache must immediately have NaN (not remnants from run 1) at non-res depths
+    df_cached = db_service._get_merged_dataframe_sync(pid, "Well-A")
+    for depth_v, pt_v in zip(df_cached["DEPTH"], df_cached["PERM_TRANS"], strict=False):
+        dk = round(float(depth_v), 4)
+        if dk in nr_depths:
+            assert pd.isna(pt_v), f"Stale cached PERM_TRANS={pt_v} persisted at {dk}"
+        elif dk in res_depths:
+            assert pd.notna(pt_v) and float(pt_v) > 0
+
+    # 4. Re-run Rock Typing with non-reservoir enabled, then Apply Fits + Save All Wells (/save_multi_well_computed)
+    r_rt2 = client.post(
+        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "propagate_vsh_cutoff_to_logs": True,
+            "include_non_reservoir": True,
+            "non_res_phit_cutoff": 0.05,
+            "non_res_vsh_cutoff": vsh_cut,
+            "non_res_perm_cutoff": 0.01,
+            "save": True,
+        },
+    )
+    assert r_rt2.status_code == 200, r_rt2.text
+
+    r_apply_after_rt = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "fit_scope": "per_rt",
+            "equation_type": "power_law",
+            "include_non_reservoir": True,
+            "non_res_phit_cutoff": 0.05,
+            "non_res_vsh_cutoff": vsh_cut,
+            "non_res_perm_cutoff": 0.01,
+            "rock_flag_source": "cutoff_only",
+            "fits": prior_fits,
+            "save": False,
+        },
+    )
+    assert r_apply_after_rt.status_code == 200, r_apply_after_rt.text
+    d_after = r_apply_after_rt.json()["data"]
+
+    r_save_mw = client.post(
+        f"/quick_pp/workspace/projects/{pid}/save_multi_well_computed",
+        json={
+            "module": "perm-transform",
+            "well_names": d_after["well_names"],
+            "depths": d_after["depths"],
+            "curves": {"PERM_TRANS": d_after["perm_pred"]},
+        },
+    )
+    assert r_save_mw.status_code == 200, r_save_mw.text
+
+    # Invalidate cache to force reload from DB -> old PERM_TRANS remnants must be deleted from DB
+    db_service.invalidate_well_cache()
+    df_db = db_service._get_merged_dataframe_sync(pid, "Well-A")
+    for depth_v, pt_v in zip(df_db["DEPTH"], df_db["PERM_TRANS"], strict=False):
+        dk = round(float(depth_v), 4)
+        if dk in nr_depths:
+            assert pd.isna(pt_v), f"Stale DB PERM_TRANS={pt_v} persisted at {dk}"
+        elif dk in res_depths:
+            assert pd.notna(pt_v) and float(pt_v) > 0
+
+    # 5. Global scope Apply Fits with save=True must also nullify non-reservoir in response, cache, and DB
+    r_glob_apply = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "fit_scope": "global",
+            "equation_type": "power_law",
+            "include_non_reservoir": True,
+            "non_res_phit_cutoff": 0.05,
+            "non_res_vsh_cutoff": vsh_cut,
+            "non_res_perm_cutoff": 0.01,
+            "rock_flag_source": "cutoff_only",
+            "fits": {"global": {"a": 10000.0, "b": 3.0}},
+            "save": True,
+        },
+    )
+    assert r_glob_apply.status_code == 200, r_glob_apply.text
+    db_service.invalidate_well_cache()
+    df_db_glob = db_service._get_merged_dataframe_sync(pid, "Well-A")
+    for depth_v, pt_v in zip(
+        df_db_glob["DEPTH"], df_db_glob["PERM_TRANS"], strict=False
+    ):
+        dk = round(float(depth_v), 4)
+        if dk in nr_depths:
+            assert pd.isna(pt_v), f"Global Apply Fits left DB PERM_TRANS={pt_v} at {dk}"
+        elif dk in res_depths:
+            assert pd.notna(pt_v) and float(pt_v) > 0

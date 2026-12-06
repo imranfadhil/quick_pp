@@ -119,6 +119,93 @@
 		return { r2, r2_adj, rmse, count };
 	}
 
+	function syncActiveWellPermCurves(
+		wnArr: string[],
+		dArr: number[],
+		ptArr: (number | null)[],
+		p10Arr?: (number | null)[] | null,
+		p50Arr?: (number | null)[] | null,
+		p90Arr?: (number | null)[] | null
+	) {
+		const activeWell = workbench.wellId;
+		if (!activeWell) return;
+		const isWellRequested =
+			projectData.selectedWellNames.length === 0 ||
+			projectData.selectedWellNames.length >= projectData.wells.length ||
+			projectData.selectedWellNames.includes(activeWell);
+
+		const idxByDepthKey = new Map<number, number>();
+		const wDepths: number[] = [];
+		const wPt: (number | null)[] = [];
+		const wP10: (number | null)[] = [];
+		const wP50: (number | null)[] = [];
+		const wP90: (number | null)[] = [];
+		const hasCloud = Boolean(p10Arr && p50Arr && p90Arr);
+
+		for (let i = 0; i < wnArr.length; i++) {
+			if (wnArr[i] !== activeWell) continue;
+			const dVal = Number(dArr[i]);
+			if (Number.isFinite(dVal)) {
+				idxByDepthKey.set(Math.round(dVal * 10000), i);
+			}
+			wDepths.push(dArr[i]);
+			wPt.push(ptArr[i] ?? null);
+			if (hasCloud) {
+				wP10.push(p10Arr?.[i] ?? null);
+				wP50.push(p50Arr?.[i] ?? null);
+				wP90.push(p90Arr?.[i] ?? null);
+			}
+		}
+
+		if (!isWellRequested && wDepths.length === 0) return;
+
+		const baseDept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		if (baseDept.length > 0) {
+			const fullDepths: (number | null)[] = [];
+			const fullPt: (number | null)[] = [];
+			const fullP10: (number | null)[] = [];
+			const fullP50: (number | null)[] = [];
+			const fullP90: (number | null)[] = [];
+			for (let i = 0; i < baseDept.length; i++) {
+				const d = baseDept[i];
+				fullDepths.push(Number.isFinite(d) ? d : null);
+				const hitIdx = Number.isFinite(d)
+					? idxByDepthKey.get(Math.round(Number(d) * 10000))
+					: undefined;
+				fullPt.push(hitIdx !== undefined ? (ptArr[hitIdx] ?? null) : null);
+				if (hasCloud) {
+					fullP10.push(hitIdx !== undefined ? (p10Arr?.[hitIdx] ?? null) : null);
+					fullP50.push(hitIdx !== undefined ? (p50Arr?.[hitIdx] ?? null) : null);
+					fullP90.push(hitIdx !== undefined ? (p90Arr?.[hitIdx] ?? null) : null);
+				}
+			}
+			const merged: Record<string, (number | null)[]> = {
+				DEPTH: fullDepths,
+				PERM_TRANS: fullPt
+			};
+			if (hasCloud) {
+				merged.PERM_CLOUD_P10 = fullP10;
+				merged.PERM_CLOUD_P50 = fullP50;
+				merged.PERM_CLOUD_P90 = fullP90;
+			}
+			wellData.mergeComputedCurves(merged);
+			return;
+		}
+
+		if (wDepths.length > 0) {
+			const merged: Record<string, (number | null)[]> = {
+				DEPTH: wDepths,
+				PERM_TRANS: wPt
+			};
+			if (hasCloud && wP50.length === wDepths.length) {
+				merged.PERM_CLOUD_P10 = wP10;
+				merged.PERM_CLOUD_P50 = wP50;
+				merged.PERM_CLOUD_P90 = wP90;
+			}
+			wellData.mergeComputedCurves(merged);
+		}
+	}
+
 	function recomputeR2AndActiveWellPreview(
 		targetKey: string,
 		aVal: number,
@@ -280,9 +367,19 @@
 			const r = res.rock_flags[idx];
 			if (r === 0) return null;
 			if (p === null || p === undefined || !Number.isFinite(p) || p <= 0) return null;
+			const vshVal = logVshArr[idx] ?? null;
+			if (
+				projectData.drtIncludeNonReservoir &&
+				(p < projectData.drtNonResPhitCutoff ||
+					(typeof vshVal === 'number' &&
+						Number.isFinite(vshVal) &&
+						vshVal > projectData.drtNonResVshCutoff))
+			) {
+				return null;
+			}
 			const rowExtra = isMultivariate
 				? {
-						VSHALE: logVshArr[idx] ?? null,
+						VSHALE: vshVal,
 						SWIRR: logSwirrArr[idx] ?? null,
 						DT: logDtArr[idx] ?? null
 					}
@@ -334,22 +431,9 @@
 		};
 		projectData.markMultiWellComputed('perm-transform');
 
-		// Also update active well PERM_TRANS curve on Track 5 in real time
-		if (workbench.wellId && res.well_names) {
-			const wDepths: number[] = [];
-			const wPt: (number | null)[] = [];
-			for (let i = 0; i < res.well_names.length; i++) {
-				if (res.well_names[i] === workbench.wellId) {
-					wDepths.push(res.depths[i]);
-					wPt.push(nextPermPred[i] ?? null);
-				}
-			}
-			if (wDepths.length > 0) {
-				wellData.mergeComputedCurves({
-					DEPTH: wDepths,
-					PERM_TRANS: wPt
-				});
-			}
+		// Also update active well PERM_TRANS curve on Track 6 in real time across the full depth grid
+		if (res.well_names) {
+			syncActiveWellPermCurves(res.well_names, res.depths, nextPermPred);
 		}
 	}
 
@@ -700,25 +784,22 @@
 								: (rtRes.rock_flags?.[i] ?? rtRes.rock_flags_ml?.[i]);
 						if (typeof rfV === 'number' && Number.isFinite(rfV) && rfV >= 0) {
 							rtLookup.set(
-								`${rtRes.well_names[i]}__${Math.round(Number(rtRes.depths[i]) * 100)}`,
+								`${rtRes.well_names[i]}__${Math.round(Number(rtRes.depths[i]) * 10000)}`,
 								Math.round(rfV)
 							);
 						}
 					}
 				}
-				if (
-					!useCutoffOnly &&
-					Array.isArray(rtRes.log_well_names) &&
-					Array.isArray(rtRes.log_depths)
-				) {
+				if (Array.isArray(rtRes.log_well_names) && Array.isArray(rtRes.log_depths)) {
 					for (let i = 0; i < rtRes.log_well_names.length; i++) {
-						const rfV =
-							projectData.drtPropagationMode === 'full_ml'
+						const rfV = useCutoffOnly
+							? (rtRes.log_rock_flags_cutoff?.[i] ?? rtRes.log_rock_flags?.[i])
+							: projectData.drtPropagationMode === 'full_ml'
 								? (rtRes.log_rock_flags_ml?.[i] ?? rtRes.log_rock_flags?.[i])
 								: (rtRes.log_rock_flags?.[i] ?? rtRes.log_rock_flags_ml?.[i]);
 						if (typeof rfV === 'number' && Number.isFinite(rfV) && rfV >= 0) {
 							rtLookup.set(
-								`${rtRes.log_well_names[i]}__${Math.round(Number(rtRes.log_depths[i]) * 100)}`,
+								`${rtRes.log_well_names[i]}__${Math.round(Number(rtRes.log_depths[i]) * 10000)}`,
 								Math.round(rfV)
 							);
 						}
@@ -726,18 +807,42 @@
 				}
 				if (rtLookup.size > 0) {
 					for (let i = 0; i < wnArr.length; i++) {
+						const prevRf = rfArr[i];
 						const hit = rtLookup.get(
-							`${wnArr[i]}__${Math.round(Number(dArr[i]) * 100)}`
+							`${wnArr[i]}__${Math.round(Number(dArr[i]) * 10000)}`
 						);
+						// Never let stale in-memory rockTypingResult undo a backend non-reservoir (DRT 0) gate
 						if (hit !== undefined) {
-							rfArr[i] = hit;
+							if (hit === 0) {
+								rfArr[i] = 0;
+							} else if (!(projectData.drtIncludeNonReservoir && prevRf === 0)) {
+								rfArr[i] = hit;
+							}
 						}
 						const r = rfArr[i];
 						if (r === 0) {
 							ptArr[i] = null;
 							continue;
 						}
+						// Only recompute prediction if the in-memory rock flag actually changed this row's class
+						if (r === prevRf) {
+							continue;
+						}
 						const p = logPhitArr[i];
+						const vshVal = logVshArr[i] ?? null;
+						if (
+							projectData.drtIncludeNonReservoir &&
+							typeof p === 'number' &&
+							Number.isFinite(p) &&
+							(p < projectData.drtNonResPhitCutoff ||
+								(typeof vshVal === 'number' &&
+									Number.isFinite(vshVal) &&
+									vshVal > projectData.drtNonResVshCutoff))
+						) {
+							rfArr[i] = 0;
+							ptArr[i] = null;
+							continue;
+						}
 						const f =
 							activeScope === 'global'
 								? (globalFit ?? Object.values(fitsMap)[0])
@@ -752,15 +857,11 @@
 								p <= projectData.drtNonResPhitCutoff
 							) {
 								ptArr[i] = null;
-							} else if (
-								hit !== undefined ||
-								ptArr[i] === null ||
-								ptArr[i] === undefined
-							) {
+							} else {
 								const rowExtra =
 									activeExtraPreds.length > 0
 										? {
-												VSHALE: logVshArr[i] ?? null,
+												VSHALE: vshVal,
 												SWIRR: logSwirrArr[i] ?? null,
 												DT: logDtArr[i] ?? null
 											}
@@ -779,6 +880,8 @@
 										? Number(kPred.toFixed(6))
 										: null;
 							}
+						} else {
+							ptArr[i] = null;
 						}
 					}
 				}
@@ -831,36 +934,7 @@
 			};
 			projectData.markMultiWellComputed('perm-transform');
 
-			if (workbench.wellId && wnArr.length > 0) {
-				const wDepths: number[] = [];
-				const wPt: (number | null)[] = [];
-				const wP10: (number | null)[] = [];
-				const wP50: (number | null)[] = [];
-				const wP90: (number | null)[] = [];
-				for (let i = 0; i < wnArr.length; i++) {
-					if (wnArr[i] === workbench.wellId) {
-						wDepths.push(dArr[i]);
-						wPt.push(ptArr[i] ?? null);
-						if (p10Arr && p50Arr && p90Arr) {
-							wP10.push(p10Arr[i] ?? null);
-							wP50.push(p50Arr[i] ?? null);
-							wP90.push(p90Arr[i] ?? null);
-						}
-					}
-				}
-				if (wDepths.length > 0) {
-					const merged: Record<string, (number | null)[]> = {
-						DEPTH: wDepths,
-						PERM_TRANS: wPt
-					};
-					if (wP50.length === wDepths.length) {
-						merged.PERM_CLOUD_P10 = wP10;
-						merged.PERM_CLOUD_P50 = wP50;
-						merged.PERM_CLOUD_P90 = wP90;
-					}
-					wellData.mergeComputedCurves(merged);
-				}
-			}
+			syncActiveWellPermCurves(wnArr, dArr, ptArr, p10Arr, p50Arr, p90Arr);
 		} catch (e: any) {
 			projectData.error = e?.message || 'Perm transform error';
 		} finally {
