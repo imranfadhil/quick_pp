@@ -452,7 +452,9 @@ def test_workspace_porosity_auto_routes_pre_hc_rhob_for_continuous_rho_fl(monkey
     monkeypatch.setattr(
         ws_service, "_record_well_model_config", lambda *args, **kwargs: None
     )
-    monkeypatch.setattr(ws_service, "_load_well_hole_sections", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        ws_service, "_load_well_hole_sections", lambda *args, **kwargs: []
+    )
 
     payload_base = {
         "method": "den",
@@ -482,8 +484,12 @@ def test_workspace_porosity_auto_routes_pre_hc_rhob_for_continuous_rho_fl(monkey
     assert body_raw["rho_fl_pre_hc_rerouted"] is False
     assert body_hc["rho_fl_pre_hc_rerouted"] is True
     # Auto-routing ensures continuous PHID matches pre-HC RHOB (no double-correction bias!)
-    np.testing.assert_allclose(body_hc["data"]["PHID"], body_raw["data"]["PHID"], atol=1e-5)
-    np.testing.assert_allclose(body_hc["data"]["RHO_FL"], body_raw["data"]["RHO_FL"], atol=1e-5)
+    np.testing.assert_allclose(
+        body_hc["data"]["PHID"], body_raw["data"]["PHID"], atol=1e-5
+    )
+    np.testing.assert_allclose(
+        body_hc["data"]["RHO_FL"], body_raw["data"]["RHO_FL"], atol=1e-5
+    )
 
 
 def test_phase2_backend_wiring_pef_masking_env_temp_and_sxo_hc(monkeypatch):
@@ -546,7 +552,9 @@ def test_phase2_backend_wiring_pef_masking_env_temp_and_sxo_hc(monkeypatch):
     monkeypatch.setattr(
         ws_service, "_record_well_model_config", lambda *args, **kwargs: None
     )
-    monkeypatch.setattr(ws_service, "_load_well_hole_sections", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        ws_service, "_load_well_hole_sections", lambda *args, **kwargs: []
+    )
 
     hc_res = workspace_hc_correction(
         1,
@@ -590,7 +598,9 @@ def test_phase2_backend_wiring_pef_masking_env_temp_and_sxo_hc(monkeypatch):
     assert np.mean(sat_lin["data"]["TEMP_GRAD"]) > 80.0
 
 
-def test_env_outputs_wire_into_continuous_rho_fluid_sxo_hc_and_multi_mineral_pef(monkeypatch):
+def test_env_outputs_wire_into_continuous_rho_fluid_sxo_hc_and_multi_mineral_pef(
+    monkeypatch,
+):
     """Verify ENV_TEMP_C/RXO_EST/ENV_RMF feed downstream and barite PEF is excluded in multi-mineral."""
     import pandas as pd
 
@@ -626,14 +636,20 @@ def test_env_outputs_wire_into_continuous_rho_fluid_sxo_hc_and_multi_mineral_pef
     # 1. _compute_continuous_rho_fluid picks up RXO_EST + ENV_RMF + ENV_TEMP_C -> Tier 1
     cfg = FluidDensityConfig(mode="iterative_sxo", mud_type="WBM", rt_curve="RT")
     res_rf = _compute_continuous_rho_fluid(
-        df=df, depth=df["DEPTH"], rhob_v=df["RHOB"].to_numpy(), rho_ma=np.full(n, RHO_MA), cfg=cfg
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=df["RHOB"].to_numpy(),
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg,
     )
     assert np.all(res_rf["RHO_FL_TIER"] == RHO_FL_TIER_RXO)
     assert np.all((res_rf["SXO_EST"] > 0.0) & (res_rf["SXO_EST"] <= 1.0))
 
     # 2. workspace_hc_correction supports sxo_flushed_zone using RXO_EST + ENV_RMF
     monkeypatch.setattr(ws_service, "_get_filtered_well_df", lambda *a, **k: df.copy())
-    monkeypatch.setattr(ws_service, "_update_in_memory_well_cache", lambda *a, **k: None)
+    monkeypatch.setattr(
+        ws_service, "_update_in_memory_well_cache", lambda *a, **k: None
+    )
     monkeypatch.setattr(ws_service, "_record_well_model_config", lambda *a, **k: None)
     monkeypatch.setattr(ws_service, "_load_well_hole_sections", lambda *a, **k: [])
 
@@ -698,7 +714,11 @@ def test_continuous_rho_fluid_auto_selects_raw_rxo_and_honors_explicit_none():
         rt_curve="RT",
     )
     res_auto = _compute_continuous_rho_fluid(
-        df=df, depth=df["DEPTH"], rhob_v=df["RHOB"].to_numpy(), rho_ma=np.full(n, RHO_MA), cfg=cfg_auto
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=df["RHOB"].to_numpy(),
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg_auto,
     )
     assert np.all(res_auto["RHO_FL_TIER"] == RHO_FL_TIER_RXO)
 
@@ -710,7 +730,11 @@ def test_continuous_rho_fluid_auto_selects_raw_rxo_and_honors_explicit_none():
         rt_curve="RT",
     )
     res_none = _compute_continuous_rho_fluid(
-        df=df, depth=df["DEPTH"], rhob_v=df["RHOB"].to_numpy(), rho_ma=np.full(n, RHO_MA), cfg=cfg_none
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=df["RHOB"].to_numpy(),
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg_none,
     )
     assert np.all(res_none["RHO_FL_TIER"] == RHO_FL_TIER_SW_FALLBACK)
 
@@ -775,7 +799,9 @@ def test_dynamic_fluid_properties_convert_feet_tvd_to_meters(monkeypatch):
         ws_service, "_get_filtered_well_df", lambda *args, **kwargs: df_m.copy()
     )
     monkeypatch.setattr(
-        ws_service, "_load_well_depth_and_curve_units", lambda *args, **kwargs: ("m", {})
+        ws_service,
+        "_load_well_depth_and_curve_units",
+        lambda *args, **kwargs: ("m", {}),
     )
     res_m = workspace_hc_correction(1, "W-M", req)
 
@@ -783,7 +809,9 @@ def test_dynamic_fluid_properties_convert_feet_tvd_to_meters(monkeypatch):
         ws_service, "_get_filtered_well_df", lambda *args, **kwargs: df_ft.copy()
     )
     monkeypatch.setattr(
-        ws_service, "_load_well_depth_and_curve_units", lambda *args, **kwargs: ("ft", {})
+        ws_service,
+        "_load_well_depth_and_curve_units",
+        lambda *args, **kwargs: ("ft", {}),
     )
     res_ft = workspace_hc_correction(1, "W-FT", req)
 
@@ -798,9 +826,20 @@ def test_dynamic_fluid_properties_convert_feet_tvd_to_meters(monkeypatch):
     assert res_ft["hc_summary"]["corr_angle"] == pytest.approx(
         res_m["hc_summary"]["corr_angle"], abs=1e-4
     )
-    for key in ("TEMP_FL", "PRES_FL", "RHO_W", "RHO_O", "RHO_G", "HI_W", "HI_O", "HI_G"):
+    for key in (
+        "TEMP_FL",
+        "PRES_FL",
+        "RHO_W",
+        "RHO_O",
+        "RHO_G",
+        "HI_W",
+        "HI_O",
+        "HI_G",
+    ):
         np.testing.assert_allclose(res_ft["data"][key], res_m["data"][key], rtol=1e-6)
-        np.testing.assert_allclose(res_ft_neg["data"][key], res_m["data"][key], rtol=1e-6)
+        np.testing.assert_allclose(
+            res_ft_neg["data"][key], res_m["data"][key], rtol=1e-6
+        )
 
     # Same invariance in _compute_continuous_rho_fluid
     cfg = FluidDensityConfig(
@@ -830,3 +869,264 @@ def test_dynamic_fluid_properties_convert_feet_tvd_to_meters(monkeypatch):
     )
     np.testing.assert_allclose(rf_ft["RHO_MF"], rf_m["RHO_MF"], rtol=1e-6)
     np.testing.assert_allclose(rf_ft["RHO_FL"], rf_m["RHO_FL"], rtol=1e-6)
+
+
+def test_resolve_fluid_zone_array_prefixed_contacts_tvdss_vs_md_and_zones():
+    """Prefixed contacts ('[B1 - S2] GOC', '[B1 - S2] OWC / FWL') match cleanly using TVDSS vs TVDSS."""
+    import pandas as pd
+
+    from quick_pp.app.backend.services.workspace import _resolve_fluid_zone_array
+
+    # MD is offset by +90 ft relative to TVDSS (similar to deviated well)
+    tvdss = np.array([4880.0, 4900.0, 4950.0, 5020.0, 5050.0, 5100.0])
+    md = tvdss + 90.0
+    df = pd.DataFrame({"DEPTH": md, "TVDSS": tvdss})
+
+    contacts = [
+        {
+            "name": "[B1 - S2] GOC",
+            "contact_type": "GOC",
+            "depth": 4996.2,  # MD
+            "tvdss": 4906.2,  # TVDSS
+        },
+        {
+            "name": "[B1 - S2] OWC / FWL",
+            "contact_type": "OWC",
+            "depth": 5122.8,  # MD
+            "tvdss": 5032.8,  # TVDSS
+        },
+    ]
+    zones = _resolve_fluid_zone_array(df, df["DEPTH"], contacts)
+    assert list(zones) == ["GAS", "GAS", "OIL", "OIL", "WATER", "WATER"]
+
+    # When contact only has MD (no tvdss), compare MD against MD — never MD against TVDSS!
+    contacts_md_only = [
+        {"name": "B1-S2 GOC", "depth": 4996.2},
+        {"name": "B1-S2 OWC", "depth": 5122.8},
+    ]
+    zones_md = _resolve_fluid_zone_array(df, df["DEPTH"], contacts_md_only)
+    assert list(zones_md) == ["GAS", "GAS", "OIL", "OIL", "WATER", "WATER"]
+
+
+def test_zonal_coupled_mode_forces_tier3_and_passes_rho_w_for_obm():
+    """mode='zonal_coupled' forces Tier 3, and OBM receives real formation brine RHO_W."""
+    import pandas as pd
+
+    from quick_pp.app.backend.schemas.fluid_density import FluidDensityConfig
+    from quick_pp.app.backend.services.workspace import _compute_continuous_rho_fluid
+
+    n = 12
+    tvd = np.linspace(1500.0, 1555.0, n)
+    df = pd.DataFrame(
+        {
+            "DEPTH": tvd,
+            "TVDSS": tvd,
+            "RHOB": np.full(n, 2.25),
+            "RXO": np.full(n, 4.0),
+            "RT": np.where(tvd > 1540.0, 1.0, 25.0),
+        }
+    )
+    contacts = [
+        {"name": "[Z1] GOC", "contact_type": "GOC", "depth": 1520.0, "tvdss": 1520.0},
+        {"name": "[Z1] OWC", "contact_type": "OWC", "depth": 1540.0, "tvdss": 1540.0},
+    ]
+
+    # 1. WBM zonal_coupled must stay strictly on Tier 3 even though RXO and RT exist
+    cfg_zonal = FluidDensityConfig(
+        mode="zonal_coupled",
+        mud_type="WBM",
+        mud_salinity_ppm=30_000.0,
+        rxo_curve="RXO",
+        rt_curve="RT",
+        default_shr_gas=0.25,
+        default_shr_oil=0.15,
+    )
+    res_z = _compute_continuous_rho_fluid(
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=df["RHOB"].to_numpy(),
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg_zonal,
+        contacts=contacts,
+    )
+    assert np.all(res_z["RHO_FL_TIER"] == RHO_FL_TIER_ZONAL)
+    # Above GOC: GAS (Sxo = 0.75); Oil leg: 0.85; Below OWC: WATER (Sxo = 1.0, RHO_FL == RHO_MF)
+    assert res_z["SXO_EST"][0] == pytest.approx(0.75)
+    assert res_z["SXO_EST"][6] == pytest.approx(0.85)
+    assert res_z["SXO_EST"][-1] == pytest.approx(1.0)
+    assert res_z["RHO_FL"][-1] == pytest.approx(res_z["RHO_MF"][-1], abs=1e-6)
+    # Gas zone apparent density must be lower than oil zone apparent density via contact routing
+    assert res_z["RHO_FL"][0] < res_z["RHO_FL"][6] < res_z["RHO_FL"][-1]
+
+    # 2. OBM receives real formation brine density RHO_W (~1.0+ g/cc) so RHO_FL > RHO_MF
+    cfg_obm = FluidDensityConfig(
+        mode="iterative_sxo",
+        mud_type="OBM",
+        obm_filtrate_density=0.80,
+        water_salinity_ppm=100_000.0,
+        rt_curve="RT",
+    )
+    res_obm = _compute_continuous_rho_fluid(
+        df=df,
+        depth=df["DEPTH"],
+        rhob_v=df["RHOB"].to_numpy(),
+        rho_ma=np.full(n, RHO_MA),
+        cfg=cfg_obm,
+        contacts=contacts,
+    )
+    # Below OWC (water leg), Sw is higher and brine (~1.05 g/cc) lifts RHO_FL clearly above OBM filtrate (~0.78 g/cc)
+    assert res_obm["RHO_FL"][-1] > res_obm["RHO_MF"][-1] + 0.05
+
+
+def test_rho_fluid_shale_guard_simandoux_min_sxo_and_non_negative_gas_app():
+    """Verify non-negative RHO_G_APP, shale guard, Simandoux correction, and min_sxo_wbm floor."""
+    from quick_pp.fluid_type import estimate_fluid_properties
+
+    # Shallow/low-pressure gas (15 MPa, 70 C): RHO_G_APP must be floored >= 0.0
+    fl = estimate_fluid_properties(
+        tvd=1500.0,
+        surf_temp=25.0,
+        temp_grad=30.0,
+        surf_pres=0.1013,
+        pres_grad=10.2,
+        gas_gravity=0.65,
+    )
+    assert float(fl["RHO_G_APP"]) >= 0.0
+
+    # Shale guard forces Sxo = 1.0 and RHO_FL = RHO_MF in shale (vshale >= 0.5)
+    n = 10
+    vsh = np.array([0.05] * 5 + [0.75] * 5)
+    res_guard = solve_continuous_rho_fluid_and_phid(
+        rhob=np.full(n, 2.25),
+        rhoma=RHO_MA,
+        tvd=np.full(n, 1500.0),
+        mud_type="WBM",
+        rho_mf=1.0,
+        rho_w=1.02,
+        rho_h_app=0.05,
+        rxo=np.full(n, 30.0),
+        rmf_downhole=np.full(n, 0.05),
+        rt=np.full(n, 60.0),
+        rw_downhole=np.full(n, 0.05),
+        fluid_zone=np.array(["GAS"] * n),
+        vshale=vsh,
+        shale_vsh_cutoff=0.50,
+        min_sxo_wbm=0.40,
+    )
+    # Clean gas sand respects min_sxo_wbm floor (no unphysical drop to 0.15-0.20)
+    assert np.all(res_guard["SXO_EST"][:5] >= 0.40 - 1e-9)
+    assert np.all(res_guard["RHO_FL"][:5] >= 0.40 * 1.0 + 0.60 * 0.05 - 1e-6)
+    # Shale interval is guarded to clay-bound/filtrate density
+    assert np.allclose(res_guard["SXO_EST"][5:], 1.0, atol=1e-6)
+    assert np.allclose(res_guard["RHO_FL"][5:], 1.0, atol=1e-6)
+
+    # Simandoux shaly-sand conductivity (rsh=2.0) in a shaly oil sand (vsh=0.35)
+    res_archie = solve_continuous_rho_fluid_and_phid(
+        rhob=np.full(4, 2.30),
+        rhoma=RHO_MA,
+        tvd=np.full(4, 2000.0),
+        mud_type="WBM",
+        rho_mf=1.0,
+        rho_w=1.02,
+        rho_h_app=0.65,
+        rxo=np.full(4, 5.0),
+        rmf_downhole=np.full(4, 0.10),
+        rt=np.full(4, 10.0),
+        rw_downhole=np.full(4, 0.05),
+        fluid_zone=np.array(["OIL"] * 4),
+        vshale=np.full(4, 0.35),
+        rsh=None,
+    )
+    res_sim = solve_continuous_rho_fluid_and_phid(
+        rhob=np.full(4, 2.30),
+        rhoma=RHO_MA,
+        tvd=np.full(4, 2000.0),
+        mud_type="WBM",
+        rho_mf=1.0,
+        rho_w=1.02,
+        rho_h_app=0.65,
+        rxo=np.full(4, 5.0),
+        rmf_downhole=np.full(4, 0.10),
+        rt=np.full(4, 10.0),
+        rw_downhole=np.full(4, 0.05),
+        fluid_zone=np.array(["OIL"] * 4),
+        vshale=np.full(4, 0.35),
+        rsh=2.0,
+    )
+    # Clay conductivity accounts for part of measured conductivity, lowering apparent Sw/Sxo
+    assert np.all(res_sim["SXO_EST"] < res_archie["SXO_EST"])
+
+
+def test_porosity_comparison_honors_hole_sections_during_isolated_evaluation(
+    monkeypatch,
+):
+    """workspace_porosity_comparison must still load Hole Sections instead of dropping them in _IsolatedEvaluation."""
+    import pandas as pd
+
+    from quick_pp.app.backend.services import workspace as ws_service
+    from quick_pp.app.backend.services.workspace import (
+        WorkspacePorosityRequest,
+        workspace_porosity_comparison,
+    )
+
+    depths = np.linspace(1000.0, 2000.0, 11)
+    df = pd.DataFrame(
+        {
+            "DEPTH": depths,
+            "TVD": depths,
+            "GR": np.full(11, 25.0),
+            "NPHI": np.full(11, 0.20),
+            "RHOB": np.full(11, 2.30),
+            "RT": np.full(11, 15.0),
+            "VSAND": np.full(11, 0.9),
+            "VSILT": np.full(11, 0.05),
+            "VCLAY": np.full(11, 0.05),
+        }
+    )
+    monkeypatch.setattr(
+        ws_service, "_get_filtered_well_df", lambda *args, **kwargs: df.copy()
+    )
+    monkeypatch.setitem(
+        ws_service._ephemeral_well_configs,
+        (999, "Well-HS-Iso"),
+        {
+            "hole_sections": [
+                {
+                    "top": 900.0,
+                    "bottom": 1500.0,
+                    "mud_type": "WBM",
+                    "mud_salinity": 50_000.0,
+                },
+                {
+                    "top": 1500.1,
+                    "bottom": 2100.0,
+                    "mud_type": "OBM",
+                    "filtrate_density": 0.80,
+                },
+            ]
+        },
+    )
+
+    body = workspace_porosity_comparison(
+        999,
+        "Well-HS-Iso",
+        WorkspacePorosityRequest(
+            method="den",
+            lithology_model="ssc",
+            fluid_density={
+                "mode": "zonal_coupled",
+                "use_hole_sections": True,
+                "mud_type": "WBM",
+                "mud_salinity_ppm": 30_000.0,
+            },
+            confidence_weighting=False,
+            use_env_corrected=False,
+            save=False,
+        ),
+    )
+    rho_mf = body["rho_fl_diagnostics"]["RHO_MF"]
+    # Upper section WBM (> 0.98 g/cc) vs lower section OBM (< 0.85 g/cc) must both be reflected!
+    assert rho_mf[0] > 0.98
+    assert rho_mf[-1] < 0.85
+    # avg_weighted should also differ from static 1.0 in the lower OBM section
+    assert body["curves"]["avg_weighted"][-1] < body["curves"]["avg_weighted"][0]

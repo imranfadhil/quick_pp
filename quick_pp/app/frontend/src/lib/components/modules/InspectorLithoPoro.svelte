@@ -934,7 +934,7 @@
 						dry_silt_point: [lp.drySiltNphi, lp.drySiltRhob],
 						dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
 						fluid_point: [lp.fluidNphi, lp.fluidRhob],
-						fluid_density: fluidDensityParameters(lp),
+						fluid_density: fluidDensityParameters(lp, workbench.saturationParams),
 						silt_line_angle: lp.siltLineAngle,
 						gr_clean: lp.grClean,
 						gr_clay: lp.grClay,

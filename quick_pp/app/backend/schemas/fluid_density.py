@@ -92,6 +92,23 @@ class FluidDensityConfig(BaseModel):
     default_shr_oil: float = Field(
         default=0.15, ge=0.0, le=1.0, description="Tier 3 residual oil saturation."
     )
+    shale_vsh_cutoff: float = Field(
+        default=0.50,
+        ge=0.1,
+        le=1.0,
+        description="Shale volume threshold above which RHO_FL is guarded to clay-bound/formation brine.",
+    )
+    rsh: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description="Optional shale resistivity (ohm.m) for Simandoux shaly-sand Sxo/Sw correction.",
+    )
+    min_sxo_wbm: Optional[float] = Field(
+        default=0.35,
+        ge=0.05,
+        le=0.95,
+        description="Physical lower bound on WBM flushed-zone water saturation (prevents unphysical RHO_FL drops from noisy Rxo/Rmf).",
+    )
     temp_grad: float = Field(
         default=30.0, ge=5.0, le=100.0, description="Temperature gradient (degC/km)."
     )

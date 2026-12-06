@@ -52,9 +52,30 @@
 	let hiddenTraces = $state<Record<string, boolean>>({});
 	const stale = $derived(result !== null && wellData.porosityComparisonKey !== comparisonKey('porosity'));
 	const unsupported = $derived(workbench.lithoParams.model === 'vsh_bulk' || workbench.useBrushedCalculationFilter);
-	const core = $derived(wellData.coreComparison.rows
-		.filter((row) => row.CPORE !== null)
-		.map((row) => ({ depth: wellData.deptCurve[row.logIndex], porosity: row.CPORE! })));
+	const core = $derived(
+		wellData.coreComparison.rows
+			.filter((row) => row.CPORE !== null)
+			.map((row) => ({
+				depth: row.PLUG_DEPTH ?? wellData.deptCurve[row.logIndex],
+				logDepth: wellData.deptCurve[row.logIndex],
+				porosity: row.CPORE!,
+				sample: row.SAMPLE,
+				shiftM: row.SHIFT_M,
+				overburdenCorrected: row.OVERBURDEN_CORRECTED
+			}))
+	);
+	const coreStatus = $derived.by(() => {
+		if (core.length === 0) return null;
+		const shifted =
+			wellData.coreShiftApplied ||
+			wellData.coreShiftDirty ||
+			core.some((c) => Math.abs(c.shiftM) > 1e-3);
+		const overburden =
+			Boolean(workbench.scalParams.core_corrected) ||
+			Boolean(wellData.config?.core_corrected) ||
+			core.some((c) => c.overburdenCorrected);
+		return { shifted, overburden };
+	});
 
 	const coalDepthSet = $derived.by(() => {
 		const coalFlag = wellData.curves['COAL_FLAG'] ?? [];
@@ -187,6 +208,25 @@
 		const diagnostics = result.rho_fl_diagnostics ?? {};
 		const rhoFlX = maskSeries(diagnostics['RHO_FL'], 0.1, 2.0);
 		const rhoMfX = maskSeries(diagnostics['RHO_MF'], 0.1, 2.0);
+		const sxoEstRaw = diagnostics['SXO_EST'] ?? [];
+		const tierRaw = diagnostics['RHO_FL_TIER'] ?? [];
+		const rhoFlHoverMeta = depth.map((_, i) => {
+			const sxoVal = sxoEstRaw[i];
+			const tVal = tierRaw[i];
+			const sxoTxt =
+				typeof sxoVal === 'number' && Number.isFinite(sxoVal)
+					? `${(sxoVal * 100).toFixed(1)}%`
+					: '—';
+			const tierTxt =
+				tVal === 1
+					? 'Tier 1 (Rxo)'
+					: tVal === 2
+						? 'Tier 2 (Sw^c)'
+						: tVal === 3
+							? 'Tier 3 (Zonal)'
+							: '—';
+			return [sxoTxt, tierTxt];
+		});
 		const rhoFlFinite = finiteNums(rhoFlX);
 		const rhoMfFinite = finiteNums(rhoMfX);
 		const hasFluidTrack = rhoFlFinite.length > 0 || rhoMfFinite.length > 0;
@@ -220,9 +260,10 @@
 					yaxis: 'y',
 					x: rhoFlX,
 					y: depth,
+					customdata: rhoFlHoverMeta,
 					connectgaps: false,
 					line: { color: PETRO_COLORS.rhoFl, width: 1.6, dash: '6px,3px' },
-					hovertemplate: `Depth: %{y:.2f} ${unit}<br>RHO_FL: %{x:.3f} g/cc<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${unit}<br>RHO_FL: %{x:.3f} g/cc<br>Sxo: %{customdata[0]} | %{customdata[1]}<extra></extra>`
 				});
 			}
 			if (rhoMfFinite.length > 0) {
@@ -400,9 +441,14 @@
 			});
 		}
 
-		const availableDepths = new Set(depthM);
+		const minResultDepth = depthM.length > 0 ? depthM[0] : Infinity;
+		const maxResultDepth = depthM.length > 0 ? depthM[depthM.length - 1] : -Infinity;
 		const matched = core.filter(
-			(sample) => availableDepths.has(sample.depth) && !coalDepthSet.has(sample.depth)
+			(sample) =>
+				sample.depth >= minResultDepth - 0.5 &&
+				sample.depth <= maxResultDepth + 0.5 &&
+				!coalDepthSet.has(sample.logDepth) &&
+				!coalDepthSet.has(sample.depth)
 		);
 		if (matched.length > 0) {
 			traces.push({
@@ -413,13 +459,20 @@
 				yaxis: 'y',
 				x: matched.map((sample) => sample.porosity),
 				y: matched.map((sample) => depthFromMeters(sample.depth, unit)),
+				customdata: matched.map((sample) => [
+					sample.sample,
+					sample.overburdenCorrected ? 'Overburden-corrected' : 'Ambient',
+					Math.abs(sample.shiftM) > 1e-3
+						? `Shift ${sample.shiftM >= 0 ? '+' : ''}${depthFromMeters(sample.shiftM, unit).toFixed(2)} ${unit}`
+						: 'Unshifted'
+				]),
 				marker: {
 					color: '#0f172a',
 					symbol: 'circle',
 					size: 6.5,
 					line: { color: '#ffffff', width: 0.6 }
 				},
-				hovertemplate: `Depth: %{y:.2f} ${unit}<br>CPORE: %{x:.3f} v/v<extra></extra>`
+				hovertemplate: `Depth: %{y:.2f} ${unit} (%{customdata[0]})<br>CPORE: %{x:.3f} v/v<br>%{customdata[1]} • %{customdata[2]}<extra></extra>`
 			});
 		}
 
@@ -563,8 +616,33 @@
 </script>
 
 <div class="flex h-full flex-col overflow-auto bg-[var(--bg-surface)] p-2 text-xs">
-	<strong>Porosity methods vs core</strong>
-	<p class="my-1 text-[10px] text-[var(--text-secondary)]">Read-only results from the latest lithology and porosity run; active PHIT is not changed.</p>
+	<div class="flex flex-wrap items-center justify-between gap-1">
+		<strong>Porosity methods vs core</strong>
+		{#if coreStatus}
+			<span class="mono-num flex items-center gap-1 text-[9.5px]">
+				<span
+					class="rounded-2xs border px-1 py-0.5 font-medium {coreStatus.shifted
+						? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+						: 'border-slate-200 bg-slate-50 text-slate-600'}"
+				>
+					{coreStatus.shifted ? 'Depth-matched' : 'Unshifted'}
+				</span>
+				<span
+					class="rounded-2xs border px-1 py-0.5 font-medium {coreStatus.overburden
+						? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+						: 'border-amber-200 bg-amber-50 text-amber-800'}"
+				>
+					{coreStatus.overburden ? 'Overburden-corr' : 'Ambient CPORE'}
+				</span>
+			</span>
+		{/if}
+	</div>
+	<p class="my-1 text-[10px] text-[var(--text-secondary)]">
+		Read-only results from the latest lithology and porosity run; active PHIT is not changed.
+		{#if result?.rho_fl_pre_hc_rerouted}
+			<span class="text-blue-700">RHO_FL auto-routed to pre-HC RHOB.</span>
+		{/if}
+	</p>
 	{#if workbench.lithoParams.model === 'vsh_bulk'}
 		<p class="text-amber-700">Comparison is not available for bulk shale.</p>
 	{:else if workbench.useBrushedCalculationFilter}
@@ -682,8 +760,9 @@
 			<p class="text-[10px] text-amber-700">{method.label}: {result.errors[method.key]}</p>
 		{/each}
 		<p class="mt-1 text-[10px] text-[var(--text-secondary)]">
-			* Active method. Core markers are shown at their matched log depths (nearest sample within 0.5 m).
-			Coal intervals are excluded from plot tracks; metrics exclude flagged coal and badhole samples; bias = PHIT − CPORE.
+			* Active method. Core markers reflect depth-matched &amp; overburden-corrected plugs when applied
+			(interpolated onto log depths within 0.5 m). Coal intervals are excluded from plot tracks;
+			metrics exclude flagged coal and badhole samples; bias = PHIT − CPORE.
 		</p>
 	{/if}
 </div>

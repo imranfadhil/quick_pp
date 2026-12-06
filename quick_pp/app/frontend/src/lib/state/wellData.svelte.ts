@@ -1017,61 +1017,12 @@ class WellDataState {
 			return val;
 		};
 
-		// Map core samples to their closest log depth index (within 0.5m) using O(log N) binary search
-		const sampleByIdx = new Map<
-			number,
-			{
-				sample_name: string;
-				cpore: number | null;
-				cperm: number | null;
-				plug_depth: number;
-				raw_depth: number;
-			}
-		>();
-		if (this.coreSamples.length > 0 && dept.length > 0) {
-			for (let sIdx = 0; sIdx < this.coreSamples.length; sIdx++) {
-				const s = this.coreSamples[sIdx];
-				const sd = Number(s.depth ?? s.DEPTH);
-				if (!Number.isFinite(sd)) continue;
-				const rawD = Number.isFinite(Number(s.raw_depth)) ? Number(s.raw_depth) : sd;
-				const sp = normPoro(Number(s.porosity ?? s.CPORE ?? s.poro));
-				const sk = normPerm(Number(s.permeability ?? s.CPERM ?? s.perm));
-				if (sp === null && sk === null) continue;
-
-				// O(log N) binary search for closest log depth index on dept
-				let lo = 0;
-				let hi = dept.length - 1;
-				while (lo < hi) {
-					const mid = (lo + hi) >> 1;
-					if (dept[mid] < sd) lo = mid + 1;
-					else hi = mid;
-				}
-				if (lo > 0 && Math.abs(dept[lo - 1] - sd) < Math.abs(dept[lo] - sd)) {
-					lo = lo - 1;
-				}
-				const bestIdx = Math.abs(dept[lo] - sd) <= 0.5 ? lo : -1;
-				if (bestIdx >= 0 && visibleSet.has(bestIdx)) {
-					const existing = sampleByIdx.get(bestIdx);
-					if (
-						!existing ||
-						Math.abs(dept[bestIdx] - sd) < Math.abs(dept[bestIdx] - existing.plug_depth)
-					) {
-						sampleByIdx.set(bestIdx, {
-							sample_name: String(s.sample_name ?? s.Sample ?? `Plug-${sIdx + 1}`),
-							cpore: sp,
-							cperm: sk,
-							plug_depth: sd,
-							raw_depth: rawD
-						});
-					}
-				}
-			}
-		}
-
 		const rows: Array<{
 			DEPTH: number;
+			PLUG_DEPTH: number;
 			RAW_DEPTH: number;
 			SHIFT_M: number;
+			OVERBURDEN_CORRECTED: boolean;
 			SAMPLE: string;
 			ZONE: string;
 			CPORE: number | null;
@@ -1092,17 +1043,15 @@ class WellDataState {
 			logIndex: number;
 		}> = [];
 
-		let autoSampleCounter = 1;
-		for (const idx of indices) {
-			const d = dept[idx];
-			if (!Number.isFinite(d)) continue;
-			if (Number.isFinite(vcoalArr[idx]) && vcoalArr[idx] >= 0.5) continue;
-
-			const matchedPlug = sampleByIdx.get(idx);
-			const cp = normPoro(cporeArr[idx]) ?? matchedPlug?.cpore ?? null;
-			const ck = normPerm(cpermArr[idx]) ?? matchedPlug?.cperm ?? null;
-			if (cp === null && ck === null) continue;
-
+		const buildRow = (
+			idx: number,
+			plugDepth: number,
+			rawD: number,
+			sampleName: string,
+			cp: number | null,
+			ck: number | null,
+			overburdenCorrected: boolean
+		) => {
 			const phieVal =
 				typeof phieArr[idx] === 'number' &&
 				Number.isFinite(phieArr[idx]) &&
@@ -1132,18 +1081,16 @@ class WellDataState {
 				ck !== null && permVal !== null ? Math.log10(permVal) - Math.log10(ck) : null;
 			const absLog10ErrPerm = log10ErrPerm !== null ? Math.abs(log10ErrPerm) : null;
 			const factorPerm = ck !== null && permVal !== null ? permVal / ck : null;
-
-			const rawD = matchedPlug?.raw_depth ?? d;
-			const shiftM = matchedPlug
-				? Number((matchedPlug.plug_depth - matchedPlug.raw_depth).toFixed(3))
-				: 0;
+			const shiftM = Number((plugDepth - rawD).toFixed(3));
 
 			rows.push({
-				DEPTH: Number(d.toFixed(2)),
+				DEPTH: Number(plugDepth.toFixed(2)),
+				PLUG_DEPTH: plugDepth,
 				RAW_DEPTH: Number(rawD.toFixed(2)),
 				SHIFT_M: shiftM,
-				SAMPLE: matchedPlug?.sample_name ?? `C-${autoSampleCounter++}`,
-				ZONE: resolveZone(idx, d),
+				OVERBURDEN_CORRECTED: overburdenCorrected,
+				SAMPLE: sampleName,
+				ZONE: resolveZone(idx, plugDepth),
 				CPORE: cp,
 				PHIE: phieVal,
 				ERR_PHIE: errPhie,
@@ -1161,6 +1108,76 @@ class WellDataState {
 				FACTOR_PERM: factorPerm,
 				logIndex: idx
 			});
+		};
+
+		const cfgOverburden = Boolean(this.config?.core_corrected);
+
+		// Prefer discrete coreSamples as the SSOT when present (exact depth-matched &
+		// overburden-corrected plug records, avoiding stale log-grid CPORE overrides).
+		if (this.coreSamples.length > 0 && dept.length > 0) {
+			const sortedPlugs = this.coreSamples
+				.map((s, sIdx) => ({ s, sIdx, sd: Number(s.depth ?? s.DEPTH) }))
+				.filter((item) => Number.isFinite(item.sd))
+				.sort((a, b) => a.sd - b.sd);
+
+			for (const { s, sIdx, sd } of sortedPlugs) {
+				const sp = normPoro(Number(s.porosity ?? s.CPORE ?? s.poro));
+				const sk = normPerm(Number(s.permeability ?? s.CPERM ?? s.perm));
+				if (sp === null && sk === null) continue;
+
+				// O(log N) binary search for closest log depth index on dept (within 0.5 m)
+				let lo = 0;
+				let hi = dept.length - 1;
+				while (lo < hi) {
+					const mid = (lo + hi) >> 1;
+					if (dept[mid] < sd) lo = mid + 1;
+					else hi = mid;
+				}
+				if (lo > 0 && Math.abs(dept[lo - 1] - sd) < Math.abs(dept[lo] - sd)) {
+					lo = lo - 1;
+				}
+				const bestIdx = Math.abs(dept[lo] - sd) <= 0.5 ? lo : -1;
+				if (bestIdx < 0 || !visibleSet.has(bestIdx)) continue;
+				if (Number.isFinite(vcoalArr[bestIdx]) && vcoalArr[bestIdx] >= 0.5) continue;
+
+				const rawD = Number.isFinite(Number(s.raw_depth)) ? Number(s.raw_depth) : sd;
+				const obCorr = Boolean(
+					s.porosity_res != null ||
+						s.porosity_amb != null ||
+						s.CPORE_AMB != null ||
+						cfgOverburden
+				);
+				buildRow(
+					bestIdx,
+					sd,
+					rawD,
+					String(s.sample_name ?? s.Sample ?? `Plug-${sIdx + 1}`),
+					sp,
+					sk,
+					obCorr
+				);
+			}
+		} else {
+			let autoSampleCounter = 1;
+			for (const idx of indices) {
+				const d = dept[idx];
+				if (!Number.isFinite(d)) continue;
+				if (Number.isFinite(vcoalArr[idx]) && vcoalArr[idx] >= 0.5) continue;
+
+				const cp = normPoro(cporeArr[idx]);
+				const ck = normPerm(cpermArr[idx]);
+				if (cp === null && ck === null) continue;
+
+				buildRow(
+					idx,
+					d,
+					d,
+					`C-${autoSampleCounter++}`,
+					cp,
+					ck,
+					Boolean(this.curves['CPORE_AMB'] || cfgOverburden)
+				);
+			}
 		}
 
 		// Compute Porosity (PHIE vs CPORE and PHIT vs CPORE) error stats
@@ -4303,15 +4320,52 @@ class WellDataState {
 	 */
 	private baseCorePlugs = $derived.by(() => {
 		if (this.originalCoreSamples.length > 0) {
+			const liveByName = new Map<string, Record<string, any>>();
+			for (const ls of this.coreSamples) {
+				const ln = String(ls.sample_name ?? ls.Sample ?? '').trim();
+				if (ln) liveByName.set(ln, ls);
+			}
 			return this.originalCoreSamples
 				.map((s, i) => {
 					const rd = Number(s.raw_depth ?? s.depth ?? s.DEPTH);
 					if (!Number.isFinite(rd)) return null;
 					const savedD = Number(s.depth ?? s.DEPTH ?? rd);
-					const pRaw = Number(s.porosity ?? s.CPORE ?? s.poro);
-					const kRaw = Number(s.permeability ?? s.CPERM ?? s.perm);
+					const sName = String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`);
+					const liveAtIdx = this.coreSamples[i];
+					const liveMatch =
+						liveAtIdx &&
+						String(liveAtIdx.sample_name ?? liveAtIdx.Sample ?? `Plug-${i + 1}`) === sName
+							? liveAtIdx
+							: liveByName.get(sName.trim());
+					// Preserve live SCAL overburden/Klinkenberg values across depth shifts
+					// so depth-shifting after an unsaved SCAL preview never reverts to ambient.
+					const mergedExtra: Record<string, any> = liveMatch
+						? {
+								...s,
+								porosity: liveMatch.porosity ?? s.porosity,
+								permeability: liveMatch.permeability ?? s.permeability,
+								perm: liveMatch.perm ?? s.perm,
+								...(liveMatch.porosity_amb !== undefined
+									? { porosity_amb: liveMatch.porosity_amb }
+									: {}),
+								...(liveMatch.porosity_res !== undefined
+									? { porosity_res: liveMatch.porosity_res }
+									: {}),
+								...(liveMatch.perm_air !== undefined
+									? { perm_air: liveMatch.perm_air }
+									: {}),
+								...(liveMatch.perm_liquid !== undefined
+									? { perm_liquid: liveMatch.perm_liquid }
+									: {}),
+								...(liveMatch.remark !== undefined ? { remark: liveMatch.remark } : {})
+							}
+						: s;
+					const pRaw = Number(mergedExtra.porosity ?? mergedExtra.CPORE ?? mergedExtra.poro);
+					const kRaw = Number(
+						mergedExtra.permeability ?? mergedExtra.CPERM ?? mergedExtra.perm
+					);
 					return {
-						sample_name: String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`),
+						sample_name: sName,
 						raw_depth: rd,
 						saved_depth: Number.isFinite(savedD) ? savedD : rd,
 						porosity:
@@ -4321,7 +4375,7 @@ class WellDataState {
 									: pRaw
 								: null,
 						permeability: Number.isFinite(kRaw) && kRaw > 0 ? kRaw : null,
-						extra: s
+						extra: mergedExtra
 					};
 				})
 				.filter((x): x is NonNullable<typeof x> => x !== null);

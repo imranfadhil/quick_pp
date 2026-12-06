@@ -764,6 +764,11 @@ def solve_continuous_rho_fluid_and_phid(
     flush_exponent: float = 0.2,
     default_shr_gas: float = DEFAULT_SHR_GAS,
     default_shr_oil: float = DEFAULT_SHR_OIL,
+    vshale: np.ndarray | None = None,
+    shale_vsh_cutoff: float = 0.50,
+    rsh: float | None = None,
+    min_sxo_wbm: float | None = None,
+    force_tier: int | None = None,
     max_iter: int = 8,
     tol: float = 1e-4,
 ) -> dict[str, np.ndarray]:
@@ -849,6 +854,20 @@ def solve_continuous_rho_fluid_and_phid(
     if badhole.size != n_samples:
         badhole = np.broadcast_to(badhole, (n_samples,)).astype(bool)
 
+    if vshale is not None:
+        vsh_arr = np.clip(_as_float_array(vshale, n_samples, 0.0), 0.0, 1.0)
+        vsh_arr = np.where(np.isfinite(vsh_arr), vsh_arr, 0.0)
+        is_shale = vsh_arr >= float(shale_vsh_cutoff)
+    else:
+        vsh_arr = None
+        is_shale = np.zeros(n_samples, dtype=bool)
+    use_simandoux = (
+        vsh_arr is not None
+        and rsh is not None
+        and np.isfinite(float(rsh))
+        and float(rsh) > 0.0
+    )
+
     def _finite_positive(arr: np.ndarray | None) -> np.ndarray:
         if arr is None:
             return np.zeros(n_samples, dtype=bool)
@@ -862,8 +881,12 @@ def solve_continuous_rho_fluid_and_phid(
     rmf_ok = _finite_positive(rmf_downhole)
     rw_ok = _finite_positive(rw_downhole)
 
-    has_rxo = rxo_ok & rmf_ok & (~badhole)
-    has_rt = rt_ok & rw_ok
+    if force_tier == RHO_FL_TIER_ZONAL:
+        has_rxo = np.zeros(n_samples, dtype=bool)
+        has_rt = np.zeros(n_samples, dtype=bool)
+    else:
+        has_rxo = rxo_ok & rmf_ok & (~badhole)
+        has_rt = rt_ok & rw_ok
 
     tier_used = np.full(n_samples, RHO_FL_TIER_ZONAL, dtype=int)
     tier_used[has_rt] = RHO_FL_TIER_SW_FALLBACK
@@ -882,6 +905,23 @@ def solve_continuous_rho_fluid_and_phid(
         np.where(zone == "OIL", float(default_shr_oil), 0.0),
     )
     sxo_t3 = np.clip(1.0 - shr_zonal, 0.0, 1.0)
+    is_gas_zone = zone == "GAS"
+
+    def _solve_water_sat(
+        r_meas: np.ndarray, r_fluid: np.ndarray, phi_m_arr: np.ndarray
+    ) -> np.ndarray:
+        r_safe = np.maximum(r_meas, 0.01)
+        if use_simandoux and vsh_arr is not None:
+            # Simandoux: 1/R = (phi^m / (a*Rfl)) * S^2 + (Vsh / Rsh) * S
+            # For n != 2, rescale the Simandoux quadratic estimate via (S_sim)^(2/n).
+            c_clean = phi_m_arr / np.maximum(a * r_fluid, 1e-6)
+            b_sh = vsh_arr / float(rsh)
+            disc = np.maximum(b_sh**2 + 4.0 * c_clean / r_safe, 0.0)
+            s_quad = (-b_sh + np.sqrt(disc)) / np.maximum(2.0 * c_clean, 1e-9)
+            if abs(float(n) - 2.0) > 1e-6:
+                return np.maximum(s_quad, 1e-6) ** (2.0 / float(n))
+            return s_quad
+        return ((a * r_fluid) / (phi_m_arr * r_safe)) ** (1.0 / n)
 
     # Initialization (k = 0)
     rho_fl = rho_mf_arr.copy()
@@ -901,7 +941,7 @@ def solve_continuous_rho_fluid_and_phid(
             sw = np.where(
                 has_rt,
                 np.clip(
-                    ((a * rw_arr) / (phi_m * np.maximum(rt_arr, 0.01))) ** (1.0 / n),
+                    _solve_water_sat(rt_arr, rw_arr, phi_m),
                     0.02,
                     1.0,
                 ),
@@ -909,24 +949,38 @@ def solve_continuous_rho_fluid_and_phid(
             )
 
             if is_obm:
-                # OBM/SBM: capillary-bound brine + OBM filtrate / residual HC.
+                # OBM/SBM: capillary-bound brine + OBM filtrate (+ residual gas in gas zones).
+                # In water zones without Rt, formation brine dominates (~0.85) rather than 85% filtrate.
                 sxo = np.where(
                     has_rt,
                     sw,
-                    np.where(is_water_zone, 0.15, 0.10),
+                    np.where(is_water_zone, 0.85, 0.15),
                 )
-                rho_fl = sxo * rho_w_arr + (1.0 - sxo) * rho_mf_arr
+                sxo = np.where(is_shale, 1.0, sxo)
+                # In gas zones, allow partial residual gas saturation alongside OBM filtrate.
+                sgr_obm = np.where(
+                    is_gas_zone & (~is_shale) & (rho_h_arr < rho_mf_arr),
+                    np.minimum(
+                        0.5 * float(default_shr_gas), np.maximum(0.0, 1.0 - sxo)
+                    ),
+                    0.0,
+                )
+                s_obm_filt = np.maximum(0.0, 1.0 - sxo - sgr_obm)
+                rho_fl = sxo * rho_w_arr + sgr_obm * rho_h_arr + s_obm_filt * rho_mf_arr
             else:
                 sxo_t2 = np.clip(sw**flush_exponent, sw, 1.0)
                 # The spec clips Tier 1 Sxo to [Sw, 1]. When Rt is unavailable Sw is
                 # undefined, so fall back to the zonal residual saturation as the
                 # lower bound instead of forcing Sxo = 1.
                 sxo_lower = np.where(has_rt, sw, sxo_t3)
+                if min_sxo_wbm is not None and np.isfinite(float(min_sxo_wbm)):
+                    sxo_lower = np.maximum(
+                        sxo_lower, float(np.clip(min_sxo_wbm, 0.0, 1.0))
+                    )
                 sxo_t1 = np.where(
                     has_rxo,
                     np.clip(
-                        ((a * rmf_arr) / (phi_m * np.maximum(rxo_arr, 0.01)))
-                        ** (1.0 / n),
+                        _solve_water_sat(rxo_arr, rmf_arr, phi_m),
                         sxo_lower,
                         1.0,
                     ),
@@ -937,7 +991,9 @@ def solve_continuous_rho_fluid_and_phid(
                     sxo_t1,
                     np.where(tier_used == RHO_FL_TIER_SW_FALLBACK, sxo_t2, sxo_t3),
                 )
-                sxo = np.where(is_water_zone, 1.0, sxo)
+                if min_sxo_wbm is not None and np.isfinite(float(min_sxo_wbm)):
+                    sxo = np.maximum(sxo, float(np.clip(min_sxo_wbm, 0.0, 1.0)))
+                sxo = np.where(is_water_zone | is_shale, 1.0, sxo)
                 rho_fl = sxo * rho_mf_arr + (1.0 - sxo) * rho_h_arr
 
             phid = np.clip(
@@ -984,6 +1040,11 @@ def estimate_continuous_rho_fluid(
     flush_exponent: float = 0.2,
     default_shr_gas: float = DEFAULT_SHR_GAS,
     default_shr_oil: float = DEFAULT_SHR_OIL,
+    vshale: np.ndarray | None = None,
+    shale_vsh_cutoff: float = 0.50,
+    rsh: float | None = None,
+    min_sxo_wbm: float | None = None,
+    force_tier: int | None = None,
     max_iter: int = 8,
     tol: float = 1e-4,
 ) -> dict[str, np.ndarray]:
@@ -1062,7 +1123,10 @@ def estimate_continuous_rho_fluid(
         rho_mf_arr = np.where(np.isfinite(mf_ovr) & (mf_ovr > 0), mf_ovr, rho_mf_arr)
 
     if rho_w is None:
-        rho_w_arr = rho_mf_arr
+        if mud in ("OBM", "SBM"):
+            rho_w_arr = brine_density(temp_arr, pres_arr, 30_000.0)
+        else:
+            rho_w_arr = rho_mf_arr
     else:
         rho_w_arr = _as_float_array(rho_w, n_samples, 1.02)
 
@@ -1086,6 +1150,11 @@ def estimate_continuous_rho_fluid(
         flush_exponent=flush_exponent,
         default_shr_gas=default_shr_gas,
         default_shr_oil=default_shr_oil,
+        vshale=vshale,
+        shale_vsh_cutoff=shale_vsh_cutoff,
+        rsh=rsh,
+        min_sxo_wbm=min_sxo_wbm,
+        force_tier=force_tier,
         max_iter=max_iter,
         tol=tol,
     )

@@ -717,34 +717,49 @@ def _resolve_fluid_zone_array(
 ) -> np.ndarray:
     """Classify each depth sample as 'GAS', 'OIL', or 'WATER' from fluid contacts.
 
-    Contacts are interpreted as TVDSS depths and mapped onto the sample depths via
-    the well's TVDSS curve when available, otherwise the depths are used directly.
-    Samples above the shallowest hydrocarbon contact are gas, samples between the
-    gas and water contacts are oil, and samples below the deepest water contact are
-    water. When no usable contacts exist every sample is left unclassified ('').
+    Matches contacts by ``contact_type``, ``type``, or ``name`` (handling
+    prefixed/compound labels such as ``"[B1 - S2] GOC"`` or ``"OWC / FWL"``).
+    Uses ``contact["tvdss"]`` against the well's ``TVDSS`` curve when both are
+    available (normalizing negative-down sign conventions), and otherwise
+    compares ``contact["depth"]`` (MD) against ``depth`` (MD) so MD and TVDSS
+    are never mixed. Supports zone-scoped contacts when ``ZONES`` is present.
     """
+    import re
+
     n = len(df)
     zone = np.full(n, "", dtype=object)
     if not contacts:
         return zone
 
-    def _contact_depth(name: str) -> Optional[float]:
-        for c in contacts:
-            c_name = str(c.get("name") or c.get("type") or "").strip().upper()
-            if c_name == name and c.get("depth") is not None:
-                try:
-                    return float(c["depth"])
-                except (TypeError, ValueError):
-                    return None
-        return None
+    def _classify_kinds(c: Dict[str, Any]) -> List[str]:
+        raw = " ".join(
+            str(c.get(k) or "") for k in ("contact_type", "type", "name")
+        ).upper()
+        kinds: List[str] = []
+        for token in ("GOC", "GWC", "OWC", "FWL"):
+            if re.search(rf"(?<![A-Z0-9]){token}(?![A-Z0-9])", raw):
+                kinds.append(token)
+        if not kinds:
+            if "GAS-OIL" in raw or "GAS/OIL" in raw:
+                kinds.append("GOC")
+            elif "GAS-WATER" in raw or "GAS/WATER" in raw:
+                kinds.append("GWC")
+            elif "OIL-WATER" in raw or "OIL/WATER" in raw:
+                kinds.append("OWC")
+            elif "FREE WATER" in raw:
+                kinds.append("FWL")
+        return kinds
 
-    goc = _contact_depth("GOC")
-    owc = _contact_depth("OWC")
-    gwc = _contact_depth("GWC")
-    fwl = _contact_depth("FWL")
-    if goc is None and owc is None and gwc is None and fwl is None:
-        return zone
+    def _safe_float(val: Any) -> Optional[float]:
+        if val is None:
+            return None
+        try:
+            f = float(val)
+            return f if np.isfinite(f) else None
+        except (TypeError, ValueError):
+            return None
 
+    md_arr = pd.to_numeric(depth, errors="coerce").to_numpy(dtype=float)
     tvdss_col = next(
         (
             c
@@ -753,34 +768,104 @@ def _resolve_fluid_zone_array(
         ),
         None,
     )
-    if tvdss_col is not None:
-        ref = pd.to_numeric(df[tvdss_col], errors="coerce")
-        ref = ref.where(ref.notna(), depth)
+    tvdss_arr = (
+        pd.to_numeric(df[tvdss_col], errors="coerce").to_numpy(dtype=float)
+        if tvdss_col is not None
+        else None
+    )
+    tvdss_is_neg = False
+    if tvdss_arr is not None:
+        fin_tvd = tvdss_arr[np.isfinite(tvdss_arr)]
+        if fin_tvd.size > 0 and float((fin_tvd < 0).mean()) > 0.8:
+            tvdss_is_neg = True
+
+    def _pick_contact_ref(
+        subset: List[Dict[str, Any]], target_kind: str
+    ) -> Optional[Tuple[np.ndarray, float]]:
+        for c in subset:
+            if target_kind not in _classify_kinds(c):
+                continue
+            c_tvdss = _safe_float(c.get("tvdss"))
+            c_md = _safe_float(c.get("depth"))
+            if (
+                c_tvdss is not None
+                and tvdss_arr is not None
+                and np.isfinite(tvdss_arr).any()
+            ):
+                if tvdss_is_neg and c_tvdss > 0:
+                    return np.abs(tvdss_arr), abs(c_tvdss)
+                if (not tvdss_is_neg) and c_tvdss < 0:
+                    return np.abs(tvdss_arr), abs(c_tvdss)
+                ref_cmp = np.abs(tvdss_arr) if tvdss_is_neg else tvdss_arr
+                val_cmp = abs(c_tvdss) if tvdss_is_neg else c_tvdss
+                return ref_cmp, val_cmp
+            if c_md is not None:
+                return md_arr, c_md
+        return None
+
+    def _apply_contacts_to_mask(mask: np.ndarray, subset: List[Dict[str, Any]]) -> None:
+        if not mask.any() or not subset:
+            return
+        goc = _pick_contact_ref(subset, "GOC")
+        owc = _pick_contact_ref(subset, "OWC")
+        gwc = _pick_contact_ref(subset, "GWC")
+        fwl = _pick_contact_ref(subset, "FWL")
+        gas_base = goc if goc is not None else gwc
+        water_top = owc if owc is not None else (gwc if gwc is not None else fwl)
+        if gas_base is None and water_top is None:
+            return
+
+        with np.errstate(invalid="ignore"):
+            if gas_base is not None:
+                g_ref, g_val = gas_base
+                zone[mask & (g_ref < g_val)] = "GAS"
+            if water_top is not None:
+                w_ref, w_val = water_top
+                zone[mask & (w_ref > w_val)] = "WATER"
+            if gas_base is not None and water_top is not None:
+                g_ref, g_val = gas_base
+                w_ref, w_val = water_top
+                zone[mask & (g_ref >= g_val) & (w_ref <= w_val)] = "OIL"
+            elif gas_base is None and water_top is not None:
+                w_ref, w_val = water_top
+                zone[mask & (w_ref <= w_val)] = "OIL"
+
+    zones_col = next(
+        (c for c in ("ZONES", "ZONE") if c in df.columns),
+        None,
+    )
+    has_scoped_contacts = any(str(c.get("zone") or "").strip() for c in contacts)
+    if zones_col is not None and has_scoped_contacts:
+        zone_vals = (
+            df[zones_col].fillna("").astype(str).str.strip().str.upper().to_numpy()
+        )
+        unscoped = [c for c in contacts if not str(c.get("zone") or "").strip()]
+        # Apply global/unscoped contacts as baseline, or all contacts if no unscoped exist
+        _apply_contacts_to_mask(
+            np.ones(n, dtype=bool), unscoped if unscoped else contacts
+        )
+        # Override with zone-specific contacts where zone matches
+        by_zone: Dict[str, List[Dict[str, Any]]] = {}
+        for c in contacts:
+            cz = str(c.get("zone") or "").strip().upper()
+            if cz:
+                by_zone.setdefault(cz, []).append(c)
+        for cz, subset in by_zone.items():
+            z_mask = zone_vals == cz
+            if z_mask.any():
+                _apply_contacts_to_mask(z_mask, subset)
     else:
-        ref = depth
-    ref_arr = ref.to_numpy(dtype=float)
+        _apply_contacts_to_mask(np.ones(n, dtype=bool), contacts)
 
-    gas_base = goc if goc is not None else gwc
-    water_top = owc if owc is not None else gwc
-    if water_top is None:
-        water_top = fwl
-
-    with np.errstate(invalid="ignore"):
-        if gas_base is not None:
-            zone = np.where(ref_arr < gas_base, "GAS", zone)
-        if water_top is not None:
-            zone = np.where(ref_arr > water_top, "WATER", zone)
-        if gas_base is not None and water_top is not None:
-            zone = np.where((ref_arr >= gas_base) & (ref_arr <= water_top), "OIL", zone)
-        elif gas_base is None and water_top is not None:
-            zone = np.where(ref_arr <= water_top, "OIL", zone)
     return zone
 
 
 def _load_well_hole_sections(project_id: int, well_name: str) -> List[Dict[str, Any]]:
-    """Load hole sections (mud program intervals) for a well from ephemeral config or DB."""
-    if _isolated_evaluation.get() is not None:
-        return []
+    """Load hole sections (mud program intervals) for a well from ephemeral config or DB.
+
+    Note: Safe during isolated read-only evaluations (e.g. porosity comparison) because
+    this function never mutates cached or persisted well state.
+    """
     eph = _ephemeral_well_configs.get(
         (project_id, well_name)
     ) or _ephemeral_well_configs.get(
@@ -1023,6 +1108,7 @@ def _compute_continuous_rho_fluid(
     contacts: Optional[List[Dict[str, Any]]] = None,
     badhole_mask: Optional[pd.Series] = None,
     hole_sections: Optional[List[Dict[str, Any]]] = None,
+    vshale: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
     """Run the continuous RHO_FL engine for the valid samples of a well.
 
@@ -1031,11 +1117,13 @@ def _compute_continuous_rho_fluid(
     static density porosity when the engine cannot produce a finite value.
     """
     from quick_pp.fluid_type import estimate_fluid_properties
+    from quick_pp.porosity import RHO_FL_TIER_ZONAL
     from quick_pp.saturation import estimate_rw_temperature_salinity
 
     n = len(rhob_v)
     header = well_header or {}
     mud_type = str(cfg.mud_type).upper()
+    force_tier = RHO_FL_TIER_ZONAL if str(cfg.mode).lower() == "zonal_coupled" else None
 
     # Depth reference for the P-T profile: prefer TVDSS/TVD, else measured depth.
     tvd_col = next(
@@ -1105,9 +1193,12 @@ def _compute_continuous_rho_fluid(
     )
     temp_arr = np.asarray(fluids["TEMP_FL"], dtype=float)
     pres_arr = np.asarray(fluids["PRES_FL"], dtype=float)
+    rho_w_profile = np.asarray(fluids["RHO_W"], dtype=float)
 
-    # Apparent hydrocarbon density: blend oil/gas apparent densities using the
-    # OIL_FLAG/GAS_FLAG (or VOIL/VGAS) weights when present, else default to oil.
+    fluid_zone = _resolve_fluid_zone_array(df, depth, contacts)
+
+    # Apparent hydrocarbon density: honour explicit fluid_zone contacts (GAS/OIL)
+    # first, falling back to OIL_FLAG/GAS_FLAG (or VOIL/VGAS) weights, else oil.
     def _weight(name: str) -> Optional[np.ndarray]:
         col = next((c for c in df.columns if str(c).upper() == name), None)
         if col is None:
@@ -1132,10 +1223,34 @@ def _compute_continuous_rho_fluid(
         gas_frac = np.divide(
             gas_w, total_w, out=np.zeros_like(gas_w), where=total_w > 0
         )
-    rho_h_app = oil_frac * np.asarray(
-        fluids["RHO_O_APP"], dtype=float
-    ) + gas_frac * np.asarray(fluids["RHO_G_APP"], dtype=float)
+    rho_o_app_arr = np.asarray(fluids["RHO_O_APP"], dtype=float)
+    rho_g_app_arr = np.asarray(fluids["RHO_G_APP"], dtype=float)
+    rho_h_from_flags = oil_frac * rho_o_app_arr + gas_frac * rho_g_app_arr
+    rho_h_app = np.where(
+        fluid_zone == "GAS",
+        rho_g_app_arr,
+        np.where(fluid_zone == "OIL", rho_o_app_arr, rho_h_from_flags),
+    )
     rho_h_app = np.where(np.isfinite(rho_h_app), rho_h_app, 0.75)
+
+    # Resolve shale volume for shale guard / Simandoux shaly-sand conductivity
+    vsh_arr: Optional[np.ndarray] = None
+    if vshale is not None:
+        vsh_cand = np.asarray(vshale, dtype=float).ravel()
+        if vsh_cand.size == n and np.isfinite(vsh_cand).any():
+            vsh_arr = np.clip(np.where(np.isfinite(vsh_cand), vsh_cand, 0.0), 0.0, 1.0)
+    if vsh_arr is None:
+        for col_cand in ("VCLAY", "VSHALE", "VSH"):
+            c_match = next((c for c in df.columns if str(c).upper() == col_cand), None)
+            if c_match is not None:
+                v_vals = pd.to_numeric(df[c_match], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                if np.isfinite(v_vals).any():
+                    vsh_arr = np.clip(
+                        np.where(np.isfinite(v_vals), v_vals, 0.0), 0.0, 1.0
+                    )
+                    break
 
     # Mud-filtrate salinity: explicit config > well header > surface Rmf.
     salinity_ppm = cfg.mud_salinity_ppm
@@ -1247,7 +1362,6 @@ def _compute_continuous_rho_fluid(
         else:
             rmf_downhole = _curve("ENV_RMF")
 
-    fluid_zone = _resolve_fluid_zone_array(df, depth, contacts)
     badhole_arr = (
         badhole_mask.to_numpy(dtype=bool)
         if badhole_mask is not None
@@ -1356,7 +1470,7 @@ def _compute_continuous_rho_fluid(
                     rmf_temp_c=rmf_temp_c,
                     obm_base_density=obm_in,
                     rho_mf_override=rho_mf_ovr,
-                    rho_w=None,
+                    rho_w=rho_w_profile[mask],
                     rho_h_app=rho_h_app[mask],
                     rxo=rxo[mask] if rxo is not None else None,
                     rt=rt[mask] if rt is not None else None,
@@ -1370,6 +1484,11 @@ def _compute_continuous_rho_fluid(
                     flush_exponent=cfg.flush_exponent,
                     default_shr_gas=cfg.default_shr_gas,
                     default_shr_oil=cfg.default_shr_oil,
+                    vshale=vsh_arr[mask] if vsh_arr is not None else None,
+                    shale_vsh_cutoff=cfg.shale_vsh_cutoff,
+                    rsh=cfg.rsh,
+                    min_sxo_wbm=cfg.min_sxo_wbm,
+                    force_tier=force_tier,
                     max_iter=cfg.max_iter,
                     tol=cfg.tol,
                 )
@@ -1400,7 +1519,7 @@ def _compute_continuous_rho_fluid(
         rmf=rmf_surface,
         rmf_temp_c=rmf_temp_c,
         obm_base_density=obm_base,
-        rho_w=None,
+        rho_w=rho_w_profile,
         rho_h_app=rho_h_app,
         rxo=rxo,
         rt=rt,
@@ -1414,6 +1533,11 @@ def _compute_continuous_rho_fluid(
         flush_exponent=cfg.flush_exponent,
         default_shr_gas=cfg.default_shr_gas,
         default_shr_oil=cfg.default_shr_oil,
+        vshale=vsh_arr,
+        shale_vsh_cutoff=cfg.shale_vsh_cutoff,
+        rsh=cfg.rsh,
+        min_sxo_wbm=cfg.min_sxo_wbm,
+        force_tier=force_tier,
         max_iter=cfg.max_iter,
         tol=cfg.tol,
     )
@@ -9011,6 +9135,14 @@ def workspace_porosity(
                 if getattr(fd_cfg, "use_hole_sections", True)
                 else []
             )
+            vsh_for_rho = None
+            if "vclay" in norm_kwargs or "vkaol" in norm_kwargs:
+                vsh_for_rho = np.clip(
+                    norm_kwargs.get("vclay", np.zeros(n_valid, dtype=float))
+                    + norm_kwargs.get("vkaol", np.zeros(n_valid, dtype=float)),
+                    0.0,
+                    1.0,
+                )
             rho_fl_result = _compute_continuous_rho_fluid(
                 df=df.loc[valid_mask],
                 depth=df.loc[valid_mask, "DEPTH"],
@@ -9021,6 +9153,7 @@ def workspace_porosity(
                 contacts=contacts,
                 badhole_mask=bh_mask.loc[valid_mask],
                 hole_sections=hs_for_rho,
+                vshale=vsh_for_rho,
             )
             phid_engine = np.asarray(rho_fl_result["PHID"], dtype=float)
             phid_v = np.where(np.isfinite(phid_engine), phid_engine, phid_v)
@@ -9131,13 +9264,27 @@ def workspace_porosity(
                     dtype=float,
                 )
         elif req.method.startswith("avg_"):
+            avg_rho_fl = (
+                np.where(
+                    np.isfinite(rho_fl_curves["RHO_FL"]),
+                    rho_fl_curves["RHO_FL"],
+                    req.fluid_point[1],
+                )
+                if "RHO_FL" in rho_fl_curves
+                else req.fluid_point[1]
+            )
+            avg_rhob_v = (
+                rho_fl_rhob_v
+                if ("RHO_FL" in rho_fl_curves and rho_fl_pre_hc_rerouted)
+                else rhob_v
+            )
             phit_v = np.asarray(
                 porosity_correction_averaging(
                     nphi_v,
-                    rhob_v,
+                    avg_rhob_v,
                     rho_ma,
                     method=req.method[4:],
-                    rho_fluid=req.fluid_point[1],
+                    rho_fluid=avg_rho_fl,
                 ),
                 dtype=float,
             )
@@ -9818,6 +9965,7 @@ def workspace_porosity_comparison(
         # Continuous rho_fl engine diagnostics are QC outputs, not well-log curves.
         # They are surfaced only in the porosity comparison plot.
         rho_fl_diagnostics: Dict[str, Any] = {}
+        rho_fl_pre_hc_rerouted_out = False
         active_method = req.method.lower()
         for method in methods:
             isolated = _IsolatedEvaluation(project_id, well_name, baseline.copy())
@@ -9836,6 +9984,9 @@ def workspace_porosity_comparison(
                 if coal_mask_out is None or method == active_method:
                     coal_mask_out = result.get("coal_mask")
                 if not rho_fl_diagnostics or method == active_method:
+                    rho_fl_pre_hc_rerouted_out = bool(
+                        result.get("rho_fl_pre_hc_rerouted", False)
+                    )
                     for name in (
                         "RHO_FL",
                         "RHO_MF",
@@ -9862,6 +10013,7 @@ def workspace_porosity_comparison(
             "rhob_used": rhob_used,
             "coal_mask": coal_mask_out,
             "rho_fl_diagnostics": _sanitize_for_json(rho_fl_diagnostics),
+            "rho_fl_pre_hc_rerouted": rho_fl_pre_hc_rerouted_out,
         }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

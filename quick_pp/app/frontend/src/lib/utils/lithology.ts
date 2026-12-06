@@ -1,4 +1,4 @@
-import type { LithoEndpointParams } from '../state/workbench.svelte';
+import type { LithoEndpointParams, SaturationModelParams } from '../state/workbench.svelte';
 import { salinityFromRmf } from './fluidUnits.ts';
 
 type GammaParams = Pick<LithoEndpointParams,
@@ -178,9 +178,20 @@ export function gammaParameters(lp: LithoEndpointParams) {
  * Returns `undefined` for the legacy static mode so the backend keeps using
  * the scalar `fluid_point` density.
  */
-export function fluidDensityParameters(lp: LithoEndpointParams) {
+export function fluidDensityParameters(
+	lp: LithoEndpointParams,
+	sat?: Partial<SaturationModelParams>
+) {
 	if (lp.fluidDensityMode === 'static') return undefined;
 	const isObm = lp.fluidDensityMudType !== 'WBM';
+	const usePickettRw =
+		sat?.rwMode === 'pickett' && typeof sat.rwPickett === 'number' && sat.rwPickett > 0;
+	const useShalyRsh =
+		sat &&
+		sat.method !== 'archie' &&
+		typeof sat.rsh === 'number' &&
+		Number.isFinite(sat.rsh) &&
+		sat.rsh > 0;
 	return {
 		mode: lp.fluidDensityMode,
 		use_hole_sections: lp.fluidDensityUseHoleSections ?? true,
@@ -193,7 +204,15 @@ export function fluidDensityParameters(lp: LithoEndpointParams) {
 		rxo_curve: lp.fluidDensityRxoCurve ? lp.fluidDensityRxoCurve : null,
 		rt_curve: lp.fluidDensityRtCurve || 'RT',
 		flush_exponent: lp.fluidDensityFlushExponent,
-		water_salinity_ppm: lp.fluidSalinityPpm,
+		a: typeof sat?.a === 'number' && sat.a > 0 ? sat.a : 1.0,
+		m: typeof sat?.m === 'number' && sat.m > 0 ? sat.m : 2.0,
+		n: typeof sat?.n === 'number' && sat.n > 0 ? sat.n : 2.0,
+		rw: usePickettRw ? sat!.rwPickett : null,
+		rsh: useShalyRsh ? sat!.rsh : null,
+		water_salinity_ppm:
+			typeof sat?.waterSalinity === 'number' && Number.isFinite(sat.waterSalinity)
+				? sat.waterSalinity
+				: lp.fluidSalinityPpm,
 		oil_api: lp.fluidOilApi,
 		gas_gravity: lp.fluidGasGravity,
 		gor_scf_stb: lp.fluidGor,

@@ -215,7 +215,7 @@ def estimate_fluid_properties(
     d = np.exp(-(0.45 + 8.0 * (0.56 - 1.0 / t_pr) ** 2) * p_pr**1.2 / t_pr)
     z_factor = np.maximum(a * p_pr + b + c * d, 0.30)
     rho_g = 28.8 * gas_gravity * pressure_mpa / (z_factor * 8.31446 * (temp_c + 273.15))
-    rho_g_app = 1.335 * rho_g - 0.188
+    rho_g_app = np.maximum(1.335 * rho_g - 0.188, 0.0)
     w_h_g = (4.0 - gas_gravity) / (15.0 + 3.0 * gas_gravity)
     methane_hydrogen_factor = 9.0 * (4.0 - 0.554) / (15.0 + 3.0 * 0.554)
     # Normalize the stated stoichiometric relation to its methane HI/rho benchmark.
@@ -240,7 +240,7 @@ def estimate_fluid_properties(
         + (0.00277 * pressure_mpa - 1.71e-7 * pressure_mpa**3) * (rho_o_g - 1.15) ** 2
         + 3.49e-4 * pressure_mpa
     )
-    rho_o_app = 1.190 * rho_o - 0.188
+    rho_o_app = np.maximum(1.190 * rho_o - 0.188, 0.0)
     w_h_o = 0.15 + 0.20 * (0.9 - rho_o) ** 2
     hi_o = np.clip(9.0 * rho_o * w_h_o, 0.0, 1.05)
 

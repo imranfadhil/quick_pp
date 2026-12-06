@@ -18,3 +18,32 @@ test('returns null metrics when no core samples match', () => {
 	assert.deepEqual(comparisonMetrics([1], [0.2], [{ depth: 2, porosity: 0.1 }]),
 		{ count: 0, rmse: null, bias: null });
 });
+
+test('interpolates log curve at exact depth-shifted core plug depths within 0.5m tolerance', () => {
+	const depths = [1000.0, 1000.5, 1001.0, 1001.5];
+	const values = [0.20, 0.24, 0.28, 0.30];
+	const core = [
+		// Exact midpoint between 1000.0 (0.20) and 1000.5 (0.24) -> interpolated 0.22
+		{ depth: 1000.25, logDepth: 1000.0, porosity: 0.22 },
+		// Near 1001.0 (0.28) and 1001.5 (0.30) at 1001.25 -> interpolated 0.29, diff = +0.01
+		{ depth: 1001.25, logDepth: 1001.0, porosity: 0.28 },
+		// Outside 0.5m tolerance -> ignored
+		{ depth: 1005.0, logDepth: 1001.5, porosity: 0.25 }
+	];
+	const metrics = comparisonMetrics(depths, values, core);
+	assert.equal(metrics.count, 2);
+	assert.ok(Math.abs(metrics.bias - 0.005) < 1e-12);
+	assert.ok(Math.abs(metrics.rmse - Math.sqrt(0.0001 / 2)) < 1e-12);
+});
+
+test('excludes core plug when its matched logDepth is flagged as coal/badhole', () => {
+	const depths = [1000.0, 1000.5, 1001.0];
+	const values = [0.20, 0.25, 0.30];
+	const core = [
+		{ depth: 1000.1, logDepth: 1000.0, porosity: 0.20 },
+		{ depth: 1000.9, logDepth: 1001.0, porosity: 0.25 }
+	];
+	const metrics = comparisonMetrics(depths, values, core, new Set([1000.0]));
+	assert.equal(metrics.count, 1);
+	assert.ok(Math.abs(metrics.bias - (0.29 - 0.25)) < 1e-12);
+});
