@@ -157,7 +157,6 @@ from quick_pp.saturation import (
     compute_continuous_m,
     dual_water_saturation,
     estimate_b_waxman_smits,
-    estimate_m_star,
     estimate_qv,
     estimate_qvn,
     estimate_rw_temperature_salinity,
@@ -165,6 +164,7 @@ from quick_pp.saturation import (
     fit_swirr_correlation,
     indonesian_saturation,
     is_unit_a_continuous_m_model,
+    normalized_waxman_smits_saturation,
     optimize_fwl,
     simandoux_saturation,
     swe_from_swt,
@@ -948,8 +948,7 @@ def _load_well_depth_and_curve_units(
                             if isinstance(ovr, dict):
                                 depth_unit = (
                                     _normalize_depth_unit(
-                                        ovr.get("depth_unit")
-                                        or ovr.get("datum_unit")
+                                        ovr.get("depth_unit") or ovr.get("datum_unit")
                                     )
                                     or depth_unit
                                 )
@@ -1007,9 +1006,7 @@ def _tvd_array_to_meters(
     if is_subsea and finite.size > 0 and float((finite < 0).mean()) > 0.8:
         arr = np.abs(arr)
     eff_unit = (
-        _normalize_depth_unit(tvd_unit)
-        or _normalize_depth_unit(well_depth_unit)
-        or "m"
+        _normalize_depth_unit(tvd_unit) or _normalize_depth_unit(well_depth_unit) or "m"
     )
     if eff_unit == "ft":
         arr = arr * 0.3048
@@ -1059,9 +1056,7 @@ def _compute_continuous_rho_fluid(
         else {}
     )
     well_depth_unit = _normalize_depth_unit(
-        header.get("depth_unit")
-        or header.get("depth_uom")
-        or header.get("datum_unit")
+        header.get("depth_unit") or header.get("depth_uom") or header.get("datum_unit")
     )
     depth_m, _ = _tvd_array_to_meters(
         depth.to_numpy(dtype=float),
@@ -9095,7 +9090,14 @@ def workspace_porosity(
                         rhob_cc,
                     )
                     phi_sh_est = np.asarray(
-                        estimate_shale_porosity(nphi_v, phid_v), dtype=float
+                        estimate_shale_porosity(
+                            nphi_v,
+                            phid_v,
+                            vshale=vcl_c,
+                            rho_dry_clay=dry_clay_c[1],
+                            rho_fluid=req.fluid_point[1],
+                        ),
+                        dtype=float,
                     )
                     phit_v = np.where(
                         (vcl_c < 0.98) & np.isfinite(phi_clean),
@@ -9211,7 +9213,68 @@ def workspace_porosity(
             0.0,
             1.0,
         )
-        phit_sh_v = np.asarray(estimate_shale_porosity(nphi_v, phid_v), dtype=float)
+        vsh_for_phit_sh = vclay_mat
+        if (
+            not np.any(np.isfinite(vsh_for_phit_sh) & (vsh_for_phit_sh >= 0.5))
+            and "VSHALE" in df.columns
+        ):
+            vsh_col_v = (
+                pd.to_numeric(df.loc[valid_mask, "VSHALE"], errors="coerce")
+                .clip(0.0, 1.0)
+                .to_numpy(dtype=float)
+            )
+            if np.any(np.isfinite(vsh_col_v)):
+                vsh_for_phit_sh = vsh_col_v
+
+        if lith_model == "carbonate":
+            rho_dry_clay_sh = (
+                float(req.dry_clay_point[1])
+                if (req.dry_clay_point and req.dry_clay_point[1] is not None)
+                else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1])
+            )
+            rho_wet_clay_sh = (
+                float(req.wet_clay_point[1])
+                if (req.wet_clay_point and req.wet_clay_point[1] is not None)
+                else None
+            )
+        else:
+            active_clay_model = (
+                ss_model
+                if (lith_model in ("sand_shale", "vsh_nd") and "ss_model" in locals())
+                else ssc_model
+            )
+            rho_dry_clay_sh = (
+                float(active_clay_model.dry_clay_point[1])
+                if (
+                    active_clay_model.dry_clay_point
+                    and active_clay_model.dry_clay_point[1] is not None
+                )
+                else 2.71
+            )
+            rho_wet_clay_sh = (
+                float(req.wet_clay_point[1])
+                if (req.wet_clay_point and req.wet_clay_point[1] is not None)
+                else (
+                    float(active_clay_model.wet_clay_point[1])
+                    if (
+                        active_clay_model.wet_clay_point
+                        and active_clay_model.wet_clay_point[1] is not None
+                    )
+                    else None
+                )
+            )
+
+        phit_sh_v = np.asarray(
+            estimate_shale_porosity(
+                nphi_v,
+                phid_v,
+                vshale=vsh_for_phit_sh,
+                rho_dry_clay=rho_dry_clay_sh,
+                rho_wet_clay=rho_wet_clay_sh,
+                rho_fluid=req.fluid_point[1],
+            ),
+            dtype=float,
+        )
         phie_v = np.clip(
             phit_v - (vclay_bulk * phit_sh_v),
             0.0,
@@ -10343,6 +10406,12 @@ def workspace_saturation(
             if "VCLAY" in df.columns
             else pd.Series(0.0, index=df.index, dtype=float)
         )
+        # Lithology models store matrix-normalized mineral volumes (sum = 1.0).
+        # Convert to bulk dry-clay volume fraction Vcld = Vclay_mat * (1 - PHIT)
+        # to match workspace_porosity and the Waxman-Smits Qv / Juhasz Qvn definitions.
+        vclay_dry_bulk = (
+            vclay_bulk.clip(0.0, 1.0) * (1.0 - phit_bulk.clip(0.0, 1.0))
+        ).clip(0.0, 1.0)
 
         use_ts = (
             bool(req.use_thomas_stieber)
@@ -10358,6 +10427,11 @@ def workspace_saturation(
             pd.to_numeric(df["VSH_DIS"], errors="coerce").fillna(vclay_bulk)
             if (use_ts and "VSH_DIS" in df.columns)
             else vclay_bulk
+        )
+        vclay_ws_dry = (
+            pd.to_numeric(df["VSH_DIS"], errors="coerce").fillna(vclay_dry_bulk)
+            if (use_ts and "VSH_DIS" in df.columns)
+            else vclay_dry_bulk
         )
         if (req.lithology_model or "").lower() == "vsh_bulk" and not use_ts:
             if "VSHALE" not in df:
@@ -10453,11 +10527,20 @@ def workspace_saturation(
             phit_sh_s = pd.Series(0.15, index=df.index, dtype=float)
             nd_mask = nphi.notna() & rhob.notna()
             if nd_mask.any():
-                phid_approx = (2.65 - rhob[nd_mask]) / (2.65 - 1.0)
+                rhom_ref = (
+                    pd.to_numeric(df["RHOM"], errors="coerce").fillna(2.65)
+                    if "RHOM" in df.columns
+                    else pd.Series(2.65, index=df.index, dtype=float)
+                )
+                phid_approx = (rhom_ref[nd_mask] - rhob[nd_mask]) / (
+                    (rhom_ref[nd_mask] - 1.0).clip(lower=0.5)
+                )
                 phit_sh_s.loc[nd_mask] = np.asarray(
                     estimate_shale_porosity(
                         nphi[nd_mask].to_numpy(dtype=float),
                         phid_approx.to_numpy(dtype=float),
+                        vshale=vclay_bulk[nd_mask].to_numpy(dtype=float),
+                        rho_dry_clay=float(req.rho_dry_clay),
                     ),
                     dtype=float,
                 ).ravel()
@@ -10465,7 +10548,7 @@ def workspace_saturation(
         # Effective porosity on the same basis as `phit` (sand-lamina level under Thomas-Stieber,
         # bulk otherwise). Simandoux and Indonesian are formulated on PHIE and return SWE natively.
         if use_ts:
-            phie_eval = (phit - vclay * phit_sh_s).clip(lower=0.0)
+            phie_eval = (phit - vclay_ws_dry * phit_sh_s).clip(lower=0.0)
             phie_eval = pd.concat([phie_eval, phit], axis=1).min(axis=1, skipna=False)
         else:
             phie_eval = phie_bulk
@@ -10473,28 +10556,32 @@ def workspace_saturation(
         qvn_s = pd.Series(np.nan, index=df.index, dtype=float)
         if req.qv_method.lower() == "qvn":
             qvn_mask = (
-                vclay.notna()
+                vclay_ws_dry.notna()
                 & phit.notna()
                 & phit_sh_s.notna()
                 & (phit > 0)
                 & (phit_sh_s > 0)
             )
             if qvn_mask.any():
-                qvn_s.loc[qvn_mask] = np.asarray(
-                    estimate_qvn(
-                        vclay[qvn_mask].to_numpy(dtype=float),
-                        phit[qvn_mask].to_numpy(dtype=float),
-                        phit_sh_s[qvn_mask].to_numpy(dtype=float),
-                    ),
-                    dtype=float,
-                ).ravel()
+                qvn_s.loc[qvn_mask] = np.clip(
+                    np.asarray(
+                        estimate_qvn(
+                            vclay_ws_dry[qvn_mask].to_numpy(dtype=float),
+                            phit[qvn_mask].to_numpy(dtype=float),
+                            phit_sh_s[qvn_mask].to_numpy(dtype=float),
+                        ),
+                        dtype=float,
+                    ).ravel(),
+                    0.0,
+                    1.0,
+                )
         elif req.qv_method.lower() in {"cec", "crossplot"}:
             # Crossplot mode supplies its calibrated effective CEC through cec_clay.
-            qv_mask = vclay.notna() & phit.notna() & (phit > 0)
+            qv_mask = vclay_ws_dry.notna() & phit.notna() & (phit > 0)
             if qv_mask.any():
                 qvn_s.loc[qv_mask] = np.asarray(
                     estimate_qv(
-                        vclay[qv_mask].to_numpy(dtype=float),
+                        vclay_ws_dry[qv_mask].to_numpy(dtype=float),
                         phit[qv_mask].to_numpy(dtype=float),
                         rho_clay=float(req.rho_dry_clay),
                         cec_clay=float(req.cec_clay),
@@ -10570,20 +10657,23 @@ def workspace_saturation(
 
         # 4. Waxman-Smits SWT (strictly depth-aligned)
         m_star_s = pd.Series(np.nan, index=df.index, dtype=float)
-        ws_mask = archie_mask & qvn_s.notna() & b_s.notna() & vclay.notna()
+        ws_mask = archie_mask & qvn_s.notna() & b_s.notna() & vclay_ws_dry.notna()
+        if req.qv_method.lower() == "qvn":
+            ws_mask = ws_mask & phit_sh_s.notna() & (phit_sh_s > 0)
         swt_ws_s = pd.Series(np.nan, index=df.index, dtype=float)
         if ws_mask.any():
             phi_ws = phit[ws_mask].to_numpy(dtype=float)
             rw_ws = rw_s[ws_mask].to_numpy(dtype=float)
             qv_ws = qvn_s[ws_mask].to_numpy(dtype=float)
             b_ws = b_s[ws_mask].to_numpy(dtype=float)
+            vclay_ws_arr = vclay_ws_dry[ws_mask].to_numpy(dtype=float)
             m_base_ws = (
                 m_calc_s[ws_mask].to_numpy(dtype=float)
                 if req.apply_continuous_m
                 else np.full(len(phi_ws), float(req.m), dtype=float)
             )
             if float(req.m_slope) != 0.0 or req.b_intercept is not None:
-                vcl_over_phi = vclay[ws_mask].to_numpy(dtype=float) / phi_ws
+                vcl_over_phi = vclay_ws_arr / phi_ws
                 base_m = (
                     float(req.b_intercept) if req.b_intercept is not None else m_base_ws
                 )
@@ -10591,25 +10681,36 @@ def workspace_saturation(
                     float(req.m_slope) * vcl_over_phi + base_m, 1.0, 4.0
                 )
             else:
-                m_star_arr = np.clip(
-                    np.asarray(
-                        estimate_m_star(m_base_ws, b_ws, qv_ws, rw_ws, phi_ws),
-                        dtype=float,
-                    ),
-                    1.0,
-                    4.0,
-                )
+                # Clean-rock cementation exponent m (scalar or continuous m(phi)) is used
+                # directly as intrinsic m* so Waxman-Smits applies clay conductivity rather
+                # than cancelling (1 + B*Qv*Rw) at Sw = 1.
+                m_star_arr = np.clip(m_base_ws, 1.0, 4.0)
             m_star_s.loc[ws_mask] = m_star_arr
             a_factor = max(float(a_eff), 1e-4)
-            swt_w = waxman_smits_saturation(
-                rt[ws_mask].to_numpy(dtype=float) / a_factor,
-                rw_ws,
-                phi_ws,
-                qv_ws,
-                b_ws,
-                m=m_star_arr,
-                n=float(req.n),
-            )
+            if req.qv_method.lower() == "qvn":
+                # Dimensionless Juhasz Qvn must use Normalized Waxman-Smits with
+                # B*Qv_sh = (a / (phit_sh^m* * Rsh)) - (1 / Rw), not standard B [S*m^2/meq].
+                swt_w = normalized_waxman_smits_saturation(
+                    rt[ws_mask].to_numpy(dtype=float),
+                    rw_ws,
+                    phi_ws,
+                    vshale=vclay_ws_arr,
+                    phit_shale=phit_sh_s[ws_mask].to_numpy(dtype=float),
+                    rt_shale=float(req.rsh),
+                    a=a_factor,
+                    m=m_star_arr,
+                    n=float(req.n),
+                )
+            else:
+                swt_w = waxman_smits_saturation(
+                    rt[ws_mask].to_numpy(dtype=float) / a_factor,
+                    rw_ws,
+                    phi_ws,
+                    qv_ws,
+                    b_ws,
+                    m=m_star_arr,
+                    n=float(req.n),
+                )
             swt_ws_s.loc[ws_mask] = np.clip(
                 np.asarray(swt_w, dtype=float).ravel(), 0.0, 1.0
             )
@@ -10815,7 +10916,7 @@ def workspace_saturation(
         vcl_phi_s = pd.Series(np.nan, index=df.index, dtype=float)
         cwa_s = pd.Series(np.nan, index=df.index, dtype=float)
         if ws_mask.any():
-            vcl_phi_s.loc[ws_mask] = vclay[ws_mask].to_numpy(dtype=float) / phit[
+            vcl_phi_s.loc[ws_mask] = vclay_ws_dry[ws_mask].to_numpy(dtype=float) / phit[
                 ws_mask
             ].to_numpy(dtype=float)
             cwa_s.loc[ws_mask] = (1.0 / rt[ws_mask].to_numpy(dtype=float)) / (

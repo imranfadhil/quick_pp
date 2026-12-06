@@ -37,7 +37,7 @@ from quick_pp.porosity import (
 from quick_pp.saturation import (
     archie_saturation,
     estimate_b_waxman_smits,
-    estimate_qvn,
+    estimate_qv,
     estimate_rw_temperature_salinity,
     estimate_temperature_gradient,
     swe_from_swt,
@@ -641,7 +641,14 @@ def run_log_uncertainty(
                 )
                 vclay_i = np.clip(norms["vclay"], 0.0, 1.0 - phit_i)
 
-            phit_sh_i = estimate_shale_porosity(nphi, phit_i)
+            phit_sh_i = estimate_shale_porosity(
+                nphi,
+                phit_i,
+                vshale=vcld_u,
+                rho_dry_clay=rho_sh_i,
+                rho_wet_clay=wet_clay_point[1],
+                rho_fluid=fluid_pt[1],
+            )
             phie_i = np.clip(
                 effective_porosity(phit_i, phit_sh_i, vclay_i), 0.0, phit_i
             )
@@ -668,12 +675,17 @@ def run_log_uncertainty(
             sw_i = np.where(invalid_mask, 1.0, np.clip(sw_i, 0.0, 1.0))
         else:
             B_i = estimate_b_waxman_smits(temp_arr, rw_profile)
-            qvn_i = estimate_qvn(vclay=vclay_i, phit=phit_i, phit_clay=phit_sh_i)
+            qv_i = estimate_qv(
+                vcld=vclay_i,
+                phit=phit_i,
+                rho_clay=rho_sh_i,
+                cec_clay=0.10,
+            )
             sw_i = _vectorized_waxman_smits_saturation(
                 rt=rt,
                 rw=rw_profile,
                 phit=phit_i,
-                Qv=qvn_i,
+                Qv=qv_i,
                 B=B_i,
                 a=a_i,
                 m=m_i,

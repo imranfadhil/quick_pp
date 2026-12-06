@@ -109,21 +109,22 @@ def waxman_smits_saturation(rt, rw, phit, Qv=None, B=None, m=2, n=2):
 
 
 def normalized_waxman_smits_saturation(
-    rt, rw, phit, vshale, phit_shale, rt_shale, m=2, n=2
+    rt, rw, phit, vshale, phit_shale, rt_shale, a=1.0, m=2, n=2
 ):
     """Estimate water saturation using the normalized Waxman-Smits model (Juhasz, 1981).
 
     This is a variation of the Waxman-Smits model that uses normalized Qv (Qvn)
-    and derives the B parameter from shale properties.
+    and derives the excess shale conductivity term ``B * Qv_sh`` from shale properties.
 
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
         phit (np.ndarray or float): Total porosity [fraction].
-        vshale (np.ndarray or float): Volume of shale [fraction].
-        phit_shale (np.ndarray or float): Porosity of the shale [fraction].
+        vshale (np.ndarray or float): Bulk clay/shale volume [fraction].
+        phit_shale (np.ndarray or float): Total porosity of the shale [fraction].
         rt_shale (np.ndarray or float): Resistivity of the shale [ohm.m].
-        m (float, optional): Cementation exponent. Defaults to 2.0.
+        a (float, optional): Tortuosity factor. Defaults to 1.0.
+        m (np.ndarray or float, optional): Intrinsic cementation exponent (m*). Defaults to 2.0.
         n (float, optional): Saturation exponent. Defaults to 2.0.
 
     Returns:
@@ -134,26 +135,45 @@ def normalized_waxman_smits_saturation(
         in the Absence of Core Data. SPWLA 22nd Annual Logging Symposium.
     """
     logger.debug("Calculating Normalized Waxman-Smits saturation")
-    Qvn = estimate_qvn(vclay=vshale, phit=phit, phit_clay=phit_shale)
-    B = (phit_shale**-m / rt_shale) - (1 / rw)
+    rt_arr = np.asarray(rt, dtype=float)
+    rw_arr = np.asarray(rw, dtype=float)
+    phit_arr = np.asarray(phit, dtype=float)
+    phit_sh_arr = np.clip(np.asarray(phit_shale, dtype=float), 1e-4, 1.0)
+    rsh_arr = np.maximum(np.asarray(rt_shale, dtype=float), 1e-4)
+    a_eff = max(float(a), 1e-4)
+
+    Qvn = np.clip(
+        estimate_qvn(vclay=vshale, phit=phit_arr, phit_clay=phit_sh_arr), 0.0, 1.0
+    )
+    # Excess shale conductivity B * Qv_sh = (a / (phit_sh^m * Rsh)) - (1 / Rw), clamped >= 0
+    B_qvs = np.maximum((a_eff * (phit_sh_arr ** (-m)) / rsh_arr) - (1.0 / rw_arr), 0.0)
 
     # Initial guess
-    swt = 1
-    swt_i = 0
-    logger.debug("Starting iterative solution for Waxman-Smits")
+    swt = 1.0
+    swt_i = 0.0
+    logger.debug("Starting iterative solution for Normalized Waxman-Smits")
 
-    # Use tqdm for progress bar during iterations
-    for _ in tqdm(range(50), desc="Normalized Waxman-Smits iteration"):
-        fx = swt**n / rw + Qvn * B * swt ** (n - 1) - (phit**-m / rt)  # Juhasz, 1981
+    rhs = a_eff * (phit_arr ** (-m)) / rt_arr
+    for _ in range(50):
+        fx = swt**n / rw_arr + Qvn * B_qvs * swt ** (n - 1) - rhs  # Juhasz, 1981
         delta_sat = abs(swt - swt_i) / 2
         swt_i = swt
         swt = np.where(fx < 0, swt + delta_sat, swt - delta_sat)
 
-    logger.debug(f"Normalized Waxman-Smits saturation range: {min(swt)} - {max(swt)}")
-    # Post process only valid data
-    invalid_mask = ~((rt > 0) & np.isfinite(rt) & (phit > 0) & np.isfinite(phit))
-    swt[invalid_mask] = 1.0
-    return swt
+    swt = np.asarray(swt, dtype=float)
+    invalid_mask = ~(
+        (rt_arr > 0)
+        & np.isfinite(rt_arr)
+        & (phit_arr > 0)
+        & np.isfinite(phit_arr)
+        & (rw_arr > 0)
+        & np.isfinite(rw_arr)
+    )
+    swt = np.where(invalid_mask, 1.0, swt)
+    logger.debug(
+        f"Normalized Waxman-Smits saturation range: {float(np.nanmin(swt)):.3f} - {float(np.nanmax(swt)):.3f}"
+    )
+    return float(swt.item()) if swt.ndim == 0 else swt
 
 
 def dual_water_saturation(rt, rw, phit, a, m, n, swb, rwb):
@@ -479,26 +499,32 @@ def estimate_b_waxman_smits(T, rw):
     """Estimate the B parameter (equivalent conductance) for the Waxman-Smits model.
 
     This function uses the empirical relationship proposed by Juhasz (1981) which
-    relates B to formation temperature and water resistivity.
+    relates B to formation temperature and water resistivity, clamped to be
+    non-negative (preventing unphysical negative conductance below ~5.8 °C).
 
     Args:
         T (np.ndarray or float): Formation temperature in degrees Celsius.
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
 
     Returns:
-        np.ndarray or float: The B parameter for the Waxman-Smits equation.
+        np.ndarray or float: The B parameter for the Waxman-Smits equation [S·m²/meq].
 
     References:
         Juhasz, I. (1981). Normalized Qv—The Key to Shaly Sand Evaluation Using the Waxman-Smits Equation
         in the Absence of Core Data. SPWLA 22nd Annual Logging Symposium.
     """
     logger.debug("Estimating B parameter for Waxman-Smits (Juhasz 1981)")
-    B = (-1.28 + 0.225 * T - 0.0004059 * T**2) / (1 + (0.045 * T - 0.27) * rw**1.23)
-    b_arr = np.asarray(B)
-    logger.debug(
-        f"B parameter range: {float(b_arr.min()):.3f} - {float(b_arr.max()):.3f}"
-    )
-    return B
+    is_scalar = np.isscalar(T) and np.isscalar(rw)
+    t_arr = np.asarray(T, dtype=float)
+    rw_arr = np.maximum(np.asarray(rw, dtype=float), 1e-6)
+    num = np.maximum(-1.28 + 0.225 * t_arr - 0.0004059 * t_arr**2, 0.0)
+    denom = np.maximum(1.0 + (0.045 * t_arr - 0.27) * np.power(rw_arr, 1.23), 1e-6)
+    B = num / denom
+    if B.size > 0 and np.any(np.isfinite(B)):
+        logger.debug(
+            f"B parameter range: {float(np.nanmin(B)):.3f} - {float(np.nanmax(B)):.3f}"
+        )
+    return float(B.item()) if is_scalar else B
 
 
 def estimate_rw_temperature_salinity(temp_formation, water_salinity):
@@ -992,16 +1018,22 @@ def estimate_m_indonesian(rt, rw, phie, vsh, rsh):
 
 
 def estimate_m_star(m_apparent, b_parameter, qv, rw, phi):
-    """Estimate intrinsic cementation exponent (m*) from apparent Archie m in shaly sand.
+    """Estimate intrinsic cementation exponent (m*) from apparent Archie m in a shaly water zone.
 
-    Corrects an apparent cementation exponent for excess clay conductivity using
-    the Waxman-Smits conductivity factor ``1 + B * Qv * Rw``:
+    Corrects an **apparent** cementation exponent inverted from a 100% water-saturated
+    shaly formation (``m_app = ln(a * Rw / Ro) / ln(phi)``) for excess clay conductivity
+    using the Waxman-Smits formation-factor relation:
 
-    ``F* = F * (1 + B * Qv * Rw)`` with ``F = phi**(-m)`` and ``F* = phi**(-m*)``
-    gives ``m* = m - ln(1 + B * Qv * Rw) / ln(phi)`` (so ``m* >= m`` since ``ln(phi) < 0``).
+    ``F* = F * (1 + B * Qv * Rw)`` with ``F = phi**(-m_app)`` and ``F* = phi**(-m*)``
+    gives ``m* = m_app - ln(1 + B * Qv * Rw) / ln(phi)`` (so ``m* >= m_app`` since ``ln(phi) < 0``).
+
+    Note:
+        Do **not** apply this to an already clean-rock cementation exponent ``m`` and then
+        pass the result into ``waxman_smits_saturation`` — doing so algebraically cancels
+        the ``(1 + B * Qv * Rw)`` clay-conductivity term at ``Sw = 1``.
 
     Args:
-        m_apparent (np.ndarray or float): Apparent Archie cementation exponent (m).
+        m_apparent (np.ndarray or float): Apparent Archie cementation exponent inverted from a shaly water leg.
         b_parameter (np.ndarray or float): Waxman-Smits equivalent clay conductance B [S·m²/meq].
         qv (np.ndarray or float): Cation exchange capacity per unit pore volume [meq/cm³].
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
@@ -1013,9 +1045,9 @@ def estimate_m_star(m_apparent, b_parameter, qv, rw, phi):
     clay_correction_factor = np.maximum(1.0, 1.0 + (b_parameter * qv * rw))
     phi_safe = np.clip(phi, 1e-4, 0.999)
 
-    # F* = F * (1 + B * Qv * Rw)  =>  phi**(-m*) = phi**(-m) * clay_correction_factor
-    # -m* * ln(phi) = -m * ln(phi) + ln(clay_correction_factor)
-    # m* = m - ln(clay_correction_factor) / ln(phi)
+    # F* = F * (1 + B * Qv * Rw)  =>  phi**(-m*) = phi**(-m_app) * clay_correction_factor
+    # -m* * ln(phi) = -m_app * ln(phi) + ln(clay_correction_factor)
+    # m* = m_app - ln(clay_correction_factor) / ln(phi)
     m_star = m_apparent - np.log(clay_correction_factor) / np.log(phi_safe)
 
     return m_star
@@ -1284,11 +1316,14 @@ def calibrate_water_leg_m(
     min_phit=0.03,
     max_phit=0.45,
     a=1.0,
+    b_parameter=None,
+    qv=None,
 ):
-    """Calibrate cementation exponent (m) strictly from a 100% water-bearing zone.
+    """Calibrate cementation exponent (m or m*) strictly from a 100% water-bearing zone.
 
-    Inverts either Archie (for clean water sand) or Indonesian (for shaly water sand)
-    assuming Sw = 1.0. Computes distribution metrics and linear regression m = a*phi + b.
+    Inverts Archie (for clean water sand), Indonesian (for shaly water sand), or
+    Waxman-Smits (for intrinsic ``m*`` from apparent water-leg ``m_app``) assuming Sw = 1.0.
+    Computes distribution metrics and linear regression m = a*phi + b.
 
     Args:
         rt (np.ndarray): True resistivity in the water leg [ohm.m].
@@ -1296,12 +1331,16 @@ def calibrate_water_leg_m(
         phit (np.ndarray): Porosity in the water leg [fraction].
         vsh (np.ndarray, optional): Shale volume [fraction]. Defaults to None.
         rsh (float, optional): Shale resistivity [ohm.m]. Defaults to 2.0.
-        method (str, optional): 'archie' or 'indonesian'. Defaults to 'archie'.
+        method (str, optional): 'archie', 'indonesian', or 'waxman_smits'. Defaults to 'archie'.
         vsh_cutoff (float, optional): Maximum Vsh for clean sand in Archie mode. Defaults to 0.30.
         min_phit (float, optional): Minimum porosity cutoff. Defaults to 0.03.
         max_phit (float, optional): Maximum porosity cutoff. Defaults to 0.45.
-        a (float, optional): Tortuosity factor used in the Archie and Indonesian
+        a (float, optional): Tortuosity factor used in the Archie, Indonesian, and Waxman-Smits
             inversions. Non-positive or non-finite values fall back to 1.0. Defaults to 1.0.
+        b_parameter (np.ndarray or float, optional): Waxman-Smits clay counterion conductance B
+            [S·m²/meq] for ``method='waxman_smits'``. Defaults to None.
+        qv (np.ndarray or float, optional): Cation exchange capacity per unit pore volume Qv
+            [meq/cm³] for ``method='waxman_smits'``. Defaults to None.
 
     Returns:
         dict: Calibrated results containing:
@@ -1361,6 +1400,33 @@ def calibrate_water_leg_m(
             np.sqrt(a * rw_arr[diff_mask]) * diff[diff_mask]
         )
         valid_mask = diff_mask
+    elif method == "waxman_smits":
+        calc_m = np.full(n, np.nan, dtype=float)
+        b_arr = (
+            np.broadcast_to(np.asarray(b_parameter, dtype=float), (n,)).ravel()
+            if b_parameter is not None
+            else np.zeros(n, dtype=float)
+        )
+        qv_arr = (
+            np.broadcast_to(np.asarray(qv, dtype=float), (n,)).ravel()
+            if qv is not None
+            else np.zeros(n, dtype=float)
+        )
+        ws_valid = (
+            valid_mask & np.isfinite(b_arr) & np.isfinite(qv_arr) & (qv_arr >= 0.0)
+        )
+        if np.any(ws_valid):
+            m_app = np.log(a * rw_arr[ws_valid] / rt_arr[ws_valid]) / np.log(
+                phit_arr[ws_valid]
+            )
+            calc_m[ws_valid] = estimate_m_star(
+                m_app,
+                np.maximum(b_arr[ws_valid], 0.0),
+                qv_arr[ws_valid],
+                rw_arr[ws_valid],
+                phit_arr[ws_valid],
+            )
+        valid_mask = ws_valid
     elif is_unit_a_continuous_m_model(method):
         calc_m = compute_continuous_m(phit_arr, method=method)
     else:

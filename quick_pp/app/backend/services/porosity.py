@@ -191,9 +191,29 @@ async def estimate_phit_neu_den(inputs: InputData) -> List[Dict[str, float]]:
 
     rho_ma = rho_matrix(vsand=vsand, vsilt=vsilt, vclay=vclay)
     phid = density_porosity(rhob, rho_ma, inputs.fluid_point[1])
-    phit_shale = estimate_shale_porosity(nphi, phid)
-    vclb = vclay * phit_shale
-    phie = phit - vclb
+    wet_clay_rhob = (
+        ssc_model.wet_clay_point[1]
+        if ssc_model.wet_clay_point and ssc_model.wet_clay_point[1] is not None
+        else None
+    )
+    dry_clay_rhob = (
+        ssc_model.dry_clay_point[1]
+        if ssc_model.dry_clay_point and ssc_model.dry_clay_point[1] is not None
+        else 2.71
+    )
+    phit_shale = estimate_shale_porosity(
+        nphi,
+        phid,
+        vshale=vclay,
+        rho_dry_clay=dry_clay_rhob,
+        rho_wet_clay=wet_clay_rhob,
+        rho_fluid=inputs.fluid_point[1],
+    )
+    vclay_bulk = np.clip(
+        vclay * np.clip(1.0 - np.clip(phit, 0.0, 1.0), 0.0, 1.0), 0.0, 1.0
+    )
+    vclb = vclay_bulk * phit_shale
+    phie = np.clip(phit - vclb, 0.0, np.clip(phit, 0.0, 1.0))
 
     return [
         {"PHIT": float(val), "PHIE": float(e)}

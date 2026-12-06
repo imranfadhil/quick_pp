@@ -5589,8 +5589,8 @@
 						? sp.a
 						: 1.0;
 
-			// Resolve log-derived PHIT_SH up front so Track 2 (m* fallback), Track 3 (Porosity),
-			// and Track 4 (Qvn fallback) all share the exact same shale-porosity values.
+			// Resolve log-derived PHIT_SH up front so Track 3 (Porosity) and Track 4 (Qvn fallback)
+			// share the exact same smooth shale-porosity values.
 			const phitShCurve = wellData.curves['PHIT_SH'] ?? [];
 			const phidCurve = wellData.curves['PHID'] ?? [];
 			const hasFiniteSwCurve = (arr?: Array<number | null>) =>
@@ -5599,40 +5599,39 @@
 			const useHcSw =
 				workbench.lithoParams.logCorrectionMode === 'hc' &&
 				(workbench.lithoParams.enableHcCorrection || workbench.lithoParams.useHcCorrected);
-			const nphiSwCurve =
-				useEnhSw && hasFiniteSwCurve(wellData.curves['NPHI_ENH'])
-					? wellData.curves['NPHI_ENH']!
-					: useHcSw && hasFiniteSwCurve(wellData.curves['NPHI_HC'])
-						? wellData.curves['NPHI_HC']!
-						: (wellData.curves['NPHI'] ?? []);
 			const rhobSwCurve =
 				useEnhSw && hasFiniteSwCurve(wellData.curves['RHOB_ENH'])
 					? wellData.curves['RHOB_ENH']!
 					: useHcSw && hasFiniteSwCurve(wellData.curves['RHOB_HC'])
 						? wellData.curves['RHOB_HC']!
 						: (wellData.curves['RHOB'] ?? []);
+			const shalePoroCandidates: number[] = [];
+			for (const idx of indices) {
+				if (isCoalIdx(idx)) continue;
+				const vsh = getVshale(idx);
+				if (!Number.isFinite(vsh) || vsh < 0.65) continue;
+				const phiCand = Number.isFinite(phidCurve[idx])
+					? phidCurve[idx]
+					: Number.isFinite(phitRaw[idx])
+						? phitRaw[idx]
+						: Number.isFinite(rhobSwCurve[idx])
+							? (2.65 - rhobSwCurve[idx]) / 1.65
+							: NaN;
+				if (Number.isFinite(phiCand) && phiCand > 0 && phiCand <= 0.6) {
+					shalePoroCandidates.push(Math.max(0.02, Math.min(0.5, phiCand)));
+				}
+			}
+			const fallbackShalePoro =
+				shalePoroCandidates.length >= 3 ? percentile(shalePoroCandidates, 0.5) : 0.15;
 			const phiShByIdx = new Map<number, number>();
 			for (const idx of indices) {
 				if (isCoalIdx(idx)) continue;
-				let phiSh: number | null = null;
 				const savedPhiSh = phitShCurve[idx];
-				if (Number.isFinite(savedPhiSh) && savedPhiSh >= 0 && savedPhiSh <= 1.0) {
-					phiSh = savedPhiSh;
-				} else {
-					const nphiVal = nphiSwCurve[idx];
-					let phidVal = phidCurve[idx];
-					if (!Number.isFinite(phidVal)) {
-						const rhobVal = rhobSwCurve[idx];
-						if (Number.isFinite(rhobVal)) {
-							phidVal = (2.65 - rhobVal) / (2.65 - 1.0);
-						}
-					}
-					if (Number.isFinite(nphiVal) && Number.isFinite(phidVal)) {
-						const diff = nphiVal - phidVal;
-						phiSh = Math.max(0.01, Math.min(1.0, diff > 0 ? diff : phidVal));
-					}
-				}
-				if (phiSh !== null && Number.isFinite(phiSh) && phiSh >= 0 && phiSh <= 1.0) {
+				const phiSh =
+					Number.isFinite(savedPhiSh) && savedPhiSh >= 0 && savedPhiSh <= 1.0
+						? savedPhiSh
+						: fallbackShalePoro;
+				if (Number.isFinite(phiSh) && phiSh >= 0 && phiSh <= 1.0) {
 					phiShByIdx.set(idx, phiSh);
 				}
 			}
@@ -5767,32 +5766,9 @@
 					if (Number.isFinite(mStarCurve[idx]) && mStarCurve[idx] > 0) {
 						mStarVal = mStarCurve[idx];
 					} else if (phi > 0.01 && phi < 0.6) {
-						const rwVal =
-							Number.isFinite(rwCurve[idx]) && rwCurve[idx] > 0
-								? rwCurve[idx]
-								: getRwAtDepth(d);
-						let tempC =
-							sp.surfaceTemp +
-							(sp.measSystem === 'imperial'
-								? (sp.tempGradient * ((d * 3.28084) / 1000) * 5) / 9
-								: sp.tempGradient * (d / 1000));
-						tempC = Math.max(5, Math.min(250, tempC));
-						const bVal = Math.max(
-							0,
-							(-1.28 + 0.225 * tempC - 0.0004059 * tempC ** 2) /
-								(1 + Math.pow(rwVal, 1.23) * (0.045 * tempC - 0.27))
-						);
-						const vsh = getVshale(idx);
-						const qvVal =
-							Number.isFinite(qvCurve[idx]) && qvCurve[idx] >= 0
-								? qvCurve[idx]
-								: Number.isFinite(vsh) && vsh >= 0
-									? isQvnMode
-										? (vsh * (phiShByIdx.get(idx) ?? 0.15)) / phi
-										: (0.16 * vsh) / phi
-									: 0;
-						const factor = Math.max(1.0, 1 + bVal * qvVal * rwVal);
-						mStarVal = mVal - Math.log(factor) / Math.log(phi);
+						// Clean-rock cementation exponent m is used directly as intrinsic m*
+						// so Waxman-Smits applies clay conductivity rather than cancelling it.
+						mStarVal = mVal;
 					}
 				}
 				mStarX.push(
@@ -6015,11 +5991,14 @@
 						qVal = rawQ;
 					} else {
 						const phi = phitRaw[idx];
-						const vsh = getVshale(idx);
-						if (Number.isFinite(phi) && phi > 0.02 && Number.isFinite(vsh) && vsh >= 0) {
+						const rawClay = Number.isFinite(vclay[idx]) ? vclay[idx] : getVshale(idx);
+						if (Number.isFinite(phi) && phi > 0.02 && Number.isFinite(rawClay) && rawClay >= 0) {
+							const vclayBulk = Math.max(0, Math.min(1, rawClay * Math.max(0, 1 - phi)));
+							const rhoClay = Number.isFinite(sp.rhoDryClay) && sp.rhoDryClay > 0 ? sp.rhoDryClay : 2.71;
+							const cecClay = Number.isFinite(sp.cecClay) && sp.cecClay >= 0 ? sp.cecClay : 0.1;
 							qVal = isQvnMode
-								? (vsh * (phiShByIdx.get(idx) ?? 0.15)) / phi
-								: (0.16 * vsh) / phi;
+								? Math.min(1.0, (vclayBulk * (phiShByIdx.get(idx) ?? 0.15)) / phi)
+								: (vclayBulk * rhoClay * cecClay) / phi;
 						}
 					}
 				}
@@ -6554,7 +6533,7 @@
 								}]
 							: []),
 						...(mStarFinite.length > 0
-							? [{ traceName: 'm* (WS)', label: 'm*', title: 'Waxman-Smits intrinsic cementation exponent (m* = m − ln(1 + B·Qv·Rw) / ln(φ))', color: '#7C3AED', kind: 'solid' as const }]
+							? [{ traceName: 'm* (WS)', label: 'm*', title: 'Waxman-Smits intrinsic cementation exponent (m*)', color: '#7C3AED', kind: 'solid' as const }]
 							: [])
 					]
 				},

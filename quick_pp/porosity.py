@@ -7,6 +7,7 @@ thin-bed sand porosity partitioning, and the continuous apparent fluid density
 """
 
 import numpy as np
+import pandas as pd
 
 from quick_pp import logger
 from quick_pp.config import Config
@@ -116,24 +117,146 @@ def estimate_shale_porosity_trend(
         f"Calculating clay porosity with dry clay density: {rho_dry_clay} g/cm³"
     )
     phi_clay = (rho_dry_clay - rho_clw) / (rho_dry_clay - rho_fluid)
-    logger.debug(f"Clay porosity range: {phi_clay.min():.3f} - {phi_clay.max():.3f}")
+    phi_arr = np.asarray(phi_clay, dtype=float)
+    if phi_arr.size > 0 and np.any(np.isfinite(phi_arr)):
+        logger.debug(
+            f"Clay porosity range: {float(np.nanmin(phi_arr)):.3f} - {float(np.nanmax(phi_arr)):.3f}"
+        )
     return phi_clay
 
 
-def estimate_shale_porosity(nphi, phit):
-    """
-    Computes shale porosity from neutron porosity and total porosity.
+def estimate_shale_porosity(
+    nphi,
+    phit,
+    vshale=None,
+    rho_dry_clay=None,
+    rho_wet_clay=None,
+    rho_fluid: float = 1.0,
+    shale_vsh_cutoff: float = 0.65,
+    window: int = 31,
+):
+    """Estimate smooth shale total porosity (PHIT_SH) from shale intervals or wet-clay endpoint.
+
+    Uses a three-tier petrophysical hierarchy to avoid the discontinuities and Vclay^2
+    double-counting of point-by-point ``NPHI - PHID``:
+
+    1. **Shale-interval compaction trend** (when ``vshale`` is provided and shale beds exist):
+       Takes a centered rolling median of ``phit`` across high-Vshale samples
+       (``vshale >= shale_vsh_cutoff``, relaxing to ``max(0.50, Q80(vshale))`` if sparse)
+       and linearly interpolates across sand/reservoir gaps.
+    2. **Wet-clay density endpoint** (when ``rho_dry_clay`` and ``rho_wet_clay`` are provided,
+       or when a filtered interval contains no shale beds):
+       ``(rho_dry_clay - rho_wet_clay) / (rho_dry_clay - rho_fluid)``.
+    3. **Neutron–density shale-bed fallback** (legacy 2-arg call without ``vshale`` or clay
+       densities): identifies shale beds from high positive ``NPHI - PHIT`` separation
+       (``>= max(0.05, Q75)`` with ``NPHI >= 0.15``) and interpolates their smoothed ``PHIT``;
+       falls back to ``0.15`` for clean-only intervals or clipped ``phit`` for tiny (<5) inputs.
 
     Args:
-        nphi (np.ndarray or float): Neutron porosity (hydrocarbon corrected) [fraction].
-        phit (np.ndarray or float): Total porosity [fraction].
+        nphi (np.ndarray or float): Neutron porosity [fraction].
+        phit (np.ndarray or float): Total or density porosity [fraction].
+        vshale (np.ndarray, optional): Shale or clay volume [fraction] used to mask pure-shale beds.
+        rho_dry_clay (float, optional): Dry clay bulk density [g/cm³].
+        rho_wet_clay (float, optional): Wet clay endpoint bulk density [g/cm³].
+        rho_fluid (float, optional): Fluid density [g/cm³]. Defaults to 1.0.
+        shale_vsh_cutoff (float, optional): Minimum Vshale for pure-shale mask. Defaults to 0.65.
+        window (int, optional): Rolling median window (samples) for shale compaction trend. Defaults to 31.
 
     Returns:
-        np.ndarray or float: Shale porosity [fraction].
-
+        np.ndarray or float: Smooth shale porosity [fraction], clipped to ``[0.02, 0.50]``.
     """
-    phit_sh = nphi - phit
-    return np.where(phit_sh > 0, phit_sh, phit).clip(1e-2, 1.0)
+    is_scalar = np.isscalar(nphi) and np.isscalar(phit) and vshale is None
+    phit_arr = np.asarray(phit, dtype=float)
+    nphi_arr = np.asarray(nphi, dtype=float)
+    orig_shape = np.broadcast(phit_arr, nphi_arr).shape
+    phit_flat = np.broadcast_to(phit_arr, orig_shape).ravel()
+    nphi_flat = np.broadcast_to(nphi_arr, orig_shape).ravel()
+    n = phit_flat.size
+
+    # Compute optional wet-clay density endpoint scalar
+    phi_sh_endpoint = None
+    if (
+        rho_dry_clay is not None
+        and rho_wet_clay is not None
+        and np.isfinite(rho_dry_clay)
+        and np.isfinite(rho_wet_clay)
+        and np.isfinite(rho_fluid)
+        and float(rho_dry_clay) > float(rho_fluid)
+        and float(rho_dry_clay) > float(rho_wet_clay)
+    ):
+        phi_sh_endpoint = float(
+            np.clip(
+                (float(rho_dry_clay) - float(rho_wet_clay))
+                / (float(rho_dry_clay) - float(rho_fluid)),
+                0.02,
+                0.50,
+            )
+        )
+
+    def _smooth_from_mask(mask: np.ndarray) -> np.ndarray:
+        vals = np.where(mask, np.clip(phit_flat, 0.02, 0.50), np.nan)
+        win = max(1, int(window))
+        smoothed_shale = (
+            pd.Series(vals)
+            .rolling(win, center=True, min_periods=1)
+            .median()
+            .where(mask)
+        )
+        trend = smoothed_shale.interpolate(
+            method="linear", limit_direction="both"
+        ).to_numpy(dtype=float)
+        return np.clip(trend, 0.02, 0.50)
+
+    result = None
+
+    # Tier 1: Shale-interval PHIT compaction trend using Vshale/Vclay mask
+    if vshale is not None and n >= 3:
+        vsh_flat = np.broadcast_to(np.asarray(vshale, dtype=float), orig_shape).ravel()
+        valid = (
+            np.isfinite(phit_flat)
+            & (phit_flat > 0.0)
+            & (phit_flat <= 0.60)
+            & np.isfinite(vsh_flat)
+        )
+        shale_mask = valid & (vsh_flat >= float(shale_vsh_cutoff))
+        if int(shale_mask.sum()) < 5 and np.any(valid):
+            thresh = max(0.50, float(np.nanquantile(vsh_flat[valid], 0.80)))
+            shale_mask = valid & (vsh_flat >= thresh)
+        if int(shale_mask.sum()) >= 3:
+            result = _smooth_from_mask(shale_mask)
+
+    # Tier 2: Wet-clay density endpoint (clean-only zones or explicit endpoint)
+    if result is None and phi_sh_endpoint is not None:
+        result = np.full(n, phi_sh_endpoint, dtype=float)
+
+    # Tier 3: Legacy 2-arg (nphi, phit) fallback — identify shale beds by N-D separation
+    if result is None:
+        if n >= 5:
+            valid = (
+                np.isfinite(nphi_flat)
+                & np.isfinite(phit_flat)
+                & (phit_flat > 0.0)
+                & (phit_flat <= 0.60)
+            )
+            if np.any(valid):
+                sep = nphi_flat - phit_flat
+                sep_thresh = max(0.05, float(np.nanquantile(sep[valid], 0.75)))
+                shale_mask = valid & (sep >= sep_thresh) & (nphi_flat >= 0.15)
+                if int(shale_mask.sum()) >= 3:
+                    result = _smooth_from_mask(shale_mask)
+            if result is None:
+                result = np.full(n, 0.15, dtype=float)
+        else:
+            result = np.where(
+                np.isfinite(phit_flat) & (phit_flat > 0.0),
+                np.clip(phit_flat, 0.02, 0.50),
+                0.15,
+            )
+
+    out = result.reshape(orig_shape)
+    if is_scalar:
+        return float(out.item())
+    return out
 
 
 def rho_matrix(**volumetrics):

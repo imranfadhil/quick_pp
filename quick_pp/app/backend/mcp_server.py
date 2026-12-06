@@ -73,7 +73,7 @@ from quick_pp.qaqc import (
 )
 from quick_pp.saturation import (
     estimate_b_waxman_smits,
-    estimate_qvn,
+    estimate_qv,
     estimate_rw_temperature_salinity,
     estimate_temperature_gradient,
     waxman_smits_saturation,
@@ -1226,10 +1226,29 @@ def tool_evaluate_with_conformal_bounds(
         0.005,
         0.48,
     )
-    phit_sh = np.asarray(
-        estimate_shale_porosity(nphi_v.to_numpy(), phid_ref), dtype=float
+    wet_clay_rhob = (
+        ssc_model.wet_clay_point[1]
+        if ssc_model.wet_clay_point and ssc_model.wet_clay_point[1] is not None
+        else None
     )
-    phie_ref = np.clip(phit_ref - vclay_ref * phit_sh, 0.0, phit_ref)
+    dry_clay_rhob = (
+        ssc_model.dry_clay_point[1]
+        if ssc_model.dry_clay_point and ssc_model.dry_clay_point[1] is not None
+        else 2.71
+    )
+    phit_sh = np.asarray(
+        estimate_shale_porosity(
+            nphi_v.to_numpy(),
+            phid_ref,
+            vshale=vclay_ref,
+            rho_dry_clay=dry_clay_rhob,
+            rho_wet_clay=wet_clay_rhob,
+            rho_fluid=1.0,
+        ),
+        dtype=float,
+    )
+    vclay_bulk_ref = np.clip(vclay_ref * np.clip(1.0 - phit_ref, 0.0, 1.0), 0.0, 1.0)
+    phie_ref = np.clip(phit_ref - vclay_bulk_ref * phit_sh, 0.0, phit_ref)
 
     # Anchor PHIT to Core Porosity (CPORE) where present
     core_poro_anchored = 0
@@ -1264,10 +1283,14 @@ def tool_evaluate_with_conformal_bounds(
     temp = estimate_temperature_gradient(depths_v, "metric")
     rw = estimate_rw_temperature_salinity(temp, water_salinity)
     b_ws = estimate_b_waxman_smits(temp, rw)
-    qvn = estimate_qvn(vclay_ref, phit_ref, 2.70)
+    qv_ref = estimate_qv(
+        vclay_bulk_ref, phit_ref, rho_clay=dry_clay_rhob, cec_clay=0.10
+    )
     swt_ref = np.clip(
         np.asarray(
-            waxman_smits_saturation(rt_v.to_numpy(), rw, phit_ref, b_ws, qvn, m=2.0),
+            waxman_smits_saturation(
+                rt_v.to_numpy(), rw, phit_ref, Qv=qv_ref, B=b_ws, m=2.0
+            ),
             dtype=float,
         ),
         0.0,
@@ -1433,7 +1456,9 @@ def tool_evaluate_with_conformal_bounds(
 
     q_hats = {
         t: round(float(q), 4)
-        for t, q in zip(target_cols, getattr(conformal_model, "conformal_q_", []), strict=False)
+        for t, q in zip(
+            target_cols, getattr(conformal_model, "conformal_q_", []), strict=False
+        )
     }
     stats = {
         col: _curve_summary_stats(out_df[col])
