@@ -175,21 +175,28 @@ export function sampleLogFluidAtDepth(
 	}
 	if (Math.abs(depths[best] - depthMdM) > maxDistM) return null;
 
-	const gasFlag = curves['GAS_FLAG']?.[best];
-	const oilFlag = curves['OIL_FLAG']?.[best];
-	const vgas = curves['VGAS']?.[best];
-	const voil = curves['VOIL']?.[best];
-	if ((typeof gasFlag === 'number' && gasFlag > 0) || (typeof vgas === 'number' && vgas > 0.005)) {
-		return 'GAS';
-	}
-	if ((typeof oilFlag === 'number' && oilFlag > 0) || (typeof voil === 'number' && voil > 0.005)) {
-		return 'OIL';
-	}
 	const sw =
 		curves['SWT']?.[best] ??
 		curves['SWE']?.[best] ??
 		curves['SW']?.[best] ??
 		null;
+	const isDefiniteWater = typeof sw === 'number' && Number.isFinite(sw) && sw >= 0.85;
+	const gasFlag = curves['GAS_FLAG']?.[best];
+	const oilFlag = curves['OIL_FLAG']?.[best];
+	const vgas = curves['VGAS']?.[best];
+	const voil = curves['VOIL']?.[best];
+	if (
+		!isDefiniteWater &&
+		((typeof gasFlag === 'number' && gasFlag > 0) || (typeof vgas === 'number' && vgas > 0.005))
+	) {
+		return 'GAS';
+	}
+	if (
+		!isDefiniteWater &&
+		((typeof oilFlag === 'number' && oilFlag > 0) || (typeof voil === 'number' && voil > 0.005))
+	) {
+		return 'OIL';
+	}
 	const hasFlags =
 		(curves['GAS_FLAG'] && curves['GAS_FLAG'][best] !== null && curves['GAS_FLAG'][best] !== undefined) ||
 		(curves['OIL_FLAG'] && curves['OIL_FLAG'][best] !== null && curves['OIL_FLAG'][best] !== undefined);
@@ -672,12 +679,15 @@ export function buildFptTrackPlotItems(opts: FptLogTrackBuildOptions): FptLogTra
 				p.zone_group && p.zone_group !== 'ALL' && p.zone_group !== p.zone
 					? `${p.zone || '—'} (${p.zone_group})`
 					: p.zone || '—',
+				p.fit_residual !== null && p.fit_residual !== undefined && Number.isFinite(p.fit_residual)
+					? ` · Resid ${p.fit_residual >= 0 ? '+' : ''}${p.fit_residual.toFixed(1)} ${pu}`
+					: '',
 				mismatch && logFl ? `<br>⚠ Log fluid: ${logFl} (check transition / cutoffs)` : ''
 			]),
 			hovertemplate:
 				'<b>FPT · %{customdata[0]}</b><br>' +
-				'P: %{customdata[1]} · Exc: %{customdata[2]}<br>' +
-				'Mob: %{customdata[3]} · %{customdata[4]}%{customdata[5]}<extra></extra>',
+				'P: %{customdata[1]} · Exc: %{customdata[2]}%{customdata[5]}<br>' +
+				'Mob: %{customdata[3]} · %{customdata[4]}%{customdata[6]}<extra></extra>',
 			showlegend: false,
 			marker: {
 				size: activeValid.map((e) => (e.mismatch ? 8 : 7)),
@@ -768,11 +778,12 @@ export function buildFptContactPlotItems(opts: FptContactPlotOptions): {
 			zoneEntries.push([zn, zr]);
 		}
 	} else {
-		zoneEntries.push(['', { contacts: res.contacts }]);
+		zoneEntries.push(['', { contacts: res.contacts, log_reconciliation: res.log_reconciliation }]);
 	}
 
 	for (const [zName, zRes] of zoneEntries) {
 		const grpPrefix = zoneEntries.length > 1 && zName ? `[${zName}] ` : '';
+		const recon = zRes?.log_reconciliation ?? null;
 		for (const cRaw of Object.values(zRes.contacts ?? {})) {
 			const c = cRaw as FptContact | undefined;
 			if (!c || !Number.isFinite(c.tvdss_p50_m)) continue;
@@ -787,6 +798,7 @@ export function buildFptContactPlotItems(opts: FptContactPlotOptions): {
 			if (!Number.isFinite(yP50)) continue;
 
 			const color = FPT_FLUID_COLORS[c.lower_fluid] ?? '#3B82F6';
+			const isExtrap = Boolean(c.is_extrapolated);
 			if (Number.isFinite(yP10) && Number.isFinite(yP90) && Math.abs(yP90 - yP10) > 0.05) {
 				shapes.push({
 					type: 'rect',
@@ -797,7 +809,7 @@ export function buildFptContactPlotItems(opts: FptContactPlotOptions): {
 					y0: Math.min(yP10, yP90),
 					y1: Math.max(yP10, yP90),
 					fillcolor: color,
-					opacity: 0.08,
+					opacity: isExtrap ? 0.06 : 0.09,
 					line: { width: 0 },
 					layer: 'below'
 				});
@@ -810,9 +822,38 @@ export function buildFptContactPlotItems(opts: FptContactPlotOptions): {
 				x1: 1,
 				y0: yP50,
 				y1: yP50,
-				line: { color, width: 1.5, dash: 'dash' },
+				line: { color, width: isExtrap ? 1.3 : 1.5, dash: isExtrap ? 'dot' : 'dash' },
 				layer: 'above'
 			});
+
+			const rawLabel =
+				c.label && c.label !== 'OWC / FWL'
+					? c.label
+					: c.contact_type === 'OWC' || c.contact_type === 'GWC'
+						? 'FWL'
+						: c.contact_type;
+			const isFwl = c.contact_type === 'FWL' || c.contact_type === 'OWC' || c.contact_type === 'GWC';
+			const flags: string[] = [];
+			if (isExtrap) flags.push('extrap.');
+			if (isFwl && recon?.status === 'WATER_ABOVE_FWL') {
+				const wutPart =
+					typeof recon.wut_tvdss_m === 'number' && Number.isFinite(recon.wut_tvdss_m)
+						? `⚠ WUT ${formatDepth(recon.wut_tvdss_m)}`
+						: '⚠ WUT < FWL';
+				flags.push(wutPart);
+			} else if (isFwl && recon?.status === 'HC_BELOW_FWL') {
+				flags.push('⚠ HC below FWL');
+			} else if (isFwl && c.water_above_fwl && c.water_above_fwl > 0) {
+				flags.push('⚠ W < FWL');
+			}
+			const flagSuffix = flags.length > 0 ? ` (${flags.join(' · ')})` : '';
+			const borderColor =
+				isFwl && recon?.status === 'HC_BELOW_FWL'
+					? '#E11D48'
+					: isFwl && recon?.status === 'WATER_ABOVE_FWL'
+						? '#D97706'
+						: color;
+
 			annotations.push({
 				xref: 'paper',
 				yref: 'y',
@@ -824,10 +865,10 @@ export function buildFptContactPlotItems(opts: FptContactPlotOptions): {
 				captureevents: false,
 				font: { family: 'JetBrains Mono, monospace', size: 8, color: '#0F172A' },
 				bgcolor: 'rgba(255, 255, 255, 0.92)',
-				bordercolor: color,
+				bordercolor: borderColor,
 				borderwidth: 1,
 				borderpad: 1.5,
-				text: `<b>${grpPrefix}${c.label}</b> ${formatDepth(c.tvdss_p50_m)}`
+				text: `<b>${grpPrefix}${rawLabel}</b> ${formatDepth(c.tvdss_p50_m)}${flagSuffix}`
 			});
 		}
 	}

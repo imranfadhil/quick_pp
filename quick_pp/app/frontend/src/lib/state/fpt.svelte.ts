@@ -80,6 +80,11 @@ export const FPT_DENSITY_BOUNDS: Record<FptPhase, [number, number]> = {
 };
 
 const PRESSURE_TO_PA: Record<FptPressureUnit, number> = { psi: 6894.757293168, bar: 1e5, kPa: 1e3 };
+const PSI_TO_UNIT: Record<FptPressureUnit, number> = {
+	psi: 1.0,
+	bar: 0.0689475729,
+	kPa: 6.89475729
+};
 const DEPTH_TO_M: Record<FptDepthUnit, number> = { m: 1, ft: METERS_PER_FOOT };
 
 export function densityToGradient(rho: number, pu: FptPressureUnit, du: FptDepthUnit): number {
@@ -112,6 +117,7 @@ export interface FptPoint {
 	tvdss_display: number | null;
 	pressure_display: number;
 	excess_pressure: number | null;
+	fit_residual?: number | null;
 	used_in_fit: boolean;
 }
 
@@ -130,8 +136,11 @@ export interface FptGradient {
 	warnings: string[];
 }
 
+export type FptContactKey = 'GOC' | 'FWL' | 'OWC' | 'GWC';
+
 export interface FptContact {
-	contact_type: 'GOC' | 'OWC' | 'GWC';
+	contact_type: FptContactKey;
+	fluid_pair?: 'GAS_OIL' | 'OIL_WATER' | 'GAS_WATER' | string;
 	label: string;
 	tvdss_p10: number;
 	tvdss_p50: number;
@@ -146,12 +155,39 @@ export interface FptContact {
 	lower_fluid: FptPhase;
 	upper_density_gcc: number;
 	lower_density_gcc: number;
+	is_bracketed?: boolean;
+	is_extrapolated?: boolean;
+	extrapolation_distance?: number | null;
+	station_gap?: number | null;
+	water_above_fwl?: number | null;
+	buoyancy_pressure_at_shallowest_water?: number | null;
+	hc_below_fwl?: number | null;
+	warnings: string[];
+}
+
+export interface FptLogReconciliation {
+	status: 'CONSISTENT' | 'WATER_ABOVE_FWL' | 'HC_BELOW_FWL' | string;
+	fwl_tvdss: number;
+	fwl_tvdss_m: number;
+	gdt_tvdss: number | null;
+	gdt_tvdss_m: number | null;
+	odt_tvdss: number | null;
+	odt_tvdss_m: number | null;
+	wut_tvdss: number | null;
+	wut_tvdss_m: number | null;
+	wut_well?: string | null;
+	wut_zone?: string | null;
+	water_above_fwl: number | null;
+	implied_buoyancy_pressure: number | null;
+	hc_below_fwl: number | null;
+	depth_unit: FptDepthUnit;
+	pressure_unit: FptPressureUnit;
 	warnings: string[];
 }
 
 export interface ZoneAnalysisResult {
 	gradients: Partial<Record<FptPhase, FptGradient>>;
-	contacts: Partial<Record<'GOC' | 'OWC' | 'GWC', FptContact>>;
+	contacts: Partial<Record<FptContactKey, FptContact>>;
 	plot_lines: Partial<Record<FptPhase, Array<[number, number]>>>;
 	reference: { gradient: number; density_gcc: number; datum_tvdss: number; datum_pressure: number };
 	warnings: string[];
@@ -166,6 +202,7 @@ export interface ZoneAnalysisResult {
 	source?: 'tops' | 'custom' | 'zone';
 	allowed_fluids?: FptPhase[];
 	zone_offsets?: FptZoneOffset[];
+	log_reconciliation?: FptLogReconciliation | null;
 }
 
 export interface FptRegionalWater extends FptGradient {
@@ -176,7 +213,7 @@ export interface FptRegionalWater extends FptGradient {
 export interface FptResult {
 	points: FptPoint[];
 	gradients: Partial<Record<FptPhase, FptGradient>>;
-	contacts: Partial<Record<'GOC' | 'OWC' | 'GWC', FptContact>>;
+	contacts: Partial<Record<FptContactKey, FptContact>>;
 	plot_lines: Partial<Record<FptPhase, Array<[number, number]>>>;
 	reference: { gradient: number; density_gcc: number; datum_tvdss: number; datum_pressure: number };
 	shared_reference?: {
@@ -195,6 +232,7 @@ export interface FptResult {
 	n_missing_tvdss: number;
 	by_zone?: Record<string, ZoneAnalysisResult>;
 	active_zone?: string | null;
+	log_reconciliation?: FptLogReconciliation | null;
 	group_mode?: FptGroupMode;
 	available_zones?: string[];
 	available_groups?: string[];
@@ -230,6 +268,10 @@ class FptState {
 	depthUnit = $state<FptDepthUnit>('m');
 	method = $state<FptMethod>('ols');
 	nSimulations = $state<number>(2000);
+	/** Gauge repeatability uncertainty floor (psi) propagated into fit covariance for realistic P10–P90 bands. */
+	gaugeUncertaintyPsi = $state<number>(1.0);
+	/** Survey / TVDSS depth uncertainty floor (m) propagated into fit covariance. */
+	depthUncertaintyM = $state<number>(0.0);
 	useZoneFilter = $state<boolean>(true);
 	/** Live compartment grouping mode: Tops-driven by default, falling back to raw zone when untagged. */
 	groupMode = $state<FptGroupMode>('tops');
@@ -863,6 +905,8 @@ class FptState {
 		if (p.depthUnit) this.depthUnit = p.depthUnit;
 		if (p.method) this.method = p.method;
 		if (Number.isFinite(p.nSimulations)) this.nSimulations = p.nSimulations;
+		if (Number.isFinite(p.gaugeUncertaintyPsi)) this.gaugeUncertaintyPsi = Math.max(0, Number(p.gaugeUncertaintyPsi));
+		if (Number.isFinite(p.depthUncertaintyM)) this.depthUncertaintyM = Math.max(0, Number(p.depthUncertaintyM));
 		if (typeof p.useZoneFilter === 'boolean') this.useZoneFilter = p.useZoneFilter;
 		if (typeof p.groupByWell === 'boolean') this.groupByWell = p.groupByWell;
 		if (Array.isArray(p.zoneGroups)) {
@@ -1376,6 +1420,10 @@ class FptState {
 				overrides_by_zone: this.buildOverridesByZone(),
 				point_overrides: pointOverridesPayload,
 				n_simulations: Math.max(0, Math.round(this.nSimulations || 0)),
+				gauge_uncertainty: Math.max(0, Number(this.gaugeUncertaintyPsi || 0)) * PSI_TO_UNIT[this.pressureUnit],
+				depth_uncertainty:
+					Math.max(0, Number(this.depthUncertaintyM || 0)) / DEPTH_TO_M[this.depthUnit],
+				include_log_reconciliation: true,
 				allowed_fluids: this.allowedFluids,
 				allowed_fluids_by_zone:
 					Object.keys(allowedByZonePayload).length > 0 ? allowedByZonePayload : null,
@@ -1509,23 +1557,29 @@ class FptState {
 	}
 
 	/** Contact depth in metres TVDSS (storage/SHF reference). Optional zone target. */
-	contactTvdssM(key: 'GOC' | 'OWC' | 'GWC', zone?: string): number | null {
+	contactTvdssM(key: FptContactKey, zone?: string): number | null {
+		const pickFrom = (contactsObj: Partial<Record<FptContactKey, FptContact>> | undefined): number | null => {
+			if (!contactsObj) return null;
+			const c =
+				key === 'FWL'
+					? (contactsObj.FWL ?? contactsObj.OWC ?? contactsObj.GWC)
+					: contactsObj[key];
+			return c && Number.isFinite(c.tvdss_p50_m) ? c.tvdss_p50_m : null;
+		};
 		const targetZone = zone ?? (this.activeZone !== 'ALL' ? this.activeZone : undefined);
 		if (targetZone && this.result?.by_zone) {
 			const matchedKey = Object.keys(this.result.by_zone).find(
 				(k) => k.trim().toUpperCase() === targetZone.trim().toUpperCase()
 			);
 			if (matchedKey && this.result.by_zone[matchedKey]) {
-				const c = this.result.by_zone[matchedKey].contacts[key];
-				return c && Number.isFinite(c.tvdss_p50_m) ? c.tvdss_p50_m : null;
+				return pickFrom(this.result.by_zone[matchedKey].contacts);
 			}
 		}
-		const c = this.result?.contacts?.[key];
-		return c && Number.isFinite(c.tvdss_p50_m) ? c.tvdss_p50_m : null;
+		return pickFrom(this.result?.contacts);
 	}
 
-	/** Push the FWL (OWC or GWC) into the multi-well SHF parameters (block-scoped when compartment has a single fault_block). */
-	applyFwlToShf(key: 'OWC' | 'GWC', zone?: string): void {
+	/** Push the FWL into the multi-well SHF parameters (block-scoped when compartment has a single fault_block). */
+	applyFwlToShf(key: 'FWL' | 'OWC' | 'GWC' = 'FWL', zone?: string): void {
 		const targetZone = zone ?? (this.activeZone !== 'ALL' ? this.activeZone : this.scopeZones()?.[0]);
 		const z = this.contactTvdssM(key, targetZone);
 		if (z === null) return;
@@ -1561,7 +1615,7 @@ class FptState {
 		appStatus.success(this.lastApplied);
 	}
 
-	async writeContactsToWells(owcName: 'FWL' | 'OWC' = 'FWL', zone?: string): Promise<void> {
+	async writeContactsToWells(owcName: 'FWL' | 'OWC' | 'GWC' = 'FWL', zone?: string): Promise<void> {
 		const base = this.base();
 		if (!base || !this.result) return;
 		const targetZone = zone ?? this.activeZone;
@@ -1578,10 +1632,10 @@ class FptState {
 				let nCompartments = 0;
 				for (const [gName, zRes] of Object.entries(this.result.by_zone)) {
 					const contacts: Record<string, number> = {};
-					for (const k of ['GOC', 'OWC', 'GWC'] as const) {
-						const c = zRes.contacts?.[k];
-						if (c && Number.isFinite(c.tvdss_p50_m)) contacts[k] = c.tvdss_p50_m;
-					}
+					const gocC = zRes.contacts?.GOC;
+					if (gocC && Number.isFinite(gocC.tvdss_p50_m)) contacts.GOC = gocC.tvdss_p50_m;
+					const fwlC = zRes.contacts?.FWL ?? zRes.contacts?.OWC ?? zRes.contacts?.GWC;
+					if (fwlC && Number.isFinite(fwlC.tvdss_p50_m)) contacts.FWL = fwlC.tvdss_p50_m;
 					if (!Object.keys(contacts).length) continue;
 					const members = this.memberZonesOf(gName);
 					const gBlockTag = (zRes.fault_block ?? '').trim() || null;
@@ -1622,10 +1676,10 @@ class FptState {
 			}
 
 			const contacts: Record<string, number> = {};
-			for (const k of ['GOC', 'OWC', 'GWC'] as const) {
-				const z = this.contactTvdssM(k, targetZone !== 'ALL' ? targetZone : undefined);
-				if (z !== null) contacts[k] = z;
-			}
+			const zGoc = this.contactTvdssM('GOC', targetZone !== 'ALL' ? targetZone : undefined);
+			if (zGoc !== null) contacts.GOC = zGoc;
+			const zFwl = this.contactTvdssM('FWL', targetZone !== 'ALL' ? targetZone : undefined);
+			if (zFwl !== null) contacts.FWL = zFwl;
 			if (!Object.keys(contacts).length) return;
 			const members = targetZone && targetZone !== 'ALL' ? this.memberZonesOf(targetZone) : [];
 			const bzKey =
@@ -1677,6 +1731,8 @@ class FptState {
 			depthUnit: this.depthUnit,
 			method: this.method,
 			nSimulations: this.nSimulations,
+			gaugeUncertaintyPsi: this.gaugeUncertaintyPsi,
+			depthUncertaintyM: this.depthUncertaintyM,
 			useZoneFilter: this.useZoneFilter,
 			groupMode: this.groupMode,
 			groupZones: this.groupMode !== 'none',
@@ -1903,6 +1959,13 @@ class FptState {
 			manual_overrides: buildOv(params.overrides),
 			overrides_by_zone: overridesByZone,
 			n_simulations: 500,
+			gauge_uncertainty:
+				Math.max(0, Number(params.gaugeUncertaintyPsi ?? this.gaugeUncertaintyPsi ?? 1.0)) *
+				PSI_TO_UNIT[pu],
+			depth_uncertainty:
+				Math.max(0, Number(params.depthUncertaintyM ?? this.depthUncertaintyM ?? 0.0)) /
+				DEPTH_TO_M[depthUnit],
+			include_log_reconciliation: true,
 			allowed_fluids: allowedFluids,
 			allowed_fluids_by_zone:
 				Object.keys(allowedFluidsByZone).length > 0 ? allowedFluidsByZone : null,

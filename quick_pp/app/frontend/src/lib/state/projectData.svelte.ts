@@ -3689,6 +3689,56 @@ class ProjectDataState {
 			}
 		}
 
+		// Carry forward saved FPT interpretation settings (regression, overrides, shared water, allowed fluids)
+		const savedFptMap = (this.projectModuleParams as any)?.fpt;
+		let savedFptParams: Record<string, any> = {};
+		if (savedFptMap && typeof savedFptMap === 'object') {
+			const exactAll = savedFptMap['all']?.params;
+			if (exactAll && typeof exactAll === 'object') {
+				savedFptParams = exactAll;
+			} else {
+				const entries = Object.values(savedFptMap)
+					.filter((e: any) => e && typeof e === 'object' && e.params)
+					.sort(
+						(a: any, b: any) =>
+							(new Date(b.saved_at || 0).getTime() || 0) -
+							(new Date(a.saved_at || 0).getTime() || 0)
+					);
+				if (entries.length > 0) savedFptParams = (entries[0] as any).params ?? {};
+			}
+		}
+
+		const buildSavedOv = (ovRec: Record<string, any> | undefined): Record<string, any> => {
+			const out: Record<string, any> = {};
+			if (!ovRec || typeof ovRec !== 'object') return out;
+			for (const ph of ['GAS', 'OIL', 'WATER']) {
+				const ov = ovRec[ph];
+				if (!ov?.enabled || ov.density === null || !Number.isFinite(Number(ov.density))) {
+					continue;
+				}
+				const entry: Record<string, any> = { density_gcc: Number(ov.density) };
+				if (
+					ov.mode === 'anchor' &&
+					ov.anchorTvdss !== null &&
+					ov.anchorPressure !== null &&
+					Number.isFinite(Number(ov.anchorTvdss)) &&
+					Number.isFinite(Number(ov.anchorPressure))
+				) {
+					entry.anchor_tvdss = Number(ov.anchorTvdss);
+					entry.anchor_pressure = Number(ov.anchorPressure);
+				}
+				out[ph] = entry;
+			}
+			return out;
+		};
+		const savedOverridesByZone: Record<string, Record<string, any>> = {};
+		if (savedFptParams.overridesByZone && typeof savedFptParams.overridesByZone === 'object') {
+			for (const [z, ovMap] of Object.entries(savedFptParams.overridesByZone)) {
+				const built = buildSavedOv(ovMap as Record<string, any>);
+				if (Object.keys(built).length > 0) savedOverridesByZone[z] = built;
+			}
+		}
+
 		const res = await postJson<any>(
 			`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/fpt/analyze`,
 			{
@@ -3696,11 +3746,30 @@ class ProjectDataState {
 				zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
 				pressure_unit: 'psi',
 				depth_unit: 'm',
-				method: 'ols',
+				regression_method: savedFptParams.method || 'ols',
 				n_simulations: 2000,
-				group_zones: true,
+				gauge_uncertainty: Number.isFinite(Number(savedFptParams.gaugeUncertaintyPsi))
+					? Math.max(0, Number(savedFptParams.gaugeUncertaintyPsi))
+					: 1.0,
+				depth_uncertainty: Number.isFinite(Number(savedFptParams.depthUncertaintyM))
+					? Math.max(0, Number(savedFptParams.depthUncertaintyM))
+					: 0.0,
+				group_by_zone: true,
+				group_mode: fptGroupsToSend.length > 0 ? 'custom' : (savedFptParams.groupMode || 'tops'),
 				group_by_well: false,
-				zone_groups: fptGroupsToSend.length > 0 ? fptGroupsToSend : null
+				zone_groups: fptGroupsToSend.length > 0 ? fptGroupsToSend : null,
+				manual_overrides: buildSavedOv(savedFptParams.overrides),
+				overrides_by_zone: savedOverridesByZone,
+				allowed_fluids:
+					Array.isArray(savedFptParams.allowedFluids) && savedFptParams.allowedFluids.length > 0
+						? savedFptParams.allowedFluids
+						: null,
+				allowed_fluids_by_zone:
+					savedFptParams.allowedFluidsByZone &&
+					typeof savedFptParams.allowedFluidsByZone === 'object'
+						? savedFptParams.allowedFluidsByZone
+						: null,
+				shared_regional_water: Boolean(savedFptParams.sharedRegionalWater)
 			}
 		);
 
@@ -3708,7 +3777,7 @@ class ProjectDataState {
 			contactsObj: Record<string, any> | undefined | null
 		): ShfMdtPrior | null => {
 			if (!contactsObj || typeof contactsObj !== 'object') return null;
-			const c = contactsObj.OWC ?? contactsObj.GWC;
+			const c = contactsObj.FWL ?? contactsObj.OWC ?? contactsObj.GWC;
 			if (!c || typeof c !== 'object') return null;
 			const p50 = Number(c.tvdss_p50_m ?? c.tvdss_p50);
 			if (!Number.isFinite(p50)) return null;
@@ -3720,7 +3789,7 @@ class ProjectDataState {
 				fwl: Number(p50.toFixed(2)),
 				...(hasBand ? { p10: Number(p10.toFixed(2)), p90: Number(p90.toFixed(2)) } : {}),
 				...(tol !== undefined ? { tolerance: Number(tol.toFixed(2)) } : {}),
-				source: `FPT ${c.contact_type ?? 'OWC/GWC'} (P50)`
+				source: `FPT ${c.contact_type ?? 'FWL'} (P50)`
 			};
 		};
 

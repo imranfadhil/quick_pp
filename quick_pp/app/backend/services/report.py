@@ -1557,19 +1557,29 @@ def _gather_and_analyze_fpt_data(
                     contacts_res = {}
                 for c_key, c_val in contacts_res.items():
                     c_dict = c_val.to_dict()
+                    c_type_up = str(c_dict.get("contact_type", c_key)).upper()
                     p50_tvdss = _safe_float(c_dict.get("tvdss_p50"))
                     p10_tvdss = _safe_float(c_dict.get("tvdss_p10"), p50_tvdss)
                     p90_tvdss = _safe_float(c_dict.get("tvdss_p90"), p50_tvdss)
                     p_contact = _safe_float(c_dict.get("pressure_at_contact"), 0.0)
-                    delta_log = round(p50_tvdss - ref_fwl, 1)
-                    if not fwl_is_committed:
-                        status_str = (
-                            "INDICATIVE (no committed contact to reconcile against)"
-                        )
-                    elif abs(delta_log) <= 2.0:
-                        status_str = "✓ RECONCILED (< 2.0 m)"
+                    is_water_contact = c_type_up in ("FWL", "OWC", "GWC")
+                    if is_water_contact:
+                        delta_log: Optional[float] = round(p50_tvdss - ref_fwl, 1)
+                        if not fwl_is_committed:
+                            status_str = (
+                                "INDICATIVE (no committed contact to reconcile against)"
+                            )
+                        elif abs(delta_log) <= 2.0:
+                            status_str = "✓ RECONCILED (< 2.0 m)"
+                        else:
+                            status_str = f"Δ = {delta_log:+.1f} m"
                     else:
-                        status_str = f"Δ = {delta_log:+.1f} m"
+                        # Never compare GOC against ref_fwl
+                        delta_log = None
+                        status_str = "PRESSURE INTERSECTION (GOC)"
+
+                    if c_dict.get("is_extrapolated"):
+                        status_str = f"{status_str} · Extrapolated"
 
                     c_lbl = c_dict.get("label", c_dict.get("contact_type", c_key))
                     if len(compartments) > 1:
@@ -1578,10 +1588,14 @@ def _gather_and_analyze_fpt_data(
                         {
                             "compartment": comp_name,
                             "contact_type": c_lbl,
+                            "fluid_pair": c_dict.get("fluid_pair"),
                             "tvdss_p50": p50_tvdss,
                             "tvdss_p10": p10_tvdss,
                             "tvdss_p90": p90_tvdss,
                             "pressure_at_contact": p_contact,
+                            "is_extrapolated": bool(
+                                c_dict.get("is_extrapolated", False)
+                            ),
                             "delta_log_tvdss": delta_log,
                             "status": status_str,
                         }

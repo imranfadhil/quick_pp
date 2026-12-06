@@ -129,7 +129,7 @@
 			`<b>%{customdata[1]}</b> · MD %{customdata[2]:.1f} ${du}<br>` +
 			`TVDSS %{y:.2f} ${du}<br>` +
 			(mode === 'excess' ? `Excess %{x:.2f} ${pu}` : `P %{x:.2f} ${pu}`) +
-			'<br>%{customdata[3]} · %{customdata[4]}<br>Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}%{customdata[7]}<extra></extra>';
+			'%{customdata[8]}<br>%{customdata[3]} · %{customdata[4]}<br>Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}%{customdata[7]}<extra></extra>';
 
 		const mkTrace = (name: string, group: FptPoint[], color: string | string[], valid: boolean) => {
 			if (!group.length) return;
@@ -147,6 +147,12 @@
 					if (p.pressure_system) tagParts.push(`PS ${p.pressure_system}`);
 					if (grpZ && grpZ.toUpperCase() !== rawZ.toUpperCase()) tagParts.push(`Group ${grpZ}`);
 					const grpSuffix = tagParts.length > 0 ? ` · ${tagParts.join(' · ')}` : '';
+					const residSuffix =
+						p.fit_residual !== null &&
+						p.fit_residual !== undefined &&
+						Number.isFinite(p.fit_residual)
+							? ` · Resid ${p.fit_residual >= 0 ? '+' : ''}${p.fit_residual.toFixed(1)} ${pu}`
+							: '';
 					return [
 						p.id,
 						p.well_name,
@@ -157,7 +163,8 @@
 						p.test_quality,
 						p.mobility ?? '—',
 						rawZ,
-						grpSuffix
+						grpSuffix,
+						residSuffix
 					];
 				}),
 				hovertemplate: hover,
@@ -308,6 +315,7 @@
 				const loFl = (c as any).lower_fluid as FptPhase;
 				if (!fpt.isFluidAllowed(upFl, zScope) || !fpt.isFluidAllowed(loFl, zScope)) continue;
 				const color = FPT_FLUID_COLORS[(c as any).lower_fluid as FptFluid] ?? '#3B82F6';
+				const isExtrap = Boolean((c as any).is_extrapolated);
 				if ((c as any).tvdss_p90 > (c as any).tvdss_p10) {
 					shapes.push({
 						type: 'rect',
@@ -318,7 +326,7 @@
 						y0: (c as any).tvdss_p10,
 						y1: (c as any).tvdss_p90,
 						fillcolor: color,
-						opacity: 0.12,
+						opacity: isExtrap ? 0.08 : 0.12,
 						line: { width: 0 },
 						layer: 'below'
 					});
@@ -331,9 +339,21 @@
 					yref: 'y',
 					y0: (c as any).tvdss_p50,
 					y1: (c as any).tvdss_p50,
-					line: { color, width: 1.4, dash: 'dash' }
+					line: { color, width: 1.4, dash: isExtrap ? 'dot' : 'dash' }
 				});
 				const half = 0.5 * ((c as any).tvdss_p90 - (c as any).tvdss_p10);
+				const extrapTag = isExtrap ? ' (extrap.)' : '';
+				const recon = zRes?.log_reconciliation;
+				const isFwl =
+					(c as any).contact_type === 'FWL' ||
+					(c as any).contact_type === 'OWC' ||
+					(c as any).contact_type === 'GWC';
+				const reconTag =
+					isFwl && recon?.status === 'WATER_ABOVE_FWL'
+						? ` · ⚠ WUT ${fmtNum(recon.wut_tvdss, 1)} ${du} (${fmtNum(recon.water_above_fwl, 1)} ${du} above FWL)`
+						: isFwl && recon?.status === 'HC_BELOW_FWL'
+							? ` · ⚠ HC ${fmtNum(recon.hc_below_fwl, 1)} ${du} below FWL`
+							: '';
 				annotations.push({
 					xref: 'paper',
 					x: 0.01,
@@ -344,14 +364,19 @@
 					showarrow: false,
 					align: 'left',
 					font: { family: 'Inter', size: 10, color: '#0F172A' },
-					bgcolor: 'rgba(255,255,255,0.85)',
-					bordercolor: color,
+					bgcolor: 'rgba(255,255,255,0.88)',
+					bordercolor:
+						isFwl && recon?.status === 'HC_BELOW_FWL'
+							? '#E11D48'
+							: isFwl && recon?.status === 'WATER_ABOVE_FWL'
+								? '#D97706'
+								: color,
 					borderwidth: 1,
 					borderpad: 2,
 					text:
-						`<b>${zPrefix}${(c as any).label}</b> ${fmtNum((c as any).tvdss_p50, 1)} ${du} TVDSS (±${fmtNum(half, 1)})` +
+						`<b>${zPrefix}${(c as any).label}${extrapTag}</b> ${fmtNum((c as any).tvdss_p50, 1)} ${du} TVDSS (±${fmtNum(half, 1)})` +
 						(mode === 'pressure' ? ` @ ${fmtNum((c as any).pressure_at_contact, 0)} ${pu}` : '') +
-						` · ρ ${fmtNum((c as any).upper_density_gcc, 2)} / ${fmtNum((c as any).lower_density_gcc, 2)} g/cc`
+						` · ρ ${fmtNum((c as any).upper_density_gcc, 2)} / ${fmtNum((c as any).lower_density_gcc, 2)} g/cc${reconTag}`
 				});
 			}
 		}

@@ -154,7 +154,7 @@ Formation Pressure Tester (RFT/MDT/XPT) data were gathered across the evaluated 
 | Contact Type | FPT TVDss P50 (m) | FPT Bracket P10–P90 (m) | Log / Capillary TVDss (m) | Contact Reconciliation Delta ($\Delta\text{TVDss}$) | Audit Reconciliation Status |
 | :--- | :---: | :---: | :---: | :---: | :---: |
 {% for c in fpt_summary.fpt_contacts %}
-| **{{ c.contact_type }}** | **{{ "%.1f"|format(c.tvdss_p50) }}** | {{ "%.1f"|format(c.tvdss_p10) }} – {{ "%.1f"|format(c.tvdss_p90) }} | {{ "%.1f"|format(sw_params.fwl) }} | {{ "%+.1f"|format(c.delta_log_tvdss) if c.delta_log_tvdss is defined else "0.0" }} m | **{{ c.status or "✓ RECONCILED" }}** |
+| **{{ c.contact_type }}** | **{{ "%.1f"|format(c.tvdss_p50) }}** | {{ "%.1f"|format(c.tvdss_p10) }} – {{ "%.1f"|format(c.tvdss_p90) }} | {{ "%.1f"|format(sw_params.fwl) if (c.delta_log_tvdss is defined and c.delta_log_tvdss is not none) else "—" }} | {{ "%+.1f m"|format(c.delta_log_tvdss) if (c.delta_log_tvdss is defined and c.delta_log_tvdss is not none) else "—" }} | **{{ c.status or "✓ RECONCILED" }}** |
 {% endfor %}
 {% endif %}
 

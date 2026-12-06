@@ -908,6 +908,57 @@ def test_resolve_fluid_zone_array_prefixed_contacts_tvdss_vs_md_and_zones():
     assert list(zones_md) == ["GAS", "GAS", "OIL", "OIL", "WATER", "WATER"]
 
 
+def test_resolve_fluid_zone_array_does_not_equate_fwl_to_owc_and_respects_wut_odt():
+    """FWL (Pc = 0) must not force OIL in wet poor sand above FWL; WUT marks WATER and ODT caps proved OIL."""
+    import pandas as pd
+
+    from quick_pp.app.backend.services.workspace import _resolve_fluid_zone_array
+
+    # Depths (TVDSS ft): 4890 (gas), 4930 (S7.4 oil <= ODT 4955), 4975 (shale gap),
+    # 5005 (S7.7 poor wet sand >= WUT 4995, still above FWL 5032.8), 5050 (below FWL)
+    tvdss = np.array([4890.0, 4930.0, 4975.0, 5005.0, 5050.0])
+    md = tvdss + 90.0
+    df = pd.DataFrame({"DEPTH": md, "TVDSS": tvdss})
+
+    # Case 1: GOC + FWL + ODT + WUT (no identifiable OWC)
+    contacts = [
+        {
+            "name": "[B1 - S2] GOC",
+            "contact_type": "GOC",
+            "tvdss": 4906.2,
+            "depth": 4996.2,
+        },
+        {"name": "S7.4 ODT", "contact_type": "ODT", "tvdss": 4955.0, "depth": 5045.0},
+        {"name": "S7.7 WUT", "contact_type": "WUT", "tvdss": 4995.0, "depth": 5085.0},
+        {
+            "name": "[B1 - S2] FWL",
+            "contact_type": "FWL",
+            "tvdss": 5032.8,
+            "depth": 5122.8,
+        },
+    ]
+    zones = _resolve_fluid_zone_array(df, df["DEPTH"], contacts)
+    assert list(zones) == ["GAS", "OIL", "", "WATER", "WATER"]
+
+    # Case 2: Only GOC + FWL (no OWC, no ODT/WUT) — above FWL below GOC stays unconstrained ("")
+    contacts_fwl_only = [
+        {
+            "name": "[B1 - S2] GOC",
+            "contact_type": "GOC",
+            "tvdss": 4906.2,
+            "depth": 4996.2,
+        },
+        {
+            "name": "[B1 - S2] FWL",
+            "contact_type": "FWL",
+            "tvdss": 5032.8,
+            "depth": 5122.8,
+        },
+    ]
+    zones_fwl = _resolve_fluid_zone_array(df, df["DEPTH"], contacts_fwl_only)
+    assert list(zones_fwl) == ["GAS", "", "", "", "WATER"]
+
+
 def test_zonal_coupled_mode_forces_tier3_and_passes_rho_w_for_obm():
     """mode='zonal_coupled' forces Tier 3, and OBM receives real formation brine RHO_W."""
     import pandas as pd

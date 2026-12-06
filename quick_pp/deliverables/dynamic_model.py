@@ -985,21 +985,35 @@ def build_equil_and_contacts_table(
                     gg_val = float(grads["GAS"].gradient)
                     rho_g_gcc = float(grads["GAS"].density_gcc)
 
-                if "OWC" in contacts:
-                    c_owc = contacts["OWC"]
-                    fwl_pos = float(c_owc.depth_tvdss)
-                    fwl_p10 = float(c_owc.p10)
-                    fwl_p50 = float(c_owc.p50)
-                    fwl_p90 = float(c_owc.p90)
+                c_fwl = (
+                    contacts.get("FWL") or contacts.get("OWC") or contacts.get("GWC")
+                )
+                if c_fwl is not None:
+                    fwl_p50_v = float(
+                        getattr(c_fwl, "tvdss_p50", getattr(c_fwl, "p50", np.nan))
+                    )
+                    fwl_p10_v = float(
+                        getattr(c_fwl, "tvdss_p10", getattr(c_fwl, "p10", fwl_p50_v))
+                    )
+                    fwl_p90_v = float(
+                        getattr(c_fwl, "tvdss_p90", getattr(c_fwl, "p90", fwl_p50_v))
+                    )
+                    fwl_pos = fwl_p50_v
+                    fwl_p10 = fwl_p10_v
+                    fwl_p50 = fwl_p50_v
+                    fwl_p90 = fwl_p90_v
+                    if (
+                        getattr(c_fwl, "fluid_pair", "") == "GAS_WATER"
+                        or "GWC" in contacts
+                    ):
+                        gwc_pos = fwl_p50_v
                 if "GOC" in contacts:
-                    goc_pos = float(contacts["GOC"].depth_tvdss)
-                if "GWC" in contacts:
-                    gwc_pos = float(contacts["GWC"].depth_tvdss)
-                    if fwl_pos is None:
-                        fwl_pos = gwc_pos
-                        fwl_p10 = float(contacts["GWC"].p10)
-                        fwl_p50 = float(contacts["GWC"].p50)
-                        fwl_p90 = float(contacts["GWC"].p90)
+                    c_goc = contacts["GOC"]
+                    goc_pos = float(
+                        getattr(
+                            c_goc, "tvdss_p50", getattr(c_goc, "depth_tvdss", np.nan)
+                        )
+                    )
 
                 valid_fpt = sub_fpt[sub_fpt["TEST_QUALITY"] == "VALID"]
                 if valid_fpt.empty:

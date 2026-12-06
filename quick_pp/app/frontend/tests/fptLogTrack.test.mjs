@@ -145,9 +145,10 @@ test('buildFptTrackPlotItems renders trajectory-mapped curves, full-width contac
 					}
 				},
 				contacts: {
-					OWC: {
-						contact_type: 'OWC',
-						label: 'OWC / FWL',
+					FWL: {
+						contact_type: 'FWL',
+						fluid_pair: 'OIL_WATER',
+						label: 'FWL',
 						tvdss_p10: 1018,
 						tvdss_p50: 1021.6,
 						tvdss_p90: 1025,
@@ -161,8 +162,27 @@ test('buildFptTrackPlotItems renders trajectory-mapped curves, full-width contac
 						lower_fluid: 'WATER',
 						upper_density_gcc: 0.76,
 						lower_density_gcc: 1.02,
+						is_bracketed: false,
+						is_extrapolated: true,
 						warnings: []
 					}
+				},
+				log_reconciliation: {
+					status: 'WATER_ABOVE_FWL',
+					fwl_tvdss: 1021.6,
+					fwl_tvdss_m: 1021.6,
+					gdt_tvdss: null,
+					gdt_tvdss_m: null,
+					odt_tvdss: 1000,
+					odt_tvdss_m: 1000,
+					wut_tvdss: 1010,
+					wut_tvdss_m: 1010,
+					water_above_fwl: 11.6,
+					implied_buoyancy_pressure: 4.3,
+					hc_below_fwl: null,
+					depth_unit: 'm',
+					pressure_unit: 'psi',
+					warnings: []
 				},
 				plot_lines: {
 					OIL: [
@@ -225,9 +245,16 @@ test('buildFptTrackPlotItems renders trajectory-mapped curves, full-width contac
 	const oilLine = built.traces.find((t) => t.mode === 'lines' && String(t.name).includes('OIL'));
 	assert.ok(oilLine && oilLine.y.length > 10, 'expected trajectory-sampled MD curve');
 
+	// Extrapolated FWL uses dotted line style and displays FWL + extrap/reconciliation cue (never OWC / FWL)
+	assert.equal(fullWidthLine.line.dash, 'dot');
+
 	// Inline density callouts + contact annotation present
 	assert.ok(built.annotations.some((a) => String(a.text).includes('O 0.76')));
-	assert.ok(built.annotations.some((a) => String(a.text).includes('OWC / FWL')));
+	assert.ok(built.annotations.some((a) => String(a.text).includes('FWL')));
+	assert.ok(!built.annotations.some((a) => String(a.text).includes('OWC / FWL')));
+	assert.ok(built.annotations.some((a) => String(a.text).includes('extrap.')));
+	assert.ok(built.annotations.some((a) => String(a.text).includes('⚠ WUT 1010.0 m')));
+	assert.ok(!built.annotations.some((a) => String(a.text).includes('above FWL')));
 
 	// Cursor lookup finds nearest station and flags mismatch
 	const hit = lookupFptAtCursorDepth(1001, res, 'MD', 'W-1', mdToTvdss, tvdssToMd, 'WATER');
@@ -341,9 +368,10 @@ test('FPT active-zone visibility hides track when stations are in inactive zone,
 			}
 		],
 		contacts: {
-			OWC: {
-				contact_type: 'OWC',
-				label: 'OWC / FWL',
+			FWL: {
+				contact_type: 'FWL',
+				fluid_pair: 'OIL_WATER',
+				label: 'FWL',
 				tvdss_p10_m: 1185,
 				tvdss_p50_m: 1190,
 				tvdss_p90_m: 1195,

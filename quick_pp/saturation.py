@@ -4591,10 +4591,37 @@ def extract_fluid_contacts_and_limits(
                 )
 
         # 4. Inferred Discrete Contacts (GOC, GWC, OWC)
+        # Only declare a log-identifiable contact when upper and lower fluids sit in
+        # continuous reservoir sand without an intervening non-reservoir shale barrier.
+        raw_steps = np.diff(depths)
+        pos_steps = raw_steps[raw_steps > 1e-6]
+        median_step = float(np.median(pos_steps)) if pos_steps.size > 0 else 0.5
+        max_barrier_gap = max(3.0, 1.5 * median_step)
+
+        def _is_continuous_reservoir(
+            z_top: float,
+            z_bot: float,
+            res_depths: np.ndarray = depths,
+            gap_limit: float = max_barrier_gap,
+        ) -> bool:
+            if z_bot <= z_top:
+                return False
+            span = res_depths[
+                (res_depths >= z_top - 1e-6) & (res_depths <= z_bot + 1e-6)
+            ]
+            if span.size < 2:
+                return (z_bot - z_top) <= gap_limit
+            return float(np.max(np.diff(span))) <= gap_limit
+
         if np.any(is_gas) and np.any(is_oil):
             gdt_val = float(np.max(depths[is_gas]))
-            out_val = float(np.min(depths[is_oil]))
-            if gdt_val <= out_val:
+            out_below_gas = depths[is_oil & (depths >= gdt_val)]
+            out_val = (
+                float(np.min(out_below_gas))
+                if out_below_gas.size > 0
+                else float(np.min(depths[is_oil]))
+            )
+            if gdt_val <= out_val and _is_continuous_reservoir(gdt_val, out_val):
                 goc = round(float((gdt_val + out_val) / 2.0), 1)
                 records.append(
                     {
@@ -4609,37 +4636,41 @@ def extract_fluid_contacts_and_limits(
                 )
         elif np.any(is_gas) and np.any(is_water):
             gdt_val = float(np.max(depths[is_gas]))
-            wut_val = float(np.min(depths[is_water]))
-            if gdt_val <= wut_val:
-                gwc = round(float((gdt_val + wut_val) / 2.0), 1)
-                records.append(
-                    {
-                        "well_name": well_val,
-                        "zone": zone_val,
-                        "fault_block": fb_val,
-                        "contact_type": "GWC",
-                        "depth": gwc,
-                        "source": "Calculated (GDT-WUT midpoint bracket)",
-                        "remarks": f"Gas-Water Contact bracketed between GDT ({gdt_val:.1f}m) and WUT ({wut_val:.1f}m)",
-                    }
-                )
+            basal_w = depths[is_water & (depths >= gdt_val)]
+            if basal_w.size > 0:
+                wut_val = float(np.min(basal_w))
+                if gdt_val <= wut_val and _is_continuous_reservoir(gdt_val, wut_val):
+                    gwc = round(float((gdt_val + wut_val) / 2.0), 1)
+                    records.append(
+                        {
+                            "well_name": well_val,
+                            "zone": zone_val,
+                            "fault_block": fb_val,
+                            "contact_type": "GWC",
+                            "depth": gwc,
+                            "source": "Calculated (GDT-WUT midpoint bracket)",
+                            "remarks": f"Gas-Water Contact bracketed between GDT ({gdt_val:.1f}m) and WUT ({wut_val:.1f}m)",
+                        }
+                    )
 
         if np.any(is_oil) and np.any(is_water):
             odt_val = float(np.max(depths[is_oil]))
-            wut_val = float(np.min(depths[is_water]))
-            if odt_val <= wut_val:
-                owc = round(float((odt_val + wut_val) / 2.0), 1)
-                records.append(
-                    {
-                        "well_name": well_val,
-                        "zone": zone_val,
-                        "fault_block": fb_val,
-                        "contact_type": "OWC",
-                        "depth": owc,
-                        "source": "Calculated (ODT-WUT midpoint bracket)",
-                        "remarks": f"Oil-Water Contact bracketed between ODT ({odt_val:.1f}m) and WUT ({wut_val:.1f}m)",
-                    }
-                )
+            basal_w = depths[is_water & (depths >= odt_val)]
+            if basal_w.size > 0:
+                wut_val = float(np.min(basal_w))
+                if odt_val <= wut_val and _is_continuous_reservoir(odt_val, wut_val):
+                    owc = round(float((odt_val + wut_val) / 2.0), 1)
+                    records.append(
+                        {
+                            "well_name": well_val,
+                            "zone": zone_val,
+                            "fault_block": fb_val,
+                            "contact_type": "OWC",
+                            "depth": owc,
+                            "source": "Calculated (ODT-WUT midpoint bracket)",
+                            "remarks": f"Oil-Water Contact bracketed between ODT ({odt_val:.1f}m) and WUT ({wut_val:.1f}m)",
+                        }
+                    )
 
         # 5. Zonal / System or Well FWL if supplied
         if fwl_dict:

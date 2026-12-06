@@ -555,7 +555,9 @@ def plot_formation_pressure(
 
     markers = ["o", "s", "^", "D", "v", "P", "X", "<", ">", "h"]
     wells = list(df[well_col].dropna().unique()) if well_col in df.columns else [None]
-    excess = analyzer.calculate_excess_pressure(ref_water_gradient) if show_excess else None
+    excess = (
+        analyzer.calculate_excess_pressure(ref_water_gradient) if show_excess else None
+    )
     fin = df[zc].notna() & df[pc].notna()
 
     for wi, wn in enumerate(wells):
@@ -564,21 +566,55 @@ def plot_formation_pressure(
         for fl, color in FPT_FLUID_COLORS.items():
             m_valid = wmask & (df[fc] == fl) & (df[qc] == "VALID")
             if m_valid.any():
-                lbl = f"{fl.title()}" + (f" · {wn}" if wn is not None and len(wells) > 1 else "")
-                ax.scatter(df.loc[m_valid, pc], df.loc[m_valid, zc], c=color, marker=mk, s=28,
-                           edgecolors="white", linewidths=0.4, label=lbl, zorder=3)
+                lbl = f"{fl.title()}" + (
+                    f" · {wn}" if wn is not None and len(wells) > 1 else ""
+                )
+                ax.scatter(
+                    df.loc[m_valid, pc],
+                    df.loc[m_valid, zc],
+                    c=color,
+                    marker=mk,
+                    s=28,
+                    edgecolors="white",
+                    linewidths=0.4,
+                    label=lbl,
+                    zorder=3,
+                )
                 if excess is not None:
-                    axes[1].scatter(excess[m_valid], df.loc[m_valid, zc], c=color, marker=mk,
-                                    s=24, edgecolors="white", linewidths=0.4, zorder=3)
+                    axes[1].scatter(
+                        excess[m_valid],
+                        df.loc[m_valid, zc],
+                        c=color,
+                        marker=mk,
+                        s=24,
+                        edgecolors="white",
+                        linewidths=0.4,
+                        zorder=3,
+                    )
         m_bad = wmask & (df[qc] != "VALID")
         if m_bad.any():
-            ax.scatter(df.loc[m_bad, pc], df.loc[m_bad, zc], facecolors="none",
-                       edgecolors=FPT_EXCLUDED_COLOR, marker=mk, s=30, linewidths=0.9,
-                       label="Excluded / Tight / Supercharged" if wi == 0 else None, zorder=2)
+            ax.scatter(
+                df.loc[m_bad, pc],
+                df.loc[m_bad, zc],
+                facecolors="none",
+                edgecolors=FPT_EXCLUDED_COLOR,
+                marker=mk,
+                s=30,
+                linewidths=0.9,
+                label="Excluded / Tight / Supercharged" if wi == 0 else None,
+                zorder=2,
+            )
             if excess is not None:
-                axes[1].scatter(excess[m_bad], df.loc[m_bad, zc], facecolors="none",
-                                edgecolors=FPT_EXCLUDED_COLOR, marker=mk, s=26, linewidths=0.9,
-                                zorder=2)
+                axes[1].scatter(
+                    excess[m_bad],
+                    df.loc[m_bad, zc],
+                    facecolors="none",
+                    edgecolors=FPT_EXCLUDED_COLOR,
+                    marker=mk,
+                    s=26,
+                    linewidths=0.9,
+                    zorder=2,
+                )
 
     z_vals = df.loc[fin, zc]
     contact_z = [c.tvdss_p50 for c in analyzer.contacts.values()]
@@ -590,26 +626,44 @@ def plot_formation_pressure(
     for fl, g in analyzer.gradients.items():
         color = FPT_FLUID_COLORS.get(fl, "#334155")
         zz = np.array([z_lo, z_hi])
-        ax.plot(g.pressure_at(zz), zz, color=color, lw=1.4,
-                ls="-" if g.method != "manual" else "--", alpha=0.85, zorder=2,
-                label=f"{fl.title()} {g.gradient:.4f} {pu}/{du} (ρ={g.density_gcc:.3f} g/cc)")
+        ax.plot(
+            g.pressure_at(zz),
+            zz,
+            color=color,
+            lw=1.4,
+            ls="-" if g.method != "manual" else "--",
+            alpha=0.85,
+            zorder=2,
+            label=f"{fl.title()} {g.gradient:.4f} {pu}/{du} (ρ={g.density_gcc:.3f} g/cc)",
+        )
 
-    for label, c in analyzer.contacts.items():
+    for _label, c in analyzer.contacts.items():
         color = FPT_FLUID_COLORS.get(c.lower_fluid.fluid_type, "#334155")
+        ls = ":" if getattr(c, "is_extrapolated", False) else "--"
         for a in axes:
             if c.tvdss_p90 > c.tvdss_p10:
                 a.axhspan(c.tvdss_p10, c.tvdss_p90, color=color, alpha=0.12, zorder=1)
-            a.axhline(c.tvdss_p50, color=color, ls="--", lw=1.0, zorder=1)
+            a.axhline(c.tvdss_p50, color=color, ls=ls, lw=1.0, zorder=1)
         half = 0.5 * (c.tvdss_p90 - c.tvdss_p10)
-        name = "OWC / FWL" if label == "OWC" else label
+        extrap_tag = " (extrap.)" if getattr(c, "is_extrapolated", False) else ""
+        name = f"{c.contact_type}{extrap_tag}"
         ax.annotate(
             f"{name}: {c.tvdss_p50:.1f} {du} TVDSS (±{half:.1f}) @ {c.pressure_at_contact:.0f} {pu} | "
             f"ρ_{c.upper_fluid.fluid_type[0].lower()}={c.upper_fluid.density_gcc:.2f}, "
             f"ρ_{c.lower_fluid.fluid_type[0].lower()}={c.lower_fluid.density_gcc:.2f} g/cc",
-            xy=(0.01, c.tvdss_p50), xycoords=("axes fraction", "data"),
-            xytext=(0, -3), textcoords="offset points", va="top", fontsize=7.5,
+            xy=(0.01, c.tvdss_p50),
+            xycoords=("axes fraction", "data"),
+            xytext=(0, -3),
+            textcoords="offset points",
+            va="top",
+            fontsize=7.5,
             color="#0F172A",
-            bbox={"boxstyle": "round,pad=0.2", "fc": "white", "ec": color, "alpha": 0.85},
+            bbox={
+                "boxstyle": "round,pad=0.2",
+                "fc": "white",
+                "ec": color,
+                "alpha": 0.85,
+            },
         )
 
     ax.set_ylim(z_hi, z_lo)

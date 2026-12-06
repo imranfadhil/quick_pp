@@ -715,14 +715,23 @@ def _resolve_fluid_zone_array(
     depth: pd.Series,
     contacts: Optional[List[Dict[str, Any]]] = None,
 ) -> np.ndarray:
-    """Classify each depth sample as 'GAS', 'OIL', or 'WATER' from fluid contacts.
+    """Classify each depth sample as 'GAS', 'OIL', 'WATER', or '' (unconstrained) from fluid contacts.
 
     Matches contacts by ``contact_type``, ``type``, or ``name`` (handling
-    prefixed/compound labels such as ``"[B1 - S2] GOC"`` or ``"OWC / FWL"``).
+    prefixed/compound labels such as ``"[B1 - S2] GOC"`` or ``"[B1 - S2] FWL"``).
     Uses ``contact["tvdss"]`` against the well's ``TVDSS`` curve when both are
     available (normalizing negative-down sign conventions), and otherwise
     compares ``contact["depth"]`` (MD) against ``depth`` (MD) so MD and TVDSS
     are never mixed. Supports zone-scoped contacts when ``ZONES`` is present.
+
+    Petrophysical distinction between ``FWL`` and ``OWC``/``GWC``:
+      * Explicit ``OWC`` / ``GWC`` acts as a hard hydrocarbon/water boundary.
+      * ``FWL`` ($P_c = 0$) guarantees ``WATER`` strictly below ``FWL``, but does
+        NOT force ``OIL`` above ``FWL`` when ``OWC`` is unidentifiable — poor/silty
+        sands above ``FWL`` can still be 100% wet due to capillary entry pressure.
+      * Proved limits (``WUT``, ``ODT``, ``GDT``, ``OUT``, ``GUT``) constrain known
+        ``WATER`` (``>= WUT``) and proved ``OIL``/``GAS`` intervals while leaving
+        unproved gaps unconstrained (``""``) so log curves decide.
     """
     import re
 
@@ -736,7 +745,7 @@ def _resolve_fluid_zone_array(
             str(c.get(k) or "") for k in ("contact_type", "type", "name")
         ).upper()
         kinds: List[str] = []
-        for token in ("GOC", "GWC", "OWC", "FWL"):
+        for token in ("GOC", "GWC", "OWC", "FWL", "WUT", "ODT", "GDT", "OUT", "GUT"):
             if re.search(rf"(?<![A-Z0-9]){token}(?![A-Z0-9])", raw):
                 kinds.append(token)
         if not kinds:
@@ -748,6 +757,12 @@ def _resolve_fluid_zone_array(
                 kinds.append("OWC")
             elif "FREE WATER" in raw:
                 kinds.append("FWL")
+            elif "WATER UP TO" in raw:
+                kinds.append("WUT")
+            elif "OIL DOWN TO" in raw:
+                kinds.append("ODT")
+            elif "GAS DOWN TO" in raw:
+                kinds.append("GDT")
         return kinds
 
     def _safe_float(val: Any) -> Optional[float]:
@@ -810,25 +825,65 @@ def _resolve_fluid_zone_array(
         owc = _pick_contact_ref(subset, "OWC")
         gwc = _pick_contact_ref(subset, "GWC")
         fwl = _pick_contact_ref(subset, "FWL")
+        wut = _pick_contact_ref(subset, "WUT")
+        odt = _pick_contact_ref(subset, "ODT")
+        gdt = _pick_contact_ref(subset, "GDT")
+
         gas_base = goc if goc is not None else gwc
-        water_top = owc if owc is not None else (gwc if gwc is not None else fwl)
-        if gas_base is None and water_top is None:
+        explicit_hc_water = owc if owc is not None else gwc
+
+        if (
+            gas_base is None
+            and explicit_hc_water is None
+            and fwl is None
+            and wut is None
+            and odt is None
+            and gdt is None
+        ):
             return
 
         with np.errstate(invalid="ignore"):
+            # 1. Proved hydrocarbon intervals & explicit contacts
             if gas_base is not None:
                 g_ref, g_val = gas_base
                 zone[mask & (g_ref < g_val)] = "GAS"
-            if water_top is not None:
-                w_ref, w_val = water_top
+            elif gdt is not None:
+                gdt_ref, gdt_val = gdt
+                zone[mask & (gdt_ref <= gdt_val)] = "GAS"
+
+            if explicit_hc_water is not None:
+                w_ref, w_val = explicit_hc_water
+                if gas_base is not None:
+                    g_ref, g_val = gas_base
+                    if gwc is None:  # 3-phase: oil leg between GOC and OWC
+                        zone[mask & (g_ref >= g_val) & (w_ref <= w_val)] = "OIL"
+                else:
+                    zone[mask & (w_ref <= w_val)] = "OIL"
                 zone[mask & (w_ref > w_val)] = "WATER"
-            if gas_base is not None and water_top is not None:
-                g_ref, g_val = gas_base
-                w_ref, w_val = water_top
-                zone[mask & (g_ref >= g_val) & (w_ref <= w_val)] = "OIL"
-            elif gas_base is None and water_top is not None:
-                w_ref, w_val = water_top
-                zone[mask & (w_ref <= w_val)] = "OIL"
+            else:
+                # No explicit log OWC/GWC: FWL does NOT equate to OWC!
+                # Only mark proved oil down to ODT (if provided); leave unproved interval
+                # between ODT and min(WUT, FWL) unconstrained ("") so logs decide.
+                if odt is not None:
+                    o_ref, o_val = odt
+                    if gas_base is not None:
+                        g_ref, g_val = gas_base
+                        zone[mask & (g_ref >= g_val) & (o_ref <= o_val)] = "OIL"
+                    elif gdt is not None:
+                        gdt_ref, gdt_val = gdt
+                        zone[mask & (gdt_ref > gdt_val) & (o_ref <= o_val)] = "OIL"
+                    else:
+                        zone[mask & (o_ref <= o_val)] = "OIL"
+
+                # Below FWL (Pc = 0) is strictly WATER
+                if fwl is not None:
+                    f_ref, f_val = fwl
+                    zone[mask & (f_ref > f_val)] = "WATER"
+
+            # 2. Proved WUT always marks WATER at and below WUT (even if WUT < FWL in poor sand)
+            if wut is not None:
+                wut_ref, wut_val = wut
+                zone[mask & (wut_ref >= wut_val)] = "WATER"
 
     zones_col = next(
         (c for c in ("ZONES", "ZONE") if c in df.columns),
