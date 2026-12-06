@@ -31,7 +31,7 @@ from quick_pp.utils import interpolate_tvd_on_md, survey_tvd_stations
 class DeliverablesOptions:
     """User-configurable options for Static, Dynamic, and Full Handover exports."""
 
-    profile: str = "full_handover"  # full_handover | static_model | dynamic_model | petrophysics_archive
+    profile: str = "full_handover"  # full_handover | static_model | dynamic_model | resource_assessment | petrophysics_archive
     unit_system: str = "FIELD"  # FIELD (default) | METRIC
     tvdss_sign: str = "positive_down"  # positive_down (default) | negative_down
     simulator: str = "eclipse"  # eclipse | cmg
@@ -42,6 +42,9 @@ class DeliverablesOptions:
     include_blocked_logs: bool = True
     include_qc_plots: bool = True
     include_uncertainty_scenarios: bool = True
+    include_resource_assessment: bool = True
+    prms_classification: str = "CONTINGENT"  # RESERVES | CONTINGENT | PROSPECTIVE
+    prms_subclass: str = "Development Pending"
     cell_size: Optional[float] = 2.0  # In target depth units (or well native if None)
     perm_upscale_method: str = "geometric"
     perm_omega: float = 0.33
@@ -56,6 +59,15 @@ class DeliverablesOptions:
             return "static_model"
         if p in ("dynamic", "dynamic_model", "simulation", "sim"):
             return "dynamic_model"
+        if p in (
+            "resource_assessment",
+            "prms",
+            "prms_resource_assessment",
+            "volumetrics",
+            "resources",
+            "reserves",
+        ):
+            return "resource_assessment"
         if p in ("petrophysics", "petrophysics_archive", "archive", "legacy"):
             return "petrophysics_archive"
         return "full_handover"
@@ -112,6 +124,8 @@ class DeliverablesContext:
     swirr_params: Dict[str, Any] = field(default_factory=dict)
     grain_density_params: Dict[str, Any] = field(default_factory=dict)
     core_exclusions: List[Dict[str, Any]] = field(default_factory=list)
+    volumetric_params: Dict[str, Any] = field(default_factory=dict)
+    volumetric_summary: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def poro_sat_basis_lower(self) -> str:
@@ -128,6 +142,26 @@ class DeliverablesContext:
     @property
     def basis_contract_banner(self) -> str:
         return get_basis_contract(self.poro_sat_basis).banner
+
+    def resolve_well_cutoffs(
+        self, well: Optional[ResolvedWellContext] = None
+    ) -> Tuple[float, float, float, Optional[float]]:
+        """Return ``(vsh_cut, phi_cut, sw_cut, perm_cut)`` strictly honoring the active SSOT basis."""
+        cuts = (
+            well.cutoffs
+            if well is not None
+            else (self.wells[0].cutoffs if self.wells else dict(Config.RESSUM_CUTOFFS))
+        )
+        vsh_cut = float(cuts.get("VSHALE", 0.40))
+        if self.poro_sat_basis == "TOTAL":
+            phi_raw = cuts.get("PHIT", cuts.get("PHIE", 0.08))
+            sw_raw = cuts.get("SWT", cuts.get("SWE", 0.65))
+        else:
+            phi_raw = cuts.get("PHIE", cuts.get("PHIT", 0.08))
+            sw_raw = cuts.get("SWE", cuts.get("SWT", 0.65))
+        perm_raw = cuts.get("PERM")
+        perm_cut = float(perm_raw) if perm_raw is not None else None
+        return vsh_cut, float(phi_raw), float(sw_raw), perm_cut
 
 
 def _interpolate_tvd_series(
@@ -524,6 +558,17 @@ def resolve_deliverables_context(
     raw_exclusions = proj_cfg.get("core_exclusions")
     core_exclusions = list(raw_exclusions) if isinstance(raw_exclusions, list) else []
 
+    vol_params = (
+        dict(proj_cfg.get("volumetric_params"))
+        if isinstance(proj_cfg.get("volumetric_params"), dict)
+        else {}
+    )
+    vol_summary = (
+        dict(proj_cfg.get("volumetric_summary"))
+        if isinstance(proj_cfg.get("volumetric_summary"), dict)
+        else {}
+    )
+
     return DeliverablesContext(
         project_name=project_name,
         project_description=project_description or "",
@@ -541,4 +586,6 @@ def resolve_deliverables_context(
         swirr_params=swirr_params,
         grain_density_params=gd_params,
         core_exclusions=core_exclusions,
+        volumetric_params=vol_params,
+        volumetric_summary=vol_summary,
     )

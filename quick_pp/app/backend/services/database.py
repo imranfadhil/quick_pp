@@ -2911,6 +2911,19 @@ def _collect_project_handover_bundles(
         proj_cfg: Dict[str, Any] = dict(
             getattr(proj._orm_project, "config_data", None) or {}
         )
+        # Merge saved volumetric_params / volumetric_summary from project ancillary data
+        try:
+            anc_data = (
+                proj.get_project_ancillary_data()
+                if hasattr(proj, "get_project_ancillary_data")
+                else {}
+            )
+            if isinstance(anc_data, dict):
+                for vol_k in ("volumetric_params", "volumetric_summary"):
+                    if vol_k in anc_data and vol_k not in proj_cfg:
+                        proj_cfg[vol_k] = anc_data[vol_k]
+        except Exception:
+            pass
         eph_proj_cfg = _ephemeral_well_configs.get((project_id, "__PROJECT__"))
         if isinstance(eph_proj_cfg, dict):
             proj_cfg.update(eph_proj_cfg)
@@ -3246,6 +3259,11 @@ def _parse_deliverables_options(payload: Dict[str, Any]):
         include_uncertainty_scenarios=bool(
             payload.get("include_uncertainty_scenarios", True)
         ),
+        include_resource_assessment=bool(
+            payload.get("include_resource_assessment", True)
+        ),
+        prms_classification=str(payload.get("prms_classification") or "CONTINGENT"),
+        prms_subclass=str(payload.get("prms_subclass") or ""),
         cell_size=cell_sz_f,
         perm_upscale_method=str(payload.get("perm_upscale_method") or "geometric"),
         perm_omega=omega_f,
@@ -3266,6 +3284,7 @@ def preflight_project_deliverables(
     """Evaluate all 8 pre-flight gate checks, detected RTs/SATNUMs, EQUIL compartments, and Static-Dynamic reconciliation."""
     from quick_pp.deliverables import (
         build_dynamic_model_deliverables,
+        build_resource_assessment_deliverables,
         build_rt_to_satnum_mapping,
         build_static_model_deliverables,
         resolve_deliverables_context,
@@ -3306,6 +3325,9 @@ def preflight_project_deliverables(
             ctx, shf_df=static_bundle.shf_table_df
         )
         report = run_preflight_validation(ctx, static_bundle, dynamic_bundle)
+        resource_bundle = build_resource_assessment_deliverables(
+            ctx, static_bundle, dynamic_bundle
+        )
 
         return _sanitize_for_json(
             {
@@ -3329,6 +3351,7 @@ def preflight_project_deliverables(
                 "rock_compressibility": dynamic_bundle.rock_comp_df.replace(
                     {np.nan: None}
                 ).to_dict(orient="records"),
+                "prms_readiness": resource_bundle.readiness_dict(),
                 "saved_deliverables_config": ctx.deliverables_config,
                 "validation": report.to_dict(),
             }
@@ -3370,6 +3393,8 @@ def export_project_deliverables(
                 "poro_sat_basis": opts.poro_sat_basis,
                 "curve_set": opts.curve_set,
                 "cell_size": opts.cell_size,
+                "prms_classification": opts.prms_classification,
+                "prms_subclass": opts.prms_subclass,
             }
             if opts.satnum_mapping is not None:
                 persist_patch["satnum_mapping"] = {
@@ -3404,6 +3429,8 @@ def export_project_deliverables(
             if profile == "static_model"
             else "Dynamic_Model"
             if profile == "dynamic_model"
+            else "PRMS_Resource_Assessment"
+            if profile == "resource_assessment"
             else "Handover"
         )
         filename = f"{_sanitize_name(proj_name)}_{suffix}.zip"

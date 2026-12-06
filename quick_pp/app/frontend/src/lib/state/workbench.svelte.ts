@@ -1083,11 +1083,21 @@ class WorkbenchState {
 	workflowGuideTargetAnchor = $state<string | null>(null);
 	deliverablesExportOpen = $state<boolean>(false);
 	deliverablesExportDefaultProfile = $state<
-		'full_handover' | 'static_model' | 'dynamic_model' | 'petrophysics_archive' | null
+		| 'full_handover'
+		| 'static_model'
+		| 'dynamic_model'
+		| 'resource_assessment'
+		| 'petrophysics_archive'
+		| null
 	>(null);
 
 	openDeliverablesExport(
-		defaultProfile?: 'full_handover' | 'static_model' | 'dynamic_model' | 'petrophysics_archive'
+		defaultProfile?:
+			| 'full_handover'
+			| 'static_model'
+			| 'dynamic_model'
+			| 'resource_assessment'
+			| 'petrophysics_archive'
 	) {
 		this.deliverablesExportDefaultProfile = defaultProfile ?? null;
 		this.deliverablesExportOpen = true;

@@ -26895,6 +26895,9 @@ def workspace_multi_well_volumetrics(
         seed_base = req.seed if req.seed is not None else 42
 
         zonal_summaries: List[Dict[str, Any]] = []
+        zone_reals_map: Dict[
+            str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
         field_stoiip_reals = np.zeros(n_samples, dtype=float)
         field_recoil_reals = np.zeros(n_samples, dtype=float)
         field_giip_reals = np.zeros(n_samples, dtype=float)
@@ -27245,7 +27248,13 @@ def workspace_multi_well_volumetrics(
             giip_reals = free_giip_reals + assocgas_reals
             recgas_reals = free_giip_reals * rf_gas_arr + assocgas_reals * rf_oil_arr
 
-            # Add to field vectors
+            # Add to field vectors and retain per-zone realization vectors for PRMS rollups
+            zone_reals_map[z_name] = (
+                stoiip_reals,
+                recoil_reals,
+                giip_reals,
+                recgas_reals,
+            )
             field_stoiip_reals += stoiip_reals
             field_recoil_reals += recoil_reals
             field_giip_reals += giip_reals
@@ -27819,8 +27828,12 @@ def workspace_multi_well_volumetrics(
                 rows = buckets[label]
                 w_set = sorted({r["well_name"] for r in rows if r.get("well_name")})
                 z_set = sorted({r["zone"] for r in rows if r.get("zone")})
-                st_p90 = st_p50 = st_p10 = ro_p50 = 0.0
-                gi_p90 = gi_p50 = gi_p10 = rg_p50 = 0.0
+                # Aggregate per-zone Monte Carlo realization arrays (preserves SPE-PRMS P90/P10 non-additivity)
+                b_st_reals = np.zeros(n_samples, dtype=float)
+                b_ro_reals = np.zeros(n_samples, dtype=float)
+                b_gi_reals = np.zeros(n_samples, dtype=float)
+                b_rg_reals = np.zeros(n_samples, dtype=float)
+                has_reals = False
                 for zn in z_set:
                     zs = z_by_name.get(zn)
                     if not zs:
@@ -27833,18 +27846,23 @@ def workspace_multi_well_volumetrics(
                         {r["well_name"] for r in rows if r.get("zone") == zn}
                     )
                     share = bucket_z_wells / total_z_wells
-                    st = zs.get("stoiip") or {}
-                    ro = zs.get("rec_oil") or {}
-                    gi = zs.get("giip") or {}
-                    rg = zs.get("rec_gas") or {}
-                    st_p90 += float(st.get("p90") or 0.0) * share
-                    st_p50 += float(st.get("p50") or 0.0) * share
-                    st_p10 += float(st.get("p10") or 0.0) * share
-                    ro_p50 += float(ro.get("p50") or 0.0) * share
-                    gi_p90 += float(gi.get("p90") or 0.0) * share
-                    gi_p50 += float(gi.get("p50") or 0.0) * share
-                    gi_p10 += float(gi.get("p10") or 0.0) * share
-                    rg_p50 += float(rg.get("p50") or 0.0) * share
+                    z_reals = zone_reals_map.get(zn)
+                    if z_reals is not None:
+                        b_st_reals += z_reals[0] * share
+                        b_ro_reals += z_reals[1] * share
+                        b_gi_reals += z_reals[2] * share
+                        b_rg_reals += z_reals[3] * share
+                        has_reals = True
+                if has_reals:
+                    st_roll = _pct(b_st_reals)
+                    ro_roll = _pct(b_ro_reals)
+                    gi_roll = _pct(b_gi_reals)
+                    rg_roll = _pct(b_rg_reals)
+                else:
+                    st_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
+                    ro_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
+                    gi_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
+                    rg_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
                 out_rows.append(
                     {
                         "label": label,
@@ -27870,17 +27888,29 @@ def workspace_multi_well_volumetrics(
                             float(np.mean([r.get("hcpt", 0.0) for r in rows])), 2
                         ),
                         "stoiip": {
-                            "p90": round(st_p90, 2),
-                            "p50": round(st_p50, 2),
-                            "p10": round(st_p10, 2),
+                            "p90": round(float(st_roll["p90"]), 2),
+                            "p50": round(float(st_roll["p50"]), 2),
+                            "p10": round(float(st_roll["p10"]), 2),
+                            "mean": round(float(st_roll["mean"]), 2),
                         },
-                        "rec_oil": {"p50": round(ro_p50, 2)},
+                        "rec_oil": {
+                            "p90": round(float(ro_roll["p90"]), 2),
+                            "p50": round(float(ro_roll["p50"]), 2),
+                            "p10": round(float(ro_roll["p10"]), 2),
+                            "mean": round(float(ro_roll["mean"]), 2),
+                        },
                         "giip": {
-                            "p90": round(gi_p90, 2),
-                            "p50": round(gi_p50, 2),
-                            "p10": round(gi_p10, 2),
+                            "p90": round(float(gi_roll["p90"]), 2),
+                            "p50": round(float(gi_roll["p50"]), 2),
+                            "p10": round(float(gi_roll["p10"]), 2),
+                            "mean": round(float(gi_roll["mean"]), 2),
                         },
-                        "rec_gas": {"p50": round(rg_p50, 2)},
+                        "rec_gas": {
+                            "p90": round(float(rg_roll["p90"]), 2),
+                            "p50": round(float(rg_roll["p50"]), 2),
+                            "p10": round(float(rg_roll["p10"]), 2),
+                            "mean": round(float(rg_roll["mean"]), 2),
+                        },
                     }
                 )
             return out_rows

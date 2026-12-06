@@ -152,7 +152,38 @@ def test_preflight_and_deliverables_export_endpoints_with_persistence(deliverabl
     assert saved["rock_compressibility"][0]["cr"] == pytest.approx(6.1e-6)
     assert pre2["satnum_map"] == {"1": 1, "2": 1}
 
-    # 4. Verify legacy GET /export remains 100% backward compatible
+    # 4. Verify resource_assessment profile & prms_readiness on preflight
+    assert "prms_readiness" in pre2
+    assert pre2["prms_readiness"]["status"] in ("READY", "HCPT_ONLY")
+    prms_resp = db_service.export_project_deliverables(
+        pid,
+        payload={
+            "profile": "resource_assessment",
+            "prms_classification": "RESERVES",
+            "prms_subclass": "Justified for Development",
+            "persist_settings": True,
+        },
+    )
+    assert prms_resp.status_code == 200
+    assert "API_Deliv_Proj_PRMS_Resource_Assessment.zip" in prms_resp.headers.get(
+        "Content-Disposition", ""
+    )
+    with zipfile.ZipFile(io.BytesIO(prms_resp.body), "r") as zf:
+        p_names = zf.namelist()
+        assert any(
+            n.endswith(
+                "10_resource_assessment_prms/PRMS_Resource_Assessment_Summary.md"
+            )
+            for n in p_names
+        )
+        assert any(
+            n.endswith(
+                "10_resource_assessment_prms/API_Deliv_Proj_PRMS_Resource_Assessment.xlsx"
+            )
+            for n in p_names
+        )
+
+    # 5. Verify legacy GET /export remains 100% backward compatible
     legacy_resp = db_service.export_project_handover(
         project_id=pid, well_name=None, wells=None, include_las=True, include_excel=True
     )

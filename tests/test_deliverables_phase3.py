@@ -26,25 +26,54 @@ def test_uncertainty_matrix_tornado_and_scenarios():
     w = _make_rich_well_bundle()
     proj_cfg = _make_shf_project_config()
     ctx = resolve_deliverables_context(
-        "UncProj", "", [w], project_config=proj_cfg, options=DeliverablesOptions(unit_system="FIELD")
+        "UncProj",
+        "",
+        [w],
+        project_config=proj_cfg,
+        options=DeliverablesOptions(unit_system="FIELD"),
     )
     st = build_static_model_deliverables(ctx)
     dyn = build_dynamic_model_deliverables(ctx, shf_df=st.shf_table_df)
     unc = build_petrophysical_uncertainty_matrix(ctx, st, dyn)
 
-    assert len(unc.matrix_df) == 7
-    assert list(unc.matrix_df["TORNADO_RANK"]) == [1, 2, 3, 4, 5, 6, 7]
-    # Sorted descending by SWING_PCT
-    swings = unc.matrix_df["SWING_PCT"].to_numpy(dtype=float)
-    assert all(swings[i] >= swings[i + 1] - 1e-9 for i in range(len(swings) - 1))
-    assert unc.matrix_df["SWING_PCT"].iloc[0] > 0.0
+    # Dual-track matrix: 10 LOG_CPI rows (7 model + 3 cutoffs) + 11 SHF_INITIALIZED rows (8 model + 3 cutoffs)
+    assert len(unc.log_matrix_df) == 10
+    assert len(unc.shf_matrix_df) == 11
+    assert len(unc.matrix_df) == 21
+    assert list(unc.log_matrix_df["TORNADO_RANK"]) == list(range(1, 11))
+    assert list(unc.shf_matrix_df["TORNADO_RANK"]) == list(range(1, 12))
+    assert {"LOW_CASE", "BASE_CASE", "HIGH_CASE", "CATEGORY", "EVALUATION_BASIS"}.issubset(
+        unc.matrix_df.columns
+    )
 
-    # Low < Base < High HCPV ordering
-    assert len(unc.scenarios_df) == 3
+    # Each track sorted descending by SWING_PCT
+    for track_df in (unc.log_matrix_df, unc.shf_matrix_df):
+        swings = track_df["SWING_PCT"].to_numpy(dtype=float)
+        assert all(swings[i] >= swings[i + 1] - 1e-9 for i in range(len(swings) - 1))
+        assert swings[0] > 0.0
+
+    # Sw cutoff sensitivity must NEVER leak into grid NTG_RES
+    sw_cut_rows = unc.matrix_df[
+        unc.matrix_df["PARAMETER"].str.contains("Cutoff \\(Net Pay Only\\)", regex=True)
+    ]
+    assert not sw_cut_rows.empty
+    assert (sw_cut_rows["DELTA_NTG_RES_LOW_PCT"] == 0.0).all()
+    assert (sw_cut_rows["DELTA_NTG_RES_HIGH_PCT"] == 0.0).all()
+
+    # Probabilistic LHS scenarios (P90 Low < P50 Base < P10 High) + Mean + Deterministic Min/Max bounds
+    assert len(unc.scenarios_df) == 6
+    assert "CORRELATED_LHS_MC" in str(unc.scenarios_df.iloc[0]["METHOD"])
     low_h = float(unc.scenarios_df.iloc[0]["TOTAL_HCPV_THICKNESS"])
     base_h = float(unc.scenarios_df.iloc[1]["TOTAL_HCPV_THICKNESS"])
     high_h = float(unc.scenarios_df.iloc[2]["TOTAL_HCPV_THICKNESS"])
-    assert low_h < base_h < high_h
+    det_min = float(unc.scenarios_df.iloc[4]["TOTAL_HCPV_THICKNESS"])
+    det_max = float(unc.scenarios_df.iloc[5]["TOTAL_HCPV_THICKNESS"])
+    assert det_min <= low_h < base_h < high_h <= det_max
+
+    # 3D Handoff scenarios & SHF transition diagnostics populated
+    assert not unc.handoff_3d_scenarios_df.empty
+    assert len(unc.handoff_3d_scenarios_df) == 9  # 3 RTs x 3 scenarios
+    assert not unc.shf_diagnostics_df.empty
 
     assert unc.tornado_png is not None
     assert unc.tornado_png.startswith(b"\x89PNG")
@@ -106,18 +135,24 @@ def test_styled_workbooks_petrel_ascii_and_four_export_profiles():
         assert "SATNUM" in {c.mnemonic for c in parsed_las.curves}
 
         # Verify Petrel tops file respected negative_down TVDSS sign
-        petrel_tops = zf.read(next(n for n in names if n.endswith("Well_Tops_Petrel.txt"))).decode("utf-8")
+        petrel_tops = zf.read(
+            next(n for n in names if n.endswith("Well_Tops_Petrel.txt"))
+        ).decode("utf-8")
         assert "TVDSS Sign: negative_down" in petrel_tops
         assert "-2360.000" in petrel_tops
 
         # Verify styled Static & Dynamic workbooks contain Cover_and_Contract sheet with Basis Banner
-        st_wb_bytes = zf.read(next(n for n in names if n.endswith("Static_Model_Handover.xlsx")))
+        st_wb_bytes = zf.read(
+            next(n for n in names if n.endswith("Static_Model_Handover.xlsx"))
+        )
         st_wb = openpyxl.load_workbook(io.BytesIO(st_wb_bytes))
         assert st_wb.sheetnames[0] == "Cover_and_Contract"
         assert "Standardized Basis" in str(st_wb["Cover_and_Contract"]["A2"].value)
         assert "Uncertainty_Matrix" in st_wb.sheetnames
 
-        dyn_wb_bytes = zf.read(next(n for n in names if n.endswith("Dynamic_Model_Handover.xlsx")))
+        dyn_wb_bytes = zf.read(
+            next(n for n in names if n.endswith("Dynamic_Model_Handover.xlsx"))
+        )
         dyn_wb = openpyxl.load_workbook(io.BytesIO(dyn_wb_bytes))
         assert dyn_wb.sheetnames[0] == "Cover_and_Contract"
         assert "SWOF_Tables" in dyn_wb.sheetnames

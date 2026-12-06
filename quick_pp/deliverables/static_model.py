@@ -92,6 +92,7 @@ class StaticDeliverablesBundle:
     ressum_well_zone_rt_df: pd.DataFrame
     shf_table_df: pd.DataFrame
     blocked_logs_df: pd.DataFrame
+    shf_compartments_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     blocked_by_well: Dict[str, pd.DataFrame] = field(default_factory=dict)
     upscaling_bias_qc_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     upscaling_qc_spec_md: str = ""
@@ -581,11 +582,8 @@ def _build_shf_formula_expression(
     return f"Sw = clip({sw_min_s} + (1 - {sw_min_s}) * ({a_s} * J^({b_s})), {sw_min_s}, 1.0)"
 
 
-def build_shf_parameter_table(
-    ctx: DeliverablesContext,
-    satnum_map: Optional[Dict[int, int]] = None,
-) -> pd.DataFrame:
-    """Build structured Saturation-Height Function (SHF) Parameter Table for Static Model handover."""
+def _extract_shf_fluid_and_fwl_context(ctx: DeliverablesContext) -> Dict[str, Any]:
+    """Extract normalized SHF equation metadata, fluid gradients, IFT/theta, and FWL settings."""
     shf_raw = ctx.shf_params or {}
     shf_inner = (
         dict(shf_raw.get("shfParams"))
@@ -624,21 +622,18 @@ def build_shf_parameter_table(
         else None
     )
 
-    # Gradients/densities stored in g/cc (MultiWellShf UI: gw in 0.85..1.35 g/cc), psi/m (>1.35), or psi/ft (<0.75)
     gw_raw = _safe_float(shf_inner.get("gw"))
     ghc_raw = _safe_float(shf_inner.get("ghc"))
     if gw_raw is None:
         gw_psi_ft = 0.4335
         ghc_psi_ft = 0.32 if fluid_sys != "GAS" else 0.08
     elif 0.80 <= gw_raw <= 1.35:
-        # Stored as fluid densities in g/cc (quick_pp MultiWellShf convention)
         gw_psi_ft = gw_raw * GCC_TO_PSI_PER_FT
         ghc_gcc = (
             ghc_raw if ghc_raw is not None else (0.75 if fluid_sys != "GAS" else 0.20)
         )
         ghc_psi_ft = ghc_gcc * GCC_TO_PSI_PER_FT
     elif gw_raw > 1.35:
-        # Stored in psi/m
         gw_psi_ft = gw_raw * 0.3048
         ghc_psi_ft = (
             (ghc_raw * 0.3048)
@@ -646,7 +641,6 @@ def build_shf_parameter_table(
             else (0.32 if fluid_sys != "GAS" else 0.08)
         )
     else:
-        # Already in psi/ft
         gw_psi_ft = gw_raw
         ghc_psi_ft = (
             ghc_raw if ghc_raw is not None else (0.32 if fluid_sys != "GAS" else 0.08)
@@ -661,13 +655,13 @@ def build_shf_parameter_table(
     ghc_out = ctx.units.gradient_from_psi_per_ft(ghc_psi_ft)
     delta_rho_out = ctx.units.density_from_gcc(delta_rho_gcc)
 
-    # Resolve FWL (TVDSS positive-down in metres internally, fallback to committed FluidContact FWL)
     fwl_m = _safe_float(
         shf_inner.get("fwl")
         or shf_inner.get("fwlTvdss")
         or shf_raw.get("fwl_depth")
         or shf_raw.get("fwl")
     )
+    fwl_source = "SHF_MODULE_PARAMS" if fwl_m is not None else "UNSPECIFIED"
     if fwl_m is None:
         fwl_cands: List[float] = []
         for w in ctx.wells:
@@ -684,12 +678,192 @@ def build_shf_parameter_table(
                             fwl_cands.append(tvdss_v)
         if fwl_cands:
             fwl_m = float(np.median(fwl_cands))
+            fwl_source = "FLUID_CONTACTS_DB"
 
     fwl_by_zone = (
         shf_inner.get("fwlByZone")
         if isinstance(shf_inner.get("fwlByZone"), dict)
         else {}
     )
+    goc_by_zone = (
+        shf_inner.get("gocByZone")
+        if isinstance(shf_inner.get("gocByZone"), dict)
+        else {}
+    )
+    fluid_by_zone = (
+        shf_inner.get("fluidSystemByZone")
+        if isinstance(shf_inner.get("fluidSystemByZone"), dict)
+        else {}
+    )
+    zone_groups = shf_inner.get("zoneGroups") or shf_inner.get("zone_groups") or []
+    if not isinstance(zone_groups, list):
+        zone_groups = []
+
+    return {
+        "shf_raw": shf_raw,
+        "shf_inner": shf_inner,
+        "eq_form": eq_form,
+        "cal_src": cal_src,
+        "fluid_sys": fluid_sys,
+        "ift": ift,
+        "theta_deg": theta_deg,
+        "ift_cos_theta": ift_cos_theta,
+        "gw_out": gw_out,
+        "ghc_out": ghc_out,
+        "delta_rho_out": delta_rho_out,
+        "fwl_m": fwl_m,
+        "fwl_source": fwl_source,
+        "fwl_by_zone": fwl_by_zone,
+        "goc_by_zone": goc_by_zone,
+        "fluid_by_zone": fluid_by_zone,
+        "zone_groups": zone_groups,
+    }
+
+
+def build_shf_compartments_table(ctx: DeliverablesContext) -> pd.DataFrame:
+    """Build compartment/zone-level FWL & Fluid Properties companion table for Static Model SHF.
+
+    Decouples hydraulic compartment boundaries (FWL, GOC, fluid gradients) from rock-type
+    capillary curve shapes (`build_shf_parameter_table`), deduplicating custom hydraulic
+    zone groups against their member zones.
+    """
+    info = _extract_shf_fluid_and_fwl_context(ctx)
+    fwl_by_zone: Dict[str, Any] = info["fwl_by_zone"]
+    goc_by_zone: Dict[str, Any] = info["goc_by_zone"]
+    fluid_by_zone: Dict[str, Any] = info["fluid_by_zone"]
+    zone_groups: List[Any] = info["zone_groups"]
+    default_fwl_m: Optional[float] = info["fwl_m"]
+    default_fwl_src: str = info["fwl_source"]
+
+    grouped_members_upper: set[str] = set()
+    rows: List[Dict[str, Any]] = []
+
+    def _append_comp_row(
+        comp_name: str,
+        member_zones: List[str],
+        z_fwl_m: Optional[float],
+        z_goc_m: Optional[float],
+        z_fluid: str,
+        src_lbl: str,
+    ) -> None:
+        fwl_out = ctx.units.format_tvdss(z_fwl_m, source_uom="m")
+        goc_out = ctx.units.format_tvdss(z_goc_m, source_uom="m")
+        rows.append(
+            {
+                "COMPARTMENT": comp_name,
+                "MEMBER_ZONES": ", ".join(member_zones) if member_zones else comp_name,
+                "FLUID_SYSTEM": str(z_fluid or info["fluid_sys"]).upper(),
+                "FWL_TVDSS": round(float(fwl_out), 3) if fwl_out is not None else None,
+                "GOC_TVDSS": round(float(goc_out), 3) if goc_out is not None else None,
+                "WATER_GRADIENT": round(info["gw_out"], 5)
+                if info["gw_out"] is not None
+                else None,
+                "HC_GRADIENT": round(info["ghc_out"], 5)
+                if info["ghc_out"] is not None
+                else None,
+                "FLUID_DENSITY_DIFF": round(info["delta_rho_out"], 4)
+                if info["delta_rho_out"] is not None
+                else None,
+                "IFT": round(info["ift"], 3) if info["ift"] is not None else None,
+                "THETA_DEG": round(info["theta_deg"], 2)
+                if info["theta_deg"] is not None
+                else None,
+                "IFT_COS_THETA": info["ift_cos_theta"],
+                "DEPTH_UOM": ctx.units.depth_unit,
+                "GRADIENT_UOM": ctx.units.gradient_unit,
+                "DENSITY_UOM": ctx.units.density_unit,
+                "TVDSS_SIGN": ctx.units.tvdss_sign,
+                "FWL_SOURCE": src_lbl,
+            }
+        )
+
+    for grp in zone_groups:
+        if not isinstance(grp, dict):
+            continue
+        g_name = str(grp.get("name") or "").strip()
+        g_zones = [str(z).strip() for z in (grp.get("zones") or []) if str(z).strip()]
+        if not g_name or not g_zones:
+            continue
+        for gz in g_zones:
+            grouped_members_upper.add(gz.upper())
+        z_fwl = _safe_float(fwl_by_zone.get(g_name))
+        if z_fwl is None:
+            for gz in g_zones:
+                z_fwl = _safe_float(fwl_by_zone.get(gz))
+                if z_fwl is not None:
+                    break
+        z_goc = _safe_float(goc_by_zone.get(g_name))
+        z_fl = str(fluid_by_zone.get(g_name) or info["fluid_sys"]).upper()
+        _append_comp_row(
+            comp_name=g_name,
+            member_zones=g_zones,
+            z_fwl_m=z_fwl if z_fwl is not None else default_fwl_m,
+            z_goc_m=z_goc,
+            z_fluid=z_fl,
+            src_lbl="SHF_HYDRAULIC_GROUP" if z_fwl is not None else default_fwl_src,
+        )
+
+    seen_comps_upper = {r["COMPARTMENT"].upper() for r in rows}
+    for zk, zv in fwl_by_zone.items():
+        zk_s = str(zk).strip()
+        if (
+            not zk_s
+            or zk_s.upper() in grouped_members_upper
+            or zk_s.upper() in seen_comps_upper
+        ):
+            continue
+        z_fwl = _safe_float(zv, default_fwl_m)
+        z_goc = _safe_float(goc_by_zone.get(zk_s))
+        z_fl = str(fluid_by_zone.get(zk_s) or info["fluid_sys"]).upper()
+        _append_comp_row(
+            comp_name=zk_s,
+            member_zones=[zk_s],
+            z_fwl_m=z_fwl,
+            z_goc_m=z_goc,
+            z_fluid=z_fl,
+            src_lbl="SHF_ZONE_FWL",
+        )
+        seen_comps_upper.add(zk_s.upper())
+
+    if not rows:
+        _append_comp_row(
+            comp_name="ALL_ZONES",
+            member_zones=["ALL_ZONES"],
+            z_fwl_m=default_fwl_m,
+            z_goc_m=_safe_float(info["shf_inner"].get("goc")),
+            z_fluid=info["fluid_sys"],
+            src_lbl=default_fwl_src,
+        )
+
+    return pd.DataFrame(rows)
+
+
+def build_shf_parameter_table(
+    ctx: DeliverablesContext,
+    satnum_map: Optional[Dict[int, int]] = None,
+) -> pd.DataFrame:
+    """Build Rock-Type-indexed Saturation-Height Function (SHF) Parameter Table.
+
+    Produces one clean row per ``ROCK_TYPE`` (mirroring ``k_phi_Transforms_by_RT``) rather
+    than duplicating identical capillary parameters across every zone. Per-zone/compartment
+    FWL and fluid gradients live in :func:`build_shf_compartments_table`, while ``FWL_TVDSS``
+    records the global/median reference FWL and ``FWL_SCOPE`` discloses whether FWLs vary
+    by compartment.
+    """
+    info = _extract_shf_fluid_and_fwl_context(ctx)
+    shf_raw = info["shf_raw"]
+    shf_inner = info["shf_inner"]
+    eq_form = info["eq_form"]
+    cal_src = info["cal_src"]
+    fluid_sys = info["fluid_sys"]
+    ift = info["ift"]
+    theta_deg = info["theta_deg"]
+    ift_cos_theta = info["ift_cos_theta"]
+    gw_out = info["gw_out"]
+    ghc_out = info["ghc_out"]
+    delta_rho_out = info["delta_rho_out"]
+    fwl_m = info["fwl_m"]
+    fwl_by_zone = info["fwl_by_zone"]
 
     # Extract per-rock-type fits if saved (supports flat dicts OR nested MultiWellShf fits_swn / fits blobs)
     raw_fits_blob = (
@@ -739,14 +913,6 @@ def build_shf_parameter_table(
             discovered_rts.extend(v for v in vals.unique().tolist() if v > 0)
     discovered_rts = sorted(set(discovered_rts))
 
-    zone_scopes: List[Tuple[str, Optional[float]]] = []
-    if fwl_by_zone:
-        for zk, zv in fwl_by_zone.items():
-            zone_scopes.append((str(zk), _safe_float(zv, fwl_m)))
-    else:
-        zone_scopes.append(("ALL_ZONES", fwl_m))
-
-    rows: List[Dict[str, Any]] = []
     if isinstance(raw_fits, dict) and raw_fits:
         rt_items = list(raw_fits.items())
         present_rt_ints = set()
@@ -763,74 +929,97 @@ def build_shf_parameter_table(
     else:
         rt_items = [("GLOBAL", {})]
 
-    for zone_lbl, z_fwl_m in zone_scopes:
-        z_fwl_out = ctx.units.format_tvdss(z_fwl_m, source_uom="m")
-        for rt_key, fit_obj in rt_items:
-            fit_d = fit_obj if isinstance(fit_obj, dict) else {}
-            try:
-                rt_int: Optional[int] = int(float(rt_key))
-            except (TypeError, ValueError):
-                rt_int = None
+    comp_df = build_shf_compartments_table(ctx)
+    n_comps = int(len(comp_df))
+    distinct_fwls = (
+        comp_df["FWL_TVDSS"].dropna().unique().tolist()
+        if not comp_df.empty and "FWL_TVDSS" in comp_df.columns
+        else []
+    )
+    if len(distinct_fwls) > 1 or (fwl_by_zone and n_comps > 1):
+        fwl_scope = (
+            f"BY_COMPARTMENT ({n_comps} compartments — see SHF_Compartments_FWL)"
+        )
+        ref_fwl_out = (
+            float(np.median(distinct_fwls))
+            if distinct_fwls
+            else ctx.units.format_tvdss(fwl_m, source_uom="m")
+        )
+    else:
+        fwl_scope = "GLOBAL"
+        ref_fwl_out = (
+            float(distinct_fwls[0])
+            if distinct_fwls
+            else ctx.units.format_tvdss(fwl_m, source_uom="m")
+        )
 
-            a_val = _safe_float(fit_d.get("a"))
-            b_val = _safe_float(fit_d.get("b"))
-            c_val = _safe_float(fit_d.get("c"))
-            default_sw_min = 0.05 if used_swn_fits else 0.0
-            sw_min = (
-                _safe_float(
-                    fit_d.get("sw_min")
-                    or fit_d.get("swirr")
-                    or fit_d.get("swirr_calc")
-                    or shf_inner.get("sw_min"),
-                    default_sw_min,
-                )
-                if used_swn_fits
-                else 0.0
-            )
-            rmse_val = _safe_float(fit_d.get("rmse"))
-            is_calibrated = a_val is not None and b_val is not None
+    rows: List[Dict[str, Any]] = []
+    for rt_key, fit_obj in rt_items:
+        fit_d = fit_obj if isinstance(fit_obj, dict) else {}
+        try:
+            rt_int: Optional[int] = int(float(rt_key))
+        except (TypeError, ValueError):
+            rt_int = None
 
-            satnum_val = (
-                satnum_map.get(rt_int, rt_int)
-                if (satnum_map is not None and rt_int is not None)
-                else rt_int
+        a_val = _safe_float(fit_d.get("a"))
+        b_val = _safe_float(fit_d.get("b"))
+        c_val = _safe_float(fit_d.get("c"))
+        default_sw_min = 0.05 if used_swn_fits else 0.0
+        sw_min = (
+            _safe_float(
+                fit_d.get("sw_min")
+                or fit_d.get("swirr")
+                or fit_d.get("swirr_calc")
+                or shf_inner.get("sw_min"),
+                default_sw_min,
             )
+            if used_swn_fits
+            else 0.0
+        )
+        rmse_val = _safe_float(fit_d.get("rmse"))
+        is_calibrated = a_val is not None and b_val is not None
 
-            rows.append(
-                {
-                    "ZONE_COMPARTMENT": zone_lbl,
-                    "ROCK_TYPE": rt_int if rt_int is not None else str(rt_key),
-                    "SATNUM": satnum_val,
-                    "EQUATION_FORM": eq_form,
-                    "CALIBRATION_SOURCE": cal_src
-                    if is_calibrated
-                    else "UNSPECIFIED_FALLBACK",
-                    "FLUID_SYSTEM": fluid_sys,
-                    "A": round(a_val, 6) if a_val is not None else None,
-                    "B": round(b_val, 6) if b_val is not None else None,
-                    "C": round(c_val, 6) if c_val is not None else None,
-                    "FWL_TVDSS": round(float(z_fwl_out), 3)
-                    if z_fwl_out is not None
-                    else None,
-                    "WATER_GRADIENT": round(gw_out, 5) if gw_out is not None else None,
-                    "HC_GRADIENT": round(ghc_out, 5) if ghc_out is not None else None,
-                    "FLUID_DENSITY_DIFF": round(delta_rho_out, 4)
-                    if delta_rho_out is not None
-                    else None,
-                    "IFT": round(ift, 3) if ift is not None else None,
-                    "THETA_DEG": round(theta_deg, 2) if theta_deg is not None else None,
-                    "IFT_COS_THETA": ift_cos_theta,
-                    "SW_MIN": round(sw_min, 4) if sw_min is not None else None,
-                    "RMSE": round(rmse_val, 5) if rmse_val is not None else None,
-                    "PORO_SAT_BASIS": ctx.poro_sat_basis,
-                    "DEPTH_UOM": ctx.units.depth_unit,
-                    "GRADIENT_UOM": ctx.units.gradient_unit,
-                    "DENSITY_UOM": ctx.units.density_unit,
-                    "FORMULA_EXPRESSION": _build_shf_formula_expression(
-                        eq_form, a_val, b_val, c_val, sw_min, ctx.primary_poro_name
-                    ),
-                }
-            )
+        satnum_val = (
+            satnum_map.get(rt_int, rt_int)
+            if (satnum_map is not None and rt_int is not None)
+            else rt_int
+        )
+
+        rows.append(
+            {
+                "ROCK_TYPE": rt_int if rt_int is not None else str(rt_key),
+                "SATNUM": satnum_val,
+                "EQUATION_FORM": eq_form,
+                "CALIBRATION_SOURCE": cal_src
+                if is_calibrated
+                else "UNSPECIFIED_FALLBACK",
+                "FLUID_SYSTEM": fluid_sys,
+                "A": round(a_val, 6) if a_val is not None else None,
+                "B": round(b_val, 6) if b_val is not None else None,
+                "C": round(c_val, 6) if c_val is not None else None,
+                "SW_MIN": round(sw_min, 4) if sw_min is not None else None,
+                "RMSE": round(rmse_val, 5) if rmse_val is not None else None,
+                "FWL_SCOPE": fwl_scope,
+                "FWL_TVDSS": round(float(ref_fwl_out), 3)
+                if ref_fwl_out is not None
+                else None,
+                "WATER_GRADIENT": round(gw_out, 5) if gw_out is not None else None,
+                "HC_GRADIENT": round(ghc_out, 5) if ghc_out is not None else None,
+                "FLUID_DENSITY_DIFF": round(delta_rho_out, 4)
+                if delta_rho_out is not None
+                else None,
+                "IFT": round(ift, 3) if ift is not None else None,
+                "THETA_DEG": round(theta_deg, 2) if theta_deg is not None else None,
+                "IFT_COS_THETA": ift_cos_theta,
+                "PORO_SAT_BASIS": ctx.poro_sat_basis,
+                "DEPTH_UOM": ctx.units.depth_unit,
+                "GRADIENT_UOM": ctx.units.gradient_unit,
+                "DENSITY_UOM": ctx.units.density_unit,
+                "FORMULA_EXPRESSION": _build_shf_formula_expression(
+                    eq_form, a_val, b_val, c_val, sw_min, ctx.primary_poro_name
+                ),
+            }
+        )
 
     return pd.DataFrame(rows)
 
@@ -848,11 +1037,9 @@ def generate_upscaling_qc_spec_md(
     vsh_c = next((w.vsh_col for w in ctx.wells if w.vsh_col), "VSHALE")
     rt_c = next((w.rock_flag_col for w in ctx.wells if w.rock_flag_col), "ROCK_FLAG")
 
-    sample_cutoffs = ctx.wells[0].cutoffs if ctx.wells else {}
-    vsh_cut = sample_cutoffs.get("VSHALE", 0.40)
-    phi_cut = sample_cutoffs.get("PHIE", sample_cutoffs.get("PHIT", 0.08))
-    sw_cut = sample_cutoffs.get("SWE", sample_cutoffs.get("SWT", 0.65))
-    perm_cut = sample_cutoffs.get("PERM")
+    vsh_cut, phi_cut, sw_cut, perm_cut = ctx.resolve_well_cutoffs(
+        ctx.wells[0] if ctx.wells else None
+    )
 
     n_fail = (
         int((bias_qc_df["QC_STATUS"] == "FAIL").sum())
@@ -1045,6 +1232,7 @@ def build_static_model_deliverables(
     """Orchestrate all Static Model (Geomodeler) deliverables from the SSOT context."""
     wz_df, wzrt_df = build_static_reservoir_summaries(ctx)
     shf_df = build_shf_parameter_table(ctx, satnum_map=satnum_map)
+    shf_comp_df = build_shf_compartments_table(ctx)
     blocked_all, blocked_by_well, bias_qc_df, qc_pngs = build_blocked_logs_and_bias_qc(
         ctx
     )
@@ -1054,6 +1242,7 @@ def build_static_model_deliverables(
         ressum_well_zone_df=wz_df,
         ressum_well_zone_rt_df=wzrt_df,
         shf_table_df=shf_df,
+        shf_compartments_df=shf_comp_df,
         blocked_logs_df=blocked_all,
         blocked_by_well=blocked_by_well,
         upscaling_bias_qc_df=bias_qc_df,

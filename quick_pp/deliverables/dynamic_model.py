@@ -192,8 +192,7 @@ def build_rt_to_satnum_mapping(
             if "SWIRR" in w.df.columns
             else np.full(len(w.df), np.nan)
         )
-        pay_cut_sw = float(w.cutoffs.get("SWE", w.cutoffs.get("SWT", 0.65)))
-        pay_cut_phi = float(w.cutoffs.get("PHIE", w.cutoffs.get("PHIT", 0.08)))
+        _, pay_cut_phi, pay_cut_sw, _ = ctx.resolve_well_cutoffs(w)
         is_pay = (
             np.isfinite(phi_arr)
             & np.isfinite(sw_arr)
@@ -1190,6 +1189,38 @@ def build_k_phi_and_rock_comp(
         else None
     )
 
+    # Check for persisted per-RT permeability transform fits before refitting from raw plugs
+    saved_rt_fits: Dict[int, Dict[str, Any]] = {}
+    pt_params = ctx.perm_transform_params or {}
+    for fits_key in ("fits", "transforms", "rt_fits", "poroperm_fits", "fits_by_rt"):
+        blob = pt_params.get(fits_key)
+        if isinstance(blob, dict) and blob:
+            for rk, rv in blob.items():
+                if not isinstance(rv, dict):
+                    continue
+                a_s = _safe_float(rv.get("a"))
+                b_s = _safe_float(rv.get("b"))
+                if a_s is None or b_s is None:
+                    continue
+                try:
+                    rk_i = int(float(rk))
+                except (TypeError, ValueError):
+                    continue
+                saved_rt_fits[rk_i] = rv
+            if saved_rt_fits:
+                break
+
+    # Build exclusion depth map per well so fallback core fitting honors manual core exclusions
+    excl_by_well: Dict[str, List[Tuple[float, float]]] = {}
+    for ex in ctx.core_exclusions:
+        if isinstance(ex, dict) and ex.get("well_name") and ex.get("depth") is not None:
+            ex_d = _safe_float(ex.get("depth"))
+            ex_tol = _safe_float(ex.get("tol"), 0.05) or 0.05
+            if ex_d is not None:
+                excl_by_well.setdefault(
+                    str(ex["well_name"]).strip().lower(), []
+                ).append((ex_d, ex_tol))
+
     # Collect paired (porosity, permeability, rt) preferring core (CPORE, CPERM), else log (poro_col, perm_col)
     pairs_by_rt: Dict[int, Tuple[List[float], List[float], str]] = {}
     for w in ctx.wells:
@@ -1224,6 +1255,15 @@ def build_k_phi_and_rock_comp(
             & (k_arr > 0)
             & np.isfinite(rt_arr)
         )
+        # Apply core plug exclusions when fitting from core plugs
+        w_excls = excl_by_well.get(w.name.strip().lower(), [])
+        if has_core and w_excls and "DEPTH" in w.df.columns:
+            d_arr = pd.to_numeric(w.df["DEPTH"], errors="coerce").to_numpy(dtype=float)
+            for ex_d, ex_tol in w_excls:
+                valid = valid & (
+                    ~(np.isfinite(d_arr) & (np.abs(d_arr - ex_d) <= ex_tol))
+                )
+
         for pv, kv, rtv in zip(p_arr[valid], k_arr[valid], rt_arr[valid], strict=False):
             rti = int(rtv)
             if rti <= 0:
@@ -1244,14 +1284,35 @@ def build_k_phi_and_rock_comp(
         b_val: Optional[float] = None
         r2_val: Optional[float] = None
         rmse_val: Optional[float] = None
-        if len(p_list) >= 3:
+        rt_eq_type = eq_type
+        n_fit_samples = int(len(p_list))
+
+        if rt in saved_rt_fits:
+            sf = saved_rt_fits[rt]
+            a_val = _safe_float(sf.get("a"))
+            b_val = _safe_float(sf.get("b"))
+            r2_val = _safe_float(sf.get("r2") or sf.get("r_squared"))
+            rmse_val = _safe_float(sf.get("rmse") or sf.get("rmse_log10"))
+            n_saved = sf.get("n") or sf.get("n_samples")
+            if n_saved is not None:
+                try:
+                    n_fit_samples = int(n_saved)
+                except (TypeError, ValueError):
+                    pass
+            sf_eq = str(sf.get("equation_type") or eq_type).strip().lower()
+            if sf_eq in ("semilog", "exponential", "semilog_exp"):
+                rt_eq_type = "semilog_exp"
+            else:
+                rt_eq_type = "power_law"
+            fit_src = "SAVED_PERM_TRANSFORM"
+        elif len(p_list) >= 3:
             try:
                 p_np = np.asarray(p_list, dtype=float)
                 k_np = np.asarray(k_list, dtype=float)
-                a_f, b_f = fit_poroperm_curve(p_np, k_np, equation_type=eq_type)
+                a_f, b_f = fit_poroperm_curve(p_np, k_np, equation_type=rt_eq_type)
                 a_val, b_val = float(a_f), float(b_f)
                 log_k = np.log10(k_np)
-                if eq_type == "semilog_exp":
+                if rt_eq_type == "semilog_exp":
                     k_pred = np.maximum(a_val * np.power(10.0, b_val * p_np), 1e-9)
                 else:
                     k_pred = np.maximum(a_val * np.power(p_np, b_val), 1e-9)
@@ -1265,7 +1326,7 @@ def build_k_phi_and_rock_comp(
             except Exception as exc:
                 logger.debug(f"k-phi fit skipped for RT {rt}: {exc}")
 
-        if eq_type == "semilog_exp":
+        if rt_eq_type == "semilog_exp":
             formula = (
                 f"k = {a_val:.4g} * 10^({b_val:.4g} * {ctx.primary_poro_name})"
                 if a_val is not None and b_val is not None
@@ -1282,13 +1343,13 @@ def build_k_phi_and_rock_comp(
             {
                 "STATIC_RT": rt,
                 "SATNUM": sn,
-                "EQUATION_TYPE": eq_type,
+                "EQUATION_TYPE": rt_eq_type,
                 "FORMULA": formula,
                 "A": round(a_val, 6) if a_val is not None else None,
                 "B": round(b_val, 6) if b_val is not None else None,
-                "R2": r2_val,
-                "RMSE_LOG10": rmse_val,
-                "N_SAMPLES": int(len(p_list)),
+                "R2": round(r2_val, 4) if r2_val is not None else None,
+                "RMSE_LOG10": round(rmse_val, 4) if rmse_val is not None else None,
+                "N_SAMPLES": n_fit_samples,
                 "DATA_SOURCE": fit_src,
                 "STRESS_CORRECTION_FACTOR": stress_factor,
                 "KLINKENBERG_LINEAGE": bool(stress_ratios),

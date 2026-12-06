@@ -9,7 +9,13 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { satBasisCurves } from '$lib/utils/satBasis';
 
-	type ProfileId = 'full_handover' | 'static_model' | 'dynamic_model' | 'petrophysics_archive';
+	type ProfileId =
+		| 'full_handover'
+		| 'static_model'
+		| 'dynamic_model'
+		| 'resource_assessment'
+		| 'petrophysics_archive';
+	type PrmsClass = 'RESERVES' | 'CONTINGENT' | 'PROSPECTIVE';
 	type ModalTab = 'preflight' | 'satnum' | 'rock_dst';
 
 	let activeTab = $state<ModalTab>('preflight');
@@ -27,7 +33,21 @@
 	let includeBlockedLogs = $state<boolean>(true);
 	let includeQcPlots = $state<boolean>(true);
 	let includeUncertainty = $state<boolean>(true);
+	let includeResourceAssessment = $state<boolean>(true);
+	let prmsClassification = $state<PrmsClass>('CONTINGENT');
+	let prmsSubclass = $state<string>('Development Pending');
 	let persistSettings = $state<boolean>(true);
+
+	const PRMS_SUBCLASSES: Record<PrmsClass, string[]> = {
+		RESERVES: ['On Production', 'Approved for Development', 'Justified for Development'],
+		CONTINGENT: [
+			'Development Pending',
+			'Development on Hold',
+			'Development Unclarified',
+			'Development Not Viable'
+		],
+		PROSPECTIVE: ['Prospect', 'Lead', 'Play']
+	};
 
 	// Interactive overrides
 	let satnumMapping = $state<Record<string, number>>({});
@@ -59,17 +79,22 @@
 		{
 			id: 'full_handover',
 			title: 'Full Handover',
-			subtitle: 'Static + Dynamic + Uncertainty + Techlog/Geolog + Master Excel'
+			subtitle: 'Static + Dynamic + PRMS + Uncertainty + Master Excel'
 		},
 		{
 			id: 'static_model',
 			title: 'Static Model',
-			subtitle: 'Geomodeler: CPI/Blocked LAS, TVT Ressum, SHF, Petrel ASCII, Spec'
+			subtitle: 'Geomodeler: CPI/Blocked LAS, TVT Ressum, SHF by RT, Petrel ASCII'
 		},
 		{
 			id: 'dynamic_model',
 			title: 'Dynamic Model',
 			subtitle: 'Reservoir Eng: SWOF/SGOF/JFUNC/EQUIL/ROCK/CMG, k-phi, kh Recon'
+		},
+		{
+			id: 'resource_assessment',
+			title: 'PRMS Resources',
+			subtitle: 'Reserves Audit: SPE-PRMS PIIP/Recoverable, LKH Contacts, Cutoffs'
 		},
 		{
 			id: 'petrophysics_archive',
@@ -123,11 +148,15 @@
 			simulator,
 			curve_set: curveSet,
 			poro_sat_basis: poroSatBasis,
-			include_las: profile !== 'dynamic_model',
+			include_las: profile !== 'dynamic_model' && profile !== 'resource_assessment',
 			include_excel: true,
 			include_blocked_logs: includeBlockedLogs,
 			include_qc_plots: includeQcPlots,
 			include_uncertainty_scenarios: includeUncertainty,
+			include_resource_assessment:
+				profile === 'resource_assessment' || includeResourceAssessment,
+			prms_classification: prmsClassification,
+			prms_subclass: prmsSubclass,
 			cell_size: Number(cellSize) > 0 ? Number(cellSize) : 2.0,
 			perm_upscale_method: permUpscaleMethod,
 			satnum_mapping: Object.keys(satMapClean).length > 0 ? satMapClean : undefined,
@@ -164,6 +193,16 @@
 				}
 				if (saved.cell_size && Number(saved.cell_size) > 0) {
 					cellSize = Number(saved.cell_size);
+				}
+				if (
+					saved.prms_classification === 'RESERVES' ||
+					saved.prms_classification === 'CONTINGENT' ||
+					saved.prms_classification === 'PROSPECTIVE'
+				) {
+					prmsClassification = saved.prms_classification;
+				}
+				if (typeof saved.prms_subclass === 'string' && saved.prms_subclass.trim()) {
+					prmsSubclass = saved.prms_subclass.trim();
 				}
 				satnumMapping = { ...(res.satnum_map || {}) };
 
@@ -312,7 +351,7 @@
 			<!-- Body -->
 			<div class="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
 				<!-- 1. Export Profile Selector -->
-				<div class="grid grid-cols-2 gap-2 sm:grid-cols-4">
+				<div class="grid grid-cols-2 gap-2 sm:grid-cols-5">
 					{#each PROFILES as p}
 						<button
 							type="button"
@@ -416,13 +455,70 @@
 						</label>
 						<label class="flex items-center gap-1.5">
 							<input type="checkbox" bind:checked={includeUncertainty} />
-							<span>Uncertainty Matrix &amp; Scenarios</span>
+							<span>Uncertainty Matrix &amp; Dual Tornado</span>
 						</label>
+						{#if profile === 'full_handover'}
+							<label class="flex items-center gap-1.5">
+								<input type="checkbox" bind:checked={includeResourceAssessment} />
+								<span>PRMS Resource Assessment</span>
+							</label>
+						{/if}
 						<label class="flex items-center gap-1.5">
 							<input type="checkbox" bind:checked={persistSettings} />
 							<span>Save Settings to Project</span>
 						</label>
 					</div>
+
+					{#if profile === 'resource_assessment' || (profile === 'full_handover' && includeResourceAssessment)}
+						<div
+							class="col-span-2 grid grid-cols-1 gap-2 border-t border-[var(--border-hairline)] pt-2 sm:col-span-6 sm:grid-cols-3"
+						>
+							<label class="flex flex-col gap-0.5">
+								<span class="text-[10px] font-semibold text-[var(--text-secondary)]">
+									SPE-PRMS Classification
+								</span>
+								<select
+									bind:value={prmsClassification}
+									onchange={() => {
+										prmsSubclass = PRMS_SUBCLASSES[prmsClassification][0];
+									}}
+									class="h-7 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[11px]"
+								>
+									<option value="RESERVES">Reserves (1P / 2P / 3P)</option>
+									<option value="CONTINGENT">Contingent Resources (1C / 2C / 3C)</option>
+									<option value="PROSPECTIVE">Prospective Resources (1U / 2U / 3U)</option>
+								</select>
+							</label>
+							<label class="flex flex-col gap-0.5">
+								<span class="text-[10px] font-semibold text-[var(--text-secondary)]">
+									PRMS Maturity Sub-Class
+								</span>
+								<select
+									bind:value={prmsSubclass}
+									class="h-7 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[11px]"
+								>
+									{#each PRMS_SUBCLASSES[prmsClassification] as sc}
+										<option value={sc}>{sc}</option>
+									{/each}
+								</select>
+							</label>
+							<div class="flex flex-col justify-end gap-0.5">
+								{#if preflight?.prms_readiness}
+									<div
+										class="rounded-xs border px-2 py-1 text-[10.5px] {preflight.prms_readiness
+											.has_volumetrics
+											? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+											: 'border-amber-200 bg-amber-50 text-amber-900'}"
+									>
+										<strong>
+											{preflight.prms_readiness.has_volumetrics ? 'PRMS Ready:' : 'HCPT Audit Mode:'}
+										</strong>
+										{preflight.prms_readiness.message}
+									</div>
+								{/if}
+							</div>
+						</div>
+					{/if}
 				</div>
 
 				<!-- Basis Contract Banner -->

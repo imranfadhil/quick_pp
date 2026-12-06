@@ -36,6 +36,7 @@ from quick_pp.deliverables.dynamic_model import (
 )
 from quick_pp.deliverables.formats.excel import (
     build_dynamic_workbook_bytes,
+    build_prms_workbook_bytes,
     build_static_workbook_bytes,
     build_styled_workbook_bytes,
 )
@@ -43,6 +44,9 @@ from quick_pp.deliverables.formats.petrel import (
     format_petrel_well_heads_ascii,
     format_petrel_well_tops_ascii,
     generate_petrel_import_guide_md,
+)
+from quick_pp.deliverables.resource_assessment import (
+    build_resource_assessment_deliverables,
 )
 from quick_pp.deliverables.static_model import (
     build_core_calibration_audit,
@@ -1578,8 +1582,11 @@ def build_handover_archive_bytes(
     else:
         enriched_bundles = wells_bundle
 
-    # Profile-specific LAS writing control: dynamic_model focuses on simulator decks + tables
-    write_well_las = effective_include_las and profile != "dynamic_model"
+    # Profile-specific LAS writing control: dynamic_model & resource_assessment focus on domain tables/decks
+    write_well_las = effective_include_las and profile not in (
+        "dynamic_model",
+        "resource_assessment",
+    )
 
     safe_proj = _sanitize_name(project_name)
     root_suffix = (
@@ -1587,6 +1594,8 @@ def build_handover_archive_bytes(
         if profile == "static_model"
         else "Dynamic_Model"
         if profile == "dynamic_model"
+        else "PRMS_Resource_Assessment"
+        if profile == "resource_assessment"
         else "Handover"
     )
     root_prefix = f"{safe_proj}_{root_suffix}"
@@ -1997,10 +2006,11 @@ def build_handover_archive_bytes(
             scal_rp_out_df.to_csv(index=False),
         )
 
-        # Build Static, Dynamic, Uncertainty, Core Audit & Pre-Flight Validation Gates
+        # Build Static, Dynamic, Uncertainty, PRMS Resource Assessment, Core Audit & Pre-Flight Validation Gates
         static_bundle = None
         dynamic_bundle = None
         uncertainty_bundle = None
+        resource_bundle = None
         validation_report = None
         core_audit_df = pd.DataFrame()
 
@@ -2009,7 +2019,12 @@ def build_handover_archive_bytes(
         except Exception as e:
             logger.debug(f"Could not compute core calibration audit: {e}")
 
-        if profile in ("full_handover", "static_model", "dynamic_model"):
+        if profile in (
+            "full_handover",
+            "static_model",
+            "dynamic_model",
+            "resource_assessment",
+        ):
             try:
                 static_bundle = build_static_model_deliverables(
                     deliv_ctx, satnum_map=satnum_map
@@ -2017,7 +2032,12 @@ def build_handover_archive_bytes(
             except Exception as e:
                 logger.warning(f"Failed to build static model deliverables: {e}")
 
-        if profile in ("full_handover", "dynamic_model", "static_model"):
+        if profile in (
+            "full_handover",
+            "dynamic_model",
+            "static_model",
+            "resource_assessment",
+        ):
             try:
                 shf_for_dyn = (
                     static_bundle.shf_table_df
@@ -2040,7 +2060,8 @@ def build_handover_archive_bytes(
 
         if (
             opts.include_uncertainty_scenarios
-            and profile in ("full_handover", "static_model", "dynamic_model")
+            and profile
+            in ("full_handover", "static_model", "dynamic_model", "resource_assessment")
             and static_bundle is not None
         ):
             try:
@@ -2049,6 +2070,19 @@ def build_handover_archive_bytes(
                 )
             except Exception as e:
                 logger.warning(f"Failed to build uncertainty matrix: {e}")
+
+        if (
+            profile == "resource_assessment"
+            or (profile == "full_handover" and opts.include_resource_assessment)
+        ) and static_bundle is not None:
+            try:
+                resource_bundle = build_resource_assessment_deliverables(
+                    deliv_ctx, static_bundle, dynamic_bundle
+                )
+            except Exception as e:
+                logger.warning(
+                    f"Failed to build PRMS resource assessment deliverables: {e}"
+                )
 
         # Write calibrated multi-SATNUM Eclipse SWOF deck into 05_scal_and_sim (replacing legacy default)
         try:
@@ -2090,6 +2124,14 @@ def build_handover_archive_bytes(
                 f"{root_prefix}/07_static_model/shf_parameters.csv",
                 static_bundle.shf_table_df.to_csv(index=False),
             )
+            if (
+                hasattr(static_bundle, "shf_compartments_df")
+                and not static_bundle.shf_compartments_df.empty
+            ):
+                zf.writestr(
+                    f"{root_prefix}/07_static_model/shf_compartments_fwl.csv",
+                    static_bundle.shf_compartments_df.to_csv(index=False),
+                )
             zf.writestr(
                 f"{root_prefix}/07_static_model/Upscaling_and_QC_Spec.md",
                 static_bundle.upscaling_qc_spec_md,
@@ -2238,14 +2280,87 @@ def build_handover_archive_bytes(
                 f"{root_prefix}/09_uncertainty_and_scenarios/Petrophysical_Uncertainty_Matrix.csv",
                 uncertainty_bundle.matrix_df.to_csv(index=False),
             )
+            if not uncertainty_bundle.log_matrix_df.empty:
+                zf.writestr(
+                    f"{root_prefix}/09_uncertainty_and_scenarios/Log_CPI_Uncertainty_Matrix.csv",
+                    uncertainty_bundle.log_matrix_df.to_csv(index=False),
+                )
+            if not uncertainty_bundle.shf_matrix_df.empty:
+                zf.writestr(
+                    f"{root_prefix}/09_uncertainty_and_scenarios/SHF_Model_Uncertainty_Matrix.csv",
+                    uncertainty_bundle.shf_matrix_df.to_csv(index=False),
+                )
             zf.writestr(
                 f"{root_prefix}/09_uncertainty_and_scenarios/Low_Base_High_Scenarios.csv",
                 uncertainty_bundle.scenarios_df.to_csv(index=False),
             )
+            if (
+                hasattr(uncertainty_bundle, "handoff_3d_scenarios_df")
+                and not uncertainty_bundle.handoff_3d_scenarios_df.empty
+            ):
+                zf.writestr(
+                    f"{root_prefix}/09_uncertainty_and_scenarios/Static_Model_3D_Handoff_Scenarios.csv",
+                    uncertainty_bundle.handoff_3d_scenarios_df.to_csv(index=False),
+                )
+            if (
+                hasattr(uncertainty_bundle, "shf_diagnostics_df")
+                and not uncertainty_bundle.shf_diagnostics_df.empty
+            ):
+                zf.writestr(
+                    f"{root_prefix}/09_uncertainty_and_scenarios/SHF_Transition_Diagnostics.csv",
+                    uncertainty_bundle.shf_diagnostics_df.to_csv(index=False),
+                )
             if uncertainty_bundle.tornado_png:
                 zf.writestr(
                     f"{root_prefix}/09_uncertainty_and_scenarios/tornado_sensitivity.png",
                     uncertainty_bundle.tornado_png,
+                )
+
+        # Write 10_resource_assessment_prms/ deliverables
+        if resource_bundle is not None:
+            zf.writestr(
+                f"{root_prefix}/10_resource_assessment_prms/PRMS_Resource_Assessment_Summary.md",
+                resource_bundle.prms_executive_brief_md,
+            )
+            if not resource_bundle.prms_summary_df.empty:
+                zf.writestr(
+                    f"{root_prefix}/10_resource_assessment_prms/PRMS_Resource_Summary.csv",
+                    resource_bundle.prms_summary_df.to_csv(index=False),
+                )
+            if not resource_bundle.well_hcpt_audit_df.empty:
+                zf.writestr(
+                    f"{root_prefix}/10_resource_assessment_prms/PRMS_Well_Zone_HCPT_Inputs.csv",
+                    resource_bundle.well_hcpt_audit_df.to_csv(index=False),
+                )
+            if not resource_bundle.contacts_lkh_df.empty:
+                zf.writestr(
+                    f"{root_prefix}/10_resource_assessment_prms/PRMS_Contacts_and_LKH_Basis.csv",
+                    resource_bundle.contacts_lkh_df.to_csv(index=False),
+                )
+            if not resource_bundle.input_distributions_df.empty:
+                zf.writestr(
+                    f"{root_prefix}/10_resource_assessment_prms/PRMS_Input_Distributions.csv",
+                    resource_bundle.input_distributions_df.to_csv(index=False),
+                )
+            if not resource_bundle.cutoff_justification_df.empty:
+                zf.writestr(
+                    f"{root_prefix}/10_resource_assessment_prms/PRMS_Cutoff_Justification.csv",
+                    resource_bundle.cutoff_justification_df.to_csv(index=False),
+                )
+            if resource_bundle.exceedance_png:
+                zf.writestr(
+                    f"{root_prefix}/10_resource_assessment_prms/plots/prms_exceedance_curve.png",
+                    resource_bundle.exceedance_png,
+                )
+            if resource_bundle.volumetric_tornado_png:
+                zf.writestr(
+                    f"{root_prefix}/10_resource_assessment_prms/plots/prms_volumetric_tornado.png",
+                    resource_bundle.volumetric_tornado_png,
+                )
+            if resource_bundle.cutoff_sensitivity_png:
+                zf.writestr(
+                    f"{root_prefix}/10_resource_assessment_prms/plots/prms_cutoff_sensitivity.png",
+                    resource_bundle.cutoff_sensitivity_png,
                 )
 
         # Build JSON Manifest
@@ -2265,6 +2380,9 @@ def build_handover_archive_bytes(
             "satnum_map": {str(k): int(v) for k, v in satnum_map.items()},
             "preflight_validation": validation_report.to_dict()
             if validation_report is not None
+            else None,
+            "prms_resource_assessment": resource_bundle.readiness_dict()
+            if resource_bundle is not None
             else None,
             "inventory_counts": {
                 "wells": len(well_names_exported),
@@ -2365,9 +2483,19 @@ def build_handover_archive_bytes(
                                     "Static_Ressum_RT",
                                     static_bundle.ressum_well_zone_rt_df,
                                 ),
-                                ("SHF_Parameters", static_bundle.shf_table_df),
+                                ("SHF_Parameters_by_RT", static_bundle.shf_table_df),
                             ]
                         )
+                        if (
+                            hasattr(static_bundle, "shf_compartments_df")
+                            and not static_bundle.shf_compartments_df.empty
+                        ):
+                            master_sheets.append(
+                                (
+                                    "SHF_Compartments_FWL",
+                                    static_bundle.shf_compartments_df,
+                                )
+                            )
                         if not static_bundle.upscaling_bias_qc_df.empty:
                             master_sheets.append(
                                 (
@@ -2399,6 +2527,26 @@ def build_handover_archive_bytes(
                                 ),
                             ]
                         )
+                        if (
+                            hasattr(uncertainty_bundle, "handoff_3d_scenarios_df")
+                            and not uncertainty_bundle.handoff_3d_scenarios_df.empty
+                        ):
+                            master_sheets.append(
+                                (
+                                    "3D_Model_Handoff_Scenarios",
+                                    uncertainty_bundle.handoff_3d_scenarios_df,
+                                )
+                            )
+                        if (
+                            hasattr(uncertainty_bundle, "shf_diagnostics_df")
+                            and not uncertainty_bundle.shf_diagnostics_df.empty
+                        ):
+                            master_sheets.append(
+                                (
+                                    "SHF_Transition_Diagnostics",
+                                    uncertainty_bundle.shf_diagnostics_df,
+                                )
+                            )
                     if validation_report is not None and profile == "full_handover":
                         master_sheets.append(
                             ("PreFlight_Gate_Checks", validation_report.to_dataframe())
@@ -2459,6 +2607,23 @@ def build_handover_archive_bytes(
                         zf.writestr(
                             f"{root_prefix}/08_dynamic_model/{safe_proj}_Dynamic_Model_Handover.xlsx",
                             dynamic_xlsx,
+                        )
+
+                # 4. Audience-specific SPE-PRMS Resource Assessment Workbook
+                if (
+                    profile in ("full_handover", "resource_assessment")
+                    and resource_bundle is not None
+                ):
+                    prms_xlsx = build_prms_workbook_bytes(
+                        ctx=deliv_ctx,
+                        resource_bundle=resource_bundle,
+                        uncertainty_bundle=uncertainty_bundle,
+                        validation_report=validation_report,
+                    )
+                    if prms_xlsx:
+                        zf.writestr(
+                            f"{root_prefix}/10_resource_assessment_prms/{safe_proj}_PRMS_Resource_Assessment.xlsx",
+                            prms_xlsx,
                         )
             except Exception as e:
                 logger.debug(

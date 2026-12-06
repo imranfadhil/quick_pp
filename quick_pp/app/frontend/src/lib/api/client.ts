@@ -944,7 +944,12 @@ export async function updateProjectBasis(
 }
 
 export interface DeliverablesExportPayload {
-	profile?: 'full_handover' | 'static_model' | 'dynamic_model' | 'petrophysics_archive';
+	profile?:
+		| 'full_handover'
+		| 'static_model'
+		| 'dynamic_model'
+		| 'resource_assessment'
+		| 'petrophysics_archive';
 	wells?: string[];
 	unit_system?: 'FIELD' | 'METRIC';
 	tvdss_sign?: 'positive_down' | 'negative_down';
@@ -956,6 +961,9 @@ export interface DeliverablesExportPayload {
 	include_blocked_logs?: boolean;
 	include_qc_plots?: boolean;
 	include_uncertainty_scenarios?: boolean;
+	include_resource_assessment?: boolean;
+	prms_classification?: 'RESERVES' | 'CONTINGENT' | 'PROSPECTIVE';
+	prms_subclass?: string;
 	cell_size?: number;
 	perm_upscale_method?: 'geometric' | 'arithmetic' | 'harmonic' | 'power_law';
 	perm_omega?: number;
@@ -1003,6 +1011,15 @@ export interface DeliverablesPreflightResponse {
 	rt_satnum_rows: Array<Record<string, any>>;
 	equil_compartments: Array<Record<string, any>>;
 	rock_compressibility: Array<Record<string, any>>;
+	prms_readiness?: {
+		classification: 'RESERVES' | 'CONTINGENT' | 'PROSPECTIVE';
+		subclass: string;
+		recoverable_labels: string[];
+		has_volumetrics: boolean;
+		status: 'READY' | 'HCPT_ONLY';
+		message: string;
+		zones_evaluated: number;
+	};
 	saved_deliverables_config: Record<string, any>;
 	validation: {
 		overall_status: 'PASS' | 'WARN' | 'FAIL';

@@ -19,10 +19,15 @@ from quick_pp.deliverables.dynamic_model import (
     build_rock_fluid_tables,
     build_rt_to_satnum_mapping,
 )
+from quick_pp.deliverables.resource_assessment import (
+    ResourceAssessmentBundle,
+    build_resource_assessment_deliverables,
+)
 from quick_pp.deliverables.static_model import (
     StaticDeliverablesBundle,
     build_blocked_logs_and_bias_qc,
     build_core_calibration_audit,
+    build_shf_compartments_table,
     build_shf_parameter_table,
     build_static_model_deliverables,
     build_static_reservoir_summaries,
@@ -49,6 +54,7 @@ __all__ = [
     "DeliverablesOptions",
     "DynamicDeliverablesBundle",
     "GateCheck",
+    "ResourceAssessmentBundle",
     "StaticDeliverablesBundle",
     "UncertaintyDeliverablesBundle",
     "UnitSpec",
@@ -60,8 +66,10 @@ __all__ = [
     "build_k_phi_and_rock_comp",
     "build_kh_reconciliation_table",
     "build_petrophysical_uncertainty_matrix",
+    "build_resource_assessment_deliverables",
     "build_rock_fluid_tables",
     "build_rt_to_satnum_mapping",
+    "build_shf_compartments_table",
     "build_shf_parameter_table",
     "build_static_model_deliverables",
     "build_static_reservoir_summaries",
