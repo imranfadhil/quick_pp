@@ -89,6 +89,7 @@
 		NPHI_HC: { label: 'NPHI_HC', unit: 'v/v' },
 		RHOB_HC: { label: 'RHOB_HC', unit: 'g/cc' },
 		RHOB_DEN_CORR: { label: 'RHOB_DC', unit: 'g/cc' },
+		NPHI_NEU_CORR: { label: 'NPHI_NC', unit: 'v/v' },
 		LOG_RT: { label: 'log₁₀(RT)', unit: 'log Ω·m' },
 		PEF: { label: 'PEF', unit: 'b/e' },
 		VDL: { label: 'VDL', unit: 'v/v' },

@@ -84,7 +84,7 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	},
 	{
 		id: 'rhob-recon-qc',
-		label: 'Badhole RHOB Reconstruction QC',
+		label: 'Badhole RHOB / NPHI Reconstruction QC',
 		single: { group: 'Step 2 · Data & QAQC', steps: ['qaqc', 'litho-poro'] }
 	},
 	{

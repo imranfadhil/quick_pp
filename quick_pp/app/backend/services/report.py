@@ -835,6 +835,7 @@ _EDITED_CURVE_SUFFIXES = (
     "_ORI",
     "_RECONSTRUCTED",
     "_DEN_CORR",
+    "_NEU_CORR",
     "_ENV_CORR",
     "_ENH",
     "_UNSHIFTED",
@@ -847,6 +848,8 @@ _EDITED_CURVE_SUFFIXES = (
 _EDITED_CURVE_NAMES = {
     "RHOB_DEN_CORR",
     "DEN_CORR_FLAG",
+    "NPHI_NEU_CORR",
+    "NEU_CORR_FLAG",
     "BADHOLE_BASE",
     "PHID_RAW_100",
     "PROJ_NPHI",

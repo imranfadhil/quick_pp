@@ -81,6 +81,8 @@ export interface ActiveReportState {
 
 export type BadholeTreatmentMode = 'reconstruct' | 'interpolate' | 'ignore' | 'none';
 export type BadholeRhobReconstructMethod = 'auto' | 'multivariate' | 'gardner' | 'den_correction';
+export type BadholeNphiScope = 'severe_only' | 'all_badhole' | 'rhob_only';
+export type BadholeNphiReconstructMethod = 'auto' | 'multivariate' | 'sonic_vsh' | 'neu_from_rhob';
 
 export interface BadholeRhobReconstructParams {
 	method: BadholeRhobReconstructMethod;
@@ -92,6 +94,11 @@ export interface BadholeRhobReconstructParams {
 	phidSh: number;
 	rhoWater: number;
 	excludeCoal: boolean;
+	nphiScope: BadholeNphiScope;
+	nphiMethod: BadholeNphiReconstructMethod | null;
+	nphiDcaliThreshold: number;
+	nphiMaxThreshold: number;
+	useEnvCorrInMild: boolean;
 }
 
 export interface BadholeFlaggingParams {
@@ -229,6 +236,11 @@ export interface LithoEndpointParams {
 	badholeRhobMethod: BadholeRhobReconstructMethod;
 	badholeRhobIncludeNphi: boolean;
 	badholeRhobUseQaqc: boolean;
+	badholeNphiScope: BadholeNphiScope;
+	badholeNphiMethod: BadholeNphiReconstructMethod | null;
+	badholeNphiDcaliThreshold: number;
+	badholeNphiMaxThreshold: number;
+	badholeUseEnvCorrInMild: boolean;
 	/** Continuous apparent fluid density (RHO_FL) engine mode. */
 	fluidDensityMode: 'static' | 'zonal_coupled' | 'iterative_sxo';
 	fluidDensityUseHoleSections: boolean;
@@ -982,14 +994,19 @@ class WorkbenchState {
 	hcQcShowFluidProps = $state<boolean>(false);
 	hcQcSummaryTab = $state<HcQcSummaryTab>('curves');
 
-	/** Controls for the 'rhob-recon-qc' Badhole RHOB Reconstruction QC view. */
+	/** Controls for the 'rhob-recon-qc' Badhole RHOB/NPHI Reconstruction QC view. */
 	rhobReconQcViewMode = $state<RhobReconQcViewMode>('depth');
 	rhobReconQcImpactTrack = $state<RhobReconQcImpactTrack>('phit');
+	rhobReconQcCurve = $state<'rhob' | 'nphi'>('rhob');
 	badholeRhobLastMeta = $state<{
 		wellId: string | null;
 		methodUsed: string;
 		predictorsUsed: string[];
 		source?: string;
+		nphiMethodUsed?: string;
+		nphiPredictorsUsed?: string[];
+		nphiScope?: BadholeNphiScope;
+		jointMultivariate?: boolean;
 	} | null>(null);
 
 	/** Display units for the 'temp-pressure' Temperature & Pressure Profile plot. */
@@ -1249,6 +1266,11 @@ class WorkbenchState {
 		badholeRhobMethod: 'auto',
 		badholeRhobIncludeNphi: false,
 		badholeRhobUseQaqc: false,
+		badholeNphiScope: 'severe_only',
+		badholeNphiMethod: null,
+		badholeNphiDcaliThreshold: 3.5,
+		badholeNphiMaxThreshold: 0.45,
+		badholeUseEnvCorrInMild: true,
 		fluidDensityMode: 'static',
 		fluidDensityUseHoleSections: true,
 		fluidDensityMudType: 'WBM',
@@ -1318,7 +1340,12 @@ class WorkbenchState {
 		phinSh: 0.33,
 		phidSh: 0.05,
 		rhoWater: 1.0,
-		excludeCoal: true
+		excludeCoal: true,
+		nphiScope: 'severe_only',
+		nphiMethod: null,
+		nphiDcaliThreshold: 3.5,
+		nphiMaxThreshold: 0.45,
+		useEnvCorrInMild: true
 	});
 
 	saturationParams = $state<SaturationModelParams>({

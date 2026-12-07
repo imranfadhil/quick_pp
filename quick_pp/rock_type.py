@@ -2078,6 +2078,7 @@ def _extract_rt_classifier_features(
         "NPHI_HC": _strict_series("NPHI_HC"),
         "RHOB_HC": _strict_series("RHOB_HC"),
         "RHOB_DEN_CORR": _strict_series("RHOB_DEN_CORR"),
+        "NPHI_NEU_CORR": _strict_series("NPHI_NEU_CORR"),
         "LOG_RT": log_rt_s,
         "PEF": pef_s,
         "VDL": vdl_s,

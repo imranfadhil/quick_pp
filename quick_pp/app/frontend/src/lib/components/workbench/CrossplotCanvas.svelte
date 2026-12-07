@@ -1179,6 +1179,7 @@
 				depthUnit: depthDisplay.unit,
 				viewMode: workbench.rhobReconQcViewMode,
 				impactTrack: workbench.rhobReconQcImpactTrack,
+				curveMode: workbench.rhobReconQcCurve,
 				params: buildRhobReconQcParams(),
 				coreSamples: wellData.coreSamples
 			});
@@ -1187,7 +1188,7 @@
 					t.visible = 'legendonly';
 				}
 			}
-			reconPlot.layout.uirevision = `rhob-recon-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.rhobReconQcViewMode}-${workbench.rhobReconQcImpactTrack}-${workbench.badholeRhobParams.method}-${workbench.lithoParams.badholeRhobMethod}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
+			reconPlot.layout.uirevision = `rhob-recon-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.rhobReconQcViewMode}-${workbench.rhobReconQcImpactTrack}-${workbench.rhobReconQcCurve}-${workbench.badholeRhobParams.method}-${workbench.badholeRhobParams.nphiScope}-${workbench.lithoParams.badholeRhobMethod}-${workbench.lithoParams.badholeNphiScope}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 			return {
 				traces: reconPlot.traces,
 				layout: reconPlot.layout,
@@ -1931,7 +1932,7 @@
 				[];
 			const hasFiniteCurve = (arr?: Array<number | null>) =>
 				Boolean(arr && arr.some((v) => v !== null && Number.isFinite(v)));
-			const nphiArr =
+			const baseNphiPlot =
 				useEnh && hasFiniteCurve(wellData.curves['NPHI_ENH'])
 					? wellData.curves['NPHI_ENH']!
 					: useHc && hasFiniteCurve(wellData.curves['NPHI_HC'])
@@ -1947,6 +1948,39 @@
 				workbench.lithoParams.badholeTreatment === 'reconstruct' &&
 				hasFiniteCurve(wellData.curves['RHOB_DEN_CORR']) &&
 				hasFiniteCurve(wellData.curves['DEN_CORR_FLAG']);
+			const useBhReconNphi =
+				workbench.lithoParams.badholeTreatment === 'reconstruct' &&
+				workbench.lithoParams.badholeNphiScope !== 'rhob_only' &&
+				hasFiniteCurve(wellData.curves['NPHI_NEU_CORR']) &&
+				(hasFiniteCurve(wellData.curves['NEU_CORR_FLAG']) ||
+					hasFiniteCurve(wellData.curves['DEN_CORR_FLAG']));
+			const nphiArr = useBhReconNphi
+				? baseNphiPlot.map((v, i) => {
+						const nf = wellData.curves['NEU_CORR_FLAG']?.[i];
+						const df = wellData.curves['DEN_CORR_FLAG']?.[i];
+						const nv = wellData.curves['NPHI_NEU_CORR']?.[i];
+						const isNeuRepaired =
+							nf !== null && nf !== undefined && Number.isFinite(nf) && nf >= 0.5;
+						const isMildEnvRepaired =
+							df !== null &&
+							df !== undefined &&
+							Number.isFinite(df) &&
+							df >= 0.5 &&
+							v !== null &&
+							v !== undefined &&
+							Number.isFinite(v) &&
+							nv !== null &&
+							nv !== undefined &&
+							Number.isFinite(nv) &&
+							Math.abs(nv - v) > 1e-6;
+						return (isNeuRepaired || isMildEnvRepaired) &&
+							nv !== null &&
+							nv !== undefined &&
+							Number.isFinite(nv)
+							? nv
+							: v;
+					})
+				: baseNphiPlot;
 			const rhobArr = useBhReconRhob
 				? baseRhobPlot.map((v, i) => {
 						const df = wellData.curves['DEN_CORR_FLAG']?.[i];
@@ -2048,9 +2082,10 @@
 				);
 			}
 
-			// Show pre-correction HC-flagged or Den-corrected baseline points when Log Correction is active
+			// Show pre-correction HC-flagged or Badhole-reconstructed baseline points when active
 			const hcFlagArr = wellData.curves['HC_FLAG'] ?? [];
 			const denFlagArr = wellData.curves['DEN_CORR_FLAG'] ?? [];
+			const neuFlagArr = wellData.curves['NEU_CORR_FLAG'] ?? [];
 			const rawNphiArr = baseNphi;
 			const rawRhobArr = baseRhob;
 			if (
@@ -2098,18 +2133,22 @@
 				}
 			}
 			if (
-				useBhReconRhob &&
-				denFlagArr.length > 0
+				(useBhReconRhob && denFlagArr.length > 0) ||
+				(useBhReconNphi && neuFlagArr.length > 0)
 			) {
 				const rawDenXs: number[] = [];
 				const rawDenYs: number[] = [];
 				const rawDenIdx: number[] = [];
+				let neuRepairedCount = 0;
 				for (const idx of indices) {
 					const rn = rawNphiArr[idx];
 					const rr = rawRhobArr[idx];
+					const isDenF = Number.isFinite(denFlagArr[idx]) && denFlagArr[idx] >= 0.5;
+					const isNeuF =
+						useBhReconNphi && Number.isFinite(neuFlagArr[idx]) && neuFlagArr[idx] >= 0.5;
+					if (isNeuF) neuRepairedCount++;
 					if (
-						Number.isFinite(denFlagArr[idx]) &&
-						denFlagArr[idx] >= 0.5 &&
+						(isDenF || isNeuF) &&
 						typeof rn === 'number' &&
 						Number.isFinite(rn) &&
 						typeof rr === 'number' &&
@@ -2121,10 +2160,14 @@
 					}
 				}
 				if (rawDenXs.length > 0) {
+					const rawBhLabel =
+						neuRepairedCount > 0
+							? `Raw Badhole Pre-Recon (${rawDenXs.length})`
+							: `Raw Badhole RHOB (${rawDenXs.length})`;
 					traces.push({
 						type: 'scatter',
 						mode: 'markers',
-						name: `Raw Badhole RHOB (${rawDenXs.length})`,
+						name: rawBhLabel,
 						x: rawDenXs,
 						y: rawDenYs,
 						customdata: rawDenIdx,
@@ -2135,7 +2178,7 @@
 							line: { color: '#D97706', width: 1.1 }
 						},
 						hovertemplate:
-							'Raw Badhole RHOB (Pre-Reconstruct)<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
+							'Raw Badhole (Pre-Reconstruct)<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
 					});
 				}
 			}
@@ -3549,16 +3592,40 @@
 							ptsFaciesCode.push(rtFaciesCodeNd?.[i] ?? null);
 						}
 					} else {
-						const nArr =
+						const baseNArr =
 							wellData.curves['NPHI_HC'] ??
 							wellData.curves['NPHI'] ??
 							wellData.curves['TNPH'] ??
 							[];
-						const rArr =
+						const baseRArr =
 							wellData.curves['RHOB_HC'] ??
 							wellData.curves['RHOB'] ??
 							wellData.curves['RHOZ'] ??
 							[];
+						const nNeuCorrRt = wellData.curves['NPHI_NEU_CORR'];
+						const nNeuFlagRt = wellData.curves['NEU_CORR_FLAG'];
+						const rDenCorrRt = wellData.curves['RHOB_DEN_CORR'];
+						const rDenFlagRt = wellData.curves['DEN_CORR_FLAG'];
+						const nArr =
+							nNeuCorrRt && nNeuFlagRt
+								? baseNArr.map((v, i) =>
+										Number.isFinite(nNeuFlagRt[i]) &&
+										nNeuFlagRt[i] >= 0.5 &&
+										Number.isFinite(nNeuCorrRt[i])
+											? nNeuCorrRt[i]
+											: v
+									)
+								: baseNArr;
+						const rArr =
+							rDenCorrRt && rDenFlagRt
+								? baseRArr.map((v, i) =>
+										Number.isFinite(rDenFlagRt[i]) &&
+										rDenFlagRt[i] >= 0.5 &&
+										Number.isFinite(rDenCorrRt[i])
+											? rDenCorrRt[i]
+											: v
+									)
+								: baseRArr;
 						const prefNdVsh =
 							projectData.drtVshCurve !== 'auto' ? projectData.drtVshCurve : 'VSHALE';
 						const vArr =
@@ -6781,22 +6848,42 @@
 			let poroDtick = 20;
 
 			if (pType === 'density') {
-				poroRaw =
+				const basePoroR =
 					wellData.curves['RHOB_HC'] ??
 					wellData.curves['RHOB'] ??
 					wellData.curves['DEN'] ??
 					[];
+				const pDenC = wellData.curves['RHOB_DEN_CORR'];
+				const pDenF = wellData.curves['DEN_CORR_FLAG'];
+				poroRaw =
+					pDenC && pDenF
+						? basePoroR.map((v, i) =>
+								Number.isFinite(pDenF[i]) && pDenF[i] >= 0.5 && Number.isFinite(pDenC[i])
+									? pDenC[i]
+									: v
+							)
+						: basePoroR;
 				poroName = 'RHOB';
 				poroUnit = 'g/cm\u00b3';
 				poroColor = '#EF4444';
 				poroRange = [1.95, 2.95];
 				poroDtick = 0.2;
 			} else if (pType === 'neutron') {
-				poroRaw =
+				const basePoroN =
 					wellData.curves['NPHI_HC'] ??
 					wellData.curves['NPHI'] ??
 					wellData.curves['NEU'] ??
 					[];
+				const pNeuC = wellData.curves['NPHI_NEU_CORR'];
+				const pNeuF = wellData.curves['NEU_CORR_FLAG'];
+				poroRaw =
+					pNeuC && pNeuF
+						? basePoroN.map((v, i) =>
+								Number.isFinite(pNeuF[i]) && pNeuF[i] >= 0.5 && Number.isFinite(pNeuC[i])
+									? pNeuC[i]
+									: v
+							)
+						: basePoroN;
 				poroName = 'NPHI';
 				poroUnit = 'v/v';
 				poroColor = '#3B82F6';
@@ -11587,7 +11674,10 @@
 			void wellData.curves['HC_FLAG'];
 			void wellData.curves['RHOB_DEN_CORR'];
 			void wellData.curves['DEN_CORR_FLAG'];
+			void wellData.curves['NPHI_NEU_CORR'];
+			void wellData.curves['NEU_CORR_FLAG'];
 			void workbench.lithoParams.badholeTreatment;
+			void workbench.lithoParams.badholeNphiScope;
 			void workbench.envCorrParams.useEnvCorrected;
 			void workbench.envCorrParams.confidenceWeighting;
 			void workbench.lithoParams.useEditedLogs;
@@ -11708,8 +11798,11 @@
 			void depthDisplay.unit;
 			void workbench.rhobReconQcViewMode;
 			void workbench.rhobReconQcImpactTrack;
+			void workbench.rhobReconQcCurve;
 			void workbench.badholeRhobParams.method;
+			void workbench.badholeRhobParams.nphiScope;
 			void workbench.lithoParams.badholeRhobMethod;
+			void workbench.lithoParams.badholeNphiScope;
 			void workbench.lithoParams.badholeTreatment;
 			void workbench.badholeRhobLastMeta;
 			void workbench.lithoParams.drySandRhob;
@@ -12144,7 +12237,9 @@
 				(mode === 'depth-alignment-qc' && workbench.depthAlignViewMode === 'drift') ||
 				mode === 'env-corr-qc' ||
 				(mode === 'hc-corr-qc' && workbench.hcQcViewMode !== 'vectors') ||
-				(mode === 'rhob-recon-qc' && workbench.rhobReconQcViewMode !== 'parity') ||
+				(mode === 'rhob-recon-qc' &&
+					workbench.rhobReconQcViewMode !== 'parity' &&
+					workbench.rhobReconQcViewMode !== 'xplot') ||
 				mode === 'enhanced-vs-raw' ||
 				mode === 'temp-pressure' ||
 				mode === 'curve-depth' ||
@@ -12476,12 +12571,28 @@
 			workbench.badholeRhobLastMeta?.wellId === workbench.wellId
 				? workbench.badholeRhobLastMeta
 				: null;
+		const drySandPoint: [number, number] =
+			lp.model === 'carbonate'
+				? lp.carbonateModel === 'single' && lp.carbonateType === 'dolostone'
+					? [lp.dryDoloNphi, lp.dryDoloRhob]
+					: [lp.dryCalcNphi, lp.dryCalcRhob]
+				: [lp.drySandNphi, lp.drySandRhob];
 		return {
 			method: activeMethod,
 			methodUsed: lastMeta?.methodUsed,
 			predictorsUsed: lastMeta?.predictorsUsed,
+			nphiMethodUsed: lastMeta?.nphiMethodUsed,
+			nphiPredictorsUsed: lastMeta?.nphiPredictorsUsed,
+			nphiScope:
+				lastMeta?.nphiScope ??
+				(workbench.singleWellStep === 'qaqc'
+					? workbench.badholeRhobParams.nphiScope
+					: lp.badholeNphiScope),
 			rhoMa,
 			rhoFl: lp.fluidRhob,
+			drySandPoint,
+			dryClayPoint: [lp.dryClayNphi, lp.dryClayRhob],
+			fluidPoint: [lp.fluidNphi, lp.fluidRhob],
 			useEnvCorrected: workbench.envCorrParams.useEnvCorrected,
 			useEnhancedLogs: workbench.enhanceParams.useEnhancedLogs,
 			bitsizeDefault: workbench.badholeParams.bitsizeDefault
@@ -12800,15 +12911,16 @@
 					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
 				>
 					{#each [
-						['depth', 'Depth QC', '4-track depth strip: Borehole/Guards · Predictors · RHOB Raw/Syn/Reconstructed · Impact'],
-						['parity', 'Good-Hole Parity', '2D Measured RHOB vs. Synthetic RHOB_SYN in gauge hole (colored by GR) + badhole overlay'],
-						['residuals', 'Residuals', 'Zero-centered depth residual & badhole recovery plus ΔRHOB vs. DCALI washout scaling']
+						['depth', 'Depth QC', 'Depth strip: Borehole/Guards · Predictors · RHOB · [NPHI] · Impact'],
+						['xplot', 'N–D Recovery', '2D NPHI–RHOB crossplot showing raw washout points migrating back onto the good-hole cloud & lithology triangle'],
+						['parity', 'Good-Hole Parity', '2D Measured vs. Synthetic (RHOB or NPHI) in gauge hole colored by GR + badhole overlay'],
+						['residuals', 'Residuals', 'Zero-centered depth residual & badhole recovery plus Δ recovery vs. DCALI washout scaling']
 					] as [mKey, mLbl, mTip]}
 						<button
 							type="button"
 							title={mTip}
 							onclick={() =>
-								(workbench.rhobReconQcViewMode = mKey as 'depth' | 'parity' | 'residuals')}
+								(workbench.rhobReconQcViewMode = mKey as 'depth' | 'parity' | 'residuals' | 'xplot')}
 							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcViewMode ===
 							mKey
 								? 'bg-amber-600 font-semibold text-white'
@@ -12818,6 +12930,28 @@
 						</button>
 					{/each}
 				</div>
+				{#if (workbench.rhobReconQcViewMode === 'parity' || workbench.rhobReconQcViewMode === 'residuals') && (rhobReconQcSummary?.hasNphiSynthetic || rhobReconQcSummary?.hasNphiReconstructed)}
+					<div
+						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					>
+						{#each [
+							['rhob', 'RHOB', 'Inspect bulk density blind parity / residuals'],
+							['nphi', 'NPHI', 'Inspect neutron porosity blind parity / residuals']
+						] as [cKey, cLbl, cTip]}
+							<button
+								type="button"
+								title={cTip}
+								onclick={() => (workbench.rhobReconQcCurve = cKey as 'rhob' | 'nphi')}
+								class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcCurve ===
+								cKey
+									? 'bg-sky-700 font-semibold text-white'
+									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+							>
+								{cLbl}
+							</button>
+						{/each}
+					</div>
+				{/if}
 				{#if workbench.rhobReconQcViewMode === 'depth'}
 					<div
 						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
@@ -13699,7 +13833,7 @@
 		>
 			<div class="flex flex-wrap items-center gap-x-2.5 text-slate-700">
 				<span class="rounded-xs border border-amber-200 bg-amber-50 px-1.5 py-0 font-sans text-[9.5px] font-semibold text-amber-900">
-					Badhole RHOB QC{#if rhobMethodLabel} · {rhobMethodLabel}{#if rhobReconQcSummary.predictorsUsed.length > 0} <span class="mono-num font-normal text-amber-800">({rhobReconQcSummary.predictorsUsed.join(', ')})</span>{/if}{/if}
+					Badhole {rhobReconQcSummary.hasNphiReconstructed || rhobReconQcSummary.hasNphiSynthetic ? 'RHOB/NPHI' : 'RHOB'} QC{#if rhobMethodLabel} · {rhobMethodLabel}{#if rhobReconQcSummary.predictorsUsed.length > 0} <span class="mono-num font-normal text-amber-800">({rhobReconQcSummary.predictorsUsed.join(', ')})</span>{/if}{/if}
 				</span>
 				<span>
 					Reconstructed: <strong class="text-amber-800">{rhobReconQcSummary.reconstructedCount}</strong>
@@ -13749,6 +13883,11 @@
 				{#if rhobReconQcSummary.meanDphit !== null}
 					<span class="text-teal-800">
 						ΔΦD: <strong>{rhobReconQcSummary.meanDphit >= 0 ? '+' : ''}{(rhobReconQcSummary.meanDphit * 100).toFixed(1)} p.u.</strong>
+					</span>
+				{/if}
+				{#if rhobReconQcSummary.hasNphiReconstructed || rhobReconQcSummary.hasNphiSynthetic}
+					<span class="text-sky-800">
+						NPHI: <strong>{rhobReconQcSummary.nphiReconstructedCount}</strong> pts{#if rhobReconQcSummary.nphiGoodHoleRmse !== null} · RMSE <strong>{rhobReconQcSummary.nphiGoodHoleRmse.toFixed(3)}</strong>{/if}{#if rhobReconQcSummary.meanDnphi !== null} · ΔφN <strong>{rhobReconQcSummary.meanDnphi >= 0 ? '+' : ''}{rhobReconQcSummary.meanDnphi.toFixed(3)}</strong>{/if}
 					</span>
 				{/if}
 			</div>

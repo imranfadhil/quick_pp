@@ -326,6 +326,7 @@ TECHLOG_FAMILY_MAP = {{
     "NPHI": ("Neutron Porosity", "v/v"),
     "NPHI_NORM": ("Neutron Porosity", "v/v"),
     "NPHI_ENV_CORR": ("Neutron Porosity", "v/v"),
+    "NPHI_NEU_CORR": ("Neutron Porosity", "v/v"),
     "RHOB": ("Bulk Density", "g/cc"),
     "RHOB_NORM": ("Bulk Density", "g/cc"),
     "RHOB_ENV_CORR": ("Bulk Density", "g/cc"),

@@ -414,6 +414,7 @@ export type DrtFeatureKey =
 	| 'NPHI_HC'
 	| 'RHOB_HC'
 	| 'RHOB_DEN_CORR'
+	| 'NPHI_NEU_CORR'
 	| 'LOG_RT'
 	| 'PEF'
 	| 'VDL'

@@ -138,6 +138,8 @@ export const CALCULATED_CURVE_GROUPS: Record<
 			'SHC_INV',
 			'RHOB_DEN_CORR',
 			'DEN_CORR_FLAG',
+			'NPHI_NEU_CORR',
+			'NEU_CORR_FLAG',
 			'CALI_FLAG',
 			'DRHO_FLAG',
 			'RUGOSITY_FLAG',

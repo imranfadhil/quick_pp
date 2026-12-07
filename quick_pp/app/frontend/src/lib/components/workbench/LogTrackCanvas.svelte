@@ -666,6 +666,10 @@
 		hasCurveData(['RHOB_DEN_CORR']) && hasCurveData(['DEN_CORR_FLAG'], (v) => v >= 0.5)
 	);
 	let hasRhobSyn = $derived(hasRhobDenCorr && hasCurveData(['RHOB_SYN']));
+	let hasNphiNeuCorr = $derived(
+		hasCurveData(['NPHI_NEU_CORR']) && hasCurveData(['NEU_CORR_FLAG'], (v) => v >= 0.5)
+	);
+	let hasNphiSyn = $derived(hasNphiNeuCorr && hasCurveData(['NPHI_SYN']));
 	let hasPhie = $derived(hasCurveData(['PHIE']));
 	let hasCorePor = $derived(
 		hasCurveData(['CPORE', 'CORE_PORO'], (v) => v > 0) ||
@@ -2759,6 +2763,39 @@
 				hovertemplate: 'RHOB_DEN_CORR: %{customdata:.3f} g/cc<extra></extra>'
 			});
 		}
+		// Overlay badhole-reconstructed NPHI_NEU_CORR and continuous NPHI_SYN QC curve on Track 3 when present
+		const nphiNeuCorr = pick('NPHI_NEU_CORR');
+		const neuCorrFlag = pick('NEU_CORR_FLAG');
+		if (
+			nphiNeuCorr.some((v) => v !== null) &&
+			neuCorrFlag.some((v) => v !== null && v >= 0.5)
+		) {
+			const nphiSyn = pick('NPHI_SYN');
+			if (nphiSyn.some((v) => v !== null)) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'NPHI_SYN',
+					x: decimateSvg(nphiSyn),
+					y: svgDepth,
+					xaxis: 'x3',
+					yaxis: 'y',
+					line: { color: 'rgba(2, 132, 199, 0.45)', width: 1.0, dash: 'dot' },
+					hovertemplate: 'NPHI_SYN (QC): %{x:.3f} v/v<extra></extra>'
+				});
+			}
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'NPHI_NEU_CORR',
+				x: decimateSvg(nphiNeuCorr),
+				y: svgDepth,
+				xaxis: 'x3',
+				yaxis: 'y',
+				line: { color: '#0284C7', width: 1.35, dash: '4px,2px' },
+				hovertemplate: 'NPHI_NEU_CORR: %{x:.3f} v/v<extra></extra>'
+			});
+		}
 
 		// Track 4 (xaxis4): Evaluated Lithology (stacked mineral volumes, 0 -> 1 v/v matrix)
 		const phit = pick('PHIT');
@@ -4129,6 +4166,8 @@
 		'RHOB_HC',
 		'RHOB_DEN_CORR',
 		'RHOB_SYN',
+		'NPHI_NEU_CORR',
+		'NPHI_SYN',
 		'PHIT',
 		'PHIE',
 		'PHIT_SAND',
@@ -5781,6 +5820,29 @@
 					</div>
 				{/if}
 
+				{#if hasNphiNeuCorr}
+					<!-- Row 2a: Badhole-reconstructed NPHI_NEU_CORR (dashed sky-blue) & optional NPHI_SYN QC curve -->
+					<div
+						class="flex flex-col"
+						title={hasNphiSyn
+							? 'NPHI_NEU_CORR (dashed sky-blue): badhole-reconstructed neutron · NPHI_SYN (dotted sky-blue): continuous synthetic QC curve'
+							: 'NPHI_NEU_CORR (dashed sky-blue): badhole-reconstructed neutron'}
+					>
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-[#0284C7]"
+						>
+							<span>0.45</span>
+							<span class="font-sans text-[7.5px] font-bold">
+								{hasNphiSyn ? '◄ NPHI_NEU_CORR / SYN' : '◄ NPHI_NEU_CORR'}
+							</span>
+							<span>-0.15</span>
+						</div>
+						<div
+							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed border-[#0284C7]"
+						></div>
+					</div>
+				{/if}
+
 				{#if hasDtc && showDtc}
 					<!-- Row 2b: DTC (140 <- 40 us/ft, increases right to left, dash-dot emerald) -->
 					<div class="flex flex-col">
@@ -7012,6 +7074,15 @@
 								<span class="mono-num font-semibold"
 									>{fmtNum(readout.RHOB_DEN_CORR, 3)}
 									<span class="text-[7px] text-slate-600">g/cc</span></span
+								>
+							</div>
+						{/if}
+						{#if readout.NPHI_NEU_CORR !== null && readout.NPHI_NEU_CORR !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold text-sky-700">NPHI_NEU</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.NPHI_NEU_CORR, 3)}
+									<span class="text-[7px] text-slate-600">v/v</span></span
 								>
 							</div>
 						{/if}

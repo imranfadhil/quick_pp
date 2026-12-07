@@ -43,6 +43,12 @@
 			title: 'Density-corrected Bulk Density (RHOB_DEN_CORR, g/cc)'
 		},
 		{
+			key: 'NPHI_NEU_CORR',
+			label: 'NPHI_NC',
+			short: 'NPHI_NC',
+			title: 'Badhole-reconstructed Neutron Porosity (NPHI_NEU_CORR, v/v)'
+		},
+		{
 			key: 'LOG_RT',
 			label: 'log₁₀(RT)',
 			short: 'log(RT)',

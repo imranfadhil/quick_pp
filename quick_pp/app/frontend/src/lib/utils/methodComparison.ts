@@ -14,6 +14,8 @@ export interface MethodComparison {
 	rho_fluid?: number | null;
 	rhob_raw?: (number | null)[] | null;
 	rhob_used?: (number | null)[] | null;
+	gr?: (number | null)[] | null;
+	gr_source?: string | null;
 	phit?: (number | null)[] | null;
 	phie?: (number | null)[] | null;
 	coal_mask?: boolean[] | null;
@@ -61,6 +63,11 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
 			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
+			badhole_nphi_scope: lp.badholeNphiScope ?? 'severe_only',
+			badhole_nphi_method: lp.badholeNphiMethod ?? null,
+			badhole_nphi_dcali_threshold: lp.badholeNphiDcaliThreshold ?? 3.5,
+			badhole_nphi_max_threshold: lp.badholeNphiMaxThreshold ?? 0.45,
+			badhole_use_env_corr_in_mild: lp.badholeUseEnvCorrInMild ?? true,
 			use_qaqc_rhob_recon: false,
 			manual_overrides: activeOverrides.length ? activeOverrides : undefined,
 			...carbonateParameters(lp),

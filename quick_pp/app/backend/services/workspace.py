@@ -129,7 +129,8 @@ from quick_pp.qaqc import (
     invaded_zone_hc_correction,
     neu_den_xplot_hc_correction,
     neu_den_xplot_hc_correction_angle,
-    reconstruct_badhole_rhob,
+    reconstruct_badhole_nd,
+    resolve_badhole_nphi_mask,
     stratigraphic_normalization,
     sxo_hc_correction,
 )
@@ -2812,6 +2813,46 @@ class WorkspaceBadholeRhobReconstructRequest(
         None,
         description="Optional manual coal/badhole interval overrides",
     )
+    nphi_scope: Literal["severe_only", "all_badhole", "rhob_only"] = Field(
+        "severe_only",
+        description=(
+            "NPHI badhole treatment scope: 'severe_only' (default — reconstructs NPHI only where "
+            "DCALI >= nphi_dcali_threshold, NPHI > nphi_max_threshold, or NPHI_QC_CONF < threshold; "
+            "uses NPHI_ENV_CORR in mild badhole), 'all_badhole', or 'rhob_only'."
+        ),
+    )
+    nphi_method: Optional[
+        Literal["auto", "multivariate", "sonic_vsh", "neu_from_rhob"]
+    ] = Field(
+        None,
+        description=(
+            "Optional override for NPHI reconstruction method. When omitted, follows the primary "
+            "RHOB method (auto -> auto, multivariate -> joint Ridge, gardner -> sonic_vsh, "
+            "den_correction -> neu_from_rhob)."
+        ),
+    )
+    nphi_dcali_threshold: float = Field(
+        3.5,
+        ge=0.5,
+        le=12.0,
+        description="Differential caliper threshold (in) above which NPHI is treated as severely washed out",
+    )
+    nphi_max_threshold: float = Field(
+        0.45,
+        ge=0.25,
+        le=0.70,
+        description="Upper NPHI bound (v/v) indicating borehole-fluid inflation in severe badhole",
+    )
+    nphi_conf_threshold: float = Field(
+        0.50,
+        ge=0.0,
+        le=1.0,
+        description="Minimum environmental QC confidence (NPHI_QC_CONF) before severe badhole NPHI replacement",
+    )
+    use_env_corr_in_mild: bool = Field(
+        True,
+        description="Use NPHI_ENV_CORR on mild badhole intervals when nphi_scope == 'severe_only'",
+    )
 
 
 class WorkspaceLithologyRequest(
@@ -2941,11 +2982,37 @@ class WorkspaceLithologyRequest(
     )
     badhole_rhob_include_nphi: bool = Field(
         False,
-        description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction",
+        description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction (auto-disabled on active NPHI badhole intervals)",
+    )
+    badhole_nphi_scope: Literal["severe_only", "all_badhole", "rhob_only"] = Field(
+        "severe_only",
+        description="NPHI badhole treatment scope when badhole_treatment == 'reconstruct': 'severe_only', 'all_badhole', or 'rhob_only'",
+    )
+    badhole_nphi_method: Optional[
+        Literal["auto", "multivariate", "sonic_vsh", "neu_from_rhob"]
+    ] = Field(
+        None,
+        description="Optional NPHI reconstruction method override when badhole_treatment == 'reconstruct'",
+    )
+    badhole_nphi_dcali_threshold: float = Field(
+        3.5,
+        ge=0.5,
+        le=12.0,
+        description="Differential caliper threshold (in) for severe badhole NPHI reconstruction",
+    )
+    badhole_nphi_max_threshold: float = Field(
+        0.45,
+        ge=0.25,
+        le=0.70,
+        description="Upper NPHI bound (v/v) for severe badhole NPHI reconstruction",
+    )
+    badhole_use_env_corr_in_mild: bool = Field(
+        True,
+        description="Use NPHI_ENV_CORR on mild badhole depths when badhole_nphi_scope == 'severe_only'",
     )
     use_qaqc_rhob_recon: bool = Field(
         False,
-        description="Reuse QAQC RHOB_DEN_CORR curve when present and covering all active badhole depths",
+        description="Reuse QAQC RHOB_DEN_CORR / NPHI_NEU_CORR curves when present and covering all active badhole depths",
     )
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
@@ -3157,11 +3224,37 @@ class WorkspacePorosityRequest(
     )
     badhole_rhob_include_nphi: bool = Field(
         False,
-        description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction",
+        description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction (auto-disabled on active NPHI badhole intervals)",
+    )
+    badhole_nphi_scope: Literal["severe_only", "all_badhole", "rhob_only"] = Field(
+        "severe_only",
+        description="NPHI badhole treatment scope when badhole_treatment == 'reconstruct': 'severe_only', 'all_badhole', or 'rhob_only'",
+    )
+    badhole_nphi_method: Optional[
+        Literal["auto", "multivariate", "sonic_vsh", "neu_from_rhob"]
+    ] = Field(
+        None,
+        description="Optional NPHI reconstruction method override when badhole_treatment == 'reconstruct'",
+    )
+    badhole_nphi_dcali_threshold: float = Field(
+        3.5,
+        ge=0.5,
+        le=12.0,
+        description="Differential caliper threshold (in) for severe badhole NPHI reconstruction",
+    )
+    badhole_nphi_max_threshold: float = Field(
+        0.45,
+        ge=0.25,
+        le=0.70,
+        description="Upper NPHI bound (v/v) for severe badhole NPHI reconstruction",
+    )
+    badhole_use_env_corr_in_mild: bool = Field(
+        True,
+        description="Use NPHI_ENV_CORR on mild badhole depths when badhole_nphi_scope == 'severe_only'",
     )
     use_qaqc_rhob_recon: bool = Field(
         False,
-        description="Reuse QAQC RHOB_DEN_CORR curve when present and covering all active badhole depths",
+        description="Reuse QAQC RHOB_DEN_CORR / NPHI_NEU_CORR curves when present and covering all active badhole depths",
     )
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
@@ -6123,32 +6216,102 @@ def _resolve_active_matrix_endpoints_for_den_corr(
     return (sand_n, sand_r), (clay_n, clay_r), rho_w
 
 
-def _prepare_badhole_reconstructed_rhob(
+def _prepare_badhole_reconstructed_nd(
     df: pd.DataFrame,
     req: Any,
     badhole_mask: pd.Series,
     coal_mask: pd.Series,
     lith_model: str = "",
     method: str = "auto",
+    nphi_method: Optional[str] = None,
+    nphi_scope: str = "severe_only",
+    nphi_dcali_threshold: float = 3.5,
+    nphi_max_threshold: float = 0.45,
+    nphi_conf_threshold: float = 0.50,
+    use_env_corr_in_mild: bool = True,
     include_nphi: bool = False,
     ridge_alpha: float = 1.0,
     use_existing_qaqc: bool = True,
-) -> Tuple[pd.Series, pd.Series, pd.Series, Dict[str, Any]]:
-    """Prepare badhole-reconstructed RHOB curves (RHOB_DEN_CORR, RHOB_SYN, DEN_CORR_FLAG) and QC summary.
+) -> Dict[str, Any]:
+    """Prepare badhole-reconstructed RHOB and NPHI curves and joint QC summaries.
 
-    When ``use_existing_qaqc`` is True and a QAQC-computed ``RHOB_DEN_CORR`` + ``DEN_CORR_FLAG``
-    already covers the active badhole depths, those curves are reused verbatim; otherwise
-    :func:`reconstruct_badhole_rhob` is executed using the well's good-hole intervals and
-    active endpoints.
+    Reconstructs ``RHOB_DEN_CORR``/``RHOB_SYN``/``DEN_CORR_FLAG`` on all active badhole depths
+    and (unless ``nphi_scope == 'rhob_only'``) ``NPHI_NEU_CORR``/``NPHI_SYN``/``NEU_CORR_FLAG``
+    according to ``nphi_scope`` (``'severe_only'`` default or ``'all_badhole'``).
+
+    When ``use_existing_qaqc`` is True and QAQC-computed curves already cover ALL active
+    RHOB and NPHI badhole depths, those curves are reused verbatim; otherwise
+    :func:`reconstruct_badhole_nd` runs fresh on good-hole calibration intervals.
     """
     use_enh = bool(getattr(req, "use_enhanced_logs", False))
     rhob_col = _resolve_log_column(
         df, "RHOB", use_hc_corrected=False, use_enhanced=use_enh
     )
     if rhob_col is None:
-        raise ValueError("RHOB curve is required for badhole RHOB reconstruction")
+        raise ValueError("RHOB curve is required for badhole reconstruction")
     rhob_raw = pd.to_numeric(df[rhob_col], errors="coerce")
+
+    nphi_col = _resolve_log_column(
+        df, "NPHI", use_hc_corrected=False, use_enhanced=use_enh
+    )
+    nphi_raw = (
+        pd.to_numeric(df[nphi_col], errors="coerce")
+        if nphi_col is not None
+        else None
+    )
+    nphi_arr = nphi_raw.to_numpy(dtype=float) if nphi_raw is not None else None
+    dcali_arr = (
+        pd.to_numeric(df["DCALI"], errors="coerce").to_numpy(dtype=float)
+        if "DCALI" in df.columns
+        else None
+    )
+    nphi_env_s = (
+        pd.to_numeric(df["NPHI_ENV_CORR"], errors="coerce")
+        if "NPHI_ENV_CORR" in df.columns
+        else None
+    )
+    nphi_env_arr = (
+        nphi_env_s.to_numpy(dtype=float)
+        if nphi_env_s is not None and nphi_env_s.notna().any()
+        else None
+    )
+    nphi_conf_arr = (
+        pd.to_numeric(df["NPHI_QC_CONF"], errors="coerce").to_numpy(dtype=float)
+        if "NPHI_QC_CONF" in df.columns
+        else None
+    )
+
     active_bh = badhole_mask & (~coal_mask)
+    scope_norm = (nphi_scope or "severe_only").strip().lower()
+    if scope_norm in ("none", "off", "disabled"):
+        scope_norm = "rhob_only"
+    elif scope_norm in ("all", "full"):
+        scope_norm = "all_badhole"
+    elif scope_norm == "severe":
+        scope_norm = "severe_only"
+
+    active_nphi_np, mild_bh_np = resolve_badhole_nphi_mask(
+        badhole_mask=badhole_mask.to_numpy(dtype=bool),
+        coal_mask=coal_mask.to_numpy(dtype=bool),
+        scope=scope_norm,
+        nphi=nphi_arr,
+        dcali=dcali_arr,
+        nphi_qc_conf=nphi_conf_arr,
+        dcali_threshold=nphi_dcali_threshold,
+        nphi_max=nphi_max_threshold,
+        conf_threshold=nphi_conf_threshold,
+    )
+    nphi_enabled = scope_norm != "rhob_only" and nphi_raw is not None
+    active_nphi_s = pd.Series(
+        active_nphi_np if nphi_enabled else np.zeros(len(df), dtype=bool),
+        index=df.index,
+        dtype=bool,
+    )
+    mild_bh_s = pd.Series(
+        mild_bh_np if nphi_enabled else active_bh.to_numpy(dtype=bool),
+        index=df.index,
+        dtype=bool,
+    )
 
     if (
         use_existing_qaqc
@@ -6157,16 +6320,31 @@ def _prepare_badhole_reconstructed_rhob(
     ):
         existing_corr = pd.to_numeric(df["RHOB_DEN_CORR"], errors="coerce")
         existing_flag = pd.to_numeric(df["DEN_CORR_FLAG"], errors="coerce").fillna(0.0)
-        reusable = (existing_flag >= 0.5) & existing_corr.notna()
-        # Only reuse an existing curve if it genuinely covers ALL active badhole depths
-        # (prevents newly added manual badhole overrides from inheriting raw washout RHOB).
-        if (not active_bh.any()) or (not (active_bh & (~reusable)).any()):
+        reusable_rhob = (existing_flag >= 0.5) & existing_corr.notna()
+        rhob_covered = (not active_bh.any()) or (not (active_bh & (~reusable_rhob)).any())
+
+        nphi_covered = True
+        existing_nphi_corr = None
+        existing_nphi_flag = None
+        reusable_nphi = pd.Series(False, index=df.index, dtype=bool)
+        if nphi_enabled and active_nphi_s.any():
+            if "NPHI_NEU_CORR" in df.columns and "NEU_CORR_FLAG" in df.columns:
+                existing_nphi_corr = pd.to_numeric(df["NPHI_NEU_CORR"], errors="coerce")
+                existing_nphi_flag = pd.to_numeric(
+                    df["NEU_CORR_FLAG"], errors="coerce"
+                ).fillna(0.0)
+                reusable_nphi = (existing_nphi_flag >= 0.5) & existing_nphi_corr.notna()
+                nphi_covered = not (active_nphi_s & (~reusable_nphi)).any()
+            else:
+                nphi_covered = False
+
+        if rhob_covered and nphi_covered:
             rhob_syn_s = (
                 pd.to_numeric(df["RHOB_SYN"], errors="coerce")
                 if "RHOB_SYN" in df.columns
                 else pd.Series(np.nan, index=df.index, dtype=float)
             )
-            splice_mask = active_bh & reusable
+            splice_mask = active_bh & reusable_rhob
             rhob_corr_s = rhob_raw.copy()
             rhob_corr_s.loc[splice_mask] = existing_corr.loc[splice_mask]
             flag_s = pd.Series(0.0, index=df.index, dtype=float)
@@ -6216,7 +6394,7 @@ def _prepare_badhole_reconstructed_rhob(
             )
             n_valid = int((rhob_raw.notna() | splice_mask).sum())
             n_recon = int(splice_mask.sum())
-            summary: Dict[str, Any] = {
+            rhob_summary: Dict[str, Any] = {
                 "source": "qaqc",
                 "method_requested": method,
                 "method_used": "qaqc_curve",
@@ -6238,16 +6416,168 @@ def _prepare_badhole_reconstructed_rhob(
                 "nphi_washout_risk_count": 0,
                 "warnings": [],
             }
-            return rhob_corr_s, rhob_syn_s, flag_s, summary
 
-    nphi_col = _resolve_log_column(
-        df, "NPHI", use_hc_corrected=False, use_enhanced=use_enh
-    )
-    nphi_arr = (
-        pd.to_numeric(df[nphi_col], errors="coerce").to_numpy(dtype=float)
-        if nphi_col is not None
-        else None
-    )
+            # Prepare NPHI reuse outputs
+            nphi_syn_s = (
+                pd.to_numeric(df["NPHI_SYN"], errors="coerce")
+                if "NPHI_SYN" in df.columns
+                else pd.Series(np.nan, index=df.index, dtype=float)
+            )
+            nphi_corr_s = (
+                nphi_raw.copy()
+                if nphi_raw is not None
+                else pd.Series(np.nan, index=df.index, dtype=float)
+            )
+            neu_flag_s = pd.Series(0.0, index=df.index, dtype=float)
+            nphi_mod_mask = pd.Series(False, index=df.index, dtype=bool)
+            mild_env_count = 0
+
+            if nphi_enabled and nphi_raw is not None:
+                if use_env_corr_in_mild and nphi_env_s is not None and mild_bh_s.any():
+                    mild_env_ok = mild_bh_s & nphi_env_s.notna()
+                    if mild_env_ok.any():
+                        nphi_corr_s.loc[mild_env_ok] = nphi_env_s.loc[mild_env_ok].clip(
+                            -0.05, 0.60
+                        )
+                        nphi_mod_mask |= mild_env_ok
+                        mild_env_count = int(mild_env_ok.sum())
+                if existing_nphi_corr is not None:
+                    n_splice = active_nphi_s & reusable_nphi
+                    nphi_corr_s.loc[n_splice] = existing_nphi_corr.loc[n_splice]
+                    neu_flag_s.loc[n_splice] = 1.0
+                    nphi_mod_mask |= n_splice
+                else:
+                    n_splice = pd.Series(False, index=df.index, dtype=bool)
+
+                gh_n = (
+                    (~badhole_mask)
+                    & (~coal_mask)
+                    & nphi_raw.notna()
+                    & (nphi_raw >= -0.05)
+                    & (nphi_raw <= 0.60)
+                )
+                nq_rmse = nq_mae = nq_r2 = nq_bias = None
+                if nphi_syn_s.notna().any() and gh_n.any():
+                    ok_n = gh_n & nphi_syn_s.notna()
+                    if ok_n.any():
+                        ytn = nphi_raw.loc[ok_n].to_numpy(dtype=float)
+                        ypn = nphi_syn_s.loc[ok_n].to_numpy(dtype=float)
+                        err_n = ypn - ytn
+                        nq_rmse = round(float(np.sqrt(np.mean(err_n**2))), 4)
+                        nq_mae = round(float(np.mean(np.abs(err_n))), 4)
+                        nq_bias = round(float(np.mean(err_n)), 4)
+                        ss_tot_n = float(np.sum((ytn - np.mean(ytn)) ** 2))
+                        if ss_tot_n > 1e-12:
+                            nq_r2 = round(
+                                float(1.0 - np.sum(err_n**2) / ss_tot_n), 4
+                            )
+                n_delta_ok = n_splice & nphi_raw.notna()
+                mean_dnphi = (
+                    round(
+                        float(
+                            (nphi_corr_s.loc[n_delta_ok] - nphi_raw.loc[n_delta_ok]).mean()
+                        ),
+                        4,
+                    )
+                    if n_delta_ok.any()
+                    else 0.0
+                )
+                mean_abs_dnphi = (
+                    round(
+                        float(
+                            (nphi_corr_s.loc[n_delta_ok] - nphi_raw.loc[n_delta_ok])
+                            .abs()
+                            .mean()
+                        ),
+                        4,
+                    )
+                    if n_delta_ok.any()
+                    else 0.0
+                )
+                n_valid_n = int((nphi_raw.notna() | n_splice).sum())
+                n_recon_n = int(n_splice.sum())
+                nphi_summary: Dict[str, Any] = {
+                    "source": "qaqc",
+                    "enabled": True,
+                    "scope": scope_norm,
+                    "dcali_threshold": float(nphi_dcali_threshold),
+                    "nphi_max_threshold": float(nphi_max_threshold),
+                    "method_requested": nphi_method or "auto",
+                    "method_used": "qaqc_curve" if n_recon_n > 0 else "none",
+                    "predictors_used": ["NPHI_NEU_CORR"] if n_recon_n > 0 else [],
+                    "reconstructed_count": n_recon_n,
+                    "severe_badhole_count": int(active_nphi_s.sum()),
+                    "mild_badhole_count": int(mild_bh_s.sum()),
+                    "mild_env_corr_count": mild_env_count,
+                    "valid_count": n_valid_n,
+                    "reconstructed_pct": round((n_recon_n / n_valid_n) * 100.0, 1)
+                    if n_valid_n > 0
+                    else 0.0,
+                    "good_hole_count": int(gh_n.sum()),
+                    "good_hole_rmse": nq_rmse,
+                    "good_hole_mae": nq_mae,
+                    "good_hole_r2": nq_r2,
+                    "good_hole_bias": nq_bias,
+                    "mean_dnphi": mean_dnphi,
+                    "mean_abs_dnphi": mean_abs_dnphi,
+                    "hc_risk_count": 0,
+                    "warnings": [],
+                }
+            else:
+                nphi_summary = {
+                    "source": "qaqc",
+                    "enabled": False,
+                    "scope": scope_norm,
+                    "method_requested": nphi_method or "auto",
+                    "method_used": "disabled",
+                    "predictors_used": [],
+                    "reconstructed_count": 0,
+                    "severe_badhole_count": 0,
+                    "mild_badhole_count": int(active_bh.sum()),
+                    "mild_env_corr_count": 0,
+                    "valid_count": int(nphi_raw.notna().sum()) if nphi_raw is not None else 0,
+                    "reconstructed_pct": 0.0,
+                    "good_hole_count": 0,
+                    "good_hole_rmse": None,
+                    "good_hole_mae": None,
+                    "good_hole_r2": None,
+                    "good_hole_bias": None,
+                    "mean_dnphi": 0.0,
+                    "mean_abs_dnphi": 0.0,
+                    "hc_risk_count": 0,
+                    "warnings": [],
+                }
+
+            joint_summary: Dict[str, Any] = {
+                "source": "qaqc",
+                "nphi_scope": scope_norm,
+                "nphi_enabled": nphi_enabled,
+                "joint_multivariate": False,
+                "anti_circular_enforced": False,
+                "badhole_rhob_count": int(active_bh.sum()),
+                "badhole_nphi_count": int(active_nphi_s.sum()),
+                "mild_badhole_count": int(mild_bh_s.sum()),
+                "mild_env_corr_count": mild_env_count,
+                "vsh_dn_vs_gr_mae": None,
+                "vsh_dn_vs_gr_median_abs": None,
+                "phantom_crossover_count": 0,
+                "rhob": rhob_summary,
+                "nphi": nphi_summary,
+                "warnings": [],
+            }
+            return {
+                "rhob_corr": rhob_corr_s,
+                "rhob_syn": rhob_syn_s,
+                "den_flag": flag_s,
+                "nphi_corr": nphi_corr_s,
+                "nphi_syn": nphi_syn_s,
+                "neu_flag": neu_flag_s,
+                "nphi_modified_mask": nphi_mod_mask,
+                "rhob_summary": rhob_summary,
+                "nphi_summary": nphi_summary,
+                "joint_summary": joint_summary,
+            }
+
     gr_col = _resolve_log_column(df, "GR", use_hc_corrected=False, use_enhanced=use_enh)
     gr_arr = (
         pd.to_numeric(df[gr_col], errors="coerce").to_numpy(dtype=float)
@@ -6280,11 +6610,6 @@ def _prepare_badhole_reconstructed_rhob(
         if "DEPTH" in df.columns
         else None
     )
-    dcali_arr = (
-        pd.to_numeric(df["DCALI"], errors="coerce").to_numpy(dtype=float)
-        if "DCALI" in df.columns
-        else None
-    )
     hc_arr = (
         pd.to_numeric(df["HC_FLAG"], errors="coerce").to_numpy(dtype=float)
         if "HC_FLAG" in df.columns
@@ -6307,11 +6632,24 @@ def _prepare_badhole_reconstructed_rhob(
         phin_sh_val = float(getattr(req, "phin_sh", clay_pt[0]))
         phid_sh_val = float(getattr(req, "phid_sh", 0.05))
 
-    rhob_corr_np, rhob_syn_np, flag_np, summary = reconstruct_badhole_rhob(
+    # Resolve matrix/fluid acoustic slowness matching active lithology
+    lith_l = (lith_model or "").strip().lower()
+    if lith_l == "carbonate":
+        carb_type = str(getattr(req, "carbonate_type", "limestone")).strip().lower()
+        dt_ma_val = float(
+            Config.MINERALS_LOG_VALUE["DOLOMITE"]["DTC"]
+            if carb_type == "dolostone"
+            else Config.MINERALS_LOG_VALUE["CALCITE"]["DTC"]
+        )
+    else:
+        dt_ma_val = float(Config.MINERALS_LOG_VALUE["QUARTZ"]["DTC"])
+    dt_fl_val = float(getattr(req, "sonic_fluid_dt", 189.0) or 189.0)
+
+    nd_res = reconstruct_badhole_nd(
         rhob=rhob_raw.to_numpy(dtype=float),
+        nphi=nphi_arr,
         badhole_mask=badhole_mask.to_numpy(dtype=bool),
         coal_mask=coal_mask.to_numpy(dtype=bool),
-        nphi=nphi_arr,
         vsh_gr=vsh_arr,
         gr=gr_arr,
         dtc=dtc_arr,
@@ -6319,38 +6657,107 @@ def _prepare_badhole_reconstructed_rhob(
         depth=depth_arr,
         dcali=dcali_arr,
         hc_flag=hc_arr,
+        nphi_env_corr=nphi_env_arr,
+        nphi_qc_conf=nphi_conf_arr,
         method=method,
-        include_nphi=include_nphi,
+        nphi_method=nphi_method,
+        nphi_scope=scope_norm,
+        nphi_dcali_threshold=nphi_dcali_threshold,
+        nphi_max_threshold=nphi_max_threshold,
+        nphi_conf_threshold=nphi_conf_threshold,
+        use_env_corr_in_mild=use_env_corr_in_mild,
+        include_nphi_for_rhob=include_nphi,
         ridge_alpha=ridge_alpha,
         rho_ma=rho_ma_val,
         phin_sh=phin_sh_val,
         phid_sh=phid_sh_val,
         rho_water=rho_w,
+        dt_ma=dt_ma_val,
+        dt_fl=dt_fl_val,
     )
-    summary["source"] = "inline"
-    summary["rho_ma"] = round(rho_ma_val, 4)
-    summary["phin_sh"] = round(phin_sh_val, 4)
-    summary["phid_sh"] = round(phid_sh_val, 4)
 
-    return (
-        pd.Series(rhob_corr_np, index=df.index, dtype=float),
-        pd.Series(rhob_syn_np, index=df.index, dtype=float),
-        pd.Series(flag_np, index=df.index, dtype=float),
-        summary,
+    rhob_summary = nd_res["rhob_summary"]
+    nphi_summary = nd_res["nphi_summary"]
+    joint_summary = nd_res["joint_summary"]
+    rhob_summary["source"] = "inline"
+    rhob_summary["rho_ma"] = round(rho_ma_val, 4)
+    rhob_summary["phin_sh"] = round(phin_sh_val, 4)
+    rhob_summary["phid_sh"] = round(phid_sh_val, 4)
+    nphi_summary["source"] = "inline"
+    joint_summary["source"] = "inline"
+
+    rhob_corr_s = pd.Series(nd_res["rhob_corr"], index=df.index, dtype=float)
+    rhob_syn_s = pd.Series(nd_res["rhob_syn"], index=df.index, dtype=float)
+    den_flag_s = pd.Series(nd_res["rhob_flag"], index=df.index, dtype=float)
+    nphi_corr_s = pd.Series(nd_res["nphi_corr"], index=df.index, dtype=float)
+    nphi_syn_s = pd.Series(nd_res["nphi_syn"], index=df.index, dtype=float)
+    neu_flag_s = pd.Series(nd_res["nphi_flag"], index=df.index, dtype=float)
+
+    nphi_mod_mask = neu_flag_s >= 0.5
+    if (
+        nphi_enabled
+        and use_env_corr_in_mild
+        and nphi_env_s is not None
+        and mild_bh_s.any()
+    ):
+        nphi_mod_mask = nphi_mod_mask | (mild_bh_s & nphi_env_s.notna())
+
+    return {
+        "rhob_corr": rhob_corr_s,
+        "rhob_syn": rhob_syn_s,
+        "den_flag": den_flag_s,
+        "nphi_corr": nphi_corr_s,
+        "nphi_syn": nphi_syn_s,
+        "neu_flag": neu_flag_s,
+        "nphi_modified_mask": nphi_mod_mask,
+        "rhob_summary": rhob_summary,
+        "nphi_summary": nphi_summary,
+        "joint_summary": joint_summary,
+    }
+
+
+def _prepare_badhole_reconstructed_rhob(
+    df: pd.DataFrame,
+    req: Any,
+    badhole_mask: pd.Series,
+    coal_mask: pd.Series,
+    lith_model: str = "",
+    method: str = "auto",
+    include_nphi: bool = False,
+    ridge_alpha: float = 1.0,
+    use_existing_qaqc: bool = True,
+) -> Tuple[pd.Series, pd.Series, pd.Series, Dict[str, Any]]:
+    """Backward-compatible RHOB-only wrapper around :func:`_prepare_badhole_reconstructed_nd`."""
+    res = _prepare_badhole_reconstructed_nd(
+        df=df,
+        req=req,
+        badhole_mask=badhole_mask,
+        coal_mask=coal_mask,
+        lith_model=lith_model,
+        method=method,
+        nphi_scope="rhob_only",
+        include_nphi=include_nphi,
+        ridge_alpha=ridge_alpha,
+        use_existing_qaqc=use_existing_qaqc,
     )
+    return res["rhob_corr"], res["rhob_syn"], res["den_flag"], res["rhob_summary"]
 
 
 @router.post(
+    "/wells/{well_name}/badhole_nd_reconstruct",
+    summary="Jointly reconstruct badhole-affected RHOB and NPHI with decoupled severity masks",
+)
+@router.post(
     "/wells/{well_name}/badhole_rhob_reconstruct",
-    summary="Reconstruct badhole-affected RHOB using good-hole calibrated Ridge, Gardner sonic, or NPHI+VSH_GR",
+    summary="Reconstruct badhole-affected RHOB (and severe-washout NPHI) using good-hole calibrated Ridge, Sonic, or crossplot physics",
 )
 def workspace_badhole_rhob_reconstruct(
     project_id: int, well_name: str, req: WorkspaceBadholeRhobReconstructRequest
 ) -> Dict[str, Any]:
-    """QAQC curve-level bulk density reconstruction across flagged BADHOLE (excluding coal) intervals.
+    """QAQC curve-level bulk density & neutron porosity reconstruction across flagged BADHOLE (excluding coal) intervals.
 
-    Produces RHOB_DEN_CORR (spliced), RHOB_SYN (continuous synthetic for good-hole QC),
-    and DEN_CORR_FLAG without modifying RHOB_HC, NPHI_HC, or HC_FLAG.
+    Produces RHOB_DEN_CORR / RHOB_SYN / DEN_CORR_FLAG and (when ``nphi_scope != 'rhob_only'``)
+    NPHI_NEU_CORR / NPHI_SYN / NEU_CORR_FLAG without modifying RHOB_HC, NPHI_HC, or HC_FLAG.
     """
     try:
         df = _get_filtered_well_df(
@@ -6379,29 +6786,52 @@ def workspace_badhole_rhob_reconstruct(
             df, baseline_coal, baseline_badhole, req.manual_overrides
         )
 
-        rhob_corr_s, rhob_syn_s, flag_s, summary = _prepare_badhole_reconstructed_rhob(
+        nd_res = _prepare_badhole_reconstructed_nd(
             df=df,
             req=req,
             badhole_mask=badhole_mask,
             coal_mask=coal_mask,
             lith_model="",
             method=req.method,
+            nphi_method=req.nphi_method,
+            nphi_scope=req.nphi_scope,
+            nphi_dcali_threshold=float(req.nphi_dcali_threshold),
+            nphi_max_threshold=float(req.nphi_max_threshold),
+            nphi_conf_threshold=float(req.nphi_conf_threshold),
+            use_env_corr_in_mild=bool(req.use_env_corr_in_mild),
             include_nphi=bool(req.include_nphi),
             ridge_alpha=float(req.ridge_alpha),
             use_existing_qaqc=False,
         )
+        rhob_corr_s = nd_res["rhob_corr"]
+        rhob_syn_s = nd_res["rhob_syn"]
+        flag_s = nd_res["den_flag"]
+        nphi_corr_s = nd_res["nphi_corr"]
+        nphi_syn_s = nd_res["nphi_syn"]
+        neu_flag_s = nd_res["neu_flag"]
+        summary = nd_res["rhob_summary"]
+        nphi_summary = nd_res["nphi_summary"]
+        joint_summary = nd_res["joint_summary"]
         summary["source"] = "qaqc"
+        nphi_summary["source"] = "qaqc"
+        joint_summary["source"] = "qaqc"
 
-        out_df = pd.DataFrame(
-            {
-                "DEPTH": df["DEPTH"],
-                "RHOB_DEN_CORR": rhob_corr_s,
-                "RHOB_SYN": rhob_syn_s,
-                "DEN_CORR_FLAG": flag_s,
-            }
-        )
+        out_cols: Dict[str, Any] = {
+            "DEPTH": df["DEPTH"],
+            "RHOB_DEN_CORR": rhob_corr_s,
+            "RHOB_SYN": rhob_syn_s,
+            "DEN_CORR_FLAG": flag_s,
+        }
         save_cols = ["RHOB_DEN_CORR", "RHOB_SYN", "DEN_CORR_FLAG"]
         valid_save = rhob_corr_s.notna() | rhob_syn_s.notna()
+        if nphi_summary.get("enabled"):
+            out_cols["NPHI_NEU_CORR"] = nphi_corr_s
+            out_cols["NPHI_SYN"] = nphi_syn_s
+            out_cols["NEU_CORR_FLAG"] = neu_flag_s
+            save_cols.extend(["NPHI_NEU_CORR", "NPHI_SYN", "NEU_CORR_FLAG"])
+            valid_save = valid_save | nphi_corr_s.notna() | nphi_syn_s.notna()
+
+        out_df = pd.DataFrame(out_cols)
         saved_rows = 0
         if req.save:
             saved_rows = _save_curves_to_well(
@@ -6424,6 +6854,12 @@ def workspace_badhole_rhob_reconstruct(
                     "good_hole_rmse": summary.get("good_hole_rmse"),
                     "good_hole_r2": summary.get("good_hole_r2"),
                     "reconstructed_count": summary.get("reconstructed_count"),
+                    "nphi_scope": req.nphi_scope,
+                    "nphi_method": req.nphi_method,
+                    "nphi_method_used": nphi_summary.get("method_used"),
+                    "nphi_good_hole_rmse": nphi_summary.get("good_hole_rmse"),
+                    "nphi_good_hole_r2": nphi_summary.get("good_hole_r2"),
+                    "nphi_reconstructed_count": nphi_summary.get("reconstructed_count"),
                 }
             },
             persist_db=bool(req.save),
@@ -6433,6 +6869,8 @@ def workspace_badhole_rhob_reconstruct(
         return {
             "well_name": well_name,
             "reconstruct_summary": summary,
+            "nphi_reconstruct_summary": nphi_summary,
+            "joint_summary": joint_summary,
             "saved": req.save,
             "saved_rows": saved_rows,
             "stats": stats_out,
@@ -6442,7 +6880,7 @@ def workspace_badhole_rhob_reconstruct(
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(
-            status_code=500, detail=f"Badhole RHOB reconstruction failed: {e}"
+            status_code=500, detail=f"Badhole reconstruction failed: {e}"
         ) from e
 
 
@@ -6783,6 +7221,9 @@ def _batch_evaluate_zone(
                 "RHOB_DEN_CORR",
                 "RHOB_SYN",
                 "DEN_CORR_FLAG",
+                "NPHI_NEU_CORR",
+                "NPHI_SYN",
+                "NEU_CORR_FLAG",
             )
             if col in lithology_data
         }
@@ -7270,6 +7711,8 @@ def workspace_lithology(
         crossplot_meta: Dict[str, Any] = {}
         carbonate_summary: Optional[Dict[str, Any]] = None
         badhole_rhob_summary: Optional[Dict[str, Any]] = None
+        badhole_nphi_summary: Optional[Dict[str, Any]] = None
+        badhole_nd_summary: Optional[Dict[str, Any]] = None
         bh_recon_curves: Dict[str, pd.Series] = {}
         save_cols: List[str] = []
         requested_logs: List[str] = []
@@ -7298,35 +7741,66 @@ def workspace_lithology(
         )
         active_badhole = badhole_mask & (~coal_mask)
 
-        # Badhole RHOB reconstruction splices repaired RHOB on active_badhole BEFORE
+        # Badhole RHOB (+ NPHI) reconstruction splices repaired logs on active_badhole BEFORE
         # lithology modeling, leaving good-hole (including HC-corrected) intervals untouched.
         if bh_mode == "reconstruct" and active_badhole.any():
-            rhob_corr_s, rhob_syn_s, den_flag_s, badhole_rhob_summary = (
-                _prepare_badhole_reconstructed_rhob(
-                    df=df,
-                    req=req,
-                    badhole_mask=badhole_mask,
-                    coal_mask=coal_mask,
-                    lith_model=model,
-                    method=req.badhole_rhob_method,
-                    include_nphi=bool(req.badhole_rhob_include_nphi),
-                    use_existing_qaqc=bool(req.use_qaqc_rhob_recon),
-                )
+            nd_res = _prepare_badhole_reconstructed_nd(
+                df=df,
+                req=req,
+                badhole_mask=badhole_mask,
+                coal_mask=coal_mask,
+                lith_model=model,
+                method=req.badhole_rhob_method,
+                nphi_method=req.badhole_nphi_method,
+                nphi_scope=req.badhole_nphi_scope,
+                nphi_dcali_threshold=float(req.badhole_nphi_dcali_threshold),
+                nphi_max_threshold=float(req.badhole_nphi_max_threshold),
+                use_env_corr_in_mild=bool(req.badhole_use_env_corr_in_mild),
+                include_nphi=bool(req.badhole_rhob_include_nphi),
+                use_existing_qaqc=bool(req.use_qaqc_rhob_recon),
             )
+            rhob_corr_s = nd_res["rhob_corr"]
+            rhob_syn_s = nd_res["rhob_syn"]
+            den_flag_s = nd_res["den_flag"]
+            nphi_corr_s = nd_res["nphi_corr"]
+            nphi_syn_s = nd_res["nphi_syn"]
+            neu_flag_s = nd_res["neu_flag"]
+            nphi_mod_mask = nd_res["nphi_modified_mask"]
+            badhole_rhob_summary = nd_res["rhob_summary"]
+            badhole_nphi_summary = nd_res["nphi_summary"]
+            badhole_nd_summary = nd_res["joint_summary"]
+
             splice_bh = active_badhole & rhob_corr_s.notna()
-            if splice_bh.any():
+            splice_nphi_bh = active_badhole & nphi_mod_mask & nphi_corr_s.notna()
+            if splice_bh.any() or splice_nphi_bh.any():
                 df = df.copy()
-                for rhob_target_col in ("RHOB", "RHOB_ENH", "RHOB_HC"):
-                    if rhob_target_col in df.columns:
-                        df[rhob_target_col] = pd.to_numeric(
-                            df[rhob_target_col], errors="coerce"
-                        )
-                        df.loc[splice_bh, rhob_target_col] = rhob_corr_s.loc[splice_bh]
+                if splice_bh.any():
+                    for rhob_target_col in ("RHOB", "RHOB_ENH", "RHOB_HC"):
+                        if rhob_target_col in df.columns:
+                            df[rhob_target_col] = pd.to_numeric(
+                                df[rhob_target_col], errors="coerce"
+                            )
+                            df.loc[splice_bh, rhob_target_col] = rhob_corr_s.loc[
+                                splice_bh
+                            ]
+                if splice_nphi_bh.any():
+                    for nphi_target_col in ("NPHI", "NPHI_ENH", "NPHI_HC"):
+                        if nphi_target_col in df.columns:
+                            df[nphi_target_col] = pd.to_numeric(
+                                df[nphi_target_col], errors="coerce"
+                            )
+                            df.loc[splice_nphi_bh, nphi_target_col] = nphi_corr_s.loc[
+                                splice_nphi_bh
+                            ]
             bh_recon_curves = {
                 "RHOB_DEN_CORR": rhob_corr_s,
                 "RHOB_SYN": rhob_syn_s,
                 "DEN_CORR_FLAG": den_flag_s,
             }
+            if badhole_nphi_summary.get("enabled"):
+                bh_recon_curves["NPHI_NEU_CORR"] = nphi_corr_s
+                bh_recon_curves["NPHI_SYN"] = nphi_syn_s
+                bh_recon_curves["NEU_CORR_FLAG"] = neu_flag_s
 
         if model == "ssc":
             nphi, rhob = _select_nphi_rhob(
@@ -8382,6 +8856,7 @@ def workspace_lithology(
                 ),
                 "silt_line_angle": req.silt_line_angle,
                 "badhole_treatment": bh_mode,
+                "badhole_nphi_scope": req.badhole_nphi_scope,
             },
             persist_db=bool(req.save),
         )
@@ -8433,6 +8908,8 @@ def workspace_lithology(
             "multi_mineral_summary": mm_summary,
             "carbonate_summary": carbonate_summary,
             "badhole_rhob_summary": badhole_rhob_summary,
+            "badhole_nphi_summary": badhole_nphi_summary,
+            "badhole_nd_summary": badhole_nd_summary,
             **dataframe_to_columnar(out_df),
         }
     except ValueError as e:
@@ -8851,6 +9328,8 @@ def workspace_porosity(
         active_badhole = badhole_mask & (~coal_mask)
 
         badhole_rhob_summary: Optional[Dict[str, Any]] = None
+        badhole_nphi_summary: Optional[Dict[str, Any]] = None
+        badhole_nd_summary: Optional[Dict[str, Any]] = None
         bh_recon_curves: Dict[str, pd.Series] = {}
         nphi, rhob = _select_nphi_rhob(
             df,
@@ -8858,27 +9337,49 @@ def workspace_porosity(
             use_enhanced=req.use_enhanced_logs,
         )
         if bh_mode == "reconstruct" and active_badhole.any():
-            rhob_corr_s, rhob_syn_s, den_flag_s, badhole_rhob_summary = (
-                _prepare_badhole_reconstructed_rhob(
-                    df=df,
-                    req=req,
-                    badhole_mask=badhole_mask,
-                    coal_mask=coal_mask,
-                    lith_model=lith_model,
-                    method=req.badhole_rhob_method,
-                    include_nphi=bool(req.badhole_rhob_include_nphi),
-                    use_existing_qaqc=bool(req.use_qaqc_rhob_recon),
-                )
+            nd_res = _prepare_badhole_reconstructed_nd(
+                df=df,
+                req=req,
+                badhole_mask=badhole_mask,
+                coal_mask=coal_mask,
+                lith_model=lith_model,
+                method=req.badhole_rhob_method,
+                nphi_method=req.badhole_nphi_method,
+                nphi_scope=req.badhole_nphi_scope,
+                nphi_dcali_threshold=float(req.badhole_nphi_dcali_threshold),
+                nphi_max_threshold=float(req.badhole_nphi_max_threshold),
+                use_env_corr_in_mild=bool(req.badhole_use_env_corr_in_mild),
+                include_nphi=bool(req.badhole_rhob_include_nphi),
+                use_existing_qaqc=bool(req.use_qaqc_rhob_recon),
             )
+            rhob_corr_s = nd_res["rhob_corr"]
+            rhob_syn_s = nd_res["rhob_syn"]
+            den_flag_s = nd_res["den_flag"]
+            nphi_corr_s = nd_res["nphi_corr"]
+            nphi_syn_s = nd_res["nphi_syn"]
+            neu_flag_s = nd_res["neu_flag"]
+            nphi_mod_mask = nd_res["nphi_modified_mask"]
+            badhole_rhob_summary = nd_res["rhob_summary"]
+            badhole_nphi_summary = nd_res["nphi_summary"]
+            badhole_nd_summary = nd_res["joint_summary"]
+
             splice_bh = active_badhole & rhob_corr_s.notna()
             if splice_bh.any():
                 rhob = rhob.copy()
                 rhob.loc[splice_bh] = rhob_corr_s.loc[splice_bh]
+            splice_nphi_bh = active_badhole & nphi_mod_mask & nphi_corr_s.notna()
+            if splice_nphi_bh.any():
+                nphi = nphi.copy()
+                nphi.loc[splice_nphi_bh] = nphi_corr_s.loc[splice_nphi_bh]
             bh_recon_curves = {
                 "RHOB_DEN_CORR": rhob_corr_s,
                 "RHOB_SYN": rhob_syn_s,
                 "DEN_CORR_FLAG": den_flag_s,
             }
+            if badhole_nphi_summary.get("enabled"):
+                bh_recon_curves["NPHI_NEU_CORR"] = nphi_corr_s
+                bh_recon_curves["NPHI_SYN"] = nphi_syn_s
+                bh_recon_curves["NEU_CORR_FLAG"] = neu_flag_s
 
         valid_mask = nphi.notna() & rhob.notna()
         if not valid_mask.any():
@@ -9919,6 +10420,7 @@ def workspace_porosity(
                 "fluid_point": list(req.fluid_point) if req.fluid_point else None,
                 "silt_line_angle": getattr(req, "silt_line_angle", None),
                 "badhole_treatment": bh_mode,
+                "badhole_nphi_scope": req.badhole_nphi_scope,
                 "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
                 "fluid_density_mud_type": fd_cfg.mud_type if fd_cfg else None,
             },
@@ -9929,6 +10431,7 @@ def workspace_porosity(
             if "RHOB_DEN_CORR" in bh_recon_curves
             else rhob
         )
+        nphi_used_s = nphi
         return {
             "well_name": well_name,
             "method": req.method,
@@ -9942,10 +10445,15 @@ def workspace_porosity(
             "grain_density_correlation": gdc_provenance,
             "vug_summary": vug_summary,
             "badhole_rhob_summary": badhole_rhob_summary,
+            "badhole_nphi_summary": badhole_nphi_summary,
+            "badhole_nd_summary": badhole_nd_summary,
             "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
             "rho_fl_pre_hc_rerouted": rho_fl_pre_hc_rerouted,
             "rhob_used": _sanitize_for_json(
                 pd.to_numeric(rhob_used_s, errors="coerce").tolist()
+            ),
+            "nphi_used": _sanitize_for_json(
+                pd.to_numeric(nphi_used_s, errors="coerce").tolist()
             ),
             "coal_mask": coal_mask.fillna(False).astype(bool).tolist(),
             "stats": {
@@ -10017,6 +10525,27 @@ def workspace_porosity_comparison(
             if rhob_raw_col is not None
             else None
         )
+        qc_gr_df = _apply_qc_weighted_inputs(baseline, req)
+        gr_candidates = (
+            ("GR_ENH", "GR", "SGR", "CGR")
+            if req.use_enhanced_logs
+            else ("GR", "SGR", "CGR")
+        )
+        gr_col: Optional[str] = None
+        for cand in gr_candidates:
+            if (
+                cand in qc_gr_df.columns
+                and pd.to_numeric(qc_gr_df[cand], errors="coerce").notna().any()
+            ):
+                gr_col = cand
+                break
+        gr_out = (
+            _sanitize_for_json(
+                pd.to_numeric(qc_gr_df[gr_col], errors="coerce").tolist()
+            )
+            if gr_col is not None
+            else None
+        )
         # Continuous rho_fl engine diagnostics are QC outputs, not well-log curves.
         # They are surfaced only in the porosity comparison plot.
         rho_fl_diagnostics: Dict[str, Any] = {}
@@ -10066,6 +10595,8 @@ def workspace_porosity_comparison(
             "rho_fluid": float(req.fluid_point[1]),
             "rhob_raw": rhob_raw,
             "rhob_used": rhob_used,
+            "gr": gr_out,
+            "gr_source": gr_col,
             "coal_mask": coal_mask_out,
             "rho_fl_diagnostics": _sanitize_for_json(rho_fl_diagnostics),
             "rho_fl_pre_hc_rerouted": rho_fl_pre_hc_rerouted_out,
@@ -11682,6 +12213,30 @@ def workspace_source_rock(
 
         res_s = pd.to_numeric(df[res_col], errors="coerce")
         poro_s = pd.to_numeric(df[poro_col], errors="coerce")
+        if not req.poro_curve:
+            ptype_l = (req.porosity_type or "sonic").lower()
+            if (
+                ("den" in ptype_l or "rho" in ptype_l)
+                and "RHOB_DEN_CORR" in df.columns
+                and "DEN_CORR_FLAG" in df.columns
+            ):
+                r_corr = pd.to_numeric(df["RHOB_DEN_CORR"], errors="coerce")
+                r_flag = pd.to_numeric(df["DEN_CORR_FLAG"], errors="coerce").fillna(0.0)
+                r_sp = (r_flag >= 0.5) & r_corr.notna()
+                if r_sp.any():
+                    poro_s = poro_s.copy()
+                    poro_s.loc[r_sp] = r_corr.loc[r_sp]
+            elif (
+                ("neu" in ptype_l or "nphi" in ptype_l)
+                and "NPHI_NEU_CORR" in df.columns
+                and "NEU_CORR_FLAG" in df.columns
+            ):
+                n_corr = pd.to_numeric(df["NPHI_NEU_CORR"], errors="coerce")
+                n_flag = pd.to_numeric(df["NEU_CORR_FLAG"], errors="coerce").fillna(0.0)
+                n_sp = (n_flag >= 0.5) & n_corr.notna()
+                if n_sp.any():
+                    poro_s = poro_s.copy()
+                    poro_s.loc[n_sp] = n_corr.loc[n_sp]
 
         # Effective LOM
         effective_lom = req.lom
@@ -24669,6 +25224,8 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "SHC_INV",
         "RHOB_DEN_CORR",
         "DEN_CORR_FLAG",
+        "NPHI_NEU_CORR",
+        "NEU_CORR_FLAG",
         "CALI_FLAG",
         "DRHO_FLAG",
         "RUGOSITY_FLAG",

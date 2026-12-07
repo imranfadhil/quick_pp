@@ -8,7 +8,7 @@
 	import { comparisonMetrics } from '$lib/utils/porosityComparison';
 	import { comparisonKey } from '$lib/utils/methodComparison';
 	import { comparisonPlotConfig, POROSITY_RANGE } from '$lib/utils/comparisonPlot';
-	import { PETRO_COLORS } from '$lib/utils/petrophysicsColors';
+	import { GR_EARTH_SHADE_BANDS, PETRO_COLORS } from '$lib/utils/petrophysicsColors';
 
 	const methods = [
 		{ key: 'den', label: 'Density', shortLabel: 'Density', color: '#2563eb' },
@@ -115,7 +115,9 @@
 		const data: any[] = (plotEl as any)?.data ?? [];
 		const indicesToUpdate: number[] = [];
 		for (let i = 0; i < data.length; i++) {
-			if (data[i]?.name === traceName) indicesToUpdate.push(i);
+			if (data[i]?.name === traceName || data[i]?.legendgroup === traceName) {
+				indicesToUpdate.push(i);
+			}
 		}
 		if (indicesToUpdate.length > 0) {
 			void plotly.restyle(
@@ -137,6 +139,43 @@
 
 	function finiteNums(arr: (number | null)[]): number[] {
 		return arr.filter((v): v is number => v !== null && Number.isFinite(v));
+	}
+
+	function buildZeroPinchedFill(
+		vals: (number | null)[],
+		depths: number[],
+		baseline = 0
+	): { x: number[]; y: number[] } {
+		const fx: number[] = [];
+		const fy: number[] = [];
+		const n = depths.length;
+		const isValid = (idx: number) =>
+			idx >= 0 &&
+			idx < n &&
+			vals[idx] !== null &&
+			Number.isFinite(vals[idx]!) &&
+			Number.isFinite(depths[idx]);
+		for (let i = 0; i < n; i++) {
+			const d = depths[i];
+			if (!Number.isFinite(d)) continue;
+			if (isValid(i)) {
+				const v = vals[i]!;
+				if (!isValid(i - 1)) {
+					fx.push(baseline);
+					fy.push(d);
+				}
+				fx.push(v);
+				fy.push(d);
+				if (!isValid(i + 1)) {
+					fx.push(baseline);
+					fy.push(d);
+				}
+			} else {
+				fx.push(baseline);
+				fy.push(d);
+			}
+		}
+		return { x: fx, y: fy };
 	}
 
 	$effect(() => {
@@ -172,9 +211,9 @@
 			return coalDepthSet.has(depthM[i]);
 		};
 
-		// Map wellData curves onto result.depth as fallback if backend payload predates rhob_raw/rhob_used
+		// Map wellData curves onto result.depth as fallback if backend payload predates rhob_raw/rhob_used/gr
 		const depthToWellIdx = new Map<number, number>();
-		if (!result.rhob_raw || !result.rhob_used) {
+		if (!result.rhob_raw || !result.rhob_used || !result.gr) {
 			for (let j = 0; j < wellData.deptCurve.length; j++) {
 				depthToWellIdx.set(wellData.deptCurve[j], j);
 			}
@@ -205,6 +244,33 @@
 			return out;
 		};
 
+		const fallbackGrCurve =
+			(workbench.enhanceParams.useEnhancedLogs && wellData.curves['GR_ENH']) ||
+			wellData.curves['GR'] ||
+			wellData.curves['SGR'] ||
+			wellData.curves['CGR'];
+		const grLabel =
+			result.gr_source ??
+			(workbench.enhanceParams.useEnhancedLogs && wellData.curves['GR_ENH']
+				? 'GR_ENH'
+				: wellData.curves['GR']
+					? 'GR'
+					: wellData.curves['SGR']
+						? 'SGR'
+						: wellData.curves['CGR']
+							? 'CGR'
+							: 'GR');
+		const grSource: (number | null)[] =
+			result.gr ?? depthM.map((_, i) => fallbackCurveAt(fallbackGrCurve, i));
+		// Keep GR continuous across coal intervals so low-GR coal signatures remain distinguishable from shale
+		const grX: (number | null)[] = depth.map((_, i) => {
+			const v = grSource[i];
+			return typeof v === 'number' && Number.isFinite(v) && v >= -10 && v <= 500 ? v : null;
+		});
+		const grFinite = finiteNums(grX);
+		const hasGrTrack = grFinite.length > 0;
+		const GR_RANGE: [number, number] = [0, 150];
+
 		const diagnostics = result.rho_fl_diagnostics ?? {};
 		const rhoFlX = maskSeries(diagnostics['RHO_FL'], 0.1, 2.0);
 		const rhoMfX = maskSeries(diagnostics['RHO_MF'], 0.1, 2.0);
@@ -231,22 +297,100 @@
 		const rhoMfFinite = finiteNums(rhoMfX);
 		const hasFluidTrack = rhoFlFinite.length > 0 || rhoMfFinite.length > 0;
 
-		const domains = hasFluidTrack
-			? {
-					fluid: [0.0, 0.16] as [number, number],
-					density: [0.185, 0.475] as [number, number],
-					poro: [0.5, 1.0] as [number, number]
-				}
-			: {
-					fluid: null,
-					density: [0.0, 0.36] as [number, number],
-					poro: [0.39, 1.0] as [number, number]
-				};
+		type TrackKey = 'gr' | 'fluid' | 'density' | 'poro';
+		const activeTrackKeys: TrackKey[] = [
+			...(hasGrTrack ? (['gr'] as const) : []),
+			...(hasFluidTrack ? (['fluid'] as const) : []),
+			'density',
+			'poro'
+		];
+		const axisRefOf = (key: TrackKey): string => {
+			const idx = activeTrackKeys.indexOf(key);
+			return idx <= 0 ? 'x' : `x${idx + 1}`;
+		};
+		const layoutAxisKeyOf = (key: TrackKey): string => {
+			const idx = activeTrackKeys.indexOf(key);
+			return idx <= 0 ? 'xaxis' : `xaxis${idx + 1}`;
+		};
 
-		const densityAxisRef = hasFluidTrack ? 'x2' : 'x';
-		const poroAxisRef = hasFluidTrack ? 'x3' : 'x2';
+		const domains: {
+			gr: [number, number] | null;
+			fluid: [number, number] | null;
+			density: [number, number];
+			poro: [number, number];
+		} =
+			hasGrTrack && hasFluidTrack
+				? {
+						gr: [0.0, 0.15],
+						fluid: [0.17, 0.32],
+						density: [0.34, 0.57],
+						poro: [0.59, 1.0]
+					}
+				: hasGrTrack
+					? {
+							gr: [0.0, 0.18],
+							fluid: null,
+							density: [0.2, 0.48],
+							poro: [0.5, 1.0]
+						}
+					: hasFluidTrack
+						? {
+								gr: null,
+								fluid: [0.0, 0.16],
+								density: [0.185, 0.475],
+								poro: [0.5, 1.0]
+							}
+						: {
+								gr: null,
+								fluid: null,
+								density: [0.0, 0.36],
+								poro: [0.39, 1.0]
+							};
 
-		// --- Optional Track 1: Fluid Density (RHO_FL, RHO_MF, RHO_FLUID) ---
+		const grAxisRef = axisRefOf('gr');
+		const fluidAxisRef = axisRefOf('fluid');
+		const densityAxisRef = axisRefOf('density');
+		const poroAxisRef = axisRefOf('poro');
+
+		// --- Optional Track 1: Gamma Ray (0–150 gAPI) with Earth-Tone Lithology Shading ---
+		if (hasGrTrack) {
+			const grPinched = buildZeroPinchedFill(grX, depth, 0);
+			const grBands = GR_EARTH_SHADE_BANDS.filter((band) => band.maxGr <= GR_RANGE[1]);
+			for (let b = 0; b < grBands.length; b++) {
+				const band = grBands[b];
+				const clampedGr = grPinched.x.map((v) => Math.max(0, Math.min(v, band.maxGr)));
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `GR_BAND_${band.maxGr}`,
+					legendgroup: 'GR',
+					xaxis: grAxisRef,
+					yaxis: 'y',
+					x: clampedGr,
+					y: grPinched.y,
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					fill: b === 0 ? 'tozerox' : 'tonextx',
+					fillcolor: band.fillRgba,
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+			}
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'GR',
+				legendgroup: 'GR',
+				xaxis: grAxisRef,
+				yaxis: 'y',
+				x: grX,
+				y: depth,
+				connectgaps: false,
+				line: { color: PETRO_COLORS.gr, width: 1.4 },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>${grLabel}: %{x:.1f} gAPI<extra></extra>`
+			});
+		}
+
+		// --- Optional Fluid Density Track (RHO_FL, RHO_MF, RHO_FLUID) ---
 		const rhoFluid = result.rho_fluid;
 		let fluidRangeMin = 0.5;
 		let fluidRangeMax = 1.2;
@@ -256,7 +400,7 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'RHO_FL',
-					xaxis: 'x',
+					xaxis: fluidAxisRef,
 					yaxis: 'y',
 					x: rhoFlX,
 					y: depth,
@@ -271,7 +415,7 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'RHO_MF',
-					xaxis: 'x',
+					xaxis: fluidAxisRef,
 					yaxis: 'y',
 					x: rhoMfX,
 					y: depth,
@@ -285,7 +429,7 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'RHO_FLUID',
-					xaxis: 'x',
+					xaxis: fluidAxisRef,
 					yaxis: 'y',
 					x: [rhoFluid, rhoFluid],
 					y: [depth[0], depth[depth.length - 1]],
@@ -480,13 +624,32 @@
 		const currentHidden = untrack(() => hiddenTraces);
 		for (const t of traces) {
 			const tName = t.name as string | undefined;
-			if (tName && currentHidden[tName]) {
+			const tGroup = t.legendgroup as string | undefined;
+			if ((tName && currentHidden[tName]) || (tGroup && currentHidden[tGroup])) {
 				t.visible = 'legendonly';
 			}
 		}
 
 		// Build pixel-aligned per-track header metadata
 		const nextHeaderTracks: PoroCompHeaderTrack[] = [];
+		if (hasGrTrack && domains.gr) {
+			nextHeaderTracks.push({
+				key: 'gr',
+				title: 'GR (gAPI)',
+				leftLabel: String(GR_RANGE[0]),
+				rightLabel: String(GR_RANGE[1]),
+				domain: domains.gr,
+				items: [
+					{
+						traceName: 'GR',
+						label: grLabel,
+						title: `${grLabel} — Gamma Ray lithology indicator (${GR_RANGE[0]}–${GR_RANGE[1]} gAPI)`,
+						color: PETRO_COLORS.gr,
+						kind: 'solid' as const
+					}
+				]
+			});
+		}
 		if (hasFluidTrack && domains.fluid) {
 			nextHeaderTracks.push({
 				key: 'fluid',
@@ -583,17 +746,34 @@
 			paper_bgcolor: 'rgba(0,0,0,0)',
 			plot_bgcolor: 'rgba(0,0,0,0)',
 			autosize: true,
-			uirevision: `${workbench.wellId}-${unit}-${hasFluidTrack ? '3t' : '2t'}`
+			uirevision: `${workbench.wellId}-${unit}-${activeTrackKeys.join('-')}`
 		};
 
-		if (hasFluidTrack && domains.fluid) {
-			layout.xaxis = { ...axisCommon, domain: domains.fluid, range: [fluidRangeMin, fluidRangeMax] };
-			layout.xaxis2 = { ...axisCommon, domain: domains.density, range: [denRangeMin, denRangeMax] };
-			layout.xaxis3 = { ...axisCommon, domain: domains.poro, range: POROSITY_RANGE };
-		} else {
-			layout.xaxis = { ...axisCommon, domain: domains.density, range: [denRangeMin, denRangeMax] };
-			layout.xaxis2 = { ...axisCommon, domain: domains.poro, range: POROSITY_RANGE };
+		if (hasGrTrack && domains.gr) {
+			layout[layoutAxisKeyOf('gr')] = {
+				...axisCommon,
+				domain: domains.gr,
+				range: GR_RANGE,
+				tickvals: [0, 75, 150]
+			};
 		}
+		if (hasFluidTrack && domains.fluid) {
+			layout[layoutAxisKeyOf('fluid')] = {
+				...axisCommon,
+				domain: domains.fluid,
+				range: [fluidRangeMin, fluidRangeMax]
+			};
+		}
+		layout[layoutAxisKeyOf('density')] = {
+			...axisCommon,
+			domain: domains.density,
+			range: [denRangeMin, denRangeMax]
+		};
+		layout[layoutAxisKeyOf('poro')] = {
+			...axisCommon,
+			domain: domains.poro,
+			range: POROSITY_RANGE
+		};
 
 		void plotly.react(plotEl, traces, layout, comparisonPlotConfig).catch((e: unknown) => {
 			error = `Could not render comparison plot: ${e instanceof Error ? e.message : String(e)}`;

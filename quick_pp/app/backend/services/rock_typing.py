@@ -609,6 +609,7 @@ def _compute_fzi_data_sync(
             nphi_s = pd.Series(np.nan, index=common_index, dtype=float)
             for ncol in (
                 "NPHI_HC",
+                "NPHI_NEU_CORR",
                 "NPHI_ENV_CORR",
                 "NPHI_NORM",
                 "NPHI",
@@ -625,6 +626,17 @@ def _compute_fzi_data_sync(
                             nc_s = nc_s / 100.0
                         nphi_s = nc_s
                         break
+            if "NPHI_NEU_CORR" in df.columns and "NEU_CORR_FLAG" in df.columns:
+                n_corr = pd.to_numeric(
+                    df.loc[common_index, "NPHI_NEU_CORR"], errors="coerce"
+                )
+                n_flag = pd.to_numeric(
+                    df.loc[common_index, "NEU_CORR_FLAG"], errors="coerce"
+                ).fillna(0.0)
+                n_splice = (n_flag >= 0.5) & n_corr.notna()
+                if n_splice.any():
+                    nphi_s = nphi_s.copy()
+                    nphi_s.loc[n_splice] = n_corr.loc[n_splice]
 
             rhob_s = pd.Series(np.nan, index=common_index, dtype=float)
             for rcol in (
@@ -642,6 +654,17 @@ def _compute_fzi_data_sync(
                     if rc_s.notna().any():
                         rhob_s = rc_s
                         break
+            if "RHOB_DEN_CORR" in df.columns and "DEN_CORR_FLAG" in df.columns:
+                r_corr = pd.to_numeric(
+                    df.loc[common_index, "RHOB_DEN_CORR"], errors="coerce"
+                )
+                r_flag = pd.to_numeric(
+                    df.loc[common_index, "DEN_CORR_FLAG"], errors="coerce"
+                ).fillna(0.0)
+                r_splice = (r_flag >= 0.5) & r_corr.notna()
+                if r_splice.any():
+                    rhob_s = rhob_s.copy()
+                    rhob_s.loc[r_splice] = r_corr.loc[r_splice]
 
             coal_s = pd.Series(0, index=common_index, dtype=int)
             for ccol in ("COAL_FLAG", "VCOAL"):

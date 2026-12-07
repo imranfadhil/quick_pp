@@ -1164,10 +1164,11 @@
 		workbench.setBrushedIndices(flaggedIndices);
 	}
 
-	// Badhole RHOB Reconstruction diagnostics summary
+	// Badhole RHOB & NPHI Reconstruction diagnostics summaries
 	let rhobReconSummary = $state<{
 		method_requested: string;
 		method_used: string;
+		joint_multivariate?: boolean;
 		predictors_used: string[];
 		reconstructed_count: number;
 		badhole_count: number;
@@ -1186,6 +1187,28 @@
 		gardner_a?: number;
 		gardner_b?: number;
 		gardner_calibrated?: boolean;
+	} | null>(null);
+
+	let nphiReconSummary = $state<{
+		enabled: boolean;
+		scope: string;
+		method_requested: string;
+		method_used: string;
+		predictors_used: string[];
+		reconstructed_count: number;
+		severe_badhole_count: number;
+		mild_badhole_count: number;
+		mild_env_corr_count: number;
+		good_hole_rmse: number | null;
+		good_hole_r2: number | null;
+		mean_dnphi: number;
+		warnings: string[];
+	} | null>(null);
+
+	let jointReconSummary = $state<{
+		joint_multivariate: boolean;
+		vsh_dn_vs_gr_median_abs: number | null;
+		warnings: string[];
 	} | null>(null);
 
 	let activeRhobReconStats = $derived.by(() => {
@@ -1228,8 +1251,13 @@
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/badhole_rhob_reconstruct`,
 				{
 					method: rp.method,
-					include_nphi: rp.includeNphi,
+					include_nphi: rp.nphiScope === 'rhob_only' ? rp.includeNphi : false,
 					ridge_alpha: rp.ridgeAlpha,
+					nphi_scope: rp.nphiScope,
+					nphi_method: rp.nphiMethod,
+					nphi_dcali_threshold: rp.nphiDcaliThreshold,
+					nphi_max_threshold: rp.nphiMaxThreshold,
+					use_env_corr_in_mild: rp.useEnvCorrInMild,
 					use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 					dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
 					dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
@@ -1273,34 +1301,49 @@
 			}
 			if (res?.reconstruct_summary) {
 				rhobReconSummary = res.reconstruct_summary;
+				nphiReconSummary = res.nphi_reconstruct_summary ?? null;
+				jointReconSummary = res.joint_summary ?? null;
 				workbench.badholeRhobLastMeta = {
 					wellId: workbench.wellId,
 					methodUsed: res.reconstruct_summary.method_used ?? rp.method,
 					predictorsUsed: Array.isArray(res.reconstruct_summary.predictors_used)
 						? res.reconstruct_summary.predictors_used
 						: [],
-					source: 'qaqc'
+					source: 'qaqc',
+					nphiMethodUsed: res.nphi_reconstruct_summary?.method_used,
+					nphiPredictorsUsed: Array.isArray(res.nphi_reconstruct_summary?.predictors_used)
+						? res.nphi_reconstruct_summary.predictors_used
+						: [],
+					nphiScope: rp.nphiScope,
+					jointMultivariate: Boolean(res.joint_summary?.joint_multivariate)
 				};
 			}
 			if (persist) {
 				if (wellData.hasPendingComputed('qaqc-rhob-recon')) {
-					await wellData.saveModuleComputed('qaqc-rhob-recon', 'Reconstructed RHOB Saved ✓');
+					await wellData.saveModuleComputed('qaqc-rhob-recon', 'Reconstructed Badhole Logs Saved ✓');
 				} else {
-					wellData.lastSavedMessage = 'Reconstructed RHOB Saved ✓';
+					wellData.lastSavedMessage = 'Reconstructed Badhole Logs Saved ✓';
 				}
 			}
 		} catch (e: any) {
-			wellData.lastError = e?.message || 'Badhole RHOB reconstruction error';
+			wellData.lastError = e?.message || 'Badhole reconstruction error';
 		} finally {
 			wellData.isCalculating = false;
 		}
 	}
 
 	async function saveBadholeRhobReconstruct() {
-		await wellData.saveModuleComputed('qaqc-rhob-recon', 'Reconstructed RHOB Saved ✓');
+		await wellData.saveModuleComputed('qaqc-rhob-recon', 'Reconstructed Badhole Logs Saved ✓');
 	}
 
-	const RHOB_RECON_CURVES = ['RHOB_DEN_CORR', 'RHOB_SYN', 'DEN_CORR_FLAG'];
+	const RHOB_RECON_CURVES = [
+		'RHOB_DEN_CORR',
+		'RHOB_SYN',
+		'DEN_CORR_FLAG',
+		'NPHI_NEU_CORR',
+		'NPHI_SYN',
+		'NEU_CORR_FLAG'
+	];
 
 	async function revertBadholeRhobReconstruct() {
 		const present = RHOB_RECON_CURVES.filter((c) => Boolean(wellData.curves[c]));
@@ -1313,6 +1356,8 @@
 			});
 		}
 		rhobReconSummary = null;
+		nphiReconSummary = null;
+		jointReconSummary = null;
 		if (workbench.badholeRhobLastMeta?.wellId === workbench.wellId) {
 			workbench.badholeRhobLastMeta = null;
 		}
@@ -3455,23 +3500,24 @@
 		</ParameterSection>
 
 		<ParameterSection
-			title="Badhole RHOB Reconstruction"
+			title="Badhole RHOB & NPHI Reconstruction"
 			badge={activeRhobReconStats.present && activeRhobReconStats.count > 0
 				? `${activeRhobReconStats.count} pts (${fmtNum(activeRhobReconStats.pct, 1)}%)`
 				: rhobReconSummary
 					? `${rhobReconSummary.method_used} · ${rhobReconSummary.reconstructed_count} pts`
-					: 'RHOB Repair'}
+					: 'RHOB / NPHI Repair'}
 			defaultOpen={false}
 		>
 			<div
 				class="mb-1.5 rounded-xs bg-[var(--bg-subtle)] px-2 py-1 text-[10px] leading-snug text-[var(--text-secondary)]"
 			>
-				Reconstructs washout-corrupted <span class="mono-num font-semibold">RHOB</span> only inside
-				flagged <span class="mono-num font-semibold">BADHOLE</span> (excluding coal) into
-				<span class="mono-num font-semibold">RHOB_DEN_CORR</span> + continuous
-				<span class="mono-num font-semibold">RHOB_SYN</span> for blind good-hole QC. Leaves
-				<span class="mono-num font-semibold">RHOB_HC</span> untouched so HC Correction and badhole
-				repair run cleanly together.
+				Reconstructs washout-corrupted <span class="mono-num font-semibold">RHOB</span> (and
+				<span class="mono-num font-semibold">NPHI</span> in severe washouts) inside flagged
+				<span class="mono-num font-semibold">BADHOLE</span> (excluding coal) into
+				<span class="mono-num font-semibold">RHOB_DEN_CORR</span> /
+				<span class="mono-num font-semibold">NPHI_NEU_CORR</span> + continuous synthetic QC curves.
+				Leaves <span class="mono-num font-semibold">RHOB_HC</span> /
+				<span class="mono-num font-semibold">NPHI_HC</span> untouched.
 			</div>
 
 			<div
@@ -3508,19 +3554,67 @@
 			</div>
 
 			<div class="grid grid-cols-[1fr_148px] items-center gap-x-2 py-0.5">
+				<span class="text-xs font-medium text-[var(--text-primary)]">Target Curves</span>
+				<select
+					bind:value={workbench.badholeRhobParams.nphiScope}
+					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+				>
+					<option value="severe_only">RHOB + NPHI (Severe)</option>
+					<option value="all_badhole">RHOB + NPHI (All BH)</option>
+					<option value="rhob_only">RHOB Only</option>
+				</select>
+			</div>
+
+			<div class="grid grid-cols-[1fr_148px] items-center gap-x-2 py-0.5">
 				<span class="text-xs font-medium text-[var(--text-primary)]">Method</span>
 				<select
 					bind:value={workbench.badholeRhobParams.method}
 					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 				>
-					<option value="auto">Auto (Ridge → Gardner → N-GR)</option>
+					<option value="auto">Auto (Joint Ridge → Sonic → Xplot)</option>
 					<option value="multivariate">Good-Hole Ridge (Multivariate)</option>
 					<option value="gardner" disabled={!hasSonicForRecon}>
-						Calibrated Gardner (Sonic{hasSonicForRecon ? '' : ' — No DTC'})
+						Sonic (Gardner + Wyllie-Vsh{hasSonicForRecon ? '' : ' — No DTC'})
 					</option>
-					<option value="den_correction">NPHI + VSH_GR (den_correction)</option>
+					<option value="den_correction">Crossplot Physics (N-GR)</option>
 				</select>
 			</div>
+
+			{#if workbench.badholeRhobParams.nphiScope === 'severe_only'}
+				<details class="my-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
+					<summary class="cursor-pointer font-medium text-[var(--text-secondary)] select-none">
+						Severe NPHI Triggers (DCALI ≥ {fmtNum(workbench.badholeRhobParams.nphiDcaliThreshold, 1)} in · NPHI &gt; {fmtNum(workbench.badholeRhobParams.nphiMaxThreshold, 2)})
+					</summary>
+					<div class="mt-1 space-y-1">
+						<NumericScrubber
+							label="Severe DCALI ≥"
+							bind:value={workbench.badholeRhobParams.nphiDcaliThreshold}
+							unit="in"
+							min={1.0}
+							max={10.0}
+							step={0.25}
+							decimals={2}
+						/>
+						<NumericScrubber
+							label="Severe NPHI >"
+							bind:value={workbench.badholeRhobParams.nphiMaxThreshold}
+							unit="v/v"
+							min={0.30}
+							max={0.65}
+							step={0.01}
+							decimals={2}
+						/>
+						<label class="flex items-center gap-2 py-0.5 text-[10.5px] font-medium cursor-pointer">
+							<input
+								type="checkbox"
+								bind:checked={workbench.badholeRhobParams.useEnvCorrInMild}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+							/>
+							<span>Use NPHI_ENV_CORR on mild badhole intervals</span>
+						</label>
+					</div>
+				</details>
+			{/if}
 
 			{#if workbench.badholeRhobParams.method === 'auto' || workbench.badholeRhobParams.method === 'multivariate'}
 				<div class="my-1 flex flex-wrap items-center gap-1 text-[9.5px] text-[var(--text-secondary)]">
@@ -3540,14 +3634,16 @@
 						RT {hasRtForRecon ? '✓' : '—'}
 					</span>
 				</div>
-				<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
-					<input
-						type="checkbox"
-						bind:checked={workbench.badholeRhobParams.includeNphi}
-						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
-					/>
-					<span>Include NPHI in Ridge predictors (off avoids washout NPHI bias)</span>
-				</label>
+				{#if workbench.badholeRhobParams.nphiScope === 'rhob_only'}
+					<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+						<input
+							type="checkbox"
+							bind:checked={workbench.badholeRhobParams.includeNphi}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						/>
+						<span>Include NPHI in Ridge predictors (off avoids washout NPHI bias)</span>
+					</label>
+				{/if}
 				<NumericScrubber
 					label="Ridge regularization (α)"
 					bind:value={workbench.badholeRhobParams.ridgeAlpha}
@@ -3679,9 +3775,49 @@
 							Gardner ({rhobReconSummary.gardner_calibrated ? 'local fit' : 'default'}): ρb = {fmtNum(rhobReconSummary.gardner_a, 4)} · Vp^{fmtNum(rhobReconSummary.gardner_b, 3)}
 						</div>
 					{/if}
-					{#if rhobReconSummary.warnings?.length > 0}
+					{#if nphiReconSummary?.enabled}
+						{@const nRmse = nphiReconSummary.good_hole_rmse}
+						{@const nR2 = nphiReconSummary.good_hole_r2}
+						<div class="border-t border-[var(--border-hairline)] pt-1">
+							<div class="mb-0.5 flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]">
+								<span>
+									<strong class="text-sky-800">NPHI</strong> ({nphiReconSummary.method_used}{#if nphiReconSummary.mild_env_corr_count > 0} · {nphiReconSummary.mild_env_corr_count} mild env{/if})
+								</span>
+								<span class="mono-num text-sky-800 font-semibold">
+									{nphiReconSummary.reconstructed_count} / {nphiReconSummary.severe_badhole_count} severe pts
+								</span>
+							</div>
+							<div class="grid grid-cols-4 gap-1 text-center">
+								<div class="rounded-xs bg-[var(--bg-app)] p-1">
+									<div class="text-[9px] text-[var(--text-muted)]">NPHI RMSE</div>
+									<div class="mono-num font-bold {nRmse === null ? 'text-slate-500' : nRmse <= 0.03 ? 'text-emerald-700' : nRmse <= 0.06 ? 'text-amber-700' : 'text-red-700'}">
+										{nRmse !== null ? fmtNum(nRmse, 3) : '—'}
+									</div>
+								</div>
+								<div class="rounded-xs bg-[var(--bg-app)] p-1">
+									<div class="text-[9px] text-[var(--text-muted)]">NPHI R²</div>
+									<div class="mono-num font-bold {nR2 === null ? 'text-slate-500' : nR2 >= 0.5 ? 'text-emerald-700' : nR2 >= 0.25 ? 'text-amber-700' : 'text-red-700'}">
+										{nR2 !== null ? fmtNum(nR2, 2) : '—'}
+									</div>
+								</div>
+								<div class="rounded-xs bg-[var(--bg-app)] p-1">
+									<div class="text-[9px] text-[var(--text-muted)]">Mean ΔφN</div>
+									<div class="mono-num font-bold text-sky-800">
+										{nphiReconSummary.mean_dnphi >= 0 ? '+' : ''}{fmtNum(nphiReconSummary.mean_dnphi, 3)}
+									</div>
+								</div>
+								<div class="rounded-xs bg-[var(--bg-app)] p-1">
+									<div class="text-[9px] text-[var(--text-muted)]">Med |ΔVsh|</div>
+									<div class="mono-num font-bold {jointReconSummary?.vsh_dn_vs_gr_median_abs == null ? 'text-slate-500' : jointReconSummary.vsh_dn_vs_gr_median_abs <= 0.12 ? 'text-emerald-700' : jointReconSummary.vsh_dn_vs_gr_median_abs <= 0.2 ? 'text-amber-700' : 'text-red-700'}">
+										{jointReconSummary?.vsh_dn_vs_gr_median_abs != null ? fmtNum(jointReconSummary.vsh_dn_vs_gr_median_abs, 2) : '—'}
+									</div>
+								</div>
+							</div>
+						</div>
+					{/if}
+					{#if (jointReconSummary?.warnings?.length ?? rhobReconSummary.warnings?.length ?? 0) > 0}
 						<div class="space-y-1">
-							{#each rhobReconSummary.warnings as warn}
+							{#each (jointReconSummary?.warnings?.length ? jointReconSummary.warnings : rhobReconSummary.warnings) as warn}
 								<div class="rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[9.5px] leading-snug text-amber-950">
 									⚠️ {warn}
 								</div>
@@ -3698,7 +3834,11 @@
 					onclick={() => runBadholeRhobReconstruct(false)}
 					class="h-7 flex-1 rounded-sm bg-amber-600 px-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
 				>
-					{wellData.isCalculating ? 'Reconstructing...' : 'Reconstruct RHOB'}
+					{wellData.isCalculating
+						? 'Reconstructing...'
+						: workbench.badholeRhobParams.nphiScope === 'rhob_only'
+							? 'Reconstruct RHOB'
+							: 'Reconstruct RHOB + NPHI'}
 				</button>
 				<button
 					type="button"
@@ -3709,9 +3849,9 @@
 					title={wellData.hasPendingComputed('qaqc-rhob-recon')
 						? wellData.getPendingSaveTooltip(
 								'qaqc-rhob-recon',
-								'Save RHOB_DEN_CORR, RHOB_SYN, and DEN_CORR_FLAG to the well'
+								'Save reconstructed RHOB / NPHI curves and flags to the well'
 							)
-						: 'Click Reconstruct RHOB first to preview before saving'}
+						: 'Click Reconstruct first to preview before saving'}
 					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
 				>
 					{wellData.isSaving ? 'Saving...' : 'Save'}
@@ -3721,7 +3861,7 @@
 						type="button"
 						disabled={wellData.isCalculating || wellData.isSaving}
 						onclick={revertBadholeRhobReconstruct}
-						title="Clear RHOB_DEN_CORR, RHOB_SYN, and DEN_CORR_FLAG from this well"
+						title="Clear RHOB_DEN_CORR, NPHI_NEU_CORR, synthetic QC curves, and flags from this well"
 						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-slate-100 disabled:opacity-50"
 					>
 						Reset
@@ -3736,10 +3876,10 @@
 						workbench.rightPaneTab = 'split';
 					}
 				}}
-				title="Open the Badhole RHOB Reconstruction QC plot (Depth QC, Good-Hole Parity, Residuals) in the right pane"
+				title="Open the Badhole RHOB / NPHI Reconstruction QC plot (Depth QC, Good-Hole Parity, Residuals, NPHI–RHOB Recovery) in the right pane"
 				class="mt-1.5 h-6 w-full rounded-xs border border-amber-200 bg-amber-50/80 px-2 text-[10.5px] font-semibold text-amber-900 hover:bg-amber-100"
 			>
-				Open Badhole RHOB Reconstruction QC Plot →
+				Open Badhole RHOB / NPHI QC Plot →
 			</button>
 		</ParameterSection>
 

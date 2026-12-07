@@ -440,6 +440,8 @@ def test_porosity_comparison_is_isolated_and_matches_active_method(client_and_pr
     )
     assert body["rhom"] == pytest.approx(active.json()["data"]["RHOM"])
     assert body["rho_fluid"] == pytest.approx(1.0)
+    assert body["gr_source"] == "GR"
+    assert body["gr"] == pytest.approx(before["GR"].tolist())
     assert "rho_fl_diagnostics" in body
     pd.testing.assert_frame_equal(
         before, ws_service._get_filtered_well_df(pid, "Well-A")

@@ -105,6 +105,12 @@ class Config:
             "min": 1.0,
             "max": 3.0,
         },
+        "NPHI_NEU_CORR": {
+            "name": "Badhole-Reconstructed Neutron Porosity",
+            "unit": "v/v",
+            "min": -0.05,
+            "max": 0.65,
+        },
         "GR_ENH": {
             "name": "Resolution-Enhanced Gamma Ray",
             "unit": "GAPI",

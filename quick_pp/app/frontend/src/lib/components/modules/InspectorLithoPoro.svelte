@@ -191,6 +191,7 @@
 		source?: string;
 		method_requested: string;
 		method_used: string;
+		joint_multivariate?: boolean;
 		predictors_used: string[];
 		reconstructed_count: number;
 		badhole_count: number;
@@ -205,6 +206,47 @@
 		mean_abs_drhob: number;
 		hc_risk_count: number;
 		nphi_washout_risk_count: number;
+		warnings: string[];
+	} | null>(null);
+
+	let badholeNphiSummary = $state<{
+		source?: string;
+		enabled: boolean;
+		scope: string;
+		method_requested: string;
+		method_used: string;
+		joint_multivariate?: boolean;
+		predictors_used: string[];
+		reconstructed_count: number;
+		severe_badhole_count: number;
+		mild_badhole_count: number;
+		mild_env_corr_count: number;
+		valid_count: number;
+		reconstructed_pct: number;
+		good_hole_count: number;
+		good_hole_rmse: number | null;
+		good_hole_mae: number | null;
+		good_hole_r2: number | null;
+		good_hole_bias: number | null;
+		mean_dnphi: number;
+		mean_abs_dnphi: number;
+		hc_risk_count: number;
+		warnings: string[];
+	} | null>(null);
+
+	let badholeNdSummary = $state<{
+		source?: string;
+		nphi_scope: string;
+		nphi_enabled: boolean;
+		joint_multivariate: boolean;
+		anti_circular_enforced: boolean;
+		badhole_rhob_count: number;
+		badhole_nphi_count: number;
+		mild_badhole_count: number;
+		mild_env_corr_count: number;
+		vsh_dn_vs_gr_mae: number | null;
+		vsh_dn_vs_gr_median_abs: number | null;
+		phantom_crossover_count: number;
 		warnings: string[];
 	} | null>(null);
 
@@ -473,7 +515,7 @@
 	});
 
 	const BADHOLE_TREATMENT_LABELS: Record<string, string> = {
-		reconstruct: 'Reconstruct RHOB',
+		reconstruct: 'Reconstruct RHOB/NPHI',
 		interpolate: 'Interpolate',
 		ignore: 'Ignore (NaN)',
 		none: 'Use Normally'
@@ -739,7 +781,13 @@
 			coal_gr_max: lp.coalUseGrGuard ? lp.coalGrMax : null,
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
-			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
+			badhole_rhob_include_nphi:
+				(lp.badholeNphiScope ?? 'severe_only') === 'rhob_only' ? lp.badholeRhobIncludeNphi : false,
+			badhole_nphi_scope: lp.badholeNphiScope ?? 'severe_only',
+			badhole_nphi_method: lp.badholeNphiMethod ?? null,
+			badhole_nphi_dcali_threshold: lp.badholeNphiDcaliThreshold ?? 3.5,
+			badhole_nphi_max_threshold: lp.badholeNphiMaxThreshold ?? 0.45,
+			badhole_use_env_corr_in_mild: lp.badholeUseEnvCorrInMild ?? true,
 			use_qaqc_rhob_recon: false,
 			manual_overrides: activeOverrides
 		};
@@ -904,6 +952,8 @@
 					carbSummary = null;
 				}
 				badholeRhobSummary = (lithData as any).badhole_rhob_summary ?? null;
+				badholeNphiSummary = (lithData as any).badhole_nphi_summary ?? null;
+				badholeNdSummary = (lithData as any).badhole_nd_summary ?? null;
 				if (badholeRhobSummary) {
 					workbench.badholeRhobLastMeta = {
 						wellId: workbench.wellId,
@@ -911,7 +961,13 @@
 						predictorsUsed: Array.isArray(badholeRhobSummary.predictors_used)
 							? badholeRhobSummary.predictors_used
 							: [],
-						source: badholeRhobSummary.source ?? 'reconstructed'
+						source: badholeRhobSummary.source ?? 'reconstructed',
+						nphiMethodUsed: badholeNphiSummary?.method_used,
+						nphiPredictorsUsed: Array.isArray(badholeNphiSummary?.predictors_used)
+							? badholeNphiSummary!.predictors_used
+							: [],
+						nphiScope: (lp.badholeNphiScope ?? 'severe_only') as any,
+						jointMultivariate: Boolean(badholeNdSummary?.joint_multivariate)
 					};
 				}
 			}
@@ -957,13 +1013,25 @@
 				vugSummary = lp.model === 'carbonate' ? ((poroData as any).vug_summary ?? null) : null;
 				if ((poroData as any).badhole_rhob_summary) {
 					badholeRhobSummary = (poroData as any).badhole_rhob_summary;
+					if ((poroData as any).badhole_nphi_summary) {
+						badholeNphiSummary = (poroData as any).badhole_nphi_summary;
+					}
+					if ((poroData as any).badhole_nd_summary) {
+						badholeNdSummary = (poroData as any).badhole_nd_summary;
+					}
 					workbench.badholeRhobLastMeta = {
 						wellId: workbench.wellId,
 						methodUsed: badholeRhobSummary?.method_used ?? lp.badholeRhobMethod,
 						predictorsUsed: Array.isArray(badholeRhobSummary?.predictors_used)
 							? badholeRhobSummary!.predictors_used
 							: [],
-						source: badholeRhobSummary?.source ?? 'reconstructed'
+						source: badholeRhobSummary?.source ?? 'reconstructed',
+						nphiMethodUsed: badholeNphiSummary?.method_used,
+						nphiPredictorsUsed: Array.isArray(badholeNphiSummary?.predictors_used)
+							? badholeNphiSummary!.predictors_used
+							: [],
+						nphiScope: (lp.badholeNphiScope ?? 'severe_only') as any,
+						jointMultivariate: Boolean(badholeNdSummary?.joint_multivariate)
 					};
 				}
 			}
@@ -3081,7 +3149,7 @@
 					onchange={() => executeLithoPoro(false)}
 					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 				>
-					<option value="reconstruct">Reconstruct RHOB (Badhole)</option>
+					<option value="reconstruct">Reconstruct RHOB / NPHI</option>
 					<option value="interpolate">Interpolate Intervals</option>
 					<option value="ignore">Ignore / Nullify (Φ=0, Sw=1)</option>
 					<option value="none">Use Normally</option>
@@ -3091,22 +3159,35 @@
 			{#if workbench.lithoParams.badholeTreatment === 'reconstruct'}
 				<div class="mt-1.5 space-y-1.5 rounded-xs border border-amber-200 bg-amber-50/50 p-1.5">
 					<div class="grid grid-cols-[1fr_140px] items-center gap-x-2">
-						<span class="text-[11px] font-medium text-[var(--text-primary)]">RHOB Method</span>
+						<span class="text-[11px] font-medium text-[var(--text-primary)]">Target Curves</span>
+						<select
+							bind:value={workbench.lithoParams.badholeNphiScope}
+							onchange={() => executeLithoPoro(false)}
+							class="h-6.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[11px] font-medium text-[var(--text-primary)]"
+						>
+							<option value="severe_only">RHOB + NPHI (Severe)</option>
+							<option value="all_badhole">RHOB + NPHI (All BH)</option>
+							<option value="rhob_only">RHOB Only</option>
+						</select>
+					</div>
+
+					<div class="grid grid-cols-[1fr_140px] items-center gap-x-2">
+						<span class="text-[11px] font-medium text-[var(--text-primary)]">Method</span>
 						<select
 							bind:value={workbench.lithoParams.badholeRhobMethod}
 							onchange={() => executeLithoPoro(false)}
 							class="h-6.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[11px] font-medium text-[var(--text-primary)]"
 						>
-							<option value="auto">Auto (Ridge → Gardner → N-GR)</option>
+							<option value="auto">Auto (Joint Ridge → Sonic → Xplot)</option>
 							<option value="multivariate">Good-Hole Ridge</option>
 							<option value="gardner" disabled={!hasSonicCurve}>
-								Calibrated Gardner{hasSonicCurve ? '' : ' (No DTC)'}
+								Sonic (Gardner + Wyllie-Vsh){hasSonicCurve ? '' : ' — No DTC'}
 							</option>
-							<option value="den_correction">NPHI + VSH_GR</option>
+							<option value="den_correction">Crossplot Physics (N-GR)</option>
 						</select>
 					</div>
 
-					{#if workbench.lithoParams.badholeRhobMethod === 'auto' || workbench.lithoParams.badholeRhobMethod === 'multivariate'}
+					{#if workbench.lithoParams.badholeNphiScope === 'rhob_only' && (workbench.lithoParams.badholeRhobMethod === 'auto' || workbench.lithoParams.badholeRhobMethod === 'multivariate')}
 						<label class="flex items-center gap-1.5 cursor-pointer text-[10px] font-medium text-[var(--text-secondary)]">
 							<input
 								type="checkbox"
@@ -3118,13 +3199,53 @@
 						</label>
 					{/if}
 
+					{#if workbench.lithoParams.badholeNphiScope === 'severe_only'}
+						<details class="rounded-xs border border-amber-200/70 bg-white/70 px-1.5 py-1 text-[10px]">
+							<summary class="cursor-pointer font-medium text-[var(--text-secondary)] select-none">
+								Severe NPHI Triggers (DCALI ≥ {fmtNum(workbench.lithoParams.badholeNphiDcaliThreshold, 1)} in · NPHI &gt; {fmtNum(workbench.lithoParams.badholeNphiMaxThreshold, 2)})
+							</summary>
+							<div class="mt-1 space-y-1">
+								<NumericScrubber
+									label="Severe DCALI ≥"
+									bind:value={workbench.lithoParams.badholeNphiDcaliThreshold}
+									unit="in"
+									min={1.0}
+									max={10.0}
+									step={0.25}
+									decimals={2}
+									onchange={() => executeLithoPoro(false)}
+								/>
+								<NumericScrubber
+									label="Severe NPHI >"
+									bind:value={workbench.lithoParams.badholeNphiMaxThreshold}
+									unit="v/v"
+									min={0.30}
+									max={0.65}
+									step={0.01}
+									decimals={2}
+									onchange={() => executeLithoPoro(false)}
+								/>
+								<label class="flex items-center gap-1.5 cursor-pointer text-[10px] text-[var(--text-secondary)]">
+									<input
+										type="checkbox"
+										bind:checked={workbench.lithoParams.badholeUseEnvCorrInMild}
+										onchange={() => executeLithoPoro(false)}
+										class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-amber-600"
+									/>
+									<span>Use NPHI_ENV_CORR in mild badhole</span>
+								</label>
+							</div>
+						</details>
+					{/if}
+
 					{#if badholeRhobSummary}
 						{@const rmseVal = badholeRhobSummary.good_hole_rmse}
 						{@const r2Val = badholeRhobSummary.good_hole_r2}
-						<div class="rounded-xs border border-amber-200/80 bg-[var(--bg-surface)] p-1.5 text-[9.5px]">
-							<div class="mb-1 flex items-center justify-between text-[var(--text-secondary)]">
+						{@const activeWarnings = badholeNdSummary?.warnings?.length ? badholeNdSummary.warnings : badholeRhobSummary.warnings}
+						<div class="space-y-1 rounded-xs border border-amber-200/80 bg-[var(--bg-surface)] p-1.5 text-[9.5px]">
+							<div class="flex items-center justify-between text-[var(--text-secondary)]">
 								<span>
-									{badholeRhobSummary.method_used}
+									<strong class="text-amber-900">RHOB</strong> · {badholeRhobSummary.method_used}{#if badholeNdSummary?.joint_multivariate} (joint){/if}
 									{#if badholeRhobSummary.predictors_used?.length}
 										· <span class="mono-num">{badholeRhobSummary.predictors_used.join(', ')}</span>
 									{/if}
@@ -3153,9 +3274,57 @@
 									</div>
 								</div>
 							</div>
-							{#if badholeRhobSummary.warnings?.length > 0}
+
+							{#if badholeNphiSummary?.enabled}
+								{@const nRmse = badholeNphiSummary.good_hole_rmse}
+								{@const nR2 = badholeNphiSummary.good_hole_r2}
+								<div class="border-t border-amber-100 pt-1">
+									<div class="mb-0.5 flex items-center justify-between text-[var(--text-secondary)]">
+										<span>
+											<strong class="text-sky-800">NPHI</strong> · {badholeNphiSummary.method_used}
+											{#if badholeNphiSummary.mild_env_corr_count > 0}
+												· <span class="text-teal-700">{badholeNphiSummary.mild_env_corr_count} env</span>
+											{/if}
+										</span>
+										<span class="mono-num font-semibold text-sky-800">
+											{badholeNphiSummary.reconstructed_count} pts
+										</span>
+									</div>
+									<div class="grid grid-cols-3 gap-1 text-center">
+										<div class="rounded-xs bg-[var(--bg-app)] p-0.5">
+											<div class="text-[8.5px] text-[var(--text-muted)]">Blind RMSE</div>
+											<div class="mono-num font-bold {nRmse === null ? 'text-slate-500' : nRmse <= 0.03 ? 'text-emerald-700' : nRmse <= 0.06 ? 'text-amber-700' : 'text-red-700'}">
+												{nRmse !== null ? fmtNum(nRmse, 3) : '—'}
+											</div>
+										</div>
+										<div class="rounded-xs bg-[var(--bg-app)] p-0.5">
+											<div class="text-[8.5px] text-[var(--text-muted)]">Blind R²</div>
+											<div class="mono-num font-bold {nR2 === null ? 'text-slate-500' : nR2 >= 0.5 ? 'text-emerald-700' : nR2 >= 0.25 ? 'text-amber-700' : 'text-red-700'}">
+												{nR2 !== null ? fmtNum(nR2, 2) : '—'}
+											</div>
+										</div>
+										<div class="rounded-xs bg-[var(--bg-app)] p-0.5">
+											<div class="text-[8.5px] text-[var(--text-muted)]">Mean ΔφN</div>
+											<div class="mono-num font-bold text-sky-800">
+												{badholeNphiSummary.mean_dnphi >= 0 ? '+' : ''}{fmtNum(badholeNphiSummary.mean_dnphi, 3)}
+											</div>
+										</div>
+									</div>
+								</div>
+							{/if}
+
+							{#if badholeNdSummary?.vsh_dn_vs_gr_median_abs != null}
+								<div class="flex items-center justify-between border-t border-amber-100 pt-0.5 text-[9px] text-[var(--text-secondary)]">
+									<span>N–D vs GR Consistency (med |ΔVsh|)</span>
+									<span class="mono-num font-bold {badholeNdSummary.vsh_dn_vs_gr_median_abs <= 0.12 ? 'text-emerald-700' : badholeNdSummary.vsh_dn_vs_gr_median_abs <= 0.2 ? 'text-amber-700' : 'text-red-700'}">
+										{fmtNum(badholeNdSummary.vsh_dn_vs_gr_median_abs, 2)}
+									</span>
+								</div>
+							{/if}
+
+							{#if activeWarnings?.length > 0}
 								<div class="mt-1 space-y-0.5">
-									{#each badholeRhobSummary.warnings as warn}
+									{#each activeWarnings as warn}
 										<div class="rounded-xs border border-amber-300 bg-amber-50 px-1 py-0.5 text-[9px] leading-snug text-amber-950">
 											⚠️ {warn}
 										</div>
@@ -3173,17 +3342,17 @@
 								workbench.rightPaneTab = 'split';
 							}
 						}}
-						title="Open the Badhole RHOB Reconstruction QC plot (Depth QC, Good-Hole Parity, Residuals) in the right pane"
+						title="Open the Badhole RHOB / NPHI Reconstruction QC plot (Depth QC, Good-Hole Parity, Residuals, NPHI–RHOB Recovery) in the right pane"
 						class="h-6 w-full rounded-xs border border-amber-300 bg-white px-2 text-[10px] font-semibold text-amber-900 hover:bg-amber-100/70"
 					>
-						Open Badhole RHOB Reconstruction QC Plot →
+						Open Badhole RHOB / NPHI QC Plot →
 					</button>
 				</div>
 			{/if}
 
 			<div class="mt-1 rounded-xs bg-[var(--bg-subtle)] px-2 py-1 text-[10px] leading-snug text-[var(--text-secondary)]">
 				{#if workbench.lithoParams.badholeTreatment === 'reconstruct'}
-					Splices reconstructed <span class="mono-num font-semibold">RHOB_DEN_CORR</span> into flagged badhole intervals (excluding coal) <strong>before</strong> running Lithology and Porosity — honoring active fluid density, matrix endpoints, and HC Correction in good hole simultaneously.
+					Splices reconstructed <span class="mono-num font-semibold">RHOB_DEN_CORR</span>{#if workbench.lithoParams.badholeNphiScope !== 'rhob_only'} and <span class="mono-num font-semibold">NPHI_NEU_CORR</span> ({workbench.lithoParams.badholeNphiScope === 'severe_only' ? 'severe washouts' : 'all badhole'}){/if} into flagged badhole intervals (excluding coal) <strong>before</strong> running Lithology and Porosity — honoring active fluid density, matrix endpoints, and HC Correction in good hole simultaneously.
 				{:else if workbench.lithoParams.badholeTreatment === 'interpolate'}
 					Linearly interpolates mineral volumes and porosity (<span class="mono-num">PHIT</span>, <span class="mono-num">PHIE</span>) across flagged washout intervals from adjacent good-hole depths.
 				{:else if workbench.lithoParams.badholeTreatment === 'ignore'}

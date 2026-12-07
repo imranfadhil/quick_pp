@@ -104,6 +104,8 @@ export function buildReportModelParams(): Record<string, unknown> {
 		badhole_rhob_method: (lp as any).badholeRhobMethod,
 		badhole_rhob_include_nphi: (lp as any).badholeRhobIncludeNphi,
 		badhole_rhob_use_qaqc: (lp as any).badholeRhobUseQaqc,
+		badhole_nphi_scope: (lp as any).badholeNphiScope ?? 'severe_only',
+		badhole_nphi_method: (lp as any).badholeNphiMethod ?? null,
 		use_hole_sections: bp.useHoleSections,
 		cali_threshold: bp.caliThreshold,
 		cali_deriv_threshold: bp.caliDerivThreshold,
