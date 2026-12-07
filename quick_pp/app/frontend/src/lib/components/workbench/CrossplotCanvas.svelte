@@ -18,7 +18,12 @@
 		getFitExtraCoeffs,
 		PERM_PREDICTOR_SHORT_LABEL
 	} from '$lib/utils/permTransform';
-	import { crossplotGroups, crossplotLabel, resolveCrossplot } from '$lib/utils/crossplots';
+	import {
+		crossplotGroups,
+		crossplotLabel,
+		nphiRhobAxisRanges,
+		resolveCrossplot
+	} from '$lib/utils/crossplots';
 	import {
 		BADHOLE_MARKER,
 		COAL_MARKER,
@@ -1512,6 +1517,7 @@
 			// Multi-Well NPHI vs RHOB Crossplot colored by Well or Zone
 			if (plotType === 'nphi-rhob') {
 				const grouped = new Map<string, { x: number[]; y: number[]; labels: string[] }>();
+				let minRhob = 1.85;
 				for (let i = 0; i < pd.well_names.length; i++) {
 					const x = pd.nphi?.[i];
 					const y = pd.rhob?.[i];
@@ -1523,6 +1529,7 @@
 					) {
 						continue;
 					}
+					if (y < minRhob && y > 0.8) minRhob = y;
 					const wn = pd.well_names[i];
 					const zn = pd.zones?.[i] || 'ALL';
 					const key =
@@ -1601,11 +1608,17 @@
 					});
 				}
 
+				const { xRange, yRange } = nphiRhobAxisRanges({
+					fluidNphi: lp.fluidNphi,
+					fluidRhob: lp.fluidRhob,
+					minRhob,
+					maxRhob: 2.95
+				});
 				baseLayout.dragmode = 'zoom';
 				baseLayout.xaxis.title = { text: 'NPHI (v/v)' };
-				baseLayout.xaxis.range = [-0.08, 0.65];
+				baseLayout.xaxis.range = xRange;
 				baseLayout.yaxis.title = { text: 'RHOB (g/cc)' };
-				baseLayout.yaxis.range = [2.95, 1.85];
+				baseLayout.yaxis.range = yRange;
 				return { traces, layout: baseLayout };
 			}
 
@@ -2129,14 +2142,22 @@
 
 			// Ternary SSC triangle & mineral endpoints
 			const lp = workbench.lithoParams;
+			const maxRhobAxis =
+				lp.model === 'carbonate' ? Math.max(2.98, lp.dryDoloRhob + 0.08) : 2.95;
+			const { xRange: nphiRhobXRange, yRange: nphiRhobYRange } = nphiRhobAxisRanges({
+				fluidNphi: lp.fluidNphi,
+				fluidRhob: lp.fluidRhob,
+				minRhob,
+				maxRhob: maxRhobAxis
+			});
 			if (lp.enableCoalFlagging) {
 				shapes.push({
 					type: 'rect',
 					xref: 'x',
 					yref: 'y',
 					x0: lp.coalNphiMin,
-					x1: 0.65,
-					y0: Math.min(minRhob - 0.05, 1.2),
+					x1: nphiRhobXRange[1],
+					y0: nphiRhobYRange[1],
 					y1: lp.coalRhobMax,
 					fillcolor: 'rgba(30, 41, 59, 0.08)',
 					line: { color: '#1E293B', width: 1.2, dash: 'dash' }
@@ -2289,10 +2310,9 @@
 			}
 
 			baseLayout.xaxis.title = { text: 'NPHI (v/v)' };
-			baseLayout.xaxis.range = [-0.08, 0.65];
+			baseLayout.xaxis.range = nphiRhobXRange;
 			baseLayout.yaxis.title = { text: 'RHOB (g/cc)' };
-			const maxRhobAxis = lp.model === 'carbonate' ? Math.max(2.98, lp.dryDoloRhob + 0.08) : 2.95;
-			baseLayout.yaxis.range = [maxRhobAxis, Math.min(1.85, Math.max(1.1, minRhob - 0.05))]; // Standard petrophysical inverted density axis
+			baseLayout.yaxis.range = nphiRhobYRange; // Standard petrophysical inverted density axis
 			baseLayout.shapes = shapes;
 			return { traces, layout: baseLayout };
 		}
@@ -3818,8 +3838,18 @@
 						});
 					}
 
-					const xMaxNd = Math.max(0.58, clayPt[0] + 0.14);
-					const yMaxNd = Math.max(2.92, sandPt[1] + 0.2, clayPt[1] + 0.2);
+					let minRhobNd = 1.85;
+					for (const rv of ptsRhob) {
+						if (rv < minRhobNd && rv > 0.8) minRhobNd = rv;
+					}
+					const yMaxNd = Math.max(2.95, sandPt[1] + 0.2, clayPt[1] + 0.2);
+					const { xRange: xRangeNd, yRange: yRangeNd } = nphiRhobAxisRanges({
+						fluidNphi: fluidPt[0],
+						fluidRhob: fluidPt[1],
+						minRhob: minRhobNd,
+						maxRhob: yMaxNd,
+						extraMaxNphi: clayPt[0] + 0.14
+					});
 
 					const ndLayout: Record<string, any> = {
 						...baseLayout,
@@ -3831,12 +3861,12 @@
 						xaxis: {
 							...baseLayout.xaxis,
 							title: { text: 'Neutron Porosity NPHI (v/v)' },
-							range: [-0.08, xMaxNd]
+							range: xRangeNd
 						},
 						yaxis: {
 							...baseLayout.yaxis,
 							title: { text: 'Bulk Density RHOB (g/cc)' },
-							range: [yMaxNd, 1.85]
+							range: yRangeNd
 						}
 					};
 					return { traces, layout: ndLayout };
@@ -8010,21 +8040,37 @@
 			}
 
 			// Clean Sandstone Reference Matrix Line (rho_ma = 2.65, rho_fl = 1.0)
-			const refNphi = [-0.05, 0.4];
+			const refNphi = [-0.05, 1.0];
 			const refRhob = refNphi.map((p) => 2.65 - p * (2.65 - 1.0));
 			traces.push({
 				type: 'scatter',
-				mode: 'lines',
+				mode: 'lines+markers+text',
 				name: 'Sandstone Matrix Line',
 				x: refNphi,
 				y: refRhob,
-				line: { color: '#64748b', width: 1.5, dash: 'dash' }
+				text: ['', 'Fluid'],
+				textposition: 'top center',
+				textfont: { family: 'Inter', size: 10, color: '#0F172A' },
+				line: { color: '#64748b', width: 1.5, dash: 'dash' },
+				marker: {
+					size: [0, 8],
+					color: ['#64748b', '#2563EB'],
+					symbol: 'diamond',
+					line: { color: '#FFFFFF', width: 1.2 }
+				}
 			});
 
+			const lp = workbench.lithoParams;
+			const { xRange, yRange } = nphiRhobAxisRanges({
+				fluidNphi: lp.fluidNphi,
+				fluidRhob: lp.fluidRhob,
+				minRhob,
+				maxRhob: 3.0
+			});
 			baseLayout.xaxis.title = { text: 'Neutron Porosity NPHI (v/v)' };
-			baseLayout.xaxis.range = [-0.05, 0.5];
+			baseLayout.xaxis.range = xRange;
 			baseLayout.yaxis.title = { text: 'Bulk Density RHOB (g/cc)' };
-			baseLayout.yaxis.range = [3.0, Math.min(1.8, Math.max(1.0, minRhob - 0.1))]; // Inverted bulk density standard in petrophysics
+			baseLayout.yaxis.range = yRange; // Inverted bulk density standard in petrophysics
 			return { traces, layout: baseLayout };
 		}
 

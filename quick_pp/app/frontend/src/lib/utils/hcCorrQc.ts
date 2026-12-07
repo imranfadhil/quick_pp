@@ -12,13 +12,14 @@
  *   SSC / Sand–Shale triangle and fluid correction angle guide lines.
  */
 
+import { nphiRhobAxisRanges } from './crossplots.ts';
 import {
 	formatTrackLogTick,
 	TRACK_HEADER_MARGIN_L,
 	TRACK_HEADER_MARGIN_R,
 	type TrackHeaderItem,
 	type TrackHeaderSpec
-} from './trackHeader';
+} from './trackHeader.ts';
 
 export type HcQcViewMode = 'crossover' | 'tracks' | 'delta' | 'vectors';
 export type HcQcImpactTrack = 'phit' | 'vsh';
@@ -1724,6 +1725,12 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 			});
 		}
 
+		const { xRange, yRange } = nphiRhobAxisRanges({
+			fluidNphi: fluid[0],
+			fluidRhob: fluid[1],
+			minRhob,
+			maxRhob: 2.95
+		});
 		const shapes: Record<string, any>[] = [];
 		if (params.enableCoalFlagging) {
 			shapes.push({
@@ -1731,8 +1738,8 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				xref: 'x',
 				yref: 'y',
 				x0: params.coalNphiMin,
-				x1: 0.65,
-				y0: Math.min(minRhob - 0.05, 1.2),
+				x1: xRange[1],
+				y0: yRange[1],
 				y1: params.coalRhobMax,
 				fillcolor: 'rgba(30, 41, 59, 0.06)',
 				line: { color: '#334155', width: 1, dash: 'dash' }
@@ -1758,7 +1765,7 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				},
 				xaxis: {
 					title: { text: 'NPHI (v/v)', font: { family: 'Inter', size: 11, color: '#334155' } },
-					range: [-0.08, 0.65],
+					range: xRange,
 					showgrid: true,
 					gridcolor: '#E2E8F0',
 					zeroline: false,
@@ -1769,7 +1776,7 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 						text: 'RHOB (g/cc)',
 						font: { family: 'Inter', size: 11, color: '#334155' }
 					},
-					range: [2.95, Math.min(1.85, Math.max(1.1, minRhob - 0.05))],
+					range: yRange,
 					showgrid: true,
 					gridcolor: '#E2E8F0',
 					zeroline: false,

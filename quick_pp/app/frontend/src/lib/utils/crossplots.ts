@@ -317,3 +317,53 @@ export function crossplotGroups(context: CrossplotContext): Array<{
 		...Array.from(other, ([label, plots]) => ({ label, plots }))
 	];
 }
+
+export interface NphiRhobAxisRangeOptions {
+	/** Fluid endpoint NPHI (v/v), defaults to 1.0. */
+	fluidNphi?: number;
+	/** Fluid endpoint RHOB (g/cc), defaults to 1.0. */
+	fluidRhob?: number;
+	/** Minimum valid RHOB observed in plotted data (g/cc). */
+	minRhob?: number;
+	/** Maximum RHOB at the bottom of the inverted density axis (g/cc), defaults to 2.95. */
+	maxRhob?: number;
+	/** Minimum NPHI at the left of the neutron axis (v/v), defaults to -0.08. */
+	minNphi?: number;
+	/** Optional extra right-side NPHI bound (v/v) to ensure visibility. */
+	extraMaxNphi?: number;
+}
+
+/**
+ * Compute consistent NPHI–RHOB crossplot axis ranges that include the `(1.0, 1.0)`
+ * fluid datapoint (and any configured fluid endpoint) with visual padding so the
+ * fluid vertex and label are never clipped.
+ */
+export function nphiRhobAxisRanges(opts: NphiRhobAxisRangeOptions = {}): {
+	xRange: [number, number];
+	yRange: [number, number];
+} {
+	const fluidNphi =
+		opts.fluidNphi !== undefined && Number.isFinite(opts.fluidNphi) ? opts.fluidNphi : 1.0;
+	const fluidRhob =
+		opts.fluidRhob !== undefined && Number.isFinite(opts.fluidRhob) ? opts.fluidRhob : 1.0;
+	const minNphi =
+		opts.minNphi !== undefined && Number.isFinite(opts.minNphi) ? opts.minNphi : -0.08;
+	const maxRhob =
+		opts.maxRhob !== undefined && Number.isFinite(opts.maxRhob) ? opts.maxRhob : 2.95;
+	const extraMaxNphi =
+		opts.extraMaxNphi !== undefined && Number.isFinite(opts.extraMaxNphi)
+			? opts.extraMaxNphi
+			: 0;
+
+	const xMax = Math.max(1.08, fluidNphi + 0.08, extraMaxNphi);
+	const dataMinRhob =
+		opts.minRhob !== undefined && Number.isFinite(opts.minRhob)
+			? Math.max(0.5, opts.minRhob - 0.05)
+			: Infinity;
+	const yMin = Math.min(0.85, fluidRhob - 0.15, dataMinRhob);
+
+	return {
+		xRange: [minNphi, xMax],
+		yRange: [maxRhob, yMin]
+	};
+}

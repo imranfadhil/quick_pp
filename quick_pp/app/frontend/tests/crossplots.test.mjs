@@ -5,6 +5,7 @@ import {
 	crossplotGroups,
 	crossplotLabel,
 	isCrossplotAvailable,
+	nphiRhobAxisRanges,
 	resolveCrossplot
 } from '../src/lib/utils/crossplots.ts';
 
@@ -156,4 +157,29 @@ test('current-step plots are promoted and other plots retain workflow and standa
 	);
 	assert.equal(crossplotLabel('phi-k', 'winland'), 'Porosity vs. Perm (Winland R35)');
 	assert.equal(crossplotLabel('phi-k', 'vshale'), 'Porosity vs. Perm (Vshale DRT)');
+});
+
+test('nphiRhobAxisRanges always includes (1.0, 1.0) with padding and honors custom fluid or low-RHOB points', () => {
+	const defaults = nphiRhobAxisRanges();
+	assert.deepEqual(defaults.xRange, [-0.08, 1.08]);
+	assert.deepEqual(defaults.yRange, [2.95, 0.85]);
+	// (1.0, 1.0) strictly inside both axes (with inverted RHOB axis: yRange[0] > 1.0 > yRange[1])
+	assert.ok(defaults.xRange[0] < 1.0 && defaults.xRange[1] > 1.0);
+	assert.ok(defaults.yRange[0] > 1.0 && defaults.yRange[1] < 1.0);
+
+	// Typical coal data (minRhob = 1.45) does not truncate at 1.40 — still includes (1.0, 1.0)
+	const withCoal = nphiRhobAxisRanges({ fluidNphi: 1.0, fluidRhob: 1.0, minRhob: 1.45 });
+	assert.deepEqual(withCoal.xRange, [-0.08, 1.08]);
+	assert.deepEqual(withCoal.yRange, [2.95, 0.85]);
+
+	// Custom fluid endpoint beyond (1.0, 1.0) and very low RHOB data expand cleanly
+	const custom = nphiRhobAxisRanges({
+		fluidNphi: 1.05,
+		fluidRhob: 0.9,
+		minRhob: 0.75,
+		maxRhob: 3.0
+	});
+	assert.ok(Math.abs(custom.xRange[1] - 1.13) < 1e-9);
+	assert.equal(custom.yRange[0], 3.0);
+	assert.ok(Math.abs(custom.yRange[1] - 0.7) < 1e-9);
 });
