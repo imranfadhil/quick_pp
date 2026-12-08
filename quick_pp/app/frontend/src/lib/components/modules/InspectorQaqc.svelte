@@ -1093,6 +1093,8 @@
 					rhob_trend_factor: bp.rhobTrendFactor,
 					cali_spike_threshold: bp.caliSpikeThreshold,
 					cali_deriv_threshold: bp.caliDerivThreshold > 0 ? bp.caliDerivThreshold : 0,
+					buffer_pts: Math.round(bp.bufferPts ?? 0),
+					bridge_gap: Math.round(bp.bridgeGap ?? 0),
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
 					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
@@ -1211,6 +1213,43 @@
 		warnings: string[];
 	} | null>(null);
 
+	let dtcReconSummary = $state<{
+		enabled: boolean;
+		scope: string;
+		method_requested: string;
+		method_used: string;
+		predictors_used: string[];
+		reconstructed_count: number;
+		badhole_count: number;
+		cycle_skip_count: number;
+		good_hole_rmse: number | null;
+		good_hole_r2: number | null;
+		good_hole_ccc?: number | null;
+		mean_ddtc: number;
+		unit: string;
+		warnings: string[];
+	} | null>(null);
+
+	let dtsReconSummary = $state<{
+		enabled: boolean;
+		scope: string;
+		method_requested: string;
+		method_used: string;
+		predictors_used: string[];
+		reconstructed_count: number;
+		badhole_count: number;
+		vp_vs_fixed_count: number;
+		good_hole_rmse: number | null;
+		good_hole_r2: number | null;
+		good_hole_ccc?: number | null;
+		mean_ddts: number;
+		unit: string;
+		castagna_a?: number;
+		castagna_b?: number;
+		castagna_calibrated?: boolean;
+		warnings: string[];
+	} | null>(null);
+
 	let activeRhobReconStats = $derived.by(() => {
 		const flag = wellData.curves['DEN_CORR_FLAG'];
 		const corr = wellData.curves['RHOB_DEN_CORR'];
@@ -1232,6 +1271,9 @@
 
 	let hasSonicForRecon = $derived(
 		['DTC', 'DT', 'DTCO', 'AC'].some((c) => Boolean(wellData.curves[c]))
+	);
+	let hasDtsForRecon = $derived(
+		['DTS', 'DTSM', 'DT4S', 'DTSH'].some((c) => Boolean(wellData.curves[c]))
 	);
 	let hasRtForRecon = $derived(
 		['RT', 'RD', 'RDEP', 'LLD', 'ILD', 'RESD', 'AT90'].some((c) => Boolean(wellData.curves[c]))
@@ -1258,6 +1300,14 @@
 					nphi_dcali_threshold: rp.nphiDcaliThreshold,
 					nphi_max_threshold: rp.nphiMaxThreshold,
 					use_env_corr_in_mild: rp.useEnvCorrInMild,
+					dtc_scope: hasSonicForRecon ? rp.dtcScope : 'off',
+					dtc_method: rp.dtcMethod,
+					dtc_dcali_threshold: rp.dtcDcaliThreshold,
+					dts_scope: hasDtsForRecon ? rp.dtsScope : 'off',
+					dts_method: rp.dtsMethod,
+					dts_dcali_threshold: rp.dtsDcaliThreshold,
+					feather_pts: Math.round(rp.featherPts ?? 0),
+					exclude_hc_from_calibration: Boolean(rp.excludeHcFromCalibration),
 					use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 					dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
 					dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
@@ -1302,6 +1352,8 @@
 			if (res?.reconstruct_summary) {
 				rhobReconSummary = res.reconstruct_summary;
 				nphiReconSummary = res.nphi_reconstruct_summary ?? null;
+				dtcReconSummary = res.dtc_reconstruct_summary ?? null;
+				dtsReconSummary = res.dts_reconstruct_summary ?? null;
 				jointReconSummary = res.joint_summary ?? null;
 				workbench.badholeRhobLastMeta = {
 					wellId: workbench.wellId,
@@ -1315,6 +1367,16 @@
 						? res.nphi_reconstruct_summary.predictors_used
 						: [],
 					nphiScope: rp.nphiScope,
+					dtcMethodUsed: res.dtc_reconstruct_summary?.method_used,
+					dtcPredictorsUsed: Array.isArray(res.dtc_reconstruct_summary?.predictors_used)
+						? res.dtc_reconstruct_summary.predictors_used
+						: [],
+					dtcScope: rp.dtcScope,
+					dtsMethodUsed: res.dts_reconstruct_summary?.method_used,
+					dtsPredictorsUsed: Array.isArray(res.dts_reconstruct_summary?.predictors_used)
+						? res.dts_reconstruct_summary.predictors_used
+						: [],
+					dtsScope: rp.dtsScope,
 					jointMultivariate: Boolean(res.joint_summary?.joint_multivariate)
 				};
 			}
@@ -1342,7 +1404,13 @@
 		'DEN_CORR_FLAG',
 		'NPHI_NEU_CORR',
 		'NPHI_SYN',
-		'NEU_CORR_FLAG'
+		'NEU_CORR_FLAG',
+		'DTC_CORR',
+		'DTC_SYN',
+		'DTC_CORR_FLAG',
+		'DTS_CORR',
+		'DTS_SYN',
+		'DTS_CORR_FLAG'
 	];
 
 	async function revertBadholeRhobReconstruct() {
@@ -1357,6 +1425,8 @@
 		}
 		rhobReconSummary = null;
 		nphiReconSummary = null;
+		dtcReconSummary = null;
+		dtsReconSummary = null;
 		jointReconSummary = null;
 		if (workbench.badholeRhobLastMeta?.wellId === workbench.wellId) {
 			workbench.badholeRhobLastMeta = null;
@@ -3429,6 +3499,34 @@
 				{/if}
 			</div>
 
+			<details class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
+				<summary class="cursor-pointer font-medium text-[var(--text-secondary)] select-none">
+					Edge Dilation &amp; Gap Bridging (Buf {workbench.badholeParams.bufferPts} · Gap {workbench.badholeParams.bridgeGap} pts)
+				</summary>
+				<div class="mt-1 space-y-1">
+					<NumericScrubber
+						label="Shoulder Buffer"
+						bind:value={workbench.badholeParams.bufferPts}
+						unit="pts"
+						min={0}
+						max={6}
+						step={1}
+						decimals={0}
+						onrun={() => runBadholeFlagging(false)}
+					/>
+					<NumericScrubber
+						label="Bridge Gap"
+						bind:value={workbench.badholeParams.bridgeGap}
+						unit="pts"
+						min={0}
+						max={6}
+						step={1}
+						decimals={0}
+						onrun={() => runBadholeFlagging(false)}
+					/>
+				</div>
+			</details>
+
 			{#if badholeSummary}
 				<div
 					class="mb-1.5 grid grid-cols-4 gap-1 rounded-sm border border-red-200/80 bg-red-50/40 p-1 text-center text-[9.5px]"
@@ -3715,6 +3813,120 @@
 				<span>Protect coal seams from washout overwrite</span>
 			</label>
 
+			{#if hasSonicForRecon || hasDtsForRecon}
+				<details class="my-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
+					<summary class="cursor-pointer font-medium text-[var(--text-secondary)] select-none">
+						Optional Sonic Repair (DTC: {workbench.badholeRhobParams.dtcScope === 'off' ? 'Off' : workbench.badholeRhobParams.dtcScope === 'sonic_qc' ? 'Sonic QC' : 'All BH'} · DTS: {workbench.badholeRhobParams.dtsScope === 'off' ? 'Off' : workbench.badholeRhobParams.dtsScope === 'sonic_qc' ? 'Sonic QC' : 'All BH'})
+					</summary>
+					<div class="mt-1 space-y-1.5">
+						<div class="text-[9.5px] leading-snug text-[var(--text-muted)]">
+							Runs in anti-circular cascade: <span class="mono-num font-semibold">DTC → RHOB/NPHI → DTS</span>.
+							Sonic QC repairs cycle skips, mud arrivals, &amp; unphysical <span class="mono-num">Vp/Vs</span> without overwriting valid sonic in mild DRHO badhole.
+						</div>
+						{#if hasSonicForRecon}
+							<div class="grid grid-cols-[1fr_132px] items-center gap-x-2">
+								<span class="text-[11px] font-medium text-[var(--text-primary)]">DTC Scope</span>
+								<select
+									bind:value={workbench.badholeRhobParams.dtcScope}
+									class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[11px] font-medium text-[var(--text-primary)]"
+								>
+									<option value="off">Off</option>
+									<option value="sonic_qc">Sonic QC (Cycle Skip / Severe)</option>
+									<option value="all_badhole">All Badhole</option>
+								</select>
+							</div>
+							{#if workbench.badholeRhobParams.dtcScope !== 'off'}
+								<div class="grid grid-cols-[1fr_132px] items-center gap-x-2">
+									<span class="text-[11px] font-medium text-[var(--text-primary)]">DTC Method</span>
+									<select
+										bind:value={workbench.badholeRhobParams.dtcMethod}
+										class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[11px] font-medium text-[var(--text-primary)]"
+									>
+										<option value="auto">Auto (Ridge → Faust → Despike)</option>
+										<option value="multivariate">Good-Hole Ridge</option>
+										<option value="faust" disabled={!hasRtForRecon}>Calibrated Faust (RT+Depth)</option>
+										<option value="despike">Local Despike</option>
+									</select>
+								</div>
+								{#if workbench.badholeRhobParams.dtcScope === 'sonic_qc'}
+									<NumericScrubber
+										label="DTC Severe DCALI ≥"
+										bind:value={workbench.badholeRhobParams.dtcDcaliThreshold}
+										unit="in"
+										min={1.5}
+										max={10.0}
+										step={0.25}
+										decimals={2}
+									/>
+								{/if}
+							{/if}
+						{/if}
+						{#if hasDtsForRecon}
+							<div class="grid grid-cols-[1fr_132px] items-center gap-x-2 border-t border-[var(--border-hairline)] pt-1">
+								<span class="text-[11px] font-medium text-[var(--text-primary)]">DTS Scope</span>
+								<select
+									bind:value={workbench.badholeRhobParams.dtsScope}
+									class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[11px] font-medium text-[var(--text-primary)]"
+								>
+									<option value="off">Off</option>
+									<option value="sonic_qc">Sonic QC (Vp/Vs / Washout)</option>
+									<option value="all_badhole">All Badhole</option>
+								</select>
+							</div>
+							{#if workbench.badholeRhobParams.dtsScope !== 'off'}
+								<div class="grid grid-cols-[1fr_132px] items-center gap-x-2">
+									<span class="text-[11px] font-medium text-[var(--text-primary)]">DTS Method</span>
+									<select
+										bind:value={workbench.badholeRhobParams.dtsMethod}
+										class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[11px] font-medium text-[var(--text-primary)]"
+									>
+										<option value="auto">Auto (Ridge → Castagna)</option>
+										<option value="multivariate">Good-Hole Ridge (DTC+RHOB+GR)</option>
+										<option value="castagna" disabled={!hasSonicForRecon}>Calibrated Castagna</option>
+									</select>
+								</div>
+								{#if workbench.badholeRhobParams.dtsScope === 'sonic_qc'}
+									<NumericScrubber
+										label="DTS Washout DCALI ≥"
+										bind:value={workbench.badholeRhobParams.dtsDcaliThreshold}
+										unit="in"
+										min={1.0}
+										max={10.0}
+										step={0.25}
+										decimals={2}
+									/>
+								{/if}
+							{/if}
+						{/if}
+					</div>
+				</details>
+			{/if}
+
+			<details class="my-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
+				<summary class="cursor-pointer font-medium text-[var(--text-secondary)] select-none">
+					Splice &amp; Calibration Guardrails (Feather {workbench.badholeRhobParams.featherPts} pts{workbench.badholeRhobParams.excludeHcFromCalibration ? ' · Wet-Only Fit' : ''})
+				</summary>
+				<div class="mt-1 space-y-1">
+					<NumericScrubber
+						label="Edge Feathering"
+						bind:value={workbench.badholeRhobParams.featherPts}
+						unit="pts"
+						min={0}
+						max={3}
+						step={1}
+						decimals={0}
+					/>
+					<label class="flex items-center gap-2 py-0.5 text-[10.5px] font-medium cursor-pointer">
+						<input
+							type="checkbox"
+							bind:checked={workbench.badholeRhobParams.excludeHcFromCalibration}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						/>
+						<span>Exclude HC_FLAG pay from good-hole calibration</span>
+					</label>
+				</div>
+			</details>
+
 			{#if rhobReconSummary}
 				{@const rmseVal = rhobReconSummary.good_hole_rmse}
 				{@const r2Val = rhobReconSummary.good_hole_r2}
@@ -3816,6 +4028,74 @@
 									<div class="text-[9px] text-[var(--text-muted)]">Med |ΔVsh|</div>
 									<div class="mono-num font-bold {jointReconSummary?.vsh_dn_vs_gr_median_abs == null ? 'text-slate-500' : jointReconSummary.vsh_dn_vs_gr_median_abs <= 0.12 ? 'text-emerald-700' : jointReconSummary.vsh_dn_vs_gr_median_abs <= 0.2 ? 'text-amber-700' : 'text-red-700'}">
 										{jointReconSummary?.vsh_dn_vs_gr_median_abs != null ? fmtNum(jointReconSummary.vsh_dn_vs_gr_median_abs, 2) : '—'}
+									</div>
+								</div>
+							</div>
+						</div>
+					{/if}
+					{#if dtcReconSummary?.enabled}
+						{@const cRmse = dtcReconSummary.good_hole_rmse}
+						{@const cR2 = dtcReconSummary.good_hole_r2}
+						<div class="border-t border-[var(--border-hairline)] pt-1">
+							<div class="mb-0.5 flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]">
+								<span>
+									<strong class="text-purple-800">DTC</strong> ({dtcReconSummary.method_used}{#if dtcReconSummary.cycle_skip_count > 0} · {dtcReconSummary.cycle_skip_count} skip{/if})
+								</span>
+								<span class="mono-num text-purple-800 font-semibold">
+									{dtcReconSummary.reconstructed_count} / {dtcReconSummary.badhole_count} pts
+								</span>
+							</div>
+							<div class="grid grid-cols-3 gap-1 text-center">
+								<div class="rounded-xs bg-[var(--bg-app)] p-1">
+									<div class="text-[9px] text-[var(--text-muted)]">DTC RMSE ({dtcReconSummary.unit})</div>
+									<div class="mono-num font-bold text-slate-800">
+										{cRmse !== null ? fmtNum(cRmse, 1) : '—'}
+									</div>
+								</div>
+								<div class="rounded-xs bg-[var(--bg-app)] p-1">
+									<div class="text-[9px] text-[var(--text-muted)]">DTC R²₁:₁</div>
+									<div class="mono-num font-bold {cR2 === null ? 'text-slate-500' : cR2 >= 0.5 ? 'text-emerald-700' : cR2 >= 0.25 ? 'text-amber-700' : 'text-red-700'}">
+										{cR2 !== null ? fmtNum(cR2, 2) : '—'}
+									</div>
+								</div>
+								<div class="rounded-xs bg-[var(--bg-app)] p-1">
+									<div class="text-[9px] text-[var(--text-muted)]">Mean ΔDTC</div>
+									<div class="mono-num font-bold text-purple-800">
+										{dtcReconSummary.mean_ddtc >= 0 ? '+' : ''}{fmtNum(dtcReconSummary.mean_ddtc, 1)}
+									</div>
+								</div>
+							</div>
+						</div>
+					{/if}
+					{#if dtsReconSummary?.enabled}
+						{@const sRmse = dtsReconSummary.good_hole_rmse}
+						{@const sR2 = dtsReconSummary.good_hole_r2}
+						<div class="border-t border-[var(--border-hairline)] pt-1">
+							<div class="mb-0.5 flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]">
+								<span>
+									<strong class="text-teal-800">DTS</strong> ({dtsReconSummary.method_used}{#if dtsReconSummary.vp_vs_fixed_count > 0} · {dtsReconSummary.vp_vs_fixed_count} Vp/Vs{/if})
+								</span>
+								<span class="mono-num text-teal-800 font-semibold">
+									{dtsReconSummary.reconstructed_count} / {dtsReconSummary.badhole_count} pts
+								</span>
+							</div>
+							<div class="grid grid-cols-3 gap-1 text-center">
+								<div class="rounded-xs bg-[var(--bg-app)] p-1">
+									<div class="text-[9px] text-[var(--text-muted)]">DTS RMSE ({dtsReconSummary.unit})</div>
+									<div class="mono-num font-bold text-slate-800">
+										{sRmse !== null ? fmtNum(sRmse, 1) : '—'}
+									</div>
+								</div>
+								<div class="rounded-xs bg-[var(--bg-app)] p-1">
+									<div class="text-[9px] text-[var(--text-muted)]">DTS R²₁:₁</div>
+									<div class="mono-num font-bold {sR2 === null ? 'text-slate-500' : sR2 >= 0.5 ? 'text-emerald-700' : sR2 >= 0.3 ? 'text-amber-700' : 'text-red-700'}">
+										{sR2 !== null ? fmtNum(sR2, 2) : '—'}
+									</div>
+								</div>
+								<div class="rounded-xs bg-[var(--bg-app)] p-1">
+									<div class="text-[9px] text-[var(--text-muted)]">Mean ΔDTS</div>
+									<div class="mono-num font-bold text-teal-800">
+										{dtsReconSummary.mean_ddts >= 0 ? '+' : ''}{fmtNum(dtsReconSummary.mean_ddts, 1)}
 									</div>
 								</div>
 							</div>

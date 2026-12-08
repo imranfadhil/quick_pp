@@ -11923,6 +11923,12 @@
 			void wellData.curves['DEN_CORR_FLAG'];
 			void wellData.curves['NPHI_NEU_CORR'];
 			void wellData.curves['NEU_CORR_FLAG'];
+			void wellData.curves['DTC_CORR'];
+			void wellData.curves['DTC_SYN'];
+			void wellData.curves['DTC_CORR_FLAG'];
+			void wellData.curves['DTS_CORR'];
+			void wellData.curves['DTS_SYN'];
+			void wellData.curves['DTS_CORR_FLAG'];
 			void workbench.lithoParams.badholeTreatment;
 			void workbench.lithoParams.badholeNphiScope;
 			void workbench.envCorrParams.useEnvCorrected;
@@ -12847,6 +12853,12 @@
 				(workbench.singleWellStep === 'qaqc'
 					? workbench.badholeRhobParams.nphiScope
 					: lp.badholeNphiScope),
+			dtcMethodUsed: lastMeta?.dtcMethodUsed,
+			dtcPredictorsUsed: lastMeta?.dtcPredictorsUsed,
+			dtcScope: lastMeta?.dtcScope ?? workbench.badholeRhobParams.dtcScope,
+			dtsMethodUsed: lastMeta?.dtsMethodUsed,
+			dtsPredictorsUsed: lastMeta?.dtsPredictorsUsed,
+			dtsScope: lastMeta?.dtsScope ?? workbench.badholeRhobParams.dtsScope,
 			rhoMa,
 			rhoFl: lp.fluidRhob,
 			drySandPoint,
@@ -13189,18 +13201,28 @@
 						</button>
 					{/each}
 				</div>
-				{#if (workbench.rhobReconQcViewMode === 'parity' || workbench.rhobReconQcViewMode === 'residuals') && (rhobReconQcSummary?.hasNphiSynthetic || rhobReconQcSummary?.hasNphiReconstructed)}
+				{#if (workbench.rhobReconQcViewMode === 'parity' || workbench.rhobReconQcViewMode === 'residuals') && (rhobReconQcSummary?.hasNphiSynthetic || rhobReconQcSummary?.hasNphiReconstructed || rhobReconQcSummary?.hasDtcSynthetic || rhobReconQcSummary?.hasDtcReconstructed || rhobReconQcSummary?.hasDtsSynthetic || rhobReconQcSummary?.hasDtsReconstructed)}
+					{@const reconCurveOpts = [
+						['rhob', 'RHOB', 'Inspect bulk density blind parity / residuals'],
+						...(rhobReconQcSummary?.hasNphiSynthetic || rhobReconQcSummary?.hasNphiReconstructed
+							? [['nphi', 'NPHI', 'Inspect neutron porosity blind parity / residuals']]
+							: []),
+						...(rhobReconQcSummary?.hasDtcSynthetic || rhobReconQcSummary?.hasDtcReconstructed
+							? [['dtc', 'DTC', 'Inspect compressional sonic blind parity / residuals']]
+							: []),
+						...(rhobReconQcSummary?.hasDtsSynthetic || rhobReconQcSummary?.hasDtsReconstructed
+							? [['dts', 'DTS', 'Inspect shear sonic blind parity / residuals']]
+							: [])
+					]}
 					<div
 						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
 					>
-						{#each [
-							['rhob', 'RHOB', 'Inspect bulk density blind parity / residuals'],
-							['nphi', 'NPHI', 'Inspect neutron porosity blind parity / residuals']
-						] as [cKey, cLbl, cTip]}
+						{#each reconCurveOpts as [cKey, cLbl, cTip]}
 							<button
 								type="button"
 								title={cTip}
-								onclick={() => (workbench.rhobReconQcCurve = cKey as 'rhob' | 'nphi')}
+								onclick={() =>
+									(workbench.rhobReconQcCurve = cKey as 'rhob' | 'nphi' | 'dtc' | 'dts')}
 								class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcCurve ===
 								cKey
 									? 'bg-sky-700 font-semibold text-white'
@@ -14171,6 +14193,16 @@
 				{#if rhobReconQcSummary.hasNphiReconstructed || rhobReconQcSummary.hasNphiSynthetic}
 					<span class="text-sky-800">
 						NPHI: <strong>{rhobReconQcSummary.nphiReconstructedCount}</strong> pts{#if rhobReconQcSummary.nphiGoodHoleRmse !== null} · RMSE <strong>{rhobReconQcSummary.nphiGoodHoleRmse.toFixed(3)}</strong>{/if}{#if rhobReconQcSummary.meanDnphi !== null} · ΔφN <strong>{rhobReconQcSummary.meanDnphi >= 0 ? '+' : ''}{rhobReconQcSummary.meanDnphi.toFixed(3)}</strong>{/if}
+					</span>
+				{/if}
+				{#if rhobReconQcSummary.hasDtcReconstructed || rhobReconQcSummary.hasDtcSynthetic}
+					<span class="text-purple-800">
+						DTC: <strong>{rhobReconQcSummary.dtcReconstructedCount}</strong> pts{#if rhobReconQcSummary.dtcGoodHoleRmse !== null} · RMSE <strong>{rhobReconQcSummary.dtcGoodHoleRmse.toFixed(1)}</strong> {rhobReconQcSummary.dtcUnit}{/if}
+					</span>
+				{/if}
+				{#if rhobReconQcSummary.hasDtsReconstructed || rhobReconQcSummary.hasDtsSynthetic}
+					<span class="text-teal-800">
+						DTS: <strong>{rhobReconQcSummary.dtsReconstructedCount}</strong> pts{#if rhobReconQcSummary.dtsGoodHoleRmse !== null} · RMSE <strong>{rhobReconQcSummary.dtsGoodHoleRmse.toFixed(1)}</strong> {rhobReconQcSummary.dtsUnit}{/if}
 					</span>
 				{/if}
 			</div>

@@ -143,3 +143,55 @@ test('buildRhobReconQcPlot builds 5-track depth view, 2D N-D recovery xplot, and
 	});
 	assert.match(String(nphiRes.layout.xaxis.title.text), /ΔNPHI/);
 });
+
+test('computeRhobReconQcSummary and buildRhobReconQcPlot support DTC and DTS QC + Vp/Vs bounds', () => {
+	const { depths, curves, params, indices } = buildDataset();
+	const sonicCurves = {
+		...curves,
+		DTC: [85, 90, 96, 195, 94, 88, 120],
+		DTC_SYN: [85.5, 89.5, 95.8, 86.2, 93.8, 88.2, 92.0],
+		DTC_CORR: [85, 90, 96, 86.2, 94, 88, 120],
+		DTC_CORR_FLAG: [0, 0, 0, 1, 0, 0, 0],
+		DTS: [152, 162, 174, 410, 420, 158, 220],
+		DTS_SYN: [153, 161, 175, 155, 170, 159, 170],
+		DTS_CORR: [152, 162, 174, 155, 170, 158, 220],
+		DTS_CORR_FLAG: [0, 0, 0, 1, 1, 0, 0]
+	};
+
+	const summary = computeRhobReconQcSummary(sonicCurves, depths, indices, params);
+	assert.equal(summary.hasDtcReconstructed, true);
+	assert.equal(summary.hasDtsReconstructed, true);
+	assert.equal(summary.dtcReconstructedCount, 1);
+	assert.equal(summary.dtsReconstructedCount, 2);
+	assert.equal(summary.vpVsInvalidAfterCount, 0);
+	assert.ok(summary.dtcGoodHoleRmse !== null && summary.dtcGoodHoleRmse < 2.0);
+	assert.ok(summary.dtsGoodHoleRmse !== null && summary.dtsGoodHoleRmse < 3.0);
+	assert.equal(summary.assertions.find((a) => a.id === 'dtc_gh_fidelity')?.status, 'pass');
+	assert.equal(summary.assertions.find((a) => a.id === 'dts_gh_fidelity')?.status, 'pass');
+	assert.equal(summary.assertions.find((a) => a.id === 'dts_vpvs_bounds')?.status, 'pass');
+
+	const dtcParity = buildRhobReconQcPlot({
+		curves: sonicCurves,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'm',
+		viewMode: 'parity',
+		impactTrack: 'phit',
+		curveMode: 'dtc',
+		params
+	});
+	assert.match(String(dtcParity.layout.title.text), /DTC_SYN/);
+	assert.deepEqual(dtcParity.layout.xaxis.range, [40, 180]);
+
+	const dtsRes = buildRhobReconQcPlot({
+		curves: sonicCurves,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'm',
+		viewMode: 'residuals',
+		impactTrack: 'phit',
+		curveMode: 'dts',
+		params
+	});
+	assert.match(String(dtsRes.layout.xaxis.title.text), /ΔDTS/);
+});

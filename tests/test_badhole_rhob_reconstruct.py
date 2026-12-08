@@ -10,10 +10,15 @@ from fastapi.testclient import TestClient
 from quick_pp.app.backend.main import app
 from quick_pp.app.backend.services import workspace as ws_service
 from quick_pp.qaqc import (
+    badhole_flagging,
     den_correction,
     neu_correction,
+    reconstruct_badhole_dtc,
+    reconstruct_badhole_dts,
     reconstruct_badhole_nd,
     reconstruct_badhole_rhob,
+    resolve_badhole_dtc_mask,
+    resolve_badhole_dts_mask,
     resolve_badhole_nphi_mask,
 )
 
@@ -900,3 +905,286 @@ def test_workspace_litho_poro_joint_nd_eliminates_false_clay_bias_in_severe_wash
     b_all = r_lith_all.json()
     assert b_all["badhole_nphi_summary"]["source"] == "inline"
     assert b_all["badhole_nphi_summary"]["reconstructed_count"] == 11
+
+
+# ---------------------------------------------------------------------------
+# 3. DTC & DTS reconstruction, metric sonic units, cascade, and edge guards
+# ---------------------------------------------------------------------------
+
+
+def test_reconstruct_badhole_rhob_handles_metric_us_per_m_dtc():
+    w = _make_synthetic_well()
+    dtc_metric = w["dtc"] * 3.28084  # us/ft -> us/m (~220..420 us/m)
+
+    rhob_corr, _, flag, summary = reconstruct_badhole_rhob(
+        rhob=w["rhob_meas"],
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        dtc=dtc_metric,
+        method="gardner",
+    )
+    assert summary["method_used"] == "gardner"
+    assert summary["gardner_calibrated"] is True
+    assert summary["reconstructed_count"] == 8
+    assert float(np.mean(np.abs(rhob_corr[25:33] - w["rhob_true"][25:33]))) < 0.10
+
+
+def test_reconstruct_badhole_dtc_cycle_skip_faust_and_coal_protection():
+    w = _make_synthetic_well()
+    dtc_meas = w["dtc"].copy()
+    # Mild DRHO-only badhole at 12..14 where DTC is still valid (must NOT be overwritten in sonic_qc)
+    bh = w["badhole"].copy()
+    bh[12:15] = True
+    # Cycle skip & mud arrival inside badhole (26..29) + isolated gauge-hole cycle skip at 42
+    dtc_meas[26:30] = 195.0
+    dtc_meas[42] = 175.0
+    # Coal seam genuinely has slow DTC (125 us/ft) and must stay protected
+    dtc_meas[55:59] = 125.0
+
+    active_mask, cs_mask = resolve_badhole_dtc_mask(
+        dtc=dtc_meas,
+        badhole_mask=bh,
+        coal_mask=w["coal"],
+        rhob=w["rhob_meas"],
+        dcali=w["dcali"],
+        scope="sonic_qc",
+    )
+    assert np.all(active_mask[26:30])
+    assert active_mask[42]
+    assert not np.any(active_mask[12:15])  # Mild DRHO-only badhole untouched!
+    assert not np.any(active_mask[55:59])  # Coal protected!
+    assert cs_mask.sum() >= 5
+
+    dtc_corr, dtc_syn, flag, summary = reconstruct_badhole_dtc(
+        dtc=dtc_meas,
+        badhole_mask=bh,
+        coal_mask=w["coal"],
+        gr=w["gr"],
+        vsh_gr=w["vsh"],
+        rt=w["rt"],
+        rhob=w["rhob_meas"],
+        depth=w["depth"],
+        dcali=w["dcali"],
+        scope="sonic_qc",
+        method="auto",
+    )
+    assert summary["enabled"] is True
+    assert summary["reconstructed_count"] >= 5
+    assert np.all(flag[26:30] == 1.0)
+    assert flag[42] == 1.0
+    assert np.all(flag[12:15] == 0.0)
+    assert np.all(flag[55:59] == 0.0)
+    np.testing.assert_allclose(dtc_corr[55:59], 125.0)
+    assert float(np.mean(np.abs(dtc_corr[26:30] - w["dtc"][26:30]))) < 10.0
+
+    # Faust mode with elevated RT inside repaired zone emits HC guardrail warning
+    rt_hc = w["rt"].copy()
+    rt_hc[26:30] = 120.0
+    _, _, _, f_summary = reconstruct_badhole_dtc(
+        dtc=dtc_meas,
+        badhole_mask=bh,
+        coal_mask=w["coal"],
+        rt=rt_hc,
+        depth=w["depth"],
+        dcali=w["dcali"],
+        scope="sonic_qc",
+        method="faust",
+    )
+    assert f_summary["method_used"] == "faust"
+    assert f_summary["hc_risk_count"] > 0
+    assert any("RT-driven" in msg for msg in f_summary["warnings"])
+
+
+def test_reconstruct_badhole_dts_castagna_and_vp_vs_bounds():
+    w = _make_synthetic_well()
+    # Realistic wet Castagna shear slowness (Vp/Vs ~ 1.7 - 2.0)
+    vp_ms = 304800.0 / w["dtc"]
+    vs_true_ms = 0.8042 * vp_ms - 855.9
+    dts_true = 304800.0 / vs_true_ms
+
+    dts_meas = dts_true.copy()
+    # Inject badhole dipole washout blowout (25..32) + unphysical Vp/Vs < 1.42 at index 40
+    dts_meas[25:33] = 420.0
+    dts_meas[40] = w["dtc"][40] * 1.15  # unphysical negative Poisson's ratio
+
+    active_dts, vp_vs_bad = resolve_badhole_dts_mask(
+        dts=dts_meas,
+        dtc=w["dtc"],
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        dcali=w["dcali"],
+        scope="sonic_qc",
+    )
+    assert np.all(active_dts[25:33])
+    assert active_dts[40]
+    assert vp_vs_bad[40]
+    assert not np.any(active_dts[55:59])  # Coal protected
+
+    dts_corr, dts_syn, flag, summary = reconstruct_badhole_dts(
+        dts=dts_meas,
+        dtc=w["dtc"],
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        rhob=w["rhob_true"],
+        gr=w["gr"],
+        vsh_gr=w["vsh"],
+        rt=w["rt"],
+        depth=w["depth"],
+        dcali=w["dcali"],
+        scope="sonic_qc",
+        method="castagna",
+    )
+    assert summary["enabled"] is True
+    assert summary["method_used"] == "castagna"
+    assert summary["castagna_calibrated"] is True
+    assert summary["vp_vs_fixed_count"] >= 1
+    assert np.all(flag[25:33] == 1.0)
+    assert flag[40] == 1.0
+    # Verify physical Vp/Vs bounds on all repaired samples
+    repaired_idx = flag >= 0.5
+    vp_vs_after = dts_corr[repaired_idx] / w["dtc"][repaired_idx]
+    assert np.all((vp_vs_after >= 1.419) & (vp_vs_after <= 3.001))
+    assert float(np.mean(np.abs(dts_corr[25:33] - dts_true[25:33]))) < 10.0
+
+
+def test_reconstruct_badhole_nd_three_stage_dtc_rhob_dts_cascade():
+    w = _make_synthetic_well()
+    vp_ms = 304800.0 / w["dtc"]
+    dts_true = 304800.0 / (0.8042 * vp_ms - 855.9)
+
+    dtc_meas = w["dtc"].copy()
+    dtc_meas[26:30] = 195.0  # Badhole cycle skip / mud arrival
+    nphi_meas = w["nphi"].copy()
+    nphi_meas[25:33] = 0.54  # Severe washout NPHI inflation
+    dts_meas = dts_true.copy()
+    dts_meas[25:33] = 430.0  # Washout DTS blowout
+
+    res = reconstruct_badhole_nd(
+        rhob=w["rhob_meas"],
+        nphi=nphi_meas,
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        vsh_gr=w["vsh"],
+        gr=w["gr"],
+        dtc=dtc_meas,
+        dts=dts_meas,
+        rt=w["rt"],
+        depth=w["depth"],
+        dcali=w["dcali"],
+        method="auto",
+        nphi_scope="severe_only",
+        dtc_scope="sonic_qc",
+        dts_scope="sonic_qc",
+        feather_pts=1,
+    )
+    assert res["dtc_summary"]["enabled"] is True
+    assert res["dts_summary"]["enabled"] is True
+    assert res["dtc_summary"]["reconstructed_count"] >= 4
+    assert res["dts_summary"]["reconstructed_count"] >= 8
+    # Because Stage 1 repaired DTC before Stage 2, RHOB and NPHI recovery remain accurate
+    assert float(np.mean(np.abs(res["rhob_corr"][25:33] - w["rhob_true"][25:33]))) < 0.08
+    assert float(np.mean(np.abs(res["nphi_corr"][25:33] - w["nphi"][25:33]))) < 0.05
+    assert float(np.mean(np.abs(res["dts_corr"][25:33] - dts_true[25:33]))) < 15.0
+    assert res["joint_summary"]["dtc_enabled"] is True
+    assert res["joint_summary"]["dts_enabled"] is True
+
+
+def test_badhole_flagging_buffer_and_bridge_gap():
+    n = 40
+    df = pd.DataFrame(
+        {
+            "DEPTH": np.linspace(1000.0, 1020.0, n),
+            "CALI": np.full(n, 8.5),
+            "BS": np.full(n, 8.5),
+            "RHOB": np.full(n, 2.45),
+            "NPHI": np.full(n, 0.18),
+        }
+    )
+    # Two washouts separated by a 2-sample gap (indices 10..12 and 15..17; gap = 13, 14)
+    df.loc[10:12, "CALI"] = 13.0
+    df.loc[15:17, "CALI"] = 13.0
+
+    base = badhole_flagging(df, thold=2.0, auto_bitsize=False, buffer_pts=0, bridge_gap=0)
+    assert int(base["BADHOLE"].sum()) == 6
+    assert base.loc[13, "BADHOLE"] == 0 and base.loc[14, "BADHOLE"] == 0
+
+    bridged = badhole_flagging(df, thold=2.0, auto_bitsize=False, buffer_pts=1, bridge_gap=2)
+    # Gap (13, 14) bridged + 1-sample shoulders at 9 and 18 -> 10 samples total (9..18)
+    assert np.all(bridged.loc[9:18, "BADHOLE"].to_numpy() == 1)
+    assert int(bridged["BADHOLE"].sum()) == 10
+
+
+def test_workspace_endpoint_dtc_dts_cascade_and_sonic_porosity(patched_well_client):
+    client, state, w = patched_well_client
+    root = "/quick_pp/workspace/projects/1/wells/W1"
+    vp_ms = 304800.0 / w["dtc"]
+    dts_true = 304800.0 / (0.8042 * vp_ms - 855.9)
+    dtc_meas = w["dtc"].copy()
+    dtc_meas[26:30] = 195.0
+    dts_meas = dts_true.copy()
+    dts_meas[25:33] = 430.0
+    nphi_meas = w["nphi"].copy()
+    nphi_meas[25:33] = 0.54
+
+    state["df"]["DTC"] = dtc_meas
+    state["df"]["DTS"] = dts_meas
+    state["df"]["NPHI"] = nphi_meas
+    state["df"]["COAL_FLAG"] = w["coal"].astype(float)
+
+    r = client.post(
+        f"{root}/badhole_nd_reconstruct",
+        json={
+            "method": "auto",
+            "nphi_scope": "severe_only",
+            "dtc_scope": "sonic_qc",
+            "dtc_method": "auto",
+            "dts_scope": "sonic_qc",
+            "dts_method": "castagna",
+            "feather_pts": 1,
+            "enable_coal_flagging": True,
+            "save": True,
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["dtc_reconstruct_summary"]["enabled"] is True
+    assert body["dts_reconstruct_summary"]["enabled"] is True
+    assert "DTC_CORR" in body["data"]
+    assert "DTC_SYN" in body["data"]
+    assert "DTS_CORR" in body["data"]
+    assert "DTS_SYN" in body["data"]
+    assert "DTC_CORR" in state["df"].columns
+    assert "DTS_CORR" in state["df"].columns
+
+    # Downstream sonic porosity in reconstruct mode consumes DTC_CORR instead of raw cycle-skipped DTC
+    r_lith = client.post(
+        f"{root}/lithology",
+        json={
+            "model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "use_qaqc_rhob_recon": True,
+            "enable_coal_flagging": True,
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": True,
+        },
+    )
+    assert r_lith.status_code == 200, r_lith.text
+    r_poro = client.post(
+        f"{root}/porosity",
+        json={
+            "method": "sonic_wyllie",
+            "lithology_model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "use_qaqc_rhob_recon": True,
+            "enable_coal_flagging": True,
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": False,
+        },
+    )
+    assert r_poro.status_code == 200, r_poro.text
+    phit_sonic = np.asarray(r_poro.json()["data"]["PHIT"], dtype=float)[26:30]
+    # Raw DTC=195 us/ft would have yielded PHIT ~ 1.0; repaired DTC_CORR yields realistic porosity < 0.40
+    assert np.all(np.isfinite(phit_sonic))
+    assert float(np.mean(phit_sonic)) < 0.40

@@ -2882,6 +2882,35 @@
 				hovertemplate: 'NPHI_NEU_CORR: %{x:.3f} v/v<extra></extra>'
 			});
 		}
+		// Overlay badhole-reconstructed DTC_CORR on Track 3 when DTC is shown and repaired
+		const dtcCorr = pick('DTC_CORR');
+		const dtcCorrFlag = pick('DTC_CORR_FLAG');
+		if (
+			showDtc &&
+			dtcCorr.some((v) => v !== null) &&
+			dtcCorrFlag.some((v) => v !== null && v >= 0.5)
+		) {
+			const dtcCorrDec = decimateSvg(dtcCorr);
+			const dtcCorrPos = dtcCorrDec.filter((v): v is number => v !== null && v > 0);
+			const dtcCorrIsMetric =
+				dtcCorrPos.length > 0 &&
+				dtcCorrPos.slice().sort((a, b) => a - b)[Math.floor(dtcCorrPos.length / 2)] > 220;
+			const dtcCorrScale = dtcCorrIsMetric ? 3.28084 : 1.0;
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'DTC_CORR',
+				x: dtcCorrDec.map((v) =>
+					v !== null && v > 0 ? 0.45 - ((140 - v / dtcCorrScale) / (140 - 40)) * 0.6 : null
+				),
+				customdata: dtcCorrDec,
+				y: svgDepth,
+				xaxis: 'x3',
+				yaxis: 'y',
+				line: { color: '#9333EA', width: 1.35, dash: '4px,2px' },
+				hovertemplate: `DTC_CORR: %{customdata:.1f} ${dtcCorrIsMetric ? 'µs/m' : 'µs/ft'}<extra></extra>`
+			});
+		}
 
 		// Track 4 (xaxis4): Evaluated Lithology (stacked mineral volumes, 0 -> 1 v/v matrix)
 		const phit = pick('PHIT');
@@ -4301,6 +4330,10 @@
 		'RHOB_SYN',
 		'NPHI_NEU_CORR',
 		'NPHI_SYN',
+		'DTC_CORR',
+		'DTC_SYN',
+		'DTS_CORR',
+		'DTS_SYN',
 		'PHIT',
 		'PHIE',
 		'PHIT_SAND',

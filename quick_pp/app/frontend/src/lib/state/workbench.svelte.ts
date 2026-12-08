@@ -84,6 +84,9 @@ export type BadholeTreatmentMode = 'reconstruct' | 'interpolate' | 'ignore' | 'n
 export type BadholeRhobReconstructMethod = 'auto' | 'multivariate' | 'gardner' | 'den_correction';
 export type BadholeNphiScope = 'severe_only' | 'all_badhole' | 'rhob_only';
 export type BadholeNphiReconstructMethod = 'auto' | 'multivariate' | 'sonic_vsh' | 'neu_from_rhob';
+export type BadholeSonicScope = 'off' | 'sonic_qc' | 'all_badhole';
+export type BadholeDtcReconstructMethod = 'auto' | 'multivariate' | 'faust' | 'despike';
+export type BadholeDtsReconstructMethod = 'auto' | 'multivariate' | 'castagna';
 
 export interface BadholeRhobReconstructParams {
 	method: BadholeRhobReconstructMethod;
@@ -100,6 +103,14 @@ export interface BadholeRhobReconstructParams {
 	nphiDcaliThreshold: number;
 	nphiMaxThreshold: number;
 	useEnvCorrInMild: boolean;
+	dtcScope: BadholeSonicScope;
+	dtcMethod: BadholeDtcReconstructMethod;
+	dtcDcaliThreshold: number;
+	dtsScope: BadholeSonicScope;
+	dtsMethod: BadholeDtsReconstructMethod;
+	dtsDcaliThreshold: number;
+	featherPts: number;
+	excludeHcFromCalibration: boolean;
 }
 
 export interface BadholeFlaggingParams {
@@ -120,6 +131,8 @@ export interface BadholeFlaggingParams {
 	rhobTrendFactor: number;
 	caliSpikeThreshold: number;
 	caliDerivThreshold: number;
+	bufferPts: number;
+	bridgeGap: number;
 }
 
 export interface LithoEndpointParams {
@@ -1030,10 +1043,10 @@ class WorkbenchState {
 	hcQcShowFluidProps = $state<boolean>(false);
 	hcQcSummaryTab = $state<HcQcSummaryTab>('curves');
 
-	/** Controls for the 'rhob-recon-qc' Badhole RHOB/NPHI Reconstruction QC view. */
+	/** Controls for the 'rhob-recon-qc' Badhole RHOB/NPHI/DTC/DTS Reconstruction QC view. */
 	rhobReconQcViewMode = $state<RhobReconQcViewMode>('depth');
 	rhobReconQcImpactTrack = $state<RhobReconQcImpactTrack>('phit');
-	rhobReconQcCurve = $state<'rhob' | 'nphi'>('rhob');
+	rhobReconQcCurve = $state<'rhob' | 'nphi' | 'dtc' | 'dts'>('rhob');
 	badholeRhobLastMeta = $state<{
 		wellId: string | null;
 		methodUsed: string;
@@ -1042,6 +1055,12 @@ class WorkbenchState {
 		nphiMethodUsed?: string;
 		nphiPredictorsUsed?: string[];
 		nphiScope?: BadholeNphiScope;
+		dtcMethodUsed?: string;
+		dtcPredictorsUsed?: string[];
+		dtcScope?: BadholeSonicScope;
+		dtsMethodUsed?: string;
+		dtsPredictorsUsed?: string[];
+		dtsScope?: BadholeSonicScope;
 		jointMultivariate?: boolean;
 	} | null>(null);
 
@@ -1354,7 +1373,9 @@ class WorkbenchState {
 		rugosityWindow: 21,
 		rhobTrendFactor: 0.05,
 		caliSpikeThreshold: 0.5,
-		caliDerivThreshold: 0.0
+		caliDerivThreshold: 0.0,
+		bufferPts: 0,
+		bridgeGap: 0
 	});
 
 	badholeRhobParams = $state<BadholeRhobReconstructParams>({
@@ -1371,7 +1392,15 @@ class WorkbenchState {
 		nphiMethod: null,
 		nphiDcaliThreshold: 3.5,
 		nphiMaxThreshold: 0.45,
-		useEnvCorrInMild: true
+		useEnvCorrInMild: true,
+		dtcScope: 'off',
+		dtcMethod: 'auto',
+		dtcDcaliThreshold: 4.5,
+		dtsScope: 'off',
+		dtsMethod: 'auto',
+		dtsDcaliThreshold: 2.5,
+		featherPts: 0,
+		excludeHcFromCalibration: false
 	});
 
 	saturationParams = $state<SaturationModelParams>({

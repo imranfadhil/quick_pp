@@ -2473,6 +2473,18 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
         ge=0.0,
         description="Depth-normalized |d(CALI)/d(DEPTH)| rugosity threshold (in/depth-unit); 0 disables",
     )
+    buffer_pts: int = Field(
+        0,
+        ge=0,
+        le=10,
+        description="Optional shoulder dilation (samples on each side of flagged washout)",
+    )
+    bridge_gap: int = Field(
+        0,
+        ge=0,
+        le=10,
+        description="Optional maximum unflagged sample gap to bridge between adjacent washouts",
+    )
 
     @field_validator("cali_deriv_threshold", mode="before")
     @classmethod
@@ -2881,6 +2893,52 @@ class WorkspaceBadholeRhobReconstructRequest(
     use_env_corr_in_mild: bool = Field(
         True,
         description="Use NPHI_ENV_CORR on mild badhole intervals when nphi_scope == 'severe_only'",
+    )
+    dtc_scope: Literal["off", "sonic_qc", "all_badhole"] = Field(
+        "off",
+        description=(
+            "Optional compressional sonic (DTC) badhole repair scope: 'off' (default), "
+            "'sonic_qc' (cycle skips, mud arrivals, out-of-bounds, badhole dropouts, severe washout), "
+            "or 'all_badhole'."
+        ),
+    )
+    dtc_method: Literal["auto", "multivariate", "faust", "despike"] = Field(
+        "auto",
+        description="DTC reconstruction method: 'auto', 'multivariate', 'faust', or 'despike'",
+    )
+    dtc_dcali_threshold: float = Field(
+        4.5,
+        ge=0.5,
+        le=12.0,
+        description="Differential caliper threshold (in) for severe-washout DTC anomaly repair",
+    )
+    dts_scope: Literal["off", "sonic_qc", "all_badhole"] = Field(
+        "off",
+        description=(
+            "Optional dipole shear sonic (DTS) badhole repair scope: 'off' (default), "
+            "'sonic_qc' (unphysical Vp/Vs, spikes, out-of-bounds, washout DCALI >= threshold), "
+            "or 'all_badhole'."
+        ),
+    )
+    dts_method: Literal["auto", "multivariate", "castagna"] = Field(
+        "auto",
+        description="DTS reconstruction method: 'auto', 'multivariate', or 'castagna'",
+    )
+    dts_dcali_threshold: float = Field(
+        2.5,
+        ge=0.5,
+        le=12.0,
+        description="Differential caliper threshold (in) for washout DTS repair",
+    )
+    feather_pts: int = Field(
+        0,
+        ge=0,
+        le=3,
+        description="Optional cosine edge feathering samples (0-3) outside washout splice boundaries",
+    )
+    exclude_hc_from_calibration: bool = Field(
+        False,
+        description="Exclude HC_FLAG intervals from good-hole Ridge/Gardner/Faust calibration",
     )
 
 
@@ -6392,6 +6450,14 @@ def _prepare_badhole_reconstructed_nd(
     include_nphi: bool = False,
     ridge_alpha: float = 1.0,
     use_existing_qaqc: bool = True,
+    dtc_scope: str = "off",
+    dtc_method: str = "auto",
+    dtc_dcali_threshold: float = 4.5,
+    dts_scope: str = "off",
+    dts_method: str = "auto",
+    dts_dcali_threshold: float = 2.5,
+    feather_pts: int = 0,
+    exclude_hc_from_calibration: bool = False,
 ) -> Dict[str, Any]:
     """Prepare badhole-reconstructed RHOB and NPHI curves and joint QC summaries.
 
@@ -6774,6 +6840,25 @@ def _prepare_badhole_reconstructed_nd(
         if dtc_col is not None
         else None
     )
+    dts_col = next((c for c in ("DTS", "DTSM", "DT4S", "DTSH") if c in df.columns), None)
+    dts_arr = (
+        pd.to_numeric(df[dts_col], errors="coerce").to_numpy(dtype=float)
+        if dts_col is not None
+        else None
+    )
+    dtc_conf_col = next(
+        (c for c in ("DTC_QC_CONF", "DT_QC_CONF") if c in df.columns), None
+    )
+    dtc_conf_arr = (
+        pd.to_numeric(df[dtc_conf_col], errors="coerce").to_numpy(dtype=float)
+        if dtc_conf_col is not None
+        else None
+    )
+    dts_conf_arr = (
+        pd.to_numeric(df["DTS_QC_CONF"], errors="coerce").to_numpy(dtype=float)
+        if "DTS_QC_CONF" in df.columns
+        else None
+    )
     rt_col = next(
         (
             c
@@ -6856,16 +6941,31 @@ def _prepare_badhole_reconstructed_nd(
         rho_water=rho_w,
         dt_ma=dt_ma_val,
         dt_fl=dt_fl_val,
+        dts=dts_arr,
+        dtc_qc_conf=dtc_conf_arr,
+        dts_qc_conf=dts_conf_arr,
+        dtc_scope=dtc_scope,
+        dtc_method=dtc_method,
+        dtc_dcali_threshold=dtc_dcali_threshold,
+        dts_scope=dts_scope,
+        dts_method=dts_method,
+        dts_dcali_threshold=dts_dcali_threshold,
+        feather_pts=int(feather_pts),
+        exclude_hc_from_calibration=bool(exclude_hc_from_calibration),
     )
 
     rhob_summary = nd_res["rhob_summary"]
     nphi_summary = nd_res["nphi_summary"]
+    dtc_summary = nd_res["dtc_summary"]
+    dts_summary = nd_res["dts_summary"]
     joint_summary = nd_res["joint_summary"]
     rhob_summary["source"] = "inline"
     rhob_summary["rho_ma"] = round(rho_ma_val, 4)
     rhob_summary["phin_sh"] = round(phin_sh_val, 4)
     rhob_summary["phid_sh"] = round(phid_sh_val, 4)
     nphi_summary["source"] = "inline"
+    dtc_summary["source"] = "inline"
+    dts_summary["source"] = "inline"
     joint_summary["source"] = "inline"
 
     rhob_corr_s = pd.Series(nd_res["rhob_corr"], index=df.index, dtype=float)
@@ -6874,6 +6974,36 @@ def _prepare_badhole_reconstructed_nd(
     nphi_corr_s = pd.Series(nd_res["nphi_corr"], index=df.index, dtype=float)
     nphi_syn_s = pd.Series(nd_res["nphi_syn"], index=df.index, dtype=float)
     neu_flag_s = pd.Series(nd_res["nphi_flag"], index=df.index, dtype=float)
+    dtc_corr_s = (
+        pd.Series(nd_res["dtc_corr"], index=df.index, dtype=float)
+        if nd_res.get("dtc_corr") is not None
+        else None
+    )
+    dtc_syn_s = (
+        pd.Series(nd_res["dtc_syn"], index=df.index, dtype=float)
+        if nd_res.get("dtc_syn") is not None
+        else None
+    )
+    dtc_flag_s = (
+        pd.Series(nd_res["dtc_flag"], index=df.index, dtype=float)
+        if nd_res.get("dtc_flag") is not None
+        else None
+    )
+    dts_corr_s = (
+        pd.Series(nd_res["dts_corr"], index=df.index, dtype=float)
+        if nd_res.get("dts_corr") is not None
+        else None
+    )
+    dts_syn_s = (
+        pd.Series(nd_res["dts_syn"], index=df.index, dtype=float)
+        if nd_res.get("dts_syn") is not None
+        else None
+    )
+    dts_flag_s = (
+        pd.Series(nd_res["dts_flag"], index=df.index, dtype=float)
+        if nd_res.get("dts_flag") is not None
+        else None
+    )
 
     nphi_mod_mask = neu_flag_s >= 0.5
     if (
@@ -6891,9 +7021,17 @@ def _prepare_badhole_reconstructed_nd(
         "nphi_corr": nphi_corr_s,
         "nphi_syn": nphi_syn_s,
         "neu_flag": neu_flag_s,
+        "dtc_corr": dtc_corr_s,
+        "dtc_syn": dtc_syn_s,
+        "dtc_flag": dtc_flag_s,
+        "dts_corr": dts_corr_s,
+        "dts_syn": dts_syn_s,
+        "dts_flag": dts_flag_s,
         "nphi_modified_mask": nphi_mod_mask,
         "rhob_summary": rhob_summary,
         "nphi_summary": nphi_summary,
+        "dtc_summary": dtc_summary,
+        "dts_summary": dts_summary,
         "joint_summary": joint_summary,
     }
 
@@ -6984,6 +7122,14 @@ def workspace_badhole_rhob_reconstruct(
             include_nphi=bool(req.include_nphi),
             ridge_alpha=float(req.ridge_alpha),
             use_existing_qaqc=False,
+            dtc_scope=req.dtc_scope,
+            dtc_method=req.dtc_method,
+            dtc_dcali_threshold=float(req.dtc_dcali_threshold),
+            dts_scope=req.dts_scope,
+            dts_method=req.dts_method,
+            dts_dcali_threshold=float(req.dts_dcali_threshold),
+            feather_pts=int(req.feather_pts),
+            exclude_hc_from_calibration=bool(req.exclude_hc_from_calibration),
         )
         rhob_corr_s = nd_res["rhob_corr"]
         rhob_syn_s = nd_res["rhob_syn"]
@@ -6991,11 +7137,21 @@ def workspace_badhole_rhob_reconstruct(
         nphi_corr_s = nd_res["nphi_corr"]
         nphi_syn_s = nd_res["nphi_syn"]
         neu_flag_s = nd_res["neu_flag"]
+        dtc_corr_s = nd_res.get("dtc_corr")
+        dtc_syn_s = nd_res.get("dtc_syn")
+        dtc_flag_s = nd_res.get("dtc_flag")
+        dts_corr_s = nd_res.get("dts_corr")
+        dts_syn_s = nd_res.get("dts_syn")
+        dts_flag_s = nd_res.get("dts_flag")
         summary = nd_res["rhob_summary"]
         nphi_summary = nd_res["nphi_summary"]
+        dtc_summary = nd_res.get("dtc_summary") or {"enabled": False}
+        dts_summary = nd_res.get("dts_summary") or {"enabled": False}
         joint_summary = nd_res["joint_summary"]
         summary["source"] = "qaqc"
         nphi_summary["source"] = "qaqc"
+        dtc_summary["source"] = "qaqc"
+        dts_summary["source"] = "qaqc"
         joint_summary["source"] = "qaqc"
 
         out_cols: Dict[str, Any] = {
@@ -7012,6 +7168,18 @@ def workspace_badhole_rhob_reconstruct(
             out_cols["NEU_CORR_FLAG"] = neu_flag_s
             save_cols.extend(["NPHI_NEU_CORR", "NPHI_SYN", "NEU_CORR_FLAG"])
             valid_save = valid_save | nphi_corr_s.notna() | nphi_syn_s.notna()
+        if dtc_summary.get("enabled") and dtc_corr_s is not None and dtc_syn_s is not None and dtc_flag_s is not None:
+            out_cols["DTC_CORR"] = dtc_corr_s
+            out_cols["DTC_SYN"] = dtc_syn_s
+            out_cols["DTC_CORR_FLAG"] = dtc_flag_s
+            save_cols.extend(["DTC_CORR", "DTC_SYN", "DTC_CORR_FLAG"])
+            valid_save = valid_save | dtc_corr_s.notna() | dtc_syn_s.notna()
+        if dts_summary.get("enabled") and dts_corr_s is not None and dts_syn_s is not None and dts_flag_s is not None:
+            out_cols["DTS_CORR"] = dts_corr_s
+            out_cols["DTS_SYN"] = dts_syn_s
+            out_cols["DTS_CORR_FLAG"] = dts_flag_s
+            save_cols.extend(["DTS_CORR", "DTS_SYN", "DTS_CORR_FLAG"])
+            valid_save = valid_save | dts_corr_s.notna() | dts_syn_s.notna()
 
         out_df = pd.DataFrame(out_cols)
         saved_rows = 0
@@ -7042,6 +7210,20 @@ def workspace_badhole_rhob_reconstruct(
                     "nphi_good_hole_rmse": nphi_summary.get("good_hole_rmse"),
                     "nphi_good_hole_r2": nphi_summary.get("good_hole_r2"),
                     "nphi_reconstructed_count": nphi_summary.get("reconstructed_count"),
+                    "dtc_scope": req.dtc_scope,
+                    "dtc_method": req.dtc_method,
+                    "dtc_method_used": dtc_summary.get("method_used"),
+                    "dtc_good_hole_rmse": dtc_summary.get("good_hole_rmse"),
+                    "dtc_good_hole_r2": dtc_summary.get("good_hole_r2"),
+                    "dtc_reconstructed_count": dtc_summary.get("reconstructed_count"),
+                    "dts_scope": req.dts_scope,
+                    "dts_method": req.dts_method,
+                    "dts_method_used": dts_summary.get("method_used"),
+                    "dts_good_hole_rmse": dts_summary.get("good_hole_rmse"),
+                    "dts_good_hole_r2": dts_summary.get("good_hole_r2"),
+                    "dts_reconstructed_count": dts_summary.get("reconstructed_count"),
+                    "feather_pts": int(req.feather_pts),
+                    "exclude_hc_from_calibration": bool(req.exclude_hc_from_calibration),
                 }
             },
             persist_db=bool(req.save),
@@ -7052,6 +7234,8 @@ def workspace_badhole_rhob_reconstruct(
             "well_name": well_name,
             "reconstruct_summary": summary,
             "nphi_reconstruct_summary": nphi_summary,
+            "dtc_reconstruct_summary": dtc_summary,
+            "dts_reconstruct_summary": dts_summary,
             "joint_summary": joint_summary,
             "saved": req.save,
             "saved_rows": saved_rows,
@@ -7106,6 +7290,8 @@ def workspace_badhole_flagging(
             rhob_trend_factor=float(req.rhob_trend_factor),
             cali_spike_threshold=float(req.cali_spike_threshold),
             cali_deriv_threshold=float(req.cali_deriv_threshold),
+            buffer_pts=int(req.buffer_pts),
+            bridge_gap=int(req.bridge_gap),
         )
         out_cols = ["DEPTH", "BADHOLE", "BADHOLE_BASE"]
         if "BS" in bh_df.columns and bh_df["BS"].notna().any():
@@ -7974,6 +8160,23 @@ def workspace_lithology(
                             df.loc[splice_nphi_bh, nphi_target_col] = nphi_corr_s.loc[
                                 splice_nphi_bh
                             ]
+                if (
+                    bool(req.use_qaqc_rhob_recon)
+                    and "DTC_CORR" in df.columns
+                    and "DTC_CORR_FLAG" in df.columns
+                ):
+                    dtc_c = pd.to_numeric(df["DTC_CORR"], errors="coerce")
+                    dtc_f = pd.to_numeric(df["DTC_CORR_FLAG"], errors="coerce").fillna(0.0)
+                    splice_dtc_bh = (dtc_f >= 0.5) & dtc_c.notna()
+                    if splice_dtc_bh.any():
+                        for dtc_target_col in ("DTC", "DT", "DTCO", "AC"):
+                            if dtc_target_col in df.columns:
+                                df[dtc_target_col] = pd.to_numeric(
+                                    df[dtc_target_col], errors="coerce"
+                                )
+                                df.loc[splice_dtc_bh, dtc_target_col] = dtc_c.loc[
+                                    splice_dtc_bh
+                                ]
             bh_recon_curves = {
                 "RHOB_DEN_CORR": rhob_corr_s,
                 "RHOB_SYN": rhob_syn_s,
@@ -10027,7 +10230,16 @@ def workspace_porosity(
                 dtype=float,
             )
         elif req.method.startswith("sonic_"):
-            dt_col = next((c for c in ("DTC", "DT") if c in df.columns), None)
+            use_dtc_corr = (
+                bh_mode == "reconstruct"
+                and "DTC_CORR" in df.columns
+                and pd.to_numeric(df["DTC_CORR"], errors="coerce").notna().any()
+            )
+            dt_col = (
+                "DTC_CORR"
+                if use_dtc_corr
+                else next((c for c in ("DTC", "DT", "DTCO", "AC") if c in df.columns), None)
+            )
             if dt_col is None:
                 raise ValueError("Sonic porosity requires a DTC or DT curve")
             dt_v = pd.to_numeric(df.loc[valid_mask, dt_col], errors="coerce").to_numpy(
@@ -10408,7 +10620,16 @@ def workspace_porosity(
         vug_curves: List[str] = []
         vug_summary: Optional[Dict[str, Any]] = None
         if lith_model == "carbonate" and req.compute_vug_porosity:
-            dt_vug_col = next((c for c in ("DTC", "DT") if c in df.columns), None)
+            use_dtc_vug_corr = (
+                bh_mode == "reconstruct"
+                and "DTC_CORR" in df.columns
+                and pd.to_numeric(df["DTC_CORR"], errors="coerce").notna().any()
+            )
+            dt_vug_col = (
+                "DTC_CORR"
+                if use_dtc_vug_corr
+                else next((c for c in ("DTC", "DT", "DTCO", "AC") if c in df.columns), None)
+            )
             if dt_vug_col is not None:
                 dt_vug_arr = pd.to_numeric(
                     df.loc[valid_mask, dt_vug_col], errors="coerce"
@@ -12087,10 +12308,18 @@ def workspace_saturation(
             fluid_in_df["TVDSS"] = df["TVDSS"]
 
         for col_name, cands in [
-            ("DTC", ["DTC", "DT", "DTCO", "AC"]),
-            ("DTS", ["DTS", "DTSM", "DT4S", "DTSH"]),
+            ("DTC", ["DTC_CORR", "DTC", "DT", "DTCO", "AC"]),
+            ("DTS", ["DTS_CORR", "DTS", "DTSM", "DT4S", "DTSH"]),
         ]:
-            cand = next((c for c in cands if c in df.columns), None)
+            cand = next(
+                (
+                    c
+                    for c in cands
+                    if c in df.columns
+                    and pd.to_numeric(df[c], errors="coerce").notna().any()
+                ),
+                None,
+            )
             if cand:
                 fluid_in_df[col_name] = pd.to_numeric(df[cand], errors="coerce")
 
@@ -25656,6 +25885,12 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "DEN_CORR_FLAG",
         "NPHI_NEU_CORR",
         "NEU_CORR_FLAG",
+        "DTC_CORR",
+        "DTC_SYN",
+        "DTC_CORR_FLAG",
+        "DTS_CORR",
+        "DTS_SYN",
+        "DTS_CORR_FLAG",
         "CALI_FLAG",
         "DRHO_FLAG",
         "RUGOSITY_FLAG",

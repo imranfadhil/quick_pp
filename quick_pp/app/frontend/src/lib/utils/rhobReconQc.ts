@@ -24,7 +24,7 @@ import {
 
 export type RhobReconQcViewMode = 'depth' | 'parity' | 'residuals' | 'xplot';
 export type RhobReconQcImpactTrack = 'phit' | 'delta';
-export type RhobReconQcCurveMode = 'rhob' | 'nphi';
+export type RhobReconQcCurveMode = 'rhob' | 'nphi' | 'dtc' | 'dts';
 
 export interface RhobReconQcParamsInput {
 	method: string;
@@ -33,6 +33,12 @@ export interface RhobReconQcParamsInput {
 	nphiMethodUsed?: string;
 	nphiPredictorsUsed?: string[];
 	nphiScope?: string;
+	dtcMethodUsed?: string;
+	dtcPredictorsUsed?: string[];
+	dtcScope?: string;
+	dtsMethodUsed?: string;
+	dtsPredictorsUsed?: string[];
+	dtsScope?: string;
 	rhoMa: number;
 	rhoFl: number;
 	drySandPoint?: [number, number];
@@ -97,6 +103,25 @@ export interface RhobReconQcSummary {
 	nphiGoodHoleBias: number | null;
 	meanDnphi: number | null;
 	vshDnVsGrMedianAbs: number | null;
+	hasDtcReconstructed: boolean;
+	hasDtcSynthetic: boolean;
+	dtcMethodUsed: string | null;
+	dtcReconstructedCount: number;
+	dtcGoodHoleRmse: number | null;
+	dtcGoodHoleR2: number | null;
+	dtcGoodHoleCcc: number | null;
+	meanDdtc: number | null;
+	dtcUnit: string;
+	hasDtsReconstructed: boolean;
+	hasDtsSynthetic: boolean;
+	dtsMethodUsed: string | null;
+	dtsReconstructedCount: number;
+	dtsGoodHoleRmse: number | null;
+	dtsGoodHoleR2: number | null;
+	dtsGoodHoleCcc: number | null;
+	meanDdts: number | null;
+	dtsUnit: string;
+	vpVsInvalidAfterCount: number;
 	assertions: RhobReconQcAssertion[];
 	passCount: number;
 	warnCount: number;
@@ -238,6 +263,16 @@ export function computeRhobReconQcSummary(
 	const nphiCorr = curves['NPHI_NEU_CORR'];
 	const nphiSyn = curves['NPHI_SYN'];
 	const neuFlag = curves['NEU_CORR_FLAG'];
+	const dtcRawInfo = firstCurve(curves, ['DTC', 'DT', 'DTCO', 'AC']);
+	const dtcRaw = dtcRawInfo?.values ?? [];
+	const dtcCorr = curves['DTC_CORR'];
+	const dtcSyn = curves['DTC_SYN'];
+	const dtcFlag = curves['DTC_CORR_FLAG'];
+	const dtsRawInfo = firstCurve(curves, ['DTS', 'DTSM', 'DT4S', 'DTSH']);
+	const dtsRaw = dtsRawInfo?.values ?? [];
+	const dtsCorr = curves['DTS_CORR'];
+	const dtsSyn = curves['DTS_SYN'];
+	const dtsFlag = curves['DTS_CORR_FLAG'];
 	const vshGrCurve = curves['VSH_GR'];
 	const badhole =
 		curves['BADHOLE'] ?? curves['BAD_HOLE'] ?? curves['BAD_HOLE_FLAG'] ?? [];
@@ -259,6 +294,14 @@ export function computeRhobReconQcSummary(
 		nphiCorr && nphiCorr.some((v) => isNum(v)) && neuFlag && neuFlag.some((v) => isNum(v) && v >= 0.5)
 	);
 	const hasNphiSynthetic = Boolean(nphiSyn && nphiSyn.some((v) => isNum(v)));
+	const hasDtcReconstructed = Boolean(
+		dtcCorr && dtcCorr.some((v) => isNum(v)) && dtcFlag && dtcFlag.some((v) => isNum(v) && v >= 0.5)
+	);
+	const hasDtcSynthetic = Boolean(dtcSyn && dtcSyn.some((v) => isNum(v)));
+	const hasDtsReconstructed = Boolean(
+		dtsCorr && dtsCorr.some((v) => isNum(v)) && dtsFlag && dtsFlag.some((v) => isNum(v) && v >= 0.5)
+	);
+	const hasDtsSynthetic = Boolean(dtsSyn && dtsSyn.some((v) => isNum(v)));
 
 	let totalSamples = 0;
 	let badholeCount = 0;
@@ -508,6 +551,115 @@ export function computeRhobReconQcSummary(
 		dnphiVals.length > 0 ? dnphiVals.reduce((a, b) => a + b, 0) / dnphiVals.length : null;
 	const vshDnVsGrMedianAbs = percentile(vshDiffAbsVals, 50);
 
+	// DTC & DTS good-hole blind validation and physical Vp/Vs check
+	const dtcPosVals = indices.map((i) => dtcRaw[i]).filter((v): v is number => isNum(v) && v > 0);
+	const dtcIsMetric = (percentile(dtcPosVals, 50) ?? 0) > 220;
+	const dtcUnit = dtcIsMetric ? 'us/m' : 'us/ft';
+	const dtcScale = dtcIsMetric ? 3.28084 : 1.0;
+	const dtsPosVals = indices.map((i) => dtsRaw[i]).filter((v): v is number => isNum(v) && v > 0);
+	const dtsIsMetric = (percentile(dtsPosVals, 50) ?? 0) > 450;
+	const dtsUnit = dtsIsMetric ? 'us/m' : 'us/ft';
+	const dtsScale = dtsIsMetric ? 3.28084 : 1.0;
+
+	let dtcReconstructedCount = 0;
+	const dtcGhErrs: number[] = [];
+	const dtcGhTrues: number[] = [];
+	const ddtcVals: number[] = [];
+	let dtsReconstructedCount = 0;
+	const dtsGhErrs: number[] = [];
+	const dtsGhTrues: number[] = [];
+	const ddtsVals: number[] = [];
+	let vpVsInvalidAfterCount = 0;
+
+	for (const idx of indices) {
+		const isBh = isNum(badhole[idx]) && badhole[idx]! >= 0.5;
+		const isCoal = isNum(coal[idx]) && coal[idx]! >= 0.5;
+		const cRaw = dtcRaw[idx];
+		const cCorr = dtcCorr?.[idx];
+		const cSyn = dtcSyn?.[idx];
+		const cFlg = isNum(dtcFlag?.[idx]) && dtcFlag![idx]! >= 0.5;
+		if (cFlg && isNum(cCorr)) {
+			dtcReconstructedCount++;
+			if (isNum(cRaw)) ddtcVals.push(cCorr - cRaw);
+		}
+		if (
+			!isBh &&
+			!isCoal &&
+			!cFlg &&
+			isNum(cRaw) &&
+			cRaw >= 35 * dtcScale &&
+			cRaw <= 220 * dtcScale &&
+			isNum(cSyn)
+		) {
+			dtcGhErrs.push(cSyn - cRaw);
+			dtcGhTrues.push(cRaw);
+		}
+
+		const sRaw = dtsRaw[idx];
+		const sCorr = dtsCorr?.[idx];
+		const sSyn = dtsSyn?.[idx];
+		const sFlg = isNum(dtsFlag?.[idx]) && dtsFlag![idx]! >= 0.5;
+		if (sFlg && isNum(sCorr)) {
+			dtsReconstructedCount++;
+			if (isNum(sRaw)) ddtsVals.push(sCorr - sRaw);
+			const cEff = isNum(cCorr) ? cCorr : cRaw;
+			if (isNum(cEff) && cEff > 0) {
+				const vpVs = (sCorr / dtsScale) / (cEff / dtcScale);
+				if (vpVs < 1.41 || vpVs > 3.05) vpVsInvalidAfterCount++;
+			}
+		}
+		if (
+			!isBh &&
+			!isCoal &&
+			!sFlg &&
+			isNum(sRaw) &&
+			sRaw >= 65 * dtsScale &&
+			sRaw <= 600 * dtsScale &&
+			isNum(sSyn)
+		) {
+			dtsGhErrs.push(sSyn - sRaw);
+			dtsGhTrues.push(sRaw);
+		}
+	}
+
+	let dtcGoodHoleRmse: number | null = null;
+	let dtcGoodHoleR2: number | null = null;
+	let dtcGoodHoleCcc: number | null = null;
+	if (dtcGhErrs.length > 0) {
+		dtcGoodHoleRmse = Math.sqrt(
+			dtcGhErrs.reduce((acc, e) => acc + e * e, 0) / dtcGhErrs.length
+		);
+		if (dtcGhErrs.length > 1) {
+			const agC = computeAgreementStats(
+				dtcGhTrues,
+				dtcGhTrues.map((y, i) => y + dtcGhErrs[i])
+			);
+			dtcGoodHoleR2 = agC.r2;
+			dtcGoodHoleCcc = agC.ccc;
+		}
+	}
+	const meanDdtc =
+		ddtcVals.length > 0 ? ddtcVals.reduce((a, b) => a + b, 0) / ddtcVals.length : null;
+
+	let dtsGoodHoleRmse: number | null = null;
+	let dtsGoodHoleR2: number | null = null;
+	let dtsGoodHoleCcc: number | null = null;
+	if (dtsGhErrs.length > 0) {
+		dtsGoodHoleRmse = Math.sqrt(
+			dtsGhErrs.reduce((acc, e) => acc + e * e, 0) / dtsGhErrs.length
+		);
+		if (dtsGhErrs.length > 1) {
+			const agS = computeAgreementStats(
+				dtsGhTrues,
+				dtsGhTrues.map((y, i) => y + dtsGhErrs[i])
+			);
+			dtsGoodHoleR2 = agS.r2;
+			dtsGoodHoleCcc = agS.ccc;
+		}
+	}
+	const meanDdts =
+		ddtsVals.length > 0 ? ddtsVals.reduce((a, b) => a + b, 0) / ddtsVals.length : null;
+
 	// Physical QC assertions
 	const assertions: RhobReconQcAssertion[] = [];
 	if (hasSynthetic && goodHoleRmse !== null) {
@@ -592,6 +744,35 @@ export function computeRhobReconQcSummary(
 			detail: `Median |VSH_DN − VSH_GR| = ${vshDnVsGrMedianAbs.toFixed(2)} across ${vshDiffAbsVals.length} repaired badhole pts (target ≤ 0.12).`
 		});
 	}
+	if (hasDtcSynthetic && dtcGoodHoleRmse !== null) {
+		const rmseUsft = dtcGoodHoleRmse / dtcScale;
+		assertions.push({
+			id: 'dtc_gh_fidelity',
+			label: 'DTC Good-Hole Fidelity',
+			status: rmseUsft <= 6 ? 'pass' : rmseUsft <= 12 ? 'warn' : 'fail',
+			detail: `DTC_SYN vs measured DTC RMSE = ${dtcGoodHoleRmse.toFixed(1)} ${dtcUnit}${dtcGoodHoleR2 !== null ? ` (R²₁:₁ = ${dtcGoodHoleR2.toFixed(2)}${dtcGoodHoleCcc !== null ? `, CCC = ${dtcGoodHoleCcc.toFixed(2)}` : ''})` : ''} across ${dtcGhErrs.length} gauge-hole pts.`
+		});
+	}
+	if (hasDtsSynthetic && dtsGoodHoleRmse !== null) {
+		const rmseUsft = dtsGoodHoleRmse / dtsScale;
+		assertions.push({
+			id: 'dts_gh_fidelity',
+			label: 'DTS Good-Hole Fidelity',
+			status: rmseUsft <= 12 ? 'pass' : rmseUsft <= 22 ? 'warn' : 'fail',
+			detail: `DTS_SYN vs measured DTS RMSE = ${dtsGoodHoleRmse.toFixed(1)} ${dtsUnit}${dtsGoodHoleR2 !== null ? ` (R²₁:₁ = ${dtsGoodHoleR2.toFixed(2)}${dtsGoodHoleCcc !== null ? `, CCC = ${dtsGoodHoleCcc.toFixed(2)}` : ''})` : ''} across ${dtsGhErrs.length} gauge-hole pts.`
+		});
+	}
+	if (hasDtsReconstructed) {
+		assertions.push({
+			id: 'dts_vpvs_bounds',
+			label: 'DTS Physical Vp/Vs Bounds',
+			status: vpVsInvalidAfterCount === 0 ? 'pass' : 'fail',
+			detail:
+				vpVsInvalidAfterCount === 0
+					? `All ${dtsReconstructedCount} repaired DTS sample(s) satisfy 1.42 ≤ Vp/Vs ≤ 3.0 (positive Poisson's ratio).`
+					: `${vpVsInvalidAfterCount} repaired DTS sample(s) violate physical Vp/Vs bounds.`
+		});
+	}
 
 	const passCount = assertions.filter((a) => a.status === 'pass').length;
 	const warnCount = assertions.filter((a) => a.status === 'warn').length;
@@ -636,6 +817,25 @@ export function computeRhobReconQcSummary(
 		nphiGoodHoleBias,
 		meanDnphi,
 		vshDnVsGrMedianAbs,
+		hasDtcReconstructed,
+		hasDtcSynthetic,
+		dtcMethodUsed: params.dtcMethodUsed ?? null,
+		dtcReconstructedCount,
+		dtcGoodHoleRmse,
+		dtcGoodHoleR2,
+		dtcGoodHoleCcc,
+		meanDdtc,
+		dtcUnit,
+		hasDtsReconstructed,
+		hasDtsSynthetic,
+		dtsMethodUsed: params.dtsMethodUsed ?? null,
+		dtsReconstructedCount,
+		dtsGoodHoleRmse,
+		dtsGoodHoleR2,
+		dtsGoodHoleCcc,
+		meanDdts,
+		dtsUnit,
+		vpVsInvalidAfterCount,
 		assertions,
 		passCount,
 		warnCount,
@@ -694,6 +894,15 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	const dcali = curves['DCALI'];
 	const grInfo = firstCurve(curves, ['CGR', 'GR_ENV_CORR', 'GR', 'SGR', 'GAMMA']);
 	const dtcInfo = firstCurve(curves, ['DTC', 'DT', 'DTCO', 'AC']);
+	const dtcRaw = dtcInfo?.values ?? [];
+	const dtcCorr = curves['DTC_CORR'];
+	const dtcSyn = curves['DTC_SYN'];
+	const dtcFlag = curves['DTC_CORR_FLAG'];
+	const dtsInfo = firstCurve(curves, ['DTS', 'DTSM', 'DT4S', 'DTSH']);
+	const dtsRaw = dtsInfo?.values ?? [];
+	const dtsCorr = curves['DTS_CORR'];
+	const dtsSyn = curves['DTS_SYN'];
+	const dtsFlag = curves['DTS_CORR_FLAG'];
 	const nphiInfo = nphiRawInfo ?? firstCurve(curves, ['NPHI_ENV_CORR', 'NPHI']);
 	const rhomCurve = curves['RHOM'];
 	const rhoFlCurve = curves['RHO_FL'];
@@ -710,11 +919,37 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	const isCoalArr = indices.map((i) => isNum(coal[i]) && coal[i]! >= 0.5);
 	const isReconArr = indices.map((i) => isNum(denFlag?.[i]) && denFlag![i]! >= 0.5);
 	const isNphiReconArr = indices.map((i) => isNum(neuFlag?.[i]) && neuFlag![i]! >= 0.5);
+	const isDtcReconArr = indices.map((i) => isNum(dtcFlag?.[i]) && dtcFlag![i]! >= 0.5);
+	const isDtsReconArr = indices.map((i) => isNum(dtsFlag?.[i]) && dtsFlag![i]! >= 0.5);
 	const hasNphiTrack = Boolean(
 		nphiRawInfo &&
 			((nphiCorr && nphiCorr.some((v) => isNum(v)) && isNphiReconArr.some(Boolean)) ||
 				(nphiSyn && nphiSyn.some((v) => isNum(v))))
 	);
+	const hasDtcTrack = Boolean(
+		dtcInfo &&
+			((dtcCorr && dtcCorr.some((v) => isNum(v)) && isDtcReconArr.some(Boolean)) ||
+				(dtcSyn && dtcSyn.some((v) => isNum(v))))
+	);
+	const hasDtsTrack = Boolean(
+		dtsInfo &&
+			((dtsCorr && dtsCorr.some((v) => isNum(v)) && isDtsReconArr.some(Boolean)) ||
+				(dtsSyn && dtsSyn.some((v) => isNum(v))))
+	);
+
+	// Resolve active curve descriptors for parity and residuals views
+	const activeCurveMode: RhobReconQcCurveMode =
+		curveMode === 'nphi' && hasNphiTrack
+			? 'nphi'
+			: curveMode === 'dtc' && hasDtcTrack
+				? 'dtc'
+				: curveMode === 'dts' && hasDtsTrack
+					? 'dts'
+					: 'rhob';
+	const dtcPosPlot = indices.map((i) => dtcRaw[i]).filter((v): v is number => isNum(v) && v > 0);
+	const dtcPlotScale = (percentile(dtcPosPlot, 50) ?? 0) > 220 ? 3.28084 : 1.0;
+	const dtsPosPlot = indices.map((i) => dtsRaw[i]).filter((v): v is number => isNum(v) && v > 0);
+	const dtsPlotScale = (percentile(dtsPosPlot, 50) ?? 0) > 450 ? 3.28084 : 1.0;
 
 	// -------------------------------------------------------------------------
 	// VIEW 4: 2D NPHI–RHOB BADHOLE RECOVERY CROSSPLOT (Before → After Vectors)
@@ -901,10 +1136,12 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	}
 
 	// -------------------------------------------------------------------------
-	// VIEW 2: GOOD-HOLE BLIND PARITY (RHOB or NPHI)
+	// VIEW 2: GOOD-HOLE BLIND PARITY (RHOB, NPHI, DTC, or DTS)
 	// -------------------------------------------------------------------------
 	if (viewMode === 'parity') {
-		const isNphiView = curveMode === 'nphi' && hasNphiTrack;
+		const isNphiView = activeCurveMode === 'nphi';
+		const isDtcView = activeCurveMode === 'dtc';
+		const isDtsView = activeCurveMode === 'dts';
 		const traces: any[] = [];
 		const ghX: number[] = [];
 		const ghY: number[] = [];
@@ -915,20 +1152,70 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 		const bhY: number[] = [];
 		const bhDepth: number[] = [];
 
-		const rawArr = isNphiView ? nphiRaw : rhobRaw;
-		const synArr = isNphiView ? nphiSyn : rhobSyn;
-		const corrArr = isNphiView ? nphiCorr : rhobCorr;
-		const reconMask = isNphiView ? isNphiReconArr : isReconArr;
-		const rawName = isNphiView ? (nphiRawInfo?.name ?? 'NPHI') : rhobRawInfo.name;
-		const unitStr = isNphiView ? 'v/v' : 'g/cc';
-		const ySource = synArr && synArr.some((v) => isNum(v)) ? synArr : corrArr;
+		const rawArr = isNphiView
+			? nphiRaw
+			: isDtcView
+				? dtcRaw
+				: isDtsView
+					? dtsRaw
+					: rhobRaw;
+		const synArr = isNphiView
+			? nphiSyn
+			: isDtcView
+				? dtcSyn
+				: isDtsView
+					? dtsSyn
+					: rhobSyn;
+		const corrArr = isNphiView
+			? nphiCorr
+			: isDtcView
+				? dtcCorr
+				: isDtsView
+					? dtsCorr
+					: rhobCorr;
+		const reconMask = isNphiView
+			? isNphiReconArr
+			: isDtcView
+				? isDtcReconArr
+				: isDtsView
+					? isDtsReconArr
+					: isReconArr;
+		const rawName = isNphiView
+			? (nphiRawInfo?.name ?? 'NPHI')
+			: isDtcView
+				? (dtcInfo?.name ?? 'DTC')
+				: isDtsView
+					? (dtsInfo?.name ?? 'DTS')
+					: rhobRawInfo.name;
+		const unitStr = isNphiView
+			? 'v/v'
+			: isDtcView
+				? dtcPlotScale > 1.5
+					? 'us/m'
+					: 'us/ft'
+				: isDtsView
+					? dtsPlotScale > 1.5
+						? 'us/m'
+						: 'us/ft'
+					: 'g/cc';
+		const fmtDec = isDtcView || isDtsView ? '.1f' : '.3f';
+		const hasSyn = Boolean(synArr && synArr.some((v) => isNum(v)));
+		const ySource = hasSyn ? synArr : corrArr;
 		const yLabel = isNphiView
-			? synArr && synArr.some((v) => isNum(v))
+			? hasSyn
 				? 'NPHI_SYN (Synthetic)'
 				: 'NPHI_NEU_CORR'
-			: synArr && synArr.some((v) => isNum(v))
-				? 'RHOB_SYN (Synthetic)'
-				: 'RHOB_DEN_CORR';
+			: isDtcView
+				? hasSyn
+					? 'DTC_SYN (Synthetic)'
+					: 'DTC_CORR'
+				: isDtsView
+					? hasSyn
+						? 'DTS_SYN (Synthetic)'
+						: 'DTS_CORR'
+					: hasSyn
+						? 'RHOB_SYN (Synthetic)'
+						: 'RHOB_DEN_CORR';
 
 		for (let k = 0; k < indices.length; k++) {
 			const idx = indices[k];
@@ -938,11 +1225,19 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			if (!isNum(vRaw) || !isNum(vPred)) continue;
 			if (isCoalArr[k]) continue;
 
+			const isValidGh = isNphiView
+				? vRaw >= -0.05 && vRaw <= 0.6
+				: isDtcView
+					? vRaw >= 35 * dtcPlotScale && vRaw <= 220 * dtcPlotScale
+					: isDtsView
+						? vRaw >= 65 * dtsPlotScale && vRaw <= 600 * dtsPlotScale
+						: vRaw >= 1.7 && vRaw <= 3.05;
+
 			if (isBhArr[k] || reconMask[k]) {
 				bhX.push(vRaw);
 				bhY.push(vPred);
 				bhDepth.push(isNum(d) ? d : 0);
-			} else if (isNphiView ? vRaw >= -0.05 && vRaw <= 0.6 : vRaw >= 1.7 && vRaw <= 3.05) {
+			} else if (isValidGh) {
 				ghX.push(vRaw);
 				ghY.push(vPred);
 				const g = grInfo?.values[idx];
@@ -951,10 +1246,36 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			}
 		}
 
-		const lo = isNphiView ? -0.05 : 1.65;
-		const hi = isNphiView ? 0.6 : 2.98;
-		const tol1 = isNphiView ? 0.03 : 0.05;
-		const tol2 = isNphiView ? 0.06 : 0.1;
+		const lo = isNphiView
+			? -0.05
+			: isDtcView
+				? 40 * dtcPlotScale
+				: isDtsView
+					? 70 * dtsPlotScale
+					: 1.65;
+		const hi = isNphiView
+			? 0.6
+			: isDtcView
+				? 180 * dtcPlotScale
+				: isDtsView
+					? 360 * dtsPlotScale
+					: 2.98;
+		const tol1 = isNphiView
+			? 0.03
+			: isDtcView
+				? 6 * dtcPlotScale
+				: isDtsView
+					? 12 * dtsPlotScale
+					: 0.05;
+		const tol2 = isNphiView
+			? 0.06
+			: isDtcView
+				? 12 * dtcPlotScale
+				: isDtsView
+					? 24 * dtsPlotScale
+					: 0.1;
+		const tolFmt = isDtcView || isDtsView ? tol1.toFixed(0) : tol1.toFixed(2);
+		const tol2Fmt = isDtcView || isDtsView ? tol2.toFixed(0) : tol2.toFixed(2);
 		// 1:1 parity and tight / warn tolerance guides
 		traces.push(
 			{
@@ -969,7 +1290,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			{
 				type: 'scatter',
 				mode: 'lines',
-				name: `±${tol1.toFixed(2)} ${unitStr}`,
+				name: `±${tolFmt} ${unitStr}`,
 				x: [lo, hi, null, lo, hi],
 				y: [lo + tol1, hi + tol1, null, lo - tol1, hi - tol1],
 				line: { color: '#059669', width: 1.0, dash: 'dot' },
@@ -978,7 +1299,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			{
 				type: 'scatter',
 				mode: 'lines',
-				name: `±${tol2.toFixed(2)} ${unitStr}`,
+				name: `±${tol2Fmt} ${unitStr}`,
 				x: [lo, hi, null, lo, hi],
 				y: [lo + tol2, hi + tol2, null, lo - tol2, hi - tol2],
 				line: { color: '#D97706', width: 0.9, dash: 'dot' },
@@ -1010,11 +1331,25 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				},
 				hovertemplate:
 					`Good Hole · Depth: %{customdata:.1f} ${unitLbl}<br>` +
-					`Measured ${rawName}: %{x:.3f} ${unitStr}<br>${yLabel}: %{y:.3f} ${unitStr}<extra></extra>`
+					`Measured ${rawName}: %{x:${fmtDec}} ${unitStr}<br>${yLabel}: %{y:${fmtDec}} ${unitStr}<extra></extra>`
 			});
 		}
 
 		if (bhX.length > 0) {
+			const bhFillColor = isNphiView
+				? 'rgba(2, 132, 199, 0.85)'
+				: isDtcView
+					? 'rgba(147, 51, 234, 0.85)'
+					: isDtsView
+						? 'rgba(13, 148, 136, 0.85)'
+						: 'rgba(220, 38, 38, 0.82)';
+			const bhLineColor = isNphiView
+				? '#0C4A6E'
+				: isDtcView
+					? '#581C87'
+					: isDtsView
+						? '#134E4A'
+						: '#7F1D1D';
 			traces.push({
 				type: 'scatter',
 				mode: 'markers',
@@ -1025,12 +1360,12 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				marker: {
 					size: 6.5,
 					symbol: 'diamond',
-					color: isNphiView ? 'rgba(2, 132, 199, 0.85)' : 'rgba(220, 38, 38, 0.82)',
-					line: { color: isNphiView ? '#0C4A6E' : '#7F1D1D', width: 0.8 }
+					color: bhFillColor,
+					line: { color: bhLineColor, width: 0.8 }
 				},
 				hovertemplate:
 					`Badhole · Depth: %{customdata:.1f} ${unitLbl}<br>` +
-					`Raw ${rawName}: %{x:.3f} ${unitStr}<br>Reconstructed ${rawName}: %{y:.3f} ${unitStr}<extra></extra>`
+					`Raw ${rawName}: %{x:${fmtDec}} ${unitStr}<br>Reconstructed ${rawName}: %{y:${fmtDec}} ${unitStr}<extra></extra>`
 			});
 		}
 
@@ -1074,19 +1409,79 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	}
 
 	// -------------------------------------------------------------------------
-	// VIEW 3: RESIDUALS & WASHOUT SCALING (RHOB or NPHI)
+	// VIEW 3: RESIDUALS & WASHOUT SCALING (RHOB, NPHI, DTC, or DTS)
 	// -------------------------------------------------------------------------
 	if (viewMode === 'residuals') {
-		const isNphiView = curveMode === 'nphi' && hasNphiTrack;
-		const rawArr = isNphiView ? nphiRaw : rhobRaw;
-		const synArr = isNphiView ? nphiSyn : rhobSyn;
-		const corrArr = isNphiView ? nphiCorr : rhobCorr;
-		const reconMask = isNphiView ? isNphiReconArr : isReconArr;
-		const unitStr = isNphiView ? 'v/v' : 'g/cc';
-		const curveTag = isNphiView ? 'NPHI' : 'RHOB';
-		const synTag = isNphiView ? 'NPHI_SYN' : 'RHOB_SYN';
-		const corrTag = isNphiView ? 'NPHI_NEU_CORR' : 'RHOB_DEN_CORR';
-		const tolGuide = isNphiView ? 0.03 : 0.05;
+		const isNphiView = activeCurveMode === 'nphi';
+		const isDtcView = activeCurveMode === 'dtc';
+		const isDtsView = activeCurveMode === 'dts';
+		const rawArr = isNphiView
+			? nphiRaw
+			: isDtcView
+				? dtcRaw
+				: isDtsView
+					? dtsRaw
+					: rhobRaw;
+		const synArr = isNphiView
+			? nphiSyn
+			: isDtcView
+				? dtcSyn
+				: isDtsView
+					? dtsSyn
+					: rhobSyn;
+		const corrArr = isNphiView
+			? nphiCorr
+			: isDtcView
+				? dtcCorr
+				: isDtsView
+					? dtsCorr
+					: rhobCorr;
+		const reconMask = isNphiView
+			? isNphiReconArr
+			: isDtcView
+				? isDtcReconArr
+				: isDtsView
+					? isDtsReconArr
+					: isReconArr;
+		const unitStr = isNphiView
+			? 'v/v'
+			: isDtcView
+				? dtcPlotScale > 1.5
+					? 'us/m'
+					: 'us/ft'
+				: isDtsView
+					? dtsPlotScale > 1.5
+						? 'us/m'
+						: 'us/ft'
+					: 'g/cc';
+		const curveTag = isNphiView
+			? 'NPHI'
+			: isDtcView
+				? 'DTC'
+				: isDtsView
+					? 'DTS'
+					: 'RHOB';
+		const synTag = isNphiView
+			? 'NPHI_SYN'
+			: isDtcView
+				? 'DTC_SYN'
+				: isDtsView
+					? 'DTS_SYN'
+					: 'RHOB_SYN';
+		const corrTag = isNphiView
+			? 'NPHI_NEU_CORR'
+			: isDtcView
+				? 'DTC_CORR'
+				: isDtsView
+					? 'DTS_CORR'
+					: 'RHOB_DEN_CORR';
+		const tolGuide = isNphiView
+			? 0.03
+			: isDtcView
+				? 6 * dtcPlotScale
+				: isDtsView
+					? 12 * dtsPlotScale
+					: 0.05;
 
 		const traces: any[] = [];
 		const ghResDepth: Array<number | null> = [];
