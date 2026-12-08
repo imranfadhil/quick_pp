@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
 	buildPermStatsTooltip,
 	buildPoroStatsTooltip,
+	buildVshStatsTooltip,
+	computeAgreementStats,
 	computePermAxisExponents,
 	computePermParityStats,
 	computePoroAxisRange,
@@ -13,6 +15,8 @@ import {
 	gradePoroBias,
 	gradePoroRmse,
 	gradeR2Parity,
+	gradeVshBias,
+	gradeVshRmse,
 	metricToneClass,
 	sampleLogCurveAtDepth
 } from '../src/lib/utils/coreParityMetrics.ts';
@@ -139,4 +143,33 @@ test('semantic grading never colors negative R2 or poor calibration green', () =
 	assert.equal(gradePoroBias(-0.0133), 'warn');
 	assert.equal(gradePermLogRmse(1.346), 'bad');
 	assert.equal(gradePermLogBias(-0.9), 'bad');
+	assert.equal(gradeVshRmse(0.08), 'ok');
+	assert.equal(gradeVshRmse(0.15), 'warn');
+	assert.equal(gradeVshRmse(0.22), 'bad');
+	assert.equal(gradeVshBias(-0.04), 'warn');
+});
+
+test('Vshale agreement metrics and tooltip flag narrow-regime R2 sensitivity cleanly', () => {
+	// Narrow clean-shale window (VSH_DN ~0.82–0.88) with modest bias
+	const ref = [0.82, 0.84, 0.86, 0.88];
+	const pred = [0.76, 0.78, 0.8, 0.82];
+	const ag = computeAgreementStats(ref, pred);
+	assert.equal(ag.pearson_r, 1);
+	assert.ok(ag.r2 < 0);
+	assert.ok(ag.ccc > 0 && ag.ccc < 0.5);
+	const tip = buildVshStatsTooltip({
+		count: 4,
+		rmse: 0.06,
+		unbiased_rmse: 0,
+		bias: -0.06,
+		bias_mse_pct: 100,
+		r2: ag.r2,
+		ccc: ag.ccc,
+		pearson_r: ag.pearson_r,
+		pearson_r2: ag.pearson_r2,
+		std_ref: Number(ag.stdX.toFixed(3)),
+		narrow_range: true
+	});
+	assert.match(tip, /Narrow VSH_DN spread/);
+	assert.match(tip, /1:1 R² \(Nash-Sutcliffe\)/);
 });

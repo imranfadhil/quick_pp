@@ -12,6 +12,7 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
+	import { gradeR2Parity, metricCardToneClass } from '$lib/utils/coreParityMetrics';
 	import { topMatchesBlockSystemFilter } from '$lib/utils/zoneFilter';
 
 	// Multi-well FWL & Contact Optimizer state
@@ -1777,13 +1778,15 @@
 							{fmtDispDepth(fwlOptResult.transition_zone_thickness, 1)} {dUnit}
 						</div>
 					</div>
-					<div>
+					<div
+						title="SHF saturation fit RMSE and R² = max(0, 1 − SS_res/SS_tot) (floored at 0; check RMSE for absolute Sw misfit)."
+					>
 						<span class="text-[var(--text-muted)]">Fit RMSE / R²:</span>
 						<div class="mono-num font-semibold">
-							{fmtNum(fwlOptResult.rmse, 3)} / {fmtNum(
-								fwlOptResult.r2 ?? fwlOptResult.r_squared,
-								3
-							)}
+							{fmtNum(fwlOptResult.rmse, 3)} /
+							<span class={metricCardToneClass(gradeR2Parity(fwlOptResult.r2 ?? fwlOptResult.r_squared))}>
+								{fmtNum(fwlOptResult.r2 ?? fwlOptResult.r_squared, 3)}
+							</span>
 						</div>
 					</div>
 					{#if typeof fwlOptResult.fwl_reconciliation_diff === 'number' && Number.isFinite(fwlOptResult.fwl_reconciliation_diff)}
@@ -2301,7 +2304,12 @@
 										>{isPseudoJ ? 'Sw RMSE' : 'RMSE'}</th
 									>
 									{#if activeModel !== 'skelt_harrison'}
-										<th class="px-1.5 text-right font-semibold">R²</th>
+										<th
+											class="px-1.5 text-right font-semibold"
+											title="Fit R² = max(0, 1 − SS_res/SS_tot) (floored at 0 when monotonic-constrained or manually edited; check RMSE for misfit)."
+										>
+											R²
+										</th>
 									{/if}
 								</tr>
 							</thead>
@@ -2380,7 +2388,9 @@
 											>{fmtNum(fit.rmse, 3)}</td
 										>
 										{#if activeModel !== 'skelt_harrison'}
-											<td class="mono-num px-1.5 text-right text-[10px]"
+											<td
+												class="mono-num px-1.5 text-right text-[10px] font-medium {metricCardToneClass(gradeR2Parity(fit.r2))}"
+												title="Fit R² = max(0, 1 − SS_res/SS_tot) floored at 0; check RMSE for misfit."
 												>{fmtNum(fit.r2, 3)}</td
 											>
 										{/if}

@@ -4,7 +4,13 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { gammaEndpoints, gammaLabel, selectedGamma, setGammaEndpoints } from '$lib/utils/lithology';
-	import { gradeR2Parity, metricToneClass } from '$lib/utils/coreParityMetrics';
+	import {
+		buildVshStatsTooltip,
+		gradeCcc,
+		gradeVshBias,
+		gradeVshRmse,
+		metricToneClass
+	} from '$lib/utils/coreParityMetrics';
 
 	interface Props {
 		compact?: boolean;
@@ -283,15 +289,18 @@
 	<div
 		class="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-1.5 text-[10px]"
 	>
-		<div class="mono-num flex flex-wrap items-center gap-2 text-[var(--text-secondary)]">
+		<div
+			class="mono-num flex flex-wrap items-center gap-2 text-[var(--text-secondary)]"
+			title={buildVshStatsTooltip(wellData.vshComparison.active)}
+		>
 			<span>
-				RMSE: <strong class="text-[var(--text-primary)]">{fmtNum(wellData.vshComparison.active.rmse, 4)}</strong>
+				RMSE: <strong class={metricToneClass(gradeVshRmse(wellData.vshComparison.active.rmse))}>{fmtNum(wellData.vshComparison.active.rmse, 4)}</strong>
 			</span>
 			<span>
-				Bias: <strong class="text-[var(--text-primary)]">{wellData.vshComparison.active.bias !== null && wellData.vshComparison.active.bias >= 0 ? '+' : ''}{fmtNum(wellData.vshComparison.active.bias, 3)}</strong>
+				Bias: <strong class={metricToneClass(gradeVshBias(wellData.vshComparison.active.bias))}>{wellData.vshComparison.active.bias !== null && wellData.vshComparison.active.bias >= 0 ? '+' : ''}{fmtNum(wellData.vshComparison.active.bias, 3)}</strong>
 			</span>
 			<span>
-				R²₁:₁: <strong class={metricToneClass(gradeR2Parity(wellData.vshComparison.active.r2))}>{fmtNum(wellData.vshComparison.active.r2, 3)}</strong>
+				CCC: <strong class={metricToneClass(gradeCcc(wellData.vshComparison.active.ccc))}>{fmtNum(wellData.vshComparison.active.ccc, 3)}</strong>
 			</span>
 		</div>
 

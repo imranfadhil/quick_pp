@@ -19,10 +19,12 @@ import {
 	type SampleFlagKind
 } from '$lib/utils/crossplotFlags';
 import {
+	computeAgreementStats,
 	computePermParityStats,
 	computePoroParityStats,
 	PERM_LOG_FLOOR_MD,
-	sampleLogCurveAtDepth
+	sampleLogCurveAtDepth,
+	VSH_NARROW_STD_THRESHOLD
 } from '$lib/utils/coreParityMetrics';
 import {
 	computeLagCorrelogram,
@@ -1685,10 +1687,16 @@ class WellDataState {
 				mean_vsh_dn: null as number | null,
 				mean_vsh_gr: null as number | null,
 				rmse: null as number | null,
+				unbiased_rmse: null as number | null,
 				mae: null as number | null,
 				bias: null as number | null,
+				bias_mse_pct: null as number | null,
 				r2: null as number | null,
+				ccc: null as number | null,
 				pearson_r: null as number | null,
+				pearson_r2: null as number | null,
+				std_ref: null as number | null,
+				narrow_range: false,
 				within_10pu_pct: null as number | null,
 				slope: 1.0,
 				intercept: 0.0
@@ -1715,37 +1723,31 @@ class WellDataState {
 
 			const meanDn = sumDn / n;
 			const meanGrVsh = sumGrVsh / n;
+			const mse = sqSum / n;
+			const biasRaw = biasSum / n;
 			st.mean_gr = Number((sumGr / n).toFixed(1));
 			st.mean_vsh_dn = Number(meanDn.toFixed(3));
 			st.mean_vsh_gr = Number(meanGrVsh.toFixed(3));
-			st.rmse = Number(Math.sqrt(sqSum / n).toFixed(4));
+			st.rmse = Number(Math.sqrt(mse).toFixed(4));
+			st.unbiased_rmse = Number(Math.sqrt(Math.max(0, mse - biasRaw * biasRaw)).toFixed(4));
 			st.mae = Number((absSum / n).toFixed(4));
-			st.bias = Number((biasSum / n).toFixed(4));
+			st.bias = Number(biasRaw.toFixed(4));
+			st.bias_mse_pct = mse > 1e-12 ? Math.round((biasRaw * biasRaw * 100) / mse) : 0;
 			st.within_10pu_pct = Number(((within10 / n) * 100).toFixed(1));
 
 			if (n > 1) {
-				let ssTot = 0;
-				let cov = 0;
-				let varX = 0;
-				let varY = 0;
-				for (const r of subset) {
-					const dx = r.VSH_DN - meanDn;
-					const dy = r.VSH_GR - meanGrVsh;
-					ssTot += dx * dx;
-					cov += dx * dy;
-					varX += dx * dx;
-					varY += dy * dy;
-				}
-				if (ssTot > 1e-12) {
-					st.r2 = Number((1 - sqSum / ssTot).toFixed(3));
-				}
-				if (varX > 1e-12) {
-					st.slope = Number((cov / varX).toFixed(3));
-					st.intercept = Number((meanGrVsh - (cov / varX) * meanDn).toFixed(3));
-				}
-				if (varX > 1e-12 && varY > 1e-12) {
-					st.pearson_r = Number((cov / Math.sqrt(varX * varY)).toFixed(3));
-				}
+				const ag = computeAgreementStats(
+					subset.map((r) => r.VSH_DN),
+					subset.map((r) => r.VSH_GR)
+				);
+				st.r2 = ag.r2;
+				st.ccc = ag.ccc;
+				st.pearson_r = ag.pearson_r;
+				st.pearson_r2 = ag.pearson_r2;
+				st.std_ref = Number(ag.stdX.toFixed(3));
+				st.narrow_range = ag.stdX < VSH_NARROW_STD_THRESHOLD;
+				st.slope = Number(ag.slope.toFixed(3));
+				st.intercept = Number(ag.intercept.toFixed(3));
 			}
 			return st;
 		};

@@ -1,6 +1,7 @@
 export const PERM_LOG_FLOOR_MD = 1e-3;
 export const PORO_NARROW_STD_THRESHOLD = 0.02;
 export const PERM_NARROW_STD_THRESHOLD = 0.5;
+export const VSH_NARROW_STD_THRESHOLD = 0.08;
 
 export type MetricGrade = 'ok' | 'warn' | 'bad' | 'neutral';
 
@@ -149,7 +150,7 @@ function roundTo(v: number, dp: number): number {
 	return Number(v.toFixed(dp));
 }
 
-function computeAgreementStats(xs: number[], ys: number[]) {
+export function computeAgreementStats(xs: readonly number[], ys: readonly number[]) {
 	const n = xs.length;
 	let sumX = 0;
 	let sumY = 0;
@@ -477,6 +478,60 @@ export function gradeR2Parity(v: number | null | undefined): MetricGrade {
 	if (v >= 0.65) return 'ok';
 	if (v >= 0.3) return 'warn';
 	return 'bad';
+}
+
+export function gradeVshRmse(v: number | null | undefined): MetricGrade {
+	if (v == null || !Number.isFinite(v)) return 'neutral';
+	if (v <= 0.1) return 'ok';
+	if (v <= 0.18) return 'warn';
+	return 'bad';
+}
+
+export function gradeVshBias(v: number | null | undefined): MetricGrade {
+	if (v == null || !Number.isFinite(v)) return 'neutral';
+	const a = Math.abs(v);
+	if (a <= 0.03) return 'ok';
+	if (a <= 0.06) return 'warn';
+	return 'bad';
+}
+
+export function gradeWithin10Pu(pct: number | null | undefined): MetricGrade {
+	if (pct == null || !Number.isFinite(pct)) return 'neutral';
+	if (pct >= 75) return 'ok';
+	if (pct >= 50) return 'warn';
+	return 'bad';
+}
+
+export function buildVshStatsTooltip(s: {
+	count: number;
+	rmse: number | null;
+	unbiased_rmse?: number | null;
+	bias: number | null;
+	bias_mse_pct?: number | null;
+	r2: number | null;
+	ccc?: number | null;
+	pearson_r: number | null;
+	pearson_r2?: number | null;
+	std_ref?: number | null;
+	narrow_range?: boolean;
+}): string {
+	if (s.count === 0) return 'No paired VSH_GR × VSH_DN samples.';
+	const lines: string[] = [
+		`VSH_GR × VSH_DN (n=${s.count})`,
+		`CCC (Lin's concordance): ${s.ccc != null ? s.ccc.toFixed(3) : '—'} | Pearson r: ${s.pearson_r != null ? s.pearson_r.toFixed(3) : '—'} (r²=${s.pearson_r2 != null ? s.pearson_r2.toFixed(3) : '—'})`,
+		`1:1 R² (Nash-Sutcliffe): ${s.r2 != null ? s.r2.toFixed(3) : '—'}${s.std_ref != null ? ` | VSH_DN σ=${s.std_ref.toFixed(3)} v/v` : ''}`
+	];
+	if (s.unbiased_rmse != null && s.bias_mse_pct != null) {
+		lines.push(
+			`Unbiased RMSE: ${s.unbiased_rmse.toFixed(3)} v/v (Bias accounts for ${s.bias_mse_pct}% of MSE)`
+		);
+	}
+	if (s.narrow_range) {
+		lines.push(
+			'Narrow VSH_DN spread (σ < 0.08 v/v, e.g. single-regime window): 1:1 R² is hyper-sensitive; prioritize RMSE, Bias, ±0.10, and CCC.'
+		);
+	}
+	return lines.join('\n');
 }
 
 export function metricToneClass(grade: MetricGrade): string {

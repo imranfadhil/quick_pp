@@ -16,6 +16,7 @@
 	import { krTestKey, wellData, type KrTestQc } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtNum } from '$lib/utils/formatters';
+	import { gradeR2Parity, metricCardToneClass } from '$lib/utils/coreParityMetrics';
 	import { getRockTypeColor } from '$lib/utils/petrophysicsColors';
 	import { SCAL_FLUID_SYSTEM_OPTIONS, SCAL_FLUID_DEFAULT_PARAMS, type ScalFluidSystem } from '$lib/utils/poreThroat';
 
@@ -1070,7 +1071,12 @@
 										<th class="px-1 text-right font-semibold">c</th>
 									{/if}
 									<th class="px-1 text-right font-semibold">RMSE</th>
-									<th class="px-1 text-right font-semibold">R²</th>
+									<th
+										class="px-1 text-right font-semibold"
+										title="Fit R² = max(0, 1 − SS_res/SS_tot) on extracted Swirr (floored at 0 for nonlinear/clamped/edited curves; check RMSE for misfit)."
+									>
+										R²
+									</th>
 									<th
 										class="px-1 text-center font-semibold"
 										title="Copy parameters from another RT or Global">Copy</th
@@ -1158,7 +1164,10 @@
 												? fmtNum(rule.rmse, 3)
 												: '—'}
 										</td>
-										<td class="mono-num px-1 text-right text-[10px]">
+										<td
+											class="mono-num px-1 text-right text-[10px] font-medium {rule.r2 != null && rule.count && rule.count > 0 ? metricCardToneClass(gradeR2Parity(rule.r2)) : ''}"
+											title="Fit R² = max(0, 1 − SS_res/SS_tot) floored at 0; check RMSE for absolute Swirr misfit."
+										>
 											{rule.r2 != null && rule.count && rule.count > 0
 												? fmtNum(rule.r2, 3)
 												: '—'}
@@ -2063,7 +2072,12 @@
 										{/if}
 										<th class="px-1 text-right font-semibold">RMSE</th>
 										{#if activeShfModel !== 'skelt_harrison'}
-											<th class="px-1 text-right font-semibold">R²</th>
+											<th
+												class="px-1 text-right font-semibold"
+												title="Fit R² = max(0, 1 − SS_res/SS_tot) for J/Pc fit (floored at 0 when monotonic-constrained or manually edited; check RMSE for misfit)."
+											>
+												R²
+											</th>
 										{/if}
 										{#if !isGlobalShfFit}
 											<th
@@ -2184,7 +2198,10 @@
 													: '—'}
 											</td>
 											{#if activeShfModel !== 'skelt_harrison'}
-												<td class="mono-num px-1 text-right text-[10px]">
+												<td
+													class="mono-num px-1 text-right text-[10px] font-medium {fit.r2 != null && fit.count && fit.count > 0 ? metricCardToneClass(gradeR2Parity(fit.r2)) : ''}"
+													title="Fit R² = max(0, 1 − SS_res/SS_tot) floored at 0; check RMSE for misfit."
+												>
 													{fit.r2 != null && fit.count && fit.count > 0
 														? fmtNum(fit.r2, 3)
 														: '—'}

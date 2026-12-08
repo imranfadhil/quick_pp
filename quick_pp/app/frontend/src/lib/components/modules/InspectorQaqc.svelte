@@ -3743,8 +3743,11 @@
 								{rmseVal !== null ? `${fmtNum(rmseVal, 3)}` : '—'}
 							</div>
 						</div>
-						<div class="rounded-xs bg-[var(--bg-app)] p-1">
-							<div class="text-[9px] text-[var(--text-muted)]">Blind R²</div>
+						<div
+							class="rounded-xs bg-[var(--bg-app)] p-1"
+							title={`Blind gauge-hole 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot; < 0 means synthetic error exceeds gauge-hole variance).${(rhobReconSummary as any).good_hole_ccc != null ? ` CCC=${fmtNum((rhobReconSummary as any).good_hole_ccc, 2)} | r=${fmtNum((rhobReconSummary as any).good_hole_pearson_r, 2)}.` : ''}`}
+						>
+							<div class="text-[9px] text-[var(--text-muted)]">Blind R²₁:₁</div>
 							<div
 								class="mono-num font-bold {r2Val === null
 									? 'text-slate-500'
@@ -3794,8 +3797,11 @@
 										{nRmse !== null ? fmtNum(nRmse, 3) : '—'}
 									</div>
 								</div>
-								<div class="rounded-xs bg-[var(--bg-app)] p-1">
-									<div class="text-[9px] text-[var(--text-muted)]">NPHI R²</div>
+								<div
+									class="rounded-xs bg-[var(--bg-app)] p-1"
+									title={`Blind gauge-hole 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot; < 0 means synthetic error exceeds gauge-hole variance).${(nphiReconSummary as any).good_hole_ccc != null ? ` CCC=${fmtNum((nphiReconSummary as any).good_hole_ccc, 2)} | r=${fmtNum((nphiReconSummary as any).good_hole_pearson_r, 2)}.` : ''}`}
+								>
+									<div class="text-[9px] text-[var(--text-muted)]">NPHI R²₁:₁</div>
 									<div class="mono-num font-bold {nR2 === null ? 'text-slate-500' : nR2 >= 0.5 ? 'text-emerald-700' : nR2 >= 0.25 ? 'text-amber-700' : 'text-red-700'}">
 										{nR2 !== null ? fmtNum(nR2, 2) : '—'}
 									</div>

@@ -6517,7 +6517,7 @@ def _prepare_badhole_reconstructed_nd(
                 & (rhob_raw >= 1.70)
                 & (rhob_raw <= 3.05)
             )
-            qc_rmse = qc_mae = qc_r2 = qc_bias = None
+            qc_rmse = qc_mae = qc_r2 = qc_ccc = qc_r = qc_bias = None
             if rhob_syn_s.notna().any() and good_hole.any():
                 ok = good_hole & rhob_syn_s.notna()
                 if ok.any():
@@ -6530,6 +6530,14 @@ def _prepare_badhole_reconstructed_nd(
                     ss_tot = float(np.sum((yt - np.mean(yt)) ** 2))
                     if ss_tot > 1e-12:
                         qc_r2 = round(float(1.0 - np.sum(err**2) / ss_tot), 4)
+                    if len(yt) > 1:
+                        vx, vy = float(np.var(yt)), float(np.var(yp))
+                        cxy = float(np.mean((yt - np.mean(yt)) * (yp - np.mean(yp))))
+                        denom = vx + vy + (float(np.mean(yt)) - float(np.mean(yp))) ** 2
+                        if denom > 1e-12:
+                            qc_ccc = round(float(max(-1.0, min(1.0, 2.0 * cxy / denom))), 4)
+                        if vx > 1e-12 and vy > 1e-12:
+                            qc_r = round(float(max(-1.0, min(1.0, cxy / np.sqrt(vx * vy)))), 4)
 
             delta_ok = splice_mask & rhob_raw.notna()
             mean_drhob = (
@@ -6569,6 +6577,8 @@ def _prepare_badhole_reconstructed_nd(
                 "good_hole_rmse": qc_rmse,
                 "good_hole_mae": qc_mae,
                 "good_hole_r2": qc_r2,
+                "good_hole_ccc": qc_ccc,
+                "good_hole_pearson_r": qc_r,
                 "good_hole_bias": qc_bias,
                 "mean_drhob": mean_drhob,
                 "mean_abs_drhob": mean_abs_drhob,
@@ -6616,7 +6626,7 @@ def _prepare_badhole_reconstructed_nd(
                     & (nphi_raw >= -0.05)
                     & (nphi_raw <= 0.60)
                 )
-                nq_rmse = nq_mae = nq_r2 = nq_bias = None
+                nq_rmse = nq_mae = nq_r2 = nq_ccc = nq_r = nq_bias = None
                 if nphi_syn_s.notna().any() and gh_n.any():
                     ok_n = gh_n & nphi_syn_s.notna()
                     if ok_n.any():
@@ -6629,6 +6639,14 @@ def _prepare_badhole_reconstructed_nd(
                         ss_tot_n = float(np.sum((ytn - np.mean(ytn)) ** 2))
                         if ss_tot_n > 1e-12:
                             nq_r2 = round(float(1.0 - np.sum(err_n**2) / ss_tot_n), 4)
+                        if len(ytn) > 1:
+                            vxn, vyn = float(np.var(ytn)), float(np.var(ypn))
+                            cxyn = float(np.mean((ytn - np.mean(ytn)) * (ypn - np.mean(ypn))))
+                            denomn = vxn + vyn + (float(np.mean(ytn)) - float(np.mean(ypn))) ** 2
+                            if denomn > 1e-12:
+                                nq_ccc = round(float(max(-1.0, min(1.0, 2.0 * cxyn / denomn))), 4)
+                            if vxn > 1e-12 and vyn > 1e-12:
+                                nq_r = round(float(max(-1.0, min(1.0, cxyn / np.sqrt(vxn * vyn)))), 4)
                 n_delta_ok = n_splice & nphi_raw.notna()
                 mean_dnphi = (
                     round(
@@ -6677,6 +6695,8 @@ def _prepare_badhole_reconstructed_nd(
                     "good_hole_rmse": nq_rmse,
                     "good_hole_mae": nq_mae,
                     "good_hole_r2": nq_r2,
+                    "good_hole_ccc": nq_ccc,
+                    "good_hole_pearson_r": nq_r,
                     "good_hole_bias": nq_bias,
                     "mean_dnphi": mean_dnphi,
                     "mean_abs_dnphi": mean_abs_dnphi,

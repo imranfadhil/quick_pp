@@ -52,7 +52,11 @@ test('computeRhobReconQcSummary evaluates both RHOB and NPHI blind QC plus N-D v
 	assert.equal(summary.reconstructedCount, 2);
 	assert.equal(summary.nphiReconstructedCount, 2);
 	assert.ok(summary.goodHoleRmse !== null && summary.goodHoleRmse < 0.02);
+	assert.ok(summary.goodHoleCcc !== null && summary.goodHoleCcc > 0.95);
+	assert.ok(summary.goodHolePearsonR !== null && summary.goodHolePearsonR > 0.95);
+	assert.ok(summary.goodHoleStd !== null && summary.goodHoleStd > 0);
 	assert.ok(summary.nphiGoodHoleRmse !== null && summary.nphiGoodHoleRmse < 0.01);
+	assert.ok(summary.nphiGoodHoleCcc !== null && summary.nphiGoodHoleCcc > 0.95);
 	assert.ok(summary.meanDnphi !== null && summary.meanDnphi < -0.2);
 	assert.ok(summary.vshDnVsGrMedianAbs !== null && summary.vshDnVsGrMedianAbs <= 0.12);
 

@@ -84,6 +84,7 @@
 	import {
 		buildPermStatsTooltip,
 		buildPoroStatsTooltip,
+		buildVshStatsTooltip,
 		computePermAxisExponents,
 		computePermParityStats,
 		computePoroAxisRange,
@@ -95,6 +96,9 @@
 		gradePoroBias,
 		gradePoroRmse,
 		gradeR2Parity,
+		gradeVshBias,
+		gradeVshRmse,
+		gradeWithin10Pu,
 		gradeWithin2Pu,
 		gradeWithinHalfDec,
 		gradeWithinOneDec,
@@ -14121,8 +14125,10 @@
 					</span>
 				{/if}
 				{#if rhobReconQcSummary.goodHoleR2 !== null}
-					<span>
-						R²:
+					<span
+						title={`Blind 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot; < 0 means synthetic error exceeds gauge-hole σ=${rhobReconQcSummary.goodHoleStd !== null ? rhobReconQcSummary.goodHoleStd.toFixed(3) : '—'} g/cc). CCC=${rhobReconQcSummary.goodHoleCcc !== null ? rhobReconQcSummary.goodHoleCcc.toFixed(2) : '—'} | Pearson r=${rhobReconQcSummary.goodHolePearsonR !== null ? rhobReconQcSummary.goodHolePearsonR.toFixed(2) : '—'}.`}
+					>
+						Blind R²₁:₁:
 						<strong
 							class={rhobReconQcSummary.goodHoleR2 >= 0.6
 								? 'text-emerald-700'
@@ -14131,6 +14137,16 @@
 									: 'text-red-700'}
 						>
 							{rhobReconQcSummary.goodHoleR2.toFixed(2)}
+						</strong>
+					</span>
+				{/if}
+				{#if rhobReconQcSummary.goodHoleCcc !== null}
+					<span
+						title={`Lin's Concordance Correlation Coefficient (CCC) in [-1, 1] between RHOB_SYN and measured RHOB in gauge hole (Pearson r=${rhobReconQcSummary.goodHolePearsonR !== null ? rhobReconQcSummary.goodHolePearsonR.toFixed(2) : '—'}).`}
+					>
+						CCC:
+						<strong class={metricToneClass(gradeCcc(rhobReconQcSummary.goodHoleCcc))}>
+							{rhobReconQcSummary.goodHoleCcc.toFixed(2)}
 						</strong>
 					</span>
 				{/if}
@@ -14820,32 +14836,51 @@
 			class="grid shrink-0 grid-cols-2 gap-2 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
 		>
 			<div
+				title={buildVshStatsTooltip(vc.active)}
 				class="flex flex-wrap items-center justify-between gap-x-2 rounded-xs border border-[var(--border-hairline)] bg-white px-2 py-0.5"
 			>
 				<span class="font-semibold text-slate-800">
 					VSH_GR × VSH_DN <span class="mono-num text-[var(--text-muted)]"
 						>(n={vc.active.count})</span
 					>
+					{#if vc.active.narrow_range}
+						<span
+							class="ml-1 rounded-xs bg-amber-50 px-1 text-[9px] font-medium text-amber-800"
+							title={`VSH_DN spread is narrow (σ=${fmtNum(vc.active.std_ref, 3)} v/v); prioritize RMSE, Bias, ±0.10, and CCC over 1:1 R².`}
+							>narrow σ</span
+						>
+					{/if}
 				</span>
-				<div class="mono-num flex items-center gap-2 text-[10px]">
-					<span>RMSE: <strong>{fmtNum(vc.active.rmse, 3)}</strong></span>
+				<div class="mono-num flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px]">
+					<span
+						>RMSE: <strong class={metricToneClass(gradeVshRmse(vc.active.rmse))}
+							>{fmtNum(vc.active.rmse, 3)}</strong
+						></span
+					>
 					<span>MAE: <strong>{fmtNum(vc.active.mae, 3)}</strong></span>
 					<span>
-						Bias: <strong
-							class={vc.active.bias !== null && Math.abs(vc.active.bias) > 0.03
-								? 'text-amber-700'
-								: 'text-slate-900'}
-						>
+						Bias: <strong class={metricToneClass(gradeVshBias(vc.active.bias))}>
 							{vc.active.bias !== null && vc.active.bias >= 0 ? '+' : ''}{fmtNum(
 								vc.active.bias,
 								3
 							)}
 						</strong>
 					</span>
-					<span>±0.10: <strong>{fmtNum(vc.active.within_10pu_pct, 0)}%</strong></span>
 					<span
-						>R²₁:₁: <strong class={metricToneClass(gradeR2Parity(vc.active.r2))}
-							>{fmtNum(vc.active.r2, 3)}</strong
+						>±0.10: <strong class={metricToneClass(gradeWithin10Pu(vc.active.within_10pu_pct))}
+							>{fmtNum(vc.active.within_10pu_pct, 0)}%</strong
+						></span
+					>
+					<span
+						title={`Lin's CCC=${fmtNum(vc.active.ccc, 3)} | 1:1 R² (NSE)=${fmtNum(vc.active.r2, 3)}.`}
+						>CCC: <strong class={metricToneClass(gradeCcc(vc.active.ccc))}
+							>{fmtNum(vc.active.ccc, 3)}</strong
+						></span
+					>
+					<span
+						title={`Pearson linear correlation r (r²=${fmtNum(vc.active.pearson_r2, 3)}).`}
+						>r: <strong class={metricToneClass(gradePearsonR(vc.active.pearson_r))}
+							>{fmtNum(vc.active.pearson_r, 3)}</strong
 						></span
 					>
 				</div>

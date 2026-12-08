@@ -409,6 +409,7 @@ export interface PermTransformFitEntry {
 	predictor_medians?: Record<string, number>;
 	r2: number | null;
 	r2_adj?: number | null;
+	ccc?: number | null;
 	rmse?: number | null;
 	count: number;
 	physical_warning?: boolean;

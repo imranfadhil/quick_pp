@@ -3734,6 +3734,8 @@ def build_report_context(
     valid_cal_core_count = 0
     core_poro_curve = req_core_poro_curve
     core_r2 = 0.0
+    core_ccc = 0.0
+    core_pearson_r = 0.0
     core_rmse = 0.0
     core_mae = 0.0
     core_bias = 0.0
@@ -3748,6 +3750,8 @@ def build_report_context(
     core_perm_curve = "PERM_TRANS"
     core_perm_is_transform = False
     core_perm_r2 = 0.0
+    core_perm_ccc = 0.0
+    core_perm_pearson_r = 0.0
     core_perm_log_rmse = 0.0
     core_perm_bias_dec = 0.0
     core_perm_factor_err = 1.0
@@ -3830,6 +3834,8 @@ def build_report_context(
         if active_k_stats["count"] >= 3:
             valid_cal_perm_count = int(active_k_stats["count"])
             core_perm_r2 = float(active_k_stats["r2"])
+            core_perm_ccc = float(active_k_stats.get("ccc", 0.0))
+            core_perm_pearson_r = float(active_k_stats.get("pearson_r", 0.0))
             core_perm_log_rmse = float(active_k_stats["log_rmse"])
             core_perm_bias_dec = float(active_k_stats["bias_dec"])
             core_perm_factor_err = float(active_k_stats["factor_err"])
@@ -3892,6 +3898,8 @@ def build_report_context(
             core_mae = float(active_p_stats["mae"])
             core_bias = float(active_p_stats["bias"])
             core_r2 = float(active_p_stats["r2"])
+            core_ccc = float(active_p_stats.get("ccc", 0.0))
+            core_pearson_r = float(active_p_stats.get("pearson_r", 0.0))
             core_within_2pu_pct = float(active_p_stats["within_2pu_pct"])
             if core_r2 < 0.40 or core_rmse > 0.040:
                 anomaly_flags.append(
@@ -4095,6 +4103,7 @@ def build_report_context(
                 "mean_shift_m": round(mean_shift_m, 2),
                 "r2_phie": r2_phie_w,
                 "r2_phit": r2_phit_w,
+                "ccc_poro": float(w_primary_p.get("ccc", 0.0)),
                 "rmse_phi": rmse_phi_w,
                 "bias_phi": bias_phi_w,
                 "within_2pu_pct": within_2pu_w,
@@ -4103,6 +4112,7 @@ def build_report_context(
                 "n_perm_plugs": n_perm_w,
                 "perm_curve": w_perm_col,
                 "r2_perm": r2_perm_w,
+                "ccc_perm": float(w_k_primary.get("ccc", 0.0)),
                 "rmse_log_perm": rmse_log_k_w,
                 "bias_log_perm": bias_log_k_w,
                 "factor_err_perm": factor_err_k_w,
@@ -7435,6 +7445,8 @@ def build_report_context(
         "core_ref": f"{rho_ma_cfg:.2f} g/cc Matrix (Measured RCA mean = {rhoma_mean:.2f} g/cc)",
         "core_poro_curve": core_poro_curve,
         "core_r2": core_r2,
+        "core_ccc": core_ccc,
+        "core_pearson_r": core_pearson_r,
         "core_rmse": core_rmse,
         "core_mae": core_mae,
         "core_bias": core_bias,
@@ -7447,6 +7459,8 @@ def build_report_context(
         "core_perm_is_transform": core_perm_is_transform,
         "core_perm_count": valid_cal_perm_count,
         "core_perm_r2": core_perm_r2,
+        "core_perm_ccc": core_perm_ccc,
+        "core_perm_pearson_r": core_perm_pearson_r,
         "core_perm_log_rmse": core_perm_log_rmse,
         "core_perm_bias_dec": core_perm_bias_dec,
         "core_perm_factor_err": core_perm_factor_err,

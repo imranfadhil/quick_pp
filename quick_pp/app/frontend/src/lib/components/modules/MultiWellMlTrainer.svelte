@@ -10,6 +10,7 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtNum } from '$lib/utils/formatters';
+	import { gradeR2Parity, metricCardToneClass } from '$lib/utils/coreParityMetrics';
 
 	const RESTRICTED_RAW_INPUTS = ['GR', 'RT', 'NPHI', 'RHOB'];
 	const RESTRICTED_FE_INPUTS = [
@@ -526,9 +527,12 @@
 
 				<!-- Overall KPIs -->
 				<div class="grid grid-cols-4 gap-1 text-center mb-2">
-					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
+					<div
+						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1"
+						title="Out-of-sample test R² (Nash-Sutcliffe = 1 − SS_res/SS_tot; < 0 means test error exceeds predicting the test-set mean)."
+					>
 						<div class="text-[9px] text-[var(--text-muted)]">Test R²</div>
-						<div class="mono-num text-xs font-bold text-[var(--status-ok)]">
+						<div class="mono-num text-xs font-bold {metricCardToneClass(gradeR2Parity(res.overall_metrics.r2_score))}">
 							{fmtNum(res.overall_metrics.r2_score, 3)}
 						</div>
 					</div>
@@ -558,7 +562,12 @@
 						<thead class="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
 							<tr class="h-5.5 border-b border-[var(--border-hairline)]">
 								<th class="px-1.5 font-semibold">Target</th>
-								<th class="px-1 text-right font-semibold">R²</th>
+								<th
+									class="px-1 text-right font-semibold"
+									title="Out-of-sample test R² (1 − SS_res/SS_tot; can be < 0 on narrow-variance targets or shifted blind wells)."
+								>
+									Test R²
+								</th>
 								<th class="px-1 text-right font-semibold">MAE</th>
 								<th class="px-1 text-right font-semibold">RMSE</th>
 								<th class="px-1 text-right font-semibold">Cov%</th>
@@ -569,7 +578,10 @@
 							{#each res.target_metrics as tm (tm.Target)}
 								<tr class="h-5.5 hover:bg-[var(--bg-subtle)]/40">
 									<td class="mono-num px-1.5 font-semibold text-[var(--text-primary)]">{tm.Target}</td>
-									<td class="mono-num px-1 text-right font-semibold text-[var(--status-ok)]">
+									<td
+										class="mono-num px-1 text-right font-semibold {metricCardToneClass(gradeR2Parity(tm.R2))}"
+										title={`Out-of-sample R² = ${fmtNum(tm.R2, 4)} (1 − SS_res/SS_tot; < 0 means worse than predicting the test mean).`}
+									>
 										{fmtNum(tm.R2, 3)}
 									</td>
 									<td class="mono-num px-1 text-right">{fmtNum(tm.MAE, 3)}</td>

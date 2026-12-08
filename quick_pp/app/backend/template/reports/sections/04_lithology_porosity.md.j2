@@ -98,21 +98,21 @@ $$V_{sand} + V_{silt} + V_{clay} = 1, \quad \phi_D = \frac{\rho_{ma} - \rho_b}{\
 | Klinkenberg Slippage Pressure | $P_m$ | {{ "%.1f"|format(poro_params.mean_pore_pressure) }} | $\text{psi}$ | {{ poro_params.klinkenberg_method }} Correlation (`CPERM_AIR` / `CPERM_ORI` $\to$ `CPERM`) |
 {% endif %}
 {% if poro_params.core_count > 0 %}
-| Core-to-Log Porosity Parity (`CPORE` $\times$ `{{ poro_params.core_poro_curve|default('PHIT') }}`) | $R^2$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_r2) }} / {{ "%.3f"|format(poro_params.core_rmse) }} | $\text{v/v}$ | Bias $= {{ "%+.3f"|format(poro_params.core_bias) }}\text{ v/v}$, Within $\pm 2\text{ p.u.} = {{ "%.0f"|format(poro_params.core_within_2pu_pct|default(0.0)) }}\%$ |
+| Core-to-Log Porosity Parity (`CPORE` $\times$ `{{ poro_params.core_poro_curve|default('PHIT') }}`) | $R^2_{1:1}$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_r2) }} / {{ "%.3f"|format(poro_params.core_rmse) }} | $\text{v/v}$ | $\text{CCC} = {{ "%.2f"|format(poro_params.core_ccc|default(0.0)) }}$, Bias $= {{ "%+.3f"|format(poro_params.core_bias) }}\text{ v/v}$, Within $\pm 2\text{ p.u.} = {{ "%.0f"|format(poro_params.core_within_2pu_pct|default(0.0)) }}\%$ |
 {% if poro_params.core_poro_curve == 'PHIE' and poro_params.core_phit_stats and poro_params.core_phit_stats.count >= 3 %}
-| Secondary Total Porosity Parity (`CPORE` $\times$ `PHIT`) | $R^2$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_phit_stats.r2) }} / {{ "%.3f"|format(poro_params.core_phit_stats.rmse) }} | $\text{v/v}$ | Bias $= {{ "%+.3f"|format(poro_params.core_phit_stats.bias) }}\text{ v/v}$ ($n = {{ poro_params.core_phit_stats.count }}$ plugs) |
+| Secondary Total Porosity Parity (`CPORE` $\times$ `PHIT`) | $R^2_{1:1}$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_phit_stats.r2) }} / {{ "%.3f"|format(poro_params.core_phit_stats.rmse) }} | $\text{v/v}$ | $\text{CCC} = {{ "%.2f"|format(poro_params.core_phit_stats.ccc|default(0.0)) }}$, Bias $= {{ "%+.3f"|format(poro_params.core_phit_stats.bias) }}\text{ v/v}$ ($n = {{ poro_params.core_phit_stats.count }}$ plugs) |
 {% elif poro_params.core_poro_curve == 'PHIT' and poro_params.core_phie_stats and poro_params.core_phie_stats.count >= 3 %}
-| Secondary Effective Porosity Parity (`CPORE` $\times$ `PHIE`) | $R^2$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_phie_stats.r2) }} / {{ "%.3f"|format(poro_params.core_phie_stats.rmse) }} | $\text{v/v}$ | Bias $= {{ "%+.3f"|format(poro_params.core_phie_stats.bias) }}\text{ v/v}$ ($n = {{ poro_params.core_phie_stats.count }}$ plugs) |
+| Secondary Effective Porosity Parity (`CPORE` $\times$ `PHIE`) | $R^2_{1:1}$ / $\text{RMSE}$ | {{ "%.2f"|format(poro_params.core_phie_stats.r2) }} / {{ "%.3f"|format(poro_params.core_phie_stats.rmse) }} | $\text{v/v}$ | $\text{CCC} = {{ "%.2f"|format(poro_params.core_phie_stats.ccc|default(0.0)) }}$, Bias $= {{ "%+.3f"|format(poro_params.core_phie_stats.bias) }}\text{ v/v}$ ($n = {{ poro_params.core_phie_stats.count }}$ plugs) |
 {% endif %}
 {% endif %}
 {% if is_single_well and poro_params.core_perm_count and poro_params.core_perm_count > 0 %}
-| Core Permeability Parity (`CPERM` $\times$ `{{ poro_params.core_perm_curve|default('PERM_TRANS') }}`) | $R^2$ / Factor Error | {{ "%.2f"|format(poro_params.core_perm_r2) }} / {{ "%.1f"|format(poro_params.core_perm_factor_err) }}$\times$ | $\text{log}_{10}\text{ mD}$ | Within $\pm 0.5\text{ dec} = {{ "%.0f"|format(poro_params.core_perm_within_half_dec_pct|default(0.0)) }}\%$ ($n = {{ poro_params.core_perm_count }}$) |
+| Core Permeability Parity (`CPERM` $\times$ `{{ poro_params.core_perm_curve|default('PERM_TRANS') }}`) | $R^2_{1:1}$ / Factor Error | {{ "%.2f"|format(poro_params.core_perm_r2) }} / {{ "%.1f"|format(poro_params.core_perm_factor_err) }}$\times$ | $\text{log}_{10}\text{ mD}$ | $\text{CCC} = {{ "%.2f"|format(poro_params.core_perm_ccc|default(0.0)) }}$, Within $\pm 0.5\text{ dec} = {{ "%.0f"|format(poro_params.core_perm_within_half_dec_pct|default(0.0)) }}\%$ ($n = {{ poro_params.core_perm_count }}$) |
 {% endif %}
 
 {% if well_core_parity and (poro_params.core_r2 < 0.40 or poro_params.core_count == 0) and not is_single_well %}
 #### Well-by-Well Core-to-Log Porosity Parity & Depth Alignment Diagnostics
 
-| Well Name | Active Curve | Valid Plugs | Applied Shift (m) | $R^2$ ($\phi_e$) | $R^2$ ($\phi_t$) | RMSE (v/v) | Mean Bias (v/v) | Within $\pm 2\text{ p.u.}$ | Parity Status | Diagnostic Recommendation |
+| Well Name | Active Curve | Valid Plugs | Applied Shift (m) | $R^2_{1:1}$ ($\phi_e$) | $R^2_{1:1}$ ($\phi_t$) | RMSE (v/v) | Mean Bias (v/v) | Within $\pm 2\text{ p.u.}$ | Parity Status | Diagnostic Recommendation |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 {% for wp in well_core_parity %}
 | **{{ wp.well_name }}** | `{{ wp.poro_curve|default('PHIE') }}` | {{ wp.n_plugs }} | {{ "%+.2f"|format(wp.mean_shift_m) }} | {{ "%.2f"|format(wp.r2_phie) }} | {{ "%.2f"|format(wp.r2_phit) }} | {{ "%.3f"|format(wp.rmse_phi) }} | {{ "%+.3f"|format(wp.bias_phi) }} | {{ "%.0f"|format(wp.within_2pu_pct|default(0.0)) }}% | **{{ wp.status }}** | {{ wp.recommendation }} |

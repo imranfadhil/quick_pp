@@ -35,10 +35,13 @@
 	import { resolveHcQcFiltrate } from '$lib/utils/hcCorrQc';
 	import {
 		buildPoroStatsTooltip,
+		buildVshStatsTooltip,
 		gradeCcc,
 		gradePoroBias,
 		gradePoroRmse,
 		gradeR2Parity,
+		gradeVshBias,
+		gradeVshRmse,
 		metricCardToneClass
 	} from '$lib/utils/coreParityMetrics';
 	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
@@ -3059,10 +3062,10 @@
 				{#if wellData.vshComparison.allGood.count === 0}
 					<p class="mb-1 text-[10px] text-amber-700">No paired gamma and NPHI/RHOB samples are available for calibration.</p>
 				{/if}
-				<div class="grid grid-cols-4 gap-1 text-center">
+				<div class="grid grid-cols-4 gap-1 text-center" title={buildVshStatsTooltip(vStat)}>
 					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
 						<div class="text-[9.5px] text-[var(--text-muted)]">RMSE</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+						<div class="mono-num text-[11px] font-bold {metricCardToneClass(gradeVshRmse(vStat.rmse))}">
 							{fmtNum(vStat.rmse, 3)}
 						</div>
 					</div>
@@ -3074,14 +3077,17 @@
 					</div>
 					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
 						<div class="text-[9.5px] text-[var(--text-muted)]">Bias</div>
-						<div class="mono-num text-[11px] font-bold {vStat.bias !== null && Math.abs(vStat.bias) > 0.03 ? 'text-amber-700' : 'text-[var(--text-primary)]'}">
+						<div class="mono-num text-[11px] font-bold {metricCardToneClass(gradeVshBias(vStat.bias))}">
 							{vStat.bias !== null && vStat.bias >= 0 ? '+' : ''}{fmtNum(vStat.bias, 3)}
 						</div>
 					</div>
-					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
-						<div class="text-[9.5px] text-[var(--text-muted)]">R²₁:₁</div>
-						<div class="mono-num text-[11px] font-bold {metricCardToneClass(gradeR2Parity(vStat.r2))}">
-							{fmtNum(vStat.r2, 3)}
+					<div
+						class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1"
+						title={`Lin's CCC=${fmtNum(vStat.ccc, 3)} | Pearson r=${fmtNum(vStat.pearson_r, 3)} | 1:1 R² (NSE)=${fmtNum(vStat.r2, 3)}`}
+					>
+						<div class="text-[9.5px] text-[var(--text-muted)]">CCC</div>
+						<div class="mono-num text-[11px] font-bold {metricCardToneClass(gradeCcc(vStat.ccc))}">
+							{fmtNum(vStat.ccc, 3)}
 						</div>
 					</div>
 				</div>
@@ -3269,8 +3275,11 @@
 										{rmseVal !== null ? fmtNum(rmseVal, 3) : '—'}
 									</div>
 								</div>
-								<div class="rounded-xs bg-[var(--bg-app)] p-0.5">
-									<div class="text-[8.5px] text-[var(--text-muted)]">Blind R²</div>
+								<div
+									class="rounded-xs bg-[var(--bg-app)] p-0.5"
+									title={`Blind gauge-hole 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot; < 0 means synthetic error exceeds gauge-hole variance).${(badholeRhobSummary as any).good_hole_ccc != null ? ` CCC=${fmtNum((badholeRhobSummary as any).good_hole_ccc, 2)} | r=${fmtNum((badholeRhobSummary as any).good_hole_pearson_r, 2)}.` : ''}`}
+								>
+									<div class="text-[8.5px] text-[var(--text-muted)]">Blind R²₁:₁</div>
 									<div class="mono-num font-bold {r2Val === null ? 'text-slate-500' : r2Val >= 0.6 ? 'text-emerald-700' : r2Val >= 0.3 ? 'text-amber-700' : 'text-red-700'}">
 										{r2Val !== null ? fmtNum(r2Val, 2) : '—'}
 									</div>
@@ -3305,8 +3314,11 @@
 												{nRmse !== null ? fmtNum(nRmse, 3) : '—'}
 											</div>
 										</div>
-										<div class="rounded-xs bg-[var(--bg-app)] p-0.5">
-											<div class="text-[8.5px] text-[var(--text-muted)]">Blind R²</div>
+										<div
+											class="rounded-xs bg-[var(--bg-app)] p-0.5"
+											title={`Blind gauge-hole 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot; < 0 means synthetic error exceeds gauge-hole variance).${(badholeNphiSummary as any).good_hole_ccc != null ? ` CCC=${fmtNum((badholeNphiSummary as any).good_hole_ccc, 2)} | r=${fmtNum((badholeNphiSummary as any).good_hole_pearson_r, 2)}.` : ''}`}
+										>
+											<div class="text-[8.5px] text-[var(--text-muted)]">Blind R²₁:₁</div>
 											<div class="mono-num font-bold {nR2 === null ? 'text-slate-500' : nR2 >= 0.5 ? 'text-emerald-700' : nR2 >= 0.25 ? 'text-amber-700' : 'text-red-700'}">
 												{nR2 !== null ? fmtNum(nR2, 2) : '—'}
 											</div>

@@ -1210,7 +1210,7 @@
 			) {
 				const vc = wellData.vshComparison;
 				return {
-					title: `Vshale Calibration (VSH_GR × VSH_DN) Depth Error Comparison (n=${vc.active.count} | RMSE=${vc.active.rmse ?? '—'}, Bias=${vc.active.bias !== null ? `${vc.active.bias >= 0 ? '+' : ''}${vc.active.bias}` : '—'}, R²=${vc.active.r2 ?? '—'})`,
+					title: `Vshale Calibration (VSH_GR × VSH_DN) Depth Error Comparison (n=${vc.active.count} | RMSE=${vc.active.rmse ?? '—'}, Bias=${vc.active.bias !== null ? `${vc.active.bias >= 0 ? '+' : ''}${vc.active.bias}` : '—'}, CCC=${vc.active.ccc ?? '—'}, r=${vc.active.pearson_r ?? '—'})`,
 					columns: [
 						{ key: 'DEPTH', label: 'Depth', unit: 'm', numeric: true, decimals: 2 },
 						{ key: 'ZONE', label: 'Zone' },

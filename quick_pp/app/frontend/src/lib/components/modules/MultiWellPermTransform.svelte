@@ -23,6 +23,12 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtNum } from '$lib/utils/formatters';
 	import {
+		computeAgreementStats,
+		gradeR2Parity,
+		metricCardToneClass,
+		metricToneClass
+	} from '$lib/utils/coreParityMetrics';
+	import {
 		evalPermTransformEquation,
 		formatPermFormulaBadge,
 		getFitExtraCoeffs,
@@ -61,7 +67,13 @@
 		extraPreds: readonly PermTransformExtraPredictor[] = [],
 		extraCoeffs: Record<string, number> = {},
 		extraSeries: Partial<Record<PermTransformExtraPredictor, (number | null)[]>> = {}
-	): { r2: number | null; r2_adj: number | null; rmse: number | null; count: number } {
+	): {
+		r2: number | null;
+		r2_adj: number | null;
+		ccc: number | null;
+		rmse: number | null;
+		count: number;
+	} {
 		const logTrue: number[] = [];
 		const logPred: number[] = [];
 		for (let i = 0; i < phitVals.length; i++) {
@@ -99,7 +111,7 @@
 		}
 		const count = logTrue.length;
 		if (count < 2) {
-			return { r2: null, r2_adj: null, rmse: null, count };
+			return { r2: null, r2_adj: null, ccc: null, rmse: null, count };
 		}
 		const meanTrue = logTrue.reduce((acc, v) => acc + v, 0) / count;
 		let ssRes = 0;
@@ -115,8 +127,9 @@
 			count > nPred + 1 && ssTot > 1e-12
 				? Number((1.0 - (1.0 - r2Raw) * ((count - 1) / (count - nPred - 1))).toFixed(4))
 				: r2;
+		const ag = computeAgreementStats(logTrue, logPred);
 		const rmse = Number(Math.sqrt(ssRes / count).toFixed(4));
-		return { r2, r2_adj, rmse, count };
+		return { r2, r2_adj, ccc: ag.ccc, rmse, count };
 	}
 
 	function syncActiveWellPermCurves(
@@ -290,6 +303,7 @@
 				extra_coeffs: isMultivariate ? { ...nextExtraCoeffs } : undefined,
 				r2: stats.r2 ?? res.global_fit?.r2 ?? null,
 				r2_adj: stats.r2_adj ?? res.global_fit?.r2_adj ?? null,
+				ccc: stats.ccc ?? res.global_fit?.ccc ?? null,
 				rmse: stats.rmse ?? res.global_fit?.rmse ?? null,
 				count: stats.count || (res.global_fit?.count ?? 0),
 				physical_warning: physWarn
@@ -351,6 +365,7 @@
 					extra_coeffs: isMultivariate ? { ...nextExtraCoeffs } : undefined,
 					r2: stats.r2 ?? nextFits[targetKey]?.r2 ?? null,
 					r2_adj: stats.r2_adj ?? nextFits[targetKey]?.r2_adj ?? null,
+					ccc: stats.ccc ?? nextFits[targetKey]?.ccc ?? null,
 					rmse: stats.rmse ?? nextFits[targetKey]?.rmse ?? null,
 					count: stats.count || (nextFits[targetKey]?.count ?? 0),
 					physical_warning: physWarn
@@ -1675,8 +1690,11 @@
 											? `${fmtNum(cloudQc.p10_p90_coverage * 100, 1)}%`
 											: '—'}
 										{#if cloudQc.r2_p50 != null}
-											<span class="ml-1 text-[8.5px] font-normal text-[var(--text-muted)]">
-												· P50 R² {fmtNum(cloudQc.r2_p50, 2)}
+											<span
+												class="ml-1 text-[8.5px] font-normal {metricToneClass(gradeR2Parity(cloudQc.r2_p50))}"
+												title="P50 median 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot in log₁₀(K); can be < 0 on skewed or narrow-variance rock types)."
+											>
+												· P50 R²₁:₁ {fmtNum(cloudQc.r2_p50, 2)}
 											</span>
 										{/if}
 									</div>
@@ -1735,8 +1753,11 @@
 									<th class="px-1 text-right font-semibold" title="P50 median RMSE in log10(K)">
 										P50 RMSE
 									</th>
-									<th class="px-1 text-right font-semibold" title="P50 median R² in log10(K)">
-										P50 R²
+									<th
+										class="px-1 text-right font-semibold"
+										title="P50 median 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot in log₁₀(K); can be < 0 on skewed or narrow-variance rock types)"
+									>
+										P50 R²₁:₁
 									</th>
 									<th class="px-1 text-right font-semibold">N</th>
 								</tr>
@@ -1775,7 +1796,10 @@
 										<td class="mono-num px-1 text-right text-[10px]">
 											{fit.rmse != null ? fmtNum(fit.rmse, 3) : '—'}
 										</td>
-										<td class="mono-num px-1 text-right text-[10px] font-semibold text-violet-700">
+										<td
+											class="mono-num px-1 text-right text-[10px] font-semibold {metricCardToneClass(gradeR2Parity(fit.r2))}"
+											title="P50 median 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot in log₁₀(K); < 0 means median residual variance exceeds sample variance)."
+										>
 											{fit.r2 != null ? fmtNum(fit.r2, 3) : '—'}
 										</td>
 										<td class="mono-num px-1 text-right text-[10px]">
@@ -1822,10 +1846,10 @@
 								<th
 									class="px-1 text-right font-semibold"
 									title={isMultiRes
-										? 'Coefficient of determination in log10(K) space (hover value for Adjusted R²)'
-										: 'Coefficient of determination in log10(K) space'}
+										? '1 − SS_res/SS_tot in log₁₀(K): OLS R² for auto-fits, or Nash-Sutcliffe Efficiency when manually edited/copied (< 0 if offset exceeds sample variance). Hover value for Adjusted R².'
+										: '1 − SS_res/SS_tot in log₁₀(K): OLS R² for auto-fits, or Nash-Sutcliffe Efficiency when manually edited/copied (< 0 if offset exceeds sample variance).'}
 								>
-									R²
+									{projectData.permTransformManualEdits ? 'R²₁:₁' : 'R²'}
 								</th>
 								<th class="px-1 text-right font-semibold">N</th>
 								{#if !isGlobalFit}
@@ -1916,10 +1940,12 @@
 											: '—'}
 									</td>
 									<td
-										class="mono-num px-1 text-right text-[10.5px] font-semibold text-[var(--status-ok)]"
+										class="mono-num px-1 text-right text-[10.5px] font-semibold {fit.count && fit.count > 0 ? metricCardToneClass(gradeR2Parity(fit.r2)) : 'text-[var(--text-muted)]'}"
 										title={fit.r2_adj != null
-											? `R² = ${fmtNum(fit.r2, 4)} · Adjusted R² = ${fmtNum(fit.r2_adj, 4)}`
-											: undefined}
+											? `R² = ${fmtNum(fit.r2, 4)} · Adjusted R² = ${fmtNum(fit.r2_adj, 4)}${fit.ccc != null ? ` · CCC = ${fmtNum(fit.ccc, 3)}` : ''}${projectData.permTransformManualEdits ? ' (manual edit: Nash-Sutcliffe 1 − SS_res/SS_tot; < 0 means worse than sample mean)' : ''}`
+											: projectData.permTransformManualEdits
+												? `Manual edit 1:1 R² (NSE) = ${fmtNum(fit.r2, 4)}${fit.ccc != null ? ` · CCC = ${fmtNum(fit.ccc, 3)}` : ''} (< 0 means worse than predicting the sample mean)`
+												: undefined}
 									>
 										{fit.r2 != null && fit.count && fit.count > 0
 											? fmtNum(fit.r2, 3)

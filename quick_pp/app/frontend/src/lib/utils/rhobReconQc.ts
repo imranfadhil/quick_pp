@@ -14,6 +14,7 @@
  */
 
 import { depthFromMeters, type DepthUnit } from './depthUnits.ts';
+import { computeAgreementStats } from './coreParityMetrics.ts';
 import {
 	TRACK_HEADER_MARGIN_L,
 	TRACK_HEADER_MARGIN_R,
@@ -73,6 +74,9 @@ export interface RhobReconQcSummary {
 	goodHoleRmse: number | null;
 	goodHoleMae: number | null;
 	goodHoleR2: number | null;
+	goodHoleCcc: number | null;
+	goodHolePearsonR: number | null;
+	goodHoleStd: number | null;
 	goodHoleBias: number | null;
 	meanDrhob: number | null;
 	meanAbsDrhob: number | null;
@@ -87,6 +91,9 @@ export interface RhobReconQcSummary {
 	nphiReconstructedCount: number;
 	nphiGoodHoleRmse: number | null;
 	nphiGoodHoleR2: number | null;
+	nphiGoodHoleCcc: number | null;
+	nphiGoodHolePearsonR: number | null;
+	nphiGoodHoleStd: number | null;
 	nphiGoodHoleBias: number | null;
 	meanDnphi: number | null;
 	vshDnVsGrMedianAbs: number | null;
@@ -366,6 +373,9 @@ export function computeRhobReconQcSummary(
 	let goodHoleRmse: number | null = null;
 	let goodHoleMae: number | null = null;
 	let goodHoleR2: number | null = null;
+	let goodHoleCcc: number | null = null;
+	let goodHolePearsonR: number | null = null;
+	let goodHoleStd: number | null = null;
 	let goodHoleBias: number | null = null;
 	if (ghErrs.length > 0) {
 		const n = ghErrs.length;
@@ -373,10 +383,13 @@ export function computeRhobReconQcSummary(
 		goodHoleRmse = Math.sqrt(sumSq / n);
 		goodHoleMae = ghErrs.reduce((acc, e) => acc + Math.abs(e), 0) / n;
 		goodHoleBias = ghErrs.reduce((acc, e) => acc + e, 0) / n;
-		const meanY = ghTrues.reduce((acc, y) => acc + y, 0) / n;
-		const ssTot = ghTrues.reduce((acc, y) => acc + (y - meanY) ** 2, 0);
-		if (ssTot > 1e-12) {
-			goodHoleR2 = 1.0 - sumSq / ssTot;
+		if (n > 1) {
+			const ghPreds = ghTrues.map((y, i) => y + ghErrs[i]);
+			const ag = computeAgreementStats(ghTrues, ghPreds);
+			goodHoleR2 = ag.r2;
+			goodHoleCcc = ag.ccc;
+			goodHolePearsonR = ag.pearson_r;
+			goodHoleStd = ag.stdX;
 		}
 	}
 
@@ -473,16 +486,22 @@ export function computeRhobReconQcSummary(
 
 	let nphiGoodHoleRmse: number | null = null;
 	let nphiGoodHoleR2: number | null = null;
+	let nphiGoodHoleCcc: number | null = null;
+	let nphiGoodHolePearsonR: number | null = null;
+	let nphiGoodHoleStd: number | null = null;
 	let nphiGoodHoleBias: number | null = null;
 	if (nGhErrs.length > 0) {
 		const nn = nGhErrs.length;
 		const sumSqN = nGhErrs.reduce((acc, e) => acc + e * e, 0);
 		nphiGoodHoleRmse = Math.sqrt(sumSqN / nn);
 		nphiGoodHoleBias = nGhErrs.reduce((acc, e) => acc + e, 0) / nn;
-		const meanYn = nGhTrues.reduce((acc, y) => acc + y, 0) / nn;
-		const ssTotN = nGhTrues.reduce((acc, y) => acc + (y - meanYn) ** 2, 0);
-		if (ssTotN > 1e-12) {
-			nphiGoodHoleR2 = 1.0 - sumSqN / ssTotN;
+		if (nn > 1) {
+			const nGhPreds = nGhTrues.map((y, i) => y + nGhErrs[i]);
+			const agN = computeAgreementStats(nGhTrues, nGhPreds);
+			nphiGoodHoleR2 = agN.r2;
+			nphiGoodHoleCcc = agN.ccc;
+			nphiGoodHolePearsonR = agN.pearson_r;
+			nphiGoodHoleStd = agN.stdX;
 		}
 	}
 	const meanDnphi =
@@ -496,7 +515,7 @@ export function computeRhobReconQcSummary(
 			id: 'gh_fidelity',
 			label: 'Good-Hole Fidelity',
 			status: goodHoleRmse <= 0.06 ? 'pass' : goodHoleRmse <= 0.12 ? 'warn' : 'fail',
-			detail: `RHOB_SYN vs measured RHOB RMSE = ${goodHoleRmse.toFixed(3)} g/cc${goodHoleR2 !== null ? ` (R² = ${goodHoleR2.toFixed(2)})` : ''} across ${ghErrs.length} gauge-hole pts${goodHoleHcExcluded > 0 ? ` (${goodHoleHcExcluded} HC pay pts excluded)` : ''}.`
+			detail: `RHOB_SYN vs measured RHOB RMSE = ${goodHoleRmse.toFixed(3)} g/cc${goodHoleR2 !== null ? ` (R²₁:₁ = ${goodHoleR2.toFixed(2)}${goodHoleCcc !== null ? `, CCC = ${goodHoleCcc.toFixed(2)}` : ''})` : ''} across ${ghErrs.length} gauge-hole pts${goodHoleHcExcluded > 0 ? ` (${goodHoleHcExcluded} HC pay pts excluded)` : ''}.`
 		});
 	}
 	if (hasSynthetic && goodHoleBias !== null) {
@@ -561,7 +580,7 @@ export function computeRhobReconQcSummary(
 			id: 'nphi_gh_fidelity',
 			label: 'NPHI Good-Hole Fidelity',
 			status: nphiGoodHoleRmse <= 0.03 ? 'pass' : nphiGoodHoleRmse <= 0.06 ? 'warn' : 'fail',
-			detail: `NPHI_SYN vs measured NPHI RMSE = ${nphiGoodHoleRmse.toFixed(3)} v/v${nphiGoodHoleR2 !== null ? ` (R² = ${nphiGoodHoleR2.toFixed(2)})` : ''} across ${nGhErrs.length} gauge-hole pts.`
+			detail: `NPHI_SYN vs measured NPHI RMSE = ${nphiGoodHoleRmse.toFixed(3)} v/v${nphiGoodHoleR2 !== null ? ` (R²₁:₁ = ${nphiGoodHoleR2.toFixed(2)}${nphiGoodHoleCcc !== null ? `, CCC = ${nphiGoodHoleCcc.toFixed(2)}` : ''})` : ''} across ${nGhErrs.length} gauge-hole pts.`
 		});
 	}
 	if (hasReconstructed && vshDnVsGrMedianAbs !== null) {
@@ -594,6 +613,9 @@ export function computeRhobReconQcSummary(
 		goodHoleRmse,
 		goodHoleMae,
 		goodHoleR2,
+		goodHoleCcc,
+		goodHolePearsonR,
+		goodHoleStd,
 		goodHoleBias,
 		meanDrhob,
 		meanAbsDrhob,
@@ -608,6 +630,9 @@ export function computeRhobReconQcSummary(
 		nphiReconstructedCount,
 		nphiGoodHoleRmse,
 		nphiGoodHoleR2,
+		nphiGoodHoleCcc,
+		nphiGoodHolePearsonR,
+		nphiGoodHoleStd,
 		nphiGoodHoleBias,
 		meanDnphi,
 		vshDnVsGrMedianAbs,
