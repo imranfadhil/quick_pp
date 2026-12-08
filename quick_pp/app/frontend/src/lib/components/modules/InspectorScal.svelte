@@ -4,11 +4,13 @@
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { zoneSelectionKey, zoneSelectionLabel } from '$lib/state/projectParams.svelte';
 	import { appStatus } from '$lib/state/status.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { summarizeCoreShift } from '$lib/utils/coreDepthShift';
 	import { METERS_PER_FOOT } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { satBasisCurves } from '$lib/utils/satBasis';
@@ -97,6 +99,19 @@
 			? wellData.coreSamples.length
 			: wellData.getBaseCorePlugs().length
 	);
+
+	const coreShiftSectionBadge = $derived.by(() => {
+		if (wellData.coreShiftDirty || wellData.coreShiftApplied) {
+			return summarizeCoreShift({
+				mode: wellData.coreShiftMode,
+				deltaM: wellData.coreShiftDelta,
+				stretchFactor: wellData.coreStretchFactor,
+				tiePoints: wellData.coreTiePoints,
+				unit: depthDisplay.unit
+			}).shortBadge;
+		}
+		return `${totalCorePlugCount} PLUGS`;
+	});
 
 	function setCoreLithology(lith: 'sandstone' | 'friable_sandstone' | 'carbonate') {
 		workbench.scalParams.core_lithology = lith;
@@ -1291,9 +1306,7 @@
 		<SavedParamsIndicator modules={['scal']} />
 		<ParameterSection
 			title="1. Core Depth Shift & Alignment"
-			badge={wellData.coreShiftDirty
-				? `Shift ${wellData.coreShiftDelta >= 0 ? '+' : ''}${fmtNum(wellData.coreShiftDelta, 2)}m`
-				: `${totalCorePlugCount} PLUGS`}
+			badge={coreShiftSectionBadge}
 			defaultOpen={false}
 		>
 			<CoreDepthShiftPanel defaultTarget="combined" />

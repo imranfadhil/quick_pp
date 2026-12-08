@@ -20,6 +20,7 @@
 	} from '$lib/utils/petrophysicsColors';
 	import { fmtNum, fmtPerm } from '$lib/utils/formatters';
 	import { depthAxisTicks, depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
+	import { analyzeTiePointSegments, type TieSegmentSeverity } from '$lib/utils/coreDepthShift';
 	import { scaleLithologyForPlot, stackFluidPoreVolumes } from '$lib/utils/lithologyPlot';
 	import {
 		buildMobilityPoints,
@@ -1003,6 +1004,44 @@
 	let intervalSelectMode = $state<boolean>(false);
 	let selectingInterval = $state<{ startDepth: number; currentDepth: number } | null>(null);
 
+	// Interactive Core Depth-Matching tie-point picking, dragging & unshifted ghost state
+	let showCoreUnshiftedGhost = $derived(
+		workbench.coreTiePick.showUnshiftedGhost || workbench.coreTiePick.active
+	);
+	let showCoreTieOverlay = $derived(
+		workbench.coreTiePick.active ||
+			(workbench.coreTiePick.showTieOverlay &&
+				wellData.coreTiePoints.length > 0 &&
+				(workbench.singleWellStep === 'scal' ||
+					wellData.coreShiftMode === 'tie-points' ||
+					wellData.coreShiftDirty))
+	);
+	let tieSegmentAnalyses = $derived(analyzeTiePointSegments(wellData.coreTiePoints));
+	let pickHoverState = $state<{
+		plotDepth: number;
+		mdDepth: number;
+		pct: number;
+		snappedPlug: { rawDepth: number; displayedDepth: number; label: string } | null;
+	} | null>(null);
+	let pickDragState = $state<{
+		startClientY: number;
+		coreRawDepth: number;
+		coreDisplayDepth: number;
+		plugLabel: string | null;
+		currentLogMd: number;
+		moved: boolean;
+	} | null>(null);
+	let tieDragState = $state<{ idx: number; depthMd: number } | null>(null);
+
+	$effect(() => {
+		if (!workbench.coreTiePick.active) {
+			pickHoverState = null;
+			pickDragState = null;
+		} else if (intervalSelectMode) {
+			intervalSelectMode = false;
+		}
+	});
+
 	// Current visible Y (depth) range on the plot
 	let yRange = $state<[number, number]>([1000, 1100]);
 	let lastFilterKey = '';
@@ -1725,6 +1764,53 @@
 		}
 
 		return { cporeX, cporeY, cporeCustom, cpermX, cpermY, cpermCustom };
+	}
+
+	function buildCoreGhostMarkerData() {
+		const cporeGhostX: number[] = [];
+		const cporeGhostY: number[] = [];
+		const cporeGhostCustom: Array<[number, string]> = [];
+		const cpermGhostX: number[] = [];
+		const cpermGhostY: number[] = [];
+		const cpermGhostCustom: Array<[number, string]> = [];
+
+		if (!showCoreUnshiftedGhost) {
+			return {
+				cporeGhostX,
+				cporeGhostY,
+				cporeGhostCustom,
+				cpermGhostX,
+				cpermGhostY,
+				cpermGhostCustom
+			};
+		}
+
+		const plugs = wellData.getBaseCorePlugs();
+		for (const p of plugs) {
+			const rawD = p.raw_depth;
+			if (!Number.isFinite(rawD) || !wellData.isDepthInActiveFilter(rawD)) continue;
+			const d = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawD) : rawD;
+			const label = `${formatLogDepth(d, 2)}${p.sample_name ? ` • ${p.sample_name}` : ''} (Unshifted)`;
+			if (p.porosity !== null && Number.isFinite(p.porosity) && p.porosity > 0) {
+				cporeGhostX.push(p.porosity);
+				cporeGhostY.push(d);
+				cporeGhostCustom.push([p.porosity, label]);
+			}
+			if (p.permeability !== null && Number.isFinite(p.permeability) && p.permeability > 0) {
+				cpermGhostX.push(p.permeability);
+				cpermGhostY.push(d);
+				cpermGhostCustom.push([p.permeability, label]);
+			}
+		}
+
+		return {
+			cporeGhostX,
+			cporeGhostY,
+			cporeGhostCustom,
+			cpermGhostX,
+			cpermGhostY,
+			cpermGhostCustom
+		};
 	}
 
 	function buildTracesAndLayout() {
@@ -3197,6 +3283,34 @@
 			indices,
 			plotDepthsAll
 		);
+		const {
+			cporeGhostX,
+			cporeGhostY,
+			cporeGhostCustom,
+			cpermGhostX,
+			cpermGhostY,
+			cpermGhostCustom
+		} = buildCoreGhostMarkerData();
+		if (cporeGhostX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: 'CPORE_UNSHIFTED',
+				x: cporeGhostX,
+				customdata: cporeGhostCustom,
+				y: cporeGhostY,
+				xaxis: 'x5',
+				yaxis: 'y',
+				marker: {
+					color: 'rgba(217, 119, 6, 0.14)',
+					size: 6,
+					symbol: 'circle-open',
+					line: { color: 'rgba(217, 119, 6, 0.72)', width: 1.3 }
+				},
+				hovertemplate:
+					'Unshifted Core Poro: %{customdata[0]:.3f} v/v (%{customdata[1]})<extra></extra>'
+			});
+		}
 		if (cporeX.length > 0) {
 			cporeTraceIdx = traces.length;
 			traces.push({
@@ -3340,6 +3454,25 @@
 					hovertemplate: 'PERM_BLK: %{x:.2f} mD<extra></extra>'
 				});
 			}
+		}
+		if (cpermGhostX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: 'CPERM_UNSHIFTED',
+				x: cpermGhostX,
+				customdata: cpermGhostCustom,
+				y: cpermGhostY,
+				xaxis: 'x6',
+				yaxis: 'y',
+				marker: {
+					color: 'rgba(217, 119, 6, 0.14)',
+					size: 6,
+					symbol: 'diamond-open',
+					line: { color: 'rgba(217, 119, 6, 0.72)', width: 1.3 }
+				},
+				hovertemplate: 'Unshifted Core Perm: %{x:.2f} mD (%{customdata[1]})<extra></extra>'
+			});
 		}
 		if (cpermX.length > 0) {
 			cpermTraceIdx = traces.length;
@@ -4284,6 +4417,7 @@
 			projectData.rockTypingResult,
 			projectData.drtClassifierPropagated,
 			projectData.drtPropagationMode,
+			showCoreUnshiftedGhost,
 			renderGen,
 			...NON_CORE_TRACK_MNEMONICS.map((m) => curves[m])
 		];
@@ -4493,6 +4627,168 @@
 		const ratio = (depth - topD) / span;
 		if (ratio < 0 || ratio > 1) return null;
 		return ratio * 100;
+	}
+
+	function depthToUnclampedPercent(depth: number): number | null {
+		const [d0, d1] = yRange;
+		if (!Number.isFinite(d0) || !Number.isFinite(d1) || d0 === d1) return null;
+		const topD = Math.min(d0, d1);
+		const botD = Math.max(d0, d1);
+		const span = botD - topD;
+		if (span <= 0) return null;
+		return ((depth - topD) / span) * 100;
+	}
+
+	function mdToPlotDepth(md: number): number {
+		return effectiveDepthIndex === 'TVDSS' ? mdToTvdss(md) : md;
+	}
+
+	function formatDeltaDisplay(deltaM: number): string {
+		const v = depthFromMeters(deltaM, depthDisplay.unit);
+		return `${v >= 0 ? '+' : ''}${fmtNum(v, 2)} ${depthDisplay.unit}`;
+	}
+
+	function getTieSeverityForIndex(idx: number): TieSegmentSeverity {
+		let worst: TieSegmentSeverity = 'ok';
+		for (const seg of tieSegmentAnalyses) {
+			if (seg.fromIdx === idx || seg.toIdx === idx) {
+				if (seg.severity === 'bad') return 'bad';
+				if (seg.severity === 'warn') worst = 'warn';
+			}
+		}
+		return worst;
+	}
+
+	function findNearestVisibleCorePlug(
+		clientY: number,
+		plotTop: number,
+		plotHeight: number,
+		viewMin: number,
+		viewMax: number,
+		maxPx: number = 16
+	): { rawDepth: number; displayedDepth: number; label: string } | null {
+		const span = viewMax - viewMin;
+		if (!Number.isFinite(span) || span <= 0 || plotHeight <= 0) return null;
+		const pxPerM = plotHeight / span;
+		const basePlugs = wellData.getBaseCorePlugs();
+		const samples = wellData.coreSamples;
+		type SnapCandidate = {
+			rawDepth: number;
+			displayedDepth: number;
+			label: string;
+			distPx: number;
+		};
+		let best: SnapCandidate | null = null;
+
+		const consider = (cand: SnapCandidate) => {
+			if (cand.distPx <= maxPx && (!best || cand.distPx < best.distPx)) {
+				best = cand;
+			}
+		};
+
+		const checkCandidate = (rawD: number, dispD: number, label: string) => {
+			if (!Number.isFinite(rawD) || !Number.isFinite(dispD)) return;
+			const plotD = mdToPlotDepth(dispD);
+			if (plotD < viewMin || plotD > viewMax) return;
+			const yPx = plotTop + ((plotD - viewMin) / span) * plotHeight;
+			consider({ rawDepth: rawD, displayedDepth: dispD, label, distPx: Math.abs(clientY - yPx) });
+			// Also allow snapping directly to the unshifted ghost marker when visible
+			if (showCoreUnshiftedGhost && Math.abs(rawD - dispD) > 0.05) {
+				const rawPlotD = mdToPlotDepth(rawD);
+				if (rawPlotD >= viewMin && rawPlotD <= viewMax) {
+					const rawYPx = plotTop + ((rawPlotD - viewMin) / span) * plotHeight;
+					consider({
+						rawDepth: rawD,
+						displayedDepth: rawD,
+						label: `${label} (raw)`,
+						distPx: Math.abs(clientY - rawYPx)
+					});
+				}
+			}
+		};
+
+		if (samples.length > 0) {
+			for (let i = 0; i < samples.length; i++) {
+				const s = samples[i];
+				const dispD = Number(s.depth ?? s.DEPTH);
+				const rawD = Number(s.raw_depth ?? basePlugs[i]?.raw_depth ?? dispD);
+				const lbl = String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`).trim();
+				checkCandidate(rawD, dispD, lbl);
+			}
+		} else if (basePlugs.length > 0) {
+			for (const p of basePlugs) {
+				const dispD = wellData.computeShiftedCoreDepth(p.raw_depth);
+				checkCandidate(p.raw_depth, dispD, p.sample_name);
+			}
+		}
+
+		const picked = best as SnapCandidate | null;
+		return picked
+			? {
+					rawDepth: picked.rawDepth,
+					displayedDepth: picked.displayedDepth,
+					label: picked.label
+				}
+			: null;
+	}
+
+	function startTiePointDrag(e: PointerEvent, idx: number) {
+		if (e.button !== 0 || !plotContainer) return;
+		const tp = wellData.coreTiePoints[idx];
+		if (!tp) return;
+		e.preventDefault();
+		e.stopPropagation();
+
+		wellData.pushCoreShiftUndoSnapshot();
+		tieDragState = { idx, depthMd: tp.logDepth };
+		workbench.setCoreTieHovered(idx);
+
+		const rect = plotContainer.getBoundingClientRect();
+		const plotTop = rect.top + 6;
+		const plotHeight = Math.max(1, rect.height - 14);
+		const [maxD, minD] = yRange;
+		const viewMin = Math.min(minD, maxD);
+		const viewMax = Math.max(minD, maxD);
+
+		let dragRaf = 0;
+		const onMove = (moveEvent: PointerEvent) => {
+			const relY = Math.min(1, Math.max(0, (moveEvent.clientY - plotTop) / plotHeight));
+			const plotD = viewMin + relY * (viewMax - viewMin);
+			const nextMd = Number(
+				(effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotD) : plotD).toFixed(3)
+			);
+			tieDragState = { idx, depthMd: nextMd };
+			workbench.cursorDepth = nextMd;
+			if (dragRaf) cancelAnimationFrame(dragRaf);
+			dragRaf = requestAnimationFrame(() => {
+				dragRaf = 0;
+				wellData.updateCoreTiePoint(
+					idx,
+					{ logDepth: nextMd },
+					{ sort: false, recordHistory: false }
+				);
+			});
+		};
+
+		const onUp = () => {
+			if (dragRaf) {
+				cancelAnimationFrame(dragRaf);
+				dragRaf = 0;
+			}
+			if (tieDragState) {
+				wellData.updateCoreTiePoint(
+					idx,
+					{ logDepth: tieDragState.depthMd },
+					{ sort: true, recordHistory: false }
+				);
+			}
+			tieDragState = null;
+			window.removeEventListener('pointermove', onMove);
+			window.removeEventListener('pointerup', onUp);
+		};
+
+		window.addEventListener('pointermove', onMove);
+		window.addEventListener('pointerup', onUp);
 	}
 
 	interface GutterTick {
@@ -4981,6 +5277,138 @@
 
 	function handlePlotPointerDownCapture(e: PointerEvent) {
 		if (e.button !== 0 || !plotContainer) return;
+
+		// Ignore clicks directly on interactive overlay handles/buttons or Plotly modebar
+		const targetEl = e.target as HTMLElement | null;
+		if (targetEl?.closest('[data-overlay-interactive="true"], .modebar')) return;
+
+		if (workbench.coreTiePick.active) {
+			e.preventDefault();
+			e.stopPropagation();
+
+			const rect = plotContainer.getBoundingClientRect();
+			const plotTop = rect.top + 6;
+			const plotHeight = Math.max(1, rect.height - 14);
+			const [maxD, minD] = yRange;
+			const viewMin = Math.min(minD, maxD);
+			const viewMax = Math.max(minD, maxD);
+			if (!Number.isFinite(viewMin) || !Number.isFinite(viewMax) || viewMax <= viewMin) return;
+
+			const clientYToMd = (clientY: number) => {
+				const relY = Math.min(1, Math.max(0, (clientY - plotTop) / plotHeight));
+				const plotD = viewMin + relY * (viewMax - viewMin);
+				return Number((effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotD) : plotD).toFixed(3));
+			};
+
+			const clickedMd = clientYToMd(e.clientY);
+			const pick = workbench.coreTiePick;
+
+			// Case 1: Re-picking a single field of an existing tie-point row
+			if (pick.editingIdx !== null && pick.editingField !== null) {
+				if (pick.editingField === 'coreDepth') {
+					const snap = findNearestVisibleCorePlug(
+						e.clientY,
+						plotTop,
+						plotHeight,
+						viewMin,
+						viewMax
+					);
+					const rawD = snap ? snap.rawDepth : wellData.invertShiftedCoreDepth(clickedMd);
+					wellData.updateCoreTiePoint(
+						pick.editingIdx,
+						{ coreDepth: rawD },
+						{ sort: true, recordHistory: true }
+					);
+				} else {
+					wellData.updateCoreTiePoint(
+						pick.editingIdx,
+						{ logDepth: clickedMd },
+						{ sort: true, recordHistory: true }
+					);
+				}
+				workbench.cancelCoreTiePick();
+				return;
+			}
+
+			// Case 2: Completing step 2 (target log depth) of a two-click tie-point pick
+			if (pick.step === 'log' && pick.pendingCoreRawDepth !== null) {
+				wellData.addCoreTiePoint(pick.pendingCoreRawDepth, clickedMd, true);
+				workbench.coreTiePick = {
+					...workbench.coreTiePick,
+					step: 'core',
+					pendingCoreRawDepth: null,
+					pendingCoreDisplayDepth: null,
+					pendingPlugLabel: null
+				};
+				return;
+			}
+
+			// Case 3: Step 1 (core feature pick) — supports BOTH Click->Click and Press->Drag->Release
+			const snap = findNearestVisibleCorePlug(
+				e.clientY,
+				plotTop,
+				plotHeight,
+				viewMin,
+				viewMax
+			);
+			const coreRawDepth = snap ? snap.rawDepth : wellData.invertShiftedCoreDepth(clickedMd);
+			const coreDisplayDepth = snap ? snap.displayedDepth : clickedMd;
+			const plugLabel = snap ? snap.label : null;
+
+			pickDragState = {
+				startClientY: e.clientY,
+				coreRawDepth,
+				coreDisplayDepth,
+				plugLabel,
+				currentLogMd: clickedMd,
+				moved: false
+			};
+
+			const onMove = (moveEvent: PointerEvent) => {
+				if (!pickDragState) return;
+				const dy = Math.abs(moveEvent.clientY - pickDragState.startClientY);
+				const curMd = clientYToMd(moveEvent.clientY);
+				pickDragState = {
+					...pickDragState,
+					currentLogMd: curMd,
+					moved: pickDragState.moved || dy >= 6
+				};
+				workbench.cursorDepth = curMd;
+			};
+
+			const onUp = (upEvent: PointerEvent) => {
+				const st = pickDragState;
+				pickDragState = null;
+				window.removeEventListener('pointermove', onMove);
+				window.removeEventListener('pointerup', onUp);
+				if (!st) return;
+
+				if (st.moved) {
+					const endLogMd = clientYToMd(upEvent.clientY);
+					wellData.addCoreTiePoint(st.coreRawDepth, endLogMd, true);
+					workbench.coreTiePick = {
+						...workbench.coreTiePick,
+						step: 'core',
+						pendingCoreRawDepth: null,
+						pendingCoreDisplayDepth: null,
+						pendingPlugLabel: null
+					};
+				} else {
+					workbench.coreTiePick = {
+						...workbench.coreTiePick,
+						step: 'log',
+						pendingCoreRawDepth: st.coreRawDepth,
+						pendingCoreDisplayDepth: st.coreDisplayDepth,
+						pendingPlugLabel: st.plugLabel
+					};
+				}
+			};
+
+			window.addEventListener('pointermove', onMove);
+			window.addEventListener('pointerup', onUp);
+			return;
+		}
+
 		if (!intervalSelectMode && !e.shiftKey) return;
 
 		e.preventDefault();
@@ -5180,12 +5608,38 @@
 
 	let pointerMoveRaf = 0;
 	function handlePlotPointerMove(e: PointerEvent) {
+		if (!plotContainer) return;
+		if (workbench.coreTiePick.active && !pickDragState && !tieDragState) {
+			const rect = plotContainer.getBoundingClientRect();
+			const plotTop = rect.top + 6;
+			const plotHeight = Math.max(1, rect.height - 14);
+			const [maxD, minD] = yRange;
+			if (Number.isFinite(maxD) && Number.isFinite(minD) && maxD !== minD) {
+				const viewMin = Math.min(minD, maxD);
+				const viewMax = Math.max(minD, maxD);
+				const relY = Math.min(1, Math.max(0, (e.clientY - plotTop) / plotHeight));
+				const plotDepth = viewMin + relY * (viewMax - viewMin);
+				const mdDepth = Number(
+					(effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotDepth) : plotDepth).toFixed(3)
+				);
+				const snappedPlug =
+					workbench.coreTiePick.step === 'core'
+						? findNearestVisibleCorePlug(e.clientY, plotTop, plotHeight, viewMin, viewMax)
+						: null;
+				const pct = snappedPlug
+					? (depthToPercent(mdToPlotDepth(snappedPlug.displayedDepth)) ?? relY * 100)
+					: relY * 100;
+				pickHoverState = { plotDepth, mdDepth, pct, snappedPlug };
+				workbench.cursorDepth = mdDepth;
+			}
+			return;
+		}
 		if (
 			!showInspectionLine ||
 			isInspectionLocked ||
 			draggingMarker ||
 			selectingInterval ||
-			!plotContainer
+			tieDragState
 		)
 			return;
 		const rect = plotContainer.getBoundingClientRect();
@@ -5208,8 +5662,31 @@
 	$effect(() => {
 		if (!browser) return;
 		const handleKeyDown = (e: KeyboardEvent) => {
+			if (e.key === 'Escape' && workbench.coreTiePick.active) {
+				e.preventDefault();
+				workbench.cancelCoreTiePick();
+				return;
+			}
 			const target = e.target as HTMLElement | null;
 			if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+			if (
+				(e.ctrlKey || e.metaKey) &&
+				e.key.toLowerCase() === 'z' &&
+				(workbench.singleWellStep === 'scal' ||
+					workbench.coreTiePick.active ||
+					wellData.coreShiftDirty)
+			) {
+				if (e.shiftKey && wellData.canRedoCoreShift) {
+					e.preventDefault();
+					wellData.redoCoreDepthShift();
+					return;
+				}
+				if (!e.shiftKey && wellData.canUndoCoreShift) {
+					e.preventDefault();
+					wellData.undoCoreDepthShift();
+					return;
+				}
+			}
 			if (e.key === 'i' || e.key === 'I' || e.key === 'c' || e.key === 'C') {
 				showInspectionLine = !showInspectionLine;
 				if (!showInspectionLine) unlockInspection();
@@ -6506,8 +6983,12 @@
 		onpointerdowncapture={handlePlotPointerDownCapture}
 		onpointermove={handlePlotPointerMove}
 		onpointerenter={() => (isPointerOverPlot = true)}
-		onpointerleave={() => (isPointerOverPlot = false)}
-		class="relative min-h-0 flex-1 overflow-hidden {intervalSelectMode
+		onpointerleave={() => {
+			isPointerOverPlot = false;
+			pickHoverState = null;
+		}}
+		class="relative min-h-0 flex-1 overflow-hidden {intervalSelectMode ||
+		workbench.coreTiePick.active
 			? 'cursor-crosshair'
 			: ''}"
 	>
@@ -6804,8 +7285,272 @@
 				{/each}
 			{/if}
 
+			{#if showCoreTieOverlay}
+				{@const tieAnchorLeftPct = Math.min(
+					92,
+					Math.max(5, trackLayout.porosity.left + trackLayout.porosity.width)
+				)}
+				<!-- Core Depth-Matching Tie-Point Vectors & Draggable Handles -->
+				<svg
+					viewBox="0 0 100 100"
+					preserveAspectRatio="none"
+					class="pointer-events-none absolute inset-0 z-15 h-full w-full overflow-visible"
+				>
+					{#each wellData.coreTiePoints as tp, tIdx (`tie_vec_${tIdx}`)}
+						{@const activeLogMd =
+							tieDragState && tieDragState.idx === tIdx
+								? tieDragState.depthMd
+								: tp.logDepth}
+						{@const rawPct = depthToUnclampedPercent(mdToPlotDepth(tp.coreDepth))}
+						{@const logPct = depthToUnclampedPercent(mdToPlotDepth(activeLogMd))}
+						{#if rawPct !== null && logPct !== null && !(Math.max(rawPct, logPct) < -5 || Math.min(rawPct, logPct) > 105)}
+							{@const sev = getTieSeverityForIndex(tIdx)}
+							{@const isHovered =
+								workbench.coreTiePick.hoveredIdx === tIdx ||
+								tieDragState?.idx === tIdx}
+							{@const strokeCol =
+								sev === 'bad'
+									? '#DC2626'
+									: sev === 'warn'
+										? '#D97706'
+										: '#2563EB'}
+							<line
+								x1={tieAnchorLeftPct}
+								y1={rawPct}
+								x2={tieAnchorLeftPct}
+								y2={logPct}
+								stroke={strokeCol}
+								stroke-width={isHovered ? '0.45' : '0.28'}
+								stroke-dasharray={isHovered ? 'none' : '0.9 0.5'}
+								opacity={isHovered ? '0.95' : '0.78'}
+							/>
+						{/if}
+					{/each}
+				</svg>
+
+				{#each wellData.coreTiePoints as tp, tIdx (`tie_handle_${tIdx}`)}
+					{@const activeLogMd =
+						tieDragState && tieDragState.idx === tIdx
+							? tieDragState.depthMd
+							: tp.logDepth}
+					{@const rawPlotD = mdToPlotDepth(tp.coreDepth)}
+					{@const logPlotD = mdToPlotDepth(activeLogMd)}
+					{@const rawPct = depthToPercent(rawPlotD)}
+					{@const logPct = depthToPercent(logPlotD)}
+					{@const sev = getTieSeverityForIndex(tIdx)}
+					{@const isHovered =
+						workbench.coreTiePick.hoveredIdx === tIdx || tieDragState?.idx === tIdx}
+					{@const shiftM = activeLogMd - tp.coreDepth}
+
+					{#if rawPct !== null}
+						<!-- Unshifted Raw Core Anchor Line -->
+						<div
+							style="top: {rawPct}%;"
+							class="pointer-events-none absolute right-0 left-0 z-15 -translate-y-1/2"
+						>
+							<div
+								class="w-full border-t border-dashed {isHovered
+									? 'border-amber-600/90'
+									: 'border-amber-500/45'}"
+							></div>
+							<span
+								style="left: {tieAnchorLeftPct}%;"
+								class="mono-num absolute -top-2 -translate-x-1/2 rounded-2xs border border-amber-300/90 bg-amber-50/90 px-1 text-[7.5px] font-semibold text-amber-900"
+							>
+								C#{tIdx + 1}
+							</span>
+						</div>
+					{/if}
+
+					{#if logPct !== null}
+						<!-- Draggable Target Log Anchor Handle -->
+						<!-- svelte-ignore a11y_no_static_element_interactions -->
+						<div
+							data-overlay-interactive="true"
+							onpointerdown={(e) => startTiePointDrag(e, tIdx)}
+							onpointerenter={() => workbench.setCoreTieHovered(tIdx)}
+							onpointerleave={() => {
+								if (workbench.coreTiePick.hoveredIdx === tIdx) {
+									workbench.setCoreTieHovered(null);
+								}
+							}}
+							style="top: {logPct}%;"
+							title="Drag vertically to adjust Tie #{tIdx + 1} target log depth (Core {formatLogDepth(
+								rawPlotD,
+								2
+							)} → Log {formatLogDepth(logPlotD, 2)}, Δ {formatDeltaDisplay(shiftM)})"
+							class="group pointer-events-auto absolute right-0 left-0 z-20 -translate-y-1/2 cursor-ns-resize py-1"
+						>
+							<div
+								class="w-full border-t-[1.5px] transition-colors {sev === 'bad'
+									? 'border-red-600/90'
+									: sev === 'warn'
+										? 'border-amber-600/90'
+										: 'border-blue-600/85'} {isHovered
+									? 'border-solid shadow-[0_0_6px_rgba(37,99,235,0.45)]'
+									: 'border-dashed group-hover:border-solid'}"
+							></div>
+							<div
+								style="left: {tieAnchorLeftPct}%;"
+								class="mono-num absolute -top-2.5 flex -translate-x-1/2 items-center gap-1 rounded-xs border px-1.5 py-0 text-[8.5px] font-bold shadow-xs transition-transform {sev ===
+								'bad'
+									? 'border-red-400 bg-red-50/95 text-red-900'
+									: sev === 'warn'
+										? 'border-amber-400 bg-amber-50/95 text-amber-950'
+										: isHovered
+											? 'scale-105 border-blue-600 bg-blue-600 text-white'
+											: 'border-blue-300 bg-blue-50/95 text-blue-900'}"
+							>
+								<span>T#{tIdx + 1}</span>
+								<span>{formatDeltaDisplay(shiftM)}</span>
+								<button
+									type="button"
+									data-overlay-interactive="true"
+									title="Remove Tie #{tIdx + 1}"
+									onclick={(ev) => {
+										ev.stopPropagation();
+										wellData.removeCoreTiePoint(tIdx);
+									}}
+									class="ml-0.5 rounded-2xs px-0.5 leading-none opacity-75 hover:bg-black/15 hover:opacity-100"
+								>
+									×
+								</button>
+							</div>
+						</div>
+					{/if}
+				{/each}
+			{/if}
+
+			{#if workbench.coreTiePick.active}
+				<!-- Active Pick-Mode Guide Banner -->
+				<div
+					data-overlay-interactive="true"
+					class="pointer-events-auto absolute top-1.5 left-1/2 z-35 flex -translate-x-1/2 items-center gap-2 rounded-xs border border-blue-400 bg-blue-950/92 px-2.5 py-1 text-[10px] font-medium text-white shadow-md backdrop-blur-xs"
+				>
+					<span class="inline-block h-2 w-2 animate-pulse rounded-full bg-amber-400"></span>
+					{#if workbench.coreTiePick.editingIdx !== null && workbench.coreTiePick.editingField !== null}
+						<span>
+							Re-pick <strong>Tie #{workbench.coreTiePick.editingIdx + 1}</strong>
+							{workbench.coreTiePick.editingField === 'coreDepth'
+								? 'Core Depth'
+								: 'Target Log Depth'} on plot
+						</span>
+					{:else if workbench.coreTiePick.step === 'log' && workbench.coreTiePick.pendingCoreRawDepth !== null}
+						<span>
+							Step 2/2: Click <strong>Target Log Depth</strong> for Core
+							<span class="mono-num font-bold text-amber-300"
+								>{formatLogDepth(
+									mdToPlotDepth(workbench.coreTiePick.pendingCoreRawDepth),
+									2
+								)}</span
+							>
+							{#if workbench.coreTiePick.pendingPlugLabel}
+								<span class="text-blue-200"
+									>({workbench.coreTiePick.pendingPlugLabel})</span
+								>
+							{/if}
+						</span>
+					{:else}
+						<span>
+							Step 1/2: Click a <strong>Core Plug / Feature</strong> (or press &amp; drag directly to target log depth)
+						</span>
+					{/if}
+					<button
+						type="button"
+						data-overlay-interactive="true"
+						onclick={() => workbench.cancelCoreTiePick()}
+						class="ml-1 rounded-2xs border border-white/25 bg-white/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-white hover:bg-white/20"
+					>
+						Done (Esc)
+					</button>
+				</div>
+
+				<!-- Live Rubber-Band (Step 2 Click->Click OR Press->Drag) -->
+				{#if pickDragState?.moved || (workbench.coreTiePick.step === 'log' && workbench.coreTiePick.pendingCoreRawDepth !== null)}
+					{@const anchorCoreRaw =
+						pickDragState?.coreRawDepth ?? workbench.coreTiePick.pendingCoreRawDepth!}
+					{@const anchorDispMd =
+						pickDragState?.coreDisplayDepth ??
+						workbench.coreTiePick.pendingCoreDisplayDepth ??
+						anchorCoreRaw}
+					{@const targetLogMd =
+						pickDragState?.currentLogMd ??
+						pickHoverState?.mdDepth ??
+						anchorDispMd}
+					{@const band = intervalToOverlayBox(
+						mdToPlotDepth(anchorDispMd),
+						mdToPlotDepth(targetLogMd)
+					)}
+					{@const anchorPct = depthToPercent(mdToPlotDepth(anchorDispMd))}
+					{@const targetPct = depthToPercent(mdToPlotDepth(targetLogMd))}
+					{@const liveShiftM = targetLogMd - anchorCoreRaw}
+					{#if band !== null}
+						<div
+							style="top: {band.topPct}%; height: {band.heightPct}%;"
+							class="pointer-events-none absolute right-0 left-0 z-25 bg-blue-500/16"
+						></div>
+					{/if}
+					{#if anchorPct !== null}
+						<div
+							style="top: {anchorPct}%;"
+							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 border-dashed border-amber-500"
+						>
+							<span
+								class="mono-num absolute -top-2.5 left-2 rounded-2xs border border-amber-300 bg-amber-950/90 px-1.5 py-0 text-[9px] font-semibold text-amber-200"
+							>
+								Core Raw: {formatLogDepth(mdToPlotDepth(anchorCoreRaw), 2)}
+							</span>
+						</div>
+					{/if}
+					{#if targetPct !== null}
+						<div
+							style="top: {targetPct}%;"
+							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 border-blue-600"
+						>
+							<span
+								class="mono-num absolute -top-2.5 right-2 rounded-2xs border border-blue-300 bg-blue-950/92 px-1.5 py-0 text-[9px] font-bold text-white shadow-xs"
+							>
+								→ Log {formatLogDepth(mdToPlotDepth(targetLogMd), 2)} (Δ {formatDeltaDisplay(
+									liveShiftM
+								)})
+							</span>
+						</div>
+					{/if}
+				{:else if pickHoverState}
+					<!-- Step 1 Hover Crosshair + Core Plug Snap Indicator -->
+					<div
+						style="top: {pickHoverState.pct}%;"
+						class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-[1.5px] {pickHoverState.snappedPlug
+							? 'border-amber-500 shadow-[0_0_6px_rgba(245,158,11,0.5)]'
+							: 'border-dashed border-amber-500/80'}"
+					>
+						<span
+							class="mono-num absolute -top-2.5 right-2 rounded-2xs border px-1.5 py-0 text-[9px] font-semibold shadow-xs {pickHoverState.snappedPlug
+								? 'border-amber-300 bg-amber-950/92 text-amber-200'
+								: 'border-slate-300 bg-slate-900/88 text-white'}"
+						>
+							{#if workbench.coreTiePick.editingField === 'logDepth'}
+								Target Log {formatLogDepth(pickHoverState.plotDepth, 2)}
+							{:else if pickHoverState.snappedPlug}
+								◎ Snap {pickHoverState.snappedPlug.label} · Raw {formatLogDepth(
+									mdToPlotDepth(pickHoverState.snappedPlug.rawDepth),
+									2
+								)}
+							{:else}
+								Core Raw {formatLogDepth(
+									mdToPlotDepth(
+										wellData.invertShiftedCoreDepth(pickHoverState.mdDepth)
+									),
+									2
+								)}
+							{/if}
+						</span>
+					</div>
+				{/if}
+			{/if}
+
 			<!-- Toggleable Horizontal Inspection Crosshair & Track-Respective Hover Value Boxes -->
-			{#if showInspectionLine && inspectionPct !== null}
+			{#if showInspectionLine && inspectionPct !== null && !workbench.coreTiePick.active}
 				{@const isAbove = inspectionPct > 20}
 				<!-- Horizontal line spanning all tracks -->
 				<div

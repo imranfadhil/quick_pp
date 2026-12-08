@@ -951,6 +951,31 @@ class WorkbenchState {
 	targetScrollDepth = $state<number | null>(null);
 	targetScrollInterval = $state<{ top: number; bottom: number } | null>(null);
 
+	// Interactive Core Depth-Matching tie-point picking & plot overlay state
+	coreTiePick = $state<{
+		active: boolean;
+		step: 'core' | 'log';
+		pendingCoreRawDepth: number | null;
+		pendingCoreDisplayDepth: number | null;
+		pendingPlugLabel: string | null;
+		editingIdx: number | null;
+		editingField: 'coreDepth' | 'logDepth' | null;
+		hoveredIdx: number | null;
+		showUnshiftedGhost: boolean;
+		showTieOverlay: boolean;
+	}>({
+		active: false,
+		step: 'core',
+		pendingCoreRawDepth: null,
+		pendingCoreDisplayDepth: null,
+		pendingPlugLabel: null,
+		editingIdx: null,
+		editingField: null,
+		hoveredIdx: null,
+		showUnshiftedGhost: false,
+		showTieOverlay: true
+	});
+
 	// Right pane view mode
 	rightPaneTab = $state<'crossplot' | 'grid' | 'split' | 'missing'>('split');
 	missingMatrixRevision = $state(0);
@@ -1851,6 +1876,59 @@ class WorkbenchState {
 		const b = Math.max(top, bottom);
 		this.targetScrollInterval = { top: t, bottom: b };
 		this.cursorDepth = (t + b) / 2;
+	}
+
+	startCoreTiePick() {
+		this.coreTiePick = {
+			...this.coreTiePick,
+			active: true,
+			step: 'core',
+			pendingCoreRawDepth: null,
+			pendingCoreDisplayDepth: null,
+			pendingPlugLabel: null,
+			editingIdx: null,
+			editingField: null,
+			showTieOverlay: true
+		};
+	}
+
+	startCoreTieRepick(idx: number, field: 'coreDepth' | 'logDepth') {
+		this.coreTiePick = {
+			...this.coreTiePick,
+			active: true,
+			step: field === 'coreDepth' ? 'core' : 'log',
+			pendingCoreRawDepth: null,
+			pendingCoreDisplayDepth: null,
+			pendingPlugLabel: null,
+			editingIdx: idx,
+			editingField: field,
+			showTieOverlay: true
+		};
+	}
+
+	cancelCoreTiePick() {
+		if (
+			!this.coreTiePick.active &&
+			this.coreTiePick.pendingCoreRawDepth === null &&
+			this.coreTiePick.editingIdx === null
+		) {
+			return;
+		}
+		this.coreTiePick = {
+			...this.coreTiePick,
+			active: false,
+			step: 'core',
+			pendingCoreRawDepth: null,
+			pendingCoreDisplayDepth: null,
+			pendingPlugLabel: null,
+			editingIdx: null,
+			editingField: null
+		};
+	}
+
+	setCoreTieHovered(idx: number | null) {
+		if (this.coreTiePick.hoveredIdx === idx) return;
+		this.coreTiePick = { ...this.coreTiePick, hoveredIdx: idx };
 	}
 
 	updateSiltEndpointFromAngle() {

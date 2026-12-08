@@ -25,6 +25,19 @@ import {
 	sampleLogCurveAtDepth
 } from '$lib/utils/coreParityMetrics';
 import {
+	computeLagCorrelogram,
+	detectCoreRuns,
+	evaluateCoreDepthShift,
+	invertCoreDepthShift,
+	normalizeTiePoints,
+	type CoreShiftMode,
+	type CoreShiftScope,
+	type CoreTiePoint,
+	type LagCorrelogramPoint
+} from '$lib/utils/coreDepthShift';
+import { depthDisplay } from './depthDisplay.svelte';
+import { depthFromMeters } from '$lib/utils/depthUnits';
+import {
 	clone,
 	extractWellManualOverrides,
 	isParamModuleKey,
@@ -569,13 +582,34 @@ class WellDataState {
 	coreSamples = $state<Record<string, any>[]>([]);
 	originalCoreSamples = $state.raw<Record<string, any>[]>([]);
 	originalScalPc = $state.raw<Record<string, any>[]>([]);
-	coreShiftMode = $state<'affine' | 'tie-points'>('affine');
+	coreShiftMode = $state<CoreShiftMode>('affine');
+	coreShiftScope = $state<CoreShiftScope>('all');
 	coreShiftDelta = $state<number>(0);
 	coreStretchFactor = $state<number>(1.0);
 	corePivotDepth = $state<number | null>(null);
-	coreTiePoints = $state<Array<{ coreDepth: number; logDepth: number }>>([]);
+	coreTiePoints = $state<CoreTiePoint[]>([]);
 	coreShiftDirty = $state<boolean>(false);
 	coreShiftApplied = $state<boolean>(false);
+	private coreShiftUndoStack = $state<
+		Array<{
+			mode: CoreShiftMode;
+			scope: CoreShiftScope;
+			delta: number;
+			stretch: number;
+			pivot: number | null;
+			tiePoints: CoreTiePoint[];
+		}>
+	>([]);
+	private coreShiftRedoStack = $state<
+		Array<{
+			mode: CoreShiftMode;
+			scope: CoreShiftScope;
+			delta: number;
+			stretch: number;
+			pivot: number | null;
+			tiePoints: CoreTiePoint[];
+		}>
+	>([]);
 	scalPc = $state<Record<string, any>[]>([]);
 	/** Measured water-oil relative permeability points (one row per Sw; krw/kro may be null). */
 	scalKr = $state<Record<string, any>[]>([]);
@@ -1371,6 +1405,85 @@ class WellDataState {
 			hasPhie: poroPhie.totalCount > 0,
 			hasPhit: poroPhit.totalCount > 0,
 			perm: permStats
+		};
+	});
+
+	/**
+	 * Baseline unshifted core-to-log parity metrics (evaluated at raw driller's depths)
+	 * so CoreDepthShiftPanel can display live before -> after RMSE / CCC deltas.
+	 */
+	coreBaselineComparison = $derived.by(() => {
+		const dept = this.deptCurve;
+		const plugs = this.baseCorePlugs;
+		if (dept.length === 0 || plugs.length === 0) {
+			return {
+				poroPhie: computePoroParityStats([], 'PHIE'),
+				poroPhit: computePoroParityStats([], 'PHIT'),
+				perm: computePermParityStats([])
+			};
+		}
+		const phieArr = this.phieCurve;
+		const phitArr = this.phitCurve;
+		const permArr = this.permCurve;
+		const vcoalArr = this.vcoalCurve;
+		const sampleFlags = resolveSampleFlags(this.curves, workbench.lithoParams);
+		const visibleSet = new Set(this.visibleIndices);
+
+		const flagAtIdx = (idx: number): SampleFlagKind => {
+			if (Number.isFinite(vcoalArr[idx]) && vcoalArr[idx] >= 0.5) return 'coal';
+			return classifySampleFlag(sampleFlags, idx);
+		};
+		const isFlaggedAt = (idx: number): boolean => flagAtIdx(idx) !== 'normal';
+
+		const phiePairs: Array<{ core: number; pred: number; flagged: boolean }> = [];
+		const phitPairs: Array<{ core: number; pred: number; flagged: boolean }> = [];
+		const permPairs: Array<{ core: number; pred: number; flagged: boolean }> = [];
+
+		for (const p of plugs) {
+			const rd = p.raw_depth;
+			if (!Number.isFinite(rd)) continue;
+			const phieS = sampleLogCurveAtDepth(dept, phieArr, rd, {
+				toleranceM: 0.5,
+				mode: 'linear',
+				isExcludedAt: isFlaggedAt,
+				minValue: 0
+			});
+			const bestIdx = phieS.nearestIdx;
+			if (bestIdx < 0 || !visibleSet.has(bestIdx)) continue;
+			const flag = flagAtIdx(bestIdx);
+			if (flag === 'coal') continue;
+			const flagged = flag !== 'normal';
+
+			if (p.porosity !== null) {
+				if (phieS.value !== null) {
+					phiePairs.push({ core: p.porosity, pred: phieS.value, flagged });
+				}
+				const phitS = sampleLogCurveAtDepth(dept, phitArr, rd, {
+					toleranceM: 0.5,
+					mode: 'linear',
+					isExcludedAt: isFlaggedAt,
+					minValue: 0
+				});
+				if (phitS.value !== null) {
+					phitPairs.push({ core: p.porosity, pred: phitS.value, flagged });
+				}
+			}
+			if (p.permeability !== null && p.permeability > 0) {
+				const permS = sampleLogCurveAtDepth(dept, permArr, rd, {
+					toleranceM: 0.5,
+					mode: 'log10',
+					isExcludedAt: isFlaggedAt
+				});
+				if (permS.value !== null && permS.value > 0) {
+					permPairs.push({ core: p.permeability, pred: permS.value, flagged });
+				}
+			}
+		}
+
+		return {
+			poroPhie: computePoroParityStats(phiePairs, 'PHIE'),
+			poroPhit: computePoroParityStats(phitPairs, 'PHIT'),
+			perm: computePermParityStats(permPairs)
 		};
 	});
 
@@ -2209,6 +2322,8 @@ class WellDataState {
 			this.originalScalPc = this.scalPc.map((s: any) => ({ ...s }));
 			const initCfg = (data.config || {}) as Record<string, any>;
 			this.coreShiftMode = initCfg.core_shift_mode === 'tie-points' ? 'tie-points' : 'affine';
+			this.coreShiftScope =
+				initCfg.core_shift_scope === 'active-zone' ? 'active-zone' : 'all';
 			this.coreShiftDelta =
 				typeof initCfg.core_shift_delta === 'number' &&
 				Number.isFinite(initCfg.core_shift_delta)
@@ -2225,8 +2340,11 @@ class WellDataState {
 					? initCfg.core_pivot_depth
 					: null;
 			this.coreTiePoints = Array.isArray(initCfg.core_tie_points)
-				? initCfg.core_tie_points
+				? normalizeTiePoints(initCfg.core_tie_points)
 				: [];
+			this.coreShiftUndoStack = [];
+			this.coreShiftRedoStack = [];
+			workbench.cancelCoreTiePick();
 			this.coreShiftDirty = false;
 			this.coreShiftApplied = Boolean(
 				initCfg.core_shift_applied ||
@@ -4515,49 +4633,360 @@ class WellDataState {
 		return Number(Math.min(...pool.map((p) => p.raw_depth)).toFixed(2));
 	});
 
+	get canUndoCoreShift(): boolean {
+		return this.coreShiftUndoStack.length > 0;
+	}
+
+	get canRedoCoreShift(): boolean {
+		return this.coreShiftRedoStack.length > 0;
+	}
+
+	private captureCoreShiftSnapshot() {
+		return {
+			mode: this.coreShiftMode,
+			scope: this.coreShiftScope,
+			delta: this.coreShiftDelta,
+			stretch: this.coreStretchFactor,
+			pivot: this.corePivotDepth,
+			tiePoints: this.coreTiePoints.map((tp) => ({ ...tp }))
+		};
+	}
+
+	pushCoreShiftUndoSnapshot() {
+		const snap = this.captureCoreShiftSnapshot();
+		const next = [...this.coreShiftUndoStack, snap];
+		this.coreShiftUndoStack = next.length > 40 ? next.slice(next.length - 40) : next;
+		this.coreShiftRedoStack = [];
+	}
+
+	undoCoreDepthShift() {
+		if (this.coreShiftUndoStack.length === 0) return;
+		const prev = this.coreShiftUndoStack[this.coreShiftUndoStack.length - 1];
+		this.coreShiftRedoStack = [...this.coreShiftRedoStack, this.captureCoreShiftSnapshot()];
+		this.coreShiftUndoStack = this.coreShiftUndoStack.slice(0, -1);
+		this.coreShiftMode = prev.mode;
+		this.coreShiftScope = prev.scope;
+		this.coreShiftDelta = prev.delta;
+		this.coreStretchFactor = prev.stretch;
+		this.corePivotDepth = prev.pivot;
+		this.coreTiePoints = prev.tiePoints.map((tp) => ({ ...tp }));
+		this.applyCoreDepthTransform();
+	}
+
+	redoCoreDepthShift() {
+		if (this.coreShiftRedoStack.length === 0) return;
+		const nextSnap = this.coreShiftRedoStack[this.coreShiftRedoStack.length - 1];
+		this.coreShiftUndoStack = [...this.coreShiftUndoStack, this.captureCoreShiftSnapshot()];
+		this.coreShiftRedoStack = this.coreShiftRedoStack.slice(0, -1);
+		this.coreShiftMode = nextSnap.mode;
+		this.coreShiftScope = nextSnap.scope;
+		this.coreShiftDelta = nextSnap.delta;
+		this.coreStretchFactor = nextSnap.stretch;
+		this.corePivotDepth = nextSnap.pivot;
+		this.coreTiePoints = nextSnap.tiePoints.map((tp) => ({ ...tp }));
+		this.applyCoreDepthTransform();
+	}
+
 	computeShiftedCoreDepth(
 		rawDepth: number,
 		overrideDelta?: number,
 		overrideStretch?: number
 	): number {
-		if (
-			this.coreShiftMode === 'tie-points' &&
-			overrideDelta === undefined &&
-			overrideStretch === undefined
-		) {
-			const validPts = this.coreTiePoints
-				.filter((p) => Number.isFinite(p.coreDepth) && Number.isFinite(p.logDepth))
-				.sort((a, b) => a.coreDepth - b.coreDepth);
-			if (validPts.length === 0) return rawDepth;
-			if (validPts.length === 1) {
-				return rawDepth + (validPts[0].logDepth - validPts[0].coreDepth);
+		const useAffineOverride = overrideDelta !== undefined || overrideStretch !== undefined;
+		return evaluateCoreDepthShift(rawDepth, {
+			mode: useAffineOverride ? 'affine' : this.coreShiftMode,
+			delta: overrideDelta ?? this.coreShiftDelta,
+			stretch: overrideStretch ?? this.coreStretchFactor,
+			pivot: this.effectiveCorePivotDepth,
+			tiePoints: this.coreTiePoints
+		});
+	}
+
+	invertShiftedCoreDepth(displayedDepth: number): number {
+		return invertCoreDepthShift(displayedDepth, {
+			mode: this.coreShiftMode,
+			delta: this.coreShiftDelta,
+			stretch: this.coreStretchFactor,
+			pivot: this.effectiveCorePivotDepth,
+			tiePoints: this.coreTiePoints
+		});
+	}
+
+	addCoreTiePoint(coreDepthM: number, logDepthM: number, recordHistory: boolean = true): number {
+		if (!Number.isFinite(coreDepthM) || !Number.isFinite(logDepthM)) return -1;
+		if (recordHistory) this.pushCoreShiftUndoSnapshot();
+		const targetCore = Number(coreDepthM.toFixed(4));
+		const targetLog = Number(logDepthM.toFixed(4));
+		const sorted = normalizeTiePoints([
+			...this.coreTiePoints,
+			{ coreDepth: targetCore, logDepth: targetLog }
+		]);
+		this.coreTiePoints = sorted;
+		this.coreShiftMode = 'tie-points';
+		this.applyCoreDepthTransform();
+		return sorted.findIndex(
+			(tp) =>
+				Math.abs(tp.coreDepth - targetCore) < 1e-3 &&
+				Math.abs(tp.logDepth - targetLog) < 1e-3
+		);
+	}
+
+	updateCoreTiePoint(
+		idx: number,
+		patch: Partial<CoreTiePoint>,
+		opts?: { sort?: boolean; recordHistory?: boolean }
+	) {
+		if (idx < 0 || idx >= this.coreTiePoints.length) return;
+		if (opts?.recordHistory) this.pushCoreShiftUndoSnapshot();
+		const next = [...this.coreTiePoints];
+		const cur = next[idx];
+		next[idx] = {
+			coreDepth:
+				patch.coreDepth !== undefined && Number.isFinite(patch.coreDepth)
+					? Number(patch.coreDepth.toFixed(4))
+					: cur.coreDepth,
+			logDepth:
+				patch.logDepth !== undefined && Number.isFinite(patch.logDepth)
+					? Number(patch.logDepth.toFixed(4))
+					: cur.logDepth
+		};
+		this.coreTiePoints = opts?.sort ? normalizeTiePoints(next) : next;
+		this.coreShiftMode = 'tie-points';
+		this.applyCoreDepthTransform();
+	}
+
+	removeCoreTiePoint(idx: number) {
+		if (idx < 0 || idx >= this.coreTiePoints.length) return;
+		this.pushCoreShiftUndoSnapshot();
+		this.coreTiePoints = this.coreTiePoints.filter((_, i) => i !== idx);
+		if (workbench.coreTiePick.editingIdx === idx) {
+			workbench.cancelCoreTiePick();
+		}
+		this.applyCoreDepthTransform();
+	}
+
+	seedCoreTiePointsFromEnds() {
+		const activePlugs = this.getActiveBaseCorePlugs();
+		const plugs = activePlugs.length > 0 ? activePlugs : this.getBaseCorePlugs();
+		if (plugs.length === 0) return;
+		this.pushCoreShiftUndoSnapshot();
+		const depths = plugs.map((p) => p.raw_depth).sort((a, b) => a - b);
+		const topD = Number(depths[0].toFixed(3));
+		const botD = Number(depths[depths.length - 1].toFixed(3));
+		const topShifted = Number(this.computeShiftedCoreDepth(topD).toFixed(3));
+		const botShifted = Number(this.computeShiftedCoreDepth(botD).toFixed(3));
+		this.coreTiePoints =
+			topD === botD
+				? [{ coreDepth: topD, logDepth: topShifted }]
+				: [
+						{ coreDepth: topD, logDepth: topShifted },
+						{ coreDepth: botD, logDepth: botShifted }
+					];
+		this.coreShiftMode = 'tie-points';
+		this.applyCoreDepthTransform();
+	}
+
+	seedCoreTiePointsPerRun(gapThresholdM: number = 3.0) {
+		const activePlugs = this.getActiveBaseCorePlugs();
+		const plugs = activePlugs.length > 0 ? activePlugs : this.getBaseCorePlugs();
+		if (plugs.length === 0) return;
+		const runs = detectCoreRuns(plugs, gapThresholdM);
+		if (runs.length === 0) return;
+		this.pushCoreShiftUndoSnapshot();
+		const nextTies: CoreTiePoint[] = [];
+		for (const run of runs) {
+			const topS = Number(this.computeShiftedCoreDepth(run.topRawDepth).toFixed(3));
+			nextTies.push({ coreDepth: run.topRawDepth, logDepth: topS });
+			if (Math.abs(run.bottomRawDepth - run.topRawDepth) > 0.05) {
+				const botS = Number(this.computeShiftedCoreDepth(run.bottomRawDepth).toFixed(3));
+				nextTies.push({ coreDepth: run.bottomRawDepth, logDepth: botS });
 			}
-			if (rawDepth <= validPts[0].coreDepth) {
-				return rawDepth + (validPts[0].logDepth - validPts[0].coreDepth);
+		}
+		this.coreTiePoints = normalizeTiePoints(nextTies);
+		this.coreShiftMode = 'tie-points';
+		this.applyCoreDepthTransform();
+		appStatus.info(
+			`Seeded ${this.coreTiePoints.length} tie-points across ${runs.length} detected core ${runs.length === 1 ? 'run' : 'runs'}`,
+			workbench.wellId ?? undefined
+		);
+	}
+
+	/**
+	 * Local coordinate refinement of existing tie-point log depths around their current anchors
+	 * while strictly enforcing monotonic depth ordering and realistic local stretch (<= 10%).
+	 */
+	refineCoreTiePoints(opts?: {
+		target?: 'poro' | 'perm' | 'combined';
+		poroCurve?: 'PHIE' | 'PHIT';
+		maxDeltaM?: number;
+	}) {
+		const pts = normalizeTiePoints(this.coreTiePoints);
+		if (pts.length === 0) return;
+		const target = opts?.target ?? 'combined';
+		const maxDelta = opts?.maxDeltaM ?? 2.0;
+
+		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
+		const phieArr = this.curves['PHIE'] ?? [];
+		const phitArr = this.curves['PHIT'] ?? [];
+		const permArr = this.curves['PERM'] ?? this.curves['PERM_TRANS'] ?? [];
+		const hasFinite = (arr: number[]) =>
+			arr.length === dept.length && arr.some((v) => typeof v === 'number' && Number.isFinite(v));
+		let activePoroCurve: 'PHIE' | 'PHIT' = opts?.poroCurve ?? workbench.corePoroCurve;
+		if (activePoroCurve === 'PHIE' && !hasFinite(phieArr) && hasFinite(phitArr)) {
+			activePoroCurve = 'PHIT';
+		} else if (activePoroCurve === 'PHIT' && !hasFinite(phitArr) && hasFinite(phieArr)) {
+			activePoroCurve = 'PHIE';
+		}
+		const poroArr = activePoroCurve === 'PHIE' ? phieArr : phitArr;
+		const activePlugs = this.getActiveBaseCorePlugs();
+		const plugs = activePlugs.length >= 2 ? activePlugs : this.getBaseCorePlugs();
+		if (plugs.length === 0 || dept.length < 2) return;
+
+		const sampleLogAt = (arr: number[], d: number, isLog10: boolean): number | null => {
+			if (arr.length !== dept.length || d < dept[0] || d > dept[dept.length - 1]) return null;
+			let lo = 0;
+			let hi = dept.length - 1;
+			while (lo < hi - 1) {
+				const mid = (lo + hi) >> 1;
+				if (dept[mid] <= d) lo = mid;
+				else hi = mid;
 			}
-			const last = validPts[validPts.length - 1];
-			if (rawDepth >= last.coreDepth) {
-				return rawDepth + (last.logDepth - last.coreDepth);
-			}
-			for (let i = 0; i < validPts.length - 1; i++) {
-				const p0 = validPts[i];
-				const p1 = validPts[i + 1];
-				if (rawDepth >= p0.coreDepth && rawDepth <= p1.coreDepth) {
-					const span = p1.coreDepth - p0.coreDepth;
-					if (Math.abs(span) < 1e-9) return p0.logDepth;
-					return (
-						p0.logDepth +
-						((rawDepth - p0.coreDepth) / span) * (p1.logDepth - p0.logDepth)
-					);
+			const v0 = arr[lo];
+			const v1 = arr[hi];
+			if (!Number.isFinite(v0) || !Number.isFinite(v1)) return null;
+			if (isLog10 && (v0 <= 0 || v1 <= 0)) return null;
+			const span = dept[hi] - dept[lo];
+			const t = Math.abs(span) < 1e-9 ? 0 : (d - dept[lo]) / span;
+			if (isLog10) return Math.log10(v0) + t * (Math.log10(v1) - Math.log10(v0));
+			return v0 + t * (v1 - v0);
+		};
+
+		const evalTies = (cand: CoreTiePoint[]): number => {
+			let poroSq = 0;
+			let poroN = 0;
+			let permSq = 0;
+			let permN = 0;
+			for (const p of plugs) {
+				const sd = evaluateCoreDepthShift(p.raw_depth, {
+					mode: 'tie-points',
+					delta: 0,
+					stretch: 1,
+					pivot: 0,
+					tiePoints: cand
+				});
+				if (p.porosity !== null && poroArr.length === dept.length) {
+					const lv = sampleLogAt(poroArr, sd, false);
+					if (lv !== null) {
+						const diff = lv - p.porosity;
+						poroSq += diff * diff;
+						poroN++;
+					}
+				}
+				if (p.permeability !== null && p.permeability > 0 && permArr.length === dept.length) {
+					const lk = sampleLogAt(permArr, sd, true);
+					if (lk !== null) {
+						const diff = lk - Math.log10(p.permeability);
+						permSq += diff * diff;
+						permN++;
+					}
 				}
 			}
-			return rawDepth;
+			// Mild stretch regularization between adjacent ties
+			let reg = 0;
+			for (let i = 0; i < cand.length - 1; i++) {
+				const cs = cand[i + 1].coreDepth - cand[i].coreDepth;
+				const ls = cand[i + 1].logDepth - cand[i].logDepth;
+				if (cs > 0.05) {
+					const s = ls / cs;
+					if (s <= 0.88 || s >= 1.12) return Number.POSITIVE_INFINITY;
+					reg += Math.pow((s - 1.0) / 0.05, 2) * 0.015;
+				}
+			}
+			if (target === 'poro') {
+				if (poroN < Math.max(1, Math.floor(plugs.length * 0.35))) return Number.POSITIVE_INFINITY;
+				return Math.sqrt(poroSq / poroN) / 0.05 + reg;
+			}
+			if (target === 'perm') {
+				if (permN < Math.max(1, Math.floor(plugs.length * 0.35))) return Number.POSITIVE_INFINITY;
+				return Math.sqrt(permSq / permN) / 0.5 + reg;
+			}
+			let score = reg;
+			let terms = 0;
+			if (poroN > 0) {
+				score += Math.sqrt(poroSq / poroN) / 0.05;
+				terms++;
+			}
+			if (permN > 0) {
+				score += Math.sqrt(permSq / permN) / 0.5;
+				terms++;
+			}
+			return terms > 0 ? score / terms : Number.POSITIVE_INFINITY;
+		};
+
+		this.pushCoreShiftUndoSnapshot();
+		const working = pts.map((p) => ({ ...p }));
+		let bestScore = evalTies(working);
+
+		// Two-pass coordinate descent: coarse (±maxDelta by 0.15m) then fine (±0.25m by 0.03m)
+		const passes = [
+			{ span: maxDelta, step: 0.15 },
+			{ span: 0.25, step: 0.03 }
+		];
+		for (const pass of passes) {
+			for (let i = 0; i < working.length; i++) {
+				const baseLog = working[i].logDepth;
+				let bestLog = baseLog;
+				for (let d = -pass.span; d <= pass.span + 1e-6; d += pass.step) {
+					working[i].logDepth = Number((baseLog + d).toFixed(3));
+					const sc = evalTies(working);
+					if (sc < bestScore) {
+						bestScore = sc;
+						bestLog = working[i].logDepth;
+					}
+				}
+				working[i].logDepth = bestLog;
+			}
 		}
 
-		const pivot = this.effectiveCorePivotDepth;
-		const delta = overrideDelta ?? this.coreShiftDelta;
-		const stretch = overrideStretch ?? this.coreStretchFactor;
-		return pivot + (rawDepth - pivot) * stretch + delta;
+		this.coreTiePoints = normalizeTiePoints(working);
+		this.coreShiftMode = 'tie-points';
+		this.applyCoreDepthTransform();
+		appStatus.success(
+			`Refined ${this.coreTiePoints.length} tie-points locally against ${target === 'combined' ? `${activePoroCurve} & PERM` : target === 'perm' ? 'PERM' : activePoroCurve}`,
+			workbench.wellId ?? undefined
+		);
+	}
+
+	computeCoreLagProfile(opts?: {
+		target?: 'poro' | 'perm' | 'combined';
+		maxShiftM?: number;
+		poroCurve?: 'PHIE' | 'PHIT';
+	}): LagCorrelogramPoint[] {
+		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
+		const phieArr = this.curves['PHIE'] ?? [];
+		const phitArr = this.curves['PHIT'] ?? [];
+		const permArr = this.curves['PERM'] ?? this.curves['PERM_TRANS'] ?? [];
+		const hasFinite = (arr: number[]) =>
+			arr.length === dept.length && arr.some((v) => typeof v === 'number' && Number.isFinite(v));
+		let activePoroCurve: 'PHIE' | 'PHIT' = opts?.poroCurve ?? workbench.corePoroCurve;
+		if (activePoroCurve === 'PHIE' && !hasFinite(phieArr) && hasFinite(phitArr)) {
+			activePoroCurve = 'PHIT';
+		} else if (activePoroCurve === 'PHIT' && !hasFinite(phitArr) && hasFinite(phieArr)) {
+			activePoroCurve = 'PHIE';
+		}
+		const poroArr = activePoroCurve === 'PHIE' ? phieArr : phitArr;
+		const activePlugs = this.getActiveBaseCorePlugs();
+		const plugs = activePlugs.length >= 2 ? activePlugs : this.getBaseCorePlugs();
+		return computeLagCorrelogram({
+			plugs,
+			dept,
+			poroArr,
+			permArr,
+			target: opts?.target ?? 'poro',
+			maxShiftM: opts?.maxShiftM ?? 10.0,
+			stretch: this.coreStretchFactor,
+			pivot: this.effectiveCorePivotDepth
+		});
 	}
 
 	buildCoreShiftConfigExtra(): Record<string, any> {
@@ -4581,6 +5010,7 @@ class WellDataState {
 		return {
 			core_shift_applied: isApplied,
 			core_shift_mode: this.coreShiftMode,
+			core_shift_scope: this.coreShiftScope,
 			core_shift_delta: Number(this.coreShiftDelta.toFixed(3)),
 			core_stretch_factor: Number(this.coreStretchFactor.toFixed(4)),
 			core_pivot_depth: this.effectiveCorePivotDepth,
@@ -4601,10 +5031,15 @@ class WellDataState {
 		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
 		if (plugs.length === 0 || dept.length === 0) return;
 
-		// Shift all core plugs in the barrel together as intact (raw_depth, depth, porosity, permeability) pairs
-		// so plugs sitting just across a formation top boundary are never decoupled from the rest of the core
+		const restrictToActiveFilter = this.coreShiftScope === 'active-zone' && this.hasActiveFilter;
+
 		const updatedSamples = plugs.map((p) => {
-			const shifted = Number(this.computeShiftedCoreDepth(p.raw_depth).toFixed(3));
+			const shouldShift =
+				!restrictToActiveFilter ||
+				this.isCorePlugInActiveFilter(p.raw_depth, p.saved_depth);
+			const shifted = shouldShift
+				? Number(this.computeShiftedCoreDepth(p.raw_depth).toFixed(3))
+				: Number(p.saved_depth.toFixed(3));
 			const dShift = Number((shifted - p.raw_depth).toFixed(3));
 			return {
 				...p.extra,
@@ -4684,10 +5119,15 @@ class WellDataState {
 		if (this.originalScalPc.length > 0) {
 			this.scalPc = this.originalScalPc.map((r) => {
 				const rd = Number(r.raw_depth ?? r.depth ?? 0);
+				const savedD = Number(r.depth ?? rd);
+				const shouldShift =
+					!restrictToActiveFilter || this.isCorePlugInActiveFilter(rd, savedD);
 				return {
 					...r,
 					raw_depth: rd,
-					depth: Number(this.computeShiftedCoreDepth(rd).toFixed(3))
+					depth: shouldShift
+						? Number(this.computeShiftedCoreDepth(rd).toFixed(3))
+						: Number(savedD.toFixed(3))
 				};
 			});
 		}
@@ -4721,7 +5161,7 @@ class WellDataState {
 	}) {
 		const allowStretch = opts?.allowStretch ?? false;
 		const target = opts?.target ?? 'poro';
-		const maxShift = opts?.maxShiftM ?? 5.0;
+		const maxShift = opts?.maxShiftM ?? 10.0;
 
 		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
 		const phieArr = this.curves['PHIE'] ?? [];
@@ -4858,6 +5298,7 @@ class WellDataState {
 			}
 		}
 
+		this.pushCoreShiftUndoSnapshot();
 		this.coreShiftMode = 'affine';
 		this.coreShiftDelta = Number(bestDelta.toFixed(2));
 		this.coreStretchFactor = Number(bestStretch.toFixed(4));
@@ -4869,19 +5310,23 @@ class WellDataState {
 				: target === 'combined'
 					? `${activePoroCurve} & PERM`
 					: `${activePoroCurve} × CPORE`;
+		const dispUnit = depthDisplay.unit;
+		const dispDelta = depthFromMeters(this.coreShiftDelta, dispUnit);
 		appStatus.success(
-			`Auto-matched core depth (${matchBasis}): Δd = ${this.coreShiftDelta >= 0 ? '+' : ''}${this.coreShiftDelta.toFixed(2)}m` +
+			`Auto-matched core depth (${matchBasis}): Δd = ${dispDelta >= 0 ? '+' : ''}${dispDelta.toFixed(2)} ${dispUnit}` +
 				(allowStretch ? `, stretch = ${this.coreStretchFactor.toFixed(3)}×` : ''),
 			workbench.wellId ?? undefined
 		);
 	}
 
 	resetCoreDepthShift() {
+		this.pushCoreShiftUndoSnapshot();
 		this.coreShiftMode = 'affine';
 		this.coreShiftDelta = 0;
 		this.coreStretchFactor = 1.0;
 		this.corePivotDepth = null;
 		this.coreTiePoints = [];
+		workbench.cancelCoreTiePick();
 		this.applyCoreDepthTransform();
 		this.coreShiftDirty = this.coreShiftApplied;
 		appStatus.info(
