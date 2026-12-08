@@ -2999,6 +2999,14 @@ def _collect_project_handover_bundles(
                     merged_h.update(eph_w_hdr)
                     b_dict["header"] = merged_h
                 b_dict["name"] = curr_n
+                # Live parameter/header edits that are not persisted yet (used by GATE-09)
+                b_dict["has_unsaved_edits"] = bool(
+                    (isinstance(eph_w_cfg, dict) and eph_w_cfg)
+                    or (isinstance(eph_w_hdr, dict) and eph_w_hdr)
+                )
+                b_dict["updated_at"] = str(
+                    getattr(well_obj._orm_well, "updated_at", "") or ""
+                )
                 return b_dict
 
         if len(target_wells) > 1:
@@ -3161,6 +3169,51 @@ def export_project_handover(
         ) from e
 
 
+def _count_project_wells(project_id: int) -> Optional[int]:
+    """Count current (non-deleted, renamed-aware) wells in a project, incl. demo uploads."""
+    deleted = _demo_deleted_wells.get(project_id, set())
+    renamed = _demo_well_renames.get(project_id, {})
+    names: List[str] = []
+    try:
+        with get_db() as session:
+            names = [
+                str(w.name)
+                for w in session.query(db_models.Well).filter(
+                    db_models.Well.project_id == project_id
+                )
+            ]
+    except Exception as exc:
+        logger.debug(f"Could not count project wells: {exc}")
+    current = {
+        renamed.get(n, n)
+        for n in names
+        if n not in deleted and renamed.get(n, n) not in deleted
+    }
+    current |= {n for n in _ephemeral_wells.get(project_id, {}) if n not in deleted}
+    return len(current) or None
+
+
+def _apply_export_scope(
+    opts: Any, project_id: int, filter_list: Optional[List[str]], n_exported: int
+) -> None:
+    """Set ``opts.scope`` / ``opts.project_well_count`` from the well filter."""
+    total = _count_project_wells(project_id)
+    opts.project_well_count = total if total is not None else n_exported
+    opts.scope = (
+        "wells" if filter_list and n_exported < (opts.project_well_count or 0) else "project"
+    )
+
+
+def _package_filename(proj_name: str, profile: str) -> str:
+    import datetime as _dt
+
+    from quick_pp.handover import PACKAGE_ROOT_SUFFIX, _sanitize_name
+
+    suffix = PACKAGE_ROOT_SUFFIX.get(profile, "Handover")
+    stamp = _dt.date.today().isoformat()
+    return f"{_sanitize_name(proj_name)}_{suffix}_{stamp}.zip"
+
+
 def _persist_project_deliverables_config(
     project_id: int, patch: Dict[str, Any]
 ) -> bool:
@@ -3266,9 +3319,10 @@ def _parse_deliverables_options(payload: Dict[str, Any]):
         unit_system=str(payload.get("unit_system") or "FIELD"),
         tvdss_sign=str(payload.get("tvdss_sign") or "positive_down"),
         simulator=str(payload.get("simulator") or "eclipse"),
-        curve_set=str(payload.get("curve_set") or "all"),
+        curve_set=str(payload.get("curve_set") or "auto"),
         poro_sat_basis=str(payload.get("poro_sat_basis") or "auto"),
         include_las=bool(payload.get("include_las", True)),
+        include_raw_logs=bool(payload.get("include_raw_logs", True)),
         include_excel=bool(payload.get("include_excel", True)),
         include_blocked_logs=bool(payload.get("include_blocked_logs", True)),
         include_qc_plots=bool(payload.get("include_qc_plots", True)),
@@ -3325,6 +3379,7 @@ def preflight_project_deliverables(
             raise ValueError("No matching wells found for pre-flight check.")
 
         opts = _parse_deliverables_options(body)
+        _apply_export_scope(opts, project_id, filter_list, len(wells_bundle))
         # Skip PNG generation during fast pre-flight preview
         opts.include_qc_plots = False
 
@@ -3351,6 +3406,8 @@ def preflight_project_deliverables(
                 "project_name": proj_name,
                 "wells_count": len(ctx.wells),
                 "well_names": [w.name for w in ctx.wells],
+                "scope": opts.scope,
+                "project_well_count": opts.project_well_count,
                 "unit_system": ctx.units.unit_system,
                 "tvdss_sign": ctx.units.tvdss_sign,
                 "poro_sat_basis": ctx.poro_sat_basis,
@@ -3389,7 +3446,7 @@ def export_project_deliverables(
     payload: Optional[Dict[str, Any]] = None,
 ):
     """Build and stream profile-specific Static / Dynamic / Full deliverables package (.zip) and persist settings."""
-    from quick_pp.handover import _sanitize_name, build_handover_archive_bytes
+    from quick_pp.handover import build_handover_archive_bytes
 
     body = dict(payload or {})
     try:
@@ -3429,6 +3486,7 @@ def export_project_deliverables(
         )
         if not wells_bundle:
             raise ValueError("No matching wells found to export.")
+        _apply_export_scope(opts, project_id, filter_list, len(wells_bundle))
 
         zip_bytes = build_handover_archive_bytes(
             project_name=proj_name,
@@ -3440,17 +3498,7 @@ def export_project_deliverables(
             options=opts,
             fluid_systems=_load_project_fluid_systems(project_id),
         )
-        profile = opts.normalized_profile()
-        suffix = (
-            "Static_Model"
-            if profile == "static_model"
-            else "Dynamic_Model"
-            if profile == "dynamic_model"
-            else "PRMS_Resource_Assessment"
-            if profile == "resource_assessment"
-            else "Handover"
-        )
-        filename = f"{_sanitize_name(proj_name)}_{suffix}.zip"
+        filename = _package_filename(proj_name, opts.normalized_profile())
         return ZipStreamingResponse(
             io.BytesIO(zip_bytes),
             media_type="application/zip",

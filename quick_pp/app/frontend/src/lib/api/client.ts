@@ -986,20 +986,27 @@ export async function updateProjectBasis(
 	);
 }
 
+/** Export package types. `petrophysics_archive` is a legacy alias of `project_archive`. */
+export type ExportProfileId =
+	| 'project_archive'
+	| 'interpretation'
+	| 'full_handover'
+	| 'static_model'
+	| 'dynamic_model'
+	| 'resource_assessment'
+	| 'petrophysics_archive';
+
 export interface DeliverablesExportPayload {
-	profile?:
-		| 'full_handover'
-		| 'static_model'
-		| 'dynamic_model'
-		| 'resource_assessment'
-		| 'petrophysics_archive';
+	profile?: ExportProfileId;
 	wells?: string[];
 	unit_system?: 'FIELD' | 'METRIC';
 	tvdss_sign?: 'positive_down' | 'negative_down';
 	simulator?: 'eclipse' | 'cmg';
-	curve_set?: 'all' | 'cpi_clean';
+	curve_set?: 'auto' | 'all' | 'cpi_clean' | 'interpretation';
 	poro_sat_basis?: 'auto' | 'effective' | 'total';
 	include_las?: boolean;
+	/** Ship per-well LAS (raw + interpreted) with dynamic/PRMS deliverables too. Default true. */
+	include_raw_logs?: boolean;
 	include_excel?: boolean;
 	include_blocked_logs?: boolean;
 	include_qc_plots?: boolean;
@@ -1046,6 +1053,8 @@ export interface DeliverablesPreflightResponse {
 	project_name: string;
 	wells_count: number;
 	well_names: string[];
+	scope?: 'project' | 'wells';
+	project_well_count?: number | null;
 	unit_system: 'FIELD' | 'METRIC';
 	tvdss_sign: 'positive_down' | 'negative_down';
 	poro_sat_basis: 'EFFECTIVE' | 'TOTAL';
@@ -1281,6 +1290,10 @@ export interface HandoverInspectionResult {
 	has_manifest: boolean;
 	is_duplicate_name?: boolean;
 	suggested_name?: string;
+	/** project_archive | interpretation | full_handover | static_model | ... */
+	package_type?: string;
+	/** 'project' (all wells) or 'wells' (selected-wells subset) */
+	scope?: 'project' | 'wells';
 }
 
 export interface HandoverCommitResult {
@@ -1292,6 +1305,11 @@ export interface HandoverCommitResult {
 	counts?: HandoverInventoryCounts;
 	summary?: HandoverInventoryCounts;
 	warnings?: string[];
+	package_type?: string;
+	scope?: 'project' | 'wells';
+	curve_conflict?: 'replace' | 'suffix';
+	/** well name -> curves overwritten by this package */
+	replaced_curves?: Record<string, string[]>;
 }
 
 /**

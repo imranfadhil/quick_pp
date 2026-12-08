@@ -439,7 +439,7 @@ def test_handover_zip_includes_dynamic_model_and_preflight():
         )
         assert man["satnum_map"] == {"1": 1, "2": 2, "3": 3}
         assert man["preflight_validation"]["overall_status"] in ("PASS", "WARN", "FAIL")
-        assert len(man["preflight_validation"]["checks"]) == 8
+        assert len(man["preflight_validation"]["checks"]) == 10
 
 
 def test_quick_pp_positive_b_leverett_j_and_gate02_tight_water_leg():

@@ -6,6 +6,7 @@ import type { DepthAlignViewMode } from '../utils/depthAlignmentQc';
 import type { PressureDisplayUnit, TempDisplayUnit } from '../utils/tempPressureProfile';
 import { normalizeAndSortOverrides } from '../utils/manualOverrides';
 import type { ContinuousMModel } from '../utils/continuousM';
+import type { ExportProfileId } from '../api/client';
 
 export type SingleWellStep =
 	| 'ancillary'
@@ -1108,23 +1109,9 @@ class WorkbenchState {
 	workflowGuideScope = $state<'single-well' | 'multi-well'>('single-well');
 	workflowGuideTargetAnchor = $state<string | null>(null);
 	deliverablesExportOpen = $state<boolean>(false);
-	deliverablesExportDefaultProfile = $state<
-		| 'full_handover'
-		| 'static_model'
-		| 'dynamic_model'
-		| 'resource_assessment'
-		| 'petrophysics_archive'
-		| null
-	>(null);
+	deliverablesExportDefaultProfile = $state<ExportProfileId | null>(null);
 
-	openDeliverablesExport(
-		defaultProfile?:
-			| 'full_handover'
-			| 'static_model'
-			| 'dynamic_model'
-			| 'resource_assessment'
-			| 'petrophysics_archive'
-	) {
+	openDeliverablesExport(defaultProfile?: ExportProfileId) {
 		this.deliverablesExportDefaultProfile = defaultProfile ?? null;
 		this.deliverablesExportOpen = true;
 	}

@@ -10,7 +10,12 @@
 	import { type SatBasis } from '$lib/utils/satBasis';
 	import { downloadCsv, fmtDepth } from '$lib/utils/formatters';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
-	import { apiPost, downloadHandoverPackage, downloadWellLas } from '$lib/api/client';
+	import {
+		apiPost,
+		downloadDeliverablesPackage,
+		downloadWellLas,
+		type ExportProfileId
+	} from '$lib/api/client';
 	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
 	import {
 		buildOrderedZones,
@@ -223,20 +228,14 @@
 		showExportMenu = false;
 	}
 
-	async function exportProjectHandoverZip() {
-		if (!workbench.projectId) return;
-		showExportMenu = false;
-		const wellsFilter =
-			hasWellFilter && projectData.selectedWellNames.length > 0
-				? projectData.selectedWellNames
-				: undefined;
-		await downloadHandoverPackage(workbench.projectId, { wells: wellsFilter });
-	}
-
-	async function exportActiveWellHandoverZip() {
+	async function exportActiveWellArchiveZip() {
 		if (!workbench.projectId || !workbench.wellId) return;
 		showExportMenu = false;
-		await downloadHandoverPackage(workbench.projectId, { wellName: workbench.wellId });
+		await downloadDeliverablesPackage(workbench.projectId, {
+			profile: 'project_archive',
+			wells: [workbench.wellId],
+			persist_settings: false
+		});
 	}
 
 	async function exportActiveWellLasFile() {
@@ -1359,58 +1358,66 @@
 							: 'Generate Well CPI Dossier (MD / PDF)'}
 					</button>
 					<div class="my-1 border-t border-[var(--border-hairline)]"></div>
+					<div
+						class="px-3 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
+					>
+						Data Packages (re-importable)
+					</div>
 					<button
 						type="button"
 						disabled={!workbench.projectId || projectData.wells.length === 0}
 						onclick={() => {
 							showExportMenu = false;
-							workbench.openDeliverablesExport('full_handover');
+							workbench.openDeliverablesExport('project_archive');
 						}}
+						title="Raw + interpreted logs, all ancillary data and parameters. No deliverables."
 						class="block w-full px-3 py-1.5 text-left text-xs font-semibold text-blue-700 hover:bg-blue-50/80 disabled:opacity-40"
 					>
-						📦 Static &amp; Dynamic Deliverables Builder...
+						🗄 Project Archive...
 					</button>
-					<div class="grid grid-cols-2 gap-1 px-2.5 pb-1">
-						<button
-							type="button"
-							disabled={!workbench.projectId || projectData.wells.length === 0}
-							onclick={() => {
-								showExportMenu = false;
-								workbench.openDeliverablesExport('static_model');
-							}}
-							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-left text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-						>
-							Static Model...
-						</button>
-						<button
-							type="button"
-							disabled={!workbench.projectId || projectData.wells.length === 0}
-							onclick={() => {
-								showExportMenu = false;
-								workbench.openDeliverablesExport('dynamic_model');
-							}}
-							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-left text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
-						>
-							Dynamic Model...
-						</button>
-					</div>
-					<div class="my-1 border-t border-[var(--border-hairline)]"></div>
 					<button
 						type="button"
 						disabled={!workbench.projectId || projectData.wells.length === 0}
-						onclick={exportProjectHandoverZip}
-						class="block w-full px-3 py-1.5 text-left text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+						onclick={() => {
+							showExportMenu = false;
+							workbench.openDeliverablesExport('interpretation');
+						}}
+						title="Interpreted curves, parameters, tops & contacts. Re-imports on top of an existing project."
+						class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
 					>
-						Quick Handover Package (.zip)
+						Interpretation Package...
 					</button>
 					<button
 						type="button"
 						disabled={!workbench.projectId || !workbench.wellId}
-						onclick={exportActiveWellHandoverZip}
+						onclick={exportActiveWellArchiveZip}
+						title="One-click Project Archive of the active well only"
 						class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
 					>
-						Active Well Handover ({workbench.wellId || 'Well'} .zip)
+						Active Well Archive ({workbench.wellId || 'Well'} .zip)
 					</button>
+					<div class="my-1 border-t border-[var(--border-hairline)]"></div>
+					<div
+						class="px-3 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
+					>
+						Deliverables
+					</div>
+					<div class="grid grid-cols-2 gap-1 px-2.5 pb-1">
+						{#each [{ id: 'static_model', label: 'Static Model...' }, { id: 'dynamic_model', label: 'Dynamic Model...' }, { id: 'resource_assessment', label: 'PRMS Resources...' }, { id: 'full_handover', label: 'Complete...' }] as d}
+							<button
+								type="button"
+								disabled={!workbench.projectId || projectData.wells.length === 0}
+								onclick={() => {
+									showExportMenu = false;
+									workbench.openDeliverablesExport(d.id as ExportProfileId);
+								}}
+								class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-left text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+							>
+								{d.label}
+							</button>
+						{/each}
+					</div>
+					<div class="my-1 border-t border-[var(--border-hairline)]"></div>
 					<button
 						type="button"
 						disabled={!workbench.projectId || !workbench.wellId}

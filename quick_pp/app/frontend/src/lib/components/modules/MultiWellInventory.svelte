@@ -1,30 +1,10 @@
 <script lang="ts">
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
-	import { downloadHandoverPackage } from '$lib/api/client';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
 	import { fmtDepth } from '$lib/utils/formatters';
-
-	let isExportingHandover = $state(false);
-	async function handleExportHandover() {
-		if (!workbench.projectId || projectData.wells.length === 0) return;
-		isExportingHandover = true;
-		projectData.error = null;
-		try {
-			const subset =
-				projectData.selectedWellNames.length > 0 &&
-				projectData.selectedWellNames.length < projectData.wells.length
-					? projectData.selectedWellNames
-					: undefined;
-			await downloadHandoverPackage(workbench.projectId, { wells: subset });
-		} catch (e: any) {
-			projectData.error = e?.message || 'Failed to export handover package';
-		} finally {
-			isExportingHandover = false;
-		}
-	}
 
 	const KEY_CURVES = [
 		'TVD',
@@ -687,24 +667,20 @@
 				<button
 					type="button"
 					disabled={!workbench.projectId || projectData.wells.length === 0}
-					onclick={() => workbench.openDeliverablesExport('full_handover')}
-					title="Open Static & Dynamic Model Deliverables Export Builder with Pre-Flight QA/QC Gate Checks"
+					onclick={() => workbench.openDeliverablesExport('static_model')}
+					title="Open the Deliverables builder (Static / Dynamic / PRMS) with pre-flight QA/QC gate checks"
 					class="h-7 w-full rounded-sm border border-blue-300 bg-blue-50 px-2.5 text-xs font-semibold text-blue-950 hover:bg-blue-100 disabled:opacity-45"
 				>
-					📦 Export Static / Dynamic Deliverables...
+					📦 Export Deliverables...
 				</button>
 				<button
 					type="button"
-					disabled={!workbench.projectId ||
-						projectData.wells.length === 0 ||
-						isExportingHandover}
-					onclick={handleExportHandover}
-					title="Quick-export complete Handover Package (.zip) with default settings"
+					disabled={!workbench.projectId || projectData.wells.length === 0}
+					onclick={() => workbench.openDeliverablesExport('project_archive')}
+					title="Project Archive or Interpretation Package (re-importable into quick_pp)"
 					class="h-7 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] disabled:opacity-45"
 				>
-					{isExportingHandover
-						? 'Building Handover (.zip)...'
-						: '⬇ Quick Export Handover (.zip)'}
+					🗄 Export Archive / Interpretation...
 				</button>
 			</div>
 		</ParameterSection>

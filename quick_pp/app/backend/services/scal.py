@@ -763,16 +763,23 @@ async def convert_pc_lab_to_reservoir_endpoint(inputs: PcLabToReservoirInput):
     """Scale laboratory capillary pressure (MICP / porous plate / centrifuge) to reservoir IFT and wettability."""
     try:
         pc_arr = np.asarray(inputs.pc_lab, dtype=float)
+
+        def _arr(v):
+            return None if v is None else np.asarray(v, dtype=float)
+
+        def _scalar(v):
+            return v if isinstance(v, (int, float)) else None
+
         pc_res = pc_lab_to_reservoir(
             pc_arr,
             ift_lab=inputs.ift_lab,
             theta_lab=inputs.theta_lab,
             ift_res=inputs.ift_res,
             theta_res=inputs.theta_res,
-            phi_amb=inputs.phi_amb,
-            phi_res=inputs.phi_res,
-            k_amb=inputs.k_amb,
-            k_res=inputs.k_res,
+            poro_amb=_arr(inputs.phi_amb),
+            perm_amb=_arr(inputs.k_amb),
+            poro_res=_arr(inputs.phi_res),
+            perm_res=_arr(inputs.k_res),
         )
         unit_res = float(
             np.asarray(
@@ -782,18 +789,10 @@ async def convert_pc_lab_to_reservoir_endpoint(inputs: PcLabToReservoirInput):
                     theta_lab=inputs.theta_lab,
                     ift_res=inputs.ift_res,
                     theta_res=inputs.theta_res,
-                    phi_amb=inputs.phi_amb
-                    if isinstance(inputs.phi_amb, (int, float))
-                    else None,
-                    phi_res=inputs.phi_res
-                    if isinstance(inputs.phi_res, (int, float))
-                    else None,
-                    k_amb=inputs.k_amb
-                    if isinstance(inputs.k_amb, (int, float))
-                    else None,
-                    k_res=inputs.k_res
-                    if isinstance(inputs.k_res, (int, float))
-                    else None,
+                    poro_amb=_scalar(inputs.phi_amb),
+                    perm_amb=_scalar(inputs.k_amb),
+                    poro_res=_scalar(inputs.phi_res),
+                    perm_res=_scalar(inputs.k_res),
                 )
             ).flat[0]
         )

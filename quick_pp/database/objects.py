@@ -1251,8 +1251,12 @@ class Well(object):
         parsed_data: pd.DataFrame,
         parsed_header: Union[pd.DataFrame, Dict[str, Any]],
         metadata_override: Optional[Dict[str, Any]] = None,
+        curve_conflict: str = "suffix",
     ) -> Dict[str, Any]:
         """Updates the well's data and metadata from a parsed LAS/DLIS file.
+
+        ``curve_conflict="replace"`` overwrites existing curves of the same name instead of
+        appending a suffixed copy (see ``merge_well_curves_with_dedup``).
 
         When the well already contains curves, this method merges incoming curves
         with existing curves:
@@ -1386,7 +1390,7 @@ class Well(object):
                 existing_df = self.get_data()
 
         merged_df, merge_summary = las.merge_well_curves_with_dedup(
-            existing_df, parsed_data
+            existing_df, parsed_data, on_conflict=curve_conflict
         )
         if merged_df.empty:
             return merge_summary

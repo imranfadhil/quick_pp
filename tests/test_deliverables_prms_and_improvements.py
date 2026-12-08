@@ -321,7 +321,8 @@ def test_prms_resource_assessment_deliverable_with_and_without_volumetrics():
 
     with zipfile.ZipFile(io.BytesIO(zip_prms), "r") as zf:
         names = zf.namelist()
-        assert not any("01_well_logs_las/" in n for n in names)
+        # Raw logs ship with PRMS deliverables by default (include_raw_logs=True)
+        assert any("01_well_logs_las/" in n for n in names)
         assert not any("07_static_model/" in n for n in names)
         assert not any("08_dynamic_model/" in n for n in names)
         for expected in (

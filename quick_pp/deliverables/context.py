@@ -31,13 +31,25 @@ from quick_pp.utils import interpolate_tvd_on_md, survey_tvd_stations
 class DeliverablesOptions:
     """User-configurable options for Static, Dynamic, and Full Handover exports."""
 
-    profile: str = "full_handover"  # full_handover | static_model | dynamic_model | resource_assessment | petrophysics_archive
+    # full_handover | static_model | dynamic_model | resource_assessment
+    # | project_archive (raw + interpretation, round-trip backup)
+    # | interpretation (interpreted curves + parameters only, overlays an existing project)
+    profile: str = "full_handover"
+    # "project" when every project well is exported, "wells" for a subset. Wells-scope
+    # packages never overwrite project-level settings when imported.
+    scope: str = "project"
+    project_well_count: Optional[int] = None
     unit_system: str = "FIELD"  # FIELD (default) | METRIC
     tvdss_sign: str = "positive_down"  # positive_down (default) | negative_down
     simulator: str = "eclipse"  # eclipse | cmg
-    curve_set: str = "all"  # all | cpi_clean
+    # auto (interpretation curves for the interpretation profile, all otherwise)
+    # | all | cpi_clean | interpretation
+    curve_set: str = "auto"
     poro_sat_basis: str = "auto"  # auto | effective | total
     include_las: bool = True
+    # Write per-well LAS (raw + interpreted curves) even for the dynamic_model and
+    # resource_assessment profiles, since downstream consumers need the raw logs.
+    include_raw_logs: bool = True
     include_excel: bool = True
     include_blocked_logs: bool = True
     include_qc_plots: bool = True
@@ -68,9 +80,38 @@ class DeliverablesOptions:
             "reserves",
         ):
             return "resource_assessment"
-        if p in ("petrophysics", "petrophysics_archive", "archive", "legacy"):
-            return "petrophysics_archive"
+        if p in (
+            "project_archive",
+            "archive",
+            "backup",
+            "petrophysics",
+            "petrophysics_archive",
+            "legacy",
+        ):
+            return "project_archive"
+        if p in ("interpretation", "interpretation_package", "cpi"):
+            return "interpretation"
         return "full_handover"
+
+    def effective_curve_set(self) -> str:
+        """Resolve ``curve_set='auto'`` against the export profile."""
+        cs = str(self.curve_set or "auto").strip().lower()
+        if cs == "auto":
+            return (
+                "interpretation"
+                if self.normalized_profile() == "interpretation"
+                else "all"
+            )
+        return cs
+
+    def is_project_level_profile(self) -> bool:
+        """Profiles whose outputs are multi-well (zone rollups, grids, volumes)."""
+        return self.normalized_profile() in (
+            "full_handover",
+            "static_model",
+            "dynamic_model",
+            "resource_assessment",
+        )
 
 
 @dataclass
@@ -102,6 +143,8 @@ class ResolvedWellContext:
     perm_col: Optional[str] = None
     rock_flag_col: Optional[str] = None
     cutoffs: Dict[str, float] = field(default_factory=dict)
+    has_unsaved_edits: bool = False  # live parameter/header edits not yet persisted
+    updated_at: Optional[str] = None  # last persisted modification of the well record
 
 
 @dataclass
@@ -552,6 +595,8 @@ def resolve_deliverables_context(
                 perm_col=perm_c,
                 rock_flag_col=rf_c,
                 cutoffs=active_cutoffs,
+                has_unsaved_edits=bool(w.get("has_unsaved_edits", False)),
+                updated_at=str(w["updated_at"]) if w.get("updated_at") else None,
             )
         )
 

@@ -90,7 +90,8 @@ def test_preflight_and_deliverables_export_endpoints_with_persistence(deliverabl
     assert pre["unit_system"] == "FIELD"
     assert pre["tvdss_sign"] == "positive_down"
     assert pre["poro_sat_basis"] == "TOTAL"
-    assert len(pre["validation"]["checks"]) == 8
+    assert len(pre["validation"]["checks"]) == 10
+    assert pre["scope"] == "project"
     assert pre["satnum_map"] == {"1": 1, "2": 2}
     assert len(pre["rt_satnum_rows"]) == 2
 
@@ -125,7 +126,7 @@ def test_preflight_and_deliverables_export_endpoints_with_persistence(deliverabl
         },
     )
     assert resp.status_code == 200
-    assert "API_Deliv_Proj_Dynamic_Model.zip" in resp.headers.get(
+    assert "API_Deliv_Proj_Dynamic_Model_" in resp.headers.get(
         "Content-Disposition", ""
     )
     with zipfile.ZipFile(io.BytesIO(resp.body), "r") as zf:
@@ -165,7 +166,7 @@ def test_preflight_and_deliverables_export_endpoints_with_persistence(deliverabl
         },
     )
     assert prms_resp.status_code == 200
-    assert "API_Deliv_Proj_PRMS_Resource_Assessment.zip" in prms_resp.headers.get(
+    assert "API_Deliv_Proj_PRMS_Resource_Assessment_" in prms_resp.headers.get(
         "Content-Disposition", ""
     )
     with zipfile.ZipFile(io.BytesIO(prms_resp.body), "r") as zf:

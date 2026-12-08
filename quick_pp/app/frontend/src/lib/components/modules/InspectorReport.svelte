@@ -759,10 +759,10 @@
 				<button
 					type="button"
 					disabled={!workbench.projectId}
-					onclick={() => workbench.openDeliverablesExport('full_handover')}
+					onclick={() => workbench.openDeliverablesExport('static_model')}
 					class="h-7 w-full rounded-sm border border-blue-300 bg-blue-50 px-2 text-[11px] font-semibold text-blue-950 hover:bg-blue-100 disabled:opacity-40"
 				>
-					📦 Static / Dynamic Deliverables...
+					📦 Export Deliverables...
 				</button>
 			</div>
 		</ParameterSection>

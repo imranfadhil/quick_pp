@@ -172,7 +172,7 @@ def test_styled_workbooks_petrel_ascii_and_four_export_profiles():
         assert not any("08_dynamic_model/" in n for n in names)
         assert any(n.endswith("Static_Model_Handover.xlsx") for n in names)
 
-    # 3. dynamic_model profile: includes 08_dynamic_model & Dynamic xlsx, omits raw well LAS & 07_static_model
+    # 3. dynamic_model profile: includes 08_dynamic_model & Dynamic xlsx and raw well LAS by default
     zip_dyn = build_handover_archive_bytes(
         project_name="Phase3_Proj",
         project_description="Dynamic profile",
@@ -184,8 +184,19 @@ def test_styled_workbooks_petrel_ascii_and_four_export_profiles():
         names = zf.namelist()
         assert any("08_dynamic_model/eclipse/SWOF.inc" in n for n in names)
         assert not any("07_static_model/" in n for n in names)
-        assert not any("01_well_logs_las/" in n for n in names)
+        assert any("01_well_logs_las/" in n for n in names)
         assert any(n.endswith("Dynamic_Model_Handover.xlsx") for n in names)
+
+    # 3b. include_raw_logs=False drops the LAS files again
+    zip_dyn_no_raw = build_handover_archive_bytes(
+        project_name="Phase3_Proj",
+        project_description="Dynamic profile",
+        wells_bundle=[w],
+        project_config=proj_cfg,
+        options=DeliverablesOptions(profile="dynamic_model", include_raw_logs=False),
+    )
+    with zipfile.ZipFile(io.BytesIO(zip_dyn_no_raw), "r") as zf:
+        assert not any("01_well_logs_las/" in n for n in zf.namelist())
 
     # 4. petrophysics_archive profile: legacy folders + Master xlsx only
     zip_arch = build_handover_archive_bytes(

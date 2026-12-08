@@ -557,6 +557,25 @@ def check_index_consistent(welly_object):
         return False
 
 
+_LAS_HEADER_VALUE_MAX_LEN = 64
+
+
+def _sanitize_las_header_value(val: Any, max_len: int = _LAS_HEADER_VALUE_MAX_LEN) -> Any:
+    """Make a header value safe for a fixed-layout LAS 2.0 ``~Params``/``~Well`` line.
+
+    lasio right-aligns every value in a section to the width of the longest one, so a
+    single long or multi-line value (e.g. a WKT CRS string or free-text note) pads every
+    other line with hundreds of spaces. Strings are collapsed to a single line and capped
+    at ``max_len``; numbers and booleans pass through unchanged.
+    """
+    if val is None or isinstance(val, (bool, int, float, np.number)):
+        return val
+    text = re.sub(r"\s+", " ", str(val)).strip()
+    if len(text) > max_len:
+        text = text[: max_len - 3].rstrip() + "..."
+    return text
+
+
 def build_las_object(
     well_data: pd.DataFrame,
     well_name: str,
@@ -742,7 +761,9 @@ def build_las_object(
         crs_val = merged_h.get("crs") or merged_h.get("GDAT")
         if _is_meaningful_header_val(crs_val):
             las_file.well["GDAT"] = lasio.HeaderItem(
-                "GDAT", value=str(crs_val).strip(), descr="GEODETIC DATUM / CRS"
+                "GDAT",
+                value=_sanitize_las_header_value(crs_val),
+                descr="GEODETIC DATUM / CRS",
             )
 
     depths = df["DEPTH"].to_numpy(dtype=float)
@@ -796,7 +817,9 @@ def build_las_object(
         if not mnemonic:
             continue
         if isinstance(p_val, (list, tuple)):
-            val_str = ", ".join(str(x) for x in p_val if x is not None)
+            val_str = _sanitize_las_header_value(
+                ", ".join(str(x) for x in p_val if x is not None)
+            )
             las_file.params[mnemonic] = lasio.HeaderItem(
                 mnemonic, value=val_str, descr=f"quick_pp parameter {p_key}"
             )
@@ -808,12 +831,14 @@ def build_las_object(
                     ).strip("_")
                     las_file.params[sub_mnem] = lasio.HeaderItem(
                         sub_mnem,
-                        value=sub_v,
+                        value=_sanitize_las_header_value(sub_v),
                         descr=f"quick_pp {p_key}.{sub_k}",
                     )
         else:
             las_file.params[mnemonic] = lasio.HeaderItem(
-                mnemonic, value=p_val, descr=f"quick_pp parameter {p_key}"
+                mnemonic,
+                value=_sanitize_las_header_value(p_val),
+                descr=f"quick_pp parameter {p_key}",
             )
 
     return las_file
@@ -2505,6 +2530,7 @@ def merge_well_curves_with_dedup(
     existing_df: Optional[pd.DataFrame],
     incoming_df: pd.DataFrame,
     incoming_units: Optional[Dict[str, str]] = None,
+    on_conflict: str = "suffix",
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Merge incoming well curves into an existing well DataFrame for the same well.
 
@@ -2513,8 +2539,12 @@ def merge_well_curves_with_dedup(
     - Curves with the same name as an existing curve are inspected:
       - If the incoming curve is identical to the existing curve (or an existing suffixed
         variant `CURVE_1`, `CURVE_2`, ...), it is skipped.
-      - If the incoming curve is different, it is assigned a unique suffix (`CURVE_1`,
-        `CURVE_2`, ...) and appended.
+      - If the incoming curve is different and ``on_conflict="suffix"`` (default), it is
+        assigned a unique suffix (`CURVE_1`, `CURVE_2`, ...) and appended.
+      - If the incoming curve is different and ``on_conflict="replace"``, it overwrites the
+        existing curve of the same name (used when re-importing quick_pp packages, whose
+        curves are authoritative). Replaced curves are listed in ``replaced_curves`` and
+        also in ``appended_curves`` so callers rewrite their stored values.
 
     Returns:
         Tuple of `(merged_df, summary)` where `summary` contains:
@@ -2529,7 +2559,9 @@ def merge_well_curves_with_dedup(
         "skipped_curves": [],
         "renamed_curves": {},
         "resolved_curves": {},
+        "replaced_curves": [],
     }
+    replace_on_conflict = str(on_conflict or "suffix").strip().lower() == "replace"
     if incoming_df is None or incoming_df.empty:
         return (
             existing_df.copy() if existing_df is not None else pd.DataFrame(),
@@ -2641,6 +2673,16 @@ def merge_well_curves_with_dedup(
             existing_upper_map[col_up] = base_col_name
             summary["appended_curves"].append(base_col_name)
             summary["resolved_curves"][raw_col_name] = base_col_name
+        elif replace_on_conflict:
+            target_col = existing_upper_map[col_up]
+            if _curves_are_identical(base_indexed[target_col], inc_series):
+                summary["skipped_curves"].append(base_col_name)
+            else:
+                base_indexed[target_col] = inc_series
+                summary["replaced_curves"].append(target_col)
+                if target_col not in summary["appended_curves"]:
+                    summary["appended_curves"].append(target_col)
+            summary["resolved_curves"][raw_col_name] = target_col
         else:
             # Inspect against existing curve of same name (and any existing suffixed variants CURVE_1, CURVE_2, ...)
             candidate_cols = [existing_upper_map[col_up]]

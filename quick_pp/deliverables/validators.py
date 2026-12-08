@@ -10,6 +10,8 @@ Implements senior petrophysicist handover checks:
 - GATE-07: Well-to-Grid upscaling bias gate (3-5 s.u. Sw inflation / thin-bed porosity drift)
 - GATE-08: 4-Stage Static-vs-Dynamic STOIIP Reconciliation (2% warn / 5% fail), decomposing
   discrepancies into (a) Log-vs-SHF, (b) Grid Cell Thickness, and (c) `SATNUM` Lumping & Entry Pressure ($P_d$).
+- GATE-09: Interpretation freshness (missing computed curves, unsaved parameter edits)
+- GATE-10: Export scope (project-level deliverables built from a subset of wells)
 """
 
 from __future__ import annotations
@@ -504,6 +506,88 @@ def compute_static_dynamic_reconciliation(
     return pd.DataFrame(rows)
 
 
+def _check_interpretation_freshness(ctx: DeliverablesContext) -> GateCheck:
+    """GATE-09: warn when exported interpretation may not reflect the current inputs.
+
+    Flags wells with no usable computed porosity/saturation/volume-of-shale curves, and
+    wells carrying live parameter or header edits that have not been saved, because the
+    exported curves were computed before those edits.
+    """
+    no_interp: List[str] = []
+    unsaved: List[str] = []
+    for w in ctx.wells:
+        cols = [w.vsh_col, w.poro_col, w.sw_col]
+        usable = (
+            not w.df.empty
+            and all(c and c in w.df.columns for c in cols)
+            and all(pd.to_numeric(w.df[c], errors="coerce").notna().any() for c in cols)
+        )
+        if not usable:
+            no_interp.append(w.name)
+        if w.has_unsaved_edits:
+            unsaved.append(w.name)
+
+    if not no_interp and not unsaved:
+        return GateCheck(
+            code="GATE-09",
+            category="Interpretation Freshness",
+            status="PASS",
+            message=f"All {len(ctx.wells)} well(s) carry computed Vsh/porosity/Sw curves and no unsaved parameter edits.",
+        )
+
+    parts: List[str] = []
+    if no_interp:
+        parts.append(
+            f"{len(no_interp)} well(s) have no usable computed Vsh/porosity/Sw curves "
+            f"({', '.join(no_interp[:5])}); deliverables for them rely on raw or fallback data"
+        )
+    if unsaved:
+        parts.append(
+            f"{len(unsaved)} well(s) have unsaved parameter/header edits ({', '.join(unsaved[:5])}); "
+            "exported curves may predate those edits"
+        )
+    return GateCheck(
+        code="GATE-09",
+        category="Interpretation Freshness",
+        status="WARN",
+        message="; ".join(parts) + ".",
+        mitigation="Re-run the petrophysical workflow and save parameters for the listed wells, then re-export. "
+        "Raw logs remain valid either way.",
+        metrics={"no_interpretation_wells": no_interp, "unsaved_edit_wells": unsaved},
+    )
+
+
+def _check_export_scope(ctx: DeliverablesContext) -> GateCheck:
+    """GATE-10: warn when project-level deliverables are built from a subset of wells."""
+    opts = ctx.options
+    total = opts.project_well_count
+    n = len(ctx.wells)
+    if str(opts.scope or "").lower() == "wells" and opts.is_project_level_profile():
+        return GateCheck(
+            code="GATE-10",
+            category="Export Scope",
+            status="WARN",
+            message=(
+                f"Project-level deliverables built from {n} of {total or '?'} wells. "
+                "Zone summaries, SHF/SATNUM fits, EQUIL and volumes reflect only the selected wells."
+            ),
+            mitigation="Clear the well selection to export the whole project, or use the "
+            "Project Archive / Interpretation package for per-well handoffs.",
+            metrics={"selected_wells": n, "project_well_count": total},
+        )
+    return GateCheck(
+        code="GATE-10",
+        category="Export Scope",
+        status="PASS",
+        message=(
+            f"Selected-wells export ({n} of {total or '?'} wells)."
+            if str(opts.scope or "").lower() == "wells"
+            else f"Whole-project export ({n} well(s))."
+        ),
+        metrics={"selected_wells": n, "project_well_count": total},
+    )
+
+
 def run_preflight_validation(
     ctx: DeliverablesContext,
     static_bundle: StaticDeliverablesBundle,
@@ -902,6 +986,11 @@ def run_preflight_validation(
                     metrics={"max_abs_pct": round(max_abs, 2)},
                 )
             )
+
+    # GATE-09: Interpretation Completeness & Freshness
+    checks.append(_check_interpretation_freshness(ctx))
+    # GATE-10: Export Scope (project vs selected wells)
+    checks.append(_check_export_scope(ctx))
 
     statuses = {c.status for c in checks}
     overall = "FAIL" if "FAIL" in statuses else "WARN" if "WARN" in statuses else "PASS"

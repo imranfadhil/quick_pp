@@ -3,33 +3,30 @@
 		downloadDeliverablesPackage,
 		runDeliverablesPreflight,
 		type DeliverablesExportPayload,
-		type DeliverablesPreflightResponse
+		type DeliverablesPreflightResponse,
+		type ExportProfileId
 	} from '$lib/api/client';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { satBasisCurves } from '$lib/utils/satBasis';
 
-	type ProfileId =
-		| 'full_handover'
-		| 'static_model'
-		| 'dynamic_model'
-		| 'resource_assessment'
-		| 'petrophysics_archive';
+	type ProfileId = Exclude<ExportProfileId, 'petrophysics_archive'>;
 	type PrmsClass = 'RESERVES' | 'CONTINGENT' | 'PROSPECTIVE';
 	type ModalTab = 'preflight' | 'satnum' | 'rock_dst';
 
 	let activeTab = $state<ModalTab>('preflight');
-	let profile = $state<ProfileId>('full_handover');
+	let profile = $state<ProfileId>('project_archive');
 	let unitSystem = $state<'FIELD' | 'METRIC'>('FIELD');
 	let tvdssSign = $state<'positive_down' | 'negative_down'>('positive_down');
 	let simulator = $state<'eclipse' | 'cmg'>('eclipse');
-	let curveSet = $state<'all' | 'cpi_clean'>('all');
+	let curveSet = $state<'all' | 'cpi_clean' | 'interpretation'>('all');
 	let basisContract = $derived(satBasisCurves(projectData.poroSatBasis));
 	let poroSatBasis = $derived(projectData.poroSatBasis);
 	let cellSize = $state<number>(2.0);
 	let permUpscaleMethod = $state<'geometric' | 'arithmetic' | 'harmonic' | 'power_law'>(
 		'geometric'
 	);
+	let includeRawLogs = $state<boolean>(true);
 	let includeBlockedLogs = $state<boolean>(true);
 	let includeQcPlots = $state<boolean>(true);
 	let includeUncertainty = $state<boolean>(true);
@@ -75,33 +72,68 @@
 	let errorMsg = $state<string | null>(null);
 	let initializedForProject = $state<string | null>(null);
 
-	const PROFILES: Array<{ id: ProfileId; title: string; subtitle: string }> = [
+	type ProfileGroup = 'data' | 'deliverables';
+	const PROFILES: Array<{
+		id: ProfileId;
+		group: ProfileGroup;
+		title: string;
+		subtitle: string;
+	}> = [
 		{
-			id: 'full_handover',
-			title: 'Full Handover',
-			subtitle: 'Static + Dynamic + PRMS + Uncertainty + Master Excel'
+			id: 'project_archive',
+			group: 'data',
+			title: 'Project Archive',
+			subtitle: 'Backup / round-trip: raw + interpreted LAS, all ancillaries, parameters'
+		},
+		{
+			id: 'interpretation',
+			group: 'data',
+			title: 'Interpretation',
+			subtitle: 'Interpreted curves, parameters, tops & contacts. Overlays an existing project'
 		},
 		{
 			id: 'static_model',
+			group: 'deliverables',
 			title: 'Static Model',
 			subtitle: 'Geomodeler: CPI/Blocked LAS, TVT Ressum, SHF by RT, Petrel ASCII'
 		},
 		{
 			id: 'dynamic_model',
+			group: 'deliverables',
 			title: 'Dynamic Model',
 			subtitle: 'Reservoir Eng: SWOF/SGOF/JFUNC/EQUIL/ROCK/CMG, k-phi, kh Recon'
 		},
 		{
 			id: 'resource_assessment',
+			group: 'deliverables',
 			title: 'PRMS Resources',
 			subtitle: 'Reserves Audit: SPE-PRMS PIIP/Recoverable, LKH Contacts, Cutoffs'
 		},
 		{
-			id: 'petrophysics_archive',
-			title: 'PP Archive',
-			subtitle: 'Round-trip LAS, Ancillaries, Master Excel & Loader Scripts'
+			id: 'full_handover',
+			group: 'deliverables',
+			title: 'Complete',
+			subtitle: 'Everything: data + interpretation + all deliverables'
 		}
 	];
+
+	let isDataPackage = $derived(profile === 'project_archive' || profile === 'interpretation');
+
+	function normalizeProfile(p: ExportProfileId | null | undefined): ProfileId | null {
+		if (!p) return null;
+		return p === 'petrophysics_archive' ? 'project_archive' : p;
+	}
+
+	function selectProfile(p: ProfileId) {
+		profile = p;
+		// Interpretation ships interpreted curves only by default; other packages ship all curves
+		if (p === 'interpretation' && curveSet === 'all') curveSet = 'interpretation';
+		if (p !== 'interpretation' && curveSet === 'interpretation') curveSet = 'all';
+	}
+
+	// Scope: whole project vs selected wells (from the well selection in the inventory)
+	let selectedCount = $derived(selectedWellsSubset()?.length ?? projectData.wells.length);
+	let isWellsScope = $derived(selectedWellsSubset() !== undefined);
 
 	function selectedWellsSubset(): string[] | undefined {
 		if (
@@ -148,7 +180,8 @@
 			simulator,
 			curve_set: curveSet,
 			poro_sat_basis: poroSatBasis,
-			include_las: profile !== 'dynamic_model' && profile !== 'resource_assessment',
+			include_las: true,
+			include_raw_logs: includeRawLogs,
 			include_excel: true,
 			include_blocked_logs: includeBlockedLogs,
 			include_qc_plots: includeQcPlots,
@@ -190,6 +223,9 @@
 				}
 				if (saved.curve_set === 'cpi_clean' || saved.curve_set === 'all') {
 					curveSet = saved.curve_set;
+				}
+				if (profile === 'interpretation' && curveSet === 'all') {
+					curveSet = 'interpretation';
 				}
 				if (saved.cell_size && Number(saved.cell_size) > 0) {
 					cellSize = Number(saved.cell_size);
@@ -244,8 +280,24 @@
 		}
 	}
 
+	// GATE-09: interpretation missing or older than unsaved parameter edits
+	let freshnessCheck = $derived(
+		preflight?.validation?.checks?.find((c) => c.code === 'GATE-09' && c.status !== 'PASS') ??
+			null
+	);
+
 	async function handleExport() {
 		if (!workbench.projectId) return;
+		// A backup is valid regardless of interpretation state; warn for everything else
+		if (
+			profile !== 'project_archive' &&
+			freshnessCheck &&
+			!confirm(
+				`Interpretation may be stale:\n\n${freshnessCheck.message}\n\nExport deliverables anyway?`
+			)
+		) {
+			return;
+		}
 		isExporting = true;
 		errorMsg = null;
 		try {
@@ -295,14 +347,12 @@
 			const projKey = String(workbench.projectId);
 			if (initializedForProject !== projKey) {
 				initializedForProject = projKey;
-				if (workbench.deliverablesExportDefaultProfile) {
-					profile = workbench.deliverablesExportDefaultProfile;
-				}
+				const def = normalizeProfile(workbench.deliverablesExportDefaultProfile);
+				if (def) selectProfile(def);
 				runPreflight(true);
 			} else {
-				if (workbench.deliverablesExportDefaultProfile) {
-					profile = workbench.deliverablesExportDefaultProfile;
-				}
+				const def = normalizeProfile(workbench.deliverablesExportDefaultProfile);
+				if (def) selectProfile(def);
 				runPreflight(false);
 			}
 		}
@@ -331,11 +381,12 @@
 			>
 				<div>
 					<h2 class="text-sm font-bold text-[var(--text-primary)]">
-						📦 Static &amp; Dynamic Model Deliverables Export
+						📦 Export Package
 					</h2>
 					<p class="text-[11px] text-[var(--text-secondary)]">
-						Geomodeler (Petrel/RMS) &amp; Reservoir Engineer (Eclipse/Intersect/tNavigator/CMG)
-						handover builder with pre-flight QA/QC gates.
+						Data packages re-import into quick_pp (Archive first, then Interpretation updates).
+						Deliverables target Petrel/RMS and Eclipse/Intersect/tNavigator/CMG, with pre-flight
+						QA/QC gates.
 					</p>
 				</div>
 				<button
@@ -350,23 +401,60 @@
 
 			<!-- Body -->
 			<div class="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
-				<!-- 1. Export Profile Selector -->
-				<div class="grid grid-cols-2 gap-2 sm:grid-cols-5">
-					{#each PROFILES as p}
-						<button
-							type="button"
-							onclick={() => (profile = p.id)}
-							class="flex flex-col items-start rounded-sm border p-2 text-left transition-colors {profile ===
-							p.id
-								? 'border-[var(--accent-primary)] bg-blue-50/70 ring-1 ring-[var(--accent-primary)]'
-								: 'border-[var(--border-hairline)] bg-[var(--bg-app)] hover:bg-[var(--bg-subtle)]'}"
-						>
-							<span class="text-xs font-bold text-[var(--text-primary)]">{p.title}</span>
-							<span class="mt-0.5 text-[10px] leading-tight text-[var(--text-secondary)]">
-								{p.subtitle}
-							</span>
-						</button>
+				<!-- 1. Export Package Selector: data packages vs. consumer deliverables -->
+				<div class="grid grid-cols-1 gap-2 sm:grid-cols-[2fr_4fr]">
+					{#each [{ g: 'data', label: 'Data Packages (re-importable)' }, { g: 'deliverables', label: 'Deliverables' }] as grp}
+						<div class="flex flex-col gap-1">
+							<span
+								class="text-[10px] font-semibold tracking-wide text-[var(--text-muted)] uppercase"
+								>{grp.label}</span
+							>
+							<div
+								class="grid gap-2 {grp.g === 'data' ? 'grid-cols-2' : 'grid-cols-2 sm:grid-cols-4'}"
+							>
+								{#each PROFILES.filter((p) => p.group === grp.g) as p}
+									<button
+										type="button"
+										onclick={() => selectProfile(p.id)}
+										class="flex flex-col items-start rounded-sm border p-2 text-left transition-colors {profile ===
+										p.id
+											? 'border-[var(--accent-primary)] bg-blue-50/70 ring-1 ring-[var(--accent-primary)]'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-app)] hover:bg-[var(--bg-subtle)]'}"
+									>
+										<span class="text-xs font-bold text-[var(--text-primary)]">{p.title}</span>
+										<span class="mt-0.5 text-[10px] leading-tight text-[var(--text-secondary)]">
+											{p.subtitle}
+										</span>
+									</button>
+								{/each}
+							</div>
+						</div>
 					{/each}
+				</div>
+
+				<!-- Scope: whole project vs. selected wells -->
+				<div
+					class="flex flex-wrap items-center gap-2 rounded-sm border px-3 py-1.5 text-[11px] {isWellsScope &&
+					!isDataPackage
+						? 'border-amber-300 bg-amber-50 text-amber-900'
+						: 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-secondary)]'}"
+				>
+					<strong>Scope:</strong>
+					{#if isWellsScope}
+						<span>Selected wells ({selectedCount} of {projectData.wells.length})</span>
+						{#if isDataPackage}
+							<span class="text-[var(--text-muted)]">
+								· Merges into the same project on import; project-level settings only fill gaps.
+							</span>
+						{:else}
+							<span>
+								· Zone summaries, SHF/SATNUM fits and volumes are project-level and will reflect
+								only these wells. Clear the well selection to export the whole project.
+							</span>
+						{/if}
+					{:else}
+						<span>Whole project ({projectData.wells.length} wells)</span>
+					{/if}
 				</div>
 
 				<!-- 2. Unit System, Basis & Options Bar -->
@@ -414,10 +502,12 @@
 							class="h-7 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[11px]"
 						>
 							<option value="all">All Curves</option>
+							<option value="interpretation">Interpreted Only (no raw logs)</option>
 							<option value="cpi_clean">Clean CPI Only</option>
 						</select>
 					</label>
 
+					{#if !isDataPackage}
 					<label class="flex flex-col gap-0.5">
 						<span class="text-[10px] font-semibold text-[var(--text-secondary)]">
 							Cell Size ({unitSystem === 'METRIC' ? 'm' : 'ft'})
@@ -443,20 +533,29 @@
 							<option value="harmonic">Harmonic (kv)</option>
 						</select>
 					</label>
+					{/if}
 
 					<div class="col-span-2 flex flex-wrap items-center gap-4 pt-1 text-[11px] sm:col-span-6">
-						<label class="flex items-center gap-1.5">
-							<input type="checkbox" bind:checked={includeBlockedLogs} />
-							<span>Blocked Logs &amp; Bias QC</span>
-						</label>
-						<label class="flex items-center gap-1.5">
-							<input type="checkbox" bind:checked={includeQcPlots} />
-							<span>QC &amp; Tornado PNGs</span>
-						</label>
-						<label class="flex items-center gap-1.5">
-							<input type="checkbox" bind:checked={includeUncertainty} />
-							<span>Uncertainty Matrix &amp; Dual Tornado</span>
-						</label>
+						{#if profile === 'dynamic_model' || profile === 'resource_assessment'}
+							<label class="flex items-center gap-1.5" title="Per-well LAS with raw and interpreted curves">
+								<input type="checkbox" bind:checked={includeRawLogs} />
+								<span>Include Well Logs (LAS)</span>
+							</label>
+						{/if}
+						{#if !isDataPackage}
+							<label class="flex items-center gap-1.5">
+								<input type="checkbox" bind:checked={includeBlockedLogs} />
+								<span>Blocked Logs &amp; Bias QC</span>
+							</label>
+							<label class="flex items-center gap-1.5">
+								<input type="checkbox" bind:checked={includeQcPlots} />
+								<span>QC &amp; Tornado PNGs</span>
+							</label>
+							<label class="flex items-center gap-1.5">
+								<input type="checkbox" bind:checked={includeUncertainty} />
+								<span>Uncertainty Matrix &amp; Dual Tornado</span>
+							</label>
+						{/if}
 						{#if profile === 'full_handover'}
 							<label class="flex items-center gap-1.5">
 								<input type="checkbox" bind:checked={includeResourceAssessment} />
@@ -538,6 +637,19 @@
 					</div>
 				{/if}
 
+				{#if freshnessCheck}
+					<div
+						class="rounded-sm border border-amber-300 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900"
+						role="alert"
+					>
+						<strong>⚠ Interpretation may be stale:</strong>
+						{freshnessCheck.message}
+						{#if freshnessCheck.mitigation}
+							<span class="italic"> {freshnessCheck.mitigation}</span>
+						{/if}
+					</div>
+				{/if}
+
 				<!-- Sub-tabs -->
 				<div class="flex items-center gap-1 border-b border-[var(--border-hairline)]">
 					<button
@@ -573,7 +685,7 @@
 				{#if activeTab === 'preflight'}
 					{#if isChecking && !preflight}
 						<div class="py-8 text-center text-xs text-[var(--text-muted)]">
-							Running 8 subsurface pre-flight gate checks...
+							Running subsurface pre-flight gate checks...
 						</div>
 					{:else if preflight}
 						<div class="space-y-2">
@@ -889,7 +1001,9 @@
 						onclick={handleExport}
 						class="h-7 rounded-sm bg-[var(--accent-primary)] px-3.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
 					>
-						{isExporting ? 'Building Archive (.zip)...' : '⬇ Export Deliverables (.zip)'}
+						{isExporting
+							? 'Building Archive (.zip)...'
+							: `⬇ Export ${PROFILES.find((p) => p.id === profile)?.title ?? 'Package'} (.zip)`}
 					</button>
 				</div>
 			</div>
