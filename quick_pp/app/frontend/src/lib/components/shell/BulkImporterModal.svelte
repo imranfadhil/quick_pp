@@ -21,6 +21,7 @@
 		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
+		| 'scal_kr'
 		| 'pressure_tests'
 		| 'well_surveys'
 		| 'handover'
@@ -386,6 +387,7 @@
 					['mud_gas_peaks', 'Mud Gas Peaks'],
 					['core_samples', 'RCA Core Plugs'],
 					['scal_pc', 'SCAL (Pc)'],
+					['scal_kr', 'SCAL (Kr)'],
 					['pressure_tests', 'Pressure Tests'],
 					['well_surveys', 'Deviation Survey'],
 					['handover', '📦 Handover Package (.zip)']

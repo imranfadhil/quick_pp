@@ -690,6 +690,76 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "rock_type",
         ],
     },
+    "relperm": {
+        "WELL_NAME": ["well", "well_name", "wellname", "uwi", "wellbore", "well_id"],
+        "SAMPLE_NAME": ["sample", "sample_id", "sample_name", "plug", "plug_id", "id"],
+        "DEPTH": ["depth", "core_depth", "md", "depth_md", "sample_depth"],
+        "CPORE": [
+            "cpore",
+            "porosity",
+            "por_hor",
+            "por",
+            "phi",
+            "helium_porosity",
+            "core_porosity",
+            "por_pct",
+            "por_frac",
+        ],
+        "CPERM": [
+            "cperm",
+            "permeability",
+            "kl_hor",
+            "kg_hor",
+            "k_hor",
+            "perm",
+            "k",
+            "kair",
+            "klinkenberg",
+            "perm_md",
+        ],
+        "SW": [
+            "sw",
+            "water_saturation",
+            "saturation",
+            "sw_frac",
+            "sw_pct",
+            "wetting_phase_saturation",
+        ],
+        "KRW": [
+            "krw",
+            "kr_w",
+            "kr_water",
+            "relperm_water",
+            "water_relative_permeability",
+            "water_relperm",
+        ],
+        "KRO": [
+            "kro",
+            "krow",
+            "kr_o",
+            "kr_oil",
+            "relperm_oil",
+            "oil_relative_permeability",
+            "oil_relperm",
+        ],
+        "PROCESS": ["process", "cycle", "drainage_imbibition", "displacement"],
+        "METHOD": ["method", "test_type", "experiment_type", "test_method"],
+        "BASE_PERM": [
+            "base_perm",
+            "base_permeability",
+            "k_base",
+            "kbase",
+            "ko_swc",
+            "kw_sor",
+        ],
+        "MU_W": ["mu_w", "muw", "water_viscosity", "visc_w", "brine_viscosity"],
+        "MU_O": ["mu_o", "muo", "oil_viscosity", "visc_o"],
+        "TEMPERATURE": ["temperature", "test_temperature", "temp"],
+        "NET_STRESS": ["net_stress", "net_confining_stress", "ncs", "confining_stress"],
+        "AMOTT_INDEX": ["amott_index", "amott", "amott_harvey", "iah"],
+        "USBM_INDEX": ["usbm_index", "usbm"],
+        "WETTABILITY": ["wettability", "wettability_class", "wetting"],
+    },
     "facies": {
         "WELL_NAME": ["well", "well_name", "wellname", "uwi", "wellbore", "well_id"],
         "DEPTH_TOP": [
@@ -797,6 +867,8 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
 UNIT_EXTRACT_PATTERN = re.compile(r"[\(\[\{]\s*([a-zA-Z0-9/%.\-\^]+)\s*[\)\]\}]")
 WIDE_PC_COL_PATTERN = re.compile(r"^pc[\._\-\s]*(\d+)$", re.IGNORECASE)
 WIDE_SW_COL_PATTERN = re.compile(r"^(?:sw|sat|s_w)[\._\-\s]*(\d+)$", re.IGNORECASE)
+WIDE_KRW_COL_PATTERN = re.compile(r"^kr[_\-\s]?w[\._\-\s]*(\d+)$", re.IGNORECASE)
+WIDE_KRO_COL_PATTERN = re.compile(r"^kr[_\-\s]?o(?:w)?[\._\-\s]*(\d+)$", re.IGNORECASE)
 
 
 def _extract_unit_from_header(header_str: str) -> Optional[str]:
@@ -864,6 +936,22 @@ def resolve_ancillary_columns(
                 if detected.get("sw") is None:
                     detected["sw"] = h_str
                 assigned_by_header[h_str] = ("SW", 1.0, "wide_series")
+
+    # Pass 0b (Rel-Perm Wide-Format Series): Sw.1..N, Krw.1..N, Kro.1..N
+    if data_type.lower() == "relperm":
+        for h_str, _ in clean_headers:
+            hs = h_str.strip()
+            for pattern, target in (
+                (WIDE_SW_COL_PATTERN, "SW"),
+                (WIDE_KRW_COL_PATTERN, "KRW"),
+                (WIDE_KRO_COL_PATTERN, "KRO"),
+            ):
+                if pattern.match(hs):
+                    used_targets.add(target)
+                    if detected.get(target.lower()) is None:
+                        detected[target.lower()] = h_str
+                    assigned_by_header[h_str] = (target, 1.0, "wide_series")
+                    break
 
     # Pass 1 (Stage 1): Exact match against canonical target key
     for h_str, norm in clean_headers:
@@ -2194,6 +2282,225 @@ def add_scal_pc_project(
         ) from e
 
 
+def _scal_kr_qc(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """QC flags and measured end points per test, grouped by (sample, depth, process)."""
+    from quick_pp.scal import extract_relperm_endpoints, qc_relperm_sample
+
+    groups: Dict[Tuple[str, float, str], List[Dict[str, Any]]] = {}
+    for r in rows or []:
+        key = (
+            str(r.get("sample_name") or ""),
+            round(float(r.get("depth") or 0.0), 4),
+            str(r.get("process") or "drainage"),
+        )
+        groups.setdefault(key, []).append(r)
+    out: List[Dict[str, Any]] = []
+    for (sname, depth, process), g in groups.items():
+        g = sorted(g, key=lambda x: float(x.get("sw") or 0.0))
+        sw = [float(x["sw"]) for x in g]
+        krw = [x.get("krw") for x in g]
+        kro = [x.get("kro") for x in g]
+        out.append(
+            {
+                "sample_name": sname,
+                "depth": depth,
+                "process": process,
+                "n_points": len(g),
+                "endpoints": extract_relperm_endpoints(sw, krw, kro),
+                "flags": qc_relperm_sample(sw, krw, kro),
+            }
+        )
+    return out
+
+
+@router.get(
+    "/scal_kr_conditions",
+    summary="List per-plug rel-perm test conditions and wettability for a project or well",
+    tags=["SCAL Relative Permeability"],
+)
+@router.get(
+    "/wells/{well_name}/scal_kr_conditions",
+    include_in_schema=False,
+)
+def list_scal_kr_conditions(project_id: int, well_name: Optional[str] = None):
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            if well_name:
+                return {
+                    "conditions": proj.get_well(well_name).get_relperm_conditions(),
+                    "well_name": well_name,
+                }
+            rows: List[Dict[str, Any]] = []
+            for wn in proj.get_well_names():
+                try:
+                    rows.extend(
+                        {"well_name": wn, **c}
+                        for c in proj.get_well(wn).get_relperm_conditions()
+                    )
+                except Exception:
+                    continue
+            return {"conditions": rows}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to list rel-perm test conditions: {e}"
+        ) from e
+
+
+@router.post(
+    "/scal_kr_conditions",
+    summary="Upsert per-plug rel-perm test conditions (base perm, viscosities, temperature, stress, wettability)",
+    tags=["SCAL Relative Permeability"],
+)
+@router.post(
+    "/wells/{well_name}/scal_kr_conditions",
+    include_in_schema=False,
+)
+def save_scal_kr_conditions(
+    project_id: int,
+    well_name: Optional[str] = None,
+    payload: Dict[str, Any] = Body(...),
+):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload must be a JSON object")
+    target_well = well_name or payload.get("well_name")
+    if not target_well:
+        raise HTTPException(
+            status_code=400,
+            detail="well_name must be provided as query parameter or in payload",
+        )
+    rows = payload.get("conditions")
+    if not isinstance(rows, list):
+        raise HTTPException(
+            status_code=400, detail="Payload must include a 'conditions' list"
+        )
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            well = proj.get_well(target_well)
+            well.replace_relperm_conditions(rows)
+            updated = well.get_relperm_conditions()
+        invalidate_well_cache(project_id=project_id, well_name=str(target_well))
+        return {"status": "success", "well_name": str(target_well), "conditions": updated}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to save rel-perm test conditions: {e}"
+        ) from e
+
+
+@router.get(
+    "/scal_kr",
+    summary="List measured SCAL relative permeability points for a project or well",
+    tags=["SCAL Relative Permeability"],
+)
+@router.get(
+    "/wells/{well_name}/scal_kr",
+    include_in_schema=False,
+)
+def list_scal_kr_project(project_id: int, well_name: Optional[str] = None):
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            if well_name:
+                well = proj.get_well(well_name)
+                rows = well.get_scal_relperm_data()
+                return {
+                    "scal_kr": rows,
+                    "qc": _scal_kr_qc(rows),
+                    "conditions": well.get_relperm_conditions(),
+                    "well_name": well_name,
+                }
+            all_rows: List[Dict[str, Any]] = []
+            all_qc: List[Dict[str, Any]] = []
+            all_cond: List[Dict[str, Any]] = []
+            for wn in proj.get_well_names():
+                try:
+                    well = proj.get_well(wn)
+                    w_rows = well.get_scal_relperm_data()
+                    all_rows.extend({"well_name": wn, **row} for row in w_rows)
+                    all_qc.extend({"well_name": wn, **q} for q in _scal_kr_qc(w_rows))
+                    all_cond.extend(
+                        {"well_name": wn, **c} for c in well.get_relperm_conditions()
+                    )
+                except Exception:
+                    continue
+            return {"scal_kr": all_rows, "qc": all_qc, "conditions": all_cond}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to list SCAL relative permeability data: {e}",
+        ) from e
+
+
+@router.post(
+    "/scal_kr",
+    summary="Add or replace measured SCAL relative permeability (Sw, krw, kro) points for a well",
+    tags=["SCAL Relative Permeability"],
+)
+@router.post(
+    "/wells/{well_name}/scal_kr",
+    include_in_schema=False,
+)
+def add_scal_kr_project(
+    project_id: int,
+    well_name: Optional[str] = None,
+    payload: Dict[str, Any] = Body(...),
+):
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Payload must be a JSON object")
+
+    target_well = well_name or payload.get("well_name")
+    if not target_well:
+        raise HTTPException(
+            status_code=400,
+            detail="well_name must be provided as query parameter or in payload",
+        )
+
+    rows = (
+        payload.get("kr_data")
+        if "kr_data" in payload
+        else payload.get("scal_kr")
+        if "scal_kr" in payload
+        else payload.get("samples")
+    )
+    if rows is None or not isinstance(rows, list):
+        raise HTTPException(
+            status_code=400,
+            detail="Payload must include 'kr_data', 'scal_kr', or 'samples' list",
+        )
+    append_mode = bool(payload.get("append", False))
+
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            well = proj.get_well(target_well)
+            well.replace_scal_relperm_data(rows, append=append_mode)
+            updated_rows = well.get_scal_relperm_data()
+            conditions = well.get_relperm_conditions()
+        invalidate_well_cache(project_id=project_id, well_name=str(target_well))
+        return {
+            "status": "success",
+            "well_name": str(target_well),
+            "count": len(updated_rows),
+            "scal_kr": updated_rows,
+            "qc": _scal_kr_qc(updated_rows),
+            "conditions": conditions,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to save SCAL relative permeability data: {e}",
+        ) from e
+
+
 @router.get(
     "/core_samples/{sample_name}",
     summary="Get core sample details by name (requires well_name)",
@@ -3193,7 +3500,7 @@ def _convert_ancillary_numeric(
         if u in ("v/v", "frac", "mol/mol", "vol/vol"):
             return num * 1_000_000.0
         return num
-    if t in ("CPORE", "SW", "CSAT_WATER", "CSAT_OIL"):
+    if t in ("CPORE", "SW", "CSAT_WATER", "CSAT_OIL", "KRW", "KRO"):
         if u in ("%", "pct", "percent") or (not u and num > 1.0 and num <= 100.0):
             return num / 100.0
     if (
@@ -4278,6 +4585,192 @@ def commit_ancillary_data(
                     if pc_rows:
                         well.replace_scal_pc_data(pc_rows, append=should_append)
                         summary_by_well[wn] = len(pc_rows)
+
+                elif dtype == "relperm":
+                    s_col, _ = col_map.get("SAMPLE_NAME", (None, None))
+                    d_col, d_unit = col_map.get("DEPTH", ("depth", None))
+                    por_col, por_unit = col_map.get("CPORE", (None, None))
+                    perm_col, perm_unit = col_map.get("CPERM", (None, None))
+                    proc_col, _ = col_map.get("PROCESS", (None, None))
+                    meth_col, _ = col_map.get("METHOD", (None, None))
+
+                    # Wide series (Sw.1..N / Krw.1..N / Kro.1..N) detected from row headers
+                    sample_keys = list(w_rows[0].keys()) if w_rows else []
+                    unit_lookup = {
+                        cm.source_column: cm.source_unit
+                        for cm in request.column_mappings
+                    }
+                    wide: Dict[str, Dict[int, Tuple[str, Optional[str]]]] = {
+                        "SW": {},
+                        "KRW": {},
+                        "KRO": {},
+                    }
+                    for k in sample_keys:
+                        ks = str(k).strip()
+                        for pattern, target in (
+                            (WIDE_SW_COL_PATTERN, "SW"),
+                            (WIDE_KRW_COL_PATTERN, "KRW"),
+                            (WIDE_KRO_COL_PATTERN, "KRO"),
+                        ):
+                            m_w = pattern.match(ks)
+                            if m_w:
+                                wide[target][int(m_w.group(1))] = (
+                                    k,
+                                    unit_lookup.get(k) or _extract_unit_from_header(k),
+                                )
+                                break
+
+                    # Ordered list of (sw, krw, kro) column triples (each entry may be None)
+                    triples: List[
+                        Tuple[
+                            Tuple[str, Optional[str]],
+                            Optional[Tuple[str, Optional[str]]],
+                            Optional[Tuple[str, Optional[str]]],
+                        ]
+                    ] = []
+                    if wide["SW"] and (wide["KRW"] or wide["KRO"]):
+                        for series_idx in sorted(wide["SW"].keys()):
+                            if series_idx in wide["KRW"] or series_idx in wide["KRO"]:
+                                triples.append(
+                                    (
+                                        wide["SW"][series_idx],
+                                        wide["KRW"].get(series_idx),
+                                        wide["KRO"].get(series_idx),
+                                    )
+                                )
+                    else:
+                        sw_pair = col_map.get("SW", ("sw", None))
+                        krw_pair = col_map.get("KRW")
+                        kro_pair = col_map.get("KRO")
+                        if krw_pair or kro_pair:
+                            triples.append((sw_pair, krw_pair, kro_pair))
+
+                    if not triples:
+                        raise ValueError(
+                            "Rel-perm import needs a Sw column plus Krw and/or Kro columns "
+                            "(long format) or numbered Sw.1..N / Krw.1..N / Kro.1..N columns (wide format)."
+                        )
+
+                    kr_rows: List[Dict[str, Any]] = []
+                    for idx, r in enumerate(w_rows):
+                        d_v = (
+                            _convert_ancillary_numeric(r.get(d_col), d_unit, "DEPTH")
+                            if d_col
+                            else 0.0
+                        )
+                        s_name = (
+                            str(r.get(s_col, "")).strip()
+                            if s_col and r.get(s_col) is not None
+                            else ""
+                        )
+                        if not s_name or s_name.lower() in ("nan", "none"):
+                            s_name = f"KR-{idx + 1}"
+                        por_v = (
+                            _convert_ancillary_numeric(
+                                r.get(por_col), por_unit, "CPORE"
+                            )
+                            if por_col
+                            else None
+                        )
+                        perm_v = (
+                            _convert_ancillary_numeric(
+                                r.get(perm_col), perm_unit, "CPERM"
+                            )
+                            if perm_col
+                            else None
+                        )
+                        proc_v = r.get(proc_col) if proc_col else None
+                        meth_v = r.get(meth_col) if meth_col else None
+
+                        for sw_pair, krw_pair, kro_pair in triples:
+                            sw_v = _convert_ancillary_numeric(
+                                r.get(sw_pair[0]), sw_pair[1], "SW"
+                            )
+                            krw_v = (
+                                _convert_ancillary_numeric(
+                                    r.get(krw_pair[0]), krw_pair[1], "KRW"
+                                )
+                                if krw_pair
+                                else None
+                            )
+                            kro_v = (
+                                _convert_ancillary_numeric(
+                                    r.get(kro_pair[0]), kro_pair[1], "KRO"
+                                )
+                                if kro_pair
+                                else None
+                            )
+                            if sw_v is None or (krw_v is None and kro_v is None):
+                                continue
+                            kr_rows.append(
+                                {
+                                    "sample_name": s_name,
+                                    "depth": d_v if d_v is not None else 0.0,
+                                    "porosity": por_v,
+                                    "permeability": perm_v,
+                                    "sw": sw_v,
+                                    "krw": krw_v,
+                                    "kro": kro_v,
+                                    "process": proc_v,
+                                    "method": meth_v,
+                                }
+                            )
+                    if kr_rows:
+                        well.replace_scal_relperm_data(kr_rows, append=should_append)
+                        summary_by_well[wn] = len(kr_rows)
+
+                    # Optional per-plug test conditions (first non-blank value per plug wins)
+                    cond_cols = {
+                        "base_perm_md": ("BASE_PERM", "CPERM"),
+                        "mu_w_cp": ("MU_W", None),
+                        "mu_o_cp": ("MU_O", None),
+                        "temperature_c": ("TEMPERATURE", "TEMPERATURE"),
+                        "net_stress_psi": ("NET_STRESS", "PRESSURE"),
+                        "amott_index": ("AMOTT_INDEX", None),
+                        "usbm_index": ("USBM_INDEX", None),
+                    }
+                    wet_col, _ = col_map.get("WETTABILITY", (None, None))
+                    if wet_col or any(col_map.get(t) for t, _u in cond_cols.values()):
+                        cond_by_plug: Dict[Tuple[str, float], Dict[str, Any]] = {}
+                        for idx, r in enumerate(w_rows):
+                            s_name = (
+                                str(r.get(s_col, "")).strip()
+                                if s_col and r.get(s_col) is not None
+                                else ""
+                            )
+                            if not s_name or s_name.lower() in ("nan", "none"):
+                                s_name = f"KR-{idx + 1}"
+                            d_v = (
+                                _convert_ancillary_numeric(r.get(d_col), d_unit, "DEPTH")
+                                if d_col
+                                else 0.0
+                            )
+                            entry = cond_by_plug.setdefault(
+                                (s_name, round(float(d_v or 0.0), 4)),
+                                {"sample_name": s_name, "depth": float(d_v or 0.0)},
+                            )
+                            for field, (target, conv) in cond_cols.items():
+                                src, unit = col_map.get(target, (None, None))
+                                if not src or entry.get(field) is not None:
+                                    continue
+                                val = (
+                                    _convert_ancillary_numeric(r.get(src), unit, conv)
+                                    if conv
+                                    else _convert_ancillary_numeric(r.get(src), None, target)
+                                )
+                                if val is not None:
+                                    entry[field] = val
+                            if wet_col and not entry.get("wettability"):
+                                wv = r.get(wet_col)
+                                if wv is not None and str(wv).strip().lower() not in ("", "nan", "none"):
+                                    entry["wettability"] = (
+                                        str(wv).strip().lower().replace(" ", "_").replace("-", "_")
+                                    )
+                        cond_rows = [
+                            c for c in cond_by_plug.values() if len(c) > 2
+                        ]
+                        if cond_rows:
+                            well.replace_relperm_conditions(cond_rows)
 
                 invalidate_well_cache(
                     project_id=effective_project_id, well_name=str(wn)

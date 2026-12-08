@@ -3,7 +3,7 @@
 Centralizes resolution of:
 - Standardized Porosity / Saturation basis contract (``EFFECTIVE``: ``PHIE``/``SWE`` vs. ``TOTAL``: ``PHIT``/``SWT``)
 - Curve priority (``PERM_TRANS`` > ``PERM``, TVD/TVDSS interpolation, ``ROCK_FLAG``)
-- Persisted project ``module_params`` (``shf``, ``fpt``, ``rock-typing``, ``perm-transform``, ``swirr-corr``, ``grain_density``)
+- Persisted project ``module_params`` (``shf``, ``fpt``, ``rock-typing``, ``perm-transform``, ``swirr-corr``, ``grain_density``, ``relperm``)
 - Persisted deliverable settings in ``projects.config_data["deliverables"]`` (``satnum_mapping``,
   ``rock_compressibility``, ``dst_well_tests``, ``unit_system``, ``tvdss_sign``)
 """
@@ -166,6 +166,7 @@ class DeliverablesContext:
     perm_transform_params: Dict[str, Any] = field(default_factory=dict)
     swirr_params: Dict[str, Any] = field(default_factory=dict)
     grain_density_params: Dict[str, Any] = field(default_factory=dict)
+    relperm_params: Dict[str, Any] = field(default_factory=dict)
     core_exclusions: List[Dict[str, Any]] = field(default_factory=list)
     volumetric_params: Dict[str, Any] = field(default_factory=dict)
     volumetric_summary: Dict[str, Any] = field(default_factory=dict)
@@ -480,6 +481,9 @@ def resolve_deliverables_context(
     gd_params = _select_saved_module_entry(
         module_params, "grain_density", opts.target_zones
     )
+    relperm_params = _select_saved_module_entry(
+        module_params, "relperm", opts.target_zones
+    )
 
     units = get_unit_spec(unit_system=opts.unit_system, tvdss_sign=opts.tvdss_sign)
     basis = _resolve_poro_sat_basis(
@@ -630,6 +634,7 @@ def resolve_deliverables_context(
         perm_transform_params=perm_params,
         swirr_params=swirr_params,
         grain_density_params=gd_params,
+        relperm_params=relperm_params,
         core_exclusions=core_exclusions,
         volumetric_params=vol_params,
         volumetric_summary=vol_summary,

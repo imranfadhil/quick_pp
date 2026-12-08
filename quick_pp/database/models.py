@@ -599,6 +599,13 @@ class CoreSample(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    relperm_conditions: Mapped[Optional["RelpermConditions"]] = relationship(
+        "RelpermConditions",
+        back_populates="sample",
+        uselist=False,
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
     __table_args__ = (
         UniqueConstraint(
@@ -651,17 +658,61 @@ class RelativePermeability(Base):
     phase: Mapped[str] = mapped_column(
         String(50), nullable=False
     )  # e.g., 'oil', 'water', 'gas'
+    process: Mapped[Optional[str]] = mapped_column(
+        String(50), default="drainage"
+    )  # 'drainage' or 'imbibition'
+    method: Mapped[Optional[str]] = mapped_column(
+        String(50)
+    )  # e.g., 'steady_state', 'unsteady_state', 'centrifuge'
 
     sample: Mapped["CoreSample"] = relationship(
         "CoreSample", back_populates="relperm_data"
     )
 
     __table_args__ = (
-        UniqueConstraint("sample_id", "phase", "saturation", name="uq_relperm_point"),
+        UniqueConstraint(
+            "sample_id", "phase", "saturation", "process", name="uq_relperm_point"
+        ),
     )
 
     def __repr__(self):
         return f"<RelativePermeability(sample_id={self.sample_id}, sat={self.saturation}, kr_{self.phase}={self.kr})>"
+
+
+class RelpermConditions(Base):
+    """Per-plug test conditions and wettability for measured relative permeability."""
+
+    __tablename__ = "relperm_conditions"
+
+    condition_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    sample_id: Mapped[int] = mapped_column(
+        ForeignKey("core_samples.sample_id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    base_perm_md: Mapped[Optional[float]] = mapped_column(REAL)
+    base_perm_type: Mapped[Optional[str]] = mapped_column(
+        String(50)
+    )  # 'ko_swc', 'kw_sor', 'kair', 'klinkenberg', 'kw'
+    mu_w_cp: Mapped[Optional[float]] = mapped_column(REAL)
+    mu_o_cp: Mapped[Optional[float]] = mapped_column(REAL)
+    temperature_c: Mapped[Optional[float]] = mapped_column(REAL)
+    net_stress_psi: Mapped[Optional[float]] = mapped_column(REAL)
+    amott_index: Mapped[Optional[float]] = mapped_column(REAL)  # Amott-Harvey, -1..1
+    usbm_index: Mapped[Optional[float]] = mapped_column(REAL)
+    wettability: Mapped[Optional[str]] = mapped_column(
+        String(50)
+    )  # 'water_wet', 'mixed_wet', 'oil_wet', 'neutral'
+    remarks: Mapped[Optional[str]] = mapped_column(Text)
+
+    sample: Mapped["CoreSample"] = relationship(
+        "CoreSample", back_populates="relperm_conditions"
+    )
+
+    def __repr__(self):
+        return f"<RelpermConditions(sample_id={self.sample_id})>"
 
 
 class CapillaryPressure(Base):

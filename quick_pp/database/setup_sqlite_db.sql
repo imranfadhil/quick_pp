@@ -262,7 +262,28 @@ CREATE TABLE IF NOT EXISTS "relative_permeability" (
     "saturation" REAL NOT NULL,
     "kr" REAL NOT NULL,
     "phase" TEXT NOT NULL,
-    UNIQUE("sample_id", "phase", "saturation")
+    "process" TEXT NOT NULL DEFAULT 'drainage',
+    "method" TEXT,
+    UNIQUE("sample_id", "phase", "saturation", "process")
+);
+
+-- -----------------------------------------------------------------------------
+-- TABLE: relperm_conditions
+-- Per-plug test conditions and wettability for measured relative permeability.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS "relperm_conditions" (
+    "condition_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "sample_id" INTEGER NOT NULL UNIQUE REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+    "base_perm_md" REAL,
+    "base_perm_type" TEXT,
+    "mu_w_cp" REAL,
+    "mu_o_cp" REAL,
+    "temperature_c" REAL,
+    "net_stress_psi" REAL,
+    "amott_index" REAL,
+    "usbm_index" REAL,
+    "wettability" TEXT,
+    "remarks" TEXT
 );
 
 -- -----------------------------------------------------------------------------

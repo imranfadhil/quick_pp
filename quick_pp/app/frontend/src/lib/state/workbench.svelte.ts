@@ -911,6 +911,7 @@ class WorkbenchState {
 		| 'mud_gas'
 		| 'core'
 		| 'scal'
+		| 'scal_kr'
 		| 'pressure'
 		| 'survey'
 	>('hole_sections');
@@ -1056,6 +1057,8 @@ class WorkbenchState {
 		kind: 'math' | 'splice';
 	} | null>(null);
 	scalSubMode = $state<'static' | 'relperm'>('static');
+	/** Rel-perm set being edited on the multi-well page: a rock type number as string, or `all`. */
+	relpermActiveRt = $state<string>('all');
 	swirrCrossplotTab = $state<
 		'swirr-corr' | 'pc-qc' | 'scal-fit' | 'pore-throat' | 'scal-drt' | 'relperm'
 	>('swirr-corr');
@@ -1100,6 +1103,7 @@ class WorkbenchState {
 		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
+		| 'scal_kr'
 		| 'pressure_tests'
 		| 'well_surveys'
 		| 'handover'
@@ -1137,6 +1141,7 @@ class WorkbenchState {
 			| 'mud_gas_peaks'
 			| 'core_samples'
 			| 'scal_pc'
+			| 'scal_kr'
 			| 'pressure_tests'
 			| 'well_surveys'
 			| 'handover'

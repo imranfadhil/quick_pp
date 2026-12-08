@@ -6,13 +6,14 @@
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import {
 		projectData,
+		type RelpermRtSet,
 		type SwirrApplyResult,
 		type SwirrEquationType,
 		type SwirrExtractionMode,
 		type SwirrFitResult,
 		type SwirrFitScope
 	} from '$lib/state/projectData.svelte';
-	import { wellData } from '$lib/state/wellData.svelte';
+	import { krTestKey, wellData, type KrTestQc } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { getRockTypeColor } from '$lib/utils/petrophysicsColors';
@@ -25,7 +26,206 @@
 	onMount(() => {
 		// Ensure fresh multi-well SCAL plugs are loaded across all project wells
 		void projectData.ensureSwirrDataLoaded(true);
+		// Measured lab Kr points for the rel-perm overlay and fitting
+		if (workbench.projectId) void wellData.loadProjectScalKr(workbench.projectId);
 	});
+
+	// ---- Measured lab Kr: per-rock-type fit, test exclusion and saved parameter sets ----
+	let krFitMsg = $state<string | null>(null);
+	let isFittingKr = $state(false);
+	let showKrTests = $state(false);
+
+	interface KrTest {
+		key: string;
+		well: string;
+		sample: string;
+		depth: number;
+		process: string;
+		rt: number;
+		rows: Record<string, any>[];
+		flags: KrTestQc['flags'];
+		included: boolean;
+	}
+
+	const SHAPE_KEYS = ['nw', 'no', 'lam', 'lw', 'ew', 'tw', 'lo', 'eo', 'to'] as const;
+
+	const krNumOrNull = (v: any): number | null =>
+		v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+
+	/** Measured tests (one plug, one process) across all project wells. */
+	const krTests = $derived.by(() => {
+		const qcByKey = new Map(
+			wellData.projectScalKrQc.map((q) => [
+				krTestKey(q.well_name, q.sample_name, q.depth, q.process),
+				q
+			])
+		);
+		const excluded = new Set(projectData.relpermExcludedTests);
+		const groups = new Map<string, KrTest>();
+		for (const r of wellData.projectScalKr) {
+			const key = krTestKey(r.well_name, r.sample_name, r.depth, r.process);
+			let t = groups.get(key);
+			if (!t) {
+				t = {
+					key,
+					well: String(r.well_name ?? ''),
+					sample: String(r.sample_name ?? ''),
+					depth: Number(r.depth),
+					process: String(r.process || 'drainage').toLowerCase(),
+					rt: Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1,
+					rows: [],
+					flags: qcByKey.get(key)?.flags ?? [],
+					included: !excluded.has(key)
+				};
+				groups.set(key, t);
+			}
+			t.rows.push(r);
+		}
+		return [...groups.values()].sort(
+			(a, b) => a.rt - b.rt || a.well.localeCompare(b.well) || a.depth - b.depth
+		);
+	});
+	const krImbCount = $derived(krTests.filter((t) => t.process === 'imbibition').length);
+	const krDrnCount = $derived(krTests.length - krImbCount);
+	const krTestsForProcess = $derived(
+		krTests.filter(
+			(t) => (projectData.relpermProcess === 'imbibition') === (t.process === 'imbibition')
+		)
+	);
+	const relpermSetKeys = $derived(
+		Object.keys(projectData.relpermRtSets).sort((a, b) =>
+			a === 'all' ? -1 : b === 'all' ? 1 : Number(a) - Number(b)
+		)
+	);
+
+	// Only one process present: use it rather than showing an empty fit/plot
+	$effect(() => {
+		if (krTests.length === 0) return;
+		if (projectData.relpermProcess === 'imbibition' && krImbCount === 0) {
+			projectData.relpermProcess = 'drainage';
+		} else if (projectData.relpermProcess === 'drainage' && krDrnCount === 0) {
+			projectData.relpermProcess = 'imbibition';
+		}
+	});
+
+	function toggleKrTest(key: string) {
+		const s = new Set(projectData.relpermExcludedTests);
+		if (s.has(key)) s.delete(key);
+		else s.add(key);
+		projectData.relpermExcludedTests = [...s];
+		relpermPendingSave = true;
+	}
+
+	function setRelpermProcess(p: 'imbibition' | 'drainage') {
+		if (projectData.relpermProcess === p) return;
+		projectData.relpermProcess = p;
+		relpermPendingSave = true;
+	}
+
+	/** Load a saved set into the editable model parameters and recompute the curves. */
+	async function selectRelpermSet(key: string) {
+		workbench.relpermActiveRt = key;
+		const s = projectData.relpermRtSets[key];
+		if (s) {
+			const p = workbench.scalParams as Record<string, any>;
+			p.model = s.model;
+			p.swirr = s.swirr;
+			p.sor = s.sor;
+			p.krw_max = s.krw_max;
+			p.kro_max = s.kro_max;
+			for (const k of SHAPE_KEYS) {
+				const v = (s as Record<string, any>)[k];
+				if (typeof v === 'number' && Number.isFinite(v)) p[k] = v;
+			}
+		}
+		await computeScal();
+	}
+
+	async function fitKrByRockType() {
+		krFitMsg = null;
+		const tests = krTestsForProcess.filter((t) => t.included);
+		if (tests.length === 0) {
+			krFitMsg = `No included ${projectData.relpermProcess} tests to fit.`;
+			return;
+		}
+		const samples: Array<Record<string, any>> = [];
+		for (const t of tests) {
+			const rows = [...t.rows].sort((a, b) => Number(a.sw) - Number(b.sw));
+			const base = {
+				label: t.key,
+				sw: rows.map((r) => Number(r.sw)),
+				krw: rows.map((r) => krNumOrNull(r.krw)),
+				kro: rows.map((r) => krNumOrNull(r.kro))
+			};
+			// Each test feeds its own rock type and the field-wide (`all`) set
+			samples.push({ ...base, rt: String(t.rt) }, { ...base, rt: 'all' });
+		}
+		const sp = workbench.scalParams;
+		const model = sp.model;
+		isFittingKr = true;
+		try {
+			const res = await postJson<{
+				fits: Record<string, Record<string, any>>;
+				samples: Array<{ label: string; rt: string; used: boolean; excluded_reason?: string }>;
+			}>('/quick_pp/scal/fit_relperm_by_rt', {
+				model,
+				endpoint_stat: projectData.relpermEndpointStat,
+				samples
+			});
+			const sets: Record<string, RelpermRtSet> = {};
+			const notes: string[] = [];
+			for (const [rt, f] of Object.entries(res.fits ?? {})) {
+				const fellBack = model === 'let' && (f.model_water === 'corey' || f.model_oil === 'corey');
+				const set: RelpermRtSet = {
+					model: fellBack ? 'corey' : model,
+					swirr: Number(f.swirr),
+					sor: Number(f.sor),
+					krw_max: krNumOrNull(f.krw_max) ?? sp.krw_max,
+					kro_max: krNumOrNull(f.kro_max) ?? sp.kro_max,
+					n_samples: f.n_samples,
+					n_points_krw: f.n_points_krw,
+					n_points_kro: f.n_points_kro,
+					rmse_krw_norm: f.rmse_krw_norm,
+					rmse_kro_norm: f.rmse_kro_norm,
+					samples: f.samples,
+					process: projectData.relpermProcess,
+					source: 'lab_fit',
+					saved_at: new Date().toISOString()
+				};
+				for (const k of SHAPE_KEYS) {
+					const v = krNumOrNull(f[k]);
+					(set as Record<string, any>)[k] = v ?? (sp as Record<string, any>)[k];
+				}
+				if (fellBack) {
+					notes.push(`${rt === 'all' ? 'Field' : `RT ${rt}`}: too few points for LET, used Corey`);
+				}
+				if (f.krw_max == null || f.kro_max == null) {
+					notes.push(
+						`${rt === 'all' ? 'Field' : `RT ${rt}`}: no ${f.krw_max == null ? 'krw' : 'kro'} data, kept the current end point`
+					);
+				}
+				sets[rt] = set;
+			}
+			if (Object.keys(sets).length === 0) {
+				krFitMsg = 'No test had enough points (3) and a mobile range above 0.05 to fit.';
+				return;
+			}
+			projectData.relpermRtSets = sets;
+			const unused = (res.samples ?? []).filter((s) => !s.used && s.rt !== 'all');
+			const nRt = Object.keys(sets).filter((k) => k !== 'all').length;
+			krFitMsg =
+				`Fitted ${model.toUpperCase()} for ${nRt} rock type(s) and a field set from ${tests.length} ${projectData.relpermProcess} test(s).` +
+				(unused.length ? ` ${unused.length} test(s) not used (too few points or no mobile range).` : '') +
+				(notes.length ? ` ${notes.join('; ')}.` : '');
+			const nextKey = sets[workbench.relpermActiveRt] ? workbench.relpermActiveRt : 'all';
+			await selectRelpermSet(nextKey);
+			await projectData.persistProjectParams([], ['relperm']);
+		} catch (e: any) {
+			krFitMsg = e?.message || 'Rel-perm fit failed';
+		} finally {
+			isFittingKr = false;
+		}
+	}
 	// Manual override flags live in shared project state so they are saved/restored with project params
 
 	function switchScalSubMode(mode: 'static' | 'relperm') {
@@ -148,30 +348,63 @@
 		}
 	}
 
+	/** Copy the current model parameters into the active rock-type set (marked as edited if changed). */
+	function storeActiveRelpermSet() {
+		const key = workbench.relpermActiveRt || 'all';
+		const sp = workbench.scalParams as Record<string, any>;
+		const prev = projectData.relpermRtSets[key];
+		const next: RelpermRtSet = {
+			...(prev ?? {}),
+			model: sp.model,
+			swirr: sp.swirr,
+			sor: sp.sor,
+			krw_max: sp.krw_max,
+			kro_max: sp.kro_max,
+			source: prev?.source ?? 'edited',
+			saved_at: new Date().toISOString()
+		};
+		for (const k of SHAPE_KEYS) (next as Record<string, any>)[k] = sp[k];
+		const changed =
+			!prev ||
+			(['model', 'swirr', 'sor', 'krw_max', 'kro_max', ...SHAPE_KEYS] as string[]).some(
+				(k) => (prev as Record<string, any>)[k] !== (next as Record<string, any>)[k]
+			);
+		if (changed) next.source = 'edited';
+		projectData.relpermRtSets = { ...projectData.relpermRtSets, [key]: next };
+	}
+
 	async function saveRelpermParams() {
 		const pid = workbench.projectId;
 		const wid = workbench.wellId;
-		if (!pid || !wid) {
+		if (!pid) {
 			relpermPendingSave = false;
 			return;
 		}
 		projectData.isComputingMultiWell = true;
 		projectData.error = null;
 		try {
-			const extraConfig: Record<string, any> = {
-				scal_params: { ...workbench.scalParams }
-			};
-			const cfgRes = await postJson<any>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/config`,
-				{ extra: extraConfig }
-			);
-			if (cfgRes?.config) {
-				wellData.config = { ...wellData.config, ...cfgRes.config };
-			} else {
-				wellData.config = { ...wellData.config, ...extraConfig };
+			// Project level: per-rock-type sets used by Deliverables (SWOF per SATNUM) and the report
+			storeActiveRelpermSet();
+			await projectData.persistProjectParams([], ['relperm']);
+			// Well level: kept for the single-well SCAL step and older report paths
+			if (wid) {
+				const extraConfig: Record<string, any> = {
+					scal_params: { ...workbench.scalParams }
+				};
+				const cfgRes = await postJson<any>(
+					`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/config`,
+					{ extra: extraConfig }
+				);
+				if (cfgRes?.config) {
+					wellData.config = { ...wellData.config, ...cfgRes.config };
+				} else {
+					wellData.config = { ...wellData.config, ...extraConfig };
+				}
 			}
 			relpermPendingSave = false;
-			wellData.lastSavedMessage = 'Saved Rel-Perm & SWOF Parameters ✓';
+			const label =
+				workbench.relpermActiveRt === 'all' ? 'field set' : `RT ${workbench.relpermActiveRt}`;
+			wellData.lastSavedMessage = `Saved Rel-Perm parameters (${label}) ✓`;
 		} catch (e: any) {
 			projectData.error = e?.message || 'Failed to save Rel-Perm parameters';
 		} finally {
@@ -588,7 +821,9 @@
 	</div>
 
 	<div class="flex-1 overflow-y-auto">
-		<SavedParamsIndicator modules={['swirr-corr']} />
+		<SavedParamsIndicator
+			modules={workbench.scalSubMode === 'relperm' ? ['relperm'] : ['swirr-corr']}
+		/>
 		{#if workbench.scalSubMode === 'static'}
 			<!-- Section 1: SCAL Reference Swirr Extraction -->
 			<ParameterSection
@@ -2095,6 +2330,156 @@
 						</button>
 					{/each}
 				</div>
+
+				<div
+					class="mt-2 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1.5"
+				>
+					<div
+						class="mb-1 flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]"
+					>
+						<span class="font-semibold">Measured Lab Kr (SCAL)</span>
+						<span class="mono-num text-[9px] text-[var(--text-muted)]"
+							>{krTests.length} tests · {wellData.projectScalKr.length} pts</span
+						>
+					</div>
+					{#if krTests.length === 0}
+						<p class="text-[9.5px] leading-snug text-[var(--text-muted)]">
+							No measured Kr in this project. Add it in Ancillary &gt; Kr or import via
+							SCAL (Kr).
+						</p>
+					{:else}
+						<div class="mb-1 grid grid-cols-2 gap-1">
+							{#each [['imbibition', `Imbibition (${krImbCount})`], ['drainage', `Drainage (${krDrnCount})`]] as [pKey, pLbl]}
+								<button
+									type="button"
+									onclick={() => setRelpermProcess(pKey as 'imbibition' | 'drainage')}
+									class="h-5 rounded-xs border text-[9.5px] font-medium {projectData.relpermProcess ===
+									pKey
+										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
+									title="Displacement process used for the fit and the plot. Waterflood SWOF tables normally use imbibition."
+								>
+									{pLbl}
+								</button>
+							{/each}
+						</div>
+						<div class="flex items-center gap-1">
+							<select
+								bind:value={projectData.relpermEndpointStat}
+								onchange={() => (relpermPendingSave = true)}
+								class="h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[10px]"
+								title="How each rock type's end points (Swc, Sor, krw@Sor, kro@Swc) are combined across its tests"
+							>
+								<option value="mean">Mean end points</option>
+								<option value="median">Median end points</option>
+							</select>
+							<button
+								type="button"
+								disabled={isFittingKr || projectData.isComputingMultiWell}
+								onclick={fitKrByRockType}
+								title="Normalise each test by its own end points, pool per rock type, fit the {workbench.scalParams.model.toUpperCase()} shape, and average the end points"
+								class="h-6 flex-1 rounded-xs border border-[var(--accent-primary)] bg-blue-50 px-2 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-100 disabled:opacity-40"
+							>
+								{isFittingKr ? 'Fitting…' : `Fit ${workbench.scalParams.model.toUpperCase()} by Rock Type`}
+							</button>
+						</div>
+						{#if krFitMsg}
+							<p class="mt-1 text-[9.5px] leading-snug text-[var(--text-secondary)]">
+								{krFitMsg}
+							</p>
+						{/if}
+
+						<button
+							type="button"
+							onclick={() => (showKrTests = !showKrTests)}
+							class="mt-1 flex w-full items-center justify-between text-[9.5px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+						>
+							<span>
+								Tests used ({krTestsForProcess.filter((t) => t.included).length}/{krTestsForProcess.length})
+							</span>
+							<span>{showKrTests ? '▾' : '▸'}</span>
+						</button>
+						{#if showKrTests}
+							<div
+								class="mt-0.5 max-h-40 overflow-y-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+							>
+								{#each krTestsForProcess as t (t.key)}
+									{@const issues = t.flags.filter((f) => f.severity !== 'info')}
+									<label
+										class="flex cursor-pointer items-start gap-1 border-b border-[var(--border-hairline)] px-1 py-0.5 text-[9.5px] last:border-b-0 hover:bg-slate-50"
+										title={t.flags.map((f) => `${f.severity}: ${f.message}`).join('\n') ||
+											'No QC flags'}
+									>
+										<input
+											type="checkbox"
+											checked={t.included}
+											onchange={() => toggleKrTest(t.key)}
+											class="mt-0.5"
+										/>
+										<span
+											class="mt-1 inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+											style="background:{getRockTypeColor(t.rt)}"
+										></span>
+										<span class="min-w-0 flex-1 truncate">
+											RT {t.rt} · {t.well} · {t.sample}
+											<span class="mono-num text-[var(--text-muted)]">@{fmtNum(t.depth, 1)}</span>
+										</span>
+										<span
+											class="shrink-0 {issues.length
+												? 'text-amber-600'
+												: 'text-[var(--text-muted)]'}"
+										>
+											{issues.length ? `⚠ ${issues.length}` : t.flags.length ? 'ⓘ' : 'OK'}
+										</span>
+									</label>
+								{/each}
+							</div>
+						{/if}
+					{/if}
+				</div>
+
+				{#if relpermSetKeys.length > 0}
+					<div
+						class="mt-2 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1.5"
+					>
+						<div
+							class="mb-1 flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]"
+						>
+							<span class="font-semibold">Saved sets (edit one, then Save Params)</span>
+							<span class="text-[9px] text-[var(--text-muted)]">* edited by hand</span>
+						</div>
+						<div class="flex flex-wrap gap-1">
+							{#each relpermSetKeys as key (key)}
+								{@const s = projectData.relpermRtSets[key]}
+								<button
+									type="button"
+									onclick={() => selectRelpermSet(key)}
+									title="{s.model.toUpperCase()} · Swc {fmtNum(s.swirr, 3)} · Sor {fmtNum(s.sor, 3)} · krw° {fmtNum(s.krw_max, 3)} · kro° {fmtNum(s.kro_max, 3)}{s.n_samples ? ` · ${s.n_samples} test(s)` : ''}{s.source === 'edited' ? ' · edited by hand' : ''}"
+									class="mono-num inline-flex h-5 items-center gap-1 rounded-xs border px-1.5 text-[9.5px] font-medium {workbench.relpermActiveRt ===
+									key
+										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{#if key !== 'all'}
+										<span
+											class="inline-block h-1.5 w-1.5 rounded-full"
+											style="background:{getRockTypeColor(Number(key))}"
+										></span>
+									{/if}
+									{key === 'all' ? 'Field' : `RT ${key}`}{s.source === 'edited' ? '*' : ''}
+								</button>
+							{/each}
+						</div>
+						<button
+							type="button"
+							onclick={() => workbench.openDeliverablesExport('dynamic_model')}
+							class="mt-1.5 h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-50"
+							title="Deliverables writes one SWOF table per SATNUM from the saved sets (rock type to SATNUM mapping, Pc from the SHF)"
+						>
+							Export SWOF by SATNUM (Deliverables)…
+						</button>
+					</div>
+				{/if}
 
 				{#if scalSwirrPresets.length > 0}
 					<div

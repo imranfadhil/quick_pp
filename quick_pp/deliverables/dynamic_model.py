@@ -40,7 +40,7 @@ from quick_pp.ressum import arith_upscale, cardwell_parsons_bounds, geom_upscale
 from quick_pp.scal import (
     estimate_rock_compressibility,
     extract_endscale_endpoints,
-    fit_relperm,
+    fit_relperm_by_rock_type,
     generate_jfunc_table,
     generate_sgof_table,
     generate_swfn_sgfn_tables,
@@ -365,6 +365,105 @@ def _collect_lab_scal_by_satnum(
     )
 
 
+_RELPERM_SET_NUM_KEYS = (
+    "swirr",
+    "sor",
+    "krw_max",
+    "kro_max",
+    "nw",
+    "no",
+    "lam",
+    "lw",
+    "ew",
+    "tw",
+    "lo",
+    "eo",
+    "to",
+)
+_RELPERM_SHAPE_KEYS = ("lam", "lw", "ew", "tw", "lo", "eo", "to")
+
+
+def _pick_saved_relperm_set(
+    saved_rt_sets: Dict[str, Any], static_rts: List[int]
+) -> Dict[str, Any]:
+    """Pick the saved per-rock-type rel-perm set for a SATNUM.
+
+    When several rock types are lumped into one SATNUM, the set fitted on the most tests wins.
+    Falls back to the field-wide set saved under `all`.
+    """
+    cands = [
+        saved_rt_sets.get(str(rt))
+        for rt in static_rts
+        if isinstance(saved_rt_sets.get(str(rt)), dict)
+    ]
+    if not cands and isinstance(saved_rt_sets.get("all"), dict):
+        cands = [saved_rt_sets["all"]]
+    if not cands:
+        return {}
+    best = max(cands, key=lambda c: _safe_float(c.get("n_samples")) or 0.0)
+    out: Dict[str, Any] = {
+        "model": str(best.get("model") or "corey").strip().lower()
+    }
+    for k in _RELPERM_SET_NUM_KEYS:
+        v = _safe_float(best.get(k))
+        if v is not None:
+            out[k] = v
+    return out
+
+
+def _relperm_shape_kwargs(rp_params: Dict[str, Any]) -> Dict[str, float]:
+    """Brooks-Corey / LET shape parameters for `generate_swof_table` when present."""
+    out: Dict[str, float] = {}
+    for k in _RELPERM_SHAPE_KEYS:
+        v = _safe_float(rp_params.get(k))
+        if v is not None and v > 0:
+            out[k] = v
+    return out
+
+
+def _relperm_tests_from_frames(frames: List[pd.DataFrame]) -> List[Dict[str, Any]]:
+    """Turn per-plug rel-perm frames into tests for `fit_relperm_by_rock_type`.
+
+    Imbibition tests are preferred for the water-oil SWOF when any exist; otherwise all tests are used.
+    """
+    tests: List[Dict[str, Any]] = []
+    for i, df in enumerate(frames):
+        cols_u = {str(c).upper(): c for c in df.columns}
+        sw_c = cols_u.get("SATURATION") or cols_u.get("SW")
+        krw_c = cols_u.get("KR_WATER") or cols_u.get("KRW") or cols_u.get("WATER")
+        kro_c = cols_u.get("KR_OIL") or cols_u.get("KRO") or cols_u.get("OIL")
+        proc_c = cols_u.get("PROCESS")
+        if not sw_c or not (krw_c or kro_c):
+            continue
+        groups = (
+            df.groupby(df[proc_c].fillna("drainage").astype(str).str.lower())
+            if proc_c
+            else [("drainage", df)]
+        )
+        for proc, g in groups:
+            g = g.sort_values(sw_c)
+            sw = pd.to_numeric(g[sw_c], errors="coerce")
+
+            def _col(c, g=g):
+                if not c:
+                    return [None] * len(g)
+                s = pd.to_numeric(g[c], errors="coerce")
+                return [None if pd.isna(v) else float(v) for v in s]
+
+            tests.append(
+                {
+                    "rt": "sn",
+                    "label": f"test-{i + 1}-{proc}",
+                    "process": str(proc),
+                    "sw": [float(v) for v in sw.fillna(np.nan)],
+                    "krw": _col(krw_c),
+                    "kro": _col(kro_c),
+                }
+            )
+    imb = [t for t in tests if t["process"].startswith("imb")]
+    return imb or tests
+
+
 def build_rock_fluid_tables(
     ctx: DeliverablesContext,
     satnum_map: Dict[int, int],
@@ -377,6 +476,9 @@ def build_rock_fluid_tables(
     )
 
     relperm_overrides = ctx.deliverables_config.get("relperm_by_satnum") or {}
+    saved_rt_sets = (ctx.relperm_params or {}).get("relperm_rt_sets") or {}
+    if not isinstance(saved_rt_sets, dict):
+        saved_rt_sets = {}
     shf_raw = ctx.shf_params or {}
     shf_inner = (
         dict(shf_raw.get("shfParams"))
@@ -462,7 +564,8 @@ def build_rock_fluid_tables(
             else None
         )
 
-        # 2. Resolve RelPerm model parameters (override > lab SCAL fit > quality-tiered default)
+        # 2. Resolve RelPerm model parameters
+        #    (override > saved per-rock-type set > normalised lab SCAL fit > quality-tiered default)
         rp_ovr = relperm_overrides.get(str(sn)) or relperm_overrides.get(sn) or {}
         rp_source = "DEFAULT_FALLBACK"
         rp_params: Dict[str, Any] = {
@@ -478,33 +581,33 @@ def build_rock_fluid_tables(
         if isinstance(rp_ovr, dict) and rp_ovr:
             rp_params.update({k: v for k, v in rp_ovr.items() if v is not None})
             rp_source = "USER_CONFIGURED"
+        elif _pick_saved_relperm_set(saved_rt_sets, static_rts):
+            # Per-rock-type set fitted and saved on the multi-well SCAL & Rel Perm page
+            rp_params.update(_pick_saved_relperm_set(saved_rt_sets, static_rts))
+            rp_source = "SCAL_RELPERM_MODULE"
         elif sn in rp_lab_by_sn and rp_lab_by_sn[sn]:
             try:
-                comb_rp = pd.concat(rp_lab_by_sn[sn], ignore_index=True)
-                cols_u = {c.upper(): c for c in comb_rp.columns}
-                sw_c = cols_u.get("SATURATION") or cols_u.get("SW")
-                krw_c = (
-                    cols_u.get("KR_WATER") or cols_u.get("KRW") or cols_u.get("WATER")
-                )
-                kro_c = cols_u.get("KR_OIL") or cols_u.get("KRO") or cols_u.get("OIL")
-                if sw_c and (krw_c or kro_c):
-                    fit_rp = fit_relperm(
-                        sw=pd.to_numeric(comb_rp[sw_c], errors="coerce").to_numpy(
-                            dtype=float
-                        ),
-                        krw=pd.to_numeric(comb_rp[krw_c], errors="coerce").to_numpy(
-                            dtype=float
-                        )
-                        if krw_c
-                        else None,
-                        kro=pd.to_numeric(comb_rp[kro_c], errors="coerce").to_numpy(
-                            dtype=float
-                        )
-                        if kro_c
-                        else None,
-                        model="corey",
+                lab_tests = _relperm_tests_from_frames(rp_lab_by_sn[sn])
+                fit_by_rt = fit_relperm_by_rock_type(lab_tests, model="corey")
+                fit_rp = fit_by_rt["fits"].get("sn")
+                if fit_rp:
+                    rp_params.update(
+                        {
+                            k: v
+                            for k, v in fit_rp.items()
+                            if k
+                            in (
+                                "model",
+                                "swirr",
+                                "sor",
+                                "krw_max",
+                                "kro_max",
+                                "nw",
+                                "no",
+                            )
+                            and v is not None
+                        }
                     )
-                    rp_params.update(fit_rp)
                     rp_source = "SCAL_LAB_FIT"
             except Exception as exc:
                 logger.debug(f"Could not fit lab relperm for SATNUM {sn}: {exc}")
@@ -524,6 +627,7 @@ def build_rock_fluid_tables(
             kro_max=float(rp_params.get("kro_max", 0.90)),
             nw=float(rp_params.get("nw", 3.0)),
             no=float(rp_params.get("no", 2.5)),
+            **_relperm_shape_kwargs(rp_params),
             drainage_to_sw1=True,
         )["table"]
         sw_grid = base_swof["SW"].to_numpy(dtype=float)
@@ -626,6 +730,7 @@ def build_rock_fluid_tables(
             kro_max=float(rp_params.get("kro_max", 0.90)),
             nw=float(rp_params.get("nw", 3.0)),
             no=float(rp_params.get("no", 2.5)),
+            **_relperm_shape_kwargs(rp_params),
             pc_max=max(float(np.nanmax(pc_vals)), 1.0),
             pc_values=pc_vals,
             drainage_to_sw1=True,

@@ -48,7 +48,7 @@ Provides petrophysically rigorous core-to-log and lab-to-reservoir reconciliatio
      - `generate_swof_table`: Generates dynamic reservoir simulator `SWOF` tables (`SW`, `KRW`, `KROW`, `PCOW`).
 """
 
-from typing import Any, Dict, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -871,6 +871,451 @@ def let_relperm(
     }
 
 
+def _rmse(y: np.ndarray, pred: np.ndarray) -> float:
+    return round(float(np.sqrt(np.mean((np.asarray(y) - np.asarray(pred)) ** 2))), 5)
+
+
+def _fit_relperm_normalized(
+    swn_w: np.ndarray,
+    y_w: np.ndarray,
+    swn_o: np.ndarray,
+    y_o: np.ndarray,
+    model: str = "corey",
+    krw_fixed: Optional[float] = None,
+    kro_fixed: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Fit rel-perm shape parameters on normalised saturation $S_{wn} \\in [0, 1]$.
+
+    Water and oil points may have different saturation arrays. When `krw_fixed` / `kro_fixed`
+    are given, the endpoint is held and only the shape parameters are fitted. LET needs at least
+    3 points per phase and falls back to Corey for that phase otherwise. Brooks-Corey fits one
+    pore-size index $\\lambda$ shared by both phases.
+    """
+    from scipy.optimize import curve_fit, least_squares
+
+    m = (model or "corey").strip().lower().replace("-", "_")
+    if m in ("bc", "brookscorey"):
+        m = "brooks_corey"
+    out: Dict[str, Any] = {}
+    swn_w = np.clip(np.asarray(swn_w, dtype=float), 0.0, 1.0)
+    swn_o = np.clip(np.asarray(swn_o, dtype=float), 0.0, 1.0)
+    y_w = np.clip(np.asarray(y_w, dtype=float), 0.0, 1.0)
+    y_o = np.clip(np.asarray(y_o, dtype=float), 0.0, 1.0)
+    has_w = swn_w.size >= 2
+    has_o = swn_o.size >= 2
+
+    def _corey_w(s, k, n):
+        return k * np.power(s, n)
+
+    def _corey_o(s, k, n):
+        return k * np.power(1.0 - s, n)
+
+    def _let_w(s, k, lp, ep, tp):
+        num = np.power(s, lp)
+        den = num + ep * np.power(1.0 - s, tp)
+        return np.where(den > 1e-12, k * num / np.maximum(den, 1e-12), 0.0)
+
+    def _let_o(s, k, lp, ep, tp):
+        so = 1.0 - s
+        num = np.power(so, lp)
+        den = num + ep * np.power(s, tp)
+        return np.where(den > 1e-12, k * num / np.maximum(den, 1e-12), 0.0)
+
+    if m == "brooks_corey":
+        if not (has_w or has_o):
+            return out
+
+        def _bc_w(s, k, lam):
+            return k * np.power(s, (2.0 + 3.0 * lam) / lam)
+
+        def _bc_o(s, k, lam):
+            return k * np.power(1.0 - s, 2.0) * (1.0 - np.power(s, (2.0 + lam) / lam))
+
+        # Parameter vector: [lam, kw?, ko?] (endpoints only when not fixed)
+        free_w = has_w and krw_fixed is None
+        free_o = has_o and kro_fixed is None
+        x0 = [2.0]
+        lo_b = [0.2]
+        hi_b = [10.0]
+        if free_w:
+            x0.append(float(np.clip(np.max(y_w), 0.01, 1.0)))
+            lo_b.append(0.01)
+            hi_b.append(1.0)
+        if free_o:
+            x0.append(float(np.clip(np.max(y_o), 0.01, 1.0)))
+            lo_b.append(0.01)
+            hi_b.append(1.0)
+
+        def _unpack(p):
+            lam = p[0]
+            i = 1
+            kw = krw_fixed
+            ko = kro_fixed
+            if free_w:
+                kw = p[i]
+                i += 1
+            if free_o:
+                ko = p[i]
+            return lam, kw, ko
+
+        def _resid(p):
+            lam, kw, ko = _unpack(p)
+            parts = []
+            if has_w:
+                parts.append(_bc_w(swn_w, kw, lam) - y_w)
+            if has_o:
+                parts.append(_bc_o(swn_o, ko, lam) - y_o)
+            return np.concatenate(parts)
+
+        res = least_squares(_resid, x0=x0, bounds=(lo_b, hi_b))
+        lam, kw, ko = _unpack(res.x)
+        out["lam"] = round(float(lam), 4)
+        if has_w:
+            out["krw_max"] = round(float(kw), 4)
+            out["rmse_krw"] = _rmse(y_w, _bc_w(swn_w, kw, lam))
+        if has_o:
+            out["kro_max"] = round(float(ko), 4)
+            out["rmse_kro"] = _rmse(y_o, _bc_o(swn_o, ko, lam))
+        return out
+
+    # Corey / LET: phases are independent
+    for phase, swn, y, fixed in (
+        ("w", swn_w, y_w, krw_fixed),
+        ("o", swn_o, y_o, kro_fixed),
+    ):
+        if swn.size < 2:
+            continue
+        k_init = float(np.clip(np.max(y) if y.size else 0.5, 0.01, 1.0))
+        use_let = m == "let" and swn.size >= 3
+        if use_let:
+            fn = _let_w if phase == "w" else _let_o
+            if fixed is not None:
+                k_fix = float(fixed)
+                popt, _ = curve_fit(
+                    lambda s, lp, ep, tp: fn(s, k_fix, lp, ep, tp),  # noqa: B023
+                    swn,
+                    y,
+                    p0=[2.0, 1.5, 2.0],
+                    bounds=([0.2, 0.05, 0.2], [10.0, 20.0, 10.0]),
+                    maxfev=5000,
+                )
+                k_val, lp, ep, tp = k_fix, *popt
+            else:
+                popt, _ = curve_fit(
+                    fn,
+                    swn,
+                    y,
+                    p0=[k_init, 2.0, 1.5, 2.0],
+                    bounds=([0.01, 0.2, 0.05, 0.2], [1.0, 10.0, 20.0, 10.0]),
+                    maxfev=5000,
+                )
+                k_val, lp, ep, tp = popt
+            pred = fn(swn, k_val, lp, ep, tp)
+            out.update(
+                {
+                    f"kr{phase}_max": round(float(k_val), 4),
+                    f"l{phase}": round(float(lp), 4),
+                    f"e{phase}": round(float(ep), 4),
+                    f"t{phase}": round(float(tp), 4),
+                    f"rmse_kr{phase}": _rmse(y, pred),
+                }
+            )
+        else:
+            fn = _corey_w if phase == "w" else _corey_o
+            p0_n = 3.0 if phase == "w" else 2.5
+            if fixed is not None:
+                k_fix = float(fixed)
+                popt, _ = curve_fit(
+                    lambda s, n: fn(s, k_fix, n),  # noqa: B023
+                    swn,
+                    y,
+                    p0=[p0_n],
+                    bounds=([0.5], [10.0]),
+                    maxfev=3000,
+                )
+                k_val, n_val = k_fix, popt[0]
+            else:
+                popt, _ = curve_fit(
+                    fn,
+                    swn,
+                    y,
+                    p0=[k_init, p0_n],
+                    bounds=([0.01, 0.5], [1.0, 10.0]),
+                    maxfev=3000,
+                )
+                k_val, n_val = popt
+            pred = fn(swn, k_val, n_val)
+            out.update(
+                {
+                    f"kr{phase}_max": round(float(k_val), 4),
+                    f"n{phase}": round(float(n_val), 4),
+                    f"rmse_kr{phase}": _rmse(y, pred),
+                }
+            )
+            if m == "let":
+                # Too few points for LET on this phase
+                out[f"model_{'water' if phase == 'w' else 'oil'}"] = "corey"
+    return out
+
+
+def extract_relperm_endpoints(
+    sw: Sequence[float],
+    krw: Optional[Sequence[float]] = None,
+    kro: Optional[Sequence[float]] = None,
+) -> Dict[str, Any]:
+    """Read the measured end points of one rel-perm test.
+
+    `krw` and `kro` are aligned with `sw` and may contain NaN / None where a phase was not measured.
+
+    Returns:
+        dict: `swc` (lowest measured Sw), `sw_max` (highest measured Sw), `sor` (= 1 - sw_max),
+        `krw_at_sor` (krw at the highest Sw with a krw value), `kro_at_swc` (kro at the lowest Sw
+        with a kro value), and point counts `n_krw`, `n_kro`.
+    """
+    sw_arr = np.asarray(sw, dtype=float)
+    krw_arr = (
+        np.asarray([np.nan if v is None else v for v in krw], dtype=float)
+        if krw is not None
+        else np.full(sw_arr.shape, np.nan)
+    )
+    kro_arr = (
+        np.asarray([np.nan if v is None else v for v in kro], dtype=float)
+        if kro is not None
+        else np.full(sw_arr.shape, np.nan)
+    )
+    mask_w = np.isfinite(sw_arr) & np.isfinite(krw_arr)
+    mask_o = np.isfinite(sw_arr) & np.isfinite(kro_arr)
+    any_mask = mask_w | mask_o
+    out: Dict[str, Any] = {
+        "swc": None,
+        "sw_max": None,
+        "sor": None,
+        "krw_at_sor": None,
+        "kro_at_swc": None,
+        "n_krw": int(mask_w.sum()),
+        "n_kro": int(mask_o.sum()),
+    }
+    if not any_mask.any():
+        return out
+    swc = float(np.min(sw_arr[any_mask]))
+    sw_max = float(np.max(sw_arr[any_mask]))
+    out.update({"swc": round(swc, 4), "sw_max": round(sw_max, 4), "sor": round(1.0 - sw_max, 4)})
+    if mask_w.any():
+        idx = np.flatnonzero(mask_w)[np.argmax(sw_arr[mask_w])]
+        out["krw_at_sor"] = round(float(krw_arr[idx]), 5)
+    if mask_o.any():
+        idx = np.flatnonzero(mask_o)[np.argmin(sw_arr[mask_o])]
+        out["kro_at_swc"] = round(float(kro_arr[idx]), 5)
+    return out
+
+
+def qc_relperm_sample(
+    sw: Sequence[float],
+    krw: Optional[Sequence[float]] = None,
+    kro: Optional[Sequence[float]] = None,
+    tol: float = 0.01,
+) -> List[Dict[str, str]]:
+    """Quality-check one measured rel-perm test and return a list of flags.
+
+    Each flag is `{"code", "severity", "message"}` with severity `error`, `warning` or `info`.
+    Checks: point count, kr range, monotonic krw (rising) and kro (falling) with Sw, krw + kro > 1,
+    duplicate Sw, and whether the measured end points reach Swc and Sor.
+    """
+    sw_arr = np.asarray(sw, dtype=float)
+    krw_arr = (
+        np.asarray([np.nan if v is None else v for v in krw], dtype=float)
+        if krw is not None
+        else np.full(sw_arr.shape, np.nan)
+    )
+    kro_arr = (
+        np.asarray([np.nan if v is None else v for v in kro], dtype=float)
+        if kro is not None
+        else np.full(sw_arr.shape, np.nan)
+    )
+    flags: List[Dict[str, str]] = []
+
+    def _flag(code: str, severity: str, message: str) -> None:
+        flags.append({"code": code, "severity": severity, "message": message})
+
+    finite_sw = np.isfinite(sw_arr)
+    mask_w = finite_sw & np.isfinite(krw_arr)
+    mask_o = finite_sw & np.isfinite(kro_arr)
+    n_pts = int((mask_w | mask_o).sum())
+    if n_pts < 3:
+        _flag("few_points", "warning", f"Only {n_pts} saturation point(s); at least 3 are needed for a shape fit.")
+    if np.any(sw_arr[finite_sw] < 0) or np.any(sw_arr[finite_sw] > 1):
+        _flag("sw_range", "error", "Sw outside 0-1.")
+    for name, arr, mask in (("krw", krw_arr, mask_w), ("kro", kro_arr, mask_o)):
+        vals = arr[mask]
+        if vals.size and (np.any(vals < 0) or np.any(vals > 1)):
+            _flag(f"{name}_range", "error", f"{name} outside 0-1.")
+    sw_vals = sw_arr[mask_w | mask_o]
+    if sw_vals.size != np.unique(np.round(sw_vals, 4)).size:
+        _flag("duplicate_sw", "warning", "Repeated Sw values in one test.")
+    if mask_w.sum() >= 2:
+        order = np.argsort(sw_arr[mask_w])
+        d = np.diff(krw_arr[mask_w][order])
+        if np.any(d < -tol):
+            _flag("krw_non_monotonic", "warning", "krw decreases as Sw increases.")
+    if mask_o.sum() >= 2:
+        order = np.argsort(sw_arr[mask_o])
+        d = np.diff(kro_arr[mask_o][order])
+        if np.any(d > tol):
+            _flag("kro_non_monotonic", "warning", "kro increases as Sw increases.")
+    both = mask_w & mask_o
+    if both.any() and np.any(krw_arr[both] + kro_arr[both] > 1.0 + 2 * tol):
+        _flag(
+            "kr_sum_gt_1",
+            "warning",
+            "krw + kro > 1 at some points; check the base permeability used for normalisation.",
+        )
+    ep = extract_relperm_endpoints(sw_arr, krw_arr, kro_arr)
+    if ep["kro_at_swc"] is not None and mask_o.sum() >= 2:
+        idx_last = np.flatnonzero(mask_o)[np.argmax(sw_arr[mask_o])]
+        if float(kro_arr[idx_last]) > 2 * tol:
+            _flag(
+                "sor_not_reached",
+                "info",
+                "kro is still above zero at the highest Sw, so 1 - Sw_max overestimates Sor.",
+            )
+    if ep["krw_at_sor"] is not None and mask_w.sum() >= 2:
+        idx_first = np.flatnonzero(mask_w)[np.argmin(sw_arr[mask_w])]
+        if float(krw_arr[idx_first]) > tol:
+            _flag(
+                "swc_not_reached",
+                "info",
+                "krw is above zero at the lowest Sw, so the true Swc is lower than measured.",
+            )
+    return flags
+
+
+def fit_relperm_by_rock_type(
+    samples: Sequence[Dict[str, Any]],
+    model: str = "corey",
+    min_points: int = 3,
+    endpoint_stat: str = "mean",
+) -> Dict[str, Any]:
+    """Fit one rel-perm parameter set per rock type from several measured tests.
+
+    Uses the normalise-average-denormalise approach:
+    1. Read each test's end points (Swc, Sor, krw@Sor, kro@Swc).
+    2. Normalise each test: Swn = (Sw - Swc)/(1 - Swc - Sor), krw/krw@Sor, kro/kro@Swc.
+    3. Pool the normalised points per rock type and fit the shape with end points fixed at 1.
+    4. Set the rock-type end points to the mean (or median) of the tests' end points.
+
+    Args:
+        samples: Dicts with `rt` (rock type key), `label`, and aligned arrays `sw`, `krw`, `kro`
+            (`krw` / `kro` may contain None where a phase was not measured).
+        model: `'corey'`, `'let'` or `'brooks_corey'`.
+        min_points: Minimum measured points for a test to be used.
+        endpoint_stat: `'mean'` or `'median'`.
+
+    Returns:
+        dict: `{"fits": {rt: params}, "samples": [per-test end points, QC flags, used flag]}`.
+    """
+    stat = np.median if str(endpoint_stat).lower() == "median" else np.mean
+    per_sample: List[Dict[str, Any]] = []
+    by_rt: Dict[str, List[Dict[str, Any]]] = {}
+
+    for s in samples or []:
+        sw = np.asarray(s.get("sw") or [], dtype=float)
+        krw = np.asarray(
+            [np.nan if v is None else v for v in (s.get("krw") or [None] * sw.size)],
+            dtype=float,
+        )
+        kro = np.asarray(
+            [np.nan if v is None else v for v in (s.get("kro") or [None] * sw.size)],
+            dtype=float,
+        )
+        rt_key = str(s.get("rt", "all"))
+        ep = extract_relperm_endpoints(sw, krw, kro)
+        qc = qc_relperm_sample(sw, krw, kro)
+        span = None
+        if ep["swc"] is not None and ep["sor"] is not None:
+            span = 1.0 - ep["swc"] - ep["sor"]
+        n_pts = max(ep["n_krw"], ep["n_kro"])
+        used = bool(span is not None and span > 0.05 and n_pts >= min_points)
+        reason = None
+        if not used:
+            reason = (
+                f"fewer than {min_points} points"
+                if n_pts < min_points
+                else "mobile saturation range below 0.05"
+            )
+        rec = {
+            "label": s.get("label"),
+            "rt": rt_key,
+            **ep,
+            "qc": qc,
+            "used": used,
+            "excluded_reason": reason,
+        }
+        per_sample.append(rec)
+        if used:
+            by_rt.setdefault(rt_key, []).append(
+                {"ep": ep, "sw": sw, "krw": krw, "kro": kro, "label": s.get("label")}
+            )
+
+    fits: Dict[str, Any] = {}
+    for rt_key, tests in by_rt.items():
+        swn_w: List[float] = []
+        y_w: List[float] = []
+        swn_o: List[float] = []
+        y_o: List[float] = []
+        swc_l, sor_l, krw0_l, kro0_l = [], [], [], []
+        for t in tests:
+            ep = t["ep"]
+            swc, sor = float(ep["swc"]), float(ep["sor"])
+            span = max(1.0 - swc - sor, 1e-6)
+            swc_l.append(swc)
+            sor_l.append(sor)
+            swn = (t["sw"] - swc) / span
+            krw0 = ep["krw_at_sor"]
+            kro0 = ep["kro_at_swc"]
+            if krw0 is not None and krw0 > 1e-4:
+                krw0_l.append(float(krw0))
+                m_w = np.isfinite(swn) & np.isfinite(t["krw"])
+                swn_w.extend(swn[m_w].tolist())
+                y_w.extend((t["krw"][m_w] / krw0).tolist())
+            if kro0 is not None and kro0 > 1e-4:
+                kro0_l.append(float(kro0))
+                m_o = np.isfinite(swn) & np.isfinite(t["kro"])
+                swn_o.extend(swn[m_o].tolist())
+                y_o.extend((t["kro"][m_o] / kro0).tolist())
+
+        shape = _fit_relperm_normalized(
+            np.asarray(swn_w),
+            np.asarray(y_w),
+            np.asarray(swn_o),
+            np.asarray(y_o),
+            model=model,
+            krw_fixed=1.0 if len(swn_w) >= 2 else None,
+            kro_fixed=1.0 if len(swn_o) >= 2 else None,
+        )
+        fit: Dict[str, Any] = {
+            "rt": rt_key,
+            "model": (model or "corey").strip().lower(),
+            "swirr": round(float(stat(swc_l)), 4),
+            "sor": round(float(stat(sor_l)), 4),
+            "krw_max": round(float(stat(krw0_l)), 4) if krw0_l else None,
+            "kro_max": round(float(stat(kro0_l)), 4) if kro0_l else None,
+            "n_samples": len(tests),
+            "n_points_krw": len(swn_w),
+            "n_points_kro": len(swn_o),
+            "samples": [t["label"] for t in tests],
+            "endpoint_stat": "median" if stat is np.median else "mean",
+        }
+        for k, v in shape.items():
+            if k in ("krw_max", "kro_max"):
+                continue
+            if k.startswith("rmse_"):
+                fit[f"{k}_norm"] = v
+            else:
+                fit[k] = v
+        fits[rt_key] = fit
+    return {"fits": fits, "samples": per_sample}
+
+
 def fit_relperm(
     sw: Sequence[float],
     krw: Optional[Sequence[float]] = None,
@@ -878,22 +1323,28 @@ def fit_relperm(
     model: str = "corey",
     swirr: Optional[float] = None,
     sor: Optional[float] = None,
+    anchor_endpoints: bool = False,
+    fixed_krw_max: Optional[float] = None,
+    fixed_kro_max: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Fit Corey or LET relative permeability parameters to laboratory SCAL $(S_w, k_{rw}, k_{ro})$ measurements.
+    """Fit Corey, LET or Brooks-Corey relative permeability parameters to laboratory SCAL $(S_w, k_{rw}, k_{ro})$ measurements.
 
     Args:
         sw: Measured water saturation values (fraction).
         krw: Measured water relative permeability values (optional if only fitting oil phase).
         kro: Measured oil/hydrocarbon relative permeability values (optional if only fitting water phase).
-        model: `'corey'` or `'let'`. Defaults to `'corey'`.
+        model: `'corey'`, `'let'` or `'brooks_corey'`. Defaults to `'corey'`.
         swirr: Irreducible water saturation. Inferred from `min(sw)` if None.
         sor: Residual oil saturation. Inferred from `1 - max(sw)` if None.
+        anchor_endpoints: Hold `krw_max` at the measured krw at the highest Sw and `kro_max` at
+            the measured kro at the lowest Sw, and fit only the shape parameters.
+        fixed_krw_max: Explicit fixed krw end point (overrides `anchor_endpoints` for water).
+        fixed_kro_max: Explicit fixed kro end point (overrides `anchor_endpoints` for oil).
 
     Returns:
-        dict: Fitted parameters (`model`, `swirr`, `sor`, `krw_max`, `kro_max`, exponents, and `rmse`).
+        dict: Fitted parameters (`model`, `swirr`, `sor`, `krw_max`, `kro_max`, shape
+        parameters, `rmse_krw` / `rmse_kro`, and `anchored`).
     """
-    from scipy.optimize import curve_fit
-
     sw_arr = np.asarray(sw, dtype=float)
     valid_sw = sw_arr[np.isfinite(sw_arr)]
     if len(valid_sw) < 2:
@@ -917,7 +1368,9 @@ def fit_relperm(
     swn_all = np.asarray(
         normalize_water_saturation(sw_arr, swirr=swirr_val, sor=sor_val), dtype=float
     )
-    model_clean = model.strip().lower()
+    model_clean = (model or "corey").strip().lower().replace("-", "_")
+    if model_clean in ("bc", "brookscorey"):
+        model_clean = "brooks_corey"
 
     out: Dict[str, Any] = {
         "model": model_clean,
@@ -925,115 +1378,41 @@ def fit_relperm(
         "sor": round(sor_val, 4),
     }
 
+    swn_w = np.asarray([], dtype=float)
+    y_w = np.asarray([], dtype=float)
+    swn_o = np.asarray([], dtype=float)
+    y_o = np.asarray([], dtype=float)
+    sw_w = np.asarray([], dtype=float)
+    sw_o = np.asarray([], dtype=float)
     if krw is not None:
-        krw_arr = np.asarray(krw, dtype=float)
+        krw_arr = np.asarray([np.nan if v is None else v for v in krw], dtype=float)
         mask_w = np.isfinite(swn_all) & np.isfinite(krw_arr)
-        swn_w = swn_all[mask_w]
-        y_w = np.clip(krw_arr[mask_w], 0.0, 1.0)
-        krw_max_init = float(np.clip(np.max(y_w) if len(y_w) > 0 else 0.3, 0.01, 1.0))
-
-        if model_clean == "let" and len(swn_w) >= 3:
-
-            def _let_w(s, k_max, l_p, e_p, t_p):
-                n = np.power(s, l_p)
-                d = n + e_p * np.power(1.0 - s, t_p)
-                return np.where(d > 1e-12, k_max * n / d, 0.0)
-
-            popt_w, _ = curve_fit(
-                _let_w,
-                swn_w,
-                y_w,
-                p0=[krw_max_init, 2.0, 1.5, 2.0],
-                bounds=([0.01, 0.2, 0.05, 0.2], [1.0, 10.0, 20.0, 10.0]),
-                maxfev=5000,
-            )
-            pred_w = _let_w(swn_w, *popt_w)
-            out.update(
-                {
-                    "krw_max": round(float(popt_w[0]), 4),
-                    "lw": round(float(popt_w[1]), 4),
-                    "ew": round(float(popt_w[2]), 4),
-                    "tw": round(float(popt_w[3]), 4),
-                    "rmse_krw": round(float(np.sqrt(np.mean((y_w - pred_w) ** 2))), 5),
-                }
-            )
-        else:
-
-            def _corey_w(s, k_max, n_p):
-                return k_max * np.power(s, n_p)
-
-            popt_w, _ = curve_fit(
-                _corey_w,
-                swn_w,
-                y_w,
-                p0=[krw_max_init, 3.0],
-                bounds=([0.01, 0.5], [1.0, 10.0]),
-                maxfev=3000,
-            )
-            pred_w = _corey_w(swn_w, *popt_w)
-            out.update(
-                {
-                    "krw_max": round(float(popt_w[0]), 4),
-                    "nw": round(float(popt_w[1]), 4),
-                    "rmse_krw": round(float(np.sqrt(np.mean((y_w - pred_w) ** 2))), 5),
-                }
-            )
-
+        swn_w, y_w, sw_w = swn_all[mask_w], krw_arr[mask_w], sw_arr[mask_w]
     if kro is not None:
-        kro_arr = np.asarray(kro, dtype=float)
+        kro_arr = np.asarray([np.nan if v is None else v for v in kro], dtype=float)
         mask_o = np.isfinite(swn_all) & np.isfinite(kro_arr)
-        swn_o = swn_all[mask_o]
-        y_o = np.clip(kro_arr[mask_o], 0.0, 1.0)
-        kro_max_init = float(np.clip(np.max(y_o) if len(y_o) > 0 else 0.9, 0.01, 1.0))
+        swn_o, y_o, sw_o = swn_all[mask_o], kro_arr[mask_o], sw_arr[mask_o]
 
-        if model_clean == "let" and len(swn_o) >= 3:
+    krw_fixed = fixed_krw_max
+    kro_fixed = fixed_kro_max
+    if anchor_endpoints:
+        if krw_fixed is None and y_w.size > 0:
+            krw_fixed = float(np.clip(y_w[np.argmax(sw_w)], 0.01, 1.0))
+        if kro_fixed is None and y_o.size > 0:
+            kro_fixed = float(np.clip(y_o[np.argmin(sw_o)], 0.01, 1.0))
 
-            def _let_o(s, k_max, l_p, e_p, t_p):
-                so = 1.0 - s
-                n = np.power(so, l_p)
-                d = n + e_p * np.power(s, t_p)
-                return np.where(d > 1e-12, k_max * n / d, 0.0)
-
-            popt_o, _ = curve_fit(
-                _let_o,
-                swn_o,
-                y_o,
-                p0=[kro_max_init, 2.0, 1.5, 2.0],
-                bounds=([0.01, 0.2, 0.05, 0.2], [1.0, 10.0, 20.0, 10.0]),
-                maxfev=5000,
-            )
-            pred_o = _let_o(swn_o, *popt_o)
-            out.update(
-                {
-                    "kro_max": round(float(popt_o[0]), 4),
-                    "lo": round(float(popt_o[1]), 4),
-                    "eo": round(float(popt_o[2]), 4),
-                    "to": round(float(popt_o[3]), 4),
-                    "rmse_kro": round(float(np.sqrt(np.mean((y_o - pred_o) ** 2))), 5),
-                }
-            )
-        else:
-
-            def _corey_o(s, k_max, n_p):
-                return k_max * np.power(1.0 - s, n_p)
-
-            popt_o, _ = curve_fit(
-                _corey_o,
-                swn_o,
-                y_o,
-                p0=[kro_max_init, 2.5],
-                bounds=([0.01, 0.5], [1.0, 10.0]),
-                maxfev=3000,
-            )
-            pred_o = _corey_o(swn_o, *popt_o)
-            out.update(
-                {
-                    "kro_max": round(float(popt_o[0]), 4),
-                    "no": round(float(popt_o[1]), 4),
-                    "rmse_kro": round(float(np.sqrt(np.mean((y_o - pred_o) ** 2))), 5),
-                }
-            )
-
+    out.update(
+        _fit_relperm_normalized(
+            swn_w,
+            y_w,
+            swn_o,
+            y_o,
+            model=model_clean,
+            krw_fixed=krw_fixed,
+            kro_fixed=kro_fixed,
+        )
+    )
+    out["anchored"] = bool(krw_fixed is not None or kro_fixed is not None)
     return out
 
 

@@ -831,6 +831,116 @@ def _load_saved_project_module_entry(
     return {**entry, "_key": first_key} if isinstance(entry, dict) else {}
 
 
+def _collect_relperm_summary(
+    project_id: int,
+    well_names: List[str],
+    target_zones: Optional[List[str]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Measured rel-perm tests per plug/process and the saved per-rock-type parameter sets.
+
+    Returns `(relperm_measured, relperm_rt_rows)`. Both are empty when nothing is stored.
+    """
+    from quick_pp.scal import extract_relperm_endpoints, qc_relperm_sample
+
+    measured: List[Dict[str, Any]] = []
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=int(project_id))
+            for wn in well_names or []:
+                try:
+                    well = proj.get_well(wn)
+                    rows = well.get_scal_relperm_data()
+                    conds = {
+                        (c["sample_name"], round(float(c["depth"]), 2)): c
+                        for c in well.get_relperm_conditions()
+                    }
+                except Exception:
+                    continue
+                groups: Dict[Tuple[str, float, str], List[Dict[str, Any]]] = {}
+                for r in rows:
+                    key = (
+                        str(r["sample_name"]),
+                        round(float(r["depth"]), 2),
+                        str(r.get("process") or "drainage"),
+                    )
+                    groups.setdefault(key, []).append(r)
+                for (sname, depth, process), g in sorted(
+                    groups.items(), key=lambda kv: (kv[0][1], kv[0][0], kv[0][2])
+                ):
+                    g = sorted(g, key=lambda x: float(x["sw"]))
+                    sw = [float(x["sw"]) for x in g]
+                    krw = [x.get("krw") for x in g]
+                    kro = [x.get("kro") for x in g]
+                    ep = extract_relperm_endpoints(sw, krw, kro)
+                    flags = qc_relperm_sample(sw, krw, kro)
+                    cond = conds.get((sname, depth), {})
+                    measured.append(
+                        {
+                            "well": wn,
+                            "sample": sname,
+                            "depth": depth,
+                            "process": process,
+                            "method": next(
+                                (x.get("method") for x in g if x.get("method")), None
+                            ),
+                            "porosity": g[0].get("porosity"),
+                            "permeability": g[0].get("permeability"),
+                            "n_points": len(g),
+                            "swc": ep.get("swc"),
+                            "sor": ep.get("sor"),
+                            "krw_at_sor": ep.get("krw_at_sor"),
+                            "kro_at_swc": ep.get("kro_at_swc"),
+                            "wettability": cond.get("wettability"),
+                            "amott_index": cond.get("amott_index"),
+                            "qc": ", ".join(
+                                f["code"].replace("_", " ")
+                                for f in flags
+                                if f["severity"] != "info"
+                            )
+                            or "OK",
+                        }
+                    )
+    except Exception as exc:
+        logger.debug(f"Measured rel-perm summary unavailable: {exc}")
+
+    rt_rows: List[Dict[str, Any]] = []
+    saved = _load_saved_project_module_entry(int(project_id), "relperm", target_zones)
+    sets = (saved.get("params") or {}).get("relperm_rt_sets") if saved else None
+    if isinstance(sets, dict):
+        for key, s in sets.items():
+            if not isinstance(s, dict):
+                continue
+            model = str(s.get("model") or "corey").lower()
+            if model == "let":
+                shape_w = f"L {_safe_float(s.get('lw')):.2f} / E {_safe_float(s.get('ew')):.2f} / T {_safe_float(s.get('tw')):.2f}"
+                shape_o = f"L {_safe_float(s.get('lo')):.2f} / E {_safe_float(s.get('eo')):.2f} / T {_safe_float(s.get('to')):.2f}"
+            elif model == "brooks_corey":
+                shape_w = shape_o = f"λ {_safe_float(s.get('lam')):.2f}"
+            else:
+                shape_w = f"{_safe_float(s.get('nw')):.2f}"
+                shape_o = f"{_safe_float(s.get('no')):.2f}"
+            rt_rows.append(
+                {
+                    "rt": "Field" if key == "all" else f"RT {key}",
+                    "_sort": -1 if key == "all" else _safe_float(key, 999.0),
+                    "model": model.replace("_", "-").upper(),
+                    "swirr": _safe_float(s.get("swirr")),
+                    "sor": _safe_float(s.get("sor")),
+                    "krw_max": _safe_float(s.get("krw_max")),
+                    "kro_max": _safe_float(s.get("kro_max")),
+                    "shape_w": shape_w,
+                    "shape_o": shape_o,
+                    "n_samples": int(_safe_float(s.get("n_samples"), 0.0)),
+                    "process": str(s.get("process") or "—"),
+                    "source": "Edited by hand"
+                    if s.get("source") == "edited"
+                    else "Fitted to lab tests",
+                }
+            )
+        rt_rows.sort(key=lambda r: r["_sort"])
+    return measured, rt_rows
+
+
 _EDITED_CURVE_SUFFIXES = (
     "_ORI",
     "_RECONSTRUCTED",
@@ -7749,6 +7859,11 @@ def build_report_context(
             scal_cfg.get("pc_max", merged_configs.get("scal_pc_max")), 50.0
         ),
     }
+    relperm_measured, relperm_rt_rows = _collect_relperm_summary(
+        pid, [w["name"] for w in wells_inventory], resolved_target_zones
+    )
+    scal_params["has_lab_kr"] = bool(relperm_measured)
+    scal_params["n_lab_kr_tests"] = len(relperm_measured)
     has_custom_up = (
         "upscaling_cell_size" in merged_configs or "upscaling_omega" in merged_configs
     )
@@ -8065,6 +8180,8 @@ def build_report_context(
         "sw_params": sw_params,
         "shf_params": shf_params,
         "scal_params": scal_params,
+        "relperm_measured": relperm_measured,
+        "relperm_rt_rows": relperm_rt_rows,
         "zonal_summary": zonal_summary,
         "well_zonal_summary": well_zonal_rows,
         "ressum_markdown_table": ressum_markdown_table,

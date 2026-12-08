@@ -10,6 +10,7 @@
     | 'pressure_tests'
     | 'core_samples'
     | 'scal_pc'
+    | 'scal_kr'
     | 'well_surveys' = 'formation_tops';
   export let maxConcurrency = 4;
   export let showTypeSelector = false;
@@ -71,6 +72,7 @@
     pressure_tests: 'pressures',
     core_samples: 'rca',
     scal_pc: 'scal',
+    scal_kr: 'relperm',
     well_surveys: 'surveys'
   };
 
@@ -83,6 +85,7 @@
     pressure_tests: 'Map columns for Well Name (or select Target Well), Test Depth and Formation Pressure, plus optional Mobility, Permeability, Temperature and Remarks.',
     core_samples: 'Map columns for Well Name (or select Target Well), Plug Depth, Core Porosity (CPORE), Permeability (CPERM), and Geological Facies.',
     scal_pc: 'Map columns for Well Name (or select Target Well), Capillary Pressure (PC), and Water Saturation (SW).',
+    scal_kr: 'Map columns for Well Name (or select Target Well), Sample, Depth, Water Saturation (SW), and water/oil relative permeability (KRW / KRO). Wide files with Sw.1..N, Krw.1..N, Kro.1..N columns are detected automatically.',
     well_surveys: 'Map columns for Well Name (or select Target Well), Measured Depth (MD), Inclination (INC), and Azimuth (AZIM).'
   };
 
@@ -185,6 +188,18 @@
       { key: 'CYCLE', label: 'CYCLE — Drainage / Imbibition' },
       { key: 'DESCRIPTION', label: 'DESCRIPTION — Lithological Description' }
     ],
+    scal_kr: [
+      { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },
+      { key: 'SAMPLE_NAME', label: 'SAMPLE_NAME — Plug / Sample ID' },
+      { key: 'DEPTH', label: 'DEPTH — Sample Depth' },
+      { key: 'CPORE', label: 'CPORE — Core Porosity (v/v or %)' },
+      { key: 'CPERM', label: 'CPERM — Core Permeability (mD)' },
+      { key: 'SW', label: 'SW — Water Saturation (single or Sw.1..N) *', required: true },
+      { key: 'KRW', label: 'KRW — Water Rel-Perm (single or Krw.1..N)' },
+      { key: 'KRO', label: 'KRO — Oil Rel-Perm (single or Kro.1..N)' },
+      { key: 'PROCESS', label: 'PROCESS — Drainage / Imbibition' },
+      { key: 'METHOD', label: 'METHOD — Steady-state / Unsteady-state / Centrifuge' }
+    ],
     well_surveys: [
       { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },
       { key: 'MD', label: 'MD — Measured Depth *', required: true },
@@ -223,7 +238,10 @@
     const p = previews[previewIdx];
     if (!p) return;
     const newTarget = rawValue ? rawValue : null;
-    const allowMulti = type === 'scal_pc' && (newTarget === 'PC' || newTarget === 'SW');
+    const allowMulti =
+      (type === 'scal_pc' && (newTarget === 'PC' || newTarget === 'SW')) ||
+      (type === 'scal_kr' &&
+        (newTarget === 'SW' || newTarget === 'KRW' || newTarget === 'KRO'));
 
     p.columnMappings = p.columnMappings.map((m, idx) => {
       if (idx === colIdx) {
@@ -496,7 +514,8 @@
         }
         await Promise.all([
           targetWell ? wellData.loadWellBundle(workbench.projectId, targetWell) : Promise.resolve(),
-          projectData.refreshSummary(workbench.projectId)
+          projectData.refreshSummary(workbench.projectId),
+          type === 'scal_kr' ? wellData.loadProjectScalKr(workbench.projectId) : Promise.resolve()
         ]);
       }
       if (okCount === out.length) {
@@ -542,6 +561,7 @@
           <option value="pressure_tests">Pressure Tests (RFT/MDT)</option>
           <option value="core_samples">RCA Core Plugs (CPORE/CPERM)</option>
           <option value="scal_pc">SCAL Capillary Pressure (Pc/Sw)</option>
+          <option value="scal_kr">SCAL Relative Permeability (Sw/Krw/Kro)</option>
           <option value="well_surveys">Well Surveys (Deviation)</option>
         </select>
       {/if}

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy, untrack } from 'svelte';
 	import { browser } from '$app/environment';
-	import { wellData } from '$lib/state/wellData.svelte';
+	import { krTestKey, wellData } from '$lib/state/wellData.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import {
@@ -10824,6 +10824,80 @@
 				hovertemplate: 'Sw: %{x:.3f}<br>fw: %{y:.4f}<extra></extra>'
 			});
 
+			// Measured lab Kr points (SCAL ancillary), grouped by rock type. Follows the multi-well
+			// process filter, test exclusions and the active rock-type set.
+			const krExcluded = new Set(projectData.relpermExcludedTests);
+			const krWantImb = projectData.relpermProcess === 'imbibition';
+			const krActiveRt = workbench.relpermActiveRt;
+			const krSource = (
+				wellData.projectScalKr.length > 0 ? wellData.projectScalKr : wellData.scalKr
+			).filter((r) => {
+				if ((String(r.process || 'drainage').toLowerCase() === 'imbibition') !== krWantImb)
+					return false;
+				if (krExcluded.has(krTestKey(r.well_name, r.sample_name, r.depth, r.process)))
+					return false;
+				if (krActiveRt && krActiveRt !== 'all') {
+					const rtNum = Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1;
+					if (String(rtNum) !== krActiveRt) return false;
+				}
+				return true;
+			});
+			const krByRt = new Map<
+				number,
+				{ swW: number[]; krw: number[]; txtW: string[]; swO: number[]; kro: number[]; txtO: string[] }
+			>();
+			for (const r of krSource) {
+				const swV = Number(r.sw);
+				if (!Number.isFinite(swV)) continue;
+				const rt = Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1;
+				if (!krByRt.has(rt)) {
+					krByRt.set(rt, { swW: [], krw: [], txtW: [], swO: [], kro: [], txtO: [] });
+				}
+				const g = krByRt.get(rt)!;
+				const label = `${r.well_name ? r.well_name + ' · ' : ''}${r.sample_name ?? ''}${
+					r.process ? ' · ' + r.process : ''
+				}`;
+				if (r.krw !== null && r.krw !== undefined && Number.isFinite(Number(r.krw))) {
+					g.swW.push(swV);
+					g.krw.push(Number(r.krw));
+					g.txtW.push(label);
+				}
+				if (r.kro !== null && r.kro !== undefined && Number.isFinite(Number(r.kro))) {
+					g.swO.push(swV);
+					g.kro.push(Number(r.kro));
+					g.txtO.push(label);
+				}
+			}
+			for (const [rt, g] of [...krByRt.entries()].sort((a, b) => a[0] - b[0])) {
+				const col = getRockTypeColor(rt);
+				if (g.swW.length > 0) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `Lab krw · RT ${rt}`,
+						legendgroup: `lab-kr-${rt}`,
+						x: g.swW,
+						y: g.krw,
+						text: g.txtW,
+						marker: { size: 7, symbol: 'circle', color: col, line: { color: '#0F172A', width: 0.8 } },
+						hovertemplate: '%{text}<br>Sw: %{x:.3f}<br>krw: %{y:.4f}<extra>Lab</extra>'
+					});
+				}
+				if (g.swO.length > 0) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `Lab kro · RT ${rt}`,
+						legendgroup: `lab-kr-${rt}`,
+						x: g.swO,
+						y: g.kro,
+						text: g.txtO,
+						marker: { size: 7, symbol: 'diamond', color: col, line: { color: '#0F172A', width: 0.8 } },
+						hovertemplate: '%{text}<br>Sw: %{x:.3f}<br>kro: %{y:.4f}<extra>Lab</extra>'
+					});
+				}
+			}
+
 			baseLayout.dragmode = 'zoom';
 			baseLayout.xaxis.title = { text: 'Water Saturation Sw (v/v)' };
 			baseLayout.xaxis.range = [0, 1];
@@ -12226,6 +12300,11 @@
 			void workbench.lithoParams.sonicFluidDt;
 		} else if (mode === 'relperm') {
 			void workbench.scalResult;
+			void wellData.projectScalKr;
+			void wellData.scalKr;
+			void projectData.relpermExcludedTests;
+			void projectData.relpermProcess;
+			void workbench.relpermActiveRt;
 			void workbench.scalParams.swirr;
 			void workbench.scalParams.sor;
 			void workbench.scalParams.krw_max;
@@ -12260,6 +12339,11 @@
 			void projectData.shfParams.fwlByZone;
 			void projectData.shfOptParams.solvePerZone;
 			void workbench.scalResult;
+			void wellData.projectScalKr;
+			void wellData.scalKr;
+			void projectData.relpermExcludedTests;
+			void projectData.relpermProcess;
+			void workbench.relpermActiveRt;
 			void workbench.scalParams.model;
 			void workbench.scalParams.swirr;
 			void workbench.scalParams.sor;

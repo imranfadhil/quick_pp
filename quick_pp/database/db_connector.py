@@ -181,6 +181,7 @@ class DBConnector:
                         self._migrate_hole_section_columns()
                         self._migrate_perforation_columns()
                         self._migrate_core_sample_columns()
+                        self._migrate_relperm_columns()
                         self._migrate_unique_indices()
                     finally:
                         try:
@@ -198,6 +199,7 @@ class DBConnector:
                 self._migrate_hole_section_columns()
                 self._migrate_perforation_columns()
                 self._migrate_core_sample_columns()
+                self._migrate_relperm_columns()
                 self._migrate_unique_indices()
         except Exception as exc:
             if "readonly" in str(exc).lower() or os.environ.get(
@@ -450,6 +452,46 @@ class DBConnector:
         except Exception:
             pass
 
+    def _migrate_relperm_columns(self):
+        """Ensure existing `relative_permeability` tables have `process` and `method` columns."""
+        if DBConnector._engine is None:
+            return
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy import text
+
+        try:
+            inspector = sa_inspect(DBConnector._engine)
+            if not inspector.has_table("relative_permeability"):
+                return
+            existing_cols = {
+                c["name"] for c in inspector.get_columns("relative_permeability")
+            }
+            for col_name in ("process", "method"):
+                if col_name in existing_cols:
+                    continue
+                try:
+                    with DBConnector._engine.begin() as conn:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "relative_permeability" ADD COLUMN "{col_name}" VARCHAR(50)'
+                            )
+                        )
+                except Exception:
+                    pass
+            # `process` is part of the unique key: legacy rows default to drainage
+            try:
+                with DBConnector._engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            'UPDATE "relative_permeability" SET "process" = \'drainage\' '
+                            "WHERE \"process\" IS NULL OR \"process\" = ''"
+                        )
+                    )
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def _migrate_unique_indices(self):
         """Ensure composite unique indices and constraints exist for core_samples,
         pressure_tests, formation_tops, fluid_contacts, and capillary_pressure."""
@@ -499,6 +541,27 @@ class DBConnector:
                     )
             except Exception:
                 pass
+            # Rel-perm unique key now includes `process` (drainage and imbibition at the same Sw)
+            try:
+                with DBConnector._engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            'ALTER TABLE "relative_permeability" DROP CONSTRAINT IF EXISTS "relative_permeability_sample_id_phase_saturation_key"'
+                        )
+                    )
+            except Exception:
+                pass
+
+        try:
+            with DBConnector._engine.begin() as conn:
+                conn.execute(
+                    text(
+                        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_idx_relperm_sample_phase_sat_process" '
+                        'ON "relative_permeability"("sample_id", "phase", "saturation", "process")'
+                    )
+                )
+        except Exception:
+            pass
 
         try:
             with DBConnector._engine.begin() as conn:
@@ -766,6 +829,61 @@ class DBConnector:
                     )
                     cursor.execute(
                         'CREATE INDEX IF NOT EXISTS "idx_capillary_pressure_sample_id" ON "capillary_pressure" ("sample_id");'
+                    )
+                    cursor.execute("PRAGMA foreign_keys=ON;")
+                    raw_conn.commit()
+
+                # 6. relative_permeability: add `process` to the unique key
+                row = cursor.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='relative_permeability'"
+                ).fetchone()
+                if row and 'UNIQUE("sample_id", "phase", "saturation")' in row[0]:
+                    cursor.execute("PRAGMA foreign_keys=OFF;")
+                    old_cols = [
+                        c[1]
+                        for c in cursor.execute(
+                            "PRAGMA table_info('relative_permeability')"
+                        ).fetchall()
+                    ]
+                    cursor.execute("""
+                        CREATE TABLE "relative_permeability_migration_tmp" (
+                            "relperm_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+                            "sample_id" INTEGER NOT NULL REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+                            "saturation" REAL NOT NULL,
+                            "kr" REAL NOT NULL,
+                            "phase" TEXT NOT NULL,
+                            "process" TEXT NOT NULL DEFAULT 'drainage',
+                            "method" TEXT,
+                            UNIQUE("sample_id", "phase", "saturation", "process")
+                        );
+                    """)
+                    base_cols = [
+                        c
+                        for c in ("relperm_id", "sample_id", "saturation", "kr", "phase")
+                        if c in old_cols
+                    ]
+                    src_exprs = [f'"{c}"' for c in base_cols]
+                    dst_cols = list(base_cols)
+                    dst_cols.append("process")
+                    src_exprs.append(
+                        "COALESCE(NULLIF(\"process\", ''), 'drainage')"
+                        if "process" in old_cols
+                        else "'drainage'"
+                    )
+                    if "method" in old_cols:
+                        dst_cols.append("method")
+                        src_exprs.append('"method"')
+                    dst_str = ", ".join(f'"{c}"' for c in dst_cols)
+                    cursor.execute(
+                        f'INSERT OR IGNORE INTO "relative_permeability_migration_tmp"({dst_str}) '
+                        f'SELECT {", ".join(src_exprs)} FROM "relative_permeability";'
+                    )
+                    cursor.execute('DROP TABLE "relative_permeability";')
+                    cursor.execute(
+                        'ALTER TABLE "relative_permeability_migration_tmp" RENAME TO "relative_permeability";'
+                    )
+                    cursor.execute(
+                        'CREATE INDEX IF NOT EXISTS "idx_relative_permeability_sample_id" ON "relative_permeability" ("sample_id");'
                     )
                     cursor.execute("PRAGMA foreign_keys=ON;")
                     raw_conn.commit()

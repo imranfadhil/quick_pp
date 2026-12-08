@@ -3,6 +3,7 @@
 	import {
 		calculateSurveyTvd,
 		getFluidSystems,
+		postJson,
 		saveAncillaryItems,
 		saveFluidSystems,
 		type FluidSystem
@@ -12,6 +13,7 @@
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import {
+		krTestKey,
 		normalizePerfTestFields,
 		PERF_TEST_NUM_KEYS,
 		PERF_TEST_TEXT_KEYS,
@@ -48,6 +50,7 @@
 		| 'mud_gas'
 		| 'core'
 		| 'scal'
+		| 'scal_kr'
 		| 'pressure'
 		| 'survey';
 	let { initialTab }: { initialTab?: AncillaryTab } = $props();
@@ -595,6 +598,12 @@
 	let newScalCpore = $state<number | null>(null);
 	let newScalCperm = $state<number | null>(null);
 	let newScalExpType = $state<string>('porous_plate');
+	// SCAL relative permeability (Kr) quick-entry drafts
+	let newKrSw = $state<number | null>(0.5);
+	let newKrKrw = $state<number | null>(null);
+	let newKrKro = $state<number | null>(null);
+	let newKrProcess = $state<string>('drainage');
+	let newKrMethod = $state<string>('');
 	// Formation pressure test quick-entry drafts (optional fields may be left blank)
 	let newPressMob = $state<number | null>(null);
 	let newPressPerm = $state<number | null>(null);
@@ -861,6 +870,187 @@
 		{ key: 'sw', label: 'Sw', unit: 'v/v', numeric: true, decimals: 3, editable: true }
 	];
 
+	const SCAL_KR_COLS: GridColumn[] = [
+		{ key: 'sample_name', label: 'Sample', editable: true },
+		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 2, editable: true },
+		{ key: 'process', label: 'Process', editable: true, width: '84px' },
+		{ key: 'method', label: 'Method', editable: true, width: '96px' },
+		{
+			key: 'porosity',
+			label: 'CPORE',
+			unit: 'v/v',
+			numeric: true,
+			decimals: 3,
+			editable: true
+		},
+		{
+			key: 'permeability',
+			label: 'CPERM',
+			unit: 'mD',
+			numeric: true,
+			decimals: 2,
+			editable: true
+		},
+		{ key: 'rock_type', label: 'Rock Type', editable: false },
+		{ key: 'sw', label: 'Sw', unit: 'v/v', numeric: true, decimals: 3, editable: true },
+		{ key: 'krw', label: 'krw', unit: 'frac', numeric: true, decimals: 4, editable: true },
+		{ key: 'kro', label: 'kro', unit: 'frac', numeric: true, decimals: 4, editable: true },
+		{ key: 'qc', label: 'QC (per test)', editable: false, width: '150px' }
+	];
+
+	const KR_QC_SHORT: Record<string, string> = {
+		few_points: '<3 pts',
+		sw_range: 'Sw out of range',
+		krw_range: 'krw out of range',
+		kro_range: 'kro out of range',
+		duplicate_sw: 'repeated Sw',
+		krw_non_monotonic: 'krw falls',
+		kro_non_monotonic: 'kro rises',
+		kr_sum_gt_1: 'krw+kro>1',
+		sor_not_reached: 'Sor not reached',
+		swc_not_reached: 'Swc not reached'
+	};
+
+	/** QC text per test key (`|sample|depth|process`), from the last load/save response. */
+	const krQcText = $derived.by(() => {
+		const m = new Map<string, string>();
+		for (const q of wellData.scalKrQc) {
+			const issues = q.flags.filter((f) => f.severity !== 'info');
+			const notes = q.flags.filter((f) => f.severity === 'info');
+			const parts = [...issues, ...notes].map((f) => KR_QC_SHORT[f.code] ?? f.code);
+			m.set(krTestKey('', q.sample_name, q.depth, q.process), parts.length ? parts.join(', ') : 'OK');
+		}
+		return m;
+	});
+
+	const SCAL_KR_COND_COLS: GridColumn[] = [
+		{ key: 'sample_name', label: 'Sample', editable: false },
+		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 2, editable: false },
+		{ key: 'base_perm_md', label: 'Base k', unit: 'mD', numeric: true, decimals: 2, editable: true },
+		{ key: 'base_perm_type', label: 'Base k type', editable: true, width: '90px' },
+		{ key: 'mu_w_cp', label: 'μw', unit: 'cP', numeric: true, decimals: 3, editable: true },
+		{ key: 'mu_o_cp', label: 'μo', unit: 'cP', numeric: true, decimals: 3, editable: true },
+		{ key: 'temperature_c', label: 'Temp', unit: 'degC', numeric: true, decimals: 1, editable: true },
+		{ key: 'net_stress_psi', label: 'Net stress', unit: 'psi', numeric: true, decimals: 0, editable: true },
+		{ key: 'amott_index', label: 'Amott-Harvey', numeric: true, decimals: 2, editable: true },
+		{ key: 'usbm_index', label: 'USBM', numeric: true, decimals: 2, editable: true },
+		{ key: 'wettability', label: 'Wettability', editable: true, width: '90px' },
+		{ key: 'remarks', label: 'Remarks', editable: true }
+	];
+	const KR_COND_FIELDS = SCAL_KR_COND_COLS.map((c) => c.key).filter(
+		(k) => k !== 'sample_name' && k !== 'depth'
+	);
+
+	/** One editable conditions row per Kr plug, merged with conditions already saved. */
+	let krCondRows = $state<Record<string, any>[]>([]);
+	let showKrConditions = $state(true);
+	$effect(() => {
+		const plugs = new Map<string, Record<string, any>>();
+		for (const r of wellData.scalKr) {
+			const sn = String(r.sample_name || '').trim();
+			const d = Number(r.depth);
+			if (!sn || !Number.isFinite(d)) continue;
+			const key = `${sn}|${d.toFixed(2)}`;
+			if (!plugs.has(key)) plugs.set(key, { sample_name: sn, depth: d });
+		}
+		for (const c of wellData.scalKrConditions) {
+			const d = Number(c.depth);
+			const key = `${String(c.sample_name).trim()}|${d.toFixed(2)}`;
+			plugs.set(key, { ...(plugs.get(key) ?? {}), ...c });
+		}
+		krCondRows = [...plugs.values()]
+			.map((r) => {
+				const out: Record<string, any> = { sample_name: r.sample_name, depth: Number(r.depth) };
+				for (const f of KR_COND_FIELDS) out[f] = r[f] ?? null;
+				return out;
+			})
+			.sort((a, b) => a.depth - b.depth);
+	});
+
+	async function saveKrConditions() {
+		if (!workbench.projectId || !workbench.wellId) return;
+		isSaving = true;
+		statusMsg = null;
+		try {
+			const res = await postJson<{ conditions?: Record<string, any>[] }>(
+				`/quick_pp/database/projects/${encodeURIComponent(String(workbench.projectId))}/wells/${encodeURIComponent(workbench.wellId)}/scal_kr_conditions`,
+				{
+					conditions: krCondRows.map((r) => {
+						const out: Record<string, any> = {
+							sample_name: r.sample_name,
+							depth: Number(r.depth)
+						};
+						for (const f of KR_COND_FIELDS) {
+							const v = r[f];
+							out[f] = v === '' || v === undefined ? null : v;
+						}
+						if (typeof out.wettability === 'string') {
+							out.wettability = out.wettability.trim().toLowerCase().replace(/[\s-]+/g, '_');
+						}
+						return out;
+					})
+				}
+			);
+			wellData.scalKrConditions = res.conditions ?? [];
+			statusMsg = 'Saved ✓';
+		} catch (e: any) {
+			statusMsg = `Error: ${e?.message || 'Save failed'}`;
+		} finally {
+			isSaving = false;
+		}
+	}
+
+	/** Coerce a possibly blank/percent value into a finite number or null. */
+	function krNum(v: any): number | null {
+		if (v === null || v === undefined || String(v).trim() === '') return null;
+		const n = Number(v);
+		return Number.isFinite(n) ? n : null;
+	}
+
+	/** Normalise Kr grid rows (percent -> fraction, shared sample metadata, drop rows without Sw or any Kr). */
+	function normalizeKrRows(rows: Record<string, any>[]): Record<string, any>[] {
+		const depthBySample = new Map<string, number>();
+		const poroBySample = new Map<string, number>();
+		const permBySample = new Map<string, number>();
+		for (const r of rows) {
+			const sn = String(r.sample_name || '').trim();
+			if (!sn) continue;
+			const d = krNum(r.depth);
+			if (d !== null && !depthBySample.has(sn)) depthBySample.set(sn, d);
+			const p = krNum(r.porosity);
+			if (p !== null && !poroBySample.has(sn)) poroBySample.set(sn, p > 1 ? p / 100 : p);
+			const k = krNum(r.permeability);
+			if (k !== null && !permBySample.has(sn)) permBySample.set(sn, k);
+		}
+		const out: Record<string, any>[] = [];
+		rows.forEach((r, i) => {
+			const sn = String(r.sample_name || `KR-${i + 1}`).trim();
+			let sw = krNum(r.sw);
+			let krw = krNum(r.krw);
+			let kro = krNum(r.kro);
+			if (sw === null || (krw === null && kro === null)) return;
+			if (sw > 1) sw /= 100;
+			if (krw !== null && krw > 1) krw /= 100;
+			if (kro !== null && kro > 1) kro /= 100;
+			let por = krNum(r.porosity) ?? poroBySample.get(sn) ?? null;
+			if (por !== null && por > 1) por /= 100;
+			const perm = krNum(r.permeability) ?? permBySample.get(sn) ?? null;
+			out.push({
+				sample_name: sn,
+				depth: krNum(r.depth) ?? depthBySample.get(sn) ?? 0,
+				process: String(r.process || 'drainage').trim().toLowerCase(),
+				method: r.method ? String(r.method).trim().toLowerCase() : null,
+				porosity: por,
+				permeability: perm,
+				rock_type: projectData.classifyRockType(por, perm),
+				sw,
+				krw,
+				kro
+			});
+		});
+		return out;
+	}
+
 	// Reactively annotate rock_type whenever DRT cutoffs, method, or core/scal data change
 	$effect(() => {
 		const _m = projectData.drtMethod;
@@ -875,6 +1065,15 @@
 			for (const r of wellData.scalPc) {
 				const rt = projectData.classifyRockType(r.porosity, r.permeability);
 				if (r.rock_type !== rt) r.rock_type = rt;
+			}
+		}
+		if (wellData.scalKr && wellData.scalKr.length > 0) {
+			const qcText = krQcText;
+			for (const r of wellData.scalKr) {
+				const rt = projectData.classifyRockType(r.porosity, r.permeability);
+				if (r.rock_type !== rt) r.rock_type = rt;
+				const qc = qcText.get(krTestKey('', r.sample_name, r.depth, r.process)) ?? '';
+				if (r.qc !== qc) r.qc = qc;
 			}
 		}
 	});
@@ -1325,6 +1524,36 @@
 					cycle: 'drainage'
 				}
 			];
+		} else if (activeTab === 'scal_kr') {
+			if (krNum(newKrKrw) === null && krNum(newKrKro) === null) {
+				statusMsg = 'Enter krw and/or kro for the saturation point.';
+				return;
+			}
+			// Keep sample metadata sticky so several (Sw, krw, kro) points can be added for the same plug
+			const lastKr =
+				wellData.scalKr.length > 0 ? wellData.scalKr[wellData.scalKr.length - 1] : null;
+			const sampleName = newName.trim() || (lastKr ? String(lastKr.sample_name) : 'KR-1');
+			newName = sampleName;
+			let effPor: number | null = krNum(newScalCpore) ?? krNum(lastKr?.porosity);
+			if (effPor !== null && effPor > 1.0) effPor /= 100.0;
+			const effPerm: number | null = krNum(newScalCperm) ?? krNum(lastKr?.permeability);
+			wellData.scalKr = [
+				...wellData.scalKr,
+				{
+					sample_name: sampleName,
+					depth: depthM,
+					process: newKrProcess || 'drainage',
+					method: newKrMethod || null,
+					porosity: effPor,
+					permeability: effPerm,
+					rock_type: projectData.classifyRockType(effPor, effPerm),
+					sw: Number(newKrSw ?? 0),
+					krw: krNum(newKrKrw),
+					kro: krNum(newKrKro)
+				}
+			];
+			newKrKrw = null;
+			newKrKro = null;
 		} else if (activeTab === 'pressure') {
 			wellData.pressureTests = [
 				...wellData.pressureTests,
@@ -1401,6 +1630,8 @@
 			} else if (activeTab === 'scal') {
 				wellData.scalPc = wellData.scalPc.filter((_, i) => !removeSet.has(i));
 				wellData.syncCoreCurvesFromSamples();
+			} else if (activeTab === 'scal_kr') {
+				wellData.scalKr = wellData.scalKr.filter((_, i) => !removeSet.has(i));
 			} else if (activeTab === 'pressure') {
 				wellData.pressureTests = wellData.pressureTests.filter((_, i) => !removeSet.has(i));
 			} else if (activeTab === 'survey') {
@@ -1663,6 +1894,20 @@
 				})
 				.filter((s) => Number.isFinite(s.pc) && Number.isFinite(s.sw));
 			wellData.scalPc = [...wellData.scalPc, ...mapped];
+		} else if (activeTab === 'scal_kr') {
+			const mapped = pastedRows.map((r, i) => ({
+				sample_name: String(r.sample_name || `KR-${wellData.scalKr.length + i + 1}`).trim(),
+				depth: krNum(r.depth) ?? 0,
+				process: String(r.process || r.cycle || 'drainage').trim().toLowerCase(),
+				method: r.method ? String(r.method).trim().toLowerCase() : null,
+				porosity: krNum(r.porosity ?? r.cpore ?? r.CPORE),
+				permeability: krNum(r.permeability ?? r.cperm ?? r.CPERM),
+				rock_type: null,
+				sw: krNum(r.sw ?? r.Sw ?? r.SW),
+				krw: krNum(r.krw ?? r.Krw ?? r.KRW),
+				kro: krNum(r.kro ?? r.Kro ?? r.KRO)
+			}));
+			wellData.scalKr = [...wellData.scalKr, ...mapped];
 		} else if (activeTab === 'pressure') {
 			const mapped = pastedRows
 				.map((r) => normalizePressureRow(r))
@@ -1992,6 +2237,18 @@
 					normalizedScal
 				);
 				void projectData.ensureSwirrDataLoaded(true);
+			} else if (activeTab === 'scal_kr') {
+				const normalizedKr = normalizeKrRows(wellData.scalKr);
+				wellData.scalKr = normalizedKr;
+				const krRes = await saveAncillaryItems(
+					workbench.projectId,
+					workbench.wellId,
+					'scal_kr',
+					'kr_data',
+					normalizedKr
+				);
+				wellData.applyScalKrResponse(krRes ?? {});
+				void wellData.loadProjectScalKr(workbench.projectId);
 			} else if (activeTab === 'pressure') {
 				// Normalize (blank optional cells -> null) & drop rows missing depth/pressure
 				wellData.pressureTests = wellData.pressureTests
@@ -2041,7 +2298,12 @@
 				projectData.shfResult = null;
 			}
 			void projectData.refreshSummary(workbench.projectId);
-			wellData.lastSavedMessage = activeTab === 'scal' ? 'SCAL Pc Saved' : 'Ancillary Saved';
+			wellData.lastSavedMessage =
+				activeTab === 'scal'
+					? 'SCAL Pc Saved'
+					: activeTab === 'scal_kr'
+						? 'SCAL Kr Saved'
+						: 'Ancillary Saved';
 		} catch (e: any) {
 			statusMsg = `Error: ${e?.message || 'Save failed'}`;
 		} finally {
@@ -2665,7 +2927,7 @@
 	<div
 		class="grid shrink-0 grid-cols-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[10px] font-semibold"
 	>
-		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['fluids', `Fluids (${fluidSystems.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
+		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['fluids', `Fluids (${fluidSystems.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['scal_kr', `Kr (${wellData.scalKr.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
 			<button
 				type="button"
 				onclick={() => setActiveTab(key as AncillaryTab)}
@@ -2683,7 +2945,9 @@
 							? 'Routine Core Analysis (CPORE, CPERM, CGD, Facies)'
 							: key === 'scal'
 								? 'SCAL Capillary Pressure (Multiple Pc & Sw pairs per sample/depth)'
-								: key === 'perfs'
+								: key === 'scal_kr'
+									? 'SCAL measured relative permeability (Sw, krw, kro per sample; drainage/imbibition, test method)'
+									: key === 'perfs'
 									? 'Perforation intervals (Name, Top, Bottom, Description)'
 									: key === 'pressure'
 										? 'Formation pressure tests (Depth, Pressure, Mobility, Permeability, Temperature, Remarks)'
@@ -3149,6 +3413,89 @@
 				placeholder="Sw"
 				bind:value={newScalSw}
 				title="Water Saturation Sw (v/v)"
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+		{:else if activeTab === 'scal_kr'}
+			<input
+				type="text"
+				placeholder="Sample"
+				bind:value={newName}
+				title="Sample Name (stays sticky for multiple Sw points)"
+				class="h-6 w-16 min-w-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="Depth"
+				bind:value={newDepth}
+				title="Sample Depth ({depthDisplay.unit})"
+				class="mono-num h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-right text-xs"
+			/>
+			<select
+				bind:value={newKrProcess}
+				title="Displacement process"
+				class="h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-xs text-[var(--text-primary)]"
+			>
+				<option value="drainage">Drainage</option>
+				<option value="imbibition">Imbibition</option>
+			</select>
+			<select
+				bind:value={newKrMethod}
+				title="Test method"
+				class="h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-xs text-[var(--text-primary)]"
+			>
+				<option value="">Method…</option>
+				<option value="steady_state">Steady-state</option>
+				<option value="unsteady_state">Unsteady-state</option>
+				<option value="centrifuge">Centrifuge</option>
+			</select>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				max="1"
+				placeholder="CPORE"
+				bind:value={newScalCpore}
+				title="Core Porosity CPORE (v/v or %)"
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				placeholder="CPERM"
+				bind:value={newScalCperm}
+				title="Core Permeability CPERM (mD)"
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				max="1"
+				placeholder="Sw"
+				bind:value={newKrSw}
+				title="Water Saturation Sw (v/v)"
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				max="1"
+				placeholder="krw"
+				bind:value={newKrKrw}
+				title="Water relative permeability krw (fraction)"
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				max="1"
+				placeholder="kro"
+				bind:value={newKrKro}
+				title="Oil relative permeability kro (fraction)"
 				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
 			/>
 		{:else if activeTab === 'pressure'}
@@ -3688,6 +4035,51 @@
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
 			/>
+		{:else if activeTab === 'scal_kr'}
+			<div class="flex h-full min-h-0 flex-col">
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={SCAL_KR_COLS}
+						bind:rows={wellData.scalKr}
+						editable={true}
+						emptyMessage="No measured relative permeability (Sw, krw, kro). Add points above or paste from Excel (sample_name, depth, sw, krw, kro, process, method)."
+						oncellchange={() => saveCurrentTab()}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+				{#if krCondRows.length > 0}
+					<div
+						class="flex max-h-[40%] shrink-0 flex-col border-t border-[var(--border-hairline)]"
+					>
+						<button
+							type="button"
+							onclick={() => (showKrConditions = !showKrConditions)}
+							class="flex h-6 shrink-0 items-center justify-between bg-[var(--bg-subtle)] px-2 text-[10px] font-semibold text-[var(--text-secondary)] hover:bg-slate-200/60"
+							title="Per-plug test conditions and wettability (one row per plug). Edit a cell to save."
+						>
+							<span>Plug test conditions & wettability ({krCondRows.length})</span>
+							<span>{showKrConditions ? '▾' : '▸'}</span>
+						</button>
+						{#if showKrConditions}
+							<p class="shrink-0 px-2 py-0.5 text-[9.5px] text-[var(--text-muted)]">
+								Base k type: ko_swc, kw_sor, kair or klinkenberg. Wettability: water_wet,
+								mixed_wet, oil_wet or neutral. Clear every field of a row to delete it.
+							</p>
+							<div class="min-h-0 flex-1">
+								<CompactDataGrid
+									columns={SCAL_KR_COND_COLS}
+									bind:rows={krCondRows}
+									editable={true}
+									emptyMessage="No Kr plugs."
+									oncellchange={() => saveKrConditions()}
+								/>
+							</div>
+						{/if}
+					</div>
+				{/if}
+			</div>
 		{:else if activeTab === 'pressure'}
 			<CompactDataGrid
 				columns={PRESSURE_COLS}

@@ -875,6 +875,8 @@ def delete_well(project_id: int, well_name: str, request: Request):
                         "(SELECT sample_id FROM core_samples WHERE well_id = :wid)",
                         "DELETE FROM relative_permeability WHERE sample_id IN "
                         "(SELECT sample_id FROM core_samples WHERE well_id = :wid)",
+                        "DELETE FROM relperm_conditions WHERE sample_id IN "
+                        "(SELECT sample_id FROM core_samples WHERE well_id = :wid)",
                         "DELETE FROM capillary_pressure WHERE sample_id IN "
                         "(SELECT sample_id FROM core_samples WHERE well_id = :wid)",
                         "DELETE FROM formation_tops WHERE well_id = :wid",

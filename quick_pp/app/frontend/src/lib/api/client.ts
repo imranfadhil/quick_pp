@@ -707,6 +707,7 @@ export async function saveAncillaryItems(
 		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
+		| 'scal_kr'
 		| 'pressure_tests'
 		| 'well_surveys',
 	payloadKey:
@@ -717,6 +718,7 @@ export async function saveAncillaryItems(
 		| 'mud_gas_peaks'
 		| 'samples'
 		| 'pc_data'
+		| 'kr_data'
 		| 'tests'
 		| 'surveys',
 	items: Record<string, any>[],

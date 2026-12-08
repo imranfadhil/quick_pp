@@ -1,4 +1,4 @@
-import { api, postJson, saveAncillaryItems } from '$lib/api/client';
+import { api, getJson, postJson, saveAncillaryItems } from '$lib/api/client';
 import type { CoreComparisonMetrics, CurveSummaryStats } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
 import { workbench, type FluidSwtOverride, type LithoOverride } from './workbench.svelte';
@@ -23,6 +23,36 @@ import {
 	type ModuleParamsSnapshot,
 	type ParamModuleKey
 } from './moduleParams.svelte';
+
+/** QC flags and measured end points for one rel-perm test (one plug, one process). */
+export interface KrTestQc {
+	well_name?: string;
+	sample_name: string;
+	depth: number;
+	process: string;
+	n_points: number;
+	endpoints: {
+		swc: number | null;
+		sw_max: number | null;
+		sor: number | null;
+		krw_at_sor: number | null;
+		kro_at_swc: number | null;
+		n_krw: number;
+		n_kro: number;
+	};
+	flags: Array<{ code: string; severity: 'error' | 'warning' | 'info'; message: string }>;
+}
+
+/** Stable key for one rel-perm test: `well|sample|depth|process`. */
+export function krTestKey(
+	well: string | null | undefined,
+	sample: string | null | undefined,
+	depth: number | string | null | undefined,
+	process: string | null | undefined
+): string {
+	const d = Number(depth);
+	return `${well ?? ''}|${String(sample ?? '').trim()}|${Number.isFinite(d) ? d.toFixed(2) : ''}|${String(process || 'drainage').toLowerCase()}`;
+}
 
 export interface FormationTop {
 	id: string;
@@ -536,6 +566,29 @@ class WellDataState {
 	coreShiftDirty = $state<boolean>(false);
 	coreShiftApplied = $state<boolean>(false);
 	scalPc = $state<Record<string, any>[]>([]);
+	/** Measured water-oil relative permeability points (one row per Sw; krw/kro may be null). */
+	scalKr = $state<Record<string, any>[]>([]);
+	/** Per-test QC flags and measured end points for the active well (`sample_name`, `depth`, `process`). */
+	scalKrQc = $state.raw<KrTestQc[]>([]);
+	/** Per-plug rel-perm test conditions and wettability for the active well. */
+	scalKrConditions = $state<Record<string, any>[]>([]);
+	/** Project-wide measured Kr rows (all wells, each tagged with well_name) for multi-well SCAL overlays. */
+	projectScalKr = $state.raw<Record<string, any>[]>([]);
+	/** Project-wide per-test QC flags (each tagged with well_name). */
+	projectScalKrQc = $state.raw<KrTestQc[]>([]);
+
+	/** Store a `/scal_kr` response (GET or POST) for the active well. */
+	applyScalKrResponse(res: {
+		scal_kr?: Record<string, any>[];
+		qc?: KrTestQc[];
+		conditions?: Record<string, any>[];
+	}) {
+		if (Array.isArray(res?.scal_kr)) {
+			this.scalKr = res.scal_kr.map((r) => ({ ...r, rock_type: null }));
+		}
+		if (Array.isArray(res?.qc)) this.scalKrQc = res.qc;
+		if (Array.isArray(res?.conditions)) this.scalKrConditions = res.conditions;
+	}
 	pressureTests = $state<Record<string, any>[]>([]);
 	survey = $state<Record<string, any>[]>([]);
 	header = $state<Record<string, any>>({});
@@ -1733,6 +1786,48 @@ class WellDataState {
 		});
 	}
 
+	/** Load measured SCAL relative permeability rows for the active well. */
+	async loadScalKr(projectId: string | number, wellName: string) {
+		if (!projectId || !wellName) return;
+		const gen = this.wellLoadGeneration;
+		try {
+			const res = await getJson<{
+				scal_kr?: Record<string, any>[];
+				qc?: KrTestQc[];
+				conditions?: Record<string, any>[];
+			}>(
+				`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/wells/${encodeURIComponent(wellName)}/scal_kr`
+			);
+			if (gen !== this.wellLoadGeneration) return;
+			this.applyScalKrResponse({
+				scal_kr: res.scal_kr || [],
+				qc: res.qc || [],
+				conditions: res.conditions || []
+			});
+		} catch {
+			if (gen === this.wellLoadGeneration) {
+				this.scalKr = [];
+				this.scalKrQc = [];
+				this.scalKrConditions = [];
+			}
+		}
+	}
+
+	/** Load measured SCAL relative permeability rows for every well in the project. */
+	async loadProjectScalKr(projectId: string | number) {
+		if (!projectId) return;
+		try {
+			const res = await getJson<{ scal_kr?: Record<string, any>[]; qc?: KrTestQc[] }>(
+				`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/scal_kr`
+			);
+			this.projectScalKr = res.scal_kr || [];
+			this.projectScalKrQc = res.qc || [];
+		} catch {
+			this.projectScalKr = [];
+			this.projectScalKrQc = [];
+		}
+	}
+
 	async loadWellBundle(projectId: string | number, wellName: string) {
 		if (!projectId || !wellName) return;
 		const gen = ++this.wellLoadGeneration;
@@ -2224,6 +2319,7 @@ class WellDataState {
 				this.coreSamples.some((s: any) => Math.abs(Number(s.shift_m ?? 0)) > 1e-3)
 			);
 			this.scalPc = (data as any).scal_pc || [];
+			void this.loadScalKr(projectId, wellName);
 			this.pressureTests = data.pressure_tests || [];
 			this.survey = data.survey || [];
 			this.config = data.config || {};

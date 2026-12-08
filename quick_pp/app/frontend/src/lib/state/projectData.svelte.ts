@@ -194,6 +194,33 @@ export interface ProjectListItem {
 }
 
 export type MultiWellSaveModule = 'rock-typing' | 'perm-transform' | 'swirr-corr' | 'shf';
+
+/** One saved rel-perm parameter set (per rock type or field-wide). */
+export interface RelpermRtSet {
+	model: 'corey' | 'let' | 'brooks_corey';
+	swirr: number;
+	sor: number;
+	krw_max: number;
+	kro_max: number;
+	nw?: number;
+	no?: number;
+	lam?: number;
+	lw?: number;
+	ew?: number;
+	tw?: number;
+	lo?: number;
+	eo?: number;
+	to?: number;
+	n_samples?: number;
+	n_points_krw?: number;
+	n_points_kro?: number;
+	rmse_krw_norm?: number;
+	rmse_kro_norm?: number;
+	samples?: string[];
+	process?: string;
+	source: 'lab_fit' | 'edited';
+	saved_at?: string;
+}
 export type SwirrExtractionMode = 'cutoff_pc' | 'interp_pc';
 export type SwirrPcDomain = 'lab' | 'reservoir';
 export type SwirrEquationType = 'rqi_power' | 'semilog_k' | 'timur';
@@ -899,6 +926,18 @@ class ProjectDataState {
 		maxDepth: 10
 	});
 
+	/**
+	 * Rel-perm parameter sets per rock type (key = rock type number as string, or `all` for the
+	 * field-wide set), fitted on the multi-well SCAL & Rel Perm page and saved under module `relperm`.
+	 * Deliverables uses them for the per-SATNUM SWOF tables.
+	 */
+	relpermRtSets = $state<Record<string, RelpermRtSet>>({});
+	/** Measured Kr tests (`well|sample|depth|process`) left out of the rock-type fit and the plot. */
+	relpermExcludedTests = $state<string[]>([]);
+	/** Displacement process used for the rock-type fit. */
+	relpermProcess = $state<'imbibition' | 'drainage'>('imbibition');
+	relpermEndpointStat = $state<'mean' | 'median'>('mean');
+
 	/** Saved project-level module parameters (`projects.config_data.module_params`). */
 	projectModuleParams = $state.raw<ProjectModuleParamsMap>({});
 	/** Parameter + zone snapshots captured when each multi-well module was last computed. */
@@ -1455,6 +1494,13 @@ class ProjectDataState {
 				return this.pickFields(RT_CLASSIFIER_PARAM_KEYS);
 			case 'ml-training':
 				return clone(this.mlTrainerParams);
+			case 'relperm':
+				return {
+					relperm_rt_sets: clone(this.relpermRtSets),
+					excluded_tests: [...this.relpermExcludedTests],
+					process: this.relpermProcess,
+					endpoint_stat: this.relpermEndpointStat
+				};
 		}
 	}
 
@@ -1602,6 +1648,21 @@ class ProjectDataState {
 			case 'ml-training':
 				assignKnown(this.mlTrainerParams, p);
 				break;
+			case 'relperm':
+				this.relpermRtSets =
+					p.relperm_rt_sets && typeof p.relperm_rt_sets === 'object'
+						? clone(p.relperm_rt_sets)
+						: {};
+				this.relpermExcludedTests = Array.isArray(p.excluded_tests)
+					? p.excluded_tests.map((t: any) => String(t))
+					: [];
+				if (p.process === 'imbibition' || p.process === 'drainage') {
+					this.relpermProcess = p.process;
+				}
+				if (p.endpoint_stat === 'mean' || p.endpoint_stat === 'median') {
+					this.relpermEndpointStat = p.endpoint_stat;
+				}
+				break;
 		}
 		// Enforce project-level SSOT basis contract over any legacy per-module parameter snapshot
 		this.syncAllModulesToBasis(this.poroSatBasis);
@@ -1628,6 +1689,8 @@ class ProjectDataState {
 		this.pendingProjectParamSnapshots = {};
 		this.permTransformSavedFits = null;
 		this.shfSavedFits = null;
+		this.relpermRtSets = {};
+		this.relpermExcludedTests = [];
 		this.shfParams.zoneGroups = [];
 		this.shfParams.fluidSystemByZone = {};
 		this.shfParams.activeSystem = 'ALL';

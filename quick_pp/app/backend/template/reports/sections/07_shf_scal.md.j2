@@ -60,7 +60,9 @@ $$P_{c,res} = P_{c,lab} \cdot \frac{(\sigma |\cos\theta|)_{res}}{(\sigma |\cos\t
 
 ### {{ sec_num }}.2 Dynamic Simulation Relative Permeability ($K_{rw}, K_{ro}$) — {{ scal_params.source_label if scal_params.source_label else 'Regional Analogue / Screening Parameterization' }}
 
-{% if scal_params.is_analogue %}
+{% if scal_params.is_analogue and scal_params.has_lab_kr and not relperm_rt_rows %}
+> **SCAL Data Provenance Notice:** {{ scal_params.n_lab_kr_tests }} laboratory relative permeability test(s) are loaded (Table {{ sec_num }}.3), but the parameters below were not fitted to them. Fit and save rock-type sets on the multi-well SCAL & Rel Perm page before freezing the simulation tables.
+{% elif scal_params.is_analogue and not relperm_rt_rows %}
 > **SCAL Data Provenance Notice:** Project-specific steady-state / unsteady-state coreflood relative permeability ($K_{rw}, K_{ro}$) tables are not loaded (`0 SCAL plugs` in Table 2.1). The parameters below represent a **{{ scal_params.source_label }}** for preliminary simulation sensitivity only.
 {% endif %}
 
@@ -85,6 +87,30 @@ $$S_e = \frac{S_w - S_{wc}}{1 - S_{wc} - S_{or}}, \quad K_{rw}(S_w) = K_{rw}^0 \
 | Corey Water / Oil Exponents | $N_w$ / $N_o$ | {{ "%.1f"|format(scal_params.nw) }} / {{ "%.1f"|format(scal_params.no) }} | unitless | Relative Permeability Curvature ({{ scal_params.source_label }}) |
 {% endif %}
 | SWOF Entry / Max $P_{cow}$ | $P_{ce}$ / $P_{c,\max}$ | {{ "%.2f"|format(scal_params.pc_entry) }} / {{ "%.1f"|format(scal_params.pc_max) }} | $\text{psi}$ | Reservoir Capillary Pressure Table Bounds |
+
+{% if relperm_measured %}
+### {{ sec_num }}.3 Measured Laboratory Relative Permeability
+
+Table {{ sec_num }}.3 lists each measured test (one plug, one displacement process). End points are read directly from the data: $S_{wc}$ is the lowest measured $S_w$, $S_{or} = 1 - S_{w,\max}$, and the $K_r$ end points are taken at those saturations.
+
+| Well | Sample | Depth | Process | Method | $\phi$ | $k$ (mD) | Pts | $S_{wc}$ | $S_{or}$ | $K_{rw}$ @ $S_{or}$ | $K_{ro}$ @ $S_{wc}$ | Wettability | QC |
+| :--- | :--- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :--- |
+{% for t in relperm_measured %}
+| {{ t.well }} | {{ t.sample }} | {{ "%.2f"|format(t.depth) }} | {{ t.process }} | {{ (t.method or '—')|replace('_', ' ') }} | {{ ("%.3f"|format(t.porosity)) if t.porosity is not none else "—" }} | {{ ("%.1f"|format(t.permeability)) if t.permeability is not none else "—" }} | {{ t.n_points }} | {{ ("%.3f"|format(t.swc)) if t.swc is not none else "—" }} | {{ ("%.3f"|format(t.sor)) if t.sor is not none else "—" }} | {{ ("%.3f"|format(t.krw_at_sor)) if t.krw_at_sor is not none else "—" }} | {{ ("%.3f"|format(t.kro_at_swc)) if t.kro_at_swc is not none else "—" }} | {{ ((t.wettability or '—')|replace('_', ' ')) ~ ((' (I' ~ "%.2f"|format(t.amott_index) ~ ')') if t.amott_index is not none else '') }} | {{ t.qc }} |
+{% endfor %}
+{% endif %}
+
+{% if relperm_rt_rows %}
+### {{ sec_num }}.4 Relative Permeability Parameters by Rock Type
+
+Each rock-type set was fitted by normalising every test to its own end points, pooling the normalised points per rock type, fitting the curve shape, and averaging the end points. The Deliverables export uses these sets for the per-`SATNUM` `SWOF` tables.
+
+| Rock Type | Model | $S_{wc}$ | $S_{or}$ | $K_{rw}^0$ | $K_{ro}^0$ | Water shape | Oil shape | Tests | Process | Source |
+| :---: | :---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | :---: | :--- |
+{% for r in relperm_rt_rows %}
+| **{{ r.rt }}** | {{ r.model }} | {{ "%.3f"|format(r.swirr) }} | {{ "%.3f"|format(r.sor) }} | {{ "%.3f"|format(r.krw_max) }} | {{ "%.3f"|format(r.kro_max) }} | {{ r.shape_w }} | {{ r.shape_o }} | {{ r.n_samples if r.n_samples else "—" }} | {{ r.process }} | {{ r.source }} |
+{% endfor %}
+{% endif %}
 
 {% if include_ai_commentary and ai_commentary.shf_scal_narrative %}
 {{ ai_commentary.shf_scal_narrative }}

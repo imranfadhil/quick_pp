@@ -1401,9 +1401,14 @@ def _process_single_well_bundle(
                     "DEPTH": s_depth_f,
                 }
                 for col_k, col_v in rp_row.items():
-                    rp_entry[str(col_k).upper()] = (
-                        float(col_v) if pd.notna(col_v) else None
-                    )
+                    col_u = str(col_k).upper()
+                    if col_u in ("PROCESS", "METHOD"):
+                        rp_entry[col_u] = str(col_v) if pd.notna(col_v) else None
+                        continue
+                    try:
+                        rp_entry[col_u] = float(col_v) if pd.notna(col_v) else None
+                    except (TypeError, ValueError):
+                        rp_entry[col_u] = str(col_v)
                 scal_relperm_rows.append(rp_entry)
 
     # Check if CPORE/CPERM exist directly as curves on w_df
@@ -4381,6 +4386,14 @@ def import_handover_archive(
                         kr_col = next(
                             (c for c in rp_df.columns if c.upper() == "KR"), None
                         )
+                        process_col = next(
+                            (
+                                c
+                                for c in rp_df.columns
+                                if c.upper() in ("PROCESS", "CYCLE")
+                            ),
+                            None,
+                        )
 
                         for wn, w_group in rp_df.groupby(wn_col):
                             wn_str = str(wn).strip()
@@ -4402,6 +4415,11 @@ def import_handover_archive(
                                     if pd.isna(r.get(sat_col)):
                                         continue
                                     sat_v = float(r[sat_col])
+                                    proc_v = (
+                                        str(r.get(process_col))
+                                        if process_col and pd.notna(r.get(process_col))
+                                        else "drainage"
+                                    )
                                     for col_k, ph_name in kr_phase_cols:
                                         if pd.notna(r.get(col_k)):
                                             rp_points.append(
@@ -4409,6 +4427,7 @@ def import_handover_archive(
                                                     "saturation": sat_v,
                                                     "kr": float(r[col_k]),
                                                     "phase": ph_name,
+                                                    "process": proc_v,
                                                 }
                                             )
                                     if (
@@ -4424,6 +4443,7 @@ def import_handover_archive(
                                                 "phase": str(r[phase_col])
                                                 .strip()
                                                 .lower(),
+                                                "process": proc_v,
                                             }
                                         )
                                 if rp_points:

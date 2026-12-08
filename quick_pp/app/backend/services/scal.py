@@ -20,6 +20,7 @@ from quick_pp.scal import (
     fit_grain_density_correlation,
     fit_grain_density_correlation_multivariate,
     fit_relperm,
+    fit_relperm_by_rock_type,
     generate_swof_table,
     grain_density_from_correlation,
     grain_density_from_correlation_multivariate,
@@ -72,7 +73,17 @@ class RelPermEvalInput(BaseModel):
 class RelPermFitInput(BaseModel):
     model: str = Field(
         "corey",
-        description="Model to fit ('corey' or 'let')",
+        description="Model to fit ('corey', 'let' or 'brooks_corey')",
+    )
+    anchor_endpoints: bool = Field(
+        False,
+        description="Hold krw_max at measured krw at the highest Sw and kro_max at measured kro at the lowest Sw",
+    )
+    fixed_krw_max: Optional[float] = Field(
+        default=None, gt=0.0, le=1.0, description="Explicit fixed krw end point"
+    )
+    fixed_kro_max: Optional[float] = Field(
+        default=None, gt=0.0, le=1.0, description="Explicit fixed kro end point"
     )
     sw: List[float] = Field(..., description="Measured water saturation values (v/v)")
     krw: Optional[List[float]] = Field(
@@ -308,11 +319,59 @@ async def fit_relperm_endpoint(inputs: RelPermFitInput):
             model=inputs.model,
             swirr=inputs.swirr,
             sor=inputs.sor,
+            anchor_endpoints=inputs.anchor_endpoints,
+            fixed_krw_max=inputs.fixed_krw_max,
+            fixed_kro_max=inputs.fixed_kro_max,
         )
         return res
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Error fitting relative permeability: {e}"
+        ) from e
+
+
+class RelPermSampleInput(BaseModel):
+    rt: Union[int, str] = Field("all", description="Rock type key the test belongs to")
+    label: Optional[str] = Field(None, description="Test label, e.g. 'WELL · PLUG · imbibition'")
+    sw: List[float] = Field(..., description="Water saturation (v/v)")
+    krw: Optional[List[Optional[float]]] = Field(
+        default=None, description="krw aligned with sw (null where not measured)"
+    )
+    kro: Optional[List[Optional[float]]] = Field(
+        default=None, description="kro aligned with sw (null where not measured)"
+    )
+
+
+class RelPermByRockTypeInput(BaseModel):
+    model: str = Field("corey", description="'corey', 'let' or 'brooks_corey'")
+    min_points: int = Field(3, ge=2, le=50, description="Minimum points for a test to be used")
+    endpoint_stat: str = Field("mean", description="'mean' or 'median' of the tests' end points")
+    samples: List[RelPermSampleInput] = Field(..., min_length=1)
+
+
+@router.post(
+    "/fit_relperm_by_rt",
+    summary="Fit one rel-perm parameter set per rock type from several measured tests",
+    operation_id="fit_scal_relperm_by_rock_type",
+)
+async def fit_relperm_by_rt_endpoint(inputs: RelPermByRockTypeInput):
+    """Normalise each test by its own end points, pool per rock type, fit the shape, and average the end points."""
+    try:
+        for s in inputs.samples:
+            for name, arr in (("krw", s.krw), ("kro", s.kro)):
+                if arr is not None and len(arr) != len(s.sw):
+                    raise ValueError(
+                        f"{name} length ({len(arr)}) does not match sw length ({len(s.sw)}) for '{s.label}'."
+                    )
+        return fit_relperm_by_rock_type(
+            samples=[s.model_dump() for s in inputs.samples],
+            model=inputs.model,
+            min_points=inputs.min_points,
+            endpoint_stat=inputs.endpoint_stat,
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Error fitting relative permeability by rock type: {e}"
         ) from e
 
 
