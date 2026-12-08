@@ -1509,6 +1509,7 @@ def build_handover_archive_bytes(
     include_excel: bool = True,
     project_config: Optional[Dict[str, Any]] = None,
     options: Optional[DeliverablesOptions] = None,
+    fluid_systems: Optional[pd.DataFrame] = None,
 ) -> bytes:
     """Build an in-memory `.zip` handover archive from a list of well bundles.
 
@@ -1532,6 +1533,10 @@ def build_handover_archive_bytes(
         include_las (bool): Whether to generate continuous and discrete point-set LAS 2.0 files. Defaults to True.
         include_excel (bool): Whether to generate the multi-tab Master Excel Workbook (`.xlsx`). Defaults to True.
         project_config (Optional[Dict[str, Any]]): Optional project-level multi-well parameters dictionary.
+        fluid_systems (Optional[pd.DataFrame]): Optional project-level fluid properties per
+            pressure system (columns: `name`, `formation_water_salinity_ppm`, `oil_api`,
+            `gor_scf_stb`, `gas_sg`). Written to `02_tops_and_contacts/fluid_systems.csv`
+            and a `Fluid_Systems` workbook sheet when non-empty.
 
     Returns:
         bytes: Complete `.zip` archive bytes ready for writing to disk or streaming over HTTP.
@@ -1965,6 +1970,24 @@ def build_handover_archive_bytes(
             f"{root_prefix}/02_tops_and_contacts/fluid_contacts.csv",
             contacts_out_df.to_csv(index=False),
         )
+        fluid_systems_out_df = (
+            fluid_systems.rename(
+                columns={
+                    "name": "PRESSURE_SYSTEM",
+                    "formation_water_salinity_ppm": "WATER_SALINITY_PPM",
+                    "oil_api": "OIL_API",
+                    "gor_scf_stb": "GOR_SCF_STB",
+                    "gas_sg": "GAS_SG",
+                }
+            )
+            if isinstance(fluid_systems, pd.DataFrame) and not fluid_systems.empty
+            else pd.DataFrame()
+        )
+        if not fluid_systems_out_df.empty:
+            zf.writestr(
+                f"{root_prefix}/02_tops_and_contacts/fluid_systems.csv",
+                fluid_systems_out_df.to_csv(index=False),
+            )
         zf.writestr(
             f"{root_prefix}/02_tops_and_contacts/perforations.csv",
             perfs_out_df.to_csv(index=False),
@@ -2472,6 +2495,8 @@ def build_handover_archive_bytes(
                         ("CPI_Parameters", params_df),
                         ("Project_Parameters", proj_params_df),
                     ]
+                    if not fluid_systems_out_df.empty:
+                        master_sheets.append(("Fluid_Systems", fluid_systems_out_df))
                     if not mud_gas_out_df.empty:
                         master_sheets.append(("Mud_Gas_Peaks", mud_gas_out_df))
                     if not core_audit_df.empty:
@@ -3361,6 +3386,35 @@ def import_handover_archive(
                     db_session.flush()
             except Exception as e:
                 msg = f"Error importing tops: {e}"
+                logger.warning(msg)
+                warnings.append(msg)
+
+        # 5b. Ingest project-level Fluid Systems (properties per pressure system)
+        fluid_sys_entry = next(
+            (n for n in namelist if n.endswith("fluid_systems.csv")), None
+        )
+        if fluid_sys_entry:
+            try:
+                fs_df = pd.read_csv(io.BytesIO(zf.read(fluid_sys_entry)))
+                fs_df.columns = [str(c).strip().upper() for c in fs_df.columns]
+                fs_col_map = {
+                    "PRESSURE_SYSTEM": "name",
+                    "WATER_SALINITY_PPM": "formation_water_salinity_ppm",
+                    "OIL_API": "oil_api",
+                    "GOR_SCF_STB": "gor_scf_stb",
+                    "GAS_SG": "gas_sg",
+                }
+                fs_rows = [
+                    {
+                        dst: (None if pd.isna(r.get(src)) else r.get(src))
+                        for src, dst in fs_col_map.items()
+                    }
+                    for r in fs_df.to_dict(orient="records")
+                ]
+                proj.add_fluid_systems(fs_rows, replace=False)
+                db_session.flush()
+            except Exception as e:
+                msg = f"Error importing fluid systems: {e}"
                 logger.warning(msg)
                 warnings.append(msg)
 

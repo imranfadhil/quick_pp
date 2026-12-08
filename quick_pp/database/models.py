@@ -93,6 +93,13 @@ class Project(Base):
         passive_deletes=True,
     )
 
+    fluid_systems: Mapped[List["FluidSystem"]] = relationship(
+        "FluidSystem",
+        back_populates="project",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
     def __repr__(self):
         return f"<Project(project_id={self.project_id}, name='{self.name}')>"
 
@@ -227,6 +234,40 @@ class FormationTop(Base):
             f"<FormationTop(top_id={self.top_id}, well_id={self.well_id}, "
             f"name='{self.name}', depth={self.depth}, "
             f"fault_block='{self.fault_block}', pressure_system='{self.pressure_system}')>"
+        )
+
+
+class FluidSystem(Base):
+    """Project-level fluid properties for one pressure system (joined to
+    ``formation_tops.pressure_system`` by name). All property fields are optional;
+    blank means "use defaults"."""
+
+    __tablename__ = "fluid_systems"
+
+    fluid_system_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    formation_water_salinity_ppm: Mapped[Optional[float]] = mapped_column(
+        REAL, nullable=True
+    )
+    oil_api: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    gor_scf_stb: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    gas_sg: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+
+    project: Mapped["Project"] = relationship("Project", back_populates="fluid_systems")
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "name", name="uq_project_id_fluid_system_name"),
+    )
+
+    def __repr__(self):
+        return (
+            f"<FluidSystem(id={self.fluid_system_id}, project_id={self.project_id}, "
+            f"name='{self.name}')>"
         )
 
 

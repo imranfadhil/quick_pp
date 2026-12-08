@@ -1,6 +1,12 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { calculateSurveyTvd, saveAncillaryItems } from '$lib/api/client';
+	import {
+		calculateSurveyTvd,
+		getFluidSystems,
+		saveAncillaryItems,
+		saveFluidSystems,
+		type FluidSystem
+	} from '$lib/api/client';
 	import CompactDataGrid, {
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
@@ -32,6 +38,7 @@
 	type AncillaryTab =
 		| 'hole_sections'
 		| 'tops'
+		| 'fluids'
 		| 'contacts'
 		| 'perfs'
 		| 'mud_gas'
@@ -305,6 +312,96 @@
 	let newDepth = $state<number | null>(null);
 	let newTopBlock = $state('');
 	let newTopSystem = $state('');
+
+	// Project-level Fluids (one row per pressure system; joined to tops by name)
+	type FluidRow = FluidSystem & { id: string; rw_25c?: number | null; oil_sg?: number | null };
+	const FLUID_REF_TEMP_C = 25;
+	let fluidSystems = $state<FluidRow[]>([]);
+	let fluidsLoadedFor = $state<string | number | null>(null);
+	let newFluidName = $state('');
+	let newFluidSalinity = $state<number | null>(null);
+	let newFluidApi = $state<number | null>(null);
+	let newFluidGor = $state<number | null>(null);
+	let newFluidGasSg = $state<number | null>(null);
+
+	function withFluidDerived(r: FluidSystem, id?: string): FluidRow {
+		const sal = optNum(r.formation_water_salinity_ppm);
+		const api = optNum(r.oil_api);
+		return {
+			id: id ?? `fs-${r.name}`,
+			name: String(r.name ?? '').trim(),
+			formation_water_salinity_ppm: sal,
+			oil_api: api,
+			gor_scf_stb: optNum(r.gor_scf_stb),
+			gas_sg: optNum(r.gas_sg),
+			// Derived (read-only). Same Rw(T, salinity) relation as the backend saturation
+			// engine (estimate_rw_temperature_salinity), shown at a reference temperature;
+			// reservoir-temperature Rw is resolved per depth by the calculations.
+			rw_25c:
+				sal != null && sal > 0
+					? Number(
+							Math.pow(400000 / (sal * ((FLUID_REF_TEMP_C * 9) / 5 + 32)), 0.88).toFixed(4)
+						)
+					: null,
+			oil_sg: api != null && api > -131 ? Number((141.5 / (131.5 + api)).toFixed(4)) : null
+		};
+	}
+
+	async function loadFluidSystems(force = false) {
+		const pid = workbench.projectId;
+		if (!pid || (!force && fluidsLoadedFor === pid)) return;
+		try {
+			const rows = await getFluidSystems(pid);
+			fluidSystems = rows.map((r) => withFluidDerived(r));
+			fluidsLoadedFor = pid;
+		} catch (e: any) {
+			statusMsg = e?.message || 'Failed to load fluid systems';
+		}
+	}
+
+	// Load once per project; refresh when the Fluids tab is opened (tops may have added systems)
+	$effect(() => {
+		const pid = workbench.projectId;
+		const tab = activeTab;
+		untrack(() => {
+			if (!pid) {
+				fluidSystems = [];
+				fluidsLoadedFor = null;
+				return;
+			}
+			void loadFluidSystems(tab === 'fluids');
+		});
+	});
+
+	/** Pressure-system name suggestions: names used on tops plus names defined in Fluids. */
+	const pressureSystemOptions = $derived.by(() => {
+		const seen = new Map<string, string>();
+		for (const s of [...projectData.allPressureSystems, ...fluidSystems.map((f) => f.name)]) {
+			const t = String(s ?? '').trim();
+			if (t && !seen.has(t.toLowerCase())) seen.set(t.toLowerCase(), t);
+		}
+		return [...seen.values()].sort((a, b) => a.localeCompare(b));
+	});
+
+	async function saveFluidSystemsTab() {
+		if (!workbench.projectId) return;
+		const dedup = new Map<string, FluidRow>();
+		for (const r of fluidSystems) {
+			const row = withFluidDerived(r, r.id);
+			if (row.name) dedup.set(row.name.toLowerCase(), row);
+		}
+		fluidSystems = [...dedup.values()].sort((a, b) => a.name.localeCompare(b.name));
+		await saveFluidSystems(
+			workbench.projectId,
+			fluidSystems.map((f) => ({
+				name: f.name,
+				formation_water_salinity_ppm: f.formation_water_salinity_ppm,
+				oil_api: f.oil_api,
+				gor_scf_stb: f.gor_scf_stb,
+				gas_sg: f.gas_sg
+			}))
+		);
+	}
 
 	// Bulk assign state for Formation Tops (Block / Compartment & Pressure System)
 	let selectedTopIndices = $state<Set<number>>(new Set());
@@ -635,6 +732,23 @@
 		{ key: 'pressure_system', label: 'Pressure System', editable: true }
 	];
 
+	const FLUID_COLS: GridColumn[] = [
+		{ key: 'name', label: 'Pressure System', editable: true },
+		{
+			key: 'formation_water_salinity_ppm',
+			label: 'Water Sal.',
+			unit: 'ppm',
+			numeric: true,
+			decimals: 0,
+			editable: true
+		},
+		{ key: 'oil_api', label: 'Oil API', unit: '°API', numeric: true, decimals: 1, editable: true },
+		{ key: 'gor_scf_stb', label: 'GOR', unit: 'scf/stb', numeric: true, decimals: 0, editable: true },
+		{ key: 'gas_sg', label: 'Gas SG', unit: 'air=1', numeric: true, decimals: 3, editable: true },
+		{ key: 'rw_25c', label: 'Rw @25°C', unit: 'Ωm', numeric: true, decimals: 4, editable: false },
+		{ key: 'oil_sg', label: 'Oil SG', unit: 'w=1', numeric: true, decimals: 3, editable: false }
+	];
+
 	const CONTACT_COLS: GridColumn[] = [
 		{ key: 'type', label: 'Contact Type', editable: true },
 		{ key: 'depth', label: 'Depth (TVDss)', unit: 'm', numeric: true, decimals: 1, editable: true },
@@ -915,6 +1029,46 @@
 	}
 
 	async function addQuickRow() {
+		if (activeTab === 'fluids') {
+			if (!workbench.projectId) return;
+			const name = newFluidName.trim();
+			if (!name) {
+				statusMsg = 'Enter a pressure system name before adding a fluid row.';
+				return;
+			}
+			const vals: FluidSystem = {
+				name,
+				formation_water_salinity_ppm: optNum(newFluidSalinity),
+				oil_api: optNum(newFluidApi),
+				gor_scf_stb: optNum(newFluidGor),
+				gas_sg: optNum(newFluidGasSg)
+			};
+			const idx = fluidSystems.findIndex((f) => f.name.toLowerCase() === name.toLowerCase());
+			if (idx >= 0) {
+				// Fill only the values entered; keep existing ones otherwise
+				const cur = fluidSystems[idx];
+				fluidSystems[idx] = withFluidDerived(
+					{
+						name: cur.name,
+						formation_water_salinity_ppm:
+							vals.formation_water_salinity_ppm ?? cur.formation_water_salinity_ppm,
+						oil_api: vals.oil_api ?? cur.oil_api,
+						gor_scf_stb: vals.gor_scf_stb ?? cur.gor_scf_stb,
+						gas_sg: vals.gas_sg ?? cur.gas_sg
+					},
+					cur.id
+				);
+			} else {
+				fluidSystems = [...fluidSystems, withFluidDerived(vals, `fs-${Date.now()}`)];
+			}
+			newFluidName = '';
+			newFluidSalinity = null;
+			newFluidApi = null;
+			newFluidGor = null;
+			newFluidGasSg = null;
+			await saveCurrentTab();
+			return;
+		}
 		if (!workbench.projectId || !workbench.wellId) return;
 		if (activeTab === 'hole_sections') {
 			if (
@@ -1155,6 +1309,29 @@
 	}
 
 	async function handleDeleteRows(indices: number[], _deletedRows?: Record<string, any>[]) {
+		if (activeTab === 'fluids') {
+			if (!workbench.projectId || !indices.length) return;
+			const removeSet = new Set(indices);
+			const removedNames = fluidSystems
+				.filter((_, i) => removeSet.has(i))
+				.map((f) => f.name.toLowerCase());
+			fluidSystems = fluidSystems.filter((_, i) => !removeSet.has(i));
+			try {
+				await saveCurrentTab();
+				// Names still used on tops reappear (empty) so every system stays visible
+				await loadFluidSystems(true);
+				const reappeared = fluidSystems.filter((f) =>
+					removedNames.includes(f.name.toLowerCase())
+				).length;
+				statusMsg =
+					reappeared > 0
+						? `Cleared ${removeSet.size} row(s); ${reappeared} still referenced by tops ✓`
+						: `Deleted ${removeSet.size} ${removeSet.size === 1 ? 'row' : 'rows'} ✓`;
+			} catch (e: any) {
+				statusMsg = e?.message || 'Delete failed';
+			}
+			return;
+		}
 		if (!workbench.projectId || !workbench.wellId || !indices.length) return;
 		const removeSet = new Set(indices);
 		const removedCount = removeSet.size;
@@ -1263,6 +1440,28 @@
 				}))
 				.filter((t) => Number.isFinite(t.depth));
 			wellData.tops = [...wellData.tops, ...mapped].sort((a, b) => a.depth - b.depth);
+		} else if (activeTab === 'fluids') {
+			const byName = new Map(fluidSystems.map((f) => [f.name.toLowerCase(), f] as const));
+			pastedRows.forEach((r, i) => {
+				const name = String(r.name ?? r.pressure_system ?? r.system ?? '').trim();
+				if (!name) return;
+				byName.set(
+					name.toLowerCase(),
+					withFluidDerived(
+						{
+							name,
+							formation_water_salinity_ppm: optNum(
+								r.formation_water_salinity_ppm ?? r.salinity ?? r.water_salinity
+							),
+							oil_api: optNum(r.oil_api ?? r.api),
+							gor_scf_stb: optNum(r.gor_scf_stb ?? r.gor),
+							gas_sg: optNum(r.gas_sg ?? r.gas_gravity)
+						},
+						`fs-${now}-${i}`
+					)
+				);
+			});
+			fluidSystems = [...byName.values()];
 		} else if (activeTab === 'contacts') {
 			const mapped = pastedRows
 				.map((r, i) => {
@@ -1426,6 +1625,20 @@
 	}
 
 	async function saveCurrentTab() {
+		if (activeTab === 'fluids') {
+			if (!workbench.projectId) return;
+			isSaving = true;
+			statusMsg = null;
+			try {
+				await saveFluidSystemsTab();
+				statusMsg = 'Saved ✓';
+			} catch (e: any) {
+				statusMsg = e?.message || 'Save failed';
+			} finally {
+				isSaving = false;
+			}
+			return;
+		}
 		if (!workbench.projectId || !workbench.wellId) return;
 		isSaving = true;
 		statusMsg = null;
@@ -2390,16 +2603,18 @@
 	<div
 		class="grid shrink-0 grid-cols-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[10px] font-semibold"
 	>
-		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
+		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['fluids', `Fluids (${fluidSystems.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
 			<button
 				type="button"
 				onclick={() => setActiveTab(key as AncillaryTab)}
-				class="h-6.5 truncate border-r border-b border-[var(--border-hairline)] px-1 transition-colors [&:nth-child(3n)]:border-r-0 [&:nth-child(n+7)]:border-b-0 {activeTab ===
+				class="h-6.5 truncate border-r border-b border-[var(--border-hairline)] px-1 transition-colors [&:nth-child(3n)]:border-r-0 [&:nth-child(n+10)]:border-b-0 {activeTab ===
 				key
 					? 'bg-[var(--bg-surface)] font-bold text-[var(--accent-primary)] shadow-[inset_0_-2px_0_var(--accent-primary)]'
 					: 'text-[var(--text-secondary)] hover:bg-slate-200/60'}"
 				title={key === 'hole_sections'
 					? 'Hole Sections & Mud Program (Bit Size, Mud Type, Mud Weight, Salinity, Rmf)'
+					: key === 'fluids'
+						? 'Project-level fluid properties per Pressure System (Water Salinity, Oil API, GOR, Gas SG). Shared by all wells; tops link via their Pressure System.'
 					: key === 'mud_gas'
 						? 'Discrete Mud-Gas Peaks / Shows transcribed from PDF mud logs (Depth, TG, C1–C5)'
 						: key === 'core'
@@ -2575,7 +2790,56 @@
 				{/each}
 			</datalist>
 			<datalist id="qpp-top-systems-datalist">
-				{#each projectData.allPressureSystems as sys (sys)}
+				{#each pressureSystemOptions as sys (sys)}
+					<option value={sys}></option>
+				{/each}
+			</datalist>
+		{:else if activeTab === 'fluids'}
+			<input
+				type="text"
+				list="qpp-fluid-systems-datalist"
+				placeholder="Pressure System"
+				title="Pressure System name (matches the System column on Tops)"
+				bind:value={newFluidName}
+				class="h-6 w-24 min-w-0 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				placeholder="Sal. ppm"
+				title="Formation water salinity (ppm NaCl eq.). Drives Rw, brine density and the water gradient."
+				bind:value={newFluidSalinity}
+				class="mono-num h-6 w-20 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="API"
+				title="Oil API gravity (oil leg only)"
+				bind:value={newFluidApi}
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				placeholder="GOR"
+				title="Solution GOR (scf/stb, oil leg only). Blank = dead oil."
+				bind:value={newFluidGor}
+				class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				placeholder="Gas SG"
+				title="Gas specific gravity (air = 1, gas leg only)"
+				bind:value={newFluidGasSg}
+				class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<datalist id="qpp-fluid-systems-datalist">
+				{#each pressureSystemOptions as sys (sys)}
 					<option value={sys}></option>
 				{/each}
 			</datalist>
@@ -2916,7 +3180,9 @@
 				class="mono-num h-6 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
 			/>
 		{/if}
-		<span class="text-[10px] text-[var(--text-muted)]">{depthDisplay.unit}</span>
+		{#if activeTab !== 'fluids'}
+			<span class="text-[10px] text-[var(--text-muted)]">{depthDisplay.unit}</span>
+		{/if}
 		<button
 			type="button"
 			onclick={addQuickRow}
@@ -3199,6 +3465,30 @@
 						bind:selectedIndices={selectedTopIndices}
 						editable={true}
 						emptyMessage="No formation tops. Add above, drag markers on log, or paste from Excel."
+						oncellchange={() => saveCurrentTab()}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+			</div>
+		{:else if activeTab === 'fluids'}
+			<div class="flex h-full flex-col">
+				<div
+					class="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[9.5px] text-[var(--text-muted)]"
+				>
+					Project-level, shared by all wells. Fill only what applies: salinity for water,
+					API/GOR for an oil leg, Gas SG for a gas leg. Contacts decide which phase applies at
+					each depth. Blank fields fall back to the module settings. Used by: Sw (Rw from
+					salinity), environmental corrections (formation salinity), dynamic HC correction
+					(fluid densities), and FPT QC (expected vs fitted gradients).
+				</div>
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={FLUID_COLS}
+						bind:rows={fluidSystems}
+						editable={true}
+						emptyMessage="No pressure systems. Tag tops with a Pressure System, or add one above."
 						oncellchange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
 						ondeleteRow={handleDeleteRow}

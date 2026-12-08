@@ -736,6 +736,49 @@ export async function saveAncillaryItems(
 	return res.json();
 }
 
+/** Project-level fluid properties for one pressure system (all values optional). */
+export interface FluidSystem {
+	name: string;
+	formation_water_salinity_ppm: number | null;
+	oil_api: number | null;
+	gor_scf_stb: number | null;
+	gas_sg: number | null;
+}
+
+/**
+ * Lists fluid systems. Includes pressure systems named on formation tops that have
+ * no stored row yet (with empty properties).
+ */
+export async function getFluidSystems(projectId: string | number): Promise<FluidSystem[]> {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/fluid_systems`;
+	const res = await trackedFetch(
+		url,
+		{ method: 'GET', credentials: 'include', headers: authHeaders() },
+		'Failed to load fluid systems'
+	);
+	const data = await res.json();
+	return Array.isArray(data?.fluid_systems) ? data.fluid_systems : [];
+}
+
+export async function saveFluidSystems(
+	projectId: string | number,
+	systems: FluidSystem[],
+	replace: boolean = true
+) {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/fluid_systems`;
+	const res = await trackedFetch(
+		url,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: authHeaders({ 'Content-Type': 'application/json' }),
+			body: JSON.stringify({ systems, replace })
+		},
+		'Failed to save fluid systems'
+	);
+	return res.json();
+}
+
 export async function calculateSurveyTvd(
 	projectId: string | number,
 	wellName?: string

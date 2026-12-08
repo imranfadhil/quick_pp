@@ -115,6 +115,22 @@ CREATE TABLE IF NOT EXISTS "formation_tops" (
 );
 
 -- -----------------------------------------------------------------------------
+-- TABLE: fluid_systems
+-- Project-level fluid properties per pressure system (joined to
+-- formation_tops.pressure_system by name). All property columns are optional.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS "fluid_systems" (
+    "fluid_system_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "project_id" INTEGER NOT NULL REFERENCES "projects"("project_id") ON DELETE CASCADE,
+    "name" TEXT NOT NULL,
+    "formation_water_salinity_ppm" REAL,
+    "oil_api" REAL,
+    "gor_scf_stb" REAL,
+    "gas_sg" REAL,
+    UNIQUE("project_id", "name")
+);
+
+-- -----------------------------------------------------------------------------
 -- TABLE: fluid_contacts
 -- Stores discrete depth markers for fluid contacts (e.g., OWC, GOC).
 -- -----------------------------------------------------------------------------
@@ -288,6 +304,7 @@ CREATE INDEX IF NOT EXISTS "idx_curves_well_id" ON "curves" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_project_members_user_id" ON "project_members" ("user_id");
 CREATE INDEX IF NOT EXISTS "idx_formation_tops_well_id" ON "formation_tops" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_fluid_contacts_well_id" ON "fluid_contacts" ("well_id");
+CREATE INDEX IF NOT EXISTS "idx_fluid_systems_project_id" ON "fluid_systems" ("project_id");
 CREATE INDEX IF NOT EXISTS "idx_pressure_tests_well_id" ON "pressure_tests" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_well_surveys_well_id" ON "well_surveys" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_perforations_well_id" ON "perforations" ("well_id");

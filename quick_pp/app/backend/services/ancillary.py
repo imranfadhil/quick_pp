@@ -1526,6 +1526,72 @@ def formation_tops_preview_project(
 
 
 @router.get(
+    "/fluid_systems",
+    summary="List project-level fluid properties per pressure system",
+    tags=["Fluid Systems"],
+)
+def list_fluid_systems_project(project_id: int):
+    """Stored rows plus any pressure system named on formation tops that has no row yet."""
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            df = proj.get_fluid_systems()
+            clean_df = df.astype(object).where(pd.notna(df), None)
+            return {"fluid_systems": clean_df.to_dict(orient="records")}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to list fluid systems: {e}"
+        ) from e
+
+
+@router.post(
+    "/fluid_systems",
+    summary="Add or update fluid systems (upsert by name)",
+    tags=["Fluid Systems"],
+)
+def add_fluid_systems_project(project_id: int, payload: Dict[str, Any] = Body(...)):
+    if not isinstance(payload, dict) or "systems" not in payload:
+        raise HTTPException(
+            status_code=400, detail="Payload must be a dict with key 'systems'."
+        )
+    systems = payload.get("systems") or []
+    replace_mode = bool(payload.get("replace", False))
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            proj.add_fluid_systems(systems, replace=replace_mode)
+        return {"created": systems}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to add fluid systems: {e}"
+        ) from e
+
+
+@router.delete(
+    "/fluid_systems/{system_name}",
+    summary="Delete a stored fluid system by name",
+    tags=["Fluid Systems"],
+)
+def delete_fluid_system_project(project_id: int, system_name: str):
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            if not proj.delete_fluid_system(system_name):
+                raise ValueError(f"Fluid system '{system_name}' not found")
+        return {"deleted": system_name}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to delete fluid system: {e}"
+        ) from e
+
+
+@router.get(
     "/fluid_contacts",
     summary="List fluid contacts for a project (optional well_name)",
     tags=["Fluid Contacts"],

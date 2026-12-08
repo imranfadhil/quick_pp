@@ -902,7 +902,16 @@ class WorkbenchState {
 	scope = $state<'single-well' | 'multi-well'>('single-well');
 	singleWellStep = $state<SingleWellStep>('ancillary');
 	ancillarySubTab = $state<
-		'hole_sections' | 'tops' | 'contacts' | 'perfs' | 'mud_gas' | 'core' | 'scal' | 'pressure' | 'survey'
+		| 'hole_sections'
+		| 'tops'
+		| 'fluids'
+		| 'contacts'
+		| 'perfs'
+		| 'mud_gas'
+		| 'core'
+		| 'scal'
+		| 'pressure'
+		| 'survey'
 	>('hole_sections');
 	multiWellStep = $state<MultiWellStep>('inventory');
 	batchEvaluationAffectedProjects = $state<string[]>([]);

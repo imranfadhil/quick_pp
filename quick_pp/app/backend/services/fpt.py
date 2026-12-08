@@ -24,6 +24,10 @@ from quick_pp.app.backend.services.database import (
     invalidate_well_cache,
     resolve_db_well_name,
 )
+from quick_pp.app.backend.services.fluid_systems import (
+    expected_phase_densities,
+    load_fluid_system_map,
+)
 from quick_pp.app.backend.services.workspace import _resolve_well_tvd_array
 from quick_pp.app.backend.utils.db import get_db
 from quick_pp.database import objects as db_objects
@@ -524,6 +528,108 @@ def _collect_fpt_points(
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
+FLUID_QC_TOLERANCE_GCC = {"WATER": 0.03, "OIL": 0.08, "GAS": 0.08}
+
+
+def _fluid_system_gradient_qc(
+    project_id: int,
+    pts: List[Dict[str, Any]],
+    by_zone_res: Optional[Dict[str, Any]],
+    top_gradients: Optional[Dict[str, Any]],
+    pressure_unit: str,
+    depth_unit: str,
+) -> List[Dict[str, Any]]:
+    """Compare fitted gradients with densities expected from project Fluids, per pressure system.
+
+    Expected densities are evaluated at the mean TVDSS and pressure of the system's valid
+    points. A fitted gradient is compared only when its group's points belong to a single
+    pressure system. QC only: nothing here changes the fit.
+    """
+    try:
+        systems = load_fluid_system_map(project_id)
+    except Exception:
+        return []
+    if not systems:
+        return []
+
+    pts_by_sys: Dict[str, List[Dict[str, Any]]] = {}
+    for p in pts:
+        ps = str(p.get("pressure_system") or "").strip()
+        if ps and ps.lower() in systems and p.get("tvdss") is not None:
+            pts_by_sys.setdefault(ps.lower(), []).append(p)
+
+    # Fitted gradients per group, keyed by the single pressure system the group covers
+    fitted_by_sys: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+    group_sys: Dict[str, set] = {}
+    for p in pts:
+        g = p.get("zone_group")
+        ps = str(p.get("pressure_system") or "").strip().lower()
+        if g:
+            group_sys.setdefault(str(g), set()).add(ps)
+    for g, sys_set in group_sys.items():
+        if len(sys_set) != 1:
+            continue
+        only = next(iter(sys_set))
+        if not only or only not in systems:
+            continue
+        grads = None
+        if by_zone_res and g in by_zone_res:
+            grads = by_zone_res[g].get("gradients")
+        elif g == "ALL":
+            grads = top_gradients
+        if grads:
+            fitted_by_sys.setdefault(only, (g, grads))
+
+    out: List[Dict[str, Any]] = []
+    for key, sys_pts in pts_by_sys.items():
+        valid = [
+            p
+            for p in sys_pts
+            if str(p.get("test_quality") or "VALID").upper() == "VALID"
+        ] or sys_pts
+        tvd_mean = float(np.mean([float(p["tvdss"]) for p in valid]))
+        p_mean = float(np.mean([float(p["pressure"]) for p in valid]))
+        exp = expected_phase_densities(systems[key], tvd_mean, p_mean)
+        row: Dict[str, Any] = {
+            "pressure_system": systems[key]["name"],
+            "n_points": len(valid),
+            "tvdss_mean_m": round(tvd_mean, 2),
+            "temperature_c": exp["temperature_c"],
+            "pressure_mpa": exp["pressure_mpa"],
+            "expected": {},
+            "phases": {},
+            "group": None,
+        }
+        for fl in ("WATER", "OIL", "GAS"):
+            rho = exp.get(fl)
+            if rho is None:
+                continue
+            row["expected"][fl] = {
+                "density_gcc": rho,
+                "gradient": round(
+                    density_to_gradient(rho, pressure_unit, depth_unit), 5
+                ),
+            }
+        fitted = fitted_by_sys.get(key)
+        if fitted is not None:
+            row["group"] = fitted[0]
+            for fl, e in row["expected"].items():
+                g = (fitted[1] or {}).get(fl) or {}
+                rho_fit = g.get("density_gcc")
+                if rho_fit is None or not np.isfinite(rho_fit):
+                    continue
+                delta = float(rho_fit) - float(e["density_gcc"])
+                row["phases"][fl] = {
+                    "fitted_density_gcc": round(float(rho_fit), 4),
+                    "expected_density_gcc": e["density_gcc"],
+                    "delta_gcc": round(delta, 4),
+                    "flag": bool(abs(delta) > FLUID_QC_TOLERANCE_GCC[fl]),
+                }
+        out.append(row)
+    out.sort(key=lambda r: str(r["pressure_system"]).lower())
+    return out
+
+
 @router.get(
     "/points", summary="List formation pressure points across wells with resolved TVDSS"
 )
@@ -2375,6 +2481,24 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 f"{n_missing} point(s) have no TVDSS (no TVD/TVDSS curve, survey or override) and were ignored"
             )
 
+        fluid_system_qc = _fluid_system_gradient_qc(
+            project_id,
+            pts,
+            by_zone_res,
+            top_gradients,
+            pressure_unit=req.pressure_unit,
+            depth_unit=req.depth_unit,
+        )
+        for qc_row in fluid_system_qc:
+            for fl, cmp in (qc_row.get("phases") or {}).items():
+                if cmp.get("flag"):
+                    top_warnings.append(
+                        f"{qc_row['pressure_system']}: fitted {fl} density "
+                        f"{cmp['fitted_density_gcc']:.3f} g/cc differs from Fluids "
+                        f"expectation {cmp['expected_density_gcc']:.3f} g/cc "
+                        f"(Δ {cmp['delta_gcc']:+.3f})"
+                    )
+
         return _sanitize_for_json(
             {
                 "points": pts,
@@ -2408,6 +2532,7 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
                 "available_pressure_systems": sorted(
                     {p["pressure_system"] for p in pts if p.get("pressure_system")}
                 ),
+                "fluid_system_qc": fluid_system_qc,
             }
         )
     except ValueError as e:

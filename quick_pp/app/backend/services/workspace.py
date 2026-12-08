@@ -41,6 +41,12 @@ from quick_pp.app.backend.services.database import (
     resolve_db_well_name,
     write_shared_well_cache,
 )
+from quick_pp.app.backend.services.fluid_systems import (
+    SCF_STB_TO_SM3_SM3,
+    group_rows_by_system,
+    infer_hc_phase,
+    load_fluid_system_rows,
+)
 from quick_pp.app.backend.services.rock_typing import (
     _compute_fzi_data_sync,
     _resolve_vsh_series,
@@ -2585,6 +2591,14 @@ class WorkspaceHCCorrectionRequest(
     oil_api: float = Field(35.0, ge=5.0, le=70.0)
     gor: float = Field(100.0, ge=0.0, le=5000.0, description="Solution GOR (Sm³/Sm³)")
     salinity_ppm: float = Field(30000.0, ge=0.0, le=350000.0)
+    use_fluid_systems: bool = Field(
+        True,
+        description=(
+            "Dynamic mode: use project Fluids (salinity, oil API, GOR, gas SG) per pressure "
+            "system, and fluid contacts / single-phase systems to pick oil vs gas. Request "
+            "values stay the fallback for untagged or blank intervals."
+        ),
+    )
     buffer: float = Field(
         0.0,
         description="Flagging tolerance (crossplot distance along matrix-clay line); only widens HC flagging",
@@ -3490,6 +3504,13 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
     meas_system: str = Field("metric", description="'metric' or 'imperial'")
     water_salinity: float = Field(35000.0, description="Formation water salinity (ppm)")
+    use_fluid_systems: bool = Field(
+        True,
+        description=(
+            "Use project Fluids salinity per pressure system (via formation tops); "
+            "water_salinity is the fallback for untagged/blank intervals"
+        ),
+    )
     temp_gradient: float = Field(
         30.0, description="Geothermal temperature gradient (Â°C/km or Â°F/kft)"
     )
@@ -5213,6 +5234,7 @@ def workspace_hc_correction(
         tvd: Optional[np.ndarray] = None
         tvd_source: Optional[str] = None
         tvd_unit_resolved: Optional[str] = None
+        fluid_systems_meta: Optional[Dict[str, Any]] = None
         if req.mode == "dynamic":
             well_depth_unit, curve_units_upper = _load_well_depth_and_curve_units(
                 project_id, well_name
@@ -5361,6 +5383,16 @@ def workspace_hc_correction(
                 if pres_column is not None
                 else None
             )
+            fs_rows = (
+                load_fluid_system_rows(project_id, df)
+                if req.use_fluid_systems
+                else None
+            )
+            fs_groups = (
+                [g for g in group_rows_by_system(fs_rows) if g[0]]
+                if fs_rows is not None
+                else []
+            )
             fluid_curves = estimate_fluid_properties(
                 tvd=tvd_m,
                 temp_grad=req.temp_grad,
@@ -5374,6 +5406,45 @@ def workspace_hc_correction(
                 temp_curve=temp_curve,
                 pres_curve=pres_curve,
             )
+            # Per pressure system: recompute fluid properties with that system's inputs
+            # (blank inputs keep the request value) and scatter into the full-length curves.
+            fs_covered = np.zeros(len(df), dtype=bool)
+            for fs_key, fs_mask in fs_groups:
+                sys_vals = fs_rows.systems[fs_key]
+                gor_scf = sys_vals.get("gor_scf_stb")
+                sys_curves = estimate_fluid_properties(
+                    tvd=tvd_m,
+                    temp_grad=req.temp_grad,
+                    surf_temp=req.surf_temp,
+                    pres_grad=req.pres_grad,
+                    surf_pres=req.surf_pres,
+                    gas_gravity=float(sys_vals.get("gas_sg") or req.gas_gravity),
+                    oil_api=float(
+                        sys_vals["oil_api"]
+                        if sys_vals.get("oil_api") is not None
+                        else req.oil_api
+                    ),
+                    gor=(
+                        float(gor_scf) * SCF_STB_TO_SM3_SM3
+                        if gor_scf is not None
+                        else float(req.gor)
+                    ),
+                    salinity_ppm=float(
+                        sys_vals["formation_water_salinity_ppm"]
+                        if sys_vals.get("formation_water_salinity_ppm") is not None
+                        else req.salinity_ppm
+                    ),
+                    temp_curve=temp_curve,
+                    pres_curve=pres_curve,
+                )
+                for curve_key, curve_vals in sys_curves.items():
+                    base_vals = fluid_curves.get(curve_key)
+                    if base_vals is None or np.ndim(curve_vals) == 0:
+                        continue
+                    merged_vals = np.array(base_vals, dtype=float, copy=True)
+                    merged_vals[fs_mask] = np.asarray(curve_vals, dtype=float)[fs_mask]
+                    fluid_curves[curve_key] = merged_vals
+                fs_covered |= fs_mask
 
             oil_column = next(
                 (
@@ -5429,6 +5500,46 @@ def workspace_hc_correction(
                 total_hc_weight,
                 out=np.zeros_like(gas_weight),
                 where=total_hc_weight > 0,
+            )
+            # On fluid-system rows, contacts (GOC/OWC/GWC/FWL...) or a single-phase
+            # system decide oil vs gas; elsewhere the log-flag blend is unchanged.
+            hc_phase_counts: Dict[str, int] = {}
+            if fs_covered.any():
+                contacts_list: List[Dict[str, Any]] = []
+                try:
+                    with get_db() as c_session:
+                        c_proj = db_objects.Project.load(
+                            c_session, project_id=project_id
+                        )
+                        c_well = c_proj.get_well(
+                            resolve_db_well_name(project_id, well_name)
+                        )
+                        contacts_list = c_well.get_fluid_contacts().to_dict("records")
+                except Exception as exc_c:
+                    logger.debug(f"HC correction: contacts unavailable: {exc_c}")
+                contact_phase = _resolve_fluid_zone_array(
+                    df, df["DEPTH"], contacts_list
+                )
+                hc_phase = infer_hc_phase(fs_rows, contact_phase)
+                hc_phase = np.where(fs_covered, hc_phase, "")
+                is_gas = hc_phase == "GAS"
+                is_oil = hc_phase == "OIL"
+                oil_fraction = np.where(is_gas, 0.0, np.where(is_oil, 1.0, oil_fraction))
+                gas_fraction = np.where(is_gas, 1.0, np.where(is_oil, 0.0, gas_fraction))
+                hc_phase_counts = {
+                    "gas_rows": int(is_gas.sum()),
+                    "oil_rows": int(is_oil.sum()),
+                }
+            fluid_systems_meta = (
+                {
+                    "rows": int(fs_covered.sum()),
+                    "systems": sorted(
+                        str(fs_rows.systems[k]["name"]) for k, _ in fs_groups
+                    ),
+                    **hc_phase_counts,
+                }
+                if fs_covered.any()
+                else None
             )
             fluid_curves["RHO_H"] = (
                 oil_fraction * fluid_curves["RHO_O"]
@@ -5881,6 +5992,7 @@ def workspace_hc_correction(
             "correction_method": req.correction_method,
             "tvd_source": tvd_source,
             "tvd_unit": tvd_unit_resolved,
+            "fluid_systems_applied": fluid_systems_meta,
             "corr_angle": round(mean_corr_angle, 2),
             "hc_flagged_count": n_hc,
             "coal_excluded_count": int((valid_mask & coal_mask).sum()),
@@ -11234,9 +11346,23 @@ def workspace_saturation(
                 temp_grad_arr,
             )
 
-        salinity_ppm = max(float(req.water_salinity), 100.0)
+        salinity_default = max(float(req.water_salinity), 100.0)
+        sal_arr = np.full(len(df), salinity_default, dtype=float)
+        fluid_salinity_meta: Optional[Dict[str, Any]] = None
+        if req.use_fluid_systems:
+            fs_rows = load_fluid_system_rows(project_id, df)
+            sal_fs, n_fs = fs_rows.with_default(
+                "formation_water_salinity_ppm", salinity_default
+            )
+            if n_fs:
+                sal_arr = np.maximum(sal_fs, 100.0)
+                fluid_salinity_meta = fs_rows.summary("formation_water_salinity_ppm")
+        # Scalar used by correlations that take a single salinity (continuous m, metadata)
+        salinity_ppm = (
+            float(np.nanmedian(sal_arr)) if len(sal_arr) else salinity_default
+        )
         rw_salinity_arr = np.asarray(
-            estimate_rw_temperature_salinity(temp_grad_arr, salinity_ppm),
+            estimate_rw_temperature_salinity(temp_grad_arr, sal_arr),
             dtype=float,
         ).ravel()
 
@@ -12123,6 +12249,14 @@ def workspace_saturation(
             "saved": req.save,
             "saved_rows": saved_rows,
             "contacts": detected_contacts,
+            "fluid_systems_applied": (
+                {
+                    "water_salinity": fluid_salinity_meta,
+                    "rw_overridden_by_pickett": bool(use_pickett_rw),
+                }
+                if fluid_salinity_meta
+                else None
+            ),
             "stats": {
                 "SWE": _curve_summary_stats(primary_swe),
                 "SWT": _curve_summary_stats(primary_swt),
@@ -19402,6 +19536,13 @@ class WorkspaceEnvCorrectionRequest(WorkspaceFilterBase):
     temp_gradient_c_per_km: Optional[float] = Field(None)
     bht_records: Optional[List[EnvBhtRecordModel]] = Field(None)
     formation_salinity_ppm: Optional[float] = Field(None)
+    use_fluid_systems: bool = Field(
+        True,
+        description=(
+            "Use project Fluids salinity per pressure system for the neutron formation-salinity "
+            "term and Rw; formation_salinity_ppm stays the fallback"
+        ),
+    )
     rm: Optional[float] = Field(None)
     rm_temp_c: Optional[float] = Field(None)
     rmf: Optional[float] = Field(None)
@@ -21466,8 +21607,17 @@ def _run_env_corrections(
     )
 
     vendor_detected = detect_vendor_corrected_curves(cfg)
+    fsal_curve: Optional[np.ndarray] = None
+    fluid_salinity_meta: Optional[Dict[str, Any]] = None
+    if getattr(req, "use_fluid_systems", True):
+        fs_rows = load_fluid_system_rows(project_id, df_env_in)
+        fs_sal = fs_rows.array("formation_water_salinity_ppm")
+        if np.isfinite(fs_sal).any():
+            fsal_curve = fs_sal
+            fluid_salinity_meta = fs_rows.summary("formation_water_salinity_ppm")
     corr_df = apply_environmental_corrections(
         df_env_in,
+        formation_salinity_curve=fsal_curve,
         bitsize_default=eff_bs_default,
         rho_mudcake=req.rho_mudcake,
         depth_unit=depth_unit,
@@ -21559,6 +21709,9 @@ def _run_env_corrections(
             "formation_salinity_ppm": env.formation_salinity_ppm,
             "mud_program_sections": len(env.mud_program),
         },
+        "fluid_systems_applied": (
+            {"formation_salinity": fluid_salinity_meta} if fluid_salinity_meta else None
+        ),
     }
     return corr_df, out_cols, meta
 

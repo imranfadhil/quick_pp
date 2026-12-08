@@ -911,6 +911,7 @@ def apply_environmental_corrections(
     tool_type: str | ToolProfile = "WL",
     environment: Optional[Environment] = None,
     formation_salinity_ppm: Optional[float] = None,
+    formation_salinity_curve: Optional[Any] = None,
     resistivity_curves: Optional[Dict[str, str]] = None,
     res_tool: Optional[str] = None,
     drho_limit: float = 0.15,
@@ -1026,6 +1027,14 @@ def apply_environmental_corrections(
         if formation_salinity_ppm is not None:
             env.formation_salinity_ppm = float(formation_salinity_ppm)
     notes = list(env.assumptions) + notes
+
+    # Per-sample formation salinity (e.g. per pressure system); NaN rows use the scalar.
+    fsal_scalar = float(env.formation_salinity_ppm)
+    fsal_arr: Any = fsal_scalar
+    if formation_salinity_curve is not None:
+        fsal_in = np.asarray(formation_salinity_curve, dtype=float).ravel()
+        if fsal_in.shape[0] == len(out_df) and np.isfinite(fsal_in).any():
+            fsal_arr = np.where(np.isfinite(fsal_in), fsal_in, fsal_scalar)
 
     depth_m = env.to_metres(d_vals)
     temp_c = env.temperature_c(depth_m)
@@ -1213,7 +1222,7 @@ def apply_environmental_corrections(
                 "salinity_ppm": sal,
                 "standoff": float(standoff_in),
                 "hole_coeff": profile.nphi_hole_coeff,
-                "formation_salinity_ppm": env.formation_salinity_ppm,
+                "formation_salinity_ppm": fsal_arr,
                 "mudcake_thickness_in": hmc_in,
                 "from_matrix": nphi_matrix_from,
                 "to_matrix": nphi_matrix_to,
@@ -1311,7 +1320,7 @@ def apply_environmental_corrections(
             results["DT"] = _CurveResult(dt_corr, pd.Series(0.0, index=idx))
 
     # ---- resistivity ----------------------------------------------------------
-    rw_t = rw_from_salinity(temp_c, env.formation_salinity_ppm)
+    rw_t = rw_from_salinity(temp_c, fsal_arr)
     inv_flag = inv_profile = None
     res_mismatch = np.zeros(n, dtype=bool)
     rc = resistivity_curves or {}

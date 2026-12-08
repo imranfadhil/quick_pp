@@ -32,6 +32,9 @@ from quick_pp.database.models import (
     FluidContact as ORMFluidContact,
 )
 from quick_pp.database.models import (
+    FluidSystem as ORMFluidSystem,
+)
+from quick_pp.database.models import (
     FormationTop as ORMFormationTop,
 )
 from quick_pp.database.models import (
@@ -795,6 +798,126 @@ class Project(object):
             return well_obj.get_ancillary_data()
         raise ValueError(f"Well '{well_name}' not found in project '{self.name}'.")
 
+    # ------------------------------------------------------------------
+    # Project-level fluid systems (one row per pressure system)
+    # ------------------------------------------------------------------
+    FLUID_SYSTEM_FIELDS = (
+        "formation_water_salinity_ppm",
+        "oil_api",
+        "gor_scf_stb",
+        "gas_sg",
+    )
+
+    def get_fluid_systems(self, include_tops_systems: bool = True) -> pd.DataFrame:
+        """Returns fluid properties per pressure system.
+
+        Args:
+            include_tops_systems: When True, pressure system names used by any
+                well's formation tops but without a stored row are appended with
+                empty properties (not persisted), so existing projects show every
+                system without a data migration.
+        """
+        cols = ["name", *self.FLUID_SYSTEM_FIELDS]
+        rows = self.db_session.scalars(
+            select(ORMFluidSystem).filter_by(project_id=self.project_id)
+        ).all()
+        data = [
+            {"name": r.name, **{f: getattr(r, f) for f in self.FLUID_SYSTEM_FIELDS}}
+            for r in rows
+        ]
+        if include_tops_systems:
+            known = {str(d["name"]).strip().lower() for d in data}
+            tops_systems = self.db_session.scalars(
+                select(ORMFormationTop.pressure_system)
+                .join(ORMWell, ORMWell.well_id == ORMFormationTop.well_id)
+                .where(
+                    ORMWell.project_id == self.project_id,
+                    ORMFormationTop.pressure_system.is_not(None),
+                )
+                .distinct()
+            ).all()
+            for s in sorted({str(x).strip() for x in tops_systems if str(x).strip()}):
+                if s.lower() not in known:
+                    known.add(s.lower())
+                    data.append({"name": s, **dict.fromkeys(self.FLUID_SYSTEM_FIELDS)})
+        if not data:
+            return pd.DataFrame(columns=cols)
+        return (
+            pd.DataFrame(data, columns=cols)
+            .sort_values(by="name", key=lambda s: s.str.lower())
+            .reset_index(drop=True)
+        )
+
+    def add_fluid_systems(self, systems: List[Dict[str, Any]], replace: bool = False):
+        """Adds or updates fluid systems keyed by (case-insensitive) name.
+
+        Args:
+            systems: Dicts with ``name`` plus any of ``FLUID_SYSTEM_FIELDS``.
+            replace: If True, deletes all existing fluid systems for the project first.
+        """
+
+        def _opt_float(val: Any) -> Optional[float]:
+            if val is None or (isinstance(val, str) and not val.strip()):
+                return None
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return None
+            return f if np.isfinite(f) else None
+
+        parsed: Dict[str, Dict[str, Any]] = {}
+        for item in systems or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("pressure_system") or "").strip()
+            if not name or name.lower() in ("nan", "none", "null"):
+                continue
+            parsed[name.lower()] = {
+                "name": name,
+                **{f: _opt_float(item.get(f)) for f in self.FLUID_SYSTEM_FIELDS},
+            }
+
+        if replace:
+            self.db_session.query(ORMFluidSystem).filter_by(
+                project_id=self.project_id
+            ).delete(synchronize_session="fetch")
+            self.db_session.flush()
+            existing: Dict[str, ORMFluidSystem] = {}
+        else:
+            existing = {
+                str(r.name).strip().lower(): r
+                for r in self.db_session.scalars(
+                    select(ORMFluidSystem).filter_by(project_id=self.project_id)
+                ).all()
+            }
+
+        for key, vals in parsed.items():
+            row = existing.get(key)
+            if row is None:
+                self.db_session.add(
+                    ORMFluidSystem(
+                        project_id=self.project_id,
+                        name=vals["name"],
+                        **{f: vals[f] for f in self.FLUID_SYSTEM_FIELDS},
+                    )
+                )
+            else:
+                row.name = vals["name"]
+                for f in self.FLUID_SYSTEM_FIELDS:
+                    setattr(row, f, vals[f])
+        self.db_session.flush()
+
+    def delete_fluid_system(self, name: str) -> bool:
+        """Deletes a stored fluid system row by name. Returns True if a row existed."""
+        row = self.db_session.scalar(
+            select(ORMFluidSystem).filter_by(project_id=self.project_id, name=name)
+        )
+        if row is None:
+            return False
+        self.db_session.delete(row)
+        self.db_session.flush()
+        return True
+
     def get_well(self, well_name: str) -> "Well":
         """Retrieves a Well object for a specific well in the project.
 
@@ -888,6 +1011,7 @@ class Project(object):
             include_las=include_las,
             include_excel=include_excel,
             project_config=proj_cfg,
+            fluid_systems=self.get_fluid_systems(include_tops_systems=False),
         )
         if not output_zip_path:
             os.makedirs(self.output_path, exist_ok=True)

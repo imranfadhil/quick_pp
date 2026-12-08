@@ -2876,6 +2876,17 @@ async def get_cache_stats():
     }
 
 
+def _load_project_fluid_systems(project_id: int) -> Optional[pd.DataFrame]:
+    """Stored project-level fluid systems for handover export (None on failure)."""
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            return proj.get_fluid_systems(include_tops_systems=False)
+    except Exception as e:
+        logger.debug(f"Could not load fluid systems for project {project_id}: {e}")
+        return None
+
+
 def _collect_project_handover_bundles(
     project_id: int,
     well_names_filter: Optional[List[str]] = None,
@@ -3127,6 +3138,7 @@ def export_project_handover(
             include_las=include_las,
             include_excel=include_excel,
             project_config=proj_cfg,
+            fluid_systems=_load_project_fluid_systems(project_id),
         )
         filename = f"{_sanitize_name(bundle_title)}_Handover.zip"
         return ZipStreamingResponse(
@@ -3422,6 +3434,7 @@ def export_project_deliverables(
             include_excel=opts.include_excel,
             project_config=proj_cfg,
             options=opts,
+            fluid_systems=_load_project_fluid_systems(project_id),
         )
         profile = opts.normalized_profile()
         suffix = (
