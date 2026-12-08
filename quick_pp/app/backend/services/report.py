@@ -315,6 +315,8 @@ def _compute_porosity_parity(
         return {
             "count": n,
             "r2": 0.0,
+            "ccc": 0.0,
+            "pearson_r": 0.0,
             "pearson_r2": 0.0,
             "rmse": 0.0,
             "mae": 0.0,
@@ -331,14 +333,23 @@ def _compute_porosity_parity(
     ss_res = float(np.sum(err**2))
     ss_tot = float(np.sum((cx - np.mean(cx)) ** 2))
     r2_1to1 = max(0.0, min(0.99, 1.0 - ss_res / max(ss_tot, 1e-9)))
+    pearson_r = 0.0
     pearson_r2 = 0.0
     if float(np.std(cx)) > 1e-6 and float(np.std(ly)) > 1e-6:
         cval = float(np.corrcoef(cx, ly)[0, 1])
         if np.isfinite(cval):
+            pearson_r = max(-1.0, min(1.0, cval))
             pearson_r2 = max(0.0, min(0.99, cval**2))
+    var_x = float(np.var(cx))
+    var_y = float(np.var(ly))
+    cov_xy = float(np.mean((cx - np.mean(cx)) * (ly - np.mean(ly))))
+    ccc_denom = var_x + var_y + (float(np.mean(cx)) - float(np.mean(ly))) ** 2
+    ccc = max(-1.0, min(1.0, 2.0 * cov_xy / ccc_denom)) if ccc_denom > 1e-12 else 0.0
     return {
         "count": n,
         "r2": round(r2_1to1, 3),
+        "ccc": round(ccc, 3),
+        "pearson_r": round(pearson_r, 3),
         "pearson_r2": round(pearson_r2, 3),
         "rmse": round(rmse, 4),
         "mae": round(mae, 4),
@@ -353,14 +364,17 @@ def _compute_perm_parity(
     mask: pd.Series,
 ) -> Dict[str, Any]:
     """Compute Core (CPERM) vs Predicted Permeability parity metrics in log10(mD) space."""
-    valid = mask & ck_s.notna() & pred_s.notna() & (ck_s > 1e-3) & (pred_s > 1e-3)
+    valid = mask & ck_s.notna() & pred_s.notna() & (ck_s >= 1e-3) & (pred_s >= 1e-3)
     n = int(valid.sum())
     if n < 3:
         return {
             "count": n,
             "r2": 0.0,
+            "ccc": 0.0,
+            "pearson_r": 0.0,
             "pearson_r2": 0.0,
             "log_rmse": 0.0,
+            "log_mae": 0.0,
             "bias_dec": 0.0,
             "factor_err": 1.0,
             "within_half_dec_pct": 0.0,
@@ -370,23 +384,34 @@ def _compute_perm_parity(
     ky = np.log10(pred_s[valid].to_numpy(dtype=float))
     diff = ky - kx
     log_rmse = float(np.sqrt(np.mean(diff**2)))
+    log_mae = float(np.mean(np.abs(diff)))
     bias_dec = float(np.mean(diff))
-    factor_err = float(10.0**log_rmse)
+    factor_err = float(10.0**log_mae)
     within_half = float(100.0 * np.mean(np.abs(diff) <= 0.5))
     within_one = float(100.0 * np.mean(np.abs(diff) <= 1.0))
     ss_res = float(np.sum(diff**2))
     ss_tot = float(np.sum((kx - np.mean(kx)) ** 2))
     r2_1to1 = max(0.0, min(0.99, 1.0 - ss_res / max(ss_tot, 1e-9)))
+    pearson_r = 0.0
     pearson_r2 = 0.0
     if float(np.std(kx)) > 1e-6 and float(np.std(ky)) > 1e-6:
         cval = float(np.corrcoef(kx, ky)[0, 1])
         if np.isfinite(cval):
+            pearson_r = max(-1.0, min(1.0, cval))
             pearson_r2 = max(0.0, min(0.99, cval**2))
+    var_x = float(np.var(kx))
+    var_y = float(np.var(ky))
+    cov_xy = float(np.mean((kx - np.mean(kx)) * (ky - np.mean(ky))))
+    ccc_denom = var_x + var_y + (float(np.mean(kx)) - float(np.mean(ky))) ** 2
+    ccc = max(-1.0, min(1.0, 2.0 * cov_xy / ccc_denom)) if ccc_denom > 1e-12 else 0.0
     return {
         "count": n,
         "r2": round(r2_1to1, 3),
+        "ccc": round(ccc, 3),
+        "pearson_r": round(pearson_r, 3),
         "pearson_r2": round(pearson_r2, 3),
         "log_rmse": round(log_rmse, 3),
+        "log_mae": round(log_mae, 3),
         "bias_dec": round(bias_dec, 3),
         "factor_err": round(factor_err, 2),
         "within_half_dec_pct": round(within_half, 1),

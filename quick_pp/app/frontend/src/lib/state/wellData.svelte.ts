@@ -14,6 +14,17 @@ import {
 } from '$lib/utils/spliceIntervals';
 import { resolveTopKeysForWell } from '$lib/utils/zoneFilter';
 import {
+	classifySampleFlag,
+	resolveSampleFlags,
+	type SampleFlagKind
+} from '$lib/utils/crossplotFlags';
+import {
+	computePermParityStats,
+	computePoroParityStats,
+	PERM_LOG_FLOOR_MD,
+	sampleLogCurveAtDepth
+} from '$lib/utils/coreParityMetrics';
+import {
 	clone,
 	extractWellManualOverrides,
 	isParamModuleKey,
@@ -1100,9 +1111,16 @@ class WellDataState {
 		const cporeArr = this.cporeCurve;
 		const cpermArr = this.cpermCurve;
 		const vcoalArr = this.vcoalCurve;
+		const sampleFlags = resolveSampleFlags(this.curves, workbench.lithoParams);
 		const sortedTops = [...this.tops].sort((a, b) => a.depth - b.depth);
 		const indices = this.visibleIndices;
 		const visibleSet = new Set(indices);
+
+		const flagAtIdx = (idx: number): SampleFlagKind => {
+			if (Number.isFinite(vcoalArr[idx]) && vcoalArr[idx] >= 0.5) return 'coal';
+			return classifySampleFlag(sampleFlags, idx);
+		};
+		const isFlaggedAt = (idx: number): boolean => flagAtIdx(idx) !== 'normal';
 
 		const resolveZone = (idx: number, d: number): string => {
 			const zCol = this.zonesColumn[idx];
@@ -1131,6 +1149,8 @@ class WellDataState {
 			OVERBURDEN_CORRECTED: boolean;
 			SAMPLE: string;
 			ZONE: string;
+			FLAG: SampleFlagKind;
+			BELOW_PERM_FLOOR: boolean;
 			CPORE: number | null;
 			PHIE: number | null;
 			ERR_PHIE: number | null;
@@ -1156,21 +1176,31 @@ class WellDataState {
 			sampleName: string,
 			cp: number | null,
 			ck: number | null,
-			overburdenCorrected: boolean
+			overburdenCorrected: boolean,
+			sampled?: { phie: number | null; phit: number | null; perm: number | null }
 		) => {
 			const phieVal =
-				typeof phieArr[idx] === 'number' &&
-				Number.isFinite(phieArr[idx]) &&
-				phieArr[idx] >= 0
-					? phieArr[idx]
-					: null;
+				sampled !== undefined
+					? sampled.phie
+					: typeof phieArr[idx] === 'number' &&
+						  Number.isFinite(phieArr[idx]) &&
+						  phieArr[idx] >= 0
+						? phieArr[idx]
+						: null;
 			const phitVal =
-				typeof phitArr[idx] === 'number' &&
-				Number.isFinite(phitArr[idx]) &&
-				phitArr[idx] >= 0
-					? phitArr[idx]
-					: null;
-			const permVal = normPerm(permArr[idx]);
+				sampled !== undefined
+					? sampled.phit
+					: typeof phitArr[idx] === 'number' &&
+						  Number.isFinite(phitArr[idx]) &&
+						  phitArr[idx] >= 0
+						? phitArr[idx]
+						: null;
+			const permVal = sampled !== undefined ? sampled.perm : normPerm(permArr[idx]);
+			const flag = flagAtIdx(idx);
+			const belowPermFloor =
+				ck !== null &&
+				permVal !== null &&
+				(ck < PERM_LOG_FLOOR_MD || permVal < PERM_LOG_FLOOR_MD);
 
 			const errPhie = cp !== null && phieVal !== null ? phieVal - cp : null;
 			const absErrPhie = errPhie !== null ? Math.abs(errPhie) : null;
@@ -1197,6 +1227,8 @@ class WellDataState {
 				OVERBURDEN_CORRECTED: overburdenCorrected,
 				SAMPLE: sampleName,
 				ZONE: resolveZone(idx, plugDepth),
+				FLAG: flag,
+				BELOW_PERM_FLOOR: belowPermFloor,
 				CPORE: cp,
 				PHIE: phieVal,
 				ERR_PHIE: errPhie,
@@ -1219,7 +1251,7 @@ class WellDataState {
 		const cfgOverburden = Boolean(this.config?.core_corrected);
 
 		// Prefer discrete coreSamples as the SSOT when present (exact depth-matched &
-		// overburden-corrected plug records, avoiding stale log-grid CPORE overrides).
+		// overburden-corrected plug records, linearly interpolated to exact plug depth).
 		if (this.coreSamples.length > 0 && dept.length > 0) {
 			const sortedPlugs = this.coreSamples
 				.map((s, sIdx) => ({ s, sIdx, sd: Number(s.depth ?? s.DEPTH) }))
@@ -1231,20 +1263,27 @@ class WellDataState {
 				const sk = normPerm(Number(s.permeability ?? s.CPERM ?? s.perm));
 				if (sp === null && sk === null) continue;
 
-				// O(log N) binary search for closest log depth index on dept (within 0.5 m)
-				let lo = 0;
-				let hi = dept.length - 1;
-				while (lo < hi) {
-					const mid = (lo + hi) >> 1;
-					if (dept[mid] < sd) lo = mid + 1;
-					else hi = mid;
-				}
-				if (lo > 0 && Math.abs(dept[lo - 1] - sd) < Math.abs(dept[lo] - sd)) {
-					lo = lo - 1;
-				}
-				const bestIdx = Math.abs(dept[lo] - sd) <= 0.5 ? lo : -1;
+				const phieSample = sampleLogCurveAtDepth(dept, phieArr, sd, {
+					toleranceM: 0.5,
+					mode: 'linear',
+					isExcludedAt: isFlaggedAt,
+					minValue: 0
+				});
+				const bestIdx = phieSample.nearestIdx;
 				if (bestIdx < 0 || !visibleSet.has(bestIdx)) continue;
-				if (Number.isFinite(vcoalArr[bestIdx]) && vcoalArr[bestIdx] >= 0.5) continue;
+				if (flagAtIdx(bestIdx) === 'coal') continue;
+
+				const phitSample = sampleLogCurveAtDepth(dept, phitArr, sd, {
+					toleranceM: 0.5,
+					mode: 'linear',
+					isExcludedAt: isFlaggedAt,
+					minValue: 0
+				});
+				const permSample = sampleLogCurveAtDepth(dept, permArr, sd, {
+					toleranceM: 0.5,
+					mode: 'log10',
+					isExcludedAt: isFlaggedAt
+				});
 
 				const rawD = Number.isFinite(Number(s.raw_depth)) ? Number(s.raw_depth) : sd;
 				const obCorr = Boolean(
@@ -1260,7 +1299,12 @@ class WellDataState {
 					String(s.sample_name ?? s.Sample ?? `Plug-${sIdx + 1}`),
 					sp,
 					sk,
-					obCorr
+					obCorr,
+					{
+						phie: phieSample.value,
+						phit: phitSample.value,
+						perm: permSample.value
+					}
 				);
 			}
 		} else {
@@ -1268,7 +1312,7 @@ class WellDataState {
 			for (const idx of indices) {
 				const d = dept[idx];
 				if (!Number.isFinite(d)) continue;
-				if (Number.isFinite(vcoalArr[idx]) && vcoalArr[idx] >= 0.5) continue;
+				if (flagAtIdx(idx) === 'coal') continue;
 
 				const cp = normPoro(cporeArr[idx]);
 				const ck = normPerm(cpermArr[idx]);
@@ -1286,163 +1330,36 @@ class WellDataState {
 			}
 		}
 
-		// Compute Porosity (PHIE vs CPORE and PHIT vs CPORE) error stats
-		const computePoroStats = (curve: 'PHIE' | 'PHIT') => {
-			const valKey = curve === 'PHIE' ? 'PHIE' : 'PHIT';
-			const errKey = curve === 'PHIE' ? 'ERR_PHIE' : 'ERR_PHIT';
-			const relKey = curve === 'PHIE' ? 'REL_ERR_PHIE' : 'REL_ERR_PHIT';
-			const poroRows = rows.filter(
-				(r) => r.CPORE !== null && r[valKey] !== null && r[errKey] !== null
-			);
-			const stats = {
-				curve,
-				count: poroRows.length,
-				rmse: null as number | null,
-				mae: null as number | null,
-				bias: null as number | null,
-				mape: null as number | null,
-				r2: null as number | null,
-				pearson_r: null as number | null,
-				within_2pu_pct: null as number | null,
-				slope: 1.0,
-				intercept: 0.0
-			};
-			if (poroRows.length > 0) {
-				const n = poroRows.length;
-				const diffs = poroRows.map((r) => r[errKey]!);
-				const cpores = poroRows.map((r) => r.CPORE!);
-				const phis = poroRows.map((r) => r[valKey]!);
-				const sqSum = diffs.reduce((acc, v) => acc + v * v, 0);
-				const absSum = diffs.reduce((acc, v) => acc + Math.abs(v), 0);
-				const biasSum = diffs.reduce((acc, v) => acc + v, 0);
-				const mapeVals = poroRows
-					.map((r) => (r[relKey] !== null ? Math.abs(r[relKey]!) : null))
-					.filter((v): v is number => v !== null);
-				const within2pu = diffs.filter((d) => Math.abs(d) <= 0.02).length;
-
-				stats.rmse = Number(Math.sqrt(sqSum / n).toFixed(4));
-				stats.mae = Number((absSum / n).toFixed(4));
-				stats.bias = Number((biasSum / n).toFixed(4));
-				stats.mape =
-					mapeVals.length > 0
-						? Number((mapeVals.reduce((a, b) => a + b, 0) / mapeVals.length).toFixed(1))
-						: null;
-				stats.within_2pu_pct = Number(((within2pu / n) * 100).toFixed(1));
-
-				if (n > 1) {
-					const meanX = cpores.reduce((a, b) => a + b, 0) / n;
-					const meanY = phis.reduce((a, b) => a + b, 0) / n;
-					const ssTot = cpores.reduce((acc, x) => acc + Math.pow(x - meanX, 2), 0);
-					if (ssTot > 1e-12) {
-						stats.r2 = Number((1 - sqSum / ssTot).toFixed(3));
-					}
-					let cov = 0;
-					let varX = 0;
-					let varY = 0;
-					for (let i = 0; i < n; i++) {
-						const dx = cpores[i] - meanX;
-						const dy = phis[i] - meanY;
-						cov += dx * dy;
-						varX += dx * dx;
-						varY += dy * dy;
-					}
-					if (varX > 1e-12) {
-						stats.slope = cov / varX;
-						stats.intercept = meanY - stats.slope * meanX;
-					}
-					if (varX > 1e-12 && varY > 1e-12) {
-						stats.pearson_r = Number((cov / Math.sqrt(varX * varY)).toFixed(3));
-					}
-				}
-			}
-			return stats;
-		};
-
-		const poroPhie = computePoroStats('PHIE');
-		const poroPhit = computePoroStats('PHIT');
+		// Compute Porosity (PHIE vs CPORE and PHIT vs CPORE) parity stats (excluding badhole/coal)
+		const poroPhie = computePoroParityStats(
+			rows
+				.filter((r) => r.CPORE !== null && r.PHIE !== null)
+				.map((r) => ({ core: r.CPORE!, pred: r.PHIE!, flagged: r.FLAG !== 'normal' })),
+			'PHIE'
+		);
+		const poroPhit = computePoroParityStats(
+			rows
+				.filter((r) => r.CPORE !== null && r.PHIT !== null)
+				.map((r) => ({ core: r.CPORE!, pred: r.PHIT!, flagged: r.FLAG !== 'normal' })),
+			'PHIT'
+		);
 		let activePoroCurve: 'PHIE' | 'PHIT' = workbench.corePoroCurve;
 		let poroFallbackUsed = false;
-		if (activePoroCurve === 'PHIE' && poroPhie.count === 0 && poroPhit.count > 0) {
+		if (activePoroCurve === 'PHIE' && poroPhie.totalCount === 0 && poroPhit.totalCount > 0) {
 			activePoroCurve = 'PHIT';
 			poroFallbackUsed = true;
-		} else if (activePoroCurve === 'PHIT' && poroPhit.count === 0 && poroPhie.count > 0) {
+		} else if (activePoroCurve === 'PHIT' && poroPhit.totalCount === 0 && poroPhie.totalCount > 0) {
 			activePoroCurve = 'PHIE';
 			poroFallbackUsed = true;
 		}
 		const poroStats = activePoroCurve === 'PHIE' ? poroPhie : poroPhit;
 
-		// Compute Permeability (PERM vs CPERM) error stats
-		const permRows = rows.filter(
-			(r) => r.CPERM !== null && r.PERM !== null && r.LOG10_ERR_PERM !== null
+		// Compute Permeability (PERM vs CPERM) parity stats (excluding badhole/coal and <0.001 mD floor)
+		const permStats = computePermParityStats(
+			rows
+				.filter((r) => r.CPERM !== null && r.PERM !== null)
+				.map((r) => ({ core: r.CPERM!, pred: r.PERM!, flagged: r.FLAG !== 'normal' }))
 		);
-		const permStats = {
-			count: permRows.length,
-			log10_rmse: null as number | null,
-			log10_mae: null as number | null,
-			log10_bias: null as number | null,
-			factor_error: null as number | null,
-			linear_rmse: null as number | null,
-			linear_mae: null as number | null,
-			r2: null as number | null,
-			pearson_r: null as number | null,
-			within_half_dec_pct: null as number | null,
-			within_one_dec_pct: null as number | null,
-			slope: 1.0,
-			intercept: 0.0
-		};
-		if (permRows.length > 0) {
-			const n = permRows.length;
-			const logDiffs = permRows.map((r) => r.LOG10_ERR_PERM!);
-			const linDiffs = permRows.map((r) => r.ERR_PERM!);
-			const logX = permRows.map((r) => Math.log10(r.CPERM!));
-			const logY = permRows.map((r) => Math.log10(r.PERM!));
-
-			const logSqSum = logDiffs.reduce((acc, v) => acc + v * v, 0);
-			const logAbsSum = logDiffs.reduce((acc, v) => acc + Math.abs(v), 0);
-			const logBiasSum = logDiffs.reduce((acc, v) => acc + v, 0);
-			const linSqSum = linDiffs.reduce((acc, v) => acc + v * v, 0);
-			const linAbsSum = linDiffs.reduce((acc, v) => acc + Math.abs(v), 0);
-
-			const maeDec = logAbsSum / n;
-			permStats.log10_rmse = Number(Math.sqrt(logSqSum / n).toFixed(3));
-			permStats.log10_mae = Number(maeDec.toFixed(3));
-			permStats.log10_bias = Number((logBiasSum / n).toFixed(3));
-			permStats.factor_error = Number(Math.pow(10, maeDec).toFixed(2));
-			permStats.linear_rmse = Number(Math.sqrt(linSqSum / n).toFixed(2));
-			permStats.linear_mae = Number((linAbsSum / n).toFixed(2));
-			permStats.within_half_dec_pct = Number(
-				((logDiffs.filter((d) => Math.abs(d) <= 0.5).length / n) * 100).toFixed(1)
-			);
-			permStats.within_one_dec_pct = Number(
-				((logDiffs.filter((d) => Math.abs(d) <= 1.0).length / n) * 100).toFixed(1)
-			);
-
-			if (n > 1) {
-				const meanX = logX.reduce((a, b) => a + b, 0) / n;
-				const meanY = logY.reduce((a, b) => a + b, 0) / n;
-				const ssTot = logX.reduce((acc, x) => acc + Math.pow(x - meanX, 2), 0);
-				if (ssTot > 1e-12) {
-					permStats.r2 = Number((1 - logSqSum / ssTot).toFixed(3));
-				}
-				let cov = 0;
-				let varX = 0;
-				let varY = 0;
-				for (let i = 0; i < n; i++) {
-					const dx = logX[i] - meanX;
-					const dy = logY[i] - meanY;
-					cov += dx * dy;
-					varX += dx * dx;
-					varY += dy * dy;
-				}
-				if (varX > 1e-12) {
-					permStats.slope = cov / varX;
-					permStats.intercept = meanY - permStats.slope * meanX;
-				}
-				if (varX > 1e-12 && varY > 1e-12) {
-					permStats.pearson_r = Number((cov / Math.sqrt(varX * varY)).toFixed(3));
-				}
-			}
-		}
 
 		return {
 			rows,
@@ -1451,8 +1368,8 @@ class WellDataState {
 			poroPhit,
 			activePoroCurve,
 			poroFallbackUsed,
-			hasPhie: poroPhie.count > 0,
-			hasPhit: poroPhit.count > 0,
+			hasPhie: poroPhie.totalCount > 0,
+			hasPhit: poroPhit.totalCount > 0,
 			perm: permStats
 		};
 	});

@@ -4,6 +4,7 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { gammaEndpoints, gammaLabel, selectedGamma, setGammaEndpoints } from '$lib/utils/lithology';
+	import { gradeR2Parity, metricToneClass } from '$lib/utils/coreParityMetrics';
 
 	interface Props {
 		compact?: boolean;
@@ -290,7 +291,7 @@
 				Bias: <strong class="text-[var(--text-primary)]">{wellData.vshComparison.active.bias !== null && wellData.vshComparison.active.bias >= 0 ? '+' : ''}{fmtNum(wellData.vshComparison.active.bias, 3)}</strong>
 			</span>
 			<span>
-				R²: <strong class="text-emerald-700">{fmtNum(wellData.vshComparison.active.r2, 3)}</strong>
+				R²₁:₁: <strong class={metricToneClass(gradeR2Parity(wellData.vshComparison.active.r2))}>{fmtNum(wellData.vshComparison.active.r2, 3)}</strong>
 			</span>
 		</div>
 

@@ -82,6 +82,25 @@
 	import { buildTempPressurePlot } from '$lib/utils/tempPressureProfile';
 	import { gammaEndpoints, gammaLabel } from '$lib/utils/lithology';
 	import {
+		buildPermStatsTooltip,
+		buildPoroStatsTooltip,
+		computePermAxisExponents,
+		computePermParityStats,
+		computePoroAxisRange,
+		gradeCcc,
+		gradePearsonR,
+		gradePermFactor,
+		gradePermLogBias,
+		gradePermLogRmse,
+		gradePoroBias,
+		gradePoroRmse,
+		gradeR2Parity,
+		gradeWithin2Pu,
+		gradeWithinHalfDec,
+		gradeWithinOneDec,
+		metricToneClass
+	} from '$lib/utils/coreParityMetrics';
+	import {
 		normalizedScalSaturation,
 		poreThroatDistribution,
 		resolvePlugLabAndResPc
@@ -141,6 +160,7 @@
 	// Drives the fluid endpoints (DT_fluid, rho_fluid) used to auto-calculate M and N.
 	let mnMudType = $state<'fresh' | 'salt'>('fresh');
 	let showCoreShiftDrawer = $state<boolean>(false);
+	let corePoroZoom = $state<boolean>(false);
 	let showVshCalibDrawer = $state<boolean>(false);
 	let emptyPlotMessage = $state<string | null>(null);
 
@@ -452,56 +472,31 @@
 			allY.push(kPred);
 		}
 
-		let fitSlope: number | null = null;
-		let fitIntercept: number | null = null;
-		let r2: number | null = null;
-		let rmse: number | null = null;
-		let bias: number | null = null;
-		let withinHalfPct: number | null = null;
-		if (allX.length >= 2) {
-			const lx = allX.map((v) => Math.log10(v));
-			const ly = allY.map((v) => Math.log10(v));
-			const n = lx.length;
-			const mx = lx.reduce((a, b) => a + b, 0) / n;
-			const my = ly.reduce((a, b) => a + b, 0) / n;
-			let sxx = 0;
-			let sxy = 0;
-			for (let i = 0; i < n; i++) {
-				sxx += (lx[i] - mx) ** 2;
-				sxy += (lx[i] - mx) * (ly[i] - my);
-			}
-			if (sxx > 1e-12) {
-				fitSlope = sxy / sxx;
-				fitIntercept = my - fitSlope * mx;
-				let ssRes = 0;
-				let ssTot = 0;
-				let sumErr = 0;
-				let within = 0;
-				for (let i = 0; i < n; i++) {
-					const pred = fitSlope * lx[i] + fitIntercept;
-					ssRes += (ly[i] - pred) ** 2;
-					ssTot += (ly[i] - my) ** 2;
-					sumErr += ly[i] - lx[i];
-					if (Math.abs(ly[i] - lx[i]) <= 0.5) within++;
-				}
-				r2 = ssTot > 1e-12 ? 1 - ssRes / ssTot : 0;
-				rmse = Math.sqrt(ssRes / n);
-				bias = sumErr / n;
-				withinHalfPct = (within / n) * 100;
-			}
-		}
+		const stats = computePermParityStats(
+			allX.map((core, i) => ({ core, pred: allY[i] }))
+		);
+		const fitSlope = stats.count >= 2 ? stats.slope : null;
+		const fitIntercept = stats.count >= 2 ? stats.intercept : null;
 
 		return {
 			grouped,
+			allX,
+			allY,
 			permLbl,
 			predLbl,
 			fitSlope,
 			fitIntercept,
-			r2,
-			rmse,
-			bias,
-			withinHalfPct,
-			count: allX.length
+			stats,
+			r2: stats.r2,
+			ccc: stats.ccc,
+			pearsonR: stats.pearson_r,
+			rmse: stats.log10_rmse,
+			mae: stats.log10_mae,
+			bias: stats.log10_bias,
+			factorError: stats.factor_error,
+			withinHalfPct: stats.within_half_dec_pct,
+			withinOnePct: stats.within_one_dec_pct,
+			count: stats.count
 		};
 	}
 
@@ -2746,8 +2741,10 @@
 
 		if (effectiveMode === 'perm-parity') {
 			const parity = computePermParity();
-			const minExp = -2;
-			const maxExp = 4.5;
+			const [minExp, maxExp] = computePermAxisExponents(
+				parity?.allX ?? [],
+				parity?.allY ?? []
+			);
 			const minVal = Math.pow(10, minExp);
 			const maxVal = Math.pow(10, maxExp);
 			const permLbl = parity?.permLbl ?? 'CPERM';
@@ -2839,6 +2836,15 @@
 			baseLayout.yaxis.title = { text: `Transformed Permeability — ${predLbl} (mD)` };
 			baseLayout.yaxis.type = 'log';
 			baseLayout.yaxis.range = [minExp, maxExp];
+			baseLayout.margin = { l: 54, r: 16, t: 24, b: 82 };
+			baseLayout.legend = {
+				orientation: 'h',
+				x: 0,
+				y: -0.2,
+				xanchor: 'left',
+				yanchor: 'top',
+				font: { family: 'Inter', size: 10, color: '#334155' }
+			};
 			return { traces, layout: baseLayout };
 		}
 
@@ -9744,11 +9750,11 @@
 			};
 
 			const buildPoroParityTraces = (xAxis: string, yAxis: string) => {
-				const maxP = Math.max(
-					0.35,
-					...poroRows.map((r) => Math.max(r.CPORE ?? 0, getPhi(r) ?? 0))
+				const [minP, maxP] = computePoroAxisRange(
+					poroRows.map((r) => r.CPORE!),
+					poroRows.map((r) => getPhi(r)!),
+					corePoroZoom
 				);
-				const lim = Number(Math.min(0.5, maxP * 1.1).toFixed(2));
 
 				const stemX: (number | null)[] = [];
 				const stemY: (number | null)[] = [];
@@ -9775,8 +9781,8 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: '1:1 Parity',
-					x: [0, lim],
-					y: [0, lim],
+					x: [minP, maxP],
+					y: [minP, maxP],
 					xaxis: xAxis,
 					yaxis: yAxis,
 					line: { color: '#0F172A', width: 1.6 }
@@ -9785,22 +9791,22 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: '±0.02 v/v (±2 p.u.)',
-					x: [0, lim, null, 0, lim],
-					y: [0.02, lim + 0.02, null, -0.02, lim - 0.02],
+					x: [minP, maxP, null, minP, maxP],
+					y: [minP + 0.02, maxP + 0.02, null, minP - 0.02, maxP - 0.02],
 					xaxis: xAxis,
 					yaxis: yAxis,
 					line: { color: '#94A3B8', width: 1.1, dash: 'dash' },
 					hoverinfo: 'skip'
 				});
 
-				if (poroRows.length > 1) {
-					const fitY0 = cc.poro.intercept;
-					const fitY1 = cc.poro.slope * lim + cc.poro.intercept;
+				if (cc.poro.count > 1) {
+					const fitY0 = cc.poro.slope * minP + cc.poro.intercept;
+					const fitY1 = cc.poro.slope * maxP + cc.poro.intercept;
 					traces.push({
 						type: 'scatter',
 						mode: 'lines',
 						name: `Φ Fit (${cc.poro.slope.toFixed(2)}x${cc.poro.intercept >= 0 ? '+' : ''}${cc.poro.intercept.toFixed(3)})`,
-						x: [0, lim],
+						x: [minP, maxP],
 						y: [fitY0, fitY1],
 						xaxis: xAxis,
 						yaxis: yAxis,
@@ -9846,12 +9852,14 @@
 					yAxis
 				);
 
-				return lim;
+				return [minP, maxP] as const;
 			};
 
 			const buildPermParityTraces = (xAxis: string, yAxis: string) => {
-				const minExp = -2;
-				const maxExp = 4.5;
+				const [minExp, maxExp] = computePermAxisExponents(
+					permRows.map((r) => r.CPERM!),
+					permRows.map((r) => r.PERM!)
+				);
 				const minVal = Math.pow(10, minExp);
 				const maxVal = Math.pow(10, maxExp);
 
@@ -9917,7 +9925,7 @@
 					hoverinfo: 'skip'
 				});
 
-				if (permRows.length > 1) {
+				if (cc.perm.count > 1) {
 					const y0 = Math.pow(10, cc.perm.slope * minExp + cc.perm.intercept);
 					const y1 = Math.pow(10, cc.perm.slope * maxExp + cc.perm.intercept);
 					traces.push({
@@ -10134,14 +10142,14 @@
 			};
 
 			if (subView === 'dual') {
-				const poroLim = buildPoroParityTraces('x', 'y');
+				const [poroMin, poroMax] = buildPoroParityTraces('x', 'y');
 				const [minExp, maxExp] = buildPermParityTraces('x2', 'y2');
 
 				baseLayout.xaxis.domain = [0, 0.45];
 				baseLayout.xaxis.title = { text: 'Core Porosity CPORE (v/v)' };
-				baseLayout.xaxis.range = [0, poroLim];
+				baseLayout.xaxis.range = [poroMin, poroMax];
 				baseLayout.yaxis.title = { text: `Estimated ${activePoro} (v/v)` };
-				baseLayout.yaxis.range = [0, poroLim];
+				baseLayout.yaxis.range = [poroMin, poroMax];
 
 				baseLayout.xaxis2 = {
 					...baseLayout.xaxis,
@@ -10159,15 +10167,15 @@
 					title: { text: 'Estimated PERM (mD)' }
 				};
 			} else if (subView === 'poro') {
-				const poroLim = buildPoroParityTraces('x', 'y');
+				const [poroMin, poroMax] = buildPoroParityTraces('x', 'y');
 				buildPoroDepthErrorTraces('x2', 'y2');
 
 				baseLayout.dragmode = 'pan';
 				baseLayout.xaxis.domain = [0, 0.48];
 				baseLayout.xaxis.title = { text: 'Core Porosity CPORE (v/v)' };
-				baseLayout.xaxis.range = [0, poroLim];
+				baseLayout.xaxis.range = [poroMin, poroMax];
 				baseLayout.yaxis.title = { text: `Estimated ${activePoro} (v/v)` };
-				baseLayout.yaxis.range = [0, poroLim];
+				baseLayout.yaxis.range = [poroMin, poroMax];
 
 				baseLayout.xaxis2 = {
 					...baseLayout.xaxis,
@@ -10250,6 +10258,17 @@
 					title: { text: `Depth (${dUnit})` }
 				};
 			}
+
+			// Keep legend cleanly below subplots so it never overlaps Plotly's top-right modebar
+			baseLayout.margin = { l: 54, r: 16, t: 24, b: 82 };
+			baseLayout.legend = {
+				orientation: 'h',
+				x: 0,
+				y: -0.2,
+				xanchor: 'left',
+				yanchor: 'top',
+				font: { family: 'Inter', size: 10, color: '#334155' }
+			};
 
 			return { traces, layout: baseLayout };
 		}
@@ -11833,6 +11852,7 @@
 			void wellData.coreComparison;
 			void workbench.coreQcView;
 			void workbench.corePoroCurve;
+			void corePoroZoom;
 		} else if (mode === 'perm-parity') {
 			void projectData.permTransformResult;
 			void projectData.permTransformResult?.perm_pred;
@@ -12504,6 +12524,8 @@
 				visibleLegendTraces > 5 &&
 				!hasTraceColorbar &&
 				!isCloudQcPlot &&
+				mode !== 'core-qc' &&
+				mode !== 'perm-parity' &&
 				mode !== 'sw-comparison' &&
 				mode !== 'depth-alignment-qc' &&
 				mode !== 'env-corr-qc' &&
@@ -13451,6 +13473,18 @@
 						{vLbl}
 					</button>
 				{/each}
+				{#if workbench.coreQcView === 'dual' || workbench.coreQcView === 'poro'}
+					<button
+						type="button"
+						title="Zoom porosity parity axes tightly to the core plug range (vs. full 0–0.40 scale)"
+						onclick={() => (corePoroZoom = !corePoroZoom)}
+						class="h-5 shrink-0 rounded-xs border px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors {corePoroZoom
+							? 'border-blue-600 bg-blue-50 font-semibold text-blue-700'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					>
+						{corePoroZoom ? 'Φ Zoom' : 'Φ Full'}
+					</button>
+				{/if}
 				<button
 					type="button"
 					title="Open Core Depth Shift, Stretch/Compress & Tie-Point matcher"
@@ -14594,57 +14628,125 @@
 
 	{#if effectiveMode === 'core-qc'}
 		{@const cc = wellData.coreComparison}
+		{@const poroTip = buildPoroStatsTooltip(cc.poro)}
+		{@const permTip = buildPermStatsTooltip(cc.perm)}
+		{@const permExclTotal = cc.perm.excludedCount + cc.perm.belowFloorCount}
 		<div
 			class="grid shrink-0 grid-cols-2 gap-2 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
 		>
 			<div
+				title={poroTip}
 				class="flex flex-wrap items-center justify-between gap-x-2 rounded-xs border border-[var(--border-hairline)] bg-white px-2 py-0.5"
 			>
 				<span class="font-semibold text-slate-800">
-					{cc.activePoroCurve} × CPORE <span class="mono-num text-[var(--text-muted)]"
-						>(n={cc.poro.count})</span
+					{cc.activePoroCurve} × CPORE
+					<span class="mono-num text-[var(--text-muted)]"
+						>(n={cc.poro.count}{#if cc.poro.excludedCount > 0}·{cc.poro.excludedCount} excl{/if})</span
 					>
 					{#if cc.poroFallbackUsed}
 						<span class="ml-1 text-[9px] font-normal text-amber-700">(fallback)</span>
 					{/if}
+					{#if cc.poro.narrow_range}
+						<span
+							class="ml-1 rounded-xs bg-amber-50 px-1 text-[9px] font-medium text-amber-800"
+							title={`Core porosity spread is narrow (σ=${fmtNum(cc.poro.std_core, 4)} v/v); prioritize RMSE, Bias, ±2 p.u., and CCC over 1:1 R².`}
+							>narrow σ</span
+						>
+					{/if}
 				</span>
-				<div class="mono-num flex items-center gap-2 text-[10px]">
-					<span>RMSE: <strong>{fmtNum(cc.poro.rmse, 4)}</strong></span>
+				<div class="mono-num flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px]">
+					<span
+						>RMSE: <strong class={metricToneClass(gradePoroRmse(cc.poro.rmse))}
+							>{fmtNum(cc.poro.rmse, 4)}</strong
+						></span
+					>
 					<span>MAE: <strong>{fmtNum(cc.poro.mae, 4)}</strong></span>
 					<span>
-						Bias: <strong
-							class={cc.poro.bias !== null && Math.abs(cc.poro.bias) > 0.015
-								? 'text-amber-700'
-								: 'text-slate-900'}
-						>
+						Bias: <strong class={metricToneClass(gradePoroBias(cc.poro.bias))}>
 							{cc.poro.bias !== null && cc.poro.bias >= 0 ? '+' : ''}{fmtNum(
 								cc.poro.bias,
 								4
 							)}
 						</strong>
 					</span>
-					<span>±2 p.u.: <strong>{fmtNum(cc.poro.within_2pu_pct, 0)}%</strong></span>
 					<span
-						>R²: <strong class="text-emerald-700">{fmtNum(cc.poro.r2, 3)}</strong></span
+						>±2 p.u.: <strong class={metricToneClass(gradeWithin2Pu(cc.poro.within_2pu_pct))}
+							>{fmtNum(cc.poro.within_2pu_pct, 0)}%</strong
+						></span
+					>
+					<span
+						title={`Lin's Concordance Correlation Coefficient (CCC) combines correlation and bias/scale agreement in [-1, 1]. 1:1 R²=${fmtNum(cc.poro.r2, 3)}.`}
+						>CCC: <strong class={metricToneClass(gradeCcc(cc.poro.ccc))}
+							>{fmtNum(cc.poro.ccc, 3)}</strong
+						></span
+					>
+					<span
+						title={`Pearson linear correlation r (r²=${fmtNum(cc.poro.pearson_r2, 3)}).`}
+						>r: <strong class={metricToneClass(gradePearsonR(cc.poro.pearson_r))}
+							>{fmtNum(cc.poro.pearson_r, 3)}</strong
+						></span
 					>
 				</div>
 			</div>
 			<div
+				title={permTip}
 				class="flex flex-wrap items-center justify-between gap-x-2 rounded-xs border border-[var(--border-hairline)] bg-white px-2 py-0.5"
 			>
 				<span class="font-semibold text-slate-800">
-					PERM × CPERM <span class="mono-num text-[var(--text-muted)]"
-						>(n={cc.perm.count})</span
+					PERM × CPERM
+					<span class="mono-num text-[var(--text-muted)]"
+						>(n={cc.perm.count}{#if permExclTotal > 0}·{permExclTotal} excl{/if})</span
 					>
+					{#if cc.perm.narrow_range}
+						<span
+							class="ml-1 rounded-xs bg-amber-50 px-1 text-[9px] font-medium text-amber-800"
+							title={`Core perm spread is narrow (σ=${fmtNum(cc.perm.std_log10_core, 3)} dec); prioritize log₁₀ RMSE, Bias, ±0.5/±1 dec, and CCC.`}
+							>narrow σ</span
+						>
+					{/if}
 				</span>
-				<div class="mono-num flex items-center gap-2 text-[10px]">
-					<span>log₁₀ RMSE: <strong>{fmtNum(cc.perm.log10_rmse, 3)}</strong></span>
-					<span>log₁₀ MAE: <strong>{fmtNum(cc.perm.log10_mae, 3)}</strong></span>
-					<span>Factor: <strong>{fmtNum(cc.perm.factor_error, 2)}×</strong></span>
-					<span>±0.5 dec: <strong>{fmtNum(cc.perm.within_half_dec_pct, 0)}%</strong></span
+				<div class="mono-num flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px]">
+					<span
+						>log₁₀ RMSE: <strong class={metricToneClass(gradePermLogRmse(cc.perm.log10_rmse))}
+							>{fmtNum(cc.perm.log10_rmse, 3)}</strong
+						></span
 					>
 					<span
-						>R²: <strong class="text-emerald-700">{fmtNum(cc.perm.r2, 3)}</strong></span
+						title={`Mean log₁₀(PERM/CPERM) bias in decades (geometric ratio ${fmtNum(cc.perm.bias_factor, 2)}×).`}
+					>
+						Bias: <strong class={metricToneClass(gradePermLogBias(cc.perm.log10_bias))}>
+							{cc.perm.log10_bias !== null && cc.perm.log10_bias >= 0 ? '+' : ''}{fmtNum(
+								cc.perm.log10_bias,
+								2
+							)}
+						</strong>
+					</span>
+					<span
+						title={`Geometric mean error factor = 10^(log₁₀ MAE), where log₁₀ MAE=${fmtNum(cc.perm.log10_mae, 3)} dec.`}
+						>Factor: <strong class={metricToneClass(gradePermFactor(cc.perm.factor_error))}
+							>{fmtNum(cc.perm.factor_error, 2)}×</strong
+						></span
+					>
+					<span
+						title="Percent of samples within ±0.5 dec (×3.16) / ±1.0 dec (×10) of core permeability."
+						>±0.5/1 dec: <strong
+							class={metricToneClass(gradeWithinHalfDec(cc.perm.within_half_dec_pct))}
+							>{fmtNum(cc.perm.within_half_dec_pct, 0)}%</strong
+						>/<strong class={metricToneClass(gradeWithinOneDec(cc.perm.within_one_dec_pct))}
+							>{fmtNum(cc.perm.within_one_dec_pct, 0)}%</strong
+						></span
+					>
+					<span
+						title={`Lin's Concordance Correlation Coefficient (CCC) in log₁₀(mD). 1:1 R²=${fmtNum(cc.perm.r2, 3)}.`}
+						>CCC: <strong class={metricToneClass(gradeCcc(cc.perm.ccc))}
+							>{fmtNum(cc.perm.ccc, 3)}</strong
+						></span
+					>
+					<span
+						title={`Pearson linear correlation r in log₁₀(mD) (r²=${fmtNum(cc.perm.pearson_r2, 3)}).`}
+						>r: <strong class={metricToneClass(gradePearsonR(cc.perm.pearson_r))}
+							>{fmtNum(cc.perm.pearson_r, 3)}</strong
+						></span
 					>
 				</div>
 			</div>
@@ -14657,25 +14759,50 @@
 			class="shrink-0 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1 text-[10px]"
 		>
 			<div
+				title={pp ? buildPermStatsTooltip(pp.stats) : ''}
 				class="flex flex-wrap items-center justify-between gap-x-2 rounded-xs border border-[var(--border-hairline)] bg-white px-2 py-0.5"
 			>
 				<span class="font-semibold text-slate-800">
 					{pp?.permLbl ?? 'CPERM'} × {pp?.predLbl ?? 'PERM_TRANS'}
-					<span class="mono-num text-[var(--text-muted)]">(n={pp?.count ?? 0})</span>
+					<span class="mono-num text-[var(--text-muted)]"
+						>(n={pp?.count ?? 0}{#if pp && pp.stats.belowFloorCount > 0}·{pp.stats.belowFloorCount} &lt;1e-3{/if})</span
+					>
 				</span>
-				<div class="mono-num flex items-center gap-2 text-[10px]">
-					<span>log₁₀ RMSE: <strong>{fmtNum(pp?.rmse ?? null, 3)}</strong></span>
+				<div class="mono-num flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px]">
+					<span
+						>log₁₀ RMSE: <strong class={metricToneClass(gradePermLogRmse(pp?.rmse))}
+							>{fmtNum(pp?.rmse ?? null, 3)}</strong
+						></span
+					>
 					<span>
-						Bias: <strong
-							class={pp?.bias != null && Math.abs(pp.bias) > 0.5
-								? 'text-amber-700'
-								: 'text-slate-900'}
-						>
-							{pp?.bias != null && pp.bias >= 0 ? '+' : ''}{fmtNum(pp?.bias ?? null, 3)}
+						Bias: <strong class={metricToneClass(gradePermLogBias(pp?.bias))}>
+							{pp?.bias != null && pp.bias >= 0 ? '+' : ''}{fmtNum(pp?.bias ?? null, 2)}
 						</strong>
 					</span>
-					<span>±0.5 dec: <strong>{fmtNum(pp?.withinHalfPct ?? null, 0)}%</strong></span>
-					<span>R²: <strong class="text-emerald-700">{fmtNum(pp?.r2 ?? null, 3)}</strong></span>
+					<span
+						>Factor: <strong class={metricToneClass(gradePermFactor(pp?.factorError))}
+							>{fmtNum(pp?.factorError ?? null, 2)}×</strong
+						></span
+					>
+					<span
+						>±0.5/1 dec: <strong
+							class={metricToneClass(gradeWithinHalfDec(pp?.withinHalfPct))}
+							>{fmtNum(pp?.withinHalfPct ?? null, 0)}%</strong
+						>/<strong class={metricToneClass(gradeWithinOneDec(pp?.withinOnePct))}
+							>{fmtNum(pp?.withinOnePct ?? null, 0)}%</strong
+						></span
+					>
+					<span
+						title={`Lin's CCC in log₁₀(mD). 1:1 R²=${fmtNum(pp?.r2 ?? null, 3)}.`}
+						>CCC: <strong class={metricToneClass(gradeCcc(pp?.ccc))}
+							>{fmtNum(pp?.ccc ?? null, 3)}</strong
+						></span
+					>
+					<span
+						>r: <strong class={metricToneClass(gradePearsonR(pp?.pearsonR))}
+							>{fmtNum(pp?.pearsonR ?? null, 3)}</strong
+						></span
+					>
 				</div>
 			</div>
 		</div>
@@ -14717,7 +14844,8 @@
 					</span>
 					<span>±0.10: <strong>{fmtNum(vc.active.within_10pu_pct, 0)}%</strong></span>
 					<span
-						>R²: <strong class="text-emerald-700">{fmtNum(vc.active.r2, 3)}</strong
+						>R²₁:₁: <strong class={metricToneClass(gradeR2Parity(vc.active.r2))}
+							>{fmtNum(vc.active.r2, 3)}</strong
 						></span
 					>
 				</div>

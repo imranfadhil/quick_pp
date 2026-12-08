@@ -4,6 +4,12 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
+	import {
+		gradeCcc,
+		gradePermLogRmse,
+		gradePoroRmse,
+		metricToneClass
+	} from '$lib/utils/coreParityMetrics';
 
 	interface Props {
 		compact?: boolean;
@@ -461,12 +467,12 @@
 	>
 		<div class="mono-num flex flex-wrap items-center gap-2 text-[var(--text-secondary)]">
 			<span>
-				{wellData.coreComparison.activePoroCurve} RMSE: <strong class="text-[var(--text-primary)]">{fmtNum(wellData.coreComparison.poro.rmse, 4)}</strong>
-				(R² <strong class="text-emerald-700">{fmtNum(wellData.coreComparison.poro.r2, 3)}</strong>)
+				{wellData.coreComparison.activePoroCurve} RMSE: <strong class={metricToneClass(gradePoroRmse(wellData.coreComparison.poro.rmse))}>{fmtNum(wellData.coreComparison.poro.rmse, 4)}</strong>
+				(CCC <strong class={metricToneClass(gradeCcc(wellData.coreComparison.poro.ccc))}>{fmtNum(wellData.coreComparison.poro.ccc, 3)}</strong>)
 			</span>
 			<span>
-				K log₁₀RMSE: <strong class="text-[var(--text-primary)]">{fmtNum(wellData.coreComparison.perm.log10_rmse, 3)}</strong>
-				(R² <strong class="text-emerald-700">{fmtNum(wellData.coreComparison.perm.r2, 3)}</strong>)
+				K log₁₀RMSE: <strong class={metricToneClass(gradePermLogRmse(wellData.coreComparison.perm.log10_rmse))}>{fmtNum(wellData.coreComparison.perm.log10_rmse, 3)}</strong>
+				(CCC <strong class={metricToneClass(gradeCcc(wellData.coreComparison.perm.ccc))}>{fmtNum(wellData.coreComparison.perm.ccc, 3)}</strong>)
 			</span>
 		</div>
 

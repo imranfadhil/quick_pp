@@ -5568,8 +5568,12 @@ def workspace_hc_correction(
                 hc_phase = np.where(fs_covered, hc_phase, "")
                 is_gas = hc_phase == "GAS"
                 is_oil = hc_phase == "OIL"
-                oil_fraction = np.where(is_gas, 0.0, np.where(is_oil, 1.0, oil_fraction))
-                gas_fraction = np.where(is_gas, 1.0, np.where(is_oil, 0.0, gas_fraction))
+                oil_fraction = np.where(
+                    is_gas, 0.0, np.where(is_oil, 1.0, oil_fraction)
+                )
+                gas_fraction = np.where(
+                    is_gas, 1.0, np.where(is_oil, 0.0, gas_fraction)
+                )
                 hc_phase_counts = {
                     "gas_rows": int(is_gas.sum()),
                     "oil_rows": int(is_oil.sum()),
@@ -6411,9 +6415,7 @@ def _prepare_badhole_reconstructed_nd(
         df, "NPHI", use_hc_corrected=False, use_enhanced=use_enh
     )
     nphi_raw = (
-        pd.to_numeric(df[nphi_col], errors="coerce")
-        if nphi_col is not None
-        else None
+        pd.to_numeric(df[nphi_col], errors="coerce") if nphi_col is not None else None
     )
     nphi_arr = nphi_raw.to_numpy(dtype=float) if nphi_raw is not None else None
     dcali_arr = (
@@ -6477,7 +6479,9 @@ def _prepare_badhole_reconstructed_nd(
         existing_corr = pd.to_numeric(df["RHOB_DEN_CORR"], errors="coerce")
         existing_flag = pd.to_numeric(df["DEN_CORR_FLAG"], errors="coerce").fillna(0.0)
         reusable_rhob = (existing_flag >= 0.5) & existing_corr.notna()
-        rhob_covered = (not active_bh.any()) or (not (active_bh & (~reusable_rhob)).any())
+        rhob_covered = (not active_bh.any()) or (
+            not (active_bh & (~reusable_rhob)).any()
+        )
 
         nphi_covered = True
         existing_nphi_corr = None
@@ -6624,14 +6628,14 @@ def _prepare_badhole_reconstructed_nd(
                         nq_bias = round(float(np.mean(err_n)), 4)
                         ss_tot_n = float(np.sum((ytn - np.mean(ytn)) ** 2))
                         if ss_tot_n > 1e-12:
-                            nq_r2 = round(
-                                float(1.0 - np.sum(err_n**2) / ss_tot_n), 4
-                            )
+                            nq_r2 = round(float(1.0 - np.sum(err_n**2) / ss_tot_n), 4)
                 n_delta_ok = n_splice & nphi_raw.notna()
                 mean_dnphi = (
                     round(
                         float(
-                            (nphi_corr_s.loc[n_delta_ok] - nphi_raw.loc[n_delta_ok]).mean()
+                            (
+                                nphi_corr_s.loc[n_delta_ok] - nphi_raw.loc[n_delta_ok]
+                            ).mean()
                         ),
                         4,
                     )
@@ -6691,7 +6695,9 @@ def _prepare_badhole_reconstructed_nd(
                     "severe_badhole_count": 0,
                     "mild_badhole_count": int(active_bh.sum()),
                     "mild_env_corr_count": 0,
-                    "valid_count": int(nphi_raw.notna().sum()) if nphi_raw is not None else 0,
+                    "valid_count": int(nphi_raw.notna().sum())
+                    if nphi_raw is not None
+                    else 0,
                     "reconstructed_pct": 0.0,
                     "good_hole_count": 0,
                     "good_hole_rmse": None,
@@ -10484,23 +10490,56 @@ def workspace_porosity(
                 "curve": curve_name,
                 "count": int(mask.sum()),
                 "rmse": None,
+                "unbiased_rmse": None,
                 "mae": None,
                 "bias": None,
+                "within_2pu_pct": None,
                 "r2": None,
+                "ccc": None,
+                "pearson_r": None,
+                "pearson_r2": None,
             }
             if mask.any():
                 y_pred = pred_s[mask].to_numpy(dtype=float)
                 y_true = cpore_s[mask].to_numpy(dtype=float)
                 y_true = np.where(y_true > 1.0, y_true / 100.0, y_true)
                 diff = y_pred - y_true
-                stats["rmse"] = round(float(np.sqrt(np.mean(diff**2))), 5)
+                mse = float(np.mean(diff**2))
+                bias_val = float(np.mean(diff))
+                stats["rmse"] = round(float(np.sqrt(mse)), 5)
+                stats["unbiased_rmse"] = round(
+                    float(np.sqrt(max(0.0, mse - bias_val**2))), 5
+                )
                 stats["mae"] = round(float(np.mean(np.abs(diff))), 5)
-                stats["bias"] = round(float(np.mean(diff)), 5)
+                stats["bias"] = round(bias_val, 5)
+                stats["within_2pu_pct"] = round(
+                    float(100.0 * np.mean(np.abs(diff) <= 0.02)), 1
+                )
                 if len(y_true) > 1:
                     ss_res = float(np.sum(diff**2))
                     ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
                     if ss_tot > 1e-12:
                         stats["r2"] = round(float(1.0 - ss_res / ss_tot), 4)
+                    var_x = float(np.var(y_true))
+                    var_y = float(np.var(y_pred))
+                    cov_xy = float(
+                        np.mean((y_true - np.mean(y_true)) * (y_pred - np.mean(y_pred)))
+                    )
+                    ccc_denom = (
+                        var_x
+                        + var_y
+                        + (float(np.mean(y_true)) - float(np.mean(y_pred))) ** 2
+                    )
+                    if ccc_denom > 1e-12:
+                        stats["ccc"] = round(
+                            float(max(-1.0, min(1.0, 2.0 * cov_xy / ccc_denom))), 4
+                        )
+                    if var_x > 1e-12 and var_y > 1e-12:
+                        r_val = float(
+                            max(-1.0, min(1.0, cov_xy / np.sqrt(var_x * var_y)))
+                        )
+                        stats["pearson_r"] = round(r_val, 4)
+                        stats["pearson_r2"] = round(r_val**2, 4)
             return stats
 
         phie_core_metrics = _compute_poro_core_metrics(phie_s, "PHIE")
@@ -11042,28 +11081,79 @@ def workspace_permeability(
             }
         )
 
-        core_mask = (perm_s > 0) & (cperm_s > 0) & (~coal_or_zero_phi)
+        bh_col = next(
+            (c for c in ("BADHOLE", "BAD_HOLE", "BAD_HOLE_FLAG") if c in df.columns),
+            None,
+        )
+        bh_mask = (
+            pd.to_numeric(df[bh_col], errors="coerce").fillna(0.0) >= 0.5
+            if bh_col
+            else pd.Series(False, index=df.index, dtype=bool)
+        )
+        core_mask = (
+            (perm_s >= 1e-3) & (cperm_s >= 1e-3) & (~coal_or_zero_phi) & (~bh_mask)
+        )
         core_metrics: Dict[str, Optional[float]] = {
             "count": int(core_mask.sum()),
             "log10_rmse": None,
+            "log10_mae": None,
+            "log10_bias": None,
+            "factor_error": None,
             "rmse": None,
             "mae": None,
+            "within_half_dec_pct": None,
+            "within_one_dec_pct": None,
             "r2": None,
+            "ccc": None,
+            "pearson_r": None,
+            "pearson_r2": None,
         }
         if core_mask.any():
             y_pred_log = np.log10(perm_s[core_mask].to_numpy(dtype=float))
             y_true_log = np.log10(cperm_s[core_mask].to_numpy(dtype=float))
             log_diff = y_pred_log - y_true_log
             rmse_val = round(float(np.sqrt(np.mean(log_diff**2))), 4)
-            mae_val = round(float(np.mean(np.abs(log_diff))), 4)
+            mae_raw = float(np.mean(np.abs(log_diff)))
+            mae_val = round(mae_raw, 4)
+            bias_val = round(float(np.mean(log_diff)), 4)
             core_metrics["log10_rmse"] = rmse_val
+            core_metrics["log10_mae"] = mae_val
+            core_metrics["log10_bias"] = bias_val
+            core_metrics["factor_error"] = round(float(10.0**mae_raw), 2)
             core_metrics["rmse"] = rmse_val
             core_metrics["mae"] = mae_val
+            core_metrics["within_half_dec_pct"] = round(
+                float(100.0 * np.mean(np.abs(log_diff) <= 0.5)), 1
+            )
+            core_metrics["within_one_dec_pct"] = round(
+                float(100.0 * np.mean(np.abs(log_diff) <= 1.0)), 1
+            )
             if len(y_true_log) > 1:
                 ss_res = float(np.sum(log_diff**2))
                 ss_tot = float(np.sum((y_true_log - np.mean(y_true_log)) ** 2))
                 if ss_tot > 1e-12:
                     core_metrics["r2"] = round(float(1.0 - ss_res / ss_tot), 4)
+                var_x = float(np.var(y_true_log))
+                var_y = float(np.var(y_pred_log))
+                cov_xy = float(
+                    np.mean(
+                        (y_true_log - np.mean(y_true_log))
+                        * (y_pred_log - np.mean(y_pred_log))
+                    )
+                )
+                ccc_denom = (
+                    var_x
+                    + var_y
+                    + (float(np.mean(y_true_log)) - float(np.mean(y_pred_log))) ** 2
+                )
+                if ccc_denom > 1e-12:
+                    core_metrics["ccc"] = round(
+                        float(max(-1.0, min(1.0, 2.0 * cov_xy / ccc_denom))), 4
+                    )
+                if var_x > 1e-12 and var_y > 1e-12:
+                    r_val = float(max(-1.0, min(1.0, cov_xy / np.sqrt(var_x * var_y))))
+                    core_metrics["pearson_r"] = round(r_val, 4)
+                    core_metrics["pearson_r2"] = round(r_val**2, 4)
 
         save_cols = ["DEPTH", "PERM"]
         if req.phit is not None:

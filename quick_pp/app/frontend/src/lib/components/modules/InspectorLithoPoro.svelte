@@ -33,6 +33,14 @@
 		syncHeaderToLithoParams
 	} from '$lib/utils/lithology';
 	import { resolveHcQcFiltrate } from '$lib/utils/hcCorrQc';
+	import {
+		buildPoroStatsTooltip,
+		gradeCcc,
+		gradePoroBias,
+		gradePoroRmse,
+		gradeR2Parity,
+		metricCardToneClass
+	} from '$lib/utils/coreParityMetrics';
 	import { effectiveHcHydrogenIndex } from '$lib/utils/hcFluid';
 	import {
 		gorMetricToScfStb,
@@ -3071,8 +3079,8 @@
 						</div>
 					</div>
 					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
-						<div class="text-[9.5px] text-[var(--text-muted)]">R²</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--status-ok)]">
+						<div class="text-[9.5px] text-[var(--text-muted)]">R²₁:₁</div>
+						<div class="mono-num text-[11px] font-bold {metricCardToneClass(gradeR2Parity(vStat.r2))}">
 							{fmtNum(vStat.r2, 3)}
 						</div>
 					</div>
@@ -4138,31 +4146,47 @@
 					? (wellData.poroCoreMetrics?.phie ?? wellData.poroCoreMetrics)
 					: (wellData.poroCoreMetrics?.phit ?? wellData.poroCoreMetrics)}
 			{@const pCount = pStat.count || backendFallback?.count || 0}
+			{@const rmseVal = pStat.rmse ?? backendFallback?.rmse ?? null}
+			{@const maeVal = pStat.mae ?? backendFallback?.mae ?? null}
 			{@const biasVal = pStat.bias ?? backendFallback?.bias ?? null}
-			<ParameterSection title={`Core Calibration QC (${activePoro} × CPORE)`} badge={`n=${pCount}`}>
-				<div class="grid grid-cols-4 gap-1 text-center">
+			{@const cccVal = pStat.ccc ?? (backendFallback as any)?.ccc ?? null}
+			{@const r2Fallback = pStat.r2 ?? backendFallback?.r2 ?? null}
+			<ParameterSection
+				title={`Core Calibration QC (${activePoro} × CPORE)`}
+				badge={`n=${pCount}${pStat.excludedCount > 0 ? ` · ${pStat.excludedCount} excl` : ''}`}
+			>
+				<div class="grid grid-cols-4 gap-1 text-center" title={buildPoroStatsTooltip(pStat)}>
 					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
 						<div class="text-[9.5px] text-[var(--text-muted)]">RMSE</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
-							{fmtNum(pStat.rmse ?? backendFallback?.rmse, 4)}
+						<div class="mono-num text-[11px] font-bold {metricCardToneClass(gradePoroRmse(rmseVal))}">
+							{fmtNum(rmseVal, 4)}
 						</div>
 					</div>
 					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
 						<div class="text-[9.5px] text-[var(--text-muted)]">MAE</div>
 						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
-							{fmtNum(pStat.mae ?? backendFallback?.mae, 4)}
+							{fmtNum(maeVal, 4)}
 						</div>
 					</div>
 					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
 						<div class="text-[9.5px] text-[var(--text-muted)]">Bias</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+						<div class="mono-num text-[11px] font-bold {metricCardToneClass(gradePoroBias(biasVal))}">
 							{biasVal !== null && biasVal >= 0 ? '+' : ''}{fmtNum(biasVal, 4)}
 						</div>
 					</div>
-					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
-						<div class="text-[9.5px] text-[var(--text-muted)]">R²</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--status-ok)]">
-							{fmtNum(pStat.r2 ?? backendFallback?.r2, 3)}
+					<div
+						class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1"
+						title={cccVal !== null
+							? `Lin's CCC=${fmtNum(cccVal, 3)} | Pearson r=${fmtNum(pStat.pearson_r, 3)} | 1:1 R²=${fmtNum(r2Fallback, 3)}`
+							: `1:1 R²=${fmtNum(r2Fallback, 3)}`}
+					>
+						<div class="text-[9.5px] text-[var(--text-muted)]">{cccVal !== null ? 'CCC' : 'R²₁:₁'}</div>
+						<div
+							class="mono-num text-[11px] font-bold {metricCardToneClass(
+								cccVal !== null ? gradeCcc(cccVal) : gradeR2Parity(r2Fallback)
+							)}"
+						>
+							{fmtNum(cccVal ?? r2Fallback, 3)}
 						</div>
 					</div>
 				</div>

@@ -10,6 +10,15 @@
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
 	import { calculateMethodComparison } from '$lib/utils/methodComparison';
 	import { satBasisCurves } from '$lib/utils/satBasis';
+	import {
+		buildPermStatsTooltip,
+		gradeCcc,
+		gradePermFactor,
+		gradePermLogBias,
+		gradePermLogRmse,
+		gradeR2Parity,
+		metricCardToneClass
+	} from '$lib/utils/coreParityMetrics';
 
 	// Model parameters live in shared workbench state so they survive module switches and can be
 	// restored per zone / depth interval from saved well config.
@@ -314,33 +323,47 @@
 		{#if wellData.coreComparison.perm.count > 0 || wellData.permCoreMetrics}
 			{@const kStat = wellData.coreComparison.perm}
 			{@const kCount = kStat.count || wellData.permCoreMetrics?.count || 0}
+			{@const kExcl = kStat.excludedCount + kStat.belowFloorCount}
+			{@const kRmse = kStat.log10_rmse ?? wellData.permCoreMetrics?.rmse ?? null}
+			{@const kBias = kStat.log10_bias ?? (wellData.permCoreMetrics as any)?.log10_bias ?? null}
+			{@const kCcc = kStat.ccc ?? (wellData.permCoreMetrics as any)?.ccc ?? null}
+			{@const kR2 = kStat.r2 ?? wellData.permCoreMetrics?.r2 ?? null}
 			<ParameterSection
 				title="Core Permeability Calibration (PERM × CPERM)"
-				badge={`n=${kCount}`}
+				badge={`n=${kCount}${kExcl > 0 ? ` · ${kExcl} excl` : ''}`}
 			>
-				<div class="grid grid-cols-4 gap-1 text-center">
+				<div class="grid grid-cols-4 gap-1 text-center" title={buildPermStatsTooltip(kStat)}>
 					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
 						<div class="text-[9.5px] text-[var(--text-muted)]">log₁₀ RMSE</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
-							{fmtNum(kStat.log10_rmse ?? wellData.permCoreMetrics?.rmse, 3)}
+						<div class="mono-num text-[11px] font-bold {metricCardToneClass(gradePermLogRmse(kRmse))}">
+							{fmtNum(kRmse, 3)}
 						</div>
 					</div>
 					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
-						<div class="text-[9.5px] text-[var(--text-muted)]">log₁₀ MAE</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
-							{fmtNum(kStat.log10_mae ?? wellData.permCoreMetrics?.mae, 3)}
+						<div class="text-[9.5px] text-[var(--text-muted)]">log₁₀ Bias</div>
+						<div class="mono-num text-[11px] font-bold {metricCardToneClass(gradePermLogBias(kBias))}">
+							{kBias !== null && kBias >= 0 ? '+' : ''}{fmtNum(kBias, 2)}
 						</div>
 					</div>
 					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
 						<div class="text-[9.5px] text-[var(--text-muted)]">Factor Err</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--text-primary)]">
+						<div class="mono-num text-[11px] font-bold {metricCardToneClass(gradePermFactor(kStat.factor_error))}">
 							{fmtNum(kStat.factor_error, 2)}×
 						</div>
 					</div>
-					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
-						<div class="text-[9.5px] text-[var(--text-muted)]">R²</div>
-						<div class="mono-num text-[11px] font-bold text-[var(--status-ok)]">
-							{fmtNum(kStat.r2 ?? wellData.permCoreMetrics?.r2, 3)}
+					<div
+						class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1"
+						title={kCcc !== null
+							? `Lin's CCC=${fmtNum(kCcc, 3)} | Pearson r=${fmtNum(kStat.pearson_r, 3)} | 1:1 R²=${fmtNum(kR2, 3)}`
+							: `1:1 R²=${fmtNum(kR2, 3)}`}
+					>
+						<div class="text-[9.5px] text-[var(--text-muted)]">{kCcc !== null ? 'CCC' : 'R²₁:₁'}</div>
+						<div
+							class="mono-num text-[11px] font-bold {metricCardToneClass(
+								kCcc !== null ? gradeCcc(kCcc) : gradeR2Parity(kR2)
+							)}"
+						>
+							{fmtNum(kCcc ?? kR2, 3)}
 						</div>
 					</div>
 				</div>
