@@ -1,6 +1,17 @@
 # Visual Tutorials (Jupyter Notebooks)
 
-All notebooks in `notebooks/03_*.ipynb` and `notebooks/04_*.ipynb` are rendered directly into this documentation site with their full code, mathematical explanations, and visual plots.
+All numbered notebooks in `notebooks/` (01 to 05 series) are rendered directly into this documentation site with their full code, mathematical explanations, and visual plots.
+
+## 05 Series — Rock Physics & Geomechanics
+
+Both tutorials use the compressional and shear sonic of Volve well 15/9-19 A. 05.1 needs `rockphypy`, which is in the `dev` extra.
+
+| Tutorial | Highlights |
+| :--- | :--- |
+| [**05.1 Rock Physics Models**](05_1_rock_physics_models.ipynb) | Velocities and dynamic moduli from sonic and density, Castagna Vs check, QC and fluid-typing crossplots (`qaqc_xplots`, `fluid_typing_xplots`), Voigt-Reuss-Hashin-Shtrikman bounds (`elastic_bounds_plot`), granular-model screening (`QI_screening`) and rock physics templates (`rpt_plot`). |
+| [**05.2 Geomechanics & Mud-Weight Window**](05_2_geomechanics.ipynb) | Overburden integration with a shallow-density assumption (`estimate_log_stress_profile`), Eaton sonic pore pressure and compaction trend, uniaxial-strain $S_{hmin}$, Mohr-Coulomb strength from triaxial tests (`plot_mohrs_circle`, `estimate_rock_strength`) and logs, and a breakout/fracture mud-weight window. |
+
+---
 
 ## 04 Series — Field Development Planning (FDP) & Physics-Informed ML
 
@@ -28,3 +39,27 @@ All notebooks in `notebooks/03_*.ipynb` and `notebooks/04_*.ipynb` are rendered 
 | [**Sand-Shale Evaluation**](03_qpp_ss_single.ipynb) | Deterministic Sand-Shale interpretation workflow. |
 | [**Thin-Bed Evaluation**](03_qpp_ts_single.ipynb) | Laminated thin-bed sand-shale analysis (Thomas-Stieber). |
 
+
+---
+
+## 02 Series — Log Conditioning & Environmental Corrections
+
+These tutorials use synthetic wells with a known answer, so each correction can be checked against the truth. Run them before the 03 series: the CPI workflows assume conditioned inputs.
+
+| Tutorial | Highlights |
+| :--- | :--- |
+| [**02.1 Bad Hole Flagging & Reconstruction**](02_1_badhole_flagging_and_reconstruction.ipynb) | Caliper and `DRHO` bad-hole flagging (`badhole_flagging`), `RHOB` reconstruction with multivariate Ridge, Gardner and neutron-shale methods (`reconstruct_badhole_rhob`), blind good-hole QC, and the effect on density porosity. |
+| [**02.2 Resistivity Invasion Profile**](02_2_invasion_profile.ipynb) | Step-profile forward model, 2-4 curve inversion for $R_t$, $R_{xo}$ and $d_i$ (`invert_invasion_profile`), $R_{xo}/R_t$ vs $R_{mf}/R_w$ interpretation (`classify_invasion_profile`), and the effect on Archie $S_w$. |
+| [**02.3 Depth-Based Fluid & Rw Estimates**](02_3_depth_based_fluid_and_rw_estimates.ipynb) | Temperature and hydrostatic pressure profiles (`formation_temperature_c`, `hydrostatic_pressure`), brine, WBM and OBM filtrate densities (`brine_density`, `estimate_rho_mf_at_depth`), $R_w$/$R_{mf}$ at formation temperature, and their effect on porosity and $S_w$. |
+| [**02.4 Pressure Gradients & Fluid Contacts**](02_4_pressure_gradients_and_fluid_contacts.ipynb) | Station QC for tight and supercharged tests (`auto_classify_points`), OLS/Huber/RANSAC gradient fits, GOC and FWL with P10/P50/P90 (`FormationPressureAnalyzer.estimate_contacts`), excess pressure, fixed and manual gradients for sparse data, and a real 38-station survey. |
+
+---
+
+## 01 Series — Data Loading & Exploration (Volve 15/9-19 A)
+
+Start here. These tutorials use the public Equinor Volve well 15/9-19 A, whose LAS, survey, core and facies files are in `notebooks/data/01_raw/VOLVE/`.
+
+| Tutorial | Highlights |
+| :--- | :--- |
+| [**01.1 Loading LAS, Surveys, Core & Facies**](01_1_volve_data_loading.ipynb) | `read_las_files`, header and curve inventory, mnemonic and unit standardisation (`mnemonic_mapper`, `standardize_curve_units`), minimum-curvature TVD (`survey_tvd_stations`), RCA core and facies depth matching, and LAS/Parquet export. |
+| [**01.2 Exploratory Data Analysis**](01_2_volve_eda.ipynb) | Data coverage, spike screening (`handle_outer_limit`), static composite log, distributions by facies, neutron-density and Vp/Vs crossplots, Spearman correlations, core-log comparison and caliper hole quality. |

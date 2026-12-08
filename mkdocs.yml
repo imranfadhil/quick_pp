@@ -103,6 +103,9 @@ nav:
       - Multi-Well Field Evaluation: workflows/multi_well.md
   - Visual Tutorials (Notebooks):
       - Overview: tutorials/index.md
+      - "05 — Rock Physics & Geomechanics":
+          - "05.1 Rock Physics Models": tutorials/05_1_rock_physics_models.ipynb
+          - "05.2 Geomechanics & Mud-Weight Window": tutorials/05_2_geomechanics.ipynb
       - "04 — FDP & PIML Showcase":
           - Master FDP & PIML Showcase: tutorials/04_fdp_and_piml_showcase.ipynb
           - "04.1 Probabilistic CPI & FWL Optimization": tutorials/04_1_probabilistic_cpi_and_fwl_optimization.ipynb
@@ -119,6 +122,14 @@ nav:
           - "Clastic Sand-Silt-Clay (Multi-Well Batch)": tutorials/03_qpp_ssc_batch.ipynb
           - "Sand-Shale Evaluation": tutorials/03_qpp_ss_single.ipynb
           - "Thin-Bed Evaluation": tutorials/03_qpp_ts_single.ipynb
+      - "02 — Log Conditioning & Environmental Corrections":
+          - "02.1 Bad Hole Flagging & Reconstruction": tutorials/02_1_badhole_flagging_and_reconstruction.ipynb
+          - "02.2 Resistivity Invasion Profile": tutorials/02_2_invasion_profile.ipynb
+          - "02.3 Depth-Based Fluid & Rw Estimates": tutorials/02_3_depth_based_fluid_and_rw_estimates.ipynb
+          - "02.4 Pressure Gradients & Fluid Contacts": tutorials/02_4_pressure_gradients_and_fluid_contacts.ipynb
+      - "01 — Data Loading & Exploration (Volve)":
+          - "01.1 Loading LAS, Surveys, Core & Facies": tutorials/01_1_volve_data_loading.ipynb
+          - "01.2 Exploratory Data Analysis": tutorials/01_2_volve_eda.ipynb
   - API Reference:
       - Package Overview: api/overview.md
       - Environment, Borehole QC, Depth Alignment & Normalization (qaqc): api/qaqc.md

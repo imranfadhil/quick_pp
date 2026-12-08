@@ -2,9 +2,10 @@
 
 This module provides petrophysical fluid typing and formation pressure analysis workflows:
 - Linear, Huber-IRLS, RANSAC, fixed-slope, and manual fluid gradient fitting (`FormationPressureAnalyzer`, `FluidGradientResult`)
-- Free-Fluid Level / Fluid Contact (`GOC`, `OWC`/`FWL`, `GWC`) intersection with Monte Carlo P10/P50/P90 uncertainty (`FluidContactResult`)
-- Excess pressure profile calculation relative to an aquifer baseline (`FormationPressureAnalyzer.compute_excess_pressure`)
+- Gradient intersections for the gas-oil contact (`GOC`) and free water level (`FWL`, from oil-water or gas-water lines) with Monte Carlo P10/P50/P90 uncertainty (`FluidContactResult`)
+- Excess pressure profile calculation relative to an aquifer baseline (`FormationPressureAnalyzer.calculate_excess_pressure`)
 - Unit-agnostic gradient/density conversion (`gradient_to_density`, `density_to_gradient`)
+- Depth-based hydrostatic pressure and mud-filtrate density (`hydrostatic_pressure`, `estimate_rho_mf_at_depth`)
 - Haworth (1985) mud-gas composition ratios (`gas_composition_analysis`) and physical fluid segregation (`fix_fluid_segregation`)
 """
 
@@ -257,6 +258,86 @@ def estimate_fluid_properties(
         "HI_G": np.asarray(hi_g),
         "Z_FACTOR": np.asarray(z_factor),
     }
+
+
+def hydrostatic_pressure(
+    tvd: np.ndarray | float,
+    pres_grad: float = 10.2,
+    surf_pres: float = 0.1013,
+) -> np.ndarray | float:
+    """Formation pressure from a linear pressure gradient.
+
+    Args:
+        tvd: True vertical depth in meters.
+        pres_grad: Pressure gradient in MPa per kilometer. Defaults to 10.2
+            (about 1.04 g/cc brine). Use `density_to_gradient` for other fluids.
+        surf_pres: Absolute pressure at the reference depth in MPa. Defaults to 0.1013.
+
+    Returns:
+        Absolute pressure in MPa, with the same shape as ``tvd``.
+    """
+    if not (np.isfinite(pres_grad) and np.isfinite(surf_pres)):
+        raise ValueError("pres_grad and surf_pres must be finite.")
+    depth = np.asarray(tvd, dtype=float)
+    pressure = surf_pres + pres_grad * depth / 1000.0
+    return float(pressure) if pressure.ndim == 0 else pressure
+
+
+def estimate_rho_mf_at_depth(
+    tvd: np.ndarray | float,
+    mud_type: str = "WBM",
+    salinity_ppm: float | None = None,
+    rmf: float | None = None,
+    rmf_temp_c: float = 25.0,
+    obm_base_density: float = 0.82,
+    temp_grad: float = 30.0,
+    surf_temp: float = 25.0,
+    pres_grad: float = 10.2,
+    surf_pres: float = 0.1013,
+) -> np.ndarray | float:
+    """Downhole mud-filtrate density (g/cc) along a depth profile.
+
+    Temperature and pressure come from linear gradients. The filtrate density is:
+
+    * WBM: Batzle & Wang brine density. Salinity is ``salinity_ppm`` if given,
+      otherwise back-calculated from the surface ``rmf`` with `salinity_from_rmf`,
+      otherwise the fresh-mud default used by `estimate_continuous_rho_fluid`.
+    * OBM/SBM: `obm_filtrate_density` of the base oil.
+
+    Args:
+        tvd: True vertical depth in meters.
+        mud_type: ``'WBM'``, ``'OBM'`` or ``'SBM'``.
+        salinity_ppm: Filtrate NaCl salinity in ppm (WBM).
+        rmf: Filtrate resistivity in ohm.m measured at ``rmf_temp_c`` (WBM).
+        rmf_temp_c: Temperature of the ``rmf`` measurement in degrees Celsius.
+        obm_base_density: Surface base-oil density in g/cc (OBM/SBM).
+        temp_grad: Temperature gradient in degrees Celsius per kilometer.
+        surf_temp: Surface temperature in degrees Celsius.
+        pres_grad: Pressure gradient in MPa per kilometer.
+        surf_pres: Absolute surface pressure in MPa.
+
+    Returns:
+        Mud-filtrate density in g/cc, with the same shape as ``tvd``.
+    """
+    from quick_pp.porosity import DEFAULT_WBM_FRESH_SALINITY_PPM, salinity_from_rmf
+
+    mud = str(mud_type).upper()
+    if mud not in ("WBM", "OBM", "SBM"):
+        raise ValueError("mud_type must be 'WBM', 'OBM' or 'SBM'.")
+    depth = np.asarray(tvd, dtype=float)
+    temp_c = surf_temp + temp_grad * depth / 1000.0
+    pres_mpa = hydrostatic_pressure(depth, pres_grad, surf_pres)
+    if mud in ("OBM", "SBM"):
+        rho = obm_filtrate_density(temp_c, pres_mpa, obm_base_density)
+    else:
+        if salinity_ppm is not None:
+            sal = float(salinity_ppm)
+        elif rmf is not None and np.isfinite(rmf) and rmf > 0:
+            sal = salinity_from_rmf(rmf, rmf_temp_c)
+        else:
+            sal = float(DEFAULT_WBM_FRESH_SALINITY_PPM)
+        rho = brine_density(temp_c, pres_mpa, sal)
+    return float(rho) if rho.ndim == 0 else rho
 
 
 def fit_pressure_gradient(tvdss, formation_pressure):

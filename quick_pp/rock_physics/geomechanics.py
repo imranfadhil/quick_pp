@@ -3,6 +3,7 @@ import math
 
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 
 from quick_pp import logger
 from quick_pp.rock_type import estimate_vsh_gr
@@ -90,46 +91,60 @@ def estimate_shear_velocity(vp):
 
 
 def estimate_hydrostatic_pressure(tvd, rhob_water=1.0, g=9.81):
-    """Estimate hydrostatic pressure from bulk density and true vertical.
+    """Estimate hydrostatic pressure of a water column.
+
+    ``P = rho_w * g * TVD``, with ``rho_w`` converted from g/cm³ to kg/m³ and the
+    result converted from Pa to MPa.
 
     Args:
-        tvd (np.ndarray or float): True vertical depth [m].
-        rhob_water (float, optional): Bulk density of water [g/cm³]. Defaults to 1.0.
+        tvd (np.ndarray or float): True vertical depth below the water-column datum [m].
+        rhob_water (float, optional): Water density [g/cm³]. Defaults to 1.0.
         g (float, optional): Acceleration due to gravity [m/s²]. Defaults to 9.81.
 
     Returns:
-        np.ndarray or float: Estimated hydrostatic pressure [MPa].
+        np.ndarray or float: Hydrostatic pressure [MPa].
     """
     logger.debug(
         f"Calculating hydrostatic pressure with water density={rhob_water} g/cm³, g={g} m/s²"
     )
-    pressure = 1000 * rhob_water * g * tvd
+    pressure = 1000.0 * rhob_water * g * np.asarray(tvd, dtype=float) / 1e6
     logger.debug(
         f"Hydrostatic pressure range: {np.min(pressure):.2f} - {np.max(pressure):.2f} MPa"
     )
-    return pressure
+    return float(pressure) if pressure.ndim == 0 else pressure
 
 
 def estimate_overburden_pressure(rhob, tvd, rhob_water=1.0, water_depth=0, g=9.81):
-    """Estimate overburden pressure from bulk density and true vertical depth.
-    TODO: Revisit
+    """Estimate overburden (vertical) stress by integrating bulk density over depth.
+
+    ``Sv = rho_w * g * water_depth + g * integral(rhob dz)``. The density integral uses
+    the trapezoidal rule from ``tvd = 0`` (the mudline); density above the first sample
+    is assumed equal to the first valid sample, so supply a composite shallow density
+    profile when the log starts deep.
 
     Args:
         rhob (np.ndarray or float): Bulk density log [g/cm³].
-        tvd (np.ndarray or float): True vertical depth [m].
-        rhob_water (float, optional): Bulk density of water [g/cm³]. Defaults to 1.0.
-        water_depth (float, optional): The depth of the water column [m]. Defaults to 0.
+        tvd (np.ndarray or float): True vertical depth below the mudline [m],
+            same shape as ``rhob``.
+        rhob_water (float, optional): Seawater density [g/cm³]. Defaults to 1.0.
+        water_depth (float, optional): Water column thickness above the mudline [m]. Defaults to 0.
         g (float, optional): Acceleration due to gravity [m/s²]. Defaults to 9.81.
 
     Returns:
-        np.ndarray or float: Estimated overburden pressure [MPa].
+        np.ndarray or float: Overburden stress [MPa].
     """
     logger.debug(f"Calculating overburden pressure with water depth={water_depth} m")
-    pressure = 1000 * (rhob_water * g * water_depth + np.cumsum(rhob) * g * tvd)
+    rhob_arr = np.atleast_1d(np.asarray(rhob, dtype=float))
+    tvd_arr = np.atleast_1d(np.asarray(tvd, dtype=float))
+    if rhob_arr.size == 1 and tvd_arr.size > 1:
+        rhob_arr = np.full(tvd_arr.shape, rhob_arr[0])
+    sediment = _integrate_overburden_mpa(rhob_arr, tvd_arr) * (g / 9.80665)
+    water = 1000.0 * rhob_water * g * float(water_depth) / 1e6
+    pressure = water + sediment
     logger.debug(
-        f"Overburden pressure range: {np.min(pressure):.2f} - {np.max(pressure):.2f} MPa"
+        f"Overburden pressure range: {np.nanmin(pressure):.2f} - {np.nanmax(pressure):.2f} MPa"
     )
-    return pressure
+    return float(pressure[0]) if np.ndim(tvd) == 0 else pressure
 
 
 def _integrate_overburden_mpa(rhob, tvd_m):
@@ -269,76 +284,112 @@ def estimate_log_stress_profile(
     }
 
 
-def estimate_normal_compaction_trend_dt(dtc, vshale, depth, vsh_threshold=0.6):
-    """Estimate normal compaction trend from sonic transit time accounting shale intervals only.
+def estimate_normal_compaction_trend_dt(
+    dtc,
+    vshale,
+    depth,
+    vsh_threshold=0.6,
+    plot=False,
+    min_dtc=40.0,
+    min_depth_span=200.0,
+):
+    """Estimate the normal compaction trend (NCT) of sonic slowness from shale intervals.
 
-    This function identifies shale intervals based on a Vshale threshold, then fits a
-    logarithmic trendline to the sonic transit time (dtc) in those intervals against depth.
-    This trendline represents the normal compaction trend.
+    Shale samples (``vshale >= vsh_threshold``) are fitted with
+    ``dtc_n = a * ln(depth) + b``. In a normally compacting shale ``a < 0`` (slowness
+    decreases with depth).
+
+    The function always returns an array with the same shape as ``dtc``. When the trend
+    cannot be fitted (fewer than 2 shale samples or a singular fit) it logs a warning and
+    returns a copy of ``dtc``, which makes Eaton's ratio ``dtc_n / dtc`` equal to 1 and
+    the pore pressure equal to hydrostatic. Warnings are also logged when the fit is
+    poorly constrained: shale samples span less than ``min_depth_span``, slowness
+    increases with depth, or the trend drops below ``min_dtc`` (faster than any
+    sedimentary rock) within the depth range.
 
     Args:
         dtc (np.ndarray): Compressional sonic transit time [us/ft].
         vshale (np.ndarray): Volume of shale [v/v].
         depth (np.ndarray): Depth array, typically TVD [m].
         vsh_threshold (float, optional): Vshale cutoff to identify shales [v/v]. Defaults to 0.6.
+        plot (bool, optional): Plot shale points and the fitted trend (dtc on a log
+            x-axis against depth). Defaults to False.
+        min_dtc (float, optional): Lowest physically plausible trend slowness [us/ft]. Defaults to 40.
+        min_depth_span (float, optional): Minimum depth span of the shale samples, in depth
+            units, below which the fit is flagged as poorly constrained. Defaults to 200.
 
     Returns:
-        np.ndarray: The normal compaction trend for dtc over the entire depth range [us/ft].
+        np.ndarray: The normal compaction trend over the entire depth range [us/ft].
     """
-    # Ensure inputs are numpy arrays and handle NaNs
-    dtc = np.asarray(dtc)
-    vshale = np.asarray(vshale)
-    depth = np.asarray(depth)
+    dtc = np.asarray(dtc, dtype=float)
+    vshale = np.asarray(vshale, dtype=float)
+    depth = np.asarray(depth, dtype=float)
 
-    # Create a mask for valid, finite data points
     valid_data_mask = (
         np.isfinite(dtc) & np.isfinite(vshale) & np.isfinite(depth) & (depth > 0)
     )
-
-    # Identify shale intervals
     shale_mask = (vshale >= vsh_threshold) & valid_data_mask
     dtc_shale = dtc[shale_mask]
     depth_shale = depth[shale_mask]
 
-    if len(depth_shale) < 2:
+    if len(depth_shale) < 2 or np.ptp(depth_shale) <= 0:
         logger.warning(
-            "Not enough valid shale data points (< 2) to estimate normal compaction trend. "
-            "Returning original dtc."
+            "Not enough valid shale data points at distinct depths to estimate the normal "
+            "compaction trend. Returning the input dtc (Eaton pore pressure = hydrostatic)."
         )
-        return dtc, None
+        return dtc.copy()
 
-    # Estimate trendline on the filtered data
-    # A logarithmic fit is common for compaction trends: dt = a - b*log(depth)
     try:
-        params = np.polyfit(np.log(depth_shale), dtc_shale, 1)
-        dtc_nct = params[0] * np.log(depth) + params[1]
-
-        fig, ax = plt.subplots(figsize=(8, 6))
-        ax.scatter(1 / dtc_shale, depth_shale, alpha=0.5, label="Shale Data Points")
-        # Use the calculated trend for the full depth range for plotting
-        valid_depth_mask = depth > 0
-        ax.plot(
-            1 / dtc_nct[valid_depth_mask],
-            depth[valid_depth_mask],
-            "r-",
-            label=f"NCT Fit (y = {params[0]:.2f}*log(x) + {params[1]:.2f})",
+        slope, intercept = np.polyfit(np.log(depth_shale), dtc_shale, 1)
+    except np.linalg.LinAlgError as e:
+        logger.error(
+            f"Failed to fit normal compaction trend due to a linear algebra error: {e}. "
+            "Returning the input dtc."
         )
-        ax.set_xlabel("Compressional Sonic (dtc) [us/ft]")
+        return dtc.copy()
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        dtc_nct = np.where(depth > 0, slope * np.log(depth) + intercept, np.nan)
+
+    span = float(np.ptp(depth_shale))
+    if span < min_depth_span:
+        logger.warning(
+            f"NCT shale samples span only {span:.0f} depth units (< {min_depth_span:.0f}); "
+            "the trend is poorly constrained."
+        )
+    if slope >= 0:
+        logger.warning(
+            f"NCT slowness increases with depth (slope {slope:.2f} us/ft per ln-depth); "
+            "this is not a normal compaction trend."
+        )
+    finite_nct = dtc_nct[np.isfinite(dtc_nct)]
+    if finite_nct.size and np.min(finite_nct) < min_dtc:
+        logger.warning(
+            f"NCT falls to {np.min(finite_nct):.1f} us/ft (< {min_dtc:.0f} us/ft) within the "
+            "depth range; the trend is not physically plausible there."
+        )
+
+    if plot:
+        fig, ax = plt.subplots(figsize=(8, 6))
+        ax.scatter(dtc_shale, depth_shale, alpha=0.5, label="Shale data points")
+        valid_depth_mask = np.isfinite(dtc_nct) & (dtc_nct > 0)
+        order = np.argsort(depth[valid_depth_mask])
+        ax.plot(
+            dtc_nct[valid_depth_mask][order],
+            depth[valid_depth_mask][order],
+            "r-",
+            label=f"NCT: dtc = {slope:.2f} ln(z) + {intercept:.2f}",
+        )
+        ax.set_xscale("log")
+        ax.set_xlabel("Compressional slowness dtc [us/ft]")
         ax.set_ylabel("Depth [m]")
         ax.set_title("Normal Compaction Trend (NCT) on Shales")
         ax.invert_yaxis()
-        ax.set_xscale("log")
-        ax.set_ylim(top=np.min(depth_shale) - 100)
         ax.grid(True)
         ax.legend()
         fig.tight_layout()
 
-        return dtc_nct
-    except np.linalg.LinAlgError as e:
-        logger.error(
-            f"Failed to fit normal compaction trend due to a linear algebra error: {e}"
-        )
-        return dtc, None
+    return dtc_nct
 
 
 def estimate_pore_pressure_dt(s, p_hyd, dtc, dtc_shale, x=3.0):
@@ -415,9 +466,10 @@ def estimate_ucs(dtc):
         np.ndarray or float: Estimated UCS [MPa].
     """
     logger.debug("Estimating UCS using McNally 1987 relation")
-    ucs = 1200 * math.exp(-0.036 * dtc)
-    logger.debug(f"UCS range: {np.min(ucs):.1f} - {np.max(ucs):.1f} MPa")
-    return ucs
+    ucs = 1200.0 * np.exp(-0.036 * np.asarray(dtc, dtype=float))
+    if ucs.size and np.isfinite(ucs).any():
+        logger.debug(f"UCS range: {np.nanmin(ucs):.1f} - {np.nanmax(ucs):.1f} MPa")
+    return _as_input_type(ucs, dtc)
 
 
 def estimate_friction_angle(gr):
@@ -429,11 +481,15 @@ def estimate_friction_angle(gr):
     Returns:
         np.ndarray or float: Internal friction angle in degrees, bounded between 15 and 40.
     """
-    return (40 - 0.1875 * (gr - 13.33)).clip(15, 40)
+    angle = np.clip(40 - 0.1875 * (np.asarray(gr, dtype=float) - 13.33), 15, 40)
+    return _as_input_type(angle, gr)
 
 
 def estimate_cohesion(ucs, friction_angle):
-    """Estimate cohesion from UCS and internal friction angle.
+    """Estimate cohesion from UCS and internal friction angle (Mohr-Coulomb).
+
+    ``c = UCS * (1 - sin(phi)) / (2 cos(phi))``, equivalent to
+    ``UCS = 2c cos(phi) / (1 - sin(phi))``.
 
     Args:
         ucs (np.ndarray or float): Unconfined compressive strength [MPa].
@@ -442,7 +498,17 @@ def estimate_cohesion(ucs, friction_angle):
     Returns:
         np.ndarray or float: Estimated cohesion [MPa].
     """
-    return ucs * (1 - np.sin(friction_angle)) / (2 * np.cos(friction_angle))
+    phi = np.radians(np.asarray(friction_angle, dtype=float))
+    cohesion = np.asarray(ucs, dtype=float) * (1 - np.sin(phi)) / (2 * np.cos(phi))
+    return _as_input_type(cohesion, ucs)
+
+
+def _as_input_type(result, template):
+    """Return a float for scalar input, a Series with the template index for Series input, else an array."""
+    result = np.asarray(result, dtype=float)
+    if isinstance(template, pd.Series) and result.shape == template.shape:
+        return pd.Series(result, index=template.index, name=template.name)
+    return float(result) if result.ndim == 0 else result
 
 
 def estimate_poisson_ratio(vp, vs):
@@ -534,35 +600,41 @@ def estimate_young_modulus(rhob, vp, vs):
     return young_modulus
 
 
-def estimate_shmin(vp, vs, rhob, gr, tvd, biot_coef=1):
-    """Estimate minimum horizontal stress (Shmin) using an empirical formula.
+def estimate_shmin(vp, vs, rhob, gr, tvd, biot_coef=1, rhob_water=1.0):
+    """Estimate total minimum horizontal stress (Shmin) with the uniaxial-strain model.
 
-    This function calculates Shmin based on Poisson's ratio, overburden stress,
-    pore pressure, and Biot's coefficient. It internally estimates several
-    required parameters if they are not provided.
+    ``Shmin = nu / (1 - nu) * (Sv - alpha * Pp) + alpha * Pp``, where ``Sv`` is the
+    integrated overburden, ``Pp`` is Eaton sonic pore pressure against a shale normal
+    compaction trend, and ``nu`` is the dynamic Poisson's ratio. All pressures are in MPa.
+    Where no compaction trend can be fitted, pore pressure falls back to hydrostatic.
 
     Args:
         vp (np.ndarray): P-wave velocity [m/s].
         vs (np.ndarray): S-wave velocity [m/s].
         rhob (np.ndarray): Bulk density [g/cm³].
         gr (np.ndarray): Gamma ray log [API].
-        tvd (np.ndarray): True vertical depth [m].
+        tvd (np.ndarray): True vertical depth below the mudline [m]. Density above the
+            first sample is assumed equal to the first sample.
         biot_coef (float, optional): Biot's coefficient, representing the ratio of fluid
                                      pressure to rock stress. Defaults to 1.
+        rhob_water (float, optional): Pore-water density for hydrostatic pressure [g/cm³]. Defaults to 1.0.
 
     Returns:
-        np.ndarray: Estimated minimum horizontal stress (Shmin) [MPa].
+        np.ndarray: Estimated total minimum horizontal stress (Shmin) [MPa].
     """
-    hydrostatic_pres = estimate_hydrostatic_pressure(tvd)
+    vp = np.asarray(vp, dtype=float)
+    hydrostatic_pres = estimate_hydrostatic_pressure(tvd, rhob_water=rhob_water)
     overburden_pres = estimate_overburden_pressure(rhob, tvd)
     vshale = estimate_vsh_gr(gr)
-    dtc_shale = estimate_normal_compaction_trend_dt(1 / vp, vshale, tvd)
+    dtc = 1e6 / (vp * 3.28084)  # m/s -> us/ft
+    dtc_shale = estimate_normal_compaction_trend_dt(dtc, vshale, tvd)
     pore_pres = estimate_pore_pressure_dt(
-        overburden_pres, hydrostatic_pres, 1 / vp, dtc_shale
+        overburden_pres, hydrostatic_pres, dtc, dtc_shale
     )
+    pore_pres = np.where(np.isfinite(pore_pres), pore_pres, hydrostatic_pres)
     poisson_ratio = estimate_poisson_ratio(vp, vs)
     k = poisson_ratio / (1 - poisson_ratio)
-    return k * (overburden_pres - pore_pres * biot_coef)
+    return k * (overburden_pres - pore_pres * biot_coef) + pore_pres * biot_coef
 
 
 def estimate_mohrs_circle(sigma1, sigma3):

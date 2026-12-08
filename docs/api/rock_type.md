@@ -17,3 +17,9 @@ density and hydrogen-index curves from TVD, temperature/pressure profiles, and
 fluid composition. Supply `temp_curve` and/or `pres_curve` to use measured well
 logs instead of the synthesized gradients. Returned densities are in g/cc,
 pressure is in MPa, and temperature is in °C.
+
+`hydrostatic_pressure()` returns absolute pressure (MPa) from a linear gradient,
+and `estimate_rho_mf_at_depth()` returns the downhole mud-filtrate density
+(g/cc) for WBM (Batzle & Wang brine, salinity given directly or back-calculated
+from a surface `Rmf`) or OBM/SBM (base-oil thermal and pressure correction).
+See tutorial 02.3 for a worked example.

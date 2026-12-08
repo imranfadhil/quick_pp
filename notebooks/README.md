@@ -1,13 +1,22 @@
 # `quick_pp` Example & Showcase Notebooks
 
-This directory contains interactive Jupyter notebooks organized into numbered workflow series (`01` through `04`) and standalone topic examples covering data ingestion, exploratory data analysis, deterministic petrophysics, rock physics, and **Field Development Planning (FDP) & Physics-Informed Machine Learning (PIML)**.
+This directory contains interactive Jupyter notebooks organized into numbered workflow series (`01` through `05`) and standalone topic examples covering data ingestion, exploratory data analysis, log conditioning, deterministic petrophysics, rock physics and geomechanics, and **Field Development Planning (FDP) & Physics-Informed Machine Learning (PIML)**. The numbered series are also rendered in the documentation site.
 
 ---
 
-## `01` & `02` Series — Data Ingestion & Exploratory Data Analysis (EDA)
+## `01` Series — Data Loading & Exploratory Data Analysis (Volve 15/9-19 A)
 
-- **[`01_data_handler.ipynb`](01_data_handler.ipynb)** — Ingest raw LAS files and core datasets (e.g., `VOLVE` clastic or `COSTA` carbonate fields) into a local SQLite database or `.qppp` project file using `DBConnector` and `Project`.
-- **[`02_EDA.ipynb`](02_EDA.ipynb)** — Generate multi-well and single-well profiling reports, cross-well log distribution comparisons, and data completeness/QAQC summaries.
+- **[`01_1_volve_data_loading.ipynb`](01_1_volve_data_loading.ipynb)** — Read LAS (`read_las_files`), inspect the header and curve inventory, standardise mnemonics and units, compute TVD from the deviation survey, depth-match RCA core and facies, and export to LAS and Parquet.
+- **[`01_2_volve_eda.ipynb`](01_2_volve_eda.ipynb)** — Data coverage, spike screening (`handle_outer_limit`), static composite log, distributions by facies, crossplots, correlations, core-log comparison and hole quality.
+
+---
+
+## `02` Series — Log Conditioning & Environmental Corrections
+
+- **[`02_1_badhole_flagging_and_reconstruction.ipynb`](02_1_badhole_flagging_and_reconstruction.ipynb)** — Bad-hole flagging (`badhole_flagging`) and RHOB reconstruction (`reconstruct_badhole_rhob`) on a synthetic well.
+- **[`02_2_invasion_profile.ipynb`](02_2_invasion_profile.ipynb)** — Resistivity invasion inversion (`invert_invasion_profile`) and profile interpretation (`classify_invasion_profile`).
+- **[`02_3_depth_based_fluid_and_rw_estimates.ipynb`](02_3_depth_based_fluid_and_rw_estimates.ipynb)** — Temperature, pressure, fluid densities and Rw/Rmf with depth (`hydrostatic_pressure`, `estimate_rho_mf_at_depth`, `estimate_rw_at_depth`).
+- **[`02_4_pressure_gradients_and_fluid_contacts.ipynb`](02_4_pressure_gradients_and_fluid_contacts.ipynb)** — Formation pressure QC, gradient fits and GOC/FWL with P10/P50/P90 (`FormationPressureAnalyzer`).
 
 ---
 
@@ -44,13 +53,12 @@ This directory contains interactive Jupyter notebooks organized into numbered wo
 - **[`sand_silt_clay-examples.ipynb`](sand_silt_clay-examples.ipynb)** — Standalone `SandSiltClay` model, hydrocarbon correction, porosity, permeability, and Waxman-Smits saturation without a database wrapper.
 - **[`sand_shale-examples.ipynb`](sand_shale-examples.ipynb)** — Standalone binary `SandShale` model and neutron-density crossplot porosity.
 - **[`multi_mineral-examples.ipynb`](multi_mineral-examples.ipynb)** — Optimization-based multi-mineral inversion (`MultiMineral`) for clastic and carbonate (`COSTA`) mineral assemblages.
-- **[`fluid_contact-example.ipynb`](fluid_contact-example.ipynb)** — Wireline formation tester (`MDT`/`RFT`) pressure-depth gradient fitting (`fit_pressure_gradient`, `fluid_contact_plot`) for `GOC` and `OWC` identification.
 - **[`API_sand_silt_clay_examples.ipynb`](API_sand_silt_clay_examples.ipynb)** — Calling the `quick_pp` FastAPI backend endpoints (`/api/v1/...`) over HTTP for petrophysical evaluation.
 
-### Rock Physics & Geomechanics (`rp_*`)
-- **[`rp_geomech.ipynb`](rp_geomech.ipynb)** — Mohr-Coulomb failure envelopes (`plot_mohrs_circle`), rock strength (`estimate_rock_strength`), dynamic-to-static elastic moduli, and in-situ stress profiles.
-- **[`rp_geophysics.ipynb`](rp_geophysics.ipynb)** — Geophysical well-tie & seismic utilities (`segysak` SEG-Y inspection, acoustic impedance, reflection coefficients, wavelets, and synthetic seismograms).
-- **[`rp_rpm.ipynb`](rp_rpm.ipynb)** — Gassmann fluid substitution, Voigt-Reuss-Hill / Hashin-Shtrikman bounds, and Rock Physics Templates (`RPT`: $V_p/V_s$ vs. Acoustic Impedance).
+### Rock Physics, Geomechanics & Geophysics
+- **[`05_1_rock_physics_models.ipynb`](05_1_rock_physics_models.ipynb)** — Elastic moduli from sonic, QC and fluid-typing crossplots, elastic bounds, QI screening and rock physics templates (`rpt_plot`).
+- **[`05_2_geomechanics.ipynb`](05_2_geomechanics.ipynb)** — Overburden, Eaton pore pressure, uniaxial-strain Shmin, Mohr-Coulomb rock strength and a breakout/fracture mud-weight window.
+- **[`rp_geophysics.ipynb`](rp_geophysics.ipynb)** — Geophysical well-tie & seismic utilities (`segysak` SEG-Y inspection, acoustic impedance, reflection coefficients, wavelets, and synthetic seismograms). Needs the Volve seismic cube, which is not in the repository.
 
 ### Interactive Plotting Utilities
 - **[`well_plotter.ipynb`](well_plotter.ipynb)** — Customizing multi-track interactive Plotly well log displays (`plotly_log`, `TRACE_DEFS`, `COLOR_DICT`).
