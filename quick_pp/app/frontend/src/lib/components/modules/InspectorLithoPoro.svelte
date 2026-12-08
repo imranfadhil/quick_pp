@@ -198,6 +198,23 @@
 		}[];
 	} | null>(null);
 
+	let coalSummary = $state<{
+		candidates: number;
+		rejected_washout: number;
+		rejected_gr: number;
+		rejected_rt: number;
+		rescued_washout_coal: number;
+		base_count: number;
+		final_count: number;
+		guards_active?: {
+			washout?: boolean;
+			gr?: boolean;
+			rt?: boolean;
+			dtc?: boolean;
+			pef?: boolean;
+		};
+	} | null>(null);
+
 	let badholeRhobSummary = $state<{
 		source?: string;
 		method_requested: string;
@@ -788,8 +805,12 @@
 			coal_bridge_gap: Math.round(lp.coalBridgeGap ?? 2),
 			coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
 			coal_exclude_washout: lp.coalExcludeWashout ?? true,
-			coal_washout_dcali: lp.coalWashoutDcali ?? 2.5,
+			coal_washout_dcali: lp.coalWashoutDcali ?? 1.5,
+			coal_drho_max: lp.coalExcludeWashout ? (lp.coalDrhoMax ?? 0.15) : null,
 			coal_gr_max: lp.coalUseGrGuard ? lp.coalGrMax : null,
+			coal_rt_min: lp.coalUseRtGuard ? (lp.coalRtMin ?? 5.0) : null,
+			coal_rt_contrast_min: lp.coalUseRtGuard ? (lp.coalRtContrastMin ?? 1.5) : 0.0,
+			coal_dtc_min: lp.coalDtcMin ?? 105,
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
 			badhole_rhob_include_nphi:
@@ -965,6 +986,7 @@
 				badholeRhobSummary = (lithData as any).badhole_rhob_summary ?? null;
 				badholeNphiSummary = (lithData as any).badhole_nphi_summary ?? null;
 				badholeNdSummary = (lithData as any).badhole_nd_summary ?? null;
+				coalSummary = (lithData as any).coal_summary ?? null;
 				if (badholeRhobSummary) {
 					workbench.badholeRhobLastMeta = {
 						wellId: workbench.wellId,
@@ -2605,7 +2627,7 @@
 							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 							onchange={() => executeLithoPoro(false)}
 						/>
-						<span>Exclude Caliper Washouts (DCALI Guard)</span>
+						<span>Exclude Washouts (DCALI / DRHO Guard)</span>
 					</label>
 					{#if workbench.lithoParams.coalExcludeWashout}
 						<NumericScrubber
@@ -2618,6 +2640,16 @@
 							decimals={2}
 							onrun={() => executeLithoPoro(false)}
 						/>
+						<NumericScrubber
+							label="Max |DRHO| Standoff"
+							bind:value={workbench.lithoParams.coalDrhoMax}
+							unit="g/cc"
+							min={0.05}
+							max={0.5}
+							step={0.01}
+							decimals={2}
+							onrun={() => executeLithoPoro(false)}
+						/>
 					{/if}
 					<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
 						<input
@@ -2626,11 +2658,11 @@
 							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 							onchange={() => executeLithoPoro(false)}
 						/>
-						<span>Exclude High-GR Shales (Max GR Guard)</span>
+						<span>Exclude High-GR Shales (Max GR/CGR Guard)</span>
 					</label>
 					{#if workbench.lithoParams.coalUseGrGuard}
 						<NumericScrubber
-							label="Max GR for Coal"
+							label="Max GR / CGR for Coal"
 							bind:value={workbench.lithoParams.coalGrMax}
 							unit="gAPI"
 							min={30}
@@ -2639,6 +2671,62 @@
 							decimals={0}
 							onrun={() => executeLithoPoro(false)}
 						/>
+					{/if}
+					<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+						<input
+							type="checkbox"
+							bind:checked={workbench.lithoParams.coalUseRtGuard}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+							onchange={() => executeLithoPoro(false)}
+						/>
+						<span>Require High Resistivity (Min RT Guard)</span>
+					</label>
+					{#if workbench.lithoParams.coalUseRtGuard}
+						<NumericScrubber
+							label="Min Deep RT for Coal"
+							bind:value={workbench.lithoParams.coalRtMin}
+							unit="Ω·m"
+							min={1.0}
+							max={100.0}
+							step={0.5}
+							decimals={1}
+							onrun={() => executeLithoPoro(false)}
+						/>
+						<NumericScrubber
+							label="Thin-Bed RT Contrast"
+							bind:value={workbench.lithoParams.coalRtContrastMin}
+							unit="×"
+							min={0.0}
+							max={5.0}
+							step={0.1}
+							decimals={1}
+							onrun={() => executeLithoPoro(false)}
+						/>
+					{/if}
+					{#if coalSummary && (coalSummary.candidates > 0 || coalSummary.final_count > 0)}
+						<div
+							class="mt-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[10px] text-[var(--text-secondary)]"
+						>
+							<div class="flex items-center justify-between font-medium text-[var(--text-primary)]">
+								<span>Coal QC Summary</span>
+								<span class="mono-num">{coalSummary.final_count} pts flagged</span>
+							</div>
+							<div class="mono-num mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[9.5px]">
+								<span>Cand: {coalSummary.candidates}</span>
+								{#if coalSummary.rejected_washout > 0}
+									<span class="text-amber-700">-{coalSummary.rejected_washout} washout</span>
+								{/if}
+								{#if coalSummary.rejected_gr > 0}
+									<span class="text-amber-700">-{coalSummary.rejected_gr} high-GR</span>
+								{/if}
+								{#if coalSummary.rejected_rt > 0}
+									<span class="text-amber-700">-{coalSummary.rejected_rt} low-RT</span>
+								{/if}
+								{#if coalSummary.rescued_washout_coal > 0}
+									<span class="text-emerald-700">+{coalSummary.rescued_washout_coal} confirmed WO coal</span>
+								{/if}
+							</div>
+						</div>
 					{/if}
 				</div>
 			{/if}

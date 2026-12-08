@@ -48,6 +48,7 @@ from quick_pp.machine_learning.feature_engineering import (
     acoustic_impedance_feature,
     apparent_matrix_density,
     coal_flagging,
+    coal_flagging_from_df,
     gas_xover,
     mn_lithology_parameters,
     tight_streak_flagging,
@@ -766,8 +767,15 @@ def tool_run_well_qaqc(
         save_cols.append("TIGHT_FLAG")
         tight_count = int((t_flag >= 1.0).sum())
         if "NPHI" in df.columns:
-            nphi_s = pd.to_numeric(df["NPHI"], errors="coerce")
-            c_flag = coal_flagging(nphi_s, rhob_s)
+            c_mask, _ = coal_flagging_from_df(
+                df,
+                window_size=21,
+                trend_factor=0.1,
+                buffer_pts=0,
+                bridge_gap=0,
+                adaptive_shoulder=False,
+            )
+            c_flag = c_mask.astype(float)
             out_df["COAL_FLAG"] = c_flag
             save_cols.append("COAL_FLAG")
             coal_count = int((c_flag >= 1.0).sum())
@@ -1187,7 +1195,7 @@ def tool_evaluate_with_conformal_bounds(
             "RHOMA_APP": apparent_matrix_density(rhob_v, nphi_v),
             "AI": acoustic_impedance_feature(rhob_v, dtc_v),
             "TIGHT_FLAG": tight_streak_flagging(rhob_v, rt_v),
-            "COAL_FLAG": coal_flagging(nphi_v, rhob_v),
+            "COAL_FLAG": coal_flagging(nphi_v, rhob_v, gr=gr_v, rt=rt_v, dtc=dtc_v),
         }
     )
     m_lith, n_lith = mn_lithology_parameters(rhob_v, nphi_v, dtc_v)

@@ -104,8 +104,7 @@ from quick_pp.lithology.sand_shale import SandShale
 from quick_pp.lithology.sand_silt_clay import SandSiltClay
 from quick_pp.lithology.thin_beds import ThinBeds
 from quick_pp.machine_learning.feature_engineering import (
-    coal_flagging,
-    refine_coal_mask,
+    coal_flagging_from_df,
 )
 from quick_pp.permeability import (
     choo_permeability,
@@ -631,6 +630,84 @@ def _resolve_multi_mineral_input_logs(
     return logs, valid_mask
 
 
+def _compute_coal_mask_with_diagnostics(
+    df: pd.DataFrame,
+    enable_coal_flagging: bool = False,
+    coal_rhob_max: float = 2.0,
+    coal_nphi_min: float = 0.30,
+    coal_window_size: int = 41,
+    coal_trend_factor: float = 0.05,
+    coal_buffer_pts: int = 1,
+    coal_bridge_gap: int = 2,
+    coal_adaptive_shoulder: bool = True,
+    coal_max_adaptive_pts: int = 2,
+    coal_exclude_washout: bool = True,
+    coal_washout_dcali: float = 1.5,
+    coal_drho_max: Optional[float] = 0.15,
+    coal_gr_max: Optional[float] = 85.0,
+    coal_rt_min: Optional[float] = 5.0,
+    coal_rt_contrast_min: float = 1.5,
+    coal_dtc_min: Optional[float] = 105.0,
+) -> Tuple[pd.Series, Dict[str, Any]]:
+    """Compute boolean mask and QC diagnostics for coal intervals using multi-log
+    density-neutron, GR/CGR, RT (absolute + thin-bed contrast), DTC/PEF, and
+    caliper/DRHO borehole-quality guards.
+    """
+    empty_diag: Dict[str, Any] = {
+        "candidates": 0,
+        "rejected_washout": 0,
+        "rejected_gr": 0,
+        "rejected_rt": 0,
+        "rescued_washout_coal": 0,
+        "base_count": 0,
+        "final_count": 0,
+        "guards_active": {
+            "washout": False,
+            "gr": False,
+            "rt": False,
+            "dtc": False,
+            "pef": False,
+        },
+    }
+    if not enable_coal_flagging:
+        return pd.Series(False, index=df.index, dtype=bool), empty_diag
+    nphi_col = _resolve_log_column(df, "NPHI", use_hc_corrected=False)
+    rhob_col = _resolve_log_column(df, "RHOB", use_hc_corrected=False)
+    if nphi_col is None or rhob_col is None:
+        return pd.Series(False, index=df.index, dtype=bool), empty_diag
+
+    # Prefer uranium-free CGR when available so U-bearing coals aren't falsely rejected
+    gr_col = _resolve_log_column(df, "CGR", use_hc_corrected=False)
+    if gr_col is None or not pd.to_numeric(df[gr_col], errors="coerce").notna().any():
+        gr_col = _resolve_log_column(df, "GR", use_hc_corrected=False)
+    rt_col = _resolve_log_column(df, "RT", use_hc_corrected=False)
+
+    return coal_flagging_from_df(
+        df,
+        rhob_threshold=float(coal_rhob_max),
+        nphi_threshold=float(coal_nphi_min),
+        window_size=max(int(coal_window_size), 3),
+        trend_factor=max(float(coal_trend_factor), 0.0),
+        include_extreme=True,
+        gr_max=float(coal_gr_max) if coal_gr_max is not None else None,
+        rt_min=float(coal_rt_min) if coal_rt_min is not None else None,
+        rt_contrast_min=max(float(coal_rt_contrast_min), 0.0),
+        dtc_min=float(coal_dtc_min) if coal_dtc_min is not None else None,
+        washout_dcali=float(coal_washout_dcali),
+        drho_max=float(coal_drho_max) if coal_drho_max is not None else None,
+        exclude_washout=bool(coal_exclude_washout),
+        buffer_pts=max(int(coal_buffer_pts), 0),
+        bridge_gap=max(int(coal_bridge_gap), 0),
+        adaptive_shoulder=bool(coal_adaptive_shoulder),
+        max_adaptive_pts=max(int(coal_max_adaptive_pts), 0),
+        rhob_shoulder_max=min(float(coal_rhob_max) + 0.35, 2.40),
+        nphi_col=nphi_col,
+        rhob_col=rhob_col,
+        gr_col=gr_col,
+        rt_col=rt_col,
+    )
+
+
 def _compute_coal_mask(
     df: pd.DataFrame,
     enable_coal_flagging: bool = False,
@@ -642,94 +719,37 @@ def _compute_coal_mask(
     coal_bridge_gap: int = 2,
     coal_adaptive_shoulder: bool = True,
     coal_max_adaptive_pts: int = 2,
-    coal_exclude_washout: bool = False,
-    coal_washout_dcali: float = 2.5,
-    coal_gr_max: Optional[float] = None,
+    coal_exclude_washout: bool = True,
+    coal_washout_dcali: float = 1.5,
+    coal_drho_max: Optional[float] = 0.15,
+    coal_gr_max: Optional[float] = 85.0,
+    coal_rt_min: Optional[float] = 5.0,
+    coal_rt_contrast_min: float = 1.5,
+    coal_dtc_min: Optional[float] = 105.0,
 ) -> pd.Series:
-    """Compute boolean mask for coal intervals using raw NPHI and RHOB logs, with
-    boundary buffering, gap bridging, adaptive shoulder recovery, and optional
-    caliper-washout / high-GR shale guards.
+    """Compute boolean mask for coal intervals using multi-log NPHI/RHOB, GR/CGR, RT,
+    DTC/PEF, and borehole-quality (DCALI/DRHO) guards with shoulder refinement.
     """
-    if not enable_coal_flagging:
-        return pd.Series(False, index=df.index, dtype=bool)
-    nphi_col = _resolve_log_column(df, "NPHI", use_hc_corrected=False)
-    rhob_col = _resolve_log_column(df, "RHOB", use_hc_corrected=False)
-    if nphi_col is None or rhob_col is None:
-        return pd.Series(False, index=df.index, dtype=bool)
-    nphi_raw = pd.to_numeric(df[nphi_col], errors="coerce")
-    rhob_raw = pd.to_numeric(df[rhob_col], errors="coerce")
-    valid = nphi_raw.notna() & rhob_raw.notna()
-    if not valid.any():
-        return pd.Series(False, index=df.index, dtype=bool)
-
-    tf = max(float(coal_trend_factor), 0.0)
-    win = max(int(coal_window_size), 3)
-    buf = max(int(coal_buffer_pts), 0)
-    gap = max(int(coal_bridge_gap), 0)
-    adaptive = bool(coal_adaptive_shoulder)
-    max_adapt = max(int(coal_max_adaptive_pts), 0)
-
-    if tf > 1e-6:
-        flagged = coal_flagging(
-            nphi_raw,
-            rhob_raw,
-            rhob_threshold=float(coal_rhob_max),
-            nphi_threshold=float(coal_nphi_min),
-            window_size=win,
-            trend_factor=tf,
-        )
-        # Also include unequivocal thick coal beds that may exceed the rolling window width
-        extreme_coal = (rhob_raw < min(float(coal_rhob_max) - 0.12, 1.85)) & (
-            nphi_raw > max(float(coal_nphi_min) + 0.05, 0.38)
-        )
-        base_mask = ((flagged >= 0.5) | extreme_coal).fillna(False).to_numpy(dtype=bool)
-    else:
-        base_mask = (
-            ((rhob_raw < float(coal_rhob_max)) & (nphi_raw > float(coal_nphi_min)))
-            .fillna(False)
-            .to_numpy(dtype=bool)
-        )
-
-    # Guard against washed-out shales being misclassified as coal seams
-    if coal_exclude_washout and base_mask.any():
-        dcali_s: Optional[pd.Series] = None
-        if "DCALI" in df.columns:
-            dcali_s = pd.to_numeric(df["DCALI"], errors="coerce")
-        elif "CALI" in df.columns and "BS" in df.columns:
-            dcali_s = pd.to_numeric(df["CALI"], errors="coerce") - pd.to_numeric(
-                df["BS"], errors="coerce"
-            )
-        if dcali_s is not None and dcali_s.notna().any():
-            washout_excl = (
-                (dcali_s >= float(coal_washout_dcali))
-                .fillna(False)
-                .to_numpy(dtype=bool)
-            )
-            base_mask = base_mask & (~washout_excl)
-
-    if coal_gr_max is not None and base_mask.any():
-        gr_col = _resolve_log_column(df, "GR", use_hc_corrected=False)
-        if gr_col is not None:
-            gr_raw = pd.to_numeric(df[gr_col], errors="coerce")
-            high_gr_excl = (
-                (gr_raw > float(coal_gr_max)).fillna(False).to_numpy(dtype=bool)
-            )
-            base_mask = base_mask & (~high_gr_excl)
-
-    if buf > 0 or gap > 0 or adaptive:
-        refined = refine_coal_mask(
-            base_mask,
-            rhob=rhob_raw.to_numpy(dtype=float),
-            nphi=nphi_raw.to_numpy(dtype=float),
-            buffer_pts=buf,
-            bridge_gap=gap,
-            adaptive_shoulder=adaptive,
-            max_adaptive_pts=max_adapt,
-            rhob_shoulder_max=min(float(coal_rhob_max) + 0.35, 2.40),
-        )
-        return pd.Series(refined, index=df.index, dtype=bool)
-
-    return pd.Series(base_mask, index=df.index, dtype=bool)
+    mask, _ = _compute_coal_mask_with_diagnostics(
+        df,
+        enable_coal_flagging=enable_coal_flagging,
+        coal_rhob_max=coal_rhob_max,
+        coal_nphi_min=coal_nphi_min,
+        coal_window_size=coal_window_size,
+        coal_trend_factor=coal_trend_factor,
+        coal_buffer_pts=coal_buffer_pts,
+        coal_bridge_gap=coal_bridge_gap,
+        coal_adaptive_shoulder=coal_adaptive_shoulder,
+        coal_max_adaptive_pts=coal_max_adaptive_pts,
+        coal_exclude_washout=coal_exclude_washout,
+        coal_washout_dcali=coal_washout_dcali,
+        coal_drho_max=coal_drho_max,
+        coal_gr_max=coal_gr_max,
+        coal_rt_min=coal_rt_min,
+        coal_rt_contrast_min=coal_rt_contrast_min,
+        coal_dtc_min=coal_dtc_min,
+    )
+    return mask
 
 
 def _resolve_fluid_zone_array(
@@ -1795,7 +1815,27 @@ def _resolve_badhole_mask(
     )
 
 
-def _resolve_baseline_coal_mask(
+def _coal_kwargs_from_req(req: Any) -> Dict[str, Any]:
+    """Extract unified coal-flagging kwargs from any workspace request object."""
+    return {
+        "coal_rhob_max": req.coal_rhob_max,
+        "coal_nphi_min": req.coal_nphi_min,
+        "coal_window_size": req.coal_window_size,
+        "coal_trend_factor": req.coal_trend_factor,
+        "coal_buffer_pts": req.coal_buffer_pts,
+        "coal_bridge_gap": req.coal_bridge_gap,
+        "coal_adaptive_shoulder": req.coal_adaptive_shoulder,
+        "coal_exclude_washout": req.coal_exclude_washout,
+        "coal_washout_dcali": req.coal_washout_dcali,
+        "coal_drho_max": getattr(req, "coal_drho_max", 0.15),
+        "coal_gr_max": req.coal_gr_max,
+        "coal_rt_min": getattr(req, "coal_rt_min", 5.0),
+        "coal_rt_contrast_min": getattr(req, "coal_rt_contrast_min", 1.5),
+        "coal_dtc_min": getattr(req, "coal_dtc_min", 105.0),
+    }
+
+
+def _resolve_baseline_coal_mask_with_diagnostics(
     df: pd.DataFrame,
     enable_coal_flagging: bool = False,
     coal_rhob_max: float = 2.0,
@@ -1805,13 +1845,17 @@ def _resolve_baseline_coal_mask(
     coal_buffer_pts: int = 1,
     coal_bridge_gap: int = 2,
     coal_adaptive_shoulder: bool = True,
-    coal_exclude_washout: bool = False,
-    coal_washout_dcali: float = 2.5,
-    coal_gr_max: Optional[float] = None,
-) -> pd.Series:
-    """Resolve pristine baseline boolean mask for coal intervals prior to interactive manual overrides."""
+    coal_exclude_washout: bool = True,
+    coal_washout_dcali: float = 1.5,
+    coal_drho_max: Optional[float] = 0.15,
+    coal_gr_max: Optional[float] = 85.0,
+    coal_rt_min: Optional[float] = 5.0,
+    coal_rt_contrast_min: float = 1.5,
+    coal_dtc_min: Optional[float] = 105.0,
+) -> Tuple[pd.Series, Optional[Dict[str, Any]]]:
+    """Resolve pristine baseline coal mask and optional multi-log QC diagnostics."""
     if enable_coal_flagging:
-        return _compute_coal_mask(
+        return _compute_coal_mask_with_diagnostics(
             df,
             enable_coal_flagging=True,
             coal_rhob_max=coal_rhob_max,
@@ -1823,14 +1867,58 @@ def _resolve_baseline_coal_mask(
             coal_adaptive_shoulder=coal_adaptive_shoulder,
             coal_exclude_washout=coal_exclude_washout,
             coal_washout_dcali=coal_washout_dcali,
+            coal_drho_max=coal_drho_max,
             coal_gr_max=coal_gr_max,
+            coal_rt_min=coal_rt_min,
+            coal_rt_contrast_min=coal_rt_contrast_min,
+            coal_dtc_min=coal_dtc_min,
         )
     for col in ("COAL_FLAG_BASE", "COAL_FLAG_RAW"):
         if col in df.columns:
             s = pd.to_numeric(df[col], errors="coerce")
             if s.notna().any():
-                return (s.fillna(0.0) >= 0.5).astype(bool)
-    return pd.Series(False, index=df.index, dtype=bool)
+                return (s.fillna(0.0) >= 0.5).astype(bool), None
+    return pd.Series(False, index=df.index, dtype=bool), None
+
+
+def _resolve_baseline_coal_mask(
+    df: pd.DataFrame,
+    enable_coal_flagging: bool = False,
+    coal_rhob_max: float = 2.0,
+    coal_nphi_min: float = 0.30,
+    coal_window_size: int = 41,
+    coal_trend_factor: float = 0.05,
+    coal_buffer_pts: int = 1,
+    coal_bridge_gap: int = 2,
+    coal_adaptive_shoulder: bool = True,
+    coal_exclude_washout: bool = True,
+    coal_washout_dcali: float = 1.5,
+    coal_drho_max: Optional[float] = 0.15,
+    coal_gr_max: Optional[float] = 85.0,
+    coal_rt_min: Optional[float] = 5.0,
+    coal_rt_contrast_min: float = 1.5,
+    coal_dtc_min: Optional[float] = 105.0,
+) -> pd.Series:
+    """Resolve pristine baseline boolean mask for coal intervals prior to interactive manual overrides."""
+    mask, _ = _resolve_baseline_coal_mask_with_diagnostics(
+        df,
+        enable_coal_flagging=enable_coal_flagging,
+        coal_rhob_max=coal_rhob_max,
+        coal_nphi_min=coal_nphi_min,
+        coal_window_size=coal_window_size,
+        coal_trend_factor=coal_trend_factor,
+        coal_buffer_pts=coal_buffer_pts,
+        coal_bridge_gap=coal_bridge_gap,
+        coal_adaptive_shoulder=coal_adaptive_shoulder,
+        coal_exclude_washout=coal_exclude_washout,
+        coal_washout_dcali=coal_washout_dcali,
+        coal_drho_max=coal_drho_max,
+        coal_gr_max=coal_gr_max,
+        coal_rt_min=coal_rt_min,
+        coal_rt_contrast_min=coal_rt_contrast_min,
+        coal_dtc_min=coal_dtc_min,
+    )
+    return mask
 
 
 def _apply_coal_badhole_manual_overrides(
@@ -2672,20 +2760,44 @@ class WorkspaceHCCorrectionRequest(
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
     coal_exclude_washout: bool = Field(
-        False,
-        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+        True,
+        description="Exclude caliper/DRHO-confirmed washouts from auto coal flagging unless jointly confirmed by low GR, high RT, and slow coal DTC",
     )
     coal_washout_dcali: float = Field(
-        2.5,
+        1.5,
         ge=0.5,
         le=12.0,
         description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
     )
+    coal_drho_max: Optional[float] = Field(
+        0.15,
+        gt=0.0,
+        le=1.0,
+        description="Maximum |DRHO| (g/cc) before treating low-RHOB/high-NPHI intervals as density pad standoff badhole",
+    )
     coal_gr_max: Optional[float] = Field(
-        None,
+        85.0,
         gt=0.0,
         le=300.0,
-        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+        description="Optional max Gamma Ray / CGR (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    coal_rt_min: Optional[float] = Field(
+        5.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep resistivity RT (ohm-m) for auto coal flagging; intervals below this without local RT contrast are rejected as non-coal",
+    )
+    coal_rt_contrast_min: float = Field(
+        1.5,
+        ge=0.0,
+        le=20.0,
+        description="Minimum local RT / rolling-median(RT) ratio to preserve thin coal seams in conductive shales",
+    )
+    coal_dtc_min: Optional[float] = Field(
+        105.0,
+        gt=40.0,
+        le=220.0,
+        description="Optional min compressional slowness DTC (us/ft) used as positive sonic confirmation for coal",
     )
     badhole_treatment: str = Field(
         "none",
@@ -2745,20 +2857,44 @@ class WorkspaceDenCorrectionRequest(
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
     coal_exclude_washout: bool = Field(
-        False,
-        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+        True,
+        description="Exclude caliper/DRHO-confirmed washouts from auto coal flagging unless jointly confirmed by low GR, high RT, and slow coal DTC",
     )
     coal_washout_dcali: float = Field(
-        2.5,
+        1.5,
         ge=0.5,
         le=12.0,
         description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
     )
+    coal_drho_max: Optional[float] = Field(
+        0.15,
+        gt=0.0,
+        le=1.0,
+        description="Maximum |DRHO| (g/cc) before treating low-RHOB/high-NPHI intervals as density pad standoff badhole",
+    )
     coal_gr_max: Optional[float] = Field(
-        None,
+        85.0,
         gt=0.0,
         le=300.0,
-        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+        description="Optional max Gamma Ray / CGR (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    coal_rt_min: Optional[float] = Field(
+        5.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep resistivity RT (ohm-m) for auto coal flagging; intervals below this without local RT contrast are rejected as non-coal",
+    )
+    coal_rt_contrast_min: float = Field(
+        1.5,
+        ge=0.0,
+        le=20.0,
+        description="Minimum local RT / rolling-median(RT) ratio to preserve thin coal seams in conductive shales",
+    )
+    coal_dtc_min: Optional[float] = Field(
+        105.0,
+        gt=40.0,
+        le=220.0,
+        description="Optional min compressional slowness DTC (us/ft) used as positive sonic confirmation for coal",
     )
     protect_hc_rows: bool = Field(
         True,
@@ -2835,20 +2971,44 @@ class WorkspaceBadholeRhobReconstructRequest(
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
     coal_exclude_washout: bool = Field(
-        False,
-        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+        True,
+        description="Exclude caliper/DRHO-confirmed washouts from auto coal flagging unless jointly confirmed by low GR, high RT, and slow coal DTC",
     )
     coal_washout_dcali: float = Field(
-        2.5,
+        1.5,
         ge=0.5,
         le=12.0,
         description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
     )
+    coal_drho_max: Optional[float] = Field(
+        0.15,
+        gt=0.0,
+        le=1.0,
+        description="Maximum |DRHO| (g/cc) before treating low-RHOB/high-NPHI intervals as density pad standoff badhole",
+    )
     coal_gr_max: Optional[float] = Field(
-        None,
+        85.0,
         gt=0.0,
         le=300.0,
-        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+        description="Optional max Gamma Ray / CGR (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    coal_rt_min: Optional[float] = Field(
+        5.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep resistivity RT (ohm-m) for auto coal flagging; intervals below this without local RT contrast are rejected as non-coal",
+    )
+    coal_rt_contrast_min: float = Field(
+        1.5,
+        ge=0.0,
+        le=20.0,
+        description="Minimum local RT / rolling-median(RT) ratio to preserve thin coal seams in conductive shales",
+    )
+    coal_dtc_min: Optional[float] = Field(
+        105.0,
+        gt=40.0,
+        le=220.0,
+        description="Optional min compressional slowness DTC (us/ft) used as positive sonic confirmation for coal",
     )
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
@@ -3042,20 +3202,44 @@ class WorkspaceLithologyRequest(
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
     coal_exclude_washout: bool = Field(
-        False,
-        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+        True,
+        description="Exclude caliper/DRHO-confirmed washouts from auto coal flagging unless jointly confirmed by low GR, high RT, and slow coal DTC",
     )
     coal_washout_dcali: float = Field(
-        2.5,
+        1.5,
         ge=0.5,
         le=12.0,
         description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
     )
+    coal_drho_max: Optional[float] = Field(
+        0.15,
+        gt=0.0,
+        le=1.0,
+        description="Maximum |DRHO| (g/cc) before treating low-RHOB/high-NPHI intervals as density pad standoff badhole",
+    )
     coal_gr_max: Optional[float] = Field(
-        None,
+        85.0,
         gt=0.0,
         le=300.0,
-        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+        description="Optional max Gamma Ray / CGR (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    coal_rt_min: Optional[float] = Field(
+        5.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep resistivity RT (ohm-m) for auto coal flagging; intervals below this without local RT contrast are rejected as non-coal",
+    )
+    coal_rt_contrast_min: float = Field(
+        1.5,
+        ge=0.0,
+        le=20.0,
+        description="Minimum local RT / rolling-median(RT) ratio to preserve thin coal seams in conductive shales",
+    )
+    coal_dtc_min: Optional[float] = Field(
+        105.0,
+        gt=40.0,
+        le=220.0,
+        description="Optional min compressional slowness DTC (us/ft) used as positive sonic confirmation for coal",
     )
     badhole_treatment: str = Field(
         "none",
@@ -3284,20 +3468,44 @@ class WorkspacePorosityRequest(
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
     coal_exclude_washout: bool = Field(
-        False,
-        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+        True,
+        description="Exclude caliper/DRHO-confirmed washouts from auto coal flagging unless jointly confirmed by low GR, high RT, and slow coal DTC",
     )
     coal_washout_dcali: float = Field(
-        2.5,
+        1.5,
         ge=0.5,
         le=12.0,
         description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
     )
+    coal_drho_max: Optional[float] = Field(
+        0.15,
+        gt=0.0,
+        le=1.0,
+        description="Maximum |DRHO| (g/cc) before treating low-RHOB/high-NPHI intervals as density pad standoff badhole",
+    )
     coal_gr_max: Optional[float] = Field(
-        None,
+        85.0,
         gt=0.0,
         le=300.0,
-        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+        description="Optional max Gamma Ray / CGR (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    coal_rt_min: Optional[float] = Field(
+        5.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep resistivity RT (ohm-m) for auto coal flagging; intervals below this without local RT contrast are rejected as non-coal",
+    )
+    coal_rt_contrast_min: float = Field(
+        1.5,
+        ge=0.0,
+        le=20.0,
+        description="Minimum local RT / rolling-median(RT) ratio to preserve thin coal seams in conductive shales",
+    )
+    coal_dtc_min: Optional[float] = Field(
+        105.0,
+        gt=40.0,
+        le=220.0,
+        description="Optional min compressional slowness DTC (us/ft) used as positive sonic confirmation for coal",
     )
     badhole_treatment: str = Field(
         "none",
@@ -5688,19 +5896,10 @@ def workspace_hc_correction(
 
         # Resolve coal and badhole exclusion masks up front (including manual overrides)
         # so neither coal seams nor washout/badhole intervals are ever HC-corrected.
-        baseline_coal = _resolve_baseline_coal_mask(
+        baseline_coal, coal_summary = _resolve_baseline_coal_mask_with_diagnostics(
             df,
             enable_coal_flagging=bool(req.enable_coal_flagging),
-            coal_rhob_max=req.coal_rhob_max,
-            coal_nphi_min=req.coal_nphi_min,
-            coal_window_size=req.coal_window_size,
-            coal_trend_factor=req.coal_trend_factor,
-            coal_buffer_pts=req.coal_buffer_pts,
-            coal_bridge_gap=req.coal_bridge_gap,
-            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-            coal_exclude_washout=req.coal_exclude_washout,
-            coal_washout_dcali=req.coal_washout_dcali,
-            coal_gr_max=req.coal_gr_max,
+            **_coal_kwargs_from_req(req),
         )
         if (
             not req.enable_coal_flagging
@@ -6239,16 +6438,7 @@ def workspace_den_correction(
             coal_mask = _compute_coal_mask(
                 df,
                 enable_coal_flagging=True,
-                coal_rhob_max=req.coal_rhob_max,
-                coal_nphi_min=req.coal_nphi_min,
-                coal_window_size=req.coal_window_size,
-                coal_trend_factor=req.coal_trend_factor,
-                coal_buffer_pts=req.coal_buffer_pts,
-                coal_bridge_gap=req.coal_bridge_gap,
-                coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-                coal_exclude_washout=req.coal_exclude_washout,
-                coal_washout_dcali=req.coal_washout_dcali,
-                coal_gr_max=req.coal_gr_max,
+                **_coal_kwargs_from_req(req),
             )
         else:
             coal_mask = pd.Series(False, index=df.index, dtype=bool)
@@ -6601,9 +6791,13 @@ def _prepare_badhole_reconstructed_nd(
                         cxy = float(np.mean((yt - np.mean(yt)) * (yp - np.mean(yp))))
                         denom = vx + vy + (float(np.mean(yt)) - float(np.mean(yp))) ** 2
                         if denom > 1e-12:
-                            qc_ccc = round(float(max(-1.0, min(1.0, 2.0 * cxy / denom))), 4)
+                            qc_ccc = round(
+                                float(max(-1.0, min(1.0, 2.0 * cxy / denom))), 4
+                            )
                         if vx > 1e-12 and vy > 1e-12:
-                            qc_r = round(float(max(-1.0, min(1.0, cxy / np.sqrt(vx * vy)))), 4)
+                            qc_r = round(
+                                float(max(-1.0, min(1.0, cxy / np.sqrt(vx * vy)))), 4
+                            )
 
             delta_ok = splice_mask & rhob_raw.notna()
             mean_drhob = (
@@ -6707,12 +6901,25 @@ def _prepare_badhole_reconstructed_nd(
                             nq_r2 = round(float(1.0 - np.sum(err_n**2) / ss_tot_n), 4)
                         if len(ytn) > 1:
                             vxn, vyn = float(np.var(ytn)), float(np.var(ypn))
-                            cxyn = float(np.mean((ytn - np.mean(ytn)) * (ypn - np.mean(ypn))))
-                            denomn = vxn + vyn + (float(np.mean(ytn)) - float(np.mean(ypn))) ** 2
+                            cxyn = float(
+                                np.mean((ytn - np.mean(ytn)) * (ypn - np.mean(ypn)))
+                            )
+                            denomn = (
+                                vxn
+                                + vyn
+                                + (float(np.mean(ytn)) - float(np.mean(ypn))) ** 2
+                            )
                             if denomn > 1e-12:
-                                nq_ccc = round(float(max(-1.0, min(1.0, 2.0 * cxyn / denomn))), 4)
+                                nq_ccc = round(
+                                    float(max(-1.0, min(1.0, 2.0 * cxyn / denomn))), 4
+                                )
                             if vxn > 1e-12 and vyn > 1e-12:
-                                nq_r = round(float(max(-1.0, min(1.0, cxyn / np.sqrt(vxn * vyn)))), 4)
+                                nq_r = round(
+                                    float(
+                                        max(-1.0, min(1.0, cxyn / np.sqrt(vxn * vyn)))
+                                    ),
+                                    4,
+                                )
                 n_delta_ok = n_splice & nphi_raw.notna()
                 mean_dnphi = (
                     round(
@@ -6840,7 +7047,9 @@ def _prepare_badhole_reconstructed_nd(
         if dtc_col is not None
         else None
     )
-    dts_col = next((c for c in ("DTS", "DTSM", "DT4S", "DTSH") if c in df.columns), None)
+    dts_col = next(
+        (c for c in ("DTS", "DTSM", "DT4S", "DTSH") if c in df.columns), None
+    )
     dts_arr = (
         pd.to_numeric(df[dts_col], errors="coerce").to_numpy(dtype=float)
         if dts_col is not None
@@ -7085,19 +7294,10 @@ def workspace_badhole_rhob_reconstruct(
         )
         df = _apply_qc_weighted_inputs(df, req)
 
-        baseline_coal = _resolve_baseline_coal_mask(
+        baseline_coal, coal_summary = _resolve_baseline_coal_mask_with_diagnostics(
             df,
             enable_coal_flagging=bool(req.enable_coal_flagging),
-            coal_rhob_max=req.coal_rhob_max,
-            coal_nphi_min=req.coal_nphi_min,
-            coal_window_size=req.coal_window_size,
-            coal_trend_factor=req.coal_trend_factor,
-            coal_buffer_pts=req.coal_buffer_pts,
-            coal_bridge_gap=req.coal_bridge_gap,
-            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-            coal_exclude_washout=req.coal_exclude_washout,
-            coal_washout_dcali=req.coal_washout_dcali,
-            coal_gr_max=req.coal_gr_max,
+            **_coal_kwargs_from_req(req),
         )
         baseline_badhole = _resolve_baseline_badhole_mask(
             df, auto_detect_if_missing=True
@@ -7168,13 +7368,23 @@ def workspace_badhole_rhob_reconstruct(
             out_cols["NEU_CORR_FLAG"] = neu_flag_s
             save_cols.extend(["NPHI_NEU_CORR", "NPHI_SYN", "NEU_CORR_FLAG"])
             valid_save = valid_save | nphi_corr_s.notna() | nphi_syn_s.notna()
-        if dtc_summary.get("enabled") and dtc_corr_s is not None and dtc_syn_s is not None and dtc_flag_s is not None:
+        if (
+            dtc_summary.get("enabled")
+            and dtc_corr_s is not None
+            and dtc_syn_s is not None
+            and dtc_flag_s is not None
+        ):
             out_cols["DTC_CORR"] = dtc_corr_s
             out_cols["DTC_SYN"] = dtc_syn_s
             out_cols["DTC_CORR_FLAG"] = dtc_flag_s
             save_cols.extend(["DTC_CORR", "DTC_SYN", "DTC_CORR_FLAG"])
             valid_save = valid_save | dtc_corr_s.notna() | dtc_syn_s.notna()
-        if dts_summary.get("enabled") and dts_corr_s is not None and dts_syn_s is not None and dts_flag_s is not None:
+        if (
+            dts_summary.get("enabled")
+            and dts_corr_s is not None
+            and dts_syn_s is not None
+            and dts_flag_s is not None
+        ):
             out_cols["DTS_CORR"] = dts_corr_s
             out_cols["DTS_SYN"] = dts_syn_s
             out_cols["DTS_CORR_FLAG"] = dts_flag_s
@@ -7223,7 +7433,9 @@ def workspace_badhole_rhob_reconstruct(
                     "dts_good_hole_r2": dts_summary.get("good_hole_r2"),
                     "dts_reconstructed_count": dts_summary.get("reconstructed_count"),
                     "feather_pts": int(req.feather_pts),
-                    "exclude_hc_from_calibration": bool(req.exclude_hc_from_calibration),
+                    "exclude_hc_from_calibration": bool(
+                        req.exclude_hc_from_calibration
+                    ),
                 }
             },
             persist_db=bool(req.save),
@@ -7237,6 +7449,7 @@ def workspace_badhole_rhob_reconstruct(
             "dtc_reconstruct_summary": dtc_summary,
             "dts_reconstruct_summary": dts_summary,
             "joint_summary": joint_summary,
+            "coal_summary": coal_summary,
             "saved": req.save,
             "saved_rows": saved_rows,
             "stats": stats_out,
@@ -8086,19 +8299,10 @@ def workspace_lithology(
         requested_logs: List[str] = []
 
         enable_coal = bool(req.enable_coal_flagging)
-        baseline_coal = _resolve_baseline_coal_mask(
+        baseline_coal, coal_summary = _resolve_baseline_coal_mask_with_diagnostics(
             df,
             enable_coal_flagging=enable_coal,
-            coal_rhob_max=req.coal_rhob_max,
-            coal_nphi_min=req.coal_nphi_min,
-            coal_window_size=req.coal_window_size,
-            coal_trend_factor=req.coal_trend_factor,
-            coal_buffer_pts=req.coal_buffer_pts,
-            coal_bridge_gap=req.coal_bridge_gap,
-            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-            coal_exclude_washout=req.coal_exclude_washout,
-            coal_washout_dcali=req.coal_washout_dcali,
-            coal_gr_max=req.coal_gr_max,
+            **_coal_kwargs_from_req(req),
         )
         bh_mode = (req.badhole_treatment or "none").strip().lower()
         baseline_badhole = _resolve_baseline_badhole_mask(
@@ -8166,7 +8370,9 @@ def workspace_lithology(
                     and "DTC_CORR_FLAG" in df.columns
                 ):
                     dtc_c = pd.to_numeric(df["DTC_CORR"], errors="coerce")
-                    dtc_f = pd.to_numeric(df["DTC_CORR_FLAG"], errors="coerce").fillna(0.0)
+                    dtc_f = pd.to_numeric(df["DTC_CORR_FLAG"], errors="coerce").fillna(
+                        0.0
+                    )
                     splice_dtc_bh = (dtc_f >= 0.5) & dtc_c.notna()
                     if splice_dtc_bh.any():
                         for dtc_target_col in ("DTC", "DT", "DTCO", "AC"):
@@ -9295,6 +9501,7 @@ def workspace_lithology(
             "badhole_rhob_summary": badhole_rhob_summary,
             "badhole_nphi_summary": badhole_nphi_summary,
             "badhole_nd_summary": badhole_nd_summary,
+            "coal_summary": coal_summary,
             **dataframe_to_columnar(out_df),
         }
     except ValueError as e:
@@ -9689,19 +9896,10 @@ def workspace_porosity(
         df = _apply_qc_weighted_inputs(df, req)
         lith_model = (req.lithology_model or "").lower()
         enable_coal = bool(req.enable_coal_flagging)
-        baseline_coal = _resolve_baseline_coal_mask(
+        baseline_coal, coal_summary = _resolve_baseline_coal_mask_with_diagnostics(
             df,
             enable_coal_flagging=enable_coal,
-            coal_rhob_max=req.coal_rhob_max,
-            coal_nphi_min=req.coal_nphi_min,
-            coal_window_size=req.coal_window_size,
-            coal_trend_factor=req.coal_trend_factor,
-            coal_buffer_pts=req.coal_buffer_pts,
-            coal_bridge_gap=req.coal_bridge_gap,
-            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-            coal_exclude_washout=req.coal_exclude_washout,
-            coal_washout_dcali=req.coal_washout_dcali,
-            coal_gr_max=req.coal_gr_max,
+            **_coal_kwargs_from_req(req),
         )
         bh_mode = (req.badhole_treatment or "none").strip().lower()
         baseline_badhole = _resolve_baseline_badhole_mask(
@@ -10238,7 +10436,9 @@ def workspace_porosity(
             dt_col = (
                 "DTC_CORR"
                 if use_dtc_corr
-                else next((c for c in ("DTC", "DT", "DTCO", "AC") if c in df.columns), None)
+                else next(
+                    (c for c in ("DTC", "DT", "DTCO", "AC") if c in df.columns), None
+                )
             )
             if dt_col is None:
                 raise ValueError("Sonic porosity requires a DTC or DT curve")
@@ -10628,7 +10828,9 @@ def workspace_porosity(
             dt_vug_col = (
                 "DTC_CORR"
                 if use_dtc_vug_corr
-                else next((c for c in ("DTC", "DT", "DTCO", "AC") if c in df.columns), None)
+                else next(
+                    (c for c in ("DTC", "DT", "DTCO", "AC") if c in df.columns), None
+                )
             )
             if dt_vug_col is not None:
                 dt_vug_arr = pd.to_numeric(
@@ -21391,28 +21593,17 @@ def workspace_stick_plot(
                             )
                             break
                     if coal_s_raw is None:
-                        rhob_c = next(
-                            (c for c in ("RHOB", "DEN", "RHOZ") if c in sub.columns),
-                            None,
+                        coal_mask_sp, _ = coal_flagging_from_df(
+                            sub,
+                            rhob_threshold=2.05,
+                            nphi_threshold=0.35,
+                            window_size=41,
+                            trend_factor=0.0,
+                            buffer_pts=0,
+                            bridge_gap=0,
+                            adaptive_shoulder=False,
                         )
-                        nphi_c = next(
-                            (c for c in ("NPHI", "NEU", "TNPH") if c in sub.columns),
-                            None,
-                        )
-                        if rhob_c and nphi_c:
-                            coal_s_raw = (
-                                (
-                                    (pd.to_numeric(sub[rhob_c], errors="coerce") < 2.05)
-                                    & (
-                                        pd.to_numeric(sub[nphi_c], errors="coerce")
-                                        > 0.35
-                                    )
-                                )
-                                .astype(float)
-                                .fillna(0.0)
-                            )
-                        else:
-                            coal_s_raw = pd.Series(0.0, index=sub.index)
+                        coal_s_raw = coal_mask_sp.astype(float)
 
                     hc_mask = (
                         (pd.to_numeric(sub["BVO"], errors="coerce").fillna(0.0) > 0.005)
@@ -21460,24 +21651,17 @@ def workspace_stick_plot(
                 if vcoal_col:
                     vcoal_series = sub[vcoal_col]
                 else:
-                    rhob_col = next(
-                        (c for c in ("RHOB", "DEN", "RHOZ") if c in sub.columns), None
+                    coal_mask_v, _ = coal_flagging_from_df(
+                        sub,
+                        rhob_threshold=2.05,
+                        nphi_threshold=0.35,
+                        window_size=41,
+                        trend_factor=0.0,
+                        buffer_pts=0,
+                        bridge_gap=0,
+                        adaptive_shoulder=False,
                     )
-                    nphi_col = next(
-                        (c for c in ("NPHI", "NEU", "TNPH") if c in sub.columns), None
-                    )
-                    if rhob_col and nphi_col:
-                        r_vals = pd.to_numeric(sub[rhob_col], errors="coerce")
-                        n_vals = pd.to_numeric(sub[nphi_col], errors="coerce")
-                        coal_mask = (
-                            (r_vals < 2.05)
-                            & (n_vals > 0.35)
-                            & r_vals.notna()
-                            & n_vals.notna()
-                        )
-                        vcoal_series = coal_mask.astype(float)
-                    else:
-                        vcoal_series = pd.Series([0.0] * len(sub), index=sub.index)
+                    vcoal_series = coal_mask_v.astype(float)
 
                 tvdss_clean_list = _clean_float_list(sub["TVD"], 2)
                 date_info = _resolve_well_date_info(project_id, wn, proj)

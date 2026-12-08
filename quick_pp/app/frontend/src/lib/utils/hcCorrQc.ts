@@ -254,33 +254,73 @@ function buildQcWeightingExcludeMask(
 	const flagCols = ['COAL_FLAG', 'COAL_FLAG_BASE', 'VCOAL']
 		.map((c) => curves[c])
 		.filter((a): a is Array<number | null> => Boolean(a));
+	let hasExplicitFlag = false;
 	for (let k = 0; k < m; k++) {
 		const idx = indices[k];
 		for (const arr of flagCols) {
 			const v = arr[idx];
-			if (isFiniteNum(v) && v >= 0.5) {
-				excl[k] = true;
-				break;
+			if (isFiniteNum(v)) {
+				hasExplicitFlag = true;
+				if (v >= 0.5) {
+					excl[k] = true;
+					break;
+				}
 			}
 		}
 	}
 
 	const rhobArr = curves['RHOB'];
 	const nphiArr = curves['NPHI'];
-	if (rhobArr && nphiArr) {
+	if (!hasExplicitFlag && rhobArr && nphiArr) {
 		const coalRhobMax = isFiniteNum(params.coalRhobMax) ? params.coalRhobMax : 2.0;
 		const coalNphiMin = isFiniteNum(params.coalNphiMin) ? params.coalNphiMin : 0.3;
+		const grArr = curves['CGR'] ?? curves['GR'] ?? curves['SGR'];
+		const rtArr = curves['RT'] ?? curves['ILD'] ?? curves['LLD'] ?? curves['RESD'] ?? curves['RDEP'];
+		const drhoArr = curves['DRHO'] ?? curves['HDRA'] ?? curves['DCOR'];
+		const dcaliArr = curves['DCALI'];
+		const caliArr = curves['CALI'];
+		const bsArr = curves['BS'];
+		const dtcArr = curves['DTC'] ?? curves['DT'];
 		const rawCoal = new Array<boolean>(m).fill(false);
 		let anyRawCoal = false;
 		for (let k = 0; k < m; k++) {
 			const idx = indices[k];
 			const r = rhobArr[idx];
 			const n = nphiArr[idx];
-			if (isFiniteNum(r) && isFiniteNum(n) && r < coalRhobMax && n > coalNphiMin) {
-				rawCoal[k] = true;
-				excl[k] = true;
-				anyRawCoal = true;
+			if (!isFiniteNum(r) || !isFiniteNum(n) || r >= coalRhobMax || n <= coalNphiMin) continue;
+
+			const gr = grArr ? grArr[idx] : null;
+			const rt = rtArr ? rtArr[idx] : null;
+			const drho = drhoArr ? drhoArr[idx] : null;
+			const dtc = dtcArr ? dtcArr[idx] : null;
+			let dcali: number | null = dcaliArr ? (dcaliArr[idx] ?? null) : null;
+			if (!isFiniteNum(dcali) && caliArr && bsArr) {
+				const c = caliArr[idx];
+				const b = bsArr[idx];
+				if (isFiniteNum(c) && isFiniteNum(b)) {
+					dcali = b > 30 ? (c - b) / 25.4 : c - b;
+				}
 			}
+			const isWashout =
+				(isFiniteNum(dcali) && dcali >= 1.5) || (isFiniteNum(drho) && Math.abs(drho) >= 0.15);
+			const ultraCoal = r < 1.65 && n > Math.max(coalNphiMin + 0.08, 0.4);
+			const grFail = isFiniteNum(gr) && gr > 85.0;
+			const rtHas = isFiniteNum(rt) && rt > 0;
+			const rtPass = rtHas && rt >= 5.0;
+			const rtStrong = rtHas && rt >= 15.0;
+			const dtcConfirm = isFiniteNum(dtc) && dtc >= 105.0;
+
+			if (isWashout) {
+				// Reject washout unless jointly proved by low GR + high RT + coal-slow DTC + ultra-low RHOB
+				if (!(ultraCoal && !grFail && isFiniteNum(gr) && rtPass && dtcConfirm)) continue;
+			} else {
+				if (grFail && !(ultraCoal && (rtStrong || !rtHas))) continue;
+				if (rtHas && !rtPass && !(!grFail && (dtcConfirm || (ultraCoal && rt >= 2.0)))) continue;
+			}
+
+			rawCoal[k] = true;
+			excl[k] = true;
+			anyRawCoal = true;
 		}
 		if (anyRawCoal) {
 			const shoulderPts = 2;

@@ -1515,6 +1515,16 @@ class WellDataState {
 		const rhobArr = hasHcCorrectedCurves ? rhobHc : this.rhobCurve;
 		const badholeArr = this.badholeCurve;
 		const coalArr = this.vcoalCurve;
+		const hasExplicitCoal = coalArr.length > 0 && coalArr.some((v) => Number.isFinite(v));
+		const rtArr =
+			this.curves['RT'] ??
+			this.curves['ILD'] ??
+			this.curves['LLD'] ??
+			this.curves['RESD'] ??
+			this.curves['RDEP'] ??
+			[];
+		const drhoArr = this.curves['DRHO'] ?? this.curves['HDRA'] ?? this.curves['DCOR'] ?? [];
+		const dcaliArr = this.curves['DCALI'] ?? [];
 		const hcFlagArr = this.hcFlagCurve;
 		const swArr = this.swCurve;
 		const sortedTops = [...this.tops].sort((a, b) => a.depth - b.depth);
@@ -1619,9 +1629,26 @@ class WellDataState {
 			const vshDn = Math.round(Math.max(0.0, Math.min(1.0, vshDnRaw)) * 10000) / 10000;
 
 			const isBadhole = Number.isFinite(badholeArr[idx]) && badholeArr[idx] >= 0.5;
-			const isCoal =
-				(Number.isFinite(coalArr[idx]) && coalArr[idx] >= 0.5) ||
-				(enableCoalFlagging && rhob <= coalRhobMax && nphi >= coalNphiMin);
+			let isCoal = Number.isFinite(coalArr[idx]) && coalArr[idx] >= 0.5;
+			if (!hasExplicitCoal && enableCoalFlagging && rhob <= coalRhobMax && nphi >= coalNphiMin) {
+				const rtVal = rtArr[idx];
+				const drhoVal = drhoArr[idx];
+				const dcaliVal = dcaliArr[idx];
+				const isWash =
+					(lp.coalExcludeWashout ?? true) &&
+					((Number.isFinite(dcaliVal) && dcaliVal >= (lp.coalWashoutDcali ?? 1.5)) ||
+						(Number.isFinite(drhoVal) && Math.abs(drhoVal) >= (lp.coalDrhoMax ?? 0.15)) ||
+						isBadhole);
+				const grFail = (lp.coalUseGrGuard ?? true) && gr > (lp.coalGrMax ?? 85);
+				const rtFail =
+					(lp.coalUseRtGuard ?? true) &&
+					Number.isFinite(rtVal) &&
+					rtVal > 0 &&
+					rtVal < (lp.coalRtMin ?? 5.0);
+				if (!isWash && !grFail && !rtFail) {
+					isCoal = true;
+				}
+			}
 			const isHcUncompensated =
 				!hasHcCorrectedCurves &&
 				((Number.isFinite(hcFlagArr[idx]) && hcFlagArr[idx] >= 0.5) ||

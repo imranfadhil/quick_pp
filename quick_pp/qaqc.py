@@ -318,14 +318,27 @@ def badhole_flagging(
             and "RHOB" in return_df.columns
             and "NPHI" in return_df.columns
         ):
-            rhob_c = pd.to_numeric(return_df["RHOB"], errors="coerce").to_numpy()
-            nphi_c = pd.to_numeric(return_df["NPHI"], errors="coerce").to_numpy()
-            coal_mask = (
-                np.isfinite(rhob_c)
-                & np.isfinite(nphi_c)
-                & (rhob_c < 1.90)
-                & (nphi_c > 0.35)
+            from quick_pp.machine_learning.feature_engineering import (
+                coal_flagging_from_df,
             )
+
+            coal_s, _ = coal_flagging_from_df(
+                return_df,
+                rhob_threshold=1.95,
+                nphi_threshold=0.35,
+                window_size=41,
+                trend_factor=0.05,
+                gr_max=85.0,
+                rt_min=5.0,
+                rt_contrast_min=1.5,
+                washout_dcali=1.5,
+                drho_max=0.15,
+                exclude_washout=True,
+                buffer_pts=0,
+                bridge_gap=0,
+                adaptive_shoulder=False,
+            )
+            coal_mask = coal_s.to_numpy(dtype=bool)
 
     # 2. Density Correction (DRHO) criterion
     if use_drho:
@@ -1434,12 +1447,12 @@ def _reconstruct_rhob_gardner(
         return None
 
     # Guard both training and prediction against sonic cycle skips and mud arrivals
-    cs_mask = _detect_dtc_cycle_skip_usft(
-        dtc_usft, rhob=rhob, washout=(~good_hole)
-    )
+    cs_mask = _detect_dtc_cycle_skip_usft(dtc_usft, rhob=rhob, washout=(~good_hole))
     dtc_s = pd.Series(np.where(dtc_ok, dtc_usft, np.nan))
     med_dtc = dtc_s.rolling(window=11, center=True, min_periods=3).median().to_numpy()
-    no_cycle_skip = (~cs_mask) & ((~np.isfinite(med_dtc)) | ((dtc_usft - med_dtc) <= 25.0))
+    no_cycle_skip = (~cs_mask) & (
+        (~np.isfinite(med_dtc)) | ((dtc_usft - med_dtc) <= 25.0)
+    )
     dtc_valid = dtc_ok & no_cycle_skip
 
     train_mask = good_hole & dtc_valid & (rhob > 1.0)
@@ -1611,9 +1624,7 @@ def reconstruct_badhole_rhob(
     # Assemble candidate washout-tolerant predictors for multivariate Ridge
     mv_predictors: list[tuple[str, np.ndarray]] = []
     if dtc_usft is not None:
-        dtc_clean = np.where(
-            (dtc_usft >= 35.0) & (dtc_usft <= 220.0), dtc_usft, np.nan
-        )
+        dtc_clean = np.where((dtc_usft >= 35.0) & (dtc_usft <= 220.0), dtc_usft, np.nan)
         if np.isfinite(dtc_clean).any():
             mv_predictors.append(("DTC", dtc_clean))
     if gr_arr is not None and np.isfinite(gr_arr).any():
@@ -2030,7 +2041,9 @@ def _reconstruct_nphi_sonic_vsh(
     cs_mask = _detect_dtc_cycle_skip_usft(dtc_usft, washout=(~good_hole))
     dtc_s = pd.Series(np.where(dtc_ok, dtc_usft, np.nan))
     med_dtc = dtc_s.rolling(window=11, center=True, min_periods=3).median().to_numpy()
-    no_cycle_skip = (~cs_mask) & ((~np.isfinite(med_dtc)) | ((dtc_usft - med_dtc) <= 25.0))
+    no_cycle_skip = (~cs_mask) & (
+        (~np.isfinite(med_dtc)) | ((dtc_usft - med_dtc) <= 25.0)
+    )
     dtc_valid = dtc_ok & no_cycle_skip
 
     denom_dt = max(float(dt_fl) - float(dt_ma), 10.0)
@@ -2072,9 +2085,7 @@ def _reconstruct_nphi_sonic_vsh(
             preds = _fit_predict_ridge(
                 X_all[tr_i], nphi[tr_i], X_all[val_i], alpha=ridge_alpha
             )
-            cv_pred[pos : pos + val_i.size] = np.clip(
-                preds, nphi_clip[0], nphi_clip[1]
-            )
+            cv_pred[pos : pos + val_i.size] = np.clip(preds, nphi_clip[0], nphi_clip[1])
             pos += val_i.size
         metrics = _block_cv_metrics(nphi[train_idx], cv_pred)
         if row_has_x.any():
@@ -2187,11 +2198,15 @@ def resolve_badhole_dtc_mask(
     if dcali is not None:
         dc = np.asarray(dcali, dtype=float).ravel()
         if dc.size == n:
-            severe_wash |= active_bh & np.isfinite(dc) & (dc >= float(dcali_threshold)) & trend_dev
+            severe_wash |= (
+                active_bh & np.isfinite(dc) & (dc >= float(dcali_threshold)) & trend_dev
+            )
     if dtc_qc_conf is not None:
         conf = np.asarray(dtc_qc_conf, dtype=float).ravel()
         if conf.size == n:
-            severe_wash |= active_bh & np.isfinite(conf) & (conf < float(conf_threshold))
+            severe_wash |= (
+                active_bh & np.isfinite(conf) & (conf < float(conf_threshold))
+            )
 
     active_dtc = (cs_mask | out_of_bounds | bh_dropout | severe_wash) & (~coal)
     return active_dtc, cs_mask & (~coal)
@@ -2730,7 +2745,9 @@ def reconstruct_badhole_dtc(
         method_used = "multivariate"
     elif method_req == "faust":
         if rt_arr is None:
-            raise ValueError("Faust DTC reconstruction requires a deep resistivity (RT) curve.")
+            raise ValueError(
+                "Faust DTC reconstruction requires a deep resistivity (RT) curve."
+            )
         res_f = _reconstruct_dtc_faust(
             dtc_usft=dtc_usft,
             good_hole=good_hole,
@@ -2855,7 +2872,11 @@ def reconstruct_badhole_dtc(
             f"Good-hole blind validation RMSE for DTC is elevated ({qc_metrics['rmse'] * scale_to_orig:.1f} {unit_label}); "
             "inspect DTC_SYN vs DTC in gauge hole before relying on reconstructed sonic."
         )
-    if qc_metrics["r2"] is not None and qc_metrics["r2"] < 0.25 and method_used != "despike":
+    if (
+        qc_metrics["r2"] is not None
+        and qc_metrics["r2"] < 0.25
+        and method_used != "despike"
+    ):
         warnings_list.append(
             f"Good-hole blind validation R² for DTC is low ({qc_metrics['r2']:.2f}); "
             "consider Local Despike for isolated cycle skips."
@@ -3065,15 +3086,11 @@ def reconstruct_badhole_dts(
 
     mv_preds: list[tuple[str, np.ndarray]] = []
     if dtc_usft is not None:
-        dtc_clean = np.where(
-            (dtc_usft >= 35.0) & (dtc_usft <= 220.0), dtc_usft, np.nan
-        )
+        dtc_clean = np.where((dtc_usft >= 35.0) & (dtc_usft <= 220.0), dtc_usft, np.nan)
         if np.isfinite(dtc_clean).any():
             mv_preds.append(("DTC", dtc_clean))
     if rhob_arr is not None:
-        rhob_clean = np.where(
-            (rhob_arr >= 1.65) & (rhob_arr <= 3.05), rhob_arr, np.nan
-        )
+        rhob_clean = np.where((rhob_arr >= 1.65) & (rhob_arr <= 3.05), rhob_arr, np.nan)
         if np.isfinite(rhob_clean).any():
             mv_preds.append(("RHOB", rhob_clean))
     if gr_arr is not None and np.isfinite(gr_arr).any():
@@ -3458,7 +3475,12 @@ def reconstruct_badhole_nd(
         nphi_method_req = nphi_method_map[method_req]
     else:
         nphi_method_req = str(nphi_method).strip().lower()
-        if nphi_method_req not in ("auto", "multivariate", "sonic_vsh", "neu_from_rhob"):
+        if nphi_method_req not in (
+            "auto",
+            "multivariate",
+            "sonic_vsh",
+            "neu_from_rhob",
+        ):
             raise ValueError(
                 f"Unsupported badhole NPHI reconstruction method '{nphi_method}'. "
                 "Expected one of: 'auto', 'multivariate', 'sonic_vsh', 'neu_from_rhob'."
@@ -3655,19 +3677,13 @@ def reconstruct_badhole_nd(
         )
         if joint_res is not None:
             r_syn_j, n_syn_j, preds_j, m_r_j, m_n_j = joint_res
-            r_ok = (
-                method_req == "multivariate"
-                or (
-                    (m_r_j["r2"] is not None and m_r_j["r2"] >= 0.20)
-                    and (m_r_j["rmse"] is not None and m_r_j["rmse"] <= 0.18)
-                )
+            r_ok = method_req == "multivariate" or (
+                (m_r_j["r2"] is not None and m_r_j["r2"] >= 0.20)
+                and (m_r_j["rmse"] is not None and m_r_j["rmse"] <= 0.18)
             )
-            n_ok = (
-                nphi_method_req == "multivariate"
-                or (
-                    (m_n_j["r2"] is not None and m_n_j["r2"] >= 0.15)
-                    and (m_n_j["rmse"] is not None and m_n_j["rmse"] <= 0.10)
-                )
+            n_ok = nphi_method_req == "multivariate" or (
+                (m_n_j["r2"] is not None and m_n_j["r2"] >= 0.15)
+                and (m_n_j["rmse"] is not None and m_n_j["rmse"] <= 0.10)
             )
             r_covers = (not active_rhob_bh.any()) or np.isfinite(
                 r_syn_j[active_rhob_bh]
@@ -3688,14 +3704,18 @@ def reconstruct_badhole_nd(
                 rhob_flag = r_splice.astype(float)
                 r_delta_ok = r_splice & np.isfinite(rhob_arr)
                 r_mean_d = (
-                    round(float(np.mean(rhob_corr[r_delta_ok] - rhob_arr[r_delta_ok])), 4)
+                    round(
+                        float(np.mean(rhob_corr[r_delta_ok] - rhob_arr[r_delta_ok])), 4
+                    )
                     if r_delta_ok.any()
                     else 0.0
                 )
                 r_mean_abs_d = (
                     round(
                         float(
-                            np.mean(np.abs(rhob_corr[r_delta_ok] - rhob_arr[r_delta_ok]))
+                            np.mean(
+                                np.abs(rhob_corr[r_delta_ok] - rhob_arr[r_delta_ok])
+                            )
                         ),
                         4,
                     )
@@ -3855,7 +3875,11 @@ def reconstruct_badhole_nd(
             gh_water = good_hole_joint & (~(np.isfinite(hc_arr) & (hc_arr >= 0.5)))
             if int(gh_water.sum()) >= 5:
                 eval_gh = gh_water
-        metrics = _block_cv_metrics(nphi_arr[eval_gh], syn[eval_gh]) if nphi_arr is not None else _block_cv_metrics(np.array([]), np.array([]))
+        metrics = (
+            _block_cv_metrics(nphi_arr[eval_gh], syn[eval_gh])
+            if nphi_arr is not None
+            else _block_cv_metrics(np.array([]), np.array([]))
+        )
         return syn, ["RHOB_RECON", "VSH_GR"], metrics
 
     if nphi_enabled and nphi_arr is not None and not joint_mv_used:
@@ -4137,7 +4161,9 @@ def reconstruct_badhole_nd(
             "severe_badhole_count": 0,
             "mild_badhole_count": int(active_rhob_bh.sum()),
             "mild_env_corr_count": 0,
-            "valid_count": int(np.isfinite(nphi_arr).sum()) if nphi_arr is not None else 0,
+            "valid_count": int(np.isfinite(nphi_arr).sum())
+            if nphi_arr is not None
+            else 0,
             "reconstructed_pct": 0.0,
             "good_hole_count": int(good_hole_nphi.sum()),
             "good_hole_rmse": None,

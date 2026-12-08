@@ -244,8 +244,13 @@ export interface LithoEndpointParams {
 	coalAdaptiveShoulder: boolean;
 	coalExcludeWashout: boolean;
 	coalWashoutDcali: number;
+	coalDrhoMax: number;
 	coalUseGrGuard: boolean;
 	coalGrMax: number;
+	coalUseRtGuard: boolean;
+	coalRtMin: number;
+	coalRtContrastMin: number;
+	coalDtcMin: number;
 	badholeTreatment: BadholeTreatmentMode;
 	badholeRhobMethod: BadholeRhobReconstructMethod;
 	badholeRhobIncludeNphi: boolean;
@@ -1304,9 +1309,14 @@ class WorkbenchState {
 		coalBridgeGap: 2,
 		coalAdaptiveShoulder: true,
 		coalExcludeWashout: true,
-		coalWashoutDcali: 2.5,
-		coalUseGrGuard: false,
-		coalGrMax: 90,
+		coalWashoutDcali: 1.5,
+		coalDrhoMax: 0.15,
+		coalUseGrGuard: true,
+		coalGrMax: 85,
+		coalUseRtGuard: true,
+		coalRtMin: 5.0,
+		coalRtContrastMin: 1.5,
+		coalDtcMin: 105,
 		badholeTreatment: 'reconstruct',
 		badholeRhobMethod: 'auto',
 		badholeRhobIncludeNphi: false,
