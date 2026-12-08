@@ -10,9 +10,13 @@
 	import CompactDataGrid, {
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
-	import CoreDepthShiftPanel from '$lib/components/workbench/CoreDepthShiftPanel.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
-	import { wellData } from '$lib/state/wellData.svelte';
+	import {
+		normalizePerfTestFields,
+		PERF_TEST_NUM_KEYS,
+		PERF_TEST_TEXT_KEYS,
+		wellData
+	} from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import {
@@ -62,6 +66,7 @@
 	let savingWellHeader = $state(false);
 	let headerDraft = $state<Record<string, any>>({});
 	let showExtendedHoleCols = $state(false);
+	let showExtendedPerfCols = $state(false);
 
 	function optBool(val: any): boolean | null {
 		if (val === null || val === undefined || val === '') return null;
@@ -755,12 +760,45 @@
 		{ key: 'depth_md', label: 'Depth (MDDF)', unit: 'm', numeric: true, decimals: 1, editable: false }
 	];
 
-	const PERF_COLS: GridColumn[] = [
+	const PERF_PRIMARY_COLS: GridColumn[] = [
 		{ key: 'name', label: 'Name', editable: true },
 		{ key: 'top', label: 'Top', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'bottom', label: 'Bottom', unit: 'm', numeric: true, decimals: 1, editable: true },
-		{ key: 'description', label: 'Description', editable: true }
+		{ key: 'description', label: 'Description', editable: true },
+		{ key: 'test_type', label: 'Test', editable: true },
+		{ key: 'fluid_type', label: 'Fluid', editable: true },
+		{ key: 'kh_reported', label: 'kh', unit: 'mD·m', numeric: true, decimals: 1, editable: true }
 	];
+
+	// DST / well-test inputs. Fixed units; used to derive a screening kh when kh is not reported.
+	const PERF_EXTENDED_COLS: GridColumn[] = [
+		{ key: 'test_date', label: 'Date', editable: true },
+		{ key: 'test_quality', label: 'Quality', editable: true },
+		{ key: 'k_reported', label: 'k', unit: 'mD', numeric: true, decimals: 2, editable: true },
+		{ key: 'h_reported', label: 'h', unit: 'm', numeric: true, decimals: 1, editable: true },
+		{ key: 'q_oil', label: 'q oil', unit: 'stb/d', numeric: true, decimals: 0, editable: true },
+		{ key: 'q_gas', label: 'q gas', unit: 'Mscf/d', numeric: true, decimals: 0, editable: true },
+		{ key: 'q_water', label: 'q water', unit: 'stb/d', numeric: true, decimals: 0, editable: true },
+		{ key: 'pwf', label: 'Pwf', unit: 'psi', numeric: true, decimals: 0, editable: true },
+		{ key: 'p_avg', label: 'P avg', unit: 'psi', numeric: true, decimals: 0, editable: true },
+		{ key: 'viscosity', label: 'μ', unit: 'cP', numeric: true, decimals: 3, editable: true },
+		{ key: 'fvf', label: 'B', unit: 'rb/stb', numeric: true, decimals: 3, editable: true },
+		{ key: 'rw', label: 'rw', unit: 'm', numeric: true, decimals: 3, editable: true },
+		{ key: 're', label: 're', unit: 'm', numeric: true, decimals: 0, editable: true },
+		{ key: 'skin', label: 'Skin', numeric: true, decimals: 1, editable: true }
+	];
+
+	let perfCols = $derived(
+		showExtendedPerfCols ? [...PERF_PRIMARY_COLS, ...PERF_EXTENDED_COLS] : PERF_PRIMARY_COLS
+	);
+
+	/** Plain-object DST fields for saving a perforation row (hidden columns are preserved). */
+	function perfTestPayload(p: Record<string, any>): Record<string, string | number | null> {
+		const n = normalizePerfTestFields(p);
+		const out: Record<string, string | number | null> = {};
+		for (const k of [...PERF_TEST_TEXT_KEYS, ...PERF_TEST_NUM_KEYS]) out[k] = n[k];
+		return out;
+	}
 
 	const CORE_COLS: GridColumn[] = [
 		{ key: 'sample_name', label: 'Sample', editable: true },
@@ -790,6 +828,10 @@
 			editable: true
 		},
 		{ key: 'qv', label: 'QV', unit: 'meq/mL', numeric: true, decimals: 3, editable: true },
+		{ key: 'm', label: 'm', unit: '-', numeric: true, decimals: 2, editable: true },
+		{ key: 'n', label: 'n', unit: '-', numeric: true, decimals: 2, editable: true },
+		{ key: 'sw', label: 'CSW', unit: 'v/v', numeric: true, decimals: 3, editable: true },
+		{ key: 'drying_method', label: 'Drying', editable: true },
 		{ key: 'facies', label: 'Facies', editable: true },
 		{ key: 'rock_type', label: 'Rock Type', editable: false }
 	];
@@ -1489,7 +1531,8 @@
 						).trim(),
 						top: Math.min(t, b),
 						bottom: Math.max(t, b),
-						description: String(r.description ?? '').trim()
+						description: String(r.description ?? '').trim(),
+						...perfTestPayload(r)
 					};
 				})
 				.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom));
@@ -1546,6 +1589,19 @@
 						qvRaw !== null && qvRaw !== undefined && Number.isFinite(Number(qvRaw))
 							? Number(qvRaw)
 							: null;
+					const optCoreNum = (v: unknown): number | null =>
+						v !== null && v !== undefined && String(v).trim() !== '' && Number.isFinite(Number(v))
+							? Number(v)
+							: null;
+					const mCore = optCoreNum(r.m ?? r.M ?? r.m_core ?? r.M_CORE);
+					const nCore = optCoreNum(r.n ?? r.N ?? r.n_core ?? r.N_CORE);
+					let swCore = optCoreNum(r.sw ?? r.SW ?? r.csw ?? r.CSW ?? r.sw_core ?? r.SW_CORE);
+					if (swCore !== null && swCore > 1.0) swCore /= 100.0;
+					const dryingRaw = r.drying_method ?? r.DRYING_METHOD ?? r.drying ?? null;
+					const drying_method =
+						dryingRaw !== null && dryingRaw !== undefined && String(dryingRaw).trim() !== ''
+							? String(dryingRaw).trim()
+							: null;
 					const faciesRaw =
 						r.facies ?? r.FACIES ?? r.lithofacies ?? r.geological_facies ?? null;
 					const facies =
@@ -1561,6 +1617,10 @@
 						permeability: perm,
 						grain_density: gd,
 						qv,
+						m: mCore,
+						n: nCore,
+						sw: swCore,
+						drying_method,
 						facies,
 						rock_type: projectData.classifyRockType(por, perm)
 					};
@@ -1768,7 +1828,8 @@
 						name: String(p.name || '').trim() || 'PERF',
 						top: Math.min(Number(p.top), Number(p.bottom)),
 						bottom: Math.max(Number(p.top), Number(p.bottom)),
-						description: p.description ?? ''
+						description: p.description ?? '',
+						...perfTestPayload(p)
 					}))
 					.sort((a, b) => a.top - b.top);
 				await saveAncillaryItems(
@@ -1780,7 +1841,8 @@
 						name: p.name,
 						top: p.top,
 						bottom: p.bottom,
-						description: p.description ?? ''
+						description: p.description ?? '',
+						...perfTestPayload(p)
 					}))
 				);
 				if (projectData.stickPlotResult) {
@@ -3192,6 +3254,24 @@
 		</button>
 	</div>
 
+	{#if activeTab === 'perfs'}
+		<div
+			class="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-app,#f8fafc)] px-2 py-1 text-[10px]"
+		>
+			<label class="inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+				<input
+					type="checkbox"
+					bind:checked={showExtendedPerfCols}
+					class="h-3 w-3 rounded-xs border-[var(--border-hairline)] accent-[var(--accent-primary)]"
+				/>
+				<span>DST inputs (date, quality, k, h, rates, pressures, PVT, rw, re, skin)</span>
+			</label>
+			<span class="text-[var(--text-muted)]">
+				Units: stb/d, Mscf/d, psi, cP, rb/stb, m, mD, mD·m. Without kh, oil rate + Pwf + P avg + μ + B + rw + re gives a screening kh.
+			</span>
+		</div>
+	{/if}
+
 	{#if activeTab === 'hole_sections'}
 		<div
 			class="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-app,#f8fafc)] px-2 py-1 text-[10px]"
@@ -3236,10 +3316,6 @@
 				{/if}
 			</div>
 		{/if}
-	{:else if activeTab === 'core'}
-		<div class="shrink-0 border-b border-[var(--border-hairline)] p-1.5">
-			<CoreDepthShiftPanel defaultTarget="combined" />
-		</div>
 	{:else if activeTab === 'survey'}
 		<div
 			class="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-app,#f8fafc)] px-2.5 py-1.5 text-xs"
@@ -3509,7 +3585,7 @@
 			/>
 		{:else if activeTab === 'perfs'}
 			<CompactDataGrid
-				columns={PERF_COLS}
+				columns={perfCols}
 				bind:rows={wellData.perforations}
 				editable={true}
 				emptyMessage="No perforation intervals. Add above or paste (Name, Top, Bottom, Description) from Excel."

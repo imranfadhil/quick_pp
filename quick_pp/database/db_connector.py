@@ -179,6 +179,7 @@ class DBConnector:
                         self._migrate_formation_top_columns()
                         self._migrate_fluid_contact_columns()
                         self._migrate_hole_section_columns()
+                        self._migrate_perforation_columns()
                         self._migrate_core_sample_columns()
                         self._migrate_unique_indices()
                     finally:
@@ -195,6 +196,7 @@ class DBConnector:
                 self._migrate_formation_top_columns()
                 self._migrate_fluid_contact_columns()
                 self._migrate_hole_section_columns()
+                self._migrate_perforation_columns()
                 self._migrate_core_sample_columns()
                 self._migrate_unique_indices()
         except Exception as exc:
@@ -396,8 +398,33 @@ class DBConnector:
         except Exception:
             pass
 
+    def _migrate_perforation_columns(self):
+        """Ensure existing `perforations` tables have the optional DST / well-test columns."""
+        if DBConnector._engine is None:
+            return
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy import text
+
+        from quick_pp.database.models import PERFORATION_TEST_COLUMNS
+
+        try:
+            inspector = sa_inspect(DBConnector._engine)
+            if not inspector.has_table("perforations"):
+                return
+            existing_cols = {c["name"] for c in inspector.get_columns("perforations")}
+            with DBConnector._engine.begin() as conn:
+                for col_name, col_def, _ in PERFORATION_TEST_COLUMNS:
+                    if col_name not in existing_cols:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "perforations" ADD COLUMN "{col_name}" {col_def}'
+                            )
+                        )
+        except Exception:
+            pass
+
     def _migrate_core_sample_columns(self):
-        """Ensure existing `core_samples` tables have the geological `facies` column."""
+        """Ensure existing `core_samples` tables have the `facies` and `drying_method` columns."""
         if DBConnector._engine is None:
             return
         from sqlalchemy import inspect as sa_inspect
@@ -408,12 +435,18 @@ class DBConnector:
             if not inspector.has_table("core_samples"):
                 return
             existing_cols = {c["name"] for c in inspector.get_columns("core_samples")}
-            if "facies" in existing_cols:
-                return
-            with DBConnector._engine.begin() as conn:
-                conn.execute(
-                    text('ALTER TABLE "core_samples" ADD COLUMN "facies" TEXT')
-                )
+            for col_name in ("facies", "drying_method"):
+                if col_name in existing_cols:
+                    continue
+                try:
+                    with DBConnector._engine.begin() as conn:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "core_samples" ADD COLUMN "{col_name}" TEXT'
+                            )
+                        )
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -677,6 +710,7 @@ class DBConnector:
                             "sample_name" TEXT NOT NULL,
                             "depth" REAL NOT NULL,
                             "facies" TEXT,
+                            "drying_method" TEXT,
                             "description" TEXT,
                             "remark" TEXT,
                             UNIQUE("well_id", "sample_name", "depth")

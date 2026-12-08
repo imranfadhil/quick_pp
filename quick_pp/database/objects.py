@@ -14,6 +14,9 @@ import quick_pp.las_handler as las
 from quick_pp import logger
 from quick_pp.config import Config
 from quick_pp.database.models import (
+    PERFORATION_TEST_COLUMNS,
+)
+from quick_pp.database.models import (
     CapillaryPressure as ORMCapillaryPressure,
 )
 from quick_pp.database.models import (
@@ -3010,6 +3013,31 @@ class Well(object):
         logger.debug(f"Retrieved {len(df)} well survey points for well '{self.name}'.")
         return df
 
+    def _ensure_perforation_schema(self):
+        """Ensure the `perforations` table and optional DST / well-test columns exist."""
+        try:
+            bind = self.db_session.get_bind()
+            ORMPerforation.__table__.create(bind=bind, checkfirst=True)
+            from sqlalchemy import inspect as sa_inspect
+            from sqlalchemy import text
+
+            existing_cols = {
+                c["name"] for c in sa_inspect(bind).get_columns("perforations")
+            }
+            missing = [
+                (cn, cd)
+                for cn, cd, _ in PERFORATION_TEST_COLUMNS
+                if cn not in existing_cols
+            ]
+            for cn, cd in missing:
+                self.db_session.execute(
+                    text(f'ALTER TABLE "perforations" ADD COLUMN "{cn}" {cd}')
+                )
+            if missing:
+                self.db_session.flush()
+        except Exception:
+            pass
+
     def add_perforations(
         self, perforations: List[Dict[str, Any]], replace: bool = False
     ):
@@ -3024,12 +3052,7 @@ class Well(object):
         logger.info(
             f"Adding/updating {len(perforations or [])} perforations for well '{self.name}' (replace={replace})."
         )
-        try:
-            ORMPerforation.__table__.create(
-                bind=self.db_session.get_bind(), checkfirst=True
-            )
-        except Exception:
-            pass
+        self._ensure_perforation_schema()
 
         dedup_perfs: Dict[tuple, Dict[str, Any]] = {}
         for idx, perf_data in enumerate(perforations or []):
@@ -3073,12 +3096,29 @@ class Well(object):
                 if desc_raw is not None and str(desc_raw).strip() != ""
                 else None
             )
-            dedup_perfs[(p_name, t_val, b_val)] = {
+            perf_row: Dict[str, Any] = {
                 "name": p_name,
                 "top": t_val,
                 "bottom": b_val,
                 "description": p_desc,
             }
+            for col_name, _col_def, is_text in PERFORATION_TEST_COLUMNS:
+                raw_val = perf_data.get(col_name)
+                if raw_val is None or (
+                    isinstance(raw_val, str) and raw_val.strip() == ""
+                ):
+                    perf_row[col_name] = None
+                elif is_text:
+                    perf_row[col_name] = str(raw_val).strip()
+                else:
+                    try:
+                        f_val = float(raw_val)
+                    except (TypeError, ValueError):
+                        f_val = None
+                    perf_row[col_name] = (
+                        f_val if f_val is not None and np.isfinite(f_val) else None
+                    )
+            dedup_perfs[(p_name, t_val, b_val)] = perf_row
 
         if not dedup_perfs and not replace:
             return
@@ -3121,19 +3161,28 @@ class Well(object):
                 pass
             perfs = []
 
+        test_col_names = [c[0] for c in PERFORATION_TEST_COLUMNS]
         if not perfs:
-            return pd.DataFrame(columns=["name", "top", "bottom", "description"])
+            return pd.DataFrame(
+                columns=["name", "top", "bottom", "description"] + test_col_names
+            )
 
-        data = [
-            {
+        data = []
+        for p in perfs:
+            row: Dict[str, Any] = {
                 "name": p.name,
                 "top": float(p.top),
                 "bottom": float(p.bottom),
                 "description": p.description or "",
             }
-            for p in perfs
-        ]
+            for cn, _cd, is_text in PERFORATION_TEST_COLUMNS:
+                v = getattr(p, cn, None)
+                row[cn] = v if (is_text or v is None) else float(v)
+            data.append(row)
         df = pd.DataFrame(data).sort_values(by=["top", "bottom"]).reset_index(drop=True)
+        # Keep missing DST values as None (not NaN) so records stay JSON serialisable.
+        for cn in test_col_names:
+            df[cn] = df[cn].astype(object).where(df[cn].notna(), None)
         logger.debug(f"Retrieved {len(df)} perforations for well '{self.name}'.")
         return df
 
@@ -3609,6 +3658,7 @@ class Well(object):
         remark: Optional[str] = None,
         relperm_data: Optional[List[Dict[str, Any]]] = None,
         pc_data: Optional[List[Dict[str, Any]]] = None,
+        drying_method: Optional[str] = None,
     ):
         """Adds a core sample and its associated measurements to the well.
 
@@ -3659,6 +3709,7 @@ class Well(object):
                 sample_name=sample_name,
                 depth=depth_val,
                 facies=facies,
+                drying_method=drying_method,
                 description=description,
                 remark=remark,
             )
@@ -3677,6 +3728,8 @@ class Well(object):
                     orm_sample.depth = depth_val
             if facies is not None:
                 orm_sample.facies = facies
+            if drying_method is not None:
+                orm_sample.drying_method = drying_method
             if description is not None:
                 orm_sample.description = description
             if remark is not None:
@@ -3790,6 +3843,8 @@ class Well(object):
             )
             sw_val = s.get("sw", s.get("csat_water", s.get("CSAT_WATER")))
             so_val = s.get("so", s.get("csat_oil", s.get("CSAT_OIL")))
+            m_val = s.get("m", s.get("M", s.get("m_core", s.get("M_CORE"))))
+            n_val = s.get("n", s.get("N", s.get("n_core", s.get("N_CORE"))))
             raw_depth_val = s.get("raw_depth", s.get("driller_depth"))
             shift_m_val = s.get("shift_m")
             if poro is not None and str(poro).strip() != "":
@@ -3824,6 +3879,28 @@ class Well(object):
                             "property_name": "QV",
                             "value": float(qv_val),
                             "unit": "meq/mL",
+                        }
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if m_val is not None and str(m_val).strip() != "":
+                try:
+                    meas_list.append(
+                        {
+                            "property_name": "M_CORE",
+                            "value": float(m_val),
+                            "unit": "",
+                        }
+                    )
+                except (TypeError, ValueError):
+                    pass
+            if n_val is not None and str(n_val).strip() != "":
+                try:
+                    meas_list.append(
+                        {
+                            "property_name": "N_CORE",
+                            "value": float(n_val),
+                            "unit": "",
                         }
                     )
                 except (TypeError, ValueError):
@@ -3914,11 +3991,18 @@ class Well(object):
                 f_str = str(raw_facies).strip()
                 if f_str and f_str.lower() not in ("nan", "none"):
                     facies_val = f_str
+            raw_drying = s.get("drying_method", s.get("DRYING_METHOD", s.get("drying")))
+            drying_val: Optional[str] = None
+            if raw_drying is not None:
+                d_str = str(raw_drying).strip()
+                if d_str and d_str.lower() not in ("nan", "none"):
+                    drying_val = d_str
             dedup_by_key[key] = {
                 "sample_name": sname,
                 "depth": depth_val,
                 "measurements": meas_list,
                 "facies": facies_val,
+                "drying_method": drying_val,
                 "description": s.get("description"),
                 "remark": s.get("remark"),
             }
@@ -3935,6 +4019,7 @@ class Well(object):
             for orm_sample in existing_orm_samples:
                 orm_sample.measurements.clear()
                 orm_sample.facies = None
+                orm_sample.drying_method = None
                 if (
                     not orm_sample.capillary_pressure_data
                     and not orm_sample.relperm_data
@@ -3951,6 +4036,7 @@ class Well(object):
                 depth=item["depth"],
                 measurements=item["measurements"],
                 facies=item["facies"],
+                drying_method=item["drying_method"],
                 description=item["description"],
                 remark=item["remark"],
                 relperm_data=None,
@@ -4339,6 +4425,7 @@ class Well(object):
                 "sample_name": sample_name,
                 "depth": first_row["DEPTH"],
                 "facies": first_row.get("FACIES"),
+                "drying_method": first_row.get("DRYING_METHOD"),
                 "description": first_row.get("DESCRIPTION"),
                 "remark": first_row.get("REMARK"),
             }
@@ -4399,6 +4486,7 @@ class Well(object):
                 "sample_name": sample.sample_name,
                 "depth": sample.depth,
                 "facies": sample.facies,
+                "drying_method": sample.drying_method,
                 "description": sample.description,
                 "remark": sample.remark,
             }

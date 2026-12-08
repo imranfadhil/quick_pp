@@ -350,6 +350,28 @@ class PressureTest(Base):
         return f"<PressureTest(test_id={self.test_id}, depth={self.depth}, pressure={self.pressure} {self.pressure_uom})>"
 
 
+# Optional DST / well-test columns on `perforations` (name, SQL type, is_text).
+PERFORATION_TEST_COLUMNS = [
+    ("test_type", "VARCHAR(30)", True),
+    ("test_date", "VARCHAR(20)", True),
+    ("test_quality", "VARCHAR(20)", True),
+    ("fluid_type", "VARCHAR(20)", True),
+    ("q_oil", "REAL", False),
+    ("q_gas", "REAL", False),
+    ("q_water", "REAL", False),
+    ("pwf", "REAL", False),
+    ("p_avg", "REAL", False),
+    ("viscosity", "REAL", False),
+    ("fvf", "REAL", False),
+    ("rw", "REAL", False),
+    ("re", "REAL", False),
+    ("skin", "REAL", False),
+    ("kh_reported", "REAL", False),
+    ("k_reported", "REAL", False),
+    ("h_reported", "REAL", False),
+]
+
+
 class Perforation(Base):
     __tablename__ = "perforations"
 
@@ -361,6 +383,27 @@ class Perforation(Base):
     top: Mapped[float] = mapped_column(REAL, nullable=False)
     bottom: Mapped[float] = mapped_column(REAL, nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text)
+
+    # Optional well-test (DST / production test) attributes. Fixed units:
+    # rates stb/d (oil, water) and Mscf/d (gas); pressures psi; viscosity cP;
+    # fvf rb/stb; rw, re, h in m; kh in mD.m; k in mD.
+    test_type: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    test_date: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    test_quality: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    fluid_type: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    q_oil: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    q_gas: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    q_water: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    pwf: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    p_avg: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    viscosity: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    fvf: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    rw: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    re: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    skin: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    kh_reported: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    k_reported: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    h_reported: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
 
     well: Mapped["Well"] = relationship("Well", back_populates="perforations")
 
@@ -533,6 +576,7 @@ class CoreSample(Base):
     sample_name: Mapped[str] = mapped_column(String(100), nullable=False)
     depth: Mapped[float] = mapped_column(REAL, nullable=False)
     facies: Mapped[Optional[str]] = mapped_column(Text)
+    drying_method: Mapped[Optional[str]] = mapped_column(Text)
     description: Mapped[Optional[str]] = mapped_column(Text)
     remark: Mapped[Optional[str]] = mapped_column(Text)
 

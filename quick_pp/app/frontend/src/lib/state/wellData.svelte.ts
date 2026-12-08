@@ -41,12 +41,63 @@ export interface FluidContact {
 	tvdss?: number | null;
 }
 
+/** Optional DST / well-test numeric fields on a perforation row (fixed units: stb/d, Mscf/d, psi, cP, rb/stb, m, mD, mD.m). */
+export const PERF_TEST_NUM_KEYS = [
+	'q_oil',
+	'q_gas',
+	'q_water',
+	'pwf',
+	'p_avg',
+	'viscosity',
+	'fvf',
+	'rw',
+	're',
+	'skin',
+	'kh_reported',
+	'k_reported',
+	'h_reported'
+] as const;
+export const PERF_TEST_TEXT_KEYS = ['test_type', 'test_date', 'test_quality', 'fluid_type'] as const;
+
 export interface PerforationItem {
 	id: string;
 	name: string;
 	top: number;
 	bottom: number;
 	description?: string;
+	test_type?: string | null;
+	test_date?: string | null;
+	test_quality?: string | null;
+	fluid_type?: string | null;
+	q_oil?: number | null;
+	q_gas?: number | null;
+	q_water?: number | null;
+	pwf?: number | null;
+	p_avg?: number | null;
+	viscosity?: number | null;
+	fvf?: number | null;
+	rw?: number | null;
+	re?: number | null;
+	skin?: number | null;
+	kh_reported?: number | null;
+	k_reported?: number | null;
+	h_reported?: number | null;
+}
+
+/** Normalise the optional DST fields of a raw perforation record (blank/NaN -> null). */
+export function normalizePerfTestFields(p: any): Record<string, string | number | null> {
+	const out: Record<string, string | number | null> = {};
+	for (const k of PERF_TEST_TEXT_KEYS) {
+		const v = p?.[k];
+		const s = v === null || v === undefined ? '' : String(v).trim();
+		out[k] = s === '' || s.toLowerCase() === 'nan' || s.toLowerCase() === 'none' ? null : s;
+	}
+	for (const k of PERF_TEST_NUM_KEYS) {
+		const v = p?.[k];
+		out[k] =
+			v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+	}
+	return out;
 }
 
 export interface HoleSectionItem {
@@ -2028,7 +2079,8 @@ class WellDataState {
 					name: String(p.name ?? `PERF_${i + 1}`),
 					top: Number(p.top),
 					bottom: Number(p.bottom),
-					description: p.description ?? ''
+					description: p.description ?? '',
+					...normalizePerfTestFields(p)
 				}))
 				.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
 				.sort((a, b) => a.top - b.top);

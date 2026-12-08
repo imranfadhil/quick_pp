@@ -147,12 +147,13 @@
 	const SW_COMP_MARGIN_L = TRACK_HEADER_MARGIN_L;
 	const SW_COMP_MARGIN_R = TRACK_HEADER_MARGIN_R;
 	const SW_COMP_DOMAINS = {
-		res: [0.0, 0.16] as [number, number],
-		m: [0.185, 0.305] as [number, number],
-		poro: [0.33, 0.48] as [number, number],
-		qv: [0.505, 0.635] as [number, number],
-		vsh: [0.66, 0.77] as [number, number],
-		sw: [0.795, 1.0] as [number, number]
+		res: [0.0, 0.14] as [number, number],
+		m: [0.16, 0.26] as [number, number],
+		n: [0.285, 0.385] as [number, number],
+		poro: [0.41, 0.54] as [number, number],
+		qv: [0.565, 0.665] as [number, number],
+		vsh: [0.69, 0.775] as [number, number],
+		sw: [0.8, 1.0] as [number, number]
 	};
 
 	type SwCompHeaderTrack = TrackHeaderSpec;
@@ -6180,6 +6181,105 @@
 				});
 			}
 
+			// Discrete core m / n (cementation / saturation exponent) calibration points
+			const collectCoreExponent = (
+				keys: string[],
+				lo: number,
+				hi: number
+			): { x: number[]; y: number[]; labels: string[] } => {
+				const out = { x: [] as number[], y: [] as number[], labels: [] as string[] };
+				if (!wellData.coreSamples || wellData.coreSamples.length === 0) return out;
+				const seen = new Set<string>();
+				let sampleSeq = 1;
+				wellData.coreSamples.forEach((s: any, idx: number) => {
+					const origS = wellData.originalCoreSamples?.[idx];
+					const dCur = Number(s.depth ?? s.DEPTH ?? origS?.depth);
+					const dRaw = Number(s.raw_depth ?? origS?.raw_depth ?? dCur);
+					const sd = Number.isFinite(dCur) ? dCur : dRaw;
+					if (!isSampleInActiveFilter(s, sd)) return;
+					let raw = NaN;
+					for (const k of keys) {
+						const v = s[k];
+						if (v !== null && v !== undefined && String(v).trim() !== '') {
+							raw = Number(v);
+							break;
+						}
+					}
+					if (!Number.isFinite(sd) || !Number.isFinite(raw) || raw < lo || raw > hi) return;
+					const key = `${sd.toFixed(3)}_${raw.toFixed(4)}`;
+					if (seen.has(key)) return;
+					seen.add(key);
+					out.x.push(raw);
+					out.y.push(sd);
+					out.labels.push(String(s.sample_name ?? s.SAMPLE ?? `Plug #${sampleSeq++}`).trim());
+				});
+				return out;
+			};
+			const mCore = collectCoreExponent(['m', 'M', 'm_core', 'M_CORE'], 0.5, 6);
+			const nCore = collectCoreExponent(['n', 'N', 'n_core', 'N_CORE'], 0.5, 8);
+
+			if (mCore.x.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: 'm Core',
+					x: mCore.x,
+					y: mCore.y.map(toDispDepth),
+					xaxis: 'x3',
+					text: mCore.labels.map((lbl) => (lbl ? `<br>${lbl}` : '')),
+					marker: {
+						symbol: 'diamond',
+						color: '#0369A1',
+						size: 7,
+						line: { color: '#FFFFFF', width: 0.6 }
+					},
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>m Core: %{x:.2f}%{text}<extra></extra>`
+				});
+			}
+
+			// --- n track: Archie saturation exponent (scalar from parameters) & core n ---
+			// X-Axis: 'x7' (xaxis7)
+			const nArchie = Number.isFinite(sp.n) && sp.n > 0 ? sp.n : 2.0;
+			const nLogX: (number | null)[] = [];
+			const nLogY: number[] = [];
+			for (const idx of indices) {
+				const d = deptAll[idx];
+				if (!Number.isFinite(d)) continue;
+				nLogX.push(isCoalIdx(idx) ? null : nArchie);
+				nLogY.push(d);
+			}
+			const nLogFinite = finiteNums(nLogX);
+			if (nLogFinite.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'n (Archie)',
+					x: nLogX,
+					y: nLogY.map(toDispDepth),
+					xaxis: 'x7',
+					line: { color: '#64748B', width: 1.2, dash: 'dot' },
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>n: %{x:.2f}<extra></extra>`
+				});
+			}
+			if (nCore.x.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'markers',
+					name: 'n Core',
+					x: nCore.x,
+					y: nCore.y.map(toDispDepth),
+					xaxis: 'x7',
+					text: nCore.labels.map((lbl) => (lbl ? `<br>${lbl}` : '')),
+					marker: {
+						symbol: 'diamond',
+						color: '#BE123C',
+						size: 7,
+						line: { color: '#FFFFFF', width: 0.6 }
+					},
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>n Core: %{x:.2f}%{text}<extra></extra>`
+				});
+			}
+
 			// --- TRACK 5: VSHALE ---
 			// X-Axis: 'x6' (xaxis6)
 			const vshX: (number | null)[] = [];
@@ -6427,7 +6527,7 @@
 			};
 
 			// Track 2: m & m* (dynamic data-driven linear scale)
-			const allMVals = [...mFinite, ...mStarFinite];
+			const allMVals = [...mFinite, ...mStarFinite, ...mCore.x];
 			let mRangeMin = 1.5;
 			let mRangeMax = 2.5;
 			if (allMVals.length > 0) {
@@ -6454,6 +6554,37 @@
 				automargin: false,
 				type: 'linear',
 				range: [mRangeMin, mRangeMax],
+				anchor: 'y',
+				fixedrange: true
+			};
+			// Track n: saturation exponent (Archie scalar & core n), dynamic linear scale
+			const allNVals = [...nLogFinite, ...nCore.x];
+			let nRangeMin = 1.5;
+			let nRangeMax = 2.5;
+			if (allNVals.length > 0) {
+				const loN = Math.min(...allNVals);
+				const hiN = Math.max(...allNVals);
+				const padN = Math.max((hiN - loN) * 0.15, 0.05);
+				let lo = loN - padN;
+				let hi = hiN + padN;
+				if (hi - lo < 0.4) {
+					const mid = 0.5 * (lo + hi);
+					lo = mid - 0.2;
+					hi = mid + 0.2;
+				}
+				nRangeMin = Math.max(0.5, Math.floor(lo * 10) / 10);
+				nRangeMax = Math.min(5, Math.ceil(hi * 10) / 10);
+				if (nRangeMax - nRangeMin < 0.2) {
+					nRangeMax = Math.min(5, Number((nRangeMin + 0.4).toFixed(1)));
+				}
+			}
+			baseLayout.xaxis7 = {
+				...baseX,
+				domain: SW_COMP_DOMAINS.n,
+				title: undefined,
+				automargin: false,
+				type: 'linear',
+				range: [nRangeMin, nRangeMax],
 				anchor: 'y',
 				fixedrange: true
 			};
@@ -6631,6 +6762,24 @@
 							: []),
 						...(mStarFinite.length > 0
 							? [{ traceName: 'm* (WS)', label: 'm*', title: 'Waxman-Smits intrinsic cementation exponent (m*)', color: '#7C3AED', kind: 'solid' as const }]
+							: []),
+						...(mCore.x.length > 0
+							? [{ traceName: 'm Core', label: 'Core', title: 'Core cementation exponent m measurements', color: '#0369A1', kind: 'diamond' as const }]
+							: [])
+					]
+				},
+				{
+					key: 'n',
+					title: 'n',
+					leftLabel: String(nRangeMin),
+					rightLabel: String(nRangeMax),
+					domain: SW_COMP_DOMAINS.n,
+					items: [
+						...(nLogFinite.length > 0
+							? [{ traceName: 'n (Archie)', label: 'n', title: 'Saturation exponent n (from saturation parameters)', color: '#64748B', kind: 'dotted' as const }]
+							: []),
+						...(nCore.x.length > 0
+							? [{ traceName: 'n Core', label: 'Core', title: 'Core saturation exponent n measurements', color: '#BE123C', kind: 'diamond' as const }]
 							: [])
 					]
 				},

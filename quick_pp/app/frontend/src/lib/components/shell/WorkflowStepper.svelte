@@ -230,13 +230,152 @@
 		};
 		return mwMap[workbench.multiWellStep] ?? 'mw-step-1-inventory';
 	}
+
+	// ---- Standalone modules (grouped dropdown) ----
+	type ModuleItem = {
+		id: string;
+		group: string;
+		badge: string;
+		badgeClass: string;
+		label: string;
+		description: string;
+		active: boolean;
+		done: boolean;
+		select: () => void;
+	};
+
+	let showModulesMenu = $state(false);
+
+	let modules = $derived.by((): ModuleItem[] => {
+		if (workbench.scope === 'single-well') {
+			const step = workbench.singleWellStep;
+			return [
+				{
+					id: 'scal',
+					group: 'Core & Lab',
+					badge: 'LAB',
+					badgeClass: 'bg-slate-200 text-slate-600',
+					label: 'Core & Pc Prep',
+					description: 'Core depth shift, overburden & Klinkenberg correction, lab-to-reservoir Pc scaling',
+					active: step === 'scal',
+					done: Boolean(
+						workbench.scalParams.core_corrected ||
+							workbench.scalParams.pc_scaling_applied ||
+							wellData.coreShiftDirty ||
+							Math.abs(wellData.coreShiftDelta) > 1e-4
+					),
+					select: () => (workbench.singleWellStep = 'scal')
+				},
+				{
+					id: 'toc',
+					group: 'Source Rock',
+					badge: 'TOC',
+					badgeClass: 'bg-slate-200 text-slate-600',
+					label: 'Source Rock (TOC)',
+					description: 'Source rock identification and TOC via Passey ΔlogR',
+					active: step === 'toc',
+					done: Boolean(wellData.curves['TOC']?.some((v) => v !== null && !isNaN(v))),
+					select: () => (workbench.singleWellStep = 'toc')
+				}
+			];
+		}
+		const step = workbench.multiWellStep;
+		const toLogs = () => (workbench.centerPaneMultiWellView = 'logs');
+		return [
+			{
+				id: 'batch-evaluation',
+				group: 'Evaluation',
+				badge: 'BATCH',
+				badgeClass: 'bg-teal-100 text-teal-700',
+				label: 'Multi-Well Evaluation',
+				description: 'Apply a shared single-well interpretation to selected wells and zones',
+				active: step === 'batch-evaluation',
+				done: false,
+				select: () => (workbench.multiWellStep = 'batch-evaluation')
+			},
+			{
+				id: 'swirr-corr',
+				group: 'Rock & Fluid Physics',
+				badge: 'SCAL',
+				badgeClass: 'bg-amber-100 text-amber-800',
+				label: 'SCAL & Rel-Perm',
+				description: 'Swirr correlation, J / Pc curve fit and relative permeability (SWOF) deck',
+				active: step === 'swirr-corr',
+				done:
+					projectData.swirrResult !== null ||
+					projectData.swirrApplyResult !== null ||
+					Object.keys(projectData.shfResult?.fits ?? {}).length > 0 ||
+					workbench.scalResult !== null,
+				select: () => {
+					workbench.multiWellStep = 'swirr-corr';
+					toLogs();
+				}
+			},
+			{
+				id: 'fpt',
+				group: 'Rock & Fluid Physics',
+				badge: 'FPT',
+				badgeClass: 'bg-sky-100 text-sky-800',
+				label: 'Pressure & Contacts',
+				description: 'MDT/RFT fluid gradients, pressure vs TVDSS, GOC/OWC/FWL estimation',
+				active: step === 'fpt',
+				done: fpt.result !== null && Object.keys(fpt.result.contacts ?? {}).length > 0,
+				select: () => (workbench.multiWellStep = 'fpt')
+			},
+			{
+				id: 'rt-classifier',
+				group: 'Machine Learning',
+				badge: 'DRT',
+				badgeClass: 'bg-teal-100 text-teal-700',
+				label: 'RT Classifier',
+				description: 'Supervised rock type trainer, contingency matrix validator and model registry',
+				active: step === 'rt-classifier',
+				done:
+					Boolean(projectData.rtSavedModelsStatus?.count) ||
+					Boolean(projectData.rockTypingResult?.diagnostics?.classifier?.trained),
+				select: () => {
+					workbench.multiWellStep = 'rt-classifier';
+					toLogs();
+				}
+			},
+			{
+				id: 'ml-training',
+				group: 'Machine Learning',
+				badge: 'PIML',
+				badgeClass: 'bg-indigo-100 text-indigo-700',
+				label: 'Conformal ML Trainer',
+				description: 'Conformal PIML regressors (P10-P90) and global bundle exporter',
+				active: step === 'ml-training',
+				done: projectData.mlTrainingResult !== null,
+				select: () => {
+					workbench.multiWellStep = 'ml-training';
+					toLogs();
+				}
+			}
+		];
+	});
+
+	let activeModule = $derived(modules.find((m) => m.active));
+
+	let moduleGroups = $derived.by(() => {
+		const groups: Array<{ name: string; items: ModuleItem[] }> = [];
+		for (const m of modules) {
+			const g = groups.find((x) => x.name === m.group);
+			if (g) g.items.push(m);
+			else groups.push({ name: m.group, items: [m] });
+		}
+		return groups;
+	});
 </script>
+
+<svelte:window onkeydown={(e) => e.key === 'Escape' && (showModulesMenu = false)} />
 
 <nav
 	class="flex h-9 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 select-none"
 >
 	<!-- Dynamic Workflow Step Tabs -->
-	<div class="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+	<div class="flex min-w-0 flex-1 items-center gap-1">
+	<div class="flex min-w-0 items-center gap-1 overflow-x-auto">
 		<div class="flex items-center gap-1 mr-1">
 			<span class="text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
 				Workflow:
@@ -259,6 +398,7 @@
 				{@const isDone = step.readyCheck()}
 				<button
 					type="button"
+					title={step.label}
 					onclick={() => (workbench.singleWellStep = step.id)}
 					class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {isActive
 						? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
@@ -273,63 +413,9 @@
 					>
 						{isDone && !isActive ? '✓' : step.num}
 					</span>
-					<span>{step.label}</span>
+					<span class={isActive ? '' : 'hidden xl:inline'}>{step.label}</span>
 				</button>
 			{/each}
-			<!-- Standalone Module Divider + Core & Pc Prep -->
-			<div class="mx-1.5 h-4 w-[1px] shrink-0 bg-[var(--border-hairline)]"></div>
-			<span
-				class="mr-0.5 text-[9.5px] font-bold tracking-wider text-[var(--text-muted)] uppercase"
-			>
-				Standalone:
-			</span>
-			{@const isScalActive = workbench.singleWellStep === 'scal'}
-			{@const isScalDone = Boolean(
-				workbench.scalParams.core_corrected ||
-					workbench.scalParams.pc_scaling_applied ||
-					wellData.coreShiftDirty ||
-					Math.abs(wellData.coreShiftDelta) > 1e-4
-			)}
-			<button
-				type="button"
-				onclick={() => (workbench.singleWellStep = 'scal')}
-				title="Standalone Core Depth Shift, Overburden & Klinkenberg Correction + Lab-to-Reservoir Capillary Pressure (Pc) Scaling"
-				class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {isScalActive
-					? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
-			>
-				<span
-					class="mono-num flex h-4 items-center justify-center rounded-xs px-1 text-[9px] font-bold {isScalActive
-						? 'bg-[var(--accent-primary)] text-white'
-						: isScalDone
-							? 'bg-emerald-100 text-emerald-700'
-							: 'bg-slate-200 text-slate-600'}"
-				>
-					{isScalDone && !isScalActive ? '✓' : 'LAB'}
-				</span>
-				<span>Core & Pc Prep</span>
-			</button>
-			{@const isTocActive = workbench.singleWellStep === 'toc'}
-			{@const isTocDone = Boolean(wellData.curves['TOC']?.some((v) => v !== null && !isNaN(v)))}
-			<button
-				type="button"
-				onclick={() => (workbench.singleWellStep = 'toc')}
-				title="Standalone Source Rock Identification & Total Organic Carbon (TOC) via Passey ΔlogR"
-				class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {isTocActive
-					? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
-			>
-				<span
-					class="mono-num flex h-4 items-center justify-center rounded-xs px-1 text-[9px] font-bold {isTocActive
-						? 'bg-[var(--accent-primary)] text-white'
-						: isTocDone
-							? 'bg-emerald-100 text-emerald-700'
-							: 'bg-slate-200 text-slate-600'}"
-				>
-					{isTocDone && !isTocActive ? '✓' : 'TOC'}
-				</span>
-				<span>Source Rock (TOC)</span>
-			</button>
 		{:else}
 			{#each MULTI_WELL_STEPS as step (step.id)}
 				{@const isActive = workbench.multiWellStep === step.id}
@@ -366,128 +452,88 @@
 					>
 						{isDone && !isActive ? '✓' : step.num}
 					</span>
-					<span>{step.label}</span>
+					<span class={isActive ? '' : 'hidden xl:inline'}>{step.label}</span>
 				</button>
 			{/each}
 
-			<!-- Standalone Module Divider + Multi-Well SCAL Swirr & Pc Fit, RT Classifier & Conformal ML Trainer -->
-			<div class="mx-1.5 h-4 w-[1px] shrink-0 bg-[var(--border-hairline)]"></div>
-			<span
-				class="mr-0.5 text-[9.5px] font-bold tracking-wider text-[var(--text-muted)] uppercase"
-			>
-				Standalone:
-			</span>
-			<button
-				type="button"
-				onclick={() => (workbench.multiWellStep = 'batch-evaluation')}
-				title="Apply a shared single-well interpretation to selected wells and zones"
-				class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {workbench.multiWellStep === 'batch-evaluation'
-					? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
-			>
-				<span class="rounded-xs bg-teal-100 px-1 text-[9px] font-bold text-teal-700">BATCH</span>
-				<span>Multi-Well Evaluation</span>
-			</button>
-			{@const isSwirrActive = workbench.multiWellStep === 'swirr-corr'}
-			{@const isSwirrDone =
-				projectData.swirrResult !== null ||
-				projectData.swirrApplyResult !== null ||
-				Object.keys(projectData.shfResult?.fits ?? {}).length > 0 ||
-				workbench.scalResult !== null}
-			<button
-				type="button"
-				onclick={() => {
-					workbench.multiWellStep = 'swirr-corr';
-					workbench.centerPaneMultiWellView = 'logs';
-				}}
-				title="Standalone Multi-Well SCAL: Swirr Correlation, J / Pc Curve Fit & Relative Permeability (SWOF) Deck"
-				class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {isSwirrActive
-					? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
-			>
-				<span
-					class="mono-num flex h-4 items-center justify-center rounded-xs px-1 text-[9px] font-bold {isSwirrActive
-						? 'bg-[var(--accent-primary)] text-white'
-						: isSwirrDone
-							? 'bg-emerald-100 text-emerald-700'
-							: 'bg-amber-100 text-amber-800'}"
-				>
-					{isSwirrDone && !isSwirrActive ? '✓' : 'SCAL'}
-				</span>
-				<span>SCAL & Rel-Perm</span>
-			</button>
-			{@const isRtClfActive = workbench.multiWellStep === 'rt-classifier'}
-			{@const isRtClfDone =
-				Boolean(projectData.rtSavedModelsStatus?.count) ||
-				Boolean(projectData.rockTypingResult?.diagnostics?.classifier?.trained)}
-			<button
-				type="button"
-				onclick={() => {
-					workbench.multiWellStep = 'rt-classifier';
-					workbench.centerPaneMultiWellView = 'logs';
-				}}
-				title="Standalone Supervised Rock Type (DRT) Classifier Trainer, Contingency Matrix Validator & Model Registry"
-				class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {isRtClfActive
-					? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
-			>
-				<span
-					class="mono-num flex h-4 items-center justify-center rounded-xs px-1 text-[9px] font-bold {isRtClfActive
-						? 'bg-[var(--accent-primary)] text-white'
-						: isRtClfDone
-							? 'bg-emerald-100 text-emerald-700'
-							: 'bg-teal-100 text-teal-700'}"
-				>
-					{isRtClfDone && !isRtClfActive ? '✓' : 'DRT'}
-				</span>
-				<span>RT Classifier</span>
-			</button>
-			{@const isMlTrainActive = workbench.multiWellStep === 'ml-training'}
-			{@const isMlTrainDone = projectData.mlTrainingResult !== null}
-			<button
-				type="button"
-				onclick={() => {
-					workbench.multiWellStep = 'ml-training';
-					workbench.centerPaneMultiWellView = 'logs';
-				}}
-				title="Standalone Multi-Well Conformal PIML Model Trainer & Global Bundle Exporter"
-				class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {isMlTrainActive
-					? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
-			>
-				<span
-					class="mono-num flex h-4 items-center justify-center rounded-xs px-1 text-[9px] font-bold {isMlTrainActive
-						? 'bg-[var(--accent-primary)] text-white'
-						: isMlTrainDone
-							? 'bg-emerald-100 text-emerald-700'
-							: 'bg-indigo-100 text-indigo-700'}"
-				>
-					{isMlTrainDone && !isMlTrainActive ? '✓' : 'PIML'}
-				</span>
-				<span>Conformal ML Trainer</span>
-			</button>
-			{@const isFptActive = workbench.multiWellStep === 'fpt'}
-			{@const isFptDone = fpt.result !== null && Object.keys(fpt.result.contacts ?? {}).length > 0}
-			<button
-				type="button"
-				onclick={() => (workbench.multiWellStep = 'fpt')}
-				title="Standalone Formation Pressure (MDT/RFT) Fluid Gradients, Pressure vs. TVDSS & Contact (GOC/OWC/FWL) Estimation"
-				class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {isFptActive
-					? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
-			>
-				<span
-					class="mono-num flex h-4 items-center justify-center rounded-xs px-1 text-[9px] font-bold {isFptActive
-						? 'bg-[var(--accent-primary)] text-white'
-						: isFptDone
-							? 'bg-emerald-100 text-emerald-700'
-							: 'bg-sky-100 text-sky-800'}"
-				>
-					{isFptDone && !isFptActive ? '✓' : 'FPT'}
-				</span>
-				<span>Pressure &amp; Contacts</span>
-			</button>
 		{/if}
+	</div>
+
+	<!-- Standalone modules: single grouped dropdown (keeps the bar from overflowing) -->
+	<div class="mx-1.5 h-4 w-[1px] shrink-0 bg-[var(--border-hairline)]"></div>
+	<div class="relative shrink-0">
+		<button
+			type="button"
+			onclick={() => (showModulesMenu = !showModulesMenu)}
+			aria-haspopup="menu"
+			aria-expanded={showModulesMenu}
+			title="Standalone modules"
+			class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors {activeModule
+				? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'
+				: 'border-[var(--border-hairline)] bg-[var(--bg-subtle)]/60 text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+		>
+			{#if activeModule}
+				<span class="mono-num flex h-4 items-center justify-center rounded-xs bg-[var(--accent-primary)] px-1 text-[9px] font-bold text-white">
+					{activeModule.badge}
+				</span>
+				<span>{activeModule.label}</span>
+			{:else}
+				<span class="text-[9.5px] font-bold tracking-wider uppercase">Modules</span>
+				<span class="mono-num rounded-2xs bg-slate-200 px-1 text-[9px] font-bold text-slate-600">
+					{modules.length}
+				</span>
+			{/if}
+			<span class="text-[9px]">▾</span>
+		</button>
+
+		{#if showModulesMenu}
+			<button
+				type="button"
+				aria-label="Close modules menu"
+				tabindex="-1"
+				class="fixed inset-0 z-40 cursor-default"
+				onclick={() => (showModulesMenu = false)}
+			></button>
+			<div
+				role="menu"
+				class="absolute top-8 left-0 z-50 w-72 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1 shadow-xl"
+			>
+				{#each moduleGroups as grp (grp.name)}
+					<div class="px-2.5 pt-1.5 pb-0.5 text-[9.5px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
+						{grp.name}
+					</div>
+					{#each grp.items as m (m.id)}
+						<button
+							type="button"
+							role="menuitem"
+							onclick={() => {
+								m.select();
+								showModulesMenu = false;
+							}}
+							class="flex w-full items-start gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-subtle)] {m.active
+								? 'bg-blue-50/90'
+								: ''}"
+						>
+							<span
+								class="mono-num mt-0.5 flex h-4 shrink-0 items-center justify-center rounded-xs px-1 text-[9px] font-bold {m.active
+									? 'bg-[var(--accent-primary)] text-white'
+									: m.done
+										? 'bg-emerald-100 text-emerald-700'
+										: m.badgeClass}"
+							>
+								{m.done && !m.active ? '✓' : m.badge}
+							</span>
+							<span class="min-w-0">
+								<span class="block text-xs font-medium {m.active ? 'font-semibold text-[var(--accent-primary)]' : 'text-[var(--text-primary)]'}">{m.label}</span>
+								<span class="block text-[10px] leading-snug text-[var(--text-muted)]">{m.description}</span>
+							</span>
+						</button>
+					{/each}
+				{/each}
+			</div>
+		{/if}
+	</div>
+
 	</div>
 
 	<!-- Right Pane Mode Switcher & Clear Calculated Curves -->

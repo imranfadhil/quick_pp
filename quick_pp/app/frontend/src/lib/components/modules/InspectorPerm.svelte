@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { api } from '$lib/api/client';
+	import { api, postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
@@ -117,6 +117,90 @@
 
 	async function savePerm() {
 		await wellData.saveModuleComputed('perm', 'Permeability Saved ✓');
+	}
+
+	// --- DST / well-test kh comparison (read-only unless a PERM_DST curve is saved) ---
+	interface DstKhRow {
+		name: string;
+		top: number;
+		bottom: number;
+		kh_dst: number | null;
+		kh_source: 'REPORTED' | 'K_X_H' | 'ESTIMATED' | null;
+		kh_log: number | null;
+		basis: 'NET' | 'GROSS';
+		gross_thickness: number;
+		net_thickness: number | null;
+		ntg: number | null;
+		ratio: number | null;
+		log10_residual: number | null;
+		multiplier: number | null;
+		usable: boolean;
+		warnings: string[];
+	}
+
+	let dstUseNet = $state(true);
+	let dstPhieMin = $state(0.05);
+	let dstVshMax = $state(0.5);
+	let dstRows = $state<DstKhRow[]>([]);
+	let dstBasis = $state<string>('');
+	let dstLoading = $state(false);
+	let dstError = $state<string | null>(null);
+	let dstSelected = $state<Record<string, boolean>>({});
+	let dstMessage = $state<string | null>(null);
+
+	let hasDstData = $derived(
+		wellData.perforations.some((p) =>
+			[p.kh_reported, p.k_reported, p.q_oil, p.q_gas, p.q_water, p.pwf, p.p_avg].some(
+				(v) => v !== null && v !== undefined
+			)
+		)
+	);
+
+	const KH_SOURCE_LABEL: Record<string, string> = {
+		REPORTED: 'Reported',
+		K_X_H: 'k × h',
+		ESTIMATED: 'Estimated'
+	};
+
+	async function runDstComparison(save: boolean = false) {
+		if (!workbench.projectId || !workbench.wellId) return;
+		dstLoading = true;
+		dstError = null;
+		dstMessage = null;
+		try {
+			const apply = save ? Object.keys(dstSelected).filter((n) => dstSelected[n]) : [];
+			const res = await postJson<{
+				basis: string;
+				results: DstKhRow[];
+				applied: string[];
+				saved_rows: number;
+			}>(
+				`/quick_pp/workspace/projects/${encodeURIComponent(String(workbench.projectId))}/wells/${encodeURIComponent(workbench.wellId)}/dst_kh_comparison`,
+				{
+					use_net: dstUseNet,
+					phie_min: dstPhieMin,
+					vsh_max: dstVshMax,
+					perforations: wellData.perforations,
+					apply_names: apply,
+					save
+				}
+			);
+			dstRows = res.results ?? [];
+			dstBasis = res.basis ?? '';
+			if (save) {
+				dstMessage = res.applied.length
+					? `PERM_DST saved (${res.applied.join(', ')}); PERM unchanged`
+					: 'No usable test selected; nothing saved';
+			}
+		} catch (e: unknown) {
+			dstError = e instanceof Error ? e.message : String(e);
+		} finally {
+			dstLoading = false;
+		}
+	}
+
+	function fmtKh(v: number | null | undefined): string {
+		return v === null || v === undefined || !Number.isFinite(v) ? '–' : fmtNum(v, 1);
 	}
 </script>
 
@@ -313,6 +397,105 @@
 		{/if}
 
 		-->
+
+		<ParameterSection
+			title="DST kh Comparison (Perfs × PERM)"
+			badge={dstRows.length ? `n=${dstRows.length}` : hasDstData ? 'ready' : 'no data'}
+			defaultOpen={false}
+		>
+			{#if !hasDstData && dstRows.length === 0}
+				<p class="text-[10px] text-[var(--text-muted)]">
+					Add DST / well-test data in Ancillary &gt; Perfs (kh, or k and h, or oil rate with Pwf, P avg, μ, B, rw, re).
+				</p>
+			{/if}
+			<label class="flex items-center justify-between gap-2 py-0.5 text-xs font-medium text-[var(--text-primary)]">
+				<span>Net samples only (PHIE ≥ cutoff, VSH ≤ cutoff)</span>
+				<input type="checkbox" bind:checked={dstUseNet} class="h-3.5 w-3.5" />
+			</label>
+			{#if dstUseNet}
+				<NumericScrubber label="PHIE min" bind:value={dstPhieMin} min={0} max={0.4} step={0.01} decimals={2} />
+				<NumericScrubber label="VSH max" bind:value={dstVshMax} min={0.05} max={1} step={0.05} decimals={2} />
+			{/if}
+			<button
+				type="button"
+				disabled={dstLoading || !hasDstData}
+				onclick={() => runDstComparison(false)}
+				class="mt-1 h-7 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:cursor-not-allowed disabled:opacity-45"
+			>
+				{dstLoading ? 'Comparing...' : 'Compare kh'}
+			</button>
+			{#if dstError}
+				<div class="mt-1 rounded-sm border border-red-200 bg-red-50 p-1.5 text-[10px] text-[var(--status-error)]">{dstError}</div>
+			{/if}
+			{#if dstRows.length > 0}
+				<div class="mt-1.5 overflow-x-auto">
+					<table class="w-full border-collapse text-[10px]">
+						<thead>
+							<tr class="text-left text-[var(--text-muted)]">
+								<th class="px-1 py-0.5">Apply</th>
+								<th class="px-1 py-0.5">Test</th>
+								<th class="px-1 py-0.5 text-right">kh DST</th>
+								<th class="px-1 py-0.5 text-right">kh log</th>
+								<th class="px-1 py-0.5 text-right">Ratio</th>
+								<th class="px-1 py-0.5 text-right">NTG</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each dstRows as row (row.name + row.top)}
+								<tr class="border-t border-[var(--border-hairline)] align-top">
+									<td class="px-1 py-0.5">
+										<input
+											type="checkbox"
+											disabled={!row.usable}
+											bind:checked={dstSelected[row.name]}
+											title={row.usable ? 'Apply multiplier to PERM_DST inside this interval' : 'Not usable for calibration'}
+										/>
+									</td>
+									<td class="px-1 py-0.5">
+										<div class="font-semibold">{row.name}</div>
+										<div class="mono-num text-[var(--text-muted)]">
+											{fmtNum(row.top, 1)}–{fmtNum(row.bottom, 1)} m
+										</div>
+									</td>
+									<td class="mono-num px-1 py-0.5 text-right" title={row.kh_source ? KH_SOURCE_LABEL[row.kh_source] : ''}>
+										{fmtKh(row.kh_dst)}
+										{#if row.kh_source === 'ESTIMATED'}<span class="text-amber-700">*</span>{/if}
+									</td>
+									<td class="mono-num px-1 py-0.5 text-right" title={`${row.basis} basis`}>{fmtKh(row.kh_log)}</td>
+									<td class="mono-num px-1 py-0.5 text-right font-semibold">
+										{row.ratio === null ? '–' : `${fmtNum(row.ratio, 2)}×`}
+									</td>
+									<td class="mono-num px-1 py-0.5 text-right">
+										{row.ntg === null ? '–' : fmtNum(row.ntg, 2)}
+									</td>
+								</tr>
+								{#if row.warnings.length}
+									<tr>
+										<td></td>
+										<td colspan="5" class="px-1 pb-1 text-[9.5px] text-amber-800">{row.warnings.join('; ')}</td>
+									</tr>
+								{/if}
+							{/each}
+						</tbody>
+					</table>
+				</div>
+				<p class="mt-1 text-[9.5px] text-[var(--text-muted)]">
+					kh in mD·m, {dstBasis.toLowerCase()} basis. Ratio = kh DST / kh log. * = screening estimate (skin and re assumed).
+				</p>
+				<button
+					type="button"
+					disabled={dstLoading || !Object.values(dstSelected).some(Boolean)}
+					onclick={() => runDstComparison(true)}
+					title="Writes PERM_DST (PERM × ratio inside selected test intervals). PERM is not changed."
+					class="mt-1 h-7 w-full rounded-sm border border-blue-200 bg-blue-50/80 px-3 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-45"
+				>
+					Save PERM_DST for selected
+				</button>
+				{#if dstMessage}
+					<div class="mt-1 text-[10px] text-[var(--status-ok)]">{dstMessage}</div>
+				{/if}
+			{/if}
+		</ParameterSection>
 
 		{#if wellData.lastError}
 			<div class="m-2 rounded-sm border border-red-200 bg-red-50 p-2 text-xs text-[var(--status-error)]">

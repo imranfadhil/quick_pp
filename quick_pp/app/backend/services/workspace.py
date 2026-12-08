@@ -84,6 +84,7 @@ from quick_pp.core_analysis import (
 )
 from quick_pp.database import models as db_models
 from quick_pp.database import objects as db_objects
+from quick_pp.dst_calibration import build_net_mask, compare_test
 from quick_pp.fluid_type import estimate_fluid_properties
 from quick_pp.geostatistics import (
     CloudTransformModel,
@@ -402,6 +403,20 @@ def _update_in_memory_well_cache(
                 _ephemeral_wells[project_id][well_name]["data"] = merged_mem
     except Exception:
         pass
+
+
+def _clean_perf_test_value(value: Any, is_text: bool) -> Any:
+    """Return a JSON-safe DST field value (None for missing/NaN)."""
+    if value is None:
+        return None
+    if is_text:
+        s = str(value).strip()
+        return s if s and s.lower() not in ("nan", "none") else None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) else None
 
 
 def _save_curves_to_well(
@@ -4839,6 +4854,10 @@ def workspace_well_bundle(
                 "top": float(p.get("top", 0.0)),
                 "bottom": float(p.get("bottom", p.get("top", 0.0))),
                 "description": str(p.get("description") or ""),
+                **{
+                    _cn: _clean_perf_test_value(p.get(_cn), _is_text)
+                    for _cn, _cd, _is_text in db_models.PERFORATION_TEST_COLUMNS
+                },
             }
             for i, p in enumerate(perfs_raw)
             if p.get("top") is not None
@@ -4994,6 +5013,8 @@ def workspace_well_bundle(
                 qv_val = None
                 sw_val = None
                 so_val = None
+                m_core_val = None
+                n_core_val = None
                 raw_depth_val = None
                 shift_m_val = None
                 if isinstance(meas_df, pd.DataFrame) and not meas_df.empty:
@@ -5043,6 +5064,16 @@ def workspace_well_bundle(
                             and mrow.get("value") is not None
                         ):
                             so_val = float(mrow["value"])
+                        elif (
+                            prop in ("M_CORE", "CORE_M", "M_CEMENTATION")
+                            and mrow.get("value") is not None
+                        ):
+                            m_core_val = float(mrow["value"])
+                        elif (
+                            prop in ("N_CORE", "CORE_N", "N_SATURATION")
+                            and mrow.get("value") is not None
+                        ):
+                            n_core_val = float(mrow["value"])
                         elif (
                             prop in ("CPORE_AMB", "CPORE_ORI", "POR_AMB")
                             and mrow.get("value") is not None
@@ -5119,13 +5150,21 @@ def workspace_well_bundle(
 
                 facies_raw = sdict.get("facies")
                 facies_str = str(facies_raw).strip() if facies_raw is not None else ""
+                drying_raw = sdict.get("drying_method")
+                drying_str = str(drying_raw).strip() if drying_raw is not None else ""
+                if drying_str.lower() in ("nan", "none"):
+                    drying_str = ""
                 # Include in RCA list if it has RCA measurements, facies, or if it's an empty sample stub without SCAL Pc
                 if (
                     poro_val is not None
                     or perm_val is not None
                     or grain_density_val is not None
                     or qv_val is not None
+                    or m_core_val is not None
+                    or n_core_val is not None
+                    or sw_val is not None
                     or bool(facies_str)
+                    or bool(drying_str)
                     or not has_pc
                 ):
                     eff_raw_d = raw_depth_val if raw_depth_val is not None else s_depth
@@ -5146,6 +5185,11 @@ def workspace_well_bundle(
                     }
                     if qv_val is not None:
                         sample_entry["qv"] = qv_val
+                    if m_core_val is not None:
+                        sample_entry["m"] = m_core_val
+                    if n_core_val is not None:
+                        sample_entry["n"] = n_core_val
+                    sample_entry["drying_method"] = drying_str or None
                     if perm_vert_val is not None:
                         sample_entry["permeability_vertical"] = perm_vert_val
                     if sw_val is not None:
@@ -11058,6 +11102,129 @@ def workspace_permeability(
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Permeability calculation failed: {e}"
+        ) from e
+
+
+class WorkspaceDstKhRequest(BaseModel):
+    use_net: bool = Field(
+        True, description="Sum log kh over net samples only (else gross interval)"
+    )
+    phie_min: Optional[float] = Field(0.05, description="Net cutoff: PHIE >= value")
+    vsh_max: Optional[float] = Field(0.5, description="Net cutoff: VSHALE <= value")
+    sw_max: Optional[float] = Field(None, description="Net cutoff: SWT <= value")
+    perforations: Optional[List[Dict[str, Any]]] = Field(
+        None,
+        description="Optional client-side perforation/test rows; defaults to the stored perforations",
+    )
+    apply_names: Optional[List[str]] = Field(
+        None,
+        description="Test names whose kh multiplier is applied to PERM inside the test interval",
+    )
+    save: bool = Field(
+        False, description="Persist the adjusted curve as PERM_DST (PERM is untouched)"
+    )
+
+
+@router.post(
+    "/wells/{well_name}/dst_kh_comparison",
+    summary="Compare DST / well-test kh against log-derived permeability kh",
+)
+def workspace_dst_kh_comparison(
+    project_id: int, well_name: str, req: WorkspaceDstKhRequest
+) -> Dict[str, Any]:
+    """Compare per-test kh (mD.m) with sum(PERM*dz) over each test interval.
+
+    PERM is never modified; when `save` and `apply_names` are given, a separate PERM_DST
+    curve is written with the multiplier applied inside the selected test intervals only.
+    """
+    try:
+        df = _get_filtered_well_df(project_id, well_name)
+        if (
+            "PERM" not in df.columns
+            or not pd.to_numeric(df["PERM"], errors="coerce").notna().any()
+        ):
+            raise ValueError("PERM curve not found. Run and save permeability first.")
+
+        perf_rows = req.perforations
+        if perf_rows is None:
+            with get_db() as session:
+                proj = db_objects.Project.load(session, project_id=project_id)
+                well_obj = proj.get_well(resolve_db_well_name(project_id, well_name))
+                perf_rows = well_obj.get_perforations().to_dict(orient="records")
+
+        test_fields = [c[0] for c in db_models.PERFORATION_TEST_COLUMNS]
+        data_fields = [
+            f
+            for f in test_fields
+            if f not in ("test_type", "test_date", "test_quality", "fluid_type")
+        ]
+        tests = []
+        for p in perf_rows or []:
+            if not isinstance(p, dict):
+                continue
+            if _clean_perf_test_value(p.get("top"), False) is None:
+                continue
+            if _clean_perf_test_value(p.get("bottom"), False) is None:
+                continue
+            if all(
+                _clean_perf_test_value(p.get(f), False) is None for f in data_fields
+            ):
+                continue
+            tests.append(
+                {
+                    **{
+                        f: _clean_perf_test_value(p.get(f), f in test_fields[:4])
+                        for f in test_fields
+                    },
+                    "name": str(p.get("name") or ""),
+                    "top": float(p["top"]),
+                    "bottom": float(p["bottom"]),
+                }
+            )
+
+        depth = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
+        perm = pd.to_numeric(df["PERM"], errors="coerce").to_numpy(dtype=float)
+        net_mask = build_net_mask(df, req.phie_min, req.vsh_max, req.sw_max)
+        results = [
+            compare_test(t, depth, perm, net_mask, use_net=req.use_net) for t in tests
+        ]
+
+        saved_rows = 0
+        applied: List[str] = []
+        if req.save and req.apply_names:
+            wanted = {str(n) for n in req.apply_names}
+            perm_dst = perm.copy()
+            for r in results:
+                if r["name"] in wanted and r["usable"]:
+                    zone = (depth >= r["top"]) & (depth <= r["bottom"])
+                    perm_dst[zone] = perm_dst[zone] * float(r["multiplier"])
+                    applied.append(r["name"])
+            if applied:
+                out_df = pd.DataFrame({"DEPTH": depth, "PERM_DST": perm_dst})
+                saved_rows = _save_curves_to_well(
+                    project_id, well_name, out_df.loc[np.isfinite(perm_dst)]
+                )
+
+        return _sanitize_for_json(
+            {
+                "well_name": well_name,
+                "basis": "NET" if (req.use_net and net_mask is not None) else "GROSS",
+                "net_cutoffs": {
+                    "phie_min": req.phie_min,
+                    "vsh_max": req.vsh_max,
+                    "sw_max": req.sw_max,
+                },
+                "units": {"kh": "mD.m", "thickness": "m"},
+                "results": results,
+                "applied": applied,
+                "saved_rows": saved_rows,
+            }
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"DST kh comparison failed: {e}"
         ) from e
 
 

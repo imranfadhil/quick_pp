@@ -284,6 +284,32 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "spf",
             "type",
         ],
+        # Optional DST / well-test attributes (fixed units: stb/d, Mscf/d, psi, cP, rb/stb, m, mD, mD.m)
+        "TEST_TYPE": ["test_type", "testtype", "test"],
+        "TEST_DATE": ["test_date", "testdate", "date"],
+        "TEST_QUALITY": ["test_quality", "quality", "test_status"],
+        "FLUID_TYPE": ["fluid_type", "fluid", "test_fluid", "phase"],
+        "Q_OIL": ["q_oil", "qo", "oil_rate", "oil_rate_stbd", "qo_stbd"],
+        "Q_GAS": ["q_gas", "qg", "gas_rate", "gas_rate_mscfd", "qg_mscfd"],
+        "Q_WATER": ["q_water", "qw", "water_rate", "water_rate_stbd", "qw_stbd"],
+        "PWF": ["pwf", "bhfp", "flowing_pressure", "flowing_bhp", "p_wf"],
+        "P_AVG": [
+            "p_avg",
+            "pavg",
+            "pbar",
+            "p_bar",
+            "avg_pressure",
+            "static_pressure",
+            "pres",
+        ],
+        "VISCOSITY": ["viscosity", "mu", "visc", "oil_viscosity"],
+        "FVF": ["fvf", "bo", "b_o", "formation_volume_factor"],
+        "RW": ["rw", "r_w", "wellbore_radius"],
+        "RE": ["re", "r_e", "drainage_radius"],
+        "SKIN": ["skin", "s_factor", "skin_factor"],
+        "KH_REPORTED": ["kh", "kh_reported", "kh_md_m", "kh_dst", "dst_kh"],
+        "K_REPORTED": ["k_reported", "k_dst", "dst_k", "dst_perm", "k_md"],
+        "H_REPORTED": ["h_reported", "h_net", "net_thickness", "h_dst"],
     },
     "hole_sections": {
         "WELL_NAME": ["well", "well_name", "wellname", "uwi", "wellbore", "well_id"],
@@ -542,6 +568,37 @@ ANCILLARY_TARGET_SCHEMAS: Dict[str, Dict[str, List[str]]] = {
             "sat_water",
         ],
         "CSAT_OIL": ["so", "oil_saturation", "so_core", "sat_oil"],
+        "M_CORE": [
+            "m",
+            "m_core",
+            "core_m",
+            "cementation",
+            "cementation_factor",
+            "cementation_exponent",
+            "cement_exp",
+            "m_exp",
+            "m_exponent",
+        ],
+        "N_CORE": [
+            "n",
+            "n_core",
+            "core_n",
+            "saturation_exponent",
+            "sat_exponent",
+            "sat_exp",
+            "n_exp",
+            "n_exponent",
+        ],
+        "DRYING_METHOD": [
+            "drying_method",
+            "drying",
+            "dry_method",
+            "core_drying",
+            "cleaning_drying",
+            "drying_type",
+            "dry_type",
+            "drying_temp_method",
+        ],
         "FACIES": [
             "facies",
             "geological_facies",
@@ -2005,6 +2062,7 @@ def add_core_sample_project(
                 depth=float(payload["depth"]),
                 measurements=meas_list,
                 facies=payload.get("facies"),
+                drying_method=payload.get("drying_method"),
                 description=payload.get("description"),
                 remark=payload.get("remark"),
                 relperm_data=payload.get("relperm_data"),
@@ -3562,14 +3620,47 @@ def commit_ancillary_data(
                         )
                         if desc_val.lower() in ("nan", "none"):
                             desc_val = ""
-                        perfs_payload.append(
-                            {
-                                "name": p_name,
-                                "top": top_v,
-                                "bottom": bot_v,
-                                "description": desc_val,
-                            }
-                        )
+                        perf_item = {
+                            "name": p_name,
+                            "top": top_v,
+                            "bottom": bot_v,
+                            "description": desc_val,
+                        }
+                        for dst_key, dst_field, dst_is_text in (
+                            ("TEST_TYPE", "test_type", True),
+                            ("TEST_DATE", "test_date", True),
+                            ("TEST_QUALITY", "test_quality", True),
+                            ("FLUID_TYPE", "fluid_type", True),
+                            ("Q_OIL", "q_oil", False),
+                            ("Q_GAS", "q_gas", False),
+                            ("Q_WATER", "q_water", False),
+                            ("PWF", "pwf", False),
+                            ("P_AVG", "p_avg", False),
+                            ("VISCOSITY", "viscosity", False),
+                            ("FVF", "fvf", False),
+                            ("RW", "rw", False),
+                            ("RE", "re", False),
+                            ("SKIN", "skin", False),
+                            ("KH_REPORTED", "kh_reported", False),
+                            ("K_REPORTED", "k_reported", False),
+                            ("H_REPORTED", "h_reported", False),
+                        ):
+                            dst_col = col_map.get(dst_key, (None, None))[0]
+                            raw_dst = r.get(dst_col) if dst_col else None
+                            if raw_dst is None or str(raw_dst).strip().lower() in (
+                                "",
+                                "nan",
+                                "none",
+                            ):
+                                continue
+                            if dst_is_text:
+                                perf_item[dst_field] = str(raw_dst).strip()
+                            else:
+                                try:
+                                    perf_item[dst_field] = float(raw_dst)
+                                except (TypeError, ValueError):
+                                    continue
+                        perfs_payload.append(perf_item)
                     if perfs_payload:
                         well.add_perforations(perfs_payload, replace=should_replace)
                         summary_by_well[wn] = len(perfs_payload)
@@ -3837,6 +3928,9 @@ def commit_ancillary_data(
                     qv_col, qv_unit = col_map.get("QV", (None, None))
                     sw_col, sw_unit = col_map.get("CSAT_WATER", (None, None))
                     so_col, so_unit = col_map.get("CSAT_OIL", (None, None))
+                    m_col, _ = col_map.get("M_CORE", (None, None))
+                    n_col, _ = col_map.get("N_CORE", (None, None))
+                    drying_col, _ = col_map.get("DRYING_METHOD", (None, None))
                     facies_col, _ = col_map.get("FACIES", (None, None))
                     desc_col, _ = col_map.get("DESCRIPTION", (None, None))
                     rem_col, _ = col_map.get("REMARK", (None, None))
@@ -3857,6 +3951,14 @@ def commit_ancillary_data(
                         )
                         if facies_str.lower() in ("nan", "none"):
                             facies_str = ""
+                        raw_drying = r.get(drying_col) if drying_col else None
+                        drying_str = (
+                            str(raw_drying).strip()
+                            if raw_drying is not None and pd.notna(raw_drying)
+                            else ""
+                        )
+                        if drying_str.lower() in ("nan", "none"):
+                            drying_str = ""
                         raw_samples.append(
                             {
                                 "sample_name": s_name,
@@ -3896,6 +3998,17 @@ def commit_ancillary_data(
                                 )
                                 if so_col
                                 else None,
+                                "m": _convert_ancillary_numeric(
+                                    r.get(m_col), None, "M_CORE"
+                                )
+                                if m_col
+                                else None,
+                                "n": _convert_ancillary_numeric(
+                                    r.get(n_col), None, "N_CORE"
+                                )
+                                if n_col
+                                else None,
+                                "drying_method": drying_str or None,
                                 "facies": facies_str or None,
                                 "description": str(r.get(desc_col, "")).strip()
                                 if desc_col and r.get(desc_col) is not None
@@ -3984,6 +4097,22 @@ def commit_ancillary_data(
                                         "unit": "v/v",
                                     }
                                 )
+                            if pd.notna(s_row.get("m")):
+                                meas.append(
+                                    {
+                                        "property_name": "M_CORE",
+                                        "value": float(s_row["m"]),
+                                        "unit": "",
+                                    }
+                                )
+                            if pd.notna(s_row.get("n")):
+                                meas.append(
+                                    {
+                                        "property_name": "N_CORE",
+                                        "value": float(s_row["n"]),
+                                        "unit": "",
+                                    }
+                                )
                             if pd.notna(s_row.get("CORE_DEPTH_RAW")):
                                 meas.append(
                                     {
@@ -4005,6 +4134,10 @@ def commit_ancillary_data(
                                     "facies": str(s_row["facies"]).strip()
                                     if pd.notna(s_row.get("facies"))
                                     and str(s_row.get("facies")).strip()
+                                    else None,
+                                    "drying_method": str(s_row["drying_method"]).strip()
+                                    if pd.notna(s_row.get("drying_method"))
+                                    and str(s_row.get("drying_method")).strip()
                                     else None,
                                     "description": s_row.get("description")
                                     if pd.notna(s_row.get("description"))

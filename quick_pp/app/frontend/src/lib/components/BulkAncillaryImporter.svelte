@@ -166,6 +166,9 @@
       { key: 'QV', label: 'QV — Cation Exchange Capacity per PV (meq/mL)' },
       { key: 'CSAT_WATER', label: 'CSAT_WATER — Core Water Saturation (Sw)' },
       { key: 'CSAT_OIL', label: 'CSAT_OIL — Core Oil Saturation (So)' },
+      { key: 'M_CORE', label: 'M_CORE — Cementation Exponent m (core, dimensionless)' },
+      { key: 'N_CORE', label: 'N_CORE — Saturation Exponent n (core, dimensionless)' },
+      { key: 'DRYING_METHOD', label: 'DRYING_METHOD — Core Drying Method (oven / humidity / vacuum / as-received)' },
       { key: 'FACIES', label: 'FACIES — Geological Facies (Core Description / Lithofacies)' },
       { key: 'DESCRIPTION', label: 'DESCRIPTION — Lithological Description' },
       { key: 'REMARK', label: 'REMARK — Remarks / Rock Type / Quality' }

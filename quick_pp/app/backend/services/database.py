@@ -2057,6 +2057,7 @@ def get_well_data(
                         "sample_name": name,
                         "depth": s.get("depth"),
                         "facies": s.get("facies"),
+                        "drying_method": s.get("drying_method"),
                         "description": s.get("description"),
                         "remark": s.get("remark"),
                         "measurements": measurements,
@@ -2069,6 +2070,9 @@ def get_well_data(
                         "grain_density": ("CGRAIN_DENSITY", "RHOMA", "RHOG"),
                         "sw": ("CSAT_WATER",),
                         "so": ("CSAT_OIL",),
+                        "qv": ("QV", "QV_CORE"),
+                        "m": ("M_CORE",),
+                        "n": ("N_CORE",),
                     }
                     for flat_key, prop_names in _flatten_map.items():
                         for pn in prop_names:
