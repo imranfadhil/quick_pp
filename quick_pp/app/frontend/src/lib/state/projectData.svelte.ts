@@ -250,6 +250,115 @@ export interface SwirrModelConfig {
 	plugRtOverrides?: Record<string, number>;
 	pointRtOverrides?: Record<string, number>;
 	plugFluidOverrides?: Record<string, ScalFluidSystem>;
+	/** Test methods included in the fit. Empty = all methods. */
+	methods?: ScalMethod[];
+	/** Pc cycles included in the fit. Empty = all cycles. */
+	cycles?: ScalCycle[];
+}
+
+export type ScalMethod = 'micp' | 'porous_plate' | 'centrifuge' | 'other';
+export type ScalCycle = 'drainage' | 'imbibition';
+export type ScalQcFlag =
+	| 'fluid_mismatch'
+	| 'max_pc_below_ref'
+	| 'no_equilibrium_end'
+	| 'few_speeds'
+	| 'no_closure_correction';
+
+export const SCAL_METHOD_OPTIONS: Array<{ key: ScalMethod; label: string }> = [
+	{ key: 'micp', label: 'MICP' },
+	{ key: 'porous_plate', label: 'Porous plate' },
+	{ key: 'centrifuge', label: 'Centrifuge' },
+	{ key: 'other', label: 'Other' }
+];
+
+export const SCAL_METHOD_ORDER: ScalMethod[] = ['micp', 'porous_plate', 'centrifuge', 'other'];
+
+export const SCAL_METHOD_LABEL: Record<ScalMethod, string> = {
+	micp: 'MICP',
+	porous_plate: 'Porous plate',
+	centrifuge: 'Centrifuge',
+	other: 'Other'
+};
+
+/** Plotly marker symbol per test method (colour is kept for rock type). */
+export const SCAL_METHOD_SYMBOL: Record<ScalMethod, string> = {
+	micp: 'diamond',
+	porous_plate: 'circle',
+	centrifuge: 'triangle-up',
+	other: 'square'
+};
+
+export type KrMethod = 'steady_state' | 'unsteady_state' | 'centrifuge' | 'other';
+
+export const KR_METHOD_LABEL: Record<KrMethod, string> = {
+	steady_state: 'Steady state',
+	unsteady_state: 'Unsteady state',
+	centrifuge: 'Centrifuge',
+	other: 'Other'
+};
+
+/** Canonical rel-perm test method from free text (SS / USS / JBN / centrifuge). */
+export function normalizeKrMethod(raw?: string | null): KrMethod {
+	const t = String(raw ?? '')
+		.trim()
+		.toLowerCase()
+		.replace(/[\s-]+/g, '_');
+	if (t.includes('centrifuge')) return 'centrifuge';
+	if (t.includes('unsteady') || t === 'uss' || t.includes('jbn')) return 'unsteady_state';
+	if (t.includes('steady') || t === 'ss') return 'steady_state';
+	return 'other';
+}
+
+export const SCAL_CYCLE_OPTIONS: Array<{ key: ScalCycle; label: string }> = [
+	{ key: 'drainage', label: 'Drainage' },
+	{ key: 'imbibition', label: 'Imbibition' }
+];
+
+export const SCAL_QC_FLAG_LABELS: Record<ScalQcFlag, string> = {
+	fluid_mismatch: 'Lab fluid pair does not match the test method (e.g. MICP not set to Hg-air)',
+	max_pc_below_ref: 'Max Pc is below the reference Pc, so Swirr is extrapolated',
+	no_equilibrium_end: 'Sw was still dropping at the last pressure step (equilibrium not reached?)',
+	few_speeds: 'Fewer than 5 centrifuge speeds; Hassler-Brunner correction is poorly constrained',
+	no_closure_correction: 'First MICP point is well below Sw=1 (closure / conformance not corrected?)'
+};
+
+/** Canonical test method for a free-text experiment type (mirrors the backend helper). */
+export function normalizeScalMethod(raw?: string | null): ScalMethod {
+	const t = String(raw ?? '')
+		.trim()
+		.toLowerCase()
+		.replace(/[\s-]+/g, '_')
+		.replace(/_?res_scaled/g, '');
+	if (t.includes('micp') || t.includes('mercury') || t.includes('hg')) return 'micp';
+	if (t.includes('centrifuge')) return 'centrifuge';
+	if (t.includes('porous_plate') || t.includes('porousplate') || t.includes('air_brine'))
+		return 'porous_plate';
+	return 'other';
+}
+
+/**
+ * Method/cycle group membership for one plug. `ptMask[i]` says whether Pc point i belongs to
+ * the selected cycles. Plugs and points are masked, never dropped, so point ids stay stable.
+ */
+export function scalPlugGroupMask(
+	p: Pick<SwirrPlugRow, 'method' | 'experiment_type' | 'cycle' | 'cycle_curve' | 'sw_curve'>,
+	methods: readonly string[] | undefined,
+	cycles: readonly string[] | undefined
+): { method: ScalMethod; inGroup: boolean; ptMask: boolean[] } {
+	const method = p.method ?? normalizeScalMethod(p.experiment_type);
+	const n = (p.sw_curve ?? []).length;
+	const fallbackCycle = p.cycle === 'imbibition' ? 'imbibition' : 'drainage';
+	const cyc =
+		Array.isArray(p.cycle_curve) && p.cycle_curve.length === n
+			? p.cycle_curve
+			: Array.from({ length: n }, () => fallbackCycle);
+	const ptMask =
+		cycles && cycles.length > 0
+			? cyc.map((c) => cycles.includes(c))
+			: Array.from({ length: n }, () => true);
+	const methodOk = !methods || methods.length === 0 || methods.includes(method);
+	return { method, inGroup: methodOk && ptMask.some(Boolean), ptMask };
 }
 
 export interface SwirrPlugRow {
@@ -267,6 +376,13 @@ export interface SwirrPlugRow {
 	fzi?: number;
 	max_pc: number;
 	experiment_type?: string;
+	method?: ScalMethod;
+	cycle?: ScalCycle | 'mixed';
+	/** Cycle label per Pc point, aligned with pc_curve / sw_curve. */
+	cycle_curve?: string[];
+	/** Plug matches the active method/cycle group filter (computed client-side). */
+	in_group?: boolean;
+	qc_flags?: ScalQcFlag[];
 	fluid_system?: ScalFluidSystem;
 	ift_lab?: number;
 	theta_lab?: number;
@@ -295,6 +411,11 @@ export interface SwirrFitResult {
 	valid_plug_count: number;
 	included_plug_count: number;
 	total_plug_count: number;
+	/** Plug counts per test method / cycle before the method & cycle filters were applied. */
+	group_counts?: {
+		methods?: Partial<Record<ScalMethod, number>>;
+		cycles?: Partial<Record<ScalCycle, number>>;
+	};
 }
 
 export interface SwirrApplyResult {
@@ -757,6 +878,8 @@ class ProjectDataState {
 		model: 'leverett_j' as 'leverett_j' | 'skelt_harrison' | 'cuddy',
 		fitScope: 'per_rt' as 'global' | 'per_rt',
 		jSatMode: 'swn' as 'swn' | 'sw',
+		/** Force per-RT J curves not to cross (off by default: J already scales by sqrt(k/phi)). */
+		jNonCrossing: false,
 		swirrSource: 'lab_min' as 'lab_min' | 'poro_perm',
 		unit: 'metric' as 'metric' | 'imperial',
 		fwl: 2500.0,
@@ -806,7 +929,9 @@ class ProjectDataState {
 		excludedScalPointIds: [],
 		plugRtOverrides: {},
 		pointRtOverrides: {},
-		plugFluidOverrides: {}
+		plugFluidOverrides: {},
+		methods: [],
+		cycles: []
 	});
 
 	selectedScalPointIds = $state<string[]>([]);
@@ -938,6 +1063,8 @@ class ProjectDataState {
 	/** Displacement process used for the rock-type fit. */
 	relpermProcess = $state<'imbibition' | 'drainage'>('imbibition');
 	relpermEndpointStat = $state<'mean' | 'median'>('mean');
+	/** Kr test methods used in the rock-type fit (canonical keys, see normalizeKrMethod). Empty = all. */
+	relpermMethods = $state<KrMethod[]>([]);
 
 	/** Saved project-level module parameters (`projects.config_data.module_params`). */
 	projectModuleParams = $state.raw<ProjectModuleParamsMap>({});
@@ -968,6 +1095,13 @@ class ProjectDataState {
 				count?: number;
 				sw_iqr?: number;
 				sw_span?: number;
+				swr?: number;
+				swr_lo?: number;
+				swr_hi?: number;
+				swr_prior?: number | null;
+				swr_resolved?: boolean;
+				swr_fixed?: boolean;
+				n_plugs?: number;
 			}
 		>;
 		fits_swn?: Record<
@@ -1000,8 +1134,49 @@ class ProjectDataState {
 				count?: number;
 				sw_iqr?: number;
 				sw_span?: number;
+				/** Fitted Swr of the Sw-domain model J = a*((Sw-Swr)/(1-Swr))^-b */
+				swr?: number;
+				swr_lo?: number;
+				swr_hi?: number;
+				swr_prior?: number | null;
+				swr_resolved?: boolean;
+				swr_fixed?: boolean;
+				n_plugs?: number;
 			}
 		>;
+		/** Median Swirr per rock type (key '_global' = all RTs); used to map Swn fits onto the Sw axis. */
+		swirr_by_rt?: Record<string, number>;
+		fit_qc?: Record<
+			string,
+			{
+				label: string;
+				count: number;
+				n_plugs: number;
+				swirr: number | null;
+				sqrt_k_phi: number | null;
+				j_entry: number;
+				pd_extrapolated: number | null;
+				band: {
+					grid: number[];
+					lo: number[];
+					hi: number[];
+					a_p05: number;
+					a_p95: number;
+					b_p05: number;
+					b_p95: number;
+					n_clusters: number;
+					n_boot: number;
+				} | null;
+				methods: Record<
+					string,
+					{ n: number; median_ln_resid: number; mad_ln_resid: number }
+				>;
+				ordering_forced: boolean;
+				a_free?: number | null;
+				b_free?: number | null;
+			}
+		>;
+		fit_warnings?: string[];
 		fwl_by_zone?: Record<string, number>;
 		fwl_by_group?: Record<string, number>;
 		owc?: number | null;
@@ -1500,7 +1675,8 @@ class ProjectDataState {
 					relperm_rt_sets: clone(this.relpermRtSets),
 					excluded_tests: [...this.relpermExcludedTests],
 					process: this.relpermProcess,
-					endpoint_stat: this.relpermEndpointStat
+					endpoint_stat: this.relpermEndpointStat,
+					methods: [...this.relpermMethods]
 				};
 		}
 	}
@@ -1551,6 +1727,19 @@ class ProjectDataState {
 				break;
 			case 'swirr-corr':
 				assignKnown(this.swirrConfig, p.swirrConfig);
+				// Sanitise the restored group filter (older saves may lack it or use raw labels).
+				this.swirrConfig.methods = Array.isArray(this.swirrConfig.methods)
+					? [...new Set(this.swirrConfig.methods.map((m) => normalizeScalMethod(String(m))))]
+					: [];
+				this.swirrConfig.cycles = Array.isArray(this.swirrConfig.cycles)
+					? [
+							...new Set(
+								this.swirrConfig.cycles
+									.map((c) => String(c).trim().toLowerCase())
+									.map((c) => (c.startsWith('imb') ? 'imbibition' : 'drainage') as ScalCycle)
+							)
+						]
+					: [];
 				assignKnown(this.swirrInputCols, p.swirrInputCols);
 				if (typeof p.swirrManualRuleOverride === 'boolean') {
 					this.swirrManualRuleOverride = p.swirrManualRuleOverride;
@@ -1663,6 +1852,11 @@ class ProjectDataState {
 				if (p.endpoint_stat === 'mean' || p.endpoint_stat === 'median') {
 					this.relpermEndpointStat = p.endpoint_stat;
 				}
+				this.relpermMethods = Array.isArray(p.methods)
+					? (p.methods as unknown[])
+							.map((m) => normalizeKrMethod(String(m)))
+							.filter((m, i, arr) => arr.indexOf(m) === i)
+					: [];
 				break;
 		}
 		// Enforce project-level SSOT basis contract over any legacy per-module parameter snapshot
@@ -1768,6 +1962,14 @@ class ProjectDataState {
 			);
 		}
 		projectParams.setCounts(mp);
+		// Saved params can land after the SCAL plugs were fetched (e.g. hard refresh). The group
+		// filter and overrides are applied client-side, so re-run that pipeline on loaded data.
+		if (
+			this.swirrResult?.plugs?.length &&
+			this.swirrResultProjectId === String(workbench.projectId)
+		) {
+			this.recomputeSwirrClientSide(!this.swirrManualRuleOverride, !this.shfManualFitOverride);
+		}
 	}
 
 	/**
@@ -1929,7 +2131,10 @@ class ProjectDataState {
 		this.swirrConfig.fitScope = 'global';
 		this.swirrConfig.excludedPlugIds = [];
 		this.swirrConfig.excludedScalPointIds = [];
+		this.swirrConfig.methods = [];
+		this.swirrConfig.cycles = [];
 		this.swirrResult = null;
+		this.swirrResultProjectId = null;
 		this.swirrApplyResult = null;
 		workbench.scalResult = null;
 		this.focusedScalPlugId = null;
@@ -2014,6 +2219,7 @@ class ProjectDataState {
 		this.shfParams.model = 'leverett_j';
 		this.shfParams.fitScope = 'per_rt';
 		this.shfParams.jSatMode = 'swn';
+		this.shfParams.jNonCrossing = false;
 		this.shfParams.swirrSource = 'lab_min';
 		this.shfParams.unit = 'metric';
 		this.shfParams.fwl = 2500.0;
@@ -2161,11 +2367,17 @@ class ProjectDataState {
 		rfVals: number[],
 		excludedMask?: boolean[],
 		ensureNonCrossing: boolean = true,
-		isSaturationX: boolean = true
+		isSaturationX: boolean = true,
+		/**
+		 * Normalised saturation (Swn) of each point. The Swirr / entry asymptote dampening is defined
+		 * on Swn, so when fitting against raw Sw pass Swn here; otherwise raw Sw values near Swirr
+		 * are treated as interior points and push the exponent to its upper clamp.
+		 */
+		edgeRef?: number[]
 	): Record<string, { a: number; b: number; rmse?: number; r2?: number; count?: number }> {
 		const byRf = new Map<
 			number,
-			{ lx: number[]; ly: number[]; x: number[]; y: number[]; w: number[] }
+			{ lx: number[]; ly: number[]; x: number[]; e: number[]; y: number[]; w: number[] }
 		>();
 		for (let i = 0; i < xVals.length; i++) {
 			if (excludedMask && excludedMask[i]) continue;
@@ -2183,18 +2395,20 @@ class ProjectDataState {
 				xv <= maxX &&
 				yv > 0
 			) {
-				if (!byRf.has(rf)) byRf.set(rf, { lx: [], ly: [], x: [], y: [], w: [] });
+				if (!byRf.has(rf)) byRf.set(rf, { lx: [], ly: [], x: [], e: [], y: [], w: [] });
 				const g = byRf.get(rf)!;
+				const ev = edgeRef && Number.isFinite(edgeRef[i]) ? edgeRef[i] : xv;
 				g.lx.push(-Math.log(xv));
 				g.ly.push(Math.log(yv));
 				g.x.push(xv);
+				g.e.push(ev);
 				g.y.push(yv);
 				let wPrior = 1.0;
 				if (isSaturationX) {
-					if (xv <= 0.055) {
-						wPrior = Math.pow(Math.max(0.05, (xv - 0.015) / 0.04), 2);
-					} else if (xv >= 0.9) {
-						wPrior = Math.pow(Math.max(0.15, (0.99 - xv) / 0.09), 2);
+					if (ev <= 0.055) {
+						wPrior = Math.pow(Math.max(0.05, (ev - 0.015) / 0.04), 2);
+					} else if (ev >= 0.9) {
+						wPrior = Math.pow(Math.max(0.15, (0.99 - ev) / 0.09), 2);
 					}
 				}
 				g.w.push(wPrior);
@@ -2236,7 +2450,7 @@ class ProjectDataState {
 			const coreSlopes: number[] = [];
 			for (let i = 0; i < n; i++) {
 				for (let j = i + 1; j < n; j++) {
-					if (isSaturationX && (g.x[i] < 0.05 || g.x[i] > 0.9 || g.x[j] < 0.05 || g.x[j] > 0.9)) {
+					if (isSaturationX && (g.e[i] < 0.05 || g.e[i] > 0.9 || g.e[j] < 0.05 || g.e[j] > 0.9)) {
 						continue;
 					}
 					const dx = g.lx[j] - g.lx[i];
@@ -2482,15 +2696,251 @@ class ProjectDataState {
 		return out;
 	}
 
+	/**
+	 * Sw-domain Leverett-J fit with a fitted residual saturation, per rock type:
+	 *   J = a * ((Sw - Swr) / (1 - Swr))^-b
+	 * Mirrors quick_pp.core_analysis.fit_j_sw_with_swr (profile likelihood over Swr):
+	 *  - point weights from the lab-normalised Swn (fixed, NOT recomputed per Swr candidate),
+	 *  - weighted Huber line fit in log space with a fixed residual scale (losses comparable),
+	 *  - grid over Swr in [0, min(Sw) - 0.01], objective = loss + 0.5*((Swr - prior)/sd)^2,
+	 *  - ~95% interval = Swr with loss within 1.92 * (nPoints / nPlugs) of the minimum,
+	 *  - Swr fixed at the prior when < 3 plugs or < 6 points.
+	 */
+	fitSwDomainJWithSwr(
+		swVals: number[],
+		jVals: number[],
+		swnRef: number[] | undefined,
+		rfVals: number[],
+		excludedMask: boolean[] | undefined,
+		plugIds: string[] | undefined,
+		priorByRt: Record<string, number>,
+		priorSd = 0.1
+	): Record<
+		string,
+		{
+			a: number;
+			b: number;
+			rmse: number;
+			r2: number;
+			count: number;
+			swr: number;
+			swr_lo: number;
+			swr_hi: number;
+			swr_prior: number | null;
+			swr_resolved: boolean;
+			swr_fixed: boolean;
+			n_plugs: number;
+		}
+	> {
+		type Grp = { sw: number[]; j: number[]; ref: number[]; plug: string[] };
+		const byRf = new Map<number, Grp>();
+		for (let i = 0; i < swVals.length; i++) {
+			if (excludedMask && excludedMask[i]) continue;
+			const sw = swVals[i];
+			const jv = jVals[i];
+			if (!Number.isFinite(sw) || !Number.isFinite(jv) || sw <= 0 || sw > 1 || jv <= 0) continue;
+			const rf = rfVals[i] ?? 1;
+			if (!byRf.has(rf)) byRf.set(rf, { sw: [], j: [], ref: [], plug: [] });
+			const g = byRf.get(rf)!;
+			g.sw.push(sw);
+			g.j.push(jv);
+			const r = swnRef?.[i];
+			g.ref.push(typeof r === 'number' && Number.isFinite(r) ? r : NaN);
+			g.plug.push(plugIds?.[i] ?? String(i));
+		}
+
+		const median = (arr: number[]) => {
+			const s = [...arr].sort((p, q) => p - q);
+			const m = Math.floor(s.length / 2);
+			return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+		};
+		const huberLine = (x: number[], y: number[], w0: number[], scale: number) => {
+			const k = 1.345;
+			const s = Math.max(scale, 1e-6);
+			const wls = (w: number[]): [number, number] | null => {
+				let ws = 0;
+				let xb = 0;
+				let yb = 0;
+				for (let i = 0; i < x.length; i++) {
+					ws += w[i];
+					xb += w[i] * x[i];
+					yb += w[i] * y[i];
+				}
+				if (ws <= 1e-12) return null;
+				xb /= ws;
+				yb /= ws;
+				let num = 0;
+				let den = 0;
+				for (let i = 0; i < x.length; i++) {
+					num += w[i] * (x[i] - xb) * (y[i] - yb);
+					den += w[i] * (x[i] - xb) ** 2;
+				}
+				const b = den > 1e-12 ? num / den : 0;
+				return [yb - b * xb, b];
+			};
+			let res = wls(w0);
+			if (!res) return { alpha: 0, b: 0, loss: Infinity };
+			let [alpha, b] = res;
+			for (let it = 0; it < 25; it++) {
+				const w = w0.map((wi, i) => {
+					const u = Math.abs(y[i] - (alpha + b * x[i])) / s;
+					return wi * (u <= k ? 1 : k / Math.max(u, 1e-12));
+				});
+				res = wls(w);
+				if (!res) break;
+				const done = Math.abs(res[0] - alpha) < 1e-9 && Math.abs(res[1] - b) < 1e-9;
+				[alpha, b] = res;
+				if (done) break;
+			}
+			let loss = 0;
+			for (let i = 0; i < x.length; i++) {
+				const u = Math.abs(y[i] - (alpha + b * x[i])) / s;
+				loss += w0[i] * (u <= k ? 0.5 * u * u : k * u - 0.5 * k * k);
+			}
+			return { alpha, b, loss };
+		};
+
+		const out: ReturnType<typeof this.fitSwDomainJWithSwr> = {};
+		for (const [rf, g] of Array.from(byRf.entries()).sort((p, q) => p[0] - q[0])) {
+			const n = g.sw.length;
+			if (n < 3) continue;
+			const y = g.j.map((v) => Math.log(Math.min(Math.max(v, 1e-8), 1e12)));
+			const swMin = Math.min(...g.sw);
+			const swrMax = Math.max(0, swMin - 0.01);
+			const priorRaw = priorByRt[String(rf)] ?? priorByRt['_global'];
+			const prior =
+				typeof priorRaw === 'number' && Number.isFinite(priorRaw)
+					? Math.min(Math.max(priorRaw, 0), swrMax)
+					: null;
+			const toSwn = (swr: number) =>
+				g.sw.map((v) => Math.min(Math.max((v - swr) / Math.max(1 - swr, 1e-6), 1e-6), 1));
+			const refW = g.ref.every((v) => Number.isFinite(v)) ? g.ref : toSwn(prior ?? 0);
+			let w0 = refW.map((r) =>
+				r >= 0.06 && r <= 0.88 ? 1 : r <= 0.04 || r >= 0.93 ? 0.05 : 0.25
+			);
+			if (w0.filter((w) => w >= 1).length < 3) w0 = w0.map(() => 1);
+
+			const xP = toSwn(prior ?? 0).map((v) => -Math.log(v));
+			const pilot = huberLine(xP, y, w0, 0.25);
+			const rP = y.map((yv, i) => yv - (pilot.alpha + pilot.b * xP[i]));
+			const medR = median(rP);
+			const scale = Math.max(1.4826 * median(rP.map((r) => Math.abs(r - medR))), 0.05);
+
+			const nPlugs = new Set(g.plug).size;
+			const swrFixed = nPlugs < 3 || n < 6 || swrMax <= 0;
+			const fitAt = (swr: number) => {
+				const x = toSwn(swr).map((v) => -Math.log(v));
+				return huberLine(x, y, w0, scale);
+			};
+
+			let swrBest = prior ?? 0;
+			let swrLo = swrBest;
+			let swrHi = swrBest;
+			let resolved = false;
+			if (!swrFixed) {
+				const grid: number[] = [];
+				for (let s = 0; s <= swrMax + 1e-12; s += 0.0025) grid.push(s);
+				if (grid[grid.length - 1] < swrMax) grid.push(swrMax);
+				const losses = grid.map((s) => {
+					const f = fitAt(s);
+					return f.b > 0.02 ? f.loss : Infinity;
+				});
+				const finite = losses.filter((l) => Number.isFinite(l));
+				if (finite.length > 0) {
+					let iBest = 0;
+					let best = Infinity;
+					for (let i = 0; i < grid.length; i++) {
+						const pen = prior !== null ? 0.5 * ((grid[i] - prior) / Math.max(priorSd, 1e-3)) ** 2 : 0;
+						const o = losses[i] + pen;
+						if (o < best) {
+							best = o;
+							iBest = i;
+						}
+					}
+					swrBest = grid[iBest];
+					const minLoss = Math.min(...finite);
+					const deff = Math.max(1, n / Math.max(nPlugs, 1));
+					const inside = grid.filter((_, i) => losses[i] <= minLoss + 1.92 * deff);
+					swrLo = Math.min(...inside);
+					swrHi = Math.max(...inside);
+					const spansAll = swrLo <= grid[0] + 1e-9 && swrHi >= grid[grid.length - 1] - 1e-9;
+					resolved = swrHi - swrLo <= 0.15 && !spansAll;
+				}
+			}
+			const fin = fitAt(swrBest);
+			const a = Math.min(50, Math.max(1e-4, Math.exp(fin.alpha)));
+			const b = Math.min(5, Math.max(0.05, fin.b));
+
+			// Metrics on the fitted model (weighted by the same edge weights)
+			const swnFin = toSwn(swrBest);
+			const wSum = w0.reduce((p, q) => p + q, 0);
+			let ssRes = 0;
+			let ssTot = 0;
+			let sqErr = 0;
+			const yMean = y.reduce((p, q, i) => p + w0[i] * q, 0) / Math.max(wSum, 1e-12);
+			for (let i = 0; i < n; i++) {
+				const yp = Math.log(a) - b * Math.log(swnFin[i]);
+				ssRes += w0[i] * (y[i] - yp) ** 2;
+				ssTot += w0[i] * (y[i] - yMean) ** 2;
+				sqErr += w0[i] * (g.j[i] - a * Math.pow(swnFin[i], -b)) ** 2;
+			}
+			out[String(rf)] = {
+				a: Number(a.toFixed(4)),
+				b: Number(b.toFixed(4)),
+				rmse: Number(Math.sqrt(sqErr / Math.max(wSum, 1e-12)).toFixed(4)),
+				r2: Number((ssTot > 1e-12 ? Math.max(0, 1 - ssRes / ssTot) : 0).toFixed(4)),
+				count: n,
+				swr: Number(swrBest.toFixed(4)),
+				swr_lo: Number(swrLo.toFixed(4)),
+				swr_hi: Number(swrHi.toFixed(4)),
+				swr_prior: prior !== null ? Number(prior.toFixed(4)) : null,
+				swr_resolved: resolved,
+				swr_fixed: swrFixed,
+				n_plugs: nPlugs
+			};
+		}
+		return out;
+	}
+
+	/** Median SWIRR_CALC per rock type (and '_global') from SCAL points, excluding flagged points. */
+	scalSwirrPriorByRt(
+		swirrCalc: number[] | undefined,
+		rfVals: number[],
+		excludedMask?: boolean[]
+	): Record<string, number> {
+		const out: Record<string, number> = {};
+		if (!swirrCalc || swirrCalc.length === 0) return out;
+		const byRt = new Map<string, number[]>();
+		const all: number[] = [];
+		swirrCalc.forEach((v, i) => {
+			if (!Number.isFinite(v) || (excludedMask && excludedMask[i])) return;
+			const k = String(rfVals[i] ?? 1);
+			if (!byRt.has(k)) byRt.set(k, []);
+			byRt.get(k)!.push(v);
+			all.push(v);
+		});
+		const med = (arr: number[]) => {
+			const s = [...arr].sort((p, q) => p - q);
+			const m = Math.floor(s.length / 2);
+			return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+		};
+		for (const [k, arr] of byRt) out[k] = Math.min(Math.max(med(arr), 0), 0.85);
+		if (all.length) out['_global'] = Math.min(Math.max(med(all), 0), 0.85);
+		return out;
+	}
+
 	setShfJSatMode(mode: 'swn' | 'sw') {
 		if (this.shfParams.jSatMode === mode && this.shfResult?.j_sat_mode === mode) return;
 		this.shfParams.jSatMode = mode;
 		const sr = this.shfResult;
 		if (!sr || (sr.model ?? this.shfParams.model) !== 'leverett_j') return;
 
+		// Legacy Sw-domain fits without a fitted Swr are pinned at Swr = 0 and are refitted.
+		const hasSwr = (f?: Record<string, { swr?: number }>) =>
+			!!f && Object.values(f).some((v) => typeof v?.swr === 'number');
 		let nextFits =
 			mode === 'sw'
-				? sr.fits_sw && Object.keys(sr.fits_sw).length > 0
+				? sr.fits_sw && Object.keys(sr.fits_sw).length > 0 && hasSwr(sr.fits_sw)
 					? sr.fits_sw
 					: null
 				: sr.fits_swn && Object.keys(sr.fits_swn).length > 0
@@ -2498,20 +2948,30 @@ class ProjectDataState {
 					: null;
 
 		if (!nextFits && sr.scal_data && Array.isArray(sr.scal_data.j)) {
-			const satArr = (mode === 'sw' ? sr.scal_data.sw : sr.scal_data.swn) || [];
 			const jArr = sr.scal_data.j || [];
 			const rawRfArr = sr.scal_data.rock_flags || [];
 			const isGlobal = (this.shfParams.fitScope ?? sr.fit_scope ?? 'per_rt') === 'global';
 			const rfArr = isGlobal ? rawRfArr.map(() => 1) : rawRfArr;
 			const exclArr = sr.scal_data.excluded;
-			const computed = this.fitNonCrossingPowerLawByRf(
-				satArr,
-				jArr,
-				rfArr,
-				exclArr,
-				!isGlobal,
-				true
-			);
+			const computed: Record<string, any> =
+				mode === 'sw'
+					? this.fitSwDomainJWithSwr(
+							sr.scal_data.sw || [],
+							jArr,
+							sr.scal_data.swn,
+							rfArr,
+							exclArr,
+							sr.scal_data.plug_ids,
+							this.scalSwirrPriorByRt(sr.scal_data.swirr_calc, rfArr, exclArr)
+						)
+					: this.fitNonCrossingPowerLawByRf(
+							sr.scal_data.swn || [],
+							jArr,
+							rfArr,
+							exclArr,
+							!isGlobal && !!this.shfParams.jNonCrossing,
+							true
+						);
 			if (Object.keys(computed).length > 0) {
 				if (isGlobal && computed['1']) {
 					const rtKeys = Object.keys(sr.fits || {});
@@ -2758,7 +3218,7 @@ class ProjectDataState {
 		this.focusedScalPlugId = this.focusedScalPlugId === norm ? null : norm;
 	}
 
-	recomputeSwirrClientSide(autoFit: boolean = true) {
+	recomputeSwirrClientSide(autoFit: boolean = true, resetShfFits: boolean = true) {
 		const sr = this.swirrResult;
 		if (!sr || !Array.isArray(sr.plugs) || sr.plugs.length === 0) return;
 		const cfg = this.swirrConfig;
@@ -2772,6 +3232,8 @@ class ProjectDataState {
 		// 1. Re-extract Swirr per plug at referencePcPsi and respect active Well/Zone/Depth filters & overrides
 		const plugRtOverrides = cfg.plugRtOverrides || {};
 		const plugFluidOverrides = cfg.plugFluidOverrides || {};
+		const groupMethods = cfg.methods ?? [];
+		const groupCycles = cfg.cycles ?? [];
 		const pcDom = (cfg.pcDomain ?? 'lab') === 'reservoir' ? 'reservoir' : 'lab';
 		const updatedPlugs: SwirrPlugRow[] = sr.plugs.map((p) => {
 			const normPid = this.normalizeScalPlugId(p.plug_id, p.well, p.sample);
@@ -2785,8 +3247,13 @@ class ProjectDataState {
 				flOv,
 				this.scalFluidLabOverrides
 			);
-			const pcArr = pcDom === 'reservoir' ? pcResCurve : pcLabCurve;
-			const swArr = p.sw_curve || [];
+			const pcArrFull = pcDom === 'reservoir' ? pcResCurve : pcLabCurve;
+			const swArrFull = p.sw_curve || [];
+			const grp = scalPlugGroupMask(p, groupMethods, groupCycles);
+			// Extract from in-cycle points only; out-of-group plugs keep full-curve display values.
+			const useMask = grp.ptMask.some(Boolean) && grp.ptMask.length === swArrFull.length;
+			const pcArr = useMask ? pcArrFull.filter((_, i) => grp.ptMask[i]) : pcArrFull;
+			const swArr = useMask ? swArrFull.filter((_, i) => grp.ptMask[i]) : swArrFull;
 			const maxPc = pcArr.length > 0 ? Math.max(...pcArr) : p.max_pc;
 			const minSw = swArr.length > 0 ? Math.min(...swArr) : p.sw_at_max_pc;
 			let extSwirr = minSw;
@@ -2839,7 +3306,9 @@ class ProjectDataState {
 				ift_lab: fluid.iftLab,
 				theta_lab: fluid.thetaLab,
 				pc_domain: pcDom,
-				pc_curve: pcArr.map((v) => Number(v.toFixed(4))),
+				method: grp.method,
+				in_group: grp.inGroup,
+				pc_curve: pcArrFull.map((v) => Number(v.toFixed(4))),
 				pc_lab_curve: pcLabCurve.map((v) => Number(v.toFixed(4))),
 				pc_res_curve: pcResCurve.map((v) => Number(v.toFixed(4))),
 				fzi: Number(fziCl.toFixed(3)),
@@ -2848,19 +3317,23 @@ class ProjectDataState {
 				extracted_swirr: Number(extSwirr.toFixed(4)),
 				valid_pc: validPc,
 				excluded: isExcl,
-				included: validPc && !isExcl && inFilter
+				included: validPc && !isExcl && inFilter && grp.inGroup
 			};
 		});
 
-		const filterMatchedPlugs = updatedPlugs.filter((p) =>
-			this.isScalItemInActiveFilter(p.well, p.depth, p.zone)
+		// Fit fallbacks stay inside the active method/cycle group.
+		const filterMatchedPlugs = updatedPlugs.filter(
+			(p) => p.in_group !== false && this.isScalItemInActiveFilter(p.well, p.depth, p.zone)
 		);
 		let inclPlugs = filterMatchedPlugs.filter((p) => p.included);
 		if (inclPlugs.length === 0) {
 			inclPlugs = filterMatchedPlugs.filter((p) => !p.excluded);
 		}
 		if (inclPlugs.length === 0) {
-			inclPlugs = filterMatchedPlugs.length > 0 ? filterMatchedPlugs : updatedPlugs;
+			const hasGroupFilter = groupMethods.length > 0 || groupCycles.length > 0;
+			// With a group filter active, an empty group must fit nothing rather than every plug.
+			inclPlugs =
+				filterMatchedPlugs.length > 0 || hasGroupFilter ? filterMatchedPlugs : updatedPlugs;
 		}
 
 		const fitSubset = (subset: SwirrPlugRow[], scopeKey: string): SwirrCorrelationRule => {
@@ -3028,67 +3501,121 @@ class ProjectDataState {
 			included_plug_count: finalPlugs.filter((p) => p.included).length,
 			total_plug_count: finalPlugs.length
 		};
-		this.recomputeScalFitsFromPlugs(true);
+		this.recomputeScalFitsFromPlugs(resetShfFits);
 	}
 
-	/** Ensure multi-well Swirr & SCAL plug dataset is loaded and fitted, avoiding manual roundtrips to Swirr. */
+	/** Project id the current `swirrResult` was loaded for (guards against cross-project reuse). */
+	swirrResultProjectId = $state<string | null>(null);
+	swirrLoading = $state<boolean>(false);
+	swirrLoadError = $state<string | null>(null);
+	/** Monotonic request counter: only the latest /swirr/fit response may be applied. */
+	private swirrRequestSeq = 0;
+	private swirrInflight: { key: string; promise: Promise<boolean> } | null = null;
+
+	/** Claim a new /swirr/fit request slot. Earlier in-flight responses become stale. */
+	beginSwirrRequest(): number {
+		this.swirrRequestSeq += 1;
+		return this.swirrRequestSeq;
+	}
+
+	isLatestSwirrRequest(token: number): boolean {
+		return token === this.swirrRequestSeq;
+	}
+
+	/** Store a /swirr/fit response and apply the client-side method/cycle/RT/override pipeline. */
+	applySwirrFitResponse(res: SwirrFitResult, pid: string | number, autoFit: boolean) {
+		this.swirrResult = res;
+		this.swirrResultProjectId = String(pid);
+		this.swirrLoadError = null;
+		this.recomputeSwirrClientSide(autoFit, !this.shfManualFitOverride);
+	}
+
+	/** Request body for /swirr/fit. The method/cycle group filter is applied client-side, so the
+	 * server always returns every plug and point and the response doesn't depend on that filter. */
+	buildSwirrFitPayload(autoFit: boolean): Record<string, unknown> {
+		const cfg = this.swirrConfig;
+		const mw = workbench.scope === 'multi-well';
+		return {
+			well_names: this.selectedWellNames.length > 0 ? this.selectedWellNames : null,
+			zones: mw && workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+			min_depth: mw ? (workbench.depthFilter?.min ?? null) : null,
+			max_depth: mw ? (workbench.depthFilter?.max ?? null) : null,
+			extraction_mode: cfg.extractionMode,
+			pc_domain: cfg.pcDomain ?? 'lab',
+			reference_pc_psi: cfg.referencePcPsi,
+			equation_type: cfg.equationType,
+			fit_scope: cfg.fitScope,
+			swirr_min: cfg.swirrMin,
+			swirr_max: cfg.swirrMax,
+			excluded_plug_ids: cfg.excludedPlugIds,
+			plug_rt_overrides: cfg.plugRtOverrides,
+			plug_fluid_overrides: cfg.plugFluidOverrides,
+			rules: cfg.rules,
+			auto_fit: autoFit,
+			drt_method: this.drtMethod,
+			cutoffs: this.activeDrtCutoffs,
+			ift: this.shfParams.ift,
+			theta: this.shfParams.theta,
+			fluid_lab_overrides:
+				Object.keys(this.scalFluidLabOverrides).length > 0
+					? Object.fromEntries(
+							Object.entries(this.scalFluidLabOverrides).map(([k, v]) => [
+								k,
+								{ ift_lab: v!.iftLab, theta_lab: v!.thetaLab }
+							])
+						)
+					: null
+		};
+	}
+
+	/**
+	 * Ensure the multi-well SCAL plug dataset is loaded for the current project and fitted.
+	 * - Without `force`, reuses data already loaded for this project (just recomputes).
+	 * - Identical concurrent requests share one network call.
+	 * - Only the latest request's response is applied; stale responses are discarded.
+	 */
 	async ensureSwirrDataLoaded(force: boolean = false): Promise<boolean> {
 		const pid = workbench.projectId;
 		if (!pid) return false;
-		if (!force && this.swirrResult && Array.isArray(this.swirrResult.plugs) && this.swirrResult.plugs.length > 0) {
-			this.recomputeSwirrClientSide(!this.swirrManualRuleOverride);
+		const sameProject = this.swirrResultProjectId === String(pid);
+		if (!force && sameProject && this.swirrResult?.plugs?.length) {
+			this.recomputeSwirrClientSide(!this.swirrManualRuleOverride, !this.shfManualFitOverride);
 			return true;
 		}
-		try {
-			const cfg = this.swirrConfig;
-			const res = await postJson<SwirrFitResult>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/swirr/fit`,
-				{
-					well_names: this.selectedWellNames.length > 0 ? this.selectedWellNames : null,
-					zones:
-						workbench.scope === 'multi-well' && workbench.selectedZones.length > 0
-							? workbench.selectedZones
-							: null,
-					min_depth: workbench.scope === 'multi-well' ? (workbench.depthFilter?.min ?? null) : null,
-					max_depth: workbench.scope === 'multi-well' ? (workbench.depthFilter?.max ?? null) : null,
-					extraction_mode: cfg.extractionMode,
-					pc_domain: cfg.pcDomain ?? 'lab',
-					reference_pc_psi: cfg.referencePcPsi,
-					equation_type: cfg.equationType,
-					fit_scope: cfg.fitScope,
-					swirr_min: cfg.swirrMin,
-					swirr_max: cfg.swirrMax,
-					excluded_plug_ids: cfg.excludedPlugIds,
-					plug_rt_overrides: cfg.plugRtOverrides,
-					plug_fluid_overrides: cfg.plugFluidOverrides,
-					rules: cfg.rules,
-					auto_fit: !this.swirrManualRuleOverride,
-					drt_method: this.drtMethod,
-					cutoffs: this.activeDrtCutoffs,
-					ift: this.shfParams.ift,
-					theta: this.shfParams.theta,
-					fluid_lab_overrides: Object.keys(this.scalFluidLabOverrides).length > 0
-						? Object.fromEntries(
-								Object.entries(this.scalFluidLabOverrides).map(([k, v]) => [
-									k,
-									{ ift_lab: v!.iftLab, theta_lab: v!.thetaLab }
-								])
-						  )
-					: null
+		const autoFit = !this.swirrManualRuleOverride;
+		const payload = this.buildSwirrFitPayload(autoFit);
+		const key = `${pid}|${JSON.stringify(payload)}`;
+		if (this.swirrInflight?.key === key) return this.swirrInflight.promise;
+
+		const token = this.beginSwirrRequest();
+		const run = async (): Promise<boolean> => {
+			this.swirrLoading = true;
+			try {
+				const res = await postJson<SwirrFitResult>(
+					`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/swirr/fit`,
+					payload
+				);
+				if (!this.isLatestSwirrRequest(token) || String(workbench.projectId) !== String(pid)) {
+					return false; // superseded by a newer request or a project switch
 				}
-			);
-			if (res && Array.isArray(res.plugs) && res.plugs.length > 0) {
-				if (!this.swirrManualRuleOverride && res.rules) {
-					this.swirrConfig.rules = res.rules;
+				if (res && Array.isArray(res.plugs)) {
+					this.applySwirrFitResponse(res, pid, autoFit);
+					return res.plugs.length > 0;
 				}
-				this.swirrResult = res;
-				this.recomputeScalFitsFromPlugs(!this.shfManualFitOverride);
-				return true;
+				return false;
+			} catch (e: any) {
+				if (this.isLatestSwirrRequest(token)) {
+					this.swirrLoadError = e?.message || 'Failed to load SCAL plug data';
+				}
+				return false;
+			} finally {
+				if (this.isLatestSwirrRequest(token)) this.swirrLoading = false;
+				if (this.swirrInflight?.key === key) this.swirrInflight = null;
 			}
-		} catch {
-			// Project might not have SCAL data
-		}
-		return false;
+		};
+		const promise = run();
+		this.swirrInflight = { key, promise };
+		return promise;
 	}
 
 	recomputeScalFitsFromPlugs(resetFits: boolean = true) {
@@ -3137,9 +3664,14 @@ class ProjectDataState {
 		const pointRtOverrides = this.swirrConfig.pointRtOverrides || {};
 		const plugFluidOverrides = this.swirrConfig.plugFluidOverrides || {};
 
+		const groupMethods = this.swirrConfig.methods ?? [];
+		const groupCycles = this.swirrConfig.cycles ?? [];
+
 		for (const p of sr.plugs) {
 			const pZone = this.resolveScalSampleZone(p.well, p.depth, p.zone);
 			if (!this.isScalItemInActiveFilter(p.well, p.depth, pZone)) continue;
+			const grp = scalPlugGroupMask(p, groupMethods, groupCycles);
+			if (!grp.inGroup) continue;
 			const sCurve = p.sw_curve || [];
 			const phi = Math.max(1e-4, p.cpore || 0.15);
 			const k = Math.max(1e-4, p.cperm || 10.0);
@@ -3172,8 +3704,9 @@ class ProjectDataState {
 				Boolean(p.excluded) ||
 				excludedPlugsSet.has(plugId) ||
 				excludedPlugsSet.has(legacyPlugId);
+			const sCurveInGroup = sCurve.filter((_, i) => grp.ptMask[i] !== false);
 			const swMinPlug =
-				sCurve.length > 0 ? Math.min(...sCurve) : (p.sw_at_max_pc ?? 0.12);
+				sCurveInGroup.length > 0 ? Math.min(...sCurveInGroup) : (p.sw_at_max_pc ?? 0.12);
 
 			const swirrNorm =
 				swirrSource === 'poro_perm'
@@ -3182,6 +3715,8 @@ class ProjectDataState {
 
 			const nSteps = Math.min(pcLabCurve.length, pcResCurve.length, sCurve.length);
 			for (let i = 0; i < nSteps; i++) {
+				// Skip points outside the selected cycles; keep index i so point ids stay stable.
+				if (grp.ptMask[i] === false) continue;
 				const pcLab = Number(pcLabCurve[i]);
 				const pcRes = Number(pcResCurve[i]);
 				const sw = Number(sCurve[i]);
@@ -3323,18 +3858,20 @@ class ProjectDataState {
 				jArr,
 				fitRfInput,
 				excludedArr,
-				!isGlobalScope,
+				!isGlobalScope && !!this.shfParams.jNonCrossing,
 				true
 			)
 		);
+		// Sw-domain: J = a*((Sw - Swr)/(1 - Swr))^-b with Swr fitted per RT (prior = median Swirr)
 		const fitsSw = expandGlobalFit(
-			this.fitNonCrossingPowerLawByRf(
+			this.fitSwDomainJWithSwr(
 				swArr,
 				jArr,
+				swnArr,
 				fitRfInput,
 				excludedArr,
-				!isGlobalScope,
-				true
+				plugIdArr,
+				this.scalSwirrPriorByRt(swirrCalcArr, fitRfInput, excludedArr)
 			)
 		);
 		const fitsCuddy = expandGlobalFit(
@@ -3381,6 +3918,10 @@ class ProjectDataState {
 			fits: nextFits,
 			fits_swn: fitsSwn,
 			fits_sw: fitsSw,
+			// Backend QC describes the backend fits; keep it only while those fits are kept.
+			swirr_by_rt: existing?.swirr_by_rt,
+			fit_qc: keepExistingFits ? existing?.fit_qc : undefined,
+			fit_warnings: keepExistingFits ? existing?.fit_warnings : undefined,
 			fwl_by_zone: existing?.fwl_by_zone ?? this.shfParams.fwlByZone,
 			scal_data: {
 				pc: pcArr,
@@ -4230,6 +4771,41 @@ class ProjectDataState {
 		void this.persistProjectParams([], ['swirr-corr', 'shf']);
 	}
 
+	/**
+	 * Toggle a test method in the SCAL group filter. An empty list means "all". Clicking a
+	 * chip while the filter is empty isolates that method; removing the last one resets to all.
+	 */
+	toggleScalMethod(key: ScalMethod) {
+		const cur = this.swirrConfig.methods ?? [];
+		const next = cur.length === 0 ? [key] : cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key];
+		this.setScalGroupFilter({ methods: next });
+	}
+
+	toggleScalCycle(key: ScalCycle) {
+		const cur = this.swirrConfig.cycles ?? [];
+		const next = cur.length === 0 ? [key] : cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key];
+		this.setScalGroupFilter({ cycles: next });
+	}
+
+	/**
+	 * Apply a method/cycle group filter. All plugs are already loaded, so this only re-runs the
+	 * client-side extraction and fits: instant, and the full dataset is kept.
+	 */
+	setScalGroupFilter(f: { methods?: ScalMethod[]; cycles?: ScalCycle[] }) {
+		if (f.methods) this.swirrConfig.methods = [...new Set(f.methods)];
+		if (f.cycles) this.swirrConfig.cycles = [...new Set(f.cycles)];
+		this.focusedScalPlugId = null;
+		this.selectedScalPointIds = [];
+		this.swirrManualRuleOverride = false;
+		this.shfManualFitOverride = false;
+		if (this.swirrResult?.plugs?.length) {
+			this.recomputeSwirrClientSide(true);
+		} else {
+			void this.ensureSwirrDataLoaded(true);
+		}
+		void this.persistProjectParams([], ['swirr-corr', 'shf']);
+	}
+
 	setPlugFluidOverride(plugId: string, system: ScalFluidSystem | 'auto') {
 		const id = this.normalizeScalPlugId(plugId);
 		if (!id) return;
@@ -4468,7 +5044,12 @@ class ProjectDataState {
 
 			if (mode === 'all' || mode === 'outliers') {
 				const fit = fits[String(rf)];
-				const satVal = jSatMode === 'sw' ? sw : swn;
+				// Sw-domain fits are evaluated on Swn implied by their fitted Swr
+				const swrFit = jSatMode === 'sw' ? Number(fit?.swr ?? 0) : 0;
+				const satVal =
+					jSatMode === 'sw'
+						? (sw - swrFit) / Math.max(1 - swrFit, 1e-6)
+						: swn;
 				if (fit && fit.a > 0 && satVal > 0.005 && j > 0) {
 					const predLogJ = Math.log(fit.a) - fit.b * Math.log(satVal);
 					const actualLogJ = Math.log(j);
@@ -4886,6 +5467,9 @@ class ProjectDataState {
 		this.rockTypingResult = null;
 		this.permTransformResult = null;
 		this.swirrResult = null;
+		this.swirrResultProjectId = null;
+		this.swirrLoadError = null;
+		this.beginSwirrRequest(); // invalidate any in-flight /swirr/fit for the old project
 		this.swirrApplyResult = null;
 		this.shfResult = null;
 		this.shfOptResult = null;

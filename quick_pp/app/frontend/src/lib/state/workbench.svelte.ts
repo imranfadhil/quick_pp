@@ -1162,6 +1162,13 @@ class WorkbenchState {
 	swirrCrossplotTab = $state<
 		'swirr-corr' | 'pc-qc' | 'scal-fit' | 'pore-throat' | 'scal-drt' | 'relperm'
 	>('swirr-corr');
+	/** Pore Throat by PRT: clip the shared y axis at the 98th percentile of all densities. */
+	poreThroatClipY = $state<boolean>(false);
+	/** Pore Throat by PRT: shade micro / meso / macro radius classes. */
+	poreThroatShowClasses = $state<boolean>(true);
+	/** Pore Throat by PRT: class cutoffs in µm (micro|meso and meso|macro). */
+	poreThroatMicroMesoUm = $state<number>(0.5);
+	poreThroatMesoMacroUm = $state<number>(2);
 	coreQcView = $state<'dual' | 'poro' | 'perm' | 'depth-error'>('dual');
 	corePoroCurve = $state<'PHIE' | 'PHIT'>('PHIT');
 	vshQcView = $state<'dual' | 'gr-fit' | 'depth-error'>('dual');

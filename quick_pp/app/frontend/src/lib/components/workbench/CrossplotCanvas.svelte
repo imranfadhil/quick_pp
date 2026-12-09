@@ -2,7 +2,15 @@
 	import { onDestroy, untrack } from 'svelte';
 	import { browser } from '$app/environment';
 	import { krTestKey, wellData } from '$lib/state/wellData.svelte';
-	import { projectData } from '$lib/state/projectData.svelte';
+	import {
+		projectData,
+		normalizeScalMethod,
+		normalizeKrMethod,
+		SCAL_METHOD_LABEL,
+		SCAL_METHOD_ORDER,
+		SCAL_METHOD_SYMBOL,
+		type ScalMethod
+	} from '$lib/state/projectData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import {
 		getCurveUnit,
@@ -125,7 +133,9 @@
 		metricToneClass
 	} from '$lib/utils/coreParityMetrics';
 	import {
-		normalizedScalSaturation,
+		buildPoreThroatInterpolator,
+		meanDensityOnGrid,
+		unclampedScalSwn,
 		poreThroatDistribution,
 		resolvePlugLabAndResPc
 	} from '$lib/utils/poreThroat';
@@ -8545,13 +8555,18 @@
 				: null;
 			const rtFilter = projectData.scalFilterRockType;
 
-			// Map plug metadata from swirrResult.plugs for depth/zone fallback
-			const plugMetaMap = new Map<string, { depth: number; zone: string }>();
+			// Map plug metadata from swirrResult.plugs for depth/zone fallback and test method
+			const plugMetaMap = new Map<string, { depth: number; zone: string; method: ScalMethod }>();
 			for (const p of projectData.swirrResult?.plugs ?? []) {
 				const pid = projectData.normalizeScalPlugId(p.plug_id, p.well, p.sample);
 				const zn = projectData.resolveScalSampleZone(p.well, p.depth, p.zone);
-				plugMetaMap.set(pid, { depth: p.depth ?? 0, zone: zn });
+				plugMetaMap.set(pid, {
+					depth: p.depth ?? 0,
+					zone: zn,
+					method: p.method ?? normalizeScalMethod(p.experiment_type)
+				});
 			}
+			const methodOf = (plugId: string): ScalMethod => plugMetaMap.get(plugId)?.method ?? 'other';
 
 			type ScalPointItem = {
 				idx: number;
@@ -8698,7 +8713,7 @@
 						: p.bvw;
 			const getPointY = (p: ScalPointItem) => (activeModel === 'leverett_j' ? p.j : p.pc);
 			const formatPointHover = (p: ScalPointItem, stepIdx: number, totalSteps: number) =>
-				`<b>${p.well} · Sample ${p.sample}</b> (Step ${stepIdx + 1}/${totalSteps}) · RT ${p.rf}<br>` +
+				`<b>${p.well} · Sample ${p.sample}</b> (Step ${stepIdx + 1}/${totalSteps}) · RT ${p.rf} · ${SCAL_METHOD_LABEL[methodOf(p.plugId)]}<br>` +
 				`Depth: ${p.depth > 0 ? fmtNum(toDispDepth(p.depth), 2) + ' ' + dUnit : '—'} | Zone: ${p.zone}<br>` +
 				`CPORE: ${fmtNum(p.phit, 3)} v/v | CPERM: ${fmtNum(p.perm, 2)} mD<br>` +
 				`Pc: ${fmtNum(p.pc, 2)} psi | Sw: ${fmtNum(p.sw, 3)} | Swirr: ${p.swirrCalc !== null ? fmtNum(p.swirrCalc, 3) : '—'} | Swn: ${fmtNum(p.swn, 3)} | J: ${fmtNum(p.j, 3)}<br>` +
@@ -8735,7 +8750,7 @@
 					traces.push({
 						type: 'scatter',
 						mode: modeStr,
-						name: `${p0.sample} (${p0.well}) [RT${p0.rf}]`,
+						name: `${p0.sample} (${p0.well}) [RT${p0.rf} · ${SCAL_METHOD_LABEL[methodOf(plugId)]}]`,
 						x: pts.map(getPointX),
 						y: pts.map(getPointY),
 						customdata: pts.map((p) => p.cdata),
@@ -8784,9 +8799,28 @@
 					plugsByRt.get(rf)!.push([plugId, pts]);
 				}
 				const sortedRts = [...plugsByRt.keys()].sort((a, b) => a - b);
-
+				// When several test methods are on the plot, split each RT trace by method and
+				// encode the method as the marker symbol (colour stays = RT).
+				const methodsPresent = new Set([...byPlug.keys()].map(methodOf));
+				const splitByMethod = methodsPresent.size > 1;
+				const rtMethodGroups: Array<{
+					rf: number;
+					method: ScalMethod | null;
+					entries: Array<[string, ScalPointItem[]]>;
+				}> = [];
 				for (const rf of sortedRts) {
-					const plugEntries = plugsByRt.get(rf)!;
+					const entries = plugsByRt.get(rf)!;
+					if (!splitByMethod) {
+						rtMethodGroups.push({ rf, method: null, entries });
+						continue;
+					}
+					for (const m of SCAL_METHOD_ORDER) {
+						const sub = entries.filter(([pid]) => methodOf(pid) === m);
+						if (sub.length > 0) rtMethodGroups.push({ rf, method: m, entries: sub });
+					}
+				}
+
+				for (const { rf, method: grpMethod, entries: plugEntries } of rtMethodGroups) {
 					const color = getRockTypeColor(rf);
 					const xVals: (number | null)[] = [];
 					const yVals: (number | null)[] = [];
@@ -8829,7 +8863,9 @@
 					traces.push({
 						type: 'scatter',
 						mode: modeStr,
-						name: `SCAL RT ${rf} (${ptCount})`,
+						name: grpMethod
+							? `SCAL RT ${rf} · ${SCAL_METHOD_LABEL[grpMethod]} (${ptCount})`
+							: `SCAL RT ${rf} (${ptCount})`,
 						x: xVals,
 						y: yVals,
 						customdata: cdataVals,
@@ -8837,7 +8873,7 @@
 						textposition: 'top center',
 						textfont: { family: 'JetBrains Mono', size: 8.5, color },
 						hovertext: hoverVals,
-						hovertemplate: `%{hovertext}<extra>RT ${rf}</extra>`,
+						hovertemplate: `%{hovertext}<extra>RT ${rf}${grpMethod ? ' · ' + SCAL_METHOD_LABEL[grpMethod] : ''}</extra>`,
 						connectgaps: false,
 						line: connectPlugs
 							? {
@@ -8849,6 +8885,7 @@
 						marker: {
 							size: 6.5,
 							color,
+							symbol: grpMethod ? SCAL_METHOD_SYMBOL[grpMethod] : 'circle',
 							opacity: isDimmed ? 0.25 : 0.88,
 							line: { width: 0.5, color: '#fff' }
 						},
@@ -8958,6 +8995,115 @@
 							? sr.fits_swn
 							: sr?.fits
 					: sr?.fits;
+			// Leverett-J curves on the active axis:
+			//  - Swn view: the Swn fit J = a*Swn^-b (solid) with its plug-bootstrap band.
+			//  - Sw view: the Sw-domain fit J = a*((Sw-Swr)/(1-Swr))^-b with its fitted Swr (solid,
+			//    drawn in the loop below), plus the Swn fit mapped onto Sw with the RT median lab /
+			//    poro-perm Swirr (dashed) so the two Swirr estimates can be compared.
+			if (activeModel === 'leverett_j' && sr?.fits_swn) {
+				const swnFits = Object.entries(sr.fits_swn).sort(
+					([k1], [k2]) => Number(k1) - Number(k2)
+				);
+				const swnToPlot = isGlobalFitScope ? swnFits.slice(0, 1) : swnFits;
+				// Backend supplies per-RT median Swirr; fall back to the same median from the plotted points.
+				const swirrMap: Record<string, number> = { ...(sr.swirr_by_rt ?? {}) };
+				if (Object.keys(swirrMap).length === 0 && sr.scal_data?.swirr_calc?.length) {
+					const byRt = new Map<string, number[]>();
+					const allVals: number[] = [];
+					sr.scal_data.swirr_calc.forEach((v: number, i: number) => {
+						if (!Number.isFinite(v) || sr.scal_data?.excluded?.[i]) return;
+						const k = String(sr.scal_data?.rock_flags?.[i] ?? 1);
+						if (!byRt.has(k)) byRt.set(k, []);
+						byRt.get(k)!.push(v);
+						allVals.push(v);
+					});
+					const med = (arr: number[]) => {
+						const s = [...arr].sort((p, q) => p - q);
+						const m = Math.floor(s.length / 2);
+						return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+					};
+					for (const [k, arr] of byRt) swirrMap[k] = med(arr);
+					if (allVals.length) swirrMap['_global'] = med(allVals);
+				}
+				const bandFill = (hex: string) =>
+					/^#[0-9a-fA-F]{6}$/.test(hex)
+						? `${hex}26`
+						: 'rgba(100,116,139,0.15)';
+				for (const [rfKey, fit] of swnToPlot) {
+					const a = Number(fit.a);
+					const b = Math.abs(Number(fit.b));
+					if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) continue;
+					const swirrRaw = isGlobalFitScope
+						? (swirrMap['_global'] ?? swirrMap[rfKey])
+						: (swirrMap[rfKey] ?? swirrMap['_global']);
+					const swirr = useRawSw ? Number(swirrRaw) : 0;
+					if (useRawSw && !Number.isFinite(swirr)) continue;
+					const toAxis = (swn: number) => (useRawSw ? swirr + (1 - swirr) * swn : swn);
+					const color = isGlobalFitScope ? '#0F172A' : getRockTypeColor(Number(rfKey));
+					const qc = sr.fit_qc?.[rfKey];
+					const prefix = isGlobalFitScope ? 'Global' : `RT ${rfKey}`;
+
+					// Bootstrap (plug-clustered) 5-95% envelope of the Swn fit (Swn view only)
+					if (!useRawSw && qc?.band && qc.band.grid.length > 1) {
+						const bx = qc.band.grid.map(toAxis);
+						const showBand = (ys: number[]) => ys.map((y) => (y <= maxJ * 1.35 ? y : maxJ * 1.35));
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							x: bx,
+							y: showBand(qc.band.hi),
+							line: { width: 0, color },
+							hoverinfo: 'skip',
+							showlegend: false
+						});
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: `${prefix} 90% band`,
+							x: bx,
+							y: showBand(qc.band.lo),
+							line: { width: 0, color },
+							fill: 'tonexty',
+							fillcolor: bandFill(color),
+							hoverinfo: 'skip',
+							showlegend: false
+						});
+					}
+
+					if (useRawSw) {
+						const xs: number[] = [];
+						const ys: number[] = [];
+						for (let k = 0; k <= 80; k++) {
+							const swn = 0.02 * Math.pow(1.0 / 0.02, k / 80);
+							const jVal = a * Math.pow(swn, -b);
+							if (jVal <= maxJ * 1.35) {
+								xs.push(toAxis(swn));
+								ys.push(jVal);
+							}
+						}
+						const hoverBits = [
+							`Swirr=${swirr.toFixed(3)}`,
+							qc ? `plugs=${qc.n_plugs}, pts=${qc.count}` : '',
+							qc?.pd_extrapolated != null
+								? `Pd*≈${qc.pd_extrapolated.toFixed(2)} psi`
+								: ''
+						]
+							.filter(Boolean)
+							.join(' · ');
+						traces.push({
+							type: 'scatter',
+							mode: 'lines',
+							name: `${prefix} Swn-fit ref: ${a < 0.01 ? a.toFixed(3) : a.toFixed(2)}·Swn^-${b.toFixed(2)} (lab Swirr ${swirr.toFixed(2)})`,
+							x: xs,
+							y: ys,
+							text: xs.map(() => hoverBits),
+							hovertemplate: `Sw=%{x:.3f}<br>J=%{y:.3f}<br>%{text}<extra>${prefix} Swn-fit (reference)</extra>`,
+							line: { color, width: 1.3, dash: 'dash' }
+						});
+					}
+				}
+			}
+
 			if (activeFits) {
 				const sortedFitEntries = Object.entries(activeFits).sort(
 					([k1], [k2]) => Number(k1) - Number(k2)
@@ -8975,24 +9121,54 @@
 					if (!Number.isFinite(a) || !Number.isFinite(b) || a <= 0 || b <= 0) continue;
 
 					if (activeModel === 'leverett_j') {
+						// Sw view: J = a*((Sw - Swr)/(1 - Swr))^-b; legacy fits without swr use Swr = 0.
+						const swrRaw = useRawSw ? Number((fit as { swr?: number }).swr ?? 0) : 0;
+						const swr = Number.isFinite(swrRaw) ? Math.min(Math.max(swrRaw, 0), 0.95) : 0;
 						const xs: number[] = [];
 						const ys: number[] = [];
-						for (let k = 0; k <= 60; k++) {
-							const satVal = 0.03 * Math.pow(1.0 / 0.03, k / 60);
-							const jVal = a * Math.pow(satVal, -b);
+						for (let k = 0; k <= 80; k++) {
+							const swnVal = 0.02 * Math.pow(1.0 / 0.02, k / 80);
+							const jVal = a * Math.pow(swnVal, -b);
 							if (jVal <= maxJ * 1.35) {
-								xs.push(satVal);
+								xs.push(swr + (1 - swr) * swnVal);
 								ys.push(jVal);
 							}
 						}
 						const aStr = a < 0.01 ? a.toFixed(3) : a.toFixed(2);
+						const f = fit as {
+							swr?: number;
+							swr_lo?: number;
+							swr_hi?: number;
+							swr_resolved?: boolean;
+							swr_fixed?: boolean;
+						};
+						let swrNote = '';
+						if (useRawSw) {
+							const range =
+								Number.isFinite(f.swr_lo) && Number.isFinite(f.swr_hi) && !f.swr_fixed
+									? ` [${Number(f.swr_lo).toFixed(2)}–${Number(f.swr_hi).toFixed(2)}]`
+									: '';
+							const flag = f.swr_fixed
+								? ', fixed'
+								: f.swr_resolved === false
+									? ', poorly constrained'
+									: '';
+							swrNote = ` Swr ${swr.toFixed(2)}${range}${flag}`;
+						}
+						const eqStr = useRawSw
+							? `${aStr}·((Sw−${swr.toFixed(2)})/(1−${swr.toFixed(2)}))^-${b.toFixed(2)}`
+							: `${aStr}·${satSym}^-${b.toFixed(2)}`;
 						traces.push({
 							type: 'scatter',
 							mode: 'lines',
-							name: `${fitPrefix} (${aStr}·${satSym}^-${b.toFixed(2)})`,
+							name: `${fitPrefix} (${eqStr})${swrNote ? ' ·' + swrNote : ''}`,
 							x: xs,
 							y: ys,
-							line: { color, width: lineWidth }
+							line: {
+								color,
+								width: lineWidth,
+								dash: useRawSw && f.swr_resolved === false && !f.swr_fixed ? 'dot' : 'solid'
+							}
 						});
 					} else if (activeModel === 'skelt_harrison') {
 						const c = Number(fit.c ?? 1.5);
@@ -10998,6 +11174,7 @@
 			// process filter, test exclusions and the active rock-type set.
 			const krExcluded = new Set(projectData.relpermExcludedTests);
 			const krWantImb = projectData.relpermProcess === 'imbibition';
+			const krMethodFilter = projectData.relpermMethods;
 			const krActiveRt = workbench.relpermActiveRt;
 			const krSource = (
 				wellData.projectScalKr.length > 0 ? wellData.projectScalKr : wellData.scalKr
@@ -11005,6 +11182,11 @@
 				if ((String(r.process || 'drainage').toLowerCase() === 'imbibition') !== krWantImb)
 					return false;
 				if (krExcluded.has(krTestKey(r.well_name, r.sample_name, r.depth, r.process)))
+					return false;
+				if (
+					krMethodFilter.length > 0 &&
+					!krMethodFilter.includes(normalizeKrMethod(r.method))
+				)
 					return false;
 				if (krActiveRt && krActiveRt !== 'all') {
 					const rtNum = Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1;
@@ -11096,6 +11278,7 @@
 
 			const filteredPlugs = sr.plugs.filter(
 				(p) =>
+					p.in_group !== false &&
 					projectData.isScalItemInActiveFilter(p.well, p.depth, p.zone) &&
 					(projectData.scalFilterRockType === 'all' ||
 						(p.rt ?? 1) === projectData.scalFilterRockType)
@@ -11144,56 +11327,216 @@
 					);
 					const points = poreThroatDistribution(
 						pcLabCurve,
-						sw.map((value) =>
-							Number.isFinite(value) ? normalizedScalSaturation(value, swirr) : NaN
-						),
+						// Unclamped Swn: the [0.005, 0.99] clamp creates flat tails and false slopes.
+						sw.map((value) => (Number.isFinite(value) ? unclampedScalSwn(value, swirr) : NaN)),
 						fluid.iftLab,
 						fluid.thetaLab
 					);
-					return points.length ? [{ plug, index, rt, points }] : [];
+					return points.length
+						? [
+								{
+									plug,
+									index,
+									rt,
+									points,
+									interp: buildPoreThroatInterpolator(points),
+									// Washburn factor (µm·psi) is implied by logR, so radius = 10^logR µm.
+									included: plug.included !== false
+								}
+							]
+						: [];
 				});
 				const rockTypes = [...new Set(curves.map((curve) => curve.rt))].sort(
 					(a, b) => a - b
 				);
-				const columns = Math.min(3, rockTypes.length);
+				const columns = rockTypes.length <= 3 ? rockTypes.length : rockTypes.length === 4 ? 2 : 3;
 				const rows = Math.ceil(rockTypes.length / columns);
 				baseLayout.annotations = [];
 				baseLayout.dragmode = 'zoom';
+
+				// One common scale for every PRT panel so distributions can be compared directly.
+				let gxMin = Infinity;
+				let gxMax = -Infinity;
+				let gyMin = 0;
+				let gyMax = 0;
+				const allDensities: number[] = [];
+				for (const curve of curves) {
+					for (const point of curve.points) {
+						if (point.logRadius < gxMin) gxMin = point.logRadius;
+						if (point.logRadius > gxMax) gxMax = point.logRadius;
+						if (point.distribution < gyMin) gyMin = point.distribution;
+						if (point.distribution > gyMax) gyMax = point.distribution;
+						allDensities.push(point.distribution);
+					}
+				}
+				const hasExtent = Number.isFinite(gxMin) && Number.isFinite(gxMax);
+				const xPad = hasExtent ? Math.max(0.05, (gxMax - gxMin) * 0.04) : 0;
+				const sharedXRange = hasExtent
+					? [Math.floor((gxMin - xPad) * 4) / 4, Math.ceil((gxMax + xPad) * 4) / 4]
+					: undefined;
+
+				// Per-PRT mean of the plotted curves on one shared log-radius grid. A grid point only
+				// counts samples whose measured range covers it, and needs at least half the samples
+				// (minimum 2) so the mean does not jump where coverage drops to one sample.
+				const meanByRt = new Map<
+					number,
+					{ logR: number[]; mean: number[]; count: number[]; nSamples: number }
+				>();
+				if (sharedXRange) {
+					const grid: number[] = [];
+					for (let g = sharedXRange[0]; g <= sharedXRange[1] + 1e-9; g += 0.05) {
+						grid.push(Math.round(g * 1000) / 1000);
+					}
+					for (const rt of rockTypes) {
+						// Every panel with data gets a mean, over all samples drawn in that panel.
+						const members = curves.filter((c) => c.rt === rt && c.interp);
+						if (!members.length) continue;
+						const m = meanDensityOnGrid(
+							members.map((c) => c.interp!),
+							grid
+						);
+						if (m.logR.length > 1) meanByRt.set(rt, { ...m, nSamples: members.length });
+					}
+				}
+				for (const m of meanByRt.values()) {
+					for (const v of m.mean) {
+						if (v > gyMax) gyMax = v;
+						if (v < gyMin) gyMin = v;
+					}
+				}
+				// Optional robust y limit: one sparse-data spike should not flatten every panel.
+				let yClipNote = '';
+				let yTop = gyMax;
+				if (workbench.poreThroatClipY && allDensities.length >= 10) {
+					const sortedD = [...allDensities].sort((a, b) => a - b);
+					const p98 = sortedD[Math.min(sortedD.length - 1, Math.floor(0.98 * sortedD.length))];
+					if (p98 > 0 && p98 < gyMax) {
+						yTop = p98;
+						yClipNote = `y clipped at P98 (${p98.toFixed(2)}); data max ${gyMax.toFixed(2)}`;
+					}
+				}
+				const sharedYRange = hasExtent
+					? [gyMin < 0 ? gyMin * 1.05 : 0, Math.max(yTop * 1.05, 1e-3)]
+					: undefined;
+				const fillColor = (hex: string, alpha: number) => {
+					const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+					if (!m) return hex;
+					const n = parseInt(m[1], 16);
+					return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+				};
+				const countByRt = new Map<number, number>();
+				curves.forEach((curve) => countByRt.set(curve.rt, (countByRt.get(curve.rt) ?? 0) + 1));
+
 				rockTypes.forEach((rt, index) => {
 					const column = index % columns;
 					const row = Math.floor(index / columns);
-					const xDomain = [
-						column / columns + 0.04 / columns,
-						(column + 1) / columns - 0.04 / columns
-					];
+					// Uniform padding inside each grid cell; extra left room for y tick labels.
+					const padL = (column === 0 ? 0.11 : 0.06) / columns;
+					const padR = 0.06 / columns;
+					const xDomain = [column / columns + padL, (column + 1) / columns - padR];
 					const yDomain = [
-						1 - (row + 1) / rows + 0.12 / rows,
-						1 - row / rows - 0.12 / rows
+						1 - (row + 1) / rows + 0.16 / rows,
+						1 - row / rows - 0.1 / rows
 					];
 					const suffix = index === 0 ? '' : String(index + 1);
 					baseLayout[`xaxis${suffix}`] = {
 						...baseLayout.xaxis,
 						domain: xDomain,
 						anchor: `y${suffix}`,
-						title: { text: 'Log₁₀ radius (µm)' }
+						// Same x range and synchronized zoom/pan across all panels.
+						...(sharedXRange ? { range: sharedXRange, autorange: false } : {}),
+						...(index === 0 ? {} : { matches: 'x' }),
+						dtick: 0.5,
+						showticklabels: true,
+						title: { text: 'Log₁₀ radius (µm)', standoff: 4 }
 					};
 					baseLayout[`yaxis${suffix}`] = {
 						...baseLayout.yaxis,
 						domain: yDomain,
 						anchor: `x${suffix}`,
-						title: { text: 'dSwn / dLog₁₀R' }
+						// Same y range; tick labels and title only on the first panel of each row.
+						...(sharedYRange ? { range: sharedYRange, autorange: false } : {}),
+						...(index === 0 ? {} : { matches: 'y' }),
+						showticklabels: column === 0,
+						title: column === 0 ? { text: 'dSwn / dLog₁₀R' } : { text: '' }
 					};
 					baseLayout.annotations.push({
-						text: `PRT ${rt}`,
-						x: (xDomain[0] + xDomain[1]) / 2,
-						y: yDomain[1] + 0.04 / rows,
-						xref: 'paper',
-						yref: 'paper',
+						text: `PRT ${rt} (n=${countByRt.get(rt) ?? 0})`,
+						// Anchored to the panel's own x-domain so the title is always centred on it.
+						x: 0.5,
+						y: 1,
+						xref: `x${suffix} domain`,
+						yref: `y${suffix} domain`,
+						xanchor: 'center',
+						yanchor: 'bottom',
+						yshift: 4,
 						showarrow: false,
 						font: { size: 12, color: '#334155' }
 					});
+
+					// Pore-size class bands (cutoffs in µm are user-editable, conventions vary).
+					const c1 = Number(workbench.poreThroatMicroMesoUm);
+					const c2 = Number(workbench.poreThroatMesoMacroUm);
+					if (
+						workbench.poreThroatShowClasses &&
+						sharedXRange &&
+						c1 > 0 &&
+						c2 > c1
+					) {
+						const [xLo, xHi] = sharedXRange;
+						const clampX = (v: number) => Math.min(xHi, Math.max(xLo, v));
+						const edges = [xLo, clampX(Math.log10(c1)), clampX(Math.log10(c2)), xHi];
+						const bands = [
+							{ label: 'Micro', fill: 'rgba(59, 130, 246, 0.07)' },
+							{ label: 'Meso', fill: 'rgba(16, 185, 129, 0.07)' },
+							{ label: 'Macro', fill: 'rgba(245, 158, 11, 0.09)' }
+						];
+						bands.forEach((band, bi) => {
+							const x0 = edges[bi];
+							const x1 = edges[bi + 1];
+							if (x1 - x0 <= 1e-9) return;
+							baseLayout.shapes = [
+								...(baseLayout.shapes ?? []),
+								{
+									type: 'rect',
+									xref: `x${suffix}`,
+									yref: `y${suffix} domain`,
+									x0,
+									x1,
+									y0: 0,
+									y1: 1,
+									fillcolor: band.fill,
+									line: { width: 0 },
+									layer: 'below'
+								}
+							];
+							baseLayout.annotations.push({
+								text: band.label,
+								x: (x0 + x1) / 2,
+								y: 0.985,
+								xref: `x${suffix}`,
+								yref: `y${suffix} domain`,
+								yanchor: 'top',
+								showarrow: false,
+								font: { size: 9, color: '#94A3B8' }
+							});
+						});
+					}
 				});
-				curves.forEach(({ plug, index, rt, points }) => {
+				if (yClipNote) {
+					baseLayout.annotations.push({
+						text: yClipNote,
+						x: 1,
+						y: 1.03,
+						xref: 'paper',
+						yref: 'paper',
+						xanchor: 'right',
+						showarrow: false,
+						font: { size: 10, color: '#B45309' }
+					});
+				}
+				const legendSeenRt = new Set<number>();
+				curves.forEach(({ plug, index, rt, points, interp }) => {
 					const axisIndex = rockTypes.indexOf(rt);
 					const suffix = axisIndex === 0 ? '' : String(axisIndex + 1);
 					const id = projectData.normalizeScalPlugId(
@@ -11209,25 +11552,99 @@
 					traces.push({
 						type: 'scatter',
 						mode: 'lines+markers',
-						name: `${plug.sample} (${plug.well}) [PRT ${rt}]`,
+						// By-RT mode: one legend entry per PRT instead of one per sample.
+						name:
+							projectData.scalGroupMode === 'sample'
+								? `${plug.sample} (${plug.well}) [PRT ${rt}]`
+								: `PRT ${rt}`,
+						legendgroup: projectData.scalGroupMode === 'sample' ? id : `pt-rt-${rt}`,
+						showlegend:
+							projectData.scalGroupMode === 'sample' ? true : !legendSeenRt.has(rt),
 						xaxis: `x${suffix}`,
 						yaxis: `y${suffix}`,
 						x: points.map((point) => point.logRadius),
 						y: points.map((point) => point.distribution),
+						// Light translucent fill so overlapping samples stay readable.
 						fill: 'tozeroy',
-						fillcolor: color,
+						fillcolor: fillColor(color, focused ? 0.35 : 0.12),
 						line: {
 							color,
 							width: focused ? 2.5 : 1.5,
 							dash: plug.included ? 'solid' : 'dot'
 						},
-						marker: { color, size: focused ? 6 : 4 },
-						opacity: focusedPlugId && !focused ? 0.15 : plug.included ? 0.7 : 0.3,
+						// Square end markers = first/last measured Pc point (the sample's coverage).
+						marker: {
+							color,
+							size: points.map((_, i) =>
+								i === 0 || i === points.length - 1 ? (focused ? 9 : 7) : focused ? 6 : 4
+							),
+							symbol: points.map((_, i) =>
+								i === 0 || i === points.length - 1 ? 'square' : 'circle'
+							)
+						},
+						customdata: points.map((point) => [Math.pow(10, point.logRadius), point.saturation]),
+						opacity: focusedPlugId && !focused ? 0.2 : plug.included ? 0.95 : 0.45,
 						hovertemplate:
 							`<b>${plug.well} · Sample ${plug.sample}</b> (PRT ${rt})<br>` +
-							`Log₁₀ radius: %{x:.3f} | dSwn/dLog₁₀R: %{y:.3f}<extra></extra>`
+							`Radius: %{customdata[0]:.3g} µm (log₁₀ %{x:.3f})<br>` +
+							`Swn: %{customdata[1]:.3f} | dSwn/dLog₁₀R: %{y:.3f}<extra></extra>`
+					});
+
+					legendSeenRt.add(rt);
+
+					// R50: radius where the interpolated Swn crosses 0.5 (median pore-throat radius).
+					const l50 = interp?.logRAtSwn(0.5) ?? null;
+					if (interp && l50 !== null && Number.isFinite(l50)) {
+						traces.push({
+							type: 'scatter',
+							mode: 'markers',
+							name: 'R50 (Swn = 0.5)',
+							legendgroup: 'pt-r50',
+							showlegend: false,
+							xaxis: `x${suffix}`,
+							yaxis: `y${suffix}`,
+							x: [l50],
+							y: [interp.densityAt(l50)],
+							marker: {
+								symbol: 'star',
+								size: focused ? 13 : 10,
+								color,
+								line: { color: '#0F172A', width: 1 }
+							},
+							opacity: focusedPlugId && !focused ? 0.2 : plug.included ? 1 : 0.5,
+							hovertemplate:
+								`<b>${plug.well} · Sample ${plug.sample}</b><br>` +
+								`R50: ${Math.pow(10, l50).toPrecision(3)} µm (log₁₀ ${l50.toFixed(3)})` +
+								`<extra>Swn = 0.5</extra>`
+						});
+					}
+				});
+
+				// Mean per PRT on the shared grid.
+				[...meanByRt.entries()].forEach(([rt, m], meanIdx) => {
+					const axisIndex = rockTypes.indexOf(rt);
+					const suffix = axisIndex === 0 ? '' : String(axisIndex + 1);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'Mean',
+						legendgroup: 'pt-mean',
+						showlegend: meanIdx === 0,
+						xaxis: `x${suffix}`,
+						yaxis: `y${suffix}`,
+						x: m.logR,
+						y: m.mean,
+						customdata: m.count.map((c, i) => [c, Math.pow(10, m.logR[i])]),
+						line: { color: '#0F172A', width: 2.5 },
+						hovertemplate:
+							`<b>PRT ${rt} mean</b><br>Radius: %{customdata[1]:.3g} µm<br>` +
+							`dSwn/dLog₁₀R: %{y:.3f}<br>Samples at this radius: %{customdata[0]}` +
+							`<extra></extra>`
 					});
 				});
+				// One legend entry for the R50 stars.
+				const firstR50 = traces.find((t: any) => t.legendgroup === 'pt-r50');
+				if (firstR50) firstR50.showlegend = true;
 				if (!curves.length) {
 					baseLayout.annotations.push({
 						text: 'No valid pore-throat curves. Check filters, IFT, contact angle, and at least two distinct positive Pc points per sample.',
@@ -11309,7 +11726,11 @@
 						),
 						marker: {
 							size: 8.5,
-							symbol: extractedPlugs.map((p) => (p.included ? 'diamond' : 'x')),
+							symbol: extractedPlugs.map((p) =>
+								p.included
+									? SCAL_METHOD_SYMBOL[p.method ?? normalizeScalMethod(p.experiment_type)]
+									: 'x'
+							),
 							color: extractedPlugs.map((p) =>
 								p.included ? getRockTypeColor(p.rt) : '#94A3B8'
 							),
@@ -11319,7 +11740,7 @@
 							(p) =>
 								`<b>${p.well} · Sample ${p.sample}</b> (RT ${p.rt})<br>` +
 								`Depth: ${p.depth > 0 ? fmtNum(toDispDepth(p.depth), 2) + ' ' + dUnit : '—'} | Zone: ${projectData.resolveScalSampleZone(p.well, p.depth, p.zone)}<br>` +
-								`Extracted Swirr: ${fmtNum(p.extracted_swirr, 3)} v/v | Max Pc: ${fmtNum(p.max_pc, 1)} psi (${(p.experiment_type || 'porous_plate').toUpperCase()})<br>` +
+								`Extracted Swirr: ${fmtNum(p.extracted_swirr, 3)} v/v | Max Pc: ${fmtNum(p.max_pc, 1)} psi (${SCAL_METHOD_LABEL[p.method ?? normalizeScalMethod(p.experiment_type)]}${p.cycle && p.cycle !== 'drainage' ? ', ' + p.cycle : ''})<br>` +
 								`<i>Click to ${p.included ? 'exclude' : 're-include'} plug</i>`
 						),
 						hovertemplate: '%{text}<extra></extra>'
@@ -12522,6 +12943,7 @@
 			void wellData.scalKr;
 			void projectData.relpermExcludedTests;
 			void projectData.relpermProcess;
+			void projectData.relpermMethods;
 			void workbench.relpermActiveRt;
 			void workbench.scalParams.swirr;
 			void workbench.scalParams.sor;
@@ -12561,6 +12983,7 @@
 			void wellData.scalKr;
 			void projectData.relpermExcludedTests;
 			void projectData.relpermProcess;
+			void projectData.relpermMethods;
 			void workbench.relpermActiveRt;
 			void workbench.scalParams.model;
 			void workbench.scalParams.swirr;
@@ -12572,6 +12995,10 @@
 			void workbench.scalParams.mu_w;
 			void workbench.scalParams.mu_o;
 			void workbench.swirrCrossplotTab;
+			void workbench.poreThroatClipY;
+			void workbench.poreThroatShowClasses;
+			void workbench.poreThroatMicroMesoUm;
+			void workbench.poreThroatMesoMacroUm;
 			void swirrLogY;
 			void shfLogScale;
 			void projectData.scalGroupMode;
@@ -13145,6 +13572,7 @@
 
 		if (plugs.length > 0) {
 			for (const p of plugs) {
+				if (p.in_group === false) continue;
 				const zn = projectData.resolveScalSampleZone(p.well, p.depth, p.zone);
 				if (!projectData.isScalItemInActiveFilter(p.well, p.depth, zn)) continue;
 				const rt = p.rt ?? 1;
@@ -14908,9 +15336,59 @@
 			Washburn: IFT {fmtNum(projectData.shfParams.ift, 1)} dyn/cm, θ {fmtNum(
 				projectData.shfParams.theta,
 				1
-			)}°. Uses reservoir Pc and normalized Swn; plugs not included in the Swirr fit remain
-			visible as dotted curves. Set IFT and θ in SCAL J / Pc Curve Fit; use Reset Auto-Fit
-			after changing them to reload converted Pc and reset the Swirr fit.
+			)}° (set in J / Pc Curve Fit). Shared axes. Dotted = excluded from Swirr fit · ■ measured
+			range ends · ★ R50 (Swn 0.5) · black = mean.
+			<div class="mt-1 flex flex-wrap items-center gap-3 text-[10px] text-slate-700">
+				<label class="inline-flex items-center gap-1">
+					<input type="checkbox" bind:checked={workbench.poreThroatClipY} />
+					Clip y at P98
+				</label>
+				<label class="inline-flex items-center gap-1">
+					<input type="checkbox" bind:checked={workbench.poreThroatShowClasses} />
+					Pore classes
+				</label>
+				{#if workbench.poreThroatShowClasses}
+					<label class="inline-flex items-center gap-1">
+						Micro | Meso (µm)
+						<input
+							type="number"
+							min="0.001"
+							step="0.1"
+							bind:value={workbench.poreThroatMicroMesoUm}
+							class="h-4 w-14 rounded-xs border border-[var(--border-hairline)] px-1 text-[10px]"
+						/>
+					</label>
+					<label class="inline-flex items-center gap-1">
+						Meso | Macro (µm)
+						<input
+							type="number"
+							min="0.001"
+							step="0.5"
+							bind:value={workbench.poreThroatMesoMacroUm}
+							class="h-4 w-14 rounded-xs border border-[var(--border-hairline)] px-1 text-[10px]"
+						/>
+					</label>
+				{/if}
+			</div>
+		</div>
+	{/if}
+
+	{#if effectiveMode === 'swirr-fit' && (projectData.swirrResult?.plugs?.length ?? 0) > 0}
+		{@const ms = projectData.swirrConfig.methods ?? []}
+		{@const cs = projectData.swirrConfig.cycles ?? []}
+		<div
+			class="flex shrink-0 flex-wrap items-center gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0.5 text-[9.5px] text-[var(--text-secondary)]"
+			title="Marker shape = test method (in By RT grouping and the Swirr extraction plot); colour = rock type"
+		>
+			<span class="font-semibold">Test:</span>
+			<span>◆ MICP</span><span>● Porous plate</span><span>▲ Centrifuge</span><span>■ Other</span>
+			<span class="ml-auto">
+				Filter: <strong class="text-[var(--text-primary)]"
+					>{ms.length ? ms.map((m) => SCAL_METHOD_LABEL[m]).join(' + ') : 'All methods'}</strong
+				>
+				·
+				<strong class="text-[var(--text-primary)]">{cs.length ? cs.join(' + ') : 'All cycles'}</strong>
+			</span>
 		</div>
 	{/if}
 

@@ -590,6 +590,7 @@
 					pseudo_j_n_bins: sp.pseudoJNBins ?? 25,
 					fit_scope: fitScope,
 					j_sat_mode: jSatMode,
+					j_non_crossing: !!sp.jNonCrossing,
 					unit: 'metric',
 					drt_method: projectData.drtMethod,
 					cutoffs: [...projectData.activeDrtCutoffs].sort((a, b) => a - b),
@@ -628,6 +629,9 @@
 				fits: mergedFits,
 				fits_swn: data.fits_swn ?? (jSatMode === 'swn' ? mergedFits : undefined),
 				fits_sw: data.fits_sw ?? (jSatMode === 'sw' ? mergedFits : undefined),
+				swirr_by_rt: data.swirr_by_rt,
+				fit_qc: data.fit_qc,
+				fit_warnings: data.fit_warnings ?? [],
 				fwl_by_zone: data.fwl_by_zone ?? sp.fwlByZone,
 				scal_data: data.scal_data,
 				pseudo_j_data: data.pseudo_j_data ?? null,
@@ -1592,6 +1596,51 @@
 				{/if}
 			{/if}
 
+			{#if projectData.shfResult?.fit_qc && Object.keys(projectData.shfResult.fit_qc).length > 0}
+				<details class="mb-2 rounded-xs border border-[var(--border-hairline)] p-1.5 text-[10px]">
+					<summary class="cursor-pointer font-medium text-[var(--text-secondary)]">
+						J-fit QC (Swn domain)
+					</summary>
+					<table class="mt-1 w-full text-[9.5px] leading-snug">
+						<thead>
+							<tr class="text-left text-[var(--text-secondary)]">
+								<th>RT</th>
+								<th>Plugs/Pts</th>
+								<th>Swirr</th>
+								<th>J entry (90% CI)</th>
+								<th>Pd*</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each Object.entries(projectData.shfResult.fit_qc) as [rtKey, q] (rtKey)}
+								<tr>
+									<td>{q.label}</td>
+									<td>{q.n_plugs}/{q.count}</td>
+									<td>{q.swirr !== null ? q.swirr.toFixed(2) : '—'}</td>
+									<td>
+										{q.j_entry.toFixed(3)}
+										{#if q.band}({q.band.a_p05.toFixed(3)}–{q.band.a_p95.toFixed(3)}){/if}
+									</td>
+									<td>{q.pd_extrapolated !== null ? q.pd_extrapolated.toFixed(2) : '—'}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+					<div class="mt-0.5 text-[9px] text-[var(--text-secondary)]">
+						*Pd = extrapolated entry pressure (psi) from J at Swn = 1, not a measured entry pressure.
+					</div>
+				</details>
+			{/if}
+			{#if projectData.shfResult?.fit_warnings && projectData.shfResult.fit_warnings.length > 0}
+				<div
+					class="mb-2 space-y-0.5 rounded-xs border border-amber-300 bg-amber-50 p-1.5 text-[9.5px] leading-snug text-amber-900"
+				>
+					{#each projectData.shfResult.fit_warnings as warnMsg (warnMsg)}
+						<div>⚠ {warnMsg}</div>
+					{/each}
+				</div>
+			{/if}
+
 			<div class="mt-1.5 flex items-center justify-between text-[11px]">
 				<span class="text-[var(--text-secondary)]">Loss Objective:</span>
 				<select
@@ -2215,7 +2264,7 @@
 					: 'J_pseudo = a · Swn^(-b)'
 				: activeModel === 'leverett_j'
 					? isSwMode
-						? 'J = a · Sw^(-b)'
+						? 'J = a · ((Sw − Swr)/(1 − Swr))^(-b)'
 						: 'J = a · Swn^(-b)'
 					: meta.formula}
 			{@const activeFits =

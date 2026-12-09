@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import secrets
 import threading
 import time
@@ -68,6 +69,7 @@ from quick_pp.core_analysis import (
     auto_cuddy_params,
     auto_j_params,
     auto_skelt_harrison_params,
+    bootstrap_j_band,
     calc_pseudo_j,
     cuddy_func,
     eval_multivariate_poroperm,
@@ -75,6 +77,7 @@ from quick_pp.core_analysis import (
     fit_poroperm_curve,
     fit_pseudo_j_params,
     inv_power_law_func,
+    j_fit_residual_by_group,
     leverett_j,
     skelt_harrison_func,
     sw_shf_cuddy,
@@ -4582,6 +4585,43 @@ def _normalize_scal_id_key(raw_key: Any) -> str:
     return k
 
 
+SCAL_METHOD_KEYS = ("micp", "porous_plate", "centrifuge", "other")
+SCAL_CYCLE_KEYS = ("drainage", "imbibition")
+
+
+def _normalize_scal_method(raw: Any) -> str:
+    """Map a free-text SCAL experiment type onto micp / porous_plate / centrifuge / other.
+
+    Accepts spelling variants such as ``porous-plate``, ``Porous Plate``, ``MICP``,
+    ``mercury`` and the ``_RES_SCALED`` suffix added after reservoir scaling.
+    """
+    t = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+    t = t.replace("_res_scaled", "").replace("res_scaled", "")
+    if any(m in t for m in ("micp", "mercury", "hg")):
+        return "micp"
+    if "centrifuge" in t or "ultracentrifuge" in t:
+        return "centrifuge"
+    if any(m in t for m in ("porous_plate", "porousplate", "air_brine")):
+        return "porous_plate"
+    return "other"
+
+
+def _normalize_scal_cycle(raw: Any) -> str:
+    t = str(raw or "").strip().lower()
+    if t.startswith("imb"):
+        return "imbibition"
+    return "drainage"
+
+
+def _normalize_scal_choice_set(raw: Any, normalizer: Any, valid: Tuple[str, ...]):
+    """Return a set of canonical choices, or None when the filter is empty/all."""
+    if not raw:
+        return None
+    out = {normalizer(x) for x in raw if str(x or "").strip()}
+    out = {x for x in out if x in valid}
+    return out or None
+
+
 class ShfZoneGroupSpec(BaseModel):
     name: str = Field(..., description="Hydraulic system / zone group display name")
     zones: List[str] = Field(
@@ -4630,6 +4670,10 @@ class WorkspaceShfRequest(BaseModel):
     j_sat_mode: str = Field(
         "swn",
         description="Saturation variable for Leverett-J curve fitting: 'swn' (normalized water saturation) or 'sw' (water saturation)",
+    )
+    j_non_crossing: bool = Field(
+        False,
+        description="Enforce non-crossing ordering of per-RT J curves during auto-fit. When False each RT is fitted independently.",
     )
     drt_method: str = Field(
         "fzi",
@@ -17891,6 +17935,161 @@ def _resolve_sample_3phase_props(
     return sample_ghc, sample_ift
 
 
+def _sw_fit_entry(param: Dict[str, Any]) -> Dict[str, Any]:
+    """Fit record for a Sw-domain Leverett-J fit, keeping the fitted Swr and its diagnostics."""
+    entry: Dict[str, Any] = {
+        "a": float(param["a"]),
+        "b": float(param["b"]),
+        "rmse": float(param["rmse"]),
+        "r2": float(param.get("r2", 0.0)),
+        "count": int(param.get("count", 0)),
+        "swr": float(param.get("swr", 0.0) or 0.0),
+    }
+    for key in ("swr_lo", "swr_hi", "swr_prior"):
+        if param.get(key) is not None:
+            entry[key] = float(param[key])
+    for key in ("swr_resolved", "swr_fixed"):
+        if key in param:
+            entry[key] = bool(param[key])
+    if param.get("n_plugs") is not None:
+        entry["n_plugs"] = int(param["n_plugs"])
+    return entry
+
+
+def _build_j_fit_qc(
+    scal_df_fit: pd.DataFrame,
+    fits_swn: Dict[str, Dict[str, float]],
+    fit_scope: str,
+    swirr_by_rt: Dict[str, float],
+    ift: float,
+    theta_deg: float,
+    swirr_source: str,
+    free_info: Dict[str, Dict[str, Any]],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Per-RT quality control for the Swn-domain Leverett-J fits.
+
+    Reports support (points, plugs), bootstrap uncertainty, per-test-type bias and an extrapolated
+    entry pressure ``Pd = a * sigma * |cos(theta)| / (C * sqrt(k/phi))`` where ``a`` is J at Swn = 1.
+    ``Pd`` is the fit's extrapolated threshold, not a measured MICP/porous-plate entry pressure.
+    """
+    qc: Dict[str, Any] = {}
+    warnings: List[str] = []
+    cos_t = abs(math.cos(math.radians(theta_deg)))
+    is_global = fit_scope == "global"
+    keys = sorted(fits_swn.keys(), key=lambda k: (not str(k).isdigit(), str(k)))
+    if is_global:
+        keys = keys[:1]
+    low_pd_pairs: List[Tuple[str, float, float]] = []
+    for key in keys:
+        fit = fits_swn[key]
+        a_f, b_f = float(fit.get("a", 0.0)), abs(float(fit.get("b", 0.0)))
+        if a_f <= 0 or b_f <= 0:
+            continue
+        if is_global:
+            sub = scal_df_fit
+        else:
+            try:
+                sub = scal_df_fit[scal_df_fit["ROCK_FLAG"] == int(key)]
+            except ValueError:
+                continue
+        if sub.empty:
+            continue
+        label = "Global" if is_global else f"RT {key}"
+        n_pts = int(len(sub))
+        plug_col = "PLUG_ID" if "PLUG_ID" in sub.columns else None
+        n_plugs = int(sub[plug_col].nunique()) if plug_col else n_pts
+        swirr_rt = swirr_by_rt.get("_global" if is_global else str(key))
+        if swirr_rt is None:
+            swirr_rt = swirr_by_rt.get("_global")
+
+        skp = None
+        if "PERM" in sub.columns and "PHIT" in sub.columns:
+            per_plug = (
+                sub.groupby(plug_col)[["PERM", "PHIT"]].median()
+                if plug_col
+                else sub[["PERM", "PHIT"]]
+            )
+            ratio = (
+                per_plug["PERM"].clip(lower=1e-6) / per_plug["PHIT"].clip(lower=1e-3)
+            ).to_numpy(dtype=float)
+            ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
+            if ratio.size:
+                skp = float(np.sqrt(np.median(ratio)))
+        pd_psi = (
+            a_f * ift * cos_t / (Config.LEVERETT_J_CONST * skp)
+            if (skp and skp > 0)
+            else None
+        )
+
+        band = bootstrap_j_band(sub, sat_col="SWN", cluster_col="PLUG_ID")
+        methods = (
+            j_fit_residual_by_group(sub, a_f, b_f, sat_col="SWN", group_col="TEST_TYPE")
+            if "TEST_TYPE" in sub.columns
+            else {}
+        )
+        finfo = free_info.get(str(key), {})
+        entry = {
+            "label": label,
+            "count": n_pts,
+            "n_plugs": n_plugs,
+            "swirr": round(float(swirr_rt), 4) if swirr_rt is not None else None,
+            "sqrt_k_phi": round(skp, 4) if skp else None,
+            "j_entry": round(a_f, 4),
+            "pd_extrapolated": round(float(pd_psi), 3) if pd_psi else None,
+            "band": band,
+            "methods": methods,
+            "ordering_forced": bool(finfo.get("ordering_forced", False)),
+            "a_free": finfo.get("a_free"),
+            "b_free": finfo.get("b_free"),
+        }
+        qc[str(key)] = entry
+
+        if n_plugs < 3:
+            warnings.append(
+                f"{label}: only {n_plugs} plug(s) / {n_pts} points; fit and uncertainty band are weakly supported."
+            )
+        elif n_pts < 8:
+            warnings.append(
+                f"{label}: only {n_pts} points; treat the curve as indicative."
+            )
+        if band and band["a_p95"] / max(band["a_p05"], 1e-6) > 2.0:
+            warnings.append(
+                f"{label}: J-entry 90% interval {band['a_p05']:.3g}-{band['a_p95']:.3g} is wider than 2x; collect or review plugs."
+            )
+        if entry["ordering_forced"]:
+            warnings.append(
+                f"{label}: non-crossing constraint moved the curve >25% from its independent fit "
+                f"(free a={finfo.get('a_free')}, b={finfo.get('b_free')}); the data do not support the imposed RT ordering."
+            )
+        resid = {m: v for m, v in methods.items() if v["n"] >= 3}
+        if len(resid) >= 2:
+            meds = [v["median_ln_resid"] for v in resid.values()]
+            if max(meds) - min(meds) > 0.5:
+                detail = ", ".join(
+                    f"{m} {v['median_ln_resid']:+.2f}" for m, v in resid.items()
+                )
+                warnings.append(
+                    f"{label}: test types disagree by >0.5 ln(J) units ({detail}); consider fitting one method or excluding outliers."
+                )
+        if skp and pd_psi:
+            low_pd_pairs.append((label, skp, float(pd_psi)))
+
+    if not is_global and len(low_pd_pairs) >= 2:
+        ordered = sorted(
+            low_pd_pairs, key=lambda t: -t[1]
+        )  # best (highest sqrt(k/phi)) first
+        for (l1, _, p1), (l2, _, p2) in zip(ordered[:-1], ordered[1:], strict=False):
+            if p2 < p1 * 0.9:
+                warnings.append(
+                    f"Extrapolated entry pressure of tighter {l2} ({p2:.3g}) is below {l1} ({p1:.3g}); check Pc normalisation or RT assignment."
+                )
+    if swirr_source != "poro_perm":
+        warnings.append(
+            "Swirr is taken as 0.96 x the lowest measured Sw of each plug; this underestimates Swirr when a test stopped before irreducible saturation (e.g. limited porous-plate pressure)."
+        )
+    return qc, warnings
+
+
 def _build_pseudo_j_dataset(
     project_id: int,
     req: WorkspaceShfRequest,
@@ -19024,6 +19223,7 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                                 "POINT_ID": pt_id_norm,
                                 "PLUG_ID": plug_id_norm,
                                 "FLUID_SYSTEM": fluid_sys,
+                                "TEST_TYPE": str(exp_type),
                                 "EXCLUDED": bool(is_pt_excl),
                             }
                         )
@@ -19151,6 +19351,7 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
         fits_sw: Dict[str, Dict[str, float]] = {}
         pseudo_j_payload: Optional[Dict[str, Any]] = None
         pseudo_j_df_full: Optional[pd.DataFrame] = None
+        j_free_info: Dict[str, Dict[str, Any]] = {}
 
         if calibration_source == "pseudo_j":
             with get_db() as session:
@@ -19240,7 +19441,8 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                 "warnings": pj_warnings,
             }
         elif model == "leverett_j" and not scal_df_for_auto.empty:
-            raw_j_swn = auto_j_params(scal_df_for_auto)
+            j_nc = bool(getattr(req, "j_non_crossing", False))
+            raw_j_swn = auto_j_params(scal_df_for_auto, ensure_non_crossing=j_nc)
             if fit_scope == "global" and raw_j_swn:
                 g_param = raw_j_swn[0]
                 g_entry = {
@@ -19254,6 +19456,12 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     fits_swn[r_key] = dict(g_entry)
             else:
                 for param in raw_j_swn:
+                    if "ordering_forced" in param:
+                        j_free_info[str(param["ROCK_FLAG"])] = {
+                            "ordering_forced": bool(param["ordering_forced"]),
+                            "a_free": param.get("a_free"),
+                            "b_free": param.get("b_free"),
+                        }
                     fits_swn[str(param["ROCK_FLAG"])] = {
                         "a": float(param["a"]),
                         "b": float(param["b"]),
@@ -19261,28 +19469,33 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         "r2": float(param.get("r2", 0.0)),
                         "count": int(param.get("count", 0)),
                     }
-            scal_df_sw = scal_df_for_auto.assign(SWN=scal_df_for_auto["SW"])
-            raw_j_sw = auto_j_params(scal_df_sw)
+            # Sw-domain fit J = a*((Sw - Swr)/(1 - Swr))^-b with Swr estimated per RT.
+            # Prior Swr = median per-plug Swirr of the RT (SWIRR_CALC follows swirr_source, i.e.
+            # the poro-perm correlation when configured, otherwise 0.96 x lab minimum Sw).
+            swr_prior_map: Dict[str, float] = {}
+            if "SWIRR_CALC" in scal_df_for_auto.columns:
+                for rf_p, grp_p in scal_df_for_auto.groupby("ROCK_FLAG"):
+                    vals_p = pd.to_numeric(
+                        grp_p["SWIRR_CALC"], errors="coerce"
+                    ).dropna()
+                    if not vals_p.empty:
+                        swr_prior_map[str(int(rf_p))] = float(
+                            np.clip(vals_p.median(), 0.0, 0.85)
+                        )
+            raw_j_sw = auto_j_params(
+                scal_df_for_auto,
+                ensure_non_crossing=False,
+                sat_col="SW",
+                fit_swr=True,
+                swr_prior=swr_prior_map or None,
+            )
             if fit_scope == "global" and raw_j_sw:
-                g_param_sw = raw_j_sw[0]
-                g_entry_sw = {
-                    "a": float(g_param_sw["a"]),
-                    "b": float(g_param_sw["b"]),
-                    "rmse": float(g_param_sw["rmse"]),
-                    "r2": float(g_param_sw.get("r2", 0.0)),
-                    "count": int(g_param_sw.get("count", 0)),
-                }
+                g_entry_sw = _sw_fit_entry(raw_j_sw[0])
                 for r_key in all_expected_rts or ["1"]:
                     fits_sw[r_key] = dict(g_entry_sw)
             else:
                 for param in raw_j_sw:
-                    fits_sw[str(param["ROCK_FLAG"])] = {
-                        "a": float(param["a"]),
-                        "b": float(param["b"]),
-                        "rmse": float(param["rmse"]),
-                        "r2": float(param.get("r2", 0.0)),
-                        "count": int(param.get("count", 0)),
-                    }
+                    fits_sw[str(param["ROCK_FLAG"])] = _sw_fit_entry(param)
 
         fits: Dict[str, Dict[str, float]] = {}
         if req.fits:
@@ -19489,10 +19702,17 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     )
                 else:
                     y_true = sub_scal["J"].to_numpy(dtype=float)
+                    sat_eval = sub_scal[j_sat_col].to_numpy(dtype=float)
+                    if j_sat_mode == "sw":
+                        # Sw-domain fits carry a fitted Swr: J = a * ((Sw - Swr)/(1 - Swr))^-b
+                        swr_f = float(
+                            np.clip(float(fit_entry.get("swr", 0.0) or 0.0), 0.0, 0.95)
+                        )
+                        sat_eval = np.clip(
+                            (sat_eval - swr_f) / max(1.0 - swr_f, 1e-6), 1e-3, 1.0
+                        )
                     y_pred = np.asarray(
-                        inv_power_law_func(
-                            sub_scal[j_sat_col].to_numpy(dtype=float), a_f, b_f
-                        ),
+                        inv_power_law_func(sat_eval, a_f, b_f),
                         dtype=float,
                     )
                 valid_m = np.isfinite(y_true) & np.isfinite(y_pred)
@@ -19500,7 +19720,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     yt = y_true[valid_m]
                     yp = y_pred[valid_m]
                     if model == "leverett_j":
-                        swn_m = sub_scal[j_sat_col].to_numpy(dtype=float)[valid_m]
+                        # Edge weights are defined on the lab-normalised Swn in both modes
+                        # (same weighting as used in the fit).
+                        swn_m = sub_scal["SWN"].to_numpy(dtype=float)[valid_m]
                         pos_m = (yt > 0) & (yp > 0) & (swn_m > 0)
                         if np.any(pos_m):
                             yt_p = yt[pos_m]
@@ -19981,7 +20203,10 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                                 )
                             )
                         else:
-                            swirr_log_v = 0.0
+                            # Sw-domain fits: use the fitted Swr (0.0 for legacy fits without it)
+                            swirr_log_v = float(
+                                np.clip(float(fit_p.get("swr", 0.0) or 0.0), 0.0, 0.95)
+                            )
                             if j_sat_mode == "swn":
                                 swirr_src_str = (
                                     str(
@@ -20145,6 +20370,60 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
         if req.save:
             saved_wells = len(by_well_shf)
 
+        fit_qc: Dict[str, Any] = {}
+        fit_warnings: List[str] = []
+        if (
+            model == "leverett_j"
+            and calibration_source == "scal"
+            and has_real_scal
+            and not scal_df_fit.empty
+            and fits_swn
+        ):
+            try:
+                fit_qc, fit_warnings = _build_j_fit_qc(
+                    scal_df_fit=scal_df_fit,
+                    fits_swn=fits_swn,
+                    fit_scope=fit_scope,
+                    swirr_by_rt=scal_swirr_by_rt,
+                    ift=float(req.ift),
+                    theta_deg=float(req.theta),
+                    swirr_source=str(
+                        getattr(req, "swirr_source", "lab_min") or "lab_min"
+                    )
+                    .strip()
+                    .lower(),
+                    free_info=j_free_info,
+                )
+            except Exception as qc_err:  # QC must never break the calibration response
+                logger.warning("J-fit QC failed: %s", qc_err)
+            if j_sat_mode == "sw":
+                sw_keys = sorted(fits_sw, key=lambda k: (not str(k).isdigit(), str(k)))
+                if fit_scope == "global":
+                    sw_keys = sw_keys[:1]
+                for k_sw in sw_keys:
+                    f_sw = fits_sw[k_sw]
+                    if "swr" not in f_sw:
+                        continue
+                    lbl = "Global" if fit_scope == "global" else f"RT {k_sw}"
+                    if f_sw.get("swr_fixed"):
+                        fit_warnings.append(
+                            f"{lbl}: too few plugs/points to estimate Swr; fixed at the prior Swr {f_sw['swr']:.3f}."
+                        )
+                    elif not f_sw.get("swr_resolved", True):
+                        fit_warnings.append(
+                            f"{lbl}: fitted Swr {f_sw['swr']:.3f} is poorly constrained "
+                            f"(95% range {f_sw.get('swr_lo', 0):.3f}-{f_sw.get('swr_hi', 0):.3f}); "
+                            "the data do not reach Swirr, so Swr and b trade off."
+                        )
+                    if (
+                        f_sw.get("swr_prior") is not None
+                        and abs(f_sw["swr"] - f_sw["swr_prior"]) > 0.10
+                    ):
+                        fit_warnings.append(
+                            f"{lbl}: fitted Swr {f_sw['swr']:.3f} differs from the lab/poro-perm Swirr "
+                            f"{f_sw['swr_prior']:.3f} by more than 0.10; review Swirr source or plug QC."
+                        )
+
         scal_payload = {
             "pc": scal_df["PC"].tolist() if not scal_df.empty else [],
             "sw": scal_df["SW"].tolist() if not scal_df.empty else [],
@@ -20213,6 +20492,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             "fits": fits,
             "fits_swn": fits_swn if model == "leverett_j" else fits,
             "fits_sw": fits_sw if model == "leverett_j" else fits,
+            "swirr_by_rt": scal_swirr_by_rt,
+            "fit_qc": fit_qc,
+            "fit_warnings": fit_warnings,
             "fwl_by_zone": fwl_zone_map,
             "scal_data": scal_payload,
             "pseudo_j_data": pseudo_j_payload,
@@ -26716,6 +26998,14 @@ class WorkspaceSwirrFitRequest(BaseModel):
         "Each value is a dict with optional ift_lab and theta_lab keys.",
     )
     fluidLabOverrides: Optional[Dict[str, Dict[str, float]]] = Field(None)
+    methods: Optional[List[str]] = Field(
+        None,
+        description="Restrict plugs to these test methods: micp, porous_plate, centrifuge, other. Empty = all.",
+    )
+    cycles: Optional[List[str]] = Field(
+        None,
+        description="Restrict Pc points to these cycles: drainage, imbibition. Empty = all.",
+    )
     rules: Optional[Dict[str, Dict[str, Any]]] = Field(None)
     auto_fit: bool = Field(True)
     drt_method: str = Field("fzi")
@@ -26794,6 +27084,9 @@ def _extract_project_scal_plugs_for_swirr(
     plug_rt_overrides: Optional[Dict[str, int]] = None,
     plug_fluid_overrides: Optional[Dict[str, str]] = None,
     fluid_lab_overrides: Optional[Dict[str, Dict[str, float]]] = None,
+    methods: Optional[List[str]] = None,
+    cycles: Optional[List[str]] = None,
+    group_counts_out: Optional[Dict[str, Dict[str, int]]] = None,
 ) -> List[Dict[str, Any]]:
     """Extract plug-level SCAL drainage curves and matched CPORE/CPERM/ROCK_FLAG across project wells."""
     cutoffs_list = sorted(float(c) for c in (cutoffs or [0.5, 1.2, 2.5, 5.0]))
@@ -26867,6 +27160,12 @@ def _extract_project_scal_plugs_for_swirr(
     )
     min_d_filter = float(min_depth) if min_depth is not None else None
     max_d_filter = float(max_depth) if max_depth is not None else None
+    methods_filter = _normalize_scal_choice_set(
+        methods, _normalize_scal_method, SCAL_METHOD_KEYS
+    )
+    cycles_filter = _normalize_scal_choice_set(
+        cycles, _normalize_scal_cycle, SCAL_CYCLE_KEYS
+    )
 
     plug_records: List[Dict[str, Any]] = []
     with get_db() as session:
@@ -27156,31 +27455,16 @@ def _extract_project_scal_plugs_for_swirr(
                 )
                 if not pc_col or not sw_col:
                     continue
-                sub_pc = pc_df[[pc_col, sw_col]].dropna()
+                col_map = {str(c).strip().upper(): c for c in pc_df.columns}
+                cycle_col = col_map.get("CYCLE")
+                sub_cols = [pc_col, sw_col] + ([cycle_col] if cycle_col else [])
+                sub_pc = pc_df[sub_cols].dropna(subset=[pc_col, sw_col])
                 if sub_pc.empty:
                     continue
-                pc_vals = pd.to_numeric(sub_pc[pc_col], errors="coerce").to_numpy(
-                    dtype=float
-                )
-                sw_vals = pd.to_numeric(sub_pc[sw_col], errors="coerce").to_numpy(
-                    dtype=float
-                )
-                valid_pc_mask = (
-                    np.isfinite(pc_vals)
-                    & np.isfinite(sw_vals)
-                    & (pc_vals > 0)
-                    & (sw_vals > 0)
-                )
-                pc_vals = pc_vals[valid_pc_mask]
-                sw_vals = sw_vals[valid_pc_mask]
-                if len(pc_vals) < 1:
-                    continue
-                if np.nanmax(sw_vals) > 1.5:
-                    sw_vals = sw_vals / 100.0
-                sw_vals = np.clip(sw_vals, 0.01, 1.0)
-                # Detect experiment type from core sample pc table
+
+                # Detect experiment type / test method before any group filtering so
+                # the pre-filter counts reported to the UI are complete.
                 exp_type = "porous_plate"
-                col_map = {str(c).strip().upper(): c for c in pc_df.columns}
                 for tc in ("TYPE", "EXPERIMENT_TYPE", "METHOD", "TEST_TYPE"):
                     if tc in col_map:
                         vals = pc_df[col_map[tc]].dropna().astype(str).tolist()
@@ -27195,6 +27479,58 @@ def _extract_project_scal_plugs_for_swirr(
                     )
                     if s_meth and str(s_meth).strip():
                         exp_type = str(s_meth).strip().lower()
+                raw_max_pc = float(
+                    np.nanmax(
+                        pd.to_numeric(sub_pc[pc_col], errors="coerce").to_numpy(
+                            dtype=float
+                        )
+                    )
+                )
+                plug_method = _normalize_scal_method(exp_type)
+                if plug_method == "other" and raw_max_pc > 1000.0:
+                    # Untyped curves reaching >1000 psi are almost always mercury injection
+                    plug_method = "micp"
+
+                # Per-point cycle labels. Plugs and points are never dropped by the
+                # method/cycle group filter: every plug is returned with `in_group` and a
+                # point-aligned `cycle_curve`, so the UI always holds the full dataset and
+                # point ids (index-based) stay stable when the filter changes.
+                cyc_all = (
+                    sub_pc[cycle_col].map(_normalize_scal_cycle).to_numpy(dtype=object)
+                    if cycle_col
+                    else np.full(len(sub_pc), "drainage", dtype=object)
+                )
+                pc_vals = pd.to_numeric(sub_pc[pc_col], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                sw_vals = pd.to_numeric(sub_pc[sw_col], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                valid_pc_mask = (
+                    np.isfinite(pc_vals)
+                    & np.isfinite(sw_vals)
+                    & (pc_vals > 0)
+                    & (sw_vals > 0)
+                )
+                pc_vals = pc_vals[valid_pc_mask]
+                sw_vals = sw_vals[valid_pc_mask]
+                cyc_vals = cyc_all[valid_pc_mask]
+                if len(pc_vals) < 1:
+                    continue
+                present_cycles = sorted({str(c) for c in cyc_vals})
+                plug_cycle = present_cycles[0] if len(present_cycles) == 1 else "mixed"
+                in_group = methods_filter is None or plug_method in methods_filter
+                if in_group and cycles_filter is not None:
+                    in_group = any(c in cycles_filter for c in present_cycles)
+                if group_counts_out is not None:
+                    m_counts = group_counts_out.setdefault("methods", {})
+                    m_counts[plug_method] = m_counts.get(plug_method, 0) + 1
+                    c_counts = group_counts_out.setdefault("cycles", {})
+                    for cyc in present_cycles:
+                        c_counts[cyc] = c_counts.get(cyc, 0) + 1
+                if np.nanmax(sw_vals) > 1.5:
+                    sw_vals = sw_vals / 100.0
+                sw_vals = np.clip(sw_vals, 0.01, 1.0)
 
                 # Resolve per-plug lab fluid system and compute both lab and reservoir Pc curves
                 plug_id_norm = f"{wn}::{sname}"
@@ -27222,6 +27558,7 @@ def _extract_project_scal_plugs_for_swirr(
                 pc_lab_sorted = [round(float(x), 4) for x in pc_lab_vals[order]]
                 pc_res_sorted = [round(float(x), 4) for x in pc_res_vals[order]]
                 sw_sorted = [round(float(x), 4) for x in sw_vals[order]]
+                cycle_sorted = [str(c) for c in cyc_vals[order]]
 
                 auto_rt_val = int(rf_val)
                 eff_rt_val = int(
@@ -27240,6 +27577,10 @@ def _extract_project_scal_plugs_for_swirr(
                         "cpore": round(float(cpore), 4),
                         "cperm": round(float(cperm), 4),
                         "experiment_type": exp_type,
+                        "method": plug_method,
+                        "cycle": plug_cycle,
+                        "cycle_curve": cycle_sorted,
+                        "in_group": bool(in_group),
                         "fluid_system": fluid_sys,
                         "ift_lab": round(float(ift_lab), 2),
                         "theta_lab": round(float(theta_lab), 2),
@@ -27450,6 +27791,7 @@ def workspace_swirr_fit(
         cutoffs_list = sorted(
             float(c) for c in (req.cutoffs or [0.5, 1.2, 2.5, 5.0]) if c is not None
         )
+        group_counts: Dict[str, Dict[str, int]] = {"methods": {}, "cycles": {}}
         raw_plugs = _extract_project_scal_plugs_for_swirr(
             project_id,
             well_names=req.well_names,
@@ -27464,12 +27806,27 @@ def workspace_swirr_fit(
             plug_rt_overrides=norm_rt_ov,
             plug_fluid_overrides=norm_fl_ov,
             fluid_lab_overrides=norm_lab_ov or None,
+            methods=req.methods,
+            cycles=req.cycles,
+            group_counts_out=group_counts,
         )
 
         plug_rows: List[Dict[str, Any]] = []
+        cycles_sel = _normalize_scal_choice_set(
+            req.cycles, _normalize_scal_cycle, SCAL_CYCLE_KEYS
+        )
         for p in raw_plugs:
-            pc_arr = np.asarray(p["pc_curve"], dtype=float)
-            sw_arr = np.asarray(p["sw_curve"], dtype=float)
+            pc_full = np.asarray(p["pc_curve"], dtype=float)
+            sw_full = np.asarray(p["sw_curve"], dtype=float)
+            cyc_curve = p.get("cycle_curve") or ["drainage"] * len(pc_full)
+            pt_mask = np.ones(len(pc_full), dtype=bool)
+            if cycles_sel is not None and len(cyc_curve) == len(pc_full):
+                pt_mask = np.array([c in cycles_sel for c in cyc_curve], dtype=bool)
+            in_group = bool(p.get("in_group", True)) and bool(pt_mask.any())
+            # Extract Swirr from the in-cycle points only (all points if none match, so
+            # out-of-group plugs still get display values).
+            pc_arr = pc_full[pt_mask] if pt_mask.any() else pc_full
+            sw_arr = sw_full[pt_mask] if pt_mask.any() else sw_full
             ext_swirr, valid_pc, max_pc, sw_at_max = _extract_plug_swirr_at_ref_pc(
                 pc_arr, sw_arr, extraction_mode, ref_pc
             )
@@ -27481,11 +27838,36 @@ def workspace_swirr_fit(
             fzi_um = rqi_um / max(1e-6, phiz)
             pid = str(p["plug_id"])
             is_excl = pid in excluded_set or pid.replace("::", ":", 1) in excluded_set
-            is_incl = bool(valid_pc and not is_excl)
+            is_incl = bool(valid_pc and not is_excl and in_group)
+
+            method = p.get("method") or _normalize_scal_method(p.get("experiment_type"))
+            fluid_sys_p = str(p.get("fluid_system") or "")
+            qc_flags: List[str] = []
+            if (method == "micp") != (fluid_sys_p == "micp") and method != "other":
+                qc_flags.append("fluid_mismatch")
+            if not valid_pc:
+                qc_flags.append("max_pc_below_ref")
+            n_pts = len(pc_arr)
+            if method == "porous_plate" and n_pts >= 3:
+                # Hint only: Sw still dropping at the last pressure step suggests the plate
+                # was not left to equilibrium.
+                if float(sw_arr[-2] - sw_arr[-1]) > 0.03:
+                    qc_flags.append("no_equilibrium_end")
+            if method == "centrifuge" and n_pts < 5:
+                qc_flags.append("few_speeds")
+            if method == "micp" and n_pts >= 3 and float(sw_arr[0]) < 0.85:
+                # Hint only: first intrusion point already well below 1.0 suggests
+                # surface conformance / closure was not corrected.
+                qc_flags.append("no_closure_correction")
 
             plug_rows.append(
                 {
                     **p,
+                    "method": method,
+                    "cycle": p.get("cycle") or "drainage",
+                    "cycle_curve": list(cyc_curve),
+                    "in_group": in_group,
+                    "qc_flags": qc_flags,
                     "rqi_ratio": round(rqi_ratio, 4),
                     "rqi": round(rqi_um, 4),
                     "fzi": round(fzi_um, 3),
@@ -27501,8 +27883,10 @@ def workspace_swirr_fit(
         # Fit global and per-RT rules on included plugs
         incl_plugs = [p for p in plug_rows if p["included"]]
         if not incl_plugs:
-            # Fallback to all non-excluded plugs if cutoff filtered everything out
-            incl_plugs = [p for p in plug_rows if not p["excluded"]] or plug_rows
+            # Fallback to non-excluded plugs if the Pc cutoff filtered everything out,
+            # but never pull in plugs outside the selected method/cycle group.
+            grp = [p for p in plug_rows if p["in_group"]]
+            incl_plugs = [p for p in grp if not p["excluded"]] or grp
 
         def _fit_subset(subset: List[Dict[str, Any]], scope_key: str) -> Dict[str, Any]:
             if (
@@ -27625,6 +28009,8 @@ def workspace_swirr_fit(
             "excludedPlugIds": sorted(excluded_set),
             "plugRtOverrides": norm_rt_ov,
             "plugFluidOverrides": norm_fl_ov,
+            "methods": sorted(req.methods or []),
+            "cycles": sorted(req.cycles or []),
         }
 
         for p in plug_rows:
@@ -27646,6 +28032,7 @@ def workspace_swirr_fit(
                 "valid_plug_count": valid_count,
                 "included_plug_count": incl_count,
                 "total_plug_count": len(plug_rows),
+                "group_counts": group_counts,
             }
         )
     except ValueError as e:

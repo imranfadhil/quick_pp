@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { untrack } from 'svelte';
 	import { postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
@@ -11,7 +11,17 @@
 		type SwirrEquationType,
 		type SwirrExtractionMode,
 		type SwirrFitResult,
-		type SwirrFitScope
+		type SwirrFitScope,
+		type SwirrPlugRow,
+		type ScalMethod,
+		type ScalQcFlag,
+		SCAL_METHOD_OPTIONS,
+		SCAL_CYCLE_OPTIONS,
+		SCAL_QC_FLAG_LABELS,
+		normalizeScalMethod,
+		KR_METHOD_LABEL,
+		normalizeKrMethod,
+		type KrMethod
 	} from '$lib/state/projectData.svelte';
 	import { krTestKey, wellData, type KrTestQc } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
@@ -24,11 +34,19 @@
 	let copiedSwof = $state(false);
 	let relpermPendingSave = $state(false);
 
-	onMount(() => {
-		// Ensure fresh multi-well SCAL plugs are loaded across all project wells
-		void projectData.ensureSwirrDataLoaded(true);
-		// Measured lab Kr points for the rel-perm overlay and fitting
-		if (workbench.projectId) void wellData.loadProjectScalKr(workbench.projectId);
+	// Load SCAL plugs whenever a project becomes available (a hard refresh mounts this module before
+	// the project id is restored, so a one-shot onMount load could silently do nothing). Refresh once
+	// per project per mount; later param restores only recompute client-side (see projectData).
+	let swirrLoadedForPid: string | null = null;
+	$effect(() => {
+		const pid = workbench.projectId;
+		if (!pid || swirrLoadedForPid === String(pid)) return;
+		swirrLoadedForPid = String(pid);
+		untrack(() => {
+			void projectData.ensureSwirrDataLoaded(true);
+			// Measured lab Kr points for the rel-perm overlay and fitting
+			void wellData.loadProjectScalKr(pid);
+		});
 	});
 
 	// ---- Measured lab Kr: per-rock-type fit, test exclusion and saved parameter sets ----
@@ -42,6 +60,7 @@
 		sample: string;
 		depth: number;
 		process: string;
+		method: KrMethod;
 		rt: number;
 		rows: Record<string, any>[];
 		flags: KrTestQc['flags'];
@@ -73,6 +92,7 @@
 					sample: String(r.sample_name ?? ''),
 					depth: Number(r.depth),
 					process: String(r.process || 'drainage').toLowerCase(),
+					method: normalizeKrMethod(r.method),
 					rt: Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1,
 					rows: [],
 					flags: qcByKey.get(key)?.flags ?? [],
@@ -88,11 +108,35 @@
 	});
 	const krImbCount = $derived(krTests.filter((t) => t.process === 'imbibition').length);
 	const krDrnCount = $derived(krTests.length - krImbCount);
-	const krTestsForProcess = $derived(
+	/** Tests for the active process, before the Kr method filter (for chip counts). */
+	const krTestsForProcessAllMethods = $derived(
 		krTests.filter(
 			(t) => (projectData.relpermProcess === 'imbibition') === (t.process === 'imbibition')
 		)
 	);
+	const krMethodCounts = $derived.by(() => {
+		const m = new Map<KrMethod, number>();
+		for (const t of krTestsForProcessAllMethods) m.set(t.method, (m.get(t.method) ?? 0) + 1);
+		return m;
+	});
+	const krTestsForProcess = $derived(
+		projectData.relpermMethods.length === 0
+			? krTestsForProcessAllMethods
+			: krTestsForProcessAllMethods.filter((t) => projectData.relpermMethods.includes(t.method))
+	);
+
+	function toggleKrMethod(m: KrMethod | 'all') {
+		const cur = projectData.relpermMethods;
+		projectData.relpermMethods =
+			m === 'all'
+				? []
+				: cur.length === 0
+					? [m]
+					: cur.includes(m)
+						? cur.filter((x) => x !== m)
+						: [...cur, m];
+		relpermPendingSave = true;
+	}
 	const relpermSetKeys = $derived(
 		Object.keys(projectData.relpermRtSets).sort((a, b) =>
 			a === 'all' ? -1 : b === 'all' ? 1 : Number(a) - Number(b)
@@ -237,6 +281,149 @@
 			workbench.swirrCrossplotTab = 'swirr-corr';
 		}
 	}
+
+	// ---- SCAL test-method / cycle grouping ----
+	const METHOD_BADGE_CLASS: Record<ScalMethod, string> = {
+		micp: 'bg-violet-100 text-violet-800',
+		porous_plate: 'bg-teal-100 text-teal-800',
+		centrifuge: 'bg-orange-100 text-orange-800',
+		other: 'bg-slate-100 text-slate-700'
+	};
+	const METHOD_SHORT: Record<ScalMethod, string> = {
+		micp: 'MICP',
+		porous_plate: 'PP',
+		centrifuge: 'CF',
+		other: 'Oth'
+	};
+
+	function plugMethod(p: SwirrPlugRow): ScalMethod {
+		return p.method ?? normalizeScalMethod(p.experiment_type);
+	}
+
+	/** Backend QC flags, with the fluid-mismatch flag recomputed against the current fluid override. */
+	function plugQcFlags(p: SwirrPlugRow): ScalQcFlag[] {
+		const flags: ScalQcFlag[] = (p.qc_flags ?? []).filter((f) => f !== 'fluid_mismatch');
+		const m = plugMethod(p);
+		const fs = p.fluid_system ?? 'air_brine';
+		if (m !== 'other' && fs !== 'reservoir' && (m === 'micp') !== (fs === 'micp')) {
+			flags.unshift('fluid_mismatch');
+		}
+		return flags;
+	}
+
+	const activeMethods = $derived(projectData.swirrConfig.methods ?? []);
+	const activeCycles = $derived(projectData.swirrConfig.cycles ?? []);
+	/** Plugs inside the active well / zone / depth filter, regardless of the method/cycle group. */
+	const scopePlugs = $derived(
+		(projectData.swirrResult?.plugs ?? []).filter((p) =>
+			projectData.isScalItemInActiveFilter(p.well, p.depth, p.zone)
+		)
+	);
+
+	/** Per-method and per-cycle plug counts from the full loaded dataset (never filtered). */
+	const groupCounts = $derived.by(() => {
+		const methods: Partial<Record<ScalMethod, number>> = {};
+		const cycles: Partial<Record<'drainage' | 'imbibition', number>> = {};
+		for (const p of scopePlugs) {
+			const m = plugMethod(p);
+			methods[m] = (methods[m] ?? 0) + 1;
+			const cyc = new Set(
+				p.cycle_curve?.length
+					? p.cycle_curve
+					: [p.cycle === 'imbibition' ? 'imbibition' : 'drainage']
+			);
+			for (const c of cyc) {
+				if (c === 'drainage' || c === 'imbibition') cycles[c] = (cycles[c] ?? 0) + 1;
+			}
+		}
+		return { methods, cycles };
+	});
+
+	/** Diagnostics for the selected group: empty group, or no plug reaching the reference Pc. */
+	const groupDiag = $derived.by(() => {
+		const inGroup = scopePlugs.filter((p) => p.in_group !== false);
+		const reaching = inGroup.filter((p) => p.valid_pc);
+		const maxPc = inGroup.length ? Math.max(...inGroup.map((p) => p.max_pc || 0)) : 0;
+		return { n: inGroup.length, nValid: reaching.length, maxPc };
+	});
+
+	/** Methods present among plugs that feed the Swirr fit (used for the pooling warning). */
+	const pooledMethods = $derived.by(() => {
+		const set = new Set<ScalMethod>();
+		for (const p of projectData.swirrResult?.plugs ?? []) {
+			if (p.included) set.add(plugMethod(p));
+		}
+		return [...set];
+	});
+
+	let showMethodCompare = $state(false);
+
+	const qcFlagSummary = $derived.by(() => {
+		const counts = new Map<ScalQcFlag, number>();
+		const mismatchIds: Array<{ id: string; method: ScalMethod }> = [];
+		for (const p of scopePlugs) {
+			if (p.in_group === false) continue;
+			const flags = plugQcFlags(p);
+			for (const f of flags) counts.set(f, (counts.get(f) ?? 0) + 1);
+			if (flags.includes('fluid_mismatch')) {
+				mismatchIds.push({
+					id: projectData.normalizeScalPlugId(p.plug_id, p.well, p.sample),
+					method: plugMethod(p)
+				});
+			}
+		}
+		return { counts: [...counts.entries()], mismatchIds };
+	});
+
+	/** Set the lab fluid pair that matches each mismatched plug's test method. */
+	function fixFluidMismatches() {
+		const next = { ...(projectData.swirrConfig.plugFluidOverrides ?? {}) };
+		for (const { id, method } of qcFlagSummary.mismatchIds) {
+			next[id] = method === 'micp' ? 'micp' : 'air_brine';
+		}
+		projectData.swirrConfig.plugFluidOverrides = next;
+		projectData.swirrManualRuleOverride = false;
+		projectData.shfManualFitOverride = false;
+		projectData.recomputeSwirrClientSide(true);
+		void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
+	}
+
+	/** Method x RT summary of included plugs, to compare Swirr between test methods. */
+	const methodComparison = $derived.by(() => {
+		type Row = { rt: number; method: ScalMethod; n: number; mean: number; min: number; max: number; maxPc: number };
+		const acc = new Map<string, { rt: number; method: ScalMethod; sw: number[]; pc: number[] }>();
+		for (const p of projectData.swirrResult?.plugs ?? []) {
+			if (!p.included || !Number.isFinite(p.extracted_swirr)) continue;
+			const m = plugMethod(p);
+			const rt = p.rt ?? 1;
+			const key = `${rt}|${m}`;
+			if (!acc.has(key)) acc.set(key, { rt, method: m, sw: [], pc: [] });
+			const g = acc.get(key)!;
+			g.sw.push(p.extracted_swirr);
+			if (Number.isFinite(p.max_pc)) g.pc.push(p.max_pc);
+		}
+		const rows: Row[] = [...acc.values()].map((g) => ({
+			rt: g.rt,
+			method: g.method,
+			n: g.sw.length,
+			mean: g.sw.reduce((a, b) => a + b, 0) / g.sw.length,
+			min: Math.min(...g.sw),
+			max: Math.max(...g.sw),
+			maxPc: g.pc.length ? g.pc.reduce((a, b) => a + b, 0) / g.pc.length : NaN
+		}));
+		const order: ScalMethod[] = ['micp', 'porous_plate', 'centrifuge', 'other'];
+		rows.sort((a, b) => a.rt - b.rt || order.indexOf(a.method) - order.indexOf(b.method));
+		// Spread of mean Swirr between methods within each RT
+		const spreadByRt = new Map<number, number>();
+		for (const r of rows) {
+			const same = rows.filter((x) => x.rt === r.rt);
+			if (same.length > 1) {
+				const means = same.map((x) => x.mean);
+				spreadByRt.set(r.rt, Math.max(...means) - Math.min(...means));
+			}
+		}
+		return { rows, spreadByRt };
+	});
 
 	// Per-RT & Global mean Swirr presets from SCAL plugs for quick Rel-Perm / SWOF initialization
 	const scalSwirrPresets = $derived.by(() => {
@@ -488,38 +675,15 @@
 			if (autoFit) {
 				projectData.swirrManualRuleOverride = false;
 			}
-			const cfg = projectData.swirrConfig;
+			const pid = workbench.projectId;
+			const token = projectData.beginSwirrRequest();
 			const res = await postJson<SwirrFitResult>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/swirr/fit`,
-				{
-					well_names:
-						projectData.selectedWellNames.length > 0
-							? projectData.selectedWellNames
-							: null,
-					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
-					min_depth: workbench.depthFilter?.min ?? null,
-					max_depth: workbench.depthFilter?.max ?? null,
-					extraction_mode: cfg.extractionMode,
-					pc_domain: cfg.pcDomain ?? 'lab',
-					reference_pc_psi: cfg.referencePcPsi,
-					equation_type: cfg.equationType,
-					fit_scope: cfg.fitScope,
-					swirr_min: cfg.swirrMin,
-					swirr_max: cfg.swirrMax,
-					excluded_plug_ids: cfg.excludedPlugIds,
-					plug_rt_overrides: cfg.plugRtOverrides,
-					plug_fluid_overrides: cfg.plugFluidOverrides,
-					rules: cfg.rules,
-					auto_fit: autoFit,
-					drt_method: projectData.drtMethod,
-					cutoffs: projectData.activeDrtCutoffs,
-					ift: projectData.shfParams.ift,
-					theta: projectData.shfParams.theta
-				}
+				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/swirr/fit`,
+				projectData.buildSwirrFitPayload(autoFit)
 			);
-			projectData.swirrConfig.rules = res.rules || {};
-			projectData.swirrResult = res;
-			projectData.recomputeSwirrClientSide(autoFit);
+			if (!projectData.isLatestSwirrRequest(token)) return; // superseded
+			if (res.rules) projectData.swirrConfig.rules = res.rules;
+			projectData.applySwirrFitResponse(res, pid, autoFit);
 			void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
 		} catch (e: any) {
 			projectData.error = e?.message || 'Swirr correlation fit failed';
@@ -534,38 +698,18 @@
 		projectData.isComputingMultiWell = true;
 		projectData.error = null;
 		try {
-			const cfg = projectData.swirrConfig;
+			const pid = workbench.projectId;
+			const autoFit = !projectData.swirrManualRuleOverride;
+			const token = projectData.beginSwirrRequest();
 			const fitRes = await postJson<SwirrFitResult>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/swirr/fit`,
-				{
-					well_names:
-						projectData.selectedWellNames.length > 0
-							? projectData.selectedWellNames
-							: null,
-					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
-					min_depth: workbench.depthFilter?.min ?? null,
-					max_depth: workbench.depthFilter?.max ?? null,
-					extraction_mode: cfg.extractionMode,
-					pc_domain: cfg.pcDomain ?? 'lab',
-					reference_pc_psi: cfg.referencePcPsi,
-					equation_type: cfg.equationType,
-					fit_scope: cfg.fitScope,
-					swirr_min: cfg.swirrMin,
-					swirr_max: cfg.swirrMax,
-					excluded_plug_ids: cfg.excludedPlugIds,
-					plug_rt_overrides: cfg.plugRtOverrides,
-					plug_fluid_overrides: cfg.plugFluidOverrides,
-					rules: cfg.rules,
-					auto_fit: !projectData.swirrManualRuleOverride,
-					drt_method: projectData.drtMethod,
-					cutoffs: projectData.activeDrtCutoffs,
-					ift: projectData.shfParams.ift,
-					theta: projectData.shfParams.theta
-				}
+				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/swirr/fit`,
+				projectData.buildSwirrFitPayload(autoFit)
 			);
-			projectData.swirrConfig.rules = fitRes.rules || {};
-			projectData.swirrResult = fitRes;
-			projectData.recomputeSwirrClientSide(!projectData.swirrManualRuleOverride);
+			if (!projectData.isLatestSwirrRequest(token)) return; // superseded
+			if (fitRes.rules) projectData.swirrConfig.rules = fitRes.rules;
+			// Client pipeline applies the method/cycle group, so the rules sent to /swirr/apply
+			// below are fitted on the selected group only.
+			projectData.applySwirrFitResponse(fitRes, pid, autoFit);
 
 			const applyRes = await postJson<SwirrApplyResult>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/swirr/apply`,
@@ -1212,7 +1356,7 @@
 				{@const activeShfFormula =
 					activeShfModel === 'leverett_j'
 						? isSwMode
-							? 'J = a · Sw^(-b)'
+							? 'J = a · ((Sw − Swr)/(1 − Swr))^(-b)'
 							: 'J = a · Swn^(-b)'
 						: SHF_MODEL_META[activeShfModel].formula}
 				<ParameterSection
@@ -1512,6 +1656,27 @@
 										</button>
 									{/each}
 								</div>
+								{#if (projectData.shfParams.jSatMode ?? 'swn') === 'swn'}
+									<label
+										class="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]"
+										title="Force per-RT J vs Swn curves not to cross. Off by default: J already divides Pc by sqrt(k/phi), so rock types are expected to overlap in J space. Sw-domain fits are ordered by their fitted Swr and never use this constraint."
+									>
+										<input
+											type="checkbox"
+											checked={!!projectData.shfParams.jNonCrossing}
+											onchange={(e) => {
+												projectData.shfParams.jNonCrossing = (
+													e.currentTarget as HTMLInputElement
+												).checked;
+												workbench.swirrCrossplotTab = 'scal-fit';
+												projectData.shfManualFitOverride = false;
+												projectData.recomputeScalFitsFromPlugs(true);
+											}}
+											class="h-3 w-3"
+										/>
+										<span>Non-crossing</span>
+									</label>
+								{/if}
 							{/if}
 							<button
 								type="button"
@@ -1531,6 +1696,7 @@
 					{@const rawPlugs = projectData.swirrResult?.plugs ?? []}
 					{@const allPlugs = rawPlugs.filter(
 						(p) =>
+							p.in_group !== false &&
 							projectData.isScalItemInActiveFilter(p.well, p.depth, p.zone) &&
 							(projectData.scalFilterRockType === 'all' ||
 								(p.rt ?? 1) === projectData.scalFilterRockType)
@@ -1593,6 +1759,195 @@
 									{/each}
 								</div>
 							</div>
+						</div>
+						{#if projectData.swirrLoadError}
+							<div
+								class="mb-1.5 flex items-center justify-between gap-2 rounded-xs bg-red-50 px-1.5 py-1 text-[9.5px] text-red-800"
+							>
+								<span>SCAL plug data failed to load: {projectData.swirrLoadError}</span>
+								<button
+									type="button"
+									class="shrink-0 font-semibold text-blue-700 hover:underline"
+									onclick={() => void projectData.ensureSwirrDataLoaded(true)}
+								>
+									Retry
+								</button>
+							</div>
+						{:else if projectData.swirrLoading && rawPlugs.length === 0}
+							<div class="mb-1.5 rounded-xs bg-slate-50 px-1.5 py-1 text-[9.5px] text-[var(--text-secondary)]">
+								Loading SCAL plugs from all project wells…
+							</div>
+						{/if}
+						<!-- Test method & cycle group filter. All plugs are loaded; the group is applied
+						     client-side to extraction, correlation fit and SHF points (instant, no refetch). -->
+						<div class="mb-1.5 flex flex-col gap-1 border-b border-[var(--border-hairline)] pb-1.5">
+							<div class="flex flex-wrap items-center gap-1">
+								<span
+									class="w-12 shrink-0 text-[9px] font-semibold text-[var(--text-secondary)]"
+									title="Restrict Swirr extraction, correlation fit and SHF calibration to these test methods"
+									>Method</span
+								>
+								<button
+									type="button"
+									onclick={() => projectData.setScalGroupFilter({ methods: [] })}
+									disabled={projectData.isComputingMultiWell}
+									class="rounded-xs border px-1.5 py-0.5 text-[9px] font-medium {activeMethods.length === 0
+										? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									All
+								</button>
+								{#each SCAL_METHOD_OPTIONS as opt (opt.key)}
+									{@const n = groupCounts.methods?.[opt.key] ?? 0}
+									{@const on = activeMethods.includes(opt.key)}
+									{#if n > 0 || on}
+										<button
+											type="button"
+											onclick={() => projectData.toggleScalMethod(opt.key)}
+											disabled={projectData.isComputingMultiWell}
+											title={on
+												? `Remove ${opt.label} from the analysis`
+												: activeMethods.length === 0
+													? `Analyse ${opt.label} plugs only`
+													: `Add ${opt.label} plugs to the analysis`}
+											class="rounded-xs border px-1.5 py-0.5 text-[9px] font-medium {on
+												? 'border-blue-500 bg-blue-50 font-semibold text-blue-900'
+												: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+										>
+											{opt.label} <span class="mono-num text-[8.5px] opacity-70">({n})</span>
+										</button>
+									{/if}
+								{/each}
+							</div>
+							<div class="flex flex-wrap items-center gap-1">
+								<span
+									class="w-12 shrink-0 text-[9px] font-semibold text-[var(--text-secondary)]"
+									title="Restrict Pc points to drainage and/or imbibition cycles. Unlabelled points count as drainage."
+									>Cycle</span
+								>
+								<button
+									type="button"
+									onclick={() => projectData.setScalGroupFilter({ cycles: [] })}
+									disabled={projectData.isComputingMultiWell}
+									class="rounded-xs border px-1.5 py-0.5 text-[9px] font-medium {activeCycles.length === 0
+										? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									All
+								</button>
+								{#each SCAL_CYCLE_OPTIONS as opt (opt.key)}
+									{@const n = groupCounts.cycles?.[opt.key] ?? 0}
+									{@const on = activeCycles.includes(opt.key)}
+									<button
+										type="button"
+										onclick={() => projectData.toggleScalCycle(opt.key)}
+										disabled={projectData.isComputingMultiWell || (n === 0 && !on)}
+										class="rounded-xs border px-1.5 py-0.5 text-[9px] font-medium disabled:opacity-40 {on
+											? 'border-blue-500 bg-blue-50 font-semibold text-blue-900'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+									>
+										{opt.label} <span class="mono-num text-[8.5px] opacity-70">({n})</span>
+									</button>
+								{/each}
+							</div>
+							{#if (activeMethods.length > 0 || activeCycles.length > 0) && groupDiag.n === 0 && scopePlugs.length > 0}
+								<div class="rounded-xs bg-red-50 px-1.5 py-0.5 text-[9px] text-red-800">
+									No plugs match this method/cycle selection ({scopePlugs.length} plugs loaded). Pick another group or click All.
+								</div>
+							{:else if groupDiag.n > 0 && groupDiag.nValid === 0}
+								<div class="rounded-xs bg-amber-50 px-1.5 py-0.5 text-[9px] text-amber-800">
+									None of the {groupDiag.n} selected plugs reaches the reference Pc of {projectData.swirrConfig.referencePcPsi} psi
+									(highest max Pc {fmtNum(groupDiag.maxPc, 1)} psi). Swirr is taken from the lowest Sw of each curve. Lower the
+									reference Pc or use "Interpolate @ Ref Pc" in section 1 for a like-for-like value.
+								</div>
+							{/if}
+							{#if activeCycles.length === 0 && (groupCounts.cycles?.imbibition ?? 0) > 0}
+								<div class="rounded-xs bg-amber-50 px-1.5 py-0.5 text-[9px] text-amber-800">
+									Drainage and imbibition points are pooled. Select Drainage for an initial-water (Swirr / SHF) fit.
+								</div>
+							{/if}
+							{#if pooledMethods.length > 1}
+								<div class="rounded-xs bg-amber-50 px-1.5 py-0.5 text-[9px] text-amber-800">
+									The fit pools {pooledMethods.length} test methods ({pooledMethods
+										.map((m) => METHOD_SHORT[m])
+										.join(', ')}). Their max Pc and end-point Swirr can differ; compare them below or filter by method.
+								</div>
+							{/if}
+							{#if qcFlagSummary.counts.length > 0}
+								<div class="flex flex-wrap items-center gap-1 text-[9px]">
+									<span class="font-semibold text-[var(--text-secondary)]">QC:</span>
+									{#each qcFlagSummary.counts as [flag, n] (flag)}
+										<span
+											class="rounded-xs px-1 {flag === 'fluid_mismatch'
+												? 'bg-red-50 text-red-700'
+												: 'bg-amber-50 text-amber-800'}"
+											title={SCAL_QC_FLAG_LABELS[flag]}
+										>
+											{flag.replaceAll('_', ' ')} ({n})
+										</span>
+									{/each}
+									{#if qcFlagSummary.mismatchIds.length > 0}
+										<button
+											type="button"
+											onclick={fixFluidMismatches}
+											disabled={projectData.isComputingMultiWell}
+											class="font-semibold text-blue-700 hover:underline"
+											title="Set MICP plugs to Hg–air and porous-plate / centrifuge plugs to air–brine"
+										>
+											Match fluid to method
+										</button>
+									{/if}
+								</div>
+							{/if}
+							{#if methodComparison.rows.length > 0}
+								<div>
+									<button
+										type="button"
+										onclick={() => (showMethodCompare = !showMethodCompare)}
+										class="text-[9px] font-medium text-blue-700 hover:underline"
+									>
+										{showMethodCompare ? '▾' : '▸'} Method comparison (Swirr by RT × method)
+									</button>
+									{#if showMethodCompare}
+										<table class="mt-0.5 w-full border-collapse text-left text-[9px]">
+											<thead class="bg-[var(--bg-surface)] text-[var(--text-secondary)]">
+												<tr class="border-b border-[var(--border-hairline)]">
+													<th class="px-1 font-semibold">RT</th>
+													<th class="px-1 font-semibold">Method</th>
+													<th class="px-1 text-right font-semibold">n</th>
+													<th class="px-1 text-right font-semibold" title="Mean extracted Swirr (v/v)">Swirr</th>
+													<th class="px-1 text-right font-semibold">Range</th>
+													<th class="px-1 text-right font-semibold" title="Mean max Pc in the active Pc domain (psi)">Max Pc</th>
+													<th class="px-1 text-right font-semibold" title="Spread of mean Swirr between methods within the RT">ΔSwirr</th>
+												</tr>
+											</thead>
+											<tbody>
+												{#each methodComparison.rows as r (`${r.rt}|${r.method}`)}
+													{@const spread = methodComparison.spreadByRt.get(r.rt)}
+													<tr class="border-b border-[var(--border-hairline)]">
+														<td class="px-1">
+															<span class="mr-0.5 inline-block h-1.5 w-1.5 rounded-full" style="background:{getRockTypeColor(r.rt)}"></span>{r.rt}
+														</td>
+														<td class="px-1">
+															<span class="rounded-xs px-1 text-[8.5px] font-semibold {METHOD_BADGE_CLASS[r.method]}">{METHOD_SHORT[r.method]}</span>
+														</td>
+														<td class="mono-num px-1 text-right">{r.n}</td>
+														<td class="mono-num px-1 text-right font-semibold">{fmtNum(r.mean, 3)}</td>
+														<td class="mono-num px-1 text-right">{fmtNum(r.min, 3)}–{fmtNum(r.max, 3)}</td>
+														<td class="mono-num px-1 text-right">{fmtNum(r.maxPc, 0)}</td>
+														<td class="mono-num px-1 text-right {spread != null && spread > 0.05 ? 'font-semibold text-amber-700' : ''}">
+															{spread != null ? fmtNum(spread, 3) : '—'}
+														</td>
+													</tr>
+												{/each}
+											</tbody>
+										</table>
+										<div class="mt-0.5 text-[8.5px] text-[var(--text-muted)]">
+											Included plugs only. ΔSwirr &gt; 0.05 is highlighted. Lower max Pc usually means a higher apparent Swirr.
+										</div>
+									{/if}
+								</div>
+							{/if}
 						</div>
 						<div class="flex flex-wrap items-center gap-1">
 							<button
@@ -1799,8 +2154,13 @@
 												<th class="px-1 font-semibold">Well</th>
 												<th
 													class="px-1 font-semibold"
+													title="Test method · cycle · max Pc reached (psi). ⚠ marks method-specific QC flags."
+													>Test</th
+												>
+												<th
+													class="px-1 font-semibold"
 													title="Laboratory fluid system used for Leverett-J and Reservoir Pc scaling"
-													>Method</th
+													>Fluid</th
 												>
 												<th
 													class="px-1 text-center font-semibold"
@@ -1845,6 +2205,8 @@
 														(o) => o.key === (plug.fluid_system ?? 'air_brine')
 													)?.shortLabel ?? 'Air–Brine'}
 												{@const rtColor = getRockTypeColor(activeRt)}
+												{@const pMethod = plugMethod(plug)}
+												{@const pFlags = plugQcFlags(plug)}
 												<tr
 													class="h-5 cursor-pointer transition-colors {isFocused
 														? 'bg-blue-50/90 font-semibold text-blue-950'
@@ -1890,6 +2252,27 @@
 														title="{plug.well} · {plugZone} @ {fmtNum(plug.depth, 1)}m"
 														>{plug.well}</td
 													>
+													<td
+														class="px-1 whitespace-nowrap"
+														title={[
+															`${SCAL_METHOD_OPTIONS.find((o) => o.key === pMethod)?.label ?? pMethod} · ${plug.cycle ?? 'drainage'} · max Pc ${fmtNum(plug.max_pc, 1)} psi · Sw@maxPc ${fmtNum(plug.sw_at_max_pc, 3)}`,
+															...pFlags.map((f) => `⚠ ${SCAL_QC_FLAG_LABELS[f]}`)
+														].join('\n')}
+													>
+														<span
+															class="rounded-xs px-0.5 text-[8px] font-semibold {METHOD_BADGE_CLASS[pMethod]}"
+															>{METHOD_SHORT[pMethod]}</span
+														>{#if plug.cycle && plug.cycle !== 'drainage'}<span
+																class="ml-0.5 text-[8px] font-semibold text-rose-700"
+																>{plug.cycle === 'imbibition' ? 'Imb' : 'Mix'}</span
+															>{/if}<span class="mono-num ml-0.5 text-[8.5px] text-[var(--text-muted)]"
+															>{fmtNum(plug.max_pc, 0)}</span
+														>{#if pFlags.length > 0}<span
+																class="ml-0.5 font-bold {pFlags.includes('fluid_mismatch')
+																	? 'text-red-600'
+																	: 'text-amber-600'}">⚠{pFlags.length > 1 ? pFlags.length : ''}</span
+															>{/if}
+													</td>
 													<td
 														class="px-0.5"
 														onclick={(e) => e.stopPropagation()}
@@ -2380,6 +2763,35 @@
 								</button>
 							{/each}
 						</div>
+						{#if krMethodCounts.size > 1 || projectData.relpermMethods.length > 0}
+							<div class="mb-1 flex flex-wrap items-center gap-1 text-[9px]">
+								<span
+									class="font-semibold text-[var(--text-secondary)]"
+									title="Kr test method used for the rock-type fit. Steady-state, unsteady-state (JBN) and centrifuge Kr differ in end points and curvature."
+									>Method</span
+								>
+								<button
+									type="button"
+									onclick={() => toggleKrMethod('all')}
+									class="rounded-xs border px-1.5 py-0.5 font-medium {projectData.relpermMethods.length === 0
+										? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									All
+								</button>
+								{#each [...krMethodCounts.entries()] as [m, n] (m)}
+									<button
+										type="button"
+										onclick={() => toggleKrMethod(m)}
+										class="rounded-xs border px-1.5 py-0.5 font-medium {projectData.relpermMethods.includes(m)
+											? 'border-blue-500 bg-blue-50 font-semibold text-blue-900'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+									>
+										{KR_METHOD_LABEL[m]} <span class="mono-num opacity-70">({n})</span>
+									</button>
+								{/each}
+							</div>
+						{/if}
 						<div class="flex items-center gap-1">
 							<select
 								bind:value={projectData.relpermEndpointStat}

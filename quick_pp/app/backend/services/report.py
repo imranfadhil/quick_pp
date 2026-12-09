@@ -6071,7 +6071,8 @@ def build_report_context(
 
                 def _fit_swirr(fit_obj: Dict[str, Any]) -> float:
                     if not used_swn_fits:
-                        return 0.0
+                        # Sw-domain fit: fitted Swr (0.0 for legacy fits without it)
+                        return float(fit_obj.get("swr") or 0.0)
                     return float(
                         fit_obj.get("swirr") or fit_obj.get("swirr_calc") or 0.0
                     )
@@ -6211,7 +6212,7 @@ def build_report_context(
                 fit_swirr_v = (
                     round(float(fit.get("swirr") or fit.get("swirr_calc") or 0.0), 3)
                     if used_swn_fits
-                    else 0.0
+                    else round(float(fit.get("swr") or 0.0), 3)
                 )
                 row = {
                     "rock_flag": rf_key,

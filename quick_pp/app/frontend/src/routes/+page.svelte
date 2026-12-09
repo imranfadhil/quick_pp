@@ -46,7 +46,11 @@
 		type MultiWellStep,
 		type SingleWellStep
 	} from '$lib/state/workbench.svelte';
-	import { projectData } from '$lib/state/projectData.svelte';
+	import {
+		projectData,
+		normalizeScalMethod,
+		SCAL_METHOD_LABEL
+	} from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { currentSelection, moduleParams, selectionKey } from '$lib/state/moduleParams.svelte';
 	import { projectParams, zoneSelectionKey } from '$lib/state/projectParams.svelte';
@@ -554,13 +558,14 @@
 					: null;
 				const rtFilter = projectData.scalFilterRockType;
 				const plugs = projectData.swirrResult.plugs.filter((p) => {
+					if (p.in_group === false) return false;
 					const zn = projectData.resolveScalSampleZone(p.well, p.depth, p.zone);
 					if (!projectData.isScalItemInActiveFilter(p.well, p.depth, zn)) return false;
 					if (rtFilter !== 'all' && (p.rt ?? 1) !== rtFilter) return false;
 					return true;
 				});
 				return {
-					title: `Multi-Well SCAL Plug Swirr Summary (Ref Pc=${projectData.swirrConfig.referencePcPsi} psi | n=${plugs.filter((p) => p.included).length}/${plugs.length} in filter — click row to spotlight)`,
+					title: `Multi-Well SCAL Plug Swirr Summary (Ref Pc=${projectData.swirrConfig.referencePcPsi} psi | Methods: ${(projectData.swirrConfig.methods ?? []).length ? (projectData.swirrConfig.methods ?? []).map((m) => SCAL_METHOD_LABEL[m]).join('+') : 'All'} | Cycles: ${(projectData.swirrConfig.cycles ?? []).length ? (projectData.swirrConfig.cycles ?? []).join('+') : 'All'} | n=${plugs.filter((p) => p.included).length}/${plugs.length} in filter — click row to spotlight)`,
 					columns: [
 						{ key: 'WELL', label: 'Well' },
 						{ key: 'SAMPLE', label: 'Sample' },
@@ -572,7 +577,10 @@
 						{ key: 'RQI', label: 'RQI', unit: 'μm', numeric: true, decimals: 3 },
 						{ key: 'FZI', label: 'FZI', unit: 'μm', numeric: true, decimals: 2 },
 						{ key: 'MAX_PC', label: 'Max Pc', unit: 'psi', numeric: true, decimals: 1 },
-						{ key: 'EXP_TYPE', label: 'Method' },
+						{ key: 'METHOD', label: 'Method' },
+						{ key: 'CYCLE', label: 'Cycle' },
+						{ key: 'EXP_TYPE', label: 'Raw Type' },
+						{ key: 'FLUID', label: 'Lab Fluid' },
 						{
 							key: 'SW_AT_MAX_PC',
 							label: 'Sw @ Max Pc',
@@ -601,7 +609,8 @@
 							numeric: true,
 							decimals: 3
 						},
-						{ key: 'STATUS', label: 'Status' }
+						{ key: 'STATUS', label: 'Status' },
+						{ key: 'QC_FLAGS', label: 'QC Flags' }
 					],
 					rows: plugs.map((p) => {
 						const pid = projectData.normalizeScalPlugId(p.plug_id, p.well, p.sample);
@@ -627,7 +636,10 @@
 										)
 									: null),
 							MAX_PC: p.max_pc,
+							METHOD: SCAL_METHOD_LABEL[p.method ?? normalizeScalMethod(p.experiment_type)],
+							CYCLE: p.cycle ?? 'drainage',
 							EXP_TYPE: (p.experiment_type || 'porous_plate').toUpperCase(),
+							FLUID: p.fluid_system ?? '',
 							SW_AT_MAX_PC: p.sw_at_max_pc,
 							EXTRACTED_SWIRR: p.extracted_swirr,
 							MODELED_SWIRR: p.modeled_swirr,
@@ -638,7 +650,8 @@
 									? 'Included'
 									: !p.valid_pc
 										? 'Low Pc (< Ref)'
-										: 'Excluded'
+										: 'Excluded',
+							QC_FLAGS: (p.qc_flags ?? []).join(', ')
 						};
 					})
 				};

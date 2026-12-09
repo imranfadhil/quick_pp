@@ -217,9 +217,23 @@ export function normalizedScalSaturation(sw: number, swirr: number): number {
 	return Math.min(0.99, Math.max(0.005, (sw - swirr) / Math.max(0.05, 1 - swirr)));
 }
 
+/**
+ * Swn without the [0.005, 0.99] clamp of `normalizedScalSaturation`. The clamp turns points whose
+ * Sw is at or below Swirr into flat plateaus, which shows up as artificial zero-slope tails (and
+ * exaggerated neighbouring slopes) in dSwn/dLog R. Only the denominator is guarded.
+ */
+export function unclampedScalSwn(sw: number, swirr: number): number {
+	return (sw - swirr) / Math.max(0.05, 1 - swirr);
+}
+
+/** Default pore-size class cutoffs (µm). Editable in the UI; these are conventions, not physics. */
+export const PORE_CLASS_DEFAULTS = { microMesoUm: 0.5, mesoMacroUm: 2 } as const;
+
 export interface PoreThroatPoint {
 	logRadius: number;
 	distribution: number;
+	/** Normalized saturation at this radius (input to the derivative). */
+	saturation: number;
 }
 
 /** Washburn radius and the same nonuniform finite differences as numpy.gradient. */
@@ -261,6 +275,150 @@ export function poreThroatDistribution(
 				((h2 - h1) / (h1 * h2)) * point.saturation +
 				(h1 / (h2 * (h1 + h2))) * next.saturation;
 		}
-		return { logRadius: point.logRadius, distribution: derivative };
+		return {
+			logRadius: point.logRadius,
+			distribution: derivative,
+			saturation: point.saturation
+		};
 	}).filter((point) => Number.isFinite(point.distribution));
+}
+
+export interface PoreThroatInterpolator {
+	minLogR: number;
+	maxLogR: number;
+	/** Interpolated Swn at logR (NaN outside the measured range). */
+	swnAt: (logR: number) => number;
+	/** dSwn/dLogR linearly interpolated between plotted points (NaN outside the measured range). */
+	densityAt: (logR: number) => number;
+	/** First logR where the interpolated Swn crosses `target`, or null if never bracketed. */
+	logRAtSwn: (target: number) => number | null;
+}
+
+/**
+ * Interpolators for one sample. `swnAt` / `logRAtSwn` use a monotone cubic (Fritsch-Carlson /
+ * PCHIP) interpolant of Swn against log10 radius, so R50 is not biased by noisy points.
+ * `densityAt` is linear between the plotted dSwn/dLogR points, so a mean built from it is the
+ * average of exactly the polylines that are drawn.
+ */
+export function buildPoreThroatInterpolator(
+	points: PoreThroatPoint[]
+): PoreThroatInterpolator | null {
+	const sorted = points
+		.filter((p) => Number.isFinite(p.logRadius) && Number.isFinite(p.saturation))
+		.map((p) => ({ x: p.logRadius, y: p.saturation, dens: p.distribution }))
+		.sort((a, b) => a.x - b.x)
+		.filter((p, i, arr) => i === 0 || p.x > arr[i - 1].x);
+	const n = sorted.length;
+	if (n < 2) return null;
+	const x = sorted.map((p) => p.x);
+	const y = sorted.map((p) => p.y);
+	const h: number[] = [];
+	const delta: number[] = [];
+	for (let i = 0; i < n - 1; i++) {
+		h.push(x[i + 1] - x[i]);
+		delta.push((y[i + 1] - y[i]) / h[i]);
+	}
+	const d = new Array<number>(n).fill(0);
+	if (n === 2) {
+		d[0] = delta[0];
+		d[1] = delta[0];
+	} else {
+		for (let i = 1; i < n - 1; i++) {
+			if (delta[i - 1] * delta[i] <= 0) {
+				d[i] = 0;
+			} else {
+				const w1 = 2 * h[i] + h[i - 1];
+				const w2 = h[i] + 2 * h[i - 1];
+				d[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
+			}
+		}
+		const endSlope = (h0: number, h1: number, d0: number, d1: number) => {
+			let s = ((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1);
+			if (Math.sign(s) !== Math.sign(d0)) s = 0;
+			else if (Math.sign(d0) !== Math.sign(d1) && Math.abs(s) > 3 * Math.abs(d0)) s = 3 * d0;
+			return s;
+		};
+		d[0] = endSlope(h[0], h[1], delta[0], delta[1]);
+		d[n - 1] = endSlope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3]);
+	}
+
+	const segmentAt = (t: number): number => {
+		let lo = 0;
+		let hi = n - 2;
+		while (lo < hi) {
+			const mid = (lo + hi + 1) >> 1;
+			if (x[mid] <= t) lo = mid;
+			else hi = mid - 1;
+		}
+		return lo;
+	};
+	const inRange = (t: number) => Number.isFinite(t) && t >= x[0] && t <= x[n - 1];
+	const swnAt = (t: number) => {
+		if (!inRange(t)) return NaN;
+		const i = segmentAt(t);
+		const s = (t - x[i]) / h[i];
+		const s2 = s * s;
+		const s3 = s2 * s;
+		return (
+			(2 * s3 - 3 * s2 + 1) * y[i] +
+			(s3 - 2 * s2 + s) * h[i] * d[i] +
+			(-2 * s3 + 3 * s2) * y[i + 1] +
+			(s3 - s2) * h[i] * d[i + 1]
+		);
+	};
+	const dens = sorted.map((p) => p.dens);
+	const densityAt = (t: number) => {
+		if (!inRange(t)) return NaN;
+		const i = segmentAt(t);
+		const s = (t - x[i]) / h[i];
+		return dens[i] + s * (dens[i + 1] - dens[i]);
+	};
+	const logRAtSwn = (target: number) => {
+		for (let i = 0; i < n - 1; i++) {
+			const a = y[i] - target;
+			const b = y[i + 1] - target;
+			if (a === 0) return x[i];
+			if (a * b > 0) continue;
+			let lo = x[i];
+			let hi = x[i + 1];
+			for (let k = 0; k < 50; k++) {
+				const mid = 0.5 * (lo + hi);
+				const v = swnAt(mid) - target;
+				if (v === 0) return mid;
+				if ((swnAt(lo) - target) * v < 0) hi = mid;
+				else lo = mid;
+			}
+			return 0.5 * (lo + hi);
+		}
+		return null;
+	};
+	return { minLogR: x[0], maxLogR: x[n - 1], swnAt, densityAt, logRAtSwn };
+}
+
+/** Mean and contributing-sample count of the interpolated density on a shared grid. */
+export function meanDensityOnGrid(
+	interpolators: PoreThroatInterpolator[],
+	grid: number[],
+	minSamples = Math.min(interpolators.length, Math.max(2, Math.ceil(interpolators.length / 2)))
+): { logR: number[]; mean: number[]; count: number[] } {
+	const logR: number[] = [];
+	const mean: number[] = [];
+	const count: number[] = [];
+	for (const g of grid) {
+		let sum = 0;
+		let c = 0;
+		for (const it of interpolators) {
+			const v = it.densityAt(g);
+			if (Number.isFinite(v)) {
+				sum += v;
+				c += 1;
+			}
+		}
+		if (c >= minSamples) {
+			logR.push(g);
+			mean.push(sum / c);
+			count.push(c);
+		}
+	}
+	return { logR, mean, count };
 }

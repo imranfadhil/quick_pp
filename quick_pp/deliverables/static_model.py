@@ -974,7 +974,9 @@ def build_shf_parameter_table(
                 default_sw_min,
             )
             if used_swn_fits
-            else 0.0
+            # Sw-domain fit: Sw = Swr + (1 - Swr) * (a / J)^(1/b) with the fitted Swr
+            # (0.0 for legacy fits without it). SW_MIN feeds validators, uncertainty and dynamic model.
+            else _safe_float(fit_d.get("swr"), 0.0)
         )
         rmse_val = _safe_float(fit_d.get("rmse"))
         is_calibrated = a_val is not None and b_val is not None
