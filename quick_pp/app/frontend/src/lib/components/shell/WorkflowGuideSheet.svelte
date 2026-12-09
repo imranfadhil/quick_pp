@@ -644,8 +644,8 @@
 						matrix-relative mineral endmembers (Sand-Silt-Clay, Single/Double-Mineral Carbonate
 						via N-D or linearized PEF U = PEF·ρ_b + separate-vug porosity PHI_VUG, Thomas-Stieber
 						thin beds, or selectable-log SLSQP multi-mineral inversion), repairs washouts via
-						Bad-Hole RHOB Reconstruction, applies coal/badhole-safe NPHI–RHOB HC correction,
-						and derives PHIT &amp; PHIE (default CPORE parity) with continuous RHO_FL and
+						Bad-Hole DTC / RHOB / NPHI / DTS Reconstruction, applies coal/badhole-safe NPHI–RHOB HC correction,
+						and derives PHIT &amp; PHIE (CPORE parity on the project-basis curve) with continuous RHO_FL and
 						reversible manual overrides.
 					</p>
 
@@ -804,7 +804,7 @@
 						the active model's native curve (SWT or SWE), and the Saturation Comparison plot
 						shows each model's native curve side by side. Both SWT and SWE are saved via HCPV
 						conservation (φ_t·(1−Swt) = φ_e·(1−Swe)) so Reservoir Summary, Volumetrics and
-						Reports can apply cutoffs on either the PHIE/SWE or PHIT/SWT pair.
+						Reports follow the project basis: PHIT/SWT by default, or PHIE/SWE.
 					</p>
 
 					<div class="grid grid-cols-2 gap-2 text-[10px]">
@@ -862,7 +862,7 @@
 							Core Equations
 						</div>
 						<div class="font-mono text-[11px] text-[var(--text-primary)]">
-							RES_FLAG = (Vsh ≤ Vsh_cut) ∧ (φ ≥ φ_cut) ∧ (k ≥ k_cut if enabled) &nbsp;[Effective PHIE/SWE default, or Total PHIT/SWT]<br />
+							RES_FLAG = (Vsh ≤ Vsh_cut) ∧ (φ ≥ φ_cut) ∧ (k ≥ k_cut if enabled) &nbsp;[Total PHIT/SWT default, or Effective PHIE/SWE]<br />
 							PAY_FLAG = RES_FLAG ∧ (Sw ≤ Sw_cut)<br />
 							H_net = ∑ PAY_FLAG_i · h_i, &nbsp;NTG = H_net / H_gross, &nbsp;φ_avg = ∑(φ · h) / H_net<br />
 							Sw,avg = ∑(Sw · φ · h) / ∑(φ · h), &nbsp;BVHC_avg = ∑(φ · (1 - Sw) · h) / H_net<br />
@@ -873,7 +873,7 @@
 					<div class="grid grid-cols-2 gap-2 text-[10px]">
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Inputs &amp; Cutoffs:</span> VCLAY/VSHALE,
-							PHIE/SWE (default) or PHIT/SWT, PERM_TRANS/PERM (optional k_min), PRMS 95% HCPV Sensitivity
+							PHIT/SWT (default) or PHIE/SWE, PERM_TRANS/PERM (optional k_min), PRMS 95% HCPV Sensitivity
 						</div>
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> RES_FLAG,
@@ -1262,8 +1262,8 @@
 					</div>
 
 					<p>
-						Partitions multi-well Core Plugs (CPORE, CPERM) or Calculated Logs (PHIE default /
-						PHIT, PERM) into discrete Petrophysical Rock Types (ROCK_FLAG: RT 1..K plus optional
+						Partitions multi-well Core Plugs (CPORE, CPERM) or Calculated Logs (project-basis
+						porosity, PERM) into discrete Petrophysical Rock Types (ROCK_FLAG: RT 1..K plus optional
 						RT 0 Non-Reservoir) using Amaefule FZI, Winland r35 pore-throat radius, Lucia
 						carbonate RFN, or Vshale DRT, with GMM/Modified Lorenz/K-Means cutoff discovery and
 						Geological Core Facies vs. DRT concordance QC (Spearman ρ, Weighted κ, NMI, Cramér's V).
@@ -1317,8 +1317,8 @@
 						Fits Global or Per-RT Power-Law, Semi-Log Exponential, or Multivariate
 						(VSHALE/SWIRR/DT) poro-perm regressions—or a Geostatistical Cloud Transform
 						(kernel/binned CCDF + 1D vertical variogram + p-field simulation emitting
-						PERM_CLOUD_P10/P50/P90)—on Core (CPORE, CPERM) or Calculated Logs (PHIE default /
-						PHIT, PERM) with core parity &amp; heterogeneity QC, propagating continuous
+						PERM_CLOUD_P10/P50/P90)—on Core (CPORE, CPERM) or Calculated Logs (project-basis
+						porosity, PERM) with core parity &amp; heterogeneity QC, propagating continuous
 						PERM_TRANS field-wide.
 					</p>
 
@@ -1369,7 +1369,7 @@
 						Models capillary equilibrium water saturation above global or per-zone FWL via
 						Reservoir-Rebased Leverett J (per-RT or Global Fit), Log-Calibrated Pseudo-J
 						(buoyancy Pc or IFT-free height formulation when SCAL is sparse), or Skelt-Harrison
-						using PERM_TRANS and PHIE/SWE (default) or PHIT/SWT, correlates zones and contacts
+						using PERM_TRANS and PHIT/SWT (default) or PHIE/SWE, correlates zones and contacts
 						on the Multi-Well Stick Plot, and reconciles against resistivity log saturation.
 					</p>
 
@@ -1511,6 +1511,31 @@
 					<p>
 						Crossplot Qv calibration and invaded-zone hydrocarbon correction require
 						per-well validation and are not supported in this module.
+					</p>
+				</section>
+			{/if}
+
+			<!-- MW CROSS-CUTTING: DELIVERABLES EXPORT -->
+			{#if matchesSearch('deliverables export static dynamic prms handover petrel eclipse cmg simulator swof satnum excel preflight uncertainty basis')}
+				<section
+					id="mw-standalone-deliverables"
+					class="space-y-2.5 rounded-sm border border-indigo-200 bg-indigo-50/30 p-3.5 shadow-2xs"
+				>
+					<h4 class="text-xs font-bold text-indigo-950">
+						Cross-Cutting: Deliverables Export (Top Bar)
+					</h4>
+					<p>
+						Builds Full Handover, Static Model, Dynamic Model, PRMS Resource Assessment,
+						Project Archive, or Interpretation-only packages. Static output covers clean and
+						blocked CPI logs, SHF tables, core calibration audit, and Petrel well heads and
+						tops. Dynamic output covers per-SATNUM ECLIPSE or CMG rock-fluid tables,
+						equilibration and contacts, k-phi and rock compressibility, and DST kh
+						reconciliation.
+					</p>
+					<p>
+						All profiles use the project porosity-saturation basis (PHIT/SWT by default) and
+						FIELD or METRIC units. Run Pre-Flight first to check the gate checks and the
+						resolved basis.
 					</p>
 				</section>
 			{/if}

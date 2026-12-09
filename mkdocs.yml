@@ -138,6 +138,9 @@ nav:
       - Porosity (porosity): api/porosity.md
       - Saturation & FWL Optimizer (saturation): api/saturation.md
       - Permeability (permeability): api/permeability.md
+      - DST Permeability Calibration (dst_calibration): api/dst_calibration.md
+      - Porosity–Saturation Basis (basis): api/basis.md
+      - Static & Dynamic Deliverables (deliverables): api/deliverables.md
       - Geostatistics & Cloud Transform (geostatistics): api/geostatistics.md
       - Rock & Fluid Typing (rock_type): api/rock_type.md
       - Source Rock & TOC (source_rock): api/source_rock.md

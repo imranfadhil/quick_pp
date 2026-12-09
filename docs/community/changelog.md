@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased
+- Changed the project default to the **Total (`PHIT`/`SWT`) basis**. The new `quick_pp.basis` contract is stored per project (`poro_sat_basis`), rejects cross-basis pairs, and drives rock typing, perm transforms, SHF, reservoir summary, volumetrics, reports and deliverables. This supersedes the `PHIE`/`SWE` default introduced in 0.3.9.
+- Added **Static / Dynamic / PRMS Deliverables export** (`quick_pp.deliverables`): Petrel, ECLIPSE and CMG rock-fluid and equilibration files, Excel workbooks, pre-flight gate checks and a petrophysical uncertainty matrix.
+- Added **Fault Block / Pressure System tops tags and project Fluids**, used as the single source for FPT and SHF hydraulic grouping, and per-system fluid properties in fluid density and Rw.
+- Added **Perf/DST $kh$ calibration** (`quick_pp.dst_calibration`), RCA $m$ / $n$ / drying method, and a measured **Rel-Perm** ancillary table feeding SCAL & Rel-Perm.
+- Added **Bad-hole `DTC`, `NPHI` and `DTS` reconstruction** alongside `RHOB`, and **GR / RT / `DTC` / `PEF` guards in coal flagging**.
+- Added **tie-point core depth shifting**, lag correlogram, and Nash-Sutcliffe / Lin's CCC core parity metrics.
+- Added `PHIT_CONSTRUCTED` as a selectable `PHIT` source for the multi-mineral model, and corrected logs (`NPHI_HC`, `RHOB_HC`, `RHOB_DEN_CORR`, `NPHI_NEU_CORR`) as RT classifier inputs.
+- Updated the workflow SSOT (`docs/workflows/*.md`, `ssot_reference.py`) and docstrings for the above.
 
 ## 0.3.9 (2026-12-03)
 - Added **Geostatistical Cloud Transform ($p$-Field Simulation), Global / Semi-Log / Multivariate Perm Transforms & Core Parity** (`quick_pp/geostatistics.py`, `quick_pp/core_analysis.py`, `MultiWellPermTransform.svelte`, `CrossplotCanvas.svelte`, `tests/test_geostatistics_cloud_transform.py`):
