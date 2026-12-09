@@ -19,8 +19,18 @@
 		PERM_PREDICTOR_SHORT_LABEL
 	} from '$lib/utils/permTransform';
 	import {
+		applyFluidTypingChrome,
+		buildFluidTypingMethodView,
+		fluidTypingNotes,
+		resolveFluidTypingView,
+		type FluidSampleClass
+	} from '$lib/utils/fluidTypingViews';
+	import {
 		crossplotLabel,
+		fluidTypingDensityEndpoints,
 		nphiRhobAxisRanges,
+		nphiRhobCrossover,
+		nphiRhobCrossoverLine,
 		resolveCrossplot,
 		type CrossplotId
 	} from '$lib/utils/crossplots';
@@ -395,7 +405,7 @@
 						isFlaggedTraceName(name)
 				)
 					? null
-					: 'No valid NPHI and RHOB samples in the current selection. Ensure porosity logs are loaded and saturation is run.';
+					: 'No valid samples for this fluid-typing view in the current selection. Ensure the required logs are loaded and saturation is run.';
 			case 'mud-gas':
 				return hasTrace(() => true)
 					? null
@@ -8173,6 +8183,63 @@
 
 			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 
+			// One classification per sample, shared by every fluid-typing view (colours = active method).
+			const classifyFluidSample = (idx: number): FluidSampleClass => {
+				const flag = classifySampleFlag(sampleFlags, idx);
+				if (flag === 'coal') return 'coal';
+				if (flag === 'badhole') return 'badhole';
+				const ftStr = String(fluidTypeArr[idx] ?? '');
+				if (gasFlag[idx] === 1 || ftStr === 'GAS') return 'gas';
+				if (oilFlag[idx] === 1 || ftStr === 'OIL') return 'oil';
+				if (uncFlag[idx] === 1 || ftStr === 'UNCONFIRMED') return 'unc';
+				// Only true reservoir rock with Sw > cutoff is Water Leg
+				const isRes =
+					typeof phitArr[idx] === 'number' &&
+					phitArr[idx] >= phitCutoff &&
+					(typeof vshArr[idx] !== 'number' || vshArr[idx] <= vshCutoff);
+				if (
+					ftStr === 'WATER' ||
+					(isRes && typeof swtArr[idx] === 'number' && swtArr[idx] > swPayCutoff)
+				) {
+					return 'water';
+				}
+				// All shales and non-reservoir rock are Non-Pay / Shale
+				return 'other';
+			};
+
+			const ftMethod = workbench.saturationParams.fluidTypingMethod;
+			const ftView = resolveFluidTypingView(workbench.fluidTypingView, ftMethod);
+			if (ftView === 'rho_hc' || ftView === 'sonic_vp_vs') {
+				const sp = workbench.saturationParams;
+				return buildFluidTypingMethodView({
+					view: ftView,
+					activeMethod: ftMethod,
+					indices,
+					curves: wellData.curves,
+					depthM: wellData.curves['DEPTH'] ?? wellData.curves['DEPT'],
+					toDisplayDepth: toDispDepth,
+					depthUnit: dUnit,
+					classify: classifyFluidSample,
+					gasCutoff: ftView === 'rho_hc' ? (sp.rhoHcCutoff ?? 0.4) : (sp.vpVsCutoff ?? 1.6),
+					// Classifier defaults (`rho_hc_oil_cutoff`, `vp_vs_oil_cutoff`); unused without the unconfirmed class.
+					oilCutoff: sp.allowUnconfirmed === false ? null : ftView === 'rho_hc' ? 0.55 : 1.7,
+					baseLayout
+				});
+			}
+
+			// Same matrix / fluid densities as the backend classifier (sent as fluid_typing_rho_ma/_fl).
+			const ftCrossoverGas = workbench.saturationParams.gasCrossoverCutoff ?? 0.04;
+			const ftCrossoverOil = 0.01; // classifier default `crossover_oil_cutoff`
+			const {
+				rhoMa: ftRhoMa,
+				rhoFl: ftRhoFl,
+				label: ftMatrixLabel
+			} = fluidTypingDensityEndpoints(workbench.lithoParams);
+			const crossoverText = (xs: number[], ys: number[]) =>
+				xs.map((x, i) => nphiRhobCrossover(x, ys[i], ftRhoMa, ftRhoFl).toFixed(3));
+			const crossoverHover = (name: string) =>
+				`${name}<br>NPHI: %{x:.3f} v/v<br>RHOB: %{y:.3f} g/cc<br>Δφ (Φ_D−Φ_N): %{text}<extra></extra>`;
+
 			const gasXs: number[] = [],
 				gasYs: number[] = [],
 				gasCustom: number[] = [];
@@ -8201,51 +8268,35 @@
 				const y = rhobArr[idx];
 				if (Number.isFinite(x) && Number.isFinite(y)) {
 					if (y < minRhob && y > 0.8) minRhob = y;
-					const flag = classifySampleFlag(sampleFlags, idx);
-					if (flag === 'coal') {
+					const cls = classifyFluidSample(idx);
+					if (cls === 'coal') {
 						coalXs.push(x);
 						coalYs.push(y);
 						coalCustom.push(idx);
-						continue;
-					}
-					if (flag === 'badhole') {
+					} else if (cls === 'badhole') {
 						badholeXs.push(x);
 						badholeYs.push(y);
 						badholeCustom.push(idx);
-						continue;
-					}
-					const ftStr = String(fluidTypeArr[idx] ?? '');
-					if (gasFlag[idx] === 1 || ftStr === 'GAS') {
+					} else if (cls === 'gas') {
 						gasXs.push(x);
 						gasYs.push(y);
 						gasCustom.push(idx);
-					} else if (oilFlag[idx] === 1 || ftStr === 'OIL') {
+					} else if (cls === 'oil') {
 						oilXs.push(x);
 						oilYs.push(y);
 						oilCustom.push(idx);
-					} else if (uncFlag[idx] === 1 || ftStr === 'UNCONFIRMED') {
+					} else if (cls === 'unc') {
 						uncXs.push(x);
 						uncYs.push(y);
 						uncCustom.push(idx);
+					} else if (cls === 'water') {
+						waterXs.push(x);
+						waterYs.push(y);
+						waterCustom.push(idx);
 					} else {
-						// Only true reservoir rock with Sw > cutoff is Water Leg
-						const isRes =
-							typeof phitArr[idx] === 'number' &&
-							phitArr[idx] >= phitCutoff &&
-							(typeof vshArr[idx] !== 'number' || vshArr[idx] <= vshCutoff);
-						if (
-							ftStr === 'WATER' ||
-							(isRes && typeof swtArr[idx] === 'number' && swtArr[idx] > swPayCutoff)
-						) {
-							waterXs.push(x);
-							waterYs.push(y);
-							waterCustom.push(idx);
-						} else {
-							// All shales and non-reservoir rock are Non-Pay / Shale
-							otherXs.push(x);
-							otherYs.push(y);
-							otherCustom.push(idx);
-						}
+						otherXs.push(x);
+						otherYs.push(y);
+						otherCustom.push(idx);
 					}
 				}
 			}
@@ -8258,9 +8309,9 @@
 					x: gasXs,
 					y: gasYs,
 					customdata: gasCustom,
+					text: crossoverText(gasXs, gasYs),
 					marker: { size: 6.5, color: '#ef4444', symbol: 'circle', opacity: 0.9 },
-					hovertemplate:
-						'Gas Pay<br>NPHI: %{x:.3f} v/v<br>RHOB: %{y:.3f} g/cc<extra></extra>'
+					hovertemplate: crossoverHover('Gas Pay')
 				});
 			}
 			if (oilXs.length > 0) {
@@ -8271,9 +8322,9 @@
 					x: oilXs,
 					y: oilYs,
 					customdata: oilCustom,
+					text: crossoverText(oilXs, oilYs),
 					marker: { size: 6.0, color: '#16a34a', symbol: 'circle', opacity: 0.9 },
-					hovertemplate:
-						'Oil Pay<br>NPHI: %{x:.3f} v/v<br>RHOB: %{y:.3f} g/cc<extra></extra>'
+					hovertemplate: crossoverHover('Oil Pay')
 				});
 			}
 			if (uncXs.length > 0) {
@@ -8284,9 +8335,9 @@
 					x: uncXs,
 					y: uncYs,
 					customdata: uncCustom,
+					text: crossoverText(uncXs, uncYs),
 					marker: { size: 6.0, color: '#f59e0b', symbol: 'diamond', opacity: 0.9 },
-					hovertemplate:
-						'Unconfirmed HC<br>NPHI: %{x:.3f} v/v<br>RHOB: %{y:.3f} g/cc<extra></extra>'
+					hovertemplate: crossoverHover('Unconfirmed HC')
 				});
 			}
 			if (waterXs.length > 0) {
@@ -8297,9 +8348,9 @@
 					x: waterXs,
 					y: waterYs,
 					customdata: waterCustom,
+					text: crossoverText(waterXs, waterYs),
 					marker: { size: 5.5, color: '#2563eb', symbol: 'circle', opacity: 0.8 },
-					hovertemplate:
-						'Water Leg<br>NPHI: %{x:.3f} v/v<br>RHOB: %{y:.3f} g/cc<extra></extra>'
+					hovertemplate: crossoverHover('Water Leg')
 				});
 			}
 			if (otherXs.length > 0) {
@@ -8310,9 +8361,9 @@
 					x: otherXs,
 					y: otherYs,
 					customdata: otherCustom,
+					text: crossoverText(otherXs, otherYs),
 					marker: { size: 4.5, color: '#94a3b8', opacity: 0.5, symbol: 'circle' },
-					hovertemplate:
-						'Non-Pay<br>NPHI: %{x:.3f} v/v<br>RHOB: %{y:.3f} g/cc<extra></extra>'
+					hovertemplate: crossoverHover('Non-Pay')
 				});
 			}
 			if (coalXs.length > 0) {
@@ -8336,28 +8387,73 @@
 				);
 			}
 
-			// Clean Sandstone Reference Matrix Line (rho_ma = 2.65, rho_fl = 1.0)
-			const refNphi = [-0.05, 1.0];
-			const refRhob = refNphi.map((p) => 2.65 - p * (2.65 - 1.0));
+			// Zero-crossover reference line (Φ_D = Φ_N) from the active matrix / fluid densities.
+			const zeroLine = nphiRhobCrossoverLine(ftRhoMa, ftRhoFl, 0);
 			traces.push({
 				type: 'scatter',
-				mode: 'lines+markers+text',
-				name: 'Sandstone Matrix Line',
-				x: refNphi,
-				y: refRhob,
-				text: ['', 'Fluid'],
-				textposition: 'top center',
-				textfont: { family: 'Inter', size: 10, color: '#0F172A' },
+				mode: 'lines',
+				name: `${ftMatrixLabel} (ρma ${ftRhoMa.toFixed(2)})`,
+				x: zeroLine.x,
+				y: zeroLine.y,
 				line: { color: '#64748b', width: 1.5, dash: 'dash' },
-				marker: {
-					size: [0, 8],
-					color: ['#64748b', '#2563EB'],
-					symbol: 'diamond',
-					line: { color: '#FFFFFF', width: 1.2 }
-				}
+				hoverinfo: 'skip'
 			});
 
+			// Crossover decision boundaries (what the neutron-density method would apply).
+			{
+				const gasLine = nphiRhobCrossoverLine(ftRhoMa, ftRhoFl, ftCrossoverGas);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `Gas: Δφ ≥ ${ftCrossoverGas.toFixed(2)}`,
+					x: gasLine.x,
+					y: gasLine.y,
+					line: { color: '#ef4444', width: 1.2, dash: 'dot' },
+					hoverinfo: 'skip'
+				});
+				if (workbench.saturationParams.allowUnconfirmed !== false) {
+					const oilLine = nphiRhobCrossoverLine(ftRhoMa, ftRhoFl, ftCrossoverOil);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `Oil: Δφ ≤ ${ftCrossoverOil.toFixed(2)}`,
+						x: oilLine.x,
+						y: oilLine.y,
+						line: { color: '#16a34a', width: 1.2, dash: 'dot' },
+						hoverinfo: 'skip'
+					});
+				}
+			}
+
 			const lp = workbench.lithoParams;
+			traces.push({
+				type: 'scatter',
+				mode: 'markers+text',
+				name: 'Fluid Point',
+				x: [lp.fluidNphi],
+				y: [lp.fluidRhob],
+				text: ['Fluid'],
+				textposition: 'top center',
+				textfont: { family: 'Inter', size: 10, color: '#0F172A' },
+				marker: {
+					size: 8,
+					color: '#2563EB',
+					symbol: 'diamond',
+					line: { color: '#FFFFFF', width: 1.2 }
+				},
+				showlegend: false,
+				hoverinfo: 'skip'
+			});
+
+			// Neutron-density crossover discriminates gas only. Say so, and flag empty classifications.
+			applyFluidTypingChrome(
+				baseLayout,
+				fluidTypingNotes({
+					view: 'neutron_density',
+					activeMethod: ftMethod,
+					hcPointCount: gasXs.length + oilXs.length + uncXs.length
+				})
+			);
 			const { xRange, yRange } = nphiRhobAxisRanges({
 				fluidNphi: lp.fluidNphi,
 				fluidRhob: lp.fluidRhob,
@@ -12356,6 +12452,47 @@
 			void workbench.saturationParams.bqvPinnedIndices;
 			void wellData.tops;
 			void depthDisplay.unit;
+		} else if (mode === 'fluid-typing') {
+			touchSampleFlagDeps();
+			for (const c of [
+				'NPHI',
+				'RHOB',
+				'DTC',
+				'DTS',
+				'RHO_HC',
+				'GAS_FLAG',
+				'OIL_FLAG',
+				'UNC_FLAG',
+				'FLUID_TYPE',
+				'SWT',
+				'SWE',
+				'PHIT',
+				'PHIE',
+				'VSHALE',
+				'VCLAY',
+				'DEPT',
+				'DEPTH'
+			]) {
+				void wellData.curves[c];
+			}
+			void workbench.fluidTypingView;
+			void workbench.saturationParams.method;
+			void workbench.saturationParams.fluidTypingMethod;
+			void workbench.saturationParams.gasCrossoverCutoff;
+			void workbench.saturationParams.rhoHcCutoff;
+			void workbench.saturationParams.vpVsCutoff;
+			void workbench.saturationParams.allowUnconfirmed;
+			void workbench.saturationParams.phitCutoff;
+			void workbench.saturationParams.vshCutoff;
+			void workbench.saturationParams.swPayCutoff;
+			void workbench.lithoParams.model;
+			void workbench.lithoParams.carbonateModel;
+			void workbench.lithoParams.carbonateType;
+			void workbench.lithoParams.drySandRhob;
+			void workbench.lithoParams.dryCalcRhob;
+			void workbench.lithoParams.dryDoloRhob;
+			void workbench.lithoParams.fluidNphi;
+			void workbench.lithoParams.fluidRhob;
 		} else if (mode === 'pickett') {
 			touchSampleFlagDeps();
 			void pickettView;
@@ -13154,6 +13291,46 @@
 						</button>
 					{/each}
 				</div>
+			</div>
+		{/if}
+
+		{#if effectiveMode === 'fluid-typing'}
+			{@const ftActive = workbench.saturationParams.fluidTypingMethod}
+			{@const ftShown = resolveFluidTypingView(workbench.fluidTypingView, ftActive)}
+			{@const hasRhoHc = (wellData.curves['RHO_HC']?.length ?? 0) > 0}
+			{@const hasSonic =
+				(wellData.curves['DTC']?.length ?? 0) > 0 && (wellData.curves['DTS']?.length ?? 0) > 0}
+			<div class="flex items-center gap-1">
+				<span class="text-[10px] text-[var(--text-muted)]">View:</span>
+				<div
+					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					title="View only. The classification method is set in the Saturation inspector."
+				>
+					{#each [['neutron_density', 'ΦN–ρb', 'Neutron-density crossover (gas indicator)', true], ['rho_hc', 'ρ_hc', 'Apparent hydrocarbon density vs depth', hasRhoHc], ['sonic_vp_vs', 'Vp/Vs', 'Dipole sonic Vp/Vs vs depth (needs DTC and DTS)', hasSonic]] as [vKey, vLbl, vTip, vOk]}
+						<button
+							type="button"
+							disabled={!vOk}
+							title={vOk
+								? `${vTip}${ftActive === vKey ? ' · active classification method' : ''}`
+								: `${vTip} · curves not available`}
+							onclick={() => (workbench.fluidTypingView = vKey as any)}
+							class="h-5 px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors border-r border-[var(--border-hairline)] last:border-r-0 disabled:cursor-not-allowed disabled:opacity-40 {ftShown ===
+							vKey
+								? 'bg-blue-600 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{vLbl}{ftActive === vKey ? ' ●' : ''}
+						</button>
+					{/each}
+				</div>
+				<button
+					type="button"
+					title="Open the Haworth mud-gas ratio plot"
+					onclick={() => workbench.selectCrossplotView('mud-gas')}
+					class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium whitespace-nowrap text-[var(--text-secondary)] hover:bg-slate-100"
+				>
+					Mud Gas{ftActive === 'mud_gas' ? ' ●' : ''} ↗
+				</button>
 			</div>
 		{/if}
 

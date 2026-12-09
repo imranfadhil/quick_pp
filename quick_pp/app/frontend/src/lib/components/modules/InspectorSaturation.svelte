@@ -19,6 +19,7 @@
 	import { workbench, type FluidSwtOverride } from '$lib/state/workbench.svelte';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
 	import { satCurvesForMethod } from '$lib/utils/satBasis';
+	import { fluidTypingDensityEndpoints } from '$lib/utils/crossplots';
 	import {
 		calculateWaterLegCalibration,
 		resolveDepthToMeters
@@ -543,6 +544,8 @@
 						zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
 						fluid_typing_method: sp.fluidTypingMethod,
 						gas_crossover_cutoff: sp.gasCrossoverCutoff,
+						fluid_typing_rho_ma: fluidTypingDensityEndpoints(workbench.lithoParams).rhoMa,
+						fluid_typing_rho_fl: fluidTypingDensityEndpoints(workbench.lithoParams).rhoFl,
 						rho_hc_cutoff: sp.rhoHcCutoff,
 						vp_vs_cutoff: sp.vpVsCutoff,
 						mud_gas_min_total: sp.mudGasMinTotal ?? 0,

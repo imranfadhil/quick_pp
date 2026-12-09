@@ -3934,6 +3934,18 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         0.04,
         description="Neutron-density crossover cutoff (Delta_Phi = Phi_D - Phi_N) for gas identification",
     )
+    fluid_typing_rho_ma: Optional[float] = Field(
+        None,
+        ge=1.5,
+        le=3.5,
+        description="Matrix density (g/cc) for fluid typing (crossover and apparent HC density). Defaults to 2.65 when omitted.",
+    )
+    fluid_typing_rho_fl: Optional[float] = Field(
+        None,
+        ge=0.5,
+        le=1.5,
+        description="Fluid-point density (g/cc) for the neutron-density crossover. Defaults to 1.0 when omitted.",
+    )
     rho_hc_cutoff: float = Field(
         0.40,
         description="Apparent hydrocarbon density cutoff (g/cc) below which fluid is gas",
@@ -12685,6 +12697,12 @@ def workspace_saturation(
             rho_hc_cutoff=float(req.rho_hc_cutoff),
             vp_vs_cutoff=float(req.vp_vs_cutoff),
             min_total_gas=float(req.mud_gas_min_total),
+            rho_ma=float(req.fluid_typing_rho_ma)
+            if req.fluid_typing_rho_ma is not None
+            else 2.65,
+            rho_fl=float(req.fluid_typing_rho_fl)
+            if req.fluid_typing_rho_fl is not None
+            else 1.0,
             allow_unconfirmed=bool(req.allow_unconfirmed),
             enforce_segregation=bool(req.enforce_fluid_segregation),
             sw_col="SWT",

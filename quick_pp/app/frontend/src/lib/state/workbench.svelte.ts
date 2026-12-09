@@ -1024,6 +1024,12 @@ class WorkbenchState {
 	}
 	crossplotTemplateOverride = $state<CrossplotId | 'auto'>('auto');
 
+	/**
+	 * Fluid Typing crossplot view. View-only: it never changes the classification method
+	 * (`saturationParams.fluidTypingMethod`). 'auto' follows the active method.
+	 */
+	fluidTypingView = $state<'auto' | 'neutron_density' | 'rho_hc' | 'sonic_vp_vs'>('auto');
+
 	/** Curve focused by the 'enhanced-vs-raw' crossplot; null shows every enhanced curve. */
 	enhanceCompareCurve = $state<string | null>(null);
 

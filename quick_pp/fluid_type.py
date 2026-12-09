@@ -886,6 +886,7 @@ def classify_fluid_types(
     vp_vs_oil_cutoff: float = 1.70,
     rho_ma: float = 2.65,
     rho_w: float = 1.05,
+    rho_fl: float = 1.0,
     allow_unconfirmed: bool = True,
     enforce_segregation: bool = True,
     sw_col: str = "SWT",
@@ -939,6 +940,8 @@ def classify_fluid_types(
         vp_vs_oil_cutoff (float): Vp/Vs ratio threshold for oil. Defaults to 1.70.
         rho_ma (float): Matrix density in g/cc for rho_hc computation. Defaults to 2.65.
         rho_w (float): Formation water density in g/cc. Defaults to 1.05.
+        rho_fl (float): Fluid-point density in g/cc for the neutron-density crossover,
+            Phi_D = (rho_ma - rhob) / (rho_ma - rho_fl). Defaults to 1.0.
         allow_unconfirmed (bool): Cater for unconfirmed fluid types in ambiguous transition buffers. Defaults to True.
         enforce_segregation (bool): Enforce gas above oil physically. Defaults to True.
         sw_col (str): Column name for water saturation. Defaults to 'SWT'.
@@ -1084,8 +1087,7 @@ def classify_fluid_types(
 
     if norm_method == "neutron_density":
         # Density porosity: Phi_D = (rho_ma - rhob) / (rho_ma - rho_fl)
-        rho_fl = 1.0
-        phid = (float(rho_ma) - rhob) / (float(rho_ma) - rho_fl)
+        phid = (float(rho_ma) - rhob) / (float(rho_ma) - float(rho_fl))
         delta_phi = phid - nphi
         valid_nd = is_hc & delta_phi.notna()
         is_gas = valid_nd & (delta_phi >= float(crossover_cutoff))

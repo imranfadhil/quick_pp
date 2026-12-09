@@ -367,3 +367,54 @@ export function nphiRhobAxisRanges(opts: NphiRhobAxisRangeOptions = {}): {
 		yRange: [maxRhob, yMin]
 	};
 }
+
+export interface FluidTypingMatrixSource {
+	model?: string;
+	carbonateType?: string;
+	carbonateModel?: string;
+	drySandRhob?: number;
+	dryCalcRhob?: number;
+	dryDoloRhob?: number;
+	fluidRhob?: number;
+}
+
+/**
+ * Matrix and fluid densities used for the neutron-density crossover (Phi_D = Phi_N reference).
+ * The same values are sent to the backend classifier so the plot and the classification agree.
+ */
+export function fluidTypingDensityEndpoints(lp: FluidTypingMatrixSource): {
+	rhoMa: number;
+	rhoFl: number;
+	label: string;
+} {
+	const fin = (v: number | undefined, d: number) =>
+		typeof v === 'number' && Number.isFinite(v) ? v : d;
+	const rhoFl = fin(lp.fluidRhob, 1.0);
+	if (lp.model === 'carbonate') {
+		const dolo = lp.carbonateModel === 'single' && lp.carbonateType === 'dolostone';
+		return dolo
+			? { rhoMa: fin(lp.dryDoloRhob, 2.87), rhoFl, label: 'Dolomite' }
+			: { rhoMa: fin(lp.dryCalcRhob, 2.71), rhoFl, label: 'Limestone' };
+	}
+	return { rhoMa: fin(lp.drySandRhob, 2.65), rhoFl, label: 'Sandstone' };
+}
+
+/**
+ * Points of the line Phi_D - Phi_N = offset in NPHI-RHOB space, where
+ * Phi_D = (rhoMa - RHOB) / (rhoMa - rhoFl). Offset 0 is the no-crossover line; a positive
+ * offset is the gas side (neutron reads lower than density porosity).
+ */
+export function nphiRhobCrossoverLine(
+	rhoMa: number,
+	rhoFl: number,
+	offset = 0,
+	nphiRange: [number, number] = [-0.05, 1.0]
+): { x: number[]; y: number[] } {
+	const x = [nphiRange[0], nphiRange[1]];
+	return { x, y: x.map((p) => rhoMa - (p + offset) * (rhoMa - rhoFl)) };
+}
+
+/** Density-neutron porosity crossover (Phi_D - Phi_N) for one sample. */
+export function nphiRhobCrossover(nphi: number, rhob: number, rhoMa: number, rhoFl: number): number {
+	return (rhoMa - rhob) / (rhoMa - rhoFl) - nphi;
+}
