@@ -91,7 +91,7 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 		id: 'temp-pressure',
 		label: 'Temperature & Pressure Profile',
 		single: {
-			group: 'Step 1 · Well & Ancillary',
+			group: 'Fluids & Pressure',
 			steps: ['ancillary', 'qaqc', 'litho-poro']
 		}
 	},
@@ -189,7 +189,7 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	{
 		id: 'pickett',
 		label: 'Pickett / Hingle Plot (Rt vs Φ)',
-		single: { group: 'Step 5 · Saturation', steps: ['saturation', 'toc'] }
+		single: { group: 'Step 5 · Saturation', steps: ['saturation'] }
 	},
 	{
 		id: 'bqv',

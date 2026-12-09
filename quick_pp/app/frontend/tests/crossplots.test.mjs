@@ -183,3 +183,150 @@ test('nphiRhobAxisRanges always includes (1.0, 1.0) with padding and honors cust
 	assert.equal(custom.yRange[0], 3.0);
 	assert.ok(Math.abs(custom.yRange[1] - 0.7) < 1e-9);
 });
+
+// ---- Crossplot families -------------------------------------------------------------------
+
+import {
+	FAMILIES,
+	VIEW_META,
+	crossplotAvailability,
+	crossplotFamilyGroups,
+	familyOf,
+	familyViews,
+	resolveFamilyView
+} from '../src/lib/utils/crossplotFamilies.ts';
+
+test('every available view belongs to exactly one family per scope', () => {
+	for (const scope of ['single-well', 'multi-well']) {
+		for (const plot of CROSSPLOTS) {
+			if (!isCrossplotAvailable(plot.id, scope)) continue;
+			const owners = FAMILIES.filter(
+				(family) => family.scope === scope && family.views.includes(plot.id)
+			);
+			assert.equal(owners.length, 1, `${scope} ${plot.id}`);
+			assert.equal(familyOf(plot.id, scope), owners[0].id);
+		}
+	}
+	assert.equal(familyOf('env-corr-qc', 'multi-well'), null);
+});
+
+test('every family view is available in the family scope', () => {
+	for (const family of FAMILIES) {
+		for (const view of family.views) {
+			assert.ok(isCrossplotAvailable(view, family.scope), `${family.id} ${view}`);
+		}
+	}
+});
+
+test('every view has a short label of at most 12 characters and a description', () => {
+	for (const plot of CROSSPLOTS) {
+		const meta = VIEW_META[plot.id];
+		assert.ok(meta, plot.id);
+		assert.ok(meta.shortLabel.length > 0 && meta.shortLabel.length <= 12, plot.id);
+		assert.ok(meta.description.length > 0, plot.id);
+		assert.ok(['lasso', 'highlight', 'none'].includes(meta.brush), plot.id);
+	}
+});
+
+test('family groups list each family once and only current families under Current step', () => {
+	for (const [scope, steps] of [
+		['single-well', singleSteps],
+		['multi-well', multiSteps]
+	]) {
+		for (const step of steps) {
+			const context = { scope, step };
+			const groups = crossplotFamilyGroups(context);
+			const ids = groups.flatMap((group) => group.families.map((family) => family.id));
+			assert.equal(new Set(ids).size, ids.length, `${scope} ${step}`);
+			assert.deepEqual(
+				ids.toSorted(),
+				FAMILIES.filter((family) => family.scope === scope)
+					.map((family) => family.id)
+					.toSorted(),
+				`${scope} ${step}`
+			);
+			const current = groups.find((group) => group.label === 'Current step');
+			for (const family of current?.families ?? []) {
+				assert.ok(family.currentViews.length > 0, `${scope} ${step} ${family.id}`);
+			}
+			for (const group of groups.filter((item) => item.label !== 'Current step')) {
+				for (const family of group.families) {
+					assert.equal(family.currentViews.length, 0, `${scope} ${step} ${family.id}`);
+				}
+			}
+			const auto = resolveCrossplot(context, 'auto');
+			if (auto !== null) {
+				assert.ok(current?.families[0].views.includes(auto), `${scope} ${step} auto first`);
+			}
+		}
+	}
+});
+
+test('Auto resolution is unchanged and lands inside its family', () => {
+	const expected = {
+		'single-well:qaqc': 'histogram',
+		'single-well:litho-poro': 'nphi-rhob',
+		'single-well:perm': 'phi-k',
+		'single-well:saturation': 'sw-comparison',
+		'single-well:scal': 'core-qc',
+		'multi-well:perm-transform': 'perm-parity',
+		'multi-well:rock-typing': 'phi-k'
+	};
+	for (const [key, view] of Object.entries(expected)) {
+		const [scope, step] = key.split(':');
+		const context = { scope, step };
+		assert.equal(resolveCrossplot(context, 'auto'), view, key);
+		const family = familyOf(view, scope);
+		assert.equal(resolveFamilyView(context, family), view, key);
+	}
+});
+
+test('resolveFamilyView prefers the remembered view and falls back when it is unavailable', () => {
+	const context = { scope: 'single-well', step: 'litho-poro' };
+	const last = { 'single-well:lithology-id': 'mn-plot' };
+	assert.equal(resolveFamilyView(context, 'lithology-id', last), 'mn-plot');
+	assert.equal(
+		resolveFamilyView(context, 'lithology-id', last, (view) => view !== 'mn-plot'),
+		'nphi-rhob'
+	);
+	assert.equal(
+		resolveFamilyView(context, 'lithology-id', {}, (view) => view === 'th-k'),
+		'th-k'
+	);
+	// Nothing available: still returns a member of the family.
+	assert.ok(familyViews('lithology-id').includes(resolveFamilyView(context, 'lithology-id', {}, () => false)));
+	// Family without an Auto view for the step uses the first view.
+	assert.equal(resolveFamilyView({ scope: 'single-well', step: 'qaqc' }, 'saturation-diagnostics'), 'pickett');
+	// Remembered view from another family is ignored.
+	assert.equal(
+		resolveFamilyView(context, 'lithology-id', { 'single-well:lithology-id': 'vsh-qc' }),
+		'nphi-rhob'
+	);
+});
+
+test('crossplotAvailability reports unmet requirements by name', () => {
+	const none = { curves: new Set(), flags: {} };
+	assert.deepEqual(crossplotAvailability('rhob-pef', { curves: new Set(['RHOB']), flags: {} }), {
+		available: false,
+		missing: ['PEF']
+	});
+	assert.deepEqual(
+		crossplotAvailability('rhob-pef', { curves: new Set(['RHOB', 'PEF']), flags: {} }),
+		{ available: true, missing: [] }
+	);
+	assert.deepEqual(crossplotAvailability('core-qc', none), {
+		available: false,
+		missing: ['Core data']
+	});
+	assert.equal(crossplotAvailability('core-qc', { curves: new Set(), flags: { core: true } }).available, true);
+	assert.deepEqual(crossplotAvailability('mud-gas', none).missing, ['Mud gas peaks']);
+	assert.deepEqual(crossplotAvailability('mn-plot', none).missing, ['RHOB', 'NPHI', 'DTC']);
+	// Views without requirements are always available.
+	assert.deepEqual(crossplotAvailability('histogram', none), { available: true, missing: [] });
+});
+
+test('Pickett is no longer a current plot for the TOC step', () => {
+	const pickett = CROSSPLOTS.find((plot) => plot.id === 'pickett');
+	assert.deepEqual(pickett.single.steps, ['saturation']);
+	assert.ok(isCrossplotAvailable('pickett', 'single-well'));
+});

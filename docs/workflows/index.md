@@ -68,7 +68,39 @@ flowchart TD
 
 The tables below define the 1-to-1 correspondence between the SvelteKit workbench UI (`WorkflowStepper.svelte`), backend modules, and technical documentation anchors.
 
-The right-pane crossplot selector shows only plots supported by the active single- or multi-well space. Plots relevant to the current step appear first; other plots are grouped by workflow step or standalone module. Auto follows the current step, or shows an empty state when that step has no recommended crossplot. A manual selection remains active across steps in the same space; switching spaces resets it to Auto if the plot is unavailable there. Relevant plots remain listed even when their input data is not yet available.
+The right-pane crossplot selector lists plot **families**, not individual plots. A family groups related plots, called **views**, and a segmented control next to the dropdown switches between the views of the selected family. Only families supported by the active single- or multi-well space are listed. Families relevant to the current step appear first, ordered by relevance; the rest are grouped by workflow step or standalone module.
+
+- **Auto** follows the current step and shows the family and view the step recommends, or an empty state when the step has no recommended crossplot.
+- **Persistence.** A manual selection remains active across steps in the same space, and each family remembers its last view for the session. Switching spaces resets the selection to Auto if the plot is unavailable there. A remembered view that has become unavailable falls back to the first available view of the family.
+- **Disabled views.** A view whose inputs are missing is greyed out in the segmented control, and its tooltip names the missing input, for example "Requires PEF". A family with no usable view stays in the dropdown with the reason. Inspector shortcuts can still open such a view, which then shows its own empty state.
+- **Brushing.** Lasso or box select on a scatter view selects log samples. The selection is kept when you switch views, highlighted on every view that supports it, and highlighted as depth intervals on the log tracks. Clear it with **Clear Selection** or Escape. Brushing is a single-well feature.
+
+| Family (single-well) | Views |
+|---|---|
+| Lithology ID | NPHI-RHOB, RHOB-PEF, M-N, Th-K, PEF-K, PEF-Th/K, Grain density |
+| Shale & Clay | Vsh calibration, Thomas-Stieber |
+| Correction QC | Env correction, Badhole reconstruction, HC correction, Enhanced vs raw, Depth alignment |
+| Method Comparison | Porosity methods, Permeability methods, Sw composite |
+| Saturation Diagnostics | Pickett / Hingle, BQv, Water-leg m, Fluid typing |
+| Core QC | Core QC, Porosity vs permeability |
+| Fluids & Pressure | Temperature & Pressure, Mud gas, SHF |
+| Data Exploration | Histogram, Log vs depth |
+| Source Rock (TOC) | TOC tracks |
+
+| Family (multi-well) | Views |
+|---|---|
+| Rock Typing & Perm Transform | Porosity vs permeability, Core parity |
+| Saturation Height | SHF |
+| SCAL & Rel-Perm | Swirr & Pc fit, Rel-Perm |
+| Multi-Well QAQC | Distribution |
+
+Brushing support per view (single-well). **Lasso** views accept a lasso or box selection and highlight it. **Highlight** views show the selection but cannot create one. **None** views ignore the selection, show a note while one exists, and keep it.
+
+| Support | Views |
+|---|---|
+| Lasso | NPHI-RHOB, RHOB-PEF, M-N, Th-K, PEF-K, PEF-Th/K, Vsh calibration, Thomas-Stieber, Pickett / Hingle, BQv, Water-leg m, Fluid typing, Porosity vs permeability |
+| Highlight | Core QC, Sw composite, Log vs depth, Temperature & Pressure, Env correction, HC correction |
+| None | Grain density, Porosity methods, Permeability methods, Badhole reconstruction, Depth alignment, Enhanced vs raw, Mud gas, SHF, Histogram, TOC tracks, and every multi-well view |
 
 ### Single-Well Space
 

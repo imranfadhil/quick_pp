@@ -19,11 +19,21 @@
 		PERM_PREDICTOR_SHORT_LABEL
 	} from '$lib/utils/permTransform';
 	import {
-		crossplotGroups,
 		crossplotLabel,
 		nphiRhobAxisRanges,
-		resolveCrossplot
+		resolveCrossplot,
+		type CrossplotId
 	} from '$lib/utils/crossplots';
+	import {
+		brushSupportFor,
+		crossplotAvailability,
+		crossplotFamilyGroups,
+		familyDefinition,
+		familyOf,
+		type FamilyId
+	} from '$lib/utils/crossplotFamilies';
+	import { buildAvailabilityInputs } from '$lib/state/crossplotInputs';
+	import CrossplotViewToggle from './CrossplotViewToggle.svelte';
 	import {
 		BADHOLE_MARKER,
 		COAL_MARKER,
@@ -235,7 +245,48 @@
 			projectData.rockTypingPlotView === 'explain'
 	);
 	let autoMode = $derived(resolveCrossplot(workbench.crossplotContext, 'auto'));
-	let plotGroups = $derived(crossplotGroups(workbench.crossplotContext));
+	let plotGroups = $derived(crossplotFamilyGroups(workbench.crossplotContext));
+	let availabilityInputs = $derived(buildAvailabilityInputs());
+	let selectedFamilyValue = $derived(
+		workbench.crossplotTemplateOverride === 'auto' ? 'auto' : (workbench.effectiveFamily ?? 'auto')
+	);
+
+	function viewAvailable(id: CrossplotId) {
+		return crossplotAvailability(id, availabilityInputs).available;
+	}
+
+	/** Why a family has no usable view, or null when at least one view is available. */
+	function familyUnavailableReason(views: readonly CrossplotId[]): string | null {
+		const results = views.map((view) => crossplotAvailability(view, availabilityInputs));
+		if (results.some((result) => result.available)) return null;
+		return Array.from(new Set(results.flatMap((result) => result.missing))).join(', ');
+	}
+
+	function onFamilyChange(event: Event) {
+		const value = (event.currentTarget as HTMLSelectElement).value;
+		if (value === 'auto') workbench.crossplotTemplateOverride = 'auto';
+		else workbench.selectCrossplotFamily(value as FamilyId, viewAvailable);
+	}
+
+	/** Whether the active view shows and accepts brushing (see `VIEW_META.brush`). */
+	let brushSupport = $derived(
+		effectiveMode ? brushSupportFor(effectiveMode, workbench.scope) : 'none'
+	);
+
+	function onPaneKeydown(event: KeyboardEvent) {
+		if (event.key !== 'Escape' || workbench.brushedDepthIndices.size === 0) return;
+		const target = event.target as HTMLElement | null;
+		if (target && ['INPUT', 'SELECT', 'TEXTAREA'].includes(target.tagName)) return;
+		workbench.setBrushedIndices([]);
+	}
+
+	let autoLabel = $derived.by(() => {
+		if (!autoMode) return 'No recommended plot';
+		const family = familyOf(autoMode, workbench.scope);
+		return family
+			? `${familyDefinition(family).label} · ${plotLabel(autoMode)}`
+			: plotLabel(autoMode);
+	});
 	let spectralNote = $derived.by(() => {
 		if (effectiveMode !== 'th-k' && effectiveMode !== 'pef-k' && effectiveMode !== 'pef-th-k')
 			return null;
@@ -12517,6 +12568,23 @@
 				(mode === 'vsh-qc' && workbench.vshQcView !== 'gr-fit');
 			if (depthPlot && !layout.uirevision) {
 				layout.uirevision = `${mode}-${workbench.projectId}-${workbench.wellId}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}-${workbench.coreQcView}-${workbench.corePoroCurve}-${workbench.vshQcView}`;
+			} else if (
+				!layout.uirevision &&
+				mode &&
+				workbench.scope === 'single-well' &&
+				brushSupportFor(mode, 'single-well') === 'lasso'
+			) {
+				// Scatter views rebuild on every brush change; a stable revision key keeps the
+				// user's zoom, pan and lasso/select tool across those rebuilds.
+				// The axis type and title are part of the key, so zoom resets when an axis changes meaning.
+				const axisSignature = ['xaxis', 'yaxis']
+					.map((axisName) => {
+						const axis = layout[axisName];
+						const title = typeof axis?.title === 'string' ? axis.title : (axis?.title?.text ?? '');
+						return `${axis?.type ?? ''}:${title}`;
+					})
+					.join('|');
+				layout.uirevision = `${mode}-xy-${workbench.projectId}-${workbench.wellId}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}-${axisSignature}`;
 			}
 			const visibleLegendTraces = traces.filter(
 				(t: any) => t.showlegend !== false && t.name
@@ -12606,7 +12674,7 @@
 						}
 						if (selectedScalPts.size > 0) {
 							projectData.setSelectedScalPoints(Array.from(selectedScalPts));
-						} else if (selected.size > 0) {
+						} else if (selected.size > 0 && brushSupport !== 'none') {
 							workbench.setBrushedIndices(Array.from(selected));
 						}
 					});
@@ -13012,28 +13080,40 @@
 	});
 </script>
 
-<div class="flex h-full w-full flex-col bg-[var(--bg-surface)] select-none">
+<!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_static_element_interactions -->
+<div
+	tabindex="-1"
+	onkeydown={onPaneKeydown}
+	class="flex h-full w-full flex-col bg-[var(--bg-surface)] outline-none select-none"
+>
 	<!-- Crossplot Header Bar -->
 	<div
 		class="flex min-h-7 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px]"
 	>
-		<div class="flex items-center gap-1.5">
+		<div class="flex min-w-0 max-w-full items-center gap-1.5">
 			<span class="font-semibold text-[var(--text-primary)]">Crossplot:</span>
 			<select
-				bind:value={workbench.crossplotTemplateOverride}
+				value={selectedFamilyValue}
+				onchange={onFamilyChange}
 				class="h-5 max-w-[195px] truncate rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[11px] font-medium text-[var(--text-primary)] focus:outline-none"
 			>
-				<option value="auto"
-					>Auto — {autoMode ? plotLabel(autoMode) : 'No recommended plot'}</option
-				>
+				<option value="auto">Auto — {autoLabel}</option>
 				{#each plotGroups as group (group.label)}
 					<optgroup label={group.label}>
-						{#each group.plots as plot (plot.id)}
-							<option value={plot.id}>{plotLabel(plot.id)}</option>
+						{#each group.families as family (family.id)}
+							{@const reason = familyUnavailableReason(family.views)}
+							<option
+								value={family.id}
+								disabled={reason !== null && selectedFamilyValue !== family.id}
+								title={reason ? `Requires ${reason}` : undefined}
+							>
+								{family.label}{reason ? ` (requires ${reason})` : ''}
+							</option>
 						{/each}
 					</optgroup>
 				{/each}
 			</select>
+			<CrossplotViewToggle />
 		</div>
 
 		{#if effectiveMode === 'grain-density'}
@@ -15163,6 +15243,11 @@
 					depthDisplay.unit
 				)})
 			</span>
+			{#if brushSupport === 'none'}
+				<span class="text-[10px] font-medium text-amber-700">
+					Brushing is not shown on this view. The selection is kept.
+				</span>
+			{/if}
 			<div class="flex items-center gap-2">
 				{#if workbench.scope === 'single-well'}
 					<label

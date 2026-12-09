@@ -60,6 +60,12 @@
 	import { gammaLabel } from '$lib/utils/lithology';
 	import { buildTempPressurePlot } from '$lib/utils/tempPressureProfile';
 
+	// Remember the chosen view per family, including views set directly by inspector buttons.
+	$effect(() => {
+		const selected = workbench.crossplotTemplateOverride;
+		if (selected !== 'auto') workbench.rememberCrossplotView(selected);
+	});
+
 	$effect(() => {
 		const selected = workbench.crossplotTemplateOverride;
 		if (selected !== 'auto' && !isCrossplotAvailable(selected, workbench.scope)) {

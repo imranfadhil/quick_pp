@@ -1,4 +1,10 @@
 import { resolveCrossplot, type CrossplotContext, type CrossplotId } from '../utils/crossplots';
+import {
+	familyOf,
+	lastViewKey,
+	resolveFamilyView,
+	type FamilyId
+} from '../utils/crossplotFamilies';
 import type { EnvQcTrackFilter, EnvQcViewMode } from '../utils/envCorrQc';
 import type { HcQcImpactTrack, HcQcSummaryTab, HcQcViewMode } from '../utils/hcCorrQc';
 import type { RhobReconQcImpactTrack, RhobReconQcViewMode } from '../utils/rhobReconQc';
@@ -1083,6 +1089,43 @@ class WorkbenchState {
 
 	get effectiveCrossplot(): CrossplotId | null {
 		return resolveCrossplot(this.crossplotContext, this.crossplotTemplateOverride);
+	}
+
+	/**
+	 * Last view chosen per crossplot family, keyed `${scope}:${family}`. Recorded by
+	 * `rememberCrossplotView` whenever `crossplotTemplateOverride` holds a concrete view, so
+	 * inspector buttons that set the override directly also update it.
+	 */
+	crossplotLastView = $state<Record<string, CrossplotId>>({});
+
+	/** Family of the view currently shown, or null when nothing is shown. */
+	get effectiveFamily(): FamilyId | null {
+		const view = this.effectiveCrossplot;
+		return view ? familyOf(view, this.scope) : null;
+	}
+
+	/** Record `view` as the remembered view of its family in the active scope. */
+	rememberCrossplotView(view: CrossplotId) {
+		const family = familyOf(view, this.scope);
+		if (family) this.crossplotLastView[lastViewKey(this.scope, family)] = view;
+	}
+
+	/** Show a family, on its remembered view when one is available. */
+	selectCrossplotFamily(family: FamilyId, isAvailable?: (view: CrossplotId) => boolean) {
+		const view = resolveFamilyView(
+			this.crossplotContext,
+			family,
+			this.crossplotLastView,
+			isAvailable
+		);
+		this.crossplotTemplateOverride = view;
+		this.rememberCrossplotView(view);
+	}
+
+	/** Show a specific view (a segment of the family toggle). */
+	selectCrossplotView(view: CrossplotId) {
+		this.crossplotTemplateOverride = view;
+		this.rememberCrossplotView(view);
 	}
 
 	/** Shared backend payload flags for non-destructive upstream log conditioning / bypass toggles. */
