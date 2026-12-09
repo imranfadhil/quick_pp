@@ -2296,6 +2296,8 @@
 			statusMsg = 'Saved ✓';
 			if (activeTab === 'scal' || activeTab === 'core') {
 				projectData.shfResult = null;
+				projectData.scalFitResult = null;
+				projectData.swirrResultProjectId = null;
 			}
 			void projectData.refreshSummary(workbench.projectId);
 			wellData.lastSavedMessage =

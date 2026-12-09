@@ -439,7 +439,7 @@
 			projectData.shfParams.jSatMode = 'sw';
 		} else {
 			if (projectData.swirrResult) {
-				projectData.recomputeScalFitsFromPlugs(true);
+				projectData.recomputeScalFitsFromPlugs(!projectData.shfManualFitOverride);
 			}
 		}
 	}
@@ -610,6 +610,15 @@
 					use_fluid_typing: sp.useFluidTyping ?? true,
 					swirr_source: sp.swirrSource ?? 'lab_min',
 					swirr_config: projectData.swirrConfig,
+					fluid_lab_overrides:
+						Object.keys(projectData.scalFluidLabOverrides).length > 0
+							? Object.fromEntries(
+									Object.entries(projectData.scalFluidLabOverrides).map(([k, v]) => [
+										k,
+										{ ift_lab: v!.iftLab, theta_lab: v!.thetaLab }
+									])
+								)
+							: null,
 					fits: customFits,
 					save: false
 				}
@@ -637,6 +646,20 @@
 				pseudo_j_data: data.pseudo_j_data ?? null,
 				...data.data
 			};
+			if ((data.calibration_source ?? calSource) !== 'pseudo_j') {
+				projectData.scalFitResult = {
+					model: data.model ?? effModel,
+					fit_scope: data.fit_scope ?? fitScope,
+					j_sat_mode: data.j_sat_mode ?? jSatMode,
+					fits: mergedFits,
+					fits_swn: data.fits_swn ?? (jSatMode === 'swn' ? mergedFits : undefined),
+					fits_sw: data.fits_sw ?? (jSatMode === 'sw' ? mergedFits : undefined),
+					swirr_by_rt: data.swirr_by_rt,
+					fit_qc: data.fit_qc,
+					fit_warnings: data.fit_warnings ?? [],
+					scal_data: data.scal_data
+				};
+			}
 			projectData.shfSavedFits = {
 				model: data.model ?? effModel,
 				calibration_source: data.calibration_source ?? calSource,
@@ -2345,6 +2368,13 @@
 									>
 									<th class="px-1.5 text-right font-semibold">a</th>
 									<th class="px-1.5 text-right font-semibold">b</th>
+									{#if !isPseudoJ && activeModel === 'leverett_j' && isSwMode}
+										<th
+											class="px-1.5 text-right font-semibold"
+											title="Fitted residual water saturation Swr in J = a · ((Sw − Swr)/(1 − Swr))^(-b)"
+											>Swr</th
+										>
+									{/if}
 									{#if activeModel === 'skelt_harrison'}
 										<th class="px-1.5 text-right font-semibold">c</th>
 										<th class="px-1.5 text-right font-semibold">d</th>
@@ -2421,6 +2451,18 @@
 												{fmtNum(fit.b, 3)}
 											{/if}
 										</td>
+										{#if !isPseudoJ && activeModel === 'leverett_j' && isSwMode}
+											<td
+												class="mono-num px-1.5 text-right text-[10px] font-medium text-[var(--text-primary)]"
+												title={fit.swr_fixed
+													? `Swr fixed at prior (${fmtNum(fit.swr ?? 0, 3)})`
+													: Number.isFinite(fit.swr_lo) && Number.isFinite(fit.swr_hi)
+														? `95% range: ${fmtNum(fit.swr_lo, 3)}–${fmtNum(fit.swr_hi, 3)}`
+														: 'Residual water saturation Swr'}
+											>
+												{fmtNum(fit.swr ?? 0, 3)}
+											</td>
+										{/if}
 										{#if activeModel === 'skelt_harrison'}
 											<td
 												class="mono-num px-1.5 text-right text-[10px] font-medium text-[var(--text-primary)]"

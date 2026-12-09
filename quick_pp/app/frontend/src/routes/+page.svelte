@@ -458,14 +458,21 @@
 				};
 			}
 
+			const activeScalGridResult =
+				workbench.multiWellStep === 'swirr-corr'
+					? (projectData.scalFitResult ??
+						(projectData.shfResult?.calibration_source !== 'pseudo_j'
+							? projectData.shfResult
+							: null))
+					: projectData.shfResult;
 			if (
 				workbench.scope === 'multi-well' &&
 				((workbench.multiWellStep === 'swirr-corr' &&
 					workbench.swirrCrossplotTab === 'scal-fit') ||
 					workbench.multiWellStep === 'shf') &&
-				projectData.shfResult?.scal_data?.pc?.length
+				activeScalGridResult?.scal_data?.pc?.length
 			) {
-				const scal = projectData.shfResult.scal_data;
+				const scal = activeScalGridResult.scal_data;
 				const plugMeta = new Map<string, { depth: number; zone: string }>();
 				for (const p of projectData.swirrResult?.plugs ?? []) {
 					const pid = projectData.normalizeScalPlugId(p.plug_id, p.well, p.sample);

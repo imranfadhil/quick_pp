@@ -1073,6 +1073,132 @@ class ProjectDataState {
 
 	volumetricResult = $state.raw<MultiWellVolumetricResult | null>(null);
 
+	/**
+	 * Real lab SCAL J / Pc fit state computed from `swirrResult.plugs`. Always populated when SCAL
+	 * plugs are loaded, even if Step 5 SHF is currently set to `calibrationSource = 'pseudo_j'`.
+	 */
+	scalFitResult = $state.raw<{
+		model?: 'leverett_j' | 'skelt_harrison' | 'cuddy';
+		fit_scope?: 'global' | 'per_rt';
+		j_sat_mode?: 'swn' | 'sw';
+		fits: Record<
+			string,
+			{
+				a: number;
+				b: number;
+				c?: number;
+				d?: number;
+				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
+				r2?: number;
+				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
+				swr?: number;
+				swr_lo?: number;
+				swr_hi?: number;
+				swr_prior?: number | null;
+				swr_resolved?: boolean;
+				swr_fixed?: boolean;
+				n_plugs?: number;
+			}
+		>;
+		fits_swn?: Record<
+			string,
+			{
+				a: number;
+				b: number;
+				c?: number;
+				d?: number;
+				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
+				r2?: number;
+				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
+			}
+		>;
+		fits_sw?: Record<
+			string,
+			{
+				a: number;
+				b: number;
+				c?: number;
+				d?: number;
+				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
+				r2?: number;
+				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
+				swr?: number;
+				swr_lo?: number;
+				swr_hi?: number;
+				swr_prior?: number | null;
+				swr_resolved?: boolean;
+				swr_fixed?: boolean;
+				n_plugs?: number;
+			}
+		>;
+		swirr_by_rt?: Record<string, number>;
+		fit_qc?: Record<
+			string,
+			{
+				label: string;
+				count: number;
+				n_plugs: number;
+				swirr: number | null;
+				sqrt_k_phi: number | null;
+				j_entry: number;
+				pd_extrapolated: number | null;
+				band: {
+					grid: number[];
+					lo: number[];
+					hi: number[];
+					a_p05: number;
+					a_p95: number;
+					b_p05: number;
+					b_p95: number;
+					n_clusters: number;
+					n_boot: number;
+				} | null;
+				methods: Record<
+					string,
+					{ n: number; median_ln_resid: number; mad_ln_resid: number }
+				>;
+				ordering_forced: boolean;
+				a_free?: number | null;
+				b_free?: number | null;
+			}
+		>;
+		fit_warnings?: string[];
+		scal_data?: {
+			pc: number[];
+			pc_lab?: number[];
+			sw: number[];
+			swn: number[];
+			swirr_calc?: number[];
+			j: number[];
+			j_height?: number[];
+			h: number[];
+			bvw: number[];
+			phit: number[];
+			perm: number[];
+			rock_flags: number[];
+			well_names: string[];
+			samples: string[];
+			depths?: number[];
+			zones?: string[];
+			point_ids?: string[];
+			plug_ids?: string[];
+			fluid_systems?: string[];
+			excluded?: boolean[];
+		};
+	} | null>(null);
+
 	shfResult = $state.raw<{
 		model?: 'leverett_j' | 'skelt_harrison' | 'cuddy';
 		calibration_source?: 'scal' | 'pseudo_j';
@@ -2136,6 +2262,7 @@ class ProjectDataState {
 		this.swirrResult = null;
 		this.swirrResultProjectId = null;
 		this.swirrApplyResult = null;
+		this.scalFitResult = null;
 		workbench.scalResult = null;
 		this.focusedScalPlugId = null;
 		this.selectedScalPointIds = [];
@@ -2242,6 +2369,7 @@ class ProjectDataState {
 		this.shfOptParams.solvePerZone = false;
 		this.shfOptParams.iterativePseudoJ = false;
 		this.shfResult = null;
+		this.scalFitResult = null;
 		this.shfOptResult = null;
 		this.shfSavedFits = null;
 		if (workbench.projectId) {
@@ -2930,71 +3058,115 @@ class ProjectDataState {
 	}
 
 	setShfJSatMode(mode: 'swn' | 'sw') {
-		if (this.shfParams.jSatMode === mode && this.shfResult?.j_sat_mode === mode) return;
+		const isPseudoJ = this.shfParams.calibrationSource === 'pseudo_j';
+		const scalAlreadySynced = !this.scalFitResult || this.scalFitResult.j_sat_mode === mode;
+		const shfAlreadySynced = !this.shfResult || this.shfResult.j_sat_mode === mode;
+		if (this.shfParams.jSatMode === mode && scalAlreadySynced && shfAlreadySynced) return;
 		this.shfParams.jSatMode = mode;
-		const sr = this.shfResult;
-		if (!sr || (sr.model ?? this.shfParams.model) !== 'leverett_j') return;
+
+		if (!this.scalFitResult && this.swirrResult?.plugs?.length) {
+			this.recomputeScalFitsFromPlugs(true);
+			return;
+		}
 
 		// Legacy Sw-domain fits without a fitted Swr are pinned at Swr = 0 and are refitted.
 		const hasSwr = (f?: Record<string, { swr?: number }>) =>
 			!!f && Object.values(f).some((v) => typeof v?.swr === 'number');
-		let nextFits =
-			mode === 'sw'
-				? sr.fits_sw && Object.keys(sr.fits_sw).length > 0 && hasSwr(sr.fits_sw)
-					? sr.fits_sw
-					: null
-				: sr.fits_swn && Object.keys(sr.fits_swn).length > 0
-					? sr.fits_swn
-					: null;
 
-		if (!nextFits && sr.scal_data && Array.isArray(sr.scal_data.j)) {
-			const jArr = sr.scal_data.j || [];
-			const rawRfArr = sr.scal_data.rock_flags || [];
-			const isGlobal = (this.shfParams.fitScope ?? sr.fit_scope ?? 'per_rt') === 'global';
-			const rfArr = isGlobal ? rawRfArr.map(() => 1) : rawRfArr;
-			const exclArr = sr.scal_data.excluded;
-			const computed: Record<string, any> =
+		const switchResultMode = <
+			T extends {
+				model?: string;
+				fit_scope?: 'global' | 'per_rt';
+				j_sat_mode?: 'swn' | 'sw';
+				fits: Record<string, any>;
+				fits_swn?: Record<string, any>;
+				fits_sw?: Record<string, any>;
+				scal_data?: any;
+			}
+		>(
+			sr: T,
+			allowRefitFromScal: boolean
+		): T | null => {
+			if ((sr.model ?? this.shfParams.model) !== 'leverett_j') return null;
+			let nextFits =
 				mode === 'sw'
-					? this.fitSwDomainJWithSwr(
-							sr.scal_data.sw || [],
-							jArr,
-							sr.scal_data.swn,
-							rfArr,
-							exclArr,
-							sr.scal_data.plug_ids,
-							this.scalSwirrPriorByRt(sr.scal_data.swirr_calc, rfArr, exclArr)
-						)
-					: this.fitNonCrossingPowerLawByRf(
-							sr.scal_data.swn || [],
-							jArr,
-							rfArr,
-							exclArr,
-							!isGlobal && !!this.shfParams.jNonCrossing,
-							true
+					? sr.fits_sw &&
+						Object.keys(sr.fits_sw).length > 0 &&
+						(!allowRefitFromScal || hasSwr(sr.fits_sw))
+						? sr.fits_sw
+						: null
+					: sr.fits_swn && Object.keys(sr.fits_swn).length > 0
+						? sr.fits_swn
+						: null;
+
+			if (!nextFits && allowRefitFromScal && sr.scal_data && Array.isArray(sr.scal_data.j)) {
+				const jArr = sr.scal_data.j || [];
+				const rawRfArr = sr.scal_data.rock_flags || [];
+				const isGlobal = (this.shfParams.fitScope ?? sr.fit_scope ?? 'per_rt') === 'global';
+				const rfArr = isGlobal ? rawRfArr.map(() => 1) : rawRfArr;
+				const exclArr = sr.scal_data.excluded;
+				const computed: Record<string, any> =
+					mode === 'sw'
+						? this.fitSwDomainJWithSwr(
+								sr.scal_data.sw || [],
+								jArr,
+								sr.scal_data.swn,
+								rfArr,
+								exclArr,
+								sr.scal_data.plug_ids,
+								this.scalSwirrPriorByRt(sr.scal_data.swirr_calc, rfArr, exclArr)
+							)
+						: this.fitNonCrossingPowerLawByRf(
+								sr.scal_data.swn || [],
+								jArr,
+								rfArr,
+								exclArr,
+								!isGlobal && !!this.shfParams.jNonCrossing,
+								true
+							);
+				if (Object.keys(computed).length > 0) {
+					if (isGlobal && computed['1']) {
+						const rtKeys = Object.keys(sr.fits || {});
+						nextFits = Object.fromEntries(
+							(rtKeys.length > 0 ? rtKeys : ['1', '2', '3']).map((k) => [
+								k,
+								{ ...computed['1'] }
+							])
 						);
-			if (Object.keys(computed).length > 0) {
-				if (isGlobal && computed['1']) {
-					const rtKeys = Object.keys(sr.fits || {});
-					nextFits = Object.fromEntries(
-						(rtKeys.length > 0 ? rtKeys : ['1', '2', '3']).map((k) => [
-							k,
-							{ ...computed['1'] }
-						])
-					);
-				} else {
-					nextFits = computed;
+					} else {
+						nextFits = computed;
+					}
 				}
 			}
-		}
 
-		if (nextFits) {
-			this.shfResult = {
+			if (!nextFits) return null;
+			return {
 				...sr,
 				j_sat_mode: mode,
 				fits: nextFits,
 				fits_swn: mode === 'swn' ? nextFits : (sr.fits_swn ?? sr.fits),
 				fits_sw: mode === 'sw' ? nextFits : sr.fits_sw
 			};
+		};
+
+		if (this.scalFitResult) {
+			const updatedScal = switchResultMode(this.scalFitResult, true);
+			if (updatedScal) this.scalFitResult = updatedScal;
+		}
+		if (this.shfResult) {
+			const updatedShf = switchResultMode(this.shfResult, !isPseudoJ);
+			if (updatedShf) {
+				this.shfResult = updatedShf;
+				if (!isPseudoJ) {
+					this.shfSavedFits = {
+						model: updatedShf.model ?? this.shfParams.model,
+						calibration_source: 'scal',
+						fit_scope: updatedShf.fit_scope ?? this.shfParams.fitScope ?? 'per_rt',
+						j_sat_mode: mode,
+						fits: { ...updatedShf.fits }
+					};
+				}
+			}
 		}
 	}
 
@@ -3619,7 +3791,6 @@ class ProjectDataState {
 	}
 
 	recomputeScalFitsFromPlugs(resetFits: boolean = true) {
-		if (this.shfParams.calibrationSource === 'pseudo_j') return;
 		const sr = this.swirrResult;
 		if (!sr || !Array.isArray(sr.plugs) || sr.plugs.length === 0) return;
 
@@ -3879,28 +4050,47 @@ class ProjectDataState {
 		);
 		const fitsSkelt = expandGlobalFit(fitSkeltByRf(fitRfInput));
 
-		const existing = this.shfResult;
-		const keepExistingFits =
+		const swirrByRt = this.scalSwirrPriorByRt(swirrCalcArr, rfArr, excludedArr);
+		const isPseudoJ = this.shfParams.calibrationSource === 'pseudo_j';
+		const existingShf = this.shfResult;
+		const existingScal =
+			this.scalFitResult ??
+			(existingShf?.calibration_source !== 'pseudo_j' ? existingShf : null);
+		const savedScal = this.shfSavedFits;
+		const canKeepExistingScal =
 			!resetFits &&
-			existing?.model === activeModel &&
-			(existing?.fit_scope ?? 'per_rt') === fitScope &&
-			existing?.fits &&
-			Object.keys(existing.fits).length > 0;
+			existingScal?.model === activeModel &&
+			(existingScal?.fit_scope ?? 'per_rt') === fitScope &&
+			(activeModel !== 'leverett_j' || (existingScal?.j_sat_mode ?? 'swn') === jSatMode) &&
+			existingScal?.fits &&
+			Object.keys(existingScal.fits).length > 0;
+		const canRestoreSavedScal =
+			!resetFits &&
+			!canKeepExistingScal &&
+			savedScal &&
+			(savedScal.calibration_source ?? 'scal') === 'scal' &&
+			savedScal.model === activeModel &&
+			(savedScal.fit_scope ?? 'per_rt') === fitScope &&
+			(activeModel !== 'leverett_j' || (savedScal.j_sat_mode ?? 'swn') === jSatMode) &&
+			Object.keys(savedScal.fits ?? {}).length > 0;
+		const keepExistingFits = Boolean(canKeepExistingScal);
 
-		const nextFits = keepExistingFits
-			? { ...existing!.fits }
-			: activeModel === 'leverett_j'
-				? { ...(jSatMode === 'sw' ? fitsSw : fitsSwn) }
-				: activeModel === 'skelt_harrison'
-					? { ...fitsSkelt }
-					: { ...fitsCuddy };
+		const nextFits = canKeepExistingScal
+			? { ...existingScal!.fits }
+			: canRestoreSavedScal
+				? { ...savedScal!.fits }
+				: activeModel === 'leverett_j'
+					? { ...(jSatMode === 'sw' ? fitsSw : fitsSwn) }
+					: activeModel === 'skelt_harrison'
+						? { ...fitsSkelt }
+						: { ...fitsCuddy };
 
 		// Ensure every rock type in allRts has an entry in nextFits
 		for (const rt of allRts) {
 			const rtKey = String(rt);
 			if (!nextFits[rtKey]) {
 				const fallbackFit =
-					existing?.fits?.[rtKey] ||
+					existingScal?.fits?.[rtKey] ||
 					nextFits[String(rt - 1)] ||
 					nextFits[String(rt + 1)] ||
 					Object.values(nextFits)[0] || { a: 0.1, b: 1.5, count: 0, r2: 0, rmse: 0 };
@@ -3911,57 +4101,89 @@ class ProjectDataState {
 			}
 		}
 
-		this.shfResult = {
+		const nextSwirrByRt =
+			Object.keys(swirrByRt).length > 0 ? swirrByRt : existingScal?.swirr_by_rt;
+		const scalPayload = {
+			pc: pcArr,
+			pc_lab: pcLabArr,
+			sw: swArr,
+			swn: swnArr,
+			swirr_calc: swirrCalcArr,
+			j: jArr,
+			h: hArr,
+			bvw: bvwArr,
+			phit: phitArr,
+			perm: permArr,
+			rock_flags: rfArr,
+			well_names: wellArr,
+			samples: sampleArr,
+			depths: depthArr,
+			zones: zoneArr,
+			point_ids: pointIdArr,
+			plug_ids: plugIdArr,
+			fluid_systems: fluidSysArr,
+			excluded: excludedArr
+		};
+
+		this.scalFitResult = {
 			model: activeModel,
 			fit_scope: fitScope,
 			j_sat_mode: jSatMode,
 			fits: nextFits,
 			fits_swn: fitsSwn,
 			fits_sw: fitsSw,
-			// Backend QC describes the backend fits; keep it only while those fits are kept.
-			swirr_by_rt: existing?.swirr_by_rt,
-			fit_qc: keepExistingFits ? existing?.fit_qc : undefined,
-			fit_warnings: keepExistingFits ? existing?.fit_warnings : undefined,
-			fwl_by_zone: existing?.fwl_by_zone ?? this.shfParams.fwlByZone,
-			scal_data: {
-				pc: pcArr,
-				pc_lab: pcLabArr,
-				sw: swArr,
-				swn: swnArr,
-				swirr_calc: swirrCalcArr,
-				j: jArr,
-				h: hArr,
-				bvw: bvwArr,
-				phit: phitArr,
-				perm: permArr,
-				rock_flags: rfArr,
-				well_names: wellArr,
-				samples: sampleArr,
-				depths: depthArr,
-				zones: zoneArr,
-				point_ids: pointIdArr,
-				plug_ids: plugIdArr,
-				fluid_systems: fluidSysArr,
-				excluded: excludedArr
-			},
-			well_names: existing?.well_names ?? [],
-			depths: existing?.depths ?? [],
-			zones: existing?.zones ?? [],
-			phit: existing?.phit ?? [],
-			perm: existing?.perm ?? [],
-			rock_flags: existing?.rock_flags ?? [],
-			shf: existing?.shf ?? []
+			swirr_by_rt: nextSwirrByRt,
+			fit_qc: keepExistingFits ? existingScal?.fit_qc : undefined,
+			fit_warnings: keepExistingFits ? existingScal?.fit_warnings : undefined,
+			scal_data: scalPayload
 		};
-		this.shfSavedFits = {
-			model: activeModel,
-			fit_scope: fitScope,
-			j_sat_mode: jSatMode,
-			fits: { ...nextFits }
-		};
+
+		if (!isPseudoJ) {
+			this.shfResult = {
+				model: activeModel,
+				calibration_source: 'scal',
+				has_real_scal: pcArr.length > 0,
+				fit_scope: fitScope,
+				j_sat_mode: jSatMode,
+				fits: nextFits,
+				fits_swn: fitsSwn,
+				fits_sw: fitsSw,
+				// Backend QC describes the backend fits; keep it only while those fits are kept.
+				swirr_by_rt: nextSwirrByRt,
+				fit_qc: keepExistingFits ? existingScal?.fit_qc : undefined,
+				fit_warnings: keepExistingFits ? existingScal?.fit_warnings : undefined,
+				fwl_by_zone: existingShf?.fwl_by_zone ?? this.shfParams.fwlByZone,
+				scal_data: scalPayload,
+				well_names: existingShf?.well_names ?? [],
+				depths: existingShf?.depths ?? [],
+				zones: existingShf?.zones ?? [],
+				phit: existingShf?.phit ?? [],
+				perm: existingShf?.perm ?? [],
+				rock_flags: existingShf?.rock_flags ?? [],
+				shf: existingShf?.shf ?? []
+			};
+			this.shfSavedFits = {
+				model: activeModel,
+				calibration_source: 'scal',
+				fit_scope: fitScope,
+				j_sat_mode: jSatMode,
+				fits: { ...nextFits }
+			};
+		} else if (existingShf) {
+			// Keep Pseudo-J fits/data untouched, but refresh the real-SCAL overlay points.
+			this.shfResult = {
+				...existingShf,
+				has_real_scal: pcArr.length > 0,
+				scal_data: scalPayload
+			};
+		}
 	}
 
 	setShfFitScope(scope: 'global' | 'per_rt') {
-		if ((this.shfParams.fitScope ?? 'per_rt') === scope && this.shfResult?.fit_scope === scope) {
+		const isPseudoJ = this.shfParams.calibrationSource === 'pseudo_j';
+		const scalSynced = !this.scalFitResult || this.scalFitResult.fit_scope === scope;
+		const shfSynced = isPseudoJ || !this.shfResult || this.shfResult.fit_scope === scope;
+		if ((this.shfParams.fitScope ?? 'per_rt') === scope && scalSynced && shfSynced) {
 			return;
 		}
 		this.shfParams.fitScope = scope;
@@ -4984,7 +5206,10 @@ class ProjectDataState {
 	 * - 'all': Both asymptotes and corrupted/outlier points
 	 */
 	autoFilterCorruptedScalPoints(mode: 'all' | 'outliers' | 'asymptotes' = 'all'): number {
-		const scal = this.shfResult?.scal_data;
+		const scalRes =
+			this.scalFitResult ??
+			(this.shfResult?.calibration_source !== 'pseudo_j' ? this.shfResult : null);
+		const scal = scalRes?.scal_data;
 		if (!scal || !Array.isArray(scal.j) || scal.j.length === 0) return 0;
 
 		const ptIds = scal.point_ids || [];
@@ -4994,7 +5219,7 @@ class ProjectDataState {
 		const swnArr = scal.swn || [];
 		const jArr = scal.j || [];
 		const rfArr = scal.rock_flags || [];
-		const fits = this.shfResult?.fits || {};
+		const fits = scalRes?.fits || {};
 		const jSatMode = this.shfParams.jSatMode ?? 'swn';
 
 		const flagged = new Set<string>(this.swirrConfig.excludedScalPointIds || []);
@@ -5471,6 +5696,7 @@ class ProjectDataState {
 		this.swirrLoadError = null;
 		this.beginSwirrRequest(); // invalidate any in-flight /swirr/fit for the old project
 		this.swirrApplyResult = null;
+		this.scalFitResult = null;
 		this.shfResult = null;
 		this.shfOptResult = null;
 		this.volumetricResult = null;
@@ -5519,9 +5745,15 @@ class ProjectDataState {
 			this.mwConditioningChanges = [];
 			this.rockTypingResult = null;
 			this.permTransformResult = null;
+			this.swirrResult = null;
+			this.swirrResultProjectId = null;
+			this.swirrLoadError = null;
+			this.beginSwirrRequest();
+			this.swirrApplyResult = null;
+			this.scalFitResult = null;
 			this.shfResult = null;
-		this.shfOptResult = null;
-		this.volumetricResult = null;
+			this.shfOptResult = null;
+			this.volumetricResult = null;
 			this.stickPlotResult = null;
 		}
 		this.isLoading = true;

@@ -5,6 +5,7 @@
 	import {
 		projectData,
 		normalizeScalMethod,
+		scalPlugGroupMask,
 		normalizeKrMethod,
 		SCAL_METHOD_LABEL,
 		SCAL_METHOD_ORDER,
@@ -8503,7 +8504,13 @@
 
 		function buildScalCurveFitTraces() {
 			const sp = projectData.shfParams;
-			const sr = projectData.shfResult;
+			const sr =
+				effectiveMode === 'swirr-fit'
+					? (projectData.scalFitResult ??
+						(projectData.shfResult?.calibration_source !== 'pseudo_j'
+							? projectData.shfResult
+							: null))
+					: (projectData.shfResult ?? projectData.scalFitResult);
 			const activeModel = sr?.model ?? sp.model ?? 'leverett_j';
 			const scal = sr?.scal_data;
 
@@ -11313,18 +11320,26 @@
 						plug.well,
 						plug.sample
 					);
-					const sw = plug.sw_curve ?? [];
+					const swFull = plug.sw_curve ?? [];
+					const grp = scalPlugGroupMask(plug, cfg.methods, cfg.cycles);
+					const useMask =
+						grp.ptMask.some(Boolean) && grp.ptMask.length === swFull.length;
+					const sw = useMask ? swFull.filter((_, i) => grp.ptMask[i]) : swFull;
 					const swMin = sw.length ? Math.min(...sw) : (plug.sw_at_max_pc ?? 0.12);
 					const swirr =
 						sp.swirrSource === 'poro_perm'
 							? Math.min(0.85, Math.max(0.01, projectData.evalSwirrValue(phi, perm, rt)))
 							: Math.min(0.85, Math.max(0.01, swMin * 0.96));
-					const { fluid, pcLabCurve } = resolvePlugLabAndResPc(
+					const { fluid, pcLabCurve: pcLabFull } = resolvePlugLabAndResPc(
 						plug,
 						sp.ift,
 						sp.theta,
-						plugFluidOverrides[normPid] ?? plugFluidOverrides[plug.plug_id]
+						plugFluidOverrides[normPid] ?? plugFluidOverrides[plug.plug_id],
+						projectData.scalFluidLabOverrides
 					);
+					const pcLabCurve = useMask
+						? pcLabFull.filter((_, i) => grp.ptMask[i])
+						: pcLabFull;
 					const points = poreThroatDistribution(
 						pcLabCurve,
 						// Unclamped Swn: the [0.005, 0.99] clamp creates flat tails and false slopes.
@@ -11662,6 +11677,15 @@
 				const seenRt = new Set<number>();
 				filteredPlugs.forEach((c, cIdx) => {
 					if (!c.pc_curve?.length || !c.sw_curve?.length) return;
+					const grp = scalPlugGroupMask(c, cfg.methods, cfg.cycles);
+					const useMask =
+						grp.ptMask.some(Boolean) && grp.ptMask.length === c.sw_curve.length;
+					const keptIndices = c.sw_curve
+						.map((_, idx) => idx)
+						.filter((idx) => !useMask || grp.ptMask[idx] !== false);
+					if (keptIndices.length === 0) return;
+					const swPts = keptIndices.map((idx) => c.sw_curve[idx]);
+					const pcPts = keptIndices.map((idx) => c.pc_curve[idx]);
 					const normPid = projectData.normalizeScalPlugId(c.plug_id, c.well, c.sample);
 					const pZone = projectData.resolveScalSampleZone(c.well, c.depth, c.zone);
 					const rt = c.rt ?? 1;
@@ -11682,11 +11706,11 @@
 						name: bySample ? `${c.sample} (${c.well}) [RT${rt}]` : `RT ${rt} Pc Curve`,
 						legendgroup: bySample ? normPid : `rt-${rt}`,
 						showlegend: showLeg,
-						x: c.sw_curve,
-						y: c.pc_curve,
-						customdata: c.sw_curve.map((_, idx) => `scal_pt::${normPid}::${idx}`),
-						text: c.sw_curve.map((_, idx) =>
-							idx === c.sw_curve.length - 1 ? `${c.sample}` : ''
+						x: swPts,
+						y: pcPts,
+						customdata: keptIndices.map((idx) => `scal_pt::${normPid}::${idx}`),
+						text: keptIndices.map((_, pos) =>
+							pos === keptIndices.length - 1 ? `${c.sample}` : ''
 						),
 						textposition: 'top left',
 						textfont: { family: 'JetBrains Mono', size: 8.5, color: col },
@@ -12956,6 +12980,8 @@
 		} else if (mode === 'swirr-fit') {
 			void projectData.swirrResult;
 			void projectData.selectedWellNames;
+			void workbench.selectedZones;
+			void workbench.depthFilter;
 			void projectData.swirrConfig.equationType;
 			void projectData.swirrConfig.fitScope;
 			void projectData.swirrConfig.extractionMode;
@@ -12965,7 +12991,11 @@
 			void projectData.swirrConfig.rules;
 			void projectData.swirrConfig.excludedPlugIds;
 			void projectData.swirrConfig.excludedScalPointIds;
+			void projectData.swirrConfig.methods;
+			void projectData.swirrConfig.cycles;
+			void projectData.scalFluidLabOverrides;
 			void projectData.selectedScalPointIds;
+			void projectData.scalFitResult;
 			void projectData.shfResult;
 			void projectData.shfParams.calibrationSource;
 			void projectData.shfParams.pseudoJForm;
@@ -12973,6 +13003,7 @@
 			void projectData.shfParams.pseudoJOverlayScal;
 			void projectData.shfParams.model;
 			void projectData.shfParams.jSatMode;
+			void projectData.shfParams.jNonCrossing;
 			void projectData.shfParams.swirrSource;
 			void projectData.shfParams.zoneGroups;
 			void projectData.shfParams.activeSystem;
@@ -13064,8 +13095,13 @@
 			void projectData.permTransformExtraPredictors;
 			void projectData.permTransformVshCurve;
 			void projectData.permTransformConstrainPhysical;
+			void projectData.scalFitResult;
 			void projectData.shfResult;
 			void projectData.swirrConfig.excludedScalPointIds;
+			void projectData.swirrConfig.methods;
+			void projectData.swirrConfig.cycles;
+			void projectData.scalFluidLabOverrides;
+			void projectData.shfParams.jNonCrossing;
 			void projectData.selectedScalPointIds;
 			void projectData.scalGroupMode;
 			void projectData.scalConnectPlugs;
@@ -13555,7 +13591,9 @@
 
 	let scalQcSummary = $derived.by(() => {
 		const plugs = projectData.swirrResult?.plugs ?? [];
-		const scal = projectData.shfResult?.scal_data;
+		const scal = projectData.scalFitResult?.scal_data ?? projectData.shfResult?.scal_data;
+		const groupMethods = projectData.swirrConfig.methods ?? [];
+		const groupCycles = projectData.swirrConfig.cycles ?? [];
 		const sampleMap = new Map<
 			string,
 			{
@@ -13590,7 +13628,7 @@
 					rt,
 					depth: p.depth ?? 0,
 					zone: zn,
-					pts: p.pc_curve?.length ?? 0
+					pts: scalPlugGroupMask(p, groupMethods, groupCycles).ptMask.filter(Boolean).length
 				});
 			}
 		} else if (scal && Array.isArray(scal.pc)) {
@@ -14119,7 +14157,7 @@
 					</button>
 				{/each}
 				{#if workbench.swirrCrossplotTab === 'scal-fit'}
-					{#if (projectData.shfResult?.model ?? projectData.shfParams.model ?? 'leverett_j') === 'leverett_j'}
+					{#if (projectData.scalFitResult?.model ?? projectData.shfParams.model ?? 'leverett_j') === 'leverett_j'}
 						<div
 							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
 						>

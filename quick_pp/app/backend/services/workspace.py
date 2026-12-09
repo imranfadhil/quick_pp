@@ -4740,6 +4740,11 @@ class WorkspaceShfRequest(BaseModel):
         None,
         description="Optional SwirrModelConfig dict used when swirr_source == 'poro_perm'",
     )
+    fluid_lab_overrides: Optional[Dict[str, Dict[str, float]]] = Field(
+        None,
+        description="Optional per-fluid-system lab IFT/theta overrides (micp, air_brine, lab_oil_brine, reservoir)",
+    )
+    fluidLabOverrides: Optional[Dict[str, Dict[str, float]]] = Field(None)
     zones: Optional[List[str]] = Field(
         None,
         description="Optional subset of zones to filter SCAL core data",
@@ -18724,6 +18729,46 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             sv = str(v_ov or "").strip().lower()
             if nk and sv in ("micp", "air_brine", "lab_oil_brine", "reservoir"):
                 plug_fluid_overrides[nk] = sv
+        methods_filter = _normalize_scal_choice_set(
+            swirr_cfg_dict.get("methods"),
+            _normalize_scal_method,
+            SCAL_METHOD_KEYS,
+        )
+        cycles_filter = _normalize_scal_choice_set(
+            swirr_cfg_dict.get("cycles"),
+            _normalize_scal_cycle,
+            SCAL_CYCLE_KEYS,
+        )
+        raw_lab_ov = (
+            getattr(req, "fluid_lab_overrides", None)
+            if getattr(req, "fluid_lab_overrides", None) is not None
+            else (
+                getattr(req, "fluidLabOverrides", None)
+                or swirr_cfg_dict.get("fluid_lab_overrides")
+                or swirr_cfg_dict.get("fluidLabOverrides")
+                or {}
+            )
+        )
+        _valid_sys = {"micp", "air_brine", "lab_oil_brine", "reservoir"}
+        norm_lab_ov: Dict[str, Dict[str, float]] = {}
+        for sys_k, sys_v in (raw_lab_ov or {}).items():
+            sk = str(sys_k or "").strip().lower()
+            if sk in _valid_sys and isinstance(sys_v, dict):
+                entry_ov: Dict[str, float] = {}
+                ift_raw = sys_v.get("ift_lab", sys_v.get("iftLab"))
+                if ift_raw is not None:
+                    try:
+                        entry_ov["ift_lab"] = float(ift_raw)
+                    except (TypeError, ValueError):
+                        pass
+                theta_raw = sys_v.get("theta_lab", sys_v.get("thetaLab"))
+                if theta_raw is not None:
+                    try:
+                        entry_ov["theta_lab"] = float(theta_raw)
+                    except (TypeError, ValueError):
+                        pass
+                if entry_ov:
+                    norm_lab_ov[sk] = entry_ov
         fit_scope = (
             str(
                 getattr(req, "fitScope", None)
@@ -19070,7 +19115,10 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     )
                     if not pc_col or not sw_col:
                         continue
-                    sub_pc = pc_df[[pc_col, sw_col]].dropna()
+                    col_map = {str(c).strip().upper(): c for c in pc_df.columns}
+                    cycle_col = col_map.get("CYCLE")
+                    sub_cols = [pc_col, sw_col] + ([cycle_col] if cycle_col else [])
+                    sub_pc = pc_df[sub_cols].dropna(subset=[pc_col, sw_col])
                     if sub_pc.empty:
                         continue
                     pc_vals = pd.to_numeric(sub_pc[pc_col], errors="coerce").to_numpy(
@@ -19078,6 +19126,13 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     )
                     sw_vals = pd.to_numeric(sub_pc[sw_col], errors="coerce").to_numpy(
                         dtype=float
+                    )
+                    cyc_all = (
+                        sub_pc[cycle_col]
+                        .map(_normalize_scal_cycle)
+                        .to_numpy(dtype=object)
+                        if cycle_col
+                        else np.full(len(sub_pc), "drainage", dtype=object)
                     )
                     valid_pc = (
                         np.isfinite(pc_vals)
@@ -19087,14 +19142,14 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     )
                     pc_vals = pc_vals[valid_pc]
                     sw_vals = sw_vals[valid_pc]
+                    cyc_vals = cyc_all[valid_pc]
                     if len(pc_vals) < 1:
                         continue
                     if np.nanmax(sw_vals) > 1.5:
                         sw_vals = sw_vals / 100.0
                     sw_vals = np.clip(sw_vals, 0.01, 1.0)
-                    # Determine experiment type
+                    # Determine experiment type & canonical test method
                     exp_type = "porous_plate"
-                    col_map = {str(c).strip().upper(): c for c in pc_df.columns}
                     for tc in ("TYPE", "EXPERIMENT_TYPE", "METHOD", "TEST_TYPE"):
                         if tc in col_map:
                             vals = pc_df[col_map[tc]].dropna().astype(str).tolist()
@@ -19109,6 +19164,20 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         )
                         if s_meth and str(s_meth).strip():
                             exp_type = str(s_meth).strip().lower()
+                    plug_method = _normalize_scal_method(exp_type)
+                    if plug_method == "other" and float(np.nanmax(pc_vals)) > 1000.0:
+                        plug_method = "micp"
+                    if methods_filter is not None and plug_method not in methods_filter:
+                        continue
+                    cyc_mask = (
+                        np.array(
+                            [str(c) in cycles_filter for c in cyc_vals], dtype=bool
+                        )
+                        if cycles_filter is not None
+                        else np.ones(len(cyc_vals), dtype=bool)
+                    )
+                    if not bool(cyc_mask.any()):
+                        continue
 
                     # Resolve per-plug lab fluid system and convert lab Pc -> reservoir Pc
                     (
@@ -19123,6 +19192,7 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         req.ift,
                         req.theta,
                         plug_fluid_overrides.get(plug_id_norm),
+                        lab_overrides=norm_lab_ov or None,
                     )
                     pc_lab_vals = pc_vals.copy()
                     # Convert to reservoir Pc:  Pc_res = Pc_lab * (sigma_res*|cos(theta_res)|) / (sigma_lab*|cos(theta_lab)|)
@@ -19143,13 +19213,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         raw_swn = (sw_vals - eff_swirr) / max(0.05, 1.0 - eff_swirr)
                         swn_vals = np.clip(raw_swn, 0.005, 0.99)
                     else:
-                        # Per-plug Lab Terminal Sw normalization: each sample is normalized by its own
-                        # minimum/terminal lab Sw (with a 0.96 asymptote factor so the terminal point
-                        # remains > 0 on log-log J fits).
-                        # NOTE: This underestimates true Swirr when the lab test did not reach
-                        # irreducible saturation (e.g. porous-plate limited to Pc < 100 psi).
-                        # Prefer swirr_source='poro_perm' for a physically consistent Swirr.
-                        sw_min_plug = float(np.nanmin(sw_vals))
+                        # Per-plug Lab Terminal Sw normalization (over in-cycle points only).
+                        sw_in_cycle = sw_vals[cyc_mask]
+                        sw_min_plug = float(np.nanmin(sw_in_cycle))
                         eff_swirr = float(np.clip(sw_min_plug * 0.96, 0.01, 0.85))
                         raw_swn = (sw_vals - eff_swirr) / max(1.0 - eff_swirr, 0.05)
                         swn_vals = np.clip(raw_swn, 0.005, 0.99)
@@ -19159,9 +19225,20 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     pc_vals = pc_vals[order_pc]
                     sw_vals = sw_vals[order_pc]
                     swn_vals = swn_vals[order_pc]
-                    for pt_idx, (pc_lab_v, pc_v, sw_v, swn_v) in enumerate(
-                        zip(pc_lab_vals, pc_vals, sw_vals, swn_vals, strict=False)
+                    cyc_mask = cyc_mask[order_pc]
+                    for pt_idx, (pc_lab_v, pc_v, sw_v, swn_v, in_cyc) in enumerate(
+                        zip(
+                            pc_lab_vals,
+                            pc_vals,
+                            sw_vals,
+                            swn_vals,
+                            cyc_mask,
+                            strict=False,
+                        )
                     ):
+                        # Keep pt_idx aligned with the full sorted curve so excludedScalPointIds stay stable
+                        if not bool(in_cyc):
+                            continue
                         pt_id_norm = f"{wn}::{sname}::{pt_idx}"
                         is_pt_excl = (
                             pt_id_norm in excl_pt_set
@@ -19234,7 +19311,12 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             [int(r) if r is not None else -1 for r in rock_flags], dtype=int
         )
         default_well = well_names[0] if well_names else "Project"
-        if calibration_source == "scal" and len(core_rows) < 3:
+        if (
+            calibration_source == "scal"
+            and len(core_rows) < 3
+            and methods_filter is None
+            and cycles_filter is None
+        ):
             for rf_int in reservoir_flags:
                 existing_rf = [r for r in core_rows if int(r["ROCK_FLAG"]) == rf_int]
                 if len(existing_rf) >= 3:

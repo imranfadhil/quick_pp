@@ -19,6 +19,7 @@
 		SCAL_CYCLE_OPTIONS,
 		SCAL_QC_FLAG_LABELS,
 		normalizeScalMethod,
+		scalPlugGroupMask,
 		KR_METHOD_LABEL,
 		normalizeKrMethod,
 		type KrMethod
@@ -809,10 +810,18 @@
 		projectData.recomputeSwirrClientSide(false);
 	}
 
+	const activeScalFit = $derived(
+		projectData.scalFitResult ??
+			(projectData.shfResult?.calibration_source !== 'pseudo_j'
+				? projectData.shfResult
+				: null)
+	);
+
 	function copyShfFitParams(targetRf: string, sourceRf: string) {
-		const fits = projectData.shfResult?.fits || {};
+		const scalRes = activeScalFit;
+		const fits = scalRes?.fits || {};
 		const src = fits[sourceRf];
-		if (!src || !projectData.shfResult) return;
+		if (!src || !scalRes) return;
 		projectData.shfManualFitOverride = true;
 		const curTarget = fits[targetRf] || { a: 0.1, b: 1.5, count: 0 };
 		const nextFits = {
@@ -823,21 +832,41 @@
 				b: src.b,
 				c: src.c,
 				d: src.d,
+				...(src.swr !== undefined
+					? {
+							swr: src.swr,
+							swr_lo: src.swr_lo,
+							swr_hi: src.swr_hi,
+							swr_prior: src.swr_prior,
+							swr_resolved: src.swr_resolved,
+							swr_fixed: src.swr_fixed
+						}
+					: {}),
 				count: curTarget.count ?? 0
 			}
 		};
 		const isSwMode = (projectData.shfParams.jSatMode ?? 'swn') === 'sw';
-		projectData.shfResult = {
-			...projectData.shfResult,
+		projectData.scalFitResult = {
+			...scalRes,
 			fits: nextFits,
-			fits_swn: isSwMode ? projectData.shfResult.fits_swn : nextFits,
-			fits_sw: isSwMode ? nextFits : projectData.shfResult.fits_sw
+			fits_swn: isSwMode ? scalRes.fits_swn : nextFits,
+			fits_sw: isSwMode ? nextFits : scalRes.fits_sw
 		};
-		projectData.shfSavedFits = {
-			model: projectData.shfParams.model,
-			j_sat_mode: projectData.shfParams.jSatMode ?? 'swn',
-			fits: { ...nextFits }
-		};
+		if (projectData.shfParams.calibrationSource !== 'pseudo_j' && projectData.shfResult) {
+			projectData.shfResult = {
+				...projectData.shfResult,
+				fits: nextFits,
+				fits_swn: isSwMode ? projectData.shfResult.fits_swn : nextFits,
+				fits_sw: isSwMode ? nextFits : projectData.shfResult.fits_sw
+			};
+			projectData.shfSavedFits = {
+				model: projectData.shfParams.model,
+				calibration_source: 'scal',
+				fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
+				j_sat_mode: projectData.shfParams.jSatMode ?? 'swn',
+				fits: { ...nextFits }
+			};
+		}
 		workbench.swirrCrossplotTab = 'scal-fit';
 		void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
 	}
@@ -849,10 +878,16 @@
 		projectData.recomputeScalFitsFromPlugs(true);
 	}
 
-	function updateShfFitParam(rf: string, paramKey: 'a' | 'b' | 'c' | 'd', rawVal: string) {
-		const num = Number(rawVal);
-		const existingFits = projectData.shfResult?.fits;
-		if (!Number.isFinite(num) || !existingFits || !projectData.shfResult) return;
+	function updateShfFitParam(
+		rf: string,
+		paramKey: 'a' | 'b' | 'c' | 'd' | 'swr',
+		rawVal: string
+	) {
+		const parsed = Number(rawVal);
+		const scalRes = activeScalFit;
+		const existingFits = scalRes?.fits;
+		if (!Number.isFinite(parsed) || !existingFits || !scalRes) return;
+		const num = paramKey === 'swr' ? Math.min(0.95, Math.max(0, parsed)) : parsed;
 		const isGlobalScope = (projectData.shfParams.fitScope ?? 'per_rt') === 'global';
 		const baseEntry =
 			existingFits[rf] ?? existingFits['1'] ?? Object.values(existingFits)[0];
@@ -876,19 +911,29 @@
 			};
 		}
 		const isSwMode = (projectData.shfParams.jSatMode ?? 'swn') === 'sw';
-		projectData.shfResult = {
-			...projectData.shfResult,
+		projectData.scalFitResult = {
+			...scalRes,
 			fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
 			fits: nextFits,
-			fits_swn: isSwMode ? projectData.shfResult.fits_swn : nextFits,
-			fits_sw: isSwMode ? nextFits : projectData.shfResult.fits_sw
+			fits_swn: isSwMode ? scalRes.fits_swn : nextFits,
+			fits_sw: isSwMode ? nextFits : scalRes.fits_sw
 		};
-		projectData.shfSavedFits = {
-			model: projectData.shfParams.model,
-			fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
-			j_sat_mode: projectData.shfParams.jSatMode ?? 'swn',
-			fits: { ...nextFits }
-		};
+		if (projectData.shfParams.calibrationSource !== 'pseudo_j' && projectData.shfResult) {
+			projectData.shfResult = {
+				...projectData.shfResult,
+				fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
+				fits: nextFits,
+				fits_swn: isSwMode ? projectData.shfResult.fits_swn : nextFits,
+				fits_sw: isSwMode ? nextFits : projectData.shfResult.fits_sw
+			};
+			projectData.shfSavedFits = {
+				model: projectData.shfParams.model,
+				calibration_source: 'scal',
+				fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
+				j_sat_mode: projectData.shfParams.jSatMode ?? 'swn',
+				fits: { ...nextFits }
+			};
+		}
 		workbench.swirrCrossplotTab = 'scal-fit';
 		void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
 	}
@@ -1424,7 +1469,10 @@
 									onclick={() => {
 										projectData.scalFluidLabOverrides = {};
 										projectData.shfManualFitOverride = false;
-										projectData.recomputeScalFitsFromPlugs(true);
+										projectData.recomputeSwirrClientSide(
+											!projectData.swirrManualRuleOverride,
+											true
+										);
 									}}
 									class="text-[9px] font-medium text-blue-600 hover:underline"
 									title="Reset all fluid system overrides to defaults"
@@ -1472,7 +1520,10 @@
 														if (Number.isFinite(v) && v > 0) {
 															projectData.shfParams.ift = v;
 															projectData.shfManualFitOverride = false;
-															projectData.recomputeScalFitsFromPlugs(true);
+															projectData.recomputeSwirrClientSide(
+																!projectData.swirrManualRuleOverride,
+																true
+															);
 														}
 													}}
 													class="mono-num h-5 w-14 rounded-xs border border-blue-300 bg-blue-50 px-0.5 text-right text-[9px] font-semibold text-blue-900 focus:outline-none"
@@ -1492,7 +1543,10 @@
 																[sys]: { iftLab: v, thetaLab: fluidOverridesMap[sys]?.thetaLab ?? defaults.thetaLab }
 															};
 															projectData.shfManualFitOverride = false;
-															projectData.recomputeScalFitsFromPlugs(true);
+															projectData.recomputeSwirrClientSide(
+																!projectData.swirrManualRuleOverride,
+																true
+															);
 														}
 													}}
 													class="mono-num h-5 w-14 rounded-xs border px-0.5 text-right text-[9px] focus:outline-none {hasOverride ? 'border-amber-400 bg-amber-50 font-semibold text-amber-900' : 'border-transparent bg-transparent text-[var(--text-primary)] hover:border-slate-300'}"
@@ -1512,7 +1566,10 @@
 														if (Number.isFinite(v)) {
 															projectData.shfParams.theta = v;
 															projectData.shfManualFitOverride = false;
-															projectData.recomputeScalFitsFromPlugs(true);
+															projectData.recomputeSwirrClientSide(
+																!projectData.swirrManualRuleOverride,
+																true
+															);
 														}
 													}}
 													class="mono-num h-5 w-12 rounded-xs border border-blue-300 bg-blue-50 px-0.5 text-right text-[9px] font-semibold text-blue-900 focus:outline-none"
@@ -1532,7 +1589,10 @@
 																[sys]: { iftLab: fluidOverridesMap[sys]?.iftLab ?? defaults.iftLab, thetaLab: v }
 															};
 															projectData.shfManualFitOverride = false;
-															projectData.recomputeScalFitsFromPlugs(true);
+															projectData.recomputeSwirrClientSide(
+																!projectData.swirrManualRuleOverride,
+																true
+															);
 														}
 													}}
 													class="mono-num h-5 w-12 rounded-xs border px-0.5 text-right text-[9px] focus:outline-none {hasOverride ? 'border-amber-400 bg-amber-50 font-semibold text-amber-900' : 'border-transparent bg-transparent text-[var(--text-primary)] hover:border-slate-300'}"
@@ -1549,7 +1609,10 @@
 														const { [sys]: _, ...rest } = projectData.scalFluidLabOverrides;
 														projectData.scalFluidLabOverrides = rest;
 														projectData.shfManualFitOverride = false;
-														projectData.recomputeScalFitsFromPlugs(true);
+														projectData.recomputeSwirrClientSide(
+															!projectData.swirrManualRuleOverride,
+															true
+														);
 													}}
 													title="Reset {sys} to default"
 													class="text-[10px] text-amber-600 hover:text-amber-800"
@@ -1612,11 +1675,33 @@
 						{/if}
 					{/if}
 
-					{@const totalScalPts = projectData.shfResult?.scal_data?.pc?.length ?? 0}
+					{#if projectData.shfParams.calibrationSource === 'pseudo_j'}
+						<div
+							class="mt-1.5 flex items-center justify-between gap-2 rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-1 text-[9.5px] text-amber-900"
+						>
+							<span>
+								SHF step is set to <strong>Pseudo-J</strong>. SCAL curve fits below stay live
+								independently.
+							</span>
+							<button
+								type="button"
+								onclick={() => {
+									projectData.shfParams.calibrationSource = 'scal';
+									projectData.recomputeScalFitsFromPlugs(!projectData.shfManualFitOverride);
+									void projectData.persistProjectParams([], ['shf']);
+								}}
+								class="shrink-0 rounded-xs border border-amber-400 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-amber-900 hover:bg-amber-100"
+							>
+								Use SCAL in SHF
+							</button>
+						</div>
+					{/if}
+
+					{@const totalScalPts = activeScalFit?.scal_data?.pc?.length ?? 0}
 					{@const excludedScalIds = projectData.swirrConfig.excludedScalPointIds ?? []}
-					{@const excludedScalCount =
-						(projectData.shfResult?.scal_data?.excluded ?? []).filter(Boolean).length ||
-						excludedScalIds.length}
+					{@const excludedScalCount = Array.isArray(activeScalFit?.scal_data?.excluded)
+						? activeScalFit.scal_data.excluded.filter(Boolean).length
+						: 0}
 					{@const activeScalPts = Math.max(0, totalScalPts - excludedScalCount)}
 					<div
 						class="mt-2 mb-1.5 flex items-center justify-between text-[10px] text-[var(--text-secondary)]"
@@ -2350,7 +2435,11 @@
 														>{fmtNum(plug.cperm, 1)}</td
 													>
 													<td class="mono-num px-1 text-right"
-														>{plug.pc_curve?.length ?? 0}</td
+														>{scalPlugGroupMask(
+															plug,
+															activeMethods,
+															activeCycles
+														).ptMask.filter(Boolean).length}</td
 													>
 												<td class="mono-num px-1 text-right text-[8.5px] text-[var(--text-muted)]">{(plug.ift_lab ?? 72).toFixed(0)}</td>
 												<td class="mono-num px-1 text-right text-[8.5px] text-[var(--text-muted)]">{(plug.theta_lab ?? 0).toFixed(0)}°</td>
@@ -2431,10 +2520,10 @@
 						{/if}
 					</div>
 
-					{#if projectData.shfResult?.fits && Object.keys(projectData.shfResult.fits).length > 0}
+					{#if activeScalFit?.fits && Object.keys(activeScalFit.fits).length > 0}
 						{@const isGlobalShfFit =
 							(projectData.shfParams.fitScope ?? 'per_rt') === 'global'}
-						{@const sortedShfEntries = Object.entries(projectData.shfResult.fits).sort(
+						{@const sortedShfEntries = Object.entries(activeScalFit.fits).sort(
 							([a], [b]) => Number(a) - Number(b)
 						)}
 						{@const displayedShfEntries = isGlobalShfFit
@@ -2449,6 +2538,14 @@
 										>
 										<th class="px-1 text-right font-semibold">a</th>
 										<th class="px-1 text-right font-semibold">b</th>
+										{#if activeShfModel === 'leverett_j' && isSwMode}
+											<th
+												class="px-1 text-right font-semibold"
+												title="Fitted residual water saturation Swr in J = a · ((Sw − Swr)/(1 − Swr))^(-b)"
+											>
+												Swr
+											</th>
+										{/if}
 										{#if activeShfModel === 'skelt_harrison'}
 											<th class="px-1 text-right font-semibold">c</th>
 											<th class="px-1 text-right font-semibold">d</th>
@@ -2541,6 +2638,33 @@
 													class="mono-num h-5 w-14 rounded-xs border border-[var(--border-hairline)] px-1 text-right text-[10px]"
 												/>
 											</td>
+											{#if activeShfModel === 'leverett_j' && isSwMode}
+												<td class="px-1 text-right">
+													<input
+														type="number"
+														min="0"
+														max="0.95"
+														step="0.01"
+														value={fit.swr ?? 0}
+														title={fit.swr_fixed
+															? `Swr fixed at prior (${fmtNum(fit.swr ?? 0, 3)}) due to limited plugs/points`
+															: Number.isFinite(fit.swr_lo) && Number.isFinite(fit.swr_hi)
+																? `Fitted Swr 95% range: ${fmtNum(fit.swr_lo, 3)}–${fmtNum(fit.swr_hi, 3)}${fit.swr_resolved === false ? ' (poorly constrained)' : ''}`
+																: 'Residual water saturation Swr'}
+														onchange={(e) =>
+															updateShfFitParam(
+																rf,
+																'swr',
+																(
+																	e.currentTarget as HTMLInputElement
+																).value
+															)}
+														class="mono-num h-5 w-14 rounded-xs border px-1 text-right text-[10px] {fit.swr_resolved === false && !fit.swr_fixed
+															? 'border-amber-400 bg-amber-50'
+															: 'border-[var(--border-hairline)]'}"
+													/>
+												</td>
+											{/if}
 											{#if activeShfModel === 'skelt_harrison'}
 												<td class="px-1 text-right">
 													<input
@@ -2602,7 +2726,7 @@
 														}}
 													>
 														<option value="">Copy...</option>
-														{#each Object.keys(projectData.shfResult.fits) as otherRf (otherRf)}
+														{#each Object.keys(activeScalFit.fits) as otherRf (otherRf)}
 															{#if otherRf !== rf}
 																<option value={otherRf}
 																	>From RT {otherRf}</option
