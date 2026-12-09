@@ -1262,7 +1262,9 @@ def test_log_reconciliation_flags_poor_sand_wut_above_fwl(fpt_client):
     assert any("Log WUT" in w for w in comp["warnings"])
 
 
-def test_log_reconciliation_tops_slicing_coal_exclusion_and_per_zone_wut_vs_odt(fpt_client):
+def test_log_reconciliation_tops_slicing_coal_exclusion_and_per_zone_wut_vs_odt(
+    fpt_client,
+):
     """Validates that log reconciliation:
     1. Slices wdf via Formation Tops when no ZONES curve exists (ignores deeper unrelated pay).
     2. Excludes coal (VCOAL) and stale OIL_FLAG when SWT >= 0.85, plus 1-sample noise spikes.
@@ -1290,7 +1292,9 @@ def test_log_reconciliation_tops_slicing_coal_exclusion_and_per_zone_wut_vs_odt(
     phit = np.where((tvdss_ft >= 4955.0) & (tvdss_ft < 4995.0), 0.03, 0.20)
     vcoal = np.where((tvdss_ft >= 5105.0) & (tvdss_ft < 5120.0), 0.90, 0.0)
     swt = np.where(
-        (tvdss_ft < 4955.0) | ((tvdss_ft >= 5105.0) & (tvdss_ft < 5120.0)) | (tvdss_ft >= 5140.0),
+        (tvdss_ft < 4955.0)
+        | ((tvdss_ft >= 5105.0) & (tvdss_ft < 5120.0))
+        | (tvdss_ft >= 5140.0),
         0.25,
         1.0,
     )
@@ -1321,11 +1325,26 @@ def test_log_reconciliation_tops_slicing_coal_exclusion_and_per_zone_wut_vs_odt(
     )
     w.add_formation_tops(
         [
-            {"name": "S7.4T", "depth": (4880.0 + kb_ft) * ft_to_m, "fault_block": "B1", "pressure_system": "S2"},
+            {
+                "name": "S7.4T",
+                "depth": (4880.0 + kb_ft) * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
             {"name": "S7.4B", "depth": (4955.0 + kb_ft) * ft_to_m},
-            {"name": "S7.7T", "depth": (4995.0 + kb_ft) * ft_to_m, "fault_block": "B1", "pressure_system": "S2"},
+            {
+                "name": "S7.7T",
+                "depth": (4995.0 + kb_ft) * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
             {"name": "S7.7cT", "depth": (5105.0 + kb_ft) * ft_to_m},
-            {"name": "S8T", "depth": (5140.0 + kb_ft) * ft_to_m, "fault_block": "B1", "pressure_system": "S3"},
+            {
+                "name": "S8T",
+                "depth": (5140.0 + kb_ft) * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S3",
+            },
         ]
     )
 
@@ -1379,7 +1398,9 @@ def test_log_reconciliation_tops_slicing_coal_exclusion_and_per_zone_wut_vs_odt(
     assert recon["water_above_fwl"] == pytest.approx(5033.7 - 4995.0, abs=2.0)
 
 
-def test_log_reconciliation_honors_res_flag_pay_flag_and_ignores_upper_wet_sands(fpt_client):
+def test_log_reconciliation_honors_res_flag_pay_flag_and_ignores_upper_wet_sands(
+    fpt_client,
+):
     """Validates that:
     1. Evaluated RES_FLAG (net reservoir) and PAY_FLAG (net pay) are strictly honored —
        non-reservoir silts (RES_FLAG=0) and non-pay intervals (PAY_FLAG=0) are excluded.
@@ -1407,9 +1428,11 @@ def test_log_reconciliation_honors_res_flag_pay_flag_and_ignores_upper_wet_sands
     res_flag = np.zeros_like(tvdss_ft, dtype=int)
     pay_flag = np.zeros_like(tvdss_ft, dtype=int)
     res_flag[(tvdss_ft >= 4731.0) & (tvdss_ft <= 4780.0)] = 1  # S7.3 upper wet sand
-    res_flag[(tvdss_ft >= 4880.0) & (tvdss_ft < 4955.0)] = 1   # S7.4 net reservoir
-    pay_flag[(tvdss_ft >= 4880.0) & (tvdss_ft < 4955.0)] = 1   # S7.4 net pay
-    res_flag[(tvdss_ft >= 4998.0) & (tvdss_ft <= 5090.0)] = 1  # S7.7 net reservoir (starts 4998 ft)
+    res_flag[(tvdss_ft >= 4880.0) & (tvdss_ft < 4955.0)] = 1  # S7.4 net reservoir
+    pay_flag[(tvdss_ft >= 4880.0) & (tvdss_ft < 4955.0)] = 1  # S7.4 net pay
+    res_flag[(tvdss_ft >= 4998.0) & (tvdss_ft <= 5090.0)] = (
+        1  # S7.7 net reservoir (starts 4998 ft)
+    )
 
     swt = np.ones_like(tvdss_ft, dtype=float)
     swt[(tvdss_ft >= 4880.0) & (tvdss_ft < 4955.0)] = 0.25
@@ -1436,10 +1459,25 @@ def test_log_reconciliation_honors_res_flag_pay_flag_and_ignores_upper_wet_sands
     )
     w.add_formation_tops(
         [
-            {"name": "S7.3T", "depth": 4720.0 * ft_to_m, "fault_block": "B1", "pressure_system": "S2"},
-            {"name": "S7.4T", "depth": 4880.0 * ft_to_m, "fault_block": "B1", "pressure_system": "S2"},
+            {
+                "name": "S7.3T",
+                "depth": 4720.0 * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
+            {
+                "name": "S7.4T",
+                "depth": 4880.0 * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
             {"name": "S7.4B", "depth": 4955.0 * ft_to_m},
-            {"name": "S7.7T", "depth": 4995.0 * ft_to_m, "fault_block": "B1", "pressure_system": "S2"},
+            {
+                "name": "S7.7T",
+                "depth": 4995.0 * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
         ]
     )
 

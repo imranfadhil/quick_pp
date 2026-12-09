@@ -106,7 +106,10 @@ def test_merge_replace_mode_overwrites_instead_of_suffixing():
 
 def test_archive_and_interpretation_package_contents():
     arch = build_handover_archive_bytes(
-        "RT_Proj", "", [_bundle()], options=DeliverablesOptions(profile="project_archive")
+        "RT_Proj",
+        "",
+        [_bundle()],
+        options=DeliverablesOptions(profile="project_archive"),
     )
     names = _names(arch)
     assert all(n.startswith("RT_Proj_Project_Archive/") for n in names)
@@ -122,7 +125,10 @@ def test_archive_and_interpretation_package_contents():
     assert "GR" in {c.mnemonic for c in arch_las.curves}
 
     interp = build_handover_archive_bytes(
-        "RT_Proj", "", [_bundle()], options=DeliverablesOptions(profile="interpretation")
+        "RT_Proj",
+        "",
+        [_bundle()],
+        options=DeliverablesOptions(profile="interpretation"),
     )
     names = _names(interp)
     assert all(n.startswith("RT_Proj_Interpretation/") for n in names)

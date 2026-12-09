@@ -47,4 +47,3 @@ __all__ = [
     "physics_informed_loss",
     "predict_with_uncertainty",
 ]
-

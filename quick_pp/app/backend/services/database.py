@@ -3202,7 +3202,9 @@ def _apply_export_scope(
     total = _count_project_wells(project_id)
     opts.project_well_count = total if total is not None else n_exported
     opts.scope = (
-        "wells" if filter_list and n_exported < (opts.project_well_count or 0) else "project"
+        "wells"
+        if filter_list and n_exported < (opts.project_well_count or 0)
+        else "project"
     )
 
 

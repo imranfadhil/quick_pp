@@ -53,9 +53,8 @@ def _pav_non_decreasing(y: np.ndarray) -> np.ndarray:
     for s_val, c_val in zip(sums, counts, strict=True):
         out_sums.append(s_val)
         out_counts.append(c_val)
-        while (
-            len(out_sums) >= 2
-            and (out_sums[-2] / out_counts[-2]) > (out_sums[-1] / out_counts[-1])
+        while len(out_sums) >= 2 and (out_sums[-2] / out_counts[-2]) > (
+            out_sums[-1] / out_counts[-1]
         ):
             s_last = out_sums.pop()
             c_last = out_counts.pop()
@@ -97,7 +96,9 @@ def _enforce_monotone_smooth_resid_table(
         padded = np.pad(iso_log_k, ((radius, radius), (0, 0)), mode="edge")
         smoothed = np.empty_like(iso_log_k)
         for i in range(n_nodes):
-            smoothed[i] = np.tensordot(kern, padded[i : i + 2 * radius + 1], axes=(0, 0))
+            smoothed[i] = np.tensordot(
+                kern, padded[i : i + 2 * radius + 1], axes=(0, 0)
+            )
         iso_log_k = smoothed
 
     return iso_log_k - trend_at_nodes[:, None]
@@ -559,9 +560,7 @@ def fit_cloud_transform(
         n_nodes = max(12, min(int(n_phi_nodes), 80))
         phi_nodes = np.linspace(phi_p01, phi_p99, n_nodes)
         q_global = _weighted_quantiles(resid_fit, np.ones_like(resid_fit), prob_grid)
-        global_iqr = float(
-            np.percentile(resid_fit, 75) - np.percentile(resid_fit, 25)
-        )
+        global_iqr = float(np.percentile(resid_fit, 75) - np.percentile(resid_fit, 25))
         global_scale = max(global_iqr / 1.34898, global_resid_std, 1e-4)
         scale_bw = max(bw * 1.5, 0.05)
         resid_table = np.empty((n_nodes, prob_grid.size), dtype=float)

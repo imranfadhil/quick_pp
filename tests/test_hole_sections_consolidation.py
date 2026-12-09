@@ -305,15 +305,21 @@ def test_environment_and_borehole_corrections_use_kcl_barite_and_section_bht():
         depth_unit="m",
     )
 
-    res_plain = apply_environmental_corrections(df, depth_unit="m", environment=env_plain)
-    res_kb = apply_environmental_corrections(df, depth_unit="m", environment=env_kcl_barite)
+    res_plain = apply_environmental_corrections(
+        df, depth_unit="m", environment=env_plain
+    )
+    res_kb = apply_environmental_corrections(
+        df, depth_unit="m", environment=env_kcl_barite
+    )
 
     # BHT calibration: (100 - 20) / 2 km = 40 degC/km => at 2000 m, ENV_TEMP_C ≈ 100 degC
     assert np.isclose(res_kb["ENV_TEMP_C"].iloc[-1], 100.0, atol=0.5)
     # KCl potassium correction reduces GR relative to non-KCl mud
     assert float(res_kb["GR_ENV_CORR"].mean()) < float(res_plain["GR_ENV_CORR"].mean())
     # Barite elevates effective mudcake density (reduces positive wall-gap RHOB shift for uncompensated density)
-    assert float(res_kb["RHOB_ENV_CORR"].mean()) < float(res_plain["RHOB_ENV_CORR"].mean())
+    assert float(res_kb["RHOB_ENV_CORR"].mean()) < float(
+        res_plain["RHOB_ENV_CORR"].mean()
+    )
     assumptions = res_kb.attrs.get("env_assumptions", [])
     assert any("Barite-weighted mud" in a for a in assumptions)
     assert any("KCl mud potassium" in a for a in assumptions)

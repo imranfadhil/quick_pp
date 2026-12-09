@@ -92,7 +92,9 @@ class UnitSpec:
         val_f = float(pressure_psi)
         return val_f * factor if np.isfinite(val_f) else val_f
 
-    def pressure_to_psi(self, pressure_val: Optional[Numeric], source_unit: str = "psi") -> Optional[Numeric]:
+    def pressure_to_psi(
+        self, pressure_val: Optional[Numeric], source_unit: str = "psi"
+    ) -> Optional[Numeric]:
         """Normalize pressure from psi, bar, or kPa to psi."""
         if pressure_val is None:
             return None
@@ -130,7 +132,9 @@ class UnitSpec:
             return val_f * PSI_TO_BAR
         return val_f * FT_TO_M
 
-    def gradient_from_density_gcc(self, density_gcc: Optional[float]) -> Optional[float]:
+    def gradient_from_density_gcc(
+        self, density_gcc: Optional[float]
+    ) -> Optional[float]:
         """Compute hydrostatic pressure gradient in target units from fluid density in g/cc."""
         if density_gcc is None:
             return None
@@ -152,7 +156,9 @@ class UnitSpec:
             return rho * GCC_TO_KGM3
         return rho
 
-    def compressibility_from_inv_psi(self, cr_inv_psi: Optional[float]) -> Optional[float]:
+    def compressibility_from_inv_psi(
+        self, cr_inv_psi: Optional[float]
+    ) -> Optional[float]:
         """Convert pore-volume compressibility from 1/psi to 1/psi (FIELD) or 1/bar (METRIC)."""
         if cr_inv_psi is None:
             return None

@@ -661,8 +661,12 @@ def test_reconstruct_badhole_nd_joint_multivariate_recovers_both_and_enforces_an
 
     # RHOB repaired on both mild (12..15) and severe (25..32) = 12 pts
     assert rs["reconstructed_count"] == 12
-    assert float(np.mean(np.abs(res["rhob_corr"][25:33] - w["rhob_true"][25:33]))) < 0.05
-    assert float(np.mean(np.abs(res["rhob_corr"][12:16] - w["rhob_true"][12:16]))) < 0.05
+    assert (
+        float(np.mean(np.abs(res["rhob_corr"][25:33] - w["rhob_true"][25:33]))) < 0.05
+    )
+    assert (
+        float(np.mean(np.abs(res["rhob_corr"][12:16] - w["rhob_true"][12:16]))) < 0.05
+    )
 
     # NPHI synthetically reconstructed ONLY on severe (25..32) = 8 pts;
     # mild (12..15) uses NPHI_ENV_CORR without setting synthetic flag!
@@ -708,7 +712,9 @@ def test_reconstruct_badhole_nd_sonic_vsh_and_neu_from_rhob_methods():
     assert res_sonic["rhob_summary"]["method_used"] == "gardner"
     assert res_sonic["nphi_summary"]["method_used"] == "sonic_vsh"
     assert res_sonic["nphi_summary"]["sonic_calibrated"] is True
-    assert float(np.mean(np.abs(res_sonic["nphi_corr"][25:33] - nphi_true[25:33]))) < 0.04
+    assert (
+        float(np.mean(np.abs(res_sonic["nphi_corr"][25:33] - nphi_true[25:33]))) < 0.04
+    )
 
     # 2. Gardner RHOB + Crossplot-consistent neu_from_rhob NPHI
     res_xplot = reconstruct_badhole_nd(
@@ -826,9 +832,13 @@ def test_workspace_litho_poro_joint_nd_eliminates_false_clay_bias_in_severe_wash
     )
     assert r_qaqc_nd.status_code == 200, r_qaqc_nd.text
     q_body = r_qaqc_nd.json()
-    assert q_body["reconstruct_summary"]["reconstructed_count"] == 11  # 8 severe + 3 mild
+    assert (
+        q_body["reconstruct_summary"]["reconstructed_count"] == 11
+    )  # 8 severe + 3 mild
     assert q_body["nphi_reconstruct_summary"]["enabled"] is True
-    assert q_body["nphi_reconstruct_summary"]["reconstructed_count"] == 8  # severe only!
+    assert (
+        q_body["nphi_reconstruct_summary"]["reconstructed_count"] == 8
+    )  # severe only!
     assert q_body["joint_summary"]["joint_multivariate"] is True
     assert "NPHI_NEU_CORR" in q_body["data"]
     assert "NPHI_SYN" in q_body["data"]
@@ -1082,7 +1092,9 @@ def test_reconstruct_badhole_nd_three_stage_dtc_rhob_dts_cascade():
     assert res["dtc_summary"]["reconstructed_count"] >= 4
     assert res["dts_summary"]["reconstructed_count"] >= 8
     # Because Stage 1 repaired DTC before Stage 2, RHOB and NPHI recovery remain accurate
-    assert float(np.mean(np.abs(res["rhob_corr"][25:33] - w["rhob_true"][25:33]))) < 0.08
+    assert (
+        float(np.mean(np.abs(res["rhob_corr"][25:33] - w["rhob_true"][25:33]))) < 0.08
+    )
     assert float(np.mean(np.abs(res["nphi_corr"][25:33] - w["nphi"][25:33]))) < 0.05
     assert float(np.mean(np.abs(res["dts_corr"][25:33] - dts_true[25:33]))) < 15.0
     assert res["joint_summary"]["dtc_enabled"] is True
@@ -1104,11 +1116,15 @@ def test_badhole_flagging_buffer_and_bridge_gap():
     df.loc[10:12, "CALI"] = 13.0
     df.loc[15:17, "CALI"] = 13.0
 
-    base = badhole_flagging(df, thold=2.0, auto_bitsize=False, buffer_pts=0, bridge_gap=0)
+    base = badhole_flagging(
+        df, thold=2.0, auto_bitsize=False, buffer_pts=0, bridge_gap=0
+    )
     assert int(base["BADHOLE"].sum()) == 6
     assert base.loc[13, "BADHOLE"] == 0 and base.loc[14, "BADHOLE"] == 0
 
-    bridged = badhole_flagging(df, thold=2.0, auto_bitsize=False, buffer_pts=1, bridge_gap=2)
+    bridged = badhole_flagging(
+        df, thold=2.0, auto_bitsize=False, buffer_pts=1, bridge_gap=2
+    )
     # Gap (13, 14) bridged + 1-sample shoulders at 9 and 18 -> 10 samples total (9..18)
     assert np.all(bridged.loc[9:18, "BADHOLE"].to_numpy() == 1)
     assert int(bridged["BADHOLE"].sum()) == 10

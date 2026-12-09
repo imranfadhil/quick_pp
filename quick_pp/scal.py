@@ -1099,7 +1099,13 @@ def extract_relperm_endpoints(
         return out
     swc = float(np.min(sw_arr[any_mask]))
     sw_max = float(np.max(sw_arr[any_mask]))
-    out.update({"swc": round(swc, 4), "sw_max": round(sw_max, 4), "sor": round(1.0 - sw_max, 4)})
+    out.update(
+        {
+            "swc": round(swc, 4),
+            "sw_max": round(sw_max, 4),
+            "sor": round(1.0 - sw_max, 4),
+        }
+    )
     if mask_w.any():
         idx = np.flatnonzero(mask_w)[np.argmax(sw_arr[mask_w])]
         out["krw_at_sor"] = round(float(krw_arr[idx]), 5)
@@ -1142,7 +1148,11 @@ def qc_relperm_sample(
     mask_o = finite_sw & np.isfinite(kro_arr)
     n_pts = int((mask_w | mask_o).sum())
     if n_pts < 3:
-        _flag("few_points", "warning", f"Only {n_pts} saturation point(s); at least 3 are needed for a shape fit.")
+        _flag(
+            "few_points",
+            "warning",
+            f"Only {n_pts} saturation point(s); at least 3 are needed for a shape fit.",
+        )
     if np.any(sw_arr[finite_sw] < 0) or np.any(sw_arr[finite_sw] > 1):
         _flag("sw_range", "error", "Sw outside 0-1.")
     for name, arr, mask in (("krw", krw_arr, mask_w), ("kro", kro_arr, mask_o)):
@@ -1521,7 +1531,14 @@ def generate_swof_table(
 
     if pc_values is not None and len(pc_values) == len(sw_grid):
         pcow = np.asarray(pc_values, dtype=float).copy()
-        pcow = np.clip(pcow, 0.0, max(float(pc_max), float(np.nanmax(pcow)) if np.any(np.isfinite(pcow)) else float(pc_max)))
+        pcow = np.clip(
+            pcow,
+            0.0,
+            max(
+                float(pc_max),
+                float(np.nanmax(pcow)) if np.any(np.isfinite(pcow)) else float(pc_max),
+            ),
+        )
         # Enforce monotonic non-increasing capillary pressure with Sw
         pcow = np.minimum.accumulate(pcow)
     else:
@@ -1598,16 +1615,17 @@ def generate_sgof_table(
     krog[sg_grid >= sg_max_mobile - 1e-9] = 0.0
 
     if pcog_values is not None and len(pcog_values) == len(sg_grid):
-        pcog = np.maximum.accumulate(np.maximum(np.asarray(pcog_values, dtype=float), 0.0))
-    else:
-        s_liq_norm = np.clip(
-            (sg_max - sg_grid) / max(sg_max, 1e-6), 1e-3, 1.0
+        pcog = np.maximum.accumulate(
+            np.maximum(np.asarray(pcog_values, dtype=float), 0.0)
         )
+    else:
+        s_liq_norm = np.clip((sg_max - sg_grid) / max(sg_max, 1e-6), 1e-3, 1.0)
         pcog = np.where(
             sg_grid <= 1e-9,
             0.0,
             np.clip(
-                float(pcog_entry) * np.power(s_liq_norm, -1.0 / max(float(pcog_exponent), 0.1)),
+                float(pcog_entry)
+                * np.power(s_liq_norm, -1.0 / max(float(pcog_exponent), 0.1)),
                 0.0,
                 float(pcog_max),
             ),
@@ -1690,7 +1708,9 @@ def generate_jfunc_table(
             j_vals = a_safe * np.power(swn, -b_safe)
         else:
             j_vals = np.power(np.maximum(swn / a_safe, 1e-9), 1.0 / b_safe)
-    j_vals = np.where(np.isfinite(j_vals), np.clip(j_vals, 0.0, float(j_max)), float(j_max))
+    j_vals = np.where(
+        np.isfinite(j_vals), np.clip(j_vals, 0.0, float(j_max)), float(j_max)
+    )
     j_vals = np.where(sw_arr >= 1.0 - 1e-9, 0.0, j_vals)
     # Enforce monotonically non-increasing J as Sw increases
     j_vals = np.minimum.accumulate(j_vals)

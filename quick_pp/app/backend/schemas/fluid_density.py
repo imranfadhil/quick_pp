@@ -34,18 +34,26 @@ class FluidDensityConfig(BaseModel):
         default=None,
         ge=0.0,
         le=350000.0,
-        description="Mud-filtrate salinity (ppm NaCl). Overrides rmf_surface.",
+        description="Mud-filtrate salinity (ppm NaCl). Primary input when filtrate_primary='salinity'.",
+    )
+    filtrate_primary: Optional[Literal["rmf", "salinity"]] = Field(
+        default=None,
+        description=(
+            "Which WBM filtrate input defines the fallback/manual filtrate. 'rmf' derives salinity "
+            "from rmf_surface @ rmf_meas_temp_c; 'salinity' ignores rmf_surface and derives Rmf from "
+            "mud_salinity_ppm. None keeps the legacy behaviour (salinity drives density, Rmf drives resistivity)."
+        ),
     )
     rmf_surface: Optional[float] = Field(
         default=None,
         gt=0.0,
         description="Surface mud-filtrate resistivity (ohm.m) used to back-calculate salinity.",
     )
-    rmf_meas_temp_c: float = Field(
-        default=25.0,
+    rmf_meas_temp_c: Optional[float] = Field(
+        default=None,
         ge=0.0,
         le=200.0,
-        description="Temperature of the rmf_surface measurement (degC).",
+        description="Temperature of the rmf_surface measurement (degC). None falls back to the well header, then 25 degC.",
     )
     obm_filtrate_density: float = Field(
         default=0.82,

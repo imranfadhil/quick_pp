@@ -151,11 +151,15 @@ def _integrate_overburden_mpa(rhob, tvd_m):
     density = np.asarray(rhob, dtype=float)
     depth = np.asarray(tvd_m, dtype=float)
     if density.shape != depth.shape or density.ndim != 1:
-        raise ValueError("rhob and tvd must be one-dimensional arrays with matching shapes.")
+        raise ValueError(
+            "rhob and tvd must be one-dimensional arrays with matching shapes."
+        )
 
     valid = np.isfinite(depth) & np.isfinite(density) & (depth >= 0) & (density > 0)
     if not np.any(valid):
-        raise ValueError("At least one finite, non-negative TVD and positive RHOB sample is required.")
+        raise ValueError(
+            "At least one finite, non-negative TVD and positive RHOB sample is required."
+        )
 
     valid_depth = depth[valid]
     valid_density = density[valid]
@@ -229,8 +233,14 @@ def estimate_log_stress_profile(
     md_arr = np.asarray(md, dtype=float)
     tvd_arr = np.asarray(tvd, dtype=float)
     rhob_arr = np.asarray(rhob, dtype=float)
-    if md_arr.ndim != 1 or tvd_arr.shape != md_arr.shape or rhob_arr.shape != md_arr.shape:
-        raise ValueError("md, tvd, and rhob must be one-dimensional arrays with matching shapes.")
+    if (
+        md_arr.ndim != 1
+        or tvd_arr.shape != md_arr.shape
+        or rhob_arr.shape != md_arr.shape
+    ):
+        raise ValueError(
+            "md, tvd, and rhob must be one-dimensional arrays with matching shapes."
+        )
     if depth_unit not in {"ft", "m"}:
         raise ValueError("depth_unit must be 'ft' or 'm'.")
     if not np.isfinite(pore_pressure_gradient) or pore_pressure_gradient < 0:
@@ -255,10 +265,7 @@ def estimate_log_stress_profile(
         if dtc_arr.shape != md_arr.shape or dts_arr.shape != md_arr.shape:
             raise ValueError("dtc and dts must match the shape of md.")
         valid_sonic = (
-            np.isfinite(dtc_arr)
-            & np.isfinite(dts_arr)
-            & (dtc_arr > 0)
-            & (dts_arr > 0)
+            np.isfinite(dtc_arr) & np.isfinite(dts_arr) & (dtc_arr > 0) & (dts_arr > 0)
         )
         vp_vs = np.zeros(md_arr.shape, dtype=float)
         vp_vs[valid_sonic] = dts_arr[valid_sonic] / dtc_arr[valid_sonic]

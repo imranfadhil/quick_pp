@@ -47,7 +47,9 @@ class VolumetricUncertaintyInput(BaseModel):
         default=None,
         description="Optional recovery factor bound (min, max) or (min, max, mean, std)",
     )
-    n_try: int = Field(5000, ge=10, le=100000, description="Number of LHS Monte Carlo trials")
+    n_try: int = Field(
+        5000, ge=10, le=100000, description="Number of LHS Monte Carlo trials"
+    )
     percentile: List[float] = Field(
         default_factory=lambda: [10.0, 50.0, 90.0],
         description="Percentiles to compute",
@@ -71,13 +73,16 @@ class LogUncertaintyInput(BaseModel):
         "double", description="'single' or 'double' when model='carbonate'"
     )
     carbonate_type: str = Field(
-        "limestone", description="'limestone' or 'dolostone' when carbonate_model='single'"
+        "limestone",
+        description="'limestone' or 'dolostone' when carbonate_model='single'",
     )
     water_salinity: Optional[float] = Field(
         default=None, description="Optional water salinity (ppm) for baseline Rw"
     )
     seed: Optional[int] = Field(42, description="Random seed for LHS sampler")
-    data: List[dict] = Field(..., description="Well log records (DEPTH, NPHI, RHOB, RT, GR, etc.)")
+    data: List[dict] = Field(
+        ..., description="Well log records (DEPTH, NPHI, RHOB, RT, GR, etc.)"
+    )
 
 
 class StochasticReservoirSummaryInput(BaseModel):
@@ -218,12 +223,16 @@ async def calculate_stochastic_reservoir_summary_endpoint(
             if c in res["cpi_df"].columns
         ]
         return {
-            "cpi": res["cpi_df"][cpi_cols].replace({np.nan: None}).to_dict(orient="records"),
-            "summary": res["summary_df"].replace({np.nan: None}).to_dict(orient="records"),
+            "cpi": res["cpi_df"][cpi_cols]
+            .replace({np.nan: None})
+            .to_dict(orient="records"),
+            "summary": res["summary_df"]
+            .replace({np.nan: None})
+            .to_dict(orient="records"),
             "volumetrics": res["volumetrics"],
         }
     except Exception as e:
         raise HTTPException(
-            status_code=400, detail=f"Error calculating stochastic reservoir summary: {e}"
+            status_code=400,
+            detail=f"Error calculating stochastic reservoir summary: {e}",
         ) from e
-

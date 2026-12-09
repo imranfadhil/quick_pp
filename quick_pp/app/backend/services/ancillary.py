@@ -2383,7 +2383,11 @@ def save_scal_kr_conditions(
             well.replace_relperm_conditions(rows)
             updated = well.get_relperm_conditions()
         invalidate_well_cache(project_id=project_id, well_name=str(target_well))
-        return {"status": "success", "well_name": str(target_well), "conditions": updated}
+        return {
+            "status": "success",
+            "well_name": str(target_well),
+            "conditions": updated,
+        }
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
@@ -4741,7 +4745,9 @@ def commit_ancillary_data(
                             if not s_name or s_name.lower() in ("nan", "none"):
                                 s_name = f"KR-{idx + 1}"
                             d_v = (
-                                _convert_ancillary_numeric(r.get(d_col), d_unit, "DEPTH")
+                                _convert_ancillary_numeric(
+                                    r.get(d_col), d_unit, "DEPTH"
+                                )
                                 if d_col
                                 else 0.0
                             )
@@ -4756,19 +4762,27 @@ def commit_ancillary_data(
                                 val = (
                                     _convert_ancillary_numeric(r.get(src), unit, conv)
                                     if conv
-                                    else _convert_ancillary_numeric(r.get(src), None, target)
+                                    else _convert_ancillary_numeric(
+                                        r.get(src), None, target
+                                    )
                                 )
                                 if val is not None:
                                     entry[field] = val
                             if wet_col and not entry.get("wettability"):
                                 wv = r.get(wet_col)
-                                if wv is not None and str(wv).strip().lower() not in ("", "nan", "none"):
+                                if wv is not None and str(wv).strip().lower() not in (
+                                    "",
+                                    "nan",
+                                    "none",
+                                ):
                                     entry["wettability"] = (
-                                        str(wv).strip().lower().replace(" ", "_").replace("-", "_")
+                                        str(wv)
+                                        .strip()
+                                        .lower()
+                                        .replace(" ", "_")
+                                        .replace("-", "_")
                                     )
-                        cond_rows = [
-                            c for c in cond_by_plug.values() if len(c) > 2
-                        ]
+                        cond_rows = [c for c in cond_by_plug.values() if len(c) > 2]
                         if cond_rows:
                             well.replace_relperm_conditions(cond_rows)
 

@@ -1181,3 +1181,87 @@ def test_porosity_comparison_honors_hole_sections_during_isolated_evaluation(
     assert rho_mf[-1] < 0.85
     # avg_weighted should also differ from static 1.0 in the lower OBM section
     assert body["curves"]["avg_weighted"][-1] < body["curves"]["avg_weighted"][0]
+
+
+def test_workspace_filtrate_primary_and_rmf_temp_precedence():
+    """Single primary filtrate input and config > header precedence for the Rmf temperature."""
+    import pandas as pd
+
+    from quick_pp.app.backend.schemas.fluid_density import FluidDensityConfig
+    from quick_pp.app.backend.services.workspace import _compute_continuous_rho_fluid
+    from quick_pp.porosity import salinity_from_rmf
+
+    n = 10
+    tvd = np.full(n, 2500.0)
+    df = pd.DataFrame(
+        {"DEPTH": tvd, "TVD": tvd, "RXO": np.full(n, 4.0), "RT": np.full(n, 40.0)}
+    )
+
+    def run(**kw):
+        cfg = FluidDensityConfig(
+            mode="iterative_sxo",
+            mud_type="WBM",
+            rxo_curve="RXO",
+            rt_curve="RT",
+            **kw,
+        )
+        return _compute_continuous_rho_fluid(
+            df=df,
+            depth=df["DEPTH"],
+            rhob_v=np.full(n, 2.30),
+            rho_ma=np.full(n, RHO_MA),
+            cfg=cfg,
+        )
+
+    # primary='rmf': salinity is derived from Rmf @ T, the salinity field is ignored.
+    res = run(
+        rmf_surface=0.25,
+        rmf_meas_temp_c=25.0,
+        mud_salinity_ppm=150000.0,
+        filtrate_primary="rmf",
+    )
+    assert res["SALINITY_PPM"][0] == pytest.approx(
+        salinity_from_rmf(0.25, 25.0), rel=1e-6
+    )
+
+    # primary='salinity': the salinity field is used as-is.
+    res = run(
+        rmf_surface=0.25,
+        rmf_meas_temp_c=25.0,
+        mud_salinity_ppm=150000.0,
+        filtrate_primary="salinity",
+    )
+    assert res["SALINITY_PPM"][0] == pytest.approx(150000.0)
+
+    # Legacy (None): salinity drives density exactly as before.
+    res = run(rmf_surface=0.25, mud_salinity_ppm=150000.0)
+    assert res["SALINITY_PPM"][0] == pytest.approx(150000.0)
+
+    # Rmf temperature: an explicit config value beats the header; None falls back to it.
+    hdr = {"rmf_temp": 60.0}
+    cfg_kwargs = {"rmf_surface": 0.25, "filtrate_primary": "rmf"}
+
+    def run_hdr(temp):
+        cfg = FluidDensityConfig(
+            mode="iterative_sxo",
+            mud_type="WBM",
+            rxo_curve="RXO",
+            rt_curve="RT",
+            rmf_meas_temp_c=temp,
+            **cfg_kwargs,
+        )
+        return _compute_continuous_rho_fluid(
+            df=df,
+            depth=df["DEPTH"],
+            rhob_v=np.full(n, 2.30),
+            rho_ma=np.full(n, RHO_MA),
+            cfg=cfg,
+            well_header=hdr,
+        )
+
+    assert run_hdr(25.0)["SALINITY_PPM"][0] == pytest.approx(
+        salinity_from_rmf(0.25, 25.0), rel=1e-6
+    )
+    assert run_hdr(None)["SALINITY_PPM"][0] == pytest.approx(
+        salinity_from_rmf(0.25, 60.0), rel=1e-6
+    )

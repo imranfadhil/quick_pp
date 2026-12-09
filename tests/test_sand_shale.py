@@ -56,7 +56,9 @@ def test_sand_shale_zero_coordinates_preserved():
         wet_clay_point=(0.40, 2.40),
         fluid_point=(1.0, 1.0),
     )
-    vsand, vcld, _ = model.estimate_lithology(np.array([0.1, 0.2]), np.array([2.4, 2.5]))
+    vsand, vcld, _ = model.estimate_lithology(
+        np.array([0.1, 0.2]), np.array([2.4, 2.5])
+    )
     assert model.dry_sand_point == (0.0, 2.65)
     assert model.dry_clay_point == (0.33, 2.71)
     assert model.wet_clay_point == (0.40, 2.40)
@@ -83,9 +85,15 @@ def test_workspace_sand_shale_lithology_and_porosity(monkeypatch):
         }
     )
 
-    monkeypatch.setattr(workspace, "_get_filtered_well_df", lambda *args, **kwargs: df.copy())
-    monkeypatch.setattr(workspace, "_update_in_memory_well_cache", lambda *args, **kwargs: None)
-    monkeypatch.setattr(workspace, "_record_well_model_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        workspace, "_get_filtered_well_df", lambda *args, **kwargs: df.copy()
+    )
+    monkeypatch.setattr(
+        workspace, "_update_in_memory_well_cache", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        workspace, "_record_well_model_config", lambda *args, **kwargs: None
+    )
 
     req = WorkspaceLithologyRequest(
         model="sand_shale",
@@ -108,7 +116,9 @@ def test_workspace_sand_shale_lithology_and_porosity(monkeypatch):
     df_with_litho = df.copy()
     for col in ("VSAND", "VCLAY", "VSILT", "VSHALE"):
         df_with_litho[col] = data[col]
-    monkeypatch.setattr(workspace, "_get_filtered_well_df", lambda *args, **kwargs: df_with_litho.copy())
+    monkeypatch.setattr(
+        workspace, "_get_filtered_well_df", lambda *args, **kwargs: df_with_litho.copy()
+    )
 
     poro_req = WorkspacePorosityRequest(
         method="den",
@@ -121,4 +131,3 @@ def test_workspace_sand_shale_lithology_and_porosity(monkeypatch):
     p_data = poro_res["data"]
     assert "PHIT" in p_data
     assert "PHIE" in p_data
-

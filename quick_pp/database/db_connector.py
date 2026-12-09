@@ -484,7 +484,7 @@ class DBConnector:
                     conn.execute(
                         text(
                             'UPDATE "relative_permeability" SET "process" = \'drainage\' '
-                            "WHERE \"process\" IS NULL OR \"process\" = ''"
+                            'WHERE "process" IS NULL OR "process" = \'\''
                         )
                     )
             except Exception:
@@ -859,7 +859,13 @@ class DBConnector:
                     """)
                     base_cols = [
                         c
-                        for c in ("relperm_id", "sample_id", "saturation", "kr", "phase")
+                        for c in (
+                            "relperm_id",
+                            "sample_id",
+                            "saturation",
+                            "kr",
+                            "phase",
+                        )
                         if c in old_cols
                     ]
                     src_exprs = [f'"{c}"' for c in base_cols]

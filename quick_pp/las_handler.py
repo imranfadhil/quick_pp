@@ -560,7 +560,9 @@ def check_index_consistent(welly_object):
 _LAS_HEADER_VALUE_MAX_LEN = 64
 
 
-def _sanitize_las_header_value(val: Any, max_len: int = _LAS_HEADER_VALUE_MAX_LEN) -> Any:
+def _sanitize_las_header_value(
+    val: Any, max_len: int = _LAS_HEADER_VALUE_MAX_LEN
+) -> Any:
     """Make a header value safe for a fixed-layout LAS 2.0 ``~Params``/``~Well`` line.
 
     lasio right-aligns every value in a section to the width of the longest one, so a

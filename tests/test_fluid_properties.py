@@ -70,9 +70,7 @@ def test_brine_density_accounts_for_thermal_expansion_and_salinity():
 
     assert float(pure_water["RHO_W"]) < 0.93
     assert float(brine["RHO_W"]) > 1.05
-    assert float(brine["HI_W"]) == pytest.approx(
-        float(brine["RHO_W"]) * 0.8
-    )
+    assert float(brine["HI_W"]) == pytest.approx(float(brine["RHO_W"]) * 0.8)
 
 
 def test_depth_profiles_and_explicit_pressure_temperature_curves():

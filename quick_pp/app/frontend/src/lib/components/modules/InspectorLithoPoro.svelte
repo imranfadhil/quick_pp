@@ -34,6 +34,12 @@
 	} from '$lib/utils/lithology';
 	import { resolveHcQcFiltrate } from '$lib/utils/hcCorrQc';
 	import {
+		deepestSection,
+		effectiveSectionFiltrate,
+		filtrateWarnings,
+		seedFiltrateFromSection
+	} from '$lib/utils/filtrate';
+	import {
 		buildPoroStatsTooltip,
 		buildVshStatsTooltip,
 		gradeCcc,
@@ -666,31 +672,8 @@
 			lastLithoHeaderSyncGen = gen;
 			if (!untrack(() => moduleParams.status['litho-poro']?.matched)) {
 				syncHeaderToLithoParams(hdr, workbench.lithoParams);
-				const deepest = [...wellData.holeSections].sort((a, b) => b.bottom - a.bottom)[0];
-				if (deepest) {
-					if (deepest.mud_type === 'OBM' || deepest.mud_type === 'SBM') {
-						workbench.lithoParams.fluidDensityMudType = 'OBM';
-					} else if (deepest.mud_type === 'WBM') {
-						workbench.lithoParams.fluidDensityMudType = 'WBM';
-					}
-					if (deepest.mud_salinity != null && Number.isFinite(deepest.mud_salinity)) {
-						workbench.lithoParams.fluidDensitySalinityPpm = deepest.mud_salinity;
-					}
-					if (deepest.rmf != null && Number.isFinite(deepest.rmf) && deepest.rmf > 0) {
-						workbench.lithoParams.fluidDensityRmf = deepest.rmf;
-					}
-					if (deepest.rmf_temp != null && Number.isFinite(deepest.rmf_temp)) {
-						workbench.lithoParams.fluidDensityRmfTempC = deepest.rmf_temp;
-					}
-					if (
-						deepest.filtrate_density != null &&
-						Number.isFinite(deepest.filtrate_density) &&
-						deepest.filtrate_density > 0 &&
-						(deepest.mud_type === 'OBM' || deepest.mud_type === 'SBM')
-					) {
-						workbench.lithoParams.fluidDensityObmBase = deepest.filtrate_density;
-					}
-				}
+				seedFiltrateFromSection(deepestSection(wellData.holeSections), workbench.lithoParams);
+				markFiltrateProvenance();
 			}
 		}
 	});
@@ -738,20 +721,192 @@
 		return salinityFromRmf(r, Number.isFinite(t) ? t : 20);
 	});
 
-	const filtrateMismatchWarning = $derived.by(() => {
-		if (workbench.lithoParams.fluidDensityMudType !== 'WBM') return null;
-		const r = Number(workbench.lithoParams.fluidDensityRmf);
-		const t = Number(workbench.lithoParams.fluidDensityRmfTempC);
-		const s = Number(workbench.lithoParams.fluidDensitySalinityPpm);
-		if (Number.isFinite(r) && r > 0 && Number.isFinite(s) && s > 0 && derivedFiltrateSalinity != null) {
-			const ratio = s / derivedFiltrateSalinity;
-			if (ratio > 1.4 || ratio < 0.6) {
-				const tempStr = Number.isFinite(t) ? `${t}°C` : '20°C';
-				return `Mud Salinity (${s.toLocaleString()} ppm) differs significantly from Rmf-derived NaCl equivalent (~${derivedFiltrateSalinity.toLocaleString()} ppm @ ${tempStr}).`;
-			}
-		}
-		return null;
+	const filtratePrimary = $derived(workbench.lithoParams.fluidDensityFiltratePrimary ?? 'rmf');
+	const filtrateIssues = $derived(
+		filtrateWarnings(
+			workbench.lithoParams,
+			wellData.holeSections,
+			workbench.lithoParams.fluidDensityUseHoleSections
+		)
+	);
+	const effectiveSections = $derived(
+		[...wellData.holeSections]
+			.sort((a, b) => a.top - b.top)
+			.map((s) => effectiveSectionFiltrate(s, workbench.lithoParams))
+	);
+
+	type FiltrateProv = 'default' | 'header' | 'section' | 'edited' | 'saved';
+	let filtrateProv = $state<{ salinity: FiltrateProv; rmf: FiltrateProv; temp: FiltrateProv }>({
+		salinity: 'default',
+		rmf: 'default',
+		temp: 'default'
 	});
+	function markFiltrateProvenance() {
+		const hdr: Record<string, any> = wellData.header || {};
+		const deepest = deepestSection(wellData.holeSections);
+		const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v);
+		const pick = (secOk: boolean, hdrOk: boolean): FiltrateProv =>
+			secOk ? 'section' : hdrOk ? 'header' : 'default';
+		filtrateProv = {
+			salinity: pick(
+				num(deepest?.mud_salinity),
+				num(hdr.mud_filtrate_salinity) || (num(hdr.rmf) && hdr.rmf > 0)
+			),
+			rmf: pick(num(deepest?.rmf) && (deepest?.rmf as number) > 0, num(hdr.rmf) && hdr.rmf > 0),
+			temp: pick(num(deepest?.rmf_temp), num(hdr.rmf_temp) || num(hdr.surface_temp))
+		};
+		applyFiltratePrimaryFromProvenance();
+	}
+	/** Rmf when known, otherwise salinity (avoids silently using the 0.5 ohm.m default over a real salinity). */
+	function applyFiltratePrimaryFromProvenance() {
+		workbench.lithoParams.fluidDensityFiltratePrimary =
+			filtrateProv.rmf === 'default' && filtrateProv.salinity !== 'default' ? 'salinity' : 'rmf';
+	}
+	const PROV_LABEL: Record<FiltrateProv, string> = {
+		default: 'Default',
+		header: 'Header',
+		section: 'Section',
+		edited: 'Edited',
+		saved: 'Saved'
+	};
+	const PROV_CLASS: Record<FiltrateProv, string> = {
+		default: 'bg-slate-100 text-slate-500',
+		header: 'bg-sky-100 text-sky-800',
+		section: 'bg-emerald-100 text-emerald-800',
+		edited: 'bg-amber-100 text-amber-800',
+		saved: 'bg-violet-100 text-violet-800'
+	};
+
+	// Debounced re-run for filtrate scrubbers: drag/typing fires onchange on every step,
+	// so only the last value within the window triggers a solver run. Ctrl/Cmd+Enter
+	// (the scrubber's onrun) flushes immediately.
+	const FILTRATE_RUN_DEBOUNCE_MS = 600;
+	let filtrateRunTimer: ReturnType<typeof setTimeout> | null = null;
+	function cancelFiltrateRun() {
+		if (filtrateRunTimer) {
+			clearTimeout(filtrateRunTimer);
+			filtrateRunTimer = null;
+		}
+	}
+	function scheduleFiltrateRun(field?: 'salinity' | 'rmf' | 'temp') {
+		if (field) filtrateProv[field] = 'edited';
+		cancelFiltrateRun();
+		filtrateRunTimer = setTimeout(() => {
+			filtrateRunTimer = null;
+			executeLithoPoro(false);
+		}, FILTRATE_RUN_DEBOUNCE_MS);
+	}
+	function flushFiltrateRun() {
+		cancelFiltrateRun();
+		executeLithoPoro(false);
+	}
+	$effect(() => cancelFiltrateRun);
+
+	// Saved parameter snapshots restore the filtrate values verbatim: label them as such.
+	$effect(() => {
+		if (moduleParams.status['litho-poro']?.matched) {
+			untrack(() => {
+				filtrateProv = { salinity: 'saved', rmf: 'saved', temp: 'saved' };
+			});
+		}
+	});
+
+	// Refresh provenance when the well header is saved (not on well load, which is handled above).
+	let lastHdrSig = '';
+	let lastHdrGen = -1;
+	$effect(() => {
+		const gen = wellData.wellLoadGeneration;
+		const h: Record<string, any> = wellData.header || {};
+		const sig = JSON.stringify([
+			h.mud_type,
+			h.rmf,
+			h.rmf_temp,
+			h.surface_temp,
+			h.mud_filtrate_salinity,
+			h.mud_filtrate_density
+		]);
+		untrack(() => {
+			if (gen !== lastHdrGen) {
+				lastHdrGen = gen;
+				lastHdrSig = sig;
+				return;
+			}
+			if (sig === lastHdrSig) return;
+			lastHdrSig = sig;
+			// saveWellHeader has already pushed the header into lithoParams; reflect that origin.
+			const lp = workbench.lithoParams;
+			const num = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+			const next = { ...filtrateProv };
+			if (num(h.rmf) && h.rmf > 0 && lp.fluidDensityRmf === h.rmf) next.rmf = 'header';
+			const hdrTemp = h.rmf_temp ?? h.surface_temp;
+			if (num(hdrTemp) && hdrTemp > 0 && lp.fluidDensityRmfTempC === hdrTemp) next.temp = 'header';
+			if (
+				(num(h.mud_filtrate_salinity) && lp.fluidDensitySalinityPpm === h.mud_filtrate_salinity) ||
+				(!num(h.mud_filtrate_salinity) && num(h.rmf) && h.rmf > 0 && next.rmf === 'header')
+			) {
+				next.salinity = 'header';
+			}
+			const changed =
+				next.rmf !== filtrateProv.rmf ||
+				next.temp !== filtrateProv.temp ||
+				next.salinity !== filtrateProv.salinity;
+			if (!changed) return;
+			filtrateProv = next;
+			applyFiltratePrimaryFromProvenance();
+			if (lp.fluidDensityMode !== 'static') scheduleFiltrateRun();
+		});
+	});
+
+	/** Previous manual values, so the Manual Override seed can be undone. */
+	let filtrateUndo = $state<null | {
+		mudType: 'WBM' | 'OBM' | 'SBM';
+		salinity: number;
+		rmf: number;
+		temp: number;
+		obmBase: number;
+		prov: { salinity: FiltrateProv; rmf: FiltrateProv; temp: FiltrateProv };
+	}>(null);
+	function enterManualOverride() {
+		const lp = workbench.lithoParams;
+		const isManual = (p: FiltrateProv) => p === 'edited' || p === 'saved';
+		const hasEdits =
+			isManual(filtrateProv.salinity) || isManual(filtrateProv.rmf) || isManual(filtrateProv.temp);
+		// Manual edits are never overwritten. Otherwise seed from the deepest section,
+		// keeping a snapshot so the seed can be undone.
+		filtrateUndo = null;
+		if (!hasEdits && deepestSection(wellData.holeSections)) {
+			filtrateUndo = {
+				mudType: lp.fluidDensityMudType,
+				salinity: lp.fluidDensitySalinityPpm,
+				rmf: lp.fluidDensityRmf,
+				temp: lp.fluidDensityRmfTempC,
+				obmBase: lp.fluidDensityObmBase,
+				prov: { ...filtrateProv }
+			};
+			seedFiltrateFromSection(deepestSection(wellData.holeSections), lp);
+			markFiltrateProvenance();
+		}
+		lp.fluidDensityUseHoleSections = false;
+		executeLithoPoro(false);
+	}
+	function undoManualOverride() {
+		const u = filtrateUndo;
+		if (!u) return;
+		const lp = workbench.lithoParams;
+		lp.fluidDensityMudType = u.mudType;
+		lp.fluidDensitySalinityPpm = u.salinity;
+		lp.fluidDensityRmf = u.rmf;
+		lp.fluidDensityRmfTempC = u.temp;
+		lp.fluidDensityObmBase = u.obmBase;
+		filtrateProv = { ...u.prov };
+		filtrateUndo = null;
+		executeLithoPoro(false);
+	}
+	function reseedFromSection() {
+		seedFiltrateFromSection(deepestSection(wellData.holeSections), workbench.lithoParams);
+		markFiltrateProvenance();
+		executeLithoPoro(false);
+	}
 
 	let lithoPoroRunId = 0;
 	async function executeLithoPoro(persist: boolean = false) {
@@ -833,10 +988,7 @@
 				: [lp.drySandNphi, lp.drySandRhob];
 
 		const resolveHcFiltrate = () => {
-			const deepestHs =
-				wellData.holeSections.length > 0
-					? [...wellData.holeSections].sort((a, b) => b.bottom - a.bottom)[0]
-					: null;
+			const deepestHs = deepestSection(wellData.holeSections);
 			const rawMud = (
 				deepestHs?.mud_type ??
 				wellData.header?.mud_type ??
@@ -1833,21 +1985,134 @@
 						)} g/cc).
 					</p>
 				{:else}
-					{#if wellData.holeSections.length > 0}
-						<div class="mt-1.5 space-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
-							<div class="flex items-center justify-between text-[10px]">
-								<span class="font-semibold text-[var(--text-primary)]">Mud Filtrate Source</span>
+					{#snippet filtrateFields()}
+						<div class="grid grid-cols-2 gap-1">
+							{#each [
+								['WBM', 'WBM'],
+								['OBM', 'OBM / SBM']
+							] as [mud, label]}
 								<button
 									type="button"
 									onclick={() => {
-										workbench.ancillarySubTab = 'hole_sections';
-										workbench.singleWellStep = 'ancillary';
+										workbench.lithoParams.fluidDensityMudType = mud as 'WBM' | 'OBM' | 'SBM';
+										executeLithoPoro(false);
 									}}
-									class="font-semibold text-blue-700 hover:underline"
+									class="h-6 rounded-xs border px-1.5 text-[10px] font-semibold transition-colors {workbench
+										.lithoParams.fluidDensityMudType === mud
+										? 'border-emerald-700 bg-emerald-700 text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
 								>
-									Edit Hole ({wellData.holeSections.length}) →
+									{label}
 								</button>
+							{/each}
+						</div>
+						{#if workbench.lithoParams.fluidDensityMudType === 'WBM'}
+							<div class="mt-1 flex items-center justify-between gap-2 text-[10px]">
+								<span class="font-medium text-[var(--text-primary)]">Define filtrate by</span>
+								<div class="grid grid-cols-2 gap-0.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5">
+									{#each [
+										['rmf', 'Rmf @ T'],
+										['salinity', 'Salinity']
+									] as [p, label]}
+										<button
+											type="button"
+											onclick={() => {
+												workbench.lithoParams.fluidDensityFiltratePrimary = p as 'rmf' | 'salinity';
+												executeLithoPoro(false);
+											}}
+											class="h-5 rounded-xs px-2 font-medium transition-colors {filtratePrimary === p
+												? 'bg-[var(--bg-surface)] font-semibold text-emerald-700 shadow-2xs'
+												: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+										>
+											{label}
+										</button>
+									{/each}
+								</div>
 							</div>
+							{#if filtratePrimary === 'rmf'}
+								<NumericScrubber
+									label="Rmf"
+									bind:value={workbench.lithoParams.fluidDensityRmf}
+									unit="ohm.m"
+									min={0.001}
+									max={10}
+									step={0.001}
+									decimals={3}
+									onchange={() => scheduleFiltrateRun('rmf')}
+									onrun={flushFiltrateRun}
+								/>
+								<NumericScrubber
+									label="Measured at"
+									bind:value={workbench.lithoParams.fluidDensityRmfTempC}
+									unit="°C"
+									min={0}
+									max={200}
+									step={1}
+									onchange={() => scheduleFiltrateRun('temp')}
+									onrun={flushFiltrateRun}
+								/>
+								<div class="px-0.5 text-[9.5px] text-[var(--text-muted)]">
+									Salinity derived: ~{derivedFiltrateSalinity != null
+										? derivedFiltrateSalinity.toLocaleString()
+										: '—'} ppm (NaCl equivalent), used for filtrate density.
+								</div>
+							{:else}
+								<NumericScrubber
+									label="Mud Salinity"
+									bind:value={workbench.lithoParams.fluidDensitySalinityPpm}
+									unit="ppm"
+									min={0}
+									max={350000}
+									step={1000}
+									onchange={() => scheduleFiltrateRun('salinity')}
+									onrun={flushFiltrateRun}
+								/>
+								<div class="px-0.5 text-[9.5px] text-[var(--text-muted)]">
+									Rmf is derived from salinity at formation temperature; the Rmf and measurement temp
+									fields are not used.
+								</div>
+							{/if}
+							<div class="mt-0.5 flex flex-wrap items-center gap-1 px-0.5 text-[9px] text-[var(--text-muted)]">
+								<span>Source:</span>
+								{#if filtratePrimary === 'rmf'}
+									<span class="rounded-xs px-1 {PROV_CLASS[filtrateProv.rmf]}">Rmf {PROV_LABEL[filtrateProv.rmf]}</span>
+									<span class="rounded-xs px-1 {PROV_CLASS[filtrateProv.temp]}">Temp {PROV_LABEL[filtrateProv.temp]}</span>
+								{:else}
+									<span class="rounded-xs px-1 {PROV_CLASS[filtrateProv.salinity]}">Salinity {PROV_LABEL[filtrateProv.salinity]}</span>
+								{/if}
+							</div>
+						{:else}
+							<NumericScrubber
+								label="Base Oil Density"
+								bind:value={workbench.lithoParams.fluidDensityObmBase}
+								unit="g/cc"
+								min={0.65}
+								max={0.95}
+								step={0.01}
+								onchange={() => scheduleFiltrateRun()}
+								onrun={flushFiltrateRun}
+							/>
+						{/if}
+					{/snippet}
+
+					<div class="mt-1.5 space-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
+						<div class="flex items-center justify-between text-[10px]">
+							<span class="font-semibold text-[var(--text-primary)]">Mud Filtrate Source</span>
+							<button
+								type="button"
+								onclick={() => {
+									workbench.ancillarySubTab = 'hole_sections';
+									workbench.singleWellStep = 'ancillary';
+								}}
+								class="font-semibold text-blue-700 hover:underline"
+							>
+								{wellData.holeSections.length > 0
+									? `Edit Hole (${wellData.holeSections.length}) →`
+									: 'Add Hole Sections →'}
+							</button>
+						</div>
+
+						{#if wellData.holeSections.length > 0}
 							<div class="grid grid-cols-2 gap-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[10px]">
 								<button
 									type="button"
@@ -1863,35 +2128,7 @@
 								</button>
 								<button
 									type="button"
-									onclick={() => {
-										const deepest = [...wellData.holeSections].sort((a, b) => b.bottom - a.bottom)[0];
-										if (deepest) {
-											if (deepest.mud_type === 'OBM' || deepest.mud_type === 'SBM') {
-												workbench.lithoParams.fluidDensityMudType = 'OBM';
-											} else if (deepest.mud_type === 'WBM') {
-												workbench.lithoParams.fluidDensityMudType = 'WBM';
-											}
-											if (deepest.mud_salinity != null && Number.isFinite(deepest.mud_salinity)) {
-												workbench.lithoParams.fluidDensitySalinityPpm = deepest.mud_salinity;
-											}
-											if (deepest.rmf != null && Number.isFinite(deepest.rmf) && deepest.rmf > 0) {
-												workbench.lithoParams.fluidDensityRmf = deepest.rmf;
-											}
-											if (deepest.rmf_temp != null && Number.isFinite(deepest.rmf_temp)) {
-												workbench.lithoParams.fluidDensityRmfTempC = deepest.rmf_temp;
-											}
-											if (
-												deepest.filtrate_density != null &&
-												Number.isFinite(deepest.filtrate_density) &&
-												deepest.filtrate_density > 0 &&
-												(deepest.mud_type === 'OBM' || deepest.mud_type === 'SBM')
-											) {
-												workbench.lithoParams.fluidDensityObmBase = deepest.filtrate_density;
-											}
-										}
-										workbench.lithoParams.fluidDensityUseHoleSections = false;
-										executeLithoPoro(false);
-									}}
+									onclick={enterManualOverride}
 									class="h-5.5 rounded-xs font-medium transition-colors {!workbench.lithoParams.fluidDensityUseHoleSections
 										? 'bg-[var(--bg-surface)] font-semibold text-emerald-700 shadow-2xs'
 										: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
@@ -1899,130 +2136,104 @@
 									Manual Override
 								</button>
 							</div>
+
 							{#if workbench.lithoParams.fluidDensityUseHoleSections}
 								<div class="text-[9.5px] text-emerald-900">
-									Using per-section mud system, salinity/Rmf &amp; filtrate density from <strong>Hole Sections</strong>; controls below act as fallback outside defined sections.
+									Each depth uses its own hole section. Values shown are what the solver applies;
+									<em>fb</em> = taken from the fallback below.
 								</div>
+								<div class="overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[9.5px]">
+									<div class="grid grid-cols-[1.4fr_0.5fr_0.9fr_1fr] gap-x-1 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-semibold text-[var(--text-secondary)]">
+										<span>Section</span><span>Mud</span><span class="text-right">Salinity</span><span class="text-right">Rmf @ T</span>
+									</div>
+									{#each effectiveSections as es (es.id)}
+										<div class="mono-num grid grid-cols-[1.4fr_0.5fr_0.9fr_1fr] gap-x-1 px-1.5 py-0.5 even:bg-[var(--bg-app)]">
+											<span class="truncate" title="{es.name} {es.top}–{es.bottom}">
+												{es.name || '—'}
+												<span class="text-[var(--text-muted)]">{fmtNum(es.top, 0)}–{fmtNum(es.bottom, 0)}</span>
+											</span>
+											<span>{es.mudType}</span>
+											{#if es.mudType === 'WBM'}
+												<span class="text-right" class:italic={es.salinitySource === 'fallback'} title={es.salinitySource === 'derived' ? 'Derived from section Rmf' : es.salinitySource === 'fallback' ? 'From fallback' : 'From section'}>
+													{es.salinityPpm != null ? (es.salinitySource === 'derived' ? '~' : '') + Math.round(es.salinityPpm).toLocaleString() : '—'}{es.salinitySource === 'fallback' ? ' fb' : ''}
+												</span>
+												<span class="text-right" class:italic={es.rmfSource === 'fallback'} title={es.rmfSource === 'derived' ? 'Derived from section salinity' : es.rmfSource === 'fallback' ? 'From fallback' : 'From section'}>
+													{#if es.rmf != null}
+														{fmtNum(es.rmf, 3)}{es.rmfTempC != null ? ` @ ${fmtNum(es.rmfTempC, 0)}°` : ''}{es.rmfSource === 'fallback' ? ' fb' : ''}
+													{:else}
+														from salinity
+													{/if}
+												</span>
+											{:else}
+												<span class="col-span-2 text-right text-[var(--text-muted)]">
+													ρ<sub>base</sub> {fmtNum(es.filtrateDensity, 3)} g/cc
+												</span>
+											{/if}
+										</div>
+									{/each}
+								</div>
+								<details class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-1">
+									<summary class="cursor-pointer text-[10px] font-semibold text-[var(--text-secondary)]">
+										Fallback outside defined sections
+									</summary>
+									<div class="mt-1">
+										{@render filtrateFields()}
+									</div>
+								</details>
+							{:else}
+								<div class="flex items-center justify-between text-[9.5px] text-amber-900">
+									<span>Applies to the <strong>whole well</strong>; hole sections are ignored.</span>
+									<span class="flex items-center gap-2">
+										{#if filtrateUndo}
+											<button type="button" onclick={undoManualOverride} class="font-semibold text-blue-600 hover:underline" title="Restore the values from before Manual Override">
+												↶ Undo seed
+											</button>
+										{/if}
+										<button type="button" onclick={reseedFromSection} class="font-semibold text-blue-600 hover:underline" title="Overwrite with the deepest hole section's values">
+											↺ Re-seed from deepest section
+										</button>
+									</span>
+								</div>
+								{@render filtrateFields()}
 							{/if}
-						</div>
-					{/if}
-					<div class="mt-1.5 grid grid-cols-2 gap-1">
-						{#each [
-							['WBM', 'WBM'],
-							['OBM', 'OBM / SBM']
-						] as [mud, label]}
-							<button
-								type="button"
-								onclick={() => {
-									workbench.lithoParams.fluidDensityMudType = mud as 'WBM' | 'OBM' | 'SBM';
-									executeLithoPoro(false);
-								}}
-								class="h-6 rounded-xs border px-1.5 text-[10px] font-semibold transition-colors {workbench
-									.lithoParams.fluidDensityMudType === mud
-									? 'border-emerald-700 bg-emerald-700 text-white'
-									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+						{:else}
+							<div class="flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]">
+								<span>
+									No hole sections: using
+									{#if wellData.header?.mud_type || wellData.header?.rmf != null || wellData.header?.mud_filtrate_salinity != null || wellData.header?.mud_filtrate_density != null}
+										<strong>well header</strong> values.
+									{:else}
+										<strong>defaults</strong> (set below).
+									{/if}
+								</span>
+								{#if wellData.header && Object.keys(wellData.header).length > 0}
+									<button
+										type="button"
+										onclick={() => {
+											syncHeaderToLithoParams(wellData.header || {}, workbench.lithoParams);
+											markFiltrateProvenance();
+											executeLithoPoro(false);
+										}}
+										class="shrink-0 font-semibold text-blue-600 hover:underline"
+										title="Reset filtrate parameters to well header metadata"
+									>
+										↺ Sync from Header
+									</button>
+								{/if}
+							</div>
+							{@render filtrateFields()}
+						{/if}
+
+						{#each filtrateIssues as issue}
+							<div
+								class="rounded-xs border px-2 py-0.5 text-[9.5px] {issue.level === 'warn'
+									? 'border-amber-300 bg-amber-50 text-amber-900'
+									: 'border-sky-200 bg-sky-50 text-sky-900'}"
 							>
-								{label}
-							</button>
+								{issue.level === 'warn' ? '⚠️' : 'ℹ️'} {issue.text}
+							</div>
 						{/each}
 					</div>
-
-					{#if wellData.holeSections.length === 0 && (wellData.header?.mud_type || wellData.header?.mud_filtrate_density != null || wellData.header?.rmf != null || wellData.header?.mud_filtrate_salinity != null)}
-						<div
-							class="mt-1.5 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px] text-[var(--text-secondary)]"
-						>
-							<div class="truncate">
-								<span class="font-semibold text-[var(--text-primary)]">Header:</span>
-								{#if wellData.header?.mud_type}<span class="font-medium"> {wellData.header.mud_type}</span>{/if}
-								{#if wellData.header?.rmf != null}
-									• R<sub>mf</sub> {wellData.header.rmf} Ωm{wellData.header.rmf_temp != null ? ` @ ${wellData.header.rmf_temp}°C` : ''}
-								{/if}
-								{#if wellData.header?.mud_filtrate_salinity != null}
-									• {fmtNum(wellData.header.mud_filtrate_salinity, 0)} ppm
-								{/if}
-								{#if wellData.header?.mud_filtrate_density != null}
-									• ρ<sub>mf</sub> {fmtNum(wellData.header.mud_filtrate_density, 3)} g/cc
-								{/if}
-							</div>
-							<button
-								type="button"
-								onclick={() => {
-									syncHeaderToLithoParams(wellData.header || {}, workbench.lithoParams);
-									executeLithoPoro(false);
-								}}
-								class="ml-1.5 shrink-0 cursor-pointer text-[9.5px] font-semibold text-blue-600 hover:text-blue-800 hover:underline"
-								title="Reset fluid density parameters to well header metadata"
-							>
-								↺ Sync from Header
-							</button>
-						</div>
-					{/if}
-
-					{#if workbench.lithoParams.fluidDensityMudType === 'WBM'}
-						<NumericScrubber
-							label="Mud Salinity"
-							bind:value={workbench.lithoParams.fluidDensitySalinityPpm}
-							unit="ppm"
-							min={0}
-							max={350000}
-							step={1000}
-							onrun={() => executeLithoPoro(false)}
-						/>
-						<NumericScrubber
-							label="Rmf @ Temp (fallback)"
-							bind:value={workbench.lithoParams.fluidDensityRmf}
-							unit="ohm.m"
-							min={0.001}
-							max={10}
-							step={0.001}
-							decimals={3}
-							onrun={() => executeLithoPoro(false)}
-						/>
-						<NumericScrubber
-							label="Rmf Measurement Temp"
-							bind:value={workbench.lithoParams.fluidDensityRmfTempC}
-							unit="°C"
-							min={0}
-							max={200}
-							step={1}
-							onrun={() => executeLithoPoro(false)}
-						/>
-						{#if derivedFiltrateSalinity != null && derivedFiltrateSalinity !== workbench.lithoParams.fluidDensitySalinityPpm}
-							<div
-								class="flex items-center justify-between px-0.5 text-[9.5px] text-[var(--text-muted)]"
-							>
-								<span>Rmf implies ~{derivedFiltrateSalinity.toLocaleString()} ppm</span>
-								<button
-									type="button"
-									onclick={() => {
-										workbench.lithoParams.fluidDensitySalinityPpm = derivedFiltrateSalinity;
-										executeLithoPoro(false);
-									}}
-									class="cursor-pointer font-semibold text-blue-600 hover:text-blue-800 hover:underline"
-									title="Update Mud Salinity to match Rmf @ Temp"
-								>
-									⚡ Set Salinity to {derivedFiltrateSalinity.toLocaleString()} ppm
-								</button>
-							</div>
-						{/if}
-						{#if filtrateMismatchWarning}
-							<div
-								class="rounded-xs border border-amber-300 bg-amber-50 px-2 py-0.5 text-[9.5px] text-amber-900"
-							>
-								<span>⚠️ {filtrateMismatchWarning}</span>
-							</div>
-						{/if}
-					{:else}
-						<NumericScrubber
-							label="Base Oil Density"
-							bind:value={workbench.lithoParams.fluidDensityObmBase}
-							unit="g/cc"
-							min={0.65}
-							max={0.95}
-							step={0.01}
-							onrun={() => executeLithoPoro(false)}
-						/>
-					{/if}
 
 					<div class="mt-1 grid grid-cols-[1fr_118px] items-center gap-x-2 py-0.5">
 						<span class="text-xs font-medium text-[var(--text-primary)]">Rxo Curve</span>

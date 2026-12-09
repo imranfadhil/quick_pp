@@ -106,9 +106,27 @@ _RAW_LOG_MNEMONICS = frozenset(
         for m in (target, *Config.CANONICAL_CURVE_ALIASES.get(target, ()))
     }
     | {
-        "POTA", "THOR", "URAN", "SGR", "CGR", "TEN", "TENS", "TEMP", "MTEMP",
-        "HTEN", "DEVI", "AZIM", "HAZI", "RB", "SPEED", "CS", "MRES", "MTEM",
-        "DTST", "WELL_NAME", "UWI",
+        "POTA",
+        "THOR",
+        "URAN",
+        "SGR",
+        "CGR",
+        "TEN",
+        "TENS",
+        "TEMP",
+        "MTEMP",
+        "HTEN",
+        "DEVI",
+        "AZIM",
+        "HAZI",
+        "RB",
+        "SPEED",
+        "CS",
+        "MRES",
+        "MTEM",
+        "DTST",
+        "WELL_NAME",
+        "UWI",
     }
 )
 
@@ -1696,8 +1714,7 @@ def build_handover_archive_bytes(
     # Profile-specific LAS writing control: dynamic_model & resource_assessment focus on domain tables/decks
     # (raw logs are still written for them unless the user turns include_raw_logs off)
     write_well_las = effective_include_las and (
-        profile not in ("dynamic_model", "resource_assessment")
-        or opts.include_raw_logs
+        profile not in ("dynamic_model", "resource_assessment") or opts.include_raw_logs
     )
 
     # Package content rules:
@@ -3085,7 +3102,10 @@ def inspect_handover_archive(zip_source: Any) -> Dict[str, Any]:
             "has_project_parameters": bool(manifest_data.get("project_parameters")),
             "package_type": (
                 "project_archive"
-                if (manifest_data.get("package_type") or manifest_data.get("export_profile"))
+                if (
+                    manifest_data.get("package_type")
+                    or manifest_data.get("export_profile")
+                )
                 == "petrophysics_archive"
                 else str(
                     manifest_data.get("package_type")

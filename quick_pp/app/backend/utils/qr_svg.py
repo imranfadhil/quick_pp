@@ -390,4 +390,3 @@ def generate_qr_data_uri(text: str, border: int = 4) -> str:
     svg = generate_qr_svg(text, border=border)
     b64 = base64.b64encode(svg.encode("utf-8")).decode("ascii")
     return f"data:image/svg+xml;base64,{b64}"
-

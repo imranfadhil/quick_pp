@@ -31,7 +31,9 @@ def format_cmg_swt_slt(
         w_df = swof_by_satnum[sn]
         lines.append(f"*RPT {sn}")
         lines.append("*SWT")
-        lines.append(f"**    Sw        krw       krow       Pcow ({units.pressure_unit})")
+        lines.append(
+            f"**    Sw        krw       krow       Pcow ({units.pressure_unit})"
+        )
         for _, row in w_df.iterrows():
             lines.append(
                 f"  {float(row['SW']):8.4f}  {float(row['KRW']):8.5f}  "
@@ -43,7 +45,9 @@ def format_cmg_swt_slt(
             g_df["SL"] = np.clip(1.0 - g_df["SG"].to_numpy(dtype=float), 0.0, 1.0)
             g_df = g_df.sort_values("SL", ascending=True).drop_duplicates(subset=["SL"])
             lines.append("*SLT")
-            lines.append(f"**    Sl        krg       krog       Pcog ({units.pressure_unit})")
+            lines.append(
+                f"**    Sl        krg       krog       Pcog ({units.pressure_unit})"
+            )
             for _, row in g_df.iterrows():
                 lines.append(
                     f"  {float(row['SL']):8.4f}  {float(row['KRG']):8.5f}  "

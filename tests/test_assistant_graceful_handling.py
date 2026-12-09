@@ -76,4 +76,3 @@ def test_system_prompt_mandates_answer_confidence_assessment():
     assert "Answer Confidence: [Low / Medium]" in SYSTEM_PROMPT
     assert "Why I am not confident in this answer" in SYSTEM_PROMPT
     assert "Balmoral" in SYSTEM_PROMPT
-

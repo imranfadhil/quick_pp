@@ -401,9 +401,7 @@ def _pick_saved_relperm_set(
     if not cands:
         return {}
     best = max(cands, key=lambda c: _safe_float(c.get("n_samples")) or 0.0)
-    out: Dict[str, Any] = {
-        "model": str(best.get("model") or "corey").strip().lower()
-    }
+    out: Dict[str, Any] = {"model": str(best.get("model") or "corey").strip().lower()}
     for k in _RELPERM_SET_NUM_KEYS:
         v = _safe_float(best.get(k))
         if v is not None:

@@ -104,7 +104,9 @@ class UpscaleData(BaseModel):
     swe: float | None = Field(None, description="Effective water saturation [v/v]")
     perm: float | None = Field(None, description="Permeability [mD]")
     zones: str | None = Field("ALL", description="Geological zone identifier")
-    rock_type: str | int | None = Field(None, description="Discrete rock type or facies code")
+    rock_type: str | int | None = Field(
+        None, description="Discrete rock type or facies code"
+    )
 
 
 class UpscaleInputData(BaseModel):
@@ -153,5 +155,3 @@ class UpscaleInputData(BaseModel):
         description="If True, also return fine-scale step-profile curves mapped onto original sample depths.",
     )
     data: List[UpscaleData] = Field(..., description="List of fine-scale CPI log rows.")
-
-

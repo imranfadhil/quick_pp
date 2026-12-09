@@ -200,6 +200,7 @@ export function fluidDensityParameters(
 		mud_salinity_ppm: isObm ? null : lp.fluidDensitySalinityPpm,
 		rmf_surface: isObm ? null : lp.fluidDensityRmf > 0 ? lp.fluidDensityRmf : null,
 		rmf_meas_temp_c: lp.fluidDensityRmfTempC,
+		filtrate_primary: isObm ? null : (lp.fluidDensityFiltratePrimary ?? 'rmf'),
 		obm_filtrate_density: lp.fluidDensityObmBase,
 		rxo_curve: lp.fluidDensityRxoCurve ? lp.fluidDensityRxoCurve : null,
 		rt_curve: lp.fluidDensityRtCurve || 'RT',

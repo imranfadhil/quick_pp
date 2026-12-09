@@ -78,9 +78,9 @@ class ValidationReport:
             "warn_count": sum(1 for c in self.checks if c.status == "WARN"),
             "fail_count": sum(1 for c in self.checks if c.status == "FAIL"),
             "checks": [c.to_dict() for c in self.checks],
-            "reconciliation_rows": self.reconciliation_df.replace({np.nan: None}).to_dict(
-                orient="records"
-            )
+            "reconciliation_rows": self.reconciliation_df.replace(
+                {np.nan: None}
+            ).to_dict(orient="records")
             if not self.reconciliation_df.empty
             else [],
         }
@@ -144,7 +144,7 @@ def _eval_shf_sw_for_samples(
             swn = float(np.clip((a_v / j_i) ** (1.0 / b_v), 0.0, 1.0))
         else:
             # External inverse convention: Swn = a * J^b (b < 0)
-            swn = float(np.clip(a_v * (j_i ** b_v), 0.0, 1.0))
+            swn = float(np.clip(a_v * (j_i**b_v), 0.0, 1.0))
         sw_out[i] = float(np.clip(sw_min + (1.0 - sw_min) * swn, sw_min, 1.0))
 
     if fallback_idx and jfunc_by_satnum:
@@ -175,8 +175,12 @@ def _lookup_sw_from_pc_table(
         pc_asc = pc_tab[ord_idx]
         sw_asc = sw_tab[ord_idx]
         # For pc <= min(pc_tab) -> Sw=1.0; for pc >= max(pc_tab) -> Sw=Swl
-        sw_interp = np.interp(pc_arr[m], pc_asc, sw_asc, left=float(sw_tab[-1]), right=float(sw_tab[0]))
-        sw_out[m] = np.where(pc_arr[m] <= 0.0, 1.0, np.clip(sw_interp, float(sw_tab[0]), 1.0))
+        sw_interp = np.interp(
+            pc_arr[m], pc_asc, sw_asc, left=float(sw_tab[-1]), right=float(sw_tab[0])
+        )
+        sw_out[m] = np.where(
+            pc_arr[m] <= 0.0, 1.0, np.clip(sw_interp, float(sw_tab[0]), 1.0)
+        )
     return sw_out
 
 
@@ -198,8 +202,12 @@ def _lookup_sw_from_jfunc_table(
         ord_idx = np.argsort(j_tab, kind="mergesort")
         j_asc = j_tab[ord_idx]
         sw_asc = sw_tab[ord_idx]
-        sw_interp = np.interp(j_arr[m], j_asc, sw_asc, left=float(sw_tab[-1]), right=float(sw_tab[0]))
-        sw_out[m] = np.where(j_arr[m] <= 0.0, 1.0, np.clip(sw_interp, float(sw_tab[0]), 1.0))
+        sw_interp = np.interp(
+            j_arr[m], j_asc, sw_asc, left=float(sw_tab[-1]), right=float(sw_tab[0])
+        )
+        sw_out[m] = np.where(
+            j_arr[m] <= 0.0, 1.0, np.clip(sw_interp, float(sw_tab[0]), 1.0)
+        )
     return sw_out
 
 
@@ -226,10 +234,26 @@ def compute_static_dynamic_reconciliation(
     zone_equil_map: Dict[str, Tuple[Optional[float], float]] = {}
     if not dynamic_bundle.equil_df.empty:
         for idx_eq, erow in dynamic_bundle.equil_df.iterrows():
-            eq_fwl = float(erow["FWL_TVDSS"]) * sign if pd.notna(erow.get("FWL_TVDSS")) else None
-            gw = float(erow["WATER_GRADIENT"]) if pd.notna(erow.get("WATER_GRADIENT")) else None
-            go = float(erow["OIL_GRADIENT"]) if pd.notna(erow.get("OIL_GRADIENT")) else None
-            gg = float(erow["GAS_GRADIENT"]) if pd.notna(erow.get("GAS_GRADIENT")) else None
+            eq_fwl = (
+                float(erow["FWL_TVDSS"]) * sign
+                if pd.notna(erow.get("FWL_TVDSS"))
+                else None
+            )
+            gw = (
+                float(erow["WATER_GRADIENT"])
+                if pd.notna(erow.get("WATER_GRADIENT"))
+                else None
+            )
+            go = (
+                float(erow["OIL_GRADIENT"])
+                if pd.notna(erow.get("OIL_GRADIENT"))
+                else None
+            )
+            gg = (
+                float(erow["GAS_GRADIENT"])
+                if pd.notna(erow.get("GAS_GRADIENT"))
+                else None
+            )
             eq_dg = (
                 (gw - go)
                 if (gw is not None and go is not None and gw > go)
@@ -255,7 +279,11 @@ def compute_static_dynamic_reconciliation(
         if isinstance(ctx.shf_params.get("shfParams"), dict)
         else ctx.shf_params
     ) or {}
-    fwl_by_zone_raw = shf_inner.get("fwlByZone") if isinstance(shf_inner.get("fwlByZone"), dict) else {}
+    fwl_by_zone_raw = (
+        shf_inner.get("fwlByZone")
+        if isinstance(shf_inner.get("fwlByZone"), dict)
+        else {}
+    )
     for zk_raw, zv_raw in fwl_by_zone_raw.items():
         zk = str(zk_raw).strip().upper()
         try:
@@ -295,7 +323,9 @@ def compute_static_dynamic_reconciliation(
                 entry = {
                     "a": float(srow["A"]),
                     "b": float(srow["B"]),
-                    "sw_min": float(srow["SW_MIN"]) if pd.notna(srow.get("SW_MIN")) else 0.05,
+                    "sw_min": float(srow["SW_MIN"])
+                    if pd.notna(srow.get("SW_MIN"))
+                    else 0.05,
                 }
                 try:
                     rt_k = int(float(srow["ROCK_TYPE"]))
@@ -343,21 +373,34 @@ def compute_static_dynamic_reconciliation(
             else np.ones(len(df), dtype=float)
         )
         sn_f = (
-            pd.to_numeric(df["SATNUM"], errors="coerce").fillna(1).astype(int).to_numpy()
+            pd.to_numeric(df["SATNUM"], errors="coerce")
+            .fillna(1)
+            .astype(int)
+            .to_numpy()
             if "SATNUM" in df.columns
             else np.ones(len(df), dtype=int)
         )
 
-        w_fwl_def = default_fwl_pos if default_fwl_pos is not None else float(np.nanmax(tvdss_pos))
+        w_fwl_def = (
+            default_fwl_pos
+            if default_fwl_pos is not None
+            else float(np.nanmax(tvdss_pos))
+        )
         fwl_f, dg_f = _resolve_compartment_arrays(
             len(df), df["ZONES"] if "ZONES" in df.columns else None, w_fwl_def
         )
         hafwl_f = fwl_f - tvdss_pos
-        above_f = np.isfinite(hafwl_f) & (hafwl_f > 0) & np.isfinite(phi_f) & (phi_f > 0)
+        above_f = (
+            np.isfinite(hafwl_f) & (hafwl_f > 0) & np.isfinite(phi_f) & (phi_f > 0)
+        )
 
         # Stage 1: Fine Log Sw HCPV
         m_log = above_f & np.isfinite(sw_f)
-        hcpv_log = float(np.sum(phi_f[m_log] * (1.0 - np.clip(sw_f[m_log], 0.0, 1.0)) * h_fine[m_log]))
+        hcpv_log = float(
+            np.sum(
+                phi_f[m_log] * (1.0 - np.clip(sw_f[m_log], 0.0, 1.0)) * h_fine[m_log]
+            )
+        )
 
         # Stage 2: Fine Static SHF HCPV (calibrated SHF per RT; fallback RTs use their own SATNUM JFUNC)
         sw_shf_f = _eval_shf_sw_for_samples(
@@ -373,49 +416,87 @@ def compute_static_dynamic_reconciliation(
             dynamic_bundle.jfunc_by_satnum,
         )
         m_shf_f = above_f & np.isfinite(sw_shf_f)
-        hcpv_shf_fine = float(np.sum(phi_f[m_shf_f] * (1.0 - sw_shf_f[m_shf_f]) * h_fine[m_shf_f]))
+        hcpv_shf_fine = float(
+            np.sum(phi_f[m_shf_f] * (1.0 - sw_shf_f[m_shf_f]) * h_fine[m_shf_f])
+        )
 
         # Stages 3 & 4 on Blocked Cells (if available, else fall back to fine grid)
         blk = static_bundle.blocked_by_well.get(w.name)
-        if blk is not None and not blk.empty and w.poro_col in blk.columns and w.perm_col in blk.columns:
-            b_phi = pd.to_numeric(blk[w.poro_col], errors="coerce").to_numpy(dtype=float)
+        if (
+            blk is not None
+            and not blk.empty
+            and w.poro_col in blk.columns
+            and w.perm_col in blk.columns
+        ):
+            b_phi = pd.to_numeric(blk[w.poro_col], errors="coerce").to_numpy(
+                dtype=float
+            )
             b_k = pd.to_numeric(blk[w.perm_col], errors="coerce").to_numpy(dtype=float)
-            b_h = pd.to_numeric(blk["GROSS"], errors="coerce").fillna(0.0).to_numpy(dtype=float) * scale
+            b_h = (
+                pd.to_numeric(blk["GROSS"], errors="coerce")
+                .fillna(0.0)
+                .to_numpy(dtype=float)
+                * scale
+            )
             # Convert MD cell thickness to TVT proportion if TVD exists
             if "TVD" in blk.columns and blk["TVD"].notna().sum() >= 2:
                 b_tvd = pd.to_numeric(blk["TVD"], errors="coerce").to_numpy(dtype=float)
                 tvd_span_ratio = float(
-                    (np.nanmax(tvd) - np.nanmin(tvd)) / max(np.nanmax(depths) - np.nanmin(depths), 1e-6)
+                    (np.nanmax(tvd) - np.nanmin(tvd))
+                    / max(np.nanmax(depths) - np.nanmin(depths), 1e-6)
                 )
                 b_h = b_h * np.clip(tvd_span_ratio, 0.05, 1.0)
                 b_tvdss_pos = (
-                    pd.to_numeric(blk["TVDSS"], errors="coerce").to_numpy(dtype=float) * scale
+                    pd.to_numeric(blk["TVDSS"], errors="coerce").to_numpy(dtype=float)
+                    * scale
                     if "TVDSS" in blk.columns and blk["TVDSS"].notna().any()
                     else (b_tvd - w.datum_elevation) * scale
                 )
             else:
-                b_mid = pd.to_numeric(blk["DEPTH"], errors="coerce").to_numpy(dtype=float)
+                b_mid = pd.to_numeric(blk["DEPTH"], errors="coerce").to_numpy(
+                    dtype=float
+                )
                 b_tvdss_pos = (b_mid - w.datum_elevation) * scale
 
             b_rt = (
-                pd.to_numeric(blk["ROCK_FLAG"], errors="coerce").fillna(1).to_numpy(dtype=float)
+                pd.to_numeric(blk["ROCK_FLAG"], errors="coerce")
+                .fillna(1)
+                .to_numpy(dtype=float)
                 if "ROCK_FLAG" in blk.columns
                 else np.ones(len(blk), dtype=float)
             )
             b_sn = np.array(
-                [dynamic_bundle.satnum_map.get(int(round(r)), 1) if np.isfinite(r) and int(round(r)) > 0 else 1 for r in b_rt],
+                [
+                    dynamic_bundle.satnum_map.get(int(round(r)), 1)
+                    if np.isfinite(r) and int(round(r)) > 0
+                    else 1
+                    for r in b_rt
+                ],
                 dtype=int,
             )
             b_zones = blk["ZONES"] if "ZONES" in blk.columns else None
         else:
-            b_phi, b_k, b_h, b_tvdss_pos, b_rt, b_sn = phi_f, k_f, h_fine, tvdss_pos, rt_f, sn_f
+            b_phi, b_k, b_h, b_tvdss_pos, b_rt, b_sn = (
+                phi_f,
+                k_f,
+                h_fine,
+                tvdss_pos,
+                rt_f,
+                sn_f,
+            )
             b_zones = df["ZONES"] if "ZONES" in df.columns else None
 
         fwl_b, dg_b = _resolve_compartment_arrays(len(b_phi), b_zones, w_fwl_def)
         hafwl_b = fwl_b - b_tvdss_pos
-        above_b = np.isfinite(hafwl_b) & (hafwl_b > 0) & np.isfinite(b_phi) & (b_phi > 0)
+        above_b = (
+            np.isfinite(hafwl_b) & (hafwl_b > 0) & np.isfinite(b_phi) & (b_phi > 0)
+        )
         pc_b = np.maximum(dg_b * hafwl_b, 0.0)
-        j_b = ctx.units.jfunc_const * (pc_b / max(ift_cos_ow, 1e-6)) * np.sqrt(np.maximum(b_k, 1e-6) / np.maximum(b_phi, 1e-4))
+        j_b = (
+            ctx.units.jfunc_const
+            * (pc_b / max(ift_cos_ow, 1e-6))
+            * np.sqrt(np.maximum(b_k, 1e-6) / np.maximum(b_phi, 1e-4))
+        )
 
         # Stage 3: Blocked Static SHF HCPV
         sw_shf_b = _eval_shf_sw_for_samples(
@@ -431,16 +512,26 @@ def compute_static_dynamic_reconciliation(
             dynamic_bundle.jfunc_by_satnum,
         )
         m_shf_b = above_b & np.isfinite(sw_shf_b)
-        hcpv_shf_blk = float(np.sum(b_phi[m_shf_b] * (1.0 - sw_shf_b[m_shf_b]) * b_h[m_shf_b]))
+        hcpv_shf_blk = float(
+            np.sum(b_phi[m_shf_b] * (1.0 - sw_shf_b[m_shf_b]) * b_h[m_shf_b])
+        )
 
         # Stage 4a: Dynamic SWOF Pc lookup (captures SATNUM lumping + entry pressure Pd)
-        sw_dyn_swof = _lookup_sw_from_pc_table(pc_b, b_sn, dynamic_bundle.swof_by_satnum)
+        sw_dyn_swof = _lookup_sw_from_pc_table(
+            pc_b, b_sn, dynamic_bundle.swof_by_satnum
+        )
         m_dyn = above_b & np.isfinite(sw_dyn_swof)
-        hcpv_dyn_swof = float(np.sum(b_phi[m_dyn] * (1.0 - sw_dyn_swof[m_dyn]) * b_h[m_dyn]))
+        hcpv_dyn_swof = float(
+            np.sum(b_phi[m_dyn] * (1.0 - sw_dyn_swof[m_dyn]) * b_h[m_dyn])
+        )
 
         # Stage 4b: Dynamic JFUNC lookup (uses cell phi, k)
-        sw_dyn_j = _lookup_sw_from_jfunc_table(j_b, b_sn, dynamic_bundle.jfunc_by_satnum)
-        hcpv_dyn_jfunc = float(np.sum(b_phi[m_dyn] * (1.0 - sw_dyn_j[m_dyn]) * b_h[m_dyn]))
+        sw_dyn_j = _lookup_sw_from_jfunc_table(
+            j_b, b_sn, dynamic_bundle.jfunc_by_satnum
+        )
+        hcpv_dyn_jfunc = float(
+            np.sum(b_phi[m_dyn] * (1.0 - sw_dyn_j[m_dyn]) * b_h[m_dyn])
+        )
 
         def _pct_diff(a_val: float, ref_val: float) -> Optional[float]:
             if ref_val < min_hcpv_col and a_val < min_hcpv_col:
@@ -469,7 +560,9 @@ def compute_static_dynamic_reconciliation(
 
         causes: List[str] = []
         if negligible_col:
-            causes.append(f"Negligible hydrocarbon column above FWL (<{min_hcpv_col} {ctx.units.depth_unit})")
+            causes.append(
+                f"Negligible hydrocarbon column above FWL (<{min_hcpv_col} {ctx.units.depth_unit})"
+            )
         else:
             if d_cell_thick is not None and abs(d_cell_thick) >= 2.0:
                 causes.append(f"Grid cell thickness ({d_cell_thick:+.1f}%)")
@@ -481,7 +574,11 @@ def compute_static_dynamic_reconciliation(
                 causes.append(
                     f"Near-zero Static SHF HCPV ({hcpv_shf_fine:.3f}) vs Dynamic SWOF ({hcpv_dyn_swof:.3f} {ctx.units.depth_unit})"
                 )
-            if status != "PASS" and d_static_vs_dyn_jfunc is not None and abs(d_static_vs_dyn_jfunc) < abs_err:
+            if (
+                status != "PASS"
+                and d_static_vs_dyn_jfunc is not None
+                and abs(d_static_vs_dyn_jfunc) < abs_err
+            ):
                 causes.append(f"JFUNC reduces error to {d_static_vs_dyn_jfunc:+.1f}%")
 
         rows.append(
@@ -499,7 +596,9 @@ def compute_static_dynamic_reconciliation(
                 "DELTA_STATIC_VS_JFUNC_PCT": d_static_vs_dyn_jfunc,
                 "DEPTH_UOM": ctx.units.depth_unit,
                 "STATUS": status,
-                "ROOT_CAUSE_DIAGNOSIS": "; ".join(causes) if causes else "Reconciled within 2% gate",
+                "ROOT_CAUSE_DIAGNOSIS": "; ".join(causes)
+                if causes
+                else "Reconciled within 2% gate",
             }
         )
 
@@ -600,7 +699,11 @@ def run_preflight_validation(
     missing_basis_wells = [
         w.name
         for w in ctx.wells
-        if not w.df.empty and (ctx.primary_poro_name not in w.df.columns or ctx.primary_sw_name not in w.df.columns)
+        if not w.df.empty
+        and (
+            ctx.primary_poro_name not in w.df.columns
+            or ctx.primary_sw_name not in w.df.columns
+        )
     ]
     if dynamic_bundle.scal_basis_status == "WARN_BASIS_CHECK":
         checks.append(
@@ -610,7 +713,10 @@ def run_preflight_validation(
                 status="WARN",
                 message=f"{ctx.basis_contract_banner} {dynamic_bundle.scal_basis_notes}",
                 mitigation="Reconcile lab SCAL Pc/kr saturation basis with dean_stark_cbw_correction or switch contract to EFFECTIVE (PHIE/SWE).",
-                metrics={"basis": ctx.poro_sat_basis, "missing_wells": missing_basis_wells},
+                metrics={
+                    "basis": ctx.poro_sat_basis,
+                    "missing_wells": missing_basis_wells,
+                },
             )
         )
     elif missing_basis_wells:
@@ -622,7 +728,10 @@ def run_preflight_validation(
                 message=f"Contract is {ctx.poro_sat_basis} ({ctx.primary_poro_name}/{ctx.primary_sw_name}), "
                 f"but {len(missing_basis_wells)} well(s) used fallback curves: {', '.join(missing_basis_wells[:5])}.",
                 mitigation="Compute consistent PHIE/SWE or PHIT/SWT curves across all wells before freezing the model.",
-                metrics={"basis": ctx.poro_sat_basis, "missing_wells": missing_basis_wells},
+                metrics={
+                    "basis": ctx.poro_sat_basis,
+                    "missing_wells": missing_basis_wells,
+                },
             )
         )
     else:
@@ -654,7 +763,11 @@ def run_preflight_validation(
         blk = static_bundle.blocked_by_well.get(w.name)
         if blk is None or blk.empty or "NTG_RES" not in blk.columns:
             continue
-        if w.poro_col in blk.columns and w.vsh_col in blk.columns and w.sw_col in blk.columns:
+        if (
+            w.poro_col in blk.columns
+            and w.vsh_col in blk.columns
+            and w.sw_col in blk.columns
+        ):
             phi_cut = float(w.cutoffs.get("PHIE", w.cutoffs.get("PHIT", 0.08)))
             vsh_cut = float(w.cutoffs.get("VSHALE", 0.40))
             sw_cut = float(w.cutoffs.get("SWE", w.cutoffs.get("SWT", 0.65)))
@@ -668,7 +781,9 @@ def run_preflight_validation(
                 clean_water_cells = clean_water_cells & (
                     pd.to_numeric(blk[w.perm_col], errors="coerce") >= perm_cut
                 )
-            zeroed = clean_water_cells & (pd.to_numeric(blk["NTG_RES"], errors="coerce") <= 0.0)
+            zeroed = clean_water_cells & (
+                pd.to_numeric(blk["NTG_RES"], errors="coerce") <= 0.0
+            )
             if not zeroed.any():
                 continue
 
@@ -686,7 +801,9 @@ def run_preflight_validation(
                 f_sw = pd.to_numeric(w.df[w.sw_col], errors="coerce")
                 f_res = (f_vsh < vsh_cut) & (f_phi > phi_cut) & (f_sw >= sw_cut)
                 if perm_cut > 0.0 and w.perm_col and w.perm_col in w.df.columns:
-                    f_res = f_res & (pd.to_numeric(w.df[w.perm_col], errors="coerce") >= perm_cut)
+                    f_res = f_res & (
+                        pd.to_numeric(w.df[w.perm_col], errors="coerce") >= perm_cut
+                    )
                 for _, zrow in blk[zeroed].iterrows():
                     top_d = float(zrow["TOP_DEPTH"])
                     bot_d = float(zrow["BASE_DEPTH"])
@@ -734,7 +851,9 @@ def run_preflight_validation(
         if not np.all(np.diff(sw) > 0):
             sim_errors.append(f"SWOF SATNUM {sn}: SW not strictly increasing")
         if sw[-1] < 0.999:
-            sim_errors.append(f"SWOF SATNUM {sn}: max SW = {sw[-1]:.4f} (must reach 1.0)")
+            sim_errors.append(
+                f"SWOF SATNUM {sn}: max SW = {sw[-1]:.4f} (must reach 1.0)"
+            )
         if np.any(np.diff(krw) < -1e-6):
             sim_errors.append(f"SWOF SATNUM {sn}: KRW decreases with SW")
         if abs(krw[0]) > 1e-6:
@@ -744,7 +863,9 @@ def run_preflight_validation(
         if abs(krow[-1]) > 1e-6:
             sim_errors.append(f"SWOF SATNUM {sn}: KROW(Sw=1) = {krow[-1]:.4f} != 0")
         if np.any(np.diff(pcow) > 1e-4) or np.any(pcow < -1e-6):
-            sim_errors.append(f"SWOF SATNUM {sn}: PCOW not monotonically non-increasing or negative")
+            sim_errors.append(
+                f"SWOF SATNUM {sn}: PCOW not monotonically non-increasing or negative"
+            )
 
     for sn, df in dynamic_bundle.sgof_by_satnum.items():
         if df.empty or len(df) < 3:
@@ -790,16 +911,26 @@ def run_preflight_validation(
     # GATE-04: Calibration Provenance (Fallback Disclosure)
     fallback_items: List[str] = []
     if not dynamic_bundle.endpoints_df.empty:
-        fb_pc = dynamic_bundle.endpoints_df[dynamic_bundle.endpoints_df["PC_SOURCE"] == "DEFAULT_FALLBACK"]
-        fb_rp = dynamic_bundle.endpoints_df[dynamic_bundle.endpoints_df["RELPERM_SOURCE"] == "DEFAULT_FALLBACK"]
+        fb_pc = dynamic_bundle.endpoints_df[
+            dynamic_bundle.endpoints_df["PC_SOURCE"] == "DEFAULT_FALLBACK"
+        ]
+        fb_rp = dynamic_bundle.endpoints_df[
+            dynamic_bundle.endpoints_df["RELPERM_SOURCE"] == "DEFAULT_FALLBACK"
+        ]
         if not fb_pc.empty:
             fallback_items.append(f"Pc fallback on SATNUM {fb_pc['SATNUM'].tolist()}")
         if not fb_rp.empty:
-            fallback_items.append(f"RelPerm fallback on SATNUM {fb_rp['SATNUM'].tolist()}")
+            fallback_items.append(
+                f"RelPerm fallback on SATNUM {fb_rp['SATNUM'].tolist()}"
+            )
     if not dynamic_bundle.rock_comp_df.empty:
-        emp_cr = dynamic_bundle.rock_comp_df[dynamic_bundle.rock_comp_df["SOURCE"] == "EMPIRICAL_CORRELATION"]
+        emp_cr = dynamic_bundle.rock_comp_df[
+            dynamic_bundle.rock_comp_df["SOURCE"] == "EMPIRICAL_CORRELATION"
+        ]
         if not emp_cr.empty:
-            fallback_items.append("ROCK compressibility from Newman correlation (no triaxial core input)")
+            fallback_items.append(
+                "ROCK compressibility from Newman correlation (no triaxial core input)"
+            )
 
     if fallback_items:
         checks.append(
@@ -807,7 +938,9 @@ def run_preflight_validation(
                 code="GATE-04",
                 category="Calibration Provenance",
                 status="WARN",
-                message="Uncalibrated fallback parameters present: " + "; ".join(fallback_items) + ".",
+                message="Uncalibrated fallback parameters present: "
+                + "; ".join(fallback_items)
+                + ".",
                 mitigation="Fit SHF/SCAL lab curves and enter lab triaxial compressibility (cr) to replace defaults prior to FDP freeze.",
                 metrics={"fallback_items": fallback_items},
             )
@@ -842,13 +975,18 @@ def run_preflight_validation(
                 category="SATNUM Hygiene",
                 status="PASS",
                 message=f"{len(dynamic_bundle.satnum_map)} static RT(s) cleanly mapped to {n_satnums} contiguous SATNUM region(s).",
-                metrics={"static_rt_count": len(dynamic_bundle.satnum_map), "satnum_count": n_satnums},
+                metrics={
+                    "static_rt_count": len(dynamic_bundle.satnum_map),
+                    "satnum_count": n_satnums,
+                },
             )
         )
 
     # GATE-06: EQUIL & Structural TVD/TVDSS Completeness
     md_fallback_wells = [
-        w.name for w in ctx.wells if not w.df.empty and ("TVD" not in w.df.columns or w.df["TVD"].isna().all())
+        w.name
+        for w in ctx.wells
+        if not w.df.empty and ("TVD" not in w.df.columns or w.df["TVD"].isna().all())
     ]
     bad_equil = dynamic_bundle.equil_df.empty or (
         dynamic_bundle.equil_df["DATUM_PRESSURE"].isna().any()
@@ -945,9 +1083,19 @@ def run_preflight_validation(
     else:
         n_rf = int((recon_df["STATUS"] == "FAIL").sum())
         n_rw = int((recon_df["STATUS"] == "WARN").sum())
-        max_abs = float(
-            np.nanmax(np.abs(pd.to_numeric(recon_df["DELTA_STATIC_VS_SWOF_PCT"], errors="coerce")))
-        ) if recon_df["DELTA_STATIC_VS_SWOF_PCT"].notna().any() else 0.0
+        max_abs = (
+            float(
+                np.nanmax(
+                    np.abs(
+                        pd.to_numeric(
+                            recon_df["DELTA_STATIC_VS_SWOF_PCT"], errors="coerce"
+                        )
+                    )
+                )
+            )
+            if recon_df["DELTA_STATIC_VS_SWOF_PCT"].notna().any()
+            else 0.0
+        )
         if n_rf > 0:
             checks.append(
                 GateCheck(
@@ -959,7 +1107,11 @@ def run_preflight_validation(
                         f"(max {max_abs:.1f}%). Inspect root-cause decomposition (cell thickness, Pd, SATNUM lumping)."
                     ),
                     mitigation="Switch simulator initialization to JFUNC, refine cell thickness near OWC, or reduce SATNUM lumping.",
-                    metrics={"fail_wells": n_rf, "warn_wells": n_rw, "max_abs_pct": round(max_abs, 2)},
+                    metrics={
+                        "fail_wells": n_rf,
+                        "warn_wells": n_rw,
+                        "max_abs_pct": round(max_abs, 2),
+                    },
                 )
             )
         elif n_rw > 0:
@@ -973,7 +1125,11 @@ def run_preflight_validation(
                         f"(max {max_abs:.1f}%). Reconcile entry pressure, layering, or SATNUM lumping."
                     ),
                     mitigation="Review Static_Dynamic_Reconciliation.csv (compare SWOF vs JFUNC columns).",
-                    metrics={"fail_wells": n_rf, "warn_wells": n_rw, "max_abs_pct": round(max_abs, 2)},
+                    metrics={
+                        "fail_wells": n_rf,
+                        "warn_wells": n_rw,
+                        "max_abs_pct": round(max_abs, 2),
+                    },
                 )
             )
         else:
@@ -994,4 +1150,6 @@ def run_preflight_validation(
 
     statuses = {c.status for c in checks}
     overall = "FAIL" if "FAIL" in statuses else "WARN" if "WARN" in statuses else "PASS"
-    return ValidationReport(checks=checks, reconciliation_df=recon_df, overall_status=overall)
+    return ValidationReport(
+        checks=checks, reconciliation_df=recon_df, overall_status=overall
+    )

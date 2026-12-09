@@ -42,9 +42,13 @@ def test_uncertainty_matrix_tornado_and_scenarios():
     assert len(unc.matrix_df) == 21
     assert list(unc.log_matrix_df["TORNADO_RANK"]) == list(range(1, 11))
     assert list(unc.shf_matrix_df["TORNADO_RANK"]) == list(range(1, 12))
-    assert {"LOW_CASE", "BASE_CASE", "HIGH_CASE", "CATEGORY", "EVALUATION_BASIS"}.issubset(
-        unc.matrix_df.columns
-    )
+    assert {
+        "LOW_CASE",
+        "BASE_CASE",
+        "HIGH_CASE",
+        "CATEGORY",
+        "EVALUATION_BASIS",
+    }.issubset(unc.matrix_df.columns)
 
     # Each track sorted descending by SWING_PCT
     for track_df in (unc.log_matrix_df, unc.shf_matrix_df):

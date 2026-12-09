@@ -267,6 +267,8 @@ export interface LithoEndpointParams {
 	fluidDensitySalinityPpm: number;
 	fluidDensityRmf: number;
 	fluidDensityRmfTempC: number;
+	/** Which WBM filtrate input defines the fallback/manual filtrate (the other is derived). */
+	fluidDensityFiltratePrimary: 'rmf' | 'salinity';
 	fluidDensityObmBase: number;
 	fluidDensityRxoCurve: string;
 	fluidDensityRtCurve: string;
@@ -1332,6 +1334,7 @@ class WorkbenchState {
 		fluidDensitySalinityPpm: 30000,
 		fluidDensityRmf: 0.5,
 		fluidDensityRmfTempC: 25,
+		fluidDensityFiltratePrimary: 'rmf',
 		fluidDensityObmBase: 0.82,
 		fluidDensityRxoCurve: '',
 		fluidDensityRtCurve: 'RT',

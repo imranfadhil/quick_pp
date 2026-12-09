@@ -306,7 +306,10 @@ def build_static_workbook_bytes(
             and not uncertainty_bundle.handoff_3d_scenarios_df.empty
         ):
             sheets.append(
-                ("3D_Model_Handoff_Scenarios", uncertainty_bundle.handoff_3d_scenarios_df)
+                (
+                    "3D_Model_Handoff_Scenarios",
+                    uncertainty_bundle.handoff_3d_scenarios_df,
+                )
             )
         if (
             hasattr(uncertainty_bundle, "shf_diagnostics_df")
@@ -375,7 +378,10 @@ def build_dynamic_workbook_bytes(
             and not uncertainty_bundle.handoff_3d_scenarios_df.empty
         ):
             sheets.append(
-                ("3D_Model_Handoff_Scenarios", uncertainty_bundle.handoff_3d_scenarios_df)
+                (
+                    "3D_Model_Handoff_Scenarios",
+                    uncertainty_bundle.handoff_3d_scenarios_df,
+                )
             )
         if (
             hasattr(uncertainty_bundle, "shf_diagnostics_df")
@@ -423,7 +429,10 @@ def build_prms_workbook_bytes(
             and not uncertainty_bundle.handoff_3d_scenarios_df.empty
         ):
             sheets.append(
-                ("3D_Model_Handoff_Scenarios", uncertainty_bundle.handoff_3d_scenarios_df)
+                (
+                    "3D_Model_Handoff_Scenarios",
+                    uncertainty_bundle.handoff_3d_scenarios_df,
+                )
             )
         if (
             hasattr(uncertainty_bundle, "shf_diagnostics_df")

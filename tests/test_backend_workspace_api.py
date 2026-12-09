@@ -3929,4 +3929,3 @@ def test_perm_transform_apply_fits_nullifies_newly_defined_non_reservoir(
             assert pd.isna(pt_v), f"Global Apply Fits left DB PERM_TRANS={pt_v} at {dk}"
         elif dk in res_depths:
             assert pd.notna(pt_v) and float(pt_v) > 0
-

@@ -19,7 +19,9 @@ DEFAULT_DENSITY_COEFF = -2.5
 DEFAULT_NEUTRON_COEFF = 4.0
 
 
-def hood_ro_to_lom(ro: Union[float, np.ndarray, pd.Series]) -> Union[float, np.ndarray, pd.Series]:
+def hood_ro_to_lom(
+    ro: Union[float, np.ndarray, pd.Series],
+) -> Union[float, np.ndarray, pd.Series]:
     """Convert Vitrinite Reflectance (Ro %) to Level of Organic Metamorphism (LOM).
 
     Based on Hood et al. (1975) empirical maturity scale:
@@ -48,7 +50,9 @@ def hood_ro_to_lom(ro: Union[float, np.ndarray, pd.Series]) -> Union[float, np.n
     return lom_clamped
 
 
-def hood_lom_to_ro(lom: Union[float, np.ndarray, pd.Series]) -> Union[float, np.ndarray, pd.Series]:
+def hood_lom_to_ro(
+    lom: Union[float, np.ndarray, pd.Series],
+) -> Union[float, np.ndarray, pd.Series]:
     """Convert Level of Organic Metamorphism (LOM) to Vitrinite Reflectance (Ro %).
 
     Args:
@@ -66,7 +70,9 @@ def hood_lom_to_ro(lom: Union[float, np.ndarray, pd.Series]) -> Union[float, np.
     return ro_calc
 
 
-def get_default_scaling_coeff(porosity_type: str = "sonic", poro_values: Optional[np.ndarray] = None) -> float:
+def get_default_scaling_coeff(
+    porosity_type: str = "sonic", poro_values: Optional[np.ndarray] = None
+) -> float:
     """Return standard Passey scaling coefficient for the selected porosity log type.
 
     Args:
@@ -121,7 +127,9 @@ def passey_delta_log_r(
         p_sample = np.asarray(porosity_log) if not np.isscalar(porosity_log) else None
         scaling_coeff = get_default_scaling_coeff(porosity_type, p_sample)
 
-    is_series = isinstance(resistivity, pd.Series) or isinstance(porosity_log, pd.Series)
+    is_series = isinstance(resistivity, pd.Series) or isinstance(
+        porosity_log, pd.Series
+    )
     is_scalar = np.isscalar(resistivity) and np.isscalar(porosity_log)
 
     r_arr = np.asarray(resistivity, dtype=float)
@@ -138,7 +146,11 @@ def passey_delta_log_r(
     if is_scalar:
         return float(delta_log_r)
     if is_series:
-        idx = resistivity.index if isinstance(resistivity, pd.Series) else porosity_log.index
+        idx = (
+            resistivity.index
+            if isinstance(resistivity, pd.Series)
+            else porosity_log.index
+        )
         return pd.Series(delta_log_r, index=idx, name="DELTA_LOG_R")
     return delta_log_r
 
@@ -180,7 +192,7 @@ def estimate_toc_passey(
 
     # Passey maturity exponent
     exponent = 2.297 - 0.1688 * float(lom)
-    maturity_factor = 10.0 ** exponent
+    maturity_factor = 10.0**exponent
 
     with np.errstate(invalid="ignore"):
         calc_toc = dlogr_arr * maturity_factor + float(toc_baseline)
@@ -253,7 +265,9 @@ def auto_detect_shale_baseline(
     if not res_candidate or not poro_candidate:
         return {
             "r_baseline": 2.0,
-            "poro_baseline": 80.0 if poro_candidate and "DT" in poro_candidate.upper() else 2.50,
+            "poro_baseline": 80.0
+            if poro_candidate and "DT" in poro_candidate.upper()
+            else 2.50,
             "res_curve": res_candidate,
             "poro_curve": poro_candidate,
             "status": "default_fallback",
@@ -274,7 +288,9 @@ def auto_detect_shale_baseline(
         # Without Vshale, pick the lower 30th percentile of resistivity as candidate shale
         shale_mask = res_series <= res_series.quantile(0.35)
 
-    valid_mask = shale_mask & (res_series > 0.1) & res_series.notna() & poro_series.notna()
+    valid_mask = (
+        shale_mask & (res_series > 0.1) & res_series.notna() & poro_series.notna()
+    )
     if valid_mask.sum() < 5:
         # Fallback to general median
         valid_mask = (res_series > 0.1) & res_series.notna() & poro_series.notna()

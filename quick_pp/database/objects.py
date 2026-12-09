@@ -4662,9 +4662,7 @@ class Well(object):
                 if out_key:
                     row[out_key] = float(p.kr)
             rows.extend(by_sat.values())
-        rows.sort(
-            key=lambda r: (r["depth"], r["sample_name"], r["process"], r["sw"])
-        )
+        rows.sort(key=lambda r: (r["depth"], r["sample_name"], r["process"], r["sw"]))
         return rows
 
     _RELPERM_CONDITION_FIELDS = (

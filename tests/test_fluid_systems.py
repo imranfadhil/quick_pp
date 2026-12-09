@@ -97,10 +97,20 @@ def _upper_lower_masks(depths):
 def test_resolver_maps_systems_per_row_and_infers_phase():
     df = pd.DataFrame({"PRESSURE_SYSTEM": ["Upper", "upper ", None, "Lower", "Other"]})
     systems = {
-        "upper": {"name": "Upper", "formation_water_salinity_ppm": 1e4,
-                  "oil_api": 30.0, "gor_scf_stb": None, "gas_sg": None},
-        "lower": {"name": "Lower", "formation_water_salinity_ppm": None,
-                  "oil_api": None, "gor_scf_stb": None, "gas_sg": 0.7},
+        "upper": {
+            "name": "Upper",
+            "formation_water_salinity_ppm": 1e4,
+            "oil_api": 30.0,
+            "gor_scf_stb": None,
+            "gas_sg": None,
+        },
+        "lower": {
+            "name": "Lower",
+            "formation_water_salinity_ppm": None,
+            "oil_api": None,
+            "gor_scf_stb": None,
+            "gas_sg": 0.7,
+        },
     }
     rows = fs_service.resolve_fluid_system_rows(df, systems)
     sal, n = rows.with_default("formation_water_salinity_ppm", 35000.0)
@@ -150,8 +160,12 @@ def test_saturation_uses_salinity_per_pressure_system(client_and_project):
     up, lo = _upper_lower_masks(on.json()["data"]["DEPTH"])
 
     # Rw ~ (1/salinity)^0.88 at equal temperature
-    np.testing.assert_allclose(rw_on[up] / rw_off[up], (35000 / 10000) ** 0.88, rtol=1e-6)
-    np.testing.assert_allclose(rw_on[lo] / rw_off[lo], (35000 / 150000) ** 0.88, rtol=1e-6)
+    np.testing.assert_allclose(
+        rw_on[up] / rw_off[up], (35000 / 10000) ** 0.88, rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        rw_on[lo] / rw_off[lo], (35000 / 150000) ** 0.88, rtol=1e-6
+    )
     applied = on.json()["fluid_systems_applied"]["water_salinity"]
     assert set(applied["systems"]) == {"Upper", "Lower"}
     assert off.json()["fluid_systems_applied"] is None
@@ -227,8 +241,12 @@ def test_env_corrections_accept_per_row_formation_salinity():
 
 def test_expected_phase_densities_are_physical():
     exp = fs_service.expected_phase_densities(
-        {"formation_water_salinity_ppm": 80000.0, "oil_api": 35.0,
-         "gor_scf_stb": 500.0, "gas_sg": 0.7},
+        {
+            "formation_water_salinity_ppm": 80000.0,
+            "oil_api": 35.0,
+            "gor_scf_stb": 500.0,
+            "gas_sg": 0.7,
+        },
         tvdss_m=2500.0,
         pressure_psi=3600.0,
     )
@@ -236,8 +254,12 @@ def test_expected_phase_densities_are_physical():
     assert 0.55 < exp["OIL"] < 0.85
     assert 0.1 < exp["GAS"] < 0.35
     only_water = fs_service.expected_phase_densities(
-        {"formation_water_salinity_ppm": 80000.0, "oil_api": None,
-         "gor_scf_stb": None, "gas_sg": None},
+        {
+            "formation_water_salinity_ppm": 80000.0,
+            "oil_api": None,
+            "gor_scf_stb": None,
+            "gas_sg": None,
+        },
         tvdss_m=2500.0,
     )
     assert only_water["OIL"] is None and only_water["GAS"] is None

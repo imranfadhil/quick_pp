@@ -332,7 +332,9 @@ async def fit_relperm_endpoint(inputs: RelPermFitInput):
 
 class RelPermSampleInput(BaseModel):
     rt: Union[int, str] = Field("all", description="Rock type key the test belongs to")
-    label: Optional[str] = Field(None, description="Test label, e.g. 'WELL · PLUG · imbibition'")
+    label: Optional[str] = Field(
+        None, description="Test label, e.g. 'WELL · PLUG · imbibition'"
+    )
     sw: List[float] = Field(..., description="Water saturation (v/v)")
     krw: Optional[List[Optional[float]]] = Field(
         default=None, description="krw aligned with sw (null where not measured)"
@@ -344,8 +346,12 @@ class RelPermSampleInput(BaseModel):
 
 class RelPermByRockTypeInput(BaseModel):
     model: str = Field("corey", description="'corey', 'let' or 'brooks_corey'")
-    min_points: int = Field(3, ge=2, le=50, description="Minimum points for a test to be used")
-    endpoint_stat: str = Field("mean", description="'mean' or 'median' of the tests' end points")
+    min_points: int = Field(
+        3, ge=2, le=50, description="Minimum points for a test to be used"
+    )
+    endpoint_stat: str = Field(
+        "mean", description="'mean' or 'median' of the tests' end points"
+    )
     samples: List[RelPermSampleInput] = Field(..., min_length=1)
 
 
@@ -371,7 +377,8 @@ async def fit_relperm_by_rt_endpoint(inputs: RelPermByRockTypeInput):
         )
     except Exception as e:
         raise HTTPException(
-            status_code=400, detail=f"Error fitting relative permeability by rock type: {e}"
+            status_code=400,
+            detail=f"Error fitting relative permeability by rock type: {e}",
         ) from e
 
 
@@ -545,13 +552,18 @@ class GrainDensityCorrelationInput(BaseModel):
         description="Percentile of driver used to estimate driver_clean when not supplied.",
     )
     rho_ma_min: float = Field(
-        default=2.55, gt=0.0, description="Lower physical clamp for predicted rho_ma (g/cc)."
+        default=2.55,
+        gt=0.0,
+        description="Lower physical clamp for predicted rho_ma (g/cc).",
     )
     rho_ma_max: float = Field(
-        default=3.00, gt=0.0, description="Upper physical clamp for predicted rho_ma (g/cc)."
+        default=3.00,
+        gt=0.0,
+        description="Upper physical clamp for predicted rho_ma (g/cc).",
     )
     data: List[Dict[str, Any]] = Field(
-        ..., description="Core/log records containing the driver and grain density columns."
+        ...,
+        description="Core/log records containing the driver and grain density columns.",
     )
 
 

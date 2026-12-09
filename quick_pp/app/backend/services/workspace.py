@@ -1366,13 +1366,30 @@ def _compute_continuous_rho_fluid(
                 rmf_surface = float(hdr_rmf)
             except (TypeError, ValueError):
                 rmf_surface = None
+    # Rmf measurement temperature: explicit config > well header > 25 degC
+    # (same precedence as salinity and Rmf, so a manual edit is never ignored).
     rmf_temp_c = cfg.rmf_meas_temp_c
-    hdr_rmf_temp = header.get("rmf_temp")
-    if hdr_rmf_temp is not None:
-        try:
-            rmf_temp_c = float(hdr_rmf_temp)
-        except (TypeError, ValueError):
-            rmf_temp_c = cfg.rmf_meas_temp_c
+    if rmf_temp_c is None:
+        rmf_temp_c = 25.0
+        hdr_rmf_temp = header.get("rmf_temp")
+        if hdr_rmf_temp is not None:
+            try:
+                rmf_temp_c = float(hdr_rmf_temp)
+            except (TypeError, ValueError):
+                rmf_temp_c = 25.0
+
+    # Single primary WBM filtrate input so density (salinity) and resistivity (Rmf)
+    # describe the same filtrate.
+    if cfg.filtrate_primary == "rmf" and rmf_surface is not None and rmf_surface > 0:
+        from quick_pp.porosity import salinity_from_rmf as _sal_from_rmf
+
+        salinity_ppm = float(_sal_from_rmf(float(rmf_surface), float(rmf_temp_c)))
+    elif (
+        cfg.filtrate_primary == "salinity"
+        and salinity_ppm is not None
+        and np.isfinite(salinity_ppm)
+    ):
+        rmf_surface = None
 
     obm_base = cfg.obm_filtrate_density
     hdr_mf_density = header.get("mud_filtrate_density")
@@ -1497,11 +1514,21 @@ def _compute_continuous_rho_fluid(
             if s_mt in ("WBM", "OBM", "SBM"):
                 sec_mud_types[sel] = s_mt
             s_sal = sec.get("mud_salinity")
-            if s_sal is not None and np.isfinite(float(s_sal)):
-                sec_sal[sel] = float(s_sal)
             s_rmf = sec.get("rmf")
-            if s_rmf is not None and np.isfinite(float(s_rmf)) and float(s_rmf) > 0:
+            has_sec_sal = s_sal is not None and np.isfinite(float(s_sal))
+            has_sec_rmf = (
+                s_rmf is not None and np.isfinite(float(s_rmf)) and float(s_rmf) > 0
+            )
+            if has_sec_sal:
+                sec_sal[sel] = float(s_sal)
+                if not has_sec_rmf:
+                    # Section defines salinity only: do not inherit the fallback Rmf.
+                    sec_rmf[sel] = np.nan
+            if has_sec_rmf:
                 sec_rmf[sel] = float(s_rmf)
+                if not has_sec_sal:
+                    # Section defines Rmf only: back-fill salinity from it below.
+                    sec_sal[sel] = np.nan
             s_rmft = sec.get("rmf_temp")
             if s_rmft is not None and np.isfinite(float(s_rmft)):
                 sec_rmf_t[sel] = float(s_rmft)
@@ -11061,6 +11088,18 @@ def workspace_porosity(
                 "badhole_nphi_scope": req.badhole_nphi_scope,
                 "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
                 "fluid_density_mud_type": fd_cfg.mud_type if fd_cfg else None,
+                "fluid_density_filtrate": (
+                    {
+                        "use_hole_sections": fd_cfg.use_hole_sections,
+                        "filtrate_primary": fd_cfg.filtrate_primary,
+                        "mud_salinity_ppm": fd_cfg.mud_salinity_ppm,
+                        "rmf_surface": fd_cfg.rmf_surface,
+                        "rmf_meas_temp_c": fd_cfg.rmf_meas_temp_c,
+                        "obm_filtrate_density": fd_cfg.obm_filtrate_density,
+                    }
+                    if fd_cfg and fd_cfg.mode != "static"
+                    else None
+                ),
             },
             persist_db=bool(req.save),
         )

@@ -27,36 +27,48 @@ def test_hood_ro_lom_conversion():
 
 def test_passey_delta_log_r_sonic():
     # In baseline shale: R=2.0, DT=80 -> Delta Log R = 0
-    dlogr = passey_delta_log_r(2.0, 80.0, r_baseline=2.0, poro_baseline=80.0, porosity_type="sonic")
+    dlogr = passey_delta_log_r(
+        2.0, 80.0, r_baseline=2.0, poro_baseline=80.0, porosity_type="sonic"
+    )
     assert abs(dlogr) < 1e-6
 
     # In organic shale with 1 decade resistivity and 50 us/ft separation:
     # dlogr = log10(20/2) + 0.02 * (130 - 80) = 1.0 + 1.0 = 2.0
-    dlogr_sep = passey_delta_log_r(20.0, 130.0, r_baseline=2.0, poro_baseline=80.0, porosity_type="sonic")
+    dlogr_sep = passey_delta_log_r(
+        20.0, 130.0, r_baseline=2.0, poro_baseline=80.0, porosity_type="sonic"
+    )
     assert abs(dlogr_sep - 2.0) < 1e-6
 
 
 def test_passey_delta_log_r_density():
     # In baseline shale: R=2.0, RHOB=2.50
-    dlogr = passey_delta_log_r(2.0, 2.50, r_baseline=2.0, poro_baseline=2.50, porosity_type="density")
+    dlogr = passey_delta_log_r(
+        2.0, 2.50, r_baseline=2.0, poro_baseline=2.50, porosity_type="density"
+    )
     assert abs(dlogr) < 1e-6
 
     # In organic shale with RHOB drop: RHOB = 2.30 (drop of 0.20 g/cc)
     # Default coeff = -2.5
     # dlogr = log10(20/2) + (-2.5) * (2.30 - 2.50) = 1.0 + (-2.5 * -0.2) = 1.0 + 0.5 = 1.5
-    dlogr_den = passey_delta_log_r(20.0, 2.30, r_baseline=2.0, poro_baseline=2.50, porosity_type="density")
+    dlogr_den = passey_delta_log_r(
+        20.0, 2.30, r_baseline=2.0, poro_baseline=2.50, porosity_type="density"
+    )
     assert abs(dlogr_den - 1.5) < 1e-6
 
 
 def test_passey_delta_log_r_neutron():
     # In baseline shale: R=2.0, NPHI=0.35
-    dlogr = passey_delta_log_r(2.0, 0.35, r_baseline=2.0, poro_baseline=0.35, porosity_type="neutron")
+    dlogr = passey_delta_log_r(
+        2.0, 0.35, r_baseline=2.0, poro_baseline=0.35, porosity_type="neutron"
+    )
     assert abs(dlogr) < 1e-6
 
     # In organic shale with NPHI increase: NPHI = 0.55 (+0.20)
     # Default coeff = 4.0
     # dlogr = log10(20/2) + 4.0 * (0.55 - 0.35) = 1.0 + 0.8 = 1.8
-    dlogr_neu = passey_delta_log_r(20.0, 0.55, r_baseline=2.0, poro_baseline=0.35, porosity_type="neutron")
+    dlogr_neu = passey_delta_log_r(
+        20.0, 0.55, r_baseline=2.0, poro_baseline=0.35, porosity_type="neutron"
+    )
     assert abs(dlogr_neu - 1.8) < 1e-6
 
 
@@ -83,12 +95,14 @@ def test_estimate_toc_series():
 
 def test_auto_detect_shale_baseline():
     n = 100
-    df = pd.DataFrame({
-        "DEPTH": np.linspace(1000, 1100, n),
-        "RD": np.concatenate([np.full(50, 2.0), np.full(50, 25.0)]),
-        "DT": np.concatenate([np.full(50, 85.0), np.full(50, 120.0)]),
-        "VSHALE": np.concatenate([np.full(50, 0.85), np.full(50, 0.20)]),
-    })
+    df = pd.DataFrame(
+        {
+            "DEPTH": np.linspace(1000, 1100, n),
+            "RD": np.concatenate([np.full(50, 2.0), np.full(50, 25.0)]),
+            "DT": np.concatenate([np.full(50, 85.0), np.full(50, 120.0)]),
+            "VSHALE": np.concatenate([np.full(50, 0.85), np.full(50, 0.20)]),
+        }
+    )
     res = auto_detect_shale_baseline(df, res_col="RD", poro_col="DT", vsh_col="VSHALE")
     assert res["status"] == "auto_detected"
     assert abs(res["r_baseline"] - 2.0) < 0.1

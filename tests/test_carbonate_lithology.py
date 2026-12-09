@@ -95,7 +95,9 @@ def test_carbonate_double_den_pef_linearized_and_clay_corrected():
 
     nphi = np.array([0.20, 0.208, nphi_shaly, 0.24])
     rhob = np.array([rhob_calc, rhob_dolo, rhob_shaly, 2.78])
-    pef = np.array([u_calc_p / rhob_calc, u_dolo_p / rhob_dolo, u_shaly / rhob_shaly, 2.2])
+    pef = np.array(
+        [u_calc_p / rhob_calc, u_dolo_p / rhob_dolo, u_shaly / rhob_shaly, 2.2]
+    )
     vsh = np.array([0.0, 0.0, 0.25, 1.0])
 
     vcl, vcalc, vdolo = carb.estimate_lithology(
@@ -119,7 +121,9 @@ def test_carbonate_signed_projection_clamps_outside_wedge():
     carb = Carbonate()
     # Gas shifts NPHI lower and RHOB lower (to the left/above the calcite-fluid line)
     nphi = np.array([0.08, 0.02])
-    rhob = np.array([2.25, 2.95])  # row 0: gas-shifted limestone; row 1: ultra-dense beyond dolomite
+    rhob = np.array(
+        [2.25, 2.95]
+    )  # row 0: gas-shifted limestone; row 1: ultra-dense beyond dolomite
 
     vcl, vcalc, vdolo = carb.estimate_lithology(
         nphi, rhob, vsh_gr=np.zeros(2), model="double", method="neu_den"
@@ -136,7 +140,12 @@ def test_carbonate_single_modes_and_arrays():
     vsh = np.array([0.1, 0.8, np.nan])
 
     vcl, vcalc, vdolo = carb.estimate_lithology(
-        nphi, rhob, vsh_gr=vsh, model="single", carbonate_type="limestone", vclay_source="gamma"
+        nphi,
+        rhob,
+        vsh_gr=vsh,
+        model="single",
+        carbonate_type="limestone",
+        vclay_source="gamma",
     )
     assert isinstance(vdolo, np.ndarray) and vdolo.shape == nphi.shape
     np.testing.assert_allclose(vcalc[:2], [0.9, 0.2])
@@ -175,7 +184,9 @@ def test_sep_vug_poro_models_and_guards():
     assert np.all((vug_base[:3] >= 0.0) & (vug_base[:3] <= phit[:3]))
 
 
-def test_workspace_carbonate_double_pef_barite_fallback_and_porosity(carb_client_and_state):
+def test_workspace_carbonate_double_pef_barite_fallback_and_porosity(
+    carb_client_and_state,
+):
     client, _ = carb_client_and_state
     root = "/quick_pp/workspace/projects/1/wells/W"
 
@@ -213,7 +224,9 @@ def test_workspace_carbonate_double_pef_barite_fallback_and_porosity(carb_client
 
     # Row 5 is badhole with vsh_gr fallback -> must stay carbonate (VSAND == 0, VCALC+VDOLO+VCLAY == 1)
     assert data["VSAND"][5] == 0.0
-    assert np.isclose(data["VCALC"][5] + data["VDOLO"][5] + data["VCLAY"][5], 1.0, atol=1e-4)
+    assert np.isclose(
+        data["VCALC"][5] + data["VDOLO"][5] + data["VCLAY"][5], 1.0, atol=1e-4
+    )
 
     # Porosity: verify custom dry_dolo_point[1]=2.87 is respected in RHOM (not 2.85) and PHI_VUG emitted
     poro = client.post(
@@ -255,7 +268,9 @@ def test_workspace_carbonate_double_pef_barite_fallback_and_porosity(carb_client
         },
     )
     assert poro_nd.status_code == 200, poro_nd.text
-    np.testing.assert_allclose(poro_nd.json()["data"]["PHIT"][:2], [0.20, 0.20], atol=0.01)
+    np.testing.assert_allclose(
+        poro_nd.json()["data"]["PHIT"][:2], [0.20, 0.20], atol=0.01
+    )
 
 
 def test_stateless_carbonate_endpoint():
@@ -310,7 +325,9 @@ def test_workspace_carbonate_cgr_missing_or_partial_in_zone_falls_back_to_gr(
     # No valid row should be blanked to NaN
     assert all(v is not None for v in b0["data"]["VCALC"][:5])
     assert all(v is not None for v in b0["data"]["VDOLO"][:5])
-    np.testing.assert_allclose(b0["data"]["VCLAY"][:4], [0.0, 0.0, 0.0, 0.25], atol=0.02)
+    np.testing.assert_allclose(
+        b0["data"]["VCLAY"][:4], [0.0, 0.0, 0.0, 0.25], atol=0.02
+    )
 
     # Case 2: Partial CGR coverage (only row 0 and row 3 have CGR; others NaN)
     # Plus an extra shoulder row where CGR exists but NPHI/RHOB are NaN.
@@ -347,12 +364,19 @@ def test_workspace_carbonate_cgr_missing_or_partial_in_zone_falls_back_to_gr(
     assert res_partial.status_code == 200, res_partial.text
     bp = res_partial.json()
     # 2 of 6 valid NPHI/RHOB rows have CGR -> 33.3% coverage
-    assert bp["carbonate_summary"]["spectral_coverage_pct"] == pytest.approx(33.3, abs=0.2)
+    assert bp["carbonate_summary"]["spectral_coverage_pct"] == pytest.approx(
+        33.3, abs=0.2
+    )
     assert "filled gaps with GR" in (bp["carbonate_summary"]["notice"] or "")
     # All 6 valid NPHI/RHOB rows (indices 1..6) must compute cleanly with zero NaNs
     assert all(v is not None for v in bp["data"]["VCALC"][1:])
     assert all(v is not None for v in bp["data"]["VDOLO"][1:])
-    np.testing.assert_allclose(bp["data"]["VCALC"][1:5], [1.0, 0.0, 0.5, 0.75], atol=0.02)
-    np.testing.assert_allclose(bp["data"]["VDOLO"][1:5], [0.0, 1.0, 0.5, 0.0], atol=0.02)
-    np.testing.assert_allclose(bp["data"]["VCLAY"][1:5], [0.0, 0.0, 0.0, 0.25], atol=0.02)
-
+    np.testing.assert_allclose(
+        bp["data"]["VCALC"][1:5], [1.0, 0.0, 0.5, 0.75], atol=0.02
+    )
+    np.testing.assert_allclose(
+        bp["data"]["VDOLO"][1:5], [0.0, 1.0, 0.5, 0.0], atol=0.02
+    )
+    np.testing.assert_allclose(
+        bp["data"]["VCLAY"][1:5], [0.0, 0.0, 0.0, 0.25], atol=0.02
+    )

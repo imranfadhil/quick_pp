@@ -313,7 +313,10 @@ def _prepare_well_arrays(
             else np.ones(n, dtype=int)
         )
         sn_arr = (
-            pd.to_numeric(df["SATNUM"], errors="coerce").fillna(1).astype(int).to_numpy()
+            pd.to_numeric(df["SATNUM"], errors="coerce")
+            .fillna(1)
+            .astype(int)
+            .to_numpy()
             if "SATNUM" in df.columns
             else np.ones(n, dtype=int)
         )
@@ -376,9 +379,11 @@ def _build_shf_lookup(
         if isinstance(ctx.shf_params.get("shfParams"), dict)
         else ctx.shf_params
     ) or {}
-    pseudo_j_form = str(
-        shf_inner.get("pseudoJForm") or ctx.shf_params.get("pseudo_j_form") or ""
-    ).strip().lower()
+    pseudo_j_form = (
+        str(shf_inner.get("pseudoJForm") or ctx.shf_params.get("pseudo_j_form") or "")
+        .strip()
+        .lower()
+    )
 
     if not static_bundle.shf_table_df.empty:
         if "EQUATION_FORM" in static_bundle.shf_table_df.columns:
@@ -398,9 +403,7 @@ def _build_shf_lookup(
                     "sw_min": float(srow["SW_MIN"])
                     if pd.notna(srow.get("SW_MIN"))
                     else 0.05,
-                    "rmse": float(srow["RMSE"])
-                    if pd.notna(srow.get("RMSE"))
-                    else 0.05,
+                    "rmse": float(srow["RMSE"]) if pd.notna(srow.get("RMSE")) else 0.05,
                 }
                 rt_raw = srow.get("ROCK_TYPE")
                 try:
@@ -466,7 +469,9 @@ def _eval_log_cpi_metrics(
         vsh_p = np.clip(vsh_0 + float(d_vsh), 0.0, 1.0)
         # Density-porosity sensitivity to rho_ma, rho_fl (flushed-zone fluid), and rho_sh (clay density)
         # phi_D = (rho_m_eff - rhob)/(rho_m_eff - rho_fl) where rho_m_eff = (1-Vsh)*rho_ma + Vsh*rho_sh
-        d_phi_ma = (1.0 - phi_0) * (1.0 - np.clip(vsh_0, 0.0, 1.0)) * (d_rho_ma / denom_rho)
+        d_phi_ma = (
+            (1.0 - phi_0) * (1.0 - np.clip(vsh_0, 0.0, 1.0)) * (d_rho_ma / denom_rho)
+        )
         d_phi_sh = (1.0 - phi_0) * np.clip(vsh_0, 0.0, 1.0) * (d_rho_sh / denom_rho)
         d_phi_fl = phi_0 * (d_rho_fl / denom_rho)
         phi_p = phi_0 + d_phi_ma + d_phi_sh + d_phi_fl
@@ -575,7 +580,9 @@ def _compute_shf_sw_array(
     pc_above = np.maximum(dg_arr[above] * h_above, 0.0)
 
     if "pseudo" in eq_form and "height" in eq_form:
-        j_vals = h_above * np.sqrt(k_eff_above / phi_above) * (26.0 / max(ift_eff, 1e-4))
+        j_vals = (
+            h_above * np.sqrt(k_eff_above / phi_above) * (26.0 / max(ift_eff, 1e-4))
+        )
     else:
         j_vals = (
             jfunc_const
@@ -607,7 +614,10 @@ def _compute_shf_sw_array(
             d_v = max(abs(fit.get("d", 1.5)), 0.2)
             b_eff = max(abs(b_v) * float(shf_fit_scale), 1e-4)
             swn_loc = np.clip(
-                1.0 - a_v / max(float(shf_fit_scale), 1e-4) * np.exp(-np.power(b_eff / np.maximum(h_sub + c_v, 1e-3), d_v)),
+                1.0
+                - a_v
+                / max(float(shf_fit_scale), 1e-4)
+                * np.exp(-np.power(b_eff / np.maximum(h_sub + c_v, 1e-3), d_v)),
                 0.0,
                 1.0,
             )
@@ -616,7 +626,15 @@ def _compute_shf_sw_array(
 
         if "cuddy" in eq_form:
             b_abs = max(abs(b_v), 0.05)
-            sw_raw = np.clip(a_v / (np.power(np.maximum(pc_sub, 1e-4), b_abs) * np.maximum(phi_sub, 1e-3)), sw_min, 1.0)
+            sw_raw = np.clip(
+                a_v
+                / (
+                    np.power(np.maximum(pc_sub, 1e-4), b_abs)
+                    * np.maximum(phi_sub, 1e-3)
+                ),
+                sw_min,
+                1.0,
+            )
             swn_loc = np.clip((sw_raw - sw_min) / max(1.0 - sw_min, 1e-4), 0.0, 1.0)
             return sw_raw, swn_loc
 
@@ -891,7 +909,9 @@ def _compute_shf_transition_diagnostics(
                     if b_v > 0.0
                     else (0.05 / max(a_v, 1e-8)) ** (1.0 / b_v)
                 )
-                pc_tz = j_at_tz * (ift_cos_base / jfunc_const) * math.sqrt(med_phi / med_k)
+                pc_tz = (
+                    j_at_tz * (ift_cos_base / jfunc_const) * math.sqrt(med_phi / med_k)
+                )
                 h_tz = round(float(pc_tz / med_dg), 2)
 
         diag = (
@@ -935,7 +955,9 @@ def _compute_shf_transition_diagnostics(
         ]
         # Build a realistic flank column height spanning ~3x transition zone (clamped to sensible column)
         flank_col_h = max(
-            3.0 * float(np.median(h_tz_vals)) if h_tz_vals else (120.0 if ctx.units.depth_unit == "ft" else 35.0),
+            3.0 * float(np.median(h_tz_vals))
+            if h_tz_vals
+            else (120.0 if ctx.units.depth_unit == "ft" else 35.0),
             3.0 * fwl_half_spread,
         )
         flank_col_h = min(flank_col_h, 300.0 if ctx.units.depth_unit == "ft" else 100.0)
@@ -1095,27 +1117,21 @@ def _build_3d_static_handoff_scenarios(
         shf_row = shf_by_rt.get(rt)
         k_row = kphi_by_rt.get(rt)
 
-        sn = int(rt_row["SATNUM"]) if rt_row is not None and pd.notna(rt_row.get("SATNUM")) else rt
+        sn = (
+            int(rt_row["SATNUM"])
+            if rt_row is not None and pd.notna(rt_row.get("SATNUM"))
+            else rt
+        )
         phi_base = (
-            _safe_float(rt_row.get(poro_col_rt), 0.18)
-            if rt_row is not None
-            else 0.18
+            _safe_float(rt_row.get(poro_col_rt), 0.18) if rt_row is not None else 0.18
         )
         k_geom_base = (
-            _safe_float(rt_row.get("GEOM_K_MD"), 50.0)
-            if rt_row is not None
-            else 50.0
+            _safe_float(rt_row.get("GEOM_K_MD"), 50.0) if rt_row is not None else 50.0
         )
         kv_kh_base = (
-            _safe_float(rt_row.get("KV_KH_RATIO"), 0.10)
-            if rt_row is not None
-            else 0.10
+            _safe_float(rt_row.get("KV_KH_RATIO"), 0.10) if rt_row is not None else 0.10
         )
-        swirr_rt = (
-            _safe_float(shf_row.get("SW_MIN"))
-            if shf_row is not None
-            else None
-        )
+        swirr_rt = _safe_float(shf_row.get("SW_MIN")) if shf_row is not None else None
         if swirr_rt is None and rt_row is not None:
             swirr_rt = _safe_float(rt_row.get("SWIRR_REP"), swirr_base)
         swirr_rt = float(swirr_rt if swirr_rt is not None else swirr_base)
@@ -1128,9 +1144,25 @@ def _build_3d_static_handoff_scenarios(
         # Low Case: lower phi (-0.015), higher Vsh (+0.04), higher Swirr (+0.03), higher Pc/entry a (+15%), lower k (0.60x), shallower FWL
         # High Case: higher phi (+0.015), lower Vsh (-0.04), lower Swirr (-0.03), lower Pc/entry a (-15%), higher k (1.65x), deeper FWL
         bundles = [
-            ("LOW (Correlated 3D Case)", -0.015, +0.04, +0.03, 1.15, 0.60, fwl_low_disp),
+            (
+                "LOW (Correlated 3D Case)",
+                -0.015,
+                +0.04,
+                +0.03,
+                1.15,
+                0.60,
+                fwl_low_disp,
+            ),
             ("BASE (Reference 3D Case)", 0.000, 0.00, 0.00, 1.00, 1.00, fwl_base_disp),
-            ("HIGH (Correlated 3D Case)", +0.015, -0.04, -0.03, 0.85, 1.65, fwl_high_disp),
+            (
+                "HIGH (Correlated 3D Case)",
+                +0.015,
+                -0.04,
+                -0.03,
+                0.85,
+                1.65,
+                fwl_high_disp,
+            ),
         ]
         for sc_lbl, d_phi, d_vsh, d_swirr, a_scale, k_mult, fwl_d in bundles:
             phi_sc = float(np.clip((phi_base or 0.18) + d_phi, 0.02, 0.45))
@@ -1368,8 +1400,12 @@ def build_petrophysical_uncertainty_matrix(
     )
     vsh_cut_lo = float(np.clip(vsh_cut_base - 0.05, *VSH_CUT_BOUNDS))
     vsh_cut_hi = float(np.clip(vsh_cut_base + 0.05, *VSH_CUT_BOUNDS))
-    phi_cut_lo = float(np.clip(phi_cut_base + 0.015, *PHI_CUT_BOUNDS))  # higher phi cutoff = lower pay
-    phi_cut_hi = float(np.clip(phi_cut_base - 0.015, *PHI_CUT_BOUNDS))  # lower phi cutoff = higher pay
+    phi_cut_lo = float(
+        np.clip(phi_cut_base + 0.015, *PHI_CUT_BOUNDS)
+    )  # higher phi cutoff = lower pay
+    phi_cut_hi = float(
+        np.clip(phi_cut_base - 0.015, *PHI_CUT_BOUNDS)
+    )  # lower phi cutoff = higher pay
     sw_cut_lo = float(np.clip(sw_cut_base - 0.05, *SW_CUT_BOUNDS))
     sw_cut_hi = float(np.clip(sw_cut_base + 0.05, *SW_CUT_BOUNDS))
 
@@ -1899,9 +1935,18 @@ def build_petrophysical_uncertainty_matrix(
     rw_s = _sample_truncnorm(u_log[:, 0], rw_base * 0.80, rw_base, rw_base * 1.20)
     m_s = _sample_truncnorm(u_log[:, 1], max(1.4, m_base - 0.15), m_base, m_base + 0.15)
     n_s = _sample_truncnorm(u_log[:, 2], max(1.4, n_base - 0.20), n_base, n_base + 0.20)
-    rhoma_s = _sample_truncnorm(u_log[:, 3], rho_ma_base - 0.03, rho_ma_base, rho_ma_base + 0.03)
-    rhofl_s = _sample_truncnorm(u_log[:, 4], max(0.55, rho_fl_base - 0.08), rho_fl_base, min(1.25, rho_fl_base + 0.08))
-    rhosh_s = _sample_truncnorm(u_log[:, 5], rho_sh_base - 0.05, rho_sh_base, rho_sh_base + 0.05)
+    rhoma_s = _sample_truncnorm(
+        u_log[:, 3], rho_ma_base - 0.03, rho_ma_base, rho_ma_base + 0.03
+    )
+    rhofl_s = _sample_truncnorm(
+        u_log[:, 4],
+        max(0.55, rho_fl_base - 0.08),
+        rho_fl_base,
+        min(1.25, rho_fl_base + 0.08),
+    )
+    rhosh_s = _sample_truncnorm(
+        u_log[:, 5], rho_sh_base - 0.05, rho_sh_base, rho_sh_base + 0.05
+    )
     dvsh_s = _sample_truncnorm(u_log[:, 6], -0.05, 0.0, 0.05)
 
     log_hcpv_mc = np.empty(n_samples, dtype=float)
@@ -1949,7 +1994,9 @@ def build_petrophysical_uncertainty_matrix(
     ift_sc_s = _sample_truncnorm(u_shf[:, 3], 0.80, 1.0, 1.20)
     log10_km_s = _sample_truncnorm(u_shf[:, 4], math.log10(0.50), 0.0, math.log10(2.00))
     km_s = np.power(10.0, log10_km_s)
-    rhoma_shf_s = _sample_truncnorm(u_shf[:, 5], rho_ma_base - 0.03, rho_ma_base, rho_ma_base + 0.03)
+    rhoma_shf_s = _sample_truncnorm(
+        u_shf[:, 5], rho_ma_base - 0.03, rho_ma_base, rho_ma_base + 0.03
+    )
     dvsh_shf_s = _sample_truncnorm(u_shf[:, 6], -0.05, 0.0, 0.05)
 
     shf_hcpv_mc = np.empty(n_samples, dtype=float)

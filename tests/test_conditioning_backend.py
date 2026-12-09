@@ -298,9 +298,7 @@ def test_resolution_enhancement_noise_cap_mult(client_and_project):
         assert capped.json()["diagnostics"][curve][
             "estimated_noise_std"
         ] == pytest.approx(floor)
-        assert (
-            uncapped.json()["diagnostics"][curve]["estimated_noise_std"] > floor
-        )
+        assert uncapped.json()["diagnostics"][curve]["estimated_noise_std"] > floor
 
 
 def test_resolution_enhancement_rejects_missing_curves(client_and_project):
@@ -369,7 +367,12 @@ def test_enhanced_logs_toggle_drives_vsh_gr_model(client_and_project):
     )
     assert enh.status_code == 200, enh.text
 
-    payload = {"model": "vsh_gr", "gamma_source": "gr", "gr_clean": 20.0, "gr_clay": 120.0}
+    payload = {
+        "model": "vsh_gr",
+        "gamma_source": "gr",
+        "gr_clean": 20.0,
+        "gr_clay": 120.0,
+    }
     raw = client.post(f"{base}/lithology", json={**payload, "save": False})
     assert raw.status_code == 200, raw.text
     enhanced = client.post(

@@ -10,7 +10,9 @@ from quick_pp import __version__ as quick_pp_version
 from quick_pp.deliverables.units import UnitSpec
 
 
-def _header_block(title: str, units: UnitSpec, basis_banner: str, extra: Optional[List[str]] = None) -> List[str]:
+def _header_block(
+    title: str, units: UnitSpec, basis_banner: str, extra: Optional[List[str]] = None
+) -> List[str]:
     lines = [
         "-- ============================================================================",
         f"-- {title}",
@@ -20,7 +22,9 @@ def _header_block(title: str, units: UnitSpec, basis_banner: str, extra: Optiona
     ]
     for item in extra or []:
         lines.append(f"-- {item}")
-    lines.append("-- ============================================================================")
+    lines.append(
+        "-- ============================================================================"
+    )
     return lines
 
 
@@ -45,7 +49,9 @@ def format_swof_inc(
         rt_lbl = meta.get("static_rts", "")
         src_lbl = meta.get("pc_source", "SHF/SCAL")
         lines.append(f"-- SATNUM {sn} | Static RTs: {rt_lbl} | Pc Source: {src_lbl}")
-        lines.append(f"--     SW        KRW       KROW       PCOW ({units.pressure_unit})")
+        lines.append(
+            f"--     SW        KRW       KROW       PCOW ({units.pressure_unit})"
+        )
         for _, row in df.iterrows():
             lines.append(
                 f"  {float(row['SW']):8.4f}  {float(row['KRW']):8.5f}  "
@@ -74,7 +80,9 @@ def format_sgof_inc(
         df = tables_by_satnum[sn]
         meta = (metadata_by_satnum or {}).get(sn, {})
         lines.append(f"-- SATNUM {sn} | Static RTs: {meta.get('static_rts', '')}")
-        lines.append(f"--     SG        KRG       KROG       PCOG ({units.pressure_unit})")
+        lines.append(
+            f"--     SG        KRG       KROG       PCOG ({units.pressure_unit})"
+        )
         for _, row in df.iterrows():
             lines.append(
                 f"  {float(row['SG']):8.4f}  {float(row['KRG']):8.5f}  "
@@ -166,8 +174,16 @@ def format_jfunc_inc(
         lines.append(f"-- SATNUM {sn} (Dimensionless J(Sw) in column 4)")
         lines.append("--     SW        KRW       KROW       J(Sw)")
         for idx, row in j_df.iterrows():
-            krw_v = float(s_df["KRW"].iloc[idx]) if s_df is not None and idx < len(s_df) else 0.0
-            kro_v = float(s_df["KROW"].iloc[idx]) if s_df is not None and idx < len(s_df) else 0.0
+            krw_v = (
+                float(s_df["KRW"].iloc[idx])
+                if s_df is not None and idx < len(s_df)
+                else 0.0
+            )
+            kro_v = (
+                float(s_df["KROW"].iloc[idx])
+                if s_df is not None and idx < len(s_df)
+                else 0.0
+            )
             lines.append(
                 f"  {float(row['SW']):8.4f}  {krw_v:8.5f}  {kro_v:8.5f}  {float(row['J']):10.5f}"
             )
@@ -231,8 +247,14 @@ def format_equil_inc(
     for _, r in equil_df.iterrows():
         eqlnum = int(r.get("EQLNUM", 1))
         comp = str(r.get("COMPARTMENT", "DEFAULT"))
-        datum_d = float(r["DATUM_DEPTH_TVDSS"]) if pd.notna(r.get("DATUM_DEPTH_TVDSS")) else 0.0
-        datum_p = float(r["DATUM_PRESSURE"]) if pd.notna(r.get("DATUM_PRESSURE")) else 3000.0
+        datum_d = (
+            float(r["DATUM_DEPTH_TVDSS"])
+            if pd.notna(r.get("DATUM_DEPTH_TVDSS"))
+            else 0.0
+        )
+        datum_p = (
+            float(r["DATUM_PRESSURE"]) if pd.notna(r.get("DATUM_PRESSURE")) else 3000.0
+        )
         fwl = (
             float(r["FWL_TVDSS"])
             if pd.notna(r.get("FWL_TVDSS"))
@@ -267,7 +289,9 @@ def format_rock_inc(
         extra=[f"ROCKNUM count = {max(len(rock_df), 1)}"],
     )
     lines.append("ROCK")
-    lines.append(f"--  P_REF ({units.pressure_unit})    CR ({units.compressibility_unit})")
+    lines.append(
+        f"--  P_REF ({units.pressure_unit})    CR ({units.compressibility_unit})"
+    )
     for _, r in rock_df.iterrows():
         rn = int(r.get("ROCKNUM", 1))
         pref = float(r["P_REF"]) if pd.notna(r.get("P_REF")) else 3000.0

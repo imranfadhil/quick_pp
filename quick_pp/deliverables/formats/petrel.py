@@ -22,8 +22,16 @@ def format_petrel_well_heads_ascii(
         src_uom = str(r.get("DEPTH_UOM") or "m")
         kb_raw = r.get("DATUM_ELEVATION")
         td_raw = r.get("TOTAL_DEPTH")
-        kb_val = ctx.units.convert_depth(float(kb_raw), source_uom=src_uom) if pd.notna(kb_raw) else 0.0
-        td_val = ctx.units.convert_depth(float(td_raw), source_uom=src_uom) if pd.notna(td_raw) else 0.0
+        kb_val = (
+            ctx.units.convert_depth(float(kb_raw), source_uom=src_uom)
+            if pd.notna(kb_raw)
+            else 0.0
+        )
+        td_val = (
+            ctx.units.convert_depth(float(td_raw), source_uom=src_uom)
+            if pd.notna(td_raw)
+            else 0.0
+        )
         x_val = f"{float(r['X_COORD']):.3f}" if pd.notna(r.get("X_COORD")) else "0.000"
         y_val = f"{float(r['Y_COORD']):.3f}" if pd.notna(r.get("Y_COORD")) else "0.000"
         lines.append(
@@ -45,9 +53,21 @@ def format_petrel_well_tops_ascii(
     ]
     for _, r in tops_df.iterrows():
         src_uom = str(r.get("DEPTH_UOM") or "m")
-        md_v = ctx.units.convert_depth(float(r["MD"]), source_uom=src_uom) if pd.notna(r.get("MD")) else None
-        tvd_v = ctx.units.convert_depth(float(r["TVD"]), source_uom=src_uom) if pd.notna(r.get("TVD")) else None
-        tvdss_v = ctx.units.format_tvdss(float(r["TVDSS"]), source_uom=src_uom) if pd.notna(r.get("TVDSS")) else None
+        md_v = (
+            ctx.units.convert_depth(float(r["MD"]), source_uom=src_uom)
+            if pd.notna(r.get("MD"))
+            else None
+        )
+        tvd_v = (
+            ctx.units.convert_depth(float(r["TVD"]), source_uom=src_uom)
+            if pd.notna(r.get("TVD"))
+            else None
+        )
+        tvdss_v = (
+            ctx.units.format_tvdss(float(r["TVDSS"]), source_uom=src_uom)
+            if pd.notna(r.get("TVDSS"))
+            else None
+        )
         md_s = f"{float(md_v):.3f}" if md_v is not None else "-999.25"
         tvd_s = f"{float(tvd_v):.3f}" if tvd_v is not None else "-999.25"
         tvdss_s = f"{float(tvdss_v):.3f}" if tvdss_v is not None else "-999.25"

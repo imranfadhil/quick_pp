@@ -58,7 +58,9 @@ def test_cli_version_and_all_subcommand_help():
     ]
     for sub in subcommands:
         sub_res = runner.invoke(cli, [sub, "--help"])
-        assert sub_res.exit_code == 0, f"`quick_pp {sub} --help` failed: {sub_res.output}"
+        assert sub_res.exit_code == 0, (
+            f"`quick_pp {sub} --help` failed: {sub_res.output}"
+        )
 
 
 def test_get_gunicorn_worker_flag(monkeypatch):
@@ -258,8 +260,8 @@ def test_train_and_predict_commands(monkeypatch, tmp_path):
     predict_calls = []
     monkeypatch.setattr(
         "quick_pp.machine_learning.predict_pipeline.predict_pipeline",
-        lambda model_config, data_hash, output_file_name, env, plot: predict_calls.append(
-            (model_config, data_hash, output_file_name, env, plot)
+        lambda model_config, data_hash, output_file_name, env, plot: (
+            predict_calls.append((model_config, data_hash, output_file_name, env, plot))
         ),
     )
     res_pred = runner.invoke(
@@ -308,9 +310,7 @@ def test_docker_and_docker_publish_commands(monkeypatch, tmp_path):
     assert kw["env"]["QPP_HOST_UPLOADS_DIR"] == str((tmp_path / "uploads").resolve())
 
     # 2. docker logs -f --service postgres
-    res_logs = runner.invoke(
-        cli, ["docker", "logs", "-f", "--service", "postgres"]
-    )
+    res_logs = runner.invoke(cli, ["docker", "logs", "-f", "--service", "postgres"])
     assert res_logs.exit_code == 0
     cmd_logs, _ = popen_calls[-1]
     assert cmd_logs[-3:] == ["logs", "-f", "postgres"]
@@ -379,4 +379,3 @@ def test_create_admin_command(monkeypatch, tmp_path):
     )
     assert res_update.exit_code == 0
     assert "Updated existing administrator" in res_update.output
-
