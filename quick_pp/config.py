@@ -904,87 +904,249 @@ class Config:
         "K_GAS": 0.06,
     }
 
-    # A dictionary of common geological abbreviations and their expanded forms.
-    # This can be expanded with more terms as needed.
-    CORE_GEO_ABBREVIATIONS = {
-        "ss": "sandstone",
-        "sh": "shale",
-        "ls": "limestone",
-        "dol": "dolomite",
-        "cgl": "conglomerate",
-        "gr": "grained",
-        "crs": "coarse",
-        "med": "medium",
-        "f": "fine",
-        "fg": "fine grain",
-        "vf": "very fine",
-        "sl": "slightly",
-        "spar": "sparry",
-        "cmt": "cemented",
-        "lam": "laminated",
-        "xbed": "cross-bedded",
-        "bioturb": "bioturbated",
-        "arg": "argillaceous",
-        "calc": "calcareous",
-        "calcar": "calcareous",
-        "calclut": "calcilutite",
-        "lut": "lutite",
-        "carb": "carbonaceous",
-        "glauc": "glauconitic",
-        "pyr": "pyritic",
-        "gy": "grey",
-        "wh": "white",
-        "crm": "cream",
-        "shale": "shale",
-        "siltstone": "siltstone",
-        "stylolite": "stylolite",
-    }
-
-    # Categories of geological terms (expanded form) used for structured naming.
-    # The order of keys in this dictionary determines the final name structure.
-    CORE_WORD_CATEGORIES = {
-        "FORMATION": [
-            "sandstone",
-            "shale",
-            "siltstone",
-            "limestone",
-            "dolomite",
-            "conglomerate",
-            "calcilutite",
-            "lutite",
-        ],
-        "GRAIN_SIZE": [
-            "grained",
-            "coarse",
-            "medium",
-            "fine",
-            "very fine",
-            "rubble",
-            "sparry",
-        ],
-        "MODIFIER": [
+    # Vocabulary for the rule-based core description parser (quick_pp.core_description).
+    # Each category maps a canonical term to the abbreviations and spellings used in lithological
+    # descriptions. Matching is case-insensitive and whole-word; spaces and hyphens inside an alias
+    # are optional ("sub ang" also matches "sub-ang"). GRAIN_SIZE is ordered fine -> coarse because
+    # the order ranks size ranges ("m/f" -> "fine-medium"). DEGREE is shared by sorting, cementation
+    # and induration ("mod std", "w cmtd", "w ind").
+    CORE_DESCRIPTION_VOCAB = {
+        "LITHOLOGY": {
+            "sandstone": ["ss", "sst", "sandstone"],
+            "siltstone": ["slt", "sltst", "siltstone"],
+            "shale": ["sh", "shale"],
+            "mudstone": ["mdst", "mudstone"],
+            "claystone": ["clst", "claystone"],
+            "limestone": ["ls", "lst", "limestone"],
+            "dolomite": ["dol", "dolo", "dolomite", "dolostone"],
+            "wackestone": ["wackestone"],
+            "packstone": ["packstone"],
+            "grainstone": ["grainstone"],
+            "boundstone": ["boundstone"],
+            "conglomerate": ["cgl", "cong", "conglomerate"],
+            "anhydrite": ["anhy", "anhydrite"],
+            "coal": ["coal"],
+            "chert": ["chert"],
+        },
+        "GRAIN_SIZE": {
+            "very fine": ["vf", "v f", "very fine"],
+            "fine": ["f", "fine"],
+            "medium": ["m", "med", "medium"],
+            "coarse": ["c", "crs", "coarse"],
+            "very coarse": ["vc", "v c", "very coarse"],
+        },
+        "DEGREE": {
+            "very well": ["v w", "v well", "very well", "vw"],
+            "well": ["w", "well"],
+            "moderately well": ["mod well", "mod w", "moderately well"],
+            "moderate": ["mod", "moderate", "moderately"],
+            "poor": ["p", "poor", "poorly", "weak", "weakly", "wk"],
+        },
+        "ROUNDNESS": {
+            "well rounded": ["w rnd", "well rounded"],
+            "subrounded": ["sub rnd", "sub rounded", "subrounded"],
+            "subangular": ["sub ang", "sub angular", "subangular"],
+            "angular": ["ang", "angular"],
+            "rounded": ["rnd", "rounded"],
+        },
+        "INDURATION_STATE": {
+            "friable": ["friable"],
+            "unconsolidated": ["unconsolidated", "uncons", "loose"],
+        },
+        "CEMENT_TYPE": {
+            "calcite": ["calc", "calcite", "calcareous", "calcar"],
+            "silica": ["silica", "siliceous", "silic", "qtz", "quartz"],
+            "dolomite": ["dol", "dolomite", "dolomitic"],
+            "iron oxide": ["fe", "ferr", "ferruginous", "fe oxide"],
+            "siderite": ["sid", "siderite"],
+            "pyrite": ["py", "pyrite", "pyritic"],
+            "anhydrite": ["anhy", "anhydrite"],
+        },
+        "MATRIX": {
+            "clay matrix": [
+                "cly mx",
+                "clay mx",
+                "cly matrix",
+                "clay matrix",
+                "arg mx",
+                "argillaceous matrix",
+                "intstit cly",
+                "intstit wh cly",
+                "interstitial clay",
+                "intergranular clay",
+                "detrital clay",
+            ],
+            "silty matrix": ["silt mx", "silt matrix", "silty matrix"],
+            "calcareous matrix": ["calc mx", "calc matrix", "calcareous matrix"],
+        },
+        "STRUCTURE": {
+            "cross-laminated": [
+                "x lam",
+                "cross lam",
+                "cross laminated",
+                "cross laminae",
+            ],
+            "cross-bedded": ["x bed", "xbed", "x bedded", "cross bed", "cross bedded"],
+            "laminated": ["lam", "laminae", "lamination", "laminations", "laminated"],
+            "banded": ["band", "bands", "banded", "banding"],
+            "bioturbated": ["bioturb", "bioturbated", "bioturbation"],
+            "massive": ["massive", "structureless"],
+            "rippled": ["ripple", "ripples", "rippled"],
+            "lenticular": ["lens", "lenses", "lenticular"],
+        },
+        "ACCESSORY": {
+            "mica": ["mica", "micaceous", "musc", "muscovite", "biotite"],
+            "pyrite": ["py", "pyr", "pyrite", "pyritic"],
+            "iron oxide": ["fe oxide", "fe ox", "iron oxide"],
+            "glauconite": ["glauc", "glauconite", "glauconitic"],
+            "carbonaceous material": [
+                "carb",
+                "carbonaceous",
+                "coaly",
+                "plant debris",
+                "coal frags",
+            ],
+            "barite": ["baryt", "barytes", "barite", "baritic"],
+            "siderite": ["sid", "siderite"],
+            "calcareous": ["calc", "calcar", "calcareous", "calcite"],
+            "shale clasts": ["sh clasts", "shale clasts", "mud clasts", "clay clasts"],
+            "stylolites": ["stylolite", "stylolites"],
+        },
+        "COLOUR": {
+            "buff": ["bf", "buff"],
+            "yellow": ["y", "yellow"],
+            "brown": ["brn", "brown"],
+            "grey": ["gr", "gy", "grey", "gray"],
+            "white": ["wh", "white"],
+            "cream": ["crm", "cream"],
+            "tan": ["tan"],
+            "red": ["red"],
+            "pink": ["pk", "pink"],
+            "black": ["blk", "black"],
+            "green": ["grn", "green"],
+            "orange": ["orange"],
+        },
+        # A feature preceded by one of these in the same clause is minor and never defines the facies.
+        "MINOR_QUALIFIERS": [
+            "occ",
+            "occasional",
+            "occasionally",
+            "rare",
+            "trace",
+            "tr",
+            "little",
+            "some",
+            "few",
+            "minor",
+            "scattered",
+            "sparse",
+            "sl",
             "slightly",
-            "laminated",
-            "cross-bedded",
-            "bioturbated",
-            "argillaceous",
-            "calcareous",
-            "carbonaceous",
-            "glauconitic",
-            "pyritic",
-            "cemented",
-            "stylolite",
         ],
     }
 
-    # Define special case descriptions that should be handled directly, not clustered.
-    # The key is the phrase to search for (case-insensitive), and the value is the group name to assign.
+    # Phrases (case-insensitive, matched at a word start, so "fractur" also covers "fractures")
+    # that flag a description instead of defining its lithology. The value is the flag name.
     CORE_SPECIAL_CASE_DESCRIPTIONS = {
         "no plug possible": "NO_PLUG_POSSIBLE",
-        "fractured": "FRACTURED",
+        "fractur": "FRACTURED",
+        "vug": "VUGGY",
         "preserved sample": "PRESERVED_SAMPLE",
         "rubble": "RUBBLE",
     }
+
+    # Attribute thresholds used to turn parsed descriptions into facies-group features
+    # (quick_pp.core_description.facies_features).
+    CORE_FACIES_FEATURES = {
+        # Lithology -> family. The facies group rules below match on the family.
+        "LITHOLOGY_FAMILY": {
+            "sandstone": "sandstone",
+            "siltstone": "fine_clastic",
+            "shale": "fine_clastic",
+            "mudstone": "fine_clastic",
+            "claystone": "fine_clastic",
+            "limestone": "carbonate",
+            "dolomite": "carbonate",
+            "wackestone": "carbonate",
+            "packstone": "carbonate",
+            "grainstone": "carbonate",
+            "boundstone": "carbonate",
+            "conglomerate": "conglomerate",
+            "coal": "other",
+            "anhydrite": "other",
+            "chert": "other",
+        },
+        # Grain-size class from the midpoint of the (range of) size(s), as an index into the
+        # GRAIN_SIZE vocabulary order (very fine = 0, fine = 1, medium = 2, coarse = 3, very coarse = 4).
+        # "fine-medium" has midpoint 1.5 so it is classed "medium"; below 1.5 is "fine".
+        "GRAIN_CLASS_MIN": {"coarse": 2.5, "medium": 1.5},
+        # Sorting that downgrades a clean sandstone by one grain class (poor sorting lowers permeability).
+        "POOR_SORTING": ["poor"],
+        # Laminae/bands/lenses carrying mica, carbonaceous material or clasts form permeability baffles.
+        "HETEROLITHIC_STRUCTURES": ["laminated", "banded", "lenticular"],
+        "HETEROLITHIC_ACCESSORIES": ["mica", "carbonaceous material", "shale clasts"],
+        # Matrix types that fill pore space with fines / with carbonate.
+        "ARGILLACEOUS_MATRIX": ["clay matrix", "silty matrix"],
+        "CEMENTING_MATRIX": ["calcareous matrix"],
+    }
+
+    # Facies groups, ordered best -> worst reservoir quality (position = quality rank for groups with
+    # ranked=True). A plug takes the WORST matching group, so the limiting factor controls quality:
+    # a coarse sandstone with calcite cement is "Cemented sandstone", not "Clean coarse sandstone".
+    # "when" keys match the features from CORE_FACIES_FEATURES: a list means any-of, a bool means equal.
+    # Groups with ranked=False (carbonate, conglomerate, other) cannot be placed on the sandstone
+    # quality ladder from a description alone, so they stay out of the quality ranking.
+    CORE_FACIES_GROUPS = [
+        {
+            "name": "Clean coarse sandstone",
+            "ranked": True,
+            "when": {"family": ["sandstone"], "grain_class_eff": ["coarse"]},
+        },
+        {
+            "name": "Clean medium sandstone",
+            "ranked": True,
+            "when": {
+                "family": ["sandstone"],
+                "grain_class_eff": ["medium", "unspecified"],
+            },
+        },
+        {
+            "name": "Clean fine sandstone",
+            "ranked": True,
+            "when": {"family": ["sandstone"], "grain_class_eff": ["fine"]},
+        },
+        {
+            "name": "Laminated micaceous sandstone",
+            "ranked": True,
+            "when": {"family": ["sandstone"], "heterolithic": True},
+        },
+        {
+            "name": "Argillaceous sandstone",
+            "ranked": True,
+            "when": {"family": ["sandstone"], "argillaceous": True},
+        },
+        {
+            "name": "Cemented sandstone",
+            "ranked": True,
+            "when": {"family": ["sandstone"], "cemented": True},
+        },
+        {
+            "name": "Siltstone and mudrock",
+            "ranked": True,
+            "when": {"family": ["fine_clastic"]},
+        },
+        {"name": "Carbonate", "ranked": False, "when": {"family": ["carbonate"]}},
+        {
+            "name": "Conglomerate",
+            "ranked": False,
+            "when": {"family": ["conglomerate"]},
+        },
+        {
+            "name": "Other (coal, evaporite, chert)",
+            "ranked": False,
+            "when": {"family": ["other"]},
+        },
+    ]
 
     # Standard curve mnemonic aliasing dictionary mapping target quick_pp mnemonics
     # to common vendor / service company mnemonics (SLB, Halliburton, Baker Hughes, Weatherford).

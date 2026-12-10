@@ -389,3 +389,5 @@ class AncillaryCommitRequest(BaseModel):
     depth_shift_constant: float = 0.0
     depth_shift_table: Optional[List[Tuple[float, float]]] = None
     core_depth_shifts: Optional[List[Tuple[float, float]]] = None
+    # RCA only: derive facies from the lithological description for samples that have none
+    auto_facies: bool = False

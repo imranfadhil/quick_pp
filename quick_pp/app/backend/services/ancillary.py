@@ -18,6 +18,7 @@ from quick_pp.app.backend.schemas.well_metadata import (
 )
 from quick_pp.app.backend.services.database import invalidate_well_cache
 from quick_pp.app.backend.utils.db import get_db
+from quick_pp.core_description import classify_core_descriptions
 from quick_pp.database import objects as db_objects
 
 # Project-level router: supports project-based endpoints and accepts optional
@@ -3460,6 +3461,14 @@ async def preview_ancillary_file(
         ) from e
 
 
+def _clean_text(val: Any) -> Optional[str]:
+    """Return stripped text, or None for missing values (None, NaN, 'nan', 'none')."""
+    if val is None or (not isinstance(val, str) and pd.isna(val)):
+        return None
+    text = str(val).strip()
+    return None if not text or text.lower() in ("nan", "none") else text
+
+
 def _convert_ancillary_numeric(
     val: Any, source_unit: Optional[str], target_col: str
 ) -> Optional[float]:
@@ -4321,7 +4330,7 @@ def commit_ancillary_data(
                                 else None,
                                 "drying_method": drying_str or None,
                                 "facies": facies_str or None,
-                                "description": str(r.get(desc_col, "")).strip()
+                                "description": _clean_text(r.get(desc_col))
                                 if desc_col and r.get(desc_col) is not None
                                 else None,
                                 "remark": str(r.get(rem_col, "")).strip()
@@ -4329,6 +4338,33 @@ def commit_ancillary_data(
                                 else None,
                             }
                         )
+
+                    if raw_samples and request.auto_facies:
+                        # Fill only blanks: never overwrite imported facies, and in
+                        # merge/append modes never overwrite facies already stored.
+                        try:
+                            existing = (
+                                {}
+                                if request.import_mode == "replace"
+                                else {
+                                    str(k): (v or {}).get("facies")
+                                    for k, v in well.get_core_data().items()
+                                }
+                            )
+                        except Exception:
+                            existing = {}
+                        auto_results = classify_core_descriptions(
+                            [s["description"] for s in raw_samples],
+                            well_names=[wn] * len(raw_samples),
+                            depths=[s["depth"] for s in raw_samples],
+                        )
+                        for s, res in zip(raw_samples, auto_results, strict=True):
+                            lab = res["facies"]
+                            if s["facies"] or not lab:
+                                continue
+                            if _clean_text(existing.get(s["sample_name"])):
+                                continue
+                            s["facies"] = lab
 
                     if raw_samples:
                         core_df = pd.DataFrame(raw_samples)
@@ -4803,3 +4839,143 @@ def commit_ancillary_data(
         raise HTTPException(
             status_code=500, detail=f"Failed to commit ancillary data: {e}"
         ) from e
+
+
+@router.post(
+    "/core_samples/suggest_facies",
+    summary="Suggest facies groups for RCA samples from their lithological descriptions (stateless preview)",
+    tags=["Core Samples"],
+)
+def suggest_core_facies(
+    project_id: int,
+    payload: Dict[str, Any] = Body(...),
+):
+    """Parse core descriptions and propose a facies group per sample without saving anything.
+
+    Payload:
+        samples: list of ``{sample_name, depth, description, facies, porosity?, permeability?, well_name?}``.
+            Send the whole well so "as above" lines see their context.
+        overwrite: when true, existing facies are also replaced (default false: blanks only).
+
+    Facies groups come from ``Config.CORE_FACIES_GROUPS`` (at most ten, ordered best to worst quality).
+    The response also holds per-group counts, median porosity and permeability, example descriptions,
+    and warnings when the quality order disagrees with the measured permeability.
+    """
+    samples = payload.get("samples")
+    if not isinstance(samples, list):
+        raise HTTPException(status_code=400, detail="'samples' must be a list")
+    if len(samples) > 100_000:
+        raise HTTPException(status_code=400, detail="Too many samples (max 100000)")
+    overwrite = bool(payload.get("overwrite", False))
+
+    rows = [s if isinstance(s, dict) else {} for s in samples]
+    results = classify_core_descriptions(
+        [r.get("description") for r in rows],
+        well_names=[r.get("well_name") for r in rows],
+        depths=[r.get("depth") for r in rows],
+    )
+
+    def _num(v: Any) -> Optional[float]:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if np.isfinite(f) else None
+
+    suggestions = []
+    groups: Dict[str, Dict[str, Any]] = {}
+    n_with_desc = n_blank = n_unclassified = 0
+    for i, (r, res) in enumerate(zip(rows, results, strict=True)):
+        lab = res["facies"]
+        has_desc = _clean_text(r.get("description")) is not None
+        has_facies = _clean_text(r.get("facies")) is not None
+        n_with_desc += int(has_desc)
+        n_blank += int(not has_facies)
+        if has_desc and not lab:
+            n_unclassified += 1
+        apply = bool(lab) and (overwrite or not has_facies)
+        if lab:
+            g = groups.setdefault(
+                lab,
+                {
+                    "facies": lab,
+                    "rank": res["rank"],
+                    "count": 0,
+                    "n_fill": 0,
+                    "phi": [],
+                    "perm": [],
+                    "details": {},
+                },
+            )
+            g["count"] += 1
+            g["n_fill"] += int(apply)
+            phi = _num(r.get("porosity"))
+            perm = _num(r.get("permeability"))
+            if phi is not None and phi > 0:
+                g["phi"].append(phi)
+            if perm is not None and perm > 0:
+                g["perm"].append(perm)
+            g["details"][res["detail"]] = g["details"].get(res["detail"], 0) + 1
+        suggestions.append(
+            {
+                "index": i,
+                "sample_name": r.get("sample_name"),
+                "facies": lab,
+                "rank": res["rank"],
+                "detail": res["detail"],
+                "apply": apply,
+                "inherited": bool(res["attributes"].get("inherited")),
+                "attributes": res["attributes"],
+            }
+        )
+
+    summary = []
+    for g in groups.values():
+        details = sorted(g["details"].items(), key=lambda kv: (-kv[1], str(kv[0])))
+        summary.append(
+            {
+                "facies": g["facies"],
+                "rank": g["rank"],
+                "count": g["count"],
+                "n_fill": g["n_fill"],
+                "n_perm": len(g["perm"]),
+                "median_porosity": round(float(np.median(g["phi"])), 4)
+                if g["phi"]
+                else None,
+                "median_permeability": round(float(np.median(g["perm"])), 4)
+                if g["perm"]
+                else None,
+                "details": [{"detail": d, "count": c} for d, c in details[:5]],
+                "n_details": len(details),
+            }
+        )
+    summary.sort(key=lambda s: (s["rank"] is None, s["rank"] or 0, -s["count"]))
+
+    # Dense 1..N quality ranks over the ranked groups that are present, for the facies QC rank map.
+    rank_map = {
+        s["facies"]: i
+        for i, s in enumerate([s for s in summary if s["rank"] is not None], start=1)
+    }
+
+    # Quality order should agree with measured permeability: a better-ranked group should not have
+    # a lower median than the next ranked group. Only groups with at least 3 permeability values count.
+    warnings: List[str] = []
+    measured = [s for s in summary if s["rank"] is not None and s["n_perm"] >= 3]
+    for better, worse in zip(measured, measured[1:], strict=False):
+        if better["median_permeability"] < worse["median_permeability"]:
+            warnings.append(
+                f"'{better['facies']}' ranks above '{worse['facies']}' but has a lower median "
+                f"permeability ({better['median_permeability']:.3g} vs "
+                f"{worse['median_permeability']:.3g} mD). Review the descriptions or the group rules."
+            )
+
+    return {
+        "suggestions": suggestions,
+        "summary": summary,
+        "rank_map": rank_map,
+        "warnings": warnings,
+        "n_samples": len(rows),
+        "n_with_description": n_with_desc,
+        "n_blank_facies": n_blank,
+        "n_unclassified": n_unclassified,
+    }

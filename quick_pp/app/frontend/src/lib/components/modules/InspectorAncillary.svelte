@@ -593,6 +593,9 @@
 	let newVal1 = $state<number | null>(0.2);
 	let newVal2 = $state<number | null>(100);
 	let newCoreFacies = $state('');
+	// Auto-fill facies from RCA lithological descriptions (preview first, then apply to blanks only)
+	let faciesPreview = $state<any | null>(null);
+	let faciesLoading = $state(false);
 	let newScalPc = $state<number | null>(15);
 	let newScalSw = $state<number | null>(0.35);
 	let newScalCpore = $state<number | null>(null);
@@ -841,6 +844,7 @@
 		{ key: 'n', label: 'n', unit: '-', numeric: true, decimals: 2, editable: true },
 		{ key: 'sw', label: 'CSW', unit: 'v/v', numeric: true, decimals: 3, editable: true },
 		{ key: 'drying_method', label: 'Drying', editable: true },
+		{ key: 'description', label: 'Description', editable: true, width: '260px' },
 		{ key: 'facies', label: 'Facies', editable: true },
 		{ key: 'rock_type', label: 'Rock Type', editable: false }
 	];
@@ -2353,6 +2357,63 @@
 		await saveCurrentTab();
 	}
 
+	let coreHasDescriptions = $derived(
+		wellData.coreSamples.some((r: any) => String(r.description ?? '').trim() !== '')
+	);
+	let faciesApplyCount = $derived(
+		(faciesPreview?.suggestions ?? []).filter((s: any) => s.apply).length
+	);
+
+	/** Ask the backend to parse descriptions; nothing is changed until the user applies. */
+	async function previewAutoFacies() {
+		if (!workbench.projectId || !workbench.wellId) return;
+		faciesLoading = true;
+		statusMsg = null;
+		try {
+			faciesPreview = await postJson(
+				`/quick_pp/database/projects/${encodeURIComponent(String(workbench.projectId))}/core_samples/suggest_facies`,
+				{
+					samples: wellData.coreSamples.map((r: any) => ({
+						well_name: workbench.wellId,
+						sample_name: r.sample_name,
+						depth: r.depth,
+						description: r.description ?? null,
+						facies: r.facies ?? null,
+						porosity: r.porosity ?? null,
+						permeability: r.permeability ?? null
+					}))
+				}
+			);
+		} catch (e: any) {
+			faciesPreview = null;
+			statusMsg = `Auto-facies error: ${e?.message || 'request failed'}`;
+		} finally {
+			faciesLoading = false;
+		}
+	}
+
+	/** Write suggested facies into blank cells only, then save like any other cell edit. */
+	async function applyAutoFacies() {
+		const preview = faciesPreview;
+		if (!preview) return;
+		const bySuggestion = new Map<number, any>(preview.suggestions.map((s: any) => [s.index, s]));
+		let applied = 0;
+		wellData.coreSamples = wellData.coreSamples.map((r: any, i: number) => {
+			const s = bySuggestion.get(i);
+			const blank = r.facies === null || r.facies === undefined || String(r.facies).trim() === '';
+			// Re-check the row is unchanged since the preview (same sample, still blank)
+			if (!s || !s.apply || !s.facies || !blank || s.sample_name !== r.sample_name) return r;
+			applied += 1;
+			return { ...r, facies: s.facies };
+		});
+		if (preview.rank_map && Object.keys(preview.rank_map).length > 0) {
+			projectData.faciesRankMap = { ...preview.rank_map, ...projectData.faciesRankMap };
+		}
+		faciesPreview = null;
+		await saveCurrentTab();
+		statusMsg = `Filled facies for ${applied} ${applied === 1 ? 'plug' : 'plugs'} ✓`;
+	}
+
 	async function handleCoreCellChange(rowIndex: number, _key: string, _newValue: any) {
 		const row = wellData.coreSamples[rowIndex];
 		if (row) {
@@ -3602,6 +3663,94 @@
 			+ Add
 		</button>
 	</div>
+
+	{#if activeTab === 'core'}
+		<div
+			class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-app,#f8fafc)] px-2 py-1 text-[10px]"
+		>
+			<span class="font-medium text-[var(--text-secondary)]">Facies from description</span>
+			<button
+				type="button"
+				onclick={previewAutoFacies}
+				disabled={faciesLoading || !coreHasDescriptions}
+				title={coreHasDescriptions
+					? 'Group plugs into quality-ordered facies from the Description column (blank Facies cells only)'
+					: 'No descriptions found. Import or paste lithological descriptions first.'}
+				class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+			>
+				{faciesLoading ? 'Parsing…' : 'Auto-fill facies…'}
+			</button>
+			{#if faciesPreview}
+				<span class="text-[var(--text-muted)]">
+					{faciesPreview.n_with_description} described · {faciesPreview.n_unclassified} unrecognised ·
+					{faciesApplyCount} to fill
+				</span>
+				<button
+					type="button"
+					onclick={applyAutoFacies}
+					disabled={faciesApplyCount === 0}
+					class="h-5 rounded-xs bg-[var(--accent-primary)] px-1.5 text-[10px] font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+				>
+					Apply to {faciesApplyCount} blank {faciesApplyCount === 1 ? 'plug' : 'plugs'}
+				</button>
+				<button
+					type="button"
+					onclick={() => (faciesPreview = null)}
+					class="h-5 rounded-xs border border-[var(--border-hairline)] px-1.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+				>
+					Cancel
+				</button>
+			{:else}
+				<span class="text-[var(--text-muted)]">
+					Groups plugs into up to 10 quality-ordered facies; fills blank Facies cells only, edit freely afterwards.
+				</span>
+			{/if}
+		</div>
+		{#if faciesPreview}
+			<div
+				class="max-h-52 shrink-0 overflow-auto border-b border-[var(--border-hairline)] bg-white text-[10px]"
+			>
+				<table class="w-full border-collapse">
+					<thead class="sticky top-0 bg-[var(--bg-subtle)] text-left text-[var(--text-muted)]">
+						<tr>
+							<th class="px-1.5 py-0.5 font-semibold" title="Quality rank from rule order (1 = best)">Rank</th>
+							<th class="px-1.5 py-0.5 font-semibold">Facies group</th>
+							<th class="px-1.5 py-0.5 text-right font-semibold">Plugs</th>
+							<th class="px-1.5 py-0.5 text-right font-semibold">To fill</th>
+							<th class="px-1.5 py-0.5 text-right font-semibold">Median φ</th>
+							<th class="px-1.5 py-0.5 text-right font-semibold">Median k (mD)</th>
+							<th class="px-1.5 py-0.5 font-semibold">Descriptions in this group</th>
+						</tr>
+					</thead>
+					<tbody>
+						{#each faciesPreview.summary as g (g.facies)}
+							<tr class="border-t border-[var(--border-hairline)] align-top">
+								<td class="mono-num px-1.5 py-0.5 text-[var(--text-muted)]">{g.rank ?? '–'}</td>
+								<td class="px-1.5 py-0.5 font-medium text-[var(--text-primary)]">{g.facies}</td>
+								<td class="mono-num px-1.5 py-0.5 text-right">{g.count}</td>
+								<td class="mono-num px-1.5 py-0.5 text-right">{g.n_fill}</td>
+								<td class="mono-num px-1.5 py-0.5 text-right">
+									{g.median_porosity !== null ? g.median_porosity.toFixed(3) : '–'}
+								</td>
+								<td class="mono-num px-1.5 py-0.5 text-right">
+									{g.median_permeability !== null ? Number(g.median_permeability).toPrecision(3) : '–'}
+								</td>
+								<td class="px-1.5 py-0.5 text-[var(--text-secondary)]">
+									{g.details.map((d: any) => `${d.detail} ×${d.count}`).join(' · ')}{g.n_details >
+									g.details.length
+										? ` · +${g.n_details - g.details.length} more`
+										: ''}
+								</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+				{#each faciesPreview.warnings ?? [] as w (w)}
+					<div class="border-t border-amber-200 bg-amber-50 px-1.5 py-0.5 text-amber-800">⚠ {w}</div>
+				{/each}
+			</div>
+		{/if}
+	{/if}
 
 	{#if activeTab === 'perfs'}
 		<div

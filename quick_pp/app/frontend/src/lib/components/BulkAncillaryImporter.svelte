@@ -62,6 +62,8 @@
   let coreDepthShiftRows: Array<{ coreDepth: string; logDepth: string }> = [];
   let calculateSurveyTvd = true;
   let importMode: 'merge' | 'append_only' | 'replace' = 'merge';
+  // RCA only: derive facies from the lithological description for plugs that have no facies
+  let autoFacies = true;
 
   const BACKEND_DATA_TYPE_MAP: Record<string, string> = {
     hole_sections: 'hole_sections',
@@ -468,6 +470,7 @@
               well_name: selectedWells[p.fileName] || null,
               data_type: BACKEND_DATA_TYPE_MAP[type] || 'tops',
               import_mode: importMode,
+              auto_facies: type === 'core_samples' && autoFacies,
               column_mappings: p.columnMappings,
               file_content_base64: b64,
               filename: p.fileName,
@@ -893,6 +896,15 @@
             <span class="font-medium text-amber-600">⚠️ All existing {type.replace(/_/g, ' ')} for target well(s) will be replaced.</span>
           {/if}
         </span>
+        {#if type === 'core_samples'}
+          <label
+            class="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]"
+            title="Parses the mapped Description column into quality-ordered facies groups (e.g. 'Clean medium sandstone', 'Cemented sandstone'). Existing facies are never overwritten."
+          >
+            <input type="checkbox" bind:checked={autoFacies} class="h-3 w-3 accent-[var(--accent-primary)]" />
+            Auto-derive blank facies from description
+          </label>
+        {/if}
       </div>
 
       <div class="flex items-center gap-3">
