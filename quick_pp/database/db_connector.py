@@ -353,6 +353,8 @@ class DBConnector:
                 ("fluid_type", "VARCHAR(20) DEFAULT 'UNASSIGNED'"),
                 ("test_quality", "VARCHAR(20) DEFAULT 'VALID'"),
                 ("zone", "VARCHAR(255)"),
+                ("qc_source", "VARCHAR(20)"),
+                ("qc_reason", "VARCHAR(255)"),
             ]
             with DBConnector._engine.begin() as conn:
                 for col_name, col_def in migrations:
@@ -362,8 +364,47 @@ class DBConnector:
                                 f'ALTER TABLE "pressure_tests" ADD COLUMN "{col_name}" {col_def}'
                             )
                         )
+                if "qc_source" not in existing_cols:
+                    self._backfill_pressure_test_remark_qc(conn)
         except Exception:
             pass
+
+    @staticmethod
+    def _backfill_pressure_test_remark_qc(conn) -> int:
+        """One-time remark/pressure QC for rows stored before QC provenance existed.
+
+        Only rows still at the default VALID quality are reclassified; explicit flags are kept.
+        """
+        from sqlalchemy import text
+
+        from quick_pp.fpt_remarks import classify_fpt_remark
+
+        rows = conn.execute(
+            text(
+                'SELECT "test_id", "remarks", "pressure", "test_quality" FROM "pressure_tests"'
+            )
+        ).fetchall()
+        n = 0
+        for test_id, remarks, pressure, quality in rows:
+            if str(quality or "VALID").strip().upper() != "VALID":
+                continue
+            res = classify_fpt_remark(remarks, pressure)
+            if not res.flagged:
+                continue
+            conn.execute(
+                text(
+                    'UPDATE "pressure_tests" SET "test_quality" = :q, "qc_source" = :s, '
+                    '"qc_reason" = :r WHERE "test_id" = :id'
+                ),
+                {
+                    "q": res.quality,
+                    "s": res.source,
+                    "r": res.reason[:255],
+                    "id": test_id,
+                },
+            )
+            n += 1
+        return n
 
     def _migrate_hole_section_columns(self):
         """Ensure existing `hole_sections` tables have extended mud-program & BHT columns
@@ -734,6 +775,8 @@ class DBConnector:
                             "fluid_type" TEXT DEFAULT 'UNASSIGNED',
                             "test_quality" TEXT DEFAULT 'VALID',
                             "zone" TEXT,
+                            "qc_source" TEXT,
+                            "qc_reason" TEXT,
                             UNIQUE("well_id", "depth", "pressure")
                         );
                     """)

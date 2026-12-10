@@ -254,9 +254,11 @@
 						},
 						{ key: 'FLUID', label: 'Fluid' },
 						{ key: 'QC', label: 'QC' },
+						{ key: 'REVIEW', label: 'Review' },
 						{ key: 'FIT', label: 'In Fit' },
 						{ key: 'ZONE', label: 'Zone' },
-						{ key: 'REMARKS', label: 'Remarks' }
+						{ key: 'REMARKS', label: 'Remarks' },
+						{ key: 'QC_REASON', label: 'QC Reason' }
 					],
 					rows: (res?.points ?? []).map((p) => ({
 						_id: p.id,
@@ -268,9 +270,13 @@
 						MOBILITY: p.mobility,
 						FLUID: `${p.fluid_type}${edits[String(p.id)]?.fluid_type ? ' *' : ''}`,
 						QC: `${p.test_quality}${edits[String(p.id)]?.test_quality ? ' *' : ''}`,
+						REVIEW: p.qc_review ? '⚠ Auto' : p.qc_source === 'manual' ? 'Reviewed' : '',
 						FIT: p.used_in_fit ? '✓' : '',
 						ZONE: p.zone || '—',
-						REMARKS: p.tvdss_source === 'missing' ? 'No TVDSS' : p.remarks || ''
+						REMARKS: [p.tvdss_source === 'missing' ? 'No TVDSS' : '', p.remarks || '']
+							.filter(Boolean)
+							.join(' · '),
+						QC_REASON: p.qc_reason || ''
 					}))
 				};
 			}

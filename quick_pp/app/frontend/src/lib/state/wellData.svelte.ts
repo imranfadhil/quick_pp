@@ -115,6 +115,15 @@ export const PERF_TEST_NUM_KEYS = [
 ] as const;
 export const PERF_TEST_TEXT_KEYS = ['test_type', 'test_date', 'test_quality', 'fluid_type'] as const;
 
+/** Read-only QC provenance note for a pressure test row (auto-applied from remark / pressure rule). */
+export function pressureQcNote(r: Record<string, any>): string {
+	const src = String(r?.qc_source ?? '').toLowerCase();
+	const reason = String(r?.qc_reason ?? '').trim();
+	if (src === 'remark' || src === 'rule') return `⚠ Auto: ${reason || 'from remark'}`;
+	if (src === 'manual') return reason || 'Manual';
+	return '';
+}
+
 export interface PerforationItem {
 	id: string;
 	name: string;
@@ -2390,7 +2399,10 @@ class WellDataState {
 			);
 			this.scalPc = (data as any).scal_pc || [];
 			void this.loadScalKr(projectId, wellName);
-			this.pressureTests = data.pressure_tests || [];
+			this.pressureTests = (data.pressure_tests || []).map((r: Record<string, any>) => ({
+				...r,
+				qc_note: pressureQcNote(r)
+			}));
 			this.survey = data.survey || [];
 			this.config = data.config || {};
 			this.header = (data as any).header || {

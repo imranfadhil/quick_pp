@@ -37,6 +37,7 @@ from quick_pp.fluid_type import (
     density_to_gradient,
     gradient_to_density,
 )
+from quick_pp.fpt_remarks import AUTO_QC_SOURCES
 
 router = APIRouter(
     prefix="/workspace/projects/{project_id}/fpt",
@@ -520,6 +521,11 @@ def _collect_fpt_points(
                         "fault_block": pt_fb,
                         "pressure_system": pt_ps,
                         "remarks": row.get("remarks") or "",
+                        "qc_source": row.get("qc_source") or "",
+                        "qc_reason": row.get("qc_reason") or "",
+                        # Auto-applied (remark / pressure rule) and not yet reviewed by a user
+                        "qc_review": str(row.get("qc_source") or "").lower()
+                        in AUTO_QC_SOURCES,
                     }
                 )
     return points
@@ -2502,6 +2508,7 @@ def fpt_analyze(project_id: int, req: FPTAnalysisRequest) -> Dict[str, Any]:
         return _sanitize_for_json(
             {
                 "points": pts,
+                "n_qc_review": sum(1 for p in pts if p.get("qc_review")),
                 "gradients": top_gradients,
                 "contacts": top_contacts,
                 "plot_lines": top_plot_lines,

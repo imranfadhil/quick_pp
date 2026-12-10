@@ -129,7 +129,18 @@
 			`<b>%{customdata[1]}</b> · MD %{customdata[2]:.1f} ${du}<br>` +
 			`TVDSS %{y:.2f} ${du}<br>` +
 			(mode === 'excess' ? `Excess %{x:.2f} ${pu}` : `P %{x:.2f} ${pu}`) +
-			'%{customdata[8]}<br>%{customdata[3]} · %{customdata[4]}<br>Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}%{customdata[7]}<extra></extra>';
+			'%{customdata[8]}<br>%{customdata[3]} · %{customdata[4]}<br>Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}%{customdata[7]}%{customdata[9]}<extra></extra>';
+
+		const escHtml = (s: string) =>
+			s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+		/** Remark + QC provenance lines for the hover (empty when nothing to show). */
+		const qcHoverLines = (p: FptPoint): string => {
+			const lines: string[] = [];
+			if (p.remarks) lines.push(`Remark: ${escHtml(p.remarks)}`);
+			if (p.qc_review) lines.push(`<b>⚠ Auto QC, needs review</b>: ${escHtml(p.qc_reason || '')}`);
+			else if (p.qc_source === 'manual' && p.qc_reason) lines.push(`QC: ${escHtml(p.qc_reason)}`);
+			return lines.length ? `<br>${lines.join('<br>')}` : '';
+		};
 
 		const mkTrace = (name: string, group: FptPoint[], color: string | string[], valid: boolean) => {
 			if (!group.length) return;
@@ -164,7 +175,8 @@
 						p.mobility ?? '—',
 						rawZ,
 						grpSuffix,
-						residSuffix
+						residSuffix,
+						qcHoverLines(p)
 					];
 				}),
 				hovertemplate: hover,
@@ -176,9 +188,19 @@
 						return valid ? s : `${s}-open`;
 					}),
 					line: {
-						width: group.map((p) => (sel.has(p.id) ? 2.5 : edits[String(p.id)] ? 2 : valid ? 0.6 : 1.4)),
+						width: group.map((p) =>
+							sel.has(p.id) ? 2.5 : edits[String(p.id)] ? 2 : p.qc_review ? 1.8 : valid ? 0.6 : 1.4
+						),
 						color: group.map((p) =>
-							sel.has(p.id) ? '#0F172A' : edits[String(p.id)] ? '#F59E0B' : valid ? '#FFFFFF' : FPT_EXCLUDED_COLOR
+							sel.has(p.id)
+								? '#0F172A'
+								: edits[String(p.id)]
+									? '#F59E0B'
+									: p.qc_review
+										? '#DC2626'
+										: valid
+											? '#FFFFFF'
+											: FPT_EXCLUDED_COLOR
 						)
 					}
 				},
@@ -569,6 +591,10 @@
 		await fpt.assign([...fpt.selectedIds], { test_quality: q });
 	}
 
+	let selectedReviewCount = $derived(
+		fpt.reviewIds.filter((id) => fpt.selectedSet.has(id)).length
+	);
+
 	let selectionSummary = $derived.by(() => {
 		const res = fpt.result;
 		if (!res || fpt.selectedIds.length === 0) return null;
@@ -592,6 +618,27 @@
 			{/if}
 		</div>
 		<div class="flex items-center gap-1.5">
+			{#if fpt.reviewIds.length > 0}
+				<button
+					type="button"
+					onclick={() => fpt.selectReview()}
+					class="h-5 rounded-xs border border-amber-400 bg-amber-50 px-1.5 text-[9.5px] font-semibold text-amber-800 hover:bg-amber-100"
+					title="QC auto-applied from test remarks / zero pressure. Click to select these points, then accept or reassign the QC."
+				>
+					⚠ {fpt.reviewIds.length} QC to review
+				</button>
+				{#if selectedReviewCount > 0}
+					<button
+						type="button"
+						disabled={fpt.isSaving}
+						onclick={() => fpt.acceptReview([...fpt.selectedIds])}
+						class="h-5 rounded-xs border border-emerald-400 bg-emerald-50 px-1.5 text-[9.5px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+						title="Keep the auto-applied QC for the selected points and mark them reviewed"
+					>
+						✓ Accept QC ({selectedReviewCount})
+					</button>
+				{/if}
+			{/if}
 			{#if fpt.activeZone !== 'ALL'}
 				<button
 					type="button"

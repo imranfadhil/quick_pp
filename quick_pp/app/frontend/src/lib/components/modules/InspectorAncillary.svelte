@@ -25,6 +25,7 @@
 		normalizePerfTestFields,
 		PERF_TEST_NUM_KEYS,
 		PERF_TEST_TEXT_KEYS,
+		pressureQcNote,
 		wellData
 	} from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
@@ -1204,7 +1205,8 @@
 		},
 		{ key: 'remarks', label: 'Remarks', editable: true },
 		{ key: 'fluid_type', label: 'Fluid', editable: true },
-		{ key: 'test_quality', label: 'QC', editable: true }
+		{ key: 'test_quality', label: 'QC', editable: true },
+		{ key: 'qc_note', label: 'QC Note', editable: false }
 	];
 
 	let mudGasCols = $derived<GridColumn[]>(
@@ -1265,7 +1267,11 @@
 				.trim()
 				.toUpperCase()
 				.replace(/[\s-]+/g, '_'),
-			zone: r.zone ?? ''
+			zone: r.zone ?? '',
+			// QC provenance round-trips; the server re-resolves it (a changed QC becomes 'manual')
+			qc_source: r.qc_source ?? '',
+			qc_reason: r.qc_reason ?? '',
+			qc_note: pressureQcNote(r)
 		};
 	}
 

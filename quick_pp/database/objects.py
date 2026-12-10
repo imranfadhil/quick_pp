@@ -67,6 +67,7 @@ from quick_pp.database.models import (
 from quick_pp.database.models import (
     WellSurvey as ORMWellSurvey,
 )
+from quick_pp.fpt_remarks import QC_SOURCE_MANUAL, resolve_auto_qc
 
 # Controlled vocabularies for formation pressure test (FPT) interpretation
 FPT_FLUID_TYPES = ("GAS", "OIL", "WATER", "UNASSIGNED")
@@ -2835,21 +2836,57 @@ class Well(object):
                     and str(test_data.get("zone")).strip() not in ("", "nan", "None")
                     else None
                 ),
+                # Provenance supplied by the caller (None = not provided -> keep stored)
+                "_qc_source_in": test_data.get("qc_source"),
+                "_qc_reason_in": test_data.get("qc_reason"),
             }
 
         if not dedup_tests and not replace:
             return
+
+        existing_tests = list(
+            self.db_session.scalars(
+                select(ORMPressureTest).filter_by(well_id=self.well_id)
+            ).all()
+        )
+        stored_qc = {
+            (round(float(et.depth), 4), round(float(et.pressure), 2)): (
+                et.qc_source,
+                et.qc_reason,
+                et.remarks,
+            )
+            for et in existing_tests
+        }
+
+        # Remark-driven QC: auto-apply with a review flag; never override manual decisions.
+        for key, t_clean in dedup_tests.items():
+            src_in = t_clean.pop("_qc_source_in", None)
+            reason_in = t_clean.pop("_qc_reason_in", None)
+            src_in = str(src_in).strip().lower() if src_in is not None else ""
+            stored_src, stored_reason, stored_remark = stored_qc.get(
+                key, (None, None, None)
+            )
+            if src_in in ("", "nan", "none"):
+                src, reason = stored_src, stored_reason
+            else:
+                src, reason = src_in, reason_in
+            quality, src, reason = resolve_auto_qc(
+                t_clean["remarks"],
+                t_clean["pressure"],
+                t_clean["test_quality"],
+                src,
+                reason,
+                prev_remark=(stored_remark or "") if key in stored_qc else None,
+            )
+            t_clean["test_quality"] = quality
+            t_clean["qc_source"] = src
+            t_clean["qc_reason"] = str(reason)[:255] if reason else None
 
         if replace:
             self.db_session.query(ORMPressureTest).filter_by(
                 well_id=self.well_id
             ).delete(synchronize_session="fetch")
         else:
-            existing_tests = list(
-                self.db_session.scalars(
-                    select(ORMPressureTest).filter_by(well_id=self.well_id)
-                ).all()
-            )
             for et in existing_tests:
                 key = (round(float(et.depth), 4), round(float(et.pressure), 2))
                 if key in dedup_tests:
@@ -2893,6 +2930,16 @@ class Well(object):
                 row.fluid_type = normalize_fpt_fluid_type(u.get("fluid_type"))
             if "test_quality" in u:
                 row.test_quality = normalize_fpt_test_quality(u.get("test_quality"))
+                # Any explicit QC assignment is a user decision (also acknowledges a review flag)
+                src = str(u.get("qc_source") or QC_SOURCE_MANUAL).strip().lower()
+                row.qc_source = src
+                if src == QC_SOURCE_MANUAL:
+                    prev = (row.qc_reason or "").strip()
+                    if prev and not prev.lower().startswith("reviewed"):
+                        prev = f"Reviewed (auto: {prev})"
+                    row.qc_reason = prev[:255] or None
+                else:
+                    row.qc_reason = (str(u.get("qc_reason") or "")[:255]) or None
             if "zone" in u:
                 z = u.get("zone")
                 row.zone = str(z).strip() if z is not None and str(z).strip() else None
@@ -2921,6 +2968,8 @@ class Well(object):
             "fluid_type",
             "test_quality",
             "zone",
+            "qc_source",
+            "qc_reason",
         ]
         tests = self._orm_well.pressure_tests
         if not tests:
@@ -2941,6 +2990,8 @@ class Well(object):
                 "fluid_type": normalize_fpt_fluid_type(t.fluid_type),
                 "test_quality": normalize_fpt_test_quality(t.test_quality),
                 "zone": t.zone or "",
+                "qc_source": t.qc_source or "",
+                "qc_reason": t.qc_reason or "",
             }
             for t in tests
         ]

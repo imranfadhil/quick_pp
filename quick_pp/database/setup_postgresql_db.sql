@@ -168,6 +168,8 @@ CREATE TABLE IF NOT EXISTS "pressure_tests" (
     "fluid_type" VARCHAR(20) DEFAULT 'UNASSIGNED',
     "test_quality" VARCHAR(20) DEFAULT 'VALID',
     "zone" VARCHAR(255),
+    "qc_source" VARCHAR(20),
+    "qc_reason" VARCHAR(255),
     UNIQUE("well_id", "depth", "pressure")
 );
 

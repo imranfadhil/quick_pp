@@ -114,6 +114,11 @@ export interface FptPoint {
 	fault_block?: string | null;
 	pressure_system?: string | null;
 	remarks: string;
+	/** QC provenance: 'remark' / 'rule' = auto-applied, 'manual' = user decision, '' = default. */
+	qc_source?: '' | 'remark' | 'rule' | 'manual';
+	qc_reason?: string;
+	/** Auto-applied QC that the user has not yet reviewed. */
+	qc_review?: boolean;
 	tvdss_display: number | null;
 	pressure_display: number;
 	excess_pressure: number | null;
@@ -1508,6 +1513,44 @@ class FptState {
 		}
 		this.pointEdits = next;
 		await this.analyze();
+	}
+
+	/** Ids of points whose QC was auto-applied from remarks / pressure rule and is not yet reviewed. */
+	reviewIds = $derived((this.result?.points ?? []).filter((p) => p.qc_review).map((p) => p.id));
+
+	/** Select every point that needs QC review. */
+	selectReview(): void {
+		this.selectedIds = [...this.reviewIds];
+	}
+
+	/**
+	 * Accept the auto-applied QC of the given points as-is: persists the stored quality as a
+	 * manual decision so the review flag clears. Points with unsaved edits are skipped
+	 * (saving those edits already marks them reviewed).
+	 */
+	async acceptReview(ids: number[]): Promise<void> {
+		const base = this.base();
+		if (!base || !this.result) return;
+		const want = new Set(ids);
+		const updates = this.result.points
+			.filter((p) => want.has(p.id) && p.qc_review && !this.pointEdits[String(p.id)])
+			.map((p) => ({
+				test_id: p.id,
+				well_name: p.well_name,
+				test_quality: p.test_quality_stored,
+				fields: ['test_quality']
+			}));
+		if (!updates.length) return;
+		this.isSaving = true;
+		try {
+			const res = await patchJson<{ updated: number }>(`${base}/points`, { updates });
+			this.statusMsg = `Accepted auto QC for ${res.updated} point(s) ✓`;
+			await this.analyze();
+		} catch (e: any) {
+			this.error = e?.message || 'Failed to accept QC review';
+		} finally {
+			this.isSaving = false;
+		}
 	}
 
 	async discardEdits(): Promise<void> {

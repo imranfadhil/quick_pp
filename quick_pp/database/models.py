@@ -337,6 +337,9 @@ class PressureTest(Base):
         String(20), default="VALID", nullable=True
     )  # VALID | TIGHT | SUPERCHARGED | LOST_SEAL | EXCLUDED
     zone: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    # QC provenance: 'remark' / 'rule' = auto-applied and awaiting review, 'manual' = user decision
+    qc_source: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    qc_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     well: Mapped["Well"] = relationship("Well", back_populates="pressure_tests")
 
