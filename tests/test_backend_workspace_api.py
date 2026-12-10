@@ -2076,6 +2076,117 @@ def test_standard_invaded_zone_correction_returns_saturation_curve(client_and_pr
     assert body["stats"]["SHC_INV"]["count"] > 0
 
 
+def test_dynamic_hc_correction_phase_override_tvd_gap_fill_and_provenance(
+    client_and_project, monkeypatch
+):
+    client, pid = client_and_project
+    endpoint = f"/quick_pp/workspace/projects/{pid}/wells/Well-A/hc_correction"
+
+    # 1. Explicit gas vs oil phase override in Dynamic (P-T) mode
+    r_oil = client.post(
+        endpoint,
+        json={
+            "mode": "dynamic",
+            "hc_fluid_type": "oil",
+            "use_apparent_elec_density": True,
+            "salinity_ppm": 35000.0,
+            "oil_api": 35.0,
+            "gor": 160.3,
+        },
+    )
+    r_gas = client.post(
+        endpoint,
+        json={
+            "mode": "dynamic",
+            "hc_fluid_type": "gas",
+            "use_apparent_elec_density": True,
+            "salinity_ppm": 35000.0,
+            "gas_gravity": 0.65,
+        },
+    )
+    assert r_oil.status_code == 200, r_oil.text
+    assert r_gas.status_code == 200, r_gas.text
+    s_oil, s_gas = r_oil.json()["hc_summary"], r_gas.json()["hc_summary"]
+    assert s_oil["phase_source"] == "manual:oil"
+    assert s_oil["oil_pct"] == 100.0 and s_oil["gas_pct"] == 0.0
+    assert s_gas["phase_source"] == "manual:gas"
+    assert s_gas["gas_pct"] == 100.0 and s_gas["oil_pct"] == 0.0
+    assert s_gas["corr_angle"] < s_oil["corr_angle"]
+    # Backend uses HI_W - HI_H matching frontend theoretical angle
+    expected_oil_ang = np.degrees(
+        np.arctan2(
+            s_oil["median_rho_w"] - s_oil["median_rho_h"],
+            s_oil["median_hi_w"] - s_oil["median_hi_h"],
+        )
+    )
+    assert s_oil["corr_angle"] == pytest.approx(expected_oil_ang, abs=0.5)
+
+    # 2. Row-wise TVD NaN gap filling from TVDSS so flagged points are still shifted
+    well_df = ws_service._get_filtered_well_df(
+        pid, "Well-A", min_depth=None, max_depth=None, zones=None
+    ).copy()
+    tvd_partial = well_df["TVD"].to_numpy(dtype=float).copy()
+    tvd_partial[:5] = np.nan
+    well_df["TVD"] = tvd_partial
+    well_df["TVDSS"] = np.linspace(1500.0, 1509.0, len(well_df))
+    monkeypatch.setattr(
+        ws_service, "_get_filtered_well_df", lambda *args, **kwargs: well_df
+    )
+    r_gap = client.post(
+        endpoint,
+        json={
+            "mode": "dynamic",
+            "hc_fluid_type": "gas",
+            "flag_mode": "vsh_gr",
+            "vsh_tol": 0.0,
+        },
+    )
+    assert r_gap.status_code == 200, r_gap.text
+    s_gap = r_gap.json()["hc_summary"]
+    assert s_gap["tvd_valid_pct"] == 100.0
+    assert "curve:TVD" in s_gap["tvd_source"] and "curve:TVDSS" in s_gap["tvd_source"]
+
+
+def test_hc_qc_assertion_warns_on_zero_shift_and_standalone_invaded_zone(
+    client_and_project,
+):
+    # Zero shift over flagged samples must WARN rather than PASS
+    zero_checks = ws_service._evaluate_hc_qc_assertions(
+        nphi_raw=pd.Series([0.22, 0.10, 0.34]),
+        rhob_raw=pd.Series([2.35, 2.15, 2.55]),
+        nphi_hc=pd.Series([0.22, 0.10, 0.34]),
+        rhob_hc=pd.Series([2.35, 2.15, 2.55]),
+        hc_flag=pd.Series([0.0, 1.0, 0.0]),
+        vsh_gr=pd.Series([0.05, 0.25, 0.80]),
+        correction_method="crossplot",
+    )
+    by_id = {c["id"]: c for c in zero_checks}
+    assert by_id["hc_shift_direction"]["status"] == "warn"
+    assert "0/1 flagged samples shifted" in by_id["hc_shift_direction"]["detail"]
+
+    # Standalone /qaqc/hc_correction invaded_zone_standard unpacks 4-tuple cleanly
+    client, _ = client_and_project
+    r_inv = client.post(
+        "/quick_pp/qaqc/hc_correction",
+        json={
+            "correction_method": "invaded_zone_standard",
+            "mud_type": "WBM",
+            "mud_filtrate_density": 1.0,
+            "mud_filtrate_salinity": 0.0,
+            "rho_hc": 0.15,
+            "data": [
+                {"nphi": 0.10, "rhob": 2.20, "vsh_gr": 0.05},
+                {"nphi": 0.32, "rhob": 2.55, "vsh_gr": 0.85},
+            ],
+        },
+    )
+    assert r_inv.status_code == 200, r_inv.text
+    rows = r_inv.json()
+    assert len(rows) == 2
+    assert rows[0]["rhob"] > 2.20
+    assert rows[0]["shc_inv"] > 0.0
+
+
 def test_saturation_model_comparison_curves_and_archie_default(client_and_project):
     client, pid = client_and_project
     endpoint = f"/quick_pp/workspace/projects/{pid}/wells/Well-A/saturation"

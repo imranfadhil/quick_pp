@@ -292,9 +292,13 @@
 							rho_water: lp.rhoWater,
 							rho_hc: lp.rhoHc,
 							hi_hc: effectiveHcHydrogenIndex(lp),
+							hc_fluid_type: lp.hcFluidType ?? 'auto',
 							mode: lp.hcFluidMode,
 							use_apparent_elec_density: lp.hcUseApparentDensity,
+							allow_md_as_tvd: lp.hcAssumeVerticalMd ?? true,
+							use_fluid_systems: lp.hcUseFluidSystems ?? true,
 							correction_method: lp.hcCorrectionMethod,
+							shale_cutoff: lp.hcShaleCutoff ?? 0.5,
 							lithology_coeff: lp.hcLithologyCoeff,
 							temp_grad: lp.fluidTempGrad,
 							surf_temp: lp.fluidSurfTemp,
@@ -306,6 +310,7 @@
 							salinity_ppm: lp.fluidSalinityPpm,
 							buffer: lp.hcBuffer,
 							flag_mode: lp.hcFlagMode,
+							target_mode: 'bulk',
 							vsh_tol: lp.hcVshTol
 						}
 					: null,

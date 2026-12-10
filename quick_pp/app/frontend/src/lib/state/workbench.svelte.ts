@@ -197,7 +197,7 @@ export interface LithoEndpointParams {
 	hiHc: number;
 	/** When true (default), HC hydrogen index is estimated from `rhoHc` and `hcFluidType`. */
 	hcHiAuto: boolean;
-	/** HC phase used for the HI estimate; 'auto' picks gas/oil from density (gas ≤ 0.25 g/cc). */
+	/** HC phase selection: constant-mode HI estimate, or dynamic-mode phase ('auto' = contacts/flags/oil fallback, 'gas', 'oil'). */
 	hcFluidType: 'auto' | 'gas' | 'oil';
 	hcFluidMode: 'constant' | 'dynamic';
 	hcCorrectionMethod: 'crossplot' | 'invaded_zone_standard' | 'sxo_flushed_zone';
@@ -205,6 +205,8 @@ export interface LithoEndpointParams {
 	hcShaleCutoff: number;
 	hcUseApparentDensity: boolean;
 	hcAssumeVerticalMd: boolean;
+	/** Dynamic mode: when true, project Fluid Systems override matching pressure-system rows. */
+	hcUseFluidSystems: boolean;
 	fluidTempGrad: number;
 	fluidSurfTemp: number;
 	fluidPresGrad: number;
@@ -1326,6 +1328,7 @@ class WorkbenchState {
 		hcShaleCutoff: 0.5,
 		hcUseApparentDensity: false,
 		hcAssumeVerticalMd: true,
+		hcUseFluidSystems: true,
 		fluidTempGrad: 30.0,
 		fluidSurfTemp: 25.0,
 		fluidPresGrad: 10.2,

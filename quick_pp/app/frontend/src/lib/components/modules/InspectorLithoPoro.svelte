@@ -186,10 +186,36 @@
 	} | null>(null);
 
 	let hcSummary = $state<{
+		correction_method?: string;
+		mode?: 'constant' | 'dynamic';
 		corr_angle: number;
 		hc_flagged_count: number;
+		hc_shifted_count?: number;
 		valid_count: number;
 		hc_flagged_pct: number;
+		tvd_source?: string | null;
+		tvd_unit?: string | null;
+		tvd_valid_pct?: number | null;
+		temp_source?: string | null;
+		temp_curve_pct?: number | null;
+		pres_source?: string | null;
+		pres_curve_pct?: number | null;
+		phase_source?: string | null;
+		oil_pct?: number | null;
+		gas_pct?: number | null;
+		median_temp_c?: number | null;
+		median_pres_mpa?: number | null;
+		median_rho_w?: number | null;
+		median_hi_w?: number | null;
+		median_rho_h?: number | null;
+		median_hi_h?: number | null;
+		fluid_systems_applied?: {
+			rows: number;
+			systems: string[];
+			fields_overridden?: string[];
+			gas_rows?: number;
+			oil_rows?: number;
+		} | null;
 		gr_clean: number | null;
 		gr_clay: number | null;
 		mean_vsh_gr_hc: number | null;
@@ -802,6 +828,28 @@
 	}
 	$effect(() => cancelFiltrateRun);
 
+	// Debounced re-run for HC correction / Dynamic P-T scrubbers so drag/typing updates live.
+	const HC_RUN_DEBOUNCE_MS = 600;
+	let hcRunTimer: ReturnType<typeof setTimeout> | null = null;
+	function cancelHcRun() {
+		if (hcRunTimer) {
+			clearTimeout(hcRunTimer);
+			hcRunTimer = null;
+		}
+	}
+	function scheduleHcRun() {
+		cancelHcRun();
+		hcRunTimer = setTimeout(() => {
+			hcRunTimer = null;
+			executeLithoPoro(false);
+		}, HC_RUN_DEBOUNCE_MS);
+	}
+	function flushHcRun() {
+		cancelHcRun();
+		executeLithoPoro(false);
+	}
+	$effect(() => cancelHcRun);
+
 	// Saved parameter snapshots restore the filtrate values verbatim: label them as such.
 	$effect(() => {
 		if (moduleParams.status['litho-poro']?.matched) {
@@ -1037,6 +1085,7 @@
 						mode: lp.hcFluidMode,
 						use_apparent_elec_density: lp.hcUseApparentDensity,
 						allow_md_as_tvd: lp.hcAssumeVerticalMd ?? true,
+						use_fluid_systems: lp.hcUseFluidSystems ?? true,
 						correction_method: lp.hcCorrectionMethod,
 						mud_type: filt.mudType,
 						mud_filtrate_density: filt.filtDen,
@@ -1068,6 +1117,12 @@
 					if (hcData.stats) Object.assign(batchedStats, hcData.stats);
 					if ((hcData as any).hc_summary) {
 						hcSummary = (hcData as any).hc_summary;
+					}
+					if (lp.hcCorrectionMethod === 'crossplot' && wellData.curves['SHC_INV']) {
+						const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+						if (dept.length > 0) {
+							batchedCurves['SHC_INV'] = new Array(dept.length).fill(null);
+						}
 					}
 				}
 			} else {
@@ -3784,7 +3839,8 @@
 							max={5}
 							step={0.1}
 							decimals={1}
-							onrun={() => executeLithoPoro(false)}
+							onchange={scheduleHcRun}
+							onrun={flushHcRun}
 						/>
 						{#if workbench.lithoParams.hcCorrectionMethod === 'sxo_flushed_zone'}
 							<NumericScrubber
@@ -3795,7 +3851,8 @@
 								max={1.0}
 								step={0.05}
 								decimals={2}
-								onrun={() => executeLithoPoro(false)}
+								onchange={scheduleHcRun}
+								onrun={flushHcRun}
 							/>
 						{/if}
 					</div>
@@ -3806,7 +3863,7 @@
 							type="button"
 							onclick={() => {
 								workbench.lithoParams.hcFluidMode = mode as 'constant' | 'dynamic';
-								executeLithoPoro(false);
+								flushHcRun();
 							}}
 							class="h-6 rounded-xs border px-1.5 text-[10.5px] font-semibold transition-colors {workbench.lithoParams.hcFluidMode ===
 							mode
@@ -3825,7 +3882,8 @@
 						min={0.9}
 						max={1.25}
 						step={0.01}
-						onrun={() => executeLithoPoro(false)}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 					<NumericScrubber
 						label="HC Fluid Density"
@@ -3834,7 +3892,8 @@
 						min={0.1}
 						max={0.95}
 						step={0.01}
-						onrun={() => executeLithoPoro(false)}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 					<div class="mb-1 grid grid-cols-3 gap-1" title="HC phase used to estimate the hydrogen index from density (Auto: gas ≤ 0.25 g/cc, else oil)">
 						{#each [['auto', 'Auto'], ['gas', 'Gas'], ['oil', 'Oil']] as [ft, label]}
@@ -3843,7 +3902,7 @@
 								disabled={workbench.lithoParams.hcHiAuto === false}
 								onclick={() => {
 									workbench.lithoParams.hcFluidType = ft as 'auto' | 'gas' | 'oil';
-									executeLithoPoro(false);
+									flushHcRun();
 								}}
 								class="h-5 rounded-xs border px-1.5 text-[10px] font-semibold transition-colors disabled:opacity-40 {(workbench.lithoParams.hcFluidType ?? 'auto') ===
 								ft
@@ -3862,7 +3921,8 @@
 							min={0.1}
 							max={1.1}
 							step={0.02}
-							onrun={() => executeLithoPoro(false)}
+							onchange={scheduleHcRun}
+							onrun={flushHcRun}
 						/>
 					{:else}
 						<div class="mb-1 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-secondary)]">
@@ -3882,7 +3942,7 @@
 									);
 								}
 								workbench.lithoParams.hcHiAuto = !manual;
-								executeLithoPoro(false);
+								flushHcRun();
 							}}
 							class="h-3.5 w-3.5 rounded-xs"
 						/>
@@ -3893,12 +3953,16 @@
 						['TVD', 'DEPT_TVD', 'DEPTH_TVD', 'TVDSS', 'DEPT_TVDSS', 'DEPTH_TVDSS', 'TVD_SS'].some(
 							(c) => wellData.curves[c]?.some((v) => typeof v === 'number' && Number.isFinite(v))
 						) || (wellData.survey && wellData.survey.length >= 2)}
+					{@const fsApplied = hcSummary?.fluid_systems_applied ?? null}
+					{@const fsOverridden = new Set(fsApplied?.fields_overridden ?? [])}
+					{@const tempFromCurve = Boolean(hcSummary?.temp_source?.startsWith('curve:'))}
+					{@const presFromCurve = Boolean(hcSummary?.pres_source?.startsWith('curve:'))}
 					{#if !hasTvdCurveOrSurvey}
 						<label class="mb-1 flex items-start gap-1.5 rounded-xs border border-amber-200 bg-amber-50/75 px-2 py-1 text-[10px] leading-snug text-amber-950 cursor-pointer">
 							<input
 								type="checkbox"
 								bind:checked={workbench.lithoParams.hcAssumeVerticalMd}
-								onchange={() => executeLithoPoro(false)}
+								onchange={flushHcRun}
 								class="mt-0.5 h-3.5 w-3.5 shrink-0 rounded-xs border-amber-300 text-amber-700"
 							/>
 							<span>
@@ -3906,9 +3970,63 @@
 							</span>
 						</label>
 					{/if}
+					<div class="mb-1">
+						<div class="mb-0.5 flex items-center justify-between text-[10px] text-[var(--text-secondary)]">
+							<span class="font-semibold uppercase">HC Phase</span>
+							{#if hcSummary?.oil_pct != null && hcSummary?.gas_pct != null}
+								<span class="mono-num text-[9.5px] font-medium text-emerald-800">
+									Oil {fmtNum(hcSummary.oil_pct, 0)}% · Gas {fmtNum(hcSummary.gas_pct, 0)}%
+								</span>
+							{/if}
+						</div>
+						<div class="grid grid-cols-3 gap-1" title="Auto uses Fluid Systems/Contacts → VOIL/VGAS flags → Oil fallback. Choose Oil or Gas to force that phase explicitly.">
+							{#each [['auto', 'Auto'], ['oil', 'Oil'], ['gas', 'Gas']] as [ft, label]}
+								<button
+									type="button"
+									onclick={() => {
+										workbench.lithoParams.hcFluidType = ft as 'auto' | 'gas' | 'oil';
+										flushHcRun();
+									}}
+									class="h-5 rounded-xs border px-1.5 text-[10px] font-semibold transition-colors {(workbench.lithoParams.hcFluidType ?? 'auto') ===
+									ft
+										? 'border-emerald-700 bg-emerald-700 text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{label}
+								</button>
+							{/each}
+						</div>
+					</div>
+					<label class="mb-1 flex items-center gap-1.5 text-[10px] font-medium text-[var(--text-primary)] cursor-pointer">
+						<input
+							type="checkbox"
+							bind:checked={workbench.lithoParams.hcUseFluidSystems}
+							onchange={flushHcRun}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						/>
+						<span>Use Project Fluid Systems (per pressure system)</span>
+					</label>
+					{#if fsApplied}
+						<div class="mb-1 rounded-xs border border-sky-200 bg-sky-50/80 px-2 py-1 text-[9.5px] leading-snug text-sky-950">
+							<span class="font-semibold">Fluid Systems active</span> ({fsApplied.systems.join(', ')} · {fsApplied.rows} rows).
+							{#if fsOverridden.size > 0}
+								Overrides manual {Array.from(fsOverridden).join(', ')} on matched rows — uncheck above to edit manually.
+							{/if}
+						</div>
+					{/if}
 					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[10px] font-semibold uppercase text-[var(--text-secondary)]">
 						P-T Regime
 					</div>
+					{#if tempFromCurve || presFromCurve}
+						<div class="rounded-xs border border-amber-200 bg-amber-50/75 px-2 py-1 text-[9.5px] leading-snug text-amber-950">
+							{#if tempFromCurve}
+								<div>Temperature driven by <span class="mono-num font-semibold">{hcSummary?.temp_source}</span> ({fmtNum(hcSummary?.temp_curve_pct, 0)}% coverage); gradient used only for gaps.</div>
+							{/if}
+							{#if presFromCurve}
+								<div>Pressure driven by <span class="mono-num font-semibold">{hcSummary?.pres_source}</span> ({fmtNum(hcSummary?.pres_curve_pct, 0)}% coverage); gradient used only for gaps.</div>
+							{/if}
+						</div>
+					{/if}
 					<button
 						type="button"
 						onclick={syncFluidPtFromSaturation}
@@ -3923,7 +4041,9 @@
 						min={5}
 						max={100}
 						step={1}
-						onrun={() => executeLithoPoro(false)}
+						hint={tempFromCurve ? `Overridden by ${hcSummary?.temp_source} where finite` : undefined}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 					<NumericScrubber
 						label="Surface Temperature"
@@ -3932,7 +4052,8 @@
 						min={0}
 						max={60}
 						step={1}
-						onrun={() => executeLithoPoro(false)}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 					<NumericScrubber
 						label="Pressure Gradient"
@@ -3942,7 +4063,9 @@
 						max={pressureGradientMpaKmToPsiFt(25)}
 						step={0.001}
 						decimals={4}
-						onrun={() => executeLithoPoro(false)}
+						hint={presFromCurve ? `Overridden by ${hcSummary?.pres_source} where finite` : undefined}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 					<NumericScrubber
 						label="Surface Pressure"
@@ -3952,7 +4075,8 @@
 						max={pressureMpaToPsi(5)}
 						step={0.1}
 						decimals={2}
-						onrun={() => executeLithoPoro(false)}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[10px] font-semibold uppercase text-[var(--text-secondary)]">
 						Fluid Composition
@@ -3964,7 +4088,9 @@
 						min={0.55}
 						max={1.5}
 						step={0.01}
-						onrun={() => executeLithoPoro(false)}
+						hint={fsOverridden.has('gas_gravity') ? 'Overridden by Project Fluid Systems on matched rows' : undefined}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 					<NumericScrubber
 						label="Oil API"
@@ -3973,7 +4099,9 @@
 						min={5}
 						max={70}
 						step={1}
-						onrun={() => executeLithoPoro(false)}
+						hint={fsOverridden.has('oil_api') ? 'Overridden by Project Fluid Systems on matched rows' : undefined}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 					<NumericScrubber
 						label="Solution GOR"
@@ -3983,7 +4111,9 @@
 						max={gorMetricToScfStb(5000)}
 						step={10}
 						decimals={1}
-						onrun={() => executeLithoPoro(false)}
+						hint={fsOverridden.has('gor') ? 'Overridden by Project Fluid Systems on matched rows' : undefined}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 					<NumericScrubber
 						label="Brine Salinity"
@@ -3992,18 +4122,46 @@
 						min={0}
 						max={350000}
 						step={1000}
-						onrun={() => executeLithoPoro(false)}
+						hint={fsOverridden.has('salinity_ppm') ? 'Overridden by Project Fluid Systems on matched rows' : undefined}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 					{#if workbench.lithoParams.hcCorrectionMethod === 'crossplot'}
 						<label class="flex items-center gap-2 py-0.5 text-[10px] font-medium">
 							<input
 								type="checkbox"
 								bind:checked={workbench.lithoParams.hcUseApparentDensity}
-								onchange={() => executeLithoPoro(false)}
+								onchange={flushHcRun}
 								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 							/>
 							<span>Use apparent electron density in correction angle</span>
 						</label>
+					{/if}
+					{#if hcSummary && hcSummary.mode === 'dynamic'}
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[9.5px] leading-snug text-[var(--text-secondary)]">
+							<div class="flex items-center justify-between">
+								<span>In-situ P–T (med):</span>
+								<span class="mono-num font-semibold text-[var(--text-primary)]">
+									{fmtNum(hcSummary.median_temp_c ?? medianVisibleCurve('TEMP_FL'), 1)} °C · {fmtNum(hcSummary.median_pres_mpa ?? medianVisibleCurve('PRES_FL'), 1)} MPa
+								</span>
+							</div>
+							<div class="flex items-center justify-between">
+								<span>Active HC (ρ / HI):</span>
+								<span class="mono-num font-semibold text-emerald-800">
+									{fmtNum(hcSummary.median_rho_h, 2)} g/cc · {fmtNum(hcSummary.median_hi_h, 2)} v/v
+								</span>
+							</div>
+							{#if hcSummary.tvd_source}
+								<div class="flex items-center justify-between">
+									<span>TVD: <span class="mono-num">{hcSummary.tvd_source}</span></span>
+									{#if hcSummary.tvd_valid_pct != null && hcSummary.tvd_valid_pct < 99.5}
+										<span class="mono-num font-semibold text-amber-700">{fmtNum(hcSummary.tvd_valid_pct, 1)}% valid</span>
+									{:else if hcSummary.tvd_valid_pct != null}
+										<span class="mono-num text-emerald-700">{fmtNum(hcSummary.tvd_valid_pct, 0)}%</span>
+									{/if}
+								</div>
+							{/if}
+						</div>
 					{/if}
 					<div class="grid grid-cols-3 gap-1 text-[10px]">
 						{#each [
@@ -4042,14 +4200,15 @@
 					max={0.15}
 					step={0.005}
 					decimals={3}
-					onrun={() => executeLithoPoro(false)}
+					onchange={scheduleHcRun}
+					onrun={flushHcRun}
 				/>
 
 				<div class="grid grid-cols-[1fr_148px] items-center gap-x-2 py-0.5">
 					<span class="text-xs font-medium text-[var(--text-primary)]">HC Flag Mode</span>
 					<select
 						bind:value={workbench.lithoParams.hcFlagMode}
-						onchange={() => executeLithoPoro(false)}
+						onchange={flushHcRun}
 						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 					>
 						<option value="strict">Beyond Clean-Sand Line</option>
@@ -4065,7 +4224,8 @@
 						max={0.3}
 						step={0.01}
 						decimals={2}
-						onrun={() => executeLithoPoro(false)}
+						onchange={scheduleHcRun}
+						onrun={flushHcRun}
 					/>
 				{/if}
 
@@ -4077,6 +4237,11 @@
 								<div class="mono-num font-bold text-slate-800">
 									{hcSummary.hc_flagged_count} ({fmtNum(hcSummary.hc_flagged_pct, 1)}%)
 								</div>
+								{#if hcSummary.hc_shifted_count != null && hcSummary.hc_shifted_count < hcSummary.hc_flagged_count}
+									<div class="mono-num text-[9px] font-semibold text-amber-700">
+										{hcSummary.hc_shifted_count} shifted
+									</div>
+								{/if}
 							</div>
 							<div>
 								<div class="text-[var(--text-muted)]">Corr Angle</div>

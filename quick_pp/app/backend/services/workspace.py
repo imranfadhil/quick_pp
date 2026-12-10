@@ -88,7 +88,11 @@ from quick_pp.core_analysis import (
 from quick_pp.database import models as db_models
 from quick_pp.database import objects as db_objects
 from quick_pp.dst_calibration import build_net_mask, compare_test
-from quick_pp.fluid_type import estimate_fluid_properties
+from quick_pp.fluid_type import (
+    brine_density,
+    estimate_fluid_properties,
+    obm_filtrate_density,
+)
 from quick_pp.geostatistics import (
     CloudTransformModel,
     _stable_well_seed,
@@ -1216,7 +1220,9 @@ def _compute_continuous_rho_fluid(
     ``RHO_MF``, ``SXO_EST``, and ``RHO_FL_TIER``. ``PHID`` falls back to the
     static density porosity when the engine cannot produce a finite value.
     """
-    from quick_pp.fluid_type import estimate_fluid_properties
+    from quick_pp.fluid_type import (
+        estimate_fluid_properties,
+    )
     from quick_pp.porosity import RHO_FL_TIER_ZONAL
     from quick_pp.saturation import estimate_rw_temperature_salinity
 
@@ -2676,7 +2682,12 @@ class WorkspaceHCCorrectionRequest(
     )
     hc_fluid_type: Literal["auto", "gas", "oil"] = Field(
         "auto",
-        description="HC phase used to estimate hi_hc from rho_hc when hi_hc is omitted",
+        description=(
+            "HC phase selection: in constant mode, estimates hi_hc from rho_hc when "
+            "hi_hc is omitted; in dynamic mode, 'auto' resolves oil vs gas from Fluid "
+            "Systems/contacts and log flags (oil fallback), while 'oil'/'gas' force "
+            "that phase explicitly."
+        ),
     )
     mode: Literal["constant", "dynamic"] = Field(
         "constant", description="Constant fluid properties or dynamic P-T EOS modeling"
@@ -5630,16 +5641,54 @@ def workspace_hc_correction(
 
         fluid_curves: Dict[str, np.ndarray] = {}
         tvd: Optional[np.ndarray] = None
+        tvd_m: Optional[np.ndarray] = None
         tvd_source: Optional[str] = None
         tvd_unit_resolved: Optional[str] = None
+        tvd_valid_pct: Optional[float] = None
+        temp_source: Optional[str] = None
+        pres_source: Optional[str] = None
+        temp_curve_pct: Optional[float] = None
+        pres_curve_pct: Optional[float] = None
+        phase_source: Optional[str] = None
+        oil_pct: Optional[float] = None
+        gas_pct: Optional[float] = None
         fluid_systems_meta: Optional[Dict[str, Any]] = None
         if req.mode == "dynamic":
             well_depth_unit, curve_units_upper = _load_well_depth_and_curve_units(
                 project_id, well_name
             )
-            tvd_unit_hint: Optional[str] = None
-            tvd_is_subsea = False
             curve_lookup = {str(column).upper(): column for column in df.columns}
+            tvd_sources_used: List[str] = []
+
+            def _merge_tvd_candidate(
+                cand_arr: np.ndarray,
+                source_label: str,
+                unit_hint: Optional[str],
+                is_subsea: bool,
+            ) -> None:
+                nonlocal tvd, tvd_m, tvd_source, tvd_unit_resolved
+                if not np.isfinite(cand_arr).any():
+                    return
+                cand_m, cand_unit = _tvd_array_to_meters(
+                    cand_arr,
+                    tvd_unit=unit_hint,
+                    well_depth_unit=well_depth_unit,
+                    is_subsea=is_subsea,
+                )
+                if tvd_m is None:
+                    tvd = cand_arr.copy()
+                    tvd_m = cand_m
+                    tvd_source = source_label
+                    tvd_unit_resolved = cand_unit
+                    tvd_sources_used.append(source_label)
+                else:
+                    missing = (~np.isfinite(tvd_m)) & np.isfinite(cand_m)
+                    if missing.any():
+                        tvd_m = np.where(missing, cand_m, tvd_m)
+                        tvd = np.where(missing, cand_arr, tvd)
+                        tvd_sources_used.append(source_label)
+
+            # 1. Try TVD/TVDSS curves in priority order, filling row-wise NaN gaps
             for name in (
                 "TVD",
                 "DEPT_TVD",
@@ -5655,19 +5704,17 @@ def workspace_hc_correction(
                 candidate_tvd = pd.to_numeric(df[tvd_column], errors="coerce").to_numpy(
                     dtype=float
                 )
-                if np.isfinite(candidate_tvd).any():
-                    tvd = candidate_tvd
-                    tvd_source = f"curve:{tvd_column}"
-                    tvd_unit_hint = curve_units_upper.get(str(tvd_column).upper())
-                    tvd_is_subsea = name in (
-                        "TVDSS",
-                        "DEPT_TVDSS",
-                        "DEPTH_TVDSS",
-                        "TVD_SS",
-                    )
+                _merge_tvd_candidate(
+                    candidate_tvd,
+                    f"curve:{tvd_column}",
+                    curve_units_upper.get(str(tvd_column).upper()),
+                    name in ("TVDSS", "DEPT_TVDSS", "DEPTH_TVDSS", "TVD_SS"),
+                )
+                if tvd_m is not None and np.isfinite(tvd_m).all():
                     break
-            if tvd is None:
-                # Try resolving TVD from well directional survey table (same path as SHF/FPT)
+
+            # 2. Try directional survey table if TVD is still missing or has NaN gaps
+            if tvd_m is None or not np.isfinite(tvd_m).all():
                 try:
                     surveys_df = None
                     with get_db() as session:
@@ -5695,12 +5742,7 @@ def workspace_hc_correction(
                             md_vals, df, surveys_df, df_elev=0.0
                         )
                         if np.isfinite(survey_tvd).any():
-                            tvd = survey_tvd
-                            tvd_source = "directional_survey"
-                            tvd_is_subsea = True
-                            # _align_and_interp_depth scales ft target MD to a metric survey
-                            # (output in m), whereas matching units keep well_depth_unit.
-                            tvd_unit_hint = well_depth_unit
+                            survey_unit_hint = well_depth_unit
                             if well_depth_unit == "ft":
                                 s_col_map = {
                                     str(c).lower(): c for c in surveys_df.columns
@@ -5720,32 +5762,39 @@ def workspace_hc_correction(
                                             s_md_valid.median()
                                         )
                                         if 2.7 < ratio < 3.7:
-                                            tvd_unit_hint = "m"
+                                            survey_unit_hint = "m"
+                            _merge_tvd_candidate(
+                                survey_tvd,
+                                "directional_survey",
+                                survey_unit_hint,
+                                True,
+                            )
                 except Exception:
                     pass
-            if tvd is None and req.allow_md_as_tvd:
+
+            # 3. Optional vertical-well MD fallback (also fills residual NaN gaps)
+            if (tvd_m is None or not np.isfinite(tvd_m).all()) and req.allow_md_as_tvd:
                 md_fallback = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(
                     dtype=float
                 )
-                if np.isfinite(md_fallback).any():
-                    tvd = md_fallback
-                    tvd_source = "md_vertical_fallback"
-                    tvd_unit_hint = curve_units_upper.get(
-                        "DEPTH"
-                    ) or curve_units_upper.get("DEPT")
-                    tvd_is_subsea = False
-            if tvd is None:
+                _merge_tvd_candidate(
+                    md_fallback,
+                    "md_vertical_fallback",
+                    curve_units_upper.get("DEPTH") or curve_units_upper.get("DEPT"),
+                    False,
+                )
+
+            if tvd_m is None:
                 raise ValueError(
                     "Dynamic fluid modeling requires at least one finite sample in a "
                     "TVD or TVDSS curve (or directional survey). Measured depth "
                     "(DEPT/DEPTH) cannot be used as a substitute unless vertical-well "
                     "fallback is explicitly enabled."
                 )
-            tvd_m, tvd_unit_resolved = _tvd_array_to_meters(
-                tvd,
-                tvd_unit=tvd_unit_hint,
-                well_depth_unit=well_depth_unit,
-                is_subsea=tvd_is_subsea,
+            if len(tvd_sources_used) > 1:
+                tvd_source = " + ".join(tvd_sources_used)
+            tvd_valid_pct = round(
+                float(np.isfinite(tvd_m[valid_mask.to_numpy()]).mean()) * 100.0, 1
             )
             temp_candidates = (
                 ("TEMP", "TEMPERATURE", "ENV_TEMP_C")
@@ -5768,6 +5817,9 @@ def workspace_hc_correction(
                     curve_lookup[name]
                     for name in ("PRES", "PRESSURE")
                     if name in curve_lookup
+                    and pd.to_numeric(df[curve_lookup[name]], errors="coerce")
+                    .notna()
+                    .any()
                 ),
                 None,
             )
@@ -5781,6 +5833,23 @@ def workspace_hc_correction(
                 if pres_column is not None
                 else None
             )
+            valid_idx_np = valid_mask.to_numpy()
+            if temp_curve is not None:
+                temp_source = f"curve:{temp_column}"
+                temp_curve_pct = round(
+                    float(np.isfinite(temp_curve[valid_idx_np]).mean()) * 100.0, 1
+                )
+            else:
+                temp_source = "gradient"
+                temp_curve_pct = 0.0
+            if pres_curve is not None:
+                pres_source = f"curve:{pres_column}"
+                pres_curve_pct = round(
+                    float(np.isfinite(pres_curve[valid_idx_np]).mean()) * 100.0, 1
+                )
+            else:
+                pres_source = "gradient"
+                pres_curve_pct = 0.0
             fs_rows = (
                 load_fluid_system_rows(project_id, df)
                 if req.use_fluid_systems
@@ -5807,9 +5876,18 @@ def workspace_hc_correction(
             # Per pressure system: recompute fluid properties with that system's inputs
             # (blank inputs keep the request value) and scatter into the full-length curves.
             fs_covered = np.zeros(len(df), dtype=bool)
+            fs_fields_overridden: set[str] = set()
             for fs_key, fs_mask in fs_groups:
                 sys_vals = fs_rows.systems[fs_key]
                 gor_scf = sys_vals.get("gor_scf_stb")
+                if sys_vals.get("gas_sg") is not None:
+                    fs_fields_overridden.add("gas_gravity")
+                if sys_vals.get("oil_api") is not None:
+                    fs_fields_overridden.add("oil_api")
+                if gor_scf is not None:
+                    fs_fields_overridden.add("gor")
+                if sys_vals.get("formation_water_salinity_ppm") is not None:
+                    fs_fields_overridden.add("salinity_ppm")
                 sys_curves = estimate_fluid_properties(
                     tvd=tvd_m,
                     temp_grad=req.temp_grad,
@@ -5844,105 +5922,125 @@ def workspace_hc_correction(
                     fluid_curves[curve_key] = merged_vals
                 fs_covered |= fs_mask
 
-            oil_column = next(
-                (
-                    curve_lookup[name]
-                    for name in ("OIL_FLAG", "VOIL")
-                    if name in curve_lookup
-                ),
-                None,
-            )
-            gas_column = next(
-                (
-                    curve_lookup[name]
-                    for name in ("GAS_FLAG", "VGAS")
-                    if name in curve_lookup
-                ),
-                None,
-            )
-            oil_weight = (
-                np.maximum(
-                    np.nan_to_num(
-                        pd.to_numeric(df[oil_column], errors="coerce").to_numpy(
-                            dtype=float
-                        ),
-                        nan=0.0,
-                    ),
-                    0.0,
-                )
-                if oil_column is not None
-                else np.ones(len(df), dtype=float)
-            )
-            gas_weight = (
-                np.maximum(
-                    np.nan_to_num(
-                        pd.to_numeric(df[gas_column], errors="coerce").to_numpy(
-                            dtype=float
-                        ),
-                        nan=0.0,
-                    ),
-                    0.0,
-                )
-                if gas_column is not None
-                else np.zeros(len(df), dtype=float)
-            )
-            total_hc_weight = oil_weight + gas_weight
-            oil_fraction = np.divide(
-                oil_weight,
-                total_hc_weight,
-                out=np.ones_like(oil_weight),
-                where=total_hc_weight > 0,
-            )
-            gas_fraction = np.divide(
-                gas_weight,
-                total_hc_weight,
-                out=np.zeros_like(gas_weight),
-                where=total_hc_weight > 0,
-            )
-            # On fluid-system rows, contacts (GOC/OWC/GWC/FWL...) or a single-phase
-            # system decide oil vs gas; elsewhere the log-flag blend is unchanged.
             hc_phase_counts: Dict[str, int] = {}
-            if fs_covered.any():
-                contacts_list: List[Dict[str, Any]] = []
-                try:
-                    with get_db() as c_session:
-                        c_proj = db_objects.Project.load(
-                            c_session, project_id=project_id
-                        )
-                        c_well = c_proj.get_well(
-                            resolve_db_well_name(project_id, well_name)
-                        )
-                        contacts_list = c_well.get_fluid_contacts().to_dict("records")
-                except Exception as exc_c:
-                    logger.debug(f"HC correction: contacts unavailable: {exc_c}")
-                contact_phase = _resolve_fluid_zone_array(
-                    df, df["DEPTH"], contacts_list
+            if req.hc_fluid_type == "oil":
+                oil_fraction = np.ones(len(df), dtype=float)
+                gas_fraction = np.zeros(len(df), dtype=float)
+                phase_source = "manual:oil"
+            elif req.hc_fluid_type == "gas":
+                oil_fraction = np.zeros(len(df), dtype=float)
+                gas_fraction = np.ones(len(df), dtype=float)
+                phase_source = "manual:gas"
+            else:
+                oil_column = next(
+                    (
+                        curve_lookup[name]
+                        for name in ("OIL_FLAG", "VOIL")
+                        if name in curve_lookup
+                    ),
+                    None,
                 )
-                hc_phase = infer_hc_phase(fs_rows, contact_phase)
-                hc_phase = np.where(fs_covered, hc_phase, "")
-                is_gas = hc_phase == "GAS"
-                is_oil = hc_phase == "OIL"
-                oil_fraction = np.where(
-                    is_gas, 0.0, np.where(is_oil, 1.0, oil_fraction)
+                gas_column = next(
+                    (
+                        curve_lookup[name]
+                        for name in ("GAS_FLAG", "VGAS")
+                        if name in curve_lookup
+                    ),
+                    None,
                 )
-                gas_fraction = np.where(
-                    is_gas, 1.0, np.where(is_oil, 0.0, gas_fraction)
+                oil_weight = (
+                    np.maximum(
+                        np.nan_to_num(
+                            pd.to_numeric(df[oil_column], errors="coerce").to_numpy(
+                                dtype=float
+                            ),
+                            nan=0.0,
+                        ),
+                        0.0,
+                    )
+                    if oil_column is not None
+                    else np.ones(len(df), dtype=float)
                 )
-                hc_phase_counts = {
-                    "gas_rows": int(is_gas.sum()),
-                    "oil_rows": int(is_oil.sum()),
-                }
+                gas_weight = (
+                    np.maximum(
+                        np.nan_to_num(
+                            pd.to_numeric(df[gas_column], errors="coerce").to_numpy(
+                                dtype=float
+                            ),
+                            nan=0.0,
+                        ),
+                        0.0,
+                    )
+                    if gas_column is not None
+                    else np.zeros(len(df), dtype=float)
+                )
+                total_hc_weight = oil_weight + gas_weight
+                has_log_phase = (
+                    oil_column is not None or gas_column is not None
+                ) and bool((total_hc_weight > 0).any())
+                oil_fraction = np.divide(
+                    oil_weight,
+                    total_hc_weight,
+                    out=np.ones_like(oil_weight),
+                    where=total_hc_weight > 0,
+                )
+                gas_fraction = np.divide(
+                    gas_weight,
+                    total_hc_weight,
+                    out=np.zeros_like(gas_weight),
+                    where=total_hc_weight > 0,
+                )
+                phase_source = "log_flags" if has_log_phase else "default_oil"
+                # On fluid-system rows, contacts (GOC/OWC/GWC/FWL...) or a single-phase
+                # system decide oil vs gas; elsewhere the log-flag blend is unchanged.
+                if fs_covered.any():
+                    contacts_list: List[Dict[str, Any]] = []
+                    try:
+                        with get_db() as c_session:
+                            c_proj = db_objects.Project.load(
+                                c_session, project_id=project_id
+                            )
+                            c_well = c_proj.get_well(
+                                resolve_db_well_name(project_id, well_name)
+                            )
+                            contacts_list = c_well.get_fluid_contacts().to_dict(
+                                "records"
+                            )
+                    except Exception as exc_c:
+                        logger.debug(f"HC correction: contacts unavailable: {exc_c}")
+                    contact_phase = _resolve_fluid_zone_array(
+                        df, df["DEPTH"], contacts_list
+                    )
+                    hc_phase = infer_hc_phase(fs_rows, contact_phase)
+                    hc_phase = np.where(fs_covered, hc_phase, "")
+                    is_gas = hc_phase == "GAS"
+                    is_oil = hc_phase == "OIL"
+                    if is_gas.any() or is_oil.any():
+                        phase_source = "fluid_systems_contacts"
+                    oil_fraction = np.where(
+                        is_gas, 0.0, np.where(is_oil, 1.0, oil_fraction)
+                    )
+                    gas_fraction = np.where(
+                        is_gas, 1.0, np.where(is_oil, 0.0, gas_fraction)
+                    )
+                    hc_phase_counts = {
+                        "gas_rows": int(is_gas.sum()),
+                        "oil_rows": int(is_oil.sum()),
+                    }
             fluid_systems_meta = (
                 {
                     "rows": int(fs_covered.sum()),
                     "systems": sorted(
                         str(fs_rows.systems[k]["name"]) for k, _ in fs_groups
                     ),
+                    "fields_overridden": sorted(fs_fields_overridden),
                     **hc_phase_counts,
                 }
                 if fs_covered.any()
                 else None
             )
+            oil_pct = round(float(np.mean(oil_fraction[valid_idx_np])) * 100.0, 1)
+            gas_pct = round(float(np.mean(gas_fraction[valid_idx_np])) * 100.0, 1)
             fluid_curves["RHO_H"] = (
                 oil_fraction * fluid_curves["RHO_O"]
                 + gas_fraction * fluid_curves["RHO_G"]
@@ -5963,6 +6061,7 @@ def workspace_hc_correction(
                     else fluid_curves["RHO_H"]
                 ),
                 HI_hc=fluid_curves["HI_H"],
+                HI_water=fluid_curves["HI_W"],
             )
             if not np.isfinite(corr_angle).any():
                 raise ValueError(
@@ -6097,6 +6196,45 @@ def workspace_hc_correction(
                 if req.mode == "dynamic"
                 else np.full(int(valid_mask.sum()), req.rho_hc, dtype=float)
             )
+            hi_hc_for_valid = (
+                fluid_curves["HI_H"][valid_mask.to_numpy()]
+                if req.mode == "dynamic"
+                else (float(req.hi_hc) if req.hi_hc is not None else None)
+            )
+            rho_mf_for_valid: Any = eff_mf_density
+            hi_mf_for_valid: Any = req.hi_mf
+            if req.mode == "dynamic":
+                t_val = fluid_curves["TEMP_FL"][valid_mask.to_numpy()]
+                p_val = fluid_curves["PRES_FL"][valid_mask.to_numpy()]
+                if eff_mud_type in ("OBM", "SBM"):
+                    rho_mf_dyn = obm_filtrate_density(
+                        t_val, p_val, base_oil_density=float(eff_mf_density)
+                    )
+                    rho_mf_for_valid = np.where(
+                        np.isfinite(rho_mf_dyn) & (rho_mf_dyn > 0),
+                        rho_mf_dyn,
+                        float(eff_mf_density),
+                    )
+                    if hi_mf_for_valid is None:
+                        hi_mf_for_valid = 1.0
+                else:
+                    sal_ppm_mf = float(eff_mf_salinity)
+                    sal_frac_mf = max(0.0, min(0.35, sal_ppm_mf / 1_000_000.0))
+                    rho_surf_ref = float(brine_density(25.0, 0.1013, sal_ppm_mf))
+                    rho_dyn_raw = brine_density(t_val, p_val, sal_ppm_mf)
+                    scale = (
+                        float(eff_mf_density) / rho_surf_ref
+                        if np.isfinite(rho_surf_ref) and rho_surf_ref > 0
+                        else 1.0
+                    )
+                    rho_mf_dyn = rho_dyn_raw * scale
+                    rho_mf_for_valid = np.where(
+                        np.isfinite(rho_mf_dyn) & (rho_mf_dyn > 0),
+                        rho_mf_dyn,
+                        float(eff_mf_density),
+                    )
+                    if hi_mf_for_valid is None:
+                        hi_mf_for_valid = rho_mf_for_valid * (1.0 - sal_frac_mf)
             vsh_target = (
                 vsh_gr_arr
                 if vsh_gr_arr is not None
@@ -6112,7 +6250,7 @@ def workspace_hc_correction(
                 rhob=rhob[valid_mask].to_numpy(dtype=float),
                 vsh_gr=vsh_target,
                 rho_hc=rho_hc_for_valid,
-                rho_mf=eff_mf_density,
+                rho_mf=rho_mf_for_valid,
                 salinity_ppm=eff_mf_salinity,
                 dry_sand_point=req.dry_sand_point,
                 dry_clay_point=req.dry_clay_point,
@@ -6120,9 +6258,10 @@ def workspace_hc_correction(
                 lithology_coeff=req.lithology_coeff,
                 target_mode=req.target_mode,
                 mud_type=eff_mud_type,
-                hi_mf=req.hi_mf,
+                hi_mf=hi_mf_for_valid,
                 dry_silt_point=req.dry_silt_point,
                 model=req.model,
+                hi_hc=hi_hc_for_valid,
             )
             invaded_saturation_full.loc[valid_mask] = invaded_saturation
         elif req.correction_method == "sxo_flushed_zone":
@@ -6268,6 +6407,39 @@ def workspace_hc_correction(
                     else eff_rho_mf * (1.0 - sal_frac)
                 )
             )
+            eff_rho_mf_sxo: Any = eff_rho_mf
+            eff_hi_mf_sxo: Any = eff_hi_mf
+            if req.mode == "dynamic":
+                t_val = fluid_curves["TEMP_FL"][valid_mask.to_numpy()]
+                p_val = fluid_curves["PRES_FL"][valid_mask.to_numpy()]
+                if eff_mud_type in ("OBM", "SBM"):
+                    rho_mf_dyn = obm_filtrate_density(
+                        t_val, p_val, base_oil_density=float(eff_rho_mf)
+                    )
+                    eff_rho_mf_sxo = np.where(
+                        np.isfinite(rho_mf_dyn) & (rho_mf_dyn > 0),
+                        rho_mf_dyn,
+                        float(eff_rho_mf),
+                    )
+                    if req.hi_mf is None:
+                        eff_hi_mf_sxo = 1.0
+                else:
+                    sal_ppm_sxo = float(eff_mf_salinity or 0.0)
+                    rho_surf_ref = float(brine_density(25.0, 0.1013, sal_ppm_sxo))
+                    rho_dyn_raw = brine_density(t_val, p_val, sal_ppm_sxo)
+                    scale = (
+                        float(eff_rho_mf) / rho_surf_ref
+                        if np.isfinite(rho_surf_ref) and rho_surf_ref > 0
+                        else 1.0
+                    )
+                    rho_mf_dyn = rho_dyn_raw * scale
+                    eff_rho_mf_sxo = np.where(
+                        np.isfinite(rho_mf_dyn) & (rho_mf_dyn > 0),
+                        rho_mf_dyn,
+                        float(eff_rho_mf),
+                    )
+                    if req.hi_mf is None:
+                        eff_hi_mf_sxo = eff_rho_mf_sxo * (1.0 - sal_frac)
             rho_hc_v = (
                 fluid_curves["RHO_H_APP"][valid_mask.to_numpy()]
                 if (req.mode == "dynamic" and req.use_apparent_elec_density)
@@ -6287,8 +6459,8 @@ def workspace_hc_correction(
                 rhob=rhob_valid,
                 sxo=sxo_arr,
                 rho_ma=float(req.dry_sand_point[1]),
-                rho_mf=eff_rho_mf,
-                hi_mf=eff_hi_mf,
+                rho_mf=eff_rho_mf_sxo,
+                hi_mf=eff_hi_mf_sxo,
                 rho_hc=rho_hc_v,
                 hi_hc=hi_hc_v,
                 use_apparent_hc_density=not (
@@ -6341,6 +6513,16 @@ def workspace_hc_correction(
         hc_active = valid_mask & (hc_flag_full >= 0.5)
         n_valid = int(valid_mask.sum())
         n_hc = int(hc_active.sum())
+        n_hc_shifted = (
+            int(
+                (
+                    ((nphi_hc_full.loc[hc_active] - nphi.loc[hc_active]).abs() > 1e-4)
+                    | ((rhob_hc_full.loc[hc_active] - rhob.loc[hc_active]).abs() > 1e-4)
+                ).sum()
+            )
+            if n_hc > 0
+            else 0
+        )
         mean_vsh_gr_hc = (
             round(float(vsh_gr_s.loc[hc_active].mean()), 4)
             if (n_hc > 0 and vsh_gr_s.loc[hc_active].notna().any())
@@ -6366,6 +6548,14 @@ def workspace_hc_correction(
             )
         else:
             mean_corr_angle = float(np.mean(finite_corr_angles))
+
+        def _median_fluid(key: str, digits: int = 3) -> Optional[float]:
+            if key not in fluid_curves:
+                return None
+            vals = np.asarray(fluid_curves[key], dtype=float)[valid_mask.to_numpy()]
+            vals = vals[np.isfinite(vals)]
+            return round(float(np.median(vals)), digits) if vals.size > 0 else None
+
         qc_assertions = _evaluate_hc_qc_assertions(
             nphi_raw=nphi.loc[valid_mask],
             rhob_raw=rhob.loc[valid_mask],
@@ -6383,11 +6573,29 @@ def workspace_hc_correction(
         )
         hc_summary = {
             "correction_method": req.correction_method,
+            "mode": req.mode,
             "tvd_source": tvd_source,
             "tvd_unit": tvd_unit_resolved,
+            "tvd_valid_pct": tvd_valid_pct,
+            "temp_source": temp_source,
+            "temp_curve_pct": temp_curve_pct,
+            "pres_source": pres_source,
+            "pres_curve_pct": pres_curve_pct,
+            "phase_source": phase_source,
+            "oil_pct": oil_pct,
+            "gas_pct": gas_pct,
+            "median_temp_c": _median_fluid("TEMP_FL", 1),
+            "median_pres_mpa": _median_fluid("PRES_FL", 2),
+            "median_rho_w": _median_fluid("RHO_W", 3),
+            "median_hi_w": _median_fluid("HI_W", 3),
+            "median_rho_h": _median_fluid(
+                "RHO_H_APP" if req.use_apparent_elec_density else "RHO_H", 3
+            ),
+            "median_hi_h": _median_fluid("HI_H", 3),
             "fluid_systems_applied": fluid_systems_meta,
             "corr_angle": round(mean_corr_angle, 2),
             "hc_flagged_count": n_hc,
+            "hc_shifted_count": n_hc_shifted,
             "coal_excluded_count": int((valid_mask & coal_mask).sum()),
             "badhole_excluded_count": int(
                 (valid_mask & badhole_mask & (~coal_mask)).sum()
@@ -22512,15 +22720,30 @@ def _evaluate_hc_qc_assertions(
     hc_mask = (hf >= 0.5) & nr.notna() & rr.notna() & nh.notna() & rh.notna()
     nhc = int(hc_mask.sum())
     if nhc > 0:
-        mean_dr = float((rh[hc_mask] - rr[hc_mask]).mean())
-        mean_dn = float((nh[hc_mask] - nr[hc_mask]).mean())
-        status = "pass" if (mean_dr >= -0.001 and mean_dn >= -0.001) else "warn"
+        dr_hc = rh[hc_mask] - rr[hc_mask]
+        dn_hc = nh[hc_mask] - nr[hc_mask]
+        mean_dr = float(dr_hc.mean())
+        mean_dn = float(dn_hc.mean())
+        shifted_n = int(((dr_hc.abs() > 1e-4) | (dn_hc.abs() > 1e-4)).sum())
+        if shifted_n == 0:
+            status = "warn"
+            detail = (
+                f"0/{nhc} flagged samples shifted (Mean ΔRHOB = {mean_dr:+.4f} g/cc, "
+                f"ΔNPHI = {mean_dn:+.4f} v/v) — check TVD coverage, correction angle, "
+                "or fluid phase."
+            )
+        else:
+            status = "pass" if (mean_dr >= -0.001 and mean_dn >= -0.001) else "warn"
+            detail = (
+                f"Mean ΔRHOB = {mean_dr:+.4f} g/cc, ΔNPHI = {mean_dn:+.4f} v/v "
+                f"over {nhc} flagged samples ({shifted_n} shifted)."
+            )
         assertions.append(
             {
                 "id": "hc_shift_direction",
                 "label": "HC-zone shift direction (NPHI & RHOB restoration)",
                 "status": status,
-                "detail": f"Mean ΔRHOB = {mean_dr:+.4f} g/cc, ΔNPHI = {mean_dn:+.4f} v/v over {nhc} flagged samples.",
+                "detail": detail,
             }
         )
     else:

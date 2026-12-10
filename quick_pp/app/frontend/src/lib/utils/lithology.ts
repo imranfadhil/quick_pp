@@ -1,5 +1,5 @@
 import type { LithoEndpointParams, SaturationModelParams } from '../state/workbench.svelte';
-import { salinityFromRmf } from './fluidUnits.ts';
+import { gorMetricToScfStb, salinityFromRmf } from './fluidUnits.ts';
 
 type GammaParams = Pick<LithoEndpointParams,
 	'model' | 'gammaSource' | 'gammaCurve' | 'thoriumCurve' | 'potassiumCurve' |
@@ -216,7 +216,7 @@ export function fluidDensityParameters(
 				: lp.fluidSalinityPpm,
 		oil_api: lp.fluidOilApi,
 		gas_gravity: lp.fluidGasGravity,
-		gor_scf_stb: lp.fluidGor,
+		gor_scf_stb: Number(gorMetricToScfStb(lp.fluidGor).toFixed(2)),
 		default_shr_gas: lp.fluidDensityShrGas,
 		default_shr_oil: lp.fluidDensityShrOil,
 		temp_grad: lp.fluidTempGrad,

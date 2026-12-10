@@ -688,12 +688,15 @@ def estimate_hc_hydrogen_index(rho_hc, fluid_type: str = "auto"):
     return float(hi) if hi.ndim == 0 else hi
 
 
-def neu_den_xplot_hc_correction_angle(rho_water=1.0, rho_hc=0.3, HI_hc=None):
+def neu_den_xplot_hc_correction_angle(
+    rho_water=1.0, rho_hc=0.3, HI_hc=None, HI_water=1.0
+):
     """Estimate the hydrocarbon correction angle on the NPHI-RHOB crossplot.
 
-    Replacing water with hydrocarbon lowers NPHI by ``phi * Shc * (1 - HI_hc)`` and
-    RHOB by ``phi * Shc * (rho_water - rho_hc)``. The correction vector therefore
-    satisfies ``tan(angle) = dRHOB / dNPHI = (rho_water - rho_hc) / (1 - HI_hc)``,
+    Replacing formation water (or mud filtrate) with hydrocarbon lowers NPHI by
+    ``phi * Shc * (HI_water - HI_hc)`` and RHOB by ``phi * Shc * (rho_water - rho_hc)``.
+    The correction vector therefore satisfies
+    ``tan(angle) = dRHOB / dNPHI = (rho_water - rho_hc) / (HI_water - HI_hc)``,
     with the angle measured counter-clockwise from the positive NPHI (horizontal)
     axis, the same convention used by `neu_den_xplot_hc_correction`.
 
@@ -701,23 +704,27 @@ def neu_den_xplot_hc_correction_angle(rho_water=1.0, rho_hc=0.3, HI_hc=None):
     depression is larger, so the effective angle may be somewhat shallower.
 
     Args:
-        rho_water (float, optional): Fluid density, typically 0.8-1.2 g/cc. Defaults to 1.0.
-        rho_hc (float, optional): Hydrocarbon density (gas: 0.1-0.3, oil: 0.4-0.8 g/cc). Defaults to 0.3.
-        HI_hc (float, optional): Hydrogen Index of the hydrocarbon (gas: 0.2-0.7, oil: 0.8-1.0).
-            If None, it is estimated with the gas relation ``2.2 * rho_hc`` capped at 1.0
-            (liquids). Use `estimate_hc_hydrogen_index` for a gas/oil-aware estimate.
-            Defaults to None.
+        rho_water (float or np.ndarray, optional): Water/filtrate density, typically
+            0.8-1.2 g/cc. Defaults to 1.0.
+        rho_hc (float or np.ndarray, optional): Hydrocarbon density (gas: 0.1-0.3,
+            oil: 0.4-0.8 g/cc). Defaults to 0.3.
+        HI_hc (float or np.ndarray, optional): Hydrogen Index of the hydrocarbon
+            (gas: 0.2-0.7, oil: 0.8-1.0). If None, it is estimated with the gas
+            relation ``2.2 * rho_hc`` capped at 1.0 (liquids). Use
+            `estimate_hc_hydrogen_index` for a gas/oil-aware estimate. Defaults to None.
+        HI_water (float or np.ndarray, optional): Hydrogen Index of the formation
+            water / mud filtrate (v/v). Defaults to 1.0 (fresh water).
 
     Returns:
         float or np.ndarray: The hydrocarbon correction angle in degrees (90 for
-            HI_hc = 1, > 90 for HI_hc > 1).
+            HI_hc = HI_water, > 90 for HI_hc > HI_water).
     """
     if HI_hc is None:
         HI_hc = np.minimum(2.2 * np.asarray(rho_hc, dtype=float), 1.0)
     return np.degrees(
         np.arctan2(
             np.asarray(rho_water, dtype=float) - np.asarray(rho_hc, dtype=float),
-            1.0 - np.asarray(HI_hc, dtype=float),
+            np.asarray(HI_water, dtype=float) - np.asarray(HI_hc, dtype=float),
         )
     )
 
@@ -738,6 +745,7 @@ def invaded_zone_hc_correction(
     hi_mf=None,
     dry_silt_point=(),
     model="sand_shale",
+    hi_hc=None,
 ):
     """Correct NPHI/RHOB using the standard invaded-zone saturation iteration.
 
@@ -748,7 +756,8 @@ def invaded_zone_hc_correction(
     target is used.
 
     Supports both WBM (brine filtrate) and OBM/SBM (base-oil filtrate, default
-    ``hi_mf = 1.0`` and oil apparent electron-density factor), as well as
+    ``hi_mf = 1.0`` and oil apparent electron-density factor), per-depth
+    dynamic ``rho_mf``, ``hi_mf``, and ``hi_hc`` arrays, as well as
     ``model="ssc"`` via ``dry_silt_point`` and clay-adjusted matrix density for
     ``phi_dn``. ``target_mode="bulk"`` (default) compares bulk clay volume;
     ``"solid"`` compares the clay fraction of solids.
@@ -763,12 +772,16 @@ def invaded_zone_hc_correction(
     nphi = np.asarray(nphi, dtype=float)
     rhob = np.asarray(rhob, dtype=float)
     rho_hc = np.broadcast_to(np.asarray(rho_hc, dtype=float), nphi.shape)
+    rho_mf_arr = np.broadcast_to(np.asarray(rho_mf, dtype=float), nphi.shape)
     vsh_gr = np.broadcast_to(np.asarray(vsh_gr, dtype=float), nphi.shape)
     hc_flag = np.broadcast_to(np.asarray(hc_flag, dtype=bool), nphi.shape)
     if nphi.ndim != 1 or rhob.shape != nphi.shape:
         raise ValueError("nphi and rhob must be matching one-dimensional arrays.")
-    if not np.isfinite(rho_mf) or rho_mf <= 0:
+    finite_rho_mf = rho_mf_arr[np.isfinite(rho_mf_arr)]
+    if finite_rho_mf.size == 0 or np.any(finite_rho_mf <= 0):
         raise ValueError("Mud-filtrate density must be finite and positive.")
+    rho_mf_med = float(np.median(finite_rho_mf))
+    rho_mf_clean = np.where(np.isfinite(rho_mf_arr), rho_mf_arr, rho_mf_med)
     if not np.isfinite(salinity_ppm) or not 0 <= salinity_ppm <= 1_000_000:
         raise ValueError("Mud-filtrate salinity must be between 0 and 1,000,000 ppm.")
     if not np.isfinite(lithology_coeff) or lithology_coeff < 0:
@@ -778,14 +791,21 @@ def invaded_zone_hc_correction(
     hc_flag = hc_flag & np.isfinite(rho_hc) & np.isfinite(nphi) & np.isfinite(rhob)
 
     salinity = 0.0 if is_obm else float(salinity_ppm) / 1_000_000.0
-    if hi_mf is not None and np.isfinite(float(hi_mf)):
-        hw = float(hi_mf)
+    if hi_mf is not None:
+        hw_arr = np.broadcast_to(np.asarray(hi_mf, dtype=float), nphi.shape)
+        finite_hw = hw_arr[np.isfinite(hw_arr)]
+        if finite_hw.size == 0 or np.any(finite_hw <= 0):
+            raise ValueError("Mud-filtrate hydrogen index must be positive.")
+        hw_med = float(np.median(finite_hw))
+        hw = np.where(np.isfinite(hw_arr), hw_arr, hw_med)
     elif is_obm:
-        hw = 1.0  # OBM/SBM base oil HI is ~1.0 even when rho_mf ~ 0.78-0.85 g/cc
+        hw = np.ones_like(nphi, dtype=float)
+        hw_med = 1.0  # OBM/SBM base oil HI is ~1.0 even when rho_mf ~ 0.78-0.85 g/cc
     else:
-        hw = float(rho_mf) * (1.0 - salinity)
-    if hw <= 0:
-        raise ValueError("Mud-filtrate hydrogen index must be positive.")
+        hw = rho_mf_clean * (1.0 - salinity)
+        if np.any(hw <= 0):
+            raise ValueError("Mud-filtrate hydrogen index must be positive.")
+        hw_med = float(np.median(hw))
 
     # Resolve effective shale endpoint for SSC models (Silt boundary intersection)
     eff_clay_pt = (float(dry_clay_point[0]), float(dry_clay_point[1]))
@@ -798,17 +818,22 @@ def invaded_zone_hc_correction(
         sand_pt = (float(dry_sand_point[0]), float(dry_sand_point[1]))
         silt_pt = (float(dry_silt_point[0]), float(dry_silt_point[1]))
         b_eff = line_intersection(
-            (sand_pt, eff_clay_pt), ((hw, float(rho_mf)), silt_pt)
+            (sand_pt, eff_clay_pt), ((hw_med, rho_mf_med), silt_pt)
         )
         if all(np.isfinite(coord) for coord in b_eff):
             eff_clay_pt = (float(b_eff[0]), float(b_eff[1]))
 
     light_hc = rho_hc <= 0.25
-    hh = np.where(light_hc, 2.2 * rho_hc, rho_hc + 0.3)
+    hh_default = np.where(light_hc, 2.2 * rho_hc, rho_hc + 0.3)
+    if hi_hc is not None:
+        hh_in = np.broadcast_to(np.asarray(hi_hc, dtype=float), nphi.shape)
+        hh = np.where(np.isfinite(hh_in), hh_in, hh_default)
+    else:
+        hh = hh_default
     mf_app_term = (
-        1.19 * float(rho_mf) + 0.032
+        1.19 * rho_mf_clean + 0.032
         if is_obm
-        else (1.19 - 0.16 * salinity) * float(rho_mf)
+        else (1.19 - 0.16 * salinity) * rho_mf_clean
     )
     coeff_a = np.where(
         light_hc,
@@ -821,9 +846,9 @@ def invaded_zone_hc_correction(
     rho_sand = float(dry_sand_point[1])
     rho_clay = float(dry_clay_point[1])
     matrix_density = (1.0 - target_vsh) * rho_sand + target_vsh * rho_clay
-    if np.any(np.abs(matrix_density - rho_mf) < 1e-8):
+    if np.any(np.abs(matrix_density - rho_mf_clean) < 1e-8):
         raise ValueError("Matrix density must differ from mud-filtrate density.")
-    phi_d = (matrix_density - rhob) / (matrix_density - rho_mf)
+    phi_d = (matrix_density - rhob) / (matrix_density - rho_mf_clean)
     phi_dn = np.maximum(0.5 * (phi_d + nphi), 0.0)
 
     corrected_nphi = nphi.copy()
@@ -857,7 +882,7 @@ def invaded_zone_hc_correction(
             candidate_rhob,
             dry_sand_point,
             eff_clay_pt,
-            (hw, float(rho_mf)),
+            (hw_med, rho_mf_med),
         )
         candidate_vsh = (
             vcl

@@ -103,6 +103,7 @@ export interface HcQcSummary {
 	rawRhobSource: string;
 	totalSamples: number;
 	flaggedCount: number;
+	shiftedCount: number;
 	flaggedPct: number;
 	coalSkippedCount: number;
 	badholeSkippedCount: number;
@@ -221,6 +222,40 @@ export function ndTriangleCoords(
 	const vcl = (dax * py - day * px) / det;
 	if (!Number.isFinite(phi) || !Number.isFinite(vcl)) return null;
 	return { phi, vcl };
+}
+
+/**
+ * Resolve the effective 100% shale endpoint on the Sand–Clay rock line for SSC models
+ * (intersection of Sand–Clay with Fluid–Silt), mirroring `quick_pp.qaqc.neu_den_xplot_hc_correction`.
+ */
+export function resolveEffectiveShaleVertex(
+	sand: [number, number],
+	silt: [number, number] | null | undefined,
+	clay: [number, number],
+	fluid: [number, number],
+	model: string
+): [number, number] {
+	if (
+		String(model || '').trim().toLowerCase() !== 'ssc' ||
+		!silt ||
+		!isFiniteNum(silt[0]) ||
+		!isFiniteNum(silt[1])
+	) {
+		return clay;
+	}
+	const x1 = sand[0], y1 = sand[1];
+	const x2 = clay[0], y2 = clay[1];
+	const x3 = fluid[0], y3 = fluid[1];
+	const x4 = silt[0], y4 = silt[1];
+	const denom = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+	if (!Number.isFinite(denom) || Math.abs(denom) < 1e-12) return clay;
+	const det1 = x1 * y2 - y1 * x2;
+	const det2 = x3 * y4 - y3 * x4;
+	const ix = (det1 * (x3 - x4) - (x1 - x2) * det2) / denom;
+	const iy = (det1 * (y3 - y4) - (y1 - y2) * det2) / denom;
+	if (!Number.isFinite(ix) || !Number.isFinite(iy)) return clay;
+	if (Math.hypot(ix - x1, iy - y1) < 1e-9) return clay;
+	return [ix, iy];
 }
 
 /** Theoretical NPHI–RHOB correction angle (degrees from horizontal +NPHI toward +RHOB). */
@@ -876,18 +911,25 @@ export function computeHcCorrQcSummary(
 	const hasCorrected = Boolean(
 		(nphiHcArr && nphiHcArr.some(isFiniteNum)) || (rhobHcArr && rhobHcArr.some(isFiniteNum))
 	);
-	const hasShcInv = Boolean(firstCurveInIndices(curves, ['SHC_INV'], indices));
+	const showShcInv =
+		activeMode === 'hc' &&
+		(params.hcCorrectionMethod === 'invaded_zone_standard' ||
+			params.hcCorrectionMethod === 'sxo_flushed_zone');
+	const hasShcInv = Boolean(showShcInv && firstCurveInIndices(curves, ['SHC_INV'], indices));
 	const hasDynamicFluid = Boolean(
 		firstCurveInIndices(curves, ['RHO_H_APP', 'RHO_H', 'RHO_HC'], indices) ||
 			firstCurveInIndices(curves, ['HI_H', 'HI_HC'], indices)
 	);
 
 	const sand: [number, number] = [params.drySandNphi, params.drySandRhob];
+	const silt: [number, number] = [params.drySiltNphi, params.drySiltRhob];
 	const clay: [number, number] = [params.dryClayNphi, params.dryClayRhob];
 	const fluid: [number, number] = [params.fluidNphi, params.fluidRhob];
+	const effClay = resolveEffectiveShaleVertex(sand, silt, clay, fluid, params.model);
 
 	let totalSamples = 0;
 	let flaggedCount = 0;
+	let shiftedCount = 0;
 	let coalCount = 0;
 	let badholeCount = 0;
 	let nonCoalCount = 0;
@@ -957,8 +999,8 @@ export function computeHcCorrQcSummary(
 
 		const dn = nh - nr;
 		const dr = rh - rr;
-		const cRaw = ndTriangleCoords(nr, rr, sand, clay, fluid);
-		const cHc = ndTriangleCoords(nh, rh, sand, clay, fluid);
+		const cRaw = ndTriangleCoords(nr, rr, sand, effClay, fluid);
+		const cHc = ndTriangleCoords(nh, rh, sand, effClay, fluid);
 		const dPhi = cRaw && cHc ? cHc.phi - cRaw.phi : null;
 		const dVsh = cRaw && cHc ? cHc.vcl - cRaw.vcl : null;
 
@@ -970,7 +1012,7 @@ export function computeHcCorrQcSummary(
 		allAbsDrhob.push(Math.abs(dr));
 		if (dPhi !== null) allAbsDphit.push(Math.abs(dPhi));
 		if (dVsh !== null) allAbsDvsh.push(Math.abs(dVsh));
-		if (isFiniteNum(shi)) {
+		if (showShcInv && isFiniteNum(shi)) {
 			allShi.push(shi);
 			if (shi < -1e-6 || shi > 1.0 + 1e-6) shcOobCount++;
 		}
@@ -1008,6 +1050,7 @@ export function computeHcCorrQcSummary(
 
 		if (isFlagged) {
 			flaggedCount++;
+			if (Math.abs(dn) > 1e-4 || Math.abs(dr) > 1e-4) shiftedCount++;
 			hcDnphi.push(dn);
 			hcDrhob.push(dr);
 			if (dPhi !== null) hcDphit.push(dPhi);
@@ -1015,8 +1058,8 @@ export function computeHcCorrQcSummary(
 			if (Math.abs(dn) > 1e-6 || Math.abs(dr) > 1e-6) {
 				hcAngles.push((Math.atan2(dr, dn) * 180) / Math.PI);
 			}
-			if (isFiniteNum(shi)) hcShi.push(shi);
-		} else if (!isCoal && !isBadhole && (!isFiniteNum(shi) || shi <= 1e-6)) {
+			if (showShcInv && isFiniteNum(shi)) hcShi.push(shi);
+		} else if (!isCoal && !isBadhole && (!showShcInv || !isFiniteNum(shi) || shi <= 1e-6)) {
 			waterDnphi.push(dn);
 			waterDrhob.push(dr);
 			waterAbsDnphi.push(Math.abs(dn));
@@ -1094,8 +1137,12 @@ export function computeHcCorrQcSummary(
 	const meanDrHc = meanOf(hcDrhob);
 	const meanDnHc = meanOf(hcDnphi);
 	if (flaggedCount > 0 && meanDrHc !== null && meanDnHc !== null) {
-		const status: 'pass' | 'warn' =
-			activeMode === 'den' || (meanDrHc >= -0.001 && meanDnHc >= -0.001) ? 'pass' : 'warn';
+		const noEffectiveShift = activeMode !== 'den' && shiftedCount === 0;
+		const status: 'pass' | 'warn' = noEffectiveShift
+			? 'warn'
+			: activeMode === 'den' || (meanDrHc >= -0.001 && meanDnHc >= -0.001)
+				? 'pass'
+				: 'warn';
 		assertions.push({
 			id: 'hc_shift_direction',
 			label:
@@ -1103,7 +1150,9 @@ export function computeHcCorrQcSummary(
 					? 'Density reconstruction shift summary'
 					: 'HC-zone shift direction (NPHI & RHOB restoration)',
 			status,
-			detail: `Mean ΔRHOB=${meanDrHc >= 0 ? '+' : ''}${meanDrHc.toFixed(4)} g/cc, ΔNPHI=${meanDnHc >= 0 ? '+' : ''}${meanDnHc.toFixed(4)} v/v over ${flaggedCount} flagged samples.`
+			detail: noEffectiveShift
+				? `0/${flaggedCount} flagged samples shifted (Mean ΔRHOB=${meanDrHc >= 0 ? '+' : ''}${meanDrHc.toFixed(4)} g/cc, ΔNPHI=${meanDnHc >= 0 ? '+' : ''}${meanDnHc.toFixed(4)} v/v) — check TVD coverage, correction angle, or fluid phase.`
+				: `Mean ΔRHOB=${meanDrHc >= 0 ? '+' : ''}${meanDrHc.toFixed(4)} g/cc, ΔNPHI=${meanDnHc >= 0 ? '+' : ''}${meanDnHc.toFixed(4)} v/v over ${flaggedCount} flagged samples (${shiftedCount} shifted).`
 		});
 	} else {
 		assertions.push({
@@ -1225,7 +1274,9 @@ export function computeHcCorrQcSummary(
 			STATUS: hcAssert ? statusTag(hcAssert.status) : 'PASS',
 			DETAIL:
 				flaggedCount > 0
-					? `Mean shift restores density (${meanDrHc !== null && meanDrHc >= 0 ? '+' : ''}${(meanDrHc ?? 0).toFixed(3)} g/cc) & closes gas crossover`
+					? activeMode !== 'den' && shiftedCount === 0
+						? `0/${flaggedCount} flagged samples shifted — check TVD coverage, correction angle, or fluid phase`
+						: `Mean shift restores density (${meanDrHc !== null && meanDrHc >= 0 ? '+' : ''}${(meanDrHc ?? 0).toFixed(3)} g/cc) across ${shiftedCount}/${flaggedCount} shifted samples`
 					: 'No samples flagged for correction in interval'
 		});
 
@@ -1321,6 +1372,7 @@ export function computeHcCorrQcSummary(
 		rawRhobSource: rawRhobHit?.name ?? 'RHOB',
 		totalSamples,
 		flaggedCount,
+		shiftedCount,
 		flaggedPct,
 		coalSkippedCount: coalCount,
 		badholeSkippedCount: badholeCount,
@@ -1431,12 +1483,18 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 	const hasCorrected = Boolean(
 		(nphiHcArr && nphiHcArr.some(isFiniteNum)) || (rhobHcArr && rhobHcArr.some(isFiniteNum))
 	);
-	const hasShcInv = Boolean(firstCurveInIndices(curves, ['SHC_INV'], indices));
+	const showShcInv =
+		activeMode === 'hc' &&
+		(params.hcCorrectionMethod === 'invaded_zone_standard' ||
+			params.hcCorrectionMethod === 'sxo_flushed_zone');
+	const hasShcInv = Boolean(showShcInv && firstCurveInIndices(curves, ['SHC_INV'], indices));
 	const hasDynamicFluid = Boolean(rhoHHit || hiHHit);
 
 	const sand: [number, number] = [params.drySandNphi, params.drySandRhob];
+	const silt: [number, number] = [params.drySiltNphi, params.drySiltRhob];
 	const clay: [number, number] = [params.dryClayNphi, params.dryClayRhob];
 	const fluid: [number, number] = [params.fluidNphi, params.fluidRhob];
+	const effClay = resolveEffectiveShaleVertex(sand, silt, clay, fluid, params.model);
 
 	const traces: Record<string, any>[] = [];
 
@@ -1462,6 +1520,9 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 		const bgX: number[] = [];
 		const bgY: number[] = [];
 		const bgIdx: number[] = [];
+		const unshiftedX: number[] = [];
+		const unshiftedY: number[] = [];
+		const unshiftedIdx: number[] = [];
 		const coalX: number[] = [];
 		const coalY: number[] = [];
 		const coalIdx: number[] = [];
@@ -1482,7 +1543,11 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 		const endText: string[] = [];
 
 		let minRhob = 1.85;
-		const useShiColor = hasShcInv && activeMode === 'hc';
+		const useShiColor =
+			hasShcInv &&
+			activeMode === 'hc' &&
+			(params.hcCorrectionMethod === 'invaded_zone_standard' ||
+				params.hcCorrectionMethod === 'sxo_flushed_zone');
 		const colorTitle = useShiColor
 			? 'S_hi (1−Sxo)'
 			: vshGrArr
@@ -1519,8 +1584,8 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 			} else if (hasCorrected && isFlagged && shifted) {
 				const dn = nh - nr;
 				const dr = rh - rr;
-				const cRaw = ndTriangleCoords(nr, rr, sand, clay, fluid);
-				const cHc = ndTriangleCoords(nh, rh, sand, clay, fluid);
+				const cRaw = ndTriangleCoords(nr, rr, sand, effClay, fluid);
+				const cHc = ndTriangleCoords(nh, rh, sand, effClay, fluid);
 				const dPhi = cRaw && cHc ? cHc.phi - cRaw.phi : null;
 				const ang =
 					Math.abs(dn) > 1e-6 || Math.abs(dr) > 1e-6
@@ -1564,6 +1629,10 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				if (isFiniteNum(vg)) parts.push(`VSH_GR: ${vg.toFixed(2)}`);
 				if (isFiniteNum(shi)) parts.push(`S_hi: ${shi.toFixed(2)}`);
 				endText.push(parts.join('<br>'));
+			} else if (isFlagged) {
+				unshiftedX.push(nr);
+				unshiftedY.push(rr);
+				unshiftedIdx.push(idx);
 			} else {
 				bgX.push(nr);
 				bgY.push(rr);
@@ -1582,6 +1651,25 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 				customdata: bgIdx,
 				marker: { size: 4.5, color: 'rgba(148, 163, 184, 0.42)' },
 				hovertemplate: 'Unflagged<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
+			});
+		}
+
+		if (unshiftedX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: `Flagged · No Shift (${unshiftedX.length})`,
+				x: unshiftedX,
+				y: unshiftedY,
+				customdata: unshiftedIdx,
+				marker: {
+					size: 5.5,
+					color: 'rgba(217, 119, 6, 0.16)',
+					symbol: 'circle',
+					line: { color: '#D97706', width: 1.1 }
+				},
+				hovertemplate:
+					'Flagged (No Shift)<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
 			});
 		}
 
@@ -1899,7 +1987,7 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 		const nr = rawNphiHit.values[idx];
 		const rr = rawRhobHit.values[idx];
 		if (!isFiniteNum(nr) || !isFiniteNum(rr)) return null;
-		return ndTriangleCoords(nr, rr, sand, clay, fluid)?.phi ?? null;
+		return ndTriangleCoords(nr, rr, sand, effClay, fluid)?.phi ?? null;
 	});
 	const phiHcSlot = mapSlots((idx) => {
 		const nr = rawNphiHit.values[idx];
@@ -1907,13 +1995,13 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 		if (!isFiniteNum(nr) || !isFiniteNum(rr)) return null;
 		const nh = hasCorrected && isFiniteNum(nphiHcArr?.[idx]) ? nphiHcArr![idx]! : nr;
 		const rh = hasCorrected && isFiniteNum(rhobHcArr?.[idx]) ? rhobHcArr![idx]! : rr;
-		return ndTriangleCoords(nh, rh, sand, clay, fluid)?.phi ?? null;
+		return ndTriangleCoords(nh, rh, sand, effClay, fluid)?.phi ?? null;
 	});
 	const vshDnRawSlot = mapSlots((idx) => {
 		const nr = rawNphiHit.values[idx];
 		const rr = rawRhobHit.values[idx];
 		if (!isFiniteNum(nr) || !isFiniteNum(rr)) return null;
-		const c = ndTriangleCoords(nr, rr, sand, clay, fluid);
+		const c = ndTriangleCoords(nr, rr, sand, effClay, fluid);
 		return c ? Math.max(-0.2, Math.min(1.2, c.vcl)) : null;
 	});
 	const vshDnHcSlot = mapSlots((idx) => {
@@ -1922,7 +2010,7 @@ export function buildHcCorrQcPlot(opts: BuildHcCorrQcPlotOptions): {
 		if (!isFiniteNum(nr) || !isFiniteNum(rr)) return null;
 		const nh = hasCorrected && isFiniteNum(nphiHcArr?.[idx]) ? nphiHcArr![idx]! : nr;
 		const rh = hasCorrected && isFiniteNum(rhobHcArr?.[idx]) ? rhobHcArr![idx]! : rr;
-		const c = ndTriangleCoords(nh, rh, sand, clay, fluid);
+		const c = ndTriangleCoords(nh, rh, sand, effClay, fluid);
 		return c ? Math.max(-0.2, Math.min(1.2, c.vcl)) : null;
 	});
 

@@ -15005,6 +15005,9 @@
 				</span>
 				<span>
 					Flagged: <strong>{hcQcSummary.flaggedPct}%</strong> ({hcQcSummary.flaggedCount})
+					{#if hcQcSummary.hasCorrected && hcQcSummary.flaggedCount > 0 && hcQcSummary.shiftedCount < hcQcSummary.flaggedCount}
+						<span class="font-semibold text-amber-700">· {hcQcSummary.shiftedCount} shifted</span>
+					{/if}
 				</span>
 				{#if hcQcSummary.hasCorrected && hcQcSummary.flaggedCount > 0}
 					<span class="text-blue-800">

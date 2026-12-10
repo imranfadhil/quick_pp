@@ -231,7 +231,7 @@ async def apply_hc_correction(inputs: HCCorrectionInput):
             vsh_tol=input_dict["vsh_tol"],
             model=input_dict["model"],
         )
-        nphi_corrected, rhob_corrected, shc_inv_arr = invaded_zone_hc_correction(
+        nphi_corrected, rhob_corrected, shc_inv_arr, _ = invaded_zone_hc_correction(
             nphi_array,
             rhob_array,
             vsh_gr=vsh_gr_array
