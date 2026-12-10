@@ -11950,9 +11950,23 @@ class WorkspaceDstKhRequest(BaseModel):
     use_net: bool = Field(
         True, description="Sum log kh over net samples only (else gross interval)"
     )
-    phie_min: Optional[float] = Field(0.05, description="Net cutoff: PHIE >= value")
-    vsh_max: Optional[float] = Field(0.5, description="Net cutoff: VSHALE <= value")
-    sw_max: Optional[float] = Field(None, description="Net cutoff: SWT <= value")
+    use_tvd: bool = Field(
+        True,
+        description="Integrate log kh along TVD when a survey/TVD curve is available (else MD)",
+    )
+    phie_min: Optional[float] = Field(
+        0.05, description="Net cutoff: PHIE/PHIT >= value"
+    )
+    vsh_max: Optional[float] = Field(
+        0.5, description="Net cutoff: VSHALE/VCLAY <= value"
+    )
+    sw_max: Optional[float] = Field(
+        None, description="Optional net-pay cutoff: SWT/SWE <= value"
+    )
+    sat_basis: Optional[str] = Field(
+        None,
+        description="Optional porosity/saturation basis ('total' or 'effective'); defaults to project SSOT",
+    )
     perforations: Optional[List[Dict[str, Any]]] = Field(
         None,
         description="Optional client-side perforation/test rows; defaults to the stored perforations",
@@ -11975,6 +11989,8 @@ def workspace_dst_kh_comparison(
 ) -> Dict[str, Any]:
     """Compare per-test kh (mD.m) with sum(PERM*dz) over each test interval.
 
+    Uses TVD step when a survey/TVD curve is present (matching dynamic_model.py),
+    falling back to MD for vertical wells or wells without a survey.
     PERM is never modified; when `save` and `apply_names` are given, a separate PERM_DST
     curve is written with the multiplier applied inside the selected test intervals only.
     """
@@ -12015,10 +12031,43 @@ def workspace_dst_kh_comparison(
                 }
             )
 
+        phi_cols = ("PHIE", "PHIT")
+        sw_cols = ("SWT", "SWE", "SW")
+        try:
+            basis_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
+            if basis_contract.basis == "effective":
+                phi_cols = ("PHIE", "PHIT")
+                sw_cols = ("SWE", "SWT", "SW")
+            else:
+                phi_cols = ("PHIT", "PHIE")
+                sw_cols = ("SWT", "SWE", "SW")
+        except Exception:
+            if str(req.sat_basis or "").strip().lower() == "effective":
+                phi_cols = ("PHIE", "PHIT")
+                sw_cols = ("SWE", "SWT", "SW")
+
         depth = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
         perm = pd.to_numeric(df["PERM"], errors="coerce").to_numpy(dtype=float)
-        net_mask = build_net_mask(df, req.phie_min, req.vsh_max, req.sw_max)
-        results = compare_tests(clean_perfs, depth, perm, net_mask, use_net=req.use_net)
+        tvd: Optional[np.ndarray] = None
+        if req.use_tvd:
+            for c in ("TVD", "TVDSS", "TVD_SS", "DEPT_TVDSS", "DEPTH_TVDSS"):
+                if c in df.columns:
+                    cand = pd.to_numeric(df[c], errors="coerce").to_numpy(dtype=float)
+                    if int(np.isfinite(cand).sum()) >= 2:
+                        tvd = cand
+                        break
+
+        net_mask = build_net_mask(
+            df,
+            req.phie_min,
+            req.vsh_max,
+            req.sw_max,
+            phi_cols=phi_cols,
+            sw_cols=sw_cols,
+        )
+        results = compare_tests(
+            clean_perfs, depth, perm, net_mask, use_net=req.use_net, tvd=tvd
+        )
 
         saved_rows = 0
         applied: List[str] = []
@@ -12043,10 +12092,20 @@ def workspace_dst_kh_comparison(
                     project_id, well_name, out_df.loc[np.isfinite(perm_dst)]
                 )
 
+        thickness_basis = (
+            "TVD"
+            if results and all(r.get("thickness_basis") == "TVD" for r in results)
+            else (
+                "MIXED"
+                if any(r.get("thickness_basis") == "TVD" for r in results)
+                else "MD"
+            )
+        )
         return _sanitize_for_json(
             {
                 "well_name": well_name,
                 "basis": "NET" if (req.use_net and net_mask is not None) else "GROSS",
+                "thickness_basis": thickness_basis,
                 "net_cutoffs": {
                     "phie_min": req.phie_min,
                     "vsh_max": req.vsh_max,

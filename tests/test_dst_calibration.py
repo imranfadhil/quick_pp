@@ -236,3 +236,107 @@ def test_workspace_dst_kh_comparison_saves_perm_dst_only_in_perforated_intervals
     assert saved.loc[1010.0] == pytest.approx(500.0)
     # Outside envelope remains untouched (10 -> 10)
     assert saved.loc[1000.0] == pytest.approx(10.0)
+
+
+def test_deviated_well_tvd_integration_scales_kh_by_cos_inclination():
+    df = _synthetic_well_df()
+    depth = df["DEPTH"].to_numpy()
+    perm = df["PERM"].to_numpy()
+    net = build_net_mask(df, 0.05, 0.5, None)
+    cos30 = float(np.cos(np.deg2rad(30.0)))
+    tvd = depth * cos30
+
+    perfs = [
+        {"name": "DST_1", "top": 1002.0, "bottom": 1006.0, "kh_reported": 1350.0},
+        {"name": "DST_1", "top": 1015.0, "bottom": 1019.0},
+    ]
+
+    res_md = compare_tests(perfs, depth, perm, net, use_net=True, tvd=None)[0]
+    res_tvd = compare_tests(perfs, depth, perm, net, use_net=True, tvd=tvd)[0]
+
+    assert res_md["thickness_basis"] == "MD"
+    assert res_tvd["thickness_basis"] == "TVD"
+    assert res_tvd["tvd_md_ratio"] == pytest.approx(cos30, rel=1e-4)
+    assert res_tvd["gross_thickness_md"] == pytest.approx(8.0)
+    assert res_tvd["gross_thickness"] == pytest.approx(8.0 * cos30, rel=1e-4)
+    assert res_tvd["kh_log"] == pytest.approx(res_md["kh_log"] * cos30, rel=1e-4)
+    # NTG must be invariant under borehole inclination
+    assert res_tvd["ntg"] == pytest.approx(res_md["ntg"], rel=1e-4)
+
+
+def test_horizontal_well_falls_back_to_md_thickness():
+    df = _synthetic_well_df()
+    depth = df["DEPTH"].to_numpy()
+    perm = df["PERM"].to_numpy()
+    # Constant TVD (90 deg horizontal well)
+    tvd = np.full_like(depth, 2500.0)
+
+    res = compare_test(
+        {"name": "DST_HZ", "top": 1002.0, "bottom": 1006.0, "kh_reported": 450.0},
+        depth,
+        perm,
+        None,
+        use_net=False,
+        tvd=tvd,
+    )
+    assert res["thickness_basis"] == "MD"
+    assert res["kh_log"] == pytest.approx(450.0)
+    assert any("Horizontal interval" in w for w in res["warnings"])
+
+
+def test_workspace_dst_kh_comparison_uses_tvd_and_sw_max_cutoff(monkeypatch):
+    df = _synthetic_well_df()
+    cos30 = float(np.cos(np.deg2rad(30.0)))
+    df["TVD"] = df["DEPTH"] * cos30
+    # Perf 1 (1002..1006): oil-bearing (SWT=0.20), Perf 2 (1015..1019): wet (SWT=0.80)
+    df["SWT"] = 0.20
+    df.loc[(df["DEPTH"] >= 1015.0) & (df["DEPTH"] <= 1019.0), "SWT"] = 0.80
+
+    monkeypatch.setattr(
+        ws, "_get_filtered_well_df", lambda project_id, well_name: df.copy()
+    )
+    monkeypatch.setattr(
+        ws,
+        "_resolve_project_basis_contract",
+        lambda project_id, explicit=None: ws.get_basis_contract("total"),
+    )
+
+    app = FastAPI()
+    app.include_router(ws.router)
+    client = TestClient(app)
+
+    perfs = [
+        {"name": "DST_1", "top": 1002.0, "bottom": 1006.0, "kh_reported": 450.0},
+        {"name": "DST_1", "top": 1015.0, "bottom": 1019.0},
+    ]
+    # Without sw_max: both perfs included, integrated along TVD
+    r_res = client.post(
+        "/workspace/projects/1/wells/W1/dst_kh_comparison",
+        json={
+            "use_net": True,
+            "use_tvd": True,
+            "phie_min": 0.05,
+            "vsh_max": 0.5,
+            "perforations": perfs,
+        },
+    ).json()
+    assert r_res["thickness_basis"] == "TVD"
+    assert r_res["results"][0]["kh_log"] == pytest.approx(1350.0 * cos30, rel=1e-4)
+
+    # With sw_max=0.5: wet Perf 2 excluded, only oil Perf 1 (450 * cos30) contributes
+    r_pay = client.post(
+        "/workspace/projects/1/wells/W1/dst_kh_comparison",
+        json={
+            "use_net": True,
+            "use_tvd": True,
+            "phie_min": 0.05,
+            "vsh_max": 0.5,
+            "sw_max": 0.5,
+            "sat_basis": "total",
+            "perforations": perfs,
+        },
+    ).json()
+    assert r_pay["thickness_basis"] == "TVD"
+    assert r_pay["results"][0]["kh_log"] == pytest.approx(450.0 * cos30, rel=1e-4)
+    assert r_pay["results"][0]["intervals"][0]["kh_share"] == pytest.approx(1.0)
+    assert r_pay["results"][0]["intervals"][1]["kh_share"] == pytest.approx(0.0)

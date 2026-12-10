@@ -135,6 +135,7 @@
 		top: number;
 		bottom: number;
 		gross_thickness: number;
+		gross_thickness_md?: number;
 		net_thickness: number | null;
 		kh_log: number | null;
 		kh_log_gross: number | null;
@@ -149,12 +150,15 @@
 		interval_count?: number;
 		is_commingled?: boolean;
 		envelope_thickness?: number;
+		thickness_basis?: 'TVD' | 'MD';
+		tvd_md_ratio?: number | null;
 		intervals?: DstSubInterval[];
 		kh_dst: number | null;
 		kh_source: 'REPORTED' | 'K_X_H' | 'ESTIMATED' | null;
 		kh_log: number | null;
 		basis: 'NET' | 'GROSS';
 		gross_thickness: number;
+		gross_thickness_md?: number;
 		net_thickness: number | null;
 		ntg: number | null;
 		ratio: number | null;
@@ -165,15 +169,24 @@
 	}
 
 	let dstUseNet = $state(true);
+	let dstUseTvd = $state(true);
 	let dstPhieMin = $state(0.05);
 	let dstVshMax = $state(0.5);
+	let dstUseSw = $state(false);
+	let dstSwMax = $state(0.5);
 	let dstRows = $state<DstKhRow[]>([]);
 	let dstBasis = $state<string>('');
+	let dstThicknessBasis = $state<string>('');
 	let dstLoading = $state(false);
 	let dstError = $state<string | null>(null);
 	let dstSelected = $state<Record<string, boolean>>({});
 	let dstExpanded = $state<Record<string, boolean>>({});
 	let dstMessage = $state<string | null>(null);
+
+	let hasSwCurve = $derived.by(() => {
+		const swCurves = [wellData.curves['SWT'], wellData.curves['SWE'], wellData.curves['SW']];
+		return swCurves.some((arr) => Array.isArray(arr) && arr.some((v) => Number.isFinite(v)));
+	});
 
 	let hasDstData = $derived(
 		wellData.perforations.some((p) =>
@@ -198,6 +211,7 @@
 			const apply = save ? Object.keys(dstSelected).filter((n) => dstSelected[n]) : [];
 			const res = await postJson<{
 				basis: string;
+				thickness_basis?: string;
 				results: DstKhRow[];
 				applied: string[];
 				saved_rows: number;
@@ -205,8 +219,11 @@
 				`/quick_pp/workspace/projects/${encodeURIComponent(String(workbench.projectId))}/wells/${encodeURIComponent(workbench.wellId)}/dst_kh_comparison`,
 				{
 					use_net: dstUseNet,
+					use_tvd: dstUseTvd,
 					phie_min: dstPhieMin,
 					vsh_max: dstVshMax,
+					sw_max: dstUseNet && dstUseSw && hasSwCurve ? dstSwMax : null,
+					sat_basis: projectData.poroSatBasis,
 					perforations: wellData.perforations,
 					apply_names: apply,
 					save
@@ -214,6 +231,7 @@
 			);
 			dstRows = res.results ?? [];
 			dstBasis = res.basis ?? '';
+			dstThicknessBasis = res.thickness_basis ?? '';
 			if (save) {
 				dstMessage = res.applied.length
 					? `PERM_DST saved (${res.applied.join(', ')}); PERM unchanged`
@@ -467,13 +485,37 @@
 				</p>
 			{/if}
 			<label class="flex items-center justify-between gap-2 py-0.5 text-xs font-medium text-[var(--text-primary)]">
-				<span>Net samples only (PHIE ≥ cutoff, VSH ≤ cutoff)</span>
+				<span>Net samples only ({basisContract.phi} ≥ cutoff, VSH ≤ cutoff)</span>
 				<input type="checkbox" bind:checked={dstUseNet} class="h-3.5 w-3.5" />
 			</label>
 			{#if dstUseNet}
-				<NumericScrubber label="PHIE min" bind:value={dstPhieMin} min={0} max={0.4} step={0.01} decimals={2} />
+				<NumericScrubber label="{basisContract.phi} min" bind:value={dstPhieMin} min={0} max={0.4} step={0.01} decimals={2} />
 				<NumericScrubber label="VSH max" bind:value={dstVshMax} min={0.05} max={1} step={0.05} decimals={2} />
+				<label
+					class="flex items-center justify-between gap-2 py-0.5 text-[11px] font-medium {hasSwCurve ? 'text-[var(--text-primary)]' : 'text-[var(--text-muted)]'}"
+					title={hasSwCurve
+						? `Restrict net samples to ${basisContract.sw} ≤ cutoff (net pay)`
+						: 'Run Saturation first to enable Sw cutoff'}
+				>
+					<span>Apply {basisContract.sw} max cutoff (net pay)</span>
+					<input
+						type="checkbox"
+						bind:checked={dstUseSw}
+						disabled={!hasSwCurve}
+						class="h-3.5 w-3.5 disabled:cursor-not-allowed"
+					/>
+				</label>
+				{#if dstUseSw && hasSwCurve}
+					<NumericScrubber label="{basisContract.sw} max" bind:value={dstSwMax} min={0.05} max={1} step={0.05} decimals={2} />
+				{/if}
 			{/if}
+			<label
+				class="flex items-center justify-between gap-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]"
+				title="Use true vertical thickness (TVD/TVDSS) from directional survey when available; falls back to MD for vertical wells or missing surveys"
+			>
+				<span>Integrate along TVD (when survey exists)</span>
+				<input type="checkbox" bind:checked={dstUseTvd} class="h-3.5 w-3.5" />
+			</label>
 			<button
 				type="button"
 				disabled={dstLoading || !hasDstData}
@@ -540,7 +582,14 @@
 										</div>
 										<div class="mono-num text-[var(--text-muted)]">
 											{fmtDepth(row.top)}–{fmtDepth(row.bottom)} {depthDisplay.unit}
-											{#if isCommingled}
+											{#if row.thickness_basis === 'TVD' && row.tvd_md_ratio !== null && row.tvd_md_ratio !== undefined && row.tvd_md_ratio < 0.995}
+												<span
+													class="text-blue-700/90"
+													title={`True vertical perforated thickness (${fmtDepth(row.gross_thickness)} ${depthDisplay.unit} TVT vs ${fmtDepth(row.gross_thickness_md)} ${depthDisplay.unit} MD, cos θ = ${fmtNum(row.tvd_md_ratio, 2)})`}
+												>
+													· {fmtDepth(row.gross_thickness)} {depthDisplay.unit} TVT ({fmtDepth(row.gross_thickness_md)} MD)
+												</span>
+											{:else if isCommingled}
 												<span class="text-blue-700/90">
 													· {fmtDepth(row.gross_thickness)} {depthDisplay.unit} perf
 												</span>
@@ -597,7 +646,7 @@
 					</table>
 				</div>
 				<p class="mt-1 text-[9.5px] text-[var(--text-muted)]">
-					kh in {khUnitLabel(depthDisplay.unit)}, {dstBasis.toLowerCase()} basis. Rows sharing a Name are summed over the union of perforated intervals. Ratio = kh DST / kh log. * = screening estimate (skin and re assumed).
+					kh in {khUnitLabel(depthDisplay.unit)}, {dstBasis.toLowerCase()} basis{dstThicknessBasis ? `, ${dstThicknessBasis} thickness` : ''}. Rows sharing a Name are summed over the union of perforated intervals. Ratio = kh DST / kh log. * = screening estimate (skin and re assumed).
 				</p>
 				<button
 					type="button"

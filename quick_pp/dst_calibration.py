@@ -143,14 +143,50 @@ def _median_depth_step(depth: np.ndarray) -> float:
     return float(np.median(steps)) if steps.size else 0.0
 
 
+def _build_tvd_profile(
+    depth: np.ndarray,
+    tvd: Optional[np.ndarray],
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Return strictly increasing ``(d_unique, tvd_unique, cos_inc)`` or None if TVD is unusable."""
+    if tvd is None:
+        return None
+    tvd_arr = np.asarray(tvd, dtype=float)
+    if tvd_arr.shape != depth.shape:
+        return None
+    ok = np.isfinite(depth) & np.isfinite(tvd_arr)
+    if int(ok.sum()) < 2:
+        return None
+    order = np.argsort(depth[ok], kind="mergesort")
+    d_ok = depth[ok][order]
+    z_ok = tvd_arr[ok][order]
+    d_u, uniq_idx = np.unique(d_ok, return_index=True)
+    if d_u.size < 2:
+        return None
+    z_u = z_ok[uniq_idx]
+    cos_inc = np.clip(np.abs(np.gradient(z_u, d_u)), 0.0, 1.0)
+    return d_u, z_u, cos_inc
+
+
+def _interval_tvt(
+    top: float,
+    bottom: float,
+    tvd_profile: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]],
+) -> float:
+    if tvd_profile is None:
+        return bottom - top
+    d_u, z_u, _ = tvd_profile
+    return float(abs(np.interp(bottom, d_u, z_u) - np.interp(top, d_u, z_u)))
+
+
 def interval_kh_log(
     depth: np.ndarray,
     perm: np.ndarray,
     top: float,
     bottom: float,
     net_mask: Optional[np.ndarray] = None,
+    tvd: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
-    """Sum k*dz (mD.m) over [top, bottom]; thickness uses the median depth step per sample.
+    """Sum k*dz (mD.m) over [top, bottom] using TVD step when ``tvd`` is provided (else MD).
 
     Arithmetic sum is the correct average for flow parallel to bedding.
     """
@@ -161,11 +197,29 @@ def interval_kh_log(
     step = _median_depth_step(depth)
     valid = in_zone & np.isfinite(perm) & (perm >= 0)
     gross_samples = int(valid.sum())
+
+    tvd_profile = _build_tvd_profile(depth, tvd)
+    use_tvd = False
+    dz = np.full(len(depth), step, dtype=float)
+    if tvd_profile is not None and gross_samples > 0:
+        d_u, _, cos_inc = tvd_profile
+        tvd_arr = np.asarray(tvd, dtype=float)
+        md_span = b - t
+        tvt_span = _interval_tvt(t, b, tvd_profile)
+        if np.isfinite(tvd_arr[valid]).all() and (
+            md_span <= 0 or (tvt_span / md_span) > 0.05
+        ):
+            dz = step * np.interp(depth, d_u, cos_inc)
+            use_tvd = True
+
     result: Dict[str, Any] = {
         "step": step,
+        "thickness_basis": "TVD" if use_tvd else "MD",
         "gross_samples": gross_samples,
-        "gross_thickness": gross_samples * step,
-        "kh_log_gross": float(perm[valid].sum() * step) if gross_samples else None,
+        "gross_thickness": float(dz[valid].sum()) if gross_samples else 0.0,
+        "kh_log_gross": float(np.sum(perm[valid] * dz[valid]))
+        if gross_samples
+        else None,
         "net_samples": 0,
         "net_thickness": 0.0,
         "kh_log_net": None,
@@ -174,8 +228,10 @@ def interval_kh_log(
         net_valid = valid & np.asarray(net_mask, dtype=bool)
         n = int(net_valid.sum())
         result["net_samples"] = n
-        result["net_thickness"] = n * step
-        result["kh_log_net"] = float(perm[net_valid].sum() * step) if n else None
+        result["net_thickness"] = float(dz[net_valid].sum()) if n else 0.0
+        result["kh_log_net"] = (
+            float(np.sum(perm[net_valid] * dz[net_valid])) if n else None
+        )
     return result
 
 
@@ -184,12 +240,15 @@ def intervals_kh_log(
     perm: np.ndarray,
     intervals: Sequence[Tuple[float, float]],
     net_mask: Optional[np.ndarray] = None,
+    tvd: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Sum k*dz (mD.m) across the union of one or more perforated intervals.
 
     Uses a boolean union mask so overlapping perforation rows never double-count
     depth samples, and excludes unperforated interbeds between selective perfs.
-    Also returns a per-interval breakdown in depth order.
+    When ``tvd`` is provided and valid across the perforated intervals (and not a
+    strictly horizontal well), integrates using per-sample TVD thickness ``dz_tvd``;
+    otherwise uses MD step. Also returns a per-interval breakdown in depth order.
     """
     depth = np.asarray(depth, dtype=float)
     perm = np.asarray(perm, dtype=float)
@@ -201,19 +260,50 @@ def intervals_kh_log(
     finite_depth = np.isfinite(depth)
     valid_perm = np.isfinite(perm) & (perm >= 0)
     in_union = np.zeros(len(depth), dtype=bool)
-    sub_intervals: List[Dict[str, Any]] = []
+    for t, b in norm_intervals:
+        in_union |= finite_depth & (depth >= t) & (depth <= b)
 
+    valid = in_union & valid_perm
+    gross_samples = int(valid.sum())
+    perforated_thickness_md = float(sum(b - t for t, b in merged))
+
+    tvd_profile = _build_tvd_profile(depth, tvd)
+    use_tvd = False
+    horizontal_fallback = False
+    dz = np.full(len(depth), step, dtype=float)
+    perforated_thickness = perforated_thickness_md
+
+    if tvd_profile is not None and gross_samples > 0:
+        d_u, _, cos_inc = tvd_profile
+        tvd_arr = np.asarray(tvd, dtype=float)
+        if np.isfinite(tvd_arr[valid]).all():
+            perforated_tvt = float(
+                sum(_interval_tvt(t, b, tvd_profile) for t, b in merged)
+            )
+            if (
+                perforated_thickness_md <= 0
+                or (perforated_tvt / perforated_thickness_md) > 0.05
+            ):
+                dz = step * np.interp(depth, d_u, cos_inc)
+                perforated_thickness = perforated_tvt
+                use_tvd = True
+            else:
+                horizontal_fallback = True
+
+    sub_intervals: List[Dict[str, Any]] = []
     for t, b in norm_intervals:
         in_sub = finite_depth & (depth >= t) & (depth <= b)
-        in_union |= in_sub
         sub_valid = in_sub & valid_perm
         sub_gross_n = int(sub_valid.sum())
+        sub_md = b - t
+        sub_thick = _interval_tvt(t, b, tvd_profile) if use_tvd else sub_md
         sub_entry: Dict[str, Any] = {
             "top": t,
             "bottom": b,
-            "gross_thickness": b - t,
+            "gross_thickness": sub_thick,
+            "gross_thickness_md": sub_md,
             "gross_samples": sub_gross_n,
-            "kh_log_gross": float(perm[sub_valid].sum() * step)
+            "kh_log_gross": float(np.sum(perm[sub_valid] * dz[sub_valid]))
             if sub_gross_n
             else None,
             "net_samples": 0,
@@ -224,19 +314,23 @@ def intervals_kh_log(
             sub_net = sub_valid & net_bool
             sn = int(sub_net.sum())
             sub_entry["net_samples"] = sn
-            sub_entry["net_thickness"] = sn * step
-            sub_entry["kh_log_net"] = float(perm[sub_net].sum() * step) if sn else None
+            sub_entry["net_thickness"] = float(dz[sub_net].sum()) if sn else 0.0
+            sub_entry["kh_log_net"] = (
+                float(np.sum(perm[sub_net] * dz[sub_net])) if sn else None
+            )
         sub_intervals.append(sub_entry)
 
-    valid = in_union & valid_perm
-    gross_samples = int(valid.sum())
-    perforated_thickness = float(sum(b - t for t, b in merged))
     result: Dict[str, Any] = {
         "step": step,
+        "thickness_basis": "TVD" if use_tvd else "MD",
+        "horizontal_fallback": horizontal_fallback,
         "gross_samples": gross_samples,
-        "gross_thickness": gross_samples * step,
+        "gross_thickness": float(dz[valid].sum()) if gross_samples else 0.0,
         "perforated_thickness": perforated_thickness,
-        "kh_log_gross": float(perm[valid].sum() * step) if gross_samples else None,
+        "perforated_thickness_md": perforated_thickness_md,
+        "kh_log_gross": float(np.sum(perm[valid] * dz[valid]))
+        if gross_samples
+        else None,
         "net_samples": 0,
         "net_thickness": 0.0,
         "kh_log_net": None,
@@ -247,8 +341,10 @@ def intervals_kh_log(
         net_valid = valid & net_bool
         n = int(net_valid.sum())
         result["net_samples"] = n
-        result["net_thickness"] = n * step
-        result["kh_log_net"] = float(perm[net_valid].sum() * step) if n else None
+        result["net_thickness"] = float(dz[net_valid].sum()) if n else 0.0
+        result["kh_log_net"] = (
+            float(np.sum(perm[net_valid] * dz[net_valid])) if n else None
+        )
     return result
 
 
@@ -344,6 +440,7 @@ def compare_test_group(
     net_mask: Optional[np.ndarray],
     use_net: bool = True,
     min_samples: int = 3,
+    tvd: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Compare one logical DST (single interval or commingled selective perfs) to log kh."""
     if not group_rows:
@@ -363,7 +460,7 @@ def compare_test_group(
     test_name = _clean_text(sorted_rows[0].get("name")) or sorted_rows[0].get("name")
 
     dst = resolve_dst_kh(merged_fields)
-    log = intervals_kh_log(depth, perm, iv_pairs, net_mask)
+    log = intervals_kh_log(depth, perm, iv_pairs, net_mask, tvd=tvd)
 
     warnings: List[str] = []
     if conflicts:
@@ -373,6 +470,10 @@ def compare_test_group(
         )
     if log["had_overlap"]:
         warnings.append("Overlapping perforation intervals were deduplicated in kh sum")
+    if log.get("horizontal_fallback"):
+        warnings.append(
+            "Horizontal interval (TVT/MD <= 0.05); using MD length instead of TVD"
+        )
 
     quality = str(merged_fields.get("test_quality") or "VALID").strip().upper()
     if quality in EXCLUDED_QUALITIES:
@@ -410,7 +511,9 @@ def compare_test_group(
             )
 
     gross_t = float(log["perforated_thickness"])
+    gross_t_md = float(log["perforated_thickness_md"])
     net_t = log["net_thickness"] if net_mask is not None else None
+    tvd_md_ratio = (gross_t / gross_t_md) if gross_t_md > 0 else None
 
     intervals_out: List[Dict[str, Any]] = []
     for sub in log["sub_intervals"]:
@@ -426,6 +529,7 @@ def compare_test_group(
                 "top": sub["top"],
                 "bottom": sub["bottom"],
                 "gross_thickness": sub["gross_thickness"],
+                "gross_thickness_md": sub["gross_thickness_md"],
                 "net_thickness": sub["net_thickness"],
                 "kh_log": sub_kh,
                 "kh_log_gross": sub["kh_log_gross"],
@@ -441,6 +545,8 @@ def compare_test_group(
         "interval_count": len(iv_pairs),
         "is_commingled": len(iv_pairs) > 1,
         "envelope_thickness": env_bottom - env_top,
+        "thickness_basis": log["thickness_basis"],
+        "tvd_md_ratio": tvd_md_ratio,
         "intervals": intervals_out,
         "test_type": merged_fields.get("test_type"),
         "test_date": merged_fields.get("test_date"),
@@ -453,6 +559,7 @@ def compare_test_group(
         "kh_log_net": log["kh_log_net"],
         "basis": basis,
         "gross_thickness": gross_t,
+        "gross_thickness_md": gross_t_md,
         "net_thickness": net_t,
         "ntg": (net_t / gross_t) if (net_t is not None and gross_t > 0) else None,
         "ratio": ratio,
@@ -474,6 +581,7 @@ def compare_test(
     net_mask: Optional[np.ndarray],
     use_net: bool = True,
     min_samples: int = 3,
+    tvd: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Compare one DST/perf row to the log kh over its interval."""
     return compare_test_group(
@@ -483,6 +591,7 @@ def compare_test(
         net_mask,
         use_net=use_net,
         min_samples=min_samples,
+        tvd=tvd,
     )
 
 
@@ -494,6 +603,7 @@ def compare_tests(
     use_net: bool = True,
     min_samples: int = 3,
     require_dst_data: bool = True,
+    tvd: Optional[np.ndarray] = None,
 ) -> List[Dict[str, Any]]:
     """Group selective-perf rows sharing a test name and compare each DST to log kh."""
     groups = group_perf_tests(perfs, require_dst_data=require_dst_data)
@@ -505,6 +615,7 @@ def compare_tests(
             net_mask,
             use_net=use_net,
             min_samples=min_samples,
+            tvd=tvd,
         )
         for grp in groups
     ]
@@ -515,8 +626,10 @@ def build_net_mask(
     phie_min: Optional[float],
     vsh_max: Optional[float],
     sw_max: Optional[float],
+    phi_cols: Sequence[str] = ("PHIE", "PHIT"),
+    sw_cols: Sequence[str] = ("SWT", "SWE", "SW"),
 ) -> Optional[np.ndarray]:
-    """Net flag from available PHIE/PHIT, VSHALE/VCLAY and SWT curves; None if no cutoff is applicable."""
+    """Net flag from available porosity, Vshale and Sw curves; None if no cutoff is applicable."""
     mask = np.ones(len(df), dtype=bool)
     used = False
 
@@ -529,7 +642,7 @@ def build_net_mask(
         return None
 
     if phie_min is not None:
-        phi = col("PHIE", "PHIT")
+        phi = col(*phi_cols)
         if phi is not None:
             mask &= np.isfinite(phi) & (phi >= phie_min)
             used = True
@@ -539,7 +652,7 @@ def build_net_mask(
             mask &= np.isfinite(vsh) & (vsh <= vsh_max)
             used = True
     if sw_max is not None:
-        sw = col("SWT", "SW")
+        sw = col(*sw_cols)
         if sw is not None:
             mask &= np.isfinite(sw) & (sw <= sw_max)
             used = True
