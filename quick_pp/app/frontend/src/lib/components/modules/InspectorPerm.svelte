@@ -6,6 +6,8 @@
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { depthFromMeters, khFromMdMeters, khUnitLabel } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
 	import { calculateMethodComparison } from '$lib/utils/methodComparison';
@@ -129,10 +131,25 @@
 	}
 
 	// --- DST / well-test kh comparison (read-only unless a PERM_DST curve is saved) ---
+	interface DstSubInterval {
+		top: number;
+		bottom: number;
+		gross_thickness: number;
+		net_thickness: number | null;
+		kh_log: number | null;
+		kh_log_gross: number | null;
+		kh_log_net: number | null;
+		kh_share: number | null;
+	}
+
 	interface DstKhRow {
 		name: string;
 		top: number;
 		bottom: number;
+		interval_count?: number;
+		is_commingled?: boolean;
+		envelope_thickness?: number;
+		intervals?: DstSubInterval[];
 		kh_dst: number | null;
 		kh_source: 'REPORTED' | 'K_X_H' | 'ESTIMATED' | null;
 		kh_log: number | null;
@@ -155,6 +172,7 @@
 	let dstLoading = $state(false);
 	let dstError = $state<string | null>(null);
 	let dstSelected = $state<Record<string, boolean>>({});
+	let dstExpanded = $state<Record<string, boolean>>({});
 	let dstMessage = $state<string | null>(null);
 
 	let hasDstData = $derived(
@@ -209,7 +227,24 @@
 	}
 
 	function fmtKh(v: number | null | undefined): string {
-		return v === null || v === undefined || !Number.isFinite(v) ? '–' : fmtNum(v, 1);
+		return v === null || v === undefined || !Number.isFinite(v)
+			? '–'
+			: fmtNum(khFromMdMeters(v, depthDisplay.unit), 1);
+	}
+
+	function fmtDepth(v: number | null | undefined): string {
+		return v === null || v === undefined || !Number.isFinite(v)
+			? '–'
+			: fmtNum(depthFromMeters(v, depthDisplay.unit), 1);
+	}
+
+	function dstRowKey(row: DstKhRow): string {
+		return `${row.name}::${row.top}`;
+	}
+
+	function toggleDstExpand(row: DstKhRow) {
+		const k = dstRowKey(row);
+		dstExpanded[k] = !dstExpanded[k];
 	}
 </script>
 
@@ -457,27 +492,59 @@
 							<tr class="text-left text-[var(--text-muted)]">
 								<th class="px-1 py-0.5">Apply</th>
 								<th class="px-1 py-0.5">Test</th>
-								<th class="px-1 py-0.5 text-right">kh DST</th>
-								<th class="px-1 py-0.5 text-right">kh log</th>
+								<th class="px-1 py-0.5 text-right">kh DST [{khUnitLabel(depthDisplay.unit)}]</th>
+								<th class="px-1 py-0.5 text-right">kh log [{khUnitLabel(depthDisplay.unit)}]</th>
 								<th class="px-1 py-0.5 text-right">Ratio</th>
 								<th class="px-1 py-0.5 text-right">NTG</th>
 							</tr>
 						</thead>
 						<tbody>
-							{#each dstRows as row (row.name + row.top)}
+							{#each dstRows as row (dstRowKey(row))}
+								{@const isCommingled = Boolean(row.is_commingled && (row.intervals?.length ?? 0) > 1)}
+								{@const isExpanded = Boolean(dstExpanded[dstRowKey(row)])}
 								<tr class="border-t border-[var(--border-hairline)] align-top">
 									<td class="px-1 py-0.5">
 										<input
 											type="checkbox"
 											disabled={!row.usable}
 											bind:checked={dstSelected[row.name]}
-											title={row.usable ? 'Apply multiplier to PERM_DST inside this interval' : 'Not usable for calibration'}
+											title={row.usable
+												? isCommingled
+													? `Apply multiplier to PERM_DST across all ${row.interval_count} perforated intervals only (unperforated gaps untouched)`
+													: 'Apply multiplier to PERM_DST inside this interval'
+												: 'Not usable for calibration'}
 										/>
 									</td>
 									<td class="px-1 py-0.5">
-										<div class="font-semibold">{row.name}</div>
+										<div class="flex items-center gap-1 font-semibold">
+											{#if isCommingled}
+												<button
+													type="button"
+													onclick={() => toggleDstExpand(row)}
+													class="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-2xs text-[9px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+													title={isExpanded ? 'Hide selective perforation breakdown' : 'Show selective perforation breakdown'}
+													aria-label={isExpanded ? 'Collapse intervals' : 'Expand intervals'}
+												>
+													{isExpanded ? '▾' : '▸'}
+												</button>
+											{/if}
+											<span>{row.name}</span>
+											{#if isCommingled}
+												<span
+													class="rounded-2xs bg-blue-100 px-1 py-0 text-[8.5px] font-semibold text-blue-800"
+													title={`Commingled DST across ${row.interval_count} selective perf intervals`}
+												>
+													{row.interval_count} perfs
+												</span>
+											{/if}
+										</div>
 										<div class="mono-num text-[var(--text-muted)]">
-											{fmtNum(row.top, 1)}–{fmtNum(row.bottom, 1)} m
+											{fmtDepth(row.top)}–{fmtDepth(row.bottom)} {depthDisplay.unit}
+											{#if isCommingled}
+												<span class="text-blue-700/90">
+													· {fmtDepth(row.gross_thickness)} {depthDisplay.unit} perf
+												</span>
+											{/if}
 										</div>
 									</td>
 									<td class="mono-num px-1 py-0.5 text-right" title={row.kh_source ? KH_SOURCE_LABEL[row.kh_source] : ''}>
@@ -492,6 +559,33 @@
 										{row.ntg === null ? '–' : fmtNum(row.ntg, 2)}
 									</td>
 								</tr>
+								{#if isCommingled && isExpanded && row.intervals}
+									<tr class="bg-[var(--bg-app)]">
+										<td></td>
+										<td colspan="5" class="px-1 py-1">
+											<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-1">
+												<div class="mb-0.5 flex items-center justify-between text-[9px] font-semibold text-[var(--text-muted)]">
+													<span>Selective perforation breakdown ({row.basis.toLowerCase()} kh, {khUnitLabel(depthDisplay.unit)})</span>
+													<span>Share</span>
+												</div>
+												{#each row.intervals as iv (iv.top + '-' + iv.bottom)}
+													<div class="mono-num flex items-center justify-between gap-2 border-t border-[var(--border-hairline)]/60 py-0.5 text-[9.5px]">
+														<span class="text-[var(--text-secondary)]">
+															{fmtDepth(iv.top)}–{fmtDepth(iv.bottom)} {depthDisplay.unit}
+															<span class="text-[var(--text-muted)]">({fmtDepth(iv.gross_thickness)})</span>
+														</span>
+														<span class="flex items-center gap-2">
+															<span class="text-[var(--text-primary)]">{fmtKh(iv.kh_log)}</span>
+															<span class="w-8 text-right font-semibold text-blue-700">
+																{iv.kh_share === null ? '–' : `${Math.round(iv.kh_share * 100)}%`}
+															</span>
+														</span>
+													</div>
+												{/each}
+											</div>
+										</td>
+									</tr>
+								{/if}
 								{#if row.warnings.length}
 									<tr>
 										<td></td>
@@ -503,13 +597,13 @@
 					</table>
 				</div>
 				<p class="mt-1 text-[9.5px] text-[var(--text-muted)]">
-					kh in mD·m, {dstBasis.toLowerCase()} basis. Ratio = kh DST / kh log. * = screening estimate (skin and re assumed).
+					kh in {khUnitLabel(depthDisplay.unit)}, {dstBasis.toLowerCase()} basis. Rows sharing a Name are summed over the union of perforated intervals. Ratio = kh DST / kh log. * = screening estimate (skin and re assumed).
 				</p>
 				<button
 					type="button"
 					disabled={dstLoading || !Object.values(dstSelected).some(Boolean)}
 					onclick={() => runDstComparison(true)}
-					title="Writes PERM_DST (PERM × ratio inside selected test intervals). PERM is not changed."
+					title="Writes PERM_DST (PERM × ratio inside selected perforated intervals only; unperforated gaps and PERM are untouched)."
 					class="mt-1 h-7 w-full rounded-sm border border-blue-200 bg-blue-50/80 px-3 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-45"
 				>
 					Save PERM_DST for selected

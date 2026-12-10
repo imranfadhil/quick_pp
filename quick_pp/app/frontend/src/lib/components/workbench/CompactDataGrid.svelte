@@ -2,7 +2,13 @@
 	import { fmtNum, parseClipboardTsv, toTsv } from '$lib/utils/formatters';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
-	import { depthFromMeters, depthToMeters, type DepthUnit } from '$lib/utils/depthUnits';
+	import {
+		depthFromMeters,
+		depthToMeters,
+		displayUnitLabel,
+		isDepthScaledUnit,
+		type DepthUnit
+	} from '$lib/utils/depthUnits';
 
 	export interface GridColumn {
 		key: string;
@@ -15,6 +21,16 @@
 		width?: string;
 	}
 
+	export interface GridCellMeta {
+		text?: string;
+		badge?: string;
+		badgeTitle?: string;
+		muted?: boolean;
+		warning?: boolean;
+		title?: string;
+		editValue?: string | number | null;
+	}
+
 	interface Props {
 		columns: GridColumn[];
 		rows: Record<string, any>[];
@@ -22,6 +38,7 @@
 		stickyKey?: string;
 		editable?: boolean;
 		emptyMessage?: string;
+		cellMeta?: (row: Record<string, any>, col: GridColumn, rowIndex: number) => GridCellMeta | null;
 		onrowclick?: (row: Record<string, any>, index: number) => void;
 		oncellchange?: (rowIndex: number, key: string, newValue: any) => void;
 		onpasteRows?: (pastedRows: Record<string, any>[]) => void;
@@ -36,6 +53,7 @@
 		stickyKey,
 		editable = false,
 		emptyMessage = 'No records available.',
+		cellMeta,
 		onrowclick,
 		oncellchange,
 		onpasteRows,
@@ -168,10 +186,11 @@
 		if (!editable && !col.editable) return;
 		if (col.boolean) return;
 		editingCell = { row: rowIdx, key: col.key };
-		const cur = rows[rowIdx]?.[col.key];
+		const meta = rows[rowIdx] ? cellMeta?.(rows[rowIdx], col, rowIdx) : null;
+		const cur = meta && meta.editValue !== undefined ? meta.editValue : rows[rowIdx]?.[col.key];
 		editDepthUnit = depthDisplay.unit;
 		editDraft = cur === null || cur === undefined ? '' : String(
-			col.unit === 'm' && Number.isFinite(Number(cur))
+			isDepthScaledUnit(col.unit) && Number.isFinite(Number(cur))
 				? depthFromMeters(Number(cur), editDepthUnit) : cur
 		);
 	}
@@ -180,7 +199,7 @@
 		if (!editingCell) return;
 		const parsed = col.numeric ? parseFloat(editDraft) : editDraft.trim();
 		const finalVal = col.numeric
-			? (Number.isNaN(parsed as number) ? null : col.unit === 'm' ? depthToMeters(parsed as number, editDepthUnit) : parsed)
+			? (Number.isNaN(parsed as number) ? null : isDepthScaledUnit(col.unit) ? depthToMeters(parsed as number, editDepthUnit) : parsed)
 			: parsed;
 		if (rows[rowIdx]) {
 			rows[rowIdx] = { ...rows[rowIdx], [col.key]: finalVal };
@@ -221,7 +240,7 @@
 			const out = { ...row };
 			for (const col of columns) {
 				const value = row[col.key];
-				if (col.unit === 'm' && value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value))) {
+				if (isDepthScaledUnit(col.unit) && value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value))) {
 					out[col.key] = depthFromMeters(Number(value), depthDisplay.unit);
 				}
 			}
@@ -262,7 +281,7 @@
 				} else if (col.numeric) {
 					const n = parseFloat(cellVal);
 					obj[col.key] = Number.isFinite(n)
-						? (col.unit === 'm' ? depthToMeters(n, depthDisplay.unit) : n)
+						? (isDepthScaledUnit(col.unit) ? depthToMeters(n, depthDisplay.unit) : n)
 						: null;
 				} else {
 					obj[col.key] = cellVal;
@@ -387,7 +406,7 @@
 							<span>{col.label}</span>
 							{#if col.unit}
 								<span class="mono-num ml-1 text-[10px] font-normal text-[var(--text-muted)]">
-									[{col.unit === 'm' ? depthDisplay.unit : col.unit}]
+									[{displayUnitLabel(col.unit, depthDisplay.unit)}]
 								</span>
 							{/if}
 						</th>
@@ -439,15 +458,21 @@
 									!canDelete}
 								{@const isEditing =
 									editingCell?.row === rIdx && editingCell?.key === col.key}
+								{@const meta = cellMeta?.(row, col, rIdx) ?? null}
 								<td
 									ondblclick={() => startEdit(rIdx, col)}
+									title={meta?.title}
 									class="h-7 px-2 py-0.5 whitespace-nowrap border-r border-[var(--border-hairline)] last:border-r-0 {col.boolean
 										? 'text-center'
 										: col.numeric
 											? 'mono-num text-right'
 											: 'text-left font-medium'} {isSticky
 										? 'sticky left-0 z-10 bg-[var(--bg-surface)]'
-										: ''}"
+										: ''} {meta?.warning
+										? 'bg-amber-50/80 text-amber-900'
+										: meta?.muted
+											? 'text-[var(--text-muted)] italic'
+											: ''}"
 								>
 									{#if col.boolean}
 										<input
@@ -479,10 +504,20 @@
 											}}
 											class="mono-num h-5 w-full rounded-sm border border-[var(--border-focus)] bg-white px-1 py-0 text-xs focus:outline-none"
 										/>
+									{:else if meta?.text !== undefined}
+										<span>{meta.text}</span>
 									{:else if col.numeric}
-										{fmtNum(col.unit === 'm' && row[col.key] !== null && row[col.key] !== undefined && row[col.key] !== '' ? depthFromMeters(Number(row[col.key]), depthDisplay.unit) : row[col.key], col.decimals ?? 3)}
+										{fmtNum(isDepthScaledUnit(col.unit) && row[col.key] !== null && row[col.key] !== undefined && row[col.key] !== '' ? depthFromMeters(Number(row[col.key]), depthDisplay.unit) : row[col.key], col.decimals ?? 3)}
 									{:else}
-										{row[col.key] ?? '—'}
+										<span>{row[col.key] ?? '—'}</span>
+									{/if}
+									{#if !isEditing && meta?.badge}
+										<span
+											title={meta.badgeTitle}
+											class="ml-1 inline-flex items-center rounded-2xs bg-blue-100/80 px-1 py-0 text-[9px] font-semibold not-italic text-blue-800"
+										>
+											{meta.badge}
+										</span>
 									{/if}
 								</td>
 							{/each}

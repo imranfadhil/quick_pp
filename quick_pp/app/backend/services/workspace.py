@@ -87,7 +87,7 @@ from quick_pp.core_analysis import (
 )
 from quick_pp.database import models as db_models
 from quick_pp.database import objects as db_objects
-from quick_pp.dst_calibration import build_net_mask, compare_test
+from quick_pp.dst_calibration import build_net_mask, compare_tests
 from quick_pp.fluid_type import (
     brine_density,
     estimate_fluid_properties,
@@ -11994,50 +11994,47 @@ def workspace_dst_kh_comparison(
                 perf_rows = well_obj.get_perforations().to_dict(orient="records")
 
         test_fields = [c[0] for c in db_models.PERFORATION_TEST_COLUMNS]
-        data_fields = [
-            f
-            for f in test_fields
-            if f not in ("test_type", "test_date", "test_quality", "fluid_type")
-        ]
-        tests = []
+        text_field_set = {c[0] for c in db_models.PERFORATION_TEST_COLUMNS if c[2]}
+        clean_perfs = []
         for p in perf_rows or []:
             if not isinstance(p, dict):
                 continue
-            if _clean_perf_test_value(p.get("top"), False) is None:
+            top_val = _clean_perf_test_value(p.get("top"), False)
+            bot_val = _clean_perf_test_value(p.get("bottom"), False)
+            if top_val is None or bot_val is None:
                 continue
-            if _clean_perf_test_value(p.get("bottom"), False) is None:
-                continue
-            if all(
-                _clean_perf_test_value(p.get(f), False) is None for f in data_fields
-            ):
-                continue
-            tests.append(
+            clean_perfs.append(
                 {
                     **{
-                        f: _clean_perf_test_value(p.get(f), f in test_fields[:4])
+                        f: _clean_perf_test_value(p.get(f), f in text_field_set)
                         for f in test_fields
                     },
                     "name": str(p.get("name") or ""),
-                    "top": float(p["top"]),
-                    "bottom": float(p["bottom"]),
+                    "top": float(top_val),
+                    "bottom": float(bot_val),
                 }
             )
 
         depth = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
         perm = pd.to_numeric(df["PERM"], errors="coerce").to_numpy(dtype=float)
         net_mask = build_net_mask(df, req.phie_min, req.vsh_max, req.sw_max)
-        results = [
-            compare_test(t, depth, perm, net_mask, use_net=req.use_net) for t in tests
-        ]
+        results = compare_tests(clean_perfs, depth, perm, net_mask, use_net=req.use_net)
 
         saved_rows = 0
         applied: List[str] = []
         if req.save and req.apply_names:
-            wanted = {str(n) for n in req.apply_names}
+            wanted = {str(n).strip() for n in req.apply_names}
             perm_dst = perm.copy()
             for r in results:
-                if r["name"] in wanted and r["usable"]:
-                    zone = (depth >= r["top"]) & (depth <= r["bottom"])
+                r_name = str(r["name"] or "").strip()
+                if r_name in wanted and r["usable"]:
+                    zone = np.zeros(len(depth), dtype=bool)
+                    for iv in r.get("intervals") or [
+                        {"top": r["top"], "bottom": r["bottom"]}
+                    ]:
+                        zone |= (depth >= float(iv["top"])) & (
+                            depth <= float(iv["bottom"])
+                        )
                     perm_dst[zone] = perm_dst[zone] * float(r["multiplier"])
                     applied.append(r["name"])
             if applied:

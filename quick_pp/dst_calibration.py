@@ -4,12 +4,37 @@ Units (fixed): depth and thickness in m, permeability in mD, kh in mD.m,
 oil rate in stb/d, pressure in psi, viscosity in cP, FVF in rb/stb.
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
 M_PER_FT = 0.3048
+
+DST_TEXT_FIELDS: Tuple[str, ...] = (
+    "test_type",
+    "test_date",
+    "test_quality",
+    "fluid_type",
+)
+
+DST_NUM_FIELDS: Tuple[str, ...] = (
+    "q_oil",
+    "q_gas",
+    "q_water",
+    "pwf",
+    "p_avg",
+    "viscosity",
+    "fvf",
+    "rw",
+    "re",
+    "skin",
+    "kh_reported",
+    "k_reported",
+    "h_reported",
+)
+
+EXCLUDED_QUALITIES = frozenset({"EXCLUDED", "INVALID", "FAILED"})
 
 
 def _num(value: Any) -> Optional[float]:
@@ -19,6 +44,44 @@ def _num(value: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return v if np.isfinite(v) else None
+
+
+def _clean_text(value: Any) -> Optional[str]:
+    """Return a stripped non-empty string or None."""
+    if value is None:
+        return None
+    s = str(value).strip()
+    return s if s else None
+
+
+def _normalize_interval(top: float, bottom: float) -> Tuple[float, float]:
+    t, b = float(top), float(bottom)
+    return (b, t) if b < t else (t, b)
+
+
+def _merge_intervals(
+    intervals: Sequence[Tuple[float, float]],
+) -> Tuple[List[Tuple[float, float]], bool]:
+    """Sort and merge overlapping (top, bottom) intervals.
+
+    Returns ``(merged_intervals, had_overlap)`` where ``had_overlap`` is True when
+    any two intervals strictly overlap (``next_top < cur_bottom``).
+    """
+    norm = sorted(_normalize_interval(t, b) for t, b in intervals)
+    if not norm:
+        return [], False
+    merged: List[Tuple[float, float]] = [norm[0]]
+    had_overlap = False
+    for t, b in norm[1:]:
+        cur_t, cur_b = merged[-1]
+        if t < cur_b:
+            had_overlap = True
+            merged[-1] = (cur_t, max(cur_b, b))
+        elif t == cur_b:
+            merged[-1] = (cur_t, max(cur_b, b))
+        else:
+            merged.append((t, b))
+    return merged, had_overlap
 
 
 def estimate_kh_oil_pss(
@@ -73,6 +136,13 @@ def resolve_dst_kh(perf: Dict[str, Any]) -> Dict[str, Any]:
     return {"kh_dst": None, "kh_source": None}
 
 
+def _median_depth_step(depth: np.ndarray) -> float:
+    finite_depth = depth[np.isfinite(depth)]
+    steps = np.diff(finite_depth)
+    steps = steps[steps > 0]
+    return float(np.median(steps)) if steps.size else 0.0
+
+
 def interval_kh_log(
     depth: np.ndarray,
     perm: np.ndarray,
@@ -86,10 +156,9 @@ def interval_kh_log(
     """
     depth = np.asarray(depth, dtype=float)
     perm = np.asarray(perm, dtype=float)
-    in_zone = np.isfinite(depth) & (depth >= top) & (depth <= bottom)
-    steps = np.diff(depth[np.isfinite(depth)])
-    steps = steps[steps > 0]
-    step = float(np.median(steps)) if steps.size else 0.0
+    t, b = _normalize_interval(top, bottom)
+    in_zone = np.isfinite(depth) & (depth >= t) & (depth <= b)
+    step = _median_depth_step(depth)
     valid = in_zone & np.isfinite(perm) & (perm >= 0)
     gross_samples = int(valid.sum())
     result: Dict[str, Any] = {
@@ -110,24 +179,203 @@ def interval_kh_log(
     return result
 
 
-def compare_test(
-    perf: Dict[str, Any],
+def intervals_kh_log(
+    depth: np.ndarray,
+    perm: np.ndarray,
+    intervals: Sequence[Tuple[float, float]],
+    net_mask: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Sum k*dz (mD.m) across the union of one or more perforated intervals.
+
+    Uses a boolean union mask so overlapping perforation rows never double-count
+    depth samples, and excludes unperforated interbeds between selective perfs.
+    Also returns a per-interval breakdown in depth order.
+    """
+    depth = np.asarray(depth, dtype=float)
+    perm = np.asarray(perm, dtype=float)
+    norm_intervals = sorted(_normalize_interval(t, b) for t, b in intervals)
+    merged, had_overlap = _merge_intervals(norm_intervals)
+    step = _median_depth_step(depth)
+    net_bool = np.asarray(net_mask, dtype=bool) if net_mask is not None else None
+
+    finite_depth = np.isfinite(depth)
+    valid_perm = np.isfinite(perm) & (perm >= 0)
+    in_union = np.zeros(len(depth), dtype=bool)
+    sub_intervals: List[Dict[str, Any]] = []
+
+    for t, b in norm_intervals:
+        in_sub = finite_depth & (depth >= t) & (depth <= b)
+        in_union |= in_sub
+        sub_valid = in_sub & valid_perm
+        sub_gross_n = int(sub_valid.sum())
+        sub_entry: Dict[str, Any] = {
+            "top": t,
+            "bottom": b,
+            "gross_thickness": b - t,
+            "gross_samples": sub_gross_n,
+            "kh_log_gross": float(perm[sub_valid].sum() * step)
+            if sub_gross_n
+            else None,
+            "net_samples": 0,
+            "net_thickness": None,
+            "kh_log_net": None,
+        }
+        if net_bool is not None:
+            sub_net = sub_valid & net_bool
+            sn = int(sub_net.sum())
+            sub_entry["net_samples"] = sn
+            sub_entry["net_thickness"] = sn * step
+            sub_entry["kh_log_net"] = float(perm[sub_net].sum() * step) if sn else None
+        sub_intervals.append(sub_entry)
+
+    valid = in_union & valid_perm
+    gross_samples = int(valid.sum())
+    perforated_thickness = float(sum(b - t for t, b in merged))
+    result: Dict[str, Any] = {
+        "step": step,
+        "gross_samples": gross_samples,
+        "gross_thickness": gross_samples * step,
+        "perforated_thickness": perforated_thickness,
+        "kh_log_gross": float(perm[valid].sum() * step) if gross_samples else None,
+        "net_samples": 0,
+        "net_thickness": 0.0,
+        "kh_log_net": None,
+        "had_overlap": had_overlap,
+        "sub_intervals": sub_intervals,
+    }
+    if net_bool is not None:
+        net_valid = valid & net_bool
+        n = int(net_valid.sum())
+        result["net_samples"] = n
+        result["net_thickness"] = n * step
+        result["kh_log_net"] = float(perm[net_valid].sum() * step) if n else None
+    return result
+
+
+def _merge_group_dst_fields(
+    rows: Sequence[Dict[str, Any]],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Reconcile test-level DST attributes across selective-perf rows in one group.
+
+    Values may be provided on only one row (typically the first) or repeated across
+    rows; identical repeats are accepted silently while conflicting non-null values
+    emit a QC warning.
+    """
+    merged: Dict[str, Any] = {}
+    conflicts: List[str] = []
+
+    for f in DST_TEXT_FIELDS:
+        vals = [v for v in (_clean_text(r.get(f)) for r in rows) if v is not None]
+        if not vals:
+            merged[f] = None
+            continue
+        unique_upper = {v.upper() for v in vals}
+        if len(unique_upper) > 1:
+            conflicts.append(f)
+        if f == "test_quality":
+            excl = next((v for v in vals if v.upper() in EXCLUDED_QUALITIES), None)
+            merged[f] = excl if excl is not None else vals[0]
+        else:
+            merged[f] = vals[0]
+
+    for f in DST_NUM_FIELDS:
+        vals = [v for v in (_num(r.get(f)) for r in rows) if v is not None]
+        if not vals:
+            merged[f] = None
+            continue
+        first = vals[0]
+        if any(not np.isclose(v, first, rtol=1e-4, atol=1e-6) for v in vals[1:]):
+            conflicts.append(f)
+        merged[f] = first
+
+    return merged, conflicts
+
+
+def group_perf_tests(
+    perfs: Sequence[Dict[str, Any]],
+    require_dst_data: bool = True,
+) -> List[List[Dict[str, Any]]]:
+    """Group perforation rows sharing the same non-empty ``name`` into logical DST tests.
+
+    Unnamed rows are kept separate so unrelated intervals are never merged. When
+    ``require_dst_data`` is True, groups with no numeric DST inputs on any row are
+    omitted (plain completion perforations without well-test data).
+    """
+    groups: List[List[Dict[str, Any]]] = []
+    by_name: Dict[str, int] = {}
+
+    for p in perfs or []:
+        if not isinstance(p, dict):
+            continue
+        top = _num(p.get("top"))
+        bottom = _num(p.get("bottom"))
+        if top is None or bottom is None:
+            continue
+        norm_row = dict(p)
+        t, b = _normalize_interval(top, bottom)
+        norm_row["top"] = t
+        norm_row["bottom"] = b
+        key = _clean_text(p.get("name"))
+        if key:
+            idx = by_name.get(key)
+            if idx is None:
+                by_name[key] = len(groups)
+                groups.append([norm_row])
+            else:
+                groups[idx].append(norm_row)
+        else:
+            groups.append([norm_row])
+
+    out: List[List[Dict[str, Any]]] = []
+    for grp in groups:
+        grp.sort(key=lambda r: (float(r["top"]), float(r["bottom"])))
+        if require_dst_data and not any(
+            _num(r.get(f)) is not None for r in grp for f in DST_NUM_FIELDS
+        ):
+            continue
+        out.append(grp)
+    return out
+
+
+def compare_test_group(
+    group_rows: Sequence[Dict[str, Any]],
     depth: np.ndarray,
     perm: np.ndarray,
     net_mask: Optional[np.ndarray],
     use_net: bool = True,
     min_samples: int = 3,
 ) -> Dict[str, Any]:
-    """Compare one DST/perf row to the log kh over its interval."""
-    top, bottom = float(perf["top"]), float(perf["bottom"])
-    if bottom < top:
-        top, bottom = bottom, top
-    dst = resolve_dst_kh(perf)
-    log = interval_kh_log(depth, perm, top, bottom, net_mask)
+    """Compare one logical DST (single interval or commingled selective perfs) to log kh."""
+    if not group_rows:
+        raise ValueError("group_rows must contain at least one perforation interval")
 
-    warnings = []
-    quality = str(perf.get("test_quality") or "VALID").strip().upper()
-    if quality in ("EXCLUDED", "INVALID", "FAILED"):
+    sorted_rows = sorted(
+        group_rows,
+        key=lambda r: _normalize_interval(float(r["top"]), float(r["bottom"])),
+    )
+    iv_pairs = [
+        _normalize_interval(float(r["top"]), float(r["bottom"])) for r in sorted_rows
+    ]
+    env_top = min(t for t, _ in iv_pairs)
+    env_bottom = max(b for _, b in iv_pairs)
+
+    merged_fields, conflicts = _merge_group_dst_fields(sorted_rows)
+    test_name = _clean_text(sorted_rows[0].get("name")) or sorted_rows[0].get("name")
+
+    dst = resolve_dst_kh(merged_fields)
+    log = intervals_kh_log(depth, perm, iv_pairs, net_mask)
+
+    warnings: List[str] = []
+    if conflicts:
+        warnings.append(
+            f"Conflicting DST inputs across intervals ({', '.join(conflicts)}); "
+            "using first interval's values — rename intervals if tested separately"
+        )
+    if log["had_overlap"]:
+        warnings.append("Overlapping perforation intervals were deduplicated in kh sum")
+
+    quality = str(merged_fields.get("test_quality") or "VALID").strip().upper()
+    if quality in EXCLUDED_QUALITIES:
         warnings.append(f"Test quality is {quality}; excluded from calibration")
     if log["gross_samples"] < min_samples:
         warnings.append("Too few PERM samples in the test interval")
@@ -139,7 +387,7 @@ def compare_test(
         warnings.append(
             "kh is a screening estimate (skin and re assumed); low confidence"
         )
-    fluid = str(perf.get("fluid_type") or "").strip().upper()
+    fluid = str(merged_fields.get("fluid_type") or "").strip().upper()
     if fluid in ("GAS", "WATER") and dst["kh_source"] == "ESTIMATED":
         warnings.append("Screening estimate is oil only")
 
@@ -161,16 +409,43 @@ def compare_test(
                 "kh differs from the log estimate by more than half a log cycle"
             )
 
-    gross_t = bottom - top
+    gross_t = float(log["perforated_thickness"])
     net_t = log["net_thickness"] if net_mask is not None else None
+
+    intervals_out: List[Dict[str, Any]] = []
+    for sub in log["sub_intervals"]:
+        sub_kh = sub["kh_log_net"] if basis == "NET" else sub["kh_log_gross"]
+        if kh_log is not None and kh_log > 0:
+            sub_share: Optional[float] = (
+                float(sub_kh / kh_log) if sub_kh is not None else 0.0
+            )
+        else:
+            sub_share = None
+        intervals_out.append(
+            {
+                "top": sub["top"],
+                "bottom": sub["bottom"],
+                "gross_thickness": sub["gross_thickness"],
+                "net_thickness": sub["net_thickness"],
+                "kh_log": sub_kh,
+                "kh_log_gross": sub["kh_log_gross"],
+                "kh_log_net": sub["kh_log_net"],
+                "kh_share": sub_share,
+            }
+        )
+
     return {
-        "name": perf.get("name"),
-        "top": top,
-        "bottom": bottom,
-        "test_type": perf.get("test_type"),
-        "test_date": perf.get("test_date"),
+        "name": test_name,
+        "top": env_top,
+        "bottom": env_bottom,
+        "interval_count": len(iv_pairs),
+        "is_commingled": len(iv_pairs) > 1,
+        "envelope_thickness": env_bottom - env_top,
+        "intervals": intervals_out,
+        "test_type": merged_fields.get("test_type"),
+        "test_date": merged_fields.get("test_date"),
         "test_quality": quality,
-        "fluid_type": perf.get("fluid_type"),
+        "fluid_type": merged_fields.get("fluid_type"),
         "kh_dst": dst["kh_dst"],
         "kh_source": dst["kh_source"],
         "kh_log": kh_log,
@@ -185,11 +460,54 @@ def compare_test(
         "multiplier": mult,
         "usable": bool(
             mult is not None
-            and quality not in ("EXCLUDED", "INVALID", "FAILED")
+            and quality not in EXCLUDED_QUALITIES
             and log["gross_samples"] >= min_samples
         ),
         "warnings": warnings,
     }
+
+
+def compare_test(
+    perf: Dict[str, Any],
+    depth: np.ndarray,
+    perm: np.ndarray,
+    net_mask: Optional[np.ndarray],
+    use_net: bool = True,
+    min_samples: int = 3,
+) -> Dict[str, Any]:
+    """Compare one DST/perf row to the log kh over its interval."""
+    return compare_test_group(
+        [perf],
+        depth,
+        perm,
+        net_mask,
+        use_net=use_net,
+        min_samples=min_samples,
+    )
+
+
+def compare_tests(
+    perfs: Sequence[Dict[str, Any]],
+    depth: np.ndarray,
+    perm: np.ndarray,
+    net_mask: Optional[np.ndarray],
+    use_net: bool = True,
+    min_samples: int = 3,
+    require_dst_data: bool = True,
+) -> List[Dict[str, Any]]:
+    """Group selective-perf rows sharing a test name and compare each DST to log kh."""
+    groups = group_perf_tests(perfs, require_dst_data=require_dst_data)
+    return [
+        compare_test_group(
+            grp,
+            depth,
+            perm,
+            net_mask,
+            use_net=use_net,
+            min_samples=min_samples,
+        )
+        for grp in groups
+    ]
 
 
 def build_net_mask(

@@ -18,6 +18,29 @@ export function depthFromMeters(value: number, unit: DepthUnit): number {
 	return unit === 'ft' ? value / METERS_PER_FOOT : value;
 }
 
+export function khUnitLabel(unit: DepthUnit): string {
+	return unit === 'ft' ? 'mD·ft' : 'mD·m';
+}
+
+export function khToMdMeters(value: number, unit: DepthUnit): number {
+	return depthToMeters(value, unit);
+}
+
+export function khFromMdMeters(value: number, unit: DepthUnit): number {
+	return depthFromMeters(value, unit);
+}
+
+/** True for canonical meter-based units ('m' and 'mD·m') that scale linearly with depthDisplay.unit. */
+export function isDepthScaledUnit(unit: string | undefined): boolean {
+	return unit === 'm' || unit === 'mD·m';
+}
+
+export function displayUnitLabel(unit: string, depthUnit: DepthUnit): string {
+	if (unit === 'm') return depthUnit;
+	if (unit === 'mD·m') return khUnitLabel(depthUnit);
+	return unit;
+}
+
 export function convertDepthValue(value: number, fromUnit: unknown, toUnit: DepthUnit): number {
 	const src = normalizeDepthUnit(fromUnit);
 	if (src === toUnit) return value;

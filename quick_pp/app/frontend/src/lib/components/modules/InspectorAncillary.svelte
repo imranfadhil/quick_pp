@@ -9,8 +9,16 @@
 		type FluidSystem
 	} from '$lib/api/client';
 	import CompactDataGrid, {
+		type GridCellMeta,
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
+	import {
+		analyzePerfGroups,
+		deletePerfRowsPreservingGroupDst,
+		isPerfDstField,
+		normalizePerfGroupDstFields,
+		syncPerfGroupCellEdit
+	} from '$lib/utils/dstGroups';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import {
 		krTestKey,
@@ -25,6 +33,8 @@
 		convertDepthOrNull,
 		depthFromMeters,
 		depthToMeters,
+		isDepthScaledUnit,
+		khUnitLabel,
 		normalizeDepthUnit
 	} from '$lib/utils/depthUnits';
 	import { salinityFromRmf } from '$lib/utils/fluidUnits';
@@ -803,6 +813,82 @@
 	let perfCols = $derived(
 		showExtendedPerfCols ? [...PERF_PRIMARY_COLS, ...PERF_EXTENDED_COLS] : PERF_PRIMARY_COLS
 	);
+
+	let perfGroups = $derived(analyzePerfGroups(wellData.perforations));
+
+	function perfCellMeta(
+		row: Record<string, any>,
+		col: GridColumn,
+		rowIndex: number
+	): GridCellMeta | null {
+		const grp = perfGroups.byRowIndex.get(rowIndex);
+		if (!grp || grp.intervalCount <= 1) return null;
+
+		const perfThickDisplay = fmtNum(
+			depthFromMeters(grp.perforatedThicknessM, depthDisplay.unit),
+			1
+		);
+		if (col.key === 'name') {
+			if (rowIndex === grp.firstIndex) {
+				return {
+					badge: `×${grp.intervalCount}`,
+					badgeTitle: `Commingled DST: ${grp.intervalCount} selective perf intervals (${perfThickDisplay} ${depthDisplay.unit} total perforated)`,
+					title: `Commingled DST group ${grp.name} (${grp.intervalCount} intervals, ${perfThickDisplay} ${depthDisplay.unit} perforated)`
+				};
+			}
+			return {
+				muted: true,
+				title: `Part of commingled group ${grp.name} — tested together with the other ${grp.intervalCount - 1} interval(s)`
+			};
+		}
+
+		if (!isPerfDstField(col.key)) return null;
+
+		const ownVal = row[col.key];
+		const isEmpty = ownVal === null || ownVal === undefined || String(ownVal).trim() === '';
+		if (grp.conflictFields.has(col.key) && !isEmpty) {
+			return {
+				warning: true,
+				title: `Conflicting ${col.label} across intervals in ${grp.name}. Edit any cell or click Normalize to resolve.`
+			};
+		}
+
+		const resolved = grp.resolvedFields[col.key];
+		if (isEmpty && resolved !== null && resolved !== undefined && String(resolved).trim() !== '') {
+			const formatted = col.numeric
+				? fmtNum(
+						isDepthScaledUnit(col.unit) && Number.isFinite(Number(resolved))
+							? depthFromMeters(Number(resolved), depthDisplay.unit)
+							: Number(resolved),
+						col.decimals ?? 3
+					)
+				: String(resolved);
+			return {
+				text: `↳ ${formatted}`,
+				muted: true,
+				editValue: resolved,
+				title: `Inherited from commingled group ${grp.name} — double-click to edit group value`
+			};
+		}
+		return null;
+	}
+
+	function handlePerfCellChange(rowIndex: number, key: string, newValue: any) {
+		if (isPerfDstField(key)) {
+			wellData.perforations = syncPerfGroupCellEdit(
+				wellData.perforations,
+				rowIndex,
+				key,
+				newValue
+			);
+		}
+		void saveCurrentTab();
+	}
+
+	function normalizeCommingledPerfGroups() {
+		wellData.perforations = normalizePerfGroupDstFields(wellData.perforations);
+		void saveCurrentTab();
+	}
 
 	/** Plain-object DST fields for saving a perforation row (hidden columns are preserved). */
 	function perfTestPayload(p: Record<string, any>): Record<string, string | number | null> {
@@ -1625,7 +1711,10 @@
 			} else if (activeTab === 'contacts') {
 				wellData.contacts = wellData.contacts.filter((_, i) => !removeSet.has(i));
 			} else if (activeTab === 'perfs') {
-				wellData.perforations = wellData.perforations.filter((_, i) => !removeSet.has(i));
+				wellData.perforations = deletePerfRowsPreservingGroupDst(
+					wellData.perforations,
+					indices
+				);
 			} else if (activeTab === 'mud_gas') {
 				wellData.mudGasPeaks = wellData.mudGasPeaks.filter((_, i) => !removeSet.has(i));
 			} else if (activeTab === 'core') {
@@ -3765,9 +3854,54 @@
 				<span>DST inputs (date, quality, k, h, rates, pressures, PVT, rw, re, skin)</span>
 			</label>
 			<span class="text-[var(--text-muted)]">
-				Units: stb/d, Mscf/d, psi, cP, rb/stb, m, mD, mD·m. Without kh, oil rate + Pwf + P avg + μ + B + rw + re gives a screening kh.
+				Units: stb/d, Mscf/d, psi, cP, rb/stb, {depthDisplay.unit}, mD, {khUnitLabel(depthDisplay.unit)}. Without kh, oil rate + Pwf + P avg + μ + B + rw + re gives a screening kh.
 			</span>
 		</div>
+		{#if perfGroups.commingledGroups.length > 0}
+			<div
+				class="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-blue-200/80 bg-blue-50/60 px-2 py-1 text-[10px] text-blue-950"
+			>
+				<div class="flex flex-wrap items-center gap-1">
+					<span class="font-semibold text-blue-900">Commingled DSTs:</span>
+					{#each perfGroups.commingledGroups as grp (grp.name)}
+						<span
+							class="mono-num inline-flex items-center gap-1 rounded-2xs border border-blue-200 bg-white/80 px-1.5 py-0 text-[9.5px] font-medium text-blue-900"
+							title={`Evaluated as one commingled DST over the union of ${grp.intervalCount} selective perf intervals`}
+						>
+							<span class="font-semibold">{grp.name}</span>
+							<span class="text-blue-700">
+								({grp.intervalCount} perfs · {fmtNum(depthFromMeters(grp.perforatedThicknessM, depthDisplay.unit), 1)} {depthDisplay.unit})
+							</span>
+						</span>
+					{/each}
+				</div>
+				<span class="text-[9.5px] text-blue-800/90">
+					Same Name = tested together (enter Test/Fluid/kh once per group).
+				</span>
+			</div>
+		{/if}
+		{#if perfGroups.conflictingGroups.length > 0}
+			<div
+				class="flex shrink-0 items-center justify-between gap-1.5 border-b border-amber-300 bg-amber-50 px-2 py-1 text-[10px] text-amber-900"
+			>
+				<div class="flex items-start gap-1">
+					<span class="font-bold">⚠️ QC:</span>
+					<span>
+						Conflicting DST inputs within
+						{perfGroups.conflictingGroups
+							.map((g) => `${g.name} (${Array.from(g.conflictFields).join(', ')})`)
+							.join('; ')}. Keep one value per commingled group or rename intervals if tested separately.
+					</span>
+				</div>
+				<button
+					type="button"
+					onclick={normalizeCommingledPerfGroups}
+					class="shrink-0 cursor-pointer font-semibold text-blue-700 underline hover:text-blue-900"
+				>
+					Normalize to first row
+				</button>
+			</div>
+		{/if}
 	{/if}
 
 	{#if activeTab === 'hole_sections'}
@@ -4086,8 +4220,9 @@
 				columns={perfCols}
 				bind:rows={wellData.perforations}
 				editable={true}
+				cellMeta={perfCellMeta}
 				emptyMessage="No perforation intervals. Add above or paste (Name, Top, Bottom, Description) from Excel."
-				oncellchange={() => saveCurrentTab()}
+				oncellchange={handlePerfCellChange}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
