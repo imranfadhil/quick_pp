@@ -222,6 +222,19 @@ MULTI_MINERAL_DEFAULT_INPUT_LOGS: Tuple[str, ...] = (
     "URAN",
 )
 
+# Multi-mineral stage-2 fluid outputs are renamed so they never overwrite the Saturation
+# step's curves of the same name.
+MULTI_MINERAL_FLUID_QC_RENAME: Dict[str, str] = {
+    "SWT": "SWT_MM",
+    "BVW": "BVW_MM",
+    "VWATER": "VWATER_MM",
+    "VOIL": "VOIL_MM",
+    "VGAS": "VGAS_MM",
+}
+MULTI_MINERAL_FLUID_QC_COLS: Tuple[str, ...] = tuple(
+    MULTI_MINERAL_FLUID_QC_RENAME.values()
+)
+
 router = APIRouter(
     prefix="/workspace/projects/{project_id}",
     tags=["Workspace Compute"],
@@ -635,6 +648,157 @@ def _resolve_multi_mineral_input_logs(
     finite_counts = sum(series.notna() for series in logs.values())
     valid_mask = finite_counts >= min(3, len(logs))
     return logs, valid_mask
+
+
+def _multi_mineral_input_provenance(
+    df: pd.DataFrame,
+    requested: List[str],
+    input_logs: Dict[str, pd.Series],
+    use_hc_corrected: bool,
+    use_enhanced: bool,
+    bh_spliced_masks: Dict[str, pd.Series],
+    pef_barite_rows: int = 0,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Describe which physical curve backs each multi-mineral input and why.
+
+    Returns one entry per requested log (resolved column, source class, upstream
+    conditioning, badhole-spliced and barite-masked row counts) plus warnings for
+    silent fallbacks such as an HC-corrected curve that was requested but absent.
+    """
+    attrs = getattr(df, "attrs", {}) or {}
+    raw_ori = {str(c).upper() for c in attrs.get("raw_ori_inputs", [])}
+    normalized = {str(c).upper() for c in attrs.get("normalized_inputs", [])}
+    qc_weighted = {str(c).upper() for c in attrs.get("qc_weighted_inputs", [])}
+
+    provenance: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    for name in requested:
+        column = _resolve_log_column(
+            df, name, use_hc_corrected=use_hc_corrected, use_enhanced=use_enhanced
+        )
+        col_u = str(column or "").upper()
+        if not column:
+            source = "missing"
+        elif col_u.endswith("_ENH"):
+            source = "enhanced"
+        elif col_u.endswith("_HC"):
+            source = "hc_corrected"
+        elif col_u == name:
+            source = "raw"
+        else:
+            source = "alias"
+
+        conditioning: List[str] = []
+        if col_u in raw_ori:
+            conditioning.append("raw_ori")
+        if col_u in normalized:
+            conditioning.append("normalized")
+        if col_u in qc_weighted:
+            conditioning.append("env_corrected_or_qc_weighted")
+
+        spliced = bh_spliced_masks.get(name)
+        spliced_rows = int(spliced.sum()) if spliced is not None else 0
+        series = input_logs.get(name)
+        provenance.append(
+            {
+                "log": name,
+                "column": column,
+                "source": source,
+                "conditioning": conditioning,
+                "badhole_spliced_rows": spliced_rows,
+                "barite_masked_rows": int(pef_barite_rows) if name == "PEF" else 0,
+                "finite_rows": int(series.notna().sum()) if series is not None else 0,
+                "used": series is not None,
+            }
+        )
+
+        if name in _HC_LOG_ALIASES and use_hc_corrected:
+            if source == "enhanced":
+                warnings.append(
+                    f"{name}: enhanced curve {column} takes precedence, so the HC "
+                    f"correction ({_HC_LOG_ALIASES[name]}) is not applied to this input."
+                )
+            elif source != "hc_corrected":
+                warnings.append(
+                    f"{name}: HC correction requested but {_HC_LOG_ALIASES[name]} is not "
+                    f"available; using {column}."
+                )
+        if name in _ENHANCED_LOG_ALIASES and use_enhanced and source != "enhanced":
+            warnings.append(
+                f"{name}: enhanced curve {_ENHANCED_LOG_ALIASES[name]} is not available; "
+                f"using {column}."
+            )
+    return provenance, warnings
+
+
+def _multi_mineral_per_log_misfit(
+    out_df: pd.DataFrame, tool_sigma: Dict[str, float]
+) -> List[Dict[str, Any]]:
+    """Per-log misfit breakdown from the RESID_<LOG> normalized residual curves.
+
+    For each log: RMS and mean (bias) of the normalized residual in sigma units,
+    the share of the total sum of squared residuals, the sigma used, and the row count.
+    A large positive bias means the measured log reads higher than the model can
+    reconstruct (e.g. mineral endpoint too low, or unmodelled fluid effect).
+    """
+    rows: List[Dict[str, Any]] = []
+    total_ss = 0.0
+    for col in out_df.columns:
+        if not str(col).startswith("RESID_"):
+            continue
+        log = str(col)[len("RESID_") :]
+        r = pd.to_numeric(out_df[col], errors="coerce").dropna()
+        if r.empty:
+            continue
+        ss = float((r**2).sum())
+        total_ss += ss
+        rows.append(
+            {
+                "log": log,
+                "rms_sigma": round(float(np.sqrt((r**2).mean())), 3),
+                "bias_sigma": round(float(r.mean()), 3),
+                "sigma": tool_sigma.get(log),
+                "count": int(r.size),
+                "_ss": ss,
+            }
+        )
+    for row in rows:
+        row["share_pct"] = (
+            round(100.0 * row.pop("_ss") / total_ss, 1) if total_ss > 0 else 0.0
+        )
+    rows.sort(key=lambda x: x["share_pct"], reverse=True)
+    return rows
+
+
+def _multi_mineral_determinacy_warnings(
+    diagnostics: Dict[str, Any], minerals: List[str], has_rt: bool
+) -> List[str]:
+    """Warn when the selected minerals cannot be resolved by the selected log equations."""
+    n_eq = diagnostics.get("n_equations")
+    n_unk = diagnostics.get("n_unknowns")
+    logs = diagnostics.get("linear_logs") or []
+    if n_eq is None or n_unk is None:
+        return []
+    n_eq, n_unk = int(n_eq), int(n_unk)
+    out: List[str] = []
+    rt_note = (
+        " RT only partitions pore fluid in stage 2 and does not constrain minerals."
+        if has_rt
+        else ""
+    )
+    if n_eq < n_unk:
+        out.append(
+            f"Under-determined: {len(logs)} log equations ({', '.join(logs)}) + closure = "
+            f"{n_eq} < {n_unk} unknowns ({len(minerals)} minerals + porosity). Some volumes "
+            f"are set by bounds, not by the data. Add logs (e.g. PEF, DTC, POTA, THOR) or "
+            f"deselect {n_unk - n_eq} mineral(s).{rt_note}"
+        )
+    elif n_eq == n_unk:
+        out.append(
+            f"Exactly determined: {n_eq} equations for {n_unk} unknowns leaves no redundancy, "
+            f"so the χ² misfit stays near zero and cannot reveal a wrong mineral set.{rt_note}"
+        )
+    return out
 
 
 def _compute_coal_mask_with_diagnostics(
@@ -8593,6 +8757,11 @@ def workspace_lithology(
         bh_recon_curves: Dict[str, pd.Series] = {}
         save_cols: List[str] = []
         requested_logs: List[str] = []
+        # Rows where badhole reconstruction replaced the measured curve (provenance)
+        bh_spliced_masks: Dict[str, pd.Series] = {}
+        mm_input_provenance: Optional[List[Dict[str, Any]]] = None
+        mm_warnings: List[str] = []
+        mm_diagnostics: Dict[str, Any] = {}
 
         enable_coal = bool(req.enable_coal_flagging)
         baseline_coal, coal_summary = _resolve_baseline_coal_mask_with_diagnostics(
@@ -8601,6 +8770,9 @@ def workspace_lithology(
             **_coal_kwargs_from_req(req),
         )
         bh_mode = (req.badhole_treatment or "none").strip().lower()
+        if model == "multi_mineral" and "badhole_treatment" not in req.model_fields_set:
+            # Multi-mineral default: repair + de-weight washouts rather than invert raw pad data
+            bh_mode = "reconstruct"
         baseline_badhole = _resolve_baseline_badhole_mask(
             df, auto_detect_if_missing=(bh_mode != "none")
         )
@@ -8640,6 +8812,10 @@ def workspace_lithology(
 
             splice_bh = active_badhole & rhob_corr_s.notna()
             splice_nphi_bh = active_badhole & nphi_mod_mask & nphi_corr_s.notna()
+            if splice_bh.any():
+                bh_spliced_masks["RHOB"] = splice_bh
+            if splice_nphi_bh.any():
+                bh_spliced_masks["NPHI"] = splice_nphi_bh
             if splice_bh.any() or splice_nphi_bh.any():
                 df = df.copy()
                 if splice_bh.any():
@@ -8671,6 +8847,7 @@ def workspace_lithology(
                     )
                     splice_dtc_bh = (dtc_f >= 0.5) & dtc_c.notna()
                     if splice_dtc_bh.any():
+                        bh_spliced_masks["DTC"] = splice_dtc_bh
                         for dtc_target_col in ("DTC", "DT", "DTCO", "AC"):
                             if dtc_target_col in df.columns:
                                 df[dtc_target_col] = pd.to_numeric(
@@ -9183,14 +9360,32 @@ def workspace_lithology(
                             except (TypeError, ValueError):
                                 continue
                 pef_barite_mask |= pef_s.notna() & (pef_s > 10.0)
+                pef_barite_rows = int((pef_barite_mask & pef_s.notna()).sum())
                 if pef_barite_mask.any():
                     masked_pef = pef_s.where(~pef_barite_mask, np.nan)
                     if not masked_pef.notna().any() and len(input_logs) > 2:
                         input_logs.pop("PEF", None)
+                        mm_warnings.append(
+                            "PEF dropped from the inversion: every sample is barite-affected "
+                            "(PEF > 10 b/e, barite flag, or barite hole section)."
+                        )
                     else:
                         input_logs["PEF"] = masked_pef
                     finite_counts = sum(s.notna() for s in input_logs.values())
                     valid_mask = finite_counts >= min(3, len(input_logs))
+            else:
+                pef_barite_rows = 0
+
+            mm_input_provenance, prov_warnings = _multi_mineral_input_provenance(
+                df,
+                requested_logs,
+                input_logs,
+                use_hc_corrected=bool(req.use_hc_corrected),
+                use_enhanced=bool(req.use_enhanced_logs),
+                bh_spliced_masks=bh_spliced_masks,
+                pef_barite_rows=pef_barite_rows,
+            )
+            mm_warnings.extend(prov_warnings)
             if not valid_mask.any():
                 raise ValueError(
                     "No depth rows carry enough valid measurements for multi-mineral "
@@ -9253,6 +9448,18 @@ def workspace_lithology(
                 if rt_s.loc[valid_mask].notna().any():
                     rt_data = rt_s.loc[valid_mask].to_numpy(dtype=float)
 
+            # Bad-hole down-weighting inside the inversion. Measured pad curves (RHOB, PEF/U)
+            # are almost ignored in washouts; NPHI and DTC are moderately de-weighted. Curves
+            # replaced by badhole reconstruction are modelled values, so they are kept as a
+            # soft prior (0.30) instead of being trusted like a good-hole measurement.
+            mm_bh_mask = None
+            mm_bh_weights: Dict[str, float] = {}
+            if bh_mode != "none" and active_badhole.loc[valid_mask].any():
+                mm_bh_mask = active_badhole.loc[valid_mask].to_numpy(dtype=bool)
+                for spliced_log in bh_spliced_masks:
+                    if spliced_log in ("RHOB", "NPHI"):
+                        mm_bh_weights[spliced_log] = 0.30
+
             res_df = mm_model.estimate_lithology(
                 logs={
                     name: series[valid_mask].to_numpy(dtype=float)
@@ -9262,7 +9469,32 @@ def workspace_lithology(
                 auto_scale=req.auto_scale,
                 phi_max=req.phi_max,
                 linearize_pef=req.linearize_pef,
+                bad_hole_mask=mm_bh_mask,
+                bad_hole_channel_weights=mm_bh_weights or None,
             )
+
+            mm_diagnostics = dict(getattr(mm_model, "last_diagnostics", {}) or {})
+            n_lin = len(mm_diagnostics.get("linear_logs") or input_logs)
+            n_unknowns = int(
+                mm_diagnostics.get("n_unknowns") or (len(selected_minerals) + 1)
+            )
+            if "N_LOGS_USED" in res_df.columns:
+                n_used = pd.to_numeric(res_df["N_LOGS_USED"], errors="coerce")
+                # Low confidence: the row lost one or more selected curves, or the row's
+                # own equations (finite logs + closure) are fewer than the unknowns.
+                low_conf = n_used.notna() & (
+                    (n_used < n_lin) | ((n_used + 1) < n_unknowns)
+                )
+                res_df["MM_LOW_CONF"] = np.where(n_used.notna(), low_conf, np.nan)
+            mm_warnings.extend(
+                _multi_mineral_determinacy_warnings(
+                    mm_diagnostics, selected_minerals, rt_data is not None
+                )
+            )
+            # The inversion's stage-2 fluid partition (fixed Rw / a / m / n defaults) is QC
+            # only. Keep it out of SWT / BVW / VOIL / VGAS / VWATER, which belong to the
+            # Saturation step and feed pay cutoffs, HC density and the lithology fluid fill.
+            res_df = res_df.rename(columns=MULTI_MINERAL_FLUID_QC_RENAME)
 
             for col in res_df.columns:
                 col_series = pd.Series(np.nan, index=df.index, dtype=float)
@@ -9273,13 +9505,17 @@ def workspace_lithology(
                     col_vals, errors="coerce"
                 ).to_numpy(dtype=float)
                 out_df[col] = col_series
+                # RESID_<LOG> curves are returned for inspection but not persisted.
                 if col.startswith("V") or col in (
                     "PHIT_CONSTRUCTED",
-                    "SWT",
-                    "BVW",
+                    "SWT_MM",
+                    "BVW_MM",
                     "AVG_ERROR",
                     "CHI2_ERROR",
+                    "MISFIT_RMS",
                     "OPTIMIZER_SUCCESS",
+                    "N_LOGS_USED",
+                    "MM_LOW_CONF",
                 ):
                     save_cols.append(col)
 
@@ -9452,6 +9688,38 @@ def workspace_lithology(
                     out_df.loc[active_coal, mcol] = 1.0 if mcol == "VCOAL" else 0.0
             if "PHIT_CONSTRUCTED" in out_df.columns:
                 out_df.loc[active_coal, "PHIT_CONSTRUCTED"] = 0.0
+            if model == "multi_mineral":
+                # Coal has no effective pore space: water-saturated convention, no HC.
+                coal_fluid = {
+                    "SWT_MM": 1.0,
+                    "BVW_MM": 0.0,
+                    "VWATER_MM": 0.0,
+                    "VOIL_MM": 0.0,
+                    "VGAS_MM": 0.0,
+                }
+                for fcol, fval in coal_fluid.items():
+                    if fcol in out_df.columns:
+                        out_df.loc[active_coal, fcol] = fval
+                # The inversion had no coal endmember, so its misfit there is not a
+                # measure of the coal volumes now reported.
+                for qcol in (
+                    "AVG_ERROR",
+                    "CHI2_ERROR",
+                    "MISFIT_RMS",
+                    "OPTIMIZER_SUCCESS",
+                    "N_LOGS_USED",
+                    "BADHOLE_DEWEIGHTED",
+                ):
+                    if qcol in out_df.columns:
+                        out_df.loc[active_coal, qcol] = np.nan
+                for rcol in [
+                    c
+                    for c in out_df.columns
+                    if c.endswith("_RECONSTRUCTED") or c.startswith("RESID_")
+                ]:
+                    out_df.loc[active_coal, rcol] = np.nan
+                if "MM_LOW_CONF" in out_df.columns:
+                    out_df.loc[active_coal, "MM_LOW_CONF"] = np.nan
             if "VCOAL" not in save_cols and "VCOAL" in out_df.columns:
                 save_cols.append("VCOAL")
         elif "VCOAL" in out_df.columns:
@@ -9642,6 +9910,35 @@ def workspace_lithology(
                     if extra_c in out_df.columns:
                         out_df.loc[active_badhole, extra_c] = np.nan
 
+        # Interpolated / nulled badhole volumes no longer come from the inversion, so its
+        # misfit, convergence and reconstructed-log fields are meaningless there.
+        mm_qc_cols = (
+            "AVG_ERROR",
+            "CHI2_ERROR",
+            "MISFIT_RMS",
+            "OPTIMIZER_SUCCESS",
+            "N_LOGS_USED",
+            "BADHOLE_DEWEIGHTED",
+        )
+        if (
+            model == "multi_mineral"
+            and bh_mode in ("interpolate", "ignore", "null", "nan")
+            and active_badhole.any()
+        ):
+            # Fluid QC curves are not interpolated: the stage-2 partition in washouts was
+            # driven by corrupted porosity, so it is nulled (and the row flagged) instead.
+            for qcol in mm_qc_cols + MULTI_MINERAL_FLUID_QC_COLS:
+                if qcol in out_df.columns:
+                    out_df.loc[active_badhole, qcol] = np.nan
+            for rcol in [
+                c
+                for c in out_df.columns
+                if c.endswith("_RECONSTRUCTED") or c.startswith("RESID_")
+            ]:
+                out_df.loc[active_badhole, rcol] = np.nan
+            if "MM_LOW_CONF" in out_df.columns:
+                out_df.loc[active_badhole, "MM_LOW_CONF"] = 1.0
+
         if model == "ssc":
             out_df["VSHALE"] = out_df["VCLAY"] + out_df["VSILT"]
         else:
@@ -9665,6 +9962,27 @@ def workspace_lithology(
                 "null",
                 "nan",
             )
+            # Multi-mineral QC diagnostics are per-run values: always overwrite nulls so a
+            # previous run's misfit does not survive in rows nulled by badhole treatment.
+            qc_save_cols = (
+                [
+                    c
+                    for c in (
+                        "AVG_ERROR",
+                        "CHI2_ERROR",
+                        "MISFIT_RMS",
+                        "OPTIMIZER_SUCCESS",
+                        "N_LOGS_USED",
+                        "MM_LOW_CONF",
+                        *MULTI_MINERAL_FLUID_QC_COLS,
+                    )
+                    if c in save_cols
+                ]
+                if model == "multi_mineral" and not should_clear_nulls
+                else []
+            )
+            if qc_save_cols:
+                save_df = save_df.drop(columns=qc_save_cols)
             if req.save:
                 saved_rows = _save_curves_to_well(
                     project_id,
@@ -9672,8 +9990,21 @@ def workspace_lithology(
                     save_df,
                     clear_nulls=should_clear_nulls,
                 )
+                if qc_save_cols:
+                    _save_curves_to_well(
+                        project_id,
+                        well_name,
+                        out_df.loc[valid_save_mask, ["DEPTH"] + qc_save_cols],
+                        clear_nulls=True,
+                    )
             else:
                 _update_in_memory_well_cache(project_id, well_name, save_df)
+                if qc_save_cols:
+                    _update_in_memory_well_cache(
+                        project_id,
+                        well_name,
+                        out_df.loc[valid_save_mask, ["DEPTH"] + qc_save_cols],
+                    )
 
         _record_well_model_config(
             project_id,
@@ -9769,11 +10100,91 @@ def workspace_lithology(
                 if not opt_valid.empty
                 else None,
             }
-            if "rt_col" in locals() and rt_col and "SWT" in out_df:
-                sw_s = pd.to_numeric(out_df["SWT"], errors="coerce").dropna()
-                voil_s = pd.to_numeric(out_df.get("VOIL"), errors="coerce").dropna()
-                vgas_s = pd.to_numeric(out_df.get("VGAS"), errors="coerce").dropna()
+            low_conf_s = (
+                pd.to_numeric(out_df["MM_LOW_CONF"], errors="coerce")
+                if "MM_LOW_CONF" in out_df
+                else None
+            )
+            dew_s = (
+                pd.to_numeric(out_df["BADHOLE_DEWEIGHTED"], errors="coerce")
+                if "BADHOLE_DEWEIGHTED" in out_df
+                else None
+            )
+            n_solved = int(low_conf_s.notna().sum()) if low_conf_s is not None else 0
+            n_low = int((low_conf_s >= 0.5).sum()) if low_conf_s is not None else 0
+            mm_summary.update(
+                {
+                    "input_provenance": mm_input_provenance,
+                    "warnings": mm_warnings,
+                    "linear_logs": mm_diagnostics.get("linear_logs"),
+                    "n_equations": mm_diagnostics.get("n_equations"),
+                    "n_unknowns": mm_diagnostics.get("n_unknowns"),
+                    "under_determined": mm_diagnostics.get("under_determined"),
+                    "bad_hole_channel_weights": mm_diagnostics.get(
+                        "bad_hole_channel_weights"
+                    ),
+                    "badhole_deweighted_rows": int((dew_s >= 0.5).sum())
+                    if dew_s is not None
+                    else 0,
+                    "low_conf_rows": n_low,
+                    "low_conf_pct": round(100.0 * n_low / n_solved, 1)
+                    if n_solved
+                    else None,
+                }
+            )
+            rms_valid = (
+                pd.to_numeric(out_df["MISFIT_RMS"], errors="coerce").dropna()
+                if "MISFIT_RMS" in out_df
+                else pd.Series(dtype=float)
+            )
+            mm_summary.update(
+                {
+                    "misfit_rms_mean": round(float(rms_valid.mean()), 3)
+                    if not rms_valid.empty
+                    else None,
+                    "misfit_rms_p50": round(float(rms_valid.median()), 3)
+                    if not rms_valid.empty
+                    else None,
+                    "chi2_dof": (
+                        int(mm_diagnostics["n_equations"])
+                        - int(mm_diagnostics["n_unknowns"])
+                        if mm_diagnostics.get("n_equations") is not None
+                        and mm_diagnostics.get("n_unknowns") is not None
+                        else None
+                    ),
+                    "chi2_rows": int(chi2_valid.size),
+                    "misfit_excluded_coal_rows": int((valid_mask & coal_mask).sum()),
+                    "misfit_excluded_badhole_rows": int(active_badhole.sum())
+                    if bh_mode in ("interpolate", "ignore", "null", "nan")
+                    else 0,
+                    "per_log_misfit": _multi_mineral_per_log_misfit(
+                        out_df, mm_diagnostics.get("tool_sigma") or {}
+                    ),
+                }
+            )
+            if "rt_col" in locals() and rt_col and "SWT_MM" in out_df:
+                # Porous, non-coal rows only so coal's SWT_MM = 1 convention doesn't bias it
+                phi_c = pd.to_numeric(out_df.get("PHIT_CONSTRUCTED"), errors="coerce")
+                porous = (phi_c > 0.01) & ~coal_mask
+                sw_s = pd.to_numeric(
+                    out_df["SWT_MM"].where(porous), errors="coerce"
+                ).dropna()
+                voil_s = (
+                    pd.to_numeric(
+                        out_df["VOIL_MM"].where(porous), errors="coerce"
+                    ).dropna()
+                    if "VOIL_MM" in out_df
+                    else pd.Series(dtype=float)
+                )
+                vgas_s = (
+                    pd.to_numeric(
+                        out_df["VGAS_MM"].where(porous), errors="coerce"
+                    ).dropna()
+                    if "VGAS_MM" in out_df
+                    else pd.Series(dtype=float)
+                )
                 mm_summary["rt_curve"] = rt_col
+                mm_summary["sw_curve"] = "SWT_MM"
                 mm_summary["sw_mean"] = (
                     round(float(sw_s.mean()), 3) if not sw_s.empty else None
                 )

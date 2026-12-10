@@ -69,6 +69,39 @@ from quick_pp.database.models import (
 )
 from quick_pp.fpt_remarks import QC_SOURCE_MANUAL, resolve_auto_qc
 
+# curve_data.value_numeric is REAL (float4). PostgreSQL rejects values that
+# underflow to zero or overflow to infinity in float4 ("out of range for type real").
+_FLOAT4_TINY = float(np.finfo(np.float32).tiny)  # ~1.175e-38, smallest normal float4
+_FLOAT4_MAX = float(np.finfo(np.float32).max)  # ~3.403e38
+
+
+def _sanitize_float4(vals: np.ndarray, mnemonic: str = "") -> np.ndarray:
+    """Make a float64 array safe for a float4 (REAL) column.
+
+    Magnitudes below the smallest normal float4 are flushed to 0.0 and
+    magnitudes above the float4 max become NaN (so they are skipped as nulls).
+    """
+    vals = np.asarray(vals, dtype=np.float64)
+    with np.errstate(invalid="ignore"):
+        abs_vals = np.abs(vals)
+        tiny_mask = (abs_vals < _FLOAT4_TINY) & (vals != 0.0)
+        huge_mask = abs_vals > _FLOAT4_MAX
+    n_tiny = int(tiny_mask.sum())
+    n_huge = int(huge_mask.sum())
+    if not (n_tiny or n_huge):
+        return vals
+    vals = vals.copy()
+    if n_tiny:
+        vals[tiny_mask] = 0.0
+    if n_huge:
+        vals[huge_mask] = np.nan
+    logger.warning(
+        f"Curve '{mnemonic}': {n_tiny} value(s) below float4 range flushed to 0, "
+        f"{n_huge} value(s) above float4 range set to null before saving."
+    )
+    return vals
+
+
 # Controlled vocabularies for formation pressure test (FPT) interpretation
 FPT_FLUID_TYPES = ("GAS", "OIL", "WATER", "UNASSIGNED")
 FPT_TEST_QUALITIES = ("VALID", "TIGHT", "SUPERCHARGED", "LOST_SEAL", "EXCLUDED")
@@ -1579,8 +1612,11 @@ class Well(object):
                 is_numeric = pd.api.types.is_numeric_dtype(values)
 
                 if is_numeric:
-                    vals_arr = pd.to_numeric(values, errors="coerce").to_numpy(
-                        dtype=np.float64
+                    vals_arr = _sanitize_float4(
+                        pd.to_numeric(values, errors="coerce").to_numpy(
+                            dtype=np.float64
+                        ),
+                        mnemonic,
                     )
                     valid_mask = (
                         np.isfinite(depths_arr)
@@ -1636,8 +1672,11 @@ class Well(object):
                 is_numeric = pd.api.types.is_numeric_dtype(values)
 
                 if is_numeric:
-                    vals_arr = pd.to_numeric(values, errors="coerce").to_numpy(
-                        dtype=np.float64
+                    vals_arr = _sanitize_float4(
+                        pd.to_numeric(values, errors="coerce").to_numpy(
+                            dtype=np.float64
+                        ),
+                        mnemonic,
                     )
                     valid_mask = (
                         np.isfinite(depths_arr)
@@ -1836,8 +1875,11 @@ class Well(object):
                 is_numeric = pd.api.types.is_numeric_dtype(values)
 
                 if is_numeric:
-                    vals_arr = pd.to_numeric(values, errors="coerce").to_numpy(
-                        dtype=np.float64
+                    vals_arr = _sanitize_float4(
+                        pd.to_numeric(values, errors="coerce").to_numpy(
+                            dtype=np.float64
+                        ),
+                        mnemonic,
                     )
                     valid_mask = (
                         np.isfinite(depths_arr)

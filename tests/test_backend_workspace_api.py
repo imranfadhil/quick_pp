@@ -2960,12 +2960,11 @@ def test_workspace_multi_mineral_phi_max_and_pef_linearization(client_and_projec
     assert len(phit_c) > 0
     assert all(v <= 0.35001 for v in phit_c)
 
-    # Verify Stage 2 fluid saturation and HC partitioning outputs
-    assert "VOIL" in data
-    assert "VGAS" in data
-    assert "VWATER" in data
-    assert "SWT" in data
-    assert "BVW" in data
+    # Stage 2 fluid partition is QC-only and must not shadow the Saturation step's curves
+    for qc_col in ("VOIL_MM", "VGAS_MM", "VWATER_MM", "SWT_MM", "BVW_MM"):
+        assert qc_col in data
+    for sat_col in ("VOIL", "VGAS", "VWATER", "SWT", "BVW"):
+        assert sat_col not in data
 
     # Verify quality metrics & summary
     assert "multi_mineral_summary" in body
@@ -2978,7 +2977,11 @@ def test_workspace_multi_mineral_phi_max_and_pef_linearization(client_and_projec
     assert mm_sum.get("sw_mean") is not None
     assert "CHI2_ERROR" in body["stats"]
     assert "AVG_ERROR" in body["stats"]
-    assert "SWT" in body["stats"]
+    assert "MISFIT_RMS" in body["stats"]
+    assert "SWT_MM" in body["stats"]
+    assert "SWT" not in body["stats"]
+    assert isinstance(mm_sum.get("per_log_misfit"), list)
+    assert mm_sum["per_log_misfit"], "per-log misfit breakdown should not be empty"
 
 
 def test_workspace_source_rock_endpoint(client_and_project):

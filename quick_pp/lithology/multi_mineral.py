@@ -1,4 +1,4 @@
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -29,6 +29,10 @@ DEFAULT_LOG_RANGES = {
     "THOR": 20.0,
     "URAN": 10.0,
 }
+# Bad-hole weight multipliers for curves less sensitive to washout than the pad tools
+# (RHOB / PEF / U use ``bad_hole_weight``). NPHI suffers standoff and borehole-fluid
+# effects; DTC suffers cycle skipping and altered-zone slowing in severe enlargement.
+DEFAULT_BAD_HOLE_CHANNEL_WEIGHTS = {"NPHI": 0.30, "DTC": 0.50}
 DEFAULT_TOOL_UNCERTAINTIES = {
     "RHOB": 0.015,
     "NPHI": 0.015,
@@ -505,6 +509,7 @@ class MultiMineral:
         # Constraint: sum of mineral volumes + fluid volumes must equal 1
         self.constraints = [{"type": "eq", "fun": self._volume_constraint}]
         self.scaling_factors: Dict[str, float] = {}
+        self.last_diagnostics: Dict[str, Any] = {}
 
     def _has_nonlinear_conductivity(
         self,
@@ -1102,6 +1107,7 @@ class MultiMineral:
         drho: Optional[np.ndarray] = None,
         log_weights: Optional[Dict[str, Union[float, np.ndarray]]] = None,
         bad_hole_weight: float = 0.05,
+        bad_hole_channel_weights: Optional[Dict[str, float]] = None,
         linearize_pef: Optional[bool] = None,
         phit: Optional[np.ndarray] = None,
         phit_uncertainty: float = 0.02,
@@ -1119,8 +1125,9 @@ class MultiMineral:
         - Dynamic log ingestion: supports any combination of standard logs (GR, NPHI, RHOB, PEF, DTC),
           Spectral GR (POTA, THOR, URAN), geochemical channels, and total porosity priors (PHIT).
         - Exact volumetric photoelectric cross-section linearization: U = PEF * RHOB.
-        - Borehole quality & bad-hole weighting: de-weights sensitive tools (RHOB, PEF, U)
-          in rugose or washed-out intervals using bad_hole_mask, cali/bs, or drho.
+        - Borehole quality & bad-hole weighting: de-weights pad tools (RHOB, PEF, U) strongly
+          and NPHI / DTC moderately in rugose or washed-out intervals using bad_hole_mask,
+          cali/bs, or drho.
         - Chi-squared tool uncertainty weighting and normalized misfit reporting (CHI2_ERROR).
 
         Args:
@@ -1143,7 +1150,10 @@ class MultiMineral:
             bs (float or np.ndarray, optional): Bit size [in] used for washout detection (cali > bs + 1.5).
             drho (np.ndarray, optional): Density correction [g/cc] used for bad-hole detection (|drho| > 0.05).
             log_weights (dict, optional): Custom weighting multipliers per log curve.
-            bad_hole_weight (float, optional): Multiplier for density/PEF curves in bad hole. Defaults to 0.05.
+            bad_hole_weight (float, optional): Multiplier for density/PEF/U curves in bad hole. Defaults to 0.05.
+            bad_hole_channel_weights (dict, optional): Per-curve bad-hole multipliers that override the
+                defaults ``{RHOB, PEF, U: bad_hole_weight, NPHI: 0.30, DTC: 0.50}``. Set a curve to
+                1.0 to leave it untouched in bad hole.
             linearize_pef (bool, optional): Override for PEF linearization (U = PEF * RHOB).
             phit (np.ndarray, optional): Pre-computed or core porosity guide curve used as a Gaussian prior.
             phit_uncertainty (float, optional): Uncertainty on the phit guide curve. Defaults to 0.02.
@@ -1371,14 +1381,25 @@ class MultiMineral:
             )
             W_matrix = np.tile(base_weights, (n_samples, 1))
 
-            # Apply washout down-weighting for sensitive tools (RHOB, PEF, U)
+            # Washout down-weighting: pad tools (RHOB, PEF, U) strongly, NPHI (standoff /
+            # borehole fluid) and DTC (cycle skipping, altered zone) moderately.
+            bh_channel_w: Dict[str, float] = {
+                "RHOB": float(bad_hole_weight),
+                "PEF": float(bad_hole_weight),
+                "U": float(bad_hole_weight),
+                "NPHI": DEFAULT_BAD_HOLE_CHANNEL_WEIGHTS["NPHI"],
+                "DTC": DEFAULT_BAD_HOLE_CHANNEL_WEIGHTS["DTC"],
+            }
+            if bad_hole_channel_weights:
+                for k, v in bad_hole_channel_weights.items():
+                    bh_channel_w[str(k).upper()] = float(v)
             has_depth_varying_weights = False
             if np.any(is_bad):
                 has_depth_varying_weights = True
-                bad_channels = ("RHOB", "PEF", "U")
                 for col_i, l_name in enumerate(linear_log_names):
-                    if l_name in bad_channels:
-                        W_matrix[is_bad, col_i] *= float(bad_hole_weight)
+                    w_bh = bh_channel_w.get(l_name)
+                    if w_bh is not None and w_bh != 1.0:
+                        W_matrix[is_bad, col_i] *= max(w_bh, 0.0)
 
             for col_i, l_name in enumerate(linear_log_names):
                 cw = custom_weights.get(l_name)
@@ -1800,25 +1821,28 @@ class MultiMineral:
                 else np.full(n_samples, np.nan, dtype=float)
             )
 
-            # Compute average absolute error and normalized chi2 error
+            # Misfit metrics. Residuals are weighted with the SAME per-row weights the solver
+            # used (tool sigma scaling x custom weights x bad-hole de-weighting), so a
+            # de-weighted washout reading no longer counts as if it were trusted.
+            #   RESID_<LOG>  : signed normalized residual (measured - reconstructed) / sigma_eff
+            #   MISFIT_RMS   : sqrt(mean of squared normalized residuals) over finite logs
+            #   CHI2_ERROR   : reduced chi-squared = sum(r^2) / dof, dof = n_logs + 1 - n_unknowns
+            #                  (closure constraint counts as one equation); NaN when dof < 1.
             all_diffs = []
-            chi2_terms = []
-            for l_name in linear_log_names:
-                if l_name in solve_inputs:
-                    meas_val = solve_inputs[l_name]
-                    diff_val = np.where(
-                        valid_rows & np.isfinite(meas_val),
-                        np.abs(meas_val - recon_dict[l_name]),
-                        np.nan,
-                    )
-                    all_diffs.append(diff_val)
-                    w = float(self.scaling_factors.get(l_name, 1.0))
-                    chi2_diff = np.where(
-                        valid_rows & np.isfinite(meas_val),
-                        (w * (meas_val - recon_dict[l_name])) ** 2,
-                        np.nan,
-                    )
-                    chi2_terms.append(chi2_diff)
+            resid_by_log: Dict[str, np.ndarray] = {}
+            chi2_sum = np.zeros(n_samples, dtype=float)
+            n_finite_logs = np.zeros(n_samples, dtype=float)
+            for col_i, l_name in enumerate(linear_log_names):
+                if l_name not in solve_inputs:
+                    continue
+                meas_val = solve_inputs[l_name]
+                ok = valid_rows & np.isfinite(meas_val)
+                diff = meas_val - recon_dict[l_name]
+                all_diffs.append(np.where(ok, np.abs(diff), np.nan))
+                r_norm = np.where(ok, W_matrix[:, col_i] * diff, np.nan)
+                resid_by_log[l_name] = r_norm
+                chi2_sum += np.where(ok, r_norm**2, 0.0)
+                n_finite_logs += ok.astype(float)
 
             if all_diffs:
                 diff_stack = np.column_stack(all_diffs)
@@ -1831,16 +1855,18 @@ class MultiMineral:
             else:
                 average_errors = np.full(n_samples, np.nan, dtype=float)
 
-            if chi2_terms:
-                chi2_stack = np.column_stack(chi2_terms)
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    chi2_errors = np.where(
-                        valid_rows,
-                        np.nanmean(chi2_stack, axis=1),
-                        np.nan,
-                    )
-            else:
-                chi2_errors = np.full(n_samples, np.nan, dtype=float)
+            dof_rows = n_finite_logs + 1.0 - float(n_vars)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                chi2_errors = np.where(
+                    valid_rows & (dof_rows >= 1.0),
+                    chi2_sum / np.maximum(dof_rows, 1.0),
+                    np.nan,
+                )
+                misfit_rms = np.where(
+                    valid_rows & (n_finite_logs > 0),
+                    np.sqrt(chi2_sum / np.maximum(n_finite_logs, 1.0)),
+                    np.nan,
+                )
 
             # 11. Construct output DataFrame
             output_data = {}
@@ -1875,7 +1901,36 @@ class MultiMineral:
 
             output_data["AVG_ERROR"] = average_errors
             output_data["CHI2_ERROR"] = chi2_errors
+            output_data["MISFIT_RMS"] = misfit_rms
+            for l_name, r_norm in resid_by_log.items():
+                output_data[f"RESID_{l_name}"] = r_norm
             output_data["OPTIMIZER_SUCCESS"] = success_flags
+            # Per-row constraint diagnostics: number of finite log equations actually used
+            # (excludes the closure constraint and RT) and whether bad-hole de-weighting applied.
+            output_data["N_LOGS_USED"] = np.where(
+                valid_rows, np.sum(finite_mask, axis=1).astype(float), np.nan
+            )
+            output_data["BADHOLE_DEWEIGHTED"] = np.where(
+                valid_rows, is_bad.astype(float), np.nan
+            )
+
+            self.last_diagnostics = {
+                "linear_logs": list(linear_log_names),
+                "n_equations": int(n_equations),
+                "n_unknowns": int(n_vars),
+                "under_determined": bool(n_equations < n_vars),
+                "bad_hole_rows": int(np.sum(is_bad & valid_rows)),
+                "tool_sigma": {
+                    k: round(1.0 / v, 6)
+                    for k, v in self.scaling_factors.items()
+                    if k in linear_log_names and v > 0
+                },
+                "bad_hole_channel_weights": {
+                    k: round(v, 4)
+                    for k, v in bh_channel_w.items()
+                    if k in linear_log_names
+                },
+            }
 
             # Standard reconstructed curves
             output_data["GR_RECONSTRUCTED"] = gr_reconstructed

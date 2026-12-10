@@ -319,6 +319,40 @@
 		sw_mean?: number | null;
 		voil_mean?: number | null;
 		vgas_mean?: number | null;
+		input_provenance?: Array<{
+			log: string;
+			column: string | null;
+			source: 'raw' | 'hc_corrected' | 'enhanced' | 'alias' | 'missing';
+			conditioning: string[];
+			badhole_spliced_rows: number;
+			barite_masked_rows: number;
+			finite_rows: number;
+			used: boolean;
+		}> | null;
+		warnings?: string[];
+		linear_logs?: string[] | null;
+		n_equations?: number | null;
+		n_unknowns?: number | null;
+		under_determined?: boolean | null;
+		bad_hole_channel_weights?: Record<string, number> | null;
+		badhole_deweighted_rows?: number;
+		low_conf_rows?: number;
+		low_conf_pct?: number | null;
+		sw_curve?: string | null;
+		misfit_rms_mean?: number | null;
+		misfit_rms_p50?: number | null;
+		chi2_dof?: number | null;
+		chi2_rows?: number;
+		misfit_excluded_coal_rows?: number;
+		misfit_excluded_badhole_rows?: number;
+		per_log_misfit?: Array<{
+			log: string;
+			rms_sigma: number;
+			bias_sigma: number;
+			sigma: number | null;
+			count: number;
+			share_pct: number;
+		}>;
 	} | null>(null);
 
 	let carbSummary = $state<{
@@ -1694,7 +1728,16 @@
 				<span class="text-xs font-medium text-[var(--text-primary)]">Lithology Model</span>
 				<select
 					bind:value={workbench.lithoParams.model}
-					onchange={() => executeLithoPoro(false)}
+					onchange={() => {
+						// Multi-mineral should not invert raw washout pad data: default to reconstruct
+						if (
+							workbench.lithoParams.model === 'multi_mineral' &&
+							workbench.lithoParams.badholeTreatment === 'none'
+						) {
+							workbench.lithoParams.badholeTreatment = 'reconstruct';
+						}
+						executeLithoPoro(false);
+					}}
 					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 				>
 					<option value="ssc">Sand-Silt-Clay</option>
@@ -2451,28 +2494,73 @@
 							{/if}
 						</div>
 						<div class="grid grid-cols-2 gap-2 text-[10px]">
-							<div class="flex flex-col">
-								<span class="text-[var(--text-muted)]">Reduced χ² Misfit</span>
+							<div
+								class="flex flex-col"
+								title="Σ(r/σ)² ÷ degrees of freedom (logs + closure − unknowns), using the solver's own weights. Median over depths; mean shown in brackets. Coal rows{(mmSummary.misfit_excluded_badhole_rows ?? 0) > 0 ? ' and interpolated/nulled badhole rows' : ''} are excluded. ~1 means residuals match tool precision; ≫1 usually means endpoint or model error."
+							>
+								<span class="text-[var(--text-muted)]">
+									Reduced χ² (median{mmSummary.chi2_dof != null ? `, dof ${mmSummary.chi2_dof}` : ''})
+								</span>
 								<span
-									class="mono-num text-xs font-semibold {mmSummary.chi2_mean !== null && mmSummary.chi2_mean <= 1.5
-										? 'text-emerald-600'
-										: mmSummary.chi2_mean !== null && mmSummary.chi2_mean <= 3.0
-											? 'text-amber-600'
-											: 'text-rose-600'}"
+									class="mono-num text-xs font-semibold {mmSummary.chi2_p50 == null
+										? 'text-[var(--text-muted)]'
+										: mmSummary.chi2_p50 <= 1.5
+											? 'text-emerald-600'
+											: mmSummary.chi2_p50 <= 3.0
+												? 'text-amber-600'
+												: 'text-rose-600'}"
 								>
-									{mmSummary.chi2_mean !== null ? fmtNum(mmSummary.chi2_mean, 2) : '—'}
-									{#if mmSummary.chi2_mean !== null && mmSummary.chi2_mean <= 1.5}
-										<span class="text-[9px] font-normal text-emerald-600">(Optimal ~1.0)</span>
+									{#if mmSummary.chi2_p50 != null}
+										{fmtNum(mmSummary.chi2_p50, 2)}
+										{#if mmSummary.chi2_mean != null}
+											<span class="text-[9px] font-normal text-[var(--text-muted)]">(mean {fmtNum(mmSummary.chi2_mean, 1)})</span>
+										{/if}
+									{:else}
+										— <span class="text-[9px] font-normal">(no redundancy)</span>
 									{/if}
 								</span>
 							</div>
-							<div class="flex flex-col">
-								<span class="text-[var(--text-muted)]">Avg Tool Error</span>
+							<div
+								class="flex flex-col"
+								title="Root-mean-square of normalized residuals (measured − reconstructed) / σ over all finite logs. Median over depths."
+							>
+								<span class="text-[var(--text-muted)]">RMS Misfit (σ)</span>
 								<span class="mono-num text-xs font-semibold text-[var(--text-primary)]">
-									{mmSummary.avg_error_mean !== null ? `${fmtNum(mmSummary.avg_error_mean, 1)}%` : '—'}
+									{mmSummary.misfit_rms_p50 != null ? `${fmtNum(mmSummary.misfit_rms_p50, 2)}σ` : '—'}
 								</span>
 							</div>
 						</div>
+						{#if mmSummary.per_log_misfit && mmSummary.per_log_misfit.length > 0}
+							<div class="mt-1.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10px]">
+								<div class="mb-0.5 text-[var(--text-muted)]">
+									Misfit by Log <span class="text-[9px]">(bias &gt; 0: measured reads higher than model)</span>
+								</div>
+								<table class="w-full">
+									<thead>
+										<tr class="text-left text-[9px] text-[var(--text-muted)]">
+											<th class="font-medium">Log</th>
+											<th class="text-right font-medium">σ</th>
+											<th class="text-right font-medium">RMS</th>
+											<th class="text-right font-medium">Bias</th>
+											<th class="text-right font-medium">Share</th>
+										</tr>
+									</thead>
+									<tbody>
+										{#each mmSummary.per_log_misfit as pl (pl.log)}
+											<tr class="mono-num">
+												<td class="font-semibold text-[var(--text-primary)]">{pl.log}</td>
+												<td class="text-right text-[var(--text-muted)]">{pl.sigma != null ? fmtNum(pl.sigma, pl.sigma < 1 ? 3 : 1) : '—'}</td>
+												<td class="text-right {pl.rms_sigma > 3 ? 'text-rose-600' : pl.rms_sigma > 1.5 ? 'text-amber-600' : 'text-emerald-600'}">
+													{fmtNum(pl.rms_sigma, 2)}σ
+												</td>
+												<td class="text-right text-[var(--text-primary)]">{pl.bias_sigma > 0 ? '+' : ''}{fmtNum(pl.bias_sigma, 2)}σ</td>
+												<td class="text-right font-semibold {pl.share_pct >= 40 ? 'text-rose-600' : 'text-[var(--text-primary)]'}">{fmtNum(pl.share_pct, 0)}%</td>
+											</tr>
+										{/each}
+									</tbody>
+								</table>
+							</div>
+						{/if}
 						{#if mmSummary.rt_curve}
 							<div class="mt-1.5 border-t border-[var(--border-hairline)] pt-1.5 grid grid-cols-3 gap-1 text-[10px]">
 								<div class="flex flex-col">
@@ -2482,7 +2570,12 @@
 									</span>
 								</div>
 								<div class="flex flex-col">
-									<span class="text-[var(--text-muted)]">Water Sat (Sw)</span>
+									<span
+										class="text-[var(--text-muted)]"
+										title="SWT_MM from the inversion's stage-2 partition with default Rw / a / m / n. QC only; the Saturation step owns SWT."
+									>
+										{mmSummary.sw_curve ?? 'SWT_MM'} (QC only)
+									</span>
 									<span class="mono-num text-[11px] font-semibold text-blue-600">
 										{mmSummary.sw_mean != null ? `${fmtNum(mmSummary.sw_mean * 100, 1)}%` : '—'}
 									</span>
@@ -2502,6 +2595,79 @@
 									</span>
 								</div>
 							</div>
+						{/if}
+						{#if mmSummary.n_equations != null && mmSummary.n_unknowns != null}
+							<div class="mt-1.5 border-t border-[var(--border-hairline)] pt-1.5 grid grid-cols-3 gap-1 text-[10px]">
+								<div class="flex flex-col">
+									<span class="text-[var(--text-muted)]">Equations / Unknowns</span>
+									<span
+										class="mono-num text-[11px] font-semibold {mmSummary.n_equations < mmSummary.n_unknowns
+											? 'text-rose-600'
+											: mmSummary.n_equations === mmSummary.n_unknowns
+												? 'text-amber-600'
+												: 'text-emerald-600'}"
+									>
+										{mmSummary.n_equations} / {mmSummary.n_unknowns}
+									</span>
+								</div>
+								<div class="flex flex-col">
+									<span class="text-[var(--text-muted)]">Low-Confidence Rows</span>
+									<span class="mono-num text-[11px] font-semibold {(mmSummary.low_conf_rows ?? 0) > 0 ? 'text-amber-600' : 'text-[var(--text-primary)]'}">
+										{mmSummary.low_conf_rows ?? 0}{mmSummary.low_conf_pct != null ? ` (${fmtNum(mmSummary.low_conf_pct, 1)}%)` : ''}
+									</span>
+								</div>
+								<div class="flex flex-col">
+									<span class="text-[var(--text-muted)]">Badhole De-weighted</span>
+									<span
+										class="mono-num text-[11px] font-semibold text-[var(--text-primary)]"
+										title={mmSummary.bad_hole_channel_weights
+											? Object.entries(mmSummary.bad_hole_channel_weights)
+													.map(([k, v]) => `${k} ×${v}`)
+													.join(', ')
+											: ''}
+									>
+										{mmSummary.badhole_deweighted_rows ?? 0} pts
+									</span>
+								</div>
+							</div>
+						{/if}
+						{#if mmSummary.input_provenance && mmSummary.input_provenance.length > 0}
+							<div class="mt-1.5 border-t border-[var(--border-hairline)] pt-1.5 text-[10px]">
+								<div class="mb-0.5 text-[var(--text-muted)]">Input Curves Used</div>
+								<div class="flex flex-wrap gap-1">
+									{#each mmSummary.input_provenance as p (p.log)}
+										<span
+											class="mono-num rounded-xs border px-1 py-0.5 text-[9.5px] {p.source === 'hc_corrected'
+												? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+												: p.source === 'enhanced'
+													? 'border-sky-300 bg-sky-50 text-sky-700'
+													: p.used
+														? 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)]'
+														: 'border-rose-300 bg-rose-50 text-rose-700 line-through'}"
+											title={[
+												`${p.log} ← ${p.column ?? 'missing'} (${p.source})`,
+												p.conditioning.length ? `conditioning: ${p.conditioning.join(', ')}` : '',
+												p.badhole_spliced_rows ? `badhole reconstructed: ${p.badhole_spliced_rows} pts` : '',
+												p.barite_masked_rows ? `barite masked: ${p.barite_masked_rows} pts` : '',
+												`finite: ${p.finite_rows} pts`
+											]
+												.filter(Boolean)
+												.join('\n')}
+										>
+											{p.log}{p.column && p.column !== p.log ? `←${p.column}` : ''}{p.badhole_spliced_rows
+												? ` ·BH ${p.badhole_spliced_rows}`
+												: ''}{p.barite_masked_rows ? ` ·Ba ${p.barite_masked_rows}` : ''}
+										</span>
+									{/each}
+								</div>
+							</div>
+						{/if}
+						{#if mmSummary.warnings && mmSummary.warnings.length > 0}
+							<ul class="mt-1.5 space-y-0.5 rounded-xs border border-amber-200 bg-amber-50/60 px-1.5 py-1 text-[10px] leading-snug text-amber-800">
+								{#each mmSummary.warnings as w, wi (wi)}
+									<li>⚠ {w}</li>
+								{/each}
+							</ul>
 						{/if}
 					</div>
 				{/if}

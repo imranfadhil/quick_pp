@@ -144,7 +144,53 @@ export interface LithologyTrackSpec {
 	rhobEndpoint: number;
 }
 
-export const LITHOLOGY_TRACK_SPECS: LithologyTrackSpec[] = [
+/**
+ * Left-to-right stacking order of the lithology track (and its legend). Non-reservoir
+ * components sit on the left, the reservoir framework sits next to the pore fluids:
+ * clays & micas -> organics -> silt -> heavy minerals / tight cements -> evaporites
+ * -> feldspars -> carbonates -> quartz. Mnemonics not listed keep their relative order
+ * and are appended before quartz.
+ */
+export const LITHOLOGY_STACK_ORDER: readonly string[] = [
+	'VCLAY',
+	'VILLI',
+	'VSMEC',
+	'VCHLO',
+	'VKAOL',
+	'VGLAUC',
+	'VMUSC',
+	'VBIOT',
+	'VCOAL',
+	'VKERO',
+	'VSILT',
+	'VPYRI',
+	'VSIDE',
+	'VANKE',
+	'VANHY',
+	'VGYPS',
+	'VHALI',
+	'VALBI',
+	'VKFELD',
+	'VFELD',
+	'VDOLO',
+	'VCALC',
+	'VSAND'
+];
+
+function orderLithologySpecs(specs: LithologyTrackSpec[]): LithologyTrackSpec[] {
+	const rank = (m: string): number => {
+		const i = LITHOLOGY_STACK_ORDER.indexOf(m);
+		if (i >= 0) return i;
+		// Unlisted components: just before quartz
+		return LITHOLOGY_STACK_ORDER.length - 1.5;
+	};
+	return specs
+		.map((spec, idx) => ({ spec, idx }))
+		.sort((a, b) => rank(a.spec.mnemonic) - rank(b.spec.mnemonic) || a.idx - b.idx)
+		.map(({ spec }) => spec);
+}
+
+const LITHOLOGY_TRACK_SPECS_UNORDERED: LithologyTrackSpec[] = [
 	{
 		mnemonic: 'VCLAY',
 		altMnemonic: 'VSHALE',
@@ -377,6 +423,10 @@ export const LITHOLOGY_TRACK_SPECS: LithologyTrackSpec[] = [
 		rhobEndpoint: 2.64
 	}
 ];
+
+export const LITHOLOGY_TRACK_SPECS: LithologyTrackSpec[] = orderLithologySpecs(
+	LITHOLOGY_TRACK_SPECS_UNORDERED
+);
 
 export const MINERAL_TO_CURVE_MNEMONIC: Record<string, string> = {
 	QUARTZ: 'VSAND',
