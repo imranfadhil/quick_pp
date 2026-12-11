@@ -151,10 +151,35 @@ Brushing support per view (single-well). **Lasso** views accept a lasso or box s
 
 ---
 
-## Detailed Technical References
+## Detailed Technical References (Two-Tier SSOT)
+
+`quick_pp` structures its technical documentation in two indexed SSOT tiers backed by `SSOTReferenceRegistry` (`quick_pp/app/backend/services/ssot_reference.py`) and served to MkDocs, the AI Assistant/MCP server, and `GET /quick_pp/reference/{anchor}`:
+
+### Tier 1 — Workflow SSOT (Step Sequence, Curve Contracts & Core Equations)
 
 - [**Single-Well Petrophysical Workflow**](single_well.md):
   Covers the 7-step deterministic evaluation pipeline (starting from Well & Ancillary setup through Data & QA/QC to CPI reporting) and the 2 standalone modules (Core & Pc Prep, Source Rock & TOC).
 
 - [**Multi-Well Field Evaluation Workflow**](multi_well.md):
-  Covers the 7-step field characterization pipeline (including FZI/Winland/Lucia rock typing and power-law `PERM_TRANS` transforms), the 5 standalone specialized modules (Multi-Well Evaluation, SCAL & Rel-Perm, Formation Pressure & Contacts, RT Classifier, Conformal PIML), and the [Deliverables Export](multi_well.md#mw-standalone-deliverables) (static, dynamic and PRMS handover packages).
+  Covers the 7-step field characterization pipeline (including FZI/Winland/Lucia rock typing and power-law/cloud `PERM_TRANS` transforms), the 5 standalone specialized modules (Multi-Well Evaluation, SCAL & Rel-Perm, Formation Pressure & Contacts, RT Classifier, Conformal PIML), and the [Deliverables Export](multi_well.md#mw-standalone-deliverables) (static, dynamic and PRMS handover packages).
+
+### Tier 2 — Technical Method Specifications (`docs/workflows/methods/`)
+
+Deep-dive specifications comparing algorithmic modes, fallback tiers, P-T / basis conventions, and automated gate checks:
+
+| Domain | Method Specification | Key Topics Covered |
+| :--- | :--- | :--- |
+| **QA/QC & Conditioning** | [Logging Environment, Borehole QC, Depth Alignment & Normalization](methods/environment_and_borehole_qc.md) | Onshore/offshore P-T, `WL`/`LWD` env corrections, 2–4 curve radial invasion, `*_SIGMA`/`*_QC_CONF`, depth alignment, SP QC, `quantile`/`histogram` normalization, 8-method imputation |
+| **QA/QC & Conditioning** | [Resolution Enhancement & Nuclear Harmonization](methods/resolution_enhancement.md) | VRF forward model, `enhance_all` vs. `match_finest`, constrained Huber vs. Wiener, Morozov noise cap, verification gates |
+| **QA/QC & Litho-Poro** | [Bad-Hole Flagging, Coal Flagging & Multi-Stage Reconstruction](methods/badhole_and_coal.md) | 4-criterion `BADHOLE`, multi-log `COAL_FLAG` guards, `DTC → RHOB/NPHI → DTS` chain, `nphi_scope`, anti-circularity |
+| **Lithology & Porosity** | [Lithology Inversion, Thin Beds, Shale Porosity & Kerogen](methods/lithology_and_thin_beds.md) | SSC, Carbonate (`neu_den`/`den_pef`/vugs), Multi-Mineral 2-stage BLS vs. SLSQP, Thomas-Stieber/Hagiwara, 3-tier shale porosity, kerogen |
+| **Lithology & Porosity** | [Continuous Apparent Fluid Density ($\rho_{fl}$) & Fluid Systems](methods/fluid_density.md) | `Static` vs. `Mud & Zonal` vs. `Auto Iterative` (`RHO_FL_TIER` 1/2/3), WBM/OBM/Gaymard-Poupon, `PRESSURE_SYSTEM` Fluid Systems |
+| **Lithology & Porosity** | [Neutron-Density Hydrocarbon Correction](methods/hc_correction.md) | `Crossplot` vs. `Invaded Zone` vs. `Flushed Zone` (`sxo`), `Constant` vs. `Dynamic P-T`, `target_mode` (`bulk`/`solid`), coal/badhole skips |
+| **Permeability** | [Single-Well Permeability & DST $kh$ Calibration](methods/permeability_and_dst.md) | Choo (`PHIT`-only) vs. basis-following empirical models, 3 `Swirr` sources, `lsq_linear` calibration, 3-tier commingled DST $kh$ |
+| **Saturation & Fluids** | [Fluid Saturation Evaluation, $m(\phi)$, Flushed-Zone $S_{xo}$ & Fluid Typing](methods/saturation_and_fluid_typing.md) | 5 saturation models & HCPV closure, Dual Water/WS sub-modes, SP $R_w$, continuous $m(\phi)$, 3-tier `SXO` & bulk volumes, 7 fluid typing modes |
+| **Core Lab & SCAL** | [Core Conditioning, Grain Density, Auto-Facies & SCAL / Rel-Perm](methods/core_prep_and_scal.md) | Depth shifting, overburden vs. log stress, Klinkenberg/CBW, grain density Ridge/Huber, auto-facies parser, Static SCAL & LET→Corey Rel-Perm |
+| **Field Rock Typing** | [Multi-Well Rock Typing & Field Permeability Transforms](methods/rock_typing_and_perm_transforms.md) | FZI/Winland/Lucia/Vshale, GMM/Lorenz cutoffs, Facies concordance, Power-Law/Semi-Log/Multivariate vs. Geostatistical Cloud Transform |
+| **Pressure & SHF** | [Formation Pressure Testing (FPT) & Saturation-Height Modeling (SHF)](methods/fpt_and_shf.md) | FPT compartments, ANCOVA offsets, `fpt_remarks` auto-QC, `SCAL` vs. `Pseudo-J` SHF, 2-stage `ContactOptimizer`, fluid limits |
+| **Reserves & Upscaling** | [Reservoir Summary, Cutoff Sensitivity, Upscaling & Volumetrics](methods/ressum_upscaling_and_volumetrics.md) | 4-level flagging, 3-stage PRMS cutoffs, Cardwell-Parsons blocking, single-well LHS CPI & multi-well `log_average` vs. 1D hypsometric `shf` |
+| **Machine Learning** | [Supervised Rock-Type Classification & Conformal PIML](methods/ml_rock_typing_and_conformal.md) | 3 RT ensemble classifiers (15 features, core QC filters), Conformal PIML (7 physics features, locally weighted `[P10, P90]`, mineral closure) |
+| **QA Gates & Handover** | [Automated Subsurface Gate Checks & Deliverables Export](methods/gate_checks_and_deliverables.md) | Complete catalog of `CHK-01`–`CHK-13` & `GATE-01`–`GATE-10` (incl. 4-stage STOIIP reconciliation), 6 export profiles, `SATNUM` lumping |

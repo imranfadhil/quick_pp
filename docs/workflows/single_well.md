@@ -157,6 +157,7 @@ flowchart TD
 
 * **Input Data:** Well Header metadata, Hole Sections table, Stratigraphic Tops & Fluid Contacts, Directional survey (`MD`, `INC`, `AZI`), Routine Core (`CPORE`, `CPERM`, `CGD`), SCAL $P_c$ tables, FPT pressure/mobility points  
 * **Output Data:** Synthesized `BS` & mud program, continuous `TVD`, `TVDSS`, `DX`, `DY`, Dogleg Severity (`DLS`), registered formation `ZONES`
+* **Method Deep-Dives (Tier 2):** [Environment & Mud-Program QC](methods/environment_and_borehole_qc.md#method-env-corrections) · [Project Fluid Systems & P-T](methods/fluid_density.md#method-fluid-systems-pt) · [Core Description Auto-Facies](methods/core_prep_and_scal.md#method-core-description-autofacies) · [FPT Remark Auto-QC](methods/fpt_and_shf.md#method-fpt-remarks-qc)
 
 ---
 
@@ -216,6 +217,7 @@ flowchart TD
 
 * **Input Curves:** `CALI`, `BS`, `GR`, `RHOB`, `DRHO`, `NPHI`, `RT`, `RMED`, `RXO`, `DTC`, Hole Sections & Header Environment  
 * **Output Curves:** `BADHOLE`, `BADHOLE_BASE`, `BS`, `DCALI`, `*_ENV_CORR`, `*_CORR_DELTA`, `*_SIGMA`, `*_QC_CONF`, `*_QC_STATUS`, `ENV_QC_REASON`, `HOLE_SEVERITY`, `ENV_TEMP_C`, `INVASION_FLAG`, `INVASION_PROFILE`, `DI_IN`, `GR_ENH`, `NPHI_ENH`, `RHOB_ENH`, `DECONV_WEIGHT`, `*_IMP`, `*_ORI`, `*_RECON`
+* **Method Deep-Dives (Tier 2):** [Environment, Borehole QC, Invasion & Depth Alignment](methods/environment_and_borehole_qc.md) · [Resolution Enhancement & Huber Deconvolution](methods/resolution_enhancement.md) · [Bad-Hole Flagging & Reconstruction](methods/badhole_and_coal.md)
 
 ---
 
@@ -281,20 +283,17 @@ flowchart TD
       
       $$\phi_e = \max\left(0, \;\phi_t - V_{\text{clay}} \cdot \phi_{\text{clay}}\right) \quad \text{or} \quad \phi_e = \phi_t (1 - V_{\text{sh}})$$
 
-* **Continuous fluid density ($\rho_{fl}$):** Offers `Static` scalar $\rho_{fl}$, `Mud & Zonal Profile` (Batzle & Wang brine for WBM or P-T corrected base oil for OBM/SBM, wired to Well Header & Hole Section `mud_type`, `rmf`, and `mud_salinity`; each section's filtrate takes its values from the section, derives the missing one of salinity / $R_{mf}$ from the other, or falls back to the manual entry), and `Auto Iterative (Rxo / Sw^0.2)` (3-tier coupled $\rho_{fl}$–$\phi_D$ solver degrading gracefully from $S_{xo}$ to Poupon $S_w^c$ to zonal $S_{hr}$). Emits QC curves `RHO_FL`, `RHO_MF`, `SXO_EST`, `PHID_RAW_100`, and `RHO_FL_TIER` displayed on the **Porosity Methods vs Depth + Core** plot.
-
-* **Coal Seam Flagging, Badhole RHOB Reconstruction, NPHI–RHOB HC Correction & Reversible Manual Overrides:**
-  Detects low-density, high-neutron coal beds (`COAL_FLAG`, `coal_flagging_from_df`) using threshold bounds (`RHOB`, `NPHI`), rolling-trend deviation, seam gap bridging, and adaptive gradient shoulder recovery so adjacent reservoir sand boundaries are not over-flagged. Candidates are rejected when they look like shale or washout rather than coal: `GR` above `gr_max` (85 API; `CGR` preferred over `GR`), `RT` below `rt_min` (5 ohm.m) or without `rt_contrast_min` contrast against its surroundings, `DTC` below `dtc_min`, `PEF` above `pef_max`, `DCALI` above `washout_dcali`, or `DRHO` above `drho_max`. Rejected samples are never recovered by bridging, buffering or shoulder tracing. Supports `badhole_treatment` (`reconstruct`, `vsh_gr`, `interpolate`, `none`, `ignore`) including a dedicated **Bad-Hole Reconstruction** chain that runs in the order `DTC` → `RHOB` / `NPHI` → `DTS`, so repaired curves anchor later ones:
-  * **`DTC`** (`reconstruct_badhole_dtc`): repairs cycle skips and washout mud arrivals using `auto` (good-hole Ridge → locally calibrated Faust → despike), `multivariate`, `faust`, or `despike`. Emits `DTC_CORR`.
-  * **`RHOB` / `NPHI`** (`reconstruct_badhole_nd`, `reconstruct_badhole_rhob`): `auto`, `multivariate` Ridge, local `gardner`, or `den_correction`, emitting `RHOB_DEN_CORR`, `RHOB_SYN`, `DEN_CORR_FLAG`. `NPHI` follows `nphi_scope`: `severe_only` (default, only where `DCALI` $\ge$ 3.5 in, `NPHI` is out of bounds or `NPHI_QC_CONF` is low), `all_badhole`, or `rhob_only`. `neu_correction` rebuilds water-filled `NPHI` from a repaired `RHOB` (inverse of `den_correction`), giving `NPHI_NEU_CORR` and `NEU_CORR_FLAG`. Raw `NPHI` is never used to predict `RHOB`, or the reverse, on the same interval.
-  * **`DTS`** (`reconstruct_badhole_dts`): Castagna mudrock line or Ridge anchored on repaired `DTC` and `RHOB`, with $V_p/V_s$ clamped to 1.42–3.0.
-  Results appear in the right-pane **Badhole Treatment QC** plot. Light-hydrocarbon invasion correction (`neu_den_xplot_hc_correction`, `invaded_zone_hc_correction` with per-depth dynamic P-T `rho_mf`/`hi_mf`/`hi_hc` profiles, and `sxo_hc_correction` with right-pane **HC Correction QC** plot) automatically skips `COAL_FLAG` and `BADHOLE` intervals so coal seams and washouts are never falsely projected. Well-scoped, interval-based **Manual Overrides** force or clear `COAL_FLAG` and `BADHOLE` non-destructively while preserving `COAL_BASE` and `BADHOLE_BASE`.
+* **Continuous Fluid Density ($\rho_{fl}$), HC Correction & Bad-Hole Treatment Modes:**
+  * **Fluid Density Modes** ([full spec](methods/fluid_density.md#method-fluid-density-modes)): `Static` scalar $\rho_{fl}$; `Mud & Zonal Profile` (Batzle & Wang brine for WBM or P-T base oil for OBM/SBM wired to Hole Sections + zonal $S_{hr}$); or `Auto Iterative (Rxo / Sw^0.2)` (coupled fixed-point $\rho_{fl}$–$\phi_D$ solver auto-degrading per sample across Tier 1 `Rxo` $\to$ Tier 2 Poupon $S_w^c$ $\to$ Tier 3 zonal $S_{hr}$, emitting `RHO_FL`, `RHO_MF`, `SXO_EST`, `PHID_RAW_100`, `RHO_FL_TIER`).
+  * **HC Correction Modes** ([full spec](methods/hc_correction.md#method-hc-correction-modes)): `Crossplot` (analytical `VSH_GR` ray projection), `Invaded Zone Standard` (`S_hi` grid search + Segesman-Liu excavation), or `Flushed Zone (Sxo)` (direct $(1-S_{xo})$ stripping without `GR` anchor, for radioactive sands/carbonates), paired with `Constant` vs. `Dynamic P-T` fluid profiles ([P-T comparison](methods/hc_correction.md#method-hc-pt-profiles)). All modes automatically skip `COAL_FLAG` and `BADHOLE`.
+  * **Coal Flagging & Multi-Stage Bad-Hole Reconstruction** ([full spec](methods/badhole_and_coal.md)): Multi-log guarded `COAL_FLAG` (rejecting high-`GR`, low-`RT`, low-`DTC`, high-`PEF`, or washout candidates); `badhole_treatment` (`reconstruct`, `interpolate`, `ignore`, `none`); and ordered reconstruction chain **`DTC` $\to$ `RHOB`/`NPHI` $\to$ `DTS`** with `nphi_scope` (`severe_only` default, `all_badhole`, `rhob_only`), anti-circularity (never using raw `NPHI` to predict `RHOB` or vice versa), and reversible interval **Manual Overrides** preserving `COAL_BASE` and `BADHOLE_BASE`.
 
 * **Vsh Calibration, Porosity Comparison (`CPORE` vs. Project-Basis Porosity) & Spectral Crossplots:**
   Select `GR`, `SGR`, `CGR`, `CGR_SYN = a_Th × THOR + a_K × POTA`, `SP`, or `min(GR, SP)` in **Vshale Calibration**. Core-to-log porosity parity (`CPORE`) uses the porosity curve of the project [basis](index.md#porosity-saturation-basis-contract) (`PHIT` by default), shown in the top bar. Use **Porosity Methods vs Depth + Core** to compare density, neutron-density crossplot, Wyllie/Hunt-Raymer sonic, and weighted/arithmetic/RMS (`avg_gaymard`) porosity methods against `CPORE` (matched within 0.5 m, excluding flagged coal and badhole samples). Spectral right-pane crossplots (`THOR` vs `POTA`, `PEF` vs `POTA`, `PEF` vs `Th/K`) provide clay mineralogical diagnostics.
 
 * **Input Curves:** `GR`, `CGR`, `SGR`, `SP`, `RHOB`, `NPHI`, `PEF`, `DTC`, `POTA`, `THOR`, `URAN`, optional `*_ENV_CORR` / `*_ENH`  
 * **Output Curves:** `VSHALE`, `VSH_SP`, `VSAND`, `VSILT`, `VCLAY`, `VCALC`, `VDOLO`, `PHIT`, `PHIE`, `PHIS`, `PHI_VUG`, `RHOM`, `COAL_FLAG`, `DTC_CORR`, `RHOB_DEN_CORR`, `RHOB_SYN`, `DEN_CORR_FLAG`, `NPHI_NEU_CORR`, `NEU_CORR_FLAG`, `PHIT_CONSTRUCTED`, `NPHI_HC`, `RHOB_HC`, optional `VSH_LAM`, `VSH_DIS`, `VSH_STR`, `PHIT_SAND`, `RSAND_TS`, `RHO_FL`, `RHO_MF`
+* **Method Deep-Dives (Tier 2):** [Lithology, Thin Beds & Multi-Mineral](methods/lithology_and_thin_beds.md) · [Fluid Density ($\rho_{fl}$) Modes](methods/fluid_density.md) · [HC Correction Modes & Dynamic P-T](methods/hc_correction.md) · [Bad-Hole & Coal Reconstruction](methods/badhole_and_coal.md)
 
 ---
 
@@ -357,6 +356,7 @@ flowchart TD
 
 * **Input Curves:** `PHIT`, `VCLAY`, `VSILT` (or `VSHALE` fallback), `SWIRR` parameter, optional `PHIT_SAND`, `VSH_LAM`, `VSH_DIS`, Core `CPERM`, Perf/DST table  
 * **Output Curves:** `PERM` (mD), Core calibration metrics ($\log_{10}\text{RMSE}$, $\log_{10}\text{MAE}$, Factor Error $10^{\text{RMSE}}$, $R^2$), per-test DST $kh$ comparison
+* **Method Deep-Dive (Tier 2):** [Single-Well Permeability, $S_{\text{wirr}}$ Sources & DST $kh$ Calibration](methods/permeability_and_dst.md)
 
 * **Permeability comparison:** Run Permeability, then select **Permeability Methods
   vs Depth + Core** from the Crossplot dropdown to overlay Choo, Kozeny-Carman, Timur,
@@ -439,6 +439,7 @@ flowchart TD
 
 * **Input Curves:** `RT`, `PHIT`, `PHIE`, `VSHALE`, `VCLAY`, `TVDSS`/`TVD`, `NPHI`, `RHOB`, `SP`, optional `RSAND_TS`, `DTC`, `DTS`, `TGAS`, `C1`–`NC5` / mud-gas peaks  
 * **Output Curves:** `SWT`, `SWE`, `SXOT`, `SXOE`, `SXO_TIER`, `CBW`, `BVWE`, `BVW`, `BVW_IRR`, `BVHC`, `BVH_RES`, `BVH_MOV`, `M_CALC`, `FLUID_TYPE`, `HC_FLAG`, `HC_TYPE_FLAG`, `GQ_FLAG`, `GAS_WH`, `GAS_BH`, `GAS_CH`, `GAS_GQR`, `GAS_C1_C2`, `GAS_C1_C3`, `GAS_FLAG`, `OIL_FLAG`, `UNC_FLAG`, `RHO_HC`, `VOIL`, `VGAS`, `VUNC`
+* **Method Deep-Dive (Tier 2):** [Saturation Models, Dual Water/WS, $m(\phi)$, Flushed-Zone $S_{xo}$ & Fluid Typing](methods/saturation_and_fluid_typing.md)
 
 ---
 
@@ -476,6 +477,7 @@ flowchart TD
 
 * **Input Data:** `VCLAY`/`VSHALE`, `PHIT`/`SWT` (default) or `PHIE`/`SWE`, `PERM_TRANS`/`PERM`, `FLUID_TYPE`, Stratigraphic `ZONES`  
 * **Output Data:** `RES_FLAG`, `PAY_FLAG`, Zonal rollup table, Cutoff sensitivity curves, Blocked cellular & step-profile logs, Stochastic P10/P50/P90 CPI bands
+* **Method Deep-Dive (Tier 2):** [Reservoir Summary, PRMS Cutoffs, Log Blocking & Stochastic Uncertainty](methods/ressum_upscaling_and_volumetrics.md)
 
 ---
 
@@ -487,6 +489,7 @@ flowchart TD
   * **Borehole QC & Invasion Audit Integration:** Automatically tabulates mud-program Hole Sections, bad-hole percentages, per-sensor environmental correction deltas, `*_SIGMA` uncertainty, `*_QC_CONF` sensor reliability, documented assumptions, and radial invasion ($R_{xo}/R_t$ vs. $R_{mf}/R_w$) movable-hydrocarbon statistics alongside high-DPI QC plots.
   * **Pre-Render Subsurface Gate-Check Audit (`CHK-01`+):** Executes automated QA/QC verification gates across borehole conditioning, depth alignment, core parity, saturation physics, and uncertainty propagation, flagging anomalies with severity ratings and required handover remediation actions.
   * **Customizable Sections & Export:** Supports per-section petrophysicist notes, optional AI narrative synthesis, high-DPI composite CPI plots, and paginated A4 PDF compilation.
+* **Method Deep-Dive (Tier 2):** [Automated Subsurface Gate Checks (`CHK-01`–`CHK-13`) & Report Presets](methods/gate_checks_and_deliverables.md#method-report-gate-checks)
 
 ---
 
@@ -538,6 +541,7 @@ flowchart TD
 
 * **Input Data:** Core plugs table (`DEPTH`, `CPORE`, `CPERM`, `CGRAIN_DENSITY`), Overburden stress parameters, Lab/Reservoir IFT and contact angles, driver logs (`GR`, `CGR`, `SGR`, `RHOB`, `NPHI`, `M_LITH`, `N_LITH`, `AI`)  
 * **Output Data:** `CPOR_SHIFTED`, `CPERM_SHIFTED`, `SV_EST`, `PP_EST`, `NU_DYN`, `NCS_EST`, Stress/Klinkenberg-corrected core properties, Scaled $P_c$ curves, Project-scoped grain-density correlation (`RHOM`)
+* **Method Deep-Dive (Tier 2):** [Core Depth Shifting, Overburden/Klinkenberg, Grain Density & Auto-Facies](methods/core_prep_and_scal.md)
 
 ---
 

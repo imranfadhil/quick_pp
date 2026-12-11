@@ -1,19 +1,30 @@
-"""Tests for Petrophysical Single-Source-of-Truth (SSOT) synchronization and grounding."""
+"""Tests for Petrophysical Single-Source-of-Truth (SSOT) synchronization, Tier 2 methods, and drift guards."""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from quick_pp.app.backend.mcp_server import tool_get_workflow_technical_reference
 from quick_pp.app.backend.services.ssot_reference import (
+    METHOD_ALIASES,
     STEP_ALIASES,
     SSOTReferenceRegistry,
+    get_method_reference,
+    get_reference_by_anchor,
     get_step_reference,
     query_workflow_reference,
 )
+from quick_pp.app.backend.services.ssot_reference import router as reference_router
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DOCS_WORKFLOWS = REPO_ROOT / "docs" / "workflows"
+DOCS_METHODS = DOCS_WORKFLOWS / "methods"
+DOCS_API = REPO_ROOT / "docs" / "api"
+MKDOCS_YML = REPO_ROOT / "mkdocs.yml"
 FRONTEND_SHELL = (
     REPO_ROOT / "quick_pp" / "app" / "frontend" / "src" / "lib" / "components" / "shell"
 )
@@ -39,7 +50,7 @@ def test_single_well_step_1_and_2_swapped_in_ssot():
 
 
 def test_all_step_aliases_resolve_to_existing_markdown_anchors():
-    """Every alias in STEP_ALIASES must resolve to a parsed markdown anchor with non-empty body."""
+    """Every alias in STEP_ALIASES must resolve to a parsed Tier 1 anchor with non-empty body."""
     reg = SSOTReferenceRegistry()
     reg._ensure_loaded()
 
@@ -54,6 +65,31 @@ def test_all_step_aliases_resolve_to_existing_markdown_anchors():
             assert len(lines) >= 2, (
                 f"Anchor '{target_anchor}' for '{scope}:{alias}' has an empty body"
             )
+
+
+def test_all_method_aliases_resolve_to_existing_tier2_anchors():
+    """Every alias in METHOD_ALIASES must resolve to a non-empty Tier 2 anchor in docs/workflows/methods/."""
+    reg = SSOTReferenceRegistry()
+    reg._ensure_loaded()
+
+    method_anchors = reg._cache["methods"]["anchors"]
+    assert method_anchors, (
+        "Expected Tier 2 anchors parsed from docs/workflows/methods/*.md"
+    )
+
+    for alias, target_anchor in METHOD_ALIASES.items():
+        assert target_anchor in method_anchors, (
+            f"METHOD_ALIASES['{alias}'] points to missing Tier 2 anchor '{target_anchor}'"
+        )
+        content = get_method_reference(alias)
+        lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+        assert len(lines) >= 3, (
+            f"Tier 2 anchor '{target_anchor}' (alias '{alias}') has an empty/stub body"
+        )
+        meta = get_reference_by_anchor(target_anchor)
+        assert meta is not None
+        assert meta["scope"] == "methods"
+        assert meta["source"].startswith("docs/workflows/methods/")
 
 
 def test_permeability_ssot_accuracy_and_fzi_scope_placement():
@@ -86,7 +122,7 @@ def test_permeability_ssot_accuracy_and_fzi_scope_placement():
 
 
 def test_frontend_stepper_and_guide_anchors_match_ssot_markdown():
-    """Anchors referenced in WorkflowStepper.svelte and WorkflowGuideSheet.svelte must match SSOT docs."""
+    """Anchors referenced in WorkflowStepper.svelte and WorkflowGuideSheet.svelte must match Tier 1 SSOT."""
     reg = SSOTReferenceRegistry()
     reg._ensure_loaded()
     all_doc_anchors = set(reg._cache["single-well"]["anchors"]) | set(
@@ -123,93 +159,286 @@ def test_frontend_stepper_and_guide_anchors_match_ssot_markdown():
         f"only_in_guide={guide_ids - all_doc_anchors}, only_in_docs={all_doc_anchors - guide_ids}"
     )
 
-    # Verify Choo formula in WorkflowGuideSheet matches quick_pp implementation
-    assert "10^(6·V_clay + 3·V_silt)" in guide_src
+    # Verify Choo formula in WorkflowGuideSheet matches quick_pp implementation (default 6/3 or tunable c_clay/c_silt)
+    assert (
+        "10^(c_clay·V_clay + c_silt·V_silt)" in guide_src
+        or "10^(6·V_clay + 3·V_silt)" in guide_src
+    )
     assert "PERM_TRANS" in guide_src
 
 
-def test_query_workflow_reference_finds_latest_enhancements():
-    """Query engine should retrieve sections for Hole Sections, radial invasion, and cutoff sensitivity."""
+def test_query_workflow_reference_tier1_step_routing():
+    """Tier 1 step-scoped queries should route accurately to the corresponding workflow steps."""
     hs_hits = query_workflow_reference(
-        "hole sections bit size rmf", scope="single-well"
+        "hole sections bit size rmf", scope="single-well", include_methods=False
     )
     assert hs_hits and hs_hits[0]["anchor"] == "sw-step-1-ancillary"
 
     inv_hits = query_workflow_reference(
-        "radial invasion rxo di sigma sensor confidence", scope="single-well"
+        "radial invasion rxo di sigma sensor confidence",
+        scope="single-well",
+        include_methods=False,
     )
     assert inv_hits and inv_hits[0]["anchor"] == "sw-step-2-qaqc"
 
     sens_hits = query_workflow_reference(
-        "cutoff sensitivity prms hcpv cardwell parsons", scope="single-well"
+        "cutoff sensitivity prms hcpv cardwell parsons",
+        scope="single-well",
+        include_methods=False,
     )
     assert sens_hits and sens_hits[0]["anchor"] == "sw-step-6-ressum"
 
-    # v0.3.9 enhancements grounding checks
     da_hits = query_workflow_reference(
-        "inter-log depth alignment tie-in cross-correlation", scope="single-well"
+        "inter-log depth alignment tie-in cross-correlation",
+        scope="single-well",
+        include_methods=False,
     )
     assert da_hits and da_hits[0]["anchor"] == "sw-step-2-qaqc"
 
     hingle_hits = query_workflow_reference(
-        "hingle plot sethi haworth mud-gas pixler", scope="single-well"
+        "hingle plot sethi haworth mud-gas pixler",
+        scope="single-well",
+        include_methods=False,
     )
     assert hingle_hits and hingle_hits[0]["anchor"] == "sw-step-5-saturation"
 
     cloud_hits = query_workflow_reference(
-        "cloud transform p-field variogram geostatistics perm_cloud", scope="multi-well"
+        "cloud transform p-field variogram geostatistics perm_cloud",
+        scope="multi-well",
+        include_methods=False,
     )
     assert cloud_hits and cloud_hits[0]["anchor"] == "mw-step-4-perm-transform"
 
     pj_hits = query_workflow_reference(
-        "pseudo-j leverett global fit height formulation", scope="multi-well"
+        "pseudo-j leverett global fit height formulation",
+        scope="multi-well",
+        include_methods=False,
     )
     assert pj_hits and pj_hits[0]["anchor"] == "mw-step-5-shf"
 
     fac_hits = query_workflow_reference(
-        "vshale drt core facies spearman concordance", scope="multi-well"
+        "vshale drt core facies spearman concordance",
+        scope="multi-well",
+        include_methods=False,
     )
     assert fac_hits and fac_hits[0]["anchor"] == "mw-step-3-rock-typing"
 
-    # v0.3.10 enhancements grounding checks
     desc_hits = query_workflow_reference(
         "auto-facies core_description classify_core_descriptions ditto",
         scope="single-well",
+        include_methods=False,
     )
     assert desc_hits and desc_hits[0]["anchor"] == "sw-step-1-ancillary"
 
     dst_hits = query_workflow_reference(
         "dst_calibration commingled kh_share group_perf_tests",
         scope="single-well",
+        include_methods=False,
     )
     assert dst_hits and dst_hits[0]["anchor"] == "sw-step-4-perm"
 
     bv_hits = query_workflow_reference(
         "bulk volumes sxo_tier_rxo cbw bvwe bvh_mov buckles estimate_rwb",
         scope="single-well",
+        include_methods=False,
     )
     assert bv_hits and bv_hits[0]["anchor"] == "sw-step-5-saturation"
 
     sec_hits = query_workflow_reference(
         "wellsectioncanvas lod tiering track presets",
         scope="multi-well",
+        include_methods=False,
     )
     assert sec_hits and sec_hits[0]["anchor"] == "mw-step-5-shf"
 
     swr_hits = query_workflow_reference(
         "fit_j_sw_with_swr profile-likelihood huber",
         scope="multi-well",
+        include_methods=False,
     )
     assert swr_hits and swr_hits[0]["anchor"] == "mw-standalone-scal-relperm"
 
     rem_hits = query_workflow_reference(
         "fpt_remarks classify_fpt_remark lost_seal supercharged",
         scope="multi-well",
+        include_methods=False,
     )
     assert rem_hits and rem_hits[0]["anchor"] == "mw-standalone-fpt"
 
     deliv_hits = query_workflow_reference(
         "deliverables full_handover static_model dynamic_model satnum petrel cmg",
         scope="multi-well",
+        include_methods=False,
     )
     assert deliv_hits and deliv_hits[0]["anchor"] == "mw-standalone-deliverables"
+
+
+def test_tier2_method_retrieval_and_mcp_routing():
+    """Deep-dive queries and MCP calls must retrieve granular Tier 2 method specs with real sources."""
+    rho_hits = query_workflow_reference(
+        "auto iterative rho_fl_tier mud zonal profile batzle wang gaymard poupon",
+        scope="single-well",
+    )
+    assert rho_hits and rho_hits[0]["scope"] == "methods"
+    assert rho_hits[0]["source"] == "docs/workflows/methods/fluid_density.md"
+
+    hc_hits = query_workflow_reference(
+        "invaded zone standard sxo flushed zone dynamic p-t constant scalar hi_hc",
+        scope="single-well",
+    )
+    assert hc_hits and hc_hits[0]["scope"] == "methods"
+    assert hc_hits[0]["source"] == "docs/workflows/methods/hc_correction.md"
+
+    bh_hits = query_workflow_reference(
+        "reconstruct_badhole_nd anti-circularity nphi_scope severe_only castagna",
+        scope="single-well",
+    )
+    assert bh_hits and bh_hits[0]["scope"] == "methods"
+    assert bh_hits[0]["source"] == "docs/workflows/methods/badhole_and_coal.md"
+
+    gate_hits = query_workflow_reference(
+        "GATE-08 4-stage static dynamic stoiip reconciliation hcpv_dynamic_swof",
+        scope="multi-well",
+    )
+    assert gate_hits and gate_hits[0]["scope"] == "methods"
+    assert (
+        gate_hits[0]["source"]
+        == "docs/workflows/methods/gate_checks_and_deliverables.md"
+    )
+
+    # MCP tool returns accurate Tier 2 source path on both query and direct method alias
+    mcp_q = tool_get_workflow_technical_reference(
+        scope="single-well",
+        query="crossplot vs invaded zone vs flushed zone dynamic p-t hc correction",
+    )
+    assert mcp_q["found"] is True
+    assert mcp_q["source"] == "docs/workflows/methods/hc_correction.md"
+
+    mcp_m = tool_get_workflow_technical_reference(
+        scope="methods",
+        step="rho-fluid",
+    )
+    assert mcp_m["source"] == "docs/workflows/methods/fluid_density.md"
+    assert "Auto Iterative" in mcp_m["reference_content"]
+
+
+def test_all_tier1_and_api_links_to_tier2_methods_resolve():
+    """Every markdown link pointing to docs/workflows/methods/ must resolve to an existing file and anchor."""
+    reg = SSOTReferenceRegistry()
+    reg._ensure_loaded()
+    method_anchors = set(reg._cache["methods"]["anchors"])
+
+    link_re = re.compile(
+        r"\((?:\.\./workflows/)?methods/([\w\-]+\.md)(?:#([\w\-]+))?\)"
+    )
+    files_to_check = [
+        DOCS_WORKFLOWS / "index.md",
+        DOCS_WORKFLOWS / "single_well.md",
+        DOCS_WORKFLOWS / "multi_well.md",
+        *sorted(DOCS_METHODS.glob("*.md")),
+        *sorted(DOCS_API.glob("*.md")),
+    ]
+
+    checked_links = 0
+    for md_file in files_to_check:
+        text = md_file.read_text(encoding="utf-8")
+        for target_file, target_anchor in link_re.findall(text):
+            checked_links += 1
+            assert (DOCS_METHODS / target_file).is_file(), (
+                f"Broken Tier 2 file link in {md_file.relative_to(REPO_ROOT)}: methods/{target_file}"
+            )
+            if target_anchor:
+                assert target_anchor in method_anchors, (
+                    f"Broken Tier 2 anchor link in {md_file.relative_to(REPO_ROOT)}: "
+                    f"methods/{target_file}#{target_anchor}"
+                )
+
+    assert checked_links >= 20, (
+        "Expected Tier 1 & Tier 3 docs to cross-link Tier 2 method specs"
+    )
+
+
+def test_all_tier2_method_files_registered_in_mkdocs():
+    """Every file in docs/workflows/methods/*.md must be registered in mkdocs.yml and vice versa."""
+    disk_files = {p.name for p in DOCS_METHODS.glob("*.md")}
+    mkdocs_src = MKDOCS_YML.read_text(encoding="utf-8")
+    nav_files = set(re.findall(r"workflows/methods/([\w\-]+\.md)", mkdocs_src))
+
+    assert disk_files, (
+        "Expected Tier 2 method markdown files in docs/workflows/methods/"
+    )
+    assert disk_files == nav_files, (
+        f"Mismatch between docs/workflows/methods/ and mkdocs.yml: "
+        f"unregistered={disk_files - nav_files}, missing_on_disk={nav_files - disk_files}"
+    )
+
+
+def test_gate_checks_parity_with_codebase():
+    """Every CHK-* in report.py and GATE-* in deliverables/validators.py must be documented in Tier 2."""
+    report_src = (
+        REPO_ROOT / "quick_pp" / "app" / "backend" / "services" / "report.py"
+    ).read_text(encoding="utf-8")
+    validators_src = (
+        REPO_ROOT / "quick_pp" / "deliverables" / "validators.py"
+    ).read_text(encoding="utf-8")
+    gates_doc = (DOCS_METHODS / "gate_checks_and_deliverables.md").read_text(
+        encoding="utf-8"
+    )
+
+    code_chks = set(re.findall(r"\bCHK-\d{2}\b", report_src))
+    code_gates = set(re.findall(r"\bGATE-\d{2}\b", validators_src))
+
+    assert code_chks, "Expected CHK-XX checks in report.py"
+    assert code_gates, "Expected GATE-XX checks in deliverables/validators.py"
+
+    missing_chks = {c for c in code_chks if c not in gates_doc}
+    missing_gates = {g for g in code_gates if g not in gates_doc}
+
+    assert not missing_chks, f"Undocumented report gate checks: {sorted(missing_chks)}"
+    assert not missing_gates, (
+        f"Undocumented deliverables gate checks: {sorted(missing_gates)}"
+    )
+
+
+def test_tier3_api_docs_stay_thin():
+    """Tier 3 docs/api/*.md files should remain concise pointers + mkdocstrings directives."""
+    bloated = []
+    for api_file in sorted(DOCS_API.glob("*.md")):
+        line_count = len(api_file.read_text(encoding="utf-8").splitlines())
+        if line_count > 45:
+            bloated.append((api_file.name, line_count))
+    assert not bloated, (
+        f"Tier 3 API docs exceed thinness budget (>45 lines) — move theory prose to Tier 2: {bloated}"
+    )
+
+
+def test_reference_api_endpoints():
+    """Read-only /quick_pp/reference endpoints should serve Tier 1 and Tier 2 anchors cleanly."""
+    app = FastAPI()
+    app.include_router(reference_router, prefix="/quick_pp")
+    client = TestClient(app)
+
+    list_resp = client.get("/quick_pp/reference", params={"scope": "methods"})
+    assert list_resp.status_code == 200
+    payload = list_resp.json()
+    assert payload["count"] >= len(set(METHOD_ALIASES.values()))
+
+    anchor_resp = client.get("/quick_pp/reference/method-hc-pt-profiles")
+    assert anchor_resp.status_code == 200
+    anchor_data = anchor_resp.json()
+    assert anchor_data["anchor"] == "method-hc-pt-profiles"
+    assert anchor_data["source"] == "docs/workflows/methods/hc_correction.md"
+    assert "Dynamic P-T" in anchor_data["content"]
+
+    alias_resp = client.get("/quick_pp/reference/rho-fluid")
+    assert alias_resp.status_code == 200
+    assert alias_resp.json()["anchor"] == "method-fluid-density-modes"
+
+    search_resp = client.get(
+        "/quick_pp/reference/search", params={"q": "let corey fallback"}
+    )
+    assert search_resp.status_code == 200
+    assert search_resp.json()["count"] >= 1
+
+    missing_resp = client.get("/quick_pp/reference/does-not-exist-anchor")
+    assert missing_resp.status_code == 404

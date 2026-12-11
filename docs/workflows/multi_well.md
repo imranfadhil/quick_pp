@@ -186,6 +186,7 @@ flowchart TD
 
 * **Input Data:** Multi-well raw curves, Hole Sections, Reference key-well selection, Stratigraphic marker zones.
 * **Output Data:** `GR_NORM`, `NPHI_NORM`, `RHOB_NORM`, field-wide `BADHOLE` & `*_ENV_CORR` curves, `*_IMP` imputed logs, multi-well quantile diagnostic distributions.
+* **Method Deep-Dive (Tier 2):** [Stratigraphic Normalization, Imputation & Batch Env Conditioning](methods/environment_and_borehole_qc.md#method-stratigraphic-normalization)
 
 ---
 
@@ -226,6 +227,7 @@ flowchart TD
 
 * **Input Data:** Multi-well Core (`CPORE`, `CPERM`, optional `CORE_FACIES`) or Calculated Logs (project-basis porosity, `PERM`, `VSHALE`), optional Sonic (`DTC`) and Carbonate volumes.
 * **Output Data:** `ROCK_FLAG` ($0, 1, \dots, K$), `CORE_FACIES_CODE`, `FZI`, `R35`, `RFN`, GMM/Lorenz cutoffs, Facies–DRT concordance metrics, synchronized SCAL plug rock-type tags.
+* **Method Deep-Dive (Tier 2):** [Multi-Well Rock Typing, Cutoffs & Facies Concordance](methods/rock_typing_and_perm_transforms.md#method-rock-typing-methods)
 
 ---
 
@@ -254,6 +256,7 @@ flowchart TD
 
 * **Input Curves:** `ROCK_FLAG` / `ROCK_FLAG_ML`, Core (`CPORE`, `CPERM`) or Logs (project-basis porosity, `PERM`), optional `VSHALE`, `SWIRR`, `DTC`.
 * **Output Curves:** `PERM_TRANS` (continuous field-calibrated permeability in mD saved across project wells), optional `PERM_CLOUD_P10`/`P50`/`P90`, per-RT/global coefficients $(a_k, b_k, R^2)$ or cloud variogram/QC metrics.
+* **Method Deep-Dive (Tier 2):** [Field Permeability Transforms & Geostatistical Cloud Transform](methods/rock_typing_and_perm_transforms.md#method-perm-transform-models)
 
 ---
 
@@ -294,6 +297,7 @@ flowchart TD
 
 * **Input Data:** `TVDSS`, `PERM_TRANS`/`PERM`, project-basis `PHIT`/`SWT` (default) or `PHIE`/`SWE`, `FLUID_TYPE`, $z_{\text{FWL}}$ (global or per-zone), In-situ fluid densities ($\rho_w, \rho_{\text{hc}}$).
 * **Output Data:** `SW_SHF`, Persisted fluid contacts & limits table, Stick Plot structural correlation, Reconciliation crossplots & error metrics ($\text{RMSE}, R^2$).
+* **Method Deep-Dive (Tier 2):** [SHF Models (`SCAL` vs. `Pseudo-J`) & Multi-Well FWL Optimizer](methods/fpt_and_shf.md#method-shf-scal-models)
 
 ---
 
@@ -324,6 +328,7 @@ flowchart TD
 
 * **Input Data:** Multi-well curves & cutoffs, Inherited/custom zonal contacts (`OWC`, `GOC`, `GWC`, `FWL`), Zonal `AREA` or `GRV` & PVT distributions ($B_o, B_g, R_s, RF_o, RF_g$), SHF parameters.
 * **Output Data:** P90/P50/P10 `STOIIP`, `GIIP`, Associated Gas & Recoverable Reserves by zone and field total, Exceedance S-curves, Tornado sensitivity rankings.
+* **Method Deep-Dive (Tier 2):** [Probabilistic Volumetrics (`AREA`/`GRV`, `log_average` vs. 1D Hypsometric `shf`) & LHS](methods/ressum_upscaling_and_volumetrics.md#method-volumetrics-and-lhs)
 
 ---
 
@@ -334,6 +339,7 @@ flowchart TD
 * **Report Presets & Audit Capabilities:**
   * **Multi-Well Presets:** `FDP_FULL` (complete 10-section Field Development Plan dossier + CPI appendices), `QAQC_SUMMARY` (Executive Summary, Data Inventory & Multi-Well Conditioning/Normalization Audit), and `RESSUM_ONLY` (Executive Summary, Zonal Reservoir Summary, Probabilistic Volumetrics & Upscaling).
   * **Automated Subsurface Gate-Check & Anomaly Remediation Log (`CHK-01`+):** Pre-render and in-report verification matrix auditing borehole conditioning, sensor confidence (`*_QC_CONF`), core parity, contact consistency across FPT/SHF/logs, and volumetric uncertainty bounds, paired with severity-graded remediation actions and paginated A4 PDF export.
+* **Method Deep-Dive (Tier 2):** [Automated Subsurface Gate Checks (`CHK-01`–`CHK-13`) & Report Presets](methods/gate_checks_and_deliverables.md#method-report-gate-checks)
 
 ---
 
@@ -430,6 +436,7 @@ data changed, preview again. Preview data is held temporarily in the backend pro
 
 * **Input Data:** SCAL capillary pressure curves, Rock Type (`PRT`) assignments, Endpoints ($S_{\text{wirr}}, S_{or}, k_{rw,\max}, k_{ro,\max}$), Fluid viscosities ($\mu_o, \mu_w$).
 * **Output Data:** Fitted $S_{\text{wirr}}$ & $J$/$P_c$ models, Continuous `SWIRR` well curves, Pore-throat distributions, Relative permeability & fractional flow plots, Formatted `SWOF` decks.
+* **Method Deep-Dive (Tier 2):** [Static SCAL, Profile-Likelihood $S_{wr}$ & Dynamic Rel-Perm (`Corey`/`LET`)](methods/core_prep_and_scal.md#method-scal-pc-swirr)
 
 ---
 
@@ -459,6 +466,7 @@ data changed, preview again. Preview data is held temporarily in the backend pro
 
 * **Input Data:** MDT / RFT / RCI pressure survey table (`MD` / `TVDSS`, $P_{\text{form}}$, Fluid/Quality flags, Zone labels).
 * **Output Data:** Phase gradients ($m_g, m_o, m_w$), In-situ densities ($\rho_g, \rho_o, \rho_w$), Contact depths ($z_{\text{FWL}}, z_{\text{GOC}}, z_{\text{GWC}}, z_{\text{OWC}}$) $\pm 1\sigma$ persisted for SHF & Volumetrics.
+* **Method Deep-Dive (Tier 2):** [FPT Compartments, Regression & Remark-Driven Auto-QC](methods/fpt_and_shf.md#method-fpt-compartments)
 
 ---
 
@@ -473,6 +481,7 @@ data changed, preview again. Preview data is held temporarily in the backend pro
 
 * **Input Data:** Normalized logs on cored Key Wells, Core Rock Type labels (`ROCK_FLAG`).
 * **Output Data:** Registered classifier model, feature importances, confusion matrix audit, propagated `ROCK_FLAG_ML` curves.
+* **Method Deep-Dive (Tier 2):** [Supervised Rock-Type (DRT) Classifier](methods/ml_rock_typing_and_conformal.md#method-rt-classifier)
 
 ---
 
@@ -494,6 +503,7 @@ data changed, preview again. Preview data is held temporarily in the backend pro
 
 * **Input Data:** Multi-well normalized logs, Core or key-well calibration targets.
 * **Output Data:** Saved PIML model suites, continuous predicted curves with rigorous $[\text{P10}, \text{P90}]$ conformal uncertainty bands.
+* **Method Deep-Dive (Tier 2):** [Conformal Physics-Informed ML (PIML)](methods/ml_rock_typing_and_conformal.md#method-conformal-piml)
 
 ---
 
@@ -507,3 +517,4 @@ Builds profile-specific `.zip` packages from the evaluated project (`quick_pp.de
 * **Resource assessment & uncertainty:** PRMS classification (`RESERVES` / `CONTINGENT` / `PROSPECTIVE`) and a petrophysical uncertainty matrix with scenarios.
 * **Pre-flight (`.../export/preflight`):** gate checks run before export and report the resolved basis. A `wells` scope never overwrites project-level settings on re-import.
 * **Output:** Excel workbooks, simulator include files, LAS (`include_raw_logs`), QC plots and a Petrel import guide.
+* **Method Deep-Dive (Tier 2):** [Deliverables Profiles, `SATNUM` Lumping & Pre-Flight Gates (`GATE-01`–`GATE-10`)](methods/gate_checks_and_deliverables.md#method-deliverables-gate-checks)

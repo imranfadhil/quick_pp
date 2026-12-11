@@ -3823,9 +3823,7 @@ def reconstruct_badhole_nd(
                             & (n_arr >= nphi_clip[0])
                             & (n_arr <= nphi_clip[1])
                         )
-                        m_n = _block_cv_metrics(
-                            n_arr[gh_n], base_res["nphi_syn"][gh_n]
-                        )
+                        m_n = _block_cv_metrics(n_arr[gh_n], base_res["nphi_syn"][gh_n])
                         base_res["nphi_summary"].update(
                             {
                                 "good_hole_rmse": m_n["rmse"],
@@ -4404,7 +4402,12 @@ def reconstruct_badhole_nd(
                         dt_unit="us/ft",
                     )
                     if res_alt_s is not None:
-                        nphi_syn, nphi_predictors_used, nphi_qc, nphi_sonic_calibrated = res_alt_s
+                        (
+                            nphi_syn,
+                            nphi_predictors_used,
+                            nphi_qc,
+                            nphi_sonic_calibrated,
+                        ) = res_alt_s
                         nphi_method_used = "sonic_vsh"
                         n_alt_chosen = True
                         nphi_warnings.append(

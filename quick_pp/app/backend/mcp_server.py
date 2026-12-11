@@ -1689,18 +1689,23 @@ def tool_get_workflow_technical_reference(
     step: Optional[str] = None,
     query: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Retrieve grounded petrophysical reference, equations, curve specs, and guidelines from docs/workflows/."""
+    """Retrieve grounded Tier 1 workflow & Tier 2 method specs from docs/workflows/."""
     from quick_pp.app.backend.services.ssot_reference import (
+        get_reference_by_anchor,
         get_step_reference,
         query_workflow_reference,
     )
 
     effective_scope = scope or "single-well"
     if query:
-        # Search requested scope first, then fallback to global workflow search
-        matches = query_workflow_reference(query, scope=effective_scope, max_results=3)
+        # Search requested scope + Tier 2 methods first, then fallback to global search
+        matches = query_workflow_reference(
+            query, scope=effective_scope, max_results=3, include_methods=True
+        )
         if not matches:
-            matches = query_workflow_reference(query, scope=None, max_results=3)
+            matches = query_workflow_reference(
+                query, scope=None, max_results=3, include_methods=True
+            )
         if matches:
             return {
                 "tool": "get_workflow_technical_reference",
@@ -1709,7 +1714,10 @@ def tool_get_workflow_technical_reference(
                 "matches_count": len(matches),
                 "primary_match": matches[0],
                 "reference_content": matches[0]["content"],
-                "source": f"docs/workflows/{'multi_well.md' if 'multi' in matches[0]['scope'] else 'single_well.md'}",
+                "source": matches[0].get(
+                    "source",
+                    f"docs/workflows/{'multi_well.md' if 'multi' in matches[0]['scope'] else 'single_well.md'}",
+                ),
                 "found": True,
             }
         return {
@@ -1721,13 +1729,28 @@ def tool_get_workflow_technical_reference(
         }
 
     if step:
+        # Direct anchor or Tier 2 method alias lookup if requested
+        if effective_scope == "methods" or step.lower().strip().startswith("method-"):
+            item = get_reference_by_anchor(step)
+            if item:
+                return {
+                    "tool": "get_workflow_technical_reference",
+                    "scope": item["scope"],
+                    "step": step,
+                    "reference_content": item["content"],
+                    "source": item["source"],
+                }
         content = get_step_reference(effective_scope, step)
         return {
             "tool": "get_workflow_technical_reference",
             "scope": effective_scope,
             "step": step,
             "reference_content": content,
-            "source": f"docs/workflows/{'multi_well.md' if 'multi' in effective_scope else 'single_well.md'}",
+            "source": (
+                "docs/workflows/methods/"
+                if effective_scope == "methods"
+                else f"docs/workflows/{'multi_well.md' if 'multi' in effective_scope else 'single_well.md'}"
+            ),
         }
 
     content = get_step_reference(effective_scope, "overview")
@@ -1853,8 +1876,9 @@ petro_mcp_server.register_tool(
 petro_mcp_server.register_tool(
     name="get_workflow_technical_reference",
     description=(
-        "Retrieve authoritative petrophysical equations, curve contracts, parameter "
-        "bounds, and diagnostic guidelines from the quick_pp SSOT technical foundation in docs/workflows/."
+        "Retrieve authoritative petrophysical equations, mode comparisons, fallback tiers, "
+        "curve contracts, gate checks, and diagnostic guidelines from the two-tier quick_pp "
+        "SSOT in docs/workflows/ (Tier 1 step overviews) and docs/workflows/methods/ (Tier 2 method specs)."
     ),
     schema_model=GetTechnicalReferenceArgs,
     fn=tool_get_workflow_technical_reference,

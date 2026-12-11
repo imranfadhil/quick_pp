@@ -1,10 +1,19 @@
 """Petrophysical Single-Source-of-Truth (SSOT) Reference Service.
 
-Serves equations, curve contracts and diagnostic guidance parsed from `docs/workflows/`
-(`single_well.md`, `multi_well.md`, `index.md`). Sections are addressed by their
-`{#anchor}` tags, so renaming an anchor in the markdown requires updating `STEP_ALIASES`.
-The porosity-saturation basis contract is defined in `index.md` and enforced in code by
-`quick_pp.basis`.
+Implements a two-tier SSOT backed by ``docs/workflows/``:
+
+- **Tier 1 (Workflow SSOT):** ``index.md``, ``single_well.md``, and ``multi_well.md``
+  contain step-level overviews, curve I/O contracts, core governing equations, and
+  compact mode comparison tables. ``get_step_reference()`` returns Tier 1 sections
+  so automatic per-turn chat grounding stays compact.
+- **Tier 2 (Technical Method Specs):** ``docs/workflows/methods/*.md`` are
+  auto-discovered and indexed by ``{#method-...}`` anchors. ``get_method_reference()``,
+  ``get_reference_by_anchor()``, and ``query_workflow_reference()`` serve these
+  deep-dive specs on demand to the AI assistant, MCP server, and UI popovers.
+
+Sections are addressed by their ``{#anchor}`` tags, so renaming an anchor requires
+updating ``STEP_ALIASES`` or ``METHOD_ALIASES``. The porosity-saturation basis
+contract is defined in ``index.md`` and enforced in code by ``quick_pp.basis``.
 """
 
 from __future__ import annotations
@@ -14,11 +23,13 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from fastapi import APIRouter, HTTPException, Query
+
 from quick_pp import logger
 
 _DOCS_WORKFLOWS_DIR = Path(__file__).resolve().parents[4] / "docs" / "workflows"
 
-# Step aliases to normalize step IDs between frontend state and markdown anchors
+# Tier 1 step aliases to normalize step IDs between frontend state and markdown anchors
 STEP_ALIASES: Dict[str, Dict[str, str]] = {
     "single-well": {
         "overview": "sw-level-1-2-diagrams",
@@ -234,13 +245,94 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
     },
 }
 
+# Tier 2 technical method aliases -> {#method-...} anchors in docs/workflows/methods/*.md
+METHOD_ALIASES: Dict[str, str] = {
+    # 1. Environment & Borehole QC
+    "env-corr": "method-env-corrections",
+    "borehole-env": "method-env-corrections",
+    "radial-invasion": "method-radial-invasion",
+    "sensor-confidence": "method-sensor-confidence",
+    "depth-alignment": "method-depth-alignment",
+    "sp-qc": "method-sp-baseline-qc",
+    "strat-norm": "method-stratigraphic-normalization",
+    "imputation": "method-imputation-modes",
+    # 2. Resolution Enhancement
+    "resolution-enhancement": "method-resolution-enhancement",
+    "deconv": "method-resolution-enhancement",
+    "huber-deconv": "method-deconv-solvers",
+    # 3. Bad-Hole & Coal
+    "badhole-flagging": "method-badhole-flagging",
+    "coal-flagging": "method-coal-flagging",
+    "badhole-recon": "method-badhole-reconstruction",
+    "badhole-treatment": "method-badhole-reconstruction",
+    # 4. Lithology & Thin Beds
+    "lithology-models": "method-lithology-models",
+    "multi-mineral": "method-multi-mineral-solver",
+    "carbonate": "method-carbonate-and-vugs",
+    "thomas-stieber": "method-thomas-stieber",
+    "shale-porosity": "method-shale-porosity-and-kerogen",
+    # 5. Fluid Density & Fluid Systems
+    "rho-fluid": "method-fluid-density-modes",
+    "fluid-density": "method-fluid-density-modes",
+    "rho-fl-iterative": "method-fluid-density-iterative",
+    "fluid-systems": "method-fluid-systems-pt",
+    # 6. Hydrocarbon Correction
+    "hc-corr": "method-hc-correction-modes",
+    "hc-correction": "method-hc-correction-modes",
+    "hc-pt": "method-hc-pt-profiles",
+    "hc-targets": "method-hc-target-modes",
+    # 7. Permeability & DST
+    "perm-models": "method-perm-empirical-models",
+    "swirr-sources": "method-perm-swirr-sources",
+    "dst-calibration": "method-dst-kh-calibration",
+    # 8. Saturation & Fluid Typing
+    "saturation-models": "method-saturation-models",
+    "dual-water": "method-dual-water-waxman-smits",
+    "waxman-smits": "method-dual-water-waxman-smits",
+    "rw-sp": "method-rw-and-sp",
+    "continuous-m": "method-continuous-m",
+    "sxo-bulk-volumes": "method-sxo-and-bulk-volumes",
+    "fluid-typing": "method-fluid-typing-modes",
+    # 9. Core Prep & SCAL
+    "core-depth-shift": "method-core-depth-shift",
+    "core-stress-klinkenberg": "method-core-overburden-klinkenberg",
+    "grain-density": "method-grain-density-correlation",
+    "auto-facies": "method-core-description-autofacies",
+    "scal-swirr": "method-scal-pc-swirr",
+    "relperm": "method-relperm-and-swof",
+    # 10. Rock Typing & Perm Transforms
+    "rock-typing": "method-rock-typing-methods",
+    "drt-cutoffs": "method-rock-typing-cutoffs",
+    "perm-transforms": "method-perm-transform-models",
+    "cloud-transform": "method-cloud-transform",
+    # 11. FPT & SHF
+    "fpt-compartments": "method-fpt-compartments",
+    "fpt-remarks": "method-fpt-remarks-qc",
+    "shf-scal": "method-shf-scal-models",
+    "pseudo-j": "method-shf-pseudo-j",
+    "fwl-optimizer": "method-fwl-contact-optimizer",
+    # 12. Ressum, Upscaling & Volumetrics
+    "ressum-cutoffs": "method-ressum-cutoffs",
+    "upscaling": "method-log-blocking-upscaling",
+    "volumetrics": "method-volumetrics-and-lhs",
+    # 13. ML Rock Typing & Conformal
+    "rt-classifier": "method-rt-classifier",
+    "conformal-piml": "method-conformal-piml",
+    # 14. Gate Checks & Deliverables
+    "report-gates": "method-report-gate-checks",
+    "deliverables-gates": "method-deliverables-gate-checks",
+    "deliverables-profiles": "method-deliverables-profiles",
+    "gate-checks": "method-report-gate-checks",
+}
+
 
 class SSOTReferenceRegistry:
-    """In-memory cache and parser for quick_pp workflow technical docs."""
+    """In-memory cache and parser for quick_pp Tier 1 workflow & Tier 2 method docs."""
 
     def __init__(self, docs_dir: Optional[Path] = None):
         self.docs_dir = docs_dir or _DOCS_WORKFLOWS_DIR
         self._cache: Dict[str, Dict[str, Any]] = {}
+        self._anchor_index: Dict[str, Dict[str, Any]] = {}
         self._last_loaded: float = 0.0
 
     def _ensure_loaded(self) -> None:
@@ -252,33 +344,100 @@ class SSOTReferenceRegistry:
         single_file = self.docs_dir / "single_well.md"
         multi_file = self.docs_dir / "multi_well.md"
         index_file = self.docs_dir / "index.md"
+        methods_dir = self.docs_dir / "methods"
 
         if not single_file.is_file() and not multi_file.is_file():
             logger.warning("SSOT docs directory not found at: %s", self.docs_dir)
             return
 
+        single_data = self._parse_markdown_file(
+            single_file, "Single-Well Petrophysics", "docs/workflows/single_well.md"
+        )
+        multi_data = self._parse_markdown_file(
+            multi_file, "Multi-Well Field Evaluation", "docs/workflows/multi_well.md"
+        )
+        overview_data = self._parse_markdown_file(
+            index_file, "Dual-Space Workflow Architecture", "docs/workflows/index.md"
+        )
+        methods_data = self._parse_methods_dir(methods_dir)
+
         cache: Dict[str, Dict[str, Any]] = {
-            "single-well": self._parse_markdown_file(
-                single_file, "Single-Well Petrophysics"
-            ),
-            "multi-well": self._parse_markdown_file(
-                multi_file, "Multi-Well Field Evaluation"
-            ),
-            "overview": self._parse_markdown_file(
-                index_file, "Dual-Space Workflow Architecture"
-            ),
+            "single-well": single_data,
+            "multi-well": multi_data,
+            "overview": overview_data,
+            "methods": methods_data,
         }
+
+        anchor_index: Dict[str, Dict[str, Any]] = {}
+        for scope_key, sc_data in cache.items():
+            sources = sc_data.get("anchor_sources", {})
+            titles = sc_data.get("anchor_titles", {})
+            for anchor_id, content in sc_data.get("anchors", {}).items():
+                anchor_index[anchor_id] = {
+                    "anchor": anchor_id,
+                    "scope": scope_key,
+                    "title": titles.get(anchor_id, anchor_id),
+                    "source": sources.get(anchor_id, sc_data.get("source", "")),
+                    "content": content,
+                }
+
         self._cache = cache
+        self._anchor_index = anchor_index
         self._last_loaded = now
 
-    def _parse_markdown_file(self, path: Path, title: str) -> Dict[str, Any]:
+    def _parse_methods_dir(self, methods_dir: Path) -> Dict[str, Any]:
+        """Auto-discover and parse all Tier 2 markdown specs in docs/workflows/methods/."""
+        combined_sections: Dict[str, str] = {}
+        combined_anchors: Dict[str, str] = {}
+        combined_sources: Dict[str, str] = {}
+        combined_titles: Dict[str, str] = {}
+        files: Dict[str, Dict[str, Any]] = {}
+
+        if methods_dir.is_dir():
+            for md_path in sorted(methods_dir.glob("*.md")):
+                rel_source = f"docs/workflows/methods/{md_path.name}"
+                parsed = self._parse_markdown_file(
+                    md_path,
+                    md_path.stem.replace("_", " ").title(),
+                    rel_source,
+                )
+                files[md_path.stem] = parsed
+                combined_sections.update(parsed["sections"])
+                combined_anchors.update(parsed["anchors"])
+                combined_sources.update(parsed["anchor_sources"])
+                combined_titles.update(parsed["anchor_titles"])
+
+        return {
+            "title": "Technical Method Specifications",
+            "source": "docs/workflows/methods/",
+            "raw": "",
+            "sections": combined_sections,
+            "anchors": combined_anchors,
+            "anchor_sources": combined_sources,
+            "anchor_titles": combined_titles,
+            "files": files,
+        }
+
+    def _parse_markdown_file(
+        self, path: Path, title: str, source: str = ""
+    ) -> Dict[str, Any]:
         """Extract structured sections and anchor blocks from a workflow markdown file."""
         if not path.is_file():
-            return {"title": title, "raw": "", "sections": {}, "anchors": {}}
+            return {
+                "title": title,
+                "source": source,
+                "raw": "",
+                "sections": {},
+                "anchors": {},
+                "anchor_sources": {},
+                "anchor_titles": {},
+            }
 
         raw = path.read_text(encoding="utf-8")
         sections: Dict[str, str] = {}
         anchors: Dict[str, str] = {}
+        anchor_sources: Dict[str, str] = {}
+        anchor_titles: Dict[str, str] = {}
 
         # Split on headers of level 2 or 3: ## or ###
         header_pattern = re.compile(r"^(#{2,3}\s+.*)$", re.MULTILINE)
@@ -290,33 +449,68 @@ class SSOTReferenceRegistry:
             if preamble:
                 sections["preamble"] = preamble
 
+        blocks: List[Dict[str, Any]] = []
         for i in range(1, len(splits), 2):
             header_line = splits[i].strip()
             body_text = splits[i + 1].strip() if i + 1 < len(splits) else ""
-            combined_sec = f"{header_line}\n\n{body_text}".strip()
-
-            # Find explicit anchor tag like {#sw-step-1-qaqc}
+            level = len(header_line) - len(header_line.lstrip("#"))
             anchor_match = re.search(r"\{#([\w\-]+)\}", header_line)
-            if anchor_match:
-                anchor_tag = anchor_match.group(1)
-                anchors[anchor_tag] = combined_sec
-
-            # Clean title
+            anchor_tag = anchor_match.group(1) if anchor_match else None
             clean_title = re.sub(r"\{#[\w\-]+\}", "", header_line).lstrip("#").strip()
-            sections[clean_title] = combined_sec
+            combined_sec = f"{header_line}\n\n{body_text}".strip()
+            blocks.append(
+                {
+                    "level": level,
+                    "anchor": anchor_tag,
+                    "title": clean_title,
+                    "text": combined_sec,
+                }
+            )
+
+        for idx, blk in enumerate(blocks):
+            # Include nested deeper subheadings (e.g., ### under ##) that belong to this section
+            parts = [blk["text"]]
+            for nxt in blocks[idx + 1 :]:
+                if nxt["level"] <= blk["level"]:
+                    break
+                if nxt["anchor"] is not None:
+                    break
+                parts.append(nxt["text"])
+            full_sec = "\n\n".join(p for p in parts if p).strip()
+
+            sections[blk["title"]] = full_sec
+            if blk["anchor"]:
+                anchor_tag = blk["anchor"]
+                anchors[anchor_tag] = full_sec
+                anchor_sources[anchor_tag] = source
+                anchor_titles[anchor_tag] = blk["title"]
 
         return {
             "title": title,
+            "source": source,
             "raw": raw,
             "sections": sections,
             "anchors": anchors,
+            "anchor_sources": anchor_sources,
+            "anchor_titles": anchor_titles,
         }
 
     def get_step_reference(self, scope: str, step: str) -> str:
-        """Retrieve grounded markdown reference for a specific scope and step."""
+        """Retrieve grounded Tier 1 markdown reference for a specific scope and step.
+
+        When ``scope`` is ``"methods"`` (or ``step`` is a ``method-*`` anchor),
+        resolves from Tier 2 method specifications.
+        """
         self._ensure_loaded()
-        scope_key = "multi-well" if "multi" in scope.lower() else "single-well"
+        scope_lower = scope.lower().strip()
         step_norm = step.lower().strip()
+
+        if scope_lower == "methods" or step_norm.startswith("method-"):
+            method_text = self.get_method_reference(step_norm)
+            if method_text:
+                return method_text
+
+        scope_key = "multi-well" if "multi" in scope_lower else "single-well"
 
         # Map step ID to anchor tag
         anchor_tag = STEP_ALIASES.get(scope_key, {}).get(step_norm)
@@ -339,10 +533,76 @@ class SSOTReferenceRegistry:
 
         return scope_data.get("raw", "")[:2500]
 
+    def get_method_reference(self, topic_or_anchor: str) -> str:
+        """Retrieve a Tier 2 Technical Method Spec section by alias, anchor, or file stem."""
+        self._ensure_loaded()
+        key = topic_or_anchor.lower().strip().lstrip("#")
+        methods_data = self._cache.get("methods", {})
+        anchors = methods_data.get("anchors", {})
+
+        # 1. Exact anchor
+        if key in anchors:
+            return anchors[key]
+
+        # 2. Alias lookup
+        mapped = METHOD_ALIASES.get(key) or METHOD_ALIASES.get(key.replace("_", "-"))
+        if mapped and mapped in anchors:
+            return anchors[mapped]
+
+        # 3. File stem lookup (returns whole method file)
+        files = methods_data.get("files", {})
+        stem_key = key.replace("-", "_")
+        if stem_key in files:
+            return files[stem_key].get("raw", "")
+
+        # 4. Partial match on method anchor or title
+        for anchor_id, content in anchors.items():
+            if key in anchor_id.lower():
+                return content
+        for title, content in methods_data.get("sections", {}).items():
+            if key in title.lower():
+                return content
+
+        return ""
+
+    def get_reference_by_anchor(self, anchor: str) -> Optional[Dict[str, Any]]:
+        """Resolve any Tier 1 or Tier 2 anchor (or method alias) with provenance metadata."""
+        self._ensure_loaded()
+        key = anchor.lower().strip().lstrip("#")
+        if key in self._anchor_index:
+            return dict(self._anchor_index[key])
+
+        mapped = METHOD_ALIASES.get(key) or METHOD_ALIASES.get(key.replace("_", "-"))
+        if mapped and mapped in self._anchor_index:
+            return dict(self._anchor_index[mapped])
+
+        return None
+
+    def list_anchors(self, scope: Optional[str] = None) -> List[Dict[str, str]]:
+        """List available SSOT anchors across Tier 1 and Tier 2."""
+        self._ensure_loaded()
+        items: List[Dict[str, str]] = []
+        for anchor_id, meta in self._anchor_index.items():
+            if scope and meta["scope"] != scope:
+                continue
+            items.append(
+                {
+                    "anchor": anchor_id,
+                    "scope": meta["scope"],
+                    "title": meta["title"],
+                    "source": meta["source"],
+                }
+            )
+        return items
+
     def query_reference(
-        self, query: str, scope: Optional[str] = None, max_results: int = 3
+        self,
+        query: str,
+        scope: Optional[str] = None,
+        max_results: int = 3,
+        include_methods: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Search SSOT documentation for keywords or formulas."""
+        """Search SSOT Tier 1 workflow and Tier 2 method docs for keywords or formulas."""
         self._ensure_loaded()
         stopwords = {
             "a",
@@ -481,13 +741,21 @@ class SSOTReferenceRegistry:
             return []
 
         results: List[Dict[str, Any]] = []
-        scopes_to_search = (
-            [scope] if scope and scope in self._cache else ["single-well", "multi-well"]
-        )
+        if scope == "methods":
+            scopes_to_search = ["methods"]
+        elif scope and scope in self._cache:
+            scopes_to_search = [scope]
+            if include_methods and scope != "methods":
+                scopes_to_search.append("methods")
+        else:
+            scopes_to_search = ["single-well", "multi-well"]
+            if include_methods:
+                scopes_to_search.append("methods")
 
         for sc in scopes_to_search:
             sc_data = self._cache.get(sc, {})
             anchors = sc_data.get("anchors", {})
+            sources = sc_data.get("anchor_sources", {})
 
             for anchor_id, content in anchors.items():
                 content_lower = content.lower()
@@ -502,16 +770,25 @@ class SSOTReferenceRegistry:
                     for token in meaningful_tokens
                     if token in header_lower or token in anchor_id.lower()
                 )
+                unique_body_matches = sum(
+                    1 for token in set(meaningful_tokens) if token in content_lower
+                )
                 body_matches = sum(
                     content_lower.count(token) for token in meaningful_tokens
                 )
                 if title_matches > 0 or body_matches > 0:
-                    score = title_matches * 5 + body_matches
+                    # Reward covering more distinct query terms + header hits
+                    score = (
+                        title_matches * 6
+                        + unique_body_matches * 3
+                        + min(body_matches, 25)
+                    )
                     results.append(
                         {
                             "scope": sc,
                             "anchor": anchor_id,
                             "title": clean_header,
+                            "source": sources.get(anchor_id, sc_data.get("source", "")),
                             "score": score,
                             "content": content,
                         }
@@ -526,12 +803,72 @@ ssot_registry = SSOTReferenceRegistry()
 
 
 def get_step_reference(scope: str, step: str) -> str:
-    """Convenience getter for active step reference."""
+    """Convenience getter for active Tier 1 step reference."""
     return ssot_registry.get_step_reference(scope, step)
 
 
+def get_method_reference(topic_or_anchor: str) -> str:
+    """Convenience getter for Tier 2 Technical Method Spec reference."""
+    return ssot_registry.get_method_reference(topic_or_anchor)
+
+
+def get_reference_by_anchor(anchor: str) -> Optional[Dict[str, Any]]:
+    """Convenience getter resolving any Tier 1 or Tier 2 anchor with provenance."""
+    return ssot_registry.get_reference_by_anchor(anchor)
+
+
 def query_workflow_reference(
-    query: str, scope: Optional[str] = None, max_results: int = 3
+    query: str,
+    scope: Optional[str] = None,
+    max_results: int = 3,
+    include_methods: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Convenience query function."""
-    return ssot_registry.query_reference(query, scope, max_results)
+    """Convenience query function across Tier 1 workflows and Tier 2 method specs."""
+    return ssot_registry.query_reference(
+        query, scope=scope, max_results=max_results, include_methods=include_methods
+    )
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Read-Only API Router for In-App Method Guide Popovers
+# ---------------------------------------------------------------------------
+
+router = APIRouter(prefix="/reference", tags=["SSOT Reference"])
+
+
+@router.get("")
+def list_ssot_references(
+    scope: Optional[str] = Query(
+        default=None,
+        description="Optional scope filter: single-well, multi-well, overview, or methods",
+    ),
+) -> Dict[str, Any]:
+    """List available Tier 1 workflow and Tier 2 technical method anchors."""
+    items = ssot_registry.list_anchors(scope=scope)
+    return {"count": len(items), "anchors": items}
+
+
+@router.get("/search")
+def search_ssot_references(
+    q: str = Query(..., min_length=2, description="Search query"),
+    scope: Optional[str] = Query(default=None),
+    include_methods: bool = Query(default=True),
+    limit: int = Query(default=3, ge=1, le=10),
+) -> Dict[str, Any]:
+    """Search across Tier 1 workflow SSOT and Tier 2 method specifications."""
+    matches = query_workflow_reference(
+        q, scope=scope, max_results=limit, include_methods=include_methods
+    )
+    return {"query": q, "count": len(matches), "matches": matches}
+
+
+@router.get("/{anchor}")
+def get_ssot_reference_anchor(anchor: str) -> Dict[str, Any]:
+    """Return markdown content and provenance for a single Tier 1 or Tier 2 anchor."""
+    item = get_reference_by_anchor(anchor)
+    if not item:
+        raise HTTPException(
+            status_code=404,
+            detail=f"SSOT reference anchor '{anchor}' not found.",
+        )
+    return item

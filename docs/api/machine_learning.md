@@ -2,6 +2,8 @@
 
 Physics-Informed Machine Learning (PIML) feature engineering, locally weighted split/cross-conformal prediction (`ConformalRegressor`, `ConformalMultiOutputRegressor`), volumetric closure (`EnforceMineralSum`), and MLflow training/prediction pipelines.
 
+> For physics feature engineering, locally weighted conformal intervals, small-$n$ guards, and supervised RT classification, see **[Supervised Rock-Type Classification & Conformal PIML](../workflows/methods/ml_rock_typing_and_conformal.md)**.
+
 ## Conformal & Physics-Informed Utilities (`quick_pp.machine_learning.utils`)
 
 ::: quick_pp.machine_learning.utils

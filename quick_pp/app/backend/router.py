@@ -21,6 +21,7 @@ from .services.rock_typing import router as rock_typing_router
 from .services.saturation import router as saturation_router
 from .services.scal import router as scal_router
 from .services.shf import router as shf_router
+from .services.ssot_reference import router as reference_router
 from .services.uncertainty import router as uncertainty_router
 from .services.upscaling import router as upscaling_router
 from .services.workspace import router as workspace_router
@@ -52,3 +53,4 @@ api_router.include_router(shf_router)
 api_router.include_router(workspace_router)
 api_router.include_router(fpt_router)
 api_router.include_router(report_router)
+api_router.include_router(reference_router)

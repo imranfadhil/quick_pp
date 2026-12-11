@@ -1232,7 +1232,9 @@ def test_den_correction_prevents_circular_nphi_identity():
     assert res_no_wt["nphi_summary"]["method_used"] == "skipped_circular"
     assert res_no_wt["nphi_summary"]["reconstructed_count"] == 0
     assert np.all(res_no_wt["nphi_flag"] == 0.0)
-    assert any("circular" in msg.lower() for msg in res_no_wt["nphi_summary"]["warnings"])
+    assert any(
+        "circular" in msg.lower() for msg in res_no_wt["nphi_summary"]["warnings"]
+    )
 
     # 2. When washout-tolerant DTC+GR+RT exist, NPHI automatically pivots to Ridge instead of circular identity
     res_with_wt = reconstruct_badhole_nd(
@@ -1388,6 +1390,12 @@ def test_greenberg_castagna_carbonate_fallback_and_fit_by_zone():
         fit_by_zone=True,
     )
     assert res_zoned["joint_summary"]["fit_by_zone"] is True
-    assert set(res_zoned["joint_summary"]["zones_calibrated"]) == {"CLASTIC", "CARBONATE"}
-    assert res_zoned["rhob_summary"]["good_hole_rmse"] < res_global["rhob_summary"]["good_hole_rmse"]
+    assert set(res_zoned["joint_summary"]["zones_calibrated"]) == {
+        "CLASTIC",
+        "CARBONATE",
+    }
+    assert (
+        res_zoned["rhob_summary"]["good_hole_rmse"]
+        < res_global["rhob_summary"]["good_hole_rmse"]
+    )
     assert float(np.mean(np.abs(res_zoned["rhob_corr"][bh] - rhob_true[bh]))) < 0.04

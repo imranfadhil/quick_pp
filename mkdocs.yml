@@ -101,6 +101,21 @@ nav:
       - Overview: workflows/index.md
       - Single-Well Petrophysics: workflows/single_well.md
       - Multi-Well Field Evaluation: workflows/multi_well.md
+      - Technical Method Specs (Tier 2):
+          - Environment, Borehole QC, Depth Alignment & Normalization: workflows/methods/environment_and_borehole_qc.md
+          - Resolution Enhancement & Deconvolution: workflows/methods/resolution_enhancement.md
+          - Bad-Hole Flagging, Coal & Multi-Stage Reconstruction: workflows/methods/badhole_and_coal.md
+          - Lithology, Thin Beds & Multi-Mineral: workflows/methods/lithology_and_thin_beds.md
+          - Continuous Fluid Density & Fluid Systems: workflows/methods/fluid_density.md
+          - Neutron-Density HC Correction: workflows/methods/hc_correction.md
+          - Single-Well Permeability & DST kh Calibration: workflows/methods/permeability_and_dst.md
+          - Saturation, m(φ), Flushed-Zone Sxo & Fluid Typing: workflows/methods/saturation_and_fluid_typing.md
+          - Core Conditioning, Grain Density, Auto-Facies & SCAL: workflows/methods/core_prep_and_scal.md
+          - Multi-Well Rock Typing & Field Perm Transforms: workflows/methods/rock_typing_and_perm_transforms.md
+          - Formation Pressure (FPT) & Saturation-Height (SHF): workflows/methods/fpt_and_shf.md
+          - Reservoir Summary, Upscaling & Volumetrics: workflows/methods/ressum_upscaling_and_volumetrics.md
+          - Supervised RT Classifier & Conformal PIML: workflows/methods/ml_rock_typing_and_conformal.md
+          - Subsurface Gate Checks & Deliverables Export: workflows/methods/gate_checks_and_deliverables.md
   - Visual Tutorials (Notebooks):
       - Overview: tutorials/index.md
       - "05 — Rock Physics & Geomechanics":
