@@ -280,7 +280,7 @@
 			];
 		}
 		const step = workbench.multiWellStep;
-		const toLogs = () => (workbench.centerPaneMultiWellView = 'logs');
+		const toSection = () => workbench.collapseExpandedSectionWell();
 		return [
 			{
 				id: 'batch-evaluation',
@@ -308,7 +308,7 @@
 					workbench.scalResult !== null,
 				select: () => {
 					workbench.multiWellStep = 'swirr-corr';
-					toLogs();
+					toSection();
 				}
 			},
 			{
@@ -335,7 +335,7 @@
 					Boolean(projectData.rockTypingResult?.diagnostics?.classifier?.trained),
 				select: () => {
 					workbench.multiWellStep = 'rt-classifier';
-					toLogs();
+					toSection();
 				}
 			},
 			{
@@ -349,7 +349,7 @@
 				done: projectData.mlTrainingResult !== null,
 				select: () => {
 					workbench.multiWellStep = 'ml-training';
-					toLogs();
+					toSection();
 				}
 			}
 		];
@@ -433,11 +433,7 @@
 					onclick={() => {
 						if (shfNoTvd) return;
 						workbench.multiWellStep = step.id;
-						if (step.id === 'shf' && projectData.wellsWithTvd.length > 0) {
-							workbench.centerPaneMultiWellView = 'stick-plot';
-						} else {
-							workbench.centerPaneMultiWellView = 'logs';
-						}
+						workbench.collapseExpandedSectionWell();
 					}}
 					class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-45 {isActive
 						? 'border-[var(--accent-primary)] bg-blue-50/90 font-semibold text-[var(--accent-primary)]'

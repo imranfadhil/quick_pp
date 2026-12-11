@@ -1,0 +1,1386 @@
+<script lang="ts">
+	import { browser } from '$app/environment';
+	import { untrack } from 'svelte';
+	import { appStatus } from '$lib/state/status.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
+	import { projectData } from '$lib/state/projectData.svelte';
+	import { workbench } from '$lib/state/workbench.svelte';
+	import { depthFromMeters } from '$lib/utils/depthUnits';
+	import { fmtDepth } from '$lib/utils/formatters';
+	import { satBasisCurves } from '$lib/utils/satBasis';
+	import { topMatchesBlockSystemFilter } from '$lib/utils/zoneFilter';
+	import {
+		buildCorrelationGeometry,
+		computeFaultBlockSpans,
+		getWellPrimaryBlock,
+		isDepthInIntervals,
+		PRESET_META,
+		resolveWellDatumOffset,
+		resolveWellZoneIntervals,
+		wellHasUsableTvd,
+		type WellDatumResolution,
+		type WellSectionPreset,
+		type WellSectionWellData,
+		type WellZoneInterval
+	} from '$lib/utils/multiWellSection';
+	import LogTrackCanvas from '../LogTrackCanvas.svelte';
+	import WellPickerPopover from './WellPickerPopover.svelte';
+	import WellSectionHeader, { type WellColumnLayout } from './WellSectionHeader.svelte';
+	import WellSectionRenderer from './WellSectionRenderer.svelte';
+
+	const AXIS_WIDTH = 56;
+	const WELL_GUTTER_PX = 30; // Space between adjacent wells for crisp inter-well correlation lines & fault dividers
+	const PRESET_ORDER: WellSectionPreset[] = ['geological', 'qaqc', 'reservoir', 'fluid', 'composite'];
+	const QAQC_CURVE_OPTIONS = ['GR', 'RHOB', 'NPHI', 'RT', 'DTC', 'PEF'];
+
+	let scrollContainerEl = $state<HTMLDivElement | null>(null);
+	let rendererRef = $state<{ exportSectionPng: (filename?: string) => void } | null>(null);
+	let containerWidth = $state<number>(920);
+	let showWellPicker = $state<boolean>(false);
+
+	// Interactive depth zoom & inspection state
+	let yRange = $state<[number, number] | null>(null);
+	let showInspectionLine = $state<boolean>(false);
+	let isInspectionLocked = $state<boolean>(false);
+	let lockedDepth = $state<number | null>(null);
+	let cursorDepth = $state<number | null>(null);
+	let hoveredWellName = $state<string | null>(null);
+
+	let activePreset = $derived<WellSectionPreset>(workbench.effectiveSectionPreset);
+	let basisInfo = $derived(satBasisCurves(projectData.poroSatBasis));
+
+	// Sync QAQC curve with MultiWellQaqc result if user ran QAQC on a specific curve
+	$effect(() => {
+		const qaqcAct = projectData.multiWellQaqcResult?.active_curve;
+		if (qaqcAct && activePreset === 'qaqc') {
+			untrack(() => {
+				if (workbench.sectionQaqcCurve !== qaqcAct) {
+					workbench.sectionQaqcCurve = qaqcAct;
+				}
+			});
+		}
+	});
+
+	// Measure scroll viewport width
+	$effect(() => {
+		if (!browser || !scrollContainerEl) return;
+		const ro = new ResizeObserver((entries) => {
+			for (const entry of entries) {
+				const w = Math.floor(entry.contentRect.width);
+				if (w > 120) containerWidth = w;
+			}
+		});
+		ro.observe(scrollContainerEl);
+		return () => ro.disconnect();
+	});
+
+	// Determine effective well list to fetch/display: intersection of sectionDisplayWells with global filter (if active)
+	let effectiveTargetWellNames = $derived.by(() => {
+		const allWells = projectData.wells;
+		if (allWells.length === 0) return [];
+		const base =
+			projectData.sectionDisplayWells.length > 0
+				? projectData.sectionDisplayWells
+				: allWells.slice(0, 5).map((w) => w.name);
+
+		const hasGlobalWellFilter =
+			projectData.selectedWellNames.length > 0 &&
+			projectData.selectedWellNames.length < allWells.length;
+		if (!hasGlobalWellFilter) return base;
+
+		const globalSet = new Set(projectData.selectedWellNames);
+		const intersected = base.filter((wn) => globalSet.has(wn));
+		// If global well filter has zero overlap with sectionDisplayWells, show up to 5 globally selected wells
+		return intersected.length > 0 ? intersected : projectData.selectedWellNames.slice(0, 5);
+	});
+
+	// Trigger smart cached section load whenever project, displayed wells, preset, basis, or QAQC curve changes
+	let lastFetchSignature = '';
+	$effect(() => {
+		const pid = workbench.projectId;
+		const wellsToLoad = effectiveTargetWellNames;
+		const preset = activePreset;
+		const basis = projectData.poroSatBasis;
+		const qCurve = workbench.sectionQaqcCurve;
+		if (!pid || wellsToLoad.length === 0 || workbench.expandedSectionWell) return;
+		const sig = `${pid}|${preset}|${basis}|${preset === 'qaqc' ? qCurve : ''}|${wellsToLoad.join(',')}`;
+		if (sig === lastFetchSignature && projectData.stickPlotResult?.preset === preset) return;
+		lastFetchSignature = sig;
+		untrack(() => {
+			void projectData.loadWellSection({
+				preset,
+				wellNames: wellsToLoad,
+				qaqcCurve: qCurve,
+				includeMdOnly: true
+			});
+		});
+	});
+
+	// Auto-fallback to MD mode if none of the loaded wells have TVDSS/surveys (never silently equate MD == TVDSS)
+	let loadedWells = $derived<WellSectionWellData[]>(projectData.stickPlotResult?.wells ?? []);
+	let anyWellHasTvd = $derived(loadedWells.some((w) => wellHasUsableTvd(w)));
+	let noTvdWellNames = $derived(
+		loadedWells.filter((w) => !wellHasUsableTvd(w)).map((w) => w.well_name)
+	);
+
+	$effect(() => {
+		if (loadedWells.length > 0 && !anyWellHasTvd && workbench.sectionDatumMode === 'structural') {
+			workbench.sectionDatumMode = 'md';
+		}
+	});
+
+	let useTvd = $derived(
+		workbench.sectionDatumMode !== 'md' && (anyWellHasTvd || workbench.sectionDatumMode !== 'flattened-top')
+	);
+
+	// Available formation tops across loaded wells for stratigraphic datum flattening
+	let availableTops = $derived.by(() => {
+		const set = new Set<string>();
+		for (const w of loadedWells) {
+			for (const t of w.tops ?? []) {
+				if (t.name) set.add(t.name);
+			}
+		}
+		return Array.from(set).sort();
+	});
+
+	let effectiveFlattenTop = $derived.by(() => {
+		if (workbench.stickPlotFlattenTop && availableTops.includes(workbench.stickPlotFlattenTop)) {
+			return workbench.stickPlotFlattenTop;
+		}
+		if (workbench.selectedZones.length > 0) {
+			const hit = workbench.selectedZones.find((z) => availableTops.includes(z));
+			if (hit) return hit;
+		}
+		return availableTops[0] ?? '';
+	});
+
+	let hasSpatialCoords = $derived(
+		loadedWells.filter(
+			(w) =>
+				typeof w.surface_x === 'number' &&
+				Number.isFinite(w.surface_x) &&
+				typeof w.surface_y === 'number' &&
+				Number.isFinite(w.surface_y)
+		).length >= 2
+	);
+
+	// Live lookup map for SHF computed in MultiWellShf
+	let liveShfLookup = $derived.by(() => {
+		const sr = projectData.shfResult;
+		const rawMap = new Map<string, Array<{ d: number; s: number }>>();
+		const map = new Map<string, { depths: number[]; values: number[] }>();
+		if (!sr?.well_names || !sr.depths || !sr.shf) return map;
+		for (let i = 0; i < sr.well_names.length; i++) {
+			const wn = sr.well_names[i];
+			const d = sr.depths[i];
+			const s = sr.shf[i];
+			if (!wn || typeof d !== 'number' || s === null || s === undefined || !Number.isFinite(s)) {
+				continue;
+			}
+			let arr = rawMap.get(wn);
+			if (!arr) {
+				arr = [];
+				rawMap.set(wn, arr);
+			}
+			arr.push({ d, s });
+		}
+		for (const [wn, arr] of rawMap.entries()) {
+			arr.sort((a, b) => a.d - b.d);
+			map.set(wn, { depths: arr.map((x) => x.d), values: arr.map((x) => x.s) });
+		}
+		return map;
+	});
+
+	// Per-well explicit multi-zone intervals (true interval math, no non-contiguous bounding-box leaks)
+	let zoneIntervalsByWell = $derived.by(() => {
+		const map = new Map<string, WellZoneInterval[]>();
+		for (const w of loadedWells) {
+			map.set(
+				w.well_name,
+				resolveWellZoneIntervals(
+					w,
+					workbench.selectedZones,
+					useTvd,
+					workbench.selectedBlocks,
+					workbench.selectedPressureSystems
+				)
+			);
+		}
+		return map;
+	});
+
+	// Per-well KPIs computed strictly over active zones
+	let wellKpis = $derived.by(() => {
+		const map = new Map<
+			string,
+			{
+				topDepth: number | null;
+				hcpv: number;
+				avgPhi: number | null;
+				kh: number | null;
+				badholePct: number | null;
+				zoneCount: number;
+				matchedZoneCount: number;
+			}
+		>();
+		const hasZoneFilter =
+			workbench.selectedZones.length > 0 ||
+			workbench.selectedBlocks.length > 0 ||
+			workbench.selectedPressureSystems.length > 0;
+
+		for (const w of loadedWells) {
+			const intervals = zoneIntervalsByWell.get(w.well_name) ?? [];
+			const matchedZoneNames = new Set(intervals.map((iv) => iv.zone.toUpperCase()));
+			const axisArr = useTvd ? w.tvd : w.depths;
+			const phiArr = w.phi ?? w.phit ?? [];
+			const bvoArr = w.bvo ?? [];
+			const kArr = w.perm_trans ?? w.perm ?? [];
+			const bhArr = w.badhole ?? [];
+
+			if (!hasZoneFilter) {
+				map.set(w.well_name, {
+					topDepth: useTvd ? w.top_reservoir_tvd : (w.top_reservoir_md ?? w.min_md ?? null),
+					hcpv: w.cum_hcpv ?? 0,
+					avgPhi: w.avg_phi ?? null,
+					kh: w.cum_kh ?? null,
+					badholePct: w.badhole_pct ?? null,
+					zoneCount: w.tops?.length ?? 0,
+					matchedZoneCount: w.tops?.length ?? 0
+				});
+				continue;
+			}
+
+			let minTop = intervals.length > 0 ? intervals[0].top : Infinity;
+			let hcpv = 0;
+			let kh = 0;
+			let phiSum = 0;
+			let phiN = 0;
+			let bhSum = 0;
+			let bhN = 0;
+			let prevD: number | null = null;
+
+			for (let i = 0; i < axisArr.length; i++) {
+				const d = axisArr[i];
+				if (d === null || d === undefined || !Number.isFinite(d)) continue;
+				if (!isDepthInIntervals(d, intervals)) {
+					prevD = null;
+					continue;
+				}
+				if (d < minTop) minTop = d;
+				const dd = prevD !== null ? Math.max(0, Math.min(3.5, Math.abs(d - prevD))) : 0.15;
+				const bv = bvoArr[i];
+				if (bv !== null && bv !== undefined && Number.isFinite(bv) && bv > 0) {
+					hcpv += bv * dd;
+				}
+				const pv = phiArr[i];
+				if (pv !== null && pv !== undefined && Number.isFinite(pv)) {
+					phiSum += pv;
+					phiN++;
+				}
+				const kv = kArr[i];
+				if (kv !== null && kv !== undefined && Number.isFinite(kv) && kv > 0) {
+					kh += kv * dd;
+				}
+				if (bhArr.length > i) {
+					bhSum += bhArr[i] === 1 ? 1 : 0;
+					bhN++;
+				}
+				prevD = d;
+			}
+
+			map.set(w.well_name, {
+				topDepth: Number.isFinite(minTop) ? minTop : null,
+				hcpv,
+				avgPhi: phiN > 0 ? phiSum / phiN : null,
+				kh: kh > 0 ? kh : null,
+				badholePct: bhN > 0 ? (bhSum / bhN) * 100 : (w.badhole_pct ?? null),
+				zoneCount: w.tops?.length ?? 0,
+				matchedZoneCount: matchedZoneNames.size
+			});
+		}
+		return map;
+	});
+
+	// Filter & sort loaded wells for display
+	let orderedWells = $derived.by(() => {
+		const targetSet = new Set(effectiveTargetWellNames);
+		const hasBlockSys =
+			workbench.selectedBlocks.length > 0 || workbench.selectedPressureSystems.length > 0;
+		const filtered = loadedWells.filter((w) => {
+			if (!targetSet.has(w.well_name)) return false;
+			if (hasBlockSys) {
+				const ok = (w.tops ?? []).some((t) =>
+					topMatchesBlockSystemFilter(t, workbench.selectedBlocks, workbench.selectedPressureSystems)
+				);
+				if (!ok) return false;
+			}
+			return true;
+		});
+
+		const mode = workbench.sectionSortMode;
+		if (mode === 'fault-block') {
+			return [...filtered].sort((a, b) => {
+				const ba = getWellPrimaryBlock(a) ?? '\uffff';
+				const bb = getWellPrimaryBlock(b) ?? '\uffff';
+				if (ba !== bb) return ba.localeCompare(bb, undefined, { numeric: true, sensitivity: 'base' });
+				const ta = wellKpis.get(a.well_name)?.topDepth ?? a.top_reservoir_tvd ?? 1e9;
+				const tb = wellKpis.get(b.well_name)?.topDepth ?? b.top_reservoir_tvd ?? 1e9;
+				return ta - tb;
+			});
+		}
+		if (mode === 'crest-tvd') {
+			return [...filtered].sort((a, b) => {
+				const ta = wellKpis.get(a.well_name)?.topDepth ?? a.top_reservoir_tvd ?? a.min_md ?? 1e9;
+				const tb = wellKpis.get(b.well_name)?.topDepth ?? b.top_reservoir_tvd ?? b.min_md ?? 1e9;
+				return ta - tb;
+			});
+		}
+		if (mode === 'chronological') {
+			return [...filtered].sort((a, b) => {
+				const da = a.well_date_iso ?? '9999-12-31';
+				const db = b.well_date_iso ?? '9999-12-31';
+				if (da !== db) return da.localeCompare(db);
+				return a.well_name.localeCompare(b.well_name, undefined, { numeric: true });
+			});
+		}
+		if (mode === 'spatial-we') {
+			return [...filtered].sort((a, b) => (a.surface_x ?? 1e12) - (b.surface_x ?? 1e12));
+		}
+		if (mode === 'spatial-ns') {
+			return [...filtered].sort((a, b) => (b.surface_y ?? -1e12) - (a.surface_y ?? -1e12));
+		}
+		if (mode === 'custom' && workbench.stickPlotCustomOrder.length > 0) {
+			const idxMap = new Map(workbench.stickPlotCustomOrder.map((n, i) => [n, i]));
+			return [...filtered].sort(
+				(a, b) => (idxMap.get(a.well_name) ?? 999) - (idxMap.get(b.well_name) ?? 999)
+			);
+		}
+		return filtered;
+	});
+
+	// Effective FWL & GOC lookup per well (supports global, per-zone, and hydraulic zoneGroups)
+	let wellEffectiveFwlMap = $derived.by(() => {
+		const map = new Map<string, number | null>();
+		const sp = projectData.shfParams;
+		const fallback = Number.isFinite(sp.fwl) && sp.fwl > 0 ? Number(sp.fwl) : null;
+		const fwlByZone = sp.fwlByZone ?? projectData.shfResult?.fwl_by_zone ?? {};
+		const activeSys = (sp.activeSystem || 'ALL').trim();
+
+		for (const w of orderedWells) {
+			// Check well's own FWL/OWC contact first if SHF has not overridden
+			const wellContactFwl = (w.contacts ?? []).find(
+				(c) => ['FWL', 'OWC', 'GWC'].includes(c.type.toUpperCase()) && c.tvd !== null && Number.isFinite(c.tvd)
+			)?.tvd;
+
+			let resolved: number | null = null;
+			if (projectData.shfOptParams.solvePerZone && Object.keys(fwlByZone).length > 0) {
+				if (activeSys && activeSys !== 'ALL' && Number.isFinite(Number(fwlByZone[activeSys]))) {
+					resolved = Number(fwlByZone[activeSys]);
+				} else {
+					const wZones = workbench.selectedZones.length > 0
+						? workbench.selectedZones
+						: (w.tops ?? []).map((t) => t.name);
+					for (const z of wZones) {
+						const grp = projectData.shfGroupForZone(z);
+						if (grp && Number.isFinite(Number(fwlByZone[grp.name]))) {
+							resolved = Number(fwlByZone[grp.name]);
+							break;
+						}
+						if (Number.isFinite(Number(fwlByZone[z]))) {
+							resolved = Number(fwlByZone[z]);
+							break;
+						}
+					}
+				}
+			}
+			map.set(w.well_name, resolved ?? wellContactFwl ?? fallback);
+		}
+		return map;
+	});
+
+	let wellEffectiveGocMap = $derived.by(() => {
+		const map = new Map<string, number | null>();
+		const sp = projectData.shfParams;
+		const globalGoc =
+			sp.fluidSystem === 'gas_oil_water' && typeof sp.goc === 'number' && Number.isFinite(sp.goc)
+				? sp.goc
+				: null;
+		for (const w of orderedWells) {
+			const cGoc = (w.contacts ?? []).find(
+				(c) => c.type.toUpperCase() === 'GOC' && c.tvd !== null && Number.isFinite(c.tvd)
+			)?.tvd;
+			map.set(w.well_name, cGoc ?? globalGoc);
+		}
+		return map;
+	});
+
+	// Per-well datum offset resolution (honest missing-datum handling)
+	let datumOffsets = $derived.by(() => {
+		const map = new Map<string, WellDatumResolution>();
+		for (const w of orderedWells) {
+			map.set(
+				w.well_name,
+				resolveWellDatumOffset(
+					w,
+					workbench.sectionDatumMode,
+					effectiveFlattenTop,
+					wellEffectiveFwlMap.get(w.well_name) ?? null,
+					useTvd
+				)
+			);
+		}
+		return map;
+	});
+
+	// Default vertical depth domain (auto-fits active zones or full interval)
+	let defaultYDomain = $derived.by((): [number, number] => {
+		let lo = Infinity;
+		let hi = -Infinity;
+		const hasZoneFilter =
+			workbench.selectedZones.length > 0 ||
+			workbench.selectedBlocks.length > 0 ||
+			workbench.selectedPressureSystems.length > 0;
+
+		for (const w of orderedWells) {
+			const dRes = datumOffsets.get(w.well_name);
+			if (!dRes || dRes.missingDatum || dRes.offset === null) continue;
+			const off = dRes.offset;
+
+			if (hasZoneFilter) {
+				const ivs = zoneIntervalsByWell.get(w.well_name) ?? [];
+				for (const iv of ivs) {
+					if (iv.top - off < lo) lo = iv.top - off;
+					if (iv.base - off > hi) hi = iv.base - off;
+				}
+			} else {
+				const wMin = useTvd ? w.min_tvd : (w.min_md ?? null);
+				const wMax = useTvd ? w.max_tvd : (w.max_md ?? null);
+				if (wMin !== null && Number.isFinite(wMin)) lo = Math.min(lo, wMin - off);
+				if (wMax !== null && Number.isFinite(wMax)) hi = Math.max(hi, wMax - off);
+			}
+		}
+
+		if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) {
+			return workbench.sectionDatumMode === 'flattened-top' || workbench.sectionDatumMode === 'flattened-fwl'
+				? [-60, 180]
+				: [1800, 2600];
+		}
+		const pad = Math.max(8, (hi - lo) * 0.05);
+		return [lo - pad, hi + pad];
+	});
+
+	// Reset manual zoom when datum mode, flatten top, or zone selection changes
+	let lastAutoRangeKey = '';
+	$effect(() => {
+		const key = `${workbench.projectId}|${workbench.sectionDatumMode}|${effectiveFlattenTop}|${workbench.selectedZones.join(',')}|${workbench.selectedBlocks.join(',')}`;
+		if (key !== lastAutoRangeKey) {
+			lastAutoRangeKey = key;
+			yRange = null;
+		}
+	});
+
+	let activeYDomain = $derived<[number, number]>(yRange ?? defaultYDomain);
+
+	// Build pixel-exact column & subtrack layout for Header + Canvas2D + SVG
+	let layoutSpec = $derived.by(() => {
+		const n = orderedWells.length;
+		const minW = PRESET_META[activePreset].minWellWidthPx;
+		const avail = Math.max(240, containerWidth - AXIS_WIDTH - 12);
+		const gutters = Math.max(0, n - 1) * WELL_GUTTER_PX;
+		const idealWellW = n > 0 ? Math.max(minW, Math.floor((avail - gutters) / n)) : minW;
+		const totalWidth = Math.max(
+			containerWidth,
+			AXIS_WIDTH + n * idealWellW + gutters + 12
+		);
+
+		const columns: WellColumnLayout[] = orderedWells.map((well, idx) => {
+			const x = AXIS_WIDTH + 4 + idx * (idealWellW + WELL_GUTTER_PX);
+			const innerX = x + 2;
+			const innerW = Math.max(40, idealWellW - 4);
+			const subtracks: WellColumnLayout['subtracks'] = [];
+
+			const addSubs = (
+				defs: Array<{
+					id: string;
+					frac: number;
+					title: string;
+					leftScale: string;
+					rightScale: string;
+					accentClass: string;
+					legendBars: Array<{ color: string; dashed?: boolean; title: string }>;
+				}>
+			) => {
+				let cursor = innerX;
+				const sumFrac = defs.reduce((a, b) => a + b.frac, 0);
+				defs.forEach((d, dIdx) => {
+					const w =
+						dIdx === defs.length - 1
+							? Math.max(10, innerX + innerW - cursor)
+							: Math.max(10, Math.floor((d.frac / sumFrac) * innerW));
+					subtracks.push({
+						id: d.id,
+						x: cursor,
+						width: w,
+						title: d.title,
+						leftScale: d.leftScale,
+						rightScale: d.rightScale,
+						accentClass: d.accentClass,
+						legendBars: d.legendBars
+					});
+					cursor += w;
+				});
+			};
+
+			if (activePreset === 'geological') {
+				addSubs([
+					{
+						id: 'gr',
+						frac: 0.5,
+						title: 'GR/Coal',
+						leftScale: '0',
+						rightScale: '150',
+						accentClass: 'text-emerald-800',
+						legendBars: [
+							{ color: '#14532D', title: 'Gamma Ray (0–150 gAPI)' },
+							{ color: '#18181B', title: 'Coal seam' }
+						]
+					},
+					{
+						id: 'nphi_rhob',
+						frac: 0.5,
+						title: 'N/D',
+						leftScale: '.45|1.95',
+						rightScale: '-.15|2.95',
+						accentClass: 'text-red-700',
+						legendBars: [
+							{ color: '#2563EB', dashed: true, title: 'NPHI (0.45 → -0.15 v/v)' },
+							{ color: '#DC2626', title: 'RHOB (1.95 → 2.95 g/cc)' }
+						]
+					}
+				]);
+			} else if (activePreset === 'qaqc') {
+				const cName = (well.qaqc_curve ?? workbench.sectionQaqcCurve ?? 'GR').toUpperCase();
+				const isRhob = cName.includes('RHOB');
+				const isNphi = cName.includes('NPHI');
+				const isRt = cName.includes('RT') || cName.includes('RES');
+				addSubs([
+					{
+						id: 'badhole',
+						frac: 0.14,
+						title: 'BH',
+						leftScale: '',
+						rightScale: '',
+						accentClass: 'text-red-700',
+						legendBars: [{ color: '#DC2626', title: 'Badhole flag' }]
+					},
+					{
+						id: 'qaqc',
+						frac: 0.86,
+						title: `${cName} Raw/Norm`,
+						leftScale: isRhob ? '1.95' : isNphi ? '-0.05' : isRt ? '0.2' : '0',
+						rightScale: isRhob ? '2.95' : isNphi ? '0.45' : isRt ? '2k' : '150',
+						accentClass: 'text-blue-700',
+						legendBars: [
+							{ color: '#64748B', dashed: true, title: `${cName} Raw / Original` },
+							{ color: '#1D4ED8', title: `${cName} Normalized` }
+						]
+					}
+				]);
+			} else if (activePreset === 'reservoir') {
+				addSubs([
+					{
+						id: 'phi_core',
+						frac: 0.4,
+						title: basisInfo.phi,
+						leftScale: '0',
+						rightScale: '0.4',
+						accentClass: 'text-blue-700',
+						legendBars: [
+							{ color: '#1D4ED8', title: `${basisInfo.phi} (v/v)` },
+							{ color: '#0F172A', title: 'Core CPORE' }
+						]
+					},
+					{
+						id: 'drt_strip',
+						frac: 0.18,
+						title: 'DRT',
+						leftScale: '',
+						rightScale: '',
+						accentClass: 'text-indigo-700',
+						legendBars: [
+							{ color: '#0284C7', title: 'DRT / Rock Flag' },
+							{ color: '#15803D', title: 'Net Pay' }
+						]
+					},
+					{
+						id: 'perm_core',
+						frac: 0.42,
+						title: 'K (mD)',
+						leftScale: '.01',
+						rightScale: '10k',
+						accentClass: 'text-teal-700',
+						legendBars: [
+							{ color: '#64748B', dashed: true, title: 'PERM (log mD)' },
+							{ color: '#0F766E', title: 'PERM_TRANS (log mD)' }
+						]
+					}
+				]);
+			} else if (activePreset === 'composite') {
+				addSubs([
+					{
+						id: 'gr',
+						frac: 0.24,
+						title: 'GR',
+						leftScale: '0',
+						rightScale: '150',
+						accentClass: 'text-emerald-800',
+						legendBars: [{ color: '#14532D', title: 'GR / Coal' }]
+					},
+					{
+						id: 'rt',
+						frac: 0.22,
+						title: 'RT',
+						leftScale: '.2',
+						rightScale: '2k',
+						accentClass: 'text-red-700',
+						legendBars: [{ color: '#DC2626', title: 'Deep Resistivity (Ω·m)' }]
+					},
+					{
+						id: 'drt_strip',
+						frac: 0.14,
+						title: 'DRT',
+						leftScale: '',
+						rightScale: '',
+						accentClass: 'text-indigo-700',
+						legendBars: [{ color: '#0284C7', title: 'Rock Type / Pay' }]
+					},
+					{
+						id: 'fluids',
+						frac: 0.4,
+						title: 'BVHC/SHF',
+						leftScale: '0',
+						rightScale: '0.4',
+						accentClass: 'text-emerald-700',
+						legendBars: [
+							{ color: '#16A34A', title: 'Oil (BVO)' },
+							{ color: '#DC2626', title: 'Gas (BVG)' },
+							{ color: '#B91C1C', dashed: true, title: 'SHF Model' }
+						]
+					}
+				]);
+			} else {
+				// Fluid & SHF preset
+				const fluidDefs = [];
+				if (workbench.stickPlotShowLogs) {
+					fluidDefs.push({
+						id: 'gr',
+						frac: 0.28,
+						title: 'GR/Coal',
+						leftScale: '0',
+						rightScale: '150',
+						accentClass: 'text-emerald-800',
+						legendBars: [
+							{ color: '#14532D', title: 'GR (0–150)' },
+							{ color: '#18181B', title: 'Coal' }
+						]
+					});
+				}
+				if (workbench.sectionShowRt) {
+					fluidDefs.push({
+						id: 'rt',
+						frac: 0.26,
+						title: 'RT',
+						leftScale: '.2',
+						rightScale: '2k',
+						accentClass: 'text-red-700',
+						legendBars: [{ color: '#DC2626', title: 'RT (0.2–2000 Ω·m)' }]
+					});
+				}
+				fluidDefs.push({
+					id: 'fluids',
+					frac: 0.46,
+					title: 'BVO/BVG/SHF',
+					leftScale: '0',
+					rightScale: '0.4',
+					accentClass: 'text-emerald-700',
+					legendBars: [
+						{ color: '#16A34A', title: 'Oil (Log)' },
+						{ color: '#DC2626', title: 'Gas (Log)' },
+						{ color: '#B91C1C', dashed: true, title: 'SHF Model' }
+					]
+				});
+				addSubs(fluidDefs);
+			}
+
+			return { well, x, width: idealWellW, subtracks };
+		});
+
+		return { columns, totalWidth };
+	});
+
+	let faultBlockSpans = $derived(computeFaultBlockSpans(orderedWells));
+
+	let activeZoneSet = $derived(
+		workbench.selectedZones.length > 0 ? new Set(workbench.selectedZones) : null
+	);
+
+	let correlationGeom = $derived(
+		buildCorrelationGeometry(
+			orderedWells,
+			datumOffsets,
+			useTvd,
+			workbench.sectionBreakFaultBlocks,
+			activeZoneSet
+		)
+	);
+
+	let activeZoneLabel = $derived(
+		workbench.selectedZones.length > 0 ? workbench.selectedZones.join(', ') : 'All Zones'
+	);
+
+	// SHF FWL/GOC snap targets for locked inspection line
+	let activePickTargetSystem = $derived.by(() => {
+		const sp = projectData.shfParams;
+		if (!projectData.shfOptParams.solvePerZone) return null;
+		const act = (sp.activeSystem || 'ALL').trim();
+		if (act && act !== 'ALL') return act;
+		return null;
+	});
+
+	let activePickTargetIs3Phase = $derived.by(() => {
+		const sp = projectData.shfParams;
+		if (activePickTargetSystem) {
+			return projectData.getShfSystemFluid(activePickTargetSystem) === 'gas_oil_water';
+		}
+		return sp.fluidSystem === 'gas_oil_water';
+	});
+
+	function handleSetFwl(tvdss: number) {
+		const rounded = Math.round(tvdss * 10) / 10;
+		if (activePickTargetSystem) {
+			projectData.setShfSystemFwl(activePickTargetSystem, rounded);
+			appStatus.info(
+				`${activePickTargetSystem} FWL snapped to ${fmtDepth(depthFromMeters(rounded, depthDisplay.unit), depthDisplay.unit)} TVDSS`
+			);
+		} else {
+			projectData.shfParams.fwl = rounded;
+			appStatus.info(
+				`Field FWL snapped to ${fmtDepth(depthFromMeters(rounded, depthDisplay.unit), depthDisplay.unit)} TVDSS`
+			);
+		}
+	}
+
+	function handleSetGoc(tvdss: number) {
+		const rounded = Math.round(tvdss * 10) / 10;
+		if (activePickTargetSystem) {
+			projectData.setShfSystemGoc(activePickTargetSystem, rounded);
+			appStatus.info(
+				`${activePickTargetSystem} GOC snapped to ${fmtDepth(depthFromMeters(rounded, depthDisplay.unit), depthDisplay.unit)} TVDSS`
+			);
+		} else {
+			projectData.shfParams.goc = rounded;
+			appStatus.info(
+				`Field GOC snapped to ${fmtDepth(depthFromMeters(rounded, depthDisplay.unit), depthDisplay.unit)} TVDSS`
+			);
+		}
+	}
+
+	function moveWellOrder(wellName: string, dir: -1 | 1) {
+		const currentNames = orderedWells.map((w) => w.well_name);
+		const idx = currentNames.indexOf(wellName);
+		if (idx < 0) return;
+		const targetIdx = idx + dir;
+		if (targetIdx < 0 || targetIdx >= currentNames.length) return;
+		const next = [...currentNames];
+		const [item] = next.splice(idx, 1);
+		next.splice(targetIdx, 0, item);
+		workbench.stickPlotCustomOrder = next;
+		workbench.sectionSortMode = 'custom';
+	}
+
+	async function handleExpandWell(wellName: string) {
+		workbench.expandSectionWell(wellName);
+		if (workbench.wellId !== wellName) {
+			await projectData.selectWell(wellName);
+		}
+	}
+
+	async function stepExpandedWell(dir: -1 | 1) {
+		const names = orderedWells.map((w) => w.well_name);
+		if (names.length <= 1 || !workbench.expandedSectionWell) return;
+		const idx = names.indexOf(workbench.expandedSectionWell);
+		const nextIdx = idx < 0 ? 0 : (idx + dir + names.length) % names.length;
+		await handleExpandWell(names[nextIdx]);
+	}
+
+	function handleKeydown(e: KeyboardEvent) {
+		const target = e.target as HTMLElement | null;
+		if (
+			target &&
+			(target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+		) {
+			return;
+		}
+		if (e.key === 'Escape' && workbench.expandedSectionWell) {
+			workbench.collapseExpandedSectionWell();
+			return;
+		}
+		if (workbench.expandedSectionWell) return;
+		const k = e.key.toLowerCase();
+		if ((k === 'i' || k === 'c') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+			e.preventDefault();
+			showInspectionLine = !showInspectionLine;
+			if (!showInspectionLine) {
+				isInspectionLocked = false;
+				lockedDepth = null;
+			}
+		} else if (e.code === 'Space' && showInspectionLine) {
+			e.preventDefault();
+			if (isInspectionLocked) {
+				isInspectionLocked = false;
+				lockedDepth = null;
+			} else if (cursorDepth !== null) {
+				isInspectionLocked = true;
+				lockedDepth = cursorDepth;
+			}
+		}
+	}
+</script>
+
+<svelte:window onkeydown={handleKeydown} />
+
+{#if workbench.expandedSectionWell}
+	<!-- Inline Expanded Single-Well Drill-Down (stays inside Multi-Well workbench!) -->
+	<div class="flex h-full w-full flex-col overflow-hidden bg-[var(--bg-surface)]">
+		<div
+			class="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-blue-200 bg-blue-50/75 px-2.5 text-xs"
+		>
+			<div class="flex items-center gap-2">
+				<button
+					type="button"
+					onclick={() => workbench.collapseExpandedSectionWell()}
+					class="flex h-5.5 items-center gap-1 rounded-xs border border-blue-300 bg-white px-2 text-[11px] font-semibold text-blue-700 shadow-2xs hover:bg-blue-600 hover:text-white"
+				>
+					← Back to Multi-Well Section
+				</button>
+				<span class="text-[11px] text-slate-600">
+					Focused Well:
+					<strong class="mono-num font-bold text-slate-900">
+						{workbench.expandedSectionWell}
+					</strong>
+				</span>
+				{#if orderedWells.length > 1}
+					<div class="flex items-center gap-0.5">
+						<button
+							type="button"
+							onclick={() => void stepExpandedWell(-1)}
+							title="Previous well in section"
+							class="flex h-5 w-5 items-center justify-center rounded-xs border border-blue-200 bg-white text-[11px] text-slate-700 hover:bg-blue-100"
+						>
+							‹
+						</button>
+						<button
+							type="button"
+							onclick={() => void stepExpandedWell(1)}
+							title="Next well in section"
+							class="flex h-5 w-5 items-center justify-center rounded-xs border border-blue-200 bg-white text-[11px] text-slate-700 hover:bg-blue-100"
+						>
+							›
+						</button>
+					</div>
+				{/if}
+			</div>
+			<span class="text-[10px] text-slate-500">
+				Press <kbd class="rounded-xs border border-slate-300 bg-white px-1 text-[9px]">Esc</kbd> to return
+			</span>
+		</div>
+		<div class="min-h-0 flex-1">
+			<LogTrackCanvas />
+		</div>
+	</div>
+{:else}
+	<div class="flex h-full w-full flex-col overflow-hidden bg-[var(--bg-surface)] select-none">
+		<!-- Top Toolbar Row 1: Presets, Well Display Selector, Sort & Datum -->
+		<div
+			class="flex min-h-8 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[10.5px]"
+		>
+			<div class="flex flex-wrap items-center gap-1.5">
+				<!-- Track Template Preset Pills -->
+				<div
+					role="group"
+					aria-label="Multi-well section track preset"
+					class="flex h-6 shrink-0 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[10px]"
+				>
+					<button
+						type="button"
+						onclick={() => (workbench.sectionPreset = 'auto')}
+						title="Auto-select track template based on active Multi-Well workflow step"
+						class="h-5 rounded-xs px-1.5 font-semibold transition-colors {workbench.sectionPreset ===
+						'auto'
+							? 'bg-slate-700 text-white'
+							: 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'}"
+					>
+						Auto
+					</button>
+					{#each PRESET_ORDER as pKey (pKey)}
+						{@const isSelected = activePreset === pKey}
+						<button
+							type="button"
+							onclick={() => (workbench.sectionPreset = pKey)}
+							title={PRESET_META[pKey].description}
+							class="h-5 rounded-xs px-1.5 font-medium transition-colors {isSelected
+								? workbench.sectionPreset === 'auto'
+									? 'bg-blue-100 font-semibold text-blue-800'
+									: 'bg-[var(--accent-primary)] font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						>
+							{PRESET_META[pKey].shortLabel}
+						</button>
+					{/each}
+				</div>
+
+				<!-- Section Display Well Picker (decoupled from analysis scope) -->
+				<div class="relative shrink-0">
+					<button
+						type="button"
+						onclick={() => (showWellPicker = !showWellPicker)}
+						title="Choose which wells are displayed in the Multi-Well Section (persisted per project)"
+						class="flex h-6 items-center gap-1 rounded-sm border px-2 text-[10.5px] font-semibold transition-colors {showWellPicker
+							? 'border-[var(--accent-primary)] bg-blue-50 text-blue-800'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-slate-50'}"
+					>
+						<span>Wells:</span>
+						<span class="mono-num text-[var(--accent-primary)]">
+							{orderedWells.length}/{projectData.wells.length}
+						</span>
+						{#if projectData.sectionHasUserSelection}
+							<span class="h-1.5 w-1.5 rounded-full bg-emerald-500" title="Custom selection saved"></span>
+						{/if}
+						<span class="text-[9px] text-[var(--text-muted)]">▾</span>
+					</button>
+					<WellPickerPopover open={showWellPicker} onclose={() => (showWellPicker = false)} />
+				</div>
+
+				<!-- QAQC Active Curve Selector (only in QAQC preset) -->
+				{#if activePreset === 'qaqc'}
+					<div class="flex shrink-0 items-center gap-1">
+						<span class="text-[var(--text-muted)]">Curve:</span>
+						<select
+							bind:value={workbench.sectionQaqcCurve}
+							class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-0 pr-5 pl-1.5 text-[10px] font-semibold text-[var(--text-primary)]"
+						>
+							{#each QAQC_CURVE_OPTIONS as c (c)}
+								<option value={c}>{c}</option>
+							{/each}
+						</select>
+					</div>
+				{/if}
+
+				<!-- Sort Selector -->
+				<div class="flex shrink-0 items-center gap-1">
+					<span class="text-[var(--text-muted)]">Sort:</span>
+					<select
+						bind:value={workbench.sectionSortMode}
+						class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-0 pr-5 pl-1.5 text-[10px] font-medium text-[var(--text-primary)]"
+					>
+						<option value="crest-tvd">Crest → Flank</option>
+						{#if projectData.allBlocks.length > 0}
+							<option value="fault-block">Fault Block</option>
+						{/if}
+						<option value="chronological">Chronological</option>
+						{#if hasSpatialCoords}
+							<option value="spatial-we">West → East</option>
+							<option value="spatial-ns">North → South</option>
+						{/if}
+						<option value="project">Project Order</option>
+						<option value="custom">Custom (◀/▶)</option>
+					</select>
+				</div>
+
+				<!-- Datum Selector -->
+				<div class="flex shrink-0 items-center gap-1">
+					<span class="text-[var(--text-muted)]">Datum:</span>
+					<select
+						bind:value={workbench.sectionDatumMode}
+						class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-0 pr-5 pl-1.5 text-[10px] font-medium text-[var(--text-primary)]"
+					>
+						<option value="structural" disabled={!anyWellHasTvd}>Structural (TVDSS)</option>
+						<option value="flattened-top">Stratigraphic (Top)</option>
+						<option value="flattened-fwl" disabled={!anyWellHasTvd}>Fluid (FWL / HAFWL)</option>
+						<option value="md">Measured Depth (MD)</option>
+					</select>
+				</div>
+
+				{#if workbench.sectionDatumMode === 'flattened-top' && availableTops.length > 0}
+					<select
+						bind:value={workbench.stickPlotFlattenTop}
+						title="Formation top used as 0-depth stratigraphic datum"
+						class="h-5.5 rounded-xs border border-blue-300 bg-blue-50/70 py-0 pr-5 pl-1.5 text-[10px] font-semibold text-blue-900"
+					>
+						{#each availableTops as topName (topName)}
+							<option value={topName}>{topName}</option>
+						{/each}
+					</select>
+				{/if}
+
+				<!-- Multi-Zone Context vs Isolated Toggle (when global zone filter active) -->
+				{#if workbench.selectedZones.length > 0}
+					<div
+						class="flex h-5.5 shrink-0 items-center rounded-xs border border-blue-200 bg-blue-50/60 p-0.5 text-[9.5px]"
+						title="Context mode dims unselected zones to preserve stratigraphic thickness; Isolated hides them"
+					>
+						<button
+							type="button"
+							onclick={() => (workbench.sectionZoneDisplayMode = 'context')}
+							class="h-4.5 rounded-2xs px-1.5 font-medium {workbench.sectionZoneDisplayMode ===
+							'context'
+								? 'bg-blue-600 font-semibold text-white'
+								: 'text-blue-800 hover:bg-blue-100'}"
+						>
+							Context
+						</button>
+						<button
+							type="button"
+							onclick={() => (workbench.sectionZoneDisplayMode = 'isolated')}
+							class="h-4.5 rounded-2xs px-1.5 font-medium {workbench.sectionZoneDisplayMode ===
+							'isolated'
+								? 'bg-blue-600 font-semibold text-white'
+								: 'text-blue-800 hover:bg-blue-100'}"
+						>
+							Isolated
+						</button>
+					</div>
+				{/if}
+			</div>
+
+			<!-- Right Controls: Overlays, Inspect, Refresh, Zoom & Export -->
+			<div class="flex flex-wrap items-center gap-1.5">
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]"
+					title="Toggle inter-well formation top correlation lines & zone shading"
+				>
+					<input
+						type="checkbox"
+						bind:checked={workbench.sectionShowCorrelationLines}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] focus:ring-0"
+					/>
+					<span>Correlate</span>
+				</label>
+
+				{#if activePreset === 'fluid'}
+					<label
+						class="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]"
+						title="Toggle Gamma Ray / Coal stratigraphy track"
+					>
+						<input
+							type="checkbox"
+							bind:checked={workbench.stickPlotShowLogs}
+							class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] focus:ring-0"
+						/>
+						<span>GR</span>
+					</label>
+					<label
+						class="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]"
+						title="Toggle Deep Resistivity (RT) logarithmic track"
+					>
+						<input
+							type="checkbox"
+							bind:checked={workbench.sectionShowRt}
+							class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] focus:ring-0"
+						/>
+						<span>RT</span>
+					</label>
+					<label
+						class="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]"
+						title="Overlay porosity envelope"
+					>
+						<input
+							type="checkbox"
+							bind:checked={workbench.stickPlotShowPhit}
+							class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] focus:ring-0"
+						/>
+						<span>{basisInfo.phi}</span>
+					</label>
+				{/if}
+
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]"
+					title="Show fluid contacts (TVDSS modes only)"
+				>
+					<input
+						type="checkbox"
+						bind:checked={workbench.stickPlotShowContacts}
+						disabled={!useTvd}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] focus:ring-0 disabled:opacity-40"
+					/>
+					<span>Contacts</span>
+				</label>
+
+				<label
+					class="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]"
+					title="Show Core plugs, MDT pressure stations, and Perforations"
+				>
+					<input
+						type="checkbox"
+						bind:checked={workbench.sectionShowMarkers}
+						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)] focus:ring-0"
+					/>
+					<span>Markers</span>
+				</label>
+
+				<button
+					type="button"
+					title="Toggle horizontal inspection crosshair across all wells (Shortcut: I or C)"
+					onclick={() => {
+						showInspectionLine = !showInspectionLine;
+						if (!showInspectionLine) {
+							isInspectionLocked = false;
+							lockedDepth = null;
+						}
+					}}
+					class="flex h-5.5 items-center gap-1 rounded-sm border px-1.5 text-[10px] font-semibold transition-colors {showInspectionLine
+						? 'border-indigo-600 bg-indigo-50 text-indigo-700'
+						: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+				>
+					<span>{showInspectionLine ? 'Inspect ON' : 'Inspect'}</span>
+				</button>
+
+				{#if showInspectionLine}
+					<button
+						type="button"
+						title="Lock / unlock crosshair depth (Shortcut: Space)"
+						onclick={() => {
+							if (isInspectionLocked) {
+								isInspectionLocked = false;
+								lockedDepth = null;
+							} else if (cursorDepth !== null) {
+								isInspectionLocked = true;
+								lockedDepth = cursorDepth;
+							}
+						}}
+						class="h-5.5 rounded-sm border px-1.5 text-[10px] font-semibold {isInspectionLocked
+							? 'border-amber-500 bg-amber-50 text-amber-800'
+							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					>
+						{isInspectionLocked ? '🔒 Locked' : '🔓 Lock'}
+					</button>
+				{/if}
+
+				<button
+					type="button"
+					disabled={projectData.isLoadingStickPlot}
+					onclick={() =>
+						void projectData.loadWellSection({
+							preset: activePreset,
+							wellNames: effectiveTargetWellNames,
+							qaqcCurve: workbench.sectionQaqcCurve,
+							force: true
+						})}
+					title="Reload latest curves for displayed section wells"
+					class="h-5.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-slate-100 disabled:opacity-50"
+				>
+					{projectData.isLoadingStickPlot ? 'Loading…' : '↻'}
+				</button>
+
+				<button
+					type="button"
+					onclick={() => (yRange = null)}
+					title="Reset vertical depth zoom (or double-click canvas)"
+					class="h-5.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
+				>
+					Reset Zoom
+				</button>
+
+				<button
+					type="button"
+					onclick={() =>
+						rendererRef?.exportSectionPng(
+							`well_section_${activePreset}_${workbench.sectionDatumMode}.png`
+						)}
+					title="Export Multi-Well Section as high-DPI PNG"
+					class="h-5.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
+				>
+					PNG
+				</button>
+			</div>
+		</div>
+
+		<!-- Explicit Petrophysical Integrity Banner for MD Mode or Missing TVD Wells -->
+		{#if workbench.sectionDatumMode === 'md'}
+			<div
+				class="flex shrink-0 items-center justify-between border-b border-amber-200 bg-amber-50/90 px-2.5 py-1 text-[10px] text-amber-900"
+			>
+				<span>
+					<strong>MD Mode:</strong> Structural fluid contacts, FWL/GOC lines, and HAFWL are disabled
+					because Measured Depth is never equated to True Vertical Depth Subsea (TVDSS).
+				</span>
+				{#if anyWellHasTvd}
+					<button
+						type="button"
+						onclick={() => (workbench.sectionDatumMode = 'structural')}
+						class="shrink-0 font-semibold text-blue-700 underline hover:text-blue-900"
+					>
+						Switch to Structural TVDSS
+					</button>
+				{/if}
+			</div>
+		{:else if noTvdWellNames.length > 0}
+			<div
+				class="flex shrink-0 items-center justify-between border-b border-amber-200/80 bg-amber-50/60 px-2.5 py-0.5 text-[10px] text-amber-900"
+			>
+				<span>
+					⚠ {noTvdWellNames.length} displayed well{noTvdWellNames.length === 1 ? '' : 's'} lack TVDSS/survey
+					({noTvdWellNames.join(', ')}).
+				</span>
+				<button
+					type="button"
+					onclick={() => (workbench.sectionDatumMode = 'md')}
+					class="shrink-0 font-semibold text-amber-900 underline"
+				>
+					View in MD Mode
+				</button>
+			</div>
+		{/if}
+
+		<!-- Main Horizontally Scrollable Section Area (Header Strip + Canvas2D/SVG Renderer) -->
+		<div
+			bind:this={scrollContainerEl}
+			class="flex min-h-0 flex-1 flex-col overflow-x-auto overflow-y-hidden"
+		>
+			{#if projectData.isLoadingStickPlot && orderedWells.length === 0}
+				<div class="flex h-full w-full items-center justify-center text-xs text-[var(--text-muted)]">
+					Loading {PRESET_META[activePreset].label} ({effectiveTargetWellNames.length} wells)…
+				</div>
+			{:else if orderedWells.length === 0}
+				<div class="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
+					<div class="text-xs font-semibold text-[var(--text-primary)]">
+						No wells selected for Multi-Well Section
+					</div>
+					<p class="max-w-sm text-[11px] text-[var(--text-secondary)]">
+						Choose wells from the <strong>Wells</strong> picker above or reset to the default key wells.
+					</p>
+					<button
+						type="button"
+						onclick={() => projectData.resetSectionDisplayWellsToDefault()}
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 text-xs font-semibold text-[var(--accent-primary)] hover:bg-[var(--bg-subtle)]"
+					>
+						Load Default Key Wells
+					</button>
+				</div>
+			{:else}
+				<WellSectionHeader
+					columns={layoutSpec.columns}
+					{faultBlockSpans}
+					{datumOffsets}
+					{wellKpis}
+					preset={activePreset}
+					axisWidth={AXIS_WIDTH}
+					totalWidth={layoutSpec.totalWidth}
+					{activeZoneLabel}
+					onmovewell={moveWellOrder}
+					onexpandwell={(wn) => void handleExpandWell(wn)}
+					onremovewell={(wn) => projectData.toggleSectionDisplayWell(wn)}
+					onselectwell={(wn) => void projectData.selectWell(wn)}
+				/>
+
+				<WellSectionRenderer
+					bind:this={rendererRef}
+					columns={layoutSpec.columns}
+					axisWidth={AXIS_WIDTH}
+					totalWidth={layoutSpec.totalWidth}
+					yDomain={activeYDomain}
+					datumMode={workbench.sectionDatumMode}
+					flattenTopName={effectiveFlattenTop}
+					{useTvd}
+					preset={activePreset}
+					qaqcCurve={workbench.sectionQaqcCurve}
+					zoneDisplayMode={workbench.sectionZoneDisplayMode}
+					{datumOffsets}
+					{zoneIntervalsByWell}
+					correlationLinks={correlationGeom.links}
+					correlationPolygons={correlationGeom.polygons}
+					faultBreakAfterIndices={correlationGeom.faultBreakAfterIndices}
+					{liveShfLookup}
+					{wellEffectiveFwlMap}
+					{wellEffectiveGocMap}
+					showCorrelationLines={workbench.sectionShowCorrelationLines}
+					showZoneShading={workbench.sectionShowZoneShading}
+					showTops={workbench.stickPlotShowTops}
+					showContacts={workbench.stickPlotShowContacts}
+					showPerfs={workbench.sectionShowMarkers && workbench.stickPlotShowPerfs}
+					showMarkers={workbench.sectionShowMarkers}
+					showPhit={workbench.stickPlotShowPhit}
+					{showInspectionLine}
+					{isInspectionLocked}
+					{lockedDepth}
+					{cursorDepth}
+					{hoveredWellName}
+					{activePickTargetSystem}
+					{activePickTargetIs3Phase}
+					onyrangechange={(next) => (yRange = next)}
+					onresetzoom={() => (yRange = null)}
+					onpointerdepth={(d, wn) => {
+						cursorDepth = d;
+						hoveredWellName = wn;
+					}}
+					onselectwell={(wn) => void projectData.selectWell(wn)}
+					onexpandwell={(wn) => void handleExpandWell(wn)}
+					onsetfwl={handleSetFwl}
+					onsetgoc={handleSetGoc}
+					onunlockinspection={() => {
+						isInspectionLocked = false;
+						lockedDepth = null;
+					}}
+				/>
+			{/if}
+		</div>
+
+		<!-- Bottom Status & Legend Bar -->
+		<div
+			class="mono-num flex h-6.5 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 text-[10px] text-[var(--text-secondary)]"
+		>
+			<div class="flex items-center gap-2 truncate">
+				{#if showInspectionLine}
+					<span class="font-medium text-indigo-700">
+						{isInspectionLocked ? '🔒 Locked' : 'Inspecting'}
+						{activeInspectionDepthLabel(
+							isInspectionLocked ? lockedDepth : cursorDepth,
+							depthDisplay.unit
+						)} · [Space] lock · [I] off
+					</span>
+				{:else}
+					<span class="truncate text-[var(--text-muted)]">
+						{PRESET_META[activePreset].label} · Scroll to zoom · Drag to pan · Click <strong>⤢</strong> on any well to expand inline · <kbd class="rounded-2xs border border-slate-300 bg-slate-100 px-1 font-sans text-[9px]">I</kbd> inspect
+					</span>
+				{/if}
+			</div>
+			<div class="flex shrink-0 items-center gap-2 text-[9.5px]">
+				{#if activePreset === 'geological'}
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-amber-300"></span>Sand/HC Crossover</span>
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-zinc-900"></span>Coal</span>
+				{:else if activePreset === 'reservoir'}
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-blue-600"></span>{basisInfo.phi}</span>
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-teal-700"></span>PERM_TRANS</span>
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-full bg-slate-900"></span>Core</span>
+				{:else if activePreset === 'qaqc'}
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-slate-500"></span>Raw</span>
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-blue-700"></span>Normalized</span>
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-red-600"></span>Badhole</span>
+				{:else}
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-red-500/50 border border-red-600"></span>Gas</span>
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-emerald-500/45 border border-emerald-600"></span>Oil</span>
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-blue-500/40 border border-blue-600"></span>Water</span>
+					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rotate-45 bg-slate-700"></span>MDT</span>
+				{/if}
+			</div>
+		</div>
+	</div>
+{/if}
+
+<script lang="ts" module>
+	function activeInspectionDepthLabel(depthM: number | null, unit: 'm' | 'ft'): string {
+		if (depthM === null || !Number.isFinite(depthM)) return '—';
+		return fmtDepth(depthFromMeters(depthM, unit), unit);
+	}
+</script>

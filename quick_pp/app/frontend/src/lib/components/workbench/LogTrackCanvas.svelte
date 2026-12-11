@@ -5939,47 +5939,14 @@
 		class="flex h-7 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-[11px]"
 	>
 		<div class="flex items-center gap-2 overflow-hidden">
-			{#if workbench.scope === 'multi-well'}
-				<div
-					class="flex h-5.5 shrink-0 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[10px]"
+			{#if workbench.scope === 'multi-well' && !workbench.expandedSectionWell}
+				<button
+					type="button"
+					onclick={() => workbench.collapseExpandedSectionWell()}
+					class="h-5 shrink-0 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-50"
 				>
-					<button
-						type="button"
-						onclick={() => (workbench.centerPaneMultiWellView = 'logs')}
-						class="h-4.5 rounded-xs px-1.5 font-medium transition-colors {workbench.centerPaneMultiWellView ===
-						'logs'
-							? 'bg-[var(--accent-primary)] font-semibold text-white'
-							: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
-					>
-						Single-Well Logs
-					</button>
-					<button
-						type="button"
-						disabled={projectData.activeWells.length > 0 &&
-							projectData.wellsWithTvd.length === 0}
-						title={projectData.activeWells.length > 0 &&
-						projectData.wellsWithTvd.length === 0
-							? 'Disabled: No selected wells have TVD curve or directional survey (TVD is never assumed equal to MD)'
-							: 'Switch to Multi-Well TVD Stick Plot'}
-						onclick={() => {
-							if (projectData.wellsWithTvd.length > 0) {
-								workbench.centerPaneMultiWellView = 'stick-plot';
-							}
-						}}
-						class="h-4.5 rounded-xs px-1.5 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 {workbench.centerPaneMultiWellView ===
-						'stick-plot'
-							? 'bg-[var(--accent-primary)] font-semibold text-white'
-							: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
-					>
-						Multi-Well Stick Plot
-					</button>
-				</div>
-
-				<style>
-					.inspection-box :global(.text-slate-400) {
-						color: #475569;
-					}
-				</style>
+					← Multi-Well Section
+				</button>
 			{/if}
 			<span class="min-w-0 truncate font-semibold text-[var(--text-primary)]">
 				{workbench.wellId ?? 'No Well Selected'}

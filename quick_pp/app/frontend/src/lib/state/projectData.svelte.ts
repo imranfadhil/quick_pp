@@ -20,6 +20,15 @@ import {
 	type TopsDerivedCompartmentGroup
 } from '$lib/utils/zoneFilter';
 import {
+	DEFAULT_SECTION_WELL_CAP,
+	loadSavedSectionWells,
+	resolveInitialSectionWells,
+	saveSectionWells,
+	type WellSectionPreset,
+	type WellSectionResult,
+	type WellSectionWellData
+} from '$lib/utils/multiWellSection';
+import {
 	isProjectParamModuleKey,
 	PROJECT_PARAM_MODULE_KEYS,
 	projectParams,
@@ -1366,58 +1375,16 @@ class ProjectDataState {
 		shf: (number | null)[];
 	} | null>(null);
 
-	stickPlotResult = $state.raw<{
-		project_id: number;
-		min_tvd: number;
-		max_tvd: number;
-		available_zones: string[];
-		skipped_no_tvd_wells?: string[];
-		wells: Array<{
-			well_name: string;
-			spud_date?: string | null;
-			log_date?: string | null;
-			well_date?: string | null;
-			well_date_source?: 'spud' | 'log' | null;
-			well_date_iso?: string | null;
-			min_tvd: number;
-			max_tvd: number;
-			top_reservoir_tvd: number;
-			cum_hcpv: number;
-			contacts: Array<{ type: string; name: string; depth: number; tvd: number }>;
-			tops: Array<{
-				name: string;
-				depth: number;
-				tvd: number;
-				fault_block?: string | null;
-				pressure_system?: string | null;
-			}>;
-			perforations?: Array<{
-				name: string;
-				top: number;
-				bottom: number;
-				top_tvd: number | null;
-				bottom_tvd: number | null;
-				description?: string | null;
-			}>;
-			depths: (number | null)[];
-			tvd: (number | null)[];
-			tvdss?: (number | null)[];
-			gr?: (number | null)[];
-			vcoal?: (number | null)[];
-			zones: string[];
-			phit: (number | null)[];
-			swt: (number | null)[];
-			shf: (number | null)[];
-			bvo: (number | null)[];
-			bvg?: (number | null)[];
-			bvo_pure?: (number | null)[];
-			bvoh: (number | null)[];
-			gas_flag?: number[];
-			oil_flag?: number[];
-			fluid_flag: number[];
-		}>;
-	} | null>(null);
+	stickPlotResult = $state.raw<WellSectionResult | null>(null);
 	isLoadingStickPlot = $state<boolean>(false);
+	/** Wells pinned to the Multi-Well Section visual viewport (decoupled from analysis scope `selectedWellNames`). */
+	sectionDisplayWells = $state<string[]>([]);
+	/** True when `sectionDisplayWells` came from persisted/explicit user selection rather than the default cap. */
+	sectionHasUserSelection = $state<boolean>(false);
+	sectionLoadedPreset = $state<WellSectionPreset | null>(null);
+	#sectionWellCache = new Map<string, Map<string, WellSectionWellData>>();
+	#sectionMetaCache = new Map<string, Omit<WellSectionResult, 'wells'>>();
+	#sectionReqSeq = 0;
 
 	mlTrainingResult = $state.raw<{
 		suite_key: string;
@@ -2317,6 +2284,7 @@ class ProjectDataState {
 			}
 			const c = satBasisCurves(confirmed);
 			if (prev !== confirmed) {
+				this.invalidateWellSectionCache();
 				appStatus.info(
 					`Project basis contract set to ${c.basisLabel}. Re-run saved fits/summaries if previously computed on ${c.otherPhi}/${c.otherSw}.`
 				);
@@ -5563,6 +5531,7 @@ class ProjectDataState {
 				...this.pendingMultiWellModules,
 				[moduleKey]: false
 			};
+			this.invalidateWellSectionCache();
 			return { curveLabel, savedWells: res.saved_wells };
 		} catch (e: any) {
 			this.error = e?.message || `Failed to save ${curveLabel} across wells`;
@@ -5572,34 +5541,194 @@ class ProjectDataState {
 		}
 	}
 
-	async loadStickPlot(force: boolean = false) {
+	invalidateWellSectionCache() {
+		this.#sectionWellCache.clear();
+		this.#sectionMetaCache.clear();
+		this.sectionLoadedPreset = null;
+	}
+
+	setSectionDisplayWells(wellNames: string[], persist: boolean = true) {
+		const validSet = new Set(this.wells.map((w) => w.name));
+		const next = Array.from(new Set(wellNames.filter((n) => validSet.has(n))));
+		this.sectionDisplayWells = next;
+		if (persist && workbench.projectId) {
+			this.sectionHasUserSelection = true;
+			saveSectionWells(workbench.projectId, next);
+		}
+	}
+
+	toggleSectionDisplayWell(wellName: string) {
+		const exists = this.sectionDisplayWells.includes(wellName);
+		const next = exists
+			? this.sectionDisplayWells.filter((n) => n !== wellName)
+			: [...this.sectionDisplayWells, wellName];
+		this.setSectionDisplayWells(next, true);
+	}
+
+	resetSectionDisplayWellsToDefault() {
+		const defaults = resolveInitialSectionWells(this.wells, null, DEFAULT_SECTION_WELL_CAP);
+		this.sectionDisplayWells = defaults;
+		this.sectionHasUserSelection = false;
+		if (workbench.projectId) {
+			saveSectionWells(workbench.projectId, defaults);
+		}
+	}
+
+	showAllSectionWells() {
+		this.setSectionDisplayWells(
+			this.wells.map((w) => w.name),
+			true
+		);
+	}
+
+	async loadWellSection(opts?: {
+		preset?: WellSectionPreset;
+		wellNames?: string[];
+		qaqcCurve?: string;
+		force?: boolean;
+		includeMdOnly?: boolean;
+		maxPointsPerWell?: number;
+	}): Promise<WellSectionResult | null> {
 		const pid = workbench.projectId;
 		if (!pid) return null;
-		if (!force && this.stickPlotResult && String(this.stickPlotResult.project_id) === String(pid)) {
-			return this.stickPlotResult;
-		}
-		this.isLoadingStickPlot = true;
-		try {
-			const data = await postJson<NonNullable<ProjectDataState['stickPlotResult']>>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/stick_plot`,
-				{
-					max_points_per_well: 4000
-				}
-			);
-			this.stickPlotResult = data;
-			if (
-				workbench.stickPlotCustomOrder.length === 0 &&
-				data?.wells?.length
-			) {
-				workbench.stickPlotCustomOrder = data.wells.map((w) => w.well_name);
-			}
-			return data;
-		} catch (e: any) {
-			console.warn('Stick plot load warning:', e);
+
+		const preset: WellSectionPreset = opts?.preset ?? workbench.effectiveSectionPreset;
+		const basis = this.poroSatBasis;
+		const qaqcCurve = (opts?.qaqcCurve ?? workbench.sectionQaqcCurve ?? 'GR').toUpperCase();
+		const includeMdOnly = opts?.includeMdOnly ?? true;
+		const maxPts = opts?.maxPointsPerWell ?? 1200;
+
+		const targetWells =
+			opts?.wellNames && opts.wellNames.length > 0
+				? opts.wellNames
+				: this.sectionDisplayWells.length > 0
+					? this.sectionDisplayWells
+					: resolveInitialSectionWells(this.wells, null, DEFAULT_SECTION_WELL_CAP);
+
+		if (targetWells.length === 0) {
 			return null;
-		} finally {
-			this.isLoadingStickPlot = false;
 		}
+
+		const cacheBucketKey = `${pid}|${preset}|${basis}|${preset === 'qaqc' ? qaqcCurve : ''}|${includeMdOnly ? 'md' : 'tvd'}`;
+		if (opts?.force) {
+			this.#sectionWellCache.delete(cacheBucketKey);
+			this.#sectionMetaCache.delete(cacheBucketKey);
+		}
+
+		let wellMap = this.#sectionWellCache.get(cacheBucketKey);
+		if (!wellMap) {
+			wellMap = new Map<string, WellSectionWellData>();
+			this.#sectionWellCache.set(cacheBucketKey, wellMap);
+		}
+
+		const missingWells = opts?.force
+			? [...targetWells]
+			: targetWells.filter((wn) => !wellMap!.has(wn));
+
+		const reqSeq = ++this.#sectionReqSeq;
+
+		if (missingWells.length > 0) {
+			this.isLoadingStickPlot = true;
+			try {
+				const data = await postJson<WellSectionResult>(
+					`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/well_section`,
+					{
+						well_names: missingWells,
+						preset,
+						qaqc_curve: preset === 'qaqc' ? qaqcCurve : undefined,
+						basis,
+						include_md_only: includeMdOnly,
+						include_markers: true,
+						max_points_per_well: maxPts
+					}
+				);
+				if (reqSeq !== this.#sectionReqSeq) {
+					return this.stickPlotResult;
+				}
+				for (const w of data?.wells ?? []) {
+					wellMap.set(w.well_name, w);
+				}
+				const prevMeta = this.#sectionMetaCache.get(cacheBucketKey);
+				const mergedZones = Array.from(
+					new Set([...(prevMeta?.available_zones ?? []), ...(data?.available_zones ?? [])])
+				).sort();
+				const mergedSkipped = Array.from(
+					new Set([
+						...(prevMeta?.skipped_no_tvd_wells ?? []),
+						...(data?.skipped_no_tvd_wells ?? [])
+					])
+				);
+				this.#sectionMetaCache.set(cacheBucketKey, {
+					project_id: Number(data?.project_id ?? pid),
+					preset: data?.preset ?? preset,
+					basis: data?.basis ?? basis,
+					phi_curve: data?.phi_curve,
+					sw_curve: data?.sw_curve,
+					min_md: data?.min_md,
+					max_md: data?.max_md,
+					min_tvd: data?.min_tvd ?? 0,
+					max_tvd: data?.max_tvd ?? 1000,
+					available_zones: mergedZones,
+					skipped_no_tvd_wells: mergedSkipped
+				});
+			} catch (e: any) {
+				console.warn('Well section load warning:', e);
+				return this.stickPlotResult;
+			} finally {
+				if (reqSeq === this.#sectionReqSeq) {
+					this.isLoadingStickPlot = false;
+				}
+			}
+		}
+
+		const assembledWells = targetWells
+			.map((wn) => wellMap!.get(wn))
+			.filter((w): w is WellSectionWellData => Boolean(w));
+
+		let minTvd = Infinity;
+		let maxTvd = -Infinity;
+		let minMd = Infinity;
+		let maxMd = -Infinity;
+		const zoneSet = new Set<string>(this.#sectionMetaCache.get(cacheBucketKey)?.available_zones ?? []);
+		const skippedNoTvd: string[] = [];
+
+		for (const w of assembledWells) {
+			if (w.min_tvd !== null && Number.isFinite(w.min_tvd)) minTvd = Math.min(minTvd, w.min_tvd);
+			if (w.max_tvd !== null && Number.isFinite(w.max_tvd)) maxTvd = Math.max(maxTvd, w.max_tvd);
+			if (typeof w.min_md === 'number' && Number.isFinite(w.min_md)) minMd = Math.min(minMd, w.min_md);
+			if (typeof w.max_md === 'number' && Number.isFinite(w.max_md)) maxMd = Math.max(maxMd, w.max_md);
+			if (w.has_tvd === false) skippedNoTvd.push(w.well_name);
+			for (const t of w.tops ?? []) {
+				if (t.name) zoneSet.add(t.name);
+			}
+		}
+
+		const meta = this.#sectionMetaCache.get(cacheBucketKey);
+		const result: WellSectionResult = {
+			project_id: Number(meta?.project_id ?? pid),
+			preset,
+			basis,
+			phi_curve: meta?.phi_curve ?? satBasisCurves(basis).phi,
+			sw_curve: meta?.sw_curve ?? satBasisCurves(basis).sw,
+			min_md: Number.isFinite(minMd) ? minMd : (meta?.min_md ?? 0),
+			max_md: Number.isFinite(maxMd) ? maxMd : (meta?.max_md ?? 1000),
+			min_tvd: Number.isFinite(minTvd) ? minTvd : (meta?.min_tvd ?? 0),
+			max_tvd: Number.isFinite(maxTvd) ? maxTvd : (meta?.max_tvd ?? 1000),
+			available_zones: Array.from(zoneSet).sort(),
+			skipped_no_tvd_wells: skippedNoTvd,
+			wells: assembledWells
+		};
+
+		this.stickPlotResult = result;
+		this.sectionLoadedPreset = preset;
+		if (workbench.stickPlotCustomOrder.length === 0 && assembledWells.length > 0) {
+			workbench.stickPlotCustomOrder = assembledWells.map((w) => w.well_name);
+		}
+		return result;
+	}
+
+	async loadStickPlot(force: boolean = false) {
+		return this.loadWellSection({ force });
 	}
 
 	upsertProject(item: ProjectListItem): ProjectListItem[] {
@@ -5701,6 +5830,10 @@ class ProjectDataState {
 		this.shfOptResult = null;
 		this.volumetricResult = null;
 		this.stickPlotResult = null;
+		this.sectionDisplayWells = [];
+		this.sectionHasUserSelection = false;
+		this.invalidateWellSectionCache();
+		workbench.expandedSectionWell = null;
 		wellData.curves = {};
 		wellData.tops = [];
 		wellData.contacts = [];
@@ -5755,6 +5888,10 @@ class ProjectDataState {
 			this.shfOptResult = null;
 			this.volumetricResult = null;
 			this.stickPlotResult = null;
+			this.sectionDisplayWells = [];
+			this.sectionHasUserSelection = false;
+			this.invalidateWellSectionCache();
+			workbench.expandedSectionWell = null;
 		}
 		this.isLoading = true;
 		this.error = null;
@@ -5778,6 +5915,17 @@ class ProjectDataState {
 				poro_sat_basis: loadedBasis
 			});
 			this.selectedWellNames = sortedAvailableWells.map((w) => w.name);
+			const savedSecWells = loadSavedSectionWells(pidStr);
+			const initialSecWells = resolveInitialSectionWells(
+				sortedAvailableWells,
+				savedSecWells,
+				DEFAULT_SECTION_WELL_CAP
+			);
+			this.sectionDisplayWells = initialSecWells;
+			this.sectionHasUserSelection = Boolean(
+				savedSecWells &&
+					savedSecWells.some((name) => sortedAvailableWells.some((w) => w.name === name))
+			);
 
 			const availableWells = sortedAvailableWells;
 			const hasCore = availableWells.some((w) => this.wellHasCorePhiK(w));
@@ -5824,6 +5972,9 @@ class ProjectDataState {
 	async selectWell(wellName: string) {
 		if (!workbench.projectId || !wellName) return;
 		workbench.wellId = wellName;
+		if (workbench.expandedSectionWell) {
+			workbench.expandedSectionWell = wellName;
+		}
 		await wellData.loadWellBundle(workbench.projectId, wellName);
 	}
 

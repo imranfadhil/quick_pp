@@ -13,6 +13,13 @@ import type { PressureDisplayUnit, TempDisplayUnit } from '../utils/tempPressure
 import { normalizeAndSortOverrides } from '../utils/manualOverrides';
 import type { ContinuousMModel } from '../utils/continuousM';
 import type { ExportProfileId } from '../api/client';
+import {
+	presetForMultiWellStep,
+	type WellSectionDatumMode,
+	type WellSectionPreset,
+	type WellSectionSortMode,
+	type WellSectionZoneDisplayMode
+} from '../utils/multiWellSection';
 
 export type SingleWellStep =
 	| 'ancillary'
@@ -1187,19 +1194,45 @@ class WorkbenchState {
 	mwQaqcExcludeBadhole = $state<boolean>(false);
 	mwQaqcLogScale = $state<boolean>(false);
 
-	// Multi-well Center Pane view ('logs' | 'stick-plot') & Stick Plot controls
-	centerPaneMultiWellView = $state<'logs' | 'stick-plot'>('logs');
+	// Multi-well Center Pane view ('well-section' | 'logs' | 'stick-plot') & Well Section controls
+	centerPaneMultiWellView = $state<'well-section' | 'stick-plot' | 'logs'>('well-section');
+	/** When set in multi-well scope, expands full single-well logs inline without leaving Multi-Well workbench. */
+	expandedSectionWell = $state<string | null>(null);
+	sectionPreset = $state<'auto' | WellSectionPreset>('auto');
+	effectiveSectionPreset = $derived<WellSectionPreset>(
+		this.sectionPreset === 'auto' ? presetForMultiWellStep(this.multiWellStep) : this.sectionPreset
+	);
+	sectionDatumMode = $state<WellSectionDatumMode>('structural');
+	sectionZoneDisplayMode = $state<WellSectionZoneDisplayMode>('context');
+	sectionSortMode = $state<WellSectionSortMode>('crest-tvd');
+	sectionShowCorrelationLines = $state<boolean>(true);
+	sectionShowZoneShading = $state<boolean>(true);
+	sectionShowRt = $state<boolean>(true);
+	sectionShowMarkers = $state<boolean>(true);
+	sectionBreakFaultBlocks = $state<boolean>(true);
+	sectionQaqcCurve = $state<string>('GR');
+
 	stickPlotSortMode = $state<'project' | 'crest-tvd' | 'chronological' | 'fault-block' | 'custom'>('crest-tvd');
 	stickPlotCustomOrder = $state<string[]>([]);
 	stickPlotZoneFilter = $state<string>('ALL');
 	stickPlotShowPhit = $state<boolean>(false);
-	stickPlotShowLogs = $state<boolean>(false);
+	stickPlotShowLogs = $state<boolean>(true);
 	stickPlotDatumMode = $state<'structural' | 'flattened'>('structural');
 	stickPlotFlattenTop = $state<string>('');
 	stickPlotShowContacts = $state<boolean>(true);
 	stickPlotShowTops = $state<boolean>(true);
 	stickPlotShowPerfs = $state<boolean>(true);
 	logShowContacts = $state<boolean>(true);
+
+	expandSectionWell(wellName: string) {
+		this.expandedSectionWell = wellName;
+		this.centerPaneMultiWellView = 'logs';
+	}
+
+	collapseExpandedSectionWell() {
+		this.expandedSectionWell = null;
+		this.centerPaneMultiWellView = 'well-section';
+	}
 
 	// Global modal / drawer flags
 	importerOpen = $state<boolean>(false);

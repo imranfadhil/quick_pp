@@ -26,7 +26,7 @@
 	} from '$lib/utils/paneLayout';
 
 	import LogTrackCanvas from '$lib/components/workbench/LogTrackCanvas.svelte';
-	import StickPlotCanvas from '$lib/components/workbench/StickPlotCanvas.svelte';
+	import WellSectionCanvas from '$lib/components/workbench/wellSection/WellSectionCanvas.svelte';
 	import CrossplotCanvas from '$lib/components/workbench/CrossplotCanvas.svelte';
 	import MissingDataMatrix from '$lib/components/workbench/MissingDataMatrix.svelte';
 	import CompactDataGrid, {
@@ -180,9 +180,7 @@
 		if (urlStep) {
 			if (workbench.scope === 'multi-well') {
 				workbench.multiWellStep = urlStep as MultiWellStep;
-				if (urlStep === 'shf') {
-					workbench.centerPaneMultiWellView = 'stick-plot';
-				}
+				workbench.collapseExpandedSectionWell();
 			} else {
 				workbench.singleWellStep = urlStep as SingleWellStep;
 			}
@@ -1899,14 +1897,14 @@
 					<ReportPreviewCanvas />
 				</Pane>
 			{:else}
-				<!-- CENTER PANE (~57% default width): Synchronized Well Log Canvas or Multi-Well Stick Plot -->
+				<!-- CENTER PANE (~57% default width): Synchronized Well Log Canvas or Multi-Well Section -->
 				<Pane defaultSize={57} minSize={CENTER_MIN_PCT} class="h-full overflow-hidden">
 					{#if isFptMode}
 						<FptPlotCanvas initialMode="pressure" />
 					{:else if isVolumetricsMode}
 						<VolumetricsCanvas />
-					{:else if workbench.scope === 'multi-well' && workbench.centerPaneMultiWellView === 'stick-plot'}
-						<StickPlotCanvas />
+					{:else if workbench.scope === 'multi-well'}
+						<WellSectionCanvas />
 					{:else}
 						<LogTrackCanvas />
 					{/if}
