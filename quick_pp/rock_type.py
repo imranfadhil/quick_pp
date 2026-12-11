@@ -2063,10 +2063,22 @@ def _extract_rt_classifier_features(
         except Exception:
             pass
 
+    # Explicit conditioned curves (strict: no fallback to raw, so the user's choice is honoured)
+    def _strict_series(col):
+        if col in work.columns:
+            return pd.to_numeric(work[col], errors="coerce").replace(
+                [np.inf, -np.inf], np.nan
+            )
+        return pd.Series(np.nan, index=work.index, dtype=float)
+
     candidates_map = {
         "GR": gr_s,
         "NPHI": nphi_s,
         "RHOB": rhob_s,
+        "NPHI_HC": _strict_series("NPHI_HC"),
+        "RHOB_HC": _strict_series("RHOB_HC"),
+        "RHOB_DEN_CORR": _strict_series("RHOB_DEN_CORR"),
+        "NPHI_NEU_CORR": _strict_series("NPHI_NEU_CORR"),
         "LOG_RT": log_rt_s,
         "PEF": pef_s,
         "VDL": vdl_s,
@@ -2697,9 +2709,11 @@ def train_and_validate_rock_type_classifier(
         np.min(class_counts) >= 2 and int(len(y_all_labeled) * val_frac) >= len(labels)
     )
 
-    X_train, X_val, y_train, y_val = train_test_split(
+    labeled_row_positions = np.where(train_mask.to_numpy(dtype=bool))[0]
+    X_train, X_val, y_train, y_val, _idx_train, idx_val = train_test_split(
         X_all_labeled,
         y_all_labeled,
+        labeled_row_positions,
         test_size=val_frac,
         random_state=random_state,
         stratify=y_all_labeled if can_stratify else None,
@@ -2734,6 +2748,29 @@ def train_and_validate_rock_type_classifier(
     clf_val = _build_clf()
     clf_val.fit(X_train, y_train)
     y_val_pred = clf_val.predict(X_val)
+
+    val_misclassified: list[dict] = []
+    has_well_col = "WELL_NAME" in work.columns
+    has_depth_col = "DEPTH" in work.columns
+    if has_depth_col:
+        well_vals = work["WELL_NAME"].astype(str).to_numpy() if has_well_col else None
+        depth_vals = pd.to_numeric(work["DEPTH"], errors="coerce").to_numpy(dtype=float)
+        for pos_i, row_pos in enumerate(idx_val):
+            yt = int(y_val[pos_i])
+            yp = int(y_val_pred[pos_i])
+            if yt != yp:
+                dv = depth_vals[int(row_pos)]
+                if np.isfinite(dv):
+                    val_misclassified.append(
+                        {
+                            "well_name": str(well_vals[int(row_pos)])
+                            if well_vals is not None
+                            else "",
+                            "depth": round(float(dv), 4),
+                            "true_drt": yt,
+                            "pred_drt": yp,
+                        }
+                    )
 
     cm_counts = confusion_matrix(y_val, y_val_pred, labels=labels)
     row_sums = np.maximum(cm_counts.sum(axis=1, keepdims=True), 1)
@@ -2830,6 +2867,7 @@ def train_and_validate_rock_type_classifier(
         "metrics": metrics,
         "class_metrics": class_metrics,
         "feature_importances": feature_importances,
+        "val_misclassified": val_misclassified,
         "trained_at": trained_at,
         "wells_used": wells_used,
         "test_size": val_frac,
@@ -2846,6 +2884,7 @@ def train_and_validate_rock_type_classifier(
         "metrics": metrics,
         "class_metrics": class_metrics,
         "feature_importances": feature_importances,
+        "val_misclassified": val_misclassified,
         "predicted_rock_flags": pred_flags,
         "predicted_confidence": pred_conf,
         "vdl": vdl_list,
@@ -3195,6 +3234,7 @@ def predict_with_saved_rt_classifier(
         "metrics": metrics,
         "class_metrics": list(entry.get("class_metrics") or []),
         "feature_importances": list(entry.get("feature_importances") or []),
+        "val_misclassified": list(entry.get("val_misclassified") or []),
         "predicted_rock_flags": pred_flags,
         "predicted_confidence": pred_conf,
         "vdl": vdl_list,

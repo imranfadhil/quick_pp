@@ -69,7 +69,13 @@
 						: projectData.activeWells.length > 0
 							? projectData.activeWells.map((w) => w.name)
 							: null,
-				zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null
+				zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+				fault_blocks:
+					workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+				pressure_systems:
+					workbench.selectedPressureSystems.length > 0
+						? workbench.selectedPressureSystems
+						: null
 			};
 			const res = await postJson<any>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/multi_well_volumetrics/cutoffs_sensitivity`,
@@ -381,6 +387,12 @@
 							? projectData.activeWells.map((w) => w.name)
 							: null,
 				zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+				fault_blocks:
+					workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+				pressure_systems:
+					workbench.selectedPressureSystems.length > 0
+						? workbench.selectedPressureSystems
+						: null,
 				zone_params: zoneParamsPayload,
 				n_samples: mv.nSamples,
 				seed: mv.seed,
@@ -804,26 +816,17 @@
 			<div
 				class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
 			>
-				<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
-					<span class="text-[var(--text-primary)]">Cutoff Pair</span>
-					<span class="mono-num text-[var(--text-muted)]">
-						{satB.phi} / {satB.sw}
+				<div class="mb-0.5 flex items-center justify-between text-[10px] font-semibold">
+					<span class="text-[var(--text-primary)]">Basis Contract (SSOT)</span>
+					<span
+						class="mono-num rounded-xs border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--accent-primary)]"
+						title="Controlled globally from the Top Bar Basis Contract toggle"
+					>
+						{satB.basisLabel}
 					</span>
 				</div>
-				<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
-					{#each [['effective', 'Effective · PHIE / SWE'], ['total', 'Total · PHIT / SWT']] as [bKey, bLbl]}
-						<button
-							type="button"
-							class="flex-1 px-1.5 py-0.5 text-[10px] font-semibold transition-colors {normalizeSatBasis(
-								workbench.resSumParams.satBasis
-							) === bKey
-								? 'bg-[var(--accent-primary)] text-white'
-								: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
-							onclick={() => {
-								workbench.resSumParams.satBasis = bKey as 'effective' | 'total';
-							}}>{bLbl}</button
-						>
-					{/each}
+				<div class="text-[9.5px] leading-snug text-[var(--text-muted)]">
+					Volumetrics &amp; cutoffs follow the project SSOT contract ({satB.phi} / {satB.sw}). Switch globally in the Top Bar.
 				</div>
 			</div>
 

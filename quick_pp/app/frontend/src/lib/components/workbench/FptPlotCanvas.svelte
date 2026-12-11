@@ -105,6 +105,14 @@
 			? fpt.availableGroups
 			: [...new Set(res.points.map((p) => (p.zone_group || p.zone || 'Unzoned').trim()))].sort();
 		const groupIdx = new Map(allGroups.map((g, i) => [g, i]));
+		const allBlocks = [
+			...new Set(res.points.map((p) => (p.fault_block || 'Unassigned').trim()))
+		].sort();
+		const blockIdx = new Map(allBlocks.map((b, i) => [b, i]));
+		const allSystems = [
+			...new Set(res.points.map((p) => (p.pressure_system || 'Unassigned').trim()))
+		].sort();
+		const systemIdx = new Map(allSystems.map((s, i) => [s, i]));
 
 		const pts = res.points.filter((p) => {
 			if (p.tvdss_display === null || xOf(p) === null) return false;
@@ -121,7 +129,18 @@
 			`<b>%{customdata[1]}</b> · MD %{customdata[2]:.1f} ${du}<br>` +
 			`TVDSS %{y:.2f} ${du}<br>` +
 			(mode === 'excess' ? `Excess %{x:.2f} ${pu}` : `P %{x:.2f} ${pu}`) +
-			'<br>%{customdata[3]} · %{customdata[4]}<br>Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}%{customdata[7]}<extra></extra>';
+			'%{customdata[8]}<br>%{customdata[3]} · %{customdata[4]}<br>Mob %{customdata[5]} mD/cP · Zone %{customdata[6]}%{customdata[7]}%{customdata[9]}<extra></extra>';
+
+		const escHtml = (s: string) =>
+			s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+		/** Remark + QC provenance lines for the hover (empty when nothing to show). */
+		const qcHoverLines = (p: FptPoint): string => {
+			const lines: string[] = [];
+			if (p.remarks) lines.push(`Remark: ${escHtml(p.remarks)}`);
+			if (p.qc_review) lines.push(`<b>⚠ Auto QC, needs review</b>: ${escHtml(p.qc_reason || '')}`);
+			else if (p.qc_source === 'manual' && p.qc_reason) lines.push(`QC: ${escHtml(p.qc_reason)}`);
+			return lines.length ? `<br>${lines.join('<br>')}` : '';
+		};
 
 		const mkTrace = (name: string, group: FptPoint[], color: string | string[], valid: boolean) => {
 			if (!group.length) return;
@@ -134,7 +153,17 @@
 				customdata: group.map((p) => {
 					const rawZ = p.zone || '—';
 					const grpZ = p.zone_group && p.zone_group !== 'ALL' ? p.zone_group : '';
-					const grpSuffix = grpZ && grpZ.toUpperCase() !== rawZ.toUpperCase() ? ` · System ${grpZ}` : '';
+					const tagParts: string[] = [];
+					if (p.fault_block) tagParts.push(`Block ${p.fault_block}`);
+					if (p.pressure_system) tagParts.push(`PS ${p.pressure_system}`);
+					if (grpZ && grpZ.toUpperCase() !== rawZ.toUpperCase()) tagParts.push(`Group ${grpZ}`);
+					const grpSuffix = tagParts.length > 0 ? ` · ${tagParts.join(' · ')}` : '';
+					const residSuffix =
+						p.fit_residual !== null &&
+						p.fit_residual !== undefined &&
+						Number.isFinite(p.fit_residual)
+							? ` · Resid ${p.fit_residual >= 0 ? '+' : ''}${p.fit_residual.toFixed(1)} ${pu}`
+							: '';
 					return [
 						p.id,
 						p.well_name,
@@ -145,7 +174,9 @@
 						p.test_quality,
 						p.mobility ?? '—',
 						rawZ,
-						grpSuffix
+						grpSuffix,
+						residSuffix,
+						qcHoverLines(p)
 					];
 				}),
 				hovertemplate: hover,
@@ -157,9 +188,19 @@
 						return valid ? s : `${s}-open`;
 					}),
 					line: {
-						width: group.map((p) => (sel.has(p.id) ? 2.5 : edits[String(p.id)] ? 2 : valid ? 0.6 : 1.4)),
+						width: group.map((p) =>
+							sel.has(p.id) ? 2.5 : edits[String(p.id)] ? 2 : p.qc_review ? 1.8 : valid ? 0.6 : 1.4
+						),
 						color: group.map((p) =>
-							sel.has(p.id) ? '#0F172A' : edits[String(p.id)] ? '#F59E0B' : valid ? '#FFFFFF' : FPT_EXCLUDED_COLOR
+							sel.has(p.id)
+								? '#0F172A'
+								: edits[String(p.id)]
+									? '#F59E0B'
+									: p.qc_review
+										? '#DC2626'
+										: valid
+											? '#FFFFFF'
+											: FPT_EXCLUDED_COLOR
 						)
 					}
 				},
@@ -184,6 +225,16 @@
 			for (const grp of allGroups) {
 				const g = valid.filter((p) => (p.zone_group || p.zone || 'Unzoned').trim() === grp);
 				mkTrace(`${grp} (${g.length})`, g, ZONE_PALETTE[(groupIdx.get(grp) ?? 0) % ZONE_PALETTE.length], true);
+			}
+		} else if (fpt.colorBy === 'block') {
+			for (const blk of allBlocks) {
+				const g = valid.filter((p) => (p.fault_block || 'Unassigned').trim() === blk);
+				mkTrace(`${blk} (${g.length})`, g, ZONE_PALETTE[(blockIdx.get(blk) ?? 0) % ZONE_PALETTE.length], true);
+			}
+		} else if (fpt.colorBy === 'system') {
+			for (const sys of allSystems) {
+				const g = valid.filter((p) => (p.pressure_system || 'Unassigned').trim() === sys);
+				mkTrace(`${sys} (${g.length})`, g, ZONE_PALETTE[(systemIdx.get(sys) ?? 0) % ZONE_PALETTE.length], true);
 			}
 		} else {
 			for (const z of allZones) {
@@ -286,6 +337,7 @@
 				const loFl = (c as any).lower_fluid as FptPhase;
 				if (!fpt.isFluidAllowed(upFl, zScope) || !fpt.isFluidAllowed(loFl, zScope)) continue;
 				const color = FPT_FLUID_COLORS[(c as any).lower_fluid as FptFluid] ?? '#3B82F6';
+				const isExtrap = Boolean((c as any).is_extrapolated);
 				if ((c as any).tvdss_p90 > (c as any).tvdss_p10) {
 					shapes.push({
 						type: 'rect',
@@ -296,7 +348,7 @@
 						y0: (c as any).tvdss_p10,
 						y1: (c as any).tvdss_p90,
 						fillcolor: color,
-						opacity: 0.12,
+						opacity: isExtrap ? 0.08 : 0.12,
 						line: { width: 0 },
 						layer: 'below'
 					});
@@ -309,9 +361,21 @@
 					yref: 'y',
 					y0: (c as any).tvdss_p50,
 					y1: (c as any).tvdss_p50,
-					line: { color, width: 1.4, dash: 'dash' }
+					line: { color, width: 1.4, dash: isExtrap ? 'dot' : 'dash' }
 				});
 				const half = 0.5 * ((c as any).tvdss_p90 - (c as any).tvdss_p10);
+				const extrapTag = isExtrap ? ' (extrap.)' : '';
+				const recon = zRes?.log_reconciliation;
+				const isFwl =
+					(c as any).contact_type === 'FWL' ||
+					(c as any).contact_type === 'OWC' ||
+					(c as any).contact_type === 'GWC';
+				const reconTag =
+					isFwl && recon?.status === 'WATER_ABOVE_FWL'
+						? ` · ⚠ WUT ${fmtNum(recon.wut_tvdss, 1)} ${du} (${fmtNum(recon.water_above_fwl, 1)} ${du} above FWL)`
+						: isFwl && recon?.status === 'HC_BELOW_FWL'
+							? ` · ⚠ HC ${fmtNum(recon.hc_below_fwl, 1)} ${du} below FWL`
+							: '';
 				annotations.push({
 					xref: 'paper',
 					x: 0.01,
@@ -322,14 +386,19 @@
 					showarrow: false,
 					align: 'left',
 					font: { family: 'Inter', size: 10, color: '#0F172A' },
-					bgcolor: 'rgba(255,255,255,0.85)',
-					bordercolor: color,
+					bgcolor: 'rgba(255,255,255,0.88)',
+					bordercolor:
+						isFwl && recon?.status === 'HC_BELOW_FWL'
+							? '#E11D48'
+							: isFwl && recon?.status === 'WATER_ABOVE_FWL'
+								? '#D97706'
+								: color,
 					borderwidth: 1,
 					borderpad: 2,
 					text:
-						`<b>${zPrefix}${(c as any).label}</b> ${fmtNum((c as any).tvdss_p50, 1)} ${du} TVDSS (±${fmtNum(half, 1)})` +
+						`<b>${zPrefix}${(c as any).label}${extrapTag}</b> ${fmtNum((c as any).tvdss_p50, 1)} ${du} TVDSS (±${fmtNum(half, 1)})` +
 						(mode === 'pressure' ? ` @ ${fmtNum((c as any).pressure_at_contact, 0)} ${pu}` : '') +
-						` · ρ ${fmtNum((c as any).upper_density_gcc, 2)} / ${fmtNum((c as any).lower_density_gcc, 2)} g/cc`
+						` · ρ ${fmtNum((c as any).upper_density_gcc, 2)} / ${fmtNum((c as any).lower_density_gcc, 2)} g/cc${reconTag}`
 				});
 			}
 		}
@@ -447,6 +516,7 @@
 		void fpt.colorBy;
 		void fpt.activeZone;
 		void fpt.filterPlotToActiveZone;
+		void fpt.groupMode;
 		void fpt.groupZones;
 		void fpt.zoneGroups;
 		void fpt.excessRefMode;
@@ -521,6 +591,10 @@
 		await fpt.assign([...fpt.selectedIds], { test_quality: q });
 	}
 
+	let selectedReviewCount = $derived(
+		fpt.reviewIds.filter((id) => fpt.selectedSet.has(id)).length
+	);
+
 	let selectionSummary = $derived.by(() => {
 		const res = fpt.result;
 		if (!res || fpt.selectedIds.length === 0) return null;
@@ -544,6 +618,27 @@
 			{/if}
 		</div>
 		<div class="flex items-center gap-1.5">
+			{#if fpt.reviewIds.length > 0}
+				<button
+					type="button"
+					onclick={() => fpt.selectReview()}
+					class="h-5 rounded-xs border border-amber-400 bg-amber-50 px-1.5 text-[9.5px] font-semibold text-amber-800 hover:bg-amber-100"
+					title="QC auto-applied from test remarks / zero pressure. Click to select these points, then accept or reassign the QC."
+				>
+					⚠ {fpt.reviewIds.length} QC to review
+				</button>
+				{#if selectedReviewCount > 0}
+					<button
+						type="button"
+						disabled={fpt.isSaving}
+						onclick={() => fpt.acceptReview([...fpt.selectedIds])}
+						class="h-5 rounded-xs border border-emerald-400 bg-emerald-50 px-1.5 text-[9.5px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+						title="Keep the auto-applied QC for the selected points and mark them reviewed"
+					>
+						✓ Accept QC ({selectedReviewCount})
+					</button>
+				{/if}
+			{/if}
 			{#if fpt.activeZone !== 'ALL'}
 				<button
 					type="button"
@@ -557,12 +652,20 @@
 				</button>
 			{/if}
 			<div class="flex h-5 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[10px]">
-				{#each (fpt.hasCustomGroups
-					? [['fluid', 'Fluid'], ['well', 'Well'], ['zone', 'Zone'], ['group', 'System']]
-					: [['fluid', 'Fluid'], ['well', 'Well'], ['zone', 'Zone']]) as [k, lbl] (k)}
+				{#each [
+					['fluid', 'Fluid'],
+					['well', 'Well'],
+					['zone', 'Zone'],
+					...(fpt.availableBlocks.length > 0 ? [['block', 'Block']] : []),
+					...(fpt.availablePressureSystems.length > 0 ? [['system', 'P-Sys']] : []),
+					...(fpt.hasCustomGroups || fpt.availableGroups.length > 1
+						? [['group', fpt.hasCustomGroups ? 'Group' : 'Comp.']]
+						: [])
+				] as [k, lbl] (k)}
 					<button
 						type="button"
-						onclick={() => (fpt.colorBy = k as 'fluid' | 'well' | 'zone' | 'group')}
+						onclick={() =>
+							(fpt.colorBy = k as 'fluid' | 'well' | 'zone' | 'group' | 'block' | 'system')}
 						class="h-4 rounded-xs px-1.5 font-medium {fpt.colorBy === k
 							? 'bg-[var(--accent-primary)] text-white'
 							: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"

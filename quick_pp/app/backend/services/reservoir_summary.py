@@ -124,8 +124,12 @@ async def calculate_stochastic_reservoir_summary_(inputs: UncertaintyInputData):
             saturation_method=input_dict.get("saturation_method", "waxman_smits"),
             n_samples=int(input_dict.get("n_samples", 100)),
             param_bounds=input_dict.get("param_bounds"),
-            area_bound=tuple(input_dict.get("area_bound", [500.0, 2500.0, 1500.0, 400.0])),
-            volume_factor_bound=tuple(input_dict.get("volume_factor_bound", [1.1, 1.4])),
+            area_bound=tuple(
+                input_dict.get("area_bound", [500.0, 2500.0, 1500.0, 400.0])
+            ),
+            volume_factor_bound=tuple(
+                input_dict.get("volume_factor_bound", [1.1, 1.4])
+            ),
             seed=input_dict.get("seed", 42),
         )
 
@@ -192,7 +196,7 @@ async def upscale_cpi_logs_(inputs: UpscaleInputData):
             raise ValueError("No log data provided for upscaling.")
 
         # Drop columns that are completely None
-        input_df = input_df.dropna( axis=1, how="all")
+        input_df = input_df.dropna(axis=1, how="all")
 
         blocked_df = upscale_logs(
             df=input_df,
@@ -222,5 +226,3 @@ async def upscale_cpi_logs_(inputs: UpscaleInputData):
             status_code=400,
             detail=f"Error upscaling CPI logs: {e}",
         ) from e
-
-

@@ -1,18 +1,42 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
-	import { calculateSurveyTvd, saveAncillaryItems } from '$lib/api/client';
+	import {
+		calculateSurveyTvd,
+		getFluidSystems,
+		postJson,
+		saveAncillaryItems,
+		saveFluidSystems,
+		type FluidSystem
+	} from '$lib/api/client';
 	import CompactDataGrid, {
+		type GridCellMeta,
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
-	import CoreDepthShiftPanel from '$lib/components/workbench/CoreDepthShiftPanel.svelte';
+	import type { RowDepthTarget } from '$lib/utils/depthNavigation';
+	import {
+		analyzePerfGroups,
+		deletePerfRowsPreservingGroupDst,
+		isPerfDstField,
+		normalizePerfGroupDstFields,
+		syncPerfGroupCellEdit
+	} from '$lib/utils/dstGroups';
 	import { projectData } from '$lib/state/projectData.svelte';
-	import { wellData } from '$lib/state/wellData.svelte';
+	import {
+		krTestKey,
+		normalizePerfTestFields,
+		PERF_TEST_NUM_KEYS,
+		PERF_TEST_TEXT_KEYS,
+		pressureQcNote,
+		wellData
+	} from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import {
 		convertDepthOrNull,
 		depthFromMeters,
 		depthToMeters,
+		isDepthScaledUnit,
+		khUnitLabel,
 		normalizeDepthUnit
 	} from '$lib/utils/depthUnits';
 	import { salinityFromRmf } from '$lib/utils/fluidUnits';
@@ -23,15 +47,22 @@
 	} from '$lib/utils/envCorrQc';
 	import { computeMinimumCurvature, interpolateTrajectoryOnGrid } from '$lib/utils/trajectory';
 	import { evaluateMudGasPeaks } from '$lib/utils/mudGas';
+	import {
+		applyBulkTopAssignment,
+		collectExistingBlockSystemPairs,
+		type BlockSystemPairPreset
+	} from '$lib/utils/zoneFilter';
 
 	type AncillaryTab =
 		| 'hole_sections'
 		| 'tops'
+		| 'fluids'
 		| 'contacts'
 		| 'perfs'
 		| 'mud_gas'
 		| 'core'
 		| 'scal'
+		| 'scal_kr'
 		| 'pressure'
 		| 'survey';
 	let { initialTab }: { initialTab?: AncillaryTab } = $props();
@@ -50,6 +81,7 @@
 	let savingWellHeader = $state(false);
 	let headerDraft = $state<Record<string, any>>({});
 	let showExtendedHoleCols = $state(false);
+	let showExtendedPerfCols = $state(false);
 
 	function optBool(val: any): boolean | null {
 		if (val === null || val === undefined || val === '') return null;
@@ -298,6 +330,263 @@
 	// New item quick-entry drafts (expressed directly in depthDisplay.unit)
 	let newName = $state('');
 	let newDepth = $state<number | null>(null);
+	let newTopBlock = $state('');
+	let newTopSystem = $state('');
+
+	// Project-level Fluids (one row per pressure system; joined to tops by name)
+	type FluidRow = FluidSystem & { id: string; rw_25c?: number | null; oil_sg?: number | null };
+	const FLUID_REF_TEMP_C = 25;
+	let fluidSystems = $state<FluidRow[]>([]);
+	let fluidsLoadedFor = $state<string | number | null>(null);
+	let newFluidName = $state('');
+	let newFluidSalinity = $state<number | null>(null);
+	let newFluidApi = $state<number | null>(null);
+	let newFluidGor = $state<number | null>(null);
+	let newFluidGasSg = $state<number | null>(null);
+
+	function withFluidDerived(r: FluidSystem, id?: string): FluidRow {
+		const sal = optNum(r.formation_water_salinity_ppm);
+		const api = optNum(r.oil_api);
+		return {
+			id: id ?? `fs-${r.name}`,
+			name: String(r.name ?? '').trim(),
+			formation_water_salinity_ppm: sal,
+			oil_api: api,
+			gor_scf_stb: optNum(r.gor_scf_stb),
+			gas_sg: optNum(r.gas_sg),
+			// Derived (read-only). Same Rw(T, salinity) relation as the backend saturation
+			// engine (estimate_rw_temperature_salinity), shown at a reference temperature;
+			// reservoir-temperature Rw is resolved per depth by the calculations.
+			rw_25c:
+				sal != null && sal > 0
+					? Number(
+							Math.pow(400000 / (sal * ((FLUID_REF_TEMP_C * 9) / 5 + 32)), 0.88).toFixed(4)
+						)
+					: null,
+			oil_sg: api != null && api > -131 ? Number((141.5 / (131.5 + api)).toFixed(4)) : null
+		};
+	}
+
+	async function loadFluidSystems(force = false) {
+		const pid = workbench.projectId;
+		if (!pid || (!force && fluidsLoadedFor === pid)) return;
+		try {
+			const rows = await getFluidSystems(pid);
+			fluidSystems = rows.map((r) => withFluidDerived(r));
+			fluidsLoadedFor = pid;
+		} catch (e: any) {
+			statusMsg = e?.message || 'Failed to load fluid systems';
+		}
+	}
+
+	// Load once per project; refresh when the Fluids tab is opened (tops may have added systems)
+	$effect(() => {
+		const pid = workbench.projectId;
+		const tab = activeTab;
+		untrack(() => {
+			if (!pid) {
+				fluidSystems = [];
+				fluidsLoadedFor = null;
+				return;
+			}
+			void loadFluidSystems(tab === 'fluids');
+		});
+	});
+
+	/** Pressure-system name suggestions: names used on tops plus names defined in Fluids. */
+	const pressureSystemOptions = $derived.by(() => {
+		const seen = new Map<string, string>();
+		for (const s of [...projectData.allPressureSystems, ...fluidSystems.map((f) => f.name)]) {
+			const t = String(s ?? '').trim();
+			if (t && !seen.has(t.toLowerCase())) seen.set(t.toLowerCase(), t);
+		}
+		return [...seen.values()].sort((a, b) => a.localeCompare(b));
+	});
+
+	async function saveFluidSystemsTab() {
+		if (!workbench.projectId) return;
+		const dedup = new Map<string, FluidRow>();
+		for (const r of fluidSystems) {
+			const row = withFluidDerived(r, r.id);
+			if (row.name) dedup.set(row.name.toLowerCase(), row);
+		}
+		fluidSystems = [...dedup.values()].sort((a, b) => a.name.localeCompare(b.name));
+		await saveFluidSystems(
+			workbench.projectId,
+			fluidSystems.map((f) => ({
+				name: f.name,
+				formation_water_salinity_ppm: f.formation_water_salinity_ppm,
+				oil_api: f.oil_api,
+				gor_scf_stb: f.gor_scf_stb,
+				gas_sg: f.gas_sg
+			}))
+		);
+	}
+
+	// Bulk assign state for Formation Tops (Block / Compartment & Pressure System)
+	let selectedTopIndices = $state<Set<number>>(new Set());
+	let bulkTopBlock = $state('');
+	let bulkTopSystem = $state('');
+	let bulkSyncSystemAcrossWells = $state(false);
+	let isApplyingBulkTops = $state(false);
+
+	let existingTopPairs = $derived(
+		collectExistingBlockSystemPairs({
+			wellTops: wellData.tops,
+			projectWells: projectData.wells
+		})
+	);
+
+	let targetTopRowsHaveTags = $derived.by(() => {
+		const targetAll = selectedTopIndices.size === 0;
+		let hasBlock = false;
+		let hasSystem = false;
+		for (let i = 0; i < wellData.tops.length; i++) {
+			if (!targetAll && !selectedTopIndices.has(i)) continue;
+			const t = wellData.tops[i];
+			if (t?.fault_block && t.fault_block.trim()) hasBlock = true;
+			if (t?.pressure_system && t.pressure_system.trim()) hasSystem = true;
+		}
+		return { hasBlock, hasSystem };
+	});
+
+	$effect(() => {
+		void workbench.wellId;
+		selectedTopIndices = new Set();
+	});
+
+	async function applyBulkTopTags(opts: {
+		faultBlock?: string | null;
+		pressureSystem?: string | null;
+		updateBlock: boolean;
+		updateSystem: boolean;
+		syncSystemAcrossWells?: boolean;
+	}) {
+		if (!workbench.projectId || !workbench.wellId || wellData.tops.length === 0) return;
+		if (!opts.updateBlock && !opts.updateSystem) return;
+		isApplyingBulkTops = true;
+		statusMsg = null;
+		try {
+			const hadSelection = selectedTopIndices.size > 0;
+			const targetCount = hadSelection ? selectedTopIndices.size : wellData.tops.length;
+			const { tops: nextTops, touchedZones } = applyBulkTopAssignment(
+				wellData.tops,
+				selectedTopIndices,
+				opts
+			);
+			wellData.tops = nextTops;
+			await saveCurrentTab();
+
+			let extraWellsUpdated = 0;
+			const cleanPs =
+				opts.pressureSystem && opts.pressureSystem.trim()
+					? opts.pressureSystem.trim()
+					: null;
+			if (
+				opts.syncSystemAcrossWells &&
+				opts.updateSystem &&
+				cleanPs &&
+				touchedZones.length > 0 &&
+				projectData.wells.length > 1
+			) {
+				const touchedUpper = new Set(touchedZones.map((z) => z.trim().toUpperCase()));
+				for (const w of projectData.wells) {
+					if (w.name === workbench.wellId) continue;
+					const wTops = (w.formation_tops ?? []).filter(
+						(t) => t.name && typeof t.depth === 'number' && Number.isFinite(t.depth)
+					);
+					if (wTops.length === 0) continue;
+					let wellChanged = false;
+					const updatedWTops = wTops.map((t) => {
+						const matchesZone = touchedUpper.has(t.name.trim().toUpperCase());
+						const curPs =
+							typeof t.pressure_system === 'string' && t.pressure_system.trim()
+								? t.pressure_system.trim()
+								: null;
+						const nextPs = matchesZone ? cleanPs : curPs;
+						if (nextPs !== curPs) wellChanged = true;
+						return {
+							name: t.name,
+							depth: Number(t.depth),
+							fault_block:
+								typeof t.fault_block === 'string' && t.fault_block.trim()
+									? t.fault_block.trim()
+									: null,
+							pressure_system: nextPs
+						};
+					});
+					if (wellChanged) {
+						await saveAncillaryItems(
+							workbench.projectId,
+							w.name,
+							'formation_tops',
+							'tops',
+							updatedWTops
+						);
+						projectData.syncWellTopsInSummary(w.name, updatedWTops);
+						extraWellsUpdated++;
+					}
+				}
+			}
+
+			if (projectData.stickPlotResult) {
+				void projectData.loadStickPlot(true);
+			}
+
+			const scopeLabel = hadSelection
+				? `${targetCount} selected top${targetCount === 1 ? '' : 's'}`
+				: `all ${targetCount} top${targetCount === 1 ? '' : 's'}`;
+			const syncNote =
+				extraWellsUpdated > 0
+					? ` + synced Pressure System to ${extraWellsUpdated} other well${extraWellsUpdated === 1 ? '' : 's'}`
+					: '';
+			const isClearing =
+				(!opts.updateBlock || !opts.faultBlock) &&
+				(!opts.updateSystem || !opts.pressureSystem);
+			statusMsg = isClearing
+				? `Cleared tags on ${scopeLabel} ✓`
+				: `Assigned tags to ${scopeLabel}${syncNote} ✓`;
+		} catch (e: any) {
+			statusMsg = e?.message || 'Bulk assignment failed';
+		} finally {
+			isApplyingBulkTops = false;
+		}
+	}
+
+	async function handleApplyBulkTopInputs() {
+		const fb = bulkTopBlock.trim();
+		const ps = bulkTopSystem.trim();
+		if (!fb && !ps) return;
+		await applyBulkTopTags({
+			faultBlock: fb || undefined,
+			pressureSystem: ps || undefined,
+			updateBlock: fb.length > 0,
+			updateSystem: ps.length > 0,
+			syncSystemAcrossWells: bulkSyncSystemAcrossWells
+		});
+	}
+
+	async function handleApplyTopPairChip(pair: BlockSystemPairPreset) {
+		if (pair.fault_block) bulkTopBlock = pair.fault_block;
+		if (pair.pressure_system) bulkTopSystem = pair.pressure_system;
+		await applyBulkTopTags({
+			faultBlock: pair.fault_block,
+			pressureSystem: pair.pressure_system,
+			updateBlock: pair.fault_block !== null,
+			updateSystem: pair.pressure_system !== null,
+			syncSystemAcrossWells: bulkSyncSystemAcrossWells && pair.pressure_system !== null
+		});
+	}
+
+	async function handleClearBulkTopTags(mode: 'block' | 'system' | 'both') {
+		await applyBulkTopTags({
+			faultBlock: null,
+			pressureSystem: null,
+			updateBlock: mode === 'block' || mode === 'both',
+			updateSystem: mode === 'system' || mode === 'both',
+			syncSystemAcrossWells: false
+		});
+	}
 	let newPerfTop = $state<number | null>(null);
 	let newPerfBottom = $state<number | null>(null);
 	let newPerfDesc = $state('');
@@ -316,11 +605,20 @@
 	let newVal1 = $state<number | null>(0.2);
 	let newVal2 = $state<number | null>(100);
 	let newCoreFacies = $state('');
+	// Auto-fill facies from RCA lithological descriptions (preview first, then apply to blanks only)
+	let faciesPreview = $state<any | null>(null);
+	let faciesLoading = $state(false);
 	let newScalPc = $state<number | null>(15);
 	let newScalSw = $state<number | null>(0.35);
 	let newScalCpore = $state<number | null>(null);
 	let newScalCperm = $state<number | null>(null);
 	let newScalExpType = $state<string>('porous_plate');
+	// SCAL relative permeability (Kr) quick-entry drafts
+	let newKrSw = $state<number | null>(0.5);
+	let newKrKrw = $state<number | null>(null);
+	let newKrKro = $state<number | null>(null);
+	let newKrProcess = $state<string>('drainage');
+	let newKrMethod = $state<string>('');
 	// Formation pressure test quick-entry drafts (optional fields may be left blank)
 	let newPressMob = $state<number | null>(null);
 	let newPressPerm = $state<number | null>(null);
@@ -458,7 +756,26 @@
 
 	const TOP_COLS: GridColumn[] = [
 		{ key: 'name', label: 'Formation / Zone', editable: true },
-		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 1, editable: true }
+		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 1, editable: true },
+		{ key: 'fault_block', label: 'Block', editable: true },
+		{ key: 'pressure_system', label: 'Pressure System', editable: true }
+	];
+
+	const FLUID_COLS: GridColumn[] = [
+		{ key: 'name', label: 'Pressure System', editable: true },
+		{
+			key: 'formation_water_salinity_ppm',
+			label: 'Water Sal.',
+			unit: 'ppm',
+			numeric: true,
+			decimals: 0,
+			editable: true
+		},
+		{ key: 'oil_api', label: 'Oil API', unit: '°API', numeric: true, decimals: 1, editable: true },
+		{ key: 'gor_scf_stb', label: 'GOR', unit: 'scf/stb', numeric: true, decimals: 0, editable: true },
+		{ key: 'gas_sg', label: 'Gas SG', unit: 'air=1', numeric: true, decimals: 3, editable: true },
+		{ key: 'rw_25c', label: 'Rw @25°C', unit: 'Ωm', numeric: true, decimals: 4, editable: false },
+		{ key: 'oil_sg', label: 'Oil SG', unit: 'w=1', numeric: true, decimals: 3, editable: false }
 	];
 
 	const CONTACT_COLS: GridColumn[] = [
@@ -467,12 +784,121 @@
 		{ key: 'depth_md', label: 'Depth (MDDF)', unit: 'm', numeric: true, decimals: 1, editable: false }
 	];
 
-	const PERF_COLS: GridColumn[] = [
+	const PERF_PRIMARY_COLS: GridColumn[] = [
 		{ key: 'name', label: 'Name', editable: true },
 		{ key: 'top', label: 'Top', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'bottom', label: 'Bottom', unit: 'm', numeric: true, decimals: 1, editable: true },
-		{ key: 'description', label: 'Description', editable: true }
+		{ key: 'description', label: 'Description', editable: true },
+		{ key: 'test_type', label: 'Test', editable: true },
+		{ key: 'fluid_type', label: 'Fluid', editable: true },
+		{ key: 'kh_reported', label: 'kh', unit: 'mD·m', numeric: true, decimals: 1, editable: true }
 	];
+
+	// DST / well-test inputs. Fixed units; used to derive a screening kh when kh is not reported.
+	const PERF_EXTENDED_COLS: GridColumn[] = [
+		{ key: 'test_date', label: 'Date', editable: true },
+		{ key: 'test_quality', label: 'Quality', editable: true },
+		{ key: 'k_reported', label: 'k', unit: 'mD', numeric: true, decimals: 2, editable: true },
+		{ key: 'h_reported', label: 'h', unit: 'm', numeric: true, decimals: 1, editable: true },
+		{ key: 'q_oil', label: 'q oil', unit: 'stb/d', numeric: true, decimals: 0, editable: true },
+		{ key: 'q_gas', label: 'q gas', unit: 'Mscf/d', numeric: true, decimals: 0, editable: true },
+		{ key: 'q_water', label: 'q water', unit: 'stb/d', numeric: true, decimals: 0, editable: true },
+		{ key: 'pwf', label: 'Pwf', unit: 'psi', numeric: true, decimals: 0, editable: true },
+		{ key: 'p_avg', label: 'P avg', unit: 'psi', numeric: true, decimals: 0, editable: true },
+		{ key: 'viscosity', label: 'μ', unit: 'cP', numeric: true, decimals: 3, editable: true },
+		{ key: 'fvf', label: 'B', unit: 'rb/stb', numeric: true, decimals: 3, editable: true },
+		{ key: 'rw', label: 'rw', unit: 'm', numeric: true, decimals: 3, editable: true },
+		{ key: 're', label: 're', unit: 'm', numeric: true, decimals: 0, editable: true },
+		{ key: 'skin', label: 'Skin', numeric: true, decimals: 1, editable: true }
+	];
+
+	let perfCols = $derived(
+		showExtendedPerfCols ? [...PERF_PRIMARY_COLS, ...PERF_EXTENDED_COLS] : PERF_PRIMARY_COLS
+	);
+
+	let perfGroups = $derived(analyzePerfGroups(wellData.perforations));
+
+	function perfCellMeta(
+		row: Record<string, any>,
+		col: GridColumn,
+		rowIndex: number
+	): GridCellMeta | null {
+		const grp = perfGroups.byRowIndex.get(rowIndex);
+		if (!grp || grp.intervalCount <= 1) return null;
+
+		const perfThickDisplay = fmtNum(
+			depthFromMeters(grp.perforatedThicknessM, depthDisplay.unit),
+			1
+		);
+		if (col.key === 'name') {
+			if (rowIndex === grp.firstIndex) {
+				return {
+					badge: `×${grp.intervalCount}`,
+					badgeTitle: `Commingled DST: ${grp.intervalCount} selective perf intervals (${perfThickDisplay} ${depthDisplay.unit} total perforated)`,
+					title: `Commingled DST group ${grp.name} (${grp.intervalCount} intervals, ${perfThickDisplay} ${depthDisplay.unit} perforated)`
+				};
+			}
+			return {
+				muted: true,
+				title: `Part of commingled group ${grp.name} — tested together with the other ${grp.intervalCount - 1} interval(s)`
+			};
+		}
+
+		if (!isPerfDstField(col.key)) return null;
+
+		const ownVal = row[col.key];
+		const isEmpty = ownVal === null || ownVal === undefined || String(ownVal).trim() === '';
+		if (grp.conflictFields.has(col.key) && !isEmpty) {
+			return {
+				warning: true,
+				title: `Conflicting ${col.label} across intervals in ${grp.name}. Edit any cell or click Normalize to resolve.`
+			};
+		}
+
+		const resolved = grp.resolvedFields[col.key];
+		if (isEmpty && resolved !== null && resolved !== undefined && String(resolved).trim() !== '') {
+			const formatted = col.numeric
+				? fmtNum(
+						isDepthScaledUnit(col.unit) && Number.isFinite(Number(resolved))
+							? depthFromMeters(Number(resolved), depthDisplay.unit)
+							: Number(resolved),
+						col.decimals ?? 3
+					)
+				: String(resolved);
+			return {
+				text: `↳ ${formatted}`,
+				muted: true,
+				editValue: resolved,
+				title: `Inherited from commingled group ${grp.name} — double-click to edit group value`
+			};
+		}
+		return null;
+	}
+
+	function handlePerfCellChange(rowIndex: number, key: string, newValue: any) {
+		if (isPerfDstField(key)) {
+			wellData.perforations = syncPerfGroupCellEdit(
+				wellData.perforations,
+				rowIndex,
+				key,
+				newValue
+			);
+		}
+		void saveCurrentTab();
+	}
+
+	function normalizeCommingledPerfGroups() {
+		wellData.perforations = normalizePerfGroupDstFields(wellData.perforations);
+		void saveCurrentTab();
+	}
+
+	/** Plain-object DST fields for saving a perforation row (hidden columns are preserved). */
+	function perfTestPayload(p: Record<string, any>): Record<string, string | number | null> {
+		const n = normalizePerfTestFields(p);
+		const out: Record<string, string | number | null> = {};
+		for (const k of [...PERF_TEST_TEXT_KEYS, ...PERF_TEST_NUM_KEYS]) out[k] = n[k];
+		return out;
+	}
 
 	const CORE_COLS: GridColumn[] = [
 		{ key: 'sample_name', label: 'Sample', editable: true },
@@ -502,6 +928,11 @@
 			editable: true
 		},
 		{ key: 'qv', label: 'QV', unit: 'meq/mL', numeric: true, decimals: 3, editable: true },
+		{ key: 'm', label: 'm', unit: '-', numeric: true, decimals: 2, editable: true },
+		{ key: 'n', label: 'n', unit: '-', numeric: true, decimals: 2, editable: true },
+		{ key: 'sw', label: 'CSW', unit: 'v/v', numeric: true, decimals: 3, editable: true },
+		{ key: 'drying_method', label: 'Drying', editable: true },
+		{ key: 'description', label: 'Description', editable: true, width: '260px' },
 		{ key: 'facies', label: 'Facies', editable: true },
 		{ key: 'rock_type', label: 'Rock Type', editable: false }
 	];
@@ -531,6 +962,187 @@
 		{ key: 'sw', label: 'Sw', unit: 'v/v', numeric: true, decimals: 3, editable: true }
 	];
 
+	const SCAL_KR_COLS: GridColumn[] = [
+		{ key: 'sample_name', label: 'Sample', editable: true },
+		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 2, editable: true },
+		{ key: 'process', label: 'Process', editable: true, width: '84px' },
+		{ key: 'method', label: 'Method', editable: true, width: '96px' },
+		{
+			key: 'porosity',
+			label: 'CPORE',
+			unit: 'v/v',
+			numeric: true,
+			decimals: 3,
+			editable: true
+		},
+		{
+			key: 'permeability',
+			label: 'CPERM',
+			unit: 'mD',
+			numeric: true,
+			decimals: 2,
+			editable: true
+		},
+		{ key: 'rock_type', label: 'Rock Type', editable: false },
+		{ key: 'sw', label: 'Sw', unit: 'v/v', numeric: true, decimals: 3, editable: true },
+		{ key: 'krw', label: 'krw', unit: 'frac', numeric: true, decimals: 4, editable: true },
+		{ key: 'kro', label: 'kro', unit: 'frac', numeric: true, decimals: 4, editable: true },
+		{ key: 'qc', label: 'QC (per test)', editable: false, width: '150px' }
+	];
+
+	const KR_QC_SHORT: Record<string, string> = {
+		few_points: '<3 pts',
+		sw_range: 'Sw out of range',
+		krw_range: 'krw out of range',
+		kro_range: 'kro out of range',
+		duplicate_sw: 'repeated Sw',
+		krw_non_monotonic: 'krw falls',
+		kro_non_monotonic: 'kro rises',
+		kr_sum_gt_1: 'krw+kro>1',
+		sor_not_reached: 'Sor not reached',
+		swc_not_reached: 'Swc not reached'
+	};
+
+	/** QC text per test key (`|sample|depth|process`), from the last load/save response. */
+	const krQcText = $derived.by(() => {
+		const m = new Map<string, string>();
+		for (const q of wellData.scalKrQc) {
+			const issues = q.flags.filter((f) => f.severity !== 'info');
+			const notes = q.flags.filter((f) => f.severity === 'info');
+			const parts = [...issues, ...notes].map((f) => KR_QC_SHORT[f.code] ?? f.code);
+			m.set(krTestKey('', q.sample_name, q.depth, q.process), parts.length ? parts.join(', ') : 'OK');
+		}
+		return m;
+	});
+
+	const SCAL_KR_COND_COLS: GridColumn[] = [
+		{ key: 'sample_name', label: 'Sample', editable: false },
+		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 2, editable: false },
+		{ key: 'base_perm_md', label: 'Base k', unit: 'mD', numeric: true, decimals: 2, editable: true },
+		{ key: 'base_perm_type', label: 'Base k type', editable: true, width: '90px' },
+		{ key: 'mu_w_cp', label: 'μw', unit: 'cP', numeric: true, decimals: 3, editable: true },
+		{ key: 'mu_o_cp', label: 'μo', unit: 'cP', numeric: true, decimals: 3, editable: true },
+		{ key: 'temperature_c', label: 'Temp', unit: 'degC', numeric: true, decimals: 1, editable: true },
+		{ key: 'net_stress_psi', label: 'Net stress', unit: 'psi', numeric: true, decimals: 0, editable: true },
+		{ key: 'amott_index', label: 'Amott-Harvey', numeric: true, decimals: 2, editable: true },
+		{ key: 'usbm_index', label: 'USBM', numeric: true, decimals: 2, editable: true },
+		{ key: 'wettability', label: 'Wettability', editable: true, width: '90px' },
+		{ key: 'remarks', label: 'Remarks', editable: true }
+	];
+	const KR_COND_FIELDS = SCAL_KR_COND_COLS.map((c) => c.key).filter(
+		(k) => k !== 'sample_name' && k !== 'depth'
+	);
+
+	/** One editable conditions row per Kr plug, merged with conditions already saved. */
+	let krCondRows = $state<Record<string, any>[]>([]);
+	let showKrConditions = $state(true);
+	$effect(() => {
+		const plugs = new Map<string, Record<string, any>>();
+		for (const r of wellData.scalKr) {
+			const sn = String(r.sample_name || '').trim();
+			const d = Number(r.depth);
+			if (!sn || !Number.isFinite(d)) continue;
+			const key = `${sn}|${d.toFixed(2)}`;
+			if (!plugs.has(key)) plugs.set(key, { sample_name: sn, depth: d });
+		}
+		for (const c of wellData.scalKrConditions) {
+			const d = Number(c.depth);
+			const key = `${String(c.sample_name).trim()}|${d.toFixed(2)}`;
+			plugs.set(key, { ...(plugs.get(key) ?? {}), ...c });
+		}
+		krCondRows = [...plugs.values()]
+			.map((r) => {
+				const out: Record<string, any> = { sample_name: r.sample_name, depth: Number(r.depth) };
+				for (const f of KR_COND_FIELDS) out[f] = r[f] ?? null;
+				return out;
+			})
+			.sort((a, b) => a.depth - b.depth);
+	});
+
+	async function saveKrConditions() {
+		if (!workbench.projectId || !workbench.wellId) return;
+		isSaving = true;
+		statusMsg = null;
+		try {
+			const res = await postJson<{ conditions?: Record<string, any>[] }>(
+				`/quick_pp/database/projects/${encodeURIComponent(String(workbench.projectId))}/wells/${encodeURIComponent(workbench.wellId)}/scal_kr_conditions`,
+				{
+					conditions: krCondRows.map((r) => {
+						const out: Record<string, any> = {
+							sample_name: r.sample_name,
+							depth: Number(r.depth)
+						};
+						for (const f of KR_COND_FIELDS) {
+							const v = r[f];
+							out[f] = v === '' || v === undefined ? null : v;
+						}
+						if (typeof out.wettability === 'string') {
+							out.wettability = out.wettability.trim().toLowerCase().replace(/[\s-]+/g, '_');
+						}
+						return out;
+					})
+				}
+			);
+			wellData.scalKrConditions = res.conditions ?? [];
+			statusMsg = 'Saved ✓';
+		} catch (e: any) {
+			statusMsg = `Error: ${e?.message || 'Save failed'}`;
+		} finally {
+			isSaving = false;
+		}
+	}
+
+	/** Coerce a possibly blank/percent value into a finite number or null. */
+	function krNum(v: any): number | null {
+		if (v === null || v === undefined || String(v).trim() === '') return null;
+		const n = Number(v);
+		return Number.isFinite(n) ? n : null;
+	}
+
+	/** Normalise Kr grid rows (percent -> fraction, shared sample metadata, drop rows without Sw or any Kr). */
+	function normalizeKrRows(rows: Record<string, any>[]): Record<string, any>[] {
+		const depthBySample = new Map<string, number>();
+		const poroBySample = new Map<string, number>();
+		const permBySample = new Map<string, number>();
+		for (const r of rows) {
+			const sn = String(r.sample_name || '').trim();
+			if (!sn) continue;
+			const d = krNum(r.depth);
+			if (d !== null && !depthBySample.has(sn)) depthBySample.set(sn, d);
+			const p = krNum(r.porosity);
+			if (p !== null && !poroBySample.has(sn)) poroBySample.set(sn, p > 1 ? p / 100 : p);
+			const k = krNum(r.permeability);
+			if (k !== null && !permBySample.has(sn)) permBySample.set(sn, k);
+		}
+		const out: Record<string, any>[] = [];
+		rows.forEach((r, i) => {
+			const sn = String(r.sample_name || `KR-${i + 1}`).trim();
+			let sw = krNum(r.sw);
+			let krw = krNum(r.krw);
+			let kro = krNum(r.kro);
+			if (sw === null || (krw === null && kro === null)) return;
+			if (sw > 1) sw /= 100;
+			if (krw !== null && krw > 1) krw /= 100;
+			if (kro !== null && kro > 1) kro /= 100;
+			let por = krNum(r.porosity) ?? poroBySample.get(sn) ?? null;
+			if (por !== null && por > 1) por /= 100;
+			const perm = krNum(r.permeability) ?? permBySample.get(sn) ?? null;
+			out.push({
+				sample_name: sn,
+				depth: krNum(r.depth) ?? depthBySample.get(sn) ?? 0,
+				process: String(r.process || 'drainage').trim().toLowerCase(),
+				method: r.method ? String(r.method).trim().toLowerCase() : null,
+				porosity: por,
+				permeability: perm,
+				rock_type: projectData.classifyRockType(por, perm),
+				sw,
+				krw,
+				kro
+			});
+		});
+		return out;
+	}
+
 	// Reactively annotate rock_type whenever DRT cutoffs, method, or core/scal data change
 	$effect(() => {
 		const _m = projectData.drtMethod;
@@ -545,6 +1157,15 @@
 			for (const r of wellData.scalPc) {
 				const rt = projectData.classifyRockType(r.porosity, r.permeability);
 				if (r.rock_type !== rt) r.rock_type = rt;
+			}
+		}
+		if (wellData.scalKr && wellData.scalKr.length > 0) {
+			const qcText = krQcText;
+			for (const r of wellData.scalKr) {
+				const rt = projectData.classifyRockType(r.porosity, r.permeability);
+				if (r.rock_type !== rt) r.rock_type = rt;
+				const qc = qcText.get(krTestKey('', r.sample_name, r.depth, r.process)) ?? '';
+				if (r.qc !== qc) r.qc = qc;
 			}
 		}
 	});
@@ -585,7 +1206,8 @@
 		},
 		{ key: 'remarks', label: 'Remarks', editable: true },
 		{ key: 'fluid_type', label: 'Fluid', editable: true },
-		{ key: 'test_quality', label: 'QC', editable: true }
+		{ key: 'test_quality', label: 'QC', editable: true },
+		{ key: 'qc_note', label: 'QC Note', editable: false }
 	];
 
 	let mudGasCols = $derived<GridColumn[]>(
@@ -626,6 +1248,55 @@
 		return Number.isFinite(n) ? n : null;
 	}
 
+	function intervalTargetFromRow(
+		row: Record<string, any>,
+		topKey: string,
+		botKey: string,
+		labelKey?: string
+	): RowDepthTarget | null {
+		const top = optNum(row[topKey]);
+		const bottom = optNum(row[botKey]);
+		const label =
+			labelKey && typeof row[labelKey] === 'string' && row[labelKey].trim()
+				? row[labelKey].trim()
+				: undefined;
+		if (top !== null && bottom !== null && bottom > top) {
+			return { kind: 'interval', top, bottom, index: 'MD', label };
+		}
+		if (top !== null) {
+			return { kind: 'point', depth: top, index: 'MD', label };
+		}
+		return null;
+	}
+
+	function pointMdTargetFromRow(
+		row: Record<string, any>,
+		depthKey: string,
+		labelKey?: string
+	): RowDepthTarget | null {
+		const depth = optNum(row[depthKey]);
+		if (depth === null) return null;
+		const label =
+			labelKey && typeof row[labelKey] === 'string' && row[labelKey].trim()
+				? row[labelKey].trim()
+				: undefined;
+		return { kind: 'point', depth, index: 'MD', label };
+	}
+
+	function contactDepthTarget(row: Record<string, any>): RowDepthTarget | null {
+		const label =
+			typeof row.type === 'string' && row.type.trim() ? row.type.trim() : 'Contact';
+		const md = optNum(row.depth_md);
+		if (md !== null) {
+			return { kind: 'point', depth: md, index: 'MD', label };
+		}
+		const tvdss = optNum(row.depth);
+		if (tvdss !== null) {
+			return { kind: 'point', depth: tvdss, index: 'TVDSS', label };
+		}
+		return null;
+	}
+
 	/** Normalize a formation pressure test row to the backend payload shape. */
 	function normalizePressureRow(r: Record<string, any>): Record<string, any> {
 		return {
@@ -646,7 +1317,11 @@
 				.trim()
 				.toUpperCase()
 				.replace(/[\s-]+/g, '_'),
-			zone: r.zone ?? ''
+			zone: r.zone ?? '',
+			// QC provenance round-trips; the server re-resolves it (a changed QC becomes 'manual')
+			qc_source: r.qc_source ?? '',
+			qc_reason: r.qc_reason ?? '',
+			qc_note: pressureQcNote(r)
 		};
 	}
 
@@ -741,6 +1416,46 @@
 	}
 
 	async function addQuickRow() {
+		if (activeTab === 'fluids') {
+			if (!workbench.projectId) return;
+			const name = newFluidName.trim();
+			if (!name) {
+				statusMsg = 'Enter a pressure system name before adding a fluid row.';
+				return;
+			}
+			const vals: FluidSystem = {
+				name,
+				formation_water_salinity_ppm: optNum(newFluidSalinity),
+				oil_api: optNum(newFluidApi),
+				gor_scf_stb: optNum(newFluidGor),
+				gas_sg: optNum(newFluidGasSg)
+			};
+			const idx = fluidSystems.findIndex((f) => f.name.toLowerCase() === name.toLowerCase());
+			if (idx >= 0) {
+				// Fill only the values entered; keep existing ones otherwise
+				const cur = fluidSystems[idx];
+				fluidSystems[idx] = withFluidDerived(
+					{
+						name: cur.name,
+						formation_water_salinity_ppm:
+							vals.formation_water_salinity_ppm ?? cur.formation_water_salinity_ppm,
+						oil_api: vals.oil_api ?? cur.oil_api,
+						gor_scf_stb: vals.gor_scf_stb ?? cur.gor_scf_stb,
+						gas_sg: vals.gas_sg ?? cur.gas_sg
+					},
+					cur.id
+				);
+			} else {
+				fluidSystems = [...fluidSystems, withFluidDerived(vals, `fs-${Date.now()}`)];
+			}
+			newFluidName = '';
+			newFluidSalinity = null;
+			newFluidApi = null;
+			newFluidGor = null;
+			newFluidGasSg = null;
+			await saveCurrentTab();
+			return;
+		}
 		if (!workbench.projectId || !workbench.wellId) return;
 		if (activeTab === 'hole_sections') {
 			if (
@@ -816,12 +1531,22 @@
 
 		if (activeTab === 'tops') {
 			const name = newName.trim() || `Zone-${wellData.tops.length + 1}`;
+			const fb = newTopBlock.trim() || null;
+			const ps = newTopSystem.trim() || null;
 			wellData.tops = [
 				...wellData.tops,
-				{ id: `top-${Date.now()}`, name, depth: depthM }
+				{
+					id: `top-${Date.now()}`,
+					name,
+					depth: depthM,
+					fault_block: fb,
+					pressure_system: ps
+				}
 			].sort((a, b) => a.depth - b.depth);
 			newName = '';
 			newDepth = null;
+			newTopBlock = '';
+			newTopSystem = '';
 		} else if (activeTab === 'contacts') {
 			const type = (newName.trim() || 'OWC').toUpperCase();
 			wellData.contacts = [
@@ -945,6 +1670,36 @@
 					cycle: 'drainage'
 				}
 			];
+		} else if (activeTab === 'scal_kr') {
+			if (krNum(newKrKrw) === null && krNum(newKrKro) === null) {
+				statusMsg = 'Enter krw and/or kro for the saturation point.';
+				return;
+			}
+			// Keep sample metadata sticky so several (Sw, krw, kro) points can be added for the same plug
+			const lastKr =
+				wellData.scalKr.length > 0 ? wellData.scalKr[wellData.scalKr.length - 1] : null;
+			const sampleName = newName.trim() || (lastKr ? String(lastKr.sample_name) : 'KR-1');
+			newName = sampleName;
+			let effPor: number | null = krNum(newScalCpore) ?? krNum(lastKr?.porosity);
+			if (effPor !== null && effPor > 1.0) effPor /= 100.0;
+			const effPerm: number | null = krNum(newScalCperm) ?? krNum(lastKr?.permeability);
+			wellData.scalKr = [
+				...wellData.scalKr,
+				{
+					sample_name: sampleName,
+					depth: depthM,
+					process: newKrProcess || 'drainage',
+					method: newKrMethod || null,
+					porosity: effPor,
+					permeability: effPerm,
+					rock_type: projectData.classifyRockType(effPor, effPerm),
+					sw: Number(newKrSw ?? 0),
+					krw: krNum(newKrKrw),
+					kro: krNum(newKrKro)
+				}
+			];
+			newKrKrw = null;
+			newKrKro = null;
 		} else if (activeTab === 'pressure') {
 			wellData.pressureTests = [
 				...wellData.pressureTests,
@@ -971,6 +1726,29 @@
 	}
 
 	async function handleDeleteRows(indices: number[], _deletedRows?: Record<string, any>[]) {
+		if (activeTab === 'fluids') {
+			if (!workbench.projectId || !indices.length) return;
+			const removeSet = new Set(indices);
+			const removedNames = fluidSystems
+				.filter((_, i) => removeSet.has(i))
+				.map((f) => f.name.toLowerCase());
+			fluidSystems = fluidSystems.filter((_, i) => !removeSet.has(i));
+			try {
+				await saveCurrentTab();
+				// Names still used on tops reappear (empty) so every system stays visible
+				await loadFluidSystems(true);
+				const reappeared = fluidSystems.filter((f) =>
+					removedNames.includes(f.name.toLowerCase())
+				).length;
+				statusMsg =
+					reappeared > 0
+						? `Cleared ${removeSet.size} row(s); ${reappeared} still referenced by tops ✓`
+						: `Deleted ${removeSet.size} ${removeSet.size === 1 ? 'row' : 'rows'} ✓`;
+			} catch (e: any) {
+				statusMsg = e?.message || 'Delete failed';
+			}
+			return;
+		}
 		if (!workbench.projectId || !workbench.wellId || !indices.length) return;
 		const removeSet = new Set(indices);
 		const removedCount = removeSet.size;
@@ -982,14 +1760,17 @@
 				wellData.tops = wellData.tops.filter((_, i) => !removeSet.has(i));
 				if (workbench.selectedZones.length > 0) {
 					const remainingNames = new Set(wellData.tops.map((t) => t.name));
-					workbench.selectedZones = workbench.selectedZones.filter((z) =>
-						remainingNames.has(z)
+					workbench.setZoneNames(
+						workbench.selectedZones.filter((z) => remainingNames.has(z))
 					);
 				}
 			} else if (activeTab === 'contacts') {
 				wellData.contacts = wellData.contacts.filter((_, i) => !removeSet.has(i));
 			} else if (activeTab === 'perfs') {
-				wellData.perforations = wellData.perforations.filter((_, i) => !removeSet.has(i));
+				wellData.perforations = deletePerfRowsPreservingGroupDst(
+					wellData.perforations,
+					indices
+				);
 			} else if (activeTab === 'mud_gas') {
 				wellData.mudGasPeaks = wellData.mudGasPeaks.filter((_, i) => !removeSet.has(i));
 			} else if (activeTab === 'core') {
@@ -998,6 +1779,8 @@
 			} else if (activeTab === 'scal') {
 				wellData.scalPc = wellData.scalPc.filter((_, i) => !removeSet.has(i));
 				wellData.syncCoreCurvesFromSamples();
+			} else if (activeTab === 'scal_kr') {
+				wellData.scalKr = wellData.scalKr.filter((_, i) => !removeSet.has(i));
 			} else if (activeTab === 'pressure') {
 				wellData.pressureTests = wellData.pressureTests.filter((_, i) => !removeSet.has(i));
 			} else if (activeTab === 'survey') {
@@ -1064,14 +1847,43 @@
 				(a, b) => a.top - b.top
 			);
 		} else if (activeTab === 'tops') {
+			const optTopTag = (v: any): string | null => {
+				if (v === null || v === undefined) return null;
+				const s = String(v).trim();
+				return s && !['nan', 'none', 'null'].includes(s.toLowerCase()) ? s : null;
+			};
 			const mapped = pastedRows
 				.map((r, i) => ({
 					id: `top-${now}-${i}`,
 					name: String(r.name || `Zone-${wellData.tops.length + i + 1}`).trim(),
-					depth: Number(r.depth ?? 0)
+					depth: Number(r.depth ?? 0),
+					fault_block: optTopTag(r.fault_block ?? r.block ?? r.compartment),
+					pressure_system: optTopTag(r.pressure_system ?? r.system)
 				}))
 				.filter((t) => Number.isFinite(t.depth));
 			wellData.tops = [...wellData.tops, ...mapped].sort((a, b) => a.depth - b.depth);
+		} else if (activeTab === 'fluids') {
+			const byName = new Map(fluidSystems.map((f) => [f.name.toLowerCase(), f] as const));
+			pastedRows.forEach((r, i) => {
+				const name = String(r.name ?? r.pressure_system ?? r.system ?? '').trim();
+				if (!name) return;
+				byName.set(
+					name.toLowerCase(),
+					withFluidDerived(
+						{
+							name,
+							formation_water_salinity_ppm: optNum(
+								r.formation_water_salinity_ppm ?? r.salinity ?? r.water_salinity
+							),
+							oil_api: optNum(r.oil_api ?? r.api),
+							gor_scf_stb: optNum(r.gor_scf_stb ?? r.gor),
+							gas_sg: optNum(r.gas_sg ?? r.gas_gravity)
+						},
+						`fs-${now}-${i}`
+					)
+				);
+			});
+			fluidSystems = [...byName.values()];
 		} else if (activeTab === 'contacts') {
 			const mapped = pastedRows
 				.map((r, i) => {
@@ -1099,7 +1911,8 @@
 						).trim(),
 						top: Math.min(t, b),
 						bottom: Math.max(t, b),
-						description: String(r.description ?? '').trim()
+						description: String(r.description ?? '').trim(),
+						...perfTestPayload(r)
 					};
 				})
 				.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom));
@@ -1156,6 +1969,19 @@
 						qvRaw !== null && qvRaw !== undefined && Number.isFinite(Number(qvRaw))
 							? Number(qvRaw)
 							: null;
+					const optCoreNum = (v: unknown): number | null =>
+						v !== null && v !== undefined && String(v).trim() !== '' && Number.isFinite(Number(v))
+							? Number(v)
+							: null;
+					const mCore = optCoreNum(r.m ?? r.M ?? r.m_core ?? r.M_CORE);
+					const nCore = optCoreNum(r.n ?? r.N ?? r.n_core ?? r.N_CORE);
+					let swCore = optCoreNum(r.sw ?? r.SW ?? r.csw ?? r.CSW ?? r.sw_core ?? r.SW_CORE);
+					if (swCore !== null && swCore > 1.0) swCore /= 100.0;
+					const dryingRaw = r.drying_method ?? r.DRYING_METHOD ?? r.drying ?? null;
+					const drying_method =
+						dryingRaw !== null && dryingRaw !== undefined && String(dryingRaw).trim() !== ''
+							? String(dryingRaw).trim()
+							: null;
 					const faciesRaw =
 						r.facies ?? r.FACIES ?? r.lithofacies ?? r.geological_facies ?? null;
 					const facies =
@@ -1171,6 +1997,10 @@
 						permeability: perm,
 						grain_density: gd,
 						qv,
+						m: mCore,
+						n: nCore,
+						sw: swCore,
+						drying_method,
 						facies,
 						rock_type: projectData.classifyRockType(por, perm)
 					};
@@ -1213,6 +2043,20 @@
 				})
 				.filter((s) => Number.isFinite(s.pc) && Number.isFinite(s.sw));
 			wellData.scalPc = [...wellData.scalPc, ...mapped];
+		} else if (activeTab === 'scal_kr') {
+			const mapped = pastedRows.map((r, i) => ({
+				sample_name: String(r.sample_name || `KR-${wellData.scalKr.length + i + 1}`).trim(),
+				depth: krNum(r.depth) ?? 0,
+				process: String(r.process || r.cycle || 'drainage').trim().toLowerCase(),
+				method: r.method ? String(r.method).trim().toLowerCase() : null,
+				porosity: krNum(r.porosity ?? r.cpore ?? r.CPORE),
+				permeability: krNum(r.permeability ?? r.cperm ?? r.CPERM),
+				rock_type: null,
+				sw: krNum(r.sw ?? r.Sw ?? r.SW),
+				krw: krNum(r.krw ?? r.Krw ?? r.KRW),
+				kro: krNum(r.kro ?? r.Kro ?? r.KRO)
+			}));
+			wellData.scalKr = [...wellData.scalKr, ...mapped];
 		} else if (activeTab === 'pressure') {
 			const mapped = pastedRows
 				.map((r) => normalizePressureRow(r))
@@ -1235,6 +2079,20 @@
 	}
 
 	async function saveCurrentTab() {
+		if (activeTab === 'fluids') {
+			if (!workbench.projectId) return;
+			isSaving = true;
+			statusMsg = null;
+			try {
+				await saveFluidSystemsTab();
+				statusMsg = 'Saved ✓';
+			} catch (e: any) {
+				statusMsg = e?.message || 'Save failed';
+			} finally {
+				isSaving = false;
+			}
+			return;
+		}
 		if (!workbench.projectId || !workbench.wellId) return;
 		isSaving = true;
 		statusMsg = null;
@@ -1310,13 +2168,34 @@
 					}))
 				);
 			} else if (activeTab === 'tops') {
+				const normTag = (v: any): string | null => {
+					if (v === null || v === undefined) return null;
+					const s = String(v).trim();
+					return s && !['nan', 'none', 'null'].includes(s.toLowerCase()) ? s : null;
+				};
+				wellData.tops = wellData.tops
+					.map((t) => ({
+						...t,
+						name: String(t.name || '').trim(),
+						depth: Number(t.depth),
+						fault_block: normTag(t.fault_block),
+						pressure_system: normTag(t.pressure_system)
+					}))
+					.filter((t) => t.name && Number.isFinite(t.depth))
+					.sort((a, b) => a.depth - b.depth);
 				await saveAncillaryItems(
 					workbench.projectId,
 					workbench.wellId,
 					'formation_tops',
 					'tops',
-					wellData.tops.map((t) => ({ name: t.name, depth: Number(t.depth) }))
+					wellData.tops.map((t) => ({
+						name: t.name,
+						depth: Number(t.depth),
+						fault_block: t.fault_block ?? null,
+						pressure_system: t.pressure_system ?? null
+					}))
 				);
+				projectData.syncWellTopsInSummary(workbench.wellId, wellData.tops);
 			} else if (activeTab === 'contacts') {
 				await saveAncillaryItems(
 					workbench.projectId,
@@ -1343,7 +2222,8 @@
 						name: String(p.name || '').trim() || 'PERF',
 						top: Math.min(Number(p.top), Number(p.bottom)),
 						bottom: Math.max(Number(p.top), Number(p.bottom)),
-						description: p.description ?? ''
+						description: p.description ?? '',
+						...perfTestPayload(p)
 					}))
 					.sort((a, b) => a.top - b.top);
 				await saveAncillaryItems(
@@ -1355,7 +2235,8 @@
 						name: p.name,
 						top: p.top,
 						bottom: p.bottom,
-						description: p.description ?? ''
+						description: p.description ?? '',
+						...perfTestPayload(p)
 					}))
 				);
 				if (projectData.stickPlotResult) {
@@ -1505,6 +2386,18 @@
 					normalizedScal
 				);
 				void projectData.ensureSwirrDataLoaded(true);
+			} else if (activeTab === 'scal_kr') {
+				const normalizedKr = normalizeKrRows(wellData.scalKr);
+				wellData.scalKr = normalizedKr;
+				const krRes = await saveAncillaryItems(
+					workbench.projectId,
+					workbench.wellId,
+					'scal_kr',
+					'kr_data',
+					normalizedKr
+				);
+				wellData.applyScalKrResponse(krRes ?? {});
+				void wellData.loadProjectScalKr(workbench.projectId);
 			} else if (activeTab === 'pressure') {
 				// Normalize (blank optional cells -> null) & drop rows missing depth/pressure
 				wellData.pressureTests = wellData.pressureTests
@@ -1552,9 +2445,16 @@
 			statusMsg = 'Saved ✓';
 			if (activeTab === 'scal' || activeTab === 'core') {
 				projectData.shfResult = null;
+				projectData.scalFitResult = null;
+				projectData.swirrResultProjectId = null;
 			}
 			void projectData.refreshSummary(workbench.projectId);
-			wellData.lastSavedMessage = activeTab === 'scal' ? 'SCAL Pc Saved' : 'Ancillary Saved';
+			wellData.lastSavedMessage =
+				activeTab === 'scal'
+					? 'SCAL Pc Saved'
+					: activeTab === 'scal_kr'
+						? 'SCAL Kr Saved'
+						: 'Ancillary Saved';
 		} catch (e: any) {
 			statusMsg = `Error: ${e?.message || 'Save failed'}`;
 		} finally {
@@ -1600,6 +2500,63 @@
 			}
 		}
 		await saveCurrentTab();
+	}
+
+	let coreHasDescriptions = $derived(
+		wellData.coreSamples.some((r: any) => String(r.description ?? '').trim() !== '')
+	);
+	let faciesApplyCount = $derived(
+		(faciesPreview?.suggestions ?? []).filter((s: any) => s.apply).length
+	);
+
+	/** Ask the backend to parse descriptions; nothing is changed until the user applies. */
+	async function previewAutoFacies() {
+		if (!workbench.projectId || !workbench.wellId) return;
+		faciesLoading = true;
+		statusMsg = null;
+		try {
+			faciesPreview = await postJson(
+				`/quick_pp/database/projects/${encodeURIComponent(String(workbench.projectId))}/core_samples/suggest_facies`,
+				{
+					samples: wellData.coreSamples.map((r: any) => ({
+						well_name: workbench.wellId,
+						sample_name: r.sample_name,
+						depth: r.depth,
+						description: r.description ?? null,
+						facies: r.facies ?? null,
+						porosity: r.porosity ?? null,
+						permeability: r.permeability ?? null
+					}))
+				}
+			);
+		} catch (e: any) {
+			faciesPreview = null;
+			statusMsg = `Auto-facies error: ${e?.message || 'request failed'}`;
+		} finally {
+			faciesLoading = false;
+		}
+	}
+
+	/** Write suggested facies into blank cells only, then save like any other cell edit. */
+	async function applyAutoFacies() {
+		const preview = faciesPreview;
+		if (!preview) return;
+		const bySuggestion = new Map<number, any>(preview.suggestions.map((s: any) => [s.index, s]));
+		let applied = 0;
+		wellData.coreSamples = wellData.coreSamples.map((r: any, i: number) => {
+			const s = bySuggestion.get(i);
+			const blank = r.facies === null || r.facies === undefined || String(r.facies).trim() === '';
+			// Re-check the row is unchanged since the preview (same sample, still blank)
+			if (!s || !s.apply || !s.facies || !blank || s.sample_name !== r.sample_name) return r;
+			applied += 1;
+			return { ...r, facies: s.facies };
+		});
+		if (preview.rank_map && Object.keys(preview.rank_map).length > 0) {
+			projectData.faciesRankMap = { ...preview.rank_map, ...projectData.faciesRankMap };
+		}
+		faciesPreview = null;
+		await saveCurrentTab();
+		statusMsg = `Filled facies for ${applied} ${applied === 1 ? 'plug' : 'plugs'} ✓`;
 	}
 
 	async function handleCoreCellChange(rowIndex: number, _key: string, _newValue: any) {
@@ -2178,23 +3135,27 @@
 	<div
 		class="grid shrink-0 grid-cols-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[10px] font-semibold"
 	>
-		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
+		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['fluids', `Fluids (${fluidSystems.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['scal_kr', `Kr (${wellData.scalKr.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
 			<button
 				type="button"
 				onclick={() => setActiveTab(key as AncillaryTab)}
-				class="h-6.5 truncate border-r border-b border-[var(--border-hairline)] px-1 transition-colors [&:nth-child(3n)]:border-r-0 [&:nth-child(n+7)]:border-b-0 {activeTab ===
+				class="h-6.5 truncate border-r border-b border-[var(--border-hairline)] px-1 transition-colors [&:nth-child(3n)]:border-r-0 [&:nth-child(n+10)]:border-b-0 {activeTab ===
 				key
 					? 'bg-[var(--bg-surface)] font-bold text-[var(--accent-primary)] shadow-[inset_0_-2px_0_var(--accent-primary)]'
 					: 'text-[var(--text-secondary)] hover:bg-slate-200/60'}"
 				title={key === 'hole_sections'
 					? 'Hole Sections & Mud Program (Bit Size, Mud Type, Mud Weight, Salinity, Rmf)'
+					: key === 'fluids'
+						? 'Project-level fluid properties per Pressure System (Water Salinity, Oil API, GOR, Gas SG). Shared by all wells; tops link via their Pressure System.'
 					: key === 'mud_gas'
 						? 'Discrete Mud-Gas Peaks / Shows transcribed from PDF mud logs (Depth, TG, C1–C5)'
 						: key === 'core'
 							? 'Routine Core Analysis (CPORE, CPERM, CGD, Facies)'
 							: key === 'scal'
 								? 'SCAL Capillary Pressure (Multiple Pc & Sw pairs per sample/depth)'
-								: key === 'perfs'
+								: key === 'scal_kr'
+									? 'SCAL measured relative permeability (Sw, krw, kro per sample; drainage/imbibition, test method)'
+									: key === 'perfs'
 									? 'Perforation intervals (Name, Top, Bottom, Description)'
 									: key === 'pressure'
 										? 'Formation pressure tests (Depth, Pressure, Mobility, Permeability, Temperature, Remarks)'
@@ -2325,10 +3286,101 @@
 				/>
 				<span>Barite</span>
 			</label>
-		{:else if activeTab === 'tops' || activeTab === 'contacts'}
+		{:else if activeTab === 'tops'}
 			<input
 				type="text"
-				placeholder={activeTab === 'tops' ? 'Top Name (e.g. Hugin)' : 'OWC / GOC / FWL'}
+				placeholder="Top Name (e.g. Hugin)"
+				bind:value={newName}
+				class="h-6 min-w-0 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="Depth"
+				aria-label="Depth ({depthDisplay.unit})"
+				title="Depth ({depthDisplay.unit})"
+				bind:value={newDepth}
+				class="mono-num h-6 w-20 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-right text-xs"
+			/>
+			<input
+				type="text"
+				list="qpp-top-blocks-datalist"
+				placeholder="Block (opt)"
+				title="Optional Fault Block / Compartment"
+				bind:value={newTopBlock}
+				class="h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<input
+				type="text"
+				list="qpp-top-systems-datalist"
+				placeholder="System (opt)"
+				title="Optional Pressure System"
+				bind:value={newTopSystem}
+				class="h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<datalist id="qpp-top-blocks-datalist">
+				{#each projectData.allBlocks as blk (blk)}
+					<option value={blk}></option>
+				{/each}
+			</datalist>
+			<datalist id="qpp-top-systems-datalist">
+				{#each pressureSystemOptions as sys (sys)}
+					<option value={sys}></option>
+				{/each}
+			</datalist>
+		{:else if activeTab === 'fluids'}
+			<input
+				type="text"
+				list="qpp-fluid-systems-datalist"
+				placeholder="Pressure System"
+				title="Pressure System name (matches the System column on Tops)"
+				bind:value={newFluidName}
+				class="h-6 w-24 min-w-0 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				placeholder="Sal. ppm"
+				title="Formation water salinity (ppm NaCl eq.). Drives Rw, brine density and the water gradient."
+				bind:value={newFluidSalinity}
+				class="mono-num h-6 w-20 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="API"
+				title="Oil API gravity (oil leg only)"
+				bind:value={newFluidApi}
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				placeholder="GOR"
+				title="Solution GOR (scf/stb, oil leg only). Blank = dead oil."
+				bind:value={newFluidGor}
+				class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				placeholder="Gas SG"
+				title="Gas specific gravity (air = 1, gas leg only)"
+				bind:value={newFluidGasSg}
+				class="mono-num h-6 w-16 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<datalist id="qpp-fluid-systems-datalist">
+				{#each pressureSystemOptions as sys (sys)}
+					<option value={sys}></option>
+				{/each}
+			</datalist>
+		{:else if activeTab === 'contacts'}
+			<input
+				type="text"
+				placeholder="OWC / GOC / FWL"
 				bind:value={newName}
 				class="h-6 min-w-0 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
 			/>
@@ -2571,6 +3623,89 @@
 				title="Water Saturation Sw (v/v)"
 				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
 			/>
+		{:else if activeTab === 'scal_kr'}
+			<input
+				type="text"
+				placeholder="Sample"
+				bind:value={newName}
+				title="Sample Name (stays sticky for multiple Sw points)"
+				class="h-6 w-16 min-w-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				placeholder="Depth"
+				bind:value={newDepth}
+				title="Sample Depth ({depthDisplay.unit})"
+				class="mono-num h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-right text-xs"
+			/>
+			<select
+				bind:value={newKrProcess}
+				title="Displacement process"
+				class="h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-xs text-[var(--text-primary)]"
+			>
+				<option value="drainage">Drainage</option>
+				<option value="imbibition">Imbibition</option>
+			</select>
+			<select
+				bind:value={newKrMethod}
+				title="Test method"
+				class="h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-xs text-[var(--text-primary)]"
+			>
+				<option value="">Method…</option>
+				<option value="steady_state">Steady-state</option>
+				<option value="unsteady_state">Unsteady-state</option>
+				<option value="centrifuge">Centrifuge</option>
+			</select>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				max="1"
+				placeholder="CPORE"
+				bind:value={newScalCpore}
+				title="Core Porosity CPORE (v/v or %)"
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				placeholder="CPERM"
+				bind:value={newScalCperm}
+				title="Core Permeability CPERM (mD)"
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				max="1"
+				placeholder="Sw"
+				bind:value={newKrSw}
+				title="Water Saturation Sw (v/v)"
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				max="1"
+				placeholder="krw"
+				bind:value={newKrKrw}
+				title="Water relative permeability krw (fraction)"
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="any"
+				min="0"
+				max="1"
+				placeholder="kro"
+				bind:value={newKrKro}
+				title="Oil relative permeability kro (fraction)"
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
 		{:else if activeTab === 'pressure'}
 			<input
 				type="number"
@@ -2662,7 +3797,9 @@
 				class="mono-num h-6 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
 			/>
 		{/if}
-		<span class="text-[10px] text-[var(--text-muted)]">{depthDisplay.unit}</span>
+		{#if activeTab !== 'fluids'}
+			<span class="text-[10px] text-[var(--text-muted)]">{depthDisplay.unit}</span>
+		{/if}
 		<button
 			type="button"
 			onclick={addQuickRow}
@@ -2671,6 +3808,157 @@
 			+ Add
 		</button>
 	</div>
+
+	{#if activeTab === 'core'}
+		<div
+			class="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-app,#f8fafc)] px-2 py-1 text-[10px]"
+		>
+			<span class="font-medium text-[var(--text-secondary)]">Facies from description</span>
+			<button
+				type="button"
+				onclick={previewAutoFacies}
+				disabled={faciesLoading || !coreHasDescriptions}
+				title={coreHasDescriptions
+					? 'Group plugs into quality-ordered facies from the Description column (blank Facies cells only)'
+					: 'No descriptions found. Import or paste lithological descriptions first.'}
+				class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50"
+			>
+				{faciesLoading ? 'Parsing…' : 'Auto-fill facies…'}
+			</button>
+			{#if faciesPreview}
+				<span class="text-[var(--text-muted)]">
+					{faciesPreview.n_with_description} described · {faciesPreview.n_unclassified} unrecognised ·
+					{faciesApplyCount} to fill
+				</span>
+				<button
+					type="button"
+					onclick={applyAutoFacies}
+					disabled={faciesApplyCount === 0}
+					class="h-5 rounded-xs bg-[var(--accent-primary)] px-1.5 text-[10px] font-semibold text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50"
+				>
+					Apply to {faciesApplyCount} blank {faciesApplyCount === 1 ? 'plug' : 'plugs'}
+				</button>
+				<button
+					type="button"
+					onclick={() => (faciesPreview = null)}
+					class="h-5 rounded-xs border border-[var(--border-hairline)] px-1.5 text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+				>
+					Cancel
+				</button>
+			{:else}
+				<span class="text-[var(--text-muted)]">
+					Groups plugs into up to 10 quality-ordered facies; fills blank Facies cells only, edit freely afterwards.
+				</span>
+			{/if}
+		</div>
+		{#if faciesPreview}
+			<div
+				class="max-h-52 shrink-0 overflow-auto border-b border-[var(--border-hairline)] bg-white text-[10px]"
+			>
+				<table class="w-full border-collapse">
+					<thead class="sticky top-0 bg-[var(--bg-subtle)] text-left text-[var(--text-muted)]">
+						<tr>
+							<th class="px-1.5 py-0.5 font-semibold" title="Quality rank from rule order (1 = best)">Rank</th>
+							<th class="px-1.5 py-0.5 font-semibold">Facies group</th>
+							<th class="px-1.5 py-0.5 text-right font-semibold">Plugs</th>
+							<th class="px-1.5 py-0.5 text-right font-semibold">To fill</th>
+							<th class="px-1.5 py-0.5 text-right font-semibold">Median φ</th>
+							<th class="px-1.5 py-0.5 text-right font-semibold">Median k (mD)</th>
+							<th class="px-1.5 py-0.5 font-semibold">Descriptions in this group</th>
+						</tr>
+					</thead>
+					<tbody>
+						{#each faciesPreview.summary as g (g.facies)}
+							<tr class="border-t border-[var(--border-hairline)] align-top">
+								<td class="mono-num px-1.5 py-0.5 text-[var(--text-muted)]">{g.rank ?? '–'}</td>
+								<td class="px-1.5 py-0.5 font-medium text-[var(--text-primary)]">{g.facies}</td>
+								<td class="mono-num px-1.5 py-0.5 text-right">{g.count}</td>
+								<td class="mono-num px-1.5 py-0.5 text-right">{g.n_fill}</td>
+								<td class="mono-num px-1.5 py-0.5 text-right">
+									{g.median_porosity !== null ? g.median_porosity.toFixed(3) : '–'}
+								</td>
+								<td class="mono-num px-1.5 py-0.5 text-right">
+									{g.median_permeability !== null ? Number(g.median_permeability).toPrecision(3) : '–'}
+								</td>
+								<td class="px-1.5 py-0.5 text-[var(--text-secondary)]">
+									{g.details.map((d: any) => `${d.detail} ×${d.count}`).join(' · ')}{g.n_details >
+									g.details.length
+										? ` · +${g.n_details - g.details.length} more`
+										: ''}
+								</td>
+							</tr>
+						{/each}
+					</tbody>
+				</table>
+				{#each faciesPreview.warnings ?? [] as w (w)}
+					<div class="border-t border-amber-200 bg-amber-50 px-1.5 py-0.5 text-amber-800">⚠ {w}</div>
+				{/each}
+			</div>
+		{/if}
+	{/if}
+
+	{#if activeTab === 'perfs'}
+		<div
+			class="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-[var(--border-hairline)] bg-[var(--bg-app,#f8fafc)] px-2 py-1 text-[10px]"
+		>
+			<label class="inline-flex cursor-pointer items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+				<input
+					type="checkbox"
+					bind:checked={showExtendedPerfCols}
+					class="h-3 w-3 rounded-xs border-[var(--border-hairline)] accent-[var(--accent-primary)]"
+				/>
+				<span>DST inputs (date, quality, k, h, rates, pressures, PVT, rw, re, skin)</span>
+			</label>
+			<span class="text-[var(--text-muted)]">
+				Units: stb/d, Mscf/d, psi, cP, rb/stb, {depthDisplay.unit}, mD, {khUnitLabel(depthDisplay.unit)}. Without kh, oil rate + Pwf + P avg + μ + B + rw + re gives a screening kh.
+			</span>
+		</div>
+		{#if perfGroups.commingledGroups.length > 0}
+			<div
+				class="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-b border-blue-200/80 bg-blue-50/60 px-2 py-1 text-[10px] text-blue-950"
+			>
+				<div class="flex flex-wrap items-center gap-1">
+					<span class="font-semibold text-blue-900">Commingled DSTs:</span>
+					{#each perfGroups.commingledGroups as grp (grp.name)}
+						<span
+							class="mono-num inline-flex items-center gap-1 rounded-2xs border border-blue-200 bg-white/80 px-1.5 py-0 text-[9.5px] font-medium text-blue-900"
+							title={`Evaluated as one commingled DST over the union of ${grp.intervalCount} selective perf intervals`}
+						>
+							<span class="font-semibold">{grp.name}</span>
+							<span class="text-blue-700">
+								({grp.intervalCount} perfs · {fmtNum(depthFromMeters(grp.perforatedThicknessM, depthDisplay.unit), 1)} {depthDisplay.unit})
+							</span>
+						</span>
+					{/each}
+				</div>
+				<span class="text-[9.5px] text-blue-800/90">
+					Same Name = tested together (enter Test/Fluid/kh once per group).
+				</span>
+			</div>
+		{/if}
+		{#if perfGroups.conflictingGroups.length > 0}
+			<div
+				class="flex shrink-0 items-center justify-between gap-1.5 border-b border-amber-300 bg-amber-50 px-2 py-1 text-[10px] text-amber-900"
+			>
+				<div class="flex items-start gap-1">
+					<span class="font-bold">⚠️ QC:</span>
+					<span>
+						Conflicting DST inputs within
+						{perfGroups.conflictingGroups
+							.map((g) => `${g.name} (${Array.from(g.conflictFields).join(', ')})`)
+							.join('; ')}. Keep one value per commingled group or rename intervals if tested separately.
+					</span>
+				</div>
+				<button
+					type="button"
+					onclick={normalizeCommingledPerfGroups}
+					class="shrink-0 cursor-pointer font-semibold text-blue-700 underline hover:text-blue-900"
+				>
+					Normalize to first row
+				</button>
+			</div>
+		{/if}
+	{/if}
 
 	{#if activeTab === 'hole_sections'}
 		<div
@@ -2716,10 +4004,6 @@
 				{/if}
 			</div>
 		{/if}
-	{:else if activeTab === 'core'}
-		<div class="shrink-0 border-b border-[var(--border-hairline)] p-1.5">
-			<CoreDepthShiftPanel defaultTarget="combined" />
-		</div>
 	{:else if activeTab === 'survey'}
 		<div
 			class="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-app,#f8fafc)] px-2.5 py-1.5 text-xs"
@@ -2779,6 +4063,7 @@
 				columns={holeSectionCols}
 				bind:rows={wellData.holeSections}
 				editable={true}
+				getRowDepthTarget={(row) => intervalTargetFromRow(row, 'top', 'bottom', 'name')}
 				emptyMessage='No hole sections defined. Add intervals above (Bit Size, Mud Type, MW, BHT, Salinity, Rmf, Filt ρ), click "Seed from LAS Header", or paste from Excel.'
 				oncellchange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
@@ -2786,21 +4071,204 @@
 				ondeleteRows={handleDeleteRows}
 			/>
 		{:else if activeTab === 'tops'}
-			<CompactDataGrid
-				columns={TOP_COLS}
-				bind:rows={wellData.tops}
-				editable={true}
-				emptyMessage="No formation tops. Add above, drag markers on log, or paste from Excel."
-				oncellchange={() => saveCurrentTab()}
-				onpasteRows={handlePasteRows}
-				ondeleteRow={handleDeleteRow}
-				ondeleteRows={handleDeleteRows}
-			/>
+			<div class="flex h-full flex-col">
+				{#if wellData.tops.length > 0}
+					<div
+						class="shrink-0 space-y-1 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1.5 text-[10px]"
+					>
+						<!-- Row 1: Partial-Update Bulk Assign Controls -->
+						<div class="flex flex-wrap items-center gap-1">
+							<span
+								class="shrink-0 text-[9.5px] font-semibold tracking-wide text-[var(--text-muted)] uppercase"
+								title="Check or Shift+click rows in the table below, then assign Block and/or Pressure System. Blank inputs leave that column unchanged."
+							>
+								Bulk Assign:
+							</span>
+							<input
+								type="text"
+								list="qpp-top-blocks-datalist"
+								placeholder="Block (keep)"
+								title="Fault Block / Compartment (leave blank to keep existing)"
+								bind:value={bulkTopBlock}
+								onkeydown={(e) => {
+									if (e.key === 'Enter') handleApplyBulkTopInputs();
+								}}
+								class="h-5.5 min-w-0 flex-1 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[10.5px]"
+							/>
+							<input
+								type="text"
+								list="qpp-top-systems-datalist"
+								placeholder="Pressure System (keep)"
+								title="Pressure System (leave blank to keep existing)"
+								bind:value={bulkTopSystem}
+								onkeydown={(e) => {
+									if (e.key === 'Enter') handleApplyBulkTopInputs();
+								}}
+								class="h-5.5 min-w-0 flex-1 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[10.5px]"
+							/>
+							<button
+								type="button"
+								disabled={isApplyingBulkTops ||
+									(!bulkTopBlock.trim() && !bulkTopSystem.trim())}
+								onclick={handleApplyBulkTopInputs}
+								class="h-5.5 shrink-0 rounded-xs bg-[var(--accent-primary)] px-2 text-[10px] font-semibold text-white hover:bg-blue-700 disabled:opacity-40"
+								title={selectedTopIndices.size > 0
+									? `Apply entered Block/System values to the ${selectedTopIndices.size} selected top(s)`
+									: `Apply entered Block/System values to all ${wellData.tops.length} top(s) in this well`}
+							>
+								{selectedTopIndices.size > 0
+									? `Assign Selected (${selectedTopIndices.size})`
+									: `Assign All (${wellData.tops.length})`}
+							</button>
+							{#if targetTopRowsHaveTags.hasBlock || targetTopRowsHaveTags.hasSystem}
+								<div class="flex shrink-0 items-center gap-0.5">
+									{#if targetTopRowsHaveTags.hasBlock && targetTopRowsHaveTags.hasSystem}
+										<button
+											type="button"
+											disabled={isApplyingBulkTops}
+											onclick={() => handleClearBulkTopTags('block')}
+											title="Clear Fault Block on target rows"
+											class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[9.5px] text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+										>
+											Clr Blk
+										</button>
+										<button
+											type="button"
+											disabled={isApplyingBulkTops}
+											onclick={() => handleClearBulkTopTags('system')}
+											title="Clear Pressure System on target rows"
+											class="h-5.5 rounded-xs border border-[var(--border-hairline)] bg-white px-1.5 text-[9.5px] text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+										>
+											Clr Sys
+										</button>
+										<button
+											type="button"
+											disabled={isApplyingBulkTops}
+											onclick={() => handleClearBulkTopTags('both')}
+											title="Clear both Block and Pressure System on target rows"
+											class="h-5.5 rounded-xs border border-red-200 bg-red-50/70 px-1.5 text-[9.5px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-40"
+										>
+											Clear Both
+										</button>
+									{:else if targetTopRowsHaveTags.hasBlock}
+										<button
+											type="button"
+											disabled={isApplyingBulkTops}
+											onclick={() => handleClearBulkTopTags('block')}
+											title="Clear Fault Block on target rows"
+											class="h-5.5 rounded-xs border border-red-200 bg-red-50/70 px-1.5 text-[9.5px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-40"
+										>
+											Clear Block
+										</button>
+									{:else}
+										<button
+											type="button"
+											disabled={isApplyingBulkTops}
+											onclick={() => handleClearBulkTopTags('system')}
+											title="Clear Pressure System on target rows"
+											class="h-5.5 rounded-xs border border-red-200 bg-red-50/70 px-1.5 text-[9.5px] font-medium text-red-700 hover:bg-red-100 disabled:opacity-40"
+										>
+											Clear System
+										</button>
+									{/if}
+								</div>
+							{/if}
+						</div>
+
+						<!-- Row 2: One-Click Existing (Block · System) Pair Chips -->
+						{#if existingTopPairs.length > 0}
+							<div class="flex flex-wrap items-center gap-1">
+								<span class="shrink-0 text-[9px] font-medium text-[var(--text-muted)]">
+									Quick pairs:
+								</span>
+								{#each existingTopPairs as pair (pair.label)}
+									<button
+										type="button"
+										disabled={isApplyingBulkTops}
+										onclick={() => handleApplyTopPairChip(pair)}
+										title={selectedTopIndices.size > 0
+											? `1-click assign "${pair.label}" to ${selectedTopIndices.size} selected top(s)`
+											: `1-click assign "${pair.label}" to all ${wellData.tops.length} top(s)`}
+										class="rounded-xs border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors disabled:opacity-40 {pair.fault_block &&
+										pair.pressure_system
+											? 'border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+											: pair.fault_block
+												? 'border-indigo-200 bg-white text-indigo-700 hover:bg-indigo-50'
+												: 'border-teal-200 bg-teal-50/70 text-teal-800 hover:bg-teal-100'}"
+									>
+										{pair.label}
+									</button>
+								{/each}
+							</div>
+						{/if}
+
+						<!-- Row 3: Opt-in Cross-Well Pressure System Propagation -->
+						{#if projectData.wells.length > 1 && bulkTopSystem.trim().length > 0}
+							<label
+								class="flex cursor-pointer items-center gap-1.5 text-[9.5px] text-[var(--text-secondary)]"
+								title="Updates pressure_system on matching zone names in other project wells without changing their fault_block"
+							>
+								<input
+									type="checkbox"
+									bind:checked={bulkSyncSystemAcrossWells}
+									class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-teal-600 focus:ring-0"
+								/>
+								<span>
+									Also apply Pressure System <strong class="text-teal-800"
+										>"{bulkTopSystem.trim()}"</strong
+									> to matching zone names across all {projectData.wells.length} project wells
+									(keeps each well's Block intact)
+								</span>
+							</label>
+						{/if}
+					</div>
+				{/if}
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={TOP_COLS}
+						bind:rows={wellData.tops}
+						bind:selectedIndices={selectedTopIndices}
+						editable={true}
+						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'name')}
+						emptyMessage="No formation tops. Add above, drag markers on log, or paste from Excel."
+						oncellchange={() => saveCurrentTab()}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+			</div>
+		{:else if activeTab === 'fluids'}
+			<div class="flex h-full flex-col">
+				<div
+					class="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[9.5px] text-[var(--text-muted)]"
+				>
+					Project-level, shared by all wells. Fill only what applies: salinity for water,
+					API/GOR for an oil leg, Gas SG for a gas leg. Contacts decide which phase applies at
+					each depth. Blank fields fall back to the module settings. Used by: Sw (Rw from
+					salinity), environmental corrections (formation salinity), dynamic HC correction
+					(fluid densities), and FPT QC (expected vs fitted gradients).
+				</div>
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={FLUID_COLS}
+						bind:rows={fluidSystems}
+						editable={true}
+						navigationMode="none"
+						emptyMessage="No pressure systems. Tag tops with a Pressure System, or add one above."
+						oncellchange={() => saveCurrentTab()}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+			</div>
 		{:else if activeTab === 'contacts'}
 			<CompactDataGrid
 				columns={CONTACT_COLS}
 				bind:rows={wellData.contacts}
 				editable={true}
+				getRowDepthTarget={contactDepthTarget}
 				emptyMessage="No fluid contacts (OWC/GOC/FWL)."
 				oncellchange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
@@ -2809,11 +4277,13 @@
 			/>
 		{:else if activeTab === 'perfs'}
 			<CompactDataGrid
-				columns={PERF_COLS}
+				columns={perfCols}
 				bind:rows={wellData.perforations}
 				editable={true}
+				getRowDepthTarget={(row) => intervalTargetFromRow(row, 'top', 'bottom', 'name')}
+				cellMeta={perfCellMeta}
 				emptyMessage="No perforation intervals. Add above or paste (Name, Top, Bottom, Description) from Excel."
-				oncellchange={() => saveCurrentTab()}
+				oncellchange={handlePerfCellChange}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -2882,6 +4352,7 @@
 						columns={mudGasCols}
 						bind:rows={wellData.mudGasPeaks}
 						editable={true}
+						getRowDepthTarget={(row) => intervalTargetFromRow(row, 'depth', 'depth_bottom', 'name')}
 						emptyMessage="No discrete mud-gas peaks. Transcribe gas peaks from PDF mud logs above, paste from Excel, or import CSV/Excel."
 						oncellchange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
@@ -2895,6 +4366,7 @@
 				columns={CORE_COLS}
 				bind:rows={wellData.coreSamples}
 				editable={true}
+				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
 				emptyMessage="No RCA core plugs (CPORE, CPERM, CGD, Facies). Add above or paste from Excel."
 				oncellchange={handleCoreCellChange}
 				onpasteRows={handlePasteRows}
@@ -2906,17 +4378,66 @@
 				columns={SCAL_PC_COLS}
 				bind:rows={wellData.scalPc}
 				editable={true}
+				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
 				emptyMessage="No SCAL capillary pressure (Pc, Sw) pairs. Add multiple pairs per sample/depth above or paste from Excel."
 				oncellchange={handleScalCellChange}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
 			/>
+		{:else if activeTab === 'scal_kr'}
+			<div class="flex h-full min-h-0 flex-col">
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={SCAL_KR_COLS}
+						bind:rows={wellData.scalKr}
+						editable={true}
+						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
+						emptyMessage="No measured relative permeability (Sw, krw, kro). Add points above or paste from Excel (sample_name, depth, sw, krw, kro, process, method)."
+						oncellchange={() => saveCurrentTab()}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+				{#if krCondRows.length > 0}
+					<div
+						class="flex max-h-[40%] shrink-0 flex-col border-t border-[var(--border-hairline)]"
+					>
+						<button
+							type="button"
+							onclick={() => (showKrConditions = !showKrConditions)}
+							class="flex h-6 shrink-0 items-center justify-between bg-[var(--bg-subtle)] px-2 text-[10px] font-semibold text-[var(--text-secondary)] hover:bg-slate-200/60"
+							title="Per-plug test conditions and wettability (one row per plug). Edit a cell to save."
+						>
+							<span>Plug test conditions & wettability ({krCondRows.length})</span>
+							<span>{showKrConditions ? '▾' : '▸'}</span>
+						</button>
+						{#if showKrConditions}
+							<p class="shrink-0 px-2 py-0.5 text-[9.5px] text-[var(--text-muted)]">
+								Base k type: ko_swc, kw_sor, kair or klinkenberg. Wettability: water_wet,
+								mixed_wet, oil_wet or neutral. Clear every field of a row to delete it.
+							</p>
+							<div class="min-h-0 flex-1">
+								<CompactDataGrid
+									columns={SCAL_KR_COND_COLS}
+									bind:rows={krCondRows}
+									editable={true}
+									navigationMode="none"
+									emptyMessage="No Kr plugs."
+									oncellchange={() => saveKrConditions()}
+								/>
+							</div>
+						{/if}
+					</div>
+				{/if}
+			</div>
 		{:else if activeTab === 'pressure'}
 			<CompactDataGrid
 				columns={PRESSURE_COLS}
 				bind:rows={wellData.pressureTests}
 				editable={true}
+				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'remarks')}
 				emptyMessage="No formation pressure tests. Add above or paste (Depth, Pressure, Mobility, Perm, Temp, Remarks) from Excel."
 				oncellchange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
@@ -2928,6 +4449,7 @@
 				columns={surveyColumns}
 				bind:rows={wellData.survey}
 				editable={true}
+				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'md')}
 				emptyMessage="No directional survey rows."
 				oncellchange={handleSurveyCellChange}
 				onpasteRows={handlePasteRows}

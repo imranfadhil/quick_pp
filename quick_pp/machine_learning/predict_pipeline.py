@@ -103,7 +103,9 @@ def postprocess_data(df: pd.DataFrame) -> pd.DataFrame:
     df = enforce_physical_constraints(df)
 
     # Generate fluid volume fractions if porosity and water saturation exist
-    poro_col = "PHIT" if "PHIT" in df.columns else ("PHIE" if "PHIE" in df.columns else None)
+    poro_col = (
+        "PHIT" if "PHIT" in df.columns else ("PHIE" if "PHIE" in df.columns else None)
+    )
     sw_col = "SWT" if "SWT" in df.columns else ("SW" if "SW" in df.columns else None)
 
     if poro_col is not None and sw_col is not None:
@@ -295,7 +297,9 @@ def load_pretrained_demo_models(model_path: str | Path | None = None) -> dict:
     return bundle
 
 
-def _format_suite_label(suite_key: str, pretrained: bool, meta: dict | None = None) -> str:
+def _format_suite_label(
+    suite_key: str, pretrained: bool, meta: dict | None = None
+) -> str:
     if meta and meta.get("label"):
         return str(meta["label"])
     key_lower = suite_key.lower().strip()
@@ -382,19 +386,27 @@ def delete_pretrained_model_suite(
 def get_pretrained_models_status(model_path: str | Path | None = None) -> dict:
     """Inspect disk for the pre-trained `.joblib` model bundle and return available suites + status."""
     resolved_path, expected_path = resolve_pretrained_models_path(model_path)
-    bundle = load_pretrained_demo_models(model_path) if resolved_path is not None else {}
+    bundle = (
+        load_pretrained_demo_models(model_path) if resolved_path is not None else {}
+    )
 
     suites: list[dict] = []
     if isinstance(bundle, dict) and bundle:
         for suite_key, suite_val in bundle.items():
             meta = (
                 suite_val.get("_meta", {})
-                if isinstance(suite_val, dict) and isinstance(suite_val.get("_meta"), dict)
+                if isinstance(suite_val, dict)
+                and isinstance(suite_val.get("_meta"), dict)
                 else {}
             )
             arch = str(meta.get("architecture") or suite_key).lower().strip()
             if arch not in MODELLING_CONFIG:
-                arch = "carbonate" if "CARB" in (suite_val.keys() if isinstance(suite_val, dict) else []) else "clastic"
+                arch = (
+                    "carbonate"
+                    if "CARB"
+                    in (suite_val.keys() if isinstance(suite_val, dict) else [])
+                    else "clastic"
+                )
 
             sub_models = (
                 [k for k in suite_val.keys() if not str(k).startswith("_")]
@@ -420,7 +432,9 @@ def get_pretrained_models_status(model_path: str | Path | None = None) -> dict:
             suites.append(
                 {
                     "key": str(suite_key),
-                    "label": _format_suite_label(str(suite_key), pretrained=True, meta=meta),
+                    "label": _format_suite_label(
+                        str(suite_key), pretrained=True, meta=meta
+                    ),
                     "architecture": arch,
                     "pretrained": True,
                     "sub_models": sub_models,
@@ -568,7 +582,11 @@ def predict_well_dataframe(
                 continue
             model = active_sub_models[model_key]
             model_values = cfg_for_suite.get(model_key, {})
-            targets = model_values.get("targets") or getattr(model, "target_names", None) or ["PHIT"]
+            targets = (
+                model_values.get("targets")
+                or getattr(model, "target_names", None)
+                or ["PHIT"]
+            )
             features = (
                 model_values.get("features")
                 or list(getattr(model, "feature_names_in_", []))
@@ -599,8 +617,18 @@ def predict_well_dataframe(
         X_feat = pred_df[features].astype("float").fillna(0.0)
 
         vsh = np.clip((pred_df["GR"] - 15.0) / 105.0, 0.0, 1.0)
-        phit = np.clip((2.65 - pred_df["RHOB"]) / 1.65 * 0.6 + pred_df["NPHI"] * 0.4, 0.01, 0.38)
-        swt = np.clip((1.0 / (np.maximum(phit, 0.03) ** 2)) * (0.035 / np.maximum(pred_df["RT"], 0.2)), 0.05, 1.0) ** 0.5
+        phit = np.clip(
+            (2.65 - pred_df["RHOB"]) / 1.65 * 0.6 + pred_df["NPHI"] * 0.4, 0.01, 0.38
+        )
+        swt = (
+            np.clip(
+                (1.0 / (np.maximum(phit, 0.03) ** 2))
+                * (0.035 / np.maximum(pred_df["RT"], 0.2)),
+                0.05,
+                1.0,
+            )
+            ** 0.5
+        )
         log_perm = np.clip(14.0 * phit - 2.2 - 1.5 * vsh, -2.5, 4.0)
         rem = np.clip(1.0 - phit - vsh * (1.0 - phit), 0.0, 1.0)
         y_syn = pd.DataFrame(
@@ -615,7 +643,9 @@ def predict_well_dataframe(
             index=pred_df.index,
         )[targets]
         cmr = ConformalMultiOutputRegressor(
-            base_estimator=RandomForestRegressor(n_estimators=25, max_depth=8, random_state=42),
+            base_estimator=RandomForestRegressor(
+                n_estimators=25, max_depth=8, random_state=42
+            ),
             alpha=alpha,
             random_state=42,
             enforce_physics=True,
@@ -639,7 +669,9 @@ def predict_well_dataframe(
 
     if "PHIT" in pred_df.columns:
         vclay = pred_df["VCLAY"].clip(0.0, 1.0) if "VCLAY" in pred_df.columns else 0.0
-        pred_df["PHIE"] = (pred_df["PHIT"] * (1.0 - 0.35 * vclay)).clip(lower=0.0, upper=pred_df["PHIT"])
+        pred_df["PHIE"] = (pred_df["PHIT"] * (1.0 - 0.35 * vclay)).clip(
+            lower=0.0, upper=pred_df["PHIT"]
+        )
         if "PHIT_P10" in pred_df.columns:
             pred_df["PHIE_P10"] = (pred_df["PHIT_P10"] * (1.0 - 0.35 * vclay)).clip(
                 lower=0.0, upper=pred_df["PHIE"]
@@ -647,7 +679,9 @@ def predict_well_dataframe(
         if "PHIT_P90" in pred_df.columns:
             pred_df["PHIE_P90"] = np.maximum(
                 pred_df["PHIE"],
-                (pred_df["PHIT_P90"] * (1.0 - 0.35 * vclay)).clip(lower=0.0, upper=0.50),
+                (pred_df["PHIT_P90"] * (1.0 - 0.35 * vclay)).clip(
+                    lower=0.0, upper=0.50
+                ),
             )
         pred_df["SWE"] = pred_df.get("SW", 1.0)
         pred_df["BVW"] = (pred_df["PHIT"] * pred_df["SW"]).clip(0.0, 0.50)
@@ -664,7 +698,8 @@ def predict_well_dataframe(
             )
 
     pred_df.attrs["pretrained_used"] = pretrained_used
-    pred_df.attrs["model_path"] = str(resolved_path.as_posix()) if resolved_path else None
+    pred_df.attrs["model_path"] = (
+        str(resolved_path.as_posix()) if resolved_path else None
+    )
     pred_df.attrs["expected_path"] = str(expected_path.as_posix())
     return pred_df
-

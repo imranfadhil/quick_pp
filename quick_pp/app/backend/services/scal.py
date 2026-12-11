@@ -20,6 +20,7 @@ from quick_pp.scal import (
     fit_grain_density_correlation,
     fit_grain_density_correlation_multivariate,
     fit_relperm,
+    fit_relperm_by_rock_type,
     generate_swof_table,
     grain_density_from_correlation,
     grain_density_from_correlation_multivariate,
@@ -72,7 +73,17 @@ class RelPermEvalInput(BaseModel):
 class RelPermFitInput(BaseModel):
     model: str = Field(
         "corey",
-        description="Model to fit ('corey' or 'let')",
+        description="Model to fit ('corey', 'let' or 'brooks_corey')",
+    )
+    anchor_endpoints: bool = Field(
+        False,
+        description="Hold krw_max at measured krw at the highest Sw and kro_max at measured kro at the lowest Sw",
+    )
+    fixed_krw_max: Optional[float] = Field(
+        default=None, gt=0.0, le=1.0, description="Explicit fixed krw end point"
+    )
+    fixed_kro_max: Optional[float] = Field(
+        default=None, gt=0.0, le=1.0, description="Explicit fixed kro end point"
     )
     sw: List[float] = Field(..., description="Measured water saturation values (v/v)")
     krw: Optional[List[float]] = Field(
@@ -308,11 +319,66 @@ async def fit_relperm_endpoint(inputs: RelPermFitInput):
             model=inputs.model,
             swirr=inputs.swirr,
             sor=inputs.sor,
+            anchor_endpoints=inputs.anchor_endpoints,
+            fixed_krw_max=inputs.fixed_krw_max,
+            fixed_kro_max=inputs.fixed_kro_max,
         )
         return res
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Error fitting relative permeability: {e}"
+        ) from e
+
+
+class RelPermSampleInput(BaseModel):
+    rt: Union[int, str] = Field("all", description="Rock type key the test belongs to")
+    label: Optional[str] = Field(
+        None, description="Test label, e.g. 'WELL · PLUG · imbibition'"
+    )
+    sw: List[float] = Field(..., description="Water saturation (v/v)")
+    krw: Optional[List[Optional[float]]] = Field(
+        default=None, description="krw aligned with sw (null where not measured)"
+    )
+    kro: Optional[List[Optional[float]]] = Field(
+        default=None, description="kro aligned with sw (null where not measured)"
+    )
+
+
+class RelPermByRockTypeInput(BaseModel):
+    model: str = Field("corey", description="'corey', 'let' or 'brooks_corey'")
+    min_points: int = Field(
+        3, ge=2, le=50, description="Minimum points for a test to be used"
+    )
+    endpoint_stat: str = Field(
+        "mean", description="'mean' or 'median' of the tests' end points"
+    )
+    samples: List[RelPermSampleInput] = Field(..., min_length=1)
+
+
+@router.post(
+    "/fit_relperm_by_rt",
+    summary="Fit one rel-perm parameter set per rock type from several measured tests",
+    operation_id="fit_scal_relperm_by_rock_type",
+)
+async def fit_relperm_by_rt_endpoint(inputs: RelPermByRockTypeInput):
+    """Normalise each test by its own end points, pool per rock type, fit the shape, and average the end points."""
+    try:
+        for s in inputs.samples:
+            for name, arr in (("krw", s.krw), ("kro", s.kro)):
+                if arr is not None and len(arr) != len(s.sw):
+                    raise ValueError(
+                        f"{name} length ({len(arr)}) does not match sw length ({len(s.sw)}) for '{s.label}'."
+                    )
+        return fit_relperm_by_rock_type(
+            samples=[s.model_dump() for s in inputs.samples],
+            model=inputs.model,
+            min_points=inputs.min_points,
+            endpoint_stat=inputs.endpoint_stat,
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Error fitting relative permeability by rock type: {e}",
         ) from e
 
 
@@ -486,13 +552,18 @@ class GrainDensityCorrelationInput(BaseModel):
         description="Percentile of driver used to estimate driver_clean when not supplied.",
     )
     rho_ma_min: float = Field(
-        default=2.55, gt=0.0, description="Lower physical clamp for predicted rho_ma (g/cc)."
+        default=2.55,
+        gt=0.0,
+        description="Lower physical clamp for predicted rho_ma (g/cc).",
     )
     rho_ma_max: float = Field(
-        default=3.00, gt=0.0, description="Upper physical clamp for predicted rho_ma (g/cc)."
+        default=3.00,
+        gt=0.0,
+        description="Upper physical clamp for predicted rho_ma (g/cc).",
     )
     data: List[Dict[str, Any]] = Field(
-        ..., description="Core/log records containing the driver and grain density columns."
+        ...,
+        description="Core/log records containing the driver and grain density columns.",
     )
 
 
@@ -763,16 +834,23 @@ async def convert_pc_lab_to_reservoir_endpoint(inputs: PcLabToReservoirInput):
     """Scale laboratory capillary pressure (MICP / porous plate / centrifuge) to reservoir IFT and wettability."""
     try:
         pc_arr = np.asarray(inputs.pc_lab, dtype=float)
+
+        def _arr(v):
+            return None if v is None else np.asarray(v, dtype=float)
+
+        def _scalar(v):
+            return v if isinstance(v, (int, float)) else None
+
         pc_res = pc_lab_to_reservoir(
             pc_arr,
             ift_lab=inputs.ift_lab,
             theta_lab=inputs.theta_lab,
             ift_res=inputs.ift_res,
             theta_res=inputs.theta_res,
-            phi_amb=inputs.phi_amb,
-            phi_res=inputs.phi_res,
-            k_amb=inputs.k_amb,
-            k_res=inputs.k_res,
+            poro_amb=_arr(inputs.phi_amb),
+            perm_amb=_arr(inputs.k_amb),
+            poro_res=_arr(inputs.phi_res),
+            perm_res=_arr(inputs.k_res),
         )
         unit_res = float(
             np.asarray(
@@ -782,18 +860,10 @@ async def convert_pc_lab_to_reservoir_endpoint(inputs: PcLabToReservoirInput):
                     theta_lab=inputs.theta_lab,
                     ift_res=inputs.ift_res,
                     theta_res=inputs.theta_res,
-                    phi_amb=inputs.phi_amb
-                    if isinstance(inputs.phi_amb, (int, float))
-                    else None,
-                    phi_res=inputs.phi_res
-                    if isinstance(inputs.phi_res, (int, float))
-                    else None,
-                    k_amb=inputs.k_amb
-                    if isinstance(inputs.k_amb, (int, float))
-                    else None,
-                    k_res=inputs.k_res
-                    if isinstance(inputs.k_res, (int, float))
-                    else None,
+                    poro_amb=_scalar(inputs.phi_amb),
+                    perm_amb=_scalar(inputs.k_amb),
+                    poro_res=_scalar(inputs.phi_res),
+                    perm_res=_scalar(inputs.k_res),
                 )
             ).flat[0]
         )

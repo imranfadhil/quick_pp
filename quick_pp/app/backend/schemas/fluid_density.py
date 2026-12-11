@@ -34,18 +34,26 @@ class FluidDensityConfig(BaseModel):
         default=None,
         ge=0.0,
         le=350000.0,
-        description="Mud-filtrate salinity (ppm NaCl). Overrides rmf_surface.",
+        description="Mud-filtrate salinity (ppm NaCl). Primary input when filtrate_primary='salinity'.",
+    )
+    filtrate_primary: Optional[Literal["rmf", "salinity"]] = Field(
+        default=None,
+        description=(
+            "Which WBM filtrate input defines the fallback/manual filtrate. 'rmf' derives salinity "
+            "from rmf_surface @ rmf_meas_temp_c; 'salinity' ignores rmf_surface and derives Rmf from "
+            "mud_salinity_ppm. None keeps the legacy behaviour (salinity drives density, Rmf drives resistivity)."
+        ),
     )
     rmf_surface: Optional[float] = Field(
         default=None,
         gt=0.0,
         description="Surface mud-filtrate resistivity (ohm.m) used to back-calculate salinity.",
     )
-    rmf_meas_temp_c: float = Field(
-        default=25.0,
+    rmf_meas_temp_c: Optional[float] = Field(
+        default=None,
         ge=0.0,
         le=200.0,
-        description="Temperature of the rmf_surface measurement (degC).",
+        description="Temperature of the rmf_surface measurement (degC). None falls back to the well header, then 25 degC.",
     )
     obm_filtrate_density: float = Field(
         default=0.82,
@@ -91,6 +99,23 @@ class FluidDensityConfig(BaseModel):
     )
     default_shr_oil: float = Field(
         default=0.15, ge=0.0, le=1.0, description="Tier 3 residual oil saturation."
+    )
+    shale_vsh_cutoff: float = Field(
+        default=0.50,
+        ge=0.1,
+        le=1.0,
+        description="Shale volume threshold above which RHO_FL is guarded to clay-bound/formation brine.",
+    )
+    rsh: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description="Optional shale resistivity (ohm.m) for Simandoux shaly-sand Sxo/Sw correction.",
+    )
+    min_sxo_wbm: Optional[float] = Field(
+        default=0.35,
+        ge=0.05,
+        le=0.95,
+        description="Physical lower bound on WBM flushed-zone water saturation (prevents unphysical RHO_FL drops from noisy Rxo/Rmf).",
     )
     temp_grad: float = Field(
         default=30.0, ge=5.0, le=100.0, description="Temperature gradient (degC/km)."

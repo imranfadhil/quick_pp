@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import secrets
 import threading
 import time
@@ -34,11 +35,18 @@ from quick_pp.app.backend.services.database import (
     dataframe_to_columnar,
     dataframe_to_records,
     filter_merged_dataframe,
+    get_project_poro_sat_basis,
     get_project_summary,
     invalidate_well_cache,
     reset_demo_project_state,
     resolve_db_well_name,
     write_shared_well_cache,
+)
+from quick_pp.app.backend.services.fluid_systems import (
+    SCF_STB_TO_SM3_SM3,
+    group_rows_by_system,
+    infer_hc_phase,
+    load_fluid_system_rows,
 )
 from quick_pp.app.backend.services.rock_typing import (
     _compute_fzi_data_sync,
@@ -46,6 +54,14 @@ from quick_pp.app.backend.services.rock_typing import (
 )
 from quick_pp.app.backend.utils.auth import is_demo_mode
 from quick_pp.app.backend.utils.db import get_db
+from quick_pp.basis import (
+    BasisContract,
+    basis_curve_names,
+    get_basis_contract,
+    native_saturation_basis,
+    parse_explicit_basis,
+    resolve_basis_cutoffs,
+)
 from quick_pp.conditioning import DEFAULT_NOISE_CAP_MULT, harmonize_nuclear_logs
 from quick_pp.config import Config
 from quick_pp.core_analysis import (
@@ -53,6 +69,7 @@ from quick_pp.core_analysis import (
     auto_cuddy_params,
     auto_j_params,
     auto_skelt_harrison_params,
+    bootstrap_j_band,
     calc_pseudo_j,
     cuddy_func,
     eval_multivariate_poroperm,
@@ -60,6 +77,7 @@ from quick_pp.core_analysis import (
     fit_poroperm_curve,
     fit_pseudo_j_params,
     inv_power_law_func,
+    j_fit_residual_by_group,
     leverett_j,
     skelt_harrison_func,
     sw_shf_cuddy,
@@ -69,7 +87,12 @@ from quick_pp.core_analysis import (
 )
 from quick_pp.database import models as db_models
 from quick_pp.database import objects as db_objects
-from quick_pp.fluid_type import estimate_fluid_properties
+from quick_pp.dst_calibration import build_net_mask, compare_tests
+from quick_pp.fluid_type import (
+    brine_density,
+    estimate_fluid_properties,
+    obm_filtrate_density,
+)
 from quick_pp.geostatistics import (
     CloudTransformModel,
     _stable_well_seed,
@@ -88,8 +111,7 @@ from quick_pp.lithology.sand_shale import SandShale
 from quick_pp.lithology.sand_silt_clay import SandSiltClay
 from quick_pp.lithology.thin_beds import ThinBeds
 from quick_pp.machine_learning.feature_engineering import (
-    coal_flagging,
-    refine_coal_mask,
+    coal_flagging_from_df,
 )
 from quick_pp.permeability import (
     choo_permeability,
@@ -120,7 +142,8 @@ from quick_pp.qaqc import (
     invaded_zone_hc_correction,
     neu_den_xplot_hc_correction,
     neu_den_xplot_hc_correction_angle,
-    reconstruct_badhole_rhob,
+    reconstruct_badhole_nd,
+    resolve_badhole_nphi_mask,
     stratigraphic_normalization,
     sxo_hc_correction,
 )
@@ -144,18 +167,25 @@ from quick_pp.rock_type import (
     train_and_validate_rock_type_classifier,
 )
 from quick_pp.saturation import (
+    SXO_TIER_OBM,
+    SXO_TIER_POUPON,
+    SXO_TIER_RXO,
     archie_saturation,
+    compute_bulk_volumes,
     compute_continuous_m,
     dual_water_saturation,
     estimate_b_waxman_smits,
-    estimate_m_star,
+    estimate_flushed_zone_saturation,
     estimate_qv,
     estimate_qvn,
     estimate_rw_temperature_salinity,
+    estimate_rwb,
+    estimate_swb,
     extract_fluid_contacts_and_limits,
     fit_swirr_correlation,
     indonesian_saturation,
     is_unit_a_continuous_m_model,
+    normalized_waxman_smits_saturation,
     optimize_fwl,
     simandoux_saturation,
     swe_from_swt,
@@ -197,6 +227,19 @@ MULTI_MINERAL_DEFAULT_INPUT_LOGS: Tuple[str, ...] = (
     "POTA",
     "THOR",
     "URAN",
+)
+
+# Multi-mineral stage-2 fluid outputs are renamed so they never overwrite the Saturation
+# step's curves of the same name.
+MULTI_MINERAL_FLUID_QC_RENAME: Dict[str, str] = {
+    "SWT": "SWT_MM",
+    "BVW": "BVW_MM",
+    "VWATER": "VWATER_MM",
+    "VOIL": "VOIL_MM",
+    "VGAS": "VGAS_MM",
+}
+MULTI_MINERAL_FLUID_QC_COLS: Tuple[str, ...] = tuple(
+    MULTI_MINERAL_FLUID_QC_RENAME.values()
 )
 
 router = APIRouter(
@@ -386,6 +429,20 @@ def _update_in_memory_well_cache(
                 _ephemeral_wells[project_id][well_name]["data"] = merged_mem
     except Exception:
         pass
+
+
+def _clean_perf_test_value(value: Any, is_text: bool) -> Any:
+    """Return a JSON-safe DST field value (None for missing/NaN)."""
+    if value is None:
+        return None
+    if is_text:
+        s = str(value).strip()
+        return s if s and s.lower() not in ("nan", "none") else None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) else None
 
 
 def _save_curves_to_well(
@@ -600,6 +657,235 @@ def _resolve_multi_mineral_input_logs(
     return logs, valid_mask
 
 
+def _multi_mineral_input_provenance(
+    df: pd.DataFrame,
+    requested: List[str],
+    input_logs: Dict[str, pd.Series],
+    use_hc_corrected: bool,
+    use_enhanced: bool,
+    bh_spliced_masks: Dict[str, pd.Series],
+    pef_barite_rows: int = 0,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Describe which physical curve backs each multi-mineral input and why.
+
+    Returns one entry per requested log (resolved column, source class, upstream
+    conditioning, badhole-spliced and barite-masked row counts) plus warnings for
+    silent fallbacks such as an HC-corrected curve that was requested but absent.
+    """
+    attrs = getattr(df, "attrs", {}) or {}
+    raw_ori = {str(c).upper() for c in attrs.get("raw_ori_inputs", [])}
+    normalized = {str(c).upper() for c in attrs.get("normalized_inputs", [])}
+    qc_weighted = {str(c).upper() for c in attrs.get("qc_weighted_inputs", [])}
+
+    provenance: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    for name in requested:
+        column = _resolve_log_column(
+            df, name, use_hc_corrected=use_hc_corrected, use_enhanced=use_enhanced
+        )
+        col_u = str(column or "").upper()
+        if not column:
+            source = "missing"
+        elif col_u.endswith("_ENH"):
+            source = "enhanced"
+        elif col_u.endswith("_HC"):
+            source = "hc_corrected"
+        elif col_u == name:
+            source = "raw"
+        else:
+            source = "alias"
+
+        conditioning: List[str] = []
+        if col_u in raw_ori:
+            conditioning.append("raw_ori")
+        if col_u in normalized:
+            conditioning.append("normalized")
+        if col_u in qc_weighted:
+            conditioning.append("env_corrected_or_qc_weighted")
+
+        spliced = bh_spliced_masks.get(name)
+        spliced_rows = int(spliced.sum()) if spliced is not None else 0
+        series = input_logs.get(name)
+        provenance.append(
+            {
+                "log": name,
+                "column": column,
+                "source": source,
+                "conditioning": conditioning,
+                "badhole_spliced_rows": spliced_rows,
+                "barite_masked_rows": int(pef_barite_rows) if name == "PEF" else 0,
+                "finite_rows": int(series.notna().sum()) if series is not None else 0,
+                "used": series is not None,
+            }
+        )
+
+        if name in _HC_LOG_ALIASES and use_hc_corrected:
+            if source == "enhanced":
+                warnings.append(
+                    f"{name}: enhanced curve {column} takes precedence, so the HC "
+                    f"correction ({_HC_LOG_ALIASES[name]}) is not applied to this input."
+                )
+            elif source != "hc_corrected":
+                warnings.append(
+                    f"{name}: HC correction requested but {_HC_LOG_ALIASES[name]} is not "
+                    f"available; using {column}."
+                )
+        if name in _ENHANCED_LOG_ALIASES and use_enhanced and source != "enhanced":
+            warnings.append(
+                f"{name}: enhanced curve {_ENHANCED_LOG_ALIASES[name]} is not available; "
+                f"using {column}."
+            )
+    return provenance, warnings
+
+
+def _multi_mineral_per_log_misfit(
+    out_df: pd.DataFrame, tool_sigma: Dict[str, float]
+) -> List[Dict[str, Any]]:
+    """Per-log misfit breakdown from the RESID_<LOG> normalized residual curves.
+
+    For each log: RMS and mean (bias) of the normalized residual in sigma units,
+    the share of the total sum of squared residuals, the sigma used, and the row count.
+    A large positive bias means the measured log reads higher than the model can
+    reconstruct (e.g. mineral endpoint too low, or unmodelled fluid effect).
+    """
+    rows: List[Dict[str, Any]] = []
+    total_ss = 0.0
+    for col in out_df.columns:
+        if not str(col).startswith("RESID_"):
+            continue
+        log = str(col)[len("RESID_") :]
+        r = pd.to_numeric(out_df[col], errors="coerce").dropna()
+        if r.empty:
+            continue
+        ss = float((r**2).sum())
+        total_ss += ss
+        rows.append(
+            {
+                "log": log,
+                "rms_sigma": round(float(np.sqrt((r**2).mean())), 3),
+                "bias_sigma": round(float(r.mean()), 3),
+                "sigma": tool_sigma.get(log),
+                "count": int(r.size),
+                "_ss": ss,
+            }
+        )
+    for row in rows:
+        row["share_pct"] = (
+            round(100.0 * row.pop("_ss") / total_ss, 1) if total_ss > 0 else 0.0
+        )
+    rows.sort(key=lambda x: x["share_pct"], reverse=True)
+    return rows
+
+
+def _multi_mineral_determinacy_warnings(
+    diagnostics: Dict[str, Any], minerals: List[str], has_rt: bool
+) -> List[str]:
+    """Warn when the selected minerals cannot be resolved by the selected log equations."""
+    n_eq = diagnostics.get("n_equations")
+    n_unk = diagnostics.get("n_unknowns")
+    logs = diagnostics.get("linear_logs") or []
+    if n_eq is None or n_unk is None:
+        return []
+    n_eq, n_unk = int(n_eq), int(n_unk)
+    out: List[str] = []
+    rt_note = (
+        " RT only partitions pore fluid in stage 2 and does not constrain minerals."
+        if has_rt
+        else ""
+    )
+    if n_eq < n_unk:
+        out.append(
+            f"Under-determined: {len(logs)} log equations ({', '.join(logs)}) + closure = "
+            f"{n_eq} < {n_unk} unknowns ({len(minerals)} minerals + porosity). Some volumes "
+            f"are set by bounds, not by the data. Add logs (e.g. PEF, DTC, POTA, THOR) or "
+            f"deselect {n_unk - n_eq} mineral(s).{rt_note}"
+        )
+    elif n_eq == n_unk:
+        out.append(
+            f"Exactly determined: {n_eq} equations for {n_unk} unknowns leaves no redundancy, "
+            f"so the χ² misfit stays near zero and cannot reveal a wrong mineral set.{rt_note}"
+        )
+    return out
+
+
+def _compute_coal_mask_with_diagnostics(
+    df: pd.DataFrame,
+    enable_coal_flagging: bool = False,
+    coal_rhob_max: float = 2.0,
+    coal_nphi_min: float = 0.30,
+    coal_window_size: int = 41,
+    coal_trend_factor: float = 0.05,
+    coal_buffer_pts: int = 1,
+    coal_bridge_gap: int = 2,
+    coal_adaptive_shoulder: bool = True,
+    coal_max_adaptive_pts: int = 2,
+    coal_exclude_washout: bool = True,
+    coal_washout_dcali: float = 1.5,
+    coal_drho_max: Optional[float] = 0.15,
+    coal_gr_max: Optional[float] = 85.0,
+    coal_rt_min: Optional[float] = 5.0,
+    coal_rt_contrast_min: float = 1.5,
+    coal_dtc_min: Optional[float] = 105.0,
+) -> Tuple[pd.Series, Dict[str, Any]]:
+    """Compute boolean mask and QC diagnostics for coal intervals using multi-log
+    density-neutron, GR/CGR, RT (absolute + thin-bed contrast), DTC/PEF, and
+    caliper/DRHO borehole-quality guards.
+    """
+    empty_diag: Dict[str, Any] = {
+        "candidates": 0,
+        "rejected_washout": 0,
+        "rejected_gr": 0,
+        "rejected_rt": 0,
+        "rescued_washout_coal": 0,
+        "base_count": 0,
+        "final_count": 0,
+        "guards_active": {
+            "washout": False,
+            "gr": False,
+            "rt": False,
+            "dtc": False,
+            "pef": False,
+        },
+    }
+    if not enable_coal_flagging:
+        return pd.Series(False, index=df.index, dtype=bool), empty_diag
+    nphi_col = _resolve_log_column(df, "NPHI", use_hc_corrected=False)
+    rhob_col = _resolve_log_column(df, "RHOB", use_hc_corrected=False)
+    if nphi_col is None or rhob_col is None:
+        return pd.Series(False, index=df.index, dtype=bool), empty_diag
+
+    # Prefer uranium-free CGR when available so U-bearing coals aren't falsely rejected
+    gr_col = _resolve_log_column(df, "CGR", use_hc_corrected=False)
+    if gr_col is None or not pd.to_numeric(df[gr_col], errors="coerce").notna().any():
+        gr_col = _resolve_log_column(df, "GR", use_hc_corrected=False)
+    rt_col = _resolve_log_column(df, "RT", use_hc_corrected=False)
+
+    return coal_flagging_from_df(
+        df,
+        rhob_threshold=float(coal_rhob_max),
+        nphi_threshold=float(coal_nphi_min),
+        window_size=max(int(coal_window_size), 3),
+        trend_factor=max(float(coal_trend_factor), 0.0),
+        include_extreme=True,
+        gr_max=float(coal_gr_max) if coal_gr_max is not None else None,
+        rt_min=float(coal_rt_min) if coal_rt_min is not None else None,
+        rt_contrast_min=max(float(coal_rt_contrast_min), 0.0),
+        dtc_min=float(coal_dtc_min) if coal_dtc_min is not None else None,
+        washout_dcali=float(coal_washout_dcali),
+        drho_max=float(coal_drho_max) if coal_drho_max is not None else None,
+        exclude_washout=bool(coal_exclude_washout),
+        buffer_pts=max(int(coal_buffer_pts), 0),
+        bridge_gap=max(int(coal_bridge_gap), 0),
+        adaptive_shoulder=bool(coal_adaptive_shoulder),
+        max_adaptive_pts=max(int(coal_max_adaptive_pts), 0),
+        rhob_shoulder_max=min(float(coal_rhob_max) + 0.35, 2.40),
+        nphi_col=nphi_col,
+        rhob_col=rhob_col,
+        gr_col=gr_col,
+        rt_col=rt_col,
+    )
+
+
 def _compute_coal_mask(
     df: pd.DataFrame,
     enable_coal_flagging: bool = False,
@@ -611,94 +897,37 @@ def _compute_coal_mask(
     coal_bridge_gap: int = 2,
     coal_adaptive_shoulder: bool = True,
     coal_max_adaptive_pts: int = 2,
-    coal_exclude_washout: bool = False,
-    coal_washout_dcali: float = 2.5,
-    coal_gr_max: Optional[float] = None,
+    coal_exclude_washout: bool = True,
+    coal_washout_dcali: float = 1.5,
+    coal_drho_max: Optional[float] = 0.15,
+    coal_gr_max: Optional[float] = 85.0,
+    coal_rt_min: Optional[float] = 5.0,
+    coal_rt_contrast_min: float = 1.5,
+    coal_dtc_min: Optional[float] = 105.0,
 ) -> pd.Series:
-    """Compute boolean mask for coal intervals using raw NPHI and RHOB logs, with
-    boundary buffering, gap bridging, adaptive shoulder recovery, and optional
-    caliper-washout / high-GR shale guards.
+    """Compute boolean mask for coal intervals using multi-log NPHI/RHOB, GR/CGR, RT,
+    DTC/PEF, and borehole-quality (DCALI/DRHO) guards with shoulder refinement.
     """
-    if not enable_coal_flagging:
-        return pd.Series(False, index=df.index, dtype=bool)
-    nphi_col = _resolve_log_column(df, "NPHI", use_hc_corrected=False)
-    rhob_col = _resolve_log_column(df, "RHOB", use_hc_corrected=False)
-    if nphi_col is None or rhob_col is None:
-        return pd.Series(False, index=df.index, dtype=bool)
-    nphi_raw = pd.to_numeric(df[nphi_col], errors="coerce")
-    rhob_raw = pd.to_numeric(df[rhob_col], errors="coerce")
-    valid = nphi_raw.notna() & rhob_raw.notna()
-    if not valid.any():
-        return pd.Series(False, index=df.index, dtype=bool)
-
-    tf = max(float(coal_trend_factor), 0.0)
-    win = max(int(coal_window_size), 3)
-    buf = max(int(coal_buffer_pts), 0)
-    gap = max(int(coal_bridge_gap), 0)
-    adaptive = bool(coal_adaptive_shoulder)
-    max_adapt = max(int(coal_max_adaptive_pts), 0)
-
-    if tf > 1e-6:
-        flagged = coal_flagging(
-            nphi_raw,
-            rhob_raw,
-            rhob_threshold=float(coal_rhob_max),
-            nphi_threshold=float(coal_nphi_min),
-            window_size=win,
-            trend_factor=tf,
-        )
-        # Also include unequivocal thick coal beds that may exceed the rolling window width
-        extreme_coal = (rhob_raw < min(float(coal_rhob_max) - 0.12, 1.85)) & (
-            nphi_raw > max(float(coal_nphi_min) + 0.05, 0.38)
-        )
-        base_mask = ((flagged >= 0.5) | extreme_coal).fillna(False).to_numpy(dtype=bool)
-    else:
-        base_mask = (
-            ((rhob_raw < float(coal_rhob_max)) & (nphi_raw > float(coal_nphi_min)))
-            .fillna(False)
-            .to_numpy(dtype=bool)
-        )
-
-    # Guard against washed-out shales being misclassified as coal seams
-    if coal_exclude_washout and base_mask.any():
-        dcali_s: Optional[pd.Series] = None
-        if "DCALI" in df.columns:
-            dcali_s = pd.to_numeric(df["DCALI"], errors="coerce")
-        elif "CALI" in df.columns and "BS" in df.columns:
-            dcali_s = pd.to_numeric(df["CALI"], errors="coerce") - pd.to_numeric(
-                df["BS"], errors="coerce"
-            )
-        if dcali_s is not None and dcali_s.notna().any():
-            washout_excl = (
-                (dcali_s >= float(coal_washout_dcali))
-                .fillna(False)
-                .to_numpy(dtype=bool)
-            )
-            base_mask = base_mask & (~washout_excl)
-
-    if coal_gr_max is not None and base_mask.any():
-        gr_col = _resolve_log_column(df, "GR", use_hc_corrected=False)
-        if gr_col is not None:
-            gr_raw = pd.to_numeric(df[gr_col], errors="coerce")
-            high_gr_excl = (
-                (gr_raw > float(coal_gr_max)).fillna(False).to_numpy(dtype=bool)
-            )
-            base_mask = base_mask & (~high_gr_excl)
-
-    if buf > 0 or gap > 0 or adaptive:
-        refined = refine_coal_mask(
-            base_mask,
-            rhob=rhob_raw.to_numpy(dtype=float),
-            nphi=nphi_raw.to_numpy(dtype=float),
-            buffer_pts=buf,
-            bridge_gap=gap,
-            adaptive_shoulder=adaptive,
-            max_adaptive_pts=max_adapt,
-            rhob_shoulder_max=min(float(coal_rhob_max) + 0.35, 2.40),
-        )
-        return pd.Series(refined, index=df.index, dtype=bool)
-
-    return pd.Series(base_mask, index=df.index, dtype=bool)
+    mask, _ = _compute_coal_mask_with_diagnostics(
+        df,
+        enable_coal_flagging=enable_coal_flagging,
+        coal_rhob_max=coal_rhob_max,
+        coal_nphi_min=coal_nphi_min,
+        coal_window_size=coal_window_size,
+        coal_trend_factor=coal_trend_factor,
+        coal_buffer_pts=coal_buffer_pts,
+        coal_bridge_gap=coal_bridge_gap,
+        coal_adaptive_shoulder=coal_adaptive_shoulder,
+        coal_max_adaptive_pts=coal_max_adaptive_pts,
+        coal_exclude_washout=coal_exclude_washout,
+        coal_washout_dcali=coal_washout_dcali,
+        coal_drho_max=coal_drho_max,
+        coal_gr_max=coal_gr_max,
+        coal_rt_min=coal_rt_min,
+        coal_rt_contrast_min=coal_rt_contrast_min,
+        coal_dtc_min=coal_dtc_min,
+    )
+    return mask
 
 
 def _resolve_fluid_zone_array(
@@ -706,36 +935,66 @@ def _resolve_fluid_zone_array(
     depth: pd.Series,
     contacts: Optional[List[Dict[str, Any]]] = None,
 ) -> np.ndarray:
-    """Classify each depth sample as 'GAS', 'OIL', or 'WATER' from fluid contacts.
+    """Classify each depth sample as 'GAS', 'OIL', 'WATER', or '' (unconstrained) from fluid contacts.
 
-    Contacts are interpreted as TVDSS depths and mapped onto the sample depths via
-    the well's TVDSS curve when available, otherwise the depths are used directly.
-    Samples above the shallowest hydrocarbon contact are gas, samples between the
-    gas and water contacts are oil, and samples below the deepest water contact are
-    water. When no usable contacts exist every sample is left unclassified ('').
+    Matches contacts by ``contact_type``, ``type``, or ``name`` (handling
+    prefixed/compound labels such as ``"[B1 - S2] GOC"`` or ``"[B1 - S2] FWL"``).
+    Uses ``contact["tvdss"]`` against the well's ``TVDSS`` curve when both are
+    available (normalizing negative-down sign conventions), and otherwise
+    compares ``contact["depth"]`` (MD) against ``depth`` (MD) so MD and TVDSS
+    are never mixed. Supports zone-scoped contacts when ``ZONES`` is present.
+
+    Petrophysical distinction between ``FWL`` and ``OWC``/``GWC``:
+      * Explicit ``OWC`` / ``GWC`` acts as a hard hydrocarbon/water boundary.
+      * ``FWL`` ($P_c = 0$) guarantees ``WATER`` strictly below ``FWL``, but does
+        NOT force ``OIL`` above ``FWL`` when ``OWC`` is unidentifiable — poor/silty
+        sands above ``FWL`` can still be 100% wet due to capillary entry pressure.
+      * Proved limits (``WUT``, ``ODT``, ``GDT``, ``OUT``, ``GUT``) constrain known
+        ``WATER`` (``>= WUT``) and proved ``OIL``/``GAS`` intervals while leaving
+        unproved gaps unconstrained (``""``) so log curves decide.
     """
+    import re
+
     n = len(df)
     zone = np.full(n, "", dtype=object)
     if not contacts:
         return zone
 
-    def _contact_depth(name: str) -> Optional[float]:
-        for c in contacts:
-            c_name = str(c.get("name") or c.get("type") or "").strip().upper()
-            if c_name == name and c.get("depth") is not None:
-                try:
-                    return float(c["depth"])
-                except (TypeError, ValueError):
-                    return None
-        return None
+    def _classify_kinds(c: Dict[str, Any]) -> List[str]:
+        raw = " ".join(
+            str(c.get(k) or "") for k in ("contact_type", "type", "name")
+        ).upper()
+        kinds: List[str] = []
+        for token in ("GOC", "GWC", "OWC", "FWL", "WUT", "ODT", "GDT", "OUT", "GUT"):
+            if re.search(rf"(?<![A-Z0-9]){token}(?![A-Z0-9])", raw):
+                kinds.append(token)
+        if not kinds:
+            if "GAS-OIL" in raw or "GAS/OIL" in raw:
+                kinds.append("GOC")
+            elif "GAS-WATER" in raw or "GAS/WATER" in raw:
+                kinds.append("GWC")
+            elif "OIL-WATER" in raw or "OIL/WATER" in raw:
+                kinds.append("OWC")
+            elif "FREE WATER" in raw:
+                kinds.append("FWL")
+            elif "WATER UP TO" in raw:
+                kinds.append("WUT")
+            elif "OIL DOWN TO" in raw:
+                kinds.append("ODT")
+            elif "GAS DOWN TO" in raw:
+                kinds.append("GDT")
+        return kinds
 
-    goc = _contact_depth("GOC")
-    owc = _contact_depth("OWC")
-    gwc = _contact_depth("GWC")
-    fwl = _contact_depth("FWL")
-    if goc is None and owc is None and gwc is None and fwl is None:
-        return zone
+    def _safe_float(val: Any) -> Optional[float]:
+        if val is None:
+            return None
+        try:
+            f = float(val)
+            return f if np.isfinite(f) else None
+        except (TypeError, ValueError):
+            return None
 
+    md_arr = pd.to_numeric(depth, errors="coerce").to_numpy(dtype=float)
     tvdss_col = next(
         (
             c
@@ -744,34 +1003,144 @@ def _resolve_fluid_zone_array(
         ),
         None,
     )
-    if tvdss_col is not None:
-        ref = pd.to_numeric(df[tvdss_col], errors="coerce")
-        ref = ref.where(ref.notna(), depth)
+    tvdss_arr = (
+        pd.to_numeric(df[tvdss_col], errors="coerce").to_numpy(dtype=float)
+        if tvdss_col is not None
+        else None
+    )
+    tvdss_is_neg = False
+    if tvdss_arr is not None:
+        fin_tvd = tvdss_arr[np.isfinite(tvdss_arr)]
+        if fin_tvd.size > 0 and float((fin_tvd < 0).mean()) > 0.8:
+            tvdss_is_neg = True
+
+    def _pick_contact_ref(
+        subset: List[Dict[str, Any]], target_kind: str
+    ) -> Optional[Tuple[np.ndarray, float]]:
+        for c in subset:
+            if target_kind not in _classify_kinds(c):
+                continue
+            c_tvdss = _safe_float(c.get("tvdss"))
+            c_md = _safe_float(c.get("depth"))
+            if (
+                c_tvdss is not None
+                and tvdss_arr is not None
+                and np.isfinite(tvdss_arr).any()
+            ):
+                if tvdss_is_neg and c_tvdss > 0:
+                    return np.abs(tvdss_arr), abs(c_tvdss)
+                if (not tvdss_is_neg) and c_tvdss < 0:
+                    return np.abs(tvdss_arr), abs(c_tvdss)
+                ref_cmp = np.abs(tvdss_arr) if tvdss_is_neg else tvdss_arr
+                val_cmp = abs(c_tvdss) if tvdss_is_neg else c_tvdss
+                return ref_cmp, val_cmp
+            if c_md is not None:
+                return md_arr, c_md
+        return None
+
+    def _apply_contacts_to_mask(mask: np.ndarray, subset: List[Dict[str, Any]]) -> None:
+        if not mask.any() or not subset:
+            return
+        goc = _pick_contact_ref(subset, "GOC")
+        owc = _pick_contact_ref(subset, "OWC")
+        gwc = _pick_contact_ref(subset, "GWC")
+        fwl = _pick_contact_ref(subset, "FWL")
+        wut = _pick_contact_ref(subset, "WUT")
+        odt = _pick_contact_ref(subset, "ODT")
+        gdt = _pick_contact_ref(subset, "GDT")
+
+        gas_base = goc if goc is not None else gwc
+        explicit_hc_water = owc if owc is not None else gwc
+
+        if (
+            gas_base is None
+            and explicit_hc_water is None
+            and fwl is None
+            and wut is None
+            and odt is None
+            and gdt is None
+        ):
+            return
+
+        with np.errstate(invalid="ignore"):
+            # 1. Proved hydrocarbon intervals & explicit contacts
+            if gas_base is not None:
+                g_ref, g_val = gas_base
+                zone[mask & (g_ref < g_val)] = "GAS"
+            elif gdt is not None:
+                gdt_ref, gdt_val = gdt
+                zone[mask & (gdt_ref <= gdt_val)] = "GAS"
+
+            if explicit_hc_water is not None:
+                w_ref, w_val = explicit_hc_water
+                if gas_base is not None:
+                    g_ref, g_val = gas_base
+                    if gwc is None:  # 3-phase: oil leg between GOC and OWC
+                        zone[mask & (g_ref >= g_val) & (w_ref <= w_val)] = "OIL"
+                else:
+                    zone[mask & (w_ref <= w_val)] = "OIL"
+                zone[mask & (w_ref > w_val)] = "WATER"
+            else:
+                # No explicit log OWC/GWC: FWL does NOT equate to OWC!
+                # Only mark proved oil down to ODT (if provided); leave unproved interval
+                # between ODT and min(WUT, FWL) unconstrained ("") so logs decide.
+                if odt is not None:
+                    o_ref, o_val = odt
+                    if gas_base is not None:
+                        g_ref, g_val = gas_base
+                        zone[mask & (g_ref >= g_val) & (o_ref <= o_val)] = "OIL"
+                    elif gdt is not None:
+                        gdt_ref, gdt_val = gdt
+                        zone[mask & (gdt_ref > gdt_val) & (o_ref <= o_val)] = "OIL"
+                    else:
+                        zone[mask & (o_ref <= o_val)] = "OIL"
+
+                # Below FWL (Pc = 0) is strictly WATER
+                if fwl is not None:
+                    f_ref, f_val = fwl
+                    zone[mask & (f_ref > f_val)] = "WATER"
+
+            # 2. Proved WUT always marks WATER at and below WUT (even if WUT < FWL in poor sand)
+            if wut is not None:
+                wut_ref, wut_val = wut
+                zone[mask & (wut_ref >= wut_val)] = "WATER"
+
+    zones_col = next(
+        (c for c in ("ZONES", "ZONE") if c in df.columns),
+        None,
+    )
+    has_scoped_contacts = any(str(c.get("zone") or "").strip() for c in contacts)
+    if zones_col is not None and has_scoped_contacts:
+        zone_vals = (
+            df[zones_col].fillna("").astype(str).str.strip().str.upper().to_numpy()
+        )
+        unscoped = [c for c in contacts if not str(c.get("zone") or "").strip()]
+        # Apply global/unscoped contacts as baseline, or all contacts if no unscoped exist
+        _apply_contacts_to_mask(
+            np.ones(n, dtype=bool), unscoped if unscoped else contacts
+        )
+        # Override with zone-specific contacts where zone matches
+        by_zone: Dict[str, List[Dict[str, Any]]] = {}
+        for c in contacts:
+            cz = str(c.get("zone") or "").strip().upper()
+            if cz:
+                by_zone.setdefault(cz, []).append(c)
+        for cz, subset in by_zone.items():
+            z_mask = zone_vals == cz
+            if z_mask.any():
+                _apply_contacts_to_mask(z_mask, subset)
     else:
-        ref = depth
-    ref_arr = ref.to_numpy(dtype=float)
+        _apply_contacts_to_mask(np.ones(n, dtype=bool), contacts)
 
-    gas_base = goc if goc is not None else gwc
-    water_top = owc if owc is not None else gwc
-    if water_top is None:
-        water_top = fwl
-
-    with np.errstate(invalid="ignore"):
-        if gas_base is not None:
-            zone = np.where(ref_arr < gas_base, "GAS", zone)
-        if water_top is not None:
-            zone = np.where(ref_arr > water_top, "WATER", zone)
-        if gas_base is not None and water_top is not None:
-            zone = np.where((ref_arr >= gas_base) & (ref_arr <= water_top), "OIL", zone)
-        elif gas_base is None and water_top is not None:
-            zone = np.where(ref_arr <= water_top, "OIL", zone)
     return zone
 
 
 def _load_well_hole_sections(project_id: int, well_name: str) -> List[Dict[str, Any]]:
-    """Load hole sections (mud program intervals) for a well from ephemeral config or DB."""
-    if _isolated_evaluation.get() is not None:
-        return []
+    """Load hole sections (mud program intervals) for a well from ephemeral config or DB.
+
+    Note: Safe during isolated read-only evaluations (e.g. porosity comparison) because
+    this function never mutates cached or persisted well state.
+    """
     eph = _ephemeral_well_configs.get(
         (project_id, well_name)
     ) or _ephemeral_well_configs.get(
@@ -789,6 +1158,175 @@ def _load_well_hole_sections(project_id: int, well_name: str) -> List[Dict[str, 
     except Exception:
         pass
     return []
+
+
+def _resolve_flushed_zone_inputs(
+    project_id: int,
+    well_name: str,
+    df: pd.DataFrame,
+    depth: pd.Series,
+    temp_arr: np.ndarray,
+    rxo_curve: Optional[str] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[str]]:
+    """Resolve shallow resistivity (Rxo), downhole Rmf, OBM mask, and badhole flag per depth."""
+    from quick_pp.environment import arps_resistivity, rw_from_salinity
+
+    n = len(df)
+    nan_arr = np.full(n, np.nan, dtype=float)
+    d_arr = pd.to_numeric(depth, errors="coerce").to_numpy(dtype=float)
+
+    def _pick_curve(name: str) -> Optional[np.ndarray]:
+        col = name if name in df.columns else None
+        if col is None:
+            upper = name.upper()
+            col = next((c for c in df.columns if str(c).upper() == upper), None)
+        if col is None:
+            return None
+        vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+        return vals if np.isfinite(vals).any() else None
+
+    # 1. Shallow resistivity (Rxo)
+    rxo_arr = nan_arr.copy()
+    selected_rxo: Optional[str] = None
+    rxo_req = (rxo_curve or "").strip().upper()
+    if rxo_req == "NONE":
+        selected_rxo = None
+    elif rxo_req and rxo_req != "AUTO":
+        cand = _pick_curve(rxo_curve or "")
+        if cand is not None:
+            rxo_arr = cand
+            selected_rxo = rxo_curve
+    else:
+        for cand_name in (
+            "RXO",
+            "RXOZ",
+            "MSFL",
+            "RXO_EST",
+            "RMLL",
+            "MLL",
+            "MCFL",
+            "RS",
+            "RSHAL",
+            "RSHA",
+            "LLS",
+            "SFL",
+            "RLA1",
+        ):
+            cand = _pick_curve(cand_name)
+            if cand is not None and np.any(np.isfinite(cand) & (cand > 0)):
+                rxo_arr = cand
+                selected_rxo = cand_name
+                break
+
+    # 2. Well header fallback (mud_type, rmf, rmf_temp, mud_filtrate_salinity)
+    well_header: Dict[str, Any] = {}
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            db_wn = resolve_db_well_name(project_id, well_name)
+            if db_wn in set(proj.get_well_names()):
+                well_obj = proj.get_well(db_wn)
+                if well_obj._orm_well and isinstance(
+                    well_obj._orm_well.header_data, dict
+                ):
+                    well_header = dict(well_obj._orm_well.header_data)
+    except Exception:
+        well_header = {}
+    eph_hdr = _ephemeral_well_headers.get((project_id, well_name))
+    if eph_hdr:
+        well_header = {**well_header, **eph_hdr}
+
+    default_mud = str(well_header.get("mud_type") or "WBM").strip().upper()
+    if default_mud not in ("WBM", "OBM", "SBM"):
+        default_mud = "WBM"
+
+    def _opt_float(val: Any) -> Optional[float]:
+        if val is None:
+            return None
+        try:
+            f = float(val)
+            return f if np.isfinite(f) else None
+        except (TypeError, ValueError):
+            return None
+
+    hdr_rmf = _opt_float(well_header.get("rmf"))
+    hdr_rmf_t = _opt_float(well_header.get("rmf_temp")) or 25.0
+    hdr_sal = _opt_float(well_header.get("mud_filtrate_salinity"))
+
+    sec_mud_types = np.full(n, default_mud, dtype=object)
+    sec_rmf = np.full(
+        n, hdr_rmf if (hdr_rmf is not None and hdr_rmf > 0) else np.nan, dtype=float
+    )
+    sec_rmf_t = np.full(n, hdr_rmf_t, dtype=float)
+    sec_sal = np.full(n, hdr_sal if hdr_sal is not None else np.nan, dtype=float)
+
+    hole_sections = _load_well_hole_sections(project_id, well_name)
+    for sec in hole_sections or []:
+        t_v = _opt_float(sec.get("top"))
+        b_v = _opt_float(sec.get("bottom"))
+        if t_v is None or b_v is None:
+            continue
+        if b_v < t_v:
+            t_v, b_v = b_v, t_v
+        sel = np.isfinite(d_arr) & (d_arr >= t_v) & (d_arr <= b_v)
+        if not sel.any():
+            continue
+        s_mt = str(sec.get("mud_type") or default_mud).strip().upper()
+        if s_mt in ("WBM", "OBM", "SBM"):
+            sec_mud_types[sel] = s_mt
+        s_rmf = _opt_float(sec.get("rmf"))
+        s_sal = _opt_float(sec.get("mud_salinity"))
+        s_rmft = _opt_float(sec.get("rmf_temp"))
+        if s_rmf is not None and s_rmf > 0:
+            sec_rmf[sel] = s_rmf
+            if s_sal is None:
+                sec_sal[sel] = np.nan
+        elif s_sal is not None:
+            sec_sal[sel] = s_sal
+            sec_rmf[sel] = np.nan
+        if s_rmft is not None:
+            sec_rmf_t[sel] = s_rmft
+
+    is_obm_arr = np.isin(sec_mud_types, ["OBM", "SBM"])
+
+    # 3. Downhole Rmf for WBM samples: Arps(surface Rmf) > rw_from_salinity(mud_salinity) > ENV_RMF
+    rmf_downhole = np.full(n, np.nan, dtype=float)
+    has_surf_rmf = (~is_obm_arr) & np.isfinite(sec_rmf) & (sec_rmf > 0)
+    if has_surf_rmf.any():
+        rmf_downhole[has_surf_rmf] = np.asarray(
+            arps_resistivity(
+                sec_rmf[has_surf_rmf],
+                sec_rmf_t[has_surf_rmf],
+                temp_arr[has_surf_rmf],
+            ),
+            dtype=float,
+        ).ravel()
+    need_sal_rmf = (
+        (~is_obm_arr)
+        & (~np.isfinite(rmf_downhole))
+        & np.isfinite(sec_sal)
+        & (sec_sal > 0)
+    )
+    if need_sal_rmf.any():
+        rmf_downhole[need_sal_rmf] = np.asarray(
+            rw_from_salinity(temp_arr[need_sal_rmf], sec_sal[need_sal_rmf]),
+            dtype=float,
+        ).ravel()
+    env_rmf = _pick_curve("ENV_RMF")
+    if env_rmf is not None:
+        use_env = (
+            (~is_obm_arr)
+            & (~np.isfinite(rmf_downhole))
+            & np.isfinite(env_rmf)
+            & (env_rmf > 0)
+        )
+        if use_env.any():
+            rmf_downhole[use_env] = env_rmf[use_env]
+
+    badhole_arr = _resolve_badhole_mask(df, auto_detect_if_missing=False).to_numpy(
+        dtype=bool
+    )
+    return rxo_arr, rmf_downhole, is_obm_arr, badhole_arr, selected_rxo
 
 
 def _load_well_mud_gas_peaks(project_id: int, well_name: str) -> List[Dict[str, Any]]:
@@ -906,6 +1444,104 @@ def _synthesize_bitsize_series(
     return pd.Series(bs_arr, index=depths.index, dtype=float)
 
 
+def _normalize_depth_unit(raw: Any) -> Optional[str]:
+    """Normalize a depth unit string to ``'ft'``, ``'m'``, or ``None``."""
+    if raw is None:
+        return None
+    u = str(raw).strip().lower().rstrip(".")
+    if u in ("ft", "f", "feet", "foot"):
+        return "ft"
+    if u in ("m", "meter", "metre", "meters", "metres"):
+        return "m"
+    return None
+
+
+def _load_well_depth_and_curve_units(
+    project_id: int, well_name: str
+) -> Tuple[Optional[str], Dict[str, str]]:
+    """Resolve well depth unit (``'m'``/``'ft'``/``None``) and upper-cased curve units."""
+    depth_unit: Optional[str] = None
+    curve_units: Dict[str, str] = {}
+    if _isolated_evaluation.get() is None:
+        try:
+            with get_db() as session:
+                proj = db_objects.Project.load(session, project_id=project_id)
+                db_wname = resolve_db_well_name(project_id, well_name)
+                if db_wname in set(proj.get_well_names()):
+                    well_obj = proj.get_well(db_wname)
+                    orm = getattr(well_obj, "_orm_well", None)
+                    if orm is not None:
+                        depth_unit = _normalize_depth_unit(orm.depth_uom)
+                        if isinstance(orm.header_data, dict):
+                            ovr = orm.header_data.get("header_overrides")
+                            if isinstance(ovr, dict):
+                                depth_unit = (
+                                    _normalize_depth_unit(
+                                        ovr.get("depth_unit") or ovr.get("datum_unit")
+                                    )
+                                    or depth_unit
+                                )
+                            if depth_unit is None:
+                                meta = extract_las_metadata(
+                                    dict(orm.header_data), fallback_well_name=well_name
+                                )
+                                depth_unit = _normalize_depth_unit(
+                                    meta.get("depth_unit") or meta.get("datum_unit")
+                                )
+                        curve_units = {
+                            str(c.mnemonic).upper(): str(c.unit or "").strip()
+                            for c in (getattr(orm, "curves", None) or [])
+                            if getattr(c, "unit", None)
+                        }
+        except Exception as exc:
+            logger.debug(
+                f"[depth_unit] could not load depth/curve units for {well_name}: {exc}"
+            )
+    eph_hdr = _ephemeral_well_headers.get(
+        (project_id, well_name)
+    ) or _ephemeral_well_headers.get(
+        (project_id, resolve_db_well_name(project_id, well_name))
+    )
+    if isinstance(eph_hdr, dict):
+        depth_unit = (
+            _normalize_depth_unit(
+                eph_hdr.get("depth_unit")
+                or eph_hdr.get("depth_uom")
+                or eph_hdr.get("datum_unit")
+            )
+            or depth_unit
+        )
+        if isinstance(eph_hdr.get("curve_units"), dict):
+            for k, v in eph_hdr["curve_units"].items():
+                if v:
+                    curve_units[str(k).upper()] = str(v).strip()
+    return depth_unit, curve_units
+
+
+def _tvd_array_to_meters(
+    tvd: np.ndarray,
+    *,
+    tvd_unit: Optional[str] = None,
+    well_depth_unit: Optional[str] = None,
+    is_subsea: bool = False,
+) -> Tuple[np.ndarray, str]:
+    """Convert a TVD/TVDSS array to positive-down meters for P-T fluid modeling.
+
+    Returns ``(tvd_meters, resolved_source_unit)`` where ``resolved_source_unit``
+    is ``'ft'`` or ``'m'``.
+    """
+    arr = np.asarray(tvd, dtype=float).copy()
+    finite = arr[np.isfinite(arr)]
+    if is_subsea and finite.size > 0 and float((finite < 0).mean()) > 0.8:
+        arr = np.abs(arr)
+    eff_unit = (
+        _normalize_depth_unit(tvd_unit) or _normalize_depth_unit(well_depth_unit) or "m"
+    )
+    if eff_unit == "ft":
+        arr = arr * 0.3048
+    return arr, eff_unit
+
+
 def _compute_continuous_rho_fluid(
     df: pd.DataFrame,
     depth: pd.Series,
@@ -916,6 +1552,7 @@ def _compute_continuous_rho_fluid(
     contacts: Optional[List[Dict[str, Any]]] = None,
     badhole_mask: Optional[pd.Series] = None,
     hole_sections: Optional[List[Dict[str, Any]]] = None,
+    vshale: Optional[np.ndarray] = None,
 ) -> Dict[str, np.ndarray]:
     """Run the continuous RHO_FL engine for the valid samples of a well.
 
@@ -923,12 +1560,16 @@ def _compute_continuous_rho_fluid(
     ``RHO_MF``, ``SXO_EST``, and ``RHO_FL_TIER``. ``PHID`` falls back to the
     static density porosity when the engine cannot produce a finite value.
     """
-    from quick_pp.fluid_type import estimate_fluid_properties
+    from quick_pp.fluid_type import (
+        estimate_fluid_properties,
+    )
+    from quick_pp.porosity import RHO_FL_TIER_ZONAL
     from quick_pp.saturation import estimate_rw_temperature_salinity
 
     n = len(rhob_v)
     header = well_header or {}
     mud_type = str(cfg.mud_type).upper()
+    force_tier = RHO_FL_TIER_ZONAL if str(cfg.mode).lower() == "zonal_coupled" else None
 
     # Depth reference for the P-T profile: prefer TVDSS/TVD, else measured depth.
     tvd_col = next(
@@ -939,11 +1580,36 @@ def _compute_continuous_rho_fluid(
         ),
         None,
     )
+    header_curve_units = (
+        {
+            str(k).upper(): str(v).strip()
+            for k, v in header.get("curve_units", {}).items()
+            if v
+        }
+        if isinstance(header.get("curve_units"), dict)
+        else {}
+    )
+    well_depth_unit = _normalize_depth_unit(
+        header.get("depth_unit") or header.get("depth_uom") or header.get("datum_unit")
+    )
+    depth_m, _ = _tvd_array_to_meters(
+        depth.to_numpy(dtype=float),
+        tvd_unit=header_curve_units.get("DEPTH") or header_curve_units.get("DEPT"),
+        well_depth_unit=well_depth_unit,
+        is_subsea=False,
+    )
     if tvd_col is not None:
-        tvd_v = pd.to_numeric(df[tvd_col], errors="coerce").to_numpy(dtype=float)
-        tvd_v = np.where(np.isfinite(tvd_v), tvd_v, depth.to_numpy(dtype=float))
+        tvd_raw = pd.to_numeric(df[tvd_col], errors="coerce").to_numpy(dtype=float)
+        tvd_col_up = str(tvd_col).upper()
+        tvd_col_m, _ = _tvd_array_to_meters(
+            tvd_raw,
+            tvd_unit=header_curve_units.get(tvd_col_up),
+            well_depth_unit=well_depth_unit,
+            is_subsea=tvd_col_up in ("TVDSS", "TVD_SS", "DEPT_TVDSS", "DEPTH_TVDSS"),
+        )
+        tvd_m = np.where(np.isfinite(tvd_col_m), tvd_col_m, depth_m)
     else:
-        tvd_v = depth.to_numpy(dtype=float)
+        tvd_m = depth_m
 
     temp_curve = None
     pres_curve = None
@@ -959,7 +1625,7 @@ def _compute_continuous_rho_fluid(
             break
 
     fluids = estimate_fluid_properties(
-        tvd=tvd_v,
+        tvd=tvd_m,
         temp_grad=cfg.temp_grad,
         surf_temp=cfg.surf_temp,
         pres_grad=cfg.pres_grad,
@@ -973,9 +1639,12 @@ def _compute_continuous_rho_fluid(
     )
     temp_arr = np.asarray(fluids["TEMP_FL"], dtype=float)
     pres_arr = np.asarray(fluids["PRES_FL"], dtype=float)
+    rho_w_profile = np.asarray(fluids["RHO_W"], dtype=float)
 
-    # Apparent hydrocarbon density: blend oil/gas apparent densities using the
-    # OIL_FLAG/GAS_FLAG (or VOIL/VGAS) weights when present, else default to oil.
+    fluid_zone = _resolve_fluid_zone_array(df, depth, contacts)
+
+    # Apparent hydrocarbon density: honour explicit fluid_zone contacts (GAS/OIL)
+    # first, falling back to OIL_FLAG/GAS_FLAG (or VOIL/VGAS) weights, else oil.
     def _weight(name: str) -> Optional[np.ndarray]:
         col = next((c for c in df.columns if str(c).upper() == name), None)
         if col is None:
@@ -1000,10 +1669,34 @@ def _compute_continuous_rho_fluid(
         gas_frac = np.divide(
             gas_w, total_w, out=np.zeros_like(gas_w), where=total_w > 0
         )
-    rho_h_app = oil_frac * np.asarray(
-        fluids["RHO_O_APP"], dtype=float
-    ) + gas_frac * np.asarray(fluids["RHO_G_APP"], dtype=float)
+    rho_o_app_arr = np.asarray(fluids["RHO_O_APP"], dtype=float)
+    rho_g_app_arr = np.asarray(fluids["RHO_G_APP"], dtype=float)
+    rho_h_from_flags = oil_frac * rho_o_app_arr + gas_frac * rho_g_app_arr
+    rho_h_app = np.where(
+        fluid_zone == "GAS",
+        rho_g_app_arr,
+        np.where(fluid_zone == "OIL", rho_o_app_arr, rho_h_from_flags),
+    )
     rho_h_app = np.where(np.isfinite(rho_h_app), rho_h_app, 0.75)
+
+    # Resolve shale volume for shale guard / Simandoux shaly-sand conductivity
+    vsh_arr: Optional[np.ndarray] = None
+    if vshale is not None:
+        vsh_cand = np.asarray(vshale, dtype=float).ravel()
+        if vsh_cand.size == n and np.isfinite(vsh_cand).any():
+            vsh_arr = np.clip(np.where(np.isfinite(vsh_cand), vsh_cand, 0.0), 0.0, 1.0)
+    if vsh_arr is None:
+        for col_cand in ("VCLAY", "VSHALE", "VSH"):
+            c_match = next((c for c in df.columns if str(c).upper() == col_cand), None)
+            if c_match is not None:
+                v_vals = pd.to_numeric(df[c_match], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                if np.isfinite(v_vals).any():
+                    vsh_arr = np.clip(
+                        np.where(np.isfinite(v_vals), v_vals, 0.0), 0.0, 1.0
+                    )
+                    break
 
     # Mud-filtrate salinity: explicit config > well header > surface Rmf.
     salinity_ppm = cfg.mud_salinity_ppm
@@ -1022,13 +1715,30 @@ def _compute_continuous_rho_fluid(
                 rmf_surface = float(hdr_rmf)
             except (TypeError, ValueError):
                 rmf_surface = None
+    # Rmf measurement temperature: explicit config > well header > 25 degC
+    # (same precedence as salinity and Rmf, so a manual edit is never ignored).
     rmf_temp_c = cfg.rmf_meas_temp_c
-    hdr_rmf_temp = header.get("rmf_temp")
-    if hdr_rmf_temp is not None:
-        try:
-            rmf_temp_c = float(hdr_rmf_temp)
-        except (TypeError, ValueError):
-            rmf_temp_c = cfg.rmf_meas_temp_c
+    if rmf_temp_c is None:
+        rmf_temp_c = 25.0
+        hdr_rmf_temp = header.get("rmf_temp")
+        if hdr_rmf_temp is not None:
+            try:
+                rmf_temp_c = float(hdr_rmf_temp)
+            except (TypeError, ValueError):
+                rmf_temp_c = 25.0
+
+    # Single primary WBM filtrate input so density (salinity) and resistivity (Rmf)
+    # describe the same filtrate.
+    if cfg.filtrate_primary == "rmf" and rmf_surface is not None and rmf_surface > 0:
+        from quick_pp.porosity import salinity_from_rmf as _sal_from_rmf
+
+        salinity_ppm = float(_sal_from_rmf(float(rmf_surface), float(rmf_temp_c)))
+    elif (
+        cfg.filtrate_primary == "salinity"
+        and salinity_ppm is not None
+        and np.isfinite(salinity_ppm)
+    ):
+        rmf_surface = None
 
     obm_base = cfg.obm_filtrate_density
     hdr_mf_density = header.get("mud_filtrate_density")
@@ -1115,7 +1825,6 @@ def _compute_continuous_rho_fluid(
         else:
             rmf_downhole = _curve("ENV_RMF")
 
-    fluid_zone = _resolve_fluid_zone_array(df, depth, contacts)
     badhole_arr = (
         badhole_mask.to_numpy(dtype=bool)
         if badhole_mask is not None
@@ -1154,11 +1863,21 @@ def _compute_continuous_rho_fluid(
             if s_mt in ("WBM", "OBM", "SBM"):
                 sec_mud_types[sel] = s_mt
             s_sal = sec.get("mud_salinity")
-            if s_sal is not None and np.isfinite(float(s_sal)):
-                sec_sal[sel] = float(s_sal)
             s_rmf = sec.get("rmf")
-            if s_rmf is not None and np.isfinite(float(s_rmf)) and float(s_rmf) > 0:
+            has_sec_sal = s_sal is not None and np.isfinite(float(s_sal))
+            has_sec_rmf = (
+                s_rmf is not None and np.isfinite(float(s_rmf)) and float(s_rmf) > 0
+            )
+            if has_sec_sal:
+                sec_sal[sel] = float(s_sal)
+                if not has_sec_rmf:
+                    # Section defines salinity only: do not inherit the fallback Rmf.
+                    sec_rmf[sel] = np.nan
+            if has_sec_rmf:
                 sec_rmf[sel] = float(s_rmf)
+                if not has_sec_sal:
+                    # Section defines Rmf only: back-fill salinity from it below.
+                    sec_sal[sel] = np.nan
             s_rmft = sec.get("rmf_temp")
             if s_rmft is not None and np.isfinite(float(s_rmft)):
                 sec_rmf_t[sel] = float(s_rmft)
@@ -1215,7 +1934,7 @@ def _compute_continuous_rho_fluid(
                 return estimate_continuous_rho_fluid(
                     rhob=rhob_v[mask],
                     rhoma=rho_ma[mask] if np.ndim(rho_ma) > 0 else rho_ma,
-                    tvd=tvd_v[mask],
+                    tvd=tvd_m[mask],
                     temp_c=temp_arr[mask],
                     pressure_mpa=pres_arr[mask],
                     mud_type=m_type,
@@ -1224,7 +1943,7 @@ def _compute_continuous_rho_fluid(
                     rmf_temp_c=rmf_temp_c,
                     obm_base_density=obm_in,
                     rho_mf_override=rho_mf_ovr,
-                    rho_w=None,
+                    rho_w=rho_w_profile[mask],
                     rho_h_app=rho_h_app[mask],
                     rxo=rxo[mask] if rxo is not None else None,
                     rt=rt[mask] if rt is not None else None,
@@ -1238,6 +1957,11 @@ def _compute_continuous_rho_fluid(
                     flush_exponent=cfg.flush_exponent,
                     default_shr_gas=cfg.default_shr_gas,
                     default_shr_oil=cfg.default_shr_oil,
+                    vshale=vsh_arr[mask] if vsh_arr is not None else None,
+                    shale_vsh_cutoff=cfg.shale_vsh_cutoff,
+                    rsh=cfg.rsh,
+                    min_sxo_wbm=cfg.min_sxo_wbm,
+                    force_tier=force_tier,
                     max_iter=cfg.max_iter,
                     tol=cfg.tol,
                 )
@@ -1260,7 +1984,7 @@ def _compute_continuous_rho_fluid(
     result = estimate_continuous_rho_fluid(
         rhob=rhob_v,
         rhoma=rho_ma,
-        tvd=tvd_v,
+        tvd=tvd_m,
         temp_c=temp_arr,
         pressure_mpa=pres_arr,
         mud_type=mud_type,
@@ -1268,7 +1992,7 @@ def _compute_continuous_rho_fluid(
         rmf=rmf_surface,
         rmf_temp_c=rmf_temp_c,
         obm_base_density=obm_base,
-        rho_w=None,
+        rho_w=rho_w_profile,
         rho_h_app=rho_h_app,
         rxo=rxo,
         rt=rt,
@@ -1282,6 +2006,11 @@ def _compute_continuous_rho_fluid(
         flush_exponent=cfg.flush_exponent,
         default_shr_gas=cfg.default_shr_gas,
         default_shr_oil=cfg.default_shr_oil,
+        vshale=vsh_arr,
+        shale_vsh_cutoff=cfg.shale_vsh_cutoff,
+        rsh=cfg.rsh,
+        min_sxo_wbm=cfg.min_sxo_wbm,
+        force_tier=force_tier,
         max_iter=cfg.max_iter,
         tol=cfg.tol,
     )
@@ -1462,7 +2191,27 @@ def _resolve_badhole_mask(
     )
 
 
-def _resolve_baseline_coal_mask(
+def _coal_kwargs_from_req(req: Any) -> Dict[str, Any]:
+    """Extract unified coal-flagging kwargs from any workspace request object."""
+    return {
+        "coal_rhob_max": req.coal_rhob_max,
+        "coal_nphi_min": req.coal_nphi_min,
+        "coal_window_size": req.coal_window_size,
+        "coal_trend_factor": req.coal_trend_factor,
+        "coal_buffer_pts": req.coal_buffer_pts,
+        "coal_bridge_gap": req.coal_bridge_gap,
+        "coal_adaptive_shoulder": req.coal_adaptive_shoulder,
+        "coal_exclude_washout": req.coal_exclude_washout,
+        "coal_washout_dcali": req.coal_washout_dcali,
+        "coal_drho_max": getattr(req, "coal_drho_max", 0.15),
+        "coal_gr_max": req.coal_gr_max,
+        "coal_rt_min": getattr(req, "coal_rt_min", 5.0),
+        "coal_rt_contrast_min": getattr(req, "coal_rt_contrast_min", 1.5),
+        "coal_dtc_min": getattr(req, "coal_dtc_min", 105.0),
+    }
+
+
+def _resolve_baseline_coal_mask_with_diagnostics(
     df: pd.DataFrame,
     enable_coal_flagging: bool = False,
     coal_rhob_max: float = 2.0,
@@ -1472,13 +2221,17 @@ def _resolve_baseline_coal_mask(
     coal_buffer_pts: int = 1,
     coal_bridge_gap: int = 2,
     coal_adaptive_shoulder: bool = True,
-    coal_exclude_washout: bool = False,
-    coal_washout_dcali: float = 2.5,
-    coal_gr_max: Optional[float] = None,
-) -> pd.Series:
-    """Resolve pristine baseline boolean mask for coal intervals prior to interactive manual overrides."""
+    coal_exclude_washout: bool = True,
+    coal_washout_dcali: float = 1.5,
+    coal_drho_max: Optional[float] = 0.15,
+    coal_gr_max: Optional[float] = 85.0,
+    coal_rt_min: Optional[float] = 5.0,
+    coal_rt_contrast_min: float = 1.5,
+    coal_dtc_min: Optional[float] = 105.0,
+) -> Tuple[pd.Series, Optional[Dict[str, Any]]]:
+    """Resolve pristine baseline coal mask and optional multi-log QC diagnostics."""
     if enable_coal_flagging:
-        return _compute_coal_mask(
+        return _compute_coal_mask_with_diagnostics(
             df,
             enable_coal_flagging=True,
             coal_rhob_max=coal_rhob_max,
@@ -1490,14 +2243,58 @@ def _resolve_baseline_coal_mask(
             coal_adaptive_shoulder=coal_adaptive_shoulder,
             coal_exclude_washout=coal_exclude_washout,
             coal_washout_dcali=coal_washout_dcali,
+            coal_drho_max=coal_drho_max,
             coal_gr_max=coal_gr_max,
+            coal_rt_min=coal_rt_min,
+            coal_rt_contrast_min=coal_rt_contrast_min,
+            coal_dtc_min=coal_dtc_min,
         )
     for col in ("COAL_FLAG_BASE", "COAL_FLAG_RAW"):
         if col in df.columns:
             s = pd.to_numeric(df[col], errors="coerce")
             if s.notna().any():
-                return (s.fillna(0.0) >= 0.5).astype(bool)
-    return pd.Series(False, index=df.index, dtype=bool)
+                return (s.fillna(0.0) >= 0.5).astype(bool), None
+    return pd.Series(False, index=df.index, dtype=bool), None
+
+
+def _resolve_baseline_coal_mask(
+    df: pd.DataFrame,
+    enable_coal_flagging: bool = False,
+    coal_rhob_max: float = 2.0,
+    coal_nphi_min: float = 0.30,
+    coal_window_size: int = 41,
+    coal_trend_factor: float = 0.05,
+    coal_buffer_pts: int = 1,
+    coal_bridge_gap: int = 2,
+    coal_adaptive_shoulder: bool = True,
+    coal_exclude_washout: bool = True,
+    coal_washout_dcali: float = 1.5,
+    coal_drho_max: Optional[float] = 0.15,
+    coal_gr_max: Optional[float] = 85.0,
+    coal_rt_min: Optional[float] = 5.0,
+    coal_rt_contrast_min: float = 1.5,
+    coal_dtc_min: Optional[float] = 105.0,
+) -> pd.Series:
+    """Resolve pristine baseline boolean mask for coal intervals prior to interactive manual overrides."""
+    mask, _ = _resolve_baseline_coal_mask_with_diagnostics(
+        df,
+        enable_coal_flagging=enable_coal_flagging,
+        coal_rhob_max=coal_rhob_max,
+        coal_nphi_min=coal_nphi_min,
+        coal_window_size=coal_window_size,
+        coal_trend_factor=coal_trend_factor,
+        coal_buffer_pts=coal_buffer_pts,
+        coal_bridge_gap=coal_bridge_gap,
+        coal_adaptive_shoulder=coal_adaptive_shoulder,
+        coal_exclude_washout=coal_exclude_washout,
+        coal_washout_dcali=coal_washout_dcali,
+        coal_drho_max=coal_drho_max,
+        coal_gr_max=coal_gr_max,
+        coal_rt_min=coal_rt_min,
+        coal_rt_contrast_min=coal_rt_contrast_min,
+        coal_dtc_min=coal_dtc_min,
+    )
+    return mask
 
 
 def _apply_coal_badhole_manual_overrides(
@@ -1879,6 +2676,12 @@ class WorkspaceFilterBase(BaseModel):
     min_depth: Optional[float] = Field(None, description="Minimum depth filter")
     max_depth: Optional[float] = Field(None, description="Maximum depth filter")
     zones: Optional[List[str]] = Field(None, description="List of zone names to filter")
+    fault_blocks: Optional[List[str]] = Field(
+        None, description="Optional fault block / compartment filter"
+    )
+    pressure_systems: Optional[List[str]] = Field(
+        None, description="Optional pressure system filter"
+    )
     save: bool = Field(
         False, description="Persist computed curves to the database immediately"
     )
@@ -2134,6 +2937,18 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
         ge=0.0,
         description="Depth-normalized |d(CALI)/d(DEPTH)| rugosity threshold (in/depth-unit); 0 disables",
     )
+    buffer_pts: int = Field(
+        0,
+        ge=0,
+        le=10,
+        description="Optional shoulder dilation (samples on each side of flagged washout)",
+    )
+    bridge_gap: int = Field(
+        0,
+        ge=0,
+        le=10,
+        description="Optional maximum unflagged sample gap to bridge between adjacent washouts",
+    )
 
     @field_validator("cali_deriv_threshold", mode="before")
     @classmethod
@@ -2207,7 +3022,12 @@ class WorkspaceHCCorrectionRequest(
     )
     hc_fluid_type: Literal["auto", "gas", "oil"] = Field(
         "auto",
-        description="HC phase used to estimate hi_hc from rho_hc when hi_hc is omitted",
+        description=(
+            "HC phase selection: in constant mode, estimates hi_hc from rho_hc when "
+            "hi_hc is omitted; in dynamic mode, 'auto' resolves oil vs gas from Fluid "
+            "Systems/contacts and log flags (oil fallback), while 'oil'/'gas' force "
+            "that phase explicitly."
+        ),
     )
     mode: Literal["constant", "dynamic"] = Field(
         "constant", description="Constant fluid properties or dynamic P-T EOS modeling"
@@ -2267,6 +3087,14 @@ class WorkspaceHCCorrectionRequest(
     oil_api: float = Field(35.0, ge=5.0, le=70.0)
     gor: float = Field(100.0, ge=0.0, le=5000.0, description="Solution GOR (Sm³/Sm³)")
     salinity_ppm: float = Field(30000.0, ge=0.0, le=350000.0)
+    use_fluid_systems: bool = Field(
+        True,
+        description=(
+            "Dynamic mode: use project Fluids (salinity, oil API, GOR, gas SG) per pressure "
+            "system, and fluid contacts / single-phase systems to pick oil vs gas. Request "
+            "values stay the fallback for untagged or blank intervals."
+        ),
+    )
     buffer: float = Field(
         0.0,
         description="Flagging tolerance (crossplot distance along matrix-clay line); only widens HC flagging",
@@ -2313,20 +3141,44 @@ class WorkspaceHCCorrectionRequest(
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
     coal_exclude_washout: bool = Field(
-        False,
-        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+        True,
+        description="Exclude caliper/DRHO-confirmed washouts from auto coal flagging unless jointly confirmed by low GR, high RT, and slow coal DTC",
     )
     coal_washout_dcali: float = Field(
-        2.5,
+        1.5,
         ge=0.5,
         le=12.0,
         description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
     )
+    coal_drho_max: Optional[float] = Field(
+        0.15,
+        gt=0.0,
+        le=1.0,
+        description="Maximum |DRHO| (g/cc) before treating low-RHOB/high-NPHI intervals as density pad standoff badhole",
+    )
     coal_gr_max: Optional[float] = Field(
-        None,
+        85.0,
         gt=0.0,
         le=300.0,
-        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+        description="Optional max Gamma Ray / CGR (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    coal_rt_min: Optional[float] = Field(
+        5.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep resistivity RT (ohm-m) for auto coal flagging; intervals below this without local RT contrast are rejected as non-coal",
+    )
+    coal_rt_contrast_min: float = Field(
+        1.5,
+        ge=0.0,
+        le=20.0,
+        description="Minimum local RT / rolling-median(RT) ratio to preserve thin coal seams in conductive shales",
+    )
+    coal_dtc_min: Optional[float] = Field(
+        105.0,
+        gt=40.0,
+        le=220.0,
+        description="Optional min compressional slowness DTC (us/ft) used as positive sonic confirmation for coal",
     )
     badhole_treatment: str = Field(
         "none",
@@ -2386,20 +3238,44 @@ class WorkspaceDenCorrectionRequest(
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
     coal_exclude_washout: bool = Field(
-        False,
-        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+        True,
+        description="Exclude caliper/DRHO-confirmed washouts from auto coal flagging unless jointly confirmed by low GR, high RT, and slow coal DTC",
     )
     coal_washout_dcali: float = Field(
-        2.5,
+        1.5,
         ge=0.5,
         le=12.0,
         description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
     )
+    coal_drho_max: Optional[float] = Field(
+        0.15,
+        gt=0.0,
+        le=1.0,
+        description="Maximum |DRHO| (g/cc) before treating low-RHOB/high-NPHI intervals as density pad standoff badhole",
+    )
     coal_gr_max: Optional[float] = Field(
-        None,
+        85.0,
         gt=0.0,
         le=300.0,
-        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+        description="Optional max Gamma Ray / CGR (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    coal_rt_min: Optional[float] = Field(
+        5.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep resistivity RT (ohm-m) for auto coal flagging; intervals below this without local RT contrast are rejected as non-coal",
+    )
+    coal_rt_contrast_min: float = Field(
+        1.5,
+        ge=0.0,
+        le=20.0,
+        description="Minimum local RT / rolling-median(RT) ratio to preserve thin coal seams in conductive shales",
+    )
+    coal_dtc_min: Optional[float] = Field(
+        105.0,
+        gt=40.0,
+        le=220.0,
+        description="Optional min compressional slowness DTC (us/ft) used as positive sonic confirmation for coal",
     )
     protect_hc_rows: bool = Field(
         True,
@@ -2476,24 +3352,134 @@ class WorkspaceBadholeRhobReconstructRequest(
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
     coal_exclude_washout: bool = Field(
-        False,
-        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+        True,
+        description="Exclude caliper/DRHO-confirmed washouts from auto coal flagging unless jointly confirmed by low GR, high RT, and slow coal DTC",
     )
     coal_washout_dcali: float = Field(
-        2.5,
+        1.5,
         ge=0.5,
         le=12.0,
         description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
     )
+    coal_drho_max: Optional[float] = Field(
+        0.15,
+        gt=0.0,
+        le=1.0,
+        description="Maximum |DRHO| (g/cc) before treating low-RHOB/high-NPHI intervals as density pad standoff badhole",
+    )
     coal_gr_max: Optional[float] = Field(
-        None,
+        85.0,
         gt=0.0,
         le=300.0,
-        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+        description="Optional max Gamma Ray / CGR (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    coal_rt_min: Optional[float] = Field(
+        5.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep resistivity RT (ohm-m) for auto coal flagging; intervals below this without local RT contrast are rejected as non-coal",
+    )
+    coal_rt_contrast_min: float = Field(
+        1.5,
+        ge=0.0,
+        le=20.0,
+        description="Minimum local RT / rolling-median(RT) ratio to preserve thin coal seams in conductive shales",
+    )
+    coal_dtc_min: Optional[float] = Field(
+        105.0,
+        gt=40.0,
+        le=220.0,
+        description="Optional min compressional slowness DTC (us/ft) used as positive sonic confirmation for coal",
     )
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
         description="Optional manual coal/badhole interval overrides",
+    )
+    nphi_scope: Literal["severe_only", "all_badhole", "rhob_only"] = Field(
+        "severe_only",
+        description=(
+            "NPHI badhole treatment scope: 'severe_only' (default — reconstructs NPHI only where "
+            "DCALI >= nphi_dcali_threshold, NPHI > nphi_max_threshold, or NPHI_QC_CONF < threshold; "
+            "uses NPHI_ENV_CORR in mild badhole), 'all_badhole', or 'rhob_only'."
+        ),
+    )
+    nphi_method: Optional[
+        Literal["auto", "multivariate", "sonic_vsh", "neu_from_rhob"]
+    ] = Field(
+        None,
+        description=(
+            "Optional override for NPHI reconstruction method. When omitted, follows the primary "
+            "RHOB method (auto -> auto, multivariate -> joint Ridge, gardner -> sonic_vsh, "
+            "den_correction -> neu_from_rhob)."
+        ),
+    )
+    nphi_dcali_threshold: float = Field(
+        3.5,
+        ge=0.5,
+        le=12.0,
+        description="Differential caliper threshold (in) above which NPHI is treated as severely washed out",
+    )
+    nphi_max_threshold: float = Field(
+        0.45,
+        ge=0.25,
+        le=0.70,
+        description="Upper NPHI bound (v/v) indicating borehole-fluid inflation in severe badhole",
+    )
+    nphi_conf_threshold: float = Field(
+        0.50,
+        ge=0.0,
+        le=1.0,
+        description="Minimum environmental QC confidence (NPHI_QC_CONF) before severe badhole NPHI replacement",
+    )
+    use_env_corr_in_mild: bool = Field(
+        True,
+        description="Use NPHI_ENV_CORR on mild badhole intervals when nphi_scope == 'severe_only'",
+    )
+    dtc_scope: Literal["off", "sonic_qc", "all_badhole"] = Field(
+        "off",
+        description=(
+            "Optional compressional sonic (DTC) badhole repair scope: 'off' (default), "
+            "'sonic_qc' (cycle skips, mud arrivals, out-of-bounds, badhole dropouts, severe washout), "
+            "or 'all_badhole'."
+        ),
+    )
+    dtc_method: Literal["auto", "multivariate", "faust", "despike"] = Field(
+        "auto",
+        description="DTC reconstruction method: 'auto', 'multivariate', 'faust', or 'despike'",
+    )
+    dtc_dcali_threshold: float = Field(
+        4.5,
+        ge=0.5,
+        le=12.0,
+        description="Differential caliper threshold (in) for severe-washout DTC anomaly repair",
+    )
+    dts_scope: Literal["off", "sonic_qc", "all_badhole"] = Field(
+        "off",
+        description=(
+            "Optional dipole shear sonic (DTS) badhole repair scope: 'off' (default), "
+            "'sonic_qc' (unphysical Vp/Vs, spikes, out-of-bounds, washout DCALI >= threshold), "
+            "or 'all_badhole'."
+        ),
+    )
+    dts_method: Literal["auto", "multivariate", "castagna"] = Field(
+        "auto",
+        description="DTS reconstruction method: 'auto', 'multivariate', or 'castagna'",
+    )
+    dts_dcali_threshold: float = Field(
+        2.5,
+        ge=0.5,
+        le=12.0,
+        description="Differential caliper threshold (in) for washout DTS repair",
+    )
+    feather_pts: int = Field(
+        0,
+        ge=0,
+        le=3,
+        description="Optional cosine edge feathering samples (0-3) outside washout splice boundaries",
+    )
+    exclude_hc_from_calibration: bool = Field(
+        False,
+        description="Exclude HC_FLAG intervals from good-hole Ridge/Gardner/Faust calibration",
     )
 
 
@@ -2597,20 +3583,44 @@ class WorkspaceLithologyRequest(
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
     coal_exclude_washout: bool = Field(
-        False,
-        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+        True,
+        description="Exclude caliper/DRHO-confirmed washouts from auto coal flagging unless jointly confirmed by low GR, high RT, and slow coal DTC",
     )
     coal_washout_dcali: float = Field(
-        2.5,
+        1.5,
         ge=0.5,
         le=12.0,
         description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
     )
+    coal_drho_max: Optional[float] = Field(
+        0.15,
+        gt=0.0,
+        le=1.0,
+        description="Maximum |DRHO| (g/cc) before treating low-RHOB/high-NPHI intervals as density pad standoff badhole",
+    )
     coal_gr_max: Optional[float] = Field(
-        None,
+        85.0,
         gt=0.0,
         le=300.0,
-        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+        description="Optional max Gamma Ray / CGR (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    coal_rt_min: Optional[float] = Field(
+        5.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep resistivity RT (ohm-m) for auto coal flagging; intervals below this without local RT contrast are rejected as non-coal",
+    )
+    coal_rt_contrast_min: float = Field(
+        1.5,
+        ge=0.0,
+        le=20.0,
+        description="Minimum local RT / rolling-median(RT) ratio to preserve thin coal seams in conductive shales",
+    )
+    coal_dtc_min: Optional[float] = Field(
+        105.0,
+        gt=40.0,
+        le=220.0,
+        description="Optional min compressional slowness DTC (us/ft) used as positive sonic confirmation for coal",
     )
     badhole_treatment: str = Field(
         "none",
@@ -2624,11 +3634,37 @@ class WorkspaceLithologyRequest(
     )
     badhole_rhob_include_nphi: bool = Field(
         False,
-        description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction",
+        description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction (auto-disabled on active NPHI badhole intervals)",
+    )
+    badhole_nphi_scope: Literal["severe_only", "all_badhole", "rhob_only"] = Field(
+        "severe_only",
+        description="NPHI badhole treatment scope when badhole_treatment == 'reconstruct': 'severe_only', 'all_badhole', or 'rhob_only'",
+    )
+    badhole_nphi_method: Optional[
+        Literal["auto", "multivariate", "sonic_vsh", "neu_from_rhob"]
+    ] = Field(
+        None,
+        description="Optional NPHI reconstruction method override when badhole_treatment == 'reconstruct'",
+    )
+    badhole_nphi_dcali_threshold: float = Field(
+        3.5,
+        ge=0.5,
+        le=12.0,
+        description="Differential caliper threshold (in) for severe badhole NPHI reconstruction",
+    )
+    badhole_nphi_max_threshold: float = Field(
+        0.45,
+        ge=0.25,
+        le=0.70,
+        description="Upper NPHI bound (v/v) for severe badhole NPHI reconstruction",
+    )
+    badhole_use_env_corr_in_mild: bool = Field(
+        True,
+        description="Use NPHI_ENV_CORR on mild badhole depths when badhole_nphi_scope == 'severe_only'",
     )
     use_qaqc_rhob_recon: bool = Field(
         False,
-        description="Reuse QAQC RHOB_DEN_CORR curve when present and covering all active badhole depths",
+        description="Reuse QAQC RHOB_DEN_CORR / NPHI_NEU_CORR curves when present and covering all active badhole depths",
     )
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
@@ -2724,6 +3760,14 @@ class WorkspacePorosityRequest(
     sonic_fluid_dt: float = Field(
         190.0, gt=0, allow_inf_nan=False, description="Fluid sonic transit time (us/ft)"
     )
+    phit_source: Literal["method", "multi_mineral"] = Field(
+        "method",
+        description=(
+            "Source of PHIT: 'method' uses the selected porosity method; 'multi_mineral' "
+            "uses the solver-constructed PHIT_CONSTRUCTED curve (falls back to the method "
+            "result where it is missing)"
+        ),
+    )
 
     @field_validator("method", mode="before")
     @classmethod
@@ -2805,20 +3849,44 @@ class WorkspacePorosityRequest(
         description="Enable adaptive gradient shoulder recovery for coal boundaries",
     )
     coal_exclude_washout: bool = Field(
-        False,
-        description="Exclude caliper-confirmed washouts (DCALI >= coal_washout_dcali) from auto coal flagging",
+        True,
+        description="Exclude caliper/DRHO-confirmed washouts from auto coal flagging unless jointly confirmed by low GR, high RT, and slow coal DTC",
     )
     coal_washout_dcali: float = Field(
-        2.5,
+        1.5,
         ge=0.5,
         le=12.0,
         description="Minimum caliper excess (in) to treat low-RHOB/high-NPHI intervals as washout rather than coal",
     )
+    coal_drho_max: Optional[float] = Field(
+        0.15,
+        gt=0.0,
+        le=1.0,
+        description="Maximum |DRHO| (g/cc) before treating low-RHOB/high-NPHI intervals as density pad standoff badhole",
+    )
     coal_gr_max: Optional[float] = Field(
-        None,
+        85.0,
         gt=0.0,
         le=300.0,
-        description="Optional max Gamma Ray (API) for auto coal flagging; intervals above this are treated as shale/washout",
+        description="Optional max Gamma Ray / CGR (API) for auto coal flagging; intervals above this are treated as shale/washout",
+    )
+    coal_rt_min: Optional[float] = Field(
+        5.0,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep resistivity RT (ohm-m) for auto coal flagging; intervals below this without local RT contrast are rejected as non-coal",
+    )
+    coal_rt_contrast_min: float = Field(
+        1.5,
+        ge=0.0,
+        le=20.0,
+        description="Minimum local RT / rolling-median(RT) ratio to preserve thin coal seams in conductive shales",
+    )
+    coal_dtc_min: Optional[float] = Field(
+        105.0,
+        gt=40.0,
+        le=220.0,
+        description="Optional min compressional slowness DTC (us/ft) used as positive sonic confirmation for coal",
     )
     badhole_treatment: str = Field(
         "none",
@@ -2832,11 +3900,37 @@ class WorkspacePorosityRequest(
     )
     badhole_rhob_include_nphi: bool = Field(
         False,
-        description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction",
+        description="Allow NPHI as predictor in multivariate badhole RHOB reconstruction (auto-disabled on active NPHI badhole intervals)",
+    )
+    badhole_nphi_scope: Literal["severe_only", "all_badhole", "rhob_only"] = Field(
+        "severe_only",
+        description="NPHI badhole treatment scope when badhole_treatment == 'reconstruct': 'severe_only', 'all_badhole', or 'rhob_only'",
+    )
+    badhole_nphi_method: Optional[
+        Literal["auto", "multivariate", "sonic_vsh", "neu_from_rhob"]
+    ] = Field(
+        None,
+        description="Optional NPHI reconstruction method override when badhole_treatment == 'reconstruct'",
+    )
+    badhole_nphi_dcali_threshold: float = Field(
+        3.5,
+        ge=0.5,
+        le=12.0,
+        description="Differential caliper threshold (in) for severe badhole NPHI reconstruction",
+    )
+    badhole_nphi_max_threshold: float = Field(
+        0.45,
+        ge=0.25,
+        le=0.70,
+        description="Upper NPHI bound (v/v) for severe badhole NPHI reconstruction",
+    )
+    badhole_use_env_corr_in_mild: bool = Field(
+        True,
+        description="Use NPHI_ENV_CORR on mild badhole depths when badhole_nphi_scope == 'severe_only'",
     )
     use_qaqc_rhob_recon: bool = Field(
         False,
-        description="Reuse QAQC RHOB_DEN_CORR curve when present and covering all active badhole depths",
+        description="Reuse QAQC RHOB_DEN_CORR / NPHI_NEU_CORR curves when present and covering all active badhole depths",
     )
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
@@ -3020,6 +4114,13 @@ class WorkspacePermeabilityRequest(WorkspaceFilterBase):
     phit: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side PHIT array fallback"
     )
+    phie: Optional[List[Optional[float]]] = Field(
+        None, description="Optional client-side PHIE array fallback"
+    )
+    sat_basis: Optional[Literal["effective", "total"]] = Field(
+        None,
+        description="Optional basis override ('total' PHIT or 'effective' PHIE); defaults to project SSOT basis.",
+    )
     vclay: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side VCLAY array fallback"
     )
@@ -3065,6 +4166,13 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
     meas_system: str = Field("metric", description="'metric' or 'imperial'")
     water_salinity: float = Field(35000.0, description="Formation water salinity (ppm)")
+    use_fluid_systems: bool = Field(
+        True,
+        description=(
+            "Use project Fluids salinity per pressure system (via formation tops); "
+            "water_salinity is the fallback for untagged/blank intervals"
+        ),
+    )
     temp_gradient: float = Field(
         30.0, description="Geothermal temperature gradient (Â°C/km or Â°F/kft)"
     )
@@ -3110,14 +4218,30 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         gt=0,
         description="Shale resistivity used by Simandoux and Indonesian (ohm.m)",
     )
+    swb_mode: Literal["phie_phit", "vsh_phish", "constant"] = Field(
+        "phie_phit",
+        description=(
+            "Bound-water saturation source for Dual Water: 'phie_phit' (depth-varying 1 - PHIE/PHIT), "
+            "'vsh_phish' (depth-varying VCLAY * PHIT_SH / PHIT), or 'constant' (scalar swb)"
+        ),
+    )
     swb: float = Field(
         0.2,
         ge=0,
         le=1,
-        description="Bound-water saturation used by Dual Water (fraction)",
+        description="Constant bound-water saturation override for Dual Water when swb_mode='constant' (fraction)",
+    )
+    rwb_mode: Literal["shale", "clavier_temp", "constant"] = Field(
+        "shale",
+        description=(
+            "Bound-water resistivity source for Dual Water: 'shale' (PHIT_SH^m * Rsh / a), "
+            "'clavier_temp' (Clavier temperature-shifted Rwb(T)), or 'constant' (scalar rwb)"
+        ),
     )
     rwb: float = Field(
-        0.1, gt=0, description="Bound-water resistivity used by Dual Water (ohm.m)"
+        0.1,
+        gt=0,
+        description="Constant bound-water resistivity override for Dual Water when rwb_mode='constant' (ohm.m)",
     )
     depths: Optional[List[float]] = Field(
         None, description="Optional client-side depth array fallback"
@@ -3173,6 +4297,18 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         0.04,
         description="Neutron-density crossover cutoff (Delta_Phi = Phi_D - Phi_N) for gas identification",
     )
+    fluid_typing_rho_ma: Optional[float] = Field(
+        None,
+        ge=1.5,
+        le=3.5,
+        description="Matrix density (g/cc) for fluid typing (crossover and apparent HC density). Defaults to 2.65 when omitted.",
+    )
+    fluid_typing_rho_fl: Optional[float] = Field(
+        None,
+        ge=0.5,
+        le=1.5,
+        description="Fluid-point density (g/cc) for the neutron-density crossover. Defaults to 1.0 when omitted.",
+    )
     rho_hc_cutoff: float = Field(
         0.40,
         description="Apparent hydrocarbon density cutoff (g/cc) below which fluid is gas",
@@ -3215,67 +4351,62 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         None,
         description="Optional interval manual overrides for FLUID_TYPE and SWT: [{'id': str, 'top': float, 'bottom': float, 'fluid_type': Optional[str], 'swt_mode': Optional[str], 'swt_value': Optional[float], 'comment': Optional[str]}]",
     )
+    flush_exponent: float = Field(
+        0.20,
+        ge=0.05,
+        le=0.50,
+        description="Poupon exponent c in Sxo = Swe^c used for Tier 2 flushed-zone fallback when Rxo/Rmf is unavailable or in badhole.",
+    )
+    rxo_curve: Optional[str] = Field(
+        None,
+        description="Optional flushed-zone resistivity mnemonic (e.g. RXO, MSFL, RXOZ, RXO_EST). None/'AUTO' auto-selects; 'NONE' disables Tier 1.",
+    )
+
+
+def _resolve_project_basis_contract(
+    project_id: int, override: Optional[str] = None
+) -> BasisContract:
+    """Resolve the active BasisContract for a project, honoring explicit request override or project SSOT."""
+    explicit = parse_explicit_basis(override)
+    if explicit is not None:
+        return get_basis_contract(explicit)
+    return get_basis_contract(get_project_poro_sat_basis(project_id))
 
 
 def _native_sat_basis(method: str) -> Literal["effective", "total"]:
     """Return the native porosity/saturation basis of a saturation model."""
-    return (
-        "effective"
-        if str(method or "").strip().lower() in ("simandoux", "indonesian")
-        else "total"
-    )
+    return native_saturation_basis(method)
 
 
-def _basis_curve_names(sat_basis: str) -> Tuple[str, str]:
+def _basis_curve_names(sat_basis: Optional[str]) -> Tuple[str, str]:
     """Return (porosity curve, saturation curve) for a saturation basis."""
-    return ("PHIE", "SWE") if sat_basis == "effective" else ("PHIT", "SWT")
+    return basis_curve_names(sat_basis)
 
 
 def _resolve_basis_cutoffs(
-    cut_offs: Dict[str, float], sat_basis: str
+    cut_offs: Optional[Dict[str, float]], sat_basis: Optional[str]
 ) -> Tuple[Dict[str, float], str, str]:
-    """Validate cut-offs against the saturation basis and return library-style cut-offs.
-
-    Cut-offs must be keyed by the basis curves (PHIE/SWE or PHIT/SWT). The opposite-basis keys are
-    rejected rather than silently reinterpreted, because a PHIT cut-off is not interchangeable with
-    a PHIE cut-off (and likewise SWT/SWE).
-
-    Returns:
-        (cutoffs keyed VSHALE/PHIT/SWT[/PERM] for the generic ressum routines, phi curve, sw curve)
-    """
-    phi_name, sw_name = _basis_curve_names(sat_basis)
-    other_phi, other_sw = _basis_curve_names(
-        "total" if sat_basis == "effective" else "effective"
-    )
-    keys = {str(k).upper(): v for k, v in (cut_offs or {}).items()}
-    wrong = [k for k in (other_phi, other_sw) if k in keys]
-    missing = [k for k in ("VSHALE", phi_name, sw_name) if k not in keys]
-    if wrong or missing:
-        raise ValueError(
-            f"cut_offs must be defined on the '{sat_basis}' basis with keys VSHALE, {phi_name}, {sw_name}"
-            + (f" (missing: {', '.join(missing)})" if missing else "")
-            + (f" (remove {', '.join(wrong)}: opposite basis)" if wrong else "")
-            + "."
-        )
-    lib = {
-        "VSHALE": float(keys["VSHALE"]),
-        "PHIT": float(keys[phi_name]),
-        "SWT": float(keys[sw_name]),
-    }
-    if keys.get("PERM") is not None:
-        lib["PERM"] = float(keys["PERM"])
-    return lib, phi_name, sw_name
+    """Validate cut-offs against the saturation basis and return library-style cut-offs."""
+    contract = get_basis_contract(sat_basis)
+    effective_cutoffs = cut_offs
+    if not effective_cutoffs:
+        effective_cutoffs = {
+            "VSHALE": 0.4,
+            contract.phi_col: 0.05,
+            contract.sw_col: 0.8,
+        }
+    return resolve_basis_cutoffs(effective_cutoffs, contract.basis)
 
 
 class WorkspaceReservoirSummaryRequest(WorkspaceFilterBase):
     lithology_model: Optional[str] = Field(None, description="Active lithology model")
-    sat_basis: Literal["effective", "total"] = Field(
-        "effective",
-        description="Cut-off and averaging basis: 'effective' (PHIE/SWE) or 'total' (PHIT/SWT)",
+    sat_basis: Optional[Literal["effective", "total"]] = Field(
+        None,
+        description="Cut-off and averaging basis: 'total' (PHIT/SWT) or 'effective' (PHIE/SWE); defaults to project SSOT basis.",
     )
-    cut_offs: Dict[str, float] = Field(
-        default_factory=lambda: {"VSHALE": 0.4, "PHIE": 0.05, "SWE": 0.8},
-        description="Cut-offs keyed VSHALE plus PHIE/SWE (effective) or PHIT/SWT (total), and optional PERM",
+    cut_offs: Optional[Dict[str, float]] = Field(
+        None,
+        description="Cut-offs keyed VSHALE plus PHIT/SWT (total) or PHIE/SWE (effective), and optional PERM",
     )
     perm_source: Literal["auto", "perm_trans", "perm"] = Field(
         "auto",
@@ -3288,17 +4419,29 @@ class WorkspaceReservoirSummaryRequest(WorkspaceFilterBase):
     omega: float = Field(0.33)
     include_uncertainty: bool = Field(False)
     n_samples: int = Field(100)
+    saturation_method: Optional[str] = Field(
+        None,
+        description="Active saturation method ('waxman_smits', 'archie', etc.) for CPI uncertainty propagation",
+    )
+    param_bounds: Optional[Dict[str, Any]] = Field(
+        None,
+        description="Optional LHS parameter uncertainty bounds for a, m, n, rw, rw_scale, rho_ma, rho_sh",
+    )
+    water_salinity: Optional[float] = Field(
+        None,
+        description="Formation water salinity [ppm NaCl] when Rw is derived from temperature & salinity",
+    )
     save: bool = Field(False, description="Persist cutoffs into well config")
 
 
 class WorkspaceMultiWellVolumetricsRequest(WorkspaceFilterBase):
-    sat_basis: Literal["effective", "total"] = Field(
-        "effective",
-        description="Cut-off and averaging basis: 'effective' (PHIE/SWE) or 'total' (PHIT/SWT)",
+    sat_basis: Optional[Literal["effective", "total"]] = Field(
+        None,
+        description="Cut-off and averaging basis: 'total' (PHIT/SWT) or 'effective' (PHIE/SWE); defaults to project SSOT basis.",
     )
-    cut_offs: Dict[str, float] = Field(
-        default_factory=lambda: {"VSHALE": 0.4, "PHIE": 0.05, "SWE": 0.8},
-        description="Cut-offs keyed VSHALE plus PHIE/SWE (effective) or PHIT/SWT (total)",
+    cut_offs: Optional[Dict[str, float]] = Field(
+        None,
+        description="Cut-offs keyed VSHALE plus PHIT/SWT (total) or PHIE/SWE (effective)",
     )
     mode: str = Field(
         "area",
@@ -3367,9 +4510,9 @@ class WorkspaceMultiWellVolumetricsRequest(WorkspaceFilterBase):
 
 
 class WorkspaceCutoffsSensitivityRequest(WorkspaceFilterBase):
-    sat_basis: Literal["effective", "total"] = Field(
-        "effective",
-        description="Sweep basis: 'effective' (PHIE/SWE) or 'total' (PHIT/SWT)",
+    sat_basis: Optional[Literal["effective", "total"]] = Field(
+        None,
+        description="Sweep basis: 'total' (PHIT/SWT) or 'effective' (PHIE/SWE); defaults to project SSOT basis.",
     )
     percentile: float = Field(
         95.0,
@@ -3396,9 +4539,24 @@ class WorkspaceRockTypingRequest(BaseModel):
         "core",
         description="Input data source for rock typing & RT classifier target labels: 'core' (CPORE & CPERM) or 'log' (PHIE/PHIT & PERM)",
     )
-    log_poro_curve: str = Field(
-        "PHIE",
-        description="Preferred calculated log porosity curve when data_source=='log' (and for non-reservoir gating): 'PHIE' (effective porosity, default) or 'PHIT' (total porosity)",
+    log_poro_curve: Optional[str] = Field(
+        None,
+        description="Preferred calculated log porosity curve ('PHIT' or 'PHIE'); defaults to project SSOT basis.",
+    )
+    exclude_badhole_core: bool = Field(
+        True,
+        description="Exclude core points located in BADHOLE-flagged intervals (core source only)",
+    )
+    exclude_poro_mismatch: bool = Field(
+        False,
+        description="Exclude core points where |CPORE - log porosity| exceeds poro_mismatch_threshold",
+    )
+    poro_mismatch_curve: Optional[str] = Field(
+        None,
+        description="Log porosity curve for mismatch QC ('PHIT' or 'PHIE'); defaults to project SSOT basis.",
+    )
+    poro_mismatch_threshold: float = Field(
+        0.05, description="Max allowed |CPORE - log porosity| (v/v)"
     )
     method: str = Field(
         "fzi",
@@ -3579,9 +4737,9 @@ class WorkspacePermTransformRequest(BaseModel):
         "core",
         description="Input data source for fitting poro-perm curves: 'core' (CPORE & CPERM) or 'log' (PHIE/PHIT & PERM)",
     )
-    log_poro_curve: str = Field(
-        "PHIE",
-        description="Preferred calculated log porosity curve for log-mode fitting and continuous PERM_TRANS generation: 'PHIE' (effective porosity, default) or 'PHIT' (total porosity)",
+    log_poro_curve: Optional[str] = Field(
+        None,
+        description="Preferred calculated log porosity curve ('PHIT' or 'PHIE'); defaults to project SSOT basis.",
     )
     fit_scope: str = Field(
         "per_rt",
@@ -3797,6 +4955,75 @@ def _normalize_scal_id_key(raw_key: Any) -> str:
     return k
 
 
+SCAL_METHOD_KEYS = ("micp", "porous_plate", "centrifuge", "other")
+SCAL_CYCLE_KEYS = ("drainage", "imbibition")
+
+
+def _normalize_scal_method(raw: Any) -> str:
+    """Map a free-text SCAL experiment type onto micp / porous_plate / centrifuge / other.
+
+    Accepts spelling variants such as ``porous-plate``, ``Porous Plate``, ``MICP``,
+    ``mercury`` and the ``_RES_SCALED`` suffix added after reservoir scaling.
+    """
+    t = re.sub(r"[\s\-]+", "_", str(raw or "").strip().lower())
+    t = t.replace("_res_scaled", "").replace("res_scaled", "")
+    if any(m in t for m in ("micp", "mercury", "hg")):
+        return "micp"
+    if "centrifuge" in t or "ultracentrifuge" in t:
+        return "centrifuge"
+    if any(m in t for m in ("porous_plate", "porousplate", "air_brine")):
+        return "porous_plate"
+    return "other"
+
+
+def _normalize_scal_cycle(raw: Any) -> str:
+    t = str(raw or "").strip().lower()
+    if t.startswith("imb"):
+        return "imbibition"
+    return "drainage"
+
+
+def _normalize_scal_choice_set(raw: Any, normalizer: Any, valid: Tuple[str, ...]):
+    """Return a set of canonical choices, or None when the filter is empty/all."""
+    if not raw:
+        return None
+    out = {normalizer(x) for x in raw if str(x or "").strip()}
+    out = {x for x in out if x in valid}
+    return out or None
+
+
+class ShfZoneGroupSpec(BaseModel):
+    name: str = Field(..., description="Hydraulic system / zone group display name")
+    zones: List[str] = Field(
+        default_factory=list,
+        description="Member zone names sharing one FWL and fluid column",
+    )
+    fluid_system: Optional[str] = Field(
+        None,
+        description="Optional per-system fluid override: 'auto', 'oil', 'gas', or 'gas_oil_water'",
+    )
+    mdt_fwl: Optional[float] = Field(
+        None,
+        description="Optional per-system MDT/FPT FWL prior (m TVDSS)",
+    )
+    mdt_tolerance: Optional[float] = Field(
+        None,
+        description="Optional per-system MDT/FPT half-band tolerance (m, e.g. |P90-P10|/2)",
+    )
+    goc: Optional[float] = Field(
+        None,
+        description="Optional per-system Gas-Oil Contact depth (m TVDSS) for 3-phase systems",
+    )
+    fault_block: Optional[str] = Field(
+        None,
+        description="Optional fault block / compartment scope so identical zone names in different blocks do not collide",
+    )
+    pressure_system: Optional[str] = Field(
+        None,
+        description="Optional pressure system tag associated with this hydraulic group",
+    )
+
+
 class WorkspaceShfRequest(BaseModel):
     well_names: Optional[List[str]] = Field(
         None, description="Optional subset of well names to include"
@@ -3814,6 +5041,10 @@ class WorkspaceShfRequest(BaseModel):
         "swn",
         description="Saturation variable for Leverett-J curve fitting: 'swn' (normalized water saturation) or 'sw' (water saturation)",
     )
+    j_non_crossing: bool = Field(
+        False,
+        description="Enforce non-crossing ordering of per-RT J curves during auto-fit. When False each RT is fitted independently.",
+    )
     drt_method: str = Field(
         "fzi",
         description="Rock typing method for SCAL core plug and fallback log classification: 'fzi', 'winland', or 'lucia'",
@@ -3828,6 +5059,22 @@ class WorkspaceShfRequest(BaseModel):
     fwl_by_zone: Optional[Dict[str, float]] = Field(
         None,
         description="Optional per-zone FWL mapping (zone -> FWL depth). Overrides global `fwl` per zone.",
+    )
+    zone_groups: Optional[List[ShfZoneGroupSpec]] = Field(
+        None,
+        description="Optional hydraulic zone groups sharing one FWL and fluid system",
+    )
+    fluid_system_by_zone: Optional[Dict[str, str]] = Field(
+        None,
+        description="Optional per-zone/system fluid regime overrides ('auto', 'oil', 'gas', 'gas_oil_water')",
+    )
+    goc: Optional[float] = Field(
+        None,
+        description="Optional global Gas-Oil Contact depth (m TVDSS) for 3-phase gas-oil-water systems",
+    )
+    goc_by_zone: Optional[Dict[str, float]] = Field(
+        None,
+        description="Optional per-zone/system Gas-Oil Contact depth mapping (m TVDSS)",
     )
     ift: float = Field(30.0)
     theta: float = Field(30.0)
@@ -3863,9 +5110,22 @@ class WorkspaceShfRequest(BaseModel):
         None,
         description="Optional SwirrModelConfig dict used when swirr_source == 'poro_perm'",
     )
+    fluid_lab_overrides: Optional[Dict[str, Dict[str, float]]] = Field(
+        None,
+        description="Optional per-fluid-system lab IFT/theta overrides (micp, air_brine, lab_oil_brine, reservoir)",
+    )
+    fluidLabOverrides: Optional[Dict[str, Dict[str, float]]] = Field(None)
     zones: Optional[List[str]] = Field(
         None,
         description="Optional subset of zones to filter SCAL core data",
+    )
+    fault_blocks: Optional[List[str]] = Field(
+        None,
+        description="Optional fault block / compartment filter",
+    )
+    pressure_systems: Optional[List[str]] = Field(
+        None,
+        description="Optional pressure system filter",
     )
     min_depth: Optional[float] = Field(
         None,
@@ -3883,9 +5143,9 @@ class WorkspaceShfRequest(BaseModel):
         "leverett_pc",
         description="Pseudo-J formulation: 'leverett_pc' (0.2166 * Pc/(sigma*cos(theta)) * sqrt(k/phi)) or 'height' (h * sqrt(k/phi))",
     )
-    pseudo_j_pair: str = Field(
-        "phie_swe",
-        description="Porosity-saturation curve pair for Pseudo-J: 'phie_swe' (default, PHIE & SWE) or 'phit_swt' (PHIT & SWT)",
+    pseudo_j_pair: Optional[str] = Field(
+        None,
+        description="Porosity-saturation curve pair for Pseudo-J: 'phit_swt' or 'phie_swe'; defaults to project SSOT basis.",
     )
     pseudo_j_vsh_max: float = Field(
         0.45,
@@ -4272,6 +5532,20 @@ def workspace_well_bundle(
                 "id": f"top-{i}-{t.get('name', i)}",
                 "name": str(t.get("name", "")),
                 "depth": float(t.get("depth", 0.0)),
+                "fault_block": (
+                    str(t.get("fault_block")).strip()
+                    if t.get("fault_block") is not None
+                    and not pd.isna(t.get("fault_block"))
+                    and str(t.get("fault_block")).strip()
+                    else None
+                ),
+                "pressure_system": (
+                    str(t.get("pressure_system")).strip()
+                    if t.get("pressure_system") is not None
+                    and not pd.isna(t.get("pressure_system"))
+                    and str(t.get("pressure_system")).strip()
+                    else None
+                ),
             }
             for i, t in enumerate(tops_raw)
             if t.get("depth") is not None
@@ -4304,6 +5578,10 @@ def workspace_well_bundle(
                 "top": float(p.get("top", 0.0)),
                 "bottom": float(p.get("bottom", p.get("top", 0.0))),
                 "description": str(p.get("description") or ""),
+                **{
+                    _cn: _clean_perf_test_value(p.get(_cn), _is_text)
+                    for _cn, _cd, _is_text in db_models.PERFORATION_TEST_COLUMNS
+                },
             }
             for i, p in enumerate(perfs_raw)
             if p.get("top") is not None
@@ -4459,6 +5737,8 @@ def workspace_well_bundle(
                 qv_val = None
                 sw_val = None
                 so_val = None
+                m_core_val = None
+                n_core_val = None
                 raw_depth_val = None
                 shift_m_val = None
                 if isinstance(meas_df, pd.DataFrame) and not meas_df.empty:
@@ -4508,6 +5788,16 @@ def workspace_well_bundle(
                             and mrow.get("value") is not None
                         ):
                             so_val = float(mrow["value"])
+                        elif (
+                            prop in ("M_CORE", "CORE_M", "M_CEMENTATION")
+                            and mrow.get("value") is not None
+                        ):
+                            m_core_val = float(mrow["value"])
+                        elif (
+                            prop in ("N_CORE", "CORE_N", "N_SATURATION")
+                            and mrow.get("value") is not None
+                        ):
+                            n_core_val = float(mrow["value"])
                         elif (
                             prop in ("CPORE_AMB", "CPORE_ORI", "POR_AMB")
                             and mrow.get("value") is not None
@@ -4584,13 +5874,21 @@ def workspace_well_bundle(
 
                 facies_raw = sdict.get("facies")
                 facies_str = str(facies_raw).strip() if facies_raw is not None else ""
+                drying_raw = sdict.get("drying_method")
+                drying_str = str(drying_raw).strip() if drying_raw is not None else ""
+                if drying_str.lower() in ("nan", "none"):
+                    drying_str = ""
                 # Include in RCA list if it has RCA measurements, facies, or if it's an empty sample stub without SCAL Pc
                 if (
                     poro_val is not None
                     or perm_val is not None
                     or grain_density_val is not None
                     or qv_val is not None
+                    or m_core_val is not None
+                    or n_core_val is not None
+                    or sw_val is not None
                     or bool(facies_str)
+                    or bool(drying_str)
                     or not has_pc
                 ):
                     eff_raw_d = raw_depth_val if raw_depth_val is not None else s_depth
@@ -4611,6 +5909,11 @@ def workspace_well_bundle(
                     }
                     if qv_val is not None:
                         sample_entry["qv"] = qv_val
+                    if m_core_val is not None:
+                        sample_entry["m"] = m_core_val
+                    if n_core_val is not None:
+                        sample_entry["n"] = n_core_val
+                    sample_entry["drying_method"] = drying_str or None
                     if perm_vert_val is not None:
                         sample_entry["permeability_vertical"] = perm_vert_val
                     if sw_val is not None:
@@ -4697,9 +6000,54 @@ def workspace_hc_correction(
 
         fluid_curves: Dict[str, np.ndarray] = {}
         tvd: Optional[np.ndarray] = None
+        tvd_m: Optional[np.ndarray] = None
         tvd_source: Optional[str] = None
+        tvd_unit_resolved: Optional[str] = None
+        tvd_valid_pct: Optional[float] = None
+        temp_source: Optional[str] = None
+        pres_source: Optional[str] = None
+        temp_curve_pct: Optional[float] = None
+        pres_curve_pct: Optional[float] = None
+        phase_source: Optional[str] = None
+        oil_pct: Optional[float] = None
+        gas_pct: Optional[float] = None
+        fluid_systems_meta: Optional[Dict[str, Any]] = None
         if req.mode == "dynamic":
+            well_depth_unit, curve_units_upper = _load_well_depth_and_curve_units(
+                project_id, well_name
+            )
             curve_lookup = {str(column).upper(): column for column in df.columns}
+            tvd_sources_used: List[str] = []
+
+            def _merge_tvd_candidate(
+                cand_arr: np.ndarray,
+                source_label: str,
+                unit_hint: Optional[str],
+                is_subsea: bool,
+            ) -> None:
+                nonlocal tvd, tvd_m, tvd_source, tvd_unit_resolved
+                if not np.isfinite(cand_arr).any():
+                    return
+                cand_m, cand_unit = _tvd_array_to_meters(
+                    cand_arr,
+                    tvd_unit=unit_hint,
+                    well_depth_unit=well_depth_unit,
+                    is_subsea=is_subsea,
+                )
+                if tvd_m is None:
+                    tvd = cand_arr.copy()
+                    tvd_m = cand_m
+                    tvd_source = source_label
+                    tvd_unit_resolved = cand_unit
+                    tvd_sources_used.append(source_label)
+                else:
+                    missing = (~np.isfinite(tvd_m)) & np.isfinite(cand_m)
+                    if missing.any():
+                        tvd_m = np.where(missing, cand_m, tvd_m)
+                        tvd = np.where(missing, cand_arr, tvd)
+                        tvd_sources_used.append(source_label)
+
+            # 1. Try TVD/TVDSS curves in priority order, filling row-wise NaN gaps
             for name in (
                 "TVD",
                 "DEPT_TVD",
@@ -4715,12 +6063,17 @@ def workspace_hc_correction(
                 candidate_tvd = pd.to_numeric(df[tvd_column], errors="coerce").to_numpy(
                     dtype=float
                 )
-                if np.isfinite(candidate_tvd).any():
-                    tvd = candidate_tvd
-                    tvd_source = f"curve:{tvd_column}"
+                _merge_tvd_candidate(
+                    candidate_tvd,
+                    f"curve:{tvd_column}",
+                    curve_units_upper.get(str(tvd_column).upper()),
+                    name in ("TVDSS", "DEPT_TVDSS", "DEPTH_TVDSS", "TVD_SS"),
+                )
+                if tvd_m is not None and np.isfinite(tvd_m).all():
                     break
-            if tvd is None:
-                # Try resolving TVD from well directional survey table (same path as SHF/FPT)
+
+            # 2. Try directional survey table if TVD is still missing or has NaN gaps
+            if tvd_m is None or not np.isfinite(tvd_m).all():
                 try:
                     surveys_df = None
                     with get_db() as session:
@@ -4748,24 +6101,60 @@ def workspace_hc_correction(
                             md_vals, df, surveys_df, df_elev=0.0
                         )
                         if np.isfinite(survey_tvd).any():
-                            tvd = survey_tvd
-                            tvd_source = "directional_survey"
+                            survey_unit_hint = well_depth_unit
+                            if well_depth_unit == "ft":
+                                s_col_map = {
+                                    str(c).lower(): c for c in surveys_df.columns
+                                }
+                                s_md_col = s_col_map.get("md") or s_col_map.get("depth")
+                                if s_md_col is not None:
+                                    s_md_valid = pd.to_numeric(
+                                        surveys_df[s_md_col], errors="coerce"
+                                    ).dropna()
+                                    w_md_valid = md_vals[np.isfinite(md_vals)]
+                                    if (
+                                        not s_md_valid.empty
+                                        and w_md_valid.size > 0
+                                        and float(s_md_valid.median()) > 0
+                                    ):
+                                        ratio = float(np.median(w_md_valid)) / float(
+                                            s_md_valid.median()
+                                        )
+                                        if 2.7 < ratio < 3.7:
+                                            survey_unit_hint = "m"
+                            _merge_tvd_candidate(
+                                survey_tvd,
+                                "directional_survey",
+                                survey_unit_hint,
+                                True,
+                            )
                 except Exception:
                     pass
-            if tvd is None and req.allow_md_as_tvd:
+
+            # 3. Optional vertical-well MD fallback (also fills residual NaN gaps)
+            if (tvd_m is None or not np.isfinite(tvd_m).all()) and req.allow_md_as_tvd:
                 md_fallback = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(
                     dtype=float
                 )
-                if np.isfinite(md_fallback).any():
-                    tvd = md_fallback
-                    tvd_source = "md_vertical_fallback"
-            if tvd is None:
+                _merge_tvd_candidate(
+                    md_fallback,
+                    "md_vertical_fallback",
+                    curve_units_upper.get("DEPTH") or curve_units_upper.get("DEPT"),
+                    False,
+                )
+
+            if tvd_m is None:
                 raise ValueError(
                     "Dynamic fluid modeling requires at least one finite sample in a "
                     "TVD or TVDSS curve (or directional survey). Measured depth "
                     "(DEPT/DEPTH) cannot be used as a substitute unless vertical-well "
                     "fallback is explicitly enabled."
                 )
+            if len(tvd_sources_used) > 1:
+                tvd_source = " + ".join(tvd_sources_used)
+            tvd_valid_pct = round(
+                float(np.isfinite(tvd_m[valid_mask.to_numpy()]).mean()) * 100.0, 1
+            )
             temp_candidates = (
                 ("TEMP", "TEMPERATURE", "ENV_TEMP_C")
                 if req.use_env_corrected
@@ -4787,6 +6176,9 @@ def workspace_hc_correction(
                     curve_lookup[name]
                     for name in ("PRES", "PRESSURE")
                     if name in curve_lookup
+                    and pd.to_numeric(df[curve_lookup[name]], errors="coerce")
+                    .notna()
+                    .any()
                 ),
                 None,
             )
@@ -4800,8 +6192,35 @@ def workspace_hc_correction(
                 if pres_column is not None
                 else None
             )
+            valid_idx_np = valid_mask.to_numpy()
+            if temp_curve is not None:
+                temp_source = f"curve:{temp_column}"
+                temp_curve_pct = round(
+                    float(np.isfinite(temp_curve[valid_idx_np]).mean()) * 100.0, 1
+                )
+            else:
+                temp_source = "gradient"
+                temp_curve_pct = 0.0
+            if pres_curve is not None:
+                pres_source = f"curve:{pres_column}"
+                pres_curve_pct = round(
+                    float(np.isfinite(pres_curve[valid_idx_np]).mean()) * 100.0, 1
+                )
+            else:
+                pres_source = "gradient"
+                pres_curve_pct = 0.0
+            fs_rows = (
+                load_fluid_system_rows(project_id, df)
+                if req.use_fluid_systems
+                else None
+            )
+            fs_groups = (
+                [g for g in group_rows_by_system(fs_rows) if g[0]]
+                if fs_rows is not None
+                else []
+            )
             fluid_curves = estimate_fluid_properties(
-                tvd=tvd,
+                tvd=tvd_m,
                 temp_grad=req.temp_grad,
                 surf_temp=req.surf_temp,
                 pres_grad=req.pres_grad,
@@ -4813,62 +6232,174 @@ def workspace_hc_correction(
                 temp_curve=temp_curve,
                 pres_curve=pres_curve,
             )
+            # Per pressure system: recompute fluid properties with that system's inputs
+            # (blank inputs keep the request value) and scatter into the full-length curves.
+            fs_covered = np.zeros(len(df), dtype=bool)
+            fs_fields_overridden: set[str] = set()
+            for fs_key, fs_mask in fs_groups:
+                sys_vals = fs_rows.systems[fs_key]
+                gor_scf = sys_vals.get("gor_scf_stb")
+                if sys_vals.get("gas_sg") is not None:
+                    fs_fields_overridden.add("gas_gravity")
+                if sys_vals.get("oil_api") is not None:
+                    fs_fields_overridden.add("oil_api")
+                if gor_scf is not None:
+                    fs_fields_overridden.add("gor")
+                if sys_vals.get("formation_water_salinity_ppm") is not None:
+                    fs_fields_overridden.add("salinity_ppm")
+                sys_curves = estimate_fluid_properties(
+                    tvd=tvd_m,
+                    temp_grad=req.temp_grad,
+                    surf_temp=req.surf_temp,
+                    pres_grad=req.pres_grad,
+                    surf_pres=req.surf_pres,
+                    gas_gravity=float(sys_vals.get("gas_sg") or req.gas_gravity),
+                    oil_api=float(
+                        sys_vals["oil_api"]
+                        if sys_vals.get("oil_api") is not None
+                        else req.oil_api
+                    ),
+                    gor=(
+                        float(gor_scf) * SCF_STB_TO_SM3_SM3
+                        if gor_scf is not None
+                        else float(req.gor)
+                    ),
+                    salinity_ppm=float(
+                        sys_vals["formation_water_salinity_ppm"]
+                        if sys_vals.get("formation_water_salinity_ppm") is not None
+                        else req.salinity_ppm
+                    ),
+                    temp_curve=temp_curve,
+                    pres_curve=pres_curve,
+                )
+                for curve_key, curve_vals in sys_curves.items():
+                    base_vals = fluid_curves.get(curve_key)
+                    if base_vals is None or np.ndim(curve_vals) == 0:
+                        continue
+                    merged_vals = np.array(base_vals, dtype=float, copy=True)
+                    merged_vals[fs_mask] = np.asarray(curve_vals, dtype=float)[fs_mask]
+                    fluid_curves[curve_key] = merged_vals
+                fs_covered |= fs_mask
 
-            oil_column = next(
-                (
-                    curve_lookup[name]
-                    for name in ("OIL_FLAG", "VOIL")
-                    if name in curve_lookup
-                ),
-                None,
-            )
-            gas_column = next(
-                (
-                    curve_lookup[name]
-                    for name in ("GAS_FLAG", "VGAS")
-                    if name in curve_lookup
-                ),
-                None,
-            )
-            oil_weight = (
-                np.maximum(
-                    np.nan_to_num(
-                        pd.to_numeric(df[oil_column], errors="coerce").to_numpy(
-                            dtype=float
-                        ),
-                        nan=0.0,
+            hc_phase_counts: Dict[str, int] = {}
+            if req.hc_fluid_type == "oil":
+                oil_fraction = np.ones(len(df), dtype=float)
+                gas_fraction = np.zeros(len(df), dtype=float)
+                phase_source = "manual:oil"
+            elif req.hc_fluid_type == "gas":
+                oil_fraction = np.zeros(len(df), dtype=float)
+                gas_fraction = np.ones(len(df), dtype=float)
+                phase_source = "manual:gas"
+            else:
+                oil_column = next(
+                    (
+                        curve_lookup[name]
+                        for name in ("OIL_FLAG", "VOIL")
+                        if name in curve_lookup
                     ),
-                    0.0,
+                    None,
                 )
-                if oil_column is not None
-                else np.ones(len(df), dtype=float)
-            )
-            gas_weight = (
-                np.maximum(
-                    np.nan_to_num(
-                        pd.to_numeric(df[gas_column], errors="coerce").to_numpy(
-                            dtype=float
-                        ),
-                        nan=0.0,
+                gas_column = next(
+                    (
+                        curve_lookup[name]
+                        for name in ("GAS_FLAG", "VGAS")
+                        if name in curve_lookup
                     ),
-                    0.0,
+                    None,
                 )
-                if gas_column is not None
-                else np.zeros(len(df), dtype=float)
+                oil_weight = (
+                    np.maximum(
+                        np.nan_to_num(
+                            pd.to_numeric(df[oil_column], errors="coerce").to_numpy(
+                                dtype=float
+                            ),
+                            nan=0.0,
+                        ),
+                        0.0,
+                    )
+                    if oil_column is not None
+                    else np.ones(len(df), dtype=float)
+                )
+                gas_weight = (
+                    np.maximum(
+                        np.nan_to_num(
+                            pd.to_numeric(df[gas_column], errors="coerce").to_numpy(
+                                dtype=float
+                            ),
+                            nan=0.0,
+                        ),
+                        0.0,
+                    )
+                    if gas_column is not None
+                    else np.zeros(len(df), dtype=float)
+                )
+                total_hc_weight = oil_weight + gas_weight
+                has_log_phase = (
+                    oil_column is not None or gas_column is not None
+                ) and bool((total_hc_weight > 0).any())
+                oil_fraction = np.divide(
+                    oil_weight,
+                    total_hc_weight,
+                    out=np.ones_like(oil_weight),
+                    where=total_hc_weight > 0,
+                )
+                gas_fraction = np.divide(
+                    gas_weight,
+                    total_hc_weight,
+                    out=np.zeros_like(gas_weight),
+                    where=total_hc_weight > 0,
+                )
+                phase_source = "log_flags" if has_log_phase else "default_oil"
+                # On fluid-system rows, contacts (GOC/OWC/GWC/FWL...) or a single-phase
+                # system decide oil vs gas; elsewhere the log-flag blend is unchanged.
+                if fs_covered.any():
+                    contacts_list: List[Dict[str, Any]] = []
+                    try:
+                        with get_db() as c_session:
+                            c_proj = db_objects.Project.load(
+                                c_session, project_id=project_id
+                            )
+                            c_well = c_proj.get_well(
+                                resolve_db_well_name(project_id, well_name)
+                            )
+                            contacts_list = c_well.get_fluid_contacts().to_dict(
+                                "records"
+                            )
+                    except Exception as exc_c:
+                        logger.debug(f"HC correction: contacts unavailable: {exc_c}")
+                    contact_phase = _resolve_fluid_zone_array(
+                        df, df["DEPTH"], contacts_list
+                    )
+                    hc_phase = infer_hc_phase(fs_rows, contact_phase)
+                    hc_phase = np.where(fs_covered, hc_phase, "")
+                    is_gas = hc_phase == "GAS"
+                    is_oil = hc_phase == "OIL"
+                    if is_gas.any() or is_oil.any():
+                        phase_source = "fluid_systems_contacts"
+                    oil_fraction = np.where(
+                        is_gas, 0.0, np.where(is_oil, 1.0, oil_fraction)
+                    )
+                    gas_fraction = np.where(
+                        is_gas, 1.0, np.where(is_oil, 0.0, gas_fraction)
+                    )
+                    hc_phase_counts = {
+                        "gas_rows": int(is_gas.sum()),
+                        "oil_rows": int(is_oil.sum()),
+                    }
+            fluid_systems_meta = (
+                {
+                    "rows": int(fs_covered.sum()),
+                    "systems": sorted(
+                        str(fs_rows.systems[k]["name"]) for k, _ in fs_groups
+                    ),
+                    "fields_overridden": sorted(fs_fields_overridden),
+                    **hc_phase_counts,
+                }
+                if fs_covered.any()
+                else None
             )
-            total_hc_weight = oil_weight + gas_weight
-            oil_fraction = np.divide(
-                oil_weight,
-                total_hc_weight,
-                out=np.ones_like(oil_weight),
-                where=total_hc_weight > 0,
-            )
-            gas_fraction = np.divide(
-                gas_weight,
-                total_hc_weight,
-                out=np.zeros_like(gas_weight),
-                where=total_hc_weight > 0,
-            )
+            oil_pct = round(float(np.mean(oil_fraction[valid_idx_np])) * 100.0, 1)
+            gas_pct = round(float(np.mean(gas_fraction[valid_idx_np])) * 100.0, 1)
             fluid_curves["RHO_H"] = (
                 oil_fraction * fluid_curves["RHO_O"]
                 + gas_fraction * fluid_curves["RHO_G"]
@@ -4889,6 +6420,7 @@ def workspace_hc_correction(
                     else fluid_curves["RHO_H"]
                 ),
                 HI_hc=fluid_curves["HI_H"],
+                HI_water=fluid_curves["HI_W"],
             )
             if not np.isfinite(corr_angle).any():
                 raise ValueError(
@@ -4910,19 +6442,10 @@ def workspace_hc_correction(
 
         # Resolve coal and badhole exclusion masks up front (including manual overrides)
         # so neither coal seams nor washout/badhole intervals are ever HC-corrected.
-        baseline_coal = _resolve_baseline_coal_mask(
+        baseline_coal, coal_summary = _resolve_baseline_coal_mask_with_diagnostics(
             df,
             enable_coal_flagging=bool(req.enable_coal_flagging),
-            coal_rhob_max=req.coal_rhob_max,
-            coal_nphi_min=req.coal_nphi_min,
-            coal_window_size=req.coal_window_size,
-            coal_trend_factor=req.coal_trend_factor,
-            coal_buffer_pts=req.coal_buffer_pts,
-            coal_bridge_gap=req.coal_bridge_gap,
-            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-            coal_exclude_washout=req.coal_exclude_washout,
-            coal_washout_dcali=req.coal_washout_dcali,
-            coal_gr_max=req.coal_gr_max,
+            **_coal_kwargs_from_req(req),
         )
         if (
             not req.enable_coal_flagging
@@ -5032,6 +6555,45 @@ def workspace_hc_correction(
                 if req.mode == "dynamic"
                 else np.full(int(valid_mask.sum()), req.rho_hc, dtype=float)
             )
+            hi_hc_for_valid = (
+                fluid_curves["HI_H"][valid_mask.to_numpy()]
+                if req.mode == "dynamic"
+                else (float(req.hi_hc) if req.hi_hc is not None else None)
+            )
+            rho_mf_for_valid: Any = eff_mf_density
+            hi_mf_for_valid: Any = req.hi_mf
+            if req.mode == "dynamic":
+                t_val = fluid_curves["TEMP_FL"][valid_mask.to_numpy()]
+                p_val = fluid_curves["PRES_FL"][valid_mask.to_numpy()]
+                if eff_mud_type in ("OBM", "SBM"):
+                    rho_mf_dyn = obm_filtrate_density(
+                        t_val, p_val, base_oil_density=float(eff_mf_density)
+                    )
+                    rho_mf_for_valid = np.where(
+                        np.isfinite(rho_mf_dyn) & (rho_mf_dyn > 0),
+                        rho_mf_dyn,
+                        float(eff_mf_density),
+                    )
+                    if hi_mf_for_valid is None:
+                        hi_mf_for_valid = 1.0
+                else:
+                    sal_ppm_mf = float(eff_mf_salinity)
+                    sal_frac_mf = max(0.0, min(0.35, sal_ppm_mf / 1_000_000.0))
+                    rho_surf_ref = float(brine_density(25.0, 0.1013, sal_ppm_mf))
+                    rho_dyn_raw = brine_density(t_val, p_val, sal_ppm_mf)
+                    scale = (
+                        float(eff_mf_density) / rho_surf_ref
+                        if np.isfinite(rho_surf_ref) and rho_surf_ref > 0
+                        else 1.0
+                    )
+                    rho_mf_dyn = rho_dyn_raw * scale
+                    rho_mf_for_valid = np.where(
+                        np.isfinite(rho_mf_dyn) & (rho_mf_dyn > 0),
+                        rho_mf_dyn,
+                        float(eff_mf_density),
+                    )
+                    if hi_mf_for_valid is None:
+                        hi_mf_for_valid = rho_mf_for_valid * (1.0 - sal_frac_mf)
             vsh_target = (
                 vsh_gr_arr
                 if vsh_gr_arr is not None
@@ -5047,7 +6609,7 @@ def workspace_hc_correction(
                 rhob=rhob[valid_mask].to_numpy(dtype=float),
                 vsh_gr=vsh_target,
                 rho_hc=rho_hc_for_valid,
-                rho_mf=eff_mf_density,
+                rho_mf=rho_mf_for_valid,
                 salinity_ppm=eff_mf_salinity,
                 dry_sand_point=req.dry_sand_point,
                 dry_clay_point=req.dry_clay_point,
@@ -5055,9 +6617,10 @@ def workspace_hc_correction(
                 lithology_coeff=req.lithology_coeff,
                 target_mode=req.target_mode,
                 mud_type=eff_mud_type,
-                hi_mf=req.hi_mf,
+                hi_mf=hi_mf_for_valid,
                 dry_silt_point=req.dry_silt_point,
                 model=req.model,
+                hi_hc=hi_hc_for_valid,
             )
             invaded_saturation_full.loc[valid_mask] = invaded_saturation
         elif req.correction_method == "sxo_flushed_zone":
@@ -5203,6 +6766,39 @@ def workspace_hc_correction(
                     else eff_rho_mf * (1.0 - sal_frac)
                 )
             )
+            eff_rho_mf_sxo: Any = eff_rho_mf
+            eff_hi_mf_sxo: Any = eff_hi_mf
+            if req.mode == "dynamic":
+                t_val = fluid_curves["TEMP_FL"][valid_mask.to_numpy()]
+                p_val = fluid_curves["PRES_FL"][valid_mask.to_numpy()]
+                if eff_mud_type in ("OBM", "SBM"):
+                    rho_mf_dyn = obm_filtrate_density(
+                        t_val, p_val, base_oil_density=float(eff_rho_mf)
+                    )
+                    eff_rho_mf_sxo = np.where(
+                        np.isfinite(rho_mf_dyn) & (rho_mf_dyn > 0),
+                        rho_mf_dyn,
+                        float(eff_rho_mf),
+                    )
+                    if req.hi_mf is None:
+                        eff_hi_mf_sxo = 1.0
+                else:
+                    sal_ppm_sxo = float(eff_mf_salinity or 0.0)
+                    rho_surf_ref = float(brine_density(25.0, 0.1013, sal_ppm_sxo))
+                    rho_dyn_raw = brine_density(t_val, p_val, sal_ppm_sxo)
+                    scale = (
+                        float(eff_rho_mf) / rho_surf_ref
+                        if np.isfinite(rho_surf_ref) and rho_surf_ref > 0
+                        else 1.0
+                    )
+                    rho_mf_dyn = rho_dyn_raw * scale
+                    eff_rho_mf_sxo = np.where(
+                        np.isfinite(rho_mf_dyn) & (rho_mf_dyn > 0),
+                        rho_mf_dyn,
+                        float(eff_rho_mf),
+                    )
+                    if req.hi_mf is None:
+                        eff_hi_mf_sxo = eff_rho_mf_sxo * (1.0 - sal_frac)
             rho_hc_v = (
                 fluid_curves["RHO_H_APP"][valid_mask.to_numpy()]
                 if (req.mode == "dynamic" and req.use_apparent_elec_density)
@@ -5222,8 +6818,8 @@ def workspace_hc_correction(
                 rhob=rhob_valid,
                 sxo=sxo_arr,
                 rho_ma=float(req.dry_sand_point[1]),
-                rho_mf=eff_rho_mf,
-                hi_mf=eff_hi_mf,
+                rho_mf=eff_rho_mf_sxo,
+                hi_mf=eff_hi_mf_sxo,
                 rho_hc=rho_hc_v,
                 hi_hc=hi_hc_v,
                 use_apparent_hc_density=not (
@@ -5276,6 +6872,16 @@ def workspace_hc_correction(
         hc_active = valid_mask & (hc_flag_full >= 0.5)
         n_valid = int(valid_mask.sum())
         n_hc = int(hc_active.sum())
+        n_hc_shifted = (
+            int(
+                (
+                    ((nphi_hc_full.loc[hc_active] - nphi.loc[hc_active]).abs() > 1e-4)
+                    | ((rhob_hc_full.loc[hc_active] - rhob.loc[hc_active]).abs() > 1e-4)
+                ).sum()
+            )
+            if n_hc > 0
+            else 0
+        )
         mean_vsh_gr_hc = (
             round(float(vsh_gr_s.loc[hc_active].mean()), 4)
             if (n_hc > 0 and vsh_gr_s.loc[hc_active].notna().any())
@@ -5301,6 +6907,14 @@ def workspace_hc_correction(
             )
         else:
             mean_corr_angle = float(np.mean(finite_corr_angles))
+
+        def _median_fluid(key: str, digits: int = 3) -> Optional[float]:
+            if key not in fluid_curves:
+                return None
+            vals = np.asarray(fluid_curves[key], dtype=float)[valid_mask.to_numpy()]
+            vals = vals[np.isfinite(vals)]
+            return round(float(np.median(vals)), digits) if vals.size > 0 else None
+
         qc_assertions = _evaluate_hc_qc_assertions(
             nphi_raw=nphi.loc[valid_mask],
             rhob_raw=rhob.loc[valid_mask],
@@ -5318,9 +6932,29 @@ def workspace_hc_correction(
         )
         hc_summary = {
             "correction_method": req.correction_method,
+            "mode": req.mode,
             "tvd_source": tvd_source,
+            "tvd_unit": tvd_unit_resolved,
+            "tvd_valid_pct": tvd_valid_pct,
+            "temp_source": temp_source,
+            "temp_curve_pct": temp_curve_pct,
+            "pres_source": pres_source,
+            "pres_curve_pct": pres_curve_pct,
+            "phase_source": phase_source,
+            "oil_pct": oil_pct,
+            "gas_pct": gas_pct,
+            "median_temp_c": _median_fluid("TEMP_FL", 1),
+            "median_pres_mpa": _median_fluid("PRES_FL", 2),
+            "median_rho_w": _median_fluid("RHO_W", 3),
+            "median_hi_w": _median_fluid("HI_W", 3),
+            "median_rho_h": _median_fluid(
+                "RHO_H_APP" if req.use_apparent_elec_density else "RHO_H", 3
+            ),
+            "median_hi_h": _median_fluid("HI_H", 3),
+            "fluid_systems_applied": fluid_systems_meta,
             "corr_angle": round(mean_corr_angle, 2),
             "hc_flagged_count": n_hc,
+            "hc_shifted_count": n_hc_shifted,
             "coal_excluded_count": int((valid_mask & coal_mask).sum()),
             "badhole_excluded_count": int(
                 (valid_mask & badhole_mask & (~coal_mask)).sum()
@@ -5459,16 +7093,7 @@ def workspace_den_correction(
             coal_mask = _compute_coal_mask(
                 df,
                 enable_coal_flagging=True,
-                coal_rhob_max=req.coal_rhob_max,
-                coal_nphi_min=req.coal_nphi_min,
-                coal_window_size=req.coal_window_size,
-                coal_trend_factor=req.coal_trend_factor,
-                coal_buffer_pts=req.coal_buffer_pts,
-                coal_bridge_gap=req.coal_bridge_gap,
-                coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-                coal_exclude_washout=req.coal_exclude_washout,
-                coal_washout_dcali=req.coal_washout_dcali,
-                coal_gr_max=req.coal_gr_max,
+                **_coal_kwargs_from_req(req),
             )
         else:
             coal_mask = pd.Series(False, index=df.index, dtype=bool)
@@ -5654,32 +7279,108 @@ def _resolve_active_matrix_endpoints_for_den_corr(
     return (sand_n, sand_r), (clay_n, clay_r), rho_w
 
 
-def _prepare_badhole_reconstructed_rhob(
+def _prepare_badhole_reconstructed_nd(
     df: pd.DataFrame,
     req: Any,
     badhole_mask: pd.Series,
     coal_mask: pd.Series,
     lith_model: str = "",
     method: str = "auto",
+    nphi_method: Optional[str] = None,
+    nphi_scope: str = "severe_only",
+    nphi_dcali_threshold: float = 3.5,
+    nphi_max_threshold: float = 0.45,
+    nphi_conf_threshold: float = 0.50,
+    use_env_corr_in_mild: bool = True,
     include_nphi: bool = False,
     ridge_alpha: float = 1.0,
     use_existing_qaqc: bool = True,
-) -> Tuple[pd.Series, pd.Series, pd.Series, Dict[str, Any]]:
-    """Prepare badhole-reconstructed RHOB curves (RHOB_DEN_CORR, RHOB_SYN, DEN_CORR_FLAG) and QC summary.
+    dtc_scope: str = "off",
+    dtc_method: str = "auto",
+    dtc_dcali_threshold: float = 4.5,
+    dts_scope: str = "off",
+    dts_method: str = "auto",
+    dts_dcali_threshold: float = 2.5,
+    feather_pts: int = 0,
+    exclude_hc_from_calibration: bool = False,
+) -> Dict[str, Any]:
+    """Prepare badhole-reconstructed RHOB and NPHI curves and joint QC summaries.
 
-    When ``use_existing_qaqc`` is True and a QAQC-computed ``RHOB_DEN_CORR`` + ``DEN_CORR_FLAG``
-    already covers the active badhole depths, those curves are reused verbatim; otherwise
-    :func:`reconstruct_badhole_rhob` is executed using the well's good-hole intervals and
-    active endpoints.
+    Reconstructs ``RHOB_DEN_CORR``/``RHOB_SYN``/``DEN_CORR_FLAG`` on all active badhole depths
+    and (unless ``nphi_scope == 'rhob_only'``) ``NPHI_NEU_CORR``/``NPHI_SYN``/``NEU_CORR_FLAG``
+    according to ``nphi_scope`` (``'severe_only'`` default or ``'all_badhole'``).
+
+    When ``use_existing_qaqc`` is True and QAQC-computed curves already cover ALL active
+    RHOB and NPHI badhole depths, those curves are reused verbatim; otherwise
+    :func:`reconstruct_badhole_nd` runs fresh on good-hole calibration intervals.
     """
     use_enh = bool(getattr(req, "use_enhanced_logs", False))
     rhob_col = _resolve_log_column(
         df, "RHOB", use_hc_corrected=False, use_enhanced=use_enh
     )
     if rhob_col is None:
-        raise ValueError("RHOB curve is required for badhole RHOB reconstruction")
+        raise ValueError("RHOB curve is required for badhole reconstruction")
     rhob_raw = pd.to_numeric(df[rhob_col], errors="coerce")
+
+    nphi_col = _resolve_log_column(
+        df, "NPHI", use_hc_corrected=False, use_enhanced=use_enh
+    )
+    nphi_raw = (
+        pd.to_numeric(df[nphi_col], errors="coerce") if nphi_col is not None else None
+    )
+    nphi_arr = nphi_raw.to_numpy(dtype=float) if nphi_raw is not None else None
+    dcali_arr = (
+        pd.to_numeric(df["DCALI"], errors="coerce").to_numpy(dtype=float)
+        if "DCALI" in df.columns
+        else None
+    )
+    nphi_env_s = (
+        pd.to_numeric(df["NPHI_ENV_CORR"], errors="coerce")
+        if "NPHI_ENV_CORR" in df.columns
+        else None
+    )
+    nphi_env_arr = (
+        nphi_env_s.to_numpy(dtype=float)
+        if nphi_env_s is not None and nphi_env_s.notna().any()
+        else None
+    )
+    nphi_conf_arr = (
+        pd.to_numeric(df["NPHI_QC_CONF"], errors="coerce").to_numpy(dtype=float)
+        if "NPHI_QC_CONF" in df.columns
+        else None
+    )
+
     active_bh = badhole_mask & (~coal_mask)
+    scope_norm = (nphi_scope or "severe_only").strip().lower()
+    if scope_norm in ("none", "off", "disabled"):
+        scope_norm = "rhob_only"
+    elif scope_norm in ("all", "full"):
+        scope_norm = "all_badhole"
+    elif scope_norm == "severe":
+        scope_norm = "severe_only"
+
+    active_nphi_np, mild_bh_np = resolve_badhole_nphi_mask(
+        badhole_mask=badhole_mask.to_numpy(dtype=bool),
+        coal_mask=coal_mask.to_numpy(dtype=bool),
+        scope=scope_norm,
+        nphi=nphi_arr,
+        dcali=dcali_arr,
+        nphi_qc_conf=nphi_conf_arr,
+        dcali_threshold=nphi_dcali_threshold,
+        nphi_max=nphi_max_threshold,
+        conf_threshold=nphi_conf_threshold,
+    )
+    nphi_enabled = scope_norm != "rhob_only" and nphi_raw is not None
+    active_nphi_s = pd.Series(
+        active_nphi_np if nphi_enabled else np.zeros(len(df), dtype=bool),
+        index=df.index,
+        dtype=bool,
+    )
+    mild_bh_s = pd.Series(
+        mild_bh_np if nphi_enabled else active_bh.to_numpy(dtype=bool),
+        index=df.index,
+        dtype=bool,
+    )
 
     if (
         use_existing_qaqc
@@ -5688,16 +7389,33 @@ def _prepare_badhole_reconstructed_rhob(
     ):
         existing_corr = pd.to_numeric(df["RHOB_DEN_CORR"], errors="coerce")
         existing_flag = pd.to_numeric(df["DEN_CORR_FLAG"], errors="coerce").fillna(0.0)
-        reusable = (existing_flag >= 0.5) & existing_corr.notna()
-        # Only reuse an existing curve if it genuinely covers ALL active badhole depths
-        # (prevents newly added manual badhole overrides from inheriting raw washout RHOB).
-        if (not active_bh.any()) or (not (active_bh & (~reusable)).any()):
+        reusable_rhob = (existing_flag >= 0.5) & existing_corr.notna()
+        rhob_covered = (not active_bh.any()) or (
+            not (active_bh & (~reusable_rhob)).any()
+        )
+
+        nphi_covered = True
+        existing_nphi_corr = None
+        existing_nphi_flag = None
+        reusable_nphi = pd.Series(False, index=df.index, dtype=bool)
+        if nphi_enabled and active_nphi_s.any():
+            if "NPHI_NEU_CORR" in df.columns and "NEU_CORR_FLAG" in df.columns:
+                existing_nphi_corr = pd.to_numeric(df["NPHI_NEU_CORR"], errors="coerce")
+                existing_nphi_flag = pd.to_numeric(
+                    df["NEU_CORR_FLAG"], errors="coerce"
+                ).fillna(0.0)
+                reusable_nphi = (existing_nphi_flag >= 0.5) & existing_nphi_corr.notna()
+                nphi_covered = not (active_nphi_s & (~reusable_nphi)).any()
+            else:
+                nphi_covered = False
+
+        if rhob_covered and nphi_covered:
             rhob_syn_s = (
                 pd.to_numeric(df["RHOB_SYN"], errors="coerce")
                 if "RHOB_SYN" in df.columns
                 else pd.Series(np.nan, index=df.index, dtype=float)
             )
-            splice_mask = active_bh & reusable
+            splice_mask = active_bh & reusable_rhob
             rhob_corr_s = rhob_raw.copy()
             rhob_corr_s.loc[splice_mask] = existing_corr.loc[splice_mask]
             flag_s = pd.Series(0.0, index=df.index, dtype=float)
@@ -5710,7 +7428,7 @@ def _prepare_badhole_reconstructed_rhob(
                 & (rhob_raw >= 1.70)
                 & (rhob_raw <= 3.05)
             )
-            qc_rmse = qc_mae = qc_r2 = qc_bias = None
+            qc_rmse = qc_mae = qc_r2 = qc_ccc = qc_r = qc_bias = None
             if rhob_syn_s.notna().any() and good_hole.any():
                 ok = good_hole & rhob_syn_s.notna()
                 if ok.any():
@@ -5723,6 +7441,18 @@ def _prepare_badhole_reconstructed_rhob(
                     ss_tot = float(np.sum((yt - np.mean(yt)) ** 2))
                     if ss_tot > 1e-12:
                         qc_r2 = round(float(1.0 - np.sum(err**2) / ss_tot), 4)
+                    if len(yt) > 1:
+                        vx, vy = float(np.var(yt)), float(np.var(yp))
+                        cxy = float(np.mean((yt - np.mean(yt)) * (yp - np.mean(yp))))
+                        denom = vx + vy + (float(np.mean(yt)) - float(np.mean(yp))) ** 2
+                        if denom > 1e-12:
+                            qc_ccc = round(
+                                float(max(-1.0, min(1.0, 2.0 * cxy / denom))), 4
+                            )
+                        if vx > 1e-12 and vy > 1e-12:
+                            qc_r = round(
+                                float(max(-1.0, min(1.0, cxy / np.sqrt(vx * vy)))), 4
+                            )
 
             delta_ok = splice_mask & rhob_raw.notna()
             mean_drhob = (
@@ -5747,7 +7477,7 @@ def _prepare_badhole_reconstructed_rhob(
             )
             n_valid = int((rhob_raw.notna() | splice_mask).sum())
             n_recon = int(splice_mask.sum())
-            summary: Dict[str, Any] = {
+            rhob_summary: Dict[str, Any] = {
                 "source": "qaqc",
                 "method_requested": method,
                 "method_used": "qaqc_curve",
@@ -5762,6 +7492,8 @@ def _prepare_badhole_reconstructed_rhob(
                 "good_hole_rmse": qc_rmse,
                 "good_hole_mae": qc_mae,
                 "good_hole_r2": qc_r2,
+                "good_hole_ccc": qc_ccc,
+                "good_hole_pearson_r": qc_r,
                 "good_hole_bias": qc_bias,
                 "mean_drhob": mean_drhob,
                 "mean_abs_drhob": mean_abs_drhob,
@@ -5769,16 +7501,193 @@ def _prepare_badhole_reconstructed_rhob(
                 "nphi_washout_risk_count": 0,
                 "warnings": [],
             }
-            return rhob_corr_s, rhob_syn_s, flag_s, summary
 
-    nphi_col = _resolve_log_column(
-        df, "NPHI", use_hc_corrected=False, use_enhanced=use_enh
-    )
-    nphi_arr = (
-        pd.to_numeric(df[nphi_col], errors="coerce").to_numpy(dtype=float)
-        if nphi_col is not None
-        else None
-    )
+            # Prepare NPHI reuse outputs
+            nphi_syn_s = (
+                pd.to_numeric(df["NPHI_SYN"], errors="coerce")
+                if "NPHI_SYN" in df.columns
+                else pd.Series(np.nan, index=df.index, dtype=float)
+            )
+            nphi_corr_s = (
+                nphi_raw.copy()
+                if nphi_raw is not None
+                else pd.Series(np.nan, index=df.index, dtype=float)
+            )
+            neu_flag_s = pd.Series(0.0, index=df.index, dtype=float)
+            nphi_mod_mask = pd.Series(False, index=df.index, dtype=bool)
+            mild_env_count = 0
+
+            if nphi_enabled and nphi_raw is not None:
+                if use_env_corr_in_mild and nphi_env_s is not None and mild_bh_s.any():
+                    mild_env_ok = mild_bh_s & nphi_env_s.notna()
+                    if mild_env_ok.any():
+                        nphi_corr_s.loc[mild_env_ok] = nphi_env_s.loc[mild_env_ok].clip(
+                            -0.05, 0.60
+                        )
+                        nphi_mod_mask |= mild_env_ok
+                        mild_env_count = int(mild_env_ok.sum())
+                if existing_nphi_corr is not None:
+                    n_splice = active_nphi_s & reusable_nphi
+                    nphi_corr_s.loc[n_splice] = existing_nphi_corr.loc[n_splice]
+                    neu_flag_s.loc[n_splice] = 1.0
+                    nphi_mod_mask |= n_splice
+                else:
+                    n_splice = pd.Series(False, index=df.index, dtype=bool)
+
+                gh_n = (
+                    (~badhole_mask)
+                    & (~coal_mask)
+                    & nphi_raw.notna()
+                    & (nphi_raw >= -0.05)
+                    & (nphi_raw <= 0.60)
+                )
+                nq_rmse = nq_mae = nq_r2 = nq_ccc = nq_r = nq_bias = None
+                if nphi_syn_s.notna().any() and gh_n.any():
+                    ok_n = gh_n & nphi_syn_s.notna()
+                    if ok_n.any():
+                        ytn = nphi_raw.loc[ok_n].to_numpy(dtype=float)
+                        ypn = nphi_syn_s.loc[ok_n].to_numpy(dtype=float)
+                        err_n = ypn - ytn
+                        nq_rmse = round(float(np.sqrt(np.mean(err_n**2))), 4)
+                        nq_mae = round(float(np.mean(np.abs(err_n))), 4)
+                        nq_bias = round(float(np.mean(err_n)), 4)
+                        ss_tot_n = float(np.sum((ytn - np.mean(ytn)) ** 2))
+                        if ss_tot_n > 1e-12:
+                            nq_r2 = round(float(1.0 - np.sum(err_n**2) / ss_tot_n), 4)
+                        if len(ytn) > 1:
+                            vxn, vyn = float(np.var(ytn)), float(np.var(ypn))
+                            cxyn = float(
+                                np.mean((ytn - np.mean(ytn)) * (ypn - np.mean(ypn)))
+                            )
+                            denomn = (
+                                vxn
+                                + vyn
+                                + (float(np.mean(ytn)) - float(np.mean(ypn))) ** 2
+                            )
+                            if denomn > 1e-12:
+                                nq_ccc = round(
+                                    float(max(-1.0, min(1.0, 2.0 * cxyn / denomn))), 4
+                                )
+                            if vxn > 1e-12 and vyn > 1e-12:
+                                nq_r = round(
+                                    float(
+                                        max(-1.0, min(1.0, cxyn / np.sqrt(vxn * vyn)))
+                                    ),
+                                    4,
+                                )
+                n_delta_ok = n_splice & nphi_raw.notna()
+                mean_dnphi = (
+                    round(
+                        float(
+                            (
+                                nphi_corr_s.loc[n_delta_ok] - nphi_raw.loc[n_delta_ok]
+                            ).mean()
+                        ),
+                        4,
+                    )
+                    if n_delta_ok.any()
+                    else 0.0
+                )
+                mean_abs_dnphi = (
+                    round(
+                        float(
+                            (nphi_corr_s.loc[n_delta_ok] - nphi_raw.loc[n_delta_ok])
+                            .abs()
+                            .mean()
+                        ),
+                        4,
+                    )
+                    if n_delta_ok.any()
+                    else 0.0
+                )
+                n_valid_n = int((nphi_raw.notna() | n_splice).sum())
+                n_recon_n = int(n_splice.sum())
+                nphi_summary: Dict[str, Any] = {
+                    "source": "qaqc",
+                    "enabled": True,
+                    "scope": scope_norm,
+                    "dcali_threshold": float(nphi_dcali_threshold),
+                    "nphi_max_threshold": float(nphi_max_threshold),
+                    "method_requested": nphi_method or "auto",
+                    "method_used": "qaqc_curve" if n_recon_n > 0 else "none",
+                    "predictors_used": ["NPHI_NEU_CORR"] if n_recon_n > 0 else [],
+                    "reconstructed_count": n_recon_n,
+                    "severe_badhole_count": int(active_nphi_s.sum()),
+                    "mild_badhole_count": int(mild_bh_s.sum()),
+                    "mild_env_corr_count": mild_env_count,
+                    "valid_count": n_valid_n,
+                    "reconstructed_pct": round((n_recon_n / n_valid_n) * 100.0, 1)
+                    if n_valid_n > 0
+                    else 0.0,
+                    "good_hole_count": int(gh_n.sum()),
+                    "good_hole_rmse": nq_rmse,
+                    "good_hole_mae": nq_mae,
+                    "good_hole_r2": nq_r2,
+                    "good_hole_ccc": nq_ccc,
+                    "good_hole_pearson_r": nq_r,
+                    "good_hole_bias": nq_bias,
+                    "mean_dnphi": mean_dnphi,
+                    "mean_abs_dnphi": mean_abs_dnphi,
+                    "hc_risk_count": 0,
+                    "warnings": [],
+                }
+            else:
+                nphi_summary = {
+                    "source": "qaqc",
+                    "enabled": False,
+                    "scope": scope_norm,
+                    "method_requested": nphi_method or "auto",
+                    "method_used": "disabled",
+                    "predictors_used": [],
+                    "reconstructed_count": 0,
+                    "severe_badhole_count": 0,
+                    "mild_badhole_count": int(active_bh.sum()),
+                    "mild_env_corr_count": 0,
+                    "valid_count": int(nphi_raw.notna().sum())
+                    if nphi_raw is not None
+                    else 0,
+                    "reconstructed_pct": 0.0,
+                    "good_hole_count": 0,
+                    "good_hole_rmse": None,
+                    "good_hole_mae": None,
+                    "good_hole_r2": None,
+                    "good_hole_bias": None,
+                    "mean_dnphi": 0.0,
+                    "mean_abs_dnphi": 0.0,
+                    "hc_risk_count": 0,
+                    "warnings": [],
+                }
+
+            joint_summary: Dict[str, Any] = {
+                "source": "qaqc",
+                "nphi_scope": scope_norm,
+                "nphi_enabled": nphi_enabled,
+                "joint_multivariate": False,
+                "anti_circular_enforced": False,
+                "badhole_rhob_count": int(active_bh.sum()),
+                "badhole_nphi_count": int(active_nphi_s.sum()),
+                "mild_badhole_count": int(mild_bh_s.sum()),
+                "mild_env_corr_count": mild_env_count,
+                "vsh_dn_vs_gr_mae": None,
+                "vsh_dn_vs_gr_median_abs": None,
+                "phantom_crossover_count": 0,
+                "rhob": rhob_summary,
+                "nphi": nphi_summary,
+                "warnings": [],
+            }
+            return {
+                "rhob_corr": rhob_corr_s,
+                "rhob_syn": rhob_syn_s,
+                "den_flag": flag_s,
+                "nphi_corr": nphi_corr_s,
+                "nphi_syn": nphi_syn_s,
+                "neu_flag": neu_flag_s,
+                "nphi_modified_mask": nphi_mod_mask,
+                "rhob_summary": rhob_summary,
+                "nphi_summary": nphi_summary,
+                "joint_summary": joint_summary,
+            }
+
     gr_col = _resolve_log_column(df, "GR", use_hc_corrected=False, use_enhanced=use_enh)
     gr_arr = (
         pd.to_numeric(df[gr_col], errors="coerce").to_numpy(dtype=float)
@@ -5791,6 +7700,27 @@ def _prepare_badhole_reconstructed_rhob(
     dtc_arr = (
         pd.to_numeric(df[dtc_col], errors="coerce").to_numpy(dtype=float)
         if dtc_col is not None
+        else None
+    )
+    dts_col = next(
+        (c for c in ("DTS", "DTSM", "DT4S", "DTSH") if c in df.columns), None
+    )
+    dts_arr = (
+        pd.to_numeric(df[dts_col], errors="coerce").to_numpy(dtype=float)
+        if dts_col is not None
+        else None
+    )
+    dtc_conf_col = next(
+        (c for c in ("DTC_QC_CONF", "DT_QC_CONF") if c in df.columns), None
+    )
+    dtc_conf_arr = (
+        pd.to_numeric(df[dtc_conf_col], errors="coerce").to_numpy(dtype=float)
+        if dtc_conf_col is not None
+        else None
+    )
+    dts_conf_arr = (
+        pd.to_numeric(df["DTS_QC_CONF"], errors="coerce").to_numpy(dtype=float)
+        if "DTS_QC_CONF" in df.columns
         else None
     )
     rt_col = next(
@@ -5809,11 +7739,6 @@ def _prepare_badhole_reconstructed_rhob(
     depth_arr = (
         pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
         if "DEPTH" in df.columns
-        else None
-    )
-    dcali_arr = (
-        pd.to_numeric(df["DCALI"], errors="coerce").to_numpy(dtype=float)
-        if "DCALI" in df.columns
         else None
     )
     hc_arr = (
@@ -5838,11 +7763,24 @@ def _prepare_badhole_reconstructed_rhob(
         phin_sh_val = float(getattr(req, "phin_sh", clay_pt[0]))
         phid_sh_val = float(getattr(req, "phid_sh", 0.05))
 
-    rhob_corr_np, rhob_syn_np, flag_np, summary = reconstruct_badhole_rhob(
+    # Resolve matrix/fluid acoustic slowness matching active lithology
+    lith_l = (lith_model or "").strip().lower()
+    if lith_l == "carbonate":
+        carb_type = str(getattr(req, "carbonate_type", "limestone")).strip().lower()
+        dt_ma_val = float(
+            Config.MINERALS_LOG_VALUE["DOLOMITE"]["DTC"]
+            if carb_type == "dolostone"
+            else Config.MINERALS_LOG_VALUE["CALCITE"]["DTC"]
+        )
+    else:
+        dt_ma_val = float(Config.MINERALS_LOG_VALUE["QUARTZ"]["DTC"])
+    dt_fl_val = float(getattr(req, "sonic_fluid_dt", 189.0) or 189.0)
+
+    nd_res = reconstruct_badhole_nd(
         rhob=rhob_raw.to_numpy(dtype=float),
+        nphi=nphi_arr,
         badhole_mask=badhole_mask.to_numpy(dtype=bool),
         coal_mask=coal_mask.to_numpy(dtype=bool),
-        nphi=nphi_arr,
         vsh_gr=vsh_arr,
         gr=gr_arr,
         dtc=dtc_arr,
@@ -5850,38 +7788,160 @@ def _prepare_badhole_reconstructed_rhob(
         depth=depth_arr,
         dcali=dcali_arr,
         hc_flag=hc_arr,
+        nphi_env_corr=nphi_env_arr,
+        nphi_qc_conf=nphi_conf_arr,
         method=method,
-        include_nphi=include_nphi,
+        nphi_method=nphi_method,
+        nphi_scope=scope_norm,
+        nphi_dcali_threshold=nphi_dcali_threshold,
+        nphi_max_threshold=nphi_max_threshold,
+        nphi_conf_threshold=nphi_conf_threshold,
+        use_env_corr_in_mild=use_env_corr_in_mild,
+        include_nphi_for_rhob=include_nphi,
         ridge_alpha=ridge_alpha,
         rho_ma=rho_ma_val,
         phin_sh=phin_sh_val,
         phid_sh=phid_sh_val,
         rho_water=rho_w,
+        dt_ma=dt_ma_val,
+        dt_fl=dt_fl_val,
+        dts=dts_arr,
+        dtc_qc_conf=dtc_conf_arr,
+        dts_qc_conf=dts_conf_arr,
+        dtc_scope=dtc_scope,
+        dtc_method=dtc_method,
+        dtc_dcali_threshold=dtc_dcali_threshold,
+        dts_scope=dts_scope,
+        dts_method=dts_method,
+        dts_dcali_threshold=dts_dcali_threshold,
+        feather_pts=int(feather_pts),
+        exclude_hc_from_calibration=bool(exclude_hc_from_calibration),
     )
-    summary["source"] = "inline"
-    summary["rho_ma"] = round(rho_ma_val, 4)
-    summary["phin_sh"] = round(phin_sh_val, 4)
-    summary["phid_sh"] = round(phid_sh_val, 4)
 
-    return (
-        pd.Series(rhob_corr_np, index=df.index, dtype=float),
-        pd.Series(rhob_syn_np, index=df.index, dtype=float),
-        pd.Series(flag_np, index=df.index, dtype=float),
-        summary,
+    rhob_summary = nd_res["rhob_summary"]
+    nphi_summary = nd_res["nphi_summary"]
+    dtc_summary = nd_res["dtc_summary"]
+    dts_summary = nd_res["dts_summary"]
+    joint_summary = nd_res["joint_summary"]
+    rhob_summary["source"] = "inline"
+    rhob_summary["rho_ma"] = round(rho_ma_val, 4)
+    rhob_summary["phin_sh"] = round(phin_sh_val, 4)
+    rhob_summary["phid_sh"] = round(phid_sh_val, 4)
+    nphi_summary["source"] = "inline"
+    dtc_summary["source"] = "inline"
+    dts_summary["source"] = "inline"
+    joint_summary["source"] = "inline"
+
+    rhob_corr_s = pd.Series(nd_res["rhob_corr"], index=df.index, dtype=float)
+    rhob_syn_s = pd.Series(nd_res["rhob_syn"], index=df.index, dtype=float)
+    den_flag_s = pd.Series(nd_res["rhob_flag"], index=df.index, dtype=float)
+    nphi_corr_s = pd.Series(nd_res["nphi_corr"], index=df.index, dtype=float)
+    nphi_syn_s = pd.Series(nd_res["nphi_syn"], index=df.index, dtype=float)
+    neu_flag_s = pd.Series(nd_res["nphi_flag"], index=df.index, dtype=float)
+    dtc_corr_s = (
+        pd.Series(nd_res["dtc_corr"], index=df.index, dtype=float)
+        if nd_res.get("dtc_corr") is not None
+        else None
     )
+    dtc_syn_s = (
+        pd.Series(nd_res["dtc_syn"], index=df.index, dtype=float)
+        if nd_res.get("dtc_syn") is not None
+        else None
+    )
+    dtc_flag_s = (
+        pd.Series(nd_res["dtc_flag"], index=df.index, dtype=float)
+        if nd_res.get("dtc_flag") is not None
+        else None
+    )
+    dts_corr_s = (
+        pd.Series(nd_res["dts_corr"], index=df.index, dtype=float)
+        if nd_res.get("dts_corr") is not None
+        else None
+    )
+    dts_syn_s = (
+        pd.Series(nd_res["dts_syn"], index=df.index, dtype=float)
+        if nd_res.get("dts_syn") is not None
+        else None
+    )
+    dts_flag_s = (
+        pd.Series(nd_res["dts_flag"], index=df.index, dtype=float)
+        if nd_res.get("dts_flag") is not None
+        else None
+    )
+
+    nphi_mod_mask = neu_flag_s >= 0.5
+    if (
+        nphi_enabled
+        and use_env_corr_in_mild
+        and nphi_env_s is not None
+        and mild_bh_s.any()
+    ):
+        nphi_mod_mask = nphi_mod_mask | (mild_bh_s & nphi_env_s.notna())
+
+    return {
+        "rhob_corr": rhob_corr_s,
+        "rhob_syn": rhob_syn_s,
+        "den_flag": den_flag_s,
+        "nphi_corr": nphi_corr_s,
+        "nphi_syn": nphi_syn_s,
+        "neu_flag": neu_flag_s,
+        "dtc_corr": dtc_corr_s,
+        "dtc_syn": dtc_syn_s,
+        "dtc_flag": dtc_flag_s,
+        "dts_corr": dts_corr_s,
+        "dts_syn": dts_syn_s,
+        "dts_flag": dts_flag_s,
+        "nphi_modified_mask": nphi_mod_mask,
+        "rhob_summary": rhob_summary,
+        "nphi_summary": nphi_summary,
+        "dtc_summary": dtc_summary,
+        "dts_summary": dts_summary,
+        "joint_summary": joint_summary,
+    }
+
+
+def _prepare_badhole_reconstructed_rhob(
+    df: pd.DataFrame,
+    req: Any,
+    badhole_mask: pd.Series,
+    coal_mask: pd.Series,
+    lith_model: str = "",
+    method: str = "auto",
+    include_nphi: bool = False,
+    ridge_alpha: float = 1.0,
+    use_existing_qaqc: bool = True,
+) -> Tuple[pd.Series, pd.Series, pd.Series, Dict[str, Any]]:
+    """Backward-compatible RHOB-only wrapper around :func:`_prepare_badhole_reconstructed_nd`."""
+    res = _prepare_badhole_reconstructed_nd(
+        df=df,
+        req=req,
+        badhole_mask=badhole_mask,
+        coal_mask=coal_mask,
+        lith_model=lith_model,
+        method=method,
+        nphi_scope="rhob_only",
+        include_nphi=include_nphi,
+        ridge_alpha=ridge_alpha,
+        use_existing_qaqc=use_existing_qaqc,
+    )
+    return res["rhob_corr"], res["rhob_syn"], res["den_flag"], res["rhob_summary"]
 
 
 @router.post(
+    "/wells/{well_name}/badhole_nd_reconstruct",
+    summary="Jointly reconstruct badhole-affected RHOB and NPHI with decoupled severity masks",
+)
+@router.post(
     "/wells/{well_name}/badhole_rhob_reconstruct",
-    summary="Reconstruct badhole-affected RHOB using good-hole calibrated Ridge, Gardner sonic, or NPHI+VSH_GR",
+    summary="Reconstruct badhole-affected RHOB (and severe-washout NPHI) using good-hole calibrated Ridge, Sonic, or crossplot physics",
 )
 def workspace_badhole_rhob_reconstruct(
     project_id: int, well_name: str, req: WorkspaceBadholeRhobReconstructRequest
 ) -> Dict[str, Any]:
-    """QAQC curve-level bulk density reconstruction across flagged BADHOLE (excluding coal) intervals.
+    """QAQC curve-level bulk density & neutron porosity reconstruction across flagged BADHOLE (excluding coal) intervals.
 
-    Produces RHOB_DEN_CORR (spliced), RHOB_SYN (continuous synthetic for good-hole QC),
-    and DEN_CORR_FLAG without modifying RHOB_HC, NPHI_HC, or HC_FLAG.
+    Produces RHOB_DEN_CORR / RHOB_SYN / DEN_CORR_FLAG and (when ``nphi_scope != 'rhob_only'``)
+    NPHI_NEU_CORR / NPHI_SYN / NEU_CORR_FLAG without modifying RHOB_HC, NPHI_HC, or HC_FLAG.
     """
     try:
         df = _get_filtered_well_df(
@@ -5889,19 +7949,10 @@ def workspace_badhole_rhob_reconstruct(
         )
         df = _apply_qc_weighted_inputs(df, req)
 
-        baseline_coal = _resolve_baseline_coal_mask(
+        baseline_coal, coal_summary = _resolve_baseline_coal_mask_with_diagnostics(
             df,
             enable_coal_flagging=bool(req.enable_coal_flagging),
-            coal_rhob_max=req.coal_rhob_max,
-            coal_nphi_min=req.coal_nphi_min,
-            coal_window_size=req.coal_window_size,
-            coal_trend_factor=req.coal_trend_factor,
-            coal_buffer_pts=req.coal_buffer_pts,
-            coal_bridge_gap=req.coal_bridge_gap,
-            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-            coal_exclude_washout=req.coal_exclude_washout,
-            coal_washout_dcali=req.coal_washout_dcali,
-            coal_gr_max=req.coal_gr_max,
+            **_coal_kwargs_from_req(req),
         )
         baseline_badhole = _resolve_baseline_badhole_mask(
             df, auto_detect_if_missing=True
@@ -5910,29 +7961,92 @@ def workspace_badhole_rhob_reconstruct(
             df, baseline_coal, baseline_badhole, req.manual_overrides
         )
 
-        rhob_corr_s, rhob_syn_s, flag_s, summary = _prepare_badhole_reconstructed_rhob(
+        nd_res = _prepare_badhole_reconstructed_nd(
             df=df,
             req=req,
             badhole_mask=badhole_mask,
             coal_mask=coal_mask,
             lith_model="",
             method=req.method,
+            nphi_method=req.nphi_method,
+            nphi_scope=req.nphi_scope,
+            nphi_dcali_threshold=float(req.nphi_dcali_threshold),
+            nphi_max_threshold=float(req.nphi_max_threshold),
+            nphi_conf_threshold=float(req.nphi_conf_threshold),
+            use_env_corr_in_mild=bool(req.use_env_corr_in_mild),
             include_nphi=bool(req.include_nphi),
             ridge_alpha=float(req.ridge_alpha),
             use_existing_qaqc=False,
+            dtc_scope=req.dtc_scope,
+            dtc_method=req.dtc_method,
+            dtc_dcali_threshold=float(req.dtc_dcali_threshold),
+            dts_scope=req.dts_scope,
+            dts_method=req.dts_method,
+            dts_dcali_threshold=float(req.dts_dcali_threshold),
+            feather_pts=int(req.feather_pts),
+            exclude_hc_from_calibration=bool(req.exclude_hc_from_calibration),
         )
+        rhob_corr_s = nd_res["rhob_corr"]
+        rhob_syn_s = nd_res["rhob_syn"]
+        flag_s = nd_res["den_flag"]
+        nphi_corr_s = nd_res["nphi_corr"]
+        nphi_syn_s = nd_res["nphi_syn"]
+        neu_flag_s = nd_res["neu_flag"]
+        dtc_corr_s = nd_res.get("dtc_corr")
+        dtc_syn_s = nd_res.get("dtc_syn")
+        dtc_flag_s = nd_res.get("dtc_flag")
+        dts_corr_s = nd_res.get("dts_corr")
+        dts_syn_s = nd_res.get("dts_syn")
+        dts_flag_s = nd_res.get("dts_flag")
+        summary = nd_res["rhob_summary"]
+        nphi_summary = nd_res["nphi_summary"]
+        dtc_summary = nd_res.get("dtc_summary") or {"enabled": False}
+        dts_summary = nd_res.get("dts_summary") or {"enabled": False}
+        joint_summary = nd_res["joint_summary"]
         summary["source"] = "qaqc"
+        nphi_summary["source"] = "qaqc"
+        dtc_summary["source"] = "qaqc"
+        dts_summary["source"] = "qaqc"
+        joint_summary["source"] = "qaqc"
 
-        out_df = pd.DataFrame(
-            {
-                "DEPTH": df["DEPTH"],
-                "RHOB_DEN_CORR": rhob_corr_s,
-                "RHOB_SYN": rhob_syn_s,
-                "DEN_CORR_FLAG": flag_s,
-            }
-        )
+        out_cols: Dict[str, Any] = {
+            "DEPTH": df["DEPTH"],
+            "RHOB_DEN_CORR": rhob_corr_s,
+            "RHOB_SYN": rhob_syn_s,
+            "DEN_CORR_FLAG": flag_s,
+        }
         save_cols = ["RHOB_DEN_CORR", "RHOB_SYN", "DEN_CORR_FLAG"]
         valid_save = rhob_corr_s.notna() | rhob_syn_s.notna()
+        if nphi_summary.get("enabled"):
+            out_cols["NPHI_NEU_CORR"] = nphi_corr_s
+            out_cols["NPHI_SYN"] = nphi_syn_s
+            out_cols["NEU_CORR_FLAG"] = neu_flag_s
+            save_cols.extend(["NPHI_NEU_CORR", "NPHI_SYN", "NEU_CORR_FLAG"])
+            valid_save = valid_save | nphi_corr_s.notna() | nphi_syn_s.notna()
+        if (
+            dtc_summary.get("enabled")
+            and dtc_corr_s is not None
+            and dtc_syn_s is not None
+            and dtc_flag_s is not None
+        ):
+            out_cols["DTC_CORR"] = dtc_corr_s
+            out_cols["DTC_SYN"] = dtc_syn_s
+            out_cols["DTC_CORR_FLAG"] = dtc_flag_s
+            save_cols.extend(["DTC_CORR", "DTC_SYN", "DTC_CORR_FLAG"])
+            valid_save = valid_save | dtc_corr_s.notna() | dtc_syn_s.notna()
+        if (
+            dts_summary.get("enabled")
+            and dts_corr_s is not None
+            and dts_syn_s is not None
+            and dts_flag_s is not None
+        ):
+            out_cols["DTS_CORR"] = dts_corr_s
+            out_cols["DTS_SYN"] = dts_syn_s
+            out_cols["DTS_CORR_FLAG"] = dts_flag_s
+            save_cols.extend(["DTS_CORR", "DTS_SYN", "DTS_CORR_FLAG"])
+            valid_save = valid_save | dts_corr_s.notna() | dts_syn_s.notna()
+
+        out_df = pd.DataFrame(out_cols)
         saved_rows = 0
         if req.save:
             saved_rows = _save_curves_to_well(
@@ -5955,6 +8069,28 @@ def workspace_badhole_rhob_reconstruct(
                     "good_hole_rmse": summary.get("good_hole_rmse"),
                     "good_hole_r2": summary.get("good_hole_r2"),
                     "reconstructed_count": summary.get("reconstructed_count"),
+                    "nphi_scope": req.nphi_scope,
+                    "nphi_method": req.nphi_method,
+                    "nphi_method_used": nphi_summary.get("method_used"),
+                    "nphi_good_hole_rmse": nphi_summary.get("good_hole_rmse"),
+                    "nphi_good_hole_r2": nphi_summary.get("good_hole_r2"),
+                    "nphi_reconstructed_count": nphi_summary.get("reconstructed_count"),
+                    "dtc_scope": req.dtc_scope,
+                    "dtc_method": req.dtc_method,
+                    "dtc_method_used": dtc_summary.get("method_used"),
+                    "dtc_good_hole_rmse": dtc_summary.get("good_hole_rmse"),
+                    "dtc_good_hole_r2": dtc_summary.get("good_hole_r2"),
+                    "dtc_reconstructed_count": dtc_summary.get("reconstructed_count"),
+                    "dts_scope": req.dts_scope,
+                    "dts_method": req.dts_method,
+                    "dts_method_used": dts_summary.get("method_used"),
+                    "dts_good_hole_rmse": dts_summary.get("good_hole_rmse"),
+                    "dts_good_hole_r2": dts_summary.get("good_hole_r2"),
+                    "dts_reconstructed_count": dts_summary.get("reconstructed_count"),
+                    "feather_pts": int(req.feather_pts),
+                    "exclude_hc_from_calibration": bool(
+                        req.exclude_hc_from_calibration
+                    ),
                 }
             },
             persist_db=bool(req.save),
@@ -5964,6 +8100,11 @@ def workspace_badhole_rhob_reconstruct(
         return {
             "well_name": well_name,
             "reconstruct_summary": summary,
+            "nphi_reconstruct_summary": nphi_summary,
+            "dtc_reconstruct_summary": dtc_summary,
+            "dts_reconstruct_summary": dts_summary,
+            "joint_summary": joint_summary,
+            "coal_summary": coal_summary,
             "saved": req.save,
             "saved_rows": saved_rows,
             "stats": stats_out,
@@ -5973,7 +8114,7 @@ def workspace_badhole_rhob_reconstruct(
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(
-            status_code=500, detail=f"Badhole RHOB reconstruction failed: {e}"
+            status_code=500, detail=f"Badhole reconstruction failed: {e}"
         ) from e
 
 
@@ -6017,6 +8158,8 @@ def workspace_badhole_flagging(
             rhob_trend_factor=float(req.rhob_trend_factor),
             cali_spike_threshold=float(req.cali_spike_threshold),
             cali_deriv_threshold=float(req.cali_deriv_threshold),
+            buffer_pts=int(req.buffer_pts),
+            bridge_gap=int(req.bridge_gap),
         )
         out_cols = ["DEPTH", "BADHOLE", "BADHOLE_BASE"]
         if "BS" in bh_df.columns and bh_df["BS"].notna().any():
@@ -6314,6 +8457,9 @@ def _batch_evaluate_zone(
                 "RHOB_DEN_CORR",
                 "RHOB_SYN",
                 "DEN_CORR_FLAG",
+                "NPHI_NEU_CORR",
+                "NPHI_SYN",
+                "NEU_CORR_FLAG",
             )
             if col in lithology_data
         }
@@ -6801,26 +8947,27 @@ def workspace_lithology(
         crossplot_meta: Dict[str, Any] = {}
         carbonate_summary: Optional[Dict[str, Any]] = None
         badhole_rhob_summary: Optional[Dict[str, Any]] = None
+        badhole_nphi_summary: Optional[Dict[str, Any]] = None
+        badhole_nd_summary: Optional[Dict[str, Any]] = None
         bh_recon_curves: Dict[str, pd.Series] = {}
         save_cols: List[str] = []
         requested_logs: List[str] = []
+        # Rows where badhole reconstruction replaced the measured curve (provenance)
+        bh_spliced_masks: Dict[str, pd.Series] = {}
+        mm_input_provenance: Optional[List[Dict[str, Any]]] = None
+        mm_warnings: List[str] = []
+        mm_diagnostics: Dict[str, Any] = {}
 
         enable_coal = bool(req.enable_coal_flagging)
-        baseline_coal = _resolve_baseline_coal_mask(
+        baseline_coal, coal_summary = _resolve_baseline_coal_mask_with_diagnostics(
             df,
             enable_coal_flagging=enable_coal,
-            coal_rhob_max=req.coal_rhob_max,
-            coal_nphi_min=req.coal_nphi_min,
-            coal_window_size=req.coal_window_size,
-            coal_trend_factor=req.coal_trend_factor,
-            coal_buffer_pts=req.coal_buffer_pts,
-            coal_bridge_gap=req.coal_bridge_gap,
-            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-            coal_exclude_washout=req.coal_exclude_washout,
-            coal_washout_dcali=req.coal_washout_dcali,
-            coal_gr_max=req.coal_gr_max,
+            **_coal_kwargs_from_req(req),
         )
         bh_mode = (req.badhole_treatment or "none").strip().lower()
+        if model == "multi_mineral" and "badhole_treatment" not in req.model_fields_set:
+            # Multi-mineral default: repair + de-weight washouts rather than invert raw pad data
+            bh_mode = "reconstruct"
         baseline_badhole = _resolve_baseline_badhole_mask(
             df, auto_detect_if_missing=(bh_mode != "none")
         )
@@ -6829,35 +8976,90 @@ def workspace_lithology(
         )
         active_badhole = badhole_mask & (~coal_mask)
 
-        # Badhole RHOB reconstruction splices repaired RHOB on active_badhole BEFORE
+        # Badhole RHOB (+ NPHI) reconstruction splices repaired logs on active_badhole BEFORE
         # lithology modeling, leaving good-hole (including HC-corrected) intervals untouched.
         if bh_mode == "reconstruct" and active_badhole.any():
-            rhob_corr_s, rhob_syn_s, den_flag_s, badhole_rhob_summary = (
-                _prepare_badhole_reconstructed_rhob(
-                    df=df,
-                    req=req,
-                    badhole_mask=badhole_mask,
-                    coal_mask=coal_mask,
-                    lith_model=model,
-                    method=req.badhole_rhob_method,
-                    include_nphi=bool(req.badhole_rhob_include_nphi),
-                    use_existing_qaqc=bool(req.use_qaqc_rhob_recon),
-                )
+            nd_res = _prepare_badhole_reconstructed_nd(
+                df=df,
+                req=req,
+                badhole_mask=badhole_mask,
+                coal_mask=coal_mask,
+                lith_model=model,
+                method=req.badhole_rhob_method,
+                nphi_method=req.badhole_nphi_method,
+                nphi_scope=req.badhole_nphi_scope,
+                nphi_dcali_threshold=float(req.badhole_nphi_dcali_threshold),
+                nphi_max_threshold=float(req.badhole_nphi_max_threshold),
+                use_env_corr_in_mild=bool(req.badhole_use_env_corr_in_mild),
+                include_nphi=bool(req.badhole_rhob_include_nphi),
+                use_existing_qaqc=bool(req.use_qaqc_rhob_recon),
             )
+            rhob_corr_s = nd_res["rhob_corr"]
+            rhob_syn_s = nd_res["rhob_syn"]
+            den_flag_s = nd_res["den_flag"]
+            nphi_corr_s = nd_res["nphi_corr"]
+            nphi_syn_s = nd_res["nphi_syn"]
+            neu_flag_s = nd_res["neu_flag"]
+            nphi_mod_mask = nd_res["nphi_modified_mask"]
+            badhole_rhob_summary = nd_res["rhob_summary"]
+            badhole_nphi_summary = nd_res["nphi_summary"]
+            badhole_nd_summary = nd_res["joint_summary"]
+
             splice_bh = active_badhole & rhob_corr_s.notna()
+            splice_nphi_bh = active_badhole & nphi_mod_mask & nphi_corr_s.notna()
             if splice_bh.any():
+                bh_spliced_masks["RHOB"] = splice_bh
+            if splice_nphi_bh.any():
+                bh_spliced_masks["NPHI"] = splice_nphi_bh
+            if splice_bh.any() or splice_nphi_bh.any():
                 df = df.copy()
-                for rhob_target_col in ("RHOB", "RHOB_ENH", "RHOB_HC"):
-                    if rhob_target_col in df.columns:
-                        df[rhob_target_col] = pd.to_numeric(
-                            df[rhob_target_col], errors="coerce"
-                        )
-                        df.loc[splice_bh, rhob_target_col] = rhob_corr_s.loc[splice_bh]
+                if splice_bh.any():
+                    for rhob_target_col in ("RHOB", "RHOB_ENH", "RHOB_HC"):
+                        if rhob_target_col in df.columns:
+                            df[rhob_target_col] = pd.to_numeric(
+                                df[rhob_target_col], errors="coerce"
+                            )
+                            df.loc[splice_bh, rhob_target_col] = rhob_corr_s.loc[
+                                splice_bh
+                            ]
+                if splice_nphi_bh.any():
+                    for nphi_target_col in ("NPHI", "NPHI_ENH", "NPHI_HC"):
+                        if nphi_target_col in df.columns:
+                            df[nphi_target_col] = pd.to_numeric(
+                                df[nphi_target_col], errors="coerce"
+                            )
+                            df.loc[splice_nphi_bh, nphi_target_col] = nphi_corr_s.loc[
+                                splice_nphi_bh
+                            ]
+                if (
+                    bool(req.use_qaqc_rhob_recon)
+                    and "DTC_CORR" in df.columns
+                    and "DTC_CORR_FLAG" in df.columns
+                ):
+                    dtc_c = pd.to_numeric(df["DTC_CORR"], errors="coerce")
+                    dtc_f = pd.to_numeric(df["DTC_CORR_FLAG"], errors="coerce").fillna(
+                        0.0
+                    )
+                    splice_dtc_bh = (dtc_f >= 0.5) & dtc_c.notna()
+                    if splice_dtc_bh.any():
+                        bh_spliced_masks["DTC"] = splice_dtc_bh
+                        for dtc_target_col in ("DTC", "DT", "DTCO", "AC"):
+                            if dtc_target_col in df.columns:
+                                df[dtc_target_col] = pd.to_numeric(
+                                    df[dtc_target_col], errors="coerce"
+                                )
+                                df.loc[splice_dtc_bh, dtc_target_col] = dtc_c.loc[
+                                    splice_dtc_bh
+                                ]
             bh_recon_curves = {
                 "RHOB_DEN_CORR": rhob_corr_s,
                 "RHOB_SYN": rhob_syn_s,
                 "DEN_CORR_FLAG": den_flag_s,
             }
+            if badhole_nphi_summary.get("enabled"):
+                bh_recon_curves["NPHI_NEU_CORR"] = nphi_corr_s
+                bh_recon_curves["NPHI_SYN"] = nphi_syn_s
+                bh_recon_curves["NEU_CORR_FLAG"] = neu_flag_s
 
         if model == "ssc":
             nphi, rhob = _select_nphi_rhob(
@@ -7353,14 +9555,32 @@ def workspace_lithology(
                             except (TypeError, ValueError):
                                 continue
                 pef_barite_mask |= pef_s.notna() & (pef_s > 10.0)
+                pef_barite_rows = int((pef_barite_mask & pef_s.notna()).sum())
                 if pef_barite_mask.any():
                     masked_pef = pef_s.where(~pef_barite_mask, np.nan)
                     if not masked_pef.notna().any() and len(input_logs) > 2:
                         input_logs.pop("PEF", None)
+                        mm_warnings.append(
+                            "PEF dropped from the inversion: every sample is barite-affected "
+                            "(PEF > 10 b/e, barite flag, or barite hole section)."
+                        )
                     else:
                         input_logs["PEF"] = masked_pef
                     finite_counts = sum(s.notna() for s in input_logs.values())
                     valid_mask = finite_counts >= min(3, len(input_logs))
+            else:
+                pef_barite_rows = 0
+
+            mm_input_provenance, prov_warnings = _multi_mineral_input_provenance(
+                df,
+                requested_logs,
+                input_logs,
+                use_hc_corrected=bool(req.use_hc_corrected),
+                use_enhanced=bool(req.use_enhanced_logs),
+                bh_spliced_masks=bh_spliced_masks,
+                pef_barite_rows=pef_barite_rows,
+            )
+            mm_warnings.extend(prov_warnings)
             if not valid_mask.any():
                 raise ValueError(
                     "No depth rows carry enough valid measurements for multi-mineral "
@@ -7423,6 +9643,18 @@ def workspace_lithology(
                 if rt_s.loc[valid_mask].notna().any():
                     rt_data = rt_s.loc[valid_mask].to_numpy(dtype=float)
 
+            # Bad-hole down-weighting inside the inversion. Measured pad curves (RHOB, PEF/U)
+            # are almost ignored in washouts; NPHI and DTC are moderately de-weighted. Curves
+            # replaced by badhole reconstruction are modelled values, so they are kept as a
+            # soft prior (0.30) instead of being trusted like a good-hole measurement.
+            mm_bh_mask = None
+            mm_bh_weights: Dict[str, float] = {}
+            if bh_mode != "none" and active_badhole.loc[valid_mask].any():
+                mm_bh_mask = active_badhole.loc[valid_mask].to_numpy(dtype=bool)
+                for spliced_log in bh_spliced_masks:
+                    if spliced_log in ("RHOB", "NPHI"):
+                        mm_bh_weights[spliced_log] = 0.30
+
             res_df = mm_model.estimate_lithology(
                 logs={
                     name: series[valid_mask].to_numpy(dtype=float)
@@ -7432,7 +9664,32 @@ def workspace_lithology(
                 auto_scale=req.auto_scale,
                 phi_max=req.phi_max,
                 linearize_pef=req.linearize_pef,
+                bad_hole_mask=mm_bh_mask,
+                bad_hole_channel_weights=mm_bh_weights or None,
             )
+
+            mm_diagnostics = dict(getattr(mm_model, "last_diagnostics", {}) or {})
+            n_lin = len(mm_diagnostics.get("linear_logs") or input_logs)
+            n_unknowns = int(
+                mm_diagnostics.get("n_unknowns") or (len(selected_minerals) + 1)
+            )
+            if "N_LOGS_USED" in res_df.columns:
+                n_used = pd.to_numeric(res_df["N_LOGS_USED"], errors="coerce")
+                # Low confidence: the row lost one or more selected curves, or the row's
+                # own equations (finite logs + closure) are fewer than the unknowns.
+                low_conf = n_used.notna() & (
+                    (n_used < n_lin) | ((n_used + 1) < n_unknowns)
+                )
+                res_df["MM_LOW_CONF"] = np.where(n_used.notna(), low_conf, np.nan)
+            mm_warnings.extend(
+                _multi_mineral_determinacy_warnings(
+                    mm_diagnostics, selected_minerals, rt_data is not None
+                )
+            )
+            # The inversion's stage-2 fluid partition (fixed Rw / a / m / n defaults) is QC
+            # only. Keep it out of SWT / BVW / VOIL / VGAS / VWATER, which belong to the
+            # Saturation step and feed pay cutoffs, HC density and the lithology fluid fill.
+            res_df = res_df.rename(columns=MULTI_MINERAL_FLUID_QC_RENAME)
 
             for col in res_df.columns:
                 col_series = pd.Series(np.nan, index=df.index, dtype=float)
@@ -7443,13 +9700,17 @@ def workspace_lithology(
                     col_vals, errors="coerce"
                 ).to_numpy(dtype=float)
                 out_df[col] = col_series
+                # RESID_<LOG> curves are returned for inspection but not persisted.
                 if col.startswith("V") or col in (
                     "PHIT_CONSTRUCTED",
-                    "SWT",
-                    "BVW",
+                    "SWT_MM",
+                    "BVW_MM",
                     "AVG_ERROR",
                     "CHI2_ERROR",
+                    "MISFIT_RMS",
                     "OPTIMIZER_SUCCESS",
+                    "N_LOGS_USED",
+                    "MM_LOW_CONF",
                 ):
                     save_cols.append(col)
 
@@ -7622,6 +9883,38 @@ def workspace_lithology(
                     out_df.loc[active_coal, mcol] = 1.0 if mcol == "VCOAL" else 0.0
             if "PHIT_CONSTRUCTED" in out_df.columns:
                 out_df.loc[active_coal, "PHIT_CONSTRUCTED"] = 0.0
+            if model == "multi_mineral":
+                # Coal has no effective pore space: water-saturated convention, no HC.
+                coal_fluid = {
+                    "SWT_MM": 1.0,
+                    "BVW_MM": 0.0,
+                    "VWATER_MM": 0.0,
+                    "VOIL_MM": 0.0,
+                    "VGAS_MM": 0.0,
+                }
+                for fcol, fval in coal_fluid.items():
+                    if fcol in out_df.columns:
+                        out_df.loc[active_coal, fcol] = fval
+                # The inversion had no coal endmember, so its misfit there is not a
+                # measure of the coal volumes now reported.
+                for qcol in (
+                    "AVG_ERROR",
+                    "CHI2_ERROR",
+                    "MISFIT_RMS",
+                    "OPTIMIZER_SUCCESS",
+                    "N_LOGS_USED",
+                    "BADHOLE_DEWEIGHTED",
+                ):
+                    if qcol in out_df.columns:
+                        out_df.loc[active_coal, qcol] = np.nan
+                for rcol in [
+                    c
+                    for c in out_df.columns
+                    if c.endswith("_RECONSTRUCTED") or c.startswith("RESID_")
+                ]:
+                    out_df.loc[active_coal, rcol] = np.nan
+                if "MM_LOW_CONF" in out_df.columns:
+                    out_df.loc[active_coal, "MM_LOW_CONF"] = np.nan
             if "VCOAL" not in save_cols and "VCOAL" in out_df.columns:
                 save_cols.append("VCOAL")
         elif "VCOAL" in out_df.columns:
@@ -7812,6 +10105,35 @@ def workspace_lithology(
                     if extra_c in out_df.columns:
                         out_df.loc[active_badhole, extra_c] = np.nan
 
+        # Interpolated / nulled badhole volumes no longer come from the inversion, so its
+        # misfit, convergence and reconstructed-log fields are meaningless there.
+        mm_qc_cols = (
+            "AVG_ERROR",
+            "CHI2_ERROR",
+            "MISFIT_RMS",
+            "OPTIMIZER_SUCCESS",
+            "N_LOGS_USED",
+            "BADHOLE_DEWEIGHTED",
+        )
+        if (
+            model == "multi_mineral"
+            and bh_mode in ("interpolate", "ignore", "null", "nan")
+            and active_badhole.any()
+        ):
+            # Fluid QC curves are not interpolated: the stage-2 partition in washouts was
+            # driven by corrupted porosity, so it is nulled (and the row flagged) instead.
+            for qcol in mm_qc_cols + MULTI_MINERAL_FLUID_QC_COLS:
+                if qcol in out_df.columns:
+                    out_df.loc[active_badhole, qcol] = np.nan
+            for rcol in [
+                c
+                for c in out_df.columns
+                if c.endswith("_RECONSTRUCTED") or c.startswith("RESID_")
+            ]:
+                out_df.loc[active_badhole, rcol] = np.nan
+            if "MM_LOW_CONF" in out_df.columns:
+                out_df.loc[active_badhole, "MM_LOW_CONF"] = 1.0
+
         if model == "ssc":
             out_df["VSHALE"] = out_df["VCLAY"] + out_df["VSILT"]
         else:
@@ -7835,6 +10157,27 @@ def workspace_lithology(
                 "null",
                 "nan",
             )
+            # Multi-mineral QC diagnostics are per-run values: always overwrite nulls so a
+            # previous run's misfit does not survive in rows nulled by badhole treatment.
+            qc_save_cols = (
+                [
+                    c
+                    for c in (
+                        "AVG_ERROR",
+                        "CHI2_ERROR",
+                        "MISFIT_RMS",
+                        "OPTIMIZER_SUCCESS",
+                        "N_LOGS_USED",
+                        "MM_LOW_CONF",
+                        *MULTI_MINERAL_FLUID_QC_COLS,
+                    )
+                    if c in save_cols
+                ]
+                if model == "multi_mineral" and not should_clear_nulls
+                else []
+            )
+            if qc_save_cols:
+                save_df = save_df.drop(columns=qc_save_cols)
             if req.save:
                 saved_rows = _save_curves_to_well(
                     project_id,
@@ -7842,8 +10185,21 @@ def workspace_lithology(
                     save_df,
                     clear_nulls=should_clear_nulls,
                 )
+                if qc_save_cols:
+                    _save_curves_to_well(
+                        project_id,
+                        well_name,
+                        out_df.loc[valid_save_mask, ["DEPTH"] + qc_save_cols],
+                        clear_nulls=True,
+                    )
             else:
                 _update_in_memory_well_cache(project_id, well_name, save_df)
+                if qc_save_cols:
+                    _update_in_memory_well_cache(
+                        project_id,
+                        well_name,
+                        out_df.loc[valid_save_mask, ["DEPTH"] + qc_save_cols],
+                    )
 
         _record_well_model_config(
             project_id,
@@ -7913,6 +10269,7 @@ def workspace_lithology(
                 ),
                 "silt_line_angle": req.silt_line_angle,
                 "badhole_treatment": bh_mode,
+                "badhole_nphi_scope": req.badhole_nphi_scope,
             },
             persist_db=bool(req.save),
         )
@@ -7938,11 +10295,91 @@ def workspace_lithology(
                 if not opt_valid.empty
                 else None,
             }
-            if "rt_col" in locals() and rt_col and "SWT" in out_df:
-                sw_s = pd.to_numeric(out_df["SWT"], errors="coerce").dropna()
-                voil_s = pd.to_numeric(out_df.get("VOIL"), errors="coerce").dropna()
-                vgas_s = pd.to_numeric(out_df.get("VGAS"), errors="coerce").dropna()
+            low_conf_s = (
+                pd.to_numeric(out_df["MM_LOW_CONF"], errors="coerce")
+                if "MM_LOW_CONF" in out_df
+                else None
+            )
+            dew_s = (
+                pd.to_numeric(out_df["BADHOLE_DEWEIGHTED"], errors="coerce")
+                if "BADHOLE_DEWEIGHTED" in out_df
+                else None
+            )
+            n_solved = int(low_conf_s.notna().sum()) if low_conf_s is not None else 0
+            n_low = int((low_conf_s >= 0.5).sum()) if low_conf_s is not None else 0
+            mm_summary.update(
+                {
+                    "input_provenance": mm_input_provenance,
+                    "warnings": mm_warnings,
+                    "linear_logs": mm_diagnostics.get("linear_logs"),
+                    "n_equations": mm_diagnostics.get("n_equations"),
+                    "n_unknowns": mm_diagnostics.get("n_unknowns"),
+                    "under_determined": mm_diagnostics.get("under_determined"),
+                    "bad_hole_channel_weights": mm_diagnostics.get(
+                        "bad_hole_channel_weights"
+                    ),
+                    "badhole_deweighted_rows": int((dew_s >= 0.5).sum())
+                    if dew_s is not None
+                    else 0,
+                    "low_conf_rows": n_low,
+                    "low_conf_pct": round(100.0 * n_low / n_solved, 1)
+                    if n_solved
+                    else None,
+                }
+            )
+            rms_valid = (
+                pd.to_numeric(out_df["MISFIT_RMS"], errors="coerce").dropna()
+                if "MISFIT_RMS" in out_df
+                else pd.Series(dtype=float)
+            )
+            mm_summary.update(
+                {
+                    "misfit_rms_mean": round(float(rms_valid.mean()), 3)
+                    if not rms_valid.empty
+                    else None,
+                    "misfit_rms_p50": round(float(rms_valid.median()), 3)
+                    if not rms_valid.empty
+                    else None,
+                    "chi2_dof": (
+                        int(mm_diagnostics["n_equations"])
+                        - int(mm_diagnostics["n_unknowns"])
+                        if mm_diagnostics.get("n_equations") is not None
+                        and mm_diagnostics.get("n_unknowns") is not None
+                        else None
+                    ),
+                    "chi2_rows": int(chi2_valid.size),
+                    "misfit_excluded_coal_rows": int((valid_mask & coal_mask).sum()),
+                    "misfit_excluded_badhole_rows": int(active_badhole.sum())
+                    if bh_mode in ("interpolate", "ignore", "null", "nan")
+                    else 0,
+                    "per_log_misfit": _multi_mineral_per_log_misfit(
+                        out_df, mm_diagnostics.get("tool_sigma") or {}
+                    ),
+                }
+            )
+            if "rt_col" in locals() and rt_col and "SWT_MM" in out_df:
+                # Porous, non-coal rows only so coal's SWT_MM = 1 convention doesn't bias it
+                phi_c = pd.to_numeric(out_df.get("PHIT_CONSTRUCTED"), errors="coerce")
+                porous = (phi_c > 0.01) & ~coal_mask
+                sw_s = pd.to_numeric(
+                    out_df["SWT_MM"].where(porous), errors="coerce"
+                ).dropna()
+                voil_s = (
+                    pd.to_numeric(
+                        out_df["VOIL_MM"].where(porous), errors="coerce"
+                    ).dropna()
+                    if "VOIL_MM" in out_df
+                    else pd.Series(dtype=float)
+                )
+                vgas_s = (
+                    pd.to_numeric(
+                        out_df["VGAS_MM"].where(porous), errors="coerce"
+                    ).dropna()
+                    if "VGAS_MM" in out_df
+                    else pd.Series(dtype=float)
+                )
                 mm_summary["rt_curve"] = rt_col
+                mm_summary["sw_curve"] = "SWT_MM"
                 mm_summary["sw_mean"] = (
                     round(float(sw_s.mean()), 3) if not sw_s.empty else None
                 )
@@ -7964,6 +10401,9 @@ def workspace_lithology(
             "multi_mineral_summary": mm_summary,
             "carbonate_summary": carbonate_summary,
             "badhole_rhob_summary": badhole_rhob_summary,
+            "badhole_nphi_summary": badhole_nphi_summary,
+            "badhole_nd_summary": badhole_nd_summary,
+            "coal_summary": coal_summary,
             **dataframe_to_columnar(out_df),
         }
     except ValueError as e:
@@ -8358,19 +10798,10 @@ def workspace_porosity(
         df = _apply_qc_weighted_inputs(df, req)
         lith_model = (req.lithology_model or "").lower()
         enable_coal = bool(req.enable_coal_flagging)
-        baseline_coal = _resolve_baseline_coal_mask(
+        baseline_coal, coal_summary = _resolve_baseline_coal_mask_with_diagnostics(
             df,
             enable_coal_flagging=enable_coal,
-            coal_rhob_max=req.coal_rhob_max,
-            coal_nphi_min=req.coal_nphi_min,
-            coal_window_size=req.coal_window_size,
-            coal_trend_factor=req.coal_trend_factor,
-            coal_buffer_pts=req.coal_buffer_pts,
-            coal_bridge_gap=req.coal_bridge_gap,
-            coal_adaptive_shoulder=req.coal_adaptive_shoulder,
-            coal_exclude_washout=req.coal_exclude_washout,
-            coal_washout_dcali=req.coal_washout_dcali,
-            coal_gr_max=req.coal_gr_max,
+            **_coal_kwargs_from_req(req),
         )
         bh_mode = (req.badhole_treatment or "none").strip().lower()
         baseline_badhole = _resolve_baseline_badhole_mask(
@@ -8382,6 +10813,8 @@ def workspace_porosity(
         active_badhole = badhole_mask & (~coal_mask)
 
         badhole_rhob_summary: Optional[Dict[str, Any]] = None
+        badhole_nphi_summary: Optional[Dict[str, Any]] = None
+        badhole_nd_summary: Optional[Dict[str, Any]] = None
         bh_recon_curves: Dict[str, pd.Series] = {}
         nphi, rhob = _select_nphi_rhob(
             df,
@@ -8389,27 +10822,49 @@ def workspace_porosity(
             use_enhanced=req.use_enhanced_logs,
         )
         if bh_mode == "reconstruct" and active_badhole.any():
-            rhob_corr_s, rhob_syn_s, den_flag_s, badhole_rhob_summary = (
-                _prepare_badhole_reconstructed_rhob(
-                    df=df,
-                    req=req,
-                    badhole_mask=badhole_mask,
-                    coal_mask=coal_mask,
-                    lith_model=lith_model,
-                    method=req.badhole_rhob_method,
-                    include_nphi=bool(req.badhole_rhob_include_nphi),
-                    use_existing_qaqc=bool(req.use_qaqc_rhob_recon),
-                )
+            nd_res = _prepare_badhole_reconstructed_nd(
+                df=df,
+                req=req,
+                badhole_mask=badhole_mask,
+                coal_mask=coal_mask,
+                lith_model=lith_model,
+                method=req.badhole_rhob_method,
+                nphi_method=req.badhole_nphi_method,
+                nphi_scope=req.badhole_nphi_scope,
+                nphi_dcali_threshold=float(req.badhole_nphi_dcali_threshold),
+                nphi_max_threshold=float(req.badhole_nphi_max_threshold),
+                use_env_corr_in_mild=bool(req.badhole_use_env_corr_in_mild),
+                include_nphi=bool(req.badhole_rhob_include_nphi),
+                use_existing_qaqc=bool(req.use_qaqc_rhob_recon),
             )
+            rhob_corr_s = nd_res["rhob_corr"]
+            rhob_syn_s = nd_res["rhob_syn"]
+            den_flag_s = nd_res["den_flag"]
+            nphi_corr_s = nd_res["nphi_corr"]
+            nphi_syn_s = nd_res["nphi_syn"]
+            neu_flag_s = nd_res["neu_flag"]
+            nphi_mod_mask = nd_res["nphi_modified_mask"]
+            badhole_rhob_summary = nd_res["rhob_summary"]
+            badhole_nphi_summary = nd_res["nphi_summary"]
+            badhole_nd_summary = nd_res["joint_summary"]
+
             splice_bh = active_badhole & rhob_corr_s.notna()
             if splice_bh.any():
                 rhob = rhob.copy()
                 rhob.loc[splice_bh] = rhob_corr_s.loc[splice_bh]
+            splice_nphi_bh = active_badhole & nphi_mod_mask & nphi_corr_s.notna()
+            if splice_nphi_bh.any():
+                nphi = nphi.copy()
+                nphi.loc[splice_nphi_bh] = nphi_corr_s.loc[splice_nphi_bh]
             bh_recon_curves = {
                 "RHOB_DEN_CORR": rhob_corr_s,
                 "RHOB_SYN": rhob_syn_s,
                 "DEN_CORR_FLAG": den_flag_s,
             }
+            if badhole_nphi_summary.get("enabled"):
+                bh_recon_curves["NPHI_NEU_CORR"] = nphi_corr_s
+                bh_recon_curves["NPHI_SYN"] = nphi_syn_s
+                bh_recon_curves["NEU_CORR_FLAG"] = neu_flag_s
 
         valid_mask = nphi.notna() & rhob.notna()
         if not valid_mask.any():
@@ -8690,6 +11145,21 @@ def workspace_porosity(
                         well_obj._orm_well.header_data, dict
                     ):
                         well_header = dict(well_obj._orm_well.header_data)
+                    if well_obj._orm_well:
+                        if well_obj._orm_well.depth_uom and not well_header.get(
+                            "depth_unit"
+                        ):
+                            well_header["depth_unit"] = well_obj._orm_well.depth_uom
+                        well_header.setdefault(
+                            "curve_units",
+                            {
+                                str(c.mnemonic).upper(): str(c.unit or "").strip()
+                                for c in (
+                                    getattr(well_obj._orm_well, "curves", None) or []
+                                )
+                                if getattr(c, "unit", None)
+                            },
+                        )
                     contacts_df = well_obj.get_fluid_contacts()
                     if isinstance(contacts_df, pd.DataFrame) and not contacts_df.empty:
                         contacts = contacts_df.to_dict(orient="records")
@@ -8706,6 +11176,14 @@ def workspace_porosity(
                 if getattr(fd_cfg, "use_hole_sections", True)
                 else []
             )
+            vsh_for_rho = None
+            if "vclay" in norm_kwargs or "vkaol" in norm_kwargs:
+                vsh_for_rho = np.clip(
+                    norm_kwargs.get("vclay", np.zeros(n_valid, dtype=float))
+                    + norm_kwargs.get("vkaol", np.zeros(n_valid, dtype=float)),
+                    0.0,
+                    1.0,
+                )
             rho_fl_result = _compute_continuous_rho_fluid(
                 df=df.loc[valid_mask],
                 depth=df.loc[valid_mask, "DEPTH"],
@@ -8716,6 +11194,7 @@ def workspace_porosity(
                 contacts=contacts,
                 badhole_mask=bh_mask.loc[valid_mask],
                 hole_sections=hs_for_rho,
+                vshale=vsh_for_rho,
             )
             phid_engine = np.asarray(rho_fl_result["PHID"], dtype=float)
             phid_v = np.where(np.isfinite(phid_engine), phid_engine, phid_v)
@@ -8785,7 +11264,14 @@ def workspace_porosity(
                         rhob_cc,
                     )
                     phi_sh_est = np.asarray(
-                        estimate_shale_porosity(nphi_v, phid_v), dtype=float
+                        estimate_shale_porosity(
+                            nphi_v,
+                            phid_v,
+                            vshale=vcl_c,
+                            rho_dry_clay=dry_clay_c[1],
+                            rho_fluid=req.fluid_point[1],
+                        ),
+                        dtype=float,
                     )
                     phit_v = np.where(
                         (vcl_c < 0.98) & np.isfinite(phi_clean),
@@ -8819,18 +11305,43 @@ def workspace_porosity(
                     dtype=float,
                 )
         elif req.method.startswith("avg_"):
+            avg_rho_fl = (
+                np.where(
+                    np.isfinite(rho_fl_curves["RHO_FL"]),
+                    rho_fl_curves["RHO_FL"],
+                    req.fluid_point[1],
+                )
+                if "RHO_FL" in rho_fl_curves
+                else req.fluid_point[1]
+            )
+            avg_rhob_v = (
+                rho_fl_rhob_v
+                if ("RHO_FL" in rho_fl_curves and rho_fl_pre_hc_rerouted)
+                else rhob_v
+            )
             phit_v = np.asarray(
                 porosity_correction_averaging(
                     nphi_v,
-                    rhob_v,
+                    avg_rhob_v,
                     rho_ma,
                     method=req.method[4:],
-                    rho_fluid=req.fluid_point[1],
+                    rho_fluid=avg_rho_fl,
                 ),
                 dtype=float,
             )
         elif req.method.startswith("sonic_"):
-            dt_col = next((c for c in ("DTC", "DT") if c in df.columns), None)
+            use_dtc_corr = (
+                bh_mode == "reconstruct"
+                and "DTC_CORR" in df.columns
+                and pd.to_numeric(df["DTC_CORR"], errors="coerce").notna().any()
+            )
+            dt_col = (
+                "DTC_CORR"
+                if use_dtc_corr
+                else next(
+                    (c for c in ("DTC", "DT", "DTCO", "AC") if c in df.columns), None
+                )
+            )
             if dt_col is None:
                 raise ValueError("Sonic porosity requires a DTC or DT curve")
             dt_v = pd.to_numeric(df.loc[valid_mask, dt_col], errors="coerce").to_numpy(
@@ -8871,6 +11382,28 @@ def workspace_porosity(
         else:
             phit_v = phid_v
 
+        phit_source_used = "method"
+        phit_source_fallback_count = 0
+        if req.phit_source == "multi_mineral":
+            if "PHIT_CONSTRUCTED" not in df.columns:
+                raise ValueError(
+                    "PHIT source 'multi_mineral' requires PHIT_CONSTRUCTED; run the "
+                    "Multi-Mineral lithology model first"
+                )
+            constructed_v = pd.to_numeric(
+                df.loc[valid_mask, "PHIT_CONSTRUCTED"], errors="coerce"
+            ).to_numpy(dtype=float)
+            use_constructed = np.isfinite(constructed_v)
+            if not use_constructed.any():
+                raise ValueError(
+                    "PHIT_CONSTRUCTED has no valid values; rerun the Multi-Mineral model"
+                )
+            phit_v = np.where(
+                use_constructed, constructed_v, np.asarray(phit_v, dtype=float)
+            )
+            phit_source_used = "multi_mineral"
+            phit_source_fallback_count = int((~use_constructed).sum())
+
         vclay_mat = norm_kwargs.get(
             "vclay", np.zeros(n_valid, dtype=float)
         ) + norm_kwargs.get("vkaol", np.zeros(n_valid, dtype=float))
@@ -8879,7 +11412,68 @@ def workspace_porosity(
             0.0,
             1.0,
         )
-        phit_sh_v = np.asarray(estimate_shale_porosity(nphi_v, phid_v), dtype=float)
+        vsh_for_phit_sh = vclay_mat
+        if (
+            not np.any(np.isfinite(vsh_for_phit_sh) & (vsh_for_phit_sh >= 0.5))
+            and "VSHALE" in df.columns
+        ):
+            vsh_col_v = (
+                pd.to_numeric(df.loc[valid_mask, "VSHALE"], errors="coerce")
+                .clip(0.0, 1.0)
+                .to_numpy(dtype=float)
+            )
+            if np.any(np.isfinite(vsh_col_v)):
+                vsh_for_phit_sh = vsh_col_v
+
+        if lith_model == "carbonate":
+            rho_dry_clay_sh = (
+                float(req.dry_clay_point[1])
+                if (req.dry_clay_point and req.dry_clay_point[1] is not None)
+                else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1])
+            )
+            rho_wet_clay_sh = (
+                float(req.wet_clay_point[1])
+                if (req.wet_clay_point and req.wet_clay_point[1] is not None)
+                else None
+            )
+        else:
+            active_clay_model = (
+                ss_model
+                if (lith_model in ("sand_shale", "vsh_nd") and "ss_model" in locals())
+                else ssc_model
+            )
+            rho_dry_clay_sh = (
+                float(active_clay_model.dry_clay_point[1])
+                if (
+                    active_clay_model.dry_clay_point
+                    and active_clay_model.dry_clay_point[1] is not None
+                )
+                else 2.71
+            )
+            rho_wet_clay_sh = (
+                float(req.wet_clay_point[1])
+                if (req.wet_clay_point and req.wet_clay_point[1] is not None)
+                else (
+                    float(active_clay_model.wet_clay_point[1])
+                    if (
+                        active_clay_model.wet_clay_point
+                        and active_clay_model.wet_clay_point[1] is not None
+                    )
+                    else None
+                )
+            )
+
+        phit_sh_v = np.asarray(
+            estimate_shale_porosity(
+                nphi_v,
+                phid_v,
+                vshale=vsh_for_phit_sh,
+                rho_dry_clay=rho_dry_clay_sh,
+                rho_wet_clay=rho_wet_clay_sh,
+                rho_fluid=req.fluid_point[1],
+            ),
+            dtype=float,
+        )
         phie_v = np.clip(
             phit_v - (vclay_bulk * phit_sh_v),
             0.0,
@@ -9128,7 +11722,18 @@ def workspace_porosity(
         vug_curves: List[str] = []
         vug_summary: Optional[Dict[str, Any]] = None
         if lith_model == "carbonate" and req.compute_vug_porosity:
-            dt_vug_col = next((c for c in ("DTC", "DT") if c in df.columns), None)
+            use_dtc_vug_corr = (
+                bh_mode == "reconstruct"
+                and "DTC_CORR" in df.columns
+                and pd.to_numeric(df["DTC_CORR"], errors="coerce").notna().any()
+            )
+            dt_vug_col = (
+                "DTC_CORR"
+                if use_dtc_vug_corr
+                else next(
+                    (c for c in ("DTC", "DT", "DTCO", "AC") if c in df.columns), None
+                )
+            )
             if dt_vug_col is not None:
                 dt_vug_arr = pd.to_numeric(
                     df.loc[valid_mask, dt_vug_col], errors="coerce"
@@ -9230,23 +11835,56 @@ def workspace_porosity(
                 "curve": curve_name,
                 "count": int(mask.sum()),
                 "rmse": None,
+                "unbiased_rmse": None,
                 "mae": None,
                 "bias": None,
+                "within_2pu_pct": None,
                 "r2": None,
+                "ccc": None,
+                "pearson_r": None,
+                "pearson_r2": None,
             }
             if mask.any():
                 y_pred = pred_s[mask].to_numpy(dtype=float)
                 y_true = cpore_s[mask].to_numpy(dtype=float)
                 y_true = np.where(y_true > 1.0, y_true / 100.0, y_true)
                 diff = y_pred - y_true
-                stats["rmse"] = round(float(np.sqrt(np.mean(diff**2))), 5)
+                mse = float(np.mean(diff**2))
+                bias_val = float(np.mean(diff))
+                stats["rmse"] = round(float(np.sqrt(mse)), 5)
+                stats["unbiased_rmse"] = round(
+                    float(np.sqrt(max(0.0, mse - bias_val**2))), 5
+                )
                 stats["mae"] = round(float(np.mean(np.abs(diff))), 5)
-                stats["bias"] = round(float(np.mean(diff)), 5)
+                stats["bias"] = round(bias_val, 5)
+                stats["within_2pu_pct"] = round(
+                    float(100.0 * np.mean(np.abs(diff) <= 0.02)), 1
+                )
                 if len(y_true) > 1:
                     ss_res = float(np.sum(diff**2))
                     ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
                     if ss_tot > 1e-12:
                         stats["r2"] = round(float(1.0 - ss_res / ss_tot), 4)
+                    var_x = float(np.var(y_true))
+                    var_y = float(np.var(y_pred))
+                    cov_xy = float(
+                        np.mean((y_true - np.mean(y_true)) * (y_pred - np.mean(y_pred)))
+                    )
+                    ccc_denom = (
+                        var_x
+                        + var_y
+                        + (float(np.mean(y_true)) - float(np.mean(y_pred))) ** 2
+                    )
+                    if ccc_denom > 1e-12:
+                        stats["ccc"] = round(
+                            float(max(-1.0, min(1.0, 2.0 * cov_xy / ccc_denom))), 4
+                        )
+                    if var_x > 1e-12 and var_y > 1e-12:
+                        r_val = float(
+                            max(-1.0, min(1.0, cov_xy / np.sqrt(var_x * var_y)))
+                        )
+                        stats["pearson_r"] = round(r_val, 4)
+                        stats["pearson_r2"] = round(r_val**2, 4)
             return stats
 
         phie_core_metrics = _compute_poro_core_metrics(phie_s, "PHIE")
@@ -9302,6 +11940,7 @@ def workspace_porosity(
             well_name,
             {
                 "porosity_method_key": req.method.lower(),
+                "phit_source": phit_source_used,
                 "sonic_fluid_dt": req.sonic_fluid_dt,
                 "litho_model_key": lith_model if lith_model else None,
                 "use_hc_corrected": req.use_hc_corrected,
@@ -9321,8 +11960,21 @@ def workspace_porosity(
                 "fluid_point": list(req.fluid_point) if req.fluid_point else None,
                 "silt_line_angle": getattr(req, "silt_line_angle", None),
                 "badhole_treatment": bh_mode,
+                "badhole_nphi_scope": req.badhole_nphi_scope,
                 "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
                 "fluid_density_mud_type": fd_cfg.mud_type if fd_cfg else None,
+                "fluid_density_filtrate": (
+                    {
+                        "use_hole_sections": fd_cfg.use_hole_sections,
+                        "filtrate_primary": fd_cfg.filtrate_primary,
+                        "mud_salinity_ppm": fd_cfg.mud_salinity_ppm,
+                        "rmf_surface": fd_cfg.rmf_surface,
+                        "rmf_meas_temp_c": fd_cfg.rmf_meas_temp_c,
+                        "obm_filtrate_density": fd_cfg.obm_filtrate_density,
+                    }
+                    if fd_cfg and fd_cfg.mode != "static"
+                    else None
+                ),
             },
             persist_db=bool(req.save),
         )
@@ -9331,9 +11983,12 @@ def workspace_porosity(
             if "RHOB_DEN_CORR" in bh_recon_curves
             else rhob
         )
+        nphi_used_s = nphi
         return {
             "well_name": well_name,
             "method": req.method,
+            "phit_source": phit_source_used,
+            "phit_source_fallback_count": phit_source_fallback_count,
             "badhole_treatment": bh_mode,
             "badhole_count": int(active_badhole.sum()),
             "saved": req.save,
@@ -9342,10 +11997,15 @@ def workspace_porosity(
             "grain_density_correlation": gdc_provenance,
             "vug_summary": vug_summary,
             "badhole_rhob_summary": badhole_rhob_summary,
+            "badhole_nphi_summary": badhole_nphi_summary,
+            "badhole_nd_summary": badhole_nd_summary,
             "fluid_density_mode": fd_cfg.mode if fd_cfg else "static",
             "rho_fl_pre_hc_rerouted": rho_fl_pre_hc_rerouted,
             "rhob_used": _sanitize_for_json(
                 pd.to_numeric(rhob_used_s, errors="coerce").tolist()
+            ),
+            "nphi_used": _sanitize_for_json(
+                pd.to_numeric(nphi_used_s, errors="coerce").tolist()
             ),
             "coal_mask": coal_mask.fillna(False).astype(bool).tolist(),
             "stats": {
@@ -9417,9 +12077,31 @@ def workspace_porosity_comparison(
             if rhob_raw_col is not None
             else None
         )
+        qc_gr_df = _apply_qc_weighted_inputs(baseline, req)
+        gr_candidates = (
+            ("GR_ENH", "GR", "SGR", "CGR")
+            if req.use_enhanced_logs
+            else ("GR", "SGR", "CGR")
+        )
+        gr_col: Optional[str] = None
+        for cand in gr_candidates:
+            if (
+                cand in qc_gr_df.columns
+                and pd.to_numeric(qc_gr_df[cand], errors="coerce").notna().any()
+            ):
+                gr_col = cand
+                break
+        gr_out = (
+            _sanitize_for_json(
+                pd.to_numeric(qc_gr_df[gr_col], errors="coerce").tolist()
+            )
+            if gr_col is not None
+            else None
+        )
         # Continuous rho_fl engine diagnostics are QC outputs, not well-log curves.
         # They are surfaced only in the porosity comparison plot.
         rho_fl_diagnostics: Dict[str, Any] = {}
+        rho_fl_pre_hc_rerouted_out = False
         active_method = req.method.lower()
         for method in methods:
             isolated = _IsolatedEvaluation(project_id, well_name, baseline.copy())
@@ -9438,6 +12120,9 @@ def workspace_porosity_comparison(
                 if coal_mask_out is None or method == active_method:
                     coal_mask_out = result.get("coal_mask")
                 if not rho_fl_diagnostics or method == active_method:
+                    rho_fl_pre_hc_rerouted_out = bool(
+                        result.get("rho_fl_pre_hc_rerouted", False)
+                    )
                     for name in (
                         "RHO_FL",
                         "RHO_MF",
@@ -9462,8 +12147,11 @@ def workspace_porosity_comparison(
             "rho_fluid": float(req.fluid_point[1]),
             "rhob_raw": rhob_raw,
             "rhob_used": rhob_used,
+            "gr": gr_out,
+            "gr_source": gr_col,
             "coal_mask": coal_mask_out,
             "rho_fl_diagnostics": _sanitize_for_json(rho_fl_diagnostics),
+            "rho_fl_pre_hc_rerouted": rho_fl_pre_hc_rerouted_out,
         }
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -9598,11 +12286,13 @@ def workspace_permeability(
         df = _get_filtered_well_df(
             project_id, well_name, req.min_depth, req.max_depth, req.zones
         )
+        basis_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
         df = _merge_request_fallback_curves(
             df,
             depths=req.depths,
             curve_arrays={
                 "PHIT": req.phit,
+                "PHIE": req.phie,
                 "VCLAY": req.vclay,
                 "VSHALE": req.vshale,
                 "VSILT": req.vsilt,
@@ -9612,12 +12302,32 @@ def workspace_permeability(
                 "VSH_STR": req.vsh_str,
             },
         )
-        if "PHIT" not in df.columns:
+        method = req.method.lower()
+        # Choo explicitly models clay/silt volumes on total porosity (PHIT);
+        # Timur/Tixier/Coates/Kozeny-Carman follow the project SSOT porosity curve (PHIT or PHIE).
+        if (
+            method != "choo"
+            and basis_contract.basis == "effective"
+            and "PHIE" in df.columns
+            and pd.to_numeric(df["PHIE"], errors="coerce").notna().any()
+        ):
+            active_phi_col = "PHIE"
+        elif (
+            "PHIT" in df.columns
+            and pd.to_numeric(df["PHIT"], errors="coerce").notna().any()
+        ):
+            active_phi_col = "PHIT"
+        elif (
+            "PHIE" in df.columns
+            and pd.to_numeric(df["PHIE"], errors="coerce").notna().any()
+        ):
+            active_phi_col = "PHIE"
+        else:
             raise ValueError(
-                "PHIT curve not found in well data. Compute and save porosity first."
+                f"{basis_contract.phi_col} curve not found in well data. Compute and save porosity first."
             )
 
-        phit = pd.to_numeric(df["PHIT"], errors="coerce")
+        phit = pd.to_numeric(df[active_phi_col], errors="coerce")
         use_ts = (
             bool(req.use_thomas_stieber)
             and "PHIT_SAND" in df.columns
@@ -9633,7 +12343,6 @@ def workspace_permeability(
             if (use_ts and "VSH_LAM" in df.columns)
             else pd.Series(0.0, index=df.index, dtype=float)
         )
-        method = req.method.lower()
         perm_s = pd.Series(np.nan, index=df.index, dtype=float)
         coal_or_zero_phi = phit.notna() & (phit <= 0.0)
         if "COAL_FLAG" in df.columns:
@@ -9729,28 +12438,79 @@ def workspace_permeability(
             }
         )
 
-        core_mask = (perm_s > 0) & (cperm_s > 0) & (~coal_or_zero_phi)
+        bh_col = next(
+            (c for c in ("BADHOLE", "BAD_HOLE", "BAD_HOLE_FLAG") if c in df.columns),
+            None,
+        )
+        bh_mask = (
+            pd.to_numeric(df[bh_col], errors="coerce").fillna(0.0) >= 0.5
+            if bh_col
+            else pd.Series(False, index=df.index, dtype=bool)
+        )
+        core_mask = (
+            (perm_s >= 1e-3) & (cperm_s >= 1e-3) & (~coal_or_zero_phi) & (~bh_mask)
+        )
         core_metrics: Dict[str, Optional[float]] = {
             "count": int(core_mask.sum()),
             "log10_rmse": None,
+            "log10_mae": None,
+            "log10_bias": None,
+            "factor_error": None,
             "rmse": None,
             "mae": None,
+            "within_half_dec_pct": None,
+            "within_one_dec_pct": None,
             "r2": None,
+            "ccc": None,
+            "pearson_r": None,
+            "pearson_r2": None,
         }
         if core_mask.any():
             y_pred_log = np.log10(perm_s[core_mask].to_numpy(dtype=float))
             y_true_log = np.log10(cperm_s[core_mask].to_numpy(dtype=float))
             log_diff = y_pred_log - y_true_log
             rmse_val = round(float(np.sqrt(np.mean(log_diff**2))), 4)
-            mae_val = round(float(np.mean(np.abs(log_diff))), 4)
+            mae_raw = float(np.mean(np.abs(log_diff)))
+            mae_val = round(mae_raw, 4)
+            bias_val = round(float(np.mean(log_diff)), 4)
             core_metrics["log10_rmse"] = rmse_val
+            core_metrics["log10_mae"] = mae_val
+            core_metrics["log10_bias"] = bias_val
+            core_metrics["factor_error"] = round(float(10.0**mae_raw), 2)
             core_metrics["rmse"] = rmse_val
             core_metrics["mae"] = mae_val
+            core_metrics["within_half_dec_pct"] = round(
+                float(100.0 * np.mean(np.abs(log_diff) <= 0.5)), 1
+            )
+            core_metrics["within_one_dec_pct"] = round(
+                float(100.0 * np.mean(np.abs(log_diff) <= 1.0)), 1
+            )
             if len(y_true_log) > 1:
                 ss_res = float(np.sum(log_diff**2))
                 ss_tot = float(np.sum((y_true_log - np.mean(y_true_log)) ** 2))
                 if ss_tot > 1e-12:
                     core_metrics["r2"] = round(float(1.0 - ss_res / ss_tot), 4)
+                var_x = float(np.var(y_true_log))
+                var_y = float(np.var(y_pred_log))
+                cov_xy = float(
+                    np.mean(
+                        (y_true_log - np.mean(y_true_log))
+                        * (y_pred_log - np.mean(y_pred_log))
+                    )
+                )
+                ccc_denom = (
+                    var_x
+                    + var_y
+                    + (float(np.mean(y_true_log)) - float(np.mean(y_pred_log))) ** 2
+                )
+                if ccc_denom > 1e-12:
+                    core_metrics["ccc"] = round(
+                        float(max(-1.0, min(1.0, 2.0 * cov_xy / ccc_denom))), 4
+                    )
+                if var_x > 1e-12 and var_y > 1e-12:
+                    r_val = float(max(-1.0, min(1.0, cov_xy / np.sqrt(var_x * var_y))))
+                    core_metrics["pearson_r"] = round(r_val, 4)
+                    core_metrics["pearson_r2"] = round(r_val**2, 4)
 
         save_cols = ["DEPTH", "PERM"]
         if req.phit is not None:
@@ -9776,6 +12536,8 @@ def workspace_permeability(
         return {
             "well_name": well_name,
             "method": method,
+            "sat_basis": basis_contract.basis,
+            "porosity_curve": active_phi_col,
             "saved": req.save,
             "saved_rows": saved_rows,
             "core_metrics": core_metrics,
@@ -9787,6 +12549,185 @@ def workspace_permeability(
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Permeability calculation failed: {e}"
+        ) from e
+
+
+class WorkspaceDstKhRequest(BaseModel):
+    use_net: bool = Field(
+        True, description="Sum log kh over net samples only (else gross interval)"
+    )
+    use_tvd: bool = Field(
+        True,
+        description="Integrate log kh along TVD when a survey/TVD curve is available (else MD)",
+    )
+    phie_min: Optional[float] = Field(
+        0.05, description="Net cutoff: PHIE/PHIT >= value"
+    )
+    vsh_max: Optional[float] = Field(
+        0.5, description="Net cutoff: VSHALE/VCLAY <= value"
+    )
+    sw_max: Optional[float] = Field(
+        None, description="Optional net-pay cutoff: SWT/SWE <= value"
+    )
+    sat_basis: Optional[str] = Field(
+        None,
+        description="Optional porosity/saturation basis ('total' or 'effective'); defaults to project SSOT",
+    )
+    perforations: Optional[List[Dict[str, Any]]] = Field(
+        None,
+        description="Optional client-side perforation/test rows; defaults to the stored perforations",
+    )
+    apply_names: Optional[List[str]] = Field(
+        None,
+        description="Test names whose kh multiplier is applied to PERM inside the test interval",
+    )
+    save: bool = Field(
+        False, description="Persist the adjusted curve as PERM_DST (PERM is untouched)"
+    )
+
+
+@router.post(
+    "/wells/{well_name}/dst_kh_comparison",
+    summary="Compare DST / well-test kh against log-derived permeability kh",
+)
+def workspace_dst_kh_comparison(
+    project_id: int, well_name: str, req: WorkspaceDstKhRequest
+) -> Dict[str, Any]:
+    """Compare per-test kh (mD.m) with sum(PERM*dz) over each test interval.
+
+    Uses TVD step when a survey/TVD curve is present (matching dynamic_model.py),
+    falling back to MD for vertical wells or wells without a survey.
+    PERM is never modified; when `save` and `apply_names` are given, a separate PERM_DST
+    curve is written with the multiplier applied inside the selected test intervals only.
+    """
+    try:
+        df = _get_filtered_well_df(project_id, well_name)
+        if (
+            "PERM" not in df.columns
+            or not pd.to_numeric(df["PERM"], errors="coerce").notna().any()
+        ):
+            raise ValueError("PERM curve not found. Run and save permeability first.")
+
+        perf_rows = req.perforations
+        if perf_rows is None:
+            with get_db() as session:
+                proj = db_objects.Project.load(session, project_id=project_id)
+                well_obj = proj.get_well(resolve_db_well_name(project_id, well_name))
+                perf_rows = well_obj.get_perforations().to_dict(orient="records")
+
+        test_fields = [c[0] for c in db_models.PERFORATION_TEST_COLUMNS]
+        text_field_set = {c[0] for c in db_models.PERFORATION_TEST_COLUMNS if c[2]}
+        clean_perfs = []
+        for p in perf_rows or []:
+            if not isinstance(p, dict):
+                continue
+            top_val = _clean_perf_test_value(p.get("top"), False)
+            bot_val = _clean_perf_test_value(p.get("bottom"), False)
+            if top_val is None or bot_val is None:
+                continue
+            clean_perfs.append(
+                {
+                    **{
+                        f: _clean_perf_test_value(p.get(f), f in text_field_set)
+                        for f in test_fields
+                    },
+                    "name": str(p.get("name") or ""),
+                    "top": float(top_val),
+                    "bottom": float(bot_val),
+                }
+            )
+
+        phi_cols = ("PHIE", "PHIT")
+        sw_cols = ("SWT", "SWE", "SW")
+        try:
+            basis_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
+            if basis_contract.basis == "effective":
+                phi_cols = ("PHIE", "PHIT")
+                sw_cols = ("SWE", "SWT", "SW")
+            else:
+                phi_cols = ("PHIT", "PHIE")
+                sw_cols = ("SWT", "SWE", "SW")
+        except Exception:
+            if str(req.sat_basis or "").strip().lower() == "effective":
+                phi_cols = ("PHIE", "PHIT")
+                sw_cols = ("SWE", "SWT", "SW")
+
+        depth = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
+        perm = pd.to_numeric(df["PERM"], errors="coerce").to_numpy(dtype=float)
+        tvd: Optional[np.ndarray] = None
+        if req.use_tvd:
+            for c in ("TVD", "TVDSS", "TVD_SS", "DEPT_TVDSS", "DEPTH_TVDSS"):
+                if c in df.columns:
+                    cand = pd.to_numeric(df[c], errors="coerce").to_numpy(dtype=float)
+                    if int(np.isfinite(cand).sum()) >= 2:
+                        tvd = cand
+                        break
+
+        net_mask = build_net_mask(
+            df,
+            req.phie_min,
+            req.vsh_max,
+            req.sw_max,
+            phi_cols=phi_cols,
+            sw_cols=sw_cols,
+        )
+        results = compare_tests(
+            clean_perfs, depth, perm, net_mask, use_net=req.use_net, tvd=tvd
+        )
+
+        saved_rows = 0
+        applied: List[str] = []
+        if req.save and req.apply_names:
+            wanted = {str(n).strip() for n in req.apply_names}
+            perm_dst = perm.copy()
+            for r in results:
+                r_name = str(r["name"] or "").strip()
+                if r_name in wanted and r["usable"]:
+                    zone = np.zeros(len(depth), dtype=bool)
+                    for iv in r.get("intervals") or [
+                        {"top": r["top"], "bottom": r["bottom"]}
+                    ]:
+                        zone |= (depth >= float(iv["top"])) & (
+                            depth <= float(iv["bottom"])
+                        )
+                    perm_dst[zone] = perm_dst[zone] * float(r["multiplier"])
+                    applied.append(r["name"])
+            if applied:
+                out_df = pd.DataFrame({"DEPTH": depth, "PERM_DST": perm_dst})
+                saved_rows = _save_curves_to_well(
+                    project_id, well_name, out_df.loc[np.isfinite(perm_dst)]
+                )
+
+        thickness_basis = (
+            "TVD"
+            if results and all(r.get("thickness_basis") == "TVD" for r in results)
+            else (
+                "MIXED"
+                if any(r.get("thickness_basis") == "TVD" for r in results)
+                else "MD"
+            )
+        )
+        return _sanitize_for_json(
+            {
+                "well_name": well_name,
+                "basis": "NET" if (req.use_net and net_mask is not None) else "GROSS",
+                "thickness_basis": thickness_basis,
+                "net_cutoffs": {
+                    "phie_min": req.phie_min,
+                    "vsh_max": req.vsh_max,
+                    "sw_max": req.sw_max,
+                },
+                "units": {"kh": "mD.m", "thickness": "m"},
+                "results": results,
+                "applied": applied,
+                "saved_rows": saved_rows,
+            }
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"DST kh comparison failed: {e}"
         ) from e
 
 
@@ -9985,6 +12926,12 @@ def workspace_saturation(
             if "VCLAY" in df.columns
             else pd.Series(0.0, index=df.index, dtype=float)
         )
+        # Lithology models store matrix-normalized mineral volumes (sum = 1.0).
+        # Convert to bulk dry-clay volume fraction Vcld = Vclay_mat * (1 - PHIT)
+        # to match workspace_porosity and the Waxman-Smits Qv / Juhasz Qvn definitions.
+        vclay_dry_bulk = (
+            vclay_bulk.clip(0.0, 1.0) * (1.0 - phit_bulk.clip(0.0, 1.0))
+        ).clip(0.0, 1.0)
 
         use_ts = (
             bool(req.use_thomas_stieber)
@@ -10000,6 +12947,11 @@ def workspace_saturation(
             pd.to_numeric(df["VSH_DIS"], errors="coerce").fillna(vclay_bulk)
             if (use_ts and "VSH_DIS" in df.columns)
             else vclay_bulk
+        )
+        vclay_ws_dry = (
+            pd.to_numeric(df["VSH_DIS"], errors="coerce").fillna(vclay_dry_bulk)
+            if (use_ts and "VSH_DIS" in df.columns)
+            else vclay_dry_bulk
         )
         if (req.lithology_model or "").lower() == "vsh_bulk" and not use_ts:
             if "VSHALE" not in df:
@@ -10064,9 +13016,23 @@ def workspace_saturation(
                 temp_grad_arr,
             )
 
-        salinity_ppm = max(float(req.water_salinity), 100.0)
+        salinity_default = max(float(req.water_salinity), 100.0)
+        sal_arr = np.full(len(df), salinity_default, dtype=float)
+        fluid_salinity_meta: Optional[Dict[str, Any]] = None
+        if req.use_fluid_systems:
+            fs_rows = load_fluid_system_rows(project_id, df)
+            sal_fs, n_fs = fs_rows.with_default(
+                "formation_water_salinity_ppm", salinity_default
+            )
+            if n_fs:
+                sal_arr = np.maximum(sal_fs, 100.0)
+                fluid_salinity_meta = fs_rows.summary("formation_water_salinity_ppm")
+        # Scalar used by correlations that take a single salinity (continuous m, metadata)
+        salinity_ppm = (
+            float(np.nanmedian(sal_arr)) if len(sal_arr) else salinity_default
+        )
         rw_salinity_arr = np.asarray(
-            estimate_rw_temperature_salinity(temp_grad_arr, salinity_ppm),
+            estimate_rw_temperature_salinity(temp_grad_arr, sal_arr),
             dtype=float,
         ).ravel()
 
@@ -10095,11 +13061,20 @@ def workspace_saturation(
             phit_sh_s = pd.Series(0.15, index=df.index, dtype=float)
             nd_mask = nphi.notna() & rhob.notna()
             if nd_mask.any():
-                phid_approx = (2.65 - rhob[nd_mask]) / (2.65 - 1.0)
+                rhom_ref = (
+                    pd.to_numeric(df["RHOM"], errors="coerce").fillna(2.65)
+                    if "RHOM" in df.columns
+                    else pd.Series(2.65, index=df.index, dtype=float)
+                )
+                phid_approx = (rhom_ref[nd_mask] - rhob[nd_mask]) / (
+                    (rhom_ref[nd_mask] - 1.0).clip(lower=0.5)
+                )
                 phit_sh_s.loc[nd_mask] = np.asarray(
                     estimate_shale_porosity(
                         nphi[nd_mask].to_numpy(dtype=float),
                         phid_approx.to_numpy(dtype=float),
+                        vshale=vclay_bulk[nd_mask].to_numpy(dtype=float),
+                        rho_dry_clay=float(req.rho_dry_clay),
                     ),
                     dtype=float,
                 ).ravel()
@@ -10107,7 +13082,7 @@ def workspace_saturation(
         # Effective porosity on the same basis as `phit` (sand-lamina level under Thomas-Stieber,
         # bulk otherwise). Simandoux and Indonesian are formulated on PHIE and return SWE natively.
         if use_ts:
-            phie_eval = (phit - vclay * phit_sh_s).clip(lower=0.0)
+            phie_eval = (phit - vclay_ws_dry * phit_sh_s).clip(lower=0.0)
             phie_eval = pd.concat([phie_eval, phit], axis=1).min(axis=1, skipna=False)
         else:
             phie_eval = phie_bulk
@@ -10115,28 +13090,32 @@ def workspace_saturation(
         qvn_s = pd.Series(np.nan, index=df.index, dtype=float)
         if req.qv_method.lower() == "qvn":
             qvn_mask = (
-                vclay.notna()
+                vclay_ws_dry.notna()
                 & phit.notna()
                 & phit_sh_s.notna()
                 & (phit > 0)
                 & (phit_sh_s > 0)
             )
             if qvn_mask.any():
-                qvn_s.loc[qvn_mask] = np.asarray(
-                    estimate_qvn(
-                        vclay[qvn_mask].to_numpy(dtype=float),
-                        phit[qvn_mask].to_numpy(dtype=float),
-                        phit_sh_s[qvn_mask].to_numpy(dtype=float),
-                    ),
-                    dtype=float,
-                ).ravel()
+                qvn_s.loc[qvn_mask] = np.clip(
+                    np.asarray(
+                        estimate_qvn(
+                            vclay_ws_dry[qvn_mask].to_numpy(dtype=float),
+                            phit[qvn_mask].to_numpy(dtype=float),
+                            phit_sh_s[qvn_mask].to_numpy(dtype=float),
+                        ),
+                        dtype=float,
+                    ).ravel(),
+                    0.0,
+                    1.0,
+                )
         elif req.qv_method.lower() in {"cec", "crossplot"}:
             # Crossplot mode supplies its calibrated effective CEC through cec_clay.
-            qv_mask = vclay.notna() & phit.notna() & (phit > 0)
+            qv_mask = vclay_ws_dry.notna() & phit.notna() & (phit > 0)
             if qv_mask.any():
                 qvn_s.loc[qv_mask] = np.asarray(
                     estimate_qv(
-                        vclay[qv_mask].to_numpy(dtype=float),
+                        vclay_ws_dry[qv_mask].to_numpy(dtype=float),
                         phit[qv_mask].to_numpy(dtype=float),
                         rho_clay=float(req.rho_dry_clay),
                         cec_clay=float(req.cec_clay),
@@ -10212,20 +13191,23 @@ def workspace_saturation(
 
         # 4. Waxman-Smits SWT (strictly depth-aligned)
         m_star_s = pd.Series(np.nan, index=df.index, dtype=float)
-        ws_mask = archie_mask & qvn_s.notna() & b_s.notna() & vclay.notna()
+        ws_mask = archie_mask & qvn_s.notna() & b_s.notna() & vclay_ws_dry.notna()
+        if req.qv_method.lower() == "qvn":
+            ws_mask = ws_mask & phit_sh_s.notna() & (phit_sh_s > 0)
         swt_ws_s = pd.Series(np.nan, index=df.index, dtype=float)
         if ws_mask.any():
             phi_ws = phit[ws_mask].to_numpy(dtype=float)
             rw_ws = rw_s[ws_mask].to_numpy(dtype=float)
             qv_ws = qvn_s[ws_mask].to_numpy(dtype=float)
             b_ws = b_s[ws_mask].to_numpy(dtype=float)
+            vclay_ws_arr = vclay_ws_dry[ws_mask].to_numpy(dtype=float)
             m_base_ws = (
                 m_calc_s[ws_mask].to_numpy(dtype=float)
                 if req.apply_continuous_m
                 else np.full(len(phi_ws), float(req.m), dtype=float)
             )
             if float(req.m_slope) != 0.0 or req.b_intercept is not None:
-                vcl_over_phi = vclay[ws_mask].to_numpy(dtype=float) / phi_ws
+                vcl_over_phi = vclay_ws_arr / phi_ws
                 base_m = (
                     float(req.b_intercept) if req.b_intercept is not None else m_base_ws
                 )
@@ -10233,25 +13215,36 @@ def workspace_saturation(
                     float(req.m_slope) * vcl_over_phi + base_m, 1.0, 4.0
                 )
             else:
-                m_star_arr = np.clip(
-                    np.asarray(
-                        estimate_m_star(m_base_ws, b_ws, qv_ws, rw_ws, phi_ws),
-                        dtype=float,
-                    ),
-                    1.0,
-                    4.0,
-                )
+                # Clean-rock cementation exponent m (scalar or continuous m(phi)) is used
+                # directly as intrinsic m* so Waxman-Smits applies clay conductivity rather
+                # than cancelling (1 + B*Qv*Rw) at Sw = 1.
+                m_star_arr = np.clip(m_base_ws, 1.0, 4.0)
             m_star_s.loc[ws_mask] = m_star_arr
             a_factor = max(float(a_eff), 1e-4)
-            swt_w = waxman_smits_saturation(
-                rt[ws_mask].to_numpy(dtype=float) / a_factor,
-                rw_ws,
-                phi_ws,
-                qv_ws,
-                b_ws,
-                m=m_star_arr,
-                n=float(req.n),
-            )
+            if req.qv_method.lower() == "qvn":
+                # Dimensionless Juhasz Qvn must use Normalized Waxman-Smits with
+                # B*Qv_sh = (a / (phit_sh^m* * Rsh)) - (1 / Rw), not standard B [S*m^2/meq].
+                swt_w = normalized_waxman_smits_saturation(
+                    rt[ws_mask].to_numpy(dtype=float),
+                    rw_ws,
+                    phi_ws,
+                    vshale=vclay_ws_arr,
+                    phit_shale=phit_sh_s[ws_mask].to_numpy(dtype=float),
+                    rt_shale=float(req.rsh),
+                    a=a_factor,
+                    m=m_star_arr,
+                    n=float(req.n),
+                )
+            else:
+                swt_w = waxman_smits_saturation(
+                    rt[ws_mask].to_numpy(dtype=float) / a_factor,
+                    rw_ws,
+                    phi_ws,
+                    qv_ws,
+                    b_ws,
+                    m=m_star_arr,
+                    n=float(req.n),
+                )
             swt_ws_s.loc[ws_mask] = np.clip(
                 np.asarray(swt_w, dtype=float).ravel(), 0.0, 1.0
             )
@@ -10325,7 +13318,87 @@ def workspace_saturation(
             )
         swt_indonesian_s.loc[indonesian_mask_all & ~indonesian_mask] = 1.0
 
-        dual_water_mask = archie_mask & phit.notna()
+        # Dual Water depth-varying SWB(z) and RWB(z)
+        swb_mode = str(getattr(req, "swb_mode", "phie_phit") or "phie_phit").lower()
+        rwb_mode = str(getattr(req, "rwb_mode", "shale") or "shale").lower()
+
+        if swb_mode == "constant":
+            swb_eval_s = pd.Series(
+                float(np.clip(req.swb, 0.0, 1.0)), index=df.index, dtype=float
+            )
+            swb_bulk_s = swb_eval_s.copy()
+        elif swb_mode == "vsh_phish":
+            swb_eval_s = pd.Series(
+                estimate_swb(
+                    phit.to_numpy(dtype=float),
+                    vclay_ws_dry.to_numpy(dtype=float),
+                    phit_sh_s.to_numpy(dtype=float),
+                ),
+                index=df.index,
+                dtype=float,
+            )
+            swb_bulk_s = (
+                pd.Series(
+                    estimate_swb(
+                        phit_bulk.to_numpy(dtype=float),
+                        vclay_bulk.to_numpy(dtype=float),
+                        phit_sh_s.to_numpy(dtype=float),
+                    ),
+                    index=df.index,
+                    dtype=float,
+                )
+                if use_ts
+                else swb_eval_s.copy()
+            )
+        else:
+            # Default 'phie_phit': exact clay-bound water fraction 1 - PHIE / PHIT
+            swb_eval_s = (1.0 - phie_eval / phit.where(phit > 1e-6)).clip(0.0, 1.0)
+            fallback_eval_swb = pd.Series(
+                estimate_swb(
+                    phit.to_numpy(dtype=float),
+                    vclay_ws_dry.to_numpy(dtype=float),
+                    phit_sh_s.to_numpy(dtype=float),
+                ),
+                index=df.index,
+                dtype=float,
+            )
+            swb_eval_s = swb_eval_s.where(swb_eval_s.notna(), fallback_eval_swb)
+            swb_bulk_s = (
+                (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(0.0, 1.0)
+                if use_ts
+                else swb_eval_s.copy()
+            )
+
+        m_dw_full = (
+            m_calc_s
+            if req.apply_continuous_m
+            else pd.Series(float(req.m), index=df.index, dtype=float)
+        )
+        if rwb_mode == "constant":
+            rwb_s = pd.Series(max(float(req.rwb), 1e-4), index=df.index, dtype=float)
+        elif rwb_mode == "clavier_temp":
+            rwb_s = pd.Series(
+                estimate_rwb(method="clavier_temp", temp_c=temp_grad_arr),
+                index=df.index,
+                dtype=float,
+            )
+        else:
+            # Default 'shale': Rwb = PHIT_SH^m * Rsh / a
+            rwb_s = pd.Series(
+                estimate_rwb(
+                    method="shale",
+                    phit_sh=phit_sh_s.to_numpy(dtype=float),
+                    rsh=float(req.rsh),
+                    a=a_eff,
+                    m=m_dw_full.to_numpy(dtype=float),
+                ),
+                index=df.index,
+                dtype=float,
+            )
+
+        dual_water_mask = (
+            archie_mask & phit.notna() & swb_eval_s.notna() & rwb_s.notna()
+        )
         swt_dual_water_s = pd.Series(np.nan, index=df.index, dtype=float)
         if dual_water_mask.any():
             m_dw_arg = (
@@ -10340,8 +13413,8 @@ def workspace_saturation(
                 a_eff,
                 m_dw_arg,
                 float(req.n),
-                float(req.swb),
-                float(req.rwb),
+                swb_eval_s[dual_water_mask].to_numpy(dtype=float),
+                rwb_s[dual_water_mask].to_numpy(dtype=float),
             )
             swt_dual_water_s.loc[dual_water_mask] = np.clip(
                 np.asarray(swt_dual_water, dtype=float).ravel(), 0.0, 1.0
@@ -10424,17 +13497,40 @@ def workspace_saturation(
                 f"a = 1.0; enforced a = 1.0 (instead of a = {float(req.a):.2f}) to avoid double-counting tortuosity."
             )
         if req.method.lower() == "dual_water":
-            swb_curve = (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(
+            swb_phie_curve = (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(
                 0.0, 1.0
             )
-            swb_med = (
-                float(swb_curve.median()) if swb_curve.notna().any() else float("nan")
+            swb_phie_med = (
+                float(swb_phie_curve.median())
+                if swb_phie_curve.notna().any()
+                else float("nan")
             )
-            if np.isfinite(swb_med) and abs(swb_med - float(req.swb)) > 0.05:
+            swb_used_med = (
+                float(swb_bulk_s.median()) if swb_bulk_s.notna().any() else float("nan")
+            )
+            if (
+                swb_mode != "phie_phit"
+                and np.isfinite(swb_phie_med)
+                and np.isfinite(swb_used_med)
+                and abs(swb_phie_med - swb_used_med) > 0.05
+            ):
                 sat_warnings.append(
-                    f"Dual Water swb={float(req.swb):.2f} differs from the PHIE-derived bound-water "
-                    f"fraction (median {swb_med:.2f}). SWE uses the PHIE-derived value so that "
+                    f"Dual Water Swb ({swb_mode}, median {swb_used_med:.2f}) differs from the PHIE-derived "
+                    f"bound-water fraction (median {swb_phie_med:.2f}). SWE uses 1 - PHIE/PHIT so that "
                     "PHIE*(1-SWE) equals PHIT*(1-SWT)."
+                )
+            rwb_med = float(rwb_s.median()) if rwb_s.notna().any() else float("nan")
+            rw_med_val = float(rw_s.median()) if rw_s.notna().any() else float("nan")
+            if (
+                np.isfinite(rwb_med)
+                and np.isfinite(rw_med_val)
+                and rw_med_val > 0
+                and rwb_med > rw_med_val * 1.05
+            ):
+                sat_warnings.append(
+                    f"Dual Water Rwb (median {rwb_med:.3f} ohm.m) exceeds formation Rw (median {rw_med_val:.3f} ohm.m): "
+                    "Dual Water will predict higher Sw than Archie in shaly beds (salinity-reversal regime). "
+                    "Verify Rwb calibration or switch Rwb mode to Shale / Clavier Temp."
                 )
         n_below_swb = int(
             (
@@ -10457,7 +13553,7 @@ def workspace_saturation(
         vcl_phi_s = pd.Series(np.nan, index=df.index, dtype=float)
         cwa_s = pd.Series(np.nan, index=df.index, dtype=float)
         if ws_mask.any():
-            vcl_phi_s.loc[ws_mask] = vclay[ws_mask].to_numpy(dtype=float) / phit[
+            vcl_phi_s.loc[ws_mask] = vclay_ws_dry[ws_mask].to_numpy(dtype=float) / phit[
                 ws_mask
             ].to_numpy(dtype=float)
             cwa_s.loc[ws_mask] = (1.0 / rt[ws_mask].to_numpy(dtype=float)) / (
@@ -10487,10 +13583,18 @@ def workspace_saturation(
             fluid_in_df["TVDSS"] = df["TVDSS"]
 
         for col_name, cands in [
-            ("DTC", ["DTC", "DT", "DTCO", "AC"]),
-            ("DTS", ["DTS", "DTSM", "DT4S", "DTSH"]),
+            ("DTC", ["DTC_CORR", "DTC", "DT", "DTCO", "AC"]),
+            ("DTS", ["DTS_CORR", "DTS", "DTSM", "DT4S", "DTSH"]),
         ]:
-            cand = next((c for c in cands if c in df.columns), None)
+            cand = next(
+                (
+                    c
+                    for c in cands
+                    if c in df.columns
+                    and pd.to_numeric(df[c], errors="coerce").notna().any()
+                ),
+                None,
+            )
             if cand:
                 fluid_in_df[col_name] = pd.to_numeric(df[cand], errors="coerce")
 
@@ -10615,6 +13719,12 @@ def workspace_saturation(
             rho_hc_cutoff=float(req.rho_hc_cutoff),
             vp_vs_cutoff=float(req.vp_vs_cutoff),
             min_total_gas=float(req.mud_gas_min_total),
+            rho_ma=float(req.fluid_typing_rho_ma)
+            if req.fluid_typing_rho_ma is not None
+            else 2.65,
+            rho_fl=float(req.fluid_typing_rho_fl)
+            if req.fluid_typing_rho_fl is not None
+            else 1.0,
             allow_unconfirmed=bool(req.allow_unconfirmed),
             enforce_segregation=bool(req.enforce_fluid_segregation),
             sw_col="SWT",
@@ -10768,6 +13878,127 @@ def workspace_saturation(
             vgas_s = gas_flag_s * hcpv_updated
             vunc_s = unc_flag_s * hcpv_updated
 
+        # 6. Model-consistent Flushed-Zone Saturation (SXOT / SXOE) & Mass-Balanced Bulk Volumes
+        rxo_arr, rmf_dh_arr, is_obm_arr, bh_sxo_arr, _selected_rxo = (
+            _resolve_flushed_zone_inputs(
+                project_id=project_id,
+                well_name=well_name,
+                df=df,
+                depth=depth,
+                temp_arr=temp_grad_arr,
+                rxo_curve=req.rxo_curve,
+            )
+        )
+        sxo_result = estimate_flushed_zone_saturation(
+            swt=primary_swt.to_numpy(dtype=float),
+            phit=phit_bulk.to_numpy(dtype=float),
+            phie=phie_bulk.to_numpy(dtype=float),
+            method=req.method.lower(),
+            rxo=rxo_arr,
+            rmf=rmf_dh_arr,
+            a=a_eff,
+            m=m_calc_s.to_numpy(dtype=float)
+            if req.apply_continuous_m
+            else float(req.m),
+            m_phie=m_calc_phie_s.to_numpy(dtype=float)
+            if req.apply_continuous_m
+            else float(req.m),
+            m_star=m_star_s.to_numpy(dtype=float),
+            n=float(req.n),
+            vshale=shale_volume.to_numpy(dtype=float),
+            vclay=vclay_ws_dry.to_numpy(dtype=float),
+            phit_shale=phit_sh_s.to_numpy(dtype=float),
+            rsh=float(req.rsh),
+            qv=qvn_s.to_numpy(dtype=float),
+            qv_method=req.qv_method.lower(),
+            temp_c=temp_grad_arr,
+            swb=swb_bulk_s.to_numpy(dtype=float),
+            rwb=rwb_s.to_numpy(dtype=float),
+            flush_exponent=float(req.flush_exponent),
+            badhole_flag=bh_sxo_arr,
+            is_obm=is_obm_arr,
+            coal_or_zero_phi=coal_or_zero_phi.to_numpy(dtype=bool),
+        )
+        sxot_s = pd.Series(sxo_result["SXOT"], index=df.index, dtype=float)
+        sxoe_s = pd.Series(sxo_result["SXOE"], index=df.index, dtype=float)
+        sxo_tier_s = pd.Series(sxo_result["SXO_TIER"], index=df.index, dtype=float)
+
+        bv_result = compute_bulk_volumes(
+            phit=phit_bulk.to_numpy(dtype=float),
+            phie=phie_bulk.to_numpy(dtype=float),
+            swt=primary_swt.to_numpy(dtype=float),
+            sxot=sxot_s.to_numpy(dtype=float),
+            is_obm=is_obm_arr,
+        )
+        cbw_s = pd.Series(bv_result["CBW"], index=df.index, dtype=float)
+        bvwe_s = pd.Series(bv_result["BVWE"], index=df.index, dtype=float)
+        bvh_res_s = pd.Series(bv_result["BVH_RES"], index=df.index, dtype=float)
+        bvh_mov_s = pd.Series(bv_result["BVH_MOV"], index=df.index, dtype=float)
+
+        valid_sat_mask = primary_swt.notna().to_numpy(
+            dtype=bool
+        ) & phit_bulk.notna().to_numpy(dtype=bool)
+        tier_arr = np.asarray(sxo_result["SXO_TIER"], dtype=int)
+        sxot_arr = np.asarray(sxo_result["SXOT"], dtype=float)
+        swt_arr = primary_swt.to_numpy(dtype=float)
+        t1_hc_mask = (
+            valid_sat_mask
+            & (tier_arr == SXO_TIER_RXO)
+            & (swt_arr < 0.90)
+            & np.isfinite(sxot_arr)
+        )
+        n_t1_hc = int(np.sum(t1_hc_mask))
+        clamped_floor_pct = (
+            round(
+                100.0
+                * float(np.sum(t1_hc_mask & (sxot_arr <= swt_arr + 1e-4)))
+                / n_t1_hc,
+                1,
+            )
+            if n_t1_hc > 0
+            else 0.0
+        )
+        clamped_ceil_pct = (
+            round(
+                100.0 * float(np.sum(t1_hc_mask & (sxot_arr >= 1.0 - 1e-4))) / n_t1_hc,
+                1,
+            )
+            if n_t1_hc > 0
+            else 0.0
+        )
+        rmf_valid = rmf_dh_arr[
+            valid_sat_mask & (~is_obm_arr) & np.isfinite(rmf_dh_arr) & (rmf_dh_arr > 0)
+        ]
+        rw_valid = rw_arr[valid_sat_mask & np.isfinite(rw_arr) & (rw_arr > 0)]
+        med_rmf = round(float(np.median(rmf_valid)), 4) if rmf_valid.size > 0 else None
+        med_rw = round(float(np.median(rw_valid)), 4) if rw_valid.size > 0 else None
+        flushed_zone_qc = {
+            "rxo_curve": _selected_rxo,
+            "flush_exponent": float(req.flush_exponent),
+            "median_rmf": med_rmf,
+            "median_rw": med_rw,
+            "rmf_over_rw": round(med_rmf / med_rw, 2)
+            if (med_rmf and med_rw and med_rw > 0)
+            else None,
+            "tier_counts": {
+                "rxo": int(np.sum(valid_sat_mask & (tier_arr == SXO_TIER_RXO))),
+                "poupon": int(np.sum(valid_sat_mask & (tier_arr == SXO_TIER_POUPON))),
+                "obm": int(np.sum(valid_sat_mask & (tier_arr == SXO_TIER_OBM))),
+                "badhole_degraded": int(
+                    np.sum(
+                        valid_sat_mask
+                        & (tier_arr == SXO_TIER_POUPON)
+                        & bh_sxo_arr
+                        & (~is_obm_arr)
+                        & np.isfinite(rxo_arr)
+                        & (rxo_arr > 0)
+                    )
+                ),
+            },
+            "clamped_floor_pct": clamped_floor_pct,
+            "clamped_ceil_pct": clamped_ceil_pct,
+        }
+
         out_df = pd.DataFrame(
             {
                 "DEPTH": df["DEPTH"],
@@ -10776,6 +14007,8 @@ def workspace_saturation(
                 "VCLAY": vclay_bulk,
                 "TEMP_GRAD": temp_grad_s,
                 "RW": rw_s,
+                "SWB": swb_bulk_s,
+                "RWB": rwb_s,
                 "B": b_s,
                 "QVN": qvn_s,
                 "M_STAR": m_star_s,
@@ -10794,8 +14027,15 @@ def workspace_saturation(
                 "SWE_INDONESIAN": swe_curves["indonesian"],
                 "SWE_DUAL_WATER": swe_curves["dual_water"],
                 "SWE": primary_swe,
+                "SXOT": sxot_s,
+                "SXOE": sxoe_s,
+                "SXO_TIER": sxo_tier_s,
+                "CBW": cbw_s,
+                "BVWE": bvwe_s,
                 "BVW": bvw_s,
                 "BVHC": bvhc_s,
+                "BVH_RES": bvh_res_s,
+                "BVH_MOV": bvh_mov_s,
                 "HC_FLAG": hc_flag_s,
                 "GAS_FLAG": gas_flag_s,
                 "OIL_FLAG": oil_flag_s,
@@ -10814,8 +14054,15 @@ def workspace_saturation(
         save_sat_cols = [
             "DEPTH",
             "SWT",
+            "SXOT",
+            "SXOE",
+            "SXO_TIER",
+            "CBW",
+            "BVWE",
             "BVW",
             "BVHC",
+            "BVH_RES",
+            "BVH_MOV",
             "HC_FLAG",
             "GAS_FLAG",
             "OIL_FLAG",
@@ -10900,8 +14147,28 @@ def workspace_saturation(
                 "cec": float(req.cec_clay) * 100.0,
                 "rho_dry_clay": float(req.rho_dry_clay),
                 "sw_rsh": float(req.rsh),
+                "sw_swb_mode": swb_mode,
+                "sw_rwb_mode": rwb_mode,
                 "sw_swb": float(req.swb),
                 "sw_rwb": float(req.rwb),
+                "sw_swb_p10": round(float(swb_bulk_s.quantile(0.10)), 3)
+                if swb_bulk_s.notna().any()
+                else None,
+                "sw_swb_p50": round(float(swb_bulk_s.quantile(0.50)), 3)
+                if swb_bulk_s.notna().any()
+                else None,
+                "sw_swb_p90": round(float(swb_bulk_s.quantile(0.90)), 3)
+                if swb_bulk_s.notna().any()
+                else None,
+                "sw_rwb_p10": round(float(rwb_s.quantile(0.10)), 4)
+                if rwb_s.notna().any()
+                else None,
+                "sw_rwb_p50": round(float(rwb_s.quantile(0.50)), 4)
+                if rwb_s.notna().any()
+                else None,
+                "sw_rwb_p90": round(float(rwb_s.quantile(0.90)), 4)
+                if rwb_s.notna().any()
+                else None,
                 "fluid_typing_method": req.fluid_typing_method or "neutron_density",
                 "gas_crossover_cutoff": float(req.gas_crossover_cutoff),
                 "rho_hc_cutoff": float(req.rho_hc_cutoff),
@@ -10915,6 +14182,8 @@ def workspace_saturation(
                 "sat_basis": resolved_sat_basis,
                 "enforce_fluid_segregation": bool(req.enforce_fluid_segregation),
                 "allow_unconfirmed": bool(req.allow_unconfirmed),
+                "flush_exponent": float(req.flush_exponent),
+                "rxo_curve": req.rxo_curve or "",
             },
             persist_db=bool(req.save),
         )
@@ -10926,6 +14195,15 @@ def workspace_saturation(
             "saved": req.save,
             "saved_rows": saved_rows,
             "contacts": detected_contacts,
+            "flushed_zone_qc": flushed_zone_qc,
+            "fluid_systems_applied": (
+                {
+                    "water_salinity": fluid_salinity_meta,
+                    "rw_overridden_by_pickett": bool(use_pickett_rw),
+                }
+                if fluid_salinity_meta
+                else None
+            ),
             "stats": {
                 "SWE": _curve_summary_stats(primary_swe),
                 "SWT": _curve_summary_stats(primary_swt),
@@ -10935,12 +14213,20 @@ def workspace_saturation(
                 "SWT_INDONESIAN": _curve_summary_stats(swt_indonesian_s),
                 "SWT_DUAL_WATER": _curve_summary_stats(swt_dual_water_s),
                 "RW": _curve_summary_stats(rw_s),
+                "SWB": _curve_summary_stats(swb_bulk_s),
+                "RWB": _curve_summary_stats(rwb_s),
                 "GAS_FLAG": _curve_summary_stats(gas_flag_s),
                 "OIL_FLAG": _curve_summary_stats(oil_flag_s),
                 "UNC_FLAG": _curve_summary_stats(unc_flag_s),
                 "VOIL": _curve_summary_stats(voil_s),
                 "VGAS": _curve_summary_stats(vgas_s),
                 "VUNC": _curve_summary_stats(vunc_s),
+                "SXOT": _curve_summary_stats(sxot_s),
+                "SXOE": _curve_summary_stats(sxoe_s),
+                "CBW": _curve_summary_stats(cbw_s),
+                "BVWE": _curve_summary_stats(bvwe_s),
+                "BVH_RES": _curve_summary_stats(bvh_res_s),
+                "BVH_MOV": _curve_summary_stats(bvh_mov_s),
                 "RHO_HC": _curve_summary_stats(rho_hc_s),
                 **{
                     mg_col: _curve_summary_stats(mg_series)
@@ -11016,6 +14302,30 @@ def workspace_source_rock(
 
         res_s = pd.to_numeric(df[res_col], errors="coerce")
         poro_s = pd.to_numeric(df[poro_col], errors="coerce")
+        if not req.poro_curve:
+            ptype_l = (req.porosity_type or "sonic").lower()
+            if (
+                ("den" in ptype_l or "rho" in ptype_l)
+                and "RHOB_DEN_CORR" in df.columns
+                and "DEN_CORR_FLAG" in df.columns
+            ):
+                r_corr = pd.to_numeric(df["RHOB_DEN_CORR"], errors="coerce")
+                r_flag = pd.to_numeric(df["DEN_CORR_FLAG"], errors="coerce").fillna(0.0)
+                r_sp = (r_flag >= 0.5) & r_corr.notna()
+                if r_sp.any():
+                    poro_s = poro_s.copy()
+                    poro_s.loc[r_sp] = r_corr.loc[r_sp]
+            elif (
+                ("neu" in ptype_l or "nphi" in ptype_l)
+                and "NPHI_NEU_CORR" in df.columns
+                and "NEU_CORR_FLAG" in df.columns
+            ):
+                n_corr = pd.to_numeric(df["NPHI_NEU_CORR"], errors="coerce")
+                n_flag = pd.to_numeric(df["NEU_CORR_FLAG"], errors="coerce").fillna(0.0)
+                n_sp = (n_flag >= 0.5) & n_corr.notna()
+                if n_sp.any():
+                    poro_s = poro_s.copy()
+                    poro_s.loc[n_sp] = n_corr.loc[n_sp]
 
         # Effective LOM
         effective_lom = req.lom
@@ -11133,9 +14443,18 @@ def workspace_reservoir_summary(
                     "Bulk VSHALE is required for bulk-shale reservoir summary"
                 )
             vclay = pd.to_numeric(df["VSHALE"], errors="coerce")
-        # Porosity/saturation pair follows the selected basis. No cross-basis fallback.
+        # Porosity/saturation pair follows the active project SSOT basis (or explicit override). No cross-basis fallback.
+        active_basis_contract = _resolve_project_basis_contract(
+            project_id, req.sat_basis
+        )
+        active_sat_basis = active_basis_contract.basis
+        req_cut_offs = req.cut_offs or {
+            "VSHALE": 0.4,
+            active_basis_contract.phi_col: 0.05,
+            active_basis_contract.sw_col: 0.8,
+        }
         lib_cutoffs, phi_name, sw_name = _resolve_basis_cutoffs(
-            req.cut_offs, req.sat_basis
+            req_cut_offs, active_sat_basis
         )
         for needed in (phi_name, sw_name):
             if (
@@ -11143,8 +14462,8 @@ def workspace_reservoir_summary(
                 or not pd.to_numeric(df[needed], errors="coerce").notna().any()
             ):
                 raise ValueError(
-                    f"{needed} curve is required for the '{req.sat_basis}' basis reservoir summary. "
-                    "Run the porosity and saturation steps, or switch the saturation basis."
+                    f"{needed} curve is required for the '{active_sat_basis}' basis reservoir summary. "
+                    "Run the porosity and saturation steps, or switch the project basis contract."
                 )
         phit = pd.to_numeric(df[phi_name], errors="coerce")
         swt = pd.to_numeric(df[sw_name], errors="coerce")
@@ -11202,12 +14521,6 @@ def workspace_reservoir_summary(
         df = df.copy()
         df["ZONES"] = zones
 
-        if req.include_uncertainty and req.sat_basis == "effective":
-            raise ValueError(
-                "Uncertainty (P10/P50/P90) reservoir summary is currently computed on the total basis "
-                "(PHIT/SWT). Switch the saturation basis to 'total' to run it."
-            )
-
         fluid_type_col = next(
             (
                 c
@@ -11250,8 +14563,8 @@ def workspace_reservoir_summary(
             eph_cfg = _ephemeral_well_configs.setdefault(
                 (project_id, str(well_name)), {}
             )
-            eph_cfg["ressum_cutoffs"] = dict(req.cut_offs)
-            eph_cfg["ressum_sat_basis"] = req.sat_basis
+            eph_cfg["ressum_cutoffs"] = dict(req_cut_offs)
+            eph_cfg["ressum_sat_basis"] = active_sat_basis
             if not is_demo_mode():
                 try:
                     with get_db() as session:
@@ -11262,8 +14575,8 @@ def workspace_reservoir_summary(
                         )
                         if well_orm:
                             cfg_data = dict(well_orm.config_data or {})
-                            cfg_data["ressum_cutoffs"] = dict(req.cut_offs)
-                            cfg_data["ressum_sat_basis"] = req.sat_basis
+                            cfg_data["ressum_cutoffs"] = dict(req_cut_offs)
+                            cfg_data["ressum_sat_basis"] = active_sat_basis
                             well_orm.config_data = cfg_data
                             flag_modified(well_orm, "config_data")
                             session.commit()
@@ -11272,9 +14585,9 @@ def workspace_reservoir_summary(
 
         response: Dict[str, Any] = {
             "well_name": well_name,
-            "cut_offs": req.cut_offs,
+            "cut_offs": req_cut_offs,
             # Generic ressum columns (av_phit, av_swt, ...) hold these basis curves.
-            "sat_basis": req.sat_basis,
+            "sat_basis": active_sat_basis,
             "porosity_curve": phi_name,
             "saturation_curve": sw_name,
             "summary": dataframe_to_records(ressum_df),
@@ -11302,7 +14615,7 @@ def workspace_reservoir_summary(
                 return_step_log=False,
             )
             step_df = expand_blocked_logs(up_input, blocked_df, depth_col="DEPTH")
-            if req.sat_basis == "effective":
+            if active_sat_basis == "effective":
                 # The generic upscaler names its inputs PHIT/SWT; on the effective basis they hold
                 # PHIE/SWE, so rename outputs to avoid mislabelled PHIT_BLK/SWT_BLK curves.
                 _eff_rename = lambda cols: {  # noqa: E731
@@ -11320,10 +14633,19 @@ def workspace_reservoir_summary(
             }
 
         if req.include_uncertainty:
+            lith_key = (req.lithology_model or "ssc").lower().strip()
+            unc_model = "carbonate" if lith_key in ("carbonate", "carb") else "ssc"
+            sat_key = (req.saturation_method or "waxman_smits").lower().strip()
+            unc_sat_method = "archie" if sat_key == "archie" else "waxman_smits"
             unc_res = calc_stochastic_reservoir_summary(
                 df=df,
                 cutoffs=lib_cutoffs,
+                model=unc_model,
+                saturation_method=unc_sat_method,
                 n_samples=req.n_samples,
+                param_bounds=req.param_bounds,
+                sat_basis=active_sat_basis,
+                water_salinity=req.water_salinity,
             )
             cpi_cols = [
                 c
@@ -11332,6 +14654,9 @@ def workspace_reservoir_summary(
                     "SW_P10",
                     "SW_P50",
                     "SW_P90",
+                    "SWE_P10",
+                    "SWE_P50",
+                    "SWE_P90",
                     "PHIT_P10",
                     "PHIT_P50",
                     "PHIT_P90",
@@ -11356,8 +14681,14 @@ def workspace_reservoir_summary(
             if pay_sum_df.empty:
                 pay_sum_df = unc_sum_df
             response["uncertainty"] = {
+                "sat_basis": active_sat_basis,
+                "model": unc_model,
+                "saturation_method": unc_sat_method,
                 "summary": dataframe_to_records(unc_sum_df),
                 "zone_summary": dataframe_to_records(pay_sum_df),
+                "hcpv_by_zone": unc_res["hcpv_by_zone"],
+                "well_totals": unc_res["well_totals"],
+                "sensitivity": unc_res["sensitivity"],
                 "volumetrics": unc_res["volumetrics"],
                 "cpi": dataframe_to_columnar(unc_res["cpi_df"][cpi_cols].round(4)),
             }
@@ -11374,7 +14705,7 @@ def workspace_reservoir_summary(
                 porosity_col=phi_name,
                 saturation_col=sw_name,
             )
-            cutoffs_sens_data["sat_basis"] = req.sat_basis
+            cutoffs_sens_data["sat_basis"] = active_sat_basis
             cutoffs_sens_data["porosity_curve"] = phi_name
             cutoffs_sens_data["saturation_curve"] = sw_name
             response["cutoffs_sensitivity"] = _sanitize_for_json(cutoffs_sens_data)
@@ -11408,7 +14739,8 @@ def workspace_well_cutoffs_sensitivity(
 
         from quick_pp.ressum import cutoffs_analysis
 
-        phi_name, sw_name = _basis_curve_names(req.sat_basis)
+        active_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
+        phi_name, sw_name = active_contract.phi_col, active_contract.sw_col
         sens = cutoffs_analysis(
             df,
             percentile=req.percentile,
@@ -11417,7 +14749,7 @@ def workspace_well_cutoffs_sensitivity(
             porosity_col=phi_name,
             saturation_col=sw_name,
         )
-        sens["sat_basis"] = req.sat_basis
+        sens["sat_basis"] = active_contract.basis
         sens["porosity_curve"] = phi_name
         sens["saturation_curve"] = sw_name
         return _sanitize_for_json(sens)
@@ -11644,14 +14976,14 @@ def _compute_well_non_res_mask(
     phit_cutoff: float = 0.05,
     vsh_cutoff: float = 0.50,
     perm_cutoff: float = 0.01,
-    log_poro_curve: str = "PHIE",
+    log_poro_curve: str = "PHIT",
 ) -> pd.Series:
     """Compute boolean mask for non-reservoir depth rows (ROCK_FLAG = 0) on a well DataFrame."""
     if w_df.empty:
         return pd.Series(dtype=bool)
 
     poro_pref = (
-        "PHIT" if str(log_poro_curve or "PHIE").strip().upper() == "PHIT" else "PHIE"
+        "PHIE" if str(log_poro_curve or "PHIT").strip().upper() == "PHIE" else "PHIT"
     )
     poro_order = (
         ("PHIT", "PHIE", "POROSITY", "POR", "PHIT_CONSTRUCTED", "CPORE")
@@ -11730,11 +15062,11 @@ def _execute_workspace_rock_typing(
     data_source = (
         "log" if str(req.data_source or "core").strip().lower() == "log" else "core"
     )
-    log_poro_curve = (
-        "PHIT"
-        if str(req.log_poro_curve or "PHIE").strip().upper() == "PHIT"
-        else "PHIE"
-    )
+    basis_contract = _resolve_project_basis_contract(project_id, req.log_poro_curve)
+    log_poro_curve = basis_contract.phi_col
+    mismatch_curve = _resolve_project_basis_contract(
+        project_id, req.poro_mismatch_curve or req.log_poro_curve
+    ).phi_col
     raw_fzi_data = _compute_fzi_data_sync(
         project_id,
         dt_matrix=req.dt_matrix,
@@ -11742,6 +15074,10 @@ def _execute_workspace_rock_typing(
         data_source=data_source,
         vsh_curve=req.vsh_curve,
         log_poro_curve=log_poro_curve,
+        exclude_badhole_core=req.exclude_badhole_core,
+        exclude_poro_mismatch=req.exclude_poro_mismatch,
+        poro_mismatch_curve=mismatch_curve,
+        poro_mismatch_threshold=req.poro_mismatch_threshold,
     )
     poro_label = (
         "CPORE"
@@ -12137,6 +15473,7 @@ def _execute_workspace_rock_typing(
                 binned_lookup[(str(wn), round(float(d), 4))] = int(rf_b)
 
         well_dfs: List[pd.DataFrame] = []
+        unevaluated_wells: List[str] = []
         total_well_samples = 0
         focused_well_samples = 0
         focused_min_depths: List[float] = []
@@ -12146,6 +15483,18 @@ def _execute_workspace_rock_typing(
             w_df = _get_merged_dataframe_sync(project_id, str(wn))
             if w_df.empty or "DEPTH" not in w_df.columns:
                 continue
+            has_eval_poro = any(
+                c in w_df.columns
+                and pd.to_numeric(w_df[c], errors="coerce").notna().any()
+                for c in ("PHIT", "PHIE", "POROSITY", "POR", "PHIT_CONSTRUCTED")
+            )
+            has_eval_vsh = any(
+                c in w_df.columns
+                and pd.to_numeric(w_df[c], errors="coerce").notna().any()
+                for c in ("VSHALE", "VSH", "VSH_GR", "VSH_DN", "VSH_TS", "VCLAY", "VCL")
+            )
+            if not has_eval_poro and not has_eval_vsh:
+                unevaluated_wells.append(str(wn))
             w_copy, f_mask, f_info = _populate_well_zones_and_focused_mask(
                 project_id=project_id,
                 well_name=str(wn),
@@ -12362,6 +15711,9 @@ def _execute_workspace_rock_typing(
                 vdl_all = clf_res["vdl"]
 
                 propagated_uncored_count = 0
+                unevaluated_well_set = set(unevaluated_wells)
+                unevaluated_ml_total = 0
+                unevaluated_ml_res_count = 0
                 for cw, cd, cb, is_foc, is_nr, prf, pcf, vdl_v in zip(
                     comb_wells,
                     comb_depths,
@@ -12417,6 +15769,10 @@ def _execute_workspace_rock_typing(
                         log_rock_flags_cutoff.append(cb_int)
                         log_rock_flags_ml.append(prf_int)
                         log_vdl.append(vdl_flt)
+                        if cw in unevaluated_well_set and prf_int is not None:
+                            unevaluated_ml_total += 1
+                            if prf_int >= 1:
+                                unevaluated_ml_res_count += 1
 
                     was_cored = (cw, dk) in binned_lookup
                     if not was_cored and (
@@ -12512,7 +15868,11 @@ def _execute_workspace_rock_typing(
                     },
                     "class_metrics": clf_res["class_metrics"],
                     "feature_importances": clf_res["feature_importances"],
+                    "val_misclassified": clf_res.get("val_misclassified") or [],
                     "comparison": comparison,
+                    "unevaluated_wells": unevaluated_wells,
+                    "unevaluated_ml_total": int(unevaluated_ml_total),
+                    "unevaluated_ml_res_count": int(unevaluated_ml_res_count),
                     "models_status": get_saved_rt_classifiers_status(),
                 }
             else:
@@ -12824,6 +16184,7 @@ def _execute_workspace_rock_typing(
         "saved_wells": saved_wells,
         "diagnostics": {
             "data_source": data_source,
+            "core_exclusions": raw_fzi_data.get("core_exclusions"),
             "log_poro_curve": log_poro_curve,
             "poro_label": poro_label,
             "perm_label": perm_label,
@@ -12925,6 +16286,593 @@ def _execute_workspace_rock_typing(
 
 
 @router.post(
+    "/rock_typing/explain",
+    summary="Inspect raw relationships between input log features, core datapoints, exclusions, and target DRT labels",
+)
+def workspace_rock_typing_explain(
+    project_id: int, req: WorkspaceRockTypingRequest
+) -> Dict[str, Any]:
+    """Return core-depth feature distributions, discriminability scores, pairwise scatter points,
+    CPORE vs. log porosity QC data, and per-RT summary statistics for RT classifier explainability."""
+    try:
+        return _sanitize_for_json(
+            _execute_workspace_rock_typing_explain(project_id, req)
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Rock typing explainability failed: {e}"
+        ) from e
+
+
+def _execute_workspace_rock_typing_explain(
+    project_id: int, req: WorkspaceRockTypingRequest
+) -> Dict[str, Any]:
+    from scipy import stats as scipy_stats
+    from sklearn.feature_selection import mutual_info_classif
+
+    from quick_pp.app.backend.services.rock_typing import _manual_exclusion_lookup
+    from quick_pp.rock_type import (
+        _extract_rt_classifier_features,
+        _normalize_rt_feature_name,
+    )
+
+    data_source = (
+        "log" if str(req.data_source or "core").strip().lower() == "log" else "core"
+    )
+    if data_source != "core":
+        return {
+            "supported": False,
+            "data_source": data_source,
+            "reason": "Core Explainability inspects core-depth datapoints (CPORE & CPERM) against input logs. Switch Target DRT Label Source to Core Data to use this view.",
+        }
+
+    method = _normalize_drt_method(req.method)
+    qc_poro_curve = _resolve_project_basis_contract(
+        project_id, req.poro_mismatch_curve or req.log_poro_curve
+    ).phi_col
+    poro_mismatch_threshold = max(0.0, float(req.poro_mismatch_threshold))
+
+    with get_db() as session:
+        proj_tmp = db_objects.Project.load(session, project_id=project_id)
+        all_proj_wells = [str(w) for w in proj_tmp.get_well_names()]
+
+    if req.well_names:
+        allowed_set = {str(w) for w in req.well_names}
+        target_wells = [w for w in all_proj_wells if w in allowed_set]
+    else:
+        target_wells = all_proj_wells
+
+    if not target_wells:
+        raise ValueError(f"No wells found for project {project_id}")
+
+    # Determine ordered requested features
+    if req.selected_features is not None and len(req.selected_features) > 0:
+        requested_features: List[str] = []
+        for sf in req.selected_features:
+            nf = _normalize_rt_feature_name(sf)
+            if nf and nf not in requested_features:
+                requested_features.append(nf)
+    else:
+        requested_features = ["GR", "NPHI", "RHOB", "LOG_RT"]
+        if req.include_pef:
+            requested_features.append("PEF")
+        if req.include_vdl:
+            requested_features.append("VDL")
+
+    manual_lookup = _manual_exclusion_lookup(project_id)
+    has_zone_or_depth_filter = bool(
+        req.zones or req.min_depth is not None or req.max_depth is not None
+    )
+
+    raw_rows: List[Dict[str, Any]] = []
+    for wn in target_wells:
+        w_df = _get_merged_dataframe_sync(project_id, wn)
+        if w_df.empty or "DEPTH" not in w_df.columns:
+            continue
+
+        w_copy, f_mask, _ = _populate_well_zones_and_focused_mask(
+            project_id=project_id,
+            well_name=wn,
+            w_df=w_df,
+            req_zones=req.zones,
+            req_min_depth=req.min_depth,
+            req_max_depth=req.max_depth,
+            propagate_focused_only=has_zone_or_depth_filter,
+            proj_obj=None,
+        )
+
+        # Core porosity & permeability
+        cpore_s = pd.Series(np.nan, index=w_copy.index, dtype=float)
+        for pcol in ("CPORE", "CORE_POR"):
+            if pcol in w_copy.columns:
+                ps = pd.to_numeric(w_copy[pcol], errors="coerce")
+                ps = ps.where(ps > 0, np.nan)
+                cpore_s = cpore_s.combine_first(ps)
+        if cpore_s.notna().any() and float(cpore_s.median()) > 1.0:
+            cpore_s = cpore_s / 100.0
+
+        cperm_s = pd.Series(np.nan, index=w_copy.index, dtype=float)
+        for kcol in ("CPERM", "CORE_PERM"):
+            if kcol in w_copy.columns:
+                ks = pd.to_numeric(w_copy[kcol], errors="coerce")
+                ks = ks.where(ks > 0, np.nan)
+                cperm_s = cperm_s.combine_first(ks)
+
+        core_mask = cpore_s.notna() & cperm_s.notna() & (cpore_s > 0) & (cpore_s < 1.0)
+        if has_zone_or_depth_filter:
+            core_mask = core_mask & f_mask
+        core_idx = w_copy.index[core_mask]
+        if len(core_idx) == 0:
+            continue
+
+        # Extract exact RT classifier features on the full well DataFrame for parity with training
+        candidates_map, _vdl_s = _extract_rt_classifier_features(
+            w_copy, dt_matrix=req.dt_matrix, dt_fluid=req.dt_fluid
+        )
+
+        # Resolve log porosity curves (PHIE and PHIT) for CPORE vs log sanity plot & mismatch check
+        def _norm_phi(
+            col_name: str,
+            _w_df: pd.DataFrame = w_copy,
+            _idx: pd.Index = core_idx,
+        ) -> pd.Series:
+            if col_name not in _w_df.columns:
+                return pd.Series(np.nan, index=_idx, dtype=float)
+            s = pd.to_numeric(_w_df.loc[_idx, col_name], errors="coerce")
+            valid_s = s.dropna()
+            if not valid_s.empty and float(valid_s.median()) > 1.0:
+                s = s / 100.0
+            return s
+
+        phie_c = _norm_phi("PHIE")
+        phit_c = _norm_phi("PHIT")
+        log_poro_c = phit_c if qc_poro_curve == "PHIT" else phie_c
+
+        # Resolve Vshale, Coal, Sonic porosity for exact DRT label parity
+        vsh_c, _ = _resolve_vsh_series(w_copy, core_idx, vsh_curve=req.vsh_curve)
+
+        coal_c = pd.Series(0, index=core_idx, dtype=int)
+        for ccol in ("COAL_FLAG", "VCOAL"):
+            if ccol in w_copy.columns:
+                cs = pd.to_numeric(w_copy.loc[core_idx, ccol], errors="coerce").fillna(
+                    0.0
+                )
+                coal_c = np.maximum(coal_c, (cs >= 0.5).astype(int))
+        if "RES_FLAG" in w_copy.columns:
+            rs = pd.to_numeric(w_copy.loc[core_idx, "RES_FLAG"], errors="coerce")
+            coal_c = np.maximum(coal_c, (rs.notna() & (rs <= 0)).astype(int))
+
+        # Sonic porosity (PHIS) if present
+        phis_c = pd.Series(np.nan, index=core_idx, dtype=float)
+        sec_col = next(
+            (
+                c
+                for c in ("PHI_SEC", "PHIS_SEC", "SPI", "VUG_POR")
+                if c in w_copy.columns and w_copy[c].notna().any()
+            ),
+            None,
+        )
+        phis_col = next(
+            (
+                c
+                for c in ("PHIS", "PHI_SONIC", "PHISONIC", "SPOR")
+                if c in w_copy.columns and w_copy[c].notna().any()
+            ),
+            None,
+        )
+        dt_col = next(
+            (
+                c
+                for c in ("DT", "DTC", "AC", "DTCO", "DT4P")
+                if c in w_copy.columns and w_copy[c].notna().any()
+            ),
+            None,
+        )
+        if sec_col is not None:
+            sec_raw = pd.to_numeric(w_copy.loc[core_idx, sec_col], errors="coerce")
+            v_sec = sec_raw.notna()
+            if v_sec.any():
+                sec_clamped = np.clip(
+                    sec_raw.loc[v_sec], 0.0, cpore_s.loc[core_idx].loc[v_sec]
+                )
+                phis_c.loc[v_sec] = np.clip(
+                    cpore_s.loc[core_idx].loc[v_sec] - sec_clamped, 0.0, 0.99
+                )
+        elif phis_col is not None:
+            ps_raw = pd.to_numeric(w_copy.loc[core_idx, phis_col], errors="coerce")
+            v_ps = ps_raw.notna()
+            if v_ps.any():
+                phis_c.loc[v_ps] = np.clip(ps_raw.loc[v_ps], 0.0, 0.99)
+        elif dt_col is not None:
+            dt_raw = pd.to_numeric(w_copy.loc[core_idx, dt_col], errors="coerce")
+            v_dt = dt_raw.notna() & (dt_raw > 0)
+            if v_dt.any():
+                dt_vals = dt_raw.loc[v_dt].copy()
+                if float(dt_vals.median()) > 135.0:
+                    dt_vals = dt_vals / 3.28084
+                denom = max(float(req.dt_fluid) - float(req.dt_matrix), 1.0)
+                phis_c.loc[v_dt] = ((dt_vals - float(req.dt_matrix)) / denom).clip(
+                    0.001, 0.60
+                )
+
+        # Core exclusion reason (mirrors _compute_fzi_data_sync priority)
+        reason_c = pd.Series("", index=core_idx, dtype=object)
+        if req.exclude_badhole_core:
+            bh_c = pd.Series(False, index=core_idx)
+            for bcol in ("BADHOLE", "BADHOLE_BASE", "BAD_HOLE", "BAD_HOLE_FLAG"):
+                if bcol in w_copy.columns:
+                    bs = pd.to_numeric(w_copy.loc[core_idx, bcol], errors="coerce")
+                    bh_c = bh_c | (bs.fillna(0.0) >= 0.5)
+            reason_c = reason_c.where(~bh_c | (reason_c != ""), "badhole")
+
+        if req.exclude_poro_mismatch:
+            diff_c = (cpore_s.loc[core_idx] - log_poro_c).abs()
+            mm_c = diff_c.notna() & (diff_c > poro_mismatch_threshold)
+            reason_c = reason_c.where(~mm_c | (reason_c != ""), "poro_mismatch")
+
+        man_list = manual_lookup.get(wn) or []
+        if man_list:
+            dnum_c = pd.to_numeric(w_copy.loc[core_idx, "DEPTH"], errors="coerce")
+            man_mask = pd.Series(False, index=core_idx)
+            for m_d, m_tol in man_list:
+                man_mask = man_mask | ((dnum_c - m_d).abs() <= m_tol)
+            reason_c = reason_c.where(~man_mask | (reason_c != ""), "manual")
+
+        depths_c = pd.to_numeric(w_copy.loc[core_idx, "DEPTH"], errors="coerce")
+        zones_c = (
+            w_copy.loc[core_idx, "ZONES"].fillna("Unknown").astype(str)
+            if "ZONES" in w_copy.columns
+            else pd.Series("Unknown", index=core_idx)
+        )
+
+        # Slice feature series at core_idx
+        feat_cols_c = {
+            fname: candidates_map[fname].loc[core_idx]
+            for fname in requested_features
+            if fname in candidates_map
+        }
+
+        for ix in core_idx:
+            dv = depths_c.loc[ix]
+            if pd.isna(dv) or not np.isfinite(float(dv)):
+                continue
+            f_vals: Dict[str, Optional[float]] = {}
+            for fname in requested_features:
+                fs = feat_cols_c.get(fname)
+                if fs is None:
+                    f_vals[fname] = None
+                else:
+                    v = fs.loc[ix]
+                    f_vals[fname] = (
+                        round(float(v), 5)
+                        if (pd.notna(v) and np.isfinite(float(v)))
+                        else None
+                    )
+            r_str = str(reason_c.loc[ix])
+            phie_v = phie_c.loc[ix]
+            phit_v = phit_c.loc[ix]
+            lp_v = log_poro_c.loc[ix]
+            vsh_v = vsh_c.loc[ix]
+            phis_v = phis_c.loc[ix]
+            raw_rows.append(
+                {
+                    "well_name": wn,
+                    "depth": round(float(dv), 4),
+                    "zone": str(zones_c.loc[ix]),
+                    "cpore": float(cpore_s.loc[ix]),
+                    "cperm": float(cperm_s.loc[ix]),
+                    "phie": round(float(phie_v), 5)
+                    if (pd.notna(phie_v) and np.isfinite(float(phie_v)))
+                    else None,
+                    "phit": round(float(phit_v), 5)
+                    if (pd.notna(phit_v) and np.isfinite(float(phit_v)))
+                    else None,
+                    "log_poro": round(float(lp_v), 5)
+                    if (pd.notna(lp_v) and np.isfinite(float(lp_v)))
+                    else None,
+                    "vsh": float(vsh_v)
+                    if (pd.notna(vsh_v) and np.isfinite(float(vsh_v)))
+                    else np.nan,
+                    "phis": float(phis_v)
+                    if (pd.notna(phis_v) and np.isfinite(float(phis_v)))
+                    else np.nan,
+                    "coal": int(coal_c.loc[ix]),
+                    "excluded_reason": r_str if r_str else None,
+                    "features": f_vals,
+                }
+            )
+
+    if not raw_rows:
+        raise ValueError(
+            "No Core Data (CPORE & CPERM) datapoints found in the selected wells / active interval."
+        )
+
+    # Compute DRT target labels across all core points (active + excluded) using exact rock typing rules
+    phit_arr = np.asarray([r["cpore"] for r in raw_rows], dtype=float)
+    perm_arr = np.asarray([r["cperm"] for r in raw_rows], dtype=float)
+    vsh_arr = np.asarray([r["vsh"] for r in raw_rows], dtype=float)
+    phis_arr = np.asarray([r["phis"] for r in raw_rows], dtype=float)
+    coal_arr = np.asarray([r["coal"] for r in raw_rows], dtype=int)
+    active_row_mask = np.asarray(
+        [r["excluded_reason"] is None for r in raw_rows], dtype=bool
+    )
+
+    phi_sec_arr, phi_ip_arr = calc_secondary_porosity(phit_arr, phis_arr)
+    has_valid_phi_sec = bool(np.isfinite(phi_sec_arr).any())
+    valid_mask = (phit_arr > 0) & (phit_arr < 1.0) & (perm_arr > 0)
+
+    if method == "winland":
+        active_arr = np.where(valid_mask, calc_r35(phit_arr, perm_arr), np.nan)
+        default_hib = True
+    elif method == "lucia":
+        pore_for_rfn = (
+            phi_ip_arr
+            if (req.use_interparticle_porosity and has_valid_phi_sec)
+            else phit_arr
+        )
+        active_arr = np.where(valid_mask, calc_rfn(pore_for_rfn, perm_arr), np.nan)
+        default_hib = False
+    elif method == "vshale":
+        active_arr = vsh_arr
+        default_hib = False
+    else:
+        active_arr = np.where(valid_mask, calc_fzi(phit_arr, perm_arr), np.nan)
+        default_hib = True
+
+    higher_is_better = (
+        False
+        if method == "vshale"
+        else (req.higher_is_better if req.higher_is_better is not None else default_hib)
+    )
+
+    cutoffs = sorted(float(c) for c in (req.cutoffs or []))
+    if method == "vshale":
+        valid_c = [c for c in cutoffs if 0.005 <= c <= 0.995]
+        cutoffs = valid_c if valid_c else [0.12, 0.25, 0.4]
+
+    rf_arr = np.asarray(
+        rock_typing(active_arr, cut_offs=cutoffs, higher_is_better=higher_is_better),
+        dtype=float,
+    )
+    if method == "vshale" and (coal_arr >= 1).any():
+        rf_arr = np.where(
+            (coal_arr >= 1) & np.isfinite(rf_arr),
+            0.0 if req.include_non_reservoir else float(len(cutoffs) + 1),
+            rf_arr,
+        )
+
+    if req.lucia_vuggy_override and has_valid_phi_sec and method != "vshale":
+        carb_res = apply_lucia_rfn_override(
+            phit_arr,
+            perm_arr,
+            phis=phis_arr,
+            phi_sec=phi_sec_arr,
+            primary_rock_flags=rf_arr,
+            lucia_cutoffs=req.lucia_cutoffs if req.lucia_cutoffs else [1.5, 2.5, 3.5],
+            phi_sec_cutoff=req.phi_sec_cutoff,
+            use_interparticle_porosity=req.use_interparticle_porosity,
+        )
+        rf_arr = np.asarray(carb_res["overridden_rock_flags"], dtype=float)
+
+    if req.include_non_reservoir:
+        worst_bin = float(len(cutoffs) + 1)
+        high_vsh_sample = np.isfinite(vsh_arr) & (
+            vsh_arr > float(req.non_res_vsh_cutoff)
+        )
+        worst_bin_gate = (rf_arr >= worst_bin) if method != "vshale" else False
+        non_res_mask = valid_mask & (
+            worst_bin_gate
+            | (phit_arr <= float(req.non_res_phit_cutoff))
+            | (perm_arr <= float(req.non_res_perm_cutoff))
+            | high_vsh_sample
+            | (coal_arr >= 1)
+        )
+        if non_res_mask.any():
+            rf_arr = np.where(non_res_mask, 0.0, rf_arr)
+
+    points: List[Dict[str, Any]] = []
+    for idx_r, row in enumerate(raw_rows):
+        rf_v = rf_arr[idx_r]
+        drt_val = int(rf_v) if (np.isfinite(rf_v) and rf_v >= 0) else None
+        points.append(
+            {
+                "well_name": row["well_name"],
+                "depth": row["depth"],
+                "zone": row["zone"],
+                "drt": drt_val,
+                "cpore": round(float(row["cpore"]), 5),
+                "cperm": round(float(row["cperm"]), 5),
+                "phie": row["phie"],
+                "phit": row["phit"],
+                "log_poro": row["log_poro"],
+                "excluded_reason": row["excluded_reason"],
+                "features": row["features"],
+            }
+        )
+
+    active_pts = [
+        p for p in points if p["excluded_reason"] is None and p["drt"] is not None
+    ]
+    labels = sorted({int(p["drt"]) for p in active_pts if p["drt"] is not None})
+    all_labels = sorted({int(p["drt"]) for p in points if p["drt"] is not None})
+    n_active = len(active_pts)
+
+    # Compute per-feature univariate discriminability (eta^2, ANOVA F/p, Mutual Information) and per-RT stats
+    feature_stats: List[Dict[str, Any]] = []
+    for fname in requested_features:
+        vals_all: List[float] = []
+        y_all: List[int] = []
+        by_rt: Dict[int, List[float]] = {lbl: [] for lbl in labels}
+        rt_totals: Dict[int, int] = dict.fromkeys(labels, 0)
+
+        for p in active_pts:
+            lbl = int(p["drt"])
+            rt_totals[lbl] = rt_totals.get(lbl, 0) + 1
+            fv = p["features"].get(fname)
+            if fv is not None and np.isfinite(float(fv)):
+                f_flt = float(fv)
+                vals_all.append(f_flt)
+                y_all.append(lbl)
+                by_rt.setdefault(lbl, []).append(f_flt)
+
+        valid_count = len(vals_all)
+        missing_pct = (
+            round(100.0 * (n_active - valid_count) / n_active, 2)
+            if n_active > 0
+            else 100.0
+        )
+
+        eta_sq: Optional[float] = None
+        anova_f: Optional[float] = None
+        anova_p: Optional[float] = None
+        mi_score: Optional[float] = None
+
+        non_empty_groups = [
+            np.asarray(by_rt[lbl], dtype=float)
+            for lbl in labels
+            if len(by_rt.get(lbl, [])) > 0
+        ]
+        if valid_count >= 2 and len(non_empty_groups) >= 2:
+            x_arr = np.asarray(vals_all, dtype=float)
+            y_arr = np.asarray(y_all, dtype=int)
+            grand_mean = float(np.mean(x_arr))
+            ss_total = float(np.sum((x_arr - grand_mean) ** 2))
+            if ss_total > 1e-15:
+                ss_between = float(
+                    sum(
+                        len(g) * (float(np.mean(g)) - grand_mean) ** 2
+                        for g in non_empty_groups
+                    )
+                )
+                eta_sq = round(float(np.clip(ss_between / ss_total, 0.0, 1.0)), 4)
+                k_grp = len(non_empty_groups)
+                df_within = valid_count - k_grp
+                if df_within > 0:
+                    ss_within = max(0.0, ss_total - ss_between)
+                    ms_between = ss_between / (k_grp - 1)
+                    ms_within = ss_within / df_within
+                    if ms_within > 1e-15:
+                        f_val = float(ms_between / ms_within)
+                        anova_f = round(f_val, 3)
+                        anova_p = float(scipy_stats.f.sf(f_val, k_grp - 1, df_within))
+            else:
+                eta_sq = 0.0
+
+            if valid_count >= 6:
+                try:
+                    n_nb = min(3, max(1, valid_count - 2))
+                    mi_arr = mutual_info_classif(
+                        x_arr.reshape(-1, 1),
+                        y_arr,
+                        discrete_features=False,
+                        n_neighbors=n_nb,
+                        random_state=42,
+                    )
+                    if len(mi_arr) > 0 and np.isfinite(float(mi_arr[0])):
+                        mi_score = round(max(0.0, float(mi_arr[0])), 4)
+                except Exception:
+                    mi_score = None
+
+        per_rt_rows: List[Dict[str, Any]] = []
+        for lbl in labels:
+            grp_vals = by_rt.get(lbl, [])
+            tot_lbl = rt_totals.get(lbl, 0)
+            vc = len(grp_vals)
+            mp = round(100.0 * (tot_lbl - vc) / tot_lbl, 1) if tot_lbl > 0 else 100.0
+            if vc > 0:
+                ga = np.asarray(grp_vals, dtype=float)
+                q1, med, q3 = np.percentile(ga, [25, 50, 75])
+                per_rt_rows.append(
+                    {
+                        "drt": lbl,
+                        "count": tot_lbl,
+                        "valid_count": vc,
+                        "missing_pct": mp,
+                        "mean": round(float(np.mean(ga)), 4),
+                        "std": round(float(np.std(ga, ddof=1)), 4) if vc > 1 else 0.0,
+                        "min": round(float(np.min(ga)), 4),
+                        "q1": round(float(q1), 4),
+                        "median": round(float(med), 4),
+                        "q3": round(float(q3), 4),
+                        "max": round(float(np.max(ga)), 4),
+                    }
+                )
+            else:
+                per_rt_rows.append(
+                    {
+                        "drt": lbl,
+                        "count": tot_lbl,
+                        "valid_count": 0,
+                        "missing_pct": mp,
+                        "mean": None,
+                        "std": None,
+                        "min": None,
+                        "q1": None,
+                        "median": None,
+                        "q3": None,
+                        "max": None,
+                    }
+                )
+
+        feature_stats.append(
+            {
+                "feature": fname,
+                "eta_squared": eta_sq,
+                "anova_f": anova_f,
+                "anova_p": anova_p,
+                "mutual_info": mi_score,
+                "valid_count": valid_count,
+                "total_active": n_active,
+                "missing_pct": missing_pct,
+                "per_rt": per_rt_rows,
+            }
+        )
+
+    # Sort by eta_squared desc, then mutual_info desc, then valid_count desc
+    feature_stats.sort(
+        key=lambda d: (
+            d["eta_squared"] if d["eta_squared"] is not None else -1.0,
+            d["mutual_info"] if d["mutual_info"] is not None else -1.0,
+            d["valid_count"],
+        ),
+        reverse=True,
+    )
+
+    n_bh = sum(1 for p in points if p["excluded_reason"] == "badhole")
+    n_mm = sum(1 for p in points if p["excluded_reason"] == "poro_mismatch")
+    n_man = sum(1 for p in points if p["excluded_reason"] == "manual")
+    n_excl = n_bh + n_mm + n_man
+
+    return {
+        "supported": True,
+        "data_source": "core",
+        "method": method,
+        "cutoffs": cutoffs,
+        "poro_mismatch_curve": qc_poro_curve,
+        "poro_mismatch_threshold": poro_mismatch_threshold,
+        "exclude_badhole_core": bool(req.exclude_badhole_core),
+        "exclude_poro_mismatch": bool(req.exclude_poro_mismatch),
+        "labels": labels,
+        "all_labels": all_labels,
+        "features": requested_features,
+        "ranked_features": [fs["feature"] for fs in feature_stats],
+        "feature_stats": feature_stats,
+        "counts": {
+            "total_core": len(points),
+            "active": int(active_row_mask.sum()),
+            "active_labeled": n_active,
+            "excluded": n_excl,
+            "excluded_badhole": n_bh,
+            "excluded_poro_mismatch": n_mm,
+            "excluded_manual": n_man,
+        },
+        "points": points,
+    }
+
+
+@router.post(
     "/perm_transform/compute",
     summary="Fit poro-perm curves per ROCK_FLAG and compute/save PERM_TRANS across project wells",
 )
@@ -12936,11 +16884,9 @@ def workspace_perm_transform_compute(
         data_source = (
             "log" if str(req.data_source or "core").strip().lower() == "log" else "core"
         )
-        log_poro_curve = (
-            "PHIT"
-            if str(req.log_poro_curve or "PHIE").strip().upper() == "PHIT"
-            else "PHIE"
-        )
+        log_poro_curve = _resolve_project_basis_contract(
+            project_id, req.log_poro_curve
+        ).phi_col
         vsh_curve = str(req.vsh_curve or "auto").strip() or "auto"
         constrain_physical = bool(req.constrain_physical)
         eq_raw_req = str(req.equation_type or "power_law").strip().lower()
@@ -13107,6 +17053,7 @@ def workspace_perm_transform_compute(
             Tuple[str, float],
             Tuple[Optional[float], Optional[float], Optional[float], Optional[float]],
         ] = {}
+        nr_pred_lookup: Dict[Tuple[str, float], bool] = {}
 
         rf_src = str(req.rock_flag_source or "").strip().lower()
         for wn in target_wells:
@@ -13191,8 +17138,9 @@ def workspace_perm_transform_compute(
                     if rcol in w_df.columns:
                         rs = pd.to_numeric(w_df[rcol], errors="coerce")
                         rs = rs.where(rs >= 0, np.nan)
-                        rf_s = rf_s.combine_first(rs)
-                        break
+                        if rs.notna().any():
+                            rf_s = rf_s.combine_first(rs)
+                            break
             elif rf_src == "full_ml":
                 for rcol in ("ROCK_FLAG_ML", "ROCK_FLAG", "ROCK_FLAG_CUTOFF", "DRT"):
                     if rcol in w_df.columns:
@@ -13219,13 +17167,25 @@ def workspace_perm_transform_compute(
                 if "COAL_FLAG" in w_df.columns
                 else pd.Series(0, index=w_df.index, dtype=int)
             )
+            nr_mask_s = (
+                _compute_well_non_res_mask(
+                    w_df,
+                    phit_cutoff=req.non_res_phit_cutoff,
+                    vsh_cutoff=req.non_res_vsh_cutoff,
+                    perm_cutoff=req.non_res_perm_cutoff,
+                    log_poro_curve=log_poro_curve,
+                )
+                if req.include_non_reservoir
+                else pd.Series(False, index=w_df.index, dtype=bool)
+            )
 
-            for d_v, p_v, v_v, s_v, dt_v in zip(
+            for d_v, p_v, v_v, s_v, dt_v, nr_v in zip(
                 d_series.tolist(),
                 phit_s.tolist(),
                 vsh_s.tolist(),
                 swirr_s.tolist(),
                 dt_s.tolist(),
+                nr_mask_s.tolist(),
                 strict=False,
             ):
                 if d_v is None or pd.isna(d_v):
@@ -13271,6 +17231,8 @@ def workspace_perm_transform_compute(
                     else None
                 )
                 log_pred_lookup[(str(wn), dk_w)] = (p_clean, v_clean, s_clean, dt_clean)
+                if bool(nr_v):
+                    nr_pred_lookup[(str(wn), dk_w)] = True
 
             well_resolved_cache.append(
                 (
@@ -13288,6 +17250,7 @@ def workspace_perm_transform_compute(
                         "rf_s": rf_s,
                         "zone_vals": zone_vals,
                         "coal_s": coal_s,
+                        "nr_mask_s": nr_mask_s,
                     },
                 )
             )
@@ -13412,14 +17375,28 @@ def workspace_perm_transform_compute(
 
         has_existing_zero = any(rf is not None and int(rf) == 0 for rf in rock_flags)
         use_non_res = bool(req.include_non_reservoir or has_existing_zero)
+        pt_method = str(req.method or "fzi").strip().lower()
         sorted_cuts = sorted(float(c) for c in req.cutoffs)
         worst_bin_val = len(sorted_cuts) + 1
+        use_worst_bin_gate = bool(use_non_res and pt_method != "vshale")
         coal_arr_pt = (
             np.asarray(
                 [int(v) if v is not None else 0 for v in coal_list_fit], dtype=int
             )
             if len(coal_list_fit) == len(phit_arr)
             else np.zeros_like(phit_arr, dtype=int)
+        )
+        vsh_arr_pt = fit_extra_arrays["VSHALE"]
+        nr_well_arr_pt = np.asarray(
+            [
+                bool(
+                    wn_f is not None
+                    and d_f is not None
+                    and nr_pred_lookup.get((str(wn_f), round(float(d_f), 4)), False)
+                )
+                for wn_f, d_f in zip(well_names, depths, strict=False)
+            ],
+            dtype=bool,
         )
 
         if not all(rf is not None for rf in rock_flags) and len(phit_arr) > 0:
@@ -13430,7 +17407,6 @@ def workspace_perm_transform_compute(
                 & np.isfinite(perm_arr)
                 & (perm_arr > 0)
             )
-            vsh_arr_pt = fit_extra_arrays["VSHALE"]
             ind_arr = np.full_like(phit_arr, np.nan, dtype=float)
             if np.any(valid_mask):
                 ind_vals, hib, _ = _eval_drt_indicator_scalar_or_array(
@@ -13451,11 +17427,24 @@ def workspace_perm_transform_compute(
                 dtype=float,
             )
             if use_non_res:
-                nr_fallback = valid_mask & (
+                worst_gate_arr = (
                     (rf_arr >= float(worst_bin_val))
+                    if use_worst_bin_gate
+                    else np.zeros_like(valid_mask, dtype=bool)
+                )
+                high_vsh_arr = (
+                    np.isfinite(vsh_arr_pt)
+                    & (vsh_arr_pt > float(req.non_res_vsh_cutoff))
+                    if req.include_non_reservoir
+                    else np.zeros_like(valid_mask, dtype=bool)
+                )
+                nr_fallback = valid_mask & (
+                    worst_gate_arr
                     | (phit_arr <= float(req.non_res_phit_cutoff))
                     | (perm_arr <= float(req.non_res_perm_cutoff))
+                    | high_vsh_arr
                     | (coal_arr_pt >= 1)
+                    | nr_well_arr_pt
                 )
                 rf_arr = np.where(nr_fallback, 0.0, rf_arr)
             rock_flags = [
@@ -13469,17 +17458,33 @@ def workspace_perm_transform_compute(
             rock_flags = [
                 0
                 if (
-                    rf_v is not None
+                    (rf_v is not None or bool(nr_w))
                     and (
-                        int(rf_v) >= worst_bin_val
+                        (
+                            use_worst_bin_gate
+                            and rf_v is not None
+                            and int(rf_v) >= worst_bin_val
+                        )
                         or (np.isfinite(p_v) and p_v <= float(req.non_res_phit_cutoff))
                         or (np.isfinite(k_v) and k_v <= float(req.non_res_perm_cutoff))
+                        or (
+                            req.include_non_reservoir
+                            and np.isfinite(v_v)
+                            and v_v > float(req.non_res_vsh_cutoff)
+                        )
                         or int(c_v) >= 1
+                        or bool(nr_w)
                     )
                 )
                 else rf_v
-                for rf_v, p_v, k_v, c_v in zip(
-                    rock_flags, phit_arr, perm_arr, coal_arr_pt, strict=False
+                for rf_v, p_v, k_v, v_v, c_v, nr_w in zip(
+                    rock_flags,
+                    phit_arr,
+                    perm_arr,
+                    vsh_arr_pt,
+                    coal_arr_pt,
+                    nr_well_arr_pt,
+                    strict=False,
                 )
             ]
 
@@ -13768,11 +17773,23 @@ def workspace_perm_transform_compute(
                     or (
                         p > float(req.non_res_phit_cutoff)
                         and k > float(req.non_res_perm_cutoff)
+                        and (
+                            not req.include_non_reservoir
+                            or not np.isfinite(v)
+                            or v <= float(req.non_res_vsh_cutoff)
+                        )
                         and int(c) == 0
+                        and not bool(nr_w)
                     )
                 )
-                for r, p, k, c in zip(
-                    rock_flags, phit_arr, perm_arr, coal_arr_pt, strict=False
+                for r, p, k, v, c, nr_w in zip(
+                    rock_flags,
+                    phit_arr,
+                    perm_arr,
+                    vsh_arr_pt,
+                    coal_arr_pt,
+                    nr_well_arr_pt,
+                    strict=False,
                 )
             ],
             dtype=bool,
@@ -14042,7 +18059,7 @@ def workspace_perm_transform_compute(
                         for k in req.fits.keys()
                         if str(k).isdigit()
                         and int(k) >= 1
-                        and (not use_non_res or int(k) < worst_bin_val)
+                        and (not use_worst_bin_gate or int(k) < worst_bin_val)
                     }
                     | set(unique_flags)
                 )
@@ -14125,6 +18142,7 @@ def workspace_perm_transform_compute(
                 rf_s_arr = pd.to_numeric(wd_s["rf_s"], errors="coerce").to_numpy(
                     dtype=float
                 )
+                nr_s_arr = wd_s["nr_mask_s"].to_numpy(dtype=bool)
                 cp_s_arr = pd.to_numeric(wd_s["core_phit_s"], errors="coerce").to_numpy(
                     dtype=float
                 )
@@ -14138,6 +18156,7 @@ def workspace_perm_transform_compute(
                 d_w = d_s_arr[valid_d_idx]
                 p_w = p_s_arr[valid_d_idx].copy()
                 rf_w = rf_s_arr[valid_d_idx].copy()
+                nr_w = nr_s_arr[valid_d_idx]
 
                 # Fill log porosity and rock flags from core_lookup if missing at core depths
                 for loc_i, _orig_i in enumerate(valid_d_idx):
@@ -14152,10 +18171,12 @@ def workspace_perm_transform_compute(
                     ):
                         rf_w[loc_i] = float(c_hit[2])
                     if (
-                        use_non_res
+                        use_worst_bin_gate
                         and np.isfinite(rf_w[loc_i])
                         and int(round(rf_w[loc_i])) >= worst_bin_val
                     ):
+                        rf_w[loc_i] = 0.0
+                    if req.include_non_reservoir and bool(nr_w[loc_i]):
                         rf_w[loc_i] = 0.0
 
                 # Build optional auxiliary log normal scores for collocated co-simulation
@@ -14306,6 +18327,7 @@ def workspace_perm_transform_compute(
                 v_v,
                 s_v,
                 dt_v,
+                nr_v,
             ) in zip(
                 wd["d_series"].tolist(),
                 wd["phit_s"].tolist(),
@@ -14318,6 +18340,7 @@ def workspace_perm_transform_compute(
                 wd["vsh_s"].tolist(),
                 wd["swirr_s"].tolist(),
                 wd["dt_s"].tolist(),
+                wd["nr_mask_s"].tolist(),
                 strict=False,
             ):
                 if d_v is None or pd.isna(d_v):
@@ -14395,7 +18418,13 @@ def workspace_perm_transform_compute(
                     rf_clean = int(round(float(rf_v)))
                 elif core_hit and core_hit[2] is not None:
                     rf_clean = core_hit[2]
-                if use_non_res and rf_clean is not None and rf_clean >= worst_bin_val:
+                if (
+                    use_worst_bin_gate
+                    and rf_clean is not None
+                    and rf_clean >= worst_bin_val
+                ):
+                    rf_clean = 0
+                if req.include_non_reservoir and bool(nr_v):
                     rf_clean = 0
 
                 z_clean = (
@@ -14403,14 +18432,6 @@ def workspace_perm_transform_compute(
                     if (z_v and z_v != "Unknown")
                     else (core_hit[3] if (core_hit and core_hit[3]) else z_v)
                 )
-
-                if (
-                    p_log is None
-                    and p_scatter is None
-                    and k_scatter is None
-                    and rf_clean is None
-                ):
-                    continue
 
                 rf_key = (
                     str(rf_clean) if (rf_clean is not None and rf_clean >= 1) else None
@@ -14459,6 +18480,32 @@ def workspace_perm_transform_compute(
                     if val is not None and math.isfinite(val):
                         pt_val = round(float(val), 6)
 
+                # Always write every depth row into by_well (with NaN where nullified) so
+                # in-memory cache and DB overwrite any stale PERM_TRANS remnants from prior runs.
+                row_save: Dict[str, Any] = {
+                    "DEPTH": float(d_v),
+                    "PERM_TRANS": pt_val if pt_val is not None else np.nan,
+                }
+                if is_cloud_transform:
+                    row_save["PERM_CLOUD_P10"] = (
+                        p10_val if p10_val is not None else np.nan
+                    )
+                    row_save["PERM_CLOUD_P50"] = (
+                        p50_val if p50_val is not None else np.nan
+                    )
+                    row_save["PERM_CLOUD_P90"] = (
+                        p90_val if p90_val is not None else np.nan
+                    )
+                by_well.setdefault(str(wn), []).append(row_save)
+
+                if (
+                    p_log is None
+                    and p_scatter is None
+                    and k_scatter is None
+                    and rf_clean is None
+                ):
+                    continue
+
                 out_well_names.append(str(wn))
                 out_depths.append(dk)
                 out_zones.append(z_clean)
@@ -14496,23 +18543,6 @@ def workspace_perm_transform_compute(
                     )
                     else None
                 )
-
-                if pt_val is not None or rf_clean == 0:
-                    row_save: Dict[str, Any] = {
-                        "DEPTH": float(d_v),
-                        "PERM_TRANS": pt_val if pt_val is not None else np.nan,
-                    }
-                    if is_cloud_transform:
-                        row_save["PERM_CLOUD_P10"] = (
-                            p10_val if p10_val is not None else np.nan
-                        )
-                        row_save["PERM_CLOUD_P50"] = (
-                            p50_val if p50_val is not None else np.nan
-                        )
-                        row_save["PERM_CLOUD_P90"] = (
-                            p90_val if p90_val is not None else np.nan
-                        )
-                    by_well.setdefault(str(wn), []).append(row_save)
 
         if not out_well_names:
             for idx_fb, (wn_c, d_c, z_c, p_c, k_c, rf_c) in enumerate(
@@ -14601,9 +18631,12 @@ def workspace_perm_transform_compute(
                 else:
                     out_phit_core.append(None)
                     out_perm_core.append(None)
-                if pt_val is not None and d_c is not None:
+                if d_c is not None:
                     by_well.setdefault(str(wn_c), []).append(
-                        {"DEPTH": float(d_c), "PERM_TRANS": pt_val}
+                        {
+                            "DEPTH": float(d_c),
+                            "PERM_TRANS": pt_val if pt_val is not None else np.nan,
+                        }
                     )
 
         if is_cloud_transform and global_cloud_model is not None:
@@ -14691,7 +18724,9 @@ def workspace_perm_transform_compute(
         saved_wells = 0
         if req.save:
             for wn, rows in by_well.items():
-                _save_curves_to_well(project_id, wn, pd.DataFrame(rows))
+                _save_curves_to_well(
+                    project_id, wn, pd.DataFrame(rows), clear_nulls=True
+                )
             saved_wells = len(by_well)
 
         return {
@@ -14820,6 +18855,387 @@ def _eval_swirr_scalar_from_config(
     return float(swirr_rqi(phi, k, a=a_v, b=b_v, swirr_min=s_min, swirr_max=s_max))
 
 
+def _expand_shf_zone_group_maps(
+    fwl_by_zone: Optional[Dict[str, float]],
+    fluid_system_by_zone: Optional[Dict[str, str]],
+    zone_groups: Optional[List[ShfZoneGroupSpec]],
+    goc_by_zone: Optional[Dict[str, float]] = None,
+) -> Tuple[Dict[str, float], Dict[str, str], Dict[str, float]]:
+    """Expand group-level FWL, GOC, and fluid_system overrides onto every member zone.
+
+    When a group specifies `fault_block`, member keys are expanded as `<fault_block>::<zone>`
+    (and `<group_name>`) so the same stratigraphic zone name in two different fault blocks
+    never overwrites one another.
+    """
+    fwl_map: Dict[str, float] = {}
+    if fwl_by_zone:
+        for zk, zv in fwl_by_zone.items():
+            if zv is not None and math.isfinite(float(zv)):
+                fwl_map[str(zk).strip()] = float(zv)
+
+    fluid_map: Dict[str, str] = {}
+    if fluid_system_by_zone:
+        for zk, fv in fluid_system_by_zone.items():
+            zk_clean = str(zk or "").strip()
+            fv_norm = str(fv or "").strip().lower()
+            if zk_clean and fv_norm:
+                fluid_map[zk_clean] = fv_norm
+
+    goc_map: Dict[str, float] = {}
+    if goc_by_zone:
+        for zk, gv in goc_by_zone.items():
+            if gv is not None and math.isfinite(float(gv)):
+                goc_map[str(zk).strip()] = float(gv)
+
+    for grp in zone_groups or []:
+        gname = str(grp.name or "").strip()
+        members = [str(z).strip() for z in (grp.zones or []) if str(z).strip()]
+        g_fb = str(getattr(grp, "fault_block", None) or "").strip() or None
+        if not gname or not members:
+            continue
+        g_fwl = fwl_map.get(gname)
+        if g_fwl is None:
+            for mz in members:
+                if g_fb and f"{g_fb}::{mz}" in fwl_map:
+                    g_fwl = fwl_map[f"{g_fb}::{mz}"]
+                    break
+                if mz in fwl_map:
+                    g_fwl = fwl_map[mz]
+                    break
+        if g_fwl is not None:
+            fwl_map[gname] = g_fwl
+            for mz in members:
+                if g_fb:
+                    fwl_map[f"{g_fb}::{mz}"] = g_fwl
+                else:
+                    fwl_map[mz] = g_fwl
+
+        g_fl = str(grp.fluid_system or "").strip().lower() or fluid_map.get(gname, "")
+        if g_fl:
+            fluid_map[gname] = g_fl
+            for mz in members:
+                if g_fb:
+                    fluid_map[f"{g_fb}::{mz}"] = g_fl
+                else:
+                    fluid_map[mz] = g_fl
+
+        g_goc = (
+            float(grp.goc)
+            if (grp.goc is not None and math.isfinite(float(grp.goc)))
+            else goc_map.get(gname)
+        )
+        if g_goc is None:
+            for mz in members:
+                if g_fb and f"{g_fb}::{mz}" in goc_map:
+                    g_goc = goc_map[f"{g_fb}::{mz}"]
+                    break
+                if mz in goc_map:
+                    g_goc = goc_map[mz]
+                    break
+        if g_goc is not None:
+            goc_map[gname] = g_goc
+            for mz in members:
+                if g_fb:
+                    goc_map[f"{g_fb}::{mz}"] = g_goc
+                else:
+                    goc_map[mz] = g_goc
+
+    return fwl_map, fluid_map, goc_map
+
+
+def _lookup_shf_compartment_value(
+    val_map: Optional[Dict[str, Any]],
+    zn: str,
+    fb: Optional[str] = None,
+    ps: Optional[str] = None,
+) -> Any:
+    """Resolve an FWL/GOC/fluid-system override by most-specific compartment key first."""
+    if not val_map:
+        return None
+    fb_c = (
+        str(fb).strip()
+        if (fb is not None and not pd.isna(fb) and str(fb).strip())
+        else ""
+    )
+    ps_c = (
+        str(ps).strip()
+        if (ps is not None and not pd.isna(ps) and str(ps).strip())
+        else ""
+    )
+    zn_c = str(zn or "").strip()
+    candidates: List[str] = []
+    if fb_c and ps_c:
+        candidates.append(f"{fb_c} · {ps_c}")
+    if fb_c and zn_c:
+        candidates.append(f"{fb_c}::{zn_c}")
+        candidates.append(f"{fb_c} · {zn_c}")
+    if ps_c:
+        candidates.append(ps_c)
+    if zn_c:
+        candidates.append(zn_c)
+    if fb_c:
+        candidates.append(fb_c)
+    for cand in candidates:
+        if cand in val_map:
+            return val_map[cand]
+    lower_map = {str(k).strip().upper(): v for k, v in val_map.items()}
+    for cand in candidates:
+        v = lower_map.get(cand.upper())
+        if v is not None:
+            return v
+    return None
+
+
+def _filter_df_by_block_and_system(
+    df: pd.DataFrame,
+    fault_blocks: Optional[List[str]] = None,
+    pressure_systems: Optional[List[str]] = None,
+) -> pd.DataFrame:
+    """Filter a DataFrame by optional FAULT_BLOCK and PRESSURE_SYSTEM lists (supports 'Unassigned')."""
+    out = df
+    if fault_blocks:
+        allowed_fb = {
+            str(b).strip().upper() for b in fault_blocks if b and str(b).strip()
+        }
+        if allowed_fb:
+            if "FAULT_BLOCK" in out.columns:
+                s = (
+                    out["FAULT_BLOCK"]
+                    .where(out["FAULT_BLOCK"].notna(), "")
+                    .astype(str)
+                    .str.strip()
+                    .str.upper()
+                )
+                mask = s.isin(allowed_fb)
+                if "UNASSIGNED" in allowed_fb:
+                    mask = mask | (s == "")
+                out = out[mask]
+            elif "UNASSIGNED" not in allowed_fb:
+                out = out.iloc[0:0]
+    if pressure_systems:
+        allowed_ps = {
+            str(p).strip().upper() for p in pressure_systems if p and str(p).strip()
+        }
+        if allowed_ps:
+            if "PRESSURE_SYSTEM" in out.columns:
+                s = (
+                    out["PRESSURE_SYSTEM"]
+                    .where(out["PRESSURE_SYSTEM"].notna(), "")
+                    .astype(str)
+                    .str.strip()
+                    .str.upper()
+                )
+                mask = s.isin(allowed_ps)
+                if "UNASSIGNED" in allowed_ps:
+                    mask = mask | (s == "")
+                out = out[mask]
+            elif "UNASSIGNED" not in allowed_ps:
+                out = out.iloc[0:0]
+    return out
+
+
+def _resolve_sample_3phase_props(
+    tvd_f: float,
+    eff_fwl: float,
+    zone_fl_mode: str,
+    eff_goc: Optional[float],
+    gw: float,
+    goil: float,
+    ggas: float,
+    ift_oil: float,
+    ift_gas: float,
+    use_fluid_typing: bool,
+    gas_v: int,
+    rho_v: Any,
+) -> Tuple[float, float]:
+    """Resolve effective hydrocarbon density & IFT at a single depth, supporting 2-phase and continuous 3-phase GOC."""
+    if zone_fl_mode in (
+        "gas_oil_water",
+        "3phase",
+        "3_phase",
+        "oil_gas",
+        "gas-oil-water",
+    ):
+        if eff_goc is not None and math.isfinite(eff_goc) and tvd_f < eff_goc:
+            if eff_goc >= eff_fwl:
+                return float(ggas), float(ift_gas)
+            h_tot = max(eff_fwl - tvd_f, 1e-6)
+            h_oil = eff_fwl - eff_goc
+            h_gas = max(eff_goc - tvd_f, 0.0)
+            eff_delta_rho = (h_oil * (gw - goil) + h_gas * (gw - ggas)) / h_tot
+            return float(gw - eff_delta_rho), float(ift_gas)
+        return float(goil), float(ift_oil)
+
+    if zone_fl_mode in ("gas", "gas_water", "gas-water"):
+        is_gas = True
+    elif zone_fl_mode in ("oil", "oil_water", "oil-water"):
+        is_gas = False
+    else:
+        is_gas = bool(use_fluid_typing) and (
+            (gas_v == 1) or (pd.notna(rho_v) and 0.02 < float(rho_v) <= 0.40)
+        )
+    sample_ghc = float(ggas) if is_gas else float(goil)
+    if bool(use_fluid_typing) and pd.notna(rho_v) and 0.05 <= float(rho_v) <= 0.95:
+        sample_ghc = float(rho_v)
+    sample_ift = float(ift_gas) if is_gas else float(ift_oil)
+    return sample_ghc, sample_ift
+
+
+def _sw_fit_entry(param: Dict[str, Any]) -> Dict[str, Any]:
+    """Fit record for a Sw-domain Leverett-J fit, keeping the fitted Swr and its diagnostics."""
+    entry: Dict[str, Any] = {
+        "a": float(param["a"]),
+        "b": float(param["b"]),
+        "rmse": float(param["rmse"]),
+        "r2": float(param.get("r2", 0.0)),
+        "count": int(param.get("count", 0)),
+        "swr": float(param.get("swr", 0.0) or 0.0),
+    }
+    for key in ("swr_lo", "swr_hi", "swr_prior"):
+        if param.get(key) is not None:
+            entry[key] = float(param[key])
+    for key in ("swr_resolved", "swr_fixed"):
+        if key in param:
+            entry[key] = bool(param[key])
+    if param.get("n_plugs") is not None:
+        entry["n_plugs"] = int(param["n_plugs"])
+    return entry
+
+
+def _build_j_fit_qc(
+    scal_df_fit: pd.DataFrame,
+    fits_swn: Dict[str, Dict[str, float]],
+    fit_scope: str,
+    swirr_by_rt: Dict[str, float],
+    ift: float,
+    theta_deg: float,
+    swirr_source: str,
+    free_info: Dict[str, Dict[str, Any]],
+) -> Tuple[Dict[str, Any], List[str]]:
+    """Per-RT quality control for the Swn-domain Leverett-J fits.
+
+    Reports support (points, plugs), bootstrap uncertainty, per-test-type bias and an extrapolated
+    entry pressure ``Pd = a * sigma * |cos(theta)| / (C * sqrt(k/phi))`` where ``a`` is J at Swn = 1.
+    ``Pd`` is the fit's extrapolated threshold, not a measured MICP/porous-plate entry pressure.
+    """
+    qc: Dict[str, Any] = {}
+    warnings: List[str] = []
+    cos_t = abs(math.cos(math.radians(theta_deg)))
+    is_global = fit_scope == "global"
+    keys = sorted(fits_swn.keys(), key=lambda k: (not str(k).isdigit(), str(k)))
+    if is_global:
+        keys = keys[:1]
+    low_pd_pairs: List[Tuple[str, float, float]] = []
+    for key in keys:
+        fit = fits_swn[key]
+        a_f, b_f = float(fit.get("a", 0.0)), abs(float(fit.get("b", 0.0)))
+        if a_f <= 0 or b_f <= 0:
+            continue
+        if is_global:
+            sub = scal_df_fit
+        else:
+            try:
+                sub = scal_df_fit[scal_df_fit["ROCK_FLAG"] == int(key)]
+            except ValueError:
+                continue
+        if sub.empty:
+            continue
+        label = "Global" if is_global else f"RT {key}"
+        n_pts = int(len(sub))
+        plug_col = "PLUG_ID" if "PLUG_ID" in sub.columns else None
+        n_plugs = int(sub[plug_col].nunique()) if plug_col else n_pts
+        swirr_rt = swirr_by_rt.get("_global" if is_global else str(key))
+        if swirr_rt is None:
+            swirr_rt = swirr_by_rt.get("_global")
+
+        skp = None
+        if "PERM" in sub.columns and "PHIT" in sub.columns:
+            per_plug = (
+                sub.groupby(plug_col)[["PERM", "PHIT"]].median()
+                if plug_col
+                else sub[["PERM", "PHIT"]]
+            )
+            ratio = (
+                per_plug["PERM"].clip(lower=1e-6) / per_plug["PHIT"].clip(lower=1e-3)
+            ).to_numpy(dtype=float)
+            ratio = ratio[np.isfinite(ratio) & (ratio > 0)]
+            if ratio.size:
+                skp = float(np.sqrt(np.median(ratio)))
+        pd_psi = (
+            a_f * ift * cos_t / (Config.LEVERETT_J_CONST * skp)
+            if (skp and skp > 0)
+            else None
+        )
+
+        band = bootstrap_j_band(sub, sat_col="SWN", cluster_col="PLUG_ID")
+        methods = (
+            j_fit_residual_by_group(sub, a_f, b_f, sat_col="SWN", group_col="TEST_TYPE")
+            if "TEST_TYPE" in sub.columns
+            else {}
+        )
+        finfo = free_info.get(str(key), {})
+        entry = {
+            "label": label,
+            "count": n_pts,
+            "n_plugs": n_plugs,
+            "swirr": round(float(swirr_rt), 4) if swirr_rt is not None else None,
+            "sqrt_k_phi": round(skp, 4) if skp else None,
+            "j_entry": round(a_f, 4),
+            "pd_extrapolated": round(float(pd_psi), 3) if pd_psi else None,
+            "band": band,
+            "methods": methods,
+            "ordering_forced": bool(finfo.get("ordering_forced", False)),
+            "a_free": finfo.get("a_free"),
+            "b_free": finfo.get("b_free"),
+        }
+        qc[str(key)] = entry
+
+        if n_plugs < 3:
+            warnings.append(
+                f"{label}: only {n_plugs} plug(s) / {n_pts} points; fit and uncertainty band are weakly supported."
+            )
+        elif n_pts < 8:
+            warnings.append(
+                f"{label}: only {n_pts} points; treat the curve as indicative."
+            )
+        if band and band["a_p95"] / max(band["a_p05"], 1e-6) > 2.0:
+            warnings.append(
+                f"{label}: J-entry 90% interval {band['a_p05']:.3g}-{band['a_p95']:.3g} is wider than 2x; collect or review plugs."
+            )
+        if entry["ordering_forced"]:
+            warnings.append(
+                f"{label}: non-crossing constraint moved the curve >25% from its independent fit "
+                f"(free a={finfo.get('a_free')}, b={finfo.get('b_free')}); the data do not support the imposed RT ordering."
+            )
+        resid = {m: v for m, v in methods.items() if v["n"] >= 3}
+        if len(resid) >= 2:
+            meds = [v["median_ln_resid"] for v in resid.values()]
+            if max(meds) - min(meds) > 0.5:
+                detail = ", ".join(
+                    f"{m} {v['median_ln_resid']:+.2f}" for m, v in resid.items()
+                )
+                warnings.append(
+                    f"{label}: test types disagree by >0.5 ln(J) units ({detail}); consider fitting one method or excluding outliers."
+                )
+        if skp and pd_psi:
+            low_pd_pairs.append((label, skp, float(pd_psi)))
+
+    if not is_global and len(low_pd_pairs) >= 2:
+        ordered = sorted(
+            low_pd_pairs, key=lambda t: -t[1]
+        )  # best (highest sqrt(k/phi)) first
+        for (l1, _, p1), (l2, _, p2) in zip(ordered[:-1], ordered[1:], strict=False):
+            if p2 < p1 * 0.9:
+                warnings.append(
+                    f"Extrapolated entry pressure of tighter {l2} ({p2:.3g}) is below {l1} ({p1:.3g}); check Pc normalisation or RT assignment."
+                )
+    if swirr_source != "poro_perm":
+        warnings.append(
+            "Swirr is taken as 0.96 x the lowest measured Sw of each plug; this underestimates Swirr when a test stopped before irreducible saturation (e.g. limited porous-plate pressure)."
+        )
+    return qc, warnings
+
+
 def _build_pseudo_j_dataset(
     project_id: int,
     req: WorkspaceShfRequest,
@@ -14832,18 +19248,17 @@ def _build_pseudo_j_dataset(
     max_d_filter: Optional[float],
     conv: float,
     max_plot_points: int = 3500,
+    fluid_zone_map: Optional[Dict[str, str]] = None,
+    goc_zone_map: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """Build log-derived Pseudo-J dataset strictly from PERM_TRANS and PHIE-SWE (or PHIT-SWT).
 
     Enforces core-calibrated PERM_TRANS permeability to avoid resistivity-derived permeability
     circularity. Returns filtered log DataFrame, downsampled plot payload, and diagnostic warnings.
     """
-    pair = (
-        "phit_swt"
-        if str(getattr(req, "pseudo_j_pair", "phie_swe") or "phie_swe").strip().lower()
-        in ("phit_swt", "total", "phit")
-        else "phie_swe"
-    )
+    pair = _resolve_project_basis_contract(
+        project_id, getattr(req, "pseudo_j_pair", None)
+    ).pseudo_j_pair
     form = (
         "height"
         if str(getattr(req, "pseudo_j_form", "leverett_pc") or "leverett_pc")
@@ -14993,6 +19408,20 @@ def _build_pseudo_j_dataset(
             if "ZONES" in w_sorted.columns
             else ["Unknown"] * len(w_sorted)
         )
+        fb_list_w = (
+            w_sorted["FAULT_BLOCK"]
+            .where(w_sorted["FAULT_BLOCK"].notna(), None)
+            .tolist()
+            if "FAULT_BLOCK" in w_sorted.columns
+            else [None] * len(w_sorted)
+        )
+        ps_list_w = (
+            w_sorted["PRESSURE_SYSTEM"]
+            .where(w_sorted["PRESSURE_SYSTEM"].notna(), None)
+            .tolist()
+            if "PRESSURE_SYSTEM" in w_sorted.columns
+            else [None] * len(w_sorted)
+        )
 
         # Zone-level FWL overrides from formation tops
         top_fwl_intervals: List[Tuple[float, float, float]] = []
@@ -15053,6 +19482,8 @@ def _build_pseudo_j_dataset(
             swirr_v,
             rf_v,
             zn_v,
+            fb_v,
+            ps_v,
             gas_v,
             rho_v,
         ) in zip(
@@ -15065,6 +19496,8 @@ def _build_pseudo_j_dataset(
             swirr_s.tolist(),
             rf_s.tolist(),
             z_list_w,
+            fb_list_w,
+            ps_list_w,
             gas_flag_s_w.tolist(),
             rho_hc_s_w.tolist(),
             strict=False,
@@ -15126,7 +19559,7 @@ def _build_pseudo_j_dataset(
             if highest_flag is not None and rf_int_v == highest_flag:
                 continue
 
-            eff_fwl = fwl_zone_map.get(zn_clean)
+            eff_fwl = _lookup_shf_compartment_value(fwl_zone_map, zn_clean, fb_v, ps_v)
             if eff_fwl is None and top_fwl_intervals:
                 for t_start, t_end, fwl_ov in top_fwl_intervals:
                     if t_start <= md_f < t_end:
@@ -15139,21 +19572,26 @@ def _build_pseudo_j_dataset(
             if h_f < h_min:
                 continue
 
-            is_gas = str(
-                getattr(req, "fluid_system", "auto") or "auto"
-            ).strip().lower() == "gas" or (
-                bool(getattr(req, "use_fluid_typing", True))
-                and ((gas_v == 1) or (pd.notna(rho_v) and 0.02 < float(rho_v) <= 0.40))
+            zone_fl_mode = (
+                _lookup_shf_compartment_value(fluid_zone_map, zn_clean, fb_v, ps_v)
+                or str(getattr(req, "fluid_system", "auto") or "auto").strip().lower()
             )
-            sample_ghc = float(getattr(req, "ggas", 0.15)) if is_gas else float(req.ghc)
-            if (
-                bool(getattr(req, "use_fluid_typing", True))
-                and pd.notna(rho_v)
-                and 0.05 <= float(rho_v) <= 0.95
-            ):
-                sample_ghc = float(rho_v)
-            sample_ift = (
-                float(getattr(req, "ift_gas", 70.0)) if is_gas else float(req.ift)
+            eff_goc = _lookup_shf_compartment_value(goc_zone_map, zn_clean, fb_v, ps_v)
+            if eff_goc is None and getattr(req, "goc", None) is not None:
+                eff_goc = float(req.goc)
+            sample_ghc, sample_ift = _resolve_sample_3phase_props(
+                tvd_f=tvd_f,
+                eff_fwl=eff_fwl,
+                zone_fl_mode=zone_fl_mode,
+                eff_goc=eff_goc,
+                gw=float(req.gw),
+                goil=float(req.ghc),
+                ggas=float(getattr(req, "ggas", 0.15)),
+                ift_oil=float(req.ift),
+                ift_gas=float(getattr(req, "ift_gas", 70.0)),
+                use_fluid_typing=bool(getattr(req, "use_fluid_typing", True)),
+                gas_v=int(gas_v),
+                rho_v=rho_v,
             )
 
             pc_f = float(h_f * max(float(req.gw) - sample_ghc, 1e-4) * conv)
@@ -15303,14 +19741,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             in ("height", "simplified", "h_sqrt_k_phi")
             else "leverett_pc"
         )
-        pseudo_j_pair = (
-            "phit_swt"
-            if str(getattr(req, "pseudo_j_pair", "phie_swe") or "phie_swe")
-            .strip()
-            .lower()
-            in ("phit_swt", "total", "phit")
-            else "phie_swe"
-        )
+        pseudo_j_pair = _resolve_project_basis_contract(
+            project_id, getattr(req, "pseudo_j_pair", None)
+        ).pseudo_j_pair
         model = str(req.model or "leverett_j").strip().lower()
         if calibration_source == "pseudo_j" or model not in (
             "leverett_j",
@@ -15437,6 +19870,46 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             sv = str(v_ov or "").strip().lower()
             if nk and sv in ("micp", "air_brine", "lab_oil_brine", "reservoir"):
                 plug_fluid_overrides[nk] = sv
+        methods_filter = _normalize_scal_choice_set(
+            swirr_cfg_dict.get("methods"),
+            _normalize_scal_method,
+            SCAL_METHOD_KEYS,
+        )
+        cycles_filter = _normalize_scal_choice_set(
+            swirr_cfg_dict.get("cycles"),
+            _normalize_scal_cycle,
+            SCAL_CYCLE_KEYS,
+        )
+        raw_lab_ov = (
+            getattr(req, "fluid_lab_overrides", None)
+            if getattr(req, "fluid_lab_overrides", None) is not None
+            else (
+                getattr(req, "fluidLabOverrides", None)
+                or swirr_cfg_dict.get("fluid_lab_overrides")
+                or swirr_cfg_dict.get("fluidLabOverrides")
+                or {}
+            )
+        )
+        _valid_sys = {"micp", "air_brine", "lab_oil_brine", "reservoir"}
+        norm_lab_ov: Dict[str, Dict[str, float]] = {}
+        for sys_k, sys_v in (raw_lab_ov or {}).items():
+            sk = str(sys_k or "").strip().lower()
+            if sk in _valid_sys and isinstance(sys_v, dict):
+                entry_ov: Dict[str, float] = {}
+                ift_raw = sys_v.get("ift_lab", sys_v.get("iftLab"))
+                if ift_raw is not None:
+                    try:
+                        entry_ov["ift_lab"] = float(ift_raw)
+                    except (TypeError, ValueError):
+                        pass
+                theta_raw = sys_v.get("theta_lab", sys_v.get("thetaLab"))
+                if theta_raw is not None:
+                    try:
+                        entry_ov["theta_lab"] = float(theta_raw)
+                    except (TypeError, ValueError):
+                        pass
+                if entry_ov:
+                    norm_lab_ov[sk] = entry_ov
         fit_scope = (
             str(
                 getattr(req, "fitScope", None)
@@ -15783,7 +20256,10 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     )
                     if not pc_col or not sw_col:
                         continue
-                    sub_pc = pc_df[[pc_col, sw_col]].dropna()
+                    col_map = {str(c).strip().upper(): c for c in pc_df.columns}
+                    cycle_col = col_map.get("CYCLE")
+                    sub_cols = [pc_col, sw_col] + ([cycle_col] if cycle_col else [])
+                    sub_pc = pc_df[sub_cols].dropna(subset=[pc_col, sw_col])
                     if sub_pc.empty:
                         continue
                     pc_vals = pd.to_numeric(sub_pc[pc_col], errors="coerce").to_numpy(
@@ -15791,6 +20267,13 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     )
                     sw_vals = pd.to_numeric(sub_pc[sw_col], errors="coerce").to_numpy(
                         dtype=float
+                    )
+                    cyc_all = (
+                        sub_pc[cycle_col]
+                        .map(_normalize_scal_cycle)
+                        .to_numpy(dtype=object)
+                        if cycle_col
+                        else np.full(len(sub_pc), "drainage", dtype=object)
                     )
                     valid_pc = (
                         np.isfinite(pc_vals)
@@ -15800,14 +20283,14 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     )
                     pc_vals = pc_vals[valid_pc]
                     sw_vals = sw_vals[valid_pc]
+                    cyc_vals = cyc_all[valid_pc]
                     if len(pc_vals) < 1:
                         continue
                     if np.nanmax(sw_vals) > 1.5:
                         sw_vals = sw_vals / 100.0
                     sw_vals = np.clip(sw_vals, 0.01, 1.0)
-                    # Determine experiment type
+                    # Determine experiment type & canonical test method
                     exp_type = "porous_plate"
-                    col_map = {str(c).strip().upper(): c for c in pc_df.columns}
                     for tc in ("TYPE", "EXPERIMENT_TYPE", "METHOD", "TEST_TYPE"):
                         if tc in col_map:
                             vals = pc_df[col_map[tc]].dropna().astype(str).tolist()
@@ -15822,6 +20305,20 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         )
                         if s_meth and str(s_meth).strip():
                             exp_type = str(s_meth).strip().lower()
+                    plug_method = _normalize_scal_method(exp_type)
+                    if plug_method == "other" and float(np.nanmax(pc_vals)) > 1000.0:
+                        plug_method = "micp"
+                    if methods_filter is not None and plug_method not in methods_filter:
+                        continue
+                    cyc_mask = (
+                        np.array(
+                            [str(c) in cycles_filter for c in cyc_vals], dtype=bool
+                        )
+                        if cycles_filter is not None
+                        else np.ones(len(cyc_vals), dtype=bool)
+                    )
+                    if not bool(cyc_mask.any()):
+                        continue
 
                     # Resolve per-plug lab fluid system and convert lab Pc -> reservoir Pc
                     (
@@ -15836,6 +20333,7 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         req.ift,
                         req.theta,
                         plug_fluid_overrides.get(plug_id_norm),
+                        lab_overrides=norm_lab_ov or None,
                     )
                     pc_lab_vals = pc_vals.copy()
                     # Convert to reservoir Pc:  Pc_res = Pc_lab * (sigma_res*|cos(theta_res)|) / (sigma_lab*|cos(theta_lab)|)
@@ -15856,13 +20354,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         raw_swn = (sw_vals - eff_swirr) / max(0.05, 1.0 - eff_swirr)
                         swn_vals = np.clip(raw_swn, 0.005, 0.99)
                     else:
-                        # Per-plug Lab Terminal Sw normalization: each sample is normalized by its own
-                        # minimum/terminal lab Sw (with a 0.96 asymptote factor so the terminal point
-                        # remains > 0 on log-log J fits).
-                        # NOTE: This underestimates true Swirr when the lab test did not reach
-                        # irreducible saturation (e.g. porous-plate limited to Pc < 100 psi).
-                        # Prefer swirr_source='poro_perm' for a physically consistent Swirr.
-                        sw_min_plug = float(np.nanmin(sw_vals))
+                        # Per-plug Lab Terminal Sw normalization (over in-cycle points only).
+                        sw_in_cycle = sw_vals[cyc_mask]
+                        sw_min_plug = float(np.nanmin(sw_in_cycle))
                         eff_swirr = float(np.clip(sw_min_plug * 0.96, 0.01, 0.85))
                         raw_swn = (sw_vals - eff_swirr) / max(1.0 - eff_swirr, 0.05)
                         swn_vals = np.clip(raw_swn, 0.005, 0.99)
@@ -15872,9 +20366,20 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     pc_vals = pc_vals[order_pc]
                     sw_vals = sw_vals[order_pc]
                     swn_vals = swn_vals[order_pc]
-                    for pt_idx, (pc_lab_v, pc_v, sw_v, swn_v) in enumerate(
-                        zip(pc_lab_vals, pc_vals, sw_vals, swn_vals, strict=False)
+                    cyc_mask = cyc_mask[order_pc]
+                    for pt_idx, (pc_lab_v, pc_v, sw_v, swn_v, in_cyc) in enumerate(
+                        zip(
+                            pc_lab_vals,
+                            pc_vals,
+                            sw_vals,
+                            swn_vals,
+                            cyc_mask,
+                            strict=False,
+                        )
                     ):
+                        # Keep pt_idx aligned with the full sorted curve so excludedScalPointIds stay stable
+                        if not bool(in_cyc):
+                            continue
                         pt_id_norm = f"{wn}::{sname}::{pt_idx}"
                         is_pt_excl = (
                             pt_id_norm in excl_pt_set
@@ -15936,6 +20441,7 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                                 "POINT_ID": pt_id_norm,
                                 "PLUG_ID": plug_id_norm,
                                 "FLUID_SYSTEM": fluid_sys,
+                                "TEST_TYPE": str(exp_type),
                                 "EXCLUDED": bool(is_pt_excl),
                             }
                         )
@@ -15946,7 +20452,12 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             [int(r) if r is not None else -1 for r in rock_flags], dtype=int
         )
         default_well = well_names[0] if well_names else "Project"
-        if calibration_source == "scal" and len(core_rows) < 3:
+        if (
+            calibration_source == "scal"
+            and len(core_rows) < 3
+            and methods_filter is None
+            and cycles_filter is None
+        ):
             for rf_int in reservoir_flags:
                 existing_rf = [r for r in core_rows if int(r["ROCK_FLAG"]) == rf_int]
                 if len(existing_rf) >= 3:
@@ -16019,14 +20530,20 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         }
                     )
 
-        fwl_zone_map: Dict[str, float] = {}
-        if req.fwl_by_zone:
-            for zk, zv in req.fwl_by_zone.items():
-                if zv is not None and math.isfinite(float(zv)):
-                    fwl_zone_map[str(zk).strip()] = float(zv)
+        fwl_zone_map, fluid_zone_map, goc_zone_map = _expand_shf_zone_group_maps(
+            req.fwl_by_zone,
+            getattr(req, "fluid_system_by_zone", None),
+            getattr(req, "zone_groups", None),
+            getattr(req, "goc_by_zone", None),
+        )
 
         try:
-            well_dfs = _load_multi_well_dfs(project_id, well_names=req.well_names)
+            well_dfs = _load_multi_well_dfs(
+                project_id,
+                well_names=req.well_names,
+                fault_blocks=getattr(req, "fault_blocks", None),
+                pressure_systems=getattr(req, "pressure_systems", None),
+            )
         except Exception:
             well_dfs = []
 
@@ -16057,6 +20574,7 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
         fits_sw: Dict[str, Dict[str, float]] = {}
         pseudo_j_payload: Optional[Dict[str, Any]] = None
         pseudo_j_df_full: Optional[pd.DataFrame] = None
+        j_free_info: Dict[str, Dict[str, Any]] = {}
 
         if calibration_source == "pseudo_j":
             with get_db() as session:
@@ -16075,6 +20593,8 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     min_d_filter=min_d_filter,
                     max_d_filter=max_d_filter,
                     conv=conv,
+                    fluid_zone_map=fluid_zone_map,
+                    goc_zone_map=goc_zone_map,
                 )
             pseudo_j_df_full = pj_bundle["df"]
             pj_plot_df = pj_bundle["plot_df"]
@@ -16144,7 +20664,8 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                 "warnings": pj_warnings,
             }
         elif model == "leverett_j" and not scal_df_for_auto.empty:
-            raw_j_swn = auto_j_params(scal_df_for_auto)
+            j_nc = bool(getattr(req, "j_non_crossing", False))
+            raw_j_swn = auto_j_params(scal_df_for_auto, ensure_non_crossing=j_nc)
             if fit_scope == "global" and raw_j_swn:
                 g_param = raw_j_swn[0]
                 g_entry = {
@@ -16158,6 +20679,12 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     fits_swn[r_key] = dict(g_entry)
             else:
                 for param in raw_j_swn:
+                    if "ordering_forced" in param:
+                        j_free_info[str(param["ROCK_FLAG"])] = {
+                            "ordering_forced": bool(param["ordering_forced"]),
+                            "a_free": param.get("a_free"),
+                            "b_free": param.get("b_free"),
+                        }
                     fits_swn[str(param["ROCK_FLAG"])] = {
                         "a": float(param["a"]),
                         "b": float(param["b"]),
@@ -16165,28 +20692,33 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         "r2": float(param.get("r2", 0.0)),
                         "count": int(param.get("count", 0)),
                     }
-            scal_df_sw = scal_df_for_auto.assign(SWN=scal_df_for_auto["SW"])
-            raw_j_sw = auto_j_params(scal_df_sw)
+            # Sw-domain fit J = a*((Sw - Swr)/(1 - Swr))^-b with Swr estimated per RT.
+            # Prior Swr = median per-plug Swirr of the RT (SWIRR_CALC follows swirr_source, i.e.
+            # the poro-perm correlation when configured, otherwise 0.96 x lab minimum Sw).
+            swr_prior_map: Dict[str, float] = {}
+            if "SWIRR_CALC" in scal_df_for_auto.columns:
+                for rf_p, grp_p in scal_df_for_auto.groupby("ROCK_FLAG"):
+                    vals_p = pd.to_numeric(
+                        grp_p["SWIRR_CALC"], errors="coerce"
+                    ).dropna()
+                    if not vals_p.empty:
+                        swr_prior_map[str(int(rf_p))] = float(
+                            np.clip(vals_p.median(), 0.0, 0.85)
+                        )
+            raw_j_sw = auto_j_params(
+                scal_df_for_auto,
+                ensure_non_crossing=False,
+                sat_col="SW",
+                fit_swr=True,
+                swr_prior=swr_prior_map or None,
+            )
             if fit_scope == "global" and raw_j_sw:
-                g_param_sw = raw_j_sw[0]
-                g_entry_sw = {
-                    "a": float(g_param_sw["a"]),
-                    "b": float(g_param_sw["b"]),
-                    "rmse": float(g_param_sw["rmse"]),
-                    "r2": float(g_param_sw.get("r2", 0.0)),
-                    "count": int(g_param_sw.get("count", 0)),
-                }
+                g_entry_sw = _sw_fit_entry(raw_j_sw[0])
                 for r_key in all_expected_rts or ["1"]:
                     fits_sw[r_key] = dict(g_entry_sw)
             else:
                 for param in raw_j_sw:
-                    fits_sw[str(param["ROCK_FLAG"])] = {
-                        "a": float(param["a"]),
-                        "b": float(param["b"]),
-                        "rmse": float(param["rmse"]),
-                        "r2": float(param.get("r2", 0.0)),
-                        "count": int(param.get("count", 0)),
-                    }
+                    fits_sw[str(param["ROCK_FLAG"])] = _sw_fit_entry(param)
 
         fits: Dict[str, Dict[str, float]] = {}
         if req.fits:
@@ -16393,10 +20925,17 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     )
                 else:
                     y_true = sub_scal["J"].to_numpy(dtype=float)
+                    sat_eval = sub_scal[j_sat_col].to_numpy(dtype=float)
+                    if j_sat_mode == "sw":
+                        # Sw-domain fits carry a fitted Swr: J = a * ((Sw - Swr)/(1 - Swr))^-b
+                        swr_f = float(
+                            np.clip(float(fit_entry.get("swr", 0.0) or 0.0), 0.0, 0.95)
+                        )
+                        sat_eval = np.clip(
+                            (sat_eval - swr_f) / max(1.0 - swr_f, 1e-6), 1e-3, 1.0
+                        )
                     y_pred = np.asarray(
-                        inv_power_law_func(
-                            sub_scal[j_sat_col].to_numpy(dtype=float), a_f, b_f
-                        ),
+                        inv_power_law_func(sat_eval, a_f, b_f),
                         dtype=float,
                     )
                 valid_m = np.isfinite(y_true) & np.isfinite(y_pred)
@@ -16404,7 +20943,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     yt = y_true[valid_m]
                     yp = y_pred[valid_m]
                     if model == "leverett_j":
-                        swn_m = sub_scal[j_sat_col].to_numpy(dtype=float)[valid_m]
+                        # Edge weights are defined on the lab-normalised Swn in both modes
+                        # (same weighting as used in the fit).
+                        swn_m = sub_scal["SWN"].to_numpy(dtype=float)[valid_m]
                         pos_m = (yt > 0) & (yp > 0) & (swn_m > 0)
                         if np.any(pos_m):
                             yt_p = yt[pos_m]
@@ -16626,6 +21167,20 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     if "ZONES" in w_sorted.columns
                     else ["Unknown"] * len(w_sorted)
                 )
+                fb_list_w = (
+                    w_sorted["FAULT_BLOCK"]
+                    .where(w_sorted["FAULT_BLOCK"].notna(), None)
+                    .tolist()
+                    if "FAULT_BLOCK" in w_sorted.columns
+                    else [None] * len(w_sorted)
+                )
+                ps_list_w = (
+                    w_sorted["PRESSURE_SYSTEM"]
+                    .where(w_sorted["PRESSURE_SYSTEM"].notna(), None)
+                    .tolist()
+                    if "PRESSURE_SYSTEM" in w_sorted.columns
+                    else [None] * len(w_sorted)
+                )
 
                 # Build co-depth-aware zone interval FWL overrides from formation_tops if fwl_zone_map is used
                 top_fwl_intervals: List[Tuple[float, float, float]] = []
@@ -16686,13 +21241,27 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                 swirr_list_w = swirr_curve_s.tolist()
                 well_rows_shf: List[Dict[str, Any]] = []
 
-                for md_v, tvd_v, p_v, k_v, rf_v, zn_v, gas_v, rho_v, swirr_cv in zip(
+                for (
+                    md_v,
+                    tvd_v,
+                    p_v,
+                    k_v,
+                    rf_v,
+                    zn_v,
+                    fb_v,
+                    ps_v,
+                    gas_v,
+                    rho_v,
+                    swirr_cv,
+                ) in zip(
                     md_arr.tolist(),
                     tvd_arr_w.tolist(),
                     p_list_w,
                     k_list_w,
                     rf_list_w,
                     z_list_w,
+                    fb_list_w,
+                    ps_list_w,
                     gas_list_w,
                     rho_list_w,
                     swirr_list_w,
@@ -16740,7 +21309,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                     )
 
                     zn_clean = str(zn_v or "Unknown").strip()
-                    eff_fwl = fwl_zone_map.get(zn_clean)
+                    eff_fwl = _lookup_shf_compartment_value(
+                        fwl_zone_map, zn_clean, fb_v, ps_v
+                    )
                     if eff_fwl is None and top_fwl_intervals:
                         for t_start, t_end, fwl_ov in top_fwl_intervals:
                             if t_start <= float(md_v) < t_end:
@@ -16769,31 +21340,35 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                         a = float(fit_p.get("a", 0.2))
                         b = abs(float(fit_p.get("b", 0.3)))
 
-                        # Resolve effective hydrocarbon gradient & IFT based on fluid system and single-well logs
-                        is_gas = str(
-                            getattr(req, "fluid_system", "auto") or "auto"
-                        ).strip().lower() == "gas" or (
-                            bool(getattr(req, "use_fluid_typing", True))
-                            and (
-                                (gas_v == 1)
-                                or (pd.notna(rho_v) and 0.02 < float(rho_v) <= 0.40)
+                        # Resolve effective hydrocarbon gradient & IFT (2-phase or continuous 3-phase GOC)
+                        zone_fl_mode = (
+                            _lookup_shf_compartment_value(
+                                fluid_zone_map, zn_clean, fb_v, ps_v
                             )
+                            or str(getattr(req, "fluid_system", "auto") or "auto")
+                            .strip()
+                            .lower()
                         )
-                        sample_ghc = (
-                            float(getattr(req, "ggas", 0.15))
-                            if is_gas
-                            else float(req.ghc)
+                        eff_goc = _lookup_shf_compartment_value(
+                            goc_zone_map, zn_clean, fb_v, ps_v
                         )
-                        if (
-                            bool(getattr(req, "use_fluid_typing", True))
-                            and pd.notna(rho_v)
-                            and 0.05 <= float(rho_v) <= 0.95
-                        ):
-                            sample_ghc = float(rho_v)
-                        sample_ift = (
-                            float(getattr(req, "ift_gas", 70.0))
-                            if is_gas
-                            else float(req.ift)
+                        if eff_goc is None and getattr(req, "goc", None) is not None:
+                            eff_goc = float(req.goc)
+                        sample_ghc, sample_ift = _resolve_sample_3phase_props(
+                            tvd_f=tvd_f,
+                            eff_fwl=eff_fwl,
+                            zone_fl_mode=zone_fl_mode,
+                            eff_goc=eff_goc,
+                            gw=float(req.gw),
+                            goil=float(req.ghc),
+                            ggas=float(getattr(req, "ggas", 0.15)),
+                            ift_oil=float(req.ift),
+                            ift_gas=float(getattr(req, "ift_gas", 70.0)),
+                            use_fluid_typing=bool(
+                                getattr(req, "use_fluid_typing", True)
+                            ),
+                            gas_v=int(gas_v),
+                            rho_v=rho_v,
                         )
 
                         if calibration_source == "pseudo_j":
@@ -16851,7 +21426,10 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
                                 )
                             )
                         else:
-                            swirr_log_v = 0.0
+                            # Sw-domain fits: use the fitted Swr (0.0 for legacy fits without it)
+                            swirr_log_v = float(
+                                np.clip(float(fit_p.get("swr", 0.0) or 0.0), 0.0, 0.95)
+                            )
                             if j_sat_mode == "swn":
                                 swirr_src_str = (
                                     str(
@@ -17015,6 +21593,60 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
         if req.save:
             saved_wells = len(by_well_shf)
 
+        fit_qc: Dict[str, Any] = {}
+        fit_warnings: List[str] = []
+        if (
+            model == "leverett_j"
+            and calibration_source == "scal"
+            and has_real_scal
+            and not scal_df_fit.empty
+            and fits_swn
+        ):
+            try:
+                fit_qc, fit_warnings = _build_j_fit_qc(
+                    scal_df_fit=scal_df_fit,
+                    fits_swn=fits_swn,
+                    fit_scope=fit_scope,
+                    swirr_by_rt=scal_swirr_by_rt,
+                    ift=float(req.ift),
+                    theta_deg=float(req.theta),
+                    swirr_source=str(
+                        getattr(req, "swirr_source", "lab_min") or "lab_min"
+                    )
+                    .strip()
+                    .lower(),
+                    free_info=j_free_info,
+                )
+            except Exception as qc_err:  # QC must never break the calibration response
+                logger.warning("J-fit QC failed: %s", qc_err)
+            if j_sat_mode == "sw":
+                sw_keys = sorted(fits_sw, key=lambda k: (not str(k).isdigit(), str(k)))
+                if fit_scope == "global":
+                    sw_keys = sw_keys[:1]
+                for k_sw in sw_keys:
+                    f_sw = fits_sw[k_sw]
+                    if "swr" not in f_sw:
+                        continue
+                    lbl = "Global" if fit_scope == "global" else f"RT {k_sw}"
+                    if f_sw.get("swr_fixed"):
+                        fit_warnings.append(
+                            f"{lbl}: too few plugs/points to estimate Swr; fixed at the prior Swr {f_sw['swr']:.3f}."
+                        )
+                    elif not f_sw.get("swr_resolved", True):
+                        fit_warnings.append(
+                            f"{lbl}: fitted Swr {f_sw['swr']:.3f} is poorly constrained "
+                            f"(95% range {f_sw.get('swr_lo', 0):.3f}-{f_sw.get('swr_hi', 0):.3f}); "
+                            "the data do not reach Swirr, so Swr and b trade off."
+                        )
+                    if (
+                        f_sw.get("swr_prior") is not None
+                        and abs(f_sw["swr"] - f_sw["swr_prior"]) > 0.10
+                    ):
+                        fit_warnings.append(
+                            f"{lbl}: fitted Swr {f_sw['swr']:.3f} differs from the lab/poro-perm Swirr "
+                            f"{f_sw['swr_prior']:.3f} by more than 0.10; review Swirr source or plug QC."
+                        )
+
         scal_payload = {
             "pc": scal_df["PC"].tolist() if not scal_df.empty else [],
             "sw": scal_df["SW"].tolist() if not scal_df.empty else [],
@@ -17083,6 +21715,9 @@ def workspace_shf_compute(project_id: int, req: WorkspaceShfRequest) -> Dict[str
             "fits": fits,
             "fits_swn": fits_swn if model == "leverett_j" else fits,
             "fits_sw": fits_sw if model == "leverett_j" else fits,
+            "swirr_by_rt": scal_swirr_by_rt,
+            "fit_qc": fit_qc,
+            "fit_warnings": fit_warnings,
             "fwl_by_zone": fwl_zone_map,
             "scal_data": scal_payload,
             "pseudo_j_data": pseudo_j_payload,
@@ -17171,6 +21806,13 @@ class WorkspaceEnvCorrectionRequest(WorkspaceFilterBase):
     temp_gradient_c_per_km: Optional[float] = Field(None)
     bht_records: Optional[List[EnvBhtRecordModel]] = Field(None)
     formation_salinity_ppm: Optional[float] = Field(None)
+    use_fluid_systems: bool = Field(
+        True,
+        description=(
+            "Use project Fluids salinity per pressure system for the neutron formation-salinity "
+            "term and Rw; formation_salinity_ppm stays the fallback"
+        ),
+    )
     rm: Optional[float] = Field(None)
     rm_temp_c: Optional[float] = Field(None)
     rmf: Optional[float] = Field(None)
@@ -17249,6 +21891,8 @@ class WorkspaceStratNormalizationRequest(BaseModel):
 class WorkspaceMultiWellDistributionsRequest(BaseModel):
     well_names: Optional[List[str]] = Field(None)
     zones: Optional[List[str]] = Field(None)
+    fault_blocks: Optional[List[str]] = Field(None)
+    pressure_systems: Optional[List[str]] = Field(None)
     min_depth: Optional[float] = Field(None)
     max_depth: Optional[float] = Field(None)
     active_curve: str = Field("GR")
@@ -17256,7 +21900,8 @@ class WorkspaceMultiWellDistributionsRequest(BaseModel):
         default_factory=lambda: ["GR", "RT", "NPHI", "RHOB", "DTC", "CALI", "PEF"]
     )
     group_by: str = Field(
-        "well", description="Grouping mode: 'well', 'zone', or 'well_zone'"
+        "well",
+        description="Grouping mode: 'well', 'zone', 'well_zone', 'fault_block', 'pressure_system', or 'block_system'",
     )
     exclude_badhole: bool = Field(False)
     max_points_per_well: int = Field(800, ge=100, le=5000)
@@ -17364,6 +22009,8 @@ def _load_multi_well_dfs(
     min_depth: Optional[float] = None,
     max_depth: Optional[float] = None,
     zones: Optional[List[str]] = None,
+    fault_blocks: Optional[List[str]] = None,
+    pressure_systems: Optional[List[str]] = None,
 ) -> List[pd.DataFrame]:
     """Load merged DataFrames across project wells with ZONES populated from formation_tops if needed."""
     proj_summary = get_project_summary(project_id)
@@ -17435,6 +22082,11 @@ def _load_multi_well_dfs(
 
         if allowed_zones:
             wdf = wdf[wdf["ZONES"].isin(allowed_zones)]
+
+        if fault_blocks or pressure_systems:
+            wdf = _filter_df_by_block_and_system(
+                wdf, fault_blocks=fault_blocks, pressure_systems=pressure_systems
+            )
 
         if not wdf.empty:
             dfs.append(wdf)
@@ -17684,9 +22336,172 @@ def workspace_impute(
 class WorkspaceStickPlotRequest(BaseModel):
     well_names: Optional[List[str]] = Field(None)
     zones: Optional[List[str]] = Field(None)
+    fault_blocks: Optional[List[str]] = Field(None)
+    pressure_systems: Optional[List[str]] = Field(None)
     min_depth: Optional[float] = Field(None)
     max_depth: Optional[float] = Field(None)
-    max_points_per_well: int = Field(4000, ge=100, le=10000)
+    min_tvd: Optional[float] = Field(
+        None, description="Optional global TVDSS window lower bound for Tier-2 HD slice"
+    )
+    max_tvd: Optional[float] = Field(
+        None, description="Optional global TVDSS window upper bound for Tier-2 HD slice"
+    )
+    per_well_windows: Optional[Dict[str, List[float]]] = Field(
+        None,
+        description="Optional per-well [min, max] depth windows (works in structural, flattened-top, flattened-fwl, and MD modes)",
+    )
+    window_axis: str = Field(
+        "tvd",
+        description="Axis for per_well_windows ('tvd' or 'md')",
+    )
+    max_points_per_well: int = Field(1200, ge=100, le=10000)
+    preset: str = Field(
+        "fluid",
+        description="Track preset: 'geological' | 'qaqc' | 'reservoir' | 'fluid' | 'composite'",
+    )
+    curves: Optional[List[str]] = Field(
+        None,
+        description="Optional explicit curve keys to include (overrides preset curve set)",
+    )
+    qaqc_curve: Optional[str] = Field(
+        None,
+        description="Active curve mnemonic for QAQC raw vs normalized comparison (e.g. GR, RHOB, NPHI, RT)",
+    )
+    basis: Optional[str] = Field(
+        None,
+        description="SSOT porosity-saturation basis ('total' | 'effective'); defaults to project basis",
+    )
+    include_md_only: bool = Field(
+        False,
+        description="Include wells without TVDSS/surveys (has_tvd=False, tvd=None) for MD/Top-flattened views without equating MD==TVDSS",
+    )
+    include_markers: bool = Field(
+        True,
+        description="Include preset-relevant ancillary markers (core_samples, pressure_tests)",
+    )
+
+
+_SECTION_PRESET_CURVES: Dict[str, set[str]] = {
+    "geological": {"gr", "vclay", "vcoal", "nphi", "rhob", "badhole"},
+    "qaqc": {"gr", "qaqc_raw", "qaqc_norm", "badhole"},
+    "reservoir": {
+        "gr",
+        "vclay",
+        "phi",
+        "perm",
+        "perm_trans",
+        "rock_flag",
+        "net_res",
+        "net_pay",
+        "badhole",
+    },
+    "fluid": {
+        "gr",
+        "vcoal",
+        "rt",
+        "phi",
+        "sw",
+        "shf",
+        "bvo",
+        "bvg",
+        "bvo_pure",
+        "bvoh",
+        "gas_flag",
+        "oil_flag",
+        "fluid_flag",
+        "badhole",
+    },
+    "composite": {
+        "gr",
+        "vclay",
+        "vcoal",
+        "nphi",
+        "rhob",
+        "rt",
+        "phi",
+        "sw",
+        "shf",
+        "bvo",
+        "bvg",
+        "bvo_pure",
+        "bvoh",
+        "perm",
+        "perm_trans",
+        "rock_flag",
+        "net_res",
+        "net_pay",
+        "gas_flag",
+        "oil_flag",
+        "fluid_flag",
+        "badhole",
+    },
+}
+
+
+def _envelope_downsample_indices(
+    n_rows: int,
+    max_pts: int,
+    envelope_arrays: List[np.ndarray],
+    zone_values: Optional[np.ndarray] = None,
+    preserve_mask: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Multi-curve min-max envelope bucket decimation that preserves peaks across all active preset curves, thin beds, and zone transitions."""
+    if n_rows <= max_pts:
+        return np.arange(n_rows, dtype=int)
+
+    active_arrays = [
+        arr for arr in envelope_arrays if arr is not None and len(arr) == n_rows
+    ][:3]
+    # Allocate bucket count inversely to number of curves so multi-curve extrema stay within budget
+    pts_per_bucket = max(2, 2 * max(1, len(active_arrays)))
+    n_buckets = max(25, max_pts // pts_per_bucket)
+    edges = np.linspace(0, n_rows, n_buckets + 1, dtype=int)
+    picked: List[int] = [0, n_rows - 1]
+
+    for b in range(n_buckets):
+        lo = int(edges[b])
+        hi = int(edges[b + 1])
+        if hi <= lo:
+            continue
+        if hi - lo <= pts_per_bucket:
+            picked.extend(range(lo, hi))
+            continue
+
+        chosen_local: List[int] = []
+        for arr in active_arrays:
+            seg = arr[lo:hi]
+            finite = np.isfinite(seg)
+            if finite.any():
+                valid_idx = np.flatnonzero(finite)
+                valid_vals = seg[valid_idx]
+                chosen_local.append(lo + int(valid_idx[int(np.argmin(valid_vals))]))
+                chosen_local.append(lo + int(valid_idx[int(np.argmax(valid_vals))]))
+        if not chosen_local:
+            chosen_local.append(lo + (hi - lo) // 2)
+        picked.extend(chosen_local)
+
+    # Preserve exact zone boundary rows so formation contacts never drift
+    if zone_values is not None and len(zone_values) == n_rows:
+        z_changes = np.flatnonzero(zone_values[1:] != zone_values[:-1])
+        if len(z_changes) > 0:
+            picked.extend(z_changes.tolist())
+            picked.extend((z_changes + 1).tolist())
+
+    # Preserve thin critical intervals (coal beds, HC flags, pay transitions) up to budget
+    if preserve_mask is not None and len(preserve_mask) == n_rows:
+        p_idx = np.flatnonzero(preserve_mask)
+        if len(p_idx) > 0:
+            cap = max(50, max_pts // 2)
+            if len(p_idx) > cap:
+                p_idx = p_idx[np.linspace(0, len(p_idx) - 1, cap, dtype=int)]
+            picked.extend(p_idx.tolist())
+
+    keep = np.unique(np.asarray(picked, dtype=int))
+    max_allowed = int(max_pts * 1.45)
+    if len(keep) > max_allowed:
+        sel = np.linspace(0, len(keep) - 1, max_allowed, dtype=int)
+        keep = keep[sel]
+    return keep
 
 
 def _interp_or_extrapolate_depth(
@@ -18052,25 +22867,54 @@ def _resolve_well_date_info(
 
 
 @router.post(
+    "/well_section",
+    summary="Compute lean multi-well correlation section data (geological, QAQC, reservoir quality, and fluid/SHF presets)",
+)
+@router.post(
     "/stick_plot",
-    summary="Compute multi-well TVD stick plot data (BVO_Log, BVO_SHF, PHIT, SWT, TVD, fluid contacts & tops)",
+    summary="Compute multi-well TVD stick plot / correlation section data",
 )
 def workspace_stick_plot(
     project_id: int, req: WorkspaceStickPlotRequest
 ) -> Dict[str, Any]:
-    """Return multi-well stick plot data anchored on True Vertical Depth (TVD) for field-level fluid contact analysis."""
+    """Return multi-well correlation section data with selective curve loading, SSOT basis compliance, and adaptive min-max decimation."""
     try:
         from quick_pp.plotter.plotter import update_fluid_contacts
 
-        dfs = _load_multi_well_dfs(
-            project_id,
-            well_names=req.well_names,
-            min_depth=req.min_depth,
-            max_depth=req.max_depth,
-            zones=req.zones,
+        preset_key = str(req.preset or "fluid").strip().lower()
+        if preset_key not in _SECTION_PRESET_CURVES:
+            preset_key = "fluid"
+
+        requested_curves: set[str] = (
+            {str(c).strip().lower() for c in req.curves if str(c).strip()}
+            if req.curves
+            else set(_SECTION_PRESET_CURVES[preset_key])
         )
-        if not dfs:
+        # Always allow base phit/swt/bvo aliases when fluid/reservoir/composite requested
+        if "bvo" in requested_curves or "bvoh" in requested_curves:
+            requested_curves.update({"phi", "sw"})
+
+        # Resolve SSOT porosity-saturation basis contract
+        basis_contract = _resolve_project_basis_contract(project_id, req.basis)
+        eff_basis = basis_contract.basis  # 'total' or 'effective'
+        phi_col_name, sw_col_name = _basis_curve_names(
+            eff_basis
+        )  # ('PHIT','SWT') or ('PHIE','SWE')
+
+        proj_summary = get_project_summary(project_id)
+        target_wells = [w["name"] for w in proj_summary.get("wells", [])]
+        if req.well_names:
+            allowed_w = {str(w).strip() for w in req.well_names if str(w).strip()}
+            if allowed_w:
+                target_wells = [w for w in target_wells if w in allowed_w]
+        if not target_wells:
             raise ValueError("No wells found or remaining after filters.")
+
+        allowed_zones = (
+            {str(z).strip() for z in req.zones if str(z).strip()} if req.zones else None
+        )
+        req_blocks = getattr(req, "fault_blocks", None)
+        req_systems = getattr(req, "pressure_systems", None)
 
         max_pts = max(100, int(req.max_points_per_well))
         wells_payload: List[Dict[str, Any]] = []
@@ -18078,6 +22922,26 @@ def workspace_stick_plot(
         all_zones_set: set[str] = set()
         global_min_tvd = float("inf")
         global_max_tvd = float("-inf")
+        global_min_md = float("inf")
+        global_max_md = float("-inf")
+        qaqc_target_curve = str(req.qaqc_curve or "GR").strip().upper() or "GR"
+
+        def _clean_float_list(series_in: pd.Series, decimals: int = 4) -> list:
+            s_num = pd.to_numeric(series_in, errors="coerce").replace(
+                [np.inf, -np.inf], np.nan
+            )
+            return [
+                round(float(x), decimals) if pd.notna(x) else None
+                for x in s_num.tolist()
+            ]
+
+        def _first_present(
+            df_in: pd.DataFrame, candidates: Tuple[str, ...]
+        ) -> Optional[str]:
+            for cand in candidates:
+                if cand in df_in.columns and df_in[cand].notna().any():
+                    return cand
+            return None
 
         with get_db() as session:
             try:
@@ -18085,12 +22949,14 @@ def workspace_stick_plot(
             except Exception:
                 proj = None
 
-            for wdf in dfs:
-                wn = str(wdf["WELL_NAME"].iloc[0])
-                wdf_sorted = wdf.sort_values("DEPTH").reset_index(drop=True)
-                md_full = pd.to_numeric(wdf_sorted["DEPTH"], errors="coerce").to_numpy(
-                    dtype=float
-                )
+            for wn in target_wells:
+                full_well_ref_df = _get_merged_dataframe_sync(project_id, wn)
+                if (
+                    full_well_ref_df is None
+                    or full_well_ref_df.empty
+                    or "DEPTH" not in full_well_ref_df.columns
+                ):
+                    continue
 
                 anc: Dict[str, Any] = {}
                 if proj is not None:
@@ -18104,6 +22970,65 @@ def workspace_stick_plot(
                     except Exception:
                         anc = {}
 
+                # Extract formation tops once
+                tops_raw = anc.get("formation_tops")
+                if isinstance(tops_raw, pd.DataFrame):
+                    tops_list = (
+                        tops_raw.to_dict(orient="records") if not tops_raw.empty else []
+                    )
+                elif isinstance(tops_raw, list):
+                    tops_list = tops_raw
+                else:
+                    tops_list = []
+
+                wdf = full_well_ref_df.sort_values("DEPTH").reset_index(drop=True)
+                # Populate ZONES from formation tops if missing
+                if "ZONES" not in wdf.columns or not wdf["ZONES"].notna().any():
+                    if tops_list:
+                        wdf = wdf.copy()
+                        wdf["ZONES"] = pd.NA
+                        for top in tops_list:
+                            try:
+                                top_depth = float(top.get("depth"))
+                                top_name = str(top.get("name")).strip()
+                            except Exception:
+                                continue
+                            if not top_name:
+                                continue
+                            nearest_idx = (wdf["DEPTH"] - top_depth).abs().idxmin()
+                            wdf.at[nearest_idx, "ZONES"] = top_name
+                        wdf["ZONES"] = wdf["ZONES"].ffill().bfill()
+                if "ZONES" not in wdf.columns:
+                    wdf = wdf.copy()
+                    wdf["ZONES"] = "ALL"
+                else:
+                    wdf = wdf.copy()
+                    wdf["ZONES"] = (
+                        wdf["ZONES"]
+                        .replace({"": np.nan, "nan": np.nan, "None": np.nan})
+                        .fillna("ALL")
+                        .astype(str)
+                    )
+
+                # Apply optional server-side filters
+                if req.min_depth is not None:
+                    wdf = wdf[wdf["DEPTH"] >= float(req.min_depth)]
+                if req.max_depth is not None:
+                    wdf = wdf[wdf["DEPTH"] <= float(req.max_depth)]
+                if allowed_zones:
+                    wdf = wdf[wdf["ZONES"].isin(allowed_zones)]
+                if req_blocks or req_systems:
+                    wdf = _filter_df_by_block_and_system(
+                        wdf, fault_blocks=req_blocks, pressure_systems=req_systems
+                    )
+                if wdf.empty:
+                    continue
+
+                wdf_sorted = wdf.reset_index(drop=True)
+                md_full = pd.to_numeric(wdf_sorted["DEPTH"], errors="coerce").to_numpy(
+                    dtype=float
+                )
+
                 surveys_df = (
                     anc.get("well_surveys")
                     if "well_surveys" in anc
@@ -18113,168 +23038,256 @@ def workspace_stick_plot(
                     surveys_df = pd.DataFrame(surveys_df)
 
                 tvd_full = _resolve_well_tvd_array(md_full, wdf_sorted, surveys_df)
-                if np.isfinite(tvd_full).sum() < 2:
+                has_tvd = bool(np.isfinite(tvd_full).sum() >= 2)
+                if not has_tvd:
                     skipped_no_tvd_wells.append(wn)
-                    continue
-                wdf_sorted = wdf_sorted.copy()
-                wdf_sorted["TVD"] = tvd_full
-                wdf_sorted["TVDSS"] = tvd_full
-                full_well_ref_df = _get_merged_dataframe_sync(project_id, wn)
-                if full_well_ref_df is None or full_well_ref_df.empty:
-                    full_well_ref_df = wdf_sorted
+                    if not req.include_md_only:
+                        continue
 
-                # Resolve PHIT (combine across PHIT, CPORE, POROSITY, and POR so sparse gaps are filled)
+                wdf_sorted["TVD"] = tvd_full if has_tvd else np.nan
+                wdf_sorted["TVDSS"] = tvd_full if has_tvd else np.nan
+
+                # Extract wellhead coordinates if available in summary/header
+                well_meta = next(
+                    (
+                        item
+                        for item in proj_summary.get("wells", [])
+                        if item.get("name") == wn
+                    ),
+                    {},
+                )
+                surf_x = (
+                    well_meta.get("surface_x")
+                    or well_meta.get("x")
+                    or well_meta.get("lon")
+                )
+                surf_y = (
+                    well_meta.get("surface_y")
+                    or well_meta.get("y")
+                    or well_meta.get("lat")
+                )
+
+                # --- Selective curve resolution (only compute curves needed by preset) ---
+                need_phi = bool(
+                    requested_curves.intersection({"phi", "phit", "bvo", "bvoh"})
+                )
+                need_sw = bool(requested_curves.intersection({"sw", "swt", "bvo"}))
+                need_shf = bool(requested_curves.intersection({"shf", "bvoh"}))
+                need_bvo = bool(requested_curves.intersection({"bvo", "bvoh"}))
+
+                # Resolve porosity strictly honoring SSOT basis (PHIT for total, PHIE for effective)
                 phit_s = pd.Series(np.nan, index=wdf_sorted.index, dtype=float)
-                for c in ("PHIT", "CPORE", "POROSITY", "POR"):
-                    if c in wdf_sorted.columns and wdf_sorted[c].notna().any():
-                        phit_s = phit_s.combine_first(
-                            pd.to_numeric(wdf_sorted[c], errors="coerce").clip(0.0, 0.5)
-                        )
-                if phit_s.isna().all():
-                    if (
-                        "RHOB" in wdf_sorted.columns
-                        and wdf_sorted["RHOB"].notna().any()
-                    ):
-                        rhob_s = pd.to_numeric(wdf_sorted["RHOB"], errors="coerce")
-                        phit_s = ((2.65 - rhob_s) / 1.65).clip(0.0, 0.45)
-                    elif (
-                        "NPHI" in wdf_sorted.columns
-                        and wdf_sorted["NPHI"].notna().any()
-                    ):
-                        phit_s = pd.to_numeric(
-                            wdf_sorted["NPHI"], errors="coerce"
-                        ).clip(0.0, 0.45)
+                phi_s = pd.Series(np.nan, index=wdf_sorted.index, dtype=float)
+                if need_phi:
+                    if eff_basis == "effective":
+                        if (
+                            "PHIE" in wdf_sorted.columns
+                            and wdf_sorted["PHIE"].notna().any()
+                        ):
+                            phi_s = pd.to_numeric(
+                                wdf_sorted["PHIE"], errors="coerce"
+                            ).clip(0.0, 0.5)
+                        # Keep PHIT available for total-basis reference if present
+                        if (
+                            "PHIT" in wdf_sorted.columns
+                            and wdf_sorted["PHIT"].notna().any()
+                        ):
+                            phit_s = pd.to_numeric(
+                                wdf_sorted["PHIT"], errors="coerce"
+                            ).clip(0.0, 0.5)
+                        else:
+                            phit_s = phi_s
+                    else:
+                        for c in ("PHIT", "CPORE", "POROSITY", "POR"):
+                            if c in wdf_sorted.columns and wdf_sorted[c].notna().any():
+                                phit_s = phit_s.combine_first(
+                                    pd.to_numeric(wdf_sorted[c], errors="coerce").clip(
+                                        0.0, 0.5
+                                    )
+                                )
+                        if phit_s.isna().all():
+                            if (
+                                "RHOB" in wdf_sorted.columns
+                                and wdf_sorted["RHOB"].notna().any()
+                            ):
+                                rhob_s_tmp = pd.to_numeric(
+                                    wdf_sorted["RHOB"], errors="coerce"
+                                )
+                                phit_s = ((2.65 - rhob_s_tmp) / 1.65).clip(0.0, 0.45)
+                            elif (
+                                "NPHI" in wdf_sorted.columns
+                                and wdf_sorted["NPHI"].notna().any()
+                            ):
+                                phit_s = pd.to_numeric(
+                                    wdf_sorted["NPHI"], errors="coerce"
+                                ).clip(0.0, 0.45)
+                        phi_s = phit_s
 
-                # Resolve SWT on the PHIT basis (SWT, SW, SWT_WS, SWT_ARCHIE, SWT_WAXMAN). SWE is never
-                # used as SWT; when only SWE is available it is converted with PHIT/PHIE below.
+                # Resolve water saturation strictly honoring SSOT basis (never cross-pair PHIE/SWT or PHIT/SWE)
                 swt_s = pd.Series(np.nan, index=wdf_sorted.index, dtype=float)
-                for c in ("SWT", "SW", "SWT_WS", "SWT_ARCHIE", "SWT_WAXMAN"):
-                    if c in wdf_sorted.columns and wdf_sorted[c].notna().any():
-                        swt_s = swt_s.combine_first(
-                            pd.to_numeric(wdf_sorted[c], errors="coerce").clip(0.0, 1.0)
-                        )
-                if (
-                    swt_s.isna().all()
-                    and all(c in wdf_sorted.columns for c in ("SWE", "PHIE", "PHIT"))
-                    and wdf_sorted["SWE"].notna().any()
-                ):
-                    swt_s = pd.Series(
-                        swt_from_swe(
-                            pd.to_numeric(wdf_sorted["SWE"], errors="coerce").to_numpy(
-                                dtype=float
-                            ),
-                            pd.to_numeric(wdf_sorted["PHIT"], errors="coerce").to_numpy(
-                                dtype=float
-                            ),
-                            pd.to_numeric(wdf_sorted["PHIE"], errors="coerce").to_numpy(
-                                dtype=float
-                            ),
-                        ),
-                        index=wdf_sorted.index,
-                        dtype=float,
-                    )
-                if swt_s.isna().all():
-                    rt_col = next(
-                        (
-                            c
-                            for c in Config.CANONICAL_CURVE_ALIASES.get(
-                                "RT",
-                                (
-                                    "RT",
-                                    "RD",
-                                    "RDEP",
-                                    "RDEEP",
-                                    "LLD",
-                                    "RILD",
-                                    "RESD",
-                                    "ILD",
+                sw_s = pd.Series(np.nan, index=wdf_sorted.index, dtype=float)
+                if need_sw:
+                    if eff_basis == "effective":
+                        for c in ("SWE", "SWE_INDONESIAN", "SWE_SIMANDOUX"):
+                            if c in wdf_sorted.columns and wdf_sorted[c].notna().any():
+                                sw_s = sw_s.combine_first(
+                                    pd.to_numeric(wdf_sorted[c], errors="coerce").clip(
+                                        0.0, 1.0
+                                    )
+                                )
+                        if (
+                            "SWT" in wdf_sorted.columns
+                            and wdf_sorted["SWT"].notna().any()
+                        ):
+                            swt_s = pd.to_numeric(
+                                wdf_sorted["SWT"], errors="coerce"
+                            ).clip(0.0, 1.0)
+                        else:
+                            swt_s = sw_s
+                    else:
+                        for c in ("SWT", "SW", "SWT_WS", "SWT_ARCHIE", "SWT_WAXMAN"):
+                            if c in wdf_sorted.columns and wdf_sorted[c].notna().any():
+                                swt_s = swt_s.combine_first(
+                                    pd.to_numeric(wdf_sorted[c], errors="coerce").clip(
+                                        0.0, 1.0
+                                    )
+                                )
+                        if (
+                            swt_s.isna().all()
+                            and all(
+                                c in wdf_sorted.columns for c in ("SWE", "PHIE", "PHIT")
+                            )
+                            and wdf_sorted["SWE"].notna().any()
+                        ):
+                            swt_s = pd.Series(
+                                swt_from_swe(
+                                    pd.to_numeric(
+                                        wdf_sorted["SWE"], errors="coerce"
+                                    ).to_numpy(dtype=float),
+                                    pd.to_numeric(
+                                        wdf_sorted["PHIT"], errors="coerce"
+                                    ).to_numpy(dtype=float),
+                                    pd.to_numeric(
+                                        wdf_sorted["PHIE"], errors="coerce"
+                                    ).to_numpy(dtype=float),
+                                ),
+                                index=wdf_sorted.index,
+                                dtype=float,
+                            )
+                        if swt_s.isna().all():
+                            rt_col_fb = _first_present(
+                                wdf_sorted,
+                                tuple(
+                                    Config.CANONICAL_CURVE_ALIASES.get(
+                                        "RT",
+                                        (
+                                            "RT",
+                                            "RD",
+                                            "RDEP",
+                                            "RDEEP",
+                                            "LLD",
+                                            "RILD",
+                                            "RESD",
+                                            "ILD",
+                                        ),
+                                    )
                                 ),
                             )
-                            if c in wdf_sorted.columns and wdf_sorted[c].notna().any()
-                        ),
-                        None,
-                    )
-                    if rt_col and phit_s.notna().any():
-                        rt_s = pd.to_numeric(wdf_sorted[rt_col], errors="coerce").clip(
-                            lower=0.1
-                        )
-                        swt_s = np.sqrt(
-                            0.05 / (rt_s * (phit_s.clip(lower=0.01) ** 2))
-                        ).clip(0.02, 1.0)
+                            if rt_col_fb and phit_s.notna().any():
+                                rt_s_tmp = pd.to_numeric(
+                                    wdf_sorted[rt_col_fb], errors="coerce"
+                                ).clip(lower=0.1)
+                                swt_s = np.sqrt(
+                                    0.05 / (rt_s_tmp * (phit_s.clip(lower=0.01) ** 2))
+                                ).clip(0.02, 1.0)
+                        sw_s = swt_s
 
-                # Resolve SHF
                 shf_s = (
                     pd.to_numeric(wdf_sorted["SHF"], errors="coerce").clip(0.0, 1.0)
-                    if ("SHF" in wdf_sorted.columns and wdf_sorted["SHF"].notna().any())
+                    if (
+                        need_shf
+                        and "SHF" in wdf_sorted.columns
+                        and wdf_sorted["SHF"].notna().any()
+                    )
                     else pd.Series(np.nan, index=wdf_sorted.index, dtype=float)
                 )
 
-                bvo_s = (phit_s * (1.0 - swt_s)).clip(0.0, 1.0)
+                bvo_s = (
+                    (phi_s * (1.0 - sw_s)).clip(0.0, 1.0)
+                    if need_bvo
+                    else pd.Series(np.nan, index=wdf_sorted.index, dtype=float)
+                )
                 bvoh_s = (
-                    (phit_s * (1.0 - shf_s)).clip(0.0, 1.0)
-                    if shf_s.notna().any()
+                    (phi_s * (1.0 - shf_s)).clip(0.0, 1.0)
+                    if (need_bvo and shf_s.notna().any())
                     else pd.Series(np.nan, index=wdf_sorted.index, dtype=float)
                 )
 
-                # Resolve fluid typing flags from single-well evaluation
+                # Fluid typing flags
                 gas_flag_s = pd.Series(0, index=wdf_sorted.index, dtype=int)
-                if (
-                    "GAS_FLAG" in wdf_sorted.columns
-                    and wdf_sorted["GAS_FLAG"].notna().any()
-                ):
-                    gas_flag_s = (
-                        pd.to_numeric(wdf_sorted["GAS_FLAG"], errors="coerce")
-                        .fillna(0)
-                        .astype(int)
-                    )
-                elif (
-                    "FLUID_TYPE" in wdf_sorted.columns
-                    and wdf_sorted["FLUID_TYPE"].notna().any()
-                ):
-                    gas_flag_s = (
-                        wdf_sorted["FLUID_TYPE"].astype(str).str.upper() == "GAS"
-                    ).astype(int)
-                elif "VGAS" in wdf_sorted.columns and wdf_sorted["VGAS"].notna().any():
-                    gas_flag_s = (
-                        pd.to_numeric(wdf_sorted["VGAS"], errors="coerce").fillna(0.0)
-                        > 0.01
-                    ).astype(int)
-
                 oil_flag_s = pd.Series(0, index=wdf_sorted.index, dtype=int)
-                if (
-                    "OIL_FLAG" in wdf_sorted.columns
-                    and wdf_sorted["OIL_FLAG"].notna().any()
-                ):
-                    oil_flag_s = (
-                        pd.to_numeric(wdf_sorted["OIL_FLAG"], errors="coerce")
-                        .fillna(0)
-                        .astype(int)
-                    )
-                elif (
-                    "FLUID_TYPE" in wdf_sorted.columns
-                    and wdf_sorted["FLUID_TYPE"].notna().any()
-                ):
-                    oil_flag_s = (
-                        wdf_sorted["FLUID_TYPE"].astype(str).str.upper() == "OIL"
-                    ).astype(int)
-                elif "VOIL" in wdf_sorted.columns and wdf_sorted["VOIL"].notna().any():
-                    oil_flag_s = (
-                        pd.to_numeric(wdf_sorted["VOIL"], errors="coerce").fillna(0.0)
-                        > 0.01
-                    ).astype(int)
+                if "gas_flag" in requested_curves or "bvo" in requested_curves:
+                    if (
+                        "GAS_FLAG" in wdf_sorted.columns
+                        and wdf_sorted["GAS_FLAG"].notna().any()
+                    ):
+                        gas_flag_s = (
+                            pd.to_numeric(wdf_sorted["GAS_FLAG"], errors="coerce")
+                            .fillna(0)
+                            .astype(int)
+                        )
+                    elif (
+                        "FLUID_TYPE" in wdf_sorted.columns
+                        and wdf_sorted["FLUID_TYPE"].notna().any()
+                    ):
+                        gas_flag_s = (
+                            wdf_sorted["FLUID_TYPE"].astype(str).str.upper() == "GAS"
+                        ).astype(int)
+                    elif (
+                        "VGAS" in wdf_sorted.columns
+                        and wdf_sorted["VGAS"].notna().any()
+                    ):
+                        gas_flag_s = (
+                            pd.to_numeric(wdf_sorted["VGAS"], errors="coerce").fillna(
+                                0.0
+                            )
+                            > 0.01
+                        ).astype(int)
+                if "oil_flag" in requested_curves or "bvo" in requested_curves:
+                    if (
+                        "OIL_FLAG" in wdf_sorted.columns
+                        and wdf_sorted["OIL_FLAG"].notna().any()
+                    ):
+                        oil_flag_s = (
+                            pd.to_numeric(wdf_sorted["OIL_FLAG"], errors="coerce")
+                            .fillna(0)
+                            .astype(int)
+                        )
+                    elif (
+                        "FLUID_TYPE" in wdf_sorted.columns
+                        and wdf_sorted["FLUID_TYPE"].notna().any()
+                    ):
+                        oil_flag_s = (
+                            wdf_sorted["FLUID_TYPE"].astype(str).str.upper() == "OIL"
+                        ).astype(int)
+                    elif (
+                        "VOIL" in wdf_sorted.columns
+                        and wdf_sorted["VOIL"].notna().any()
+                    ):
+                        oil_flag_s = (
+                            pd.to_numeric(wdf_sorted["VOIL"], errors="coerce").fillna(
+                                0.0
+                            )
+                            > 0.01
+                        ).astype(int)
 
+                # Ancillary extraction (contacts, tops, perforations, core, pressure tests)
                 contacts_raw = anc.get("fluid_contacts")
-                if isinstance(contacts_raw, pd.DataFrame):
-                    contacts_list = (
-                        contacts_raw.to_dict(orient="records")
-                        if not contacts_raw.empty
-                        else []
-                    )
-                elif isinstance(contacts_raw, list):
-                    contacts_list = contacts_raw
-                else:
-                    contacts_list = []
-
+                contacts_list = (
+                    contacts_raw.to_dict(orient="records")
+                    if isinstance(contacts_raw, pd.DataFrame) and not contacts_raw.empty
+                    else (contacts_raw if isinstance(contacts_raw, list) else [])
+                )
                 contact_items: List[Dict[str, Any]] = []
                 contact_dict_tvd: Dict[str, float] = {}
                 ancillary_mds: List[float] = []
@@ -18293,28 +23306,13 @@ def workspace_stick_plot(
                         .strip()
                         .upper()
                     )
-                    c_name = c_type
                     contact_items.append(
-                        {
-                            "type": c_type,
-                            "name": c_name,
-                            "depth": round(c_md, 2),
-                        }
+                        {"type": c_type, "name": c_type, "depth": round(c_md, 2)}
                     )
                     ancillary_mds.append(c_md)
 
-                # Extract formation tops & map MD -> TVDSS
-                tops_raw = anc.get("formation_tops")
-                if isinstance(tops_raw, pd.DataFrame):
-                    tops_list = (
-                        tops_raw.to_dict(orient="records") if not tops_raw.empty else []
-                    )
-                elif isinstance(tops_raw, list):
-                    tops_list = tops_raw
-                else:
-                    tops_list = []
-
                 top_items: List[Dict[str, Any]] = []
+                top_base_mds: List[Optional[float]] = []
                 for t in tops_list:
                     t_depth = t.get("depth")
                     if t_depth is None or pd.isna(t_depth):
@@ -18323,30 +23321,50 @@ def workspace_stick_plot(
                     t_name = str(t.get("name") or "").strip()
                     if not t_name:
                         continue
-                    top_items.append(
-                        {
-                            "name": t_name,
-                            "depth": round(t_md, 2),
-                        }
+                    t_base_raw = t.get("base_depth")
+                    t_base_md = (
+                        float(t_base_raw)
+                        if t_base_raw is not None and not pd.isna(t_base_raw)
+                        else None
                     )
+                    t_fb = (
+                        str(t.get("fault_block")).strip()
+                        if t.get("fault_block") is not None
+                        and not pd.isna(t.get("fault_block"))
+                        and str(t.get("fault_block")).strip()
+                        else None
+                    )
+                    t_ps = (
+                        str(t.get("pressure_system")).strip()
+                        if t.get("pressure_system") is not None
+                        and not pd.isna(t.get("pressure_system"))
+                        and str(t.get("pressure_system")).strip()
+                        else None
+                    )
+                    top_entry: Dict[str, Any] = {
+                        "name": t_name,
+                        "depth": round(t_md, 2),
+                    }
+                    if t_base_md is not None:
+                        top_entry["base_depth"] = round(t_base_md, 2)
+                    if t_fb is not None:
+                        top_entry["fault_block"] = t_fb
+                    if t_ps is not None:
+                        top_entry["pressure_system"] = t_ps
+                    top_items.append(top_entry)
+                    top_base_mds.append(t_base_md)
                     ancillary_mds.append(t_md)
+                    if t_base_md is not None:
+                        ancillary_mds.append(t_base_md)
                     all_zones_set.add(t_name)
 
-                # Extract perforations & map top/bottom MD -> TVDSS
                 perfs_raw = anc.get("perforations")
-                if isinstance(perfs_raw, pd.DataFrame):
-                    perfs_list = (
-                        perfs_raw.to_dict(orient="records")
-                        if not perfs_raw.empty
-                        else []
-                    )
-                elif isinstance(perfs_raw, list):
-                    perfs_list = perfs_raw
-                else:
-                    perfs_list = []
-
+                perfs_list = (
+                    perfs_raw.to_dict(orient="records")
+                    if isinstance(perfs_raw, pd.DataFrame) and not perfs_raw.empty
+                    else (perfs_raw if isinstance(perfs_raw, list) else [])
+                )
                 perf_items: List[Dict[str, Any]] = []
-                perf_md_pairs: List[Tuple[float, float]] = []
                 for p_idx, p in enumerate(perfs_list):
                     p_top = p.get("top")
                     p_bot = p.get("bottom", p_top)
@@ -18360,100 +23378,341 @@ def workspace_stick_plot(
                     )
                     if b_md < t_md:
                         t_md, b_md = b_md, t_md
-                    p_name = str(p.get("name") or f"Perf-{p_idx + 1}").strip()
-                    p_desc = str(p.get("description") or "").strip()
                     perf_items.append(
                         {
-                            "name": p_name,
+                            "name": str(p.get("name") or f"Perf-{p_idx + 1}").strip(),
                             "top": round(t_md, 2),
                             "bottom": round(b_md, 2),
-                            "description": p_desc,
+                            "description": str(p.get("description") or "").strip(),
                         }
                     )
-                    perf_md_pairs.append((t_md, b_md))
                     ancillary_mds.extend((t_md, b_md))
 
-                ancillary_tvd = iter(
-                    _resolve_well_tvd_array(
+                # Optional preset-relevant core_samples & pressure_tests markers
+                core_marker_items: List[Dict[str, Any]] = []
+                if req.include_markers and preset_key in (
+                    "reservoir",
+                    "composite",
+                    "geological",
+                ):
+                    cs_raw = anc.get("core_samples")
+                    cs_list = (
+                        cs_raw.to_dict(orient="records")
+                        if isinstance(cs_raw, pd.DataFrame) and not cs_raw.empty
+                        else (cs_raw if isinstance(cs_raw, list) else [])
+                    )
+                    for cs in cs_list:
+                        d_val = cs.get("depth")
+                        if d_val is None or pd.isna(d_val):
+                            continue
+                        c_md = float(d_val)
+                        poro_v = (
+                            cs.get("porosity")
+                            if cs.get("porosity") is not None
+                            else cs.get("cpore")
+                        )
+                        perm_v = (
+                            cs.get("permeability")
+                            if cs.get("permeability") is not None
+                            else cs.get("cperm")
+                        )
+                        p_num = (
+                            float(poro_v)
+                            if poro_v is not None and not pd.isna(poro_v)
+                            else None
+                        )
+                        k_num = (
+                            float(perm_v)
+                            if perm_v is not None and not pd.isna(perm_v)
+                            else None
+                        )
+                        if p_num is not None and p_num > 1.0:
+                            p_num = p_num / 100.0
+                        if p_num is None and k_num is None:
+                            continue
+                        core_marker_items.append(
+                            {
+                                "sample": str(
+                                    cs.get("sample_name") or cs.get("sample") or ""
+                                ).strip(),
+                                "depth": round(c_md, 2),
+                                "cpore": round(p_num, 4) if p_num is not None else None,
+                                "cperm": round(k_num, 3) if k_num is not None else None,
+                            }
+                        )
+                        ancillary_mds.append(c_md)
+
+                pressure_marker_items: List[Dict[str, Any]] = []
+                if req.include_markers and preset_key in ("fluid", "composite"):
+                    pt_raw = anc.get("pressure_tests")
+                    pt_list = (
+                        pt_raw.to_dict(orient="records")
+                        if isinstance(pt_raw, pd.DataFrame) and not pt_raw.empty
+                        else (pt_raw if isinstance(pt_raw, list) else [])
+                    )
+                    for pt in pt_list:
+                        d_val = (
+                            pt.get("depth")
+                            if pt.get("depth") is not None
+                            else pt.get("md")
+                        )
+                        if d_val is None or pd.isna(d_val):
+                            continue
+                        p_md = float(d_val)
+                        pres_v = (
+                            pt.get("pressure")
+                            if pt.get("pressure") is not None
+                            else pt.get("formation_pressure")
+                        )
+                        mob_v = pt.get("mobility")
+                        pressure_marker_items.append(
+                            {
+                                "depth": round(p_md, 2),
+                                "pressure": round(float(pres_v), 2)
+                                if pres_v is not None and not pd.isna(pres_v)
+                                else None,
+                                "mobility": round(float(mob_v), 2)
+                                if mob_v is not None and not pd.isna(mob_v)
+                                else None,
+                                "fluid_type": str(pt.get("fluid_type") or "")
+                                .strip()
+                                .upper()
+                                or None,
+                                "test_quality": str(
+                                    pt.get("test_quality") or ""
+                                ).strip()
+                                or None,
+                            }
+                        )
+                        ancillary_mds.append(p_md)
+
+                # Single batch MD -> TVD resolution for all ancillary markers
+                if has_tvd and ancillary_mds:
+                    ancillary_tvd_arr = _resolve_well_tvd_array(
                         np.asarray(ancillary_mds, dtype=float),
                         full_well_ref_df,
                         surveys_df,
                     )
-                )
-                for item in contact_items:
-                    item["tvd"] = round(float(next(ancillary_tvd)), 2)
-                    contact_dict_tvd[item["name"]] = item["tvd"]
-                for item in top_items:
-                    item["tvd"] = round(float(next(ancillary_tvd)), 2)
-                top_items.sort(key=lambda x: x["tvd"])
-                for item, (t_md, b_md) in zip(perf_items, perf_md_pairs, strict=False):
-                    t_tvd = next(ancillary_tvd)
-                    b_tvd = next(ancillary_tvd)
-                    t_tvd = float(t_tvd) if np.isfinite(t_tvd) else t_md
-                    b_tvd = float(b_tvd) if np.isfinite(b_tvd) else b_md
-                    if b_tvd < t_tvd:
-                        t_tvd, b_tvd = b_tvd, t_tvd
-                    item["top_tvd"] = round(t_tvd, 2)
-                    item["bottom_tvd"] = round(b_tvd, 2)
-                perf_items.sort(key=lambda x: (x["top_tvd"], x["bottom_tvd"]))
+                    ancillary_tvd = iter(ancillary_tvd_arr)
+                    for item in contact_items:
+                        v = next(ancillary_tvd)
+                        item["tvd"] = round(float(v), 2) if np.isfinite(v) else None
+                        if item["tvd"] is not None:
+                            contact_dict_tvd[item["name"]] = item["tvd"]
+                    for item, b_md in zip(top_items, top_base_mds, strict=False):
+                        v = next(ancillary_tvd)
+                        item["tvd"] = round(float(v), 2) if np.isfinite(v) else None
+                        if b_md is not None:
+                            vb = next(ancillary_tvd)
+                            item["base_tvd"] = (
+                                round(float(vb), 2) if np.isfinite(vb) else None
+                            )
+                    for item in perf_items:
+                        t_tvd = next(ancillary_tvd)
+                        b_tvd = next(ancillary_tvd)
+                        t_v = float(t_tvd) if np.isfinite(t_tvd) else None
+                        b_v = float(b_tvd) if np.isfinite(b_tvd) else None
+                        if t_v is not None and b_v is not None and b_v < t_v:
+                            t_v, b_v = b_v, t_v
+                        item["top_tvd"] = round(t_v, 2) if t_v is not None else None
+                        item["bottom_tvd"] = round(b_v, 2) if b_v is not None else None
+                    for item in core_marker_items:
+                        v = next(ancillary_tvd)
+                        item["tvd"] = round(float(v), 2) if np.isfinite(v) else None
+                    for item in pressure_marker_items:
+                        v = next(ancillary_tvd)
+                        item["tvd"] = round(float(v), 2) if np.isfinite(v) else None
+                else:
+                    for item in contact_items:
+                        item["tvd"] = None
+                    for item in top_items:
+                        item["tvd"] = None
+                        if "base_depth" in item:
+                            item["base_tvd"] = None
+                    for item in perf_items:
+                        item["top_tvd"] = None
+                        item["bottom_tvd"] = None
+                    for item in core_marker_items:
+                        item["tvd"] = None
+                    for item in pressure_marker_items:
+                        item["tvd"] = None
 
-                # Also compute legacy update_fluid_contacts FLUID_FLAG on wdf_sorted using TVDSS contacts
+                top_items.sort(key=lambda x: x["depth"])
+                perf_items.sort(key=lambda x: (x["top"], x["bottom"]))
+
+                # Compute fluid_flag only when fluid preset requires it
                 wdf_sorted["PHIT"] = phit_s
                 wdf_sorted["SWT"] = swt_s
+                wdf_sorted["PHI_BASIS"] = phi_s
+                wdf_sorted["SW_BASIS"] = sw_s
                 wdf_sorted["BVO"] = bvo_s
                 wdf_sorted["BVOH"] = bvoh_s
                 wdf_sorted["GAS_FLAG"] = gas_flag_s
                 wdf_sorted["OIL_FLAG"] = oil_flag_s
-                try:
-                    wdf_sorted = update_fluid_contacts(wdf_sorted, contact_dict_tvd)
-                except Exception:
+                if has_tvd and "fluid_flag" in requested_curves:
+                    try:
+                        wdf_sorted = update_fluid_contacts(wdf_sorted, contact_dict_tvd)
+                    except Exception:
+                        wdf_sorted["FLUID_FLAG"] = -1
+                else:
                     wdf_sorted["FLUID_FLAG"] = -1
 
-                # Cumulative hydrocarbon pore volume column height (m) = integral of BVO over TVD
-                valid_bvo = bvo_s.notna() & pd.Series(tvd_full).notna()
+                # Depth bounds & KPIs computed on full-resolution well data before decimation
+                valid_md = md_full[np.isfinite(md_full)]
+                w_min_md = float(np.min(valid_md)) if len(valid_md) > 0 else 0.0
+                w_max_md = float(np.max(valid_md)) if len(valid_md) > 0 else 1000.0
+                global_min_md = min(global_min_md, w_min_md)
+                global_max_md = max(global_max_md, w_max_md)
+
+                w_min_tvd: Optional[float] = None
+                w_max_tvd: Optional[float] = None
+                if has_tvd:
+                    valid_tvd = tvd_full[np.isfinite(tvd_full)]
+                    w_min_tvd = float(np.min(valid_tvd)) if len(valid_tvd) > 0 else 0.0
+                    w_max_tvd = (
+                        float(np.max(valid_tvd)) if len(valid_tvd) > 0 else 1000.0
+                    )
+                    global_min_tvd = min(global_min_tvd, w_min_tvd)
+                    global_max_tvd = max(global_max_tvd, w_max_tvd)
+
+                # Cumulative HCPV (basis-invariant: PHIT*(1-SWT) == PHIE*(1-SWE))
                 cum_hcpv = 0.0
-                if valid_bvo.sum() >= 2:
-                    tvd_v = tvd_full[valid_bvo.to_numpy()]
-                    bvo_v = bvo_s.to_numpy(dtype=float)[valid_bvo.to_numpy()]
-                    dtvd = np.clip(np.diff(tvd_v, prepend=tvd_v[0]), 0.0, 2.0)
-                    cum_hcpv = float(np.nansum(bvo_v * dtvd))
+                depth_axis_kpi = tvd_full if has_tvd else md_full
+                if need_bvo:
+                    valid_bvo = bvo_s.notna() & np.isfinite(depth_axis_kpi)
+                    if valid_bvo.sum() >= 2:
+                        d_v = depth_axis_kpi[valid_bvo.to_numpy()]
+                        bvo_v = bvo_s.to_numpy(dtype=float)[valid_bvo.to_numpy()]
+                        dd = np.clip(np.diff(d_v, prepend=d_v[0]), 0.0, 2.0)
+                        cum_hcpv = float(np.nansum(bvo_v * dd))
 
-                valid_tvd = tvd_full[np.isfinite(tvd_full)]
-                w_min_tvd = float(np.min(valid_tvd)) if len(valid_tvd) > 0 else 0.0
-                w_max_tvd = float(np.max(valid_tvd)) if len(valid_tvd) > 0 else 1000.0
-                global_min_tvd = min(global_min_tvd, w_min_tvd)
-                global_max_tvd = max(global_max_tvd, w_max_tvd)
+                # Reservoir quality KPIs (avg phi, kh, badhole %)
+                avg_phi = (
+                    round(float(phi_s.dropna().mean()), 4)
+                    if need_phi and phi_s.notna().any()
+                    else None
+                )
+                perm_col = _first_present(wdf_sorted, ("PERM_TRANS", "PERM", "K"))
+                cum_kh: Optional[float] = None
+                if perm_col and (
+                    "perm" in requested_curves or "perm_trans" in requested_curves
+                ):
+                    k_vals = pd.to_numeric(wdf_sorted[perm_col], errors="coerce").clip(
+                        lower=0.0
+                    )
+                    valid_k = k_vals.notna() & np.isfinite(depth_axis_kpi)
+                    if valid_k.sum() >= 2:
+                        dk = np.clip(
+                            np.diff(
+                                depth_axis_kpi[valid_k.to_numpy()],
+                                prepend=depth_axis_kpi[valid_k.to_numpy()][0],
+                            ),
+                            0.0,
+                            2.0,
+                        )
+                        cum_kh = round(
+                            float(
+                                np.nansum(
+                                    k_vals.to_numpy(dtype=float)[valid_k.to_numpy()]
+                                    * dk
+                                )
+                            ),
+                            1,
+                        )
 
-                # Determine structural top reservoir TVD (shallowest TVD with PHIT >= 0.06, or first formation top)
-                res_mask = (phit_s >= 0.06) & np.isfinite(tvd_full)
-                if res_mask.any():
-                    top_res_tvd = float(np.min(tvd_full[res_mask.to_numpy()]))
+                badhole_col = _first_present(
+                    wdf_sorted, ("BADHOLE_FLAG", "BADHOLE", "BH_FLAG")
+                )
+                badhole_pct: Optional[float] = None
+                if badhole_col:
+                    bh_arr = pd.to_numeric(
+                        wdf_sorted[badhole_col], errors="coerce"
+                    ).fillna(0.0)
+                    badhole_pct = round(float((bh_arr > 0.5).mean() * 100.0), 1)
+
+                # Structural top reservoir depth
+                res_mask = (
+                    (phi_s >= 0.06)
+                    if need_phi
+                    else pd.Series(False, index=wdf_sorted.index)
+                )
+                top_res_tvd: Optional[float] = None
+                if has_tvd:
+                    rm_tvd = res_mask & np.isfinite(tvd_full)
+                    if rm_tvd.any():
+                        top_res_tvd = float(np.min(tvd_full[rm_tvd.to_numpy()]))
+                    elif top_items and top_items[0].get("tvd") is not None:
+                        top_res_tvd = float(top_items[0]["tvd"])
+                    else:
+                        top_res_tvd = w_min_tvd
+
+                rm_md = res_mask & np.isfinite(md_full)
+                if rm_md.any():
+                    top_res_md = float(np.min(md_full[rm_md.to_numpy()]))
                 elif top_items:
-                    top_res_tvd = float(top_items[0]["tvd"])
+                    top_res_md = float(top_items[0]["depth"])
                 else:
-                    top_res_tvd = w_min_tvd
+                    top_res_md = w_min_md
 
                 for z_val in wdf_sorted["ZONES"].dropna().unique():
                     z_str = str(z_val).strip()
                     if z_str and z_str != "ALL":
                         all_zones_set.add(z_str)
 
-                # Focus sampling budget on the logged / formation interval while preserving hydrocarbon and coal samples
-                eval_mask = phit_s.notna() | swt_s.notna() | shf_s.notna()
+                # Trim empty unlogged margins while preserving tops
+                eval_mask = phi_s.notna() | sw_s.notna() | shf_s.notna()
                 for c_check in (
                     "GR",
+                    "GR_EDTC",
+                    "SGR",
                     "RT",
                     "RHOB",
                     "NPHI",
                     "PERM",
                     "PERM_TRANS",
+                    "VCLAY",
+                    "VSH",
+                    "ROCK_FLAG",
                     "VCOAL",
                     "V_COAL",
                 ):
                     if c_check in wdf_sorted.columns:
                         eval_mask = eval_mask | wdf_sorted[c_check].notna()
                 sub = wdf_sorted
-                if eval_mask.any():
+                # Apply Tier-2 viewport depth windowing (per-well or global TVDSS) before decimation
+                win_bounds: Optional[Tuple[float, float]] = None
+                win_axis_use = (
+                    "tvd"
+                    if (str(req.window_axis or "tvd").lower() == "tvd" and has_tvd)
+                    else "md"
+                )
+                if req.per_well_windows and wn in req.per_well_windows:
+                    pair = req.per_well_windows[wn]
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        try:
+                            lo_w, hi_w = float(pair[0]), float(pair[1])
+                            if math.isfinite(lo_w) and math.isfinite(hi_w):
+                                win_bounds = (min(lo_w, hi_w), max(lo_w, hi_w))
+                        except Exception:
+                            win_bounds = None
+                elif has_tvd and (req.min_tvd is not None or req.max_tvd is not None):
+                    lo_w = float(req.min_tvd) if req.min_tvd is not None else -1e12
+                    hi_w = float(req.max_tvd) if req.max_tvd is not None else 1e12
+                    win_bounds = (min(lo_w, hi_w), max(lo_w, hi_w))
+                    win_axis_use = "tvd"
+
+                if win_bounds is not None:
+                    axis_series = tvd_full if win_axis_use == "tvd" else md_full
+                    win_mask = (
+                        np.isfinite(axis_series)
+                        & (axis_series >= win_bounds[0])
+                        & (axis_series <= win_bounds[1])
+                    )
+                    if win_mask.any():
+                        sub = wdf_sorted.loc[win_mask].reset_index(drop=True)
+                    else:
+                        sub = wdf_sorted.iloc[0:0].reset_index(drop=True)
+                elif eval_mask.any():
                     eval_mds = md_full[eval_mask.to_numpy()]
                     min_eval_md = float(np.nanmin(eval_mds))
                     max_eval_md = float(np.nanmax(eval_mds))
@@ -18470,164 +23729,416 @@ def workspace_stick_plot(
                     if trim_mask.sum() >= 20:
                         sub = wdf_sorted.loc[trim_mask].reset_index(drop=True)
 
+                raw_row_count = int(len(sub))
+
+                # Resolve VCOAL once (before decimation so thin coal seams are preserved)
+                vcoal_series_full: Optional[pd.Series] = None
+                if "vcoal" in requested_curves and len(sub) > 0:
+                    vcoal_col = _first_present(
+                        sub, ("VCOAL", "V_COAL", "COAL", "VCOAL_FINAL")
+                    )
+                    if vcoal_col:
+                        vcoal_series_full = pd.to_numeric(
+                            sub[vcoal_col], errors="coerce"
+                        ).fillna(0.0)
+                    else:
+                        coal_mask_v, _ = coal_flagging_from_df(
+                            sub,
+                            rhob_threshold=2.05,
+                            nphi_threshold=0.35,
+                            window_size=41,
+                            trend_factor=0.0,
+                            buffer_pts=0,
+                            bridge_gap=0,
+                            adaptive_shoulder=False,
+                        )
+                        vcoal_series_full = coal_mask_v.astype(float)
+
+                # Multi-curve adaptive min-max envelope decimation (preserves thin beds, peaks across active preset curves, and zone transitions)
+                is_downsampled = False
                 if len(sub) > max_pts:
-                    stride = max(1, len(sub) // max_pts)
-                    stride_idx = np.arange(0, len(sub), stride, dtype=int)
-                    # Preserve thin coal beds and hydrocarbon intervals
-                    coal_s_raw = None
-                    for c in ("VCOAL", "V_COAL", "COAL", "VCOAL_FINAL"):
-                        if c in sub.columns:
-                            coal_s_raw = pd.to_numeric(sub[c], errors="coerce").fillna(
-                                0.0
-                            )
-                            break
-                    if coal_s_raw is None:
-                        rhob_c = next(
-                            (c for c in ("RHOB", "DEN", "RHOZ") if c in sub.columns),
-                            None,
-                        )
-                        nphi_c = next(
-                            (c for c in ("NPHI", "NEU", "TNPH") if c in sub.columns),
-                            None,
-                        )
-                        if rhob_c and nphi_c:
-                            coal_s_raw = (
-                                (
-                                    (pd.to_numeric(sub[rhob_c], errors="coerce") < 2.05)
-                                    & (
-                                        pd.to_numeric(sub[nphi_c], errors="coerce")
-                                        > 0.35
-                                    )
+                    is_downsampled = True
+                    env_arrays: List[np.ndarray] = []
+                    gr_c_tmp = _first_present(sub, ("GR", "GR_EDTC", "SGR", "GAMMA"))
+                    if preset_key == "geological":
+                        if gr_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(sub[gr_c_tmp], errors="coerce").to_numpy(
+                                    dtype=float
                                 )
-                                .astype(float)
-                                .fillna(0.0)
                             )
-                        else:
-                            coal_s_raw = pd.Series(0.0, index=sub.index)
-
-                    hc_mask = (
-                        (pd.to_numeric(sub["BVO"], errors="coerce").fillna(0.0) > 0.005)
-                        | (
-                            pd.to_numeric(sub["BVOH"], errors="coerce").fillna(0.0)
-                            > 0.005
+                        rhob_c_tmp = _first_present(
+                            sub, ("RHOB", "RHOZ", "ZDEN", "DEN")
                         )
-                        | (coal_s_raw > 0.05)
-                    )
-                    hc_idx = np.flatnonzero(hc_mask.to_numpy())
-                    keep_idx = np.unique(np.concatenate([stride_idx, hc_idx]))
-                    if len(keep_idx) > max_pts * 2:
-                        keep_idx = keep_idx[:: max(1, len(keep_idx) // (max_pts * 2))]
-                    sub = sub.iloc[keep_idx].reset_index(drop=True)
+                        if rhob_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(
+                                    sub[rhob_c_tmp], errors="coerce"
+                                ).to_numpy(dtype=float)
+                            )
+                        nphi_c_tmp = _first_present(
+                            sub, ("NPHI", "TNPH", "NPOR", "NEU")
+                        )
+                        if nphi_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(
+                                    sub[nphi_c_tmp], errors="coerce"
+                                ).to_numpy(dtype=float)
+                            )
+                    elif preset_key == "fluid":
+                        if "BVO" in sub.columns:
+                            env_arrays.append(
+                                pd.to_numeric(sub["BVO"], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
+                            )
+                        rt_c_tmp = _first_present(
+                            sub,
+                            ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD", "RESD", "ILD"),
+                        )
+                        if rt_c_tmp:
+                            rt_pos = pd.to_numeric(sub[rt_c_tmp], errors="coerce").clip(
+                                lower=1e-3
+                            )
+                            env_arrays.append(np.log10(rt_pos.to_numpy(dtype=float)))
+                        if gr_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(sub[gr_c_tmp], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
+                            )
+                    elif preset_key == "reservoir":
+                        if "PHI_BASIS" in sub.columns:
+                            env_arrays.append(
+                                pd.to_numeric(
+                                    sub["PHI_BASIS"], errors="coerce"
+                                ).to_numpy(dtype=float)
+                            )
+                        k_c_tmp = _first_present(sub, ("PERM_TRANS", "PERM", "K"))
+                        if k_c_tmp:
+                            k_pos = pd.to_numeric(sub[k_c_tmp], errors="coerce").clip(
+                                lower=1e-4
+                            )
+                            env_arrays.append(np.log10(k_pos.to_numpy(dtype=float)))
+                        if gr_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(sub[gr_c_tmp], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
+                            )
+                    elif preset_key == "qaqc":
+                        norm_c_tmp = f"{qaqc_target_curve}_NORM"
+                        if qaqc_target_curve in sub.columns:
+                            env_arrays.append(
+                                pd.to_numeric(
+                                    sub[qaqc_target_curve], errors="coerce"
+                                ).to_numpy(dtype=float)
+                            )
+                        if norm_c_tmp in sub.columns:
+                            env_arrays.append(
+                                pd.to_numeric(
+                                    sub[norm_c_tmp], errors="coerce"
+                                ).to_numpy(dtype=float)
+                            )
+                    else:
+                        # composite
+                        if "BVO" in sub.columns:
+                            env_arrays.append(
+                                pd.to_numeric(sub["BVO"], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
+                            )
+                        if gr_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(sub[gr_c_tmp], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
+                            )
+                        rt_c_tmp = _first_present(
+                            sub,
+                            ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD", "RESD", "ILD"),
+                        )
+                        if rt_c_tmp:
+                            rt_pos = pd.to_numeric(sub[rt_c_tmp], errors="coerce").clip(
+                                lower=1e-3
+                            )
+                            env_arrays.append(np.log10(rt_pos.to_numpy(dtype=float)))
 
-                def _clean_float_list(series_in: pd.Series, decimals: int = 4) -> list:
-                    s_num = pd.to_numeric(series_in, errors="coerce").replace(
-                        [np.inf, -np.inf], np.nan
+                    preserve_mask = np.zeros(len(sub), dtype=bool)
+                    if vcoal_series_full is not None:
+                        preserve_mask |= vcoal_series_full.to_numpy(dtype=float) > 0.05
+                    if "BVO" in sub.columns and need_bvo:
+                        bvo_np = (
+                            pd.to_numeric(sub["BVO"], errors="coerce")
+                            .fillna(0.0)
+                            .to_numpy(dtype=float)
+                        )
+                        preserve_mask |= bvo_np > 0.005
+
+                    keep_idx = _envelope_downsample_indices(
+                        len(sub),
+                        max_pts,
+                        env_arrays,
+                        zone_values=sub["ZONES"].to_numpy(),
+                        preserve_mask=preserve_mask,
                     )
-                    return [
-                        round(float(x), decimals) if pd.notna(x) else None
-                        for x in s_num.tolist()
+                    sub = sub.iloc[keep_idx].reset_index(drop=True)
+                    if vcoal_series_full is not None:
+                        vcoal_series_full = vcoal_series_full.iloc[
+                            keep_idx
+                        ].reset_index(drop=True)
+
+                # Build well payload with only requested curves
+                tvdss_clean_list = (
+                    _clean_float_list(sub["TVD"], 2) if has_tvd else [None] * len(sub)
+                )
+                date_info = _resolve_well_date_info(project_id, wn, proj)
+                well_entry: Dict[str, Any] = {
+                    "well_name": wn,
+                    "has_tvd": has_tvd,
+                    "raw_row_count": raw_row_count,
+                    "returned_row_count": int(len(sub)),
+                    "is_downsampled": is_downsampled,
+                    "spud_date": date_info["spud_date"],
+                    "log_date": date_info["log_date"],
+                    "well_date": date_info["well_date"],
+                    "well_date_source": date_info["well_date_source"],
+                    "well_date_iso": date_info["well_date_iso"],
+                    "surface_x": float(surf_x)
+                    if surf_x is not None and pd.notna(surf_x)
+                    else None,
+                    "surface_y": float(surf_y)
+                    if surf_y is not None and pd.notna(surf_y)
+                    else None,
+                    "min_md": round(w_min_md, 2),
+                    "max_md": round(w_max_md, 2),
+                    "min_tvd": round(w_min_tvd, 2) if w_min_tvd is not None else None,
+                    "max_tvd": round(w_max_tvd, 2) if w_max_tvd is not None else None,
+                    "top_reservoir_md": round(top_res_md, 2),
+                    "top_reservoir_tvd": round(top_res_tvd, 2)
+                    if top_res_tvd is not None
+                    else None,
+                    "cum_hcpv": round(cum_hcpv, 3),
+                    "avg_phi": avg_phi,
+                    "cum_kh": cum_kh,
+                    "badhole_pct": badhole_pct,
+                    "contacts": contact_items,
+                    "tops": top_items,
+                    "perforations": perf_items,
+                    "core_samples": core_marker_items,
+                    "pressure_tests": pressure_marker_items,
+                    "depths": _clean_float_list(sub["DEPTH"], 2),
+                    "tvd": tvdss_clean_list,
+                    "tvdss": tvdss_clean_list,
+                    "zones": sub["ZONES"].fillna("ALL").astype(str).tolist(),
+                }
+
+                # Attach requested curve series cleanly
+                if "gr" in requested_curves:
+                    gr_col = _first_present(sub, ("GR", "GR_EDTC", "SGR", "GAMMA"))
+                    well_entry["gr"] = (
+                        _clean_float_list(sub[gr_col], 2)
+                        if gr_col
+                        else [None] * len(sub)
+                    )
+                if "vcoal" in requested_curves:
+                    well_entry["vcoal"] = (
+                        _clean_float_list(vcoal_series_full, 4)
+                        if vcoal_series_full is not None
+                        else [None] * len(sub)
+                    )
+                if "vclay" in requested_curves:
+                    vcl_col = _first_present(sub, ("VCLAY", "VSH", "VSHALE"))
+                    well_entry["vclay"] = (
+                        _clean_float_list(
+                            pd.to_numeric(sub[vcl_col], errors="coerce").clip(0.0, 1.0),
+                            4,
+                        )
+                        if vcl_col
+                        else [None] * len(sub)
+                    )
+                if "nphi" in requested_curves:
+                    nphi_col = _first_present(sub, ("NPHI", "TNPH", "NPOR", "NEU"))
+                    well_entry["nphi"] = (
+                        _clean_float_list(sub[nphi_col], 4)
+                        if nphi_col
+                        else [None] * len(sub)
+                    )
+                if "rhob" in requested_curves:
+                    rhob_col = _first_present(sub, ("RHOB", "RHOZ", "ZDEN", "DEN"))
+                    well_entry["rhob"] = (
+                        _clean_float_list(sub[rhob_col], 4)
+                        if rhob_col
+                        else [None] * len(sub)
+                    )
+                if "rt" in requested_curves:
+                    rt_col = _first_present(
+                        sub,
+                        tuple(
+                            Config.CANONICAL_CURVE_ALIASES.get(
+                                "RT",
+                                (
+                                    "RT",
+                                    "RD",
+                                    "RDEP",
+                                    "RDEEP",
+                                    "LLD",
+                                    "RILD",
+                                    "RESD",
+                                    "ILD",
+                                ),
+                            )
+                        ),
+                    )
+                    well_entry["rt"] = (
+                        _clean_float_list(sub[rt_col], 3)
+                        if rt_col
+                        else [None] * len(sub)
+                    )
+                if "badhole" in requested_curves:
+                    bh_c = _first_present(sub, ("BADHOLE_FLAG", "BADHOLE", "BH_FLAG"))
+                    well_entry["badhole"] = (
+                        [
+                            1 if (pd.notna(x) and float(x) > 0.5) else 0
+                            for x in pd.to_numeric(sub[bh_c], errors="coerce").tolist()
+                        ]
+                        if bh_c
+                        else [0] * len(sub)
+                    )
+                if "qaqc_raw" in requested_curves or "qaqc_norm" in requested_curves:
+                    norm_cand = f"{qaqc_target_curve}_NORM"
+                    ori_cand = f"{qaqc_target_curve}_ORI"
+                    raw_col = (
+                        ori_cand
+                        if ori_cand in sub.columns and sub[ori_cand].notna().any()
+                        else (
+                            qaqc_target_curve
+                            if qaqc_target_curve in sub.columns
+                            else None
+                        )
+                    )
+                    norm_col = (
+                        norm_cand
+                        if norm_cand in sub.columns and sub[norm_cand].notna().any()
+                        else None
+                    )
+                    well_entry["qaqc_curve"] = qaqc_target_curve
+                    well_entry["qaqc_raw"] = (
+                        _clean_float_list(sub[raw_col], 3)
+                        if raw_col
+                        else [None] * len(sub)
+                    )
+                    well_entry["qaqc_norm"] = (
+                        _clean_float_list(sub[norm_col], 3)
+                        if norm_col
+                        else [None] * len(sub)
+                    )
+                if need_phi:
+                    well_entry["phi"] = _clean_float_list(sub["PHI_BASIS"], 4)
+                    well_entry["phit"] = _clean_float_list(sub["PHIT"], 4)
+                if need_sw:
+                    well_entry["sw"] = _clean_float_list(sub["SW_BASIS"], 4)
+                    well_entry["swt"] = _clean_float_list(sub["SWT"], 4)
+                if need_shf:
+                    well_entry["shf"] = (
+                        _clean_float_list(sub["SHF"], 4)
+                        if "SHF" in sub.columns
+                        else [None] * len(sub)
+                    )
+                if need_bvo:
+                    well_entry["bvo"] = _clean_float_list(sub["BVO"], 4)
+                    well_entry["bvg"] = (
+                        _clean_float_list(sub["BVG"], 4)
+                        if "BVG" in sub.columns
+                        else [0.0] * len(sub)
+                    )
+                    well_entry["bvo_pure"] = (
+                        _clean_float_list(sub["BVO_PURE"], 4)
+                        if "BVO_PURE" in sub.columns
+                        else _clean_float_list(sub["BVO"], 4)
+                    )
+                    well_entry["bvoh"] = _clean_float_list(sub["BVOH"], 4)
+                if "perm" in requested_curves:
+                    p_col = _first_present(sub, ("PERM", "K"))
+                    well_entry["perm"] = (
+                        _clean_float_list(sub[p_col], 3) if p_col else [None] * len(sub)
+                    )
+                if "perm_trans" in requested_curves:
+                    pt_col = _first_present(sub, ("PERM_TRANS",))
+                    well_entry["perm_trans"] = (
+                        _clean_float_list(sub[pt_col], 3)
+                        if pt_col
+                        else [None] * len(sub)
+                    )
+                if "rock_flag" in requested_curves:
+                    rf_col = _first_present(
+                        sub, ("ROCK_FLAG", "DRT", "RT_PRED", "FACIES")
+                    )
+                    well_entry["rock_flag"] = (
+                        [
+                            int(round(float(x))) if pd.notna(x) else None
+                            for x in pd.to_numeric(
+                                sub[rf_col], errors="coerce"
+                            ).tolist()
+                        ]
+                        if rf_col
+                        else [None] * len(sub)
+                    )
+                if "net_res" in requested_curves:
+                    nr_col = _first_present(
+                        sub, ("RES_FLAG", "NET_RES", "NET_RESERVOIR")
+                    )
+                    well_entry["net_res"] = (
+                        [
+                            1 if (pd.notna(x) and float(x) > 0.5) else 0
+                            for x in pd.to_numeric(
+                                sub[nr_col], errors="coerce"
+                            ).tolist()
+                        ]
+                        if nr_col
+                        else [0] * len(sub)
+                    )
+                if "net_pay" in requested_curves:
+                    np_col = _first_present(sub, ("PAY_FLAG", "NET_PAY"))
+                    well_entry["net_pay"] = (
+                        [
+                            1 if (pd.notna(x) and float(x) > 0.5) else 0
+                            for x in pd.to_numeric(
+                                sub[np_col], errors="coerce"
+                            ).tolist()
+                        ]
+                        if np_col
+                        else [0] * len(sub)
+                    )
+                if "gas_flag" in requested_curves or need_bvo:
+                    well_entry["gas_flag"] = [
+                        int(x) if pd.notna(x) else 0 for x in sub["GAS_FLAG"].tolist()
+                    ]
+                if "oil_flag" in requested_curves or need_bvo:
+                    well_entry["oil_flag"] = [
+                        int(x) if pd.notna(x) else 0 for x in sub["OIL_FLAG"].tolist()
+                    ]
+                if "fluid_flag" in requested_curves:
+                    well_entry["fluid_flag"] = [
+                        int(x) if pd.notna(x) else -1
+                        for x in sub["FLUID_FLAG"].tolist()
                     ]
 
-                # Extract GR series
-                gr_col = next(
-                    (c for c in ("GR", "GR_EDTC", "SGR", "GAMMA") if c in sub.columns),
-                    None,
-                )
-                gr_series = (
-                    sub[gr_col]
-                    if gr_col
-                    else pd.Series([None] * len(sub), index=sub.index)
-                )
-
-                # Extract or derive VCOAL series
-                vcoal_col = next(
-                    (
-                        c
-                        for c in ("VCOAL", "V_COAL", "COAL", "VCOAL_FINAL")
-                        if c in sub.columns
-                    ),
-                    None,
-                )
-                if vcoal_col:
-                    vcoal_series = sub[vcoal_col]
-                else:
-                    rhob_col = next(
-                        (c for c in ("RHOB", "DEN", "RHOZ") if c in sub.columns), None
-                    )
-                    nphi_col = next(
-                        (c for c in ("NPHI", "NEU", "TNPH") if c in sub.columns), None
-                    )
-                    if rhob_col and nphi_col:
-                        r_vals = pd.to_numeric(sub[rhob_col], errors="coerce")
-                        n_vals = pd.to_numeric(sub[nphi_col], errors="coerce")
-                        coal_mask = (
-                            (r_vals < 2.05)
-                            & (n_vals > 0.35)
-                            & r_vals.notna()
-                            & n_vals.notna()
-                        )
-                        vcoal_series = coal_mask.astype(float)
-                    else:
-                        vcoal_series = pd.Series([0.0] * len(sub), index=sub.index)
-
-                tvdss_clean_list = _clean_float_list(sub["TVD"], 2)
-                date_info = _resolve_well_date_info(project_id, wn, proj)
-                wells_payload.append(
-                    {
-                        "well_name": wn,
-                        "spud_date": date_info["spud_date"],
-                        "log_date": date_info["log_date"],
-                        "well_date": date_info["well_date"],
-                        "well_date_source": date_info["well_date_source"],
-                        "well_date_iso": date_info["well_date_iso"],
-                        "min_tvd": round(w_min_tvd, 2),
-                        "max_tvd": round(w_max_tvd, 2),
-                        "top_reservoir_tvd": round(top_res_tvd, 2),
-                        "cum_hcpv": round(cum_hcpv, 3),
-                        "contacts": contact_items,
-                        "tops": top_items,
-                        "perforations": perf_items,
-                        "depths": _clean_float_list(sub["DEPTH"], 2),
-                        "tvd": tvdss_clean_list,
-                        "tvdss": tvdss_clean_list,
-                        "gr": _clean_float_list(gr_series, 2),
-                        "vcoal": _clean_float_list(vcoal_series, 4),
-                        "zones": sub["ZONES"].fillna("ALL").astype(str).tolist(),
-                        "phit": _clean_float_list(sub["PHIT"], 4),
-                        "swt": _clean_float_list(sub["SWT"], 4),
-                        "shf": _clean_float_list(sub["SHF"], 4)
-                        if "SHF" in sub.columns
-                        else [None] * len(sub),
-                        "bvo": _clean_float_list(sub["BVO"], 4),
-                        "bvg": _clean_float_list(sub["BVG"], 4)
-                        if "BVG" in sub.columns
-                        else [0.0] * len(sub),
-                        "bvo_pure": _clean_float_list(sub["BVO_PURE"], 4)
-                        if "BVO_PURE" in sub.columns
-                        else _clean_float_list(sub["BVO"], 4),
-                        "bvoh": _clean_float_list(sub["BVOH"], 4),
-                        "gas_flag": [
-                            int(x) if pd.notna(x) else 0
-                            for x in sub["GAS_FLAG"].tolist()
-                        ]
-                        if "GAS_FLAG" in sub.columns
-                        else [0] * len(sub),
-                        "oil_flag": [
-                            int(x) if pd.notna(x) else 0
-                            for x in sub["OIL_FLAG"].tolist()
-                        ]
-                        if "OIL_FLAG" in sub.columns
-                        else [0] * len(sub),
-                        "fluid_flag": [
-                            int(x) if pd.notna(x) else -1
-                            for x in sub["FLUID_FLAG"].tolist()
-                        ],
-                    }
-                )
+                wells_payload.append(well_entry)
 
         return _sanitize_for_json(
             {
                 "project_id": project_id,
+                "preset": preset_key,
+                "basis": eff_basis,
+                "phi_curve": phi_col_name,
+                "sw_curve": sw_col_name,
+                "min_md": round(global_min_md, 2)
+                if math.isfinite(global_min_md)
+                else 0.0,
+                "max_md": round(global_max_md, 2)
+                if math.isfinite(global_max_md)
+                else 1000.0,
                 "min_tvd": round(global_min_tvd, 2)
                 if math.isfinite(global_min_tvd)
                 else 0.0,
@@ -18643,13 +24154,15 @@ def workspace_stick_plot(
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(
-            status_code=500, detail=f"Stick plot computation failed: {e}"
+            status_code=500, detail=f"Well section computation failed: {e}"
         ) from e
 
 
 class WorkspaceOptimizeFwlRequest(BaseModel):
     well_names: Optional[List[str]] = Field(None)
     zones: Optional[List[str]] = Field(None)
+    fault_blocks: Optional[List[str]] = Field(None)
+    pressure_systems: Optional[List[str]] = Field(None)
     model: str = Field("leverett_j")
     shm_params: Optional[Dict[str, Any]] = Field(None)
     ift: float = Field(30.0)
@@ -18677,6 +24190,26 @@ class WorkspaceOptimizeFwlRequest(BaseModel):
     mdt_weight: Optional[float] = Field(None)
     solve_per_well: bool = Field(True)
     solve_per_zone: bool = Field(True)
+    zone_groups: Optional[List[ShfZoneGroupSpec]] = Field(
+        None,
+        description="Optional hydraulic zone groups sharing one FWL and fluid column",
+    )
+    fluid_system_by_zone: Optional[Dict[str, str]] = Field(
+        None,
+        description="Optional per-zone/system fluid regime overrides ('auto', 'oil', 'gas', 'gas_oil_water')",
+    )
+    goc: Optional[float] = Field(
+        None,
+        description="Optional global Gas-Oil Contact depth (m TVDSS) for 3-phase systems",
+    )
+    goc_by_zone: Optional[Dict[str, float]] = Field(
+        None,
+        description="Optional per-zone/system Gas-Oil Contact depth mapping (m TVDSS)",
+    )
+    mdt_priors_by_zone: Optional[Dict[str, Dict[str, float]]] = Field(
+        None,
+        description="Optional per-zone/system MDT/FPT priors mapping to {'fwl': p50_m, 'tolerance': half_band_m}",
+    )
     pay_weighted: bool = Field(True)
     optimize_shm_params: bool = Field(False)
     pseudo_j_pair: Optional[str] = Field(
@@ -18976,15 +24509,30 @@ def _evaluate_hc_qc_assertions(
     hc_mask = (hf >= 0.5) & nr.notna() & rr.notna() & nh.notna() & rh.notna()
     nhc = int(hc_mask.sum())
     if nhc > 0:
-        mean_dr = float((rh[hc_mask] - rr[hc_mask]).mean())
-        mean_dn = float((nh[hc_mask] - nr[hc_mask]).mean())
-        status = "pass" if (mean_dr >= -0.001 and mean_dn >= -0.001) else "warn"
+        dr_hc = rh[hc_mask] - rr[hc_mask]
+        dn_hc = nh[hc_mask] - nr[hc_mask]
+        mean_dr = float(dr_hc.mean())
+        mean_dn = float(dn_hc.mean())
+        shifted_n = int(((dr_hc.abs() > 1e-4) | (dn_hc.abs() > 1e-4)).sum())
+        if shifted_n == 0:
+            status = "warn"
+            detail = (
+                f"0/{nhc} flagged samples shifted (Mean ΔRHOB = {mean_dr:+.4f} g/cc, "
+                f"ΔNPHI = {mean_dn:+.4f} v/v) — check TVD coverage, correction angle, "
+                "or fluid phase."
+            )
+        else:
+            status = "pass" if (mean_dr >= -0.001 and mean_dn >= -0.001) else "warn"
+            detail = (
+                f"Mean ΔRHOB = {mean_dr:+.4f} g/cc, ΔNPHI = {mean_dn:+.4f} v/v "
+                f"over {nhc} flagged samples ({shifted_n} shifted)."
+            )
         assertions.append(
             {
                 "id": "hc_shift_direction",
                 "label": "HC-zone shift direction (NPHI & RHOB restoration)",
                 "status": status,
-                "detail": f"Mean ΔRHOB = {mean_dr:+.4f} g/cc, ΔNPHI = {mean_dn:+.4f} v/v over {nhc} flagged samples.",
+                "detail": detail,
             }
         )
     else:
@@ -19182,8 +24730,17 @@ def _run_env_corrections(
     )
 
     vendor_detected = detect_vendor_corrected_curves(cfg)
+    fsal_curve: Optional[np.ndarray] = None
+    fluid_salinity_meta: Optional[Dict[str, Any]] = None
+    if getattr(req, "use_fluid_systems", True):
+        fs_rows = load_fluid_system_rows(project_id, df_env_in)
+        fs_sal = fs_rows.array("formation_water_salinity_ppm")
+        if np.isfinite(fs_sal).any():
+            fsal_curve = fs_sal
+            fluid_salinity_meta = fs_rows.summary("formation_water_salinity_ppm")
     corr_df = apply_environmental_corrections(
         df_env_in,
+        formation_salinity_curve=fsal_curve,
         bitsize_default=eff_bs_default,
         rho_mudcake=req.rho_mudcake,
         depth_unit=depth_unit,
@@ -19275,6 +24832,9 @@ def _run_env_corrections(
             "formation_salinity_ppm": env.formation_salinity_ppm,
             "mud_program_sections": len(env.mud_program),
         },
+        "fluid_systems_applied": (
+            {"formation_salinity": fluid_salinity_meta} if fluid_salinity_meta else None
+        ),
     }
     return corr_df, out_cols, meta
 
@@ -19550,6 +25110,8 @@ def workspace_stratigraphic_normalization(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No log data available across selected project wells.")
@@ -19616,6 +25178,8 @@ def workspace_multi_well_distributions(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No well data available for the selected filters.")
@@ -19703,6 +25267,44 @@ def workspace_multi_well_distributions(
             group_cols = ["ZONES"]
         elif group_mode == "well_zone":
             group_cols = ["WELL_NAME", "ZONES"]
+        elif group_mode in ("fault_block", "block"):
+            if "FAULT_BLOCK" not in combined.columns:
+                combined["FAULT_BLOCK"] = "Unassigned"
+            else:
+                combined["FAULT_BLOCK"] = (
+                    combined["FAULT_BLOCK"]
+                    .fillna("Unassigned")
+                    .replace("", "Unassigned")
+                )
+            group_cols = ["FAULT_BLOCK"]
+        elif group_mode in ("pressure_system", "system"):
+            if "PRESSURE_SYSTEM" not in combined.columns:
+                combined["PRESSURE_SYSTEM"] = "Unassigned"
+            else:
+                combined["PRESSURE_SYSTEM"] = (
+                    combined["PRESSURE_SYSTEM"]
+                    .fillna("Unassigned")
+                    .replace("", "Unassigned")
+                )
+            group_cols = ["PRESSURE_SYSTEM"]
+        elif group_mode in ("block_system", "compartment"):
+            if "FAULT_BLOCK" not in combined.columns:
+                combined["FAULT_BLOCK"] = "Unassigned"
+            else:
+                combined["FAULT_BLOCK"] = (
+                    combined["FAULT_BLOCK"]
+                    .fillna("Unassigned")
+                    .replace("", "Unassigned")
+                )
+            if "PRESSURE_SYSTEM" not in combined.columns:
+                combined["PRESSURE_SYSTEM"] = "Unassigned"
+            else:
+                combined["PRESSURE_SYSTEM"] = (
+                    combined["PRESSURE_SYSTEM"]
+                    .fillna("Unassigned")
+                    .replace("", "Unassigned")
+                )
+            group_cols = ["FAULT_BLOCK", "PRESSURE_SYSTEM"]
         else:
             group_cols = ["WELL_NAME"]
 
@@ -19719,12 +25321,21 @@ def workspace_multi_well_distributions(
         for grp_key, grp_df in combined.groupby(group_cols, sort=False, dropna=False):
             if not isinstance(grp_key, tuple):
                 grp_key = (grp_key,)
-            well_label = str(grp_key[0]) if group_mode != "zone" else "ALL_WELLS"
-            zone_label = (
-                str(grp_key[0])
-                if group_mode == "zone"
-                else (str(grp_key[1]) if len(grp_key) > 1 else "ALL")
-            )
+            if group_mode == "zone":
+                well_label = "ALL_WELLS"
+                zone_label = str(grp_key[0])
+            elif group_mode in ("fault_block", "block"):
+                well_label = str(grp_key[0])
+                zone_label = "ALL"
+            elif group_mode in ("pressure_system", "system"):
+                well_label = "ALL_WELLS"
+                zone_label = str(grp_key[0])
+            elif group_mode in ("block_system", "compartment"):
+                well_label = str(grp_key[0])
+                zone_label = str(grp_key[1]) if len(grp_key) > 1 else "ALL"
+            else:
+                well_label = str(grp_key[0])
+                zone_label = str(grp_key[1]) if len(grp_key) > 1 else "ALL"
 
             total_n = len(grp_df)
             bh_n = int(grp_df["_BADHOLE_INT"].sum())
@@ -19988,6 +25599,8 @@ def workspace_multi_well_badhole_flagging(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No wells available for batch badhole flagging.")
@@ -20093,6 +25706,8 @@ def workspace_multi_well_environmental_corrections(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No wells available for batch environmental corrections.")
@@ -20162,6 +25777,8 @@ def workspace_multi_well_conditioning(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not dfs:
             raise ValueError("No wells available for batch conditioning.")
@@ -20606,7 +26223,12 @@ def workspace_optimize_fwl(
 
         dfs = []
         skipped_no_tvd_wells: List[str] = []
-        for wdf in _load_multi_well_dfs(project_id, well_names=well_names):
+        for wdf in _load_multi_well_dfs(
+            project_id,
+            well_names=well_names,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
+        ):
             wn = str(wdf["WELL_NAME"].iloc[0])
             wdf = wdf.copy()
             tvd_col = next(
@@ -20641,7 +26263,9 @@ def workspace_optimize_fwl(
             if len(wdf) < 2:
                 skipped_no_tvd_wells.append(wn)
                 continue
-            opt_pair = str(getattr(req, "pseudo_j_pair", None) or "").strip().lower()
+            opt_pair = _resolve_project_basis_contract(
+                project_id, getattr(req, "pseudo_j_pair", None)
+            ).pseudo_j_pair
             if (
                 opt_pair == "phie_swe"
                 and "PHIE" in wdf.columns
@@ -20724,6 +26348,11 @@ def workspace_optimize_fwl(
             if req.mdt_weight is not None
             else float(req.mdt_penalty_weight)
         )
+        zone_groups_payload = (
+            [g.model_dump(exclude_none=True) for g in req.zone_groups]
+            if req.zone_groups
+            else None
+        )
         res = optimize_fwl(
             df=combined,
             depth_col="TVD",
@@ -20748,6 +26377,11 @@ def workspace_optimize_fwl(
             solve_per_zone=req.solve_per_zone,
             pay_weighted=req.pay_weighted,
             zone_col="ZONES",
+            zone_groups=zone_groups_payload,
+            fluid_system_by_zone=req.fluid_system_by_zone,
+            goc=req.goc,
+            goc_by_zone=req.goc_by_zone,
+            mdt_priors_by_zone=req.mdt_priors_by_zone,
             optimize_shm_params=req.optimize_shm_params,
             unit=req.unit,
         )
@@ -20802,6 +26436,7 @@ def workspace_optimize_fwl(
             "project_id": project_id,
             "fwl": round(float(res["fwl"]), 2),
             "fwl_by_zone": res.get("fwl_by_zone", {}),
+            "fwl_by_group": res.get("fwl_by_group", {}),
             "owc": round(float(res["owc"]), 2),
             "ttz": round(float(res["ttz"]), 2),
             "capillary_entry_height": round(float(res["capillary_entry_height"]), 2),
@@ -20818,6 +26453,8 @@ def workspace_optimize_fwl(
             "well_metrics": dataframe_to_records(res["well_metrics"].round(4)),
             "zone_metrics": zone_metrics_records,
             "grid_profile": dataframe_to_records(res["grid_profile"].round(4)),
+            "system_grid_profiles": res.get("system_grid_profiles", {}),
+            "system_well_metrics": res.get("system_well_metrics", {}),
             "fluid_contacts": contacts_records,
             "saved": req.save,
             "saved_wells": saved_wells,
@@ -20863,6 +26500,28 @@ class WorkspaceExtractContactsRequest(BaseModel):
     fwl_by_zone: Optional[Dict[str, float]] = Field(
         None, description="Per-zone Free Water Level mapping"
     )
+    zone_groups: Optional[List[ShfZoneGroupSpec]] = Field(
+        None,
+        description="Optional hydraulic zone groups so contacts are extracted & saved per communicating system",
+    )
+    fluid_system_by_zone: Optional[Dict[str, str]] = Field(
+        None,
+        description="Optional per-zone/system fluid regime overrides ('auto', 'oil', 'gas', 'gas_oil_water')",
+    )
+    goc: Optional[float] = Field(
+        None, description="Optional global Gas-Oil Contact TVDSS (m)"
+    )
+    goc_by_zone: Optional[Dict[str, float]] = Field(
+        None, description="Optional per-zone/system Gas-Oil Contact mapping (m TVDSS)"
+    )
+    preserve_non_shf_contacts: bool = Field(
+        True,
+        description="When clean_slate is enabled, preserve FPT/MDT/Pressure/Manual contacts instead of deleting them",
+    )
+    selected_systems: Optional[List[str]] = Field(
+        None,
+        description="Optional subset of extracted system/zone names to commit",
+    )
 
 
 @router.post(
@@ -20884,14 +26543,22 @@ def workspace_extract_and_save_contacts(
         if req.zones and "ZONES" in comb.columns:
             comb = comb[comb["ZONES"].isin(req.zones)]
 
-        fwl_dict: Dict[str, float] = {}
-        if req.fwl_by_zone:
-            fwl_dict.update(
-                {str(k): float(v) for k, v in req.fwl_by_zone.items() if v is not None}
-            )
+        fwl_dict, fluid_zone_map_ext, goc_dict_ext = _expand_shf_zone_group_maps(
+            req.fwl_by_zone,
+            req.fluid_system_by_zone,
+            req.zone_groups,
+            req.goc_by_zone,
+        )
         if req.fwl is not None:
             fwl_dict["default"] = float(req.fwl)
+        if req.goc is not None and math.isfinite(float(req.goc)):
+            goc_dict_ext["default"] = float(req.goc)
 
+        zone_groups_ext = (
+            [g.model_dump(exclude_none=True) for g in req.zone_groups]
+            if req.zone_groups
+            else None
+        )
         contacts_df = extract_fluid_contacts_and_limits(
             df=comb,
             sw_pay_cutoff=req.sw_pay_cutoff,
@@ -20902,7 +26569,28 @@ def workspace_extract_and_save_contacts(
             require_pay=req.require_pay,
             fluid_system=req.fluid_system or "auto",
             fwl_dict=fwl_dict or None,
+            goc_dict=goc_dict_ext or None,
+            zone_groups=zone_groups_ext,
+            fluid_system_by_zone=fluid_zone_map_ext or None,
         )
+
+        if (
+            req.selected_systems
+            and not contacts_df.empty
+            and "zone" in contacts_df.columns
+        ):
+            sel_sys_up = {
+                str(s).strip().upper() for s in req.selected_systems if str(s).strip()
+            }
+            if sel_sys_up:
+                contacts_df = contacts_df[
+                    contacts_df["zone"]
+                    .fillna("")
+                    .astype(str)
+                    .str.strip()
+                    .str.upper()
+                    .isin(sel_sys_up)
+                ]
 
         saved_count = 0
         if req.save:
@@ -20913,6 +26601,26 @@ def workspace_extract_and_save_contacts(
                     if req.zones
                     else None
                 )
+                if zones_purview and req.zone_groups:
+                    purview_up = {z.upper() for z in zones_purview}
+                    for grp in req.zone_groups:
+                        gname = str(grp.name or "").strip()
+                        if gname and any(
+                            str(mz).strip().upper() in purview_up
+                            for mz in (grp.zones or [])
+                        ):
+                            if gname not in zones_purview:
+                                zones_purview.append(gname)
+                if req.selected_systems:
+                    zones_purview = [
+                        str(s).strip() for s in req.selected_systems if str(s).strip()
+                    ]
+
+                preserve_tokens = (
+                    ["FPT", "MDT", "RFT", "Pressure", "Manual"]
+                    if (req.preserve_non_shf_contacts and not req.replace)
+                    else None
+                )
 
                 # Clean slate for target wells in the zones under purview
                 if req.clean_slate or req.replace:
@@ -20920,9 +26628,14 @@ def workspace_extract_and_save_contacts(
                         try:
                             w = proj.get_well(str(wn))
                             if req.replace or not zones_purview:
-                                w.delete_fluid_contacts()
+                                w.delete_fluid_contacts(
+                                    exclude_source_substrings=preserve_tokens
+                                )
                             else:
-                                w.delete_fluid_contacts(zones=zones_purview)
+                                w.delete_fluid_contacts(
+                                    zones=zones_purview,
+                                    exclude_source_substrings=preserve_tokens,
+                                )
                         except Exception:
                             continue
 
@@ -20930,11 +26643,61 @@ def workspace_extract_and_save_contacts(
                     for wn, grp in contacts_df.groupby("well_name"):
                         try:
                             w = proj.get_well(str(wn))
+                            c_recs = grp.to_dict(orient="records")
+                            try:
+                                w_tops = w.get_formation_tops()
+                            except Exception:
+                                w_tops = pd.DataFrame()
+                            if (
+                                isinstance(w_tops, pd.DataFrame)
+                                and not w_tops.empty
+                                and "fault_block" in w_tops.columns
+                            ):
+                                tops_sorted = w_tops.dropna(
+                                    subset=["depth"]
+                                ).sort_values("depth")
+                                fb_by_zone = {}
+                                for _, tr in tops_sorted.iterrows():
+                                    tn = str(tr.get("name") or "").strip().upper()
+                                    tfb = (
+                                        str(tr.get("fault_block")).strip()
+                                        if pd.notna(tr.get("fault_block"))
+                                        and str(tr.get("fault_block")).strip()
+                                        else None
+                                    )
+                                    if tn and tfb and tn not in fb_by_zone:
+                                        fb_by_zone[tn] = tfb
+                                for rec in c_recs:
+                                    if rec.get("fault_block"):
+                                        continue
+                                    fb_match = None
+                                    z_tag = str(rec.get("zone") or "").strip().upper()
+                                    if z_tag and z_tag in fb_by_zone:
+                                        fb_match = fb_by_zone[z_tag]
+                                    elif rec.get("depth") is not None:
+                                        try:
+                                            cd = float(rec["depth"])
+                                            above = tops_sorted[
+                                                tops_sorted["depth"] <= cd + 1e-6
+                                            ]
+                                            if not above.empty:
+                                                raw_fb = above.iloc[-1].get(
+                                                    "fault_block"
+                                                )
+                                                if (
+                                                    pd.notna(raw_fb)
+                                                    and str(raw_fb).strip()
+                                                ):
+                                                    fb_match = str(raw_fb).strip()
+                                        except Exception:
+                                            pass
+                                    if fb_match:
+                                        rec["fault_block"] = fb_match
                             w.add_fluid_contacts(
-                                grp.to_dict(orient="records"),
+                                c_recs,
                                 replace=False,
                             )
-                            saved_count += len(grp)
+                            saved_count += len(c_recs)
                         except Exception:
                             continue
 
@@ -21696,6 +27459,28 @@ def _load_project_module_params(project_id: int) -> Tuple[Dict[str, Any], bool]:
         except Exception:
             pass
     return dict(_ephemeral_project_module_params.get(project_id) or {}), False
+
+
+@router.get(
+    "/core_exclusions",
+    summary="Get project-level manual core-point exclusions",
+)
+async def workspace_get_core_exclusions(project_id: int) -> Dict[str, Any]:
+    from .rock_typing import get_core_exclusions
+
+    return await get_core_exclusions(project_id)
+
+
+@router.put(
+    "/core_exclusions",
+    summary="Replace project-level manual core-point exclusions",
+)
+async def workspace_put_core_exclusions(
+    project_id: int, payload: Dict[str, Any]
+) -> Dict[str, Any]:
+    from .rock_typing import put_core_exclusions
+
+    return await put_core_exclusions(project_id, payload)
 
 
 @router.get(
@@ -22625,14 +28410,34 @@ def workspace_save_multi_well_computed_curves(
 
         full_df = pd.DataFrame(cols).dropna(subset=["WELL_NAME", "DEPTH"])
         saved_wells = 0
+        is_perm_transform_mod = (
+            str(req.module or "").strip().lower() == "perm-transform"
+        )
         for wn, group_df in full_df.groupby("WELL_NAME", sort=False):
-            well_df = group_df.drop(columns=["WELL_NAME"]).dropna(
-                how="all", subset=saved_curve_names
-            )
+            well_df = group_df.drop(columns=["WELL_NAME"]).reset_index(drop=True)
+            if is_perm_transform_mod:
+                base_df = _get_merged_dataframe_sync(project_id, str(wn))
+                if not base_df.empty and "DEPTH" in base_df.columns:
+                    full_grid = pd.DataFrame(
+                        {"DEPTH": pd.to_numeric(base_df["DEPTH"], errors="coerce")}
+                    ).dropna(subset=["DEPTH"])
+                    if not full_grid.empty:
+                        full_grid["_DK"] = full_grid["DEPTH"].round(4)
+                        upd_g = well_df.copy()
+                        upd_g["_DK"] = pd.to_numeric(
+                            upd_g["DEPTH"], errors="coerce"
+                        ).round(4)
+                        upd_g = upd_g.dropna(subset=["_DK"]).drop_duplicates(
+                            subset=["_DK"], keep="last"
+                        )
+                        merged_g = full_grid.merge(
+                            upd_g.drop(columns=["DEPTH"], errors="ignore"),
+                            on="_DK",
+                            how="left",
+                        ).drop(columns=["_DK"], errors="ignore")
+                        well_df = merged_g.reset_index(drop=True)
             if not well_df.empty:
-                _save_curves_to_well(
-                    project_id, str(wn), well_df.reset_index(drop=True)
-                )
+                _save_curves_to_well(project_id, str(wn), well_df, clear_nulls=True)
                 saved_wells += 1
 
         return {
@@ -22695,6 +28500,14 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "SHC_INV",
         "RHOB_DEN_CORR",
         "DEN_CORR_FLAG",
+        "NPHI_NEU_CORR",
+        "NEU_CORR_FLAG",
+        "DTC_CORR",
+        "DTC_SYN",
+        "DTC_CORR_FLAG",
+        "DTS_CORR",
+        "DTS_SYN",
+        "DTS_CORR_FLAG",
         "CALI_FLAG",
         "DRHO_FLAG",
         "RUGOSITY_FLAG",
@@ -22827,9 +28640,16 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "SW_SIMANDOUX",
         "SW_INDONESIAN",
         "SW_DUAL_WATER",
+        "SXOT",
+        "SXOE",
+        "SXO_TIER",
+        "CBW",
+        "BVWE",
         "BVW",
         "BVH",
         "BVHC",
+        "BVH_RES",
+        "BVH_MOV",
         "TEMP_GRAD",
         "RW",
         "B",
@@ -23279,6 +29099,14 @@ class WorkspaceSwirrFitRequest(BaseModel):
         "Each value is a dict with optional ift_lab and theta_lab keys.",
     )
     fluidLabOverrides: Optional[Dict[str, Dict[str, float]]] = Field(None)
+    methods: Optional[List[str]] = Field(
+        None,
+        description="Restrict plugs to these test methods: micp, porous_plate, centrifuge, other. Empty = all.",
+    )
+    cycles: Optional[List[str]] = Field(
+        None,
+        description="Restrict Pc points to these cycles: drainage, imbibition. Empty = all.",
+    )
     rules: Optional[Dict[str, Dict[str, Any]]] = Field(None)
     auto_fit: bool = Field(True)
     drt_method: str = Field("fzi")
@@ -23290,7 +29118,7 @@ class WorkspaceSwirrFitRequest(BaseModel):
 class WorkspaceSwirrApplyRequest(BaseModel):
     well_names: Optional[List[str]] = Field(None)
     config: Dict[str, Any] = Field(default_factory=dict)
-    phie_col: str = Field("PHIT")
+    phie_col: Optional[str] = Field(None)
     perm_col: str = Field("PERM_TRANS")
     rt_col: str = Field("ROCK_FLAG")
     drt_method: str = Field("fzi")
@@ -23357,6 +29185,9 @@ def _extract_project_scal_plugs_for_swirr(
     plug_rt_overrides: Optional[Dict[str, int]] = None,
     plug_fluid_overrides: Optional[Dict[str, str]] = None,
     fluid_lab_overrides: Optional[Dict[str, Dict[str, float]]] = None,
+    methods: Optional[List[str]] = None,
+    cycles: Optional[List[str]] = None,
+    group_counts_out: Optional[Dict[str, Dict[str, int]]] = None,
 ) -> List[Dict[str, Any]]:
     """Extract plug-level SCAL drainage curves and matched CPORE/CPERM/ROCK_FLAG across project wells."""
     cutoffs_list = sorted(float(c) for c in (cutoffs or [0.5, 1.2, 2.5, 5.0]))
@@ -23430,6 +29261,12 @@ def _extract_project_scal_plugs_for_swirr(
     )
     min_d_filter = float(min_depth) if min_depth is not None else None
     max_d_filter = float(max_depth) if max_depth is not None else None
+    methods_filter = _normalize_scal_choice_set(
+        methods, _normalize_scal_method, SCAL_METHOD_KEYS
+    )
+    cycles_filter = _normalize_scal_choice_set(
+        cycles, _normalize_scal_cycle, SCAL_CYCLE_KEYS
+    )
 
     plug_records: List[Dict[str, Any]] = []
     with get_db() as session:
@@ -23719,31 +29556,16 @@ def _extract_project_scal_plugs_for_swirr(
                 )
                 if not pc_col or not sw_col:
                     continue
-                sub_pc = pc_df[[pc_col, sw_col]].dropna()
+                col_map = {str(c).strip().upper(): c for c in pc_df.columns}
+                cycle_col = col_map.get("CYCLE")
+                sub_cols = [pc_col, sw_col] + ([cycle_col] if cycle_col else [])
+                sub_pc = pc_df[sub_cols].dropna(subset=[pc_col, sw_col])
                 if sub_pc.empty:
                     continue
-                pc_vals = pd.to_numeric(sub_pc[pc_col], errors="coerce").to_numpy(
-                    dtype=float
-                )
-                sw_vals = pd.to_numeric(sub_pc[sw_col], errors="coerce").to_numpy(
-                    dtype=float
-                )
-                valid_pc_mask = (
-                    np.isfinite(pc_vals)
-                    & np.isfinite(sw_vals)
-                    & (pc_vals > 0)
-                    & (sw_vals > 0)
-                )
-                pc_vals = pc_vals[valid_pc_mask]
-                sw_vals = sw_vals[valid_pc_mask]
-                if len(pc_vals) < 1:
-                    continue
-                if np.nanmax(sw_vals) > 1.5:
-                    sw_vals = sw_vals / 100.0
-                sw_vals = np.clip(sw_vals, 0.01, 1.0)
-                # Detect experiment type from core sample pc table
+
+                # Detect experiment type / test method before any group filtering so
+                # the pre-filter counts reported to the UI are complete.
                 exp_type = "porous_plate"
-                col_map = {str(c).strip().upper(): c for c in pc_df.columns}
                 for tc in ("TYPE", "EXPERIMENT_TYPE", "METHOD", "TEST_TYPE"):
                     if tc in col_map:
                         vals = pc_df[col_map[tc]].dropna().astype(str).tolist()
@@ -23758,6 +29580,58 @@ def _extract_project_scal_plugs_for_swirr(
                     )
                     if s_meth and str(s_meth).strip():
                         exp_type = str(s_meth).strip().lower()
+                raw_max_pc = float(
+                    np.nanmax(
+                        pd.to_numeric(sub_pc[pc_col], errors="coerce").to_numpy(
+                            dtype=float
+                        )
+                    )
+                )
+                plug_method = _normalize_scal_method(exp_type)
+                if plug_method == "other" and raw_max_pc > 1000.0:
+                    # Untyped curves reaching >1000 psi are almost always mercury injection
+                    plug_method = "micp"
+
+                # Per-point cycle labels. Plugs and points are never dropped by the
+                # method/cycle group filter: every plug is returned with `in_group` and a
+                # point-aligned `cycle_curve`, so the UI always holds the full dataset and
+                # point ids (index-based) stay stable when the filter changes.
+                cyc_all = (
+                    sub_pc[cycle_col].map(_normalize_scal_cycle).to_numpy(dtype=object)
+                    if cycle_col
+                    else np.full(len(sub_pc), "drainage", dtype=object)
+                )
+                pc_vals = pd.to_numeric(sub_pc[pc_col], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                sw_vals = pd.to_numeric(sub_pc[sw_col], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                valid_pc_mask = (
+                    np.isfinite(pc_vals)
+                    & np.isfinite(sw_vals)
+                    & (pc_vals > 0)
+                    & (sw_vals > 0)
+                )
+                pc_vals = pc_vals[valid_pc_mask]
+                sw_vals = sw_vals[valid_pc_mask]
+                cyc_vals = cyc_all[valid_pc_mask]
+                if len(pc_vals) < 1:
+                    continue
+                present_cycles = sorted({str(c) for c in cyc_vals})
+                plug_cycle = present_cycles[0] if len(present_cycles) == 1 else "mixed"
+                in_group = methods_filter is None or plug_method in methods_filter
+                if in_group and cycles_filter is not None:
+                    in_group = any(c in cycles_filter for c in present_cycles)
+                if group_counts_out is not None:
+                    m_counts = group_counts_out.setdefault("methods", {})
+                    m_counts[plug_method] = m_counts.get(plug_method, 0) + 1
+                    c_counts = group_counts_out.setdefault("cycles", {})
+                    for cyc in present_cycles:
+                        c_counts[cyc] = c_counts.get(cyc, 0) + 1
+                if np.nanmax(sw_vals) > 1.5:
+                    sw_vals = sw_vals / 100.0
+                sw_vals = np.clip(sw_vals, 0.01, 1.0)
 
                 # Resolve per-plug lab fluid system and compute both lab and reservoir Pc curves
                 plug_id_norm = f"{wn}::{sname}"
@@ -23785,6 +29659,7 @@ def _extract_project_scal_plugs_for_swirr(
                 pc_lab_sorted = [round(float(x), 4) for x in pc_lab_vals[order]]
                 pc_res_sorted = [round(float(x), 4) for x in pc_res_vals[order]]
                 sw_sorted = [round(float(x), 4) for x in sw_vals[order]]
+                cycle_sorted = [str(c) for c in cyc_vals[order]]
 
                 auto_rt_val = int(rf_val)
                 eff_rt_val = int(
@@ -23803,6 +29678,10 @@ def _extract_project_scal_plugs_for_swirr(
                         "cpore": round(float(cpore), 4),
                         "cperm": round(float(cperm), 4),
                         "experiment_type": exp_type,
+                        "method": plug_method,
+                        "cycle": plug_cycle,
+                        "cycle_curve": cycle_sorted,
+                        "in_group": bool(in_group),
                         "fluid_system": fluid_sys,
                         "ift_lab": round(float(ift_lab), 2),
                         "theta_lab": round(float(theta_lab), 2),
@@ -24013,6 +29892,7 @@ def workspace_swirr_fit(
         cutoffs_list = sorted(
             float(c) for c in (req.cutoffs or [0.5, 1.2, 2.5, 5.0]) if c is not None
         )
+        group_counts: Dict[str, Dict[str, int]] = {"methods": {}, "cycles": {}}
         raw_plugs = _extract_project_scal_plugs_for_swirr(
             project_id,
             well_names=req.well_names,
@@ -24027,12 +29907,27 @@ def workspace_swirr_fit(
             plug_rt_overrides=norm_rt_ov,
             plug_fluid_overrides=norm_fl_ov,
             fluid_lab_overrides=norm_lab_ov or None,
+            methods=req.methods,
+            cycles=req.cycles,
+            group_counts_out=group_counts,
         )
 
         plug_rows: List[Dict[str, Any]] = []
+        cycles_sel = _normalize_scal_choice_set(
+            req.cycles, _normalize_scal_cycle, SCAL_CYCLE_KEYS
+        )
         for p in raw_plugs:
-            pc_arr = np.asarray(p["pc_curve"], dtype=float)
-            sw_arr = np.asarray(p["sw_curve"], dtype=float)
+            pc_full = np.asarray(p["pc_curve"], dtype=float)
+            sw_full = np.asarray(p["sw_curve"], dtype=float)
+            cyc_curve = p.get("cycle_curve") or ["drainage"] * len(pc_full)
+            pt_mask = np.ones(len(pc_full), dtype=bool)
+            if cycles_sel is not None and len(cyc_curve) == len(pc_full):
+                pt_mask = np.array([c in cycles_sel for c in cyc_curve], dtype=bool)
+            in_group = bool(p.get("in_group", True)) and bool(pt_mask.any())
+            # Extract Swirr from the in-cycle points only (all points if none match, so
+            # out-of-group plugs still get display values).
+            pc_arr = pc_full[pt_mask] if pt_mask.any() else pc_full
+            sw_arr = sw_full[pt_mask] if pt_mask.any() else sw_full
             ext_swirr, valid_pc, max_pc, sw_at_max = _extract_plug_swirr_at_ref_pc(
                 pc_arr, sw_arr, extraction_mode, ref_pc
             )
@@ -24044,11 +29939,36 @@ def workspace_swirr_fit(
             fzi_um = rqi_um / max(1e-6, phiz)
             pid = str(p["plug_id"])
             is_excl = pid in excluded_set or pid.replace("::", ":", 1) in excluded_set
-            is_incl = bool(valid_pc and not is_excl)
+            is_incl = bool(valid_pc and not is_excl and in_group)
+
+            method = p.get("method") or _normalize_scal_method(p.get("experiment_type"))
+            fluid_sys_p = str(p.get("fluid_system") or "")
+            qc_flags: List[str] = []
+            if (method == "micp") != (fluid_sys_p == "micp") and method != "other":
+                qc_flags.append("fluid_mismatch")
+            if not valid_pc:
+                qc_flags.append("max_pc_below_ref")
+            n_pts = len(pc_arr)
+            if method == "porous_plate" and n_pts >= 3:
+                # Hint only: Sw still dropping at the last pressure step suggests the plate
+                # was not left to equilibrium.
+                if float(sw_arr[-2] - sw_arr[-1]) > 0.03:
+                    qc_flags.append("no_equilibrium_end")
+            if method == "centrifuge" and n_pts < 5:
+                qc_flags.append("few_speeds")
+            if method == "micp" and n_pts >= 3 and float(sw_arr[0]) < 0.85:
+                # Hint only: first intrusion point already well below 1.0 suggests
+                # surface conformance / closure was not corrected.
+                qc_flags.append("no_closure_correction")
 
             plug_rows.append(
                 {
                     **p,
+                    "method": method,
+                    "cycle": p.get("cycle") or "drainage",
+                    "cycle_curve": list(cyc_curve),
+                    "in_group": in_group,
+                    "qc_flags": qc_flags,
                     "rqi_ratio": round(rqi_ratio, 4),
                     "rqi": round(rqi_um, 4),
                     "fzi": round(fzi_um, 3),
@@ -24064,8 +29984,10 @@ def workspace_swirr_fit(
         # Fit global and per-RT rules on included plugs
         incl_plugs = [p for p in plug_rows if p["included"]]
         if not incl_plugs:
-            # Fallback to all non-excluded plugs if cutoff filtered everything out
-            incl_plugs = [p for p in plug_rows if not p["excluded"]] or plug_rows
+            # Fallback to non-excluded plugs if the Pc cutoff filtered everything out,
+            # but never pull in plugs outside the selected method/cycle group.
+            grp = [p for p in plug_rows if p["in_group"]]
+            incl_plugs = [p for p in grp if not p["excluded"]] or grp
 
         def _fit_subset(subset: List[Dict[str, Any]], scope_key: str) -> Dict[str, Any]:
             if (
@@ -24188,6 +30110,8 @@ def workspace_swirr_fit(
             "excludedPlugIds": sorted(excluded_set),
             "plugRtOverrides": norm_rt_ov,
             "plugFluidOverrides": norm_fl_ov,
+            "methods": sorted(req.methods or []),
+            "cycles": sorted(req.cycles or []),
         }
 
         for p in plug_rows:
@@ -24209,6 +30133,7 @@ def workspace_swirr_fit(
                 "valid_plug_count": valid_count,
                 "included_plug_count": incl_count,
                 "total_plug_count": len(plug_rows),
+                "group_counts": group_counts,
             }
         )
     except ValueError as e:
@@ -24245,7 +30170,7 @@ def workspace_swirr_apply(
         if not well_dfs:
             raise ValueError("No wells found in project to apply SWIRR.")
 
-        phie_pref = str(req.phie_col or "PHIT").strip().upper()
+        phie_pref = _resolve_project_basis_contract(project_id, req.phie_col).phi_col
         perm_pref = str(req.perm_col or "PERM_TRANS").strip().upper()
         rt_pref = str(req.rt_col or "ROCK_FLAG").strip().upper()
         cutoffs_list = sorted(float(c) for c in (req.cutoffs or [0.5, 1.2, 2.5, 5.0]))
@@ -24566,6 +30491,8 @@ def workspace_multi_well_cutoffs_sensitivity(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not well_dfs:
             raise ValueError("No wells found or selected in project.")
@@ -24573,7 +30500,10 @@ def workspace_multi_well_cutoffs_sensitivity(
         merged_df = pd.concat(well_dfs, ignore_index=True)
         from quick_pp.ressum import cutoffs_analysis
 
-        phi_name, sw_name = _basis_curve_names(req.sat_basis)
+        active_sens_contract = _resolve_project_basis_contract(
+            project_id, req.sat_basis
+        )
+        phi_name, sw_name = active_sens_contract.phi_col, active_sens_contract.sw_col
         sens = cutoffs_analysis(
             merged_df,
             percentile=req.percentile,
@@ -24582,7 +30512,7 @@ def workspace_multi_well_cutoffs_sensitivity(
             porosity_col=phi_name,
             saturation_col=sw_name,
         )
-        sens["sat_basis"] = req.sat_basis
+        sens["sat_basis"] = active_sens_contract.basis
         sens["porosity_curve"] = phi_name
         sens["saturation_curve"] = sw_name
         return _sanitize_for_json(sens)
@@ -24616,14 +30546,23 @@ def workspace_multi_well_volumetrics(
             min_depth=req.min_depth,
             max_depth=req.max_depth,
             zones=req.zones,
+            fault_blocks=getattr(req, "fault_blocks", None),
+            pressure_systems=getattr(req, "pressure_systems", None),
         )
         if not well_dfs:
             raise ValueError(
                 "No wells with valid data found for volumetric evaluation."
             )
 
+        active_vol_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
+        active_vol_basis = active_vol_contract.basis
+        vol_cut_offs = req.cut_offs or {
+            "VSHALE": 0.4,
+            active_vol_contract.phi_col: 0.05,
+            active_vol_contract.sw_col: 0.8,
+        }
         cutoffs_dict, basis_phi_name, basis_sw_name = _resolve_basis_cutoffs(
-            req.cut_offs, req.sat_basis
+            vol_cut_offs, active_vol_basis
         )
         vsh_cut = cutoffs_dict["VSHALE"]
         phi_cut = cutoffs_dict["PHIT"]
@@ -25130,7 +31069,7 @@ def workspace_multi_well_volumetrics(
                 skipped_wells_basis.append(
                     {
                         "well": wn,
-                        "reason": f"{basis_phi_name} and/or {basis_sw_name} missing for sat_basis='{req.sat_basis}'",
+                        "reason": f"{basis_phi_name} and/or {basis_sw_name} missing for sat_basis='{active_vol_basis}'",
                     }
                 )
                 continue
@@ -25324,10 +31263,36 @@ def workspace_multi_well_volumetrics(
                                     else 0.0
                                 )
 
+                    z_row_mask = zones == z_name
+                    z_fb_val = None
+                    if "FAULT_BLOCK" in wdf.columns and z_row_mask.any():
+                        fb_vals = (
+                            wdf.loc[z_row_mask, "FAULT_BLOCK"]
+                            .dropna()
+                            .astype(str)
+                            .str.strip()
+                        )
+                        fb_vals = fb_vals[fb_vals != ""]
+                        if not fb_vals.empty:
+                            z_fb_val = str(fb_vals.iloc[0])
+                    z_ps_val = None
+                    if "PRESSURE_SYSTEM" in wdf.columns and z_row_mask.any():
+                        ps_vals = (
+                            wdf.loc[z_row_mask, "PRESSURE_SYSTEM"]
+                            .dropna()
+                            .astype(str)
+                            .str.strip()
+                        )
+                        ps_vals = ps_vals[ps_vals != ""]
+                        if not ps_vals.empty:
+                            z_ps_val = str(ps_vals.iloc[0])
+
                     well_records.append(
                         {
                             "well_name": wn,
                             "zone": z_name,
+                            "fault_block": z_fb_val,
+                            "pressure_system": z_ps_val,
                             "flag": flag_label,
                             "top": round(top_v, 2),
                             "bottom": round(bot_v, 2),
@@ -25380,6 +31345,9 @@ def workspace_multi_well_volumetrics(
         seed_base = req.seed if req.seed is not None else 42
 
         zonal_summaries: List[Dict[str, Any]] = []
+        zone_reals_map: Dict[
+            str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = {}
         field_stoiip_reals = np.zeros(n_samples, dtype=float)
         field_recoil_reals = np.zeros(n_samples, dtype=float)
         field_giip_reals = np.zeros(n_samples, dtype=float)
@@ -25730,7 +31698,13 @@ def workspace_multi_well_volumetrics(
             giip_reals = free_giip_reals + assocgas_reals
             recgas_reals = free_giip_reals * rf_gas_arr + assocgas_reals * rf_oil_arr
 
-            # Add to field vectors
+            # Add to field vectors and retain per-zone realization vectors for PRMS rollups
+            zone_reals_map[z_name] = (
+                stoiip_reals,
+                recoil_reals,
+                giip_reals,
+                recgas_reals,
+            )
             field_stoiip_reals += stoiip_reals
             field_recoil_reals += recoil_reals
             field_giip_reals += giip_reals
@@ -25897,9 +31871,29 @@ def workspace_multi_well_volumetrics(
                 lhs_df["rf_gas"].to_numpy(), "rf_gas", "Gas Recovery Factor", "fraction"
             )
 
+            z_fbs = sorted(
+                {
+                    str(r["fault_block"]).strip()
+                    for r in well_records
+                    if r.get("zone") == z_name
+                    and r.get("fault_block")
+                    and str(r["fault_block"]).strip()
+                }
+            )
+            z_pss = sorted(
+                {
+                    str(r["pressure_system"]).strip()
+                    for r in well_records
+                    if r.get("zone") == z_name
+                    and r.get("pressure_system")
+                    and str(r["pressure_system"]).strip()
+                }
+            )
             zonal_summaries.append(
                 {
                     "zone": z_name,
+                    "fault_block": ", ".join(z_fbs) if z_fbs else None,
+                    "pressure_system": ", ".join(z_pss) if z_pss else None,
                     "well_count": w_count,
                     "regime": regime_label,
                     "contacts": zc,
@@ -26214,8 +32208,8 @@ def workspace_multi_well_volumetrics(
                         anc = {}
                     anc["volumetric_params"] = {
                         "mode": req.mode,
-                        "sat_basis": req.sat_basis,
-                        "cut_offs": req.cut_offs,
+                        "sat_basis": active_vol_basis,
+                        "cut_offs": vol_cut_offs,
                         "contact_source": req.contact_source,
                         "reservoir_type": req.reservoir_type,
                         "owc": req.owc,
@@ -26253,22 +32247,149 @@ def workspace_multi_well_volumetrics(
                 percentile=95.0,
                 plot=False,
                 return_dict=True,
+                porosity_col=basis_phi_name,
+                saturation_col=basis_sw_name,
             )
         except Exception as exc:
             logger.debug(f"cutoffs_analysis in multi_well_volumetrics skipped: {exc}")
+
+        # Rollups by Fault Block, Pressure System, and (Fault Block × Pressure System)
+        def _build_vol_rollup(
+            key_fn,
+            require_tagged: bool = True,
+        ) -> List[Dict[str, Any]]:
+            pay_recs = [r for r in well_records if (r.get("flag") or "PAY") == "PAY"]
+            src_recs = pay_recs if pay_recs else well_records
+            buckets: Dict[str, List[Dict[str, Any]]] = {}
+            has_any_tag = False
+            for r in src_recs:
+                k = key_fn(r)
+                if k:
+                    has_any_tag = True
+                    buckets.setdefault(k, []).append(r)
+                else:
+                    buckets.setdefault("Unassigned", []).append(r)
+            if require_tagged and not has_any_tag:
+                return []
+
+            z_by_name = {z["zone"]: z for z in zonal_summaries}
+            out_rows: List[Dict[str, Any]] = []
+            for label in sorted(buckets.keys(), key=lambda x: (x == "Unassigned", x)):
+                rows = buckets[label]
+                w_set = sorted({r["well_name"] for r in rows if r.get("well_name")})
+                z_set = sorted({r["zone"] for r in rows if r.get("zone")})
+                # Aggregate per-zone Monte Carlo realization arrays (preserves SPE-PRMS P90/P10 non-additivity)
+                b_st_reals = np.zeros(n_samples, dtype=float)
+                b_ro_reals = np.zeros(n_samples, dtype=float)
+                b_gi_reals = np.zeros(n_samples, dtype=float)
+                b_rg_reals = np.zeros(n_samples, dtype=float)
+                has_reals = False
+                for zn in z_set:
+                    zs = z_by_name.get(zn)
+                    if not zs:
+                        continue
+                    total_z_wells = max(
+                        1,
+                        len({r["well_name"] for r in src_recs if r.get("zone") == zn}),
+                    )
+                    bucket_z_wells = len(
+                        {r["well_name"] for r in rows if r.get("zone") == zn}
+                    )
+                    share = bucket_z_wells / total_z_wells
+                    z_reals = zone_reals_map.get(zn)
+                    if z_reals is not None:
+                        b_st_reals += z_reals[0] * share
+                        b_ro_reals += z_reals[1] * share
+                        b_gi_reals += z_reals[2] * share
+                        b_rg_reals += z_reals[3] * share
+                        has_reals = True
+                if has_reals:
+                    st_roll = _pct(b_st_reals)
+                    ro_roll = _pct(b_ro_reals)
+                    gi_roll = _pct(b_gi_reals)
+                    rg_roll = _pct(b_rg_reals)
+                else:
+                    st_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
+                    ro_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
+                    gi_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
+                    rg_roll = {"p90": 0.0, "p50": 0.0, "p10": 0.0, "mean": 0.0}
+                out_rows.append(
+                    {
+                        "label": label,
+                        "well_count": len(w_set),
+                        "zone_count": len(z_set),
+                        "zones": z_set,
+                        "mean_gross": round(
+                            float(np.mean([r.get("gross", 0.0) for r in rows])), 2
+                        ),
+                        "mean_net_pay": round(
+                            float(np.mean([r.get("net_pay", 0.0) for r in rows])), 2
+                        ),
+                        "ntg_pay": round(
+                            float(np.mean([r.get("ntg_pay", 0.0) for r in rows])), 3
+                        ),
+                        "mean_phie": round(
+                            float(np.mean([r.get("phie", 0.0) for r in rows])), 3
+                        ),
+                        "mean_sw": round(
+                            float(np.mean([r.get("sw", 0.0) for r in rows])), 3
+                        ),
+                        "mean_hcpt": round(
+                            float(np.mean([r.get("hcpt", 0.0) for r in rows])), 2
+                        ),
+                        "stoiip": {
+                            "p90": round(float(st_roll["p90"]), 2),
+                            "p50": round(float(st_roll["p50"]), 2),
+                            "p10": round(float(st_roll["p10"]), 2),
+                            "mean": round(float(st_roll["mean"]), 2),
+                        },
+                        "rec_oil": {
+                            "p90": round(float(ro_roll["p90"]), 2),
+                            "p50": round(float(ro_roll["p50"]), 2),
+                            "p10": round(float(ro_roll["p10"]), 2),
+                            "mean": round(float(ro_roll["mean"]), 2),
+                        },
+                        "giip": {
+                            "p90": round(float(gi_roll["p90"]), 2),
+                            "p50": round(float(gi_roll["p50"]), 2),
+                            "p10": round(float(gi_roll["p10"]), 2),
+                            "mean": round(float(gi_roll["mean"]), 2),
+                        },
+                        "rec_gas": {
+                            "p90": round(float(rg_roll["p90"]), 2),
+                            "p50": round(float(rg_roll["p50"]), 2),
+                            "p10": round(float(rg_roll["p10"]), 2),
+                            "mean": round(float(rg_roll["mean"]), 2),
+                        },
+                    }
+                )
+            return out_rows
+
+        block_summary = _build_vol_rollup(lambda r: r.get("fault_block"))
+        pressure_system_summary = _build_vol_rollup(lambda r: r.get("pressure_system"))
+        compartment_summary = _build_vol_rollup(
+            lambda r: (
+                f"{r['fault_block']} · {r['pressure_system']}"
+                if r.get("fault_block") and r.get("pressure_system")
+                else (r.get("pressure_system") or r.get("fault_block"))
+            )
+        )
 
         return _sanitize_for_json(
             {
                 "project_id": project_id,
                 "mode": req.mode,
-                "sat_basis": req.sat_basis,
+                "sat_basis": active_vol_basis,
                 "porosity_curve": basis_phi_name,
                 "saturation_curve": basis_sw_name,
                 "skipped_wells": skipped_wells_basis,
-                "cut_offs": req.cut_offs,
+                "cut_offs": vol_cut_offs,
                 "n_samples": n_samples,
                 "well_summary": well_records,
                 "zonal_summary": zonal_summaries,
+                "block_summary": block_summary,
+                "pressure_system_summary": pressure_system_summary,
+                "compartment_summary": compartment_summary,
                 "field_totals": field_totals,
                 "contacts": assumptions_register["contacts"],
                 "assumptions_register": assumptions_register,

@@ -19,11 +19,12 @@ export function setLayoutPresetHandler(fn: (key: string) => void) {
 }
 
 /**
- * Request a preset by key.  Called by WorkflowStepper button clicks.
+ * Request a preset by key.  Called by StatusBar button clicks and keyboard shortcuts.
  * Keys understood by +page.svelte:
- *   '1:2:1' | '1:2:2' | 'center'
- *   '__collapse-left' | '__expand-left'
- *   '__collapse-right' | '__expand-right'
+ *   '1:4:2' | '1:3:3' | 'center'
+ *   '__collapse-left' | '__expand-left' | '__toggle-left'
+ *   '__collapse-right' | '__expand-right' | '__toggle-right'
+ *   '__reset'
  */
 export function requestLayoutPreset(key: string) {
 	_handler?.(key);

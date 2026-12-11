@@ -7,6 +7,7 @@ thin-bed sand porosity partitioning, and the continuous apparent fluid density
 """
 
 import numpy as np
+import pandas as pd
 
 from quick_pp import logger
 from quick_pp.config import Config
@@ -116,24 +117,146 @@ def estimate_shale_porosity_trend(
         f"Calculating clay porosity with dry clay density: {rho_dry_clay} g/cm³"
     )
     phi_clay = (rho_dry_clay - rho_clw) / (rho_dry_clay - rho_fluid)
-    logger.debug(f"Clay porosity range: {phi_clay.min():.3f} - {phi_clay.max():.3f}")
+    phi_arr = np.asarray(phi_clay, dtype=float)
+    if phi_arr.size > 0 and np.any(np.isfinite(phi_arr)):
+        logger.debug(
+            f"Clay porosity range: {float(np.nanmin(phi_arr)):.3f} - {float(np.nanmax(phi_arr)):.3f}"
+        )
     return phi_clay
 
 
-def estimate_shale_porosity(nphi, phit):
-    """
-    Computes shale porosity from neutron porosity and total porosity.
+def estimate_shale_porosity(
+    nphi,
+    phit,
+    vshale=None,
+    rho_dry_clay=None,
+    rho_wet_clay=None,
+    rho_fluid: float = 1.0,
+    shale_vsh_cutoff: float = 0.65,
+    window: int = 31,
+):
+    """Estimate smooth shale total porosity (PHIT_SH) from shale intervals or wet-clay endpoint.
+
+    Uses a three-tier petrophysical hierarchy to avoid the discontinuities and Vclay^2
+    double-counting of point-by-point ``NPHI - PHID``:
+
+    1. **Shale-interval compaction trend** (when ``vshale`` is provided and shale beds exist):
+       Takes a centered rolling median of ``phit`` across high-Vshale samples
+       (``vshale >= shale_vsh_cutoff``, relaxing to ``max(0.50, Q80(vshale))`` if sparse)
+       and linearly interpolates across sand/reservoir gaps.
+    2. **Wet-clay density endpoint** (when ``rho_dry_clay`` and ``rho_wet_clay`` are provided,
+       or when a filtered interval contains no shale beds):
+       ``(rho_dry_clay - rho_wet_clay) / (rho_dry_clay - rho_fluid)``.
+    3. **Neutron–density shale-bed fallback** (legacy 2-arg call without ``vshale`` or clay
+       densities): identifies shale beds from high positive ``NPHI - PHIT`` separation
+       (``>= max(0.05, Q75)`` with ``NPHI >= 0.15``) and interpolates their smoothed ``PHIT``;
+       falls back to ``0.15`` for clean-only intervals or clipped ``phit`` for tiny (<5) inputs.
 
     Args:
-        nphi (np.ndarray or float): Neutron porosity (hydrocarbon corrected) [fraction].
-        phit (np.ndarray or float): Total porosity [fraction].
+        nphi (np.ndarray or float): Neutron porosity [fraction].
+        phit (np.ndarray or float): Total or density porosity [fraction].
+        vshale (np.ndarray, optional): Shale or clay volume [fraction] used to mask pure-shale beds.
+        rho_dry_clay (float, optional): Dry clay bulk density [g/cm³].
+        rho_wet_clay (float, optional): Wet clay endpoint bulk density [g/cm³].
+        rho_fluid (float, optional): Fluid density [g/cm³]. Defaults to 1.0.
+        shale_vsh_cutoff (float, optional): Minimum Vshale for pure-shale mask. Defaults to 0.65.
+        window (int, optional): Rolling median window (samples) for shale compaction trend. Defaults to 31.
 
     Returns:
-        np.ndarray or float: Shale porosity [fraction].
-
+        np.ndarray or float: Smooth shale porosity [fraction], clipped to ``[0.02, 0.50]``.
     """
-    phit_sh = nphi - phit
-    return np.where(phit_sh > 0, phit_sh, phit).clip(1e-2, 1.0)
+    is_scalar = np.isscalar(nphi) and np.isscalar(phit) and vshale is None
+    phit_arr = np.asarray(phit, dtype=float)
+    nphi_arr = np.asarray(nphi, dtype=float)
+    orig_shape = np.broadcast(phit_arr, nphi_arr).shape
+    phit_flat = np.broadcast_to(phit_arr, orig_shape).ravel()
+    nphi_flat = np.broadcast_to(nphi_arr, orig_shape).ravel()
+    n = phit_flat.size
+
+    # Compute optional wet-clay density endpoint scalar
+    phi_sh_endpoint = None
+    if (
+        rho_dry_clay is not None
+        and rho_wet_clay is not None
+        and np.isfinite(rho_dry_clay)
+        and np.isfinite(rho_wet_clay)
+        and np.isfinite(rho_fluid)
+        and float(rho_dry_clay) > float(rho_fluid)
+        and float(rho_dry_clay) > float(rho_wet_clay)
+    ):
+        phi_sh_endpoint = float(
+            np.clip(
+                (float(rho_dry_clay) - float(rho_wet_clay))
+                / (float(rho_dry_clay) - float(rho_fluid)),
+                0.02,
+                0.50,
+            )
+        )
+
+    def _smooth_from_mask(mask: np.ndarray) -> np.ndarray:
+        vals = np.where(mask, np.clip(phit_flat, 0.02, 0.50), np.nan)
+        win = max(1, int(window))
+        smoothed_shale = (
+            pd.Series(vals)
+            .rolling(win, center=True, min_periods=1)
+            .median()
+            .where(mask)
+        )
+        trend = smoothed_shale.interpolate(
+            method="linear", limit_direction="both"
+        ).to_numpy(dtype=float)
+        return np.clip(trend, 0.02, 0.50)
+
+    result = None
+
+    # Tier 1: Shale-interval PHIT compaction trend using Vshale/Vclay mask
+    if vshale is not None and n >= 3:
+        vsh_flat = np.broadcast_to(np.asarray(vshale, dtype=float), orig_shape).ravel()
+        valid = (
+            np.isfinite(phit_flat)
+            & (phit_flat > 0.0)
+            & (phit_flat <= 0.60)
+            & np.isfinite(vsh_flat)
+        )
+        shale_mask = valid & (vsh_flat >= float(shale_vsh_cutoff))
+        if int(shale_mask.sum()) < 5 and np.any(valid):
+            thresh = max(0.50, float(np.nanquantile(vsh_flat[valid], 0.80)))
+            shale_mask = valid & (vsh_flat >= thresh)
+        if int(shale_mask.sum()) >= 3:
+            result = _smooth_from_mask(shale_mask)
+
+    # Tier 2: Wet-clay density endpoint (clean-only zones or explicit endpoint)
+    if result is None and phi_sh_endpoint is not None:
+        result = np.full(n, phi_sh_endpoint, dtype=float)
+
+    # Tier 3: Legacy 2-arg (nphi, phit) fallback — identify shale beds by N-D separation
+    if result is None:
+        if n >= 5:
+            valid = (
+                np.isfinite(nphi_flat)
+                & np.isfinite(phit_flat)
+                & (phit_flat > 0.0)
+                & (phit_flat <= 0.60)
+            )
+            if np.any(valid):
+                sep = nphi_flat - phit_flat
+                sep_thresh = max(0.05, float(np.nanquantile(sep[valid], 0.75)))
+                shale_mask = valid & (sep >= sep_thresh) & (nphi_flat >= 0.15)
+                if int(shale_mask.sum()) >= 3:
+                    result = _smooth_from_mask(shale_mask)
+            if result is None:
+                result = np.full(n, 0.15, dtype=float)
+        else:
+            result = np.where(
+                np.isfinite(phit_flat) & (phit_flat > 0.0),
+                np.clip(phit_flat, 0.02, 0.50),
+                0.15,
+            )
+
+    out = result.reshape(orig_shape)
+    if is_scalar:
+        return float(out.item())
+    return out
 
 
 def rho_matrix(**volumetrics):
@@ -641,6 +764,11 @@ def solve_continuous_rho_fluid_and_phid(
     flush_exponent: float = 0.2,
     default_shr_gas: float = DEFAULT_SHR_GAS,
     default_shr_oil: float = DEFAULT_SHR_OIL,
+    vshale: np.ndarray | None = None,
+    shale_vsh_cutoff: float = 0.50,
+    rsh: float | None = None,
+    min_sxo_wbm: float | None = None,
+    force_tier: int | None = None,
     max_iter: int = 8,
     tol: float = 1e-4,
 ) -> dict[str, np.ndarray]:
@@ -726,6 +854,20 @@ def solve_continuous_rho_fluid_and_phid(
     if badhole.size != n_samples:
         badhole = np.broadcast_to(badhole, (n_samples,)).astype(bool)
 
+    if vshale is not None:
+        vsh_arr = np.clip(_as_float_array(vshale, n_samples, 0.0), 0.0, 1.0)
+        vsh_arr = np.where(np.isfinite(vsh_arr), vsh_arr, 0.0)
+        is_shale = vsh_arr >= float(shale_vsh_cutoff)
+    else:
+        vsh_arr = None
+        is_shale = np.zeros(n_samples, dtype=bool)
+    use_simandoux = (
+        vsh_arr is not None
+        and rsh is not None
+        and np.isfinite(float(rsh))
+        and float(rsh) > 0.0
+    )
+
     def _finite_positive(arr: np.ndarray | None) -> np.ndarray:
         if arr is None:
             return np.zeros(n_samples, dtype=bool)
@@ -739,8 +881,12 @@ def solve_continuous_rho_fluid_and_phid(
     rmf_ok = _finite_positive(rmf_downhole)
     rw_ok = _finite_positive(rw_downhole)
 
-    has_rxo = rxo_ok & rmf_ok & (~badhole)
-    has_rt = rt_ok & rw_ok
+    if force_tier == RHO_FL_TIER_ZONAL:
+        has_rxo = np.zeros(n_samples, dtype=bool)
+        has_rt = np.zeros(n_samples, dtype=bool)
+    else:
+        has_rxo = rxo_ok & rmf_ok & (~badhole)
+        has_rt = rt_ok & rw_ok
 
     tier_used = np.full(n_samples, RHO_FL_TIER_ZONAL, dtype=int)
     tier_used[has_rt] = RHO_FL_TIER_SW_FALLBACK
@@ -759,6 +905,23 @@ def solve_continuous_rho_fluid_and_phid(
         np.where(zone == "OIL", float(default_shr_oil), 0.0),
     )
     sxo_t3 = np.clip(1.0 - shr_zonal, 0.0, 1.0)
+    is_gas_zone = zone == "GAS"
+
+    def _solve_water_sat(
+        r_meas: np.ndarray, r_fluid: np.ndarray, phi_m_arr: np.ndarray
+    ) -> np.ndarray:
+        r_safe = np.maximum(r_meas, 0.01)
+        if use_simandoux and vsh_arr is not None:
+            # Simandoux: 1/R = (phi^m / (a*Rfl)) * S^2 + (Vsh / Rsh) * S
+            # For n != 2, rescale the Simandoux quadratic estimate via (S_sim)^(2/n).
+            c_clean = phi_m_arr / np.maximum(a * r_fluid, 1e-6)
+            b_sh = vsh_arr / float(rsh)
+            disc = np.maximum(b_sh**2 + 4.0 * c_clean / r_safe, 0.0)
+            s_quad = (-b_sh + np.sqrt(disc)) / np.maximum(2.0 * c_clean, 1e-9)
+            if abs(float(n) - 2.0) > 1e-6:
+                return np.maximum(s_quad, 1e-6) ** (2.0 / float(n))
+            return s_quad
+        return ((a * r_fluid) / (phi_m_arr * r_safe)) ** (1.0 / n)
 
     # Initialization (k = 0)
     rho_fl = rho_mf_arr.copy()
@@ -778,7 +941,7 @@ def solve_continuous_rho_fluid_and_phid(
             sw = np.where(
                 has_rt,
                 np.clip(
-                    ((a * rw_arr) / (phi_m * np.maximum(rt_arr, 0.01))) ** (1.0 / n),
+                    _solve_water_sat(rt_arr, rw_arr, phi_m),
                     0.02,
                     1.0,
                 ),
@@ -786,24 +949,38 @@ def solve_continuous_rho_fluid_and_phid(
             )
 
             if is_obm:
-                # OBM/SBM: capillary-bound brine + OBM filtrate / residual HC.
+                # OBM/SBM: capillary-bound brine + OBM filtrate (+ residual gas in gas zones).
+                # In water zones without Rt, formation brine dominates (~0.85) rather than 85% filtrate.
                 sxo = np.where(
                     has_rt,
                     sw,
-                    np.where(is_water_zone, 0.15, 0.10),
+                    np.where(is_water_zone, 0.85, 0.15),
                 )
-                rho_fl = sxo * rho_w_arr + (1.0 - sxo) * rho_mf_arr
+                sxo = np.where(is_shale, 1.0, sxo)
+                # In gas zones, allow partial residual gas saturation alongside OBM filtrate.
+                sgr_obm = np.where(
+                    is_gas_zone & (~is_shale) & (rho_h_arr < rho_mf_arr),
+                    np.minimum(
+                        0.5 * float(default_shr_gas), np.maximum(0.0, 1.0 - sxo)
+                    ),
+                    0.0,
+                )
+                s_obm_filt = np.maximum(0.0, 1.0 - sxo - sgr_obm)
+                rho_fl = sxo * rho_w_arr + sgr_obm * rho_h_arr + s_obm_filt * rho_mf_arr
             else:
                 sxo_t2 = np.clip(sw**flush_exponent, sw, 1.0)
                 # The spec clips Tier 1 Sxo to [Sw, 1]. When Rt is unavailable Sw is
                 # undefined, so fall back to the zonal residual saturation as the
                 # lower bound instead of forcing Sxo = 1.
                 sxo_lower = np.where(has_rt, sw, sxo_t3)
+                if min_sxo_wbm is not None and np.isfinite(float(min_sxo_wbm)):
+                    sxo_lower = np.maximum(
+                        sxo_lower, float(np.clip(min_sxo_wbm, 0.0, 1.0))
+                    )
                 sxo_t1 = np.where(
                     has_rxo,
                     np.clip(
-                        ((a * rmf_arr) / (phi_m * np.maximum(rxo_arr, 0.01)))
-                        ** (1.0 / n),
+                        _solve_water_sat(rxo_arr, rmf_arr, phi_m),
                         sxo_lower,
                         1.0,
                     ),
@@ -814,7 +991,9 @@ def solve_continuous_rho_fluid_and_phid(
                     sxo_t1,
                     np.where(tier_used == RHO_FL_TIER_SW_FALLBACK, sxo_t2, sxo_t3),
                 )
-                sxo = np.where(is_water_zone, 1.0, sxo)
+                if min_sxo_wbm is not None and np.isfinite(float(min_sxo_wbm)):
+                    sxo = np.maximum(sxo, float(np.clip(min_sxo_wbm, 0.0, 1.0)))
+                sxo = np.where(is_water_zone | is_shale, 1.0, sxo)
                 rho_fl = sxo * rho_mf_arr + (1.0 - sxo) * rho_h_arr
 
             phid = np.clip(
@@ -861,6 +1040,11 @@ def estimate_continuous_rho_fluid(
     flush_exponent: float = 0.2,
     default_shr_gas: float = DEFAULT_SHR_GAS,
     default_shr_oil: float = DEFAULT_SHR_OIL,
+    vshale: np.ndarray | None = None,
+    shale_vsh_cutoff: float = 0.50,
+    rsh: float | None = None,
+    min_sxo_wbm: float | None = None,
+    force_tier: int | None = None,
     max_iter: int = 8,
     tol: float = 1e-4,
 ) -> dict[str, np.ndarray]:
@@ -939,7 +1123,10 @@ def estimate_continuous_rho_fluid(
         rho_mf_arr = np.where(np.isfinite(mf_ovr) & (mf_ovr > 0), mf_ovr, rho_mf_arr)
 
     if rho_w is None:
-        rho_w_arr = rho_mf_arr
+        if mud in ("OBM", "SBM"):
+            rho_w_arr = brine_density(temp_arr, pres_arr, 30_000.0)
+        else:
+            rho_w_arr = rho_mf_arr
     else:
         rho_w_arr = _as_float_array(rho_w, n_samples, 1.02)
 
@@ -963,6 +1150,11 @@ def estimate_continuous_rho_fluid(
         flush_exponent=flush_exponent,
         default_shr_gas=default_shr_gas,
         default_shr_oil=default_shr_oil,
+        vshale=vshale,
+        shale_vsh_cutoff=shale_vsh_cutoff,
+        rsh=rsh,
+        min_sxo_wbm=min_sxo_wbm,
+        force_tier=force_tier,
         max_iter=max_iter,
         tol=tol,
     )

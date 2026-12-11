@@ -54,7 +54,8 @@ class UpscaleLogsInput(BaseModel):
         description="Cutoffs for cell NTG and pay flags",
     )
     include_step_log: bool = Field(
-        True, description="Also return blocked curves expanded onto fine-scale depth rows"
+        True,
+        description="Also return blocked curves expanded onto fine-scale depth rows",
     )
     data: List[dict] = Field(..., description="Fine-scale well log records")
 
@@ -110,9 +111,7 @@ async def run_log_upscaling(inputs: UpscaleLogsInput):
             )
         return response
     except Exception as e:
-        raise HTTPException(
-            status_code=400, detail=f"Error upscaling logs: {e}"
-        ) from e
+        raise HTTPException(status_code=400, detail=f"Error upscaling logs: {e}") from e
 
 
 @router.post(
@@ -137,4 +136,3 @@ async def calculate_permeability_bounds_endpoint(inputs: PermeabilityBoundsInput
         raise HTTPException(
             status_code=400, detail=f"Error calculating permeability bounds: {e}"
         ) from e
-

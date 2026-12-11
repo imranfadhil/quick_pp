@@ -415,10 +415,10 @@ def app(open):
                     "gunicorn",
                     "-k",
                     "uvicorn.workers.UvicornWorker",
-                "--timeout",
-                "180",
-                "--graceful-timeout",
-                "30",
+                    "--timeout",
+                    "180",
+                    "--graceful-timeout",
+                    "30",
                     "quick_pp.app.backend.main:app",
                     "--bind",
                     f"0.0.0.0:{BACKEND_PORT}",
@@ -486,9 +486,9 @@ def app(open):
         try:
             if open:
                 # backend
-                if (p_backend is not None and p_backend in processes) or is_server_running(
-                    BACKEND_HOST, BACKEND_PORT
-                ):
+                if (
+                    p_backend is not None and p_backend in processes
+                ) or is_server_running(BACKEND_HOST, BACKEND_PORT):
                     webbrowser.open(f"http://{BACKEND_HOST}:{BACKEND_PORT}")
                 # frontend production port
                 if (p_front is not None and p_front in processes) or (
@@ -714,7 +714,9 @@ def docker(action, detach, profile, service, follow, env_file):
     else:
         cwd_env = Path.cwd() / ".env"
         repo_env = Path(__file__).parent.parent / ".env"
-        chosen_env = cwd_env if cwd_env.exists() else (repo_env if repo_env.exists() else None)
+        chosen_env = (
+            cwd_env if cwd_env.exists() else (repo_env if repo_env.exists() else None)
+        )
         if chosen_env is not None:
             cmd_parts.extend(["--env-file", str(chosen_env.resolve())])
             click.echo(f"Using .env file: {chosen_env.resolve()}")
@@ -851,8 +853,12 @@ def mcp():
 @click.command("create-admin")
 @click.option("--username", default="admin", help="Administrator username")
 @click.option("--email", default="admin@quickpp.local", help="Administrator email")
-@click.option("--password", default=None, help="Temporary password (auto-generated if omitted)")
-@click.option("--reset-mfa", is_flag=True, help="Reset MFA if admin user already exists")
+@click.option(
+    "--password", default=None, help="Temporary password (auto-generated if omitted)"
+)
+@click.option(
+    "--reset-mfa", is_flag=True, help="Reset MFA if admin user already exists"
+)
 def create_admin(username, email, password, reset_mfa):
     """Create or reset a global Administrator account for quick_pp UAM."""
     import secrets
@@ -905,7 +911,9 @@ def create_admin(username, email, password, reset_mfa):
     click.echo(f"  Email             : {email}")
     click.echo(f"  Temporary Password: {temp_pwd}")
     click.echo(f"  Invite Token      : {invite_token}")
-    click.echo(f"  Invite Path       : /login?username={username}&invite={invite_token}\n")
+    click.echo(
+        f"  Invite Path       : /login?username={username}&invite={invite_token}\n"
+    )
 
 
 # Add commands to the CLI group

@@ -141,5 +141,228 @@ def test_swirr_and_shf_override_schemas():
     assert req_swirr.plugRtOverrides == {"Well-A::P1": 2}
     assert req_swirr.plugFluidOverrides == {"Well-A::P1": "micp"}
 
-    req_shf = WorkspaceShfRequest(fit_scope="global")
+    req_shf = WorkspaceShfRequest(
+        fit_scope="global",
+        fluid_lab_overrides={"air_brine": {"ift_lab": 68.0, "theta_lab": 10.0}},
+    )
     assert req_shf.fit_scope == "global"
+    assert req_shf.fluid_lab_overrides == {
+        "air_brine": {"ift_lab": 68.0, "theta_lab": 10.0}
+    }
+
+
+def test_workspace_shf_compute_respects_scal_methods_cycles_and_fluid_lab_overrides(
+    monkeypatch,
+):
+    """Verify workspace_shf_compute honors swirr_config.methods, cycles, and fluid_lab_overrides."""
+    import pandas as pd
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from quick_pp.app.backend.services import database as db_service
+    from quick_pp.app.backend.services import rock_typing as rt_service
+    from quick_pp.app.backend.services import workspace as ws_service
+    from quick_pp.app.backend.services.workspace import (
+        WorkspaceShfRequest,
+        workspace_shf_compute,
+    )
+    from quick_pp.database.models import Base
+    from quick_pp.database.objects import Project, Well
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    SessionLocal = sessionmaker(bind=engine)
+    session = SessionLocal()
+
+    proj = Project(db_session=session, name="scal_filter_shf_test")
+    proj.save()
+
+    depths = np.linspace(2000.0, 2050.0, 50)
+    df = pd.DataFrame(
+        {
+            "DEPTH": depths,
+            "TVD": depths,
+            "TVDSS": depths,
+            "WELL_NAME": ["W1"] * len(depths),
+            "PHIT": np.full_like(depths, 0.22),
+            "PHIE": np.full_like(depths, 0.20),
+            "PERM": np.full_like(depths, 120.0),
+            "PERM_TRANS": np.full_like(depths, 120.0),
+            "SWT": np.full_like(depths, 0.25),
+            "SWE": np.full_like(depths, 0.22),
+            "VSHALE": np.full_like(depths, 0.08),
+            "ROCK_FLAG": np.ones(len(depths), dtype=int),
+            "ZONES": ["ZoneA"] * len(depths),
+        }
+    )
+    well = Well(db_session=session, project_id=proj.project_id, name="W1", uwi="W1-UWI")
+    well.save()
+    proj.update_data(df)
+
+    # Add one porous_plate plug (with 4 drainage + 2 imbibition points) and one MICP plug (4 drainage points)
+    proj.update_ancillary_data(
+        {
+            "W1": {
+                "core_data": [
+                    {
+                        "sample_name": "PP-1",
+                        "depth": 2010.0,
+                        "measurements": [
+                            {"property_name": "CPORE", "value": 0.22, "unit": "v/v"},
+                            {"property_name": "CPERM", "value": 150.0, "unit": "mD"},
+                        ],
+                        "pc_data": [
+                            {
+                                "pressure": 1.0,
+                                "saturation": 0.90,
+                                "experiment_type": "porous_plate",
+                                "cycle": "drainage",
+                            },
+                            {
+                                "pressure": 3.0,
+                                "saturation": 0.55,
+                                "experiment_type": "porous_plate",
+                                "cycle": "drainage",
+                            },
+                            {
+                                "pressure": 8.0,
+                                "saturation": 0.30,
+                                "experiment_type": "porous_plate",
+                                "cycle": "drainage",
+                            },
+                            {
+                                "pressure": 14.0,
+                                "saturation": 0.20,
+                                "experiment_type": "porous_plate",
+                                "cycle": "drainage",
+                            },
+                            {
+                                "pressure": 5.0,
+                                "saturation": 0.45,
+                                "experiment_type": "porous_plate",
+                                "cycle": "imbibition",
+                            },
+                            {
+                                "pressure": 2.0,
+                                "saturation": 0.70,
+                                "experiment_type": "porous_plate",
+                                "cycle": "imbibition",
+                            },
+                        ],
+                    },
+                    {
+                        "sample_name": "MICP-1",
+                        "depth": 2020.0,
+                        "measurements": [
+                            {"property_name": "CPORE", "value": 0.22, "unit": "v/v"},
+                            {"property_name": "CPERM", "value": 150.0, "unit": "mD"},
+                        ],
+                        "pc_data": [
+                            {
+                                "pressure": 15.0,
+                                "saturation": 0.92,
+                                "experiment_type": "micp",
+                                "cycle": "drainage",
+                            },
+                            {
+                                "pressure": 80.0,
+                                "saturation": 0.50,
+                                "experiment_type": "micp",
+                                "cycle": "drainage",
+                            },
+                            {
+                                "pressure": 400.0,
+                                "saturation": 0.22,
+                                "experiment_type": "micp",
+                                "cycle": "drainage",
+                            },
+                            {
+                                "pressure": 2000.0,
+                                "saturation": 0.10,
+                                "experiment_type": "micp",
+                                "cycle": "drainage",
+                            },
+                        ],
+                    },
+                ]
+            }
+        }
+    )
+    proj.save()
+    session.commit()
+
+    class DummyCtx:
+        def __init__(self, s):
+            self._s = s
+
+        def __enter__(self):
+            return self._s
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(db_service, "get_db", lambda: DummyCtx(session))
+    monkeypatch.setattr(rt_service, "get_db", lambda: DummyCtx(session))
+    monkeypatch.setattr(ws_service, "get_db", lambda: DummyCtx(session))
+
+    try:
+        # 1. Method filter = porous_plate + cycle filter = drainage -> only 4 PP drainage points
+        res_pp = workspace_shf_compute(
+            proj.project_id,
+            WorkspaceShfRequest(
+                well_names=["W1"],
+                fwl=2060.0,
+                ift=30.0,
+                theta=30.0,
+                swirr_config={"methods": ["porous_plate"], "cycles": ["drainage"]},
+            ),
+        )
+        scal_pp = res_pp["scal_data"]
+        assert scal_pp["samples"] == ["PP-1"] * 4
+        # Point IDs must retain full sorted-curve indices (pressures sorted: 1, 2(imb), 3, 5(imb), 8, 14 -> indices 0, 2, 4, 5)
+        assert scal_pp["point_ids"] == [
+            "W1::PP-1::0",
+            "W1::PP-1::2",
+            "W1::PP-1::4",
+            "W1::PP-1::5",
+        ]
+
+        # 2. Method filter = centrifuge (0 matching plugs) -> must NOT inject synthetic SYN_RT curves
+        res_empty = workspace_shf_compute(
+            proj.project_id,
+            WorkspaceShfRequest(
+                well_names=["W1"],
+                fwl=2060.0,
+                ift=30.0,
+                theta=30.0,
+                swirr_config={"methods": ["centrifuge"]},
+            ),
+        )
+        assert res_empty["scal_data"]["samples"] == []
+
+        # 3. Lab fluid override scales reservoir Pc & J proportionally
+        res_ov = workspace_shf_compute(
+            proj.project_id,
+            WorkspaceShfRequest(
+                well_names=["W1"],
+                fwl=2060.0,
+                ift=30.0,
+                theta=30.0,
+                swirr_config={"methods": ["porous_plate"], "cycles": ["drainage"]},
+                fluid_lab_overrides={"air_brine": {"ift_lab": 36.0, "theta_lab": 0.0}},
+            ),
+        )
+        # Halving lab IFT (72 -> 36) doubles Pc_res and J
+        np.testing.assert_allclose(
+            np.array(res_ov["scal_data"]["j"]),
+            np.array(scal_pp["j"]) * 2.0,
+            rtol=1e-3,
+        )
+    finally:
+        session.close()
+        engine.dispose()

@@ -7,14 +7,25 @@
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { type SatBasis } from '$lib/utils/satBasis';
 	import { downloadCsv, fmtDepth } from '$lib/utils/formatters';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
-	import { apiPost, downloadHandoverPackage, downloadWellLas } from '$lib/api/client';
+	import {
+		apiPost,
+		downloadDeliverablesPackage,
+		downloadWellLas,
+		type ExportProfileId
+	} from '$lib/api/client';
 	import ZoneFilterPicker from '$lib/components/ZoneFilterPicker.svelte';
 	import {
 		buildOrderedZones,
+		collectTopMetadataValues,
+		extractZoneNamesFromKeys,
 		formatZoneFilterSummary,
-		formatZoneFilterTooltip
+		formatZoneFilterTooltip,
+		getZoneItemDisplayLabel,
+		getZoneItemKey,
+		resolveSelectedZoneKeys
 	} from '$lib/utils/zoneFilter';
 
 	let isResettingDemo = $state(false);
@@ -33,12 +44,21 @@
 	let showNewProjectPopover = $state(false);
 	let showManageProjectPopover = $state(false);
 	let showManageWellPopover = $state(false);
-	let showExportMenu = $state(false);
+	let showDataMenu = $state(false);
+	let showProjectMenu = $state(false);
 	let showUserMenu = $state(false);
+
+	function closeAllMenus() {
+		showDataMenu = false;
+		showProjectMenu = false;
+		showUserMenu = false;
+	}
 	let newProjName = $state('');
 	let newProjDesc = $state('');
+	let newProjBasis = $state<SatBasis>('total');
 	let editProjName = $state('');
 	let editProjDesc = $state('');
+	let editProjBasis = $state<SatBasis>('total');
 	let confirmDeleteProject = $state(false);
 	let editWellName = $state('');
 	let confirmDeleteWell = $state(false);
@@ -74,6 +94,7 @@
 		);
 		editProjName = activeProj?.name ?? projectData.summary?.name ?? '';
 		editProjDesc = activeProj?.description ?? projectData.summary?.description ?? '';
+		editProjBasis = projectData.poroSatBasis;
 		showManageProjectPopover = !showManageProjectPopover;
 	}
 
@@ -81,7 +102,12 @@
 		if (!workbench.projectId || !editProjName.trim()) return;
 		mgmtError = null;
 		try {
-			await projectData.renameProject(workbench.projectId, editProjName, editProjDesc);
+			await projectData.renameProject(
+				workbench.projectId,
+				editProjName,
+				editProjDesc,
+				editProjBasis
+			);
 			showManageProjectPopover = false;
 		} catch (e: any) {
 			mgmtError = e?.message || 'Failed to rename project';
@@ -150,9 +176,10 @@
 
 	async function createNewProject() {
 		if (!newProjName.trim()) return;
-		await projectData.createProject(newProjName.trim(), newProjDesc.trim());
+		await projectData.createProject(newProjName.trim(), newProjDesc.trim(), newProjBasis);
 		newProjName = '';
 		newProjDesc = '';
+		newProjBasis = 'total';
 		showNewProjectPopover = false;
 	}
 
@@ -194,7 +221,7 @@
 			return r;
 		});
 		downloadCsv(`${workbench.wellId || 'well'}_evaluated.csv`, cols, rows);
-		showExportMenu = false;
+		showDataMenu = false;
 	}
 
 	function exportZonalSummaryCsv() {
@@ -205,28 +232,22 @@
 			headers,
 			wellData.zonalSummary
 		);
-		showExportMenu = false;
+		showDataMenu = false;
 	}
 
-	async function exportProjectHandoverZip() {
-		if (!workbench.projectId) return;
-		showExportMenu = false;
-		const wellsFilter =
-			hasWellFilter && projectData.selectedWellNames.length > 0
-				? projectData.selectedWellNames
-				: undefined;
-		await downloadHandoverPackage(workbench.projectId, { wells: wellsFilter });
-	}
-
-	async function exportActiveWellHandoverZip() {
+	async function exportActiveWellArchiveZip() {
 		if (!workbench.projectId || !workbench.wellId) return;
-		showExportMenu = false;
-		await downloadHandoverPackage(workbench.projectId, { wellName: workbench.wellId });
+		showDataMenu = false;
+		await downloadDeliverablesPackage(workbench.projectId, {
+			profile: 'project_archive',
+			wells: [workbench.wellId],
+			persist_settings: false
+		});
 	}
 
 	async function exportActiveWellLasFile() {
 		if (!workbench.projectId || !workbench.wellId) return;
-		showExportMenu = false;
+		showDataMenu = false;
 		await downloadWellLas(workbench.projectId, workbench.wellId);
 	}
 
@@ -235,16 +256,150 @@
 			projectData.selectedWellNames.length < projectData.wells.length
 	);
 
-	let orderedZones = $derived(
-		buildOrderedZones({
+	// In single-well scope only the active well's tops are offered, preserving every distinct
+	// depth occurrence so fault-repeated picks stay in true borehole depth order.
+	// In multi-well scope, zones are ordered by cross-well stratigraphic consensus over activeWells.
+	let orderedZones = $derived.by(() => {
+		if (workbench.scope === 'single-well') {
+			const activeSummary = projectData.wells.find((w) => w.name === workbench.wellId);
+			const tops = wellData.tops?.length
+				? wellData.tops
+				: (activeSummary?.formation_tops?.length
+						? activeSummary.formation_tops
+						: (activeSummary?.zones ?? []).map((name) => ({ name, depth: null })));
+			return buildOrderedZones({
+				scope: 'single-well',
+				wellTops: tops,
+				projectWells: activeSummary ? [activeSummary] : [],
+				includeProjectZones: false,
+				preserveRepeatedTops: true
+			});
+		}
+		return buildOrderedZones({
 			scope: workbench.scope,
 			wellTops: wellData.tops,
-			projectWells: projectData.wells,
-			allZones: projectData.allZones
-		})
-	);
+			projectWells: projectData.activeWells,
+			allZones: hasWellFilter ? [] : projectData.allZones
+		});
+	});
 
 	let orderedZoneNames = $derived(orderedZones.map((z) => z.name));
+	let orderedZoneKeys = $derived(orderedZones.map(getZoneItemKey));
+	let orderedZoneLabelMap = $derived(
+		new Map(orderedZones.map((z) => [getZoneItemKey(z), getZoneItemDisplayLabel(z)]))
+	);
+
+	let activeZonePickerSelection = $derived.by(() => {
+		if (workbench.scope === 'single-well') {
+			const ownKeys =
+				workbench.selectedZoneKeysWellId === workbench.wellId
+					? workbench.selectedZoneKeys
+					: [];
+			return resolveSelectedZoneKeys(orderedZones, workbench.selectedZones, ownKeys);
+		}
+		return workbench.selectedZones;
+	});
+
+	function handleZonePickerChange(nextKeys: string[]) {
+		if (workbench.scope === 'single-well') {
+			const nextNames = extractZoneNamesFromKeys(orderedZones, nextKeys);
+			workbench.setSingleWellZoneSelection(workbench.wellId, nextKeys, nextNames);
+		} else {
+			workbench.setZoneNames(nextKeys);
+		}
+	}
+
+	let scopedTopMeta = $derived.by(() => {
+		if (workbench.scope === 'single-well') {
+			const activeSummary = projectData.wells.find((w) => w.name === workbench.wellId);
+			const tops = wellData.tops?.length
+				? wellData.tops
+				: (activeSummary?.formation_tops ?? []);
+			return collectTopMetadataValues({
+				wellTops: tops,
+				projectWells: [],
+				includeProjectWells: false
+			});
+		}
+		return collectTopMetadataValues({
+			wellTops: wellData.tops,
+			projectWells: projectData.wells,
+			includeProjectWells: true
+		});
+	});
+
+	let blockOptions = $derived(
+		scopedTopMeta.hasUnassignedBlock
+			? [...scopedTopMeta.blocks, 'Unassigned']
+			: scopedTopMeta.blocks
+	);
+	let pressureSystemOptions = $derived(
+		scopedTopMeta.hasUnassignedSystem
+			? [...scopedTopMeta.pressureSystems, 'Unassigned']
+			: scopedTopMeta.pressureSystems
+	);
+
+	function toggleBlockFilter(block: string) {
+		if (workbench.selectedBlocks.includes(block)) {
+			workbench.selectedBlocks = workbench.selectedBlocks.filter((b) => b !== block);
+		} else {
+			workbench.selectedBlocks = [...workbench.selectedBlocks, block];
+		}
+	}
+
+	function togglePressureSystemFilter(sys: string) {
+		if (workbench.selectedPressureSystems.includes(sys)) {
+			workbench.selectedPressureSystems = workbench.selectedPressureSystems.filter(
+				(s) => s !== sys
+			);
+		} else {
+			workbench.selectedPressureSystems = [...workbench.selectedPressureSystems, sys];
+		}
+	}
+
+	// Drop stale zone/block/system selections when switching scope/well so they don't filter on
+	// items the active well doesn't have.
+	$effect(() => {
+		if (workbench.scope !== 'single-well') return;
+		if (
+			workbench.selectedZoneKeys.length > 0 &&
+			workbench.selectedZoneKeysWellId !== workbench.wellId
+		) {
+			workbench.selectedZoneKeys = [];
+			workbench.selectedZoneKeysWellId = null;
+		}
+		if (orderedZoneKeys.length > 0) {
+			if (
+				workbench.selectedZoneKeys.length > 0 &&
+				workbench.selectedZoneKeysWellId === workbench.wellId
+			) {
+				const validKeys = new Set(orderedZoneKeys);
+				const keptKeys = workbench.selectedZoneKeys.filter((k) => validKeys.has(k));
+				if (keptKeys.length !== workbench.selectedZoneKeys.length) {
+					const keptNames = extractZoneNamesFromKeys(orderedZones, keptKeys);
+					workbench.setSingleWellZoneSelection(workbench.wellId, keptKeys, keptNames);
+				}
+			}
+			const valid = new Set(orderedZoneNames);
+			const current = workbench.selectedZones;
+			const kept = current.filter((z) => valid.has(z));
+			if (kept.length !== current.length) workbench.selectedZones = kept;
+		}
+		if (workbench.selectedBlocks.length > 0) {
+			const validB = new Set(blockOptions);
+			const keptB = workbench.selectedBlocks.filter((b) => validB.has(b));
+			if (keptB.length !== workbench.selectedBlocks.length) {
+				workbench.selectedBlocks = keptB;
+			}
+		}
+		if (workbench.selectedPressureSystems.length > 0) {
+			const validS = new Set(pressureSystemOptions);
+			const keptS = workbench.selectedPressureSystems.filter((s) => validS.has(s));
+			if (keptS.length !== workbench.selectedPressureSystems.length) {
+				workbench.selectedPressureSystems = keptS;
+			}
+		}
+	});
 
 	let filterSummaryText = $derived.by(() => {
 		const parts: string[] = [];
@@ -256,8 +411,26 @@
 					: `Wells: ${sel.length}/${projectData.wells.length}`
 			);
 		}
-		if (workbench.selectedZones.length > 0) {
-			parts.push(formatZoneFilterSummary(orderedZoneNames, workbench.selectedZones));
+		if (workbench.selectedBlocks.length > 0) {
+			const sel = workbench.selectedBlocks;
+			parts.push(
+				sel.length <= 2 ? `Block: ${sel.join(', ')}` : `Blocks: ${sel.length}`
+			);
+		}
+		if (workbench.selectedPressureSystems.length > 0) {
+			const sel = workbench.selectedPressureSystems;
+			parts.push(
+				sel.length <= 2 ? `Sys: ${sel.join(', ')}` : `Systems: ${sel.length}`
+			);
+		}
+		if (activeZonePickerSelection.length > 0) {
+			parts.push(
+				formatZoneFilterSummary(
+					orderedZoneKeys,
+					activeZonePickerSelection,
+					orderedZoneLabelMap
+				)
+			);
 		}
 		if (workbench.depthFilter) {
 			parts.push(
@@ -277,8 +450,22 @@
 				`Wells (${projectData.selectedWellNames.length}/${projectData.wells.length}): ${projectData.selectedWellNames.join(', ') || 'None'}`
 			);
 		}
-		if (workbench.selectedZones.length > 0) {
-			lines.push(formatZoneFilterTooltip(orderedZoneNames, workbench.selectedZones));
+		if (workbench.selectedBlocks.length > 0) {
+			lines.push(`Fault Blocks (${workbench.selectedBlocks.length}): ${workbench.selectedBlocks.join(', ')}`);
+		}
+		if (workbench.selectedPressureSystems.length > 0) {
+			lines.push(
+				`Pressure Systems (${workbench.selectedPressureSystems.length}): ${workbench.selectedPressureSystems.join(', ')}`
+			);
+		}
+		if (activeZonePickerSelection.length > 0) {
+			lines.push(
+				formatZoneFilterTooltip(
+					orderedZoneKeys,
+					activeZonePickerSelection,
+					orderedZoneLabelMap
+				)
+			);
 		}
 		if (workbench.depthFilter) {
 			lines.push(
@@ -289,7 +476,11 @@
 	});
 
 	let hasActiveFilter = $derived(
-		hasWellFilter || workbench.selectedZones.length > 0 || workbench.depthFilter !== null
+		hasWellFilter ||
+			workbench.selectedZones.length > 0 ||
+			workbench.selectedBlocks.length > 0 ||
+			workbench.selectedPressureSystems.length > 0 ||
+			workbench.depthFilter !== null
 	);
 
 	let sortedProjects = $derived.by(() => {
@@ -323,19 +514,26 @@
 	);
 </script>
 
+<svelte:window
+	onkeydown={(e) => {
+		if (e.key === 'Escape') closeAllMenus();
+	}}
+/>
+
+<!-- Never scrolls horizontally: groups shrink and labels collapse at lg / xl breakpoints -->
 <header
-	class="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 select-none"
+	class="flex h-10 shrink-0 flex-nowrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-3 select-none"
 >
 	<!-- Left Group: Brand, Project Combobox, Scope Toggle, Well Switcher -->
-	<div class="flex items-center gap-2">
-		<div class="flex items-center gap-1.5 pr-1">
+	<div class="flex min-w-0 items-center gap-2">
+		<div class="flex shrink-0 items-center gap-1.5 pr-1">
 			<img src={logo} alt="quick_pp logo" class="h-6 w-6 shrink-0 object-contain" />
-			<span class="text-xs font-bold tracking-tight text-[var(--text-primary)]">quick_pp</span
+			<span class="hidden text-xs font-bold tracking-tight text-[var(--text-primary)] md:inline">quick_pp</span
 			>
 			{#if authState.appVersion}
 				<span
 					title="quick_pp v{authState.appVersion}"
-					class="mono-num rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 py-0.5 text-[9px] font-medium text-[var(--text-muted)]"
+					class="mono-num hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 py-0.5 text-[9px] xl:inline font-medium text-[var(--text-muted)]"
 				>
 					v{authState.appVersion}
 				</span>
@@ -372,12 +570,14 @@
 		<span class="text-[var(--border-hairline)]">/</span>
 
 		<!-- Project Selector -->
-		<div class="relative flex items-center gap-1">
-			<span class="text-[11px] font-medium text-[var(--text-muted)]">Project:</span>
+		<div class="relative flex min-w-0 items-center gap-1">
+			<span class="hidden text-[11px] font-medium text-[var(--text-muted)] xl:inline">Project:</span>
 			<select
+				aria-label="Project"
+				title="Project"
 				value={workbench.projectId != null ? String(workbench.projectId) : ''}
 				onchange={handleProjectChange}
-				class="h-7 min-w-[130px] rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
+				class="h-7 w-[150px] min-w-[96px] shrink rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0 text-xs font-medium text-[var(--text-primary)] focus:border-[var(--border-focus)] focus:outline-none"
 			>
 				{#if sortedProjects.length === 0}
 					<option value="">No Projects</option>
@@ -394,38 +594,69 @@
 				{/each}
 			</select>
 			{#if !authState.isDemoMode}
-				<button
-					type="button"
-					title="Create New Project"
-					onclick={() => {
-						showManageProjectPopover = false;
-						showNewProjectPopover = !showNewProjectPopover;
-					}}
-					class="flex h-7 w-7 items-center justify-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs font-semibold text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
-				>
-					+
-				</button>
-				{#if workbench.projectId}
+				<!-- Project actions: one labelled menu instead of unlabelled + / ✎ glyph buttons -->
+				<div class="relative">
 					<button
 						type="button"
-						title="Manage Project (Rename / Delete)"
-						onclick={openManageProjectPopover}
-						class="flex h-7 w-7 items-center justify-center rounded-sm border text-xs transition-colors {showManageProjectPopover
-							? 'border-[var(--accent-primary)] bg-blue-50 text-[var(--accent-primary)]'
-							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+						title="Project actions"
+						aria-label="Project actions"
+						aria-haspopup="menu"
+						aria-expanded={showProjectMenu}
+						onclick={() => {
+							showDataMenu = false;
+							showUserMenu = false;
+							showProjectMenu = !showProjectMenu;
+						}}
+						class="flex h-7 w-7 items-center justify-center rounded-sm transition-colors {showProjectMenu ||
+						showManageProjectPopover ||
+						showNewProjectPopover
+							? 'bg-blue-50 text-[var(--accent-primary)]'
+							: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
 					>
-						✎
+						<svg viewBox="0 0 16 16" class="h-4 w-4" fill="currentColor" aria-hidden="true">
+							<circle cx="3" cy="8" r="1.4" /><circle cx="8" cy="8" r="1.4" /><circle cx="13" cy="8" r="1.4" />
+						</svg>
 					</button>
-				{/if}
-				<button
-					type="button"
-					title="Import Petrophysical Handover Package (.zip)"
-					onclick={() => workbench.openImporter('handover')}
-					class="flex h-7 items-center gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
-				>
-					<span class="text-xs">📦</span>
-					<span class="hidden sm:inline">Import Package</span>
-				</button>
+					{#if showProjectMenu}
+						<button
+							type="button"
+							aria-label="Close project menu"
+							tabindex="-1"
+							class="fixed inset-0 z-40 cursor-default"
+							onclick={() => (showProjectMenu = false)}
+						></button>
+						<div
+							role="menu"
+							class="absolute top-8 left-0 z-50 w-52 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1 shadow-lg"
+						>
+							<button
+								type="button"
+								role="menuitem"
+								onclick={() => {
+									showProjectMenu = false;
+									showManageProjectPopover = false;
+									showNewProjectPopover = true;
+								}}
+								class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+							>
+								New project…
+							</button>
+							<button
+								type="button"
+								role="menuitem"
+								disabled={!workbench.projectId}
+								onclick={() => {
+									showProjectMenu = false;
+									showManageProjectPopover = false;
+									openManageProjectPopover();
+								}}
+								class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+							>
+								Rename / delete project…
+							</button>
+						</div>
+					{/if}
+				</div>
 			{/if}
 
 			{#if showNewProjectPopover}
@@ -447,6 +678,25 @@
 						bind:value={newProjDesc}
 						class="mb-2 h-7 w-full rounded-sm border border-[var(--border-hairline)] px-2 text-xs"
 					/>
+					<div class="mb-2">
+						<span class="mb-0.5 block text-[10px] font-medium text-[var(--text-muted)]">
+							Basis Contract (SSOT)
+						</span>
+						<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+							{#each [['total', 'Total · PHIT / SWT'], ['effective', 'Effective · PHIE / SWE']] as [bKey, bLbl]}
+								<button
+									type="button"
+									onclick={() => (newProjBasis = bKey as SatBasis)}
+									class="flex-1 px-1.5 py-1 text-[10px] font-semibold transition-colors {newProjBasis ===
+									bKey
+										? 'bg-[var(--accent-primary)] text-white'
+										: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									{bLbl}
+								</button>
+							{/each}
+						</div>
+					</div>
 					<div class="flex justify-end gap-1.5">
 						<button
 							type="button"
@@ -503,6 +753,26 @@
 							class="h-7 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs"
 						/>
 					</label>
+
+					<div class="mb-2">
+						<span class="mb-0.5 block text-[10px] text-[var(--text-muted)]">
+							Basis Contract (Project SSOT)
+						</span>
+						<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
+							{#each [['total', 'Total · PHIT / SWT'], ['effective', 'Effective · PHIE / SWE']] as [bKey, bLbl]}
+								<button
+									type="button"
+									onclick={() => (editProjBasis = bKey as SatBasis)}
+									class="flex-1 px-1.5 py-1 text-[10px] font-semibold transition-colors {editProjBasis ===
+									bKey
+										? 'bg-[var(--accent-primary)] text-white'
+										: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									{bLbl}
+								</button>
+							{/each}
+						</div>
+					</div>
 
 					{#if mgmtError}
 						<div
@@ -568,7 +838,9 @@
 
 		<!-- Scope Segmented Toggle -->
 		<div
-			class="flex h-7 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
+			role="group"
+			aria-label="Workbench scope"
+			class="flex h-7 shrink-0 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5"
 		>
 			<button
 				type="button"
@@ -578,41 +850,42 @@
 					? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-2xs'
 					: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 			>
-				Single Well
+				Single<span class="hidden xl:inline"> Well</span>
 			</button>
 			<button
 				type="button"
 				onclick={() => {
 					workbench.scope = 'multi-well';
-					if (workbench.multiWellStep === 'shf') {
-						workbench.centerPaneMultiWellView = 'stick-plot';
-					}
+					workbench.collapseExpandedSectionWell();
 				}}
 				class="h-6 rounded-xs px-2 text-[11px] font-medium transition-colors {workbench.scope ===
 				'multi-well'
 					? 'bg-[var(--bg-surface)] font-semibold text-[var(--accent-primary)] shadow-2xs'
 					: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 			>
-				Multi-Well Field
+				Multi<span class="hidden xl:inline">-Well Field</span>
 			</button>
 		</div>
 
 		<!-- Well Switcher (< Well Dropdown >) -->
 		{#if sortedWells.length > 0}
 			<span class="text-[var(--border-hairline)]">/</span>
-			<div class="relative flex items-center gap-0.5">
+			<div class="relative flex min-w-0 items-center gap-0.5">
 				<button
 					type="button"
-					title="Previous Well"
+					title="Previous well"
+					aria-label="Previous well"
 					onclick={() => projectData.stepWell(-1)}
-					class="flex h-7 w-6 items-center justify-center rounded-l-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+					class="flex h-7 w-6 shrink-0 items-center justify-center rounded-l-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
 				>
-					◄
+					‹
 				</button>
 				<select
+					aria-label="Active well"
+					title="Active well"
 					value={workbench.wellId ?? ''}
 					onchange={handleWellChange}
-					class="mono-num h-7 min-w-[125px] border-y border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0 text-xs font-semibold text-[var(--text-primary)] focus:outline-none"
+					class="mono-num h-7 w-[130px] min-w-[84px] shrink border-y border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 py-0 text-xs font-semibold text-[var(--text-primary)] focus:outline-none"
 				>
 					{#each sortedWells as w (w.name)}
 						<option value={w.name}>{w.name}</option>
@@ -620,22 +893,26 @@
 				</select>
 				<button
 					type="button"
-					title="Next Well"
+					title="Next well"
+					aria-label="Next well"
 					onclick={() => projectData.stepWell(1)}
-					class="flex h-7 w-6 items-center justify-center rounded-r-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
+					class="flex h-7 w-6 shrink-0 items-center justify-center rounded-r-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-sm text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]"
 				>
-					►
+					›
 				</button>
 				{#if workbench.wellId && !authState.isDemoMode}
 					<button
 						type="button"
-						title="Manage Active Well (Rename / Delete)"
+						title="Rename / delete well {workbench.wellId}"
+						aria-label="Rename or delete active well"
 						onclick={openManageWellPopover}
-						class="ml-0.5 flex h-7 w-7 items-center justify-center rounded-sm border text-xs transition-colors {showManageWellPopover
-							? 'border-[var(--accent-primary)] bg-blue-50 text-[var(--accent-primary)]'
-							: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+						class="ml-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-sm transition-colors {showManageWellPopover
+							? 'bg-blue-50 text-[var(--accent-primary)]'
+							: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
 					>
-						✎
+						<svg viewBox="0 0 16 16" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true">
+							<path d="M10.5 2.5l3 3L6 13H3v-3l7.5-7.5Z" />
+						</svg>
 					</button>
 				{/if}
 
@@ -730,9 +1007,10 @@
 	</div>
 
 	<!-- Center Group: Global Depth & Zone Filter Pill -->
-	<div class="relative flex items-center gap-1">
+	<div class="relative flex min-w-0 items-center gap-1">
 		<button
 			type="button"
+			aria-label="Filter: {filterSummaryText}"
 			title={filterSummaryTooltip}
 			onclick={() => {
 				minDepthInput = workbench.depthFilter
@@ -743,18 +1021,22 @@
 					: '';
 				showFilterPopover = !showFilterPopover;
 			}}
-			class="flex h-7 items-center gap-1.5 rounded-sm border px-2.5 text-xs transition-colors {hasActiveFilter
+			class="flex h-7 min-w-0 items-center gap-1.5 rounded-sm border px-2 text-xs transition-colors {hasActiveFilter
 				? 'border-blue-500 bg-blue-50 font-medium text-blue-800'
 				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
 		>
-			<span class="text-[10px] text-[var(--text-muted)] uppercase">Filter:</span>
-			<span class="mono-num max-w-[260px] truncate">{filterSummaryText}</span>
+			<svg viewBox="0 0 16 16" class="h-3.5 w-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true">
+				<path d="M2 3h12L9.5 8.5V13l-3-1.5v-3L2 3Z" />
+			</svg>
+			<span class="hidden text-[10px] text-[var(--text-muted)] uppercase 2xl:inline">Filter:</span>
+			<span class="mono-num hidden min-w-0 max-w-[140px] truncate lg:inline xl:max-w-[200px] 2xl:max-w-[260px]">{filterSummaryText}</span>
 		</button>
 
 		{#if hasActiveFilter}
 			<button
 				type="button"
 				title="Clear Well, Zone & Depth Filters"
+				aria-label="Clear filters"
 				onclick={() => {
 					workbench.clearFilters();
 					projectData.selectedWellNames = projectData.wells.map((w) => w.name);
@@ -766,14 +1048,50 @@
 			</button>
 		{/if}
 
+		<!-- Always-visible Global Project SSOT Basis Contract Toggle (PHIT/SWT | PHIE/SWE) -->
+		<div
+			role="group"
+			aria-label="Global porosity-saturation basis contract"
+			title="Project-level SSOT Porosity–Saturation Basis Contract enforced across Core Parity, Permeability, DRT, SHF, Reservoir Summary, Volumetrics, Reports, and Deliverables"
+			class="flex h-7 shrink-0 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
+		>
+			<span class="hidden px-1.5 text-[10px] font-medium text-[var(--text-muted)] uppercase xl:inline"
+				>Basis</span
+			>
+			<button
+				type="button"
+				disabled={projectData.isUpdatingBasis}
+				aria-pressed={projectData.poroSatBasis === 'total'}
+				onclick={() => projectData.setProjectBasis('total')}
+				class="mono-num h-5.5 rounded-xs px-1.5 font-semibold transition-colors {projectData.poroSatBasis ===
+				'total'
+					? 'bg-[var(--accent-primary)] text-white'
+					: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+			>
+				PHIT/SWT
+			</button>
+			<button
+				type="button"
+				disabled={projectData.isUpdatingBasis}
+				aria-pressed={projectData.poroSatBasis === 'effective'}
+				onclick={() => projectData.setProjectBasis('effective')}
+				class="mono-num h-5.5 rounded-xs px-1.5 font-semibold transition-colors {projectData.poroSatBasis ===
+				'effective'
+					? 'bg-[var(--accent-primary)] text-white'
+					: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
+			>
+				PHIE/SWE
+			</button>
+		</div>
+
 		<!-- Always-visible Global Depth Display Unit Toggle (m / ft) -->
 		<div
 			role="group"
 			aria-label="Global depth display unit"
 			title="Global depth display unit across all logs, headers, tables, and plots"
-			class="flex h-7 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
+			class="flex h-7 shrink-0 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[11px]"
 		>
-			<span class="px-1.5 text-[10px] font-medium text-[var(--text-muted)] uppercase"
+			<span class="hidden px-1.5 text-[10px] font-medium text-[var(--text-muted)] uppercase xl:inline"
 				>Depth</span
 			>
 			<button
@@ -932,11 +1250,91 @@
 					</label>
 				</div>
 
+				{#if blockOptions.length > 0}
+					<div class="mb-2.5">
+						<div class="mb-1 flex items-center justify-between">
+							<span class="text-[10px] font-semibold text-[var(--text-muted)] uppercase">
+								Fault Block / Compartment
+								{#if workbench.selectedBlocks.length > 0}
+									<span class="mono-num text-[var(--accent-primary)]">
+										({workbench.selectedBlocks.length}/{blockOptions.length})
+									</span>
+								{/if}
+							</span>
+							{#if workbench.selectedBlocks.length > 0}
+								<button
+									type="button"
+									onclick={() => (workbench.selectedBlocks = [])}
+									class="text-[10px] font-medium text-slate-600 hover:underline"
+								>
+									Clear
+								</button>
+							{/if}
+						</div>
+						<div class="flex flex-wrap gap-1">
+							{#each blockOptions as blk (blk)}
+								{@const active = workbench.selectedBlocks.includes(blk)}
+								<button
+									type="button"
+									onclick={() => toggleBlockFilter(blk)}
+									class="rounded-xs border px-1.5 py-0.5 text-[10px] font-medium transition-colors {active
+										? 'border-indigo-500 bg-indigo-600 text-white'
+										: blk === 'Unassigned'
+											? 'border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									{blk}
+								</button>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
+				{#if pressureSystemOptions.length > 0}
+					<div class="mb-2.5">
+						<div class="mb-1 flex items-center justify-between">
+							<span class="text-[10px] font-semibold text-[var(--text-muted)] uppercase">
+								Pressure System
+								{#if workbench.selectedPressureSystems.length > 0}
+									<span class="mono-num text-[var(--accent-primary)]">
+										({workbench.selectedPressureSystems.length}/{pressureSystemOptions.length})
+									</span>
+								{/if}
+							</span>
+							{#if workbench.selectedPressureSystems.length > 0}
+								<button
+									type="button"
+									onclick={() => (workbench.selectedPressureSystems = [])}
+									class="text-[10px] font-medium text-slate-600 hover:underline"
+								>
+									Clear
+								</button>
+							{/if}
+						</div>
+						<div class="flex flex-wrap gap-1">
+							{#each pressureSystemOptions as sys (sys)}
+								{@const active = workbench.selectedPressureSystems.includes(sys)}
+								<button
+									type="button"
+									onclick={() => togglePressureSystemFilter(sys)}
+									class="rounded-xs border px-1.5 py-0.5 text-[10px] font-medium transition-colors {active
+										? 'border-teal-500 bg-teal-600 text-white'
+										: sys === 'Unassigned'
+											? 'border-dashed border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-muted)] hover:bg-[var(--bg-subtle)]'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-app)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+								>
+									{sys}
+								</button>
+							{/each}
+						</div>
+					</div>
+				{/if}
+
 				{#if orderedZones.length > 0}
 					<ZoneFilterPicker
 						zones={orderedZones}
-						selected={workbench.selectedZones}
-						onchange={(next) => (workbench.selectedZones = next)}
+						selected={activeZonePickerSelection}
+						onchange={handleZonePickerChange}
 						variant="list"
 						depthUnit={depthDisplay.unit}
 						title="Formation Zones"
@@ -963,8 +1361,8 @@
 		{/if}
 	</div>
 
-	<!-- Right Group: Import Data, Export Dropdown, AI Assistant -->
-	<div class="flex items-center gap-1.5">
+	<!-- Right Group: Data menu, Guide & AI icon toggles, Account menu -->
+	<div class="flex shrink-0 items-center gap-1">
 		{#if authState.isDemoMode}
 			<button
 				type="button"
@@ -976,36 +1374,85 @@
 				{isResettingDemo ? 'Resetting…' : 'Reset Demo'}
 			</button>
 		{/if}
-		<button
-			type="button"
-			onclick={() => (workbench.importerOpen = true)}
-			class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
-		>
-			Import Data
-		</button>
-
+		<!-- Data menu: Import (well data, project package) + Export -->
 		<div class="relative">
 			<button
 				type="button"
-				onclick={() => (showExportMenu = !showExportMenu)}
-				class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+				title="Import & export data"
+				aria-label="Data: import and export"
+				aria-haspopup="menu"
+				aria-expanded={showDataMenu}
+				onclick={() => {
+					const next = !showDataMenu;
+					closeAllMenus();
+					showDataMenu = next;
+				}}
+				class="flex h-7 items-center gap-1.5 rounded-sm border px-2 text-xs font-medium transition-colors {showDataMenu
+					? 'border-[var(--accent-primary)] bg-blue-50 text-[var(--accent-primary)]'
+					: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'}"
 			>
-				Export ▾
+				<svg viewBox="0 0 16 16" class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+					<path d="M5 6.5 8 3.5l3 3M8 3.5V10M3 10.5v2h10v-2" />
+				</svg>
+				<span class="hidden lg:inline">Data</span>
+				<span class="text-[10px] text-[var(--text-muted)]">▾</span>
 			</button>
-			{#if showExportMenu}
+			{#if showDataMenu}
+				<button
+					type="button"
+					aria-label="Close data menu"
+					tabindex="-1"
+					class="fixed inset-0 z-40 cursor-default"
+					onclick={() => (showDataMenu = false)}
+				></button>
 				<div
-					class="absolute top-8 right-0 z-50 w-64 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1 shadow-lg"
+					role="menu"
+					class="absolute top-8 right-0 z-50 max-h-[calc(100vh-4rem)] w-72 overflow-y-auto rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1 shadow-lg"
 				>
 					<div
 						class="px-3 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
 					>
-						Handover Bundles & LAS
+						Import
+					</div>
+					<button
+						type="button"
+						role="menuitem"
+						onclick={() => {
+							showDataMenu = false;
+							// Keep the last-used well-data tab, but never land on the package tab
+							if (workbench.importerTab === 'handover') workbench.openImporter('las');
+							else workbench.importerOpen = true;
+						}}
+						class="block w-full px-3 py-1.5 text-left text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+					>
+						Well data…
+						<span class="block text-[10px] font-normal text-[var(--text-muted)]">Logs, tops, cores, surveys and ancillary files</span>
+					</button>
+					{#if !authState.isDemoMode}
+						<button
+							type="button"
+							role="menuitem"
+							onclick={() => {
+								showDataMenu = false;
+								workbench.openImporter('handover');
+							}}
+							class="block w-full px-3 py-1.5 text-left text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+						>
+							Project package (.zip)…
+							<span class="block text-[10px] font-normal text-[var(--text-muted)]">Petrophysical handover package or project archive</span>
+						</button>
+					{/if}
+					<div class="my-1 border-t border-[var(--border-hairline)]"></div>
+					<div
+						class="px-3 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
+					>
+						Export · Reports
 					</div>
 					<button
 						type="button"
 						disabled={!workbench.projectId}
 						onclick={() => {
-							showExportMenu = false;
+							showDataMenu = false;
 							if (workbench.scope === 'multi-well') {
 								workbench.multiWellStep = 'report';
 							} else {
@@ -1019,22 +1466,66 @@
 							: 'Generate Well CPI Dossier (MD / PDF)'}
 					</button>
 					<div class="my-1 border-t border-[var(--border-hairline)]"></div>
+					<div
+						class="px-3 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
+					>
+						Data Packages (re-importable)
+					</div>
 					<button
 						type="button"
 						disabled={!workbench.projectId || projectData.wells.length === 0}
-						onclick={exportProjectHandoverZip}
-						class="block w-full px-3 py-1.5 text-left text-xs font-medium text-[var(--accent-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+						onclick={() => {
+							showDataMenu = false;
+							workbench.openDeliverablesExport('project_archive');
+						}}
+						title="Raw + interpreted logs, all ancillary data and parameters. No deliverables."
+						class="block w-full px-3 py-1.5 text-left text-xs font-semibold text-blue-700 hover:bg-blue-50/80 disabled:opacity-40"
 					>
-						Project Handover Package (.zip)
+						🗄 Project Archive...
+					</button>
+					<button
+						type="button"
+						disabled={!workbench.projectId || projectData.wells.length === 0}
+						onclick={() => {
+							showDataMenu = false;
+							workbench.openDeliverablesExport('interpretation');
+						}}
+						title="Interpreted curves, parameters, tops & contacts. Re-imports on top of an existing project."
+						class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+					>
+						Interpretation Package...
 					</button>
 					<button
 						type="button"
 						disabled={!workbench.projectId || !workbench.wellId}
-						onclick={exportActiveWellHandoverZip}
+						onclick={exportActiveWellArchiveZip}
+						title="One-click Project Archive of the active well only"
 						class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
 					>
-						Active Well Handover ({workbench.wellId || 'Well'} .zip)
+						Active Well Archive ({workbench.wellId || 'Well'} .zip)
 					</button>
+					<div class="my-1 border-t border-[var(--border-hairline)]"></div>
+					<div
+						class="px-3 py-1 text-[10px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
+					>
+						Deliverables
+					</div>
+					<div class="grid grid-cols-2 gap-1 px-2.5 pb-1">
+						{#each [{ id: 'static_model', label: 'Static Model...' }, { id: 'dynamic_model', label: 'Dynamic Model...' }, { id: 'resource_assessment', label: 'PRMS Resources...' }, { id: 'full_handover', label: 'Complete...' }] as d}
+							<button
+								type="button"
+								disabled={!workbench.projectId || projectData.wells.length === 0}
+								onclick={() => {
+									showDataMenu = false;
+									workbench.openDeliverablesExport(d.id as ExportProfileId);
+								}}
+								class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-left text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+							>
+								{d.label}
+							</button>
+						{/each}
+					</div>
+					<div class="my-1 border-t border-[var(--border-hairline)]"></div>
 					<button
 						type="button"
 						disabled={!workbench.projectId || !workbench.wellId}
@@ -1068,56 +1559,77 @@
 			{/if}
 		</div>
 
+		<div class="mx-0.5 h-4 w-[1px] shrink-0 bg-[var(--border-hairline)]"></div>
+
+		<!-- Icon toggles: borderless when off, tinted when on -->
 		<button
 			type="button"
-			title="Open Petrophysical Workflow Guide & SSOT Reference"
-			onclick={() => workbench.openWorkflowGuide()}
-			class="h-7 rounded-sm border px-2.5 text-xs font-medium transition-colors {workbench.workflowGuideOpen
-				? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
-				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'}"
+			title={workbench.workflowGuideOpen ? 'Close workflow guide' : 'Open workflow guide & technical reference'}
+			aria-label="Workflow guide"
+			aria-pressed={workbench.workflowGuideOpen}
+			onclick={() =>
+				workbench.workflowGuideOpen
+					? workbench.closeWorkflowGuide()
+					: workbench.openWorkflowGuide()}
+			class="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm transition-colors {workbench.workflowGuideOpen
+				? 'bg-blue-50 text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40'
+				: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
 		>
-			<span class="mr-1">📖</span>Guide
+			<svg viewBox="0 0 16 16" class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true">
+				<path d="M8 4.2C6.6 3.2 4.6 3 2.5 3.3v9c2.1-.3 4.1-.1 5.5.9 1.4-1 3.4-1.2 5.5-.9v-9C11.4 3 9.4 3.2 8 4.2Zm0 0v9" />
+			</svg>
 		</button>
 
 		<button
 			type="button"
+			title={workbench.aiDrawerOpen ? 'Close AI assistant' : 'Open AI assistant'}
+			aria-label="AI assistant"
+			aria-pressed={workbench.aiDrawerOpen}
 			onclick={() => (workbench.aiDrawerOpen = !workbench.aiDrawerOpen)}
-			class="h-7 rounded-sm border px-2.5 text-xs font-medium transition-colors {workbench.aiDrawerOpen
-				? 'border-blue-600 bg-blue-600 text-white'
-				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'}"
+			class="flex h-7 w-7 shrink-0 items-center justify-center rounded-sm transition-colors {workbench.aiDrawerOpen
+				? 'bg-blue-50 text-[var(--accent-primary)] ring-1 ring-[var(--accent-primary)]/40'
+				: 'text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]'}"
 		>
-			AI Assistant
+			<svg viewBox="0 0 16 16" class="h-4 w-4" fill="currentColor" aria-hidden="true">
+				<path d="M6.5 1.5 7.6 5a2 2 0 0 0 1.3 1.3l3.6 1.2-3.6 1.1A2 2 0 0 0 7.6 10l-1.1 3.5L5.4 10a2 2 0 0 0-1.3-1.3L.5 7.5l3.6-1.2A2 2 0 0 0 5.4 5l1.1-3.5ZM12.5 9.5l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5 1.5-.5.5-1.5Z" />
+			</svg>
 		</button>
-
-		{#if authState.isAdmin && !authState.isDemoMode}
-			<button
-				type="button"
-				onclick={() => (authState.uamModalOpen = true)}
-				class="h-7 rounded-sm border border-blue-200 bg-blue-50 px-2.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
-			>
-				UAM Console
-			</button>
-		{/if}
 
 		{#if authState.user && !authState.isDemoMode}
 			<div class="relative">
 				<button
 					type="button"
-					onclick={() => (showUserMenu = !showUserMenu)}
-					class="flex h-7 items-center gap-1.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+					title="Account{authState.isAdmin ? ' & user access management' : ''}"
+					aria-haspopup="menu"
+					aria-expanded={showUserMenu}
+					onclick={() => {
+						const next = !showUserMenu;
+						closeAllMenus();
+						showUserMenu = next;
+					}}
+					class="flex h-7 items-center gap-1.5 rounded-sm px-1.5 text-xs font-medium transition-colors {showUserMenu
+						? 'bg-blue-50 text-[var(--accent-primary)]'
+						: 'text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]'}"
 				>
 					<span
-						class="flex h-4 w-4 items-center justify-center rounded-xs bg-[var(--accent-primary)] text-[9px] font-bold text-white"
+						class="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent-primary)] text-[9px] font-bold text-white"
 					>
 						{authState.userInitials}
 					</span>
-					<span class="max-w-[96px] truncate font-semibold"
+					<span class="hidden max-w-[96px] truncate font-semibold lg:inline"
 						>{authState.user.username}</span
 					>
 					<span class="text-[10px] text-[var(--text-muted)]">▾</span>
 				</button>
 
 				{#if showUserMenu}
+					<button
+						type="button"
+						aria-label="Close account menu"
+						tabindex="-1"
+						class="fixed inset-0 z-40 cursor-default"
+						onclick={() => (showUserMenu = false)}
+					></button>
 					<div
 						class="absolute top-8 right-0 z-50 w-56 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-1 shadow-lg"
 					>
@@ -1146,7 +1658,8 @@
 								}}
 								class="block w-full px-3 py-1.5 text-left text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
 							>
-								User Access Management (UAM)
+								UAM Console
+								<span class="block text-[10px] font-normal text-[var(--text-muted)]">Users, roles and access</span>
 							</button>
 						{/if}
 
@@ -1158,7 +1671,7 @@
 							}}
 							class="block w-full px-3 py-1.5 text-left text-xs text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
 						>
-							Account Security & Password
+							Account Profile & Security
 						</button>
 
 						<div class="my-1 border-t border-[var(--border-hairline)]"></div>

@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Any, Dict, Optional, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -99,9 +99,14 @@ def refine_coal_mask(
     adaptive_shoulder: bool = True,
     max_adaptive_pts: int = 2,
     rhob_shoulder_max: float = 2.35,
+    reject_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Refine a boolean coal mask by bridging thin non-coal gaps, applying top/bottom buffers,
     and adaptively recovering shoulder bed transition samples.
+
+    When ``reject_mask`` is provided (e.g. caliper/DRHO washouts, high-GR shales, or
+    low-RT non-coal zones), gap bridging, boundary buffering, and adaptive shoulder
+    tracing will never expand into rejected samples.
 
     Args:
         base_mask (np.ndarray): 1D boolean array indicating initially flagged coal intervals.
@@ -112,6 +117,7 @@ def refine_coal_mask(
         adaptive_shoulder (bool, optional): Whether to dynamically extend boundaries into continuous density recovery ramps. Defaults to True.
         max_adaptive_pts (int, optional): Maximum additional samples to trace into the shoulder ramp. Defaults to 2.
         rhob_shoulder_max (float, optional): Maximum bulk density considered part of the coal shoulder transition. Defaults to 2.35.
+        reject_mask (np.ndarray, optional): 1D boolean mask of samples forbidden from coal expansion.
 
     Returns:
         np.ndarray: 1D boolean array of refined coal/shoulder flags.
@@ -121,6 +127,23 @@ def refine_coal_mask(
     if n == 0 or not mask.any():
         return mask
 
+    rhob_arr = np.asarray(rhob, dtype=float) if rhob is not None else None
+    nphi_arr = np.asarray(nphi, dtype=float) if nphi is not None else None
+    if reject_mask is not None:
+        rej = np.asarray(reject_mask, dtype=bool).ravel()
+        if rej.size != n:
+            rej = np.broadcast_to(rej, (n,)).astype(bool)
+        rej = rej & (~mask)
+    else:
+        rej = np.zeros(n, dtype=bool)
+
+    def _is_gas_or_clean_sand(idx: int) -> bool:
+        if rhob_arr is None or nphi_arr is None:
+            return False
+        r_v = rhob_arr[idx]
+        n_v = nphi_arr[idx]
+        return bool(np.isfinite(r_v) and np.isfinite(n_v) and n_v < 0.12 and r_v > 2.10)
+
     # 1. Morphological Gap Bridging: close narrow non-coal gaps between coal seams
     if bridge_gap > 0:
         true_indices = np.where(mask)[0]
@@ -129,21 +152,40 @@ def refine_coal_mask(
             for k in range(len(diffs)):
                 gap_len = diffs[k] - 1
                 if 0 < gap_len <= bridge_gap:
-                    mask[true_indices[k] + 1 : true_indices[k + 1]] = True
+                    lo = int(true_indices[k]) + 1
+                    hi = int(true_indices[k + 1])
+                    if not rej[lo:hi].any() and not any(
+                        _is_gas_or_clean_sand(j) for j in range(lo, hi)
+                    ):
+                        mask[lo:hi] = True
 
-    # 2. Boundary Buffer: symmetric dilation at top and bottom edges
+    # 2. Boundary Buffer: outward dilation at top and bottom edges, respecting reject_mask & gas sand
     if buffer_pts > 0 and mask.any():
+        padded = np.pad(mask, (1, 1), mode="constant", constant_values=False)
+        diffs_b = np.diff(padded.astype(np.int8))
+        b_starts = np.where(diffs_b == 1)[0]
+        b_ends = np.where(diffs_b == -1)[0]
         dilated = mask.copy()
-        for step in range(1, buffer_pts + 1):
-            dilated[step:] |= mask[:-step]
-            dilated[:-step] |= mask[step:]
+        for start, end in zip(b_starts, b_ends, strict=False):
+            for step in range(1, buffer_pts + 1):
+                idx = int(start) - step
+                if idx < 0 or rej[idx] or _is_gas_or_clean_sand(idx):
+                    break
+                dilated[idx] = True
+            for step in range(buffer_pts):
+                idx = int(end) + step
+                if idx >= n or rej[idx] or _is_gas_or_clean_sand(idx):
+                    break
+                dilated[idx] = True
         mask = dilated
 
     # 3. Adaptive Shoulder Recovery: trace upward and downward through the density transition ramp
-    if adaptive_shoulder and rhob is not None and mask.any() and max_adaptive_pts > 0:
-        rhob_arr = np.asarray(rhob, dtype=float)
-        nphi_arr = np.asarray(nphi, dtype=float) if nphi is not None else None
-
+    if (
+        adaptive_shoulder
+        and rhob_arr is not None
+        and mask.any()
+        and max_adaptive_pts > 0
+    ):
         padded = np.pad(mask, (1, 1), mode="constant", constant_values=False)
         diffs = np.diff(padded.astype(np.int8))
         run_starts = np.where(diffs == 1)[0]
@@ -155,6 +197,8 @@ def refine_coal_mask(
             steps = 0
             prev_rhob = rhob_arr[start] if np.isfinite(rhob_arr[start]) else 2.0
             while cur_idx >= 0 and steps < max_adaptive_pts:
+                if rej[cur_idx] or _is_gas_or_clean_sand(cur_idx):
+                    break
                 r_val = rhob_arr[cur_idx]
                 if not np.isfinite(r_val) or r_val > rhob_shoulder_max:
                     break
@@ -162,11 +206,6 @@ def refine_coal_mask(
                 # with small allowance for noise (0.05 g/cc)
                 if r_val < prev_rhob - 0.05:
                     break
-                # Guard against gas sand: low NPHI with crossover
-                if nphi_arr is not None:
-                    n_val = nphi_arr[cur_idx]
-                    if np.isfinite(n_val) and n_val < 0.12 and r_val > 2.10:
-                        break
                 mask[cur_idx] = True
                 prev_rhob = r_val
                 cur_idx -= 1
@@ -177,21 +216,322 @@ def refine_coal_mask(
             steps = 0
             prev_rhob = rhob_arr[end - 1] if np.isfinite(rhob_arr[end - 1]) else 2.0
             while cur_idx < n and steps < max_adaptive_pts:
+                if rej[cur_idx] or _is_gas_or_clean_sand(cur_idx):
+                    break
                 r_val = rhob_arr[cur_idx]
                 if not np.isfinite(r_val) or r_val > rhob_shoulder_max:
                     break
                 if r_val < prev_rhob - 0.05:
                     break
-                if nphi_arr is not None:
-                    n_val = nphi_arr[cur_idx]
-                    if np.isfinite(n_val) and n_val < 0.12 and r_val > 2.10:
-                        break
                 mask[cur_idx] = True
                 prev_rhob = r_val
                 cur_idx += 1
                 steps += 1
 
     return mask
+
+
+def _to_1d_float(values, n: int) -> Optional[np.ndarray]:
+    """Convert an optional array-like curve to a 1D float numpy array of length ``n``."""
+    if values is None:
+        return None
+    arr = pd.to_numeric(pd.Series(values), errors="coerce").to_numpy(dtype=float)
+    if arr.size != n:
+        return None
+    return arr
+
+
+def evaluate_coal_flagging(
+    nphi,
+    rhob,
+    rhob_threshold: float = 2.0,
+    nphi_threshold: float = 0.30,
+    window_size: int = 21,
+    trend_factor: float = 0.1,
+    include_extreme: bool = True,
+    gr=None,
+    gr_max: Optional[float] = 85.0,
+    rt=None,
+    rt_min: Optional[float] = 5.0,
+    rt_contrast_min: float = 1.5,
+    dtc=None,
+    dtc_min: Optional[float] = 105.0,
+    pef=None,
+    pef_max: Optional[float] = 2.0,
+    dcali=None,
+    washout_dcali: float = 1.5,
+    drho=None,
+    drho_max: Optional[float] = 0.15,
+    exclude_washout: bool = True,
+    buffer_pts: int = 0,
+    bridge_gap: int = 0,
+    adaptive_shoulder: bool = False,
+    max_adaptive_pts: int = 2,
+    rhob_shoulder_max: Optional[float] = None,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Multi-log borehole-aware coal detection returning ``(mask, diagnostics)``.
+
+    Primary screening uses bulk density (low ``RHOB``) and neutron porosity (high ``NPHI``)
+    with a rolling-median local trend check plus thick-seam extreme fallback. Supporting
+    logs (``GR``/``CGR``, ``RT``, ``DTC``, ``PEF``, ``DCALI``, ``DRHO``) are used when
+    provided to distinguish genuine coal seams from washed-out shales and washed-out sands:
+
+    - **Washed-out / pad-standoff intervals** (``DCALI >= washout_dcali`` or
+      ``|DRHO| >= drho_max``): rejected as badhole unless confirmed by independent deep /
+      non-pad coal physics (ultra-low ``RHOB < 1.65`` + low ``GR`` + high ``RT`` + slow
+      coal ``DTC >= dtc_min``).
+    - **In-gauge intervals**: high-GR shales and low-RT non-coal zones are rejected, while
+      preserving thin coals (via local ``RT / median(RT)`` contrast) and uranium-enriched
+      ultra-low-density coals (``RHOB < 1.65`` with strong ``RT`` or low ``PEF``, or when
+      ``RT`` is absent).
+    """
+    rhob_s = pd.to_numeric(pd.Series(rhob), errors="coerce").reset_index(drop=True)
+    nphi_s = pd.to_numeric(pd.Series(nphi), errors="coerce").reset_index(drop=True)
+    n = len(rhob_s)
+    empty_diag: Dict[str, Any] = {
+        "candidates": 0,
+        "rejected_washout": 0,
+        "rejected_gr": 0,
+        "rejected_rt": 0,
+        "rescued_washout_coal": 0,
+        "base_count": 0,
+        "final_count": 0,
+        "guards_active": {
+            "washout": False,
+            "gr": False,
+            "rt": False,
+            "dtc": False,
+            "pef": False,
+        },
+    }
+    if n == 0 or len(nphi_s) != n:
+        return np.zeros(n, dtype=bool), empty_diag
+
+    rhob_arr = rhob_s.to_numpy(dtype=float)
+    nphi_arr = nphi_s.to_numpy(dtype=float)
+    valid = np.isfinite(rhob_arr) & np.isfinite(nphi_arr)
+    if not valid.any():
+        return np.zeros(n, dtype=bool), empty_diag
+
+    win = max(int(window_size), 3)
+    tf = max(float(trend_factor), 0.0)
+    rhob_th = float(rhob_threshold)
+    nphi_th = float(nphi_threshold)
+
+    threshold_cond = valid & (rhob_arr < rhob_th) & (nphi_arr > nphi_th)
+    if tf > 1e-6:
+        # Rolling median prevents thick coal seams from pulling down their own baseline
+        rhob_trend = (
+            rhob_s.rolling(window=win, center=True, min_periods=1)
+            .median()
+            .to_numpy(dtype=float)
+        )
+        nphi_trend = (
+            nphi_s.rolling(window=win, center=True, min_periods=1)
+            .median()
+            .to_numpy(dtype=float)
+        )
+        trend_cond = (
+            np.isfinite(rhob_trend)
+            & np.isfinite(nphi_trend)
+            & (rhob_arr < rhob_trend * (1.0 - tf))
+            & (nphi_arr > nphi_trend * (1.0 + tf))
+        )
+        cand = threshold_cond & trend_cond
+        if include_extreme:
+            extreme_cond = (
+                valid
+                & (rhob_arr < min(rhob_th - 0.12, 1.85))
+                & (nphi_arr > max(nphi_th + 0.05, 0.38))
+            )
+            cand = cand | extreme_cond
+    else:
+        cand = threshold_cond
+
+    # Supporting curve preparation
+    gr_arr = _to_1d_float(gr, n)
+    rt_arr = _to_1d_float(rt, n)
+    dtc_arr = _to_1d_float(dtc, n)
+    pef_arr = _to_1d_float(pef, n)
+    dcali_arr = _to_1d_float(dcali, n)
+    drho_arr = _to_1d_float(drho, n)
+
+    # Borehole quality (washout / density pad standoff)
+    is_dcali_bad = np.zeros(n, dtype=bool)
+    if dcali_arr is not None and float(washout_dcali) > 0:
+        is_dcali_bad = np.isfinite(dcali_arr) & (dcali_arr >= float(washout_dcali))
+
+    is_drho_bad = np.zeros(n, dtype=bool)
+    if drho_arr is not None and drho_max is not None and float(drho_max) > 0:
+        is_drho_bad = np.isfinite(drho_arr) & (np.abs(drho_arr) >= float(drho_max))
+
+    washout_active = bool(exclude_washout) and (
+        (dcali_arr is not None and np.isfinite(dcali_arr).any())
+        or (
+            drho_arr is not None
+            and drho_max is not None
+            and float(drho_max) > 0
+            and np.isfinite(drho_arr).any()
+        )
+    )
+    is_washout = (
+        (is_dcali_bad | is_drho_bad) if washout_active else np.zeros(n, dtype=bool)
+    )
+
+    # Gamma Ray guard
+    gr_active = gr_arr is not None and gr_max is not None and np.isfinite(gr_arr).any()
+    has_gr = np.isfinite(gr_arr) if gr_active else np.zeros(n, dtype=bool)
+    gr_fail = (
+        (has_gr & (gr_arr > float(gr_max))) if gr_active else np.zeros(n, dtype=bool)
+    )
+
+    # Deep Resistivity guard (absolute floor OR thin-bed local contrast ratio)
+    rt_active = (
+        rt_arr is not None
+        and rt_min is not None
+        and float(rt_min) > 0
+        and np.isfinite(rt_arr).any()
+    )
+    has_rt = (
+        (np.isfinite(rt_arr) & (rt_arr > 0.0)) if rt_active else np.zeros(n, dtype=bool)
+    )
+    rt_pass = np.zeros(n, dtype=bool)
+    rt_strong = np.zeros(n, dtype=bool)
+    if rt_active and has_rt.any():
+        rt_min_val = float(rt_min)
+        rt_abs_pass = has_rt & (rt_arr >= rt_min_val)
+        rt_contrast_pass = np.zeros(n, dtype=bool)
+        if float(rt_contrast_min) > 0:
+            rt_pos_s = pd.Series(np.where(has_rt, rt_arr, np.nan))
+            rt_base = (
+                rt_pos_s.rolling(window=max(win, 21), center=True, min_periods=1)
+                .median()
+                .to_numpy(dtype=float)
+            )
+            rt_floor = max(0.5 * rt_min_val, 2.0)
+            rt_contrast_pass = (
+                has_rt
+                & np.isfinite(rt_base)
+                & (rt_base > 0.0)
+                & (rt_arr >= rt_base * float(rt_contrast_min))
+                & (rt_arr >= rt_floor)
+            )
+        rt_pass = rt_abs_pass | rt_contrast_pass
+        rt_strong = has_rt & (rt_arr >= max(rt_min_val * 2.5, 15.0))
+    rt_fail = has_rt & (~rt_pass)
+
+    # Optional positive sonic confirmation (coal slowness > ~105 us/ft)
+    dtc_active = (
+        dtc_arr is not None
+        and dtc_min is not None
+        and float(dtc_min) > 0
+        and np.isfinite(dtc_arr).any()
+    )
+    dtc_confirm = (
+        (np.isfinite(dtc_arr) & (dtc_arr >= float(dtc_min)))
+        if dtc_active
+        else np.zeros(n, dtype=bool)
+    )
+
+    # Optional positive PEF confirmation (auto-disabled in barite-weighted mud)
+    barite_mud = False
+    if pef_arr is not None and np.isfinite(pef_arr).any():
+        barite_mud = bool(float(np.nanmedian(pef_arr)) > 4.5)
+    pef_active = (
+        pef_arr is not None
+        and pef_max is not None
+        and float(pef_max) > 0
+        and not barite_mud
+        and np.isfinite(pef_arr).any()
+    )
+    pef_confirm = (
+        (np.isfinite(pef_arr) & (pef_arr > 0.0) & (pef_arr <= float(pef_max)))
+        if pef_active
+        else np.zeros(n, dtype=bool)
+    )
+
+    # Ultra-low unmistakable coal density in-gauge
+    ultra_coal = valid & (rhob_arr < 1.65) & (nphi_arr > max(nphi_th + 0.08, 0.40))
+
+    # Regime 1: Washed-out / pad-standoff candidates
+    # Reject by default; rescue ONLY when deep non-pad logs jointly prove washed-out coal
+    # (low GR + high RT + coal-slow DTC + ultra-low RHOB -> cannot be washed-out shale or sand).
+    rescued = (
+        cand
+        & is_washout
+        & ultra_coal
+        & has_gr
+        & (~gr_fail)
+        & has_rt
+        & rt_pass
+        & dtc_confirm
+    )
+    washout_rejected = cand & is_washout & (~rescued)
+
+    # Regime 2: In-gauge candidates
+    in_gauge_cand = cand & (~is_washout)
+
+    # High-GR rejection: rejects shaly mudstones while allowing uranium-bearing ultra-low-RHOB
+    # coal if strongly confirmed by RT/PEF (or if RT is unavailable).
+    uranium_coal_ok = ultra_coal & (rt_strong | pef_confirm | (~has_rt))
+    gr_rejected = in_gauge_cand & gr_fail & (~uranium_coal_ok)
+
+    # Low-RT rejection: rejects conductive shales/wet sands lacking RT floor & local contrast,
+    # unless confirmed by slow coal sonic (+ low GR), ultra-low density + low PEF (+ low GR),
+    # or unmistakable in-gauge clean coal (RHOB < 1.65, NPHI > 0.40, low GR, RT >= 2 ohm-m,
+    # e.g. wet cleated/lignite/thin shoulder-suppressed coal).
+    rt_not_brine = (
+        has_rt & (rt_arr >= 2.0) if rt_arr is not None else np.zeros(n, dtype=bool)
+    )
+    low_rt_coal_ok = (~gr_fail) & (
+        dtc_confirm | (ultra_coal & (pef_confirm | rt_not_brine))
+    )
+    rt_rejected = in_gauge_cand & (~gr_rejected) & rt_fail & (~low_rt_coal_ok)
+
+    base_mask = cand & (~washout_rejected) & (~gr_rejected) & (~rt_rejected)
+
+    # Samples that shoulder/buffer/bridge refinement must never bleed into
+    reject_for_refine = (
+        is_washout | (has_gr & gr_fail) | (has_rt & rt_fail & (~dtc_confirm))
+    ) & (~base_mask)
+
+    if (buffer_pts > 0 or bridge_gap > 0 or adaptive_shoulder) and base_mask.any():
+        sh_max = (
+            float(rhob_shoulder_max)
+            if rhob_shoulder_max is not None
+            else min(rhob_th + 0.35, 2.40)
+        )
+        final_mask = refine_coal_mask(
+            base_mask,
+            rhob=rhob_arr,
+            nphi=nphi_arr,
+            buffer_pts=max(int(buffer_pts), 0),
+            bridge_gap=max(int(bridge_gap), 0),
+            adaptive_shoulder=bool(adaptive_shoulder),
+            max_adaptive_pts=max(int(max_adaptive_pts), 0),
+            rhob_shoulder_max=sh_max,
+            reject_mask=reject_for_refine,
+        )
+    else:
+        final_mask = base_mask
+
+    diagnostics: Dict[str, Any] = {
+        "candidates": int(cand.sum()),
+        "rejected_washout": int(washout_rejected.sum()),
+        "rejected_gr": int(gr_rejected.sum()),
+        "rejected_rt": int(rt_rejected.sum()),
+        "rescued_washout_coal": int(rescued.sum()),
+        "base_count": int(base_mask.sum()),
+        "final_count": int(final_mask.sum()),
+        "guards_active": {
+            "washout": bool(washout_active),
+            "gr": bool(gr_active),
+            "rt": bool(rt_active),
+            "dtc": bool(dtc_active),
+            "pef": bool(pef_active),
+        },
+    }
+    return final_mask, diagnostics
 
 
 def coal_flagging(
@@ -205,64 +545,205 @@ def coal_flagging(
     bridge_gap=0,
     adaptive_shoulder=False,
     max_adaptive_pts=2,
+    *,
+    include_extreme=True,
+    gr=None,
+    gr_max: Optional[float] = 85.0,
+    rt=None,
+    rt_min: Optional[float] = 5.0,
+    rt_contrast_min: float = 1.5,
+    dtc=None,
+    dtc_min: Optional[float] = 105.0,
+    pef=None,
+    pef_max: Optional[float] = 2.0,
+    dcali=None,
+    washout_dcali: float = 1.5,
+    drho=None,
+    drho_max: Optional[float] = 0.15,
+    exclude_washout: bool = True,
+    rhob_shoulder_max: Optional[float] = None,
 ):
-    """Flag coal intervals based on high NPHI and low RHOB, considering log trends.
+    """Flag coal intervals using multi-log density-neutron, GR, RT, and borehole-quality guards.
 
-    Coal is typically characterized by very low bulk density and high
-    apparent neutron porosity. This function combines absolute thresholds with
-    a trend-based approach, flagging points where values deviate significantly
-    from their rolling average, with optional boundary buffering, gap bridging,
-    and adaptive shoulder recovery.
-
-    Args:
-        nphi (pd.Series): Neutron porosity log [v/v].
-        rhob (pd.Series): Bulk density log [g/cm³].
-        rhob_threshold (float, optional): Absolute RHOB threshold for coal. Defaults to 2.0.
-        nphi_threshold (float, optional): Absolute NPHI threshold for coal. Defaults to 0.3.
-        window_size (int, optional): The size of the rolling window to calculate trends. Defaults to 21.
-        trend_factor (float, optional): A factor to control sensitivity to trend deviation. Defaults to 0.1.
-        buffer_pts (int, optional): Symmetric boundary buffer samples to expand top and bottom. Defaults to 0.
-        bridge_gap (int, optional): Maximum sample gap between adjacent coal seams to bridge. Defaults to 0.
-        adaptive_shoulder (bool, optional): Whether to dynamically extend boundaries into continuous density recovery ramps. Defaults to False.
-        max_adaptive_pts (int, optional): Maximum additional samples to trace into the shoulder ramp. Defaults to 2.
+    Backward-compatible with two-argument ``coal_flagging(nphi, rhob)`` calls; when optional
+    ``gr``, ``rt``, ``dtc``, ``pef``, ``dcali``, or ``drho`` curves are provided, washed-out
+    shales and low-resistivity non-coal zones are rejected automatically.
 
     Returns:
         pd.Series: A series of floats (0.0 or 1.0), where 1.0 indicates coal.
     """
-    # Calculate rolling averages to establish local trends
-    rhob_trend = rhob.rolling(window=window_size, center=True, min_periods=1).mean()
-    nphi_trend = nphi.rolling(window=window_size, center=True, min_periods=1).mean()
-
-    # Flag where RHOB is significantly below its trend and NPHI is significantly above its trend
-    trend_condition = (rhob < rhob_trend * (1 - trend_factor)) & (
-        nphi > nphi_trend * (1 + trend_factor)
+    mask, _ = evaluate_coal_flagging(
+        nphi=nphi,
+        rhob=rhob,
+        rhob_threshold=rhob_threshold,
+        nphi_threshold=nphi_threshold,
+        window_size=window_size,
+        trend_factor=trend_factor,
+        include_extreme=include_extreme,
+        gr=gr,
+        gr_max=gr_max,
+        rt=rt,
+        rt_min=rt_min,
+        rt_contrast_min=rt_contrast_min,
+        dtc=dtc,
+        dtc_min=dtc_min,
+        pef=pef,
+        pef_max=pef_max,
+        dcali=dcali,
+        washout_dcali=washout_dcali,
+        drho=drho,
+        drho_max=drho_max,
+        exclude_washout=exclude_washout,
+        buffer_pts=buffer_pts,
+        bridge_gap=bridge_gap,
+        adaptive_shoulder=adaptive_shoulder,
+        max_adaptive_pts=max_adaptive_pts,
+        rhob_shoulder_max=rhob_shoulder_max,
     )
-    threshold_condition = (rhob < rhob_threshold) & (nphi > nphi_threshold)
-    raw_mask = (
-        (trend_condition & threshold_condition).fillna(False).to_numpy(dtype=bool)
+    return pd.Series(
+        mask.astype(float),
+        index=rhob.index if hasattr(rhob, "index") else None,
     )
 
-    if buffer_pts > 0 or bridge_gap > 0 or adaptive_shoulder:
-        refined = refine_coal_mask(
-            raw_mask,
-            rhob=rhob.to_numpy(dtype=float)
-            if hasattr(rhob, "to_numpy")
-            else np.asarray(rhob),
-            nphi=nphi.to_numpy(dtype=float)
-            if hasattr(nphi, "to_numpy")
-            else np.asarray(nphi),
-            buffer_pts=buffer_pts,
-            bridge_gap=bridge_gap,
-            adaptive_shoulder=adaptive_shoulder,
-            max_adaptive_pts=max_adaptive_pts,
-            rhob_shoulder_max=min(float(rhob_threshold) + 0.35, 2.40),
-        )
-        return pd.Series(
-            refined.astype(float),
-            index=rhob.index if hasattr(rhob, "index") else None,
-        )
 
-    return (trend_condition & threshold_condition).astype(float)
+def _pick_first_numeric_col(
+    df: pd.DataFrame, candidates: Tuple[str, ...]
+) -> Optional[pd.Series]:
+    for col in candidates:
+        if col in df.columns:
+            s = pd.to_numeric(df[col], errors="coerce")
+            if s.notna().any():
+                return s
+    return None
+
+
+def coal_flagging_from_df(
+    df: pd.DataFrame,
+    rhob_threshold: float = 2.0,
+    nphi_threshold: float = 0.30,
+    window_size: int = 41,
+    trend_factor: float = 0.05,
+    include_extreme: bool = True,
+    gr_max: Optional[float] = 85.0,
+    rt_min: Optional[float] = 5.0,
+    rt_contrast_min: float = 1.5,
+    dtc_min: Optional[float] = 105.0,
+    pef_max: Optional[float] = 2.0,
+    washout_dcali: float = 1.5,
+    drho_max: Optional[float] = 0.15,
+    exclude_washout: bool = True,
+    buffer_pts: int = 1,
+    bridge_gap: int = 2,
+    adaptive_shoulder: bool = True,
+    max_adaptive_pts: int = 2,
+    rhob_shoulder_max: Optional[float] = None,
+    prefer_cgr: bool = True,
+    nphi_col: Optional[str] = None,
+    rhob_col: Optional[str] = None,
+    gr_col: Optional[str] = None,
+    rt_col: Optional[str] = None,
+) -> Tuple[pd.Series, Dict[str, Any]]:
+    """Canonical DataFrame wrapper around :func:`evaluate_coal_flagging`.
+
+    Resolves standard petrophysical curve aliases (preferring uranium-free ``CGR`` over
+    ``GR`` when ``prefer_cgr=True``) and normalizes metric ``CALI``/``BS`` (mm -> inches)
+    when computing ``DCALI``.
+    """
+    nphi_s = (
+        pd.to_numeric(df[nphi_col], errors="coerce")
+        if nphi_col and nphi_col in df.columns
+        else _pick_first_numeric_col(df, ("NPHI", "NEU", "TNPH", "NPHI_CORR"))
+    )
+    rhob_s = (
+        pd.to_numeric(df[rhob_col], errors="coerce")
+        if rhob_col and rhob_col in df.columns
+        else _pick_first_numeric_col(df, ("RHOB", "DEN", "RHOZ", "RHOB_CORR"))
+    )
+    if nphi_s is None or rhob_s is None:
+        return pd.Series(False, index=df.index, dtype=bool), {
+            "candidates": 0,
+            "rejected_washout": 0,
+            "rejected_gr": 0,
+            "rejected_rt": 0,
+            "rescued_washout_coal": 0,
+            "base_count": 0,
+            "final_count": 0,
+            "guards_active": {
+                "washout": False,
+                "gr": False,
+                "rt": False,
+                "dtc": False,
+                "pef": False,
+            },
+        }
+
+    gr_candidates = (
+        ("CGR", "GR", "SGR", "GR_EDTC", "GAMMA")
+        if prefer_cgr
+        else ("GR", "CGR", "SGR", "GR_EDTC", "GAMMA")
+    )
+    gr_s = (
+        pd.to_numeric(df[gr_col], errors="coerce")
+        if gr_col and gr_col in df.columns
+        else _pick_first_numeric_col(df, gr_candidates)
+    )
+    rt_s = (
+        pd.to_numeric(df[rt_col], errors="coerce")
+        if rt_col and rt_col in df.columns
+        else _pick_first_numeric_col(
+            df, ("RT", "ILD", "LLD", "RESD", "RDEP", "AT90", "RD", "RES_DEEP")
+        )
+    )
+    dtc_s = _pick_first_numeric_col(df, ("DTC", "DT", "DTCO", "DT4P"))
+    pef_s = _pick_first_numeric_col(df, ("PEF", "PE", "PEFZ"))
+    drho_s = _pick_first_numeric_col(df, ("DRHO", "HDRA", "DCOR"))
+
+    dcali_s = _pick_first_numeric_col(df, ("DCALI",))
+    if dcali_s is None and "CALI" in df.columns and "BS" in df.columns:
+        cali_num = pd.to_numeric(df["CALI"], errors="coerce")
+        bs_num = pd.to_numeric(df["BS"], errors="coerce")
+        if cali_num.notna().any() and bs_num.notna().any():
+            dcali_s = cali_num - bs_num
+            # Auto-convert metric caliper/bitsize (mm) to inches when BS > 30
+            bs_med = float(np.nanmedian(bs_num.to_numpy(dtype=float)))
+            if np.isfinite(bs_med) and bs_med > 30.0:
+                dcali_s = dcali_s / 25.4
+    elif dcali_s is not None and "BS" in df.columns:
+        bs_num = pd.to_numeric(df["BS"], errors="coerce")
+        if bs_num.notna().any():
+            bs_med = float(np.nanmedian(bs_num.to_numpy(dtype=float)))
+            if np.isfinite(bs_med) and bs_med > 30.0:
+                dcali_s = dcali_s / 25.4
+
+    mask, diag = evaluate_coal_flagging(
+        nphi=nphi_s,
+        rhob=rhob_s,
+        rhob_threshold=rhob_threshold,
+        nphi_threshold=nphi_threshold,
+        window_size=window_size,
+        trend_factor=trend_factor,
+        include_extreme=include_extreme,
+        gr=gr_s,
+        gr_max=gr_max,
+        rt=rt_s,
+        rt_min=rt_min,
+        rt_contrast_min=rt_contrast_min,
+        dtc=dtc_s,
+        dtc_min=dtc_min,
+        pef=pef_s,
+        pef_max=pef_max,
+        dcali=dcali_s,
+        washout_dcali=washout_dcali,
+        drho=drho_s,
+        drho_max=drho_max,
+        exclude_washout=exclude_washout,
+        buffer_pts=buffer_pts,
+        bridge_gap=bridge_gap,
+        adaptive_shoulder=adaptive_shoulder,
+        max_adaptive_pts=max_adaptive_pts,
+        rhob_shoulder_max=rhob_shoulder_max,
+    )
+    return pd.Series(mask, index=df.index, dtype=bool), diag
 
 
 def tight_streak_flagging(
@@ -565,9 +1046,15 @@ def generate_fe_features(df):
             well_df["RHOB"], well_df.get("RT")
         )
 
-        df.loc[well_df.index, "COAL_FLAG"] = coal_flagging(
-            well_df["NPHI"], well_df["RHOB"]
+        coal_s, _ = coal_flagging_from_df(
+            well_df,
+            window_size=21,
+            trend_factor=0.1,
+            buffer_pts=0,
+            bridge_gap=0,
+            adaptive_shoulder=False,
         )
+        df.loc[well_df.index, "COAL_FLAG"] = coal_s.astype(float)
 
         rhob_mask = well_df["RHOB"].notna()
         depth_diff_mean = well_df["DEPTH"].diff().mean()

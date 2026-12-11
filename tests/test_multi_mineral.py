@@ -359,7 +359,10 @@ def test_two_stage_decoupled_solver_prevents_porosity_overcompensation():
     assert res_df["VGAS"].iloc[0] == 0.0
     assert np.isclose(res_df["VWATER"].iloc[0], 0.05, atol=0.005)
     assert "CHI2_ERROR" in res_df.columns
-    assert res_df["CHI2_ERROR"].iloc[0] < 1e-4
+    # 3 logs + closure (4 equations) < 5 unknowns: no degrees of freedom, so reduced
+    # chi-squared is undefined; the fit quality is carried by MISFIT_RMS instead.
+    assert np.isnan(res_df["CHI2_ERROR"].iloc[0])
+    assert res_df["MISFIT_RMS"].iloc[0] < 1e-2
 
     # 2. Compare against legacy simultaneous multi-fluid mode (two_stage=False)
     # Legacy mode allows VOIL/VGAS injection, causing porosity blowout and diminishing VSAND

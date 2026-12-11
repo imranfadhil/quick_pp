@@ -476,7 +476,12 @@ def vsh_phit_xplot(vsh, phit, dry_sand_poro: float, dry_shale_poro: float, **kwa
     ax.scatter(A[0], A[1], label=f"Clean Sand: ({A[0]}, {A[1]})", color="orange")
     ax.scatter(B[0], B[1], label=f"Pure Shale: ({B[0]}, {B[1]})", color="black")
     ax.scatter(C[0], C[1], label=f"Lower vertex: ({C[0]}, {C[1]})", color="blue")
-    ax.scatter(D_upper[0], D_upper[1], label=f"Upper vertex: ({D_upper[0]}, {D_upper[1]})", color="red")
+    ax.scatter(
+        D_upper[0],
+        D_upper[1],
+        label=f"Upper vertex: ({D_upper[0]}, {D_upper[1]})",
+        color="red",
+    )
 
     ax.set_ylim(0, 0.5)
     ax.set_ylabel("PHIT (v/v)")

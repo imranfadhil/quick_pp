@@ -6,7 +6,12 @@ import {
 	depthAxisTicks,
 	depthFromMeters,
 	depthToMeters,
+	displayUnitLabel,
+	isDepthScaledUnit,
 	isMeterZonalSummaryColumn,
+	khFromMdMeters,
+	khToMdMeters,
+	khUnitLabel,
 	normalizeDepthUnit
 } from '../src/lib/utils/depthUnits.ts';
 
@@ -84,4 +89,22 @@ test('identifies meter-valued zonal reservoir summary columns without matching r
 	]) {
 		assert.equal(isMeterZonalSummaryColumn(col), false, `expected ${col} NOT to be meter-valued`);
 	}
+});
+
+test('converts kh between mD·m and mD·ft in lockstep with active depth unit', () => {
+	assert.equal(khUnitLabel('m'), 'mD·m');
+	assert.equal(khUnitLabel('ft'), 'mD·ft');
+	assert.equal(displayUnitLabel('m', 'ft'), 'ft');
+	assert.equal(displayUnitLabel('mD·m', 'ft'), 'mD·ft');
+	assert.equal(displayUnitLabel('mD·m', 'm'), 'mD·m');
+	assert.equal(displayUnitLabel('mD', 'ft'), 'mD');
+	assert.equal(isDepthScaledUnit('m'), true);
+	assert.equal(isDepthScaledUnit('mD·m'), true);
+	assert.equal(isDepthScaledUnit('mD'), false);
+
+	// 1000 mD·ft == 304.8 mD·m
+	assert.ok(Math.abs(khToMdMeters(1000, 'ft') - 304.8) < 1e-10);
+	assert.ok(Math.abs(khFromMdMeters(304.8, 'ft') - 1000) < 1e-10);
+	assert.equal(khToMdMeters(304.8, 'm'), 304.8);
+	assert.equal(khFromMdMeters(304.8, 'm'), 304.8);
 });

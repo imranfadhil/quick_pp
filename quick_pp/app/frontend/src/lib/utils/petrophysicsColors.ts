@@ -144,7 +144,53 @@ export interface LithologyTrackSpec {
 	rhobEndpoint: number;
 }
 
-export const LITHOLOGY_TRACK_SPECS: LithologyTrackSpec[] = [
+/**
+ * Left-to-right stacking order of the lithology track (and its legend). Non-reservoir
+ * components sit on the left, the reservoir framework sits next to the pore fluids:
+ * clays & micas -> organics -> silt -> heavy minerals / tight cements -> evaporites
+ * -> feldspars -> carbonates -> quartz. Mnemonics not listed keep their relative order
+ * and are appended before quartz.
+ */
+export const LITHOLOGY_STACK_ORDER: readonly string[] = [
+	'VCLAY',
+	'VILLI',
+	'VSMEC',
+	'VCHLO',
+	'VKAOL',
+	'VGLAUC',
+	'VMUSC',
+	'VBIOT',
+	'VCOAL',
+	'VKERO',
+	'VSILT',
+	'VPYRI',
+	'VSIDE',
+	'VANKE',
+	'VANHY',
+	'VGYPS',
+	'VHALI',
+	'VALBI',
+	'VKFELD',
+	'VFELD',
+	'VDOLO',
+	'VCALC',
+	'VSAND'
+];
+
+function orderLithologySpecs(specs: LithologyTrackSpec[]): LithologyTrackSpec[] {
+	const rank = (m: string): number => {
+		const i = LITHOLOGY_STACK_ORDER.indexOf(m);
+		if (i >= 0) return i;
+		// Unlisted components: just before quartz
+		return LITHOLOGY_STACK_ORDER.length - 1.5;
+	};
+	return specs
+		.map((spec, idx) => ({ spec, idx }))
+		.sort((a, b) => rank(a.spec.mnemonic) - rank(b.spec.mnemonic) || a.idx - b.idx)
+		.map(({ spec }) => spec);
+}
+
+const LITHOLOGY_TRACK_SPECS_UNORDERED: LithologyTrackSpec[] = [
 	{
 		mnemonic: 'VCLAY',
 		altMnemonic: 'VSHALE',
@@ -377,6 +423,10 @@ export const LITHOLOGY_TRACK_SPECS: LithologyTrackSpec[] = [
 		rhobEndpoint: 2.64
 	}
 ];
+
+export const LITHOLOGY_TRACK_SPECS: LithologyTrackSpec[] = orderLithologySpecs(
+	LITHOLOGY_TRACK_SPECS_UNORDERED
+);
 
 export const MINERAL_TO_CURVE_MNEMONIC: Record<string, string> = {
 	QUARTZ: 'VSAND',
@@ -635,6 +685,14 @@ export const STANDARD_CURVE_META: Record<string, CurveMeta> = {
 	},
 	SWT: { mnemonic: 'SWT', label: 'Total Water Saturation', unit: 'v/v', min: 0, max: 1, color: PETRO_COLORS.water, reversed: true },
 	SWE: { mnemonic: 'SWE', label: 'Effective Water Saturation', unit: 'v/v', min: 0, max: 1, color: '#0284C7', reversed: true },
+	SXOT: { mnemonic: 'SXOT', label: 'Flushed-Zone Water Saturation (Total)', unit: 'v/v', min: 0, max: 1, color: '#7C3AED', reversed: true },
+	SXOE: { mnemonic: 'SXOE', label: 'Flushed-Zone Water Saturation (Effective)', unit: 'v/v', min: 0, max: 1, color: '#7C3AED', reversed: true },
+	CBW: { mnemonic: 'CBW', label: 'Clay-Bound Water Bulk Volume', unit: 'v/v', min: 0, max: 0.5, color: '#475569' },
+	BVWE: { mnemonic: 'BVWE', label: 'Effective Water Bulk Volume', unit: 'v/v', min: 0, max: 0.5, color: '#38BDF8' },
+	BVW: { mnemonic: 'BVW', label: 'Total Bulk Volume Water', unit: 'v/v', min: 0, max: 0.5, color: '#0284C7' },
+	BVHC: { mnemonic: 'BVHC', label: 'Bulk Volume Hydrocarbon', unit: 'v/v', min: 0, max: 0.5, color: '#16A34A' },
+	BVH_RES: { mnemonic: 'BVH_RES', label: 'Residual Hydrocarbon Bulk Volume', unit: 'v/v', min: 0, max: 0.5, color: '#166534' },
+	BVH_MOV: { mnemonic: 'BVH_MOV', label: 'Movable Hydrocarbon Bulk Volume', unit: 'v/v', min: 0, max: 0.5, color: '#22C55E' },
 	BS: { mnemonic: 'BS', label: 'Bit Size', unit: 'in', min: 6, max: 16, color: '#64748B' },
 	DCALI: { mnemonic: 'DCALI', label: 'Differential Caliper', unit: 'in', min: -2, max: 8, color: '#DC2626' },
 	DRHO: { mnemonic: 'DRHO', label: 'Density Correction', unit: 'g/cc', min: -0.25, max: 0.25, color: '#D97706' },
@@ -677,7 +735,7 @@ export function getCurveUnit(mnemonic: string): string {
 	return '';
 }
 
-export const ROCK_FLAG_0_COLOR = 'hsl(30, 70%, 97%)';
+export const ROCK_FLAG_0_COLOR = 'rgba(148, 163, 184, 0.28)';
 export const ROCK_FLAG_0_ACCENT = '#94A3B8';
 
 export function getRockTypeColor(rockFlag: number | string | null | undefined): string {
@@ -693,7 +751,7 @@ export function getRockTypeFillRgba(
 	alpha: number = 0.78
 ): string {
 	const num = Number(rockFlag);
-	if (!Number.isFinite(num) || num <= 0) return 'rgba(252, 246, 240, 0.85)';
+	if (!Number.isFinite(num) || num <= 0) return 'rgba(148, 163, 184, 0.28)';
 	const hex = getRockTypeColor(num);
 	if (hex.startsWith('#') && hex.length === 7) {
 		const r = parseInt(hex.slice(1, 3), 16);

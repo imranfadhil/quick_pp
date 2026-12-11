@@ -105,9 +105,7 @@ class _ASGITestClient:
             req_headers["content-type"] = f"multipart/form-data; boundary={boundary}"
         elif data is not None:
             body_bytes = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
-            req_headers.setdefault(
-                "content-type", "application/x-www-form-urlencoded"
-            )
+            req_headers.setdefault("content-type", "application/x-www-form-urlencoded")
 
         req_headers["content-length"] = str(len(body_bytes))
 
@@ -181,4 +179,3 @@ except RuntimeError:
     tc_mod.TestClient = _ASGITestClient
     sys.modules["fastapi.testclient"] = tc_mod
     sys.modules["starlette.testclient"] = tc_mod
-

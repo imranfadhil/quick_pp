@@ -246,4 +246,3 @@ def test_grain_density_correlation_resolves_driver_column():
     )
     assert legacy.status_code == 200, legacy.text
     assert legacy.json()["fit"]["count"] == 2
-

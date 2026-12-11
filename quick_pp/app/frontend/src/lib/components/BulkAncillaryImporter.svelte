@@ -10,6 +10,7 @@
     | 'pressure_tests'
     | 'core_samples'
     | 'scal_pc'
+    | 'scal_kr'
     | 'well_surveys' = 'formation_tops';
   export let maxConcurrency = 4;
   export let showTypeSelector = false;
@@ -61,6 +62,8 @@
   let coreDepthShiftRows: Array<{ coreDepth: string; logDepth: string }> = [];
   let calculateSurveyTvd = true;
   let importMode: 'merge' | 'append_only' | 'replace' = 'merge';
+  // RCA only: derive facies from the lithological description for plugs that have no facies
+  let autoFacies = true;
 
   const BACKEND_DATA_TYPE_MAP: Record<string, string> = {
     hole_sections: 'hole_sections',
@@ -71,18 +74,20 @@
     pressure_tests: 'pressures',
     core_samples: 'rca',
     scal_pc: 'scal',
+    scal_kr: 'relperm',
     well_surveys: 'surveys'
   };
 
   const DATA_TYPE_DESCRIPTIONS: Record<string, string> = {
     hole_sections: 'Map columns for Well Name (or select Target Well), Top MD, Bottom MD, Bit Size (in), Mud Type (WBM/OBM/SBM), Mud Weight (ppg), Mud Salinity (ppm), and Rmf.',
-    formation_tops: 'Map columns for Well Name (or select Target Well), Formation/Marker Name, and Measured Depth (MD).',
+    formation_tops: 'Map columns for Well Name (or select Target Well), Formation/Marker Name, Measured Depth (MD), and optional Fault Block & Pressure System.',
     fluid_contacts: 'Map columns for Well Name (or select Target Well), Contact Type (OWC/GOC/GWC/FWL), and Depth.',
     perforations: 'Map columns for Well Name (or select Target Well), Perforation Name, Top MD, Bottom MD, and Description.',
     mud_gas_peaks: 'Map columns for discrete mud-gas peaks/shows (e.g. transcribed from PDF mud logs): Peak Depth (MD), optional Bottom MD, TGAS, C1–C3 (required), plus optional IC4/NC4 or C4, IC5/NC5 or C5 (% auto-converted to ppm).',
     pressure_tests: 'Map columns for Well Name (or select Target Well), Test Depth and Formation Pressure, plus optional Mobility, Permeability, Temperature and Remarks.',
     core_samples: 'Map columns for Well Name (or select Target Well), Plug Depth, Core Porosity (CPORE), Permeability (CPERM), and Geological Facies.',
     scal_pc: 'Map columns for Well Name (or select Target Well), Capillary Pressure (PC), and Water Saturation (SW).',
+    scal_kr: 'Map columns for Well Name (or select Target Well), Sample, Depth, Water Saturation (SW), and water/oil relative permeability (KRW / KRO). Wide files with Sw.1..N, Krw.1..N, Kro.1..N columns are detected automatically.',
     well_surveys: 'Map columns for Well Name (or select Target Well), Measured Depth (MD), Inclination (INC), and Azimuth (AZIM).'
   };
 
@@ -103,7 +108,9 @@
       { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },
       { key: 'TOP_NAME', label: 'TOP_NAME — Formation / Marker Name *', required: true },
       { key: 'MD', label: 'MD — Measured Depth *', required: true },
-      { key: 'TVD', label: 'TVD — True Vertical Depth' }
+      { key: 'TVD', label: 'TVD — True Vertical Depth' },
+      { key: 'FAULT_BLOCK', label: 'FAULT_BLOCK — Fault Block / Compartment (optional)' },
+      { key: 'PRESSURE_SYSTEM', label: 'PRESSURE_SYSTEM — Pressure System (optional)' }
     ],
     fluid_contacts: [
       { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },
@@ -164,6 +171,9 @@
       { key: 'QV', label: 'QV — Cation Exchange Capacity per PV (meq/mL)' },
       { key: 'CSAT_WATER', label: 'CSAT_WATER — Core Water Saturation (Sw)' },
       { key: 'CSAT_OIL', label: 'CSAT_OIL — Core Oil Saturation (So)' },
+      { key: 'M_CORE', label: 'M_CORE — Cementation Exponent m (core, dimensionless)' },
+      { key: 'N_CORE', label: 'N_CORE — Saturation Exponent n (core, dimensionless)' },
+      { key: 'DRYING_METHOD', label: 'DRYING_METHOD — Core Drying Method (oven / humidity / vacuum / as-received)' },
       { key: 'FACIES', label: 'FACIES — Geological Facies (Core Description / Lithofacies)' },
       { key: 'DESCRIPTION', label: 'DESCRIPTION — Lithological Description' },
       { key: 'REMARK', label: 'REMARK — Remarks / Rock Type / Quality' }
@@ -179,6 +189,18 @@
       { key: 'EXPERIMENT_TYPE', label: 'EXPERIMENT_TYPE — Method (MICP/Centrifuge)' },
       { key: 'CYCLE', label: 'CYCLE — Drainage / Imbibition' },
       { key: 'DESCRIPTION', label: 'DESCRIPTION — Lithological Description' }
+    ],
+    scal_kr: [
+      { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },
+      { key: 'SAMPLE_NAME', label: 'SAMPLE_NAME — Plug / Sample ID' },
+      { key: 'DEPTH', label: 'DEPTH — Sample Depth' },
+      { key: 'CPORE', label: 'CPORE — Core Porosity (v/v or %)' },
+      { key: 'CPERM', label: 'CPERM — Core Permeability (mD)' },
+      { key: 'SW', label: 'SW — Water Saturation (single or Sw.1..N) *', required: true },
+      { key: 'KRW', label: 'KRW — Water Rel-Perm (single or Krw.1..N)' },
+      { key: 'KRO', label: 'KRO — Oil Rel-Perm (single or Kro.1..N)' },
+      { key: 'PROCESS', label: 'PROCESS — Drainage / Imbibition' },
+      { key: 'METHOD', label: 'METHOD — Steady-state / Unsteady-state / Centrifuge' }
     ],
     well_surveys: [
       { key: 'WELL_NAME', label: 'WELL_NAME — Well Name / UWI' },
@@ -218,7 +240,10 @@
     const p = previews[previewIdx];
     if (!p) return;
     const newTarget = rawValue ? rawValue : null;
-    const allowMulti = type === 'scal_pc' && (newTarget === 'PC' || newTarget === 'SW');
+    const allowMulti =
+      (type === 'scal_pc' && (newTarget === 'PC' || newTarget === 'SW')) ||
+      (type === 'scal_kr' &&
+        (newTarget === 'SW' || newTarget === 'KRW' || newTarget === 'KRO'));
 
     p.columnMappings = p.columnMappings.map((m, idx) => {
       if (idx === colIdx) {
@@ -445,6 +470,7 @@
               well_name: selectedWells[p.fileName] || null,
               data_type: BACKEND_DATA_TYPE_MAP[type] || 'tops',
               import_mode: importMode,
+              auto_facies: type === 'core_samples' && autoFacies,
               column_mappings: p.columnMappings,
               file_content_base64: b64,
               filename: p.fileName,
@@ -491,7 +517,8 @@
         }
         await Promise.all([
           targetWell ? wellData.loadWellBundle(workbench.projectId, targetWell) : Promise.resolve(),
-          projectData.refreshSummary(workbench.projectId)
+          projectData.refreshSummary(workbench.projectId),
+          type === 'scal_kr' ? wellData.loadProjectScalKr(workbench.projectId) : Promise.resolve()
         ]);
       }
       if (okCount === out.length) {
@@ -537,6 +564,7 @@
           <option value="pressure_tests">Pressure Tests (RFT/MDT)</option>
           <option value="core_samples">RCA Core Plugs (CPORE/CPERM)</option>
           <option value="scal_pc">SCAL Capillary Pressure (Pc/Sw)</option>
+          <option value="scal_kr">SCAL Relative Permeability (Sw/Krw/Kro)</option>
           <option value="well_surveys">Well Surveys (Deviation)</option>
         </select>
       {/if}
@@ -868,6 +896,15 @@
             <span class="font-medium text-amber-600">⚠️ All existing {type.replace(/_/g, ' ')} for target well(s) will be replaced.</span>
           {/if}
         </span>
+        {#if type === 'core_samples'}
+          <label
+            class="inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-[var(--text-secondary)]"
+            title="Parses the mapped Description column into quality-ordered facies groups (e.g. 'Clean medium sandstone', 'Cemented sandstone'). Existing facies are never overwritten."
+          >
+            <input type="checkbox" bind:checked={autoFacies} class="h-3 w-3 accent-[var(--accent-primary)]" />
+            Auto-derive blank facies from description
+          </label>
+        {/if}
       </div>
 
       <div class="flex items-center gap-3">

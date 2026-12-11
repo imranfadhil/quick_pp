@@ -1,4 +1,10 @@
 import { resolveCrossplot, type CrossplotContext, type CrossplotId } from '../utils/crossplots';
+import {
+	familyOf,
+	lastViewKey,
+	resolveFamilyView,
+	type FamilyId
+} from '../utils/crossplotFamilies';
 import type { EnvQcTrackFilter, EnvQcViewMode } from '../utils/envCorrQc';
 import type { HcQcImpactTrack, HcQcSummaryTab, HcQcViewMode } from '../utils/hcCorrQc';
 import type { RhobReconQcImpactTrack, RhobReconQcViewMode } from '../utils/rhobReconQc';
@@ -6,6 +12,20 @@ import type { DepthAlignViewMode } from '../utils/depthAlignmentQc';
 import type { PressureDisplayUnit, TempDisplayUnit } from '../utils/tempPressureProfile';
 import { normalizeAndSortOverrides } from '../utils/manualOverrides';
 import type { ContinuousMModel } from '../utils/continuousM';
+import type { ExportProfileId } from '../api/client';
+import type {
+	DepthIndexKind,
+	DepthNavMode,
+	DepthNavRequest,
+	RowDepthTarget
+} from '../utils/depthNavigation';
+import {
+	presetForMultiWellStep,
+	type WellSectionDatumMode,
+	type WellSectionPreset,
+	type WellSectionSortMode,
+	type WellSectionZoneDisplayMode
+} from '../utils/multiWellSection';
 
 export type SingleWellStep =
 	| 'ancillary'
@@ -81,6 +101,11 @@ export interface ActiveReportState {
 
 export type BadholeTreatmentMode = 'reconstruct' | 'interpolate' | 'ignore' | 'none';
 export type BadholeRhobReconstructMethod = 'auto' | 'multivariate' | 'gardner' | 'den_correction';
+export type BadholeNphiScope = 'severe_only' | 'all_badhole' | 'rhob_only';
+export type BadholeNphiReconstructMethod = 'auto' | 'multivariate' | 'sonic_vsh' | 'neu_from_rhob';
+export type BadholeSonicScope = 'off' | 'sonic_qc' | 'all_badhole';
+export type BadholeDtcReconstructMethod = 'auto' | 'multivariate' | 'faust' | 'despike';
+export type BadholeDtsReconstructMethod = 'auto' | 'multivariate' | 'castagna';
 
 export interface BadholeRhobReconstructParams {
 	method: BadholeRhobReconstructMethod;
@@ -92,6 +117,19 @@ export interface BadholeRhobReconstructParams {
 	phidSh: number;
 	rhoWater: number;
 	excludeCoal: boolean;
+	nphiScope: BadholeNphiScope;
+	nphiMethod: BadholeNphiReconstructMethod | null;
+	nphiDcaliThreshold: number;
+	nphiMaxThreshold: number;
+	useEnvCorrInMild: boolean;
+	dtcScope: BadholeSonicScope;
+	dtcMethod: BadholeDtcReconstructMethod;
+	dtcDcaliThreshold: number;
+	dtsScope: BadholeSonicScope;
+	dtsMethod: BadholeDtsReconstructMethod;
+	dtsDcaliThreshold: number;
+	featherPts: number;
+	excludeHcFromCalibration: boolean;
 }
 
 export interface BadholeFlaggingParams {
@@ -112,6 +150,8 @@ export interface BadholeFlaggingParams {
 	rhobTrendFactor: number;
 	caliSpikeThreshold: number;
 	caliDerivThreshold: number;
+	bufferPts: number;
+	bridgeGap: number;
 }
 
 export interface LithoEndpointParams {
@@ -152,6 +192,7 @@ export interface LithoEndpointParams {
 	shaleSolidDensity: number;
 	shalePorosity: number;
 	shaleIneffectiveFraction: number;
+	phitSource: 'method' | 'multi_mineral';
 	porosityMethod: 'neu_den' | 'den' | 'sonic_wyllie' | 'sonic_hunt_raymer' | 'avg_weighted' | 'avg_arithmetic' | 'avg_gaymard';
 	sonicFluidDt: number;
 	logCorrectionMode: 'none' | 'hc' | 'den';
@@ -169,7 +210,7 @@ export interface LithoEndpointParams {
 	hiHc: number;
 	/** When true (default), HC hydrogen index is estimated from `rhoHc` and `hcFluidType`. */
 	hcHiAuto: boolean;
-	/** HC phase used for the HI estimate; 'auto' picks gas/oil from density (gas ≤ 0.25 g/cc). */
+	/** HC phase selection: constant-mode HI estimate, or dynamic-mode phase ('auto' = contacts/flags/oil fallback, 'gas', 'oil'). */
 	hcFluidType: 'auto' | 'gas' | 'oil';
 	hcFluidMode: 'constant' | 'dynamic';
 	hcCorrectionMethod: 'crossplot' | 'invaded_zone_standard' | 'sxo_flushed_zone';
@@ -177,6 +218,8 @@ export interface LithoEndpointParams {
 	hcShaleCutoff: number;
 	hcUseApparentDensity: boolean;
 	hcAssumeVerticalMd: boolean;
+	/** Dynamic mode: when true, project Fluid Systems override matching pressure-system rows. */
+	hcUseFluidSystems: boolean;
 	fluidTempGrad: number;
 	fluidSurfTemp: number;
 	fluidPresGrad: number;
@@ -222,12 +265,22 @@ export interface LithoEndpointParams {
 	coalAdaptiveShoulder: boolean;
 	coalExcludeWashout: boolean;
 	coalWashoutDcali: number;
+	coalDrhoMax: number;
 	coalUseGrGuard: boolean;
 	coalGrMax: number;
+	coalUseRtGuard: boolean;
+	coalRtMin: number;
+	coalRtContrastMin: number;
+	coalDtcMin: number;
 	badholeTreatment: BadholeTreatmentMode;
 	badholeRhobMethod: BadholeRhobReconstructMethod;
 	badholeRhobIncludeNphi: boolean;
 	badholeRhobUseQaqc: boolean;
+	badholeNphiScope: BadholeNphiScope;
+	badholeNphiMethod: BadholeNphiReconstructMethod | null;
+	badholeNphiDcaliThreshold: number;
+	badholeNphiMaxThreshold: number;
+	badholeUseEnvCorrInMild: boolean;
 	/** Continuous apparent fluid density (RHO_FL) engine mode. */
 	fluidDensityMode: 'static' | 'zonal_coupled' | 'iterative_sxo';
 	fluidDensityUseHoleSections: boolean;
@@ -235,6 +288,8 @@ export interface LithoEndpointParams {
 	fluidDensitySalinityPpm: number;
 	fluidDensityRmf: number;
 	fluidDensityRmfTempC: number;
+	/** Which WBM filtrate input defines the fallback/manual filtrate (the other is derived). */
+	fluidDensityFiltratePrimary: 'rmf' | 'salinity';
 	fluidDensityObmBase: number;
 	fluidDensityRxoCurve: string;
 	fluidDensityRtCurve: string;
@@ -320,7 +375,9 @@ export interface SaturationModelParams {
 	bqvAppliedRefDepth: number | null;
 	bqvAppliedRhoClay: number | null;
 	rsh: number;
+	swbMode: 'phie_phit' | 'vsh_phish' | 'constant';
 	swb: number;
+	rwbMode: 'shale' | 'clavier_temp' | 'constant';
 	rwb: number;
 	fluidTypingMethod: FluidTypingMethod;
 	gasCrossoverCutoff: number;
@@ -334,11 +391,13 @@ export interface SaturationModelParams {
 	vshCutoff: number;
 	enforceSegregation: boolean;
 	allowUnconfirmed: boolean;
+	flushExponent: number;
+	rxoCurve: string;
 	waterLegIntervalMode: 'zone' | 'depth';
 	waterLegSelectedZone: string | null;
 	waterLegTopDepth: number | null;
 	waterLegBottomDepth: number | null;
-	waterLegMethod: 'archie' | 'indonesian';
+	waterLegMethod: 'archie' | 'indonesian' | 'dual_water';
 	waterLegVshCutoff: number;
 	waterLegCalibratedM: number | null;
 	waterLegFitSlope: number | null;
@@ -531,15 +590,17 @@ export interface ResSumParams {
 	omega: number;
 	includeUncertainty: boolean;
 	nSamples: number;
-	uncMetric: 'stoiip' | 'net' | 'phit' | 'swt' | 'bvhc';
-	areaMean: number;
-	areaStd: number;
-	thickMean: number;
-	thickStd: number;
-	ntgMean: number;
-	poroMean: number;
-	swMean: number;
-	boP50: number;
+	uncMetric: 'hcpv' | 'net' | 'ntg' | 'phit' | 'swt' | 'bvhc';
+	/** Relative ±% uncertainty around Step 5 Rw (or salinity-derived Rw(z)). */
+	uncRwRelPct: number;
+	/** ± half-range uncertainty around Step 5 cementation exponent m. */
+	uncMHalf: number;
+	/** ± half-range uncertainty around Step 5 saturation exponent n. */
+	uncNHalf: number;
+	/** ± half-range uncertainty [g/cc] around Step 3 matrix density rho_ma. */
+	uncRhoMaHalf: number;
+	/** ± half-range uncertainty [g/cc] around Step 3 shale density rho_sh. */
+	uncRhoShHalf: number;
 }
 
 export interface VolumetricPercentiles {
@@ -641,6 +702,8 @@ export interface AssumptionsRegister {
 
 export interface ZonalVolumetricSummary {
 	zone: string;
+	fault_block?: string | null;
+	pressure_system?: string | null;
 	well_count: number;
 	mean_gross: number;
 	mean_net_res: number;
@@ -695,6 +758,23 @@ export interface FieldVolumetricTotals {
 	saturation_method?: 'log_average' | 'shf';
 }
 
+export interface VolumetricRollupRow {
+	label: string;
+	well_count: number;
+	zone_count: number;
+	zones: string[];
+	mean_gross: number;
+	mean_net_pay: number;
+	ntg_pay: number;
+	mean_phie: number;
+	mean_sw: number;
+	mean_hcpt: number;
+	stoiip: { p90: number; p50: number; p10: number };
+	rec_oil: { p50: number };
+	giip: { p90: number; p50: number; p10: number };
+	rec_gas: { p50: number };
+}
+
 export interface MultiWellVolumetricResult {
 	project_id: number;
 	mode: 'area' | 'grv';
@@ -703,6 +783,8 @@ export interface MultiWellVolumetricResult {
 	well_summary: Array<{
 		well_name: string;
 		zone: string;
+		fault_block?: string | null;
+		pressure_system?: string | null;
 		flag?: 'ALL' | 'ROCK' | 'RES' | 'PAY';
 		top: number;
 		bottom: number;
@@ -730,6 +812,9 @@ export interface MultiWellVolumetricResult {
 		};
 	}>;
 	zonal_summary: ZonalVolumetricSummary[];
+	block_summary?: VolumetricRollupRow[];
+	pressure_system_summary?: VolumetricRollupRow[];
+	compartment_summary?: VolumetricRollupRow[];
 	field_totals: FieldVolumetricTotals;
 	contacts?: {
 		goc: number | null;
@@ -863,7 +948,17 @@ class WorkbenchState {
 	scope = $state<'single-well' | 'multi-well'>('single-well');
 	singleWellStep = $state<SingleWellStep>('ancillary');
 	ancillarySubTab = $state<
-		'hole_sections' | 'tops' | 'contacts' | 'perfs' | 'mud_gas' | 'core' | 'scal' | 'pressure' | 'survey'
+		| 'hole_sections'
+		| 'tops'
+		| 'fluids'
+		| 'contacts'
+		| 'perfs'
+		| 'mud_gas'
+		| 'core'
+		| 'scal'
+		| 'scal_kr'
+		| 'pressure'
+		| 'survey'
 	>('hole_sections');
 	multiWellStep = $state<MultiWellStep>('inventory');
 	batchEvaluationAffectedProjects = $state<string[]>([]);
@@ -871,6 +966,28 @@ class WorkbenchState {
 	// Global depth & zone filter
 	depthFilter = $state<{ min: number; max: number } | null>(null);
 	selectedZones = $state<string[]>([]);
+	/** Single-well occurrence-specific zone keys (e.g. `S7.4B@1613.92`) for fault-repeated picks. */
+	selectedZoneKeys = $state<string[]>([]);
+	/** Well ID owning `selectedZoneKeys` so switching wells never applies stale depth keys. */
+	selectedZoneKeysWellId = $state<string | null>(null);
+	selectedBlocks = $state<string[]>([]);
+	selectedPressureSystems = $state<string[]>([]);
+
+	setSingleWellZoneSelection(
+		wellId: string | null,
+		keys: string[],
+		zoneNames: string[]
+	) {
+		this.selectedZoneKeys = keys;
+		this.selectedZoneKeysWellId = keys.length > 0 ? wellId : null;
+		this.selectedZones = zoneNames;
+	}
+
+	setZoneNames(zoneNames: string[]) {
+		this.selectedZones = zoneNames;
+		this.selectedZoneKeys = [];
+		this.selectedZoneKeysWellId = null;
+	}
 
 	// Synchronized cursor & crossplot lasso brushing
 	cursorDepth = $state<number | null>(null);
@@ -878,6 +995,36 @@ class WorkbenchState {
 	useBrushedCalculationFilter = $state<boolean>(false);
 	targetScrollDepth = $state<number | null>(null);
 	targetScrollInterval = $state<{ top: number; bottom: number } | null>(null);
+	depthNavRequest = $state<DepthNavRequest | null>(null);
+	focusedTableDepth = $state<RowDepthTarget | null>(null);
+	/** Opt-in auto-pan for editable ancillary tables (persists across tabs within the session, off by default). */
+	editableGridSyncPlot = $state<boolean>(false);
+	private depthNavSeq = 0;
+
+	// Interactive Core Depth-Matching tie-point picking & plot overlay state
+	coreTiePick = $state<{
+		active: boolean;
+		step: 'core' | 'log';
+		pendingCoreRawDepth: number | null;
+		pendingCoreDisplayDepth: number | null;
+		pendingPlugLabel: string | null;
+		editingIdx: number | null;
+		editingField: 'coreDepth' | 'logDepth' | null;
+		hoveredIdx: number | null;
+		showUnshiftedGhost: boolean;
+		showTieOverlay: boolean;
+	}>({
+		active: false,
+		step: 'core',
+		pendingCoreRawDepth: null,
+		pendingCoreDisplayDepth: null,
+		pendingPlugLabel: null,
+		editingIdx: null,
+		editingField: null,
+		hoveredIdx: null,
+		showUnshiftedGhost: false,
+		showTieOverlay: true
+	});
 
 	// Right pane view mode
 	rightPaneTab = $state<'crossplot' | 'grid' | 'split' | 'missing'>('split');
@@ -900,6 +1047,12 @@ class WorkbenchState {
 		}
 	}
 	crossplotTemplateOverride = $state<CrossplotId | 'auto'>('auto');
+
+	/**
+	 * Fluid Typing crossplot view. View-only: it never changes the classification method
+	 * (`saturationParams.fluidTypingMethod`). 'auto' follows the active method.
+	 */
+	fluidTypingView = $state<'auto' | 'neutron_density' | 'rho_hc' | 'sonic_vp_vs'>('auto');
 
 	/** Curve focused by the 'enhanced-vs-raw' crossplot; null shows every enhanced curve. */
 	enhanceCompareCurve = $state<string | null>(null);
@@ -933,14 +1086,25 @@ class WorkbenchState {
 	hcQcShowFluidProps = $state<boolean>(false);
 	hcQcSummaryTab = $state<HcQcSummaryTab>('curves');
 
-	/** Controls for the 'rhob-recon-qc' Badhole RHOB Reconstruction QC view. */
+	/** Controls for the 'rhob-recon-qc' Badhole RHOB/NPHI/DTC/DTS Reconstruction QC view. */
 	rhobReconQcViewMode = $state<RhobReconQcViewMode>('depth');
 	rhobReconQcImpactTrack = $state<RhobReconQcImpactTrack>('phit');
+	rhobReconQcCurve = $state<'rhob' | 'nphi' | 'dtc' | 'dts'>('rhob');
 	badholeRhobLastMeta = $state<{
 		wellId: string | null;
 		methodUsed: string;
 		predictorsUsed: string[];
 		source?: string;
+		nphiMethodUsed?: string;
+		nphiPredictorsUsed?: string[];
+		nphiScope?: BadholeNphiScope;
+		dtcMethodUsed?: string;
+		dtcPredictorsUsed?: string[];
+		dtcScope?: BadholeSonicScope;
+		dtsMethodUsed?: string;
+		dtsPredictorsUsed?: string[];
+		dtsScope?: BadholeSonicScope;
+		jointMultivariate?: boolean;
 	} | null>(null);
 
 	/** Display units for the 'temp-pressure' Temperature & Pressure Profile plot. */
@@ -955,6 +1119,43 @@ class WorkbenchState {
 
 	get effectiveCrossplot(): CrossplotId | null {
 		return resolveCrossplot(this.crossplotContext, this.crossplotTemplateOverride);
+	}
+
+	/**
+	 * Last view chosen per crossplot family, keyed `${scope}:${family}`. Recorded by
+	 * `rememberCrossplotView` whenever `crossplotTemplateOverride` holds a concrete view, so
+	 * inspector buttons that set the override directly also update it.
+	 */
+	crossplotLastView = $state<Record<string, CrossplotId>>({});
+
+	/** Family of the view currently shown, or null when nothing is shown. */
+	get effectiveFamily(): FamilyId | null {
+		const view = this.effectiveCrossplot;
+		return view ? familyOf(view, this.scope) : null;
+	}
+
+	/** Record `view` as the remembered view of its family in the active scope. */
+	rememberCrossplotView(view: CrossplotId) {
+		const family = familyOf(view, this.scope);
+		if (family) this.crossplotLastView[lastViewKey(this.scope, family)] = view;
+	}
+
+	/** Show a family, on its remembered view when one is available. */
+	selectCrossplotFamily(family: FamilyId, isAvailable?: (view: CrossplotId) => boolean) {
+		const view = resolveFamilyView(
+			this.crossplotContext,
+			family,
+			this.crossplotLastView,
+			isAvailable
+		);
+		this.crossplotTemplateOverride = view;
+		this.rememberCrossplotView(view);
+	}
+
+	/** Show a specific view (a segment of the family toggle). */
+	selectCrossplotView(view: CrossplotId) {
+		this.crossplotTemplateOverride = view;
+		this.rememberCrossplotView(view);
 	}
 
 	/** Shared backend payload flags for non-destructive upstream log conditioning / bypass toggles. */
@@ -980,36 +1181,73 @@ class WorkbenchState {
 		kind: 'math' | 'splice';
 	} | null>(null);
 	scalSubMode = $state<'static' | 'relperm'>('static');
+	/** Rel-perm set being edited on the multi-well page: a rock type number as string, or `all`. */
+	relpermActiveRt = $state<string>('all');
 	swirrCrossplotTab = $state<
 		'swirr-corr' | 'pc-qc' | 'scal-fit' | 'pore-throat' | 'scal-drt' | 'relperm'
 	>('swirr-corr');
+	/** Pore Throat by PRT: clip the shared y axis at the 98th percentile of all densities. */
+	poreThroatClipY = $state<boolean>(false);
+	/** Pore Throat by PRT: shade micro / meso / macro radius classes. */
+	poreThroatShowClasses = $state<boolean>(true);
+	/** Pore Throat by PRT: class cutoffs in µm (micro|meso and meso|macro). */
+	poreThroatMicroMesoUm = $state<number>(0.5);
+	poreThroatMesoMacroUm = $state<number>(2);
 	coreQcView = $state<'dual' | 'poro' | 'perm' | 'depth-error'>('dual');
-	corePoroCurve = $state<'PHIE' | 'PHIT'>('PHIE');
+	corePoroCurve = $state<'PHIE' | 'PHIT'>('PHIT');
 	vshQcView = $state<'dual' | 'gr-fit' | 'depth-error'>('dual');
 	vshCalibScope = $state<'shale_sand' | 'shale_only' | 'all' | 'brushed'>('shale_sand');
 	vshShaleCutoff = $state<number>(0.6);
 	vshSandCutoff = $state<number>(0.2);
 
 	// Multi-well QAQC distribution & visualization controls
-	mwQaqcGroupBy = $state<'well' | 'zone' | 'well_zone'>('well');
+	mwQaqcGroupBy = $state<
+		'well' | 'zone' | 'well_zone' | 'fault_block' | 'pressure_system' | 'block_system'
+	>('well');
 	mwQaqcPlotType = $state<'box' | 'violin' | 'histogram' | 'cdf' | 'nphi-rhob'>('box');
 	mwQaqcCompareMode = $state<'none' | 'norm' | 'corr'>('norm');
 	mwQaqcExcludeBadhole = $state<boolean>(false);
 	mwQaqcLogScale = $state<boolean>(false);
 
-	// Multi-well Center Pane view ('logs' | 'stick-plot') & Stick Plot controls
-	centerPaneMultiWellView = $state<'logs' | 'stick-plot'>('logs');
-	stickPlotSortMode = $state<'project' | 'crest-tvd' | 'chronological' | 'custom'>('crest-tvd');
+	// Multi-well Center Pane view ('well-section' | 'logs' | 'stick-plot') & Well Section controls
+	centerPaneMultiWellView = $state<'well-section' | 'stick-plot' | 'logs'>('well-section');
+	/** When set in multi-well scope, expands full single-well logs inline without leaving Multi-Well workbench. */
+	expandedSectionWell = $state<string | null>(null);
+	sectionPreset = $state<'auto' | WellSectionPreset>('auto');
+	effectiveSectionPreset = $derived<WellSectionPreset>(
+		this.sectionPreset === 'auto' ? presetForMultiWellStep(this.multiWellStep) : this.sectionPreset
+	);
+	sectionDatumMode = $state<WellSectionDatumMode>('structural');
+	sectionZoneDisplayMode = $state<WellSectionZoneDisplayMode>('context');
+	sectionSortMode = $state<WellSectionSortMode>('crest-tvd');
+	sectionShowCorrelationLines = $state<boolean>(true);
+	sectionShowZoneShading = $state<boolean>(true);
+	sectionShowRt = $state<boolean>(true);
+	sectionShowMarkers = $state<boolean>(true);
+	sectionBreakFaultBlocks = $state<boolean>(true);
+	sectionQaqcCurve = $state<string>('GR');
+
+	stickPlotSortMode = $state<'project' | 'crest-tvd' | 'chronological' | 'fault-block' | 'custom'>('crest-tvd');
 	stickPlotCustomOrder = $state<string[]>([]);
 	stickPlotZoneFilter = $state<string>('ALL');
 	stickPlotShowPhit = $state<boolean>(false);
-	stickPlotShowLogs = $state<boolean>(false);
+	stickPlotShowLogs = $state<boolean>(true);
 	stickPlotDatumMode = $state<'structural' | 'flattened'>('structural');
 	stickPlotFlattenTop = $state<string>('');
 	stickPlotShowContacts = $state<boolean>(true);
 	stickPlotShowTops = $state<boolean>(true);
 	stickPlotShowPerfs = $state<boolean>(true);
 	logShowContacts = $state<boolean>(true);
+
+	expandSectionWell(wellName: string) {
+		this.expandedSectionWell = wellName;
+		this.centerPaneMultiWellView = 'logs';
+	}
+
+	collapseExpandedSectionWell() {
+		this.expandedSectionWell = null;
+		this.centerPaneMultiWellView = 'well-section';
+	}
 
 	// Global modal / drawer flags
 	importerOpen = $state<boolean>(false);
@@ -1022,6 +1260,7 @@ class WorkbenchState {
 		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
+		| 'scal_kr'
 		| 'pressure_tests'
 		| 'well_surveys'
 		| 'handover'
@@ -1030,6 +1269,13 @@ class WorkbenchState {
 	workflowGuideOpen = $state<boolean>(false);
 	workflowGuideScope = $state<'single-well' | 'multi-well'>('single-well');
 	workflowGuideTargetAnchor = $state<string | null>(null);
+	deliverablesExportOpen = $state<boolean>(false);
+	deliverablesExportDefaultProfile = $state<ExportProfileId | null>(null);
+
+	openDeliverablesExport(defaultProfile?: ExportProfileId) {
+		this.deliverablesExportDefaultProfile = defaultProfile ?? null;
+		this.deliverablesExportOpen = true;
+	}
 
 	openWorkflowGuide(scope?: 'single-well' | 'multi-well', anchor?: string) {
 		this.workflowGuideScope = scope ?? this.scope;
@@ -1052,6 +1298,7 @@ class WorkbenchState {
 			| 'mud_gas_peaks'
 			| 'core_samples'
 			| 'scal_pc'
+			| 'scal_kr'
 			| 'pressure_tests'
 			| 'well_surveys'
 			| 'handover'
@@ -1109,6 +1356,7 @@ class WorkbenchState {
 		shaleSolidDensity: 2.7,
 		shalePorosity: 0.2,
 		shaleIneffectiveFraction: 1,
+		phitSource: 'method',
 		porosityMethod: 'den',
 		sonicFluidDt: 190,
 		logCorrectionMode: 'none',
@@ -1128,6 +1376,7 @@ class WorkbenchState {
 		hcShaleCutoff: 0.5,
 		hcUseApparentDensity: false,
 		hcAssumeVerticalMd: true,
+		hcUseFluidSystems: true,
 		fluidTempGrad: 30.0,
 		fluidSurfTemp: 25.0,
 		fluidPresGrad: 10.2,
@@ -1169,19 +1418,30 @@ class WorkbenchState {
 		coalBridgeGap: 2,
 		coalAdaptiveShoulder: true,
 		coalExcludeWashout: true,
-		coalWashoutDcali: 2.5,
-		coalUseGrGuard: false,
-		coalGrMax: 90,
+		coalWashoutDcali: 1.5,
+		coalDrhoMax: 0.15,
+		coalUseGrGuard: true,
+		coalGrMax: 85,
+		coalUseRtGuard: true,
+		coalRtMin: 5.0,
+		coalRtContrastMin: 1.5,
+		coalDtcMin: 105,
 		badholeTreatment: 'reconstruct',
 		badholeRhobMethod: 'auto',
 		badholeRhobIncludeNphi: false,
 		badholeRhobUseQaqc: false,
+		badholeNphiScope: 'severe_only',
+		badholeNphiMethod: null,
+		badholeNphiDcaliThreshold: 3.5,
+		badholeNphiMaxThreshold: 0.45,
+		badholeUseEnvCorrInMild: true,
 		fluidDensityMode: 'static',
 		fluidDensityUseHoleSections: true,
 		fluidDensityMudType: 'WBM',
 		fluidDensitySalinityPpm: 30000,
 		fluidDensityRmf: 0.5,
 		fluidDensityRmfTempC: 25,
+		fluidDensityFiltratePrimary: 'rmf',
 		fluidDensityObmBase: 0.82,
 		fluidDensityRxoCurve: '',
 		fluidDensityRtCurve: 'RT',
@@ -1233,7 +1493,9 @@ class WorkbenchState {
 		rugosityWindow: 21,
 		rhobTrendFactor: 0.05,
 		caliSpikeThreshold: 0.5,
-		caliDerivThreshold: 0.0
+		caliDerivThreshold: 0.0,
+		bufferPts: 0,
+		bridgeGap: 0
 	});
 
 	badholeRhobParams = $state<BadholeRhobReconstructParams>({
@@ -1245,7 +1507,20 @@ class WorkbenchState {
 		phinSh: 0.33,
 		phidSh: 0.05,
 		rhoWater: 1.0,
-		excludeCoal: true
+		excludeCoal: true,
+		nphiScope: 'severe_only',
+		nphiMethod: null,
+		nphiDcaliThreshold: 3.5,
+		nphiMaxThreshold: 0.45,
+		useEnvCorrInMild: true,
+		dtcScope: 'off',
+		dtcMethod: 'auto',
+		dtcDcaliThreshold: 4.5,
+		dtsScope: 'off',
+		dtsMethod: 'auto',
+		dtsDcaliThreshold: 2.5,
+		featherPts: 0,
+		excludeHcFromCalibration: false
 	});
 
 	saturationParams = $state<SaturationModelParams>({
@@ -1276,7 +1551,9 @@ class WorkbenchState {
 		bqvAppliedRefDepth: null,
 		bqvAppliedRhoClay: null,
 		rsh: 2.0,
+		swbMode: 'phie_phit',
 		swb: 0.2,
+		rwbMode: 'shale',
 		rwb: 0.1,
 		fwl: 0,
 		fluidTypingMethod: 'neutron_density',
@@ -1291,6 +1568,8 @@ class WorkbenchState {
 		vshCutoff: 0.50,
 		enforceSegregation: true,
 		allowUnconfirmed: true,
+		flushExponent: 0.2,
+		rxoCurve: '',
 		waterLegIntervalMode: 'zone',
 		waterLegSelectedZone: null,
 		waterLegTopDepth: null,
@@ -1441,10 +1720,42 @@ class WorkbenchState {
 		clampNegative: true
 	});
 
+	/** Per-basis cutoff memory so switching between PHIT/SWT and PHIE/SWE preserves basis-appropriate cutoffs. */
+	resSumCutoffsByBasis: Record<'total' | 'effective', { phitMin: number; swtMax: number }> = {
+		total: { phitMin: 0.08, swtMax: 0.75 },
+		effective: { phitMin: 0.05, swtMax: 0.75 }
+	};
+	mwVolCutoffsByBasis: Record<'total' | 'effective', { phitMin: number; swtMax: number }> = {
+		total: { phitMin: 0.08, swtMax: 0.75 },
+		effective: { phitMin: 0.05, swtMax: 0.75 }
+	};
+
+	setSatBasis(nextBasis: 'effective' | 'total') {
+		const prev = this.resSumParams.satBasis;
+		if (prev !== nextBasis) {
+			this.resSumCutoffsByBasis[prev] = {
+				phitMin: this.resSumParams.phitMin,
+				swtMax: this.resSumParams.swtMax
+			};
+			this.mwVolCutoffsByBasis[prev] = {
+				phitMin: this.multiWellVolumetrics.phitMin,
+				swtMax: this.multiWellVolumetrics.swtMax
+			};
+			this.resSumParams.satBasis = nextBasis;
+			const nextRs = this.resSumCutoffsByBasis[nextBasis];
+			this.resSumParams.phitMin = nextRs.phitMin;
+			this.resSumParams.swtMax = nextRs.swtMax;
+			const nextMv = this.mwVolCutoffsByBasis[nextBasis];
+			this.multiWellVolumetrics.phitMin = nextMv.phitMin;
+			this.multiWellVolumetrics.swtMax = nextMv.swtMax;
+		}
+		this.corePoroCurve = nextBasis === 'effective' ? 'PHIE' : 'PHIT';
+	}
+
 	resSumParams = $state<ResSumParams>({
-		satBasis: 'effective',
+		satBasis: 'total',
 		vshMax: 0.4,
-		phitMin: 0.05,
+		phitMin: 0.08,
 		swtMax: 0.75,
 		permSource: 'auto',
 		applyPermCutoff: false,
@@ -1455,16 +1766,13 @@ class WorkbenchState {
 		permMethod: 'geometric',
 		omega: 0.33,
 		includeUncertainty: false,
-		nSamples: 300,
-		uncMetric: 'stoiip',
-		areaMean: 640.0,
-		areaStd: 80.0,
-		thickMean: 25.0,
-		thickStd: 4.0,
-		ntgMean: 0.65,
-		poroMean: 0.18,
-		swMean: 0.28,
-		boP50: 1.22
+		nSamples: 200,
+		uncMetric: 'hcpv',
+		uncRwRelPct: 20,
+		uncMHalf: 0.15,
+		uncNHalf: 0.15,
+		uncRhoMaHalf: 0.03,
+		uncRhoShHalf: 0.06
 	});
 
 	multiWellVolumetrics = $state<MultiWellVolumetricsState>({
@@ -1691,6 +1999,10 @@ class WorkbenchState {
 	clearFilters() {
 		this.depthFilter = null;
 		this.selectedZones = [];
+		this.selectedZoneKeys = [];
+		this.selectedZoneKeysWellId = null;
+		this.selectedBlocks = [];
+		this.selectedPressureSystems = [];
 		this.brushedDepthIndices = new Set();
 		this.useBrushedCalculationFilter = false;
 	}
@@ -1706,17 +2018,146 @@ class WorkbenchState {
 		}
 	}
 
-	scrollToDepth(depth: number) {
-		this.targetScrollDepth = depth;
-		this.cursorDepth = depth;
+	panToDepth(
+		depth: number,
+		opts?: { index?: DepthIndexKind; label?: string; pulse?: boolean }
+	) {
+		if (!Number.isFinite(depth)) return;
+		this.depthNavSeq += 1;
+		this.depthNavRequest = {
+			seq: this.depthNavSeq,
+			kind: 'point',
+			mode: 'pan',
+			depth,
+			index: opts?.index ?? 'MD',
+			label: opts?.label,
+			pulse: opts?.pulse ?? true
+		};
+		if ((opts?.index ?? 'MD') === 'MD') {
+			this.cursorDepth = depth;
+		}
 	}
 
-	zoomToDepthInterval(top: number, bottom: number) {
+	locateDepth(
+		depth: number,
+		opts?: { index?: DepthIndexKind; label?: string; pulse?: boolean; tight?: boolean }
+	) {
+		if (!Number.isFinite(depth)) return;
+		this.depthNavSeq += 1;
+		this.depthNavRequest = {
+			seq: this.depthNavSeq,
+			kind: 'point',
+			mode: opts?.tight ? 'zoom' : 'locate',
+			depth,
+			index: opts?.index ?? 'MD',
+			label: opts?.label,
+			pulse: opts?.pulse ?? true
+		};
+		if ((opts?.index ?? 'MD') === 'MD') {
+			this.cursorDepth = depth;
+		}
+	}
+
+	scrollToDepth(
+		depth: number,
+		opts?: { index?: DepthIndexKind; label?: string; mode?: DepthNavMode; pulse?: boolean }
+	) {
+		if (!Number.isFinite(depth)) return;
+		this.depthNavSeq += 1;
+		this.depthNavRequest = {
+			seq: this.depthNavSeq,
+			kind: 'point',
+			mode: opts?.mode ?? 'locate',
+			depth,
+			index: opts?.index ?? 'MD',
+			label: opts?.label,
+			pulse: opts?.pulse ?? true
+		};
+		if ((opts?.index ?? 'MD') === 'MD') {
+			this.cursorDepth = depth;
+		}
+	}
+
+	zoomToDepthInterval(
+		top: number,
+		bottom: number,
+		opts?: { index?: DepthIndexKind; label?: string; pulse?: boolean }
+	) {
 		if (!Number.isFinite(top) || !Number.isFinite(bottom)) return;
 		const t = Math.min(top, bottom);
 		const b = Math.max(top, bottom);
-		this.targetScrollInterval = { top: t, bottom: b };
-		this.cursorDepth = (t + b) / 2;
+		this.depthNavSeq += 1;
+		this.depthNavRequest = {
+			seq: this.depthNavSeq,
+			kind: 'interval',
+			mode: 'zoom',
+			depth: (t + b) / 2,
+			top: t,
+			bottom: b,
+			index: opts?.index ?? 'MD',
+			label: opts?.label,
+			pulse: opts?.pulse ?? true
+		};
+		if ((opts?.index ?? 'MD') === 'MD') {
+			this.cursorDepth = (t + b) / 2;
+		}
+	}
+
+	setFocusedTableDepth(target: RowDepthTarget | null) {
+		this.focusedTableDepth = target;
+	}
+
+	startCoreTiePick() {
+		this.coreTiePick = {
+			...this.coreTiePick,
+			active: true,
+			step: 'core',
+			pendingCoreRawDepth: null,
+			pendingCoreDisplayDepth: null,
+			pendingPlugLabel: null,
+			editingIdx: null,
+			editingField: null,
+			showTieOverlay: true
+		};
+	}
+
+	startCoreTieRepick(idx: number, field: 'coreDepth' | 'logDepth') {
+		this.coreTiePick = {
+			...this.coreTiePick,
+			active: true,
+			step: field === 'coreDepth' ? 'core' : 'log',
+			pendingCoreRawDepth: null,
+			pendingCoreDisplayDepth: null,
+			pendingPlugLabel: null,
+			editingIdx: idx,
+			editingField: field,
+			showTieOverlay: true
+		};
+	}
+
+	cancelCoreTiePick() {
+		if (
+			!this.coreTiePick.active &&
+			this.coreTiePick.pendingCoreRawDepth === null &&
+			this.coreTiePick.editingIdx === null
+		) {
+			return;
+		}
+		this.coreTiePick = {
+			...this.coreTiePick,
+			active: false,
+			step: 'core',
+			pendingCoreRawDepth: null,
+			pendingCoreDisplayDepth: null,
+			pendingPlugLabel: null,
+			editingIdx: null,
+			editingField: null
+		};
+	}
+
+	setCoreTieHovered(idx: number | null) {
+		if (this.coreTiePick.hoveredIdx === idx) return;
+		this.coreTiePick = { ...this.coreTiePick, hoveredIdx: idx };
 	}
 
 	updateSiltEndpointFromAngle() {

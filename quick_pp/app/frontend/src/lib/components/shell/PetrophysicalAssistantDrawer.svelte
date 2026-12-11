@@ -223,7 +223,7 @@
 				workbench.depthFilter = { min: Number(minD), max: Number(maxD) };
 			}
 			if (Array.isArray(act.selected_zones)) {
-				workbench.selectedZones = act.selected_zones;
+				workbench.setZoneNames(act.selected_zones);
 			}
 			if (
 				act.right_pane_tab === 'crossplot' ||

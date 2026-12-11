@@ -487,7 +487,7 @@
 			</div>
 
 			<!-- SW STEP 1: WELL & ANCILLARY -->
-			{#if matchesSearch('well header hole sections mud weight bit size rmf salinity bht ancillary tops contacts core scal fpt mobility trajectory minimum curvature tvd tvdss')}
+			{#if matchesSearch('well header hole sections mud weight bit size rmf salinity bht ancillary tops fault block pressure system fluids contacts core facies auto-facies description scal relperm perf dst commingled fpt remarks mobility trajectory minimum curvature tvd tvdss')}
 				<section
 					id="sw-step-1-ancillary"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -516,8 +516,12 @@
 						Establishes well header datums (KB/DF/GL, water depth, seabed temp), depth-zoned
 						Hole Sections (primary mud-program source: Bit Size, Mud Type/Weight/Salinity,
 						Rm/Rmf/Rmc, BHT, KCl%, Barite, with bidirectional Rmf &harr; salinity sync),
-						formation tops, fluid contacts, RCA core + geological facies, mud-gas peaks, SCAL
-						Pc, FPT pressure/mobility points, and SPE Minimum Curvature TVD / TVDSS trajectories.
+						formation tops (with fault_block / pressure_system tags), project Fluids per
+						pressure system, fluid contacts, RCA core (+ rule-based auto-facies from core
+						descriptions, m/n &amp; drying method), mud-gas peaks, SCAL Pc, measured Rel-Perm,
+						single/commingled Perf/DST intervals, FPT pressure/mobility points (with
+						remark-driven auto-QC), depth-linked grid editing, and SPE Minimum Curvature
+						TVD / TVDSS trajectories.
 					</p>
 
 					<div
@@ -644,8 +648,8 @@
 						matrix-relative mineral endmembers (Sand-Silt-Clay, Single/Double-Mineral Carbonate
 						via N-D or linearized PEF U = PEF·ρ_b + separate-vug porosity PHI_VUG, Thomas-Stieber
 						thin beds, or selectable-log SLSQP multi-mineral inversion), repairs washouts via
-						Bad-Hole RHOB Reconstruction, applies coal/badhole-safe NPHI–RHOB HC correction,
-						and derives PHIT &amp; PHIE (default CPORE parity) with continuous RHO_FL and
+						Bad-Hole DTC / RHOB / NPHI / DTS Reconstruction, applies coal/badhole-safe NPHI–RHOB HC correction,
+						and derives PHIT &amp; PHIE (CPORE parity on the project-basis curve) with continuous RHO_FL and
 						reversible manual overrides.
 					</p>
 
@@ -680,7 +684,7 @@
 			{/if}
 
 			<!-- SW STEP 4: PERMEABILITY -->
-			{#if matchesSearch('permeability choo kozeny carman timur coates tixier thomas stieber perm cperm')}
+			{#if matchesSearch('permeability choo kozeny carman timur coates tixier thomas stieber perm cperm dst kh commingled calibration')}
 				<section
 					id="sw-step-4-perm"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -707,9 +711,11 @@
 					<p>
 						Derives continuous single-well absolute permeability (PERM) using five empirical
 						models (Choo, Kozeny-Carman, Timur, Tixier, Coates-Dumanoir) with optional
-						Thomas-Stieber thin-bed sand-lamina weighting and core plug (CPERM) parity
-						calibration. Rock-type Hydraulic Flow Units (Amaefule FZI, Winland r35, Lucia RFN)
-						and power-law PERM_TRANS regressions live in Multi-Well Steps 3 &amp; 4.
+						Thomas-Stieber thin-bed sand-lamina weighting, core plug (CPERM) parity
+						calibration, and single-interval or commingled Perf/DST kh reconciliation
+						(TVD/MD integration &amp; per-interval kh_share). Rock-type Hydraulic Flow Units
+						(Amaefule FZI, Winland r35, Lucia RFN) and power-law PERM_TRANS regressions live
+						in Multi-Well Steps 3 &amp; 4.
 					</p>
 
 					<div
@@ -744,7 +750,7 @@
 			{/if}
 
 			<!-- SW STEP 5: SATURATION -->
-			{#if matchesSearch('saturation archie waxman smits simandoux dual water indonesian swt swe m calibration water leg hingle pickett sp rw cec bqv mud gas haworth pixler fluid typing manual override')}
+			{#if matchesSearch('saturation archie waxman smits simandoux dual water rwb indonesian swt swe sxo sxot sxoe bulk volumes cbw bvwe bvhc buckles mobility m calibration water leg hingle pickett sp rw cec bqv mud gas haworth pixler fluid typing manual override')}
 				<section
 					id="sw-step-5-saturation"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -771,12 +777,14 @@
 					<p>
 						Solves for Total Water Saturation (SWT) and Effective Water Saturation (SWE) via
 						Archie, Waxman-Smits (Qv from CEC, Juhasz Qvn, or crossplot-calibrated BQv),
-						Simandoux, Indonesian, or Dual Water models (with optional Thomas-Stieber RSAND_TS).
-						Supports SP Rw estimation, paired Pickett &amp; linear Hingle (Rt^(-1/m) vs φ)
-						plots, water-leg m calibration, continuous empirical m(φ) models for sandstones
-						(Sethi, Humble, Tixier, Unconsolidated, Byrnes &amp; Cluff tight gas) and carbonates
-						(Borai, Shell), revisited Haworth/Pixler mud-gas composition analysis + center-pane
-						mud-gas track, gravity-segregated fluid typing, and well-scoped manual overrides.
+						Simandoux, Indonesian, or Dual Water (exact closed-form/bracketed solver &amp;
+						shale/Clavier-temp Rwb) with optional Thomas-Stieber RSAND_TS. Evaluates 3-tier
+						model-consistent flushed-zone saturation (SXOT/SXOE: Tier 1 Rxo+Rmf, Tier 2 Poupon
+						fallback, Tier 0 OBM) and mass-balanced Bulk Fluid Volumes (CBW + BVWE + BVHC = PHIT;
+						BVH_RES + BVH_MOV = BVHC in WBM) on the center-pane Bulk Fluid Volume track and
+						right-pane Bulk Vol QC (Buckles &amp; Mobility). Also supports SP Rw, paired Pickett
+						&amp; linear Hingle plots, water-leg m (including Dual Water m0), empirical m(φ),
+						Haworth/Pixler mud-gas analysis, and well-scoped manual overrides.
 					</p>
 
 					<div
@@ -804,7 +812,7 @@
 						the active model's native curve (SWT or SWE), and the Saturation Comparison plot
 						shows each model's native curve side by side. Both SWT and SWE are saved via HCPV
 						conservation (φ_t·(1−Swt) = φ_e·(1−Swe)) so Reservoir Summary, Volumetrics and
-						Reports can apply cutoffs on either the PHIE/SWE or PHIT/SWT pair.
+						Reports follow the project basis: PHIT/SWT by default, or PHIE/SWE.
 					</p>
 
 					<div class="grid grid-cols-2 gap-2 text-[10px]">
@@ -814,7 +822,7 @@
 						</div>
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> SWT, SWE,
-							BVW, BVW_IRR, M_CALC, FLUID_TYPE, HC/GAS/OIL/UNC_FLAG, BVHC
+							SXOT, SXOE, CBW, BVWE, BVW, BVHC, BVH_RES, BVH_MOV, M_CALC, FLUID_TYPE
 						</div>
 					</div>
 				</section>
@@ -862,7 +870,7 @@
 							Core Equations
 						</div>
 						<div class="font-mono text-[11px] text-[var(--text-primary)]">
-							RES_FLAG = (Vsh ≤ Vsh_cut) ∧ (φ ≥ φ_cut) ∧ (k ≥ k_cut if enabled) &nbsp;[Effective PHIE/SWE default, or Total PHIT/SWT]<br />
+							RES_FLAG = (Vsh ≤ Vsh_cut) ∧ (φ ≥ φ_cut) ∧ (k ≥ k_cut if enabled) &nbsp;[Total PHIT/SWT default, or Effective PHIE/SWE]<br />
 							PAY_FLAG = RES_FLAG ∧ (Sw ≤ Sw_cut)<br />
 							H_net = ∑ PAY_FLAG_i · h_i, &nbsp;NTG = H_net / H_gross, &nbsp;φ_avg = ∑(φ · h) / H_net<br />
 							Sw,avg = ∑(Sw · φ · h) / ∑(φ · h), &nbsp;BVHC_avg = ∑(φ · (1 - Sw) · h) / H_net<br />
@@ -873,7 +881,7 @@
 					<div class="grid grid-cols-2 gap-2 text-[10px]">
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Inputs &amp; Cutoffs:</span> VCLAY/VSHALE,
-							PHIE/SWE (default) or PHIT/SWT, PERM_TRANS/PERM (optional k_min), PRMS 95% HCPV Sensitivity
+							PHIT/SWT (default) or PHIE/SWE, PERM_TRANS/PERM (optional k_min), PRMS 95% HCPV Sensitivity
 						</div>
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> RES_FLAG,
@@ -1262,8 +1270,8 @@
 					</div>
 
 					<p>
-						Partitions multi-well Core Plugs (CPORE, CPERM) or Calculated Logs (PHIE default /
-						PHIT, PERM) into discrete Petrophysical Rock Types (ROCK_FLAG: RT 1..K plus optional
+						Partitions multi-well Core Plugs (CPORE, CPERM) or Calculated Logs (project-basis
+						porosity, PERM) into discrete Petrophysical Rock Types (ROCK_FLAG: RT 1..K plus optional
 						RT 0 Non-Reservoir) using Amaefule FZI, Winland r35 pore-throat radius, Lucia
 						carbonate RFN, or Vshale DRT, with GMM/Modified Lorenz/K-Means cutoff discovery and
 						Geological Core Facies vs. DRT concordance QC (Spearman ρ, Weighted κ, NMI, Cramér's V).
@@ -1317,8 +1325,8 @@
 						Fits Global or Per-RT Power-Law, Semi-Log Exponential, or Multivariate
 						(VSHALE/SWIRR/DT) poro-perm regressions—or a Geostatistical Cloud Transform
 						(kernel/binned CCDF + 1D vertical variogram + p-field simulation emitting
-						PERM_CLOUD_P10/P50/P90)—on Core (CPORE, CPERM) or Calculated Logs (PHIE default /
-						PHIT, PERM) with core parity &amp; heterogeneity QC, propagating continuous
+						PERM_CLOUD_P10/P50/P90)—on Core (CPORE, CPERM) or Calculated Logs (project-basis
+						porosity, PERM) with core parity &amp; heterogeneity QC, propagating continuous
 						PERM_TRANS field-wide.
 					</p>
 
@@ -1340,7 +1348,7 @@
 			{/if}
 
 			<!-- MW STEP 5: SHF -->
-			{#if matchesSearch('shf saturation height leverett pseudo j skelt harrison global fit stick plot contacts fwl goc owc gwc')}
+			{#if matchesSearch('shf saturation height leverett pseudo j skelt harrison global fit well section lod stick plot contacts fwl goc owc gwc')}
 				<section
 					id="mw-step-5-shf"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
@@ -1369,8 +1377,9 @@
 						Models capillary equilibrium water saturation above global or per-zone FWL via
 						Reservoir-Rebased Leverett J (per-RT or Global Fit), Log-Calibrated Pseudo-J
 						(buoyancy Pc or IFT-free height formulation when SCAL is sparse), or Skelt-Harrison
-						using PERM_TRANS and PHIE/SWE (default) or PHIT/SWT, correlates zones and contacts
-						on the Multi-Well Stick Plot, and reconciles against resistivity log saturation.
+						using PERM_TRANS and PHIT/SWT (default) or PHIE/SWE, correlates zones, fault blocks
+						and contacts on the LOD-tiered Multi-Well Section (5 track presets), and reconciles
+						against resistivity log saturation.
 					</p>
 
 					<div
@@ -1515,8 +1524,33 @@
 				</section>
 			{/if}
 
+			<!-- MW CROSS-CUTTING: DELIVERABLES EXPORT -->
+			{#if matchesSearch('deliverables export static dynamic prms handover petrel eclipse cmg simulator swof satnum excel preflight uncertainty basis')}
+				<section
+					id="mw-standalone-deliverables"
+					class="space-y-2.5 rounded-sm border border-indigo-200 bg-indigo-50/30 p-3.5 shadow-2xs"
+				>
+					<h4 class="text-xs font-bold text-indigo-950">
+						Cross-Cutting: Deliverables Export (Top Bar)
+					</h4>
+					<p>
+						Builds Full Handover, Static Model, Dynamic Model, PRMS Resource Assessment,
+						Project Archive, or Interpretation-only packages. Static output covers clean and
+						blocked CPI logs, SHF tables, core calibration audit, and Petrel well heads and
+						tops. Dynamic output covers per-SATNUM ECLIPSE or CMG rock-fluid tables,
+						equilibration and contacts, k-phi and rock compressibility, and DST kh
+						reconciliation.
+					</p>
+					<p>
+						All profiles use the project porosity-saturation basis (PHIT/SWT by default) and
+						FIELD or METRIC units. Run Pre-Flight first to check the gate checks and the
+						resolved basis.
+					</p>
+				</section>
+			{/if}
+
 			<!-- MW STANDALONE 1: SCAL & RELPERM -->
-			{#if matchesSearch('scal swirr ptsd pore throat prt relative permeability corey let swof relperm fractional flow eclipse')}
+			{#if matchesSearch('scal swirr swr j vs sw ptsd pore throat prt relative permeability corey let swof relperm fractional flow eclipse')}
 				<section
 					id="mw-standalone-scal-relperm"
 					class="space-y-2.5 rounded-sm border border-amber-200 bg-amber-50/30 p-3.5 shadow-2xs"
@@ -1543,10 +1577,11 @@
 
 					<p>
 						Converts MICP, porous-plate, and centrifuge Pc curves using explicit lab/reservoir
-						IFT &amp; contact angles, fits PRT-synchronized Swirr and Leverett J/Pc models,
-						plots Washburn Pore-Throat Size Distributions by PRT, models dynamic relative
-						permeability (Brooks-Corey, Modified Corey, LET) and fractional flow, and exports
-						ECLIPSE SWOF decks.
+						IFT &amp; contact angles, fits PRT-synchronized Swirr and Leverett J vs. Swn or
+						raw Sw (profile-likelihood Swr estimation with 95% uncertainty interval), plots
+						Washburn Pore-Throat Size Distributions by PRT, models dynamic relative
+						permeability (Brooks-Corey, Modified Corey, LET, or pooled measured ancillary
+						Rel-Perm) and fractional flow, and exports ECLIPSE SWOF decks.
 					</p>
 
 					<div class="space-y-1.5 rounded-xs border border-amber-200 bg-white/70 p-2.5">
@@ -1579,7 +1614,7 @@
 			{/if}
 
 			<!-- MW STANDALONE 2: FPT & CONTACTS -->
-			{#if matchesSearch('fpt pressure mdt rft tvdss zone fwl owc goc gwc gradient excess contact')}
+			{#if matchesSearch('fpt pressure mdt rft tvdss zone remarks qc fwl owc goc gwc gradient excess contact')}
 				<section
 					id="mw-standalone-fpt"
 					class="space-y-2.5 rounded-sm border border-rose-200 bg-rose-50/30 p-3.5 shadow-2xs"
@@ -1605,11 +1640,12 @@
 					</div>
 
 					<p>
-						Regresses zone-filtered and compartment-grouped MDT/RFT/RCI phase pressure gradients
-						against true survey TVDSS (with ANCOVA inter-zone offset alerts, shared vs.
-						per-group excess-pressure reference baselines, center-pane FPT track overlay, and
-						persisted per-zone settings) to compute in-situ fluid densities and equilibrium
-						contacts (FWL, GOC, GWC, OWC) with ±1σ bounds.
+						Regresses zone-filtered and tops-compartmentalized (fault_block × pressure_system)
+						MDT/RFT/RCI phase pressure gradients against true survey TVDSS—with remark-driven
+						auto-QC (TIGHT / LOST_SEAL / SUPERCHARGED / EXCLUDED preserving manual overrides),
+						ANCOVA inter-zone offset alerts, shared vs. per-group excess-pressure baselines,
+						project Fluids QC comparison, and center-pane FPT track overlay—to compute in-situ
+						fluid densities and equilibrium contacts (FWL, GOC, GWC, OWC) with ±1σ bounds.
 					</p>
 
 					<div class="space-y-1.5 rounded-xs border border-rose-200 bg-white/70 p-2.5">
@@ -1742,7 +1778,7 @@
 	<div
 		class="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-4 text-[10px] text-[var(--text-muted)]"
 	>
-		<span>quick_pp SSOT Technical Reference v0.3.9</span>
+		<span>quick_pp SSOT Technical Reference v0.3.10</span>
 		<div class="flex items-center gap-2">
 			<span>Press <strong>Esc</strong> to close</span>
 		</div>

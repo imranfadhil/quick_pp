@@ -8,7 +8,7 @@
 	import { comparisonMetrics } from '$lib/utils/porosityComparison';
 	import { comparisonKey } from '$lib/utils/methodComparison';
 	import { comparisonPlotConfig, POROSITY_RANGE } from '$lib/utils/comparisonPlot';
-	import { PETRO_COLORS } from '$lib/utils/petrophysicsColors';
+	import { GR_EARTH_SHADE_BANDS, PETRO_COLORS } from '$lib/utils/petrophysicsColors';
 
 	const methods = [
 		{ key: 'den', label: 'Density', shortLabel: 'Density', color: '#2563eb' },
@@ -52,9 +52,30 @@
 	let hiddenTraces = $state<Record<string, boolean>>({});
 	const stale = $derived(result !== null && wellData.porosityComparisonKey !== comparisonKey('porosity'));
 	const unsupported = $derived(workbench.lithoParams.model === 'vsh_bulk' || workbench.useBrushedCalculationFilter);
-	const core = $derived(wellData.coreComparison.rows
-		.filter((row) => row.CPORE !== null)
-		.map((row) => ({ depth: wellData.deptCurve[row.logIndex], porosity: row.CPORE! })));
+	const core = $derived(
+		wellData.coreComparison.rows
+			.filter((row) => row.CPORE !== null)
+			.map((row) => ({
+				depth: row.PLUG_DEPTH ?? wellData.deptCurve[row.logIndex],
+				logDepth: wellData.deptCurve[row.logIndex],
+				porosity: row.CPORE!,
+				sample: row.SAMPLE,
+				shiftM: row.SHIFT_M,
+				overburdenCorrected: row.OVERBURDEN_CORRECTED
+			}))
+	);
+	const coreStatus = $derived.by(() => {
+		if (core.length === 0) return null;
+		const shifted =
+			wellData.coreShiftApplied ||
+			wellData.coreShiftDirty ||
+			core.some((c) => Math.abs(c.shiftM) > 1e-3);
+		const overburden =
+			Boolean(workbench.scalParams.core_corrected) ||
+			Boolean(wellData.config?.core_corrected) ||
+			core.some((c) => c.overburdenCorrected);
+		return { shifted, overburden };
+	});
 
 	const coalDepthSet = $derived.by(() => {
 		const coalFlag = wellData.curves['COAL_FLAG'] ?? [];
@@ -94,7 +115,9 @@
 		const data: any[] = (plotEl as any)?.data ?? [];
 		const indicesToUpdate: number[] = [];
 		for (let i = 0; i < data.length; i++) {
-			if (data[i]?.name === traceName) indicesToUpdate.push(i);
+			if (data[i]?.name === traceName || data[i]?.legendgroup === traceName) {
+				indicesToUpdate.push(i);
+			}
 		}
 		if (indicesToUpdate.length > 0) {
 			void plotly.restyle(
@@ -116,6 +139,43 @@
 
 	function finiteNums(arr: (number | null)[]): number[] {
 		return arr.filter((v): v is number => v !== null && Number.isFinite(v));
+	}
+
+	function buildZeroPinchedFill(
+		vals: (number | null)[],
+		depths: number[],
+		baseline = 0
+	): { x: number[]; y: number[] } {
+		const fx: number[] = [];
+		const fy: number[] = [];
+		const n = depths.length;
+		const isValid = (idx: number) =>
+			idx >= 0 &&
+			idx < n &&
+			vals[idx] !== null &&
+			Number.isFinite(vals[idx]!) &&
+			Number.isFinite(depths[idx]);
+		for (let i = 0; i < n; i++) {
+			const d = depths[i];
+			if (!Number.isFinite(d)) continue;
+			if (isValid(i)) {
+				const v = vals[i]!;
+				if (!isValid(i - 1)) {
+					fx.push(baseline);
+					fy.push(d);
+				}
+				fx.push(v);
+				fy.push(d);
+				if (!isValid(i + 1)) {
+					fx.push(baseline);
+					fy.push(d);
+				}
+			} else {
+				fx.push(baseline);
+				fy.push(d);
+			}
+		}
+		return { x: fx, y: fy };
 	}
 
 	$effect(() => {
@@ -151,9 +211,9 @@
 			return coalDepthSet.has(depthM[i]);
 		};
 
-		// Map wellData curves onto result.depth as fallback if backend payload predates rhob_raw/rhob_used
+		// Map wellData curves onto result.depth as fallback if backend payload predates rhob_raw/rhob_used/gr
 		const depthToWellIdx = new Map<number, number>();
-		if (!result.rhob_raw || !result.rhob_used) {
+		if (!result.rhob_raw || !result.rhob_used || !result.gr) {
 			for (let j = 0; j < wellData.deptCurve.length; j++) {
 				depthToWellIdx.set(wellData.deptCurve[j], j);
 			}
@@ -184,29 +244,153 @@
 			return out;
 		};
 
+		const fallbackGrCurve =
+			(workbench.enhanceParams.useEnhancedLogs && wellData.curves['GR_ENH']) ||
+			wellData.curves['GR'] ||
+			wellData.curves['SGR'] ||
+			wellData.curves['CGR'];
+		const grLabel =
+			result.gr_source ??
+			(workbench.enhanceParams.useEnhancedLogs && wellData.curves['GR_ENH']
+				? 'GR_ENH'
+				: wellData.curves['GR']
+					? 'GR'
+					: wellData.curves['SGR']
+						? 'SGR'
+						: wellData.curves['CGR']
+							? 'CGR'
+							: 'GR');
+		const grSource: (number | null)[] =
+			result.gr ?? depthM.map((_, i) => fallbackCurveAt(fallbackGrCurve, i));
+		// Keep GR continuous across coal intervals so low-GR coal signatures remain distinguishable from shale
+		const grX: (number | null)[] = depth.map((_, i) => {
+			const v = grSource[i];
+			return typeof v === 'number' && Number.isFinite(v) && v >= -10 && v <= 500 ? v : null;
+		});
+		const grFinite = finiteNums(grX);
+		const hasGrTrack = grFinite.length > 0;
+		const GR_RANGE: [number, number] = [0, 150];
+
 		const diagnostics = result.rho_fl_diagnostics ?? {};
 		const rhoFlX = maskSeries(diagnostics['RHO_FL'], 0.1, 2.0);
 		const rhoMfX = maskSeries(diagnostics['RHO_MF'], 0.1, 2.0);
+		const sxoEstRaw = diagnostics['SXO_EST'] ?? [];
+		const tierRaw = diagnostics['RHO_FL_TIER'] ?? [];
+		const rhoFlHoverMeta = depth.map((_, i) => {
+			const sxoVal = sxoEstRaw[i];
+			const tVal = tierRaw[i];
+			const sxoTxt =
+				typeof sxoVal === 'number' && Number.isFinite(sxoVal)
+					? `${(sxoVal * 100).toFixed(1)}%`
+					: '—';
+			const tierTxt =
+				tVal === 1
+					? 'Tier 1 (Rxo)'
+					: tVal === 2
+						? 'Tier 2 (Sw^c)'
+						: tVal === 3
+							? 'Tier 3 (Zonal)'
+							: '—';
+			return [sxoTxt, tierTxt];
+		});
 		const rhoFlFinite = finiteNums(rhoFlX);
 		const rhoMfFinite = finiteNums(rhoMfX);
 		const hasFluidTrack = rhoFlFinite.length > 0 || rhoMfFinite.length > 0;
 
-		const domains = hasFluidTrack
-			? {
-					fluid: [0.0, 0.16] as [number, number],
-					density: [0.185, 0.475] as [number, number],
-					poro: [0.5, 1.0] as [number, number]
-				}
-			: {
-					fluid: null,
-					density: [0.0, 0.36] as [number, number],
-					poro: [0.39, 1.0] as [number, number]
-				};
+		type TrackKey = 'gr' | 'fluid' | 'density' | 'poro';
+		const activeTrackKeys: TrackKey[] = [
+			...(hasGrTrack ? (['gr'] as const) : []),
+			...(hasFluidTrack ? (['fluid'] as const) : []),
+			'density',
+			'poro'
+		];
+		const axisRefOf = (key: TrackKey): string => {
+			const idx = activeTrackKeys.indexOf(key);
+			return idx <= 0 ? 'x' : `x${idx + 1}`;
+		};
+		const layoutAxisKeyOf = (key: TrackKey): string => {
+			const idx = activeTrackKeys.indexOf(key);
+			return idx <= 0 ? 'xaxis' : `xaxis${idx + 1}`;
+		};
 
-		const densityAxisRef = hasFluidTrack ? 'x2' : 'x';
-		const poroAxisRef = hasFluidTrack ? 'x3' : 'x2';
+		const domains: {
+			gr: [number, number] | null;
+			fluid: [number, number] | null;
+			density: [number, number];
+			poro: [number, number];
+		} =
+			hasGrTrack && hasFluidTrack
+				? {
+						gr: [0.0, 0.15],
+						fluid: [0.17, 0.32],
+						density: [0.34, 0.57],
+						poro: [0.59, 1.0]
+					}
+				: hasGrTrack
+					? {
+							gr: [0.0, 0.18],
+							fluid: null,
+							density: [0.2, 0.48],
+							poro: [0.5, 1.0]
+						}
+					: hasFluidTrack
+						? {
+								gr: null,
+								fluid: [0.0, 0.16],
+								density: [0.185, 0.475],
+								poro: [0.5, 1.0]
+							}
+						: {
+								gr: null,
+								fluid: null,
+								density: [0.0, 0.36],
+								poro: [0.39, 1.0]
+							};
 
-		// --- Optional Track 1: Fluid Density (RHO_FL, RHO_MF, RHO_FLUID) ---
+		const grAxisRef = axisRefOf('gr');
+		const fluidAxisRef = axisRefOf('fluid');
+		const densityAxisRef = axisRefOf('density');
+		const poroAxisRef = axisRefOf('poro');
+
+		// --- Optional Track 1: Gamma Ray (0–150 gAPI) with Earth-Tone Lithology Shading ---
+		if (hasGrTrack) {
+			const grPinched = buildZeroPinchedFill(grX, depth, 0);
+			const grBands = GR_EARTH_SHADE_BANDS.filter((band) => band.maxGr <= GR_RANGE[1]);
+			for (let b = 0; b < grBands.length; b++) {
+				const band = grBands[b];
+				const clampedGr = grPinched.x.map((v) => Math.max(0, Math.min(v, band.maxGr)));
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `GR_BAND_${band.maxGr}`,
+					legendgroup: 'GR',
+					xaxis: grAxisRef,
+					yaxis: 'y',
+					x: clampedGr,
+					y: grPinched.y,
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					fill: b === 0 ? 'tozerox' : 'tonextx',
+					fillcolor: band.fillRgba,
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+			}
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'GR',
+				legendgroup: 'GR',
+				xaxis: grAxisRef,
+				yaxis: 'y',
+				x: grX,
+				y: depth,
+				connectgaps: false,
+				line: { color: PETRO_COLORS.gr, width: 1.4 },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>${grLabel}: %{x:.1f} gAPI<extra></extra>`
+			});
+		}
+
+		// --- Optional Fluid Density Track (RHO_FL, RHO_MF, RHO_FLUID) ---
 		const rhoFluid = result.rho_fluid;
 		let fluidRangeMin = 0.5;
 		let fluidRangeMax = 1.2;
@@ -216,13 +400,14 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'RHO_FL',
-					xaxis: 'x',
+					xaxis: fluidAxisRef,
 					yaxis: 'y',
 					x: rhoFlX,
 					y: depth,
+					customdata: rhoFlHoverMeta,
 					connectgaps: false,
 					line: { color: PETRO_COLORS.rhoFl, width: 1.6, dash: '6px,3px' },
-					hovertemplate: `Depth: %{y:.2f} ${unit}<br>RHO_FL: %{x:.3f} g/cc<extra></extra>`
+					hovertemplate: `Depth: %{y:.2f} ${unit}<br>RHO_FL: %{x:.3f} g/cc<br>Sxo: %{customdata[0]} | %{customdata[1]}<extra></extra>`
 				});
 			}
 			if (rhoMfFinite.length > 0) {
@@ -230,7 +415,7 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'RHO_MF',
-					xaxis: 'x',
+					xaxis: fluidAxisRef,
 					yaxis: 'y',
 					x: rhoMfX,
 					y: depth,
@@ -244,7 +429,7 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'RHO_FLUID',
-					xaxis: 'x',
+					xaxis: fluidAxisRef,
 					yaxis: 'y',
 					x: [rhoFluid, rhoFluid],
 					y: [depth[0], depth[depth.length - 1]],
@@ -400,9 +585,14 @@
 			});
 		}
 
-		const availableDepths = new Set(depthM);
+		const minResultDepth = depthM.length > 0 ? depthM[0] : Infinity;
+		const maxResultDepth = depthM.length > 0 ? depthM[depthM.length - 1] : -Infinity;
 		const matched = core.filter(
-			(sample) => availableDepths.has(sample.depth) && !coalDepthSet.has(sample.depth)
+			(sample) =>
+				sample.depth >= minResultDepth - 0.5 &&
+				sample.depth <= maxResultDepth + 0.5 &&
+				!coalDepthSet.has(sample.logDepth) &&
+				!coalDepthSet.has(sample.depth)
 		);
 		if (matched.length > 0) {
 			traces.push({
@@ -413,13 +603,20 @@
 				yaxis: 'y',
 				x: matched.map((sample) => sample.porosity),
 				y: matched.map((sample) => depthFromMeters(sample.depth, unit)),
+				customdata: matched.map((sample) => [
+					sample.sample,
+					sample.overburdenCorrected ? 'Overburden-corrected' : 'Ambient',
+					Math.abs(sample.shiftM) > 1e-3
+						? `Shift ${sample.shiftM >= 0 ? '+' : ''}${depthFromMeters(sample.shiftM, unit).toFixed(2)} ${unit}`
+						: 'Unshifted'
+				]),
 				marker: {
 					color: '#0f172a',
 					symbol: 'circle',
 					size: 6.5,
 					line: { color: '#ffffff', width: 0.6 }
 				},
-				hovertemplate: `Depth: %{y:.2f} ${unit}<br>CPORE: %{x:.3f} v/v<extra></extra>`
+				hovertemplate: `Depth: %{y:.2f} ${unit} (%{customdata[0]})<br>CPORE: %{x:.3f} v/v<br>%{customdata[1]} • %{customdata[2]}<extra></extra>`
 			});
 		}
 
@@ -427,13 +624,32 @@
 		const currentHidden = untrack(() => hiddenTraces);
 		for (const t of traces) {
 			const tName = t.name as string | undefined;
-			if (tName && currentHidden[tName]) {
+			const tGroup = t.legendgroup as string | undefined;
+			if ((tName && currentHidden[tName]) || (tGroup && currentHidden[tGroup])) {
 				t.visible = 'legendonly';
 			}
 		}
 
 		// Build pixel-aligned per-track header metadata
 		const nextHeaderTracks: PoroCompHeaderTrack[] = [];
+		if (hasGrTrack && domains.gr) {
+			nextHeaderTracks.push({
+				key: 'gr',
+				title: 'GR (gAPI)',
+				leftLabel: String(GR_RANGE[0]),
+				rightLabel: String(GR_RANGE[1]),
+				domain: domains.gr,
+				items: [
+					{
+						traceName: 'GR',
+						label: grLabel,
+						title: `${grLabel} — Gamma Ray lithology indicator (${GR_RANGE[0]}–${GR_RANGE[1]} gAPI)`,
+						color: PETRO_COLORS.gr,
+						kind: 'solid' as const
+					}
+				]
+			});
+		}
 		if (hasFluidTrack && domains.fluid) {
 			nextHeaderTracks.push({
 				key: 'fluid',
@@ -530,17 +746,34 @@
 			paper_bgcolor: 'rgba(0,0,0,0)',
 			plot_bgcolor: 'rgba(0,0,0,0)',
 			autosize: true,
-			uirevision: `${workbench.wellId}-${unit}-${hasFluidTrack ? '3t' : '2t'}`
+			uirevision: `${workbench.wellId}-${unit}-${activeTrackKeys.join('-')}`
 		};
 
-		if (hasFluidTrack && domains.fluid) {
-			layout.xaxis = { ...axisCommon, domain: domains.fluid, range: [fluidRangeMin, fluidRangeMax] };
-			layout.xaxis2 = { ...axisCommon, domain: domains.density, range: [denRangeMin, denRangeMax] };
-			layout.xaxis3 = { ...axisCommon, domain: domains.poro, range: POROSITY_RANGE };
-		} else {
-			layout.xaxis = { ...axisCommon, domain: domains.density, range: [denRangeMin, denRangeMax] };
-			layout.xaxis2 = { ...axisCommon, domain: domains.poro, range: POROSITY_RANGE };
+		if (hasGrTrack && domains.gr) {
+			layout[layoutAxisKeyOf('gr')] = {
+				...axisCommon,
+				domain: domains.gr,
+				range: GR_RANGE,
+				tickvals: [0, 75, 150]
+			};
 		}
+		if (hasFluidTrack && domains.fluid) {
+			layout[layoutAxisKeyOf('fluid')] = {
+				...axisCommon,
+				domain: domains.fluid,
+				range: [fluidRangeMin, fluidRangeMax]
+			};
+		}
+		layout[layoutAxisKeyOf('density')] = {
+			...axisCommon,
+			domain: domains.density,
+			range: [denRangeMin, denRangeMax]
+		};
+		layout[layoutAxisKeyOf('poro')] = {
+			...axisCommon,
+			domain: domains.poro,
+			range: POROSITY_RANGE
+		};
 
 		void plotly.react(plotEl, traces, layout, comparisonPlotConfig).catch((e: unknown) => {
 			error = `Could not render comparison plot: ${e instanceof Error ? e.message : String(e)}`;
@@ -563,8 +796,33 @@
 </script>
 
 <div class="flex h-full flex-col overflow-auto bg-[var(--bg-surface)] p-2 text-xs">
-	<strong>Porosity methods vs core</strong>
-	<p class="my-1 text-[10px] text-[var(--text-secondary)]">Read-only results from the latest lithology and porosity run; active PHIT is not changed.</p>
+	<div class="flex flex-wrap items-center justify-between gap-1">
+		<strong>Porosity methods vs core</strong>
+		{#if coreStatus}
+			<span class="mono-num flex items-center gap-1 text-[9.5px]">
+				<span
+					class="rounded-2xs border px-1 py-0.5 font-medium {coreStatus.shifted
+						? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+						: 'border-slate-200 bg-slate-50 text-slate-600'}"
+				>
+					{coreStatus.shifted ? 'Depth-matched' : 'Unshifted'}
+				</span>
+				<span
+					class="rounded-2xs border px-1 py-0.5 font-medium {coreStatus.overburden
+						? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+						: 'border-amber-200 bg-amber-50 text-amber-800'}"
+				>
+					{coreStatus.overburden ? 'Overburden-corr' : 'Ambient CPORE'}
+				</span>
+			</span>
+		{/if}
+	</div>
+	<p class="my-1 text-[10px] text-[var(--text-secondary)]">
+		Read-only results from the latest lithology and porosity run; active PHIT is not changed.
+		{#if result?.rho_fl_pre_hc_rerouted}
+			<span class="text-blue-700">RHO_FL auto-routed to pre-HC RHOB.</span>
+		{/if}
+	</p>
 	{#if workbench.lithoParams.model === 'vsh_bulk'}
 		<p class="text-amber-700">Comparison is not available for bulk shale.</p>
 	{:else if workbench.useBrushedCalculationFilter}
@@ -682,8 +940,9 @@
 			<p class="text-[10px] text-amber-700">{method.label}: {result.errors[method.key]}</p>
 		{/each}
 		<p class="mt-1 text-[10px] text-[var(--text-secondary)]">
-			* Active method. Core markers are shown at their matched log depths (nearest sample within 0.5 m).
-			Coal intervals are excluded from plot tracks; metrics exclude flagged coal and badhole samples; bias = PHIT − CPORE.
+			* Active method. Core markers reflect depth-matched &amp; overburden-corrected plugs when applied
+			(interpolated onto log depths within 0.5 m). Coal intervals are excluded from plot tracks;
+			metrics exclude flagged coal and badhole samples; bias = PHIT − CPORE.
 		</p>
 	{/if}
 </div>

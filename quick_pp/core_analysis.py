@@ -6,7 +6,6 @@ capillary pressure J-function fitting, and interactive SCAL diagnostic plots.
 """
 
 import hashlib
-import re
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -17,6 +16,7 @@ from tqdm import tqdm
 
 from quick_pp import logger
 from quick_pp.config import Config
+from quick_pp.core_description import UNCLASSIFIED, classify_core_descriptions
 from quick_pp.rock_type import estimate_pore_throat
 from quick_pp.utils import (
     inv_power_law_func,
@@ -24,11 +24,6 @@ from quick_pp.utils import (
     r2_score,
     root_mean_squared_error,
 )
-
-GEO_ABBREVIATIONS = Config.CORE_GEO_ABBREVIATIONS
-WORD_CATEGORIES = Config.CORE_WORD_CATEGORIES
-SPECIAL_CASE_DESCRIPTIONS = Config.CORE_SPECIAL_CASE_DESCRIPTIONS
-
 
 plt.style.use("seaborn-v0_8-paper")
 plt.rcParams.update(
@@ -221,7 +216,7 @@ def j_xplot(
 
 
 # Best-fit functions
-def _robust_fit_j_logspace(sw, j, dampen_outliers=True, a_max=50.0):
+def _robust_fit_j_logspace(sw, j, dampen_outliers=True, a_max=50.0, edge_ref=None):
     """Robust log-space IRLS fit for Leverett-J curve J = a * Swn^(-b) with outlier and asymptote dampening.
 
     Args:
@@ -230,6 +225,10 @@ def _robust_fit_j_logspace(sw, j, dampen_outliers=True, a_max=50.0):
         dampen_outliers (bool, optional): Apply Tukey/Huber IRLS and asymptote dampening. Defaults to True.
         a_max (float, optional): Upper bound for multiplier constant ``a``. Use a larger value
             (e.g. ``1e7``) for simplified height-form Pseudo-J ``h * sqrt(k / phi)``. Defaults to 50.0.
+        edge_ref (array-like, optional): Normalized saturation (Swn) of each point, same length as ``sw``.
+            The asymptote dampening windows (Swn <= 0.055 near Swirr, Swn >= 0.90 near entry) are
+            defined on Swn. When fitting on raw Sw, pass Swn here so the windows are applied to the
+            correct points instead of raw Sw values. Defaults to ``sw`` itself.
 
     Returns:
         tuple: (a, b, weights, sw_clean, j_clean)
@@ -237,9 +236,15 @@ def _robust_fit_j_logspace(sw, j, dampen_outliers=True, a_max=50.0):
     a_upper = max(float(a_max), 1.0)
     sw_arr = np.asarray(sw, dtype=float)
     j_arr = np.asarray(j, dtype=float)
+    ref_all = None if edge_ref is None else np.asarray(edge_ref, dtype=float)
+    if ref_all is not None and ref_all.shape != sw_arr.shape:
+        ref_all = None
     mask = np.isfinite(sw_arr) & np.isfinite(j_arr) & (sw_arr > 0) & (j_arr > 0)
+    if ref_all is not None:
+        mask &= np.isfinite(ref_all)
     sw_arr = sw_arr[mask]
     j_arr = j_arr[mask]
+    ref_arr = ref_all[mask] if ref_all is not None else sw_arr
     if len(sw_arr) < 2:
         return 0.2, 0.3, np.ones(len(sw_arr), dtype=float), sw_arr, j_arr
 
@@ -269,12 +274,12 @@ def _robust_fit_j_logspace(sw, j, dampen_outliers=True, a_max=50.0):
         )
 
     # Dampen capillary asymptote pile-ups (Swn <= 0.055 at Swirr and Swn >= 0.90 below entry pressure)
-    interior_mask = (sw_arr > 0.055) & (sw_arr < 0.90)
+    interior_mask = (ref_arr > 0.055) & (ref_arr < 0.90)
     if int(np.sum(interior_mask)) >= 3 and float(np.std(x[interior_mask])) > 0.08:
         w_prior = np.where(
-            (sw_arr >= 0.06) & (sw_arr <= 0.88),
+            (ref_arr >= 0.06) & (ref_arr <= 0.88),
             1.0,
-            np.where((sw_arr <= 0.04) | (sw_arr >= 0.93), 0.05, 0.25),
+            np.where((ref_arr <= 0.04) | (ref_arr >= 0.93), 0.05, 0.25),
         )
     else:
         interior_mask = np.ones(len(sw_arr), dtype=bool)
@@ -2351,12 +2356,220 @@ def auto_cluster_scal_data(core_data):
     )
 
 
+def _huber_line_fit(x, y, w0, scale, k=1.345, n_iter=25):
+    """Weighted Huber M-estimate of ``y = alpha + b * x`` with a FIXED residual scale.
+
+    Using a fixed scale and fixed prior weights makes the loss comparable between calls, which is
+    required when the loss is profiled over another parameter (here Swr).
+
+    Returns:
+        tuple: (alpha, b, loss) where ``loss = sum(w0 * rho(r / scale))`` and
+        ``rho(u) = 0.5 u^2`` for ``|u| <= k`` else ``k |u| - 0.5 k^2``.
+    """
+    w0 = np.asarray(w0, dtype=float)
+    s = max(float(scale), 1e-6)
+
+    def _wls(w):
+        ws = float(np.sum(w))
+        if ws <= 1e-12:
+            return None
+        xb = float(np.sum(w * x) / ws)
+        yb = float(np.sum(w * y) / ws)
+        den = float(np.sum(w * (x - xb) ** 2))
+        b_ = float(np.sum(w * (x - xb) * (y - yb)) / den) if den > 1e-12 else 0.0
+        return yb - b_ * xb, b_
+
+    res = _wls(w0)
+    if res is None:
+        return float(np.mean(y)), 0.0, float("inf")
+    alpha, b = res
+    for _ in range(n_iter):
+        u = np.abs(y - (alpha + b * x)) / s
+        wh = np.where(u <= k, 1.0, k / np.maximum(u, 1e-12))
+        res = _wls(w0 * wh)
+        if res is None:
+            break
+        a_new, b_new = res
+        if abs(a_new - alpha) < 1e-9 and abs(b_new - b) < 1e-9:
+            alpha, b = a_new, b_new
+            break
+        alpha, b = a_new, b_new
+    u = np.abs(y - (alpha + b * x)) / s
+    rho = np.where(u <= k, 0.5 * u**2, k * u - 0.5 * k**2)
+    return float(alpha), float(b), float(np.sum(w0 * rho))
+
+
+def fit_j_sw_with_swr(
+    sw,
+    j,
+    swn_ref=None,
+    swr_prior=None,
+    swr_prior_sd=0.10,
+    plug_ids=None,
+    step=0.0025,
+    a_max=50.0,
+    min_plugs=3,
+    min_points=6,
+):
+    """Fit ``J = a * ((Sw - Swr) / (1 - Swr))^-b`` on raw Sw with Swr estimated from the data.
+
+    ``a`` is J at Sw = 1 (entry J) and ``Swr`` is the Sw at which J becomes unbounded. With
+    ``Swr = 0`` this reduces to the plain Sw-domain power law.
+
+    Method (profile likelihood):
+      1. Candidate Swr values on a grid from 0 to just below the lowest measured Sw.
+      2. For each candidate, Sw is normalised and ``ln J = ln a + b * (-ln Swn)`` is fitted by a
+         weighted Huber M-estimator with a fixed residual scale and fixed point weights, so the
+         losses are directly comparable across candidates.
+      3. The minimum of ``loss(Swr) + 0.5 * ((Swr - prior) / prior_sd)^2`` is selected. The prior
+         carries the weight of roughly one observation, so it only decides when the data cannot.
+
+    Point weights come from ``swn_ref`` (the lab-normalised Swn of each point): points at the Swirr
+    pile-up (Swn <= 0.04) and below the entry pressure (Swn >= 0.93) are down-weighted. They are
+    NOT recomputed per candidate, otherwise the optimiser could lower the loss simply by
+    down-weighting the points nearest the trial Swr.
+
+    Uncertainty: the approximate 95% profile interval is the set of Swr whose loss is within
+    ``1.92 * deff`` of the minimum, where ``deff = n_points / n_plugs`` is a design effect for the
+    correlation of points within one plug (conservative: treats each plug as ~one observation).
+    The Swr is reported as unresolved when that interval is wider than 0.15 or spans the whole
+    admissible range.
+
+    With fewer than ``min_plugs`` plugs or ``min_points`` points, Swr is fixed at the prior (or 0
+    when no prior is given) and only ``a`` and ``b`` are fitted.
+
+    Args:
+        sw, j (array-like): Measured water saturation (frac) and Leverett J.
+        swn_ref (array-like, optional): Lab-normalised Swn per point used for edge weights.
+        swr_prior (float, optional): Prior Swr (lab or poro-perm Swirr of the rock type).
+        swr_prior_sd (float): Prior standard deviation in Swr units. Defaults to 0.10.
+        plug_ids (array-like, optional): Plug identifier per point, for the design effect.
+        step (float): Swr grid step. Defaults to 0.0025.
+        a_max (float): Upper bound for ``a``.
+        min_plugs, min_points (int): Minimum support to estimate Swr instead of fixing it.
+
+    Returns:
+        dict or None: ``a, b, swr, swr_lo, swr_hi, swr_resolved, swr_fixed, swn (array),
+        weights (array), j (array)``; None when fewer than 3 valid points.
+    """
+    sw_a = np.asarray(sw, dtype=float)
+    j_a = np.asarray(j, dtype=float)
+    ref = None if swn_ref is None else np.asarray(swn_ref, dtype=float)
+    pid = None if plug_ids is None else np.asarray(plug_ids).astype(str)
+    m = np.isfinite(sw_a) & np.isfinite(j_a) & (sw_a > 0) & (sw_a <= 1.0) & (j_a > 0)
+    if ref is not None and ref.shape == sw_a.shape:
+        m &= np.isfinite(ref)
+    else:
+        ref = None
+    if pid is not None and pid.shape != sw_a.shape:
+        pid = None
+    sw_a, j_a = sw_a[m], j_a[m]
+    ref = ref[m] if ref is not None else None
+    pid = pid[m] if pid is not None else None
+    n = len(sw_a)
+    if n < 3:
+        return None
+
+    y = np.log(np.clip(j_a, 1e-8, 1e12))
+    sw_min = float(np.min(sw_a))
+    swr_max = max(0.0, sw_min - 0.01)
+    prior = None
+    if swr_prior is not None and np.isfinite(float(swr_prior)):
+        prior = float(np.clip(float(swr_prior), 0.0, swr_max))
+
+    def _to_swn(swr_v):
+        return np.clip((sw_a - swr_v) / max(1.0 - swr_v, 1e-6), 1e-6, 1.0)
+
+    # Fixed edge weights (lab Swn when available, else Swn at the prior / zero Swr)
+    ref_w = ref if ref is not None else _to_swn(prior if prior is not None else 0.0)
+    w0 = np.where(
+        (ref_w >= 0.06) & (ref_w <= 0.88),
+        1.0,
+        np.where((ref_w <= 0.04) | (ref_w >= 0.93), 0.05, 0.25),
+    )
+    if float(np.sum(w0 >= 1.0)) < 3:
+        w0 = np.ones(n, dtype=float)
+
+    # Fixed robust residual scale from a pilot fit at the prior (or 0)
+    x_p = -np.log(_to_swn(prior if prior is not None else 0.0))
+    a_p, b_p, _ = _huber_line_fit(x_p, y, w0, scale=0.25)
+    r_p = y - (a_p + b_p * x_p)
+    med = float(np.median(r_p))
+    scale = max(1.4826 * float(np.median(np.abs(r_p - med))), 0.05)
+
+    n_plugs = int(len(np.unique(pid))) if pid is not None else n
+    swr_fixed = n_plugs < min_plugs or n < min_points or swr_max <= 0.0
+
+    def _fit_at(swr_v):
+        x = -np.log(_to_swn(swr_v))
+        al, b_v, loss = _huber_line_fit(x, y, w0, scale)
+        return al, b_v, loss
+
+    if swr_fixed:
+        swr_best = prior if prior is not None else 0.0
+        al, b_v, _ = _fit_at(swr_best)
+        swr_lo = swr_hi = swr_best
+        resolved = False
+    else:
+        grid = np.arange(0.0, swr_max + 1e-12, step)
+        if grid[-1] < swr_max:
+            grid = np.append(grid, swr_max)
+        losses = np.empty(len(grid))
+        for i, g in enumerate(grid):
+            _, b_g, loss_g = _fit_at(g)
+            # Inadmissible shape (J falling as Sw falls) is rejected
+            losses[i] = loss_g if b_g > 0.02 else np.inf
+        if not np.any(np.isfinite(losses)):
+            swr_best = prior if prior is not None else 0.0
+            swr_lo = swr_hi = swr_best
+            resolved = False
+        else:
+            pen = (
+                0.5 * ((grid - prior) / max(float(swr_prior_sd), 1e-3)) ** 2
+                if prior is not None
+                else np.zeros(len(grid))
+            )
+            obj = losses + pen
+            i_best = int(np.nanargmin(obj))
+            swr_best = float(grid[i_best])
+            deff = max(1.0, n / max(n_plugs, 1))
+            within = np.isfinite(losses) & (
+                losses <= float(np.nanmin(losses)) + 1.92 * deff
+            )
+            swr_lo = float(grid[within].min())
+            swr_hi = float(grid[within].max())
+            spans_all = swr_lo <= grid[0] + 1e-9 and swr_hi >= grid[-1] - 1e-9
+            resolved = (swr_hi - swr_lo) <= 0.15 and not spans_all
+        al, b_v, _ = _fit_at(swr_best)
+
+    a_v = float(np.clip(np.exp(al), 1e-4, a_max))
+    b_v = float(np.clip(b_v, 0.05, 5.0))
+    return {
+        "a": a_v,
+        "b": b_v,
+        "swr": float(swr_best),
+        "swr_lo": float(swr_lo),
+        "swr_hi": float(swr_hi),
+        "swr_resolved": bool(resolved),
+        "swr_fixed": bool(swr_fixed),
+        "swr_prior": prior,
+        "n_plugs": n_plugs,
+        "swn": _to_swn(swr_best),
+        "weights": w0,
+        "j": j_a,
+    }
+
+
 def auto_j_params(
     core_data,
     excluded_samples=None,
     cluster_by=None,
     ensure_non_crossing=True,
     dampen_outliers=True,
+    sat_col="SWN",
+    fit_swr=False,
+    swr_prior=None,
+    swr_prior_sd=0.10,
 ):
     """Automatically calculates J-function parameters (a, b) for each rock type.
 
@@ -2375,10 +2588,23 @@ def auto_j_params(
             rock-type curves over the saturation range Swn in [0.01, 1.0]. Defaults to True.
         dampen_outliers (bool, optional): Dampen extreme SCAL outliers and boundary asymptotes.
             Defaults to True.
+        sat_col (str, optional): Column holding the saturation the curve is fitted against
+            (``'SWN'`` or ``'SW'``). When it is not ``'SWN'`` and an ``'SWN'`` column exists, SWN is
+            used to place the asymptote-dampening windows. Defaults to ``'SWN'``.
+        fit_swr (bool, optional): Only with ``sat_col='SW'``. Fit
+            ``J = a * ((Sw - Swr) / (1 - Swr))^-b`` with Swr estimated per group by
+            :func:`fit_j_sw_with_swr`. The non-crossing step is skipped for these fits, because
+            curves with different Swr cannot be ordered by comparing (a, b) alone. Defaults to False.
+        swr_prior (float or dict, optional): Prior Swr, either one value or ``{ROCK_FLAG: value}``
+            (string or int keys). Defaults to None (no prior).
+        swr_prior_sd (float, optional): Prior standard deviation for Swr. Defaults to 0.10.
 
     Returns:
         list: A list of dictionaries, where each dictionary contains the
               group identifiers (e.g., 'ROCK_FLAG') and the J-parameters ('a', 'b', 'rmse', 'r2', 'count').
+              When non-crossing is enforced, ``a_free`` / ``b_free`` hold the independent fit and
+              ``ordering_forced`` is True if the constraint moved the curve by more than ~25% in J
+              anywhere over Swn in [0.05, 1] (i.e. the data do not support the imposed ordering).
     """
     from scipy.optimize import minimize
 
@@ -2396,16 +2622,17 @@ def auto_j_params(
 
     group_records = []
     for group_key, data in core_data.groupby(grouping_cols):
-        clean_data = data.dropna(subset=["SWN", "J"]).query("SWN > 0 and J > 0")
+        fit_col = sat_col if sat_col in data.columns else "SWN"
+        clean_data = data.dropna(subset=[fit_col, "J"])
+        clean_data = clean_data[(clean_data[fit_col] > 0) & (clean_data["J"] > 0)]
         if len(clean_data) < 2:
             continue
 
-        a_init, b_init, weights, sw_arr, j_arr = _robust_fit_j_logspace(
-            clean_data["SWN"], clean_data["J"], dampen_outliers=dampen_outliers
+        edge_ref = (
+            clean_data["SWN"].to_numpy(dtype=float)
+            if (fit_col != "SWN" and "SWN" in clean_data.columns)
+            else None
         )
-        if len(sw_arr) < 2:
-            continue
-
         params = {
             col: (
                 int(val) if isinstance(val, (np.integer, np.int32, np.int64)) else val
@@ -2416,22 +2643,76 @@ def auto_j_params(
                 strict=True,
             )
         }
+
+        swr_info = None
+        if fit_swr and fit_col == "SW":
+            rf_val = params.get("ROCK_FLAG")
+            if isinstance(swr_prior, dict):
+                prior_v = swr_prior.get(str(rf_val), swr_prior.get(rf_val))
+                if prior_v is None:
+                    prior_v = swr_prior.get("_global")
+            else:
+                prior_v = swr_prior
+            res_swr = fit_j_sw_with_swr(
+                clean_data["SW"],
+                clean_data["J"],
+                swn_ref=edge_ref,
+                swr_prior=prior_v,
+                swr_prior_sd=swr_prior_sd,
+                plug_ids=(
+                    clean_data["PLUG_ID"] if "PLUG_ID" in clean_data.columns else None
+                ),
+            )
+            if res_swr is None:
+                continue
+            a_init, b_init = res_swr["a"], res_swr["b"]
+            weights, sw_arr, j_arr = res_swr["weights"], res_swr["swn"], res_swr["j"]
+            swr_info = {
+                k: res_swr[k]
+                for k in (
+                    "swr",
+                    "swr_lo",
+                    "swr_hi",
+                    "swr_resolved",
+                    "swr_fixed",
+                    "swr_prior",
+                    "n_plugs",
+                )
+            }
+        else:
+            a_init, b_init, weights, sw_arr, j_arr = _robust_fit_j_logspace(
+                clean_data[fit_col],
+                clean_data["J"],
+                dampen_outliers=dampen_outliers,
+                edge_ref=edge_ref,
+            )
+        if len(sw_arr) < 2:
+            continue
+
         group_records.append(
             {
                 "id_params": params,
                 "a": float(a_init),
                 "b": float(b_init),
+                "a_free": float(a_init),
+                "b_free": float(b_init),
                 "weights": weights,
+                # For Swr fits this is the Swn implied by the fitted Swr, so the metrics below
+                # evaluate the same model that was fitted.
                 "sw": sw_arr,
                 "j": j_arr,
                 "x": -np.log(np.clip(sw_arr, 1e-6, 1.0)),
                 "y": np.log(np.clip(j_arr, 1e-8, 1e8)),
                 "count": int(len(clean_data)),
+                "swr_info": swr_info,
             }
         )
 
     # Joint non-crossing optimization across Rock Types in log-log space
-    if ensure_non_crossing and not cluster_by and len(group_records) >= 2:
+    apply_nc = (
+        ensure_non_crossing and not cluster_by and not (fit_swr and sat_col == "SW")
+    )
+    if apply_nc and len(group_records) >= 2:
         group_records.sort(key=lambda r: r["id_params"].get("ROCK_FLAG", 0))
         k_groups = len(group_records)
         u_ref = float(-np.log(0.30))
@@ -2590,12 +2871,162 @@ def auto_j_params(
                 "count": rec["count"],
             }
         )
+        if rec.get("swr_info"):
+            si = rec["swr_info"]
+            params.update(
+                {
+                    "swr": round(float(si["swr"]), 4),
+                    "swr_lo": round(float(si["swr_lo"]), 4),
+                    "swr_hi": round(float(si["swr_hi"]), 4),
+                    "swr_resolved": bool(si["swr_resolved"]),
+                    "swr_fixed": bool(si["swr_fixed"]),
+                    "swr_prior": (
+                        round(float(si["swr_prior"]), 4)
+                        if si["swr_prior"] is not None
+                        else None
+                    ),
+                    "n_plugs": int(si["n_plugs"]),
+                }
+            )
+        if apply_nc and len(group_records) >= 2:
+            # Compare the constrained curve against the independent fit over the data-bearing range
+            u_chk = -np.log(np.linspace(0.05, 1.0, 40))
+            ln_con = np.log(max(a, 1e-8)) + b * u_chk
+            ln_free = np.log(max(rec["a_free"], 1e-8)) + rec["b_free"] * u_chk
+            params["a_free"] = round(float(rec["a_free"]), 4)
+            params["b_free"] = round(float(rec["b_free"]), 4)
+            params["ordering_forced"] = bool(
+                float(np.max(np.abs(ln_con - ln_free))) > 0.223
+            )
         j_params_list.append(params)
 
     j_params_list.sort(
         key=lambda x: (x.get("ROCK_FLAG", 0), x.get("a", 0), x.get("b", 0))
     )
     return j_params_list
+
+
+def bootstrap_j_band(
+    data,
+    sat_col="SWN",
+    cluster_col="PLUG_ID",
+    n_boot=200,
+    grid=None,
+    seed=0,
+    min_clusters=3,
+    dampen_outliers=True,
+):
+    """Cluster-bootstrap confidence band for a single J = a * S^-b fit.
+
+    Points from one plug are correlated (same rock, same experiment), so whole plugs are resampled
+    rather than individual points; resampling points would understate the uncertainty. Each replicate
+    is an independent robust fit (no cross-RT constraint), so the band shows what the data alone support.
+
+    Args:
+        data (pd.DataFrame): Points of ONE rock type with ``sat_col``, ``'J'`` and ``cluster_col``
+            (and ``'SWN'`` when ``sat_col != 'SWN'``).
+        sat_col (str): Saturation column used in the fit.
+        cluster_col (str): Column identifying plugs. Falls back to point-level resampling when missing.
+        n_boot (int): Number of replicates.
+        grid (array-like, optional): Saturation grid for the band. Defaults to 25 log-spaced points
+            between 0.05 and 1.
+        seed (int): RNG seed so results are reproducible.
+        min_clusters (int): Minimum distinct plugs required; below this ``None`` is returned.
+        dampen_outliers (bool): Passed to the robust fit.
+
+    Returns:
+        dict or None: ``{'grid', 'lo', 'hi', 'a_p05', 'a_p95', 'b_p05', 'b_p95', 'n_clusters', 'n_boot'}``
+        with 5th/95th percentile J envelopes, or None if there are too few plugs or valid replicates.
+    """
+    if data is None or len(data) < 4 or sat_col not in data.columns:
+        return None
+    grid_arr = (
+        np.geomspace(0.05, 1.0, 25) if grid is None else np.asarray(grid, dtype=float)
+    )
+    df = data.dropna(subset=[sat_col, "J"])
+    df = df[(df[sat_col] > 0) & (df["J"] > 0)].reset_index(drop=True)
+    if df.empty:
+        return None
+    if cluster_col in df.columns:
+        keys = df[cluster_col].astype(str).to_numpy()
+    else:
+        keys = np.arange(len(df)).astype(str)
+    uniq = np.unique(keys)
+    if len(uniq) < min_clusters:
+        return None
+    groups = {k: np.flatnonzero(keys == k) for k in uniq}
+    rng = np.random.default_rng(seed)
+    sat_all = df[sat_col].to_numpy(dtype=float)
+    j_all = df["J"].to_numpy(dtype=float)
+    ref_all = (
+        df["SWN"].to_numpy(dtype=float)
+        if (sat_col != "SWN" and "SWN" in df.columns)
+        else None
+    )
+    a_s, b_s, curves = [], [], []
+    for _ in range(int(n_boot)):
+        pick = rng.choice(uniq, size=len(uniq), replace=True)
+        idx = np.concatenate([groups[k] for k in pick])
+        try:
+            a_b, b_b, _, _, _ = _robust_fit_j_logspace(
+                sat_all[idx],
+                j_all[idx],
+                dampen_outliers=dampen_outliers,
+                edge_ref=None if ref_all is None else ref_all[idx],
+            )
+        except Exception:
+            continue
+        if not (np.isfinite(a_b) and np.isfinite(b_b)):
+            continue
+        a_s.append(a_b)
+        b_s.append(b_b)
+        curves.append(a_b * np.power(grid_arr, -b_b))
+    if len(curves) < max(20, int(0.5 * n_boot)):
+        return None
+    curves_arr = np.asarray(curves)
+    return {
+        "grid": [round(float(g), 5) for g in grid_arr],
+        "lo": [round(float(v), 4) for v in np.percentile(curves_arr, 5, axis=0)],
+        "hi": [round(float(v), 4) for v in np.percentile(curves_arr, 95, axis=0)],
+        "a_p05": round(float(np.percentile(a_s, 5)), 4),
+        "a_p95": round(float(np.percentile(a_s, 95)), 4),
+        "b_p05": round(float(np.percentile(b_s, 5)), 4),
+        "b_p95": round(float(np.percentile(b_s, 95)), 4),
+        "n_clusters": int(len(uniq)),
+        "n_boot": int(len(curves)),
+    }
+
+
+def j_fit_residual_by_group(data, a, b, sat_col="SWN", group_col="TEST_TYPE"):
+    """Median log-residual of observed J against a fitted J = a * S^-b, split by test type.
+
+    The residual is ``ln(J_obs / J_fit)``: positive means the data lie above the curve. A method whose
+    median is far from zero (|r| > ~0.35, i.e. ~40% in J) is systematically biased against the fit,
+    which is expected when MICP, porous-plate and centrifuge points are pooled.
+
+    Returns:
+        dict: ``{group: {'n', 'median_ln_resid', 'mad_ln_resid'}}``; empty when columns are missing.
+    """
+    out = {}
+    if (
+        data is None
+        or data.empty
+        or group_col not in data.columns
+        or sat_col not in data.columns
+    ):
+        return out
+    df = data.dropna(subset=[sat_col, "J"])
+    df = df[(df[sat_col] > 0) & (df["J"] > 0)]
+    for grp, sub in df.groupby(group_col):
+        pred = a * np.power(sub[sat_col].to_numpy(dtype=float), -b)
+        res = np.log(sub["J"].to_numpy(dtype=float)) - np.log(np.maximum(pred, 1e-12))
+        med = float(np.median(res))
+        out[str(grp)] = {
+            "n": int(len(sub)),
+            "median_ln_resid": round(med, 3),
+            "mad_ln_resid": round(float(np.median(np.abs(res - med))), 3),
+        }
+    return out
 
 
 def auto_skelt_harrison_params(core_data, excluded_samples=None, cluster_by=None):
@@ -2732,147 +3163,45 @@ def auto_cuddy_params(core_data, excluded_samples=None, cluster_by=None):
     return params_list
 
 
-def auto_group_core_description(
-    core_data, geo_abbrv=None, word_cat=None, special_case_desc=None
-):
-    """Groups core descriptions into standardized categories using NLP and clustering.
+def auto_group_core_description(core_data, vocab=None, groups=None):
+    """Assign each core description to a quality-ordered facies group with a rule-based parser.
 
-    The function follows a multi-step process:
-    1.  It first identifies and categorizes special descriptions (e.g., "NO PLUG POSSIBLE")
-        based on the `special_case_desc` dictionary.
-    2.  For the remaining descriptions, it expands common geological abbreviations
-        (e.g., "ss" -> "sandstone") using the `geo_abbrv` dictionary.
-    3.  It then uses TF-IDF to vectorize the cleaned text and DBSCAN to cluster
-        similar descriptions together.
-    4.  Finally, it generates a structured, descriptive name for each cluster
-        (e.g., "sandstone_fine_grained") by selecting the most representative term
-        from each category defined in `word_cat`.
+    Each ``CORE_DESC`` is parsed into lithology, grain size, sorting, cement, matrix, structures and
+    accessory minerals (see :mod:`quick_pp.core_description`). "As above" / "ditto" lines inherit
+    the previous description of the same well. The attributes are then mapped to at most ten facies
+    groups (``Config.CORE_FACIES_GROUPS``), ordered best to worst reservoir quality, where the
+    limiting factor (cement, clay matrix, baffling laminae, poor sorting) decides the group.
+    A given description always gets the same group regardless of the other samples in the data.
 
     Args:
-        core_data (pd.DataFrame): DataFrame containing a 'CORE_DESC' column with
-                                  textual core descriptions.
-        geo_abbrv (dict, optional): Dictionary mapping geological abbreviations to
-            their full terms. Defaults to `Config.CORE_GEO_ABBREVIATIONS`.
-        word_cat (dict, optional): Dictionary categorizing geological terms for
-            structured naming. Defaults to `Config.CORE_WORD_CATEGORIES`.
-        special_case_desc (dict, optional): Dictionary for special descriptions
-            that bypass clustering. Defaults to `Config.CORE_SPECIAL_CASE_DESCRIPTIONS`.
+        core_data (pd.DataFrame): DataFrame with a ``CORE_DESC`` column. When ``WELL_NAME`` and
+            ``DEPTH`` columns exist they are used to resolve "as above" lines.
+        vocab (dict, optional): Per-category overrides of ``Config.CORE_DESCRIPTION_VOCAB``.
+        groups (list[dict], optional): Replacement for ``Config.CORE_FACIES_GROUPS``.
 
     Returns:
-        pd.DataFrame: The input DataFrame with an added 'CORE_DESC_GRP' column
-                      containing the generated group names.
+        pd.DataFrame: Copy of the input with ``CORE_DESC_GRP`` (facies group, ``'Unclassified'`` when
+        no lithology was recognised), ``CORE_DESC_RANK`` (quality rank, 1 = best, NaN for unranked
+        groups) and ``CORE_DESC_DETAIL`` (the expanded descriptive label).
     """
-    from sklearn.cluster import DBSCAN
-    from sklearn.feature_extraction.text import TfidfVectorizer
-
-    geo_abbrv = geo_abbrv or GEO_ABBREVIATIONS
-    word_cat = word_cat or WORD_CATEGORIES
-    special_case_desc = special_case_desc or SPECIAL_CASE_DESCRIPTIONS
-
     if "CORE_DESC" not in core_data.columns:
         raise ValueError("Input DataFrame must contain a 'CORE_DESC' column.")
 
     core_data = core_data.copy()
-    descriptions = core_data["CORE_DESC"].fillna("").astype(str)
-    core_data["CORE_DESC_GRP"] = "Miscellaneous"  # Default group
-
-    # 1. Handle special cases first
-    remaining_indices = core_data.index.to_series()
-    for phrase, group_name in special_case_desc.items():
-        is_special_case = descriptions.str.lower().str.contains(phrase, na=False)
-        core_data.loc[is_special_case, "CORE_DESC_GRP"] = group_name
-        # Exclude these from the clustering process
-        remaining_indices = remaining_indices[~is_special_case]
-
-    if remaining_indices.empty:
-        return core_data  # All descriptions were special cases
-
-    # Continue with clustering only on the remaining data
-    clustering_data = core_data.loc[remaining_indices]
-    descriptions_to_cluster = clustering_data["CORE_DESC"].fillna("").astype(str)
-
-    # Keep only unique descriptions for clustering to improve performance
-    unique_descriptions = descriptions_to_cluster.unique()
-
-    def preprocess_text(text, abbreviations):
-        # This function is now only used for the text that goes into clustering
-        text = text.lower()
-        # Expand abbreviations using word boundaries for safety
-        for abbr, full in abbreviations.items():
-            text = re.sub(rf"\b{abbr}\b", full, text)
-        # Remove punctuation, numbers, and extra spaces
-        text = re.sub(r"[^a-z\s]", "", text)
-        return text
-
-    processed_descriptions = [
-        preprocess_text(desc, geo_abbrv) for desc in unique_descriptions
-    ]
-
-    # If after preprocessing there are no descriptions left with enough features, return
-    if not processed_descriptions:
-        return core_data
-
-    # 2. Vectorize the text using TF-IDF
-    vectorizer = TfidfVectorizer(stop_words="english", min_df=2)
-    tfidf_matrix = vectorizer.fit_transform(processed_descriptions)
-
-    # 3. Cluster the vectors using DBSCAN
-    # eps is a crucial parameter; 0.5 is a reasonable starting point for normalized data
-    dbscan = DBSCAN(eps=0.5, min_samples=2, metric="cosine")
-
-    # Handle case where tfidf_matrix is empty
-    if tfidf_matrix.shape[0] == 0:
-        return core_data
-
-    clusters = dbscan.fit_predict(tfidf_matrix)
-
-    # 4. Generate representative names for each cluster
-    cluster_names = {}
-    feature_names = vectorizer.get_feature_names_out()
-    for cluster_id in np.unique(clusters):
-        if cluster_id == -1:
-            cluster_names[cluster_id] = "Miscellaneous"
-            continue
-
-        # Find indices of descriptions in this cluster
-        indices = np.where(clusters == cluster_id)[0]
-        # Get the TF-IDF vectors for this cluster
-        cluster_vectors = tfidf_matrix[indices]
-        # Calculate the mean TF-IDF score for each word in the cluster
-        mean_tfidf = cluster_vectors.mean(axis=0).A1
-
-        # Create a dictionary of term -> score
-        term_scores = {term: mean_tfidf[i] for i, term in enumerate(feature_names)}
-
-        # Select the best term from each category based on score
-        ordered_terms = []
-        for category_name in word_cat:
-            category_words = word_cat[category_name]
-
-            # Find the word from this category with the highest score in the current cluster
-            best_term = max(
-                (term for term in category_words if term in term_scores),
-                key=lambda term: term_scores[term],
-                default=None,
-            )
-            if best_term:
-                ordered_terms.append(best_term)
-
-        cluster_names[cluster_id] = (
-            "_".join(ordered_terms) if ordered_terms else "Undefined"
-        )
-
-    # 5. Create a mapping from unique description to its named group
-    desc_to_group_map = {
-        desc: cluster_names[cluster_id]
-        for desc, cluster_id in zip(unique_descriptions, clusters, strict=True)
-    }
-
-    # 6. Assign the descriptive group names to the remaining part of the DataFrame
-    core_data.loc[remaining_indices, "CORE_DESC_GRP"] = descriptions_to_cluster.map(
-        desc_to_group_map
+    results = classify_core_descriptions(
+        core_data["CORE_DESC"].tolist(),
+        well_names=core_data["WELL_NAME"].tolist()
+        if "WELL_NAME" in core_data.columns
+        else None,
+        depths=core_data["DEPTH"].tolist() if "DEPTH" in core_data.columns else None,
+        vocab=vocab,
+        groups=groups,
     )
-
+    core_data["CORE_DESC_GRP"] = [r["facies"] or UNCLASSIFIED for r in results]
+    core_data["CORE_DESC_RANK"] = [
+        np.nan if r["rank"] is None else r["rank"] for r in results
+    ]
+    core_data["CORE_DESC_DETAIL"] = [r["detail"] for r in results]
     return core_data
 
 
@@ -2913,6 +3242,7 @@ def plot_ptsd_by_prt(core_data, ift, theta, no_of_rocks=5):
 
     fig, axes = plt.subplots(4, 3, figsize=(15, 17))
     axes = axes.flatten()
+    plotted_axes = []
     for i in range(no_of_rocks):
         rock = i + 1
         data = processed_df[processed_df.ROCK_FLAG == rock]
@@ -2928,14 +3258,36 @@ def plot_ptsd_by_prt(core_data, ift, theta, no_of_rocks=5):
             )
             color = ax.lines[-1].get_color()
             ax.fill_between(
-                sample_data["LOG_R"], sample_data["DSW"], color=color, alpha=0.9
+                sample_data["LOG_R"], sample_data["DSW"], color=color, alpha=0.2
             )
 
-        ax.set_title(f"PRT {rock}")
+        ax.set_title(
+            f"PRT {rock} (n={data[['Well', 'Sample']].drop_duplicates().shape[0]})"
+        )
         ax.set_xlabel("Log Pore Throat Radius (microns)")
-        ax.set_xlim(-2, 2)
         ax.set_ylabel("dSw/dLogR")
         ax.legend(loc=2, prop={"size": 5})
+        plotted_axes.append(ax)
+
+    # Use one common x and y scale so distributions can be compared across rock types.
+    finite = processed_df[
+        processed_df.ROCK_FLAG.between(1, no_of_rocks)
+        & np.isfinite(processed_df["LOG_R"])
+        & np.isfinite(processed_df["DSW"])
+    ]
+    if plotted_axes and not finite.empty:
+        x_pad = max(0.05, 0.04 * (finite["LOG_R"].max() - finite["LOG_R"].min()))
+        x_lim = (
+            np.floor((finite["LOG_R"].min() - x_pad) * 4) / 4,
+            np.ceil((finite["LOG_R"].max() + x_pad) * 4) / 4,
+        )
+        y_lim = (
+            min(0.0, finite["DSW"].min() * 1.05),
+            max(finite["DSW"].max() * 1.05, 1e-3),
+        )
+        for ax in plotted_axes:
+            ax.set_xlim(*x_lim)
+            ax.set_ylim(*y_lim)
 
     # Hide any unused subplots
     for j in range(i + 1, len(axes)):

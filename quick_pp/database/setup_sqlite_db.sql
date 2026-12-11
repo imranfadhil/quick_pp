@@ -109,7 +109,25 @@ CREATE TABLE IF NOT EXISTS "formation_tops" (
     "well_id" INTEGER NOT NULL REFERENCES "wells"("well_id") ON DELETE CASCADE,
     "name" TEXT NOT NULL,
     "depth" REAL NOT NULL,
+    "fault_block" TEXT,
+    "pressure_system" TEXT,
     UNIQUE("well_id", "name", "depth")
+);
+
+-- -----------------------------------------------------------------------------
+-- TABLE: fluid_systems
+-- Project-level fluid properties per pressure system (joined to
+-- formation_tops.pressure_system by name). All property columns are optional.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS "fluid_systems" (
+    "fluid_system_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "project_id" INTEGER NOT NULL REFERENCES "projects"("project_id") ON DELETE CASCADE,
+    "name" TEXT NOT NULL,
+    "formation_water_salinity_ppm" REAL,
+    "oil_api" REAL,
+    "gor_scf_stb" REAL,
+    "gas_sg" REAL,
+    UNIQUE("project_id", "name")
 );
 
 -- -----------------------------------------------------------------------------
@@ -148,6 +166,8 @@ CREATE TABLE IF NOT EXISTS "pressure_tests" (
     "fluid_type" TEXT DEFAULT 'UNASSIGNED',
     "test_quality" TEXT DEFAULT 'VALID',
     "zone" TEXT,
+    "qc_source" TEXT,
+    "qc_reason" TEXT,
     UNIQUE("well_id", "depth", "pressure")
 );
 
@@ -244,7 +264,28 @@ CREATE TABLE IF NOT EXISTS "relative_permeability" (
     "saturation" REAL NOT NULL,
     "kr" REAL NOT NULL,
     "phase" TEXT NOT NULL,
-    UNIQUE("sample_id", "phase", "saturation")
+    "process" TEXT NOT NULL DEFAULT 'drainage',
+    "method" TEXT,
+    UNIQUE("sample_id", "phase", "saturation", "process")
+);
+
+-- -----------------------------------------------------------------------------
+-- TABLE: relperm_conditions
+-- Per-plug test conditions and wettability for measured relative permeability.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS "relperm_conditions" (
+    "condition_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "sample_id" INTEGER NOT NULL UNIQUE REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+    "base_perm_md" REAL,
+    "base_perm_type" TEXT,
+    "mu_w_cp" REAL,
+    "mu_o_cp" REAL,
+    "temperature_c" REAL,
+    "net_stress_psi" REAL,
+    "amott_index" REAL,
+    "usbm_index" REAL,
+    "wettability" TEXT,
+    "remarks" TEXT
 );
 
 -- -----------------------------------------------------------------------------
@@ -286,6 +327,7 @@ CREATE INDEX IF NOT EXISTS "idx_curves_well_id" ON "curves" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_project_members_user_id" ON "project_members" ("user_id");
 CREATE INDEX IF NOT EXISTS "idx_formation_tops_well_id" ON "formation_tops" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_fluid_contacts_well_id" ON "fluid_contacts" ("well_id");
+CREATE INDEX IF NOT EXISTS "idx_fluid_systems_project_id" ON "fluid_systems" ("project_id");
 CREATE INDEX IF NOT EXISTS "idx_pressure_tests_well_id" ON "pressure_tests" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_well_surveys_well_id" ON "well_surveys" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_perforations_well_id" ON "perforations" ("well_id");

@@ -911,6 +911,7 @@ def apply_environmental_corrections(
     tool_type: str | ToolProfile = "WL",
     environment: Optional[Environment] = None,
     formation_salinity_ppm: Optional[float] = None,
+    formation_salinity_curve: Optional[Any] = None,
     resistivity_curves: Optional[Dict[str, str]] = None,
     res_tool: Optional[str] = None,
     drho_limit: float = 0.15,
@@ -1026,6 +1027,14 @@ def apply_environmental_corrections(
         if formation_salinity_ppm is not None:
             env.formation_salinity_ppm = float(formation_salinity_ppm)
     notes = list(env.assumptions) + notes
+
+    # Per-sample formation salinity (e.g. per pressure system); NaN rows use the scalar.
+    fsal_scalar = float(env.formation_salinity_ppm)
+    fsal_arr: Any = fsal_scalar
+    if formation_salinity_curve is not None:
+        fsal_in = np.asarray(formation_salinity_curve, dtype=float).ravel()
+        if fsal_in.shape[0] == len(out_df) and np.isfinite(fsal_in).any():
+            fsal_arr = np.where(np.isfinite(fsal_in), fsal_in, fsal_scalar)
 
     depth_m = env.to_metres(d_vals)
     temp_c = env.temperature_c(depth_m)
@@ -1213,7 +1222,7 @@ def apply_environmental_corrections(
                 "salinity_ppm": sal,
                 "standoff": float(standoff_in),
                 "hole_coeff": profile.nphi_hole_coeff,
-                "formation_salinity_ppm": env.formation_salinity_ppm,
+                "formation_salinity_ppm": fsal_arr,
                 "mudcake_thickness_in": hmc_in,
                 "from_matrix": nphi_matrix_from,
                 "to_matrix": nphi_matrix_to,
@@ -1311,7 +1320,7 @@ def apply_environmental_corrections(
             results["DT"] = _CurveResult(dt_corr, pd.Series(0.0, index=idx))
 
     # ---- resistivity ----------------------------------------------------------
-    rw_t = rw_from_salinity(temp_c, env.formation_salinity_ppm)
+    rw_t = rw_from_salinity(temp_c, fsal_arr)
     inv_flag = inv_profile = None
     res_mismatch = np.zeros(n, dtype=bool)
     rc = resistivity_curves or {}
@@ -1723,22 +1732,41 @@ def build_qc_weighting_exclude_mask(
     if n == 0:
         return excl
 
-    # 1. Explicit saved coal flags when available
+    # 1. Explicit saved coal flags when available (trust saved flags instead of
+    # blindly re-applying a raw NPHI/RHOB box over washouts already cleared as non-coal).
+    has_explicit_flag = False
     for col in ("COAL_FLAG", "COAL_FLAG_BASE", "VCOAL"):
         if col in df.columns:
             arr = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
-            excl |= np.isfinite(arr) & (arr >= 0.5)
+            if np.isfinite(arr).any():
+                has_explicit_flag = True
+                excl |= np.isfinite(arr) & (arr >= 0.5)
 
-    # 2. Raw log coal-box screen + immediate shoulder buffer along sorted depth
-    if "RHOB" in df.columns and "NPHI" in df.columns:
+    # 2. Multi-log coal screen + immediate shoulder buffer when no saved flag exists
+    if not has_explicit_flag and "RHOB" in df.columns and "NPHI" in df.columns:
+        from quick_pp.machine_learning.feature_engineering import (
+            coal_flagging_from_df,
+        )
+
         rhob = pd.to_numeric(df["RHOB"], errors="coerce").to_numpy(dtype=float)
         nphi = pd.to_numeric(df["NPHI"], errors="coerce").to_numpy(dtype=float)
-        raw_coal = (
-            np.isfinite(rhob)
-            & np.isfinite(nphi)
-            & (rhob < float(coal_rhob_max))
-            & (nphi > float(coal_nphi_min))
+        coal_s, _ = coal_flagging_from_df(
+            df,
+            rhob_threshold=float(coal_rhob_max),
+            nphi_threshold=float(coal_nphi_min),
+            window_size=41,
+            trend_factor=0.0,
+            gr_max=85.0,
+            rt_min=5.0,
+            rt_contrast_min=1.5,
+            washout_dcali=1.5,
+            drho_max=0.15,
+            exclude_washout=True,
+            buffer_pts=0,
+            bridge_gap=0,
+            adaptive_shoulder=False,
         )
+        raw_coal = coal_s.to_numpy(dtype=bool)
         if raw_coal.any() and shoulder_pts > 0:
             if "DEPTH" in df.columns:
                 depth = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(

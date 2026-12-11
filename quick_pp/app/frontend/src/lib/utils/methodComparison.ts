@@ -6,6 +6,7 @@ import { carbonateParameters, fluidDensityParameters, thomasStieberAvailable } f
 export interface MethodComparison {
 	/** Continuous rho_fl engine QC curves (RHO_FL, RHO_MF, SXO_EST, PHID_RAW_100, RHO_FL_TIER). */
 	rho_fl_diagnostics?: Partial<Record<string, (number | null)[]>> | null;
+	rho_fl_pre_hc_rerouted?: boolean | null;
 	depth: number[];
 	curves: Partial<Record<string, (number | null)[]>>;
 	errors: Partial<Record<string, string>>;
@@ -13,6 +14,8 @@ export interface MethodComparison {
 	rho_fluid?: number | null;
 	rhob_raw?: (number | null)[] | null;
 	rhob_used?: (number | null)[] | null;
+	gr?: (number | null)[] | null;
+	gr_source?: string | null;
 	phit?: (number | null)[] | null;
 	phie?: (number | null)[] | null;
 	coal_mask?: boolean[] | null;
@@ -41,7 +44,7 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 			dry_silt_point: [lp.drySiltNphi, lp.drySiltRhob],
 			dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
 			fluid_point: [lp.fluidNphi, lp.fluidRhob],
-			fluid_density: fluidDensityParameters(lp),
+			fluid_density: fluidDensityParameters(lp, workbench.saturationParams),
 			silt_line_angle: lp.siltLineAngle,
 			sonic_fluid_dt: lp.sonicFluidDt,
 			gr_clean: lp.grClean,
@@ -55,11 +58,20 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 			coal_bridge_gap: Math.round(lp.coalBridgeGap ?? 2),
 			coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
 			coal_exclude_washout: lp.coalExcludeWashout ?? true,
-			coal_washout_dcali: lp.coalWashoutDcali ?? 2.5,
+			coal_washout_dcali: lp.coalWashoutDcali ?? 1.5,
+			coal_drho_max: lp.coalExcludeWashout ? (lp.coalDrhoMax ?? 0.15) : null,
 			coal_gr_max: lp.coalUseGrGuard ? lp.coalGrMax : null,
+			coal_rt_min: lp.coalUseRtGuard ? (lp.coalRtMin ?? 5.0) : null,
+			coal_rt_contrast_min: lp.coalUseRtGuard ? (lp.coalRtContrastMin ?? 1.5) : 0.0,
+			coal_dtc_min: lp.coalDtcMin ?? 105,
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
 			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
+			badhole_nphi_scope: lp.badholeNphiScope ?? 'severe_only',
+			badhole_nphi_method: lp.badholeNphiMethod ?? null,
+			badhole_nphi_dcali_threshold: lp.badholeNphiDcaliThreshold ?? 3.5,
+			badhole_nphi_max_threshold: lp.badholeNphiMaxThreshold ?? 0.45,
+			badhole_use_env_corr_in_mild: lp.badholeUseEnvCorrInMild ?? true,
 			use_qaqc_rhob_recon: false,
 			manual_overrides: activeOverrides.length ? activeOverrides : undefined,
 			...carbonateParameters(lp),

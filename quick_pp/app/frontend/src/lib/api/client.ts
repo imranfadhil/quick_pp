@@ -178,6 +178,18 @@ export function describeApiEndpoint(method: string, rawUrl: string): EndpointSta
 			done: 'Well log files imported'
 		};
 	}
+	if (path.endsWith('/export/preflight')) {
+		return {
+			active: 'Running Subsurface Pre-Flight Gate Checks...',
+			done: 'Pre-Flight Gate Checks completed'
+		};
+	}
+	if (path.endsWith('/export/deliverables')) {
+		return {
+			active: 'Building Static / Dynamic Deliverables (.zip)...',
+			done: 'Deliverables Package (.zip) downloaded'
+		};
+	}
 	if (path.endsWith('/export')) {
 		return {
 			active: 'Building Handover Package (.zip)...',
@@ -695,6 +707,7 @@ export async function saveAncillaryItems(
 		| 'mud_gas_peaks'
 		| 'core_samples'
 		| 'scal_pc'
+		| 'scal_kr'
 		| 'pressure_tests'
 		| 'well_surveys',
 	payloadKey:
@@ -705,6 +718,7 @@ export async function saveAncillaryItems(
 		| 'mud_gas_peaks'
 		| 'samples'
 		| 'pc_data'
+		| 'kr_data'
 		| 'tests'
 		| 'surveys',
 	items: Record<string, any>[],
@@ -720,6 +734,49 @@ export async function saveAncillaryItems(
 			body: JSON.stringify({ [payloadKey]: items, replace })
 		},
 		`Failed to save ${entityType}`
+	);
+	return res.json();
+}
+
+/** Project-level fluid properties for one pressure system (all values optional). */
+export interface FluidSystem {
+	name: string;
+	formation_water_salinity_ppm: number | null;
+	oil_api: number | null;
+	gor_scf_stb: number | null;
+	gas_sg: number | null;
+}
+
+/**
+ * Lists fluid systems. Includes pressure systems named on formation tops that have
+ * no stored row yet (with empty properties).
+ */
+export async function getFluidSystems(projectId: string | number): Promise<FluidSystem[]> {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/fluid_systems`;
+	const res = await trackedFetch(
+		url,
+		{ method: 'GET', credentials: 'include', headers: authHeaders() },
+		'Failed to load fluid systems'
+	);
+	const data = await res.json();
+	return Array.isArray(data?.fluid_systems) ? data.fluid_systems : [];
+}
+
+export async function saveFluidSystems(
+	projectId: string | number,
+	systems: FluidSystem[],
+	replace: boolean = true
+) {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/fluid_systems`;
+	const res = await trackedFetch(
+		url,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: authHeaders({ 'Content-Type': 'application/json' }),
+			body: JSON.stringify({ systems, replace })
+		},
+		'Failed to save fluid systems'
 	);
 	return res.json();
 }
@@ -894,6 +951,194 @@ export async function deleteFluidContacts(
 	);
 }
 
+export interface ProjectBasisResponse {
+	project_id: number;
+	poro_sat_basis: 'effective' | 'total';
+	label: 'EFFECTIVE' | 'TOTAL';
+	phi_col: 'PHIE' | 'PHIT';
+	sw_col: 'SWE' | 'SWT';
+	pseudo_j_pair: 'phie_swe' | 'phit_swt';
+	display_label: string;
+	short_label: string;
+	banner: string;
+	persisted?: boolean;
+}
+
+/**
+ * Fetch the canonical project-level porosity–saturation basis contract (SSOT).
+ */
+export async function getProjectBasis(
+	projectId: string | number
+): Promise<ProjectBasisResponse> {
+	return getJson<ProjectBasisResponse>(
+		`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/basis`
+	);
+}
+
+/**
+ * Persist the project-level porosity–saturation basis contract ('total' PHIT/SWT or 'effective' PHIE/SWE).
+ */
+export async function updateProjectBasis(
+	projectId: string | number,
+	poroSatBasis: 'effective' | 'total'
+): Promise<ProjectBasisResponse> {
+	return patchJson<ProjectBasisResponse>(
+		`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/basis`,
+		{ poro_sat_basis: poroSatBasis }
+	);
+}
+
+/** Export package types. `petrophysics_archive` is a legacy alias of `project_archive`. */
+export type ExportProfileId =
+	| 'project_archive'
+	| 'interpretation'
+	| 'full_handover'
+	| 'static_model'
+	| 'dynamic_model'
+	| 'resource_assessment'
+	| 'petrophysics_archive';
+
+export interface DeliverablesExportPayload {
+	profile?: ExportProfileId;
+	wells?: string[];
+	unit_system?: 'FIELD' | 'METRIC';
+	tvdss_sign?: 'positive_down' | 'negative_down';
+	simulator?: 'eclipse' | 'cmg';
+	curve_set?: 'auto' | 'all' | 'cpi_clean' | 'interpretation';
+	poro_sat_basis?: 'auto' | 'effective' | 'total';
+	include_las?: boolean;
+	/** Ship per-well LAS (raw + interpreted) with dynamic/PRMS deliverables too. Default true. */
+	include_raw_logs?: boolean;
+	include_excel?: boolean;
+	include_blocked_logs?: boolean;
+	include_qc_plots?: boolean;
+	include_uncertainty_scenarios?: boolean;
+	include_resource_assessment?: boolean;
+	prms_classification?: 'RESERVES' | 'CONTINGENT' | 'PROSPECTIVE';
+	prms_subclass?: string;
+	cell_size?: number;
+	perm_upscale_method?: 'geometric' | 'arithmetic' | 'harmonic' | 'power_law';
+	perm_omega?: number;
+	satnum_mapping?: Record<string, number>;
+	rock_compressibility?: Array<{
+		rocknum?: number;
+		label?: string;
+		p_ref?: number;
+		p_ref_uom?: string;
+		cr?: number;
+		cr_uom?: string;
+		source?: string;
+	}>;
+	dst_well_tests?: Array<{
+		well_name: string;
+		interval?: string;
+		top_md?: number;
+		bottom_md?: number;
+		kh_dst: number;
+		kh_uom?: string;
+		remarks?: string;
+	}>;
+	persist_settings?: boolean;
+}
+
+export interface GateCheckItem {
+	code: string;
+	category: string;
+	status: 'PASS' | 'WARN' | 'FAIL';
+	message: string;
+	mitigation?: string;
+	metrics?: Record<string, any>;
+}
+
+export interface DeliverablesPreflightResponse {
+	project_id: number;
+	project_name: string;
+	wells_count: number;
+	well_names: string[];
+	scope?: 'project' | 'wells';
+	project_well_count?: number | null;
+	unit_system: 'FIELD' | 'METRIC';
+	tvdss_sign: 'positive_down' | 'negative_down';
+	poro_sat_basis: 'EFFECTIVE' | 'TOTAL';
+	basis_contract_banner: string;
+	satnum_map: Record<string, number>;
+	rt_satnum_rows: Array<Record<string, any>>;
+	equil_compartments: Array<Record<string, any>>;
+	rock_compressibility: Array<Record<string, any>>;
+	prms_readiness?: {
+		classification: 'RESERVES' | 'CONTINGENT' | 'PROSPECTIVE';
+		subclass: string;
+		recoverable_labels: string[];
+		has_volumetrics: boolean;
+		status: 'READY' | 'HCPT_ONLY';
+		message: string;
+		zones_evaluated: number;
+	};
+	saved_deliverables_config: Record<string, any>;
+	validation: {
+		overall_status: 'PASS' | 'WARN' | 'FAIL';
+		pass_count: number;
+		warn_count: number;
+		fail_count: number;
+		checks: GateCheckItem[];
+		reconciliation_rows: Array<Record<string, any>>;
+	};
+}
+
+/**
+ * Run Pre-Flight Subsurface Gate Checks prior to Static / Dynamic Deliverables export.
+ */
+export async function runDeliverablesPreflight(
+	projectId: string | number,
+	payload?: DeliverablesExportPayload
+): Promise<DeliverablesPreflightResponse> {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/export/preflight`;
+	const res = await trackedFetch(
+		url,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+			body: JSON.stringify(payload ?? {})
+		},
+		'Failed to run pre-flight gate checks'
+	);
+	return res.json();
+}
+
+/**
+ * Build and download a profile-specific Static, Dynamic, or Full Deliverables Package (.zip).
+ */
+export async function downloadDeliverablesPackage(
+	projectId: string | number,
+	payload: DeliverablesExportPayload
+): Promise<void> {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/export/deliverables`;
+	const res = await trackedFetch(
+		url,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+			body: JSON.stringify(payload)
+		},
+		'Failed to export deliverables package'
+	);
+	const blob = await res.blob();
+	const cd = res.headers.get('Content-Disposition') || '';
+	const match = cd.match(/filename="?([^"]+)"?/i);
+	const filename = match?.[1] || `project_${projectId}_Deliverables.zip`;
+
+	const a = document.createElement('a');
+	const objUrl = URL.createObjectURL(blob);
+	a.href = objUrl;
+	a.download = filename;
+	document.body.appendChild(a);
+	a.click();
+	a.remove();
+	URL.revokeObjectURL(objUrl);
+}
+
 /**
  * Download the complete Petrophysical Handover Package (.zip) for a project or well.
  */
@@ -1047,6 +1292,10 @@ export interface HandoverInspectionResult {
 	has_manifest: boolean;
 	is_duplicate_name?: boolean;
 	suggested_name?: string;
+	/** project_archive | interpretation | full_handover | static_model | ... */
+	package_type?: string;
+	/** 'project' (all wells) or 'wells' (selected-wells subset) */
+	scope?: 'project' | 'wells';
 }
 
 export interface HandoverCommitResult {
@@ -1058,6 +1307,11 @@ export interface HandoverCommitResult {
 	counts?: HandoverInventoryCounts;
 	summary?: HandoverInventoryCounts;
 	warnings?: string[];
+	package_type?: string;
+	scope?: 'project' | 'wells';
+	curve_conflict?: 'replace' | 'suffix';
+	/** well name -> curves overwritten by this package */
+	replaced_curves?: Record<string, string[]>;
 }
 
 /**

@@ -121,7 +121,10 @@ def split_data(
     y = return_df[target_column].astype("float")
 
     # Determine group labels to prevent spatial / well leakage
-    if group_col in return_df.columns and return_df[group_col].nunique(dropna=True) >= 2:
+    if (
+        group_col in return_df.columns
+        and return_df[group_col].nunique(dropna=True) >= 2
+    ):
         groups = return_df[group_col].astype(str).to_numpy()
         logger.info(
             f"Splitting data by '{group_col}' ({return_df[group_col].nunique()} unique groups) using {splitter}"
@@ -133,14 +136,24 @@ def split_data(
         )
     else:
         # Construct contiguous depth-interval blocks so adjacent samples do not leak across train/test
-        n_blocks = max(2, min(max(n_splits, int(round(1.0 / max(test_size, 0.05)))), len(return_df) // 2))
+        n_blocks = max(
+            2,
+            min(
+                max(n_splits, int(round(1.0 / max(test_size, 0.05)))),
+                len(return_df) // 2,
+            ),
+        )
         if len(return_df) >= 4 and n_blocks >= 2:
-            groups = np.floor(np.linspace(0, n_blocks, len(return_df), endpoint=False)).astype(int)
+            groups = np.floor(
+                np.linspace(0, n_blocks, len(return_df), endpoint=False)
+            ).astype(int)
             logger.info(
                 f"Single well without multiple zones; splitting by {n_blocks} contiguous depth blocks using {splitter}"
             )
         else:
-            return train_test_split(X, y, test_size=test_size, random_state=random_state)
+            return train_test_split(
+                X, y, test_size=test_size, random_state=random_state
+            )
 
     n_unique_groups = len(np.unique(groups))
     splitter_key = splitter.lower().strip()
@@ -258,10 +271,11 @@ def evaluate_model(model, X_test: pd.DataFrame, y_test: pd.DataFrame) -> dict:
 # 6. Train pipeline
 def is_training_disabled() -> bool:
     """Return True if heavy model training is disabled (e.g. in the public Hugging Face Spaces demo)."""
-    return (
-        os.getenv("QPP_DEMO_MODE", "false").lower() in ("1", "true", "yes")
-        or os.getenv("QPP_DISABLE_TRAINING", "false").lower() in ("1", "true", "yes")
-    )
+    return os.getenv("QPP_DEMO_MODE", "false").lower() in (
+        "1",
+        "true",
+        "yes",
+    ) or os.getenv("QPP_DISABLE_TRAINING", "false").lower() in ("1", "true", "yes")
 
 
 def train_pipeline(model_config: str, data_hash: str, env: str = "local"):
@@ -377,7 +391,9 @@ def _prepare_training_targets(df: pd.DataFrame, arch: str) -> pd.DataFrame:
     else:
         work["PHIT"] = pd.to_numeric(work["PHIT"], errors="coerce")
         if "PHIE" in work.columns:
-            work["PHIT"] = work["PHIT"].fillna(pd.to_numeric(work["PHIE"], errors="coerce"))
+            work["PHIT"] = work["PHIT"].fillna(
+                pd.to_numeric(work["PHIE"], errors="coerce")
+            )
 
     # 2. Water Saturation (SWT)
     if "SWT" not in work.columns or work["SWT"].isna().all():
@@ -398,7 +414,11 @@ def _prepare_training_targets(df: pd.DataFrame, arch: str) -> pd.DataFrame:
     # 3. Log Permeability (LOG_PERM)
     if "LOG_PERM" not in work.columns or work["LOG_PERM"].isna().all():
         perm_col = next(
-            (c for c in ("PERM", "PERM_TRANS", "CPERM") if c in work.columns and work[c].notna().any()),
+            (
+                c
+                for c in ("PERM", "PERM_TRANS", "CPERM")
+                if c in work.columns and work[c].notna().any()
+            ),
             None,
         )
         if perm_col is None:
@@ -417,23 +437,33 @@ def _prepare_training_targets(df: pd.DataFrame, arch: str) -> pd.DataFrame:
     # 4. Lithology volume fractions
     if "VCLAY" not in work.columns or work["VCLAY"].isna().all():
         vcl_alt = next(
-            (c for c in ("VSHA", "VSH", "VSHALE") if c in work.columns and work[c].notna().any()),
+            (
+                c
+                for c in ("VSHA", "VSH", "VSHALE")
+                if c in work.columns and work[c].notna().any()
+            ),
             None,
         )
         if vcl_alt:
             work["VCLAY"] = pd.to_numeric(work[vcl_alt], errors="coerce").clip(0.0, 1.0)
         else:
             gr_s = pd.to_numeric(work["GR"], errors="coerce")
-            work["VCLAY"] = (((gr_s - 15.0) / 100.0).clip(0.0, 1.0) * (1.0 - work["PHIT"])).clip(0.0, 1.0)
+            work["VCLAY"] = (
+                ((gr_s - 15.0) / 100.0).clip(0.0, 1.0) * (1.0 - work["PHIT"])
+            ).clip(0.0, 1.0)
     else:
         work["VCLAY"] = pd.to_numeric(work["VCLAY"], errors="coerce").clip(0.0, 1.0)
 
-    rem_matrix = (1.0 - work["PHIT"].clip(0.0, 0.5) - work["VCLAY"].clip(0.0, 1.0)).clip(0.0, 1.0)
+    rem_matrix = (
+        1.0 - work["PHIT"].clip(0.0, 0.5) - work["VCLAY"].clip(0.0, 1.0)
+    ).clip(0.0, 1.0)
 
     if arch == "carbonate":
         if "VCALC" not in work.columns or work["VCALC"].isna().all():
             if "VCAL" in work.columns and work["VCAL"].notna().any():
-                work["VCALC"] = pd.to_numeric(work["VCAL"], errors="coerce").clip(0.0, 1.0)
+                work["VCALC"] = pd.to_numeric(work["VCAL"], errors="coerce").clip(
+                    0.0, 1.0
+                )
             else:
                 work["VCALC"] = (rem_matrix * 0.72).clip(0.0, 1.0)
         else:
@@ -441,7 +471,9 @@ def _prepare_training_targets(df: pd.DataFrame, arch: str) -> pd.DataFrame:
 
         if "VDOLO" not in work.columns or work["VDOLO"].isna().all():
             if "VDOL" in work.columns and work["VDOL"].notna().any():
-                work["VDOLO"] = pd.to_numeric(work["VDOL"], errors="coerce").clip(0.0, 1.0)
+                work["VDOLO"] = pd.to_numeric(work["VDOL"], errors="coerce").clip(
+                    0.0, 1.0
+                )
             else:
                 work["VDOLO"] = (rem_matrix - work["VCALC"]).clip(0.0, 1.0)
         else:
@@ -449,7 +481,9 @@ def _prepare_training_targets(df: pd.DataFrame, arch: str) -> pd.DataFrame:
     else:
         if "VSAND" not in work.columns or work["VSAND"].isna().all():
             if "VQTZ" in work.columns and work["VQTZ"].notna().any():
-                work["VSAND"] = pd.to_numeric(work["VQTZ"], errors="coerce").clip(0.0, 1.0)
+                work["VSAND"] = pd.to_numeric(work["VQTZ"], errors="coerce").clip(
+                    0.0, 1.0
+                )
             else:
                 work["VSAND"] = (rem_matrix * 0.75).clip(0.0, 1.0)
         else:
@@ -464,13 +498,17 @@ def _prepare_training_targets(df: pd.DataFrame, arch: str) -> pd.DataFrame:
     if "OIL_FLAG" not in work.columns or work["OIL_FLAG"].isna().all():
         work["OIL_FLAG"] = ((work["SWT"] < 0.60) & (work["PHIT"] > 0.06)).astype(int)
     else:
-        work["OIL_FLAG"] = pd.to_numeric(work["OIL_FLAG"], errors="coerce").fillna(0).astype(int)
+        work["OIL_FLAG"] = (
+            pd.to_numeric(work["OIL_FLAG"], errors="coerce").fillna(0).astype(int)
+        )
 
     if "GAS_FLAG" not in work.columns or work["GAS_FLAG"].isna().all():
         gas_x = pd.to_numeric(work.get("GAS_XOVER", 0.0), errors="coerce").fillna(0.0)
         work["GAS_FLAG"] = ((gas_x > 0.03) & (work["SWT"] < 0.65)).astype(int)
     else:
-        work["GAS_FLAG"] = pd.to_numeric(work["GAS_FLAG"], errors="coerce").fillna(0).astype(int)
+        work["GAS_FLAG"] = (
+            pd.to_numeric(work["GAS_FLAG"], errors="coerce").fillna(0).astype(int)
+        )
 
     return work
 
@@ -522,8 +560,10 @@ def train_multi_well_conformal_model(
         raise ValueError("Architecture must be 'clastic' or 'carbonate'.")
 
     clean_key = (
-        "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in suite_key.strip().lower())
-        .strip("_")
+        "".join(
+            ch if (ch.isalnum() or ch in ("_", "-")) else "_"
+            for ch in suite_key.strip().lower()
+        ).strip("_")
         or arch
     )
 
@@ -540,7 +580,9 @@ def train_multi_well_conformal_model(
     # 1. Zone filter
     if zones:
         if "ZONES" not in work.columns:
-            raise ValueError("Selected zone filter cannot be applied because 'ZONES' column is missing.")
+            raise ValueError(
+                "Selected zone filter cannot be applied because 'ZONES' column is missing."
+            )
         zone_set = {str(z).strip() for z in zones if str(z).strip()}
         if zone_set:
             work = work[work["ZONES"].astype(str).str.strip().isin(zone_set)].copy()
@@ -548,9 +590,13 @@ def train_multi_well_conformal_model(
     # 2. Flag filters
     if exclude_coal:
         if "COAL_FLAG" in work.columns:
-            work = work[pd.to_numeric(work["COAL_FLAG"], errors="coerce").fillna(0) == 0]
+            work = work[
+                pd.to_numeric(work["COAL_FLAG"], errors="coerce").fillna(0) == 0
+            ]
         if "VCOAL" in work.columns:
-            work = work[pd.to_numeric(work["VCOAL"], errors="coerce").fillna(0.0) <= 0.5]
+            work = work[
+                pd.to_numeric(work["VCOAL"], errors="coerce").fillna(0.0) <= 0.5
+            ]
 
     if exclude_tight and "TIGHT_FLAG" in work.columns:
         work = work[pd.to_numeric(work["TIGHT_FLAG"], errors="coerce").fillna(0) == 0]
@@ -562,7 +608,9 @@ def train_multi_well_conformal_model(
 
     if rock_flags:
         if "ROCK_FLAG" not in work.columns:
-            raise ValueError("Rock flag filter specified, but 'ROCK_FLAG' curve is not present.")
+            raise ValueError(
+                "Rock flag filter specified, but 'ROCK_FLAG' curve is not present."
+            )
         rf_set = {int(r) for r in rock_flags}
         rf_series = pd.to_numeric(work["ROCK_FLAG"], errors="coerce")
         work = work[rf_series.isin(rf_set)].copy()
@@ -573,7 +621,9 @@ def train_multi_well_conformal_model(
         )
 
     # 3. Verify required raw input logs
-    missing_raw = [c for c in RAW_FEATURES if c not in work.columns or work[c].isna().all()]
+    missing_raw = [
+        c for c in RAW_FEATURES if c not in work.columns or work[c].isna().all()
+    ]
     if missing_raw:
         raise ValueError(
             f"Missing required input log curve(s): {', '.join(missing_raw)}. "
@@ -780,7 +830,9 @@ def train_multi_well_conformal_model(
 
     saved_path: str | None = None
     if save_model:
-        out_p = save_pretrained_model_suite(clean_key, suite_models, model_path=model_path)
+        out_p = save_pretrained_model_suite(
+            clean_key, suite_models, model_path=model_path
+        )
         saved_path = str(out_p.as_posix())
 
     return {
@@ -862,7 +914,9 @@ def save_cached_trained_model(
                         staging_bundle.get(proj_key) if proj_key else None
                     ) or staging_bundle.get("latest")
             except Exception as e:
-                logger.warning(f"Failed to read staging model cache from {staging_path}: {e}")
+                logger.warning(
+                    f"Failed to read staging model cache from {staging_path}: {e}"
+                )
 
     if not suite_models or not isinstance(suite_models, dict):
         raise ValueError(

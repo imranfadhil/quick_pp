@@ -1,3 +1,8 @@
+import {
+	classifySampleFlag,
+	type ResolvedSampleFlags
+} from './crossplotFlags.ts';
+
 export interface BqvCrossplotPoint {
 	index: number;
 	x: number;
@@ -275,10 +280,14 @@ export function fitBqvCrossplot(
 	vclay: number[],
 	depths: number[],
 	indices: number[],
-	m: number
+	m: number,
+	excludeFlags?: ResolvedSampleFlags
 ): BqvCrossplotFit {
 	const points: BqvCrossplotPoint[] = [];
 	for (const index of indices) {
+		if (excludeFlags && classifySampleFlag(excludeFlags, index) !== 'normal') {
+			continue;
+		}
 		const resistivity = rt[index];
 		const porosity = phit[index];
 		const clayVolume = vclay[index];

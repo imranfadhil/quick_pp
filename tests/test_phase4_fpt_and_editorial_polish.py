@@ -155,39 +155,127 @@ def test_phase4_fpt_gathering_and_gradient_analysis():
     # Contact at ~3697.0 m TVDss
     fpt_points = [
         # Gas stations in W1
-        {"id": 1, "well_name": "44-22-1", "md": 3610.0, "tvdss": 3610.0, "pressure": 5300.0, "mobility": 25.0, "fluid_type": "GAS", "test_quality": "VALID"},
-        {"id": 2, "well_name": "44-22-1", "md": 3640.0, "tvdss": 3640.0, "pressure": 5309.0, "mobility": 30.0, "fluid_type": "GAS", "test_quality": "VALID"},
-        {"id": 3, "well_name": "44-22-1", "md": 3670.0, "tvdss": 3670.0, "pressure": 5318.0, "mobility": 20.0, "fluid_type": "GAS", "test_quality": "VALID"},
-        {"id": 4, "well_name": "44-22-1", "md": 3690.0, "tvdss": 3690.0, "pressure": 5324.0, "mobility": 15.0, "fluid_type": "GAS", "test_quality": "VALID"},
+        {
+            "id": 1,
+            "well_name": "44-22-1",
+            "md": 3610.0,
+            "tvdss": 3610.0,
+            "pressure": 5300.0,
+            "mobility": 25.0,
+            "fluid_type": "GAS",
+            "test_quality": "VALID",
+        },
+        {
+            "id": 2,
+            "well_name": "44-22-1",
+            "md": 3640.0,
+            "tvdss": 3640.0,
+            "pressure": 5309.0,
+            "mobility": 30.0,
+            "fluid_type": "GAS",
+            "test_quality": "VALID",
+        },
+        {
+            "id": 3,
+            "well_name": "44-22-1",
+            "md": 3670.0,
+            "tvdss": 3670.0,
+            "pressure": 5318.0,
+            "mobility": 20.0,
+            "fluid_type": "GAS",
+            "test_quality": "VALID",
+        },
+        {
+            "id": 4,
+            "well_name": "44-22-1",
+            "md": 3690.0,
+            "tvdss": 3690.0,
+            "pressure": 5324.0,
+            "mobility": 15.0,
+            "fluid_type": "GAS",
+            "test_quality": "VALID",
+        },
         # Non-valid station in W1
-        {"id": 5, "well_name": "44-22-1", "md": 3695.0, "tvdss": 3695.0, "pressure": 4900.0, "mobility": 0.01, "fluid_type": "UNASSIGNED", "test_quality": "TIGHT"},
+        {
+            "id": 5,
+            "well_name": "44-22-1",
+            "md": 3695.0,
+            "tvdss": 3695.0,
+            "pressure": 4900.0,
+            "mobility": 0.01,
+            "fluid_type": "UNASSIGNED",
+            "test_quality": "TIGHT",
+        },
         # Water stations in W2
-        {"id": 6, "well_name": "44-22-2", "md": 3710.0, "tvdss": 3710.0, "pressure": 5345.0, "mobility": 45.0, "fluid_type": "WATER", "test_quality": "VALID"},
-        {"id": 7, "well_name": "44-22-2", "md": 3730.0, "tvdss": 3730.0, "pressure": 5374.5, "mobility": 60.0, "fluid_type": "WATER", "test_quality": "VALID"},
-        {"id": 8, "well_name": "44-22-2", "md": 3750.0, "tvdss": 3750.0, "pressure": 5404.0, "mobility": 50.0, "fluid_type": "WATER", "test_quality": "VALID"},
-        {"id": 9, "well_name": "44-22-2", "md": 3770.0, "tvdss": 3770.0, "pressure": 5433.5, "mobility": 40.0, "fluid_type": "WATER", "test_quality": "VALID"},
+        {
+            "id": 6,
+            "well_name": "44-22-2",
+            "md": 3710.0,
+            "tvdss": 3710.0,
+            "pressure": 5345.0,
+            "mobility": 45.0,
+            "fluid_type": "WATER",
+            "test_quality": "VALID",
+        },
+        {
+            "id": 7,
+            "well_name": "44-22-2",
+            "md": 3730.0,
+            "tvdss": 3730.0,
+            "pressure": 5374.5,
+            "mobility": 60.0,
+            "fluid_type": "WATER",
+            "test_quality": "VALID",
+        },
+        {
+            "id": 8,
+            "well_name": "44-22-2",
+            "md": 3750.0,
+            "tvdss": 3750.0,
+            "pressure": 5404.0,
+            "mobility": 50.0,
+            "fluid_type": "WATER",
+            "test_quality": "VALID",
+        },
+        {
+            "id": 9,
+            "well_name": "44-22-2",
+            "md": 3770.0,
+            "tvdss": 3770.0,
+            "pressure": 5433.5,
+            "mobility": 40.0,
+            "fluid_type": "WATER",
+            "test_quality": "VALID",
+        },
     ]
 
-    full_df = pd.DataFrame({
-        "WELL_NAME": ["44-22-1"] * 50 + ["44-22-2"] * 50,
-        "DEPTH": np.linspace(3600, 3780, 100),
-        "ZONES": ["Westphalian B"] * 100,
-        "GR": np.full(100, 45.0),
-        "RT": np.full(100, 25.0),
-        "RHOB": np.full(100, 2.35),
-        "NPHI": np.full(100, 0.16),
-        "PHIT": np.full(100, 0.19),
-        "PHIE": np.full(100, 0.17),
-        "VCLAY": np.full(100, 0.12),
-        "_REPORT_VSHALE": np.full(100, 0.12),
-        "SWT": np.full(100, 0.30),
-        "PERM": np.full(100, 150.0),
-    })
+    full_df = pd.DataFrame(
+        {
+            "WELL_NAME": ["44-22-1"] * 50 + ["44-22-2"] * 50,
+            "DEPTH": np.linspace(3600, 3780, 100),
+            "ZONES": ["Westphalian B"] * 100,
+            "GR": np.full(100, 45.0),
+            "RT": np.full(100, 25.0),
+            "RHOB": np.full(100, 2.35),
+            "NPHI": np.full(100, 0.16),
+            "PHIT": np.full(100, 0.19),
+            "PHIE": np.full(100, 0.17),
+            "VCLAY": np.full(100, 0.12),
+            "_REPORT_VSHALE": np.full(100, 0.12),
+            "SWT": np.full(100, 0.30),
+            "PERM": np.full(100, 150.0),
+        }
+    )
 
     with (
         patch("quick_pp.app.backend.services.report.get_db") as mock_db,
-        patch("quick_pp.app.backend.services.report._load_project_wells_fast") as mock_wells,
-        patch("quick_pp.app.backend.services.report._get_merged_dataframe_sync", return_value=full_df),
+        patch(
+            "quick_pp.app.backend.services.report._load_project_wells_fast"
+        ) as mock_wells,
+        patch(
+            "quick_pp.app.backend.services.report._get_merged_dataframe_sync",
+            return_value=full_df,
+        ),
     ):
         mock_wells.return_value = (
             "Murdoch FPT Project",
@@ -264,7 +352,9 @@ def test_phase4_fpt_gathering_and_gradient_analysis():
 
     # Section 6 template rendering
     t6 = jinja_env.get_template(SECTION_TEMPLATE_MAP["06_saturation_contacts"])
-    rend6 = t6.render(**ctx, assets={"fpt_pressure_plot": "fig_6_2_fpt_pressure_plot.png"})
+    rend6 = t6.render(
+        **ctx, assets={"fpt_pressure_plot": "fig_6_2_fpt_pressure_plot.png"}
+    )
     assert "Formation Pressure Testing (RFT/MDT/XPT)" in rend6
     assert "Table 6.3: Multi-Well Formation Pressure Regimes" in rend6
     assert "Table 6.4: Pressure-Gradient Contact Reconciliation" in rend6
@@ -274,18 +364,70 @@ def test_phase4_fpt_gathering_and_gradient_analysis():
 def test_phase4_fpt_pressure_plot_generation(tmp_path: Path):
     """Verify headless generation of Figure 6.2 two-panel diagnostic plot."""
     fpt_points = [
-        {"id": 1, "well_name": "44-22-1", "md": 3610.0, "tvdss": 3610.0, "pressure": 5300.0, "test_quality": "VALID"},
-        {"id": 2, "well_name": "44-22-1", "md": 3640.0, "tvdss": 3640.0, "pressure": 5309.0, "test_quality": "VALID"},
-        {"id": 3, "well_name": "44-22-1", "md": 3670.0, "tvdss": 3670.0, "pressure": 5318.0, "test_quality": "VALID"},
-        {"id": 4, "well_name": "44-22-1", "md": 3690.0, "tvdss": 3690.0, "pressure": 5100.0, "test_quality": "TIGHT"},
-        {"id": 5, "well_name": "44-22-2", "md": 3710.0, "tvdss": 3710.0, "pressure": 5345.0, "test_quality": "VALID"},
-        {"id": 6, "well_name": "44-22-2", "md": 3750.0, "tvdss": 3750.0, "pressure": 5404.0, "test_quality": "VALID"},
+        {
+            "id": 1,
+            "well_name": "44-22-1",
+            "md": 3610.0,
+            "tvdss": 3610.0,
+            "pressure": 5300.0,
+            "test_quality": "VALID",
+        },
+        {
+            "id": 2,
+            "well_name": "44-22-1",
+            "md": 3640.0,
+            "tvdss": 3640.0,
+            "pressure": 5309.0,
+            "test_quality": "VALID",
+        },
+        {
+            "id": 3,
+            "well_name": "44-22-1",
+            "md": 3670.0,
+            "tvdss": 3670.0,
+            "pressure": 5318.0,
+            "test_quality": "VALID",
+        },
+        {
+            "id": 4,
+            "well_name": "44-22-1",
+            "md": 3690.0,
+            "tvdss": 3690.0,
+            "pressure": 5100.0,
+            "test_quality": "TIGHT",
+        },
+        {
+            "id": 5,
+            "well_name": "44-22-2",
+            "md": 3710.0,
+            "tvdss": 3710.0,
+            "pressure": 5345.0,
+            "test_quality": "VALID",
+        },
+        {
+            "id": 6,
+            "well_name": "44-22-2",
+            "md": 3750.0,
+            "tvdss": 3750.0,
+            "pressure": 5404.0,
+            "test_quality": "VALID",
+        },
     ]
     fpt_summary = {
         "has_data": True,
         "fpt_gradient_rows": [
-            {"fluid_type": "Gas", "gradient_psi_ft": 0.09, "density_gcc": 0.21, "datum_pressure": 5326.0},
-            {"fluid_type": "Water", "gradient_psi_ft": 0.45, "density_gcc": 1.04, "datum_pressure": 5326.0},
+            {
+                "fluid_type": "Gas",
+                "gradient_psi_ft": 0.09,
+                "density_gcc": 0.21,
+                "datum_pressure": 5326.0,
+            },
+            {
+                "fluid_type": "Water",
+                "gradient_psi_ft": 0.45,
+                "density_gcc": 1.04,
+                "datum_pressure": 5326.0,
+            },
         ],
         "fpt_contacts": [
             {"contact_type": "GWC / FWL", "tvdss_p50": 3697.0},

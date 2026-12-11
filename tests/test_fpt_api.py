@@ -139,9 +139,11 @@ def test_analyze_patch_and_apply_contacts(fpt_client):
     assert res["gradients"]["OIL"]["density_gcc"] == pytest.approx(
         0.33 / 0.433527, rel=1e-3
     )
-    owc = res["contacts"]["OWC"]
-    assert owc["tvdss_p50"] == pytest.approx(OWC_M, abs=0.1)
-    assert owc["tvdss_p50_m"] == pytest.approx(OWC_M, abs=0.1)
+    fwl = res["contacts"]["FWL"]
+    assert fwl["tvdss_p50"] == pytest.approx(OWC_M, abs=0.1)
+    assert fwl["tvdss_p50_m"] == pytest.approx(OWC_M, abs=0.1)
+    assert fwl["label"] == "FWL"
+    assert fwl["fluid_pair"] == "OIL_WATER"
     assert "OIL" in res["plot_lines"] and "WATER" in res["plot_lines"]
     assert (
         next(p for p in res["points"] if p["id"] == outlier["id"])[
@@ -149,6 +151,10 @@ def test_analyze_patch_and_apply_contacts(fpt_client):
         ]
         == "VALID"
     )
+    # Valid oil points carry near-zero fit_residual; supercharged outlier shows ~+40 psi residual
+    assert next(p for p in res["points"] if p["id"] == outlier["id"])[
+        "fit_residual"
+    ] == pytest.approx(40.0, abs=0.5)
 
     # Same analysis in psi/ft returns contact in ft
     r_ft = _analyze(
@@ -157,7 +163,7 @@ def test_analyze_patch_and_apply_contacts(fpt_client):
         point_overrides={str(outlier["id"]): {"test_quality": "EXCLUDED"}},
     )
     assert r_ft["gradients"]["OIL"]["gradient"] == pytest.approx(0.33, abs=2e-4)
-    assert r_ft["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(
+    assert r_ft["contacts"]["FWL"]["tvdss_p50"] == pytest.approx(
         OWC_M / 0.3048, abs=0.5
     )
 
@@ -193,7 +199,7 @@ def test_analyze_patch_and_apply_contacts(fpt_client):
 
     # Write contact into wells as FWL (MD == TVDSS for vertical survey)
     r = fpt_service.fpt_apply_contacts(
-        pid, fpt_service.FPTApplyContactsRequest(contacts={"OWC": owc["tvdss_p50_m"]})
+        pid, fpt_service.FPTApplyContactsRequest(contacts={"FWL": fwl["tvdss_p50_m"]})
     )
     assert r["n_wells_written"] == 2
     session.expire_all()
@@ -278,7 +284,7 @@ def test_analyze_by_zone(fpt_client):
     assert 0.95 <= g_b["WATER"]["density_gcc"] <= 1.15
 
     # Sand-B contact estimated independently without cross-zone crosstalk
-    c_b = r["by_zone"]["Sand-B"]["contacts"]["OWC"]
+    c_b = r["by_zone"]["Sand-B"]["contacts"]["FWL"]
     assert c_b["tvdss_p50"] == pytest.approx(1815.0, abs=1.0)
 
     # When using RANSAC or excluding the outlier, Sand-A is also cleanly fitted
@@ -291,7 +297,7 @@ def test_analyze_by_zone(fpt_client):
     r_b = _analyze(pid, group_by_zone=True, active_zone="Sand-B")
     assert r_b["active_zone"] == "Sand-B"
     assert r_b["gradients"]["OIL"]["gradient"] == pytest.approx(PSI_PER_M_OIL, abs=0.05)
-    assert r_b["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(1815.0, abs=1.0)
+    assert r_b["contacts"]["FWL"]["tvdss_p50"] == pytest.approx(1815.0, abs=1.0)
 
 
 def test_zone_filtering_case_insensitive_and_aliases(fpt_client):
@@ -518,16 +524,16 @@ def test_zone_groups_pool_communicating_zones_and_fan_out_contacts(fpt_client):
     session.commit()
     session.expire_all()
 
-    # 1. Ungrouped: Upper-A & Upper-B have no OWC individually
+    # 1. Ungrouped: Upper-A & Upper-B have no FWL individually
     r_sep = _analyze(pid, well_names=["GRP-1"], group_by_zone=True, n_simulations=100)
     assert set(r_sep["by_zone"].keys()) == {"Upper-A", "Upper-B", "Deep-C"}
-    assert "OWC" not in r_sep["by_zone"]["Upper-A"]["contacts"]
-    assert "OWC" not in r_sep["by_zone"]["Upper-B"]["contacts"]
-    assert r_sep["by_zone"]["Deep-C"]["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(
+    assert "FWL" not in r_sep["by_zone"]["Upper-A"]["contacts"]
+    assert "FWL" not in r_sep["by_zone"]["Upper-B"]["contacts"]
+    assert r_sep["by_zone"]["Deep-C"]["contacts"]["FWL"]["tvdss_p50"] == pytest.approx(
         owc_deep, abs=0.2
     )
 
-    # 2. Grouped: Upper-A + Upper-B share "Upper System" and resolve OWC = 1520 m
+    # 2. Grouped: Upper-A + Upper-B share "Upper System" and resolve FWL = 1520 m
     r_grp = _analyze(
         pid,
         well_names=["GRP-1"],
@@ -540,7 +546,7 @@ def test_zone_groups_pool_communicating_zones_and_fan_out_contacts(fpt_client):
     assert set(r_grp["by_zone"].keys()) == {"Upper System", "Deep-C"}
     upper_res = r_grp["by_zone"]["Upper System"]
     assert upper_res["member_zones"] == ["Upper-A", "Upper-B"]
-    assert upper_res["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(
+    assert upper_res["contacts"]["FWL"]["tvdss_p50"] == pytest.approx(
         owc_upper, abs=0.2
     )
     assert upper_res["zone_offsets"] == []
@@ -694,11 +700,13 @@ def test_per_group_allowed_fluids_and_override_isolation(fpt_client):
         manual_overrides={},
         n_simulations=100,
     )
-    assert "GWC" in res["by_zone"]["Zone-G"]["contacts"]
-    assert res["by_zone"]["Zone-G"]["contacts"]["GWC"]["tvdss_p50"] == pytest.approx(
+    assert "FWL" in res["by_zone"]["Zone-G"]["contacts"]
+    assert res["by_zone"]["Zone-G"]["contacts"]["FWL"]["fluid_pair"] == "GAS_WATER"
+    assert res["by_zone"]["Zone-G"]["contacts"]["FWL"]["tvdss_p50"] == pytest.approx(
         1210.0, abs=0.2
     )
-    assert "OWC" in res["by_zone"]["Zone-O"]["contacts"]
+    assert "FWL" in res["by_zone"]["Zone-O"]["contacts"]
+    assert res["by_zone"]["Zone-O"]["contacts"]["FWL"]["fluid_pair"] == "OIL_WATER"
     assert res["by_zone"]["Zone-O"]["gradients"]["OIL"]["density_gcc"] == pytest.approx(
         0.80, abs=0.01
     )
@@ -776,11 +784,11 @@ def test_shared_regional_water_line_across_systems(fpt_client):
         shared_regional_water=False,
         n_simulations=100,
     )
-    assert "GWC" not in r_off["by_zone"]["Sys1"]["contacts"]
-    assert "OWC" not in r_off["by_zone"]["Sys2"]["contacts"]
+    assert "FWL" not in r_off["by_zone"]["Sys1"]["contacts"]
+    assert "FWL" not in r_off["by_zone"]["Sys2"]["contacts"]
     assert r_off["regional_water"] is None
 
-    # 2. With shared_regional_water=True: regional water fit unlocks both GWC (Sys1) & OWC (Sys2)
+    # 2. With shared_regional_water=True: regional water fit unlocks both Gas-Water FWL (Sys1) & Oil-Water FWL (Sys2)
     r_on = _analyze(
         pid,
         well_names=["REG-1"],
@@ -798,10 +806,12 @@ def test_shared_regional_water_line_across_systems(fpt_client):
     assert rw["offsets"] == []
 
     # Both compartments resolve accurate contacts while keeping HC gradients independent
-    assert r_on["by_zone"]["Sys1"]["contacts"]["GWC"]["tvdss_p50"] == pytest.approx(
+    assert r_on["by_zone"]["Sys1"]["contacts"]["FWL"]["fluid_pair"] == "GAS_WATER"
+    assert r_on["by_zone"]["Sys1"]["contacts"]["FWL"]["tvdss_p50"] == pytest.approx(
         gwc_s1, abs=0.2
     )
-    assert r_on["by_zone"]["Sys2"]["contacts"]["OWC"]["tvdss_p50"] == pytest.approx(
+    assert r_on["by_zone"]["Sys2"]["contacts"]["FWL"]["fluid_pair"] == "OIL_WATER"
+    assert r_on["by_zone"]["Sys2"]["contacts"]["FWL"]["tvdss_p50"] == pytest.approx(
         owc_s2, abs=0.2
     )
     assert r_on["by_zone"]["Sys1"]["gradients"]["WATER"]["method"].startswith(
@@ -912,10 +922,10 @@ def test_group_by_well_preserves_per_well_systems_and_contacts(fpt_client):
     assert set(r_cmp["by_zone"].keys()) == {"CMP-A · System 1", "CMP-B · System 1"}
     assert r_cmp["by_zone"]["CMP-A · System 1"]["well_name"] == "CMP-A"
     assert r_cmp["by_zone"]["CMP-B · System 1"]["well_name"] == "CMP-B"
-    assert r_cmp["by_zone"]["CMP-A · System 1"]["contacts"]["OWC"][
+    assert r_cmp["by_zone"]["CMP-A · System 1"]["contacts"]["FWL"][
         "tvdss_p50"
     ] == pytest.approx(owc_a, abs=1.0)
-    assert r_cmp["by_zone"]["CMP-B · System 1"]["contacts"]["OWC"][
+    assert r_cmp["by_zone"]["CMP-B · System 1"]["contacts"]["FWL"][
         "tvdss_p50"
     ] == pytest.approx(owc_b, abs=0.3)
     # Override on CMP-A does not leak into CMP-B
@@ -935,3 +945,586 @@ def test_group_by_well_preserves_per_well_systems_and_contacts(fpt_client):
     )
     assert set(r_pool["by_zone"].keys()) == {"Field System"}
     assert r_pool["by_zone"]["Field System"]["n_points"] == 12
+
+
+def test_tops_driven_grouping_modes_and_block_aware_custom_groups(fpt_client):
+    """Live Tops-driven grouping separates same-named zones across fault blocks, falls back to raw
+    zone for untagged intervals, supports pressure_system / fault_block / zone / none modes, and
+    keeps block-scoped custom groups disjoint without zone-name collisions."""
+    pid, session = fpt_client
+
+    # Four wells: N1 & N2 in Block-North, S1 & S2 in Block-South.
+    # All four penetrate Sand-A (pressure_system="Upper") with distinct block OWCs;
+    # N1 also penetrates untagged Sand-C (fault_block=None, pressure_system=None).
+    specs = [
+        ("N1", "Block-North", "Upper", 1500.0, 2300.0),
+        ("N2", "Block-North", "Upper", 1500.0, 2300.0),
+        ("S1", "Block-South", "Upper", 1540.0, 2120.0),
+        ("S2", "Block-South", "Upper", 1540.0, 2120.0),
+    ]
+    for wn, fb, ps, owc_m, p_owc in specs:
+        w = Well(db_session=session, project_id=pid, name=wn, uwi=wn)
+        w.save()
+        w.add_well_surveys(
+            [
+                {"md": 0.0, "inc": 0.0, "azim": 0.0},
+                {"md": 2500.0, "inc": 0.0, "azim": 0.0},
+            ]
+        )
+        tops = [
+            {
+                "name": "Sand-A",
+                "depth": 1450.0,
+                "fault_block": fb,
+                "pressure_system": ps,
+            }
+        ]
+        if wn == "N1":
+            tops.append({"name": "Sand-C", "depth": 1700.0})
+        w.add_formation_tops(tops)
+
+        pts = []
+        if wn in ("N1", "S1"):
+            pts.extend(
+                {
+                    "depth": z,
+                    "pressure": p_owc + PSI_PER_M_OIL * (z - owc_m),
+                    "fluid_type": "OIL",
+                    "zone": "Sand-A",
+                }
+                for z in (owc_m - 25.0, owc_m - 15.0, owc_m - 5.0)
+            )
+        else:
+            pts.extend(
+                {
+                    "depth": z,
+                    "pressure": p_owc + PSI_PER_M_WATER * (z - owc_m),
+                    "fluid_type": "WATER",
+                    "zone": "Sand-A",
+                }
+                for z in (owc_m + 5.0, owc_m + 15.0, owc_m + 25.0)
+            )
+        if wn == "N1":
+            pts.extend(
+                [
+                    {
+                        "depth": 1710.0,
+                        "pressure": 2600.0,
+                        "fluid_type": "OIL",
+                        "zone": "Sand-C",
+                    },
+                    {
+                        "depth": 1720.0,
+                        "pressure": 2600.0 + PSI_PER_M_OIL * 10.0,
+                        "fluid_type": "OIL",
+                        "zone": "Sand-C",
+                    },
+                ]
+            )
+        w.add_pressure_tests(pts)
+
+    session.commit()
+    session.expire_all()
+
+    w_scope = ["N1", "N2", "S1", "S2"]
+
+    # 1. Default live Tops grouping ("tops"): separates Block-North & Block-South, falls back to Sand-C
+    r_tops = _analyze(pid, well_names=w_scope, group_by_well=False, n_simulations=100)
+    assert r_tops["group_mode"] == "tops"
+    assert set(r_tops["by_zone"].keys()) == {
+        "Block-North · Upper",
+        "Block-South · Upper",
+        "Sand-C",
+    }
+    bn = r_tops["by_zone"]["Block-North · Upper"]
+    bs = r_tops["by_zone"]["Block-South · Upper"]
+    sc = r_tops["by_zone"]["Sand-C"]
+
+    assert bn["fault_block"] == "Block-North"
+    assert bn["pressure_system"] == "Upper"
+    assert bn["wells"] == ["N1", "N2"]
+    assert bn["source"] == "tops"
+    assert bn["contacts"]["FWL"]["tvdss_p50"] == pytest.approx(1500.0, abs=0.3)
+
+    assert bs["fault_block"] == "Block-South"
+    assert bs["pressure_system"] == "Upper"
+    assert bs["wells"] == ["S1", "S2"]
+    assert bs["source"] == "tops"
+    assert bs["contacts"]["FWL"]["tvdss_p50"] == pytest.approx(1540.0, abs=0.3)
+
+    assert sc["fault_block"] is None
+    assert sc["pressure_system"] is None
+    assert sc["source"] == "zone"
+
+    # 2. Pressure System mode pools both blocks sharing pressure_system="Upper"
+    r_ps = _analyze(
+        pid,
+        well_names=w_scope,
+        group_mode="pressure_system",
+        group_by_well=False,
+        n_simulations=50,
+    )
+    assert set(r_ps["by_zone"].keys()) == {"Upper", "Sand-C"}
+    assert r_ps["by_zone"]["Upper"]["n_points"] == 12
+    assert r_ps["by_zone"]["Upper"]["fault_block"] is None
+    assert r_ps["by_zone"]["Upper"]["fault_blocks"] == ["Block-North", "Block-South"]
+
+    # 3. Fault Block mode groups strictly by fault_block
+    r_fb = _analyze(
+        pid,
+        well_names=w_scope,
+        group_mode="fault_block",
+        group_by_well=False,
+        n_simulations=50,
+    )
+    assert set(r_fb["by_zone"].keys()) == {"Block-North", "Block-South", "Sand-C"}
+
+    # 4. Zone mode ignores Block/System tags
+    r_z = _analyze(
+        pid,
+        well_names=w_scope,
+        group_mode="zone",
+        group_by_well=False,
+        n_simulations=50,
+    )
+    assert set(r_z["by_zone"].keys()) == {"Sand-A", "Sand-C"}
+    assert r_z["by_zone"]["Sand-A"]["source"] == "zone"
+
+    # 5. Orthogonal group_by_well=True splits live Tops compartments per well
+    r_well = _analyze(
+        pid,
+        well_names=["N1", "N2"],
+        group_mode="tops",
+        group_by_well=True,
+        n_simulations=50,
+    )
+    assert set(r_well["by_zone"].keys()) == {
+        "N1 · Block-North · Upper",
+        "N1 · Sand-C",
+        "N2 · Block-North · Upper",
+    }
+
+    # 6. Block-aware custom groups handle same-named Sand-A in two fault blocks without collision
+    r_custom = _analyze(
+        pid,
+        well_names=w_scope,
+        group_mode="custom",
+        group_by_well=False,
+        zone_groups=[
+            {
+                "name": "North Custom",
+                "zones": ["Sand-A"],
+                "fault_block": "Block-North",
+                "pressure_system": "Upper",
+            },
+            {
+                "name": "South Custom",
+                "zones": ["Sand-A"],
+                "fault_block": "Block-South",
+                "pressure_system": "Upper",
+            },
+        ],
+        n_simulations=100,
+    )
+    assert set(r_custom["by_zone"].keys()) == {"North Custom", "South Custom", "Sand-C"}
+    assert r_custom["by_zone"]["North Custom"]["source"] == "custom"
+    assert r_custom["by_zone"]["North Custom"]["fault_block"] == "Block-North"
+    assert r_custom["by_zone"]["North Custom"]["contacts"]["FWL"][
+        "tvdss_p50"
+    ] == pytest.approx(1500.0, abs=0.3)
+    assert r_custom["by_zone"]["South Custom"]["fault_block"] == "Block-South"
+    assert r_custom["by_zone"]["South Custom"]["contacts"]["FWL"][
+        "tvdss_p50"
+    ] == pytest.approx(1540.0, abs=0.3)
+
+    # 7. Pool-all mode ("none") fits globally with empty by_zone
+    r_none = _analyze(
+        pid,
+        well_names=w_scope,
+        group_mode="none",
+        group_by_well=False,
+        n_simulations=50,
+    )
+    assert r_none["group_mode"] == "none"
+    assert r_none["by_zone"] == {}
+    assert r_none["active_zone"] == "ALL"
+
+
+def test_log_reconciliation_flags_poor_sand_wut_above_fwl(fpt_client):
+    """Reproduces S7.4 (oil, ODT ~4955 ft) + shale + S7.7 (poor wet sand, WUT ~4995 ft)
+    with FPT FWL at ~5032.8 ft: API must emit FWL (never OWC/FWL) and flag WATER_ABOVE_FWL
+    with the implied capillary buoyancy pressure."""
+    from quick_pp.fluid_type import density_to_gradient
+
+    pid, session = fpt_client
+    proj = Project.load(session, project_id=pid)
+    w = Well(db_session=session, project_id=pid, name="POOR-1", uwi="POOR-1")
+    w.save()
+
+    # Work in metres internally (storage contract): 4900..5080 ft -> ~1493.5..1548.4 m
+    ft_to_m = 0.3048
+    tvd_ft = np.arange(4900.0, 5080.0, 2.0)
+    tvd_m = tvd_ft * ft_to_m
+    zones = np.where(
+        tvd_ft < 4955.0, "S7.4", np.where(tvd_ft < 4995.0, "Shale", "S7.7")
+    )
+    vsh = np.where(zones == "Shale", 0.85, np.where(zones == "S7.7", 0.30, 0.08))
+    phit = np.where(zones == "Shale", 0.03, np.where(zones == "S7.7", 0.14, 0.24))
+    swt = np.where(zones == "S7.4", 0.25, 1.0)
+    oil_flag = np.where(zones == "S7.4", 1, 0)
+    gas_flag = np.zeros_like(oil_flag)
+
+    wdf = pd.DataFrame(
+        {
+            "WELL_NAME": "POOR-1",
+            "DEPTH": tvd_m,
+            "TVDSS": tvd_m,
+            "ZONES": zones,
+            "PHIT": phit,
+            "VSHALE": vsh,
+            "SWT": swt,
+            "OIL_FLAG": oil_flag,
+            "GAS_FLAG": gas_flag,
+        }
+    )
+    proj.update_data(wdf)
+    w.add_well_surveys(
+        [{"md": 0.0, "inc": 0.0, "azim": 0.0}, {"md": 2000.0, "inc": 0.0, "azim": 0.0}]
+    )
+    w.add_formation_tops(
+        [
+            {
+                "name": "S7.4",
+                "depth": 4900.0 * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
+            {"name": "Shale", "depth": 4955.0 * ft_to_m},
+            {
+                "name": "S7.7",
+                "depth": 4995.0 * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
+        ]
+    )
+
+    m_o_ft = density_to_gradient(0.84, "psi", "ft")
+    m_w_ft = density_to_gradient(1.03, "psi", "ft")
+    fwl_ft = 5032.8
+    p_fwl = 2300.0
+    w.add_pressure_tests(
+        [
+            {
+                "depth": z_ft * ft_to_m,
+                "pressure": p_fwl + m_o_ft * (z_ft - fwl_ft),
+                "fluid_type": "OIL",
+                "zone": "S7.4",
+            }
+            for z_ft in (4915.0, 4932.0, 4950.0)
+        ]
+        + [
+            {
+                "depth": z_ft * ft_to_m,
+                "pressure": p_fwl + m_w_ft * (z_ft - fwl_ft),
+                "fluid_type": "WATER",
+                "zone": "S7.7",
+            }
+            for z_ft in (4996.0, 5025.0, 5055.0)
+        ]
+    )
+    session.commit()
+    session.expire_all()
+    db_service.invalidate_well_cache(project_id=pid, well_name="POOR-1")
+
+    res = _analyze(
+        pid,
+        well_names=["POOR-1"],
+        depth_unit="ft",
+        pressure_unit="psi",
+        gauge_uncertainty=1.0,
+        n_simulations=500,
+    )
+    comp = res["by_zone"]["B1 · S2"]
+    fwl_c = comp["contacts"]["FWL"]
+    assert fwl_c["label"] == "FWL"
+    assert fwl_c["tvdss_deterministic"] == pytest.approx(fwl_ft, abs=0.3)
+    assert fwl_c["tvdss_p50"] == pytest.approx(fwl_ft, abs=5.0)
+    assert fwl_c["is_extrapolated"] is True
+    assert fwl_c["tvdss_p10"] < fwl_c["tvdss_p50"] < fwl_c["tvdss_p90"]
+
+    recon = comp["log_reconciliation"]
+    assert recon is not None
+    assert recon["status"] == "WATER_ABOVE_FWL"
+    assert recon["wut_tvdss"] == pytest.approx(4996.0, abs=2.0)
+    assert recon["water_above_fwl"] == pytest.approx(36.8, abs=2.5)
+    assert recon["implied_buoyancy_pressure"] == pytest.approx(3.0, abs=0.5)
+    assert any("Log WUT" in w for w in comp["warnings"])
+
+
+def test_log_reconciliation_tops_slicing_coal_exclusion_and_per_zone_wut_vs_odt(
+    fpt_client,
+):
+    """Validates that log reconciliation:
+    1. Slices wdf via Formation Tops when no ZONES curve exists (ignores deeper unrelated pay).
+    2. Excludes coal (VCOAL) and stale OIL_FLAG when SWT >= 0.85, plus 1-sample noise spikes.
+    3. Keeps ODT (S7.4B ~4955 ft) distinct from WUT (S7.7T ~4995 ft, ~39 ft above FWL 5033.7 ft)
+       even when another well in the same pressure system has deeper ODT."""
+    from quick_pp.fluid_type import density_to_gradient
+
+    pid, session = fpt_client
+    proj = Project.load(session, project_id=pid)
+    ft_to_m = 0.3048
+    kb_ft = 90.0  # MD = TVDSS + 90 ft (vertical well with 90 ft KB)
+
+    w = Well(db_session=session, project_id=pid, name="BAYAN-TEST", uwi="BAYAN-TEST")
+    w.save()
+
+    # No ZONES column in wdf! Zones exist ONLY in Formation Tops.
+    # Include: S7.4T (oil 4880..4955 TVDSS), S7.4B (shale 4955..4995),
+    # S7.7T (wet poor sand 4995..5105 with 1-sample noise spike & stale OIL_FLAG at 5085),
+    # S7.7cT (coal 5105..5120 with low Sw), S8T (deeper unrelated oil sand 5140..5180).
+    tvdss_ft = np.arange(4880.0, 5180.0, 1.0)
+    md_m = (tvdss_ft + kb_ft) * ft_to_m
+    tvdss_m = tvdss_ft * ft_to_m
+
+    vsh = np.where((tvdss_ft >= 4955.0) & (tvdss_ft < 4995.0), 0.85, 0.15)
+    phit = np.where((tvdss_ft >= 4955.0) & (tvdss_ft < 4995.0), 0.03, 0.20)
+    vcoal = np.where((tvdss_ft >= 5105.0) & (tvdss_ft < 5120.0), 0.90, 0.0)
+    swt = np.where(
+        (tvdss_ft < 4955.0)
+        | ((tvdss_ft >= 5105.0) & (tvdss_ft < 5120.0))
+        | (tvdss_ft >= 5140.0),
+        0.25,
+        1.0,
+    )
+    oil_flag = np.where(swt < 0.65, 1, 0)
+    # Inject stale OIL_FLAG=1 in 100% water S7.7T and a single-sample Sw spike at 5085 ft
+    oil_flag[(tvdss_ft >= 5075.0) & (tvdss_ft <= 5090.0)] = 1
+    swt[tvdss_ft == 5085.0] = 0.40
+
+    wdf = pd.DataFrame(
+        {
+            "WELL_NAME": "BAYAN-TEST",
+            "DEPTH": md_m,
+            "TVDSS": tvdss_m,
+            "PHIT": phit,
+            "VSHALE": vsh,
+            "VCOAL": vcoal,
+            "SWT": swt,
+            "OIL_FLAG": oil_flag,
+            "GAS_FLAG": np.zeros_like(oil_flag),
+        }
+    )
+    proj.update_data(wdf)
+    w.add_well_surveys(
+        [
+            {"md": 0.0, "inc": 0.0, "azim": 0.0, "tvdss": -kb_ft * ft_to_m},
+            {"md": 2000.0, "inc": 0.0, "azim": 0.0, "tvdss": 2000.0 - kb_ft * ft_to_m},
+        ]
+    )
+    w.add_formation_tops(
+        [
+            {
+                "name": "S7.4T",
+                "depth": (4880.0 + kb_ft) * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
+            {"name": "S7.4B", "depth": (4955.0 + kb_ft) * ft_to_m},
+            {
+                "name": "S7.7T",
+                "depth": (4995.0 + kb_ft) * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
+            {"name": "S7.7cT", "depth": (5105.0 + kb_ft) * ft_to_m},
+            {
+                "name": "S8T",
+                "depth": (5140.0 + kb_ft) * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S3",
+            },
+        ]
+    )
+
+    m_o_ft = density_to_gradient(0.84, "psi", "ft")
+    m_w_ft = density_to_gradient(1.03, "psi", "ft")
+    fwl_ft = 5033.7
+    p_fwl = 2300.0
+    w.add_pressure_tests(
+        [
+            {
+                "depth": (z_ft + kb_ft) * ft_to_m,
+                "tvdss": z_ft * ft_to_m,
+                "pressure": p_fwl + m_o_ft * (z_ft - fwl_ft),
+                "fluid_type": "OIL",
+                "zone": "S7.4T",
+            }
+            for z_ft in (4915.0, 4932.0, 4950.0)
+        ]
+        + [
+            {
+                "depth": (z_ft + kb_ft) * ft_to_m,
+                "tvdss": z_ft * ft_to_m,
+                "pressure": p_fwl + m_w_ft * (z_ft - fwl_ft),
+                "fluid_type": "WATER",
+                "zone": "S7.7T",
+            }
+            for z_ft in (4996.0, 5025.0, 5085.0)
+        ]
+    )
+    session.commit()
+    session.expire_all()
+    db_service.invalidate_well_cache(project_id=pid, well_name="BAYAN-TEST")
+
+    res = _analyze(
+        pid,
+        well_names=["BAYAN-TEST"],
+        depth_unit="ft",
+        pressure_unit="psi",
+        gauge_uncertainty=0.0,
+        n_simulations=100,
+    )
+    comp = res["by_zone"]["B1 · S2"]
+    recon = comp["log_reconciliation"]
+    assert recon is not None
+    # Must NOT trigger HC_BELOW_FWL from coal, stale OIL_FLAG, 1-sample spike, or deeper S8T!
+    assert recon["status"] == "WATER_ABOVE_FWL"
+    assert recon["hc_below_fwl"] is None
+    # ODT is S7.4B (~4954 ft), WUT is S7.7T (~4995 ft) -> ~39 ft above FWL (NOT ~79 ft!)
+    assert recon["odt_tvdss"] == pytest.approx(4954.0, abs=1.5)
+    assert recon["wut_tvdss"] == pytest.approx(4995.0, abs=1.5)
+    assert recon["water_above_fwl"] == pytest.approx(5033.7 - 4995.0, abs=2.0)
+
+
+def test_log_reconciliation_honors_res_flag_pay_flag_and_ignores_upper_wet_sands(
+    fpt_client,
+):
+    """Validates that:
+    1. Evaluated RES_FLAG (net reservoir) and PAY_FLAG (net pay) are strictly honored —
+       non-reservoir silts (RES_FLAG=0) and non-pay intervals (PAY_FLAG=0) are excluded.
+    2. A shallower wet sand (S7.3 at 4731 ft) above the hydrocarbon column (S7.4 at 4880..4955 ft)
+       in the same well/system is NEVER selected as basal WUT — WUT is picked at S7.7T (4995 ft),
+       ~39 ft above FWL (5033.7 ft)."""
+    from quick_pp.fluid_type import density_to_gradient
+
+    pid, session = fpt_client
+    proj = Project.load(session, project_id=pid)
+    ft_to_m = 0.3048
+
+    w = Well(db_session=session, project_id=pid, name="NETFLAG-1", uwi="NETFLAG-1")
+    w.save()
+
+    tvdss_ft = np.arange(4720.0, 5100.0, 1.0)
+    tvdss_m = tvdss_ft * ft_to_m
+
+    # S7.3T (4720..4800): upper wet sand above pay (RES_FLAG=1, PAY_FLAG=0, SWT=1.0)
+    # S7.4T (4880..4955): oil net pay (RES_FLAG=1, PAY_FLAG=1, SWT=0.25)
+    # S7.4B (4955..4995): non-reservoir silty shale with PHIT=0.08, VSH=0.45 but RES_FLAG=0!
+    # S7.7T (4995..5090): poor wet net reservoir below pay (RES_FLAG=1, PAY_FLAG=0, SWT=1.0),
+    #   with a non-net tight streak at 4995..4997 (RES_FLAG=0) so net reservoir WUT starts at 4998 ft
+    #   and a non-pay oil show at 5060..5065 (SWT=0.55, OIL_FLAG=1, but PAY_FLAG=0).
+    res_flag = np.zeros_like(tvdss_ft, dtype=int)
+    pay_flag = np.zeros_like(tvdss_ft, dtype=int)
+    res_flag[(tvdss_ft >= 4731.0) & (tvdss_ft <= 4780.0)] = 1  # S7.3 upper wet sand
+    res_flag[(tvdss_ft >= 4880.0) & (tvdss_ft < 4955.0)] = 1  # S7.4 net reservoir
+    pay_flag[(tvdss_ft >= 4880.0) & (tvdss_ft < 4955.0)] = 1  # S7.4 net pay
+    res_flag[(tvdss_ft >= 4998.0) & (tvdss_ft <= 5090.0)] = (
+        1  # S7.7 net reservoir (starts 4998 ft)
+    )
+
+    swt = np.ones_like(tvdss_ft, dtype=float)
+    swt[(tvdss_ft >= 4880.0) & (tvdss_ft < 4955.0)] = 0.25
+    swt[(tvdss_ft >= 5060.0) & (tvdss_ft <= 5065.0)] = 0.55  # non-pay show (PAY_FLAG=0)
+    oil_flag = np.where(swt < 0.65, 1, 0)
+
+    wdf = pd.DataFrame(
+        {
+            "WELL_NAME": "NETFLAG-1",
+            "DEPTH": tvdss_m,
+            "TVDSS": tvdss_m,
+            "PHIT": np.full_like(tvdss_ft, 0.15),
+            "VSHALE": np.full_like(tvdss_ft, 0.25),
+            "SWT": swt,
+            "RES_FLAG": res_flag,
+            "PAY_FLAG": pay_flag,
+            "OIL_FLAG": oil_flag,
+            "GAS_FLAG": np.zeros_like(oil_flag),
+        }
+    )
+    proj.update_data(wdf)
+    w.add_well_surveys(
+        [{"md": 0.0, "inc": 0.0, "azim": 0.0}, {"md": 2000.0, "inc": 0.0, "azim": 0.0}]
+    )
+    w.add_formation_tops(
+        [
+            {
+                "name": "S7.3T",
+                "depth": 4720.0 * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
+            {
+                "name": "S7.4T",
+                "depth": 4880.0 * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
+            {"name": "S7.4B", "depth": 4955.0 * ft_to_m},
+            {
+                "name": "S7.7T",
+                "depth": 4995.0 * ft_to_m,
+                "fault_block": "B1",
+                "pressure_system": "S2",
+            },
+        ]
+    )
+
+    m_o_ft = density_to_gradient(0.84, "psi", "ft")
+    m_w_ft = density_to_gradient(1.03, "psi", "ft")
+    fwl_ft = 5033.7
+    p_fwl = 2300.0
+    w.add_pressure_tests(
+        [
+            {
+                "depth": z_ft * ft_to_m,
+                "tvdss": z_ft * ft_to_m,
+                "pressure": p_fwl + m_o_ft * (z_ft - fwl_ft),
+                "fluid_type": "OIL",
+                "zone": "S7.4T",
+            }
+            for z_ft in (4915.0, 4932.0, 4950.0)
+        ]
+        + [
+            {
+                "depth": z_ft * ft_to_m,
+                "tvdss": z_ft * ft_to_m,
+                "pressure": p_fwl + m_w_ft * (z_ft - fwl_ft),
+                "fluid_type": "WATER",
+                "zone": "S7.7T",
+            }
+            for z_ft in (5005.0, 5040.0, 5075.0)
+        ]
+    )
+    session.commit()
+    session.expire_all()
+    db_service.invalidate_well_cache(project_id=pid, well_name="NETFLAG-1")
+
+    res = _analyze(
+        pid,
+        well_names=["NETFLAG-1"],
+        depth_unit="ft",
+        pressure_unit="psi",
+        gauge_uncertainty=0.0,
+        n_simulations=100,
+    )
+    recon = res["by_zone"]["B1 · S2"]["log_reconciliation"]
+    assert recon is not None
+    # Non-pay show at 5060..5065 (PAY_FLAG=0) must NOT trigger HC_BELOW_FWL!
+    assert recon["status"] == "WATER_ABOVE_FWL"
+    assert recon["hc_below_fwl"] is None
+    assert recon["odt_tvdss"] == pytest.approx(4954.0, abs=1.5)
+    # Must ignore upper wet S7.3T (4731 ft) AND non-reservoir tight top (4995..4997, RES_FLAG=0)!
+    assert recon["wut_tvdss"] == pytest.approx(4998.0, abs=1.5)
+    assert recon["water_above_fwl"] == pytest.approx(5033.7 - 4998.0, abs=2.0)

@@ -139,7 +139,12 @@ class SandShale:
         vsand = 1.0 - vcld
 
         # Preserve NaNs where input logs or intersections are non-finite
-        invalid = np.isnan(var_pt[0]) | np.isnan(var_pt[1]) | np.isnan(nphi_arr) | np.isnan(rhob_arr)
+        invalid = (
+            np.isnan(var_pt[0])
+            | np.isnan(var_pt[1])
+            | np.isnan(nphi_arr)
+            | np.isnan(rhob_arr)
+        )
         if np.any(invalid):
             if np.ndim(vsand) == 0:
                 vsand = np.nan

@@ -88,19 +88,128 @@ export interface ActiveTrackLayout {
 	drt: TrackLayoutEntry;
 	sat: TrackLayoutEntry;
 	mudGas: TrackLayoutEntry | null;
+	bulkVol: TrackLayoutEntry | null;
 }
 
-export function getTrackLayout(showFpt: boolean, showMudGas = false): ActiveTrackLayout {
-	if (showFpt && showMudGas) {
-		return { ...TRACK_LAYOUT_WITH_FPT_AND_MUD_GAS };
+const DYNAMIC_TRACK_WEIGHTS = {
+	gr: 12.6,
+	res: 12.6,
+	porLogs: 12.6,
+	litho: 12.2,
+	porosity: 11.2,
+	perm: 12.4,
+	fpt: 12.2,
+	drt: 5.2,
+	sat: 11.4,
+	mudGas: 6.8,
+	bulkVol: 12.2
+} as const;
+
+const TRACK_MIN_WIDTH_PX = {
+	gr: 108,
+	res: 108,
+	porLogs: 114,
+	litho: 110,
+	porosity: 102,
+	perm: 108,
+	fpt: 114,
+	drt: 56,
+	sat: 110,
+	mudGas: 76,
+	bulkVol: 114
+} as const;
+
+type AllTrackKey = keyof typeof DYNAMIC_TRACK_WEIGHTS;
+
+function buildDynamicTrackLayout(activeKeys: readonly AllTrackKey[]): ActiveTrackLayout {
+	const count = activeKeys.length;
+	const gap = count >= 11 ? 0.6 : count >= 10 ? 0.7 : count >= 9 ? 0.8 : 1.0;
+	const usable = 100 - gap * (count - 1);
+	const totalWeight = activeKeys.reduce((sum, key) => sum + DYNAMIC_TRACK_WEIGHTS[key], 0);
+
+	const entries: Partial<Record<AllTrackKey, TrackLayoutEntry>> = {};
+	let cursor = 0;
+	for (let i = 0; i < count; i++) {
+		const key = activeKeys[i];
+		const isLast = i === count - 1;
+		const left = Number(cursor.toFixed(4));
+		const width = isLast
+			? Number((100 - left).toFixed(4))
+			: Number(((DYNAMIC_TRACK_WEIGHTS[key] / totalWeight) * usable).toFixed(4));
+		const domStart = Number((left / 100).toFixed(6));
+		const domEnd = isLast ? 1 : Number(((left + width) / 100).toFixed(6));
+		entries[key] = { left, width, domain: [domStart, domEnd] };
+		cursor = left + width + gap;
 	}
-	if (showMudGas) {
-		return { ...TRACK_LAYOUT_WITH_MUD_GAS, fpt: null };
+
+	return {
+		gr: entries.gr!,
+		res: entries.res!,
+		porLogs: entries.porLogs!,
+		litho: entries.litho!,
+		porosity: entries.porosity!,
+		perm: entries.perm!,
+		fpt: entries.fpt ?? null,
+		drt: entries.drt!,
+		sat: entries.sat!,
+		mudGas: entries.mudGas ?? null,
+		bulkVol: entries.bulkVol ?? null
+	};
+}
+
+export function getTrackLayout(
+	showFpt: boolean,
+	showMudGas = false,
+	showBulkVol = false
+): ActiveTrackLayout {
+	if (!showBulkVol) {
+		if (showFpt && showMudGas) {
+			return { ...TRACK_LAYOUT_WITH_FPT_AND_MUD_GAS, bulkVol: null };
+		}
+		if (showMudGas) {
+			return { ...TRACK_LAYOUT_WITH_MUD_GAS, fpt: null, bulkVol: null };
+		}
+		if (showFpt) {
+			return { ...TRACK_LAYOUT_WITH_FPT, mudGas: null, bulkVol: null };
+		}
+		return { ...TRACK_LAYOUT, fpt: null, mudGas: null, bulkVol: null };
 	}
-	if (showFpt) {
-		return { ...TRACK_LAYOUT_WITH_FPT, mudGas: null };
-	}
-	return { ...TRACK_LAYOUT, fpt: null, mudGas: null };
+
+	const active: AllTrackKey[] = ['gr', 'res', 'porLogs', 'litho', 'porosity', 'perm'];
+	if (showFpt) active.push('fpt');
+	active.push('drt', 'sat');
+	if (showMudGas) active.push('mudGas');
+	active.push('bulkVol');
+	return buildDynamicTrackLayout(active);
+}
+
+/**
+ * Comfortable minimum pixel width for the active track area so headers and curves
+ * remain legible without clipping when 9-11 tracks are enabled on narrow panes.
+ */
+export function computeMinTracksWidthPx(layout: ActiveTrackLayout): number {
+	let sum =
+		TRACK_MIN_WIDTH_PX.gr +
+		TRACK_MIN_WIDTH_PX.res +
+		TRACK_MIN_WIDTH_PX.porLogs +
+		TRACK_MIN_WIDTH_PX.litho +
+		TRACK_MIN_WIDTH_PX.porosity +
+		TRACK_MIN_WIDTH_PX.perm +
+		TRACK_MIN_WIDTH_PX.drt +
+		TRACK_MIN_WIDTH_PX.sat;
+	if (layout.fpt) sum += TRACK_MIN_WIDTH_PX.fpt;
+	if (layout.mudGas) sum += TRACK_MIN_WIDTH_PX.mudGas;
+	if (layout.bulkVol) sum += TRACK_MIN_WIDTH_PX.bulkVol;
+	return sum;
+}
+
+/** Recommended static PNG export width (CSS px) scaling gently when optional tracks are active. */
+export function computeRecommendedExportWidth(layout: ActiveTrackLayout, baseWidth = 1280): number {
+	let extraTracks = 0;
+	if (layout.fpt) extraTracks += 1;
+	if (layout.mudGas) extraTracks += 0.6;
+	if (layout.bulkVol) extraTracks += 1;
+	return Math.round(baseWidth + extraTracks * 140);
 }
 
 /**
@@ -247,4 +356,105 @@ export function rhobToTrack3X(
 	if (valGcc === null || valGcc === undefined || !Number.isFinite(valGcc)) return null;
 	const { min, max } = RHOB_SCALES[scale];
 	return 0.45 - ((valGcc - min) / (max - min)) * 0.6;
+}
+
+/**
+ * Build contiguous [minDepth, maxDepth] spans from `visibleIndices` over `depths`.
+ * Handles non-contiguous multi-zone selections as separate spans.
+ */
+export function buildActiveDepthSpans(
+	depths: readonly (number | null | undefined)[],
+	visibleIndices: readonly number[]
+): Array<[number, number]> {
+	if (!depths.length || !visibleIndices.length) return [];
+	const spans: Array<[number, number]> = [];
+	let prevIdx = -2;
+	let curLo = Infinity;
+	let curHi = -Infinity;
+
+	for (let k = 0; k < visibleIndices.length; k++) {
+		const idx = visibleIndices[k];
+		const d = depths[idx];
+		if (typeof d !== 'number' || !Number.isFinite(d)) continue;
+		if (idx === prevIdx + 1 && Number.isFinite(curLo)) {
+			if (d < curLo) curLo = d;
+			if (d > curHi) curHi = d;
+		} else {
+			if (Number.isFinite(curLo) && Number.isFinite(curHi)) {
+				spans.push([curLo, curHi]);
+			}
+			curLo = d;
+			curHi = d;
+		}
+		prevIdx = idx;
+	}
+	if (Number.isFinite(curLo) && Number.isFinite(curHi)) {
+		spans.push([curLo, curHi]);
+	}
+	return spans;
+}
+
+/**
+ * Return true if the depth interval [topDepth, bottomDepth] overlaps the active
+ * zone / depth filter. Supports point intervals (top === bottom) and intervals
+ * spanning across one or more active zones.
+ */
+export function isIntervalInActiveFilter(
+	topDepth: number,
+	bottomDepth: number,
+	opts: {
+		hasActiveFilter: boolean;
+		isDepthInActiveFilter: (depth: number) => boolean;
+		activeMdSpans: readonly [number, number][];
+	}
+): boolean {
+	if (!Number.isFinite(topDepth) || !Number.isFinite(bottomDepth)) return false;
+	if (!opts.hasActiveFilter) return true;
+	const lo = Math.min(topDepth, bottomDepth);
+	const hi = Math.max(topDepth, bottomDepth);
+	if (
+		opts.isDepthInActiveFilter(lo) ||
+		opts.isDepthInActiveFilter(hi) ||
+		opts.isDepthInActiveFilter(0.5 * (lo + hi))
+	) {
+		return true;
+	}
+	for (const [sLo, sHi] of opts.activeMdSpans) {
+		if (lo <= sHi && hi >= sLo) return true;
+	}
+	return false;
+}
+
+/**
+ * Return true if any curve matching `aliases` has at least one finite value
+ * (optionally matching `predicate`) within `visibleIndices` (the active zone/depth filter).
+ */
+export function hasCurveDataInIndices(
+	curves: Record<string, readonly (number | null | undefined)[] | undefined>,
+	aliases: readonly string[],
+	visibleIndices: readonly number[],
+	hasActiveFilter: boolean,
+	predicate?: (v: number) => boolean
+): boolean {
+	const useVisible = hasActiveFilter || visibleIndices.length > 0;
+	for (const mnem of aliases) {
+		const arr = curves[mnem];
+		if (!arr || arr.length === 0) continue;
+		if (useVisible) {
+			for (let k = 0; k < visibleIndices.length; k++) {
+				const v = arr[visibleIndices[k]];
+				if (typeof v === 'number' && Number.isFinite(v) && (!predicate || predicate(v))) {
+					return true;
+				}
+			}
+		} else {
+			for (let i = 0; i < arr.length; i++) {
+				const v = arr[i];
+				if (typeof v === 'number' && Number.isFinite(v) && (!predicate || predicate(v))) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
 }

@@ -36,7 +36,8 @@ class DataPoint(BaseModel):
     )
     gr: Optional[float] = Field(None, description="Gamma Ray log (gAPI)")
     sxo: Optional[float] = Field(
-        None, description="Flushed-zone water saturation (0-1) for sxo_flushed_zone mode"
+        None,
+        description="Flushed-zone water saturation (0-1) for sxo_flushed_zone mode",
     )
 
 
@@ -133,7 +134,9 @@ class EnvironmentalCorrectionInput(BaseModel):
     nphi_matrix_from: Optional[Literal["limestone", "sandstone", "dolomite"]] = Field(
         None
     )
-    nphi_matrix_to: Optional[Literal["limestone", "sandstone", "dolomite"]] = Field(None)
+    nphi_matrix_to: Optional[Literal["limestone", "sandstone", "dolomite"]] = Field(
+        None
+    )
     skip_curves: Optional[List[str]] = Field(None)
     water_depth: Optional[float] = Field(None, ge=0.0)
     seabed_temp_c: Optional[float] = Field(None)
@@ -190,10 +193,7 @@ async def apply_hc_correction(inputs: HCCorrectionInput):
 
     if method == "sxo_flushed_zone":
         sxo_arr = np.array(
-            [
-                float(p["sxo"]) if p.get("sxo") is not None else 1.0
-                for p in data_points
-            ],
+            [float(p["sxo"]) if p.get("sxo") is not None else 1.0 for p in data_points],
             dtype=float,
         )
         hi_mf_val = (
@@ -231,10 +231,12 @@ async def apply_hc_correction(inputs: HCCorrectionInput):
             vsh_tol=input_dict["vsh_tol"],
             model=input_dict["model"],
         )
-        nphi_corrected, rhob_corrected, shc_inv_arr = invaded_zone_hc_correction(
+        nphi_corrected, rhob_corrected, shc_inv_arr, _ = invaded_zone_hc_correction(
             nphi_array,
             rhob_array,
-            vsh_gr=vsh_gr_array if vsh_gr_array is not None else np.zeros_like(nphi_array),
+            vsh_gr=vsh_gr_array
+            if vsh_gr_array is not None
+            else np.zeros_like(nphi_array),
             rho_hc=float(input_dict["rho_hc"]),
             rho_mf=float(input_dict["mud_filtrate_density"]),
             salinity_ppm=float(input_dict["mud_filtrate_salinity"]),
@@ -378,4 +380,3 @@ async def run_environmental_corrections(inputs: EnvironmentalCorrectionInput):
         "data": clean_df.to_dict(orient="records"),
         "assumptions": list(corr_df.attrs.get("env_assumptions") or []),
     }
-

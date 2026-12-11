@@ -1,32 +1,49 @@
 /**
- * Badhole Bulk Density (RHOB) Reconstruction QC multi-view plot builder and summary helpers.
+ * Badhole Bulk Density (RHOB) & Neutron Porosity (NPHI) Reconstruction QC multi-view plot builder
+ * and summary helpers.
  *
- * Because badhole RHOB reconstruction is strictly a 1D density repair (not a 2D NPHI-RHOB shift),
- * this module provides three focused diagnostic views:
- * - `depth`: 4-track depth strip (Borehole/Guards · Predictors · RHOB Raw/Syn/Reconstructed · Impact PHIT or ΔRHOB).
- * - `parity`: 2D Good-Hole Blind Parity crossplot (Measured RHOB vs. Synthetic RHOB_SYN colored by GR,
- *   with badhole points overlaid to illustrate washout recovery).
- * - `residuals`: Dual-panel residual diagnostics (Zero-centered residual & ΔRHOB vs. Depth, plus
- *   ΔRHOB vs. DCALI washout scaling or good-hole residual distribution).
+ * Provides four focused diagnostic views:
+ * - `depth`: 4- or 5-track depth strip (Borehole/Guards · Predictors · RHOB Raw/Syn/Reconstructed ·
+ *   [optional NPHI Raw/Syn/Reconstructed] · Impact PHID or ΔRHOB).
+ * - `parity`: 2D Good-Hole Blind Parity crossplot (Measured vs. Synthetic for RHOB or NPHI colored
+ *   by GR, with badhole points overlaid to illustrate washout recovery).
+ * - `residuals`: Dual-panel residual diagnostics (Zero-centered residual & badhole recovery vs.
+ *   Depth, plus Δ recovery vs. DCALI washout scaling or good-hole residual distribution).
+ * - `xplot`: 2D NPHI–RHOB Badhole Recovery Crossplot showing washed-out points migrating back onto
+ *   the good-hole cloud and active matrix–clay–water triangle via shift vectors.
  */
 
-import { depthFromMeters, type DepthUnit } from './depthUnits';
+import { depthFromMeters, type DepthUnit } from './depthUnits.ts';
+import { computeAgreementStats } from './coreParityMetrics.ts';
 import {
 	TRACK_HEADER_MARGIN_L,
 	TRACK_HEADER_MARGIN_R,
 	type TrackHeaderItem,
 	type TrackHeaderSpec
-} from './trackHeader';
+} from './trackHeader.ts';
 
-export type RhobReconQcViewMode = 'depth' | 'parity' | 'residuals';
+export type RhobReconQcViewMode = 'depth' | 'parity' | 'residuals' | 'xplot';
 export type RhobReconQcImpactTrack = 'phit' | 'delta';
+export type RhobReconQcCurveMode = 'rhob' | 'nphi' | 'dtc' | 'dts';
 
 export interface RhobReconQcParamsInput {
 	method: string;
 	methodUsed?: string;
 	predictorsUsed?: string[];
+	nphiMethodUsed?: string;
+	nphiPredictorsUsed?: string[];
+	nphiScope?: string;
+	dtcMethodUsed?: string;
+	dtcPredictorsUsed?: string[];
+	dtcScope?: string;
+	dtsMethodUsed?: string;
+	dtsPredictorsUsed?: string[];
+	dtsScope?: string;
 	rhoMa: number;
 	rhoFl: number;
+	drySandPoint?: [number, number];
+	dryClayPoint?: [number, number];
+	fluidPoint?: [number, number];
 	useEnvCorrected?: boolean;
 	useEnhancedLogs?: boolean;
 	bitsizeDefault?: number;
@@ -63,6 +80,9 @@ export interface RhobReconQcSummary {
 	goodHoleRmse: number | null;
 	goodHoleMae: number | null;
 	goodHoleR2: number | null;
+	goodHoleCcc: number | null;
+	goodHolePearsonR: number | null;
+	goodHoleStd: number | null;
 	goodHoleBias: number | null;
 	meanDrhob: number | null;
 	meanAbsDrhob: number | null;
@@ -71,6 +91,37 @@ export interface RhobReconQcSummary {
 	coreCount: number;
 	coreRmseRaw: number | null;
 	coreRmseRecon: number | null;
+	hasNphiReconstructed: boolean;
+	hasNphiSynthetic: boolean;
+	nphiMethodUsed: string | null;
+	nphiReconstructedCount: number;
+	nphiGoodHoleRmse: number | null;
+	nphiGoodHoleR2: number | null;
+	nphiGoodHoleCcc: number | null;
+	nphiGoodHolePearsonR: number | null;
+	nphiGoodHoleStd: number | null;
+	nphiGoodHoleBias: number | null;
+	meanDnphi: number | null;
+	vshDnVsGrMedianAbs: number | null;
+	hasDtcReconstructed: boolean;
+	hasDtcSynthetic: boolean;
+	dtcMethodUsed: string | null;
+	dtcReconstructedCount: number;
+	dtcGoodHoleRmse: number | null;
+	dtcGoodHoleR2: number | null;
+	dtcGoodHoleCcc: number | null;
+	meanDdtc: number | null;
+	dtcUnit: string;
+	hasDtsReconstructed: boolean;
+	hasDtsSynthetic: boolean;
+	dtsMethodUsed: string | null;
+	dtsReconstructedCount: number;
+	dtsGoodHoleRmse: number | null;
+	dtsGoodHoleR2: number | null;
+	dtsGoodHoleCcc: number | null;
+	meanDdts: number | null;
+	dtsUnit: string;
+	vpVsInvalidAfterCount: number;
 	assertions: RhobReconQcAssertion[];
 	passCount: number;
 	warnCount: number;
@@ -104,6 +155,17 @@ function resolveRawRhob(
 	if (params.useEnhancedLogs) order.push('RHOB_ENH');
 	if (params.useEnvCorrected) order.push('RHOB_ENV_CORR');
 	order.push('RHOB', 'RHOZ', 'DEN', 'ZDEN');
+	return firstCurve(curves, order);
+}
+
+function resolveRawNphi(
+	curves: CurveMap,
+	params: RhobReconQcParamsInput
+): { name: string; values: Array<number | null> } | null {
+	const order: string[] = [];
+	if (params.useEnhancedLogs) order.push('NPHI_ENH');
+	if (params.useEnvCorrected) order.push('NPHI_ENV_CORR');
+	order.push('NPHI', 'TNPH', 'NPOR', 'CNCF', 'NEU');
 	return firstCurve(curves, order);
 }
 
@@ -196,6 +258,22 @@ export function computeRhobReconQcSummary(
 	const rhobCorr = curves['RHOB_DEN_CORR'];
 	const rhobSyn = curves['RHOB_SYN'];
 	const denFlag = curves['DEN_CORR_FLAG'];
+	const nphiRawInfo = resolveRawNphi(curves, params);
+	const nphiRaw = nphiRawInfo?.values ?? [];
+	const nphiCorr = curves['NPHI_NEU_CORR'];
+	const nphiSyn = curves['NPHI_SYN'];
+	const neuFlag = curves['NEU_CORR_FLAG'];
+	const dtcRawInfo = firstCurve(curves, ['DTC', 'DT', 'DTCO', 'AC']);
+	const dtcRaw = dtcRawInfo?.values ?? [];
+	const dtcCorr = curves['DTC_CORR'];
+	const dtcSyn = curves['DTC_SYN'];
+	const dtcFlag = curves['DTC_CORR_FLAG'];
+	const dtsRawInfo = firstCurve(curves, ['DTS', 'DTSM', 'DT4S', 'DTSH']);
+	const dtsRaw = dtsRawInfo?.values ?? [];
+	const dtsCorr = curves['DTS_CORR'];
+	const dtsSyn = curves['DTS_SYN'];
+	const dtsFlag = curves['DTS_CORR_FLAG'];
+	const vshGrCurve = curves['VSH_GR'];
 	const badhole =
 		curves['BADHOLE'] ?? curves['BAD_HOLE'] ?? curves['BAD_HOLE_FLAG'] ?? [];
 	const coal = curves['COAL_FLAG'] ?? curves['VCOAL'] ?? [];
@@ -212,6 +290,18 @@ export function computeRhobReconQcSummary(
 		rhobCorr && rhobCorr.some((v) => isNum(v)) && denFlag && denFlag.some((v) => isNum(v))
 	);
 	const hasSynthetic = Boolean(rhobSyn && rhobSyn.some((v) => isNum(v)));
+	const hasNphiReconstructed = Boolean(
+		nphiCorr && nphiCorr.some((v) => isNum(v)) && neuFlag && neuFlag.some((v) => isNum(v) && v >= 0.5)
+	);
+	const hasNphiSynthetic = Boolean(nphiSyn && nphiSyn.some((v) => isNum(v)));
+	const hasDtcReconstructed = Boolean(
+		dtcCorr && dtcCorr.some((v) => isNum(v)) && dtcFlag && dtcFlag.some((v) => isNum(v) && v >= 0.5)
+	);
+	const hasDtcSynthetic = Boolean(dtcSyn && dtcSyn.some((v) => isNum(v)));
+	const hasDtsReconstructed = Boolean(
+		dtsCorr && dtsCorr.some((v) => isNum(v)) && dtsFlag && dtsFlag.some((v) => isNum(v) && v >= 0.5)
+	);
+	const hasDtsSynthetic = Boolean(dtsSyn && dtsSyn.some((v) => isNum(v)));
 
 	let totalSamples = 0;
 	let badholeCount = 0;
@@ -326,6 +416,9 @@ export function computeRhobReconQcSummary(
 	let goodHoleRmse: number | null = null;
 	let goodHoleMae: number | null = null;
 	let goodHoleR2: number | null = null;
+	let goodHoleCcc: number | null = null;
+	let goodHolePearsonR: number | null = null;
+	let goodHoleStd: number | null = null;
 	let goodHoleBias: number | null = null;
 	if (ghErrs.length > 0) {
 		const n = ghErrs.length;
@@ -333,10 +426,13 @@ export function computeRhobReconQcSummary(
 		goodHoleRmse = Math.sqrt(sumSq / n);
 		goodHoleMae = ghErrs.reduce((acc, e) => acc + Math.abs(e), 0) / n;
 		goodHoleBias = ghErrs.reduce((acc, e) => acc + e, 0) / n;
-		const meanY = ghTrues.reduce((acc, y) => acc + y, 0) / n;
-		const ssTot = ghTrues.reduce((acc, y) => acc + (y - meanY) ** 2, 0);
-		if (ssTot > 1e-12) {
-			goodHoleR2 = 1.0 - sumSq / ssTot;
+		if (n > 1) {
+			const ghPreds = ghTrues.map((y, i) => y + ghErrs[i]);
+			const ag = computeAgreementStats(ghTrues, ghPreds);
+			goodHoleR2 = ag.r2;
+			goodHoleCcc = ag.ccc;
+			goodHolePearsonR = ag.pearson_r;
+			goodHoleStd = ag.stdX;
 		}
 	}
 
@@ -387,6 +483,183 @@ export function computeRhobReconQcSummary(
 	const coreRmseRaw = coreCount > 0 ? Math.sqrt(coreSqRaw / coreCount) : null;
 	const coreRmseRecon = coreCount > 0 ? Math.sqrt(coreSqRecon / coreCount) : null;
 
+	// NPHI good-hole blind validation, badhole delta, and joint VSH_DN vs VSH_GR consistency
+	let nphiReconstructedCount = 0;
+	const nGhErrs: number[] = [];
+	const nGhTrues: number[] = [];
+	const dnphiVals: number[] = [];
+	const vshDiffAbsVals: number[] = [];
+	const phinSh = params.dryClayPoint?.[0] ?? 0.33;
+	const rhoClay = params.dryClayPoint?.[1] ?? 2.7;
+	const phidSh =
+		Math.abs(params.rhoMa - params.rhoFl) > 1e-6
+			? (params.rhoMa - rhoClay) / (params.rhoMa - params.rhoFl)
+			: 0.05;
+	const vshDenom = phinSh - phidSh;
+
+	for (const idx of indices) {
+		const isBh = isNum(badhole[idx]) && badhole[idx]! >= 0.5;
+		const isCoal = isNum(coal[idx]) && coal[idx]! >= 0.5;
+		const nRaw = nphiRaw[idx];
+		const nCorr = nphiCorr?.[idx];
+		const nSyn = nphiSyn?.[idx];
+		const nFlag = isNum(neuFlag?.[idx]) && neuFlag![idx]! >= 0.5;
+		const dFlag = isNum(denFlag?.[idx]) && denFlag![idx]! >= 0.5;
+
+		if (nFlag && isNum(nCorr)) {
+			nphiReconstructedCount++;
+			if (isNum(nRaw)) dnphiVals.push(nCorr - nRaw);
+		}
+		if (!isBh && !isCoal && isNum(nRaw) && nRaw >= -0.05 && nRaw <= 0.6 && isNum(nSyn)) {
+			nGhErrs.push(nSyn - nRaw);
+			nGhTrues.push(nRaw);
+		}
+		if ((dFlag || nFlag) && !isCoal && Math.abs(vshDenom) > 0.02) {
+			const rEff = dFlag && isNum(rhobCorr?.[idx]) ? rhobCorr![idx]! : rhobRaw[idx];
+			const nEff = nFlag && isNum(nCorr) ? nCorr! : nRaw;
+			const vGr = vshGrCurve?.[idx];
+			if (isNum(rEff) && isNum(nEff) && isNum(vGr)) {
+				const phid = calcApparentPhid(rEff, params.rhoMa, params.rhoFl);
+				const vshDn = Math.max(0, Math.min(1, (nEff - phid) / vshDenom));
+				const vshGrClamped = Math.max(0, Math.min(1, vGr));
+				vshDiffAbsVals.push(Math.abs(vshDn - vshGrClamped));
+			}
+		}
+	}
+
+	let nphiGoodHoleRmse: number | null = null;
+	let nphiGoodHoleR2: number | null = null;
+	let nphiGoodHoleCcc: number | null = null;
+	let nphiGoodHolePearsonR: number | null = null;
+	let nphiGoodHoleStd: number | null = null;
+	let nphiGoodHoleBias: number | null = null;
+	if (nGhErrs.length > 0) {
+		const nn = nGhErrs.length;
+		const sumSqN = nGhErrs.reduce((acc, e) => acc + e * e, 0);
+		nphiGoodHoleRmse = Math.sqrt(sumSqN / nn);
+		nphiGoodHoleBias = nGhErrs.reduce((acc, e) => acc + e, 0) / nn;
+		if (nn > 1) {
+			const nGhPreds = nGhTrues.map((y, i) => y + nGhErrs[i]);
+			const agN = computeAgreementStats(nGhTrues, nGhPreds);
+			nphiGoodHoleR2 = agN.r2;
+			nphiGoodHoleCcc = agN.ccc;
+			nphiGoodHolePearsonR = agN.pearson_r;
+			nphiGoodHoleStd = agN.stdX;
+		}
+	}
+	const meanDnphi =
+		dnphiVals.length > 0 ? dnphiVals.reduce((a, b) => a + b, 0) / dnphiVals.length : null;
+	const vshDnVsGrMedianAbs = percentile(vshDiffAbsVals, 50);
+
+	// DTC & DTS good-hole blind validation and physical Vp/Vs check
+	const dtcPosVals = indices.map((i) => dtcRaw[i]).filter((v): v is number => isNum(v) && v > 0);
+	const dtcIsMetric = (percentile(dtcPosVals, 50) ?? 0) > 220;
+	const dtcUnit = dtcIsMetric ? 'us/m' : 'us/ft';
+	const dtcScale = dtcIsMetric ? 3.28084 : 1.0;
+	const dtsPosVals = indices.map((i) => dtsRaw[i]).filter((v): v is number => isNum(v) && v > 0);
+	const dtsIsMetric = (percentile(dtsPosVals, 50) ?? 0) > 450;
+	const dtsUnit = dtsIsMetric ? 'us/m' : 'us/ft';
+	const dtsScale = dtsIsMetric ? 3.28084 : 1.0;
+
+	let dtcReconstructedCount = 0;
+	const dtcGhErrs: number[] = [];
+	const dtcGhTrues: number[] = [];
+	const ddtcVals: number[] = [];
+	let dtsReconstructedCount = 0;
+	const dtsGhErrs: number[] = [];
+	const dtsGhTrues: number[] = [];
+	const ddtsVals: number[] = [];
+	let vpVsInvalidAfterCount = 0;
+
+	for (const idx of indices) {
+		const isBh = isNum(badhole[idx]) && badhole[idx]! >= 0.5;
+		const isCoal = isNum(coal[idx]) && coal[idx]! >= 0.5;
+		const cRaw = dtcRaw[idx];
+		const cCorr = dtcCorr?.[idx];
+		const cSyn = dtcSyn?.[idx];
+		const cFlg = isNum(dtcFlag?.[idx]) && dtcFlag![idx]! >= 0.5;
+		if (cFlg && isNum(cCorr)) {
+			dtcReconstructedCount++;
+			if (isNum(cRaw)) ddtcVals.push(cCorr - cRaw);
+		}
+		if (
+			!isBh &&
+			!isCoal &&
+			!cFlg &&
+			isNum(cRaw) &&
+			cRaw >= 35 * dtcScale &&
+			cRaw <= 220 * dtcScale &&
+			isNum(cSyn)
+		) {
+			dtcGhErrs.push(cSyn - cRaw);
+			dtcGhTrues.push(cRaw);
+		}
+
+		const sRaw = dtsRaw[idx];
+		const sCorr = dtsCorr?.[idx];
+		const sSyn = dtsSyn?.[idx];
+		const sFlg = isNum(dtsFlag?.[idx]) && dtsFlag![idx]! >= 0.5;
+		if (sFlg && isNum(sCorr)) {
+			dtsReconstructedCount++;
+			if (isNum(sRaw)) ddtsVals.push(sCorr - sRaw);
+			const cEff = isNum(cCorr) ? cCorr : cRaw;
+			if (isNum(cEff) && cEff > 0) {
+				const vpVs = (sCorr / dtsScale) / (cEff / dtcScale);
+				if (vpVs < 1.41 || vpVs > 3.05) vpVsInvalidAfterCount++;
+			}
+		}
+		if (
+			!isBh &&
+			!isCoal &&
+			!sFlg &&
+			isNum(sRaw) &&
+			sRaw >= 65 * dtsScale &&
+			sRaw <= 600 * dtsScale &&
+			isNum(sSyn)
+		) {
+			dtsGhErrs.push(sSyn - sRaw);
+			dtsGhTrues.push(sRaw);
+		}
+	}
+
+	let dtcGoodHoleRmse: number | null = null;
+	let dtcGoodHoleR2: number | null = null;
+	let dtcGoodHoleCcc: number | null = null;
+	if (dtcGhErrs.length > 0) {
+		dtcGoodHoleRmse = Math.sqrt(
+			dtcGhErrs.reduce((acc, e) => acc + e * e, 0) / dtcGhErrs.length
+		);
+		if (dtcGhErrs.length > 1) {
+			const agC = computeAgreementStats(
+				dtcGhTrues,
+				dtcGhTrues.map((y, i) => y + dtcGhErrs[i])
+			);
+			dtcGoodHoleR2 = agC.r2;
+			dtcGoodHoleCcc = agC.ccc;
+		}
+	}
+	const meanDdtc =
+		ddtcVals.length > 0 ? ddtcVals.reduce((a, b) => a + b, 0) / ddtcVals.length : null;
+
+	let dtsGoodHoleRmse: number | null = null;
+	let dtsGoodHoleR2: number | null = null;
+	let dtsGoodHoleCcc: number | null = null;
+	if (dtsGhErrs.length > 0) {
+		dtsGoodHoleRmse = Math.sqrt(
+			dtsGhErrs.reduce((acc, e) => acc + e * e, 0) / dtsGhErrs.length
+		);
+		if (dtsGhErrs.length > 1) {
+			const agS = computeAgreementStats(
+				dtsGhTrues,
+				dtsGhTrues.map((y, i) => y + dtsGhErrs[i])
+			);
+			dtsGoodHoleR2 = agS.r2;
+			dtsGoodHoleCcc = agS.ccc;
+		}
+	}
+	const meanDdts =
+		ddtsVals.length > 0 ? ddtsVals.reduce((a, b) => a + b, 0) / ddtsVals.length : null;
+
 	// Physical QC assertions
 	const assertions: RhobReconQcAssertion[] = [];
 	if (hasSynthetic && goodHoleRmse !== null) {
@@ -394,7 +667,7 @@ export function computeRhobReconQcSummary(
 			id: 'gh_fidelity',
 			label: 'Good-Hole Fidelity',
 			status: goodHoleRmse <= 0.06 ? 'pass' : goodHoleRmse <= 0.12 ? 'warn' : 'fail',
-			detail: `RHOB_SYN vs measured RHOB RMSE = ${goodHoleRmse.toFixed(3)} g/cc${goodHoleR2 !== null ? ` (R² = ${goodHoleR2.toFixed(2)})` : ''} across ${ghErrs.length} gauge-hole pts${goodHoleHcExcluded > 0 ? ` (${goodHoleHcExcluded} HC pay pts excluded)` : ''}.`
+			detail: `RHOB_SYN vs measured RHOB RMSE = ${goodHoleRmse.toFixed(3)} g/cc${goodHoleR2 !== null ? ` (R²₁:₁ = ${goodHoleR2.toFixed(2)}${goodHoleCcc !== null ? `, CCC = ${goodHoleCcc.toFixed(2)}` : ''})` : ''} across ${ghErrs.length} gauge-hole pts${goodHoleHcExcluded > 0 ? ` (${goodHoleHcExcluded} HC pay pts excluded)` : ''}.`
 		});
 	}
 	if (hasSynthetic && goodHoleBias !== null) {
@@ -454,6 +727,52 @@ export function computeRhobReconQcSummary(
 			});
 		}
 	}
+	if (hasNphiSynthetic && nphiGoodHoleRmse !== null) {
+		assertions.push({
+			id: 'nphi_gh_fidelity',
+			label: 'NPHI Good-Hole Fidelity',
+			status: nphiGoodHoleRmse <= 0.03 ? 'pass' : nphiGoodHoleRmse <= 0.06 ? 'warn' : 'fail',
+			detail: `NPHI_SYN vs measured NPHI RMSE = ${nphiGoodHoleRmse.toFixed(3)} v/v${nphiGoodHoleR2 !== null ? ` (R²₁:₁ = ${nphiGoodHoleR2.toFixed(2)}${nphiGoodHoleCcc !== null ? `, CCC = ${nphiGoodHoleCcc.toFixed(2)}` : ''})` : ''} across ${nGhErrs.length} gauge-hole pts.`
+		});
+	}
+	if (hasReconstructed && vshDnVsGrMedianAbs !== null) {
+		assertions.push({
+			id: 'nd_vsh_consistency',
+			label: 'N–D vs GR Crossplot Consistency',
+			status:
+				vshDnVsGrMedianAbs <= 0.12 ? 'pass' : vshDnVsGrMedianAbs <= 0.2 ? 'warn' : 'fail',
+			detail: `Median |VSH_DN − VSH_GR| = ${vshDnVsGrMedianAbs.toFixed(2)} across ${vshDiffAbsVals.length} repaired badhole pts (target ≤ 0.12).`
+		});
+	}
+	if (hasDtcSynthetic && dtcGoodHoleRmse !== null) {
+		const rmseUsft = dtcGoodHoleRmse / dtcScale;
+		assertions.push({
+			id: 'dtc_gh_fidelity',
+			label: 'DTC Good-Hole Fidelity',
+			status: rmseUsft <= 6 ? 'pass' : rmseUsft <= 12 ? 'warn' : 'fail',
+			detail: `DTC_SYN vs measured DTC RMSE = ${dtcGoodHoleRmse.toFixed(1)} ${dtcUnit}${dtcGoodHoleR2 !== null ? ` (R²₁:₁ = ${dtcGoodHoleR2.toFixed(2)}${dtcGoodHoleCcc !== null ? `, CCC = ${dtcGoodHoleCcc.toFixed(2)}` : ''})` : ''} across ${dtcGhErrs.length} gauge-hole pts.`
+		});
+	}
+	if (hasDtsSynthetic && dtsGoodHoleRmse !== null) {
+		const rmseUsft = dtsGoodHoleRmse / dtsScale;
+		assertions.push({
+			id: 'dts_gh_fidelity',
+			label: 'DTS Good-Hole Fidelity',
+			status: rmseUsft <= 12 ? 'pass' : rmseUsft <= 22 ? 'warn' : 'fail',
+			detail: `DTS_SYN vs measured DTS RMSE = ${dtsGoodHoleRmse.toFixed(1)} ${dtsUnit}${dtsGoodHoleR2 !== null ? ` (R²₁:₁ = ${dtsGoodHoleR2.toFixed(2)}${dtsGoodHoleCcc !== null ? `, CCC = ${dtsGoodHoleCcc.toFixed(2)}` : ''})` : ''} across ${dtsGhErrs.length} gauge-hole pts.`
+		});
+	}
+	if (hasDtsReconstructed) {
+		assertions.push({
+			id: 'dts_vpvs_bounds',
+			label: 'DTS Physical Vp/Vs Bounds',
+			status: vpVsInvalidAfterCount === 0 ? 'pass' : 'fail',
+			detail:
+				vpVsInvalidAfterCount === 0
+					? `All ${dtsReconstructedCount} repaired DTS sample(s) satisfy 1.42 ≤ Vp/Vs ≤ 3.0 (positive Poisson's ratio).`
+					: `${vpVsInvalidAfterCount} repaired DTS sample(s) violate physical Vp/Vs bounds.`
+		});
+	}
 
 	const passCount = assertions.filter((a) => a.status === 'pass').length;
 	const warnCount = assertions.filter((a) => a.status === 'warn').length;
@@ -475,6 +794,9 @@ export function computeRhobReconQcSummary(
 		goodHoleRmse,
 		goodHoleMae,
 		goodHoleR2,
+		goodHoleCcc,
+		goodHolePearsonR,
+		goodHoleStd,
 		goodHoleBias,
 		meanDrhob,
 		meanAbsDrhob,
@@ -483,6 +805,37 @@ export function computeRhobReconQcSummary(
 		coreCount,
 		coreRmseRaw,
 		coreRmseRecon,
+		hasNphiReconstructed,
+		hasNphiSynthetic,
+		nphiMethodUsed: params.nphiMethodUsed ?? null,
+		nphiReconstructedCount,
+		nphiGoodHoleRmse,
+		nphiGoodHoleR2,
+		nphiGoodHoleCcc,
+		nphiGoodHolePearsonR,
+		nphiGoodHoleStd,
+		nphiGoodHoleBias,
+		meanDnphi,
+		vshDnVsGrMedianAbs,
+		hasDtcReconstructed,
+		hasDtcSynthetic,
+		dtcMethodUsed: params.dtcMethodUsed ?? null,
+		dtcReconstructedCount,
+		dtcGoodHoleRmse,
+		dtcGoodHoleR2,
+		dtcGoodHoleCcc,
+		meanDdtc,
+		dtcUnit,
+		hasDtsReconstructed,
+		hasDtsSynthetic,
+		dtsMethodUsed: params.dtsMethodUsed ?? null,
+		dtsReconstructedCount,
+		dtsGoodHoleRmse,
+		dtsGoodHoleR2,
+		dtsGoodHoleCcc,
+		meanDdts,
+		dtsUnit,
+		vpVsInvalidAfterCount,
 		assertions,
 		passCount,
 		warnCount,
@@ -497,6 +850,7 @@ export interface BuildRhobReconQcPlotArgs {
 	depthUnit: DepthUnit;
 	viewMode: RhobReconQcViewMode;
 	impactTrack: RhobReconQcImpactTrack;
+	curveMode?: RhobReconQcCurveMode;
 	params: RhobReconQcParamsInput;
 	coreSamples?: RhobReconQcCoreSample[];
 }
@@ -506,8 +860,17 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	layout: any;
 	headerTracks: TrackHeaderSpec[];
 } {
-	const { curves, depthsMeters, indices, depthUnit, viewMode, impactTrack, params, coreSamples } =
-		args;
+	const {
+		curves,
+		depthsMeters,
+		indices,
+		depthUnit,
+		viewMode,
+		impactTrack,
+		curveMode = 'rhob',
+		params,
+		coreSamples
+	} = args;
 	const unitLbl = depthUnit === 'ft' ? 'ft' : 'm';
 	const rhobRawInfo = resolveRawRhob(curves, params);
 	if (!rhobRawInfo || indices.length === 0) {
@@ -518,6 +881,11 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	const rhobCorr = curves['RHOB_DEN_CORR'];
 	const rhobSyn = curves['RHOB_SYN'];
 	const denFlag = curves['DEN_CORR_FLAG'];
+	const nphiRawInfo = resolveRawNphi(curves, params);
+	const nphiRaw = nphiRawInfo?.values ?? [];
+	const nphiCorr = curves['NPHI_NEU_CORR'];
+	const nphiSyn = curves['NPHI_SYN'];
+	const neuFlag = curves['NEU_CORR_FLAG'];
 	const badhole =
 		curves['BADHOLE'] ?? curves['BAD_HOLE'] ?? curves['BAD_HOLE_FLAG'] ?? [];
 	const coal = curves['COAL_FLAG'] ?? curves['VCOAL'] ?? [];
@@ -526,7 +894,16 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	const dcali = curves['DCALI'];
 	const grInfo = firstCurve(curves, ['CGR', 'GR_ENV_CORR', 'GR', 'SGR', 'GAMMA']);
 	const dtcInfo = firstCurve(curves, ['DTC', 'DT', 'DTCO', 'AC']);
-	const nphiInfo = firstCurve(curves, ['NPHI_ENV_CORR', 'NPHI']);
+	const dtcRaw = dtcInfo?.values ?? [];
+	const dtcCorr = curves['DTC_CORR'];
+	const dtcSyn = curves['DTC_SYN'];
+	const dtcFlag = curves['DTC_CORR_FLAG'];
+	const dtsInfo = firstCurve(curves, ['DTS', 'DTSM', 'DT4S', 'DTSH']);
+	const dtsRaw = dtsInfo?.values ?? [];
+	const dtsCorr = curves['DTS_CORR'];
+	const dtsSyn = curves['DTS_SYN'];
+	const dtsFlag = curves['DTS_CORR_FLAG'];
+	const nphiInfo = nphiRawInfo ?? firstCurve(curves, ['NPHI_ENV_CORR', 'NPHI']);
 	const rhomCurve = curves['RHOM'];
 	const rhoFlCurve = curves['RHO_FL'];
 
@@ -541,11 +918,230 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	const isBhArr = indices.map((i) => isNum(badhole[i]) && badhole[i]! >= 0.5);
 	const isCoalArr = indices.map((i) => isNum(coal[i]) && coal[i]! >= 0.5);
 	const isReconArr = indices.map((i) => isNum(denFlag?.[i]) && denFlag![i]! >= 0.5);
+	const isNphiReconArr = indices.map((i) => isNum(neuFlag?.[i]) && neuFlag![i]! >= 0.5);
+	const isDtcReconArr = indices.map((i) => isNum(dtcFlag?.[i]) && dtcFlag![i]! >= 0.5);
+	const isDtsReconArr = indices.map((i) => isNum(dtsFlag?.[i]) && dtsFlag![i]! >= 0.5);
+	const hasNphiTrack = Boolean(
+		nphiRawInfo &&
+			((nphiCorr && nphiCorr.some((v) => isNum(v)) && isNphiReconArr.some(Boolean)) ||
+				(nphiSyn && nphiSyn.some((v) => isNum(v))))
+	);
+	const hasDtcTrack = Boolean(
+		dtcInfo &&
+			((dtcCorr && dtcCorr.some((v) => isNum(v)) && isDtcReconArr.some(Boolean)) ||
+				(dtcSyn && dtcSyn.some((v) => isNum(v))))
+	);
+	const hasDtsTrack = Boolean(
+		dtsInfo &&
+			((dtsCorr && dtsCorr.some((v) => isNum(v)) && isDtsReconArr.some(Boolean)) ||
+				(dtsSyn && dtsSyn.some((v) => isNum(v))))
+	);
+
+	// Resolve active curve descriptors for parity and residuals views
+	const activeCurveMode: RhobReconQcCurveMode =
+		curveMode === 'nphi' && hasNphiTrack
+			? 'nphi'
+			: curveMode === 'dtc' && hasDtcTrack
+				? 'dtc'
+				: curveMode === 'dts' && hasDtsTrack
+					? 'dts'
+					: 'rhob';
+	const dtcPosPlot = indices.map((i) => dtcRaw[i]).filter((v): v is number => isNum(v) && v > 0);
+	const dtcPlotScale = (percentile(dtcPosPlot, 50) ?? 0) > 220 ? 3.28084 : 1.0;
+	const dtsPosPlot = indices.map((i) => dtsRaw[i]).filter((v): v is number => isNum(v) && v > 0);
+	const dtsPlotScale = (percentile(dtsPosPlot, 50) ?? 0) > 450 ? 3.28084 : 1.0;
 
 	// -------------------------------------------------------------------------
-	// VIEW 2: GOOD-HOLE BLIND PARITY (RHOB_SYN vs Measured RHOB)
+	// VIEW 4: 2D NPHI–RHOB BADHOLE RECOVERY CROSSPLOT (Before → After Vectors)
+	// -------------------------------------------------------------------------
+	if (viewMode === 'xplot') {
+		const traces: any[] = [];
+		const ghN: number[] = [];
+		const ghR: number[] = [];
+		const ghGr: number[] = [];
+		const ghD: number[] = [];
+
+		const rawBhN: number[] = [];
+		const rawBhR: number[] = [];
+		const rawBhD: number[] = [];
+		const recBhN: number[] = [];
+		const recBhR: number[] = [];
+		const recBhD: number[] = [];
+		const vecX: Array<number | null> = [];
+		const vecY: Array<number | null> = [];
+
+		for (let k = 0; k < indices.length; k++) {
+			const idx = indices[k];
+			if (isCoalArr[k]) continue;
+			const rRaw = rhobRaw[idx];
+			const nRaw = nphiRaw[idx];
+			const d = depthsDisp[k];
+			if (!isNum(rRaw) || !isNum(nRaw)) continue;
+
+			if (isReconArr[k] || isNphiReconArr[k] || isBhArr[k]) {
+				const rRec = isReconArr[k] && isNum(rhobCorr?.[idx]) ? rhobCorr![idx]! : rRaw;
+				const nRec = isNphiReconArr[k] && isNum(nphiCorr?.[idx]) ? nphiCorr![idx]! : nRaw;
+				rawBhN.push(nRaw);
+				rawBhR.push(rRaw);
+				rawBhD.push(isNum(d) ? d : 0);
+				if (isReconArr[k] || isNphiReconArr[k]) {
+					recBhN.push(nRec);
+					recBhR.push(rRec);
+					recBhD.push(isNum(d) ? d : 0);
+					vecX.push(nRaw, nRec, null);
+					vecY.push(rRaw, rRec, null);
+				}
+			} else if (rRaw >= 1.65 && rRaw <= 3.05 && nRaw >= -0.05 && nRaw <= 0.65) {
+				ghN.push(nRaw);
+				ghR.push(rRaw);
+				const g = grInfo?.values[idx];
+				ghGr.push(isNum(g) ? g : 50);
+				ghD.push(isNum(d) ? d : 0);
+			}
+		}
+
+		// Matrix–Clay–Water reference triangle
+		const sandPt: [number, number] = params.drySandPoint ?? [-0.02, params.rhoMa];
+		const clayPt: [number, number] = params.dryClayPoint ?? [0.33, 2.7];
+		const flPt: [number, number] = params.fluidPoint ?? [1.0, params.rhoFl];
+		traces.push({
+			type: 'scatter',
+			mode: 'lines+markers+text',
+			name: 'Matrix–Clay–Water Triangle',
+			x: [sandPt[0], clayPt[0], flPt[0], sandPt[0]],
+			y: [sandPt[1], clayPt[1], flPt[1], sandPt[1]],
+			text: ['Matrix', 'Dry Clay', 'Water', ''],
+			textposition: 'top center',
+			textfont: { size: 9, color: '#334155' },
+			line: { color: '#475569', width: 1.25, dash: 'dash' },
+			marker: { size: 5, color: '#334155' },
+			hoverinfo: 'skip'
+		});
+
+		if (ghN.length > 0) {
+			traces.push({
+				type: 'scattergl',
+				mode: 'markers',
+				name: `Good-Hole Cloud (${ghN.length})`,
+				x: ghN,
+				y: ghR,
+				customdata: ghD,
+				marker: {
+					size: 4.5,
+					opacity: 0.45,
+					color: ghGr,
+					colorscale: 'Viridis',
+					cmin: 10,
+					cmax: 140,
+					colorbar: {
+						title: { text: grInfo?.name ?? 'GR', font: { size: 9 } },
+						thickness: 10,
+						len: 0.65,
+						tickfont: { size: 8.5 }
+					}
+				},
+				hovertemplate:
+					`Good Hole · Depth: %{customdata:.1f} ${unitLbl}<br>` +
+					`NPHI: %{x:.3f} v/v · RHOB: %{y:.3f} g/cc<extra></extra>`
+			});
+		}
+
+		if (vecX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'Badhole Recovery Vectors',
+				x: vecX,
+				y: vecY,
+				line: { color: 'rgba(217, 119, 6, 0.55)', width: 1.1 },
+				hoverinfo: 'skip'
+			});
+		}
+
+		if (rawBhN.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: `Raw Badhole (${rawBhN.length})`,
+				x: rawBhN,
+				y: rawBhR,
+				customdata: rawBhD,
+				marker: {
+					size: 6.5,
+					symbol: 'circle-open',
+					color: '#DC2626',
+					line: { color: '#DC2626', width: 1.6 }
+				},
+				hovertemplate:
+					`Raw Badhole · Depth: %{customdata:.1f} ${unitLbl}<br>` +
+					`NPHI: %{x:.3f} v/v · RHOB: %{y:.3f} g/cc<extra></extra>`
+			});
+		}
+
+		if (recBhN.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: `Reconstructed (${recBhN.length})`,
+				x: recBhN,
+				y: recBhR,
+				customdata: recBhD,
+				marker: {
+					size: 6.5,
+					symbol: 'diamond',
+					color: '#0284C7',
+					line: { color: '#0C4A6E', width: 0.9 }
+				},
+				hovertemplate:
+					`Reconstructed · Depth: %{customdata:.1f} ${unitLbl}<br>` +
+					`NPHI: %{x:.3f} v/v · RHOB: %{y:.3f} g/cc<extra></extra>`
+			});
+		}
+
+		return {
+			traces,
+			layout: {
+				margin: { l: 54, r: 62, t: 32, b: 46 },
+				paper_bgcolor: 'white',
+				plot_bgcolor: '#FAFAFA',
+				font: { family: 'Inter, system-ui, sans-serif', size: 10, color: '#1E293B' },
+				title: {
+					text: '2D NPHI–RHOB Badhole Recovery (Raw Washout → Reconstructed)',
+					font: { size: 11, color: '#0F172A' },
+					x: 0.02,
+					xanchor: 'left'
+				},
+				xaxis: {
+					title: { text: 'Neutron Porosity NPHI (v/v)', font: { size: 10 } },
+					range: [-0.08, 0.65],
+					gridcolor: '#E2E8F0',
+					zeroline: false
+				},
+				yaxis: {
+					title: { text: 'Bulk Density RHOB (g/cc)', font: { size: 10 } },
+					range: [2.98, 1.55],
+					gridcolor: '#E2E8F0',
+					zeroline: false
+				},
+				legend: {
+					orientation: 'h',
+					y: -0.17,
+					x: 0,
+					font: { size: 8.5 }
+				},
+				hovermode: 'closest'
+			},
+			headerTracks: []
+		};
+	}
+
+	// -------------------------------------------------------------------------
+	// VIEW 2: GOOD-HOLE BLIND PARITY (RHOB, NPHI, DTC, or DTS)
 	// -------------------------------------------------------------------------
 	if (viewMode === 'parity') {
+		const isNphiView = activeCurveMode === 'nphi';
+		const isDtcView = activeCurveMode === 'dtc';
+		const isDtsView = activeCurveMode === 'dts';
 		const traces: any[] = [];
 		const ghX: number[] = [];
 		const ghY: number[] = [];
@@ -556,34 +1152,131 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 		const bhY: number[] = [];
 		const bhDepth: number[] = [];
 
-		const ySource = rhobSyn && rhobSyn.some((v) => isNum(v)) ? rhobSyn : rhobCorr;
-		const yLabel =
-			rhobSyn && rhobSyn.some((v) => isNum(v)) ? 'RHOB_SYN (Synthetic)' : 'RHOB_DEN_CORR';
+		const rawArr = isNphiView
+			? nphiRaw
+			: isDtcView
+				? dtcRaw
+				: isDtsView
+					? dtsRaw
+					: rhobRaw;
+		const synArr = isNphiView
+			? nphiSyn
+			: isDtcView
+				? dtcSyn
+				: isDtsView
+					? dtsSyn
+					: rhobSyn;
+		const corrArr = isNphiView
+			? nphiCorr
+			: isDtcView
+				? dtcCorr
+				: isDtsView
+					? dtsCorr
+					: rhobCorr;
+		const reconMask = isNphiView
+			? isNphiReconArr
+			: isDtcView
+				? isDtcReconArr
+				: isDtsView
+					? isDtsReconArr
+					: isReconArr;
+		const rawName = isNphiView
+			? (nphiRawInfo?.name ?? 'NPHI')
+			: isDtcView
+				? (dtcInfo?.name ?? 'DTC')
+				: isDtsView
+					? (dtsInfo?.name ?? 'DTS')
+					: rhobRawInfo.name;
+		const unitStr = isNphiView
+			? 'v/v'
+			: isDtcView
+				? dtcPlotScale > 1.5
+					? 'us/m'
+					: 'us/ft'
+				: isDtsView
+					? dtsPlotScale > 1.5
+						? 'us/m'
+						: 'us/ft'
+					: 'g/cc';
+		const fmtDec = isDtcView || isDtsView ? '.1f' : '.3f';
+		const hasSyn = Boolean(synArr && synArr.some((v) => isNum(v)));
+		const ySource = hasSyn ? synArr : corrArr;
+		const yLabel = isNphiView
+			? hasSyn
+				? 'NPHI_SYN (Synthetic)'
+				: 'NPHI_NEU_CORR'
+			: isDtcView
+				? hasSyn
+					? 'DTC_SYN (Synthetic)'
+					: 'DTC_CORR'
+				: isDtsView
+					? hasSyn
+						? 'DTS_SYN (Synthetic)'
+						: 'DTS_CORR'
+					: hasSyn
+						? 'RHOB_SYN (Synthetic)'
+						: 'RHOB_DEN_CORR';
 
 		for (let k = 0; k < indices.length; k++) {
 			const idx = indices[k];
-			const rRaw = rhobRaw[idx];
-			const rPred = isReconArr[k] && isNum(rhobCorr?.[idx]) ? rhobCorr![idx]! : ySource?.[idx];
+			const vRaw = rawArr[idx];
+			const vPred = reconMask[k] && isNum(corrArr?.[idx]) ? corrArr![idx]! : ySource?.[idx];
 			const d = depthsDisp[k];
-			if (!isNum(rRaw) || !isNum(rPred)) continue;
+			if (!isNum(vRaw) || !isNum(vPred)) continue;
 			if (isCoalArr[k]) continue;
 
-			if (isBhArr[k] || isReconArr[k]) {
-				bhX.push(rRaw);
-				bhY.push(rPred);
+			const isValidGh = isNphiView
+				? vRaw >= -0.05 && vRaw <= 0.6
+				: isDtcView
+					? vRaw >= 35 * dtcPlotScale && vRaw <= 220 * dtcPlotScale
+					: isDtsView
+						? vRaw >= 65 * dtsPlotScale && vRaw <= 600 * dtsPlotScale
+						: vRaw >= 1.7 && vRaw <= 3.05;
+
+			if (isBhArr[k] || reconMask[k]) {
+				bhX.push(vRaw);
+				bhY.push(vPred);
 				bhDepth.push(isNum(d) ? d : 0);
-			} else if (rRaw >= 1.7 && rRaw <= 3.05) {
-				ghX.push(rRaw);
-				ghY.push(rPred);
+			} else if (isValidGh) {
+				ghX.push(vRaw);
+				ghY.push(vPred);
 				const g = grInfo?.values[idx];
 				ghColor.push(isNum(g) ? g : 50);
 				ghDepth.push(isNum(d) ? d : 0);
 			}
 		}
 
-		const lo = 1.65;
-		const hi = 2.98;
-		// 1:1 parity and ±0.05 / ±0.10 g/cc tolerance guides
+		const lo = isNphiView
+			? -0.05
+			: isDtcView
+				? 40 * dtcPlotScale
+				: isDtsView
+					? 70 * dtsPlotScale
+					: 1.65;
+		const hi = isNphiView
+			? 0.6
+			: isDtcView
+				? 180 * dtcPlotScale
+				: isDtsView
+					? 360 * dtsPlotScale
+					: 2.98;
+		const tol1 = isNphiView
+			? 0.03
+			: isDtcView
+				? 6 * dtcPlotScale
+				: isDtsView
+					? 12 * dtsPlotScale
+					: 0.05;
+		const tol2 = isNphiView
+			? 0.06
+			: isDtcView
+				? 12 * dtcPlotScale
+				: isDtsView
+					? 24 * dtsPlotScale
+					: 0.1;
+		const tolFmt = isDtcView || isDtsView ? tol1.toFixed(0) : tol1.toFixed(2);
+		const tol2Fmt = isDtcView || isDtsView ? tol2.toFixed(0) : tol2.toFixed(2);
+		// 1:1 parity and tight / warn tolerance guides
 		traces.push(
 			{
 				type: 'scatter',
@@ -597,18 +1290,18 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			{
 				type: 'scatter',
 				mode: 'lines',
-				name: '±0.05 g/cc',
+				name: `±${tolFmt} ${unitStr}`,
 				x: [lo, hi, null, lo, hi],
-				y: [lo + 0.05, hi + 0.05, null, lo - 0.05, hi - 0.05],
+				y: [lo + tol1, hi + tol1, null, lo - tol1, hi - tol1],
 				line: { color: '#059669', width: 1.0, dash: 'dot' },
 				hoverinfo: 'skip'
 			},
 			{
 				type: 'scatter',
 				mode: 'lines',
-				name: '±0.10 g/cc',
+				name: `±${tol2Fmt} ${unitStr}`,
 				x: [lo, hi, null, lo, hi],
-				y: [lo + 0.1, hi + 0.1, null, lo - 0.1, hi - 0.1],
+				y: [lo + tol2, hi + tol2, null, lo - tol2, hi - tol2],
 				line: { color: '#D97706', width: 0.9, dash: 'dot' },
 				hoverinfo: 'skip'
 			}
@@ -638,11 +1331,25 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				},
 				hovertemplate:
 					`Good Hole · Depth: %{customdata:.1f} ${unitLbl}<br>` +
-					`Measured RHOB: %{x:.3f} g/cc<br>${yLabel}: %{y:.3f} g/cc<extra></extra>`
+					`Measured ${rawName}: %{x:${fmtDec}} ${unitStr}<br>${yLabel}: %{y:${fmtDec}} ${unitStr}<extra></extra>`
 			});
 		}
 
 		if (bhX.length > 0) {
+			const bhFillColor = isNphiView
+				? 'rgba(2, 132, 199, 0.85)'
+				: isDtcView
+					? 'rgba(147, 51, 234, 0.85)'
+					: isDtsView
+						? 'rgba(13, 148, 136, 0.85)'
+						: 'rgba(220, 38, 38, 0.82)';
+			const bhLineColor = isNphiView
+				? '#0C4A6E'
+				: isDtcView
+					? '#581C87'
+					: isDtsView
+						? '#134E4A'
+						: '#7F1D1D';
 			traces.push({
 				type: 'scatter',
 				mode: 'markers',
@@ -653,12 +1360,12 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				marker: {
 					size: 6.5,
 					symbol: 'diamond',
-					color: 'rgba(220, 38, 38, 0.82)',
-					line: { color: '#7F1D1D', width: 0.8 }
+					color: bhFillColor,
+					line: { color: bhLineColor, width: 0.8 }
 				},
 				hovertemplate:
 					`Badhole · Depth: %{customdata:.1f} ${unitLbl}<br>` +
-					`Raw Washout RHOB: %{x:.3f} g/cc<br>Reconstructed RHOB: %{y:.3f} g/cc<extra></extra>`
+					`Raw ${rawName}: %{x:${fmtDec}} ${unitStr}<br>Reconstructed ${rawName}: %{y:${fmtDec}} ${unitStr}<extra></extra>`
 			});
 		}
 
@@ -670,20 +1377,20 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				plot_bgcolor: '#FAFAFA',
 				font: { family: 'Inter, system-ui, sans-serif', size: 10, color: '#1E293B' },
 				title: {
-					text: `Good-Hole Blind Parity (${yLabel} vs. Measured ${rhobRawInfo.name})`,
+					text: `Good-Hole Blind Parity (${yLabel} vs. Measured ${rawName})`,
 					font: { size: 11, color: '#0F172A' },
 					x: 0.02,
 					xanchor: 'left'
 				},
 				xaxis: {
-					title: { text: `Measured ${rhobRawInfo.name} (g/cc)`, font: { size: 10 } },
-					range: [1.65, 2.98],
+					title: { text: `Measured ${rawName} (${unitStr})`, font: { size: 10 } },
+					range: [lo, hi],
 					gridcolor: '#E2E8F0',
 					zeroline: false
 				},
 				yaxis: {
-					title: { text: `${yLabel} (g/cc)`, font: { size: 10 } },
-					range: [1.65, 2.98],
+					title: { text: `${yLabel} (${unitStr})`, font: { size: 10 } },
+					range: [lo, hi],
 					scaleanchor: 'x',
 					scaleratio: 1,
 					gridcolor: '#E2E8F0',
@@ -702,9 +1409,80 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	}
 
 	// -------------------------------------------------------------------------
-	// VIEW 3: RESIDUALS & WASHOUT SCALING
+	// VIEW 3: RESIDUALS & WASHOUT SCALING (RHOB, NPHI, DTC, or DTS)
 	// -------------------------------------------------------------------------
 	if (viewMode === 'residuals') {
+		const isNphiView = activeCurveMode === 'nphi';
+		const isDtcView = activeCurveMode === 'dtc';
+		const isDtsView = activeCurveMode === 'dts';
+		const rawArr = isNphiView
+			? nphiRaw
+			: isDtcView
+				? dtcRaw
+				: isDtsView
+					? dtsRaw
+					: rhobRaw;
+		const synArr = isNphiView
+			? nphiSyn
+			: isDtcView
+				? dtcSyn
+				: isDtsView
+					? dtsSyn
+					: rhobSyn;
+		const corrArr = isNphiView
+			? nphiCorr
+			: isDtcView
+				? dtcCorr
+				: isDtsView
+					? dtsCorr
+					: rhobCorr;
+		const reconMask = isNphiView
+			? isNphiReconArr
+			: isDtcView
+				? isDtcReconArr
+				: isDtsView
+					? isDtsReconArr
+					: isReconArr;
+		const unitStr = isNphiView
+			? 'v/v'
+			: isDtcView
+				? dtcPlotScale > 1.5
+					? 'us/m'
+					: 'us/ft'
+				: isDtsView
+					? dtsPlotScale > 1.5
+						? 'us/m'
+						: 'us/ft'
+					: 'g/cc';
+		const curveTag = isNphiView
+			? 'NPHI'
+			: isDtcView
+				? 'DTC'
+				: isDtsView
+					? 'DTS'
+					: 'RHOB';
+		const synTag = isNphiView
+			? 'NPHI_SYN'
+			: isDtcView
+				? 'DTC_SYN'
+				: isDtsView
+					? 'DTS_SYN'
+					: 'RHOB_SYN';
+		const corrTag = isNphiView
+			? 'NPHI_NEU_CORR'
+			: isDtcView
+				? 'DTC_CORR'
+				: isDtsView
+					? 'DTS_CORR'
+					: 'RHOB_DEN_CORR';
+		const tolGuide = isNphiView
+			? 0.03
+			: isDtcView
+				? 6 * dtcPlotScale
+				: isDtsView
+					? 12 * dtsPlotScale
+					: 0.05;
+
 		const traces: any[] = [];
 		const ghResDepth: Array<number | null> = [];
 		const ghResVal: Array<number | null> = [];
@@ -720,19 +1498,19 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 		for (let k = 0; k < indices.length; k++) {
 			const idx = indices[k];
 			const d = depthsDisp[k];
-			const rRaw = rhobRaw[idx];
-			const rSyn = rhobSyn?.[idx];
-			const rCorr = rhobCorr?.[idx];
-			if (!isNum(d) || !isNum(rRaw)) continue;
+			const vRaw = rawArr[idx];
+			const vSyn = synArr?.[idx];
+			const vCorr = corrArr?.[idx];
+			if (!isNum(d) || !isNum(vRaw)) continue;
 
-			if (!isBhArr[k] && !isCoalArr[k] && isNum(rSyn)) {
-				const res = rSyn - rRaw;
+			if (!isBhArr[k] && !isCoalArr[k] && isNum(vSyn)) {
+				const res = vSyn - vRaw;
 				ghResDepth.push(d);
 				ghResVal.push(res);
 				ghResFinite.push(res);
 			}
-			if (isReconArr[k] && isNum(rCorr)) {
-				const dr = rCorr - rRaw;
+			if (reconMask[k] && isNum(vCorr)) {
+				const dr = vCorr - vRaw;
 				bhDeltaDepth.push(d);
 				bhDeltaVal.push(dr);
 			}
@@ -743,35 +1521,35 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 					? cali![idx]! - bs![idx]!
 					: null;
 			if (dc !== null && !isCoalArr[k]) {
-				const dy = isReconArr[k] && isNum(rCorr) ? rCorr - rRaw : isNum(rSyn) ? rSyn - rRaw : null;
+				const dy = reconMask[k] && isNum(vCorr) ? vCorr - vRaw : isNum(vSyn) ? vSyn - vRaw : null;
 				if (dy !== null) {
 					dcaliX.push(dc);
 					dcaliY.push(dy);
 					dcaliDepth.push(d);
-					dcaliIsBh.push(isReconArr[k] ? 1 : 0);
+					dcaliIsBh.push(reconMask[k] ? 1 : 0);
 				}
 			}
 		}
 
-		// Left subplot: Residual & ΔRHOB vs Depth
+		// Left subplot: Residual & Δ Recovery vs Depth
 		if (ghResVal.length > 0) {
 			traces.push({
 				type: 'scattergl',
 				mode: 'markers',
-				name: 'Good-Hole Residual (RHOB_SYN − RHOB)',
+				name: `Good-Hole Residual (${synTag} − ${curveTag})`,
 				x: ghResVal,
 				y: ghResDepth,
 				xaxis: 'x1',
 				yaxis: 'y1',
 				marker: { size: 3.5, color: 'rgba(15, 118, 110, 0.55)' },
-				hovertemplate: `Depth: %{y:.1f} ${unitLbl}<br>Good-Hole Residual: %{x:+.3f} g/cc<extra></extra>`
+				hovertemplate: `Depth: %{y:.1f} ${unitLbl}<br>Good-Hole Residual: %{x:+.3f} ${unitStr}<extra></extra>`
 			});
 		}
 		if (bhDeltaVal.length > 0) {
 			traces.push({
 				type: 'scatter',
 				mode: 'markers',
-				name: 'Badhole Recovery (RHOB_DEN_CORR − RHOB)',
+				name: `Badhole Recovery (${corrTag} − ${curveTag})`,
 				x: bhDeltaVal,
 				y: bhDeltaDepth,
 				xaxis: 'x1',
@@ -779,10 +1557,10 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				marker: {
 					size: 6,
 					symbol: 'diamond',
-					color: '#D97706',
-					line: { color: '#78350F', width: 0.7 }
+					color: isNphiView ? '#0284C7' : '#D97706',
+					line: { color: isNphiView ? '#0C4A6E' : '#78350F', width: 0.7 }
 				},
-				hovertemplate: `Depth: %{y:.1f} ${unitLbl}<br>Badhole ΔRHOB: %{x:+.3f} g/cc<extra></extra>`
+				hovertemplate: `Depth: %{y:.1f} ${unitLbl}<br>Badhole Δ${curveTag}: %{x:+.3f} ${unitStr}<extra></extra>`
 			});
 		}
 
@@ -816,7 +1594,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 					xaxis: 'x2',
 					yaxis: 'y2',
 					marker: { size: 4, color: 'rgba(100, 116, 139, 0.45)' },
-					hovertemplate: `DCALI: %{x:+.2f} in<br>Residual: %{y:+.3f} g/cc<br>Depth: %{customdata:.1f} ${unitLbl}<extra></extra>`
+					hovertemplate: `DCALI: %{x:+.2f} in<br>Residual: %{y:+.3f} ${unitStr}<br>Depth: %{customdata:.1f} ${unitLbl}<extra></extra>`
 				});
 			}
 			if (bx.length > 0) {
@@ -832,10 +1610,10 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 					marker: {
 						size: 6,
 						symbol: 'diamond',
-						color: '#DC2626',
-						line: { color: '#7F1D1D', width: 0.7 }
+						color: isNphiView ? '#0284C7' : '#DC2626',
+						line: { color: isNphiView ? '#0C4A6E' : '#7F1D1D', width: 0.7 }
 					},
-					hovertemplate: `DCALI: %{x:+.2f} in<br>ΔRHOB Recovery: %{y:+.3f} g/cc<br>Depth: %{customdata:.1f} ${unitLbl}<extra></extra>`
+					hovertemplate: `DCALI: %{x:+.2f} in<br>Δ${curveTag} Recovery: %{y:+.3f} ${unitStr}<br>Depth: %{customdata:.1f} ${unitLbl}<extra></extra>`
 				});
 			}
 		} else if (ghResFinite.length > 0) {
@@ -847,7 +1625,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				yaxis: 'y2',
 				nbinsx: 24,
 				marker: { color: 'rgba(15, 118, 110, 0.65)', line: { color: '#0F766E', width: 0.6 } },
-				hovertemplate: 'Residual: %{x:+.3f} g/cc<br>Count: %{y}<extra></extra>'
+				hovertemplate: `Residual: %{x:+.3f} ${unitStr}<br>Count: %{y}<extra></extra>`
 			});
 		}
 
@@ -866,8 +1644,8 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				type: 'line',
 				xref: 'x1',
 				yref: 'y1',
-				x0: -0.05,
-				x1: -0.05,
+				x0: -tolGuide,
+				x1: -tolGuide,
 				y0: minD,
 				y1: maxD,
 				line: { color: '#059669', width: 0.9, dash: 'dot' }
@@ -876,8 +1654,8 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				type: 'line',
 				xref: 'x1',
 				yref: 'y1',
-				x0: 0.05,
-				x1: 0.05,
+				x0: tolGuide,
+				x1: tolGuide,
 				y0: minD,
 				y1: maxD,
 				line: { color: '#059669', width: 0.9, dash: 'dot' }
@@ -895,7 +1673,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				shapes,
 				xaxis: {
 					domain: [0, 0.52],
-					title: { text: 'Residual / ΔRHOB Recovery (g/cc)', font: { size: 9.5 } },
+					title: { text: `Residual / Δ${curveTag} Recovery (${unitStr})`, font: { size: 9.5 } },
 					gridcolor: '#E2E8F0',
 					fixedrange: true,
 					zeroline: false
@@ -910,7 +1688,9 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 					domain: [0.60, 1.0],
 					anchor: 'y2',
 					title: {
-						text: hasDcaliScatter ? 'Caliper Excess DCALI (in)' : 'Good-Hole Residual (g/cc)',
+						text: hasDcaliScatter
+							? 'Caliper Excess DCALI (in)'
+							: `Good-Hole Residual (${unitStr})`,
 						font: { size: 9.5 }
 					},
 					gridcolor: '#E2E8F0'
@@ -918,14 +1698,14 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				yaxis2: {
 					anchor: 'x2',
 					title: {
-						text: hasDcaliScatter ? 'ΔRHOB / Residual (g/cc)' : 'Sample Count',
+						text: hasDcaliScatter ? `Δ${curveTag} / Residual (${unitStr})` : 'Sample Count',
 						font: { size: 9.5 }
 					},
 					gridcolor: '#E2E8F0'
 				},
 				annotations: [
 					{
-						text: 'Depth Residual & Badhole Recovery',
+						text: `${curveTag} Depth Residual & Badhole Recovery`,
 						xref: 'paper',
 						yref: 'paper',
 						x: 0.26,
@@ -934,7 +1714,9 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 						font: { size: 10.5, color: '#0F172A' }
 					},
 					{
-						text: hasDcaliScatter ? 'Recovery vs. Hole Enlargement (DCALI)' : 'Good-Hole Residual Histogram',
+						text: hasDcaliScatter
+							? `Δ${curveTag} Recovery vs. Hole Enlargement (DCALI)`
+							: `${curveTag} Good-Hole Residual Histogram`,
 						xref: 'paper',
 						yref: 'paper',
 						x: 0.8,
@@ -1147,7 +1929,55 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 		});
 	}
 
-	// Track 4 (x4): Downstream Impact (PHIT Raw vs Reconstructed + Core CPORE, OR ΔRHOB)
+	// Track 4 (optional x4 when NPHI recon/synthetic exists): Neutron Porosity
+	const impactAxis = hasNphiTrack ? 'x5' : 'x4';
+	if (hasNphiTrack && nphiRawInfo) {
+		const rawNphiTrack = indices.map((i) => (isNum(nphiRaw[i]) ? nphiRaw[i]! : null));
+		traces.push({
+			type: 'scatter',
+			mode: 'lines',
+			name: `Raw ${nphiRawInfo.name}`,
+			x: rawNphiTrack,
+			y: depthsDisp,
+			xaxis: 'x4',
+			yaxis: 'y',
+			line: { color: '#1D4ED8', width: 1.25 },
+			hovertemplate: `Raw ${nphiRawInfo.name}: %{x:.3f} v/v<extra></extra>`
+		});
+		if (nphiSyn && nphiSyn.some((v) => isNum(v))) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'NPHI_SYN (QC)',
+				x: indices.map((i) => (isNum(nphiSyn[i]) ? nphiSyn[i]! : null)),
+				y: depthsDisp,
+				xaxis: 'x4',
+				yaxis: 'y',
+				line: { color: '#0D9488', width: 1.1, dash: 'dot' },
+				hovertemplate: `NPHI_SYN: %{x:.3f} v/v<extra></extra>`
+			});
+		}
+		if (nphiCorr && nphiCorr.some((v) => isNum(v))) {
+			const nphiOnlyBh = indices.map((i, k) =>
+				isNphiReconArr[k] && isNum(nphiCorr[i]) ? nphiCorr[i]! : null
+			);
+			traces.push({
+				type: 'scatter',
+				mode: 'lines+markers',
+				name: 'NPHI_NEU_CORR (Badhole)',
+				x: nphiOnlyBh,
+				y: depthsDisp,
+				xaxis: 'x4',
+				yaxis: 'y',
+				line: { color: '#0284C7', width: 2.0 },
+				marker: { size: 4, color: '#0284C7' },
+				connectgaps: false,
+				hovertemplate: `NPHI_NEU_CORR: %{x:.3f} v/v<extra></extra>`
+			});
+		}
+	}
+
+	// Impact Track (x4 when RHOB-only, x5 when NPHI track is shown): PHID + Core OR ΔRHOB
 	if (impactTrack === 'phit') {
 		const phidRawArr = indices.map((i) => {
 			const r = rhobRaw[i];
@@ -1162,7 +1992,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			name: 'PHID (Raw RHOB)',
 			x: phidRawArr,
 			y: depthsDisp,
-			xaxis: 'x4',
+			xaxis: impactAxis,
 			yaxis: 'y',
 			line: { color: '#94A3B8', width: 1.1, dash: 'dot' },
 			hovertemplate: `PHID Raw: %{x:.3f} v/v<extra></extra>`
@@ -1181,7 +2011,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				name: 'PHID (Reconstructed)',
 				x: phidRecArr,
 				y: depthsDisp,
-				xaxis: 'x4',
+				xaxis: impactAxis,
 				yaxis: 'y',
 				line: { color: '#0F766E', width: 1.45 },
 				hovertemplate: `PHID Reconstructed: %{x:.3f} v/v<extra></extra>`
@@ -1195,7 +2025,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				name: `Core CPORE (${corePts.length})`,
 				x: corePts.map((c) => c.poro),
 				y: corePts.map((c) => depthFromMeters(c.depthM, depthUnit)),
-				xaxis: 'x4',
+				xaxis: impactAxis,
 				yaxis: 'y',
 				marker: {
 					size: 6,
@@ -1226,7 +2056,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				name: 'Good-Hole Residual',
 				x: ghResTrack,
 				y: depthsDisp,
-				xaxis: 'x4',
+				xaxis: impactAxis,
 				yaxis: 'y',
 				line: { color: 'rgba(15, 118, 110, 0.7)', width: 1.0 },
 				hovertemplate: `Residual (Syn − Raw): %{x:+.3f} g/cc<extra></extra>`
@@ -1239,7 +2069,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 				name: 'Badhole ΔRHOB',
 				x: bhDeltaTrack,
 				y: depthsDisp,
-				xaxis: 'x4',
+				xaxis: impactAxis,
 				yaxis: 'y',
 				line: { color: '#D97706', width: 1.6 },
 				marker: { size: 4, color: '#D97706' },
@@ -1249,7 +2079,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 		}
 		shapes.push({
 			type: 'line',
-			xref: 'x4',
+			xref: impactAxis,
 			yref: 'y',
 			x0: 0,
 			x1: 0,
@@ -1266,6 +2096,8 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	const hasBs = hasCali && bsVals.some((v) => v !== null);
 	const hasRhobSyn = Boolean(rhobSyn && rhobSyn.some((v) => isNum(v)));
 	const hasRhobCorr = Boolean(rhobCorr && rhobCorr.some((v) => isNum(v)));
+	const hasNphiSyn = Boolean(nphiSyn && nphiSyn.some((v) => isNum(v)));
+	const hasNphiCorr = Boolean(nphiCorr && nphiCorr.some((v) => isNum(v)) && isNphiReconArr.some(Boolean));
 	const corePtsCount =
 		impactTrack === 'phit'
 			? extractCorePoints(coreSamples, curves, depthsMeters, indices).length
@@ -1350,6 +2182,41 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			: [])
 	];
 
+	const trackNphiItems: TrackHeaderItem[] = nphiRawInfo
+		? [
+				{
+					traceName: `Raw ${nphiRawInfo.name}`,
+					label: 'Raw',
+					title: `Raw ${nphiRawInfo.name} (v/v)`,
+					color: '#1D4ED8',
+					kind: 'solid'
+				},
+				...(hasNphiSyn
+					? [
+							{
+								traceName: 'NPHI_SYN (QC)',
+								label: 'SYN',
+								title: 'Continuous synthetic NPHI_SYN for good-hole blind QC',
+								color: '#0D9488',
+								kind: 'dotted' as const
+							}
+						]
+					: []),
+				...(hasNphiCorr
+					? [
+							{
+								traceName: 'NPHI_NEU_CORR (Badhole)',
+								label: 'Recon',
+								title: 'Badhole-reconstructed NPHI_NEU_CORR',
+								color: '#0284C7',
+								kind: 'solid' as const,
+								emphasized: true
+							}
+						]
+					: [])
+			]
+		: [];
+
 	const track4Items: TrackHeaderItem[] =
 		impactTrack === 'phit'
 			? [
@@ -1421,13 +2288,19 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			)
 		: 6;
 
+	const dom1: [number, number] = hasNphiTrack ? [0.0, 0.16] : [0.0, 0.21];
+	const dom2: [number, number] = hasNphiTrack ? [0.185, 0.365] : [0.24, 0.46];
+	const dom3: [number, number] = hasNphiTrack ? [0.39, 0.59] : [0.49, 0.74];
+	const dom4Nphi: [number, number] = [0.615, 0.805];
+	const domImpact: [number, number] = hasNphiTrack ? [0.83, 1.0] : [0.77, 1.0];
+
 	const headerTracks: TrackHeaderSpec[] = [
 		{
 			key: 'borehole',
 			title: hasCali ? 'Borehole (in)' : hasDcaliOnly ? 'DCALI (in)' : 'Badhole',
 			leftLabel: hasCali ? '6' : hasDcaliOnly ? '-1' : '0',
 			rightLabel: hasCali ? String(caliMax) : hasDcaliOnly ? String(dcaliMax) : '1',
-			domain: [0.0, 0.21],
+			domain: dom1,
 			items: track1Items
 		},
 		{
@@ -1439,7 +2312,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			secondaryRightLabel: dtcInfo ? '40' : nphiInfo ? '-0.15' : undefined,
 			secondaryReversed: Boolean(dtcInfo || nphiInfo),
 			secondaryColor: dtcInfo ? '#7C3AED' : nphiInfo ? '#2563EB' : undefined,
-			domain: [0.24, 0.46],
+			domain: dom2,
 			items: track2Items
 		},
 		{
@@ -1447,16 +2320,29 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			title: 'Bulk Density (g/cc)',
 			leftLabel: '1.85',
 			rightLabel: '2.95',
-			domain: [0.49, 0.74],
+			domain: dom3,
 			items: track3Items
 		},
+		...(hasNphiTrack
+			? [
+					{
+						key: 'nphi',
+						title: 'Neutron (v/v)',
+						leftLabel: '0.45',
+						rightLabel: '-0.15',
+						reversed: true,
+						domain: dom4Nphi,
+						items: trackNphiItems
+					}
+				]
+			: []),
 		{
 			key: 'impact',
 			title: impactTrack === 'phit' ? 'PHID (v/v) + Core' : 'Residual / ΔRHOB',
 			leftLabel: impactTrack === 'phit' ? '0.45' : '-0.25',
 			rightLabel: impactTrack === 'phit' ? '0' : '+0.85',
 			reversed: impactTrack === 'phit',
-			domain: [0.77, 1.0],
+			domain: domImpact,
 			items: track4Items
 		}
 	];
@@ -1472,6 +2358,27 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 		fixedrange: true,
 		tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
 	};
+
+	const extraAxes: Record<string, any> = hasNphiTrack
+		? {
+				xaxis4: {
+					...baseTrackXAxis,
+					domain: dom4Nphi,
+					range: [0.45, -0.15]
+				},
+				xaxis5: {
+					...baseTrackXAxis,
+					domain: domImpact,
+					range: impactTrack === 'phit' ? [0.45, 0.0] : [-0.25, 0.85]
+				}
+			}
+		: {
+				xaxis4: {
+					...baseTrackXAxis,
+					domain: domImpact,
+					range: impactTrack === 'phit' ? [0.45, 0.0] : [-0.25, 0.85]
+				}
+			};
 
 	return {
 		traces,
@@ -1496,24 +2403,20 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			},
 			xaxis: {
 				...baseTrackXAxis,
-				domain: [0.0, 0.21],
+				domain: dom1,
 				range: hasCali ? [6, caliMax] : hasDcaliOnly ? [-1, dcaliMax] : [0, 1]
 			},
 			xaxis2: {
 				...baseTrackXAxis,
-				domain: [0.24, 0.46],
+				domain: dom2,
 				range: [0, 150]
 			},
 			xaxis3: {
 				...baseTrackXAxis,
-				domain: [0.49, 0.74],
+				domain: dom3,
 				range: [1.85, 2.95]
 			},
-			xaxis4: {
-				...baseTrackXAxis,
-				domain: [0.77, 1.0],
-				range: impactTrack === 'phit' ? [0.45, 0.0] : [-0.25, 0.85]
-			},
+			...extraAxes,
 			hovermode: 'y unified'
 		}
 	};

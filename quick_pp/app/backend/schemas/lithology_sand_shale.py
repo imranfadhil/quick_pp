@@ -1,6 +1,7 @@
 """
 Schemas for binary sand-shale lithology input.
 """
+
 from typing import List, Optional, Tuple
 
 from pydantic import BaseModel, Field

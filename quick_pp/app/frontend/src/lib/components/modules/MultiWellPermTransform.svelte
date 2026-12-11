@@ -23,6 +23,12 @@
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtNum } from '$lib/utils/formatters';
 	import {
+		computeAgreementStats,
+		gradeR2Parity,
+		metricCardToneClass,
+		metricToneClass
+	} from '$lib/utils/coreParityMetrics';
+	import {
 		evalPermTransformEquation,
 		formatPermFormulaBadge,
 		getFitExtraCoeffs,
@@ -61,7 +67,13 @@
 		extraPreds: readonly PermTransformExtraPredictor[] = [],
 		extraCoeffs: Record<string, number> = {},
 		extraSeries: Partial<Record<PermTransformExtraPredictor, (number | null)[]>> = {}
-	): { r2: number | null; r2_adj: number | null; rmse: number | null; count: number } {
+	): {
+		r2: number | null;
+		r2_adj: number | null;
+		ccc: number | null;
+		rmse: number | null;
+		count: number;
+	} {
 		const logTrue: number[] = [];
 		const logPred: number[] = [];
 		for (let i = 0; i < phitVals.length; i++) {
@@ -99,7 +111,7 @@
 		}
 		const count = logTrue.length;
 		if (count < 2) {
-			return { r2: null, r2_adj: null, rmse: null, count };
+			return { r2: null, r2_adj: null, ccc: null, rmse: null, count };
 		}
 		const meanTrue = logTrue.reduce((acc, v) => acc + v, 0) / count;
 		let ssRes = 0;
@@ -115,8 +127,96 @@
 			count > nPred + 1 && ssTot > 1e-12
 				? Number((1.0 - (1.0 - r2Raw) * ((count - 1) / (count - nPred - 1))).toFixed(4))
 				: r2;
+		const ag = computeAgreementStats(logTrue, logPred);
 		const rmse = Number(Math.sqrt(ssRes / count).toFixed(4));
-		return { r2, r2_adj, rmse, count };
+		return { r2, r2_adj, ccc: ag.ccc, rmse, count };
+	}
+
+	function syncActiveWellPermCurves(
+		wnArr: string[],
+		dArr: number[],
+		ptArr: (number | null)[],
+		p10Arr?: (number | null)[] | null,
+		p50Arr?: (number | null)[] | null,
+		p90Arr?: (number | null)[] | null
+	) {
+		const activeWell = workbench.wellId;
+		if (!activeWell) return;
+		const isWellRequested =
+			projectData.selectedWellNames.length === 0 ||
+			projectData.selectedWellNames.length >= projectData.wells.length ||
+			projectData.selectedWellNames.includes(activeWell);
+
+		const idxByDepthKey = new Map<number, number>();
+		const wDepths: number[] = [];
+		const wPt: (number | null)[] = [];
+		const wP10: (number | null)[] = [];
+		const wP50: (number | null)[] = [];
+		const wP90: (number | null)[] = [];
+		const hasCloud = Boolean(p10Arr && p50Arr && p90Arr);
+
+		for (let i = 0; i < wnArr.length; i++) {
+			if (wnArr[i] !== activeWell) continue;
+			const dVal = Number(dArr[i]);
+			if (Number.isFinite(dVal)) {
+				idxByDepthKey.set(Math.round(dVal * 10000), i);
+			}
+			wDepths.push(dArr[i]);
+			wPt.push(ptArr[i] ?? null);
+			if (hasCloud) {
+				wP10.push(p10Arr?.[i] ?? null);
+				wP50.push(p50Arr?.[i] ?? null);
+				wP90.push(p90Arr?.[i] ?? null);
+			}
+		}
+
+		if (!isWellRequested && wDepths.length === 0) return;
+
+		const baseDept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		if (baseDept.length > 0) {
+			const fullDepths: (number | null)[] = [];
+			const fullPt: (number | null)[] = [];
+			const fullP10: (number | null)[] = [];
+			const fullP50: (number | null)[] = [];
+			const fullP90: (number | null)[] = [];
+			for (let i = 0; i < baseDept.length; i++) {
+				const d = baseDept[i];
+				fullDepths.push(Number.isFinite(d) ? d : null);
+				const hitIdx = Number.isFinite(d)
+					? idxByDepthKey.get(Math.round(Number(d) * 10000))
+					: undefined;
+				fullPt.push(hitIdx !== undefined ? (ptArr[hitIdx] ?? null) : null);
+				if (hasCloud) {
+					fullP10.push(hitIdx !== undefined ? (p10Arr?.[hitIdx] ?? null) : null);
+					fullP50.push(hitIdx !== undefined ? (p50Arr?.[hitIdx] ?? null) : null);
+					fullP90.push(hitIdx !== undefined ? (p90Arr?.[hitIdx] ?? null) : null);
+				}
+			}
+			const merged: Record<string, (number | null)[]> = {
+				DEPTH: fullDepths,
+				PERM_TRANS: fullPt
+			};
+			if (hasCloud) {
+				merged.PERM_CLOUD_P10 = fullP10;
+				merged.PERM_CLOUD_P50 = fullP50;
+				merged.PERM_CLOUD_P90 = fullP90;
+			}
+			wellData.mergeComputedCurves(merged);
+			return;
+		}
+
+		if (wDepths.length > 0) {
+			const merged: Record<string, (number | null)[]> = {
+				DEPTH: wDepths,
+				PERM_TRANS: wPt
+			};
+			if (hasCloud && wP50.length === wDepths.length) {
+				merged.PERM_CLOUD_P10 = wP10;
+				merged.PERM_CLOUD_P50 = wP50;
+				merged.PERM_CLOUD_P90 = wP90;
+			}
+			wellData.mergeComputedCurves(merged);
+		}
 	}
 
 	function recomputeR2AndActiveWellPreview(
@@ -203,6 +303,7 @@
 				extra_coeffs: isMultivariate ? { ...nextExtraCoeffs } : undefined,
 				r2: stats.r2 ?? res.global_fit?.r2 ?? null,
 				r2_adj: stats.r2_adj ?? res.global_fit?.r2_adj ?? null,
+				ccc: stats.ccc ?? res.global_fit?.ccc ?? null,
 				rmse: stats.rmse ?? res.global_fit?.rmse ?? null,
 				count: stats.count || (res.global_fit?.count ?? 0),
 				physical_warning: physWarn
@@ -264,6 +365,7 @@
 					extra_coeffs: isMultivariate ? { ...nextExtraCoeffs } : undefined,
 					r2: stats.r2 ?? nextFits[targetKey]?.r2 ?? null,
 					r2_adj: stats.r2_adj ?? nextFits[targetKey]?.r2_adj ?? null,
+					ccc: stats.ccc ?? nextFits[targetKey]?.ccc ?? null,
 					rmse: stats.rmse ?? nextFits[targetKey]?.rmse ?? null,
 					count: stats.count || (nextFits[targetKey]?.count ?? 0),
 					physical_warning: physWarn
@@ -280,9 +382,19 @@
 			const r = res.rock_flags[idx];
 			if (r === 0) return null;
 			if (p === null || p === undefined || !Number.isFinite(p) || p <= 0) return null;
+			const vshVal = logVshArr[idx] ?? null;
+			if (
+				projectData.drtIncludeNonReservoir &&
+				(p < projectData.drtNonResPhitCutoff ||
+					(typeof vshVal === 'number' &&
+						Number.isFinite(vshVal) &&
+						vshVal > projectData.drtNonResVshCutoff))
+			) {
+				return null;
+			}
 			const rowExtra = isMultivariate
 				? {
-						VSHALE: logVshArr[idx] ?? null,
+						VSHALE: vshVal,
 						SWIRR: logSwirrArr[idx] ?? null,
 						DT: logDtArr[idx] ?? null
 					}
@@ -334,22 +446,9 @@
 		};
 		projectData.markMultiWellComputed('perm-transform');
 
-		// Also update active well PERM_TRANS curve on Track 5 in real time
-		if (workbench.wellId && res.well_names) {
-			const wDepths: number[] = [];
-			const wPt: (number | null)[] = [];
-			for (let i = 0; i < res.well_names.length; i++) {
-				if (res.well_names[i] === workbench.wellId) {
-					wDepths.push(res.depths[i]);
-					wPt.push(nextPermPred[i] ?? null);
-				}
-			}
-			if (wDepths.length > 0) {
-				wellData.mergeComputedCurves({
-					DEPTH: wDepths,
-					PERM_TRANS: wPt
-				});
-			}
+		// Also update active well PERM_TRANS curve on Track 6 in real time across the full depth grid
+		if (res.well_names) {
+			syncActiveWellPermCurves(res.well_names, res.depths, nextPermPred);
 		}
 	}
 
@@ -700,25 +799,22 @@
 								: (rtRes.rock_flags?.[i] ?? rtRes.rock_flags_ml?.[i]);
 						if (typeof rfV === 'number' && Number.isFinite(rfV) && rfV >= 0) {
 							rtLookup.set(
-								`${rtRes.well_names[i]}__${Math.round(Number(rtRes.depths[i]) * 100)}`,
+								`${rtRes.well_names[i]}__${Math.round(Number(rtRes.depths[i]) * 10000)}`,
 								Math.round(rfV)
 							);
 						}
 					}
 				}
-				if (
-					!useCutoffOnly &&
-					Array.isArray(rtRes.log_well_names) &&
-					Array.isArray(rtRes.log_depths)
-				) {
+				if (Array.isArray(rtRes.log_well_names) && Array.isArray(rtRes.log_depths)) {
 					for (let i = 0; i < rtRes.log_well_names.length; i++) {
-						const rfV =
-							projectData.drtPropagationMode === 'full_ml'
+						const rfV = useCutoffOnly
+							? (rtRes.log_rock_flags_cutoff?.[i] ?? rtRes.log_rock_flags?.[i])
+							: projectData.drtPropagationMode === 'full_ml'
 								? (rtRes.log_rock_flags_ml?.[i] ?? rtRes.log_rock_flags?.[i])
 								: (rtRes.log_rock_flags?.[i] ?? rtRes.log_rock_flags_ml?.[i]);
 						if (typeof rfV === 'number' && Number.isFinite(rfV) && rfV >= 0) {
 							rtLookup.set(
-								`${rtRes.log_well_names[i]}__${Math.round(Number(rtRes.log_depths[i]) * 100)}`,
+								`${rtRes.log_well_names[i]}__${Math.round(Number(rtRes.log_depths[i]) * 10000)}`,
 								Math.round(rfV)
 							);
 						}
@@ -726,18 +822,42 @@
 				}
 				if (rtLookup.size > 0) {
 					for (let i = 0; i < wnArr.length; i++) {
+						const prevRf = rfArr[i];
 						const hit = rtLookup.get(
-							`${wnArr[i]}__${Math.round(Number(dArr[i]) * 100)}`
+							`${wnArr[i]}__${Math.round(Number(dArr[i]) * 10000)}`
 						);
+						// Never let stale in-memory rockTypingResult undo a backend non-reservoir (DRT 0) gate
 						if (hit !== undefined) {
-							rfArr[i] = hit;
+							if (hit === 0) {
+								rfArr[i] = 0;
+							} else if (!(projectData.drtIncludeNonReservoir && prevRf === 0)) {
+								rfArr[i] = hit;
+							}
 						}
 						const r = rfArr[i];
 						if (r === 0) {
 							ptArr[i] = null;
 							continue;
 						}
+						// Only recompute prediction if the in-memory rock flag actually changed this row's class
+						if (r === prevRf) {
+							continue;
+						}
 						const p = logPhitArr[i];
+						const vshVal = logVshArr[i] ?? null;
+						if (
+							projectData.drtIncludeNonReservoir &&
+							typeof p === 'number' &&
+							Number.isFinite(p) &&
+							(p < projectData.drtNonResPhitCutoff ||
+								(typeof vshVal === 'number' &&
+									Number.isFinite(vshVal) &&
+									vshVal > projectData.drtNonResVshCutoff))
+						) {
+							rfArr[i] = 0;
+							ptArr[i] = null;
+							continue;
+						}
 						const f =
 							activeScope === 'global'
 								? (globalFit ?? Object.values(fitsMap)[0])
@@ -752,15 +872,11 @@
 								p <= projectData.drtNonResPhitCutoff
 							) {
 								ptArr[i] = null;
-							} else if (
-								hit !== undefined ||
-								ptArr[i] === null ||
-								ptArr[i] === undefined
-							) {
+							} else {
 								const rowExtra =
 									activeExtraPreds.length > 0
 										? {
-												VSHALE: logVshArr[i] ?? null,
+												VSHALE: vshVal,
 												SWIRR: logSwirrArr[i] ?? null,
 												DT: logDtArr[i] ?? null
 											}
@@ -779,6 +895,8 @@
 										? Number(kPred.toFixed(6))
 										: null;
 							}
+						} else {
+							ptArr[i] = null;
 						}
 					}
 				}
@@ -831,36 +949,7 @@
 			};
 			projectData.markMultiWellComputed('perm-transform');
 
-			if (workbench.wellId && wnArr.length > 0) {
-				const wDepths: number[] = [];
-				const wPt: (number | null)[] = [];
-				const wP10: (number | null)[] = [];
-				const wP50: (number | null)[] = [];
-				const wP90: (number | null)[] = [];
-				for (let i = 0; i < wnArr.length; i++) {
-					if (wnArr[i] === workbench.wellId) {
-						wDepths.push(dArr[i]);
-						wPt.push(ptArr[i] ?? null);
-						if (p10Arr && p50Arr && p90Arr) {
-							wP10.push(p10Arr[i] ?? null);
-							wP50.push(p50Arr[i] ?? null);
-							wP90.push(p90Arr[i] ?? null);
-						}
-					}
-				}
-				if (wDepths.length > 0) {
-					const merged: Record<string, (number | null)[]> = {
-						DEPTH: wDepths,
-						PERM_TRANS: wPt
-					};
-					if (wP50.length === wDepths.length) {
-						merged.PERM_CLOUD_P10 = wP10;
-						merged.PERM_CLOUD_P50 = wP50;
-						merged.PERM_CLOUD_P90 = wP90;
-					}
-					wellData.mergeComputedCurves(merged);
-				}
-			}
+			syncActiveWellPermCurves(wnArr, dArr, ptArr, p10Arr, p50Arr, p90Arr);
 		} catch (e: any) {
 			projectData.error = e?.message || 'Perm transform error';
 		} finally {
@@ -1365,26 +1454,16 @@
 					</div>
 					<div class="mt-1.5 flex items-center justify-between gap-2 text-[9.5px]">
 						<span class="text-[var(--text-secondary)]">
-							Estimated Log Porosity Curve:
+							Estimated Log Porosity Curve (Project SSOT):
 						</span>
-						<div
-							class="flex shrink-0 items-center overflow-hidden rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
-							title="Select estimated log porosity curve used for log/multivariate fitting and continuous PERM_TRANS generation (PHIE default; PHIT toggleable)"
+						<span
+							class="mono-num rounded-xs border border-[var(--accent-primary)]/30 bg-blue-50/70 px-1.5 py-0.5 font-semibold text-[var(--accent-primary)]"
+							title="Controlled globally from the Top Bar Basis Contract toggle"
 						>
-							{#each [['PHIE', `Effective porosity (${projectData.wellsWithPhiePhiK.length} wells)`], ['PHIT', `Total porosity (${projectData.wellsWithPhitPhiK.length} wells)`]] as [cKey, cTip]}
-								<button
-									type="button"
-									title={cTip}
-									onclick={() => selectPermLogPoroCurve(cKey as LogPoroCurve)}
-									class="h-5 px-2 font-mono text-[9.5px] font-semibold transition-colors {projectData.permTransformLogPoroCurve ===
-									cKey
-										? 'bg-emerald-600 text-white'
-										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
-								>
-									{cKey}
-								</button>
-							{/each}
-						</div>
+							{projectData.permTransformLogPoroCurve} ({projectData.permTransformLogPoroCurve === 'PHIT'
+								? `${projectData.wellsWithPhitPhiK.length} wells`
+								: `${projectData.wellsWithPhiePhiK.length} wells`})
+						</span>
 					</div>
 					<div class="mt-1 text-[9px] leading-snug text-[var(--text-secondary)]">
 						{#if isCloudSelected}
@@ -1611,8 +1690,11 @@
 											? `${fmtNum(cloudQc.p10_p90_coverage * 100, 1)}%`
 											: '—'}
 										{#if cloudQc.r2_p50 != null}
-											<span class="ml-1 text-[8.5px] font-normal text-[var(--text-muted)]">
-												· P50 R² {fmtNum(cloudQc.r2_p50, 2)}
+											<span
+												class="ml-1 text-[8.5px] font-normal {metricToneClass(gradeR2Parity(cloudQc.r2_p50))}"
+												title="P50 median 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot in log₁₀(K); can be < 0 on skewed or narrow-variance rock types)."
+											>
+												· P50 R²₁:₁ {fmtNum(cloudQc.r2_p50, 2)}
 											</span>
 										{/if}
 									</div>
@@ -1671,8 +1753,11 @@
 									<th class="px-1 text-right font-semibold" title="P50 median RMSE in log10(K)">
 										P50 RMSE
 									</th>
-									<th class="px-1 text-right font-semibold" title="P50 median R² in log10(K)">
-										P50 R²
+									<th
+										class="px-1 text-right font-semibold"
+										title="P50 median 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot in log₁₀(K); can be < 0 on skewed or narrow-variance rock types)"
+									>
+										P50 R²₁:₁
 									</th>
 									<th class="px-1 text-right font-semibold">N</th>
 								</tr>
@@ -1711,7 +1796,10 @@
 										<td class="mono-num px-1 text-right text-[10px]">
 											{fit.rmse != null ? fmtNum(fit.rmse, 3) : '—'}
 										</td>
-										<td class="mono-num px-1 text-right text-[10px] font-semibold text-violet-700">
+										<td
+											class="mono-num px-1 text-right text-[10px] font-semibold {metricCardToneClass(gradeR2Parity(fit.r2))}"
+											title="P50 median 1:1 R² (Nash-Sutcliffe = 1 − SS_res/SS_tot in log₁₀(K); < 0 means median residual variance exceeds sample variance)."
+										>
 											{fit.r2 != null ? fmtNum(fit.r2, 3) : '—'}
 										</td>
 										<td class="mono-num px-1 text-right text-[10px]">
@@ -1758,10 +1846,10 @@
 								<th
 									class="px-1 text-right font-semibold"
 									title={isMultiRes
-										? 'Coefficient of determination in log10(K) space (hover value for Adjusted R²)'
-										: 'Coefficient of determination in log10(K) space'}
+										? '1 − SS_res/SS_tot in log₁₀(K): OLS R² for auto-fits, or Nash-Sutcliffe Efficiency when manually edited/copied (< 0 if offset exceeds sample variance). Hover value for Adjusted R².'
+										: '1 − SS_res/SS_tot in log₁₀(K): OLS R² for auto-fits, or Nash-Sutcliffe Efficiency when manually edited/copied (< 0 if offset exceeds sample variance).'}
 								>
-									R²
+									{projectData.permTransformManualEdits ? 'R²₁:₁' : 'R²'}
 								</th>
 								<th class="px-1 text-right font-semibold">N</th>
 								{#if !isGlobalFit}
@@ -1852,10 +1940,12 @@
 											: '—'}
 									</td>
 									<td
-										class="mono-num px-1 text-right text-[10.5px] font-semibold text-[var(--status-ok)]"
+										class="mono-num px-1 text-right text-[10.5px] font-semibold {fit.count && fit.count > 0 ? metricCardToneClass(gradeR2Parity(fit.r2)) : 'text-[var(--text-muted)]'}"
 										title={fit.r2_adj != null
-											? `R² = ${fmtNum(fit.r2, 4)} · Adjusted R² = ${fmtNum(fit.r2_adj, 4)}`
-											: undefined}
+											? `R² = ${fmtNum(fit.r2, 4)} · Adjusted R² = ${fmtNum(fit.r2_adj, 4)}${fit.ccc != null ? ` · CCC = ${fmtNum(fit.ccc, 3)}` : ''}${projectData.permTransformManualEdits ? ' (manual edit: Nash-Sutcliffe 1 − SS_res/SS_tot; < 0 means worse than sample mean)' : ''}`
+											: projectData.permTransformManualEdits
+												? `Manual edit 1:1 R² (NSE) = ${fmtNum(fit.r2, 4)}${fit.ccc != null ? ` · CCC = ${fmtNum(fit.ccc, 3)}` : ''} (< 0 means worse than predicting the sample mean)`
+												: undefined}
 									>
 										{fit.r2 != null && fit.count && fit.count > 0
 											? fmtNum(fit.r2, 3)

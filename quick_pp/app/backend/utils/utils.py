@@ -65,4 +65,3 @@ def natural_sort_key(s: Any) -> list:
         int(part) if part.isdigit() else part.lower()
         for part in re.split(r"(\d+)", str(s or ""))
     ]
-

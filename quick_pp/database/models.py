@@ -93,6 +93,13 @@ class Project(Base):
         passive_deletes=True,
     )
 
+    fluid_systems: Mapped[List["FluidSystem"]] = relationship(
+        "FluidSystem",
+        back_populates="project",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
     def __repr__(self):
         return f"<Project(project_id={self.project_id}, name='{self.name}')>"
 
@@ -213,6 +220,8 @@ class FormationTop(Base):
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     depth: Mapped[float] = mapped_column(REAL, nullable=False)
+    fault_block: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    pressure_system: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
 
     well: Mapped["Well"] = relationship("Well", back_populates="formation_tops")
 
@@ -221,7 +230,45 @@ class FormationTop(Base):
     )
 
     def __repr__(self):
-        return f"<FormationTop(top_id={self.top_id}, well_id={self.well_id}, name='{self.name}', depth={self.depth})>"
+        return (
+            f"<FormationTop(top_id={self.top_id}, well_id={self.well_id}, "
+            f"name='{self.name}', depth={self.depth}, "
+            f"fault_block='{self.fault_block}', pressure_system='{self.pressure_system}')>"
+        )
+
+
+class FluidSystem(Base):
+    """Project-level fluid properties for one pressure system (joined to
+    ``formation_tops.pressure_system`` by name). All property fields are optional;
+    blank means "use defaults"."""
+
+    __tablename__ = "fluid_systems"
+
+    fluid_system_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    formation_water_salinity_ppm: Mapped[Optional[float]] = mapped_column(
+        REAL, nullable=True
+    )
+    oil_api: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    gor_scf_stb: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    gas_sg: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+
+    project: Mapped["Project"] = relationship("Project", back_populates="fluid_systems")
+
+    __table_args__ = (
+        UniqueConstraint("project_id", "name", name="uq_project_id_fluid_system_name"),
+    )
+
+    def __repr__(self):
+        return (
+            f"<FluidSystem(id={self.fluid_system_id}, project_id={self.project_id}, "
+            f"name='{self.name}')>"
+        )
 
 
 class FluidContact(Base):
@@ -290,6 +337,9 @@ class PressureTest(Base):
         String(20), default="VALID", nullable=True
     )  # VALID | TIGHT | SUPERCHARGED | LOST_SEAL | EXCLUDED
     zone: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    # QC provenance: 'remark' / 'rule' = auto-applied and awaiting review, 'manual' = user decision
+    qc_source: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    qc_reason: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     well: Mapped["Well"] = relationship("Well", back_populates="pressure_tests")
 
@@ -303,6 +353,28 @@ class PressureTest(Base):
         return f"<PressureTest(test_id={self.test_id}, depth={self.depth}, pressure={self.pressure} {self.pressure_uom})>"
 
 
+# Optional DST / well-test columns on `perforations` (name, SQL type, is_text).
+PERFORATION_TEST_COLUMNS = [
+    ("test_type", "VARCHAR(30)", True),
+    ("test_date", "VARCHAR(20)", True),
+    ("test_quality", "VARCHAR(20)", True),
+    ("fluid_type", "VARCHAR(20)", True),
+    ("q_oil", "REAL", False),
+    ("q_gas", "REAL", False),
+    ("q_water", "REAL", False),
+    ("pwf", "REAL", False),
+    ("p_avg", "REAL", False),
+    ("viscosity", "REAL", False),
+    ("fvf", "REAL", False),
+    ("rw", "REAL", False),
+    ("re", "REAL", False),
+    ("skin", "REAL", False),
+    ("kh_reported", "REAL", False),
+    ("k_reported", "REAL", False),
+    ("h_reported", "REAL", False),
+]
+
+
 class Perforation(Base):
     __tablename__ = "perforations"
 
@@ -314,6 +386,27 @@ class Perforation(Base):
     top: Mapped[float] = mapped_column(REAL, nullable=False)
     bottom: Mapped[float] = mapped_column(REAL, nullable=False)
     description: Mapped[Optional[str]] = mapped_column(Text)
+
+    # Optional well-test (DST / production test) attributes. Fixed units:
+    # rates stb/d (oil, water) and Mscf/d (gas); pressures psi; viscosity cP;
+    # fvf rb/stb; rw, re, h in m; kh in mD.m; k in mD.
+    test_type: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    test_date: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    test_quality: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    fluid_type: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    q_oil: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    q_gas: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    q_water: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    pwf: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    p_avg: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    viscosity: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    fvf: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    rw: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    re: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    skin: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    kh_reported: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    k_reported: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    h_reported: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
 
     well: Mapped["Well"] = relationship("Well", back_populates="perforations")
 
@@ -486,6 +579,7 @@ class CoreSample(Base):
     sample_name: Mapped[str] = mapped_column(String(100), nullable=False)
     depth: Mapped[float] = mapped_column(REAL, nullable=False)
     facies: Mapped[Optional[str]] = mapped_column(Text)
+    drying_method: Mapped[Optional[str]] = mapped_column(Text)
     description: Mapped[Optional[str]] = mapped_column(Text)
     remark: Mapped[Optional[str]] = mapped_column(Text)
 
@@ -505,6 +599,13 @@ class CoreSample(Base):
     capillary_pressure_data: Mapped[List["CapillaryPressure"]] = relationship(
         "CapillaryPressure",
         back_populates="sample",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    relperm_conditions: Mapped[Optional["RelpermConditions"]] = relationship(
+        "RelpermConditions",
+        back_populates="sample",
+        uselist=False,
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
@@ -560,17 +661,61 @@ class RelativePermeability(Base):
     phase: Mapped[str] = mapped_column(
         String(50), nullable=False
     )  # e.g., 'oil', 'water', 'gas'
+    process: Mapped[Optional[str]] = mapped_column(
+        String(50), default="drainage"
+    )  # 'drainage' or 'imbibition'
+    method: Mapped[Optional[str]] = mapped_column(
+        String(50)
+    )  # e.g., 'steady_state', 'unsteady_state', 'centrifuge'
 
     sample: Mapped["CoreSample"] = relationship(
         "CoreSample", back_populates="relperm_data"
     )
 
     __table_args__ = (
-        UniqueConstraint("sample_id", "phase", "saturation", name="uq_relperm_point"),
+        UniqueConstraint(
+            "sample_id", "phase", "saturation", "process", name="uq_relperm_point"
+        ),
     )
 
     def __repr__(self):
         return f"<RelativePermeability(sample_id={self.sample_id}, sat={self.saturation}, kr_{self.phase}={self.kr})>"
+
+
+class RelpermConditions(Base):
+    """Per-plug test conditions and wettability for measured relative permeability."""
+
+    __tablename__ = "relperm_conditions"
+
+    condition_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    sample_id: Mapped[int] = mapped_column(
+        ForeignKey("core_samples.sample_id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+    )
+    base_perm_md: Mapped[Optional[float]] = mapped_column(REAL)
+    base_perm_type: Mapped[Optional[str]] = mapped_column(
+        String(50)
+    )  # 'ko_swc', 'kw_sor', 'kair', 'klinkenberg', 'kw'
+    mu_w_cp: Mapped[Optional[float]] = mapped_column(REAL)
+    mu_o_cp: Mapped[Optional[float]] = mapped_column(REAL)
+    temperature_c: Mapped[Optional[float]] = mapped_column(REAL)
+    net_stress_psi: Mapped[Optional[float]] = mapped_column(REAL)
+    amott_index: Mapped[Optional[float]] = mapped_column(REAL)  # Amott-Harvey, -1..1
+    usbm_index: Mapped[Optional[float]] = mapped_column(REAL)
+    wettability: Mapped[Optional[str]] = mapped_column(
+        String(50)
+    )  # 'water_wet', 'mixed_wet', 'oil_wet', 'neutral'
+    remarks: Mapped[Optional[str]] = mapped_column(Text)
+
+    sample: Mapped["CoreSample"] = relationship(
+        "CoreSample", back_populates="relperm_conditions"
+    )
+
+    def __repr__(self):
+        return f"<RelpermConditions(sample_id={self.sample_id})>"
 
 
 class CapillaryPressure(Base):

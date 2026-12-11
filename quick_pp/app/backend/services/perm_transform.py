@@ -128,15 +128,57 @@ async def get_poroperm_fits(
                 for phit, perm in zip(all_phit, all_perm, strict=True)
                 if phit > 0 and perm > 0
             ]
+
+        def _fit_stats(
+            poro_vals: list, perm_vals: list, a_v: float, b_v: float
+        ) -> dict:
+            p_arr = np.asarray(poro_vals, dtype=float)
+            k_arr = np.asarray(perm_vals, dtype=float)
+            valid = np.isfinite(p_arr) & np.isfinite(k_arr) & (p_arr > 0) & (k_arr > 0)
+            n_pts = int(np.sum(valid))
+            if n_pts < 2:
+                return {
+                    "a": a_v,
+                    "b": b_v,
+                    "r2": None,
+                    "rmse_log10": None,
+                    "n_samples": n_pts,
+                }
+            p_v = p_arr[valid]
+            log_k = np.log10(k_arr[valid])
+            if eq_clean == "semilog_exp":
+                k_pred = np.maximum(float(a_v) * np.power(10.0, float(b_v) * p_v), 1e-9)
+            else:
+                k_pred = np.maximum(float(a_v) * np.power(p_v, float(b_v)), 1e-9)
+            log_pred = np.log10(k_pred)
+            ss_res = float(np.sum((log_k - log_pred) ** 2))
+            ss_tot = float(np.sum((log_k - np.mean(log_k)) ** 2))
+            r2 = round(float(1.0 - ss_res / ss_tot), 4) if ss_tot > 1e-12 else None
+            rmse = round(float(np.sqrt(np.mean((log_k - log_pred) ** 2))), 4)
+            return {
+                "a": a_v,
+                "b": b_v,
+                "r2": r2,
+                "rmse_log10": rmse,
+                "n_samples": n_pts,
+            }
+
         try:
+            g_poro = [d[0] for d in res_pairs]
+            g_perm = [d[1] for d in res_pairs]
             g_a, g_b = fit_poroperm_curve(
-                np.array([d[0] for d in res_pairs]),
-                np.array([d[1] for d in res_pairs]),
+                np.array(g_poro),
+                np.array(g_perm),
                 equation_type=eq_clean,
             )
-            global_fit = {"a": g_a, "b": g_b}
+            global_fit = _fit_stats(g_poro, g_perm, g_a, g_b)
         except Exception:
-            global_fit = dict(default_ab)
+            global_fit = {
+                **default_ab,
+                "r2": None,
+                "rmse_log10": None,
+                "n_samples": len(res_pairs),
+            }
 
         # Group by rock_flag
         from collections import defaultdict
@@ -157,10 +199,15 @@ async def get_poroperm_fits(
                 a, b = fit_poroperm_curve(
                     np.array(poro), np.array(perm), equation_type=eq_clean
                 )
-                fits[str(rf)] = {"a": a, "b": b}
+                fits[str(rf)] = _fit_stats(poro, perm, a, b)
             except Exception as e:
                 print(f"Failed to fit for ROCK_FLAG {rf}: {e}")
-                fits[str(rf)] = dict(default_ab)
+                fits[str(rf)] = {
+                    **default_ab,
+                    "r2": None,
+                    "rmse_log10": None,
+                    "n_samples": len(data),
+                }
 
         return {
             "fit_scope": scope_clean,

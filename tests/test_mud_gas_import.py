@@ -253,7 +253,18 @@ def test_mud_gas_peaks_ancillary_crud_bulk_import_and_legacy_well_saturation(
 
     # 1. Verify ancillary schema column resolver & unit conversion (% -> ppm, ft -> m)
     mappings, detected = anc_service.resolve_ancillary_columns(
-        ["Well", "Show", "Depth (ft)", "Base (ft)", "Total Gas (%)", "C1 (%)", "C2 (ppm)", "C3 (ppm)", "C4 (ppm)", "C5 (ppm)"],
+        [
+            "Well",
+            "Show",
+            "Depth (ft)",
+            "Base (ft)",
+            "Total Gas (%)",
+            "C1 (%)",
+            "C2 (ppm)",
+            "C3 (ppm)",
+            "C4 (ppm)",
+            "C5 (ppm)",
+        ],
         "mud_gas",
     )
     assert detected["well_name"] == "Well"
@@ -261,8 +272,12 @@ def test_mud_gas_peaks_ancillary_crud_bulk_import_and_legacy_well_saturation(
     assert detected["depth_bottom"] == "Base (ft)"
     assert detected["tgas"] == "Total Gas (%)"
     assert detected["c1"] == "C1 (%)"
-    assert anc_service._convert_ancillary_numeric("1.5", "%", "C1") == pytest.approx(15000.0)
-    assert anc_service._convert_ancillary_numeric("6561.68", "ft", "DEPTH") == pytest.approx(2000.0, abs=1e-2)
+    assert anc_service._convert_ancillary_numeric("1.5", "%", "C1") == pytest.approx(
+        15000.0
+    )
+    assert anc_service._convert_ancillary_numeric(
+        "6561.68", "ft", "DEPTH"
+    ) == pytest.approx(2000.0, abs=1e-2)
 
     # 2. Create a legacy well with wireline logs ONLY (no continuous C1-C5 curves!)
     with test_db() as session:
@@ -328,7 +343,9 @@ def test_mud_gas_peaks_ancillary_crud_bulk_import_and_legacy_well_saturation(
     assert r_post.status_code == 200, r_post.text
 
     # 4. List peaks and verify well bundle exposes mud_gas_peaks
-    r_list = client.get(f"/quick_pp/database/projects/{pid}/wells/Legacy-1/mud_gas_peaks")
+    r_list = client.get(
+        f"/quick_pp/database/projects/{pid}/wells/Legacy-1/mud_gas_peaks"
+    )
     assert r_list.status_code == 200
     listed = r_list.json()["mud_gas_peaks"]
     assert len(listed) == 2
@@ -365,5 +382,7 @@ def test_mud_gas_peaks_ancillary_crud_bulk_import_and_legacy_well_saturation(
         f"/quick_pp/database/projects/{pid}/wells/Legacy-1/mud_gas_peaks/{peak_id_0}?well_name=Legacy-1"
     )
     assert r_del.status_code == 200
-    r_list2 = client.get(f"/quick_pp/database/projects/{pid}/wells/Legacy-1/mud_gas_peaks")
+    r_list2 = client.get(
+        f"/quick_pp/database/projects/{pid}/wells/Legacy-1/mud_gas_peaks"
+    )
     assert len(r_list2.json()["mud_gas_peaks"]) == 1

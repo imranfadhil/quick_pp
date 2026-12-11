@@ -8,6 +8,7 @@
 	import WorkflowStepper from '$lib/components/shell/WorkflowStepper.svelte';
 	import StatusBar from '$lib/components/shell/StatusBar.svelte';
 	import BulkImporterModal from '$lib/components/shell/BulkImporterModal.svelte';
+	import DeliverablesExportModal from '$lib/components/shell/DeliverablesExportModal.svelte';
 	import DemoSessionOverlays from '$lib/components/shell/DemoSessionOverlays.svelte';
 	import PetrophysicalAssistantDrawer from '$lib/components/shell/PetrophysicalAssistantDrawer.svelte';
 	import UamConsoleModal from '$lib/components/shell/UamConsoleModal.svelte';
@@ -75,6 +76,7 @@
 		<StatusBar />
 
 		<BulkImporterModal />
+		<DeliverablesExportModal />
 		<UamConsoleModal />
 		<DemoSessionOverlays />
 	</div>

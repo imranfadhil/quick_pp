@@ -2,7 +2,7 @@
 {% set sec_num = '5' if is_single_well else '8' %}
 {% set sec_heading = 'Zonal Net Reservoir, Net Pay Summary & Cut-off Sensitivity' if is_single_well else 'Cut-offs, Sums & Averages (Reservoir Summary) & Uncertainty' %}
 {% set sub_heading = 'Zonal Net Reservoir & Net Pay Summary' if is_single_well else 'Well-by-Well Zonal Net Reservoir & Net Pay Summary' %}
-{% set is_total_basis = (sat_basis|default('effective') == 'total') %}
+{% set is_total_basis = (sat_basis|default('total') == 'total') %}
 {% set phi_sub = 't' if is_total_basis else 'e' %}
 {% set sw_sub = 'wt' if is_total_basis else 'we' %}
 {% set phi_lbl = 'Total Porosity' if is_total_basis else 'Effective Porosity' %}
@@ -40,12 +40,14 @@ Probabilistic petrophysical uncertainty ranges were quantified across $N = 1000$
 
 Probabilistic in-place and recoverable volumes were evaluated under **{{ volumetric_summary.mode|default('Drainage Area')|upper }}** geometry across $N = {{ volumetric_summary.n_samples|default(5000) }}$ Latin Hypercube realizations:
 
-| Level / Reservoir Formation | 1P (P90) STOIIP (MMbbl) | 2P (P50) STOIIP (MMbbl) | 3P (P10) STOIIP (MMbbl) | Rec Oil (2P) (MMbbl) | 1P (P90) GIIP (Bcf) | 2P (P50) GIIP (Bcf) | 3P (P10) GIIP (Bcf) | Rec Gas (2P) (Bcf) |
+| Level / Reservoir Formation | Low (P90) STOIIP (MMbbl) | Best (P50) STOIIP (MMbbl) | High (P10) STOIIP (MMbbl) | Best (P50) Rec Oil (MMbbl) | Low (P90) GIIP (Bcf) | Best (P50) GIIP (Bcf) | High (P10) GIIP (Bcf) | Best (P50) Rec Gas (Bcf) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **FIELD ROLLUP (TOTAL)** | **{{ "%.2f"|format(volumetric_summary.field_totals.stoiip.p90) }}** | **{{ "%.2f"|format(volumetric_summary.field_totals.stoiip.p50) }}** | **{{ "%.2f"|format(volumetric_summary.field_totals.stoiip.p10) }}** | **{{ "%.2f"|format(volumetric_summary.field_totals.rec_oil.p50) }}** | **{{ "%.2f"|format(volumetric_summary.field_totals.giip.p90) }}** | **{{ "%.2f"|format(volumetric_summary.field_totals.giip.p50) }}** | **{{ "%.2f"|format(volumetric_summary.field_totals.giip.p10) }}** | **{{ "%.2f"|format(volumetric_summary.field_totals.rec_gas.p50) }}** |
 {% for z in volumetric_summary.zonal_summaries %}
 | **{{ z.zone }}** | {{ "%.2f"|format(z.stoiip.p90) }} | **{{ "%.2f"|format(z.stoiip.p50) }}** | {{ "%.2f"|format(z.stoiip.p10) }} | {{ "%.2f"|format(z.rec_oil.p50) }} | {{ "%.2f"|format(z.giip.p90) }} | **{{ "%.2f"|format(z.giip.p50) }}** | {{ "%.2f"|format(z.giip.p10) }} | {{ "%.2f"|format(z.rec_gas.p50) }} |
 {% endfor %}
+
+> *SPE-PRMS Nomenclature Note:* In-place volumes (STOIIP / GIIP) are reported as **Low (P90) / Best (P50) / High (P10)** PIIP (never 1P/2P/3P). Field-level P90/P50/P10 percentiles are aggregated from Latin Hypercube realization vectors rather than arithmetic summation of zonal percentiles.
 {% else %}
 ### {{ sec_num }}.4 Volumetric Resource In-Place Readiness Note
 

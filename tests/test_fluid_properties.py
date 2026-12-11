@@ -70,9 +70,7 @@ def test_brine_density_accounts_for_thermal_expansion_and_salinity():
 
     assert float(pure_water["RHO_W"]) < 0.93
     assert float(brine["RHO_W"]) > 1.05
-    assert float(brine["HI_W"]) == pytest.approx(
-        float(brine["RHO_W"]) * 0.8
-    )
+    assert float(brine["HI_W"]) == pytest.approx(float(brine["RHO_W"]) * 0.8)
 
 
 def test_depth_profiles_and_explicit_pressure_temperature_curves():
@@ -149,3 +147,41 @@ def test_obm_filtrate_density_thermal_expansion_and_pressure():
     assert downhole < surface
     with pytest.raises(ValueError, match="base_oil_density"):
         obm_filtrate_density(100.0, 20.0, 0.0)
+
+
+def test_dead_oil_density_is_continuous_and_consistent_with_obm_filtrate():
+    dead = estimate_fluid_properties(
+        tvd=0.0,
+        surf_temp=120.0,
+        temp_grad=0.0,
+        surf_pres=30.0,
+        pres_grad=0.0,
+        oil_api=35.0,
+        gor=0.0,
+    )
+    near_dead = estimate_fluid_properties(
+        tvd=0.0,
+        surf_temp=120.0,
+        temp_grad=0.0,
+        surf_pres=30.0,
+        pres_grad=0.0,
+        oil_api=35.0,
+        gor=1e-6,
+    )
+    live = estimate_fluid_properties(
+        tvd=0.0,
+        surf_temp=120.0,
+        temp_grad=0.0,
+        surf_pres=30.0,
+        pres_grad=0.0,
+        oil_api=35.0,
+        gor=100.0,
+    )
+    # Continuous across gor -> 0+ (no double thermal expansion jump)
+    assert float(dead["RHO_O"]) == pytest.approx(float(near_dead["RHO_O"]), abs=1e-5)
+    # Dead oil is denser than gas-charged live oil at the same P-T
+    assert float(dead["RHO_O"]) > float(live["RHO_O"])
+    # Matches obm_filtrate_density for the same surface stock-tank oil density
+    rho_o0 = 141.5 / (35.0 + 131.5)
+    expected_obm = float(obm_filtrate_density(120.0, 30.0, base_oil_density=rho_o0))
+    assert float(dead["RHO_O"]) == pytest.approx(expected_obm, abs=1e-3)

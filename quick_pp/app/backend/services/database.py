@@ -32,6 +32,13 @@ from quick_pp.app.backend.utils.auth import (
 )
 from quick_pp.app.backend.utils.db import get_db
 from quick_pp.app.backend.utils.utils import natural_sort_key, sanitize_filename
+from quick_pp.basis import (
+    DEFAULT_PORO_SAT_BASIS,
+    extract_project_basis,
+    get_basis_contract,
+    normalize_basis,
+    parse_explicit_basis,
+)
 from quick_pp.config import Config
 from quick_pp.database import models as db_models
 from quick_pp.database import objects as db_objects
@@ -195,11 +202,116 @@ async def health_check():
         raise HTTPException(status_code=500, detail=f"DB connection failed: {e}") from e
 
 
+def get_project_poro_sat_basis(
+    project_id: int,
+    session=None,
+    project_config: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolve the canonical project-level ``poro_sat_basis`` (``'total'`` or ``'effective'``).
+
+    Checks ephemeral demo/session overrides first, then ``projects.config_data['poro_sat_basis']``
+    (falling back to legacy ``deliverables.poro_sat_basis``), defaulting to ``'total'`` (PHIT/SWT).
+    """
+    from quick_pp.app.backend.services.workspace import _ephemeral_well_configs
+
+    eph = _ephemeral_well_configs.get((project_id, "__PROJECT__"))
+    if isinstance(eph, dict):
+        eph_basis = parse_explicit_basis(eph.get("poro_sat_basis"))
+        if eph_basis is not None:
+            return eph_basis
+        eph_deliv = eph.get("deliverables")
+        if isinstance(eph_deliv, dict):
+            eph_d_basis = parse_explicit_basis(eph_deliv.get("poro_sat_basis"))
+            if eph_d_basis is not None:
+                return eph_d_basis
+
+    if isinstance(project_config, dict):
+        return extract_project_basis(project_config, default=DEFAULT_PORO_SAT_BASIS)
+
+    def _read_from_session(sess) -> str:
+        try:
+            orm_proj = sess.get(db_models.Project, project_id)
+            if orm_proj is None:
+                return DEFAULT_PORO_SAT_BASIS
+            cfg = getattr(orm_proj, "config_data", None)
+            return extract_project_basis(
+                cfg if isinstance(cfg, dict) else None, default=DEFAULT_PORO_SAT_BASIS
+            )
+        except Exception:
+            return DEFAULT_PORO_SAT_BASIS
+
+    if session is not None:
+        return _read_from_session(session)
+
+    try:
+        with get_db() as sess:
+            return _read_from_session(sess)
+    except Exception:
+        return DEFAULT_PORO_SAT_BASIS
+
+
+def set_project_poro_sat_basis(project_id: int, basis_value: str) -> Dict[str, Any]:
+    """Persist the project-level SSOT ``poro_sat_basis`` (``'total'`` or ``'effective'``)."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from quick_pp.app.backend.services.workspace import _ephemeral_well_configs
+
+    norm_basis = normalize_basis(basis_value, strict=True)
+    contract = get_basis_contract(norm_basis)
+
+    persisted = False
+    if not is_demo_mode():
+        try:
+            with get_db() as session:
+                proj = session.get(db_models.Project, project_id)
+                if proj is None:
+                    raise HTTPException(status_code=404, detail="Project not found")
+                cfg = (
+                    dict(proj.config_data) if isinstance(proj.config_data, dict) else {}
+                )
+                cfg["poro_sat_basis"] = norm_basis
+                deliv = (
+                    dict(cfg.get("deliverables"))
+                    if isinstance(cfg.get("deliverables"), dict)
+                    else {}
+                )
+                deliv["poro_sat_basis"] = norm_basis
+                cfg["deliverables"] = _sanitize_for_json(deliv)
+                proj.config_data = _sanitize_for_json(cfg)
+                flag_modified(proj, "config_data")
+                session.add(proj)
+                persisted = True
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.debug(f"Could not persist project poro_sat_basis to DB: {exc}")
+            persisted = False
+
+    if not persisted:
+        eph_key = (project_id, "__PROJECT__")
+        cur_eph = dict(_ephemeral_well_configs.get(eph_key) or {})
+        cur_eph["poro_sat_basis"] = norm_basis
+        deliv = (
+            dict(cur_eph.get("deliverables"))
+            if isinstance(cur_eph.get("deliverables"), dict)
+            else {}
+        )
+        deliv["poro_sat_basis"] = norm_basis
+        cur_eph["deliverables"] = deliv
+        _ephemeral_well_configs[eph_key] = cur_eph
+
+    return {
+        "project_id": project_id,
+        **contract.to_dict(),
+        "persisted": persisted,
+    }
+
+
 @router.post("/projects", summary="Create or get project")
 async def create_project(payload: dict, request: Request):
     """Create a new project (or return existing by name).
 
-    Payload: {"name": "Project A", "description": "...", "created_by_user_id": 1}
+    Payload: {"name": "Project A", "description": "...", "poro_sat_basis": "total", "created_by_user_id": 1}
     """
     name = payload.get("name") if isinstance(payload, dict) else None
     if not name:
@@ -215,12 +327,24 @@ async def create_project(payload: dict, request: Request):
         )
 
     description = payload.get("description") if isinstance(payload, dict) else ""
+    raw_basis = payload.get("poro_sat_basis") if isinstance(payload, dict) else None
+    try:
+        proj_basis = (
+            normalize_basis(raw_basis, strict=True)
+            if raw_basis is not None and str(raw_basis).strip() != ""
+            else DEFAULT_PORO_SAT_BASIS
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve)) from ve
+
     current_user = get_current_user_optional(request)
     created_by = (
         payload.get("created_by_user_id") if isinstance(payload, dict) else None
     ) or (int(current_user["user_id"]) if current_user else None)
 
     try:
+        from sqlalchemy.orm.attributes import flag_modified
+
         with get_db() as session:
             proj = db_objects.Project(
                 db_session=session,
@@ -228,6 +352,22 @@ async def create_project(payload: dict, request: Request):
                 description=description,
                 created_by_user_id=created_by,
             )
+            cfg = (
+                dict(proj._orm_project.config_data)
+                if isinstance(getattr(proj._orm_project, "config_data", None), dict)
+                else {}
+            )
+            if "poro_sat_basis" not in cfg or raw_basis is not None:
+                cfg["poro_sat_basis"] = proj_basis
+                deliv = (
+                    dict(cfg.get("deliverables"))
+                    if isinstance(cfg.get("deliverables"), dict)
+                    else {}
+                )
+                deliv["poro_sat_basis"] = proj_basis
+                cfg["deliverables"] = deliv
+                proj._orm_project.config_data = cfg
+                flag_modified(proj._orm_project, "config_data")
             proj.save()
             if created_by is not None:
                 if not session.get(
@@ -241,7 +381,14 @@ async def create_project(payload: dict, request: Request):
                         )
                     )
                     session.flush()
-            return {"project_id": proj.project_id, "name": proj.name}
+            resolved_b = extract_project_basis(cfg, default=DEFAULT_PORO_SAT_BASIS)
+            return {
+                "project_id": proj.project_id,
+                "name": proj.name,
+                "poro_sat_basis": resolved_b,
+            }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Failed to create project: {e}"
@@ -286,6 +433,9 @@ async def list_projects(request: Request, response: Response = None):
                         "project_id": r.project_id,
                         "name": r.name,
                         "description": r.description,
+                        "poro_sat_basis": get_project_poro_sat_basis(
+                            r.project_id, session=session
+                        ),
                         "user_role": "admin"
                         if r.created_by == uid
                         else pms[r.project_id],
@@ -300,6 +450,9 @@ async def list_projects(request: Request, response: Response = None):
                     "project_id": r.project_id,
                     "name": r.name,
                     "description": r.description,
+                    "poro_sat_basis": get_project_poro_sat_basis(
+                        r.project_id, session=session
+                    ),
                     "user_role": "admin",
                 }
                 for r in rows
@@ -312,29 +465,83 @@ async def list_projects(request: Request, response: Response = None):
         ) from e
 
 
+@router.get(
+    "/projects/{project_id}/basis",
+    summary="Get the project-level porosity-saturation basis contract (SSOT)",
+)
+def get_project_basis_endpoint(project_id: int):
+    """Return the active project-level SSOT basis contract ('total' PHIT/SWT or 'effective' PHIE/SWE)."""
+    if project_id in _demo_deleted_projects:
+        raise HTTPException(status_code=404, detail="Project not found")
+    with get_db() as session:
+        orm_proj = session.get(db_models.Project, project_id)
+        if not orm_proj:
+            raise HTTPException(status_code=404, detail="Project not found")
+        basis_key = get_project_poro_sat_basis(project_id, session=session)
+    return {"project_id": project_id, **get_basis_contract(basis_key).to_dict()}
+
+
+@router.patch(
+    "/projects/{project_id}/basis",
+    summary="Update the project-level porosity-saturation basis contract (SSOT)",
+)
+async def update_project_basis_endpoint(project_id: int, payload: dict):
+    """Set the project-level SSOT basis contract ('total' for PHIT/SWT or 'effective' for PHIE/SWE)."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Invalid payload")
+    raw_basis = (
+        payload.get("poro_sat_basis")
+        or payload.get("sat_basis")
+        or payload.get("basis")
+    )
+    if not raw_basis:
+        raise HTTPException(
+            status_code=400,
+            detail="poro_sat_basis ('total' or 'effective') is required",
+        )
+    if project_id in _demo_deleted_projects:
+        raise HTTPException(status_code=404, detail="Project not found")
+    try:
+        return set_project_poro_sat_basis(project_id, str(raw_basis))
+    except ValueError as ve:
+        raise HTTPException(status_code=400, detail=str(ve)) from ve
+
+
 @router.patch("/projects/{project_id}", summary="Rename or update a project")
 async def update_project(project_id: int, payload: dict, request: Request):
-    """Rename a project and/or update its description.
+    """Rename a project, update its description, and/or update its SSOT poro_sat_basis.
 
-    Payload example: {"name": "Volve Field Phase 2", "description": "Updated description"}
+    Payload example: {"name": "Volve Field Phase 2", "description": "Updated description", "poro_sat_basis": "total"}
     """
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Invalid payload")
 
-    if is_demo_mode():
+    new_name = (payload.get("name") or "").strip()
+    new_desc = payload.get("description")
+    raw_basis = payload.get("poro_sat_basis")
+
+    if is_demo_mode() and (new_name or new_desc is not None):
         raise HTTPException(
             status_code=403,
             detail="Renaming pre-seeded showcase projects is disabled in the shared live demo.",
         )
 
-    new_name = (payload.get("name") or "").strip()
-    new_desc = payload.get("description")
-    if not new_name and new_desc is None:
+    if not new_name and new_desc is None and raw_basis is None:
         raise HTTPException(
-            status_code=400, detail="Project name or description is required"
+            status_code=400,
+            detail="Project name, description, or poro_sat_basis is required",
         )
 
+    parsed_basis: Optional[str] = None
+    if raw_basis is not None and str(raw_basis).strip() != "":
+        try:
+            parsed_basis = normalize_basis(str(raw_basis), strict=True)
+        except ValueError as ve:
+            raise HTTPException(status_code=400, detail=str(ve)) from ve
+
     try:
+        from sqlalchemy.orm.attributes import flag_modified
+
         with get_db() as session:
             if project_id in _demo_deleted_projects:
                 raise HTTPException(status_code=404, detail="Project not found")
@@ -371,21 +578,39 @@ async def update_project(project_id: int, payload: dict, request: Request):
                         )
 
             if is_demo_mode():
-                _demo_project_overrides[project_id] = {
-                    "name": effective_name,
-                    "description": effective_desc,
-                }
+                if parsed_basis is not None:
+                    set_project_poro_sat_basis(project_id, parsed_basis)
             else:
                 orm_proj.name = effective_name
                 if new_desc is not None:
                     orm_proj.description = effective_desc
+                if parsed_basis is not None:
+                    cfg = (
+                        dict(orm_proj.config_data)
+                        if isinstance(orm_proj.config_data, dict)
+                        else {}
+                    )
+                    cfg["poro_sat_basis"] = parsed_basis
+                    deliv = (
+                        dict(cfg.get("deliverables"))
+                        if isinstance(cfg.get("deliverables"), dict)
+                        else {}
+                    )
+                    deliv["poro_sat_basis"] = parsed_basis
+                    cfg["deliverables"] = _sanitize_for_json(deliv)
+                    orm_proj.config_data = _sanitize_for_json(cfg)
+                    flag_modified(orm_proj, "config_data")
                 session.add(orm_proj)
                 session.flush()
 
+            resolved_basis = parsed_basis or get_project_poro_sat_basis(
+                project_id, session=session
+            )
             return {
                 "project_id": project_id,
                 "name": effective_name,
                 "description": effective_desc,
+                "poro_sat_basis": resolved_basis,
                 "updated": True,
             }
     except HTTPException:
@@ -650,6 +875,8 @@ def delete_well(project_id: int, well_name: str, request: Request):
                         "(SELECT sample_id FROM core_samples WHERE well_id = :wid)",
                         "DELETE FROM relative_permeability WHERE sample_id IN "
                         "(SELECT sample_id FROM core_samples WHERE well_id = :wid)",
+                        "DELETE FROM relperm_conditions WHERE sample_id IN "
+                        "(SELECT sample_id FROM core_samples WHERE well_id = :wid)",
                         "DELETE FROM capillary_pressure WHERE sample_id IN "
                         "(SELECT sample_id FROM core_samples WHERE well_id = :wid)",
                         "DELETE FROM formation_tops WHERE well_id = :wid",
@@ -745,11 +972,15 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                     session.expunge(w)
                     w.name = curr_name
                 orm_wells.append(w)
+            proj_basis = get_project_poro_sat_basis(project_id, session=session)
+            basis_contract_dict = get_basis_contract(proj_basis).to_dict()
             if not orm_wells:
                 return {
                     "project_id": proj.project_id,
                     "name": proj.name,
                     "description": proj.description,
+                    "poro_sat_basis": proj_basis,
+                    "basis_contract": basis_contract_dict,
                     "well_count": 0,
                     "total_depth_sum": 0.0,
                     "all_zones": [],
@@ -799,7 +1030,8 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
 
             # 3. Formation tops (zones) per well
             tops_stmt = text(
-                "SELECT well_id, name, depth FROM formation_tops WHERE well_id IN :well_ids ORDER BY depth"
+                "SELECT well_id, name, depth, fault_block, pressure_system "
+                "FROM formation_tops WHERE well_id IN :well_ids ORDER BY depth"
             ).bindparams(bindparam("well_ids", expanding=True))
             top_rows = session.execute(tops_stmt, {"well_ids": well_ids}).fetchall()
             zones_by_well: Dict[int, List[str]] = {wid: [] for wid in well_ids}
@@ -808,15 +1040,27 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
             }
             tops_count_by_well: Dict[int, int] = dict.fromkeys(well_ids, 0)
             all_zones_set = set()
-            for wid, top_name, top_depth in top_rows:
+            for wid, top_name, top_depth, top_fb, top_ps in top_rows:
                 tops_count_by_well[wid] = tops_count_by_well.get(wid, 0) + 1
                 if top_name:
+                    fb_clean = (
+                        str(top_fb).strip()
+                        if top_fb is not None and str(top_fb).strip()
+                        else None
+                    )
+                    ps_clean = (
+                        str(top_ps).strip()
+                        if top_ps is not None and str(top_ps).strip()
+                        else None
+                    )
                     tops_list_by_well.setdefault(wid, []).append(
                         {
                             "name": str(top_name),
                             "depth": round(float(top_depth), 2)
                             if top_depth is not None
                             else None,
+                            "fault_block": fb_clean,
+                            "pressure_system": ps_clean,
                         }
                     )
                 if top_name and top_name not in zones_by_well.setdefault(wid, []):
@@ -1415,6 +1659,8 @@ def get_project_summary(project_id: int) -> Dict[str, Any]:
                     "project_id": int(proj.project_id),
                     "name": proj.name,
                     "description": proj.description,
+                    "poro_sat_basis": proj_basis,
+                    "basis_contract": basis_contract_dict,
                     "well_count": len(wells_summary),
                     "min_depth": min(
                         (
@@ -1778,7 +2024,13 @@ def get_well_data(
                 contacts_df = well.get_fluid_contacts()
                 pressure_df = well.get_pressure_tests()
                 core_raw = well.get_core_data()
-                tops = tops_df.to_dict(orient="records") if not tops_df.empty else []
+                tops = (
+                    tops_df.astype(object)
+                    .where(pd.notna(tops_df), None)
+                    .to_dict(orient="records")
+                    if not tops_df.empty
+                    else []
+                )
                 contacts = (
                     contacts_df.to_dict(orient="records")
                     if not contacts_df.empty
@@ -1807,6 +2059,7 @@ def get_well_data(
                         "sample_name": name,
                         "depth": s.get("depth"),
                         "facies": s.get("facies"),
+                        "drying_method": s.get("drying_method"),
                         "description": s.get("description"),
                         "remark": s.get("remark"),
                         "measurements": measurements,
@@ -1819,6 +2072,9 @@ def get_well_data(
                         "grain_density": ("CGRAIN_DENSITY", "RHOMA", "RHOG"),
                         "sw": ("CSAT_WATER",),
                         "so": ("CSAT_OIL",),
+                        "qv": ("QV", "QV_CORE"),
+                        "m": ("M_CORE",),
+                        "n": ("N_CORE",),
                     }
                     for flat_key, prop_names in _flatten_map.items():
                         for pn in prop_names:
@@ -1865,8 +2121,12 @@ def _sanitize_for_json(obj):
         return obj
     elif isinstance(obj, dict):
         return {k: _sanitize_for_json(v) for k, v in obj.items()}
-    elif isinstance(obj, (list, tuple)):
+    elif isinstance(obj, (list, tuple, set)):
         return [_sanitize_for_json(item) for item in obj]
+    elif isinstance(obj, np.ndarray):
+        return [_sanitize_for_json(item) for item in obj.tolist()]
+    elif isinstance(obj, np.bool_):
+        return bool(obj)
     elif isinstance(obj, (np.floating, np.integer)):
         # Handle numpy types
         if isinstance(obj, np.floating) and (np.isnan(obj) or np.isinf(obj)):
@@ -1877,7 +2137,9 @@ def _sanitize_for_json(obj):
 
 def _series_to_py_list(series: pd.Series) -> list:
     """Convert a pandas Series to a native Python list with NaN/Inf mapped to None."""
-    if pd.api.types.is_numeric_dtype(series):
+    if pd.api.types.is_bool_dtype(series):
+        return [None if pd.isna(x) else bool(x) for x in series.tolist()]
+    elif pd.api.types.is_numeric_dtype(series):
         arr = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64)
         finite = np.isfinite(arr)
         py_vals = arr.tolist()
@@ -1886,12 +2148,15 @@ def _series_to_py_list(series: pd.Series) -> list:
         s = series.dt.strftime("%Y-%m-%dT%H:%M:%S")
         return [None if pd.isna(x) else str(x) for x in s.tolist()]
     else:
-        return [
-            None
-            if pd.isna(x)
-            else (_sanitize_for_json(x) if isinstance(x, np.generic) else x)
-            for x in series.tolist()
-        ]
+        out = []
+        for x in series.tolist():
+            if isinstance(x, (list, tuple, dict, set, np.ndarray)):
+                out.append(_sanitize_for_json(x))
+            elif pd.isna(x):
+                out.append(None)
+            else:
+                out.append(_sanitize_for_json(x) if isinstance(x, np.generic) else x)
+        return out
 
 
 def dataframe_to_columnar(df: pd.DataFrame) -> Dict[str, Any]:
@@ -2225,7 +2490,15 @@ def _get_merged_dataframe_sync(
                         )
                         return (1 if has_res_kw else 0, len(s), s)
 
-                    tops_zone_df = tops_p[["depth", "top_name"]].dropna().copy()
+                    top_merge_cols = ["depth", "top_name"]
+                    for opt_col in ("top_fault_block", "top_pressure_system"):
+                        if opt_col in tops_p.columns:
+                            top_merge_cols.append(opt_col)
+                    tops_zone_df = (
+                        tops_p[top_merge_cols]
+                        .dropna(subset=["depth", "top_name"])
+                        .copy()
+                    )
                     if not tops_zone_df.empty:
                         tops_zone_df["_spec"] = tops_zone_df["top_name"].map(
                             _top_specificity
@@ -2243,6 +2516,18 @@ def _get_merged_dataframe_sync(
                             direction="backward",
                         )
                         merged["zones"] = z_merged["top_name"].ffill()
+                        # Map fault_block & pressure_system strictly from each sample's active top
+                        # interval (no blind ffill so untagged markers do not inherit upstream values).
+                        if (
+                            "top_fault_block" in z_merged.columns
+                            and z_merged["top_fault_block"].notna().any()
+                        ):
+                            merged["fault_block"] = z_merged["top_fault_block"]
+                        if (
+                            "top_pressure_system" in z_merged.columns
+                            and z_merged["top_pressure_system"].notna().any()
+                        ):
+                            merged["pressure_system"] = z_merged["top_pressure_system"]
                 elif "top_name" in merged.columns:
                     merged["zones"] = merged["top_name"].ffill()
 
@@ -2597,6 +2882,17 @@ async def get_cache_stats():
     }
 
 
+def _load_project_fluid_systems(project_id: int) -> Optional[pd.DataFrame]:
+    """Stored project-level fluid systems for handover export (None on failure)."""
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            return proj.get_fluid_systems(include_tops_systems=False)
+    except Exception as e:
+        logger.debug(f"Could not load fluid systems for project {project_id}: {e}")
+        return None
+
+
 def _collect_project_handover_bundles(
     project_id: int,
     well_names_filter: Optional[List[str]] = None,
@@ -2632,6 +2928,19 @@ def _collect_project_handover_bundles(
         proj_cfg: Dict[str, Any] = dict(
             getattr(proj._orm_project, "config_data", None) or {}
         )
+        # Merge saved volumetric_params / volumetric_summary from project ancillary data
+        try:
+            anc_data = (
+                proj.get_project_ancillary_data()
+                if hasattr(proj, "get_project_ancillary_data")
+                else {}
+            )
+            if isinstance(anc_data, dict):
+                for vol_k in ("volumetric_params", "volumetric_summary"):
+                    if vol_k in anc_data and vol_k not in proj_cfg:
+                        proj_cfg[vol_k] = anc_data[vol_k]
+        except Exception:
+            pass
         eph_proj_cfg = _ephemeral_well_configs.get((project_id, "__PROJECT__"))
         if isinstance(eph_proj_cfg, dict):
             proj_cfg.update(eph_proj_cfg)
@@ -2692,6 +3001,14 @@ def _collect_project_handover_bundles(
                     merged_h.update(eph_w_hdr)
                     b_dict["header"] = merged_h
                 b_dict["name"] = curr_n
+                # Live parameter/header edits that are not persisted yet (used by GATE-09)
+                b_dict["has_unsaved_edits"] = bool(
+                    (isinstance(eph_w_cfg, dict) and eph_w_cfg)
+                    or (isinstance(eph_w_hdr, dict) and eph_w_hdr)
+                )
+                b_dict["updated_at"] = str(
+                    getattr(well_obj._orm_well, "updated_at", "") or ""
+                )
                 return b_dict
 
         if len(target_wells) > 1:
@@ -2734,7 +3051,9 @@ def _collect_project_handover_bundles(
                     "header": eph_hdr,
                     "config": eph_cfg,
                     "data": eph_df,
-                    "formation_tops": pd.DataFrame(columns=["name", "depth"]),
+                    "formation_tops": pd.DataFrame(
+                        columns=["name", "depth", "fault_block", "pressure_system"]
+                    ),
                     "fluid_contacts": pd.DataFrame(columns=["name", "depth"]),
                     "perforations": pd.DataFrame(
                         columns=["name", "top", "bottom", "description"]
@@ -2833,6 +3152,7 @@ def export_project_handover(
             include_las=include_las,
             include_excel=include_excel,
             project_config=proj_cfg,
+            fluid_systems=_load_project_fluid_systems(project_id),
         )
         filename = f"{_sanitize_name(bundle_title)}_Handover.zip"
         return ZipStreamingResponse(
@@ -2848,6 +3168,354 @@ def export_project_handover(
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Failed to export handover package: {e}"
+        ) from e
+
+
+def _count_project_wells(project_id: int) -> Optional[int]:
+    """Count current (non-deleted, renamed-aware) wells in a project, incl. demo uploads."""
+    deleted = _demo_deleted_wells.get(project_id, set())
+    renamed = _demo_well_renames.get(project_id, {})
+    names: List[str] = []
+    try:
+        with get_db() as session:
+            names = [
+                str(w.name)
+                for w in session.query(db_models.Well).filter(
+                    db_models.Well.project_id == project_id
+                )
+            ]
+    except Exception as exc:
+        logger.debug(f"Could not count project wells: {exc}")
+    current = {
+        renamed.get(n, n)
+        for n in names
+        if n not in deleted and renamed.get(n, n) not in deleted
+    }
+    current |= {n for n in _ephemeral_wells.get(project_id, {}) if n not in deleted}
+    return len(current) or None
+
+
+def _apply_export_scope(
+    opts: Any, project_id: int, filter_list: Optional[List[str]], n_exported: int
+) -> None:
+    """Set ``opts.scope`` / ``opts.project_well_count`` from the well filter."""
+    total = _count_project_wells(project_id)
+    opts.project_well_count = total if total is not None else n_exported
+    opts.scope = (
+        "wells"
+        if filter_list and n_exported < (opts.project_well_count or 0)
+        else "project"
+    )
+
+
+def _package_filename(proj_name: str, profile: str) -> str:
+    import datetime as _dt
+
+    from quick_pp.handover import PACKAGE_ROOT_SUFFIX, _sanitize_name
+
+    suffix = PACKAGE_ROOT_SUFFIX.get(profile, "Handover")
+    stamp = _dt.date.today().isoformat()
+    return f"{_sanitize_name(proj_name)}_{suffix}_{stamp}.zip"
+
+
+def _persist_project_deliverables_config(
+    project_id: int, patch: Dict[str, Any]
+) -> bool:
+    """Persist deliverable export settings into `projects.config_data['deliverables']`."""
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from quick_pp.app.backend.services.workspace import _ephemeral_well_configs
+
+    clean_patch = _sanitize_for_json(patch)
+    if not isinstance(clean_patch, dict) or not clean_patch:
+        return False
+
+    persisted = False
+    if not is_demo_mode():
+        try:
+            with get_db() as session:
+                proj = session.get(db_models.Project, project_id)
+                if proj is not None:
+                    cfg = (
+                        dict(proj.config_data)
+                        if isinstance(proj.config_data, dict)
+                        else {}
+                    )
+                    deliv = (
+                        dict(cfg.get("deliverables"))
+                        if isinstance(cfg.get("deliverables"), dict)
+                        else {}
+                    )
+                    deliv.update(clean_patch)
+                    cfg["deliverables"] = _sanitize_for_json(deliv)
+                    explicit_b = parse_explicit_basis(clean_patch.get("poro_sat_basis"))
+                    if explicit_b is not None:
+                        cfg["poro_sat_basis"] = explicit_b
+                        cfg["deliverables"]["poro_sat_basis"] = explicit_b
+                    proj.config_data = cfg
+                    flag_modified(proj, "config_data")
+                    session.add(proj)
+                    persisted = True
+        except Exception as exc:
+            logger.debug(f"Could not persist project deliverables config: {exc}")
+            persisted = False
+
+    if not persisted:
+        eph_key = (project_id, "__PROJECT__")
+        cur_eph = dict(_ephemeral_well_configs.get(eph_key) or {})
+        deliv = (
+            dict(cur_eph.get("deliverables"))
+            if isinstance(cur_eph.get("deliverables"), dict)
+            else {}
+        )
+        deliv.update(clean_patch)
+        cur_eph["deliverables"] = deliv
+        explicit_b = parse_explicit_basis(clean_patch.get("poro_sat_basis"))
+        if explicit_b is not None:
+            cur_eph["poro_sat_basis"] = explicit_b
+            cur_eph["deliverables"]["poro_sat_basis"] = explicit_b
+        _ephemeral_well_configs[eph_key] = cur_eph
+
+    return persisted
+
+
+def _parse_deliverables_options(payload: Dict[str, Any]):
+    """Convert incoming JSON payload into a normalized `DeliverablesOptions` instance."""
+    from quick_pp.deliverables import DeliverablesOptions
+
+    raw_satnum = payload.get("satnum_mapping")
+    satnum_map: Optional[Dict[int, int]] = None
+    if isinstance(raw_satnum, dict) and raw_satnum:
+        satnum_map = {}
+        for k, v in raw_satnum.items():
+            try:
+                satnum_map[int(float(k))] = int(float(v))
+            except (TypeError, ValueError):
+                continue
+
+    raw_rock = payload.get("rock_compressibility")
+    rock_comp = (
+        [r for r in raw_rock if isinstance(r, dict)]
+        if isinstance(raw_rock, list)
+        else None
+    )
+
+    raw_dst = payload.get("dst_well_tests")
+    dst_tests = (
+        [d for d in raw_dst if isinstance(d, dict)]
+        if isinstance(raw_dst, list)
+        else None
+    )
+
+    cell_sz = payload.get("cell_size", 2.0)
+    try:
+        cell_sz_f: Optional[float] = float(cell_sz) if cell_sz is not None else 2.0
+    except (TypeError, ValueError):
+        cell_sz_f = 2.0
+
+    try:
+        omega_f = float(payload.get("perm_omega", 0.33))
+    except (TypeError, ValueError):
+        omega_f = 0.33
+
+    return DeliverablesOptions(
+        profile=str(payload.get("profile") or "full_handover"),
+        unit_system=str(payload.get("unit_system") or "FIELD"),
+        tvdss_sign=str(payload.get("tvdss_sign") or "positive_down"),
+        simulator=str(payload.get("simulator") or "eclipse"),
+        curve_set=str(payload.get("curve_set") or "auto"),
+        poro_sat_basis=str(payload.get("poro_sat_basis") or "auto"),
+        include_las=bool(payload.get("include_las", True)),
+        include_raw_logs=bool(payload.get("include_raw_logs", True)),
+        include_excel=bool(payload.get("include_excel", True)),
+        include_blocked_logs=bool(payload.get("include_blocked_logs", True)),
+        include_qc_plots=bool(payload.get("include_qc_plots", True)),
+        include_uncertainty_scenarios=bool(
+            payload.get("include_uncertainty_scenarios", True)
+        ),
+        include_resource_assessment=bool(
+            payload.get("include_resource_assessment", True)
+        ),
+        prms_classification=str(payload.get("prms_classification") or "CONTINGENT"),
+        prms_subclass=str(payload.get("prms_subclass") or ""),
+        cell_size=cell_sz_f,
+        perm_upscale_method=str(payload.get("perm_upscale_method") or "geometric"),
+        perm_omega=omega_f,
+        satnum_mapping=satnum_map,
+        rock_compressibility=rock_comp,
+        dst_well_tests=dst_tests,
+    )
+
+
+@router.post(
+    "/projects/{project_id}/export/preflight",
+    summary="Run Pre-Flight Subsurface Gate Checks before Static/Dynamic Deliverables Export",
+)
+def preflight_project_deliverables(
+    project_id: int,
+    payload: Optional[Dict[str, Any]] = None,
+):
+    """Evaluate all 8 pre-flight gate checks, detected RTs/SATNUMs, EQUIL compartments, and Static-Dynamic reconciliation."""
+    from quick_pp.deliverables import (
+        build_dynamic_model_deliverables,
+        build_resource_assessment_deliverables,
+        build_rt_to_satnum_mapping,
+        build_static_model_deliverables,
+        resolve_deliverables_context,
+        run_preflight_validation,
+    )
+
+    body = dict(payload or {})
+    try:
+        raw_wells = body.get("wells")
+        filter_list: Optional[List[str]] = None
+        if isinstance(raw_wells, list) and raw_wells:
+            filter_list = [str(w).strip() for w in raw_wells if str(w).strip()]
+        elif isinstance(raw_wells, str) and raw_wells.strip():
+            filter_list = [w.strip() for w in raw_wells.split(",") if w.strip()]
+
+        proj_name, proj_desc, wells_bundle, proj_cfg = (
+            _collect_project_handover_bundles(
+                project_id=project_id, well_names_filter=filter_list
+            )
+        )
+        if not wells_bundle:
+            raise ValueError("No matching wells found for pre-flight check.")
+
+        opts = _parse_deliverables_options(body)
+        _apply_export_scope(opts, project_id, filter_list, len(wells_bundle))
+        # Skip PNG generation during fast pre-flight preview
+        opts.include_qc_plots = False
+
+        ctx = resolve_deliverables_context(
+            project_name=proj_name,
+            project_description=proj_desc,
+            wells_bundle=wells_bundle,
+            project_config=proj_cfg,
+            options=opts,
+        )
+        satnum_map, _ = build_rt_to_satnum_mapping(ctx)
+        static_bundle = build_static_model_deliverables(ctx, satnum_map=satnum_map)
+        dynamic_bundle = build_dynamic_model_deliverables(
+            ctx, shf_df=static_bundle.shf_table_df
+        )
+        report = run_preflight_validation(ctx, static_bundle, dynamic_bundle)
+        resource_bundle = build_resource_assessment_deliverables(
+            ctx, static_bundle, dynamic_bundle
+        )
+
+        return _sanitize_for_json(
+            {
+                "project_id": project_id,
+                "project_name": proj_name,
+                "wells_count": len(ctx.wells),
+                "well_names": [w.name for w in ctx.wells],
+                "scope": opts.scope,
+                "project_well_count": opts.project_well_count,
+                "unit_system": ctx.units.unit_system,
+                "tvdss_sign": ctx.units.tvdss_sign,
+                "poro_sat_basis": ctx.poro_sat_basis,
+                "basis_contract_banner": ctx.basis_contract_banner,
+                "satnum_map": {
+                    str(k): int(v) for k, v in dynamic_bundle.satnum_map.items()
+                },
+                "rt_satnum_rows": dynamic_bundle.rt_satnum_df.replace(
+                    {np.nan: None}
+                ).to_dict(orient="records"),
+                "equil_compartments": dynamic_bundle.equil_df.replace(
+                    {np.nan: None}
+                ).to_dict(orient="records"),
+                "rock_compressibility": dynamic_bundle.rock_comp_df.replace(
+                    {np.nan: None}
+                ).to_dict(orient="records"),
+                "prms_readiness": resource_bundle.readiness_dict(),
+                "saved_deliverables_config": ctx.deliverables_config,
+                "validation": report.to_dict(),
+            }
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to run deliverables pre-flight: {e}"
+        ) from e
+
+
+@router.post(
+    "/projects/{project_id}/export/deliverables",
+    summary="Export Static, Dynamic, or Full Subsurface Model Deliverables (.zip)",
+)
+def export_project_deliverables(
+    project_id: int,
+    payload: Optional[Dict[str, Any]] = None,
+):
+    """Build and stream profile-specific Static / Dynamic / Full deliverables package (.zip) and persist settings."""
+    from quick_pp.handover import build_handover_archive_bytes
+
+    body = dict(payload or {})
+    try:
+        raw_wells = body.get("wells")
+        filter_list: Optional[List[str]] = None
+        if isinstance(raw_wells, list) and raw_wells:
+            filter_list = [str(w).strip() for w in raw_wells if str(w).strip()]
+        elif isinstance(raw_wells, str) and raw_wells.strip():
+            filter_list = [w.strip() for w in raw_wells.split(",") if w.strip()]
+
+        opts = _parse_deliverables_options(body)
+        if body.get("persist_settings", True):
+            persist_patch: Dict[str, Any] = {
+                "unit_system": opts.unit_system,
+                "tvdss_sign": opts.tvdss_sign,
+                "simulator": opts.simulator,
+                "poro_sat_basis": opts.poro_sat_basis,
+                "curve_set": opts.curve_set,
+                "cell_size": opts.cell_size,
+                "prms_classification": opts.prms_classification,
+                "prms_subclass": opts.prms_subclass,
+            }
+            if opts.satnum_mapping is not None:
+                persist_patch["satnum_mapping"] = {
+                    str(k): int(v) for k, v in opts.satnum_mapping.items()
+                }
+            if opts.rock_compressibility is not None:
+                persist_patch["rock_compressibility"] = opts.rock_compressibility
+            if opts.dst_well_tests is not None:
+                persist_patch["dst_well_tests"] = opts.dst_well_tests
+            _persist_project_deliverables_config(project_id, persist_patch)
+
+        proj_name, proj_desc, wells_bundle, proj_cfg = (
+            _collect_project_handover_bundles(
+                project_id=project_id, well_names_filter=filter_list
+            )
+        )
+        if not wells_bundle:
+            raise ValueError("No matching wells found to export.")
+        _apply_export_scope(opts, project_id, filter_list, len(wells_bundle))
+
+        zip_bytes = build_handover_archive_bytes(
+            project_name=proj_name,
+            project_description=proj_desc,
+            wells_bundle=wells_bundle,
+            include_las=opts.include_las,
+            include_excel=opts.include_excel,
+            project_config=proj_cfg,
+            options=opts,
+            fluid_systems=_load_project_fluid_systems(project_id),
+        )
+        filename = _package_filename(proj_name, opts.normalized_profile())
+        return ZipStreamingResponse(
+            io.BytesIO(zip_bytes),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Content-Length": str(len(zip_bytes)),
+            },
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to export deliverables package: {e}"
         ) from e
 
 

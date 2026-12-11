@@ -78,6 +78,7 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 			shaleSolidDensity: 2.7,
 			shalePorosity: 0.2,
 			shaleIneffectiveFraction: 1,
+			phitSource: 'method',
 			porosityMethod: 'den',
 			sonicFluidDt: 190,
 			logCorrectionMode: 'none',
@@ -122,7 +123,9 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 		rwVal: 0.05,
 		waterSalinity: 30000,
 		rsh: 2.0,
+		swbMode: 'phie_phit',
 		swb: 0.2,
+		rwbMode: 'shale',
 		rwb: 0.1,
 		fwl: 0,
 		bypassManualOverrides: false,
@@ -555,6 +558,12 @@ function legacyWellEntry(
 						: cfg.porosity_method_key
 						? 'neu_den'
 						: undefined,
+			phitSource:
+				cfg.phit_source === 'multi_mineral'
+					? 'multi_mineral'
+					: cfg.phit_source
+						? 'method'
+						: undefined,
 			sonicFluidDt: num(cfg.sonic_fluid_dt),
 			grClean: num(cfg.gr_clean ?? (cfg.litho_model_key === 'vsh_bulk' && cfg.bulk_shale?.gamma_source === 'gr' ? cfg.bulk_shale?.gamma_clean : undefined)),
 			grClay: num(cfg.gr_clay ?? (cfg.litho_model_key === 'vsh_bulk' && cfg.bulk_shale?.gamma_source === 'gr' ? cfg.bulk_shale?.gamma_shale : undefined)),
@@ -594,7 +603,13 @@ function legacyWellEntry(
 			waterSalinity: num(cfg.water_salinity),
 			rwPickett: num(cfg.rw_val),
 			rsh: num(cfg.sw_rsh),
+			swbMode: ['phie_phit', 'vsh_phish', 'constant'].includes(cfg.sw_swb_mode)
+				? cfg.sw_swb_mode
+				: undefined,
 			swb: num(cfg.sw_swb),
+			rwbMode: ['shale', 'clavier_temp', 'constant'].includes(cfg.sw_rwb_mode)
+				? cfg.sw_rwb_mode
+				: undefined,
 			rwb: num(cfg.sw_rwb)
 		});
 		return { params, selection: wellSel, label: 'Whole well (legacy)', saved_at: '' };

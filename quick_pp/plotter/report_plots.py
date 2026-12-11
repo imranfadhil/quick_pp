@@ -262,13 +262,13 @@ def _get_numeric_series(
 def _sat_basis_names(cutoffs: Optional[Dict[str, Any]]) -> Tuple[str, str, str]:
     """Return (basis, porosity curve, saturation curve) from a report cut-off dict.
 
-    The dict may carry ``sat_basis`` ('effective' default, or 'total'). The pair is exact: PHIE/SWE for
-    effective, PHIT/SWT for total. Plots must not substitute one basis for the other.
+    The dict may carry ``sat_basis`` ('total' default, or 'effective'). The pair is exact: PHIT/SWT for
+    total, PHIE/SWE for effective. Plots must not substitute one basis for the other.
     """
-    basis = str((cutoffs or {}).get("sat_basis") or "effective").strip().lower()
-    if basis == "total":
-        return "total", "PHIT", "SWT"
-    return "effective", "PHIE", "SWE"
+    basis = str((cutoffs or {}).get("sat_basis") or "total").strip().lower()
+    if basis == "effective":
+        return "effective", "PHIE", "SWE"
+    return "total", "PHIT", "SWT"
 
 
 def _basis_cutoff_value(
@@ -2492,7 +2492,10 @@ def generate_rock_typing_perm_plot(
                 )
 
         # Overlay Cloud Transform P10/P50/P90 conditional envelope when active
-        if str(pt_sum.get("equation_type") or "").lower() in ("cloud_transform", "cloud"):
+        if str(pt_sum.get("equation_type") or "").lower() in (
+            "cloud_transform",
+            "cloud",
+        ):
             p10_s = _get_numeric_series(sub, "PERM_CLOUD_P10")
             p50_s = _get_numeric_series(sub, "PERM_CLOUD_P50")
             p90_s = _get_numeric_series(sub, "PERM_CLOUD_P90")
@@ -2515,7 +2518,9 @@ def generate_rock_typing_perm_plot(
                 # Bin into ~25 porosity quantiles for a clean smooth envelope
                 n_bins = min(25, max(5, len(x_env) // 10))
                 splits = np.array_split(np.arange(len(x_env)), n_bins)
-                bx = np.array([float(np.median(x_env[s])) for s in splits if len(s) > 0])
+                bx = np.array(
+                    [float(np.median(x_env[s])) for s in splits if len(s) > 0]
+                )
                 b10 = np.array([float(np.median(y10[s])) for s in splits if len(s) > 0])
                 b50 = np.array([float(np.median(y50[s])) for s in splits if len(s) > 0])
                 b90 = np.array([float(np.median(y90[s])) for s in splits if len(s) > 0])
@@ -2783,7 +2788,7 @@ def generate_pickett_plot(
     fwl: Optional[float] = None,
     fwl_basis: Optional[str] = None,
     target_zones: Optional[Sequence[str]] = None,
-    sat_basis: str = "effective",
+    sat_basis: str = "total",
     depth_unit: str = "m",
     output_dir: Optional[Union[str, Path]] = None,
     url_prefix: Optional[str] = None,
@@ -2830,7 +2835,10 @@ def generate_pickett_plot(
     phit = _get_numeric_series(sub, *phi_cands)
     active_phi_lbl = (
         phi_cands[0]
-        if (phi_cands[0] in sub.columns and pd.to_numeric(sub[phi_cands[0]], errors="coerce").notna().any())
+        if (
+            phi_cands[0] in sub.columns
+            and pd.to_numeric(sub[phi_cands[0]], errors="coerce").notna().any()
+        )
         else phi_cands[1]
     )
     vclay = _get_numeric_series(sub, "VCLAY", "GR_ENV_CORR", "GR")
@@ -2874,7 +2882,9 @@ def generate_pickett_plot(
         ax1.set_xlim(0.1, 1000.0)
         ax1.set_ylim(0.02, 0.50)
         ax1.set_xlabel("True Resistivity Rt (Ω·m)", fontsize=8.5, fontweight="bold")
-        ax1.set_ylabel(f"Porosity {active_phi_lbl} (v/v)", fontsize=8.5, fontweight="bold")
+        ax1.set_ylabel(
+            f"Porosity {active_phi_lbl} (v/v)", fontsize=8.5, fontweight="bold"
+        )
         ax1.set_title(
             f"Pickett Plot (Rw={rw:.3f}, a={a:.1f}, m={m:.2f}, n={n:.1f})",
             fontsize=8.6,
@@ -2894,7 +2904,9 @@ def generate_pickett_plot(
             s=12,
             alpha=0.65,
         )
-        phi_lin = np.linspace(0.0, min(0.45, max(0.35, float(np.nanpercentile(phi_v, 98)) * 1.15)), 50)
+        phi_lin = np.linspace(
+            0.0, min(0.45, max(0.35, float(np.nanpercentile(phi_v, 98)) * 1.15)), 50
+        )
         y_cap = max(float(np.nanpercentile(y_hingle, 98)) * 1.25, 0.25)
         for sw_iso, col, ls in [
             (1.0, "#1d4ed8", "-"),
@@ -2912,8 +2924,12 @@ def generate_pickett_plot(
             )
         ax_hingle.set_xlim(0.0, float(phi_lin[-1]))
         ax_hingle.set_ylim(0.0, y_cap)
-        ax_hingle.set_xlabel(f"Porosity {active_phi_lbl} (v/v)", fontsize=8.5, fontweight="bold")
-        ax_hingle.set_ylabel(f"Rt^(-1/m)  [m={m_eff:.2f}]", fontsize=8.5, fontweight="bold")
+        ax_hingle.set_xlabel(
+            f"Porosity {active_phi_lbl} (v/v)", fontsize=8.5, fontweight="bold"
+        )
+        ax_hingle.set_ylabel(
+            f"Rt^(-1/m)  [m={m_eff:.2f}]", fontsize=8.5, fontweight="bold"
+        )
         ax_hingle.set_title(
             "Hingle Linear Plot (Matrix & Ro Intercept QC)",
             fontsize=8.6,
@@ -2936,13 +2952,20 @@ def generate_pickett_plot(
     depth_label = (
         f"Depth TVDss ({d_unit_lbl})"
         if "TVDSS" in sub.columns
-        else (f"Depth TVD ({d_unit_lbl})" if "TVD" in sub.columns else f"Depth ({d_unit_lbl})")
+        else (
+            f"Depth TVD ({d_unit_lbl})"
+            if "TVD" in sub.columns
+            else f"Depth ({d_unit_lbl})"
+        )
     )
     sw_cands = ("SWE", "SWT", "SW") if sat_sw_name == "SWE" else ("SWT", "SWE", "SW")
     swt = _get_numeric_series(sub, *sw_cands)
     active_sw_lbl = (
         sw_cands[0]
-        if (sw_cands[0] in sub.columns and pd.to_numeric(sub[sw_cands[0]], errors="coerce").notna().any())
+        if (
+            sw_cands[0] in sub.columns
+            and pd.to_numeric(sub[sw_cands[0]], errors="coerce").notna().any()
+        )
         else sat_sw_name
     )
     shf = _get_numeric_series(sub, "SHF")
@@ -2983,7 +3006,9 @@ def generate_pickett_plot(
             )
         ax2.invert_yaxis()
         ax2.set_xlim(0.0, 1.05)
-        ax2.set_xlabel(f"Water Saturation {active_sw_lbl} (v/v)", fontsize=8.5, fontweight="bold")
+        ax2.set_xlabel(
+            f"Water Saturation {active_sw_lbl} (v/v)", fontsize=8.5, fontweight="bold"
+        )
         ax2.set_ylabel(depth_label, fontsize=8.5, fontweight="bold")
         ax2.set_title(
             "Saturation Profile & Contact Reconciliation",
@@ -4458,7 +4483,14 @@ def generate_badhole_rhob_qc_plot(
         lo = min(float(np.nanpercentile(x, 1)), 1.95)
         hi = max(float(np.nanpercentile(x, 99)), 2.85)
         ax1.plot([lo, hi], [lo, hi], "k--", lw=1.2, label="1:1 Parity")
-        ax1.plot([lo, hi], [lo + 0.05, hi + 0.05], ":", color="#64748b", lw=1.0, label="±0.05 g/cc")
+        ax1.plot(
+            [lo, hi],
+            [lo + 0.05, hi + 0.05],
+            ":",
+            color="#64748b",
+            lw=1.0,
+            label="±0.05 g/cc",
+        )
         ax1.plot([lo, hi], [lo - 0.05, hi - 0.05], ":", color="#64748b", lw=1.0)
         summary = badhole_rhob_summary or {}
         r2_s = summary.get("good_hole_r2")
@@ -4468,7 +4500,9 @@ def generate_badhole_rhob_qc_plot(
             if r2_s is not None and rmse_s is not None
             else f"n={int(good_mask.sum())} good-hole samples"
         )
-        ax1.set_title(f"Good-Hole Calibration ({stat_txt})", fontsize=8.8, fontweight="bold")
+        ax1.set_title(
+            f"Good-Hole Calibration ({stat_txt})", fontsize=8.8, fontweight="bold"
+        )
         ax1.set_xlabel("Measured RHOB (g/cc)", fontsize=8.5, fontweight="bold")
         ax1.set_ylabel("Synthetic RHOB_SYN (g/cc)", fontsize=8.5, fontweight="bold")
         ax1.legend(loc="upper left", fontsize=7.2)
@@ -4484,16 +4518,26 @@ def generate_badhole_rhob_qc_plot(
         if "WELL_NAME" in sub.columns and sub["WELL_NAME"].nunique() > 1:
             best_w = (
                 sub.groupby("WELL_NAME")
-                .apply(lambda g: int((_get_numeric_series(g, "DEN_CORR_FLAG").fillna(0) >= 0.5).sum()))
+                .apply(
+                    lambda g: int(
+                        (_get_numeric_series(g, "DEN_CORR_FLAG").fillna(0) >= 0.5).sum()
+                    )
+                )
                 .idxmax()
             )
             plot_sub = sub[sub["WELL_NAME"] == best_w]
         d_vals = _get_numeric_series(plot_sub, "DEPTH").to_numpy(dtype=float) * d_scale
-        r_raw = _get_numeric_series(plot_sub, "RHOB_ORI", "RHOB_ENV_CORR", "RHOB").to_numpy(dtype=float)
+        r_raw = _get_numeric_series(
+            plot_sub, "RHOB_ORI", "RHOB_ENV_CORR", "RHOB"
+        ).to_numpy(dtype=float)
         r_cor = _get_numeric_series(plot_sub, "RHOB_DEN_CORR").to_numpy(dtype=float)
-        bh_p = (_get_numeric_series(plot_sub, "BADHOLE", "BAD_HOLE").fillna(0.0) >= 0.5).to_numpy()
+        bh_p = (
+            _get_numeric_series(plot_sub, "BADHOLE", "BAD_HOLE").fillna(0.0) >= 0.5
+        ).to_numpy()
         ax2.plot(r_raw, d_vals, color="#94a3b8", lw=1.1, label="Original RHOB")
-        ax2.plot(r_cor, d_vals, color="#dc2626", lw=1.3, label="Reconstructed RHOB_DEN_CORR")
+        ax2.plot(
+            r_cor, d_vals, color="#dc2626", lw=1.3, label="Reconstructed RHOB_DEN_CORR"
+        )
         if bh_p.any():
             ax2.fill_betweenx(
                 d_vals,
@@ -4507,8 +4551,14 @@ def generate_badhole_rhob_qc_plot(
         ax2.invert_yaxis()
         ax2.set_xlim(1.85, 2.95)
         ax2.set_xlabel("Bulk Density (g/cc)", fontsize=8.5, fontweight="bold")
-        ax2.set_ylabel(f"Measured Depth ({d_unit_lbl} MD)", fontsize=8.5, fontweight="bold")
-        ax2.set_title("Washout Repair Profile (Raw vs Reconstructed RHOB)", fontsize=8.8, fontweight="bold")
+        ax2.set_ylabel(
+            f"Measured Depth ({d_unit_lbl} MD)", fontsize=8.5, fontweight="bold"
+        )
+        ax2.set_title(
+            "Washout Repair Profile (Raw vs Reconstructed RHOB)",
+            fontsize=8.8,
+            fontweight="bold",
+        )
         ax2.legend(loc="lower left", fontsize=7.2)
         ax2.grid(True, linestyle=":", alpha=0.5)
     else:
@@ -4578,16 +4628,24 @@ def generate_facies_drt_qc_plot(
             if rho_s is not None and kap_s is not None
             else "Row-Normalized Contingency"
         )
-        ax1.set_title(f"Core Facies × Estimated DRT ({sub_t})", fontsize=8.8, fontweight="bold")
-        ax1.set_xlabel("Estimated Discrete Rock Type (DRT)", fontsize=8.5, fontweight="bold")
+        ax1.set_title(
+            f"Core Facies × Estimated DRT ({sub_t})", fontsize=8.8, fontweight="bold"
+        )
+        ax1.set_xlabel(
+            "Estimated Discrete Rock Type (DRT)", fontsize=8.5, fontweight="bold"
+        )
         ax1.set_ylabel("Core Geological Facies", fontsize=8.5, fontweight="bold")
     else:
-        ax1.text(0.5, 0.5, "Insufficient Facies × DRT overlap", ha="center", va="center")
+        ax1.text(
+            0.5, 0.5, "Insufficient Facies × DRT overlap", ha="center", va="center"
+        )
 
     per_f = (facies_drt_summary or {}).get("per_facies") or []
     if per_f:
         f_names = [str(r.get("facies", ""))[:18] for r in per_f]
-        k_meds = [float(r.get("median_perm") or r.get("median_fzi") or 0.0) for r in per_f]
+        k_meds = [
+            float(r.get("median_perm") or r.get("median_fzi") or 0.0) for r in per_f
+        ]
         metric_lbl = (
             "Median Core Perm (mD)"
             if any(r.get("median_perm") for r in per_f)
@@ -4606,7 +4664,9 @@ def generate_facies_drt_qc_plot(
         if max(k_meds, default=0.0) > 10.0:
             ax2.set_xscale("log")
         ax2.set_xlabel(metric_lbl, fontsize=8.5, fontweight="bold")
-        ax2.set_title("Per-Facies Petrophysical Ranking", fontsize=8.8, fontweight="bold")
+        ax2.set_title(
+            "Per-Facies Petrophysical Ranking", fontsize=8.8, fontweight="bold"
+        )
         ax2.grid(True, axis="x", linestyle=":", alpha=0.5)
         for bar, r in zip(bars, per_f, strict=False):
             n_pt = int(r.get("overlap_count", r.get("count", 0)))
@@ -4663,10 +4723,26 @@ def generate_mud_gas_plot(
     c13 = _get_numeric_series(sub, "GAS_C1_C3")
 
     peaks = (mud_gas_summary or {}).get("peaks_table") or []
-    pk_wh = [float(p["wh"]) for p in peaks if p.get("wh") is not None and p.get("bh") is not None]
-    pk_bh = [float(p["bh"]) for p in peaks if p.get("wh") is not None and p.get("bh") is not None]
-    pk_c12 = [float(p["c1_c2"]) for p in peaks if p.get("c1_c2") is not None and p.get("c1_c3") is not None]
-    pk_c13 = [float(p["c1_c3"]) for p in peaks if p.get("c1_c2") is not None and p.get("c1_c3") is not None]
+    pk_wh = [
+        float(p["wh"])
+        for p in peaks
+        if p.get("wh") is not None and p.get("bh") is not None
+    ]
+    pk_bh = [
+        float(p["bh"])
+        for p in peaks
+        if p.get("wh") is not None and p.get("bh") is not None
+    ]
+    pk_c12 = [
+        float(p["c1_c2"])
+        for p in peaks
+        if p.get("c1_c2") is not None and p.get("c1_c3") is not None
+    ]
+    pk_c13 = [
+        float(p["c1_c3"])
+        for p in peaks
+        if p.get("c1_c2") is not None and p.get("c1_c3") is not None
+    ]
 
     # Panel 1: Haworth Wetness (Wh) vs Balance (Bh)
     m_hb = wh.notna() & bh.notna() & (wh >= 0) & (bh > 0)
@@ -4677,7 +4753,9 @@ def generate_mud_gas_plot(
             if len(xv) > 2000:
                 idx = np.linspace(0, len(xv) - 1, 2000, dtype=int)
                 xv, yv = xv[idx], yv[idx]
-            ax1.scatter(xv, yv, s=12, alpha=0.55, color="#0ea5e9", label="Log Mud-Gas Samples")
+            ax1.scatter(
+                xv, yv, s=12, alpha=0.55, color="#0ea5e9", label="Log Mud-Gas Samples"
+            )
         if pk_wh:
             ax1.scatter(
                 pk_wh,
@@ -4690,15 +4768,23 @@ def generate_mud_gas_plot(
                 label="Gas Show Peaks",
             )
         ax1.axvline(0.5, color="#64748b", linestyle=":", lw=1.0)
-        ax1.axvline(17.5, color="#16a34a", linestyle="--", lw=1.1, label="Oil/Gas Wh=17.5%")
-        ax1.axvline(40.0, color="#9333ea", linestyle="--", lw=1.0, label="Residual Wh=40%")
+        ax1.axvline(
+            17.5, color="#16a34a", linestyle="--", lw=1.1, label="Oil/Gas Wh=17.5%"
+        )
+        ax1.axvline(
+            40.0, color="#9333ea", linestyle="--", lw=1.0, label="Residual Wh=40%"
+        )
         ax1.axhline(100.0, color="#ea580c", linestyle=":", lw=1.0)
         ax1.set_yscale("log")
         ax1.set_xlim(0.0, 65.0)
         ax1.set_ylim(0.1, 1000.0)
         ax1.set_xlabel("Haworth Wetness Ratio Wh (%)", fontsize=8.5, fontweight="bold")
         ax1.set_ylabel("Haworth Balance Ratio Bh", fontsize=8.5, fontweight="bold")
-        ax1.set_title("Haworth Gas Ratio Fluid Diagnostic (Wh vs Bh)", fontsize=8.8, fontweight="bold")
+        ax1.set_title(
+            "Haworth Gas Ratio Fluid Diagnostic (Wh vs Bh)",
+            fontsize=8.8,
+            fontweight="bold",
+        )
         ax1.legend(loc="upper right", fontsize=7.0)
         ax1.grid(True, which="both", linestyle=":", alpha=0.5)
     else:
@@ -4725,15 +4811,31 @@ def generate_mud_gas_plot(
                 zorder=5,
                 label="Gas Show Peaks",
             )
-        ax2.axvspan(2.0, 15.0, color="#16a34a", alpha=0.08, label="Pixler Oil Window (C1/C2: 2–15)")
-        ax2.axvspan(15.0, 65.0, color="#ea580c", alpha=0.08, label="Pixler Gas Window (C1/C2: 15–65)")
+        ax2.axvspan(
+            2.0,
+            15.0,
+            color="#16a34a",
+            alpha=0.08,
+            label="Pixler Oil Window (C1/C2: 2–15)",
+        )
+        ax2.axvspan(
+            15.0,
+            65.0,
+            color="#ea580c",
+            alpha=0.08,
+            label="Pixler Gas Window (C1/C2: 15–65)",
+        )
         ax2.set_xscale("log")
         ax2.set_yscale("log")
         ax2.set_xlim(1.0, 200.0)
         ax2.set_ylim(1.0, 500.0)
         ax2.set_xlabel("Pixler Ratio C1 / C2", fontsize=8.5, fontweight="bold")
         ax2.set_ylabel("Pixler Ratio C1 / C3", fontsize=8.5, fontweight="bold")
-        ax2.set_title("Pixler Hydrocarbon Typing (C1/C2 vs C1/C3)", fontsize=8.8, fontweight="bold")
+        ax2.set_title(
+            "Pixler Hydrocarbon Typing (C1/C2 vs C1/C3)",
+            fontsize=8.8,
+            fontweight="bold",
+        )
         ax2.legend(loc="lower right", fontsize=7.0)
         ax2.grid(True, which="both", linestyle=":", alpha=0.5)
     else:

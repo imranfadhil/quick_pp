@@ -91,7 +91,15 @@ def test_batch_conditioning_preserves_ori_and_qaqc_reset_restores_and_clears(
         )
     }
 
-    def fake_load_multi(_pid, well_names, min_depth, max_depth, zones):
+    def fake_load_multi(
+        _pid,
+        well_names=None,
+        min_depth=None,
+        max_depth=None,
+        zones=None,
+        fault_blocks=None,
+        pressure_systems=None,
+    ):
         names = well_names or list(store.keys())
         return [store[n].copy() for n in names if n in store]
 

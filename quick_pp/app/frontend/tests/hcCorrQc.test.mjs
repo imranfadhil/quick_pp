@@ -250,6 +250,10 @@ test('buildHcCorrQcPlot renders all four views (crossover, tracks, delta, vector
 	assert.ok(vec.traces.some((t) => t.name === 'HC-Corrected'));
 	assert.ok(vec.traces.some((t) => t.name === 'SSC Triangle'));
 	assert.ok(vec.traces.some((t) => String(t.name).startsWith('Fluid Angle')));
+	assert.ok(vec.layout.xaxis.range[0] < 1.0 && vec.layout.xaxis.range[1] > 1.0);
+	assert.ok(vec.layout.yaxis.range[0] > 1.0 && vec.layout.yaxis.range[1] < 1.0);
+	assert.equal(vec.layout.shapes[0].x1, vec.layout.xaxis.range[1]);
+	assert.equal(vec.layout.shapes[0].y0, vec.layout.yaxis.range[1]);
 });
 
 test('dynamic fluid angle guide and confidence-weighted water-zone null check stay synced with backend', () => {

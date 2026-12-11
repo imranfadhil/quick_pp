@@ -28,6 +28,23 @@
 
 	// Log-level & Zonal Monte Carlo Uncertainty state
 	let zoneUncertaintySummary = $state<Record<string, any>[]>([]);
+	let wellUncertaintyTotals = $state<{
+		gross: number;
+		hcpv_low: number;
+		hcpv_p50: number;
+		hcpv_high: number;
+		hcpv_mean: number;
+		hcpv_std: number;
+		net_low: number;
+		net_p50: number;
+		net_high: number;
+		ntg_low: number;
+		ntg_p50: number;
+		ntg_high: number;
+	} | null>(null);
+	let uncertaintySensitivity = $state<
+		Array<{ param: string; label: string; spearman_r: number; variance_pct: number }>
+	>([]);
 
 	let uniqueZoneCount = $derived(
 		new Set(
@@ -37,14 +54,99 @@
 		).size
 	);
 
-	// Volumetric LHS STOIIP Monte Carlo state
-	let stoiipMcResult = $state<{
-		p10: number;
-		p50: number;
-		p90: number;
-		mean: number;
-		std: number;
-	} | null>(null);
+	// Guard against legacy saved config having uncMetric='stoiip'
+	let activeUncMetric = $derived<ResSumUncMetric>(
+		(['hcpv', 'net', 'ntg', 'phit', 'swt', 'bvhc'] as const).includes(rp.uncMetric as any)
+			? (rp.uncMetric as ResSumUncMetric)
+			: 'hcpv'
+	);
+	type ResSumUncMetric = 'hcpv' | 'net' | 'ntg' | 'phit' | 'swt' | 'bvhc';
+
+	// Active petrophysical centers pulled live from Step 3 (Lithology/Porosity) & Step 5 (Saturation)
+	let uncSeedSummary = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		const sp = workbench.saturationParams;
+		const isCarb = (lp.model || '').toLowerCase().includes('carb');
+		const rhoMa = isCarb ? 2.71 : lp.drySandRhob || 2.65;
+		const rhoSh = lp.dryClayRhob || (isCarb ? 2.78 : 2.68);
+		const rwLabel =
+			sp.rwMode === 'pickett' && sp.rwPickett > 0
+				? `${sp.rwPickett.toFixed(3)} Ω·m`
+				: sp.waterSalinity > 0
+					? `${Math.round(sp.waterSalinity).toLocaleString()} ppm`
+					: '0.080 Ω·m';
+		return {
+			modelLabel: isCarb ? 'Carbonate' : 'SSC',
+			satLabel: sp.method === 'archie' ? 'Archie' : 'Waxman-Smits',
+			a: sp.a || 1.0,
+			m: sp.m || 2.0,
+			n: sp.n || 2.0,
+			rwLabel,
+			rhoMa,
+			rhoSh
+		};
+	});
+
+	function buildUncertaintyPayload() {
+		const lp = workbench.lithoParams;
+		const sp = workbench.saturationParams;
+		const isCarb = (lp.model || '').toLowerCase().includes('carb');
+		const rhoMaCenter = isCarb ? 2.71 : lp.drySandRhob || 2.65;
+		const rhoShCenter = lp.dryClayRhob || (isCarb ? 2.78 : 2.68);
+		const aCenter = sp.a || 1.0;
+		const mCenter = sp.m || 2.0;
+		const nCenter = sp.n || 2.0;
+
+		const bounded = (
+			center: number,
+			half: number,
+			lo: number,
+			hi: number
+		): number | [number, number, number, number] => {
+			if (!Number.isFinite(half) || half <= 1e-6) return center;
+			const mn = Math.max(lo, center - half);
+			const mx = Math.min(hi, center + half);
+			const mean = Math.min(mx, Math.max(mn, center));
+			return [mn, mx, mean, Math.max(1e-4, half / 2)];
+		};
+
+		const rwRel = Math.max(0, rp.uncRwRelPct ?? 20) / 100;
+		const paramBounds: Record<string, number | [number, number, number, number]> = {
+			a: aCenter,
+			m: bounded(mCenter, rp.uncMHalf ?? 0.15, 1.1, 3.0),
+			n: bounded(nCenter, rp.uncNHalf ?? 0.15, 1.1, 3.5),
+			rho_ma: bounded(rhoMaCenter, rp.uncRhoMaHalf ?? 0.03, 2.5, 2.95),
+			rho_sh: bounded(rhoShCenter, rp.uncRhoShHalf ?? 0.06, 2.2, 2.95)
+		};
+
+		let waterSalinity: number | null = null;
+		if (sp.rwMode === 'pickett' && sp.rwPickett > 0) {
+			paramBounds.rw = bounded(sp.rwPickett, sp.rwPickett * rwRel, 0.005, 5.0);
+		} else if (sp.waterSalinity > 0) {
+			waterSalinity = sp.waterSalinity;
+			paramBounds.rw_scale = bounded(1.0, rwRel, 0.25, 2.5);
+		} else {
+			paramBounds.rw = bounded(0.08, 0.08 * rwRel, 0.005, 5.0);
+		}
+
+		return {
+			saturation_method: sp.method === 'archie' ? 'archie' : 'waxman_smits',
+			param_bounds: paramBounds,
+			water_salinity: waterSalinity
+		};
+	}
+
+	// Reset cached uncertainty results when switching wells
+	let lastUncWellKey = $state('');
+	$effect(() => {
+		const wk = `${workbench.projectId ?? ''}::${workbench.wellId ?? ''}`;
+		if (wk !== lastUncWellKey) {
+			lastUncWellKey = wk;
+			zoneUncertaintySummary = [];
+			wellUncertaintyTotals = null;
+			uncertaintySensitivity = [];
+		}
+	});
 
 	// Cutoff Sensitivity & PRMS Optimization state
 	// Cutoff & volumetric pair chosen for Reservoir Summary (PHIE/SWE or PHIT/SWT).
@@ -189,6 +291,7 @@
 		wellData.isCalculating = true;
 		wellData.lastError = null;
 		try {
+			const uncPayload = rp.includeUncertainty ? buildUncertaintyPayload() : null;
 			const data = await postJson<any>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/wells/${encodeURIComponent(workbench.wellId)}/reservoir_summary`,
 				{
@@ -208,6 +311,7 @@
 					omega: rp.omega,
 					include_uncertainty: rp.includeUncertainty,
 					n_samples: rp.nSamples,
+					...(uncPayload ?? {}),
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
 					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
@@ -258,6 +362,8 @@
 				}
 			}
 			zoneUncertaintySummary = dedupedUnc;
+			wellUncertaintyTotals = data.uncertainty?.well_totals ?? null;
+			uncertaintySensitivity = data.uncertainty?.sensitivity ?? [];
 
 			// Also compute Cardwell-Parsons permeability bounds if PERM curve exists
 			const permArr = (wellData.curves['PERM'] ?? []).filter(
@@ -290,7 +396,28 @@
 	}
 
 	const BLOCKED_CURVES = ['PHIT_BLK', 'PHIE_BLK', 'VCLAY_BLK', 'PERM_BLK', 'SWT_BLK', 'SWE_BLK'];
+	const UNC_CURVES = [
+		'SW_P10',
+		'SW_P50',
+		'SW_P90',
+		'SWE_P10',
+		'SWE_P50',
+		'SWE_P90',
+		'PHIT_P10',
+		'PHIT_P50',
+		'PHIT_P90',
+		'PHIE_P10',
+		'PHIE_P50',
+		'PHIE_P90',
+		'VCLAY_P10',
+		'VCLAY_P50',
+		'VCLAY_P90',
+		'BVHC_P10',
+		'BVHC_P50',
+		'BVHC_P90'
+	];
 	let hasBlockedCurves = $derived(BLOCKED_CURVES.some((c) => Boolean(wellData.curves[c])));
+	let hasUncCurves = $derived(UNC_CURVES.some((c) => Boolean(wellData.curves[c])));
 	let hasPermTrans = $derived(Boolean(wellData.curves['PERM_TRANS']));
 
 	async function clearBlockedCurves() {
@@ -306,55 +433,18 @@
 		blockedCells = [];
 	}
 
-	async function runVolumetricMc() {
-		wellData.isCalculating = true;
-		wellData.lastError = null;
-		try {
-			const netThickMeanFt = rp.thickMean * rp.ntgMean * 3.28084;
-			const netThickStdFt = rp.thickStd * rp.ntgMean * 3.28084;
-			const res = await postJson<any>('/quick_pp/uncertainty/volumetric', {
-				area_bound: [
-					Math.max(10, rp.areaMean - 2.5 * rp.areaStd),
-					rp.areaMean + 2.5 * rp.areaStd,
-					rp.areaMean,
-					rp.areaStd
-				],
-				thickness_bound: [
-					Math.max(1, netThickMeanFt - 2.5 * netThickStdFt),
-					netThickMeanFt + 2.5 * netThickStdFt,
-					netThickMeanFt,
-					netThickStdFt
-				],
-				porosity_bound: [
-					Math.max(0.02, rp.poroMean - 0.08),
-					Math.min(0.4, rp.poroMean + 0.08),
-					rp.poroMean,
-					0.03
-				],
-				water_saturation_bound: [
-					Math.max(0.05, rp.swMean - 0.15),
-					Math.min(0.95, rp.swMean + 0.15),
-					rp.swMean,
-					0.06
-				],
-				volume_factor_bound: [Math.max(1.01, rp.boP50 - 0.08), rp.boP50 + 0.12],
-				n_try: 5000,
-				seed: 42
+	async function clearUncertaintyCurves() {
+		const present = UNC_CURVES.filter((c) => Boolean(wellData.curves[c]));
+		if (present.length > 0) {
+			await wellData.clearCalculatedCurves({
+				scope: 'full',
+				curves: present,
+				persist: false
 			});
-			const pct = res?.percentiles ?? {};
-			const scale = (res?.mean ?? 0) > 1e4 ? 1e-6 : 1.0;
-			stoiipMcResult = {
-				p10: (pct.P90 ?? 0) * scale,
-				p50: (pct.P50 ?? 0) * scale,
-				p90: (pct.P10 ?? 0) * scale,
-				mean: (res?.mean ?? 0) * scale,
-				std: (res?.std ?? 0) * scale
-			};
-		} catch (e: any) {
-			wellData.lastError = e?.message || 'Volumetric Monte Carlo error';
-		} finally {
-			wellData.isCalculating = false;
 		}
+		zoneUncertaintySummary = [];
+		wellUncertaintyTotals = null;
+		uncertaintySensitivity = [];
 	}
 
 	function exportSummaryCsv() {
@@ -386,31 +476,16 @@
 				class="mb-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5"
 			>
 				<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
-					<span class="text-[var(--text-primary)]">Cutoff Pair</span>
-					<span class="mono-num text-[var(--text-muted)]">
-						{satB.phi} / {satB.sw}
+					<span class="text-[var(--text-primary)]">Basis Contract (SSOT)</span>
+					<span
+						class="mono-num rounded-xs border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--accent-primary)]"
+						title="Controlled globally from the Top Bar Basis Contract toggle"
+					>
+						{satB.basisLabel}
 					</span>
 				</div>
-				<div class="flex overflow-hidden rounded-xs border border-[var(--border-hairline)]">
-					{#each [['effective', 'Effective · PHIE / SWE'], ['total', 'Total · PHIT / SWT']] as [bKey, bLbl]}
-						<button
-							type="button"
-							class="flex-1 px-1.5 py-0.5 text-[10px] font-semibold transition-colors {normalizeSatBasis(
-								rp.satBasis
-							) === bKey
-								? 'bg-[var(--accent-primary)] text-white'
-								: 'bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
-							onclick={() => {
-								if (rp.satBasis === bKey) return;
-								rp.satBasis = bKey as 'effective' | 'total';
-								executeResSum(false);
-							}}>{bLbl}</button
-						>
-					{/each}
-				</div>
-				<div class="mt-1 text-[9.5px] leading-snug text-[var(--text-muted)]">
-					Applies porosity &amp; Sw cutoffs on the chosen pair. Cutoff values are not
-					converted when switching; HCPV is identical on both.
+				<div class="text-[9.5px] leading-snug text-[var(--text-muted)]">
+					Cutoffs and averages strictly follow the project SSOT contract ({satB.phi} / {satB.sw}). Switch globally in the Top Bar.
 				</div>
 			</div>
 			<NumericScrubber
@@ -924,39 +999,198 @@
 		</ParameterSection>
 
 		<ParameterSection
-			title="Probabilistic Uncertainty (Monte Carlo LHS)"
-			badge={rp.includeUncertainty ? `N=${rp.nSamples}` : 'P10/P50/P90'}
+			title="Wellbore Petrophysical Uncertainty (LHS)"
+			badge={rp.includeUncertainty ? `N=${rp.nSamples}` : '1D HCPV'}
 		>
-			<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
-				<input
-					type="checkbox"
-					bind:checked={rp.includeUncertainty}
-					onchange={() => executeResSum(false)}
-					class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
-				/>
-				<span>Propagate Log CPI Uncertainty (P10/P50/P90)</span>
-			</label>
+			<div class="flex items-center justify-between gap-2 py-0.5">
+				<label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+					<input
+						type="checkbox"
+						bind:checked={rp.includeUncertainty}
+						onchange={() => {
+							if (rp.includeUncertainty) {
+								executeResSum(false);
+							} else {
+								zoneUncertaintySummary = [];
+								wellUncertaintyTotals = null;
+								uncertaintySensitivity = [];
+							}
+						}}
+						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+					/>
+					<span>Propagate Log CPI Uncertainty (P90/P50/P10)</span>
+				</label>
+				{#if hasUncCurves}
+					<button
+						type="button"
+						onclick={clearUncertaintyCurves}
+						class="rounded-xs border border-[var(--border-hairline)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-muted)] hover:bg-slate-100 hover:text-[var(--text-primary)] cursor-pointer"
+						title="Remove *_P10 / *_P50 / *_P90 curves from log track"
+					>
+						Clear
+					</button>
+				{/if}
+			</div>
 
-			{#if rp.includeUncertainty}
-				<NumericScrubber
-					label="LHS Realizations per Depth"
-					bind:value={rp.nSamples}
-					min={50}
-					max={1000}
-					step={50}
-					onrun={() => executeResSum(false)}
-				/>
+			{#if !rp.includeUncertainty}
+				<p class="mt-1 text-[10px] leading-snug text-[var(--text-muted)]">
+					Propagates Step 3 &amp; Step 5 parameter uncertainty (Rw, m, n, ρma, ρsh) through this
+					well's logs &amp; cutoffs to estimate P90/P50/P10 <strong>HCPV thickness</strong>,
+					Net Pay, and NTG. For Area/GRV-based STOIIP, use <strong>Multi-Well Field → Volumetrics</strong>.
+				</p>
+			{:else}
+				<!-- Active Well Seeded Centers -->
+				<div
+					class="mt-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[9.5px] text-[var(--text-secondary)]"
+				>
+					<div class="flex items-center justify-between font-semibold text-[var(--text-primary)]">
+						<span>Seeded from Well Interpretation</span>
+						<span class="mono-num text-[var(--text-muted)]">
+							{uncSeedSummary.modelLabel} · {uncSeedSummary.satLabel} · {satB.phi}/{satB.sw}
+						</span>
+					</div>
+					<div class="mono-num mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[9.5px] text-[var(--text-muted)]">
+						<span>a={fmtNum(uncSeedSummary.a, 2)}</span>
+						<span>m={fmtNum(uncSeedSummary.m, 2)}</span>
+						<span>n={fmtNum(uncSeedSummary.n, 2)}</span>
+						<span>Rw={uncSeedSummary.rwLabel}</span>
+						<span>ρma={fmtNum(uncSeedSummary.rhoMa, 2)}</span>
+						<span>ρsh={fmtNum(uncSeedSummary.rhoSh, 2)}</span>
+					</div>
+				</div>
+
+				<div class="mt-1">
+					<NumericScrubber
+						label="LHS Realizations"
+						bind:value={rp.nSamples}
+						min={50}
+						max={1000}
+						step={50}
+						onrun={() => executeResSum(false)}
+					/>
+				</div>
+
+				<!-- Parameter ± Uncertainty Tolerances -->
+				<div class="mt-1.5 border-t border-[var(--border-hairline)] pt-1.5">
+					<div class="mb-0.5 text-[9.5px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+						Parameter Uncertainty (± Half-Range)
+					</div>
+					<div class="grid grid-cols-2 gap-x-2">
+						<NumericScrubber
+							label="Rw (±)"
+							bind:value={rp.uncRwRelPct}
+							unit="%"
+							min={0}
+							max={50}
+							step={5}
+							onrun={() => executeResSum(false)}
+						/>
+						<NumericScrubber
+							label="Cementation m (±)"
+							bind:value={rp.uncMHalf}
+							min={0}
+							max={0.4}
+							step={0.05}
+							onrun={() => executeResSum(false)}
+						/>
+						<NumericScrubber
+							label="Saturation n (±)"
+							bind:value={rp.uncNHalf}
+							min={0}
+							max={0.4}
+							step={0.05}
+							onrun={() => executeResSum(false)}
+						/>
+						<NumericScrubber
+							label="Matrix ρma (±)"
+							bind:value={rp.uncRhoMaHalf}
+							unit="g/cc"
+							min={0}
+							max={0.1}
+							step={0.01}
+							onrun={() => executeResSum(false)}
+						/>
+						<NumericScrubber
+							label="Shale ρsh (±)"
+							bind:value={rp.uncRhoShHalf}
+							unit="g/cc"
+							min={0}
+							max={0.15}
+							step={0.01}
+							onrun={() => executeResSum(false)}
+						/>
+					</div>
+					<button
+						type="button"
+						onclick={() => executeResSum(false)}
+						disabled={wellData.isCalculating}
+						class="mt-1 h-6 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold text-[var(--text-primary)] hover:bg-slate-200 disabled:opacity-50 cursor-pointer"
+					>
+						Run CPI Uncertainty ({rp.nSamples} LHS)
+					</button>
+				</div>
+
+				<!-- Well-Total 1D HCPV Thickness & Net Pay Card -->
+				{#if wellUncertaintyTotals}
+					<div class="mt-2 rounded-sm border border-blue-200 bg-blue-50/70 p-1.5 text-[10px]">
+						<div class="flex items-center justify-between text-[9.5px] font-semibold text-blue-900">
+							<span>Well HCPV Thickness ({depthDisplay.unit})</span>
+							<span class="mono-num font-normal text-blue-700">
+								Mean {fmtNum(depthFromMeters(wellUncertaintyTotals.hcpv_mean, depthDisplay.unit), 2)} ± {fmtNum(depthFromMeters(wellUncertaintyTotals.hcpv_std, depthDisplay.unit), 2)}
+							</span>
+						</div>
+						<div class="mt-1 grid grid-cols-3 gap-1 text-center">
+							<div>
+								<div class="text-[9px] text-[var(--text-muted)]">P90 (Low)</div>
+								<div class="mono-num font-bold text-slate-800">
+									{fmtNum(depthFromMeters(wellUncertaintyTotals.hcpv_low, depthDisplay.unit), 2)} {depthDisplay.unit}
+								</div>
+							</div>
+							<div>
+								<div class="text-[9px] text-[var(--text-muted)]">P50 (Base)</div>
+								<div class="mono-num font-bold text-blue-800">
+									{fmtNum(depthFromMeters(wellUncertaintyTotals.hcpv_p50, depthDisplay.unit), 2)} {depthDisplay.unit}
+								</div>
+							</div>
+							<div>
+								<div class="text-[9px] text-[var(--text-muted)]">P10 (High)</div>
+								<div class="mono-num font-bold text-emerald-800">
+									{fmtNum(depthFromMeters(wellUncertaintyTotals.hcpv_high, depthDisplay.unit), 2)} {depthDisplay.unit}
+								</div>
+							</div>
+						</div>
+						<div class="mt-1 flex items-center justify-between border-t border-blue-200/70 pt-1 text-[9.5px] text-slate-700">
+							<span>
+								Net Pay:
+								<strong class="mono-num">
+									{fmtNum(depthFromMeters(wellUncertaintyTotals.net_low, depthDisplay.unit), 1)} /
+									{fmtNum(depthFromMeters(wellUncertaintyTotals.net_p50, depthDisplay.unit), 1)} /
+									{fmtNum(depthFromMeters(wellUncertaintyTotals.net_high, depthDisplay.unit), 1)} {depthDisplay.unit}
+								</strong>
+							</span>
+							<span class="mono-num">
+								NTG P50: <strong>{fmtNum(wellUncertaintyTotals.ntg_p50, 2)}</strong>
+							</span>
+						</div>
+					</div>
+				{/if}
+
+				<!-- Zonal P90/P50/P10 Table -->
 				{#if zoneUncertaintySummary.length > 0}
-					<div class="mt-1 flex items-center justify-between text-[10px]">
+					<div class="mt-2 flex items-center justify-between text-[10px]">
 						<span class="font-medium text-[var(--text-secondary)]">Zonal P90/P50/P10:</span>
 						<select
-							bind:value={rp.uncMetric}
+							value={activeUncMetric}
+							onchange={(e) => {
+								rp.uncMetric = (e.currentTarget as HTMLSelectElement).value as ResSumUncMetric;
+							}}
 							class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-0 pr-5 pl-1 text-[10px] font-medium"
 						>
-							<option value="stoiip">STOIIP (MMbbl)</option>
+							<option value="hcpv">HCPV Thickness ({depthDisplay.unit})</option>
 							<option value="net">Net Pay ({depthDisplay.unit})</option>
-							<option value="phit">Porosity Φ (v/v)</option>
-							<option value="swt">Water Sat Sw (v/v)</option>
+							<option value="ntg">Net-to-Gross (v/v)</option>
+							<option value="phit">Porosity {satB.phi} (v/v)</option>
+							<option value="swt">Water Sat {satB.sw} (v/v)</option>
 							<option value="bvhc">BVHC (v/v)</option>
 						</select>
 					</div>
@@ -965,60 +1199,63 @@
 							<thead class="bg-[var(--bg-subtle)] text-[var(--text-secondary)]">
 								<tr class="h-5 border-b border-[var(--border-hairline)]">
 									<th class="px-1 font-semibold">Zone</th>
-									<th class="px-1 text-right font-semibold">1P (P90)</th>
-									<th class="px-1 text-right font-semibold">2P (P50)</th>
-									<th class="px-1 text-right font-semibold">3P (P10)</th>
+									<th class="px-1 text-right font-semibold">P90 (Low)</th>
+									<th class="px-1 text-right font-semibold">P50 (Base)</th>
+									<th class="px-1 text-right font-semibold">P10 (High)</th>
 								</tr>
 							</thead>
 							<tbody class="divide-y divide-[var(--border-hairline)]">
 								{#each zoneUncertaintySummary as z}
 									{@const zoneName = z.zones ?? z.ZONE ?? 'ALL'}
 									{@const p90Val =
-										rp.uncMetric === 'stoiip'
-											? (z.stoiip_p10_mmbbl ?? z.STOIIP_MMBBL_P90)
-											: rp.uncMetric === 'net'
+										activeUncMetric === 'hcpv'
+											? z.hcpv_p10 != null
+												? depthFromMeters(Number(z.hcpv_p10), depthDisplay.unit)
+												: null
+											: activeUncMetric === 'net'
 												? z.net_p10 != null
-													? depthFromMeters(
-															Number(z.net_p10),
-															depthDisplay.unit
-														)
+													? depthFromMeters(Number(z.net_p10), depthDisplay.unit)
 													: null
-												: rp.uncMetric === 'phit'
-													? z.av_phit_p10
-													: rp.uncMetric === 'swt'
-														? z.av_swt_p90
-														: z.av_bvhc_p10}
+												: activeUncMetric === 'ntg'
+													? z.ntg_p10
+													: activeUncMetric === 'phit'
+														? z.av_phit_p10
+														: activeUncMetric === 'swt'
+															? z.av_swt_p90
+															: z.av_bvhc_p10}
 									{@const p50Val =
-										rp.uncMetric === 'stoiip'
-											? (z.stoiip_p50_mmbbl ?? z.STOIIP_MMBBL_P50)
-											: rp.uncMetric === 'net'
-												? z.net != null
-													? depthFromMeters(
-															Number(z.net),
-															depthDisplay.unit
-														)
+										activeUncMetric === 'hcpv'
+											? z.hcpv_p50 != null
+												? depthFromMeters(Number(z.hcpv_p50), depthDisplay.unit)
+												: null
+											: activeUncMetric === 'net'
+												? (z.net_p50 ?? z.net) != null
+													? depthFromMeters(Number(z.net_p50 ?? z.net), depthDisplay.unit)
 													: null
-												: rp.uncMetric === 'phit'
-													? (z.av_phit_p50 ?? z.av_phit)
-													: rp.uncMetric === 'swt'
-														? (z.av_swt_p50 ?? z.av_swt)
-														: (z.av_bvhc_p50 ?? z.av_bvhc)}
+												: activeUncMetric === 'ntg'
+													? (z.ntg_p50 ?? z.ntg)
+													: activeUncMetric === 'phit'
+														? (z.av_phit_p50 ?? z.av_phit)
+														: activeUncMetric === 'swt'
+															? (z.av_swt_p50 ?? z.av_swt)
+															: (z.av_bvhc_p50 ?? z.av_bvhc)}
 									{@const p10Val =
-										rp.uncMetric === 'stoiip'
-											? (z.stoiip_p90_mmbbl ?? z.STOIIP_MMBBL_P10)
-											: rp.uncMetric === 'net'
+										activeUncMetric === 'hcpv'
+											? z.hcpv_p90 != null
+												? depthFromMeters(Number(z.hcpv_p90), depthDisplay.unit)
+												: null
+											: activeUncMetric === 'net'
 												? z.net_p90 != null
-													? depthFromMeters(
-															Number(z.net_p90),
-															depthDisplay.unit
-														)
+													? depthFromMeters(Number(z.net_p90), depthDisplay.unit)
 													: null
-												: rp.uncMetric === 'phit'
-													? z.av_phit_p90
-													: rp.uncMetric === 'swt'
-														? z.av_swt_p10
-														: z.av_bvhc_p90}
-									{@const dec = rp.uncMetric === 'stoiip' || rp.uncMetric === 'net' ? 2 : 3}
+												: activeUncMetric === 'ntg'
+													? z.ntg_p90
+													: activeUncMetric === 'phit'
+														? z.av_phit_p90
+														: activeUncMetric === 'swt'
+															? z.av_swt_p10
+															: z.av_bvhc_p90}
+									{@const dec = activeUncMetric === 'hcpv' || activeUncMetric === 'net' ? 2 : 3}
 									<tr class="h-5">
 										<td class="px-1 font-medium">{zoneName}</td>
 										<td class="mono-num px-1 text-right">{fmtNum(p90Val, dec)}</td>
@@ -1032,92 +1269,42 @@
 						</table>
 					</div>
 				{/if}
-			{/if}
 
-			<div class="mt-2 border-t border-[var(--border-hairline)] pt-1.5">
-				<div class="text-[10px] font-semibold uppercase text-[var(--text-muted)]">
-					Prospect Volumetric STOIIP (5,000 LHS)
-				</div>
-				<div class="grid grid-cols-2 gap-x-2">
-					<NumericScrubber
-						label="Area Mean"
-						bind:value={rp.areaMean}
-						unit="ac"
-						min={40}
-						max={10000}
-						step={40}
-						onrun={runVolumetricMc}
-					/>
-					<NumericScrubber
-						label="Area StdDev"
-						bind:value={rp.areaStd}
-						unit="ac"
-						min={5}
-						max={2000}
-						step={10}
-						onrun={runVolumetricMc}
-					/>
-					<NumericScrubber
-						label="Net Pay h"
-						bind:value={rp.thickMean}
-						unit="m"
-						min={1}
-						max={250}
-						step={1}
-						onrun={runVolumetricMc}
-					/>
-					<NumericScrubber
-						label="NTG Mode"
-						bind:value={rp.ntgMean}
-						unit="v/v"
-						min={0.1}
-						max={1.0}
-						step={0.02}
-						onrun={runVolumetricMc}
-					/>
-					<NumericScrubber
-						label="Porosity Φ"
-						bind:value={rp.poroMean}
-						unit="v/v"
-						min={0.04}
-						max={0.35}
-						step={0.01}
-						onrun={runVolumetricMc}
-					/>
-					<NumericScrubber
-						label="Water Sat Sw"
-						bind:value={rp.swMean}
-						unit="v/v"
-						min={0.05}
-						max={0.85}
-						step={0.02}
-						onrun={runVolumetricMc}
-					/>
-				</div>
-				<button
-					type="button"
-					onclick={runVolumetricMc}
-					class="mt-1 h-6 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[11px] font-semibold text-[var(--text-primary)] hover:bg-slate-200"
-				>
-					Run STOIIP Monte Carlo (5,000 LHS)
-				</button>
-				{#if stoiipMcResult}
-					<div class="mt-1.5 grid grid-cols-3 gap-1 rounded-sm border border-blue-200 bg-blue-50/70 p-1.5 text-center text-[10px]">
-						<div>
-							<div class="text-[var(--text-muted)]">1P (P90)</div>
-							<div class="mono-num font-bold text-slate-800">{fmtNum(stoiipMcResult.p90, 2)} MMbbl</div>
+				<!-- Parameter Sensitivity Drivers on Well HCPV Thickness -->
+				{#if uncertaintySensitivity.length > 0}
+					<div class="mt-2 border-t border-[var(--border-hairline)] pt-1.5">
+						<div class="mb-1 flex items-center justify-between text-[9.5px]">
+							<span class="font-semibold uppercase tracking-wide text-[var(--text-muted)]">
+								HCPV Uncertainty Drivers
+							</span>
+							<span class="text-[9px] text-[var(--text-muted)]">Rank R² share</span>
 						</div>
-						<div>
-							<div class="text-[var(--text-muted)]">2P (P50)</div>
-							<div class="mono-num font-bold text-blue-800">{fmtNum(stoiipMcResult.p50, 2)} MMbbl</div>
-						</div>
-						<div>
-							<div class="text-[var(--text-muted)]">3P (P10)</div>
-							<div class="mono-num font-bold text-emerald-800">{fmtNum(stoiipMcResult.p10, 2)} MMbbl</div>
+						<div class="space-y-1">
+							{#each uncertaintySensitivity as item}
+								<div class="text-[9.5px]">
+									<div class="flex items-center justify-between">
+										<span class="text-[var(--text-secondary)]">{item.label}</span>
+										<span class="mono-num font-semibold {item.spearman_r >= 0 ? 'text-emerald-700' : 'text-rose-700'}">
+											{item.spearman_r >= 0 ? '+' : '−'} {fmtNum(item.variance_pct, 1)}%
+										</span>
+									</div>
+									<div class="mt-0.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+										<div
+											class="h-full rounded-full {item.spearman_r >= 0 ? 'bg-emerald-500' : 'bg-rose-400'}"
+											style="width: {Math.min(100, Math.max(2, item.variance_pct))}%"
+										></div>
+									</div>
+								</div>
+							{/each}
 						</div>
 					</div>
 				{/if}
-			</div>
+
+				<p class="mt-2 text-[9.5px] leading-snug text-[var(--text-muted)]">
+					1D wellbore uncertainty only (no closure area). For prospect/field STOIIP &amp; GIIP with
+					Area/GRV &amp; contacts, use <strong>Multi-Well Field → Volumetrics</strong>.
+				</p>
+			{/if}
 		</ParameterSection>
 
 		<ParameterSection

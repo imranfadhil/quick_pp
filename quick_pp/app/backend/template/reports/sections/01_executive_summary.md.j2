@@ -1,6 +1,6 @@
 {% set is_single_well = (report_type == 'SINGLE_WELL_CPI') %}
 {% set focal_well = (well_names[0] if well_names else 'Active Well') %}
-{% set is_total_basis = (sat_basis|default('effective') == 'total') %}
+{% set is_total_basis = (sat_basis|default('total') == 'total') %}
 {% set phi_sub = 't' if is_total_basis else 'e' %}
 {% set sw_sub = 'wt' if is_total_basis else 'we' %}
 {% set du = depth_unit|default('m') %}

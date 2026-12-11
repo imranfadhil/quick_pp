@@ -17,6 +17,8 @@
 		fullRange: [number, number];
 		/** Plot-area height on screen (px), used by "Fit to screen". */
 		fitPlotHeightPx: number;
+		/** Optional recommended export width (px) when extra tracks are visible. */
+		exportWidthPx?: number;
 		disabled?: boolean;
 		busy?: boolean;
 		error?: string;
@@ -29,6 +31,7 @@
 		currentRange,
 		fullRange,
 		fitPlotHeightPx,
+		exportWidthPx,
 		disabled = false,
 		busy = false,
 		error = '',
@@ -105,7 +108,8 @@
 			scaleDenominator: parseScale(),
 			fitPlotHeightPx,
 			dpi,
-			headerHeightPx: HEADER_HEIGHT_ESTIMATE
+			headerHeightPx: HEADER_HEIGHT_ESTIMATE,
+			cssWidth: exportWidthPx
 		});
 	});
 

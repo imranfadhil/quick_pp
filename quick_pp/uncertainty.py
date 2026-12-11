@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from scipy.stats import qmc, truncnorm, uniform
+from scipy.stats import qmc, spearmanr, truncnorm, uniform
 
 from quick_pp import logger
 from quick_pp.config import Config
@@ -36,10 +36,13 @@ from quick_pp.porosity import (
 )
 from quick_pp.saturation import (
     archie_saturation,
+    dual_water_saturation,
     estimate_b_waxman_smits,
-    estimate_qvn,
+    estimate_qv,
     estimate_rw_temperature_salinity,
+    estimate_rwb,
     estimate_temperature_gradient,
+    swe_from_swt,
 )
 from quick_pp.utils import length_a_b, line_intersection, min_max_line, remove_outliers
 
@@ -53,7 +56,9 @@ DEFAULT_LOG_PARAM_BOUNDS: Dict[str, Tuple[float, ...]] = {
 }
 
 
-def _map_qmc_column(u: np.ndarray, bound: Union[Tuple[float, ...], List[float], float, int]) -> np.ndarray:
+def _map_qmc_column(
+    u: np.ndarray, bound: Union[Tuple[float, ...], List[float], float, int]
+) -> np.ndarray:
     """Map a 1D unit-hypercube sample `u` in [0, 1] to a target distribution defined by `bound`.
 
     Supported `bound` formats:
@@ -172,16 +177,22 @@ def mc_volumetric_uncertainty(
         "porosity": porosity_bound,
         "water_saturation": water_saturation_bound,
         "volume_factor": volume_factor_bound,
-        "recovery_factor": recovery_factor_bound if recovery_factor_bound is not None else 1.0,
+        "recovery_factor": recovery_factor_bound
+        if recovery_factor_bound is not None
+        else 1.0,
     }
 
     samples_df = sample_lhs_parameters(param_spec, n_samples=n_try, seed=seed)
     area = np.maximum(0.0, samples_df["area"].to_numpy(dtype=float))
     thickness = np.maximum(0.0, samples_df["thickness"].to_numpy(dtype=float))
     porosity = np.clip(samples_df["porosity"].to_numpy(dtype=float), 0.0, 1.0)
-    water_saturation = np.clip(samples_df["water_saturation"].to_numpy(dtype=float), 0.0, 1.0)
+    water_saturation = np.clip(
+        samples_df["water_saturation"].to_numpy(dtype=float), 0.0, 1.0
+    )
     volume_factor = np.maximum(1e-6, samples_df["volume_factor"].to_numpy(dtype=float))
-    recovery_factor = np.clip(samples_df["recovery_factor"].to_numpy(dtype=float), 0.0, 1.0)
+    recovery_factor = np.clip(
+        samples_df["recovery_factor"].to_numpy(dtype=float), 0.0, 1.0
+    )
 
     volumes = (
         (43560.0 * 0.1781)
@@ -195,7 +206,9 @@ def mc_volumetric_uncertainty(
     )
 
     pct_values = np.percentile(volumes, percentile)
-    pct_dict = {f"P{int(p)}": float(val) for p, val in zip(percentile, pct_values, strict=True)}
+    pct_dict = {
+        f"P{int(p)}": float(val) for p, val in zip(percentile, pct_values, strict=True)
+    }
 
     logger.info(
         f"LHS Monte Carlo volumetric simulation ({n_try} trials) - "
@@ -205,7 +218,14 @@ def mc_volumetric_uncertainty(
 
     if plot:
         fig, ax = plt.subplots(figsize=(10, 5))
-        ax.hist(volumes, density=True, bins="auto", alpha=0.7, color="steelblue", edgecolor="black")
+        ax.hist(
+            volumes,
+            density=True,
+            bins="auto",
+            alpha=0.7,
+            color="steelblue",
+            edgecolor="black",
+        )
         ax.set_title(f"LHS Volume Estimation ({n_try} realizations)")
         ax.set_xlabel("Volume (MM bbl)")
         for p, val in zip(percentile, pct_values, strict=True):
@@ -264,7 +284,9 @@ def _vectorized_waxman_smits_saturation(
         B_arr = (1.0 - 0.83 * np.exp(-0.5 / safe_rw)) * 3.83
     else:
         B_arr = np.asarray(B, dtype=float)
-        B_arr = np.where(np.isfinite(B_arr), B_arr, (1.0 - 0.83 * np.exp(-0.5 / safe_rw)) * 3.83)
+        B_arr = np.where(
+            np.isfinite(B_arr), B_arr, (1.0 - 0.83 * np.exp(-0.5 / safe_rw)) * 3.83
+        )
 
     if Qv is None:
         Qv_arr = np.full_like(safe_phit, 0.3, dtype=float)
@@ -277,12 +299,14 @@ def _vectorized_waxman_smits_saturation(
     swt_i = np.zeros_like(rhs, dtype=float)
 
     for _ in range(n_iter):
-        fx = (swt ** n_arr) + safe_rw * B_arr * Qv_arr * (swt ** (n_arr - 1.0)) - rhs
+        fx = (swt**n_arr) + safe_rw * B_arr * Qv_arr * (swt ** (n_arr - 1.0)) - rhs
         delta_sat = np.abs(swt - swt_i) * 0.5
         swt_i = swt
         swt = np.where(fx < 0.0, swt + delta_sat, swt - delta_sat)
 
-    invalid_mask = ~((rt_arr > 0) & np.isfinite(rt_arr) & (phit_arr > 1e-3) & np.isfinite(phit_arr))
+    invalid_mask = ~(
+        (rt_arr > 0) & np.isfinite(rt_arr) & (phit_arr > 1e-3) & np.isfinite(phit_arr)
+    )
     swt = np.where(invalid_mask, 1.0, np.clip(swt, 0.0, 1.0))
     return swt
 
@@ -364,12 +388,14 @@ def _vectorized_ssc_neu_den(
     vsilt = np.where(
         in_res,
         (siltclayratio / res_len_eff) * proj_len,
-        (-siltclayratio / non_res_len_eff) * proj_len + (rock_len * siltclayratio / non_res_len_eff),
+        (-siltclayratio / non_res_len_eff) * proj_len
+        + (rock_len * siltclayratio / non_res_len_eff),
     )
     vcld = np.where(
         in_res,
         ((1.0 - siltclayratio) / res_len_eff) * proj_len,
-        (siltclayratio / non_res_len_eff) * proj_len + (1.0 - (siltclayratio * rock_len / non_res_len_eff)),
+        (siltclayratio / non_res_len_eff) * proj_len
+        + (1.0 - (siltclayratio * rock_len / non_res_len_eff)),
     )
 
     vsand = np.clip(np.nan_to_num(vsand, nan=0.0), 0.0, 1.0)
@@ -388,7 +414,9 @@ def run_log_uncertainty(
     model: str = "ssc",
     saturation_method: str = "waxman_smits",
     n_samples: int = 100,
-    param_bounds: Optional[Dict[str, Union[Tuple[float, ...], List[float], float]]] = None,
+    param_bounds: Optional[
+        Dict[str, Union[Tuple[float, ...], List[float], float]]
+    ] = None,
     carbonate_model: str = "double",
     carbonate_type: str = "limestone",
     temp_grad: Optional[Union[np.ndarray, float]] = None,
@@ -410,8 +438,8 @@ def run_log_uncertainty(
             equivalents), and optionally `GR`, `DEPTH`, `TVD`/`TVDSS`, `PHIT`, `VCLAY`.
         model (str, optional): Lithology model to propagate: `'ssc'` (`SandSiltClay`) or
             `'carbonate'` / `'carb'` (`Carbonate`). Defaults to `'ssc'`.
-        saturation_method (str, optional): Saturation equation: `'waxman_smits'` or `'archie'`.
-            Defaults to `'waxman_smits'`.
+        saturation_method (str, optional): Saturation equation: `'waxman_smits'`, `'archie'`,
+            or `'dual_water'`. Defaults to `'waxman_smits'`.
         n_samples (int, optional): Number of Latin Hypercube realizations. Defaults to 100.
         param_bounds (dict, optional): Parameter uncertainty bounds for any subset of
             `('a', 'm', 'n', 'rw', 'rho_ma', 'rho_sh')`. Unspecified parameters use
@@ -454,8 +482,12 @@ def run_log_uncertainty(
         tvd = depth
 
     # Merge user parameter bounds with defaults
-    merged_bounds: Dict[str, Union[Tuple[float, ...], List[float], float]] = dict(DEFAULT_LOG_PARAM_BOUNDS)
-    if model.lower() in ("carbonate", "carb") and (param_bounds is None or "rho_ma" not in param_bounds):
+    merged_bounds: Dict[str, Union[Tuple[float, ...], List[float], float]] = dict(
+        DEFAULT_LOG_PARAM_BOUNDS
+    )
+    if model.lower() in ("carbonate", "carb") and (
+        param_bounds is None or "rho_ma" not in param_bounds
+    ):
         merged_bounds["rho_ma"] = (2.68, 2.85, 2.71, 0.04)
         merged_bounds["rho_sh"] = (2.65, 2.82, 2.78, 0.04)
     if param_bounds:
@@ -485,7 +517,10 @@ def run_log_uncertainty(
             nphi_clean = remove_outliers(nphi)
             _, rhob_max_line = min_max_line(rhob_clean, 0.1)
             _, nphi_max_line = min_max_line(nphi_clean, 0.1)
-            wet_clay_point = (float(np.nanmax(nphi_max_line)), float(np.nanmin(rhob_max_line)))
+            wet_clay_point = (
+                float(np.nanmax(nphi_max_line)),
+                float(np.nanmin(rhob_max_line)),
+            )
         except Exception:
             wet_clay_point = (0.45, 2.35)
     elif not all(wet_clay_point):
@@ -500,7 +535,9 @@ def run_log_uncertainty(
         temp_arr = np.asarray(temp_grad, dtype=float)
     else:
         safe_tvd = np.where(np.isfinite(tvd) & (tvd > 0), tvd, 1500.0)
-        temp_arr = np.asarray(estimate_temperature_gradient(safe_tvd, "metric"), dtype=float)
+        temp_arr = np.asarray(
+            estimate_temperature_gradient(safe_tvd, "metric"), dtype=float
+        )
 
     existing_phit = _get_col("PHIT")
     phit_reals = np.zeros((n_samples, n_rows), dtype=float)
@@ -520,11 +557,17 @@ def run_log_uncertainty(
         rho_ma_i = float(row_p["rho_ma"])
         rho_sh_i = float(row_p["rho_sh"])
 
-        if water_salinity is not None and (param_bounds is None or "rw" not in param_bounds):
+        if water_salinity is not None and (
+            param_bounds is None or "rw" not in param_bounds
+        ):
             rw_base = estimate_rw_temperature_salinity(temp_arr, water_salinity)
-            # Perturb around salinity-derived Rw using the relative LHS factor
-            rw_mean_default = DEFAULT_LOG_PARAM_BOUNDS["rw"][2]
-            rw_profile = np.clip(rw_base * (rw_i / rw_mean_default), 1e-4, 5.0)
+            if "rw_scale" in lhs_df.columns:
+                rw_scale_i = float(row_p["rw_scale"])
+                rw_profile = np.clip(rw_base * rw_scale_i, 1e-4, 5.0)
+            else:
+                # Perturb around salinity-derived Rw using the relative LHS factor
+                rw_mean_default = DEFAULT_LOG_PARAM_BOUNDS["rw"][2]
+                rw_profile = np.clip(rw_base * (rw_i / rw_mean_default), 1e-4, 5.0)
         else:
             rw_profile = np.full(n_rows, rw_i, dtype=float)
 
@@ -557,8 +600,14 @@ def run_log_uncertainty(
                     + vcalc_u * rho_ma_i
                     + vdolo_u * (rho_ma_i + dolo_delta)
                 )
-                phit_i = np.clip(density_porosity(rhob, rho_ma_log, rho_fluid=fluid_pt[1]), 1e-4, 0.60)
-                norms = normalize_volumetric(phit_i, vclay=vcld_u, vcalc=vcalc_u, vdolo=vdolo_u)
+                phit_i = np.clip(
+                    density_porosity(rhob, rho_ma_log, rho_fluid=fluid_pt[1]),
+                    1e-4,
+                    0.60,
+                )
+                norms = normalize_volumetric(
+                    phit_i, vclay=vcld_u, vcalc=vcalc_u, vdolo=vdolo_u
+                )
                 vclay_i = np.clip(norms["vclay"], 0.0, 1.0 - phit_i)
             else:
                 # SandSiltClay (modified Kuttan)
@@ -582,16 +631,29 @@ def run_log_uncertainty(
                     fluid_point=fluid_pt,
                 )
                 rho_ma_log = (
-                    vsand_u * rho_ma_i
-                    + vsilt_u * silt_pt[1]
-                    + vcld_u * rho_sh_i
+                    vsand_u * rho_ma_i + vsilt_u * silt_pt[1] + vcld_u * rho_sh_i
                 )
-                phit_i = np.clip(density_porosity(rhob, rho_ma_log, rho_fluid=fluid_pt[1]), 1e-4, 0.60)
-                norms = normalize_volumetric(phit_i, vsand=vsand_u, vsilt=vsilt_u, vclay=vcld_u)
+                phit_i = np.clip(
+                    density_porosity(rhob, rho_ma_log, rho_fluid=fluid_pt[1]),
+                    1e-4,
+                    0.60,
+                )
+                norms = normalize_volumetric(
+                    phit_i, vsand=vsand_u, vsilt=vsilt_u, vclay=vcld_u
+                )
                 vclay_i = np.clip(norms["vclay"], 0.0, 1.0 - phit_i)
 
-            phit_sh_i = estimate_shale_porosity(nphi, phit_i)
-            phie_i = np.clip(effective_porosity(phit_i, phit_sh_i, vclay_i), 0.0, phit_i)
+            phit_sh_i = estimate_shale_porosity(
+                nphi,
+                phit_i,
+                vshale=vcld_u,
+                rho_dry_clay=rho_sh_i,
+                rho_wet_clay=wet_clay_point[1],
+                rho_fluid=fluid_pt[1],
+            )
+            phie_i = np.clip(
+                effective_porosity(phit_i, phit_sh_i, vclay_i), 0.0, phit_i
+            )
         else:
             # Fallback if NPHI/RHOB are missing: perturb existing PHIT via matrix/shale density sensitivity
             base_phi = np.where(np.isfinite(existing_phit), existing_phit, 0.15)
@@ -599,22 +661,67 @@ def run_log_uncertainty(
             rho_eff_base = (1.0 - vclay_i) * 2.68 + vclay_i * 2.68
             rho_eff_i = (1.0 - vclay_i) * rho_ma_i + vclay_i * rho_sh_i
             rhob_syn = (1.0 - base_phi) * rho_eff_base + base_phi * 1.0
-            phit_i = np.clip(density_porosity(rhob_syn, rho_eff_i, rho_fluid=1.0), 1e-4, 0.60)
+            phit_i = np.clip(
+                density_porosity(rhob_syn, rho_eff_i, rho_fluid=1.0), 1e-4, 0.60
+            )
             phit_sh_i = np.full(n_rows, 0.15, dtype=float)
             phie_i = np.clip(phit_i * (1.0 - vclay_i), 0.0, phit_i)
 
         if sat_key == "archie":
-            sw_i = archie_saturation(rt=rt, rw=rw_profile, phit=phit_i, a=a_i, m=m_i, n=n_i)
-            invalid_mask = ~((rt > 0) & np.isfinite(rt) & (phit_i > 1e-3) & np.isfinite(phit_i))
+            sw_i = archie_saturation(
+                rt=rt, rw=rw_profile, phit=phit_i, a=a_i, m=m_i, n=n_i
+            )
+            invalid_mask = ~(
+                (rt > 0) & np.isfinite(rt) & (phit_i > 1e-3) & np.isfinite(phit_i)
+            )
+            sw_i = np.where(invalid_mask, 1.0, np.clip(sw_i, 0.0, 1.0))
+        elif sat_key == "dual_water":
+            swb_i = np.clip(1.0 - phie_i / np.maximum(phit_i, 1e-4), 0.0, 1.0)
+            if "rwb" in lhs_df.columns:
+                rwb_i = np.full(n_rows, max(float(row_p["rwb"]), 1e-4), dtype=float)
+            elif "rsh" in lhs_df.columns:
+                rwb_i = np.asarray(
+                    estimate_rwb(
+                        method="shale",
+                        phit_sh=phit_sh_i,
+                        rsh=max(float(row_p["rsh"]), 1e-4),
+                        a=a_i,
+                        m=m_i,
+                    ),
+                    dtype=float,
+                )
+            else:
+                rwb_i = np.asarray(
+                    estimate_rwb(method="clavier_temp", temp_c=temp_arr),
+                    dtype=float,
+                )
+            sw_i = dual_water_saturation(
+                rt=rt,
+                rw=rw_profile,
+                phit=phit_i,
+                a=a_i,
+                m=m_i,
+                n=n_i,
+                swb=swb_i,
+                rwb=rwb_i,
+            )
+            invalid_mask = ~(
+                (rt > 0) & np.isfinite(rt) & (phit_i > 1e-3) & np.isfinite(phit_i)
+            )
             sw_i = np.where(invalid_mask, 1.0, np.clip(sw_i, 0.0, 1.0))
         else:
             B_i = estimate_b_waxman_smits(temp_arr, rw_profile)
-            qvn_i = estimate_qvn(vclay=vclay_i, phit=phit_i, phit_clay=phit_sh_i)
+            qv_i = estimate_qv(
+                vcld=vclay_i,
+                phit=phit_i,
+                rho_clay=rho_sh_i,
+                cec_clay=0.10,
+            )
             sw_i = _vectorized_waxman_smits_saturation(
                 rt=rt,
                 rw=rw_profile,
                 phit=phit_i,
-                Qv=qvn_i,
+                Qv=qv_i,
                 B=B_i,
                 a=a_i,
                 m=m_i,
@@ -626,13 +733,17 @@ def run_log_uncertainty(
         vclay_reals[i] = vclay_i
         sw_reals[i] = sw_i
 
+    swe_reals = swe_from_swt(sw_reals, phit_reals, phie_reals)
     bvhc_reals = phit_reals * (1.0 - sw_reals)
 
     # Calculate P10, P50, P90 percentiles across realizations (axis=0)
     sw_p10, sw_p50, sw_p90 = np.nanpercentile(sw_reals, [10, 50, 90], axis=0)
+    swe_p10, swe_p50, swe_p90 = np.nanpercentile(swe_reals, [10, 50, 90], axis=0)
     phit_p10, phit_p50, phit_p90 = np.nanpercentile(phit_reals, [10, 50, 90], axis=0)
     phie_p10, phie_p50, phie_p90 = np.nanpercentile(phie_reals, [10, 50, 90], axis=0)
-    vclay_p10, vclay_p50, vclay_p90 = np.nanpercentile(vclay_reals, [10, 50, 90], axis=0)
+    vclay_p10, vclay_p50, vclay_p90 = np.nanpercentile(
+        vclay_reals, [10, 50, 90], axis=0
+    )
     bvhc_p10, bvhc_p50, bvhc_p90 = np.nanpercentile(bvhc_reals, [10, 50, 90], axis=0)
 
     out_df["SW_P10"] = sw_p10
@@ -642,6 +753,10 @@ def run_log_uncertainty(
     out_df["SWT_P10"] = sw_p10
     out_df["SWT_P50"] = sw_p50
     out_df["SWT_P90"] = sw_p90
+
+    out_df["SWE_P10"] = swe_p10
+    out_df["SWE_P50"] = swe_p50
+    out_df["SWE_P90"] = swe_p90
 
     out_df["PHIT_P10"] = phit_p10
     out_df["PHIT_P50"] = phit_p50
@@ -664,6 +779,8 @@ def run_log_uncertainty(
         out_df["SWT"] = sw_p50
     if "SW" not in out_df.columns or out_df["SW"].isna().all():
         out_df["SW"] = sw_p50
+    if "SWE" not in out_df.columns or out_df["SWE"].isna().all():
+        out_df["SWE"] = swe_p50
     if "PHIT" not in out_df.columns or out_df["PHIT"].isna().all():
         out_df["PHIT"] = phit_p50
     if "PHIE" not in out_df.columns or out_df["PHIE"].isna().all():
@@ -675,6 +792,7 @@ def run_log_uncertainty(
         return out_df, {
             "parameters": lhs_df,
             "SW": sw_reals,
+            "SWE": swe_reals,
             "PHIT": phit_reals,
             "PHIE": phie_reals,
             "VCLAY": vclay_reals,
@@ -693,48 +811,77 @@ def calc_stochastic_reservoir_summary(
     model: str = "ssc",
     saturation_method: str = "waxman_smits",
     n_samples: int = 100,
-    param_bounds: Optional[Dict[str, Union[Tuple[float, ...], List[float], float]]] = None,
-    area_bound: Tuple[float, ...] = (500.0, 2500.0, 1500.0, 400.0),
-    volume_factor_bound: Tuple[float, ...] = (1.1, 1.4),
+    param_bounds: Optional[
+        Dict[str, Union[Tuple[float, ...], List[float], float]]
+    ] = None,
+    area_bound: Optional[Tuple[float, ...]] = (500.0, 2500.0, 1500.0, 400.0),
+    volume_factor_bound: Optional[Tuple[float, ...]] = (1.1, 1.4),
+    sat_basis: str = "total",
+    water_salinity: Optional[float] = None,
+    temp_grad: Optional[Union[np.ndarray, float]] = None,
     seed: Optional[int] = 42,
 ) -> Dict[str, Any]:
-    """Run log-level LHS uncertainty and compute P10/P50/P90 CPI curves, zone summaries, and volumes.
+    """Run log-level LHS uncertainty and compute P10/P50/P90 CPI curves, 1D zonal HCPV thickness, and summaries.
+
+    Propagates petrophysical input uncertainty (`a, m, n, Rw, rho_ma, rho_sh`) through the well's logs
+    and cutoffs, computing true joint per-realization zonal P10/P50/P90 statistics for:
+      - HCPV Thickness (`hcpv_p10`, `hcpv_p50`, `hcpv_p90`, in the well's depth unit)
+      - Net Pay (`net_p10`, `net_p50`, `net_p90`) and Net-to-Gross (`ntg_p10`, `ntg_p50`, `ntg_p90`)
+      - Pay-averaged Porosity, PV-weighted Water Saturation, and BVHC
+      - Well-total HCPV thickness & Spearman rank-correlation parameter sensitivity drivers
 
     Args:
         df (pd.DataFrame): Input well log DataFrame.
-        cutoffs (dict, optional): Cutoffs dict `{'VSHALE': 0.4, 'PHIT': 0.01, 'SWT': 0.9}`.
+        cutoffs (dict, optional): Cutoffs dict `{'VSHALE': 0.4, 'PHIT': 0.01, 'SWT': 0.9}` (plus optional `'PERM'`).
         model (str, optional): `'ssc'` or `'carbonate'`. Defaults to `'ssc'`.
         saturation_method (str, optional): `'waxman_smits'` or `'archie'`. Defaults to `'waxman_smits'`.
         n_samples (int, optional): Number of Latin Hypercube realizations. Defaults to 100.
-        param_bounds (dict, optional): Parameter uncertainty bounds for `a, m, n, rw, rho_ma, rho_sh`.
-        area_bound (tuple, optional): Area bound `(min, max, mean, std)` in acres for volumetric STOIIP.
-        volume_factor_bound (tuple, optional): Formation volume factor `(min, max)` for volumetric STOIIP.
+        param_bounds (dict, optional): Parameter uncertainty bounds for `a, m, n, rw, rho_ma, rho_sh` (and `rw_scale`).
+        area_bound (tuple, optional): Optional area bound `(min, max, mean, std)` in acres for legacy STOIIP output.
+        volume_factor_bound (tuple, optional): Optional formation volume factor `(min, max)` for legacy STOIIP output.
+        sat_basis (str, optional): `'total'` (PHIT/SWT) or `'effective'` (PHIE/SWE). Defaults to `'total'`.
+        water_salinity (float, optional): Formation water salinity [ppm NaCl] for temperature-dependent Rw.
+        temp_grad (np.ndarray or float, optional): Formation temperature [degC] profile.
         seed (int, optional): Random seed. Defaults to 42.
 
     Returns:
         dict: Dictionary containing:
-            - `cpi_df`: DataFrame with `DEPTH`, `SW_P10`, `SW_P50`, `SW_P90`, `PHIT_P10`, `PHIT_P50`, `PHIT_P90`, etc.
-            - `summary_df`: Reservoir summary DataFrame enriched with P10/P50/P90 zone metrics and STOIIP (MMbbl)
-            - `volumetrics`: Zone-by-zone volumetric P10/P50/P90 dictionary
+            - `cpi_df`: DataFrame with `DEPTH`, `SW_P10/P50/P90`, `SWE_P10/P50/P90`, `PHIT_P10/P50/P90`,
+              `PHIE_P10/P50/P90`, `VCLAY_P10/P50/P90`, `BVHC_P10/P50/P90`
+            - `summary_df`: Reservoir summary DataFrame enriched with joint per-realization P10/P50/P90 metrics
+            - `hcpv_by_zone`: Zone-by-zone 1D HCPV thickness & net pay statistics
+            - `well_totals`: Aggregate single-well 1D HCPV thickness & net pay P90(Low)/P50/P10(High)
+            - `sensitivity`: Ranked petrophysical parameter drivers of well HCPV thickness variance
+            - `volumetrics`: Legacy zone-by-zone volumetric dict (populated when `area_bound` is provided)
     """
     from quick_pp.ressum import calc_reservoir_summary
 
     cutoffs = cutoffs or {"VSHALE": 0.4, "PHIT": 0.01, "SWT": 0.9}
+    basis_key = (
+        "effective" if str(sat_basis).lower().strip() == "effective" else "total"
+    )
+
     cpi_df, reals = run_log_uncertainty(
         df,
         model=model,
         saturation_method=saturation_method,
         n_samples=n_samples,
         param_bounds=param_bounds,
+        temp_grad=temp_grad,
+        water_salinity=water_salinity,
         seed=seed,
         return_realizations=True,
     )
 
     col_lookup = {c.upper(): c for c in cpi_df.columns}
-    depth = pd.to_numeric(cpi_df[col_lookup.get("DEPTH", cpi_df.columns[0])], errors="coerce").to_numpy(dtype=float)
-    perm_col = col_lookup.get("PERM")
+    depth = pd.to_numeric(
+        cpi_df[col_lookup.get("DEPTH", cpi_df.columns[0])], errors="coerce"
+    ).to_numpy(dtype=float)
+    perm_col = col_lookup.get("PERM_TRANS") or col_lookup.get("PERM")
     perm = (
-        pd.to_numeric(cpi_df[perm_col], errors="coerce").fillna(10.0).to_numpy(dtype=float)
+        pd.to_numeric(cpi_df[perm_col], errors="coerce")
+        .fillna(10.0)
+        .to_numpy(dtype=float)
         if perm_col
         else np.full(len(cpi_df), 10.0, dtype=float)
     )
@@ -745,122 +892,277 @@ def calc_stochastic_reservoir_summary(
         else np.full(len(cpi_df), "ALL", dtype=object)
     )
 
-    # P50 baseline reservoir summary
-    summary_p50 = calc_reservoir_summary(
+    phi_p50_col = "PHIE_P50" if basis_key == "effective" else "PHIT_P50"
+    sw_p50_col = "SWE_P50" if basis_key == "effective" else "SW_P50"
+    phi_reals_all = reals["PHIE"] if basis_key == "effective" else reals["PHIT"]
+    sw_reals_all = reals["SWE"] if basis_key == "effective" else reals["SW"]
+    vsh_reals_all = reals["VCLAY"]
+    bvhc_reals_all = reals["BVHC"]
+
+    # P50 baseline reservoir summary (preserves all/rock/reservoir/pay rows)
+    summary_df = calc_reservoir_summary(
         depth=depth,
         vshale=cpi_df["VCLAY_P50"].to_numpy(dtype=float),
-        phit=cpi_df["PHIT_P50"].to_numpy(dtype=float),
-        swt=cpi_df["SW_P50"].to_numpy(dtype=float),
-        perm=perm,
-        zones=zones,
-        cutoffs=cutoffs,
-    )
-    # Optimistic (low Sw = SW_P10, high porosity = PHIT_P90) and Conservative (high Sw = SW_P90, low porosity = PHIT_P10)
-    summary_opt = calc_reservoir_summary(
-        depth=depth,
-        vshale=cpi_df["VCLAY_P10"].to_numpy(dtype=float),
-        phit=cpi_df["PHIT_P90"].to_numpy(dtype=float),
-        swt=cpi_df["SW_P10"].to_numpy(dtype=float),
-        perm=perm,
-        zones=zones,
-        cutoffs=cutoffs,
-    )
-    summary_con = calc_reservoir_summary(
-        depth=depth,
-        vshale=cpi_df["VCLAY_P90"].to_numpy(dtype=float),
-        phit=cpi_df["PHIT_P10"].to_numpy(dtype=float),
-        swt=cpi_df["SW_P90"].to_numpy(dtype=float),
+        phit=cpi_df[phi_p50_col].to_numpy(dtype=float),
+        swt=cpi_df[sw_p50_col].to_numpy(dtype=float),
         perm=perm,
         zones=zones,
         cutoffs=cutoffs,
     )
 
-    merge_keys = ["zones", "flag"]
-    summary_df = summary_p50.merge(
-        summary_opt[merge_keys + ["net", "av_phit", "av_swt", "av_bvhc"]].rename(
-            columns={
-                "net": "net_p90",
-                "av_phit": "av_phit_p90",
-                "av_swt": "av_swt_p10",
-                "av_bvhc": "av_bvhc_p90",
-            }
-        ),
-        on=merge_keys,
-        how="left",
-    ).merge(
-        summary_con[merge_keys + ["net", "av_phit", "av_swt", "av_bvhc"]].rename(
-            columns={
-                "net": "net_p10",
-                "av_phit": "av_phit_p10",
-                "av_swt": "av_swt_p90",
-                "av_bvhc": "av_bvhc_p10",
-            }
-        ),
-        on=merge_keys,
-        how="left",
-    )
-    summary_df["av_swt_p50"] = summary_df["av_swt"]
-    summary_df["av_phit_p50"] = summary_df["av_phit"]
-    summary_df["av_bvhc_p50"] = summary_df["av_bvhc"]
-
-    # Sample area and Bo across realizations to compute zone-level P10/P50/P90 STOIIP (MMbbl)
-    vol_lhs = sample_lhs_parameters(
-        {"area": area_bound, "bo": volume_factor_bound},
-        n_samples=n_samples,
-        seed=seed,
-    )
-    area_s = np.maximum(0.0, vol_lhs["area"].to_numpy(dtype=float))
-    bo_s = np.maximum(1e-6, vol_lhs["bo"].to_numpy(dtype=float))
-
-    # Compute per-sample thickness h in feet (assume depth step)
+    # Compute per-sample thickness h in the same length unit as DEPTH
     diffs = pd.Series(depth).diff().abs().dropna()
     pos_diffs = diffs[diffs > 0]
     step = float(pos_diffs.median()) if len(pos_diffs) > 0 else 0.5
     h_arr = pd.Series(depth).diff().bfill().fillna(step).abs().to_numpy(dtype=float)
 
+    vsh_cut = float(cutoffs.get("VSHALE", 0.4))
+    phi_cut = float(cutoffs.get("PHIT", cutoffs.get("PHIE", 0.01)))
+    sw_cut = float(cutoffs.get("SWT", cutoffs.get("SWE", 0.9)))
+    perm_cut = cutoffs.get("PERM")
+    perm_ok_all = (
+        np.isfinite(perm) & (perm >= float(perm_cut))
+        if perm_cut is not None
+        else np.ones(len(depth), dtype=bool)
+    )
+
+    def _safe_pcts(arr: np.ndarray) -> Tuple[float, float, float]:
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            return (0.0, 0.0, 0.0)
+        p10, p50, p90 = np.percentile(finite, [10, 50, 90])
+        return (float(p10), float(p50), float(p90))
+
+    # Optional legacy area/Bo sampling for backwards-compatible STOIIP fields
+    area_s = None
+    bo_s = None
+    if area_bound is not None and volume_factor_bound is not None:
+        vol_lhs = sample_lhs_parameters(
+            {"area": area_bound, "bo": volume_factor_bound},
+            n_samples=n_samples,
+            seed=seed,
+        )
+        area_s = np.maximum(0.0, vol_lhs["area"].to_numpy(dtype=float))
+        bo_s = np.maximum(1e-6, vol_lhs["bo"].to_numpy(dtype=float))
+
+    hcpv_by_zone: Dict[str, Dict[str, float]] = {}
+    zone_stats_map: Dict[str, Dict[str, float]] = {}
     volumetrics_by_zone: Dict[str, Dict[str, float]] = {}
-    unique_zones = np.unique(zones)
-    for z in unique_zones:
+
+    well_hcpv_reals = np.zeros(n_samples, dtype=float)
+    well_net_reals = np.zeros(n_samples, dtype=float)
+    well_gross = 0.0
+
+    # Preserve zone order as encountered along depth
+    seen_z: List[str] = []
+    for z_val in zones:
+        z_str = str(z_val)
+        if z_str not in seen_z:
+            seen_z.append(z_str)
+
+    for z in seen_z:
         z_mask = zones == z
         if not np.any(z_mask):
             continue
-        vsh_z = reals["VCLAY"][:, z_mask]
-        phi_z = reals["PHIT"][:, z_mask]
-        sw_z = reals["SW"][:, z_mask]
+        vsh_z = vsh_reals_all[:, z_mask]
+        phi_z = phi_reals_all[:, z_mask]
+        sw_z = sw_reals_all[:, z_mask]
+        bvhc_z = bvhc_reals_all[:, z_mask]
         h_z = h_arr[z_mask][None, :]
+        perm_z = perm_ok_all[z_mask][None, :]
 
-        pay_mask = (
-            (vsh_z < cutoffs.get("VSHALE", 0.4))
-            & (phi_z > cutoffs.get("PHIT", 0.01))
-            & (sw_z < cutoffs.get("SWT", 0.9))
+        gross_z = float(np.nansum(h_arr[z_mask]))
+        well_gross += gross_z
+
+        pay_mask = (vsh_z < vsh_cut) & (phi_z > phi_cut) & (sw_z < sw_cut) & perm_z
+        net_reals = np.nansum(np.where(pay_mask, h_z, 0.0), axis=1)
+        ntg_reals = (
+            net_reals / gross_z if gross_z > 0 else np.zeros(n_samples, dtype=float)
         )
-        hcpv_ft = np.nansum(np.where(pay_mask, phi_z * (1.0 - sw_z) * h_z, 0.0), axis=1)
-        stoiip_reals = (43560.0 * 0.1781) * area_s * hcpv_ft / bo_s * 1e-6
-        v_p10, v_p50, v_p90 = np.nanpercentile(stoiip_reals, [10, 50, 90])
-        volumetrics_by_zone[str(z)] = {
-            "stoiip_p10_mmbbl": round(float(v_p10), 3),
-            "stoiip_p50_mmbbl": round(float(v_p50), 3),
-            "stoiip_p90_mmbbl": round(float(v_p90), 3),
-            "stoiip_mean_mmbbl": round(float(np.nanmean(stoiip_reals)), 3),
+        hcpv_reals = np.nansum(np.where(pay_mask, bvhc_z * h_z, 0.0), axis=1)
+
+        well_hcpv_reals += hcpv_reals
+        well_net_reals += net_reals
+
+        phi_num = np.nansum(np.where(pay_mask, phi_z * h_z, 0.0), axis=1)
+        sw_num = np.nansum(np.where(pay_mask, phi_z * sw_z * h_z, 0.0), axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            av_phi_reals = np.where(net_reals > 0, phi_num / net_reals, np.nan)
+            av_sw_reals = np.where(phi_num > 0, sw_num / phi_num, np.nan)
+            av_bvhc_reals = np.where(net_reals > 0, hcpv_reals / net_reals, np.nan)
+
+        hcpv_p10, hcpv_p50, hcpv_p90 = _safe_pcts(hcpv_reals)
+        net_p10, net_p50, net_p90 = _safe_pcts(net_reals)
+        ntg_p10, ntg_p50, ntg_p90 = _safe_pcts(ntg_reals)
+        phi_p10, phi_p50, phi_p90 = _safe_pcts(av_phi_reals)
+        sw_p10, sw_p50, sw_p90 = _safe_pcts(av_sw_reals)
+        bvhc_p10, bvhc_p50, bvhc_p90 = _safe_pcts(av_bvhc_reals)
+
+        zone_stats_map[z] = {
+            "gross": round(gross_z, 3),
+            "hcpv_p10": round(hcpv_p10, 4),
+            "hcpv_p50": round(hcpv_p50, 4),
+            "hcpv_p90": round(hcpv_p90, 4),
+            "hcpv_mean": round(float(np.nanmean(hcpv_reals)), 4),
+            "hcpv_std": round(float(np.nanstd(hcpv_reals)), 4),
+            "net_p10": round(net_p10, 3),
+            "net_p50": round(net_p50, 3),
+            "net_p90": round(net_p90, 3),
+            "ntg_p10": round(ntg_p10, 4),
+            "ntg_p50": round(ntg_p50, 4),
+            "ntg_p90": round(ntg_p90, 4),
+            "av_phit_p10": round(phi_p10, 4),
+            "av_phit_p50": round(phi_p50, 4),
+            "av_phit_p90": round(phi_p90, 4),
+            "av_swt_p10": round(sw_p10, 4),
+            "av_swt_p50": round(sw_p50, 4),
+            "av_swt_p90": round(sw_p90, 4),
+            "av_bvhc_p10": round(bvhc_p10, 4),
+            "av_bvhc_p50": round(bvhc_p50, 4),
+            "av_bvhc_p90": round(bvhc_p90, 4),
+        }
+        hcpv_by_zone[z] = {
+            "gross": round(gross_z, 3),
+            "hcpv_p90": round(hcpv_p10, 4),  # Conservative (Low / 10th stat pct)
+            "hcpv_p50": round(hcpv_p50, 4),
+            "hcpv_p10": round(hcpv_p90, 4),  # Optimistic (High / 90th stat pct)
+            "hcpv_mean": round(float(np.nanmean(hcpv_reals)), 4),
+            "hcpv_std": round(float(np.nanstd(hcpv_reals)), 4),
+            "net_p90": round(net_p10, 3),
+            "net_p50": round(net_p50, 3),
+            "net_p10": round(net_p90, 3),
+            "ntg_p90": round(ntg_p10, 4),
+            "ntg_p50": round(ntg_p50, 4),
+            "ntg_p10": round(ntg_p90, 4),
         }
 
-    summary_df["stoiip_p10_mmbbl"] = summary_df["zones"].map(
-        lambda z: volumetrics_by_zone.get(str(z), {}).get("stoiip_p10_mmbbl", 0.0)
-    )
-    summary_df["stoiip_p50_mmbbl"] = summary_df["zones"].map(
-        lambda z: volumetrics_by_zone.get(str(z), {}).get("stoiip_p50_mmbbl", 0.0)
-    )
-    summary_df["stoiip_p90_mmbbl"] = summary_df["zones"].map(
-        lambda z: volumetrics_by_zone.get(str(z), {}).get("stoiip_p90_mmbbl", 0.0)
-    )
+        if area_s is not None and bo_s is not None:
+            stoiip_reals = (43560.0 * 0.1781) * area_s * hcpv_reals / bo_s * 1e-6
+            v_p10, v_p50, v_p90 = _safe_pcts(stoiip_reals)
+            volumetrics_by_zone[z] = {
+                "stoiip_p10_mmbbl": round(v_p10, 3),
+                "stoiip_p50_mmbbl": round(v_p50, 3),
+                "stoiip_p90_mmbbl": round(v_p90, 3),
+                "stoiip_mean_mmbbl": round(float(np.nanmean(stoiip_reals)), 3),
+            }
+
+    # Map joint per-realization percentiles onto summary_df
+    stat_cols = [
+        "hcpv_p10",
+        "hcpv_p50",
+        "hcpv_p90",
+        "hcpv_mean",
+        "hcpv_std",
+        "net_p10",
+        "net_p50",
+        "net_p90",
+        "ntg_p10",
+        "ntg_p50",
+        "ntg_p90",
+        "av_phit_p10",
+        "av_phit_p50",
+        "av_phit_p90",
+        "av_swt_p10",
+        "av_swt_p50",
+        "av_swt_p90",
+        "av_bvhc_p10",
+        "av_bvhc_p50",
+        "av_bvhc_p90",
+    ]
+    for col in stat_cols:
+        summary_df[col] = summary_df["zones"].map(
+            lambda z, c=col: zone_stats_map.get(str(z), {}).get(c, 0.0)
+        )
+
+    if volumetrics_by_zone:
+        summary_df["stoiip_p10_mmbbl"] = summary_df["zones"].map(
+            lambda z: volumetrics_by_zone.get(str(z), {}).get("stoiip_p10_mmbbl", 0.0)
+        )
+        summary_df["stoiip_p50_mmbbl"] = summary_df["zones"].map(
+            lambda z: volumetrics_by_zone.get(str(z), {}).get("stoiip_p50_mmbbl", 0.0)
+        )
+        summary_df["stoiip_p90_mmbbl"] = summary_df["zones"].map(
+            lambda z: volumetrics_by_zone.get(str(z), {}).get("stoiip_p90_mmbbl", 0.0)
+        )
+        summary_df["STOIIP_MMBBL_P90"] = summary_df["stoiip_p10_mmbbl"]
+        summary_df["STOIIP_MMBBL_P50"] = summary_df["stoiip_p50_mmbbl"]
+        summary_df["STOIIP_MMBBL_P10"] = summary_df["stoiip_p90_mmbbl"]
+
     summary_df["ZONE"] = summary_df["zones"]
-    summary_df["STOIIP_MMBBL_P90"] = summary_df["stoiip_p10_mmbbl"]
-    summary_df["STOIIP_MMBBL_P50"] = summary_df["stoiip_p50_mmbbl"]
-    summary_df["STOIIP_MMBBL_P10"] = summary_df["stoiip_p90_mmbbl"]
-    summary_df = summary_df.round(3)
+    summary_df = summary_df.round(4)
+
+    # Well-level aggregate 1D HCPV thickness & net pay
+    w_hcpv_p10, w_hcpv_p50, w_hcpv_p90 = _safe_pcts(well_hcpv_reals)
+    w_net_p10, w_net_p50, w_net_p90 = _safe_pcts(well_net_reals)
+    well_ntg_reals = (
+        well_net_reals / well_gross
+        if well_gross > 0
+        else np.zeros(n_samples, dtype=float)
+    )
+    w_ntg_p10, w_ntg_p50, w_ntg_p90 = _safe_pcts(well_ntg_reals)
+    well_totals = {
+        "gross": round(well_gross, 3),
+        "hcpv_low": round(w_hcpv_p10, 4),  # P90 conservative (10th stat pct)
+        "hcpv_p50": round(w_hcpv_p50, 4),
+        "hcpv_high": round(w_hcpv_p90, 4),  # P10 optimistic (90th stat pct)
+        "hcpv_mean": round(float(np.nanmean(well_hcpv_reals)), 4),
+        "hcpv_std": round(float(np.nanstd(well_hcpv_reals)), 4),
+        "net_low": round(w_net_p10, 3),
+        "net_p50": round(w_net_p50, 3),
+        "net_high": round(w_net_p90, 3),
+        "ntg_low": round(w_ntg_p10, 4),
+        "ntg_p50": round(w_ntg_p50, 4),
+        "ntg_high": round(w_ntg_p90, 4),
+    }
+
+    # Parameter sensitivity drivers on total well HCPV thickness (Spearman rank correlation)
+    lhs_params_df = reals.get("parameters")
+    sensitivity: List[Dict[str, Any]] = []
+    param_labels = {
+        "rw": "Formation Water Rw",
+        "rw_scale": "Formation Water Rw",
+        "m": "Cementation m",
+        "n": "Saturation Exp n",
+        "a": "Tortuosity a",
+        "rho_ma": "Matrix Density ρma",
+        "rho_sh": "Shale Density ρsh",
+    }
+    if (
+        isinstance(lhs_params_df, pd.DataFrame)
+        and len(lhs_params_df) >= 5
+        and np.nanstd(well_hcpv_reals) > 1e-12
+    ):
+        raw_sens = []
+        for col in lhs_params_df.columns:
+            if (
+                col == "rw"
+                and "rw_scale" in lhs_params_df.columns
+                and water_salinity is not None
+            ):
+                continue
+            vals = lhs_params_df[col].to_numpy(dtype=float)
+            if np.nanstd(vals) <= 1e-12:
+                continue
+            corr_res = spearmanr(vals, well_hcpv_reals)
+            rho = float(corr_res.statistic) if np.isfinite(corr_res.statistic) else 0.0
+            raw_sens.append((col, rho, rho * rho))
+        total_r2 = sum(item[2] for item in raw_sens)
+        if total_r2 > 1e-12:
+            for col, rho, r2 in sorted(raw_sens, key=lambda x: x[2], reverse=True):
+                sensitivity.append(
+                    {
+                        "param": col,
+                        "label": param_labels.get(col, col),
+                        "spearman_r": round(rho, 3),
+                        "variance_pct": round(100.0 * r2 / total_r2, 1),
+                    }
+                )
 
     return {
         "cpi_df": cpi_df,
         "summary_df": summary_df,
+        "hcpv_by_zone": hcpv_by_zone,
+        "well_totals": well_totals,
+        "sensitivity": sensitivity,
         "volumetrics": volumetrics_by_zone,
     }

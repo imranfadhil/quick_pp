@@ -198,8 +198,8 @@ def test_normalize_by_zone_50_wells_histogram_matching_and_report():
             # Non-linear + affine vintage tool drift across 55 wells
             shift = rng.uniform(-25.0, 35.0)
             scale = rng.uniform(0.7, 1.4)
-            gr_sand = shift + scale * (base_gr_sand ** 1.05)
-            gr_shale = (shift - 10.0) + scale * (base_gr_shale ** 1.03)
+            gr_sand = shift + scale * (base_gr_sand**1.05)
+            gr_shale = (shift - 10.0) + scale * (base_gr_shale**1.03)
 
         frames.append(
             pd.DataFrame(
@@ -225,16 +225,16 @@ def test_normalize_by_zone_50_wells_histogram_matching_and_report():
 
     assert len(report_df) == n_wells * 2
     assert {
-            "WELL_NAME",
-            "ZONE",
-            "LOG",
-            "METHOD",
-            "REFERENCE",
-            "P_LOW_ORIG",
-            "P_HIGH_ORIG",
-            "SCALE_FACTOR",
-            "DRIFT_SHIFT",
-        }.issubset(report_df.columns)
+        "WELL_NAME",
+        "ZONE",
+        "LOG",
+        "METHOD",
+        "REFERENCE",
+        "P_LOW_ORIG",
+        "P_HIGH_ORIG",
+        "SCALE_FACTOR",
+        "DRIFT_SHIFT",
+    }.issubset(report_df.columns)
 
     # Every single one of the 55 wells should match WELL-00's distribution in both zones
     key_sand = norm_df[
@@ -324,7 +324,9 @@ def test_environmental_and_invasion_corrections():
 
     # 3. Density mudcake/washout correction: washout reads light mudcake -> corrected RHOB > raw RHOB
     rhob_nom = density_mudcake_correction(2.35, cali=8.5, bitsize=8.5, rho_mudcake=1.5)
-    rhob_wash = density_mudcake_correction(2.35, cali=11.5, bitsize=8.5, rho_mudcake=1.5)
+    rhob_wash = density_mudcake_correction(
+        2.35, cali=11.5, bitsize=8.5, rho_mudcake=1.5
+    )
     assert np.isclose(rhob_nom, 2.35, atol=1e-5)
     assert rhob_wash > 2.35
     # Vendor-compensated RHOB (DRHO supplied) is not corrected a second time.
@@ -468,7 +470,11 @@ def test_environmental_corrections_qc_columns_and_mud_type():
     assert out.loc[0, "RHOB_QC_STATUS"] == 0
     assert out.loc[0, "RHOB_QC_CONF"] > 0.8
     assert out.loc[3, "RHOB_QC_STATUS"] == 2
-    assert out.loc[3, "RHOB_QC_CONF"] < out.loc[2, "RHOB_QC_CONF"] < out.loc[0, "RHOB_QC_CONF"]
+    assert (
+        out.loc[3, "RHOB_QC_CONF"]
+        < out.loc[2, "RHOB_QC_CONF"]
+        < out.loc[0, "RHOB_QC_CONF"]
+    )
     assert out.loc[2, "ENV_QC_REASON"] & 1 and out.loc[2, "ENV_QC_REASON"] & 2
     assert out.loc[0, "ENV_QC_REASON"] == 0
     # GR is less hole-sensitive than density at the same washout.

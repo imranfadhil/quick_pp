@@ -1,14 +1,21 @@
 """MkDocs build hook that syncs tutorial notebooks from `notebooks/` into `docs/tutorials/`.
 
 This avoids duplicating `.ipynb` files in the repository while allowing `mkdocs-jupyter`
-to render `notebooks/03_*.ipynb` and `notebooks/04_*.ipynb` directly as visual tutorials.
+to render the numbered tutorial series in `notebooks/` directly as visual tutorials.
 """
 
 from pathlib import Path
 import shutil
 
 
-TUTORIAL_PATTERNS = ("03_*.ipynb", "04_*.ipynb")
+# `0X_[0-9]_*` picks up the numbered tutorials (01.1, 02.3, 05.2, ...).
+TUTORIAL_PATTERNS = (
+    "01_[0-9]_*.ipynb",
+    "02_[0-9]_*.ipynb",
+    "03_*.ipynb",
+    "04_*.ipynb",
+    "05_[0-9]_*.ipynb",
+)
 
 
 def on_pre_build(config, **kwargs) -> None:

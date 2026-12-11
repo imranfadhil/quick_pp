@@ -176,9 +176,12 @@ class DBConnector:
                         self._migrate_uam_columns()
                         self._migrate_project_columns()
                         self._migrate_pressure_test_columns()
+                        self._migrate_formation_top_columns()
                         self._migrate_fluid_contact_columns()
                         self._migrate_hole_section_columns()
+                        self._migrate_perforation_columns()
                         self._migrate_core_sample_columns()
+                        self._migrate_relperm_columns()
                         self._migrate_unique_indices()
                     finally:
                         try:
@@ -191,9 +194,12 @@ class DBConnector:
                 self._migrate_uam_columns()
                 self._migrate_project_columns()
                 self._migrate_pressure_test_columns()
+                self._migrate_formation_top_columns()
                 self._migrate_fluid_contact_columns()
                 self._migrate_hole_section_columns()
+                self._migrate_perforation_columns()
                 self._migrate_core_sample_columns()
+                self._migrate_relperm_columns()
                 self._migrate_unique_indices()
         except Exception as exc:
             if "readonly" in str(exc).lower() or os.environ.get(
@@ -260,6 +266,34 @@ class DBConnector:
         except Exception:
             pass
 
+    def _migrate_formation_top_columns(self):
+        """Ensure existing `formation_tops` tables have optional `fault_block`
+        and `pressure_system` columns."""
+        if DBConnector._engine is None:
+            return
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy import text
+
+        try:
+            inspector = sa_inspect(DBConnector._engine)
+            if not inspector.has_table("formation_tops"):
+                return
+            existing_cols = {c["name"] for c in inspector.get_columns("formation_tops")}
+            migrations = [
+                ("fault_block", "VARCHAR(100)"),
+                ("pressure_system", "VARCHAR(100)"),
+            ]
+            with DBConnector._engine.begin() as conn:
+                for col_name, col_def in migrations:
+                    if col_name not in existing_cols:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "formation_tops" ADD COLUMN "{col_name}" {col_def}'
+                            )
+                        )
+        except Exception:
+            pass
+
     def _migrate_fluid_contact_columns(self):
         """Ensure existing `fluid_contacts` tables have per-zone, fault block,
         contact type, source lineage, and remarks columns."""
@@ -319,6 +353,8 @@ class DBConnector:
                 ("fluid_type", "VARCHAR(20) DEFAULT 'UNASSIGNED'"),
                 ("test_quality", "VARCHAR(20) DEFAULT 'VALID'"),
                 ("zone", "VARCHAR(255)"),
+                ("qc_source", "VARCHAR(20)"),
+                ("qc_reason", "VARCHAR(255)"),
             ]
             with DBConnector._engine.begin() as conn:
                 for col_name, col_def in migrations:
@@ -328,8 +364,47 @@ class DBConnector:
                                 f'ALTER TABLE "pressure_tests" ADD COLUMN "{col_name}" {col_def}'
                             )
                         )
+                if "qc_source" not in existing_cols:
+                    self._backfill_pressure_test_remark_qc(conn)
         except Exception:
             pass
+
+    @staticmethod
+    def _backfill_pressure_test_remark_qc(conn) -> int:
+        """One-time remark/pressure QC for rows stored before QC provenance existed.
+
+        Only rows still at the default VALID quality are reclassified; explicit flags are kept.
+        """
+        from sqlalchemy import text
+
+        from quick_pp.fpt_remarks import classify_fpt_remark
+
+        rows = conn.execute(
+            text(
+                'SELECT "test_id", "remarks", "pressure", "test_quality" FROM "pressure_tests"'
+            )
+        ).fetchall()
+        n = 0
+        for test_id, remarks, pressure, quality in rows:
+            if str(quality or "VALID").strip().upper() != "VALID":
+                continue
+            res = classify_fpt_remark(remarks, pressure)
+            if not res.flagged:
+                continue
+            conn.execute(
+                text(
+                    'UPDATE "pressure_tests" SET "test_quality" = :q, "qc_source" = :s, '
+                    '"qc_reason" = :r WHERE "test_id" = :id'
+                ),
+                {
+                    "q": res.quality,
+                    "s": res.source,
+                    "r": res.reason[:255],
+                    "id": test_id,
+                },
+            )
+            n += 1
+        return n
 
     def _migrate_hole_section_columns(self):
         """Ensure existing `hole_sections` tables have extended mud-program & BHT columns
@@ -366,8 +441,33 @@ class DBConnector:
         except Exception:
             pass
 
+    def _migrate_perforation_columns(self):
+        """Ensure existing `perforations` tables have the optional DST / well-test columns."""
+        if DBConnector._engine is None:
+            return
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy import text
+
+        from quick_pp.database.models import PERFORATION_TEST_COLUMNS
+
+        try:
+            inspector = sa_inspect(DBConnector._engine)
+            if not inspector.has_table("perforations"):
+                return
+            existing_cols = {c["name"] for c in inspector.get_columns("perforations")}
+            with DBConnector._engine.begin() as conn:
+                for col_name, col_def, _ in PERFORATION_TEST_COLUMNS:
+                    if col_name not in existing_cols:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "perforations" ADD COLUMN "{col_name}" {col_def}'
+                            )
+                        )
+        except Exception:
+            pass
+
     def _migrate_core_sample_columns(self):
-        """Ensure existing `core_samples` tables have the geological `facies` column."""
+        """Ensure existing `core_samples` tables have the `facies` and `drying_method` columns."""
         if DBConnector._engine is None:
             return
         from sqlalchemy import inspect as sa_inspect
@@ -378,12 +478,58 @@ class DBConnector:
             if not inspector.has_table("core_samples"):
                 return
             existing_cols = {c["name"] for c in inspector.get_columns("core_samples")}
-            if "facies" in existing_cols:
+            for col_name in ("facies", "drying_method"):
+                if col_name in existing_cols:
+                    continue
+                try:
+                    with DBConnector._engine.begin() as conn:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "core_samples" ADD COLUMN "{col_name}" TEXT'
+                            )
+                        )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _migrate_relperm_columns(self):
+        """Ensure existing `relative_permeability` tables have `process` and `method` columns."""
+        if DBConnector._engine is None:
+            return
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy import text
+
+        try:
+            inspector = sa_inspect(DBConnector._engine)
+            if not inspector.has_table("relative_permeability"):
                 return
-            with DBConnector._engine.begin() as conn:
-                conn.execute(
-                    text('ALTER TABLE "core_samples" ADD COLUMN "facies" TEXT')
-                )
+            existing_cols = {
+                c["name"] for c in inspector.get_columns("relative_permeability")
+            }
+            for col_name in ("process", "method"):
+                if col_name in existing_cols:
+                    continue
+                try:
+                    with DBConnector._engine.begin() as conn:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "relative_permeability" ADD COLUMN "{col_name}" VARCHAR(50)'
+                            )
+                        )
+                except Exception:
+                    pass
+            # `process` is part of the unique key: legacy rows default to drainage
+            try:
+                with DBConnector._engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            'UPDATE "relative_permeability" SET "process" = \'drainage\' '
+                            'WHERE "process" IS NULL OR "process" = \'\''
+                        )
+                    )
+            except Exception:
+                pass
         except Exception:
             pass
 
@@ -436,6 +582,27 @@ class DBConnector:
                     )
             except Exception:
                 pass
+            # Rel-perm unique key now includes `process` (drainage and imbibition at the same Sw)
+            try:
+                with DBConnector._engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            'ALTER TABLE "relative_permeability" DROP CONSTRAINT IF EXISTS "relative_permeability_sample_id_phase_saturation_key"'
+                        )
+                    )
+            except Exception:
+                pass
+
+        try:
+            with DBConnector._engine.begin() as conn:
+                conn.execute(
+                    text(
+                        'CREATE UNIQUE INDEX IF NOT EXISTS "uq_idx_relperm_sample_phase_sat_process" '
+                        'ON "relative_permeability"("sample_id", "phase", "saturation", "process")'
+                    )
+                )
+        except Exception:
+            pass
 
         try:
             with DBConnector._engine.begin() as conn:
@@ -492,19 +659,40 @@ class DBConnector:
                 ).fetchone()
                 if row and 'UNIQUE("well_id", "name")' in row[0]:
                     cursor.execute("PRAGMA foreign_keys=OFF;")
+                    top_cols_info = [
+                        c[1]
+                        for c in cursor.execute(
+                            'PRAGMA table_info("formation_tops")'
+                        ).fetchall()
+                    ]
                     cursor.execute("""
                         CREATE TABLE "formation_tops_migration_tmp" (
                             "top_id" INTEGER PRIMARY KEY AUTOINCREMENT,
                             "well_id" INTEGER NOT NULL REFERENCES "wells"("well_id") ON DELETE CASCADE,
                             "name" TEXT NOT NULL,
                             "depth" REAL NOT NULL,
+                            "fault_block" TEXT,
+                            "pressure_system" TEXT,
                             UNIQUE("well_id", "name", "depth")
                         );
                     """)
-                    cursor.execute("""
-                        INSERT OR IGNORE INTO "formation_tops_migration_tmp"("top_id", "well_id", "name", "depth")
-                        SELECT "top_id", "well_id", "name", "depth" FROM "formation_tops";
-                    """)
+                    common_top_cols = [
+                        c
+                        for c in (
+                            "top_id",
+                            "well_id",
+                            "name",
+                            "depth",
+                            "fault_block",
+                            "pressure_system",
+                        )
+                        if c in top_cols_info
+                    ]
+                    top_col_str = ", ".join(f'"{c}"' for c in common_top_cols)
+                    cursor.execute(
+                        f'INSERT OR IGNORE INTO "formation_tops_migration_tmp"({top_col_str}) '
+                        f'SELECT {top_col_str} FROM "formation_tops";'
+                    )
                     cursor.execute('DROP TABLE "formation_tops";')
                     cursor.execute(
                         'ALTER TABLE "formation_tops_migration_tmp" RENAME TO "formation_tops";'
@@ -587,6 +775,8 @@ class DBConnector:
                             "fluid_type" TEXT DEFAULT 'UNASSIGNED',
                             "test_quality" TEXT DEFAULT 'VALID',
                             "zone" TEXT,
+                            "qc_source" TEXT,
+                            "qc_reason" TEXT,
                             UNIQUE("well_id", "depth", "pressure")
                         );
                     """)
@@ -626,6 +816,7 @@ class DBConnector:
                             "sample_name" TEXT NOT NULL,
                             "depth" REAL NOT NULL,
                             "facies" TEXT,
+                            "drying_method" TEXT,
                             "description" TEXT,
                             "remark" TEXT,
                             UNIQUE("well_id", "sample_name", "depth")
@@ -681,6 +872,67 @@ class DBConnector:
                     )
                     cursor.execute(
                         'CREATE INDEX IF NOT EXISTS "idx_capillary_pressure_sample_id" ON "capillary_pressure" ("sample_id");'
+                    )
+                    cursor.execute("PRAGMA foreign_keys=ON;")
+                    raw_conn.commit()
+
+                # 6. relative_permeability: add `process` to the unique key
+                row = cursor.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='relative_permeability'"
+                ).fetchone()
+                if row and 'UNIQUE("sample_id", "phase", "saturation")' in row[0]:
+                    cursor.execute("PRAGMA foreign_keys=OFF;")
+                    old_cols = [
+                        c[1]
+                        for c in cursor.execute(
+                            "PRAGMA table_info('relative_permeability')"
+                        ).fetchall()
+                    ]
+                    cursor.execute("""
+                        CREATE TABLE "relative_permeability_migration_tmp" (
+                            "relperm_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+                            "sample_id" INTEGER NOT NULL REFERENCES "core_samples"("sample_id") ON DELETE CASCADE,
+                            "saturation" REAL NOT NULL,
+                            "kr" REAL NOT NULL,
+                            "phase" TEXT NOT NULL,
+                            "process" TEXT NOT NULL DEFAULT 'drainage',
+                            "method" TEXT,
+                            UNIQUE("sample_id", "phase", "saturation", "process")
+                        );
+                    """)
+                    base_cols = [
+                        c
+                        for c in (
+                            "relperm_id",
+                            "sample_id",
+                            "saturation",
+                            "kr",
+                            "phase",
+                        )
+                        if c in old_cols
+                    ]
+                    src_exprs = [f'"{c}"' for c in base_cols]
+                    dst_cols = list(base_cols)
+                    dst_cols.append("process")
+                    src_exprs.append(
+                        "COALESCE(NULLIF(\"process\", ''), 'drainage')"
+                        if "process" in old_cols
+                        else "'drainage'"
+                    )
+                    if "method" in old_cols:
+                        dst_cols.append("method")
+                        src_exprs.append('"method"')
+                    dst_str = ", ".join(f'"{c}"' for c in dst_cols)
+                    cursor.execute(
+                        f'INSERT OR IGNORE INTO "relative_permeability_migration_tmp"({dst_str}) '
+                        f'SELECT {", ".join(src_exprs)} FROM "relative_permeability";'
+                    )
+                    cursor.execute('DROP TABLE "relative_permeability";')
+                    cursor.execute(
+                        'ALTER TABLE "relative_permeability_migration_tmp" RENAME TO "relative_permeability";'
+                    )
+                    cursor.execute(
+                        'CREATE INDEX IF NOT EXISTS "idx_relative_permeability_sample_id" ON "relative_permeability" ("sample_id");'
                     )
                     cursor.execute("PRAGMA foreign_keys=ON;")
                     raw_conn.commit()

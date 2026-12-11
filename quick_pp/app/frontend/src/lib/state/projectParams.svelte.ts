@@ -46,6 +46,11 @@ export const MULTI_WELL_REGIONAL_DEFAULTS: Record<ProjectParamModuleKey, Record<
 		algorithm: 'gbm',
 		targetCurve: 'PHIT',
 		featureCurves: ['GR', 'RT', 'NPHI', 'RHOB']
+	},
+	relperm: {
+		fitModel: 'corey',
+		process: 'imbibition',
+		endpointStat: 'mean'
 	}
 };
 
@@ -56,7 +61,8 @@ export type ProjectParamModuleKey =
 	| 'swirr-corr'
 	| 'shf'
 	| 'rt-classifier'
-	| 'ml-training';
+	| 'ml-training'
+	| 'relperm';
 
 export const PROJECT_PARAM_MODULE_KEYS: ProjectParamModuleKey[] = [
 	'mw-qaqc',
@@ -65,7 +71,8 @@ export const PROJECT_PARAM_MODULE_KEYS: ProjectParamModuleKey[] = [
 	'swirr-corr',
 	'shf',
 	'rt-classifier',
-	'ml-training'
+	'ml-training',
+	'relperm'
 ];
 
 export const PROJECT_PARAM_MODULE_LABELS: Record<ProjectParamModuleKey, string> = {
@@ -75,7 +82,8 @@ export const PROJECT_PARAM_MODULE_LABELS: Record<ProjectParamModuleKey, string> 
 	'swirr-corr': 'Swirr Correlation',
 	shf: 'SHF',
 	'rt-classifier': 'RT Classifier',
-	'ml-training': 'ML Training'
+	'ml-training': 'ML Training',
+	relperm: 'Rel Perm by Rock Type'
 };
 
 export interface ProjectParamSelection {

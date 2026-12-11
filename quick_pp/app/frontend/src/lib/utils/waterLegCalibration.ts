@@ -1,13 +1,24 @@
 import type { SaturationModelParams } from '$lib/state/workbench.svelte';
 import type { DepthUnit } from '$lib/utils/depthUnits';
-import { estimateTempAndRw } from '$lib/utils/saturation';
+import { estimateTempAndRw } from './saturation.ts';
+import { classifySampleFlag, type ResolvedSampleFlags } from './crossplotFlags.ts';
 
-export interface WaterLegCalibrationResult {
-	xs: number[]; // porosity points
-	ys: number[]; // inverted m points
+export interface WaterLegFlaggedPoints {
+	xs: number[];
+	ys: number[];
 	vshs: number[];
 	depths: number[];
 	customIdx: number[];
+}
+
+export interface WaterLegCalibrationResult {
+	xs: number[]; // porosity points (unflagged, used for fit)
+	ys: number[]; // inverted m points (unflagged, used for fit)
+	vshs: number[];
+	depths: number[];
+	customIdx: number[];
+	coal: WaterLegFlaggedPoints;
+	badhole: WaterLegFlaggedPoints;
 	meanM: number;
 	medianM: number;
 	slope: number;
@@ -66,8 +77,15 @@ export function getRwAtDepth(
 	return estimateTempAndRw(depthM, sp).rw;
 }
 
+export interface DualWaterCalibrationCurves {
+	phie?: number[];
+	phitSh?: number[];
+	swb?: number[];
+	rwb?: number[];
+}
+
 /**
- * Reactively inverts cementation factor m in the 100% water-bearing leg
+ * Reactively inverts cementation factor m (or m0 for Dual Water) in the 100% water-bearing leg
  * and fits a linear trend m = slope * phi + intercept.
  */
 export function calculateWaterLegCalibration(
@@ -79,14 +97,25 @@ export function calculateWaterLegCalibration(
 	indices: number[],
 	depthUnit: DepthUnit,
 	sp: SaturationModelParams,
-	resolveZoneAtDepth?: (d: number) => string
+	resolveZoneAtDepth?: (d: number) => string,
+	flags?: ResolvedSampleFlags,
+	dualWaterCurves?: DualWaterCalibrationCurves
 ): WaterLegCalibrationResult {
+	const emptyFlagged = (): WaterLegFlaggedPoints => ({
+		xs: [],
+		ys: [],
+		vshs: [],
+		depths: [],
+		customIdx: []
+	});
 	const emptyResult: WaterLegCalibrationResult = {
 		xs: [],
 		ys: [],
 		vshs: [],
 		depths: [],
 		customIdx: [],
+		coal: emptyFlagged(),
+		badhole: emptyFlagged(),
 		meanM: 2.0,
 		medianM: 2.0,
 		slope: 0,
@@ -138,6 +167,8 @@ export function calculateWaterLegCalibration(
 	const vshs: number[] = [];
 	const depths: number[] = [];
 	const customIdx: number[] = [];
+	const coal = emptyFlagged();
+	const badhole = emptyFlagged();
 
 	const aFactor = Number.isFinite(sp.a) && sp.a > 0 ? sp.a : 1.0;
 	const rsh = Math.max(1e-3, sp.rsh || 2.0);
@@ -166,6 +197,54 @@ export function calculateWaterLegCalibration(
 			if (diff > 0) {
 				mVal = (2.0 / Math.log(phi)) * Math.log(Math.sqrt(aFactor * rw) * diff);
 			}
+		} else if (sp.waterLegMethod === 'dual_water') {
+			// Dual Water intrinsic m0 inversion at Swt = 1:
+			// 1 / Rt = (phi^m0 / a) * [(1 - Swb)/Rw + Swb/Rwb]
+			const swbMode = sp.swbMode ?? 'phie_phit';
+			const rwbMode = sp.rwbMode ?? 'shale';
+			let swbVal: number | null = null;
+			const savedSwb = dualWaterCurves?.swb?.[idx];
+			if (swbMode === 'constant') {
+				swbVal = Math.max(0, Math.min(1, sp.swb ?? 0.2));
+			} else if (Number.isFinite(savedSwb)) {
+				swbVal = Math.max(0, Math.min(1, savedSwb!));
+			} else if (swbMode === 'vsh_phish') {
+				const phish = dualWaterCurves?.phitSh?.[idx];
+				const psh = Number.isFinite(phish) && phish! > 0 ? phish! : 0.15;
+				swbVal = Math.max(0, Math.min(1, (vsh * psh) / phi));
+			} else {
+				const pe = dualWaterCurves?.phie?.[idx];
+				if (Number.isFinite(pe) && pe! >= 0) {
+					swbVal = Math.max(0, Math.min(1, 1 - pe! / phi));
+				} else {
+					const phish = dualWaterCurves?.phitSh?.[idx];
+					const psh = Number.isFinite(phish) && phish! > 0 ? phish! : 0.15;
+					swbVal = Math.max(0, Math.min(1, (vsh * psh) / phi));
+				}
+			}
+
+			let rwbVal: number;
+			const savedRwb = dualWaterCurves?.rwb?.[idx];
+			if (rwbMode === 'constant') {
+				rwbVal = Math.max(1e-4, sp.rwb ?? 0.1);
+			} else if (Number.isFinite(savedRwb) && savedRwb! > 0) {
+				rwbVal = savedRwb!;
+			} else if (rwbMode === 'clavier_temp') {
+				const { tempC } = estimateTempAndRw(d, sp);
+				rwbVal = Math.max(1e-4, (0.146 * (25.0 + 21.5)) / (tempC + 21.5));
+			} else {
+				const phish = dualWaterCurves?.phitSh?.[idx];
+				const psh = Number.isFinite(phish) && phish! > 1e-3 ? phish! : 0.15;
+				const mRef = Number.isFinite(sp.m) && sp.m > 0.1 ? sp.m : 2.0;
+				rwbVal = Math.max(1e-4, (Math.pow(psh, mRef) * rsh) / aFactor);
+			}
+
+			if (swbVal !== null && Number.isFinite(rwbVal) && rwbVal > 0) {
+				const cwEff = (1 - swbVal) / rw + swbVal / rwbVal;
+				if (cwEff > 0) {
+					mVal = Math.log(aFactor / (rt * cwEff)) / Math.log(phi);
+				}
+			}
 		} else {
 			// Archie clean water sand
 			if (vsh <= vshCleanCutoff) {
@@ -174,16 +253,35 @@ export function calculateWaterLegCalibration(
 		}
 
 		if (mVal !== null && Number.isFinite(mVal) && mVal >= 1.0 && mVal <= 3.5) {
-			xs.push(phi);
-			ys.push(mVal);
-			vshs.push(vsh);
-			depths.push(d);
-			customIdx.push(idx);
+			const flag = flags ? classifySampleFlag(flags, idx) : 'normal';
+			if (flag === 'coal') {
+				coal.xs.push(phi);
+				coal.ys.push(mVal);
+				coal.vshs.push(vsh);
+				coal.depths.push(d);
+				coal.customIdx.push(idx);
+			} else if (flag === 'badhole') {
+				badhole.xs.push(phi);
+				badhole.ys.push(mVal);
+				badhole.vshs.push(vsh);
+				badhole.depths.push(d);
+				badhole.customIdx.push(idx);
+			} else {
+				xs.push(phi);
+				ys.push(mVal);
+				vshs.push(vsh);
+				depths.push(d);
+				customIdx.push(idx);
+			}
 		}
 	}
 
 	if (xs.length === 0) {
-		return emptyResult;
+		return {
+			...emptyResult,
+			coal,
+			badhole
+		};
 	}
 
 	// Fewer than 3 valid points: return the same defaults as the Python reference
@@ -196,6 +294,8 @@ export function calculateWaterLegCalibration(
 			vshs,
 			depths,
 			customIdx,
+			coal,
+			badhole,
 			validCount: xs.length
 		};
 	}
@@ -240,6 +340,8 @@ export function calculateWaterLegCalibration(
 		vshs,
 		depths,
 		customIdx,
+		coal,
+		badhole,
 		meanM: Number(meanM.toFixed(3)),
 		medianM: Number(medianM.toFixed(3)),
 		slope: Number(slope.toFixed(3)),

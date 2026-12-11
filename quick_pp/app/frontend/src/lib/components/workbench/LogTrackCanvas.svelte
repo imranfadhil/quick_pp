@@ -20,6 +20,7 @@
 	} from '$lib/utils/petrophysicsColors';
 	import { fmtNum, fmtPerm } from '$lib/utils/formatters';
 	import { depthAxisTicks, depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
+	import { analyzeTiePointSegments, type TieSegmentSeverity } from '$lib/utils/coreDepthShift';
 	import { scaleLithologyForPlot, stackFluidPoreVolumes } from '$lib/utils/lithologyPlot';
 	import {
 		buildMobilityPoints,
@@ -29,12 +30,26 @@
 	import {
 		POROSITY_TRACK_RANGE,
 		RHOB_SCALES,
+		buildActiveDepthSpans,
+		computeMinTracksWidthPx,
+		computeRecommendedExportWidth,
 		getTrackLayout,
+		hasCurveDataInIndices,
+		isIntervalInActiveFilter,
 		buildCaliBsFillSeries,
 		caliInToTrack1X,
 		rhobToTrack3X,
 		type RhobScalePreset
 	} from '$lib/utils/trackLayout';
+	import {
+		BULK_VOL_COLORS,
+		BULK_VOL_SCALE_PRESETS,
+		DEFAULT_BULK_VOL_SCALE,
+		buildBulkVolumeTraces,
+		computeBulkVolumeSeries,
+		lookupBulkVolumeAtIndex,
+		type BulkVolScaleMax
+	} from '$lib/utils/bulkVolumes';
 	import {
 		fpt,
 		FPT_FLUID_COLORS,
@@ -42,8 +57,12 @@
 		type FptResult
 	} from '$lib/state/fpt.svelte';
 	import {
+		buildFptContactPlotItems,
 		buildFptTrackPlotItems,
 		computeFptTrackXRange,
+		hasFptOverlayDataInActiveFilter,
+		hasWellPressureTestInActiveFilter,
+		isFptContactInActiveFilter,
 		lookupFptAtCursorDepth,
 		type FptOverlayScope,
 		type FptTrackMode
@@ -59,7 +78,30 @@
 		lookupMudGasAtCursorDepth,
 		type MudGasTrackMode
 	} from '$lib/utils/mudGasLogTrack';
+	import { ArrowLeft, ArrowRight, RotateCcw } from '@lucide/svelte';
+	import {
+		computeLocatePointRange,
+		computePanRange,
+		computeZoomIntervalRange,
+		popZoomBack,
+		popZoomForward,
+		pushZoomHistory,
+		rangesNearlyEqual,
+		type DepthIndexKind,
+		type ZoomHistoryState
+	} from '$lib/utils/depthNavigation';
 	import WellPlotExportPanel from './WellPlotExportPanel.svelte';
+	import WellPlotLayersPanel from './WellPlotLayersPanel.svelte';
+	import {
+		DEFAULT_LAYER_VALUES,
+		PINNED_LAYERS_STORAGE_KEY,
+		WELL_PLOT_PRESETS,
+		getContextLayerIds,
+		parsePinnedLayers,
+		togglePinnedLayer,
+		type WellPlotLayerId,
+		type WellPlotPresetId
+	} from '$lib/utils/wellPlotLayers';
 	import quickPpLogo from '$lib/assets/logo.png';
 	import { authState } from '$lib/state/auth.svelte';
 	import {
@@ -264,11 +306,35 @@
 		depthIndex === 'TVDSS' && hasTvdss ? 'TVDSS' : 'MD'
 	);
 
+	let activeMdSpans = $derived.by(() =>
+		buildActiveDepthSpans(wellData.deptCurve, wellData.visibleIndices)
+	);
+	let activeTvdssSpans = $derived.by<Array<[number, number]>>(() =>
+		activeMdSpans.map(([lo, hi]) => {
+			const t0 = mdToTvdss(lo);
+			const t1 = mdToTvdss(hi);
+			return [Math.min(t0, t1), Math.max(t0, t1)];
+		})
+	);
+	function isIntervalActive(topDepth: number, bottomDepth: number): boolean {
+		return isIntervalInActiveFilter(topDepth, bottomDepth, {
+			hasActiveFilter: wellData.hasActiveFilter,
+			isDepthInActiveFilter: (d) => wellData.isDepthInActiveFilter(d),
+			activeMdSpans
+		});
+	}
+
 	let showDualDepth = $derived(hasTvdss && showTvdssTrack);
 	let showZoneColumn = $derived(wellData.tops.length > 0);
-	let showPerfColumn = $derived(
-		wellData.perforations.some((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
+	let activePerforations = $derived(
+		wellData.perforations.filter(
+			(p) =>
+				Number.isFinite(p.top) &&
+				Number.isFinite(p.bottom) &&
+				isIntervalActive(p.top, p.bottom)
+		)
 	);
+	let showPerfColumn = $derived(activePerforations.length > 0);
 	let depthTrackWidth = $derived(showDualDepth ? DUAL_DEPTH_WIDTH : SINGLE_DEPTH_WIDTH);
 	let zoneTrackWidth = $derived(showZoneColumn ? ZONE_COLUMN_WIDTH : 0);
 	let perfTrackWidth = $derived(showPerfColumn ? PERF_COLUMN_WIDTH : 0);
@@ -335,6 +401,8 @@
 	let showToc = $state(true);
 	let showFluidInPore = $state(true);
 	let showEnvCorrections = $state(true);
+	let showHcCorrection = $state(true);
+	let showLogBlocking = $state(true);
 	let showMobility = $state(true);
 	let showFptTrack = $state(true);
 	let fptTrackMode = $state<FptTrackMode>('excess');
@@ -343,30 +411,46 @@
 	let fptOverlayResult = $state<FptResult | null>(null);
 	let fptOverlayLoading = $state(false);
 
-	let projectHasAnyFpt = $derived(
-		wellData.pressureTests.length > 0 ||
-			projectData.wells.some((w: any) => Number(w?.pressure_test_count ?? 0) > 0)
+	let fptActiveFilterOpts = $derived({
+		hasActiveFilter: wellData.hasActiveFilter,
+		selectedZones: workbench.selectedZones,
+		hasDepthFilter: Boolean(workbench.depthFilter),
+		isDepthInActiveFilter: (md: number) => wellData.isDepthInActiveFilter(md),
+		activeTvdssSpans,
+		tvdssToMd
+	});
+	let otherWellsHaveFpt = $derived(
+		projectData.wells.some(
+			(w: any) =>
+				w?.name !== workbench.wellId &&
+				Number(w?.pressure_test_count ?? w?.pressure_tests_count ?? 0) > 0
+		)
 	);
-	let fptTrackVisible = $derived(
-		showFptTrack &&
-			(wellData.pressureTests.length > 0 ||
-				(fptOverlayScope === 'field' && (fptOverlayResult?.points?.length ?? 0) > 0))
+	let hasWellFptInActiveZone = $derived(
+		hasWellPressureTestInActiveFilter(wellData.pressureTests, fptActiveFilterOpts)
 	);
+	let fptOverlayPresence = $derived(
+		hasFptOverlayDataInActiveFilter(fptOverlayResult, {
+			...fptActiveFilterOpts,
+			scope: fptOverlayScope,
+			activeWellName: workbench.wellId
+		})
+	);
+	let hasFptInActiveZone = $derived(
+		fptOverlayScope === 'field'
+			? hasWellFptInActiveZone || fptOverlayPresence.hasStations
+			: hasWellFptInActiveZone
+	);
+	let hasFptContactsInActiveZone = $derived(fptOverlayPresence.hasContacts);
+	let fptTrackVisible = $derived(showFptTrack && hasFptInActiveZone);
 
-	// Conditional Mud Gas (Haworth 1985) track beside Saturation (auto-shown when C1-C3 logs or PDF peaks exist)
+	// Conditional Mud Gas (Haworth 1985) track beside Saturation (auto-shown when C1-C3 logs or PDF peaks exist in the active zone)
 	let showMudGasTrack = $state(true);
 	let mudGasTrackMode = $state<MudGasTrackMode>('flag');
 	let mudGasCurveUnits = $derived.by(() => extractCurveUnitsFromHeader(wellData.header));
 	let mudGasDetection = $derived.by(() =>
 		resolveMudGasCurves(wellData.curves, mudGasCurveUnits)
 	);
-	let hasAncillaryMudGasPeaks = $derived(
-		(wellData.mudGasPeaks || []).some(
-			(p) => Number.isFinite(p.depth) && p.c1 != null && p.c2 != null && p.c3 != null
-		)
-	);
-	let hasAnyMudGas = $derived(mudGasDetection.available || hasAncillaryMudGasPeaks);
-	let mudGasTrackVisible = $derived(showMudGasTrack && hasAnyMudGas);
 	let mudGasAnalysis = $derived.by(() => {
 		if (!mudGasDetection.available) return null;
 		return computeHaworthGasAnalysis(wellData.curves, wellData.visibleIndices, {
@@ -374,29 +458,117 @@
 			curveUnits: mudGasCurveUnits
 		});
 	});
+	let activeMudGasPeaks = $derived(
+		(wellData.mudGasPeaks || []).filter((p) => {
+			if (!Number.isFinite(p.depth) || p.c1 == null || p.c2 == null || p.c3 == null) {
+				return false;
+			}
+			const bot =
+				p.depth_bottom != null &&
+				Number.isFinite(Number(p.depth_bottom)) &&
+				Number(p.depth_bottom) > p.depth
+					? Number(p.depth_bottom)
+					: p.depth;
+			return isIntervalActive(p.depth, bot);
+		})
+	);
+	let hasContinuousMudGas = $derived(Boolean(mudGasAnalysis && mudGasAnalysis.validSamples > 0));
+	let hasAncillaryMudGasPeaks = $derived(activeMudGasPeaks.length > 0);
+	let hasAnyMudGas = $derived(hasContinuousMudGas || hasAncillaryMudGasPeaks);
+	let mudGasTrackVisible = $derived(showMudGasTrack && hasAnyMudGas);
 	let hasObmHoleSection = $derived(
 		(wellData.holeSections || []).some((sec) => {
 			const mt = String(sec.mud_type ?? '').trim().toUpperCase();
-			return mt === 'OBM' || mt === 'SBM';
+			if (mt !== 'OBM' && mt !== 'SBM') return false;
+			if (Number.isFinite(sec.top) && Number.isFinite(sec.bottom)) {
+				return isIntervalActive(sec.top, sec.bottom);
+			}
+			return true;
 		})
 	);
 
-	let trackLayout = $derived(getTrackLayout(fptTrackVisible, mudGasTrackVisible));
+	// Conditional Bulk Volumes track (last rightmost track, 0 -> scaleMax v/v)
+	let showBulkVolTrack = $state(true);
+	let bulkVolScaleMax = $state<BulkVolScaleMax>(DEFAULT_BULK_VOL_SCALE);
+	let showSxo = $state(true);
+
+	function cycleBulkVolScale() {
+		const idx = BULK_VOL_SCALE_PRESETS.indexOf(bulkVolScaleMax);
+		bulkVolScaleMax = BULK_VOL_SCALE_PRESETS[(idx + 1) % BULK_VOL_SCALE_PRESETS.length];
+	}
+
+	let bulkVolumeAnalysis = $derived.by(() => {
+		const curves = wellData.curves;
+		const vis = wellData.visibleIndices;
+		const pickVis = (mnem: string): (number | null)[] => {
+			const arr = curves[mnem];
+			if (!arr || arr.length === 0) return [];
+			return vis.map((idx) => {
+				const v = arr[idx];
+				return typeof v === 'number' && Number.isFinite(v) ? v : null;
+			});
+		};
+		const deptArr = curves['DEPT'] ?? curves['DEPTH'] ?? [];
+		const depthsVis = vis.map((idx) => {
+			const v = deptArr[idx];
+			return typeof v === 'number' && Number.isFinite(v) ? v : null;
+		});
+		const headerMud =
+			(wellData.header as Record<string, any> | null | undefined)?.mud_type ?? null;
+		return computeBulkVolumeSeries({
+			depths: depthsVis,
+			phit: pickVis('PHIT'),
+			phie: pickVis('PHIE'),
+			swt: pickVis('SWT'),
+			swe: pickVis('SWE'),
+			cbw: pickVis('CBW'),
+			bvwe: pickVis('BVWE'),
+			bvhRes: pickVis('BVH_RES'),
+			bvhMov: pickVis('BVH_MOV'),
+			sxot: pickVis('SXOT'),
+			sxoTier: pickVis('SXO_TIER'),
+			sxoEst: pickVis('SXO_EST'),
+			gasFlag: pickVis('GAS_FLAG'),
+			oilFlag: pickVis('OIL_FLAG'),
+			uncFlag: pickVis('UNC_FLAG'),
+			vgas: pickVis('VGAS'),
+			voil: pickVis('VOIL'),
+			vunc: pickVis('VUNC'),
+			swirr: pickVis('SWIRR'),
+			swirrBasis: activeModelSat.basis,
+			holeSections: wellData.holeSections,
+			headerMudType: typeof headerMud === 'string' ? headerMud : null
+		});
+	});
+	let hasBulkVolData = $derived(bulkVolumeAnalysis.hasValidData);
+	let bulkVolTrackVisible = $derived(showBulkVolTrack && hasBulkVolData);
+
+	let trackLayout = $derived(
+		getTrackLayout(fptTrackVisible, mudGasTrackVisible, bulkVolTrackVisible)
+	);
+	let minCanvasWidthPx = $derived(
+		plotAreaLeft + plotAreaRight + computeMinTracksWidthPx(trackLayout)
+	);
+	let recommendedExportWidth = $derived(
+		computeRecommendedExportWidth(trackLayout, STATIC_EXPORT_WIDTH)
+	);
 
 	let fptOverlaySeq = 0;
 	$effect(() => {
 		const pid = workbench.projectId;
 		const wellId = workbench.wellId;
 		const ptCount = wellData.pressureTests.length;
+		const otherHasFpt = otherWellsHaveFpt;
 		const du = depthDisplay.unit;
 		const scope = fptOverlayScope;
 		const rev = fpt.overlayRevision;
 		const _modParams = projectData.projectModuleParams;
-		const enabled = showFptTrack;
+		const enabled = showFptTrack || showFptContacts;
+		const hasSource = scope === 'well' ? ptCount > 0 : ptCount > 0 || otherHasFpt;
 		void rev;
 		void _modParams;
 
-		if (!pid || !enabled || (scope === 'well' && ptCount === 0)) {
+		if (!pid || !enabled || !hasSource) {
 			fptOverlaySeq++;
 			fptOverlayResult = null;
 			fptOverlayLoading = false;
@@ -553,18 +725,13 @@
 		aliases: readonly string[],
 		predicate?: (v: number) => boolean
 	): boolean {
-		for (const mnem of aliases) {
-			const arr = wellData.curves[mnem];
-			if (
-				arr &&
-				arr.some(
-					(v) => typeof v === 'number' && Number.isFinite(v) && (!predicate || predicate(v))
-				)
-			) {
-				return true;
-			}
-		}
-		return false;
+		return hasCurveDataInIndices(
+			wellData.curves,
+			aliases,
+			wellData.visibleIndices,
+			wellData.hasActiveFilter,
+			predicate
+		);
 	}
 
 	let hasCali = $derived(hasCurveData(['CALI']));
@@ -576,6 +743,7 @@
 	let hasRs = $derived(hasCurveData(RS_ALIASES, (v) => v > 0));
 	let hasRxo = $derived(hasCurveData(RXO_ALIASES, (v) => v > 0));
 	let hasRxoEst = $derived(hasCurveData(['RXO_EST'], (v) => v > 0));
+	let hasRtMod = $derived(hasCurveData(['RT_MOD'], (v) => v > 0));
 	let hasRhob = $derived(hasCurveData(['RHOB']));
 	let hasNphi = $derived(hasCurveData(['NPHI']));
 	let hasDtc = $derived(hasCurveData(DTC_ALIASES, (v) => v > 0));
@@ -585,10 +753,16 @@
 		hasCurveData(['RHOB_DEN_CORR']) && hasCurveData(['DEN_CORR_FLAG'], (v) => v >= 0.5)
 	);
 	let hasRhobSyn = $derived(hasRhobDenCorr && hasCurveData(['RHOB_SYN']));
+	let hasNphiNeuCorr = $derived(
+		hasCurveData(['NPHI_NEU_CORR']) && hasCurveData(['NEU_CORR_FLAG'], (v) => v >= 0.5)
+	);
+	let hasNphiSyn = $derived(hasNphiNeuCorr && hasCurveData(['NPHI_SYN']));
 	let hasPhie = $derived(hasCurveData(['PHIE']));
 	let hasCorePor = $derived(
 		hasCurveData(['CPORE', 'CORE_PORO'], (v) => v > 0) ||
 			wellData.coreSamples.some((s) => {
+				const rawD = Number(s.depth ?? s.DEPTH);
+				if (!Number.isFinite(rawD) || !wellData.isDepthInActiveFilter(rawD)) return false;
 				const p = Number(s.porosity ?? s.CPORE ?? s.poro);
 				return Number.isFinite(p) && p > 0;
 			})
@@ -597,6 +771,8 @@
 	let hasCorePerm = $derived(
 		hasCurveData(['CPERM', 'CORE_PERM'], (v) => v > 0) ||
 			wellData.coreSamples.some((s) => {
+				const rawD = Number(s.depth ?? s.DEPTH);
+				if (!Number.isFinite(rawD) || !wellData.isDepthInActiveFilter(rawD)) return false;
 				const k = Number(s.permeability ?? s.CPERM ?? s.perm);
 				return Number.isFinite(k) && k > 0;
 			})
@@ -617,57 +793,25 @@
 	const URAN_ALIASES = ['URAN', 'URAN.', 'HURA', 'HURA.', 'U', 'U.', 'URA'] as const;
 
 	let hasPota = $derived.by(() => {
-		for (const mnem of POTA_ALIASES) {
-			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
-				return true;
-			}
-		}
+		if (hasCurveData(POTA_ALIASES, (v) => v > 0)) return true;
 		for (const key of Object.keys(wellData.curves)) {
 			const clean = key.toUpperCase().replace(/\.+$/, '').trim();
 			if (clean === 'POTA' || clean === 'HFKO' || clean === 'POT' || clean === 'K') {
-				const arr = wellData.curves[key];
-				if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
-					return true;
-				}
+				if (hasCurveData([key], (v) => v > 0)) return true;
 			}
 		}
 		return false;
 	});
 
-	let hasThor = $derived.by(() => {
-		for (const mnem of THOR_ALIASES) {
-			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
-				return true;
-			}
-		}
-		return false;
-	});
-
-	let hasUran = $derived.by(() => {
-		for (const mnem of URAN_ALIASES) {
-			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)) {
-				return true;
-			}
-		}
-		return false;
-	});
-
-	let hasCgr = $derived.by(() => {
-		const arr = wellData.curves['CGR'];
-		return Boolean(
-			arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)
-		);
-	});
+	let hasThor = $derived(hasCurveData(THOR_ALIASES, (v) => v > 0));
+	let hasUran = $derived(hasCurveData(URAN_ALIASES, (v) => v > 0));
+	let hasCgr = $derived(hasCurveData(['CGR'], (v) => v > 0));
 
 	let hasSpectralGr = $derived(hasPota || hasThor || hasUran || hasCgr);
 	const SP_ALIASES = ['SP_NORM', 'SP', 'SSP'] as const;
 	let spCurveKey = $derived.by<string | null>(() => {
 		for (const mnem of SP_ALIASES) {
-			const arr = wellData.curves[mnem];
-			if (arr && arr.some((v) => typeof v === 'number' && Number.isFinite(v))) {
+			if (hasCurveData([mnem])) {
 				return mnem;
 			}
 		}
@@ -700,28 +844,29 @@
 		const rHi = Math.ceil((mid + 0.5 * span) / 20) * 20;
 		return rHi > rLo ? { min: rLo, max: rHi } : { min: -160, max: 40 };
 	});
-	let hasTocCurves = $derived.by(() => {
-		const toc = wellData.curves['TOC'];
-		const dlr = wellData.curves['DELTA_LOG_R'];
-		return Boolean(
-			(toc && toc.some((v) => typeof v === 'number' && Number.isFinite(v))) ||
-			(dlr && dlr.some((v) => typeof v === 'number' && Number.isFinite(v)))
-		);
-	});
+	let hasToc = $derived(hasCurveData(['TOC']));
+	let hasDeltaLogR = $derived(hasCurveData(['DELTA_LOG_R']));
+	let hasTocCurves = $derived(hasToc || hasDeltaLogR);
 	let activeModelSat = $derived(satCurvesForMethod(workbench.saturationParams.method));
-	let hasFluidCurves = $derived.by(() => {
-		void wellData.curves;
-		const hasHc = ['VOIL', 'VGAS'].some((m) =>
-			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
-		);
-		const hasSw = ['SWT', activeModelSat.sw].some((m) =>
-			wellData.curves[m]?.some((v) => typeof v === 'number' && Number.isFinite(v))
-		);
-		return hasHc || hasSw;
-	});
-	let hasPhitCurve = $derived(
-		Boolean(wellData.curves['PHIT']?.some((v) => typeof v === 'number' && Number.isFinite(v)))
+	let hasActiveModelSw = $derived(hasCurveData([activeModelSat.sw]));
+	let hasSwirr = $derived(hasCurveData(['SWIRR']));
+	let hasShf = $derived(hasCurveData(['SHF', 'SW_SHF']));
+	let activeSxoMnem = $derived(
+		activeModelSat.basis === 'effective' && hasCurveData(['SXOE'])
+			? 'SXOE'
+			: hasCurveData(['SXOT'])
+				? 'SXOT'
+				: hasCurveData(['SXO_EST'])
+					? 'SXO_EST'
+					: null
 	);
+	let hasSxoCurve = $derived(activeSxoMnem !== null && !hasObmHoleSection);
+	let hasVoil = $derived(hasCurveData(['VOIL']));
+	let hasVgas = $derived(hasCurveData(['VGAS']));
+	let hasFluidCurves = $derived(
+		hasVoil || hasVgas || hasCurveData(['SWT', activeModelSat.sw])
+	);
+	let hasPhitCurve = $derived(hasCurveData(['PHIT']));
 	let hasFluidToggle = $derived(hasFluidCurves || hasPhitCurve);
 	let poroHeaderLabels = $derived(
 		[hasPhitCurve && 'PHIT', hasPhie && 'PHIE', hasCorePor && 'CORE'].filter(Boolean) as string[]
@@ -732,11 +877,7 @@
 		'NPHI_ENV_CORR',
 		'RHOB_ENV_CORR'
 	] as const;
-	let hasEnvCorrections = $derived.by(() =>
-		ENV_CORRECTION_CURVES.some((mnemonic) =>
-			wellData.curves[mnemonic]?.some((value) => Number.isFinite(value))
-		)
-	);
+	let hasEnvCorrections = $derived(hasCurveData(ENV_CORRECTION_CURVES));
 
 	let trackHeaderHeight = $derived.by(() => {
 		const track2Rows =
@@ -745,7 +886,7 @@
 			(hasRs ? 1 : 0) +
 			(hasRxo || (showEnvCorrections && hasRxoEst) ? 1 : 0) +
 			1 +
-			(showToc && hasCurveData(['DELTA_LOG_R']) ? 1 : 0);
+			(showToc && hasDeltaLogR ? 1 : 0);
 		const track3Rows =
 			(hasRhob || hasRhobDenCorr ? 1 : 0) +
 			(hasRhobDenCorr ? 1 : 0) +
@@ -759,25 +900,23 @@
 		return 62;
 	});
 
-	let hasTsComputed = $derived.by(() => {
-		const vlam = wellData.curves['VSH_LAM'];
-		const psand = wellData.curves['PHIT_SAND'];
-		const vstr = wellData.curves['VSH_STR'];
-		return Boolean(
-			(vlam && vlam.some((v) => Number.isFinite(v))) ||
-			(psand && psand.some((v) => Number.isFinite(v))) ||
-			(vstr && vstr.some((v) => Number.isFinite(v)))
-		);
-	});
+	let hasTsComputed = $derived(hasCurveData(['VSH_LAM', 'PHIT_SAND', 'VSH_STR']));
 
 	const ENHANCED_CURVES = ['GR_ENH', 'NPHI_ENH', 'RHOB_ENH'] as const;
-	let hasEnhancedLogs = $derived.by(() =>
-		ENHANCED_CURVES.some((mnemonic) =>
-			wellData.curves[mnemonic]?.some((value) => Number.isFinite(value))
-		)
-	);
+	let hasEnhancedLogs = $derived(hasCurveData(ENHANCED_CURVES));
 	let showEnhancedOverlay = $state(true);
 	let enhancedOverlayActive = $derived(hasEnhancedLogs && showEnhancedOverlay);
+
+	let hasHcCorrection = $derived(
+		workbench.lithoParams.enableHcCorrection && hasCurveData(['NPHI_HC', 'RHOB_HC'])
+	);
+	let hcCorrectionActive = $derived(hasHcCorrection && showHcCorrection);
+
+	let hasLogBlocking = $derived(
+		hasCurveData(['PHIT_BLK', `${activeModelSat.sw}_BLK`]) ||
+			hasCurveData(['PERM_BLK'], (v) => v > 0)
+	);
+	let logBlockingActive = $derived(hasLogBlocking && showLogBlocking);
 
 	let tsOverlayActive = $derived(workbench.tsParams.enabled && showTsOverlay && hasTsComputed);
 	let mobilityData = $derived.by(() =>
@@ -795,13 +934,302 @@
 		plotDepth?: number;
 	} | null>(null);
 
+	let hasContactsInActiveZone = $derived(
+		draggingMarker?.kind === 'contact' ||
+			wellData.contacts.some((c) => {
+				if (!Number.isFinite(c.depth)) return false;
+				if (!wellData.hasActiveFilter) return true;
+				if (activeTvdssSpans.length > 0) {
+					return activeTvdssSpans.some(([lo, hi]) => c.depth >= lo && c.depth <= hi);
+				}
+				return wellData.isDepthInActiveFilter(tvdssToMd(c.depth));
+			})
+	);
+
+	// User-pinnable quick toggles (persisted in localStorage) + categorized Layers popover bindings
+	let pinnedLayers = $state<WellPlotLayerId[]>(
+		browser ? parsePinnedLayers(window.localStorage.getItem(PINNED_LAYERS_STORAGE_KEY)) : []
+	);
+
+	function persistPinnedLayers(next: WellPlotLayerId[]) {
+		pinnedLayers = next;
+		if (browser) {
+			try {
+				window.localStorage.setItem(PINNED_LAYERS_STORAGE_KEY, JSON.stringify(next));
+			} catch {
+				// Ignore storage quota or privacy-mode errors
+			}
+		}
+	}
+
+	function handleTogglePin(id: WellPlotLayerId): { limitReached: boolean } {
+		const res = togglePinnedLayer(pinnedLayers, id);
+		if (!res.limitReached) {
+			persistPinnedLayers(res.pinned);
+		}
+		return { limitReached: res.limitReached };
+	}
+
+	function handleClearPins() {
+		persistPinnedLayers([]);
+	}
+
+	let layerAvailable = $derived<Record<WellPlotLayerId, boolean>>({
+		dualDepth: hasTvdss,
+		fptTrack: hasFptInActiveZone || (fptOverlayScope === 'field' && fptOverlayLoading),
+		mudGasTrack: hasAnyMudGas,
+		bulkVolTrack: hasBulkVolData,
+		sp: hasSp,
+		spectralGr: hasSpectralGr,
+		dtc: hasDtc,
+		fluidInPore: hasFluidToggle,
+		toc: hasTocCurves,
+		mobility: mobilityData.points.length > 0 || mobilityData.outsideRange > 0,
+		sxo: hasSxoCurve,
+		envCorr: hasEnvCorrections,
+		hcCorr: hasHcCorrection,
+		enhancedLogs: hasEnhancedLogs,
+		logBlocking: hasLogBlocking,
+		tsOverlay: workbench.tsParams.enabled && hasTsComputed,
+		contacts: hasContactsInActiveZone,
+		fptContacts: hasFptContactsInActiveZone
+	});
+
+	let layerValues = $derived<Record<WellPlotLayerId, boolean>>({
+		dualDepth: showTvdssTrack,
+		fptTrack: showFptTrack,
+		mudGasTrack: showMudGasTrack,
+		bulkVolTrack: showBulkVolTrack,
+		sp: showSp,
+		spectralGr: showSpectralGr,
+		dtc: showDtc,
+		fluidInPore: showFluidInPore,
+		toc: showToc,
+		mobility: showMobility,
+		sxo: showSxo,
+		envCorr: showEnvCorrections,
+		hcCorr: showHcCorrection,
+		enhancedLogs: showEnhancedOverlay,
+		logBlocking: showLogBlocking,
+		tsOverlay: showTsOverlay,
+		contacts: workbench.logShowContacts,
+		fptContacts: showFptContacts
+	});
+
+	let contextLayerIds = $derived(
+		getContextLayerIds(workbench.scope, workbench.singleWellStep, workbench.multiWellStep)
+	);
+
+	function setPlotLayer(id: WellPlotLayerId, next: boolean) {
+		switch (id) {
+			case 'dualDepth':
+				showTvdssTrack = next;
+				break;
+			case 'fptTrack':
+				showFptTrack = next;
+				break;
+			case 'mudGasTrack':
+				showMudGasTrack = next;
+				break;
+			case 'bulkVolTrack':
+				showBulkVolTrack = next;
+				break;
+			case 'sp':
+				showSp = next;
+				break;
+			case 'spectralGr':
+				showSpectralGr = next;
+				break;
+			case 'dtc':
+				showDtc = next;
+				break;
+			case 'fluidInPore':
+				showFluidInPore = next;
+				break;
+			case 'toc':
+				showToc = next;
+				break;
+			case 'mobility':
+				showMobility = next;
+				break;
+			case 'sxo':
+				showSxo = next;
+				break;
+			case 'envCorr':
+				showEnvCorrections = next;
+				break;
+			case 'hcCorr':
+				showHcCorrection = next;
+				break;
+			case 'enhancedLogs':
+				showEnhancedOverlay = next;
+				break;
+			case 'logBlocking':
+				showLogBlocking = next;
+				break;
+			case 'tsOverlay':
+				showTsOverlay = next;
+				break;
+			case 'contacts':
+				workbench.logShowContacts = next;
+				break;
+			case 'fptContacts':
+				showFptContacts = next;
+				break;
+		}
+	}
+
+	function togglePlotLayer(id: WellPlotLayerId) {
+		setPlotLayer(id, !layerValues[id]);
+	}
+
+	function applyLayerPreset(presetId: WellPlotPresetId) {
+		const preset = WELL_PLOT_PRESETS.find((p) => p.id === presetId);
+		if (!preset) return;
+		for (const [id, val] of Object.entries(preset.values) as [WellPlotLayerId, boolean][]) {
+			if (layerAvailable[id]) {
+				setPlotLayer(id, val);
+			}
+		}
+	}
+
+	function resetAllLayers() {
+		for (const [id, val] of Object.entries(DEFAULT_LAYER_VALUES) as [WellPlotLayerId, boolean][]) {
+			setPlotLayer(id, val);
+		}
+	}
+
+	function handleSetFptScope(scope: 'well' | 'field', showTrack?: boolean) {
+		fptOverlayScope = scope;
+		if (showTrack !== undefined) {
+			showFptTrack = showTrack;
+		}
+	}
+
 	// Interactive Depth Interval Selection state (Well Plot -> Crossplot brushing)
 	let intervalSelectMode = $state<boolean>(false);
 	let selectingInterval = $state<{ startDepth: number; currentDepth: number } | null>(null);
 
+	// Interactive Core Depth-Matching tie-point picking, dragging & unshifted ghost state
+	let showCoreUnshiftedGhost = $derived(
+		workbench.coreTiePick.showUnshiftedGhost || workbench.coreTiePick.active
+	);
+	let showCoreTieOverlay = $derived(
+		workbench.coreTiePick.active ||
+			(workbench.coreTiePick.showTieOverlay &&
+				wellData.coreTiePoints.length > 0 &&
+				(workbench.singleWellStep === 'scal' ||
+					wellData.coreShiftMode === 'tie-points' ||
+					wellData.coreShiftDirty))
+	);
+	let tieSegmentAnalyses = $derived(analyzeTiePointSegments(wellData.coreTiePoints));
+	let pickHoverState = $state<{
+		plotDepth: number;
+		mdDepth: number;
+		pct: number;
+		snappedPlug: { rawDepth: number; displayedDepth: number; label: string } | null;
+	} | null>(null);
+	let pickDragState = $state<{
+		startClientY: number;
+		coreRawDepth: number;
+		coreDisplayDepth: number;
+		plugLabel: string | null;
+		currentLogMd: number;
+		moved: boolean;
+	} | null>(null);
+	let tieDragState = $state<{ idx: number; depthMd: number } | null>(null);
+
+	$effect(() => {
+		if (!workbench.coreTiePick.active) {
+			pickHoverState = null;
+			pickDragState = null;
+		} else if (intervalSelectMode) {
+			intervalSelectMode = false;
+		}
+	});
+
 	// Current visible Y (depth) range on the plot
 	let yRange = $state<[number, number]>([1000, 1100]);
 	let lastFilterKey = '';
+	let lastWellForTableFocus: string | null = null;
+	let zoomHistory = $state<ZoomHistoryState>({ back: [], forward: [] });
+	let lastCommittedYRange: [number, number] | null = null;
+	let programmaticRelayoutDepth = 0;
+	let lastHandledNavSeq = 0;
+	let arrivalHighlight = $state<
+		| { kind: 'point'; depth: number; label?: string; seq: number }
+		| { kind: 'interval'; top: number; bottom: number; label?: string; seq: number }
+		| null
+	>(null);
+	let arrivalTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function targetDepthToPlot(depth: number, sourceIndex: DepthIndexKind = 'MD'): number {
+		if (sourceIndex === 'TVDSS') {
+			return effectiveDepthIndex === 'TVDSS' ? depth : tvdssToMd(depth);
+		}
+		return effectiveDepthIndex === 'TVDSS' ? mdToTvdss(depth) : depth;
+	}
+
+	function triggerArrivalHighlight(
+		highlight:
+			| { kind: 'point'; depth: number; label?: string; seq: number }
+			| { kind: 'interval'; top: number; bottom: number; label?: string; seq: number }
+	) {
+		if (arrivalTimer) {
+			clearTimeout(arrivalTimer);
+			arrivalTimer = null;
+		}
+		arrivalHighlight = highlight;
+		arrivalTimer = setTimeout(() => {
+			if (arrivalHighlight?.seq === highlight.seq) {
+				arrivalHighlight = null;
+			}
+			arrivalTimer = null;
+		}, 1800);
+	}
+
+	function applyProgrammaticYRange(nextRange: [number, number], recordHistory: boolean) {
+		if (!Number.isFinite(nextRange[0]) || !Number.isFinite(nextRange[1])) return;
+		const prevRange: [number, number] = [yRange[0], yRange[1]];
+		if (recordHistory) {
+			zoomHistory = pushZoomHistory(zoomHistory, prevRange, nextRange);
+		}
+		yRange = [nextRange[0], nextRange[1]];
+		lastCommittedYRange = [nextRange[0], nextRange[1]];
+		if (PlotlyLib && plotContainer && plotReady) {
+			programmaticRelayoutDepth += 1;
+			try {
+				const res = PlotlyLib.relayout(plotContainer, {
+					'yaxis.range': [nextRange[0], nextRange[1]]
+				});
+				if (res && typeof res.finally === 'function') {
+					res.finally(() => {
+						programmaticRelayoutDepth = Math.max(0, programmaticRelayoutDepth - 1);
+					});
+				} else {
+					programmaticRelayoutDepth = Math.max(0, programmaticRelayoutDepth - 1);
+				}
+			} catch {
+				programmaticRelayoutDepth = Math.max(0, programmaticRelayoutDepth - 1);
+			}
+			updateDepthTicks(yRange);
+			updateFptAxisRange(yRange);
+		}
+	}
+
+	function zoomBack() {
+		const res = popZoomBack(zoomHistory, [yRange[0], yRange[1]]);
+		if (!res.range) return;
+		zoomHistory = res.history;
+		applyProgrammaticYRange(res.range, false);
+	}
+
+	function zoomForward() {
+		const res = popZoomForward(zoomHistory, [yRange[0], yRange[1]]);
+		if (!res.range) return;
+		zoomHistory = res.history;
+		applyProgrammaticYRange(res.range, false);
+	}
 
 	function getDefaultDepthRange(): [number, number] {
 		const indices = wellData.visibleIndices;
@@ -841,6 +1269,13 @@
 		if (key !== lastFilterKey) {
 			lastFilterKey = key;
 			yRange = [defaultRange[0], defaultRange[1]];
+			lastCommittedYRange = [defaultRange[0], defaultRange[1]];
+			zoomHistory = { back: [], forward: [] };
+			arrivalHighlight = null;
+			if (workbench.wellId !== lastWellForTableFocus) {
+				lastWellForTableFocus = workbench.wellId;
+				workbench.setFocusedTableDepth(null);
+			}
 		}
 		return defaultRange;
 	}
@@ -862,51 +1297,122 @@
 		syncYRangeIfFilterChanged();
 	});
 
-	// Pan to targetScrollDepth when user clicks a row in CompactDataGrid
+	// Unified non-compounding depth navigation (pan / locate / interval zoom)
 	$effect(() => {
-		const target = workbench.targetScrollDepth;
-		if (target !== null && Number.isFinite(target) && PlotlyLib && plotContainer && plotReady) {
-			const targetPlotD = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(target) : target;
-			const span = Math.max(20, Math.abs(yRange[0] - yRange[1]) * 0.4);
-			const dr = getDefaultDepthRange();
-			const fullMin = Math.min(dr[0], dr[1]);
-			const fullMax = Math.max(dr[0], dr[1]);
-			const newMin = Math.max(fullMin, targetPlotD - span / 2);
-			const newMax = Math.min(fullMax, targetPlotD + span / 2);
-			yRange = [newMax, newMin];
-			PlotlyLib.relayout(plotContainer, { 'yaxis.range': [newMax, newMin] });
-			workbench.targetScrollDepth = null;
+		const req = workbench.depthNavRequest;
+		if (!req || req.seq === lastHandledNavSeq || !PlotlyLib || !plotContainer || !plotReady) {
+			return;
 		}
-	});
+		lastHandledNavSeq = req.seq;
 
-	// Zoom to targetScrollInterval when user locates a manual override row
-	$effect(() => {
-		const interval = workbench.targetScrollInterval;
+		const sourceIndex = req.index ?? 'MD';
+		const fullRange = getDefaultDepthRange();
+		const currentRange: [number, number] = untrack(() => [yRange[0], yRange[1]]);
+		let nextRange: [number, number];
+
 		if (
-			interval !== null &&
-			Number.isFinite(interval.top) &&
-			Number.isFinite(interval.bottom) &&
-			PlotlyLib &&
-			plotContainer &&
-			plotReady
+			req.kind === 'interval' &&
+			req.top !== undefined &&
+			req.bottom !== undefined &&
+			Number.isFinite(req.top) &&
+			Number.isFinite(req.bottom)
 		) {
-			const rawTop = Math.min(interval.top, interval.bottom);
-			const rawBot = Math.max(interval.top, interval.bottom);
-			const tPlot = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawTop) : rawTop;
-			const bPlot = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawBot) : rawBot;
+			const tPlot = targetDepthToPlot(req.top, sourceIndex);
+			const bPlot = targetDepthToPlot(req.bottom, sourceIndex);
 			const lo = Math.min(tPlot, bPlot);
 			const hi = Math.max(tPlot, bPlot);
-			const pad = Math.max(10, (hi - lo) * 0.35);
-			const dr = getDefaultDepthRange();
-			const fullMin = Math.min(dr[0], dr[1]);
-			const fullMax = Math.max(dr[0], dr[1]);
-			const newMin = Math.max(fullMin, lo - pad);
-			const newMax = Math.min(fullMax, hi + pad);
-			yRange = [newMax, newMin];
-			PlotlyLib.relayout(plotContainer, { 'yaxis.range': [newMax, newMin] });
-			workbench.targetScrollInterval = null;
+			nextRange = computeZoomIntervalRange(lo, hi, fullRange);
+			if (req.pulse !== false) {
+				triggerArrivalHighlight({
+					kind: 'interval',
+					top: lo,
+					bottom: hi,
+					label: req.label,
+					seq: req.seq
+				});
+			}
+		} else {
+			if (!Number.isFinite(req.depth)) return;
+			const targetPlotD = targetDepthToPlot(req.depth, sourceIndex);
+			if (req.mode === 'pan') {
+				nextRange = computePanRange(targetPlotD, currentRange, fullRange);
+			} else if (req.mode === 'zoom') {
+				nextRange = computeLocatePointRange(targetPlotD, currentRange, fullRange, {
+					minSpanM: 40,
+					maxTargetSpanM: 80,
+					fullSpanFraction: 0.1,
+					forceTargetSpan: true
+				});
+			} else {
+				nextRange = computeLocatePointRange(targetPlotD, currentRange, fullRange);
+			}
+			if (req.pulse !== false) {
+				triggerArrivalHighlight({
+					kind: 'point',
+					depth: targetPlotD,
+					label: req.label,
+					seq: req.seq
+				});
+			}
 		}
+
+		applyProgrammaticYRange(nextRange, true);
 	});
+
+	// Passive indicator for the currently selected table row (never moves the viewport on its own)
+	let focusedTableOverlay = $derived.by(() => {
+		const target = workbench.focusedTableDepth;
+		if (!target) return null;
+		const [r0, r1] = yRange;
+		if (!Number.isFinite(r0) || !Number.isFinite(r1) || r0 === r1) return null;
+		const viewMin = Math.min(r0, r1);
+		const viewMax = Math.max(r0, r1);
+		const srcIdx = target.index ?? 'MD';
+
+		if (target.kind === 'interval') {
+			const tPlot = targetDepthToPlot(target.top, srcIdx);
+			const bPlot = targetDepthToPlot(target.bottom, srcIdx);
+			const lo = Math.min(tPlot, bPlot);
+			const hi = Math.max(tPlot, bPlot);
+			if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+			const status = hi < viewMin ? 'above' : lo > viewMax ? 'below' : 'in-view';
+			return {
+				kind: 'interval' as const,
+				top: lo,
+				bottom: hi,
+				label: target.label,
+				status,
+				target
+			};
+		}
+
+		const dPlot = targetDepthToPlot(target.depth, srcIdx);
+		if (!Number.isFinite(dPlot)) return null;
+		const status = dPlot < viewMin ? 'above' : dPlot > viewMax ? 'below' : 'in-view';
+		return {
+			kind: 'point' as const,
+			depth: dPlot,
+			label: target.label,
+			status,
+			target
+		};
+	});
+
+	function panToFocusedTableTarget() {
+		const target = workbench.focusedTableDepth;
+		if (!target) return;
+		if (target.kind === 'interval') {
+			workbench.zoomToDepthInterval(target.top, target.bottom, {
+				index: target.index,
+				label: target.label
+			});
+		} else {
+			workbench.panToDepth(target.depth, {
+				index: target.index,
+				label: target.label
+			});
+		}
+	}
 
 	// Compute brushed depth intervals for translucent cobalt highlight bands
 	let brushedIntervals = $derived.by(() => {
@@ -1161,6 +1667,7 @@
 		indicatorValues: (number | null)[];
 		indicatorLabel: string;
 		uniqueFlags: number[];
+		hasZero: boolean;
 		maxFlag: number;
 		isPreview: boolean;
 		hasMl: boolean;
@@ -1199,13 +1706,16 @@
 		});
 		let isPreview = false;
 
-		// Check projectData.rockTypingResult for full-log ML predictions and core-depth indicators if not yet merged into wellData.curves
+		// Prefer active projectData.rockTypingResult for the current well over stale DB curves when available
 		const rtRes = projectData.rockTypingResult;
 		const deptAll = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
 		if (rtRes && workbench.wellId) {
 			const depthToFlag = new Map<number, number>();
+			const depthToFlagExact = new Map<number, number>();
 			const depthToMl = new Map<number, number>();
+			const depthToMlExact = new Map<number, number>();
 			const depthToInd = new Map<number, number>();
+			let hasLogResForWell = false;
 			const indArr =
 				method === 'winland'
 					? rtRes.r35
@@ -1218,7 +1728,8 @@
 			if (Array.isArray(rtRes.well_names)) {
 				for (let j = 0; j < rtRes.well_names.length; j++) {
 					if (rtRes.well_names[j] === workbench.wellId) {
-						const dKey = Math.round(Number(rtRes.depths[j]) * 100);
+						const dNum = Number(rtRes.depths[j]);
+						const dKey = Math.round(dNum * 100);
 						const rfVal = rtRes.rock_flags?.[j];
 						if (typeof rfVal === 'number' && Number.isFinite(rfVal) && rfVal >= 0) {
 							depthToFlag.set(dKey, Math.round(rfVal));
@@ -1238,32 +1749,56 @@
 			if (Array.isArray(rtRes.log_well_names) && Array.isArray(rtRes.log_depths)) {
 				for (let j = 0; j < rtRes.log_well_names.length; j++) {
 					if (rtRes.log_well_names[j] === workbench.wellId) {
-						const dKey = Math.round(Number(rtRes.log_depths[j]) * 100);
+						hasLogResForWell = true;
+						const dNum = Number(rtRes.log_depths[j]);
+						const dKey = Math.round(dNum * 100);
+						const dKeyExact = Math.round(dNum * 1000);
 						const rfVal = rtRes.log_rock_flags?.[j];
 						if (typeof rfVal === 'number' && Number.isFinite(rfVal) && rfVal >= 0) {
-							depthToFlag.set(dKey, Math.round(rfVal));
+							const roundedRf = Math.round(rfVal);
+							depthToFlag.set(dKey, roundedRf);
+							depthToFlagExact.set(dKeyExact, roundedRf);
 						}
 						const mlVal = rtRes.log_rock_flags_ml?.[j];
 						if (typeof mlVal === 'number' && Number.isFinite(mlVal) && mlVal >= 0) {
-							depthToMl.set(dKey, Math.round(mlVal));
+							const roundedMl = Math.round(mlVal);
+							depthToMl.set(dKey, roundedMl);
+							depthToMlExact.set(dKeyExact, roundedMl);
 						}
 					}
 				}
 			}
 
-			if (depthToFlag.size > 0) {
-				flags = indices.map((i, idx) => {
-					const cur = flags[idx];
-					if (cur !== null && cur >= 0) return cur;
-					return depthToFlag.get(Math.round(Number(deptAll[i]) * 100)) ?? cur;
+			if (hasLogResForWell) {
+				flags = indices.map((i) => {
+					const dNum = Number(deptAll[i]);
+					return (
+						depthToFlagExact.get(Math.round(dNum * 1000)) ??
+						depthToFlag.get(Math.round(dNum * 100)) ??
+						null
+					);
 				});
-			}
-			if (depthToMl.size > 0) {
-				mlFlags = indices.map((i, idx) => {
-					const cur = mlFlags[idx];
-					if (cur !== null && cur >= 0) return cur;
-					return depthToMl.get(Math.round(Number(deptAll[i]) * 100)) ?? null;
+				mlFlags = indices.map((i) => {
+					const dNum = Number(deptAll[i]);
+					return (
+						depthToMlExact.get(Math.round(dNum * 1000)) ??
+						depthToMl.get(Math.round(dNum * 100)) ??
+						null
+					);
 				});
+			} else {
+				if (depthToFlag.size > 0) {
+					flags = indices.map((i, idx) => {
+						const matched = depthToFlag.get(Math.round(Number(deptAll[i]) * 100));
+						return matched !== undefined ? matched : flags[idx];
+					});
+				}
+				if (depthToMl.size > 0) {
+					mlFlags = indices.map((i, idx) => {
+						const matched = depthToMl.get(Math.round(Number(deptAll[i]) * 100));
+						return matched !== undefined ? matched : mlFlags[idx];
+					});
+				}
 			}
 			if (depthToInd.size > 0 && !indicatorValues.some((v) => v !== null)) {
 				indicatorValues = indices.map(
@@ -1286,8 +1821,8 @@
 			}
 		}
 
-		// Live fallback calculation from PHIT & PERM if ROCK_FLAG is still absent
-		if (!flags.some((v) => v !== null && v >= 1)) {
+		// Live fallback calculation from PHIT & PERM if ROCK_FLAG is completely absent (do not overwrite valid DRT 0 intervals)
+		if (!flags.some((v) => v !== null && v >= 0)) {
 			const phitCurve = wellData.curves['PHIT'];
 			const permCurve =
 				wellData.curves['PERM'] ??
@@ -1355,8 +1890,10 @@
 		}
 
 		const uniqueSet = new Set<number>();
+		let hasZero = false;
 		for (const v of flags) {
 			if (v !== null && v >= 1) uniqueSet.add(v);
+			else if (v === 0) hasZero = true;
 		}
 		const uniqueFlags = Array.from(uniqueSet).sort((a, b) => a - b);
 		const maxFlag = Math.max(
@@ -1371,6 +1908,7 @@
 			indicatorValues,
 			indicatorLabel,
 			uniqueFlags,
+			hasZero,
 			maxFlag,
 			isPreview,
 			hasMl
@@ -1489,6 +2027,53 @@
 		}
 
 		return { cporeX, cporeY, cporeCustom, cpermX, cpermY, cpermCustom };
+	}
+
+	function buildCoreGhostMarkerData() {
+		const cporeGhostX: number[] = [];
+		const cporeGhostY: number[] = [];
+		const cporeGhostCustom: Array<[number, string]> = [];
+		const cpermGhostX: number[] = [];
+		const cpermGhostY: number[] = [];
+		const cpermGhostCustom: Array<[number, string]> = [];
+
+		if (!showCoreUnshiftedGhost) {
+			return {
+				cporeGhostX,
+				cporeGhostY,
+				cporeGhostCustom,
+				cpermGhostX,
+				cpermGhostY,
+				cpermGhostCustom
+			};
+		}
+
+		const plugs = wellData.getBaseCorePlugs();
+		for (const p of plugs) {
+			const rawD = p.raw_depth;
+			if (!Number.isFinite(rawD) || !wellData.isDepthInActiveFilter(rawD)) continue;
+			const d = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawD) : rawD;
+			const label = `${formatLogDepth(d, 2)}${p.sample_name ? ` • ${p.sample_name}` : ''} (Unshifted)`;
+			if (p.porosity !== null && Number.isFinite(p.porosity) && p.porosity > 0) {
+				cporeGhostX.push(p.porosity);
+				cporeGhostY.push(d);
+				cporeGhostCustom.push([p.porosity, label]);
+			}
+			if (p.permeability !== null && Number.isFinite(p.permeability) && p.permeability > 0) {
+				cpermGhostX.push(p.permeability);
+				cpermGhostY.push(d);
+				cpermGhostCustom.push([p.permeability, label]);
+			}
+		}
+
+		return {
+			cporeGhostX,
+			cporeGhostY,
+			cporeGhostCustom,
+			cpermGhostX,
+			cpermGhostY,
+			cpermGhostCustom
+		};
 	}
 
 	function buildTracesAndLayout() {
@@ -2458,7 +3043,7 @@
 				hovertemplate: `${activeDtcMnem}: %{customdata:.1f} µs/ft<extra></extra>`
 			});
 		}
-		if (workbench.lithoParams.enableHcCorrection) {
+		if (hcCorrectionActive) {
 			const nphiHc = pick('NPHI_HC');
 			const rhobHc = pick('RHOB_HC');
 			if (nphiHc.some((v) => v !== null)) {
@@ -2525,6 +3110,68 @@
 				yaxis: 'y',
 				line: { color: '#D97706', width: 1.35, dash: '4px,2px' },
 				hovertemplate: 'RHOB_DEN_CORR: %{customdata:.3f} g/cc<extra></extra>'
+			});
+		}
+		// Overlay badhole-reconstructed NPHI_NEU_CORR and continuous NPHI_SYN QC curve on Track 3 when present
+		const nphiNeuCorr = pick('NPHI_NEU_CORR');
+		const neuCorrFlag = pick('NEU_CORR_FLAG');
+		if (
+			nphiNeuCorr.some((v) => v !== null) &&
+			neuCorrFlag.some((v) => v !== null && v >= 0.5)
+		) {
+			const nphiSyn = pick('NPHI_SYN');
+			if (nphiSyn.some((v) => v !== null)) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'NPHI_SYN',
+					x: decimateSvg(nphiSyn),
+					y: svgDepth,
+					xaxis: 'x3',
+					yaxis: 'y',
+					line: { color: 'rgba(2, 132, 199, 0.45)', width: 1.0, dash: 'dot' },
+					hovertemplate: 'NPHI_SYN (QC): %{x:.3f} v/v<extra></extra>'
+				});
+			}
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'NPHI_NEU_CORR',
+				x: decimateSvg(nphiNeuCorr),
+				y: svgDepth,
+				xaxis: 'x3',
+				yaxis: 'y',
+				line: { color: '#0284C7', width: 1.35, dash: '4px,2px' },
+				hovertemplate: 'NPHI_NEU_CORR: %{x:.3f} v/v<extra></extra>'
+			});
+		}
+		// Overlay badhole-reconstructed DTC_CORR on Track 3 when DTC is shown and repaired
+		const dtcCorr = pick('DTC_CORR');
+		const dtcCorrFlag = pick('DTC_CORR_FLAG');
+		if (
+			showDtc &&
+			dtcCorr.some((v) => v !== null) &&
+			dtcCorrFlag.some((v) => v !== null && v >= 0.5)
+		) {
+			const dtcCorrDec = decimateSvg(dtcCorr);
+			const dtcCorrPos = dtcCorrDec.filter((v): v is number => v !== null && v > 0);
+			const dtcCorrIsMetric =
+				dtcCorrPos.length > 0 &&
+				dtcCorrPos.slice().sort((a, b) => a - b)[Math.floor(dtcCorrPos.length / 2)] > 220;
+			const dtcCorrScale = dtcCorrIsMetric ? 3.28084 : 1.0;
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'DTC_CORR',
+				x: dtcCorrDec.map((v) =>
+					v !== null && v > 0 ? 0.45 - ((140 - v / dtcCorrScale) / (140 - 40)) * 0.6 : null
+				),
+				customdata: dtcCorrDec,
+				y: svgDepth,
+				xaxis: 'x3',
+				yaxis: 'y',
+				line: { color: '#9333EA', width: 1.35, dash: '4px,2px' },
+				hovertemplate: `DTC_CORR: %{customdata:.1f} ${dtcCorrIsMetric ? 'µs/m' : 'µs/ft'}<extra></extra>`
 			});
 		}
 
@@ -2870,50 +3517,56 @@
 		}
 
 		// Upscaled blocked porosity & P10/P90 uncertainty on Track 5 (true v/v)
-		const phitBlk = pick('PHIT_BLK');
-		if (phitBlk.some((v) => v !== null)) {
-			const phitBlkDec = decimateSvg(phitBlk);
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: 'PHIT_BLK',
-				x: poroTrackX(phitBlkDec),
-				customdata: phitBlkDec,
-				y: svgDepth,
-				xaxis: 'x5',
-				yaxis: 'y',
-				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
-				hovertemplate: 'PHIT_BLK: %{customdata:.3f} v/v<extra></extra>'
-			});
+		if (logBlockingActive) {
+			const phitBlk = pick('PHIT_BLK');
+			if (phitBlk.some((v) => v !== null)) {
+				const phitBlkDec = decimateSvg(phitBlk);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PHIT_BLK',
+					x: poroTrackX(phitBlkDec),
+					customdata: phitBlkDec,
+					y: svgDepth,
+					xaxis: 'x5',
+					yaxis: 'y',
+					line: { color: '#0F172A', width: 1.5, shape: 'hv' },
+					hovertemplate: 'PHIT_BLK: %{customdata:.3f} v/v<extra></extra>'
+				});
+			}
 		}
-		const phitP10 = pick('PHIT_P10');
-		const phitP90 = pick('PHIT_P90');
-		if (phitP10.some((v) => v !== null) && phitP90.some((v) => v !== null)) {
-			const phitP10Dec = decimateSvg(phitP10);
-			const phitP90Dec = decimateSvg(phitP90);
+		const useEffUnc = workbench.resSumParams.satBasis === 'effective';
+		const phiP10Key = useEffUnc ? 'PHIE_P10' : 'PHIT_P10';
+		const phiP90Key = useEffUnc ? 'PHIE_P90' : 'PHIT_P90';
+		const phiUncLabel = useEffUnc ? 'PHIE' : 'PHIT';
+		const phiP10 = pick(phiP10Key);
+		const phiP90 = pick(phiP90Key);
+		if (phiP10.some((v) => v !== null) && phiP90.some((v) => v !== null)) {
+			const phiP10Dec = decimateSvg(phiP10);
+			const phiP90Dec = decimateSvg(phiP90);
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'PHIT_P10',
-				x: poroTrackX(phitP10Dec),
-				customdata: phitP10Dec,
+				name: phiP10Key,
+				x: poroTrackX(phiP10Dec),
+				customdata: phiP10Dec,
 				y: svgDepth,
 				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
-				hovertemplate: 'PHIT P10: %{customdata:.3f}<extra></extra>'
+				hovertemplate: `${phiUncLabel} P10: %{customdata:.3f}<extra></extra>`
 			});
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'PHIT_P90',
-				x: poroTrackX(phitP90Dec),
-				customdata: phitP90Dec,
+				name: phiP90Key,
+				x: poroTrackX(phiP90Dec),
+				customdata: phiP90Dec,
 				y: svgDepth,
 				xaxis: 'x5',
 				yaxis: 'y',
 				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
-				hovertemplate: 'PHIT P90: %{customdata:.3f}<extra></extra>'
+				hovertemplate: `${phiUncLabel} P90: %{customdata:.3f}<extra></extra>`
 			});
 		}
 
@@ -2922,6 +3575,34 @@
 			indices,
 			plotDepthsAll
 		);
+		const {
+			cporeGhostX,
+			cporeGhostY,
+			cporeGhostCustom,
+			cpermGhostX,
+			cpermGhostY,
+			cpermGhostCustom
+		} = buildCoreGhostMarkerData();
+		if (cporeGhostX.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'markers',
+				name: 'CPORE_UNSHIFTED',
+				x: cporeGhostX,
+				customdata: cporeGhostCustom,
+				y: cporeGhostY,
+				xaxis: 'x5',
+				yaxis: 'y',
+				marker: {
+					color: 'rgba(217, 119, 6, 0.14)',
+					size: 6,
+					symbol: 'circle-open',
+					line: { color: 'rgba(217, 119, 6, 0.72)', width: 1.3 }
+				},
+				hovertemplate:
+					'Unshifted Core Poro: %{customdata[0]:.3f} v/v (%{customdata[1]})<extra></extra>'
+			});
+		}
 		if (cporeX.length > 0) {
 			cporeTraceIdx = traces.length;
 			traces.push({
@@ -3049,19 +3730,40 @@
 				hovertemplate: 'PERM P90: %{x:.2f} mD<extra></extra>'
 			});
 		}
-		const permBlk = pick('PERM_BLK');
-		if (permBlk.some((v) => v !== null && v > 0)) {
-			const permBlkDec = decimateSvg(permBlk);
+		if (logBlockingActive) {
+			const permBlk = pick('PERM_BLK');
+			if (permBlk.some((v) => v !== null && v > 0)) {
+				const permBlkDec = decimateSvg(permBlk);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PERM_BLK',
+					x: permBlkDec.map((v) => (v !== null && v > 0 ? v : null)),
+					y: svgDepth,
+					xaxis: 'x6',
+					yaxis: 'y',
+					line: { color: '#0F172A', width: 1.5, shape: 'hv' },
+					hovertemplate: 'PERM_BLK: %{x:.2f} mD<extra></extra>'
+				});
+			}
+		}
+		if (cpermGhostX.length > 0) {
 			traces.push({
 				type: 'scatter',
-				mode: 'lines',
-				name: 'PERM_BLK',
-				x: permBlkDec.map((v) => (v !== null && v > 0 ? v : null)),
-				y: svgDepth,
+				mode: 'markers',
+				name: 'CPERM_UNSHIFTED',
+				x: cpermGhostX,
+				customdata: cpermGhostCustom,
+				y: cpermGhostY,
 				xaxis: 'x6',
 				yaxis: 'y',
-				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
-				hovertemplate: 'PERM_BLK: %{x:.2f} mD<extra></extra>'
+				marker: {
+					color: 'rgba(217, 119, 6, 0.14)',
+					size: 6,
+					symbol: 'diamond-open',
+					line: { color: 'rgba(217, 119, 6, 0.72)', width: 1.3 }
+				},
+				hovertemplate: 'Unshifted Core Perm: %{x:.2f} mD (%{customdata[1]})<extra></extra>'
 			});
 		}
 		if (cpermX.length > 0) {
@@ -3099,7 +3801,7 @@
 		// and improves it with zero-bleed stepped ('hv') rectangular blocks, unified ROCK_TYPE_PALETTE colors,
 		// a stepped reservoir-quality staircase curve, and rich DRT + indicator (FZI / R35 / RFN) hover tooltips.
 		const rtInfo = activeRockTypeInfo;
-		if (rtInfo.uniqueFlags.length > 0) {
+		if (rtInfo.uniqueFlags.length > 0 || rtInfo.hasZero) {
 			const sampleFlagAt = (sIdx: number): number => {
 				const g = sampleGrid[sIdx];
 				if (!g || g.visIdx < 0) return -1;
@@ -3389,46 +4091,49 @@
 			});
 		}
 		// Block log on the active basis only; the other basis block log is not drawn.
-		const swBlkMnem = `${satB.sw}_BLK`;
-		const swtBlk = pick(swBlkMnem);
-		if (swtBlk.some((v) => v !== null)) {
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: swBlkMnem,
-				x: decimateSvg(swtBlk),
-				y: svgDepth,
-				xaxis: 'x8',
-				yaxis: 'y',
-				line: { color: '#0F172A', width: 1.5, shape: 'hv' },
-				hovertemplate: `${swBlkMnem}: %{x:.3f} v/v<extra></extra>`
-			});
+		if (logBlockingActive) {
+			const swBlkMnem = `${satB.sw}_BLK`;
+			const swtBlk = pick(swBlkMnem);
+			if (swtBlk.some((v) => v !== null)) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: swBlkMnem,
+					x: decimateSvg(swtBlk),
+					y: svgDepth,
+					xaxis: 'x8',
+					yaxis: 'y',
+					line: { color: '#0F172A', width: 1.5, shape: 'hv' },
+					hovertemplate: `${swBlkMnem}: %{x:.3f} v/v<extra></extra>`
+				});
+			}
 		}
-		// SW_P10/P90 are produced on the total (SWT) basis, so they are only drawn on the total basis.
-		const swP10 = satB.basis === 'total' ? pick('SW_P10') : [];
-		const swP90 = satB.basis === 'total' ? pick('SW_P90') : [];
+		const swP10Key = satB.basis === 'effective' ? 'SWE_P10' : 'SW_P10';
+		const swP90Key = satB.basis === 'effective' ? 'SWE_P90' : 'SW_P90';
+		const swP10 = pick(swP10Key);
+		const swP90 = pick(swP90Key);
 		if (swP10.some((v) => v !== null) && swP90.some((v) => v !== null)) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SW_P10',
+				name: swP10Key,
 				x: decimateSvg(swP10),
 				y: svgDepth,
 				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
-				hovertemplate: 'Sw P10: %{x:.3f}<extra></extra>'
+				hovertemplate: `${satB.sw} P10: %{x:.3f}<extra></extra>`
 			});
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SW_P90',
+				name: swP90Key,
 				x: decimateSvg(swP90),
 				y: svgDepth,
 				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
-				hovertemplate: 'Sw P90: %{x:.3f}<extra></extra>'
+				hovertemplate: `${satB.sw} P90: %{x:.3f}<extra></extra>`
 			});
 		}
 		const shf = pick('SHF').length ? pick('SHF') : pick('SW_SHF');
@@ -3459,6 +4164,22 @@
 				line: { color: '#D97706', width: 1.35, dash: '2px,2px' },
 				hovertemplate: 'SWIRR: %{x:.3f} v/v<extra></extra>'
 			});
+		}
+		if (showSxo && activeSxoMnem && !hasObmHoleSection) {
+			const sxoArr = pick(activeSxoMnem);
+			if (sxoArr.some((v) => v !== null)) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: activeSxoMnem,
+					x: decimateSvg(sxoArr),
+					y: svgDepth,
+					xaxis: 'x8',
+					yaxis: 'y',
+					line: { color: '#7C3AED', width: 1.15, dash: '3px,2px' },
+					hovertemplate: `${activeSxoMnem} (Flushed): %{x:.3f} v/v<extra></extra>`
+				});
+			}
 		}
 		const payFlags = pick('PAY_FLAGS');
 		if (payFlags.some((v) => v !== null && v > 0)) {
@@ -3594,9 +4315,7 @@
 
 		// Perforation / DST intervals: subtle translucent tint across all tracks
 		// (the vertical orange bar and labels live in the dedicated PERF / DST left-gutter rail)
-		const perfList = [...wellData.perforations]
-			.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
-			.sort((a, b) => a.top - b.top);
+		const perfList = [...activePerforations].sort((a, b) => a.top - b.top);
 		for (const perf of perfList) {
 			const rawPTop = Math.min(perf.top, perf.bottom);
 			const rawPBot = Math.max(perf.top, perf.bottom);
@@ -3655,6 +4374,19 @@
 				domain: trackLayout.fpt.domain,
 				range: fptBuild.xRange
 			};
+		} else if (showFptContacts && fptOverlayResult && hasFptContactsInActiveZone) {
+			// FPT track hidden (no stations in active zone), but a projected fluid contact crosses
+			// through the active zone — keep its full-width line & P10–P90 band across Tracks 1–8.
+			const contactItems = buildFptContactPlotItems({
+				res: fptOverlayResult,
+				depthIndex: effectiveDepthIndex,
+				labelX: 0.998,
+				tvdssToMd,
+				formatDepth: (depthM) => formatLogDepth(depthM, 1),
+				filterContact: (c) => isFptContactInActiveFilter(c, fptActiveFilterOpts)
+			});
+			shapes.push(...contactItems.shapes);
+			annotations.push(...contactItems.annotations);
 		}
 
 		// Track 10 (xaxis10): Mud Gas (Haworth 1985) Fluid Type & Wh/Bh track beside Track 8 (SAT)
@@ -3662,7 +4394,7 @@
 		if (mudGasTrackVisible && trackLayout.mudGas) {
 			const mgBuild = buildMudGasTrackPlotItems({
 				analysis: mudGasAnalysis,
-				ancillaryPeaks: wellData.mudGasPeaks || [],
+				ancillaryPeaks: activeMudGasPeaks,
 				mode: mudGasTrackMode,
 				depthIndex: effectiveDepthIndex,
 				minTotalGas: workbench.saturationParams.mudGasMinTotal ?? 0,
@@ -3675,6 +4407,45 @@
 				...axisCommon,
 				...mgBuild.axisConfig,
 				domain: trackLayout.mudGas.domain
+			};
+		}
+
+		// Track 11 (xaxis11): Bulk Volumes (Bound Water, Effective Water, Residual & Movable HC; 0 -> scaleMax v/v)
+		let bulkVolAxisConfig: any = null;
+		if (bulkVolTrackVisible && trackLayout.bulkVol) {
+			const headerMud =
+				(wellData.header as Record<string, any> | null | undefined)?.mud_type ?? null;
+			const mdDepthDec = decimateSvg(pick('DEPT').length ? pick('DEPT') : pick('DEPTH'));
+			const bvSeriesDec = computeBulkVolumeSeries({
+				depths: mdDepthDec,
+				phit: decimateSvg(pick('PHIT')),
+				phie: decimateSvg(pick('PHIE')),
+				swt: decimateSvg(pick('SWT')),
+				swe: decimateSvg(pick('SWE')),
+				cbw: decimateSvg(pick('CBW')),
+				bvwe: decimateSvg(pick('BVWE')),
+				bvhRes: decimateSvg(pick('BVH_RES')),
+				bvhMov: decimateSvg(pick('BVH_MOV')),
+				sxot: decimateSvg(pick('SXOT')),
+				sxoTier: decimateSvg(pick('SXO_TIER')),
+				sxoEst: decimateSvg(pick('SXO_EST')),
+				gasFlag: decimateSvg(pick('GAS_FLAG')),
+				oilFlag: decimateSvg(pick('OIL_FLAG')),
+				uncFlag: decimateSvg(pick('UNC_FLAG')),
+				vgas: decimateSvg(pick('VGAS')),
+				voil: decimateSvg(pick('VOIL')),
+				vunc: decimateSvg(pick('VUNC')),
+				swirr: decimateSvg(pick('SWIRR')),
+				swirrBasis: satB.basis,
+				holeSections: wellData.holeSections,
+				headerMudType: typeof headerMud === 'string' ? headerMud : null
+			});
+			traces.push(...buildBulkVolumeTraces(bvSeriesDec, svgDepth, { xaxis: 'x11' }));
+			bulkVolAxisConfig = {
+				...axisCommon,
+				domain: trackLayout.bulkVol.domain,
+				range: [0, bulkVolScaleMax],
+				dtick: bulkVolScaleMax === 1.0 ? 0.25 : 0.1
 			};
 		}
 
@@ -3771,7 +4542,8 @@
 				dtick: 0.25
 			},
 			...(fptAxisConfig ? { xaxis9: fptAxisConfig } : {}),
-			...(mudGasAxisConfig ? { xaxis10: mudGasAxisConfig } : {})
+			...(mudGasAxisConfig ? { xaxis10: mudGasAxisConfig } : {}),
+			...(bulkVolAxisConfig ? { xaxis11: bulkVolAxisConfig } : {})
 		};
 
 		return { traces, layout };
@@ -3875,12 +4647,20 @@
 		'RHOB_HC',
 		'RHOB_DEN_CORR',
 		'RHOB_SYN',
+		'NPHI_NEU_CORR',
+		'NPHI_SYN',
+		'DTC_CORR',
+		'DTC_SYN',
+		'DTS_CORR',
+		'DTS_SYN',
 		'PHIT',
 		'PHIE',
 		'PHIT_SAND',
 		'PHIT_BLK',
 		'PHIT_P10',
 		'PHIT_P90',
+		'PHIE_P10',
+		'PHIE_P90',
 		'VCLAY',
 		'VSHALE',
 		'VSILT',
@@ -3905,16 +4685,29 @@
 		'RFN',
 		'SWT',
 		'SWE',
+		'SXOT',
+		'SXOE',
+		'SXO_TIER',
+		'SXO_EST',
+		'CBW',
+		'BVWE',
+		'BVW',
+		'BVHC',
+		'BVH_RES',
+		'BVH_MOV',
 		'SWT_BLK',
 		'SWE_BLK',
 		'SW_P10',
 		'SW_P90',
+		'SWE_P10',
+		'SWE_P90',
 		'SHF',
 		'SW_SHF',
 		'SWIRR',
 		'PAY_FLAGS',
 		'VOIL',
 		'VGAS',
+		'VUNC',
 		'VWATER',
 		// Resolution-enhanced overlays: track their data so re-running the
 		// enhancement (e.g. on a new selection) forces a Plotly re-render.
@@ -3946,6 +4739,7 @@
 			visIndices,
 			tops,
 			perforations,
+			showPerfColumn,
 			showDtc,
 			rhobScale,
 			showSpectralGr,
@@ -3957,6 +4751,7 @@
 			showMobility,
 			mobilityData,
 			fptTrackVisible,
+			hasFptContactsInActiveZone,
 			fptOverlayResult,
 			fptTrackMode,
 			fptOverlayScope,
@@ -3966,13 +4761,19 @@
 			mudGasTrackVisible,
 			mudGasTrackMode,
 			mudGasAnalysis,
-			wellData.mudGasPeaks,
+			activeMudGasPeaks,
+			bulkVolTrackVisible,
+			bulkVolScaleMax,
+			showSxo,
+			wellData.holeSections,
 			workbench.saturationParams.mudGasMinTotal,
 			depthDisplay.unit,
 			effectiveDepthIndex,
 			showDualDepth,
 			tsOverlayActive,
 			enhancedOverlayActive,
+			hcCorrectionActive,
+			logBlockingActive,
 			workbench.lithoParams.enableHcCorrection,
 			workbench.lithoParams.model,
 			workbench.lithoParams.minerals,
@@ -3981,6 +4782,9 @@
 			projectData.drtMethod,
 			projectData.activeDrtCutoffs,
 			projectData.rockTypingResult,
+			projectData.drtClassifierPropagated,
+			projectData.drtPropagationMode,
+			showCoreUnshiftedGhost,
 			renderGen,
 			...NON_CORE_TRACK_MNEMONICS.map((m) => curves[m])
 		];
@@ -4066,7 +4870,7 @@
 					responsive: true,
 					displaylogo: false,
 					scrollZoom: true,
-					modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d']
+					modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d', 'toImage', 'resetScale2d']
 				})
 			)
 				.then(() => {
@@ -4137,7 +4941,19 @@
 								Number.isFinite(nextRange[0]) &&
 								Number.isFinite(nextRange[1])
 							) {
+								if (
+									programmaticRelayoutDepth === 0 &&
+									lastCommittedYRange &&
+									!rangesNearlyEqual(lastCommittedYRange, nextRange)
+								) {
+									zoomHistory = pushZoomHistory(
+										zoomHistory,
+										lastCommittedYRange,
+										nextRange
+									);
+								}
 								yRange = [nextRange[0], nextRange[1]];
+								lastCommittedYRange = [nextRange[0], nextRange[1]];
 								updateDepthTicks(yRange);
 								updateFptAxisRange(yRange);
 							}
@@ -4190,6 +5006,168 @@
 		const ratio = (depth - topD) / span;
 		if (ratio < 0 || ratio > 1) return null;
 		return ratio * 100;
+	}
+
+	function depthToUnclampedPercent(depth: number): number | null {
+		const [d0, d1] = yRange;
+		if (!Number.isFinite(d0) || !Number.isFinite(d1) || d0 === d1) return null;
+		const topD = Math.min(d0, d1);
+		const botD = Math.max(d0, d1);
+		const span = botD - topD;
+		if (span <= 0) return null;
+		return ((depth - topD) / span) * 100;
+	}
+
+	function mdToPlotDepth(md: number): number {
+		return effectiveDepthIndex === 'TVDSS' ? mdToTvdss(md) : md;
+	}
+
+	function formatDeltaDisplay(deltaM: number): string {
+		const v = depthFromMeters(deltaM, depthDisplay.unit);
+		return `${v >= 0 ? '+' : ''}${fmtNum(v, 2)} ${depthDisplay.unit}`;
+	}
+
+	function getTieSeverityForIndex(idx: number): TieSegmentSeverity {
+		let worst: TieSegmentSeverity = 'ok';
+		for (const seg of tieSegmentAnalyses) {
+			if (seg.fromIdx === idx || seg.toIdx === idx) {
+				if (seg.severity === 'bad') return 'bad';
+				if (seg.severity === 'warn') worst = 'warn';
+			}
+		}
+		return worst;
+	}
+
+	function findNearestVisibleCorePlug(
+		clientY: number,
+		plotTop: number,
+		plotHeight: number,
+		viewMin: number,
+		viewMax: number,
+		maxPx: number = 16
+	): { rawDepth: number; displayedDepth: number; label: string } | null {
+		const span = viewMax - viewMin;
+		if (!Number.isFinite(span) || span <= 0 || plotHeight <= 0) return null;
+		const pxPerM = plotHeight / span;
+		const basePlugs = wellData.getBaseCorePlugs();
+		const samples = wellData.coreSamples;
+		type SnapCandidate = {
+			rawDepth: number;
+			displayedDepth: number;
+			label: string;
+			distPx: number;
+		};
+		let best: SnapCandidate | null = null;
+
+		const consider = (cand: SnapCandidate) => {
+			if (cand.distPx <= maxPx && (!best || cand.distPx < best.distPx)) {
+				best = cand;
+			}
+		};
+
+		const checkCandidate = (rawD: number, dispD: number, label: string) => {
+			if (!Number.isFinite(rawD) || !Number.isFinite(dispD)) return;
+			const plotD = mdToPlotDepth(dispD);
+			if (plotD < viewMin || plotD > viewMax) return;
+			const yPx = plotTop + ((plotD - viewMin) / span) * plotHeight;
+			consider({ rawDepth: rawD, displayedDepth: dispD, label, distPx: Math.abs(clientY - yPx) });
+			// Also allow snapping directly to the unshifted ghost marker when visible
+			if (showCoreUnshiftedGhost && Math.abs(rawD - dispD) > 0.05) {
+				const rawPlotD = mdToPlotDepth(rawD);
+				if (rawPlotD >= viewMin && rawPlotD <= viewMax) {
+					const rawYPx = plotTop + ((rawPlotD - viewMin) / span) * plotHeight;
+					consider({
+						rawDepth: rawD,
+						displayedDepth: rawD,
+						label: `${label} (raw)`,
+						distPx: Math.abs(clientY - rawYPx)
+					});
+				}
+			}
+		};
+
+		if (samples.length > 0) {
+			for (let i = 0; i < samples.length; i++) {
+				const s = samples[i];
+				const dispD = Number(s.depth ?? s.DEPTH);
+				const rawD = Number(s.raw_depth ?? basePlugs[i]?.raw_depth ?? dispD);
+				const lbl = String(s.sample_name ?? s.Sample ?? `Plug-${i + 1}`).trim();
+				checkCandidate(rawD, dispD, lbl);
+			}
+		} else if (basePlugs.length > 0) {
+			for (const p of basePlugs) {
+				const dispD = wellData.computeShiftedCoreDepth(p.raw_depth);
+				checkCandidate(p.raw_depth, dispD, p.sample_name);
+			}
+		}
+
+		const picked = best as SnapCandidate | null;
+		return picked
+			? {
+					rawDepth: picked.rawDepth,
+					displayedDepth: picked.displayedDepth,
+					label: picked.label
+				}
+			: null;
+	}
+
+	function startTiePointDrag(e: PointerEvent, idx: number) {
+		if (e.button !== 0 || !plotContainer) return;
+		const tp = wellData.coreTiePoints[idx];
+		if (!tp) return;
+		e.preventDefault();
+		e.stopPropagation();
+
+		wellData.pushCoreShiftUndoSnapshot();
+		tieDragState = { idx, depthMd: tp.logDepth };
+		workbench.setCoreTieHovered(idx);
+
+		const rect = plotContainer.getBoundingClientRect();
+		const plotTop = rect.top + 6;
+		const plotHeight = Math.max(1, rect.height - 14);
+		const [maxD, minD] = yRange;
+		const viewMin = Math.min(minD, maxD);
+		const viewMax = Math.max(minD, maxD);
+
+		let dragRaf = 0;
+		const onMove = (moveEvent: PointerEvent) => {
+			const relY = Math.min(1, Math.max(0, (moveEvent.clientY - plotTop) / plotHeight));
+			const plotD = viewMin + relY * (viewMax - viewMin);
+			const nextMd = Number(
+				(effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotD) : plotD).toFixed(3)
+			);
+			tieDragState = { idx, depthMd: nextMd };
+			workbench.cursorDepth = nextMd;
+			if (dragRaf) cancelAnimationFrame(dragRaf);
+			dragRaf = requestAnimationFrame(() => {
+				dragRaf = 0;
+				wellData.updateCoreTiePoint(
+					idx,
+					{ logDepth: nextMd },
+					{ sort: false, recordHistory: false }
+				);
+			});
+		};
+
+		const onUp = () => {
+			if (dragRaf) {
+				cancelAnimationFrame(dragRaf);
+				dragRaf = 0;
+			}
+			if (tieDragState) {
+				wellData.updateCoreTiePoint(
+					idx,
+					{ logDepth: tieDragState.depthMd },
+					{ sort: true, recordHistory: false }
+				);
+			}
+			tieDragState = null;
+			window.removeEventListener('pointermove', onMove);
+			window.removeEventListener('pointerup', onUp);
+		};
+
+		window.addEventListener('pointermove', onMove);
+		window.addEventListener('pointerup', onUp);
 	}
 
 	interface GutterTick {
@@ -4341,9 +5319,8 @@
 
 	// Sorted perforation / DST intervals in active plot depth units (meters) for the dedicated PERF / DST rail
 	let sortedPlotPerfs = $derived.by<PlotPerfItem[]>(() => {
-		if (!wellData.perforations.length) return [];
-		return [...wellData.perforations]
-			.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
+		if (!activePerforations.length) return [];
+		return [...activePerforations]
 			.sort((a, b) => Math.min(a.top, a.bottom) - Math.min(b.top, b.bottom))
 			.map((p) => {
 				const rawTop = Math.min(p.top, p.bottom);
@@ -4499,7 +5476,7 @@
 				const zoneW = zoneTrackWidth;
 				const perfW = perfTrackWidth;
 				const gutterW = depthW + zoneW + perfW;
-				const width = STATIC_EXPORT_WIDTH;
+				const width = recommendedExportWidth;
 				const header = buildExportHeaderBlock({
 					headerEl,
 					width,
@@ -4514,7 +5491,8 @@
 					scaleDenominator: req.scaleDenominator,
 					fitPlotHeightPx: exportFitPlotHeight,
 					dpi: req.dpi,
-					headerHeightPx: headerHeight
+					headerHeightPx: headerHeight,
+					cssWidth: width
 				});
 				if (!size.ok) throw new Error(size.reason);
 
@@ -4679,6 +5657,138 @@
 
 	function handlePlotPointerDownCapture(e: PointerEvent) {
 		if (e.button !== 0 || !plotContainer) return;
+
+		// Ignore clicks directly on interactive overlay handles/buttons or Plotly modebar
+		const targetEl = e.target as HTMLElement | null;
+		if (targetEl?.closest('[data-overlay-interactive="true"], .modebar')) return;
+
+		if (workbench.coreTiePick.active) {
+			e.preventDefault();
+			e.stopPropagation();
+
+			const rect = plotContainer.getBoundingClientRect();
+			const plotTop = rect.top + 6;
+			const plotHeight = Math.max(1, rect.height - 14);
+			const [maxD, minD] = yRange;
+			const viewMin = Math.min(minD, maxD);
+			const viewMax = Math.max(minD, maxD);
+			if (!Number.isFinite(viewMin) || !Number.isFinite(viewMax) || viewMax <= viewMin) return;
+
+			const clientYToMd = (clientY: number) => {
+				const relY = Math.min(1, Math.max(0, (clientY - plotTop) / plotHeight));
+				const plotD = viewMin + relY * (viewMax - viewMin);
+				return Number((effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotD) : plotD).toFixed(3));
+			};
+
+			const clickedMd = clientYToMd(e.clientY);
+			const pick = workbench.coreTiePick;
+
+			// Case 1: Re-picking a single field of an existing tie-point row
+			if (pick.editingIdx !== null && pick.editingField !== null) {
+				if (pick.editingField === 'coreDepth') {
+					const snap = findNearestVisibleCorePlug(
+						e.clientY,
+						plotTop,
+						plotHeight,
+						viewMin,
+						viewMax
+					);
+					const rawD = snap ? snap.rawDepth : wellData.invertShiftedCoreDepth(clickedMd);
+					wellData.updateCoreTiePoint(
+						pick.editingIdx,
+						{ coreDepth: rawD },
+						{ sort: true, recordHistory: true }
+					);
+				} else {
+					wellData.updateCoreTiePoint(
+						pick.editingIdx,
+						{ logDepth: clickedMd },
+						{ sort: true, recordHistory: true }
+					);
+				}
+				workbench.cancelCoreTiePick();
+				return;
+			}
+
+			// Case 2: Completing step 2 (target log depth) of a two-click tie-point pick
+			if (pick.step === 'log' && pick.pendingCoreRawDepth !== null) {
+				wellData.addCoreTiePoint(pick.pendingCoreRawDepth, clickedMd, true);
+				workbench.coreTiePick = {
+					...workbench.coreTiePick,
+					step: 'core',
+					pendingCoreRawDepth: null,
+					pendingCoreDisplayDepth: null,
+					pendingPlugLabel: null
+				};
+				return;
+			}
+
+			// Case 3: Step 1 (core feature pick) — supports BOTH Click->Click and Press->Drag->Release
+			const snap = findNearestVisibleCorePlug(
+				e.clientY,
+				plotTop,
+				plotHeight,
+				viewMin,
+				viewMax
+			);
+			const coreRawDepth = snap ? snap.rawDepth : wellData.invertShiftedCoreDepth(clickedMd);
+			const coreDisplayDepth = snap ? snap.displayedDepth : clickedMd;
+			const plugLabel = snap ? snap.label : null;
+
+			pickDragState = {
+				startClientY: e.clientY,
+				coreRawDepth,
+				coreDisplayDepth,
+				plugLabel,
+				currentLogMd: clickedMd,
+				moved: false
+			};
+
+			const onMove = (moveEvent: PointerEvent) => {
+				if (!pickDragState) return;
+				const dy = Math.abs(moveEvent.clientY - pickDragState.startClientY);
+				const curMd = clientYToMd(moveEvent.clientY);
+				pickDragState = {
+					...pickDragState,
+					currentLogMd: curMd,
+					moved: pickDragState.moved || dy >= 6
+				};
+				workbench.cursorDepth = curMd;
+			};
+
+			const onUp = (upEvent: PointerEvent) => {
+				const st = pickDragState;
+				pickDragState = null;
+				window.removeEventListener('pointermove', onMove);
+				window.removeEventListener('pointerup', onUp);
+				if (!st) return;
+
+				if (st.moved) {
+					const endLogMd = clientYToMd(upEvent.clientY);
+					wellData.addCoreTiePoint(st.coreRawDepth, endLogMd, true);
+					workbench.coreTiePick = {
+						...workbench.coreTiePick,
+						step: 'core',
+						pendingCoreRawDepth: null,
+						pendingCoreDisplayDepth: null,
+						pendingPlugLabel: null
+					};
+				} else {
+					workbench.coreTiePick = {
+						...workbench.coreTiePick,
+						step: 'log',
+						pendingCoreRawDepth: st.coreRawDepth,
+						pendingCoreDisplayDepth: st.coreDisplayDepth,
+						pendingPlugLabel: st.plugLabel
+					};
+				}
+			};
+
+			window.addEventListener('pointermove', onMove);
+			window.addEventListener('pointerup', onUp);
+			return;
+		}
+
 		if (!intervalSelectMode && !e.shiftKey) return;
 
 		e.preventDefault();
@@ -4791,13 +5901,39 @@
 
 	function resetZoom() {
 		const [maxD, minD] = getDefaultDepthRange();
-		yRange = [maxD, minD];
-		if (PlotlyLib && plotContainer) {
-			PlotlyLib.relayout(plotContainer, { 'yaxis.range': [maxD, minD] });
-		}
+		applyProgrammaticYRange([maxD, minD], true);
 	}
 
 	let readout = $derived(wellData.getReadoutAtDepth(activeInspectionDepth));
+	let inspectionRockFlag = $derived.by<number | null>(() => {
+		if (activeInspectionDepth !== null && activeRockTypeInfo.flags.length > 0) {
+			const vis = wellData.visibleIndices;
+			const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+			let bestIdx = -1;
+			let bestDist = Infinity;
+			for (let k = 0; k < vis.length && k < activeRockTypeInfo.flags.length; k++) {
+				const d = deptArr[vis[k]];
+				if (typeof d === 'number' && Number.isFinite(d)) {
+					const dist = Math.abs(d - activeInspectionDepth);
+					if (dist < bestDist) {
+						bestDist = dist;
+						bestIdx = k;
+					}
+				}
+			}
+			if (bestIdx >= 0 && bestDist <= 0.5) {
+				const f = activeRockTypeInfo.flags[bestIdx];
+				if (f !== null && f !== undefined && Number.isFinite(f) && f >= 0) {
+					return Math.round(f);
+				}
+			}
+		}
+		const fallback = readout.ROCK_FLAG ?? readout.ROCK_FLAG_ML ?? readout.DRT;
+		if (fallback !== null && fallback !== undefined && Number.isFinite(Number(fallback)) && Number(fallback) >= 0) {
+			return Math.round(Number(fallback));
+		}
+		return null;
+	});
 	let fptCursorInfo = $derived.by(() => {
 		if (!fptTrackVisible || !fptOverlayResult || !showInspectionLine || activeInspectionDepth === null) {
 			return null;
@@ -4832,9 +5968,31 @@
 		return lookupMudGasAtCursorDepth(
 			activeInspectionDepth,
 			mudGasAnalysis,
-			wellData.mudGasPeaks || [],
+			activeMudGasPeaks,
 			workbench.saturationParams.mudGasMinTotal ?? 0
 		);
+	});
+
+	let bulkVolCursorInfo = $derived.by(() => {
+		if (!bulkVolTrackVisible || !showInspectionLine || activeInspectionDepth === null) {
+			return null;
+		}
+		const vis = wellData.visibleIndices;
+		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		let bestVisIdx = -1;
+		let bestDist = Infinity;
+		for (let k = 0; k < vis.length && k < bulkVolumeAnalysis.n; k++) {
+			const d = deptArr[vis[k]];
+			if (typeof d === 'number' && Number.isFinite(d)) {
+				const dist = Math.abs(d - activeInspectionDepth);
+				if (dist < bestDist) {
+					bestDist = dist;
+					bestVisIdx = k;
+				}
+			}
+		}
+		if (bestVisIdx < 0 || bestDist > 1.5) return null;
+		return lookupBulkVolumeAtIndex(bulkVolumeAnalysis, bestVisIdx);
 	});
 
 	let inspectionPct = $derived(
@@ -4849,12 +6007,38 @@
 
 	let pointerMoveRaf = 0;
 	function handlePlotPointerMove(e: PointerEvent) {
+		if (!plotContainer) return;
+		if (workbench.coreTiePick.active && !pickDragState && !tieDragState) {
+			const rect = plotContainer.getBoundingClientRect();
+			const plotTop = rect.top + 6;
+			const plotHeight = Math.max(1, rect.height - 14);
+			const [maxD, minD] = yRange;
+			if (Number.isFinite(maxD) && Number.isFinite(minD) && maxD !== minD) {
+				const viewMin = Math.min(minD, maxD);
+				const viewMax = Math.max(minD, maxD);
+				const relY = Math.min(1, Math.max(0, (e.clientY - plotTop) / plotHeight));
+				const plotDepth = viewMin + relY * (viewMax - viewMin);
+				const mdDepth = Number(
+					(effectiveDepthIndex === 'TVDSS' ? tvdssToMd(plotDepth) : plotDepth).toFixed(3)
+				);
+				const snappedPlug =
+					workbench.coreTiePick.step === 'core'
+						? findNearestVisibleCorePlug(e.clientY, plotTop, plotHeight, viewMin, viewMax)
+						: null;
+				const pct = snappedPlug
+					? (depthToPercent(mdToPlotDepth(snappedPlug.displayedDepth)) ?? relY * 100)
+					: relY * 100;
+				pickHoverState = { plotDepth, mdDepth, pct, snappedPlug };
+				workbench.cursorDepth = mdDepth;
+			}
+			return;
+		}
 		if (
 			!showInspectionLine ||
 			isInspectionLocked ||
 			draggingMarker ||
 			selectingInterval ||
-			!plotContainer
+			tieDragState
 		)
 			return;
 		const rect = plotContainer.getBoundingClientRect();
@@ -4877,8 +6061,45 @@
 	$effect(() => {
 		if (!browser) return;
 		const handleKeyDown = (e: KeyboardEvent) => {
+			if (e.key === 'Escape' && workbench.coreTiePick.active) {
+				e.preventDefault();
+				workbench.cancelCoreTiePick();
+				return;
+			}
 			const target = e.target as HTMLElement | null;
 			if (target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName)) return;
+			if (
+				(e.ctrlKey || e.metaKey) &&
+				e.key.toLowerCase() === 'z' &&
+				(workbench.singleWellStep === 'scal' ||
+					workbench.coreTiePick.active ||
+					wellData.coreShiftDirty)
+			) {
+				if (e.shiftKey && wellData.canRedoCoreShift) {
+					e.preventDefault();
+					wellData.redoCoreDepthShift();
+					return;
+				}
+				if (!e.shiftKey && wellData.canUndoCoreShift) {
+					e.preventDefault();
+					wellData.undoCoreDepthShift();
+					return;
+				}
+			}
+			if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
+				if (zoomHistory.back.length > 0) {
+					e.preventDefault();
+					zoomBack();
+				}
+				return;
+			}
+			if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight') {
+				if (zoomHistory.forward.length > 0) {
+					e.preventDefault();
+					zoomForward();
+				}
+				return;
+			}
 			if (e.key === 'i' || e.key === 'I' || e.key === 'c' || e.key === 'C') {
 				showInspectionLine = !showInspectionLine;
 				if (!showInspectionLine) unlockInspection();
@@ -4897,6 +6118,10 @@
 
 	onDestroy(() => {
 		cancelAnimationFrame(pointerMoveRaf);
+		if (arrivalTimer) {
+			clearTimeout(arrivalTimer);
+			arrivalTimer = null;
+		}
 		if (PlotlyLib && plotContainer) {
 			PlotlyLib.purge(plotContainer);
 		}
@@ -4909,52 +6134,19 @@
 		class="flex h-7 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-[11px]"
 	>
 		<div class="flex items-center gap-2 overflow-hidden">
-			{#if workbench.scope === 'multi-well'}
-				<div
-					class="flex h-5.5 shrink-0 items-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[10px]"
+			{#if workbench.scope === 'multi-well' && !workbench.expandedSectionWell}
+				<button
+					type="button"
+					onclick={() => workbench.collapseExpandedSectionWell()}
+					class="h-5 shrink-0 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-50"
 				>
-					<button
-						type="button"
-						onclick={() => (workbench.centerPaneMultiWellView = 'logs')}
-						class="h-4.5 rounded-xs px-1.5 font-medium transition-colors {workbench.centerPaneMultiWellView ===
-						'logs'
-							? 'bg-[var(--accent-primary)] font-semibold text-white'
-							: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
-					>
-						Single-Well Logs
-					</button>
-					<button
-						type="button"
-						disabled={projectData.activeWells.length > 0 &&
-							projectData.wellsWithTvd.length === 0}
-						title={projectData.activeWells.length > 0 &&
-						projectData.wellsWithTvd.length === 0
-							? 'Disabled: No selected wells have TVD curve or directional survey (TVD is never assumed equal to MD)'
-							: 'Switch to Multi-Well TVD Stick Plot'}
-						onclick={() => {
-							if (projectData.wellsWithTvd.length > 0) {
-								workbench.centerPaneMultiWellView = 'stick-plot';
-							}
-						}}
-						class="h-4.5 rounded-xs px-1.5 font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 {workbench.centerPaneMultiWellView ===
-						'stick-plot'
-							? 'bg-[var(--accent-primary)] font-semibold text-white'
-							: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
-					>
-						Multi-Well Stick Plot
-					</button>
-				</div>
-
-				<style>
-					.inspection-box :global(.text-slate-400) {
-						color: #475569;
-					}
-				</style>
+					← Multi-Well Section
+				</button>
 			{/if}
-			<span class="font-semibold text-[var(--text-primary)]">
+			<span class="min-w-0 truncate font-semibold text-[var(--text-primary)]">
 				{workbench.wellId ?? 'No Well Selected'}
 			</span>
-			<span class="mono-num text-[var(--text-muted)]">
+			<span class="mono-num shrink-0 text-[var(--text-muted)]">
 				[{formatLogDepth(Math.min(yRange[0], yRange[1]))} – {formatLogDepth(
 					Math.max(yRange[0], yRange[1])
 				)}
@@ -4962,14 +6154,15 @@
 			</span>
 		</div>
 
-		<div class="flex shrink-0 items-center gap-2">
+		<div class="flex shrink-0 items-center gap-1.5">
 			<label
 				class="flex items-center gap-1 text-[10px] text-[var(--text-secondary)]"
 				title="Select primary vertical depth index: MD (Measured Depth) or TVDSS (True Vertical Depth Sub-Sea)"
 			>
-				Index
+				<span class="hidden xl:inline">Index</span>
 				<select
 					bind:value={depthIndex}
+					aria-label="Depth Index"
 					class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px] font-medium"
 				>
 					<option value="MD">MD</option>
@@ -4978,198 +6171,28 @@
 					>
 				</select>
 			</label>
-			{#if hasTvdss}
-				<label
-					class="flex cursor-pointer items-center gap-1 rounded-xs border border-sky-200 bg-sky-50/70 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-900"
-					title="Show dual depth tracks (MD and TVDSS side-by-side)"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showTvdssTrack}
-						class="h-3 w-3 rounded-xs border-sky-300 text-sky-700 focus:ring-0"
-					/>
-					<span>Dual Depth</span>
-				</label>
-			{/if}
-			{#if mobilityData.points.length > 0 || mobilityData.outsideRange > 0}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide formation pressure test mobility on Track 6"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showMobility}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-pink-600 focus:ring-0"
-					/>
-					<span class="font-medium text-pink-700">FPT mobility</span>
-				</label>
-				{#if showMobility && mobilityData.outsideRange > 0}
-					<span
-						class="text-[10px] font-medium text-pink-700"
-						title="Positive mobility values outside 0.01–10,000 mD/cP in the active depth filter are not shown."
-						>{mobilityData.outsideRange} mobility off-scale</span
-					>
-				{/if}
-			{/if}
-			{#if workbench.tsParams.enabled && hasTsComputed}
-				<label
-					class="flex cursor-pointer items-center gap-1 rounded-xs border border-teal-200 bg-teal-50/70 px-1.5 py-0.5 text-[10.5px] font-medium text-teal-900"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showTsOverlay}
-						class="h-3 w-3 rounded-xs border-teal-300 text-teal-700 focus:ring-0"
-					/>
-					<span>TS Overlay</span>
-				</label>
-			{/if}
-			{#if hasEnhancedLogs}
-				<label
-					class="flex cursor-pointer items-center gap-1 rounded-xs border border-indigo-200 bg-indigo-50/70 px-1.5 py-0.5 text-[10.5px] font-medium text-indigo-900"
-					title="Show or hide the resolution-enhanced GR, NPHI, and RHOB overlays"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showEnhancedOverlay}
-						class="h-3 w-3 rounded-xs border-indigo-300 text-indigo-700 focus:ring-0"
-					/>
-					<span>Enhanced Logs</span>
-				</label>
-			{/if}
-			{#if hasDtc}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showDtc}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-emerald-600 focus:ring-0"
-					/>
-					<span style="color: {PETRO_COLORS.dt}" class="font-medium">DTC</span>
-				</label>
-			{/if}
-			{#if hasEnvCorrections}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide environmental-correction overlays on GR, resistivity, neutron, and density tracks"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showEnvCorrections}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-amber-600 focus:ring-0"
-					/>
-					<span class="font-medium text-amber-700">Env Corr</span>
-				</label>
-			{/if}
-			{#if hasSpectralGr}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Toggle Spectral GR (POTA, THOR, URAN) on Track 1"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showSpectralGr}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-pink-600 focus:ring-0"
-					/>
-					<span style="color: {PETRO_COLORS.pota}" class="font-medium">SGR</span>
-				</label>
-			{/if}
-			{#if hasSp}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Toggle Spontaneous Potential (SP) on Track 1"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showSp}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-violet-600 focus:ring-0"
-					/>
-					<span style="color: {PETRO_COLORS.sp}" class="font-medium">SP</span>
-				</label>
-			{/if}
-			{#if hasTocCurves}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Toggle Total Organic Carbon (TOC) and Passey R_poro overlays on Track 4 (kerogen) and Track 2"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showToc}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-emerald-600 focus:ring-0"
-					/>
-					<span class="font-medium text-emerald-700 dark:text-emerald-400">TOC</span>
-				</label>
-			{/if}
-			{#if hasFluidToggle}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Checked: solid lithology (1 − PHIT) + pore space / fluids = 1 v/v. Unchecked: lithology matrix only (0–1 v/v)."
-				>
-					<input
-						type="checkbox"
-						bind:checked={showFluidInPore}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-sky-600 focus:ring-0"
-					/>
-					<span class="font-medium text-sky-700 dark:text-sky-400">Fluid</span>
-				</label>
-			{/if}
-			{#if projectHasAnyFpt}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide Formation Pressure Test (FPT) track next to Permeability/Mobility"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showFptTrack}
-						onchange={() => {
-							if (showFptTrack && wellData.pressureTests.length === 0) {
-								fptOverlayScope = 'field';
-							}
-						}}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-blue-600 focus:ring-0"
-					/>
-					<span class="font-medium text-blue-700 dark:text-blue-400">FPT</span>
-				</label>
-			{/if}
-			{#if fptTrackVisible}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show full-width FPT contact lines (GOC / OWC / GWC) and P10–P90 bands across all tracks"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showFptContacts}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-sky-600 focus:ring-0"
-					/>
-					<span class="font-medium text-sky-700 dark:text-sky-400">FPT Contacts</span>
-				</label>
-			{/if}
-			{#if hasAnyMudGas}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide Mud Gas (Haworth 1985) fluid-type track beside Saturation"
-				>
-					<input
-						type="checkbox"
-						bind:checked={showMudGasTrack}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-orange-600 focus:ring-0"
-					/>
-					<span class="font-medium text-orange-700 dark:text-orange-400">Mud Gas</span>
-				</label>
-			{/if}
-			{#if wellData.contacts.length > 0}
-				<label
-					class="flex cursor-pointer items-center gap-1 text-[11px] text-[var(--text-secondary)]"
-					title="Show or hide fluid contact marker lines across well plot tracks"
-				>
-					<input
-						type="checkbox"
-						bind:checked={workbench.logShowContacts}
-						class="h-3 w-3 rounded-xs border-[var(--border-hairline)] text-rose-600 focus:ring-0"
-					/>
-					<span class="font-medium text-rose-600 dark:text-rose-400">Contacts</span>
-				</label>
-			{/if}
+
+			<WellPlotLayersPanel
+				available={layerAvailable}
+				values={layerValues}
+				pinned={pinnedLayers}
+				scope={workbench.scope}
+				singleWellStep={workbench.singleWellStep}
+				multiWellStep={workbench.multiWellStep}
+				{contextLayerIds}
+				{fptOverlayScope}
+				{otherWellsHaveFpt}
+				mobilityOffScaleCount={mobilityData.outsideRange}
+				ontoggle={togglePlotLayer}
+				ontogglepin={handleTogglePin}
+				onclearpins={handleClearPins}
+				onapplypreset={applyLayerPreset}
+				onresetall={resetAllLayers}
+				onsetfptscope={handleSetFptScope}
+			/>
+
+			<span class="h-3.5 w-px bg-[var(--border-hairline)]" aria-hidden="true"></span>
+
 			<button
 				type="button"
 				title="Toggle horizontal cursor inspection line across all tracks (Shortcut: 'I' or 'C')"
@@ -5179,10 +6202,10 @@
 				}}
 				class="flex h-5 items-center gap-1 rounded-sm border px-1.5 text-[10px] font-semibold transition-colors {showInspectionLine
 					? 'border-indigo-600 bg-indigo-50 text-indigo-700 dark:border-indigo-500 dark:bg-indigo-950/60 dark:text-indigo-300'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800'}"
 			>
 				<svg
-					class="h-3 w-3"
+					class="h-3 w-3 shrink-0"
 					viewBox="0 0 24 24"
 					fill="none"
 					stroke="currentColor"
@@ -5191,7 +6214,7 @@
 					<path d="M4 12h16" stroke-width="2.5" />
 					<path d="M12 4v16" stroke-dasharray="2 2" stroke-width="1.5" />
 				</svg>
-				<span>{showInspectionLine ? 'Inspection ON' : 'Inspection'}</span>
+				<span>{showInspectionLine ? 'Inspect ON' : 'Inspect'}</span>
 			</button>
 			{#if showInspectionLine}
 				<button
@@ -5200,9 +6223,9 @@
 					onclick={toggleInspectionLock}
 					class="flex h-5 items-center gap-1 rounded-sm border px-1.5 text-[10px] font-semibold transition-colors {isInspectionLocked
 						? 'border-amber-500 bg-amber-50 text-amber-800 shadow-2xs dark:border-amber-600 dark:bg-amber-950/60 dark:text-amber-200'
-						: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+						: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800'}"
 				>
-					<span>{isInspectionLocked ? '🔒 Locked' : '🔓 Lock (Space)'}</span>
+					<span>{isInspectionLocked ? '🔒 Locked' : '🔓 Lock'}</span>
 				</button>
 			{/if}
 			<button
@@ -5211,9 +6234,9 @@
 				onclick={() => (intervalSelectMode = !intervalSelectMode)}
 				class="h-5 rounded-sm border px-1.5 text-[10px] font-semibold transition-colors {intervalSelectMode
 					? 'border-blue-600 bg-blue-600 text-white'
-					: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+					: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800'}"
 			>
-				{intervalSelectMode ? 'Selecting Interval (Drag)' : 'Select Interval'}
+				{intervalSelectMode ? 'Selecting (Drag)' : 'Interval'}
 			</button>
 			<WellPlotExportPanel
 				unit={depthDisplay.unit}
@@ -5221,21 +6244,50 @@
 				currentRange={exportCurrentRange}
 				fullRange={exportFullRange}
 				fitPlotHeightPx={exportFitPlotHeight}
+				exportWidthPx={recommendedExportWidth}
 				disabled={!plotReady || wellData.isLoading}
 				busy={exportBusy}
 				error={exportError}
 				onexport={runWellPlotExport}
 			/>
-			<button
-				type="button"
-				onclick={resetZoom}
-				class="h-5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10px] font-medium text-[var(--text-secondary)] hover:bg-slate-100"
-			>
-				Reset Depth Zoom
-			</button>
+			<div class="flex items-center gap-0.5">
+				<button
+					type="button"
+					onclick={zoomBack}
+					disabled={zoomHistory.back.length === 0}
+					title="Previous depth view (Alt+←)"
+					aria-label="Previous depth view"
+					class="flex h-5 w-5 items-center justify-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-slate-800"
+				>
+					<ArrowLeft class="h-3 w-3" />
+				</button>
+				{#if zoomHistory.forward.length > 0}
+					<button
+						type="button"
+						onclick={zoomForward}
+						title="Next depth view (Alt+→)"
+						aria-label="Next depth view"
+						class="flex h-5 w-5 items-center justify-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800"
+					>
+						<ArrowRight class="h-3 w-3" />
+					</button>
+				{/if}
+				<button
+					type="button"
+					onclick={resetZoom}
+					title="Reset Depth Zoom (full well)"
+					aria-label="Reset Depth Zoom"
+					class="flex h-5 w-5 items-center justify-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800"
+				>
+					<RotateCcw class="h-3 w-3" />
+				</button>
+			</div>
 		</div>
 	</div>
 
+	<!-- Synchronized horizontal-scroll wrapper so 9–11 tracks keep legible headers on narrow panes -->
+	<div class="flex min-h-0 flex-1 flex-col overflow-x-auto overflow-y-hidden">
+		<div style="min-width: {minCanvasWidthPx}px;" class="flex min-h-0 flex-1 flex-col">
 	<!-- Vertically Stacked Petrophysical Track Scale Headers (aligned with Plotly track domains) -->
 	<div
 		bind:this={headerEl}
@@ -5439,7 +6491,7 @@
 					</div>
 				{/if}
 
-				{#if tsOverlayActive && wellData.curves['RT_MOD']}
+				{#if tsOverlayActive && hasRtMod}
 					{@const dimmedResList = [hasRm && 'RM', hasRs && 'RS', hasRxo && 'RXO'].filter(Boolean)}
 					<!-- Hagiwara Modeled Resistivity: RT_MOD (dashed purple) -->
 					<div class="flex flex-col">
@@ -5562,7 +6614,7 @@
 						{/each}
 					</div>
 
-					{#if showToc && wellData.curves['DELTA_LOG_R']?.some((v) => v !== null)}
+					{#if showToc && hasDeltaLogR}
 						<div class="flex flex-col">
 							<div
 								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-sky-700"
@@ -5652,6 +6704,29 @@
 						<div
 							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed"
 							style="border-color: {PETRO_COLORS.nphi}"
+						></div>
+					</div>
+				{/if}
+
+				{#if hasNphiNeuCorr}
+					<!-- Row 2a: Badhole-reconstructed NPHI_NEU_CORR (dashed sky-blue) & optional NPHI_SYN QC curve -->
+					<div
+						class="flex flex-col"
+						title={hasNphiSyn
+							? 'NPHI_NEU_CORR (dashed sky-blue): badhole-reconstructed neutron · NPHI_SYN (dotted sky-blue): continuous synthetic QC curve'
+							: 'NPHI_NEU_CORR (dashed sky-blue): badhole-reconstructed neutron'}
+					>
+						<div
+							class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-[#0284C7]"
+						>
+							<span>0.45</span>
+							<span class="font-sans text-[7.5px] font-bold">
+								{hasNphiSyn ? '◄ NPHI_NEU_CORR / SYN' : '◄ NPHI_NEU_CORR'}
+							</span>
+							<span>-0.15</span>
+						</div>
+						<div
+							class="mt-[1px] h-0 w-full border-t-[1.5px] border-dashed border-[#0284C7]"
 						></div>
 					</div>
 				{/if}
@@ -5797,7 +6872,7 @@
 							<div class="mt-0.5 h-[1.5px] w-full bg-slate-400"></div>
 						{/if}
 					</div>
-					{#if showToc && wellData.curves['TOC']?.some((v) => v !== null)}
+					{#if showToc && hasToc}
 						<div class="flex flex-col">
 							<div
 								class="mono-num flex items-center justify-between text-[8px] leading-none font-semibold whitespace-nowrap text-emerald-700"
@@ -5815,7 +6890,7 @@
 						class="mt-0.5 flex flex-wrap items-center justify-center gap-1"
 						title="Bulk rock view: matrix (1 − PHIT) + pore fluids (VOIL / VGAS / VWATER) = 1 v/v."
 					>
-						{#each [{ key: 'VOIL', label: 'OIL', color: PETRO_COLORS.oil, show: wellData.curves['VOIL']?.some((v) => v !== null) }, { key: 'VGAS', label: 'GAS', color: PETRO_COLORS.gas, show: wellData.curves['VGAS']?.some((v) => v !== null) }, { key: 'SW', label: 'WATER', color: PETRO_COLORS.water, show: hasFluidCurves }] as fluid (fluid.key)}
+						{#each [{ key: 'VOIL', label: 'OIL', color: PETRO_COLORS.oil, show: hasVoil }, { key: 'VGAS', label: 'GAS', color: PETRO_COLORS.gas, show: hasVgas }, { key: 'SW', label: 'WATER', color: PETRO_COLORS.water, show: hasFluidCurves }] as fluid (fluid.key)}
 							{#if fluid.show}
 								<span
 									class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[7px] leading-tight font-semibold text-slate-700 shadow-2xs"
@@ -6084,8 +7159,17 @@
 						{activeRockTypeInfo.indicatorLabel}{activeRockTypeInfo.hasMl ? ' · ML' : ''}
 					</span>
 				</div>
-				{#if activeRockTypeInfo.uniqueFlags.length > 0}
+				{#if activeRockTypeInfo.uniqueFlags.length > 0 || activeRockTypeInfo.hasZero}
 					<div class="flex flex-wrap items-center justify-center gap-0.5 px-0.5">
+						{#if activeRockTypeInfo.hasZero}
+							<span
+								class="mono-num rounded-2xs inline-flex h-3 min-w-[12px] items-center justify-center px-0.5 text-[7px] font-bold text-white shadow-2xs"
+								style="background-color: {getRockTypeColor(0)}"
+								title="DRT 0 (Non-Reservoir)"
+							>
+								0
+							</span>
+						{/if}
 						{#each activeRockTypeInfo.uniqueFlags.slice(0, 6) as rf (rf)}
 							<span
 								class="mono-num rounded-2xs inline-flex h-3 min-w-[12px] items-center justify-center px-0.5 text-[7px] font-bold text-white shadow-2xs"
@@ -6097,6 +7181,9 @@
 						{/each}
 					</div>
 					<div class="flex h-0.5 w-full overflow-hidden rounded-full">
+						{#if activeRockTypeInfo.hasZero}
+							<div class="h-full flex-1" style="background: {getRockTypeColor(0)}"></div>
+						{/if}
 						{#each activeRockTypeInfo.uniqueFlags as rf (rf)}
 							<div
 								class="h-full flex-1"
@@ -6123,29 +7210,35 @@
 						<span>1.0</span>
 						<span class="inline-flex items-center gap-1 font-sans text-[8px] font-bold">
 							<span style="color: {PETRO_COLORS.water}">◄ {activeModelSat.sw}</span>
-							{#if !wellData.curves[activeModelSat.sw]?.some((v) => Number.isFinite(v))}
+							{#if !hasActiveModelSw}
 								<span
 									class="text-[#B45309] font-semibold"
 									title="The active model curve ({activeModelSat.sw}) is not available. Re-run Saturation."
 									>· missing</span
 								>
 							{/if}
-							{#if wellData.curves['SWIRR']}
+							{#if hasSwirr}
 								<span class="text-[#D97706] font-semibold" title="Irreducible Water Saturation (dotted orange)">· SWIRR</span>
 							{/if}
-							{#if wellData.curves['SHF'] || wellData.curves['SW_SHF']}
+							{#if hasShf}
 								<span class="text-[#DC2626] font-semibold" title="Saturation Height Model (dashed red)">· SHF</span>
+							{/if}
+							{#if showSxo && hasSxoCurve}
+								<span class="text-[#7C3AED] font-semibold" title="Flushed-Zone Water Saturation ({activeSxoMnem}, dashed purple)">· Sxo</span>
 							{/if}
 						</span>
 						<span>0.0</span>
 					</div>
 					<div class="mt-0.5 flex w-full items-center gap-0.5">
 						<div class="h-[1.5px] flex-1" style="background: {PETRO_COLORS.water}" title="{activeModelSat.sw} (solid blue)"></div>
-						{#if wellData.curves['SWIRR']}
+						{#if hasSwirr}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dotted border-[#D97706]" title="SWIRR (dotted orange)"></div>
 						{/if}
-						{#if wellData.curves['SHF'] || wellData.curves['SW_SHF']}
+						{#if hasShf}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dashed border-[#DC2626]" title="SHF (dashed red)"></div>
+						{/if}
+						{#if showSxo && hasSxoCurve}
+							<div class="h-0 flex-1 border-t-[1.5px] border-dashed border-[#7C3AED]" title="{activeSxoMnem} (dashed purple)"></div>
 						{/if}
 					</div>
 				</div>
@@ -6298,6 +7391,138 @@
 					{/if}
 				</div>
 			{/if}
+
+			<!-- Last Track: Bulk Volumes (Bound Water, Effective Water, Residual HC, Movable HC; 0 -> scaleMax v/v) -->
+			{#if bulkVolTrackVisible && trackLayout.bulkVol}
+				<div
+					style="left: {trackLayout.bulkVol.left}%; width: {trackLayout.bulkVol.width}%;"
+					class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-r border-slate-200/70 bg-emerald-50/15 px-1 py-0.5"
+				>
+					<!-- Top row: 0 -> Scale & clickable preset (0.3 / 0.5 / 1.0 v/v) -->
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between gap-0.5 text-[8px] leading-none font-semibold whitespace-nowrap text-slate-700"
+						>
+							<span>0</span>
+							<button
+								type="button"
+								onclick={() => (workbench.crossplotTemplateOverride = 'bulk-vol-qc')}
+								class="truncate font-sans text-[8px] font-bold text-slate-800 hover:text-emerald-700 hover:underline"
+								title="Bulk Volumes (v/v) — click to open right-pane Buckles & Flushed-Zone Mobility QC"
+							>
+								BULK VOL ►
+							</button>
+							<button
+								type="button"
+								onclick={cycleBulkVolScale}
+								class="rounded-2xs border border-emerald-300/90 bg-white/95 px-1 py-0 text-[7.5px] font-bold text-emerald-800 hover:bg-emerald-50"
+								title="Click to cycle Bulk Volumes scale (0.3 / 0.5 / 1.0 v/v)"
+							>
+								{bulkVolScaleMax.toFixed(1)}
+							</button>
+						</div>
+						<div class="mt-0.5 flex w-full items-center gap-0.5">
+							<div
+								class="h-[1.5px] flex-1"
+								style="background: {BULK_VOL_COLORS.phitStroke}"
+								title="PHIT outer envelope (solid dark)"
+							></div>
+							<div
+								class="h-[1.5px] flex-1"
+								style="background: {BULK_VOL_COLORS.bvwStroke}"
+								title="BVW water/HC boundary (solid blue)"
+							></div>
+							{#if bulkVolumeAnalysis.provenance !== 'obm'}
+								<div
+									class="h-0 flex-1 border-t-[1.5px] border-dashed"
+									style="border-color: {BULK_VOL_COLORS.bvwXoStroke}"
+									title="Residual / Movable HC boundary (dashed)"
+								></div>
+							{/if}
+						</div>
+					</div>
+
+					<!-- Middle row: Compact bulk-fluid legend chips -->
+					<div class="flex flex-wrap items-center justify-center gap-0.5">
+						<span
+							class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
+							title="Clay-Bound Water (CBW = PHIT − PHIE)"
+						>
+							<span
+								class="rounded-2xs inline-block h-1.5 w-1.5"
+								style="background: {BULK_VOL_COLORS.cbwHex}"
+							></span>
+							<span>CBW</span>
+						</span>
+						<span
+							class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
+							title="Effective Water (BVWE = PHIE × SWE)"
+						>
+							<span
+								class="rounded-2xs inline-block h-1.5 w-1.5"
+								style="background: {BULK_VOL_COLORS.bvweHex}"
+							></span>
+							<span>Eff W</span>
+						</span>
+						{#if bulkVolumeAnalysis.provenance === 'obm'}
+							<span
+								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
+								title="Total Hydrocarbon (OBM/SBM collapses Residual & Movable HC into BVHC, phase-colored: green Oil, red Gas)"
+							>
+								<span class="inline-flex overflow-hidden rounded-2xs">
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.oil}"></span>
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.gas}"></span>
+								</span>
+								<span>Tot HC</span>
+							</span>
+						{:else}
+							<span
+								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
+								title="Residual Hydrocarbon (dark green Oil / dark red Gas / dark amber Unconfirmed)"
+							>
+								<span class="inline-flex overflow-hidden rounded-2xs">
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.resHex.oil}"></span>
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.resHex.gas}"></span>
+								</span>
+								<span>Res</span>
+							</span>
+							<span
+								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
+								title="Movable Hydrocarbon (bright green Oil / bright red Gas / amber Unconfirmed)"
+							>
+								<span class="inline-flex overflow-hidden rounded-2xs">
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.oil}"></span>
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.gas}"></span>
+								</span>
+								<span>Mov</span>
+							</span>
+						{/if}
+					</div>
+
+					<!-- Bottom row: Unit + SWIRR indicator + Sxo provenance badge -->
+					<div
+						class="flex items-center justify-between border-t border-slate-200/70 pt-0.5 text-[6.5px] leading-none text-slate-600"
+					>
+						<span class="mono-num">
+							v/v{#if bulkVolumeAnalysis.hasSwirr}<span
+									class="ml-1 font-semibold text-amber-700"
+									title="Dotted amber line: Capillary-bound water (BVW_IRR)"
+									>· Irr</span
+								>{/if}
+						</span>
+						<span
+							class="rounded-2xs px-1 py-0 font-bold {bulkVolumeAnalysis.provenance === 'rxo'
+								? 'bg-emerald-100 text-emerald-800'
+								: bulkVolumeAnalysis.provenance === 'obm'
+									? 'bg-amber-100 text-amber-900'
+									: 'bg-slate-200/90 text-slate-700'}"
+							title={bulkVolumeAnalysis.provenanceTitle}
+						>
+							{bulkVolumeAnalysis.provenanceLabel}
+						</span>
+					</div>
+				</div>
+			{/if}
 		</div>
 	</div>
 
@@ -6307,8 +7532,12 @@
 		onpointerdowncapture={handlePlotPointerDownCapture}
 		onpointermove={handlePlotPointerMove}
 		onpointerenter={() => (isPointerOverPlot = true)}
-		onpointerleave={() => (isPointerOverPlot = false)}
-		class="relative min-h-0 flex-1 overflow-hidden {intervalSelectMode
+		onpointerleave={() => {
+			isPointerOverPlot = false;
+			pickHoverState = null;
+		}}
+		class="relative min-h-0 flex-1 overflow-hidden {intervalSelectMode ||
+		workbench.coreTiePick.active
 			? 'cursor-crosshair'
 			: ''}"
 	>
@@ -6527,6 +7756,92 @@
 				{/if}
 			{/each}
 
+			<!-- Passive indicator for selected table row (never moves the viewport unless clicked when off-screen) -->
+			{#if focusedTableOverlay}
+				{#if focusedTableOverlay.status === 'in-view'}
+					{#if focusedTableOverlay.kind === 'interval'}
+						{@const selBox = intervalToOverlayBox(
+							focusedTableOverlay.top,
+							focusedTableOverlay.bottom
+						)}
+						{#if selBox !== null}
+							<div
+								style="top: {selBox.topPct}%; height: {selBox.heightPct}%; min-height: 3px;"
+								class="pointer-events-none absolute right-0 left-0 z-15 border-y border-dashed border-sky-500/75 bg-sky-400/10"
+							></div>
+						{/if}
+					{:else}
+						{@const selPct = depthToPercent(focusedTableOverlay.depth)}
+						{#if selPct !== null}
+							<div
+								style="top: {selPct}%;"
+								class="pointer-events-none absolute right-0 left-0 z-15 -translate-y-1/2 border-t border-dashed border-sky-500/75"
+							></div>
+						{/if}
+					{/if}
+				{:else}
+					<button
+						type="button"
+						onclick={panToFocusedTableTarget}
+						title="Selected table row is outside the current depth window. Click to navigate."
+						class="mono-num pointer-events-auto absolute left-2 z-25 flex cursor-pointer items-center gap-1 rounded-full border border-sky-400/80 bg-sky-50/95 px-2 py-0.5 text-[9.5px] font-semibold text-sky-900 shadow-xs backdrop-blur-xs transition-colors hover:bg-sky-100 {focusedTableOverlay.status ===
+						'above'
+							? 'top-1.5'
+							: 'bottom-1.5'}"
+					>
+						<span>{focusedTableOverlay.status === 'above' ? '↑' : '↓'}</span>
+						<span>
+							{focusedTableOverlay.label ? `${focusedTableOverlay.label} · ` : 'Selected: '}
+							{focusedTableOverlay.kind === 'interval'
+								? `${formatLogDepth(focusedTableOverlay.top)}–${formatLogDepth(focusedTableOverlay.bottom)}`
+								: formatLogDepth(focusedTableOverlay.depth)}
+						</span>
+					</button>
+				{/if}
+			{/if}
+
+			<!-- Brief arrival beacon triggered by explicit Locate / Pan / Zoom navigation -->
+			{#if arrivalHighlight}
+				{#key arrivalHighlight.seq}
+					{#if arrivalHighlight.kind === 'interval'}
+						{@const arrBox = intervalToOverlayBox(
+							arrivalHighlight.top,
+							arrivalHighlight.bottom
+						)}
+						{#if arrBox !== null}
+							<div
+								style="top: {arrBox.topPct}%; height: {arrBox.heightPct}%; min-height: 4px;"
+								class="qpp-arrival-beacon pointer-events-none absolute right-0 left-0 z-20 border-y-2 border-amber-500 bg-amber-400/20 shadow-[0_0_12px_rgba(245,158,11,0.35)]"
+							>
+								<span
+									class="mono-num absolute top-0.5 left-1.5 rounded-xs border border-amber-400 bg-amber-950/90 px-1.5 py-0.2 text-[9px] font-semibold text-amber-50 shadow-xs"
+								>
+									⌖ {arrivalHighlight.label ? `${arrivalHighlight.label} · ` : ''}{formatLogDepth(
+										arrivalHighlight.top
+									)}–{formatLogDepth(arrivalHighlight.bottom)}
+								</span>
+							</div>
+						{/if}
+					{:else}
+						{@const arrPct = depthToPercent(arrivalHighlight.depth)}
+						{#if arrPct !== null}
+							<div
+								style="top: {arrPct}%;"
+								class="qpp-arrival-beacon pointer-events-none absolute right-0 left-0 z-20 -translate-y-1/2 border-t-2 border-amber-500 shadow-[0_0_10px_rgba(245,158,11,0.65)]"
+							>
+								<span
+									class="mono-num absolute -top-3.5 left-1.5 rounded-xs border border-amber-400 bg-amber-950/90 px-1.5 py-0.2 text-[9px] font-semibold text-amber-50 shadow-xs"
+								>
+									◎ {arrivalHighlight.label ? `${arrivalHighlight.label} · ` : ''}{formatLogDepth(
+										arrivalHighlight.depth
+									)}
+								</span>
+							</div>
+						{/if}
+					{/if}
+				{/key}
+			{/if}
+
 			{#if selectingInterval}
 				{@const liveBox = intervalToOverlayBox(
 					selectingInterval.startDepth,
@@ -6605,8 +7920,272 @@
 				{/each}
 			{/if}
 
+			{#if showCoreTieOverlay}
+				{@const tieAnchorLeftPct = Math.min(
+					92,
+					Math.max(5, trackLayout.porosity.left + trackLayout.porosity.width)
+				)}
+				<!-- Core Depth-Matching Tie-Point Vectors & Draggable Handles -->
+				<svg
+					viewBox="0 0 100 100"
+					preserveAspectRatio="none"
+					class="pointer-events-none absolute inset-0 z-15 h-full w-full overflow-visible"
+				>
+					{#each wellData.coreTiePoints as tp, tIdx (`tie_vec_${tIdx}`)}
+						{@const activeLogMd =
+							tieDragState && tieDragState.idx === tIdx
+								? tieDragState.depthMd
+								: tp.logDepth}
+						{@const rawPct = depthToUnclampedPercent(mdToPlotDepth(tp.coreDepth))}
+						{@const logPct = depthToUnclampedPercent(mdToPlotDepth(activeLogMd))}
+						{#if rawPct !== null && logPct !== null && !(Math.max(rawPct, logPct) < -5 || Math.min(rawPct, logPct) > 105)}
+							{@const sev = getTieSeverityForIndex(tIdx)}
+							{@const isHovered =
+								workbench.coreTiePick.hoveredIdx === tIdx ||
+								tieDragState?.idx === tIdx}
+							{@const strokeCol =
+								sev === 'bad'
+									? '#DC2626'
+									: sev === 'warn'
+										? '#D97706'
+										: '#2563EB'}
+							<line
+								x1={tieAnchorLeftPct}
+								y1={rawPct}
+								x2={tieAnchorLeftPct}
+								y2={logPct}
+								stroke={strokeCol}
+								stroke-width={isHovered ? '0.45' : '0.28'}
+								stroke-dasharray={isHovered ? 'none' : '0.9 0.5'}
+								opacity={isHovered ? '0.95' : '0.78'}
+							/>
+						{/if}
+					{/each}
+				</svg>
+
+				{#each wellData.coreTiePoints as tp, tIdx (`tie_handle_${tIdx}`)}
+					{@const activeLogMd =
+						tieDragState && tieDragState.idx === tIdx
+							? tieDragState.depthMd
+							: tp.logDepth}
+					{@const rawPlotD = mdToPlotDepth(tp.coreDepth)}
+					{@const logPlotD = mdToPlotDepth(activeLogMd)}
+					{@const rawPct = depthToPercent(rawPlotD)}
+					{@const logPct = depthToPercent(logPlotD)}
+					{@const sev = getTieSeverityForIndex(tIdx)}
+					{@const isHovered =
+						workbench.coreTiePick.hoveredIdx === tIdx || tieDragState?.idx === tIdx}
+					{@const shiftM = activeLogMd - tp.coreDepth}
+
+					{#if rawPct !== null}
+						<!-- Unshifted Raw Core Anchor Line -->
+						<div
+							style="top: {rawPct}%;"
+							class="pointer-events-none absolute right-0 left-0 z-15 -translate-y-1/2"
+						>
+							<div
+								class="w-full border-t border-dashed {isHovered
+									? 'border-amber-600/90'
+									: 'border-amber-500/45'}"
+							></div>
+							<span
+								style="left: {tieAnchorLeftPct}%;"
+								class="mono-num absolute -top-2 -translate-x-1/2 rounded-2xs border border-amber-300/90 bg-amber-50/90 px-1 text-[7.5px] font-semibold text-amber-900"
+							>
+								C#{tIdx + 1}
+							</span>
+						</div>
+					{/if}
+
+					{#if logPct !== null}
+						<!-- Draggable Target Log Anchor Handle -->
+						<!-- svelte-ignore a11y_no_static_element_interactions -->
+						<div
+							data-overlay-interactive="true"
+							onpointerdown={(e) => startTiePointDrag(e, tIdx)}
+							onpointerenter={() => workbench.setCoreTieHovered(tIdx)}
+							onpointerleave={() => {
+								if (workbench.coreTiePick.hoveredIdx === tIdx) {
+									workbench.setCoreTieHovered(null);
+								}
+							}}
+							style="top: {logPct}%;"
+							title="Drag vertically to adjust Tie #{tIdx + 1} target log depth (Core {formatLogDepth(
+								rawPlotD,
+								2
+							)} → Log {formatLogDepth(logPlotD, 2)}, Δ {formatDeltaDisplay(shiftM)})"
+							class="group pointer-events-auto absolute right-0 left-0 z-20 -translate-y-1/2 cursor-ns-resize py-1"
+						>
+							<div
+								class="w-full border-t-[1.5px] transition-colors {sev === 'bad'
+									? 'border-red-600/90'
+									: sev === 'warn'
+										? 'border-amber-600/90'
+										: 'border-blue-600/85'} {isHovered
+									? 'border-solid shadow-[0_0_6px_rgba(37,99,235,0.45)]'
+									: 'border-dashed group-hover:border-solid'}"
+							></div>
+							<div
+								style="left: {tieAnchorLeftPct}%;"
+								class="mono-num absolute -top-2.5 flex -translate-x-1/2 items-center gap-1 rounded-xs border px-1.5 py-0 text-[8.5px] font-bold shadow-xs transition-transform {sev ===
+								'bad'
+									? 'border-red-400 bg-red-50/95 text-red-900'
+									: sev === 'warn'
+										? 'border-amber-400 bg-amber-50/95 text-amber-950'
+										: isHovered
+											? 'scale-105 border-blue-600 bg-blue-600 text-white'
+											: 'border-blue-300 bg-blue-50/95 text-blue-900'}"
+							>
+								<span>T#{tIdx + 1}</span>
+								<span>{formatDeltaDisplay(shiftM)}</span>
+								<button
+									type="button"
+									data-overlay-interactive="true"
+									title="Remove Tie #{tIdx + 1}"
+									onclick={(ev) => {
+										ev.stopPropagation();
+										wellData.removeCoreTiePoint(tIdx);
+									}}
+									class="ml-0.5 rounded-2xs px-0.5 leading-none opacity-75 hover:bg-black/15 hover:opacity-100"
+								>
+									×
+								</button>
+							</div>
+						</div>
+					{/if}
+				{/each}
+			{/if}
+
+			{#if workbench.coreTiePick.active}
+				<!-- Active Pick-Mode Guide Banner -->
+				<div
+					data-overlay-interactive="true"
+					class="pointer-events-auto absolute top-1.5 left-1/2 z-35 flex -translate-x-1/2 items-center gap-2 rounded-xs border border-blue-400 bg-blue-950/92 px-2.5 py-1 text-[10px] font-medium text-white shadow-md backdrop-blur-xs"
+				>
+					<span class="inline-block h-2 w-2 animate-pulse rounded-full bg-amber-400"></span>
+					{#if workbench.coreTiePick.editingIdx !== null && workbench.coreTiePick.editingField !== null}
+						<span>
+							Re-pick <strong>Tie #{workbench.coreTiePick.editingIdx + 1}</strong>
+							{workbench.coreTiePick.editingField === 'coreDepth'
+								? 'Core Depth'
+								: 'Target Log Depth'} on plot
+						</span>
+					{:else if workbench.coreTiePick.step === 'log' && workbench.coreTiePick.pendingCoreRawDepth !== null}
+						<span>
+							Step 2/2: Click <strong>Target Log Depth</strong> for Core
+							<span class="mono-num font-bold text-amber-300"
+								>{formatLogDepth(
+									mdToPlotDepth(workbench.coreTiePick.pendingCoreRawDepth),
+									2
+								)}</span
+							>
+							{#if workbench.coreTiePick.pendingPlugLabel}
+								<span class="text-blue-200"
+									>({workbench.coreTiePick.pendingPlugLabel})</span
+								>
+							{/if}
+						</span>
+					{:else}
+						<span>
+							Step 1/2: Click a <strong>Core Plug / Feature</strong> (or press &amp; drag directly to target log depth)
+						</span>
+					{/if}
+					<button
+						type="button"
+						data-overlay-interactive="true"
+						onclick={() => workbench.cancelCoreTiePick()}
+						class="ml-1 rounded-2xs border border-white/25 bg-white/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-white hover:bg-white/20"
+					>
+						Done (Esc)
+					</button>
+				</div>
+
+				<!-- Live Rubber-Band (Step 2 Click->Click OR Press->Drag) -->
+				{#if pickDragState?.moved || (workbench.coreTiePick.step === 'log' && workbench.coreTiePick.pendingCoreRawDepth !== null)}
+					{@const anchorCoreRaw =
+						pickDragState?.coreRawDepth ?? workbench.coreTiePick.pendingCoreRawDepth!}
+					{@const anchorDispMd =
+						pickDragState?.coreDisplayDepth ??
+						workbench.coreTiePick.pendingCoreDisplayDepth ??
+						anchorCoreRaw}
+					{@const targetLogMd =
+						pickDragState?.currentLogMd ??
+						pickHoverState?.mdDepth ??
+						anchorDispMd}
+					{@const band = intervalToOverlayBox(
+						mdToPlotDepth(anchorDispMd),
+						mdToPlotDepth(targetLogMd)
+					)}
+					{@const anchorPct = depthToPercent(mdToPlotDepth(anchorDispMd))}
+					{@const targetPct = depthToPercent(mdToPlotDepth(targetLogMd))}
+					{@const liveShiftM = targetLogMd - anchorCoreRaw}
+					{#if band !== null}
+						<div
+							style="top: {band.topPct}%; height: {band.heightPct}%;"
+							class="pointer-events-none absolute right-0 left-0 z-25 bg-blue-500/16"
+						></div>
+					{/if}
+					{#if anchorPct !== null}
+						<div
+							style="top: {anchorPct}%;"
+							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 border-dashed border-amber-500"
+						>
+							<span
+								class="mono-num absolute -top-2.5 left-2 rounded-2xs border border-amber-300 bg-amber-950/90 px-1.5 py-0 text-[9px] font-semibold text-amber-200"
+							>
+								Core Raw: {formatLogDepth(mdToPlotDepth(anchorCoreRaw), 2)}
+							</span>
+						</div>
+					{/if}
+					{#if targetPct !== null}
+						<div
+							style="top: {targetPct}%;"
+							class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-2 border-blue-600"
+						>
+							<span
+								class="mono-num absolute -top-2.5 right-2 rounded-2xs border border-blue-300 bg-blue-950/92 px-1.5 py-0 text-[9px] font-bold text-white shadow-xs"
+							>
+								→ Log {formatLogDepth(mdToPlotDepth(targetLogMd), 2)} (Δ {formatDeltaDisplay(
+									liveShiftM
+								)})
+							</span>
+						</div>
+					{/if}
+				{:else if pickHoverState}
+					<!-- Step 1 Hover Crosshair + Core Plug Snap Indicator -->
+					<div
+						style="top: {pickHoverState.pct}%;"
+						class="pointer-events-none absolute right-0 left-0 z-25 -translate-y-1/2 border-t-[1.5px] {pickHoverState.snappedPlug
+							? 'border-amber-500 shadow-[0_0_6px_rgba(245,158,11,0.5)]'
+							: 'border-dashed border-amber-500/80'}"
+					>
+						<span
+							class="mono-num absolute -top-2.5 right-2 rounded-2xs border px-1.5 py-0 text-[9px] font-semibold shadow-xs {pickHoverState.snappedPlug
+								? 'border-amber-300 bg-amber-950/92 text-amber-200'
+								: 'border-slate-300 bg-slate-900/88 text-white'}"
+						>
+							{#if workbench.coreTiePick.editingField === 'logDepth'}
+								Target Log {formatLogDepth(pickHoverState.plotDepth, 2)}
+							{:else if pickHoverState.snappedPlug}
+								◎ Snap {pickHoverState.snappedPlug.label} · Raw {formatLogDepth(
+									mdToPlotDepth(pickHoverState.snappedPlug.rawDepth),
+									2
+								)}
+							{:else}
+								Core Raw {formatLogDepth(
+									mdToPlotDepth(
+										wellData.invertShiftedCoreDepth(pickHoverState.mdDepth)
+									),
+									2
+								)}
+							{/if}
+						</span>
+					</div>
+				{/if}
+			{/if}
+
 			<!-- Toggleable Horizontal Inspection Crosshair & Track-Respective Hover Value Boxes -->
-			{#if showInspectionLine && inspectionPct !== null}
+			{#if showInspectionLine && inspectionPct !== null && !workbench.coreTiePick.active}
 				{@const isAbove = inspectionPct > 20}
 				<!-- Horizontal line spanning all tracks -->
 				<div
@@ -6851,7 +8430,7 @@
 								<span class="text-[7px] text-slate-400">v/v</span></span
 							>
 						</div>
-						{#if workbench.lithoParams.enableHcCorrection && readout.RHOB_HC !== null && readout.RHOB_HC !== undefined}
+						{#if hcCorrectionActive && readout.RHOB_HC !== null && readout.RHOB_HC !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold text-red-700">RHOB_HC</span>
 								<span class="mono-num font-semibold"
@@ -6860,7 +8439,7 @@
 								>
 							</div>
 						{/if}
-						{#if workbench.lithoParams.enableHcCorrection && readout.NPHI_HC !== null && readout.NPHI_HC !== undefined}
+						{#if hcCorrectionActive && readout.NPHI_HC !== null && readout.NPHI_HC !== undefined}
 							<div class="flex items-center justify-between">
 								<span class="font-bold text-blue-700">NPHI_HC</span>
 								<span class="mono-num font-semibold"
@@ -6875,6 +8454,15 @@
 								<span class="mono-num font-semibold"
 									>{fmtNum(readout.RHOB_DEN_CORR, 3)}
 									<span class="text-[7px] text-slate-600">g/cc</span></span
+								>
+							</div>
+						{/if}
+						{#if readout.NPHI_NEU_CORR !== null && readout.NPHI_NEU_CORR !== undefined}
+							<div class="flex items-center justify-between">
+								<span class="font-bold text-sky-700">NPHI_NEU</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.NPHI_NEU_CORR, 3)}
+									<span class="text-[7px] text-slate-600">v/v</span></span
 								>
 							</div>
 						{/if}
@@ -7106,6 +8694,15 @@
 								>
 							</div>
 						{/if}
+						{#if logBlockingActive && readout.PHIT_BLK !== null && readout.PHIT_BLK !== undefined}
+							<div class="flex items-center justify-between text-slate-700">
+								<span class="font-bold">PHIT_BLK</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout.PHIT_BLK, 3)}
+									<span class="text-[7px]">v/v</span></span
+								>
+							</div>
+						{/if}
 						{#if (readout.CPORE ?? readout.CORE_PORO) !== null && (readout.CPORE ?? readout.CORE_PORO) !== undefined}
 							<div class="flex items-center justify-between text-cyan-700">
 								<span class="font-bold">CPORE</span>
@@ -7150,7 +8747,7 @@
 								>
 							</div>
 						{/if}
-						{#if readout.PERM_BLK !== null && readout.PERM_BLK !== undefined}
+						{#if logBlockingActive && readout.PERM_BLK !== null && readout.PERM_BLK !== undefined}
 							<div class="flex items-center justify-between text-slate-700">
 								<span class="font-bold">PERM_BLK</span>
 								<span class="mono-num font-semibold"
@@ -7231,15 +8828,15 @@
 							class="border-b border-slate-300 pb-0.5 text-[7.5px] font-bold text-slate-700"
 							>DRT</span
 						>
-						{#if (readout.ROCK_FLAG ?? readout.ROCK_FLAG_ML ?? readout.DRT) !== null && (readout.ROCK_FLAG ?? readout.ROCK_FLAG_ML ?? readout.DRT) !== undefined && Number(readout.ROCK_FLAG ?? readout.ROCK_FLAG_ML ?? readout.DRT) >= 1}
-							{@const rfVal = Math.round(
-								Number(readout.ROCK_FLAG ?? readout.ROCK_FLAG_ML ?? readout.DRT)
-							)}
+						{#if inspectionRockFlag !== null}
 							<span
 								class="mono-num rounded-2xs mt-0.5 px-1 py-0 text-[8px] font-bold text-white shadow-2xs"
-								style="background-color: {getRockTypeColor(rfVal)}"
+								style="background-color: {getRockTypeColor(inspectionRockFlag)}"
+								title={inspectionRockFlag === 0
+									? 'DRT 0 (Non-Reservoir)'
+									: `DRT ${inspectionRockFlag}`}
 							>
-								{rfVal}
+								{inspectionRockFlag === 0 ? '0 (NR)' : inspectionRockFlag}
 							</span>
 						{:else}
 							<span class="mt-0.5 text-[7.5px] text-slate-600">—</span>
@@ -7286,6 +8883,15 @@
 								<span class="text-[7px] text-slate-400">v/v</span></span
 							>
 						</div>
+						{#if logBlockingActive && readout[`${activeModelSat.sw}_BLK`] !== null && readout[`${activeModelSat.sw}_BLK`] !== undefined}
+							<div class="flex items-center justify-between text-slate-700">
+								<span class="font-bold">{activeModelSat.sw}_BLK</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout[`${activeModelSat.sw}_BLK`], 3)}
+									<span class="text-[7px]">v/v</span></span
+								>
+							</div>
+						{/if}
 						{#if (readout.SHF ?? readout.SW_SHF) !== null && (readout.SHF ?? readout.SW_SHF) !== undefined}
 							<div class="flex items-center justify-between text-red-700">
 								<span class="font-bold">SHF</span>
@@ -7299,6 +8905,14 @@
 								<span class="font-bold">SWIRR</span>
 								<span class="mono-num font-semibold"
 									>{fmtNum(readout.SWIRR, 3)}</span
+								>
+							</div>
+						{/if}
+						{#if showSxo && activeSxoMnem && !hasObmHoleSection && readout[activeSxoMnem] !== null && readout[activeSxoMnem] !== undefined}
+							<div class="flex items-center justify-between text-violet-700">
+								<span class="font-bold">{activeSxoMnem}</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout[activeSxoMnem], 3)}</span
 								>
 							</div>
 						{/if}
@@ -7429,8 +9043,106 @@
 							{/if}
 						</div>
 					{/if}
+
+					<!-- Last Track: Bulk Volumes Hover Readout -->
+					{#if bulkVolTrackVisible && trackLayout.bulkVol}
+						<div
+							style="left: {trackLayout.bulkVol.left}%; width: {trackLayout.bulkVol.width}%;"
+							class="absolute {isAbove
+								? 'bottom-0'
+								: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-emerald-300 bg-white/95 px-1.5 py-1 text-[7.5px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
+						>
+							<div
+								class="flex items-center justify-between border-b border-emerald-200 pb-0.5 font-bold text-emerald-900"
+							>
+								<span>BULK VOL</span>
+								{#if bulkVolCursorInfo}
+									{#if bulkVolCursorInfo.isObm}
+										<span class="rounded-2xs bg-amber-100 px-1 py-0 text-[6.5px] font-bold text-amber-900"
+											>OBM</span
+										>
+									{:else if bulkVolCursorInfo.movablePct !== null}
+										<span
+											class="mono-num rounded-2xs bg-emerald-100 px-1 py-0 text-[6.5px] font-bold text-emerald-800"
+											title="Movable fraction of Total HC"
+											>{bulkVolCursorInfo.movablePct.toFixed(0)}% mov</span
+										>
+									{/if}
+								{/if}
+							</div>
+							{#if bulkVolCursorInfo}
+								<div class="mono-num flex items-center justify-between">
+									<span class="font-semibold text-slate-700">PHIT</span>
+									<span class="font-bold">{bulkVolCursorInfo.phit.toFixed(3)}</span>
+								</div>
+								<div class="mono-num flex items-center justify-between">
+									<span class="font-semibold" style="color: {BULK_VOL_COLORS.cbwHex}">CBW</span>
+									<span>{bulkVolCursorInfo.cbw.toFixed(3)}</span>
+								</div>
+								<div class="mono-num flex items-center justify-between">
+									<span class="font-semibold text-sky-700">Eff W</span>
+									<span>{bulkVolCursorInfo.bvwe.toFixed(3)}</span>
+								</div>
+								{#if bulkVolCursorInfo.bvwFree !== null}
+									<div class="mono-num flex items-center justify-between text-[7px] text-amber-700">
+										<span>Free W</span>
+										<span>{bulkVolCursorInfo.bvwFree.toFixed(3)}</span>
+									</div>
+								{/if}
+								{#if bulkVolCursorInfo.isObm}
+									<div class="mono-num flex items-center justify-between border-t border-slate-200/80 pt-0.5">
+										<span
+											class="font-bold"
+											style="color: {bulkVolCursorInfo.phase === 'gas'
+												? BULK_VOL_COLORS.movHex.gas
+												: bulkVolCursorInfo.phase === 'oil'
+													? BULK_VOL_COLORS.movHex.oil
+													: BULK_VOL_COLORS.movHex.unconfirmed}"
+											>Tot HC</span
+										>
+										<span class="font-bold">{bulkVolCursorInfo.bvhc.toFixed(3)}</span>
+									</div>
+								{:else}
+									<div class="mono-num flex items-center justify-between border-t border-slate-200/80 pt-0.5">
+										<span
+											class="font-semibold"
+											style="color: {bulkVolCursorInfo.phase === 'gas'
+												? BULK_VOL_COLORS.resHex.gas
+												: bulkVolCursorInfo.phase === 'oil'
+													? BULK_VOL_COLORS.resHex.oil
+													: BULK_VOL_COLORS.resHex.unconfirmed}"
+											>Res HC</span
+										>
+										<span>{(bulkVolCursorInfo.bvhRes ?? 0).toFixed(3)}</span>
+									</div>
+									<div class="mono-num flex items-center justify-between">
+										<span
+											class="font-bold"
+											style="color: {bulkVolCursorInfo.phase === 'gas'
+												? BULK_VOL_COLORS.movHex.gas
+												: bulkVolCursorInfo.phase === 'oil'
+													? BULK_VOL_COLORS.movHex.oil
+													: BULK_VOL_COLORS.movHex.unconfirmed}"
+											>Mov HC</span
+										>
+										<span class="font-bold">{(bulkVolCursorInfo.bvhMov ?? 0).toFixed(3)}</span>
+									</div>
+									{#if bulkVolCursorInfo.mhi !== null}
+										<div class="mono-num flex items-center justify-between text-[6.5px] text-slate-500">
+											<span>Sw/Sxo</span>
+											<span>{bulkVolCursorInfo.mhi.toFixed(2)}</span>
+										</div>
+									{/if}
+								{/if}
+							{:else}
+								<span class="text-[7px] text-slate-400">No data</span>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/if}
+		</div>
+	</div>
 		</div>
 	</div>
 
@@ -7466,3 +9178,24 @@
 		</div>
 	{/if}
 </div>
+
+<style>
+	@keyframes qpp-arrival-fade {
+		0% {
+			opacity: 0;
+		}
+		10% {
+			opacity: 1;
+		}
+		65% {
+			opacity: 0.92;
+		}
+		100% {
+			opacity: 0;
+		}
+	}
+
+	.qpp-arrival-beacon {
+		animation: qpp-arrival-fade 1.8s ease-out forwards;
+	}
+</style>

@@ -513,6 +513,37 @@ def test_den_correction_params_reproduce_triangle_model():
         assert float(rr) == pytest.approx(float(rhob), abs=1e-10)
 
 
+def test_angle_respects_water_hydrogen_index():
+    # Hot saline brine (HI_w = 0.94) vs oil (HI_hc = 0.97) gives angle > 90 deg
+    ang = neu_den_xplot_hc_correction_angle(
+        rho_water=0.98, rho_hc=0.61, HI_hc=0.97, HI_water=0.94
+    )
+    assert ang == pytest.approx(math.degrees(math.atan2(0.37, -0.03)), abs=1e-6)
+    assert ang > 90.0
+
+
+def test_invaded_zone_accepts_dynamic_hi_hc_and_filtrate_arrays():
+    nphi = np.array([0.10, 0.10])
+    rhob = np.array([2.25, 2.25])
+    vsh = np.array([0.05, 0.05])
+    hc_flag = np.array([True, True])
+    nc_a, rc_a, sat_a, _ = invaded_zone_hc_correction(
+        nphi=nphi,
+        rhob=rhob,
+        vsh_gr=vsh,
+        rho_hc=np.array([0.20, 0.20]),
+        rho_mf=np.array([0.96, 1.04]),
+        salinity_ppm=35000.0,
+        dry_sand_point=SAND,
+        dry_clay_point=CLAY,
+        hc_flag=hc_flag,
+        hi_mf=np.array([0.93, 1.00]),
+        hi_hc=np.array([0.35, 0.65]),
+    )
+    assert np.all(np.isfinite(nc_a)) and np.all(np.isfinite(rc_a))
+    assert sat_a[0] != sat_a[1]
+
+
 def test_den_correction_requires_gr_or_vsh():
     with pytest.raises(ValueError):
         den_correction(0.2)

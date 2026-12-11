@@ -1,20 +1,33 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { untrack } from 'svelte';
 	import { postJson } from '$lib/api/client';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
 	import {
 		projectData,
+		type RelpermRtSet,
 		type SwirrApplyResult,
 		type SwirrEquationType,
 		type SwirrExtractionMode,
 		type SwirrFitResult,
-		type SwirrFitScope
+		type SwirrFitScope,
+		type SwirrPlugRow,
+		type ScalMethod,
+		type ScalQcFlag,
+		SCAL_METHOD_OPTIONS,
+		SCAL_CYCLE_OPTIONS,
+		SCAL_QC_FLAG_LABELS,
+		normalizeScalMethod,
+		scalPlugGroupMask,
+		KR_METHOD_LABEL,
+		normalizeKrMethod,
+		type KrMethod
 	} from '$lib/state/projectData.svelte';
-	import { wellData } from '$lib/state/wellData.svelte';
+	import { krTestKey, wellData, type KrTestQc } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
 	import { fmtNum } from '$lib/utils/formatters';
+	import { gradeR2Parity, metricCardToneClass } from '$lib/utils/coreParityMetrics';
 	import { getRockTypeColor } from '$lib/utils/petrophysicsColors';
 	import { SCAL_FLUID_SYSTEM_OPTIONS, SCAL_FLUID_DEFAULT_PARAMS, type ScalFluidSystem } from '$lib/utils/poreThroat';
 
@@ -22,10 +35,243 @@
 	let copiedSwof = $state(false);
 	let relpermPendingSave = $state(false);
 
-	onMount(() => {
-		// Ensure fresh multi-well SCAL plugs are loaded across all project wells
-		void projectData.ensureSwirrDataLoaded(true);
+	// Load SCAL plugs whenever a project becomes available (a hard refresh mounts this module before
+	// the project id is restored, so a one-shot onMount load could silently do nothing). Refresh once
+	// per project per mount; later param restores only recompute client-side (see projectData).
+	let swirrLoadedForPid: string | null = null;
+	$effect(() => {
+		const pid = workbench.projectId;
+		if (!pid || swirrLoadedForPid === String(pid)) return;
+		swirrLoadedForPid = String(pid);
+		untrack(() => {
+			void projectData.ensureSwirrDataLoaded(true);
+			// Measured lab Kr points for the rel-perm overlay and fitting
+			void wellData.loadProjectScalKr(pid);
+		});
 	});
+
+	// ---- Measured lab Kr: per-rock-type fit, test exclusion and saved parameter sets ----
+	let krFitMsg = $state<string | null>(null);
+	let isFittingKr = $state(false);
+	let showKrTests = $state(false);
+
+	interface KrTest {
+		key: string;
+		well: string;
+		sample: string;
+		depth: number;
+		process: string;
+		method: KrMethod;
+		rt: number;
+		rows: Record<string, any>[];
+		flags: KrTestQc['flags'];
+		included: boolean;
+	}
+
+	const SHAPE_KEYS = ['nw', 'no', 'lam', 'lw', 'ew', 'tw', 'lo', 'eo', 'to'] as const;
+
+	const krNumOrNull = (v: any): number | null =>
+		v === null || v === undefined || v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
+
+	/** Measured tests (one plug, one process) across all project wells. */
+	const krTests = $derived.by(() => {
+		const qcByKey = new Map(
+			wellData.projectScalKrQc.map((q) => [
+				krTestKey(q.well_name, q.sample_name, q.depth, q.process),
+				q
+			])
+		);
+		const excluded = new Set(projectData.relpermExcludedTests);
+		const groups = new Map<string, KrTest>();
+		for (const r of wellData.projectScalKr) {
+			const key = krTestKey(r.well_name, r.sample_name, r.depth, r.process);
+			let t = groups.get(key);
+			if (!t) {
+				t = {
+					key,
+					well: String(r.well_name ?? ''),
+					sample: String(r.sample_name ?? ''),
+					depth: Number(r.depth),
+					process: String(r.process || 'drainage').toLowerCase(),
+					method: normalizeKrMethod(r.method),
+					rt: Number(projectData.classifyRockType(r.porosity, r.permeability)) || 1,
+					rows: [],
+					flags: qcByKey.get(key)?.flags ?? [],
+					included: !excluded.has(key)
+				};
+				groups.set(key, t);
+			}
+			t.rows.push(r);
+		}
+		return [...groups.values()].sort(
+			(a, b) => a.rt - b.rt || a.well.localeCompare(b.well) || a.depth - b.depth
+		);
+	});
+	const krImbCount = $derived(krTests.filter((t) => t.process === 'imbibition').length);
+	const krDrnCount = $derived(krTests.length - krImbCount);
+	/** Tests for the active process, before the Kr method filter (for chip counts). */
+	const krTestsForProcessAllMethods = $derived(
+		krTests.filter(
+			(t) => (projectData.relpermProcess === 'imbibition') === (t.process === 'imbibition')
+		)
+	);
+	const krMethodCounts = $derived.by(() => {
+		const m = new Map<KrMethod, number>();
+		for (const t of krTestsForProcessAllMethods) m.set(t.method, (m.get(t.method) ?? 0) + 1);
+		return m;
+	});
+	const krTestsForProcess = $derived(
+		projectData.relpermMethods.length === 0
+			? krTestsForProcessAllMethods
+			: krTestsForProcessAllMethods.filter((t) => projectData.relpermMethods.includes(t.method))
+	);
+
+	function toggleKrMethod(m: KrMethod | 'all') {
+		const cur = projectData.relpermMethods;
+		projectData.relpermMethods =
+			m === 'all'
+				? []
+				: cur.length === 0
+					? [m]
+					: cur.includes(m)
+						? cur.filter((x) => x !== m)
+						: [...cur, m];
+		relpermPendingSave = true;
+	}
+	const relpermSetKeys = $derived(
+		Object.keys(projectData.relpermRtSets).sort((a, b) =>
+			a === 'all' ? -1 : b === 'all' ? 1 : Number(a) - Number(b)
+		)
+	);
+
+	// Only one process present: use it rather than showing an empty fit/plot
+	$effect(() => {
+		if (krTests.length === 0) return;
+		if (projectData.relpermProcess === 'imbibition' && krImbCount === 0) {
+			projectData.relpermProcess = 'drainage';
+		} else if (projectData.relpermProcess === 'drainage' && krDrnCount === 0) {
+			projectData.relpermProcess = 'imbibition';
+		}
+	});
+
+	function toggleKrTest(key: string) {
+		const s = new Set(projectData.relpermExcludedTests);
+		if (s.has(key)) s.delete(key);
+		else s.add(key);
+		projectData.relpermExcludedTests = [...s];
+		relpermPendingSave = true;
+	}
+
+	function setRelpermProcess(p: 'imbibition' | 'drainage') {
+		if (projectData.relpermProcess === p) return;
+		projectData.relpermProcess = p;
+		relpermPendingSave = true;
+	}
+
+	/** Load a saved set into the editable model parameters and recompute the curves. */
+	async function selectRelpermSet(key: string) {
+		workbench.relpermActiveRt = key;
+		const s = projectData.relpermRtSets[key];
+		if (s) {
+			const p = workbench.scalParams as Record<string, any>;
+			p.model = s.model;
+			p.swirr = s.swirr;
+			p.sor = s.sor;
+			p.krw_max = s.krw_max;
+			p.kro_max = s.kro_max;
+			for (const k of SHAPE_KEYS) {
+				const v = (s as Record<string, any>)[k];
+				if (typeof v === 'number' && Number.isFinite(v)) p[k] = v;
+			}
+		}
+		await computeScal();
+	}
+
+	async function fitKrByRockType() {
+		krFitMsg = null;
+		const tests = krTestsForProcess.filter((t) => t.included);
+		if (tests.length === 0) {
+			krFitMsg = `No included ${projectData.relpermProcess} tests to fit.`;
+			return;
+		}
+		const samples: Array<Record<string, any>> = [];
+		for (const t of tests) {
+			const rows = [...t.rows].sort((a, b) => Number(a.sw) - Number(b.sw));
+			const base = {
+				label: t.key,
+				sw: rows.map((r) => Number(r.sw)),
+				krw: rows.map((r) => krNumOrNull(r.krw)),
+				kro: rows.map((r) => krNumOrNull(r.kro))
+			};
+			// Each test feeds its own rock type and the field-wide (`all`) set
+			samples.push({ ...base, rt: String(t.rt) }, { ...base, rt: 'all' });
+		}
+		const sp = workbench.scalParams;
+		const model = sp.model;
+		isFittingKr = true;
+		try {
+			const res = await postJson<{
+				fits: Record<string, Record<string, any>>;
+				samples: Array<{ label: string; rt: string; used: boolean; excluded_reason?: string }>;
+			}>('/quick_pp/scal/fit_relperm_by_rt', {
+				model,
+				endpoint_stat: projectData.relpermEndpointStat,
+				samples
+			});
+			const sets: Record<string, RelpermRtSet> = {};
+			const notes: string[] = [];
+			for (const [rt, f] of Object.entries(res.fits ?? {})) {
+				const fellBack = model === 'let' && (f.model_water === 'corey' || f.model_oil === 'corey');
+				const set: RelpermRtSet = {
+					model: fellBack ? 'corey' : model,
+					swirr: Number(f.swirr),
+					sor: Number(f.sor),
+					krw_max: krNumOrNull(f.krw_max) ?? sp.krw_max,
+					kro_max: krNumOrNull(f.kro_max) ?? sp.kro_max,
+					n_samples: f.n_samples,
+					n_points_krw: f.n_points_krw,
+					n_points_kro: f.n_points_kro,
+					rmse_krw_norm: f.rmse_krw_norm,
+					rmse_kro_norm: f.rmse_kro_norm,
+					samples: f.samples,
+					process: projectData.relpermProcess,
+					source: 'lab_fit',
+					saved_at: new Date().toISOString()
+				};
+				for (const k of SHAPE_KEYS) {
+					const v = krNumOrNull(f[k]);
+					(set as Record<string, any>)[k] = v ?? (sp as Record<string, any>)[k];
+				}
+				if (fellBack) {
+					notes.push(`${rt === 'all' ? 'Field' : `RT ${rt}`}: too few points for LET, used Corey`);
+				}
+				if (f.krw_max == null || f.kro_max == null) {
+					notes.push(
+						`${rt === 'all' ? 'Field' : `RT ${rt}`}: no ${f.krw_max == null ? 'krw' : 'kro'} data, kept the current end point`
+					);
+				}
+				sets[rt] = set;
+			}
+			if (Object.keys(sets).length === 0) {
+				krFitMsg = 'No test had enough points (3) and a mobile range above 0.05 to fit.';
+				return;
+			}
+			projectData.relpermRtSets = sets;
+			const unused = (res.samples ?? []).filter((s) => !s.used && s.rt !== 'all');
+			const nRt = Object.keys(sets).filter((k) => k !== 'all').length;
+			krFitMsg =
+				`Fitted ${model.toUpperCase()} for ${nRt} rock type(s) and a field set from ${tests.length} ${projectData.relpermProcess} test(s).` +
+				(unused.length ? ` ${unused.length} test(s) not used (too few points or no mobile range).` : '') +
+				(notes.length ? ` ${notes.join('; ')}.` : '');
+			const nextKey = sets[workbench.relpermActiveRt] ? workbench.relpermActiveRt : 'all';
+			await selectRelpermSet(nextKey);
+			await projectData.persistProjectParams([], ['relperm']);
+		} catch (e: any) {
+			krFitMsg = e?.message || 'Rel-perm fit failed';
+		} finally {
+			isFittingKr = false;
+		}
+	}
 	// Manual override flags live in shared project state so they are saved/restored with project params
 
 	function switchScalSubMode(mode: 'static' | 'relperm') {
@@ -36,6 +282,149 @@
 			workbench.swirrCrossplotTab = 'swirr-corr';
 		}
 	}
+
+	// ---- SCAL test-method / cycle grouping ----
+	const METHOD_BADGE_CLASS: Record<ScalMethod, string> = {
+		micp: 'bg-violet-100 text-violet-800',
+		porous_plate: 'bg-teal-100 text-teal-800',
+		centrifuge: 'bg-orange-100 text-orange-800',
+		other: 'bg-slate-100 text-slate-700'
+	};
+	const METHOD_SHORT: Record<ScalMethod, string> = {
+		micp: 'MICP',
+		porous_plate: 'PP',
+		centrifuge: 'CF',
+		other: 'Oth'
+	};
+
+	function plugMethod(p: SwirrPlugRow): ScalMethod {
+		return p.method ?? normalizeScalMethod(p.experiment_type);
+	}
+
+	/** Backend QC flags, with the fluid-mismatch flag recomputed against the current fluid override. */
+	function plugQcFlags(p: SwirrPlugRow): ScalQcFlag[] {
+		const flags: ScalQcFlag[] = (p.qc_flags ?? []).filter((f) => f !== 'fluid_mismatch');
+		const m = plugMethod(p);
+		const fs = p.fluid_system ?? 'air_brine';
+		if (m !== 'other' && fs !== 'reservoir' && (m === 'micp') !== (fs === 'micp')) {
+			flags.unshift('fluid_mismatch');
+		}
+		return flags;
+	}
+
+	const activeMethods = $derived(projectData.swirrConfig.methods ?? []);
+	const activeCycles = $derived(projectData.swirrConfig.cycles ?? []);
+	/** Plugs inside the active well / zone / depth filter, regardless of the method/cycle group. */
+	const scopePlugs = $derived(
+		(projectData.swirrResult?.plugs ?? []).filter((p) =>
+			projectData.isScalItemInActiveFilter(p.well, p.depth, p.zone)
+		)
+	);
+
+	/** Per-method and per-cycle plug counts from the full loaded dataset (never filtered). */
+	const groupCounts = $derived.by(() => {
+		const methods: Partial<Record<ScalMethod, number>> = {};
+		const cycles: Partial<Record<'drainage' | 'imbibition', number>> = {};
+		for (const p of scopePlugs) {
+			const m = plugMethod(p);
+			methods[m] = (methods[m] ?? 0) + 1;
+			const cyc = new Set(
+				p.cycle_curve?.length
+					? p.cycle_curve
+					: [p.cycle === 'imbibition' ? 'imbibition' : 'drainage']
+			);
+			for (const c of cyc) {
+				if (c === 'drainage' || c === 'imbibition') cycles[c] = (cycles[c] ?? 0) + 1;
+			}
+		}
+		return { methods, cycles };
+	});
+
+	/** Diagnostics for the selected group: empty group, or no plug reaching the reference Pc. */
+	const groupDiag = $derived.by(() => {
+		const inGroup = scopePlugs.filter((p) => p.in_group !== false);
+		const reaching = inGroup.filter((p) => p.valid_pc);
+		const maxPc = inGroup.length ? Math.max(...inGroup.map((p) => p.max_pc || 0)) : 0;
+		return { n: inGroup.length, nValid: reaching.length, maxPc };
+	});
+
+	/** Methods present among plugs that feed the Swirr fit (used for the pooling warning). */
+	const pooledMethods = $derived.by(() => {
+		const set = new Set<ScalMethod>();
+		for (const p of projectData.swirrResult?.plugs ?? []) {
+			if (p.included) set.add(plugMethod(p));
+		}
+		return [...set];
+	});
+
+	let showMethodCompare = $state(false);
+
+	const qcFlagSummary = $derived.by(() => {
+		const counts = new Map<ScalQcFlag, number>();
+		const mismatchIds: Array<{ id: string; method: ScalMethod }> = [];
+		for (const p of scopePlugs) {
+			if (p.in_group === false) continue;
+			const flags = plugQcFlags(p);
+			for (const f of flags) counts.set(f, (counts.get(f) ?? 0) + 1);
+			if (flags.includes('fluid_mismatch')) {
+				mismatchIds.push({
+					id: projectData.normalizeScalPlugId(p.plug_id, p.well, p.sample),
+					method: plugMethod(p)
+				});
+			}
+		}
+		return { counts: [...counts.entries()], mismatchIds };
+	});
+
+	/** Set the lab fluid pair that matches each mismatched plug's test method. */
+	function fixFluidMismatches() {
+		const next = { ...(projectData.swirrConfig.plugFluidOverrides ?? {}) };
+		for (const { id, method } of qcFlagSummary.mismatchIds) {
+			next[id] = method === 'micp' ? 'micp' : 'air_brine';
+		}
+		projectData.swirrConfig.plugFluidOverrides = next;
+		projectData.swirrManualRuleOverride = false;
+		projectData.shfManualFitOverride = false;
+		projectData.recomputeSwirrClientSide(true);
+		void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
+	}
+
+	/** Method x RT summary of included plugs, to compare Swirr between test methods. */
+	const methodComparison = $derived.by(() => {
+		type Row = { rt: number; method: ScalMethod; n: number; mean: number; min: number; max: number; maxPc: number };
+		const acc = new Map<string, { rt: number; method: ScalMethod; sw: number[]; pc: number[] }>();
+		for (const p of projectData.swirrResult?.plugs ?? []) {
+			if (!p.included || !Number.isFinite(p.extracted_swirr)) continue;
+			const m = plugMethod(p);
+			const rt = p.rt ?? 1;
+			const key = `${rt}|${m}`;
+			if (!acc.has(key)) acc.set(key, { rt, method: m, sw: [], pc: [] });
+			const g = acc.get(key)!;
+			g.sw.push(p.extracted_swirr);
+			if (Number.isFinite(p.max_pc)) g.pc.push(p.max_pc);
+		}
+		const rows: Row[] = [...acc.values()].map((g) => ({
+			rt: g.rt,
+			method: g.method,
+			n: g.sw.length,
+			mean: g.sw.reduce((a, b) => a + b, 0) / g.sw.length,
+			min: Math.min(...g.sw),
+			max: Math.max(...g.sw),
+			maxPc: g.pc.length ? g.pc.reduce((a, b) => a + b, 0) / g.pc.length : NaN
+		}));
+		const order: ScalMethod[] = ['micp', 'porous_plate', 'centrifuge', 'other'];
+		rows.sort((a, b) => a.rt - b.rt || order.indexOf(a.method) - order.indexOf(b.method));
+		// Spread of mean Swirr between methods within each RT
+		const spreadByRt = new Map<number, number>();
+		for (const r of rows) {
+			const same = rows.filter((x) => x.rt === r.rt);
+			if (same.length > 1) {
+				const means = same.map((x) => x.mean);
+				spreadByRt.set(r.rt, Math.max(...means) - Math.min(...means));
+			}
+		}
+		return { rows, spreadByRt };
+	});
 
 	// Per-RT & Global mean Swirr presets from SCAL plugs for quick Rel-Perm / SWOF initialization
 	const scalSwirrPresets = $derived.by(() => {
@@ -148,30 +537,63 @@
 		}
 	}
 
+	/** Copy the current model parameters into the active rock-type set (marked as edited if changed). */
+	function storeActiveRelpermSet() {
+		const key = workbench.relpermActiveRt || 'all';
+		const sp = workbench.scalParams as Record<string, any>;
+		const prev = projectData.relpermRtSets[key];
+		const next: RelpermRtSet = {
+			...(prev ?? {}),
+			model: sp.model,
+			swirr: sp.swirr,
+			sor: sp.sor,
+			krw_max: sp.krw_max,
+			kro_max: sp.kro_max,
+			source: prev?.source ?? 'edited',
+			saved_at: new Date().toISOString()
+		};
+		for (const k of SHAPE_KEYS) (next as Record<string, any>)[k] = sp[k];
+		const changed =
+			!prev ||
+			(['model', 'swirr', 'sor', 'krw_max', 'kro_max', ...SHAPE_KEYS] as string[]).some(
+				(k) => (prev as Record<string, any>)[k] !== (next as Record<string, any>)[k]
+			);
+		if (changed) next.source = 'edited';
+		projectData.relpermRtSets = { ...projectData.relpermRtSets, [key]: next };
+	}
+
 	async function saveRelpermParams() {
 		const pid = workbench.projectId;
 		const wid = workbench.wellId;
-		if (!pid || !wid) {
+		if (!pid) {
 			relpermPendingSave = false;
 			return;
 		}
 		projectData.isComputingMultiWell = true;
 		projectData.error = null;
 		try {
-			const extraConfig: Record<string, any> = {
-				scal_params: { ...workbench.scalParams }
-			};
-			const cfgRes = await postJson<any>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/config`,
-				{ extra: extraConfig }
-			);
-			if (cfgRes?.config) {
-				wellData.config = { ...wellData.config, ...cfgRes.config };
-			} else {
-				wellData.config = { ...wellData.config, ...extraConfig };
+			// Project level: per-rock-type sets used by Deliverables (SWOF per SATNUM) and the report
+			storeActiveRelpermSet();
+			await projectData.persistProjectParams([], ['relperm']);
+			// Well level: kept for the single-well SCAL step and older report paths
+			if (wid) {
+				const extraConfig: Record<string, any> = {
+					scal_params: { ...workbench.scalParams }
+				};
+				const cfgRes = await postJson<any>(
+					`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/wells/${encodeURIComponent(wid)}/config`,
+					{ extra: extraConfig }
+				);
+				if (cfgRes?.config) {
+					wellData.config = { ...wellData.config, ...cfgRes.config };
+				} else {
+					wellData.config = { ...wellData.config, ...extraConfig };
+				}
 			}
 			relpermPendingSave = false;
-			wellData.lastSavedMessage = 'Saved Rel-Perm & SWOF Parameters ✓';
+			const label =
+				workbench.relpermActiveRt === 'all' ? 'field set' : `RT ${workbench.relpermActiveRt}`;
+			wellData.lastSavedMessage = `Saved Rel-Perm parameters (${label}) ✓`;
 		} catch (e: any) {
 			projectData.error = e?.message || 'Failed to save Rel-Perm parameters';
 		} finally {
@@ -254,38 +676,15 @@
 			if (autoFit) {
 				projectData.swirrManualRuleOverride = false;
 			}
-			const cfg = projectData.swirrConfig;
+			const pid = workbench.projectId;
+			const token = projectData.beginSwirrRequest();
 			const res = await postJson<SwirrFitResult>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/swirr/fit`,
-				{
-					well_names:
-						projectData.selectedWellNames.length > 0
-							? projectData.selectedWellNames
-							: null,
-					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
-					min_depth: workbench.depthFilter?.min ?? null,
-					max_depth: workbench.depthFilter?.max ?? null,
-					extraction_mode: cfg.extractionMode,
-					pc_domain: cfg.pcDomain ?? 'lab',
-					reference_pc_psi: cfg.referencePcPsi,
-					equation_type: cfg.equationType,
-					fit_scope: cfg.fitScope,
-					swirr_min: cfg.swirrMin,
-					swirr_max: cfg.swirrMax,
-					excluded_plug_ids: cfg.excludedPlugIds,
-					plug_rt_overrides: cfg.plugRtOverrides,
-					plug_fluid_overrides: cfg.plugFluidOverrides,
-					rules: cfg.rules,
-					auto_fit: autoFit,
-					drt_method: projectData.drtMethod,
-					cutoffs: projectData.activeDrtCutoffs,
-					ift: projectData.shfParams.ift,
-					theta: projectData.shfParams.theta
-				}
+				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/swirr/fit`,
+				projectData.buildSwirrFitPayload(autoFit)
 			);
-			projectData.swirrConfig.rules = res.rules || {};
-			projectData.swirrResult = res;
-			projectData.recomputeSwirrClientSide(autoFit);
+			if (!projectData.isLatestSwirrRequest(token)) return; // superseded
+			if (res.rules) projectData.swirrConfig.rules = res.rules;
+			projectData.applySwirrFitResponse(res, pid, autoFit);
 			void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
 		} catch (e: any) {
 			projectData.error = e?.message || 'Swirr correlation fit failed';
@@ -300,38 +699,18 @@
 		projectData.isComputingMultiWell = true;
 		projectData.error = null;
 		try {
-			const cfg = projectData.swirrConfig;
+			const pid = workbench.projectId;
+			const autoFit = !projectData.swirrManualRuleOverride;
+			const token = projectData.beginSwirrRequest();
 			const fitRes = await postJson<SwirrFitResult>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/swirr/fit`,
-				{
-					well_names:
-						projectData.selectedWellNames.length > 0
-							? projectData.selectedWellNames
-							: null,
-					zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
-					min_depth: workbench.depthFilter?.min ?? null,
-					max_depth: workbench.depthFilter?.max ?? null,
-					extraction_mode: cfg.extractionMode,
-					pc_domain: cfg.pcDomain ?? 'lab',
-					reference_pc_psi: cfg.referencePcPsi,
-					equation_type: cfg.equationType,
-					fit_scope: cfg.fitScope,
-					swirr_min: cfg.swirrMin,
-					swirr_max: cfg.swirrMax,
-					excluded_plug_ids: cfg.excludedPlugIds,
-					plug_rt_overrides: cfg.plugRtOverrides,
-					plug_fluid_overrides: cfg.plugFluidOverrides,
-					rules: cfg.rules,
-					auto_fit: !projectData.swirrManualRuleOverride,
-					drt_method: projectData.drtMethod,
-					cutoffs: projectData.activeDrtCutoffs,
-					ift: projectData.shfParams.ift,
-					theta: projectData.shfParams.theta
-				}
+				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/swirr/fit`,
+				projectData.buildSwirrFitPayload(autoFit)
 			);
-			projectData.swirrConfig.rules = fitRes.rules || {};
-			projectData.swirrResult = fitRes;
-			projectData.recomputeSwirrClientSide(!projectData.swirrManualRuleOverride);
+			if (!projectData.isLatestSwirrRequest(token)) return; // superseded
+			if (fitRes.rules) projectData.swirrConfig.rules = fitRes.rules;
+			// Client pipeline applies the method/cycle group, so the rules sent to /swirr/apply
+			// below are fitted on the selected group only.
+			projectData.applySwirrFitResponse(fitRes, pid, autoFit);
 
 			const applyRes = await postJson<SwirrApplyResult>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/swirr/apply`,
@@ -431,10 +810,18 @@
 		projectData.recomputeSwirrClientSide(false);
 	}
 
+	const activeScalFit = $derived(
+		projectData.scalFitResult ??
+			(projectData.shfResult?.calibration_source !== 'pseudo_j'
+				? projectData.shfResult
+				: null)
+	);
+
 	function copyShfFitParams(targetRf: string, sourceRf: string) {
-		const fits = projectData.shfResult?.fits || {};
+		const scalRes = activeScalFit;
+		const fits = scalRes?.fits || {};
 		const src = fits[sourceRf];
-		if (!src || !projectData.shfResult) return;
+		if (!src || !scalRes) return;
 		projectData.shfManualFitOverride = true;
 		const curTarget = fits[targetRf] || { a: 0.1, b: 1.5, count: 0 };
 		const nextFits = {
@@ -445,21 +832,41 @@
 				b: src.b,
 				c: src.c,
 				d: src.d,
+				...(src.swr !== undefined
+					? {
+							swr: src.swr,
+							swr_lo: src.swr_lo,
+							swr_hi: src.swr_hi,
+							swr_prior: src.swr_prior,
+							swr_resolved: src.swr_resolved,
+							swr_fixed: src.swr_fixed
+						}
+					: {}),
 				count: curTarget.count ?? 0
 			}
 		};
 		const isSwMode = (projectData.shfParams.jSatMode ?? 'swn') === 'sw';
-		projectData.shfResult = {
-			...projectData.shfResult,
+		projectData.scalFitResult = {
+			...scalRes,
 			fits: nextFits,
-			fits_swn: isSwMode ? projectData.shfResult.fits_swn : nextFits,
-			fits_sw: isSwMode ? nextFits : projectData.shfResult.fits_sw
+			fits_swn: isSwMode ? scalRes.fits_swn : nextFits,
+			fits_sw: isSwMode ? nextFits : scalRes.fits_sw
 		};
-		projectData.shfSavedFits = {
-			model: projectData.shfParams.model,
-			j_sat_mode: projectData.shfParams.jSatMode ?? 'swn',
-			fits: { ...nextFits }
-		};
+		if (projectData.shfParams.calibrationSource !== 'pseudo_j' && projectData.shfResult) {
+			projectData.shfResult = {
+				...projectData.shfResult,
+				fits: nextFits,
+				fits_swn: isSwMode ? projectData.shfResult.fits_swn : nextFits,
+				fits_sw: isSwMode ? nextFits : projectData.shfResult.fits_sw
+			};
+			projectData.shfSavedFits = {
+				model: projectData.shfParams.model,
+				calibration_source: 'scal',
+				fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
+				j_sat_mode: projectData.shfParams.jSatMode ?? 'swn',
+				fits: { ...nextFits }
+			};
+		}
 		workbench.swirrCrossplotTab = 'scal-fit';
 		void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
 	}
@@ -471,10 +878,16 @@
 		projectData.recomputeScalFitsFromPlugs(true);
 	}
 
-	function updateShfFitParam(rf: string, paramKey: 'a' | 'b' | 'c' | 'd', rawVal: string) {
-		const num = Number(rawVal);
-		const existingFits = projectData.shfResult?.fits;
-		if (!Number.isFinite(num) || !existingFits || !projectData.shfResult) return;
+	function updateShfFitParam(
+		rf: string,
+		paramKey: 'a' | 'b' | 'c' | 'd' | 'swr',
+		rawVal: string
+	) {
+		const parsed = Number(rawVal);
+		const scalRes = activeScalFit;
+		const existingFits = scalRes?.fits;
+		if (!Number.isFinite(parsed) || !existingFits || !scalRes) return;
+		const num = paramKey === 'swr' ? Math.min(0.95, Math.max(0, parsed)) : parsed;
 		const isGlobalScope = (projectData.shfParams.fitScope ?? 'per_rt') === 'global';
 		const baseEntry =
 			existingFits[rf] ?? existingFits['1'] ?? Object.values(existingFits)[0];
@@ -498,19 +911,29 @@
 			};
 		}
 		const isSwMode = (projectData.shfParams.jSatMode ?? 'swn') === 'sw';
-		projectData.shfResult = {
-			...projectData.shfResult,
+		projectData.scalFitResult = {
+			...scalRes,
 			fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
 			fits: nextFits,
-			fits_swn: isSwMode ? projectData.shfResult.fits_swn : nextFits,
-			fits_sw: isSwMode ? nextFits : projectData.shfResult.fits_sw
+			fits_swn: isSwMode ? scalRes.fits_swn : nextFits,
+			fits_sw: isSwMode ? nextFits : scalRes.fits_sw
 		};
-		projectData.shfSavedFits = {
-			model: projectData.shfParams.model,
-			fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
-			j_sat_mode: projectData.shfParams.jSatMode ?? 'swn',
-			fits: { ...nextFits }
-		};
+		if (projectData.shfParams.calibrationSource !== 'pseudo_j' && projectData.shfResult) {
+			projectData.shfResult = {
+				...projectData.shfResult,
+				fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
+				fits: nextFits,
+				fits_swn: isSwMode ? projectData.shfResult.fits_swn : nextFits,
+				fits_sw: isSwMode ? nextFits : projectData.shfResult.fits_sw
+			};
+			projectData.shfSavedFits = {
+				model: projectData.shfParams.model,
+				calibration_source: 'scal',
+				fit_scope: projectData.shfParams.fitScope ?? 'per_rt',
+				j_sat_mode: projectData.shfParams.jSatMode ?? 'swn',
+				fits: { ...nextFits }
+			};
+		}
 		workbench.swirrCrossplotTab = 'scal-fit';
 		void projectData.persistProjectParams([], ['swirr-corr', 'shf']);
 	}
@@ -588,7 +1011,9 @@
 	</div>
 
 	<div class="flex-1 overflow-y-auto">
-		<SavedParamsIndicator modules={['swirr-corr']} />
+		<SavedParamsIndicator
+			modules={workbench.scalSubMode === 'relperm' ? ['relperm'] : ['swirr-corr']}
+		/>
 		{#if workbench.scalSubMode === 'static'}
 			<!-- Section 1: SCAL Reference Swirr Extraction -->
 			<ParameterSection
@@ -835,7 +1260,12 @@
 										<th class="px-1 text-right font-semibold">c</th>
 									{/if}
 									<th class="px-1 text-right font-semibold">RMSE</th>
-									<th class="px-1 text-right font-semibold">R²</th>
+									<th
+										class="px-1 text-right font-semibold"
+										title="Fit R² = max(0, 1 − SS_res/SS_tot) on extracted Swirr (floored at 0 for nonlinear/clamped/edited curves; check RMSE for misfit)."
+									>
+										R²
+									</th>
 									<th
 										class="px-1 text-center font-semibold"
 										title="Copy parameters from another RT or Global">Copy</th
@@ -923,7 +1353,10 @@
 												? fmtNum(rule.rmse, 3)
 												: '—'}
 										</td>
-										<td class="mono-num px-1 text-right text-[10px]">
+										<td
+											class="mono-num px-1 text-right text-[10px] font-medium {rule.r2 != null && rule.count && rule.count > 0 ? metricCardToneClass(gradeR2Parity(rule.r2)) : ''}"
+											title="Fit R² = max(0, 1 − SS_res/SS_tot) floored at 0; check RMSE for absolute Swirr misfit."
+										>
 											{rule.r2 != null && rule.count && rule.count > 0
 												? fmtNum(rule.r2, 3)
 												: '—'}
@@ -968,7 +1401,7 @@
 				{@const activeShfFormula =
 					activeShfModel === 'leverett_j'
 						? isSwMode
-							? 'J = a · Sw^(-b)'
+							? 'J = a · ((Sw − Swr)/(1 − Swr))^(-b)'
 							: 'J = a · Swn^(-b)'
 						: SHF_MODEL_META[activeShfModel].formula}
 				<ParameterSection
@@ -1036,7 +1469,10 @@
 									onclick={() => {
 										projectData.scalFluidLabOverrides = {};
 										projectData.shfManualFitOverride = false;
-										projectData.recomputeScalFitsFromPlugs(true);
+										projectData.recomputeSwirrClientSide(
+											!projectData.swirrManualRuleOverride,
+											true
+										);
 									}}
 									class="text-[9px] font-medium text-blue-600 hover:underline"
 									title="Reset all fluid system overrides to defaults"
@@ -1084,7 +1520,10 @@
 														if (Number.isFinite(v) && v > 0) {
 															projectData.shfParams.ift = v;
 															projectData.shfManualFitOverride = false;
-															projectData.recomputeScalFitsFromPlugs(true);
+															projectData.recomputeSwirrClientSide(
+																!projectData.swirrManualRuleOverride,
+																true
+															);
 														}
 													}}
 													class="mono-num h-5 w-14 rounded-xs border border-blue-300 bg-blue-50 px-0.5 text-right text-[9px] font-semibold text-blue-900 focus:outline-none"
@@ -1104,7 +1543,10 @@
 																[sys]: { iftLab: v, thetaLab: fluidOverridesMap[sys]?.thetaLab ?? defaults.thetaLab }
 															};
 															projectData.shfManualFitOverride = false;
-															projectData.recomputeScalFitsFromPlugs(true);
+															projectData.recomputeSwirrClientSide(
+																!projectData.swirrManualRuleOverride,
+																true
+															);
 														}
 													}}
 													class="mono-num h-5 w-14 rounded-xs border px-0.5 text-right text-[9px] focus:outline-none {hasOverride ? 'border-amber-400 bg-amber-50 font-semibold text-amber-900' : 'border-transparent bg-transparent text-[var(--text-primary)] hover:border-slate-300'}"
@@ -1124,7 +1566,10 @@
 														if (Number.isFinite(v)) {
 															projectData.shfParams.theta = v;
 															projectData.shfManualFitOverride = false;
-															projectData.recomputeScalFitsFromPlugs(true);
+															projectData.recomputeSwirrClientSide(
+																!projectData.swirrManualRuleOverride,
+																true
+															);
 														}
 													}}
 													class="mono-num h-5 w-12 rounded-xs border border-blue-300 bg-blue-50 px-0.5 text-right text-[9px] font-semibold text-blue-900 focus:outline-none"
@@ -1144,7 +1589,10 @@
 																[sys]: { iftLab: fluidOverridesMap[sys]?.iftLab ?? defaults.iftLab, thetaLab: v }
 															};
 															projectData.shfManualFitOverride = false;
-															projectData.recomputeScalFitsFromPlugs(true);
+															projectData.recomputeSwirrClientSide(
+																!projectData.swirrManualRuleOverride,
+																true
+															);
 														}
 													}}
 													class="mono-num h-5 w-12 rounded-xs border px-0.5 text-right text-[9px] focus:outline-none {hasOverride ? 'border-amber-400 bg-amber-50 font-semibold text-amber-900' : 'border-transparent bg-transparent text-[var(--text-primary)] hover:border-slate-300'}"
@@ -1161,7 +1609,10 @@
 														const { [sys]: _, ...rest } = projectData.scalFluidLabOverrides;
 														projectData.scalFluidLabOverrides = rest;
 														projectData.shfManualFitOverride = false;
-														projectData.recomputeScalFitsFromPlugs(true);
+														projectData.recomputeSwirrClientSide(
+															!projectData.swirrManualRuleOverride,
+															true
+														);
 													}}
 													title="Reset {sys} to default"
 													class="text-[10px] text-amber-600 hover:text-amber-800"
@@ -1224,11 +1675,33 @@
 						{/if}
 					{/if}
 
-					{@const totalScalPts = projectData.shfResult?.scal_data?.pc?.length ?? 0}
+					{#if projectData.shfParams.calibrationSource === 'pseudo_j'}
+						<div
+							class="mt-1.5 flex items-center justify-between gap-2 rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-1 text-[9.5px] text-amber-900"
+						>
+							<span>
+								SHF step is set to <strong>Pseudo-J</strong>. SCAL curve fits below stay live
+								independently.
+							</span>
+							<button
+								type="button"
+								onclick={() => {
+									projectData.shfParams.calibrationSource = 'scal';
+									projectData.recomputeScalFitsFromPlugs(!projectData.shfManualFitOverride);
+									void projectData.persistProjectParams([], ['shf']);
+								}}
+								class="shrink-0 rounded-xs border border-amber-400 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-amber-900 hover:bg-amber-100"
+							>
+								Use SCAL in SHF
+							</button>
+						</div>
+					{/if}
+
+					{@const totalScalPts = activeScalFit?.scal_data?.pc?.length ?? 0}
 					{@const excludedScalIds = projectData.swirrConfig.excludedScalPointIds ?? []}
-					{@const excludedScalCount =
-						(projectData.shfResult?.scal_data?.excluded ?? []).filter(Boolean).length ||
-						excludedScalIds.length}
+					{@const excludedScalCount = Array.isArray(activeScalFit?.scal_data?.excluded)
+						? activeScalFit.scal_data.excluded.filter(Boolean).length
+						: 0}
 					{@const activeScalPts = Math.max(0, totalScalPts - excludedScalCount)}
 					<div
 						class="mt-2 mb-1.5 flex items-center justify-between text-[10px] text-[var(--text-secondary)]"
@@ -1268,6 +1741,27 @@
 										</button>
 									{/each}
 								</div>
+								{#if (projectData.shfParams.jSatMode ?? 'swn') === 'swn'}
+									<label
+										class="flex cursor-pointer items-center gap-1 text-[10px] text-[var(--text-secondary)]"
+										title="Force per-RT J vs Swn curves not to cross. Off by default: J already divides Pc by sqrt(k/phi), so rock types are expected to overlap in J space. Sw-domain fits are ordered by their fitted Swr and never use this constraint."
+									>
+										<input
+											type="checkbox"
+											checked={!!projectData.shfParams.jNonCrossing}
+											onchange={(e) => {
+												projectData.shfParams.jNonCrossing = (
+													e.currentTarget as HTMLInputElement
+												).checked;
+												workbench.swirrCrossplotTab = 'scal-fit';
+												projectData.shfManualFitOverride = false;
+												projectData.recomputeScalFitsFromPlugs(true);
+											}}
+											class="h-3 w-3"
+										/>
+										<span>Non-crossing</span>
+									</label>
+								{/if}
 							{/if}
 							<button
 								type="button"
@@ -1287,6 +1781,7 @@
 					{@const rawPlugs = projectData.swirrResult?.plugs ?? []}
 					{@const allPlugs = rawPlugs.filter(
 						(p) =>
+							p.in_group !== false &&
 							projectData.isScalItemInActiveFilter(p.well, p.depth, p.zone) &&
 							(projectData.scalFilterRockType === 'all' ||
 								(p.rt ?? 1) === projectData.scalFilterRockType)
@@ -1349,6 +1844,195 @@
 									{/each}
 								</div>
 							</div>
+						</div>
+						{#if projectData.swirrLoadError}
+							<div
+								class="mb-1.5 flex items-center justify-between gap-2 rounded-xs bg-red-50 px-1.5 py-1 text-[9.5px] text-red-800"
+							>
+								<span>SCAL plug data failed to load: {projectData.swirrLoadError}</span>
+								<button
+									type="button"
+									class="shrink-0 font-semibold text-blue-700 hover:underline"
+									onclick={() => void projectData.ensureSwirrDataLoaded(true)}
+								>
+									Retry
+								</button>
+							</div>
+						{:else if projectData.swirrLoading && rawPlugs.length === 0}
+							<div class="mb-1.5 rounded-xs bg-slate-50 px-1.5 py-1 text-[9.5px] text-[var(--text-secondary)]">
+								Loading SCAL plugs from all project wells…
+							</div>
+						{/if}
+						<!-- Test method & cycle group filter. All plugs are loaded; the group is applied
+						     client-side to extraction, correlation fit and SHF points (instant, no refetch). -->
+						<div class="mb-1.5 flex flex-col gap-1 border-b border-[var(--border-hairline)] pb-1.5">
+							<div class="flex flex-wrap items-center gap-1">
+								<span
+									class="w-12 shrink-0 text-[9px] font-semibold text-[var(--text-secondary)]"
+									title="Restrict Swirr extraction, correlation fit and SHF calibration to these test methods"
+									>Method</span
+								>
+								<button
+									type="button"
+									onclick={() => projectData.setScalGroupFilter({ methods: [] })}
+									disabled={projectData.isComputingMultiWell}
+									class="rounded-xs border px-1.5 py-0.5 text-[9px] font-medium {activeMethods.length === 0
+										? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									All
+								</button>
+								{#each SCAL_METHOD_OPTIONS as opt (opt.key)}
+									{@const n = groupCounts.methods?.[opt.key] ?? 0}
+									{@const on = activeMethods.includes(opt.key)}
+									{#if n > 0 || on}
+										<button
+											type="button"
+											onclick={() => projectData.toggleScalMethod(opt.key)}
+											disabled={projectData.isComputingMultiWell}
+											title={on
+												? `Remove ${opt.label} from the analysis`
+												: activeMethods.length === 0
+													? `Analyse ${opt.label} plugs only`
+													: `Add ${opt.label} plugs to the analysis`}
+											class="rounded-xs border px-1.5 py-0.5 text-[9px] font-medium {on
+												? 'border-blue-500 bg-blue-50 font-semibold text-blue-900'
+												: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+										>
+											{opt.label} <span class="mono-num text-[8.5px] opacity-70">({n})</span>
+										</button>
+									{/if}
+								{/each}
+							</div>
+							<div class="flex flex-wrap items-center gap-1">
+								<span
+									class="w-12 shrink-0 text-[9px] font-semibold text-[var(--text-secondary)]"
+									title="Restrict Pc points to drainage and/or imbibition cycles. Unlabelled points count as drainage."
+									>Cycle</span
+								>
+								<button
+									type="button"
+									onclick={() => projectData.setScalGroupFilter({ cycles: [] })}
+									disabled={projectData.isComputingMultiWell}
+									class="rounded-xs border px-1.5 py-0.5 text-[9px] font-medium {activeCycles.length === 0
+										? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									All
+								</button>
+								{#each SCAL_CYCLE_OPTIONS as opt (opt.key)}
+									{@const n = groupCounts.cycles?.[opt.key] ?? 0}
+									{@const on = activeCycles.includes(opt.key)}
+									<button
+										type="button"
+										onclick={() => projectData.toggleScalCycle(opt.key)}
+										disabled={projectData.isComputingMultiWell || (n === 0 && !on)}
+										class="rounded-xs border px-1.5 py-0.5 text-[9px] font-medium disabled:opacity-40 {on
+											? 'border-blue-500 bg-blue-50 font-semibold text-blue-900'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+									>
+										{opt.label} <span class="mono-num text-[8.5px] opacity-70">({n})</span>
+									</button>
+								{/each}
+							</div>
+							{#if (activeMethods.length > 0 || activeCycles.length > 0) && groupDiag.n === 0 && scopePlugs.length > 0}
+								<div class="rounded-xs bg-red-50 px-1.5 py-0.5 text-[9px] text-red-800">
+									No plugs match this method/cycle selection ({scopePlugs.length} plugs loaded). Pick another group or click All.
+								</div>
+							{:else if groupDiag.n > 0 && groupDiag.nValid === 0}
+								<div class="rounded-xs bg-amber-50 px-1.5 py-0.5 text-[9px] text-amber-800">
+									None of the {groupDiag.n} selected plugs reaches the reference Pc of {projectData.swirrConfig.referencePcPsi} psi
+									(highest max Pc {fmtNum(groupDiag.maxPc, 1)} psi). Swirr is taken from the lowest Sw of each curve. Lower the
+									reference Pc or use "Interpolate @ Ref Pc" in section 1 for a like-for-like value.
+								</div>
+							{/if}
+							{#if activeCycles.length === 0 && (groupCounts.cycles?.imbibition ?? 0) > 0}
+								<div class="rounded-xs bg-amber-50 px-1.5 py-0.5 text-[9px] text-amber-800">
+									Drainage and imbibition points are pooled. Select Drainage for an initial-water (Swirr / SHF) fit.
+								</div>
+							{/if}
+							{#if pooledMethods.length > 1}
+								<div class="rounded-xs bg-amber-50 px-1.5 py-0.5 text-[9px] text-amber-800">
+									The fit pools {pooledMethods.length} test methods ({pooledMethods
+										.map((m) => METHOD_SHORT[m])
+										.join(', ')}). Their max Pc and end-point Swirr can differ; compare them below or filter by method.
+								</div>
+							{/if}
+							{#if qcFlagSummary.counts.length > 0}
+								<div class="flex flex-wrap items-center gap-1 text-[9px]">
+									<span class="font-semibold text-[var(--text-secondary)]">QC:</span>
+									{#each qcFlagSummary.counts as [flag, n] (flag)}
+										<span
+											class="rounded-xs px-1 {flag === 'fluid_mismatch'
+												? 'bg-red-50 text-red-700'
+												: 'bg-amber-50 text-amber-800'}"
+											title={SCAL_QC_FLAG_LABELS[flag]}
+										>
+											{flag.replaceAll('_', ' ')} ({n})
+										</span>
+									{/each}
+									{#if qcFlagSummary.mismatchIds.length > 0}
+										<button
+											type="button"
+											onclick={fixFluidMismatches}
+											disabled={projectData.isComputingMultiWell}
+											class="font-semibold text-blue-700 hover:underline"
+											title="Set MICP plugs to Hg–air and porous-plate / centrifuge plugs to air–brine"
+										>
+											Match fluid to method
+										</button>
+									{/if}
+								</div>
+							{/if}
+							{#if methodComparison.rows.length > 0}
+								<div>
+									<button
+										type="button"
+										onclick={() => (showMethodCompare = !showMethodCompare)}
+										class="text-[9px] font-medium text-blue-700 hover:underline"
+									>
+										{showMethodCompare ? '▾' : '▸'} Method comparison (Swirr by RT × method)
+									</button>
+									{#if showMethodCompare}
+										<table class="mt-0.5 w-full border-collapse text-left text-[9px]">
+											<thead class="bg-[var(--bg-surface)] text-[var(--text-secondary)]">
+												<tr class="border-b border-[var(--border-hairline)]">
+													<th class="px-1 font-semibold">RT</th>
+													<th class="px-1 font-semibold">Method</th>
+													<th class="px-1 text-right font-semibold">n</th>
+													<th class="px-1 text-right font-semibold" title="Mean extracted Swirr (v/v)">Swirr</th>
+													<th class="px-1 text-right font-semibold">Range</th>
+													<th class="px-1 text-right font-semibold" title="Mean max Pc in the active Pc domain (psi)">Max Pc</th>
+													<th class="px-1 text-right font-semibold" title="Spread of mean Swirr between methods within the RT">ΔSwirr</th>
+												</tr>
+											</thead>
+											<tbody>
+												{#each methodComparison.rows as r (`${r.rt}|${r.method}`)}
+													{@const spread = methodComparison.spreadByRt.get(r.rt)}
+													<tr class="border-b border-[var(--border-hairline)]">
+														<td class="px-1">
+															<span class="mr-0.5 inline-block h-1.5 w-1.5 rounded-full" style="background:{getRockTypeColor(r.rt)}"></span>{r.rt}
+														</td>
+														<td class="px-1">
+															<span class="rounded-xs px-1 text-[8.5px] font-semibold {METHOD_BADGE_CLASS[r.method]}">{METHOD_SHORT[r.method]}</span>
+														</td>
+														<td class="mono-num px-1 text-right">{r.n}</td>
+														<td class="mono-num px-1 text-right font-semibold">{fmtNum(r.mean, 3)}</td>
+														<td class="mono-num px-1 text-right">{fmtNum(r.min, 3)}–{fmtNum(r.max, 3)}</td>
+														<td class="mono-num px-1 text-right">{fmtNum(r.maxPc, 0)}</td>
+														<td class="mono-num px-1 text-right {spread != null && spread > 0.05 ? 'font-semibold text-amber-700' : ''}">
+															{spread != null ? fmtNum(spread, 3) : '—'}
+														</td>
+													</tr>
+												{/each}
+											</tbody>
+										</table>
+										<div class="mt-0.5 text-[8.5px] text-[var(--text-muted)]">
+											Included plugs only. ΔSwirr &gt; 0.05 is highlighted. Lower max Pc usually means a higher apparent Swirr.
+										</div>
+									{/if}
+								</div>
+							{/if}
 						</div>
 						<div class="flex flex-wrap items-center gap-1">
 							<button
@@ -1555,8 +2239,13 @@
 												<th class="px-1 font-semibold">Well</th>
 												<th
 													class="px-1 font-semibold"
+													title="Test method · cycle · max Pc reached (psi). ⚠ marks method-specific QC flags."
+													>Test</th
+												>
+												<th
+													class="px-1 font-semibold"
 													title="Laboratory fluid system used for Leverett-J and Reservoir Pc scaling"
-													>Method</th
+													>Fluid</th
 												>
 												<th
 													class="px-1 text-center font-semibold"
@@ -1601,6 +2290,8 @@
 														(o) => o.key === (plug.fluid_system ?? 'air_brine')
 													)?.shortLabel ?? 'Air–Brine'}
 												{@const rtColor = getRockTypeColor(activeRt)}
+												{@const pMethod = plugMethod(plug)}
+												{@const pFlags = plugQcFlags(plug)}
 												<tr
 													class="h-5 cursor-pointer transition-colors {isFocused
 														? 'bg-blue-50/90 font-semibold text-blue-950'
@@ -1646,6 +2337,27 @@
 														title="{plug.well} · {plugZone} @ {fmtNum(plug.depth, 1)}m"
 														>{plug.well}</td
 													>
+													<td
+														class="px-1 whitespace-nowrap"
+														title={[
+															`${SCAL_METHOD_OPTIONS.find((o) => o.key === pMethod)?.label ?? pMethod} · ${plug.cycle ?? 'drainage'} · max Pc ${fmtNum(plug.max_pc, 1)} psi · Sw@maxPc ${fmtNum(plug.sw_at_max_pc, 3)}`,
+															...pFlags.map((f) => `⚠ ${SCAL_QC_FLAG_LABELS[f]}`)
+														].join('\n')}
+													>
+														<span
+															class="rounded-xs px-0.5 text-[8px] font-semibold {METHOD_BADGE_CLASS[pMethod]}"
+															>{METHOD_SHORT[pMethod]}</span
+														>{#if plug.cycle && plug.cycle !== 'drainage'}<span
+																class="ml-0.5 text-[8px] font-semibold text-rose-700"
+																>{plug.cycle === 'imbibition' ? 'Imb' : 'Mix'}</span
+															>{/if}<span class="mono-num ml-0.5 text-[8.5px] text-[var(--text-muted)]"
+															>{fmtNum(plug.max_pc, 0)}</span
+														>{#if pFlags.length > 0}<span
+																class="ml-0.5 font-bold {pFlags.includes('fluid_mismatch')
+																	? 'text-red-600'
+																	: 'text-amber-600'}">⚠{pFlags.length > 1 ? pFlags.length : ''}</span
+															>{/if}
+													</td>
 													<td
 														class="px-0.5"
 														onclick={(e) => e.stopPropagation()}
@@ -1723,7 +2435,11 @@
 														>{fmtNum(plug.cperm, 1)}</td
 													>
 													<td class="mono-num px-1 text-right"
-														>{plug.pc_curve?.length ?? 0}</td
+														>{scalPlugGroupMask(
+															plug,
+															activeMethods,
+															activeCycles
+														).ptMask.filter(Boolean).length}</td
 													>
 												<td class="mono-num px-1 text-right text-[8.5px] text-[var(--text-muted)]">{(plug.ift_lab ?? 72).toFixed(0)}</td>
 												<td class="mono-num px-1 text-right text-[8.5px] text-[var(--text-muted)]">{(plug.theta_lab ?? 0).toFixed(0)}°</td>
@@ -1804,10 +2520,10 @@
 						{/if}
 					</div>
 
-					{#if projectData.shfResult?.fits && Object.keys(projectData.shfResult.fits).length > 0}
+					{#if activeScalFit?.fits && Object.keys(activeScalFit.fits).length > 0}
 						{@const isGlobalShfFit =
 							(projectData.shfParams.fitScope ?? 'per_rt') === 'global'}
-						{@const sortedShfEntries = Object.entries(projectData.shfResult.fits).sort(
+						{@const sortedShfEntries = Object.entries(activeScalFit.fits).sort(
 							([a], [b]) => Number(a) - Number(b)
 						)}
 						{@const displayedShfEntries = isGlobalShfFit
@@ -1822,13 +2538,26 @@
 										>
 										<th class="px-1 text-right font-semibold">a</th>
 										<th class="px-1 text-right font-semibold">b</th>
+										{#if activeShfModel === 'leverett_j' && isSwMode}
+											<th
+												class="px-1 text-right font-semibold"
+												title="Fitted residual water saturation Swr in J = a · ((Sw − Swr)/(1 − Swr))^(-b)"
+											>
+												Swr
+											</th>
+										{/if}
 										{#if activeShfModel === 'skelt_harrison'}
 											<th class="px-1 text-right font-semibold">c</th>
 											<th class="px-1 text-right font-semibold">d</th>
 										{/if}
 										<th class="px-1 text-right font-semibold">RMSE</th>
 										{#if activeShfModel !== 'skelt_harrison'}
-											<th class="px-1 text-right font-semibold">R²</th>
+											<th
+												class="px-1 text-right font-semibold"
+												title="Fit R² = max(0, 1 − SS_res/SS_tot) for J/Pc fit (floored at 0 when monotonic-constrained or manually edited; check RMSE for misfit)."
+											>
+												R²
+											</th>
 										{/if}
 										{#if !isGlobalShfFit}
 											<th
@@ -1909,6 +2638,33 @@
 													class="mono-num h-5 w-14 rounded-xs border border-[var(--border-hairline)] px-1 text-right text-[10px]"
 												/>
 											</td>
+											{#if activeShfModel === 'leverett_j' && isSwMode}
+												<td class="px-1 text-right">
+													<input
+														type="number"
+														min="0"
+														max="0.95"
+														step="0.01"
+														value={fit.swr ?? 0}
+														title={fit.swr_fixed
+															? `Swr fixed at prior (${fmtNum(fit.swr ?? 0, 3)}) due to limited plugs/points`
+															: Number.isFinite(fit.swr_lo) && Number.isFinite(fit.swr_hi)
+																? `Fitted Swr 95% range: ${fmtNum(fit.swr_lo, 3)}–${fmtNum(fit.swr_hi, 3)}${fit.swr_resolved === false ? ' (poorly constrained)' : ''}`
+																: 'Residual water saturation Swr'}
+														onchange={(e) =>
+															updateShfFitParam(
+																rf,
+																'swr',
+																(
+																	e.currentTarget as HTMLInputElement
+																).value
+															)}
+														class="mono-num h-5 w-14 rounded-xs border px-1 text-right text-[10px] {fit.swr_resolved === false && !fit.swr_fixed
+															? 'border-amber-400 bg-amber-50'
+															: 'border-[var(--border-hairline)]'}"
+													/>
+												</td>
+											{/if}
 											{#if activeShfModel === 'skelt_harrison'}
 												<td class="px-1 text-right">
 													<input
@@ -1949,7 +2705,10 @@
 													: '—'}
 											</td>
 											{#if activeShfModel !== 'skelt_harrison'}
-												<td class="mono-num px-1 text-right text-[10px]">
+												<td
+													class="mono-num px-1 text-right text-[10px] font-medium {fit.r2 != null && fit.count && fit.count > 0 ? metricCardToneClass(gradeR2Parity(fit.r2)) : ''}"
+													title="Fit R² = max(0, 1 − SS_res/SS_tot) floored at 0; check RMSE for misfit."
+												>
 													{fit.r2 != null && fit.count && fit.count > 0
 														? fmtNum(fit.r2, 3)
 														: '—'}
@@ -1967,7 +2726,7 @@
 														}}
 													>
 														<option value="">Copy...</option>
-														{#each Object.keys(projectData.shfResult.fits) as otherRf (otherRf)}
+														{#each Object.keys(activeScalFit.fits) as otherRf (otherRf)}
 															{#if otherRf !== rf}
 																<option value={otherRf}
 																	>From RT {otherRf}</option
@@ -1995,21 +2754,18 @@
 				<div class="space-y-2">
 					<div class="grid grid-cols-3 gap-1.5">
 						<div>
-							<label
-								for="swirr-phie-col"
+							<span
 								class="mb-0.5 block text-[9px] font-semibold tracking-wider text-[var(--text-muted)] uppercase"
 							>
-								Porosity
-							</label>
-							<select
+								Porosity (SSOT)
+							</span>
+							<div
 								id="swirr-phie-col"
-								bind:value={projectData.swirrInputCols.phieCol}
-								class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 font-mono text-[10px] text-[var(--text-primary)]"
+								title="Controlled globally from the Top Bar Basis Contract toggle"
+								class="mono-num flex h-6 w-full items-center rounded-xs border border-[var(--accent-primary)]/30 bg-blue-50/70 px-1.5 font-mono text-[10px] font-semibold text-[var(--accent-primary)]"
 							>
-								{#each availablePoroCurves as c (c)}
-									<option value={c}>{c}</option>
-								{/each}
-							</select>
+								{projectData.swirrInputCols.phieCol}
+							</div>
 						</div>
 						<div>
 							<label
@@ -2098,6 +2854,185 @@
 						</button>
 					{/each}
 				</div>
+
+				<div
+					class="mt-2 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1.5"
+				>
+					<div
+						class="mb-1 flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]"
+					>
+						<span class="font-semibold">Measured Lab Kr (SCAL)</span>
+						<span class="mono-num text-[9px] text-[var(--text-muted)]"
+							>{krTests.length} tests · {wellData.projectScalKr.length} pts</span
+						>
+					</div>
+					{#if krTests.length === 0}
+						<p class="text-[9.5px] leading-snug text-[var(--text-muted)]">
+							No measured Kr in this project. Add it in Ancillary &gt; Kr or import via
+							SCAL (Kr).
+						</p>
+					{:else}
+						<div class="mb-1 grid grid-cols-2 gap-1">
+							{#each [['imbibition', `Imbibition (${krImbCount})`], ['drainage', `Drainage (${krDrnCount})`]] as [pKey, pLbl]}
+								<button
+									type="button"
+									onclick={() => setRelpermProcess(pKey as 'imbibition' | 'drainage')}
+									class="h-5 rounded-xs border text-[9.5px] font-medium {projectData.relpermProcess ===
+									pKey
+										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-50'}"
+									title="Displacement process used for the fit and the plot. Waterflood SWOF tables normally use imbibition."
+								>
+									{pLbl}
+								</button>
+							{/each}
+						</div>
+						{#if krMethodCounts.size > 1 || projectData.relpermMethods.length > 0}
+							<div class="mb-1 flex flex-wrap items-center gap-1 text-[9px]">
+								<span
+									class="font-semibold text-[var(--text-secondary)]"
+									title="Kr test method used for the rock-type fit. Steady-state, unsteady-state (JBN) and centrifuge Kr differ in end points and curvature."
+									>Method</span
+								>
+								<button
+									type="button"
+									onclick={() => toggleKrMethod('all')}
+									class="rounded-xs border px-1.5 py-0.5 font-medium {projectData.relpermMethods.length === 0
+										? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									All
+								</button>
+								{#each [...krMethodCounts.entries()] as [m, n] (m)}
+									<button
+										type="button"
+										onclick={() => toggleKrMethod(m)}
+										class="rounded-xs border px-1.5 py-0.5 font-medium {projectData.relpermMethods.includes(m)
+											? 'border-blue-500 bg-blue-50 font-semibold text-blue-900'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+									>
+										{KR_METHOD_LABEL[m]} <span class="mono-num opacity-70">({n})</span>
+									</button>
+								{/each}
+							</div>
+						{/if}
+						<div class="flex items-center gap-1">
+							<select
+								bind:value={projectData.relpermEndpointStat}
+								onchange={() => (relpermPendingSave = true)}
+								class="h-6 rounded-xs border border-[var(--border-hairline)] bg-white px-1 text-[10px]"
+								title="How each rock type's end points (Swc, Sor, krw@Sor, kro@Swc) are combined across its tests"
+							>
+								<option value="mean">Mean end points</option>
+								<option value="median">Median end points</option>
+							</select>
+							<button
+								type="button"
+								disabled={isFittingKr || projectData.isComputingMultiWell}
+								onclick={fitKrByRockType}
+								title="Normalise each test by its own end points, pool per rock type, fit the {workbench.scalParams.model.toUpperCase()} shape, and average the end points"
+								class="h-6 flex-1 rounded-xs border border-[var(--accent-primary)] bg-blue-50 px-2 text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-100 disabled:opacity-40"
+							>
+								{isFittingKr ? 'Fitting…' : `Fit ${workbench.scalParams.model.toUpperCase()} by Rock Type`}
+							</button>
+						</div>
+						{#if krFitMsg}
+							<p class="mt-1 text-[9.5px] leading-snug text-[var(--text-secondary)]">
+								{krFitMsg}
+							</p>
+						{/if}
+
+						<button
+							type="button"
+							onclick={() => (showKrTests = !showKrTests)}
+							class="mt-1 flex w-full items-center justify-between text-[9.5px] font-semibold text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+						>
+							<span>
+								Tests used ({krTestsForProcess.filter((t) => t.included).length}/{krTestsForProcess.length})
+							</span>
+							<span>{showKrTests ? '▾' : '▸'}</span>
+						</button>
+						{#if showKrTests}
+							<div
+								class="mt-0.5 max-h-40 overflow-y-auto rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+							>
+								{#each krTestsForProcess as t (t.key)}
+									{@const issues = t.flags.filter((f) => f.severity !== 'info')}
+									<label
+										class="flex cursor-pointer items-start gap-1 border-b border-[var(--border-hairline)] px-1 py-0.5 text-[9.5px] last:border-b-0 hover:bg-slate-50"
+										title={t.flags.map((f) => `${f.severity}: ${f.message}`).join('\n') ||
+											'No QC flags'}
+									>
+										<input
+											type="checkbox"
+											checked={t.included}
+											onchange={() => toggleKrTest(t.key)}
+											class="mt-0.5"
+										/>
+										<span
+											class="mt-1 inline-block h-1.5 w-1.5 shrink-0 rounded-full"
+											style="background:{getRockTypeColor(t.rt)}"
+										></span>
+										<span class="min-w-0 flex-1 truncate">
+											RT {t.rt} · {t.well} · {t.sample}
+											<span class="mono-num text-[var(--text-muted)]">@{fmtNum(t.depth, 1)}</span>
+										</span>
+										<span
+											class="shrink-0 {issues.length
+												? 'text-amber-600'
+												: 'text-[var(--text-muted)]'}"
+										>
+											{issues.length ? `⚠ ${issues.length}` : t.flags.length ? 'ⓘ' : 'OK'}
+										</span>
+									</label>
+								{/each}
+							</div>
+						{/if}
+					{/if}
+				</div>
+
+				{#if relpermSetKeys.length > 0}
+					<div
+						class="mt-2 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1.5"
+					>
+						<div
+							class="mb-1 flex items-center justify-between text-[9.5px] text-[var(--text-secondary)]"
+						>
+							<span class="font-semibold">Saved sets (edit one, then Save Params)</span>
+							<span class="text-[9px] text-[var(--text-muted)]">* edited by hand</span>
+						</div>
+						<div class="flex flex-wrap gap-1">
+							{#each relpermSetKeys as key (key)}
+								{@const s = projectData.relpermRtSets[key]}
+								<button
+									type="button"
+									onclick={() => selectRelpermSet(key)}
+									title="{s.model.toUpperCase()} · Swc {fmtNum(s.swirr, 3)} · Sor {fmtNum(s.sor, 3)} · krw° {fmtNum(s.krw_max, 3)} · kro° {fmtNum(s.kro_max, 3)}{s.n_samples ? ` · ${s.n_samples} test(s)` : ''}{s.source === 'edited' ? ' · edited by hand' : ''}"
+									class="mono-num inline-flex h-5 items-center gap-1 rounded-xs border px-1.5 text-[9.5px] font-medium {workbench.relpermActiveRt ===
+									key
+										? 'border-[var(--accent-primary)] bg-blue-50 font-semibold text-[var(--accent-primary)]'
+										: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{#if key !== 'all'}
+										<span
+											class="inline-block h-1.5 w-1.5 rounded-full"
+											style="background:{getRockTypeColor(Number(key))}"
+										></span>
+									{/if}
+									{key === 'all' ? 'Field' : `RT ${key}`}{s.source === 'edited' ? '*' : ''}
+								</button>
+							{/each}
+						</div>
+						<button
+							type="button"
+							onclick={() => workbench.openDeliverablesExport('dynamic_model')}
+							class="mt-1.5 h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[10px] font-semibold text-[var(--accent-primary)] hover:bg-blue-50"
+							title="Deliverables writes one SWOF table per SATNUM from the saved sets (rock type to SATNUM mapping, Pc from the SHF)"
+						>
+							Export SWOF by SATNUM (Deliverables)…
+						</button>
+					</div>
+				{/if}
 
 				{#if scalSwirrPresets.length > 0}
 					<div

@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { untrack } from 'svelte';
 	import { postJson } from '$lib/api/client';
 	import {
 		authState,
@@ -30,7 +31,9 @@
 	let editingUserProjects = $state<AuthUser | null>(null);
 	let editProjectRoleMap = $state<Record<number, '' | 'viewer' | 'editor' | 'admin'>>({});
 
-	// Personal Account Security state (Change own password)
+	// Personal Account Security & Profile state
+	let ownFullName = $state('');
+	let isSavingProfile = $state(false);
 	let curPassword = $state('');
 	let newOwnPassword = $state('');
 	let ownTotpCode = $state('');
@@ -42,6 +45,17 @@
 	$effect(() => {
 		if (authState.uamModalOpen && authState.isAdmin) {
 			refreshUamData();
+		}
+	});
+
+	// Sync editable profile fields whenever Account modal opens
+	$effect(() => {
+		if (authState.accountModalOpen) {
+			untrack(() => {
+				ownFullName = authState.user?.full_name || '';
+				ownError = null;
+				ownSuccess = null;
+			});
 		}
 	});
 
@@ -209,6 +223,22 @@
 			setTimeout(() => (copiedField = null), 2000);
 		} catch {
 			// Ignore
+		}
+	}
+
+	async function handleUpdateOwnProfile(e: Event) {
+		e.preventDefault();
+		ownError = null;
+		ownSuccess = null;
+		isSavingProfile = true;
+		try {
+			const res = await authState.updateOwnProfile(ownFullName);
+			ownFullName = res.user?.full_name || '';
+			ownSuccess = res.message || 'Display name updated successfully.';
+		} catch (err: any) {
+			ownError = err?.message || 'Failed to update profile';
+		} finally {
+			isSavingProfile = false;
 		}
 	}
 
@@ -926,7 +956,12 @@
 			<div class="p-4 space-y-3 text-xs">
 				<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-3 space-y-1">
 					<div class="flex items-center justify-between">
-						<span class="font-bold text-[var(--text-primary)]">{authState.user.username}</span>
+						<span class="font-bold text-[var(--text-primary)]">
+							{authState.user.username}
+							{#if authState.user.full_name}
+								<span class="font-normal text-[var(--text-muted)]">({authState.user.full_name})</span>
+							{/if}
+						</span>
 						<span class="rounded-xs bg-blue-100 px-1.5 py-0.5 text-[10px] font-bold text-blue-800 uppercase">
 							{authState.user.role}
 						</span>
@@ -949,6 +984,37 @@
 						{ownSuccess}
 					</div>
 				{/if}
+
+				<form
+					onsubmit={handleUpdateOwnProfile}
+					class="space-y-2 border-b border-[var(--border-hairline)] pb-3"
+				>
+					<div class="text-xs font-semibold text-[var(--text-primary)]">
+						Profile Display Name
+					</div>
+					<label class="block">
+						<span class="mb-1 block text-[11px] text-[var(--text-secondary)]">
+							Full Name / Display Name
+						</span>
+						<div class="flex gap-2">
+							<input
+								type="text"
+								maxlength="255"
+								bind:value={ownFullName}
+								placeholder="e.g. Dr. Imran Fadhil"
+								class="h-7 flex-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-xs"
+							/>
+							<button
+								type="submit"
+								disabled={isSavingProfile ||
+									ownFullName.trim() === (authState.user.full_name || '').trim()}
+								class="h-7 shrink-0 rounded-sm bg-[var(--accent-primary)] px-3 text-xs font-semibold text-white disabled:opacity-50"
+							>
+								{isSavingProfile ? 'Saving...' : 'Save Name'}
+							</button>
+						</div>
+					</label>
+				</form>
 
 				<form onsubmit={handleChangeOwnPassword} class="space-y-2.5">
 					<div class="text-xs font-semibold text-[var(--text-primary)]">

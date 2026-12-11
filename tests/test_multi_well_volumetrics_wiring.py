@@ -55,7 +55,9 @@ def test_setup(monkeypatch):
     monkeypatch.setattr(db_service, "get_db", mock_get_db)
     monkeypatch.setattr(ws_service, "get_db", mock_get_db)
     monkeypatch.setattr(util_db, "get_db", mock_get_db)
-    monkeypatch.setattr(ws_service, "_load_multi_well_dfs", lambda *a, **kw: [df.copy()])
+    monkeypatch.setattr(
+        ws_service, "_load_multi_well_dfs", lambda *a, **kw: [df.copy()]
+    )
 
     return proj.project_id
 
@@ -121,7 +123,9 @@ def test_volumetrics_inherit_shf_contact_and_exported_format(test_setup):
     # 5. Verify PERM averaging is not zero
     for r in well_sum:
         assert "perm_geom" in r
-        assert r["perm_geom"] > 0, f"Expected non-zero perm_geom for {r['flag']}, got {r['perm_geom']}"
+        assert r["perm_geom"] > 0, (
+            f"Expected non-zero perm_geom for {r['flag']}, got {r['perm_geom']}"
+        )
 
     # 6. Verify sw_shf is populated when SHF is available
     for r in well_sum:
@@ -204,7 +208,9 @@ def test_single_well_cutoffs_sensitivity_endpoint(test_setup, monkeypatch):
             "ZONES": ["Zone A"] * len(depths),
         }
     )
-    monkeypatch.setattr(ws_service, "_get_filtered_well_df", lambda *a, **kw: well_df.copy())
+    monkeypatch.setattr(
+        ws_service, "_get_filtered_well_df", lambda *a, **kw: well_df.copy()
+    )
     req = ws_service.WorkspaceWellCutoffsSensitivityRequest(
         percentile=95.0, sat_basis="total"
     )
@@ -231,4 +237,3 @@ def test_single_well_cutoffs_sensitivity_endpoint(test_setup, monkeypatch):
     assert "cutoffs_sensitivity" in res_summary
     assert "optimal_cutoffs" in res_summary["cutoffs_sensitivity"]
     assert len(res_summary["cutoffs_sensitivity"]["vsh_sensitivity"]) > 0
-

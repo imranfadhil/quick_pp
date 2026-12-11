@@ -3,7 +3,7 @@
 {% set rt_method = (rt_summary.method if rt_summary and rt_summary.method else 'fzi')|lower %}
 {% set rt_ind = rt_summary.indicator if rt_summary and rt_summary.indicator else 'FZI' %}
 {% set rt_unit = rt_summary.indicator_unit if rt_summary and rt_summary.indicator_unit else 'µm' %}
-{% set rt_poro_lbl = rt_summary.log_poro_curve if rt_summary and rt_summary.log_poro_curve else 'PHIE' %}
+{% set rt_poro_lbl = rt_summary.log_poro_curve if rt_summary and rt_summary.log_poro_curve else 'PHIT' %}
 ### 5.1 {{ rt_summary.method_label if rt_summary and rt_summary.method_label else 'Hydraulic Flow Units (FZI / DRT)' }} & Permeability Transforms
 
 Rock typing and continuous permeability ($K$) prediction were established using **{{ rt_summary.basis if rt_summary else 'Routine Core Analysis (RCA) & Log-Derived Hydraulic Flow Units' }}** (log porosity basis: `{{ rt_poro_lbl }}`):
@@ -30,7 +30,7 @@ Discrete Rock Types (DRT) are assigned by binning {{ rt_ind }} at the cut-offs b
 {% set is_cloud = (perm_transform_summary and perm_transform_summary.equation_type == 'cloud_transform') %}
 #### Table 5.1b: Saved Workbench Permeability Transform — {{ perm_transform_summary.equation_label if perm_transform_summary and perm_transform_summary.equation_label else 'Power-Law Permeability Transform ($K = a\\,\\phi^{b}$)' }}
 
-The classes below reflect the active workbench permeability transform scope (`{{ perm_transform_summary.fit_scope|default('per_rt') }}`, log porosity basis: `{{ perm_transform_summary.log_poro_curve|default('PHIE') }}`{% if perm_transform_summary and perm_transform_summary.extra_predictors and not is_cloud %}, extra predictors: `{{ perm_transform_summary.extra_predictors|join(', ') }}`{% endif %}).
+The classes below reflect the active workbench permeability transform scope (`{{ perm_transform_summary.fit_scope|default('per_rt') }}`, log porosity basis: `{{ perm_transform_summary.log_poro_curve|default('PHIT') }}`{% if perm_transform_summary and perm_transform_summary.extra_predictors and not is_cloud %}, extra predictors: `{{ perm_transform_summary.extra_predictors|join(', ') }}`{% endif %}).
 
 {% if is_cloud %}
 {% set cl = perm_transform_summary.cloud %}
@@ -62,9 +62,9 @@ The classes below reflect the active workbench permeability transform scope (`{{
 | :--- | :---: | :---: | :---: | :--- |
 {% if poro_params.core_perm_count > 0 %}
 | Overlapping Core Perm Plugs | $N_{perm,cal}$ | {{ poro_params.core_perm_count }} | plugs | Target-Zone `{{ poro_params.core_perm_curve|default('PERM_TRANS') }}` $\times$ `CPERM` Parity |
-| Core Permeability Parity | $R^2$ / $\text{RMSE}_{\log_{10}}$ | {{ "%.2f"|format(poro_params.core_perm_r2) }} / {{ "%.3f"|format(poro_params.core_perm_log_rmse) }} | $\text{dec}$ | Factor Error $= {{ "%.2f"|format(poro_params.core_perm_factor_err) }}\times$, Bias $= {{ "%+.2f"|format(poro_params.core_perm_bias_dec|default(0.0)) }}\text{ dec}$, Within $\pm 0.5\text{ dec} = {{ "%.0f"|format(poro_params.core_perm_within_half_dec_pct|default(0.0)) }}\%$ |
+| Core Permeability Parity | $R^2_{1:1}$ / $\text{RMSE}_{\log_{10}}$ | {{ "%.2f"|format(poro_params.core_perm_r2) }} / {{ "%.3f"|format(poro_params.core_perm_log_rmse) }} | $\text{dec}$ | $\text{CCC} = {{ "%.2f"|format(poro_params.core_perm_ccc|default(0.0)) }}$, Factor Error $= {{ "%.2f"|format(poro_params.core_perm_factor_err) }}\times$, Bias $= {{ "%+.2f"|format(poro_params.core_perm_bias_dec|default(0.0)) }}\text{ dec}$, Within $\pm 0.5\text{ dec} = {{ "%.0f"|format(poro_params.core_perm_within_half_dec_pct|default(0.0)) }}\%$ |
 {% if poro_params.core_perm_is_transform and poro_params.core_perm_log_stats and poro_params.core_perm_log_stats.count >= 3 %}
-| Secondary Single-Well Log `PERM` Parity | $R^2$ / Factor Error | {{ "%.2f"|format(poro_params.core_perm_log_stats.r2) }} / {{ "%.2f"|format(poro_params.core_perm_log_stats.factor_err) }}$\times$ | $\text{dec}$ | `PERM` $\times$ `CPERM` ($n = {{ poro_params.core_perm_log_stats.count }}$ plugs, Within $\pm 0.5\text{ dec} = {{ "%.0f"|format(poro_params.core_perm_log_stats.within_half_dec_pct) }}\%$) |
+| Secondary Single-Well Log `PERM` Parity | $R^2_{1:1}$ / Factor Error | {{ "%.2f"|format(poro_params.core_perm_log_stats.r2) }} / {{ "%.2f"|format(poro_params.core_perm_log_stats.factor_err) }}$\times$ | $\text{dec}$ | `PERM` $\times$ `CPERM` ($\text{CCC} = {{ "%.2f"|format(poro_params.core_perm_log_stats.ccc|default(0.0)) }}$, $n = {{ poro_params.core_perm_log_stats.count }}$ plugs, Within $\pm 0.5\text{ dec} = {{ "%.0f"|format(poro_params.core_perm_log_stats.within_half_dec_pct) }}\%$) |
 {% endif %}
 {% endif %}
 {% if poro_params.core_shift_applied %}
@@ -78,7 +78,7 @@ The classes below reflect the active workbench permeability transform scope (`{{
 {% if well_core_parity and (poro_params.core_perm_r2 < 0.40 or poro_params.core_perm_count == 0) and not is_single_well %}
 #### Well-by-Well Core-to-Log Permeability Parity Diagnostics
 
-| Well Name | Active Curve | Valid Plugs | Applied Shift (m) | $R^2$ ($\log_{10} K$) | RMSE ($\text{dec}$) | Bias ($\text{dec}$) | Factor Error | Within $\pm 0.5\text{ dec}$ | Parity Status | Diagnostic Recommendation |
+| Well Name | Active Curve | Valid Plugs | Applied Shift (m) | $R^2_{1:1}$ ($\log_{10} K$) | RMSE ($\text{dec}$) | Bias ($\text{dec}$) | Factor Error | Within $\pm 0.5\text{ dec}$ | Parity Status | Diagnostic Recommendation |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 {% for wp in well_core_parity %}
 | **{{ wp.well_name }}** | `{{ wp.perm_curve|default('PERM_TRANS') }}` | {{ wp.n_perm_plugs if wp.n_perm_plugs is defined else wp.n_plugs }} | {{ "%+.2f"|format(wp.mean_shift_m) }} | {{ "%.2f"|format(wp.r2_perm if wp.r2_perm is defined else 0.0) }} | {{ "%.3f"|format(wp.rmse_log_perm if wp.rmse_log_perm is defined else 0.0) }} | {{ "%+.2f"|format(wp.bias_log_perm|default(0.0)) }} | {{ "%.2f"|format(wp.factor_err_perm if wp.factor_err_perm is defined else 1.0) }}× | {{ "%.0f"|format(wp.within_half_dec_pct|default(0.0)) }}% | **{{ wp.perm_status if wp.perm_status is defined else wp.status }}** | {{ wp.perm_recommendation if wp.perm_recommendation is defined else wp.recommendation }} |

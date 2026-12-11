@@ -19,10 +19,12 @@
 	import { workbench, type FluidSwtOverride } from '$lib/state/workbench.svelte';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
 	import { satCurvesForMethod } from '$lib/utils/satBasis';
+	import { fluidTypingDensityEndpoints } from '$lib/utils/crossplots';
 	import {
 		calculateWaterLegCalibration,
 		resolveDepthToMeters
 	} from '$lib/utils/waterLegCalibration';
+	import { resolveSampleFlags } from '$lib/utils/crossplotFlags';
 	import {
 		CARBONATE_M_MODEL_IDS,
 		EMPIRICAL_M_MODELS,
@@ -185,13 +187,15 @@
 			workbench.lithoParams.model !== 'vsh_bulk' &&
 			workbench.tsParams.useInSaturation &&
 			Boolean(phitSand?.some((value) => Number.isFinite(value)));
+		const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 		const fit = fitBqvCrossplot(
 			useTs ? fillMissingCurve(wellData.curves['RSAND_TS'], rawRt) : rawRt,
 			useTs ? fillMissingCurve(phitSand, rawPhit) : rawPhit,
 			useTs ? fillMissingCurve(wellData.curves['VSH_DIS'], rawVclay) : rawVclay,
 			wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [],
 			bqvCalibrationSelection.indices,
-			workbench.saturationParams.m
+			workbench.saturationParams.m,
+			sampleFlags
 		);
 		const sp = workbench.saturationParams;
 		const intercept =
@@ -411,6 +415,7 @@
 			[];
 		const vshRaw = wellData.curves['VSHALE'] ?? wellData.curves['VCLAY'] ?? [];
 		const rwCurve = wellData.curves['RW'] ?? [];
+		const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 		return calculateWaterLegCalibration(
 			deptAll,
 			phitRaw,
@@ -420,8 +425,52 @@
 			wellData.visibleIndices,
 			depthDisplay.unit,
 			workbench.saturationParams,
-			(d: number) => wellData.resolveZoneAtDepth(d)
+			(d: number) => wellData.resolveZoneAtDepth(d),
+			sampleFlags,
+			{
+				phie: wellData.curves['PHIE'],
+				phitSh: wellData.curves['PHIT_SH'],
+				swb: wellData.curves['SWB'],
+				rwb: wellData.curves['RWB']
+			}
 		);
+	});
+
+	let dwSummary = $derived.by(() => {
+		const sp = workbench.saturationParams;
+		const indices = wellData.visibleIndices;
+		const median = (vals: number[]): number | null => {
+			if (vals.length === 0) return null;
+			const s = [...vals].sort((a, b) => a - b);
+			const mid = Math.floor(s.length / 2);
+			return s.length % 2 === 0 ? 0.5 * (s[mid - 1] + s[mid]) : s[mid];
+		};
+		const swbVals: number[] = [];
+		const rwbVals: number[] = [];
+		const rwVals: number[] = [];
+		const swbCurve = wellData.curves['SWB'] ?? [];
+		const rwbCurve = wellData.curves['RWB'] ?? [];
+		const rwCurve = wellData.curves['RW'] ?? [];
+		const phitCurve = wellData.curves['PHIT'] ?? [];
+		const phieCurve = wellData.curves['PHIE'] ?? [];
+		for (const idx of indices) {
+			const sv = swbCurve[idx];
+			if (Number.isFinite(sv)) {
+				swbVals.push(sv);
+			} else if (Number.isFinite(phitCurve[idx]) && phitCurve[idx] > 1e-4 && Number.isFinite(phieCurve[idx])) {
+				swbVals.push(Math.max(0, Math.min(1, 1 - phieCurve[idx] / phitCurve[idx])));
+			}
+			const rv = rwbCurve[idx];
+			if (Number.isFinite(rv) && rv > 0) rwbVals.push(rv);
+			const rwv = rwCurve[idx];
+			if (Number.isFinite(rwv) && rwv > 0) rwVals.push(rwv);
+		}
+		const medSwb = sp.swbMode === 'constant' ? sp.swb : median(swbVals);
+		const medRwb = sp.rwbMode === 'constant' ? sp.rwb : median(rwbVals);
+		const medRw = median(rwVals) ?? (sp.rwMode === 'pickett' ? sp.rwPickett : null);
+		const isReversal =
+			medRwb !== null && medRw !== null && medRw > 0 && medRwb > medRw * 1.05;
+		return { medSwb, medRwb, medRw, isReversal };
 	});
 
 	$effect(() => {
@@ -517,7 +566,9 @@
 						cec_clay: sp.cecClay,
 						rho_dry_clay: sp.rhoDryClay,
 						rsh: sp.rsh,
+						swb_mode: sp.swbMode,
 						swb: sp.swb,
+						rwb_mode: sp.rwbMode,
 						rwb: sp.rwb,
 						use_thomas_stieber: useTs,
 						use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
@@ -538,6 +589,8 @@
 						zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
 						fluid_typing_method: sp.fluidTypingMethod,
 						gas_crossover_cutoff: sp.gasCrossoverCutoff,
+						fluid_typing_rho_ma: fluidTypingDensityEndpoints(workbench.lithoParams).rhoMa,
+						fluid_typing_rho_fl: fluidTypingDensityEndpoints(workbench.lithoParams).rhoFl,
 						rho_hc_cutoff: sp.rhoHcCutoff,
 						vp_vs_cutoff: sp.vpVsCutoff,
 						mud_gas_min_total: sp.mudGasMinTotal ?? 0,
@@ -548,6 +601,8 @@
 						vsh_cutoff: sp.vshCutoff,
 						enforce_fluid_segregation: sp.enforceSegregation,
 						allow_unconfirmed: sp.allowUnconfirmed,
+						flush_exponent: sp.flushExponent ?? 0.2,
+						rxo_curve: sp.rxoCurve || null,
 						apply_continuous_m: sp.applyContinuousM,
 						continuous_m_model: sp.continuousMModel ?? 'calibrated',
 						water_leg_slope: sp.applyContinuousM ? sp.waterLegFitSlope : null,
@@ -566,6 +621,7 @@
 			}
 			detectedContacts = (data as any)?.contacts ?? [];
 			satWarnings = ((data as any)?.warnings as string[] | undefined) ?? [];
+			wellData.flushedZoneQc = (data as any)?.flushed_zone_qc ?? null;
 			wellData.mergeComputedCurves(data.data, data.stats, selectionIndices);
 			wellData.markModuleComputed('saturation', data.data);
 			// If using Salinity & Temp Gradient mode, sync the median computed Rw to rwPickett for the Pickett Plot line
@@ -896,26 +952,85 @@
 					VCLAY, then mapped to SWT on PHIT so that HCPV is preserved.
 				</div>
 			{:else if workbench.saturationParams.method === 'dual_water'}
-				<NumericScrubber
-					label="Bound Water Saturation (Swb)"
-					bind:value={workbench.saturationParams.swb}
-					unit="v/v"
-					min={0}
-					max={1}
-					step={0.01}
-					decimals={2}
-				/>
-				<NumericScrubber
-					label="Bound Water Resistivity (Rwb)"
-					bind:value={workbench.saturationParams.rwb}
-					unit="ohm.m"
-					min={0.001}
-					max={10}
-					step={0.01}
-					decimals={3}
-				/>
-				<div class="text-[10px] text-[var(--text-muted)]">
-					Dual Water uses constant bound-water Swb and Rwb values.
+				<div class="grid grid-cols-[1fr_130px] items-center gap-x-2 py-0.5">
+					<span class="text-xs font-medium text-[var(--text-primary)]">Swb Source</span>
+					<select
+						bind:value={workbench.saturationParams.swbMode}
+						onchange={() => executeSaturation(false)}
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+					>
+						<option value="phie_phit">1 − Φe/Φt (Auto)</option>
+						<option value="vsh_phish">Vcl·Φsh/Φt</option>
+						<option value="constant">Constant</option>
+					</select>
+				</div>
+				{#if workbench.saturationParams.swbMode === 'constant'}
+					<NumericScrubber
+						label="Bound Water Saturation (Swb)"
+						bind:value={workbench.saturationParams.swb}
+						unit="v/v"
+						min={0}
+						max={1}
+						step={0.01}
+						decimals={2}
+					/>
+				{/if}
+				<div class="grid grid-cols-[1fr_130px] items-center gap-x-2 py-0.5">
+					<span class="text-xs font-medium text-[var(--text-primary)]">Rwb Source</span>
+					<select
+						bind:value={workbench.saturationParams.rwbMode}
+						onchange={() => executeSaturation(false)}
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+					>
+						<option value="shale">Shale (Φsh^m·Rsh/a)</option>
+						<option value="clavier_temp">Clavier Temp Rwb(T)</option>
+						<option value="constant">Constant</option>
+					</select>
+				</div>
+				{#if workbench.saturationParams.rwbMode === 'shale'}
+					<NumericScrubber
+						label="Shale Resistivity (Rsh)"
+						bind:value={workbench.saturationParams.rsh}
+						unit="ohm.m"
+						min={0.01}
+						max={1000}
+						step={0.1}
+						decimals={2}
+					/>
+				{:else if workbench.saturationParams.rwbMode === 'constant'}
+					<NumericScrubber
+						label="Bound Water Resistivity (Rwb)"
+						bind:value={workbench.saturationParams.rwb}
+						unit="ohm.m"
+						min={0.001}
+						max={10}
+						step={0.005}
+						decimals={3}
+					/>
+				{/if}
+				<div
+					class="my-1 rounded-xs border px-2 py-1 text-[10px] {dwSummary.isReversal
+						? 'border-amber-300 bg-amber-50/70 text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200'
+						: 'border-[var(--border-hairline)] bg-[var(--bg-muted)]/40 text-[var(--text-muted)]'}"
+				>
+					<div class="flex items-center justify-between gap-2">
+						<span>
+							P50 Swb: <strong class="mono-num text-[var(--text-primary)]"
+								>{dwSummary.medSwb !== null ? dwSummary.medSwb.toFixed(2) : '—'}</strong
+							>
+						</span>
+						<span>
+							P50 Rwb: <strong class="mono-num text-[var(--text-primary)]"
+								>{dwSummary.medRwb !== null ? `${dwSummary.medRwb.toFixed(3)} Ω·m` : '—'}</strong
+							>
+						</span>
+					</div>
+					{#if dwSummary.isReversal}
+						<div class="mt-0.5 text-[9.5px] leading-snug">
+							Rwb exceeds Rw ({dwSummary.medRw?.toFixed(3)} Ω·m): DW predicts higher Sw than Archie in
+							shaly zones (salinity-reversal regime).
+						</div>
+					{/if}
 				</div>
 			{/if}
 
@@ -1341,6 +1456,68 @@
 					</div>
 				{/if}
 			{/if}
+		</ParameterSection>
+
+		<ParameterSection
+			title="Flushed Zone & Bulk Volumes (Sxo)"
+			badge={wellData.flushedZoneQc
+				? wellData.flushedZoneQc.tier_counts.obm > 0 &&
+					wellData.flushedZoneQc.tier_counts.rxo === 0 &&
+					wellData.flushedZoneQc.tier_counts.poupon === 0
+					? 'OBM · Total HC'
+					: wellData.flushedZoneQc.tier_counts.rxo > 0
+						? `Rxo (${wellData.flushedZoneQc.rxo_curve ?? 'T1'})`
+						: `Sw^${(workbench.saturationParams.flushExponent ?? 0.2).toFixed(2)}`
+				: 'Bulk Vol'}
+			defaultOpen={false}
+		>
+			{@const availableRxo = ['RXO', 'RXOZ', 'MSFL', 'RXO_EST', 'RMLL', 'MLL', 'MCFL', 'RS', 'RSHAL', 'RSHA', 'LLS', 'SFL', 'RLA1'].filter(
+				(c) => (wellData.curves[c]?.length ?? 0) > 0
+			)}
+			<div class="space-y-2">
+				<div class="flex items-center justify-between gap-1.5">
+					<span class="text-[10px] text-[var(--text-muted)]">
+						Partitions pore space into Bound Water, Effective Water, Residual &amp; Movable HC (collapses to Total HC in OBM).
+					</span>
+					<button
+						type="button"
+						onclick={() => (workbench.crossplotTemplateOverride = 'bulk-vol-qc')}
+						class="rounded-2xs shrink-0 border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-800 hover:bg-emerald-100"
+						title="Open right-pane Buckles Plot & Flushed-Zone Mobility QC"
+					>
+						Bulk Vol QC ↗
+					</button>
+				</div>
+				<div class="flex flex-col gap-1">
+					<label
+						for="sat-rxo-curve"
+						class="text-[10.5px] font-medium text-[var(--text-secondary)]"
+					>
+						Shallow Resistivity (Rxo) Source
+					</label>
+					<select
+						id="sat-rxo-curve"
+						bind:value={workbench.saturationParams.rxoCurve}
+						class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-primary)]"
+					>
+						<option value="">
+							Auto ({availableRxo.length > 0 ? availableRxo[0] : 'No Rxo — Sw^c fallback'})
+						</option>
+						{#each availableRxo as c (c)}
+							<option value={c}>{c}</option>
+						{/each}
+						<option value="NONE">Disable Rxo (Force Poupon Sw^c)</option>
+					</select>
+				</div>
+				<NumericScrubber
+					label="Poupon Flush Exponent (c in Sxo = Swe^c)"
+					bind:value={workbench.saturationParams.flushExponent}
+					min={0.05}
+					max={0.5}
+					step={0.01}
+					decimals={2}
+				/>
+			</div>
 		</ParameterSection>
 
 		<ParameterSection
@@ -1909,6 +2086,7 @@
 							>
 								<option value="archie">Archie (Clean)</option>
 								<option value="indonesian">Indonesian (Shaly)</option>
+								<option value="dual_water">Dual Water (m0)</option>
 							</select>
 						</label>
 						<label class="block">

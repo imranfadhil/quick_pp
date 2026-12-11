@@ -9,7 +9,18 @@ from fastapi.testclient import TestClient
 
 from quick_pp.app.backend.main import app
 from quick_pp.app.backend.services import workspace as ws_service
-from quick_pp.qaqc import reconstruct_badhole_rhob
+from quick_pp.qaqc import (
+    badhole_flagging,
+    den_correction,
+    neu_correction,
+    reconstruct_badhole_dtc,
+    reconstruct_badhole_dts,
+    reconstruct_badhole_nd,
+    reconstruct_badhole_rhob,
+    resolve_badhole_dtc_mask,
+    resolve_badhole_dts_mask,
+    resolve_badhole_nphi_mask,
+)
 
 # ---------------------------------------------------------------------------
 # 1. Core qaqc.reconstruct_badhole_rhob unit tests
@@ -535,3 +546,661 @@ def test_manual_badhole_override_recomputes_fresh_and_matches_rhob_syn(
         rhob_corr_r[den_flag_r], rhob_syn_r[den_flag_r], atol=1e-6
     )
     assert np.all(rhob_corr_r[10:16] > 2.05)
+
+
+# ---------------------------------------------------------------------------
+# 3. Joint RHOB + NPHI Badhole Reconstruction unit & API tests
+# ---------------------------------------------------------------------------
+
+
+def test_neu_correction_is_exact_inverse_of_den_correction():
+    nphi = np.array([0.05, 0.18, 0.28, 0.35])
+    vsh = np.array([0.0, 0.25, 0.60, 1.0])
+    rhob_rec = den_correction(
+        nphi, vsh_gr=vsh, phin_sh=0.33, phid_sh=0.05, rho_ma=2.65, rho_water=1.0
+    )
+    nphi_back = neu_correction(
+        rhob_rec, vsh_gr=vsh, phin_sh=0.33, phid_sh=0.05, rho_ma=2.65, rho_water=1.0
+    )
+    np.testing.assert_allclose(nphi_back, nphi, atol=1e-12)
+
+
+def test_resolve_badhole_nphi_mask_tiered_severity_and_coal_exclusion():
+    n = 12
+    bh = np.zeros(n, dtype=bool)
+    bh[2:10] = True
+    coal = np.zeros(n, dtype=bool)
+    coal[9] = True  # Overlaps badhole -> must never be selected
+
+    dcali = np.zeros(n, dtype=float)
+    dcali[2:4] = 2.0  # Mild washout (< 3.5 in)
+    dcali[4:6] = 4.5  # Severe washout (>= 3.5 in)
+    dcali[6:9] = 1.5  # Mild caliper, tested by NPHI bounds / conf / NaN
+
+    nphi = np.full(n, 0.22, dtype=float)
+    nphi[6] = 0.52  # Borehole-inflated NPHI (> 0.45)
+    nphi[7] = np.nan  # Missing NPHI in badhole
+    nphi[8] = 0.24  # Normal NPHI, but low environmental QC confidence
+
+    conf = np.full(n, 0.90, dtype=float)
+    conf[8] = 0.30  # Low confidence (< 0.50)
+
+    sev, mild = resolve_badhole_nphi_mask(
+        bh,
+        coal_mask=coal,
+        scope="severe_only",
+        nphi=nphi,
+        dcali=dcali,
+        nphi_qc_conf=conf,
+        dcali_threshold=3.5,
+        nphi_max=0.45,
+        conf_threshold=0.50,
+    )
+    assert np.flatnonzero(sev).tolist() == [4, 5, 6, 7, 8]
+    assert np.flatnonzero(mild).tolist() == [2, 3]
+    assert not sev[9] and not mild[9]
+
+    all_n, all_mild = resolve_badhole_nphi_mask(bh, coal_mask=coal, scope="all_badhole")
+    assert np.flatnonzero(all_n).tolist() == [2, 3, 4, 5, 6, 7, 8]
+    assert not all_mild.any()
+
+    none_n, none_mild = resolve_badhole_nphi_mask(bh, coal_mask=coal, scope="rhob_only")
+    assert not none_n.any()
+    assert np.flatnonzero(none_mild).tolist() == [2, 3, 4, 5, 6, 7, 8]
+
+
+def test_reconstruct_badhole_nd_joint_multivariate_recovers_both_and_enforces_anticircularity():
+    w = _make_synthetic_well(n=80, seed=99)
+    nphi_true = w["nphi"].copy()
+    nphi_meas = nphi_true.copy()
+    rhob_meas = w["rhob_meas"].copy()
+    badhole = w["badhole"].copy()
+    dcali = w["dcali"].copy()
+
+    # Severe washout (25..32): RHOB drops to 1.72, NPHI inflates to 0.54, DCALI = 5.5 in
+    nphi_meas[25:33] = 0.54
+    # Mild badhole (12..15): DRHO/rugosity only (DCALI = 1.8 in), RHOB drops, NPHI valid
+    badhole[12:16] = True
+    rhob_meas[12:16] = 1.92
+    dcali[12:16] = 1.8
+    # Provide environmentally corrected NPHI for mild badhole
+    nphi_env = nphi_meas.copy()
+    nphi_env[12:16] = nphi_true[12:16] - 0.015
+
+    res = reconstruct_badhole_nd(
+        rhob=rhob_meas,
+        nphi=nphi_meas,
+        badhole_mask=badhole,
+        coal_mask=w["coal"],
+        vsh_gr=w["vsh"],
+        gr=w["gr"],
+        dtc=w["dtc"],
+        rt=w["rt"],
+        depth=w["depth"],
+        dcali=dcali,
+        nphi_env_corr=nphi_env,
+        method="auto",
+        nphi_scope="severe_only",
+        include_nphi_for_rhob=True,  # Must be overridden for anti-circularity!
+        rho_ma=2.65,
+        phin_sh=0.33,
+        phid_sh=0.05,
+        rho_water=1.0,
+    )
+
+    js = res["joint_summary"]
+    rs = res["rhob_summary"]
+    ns = res["nphi_summary"]
+
+    assert js["joint_multivariate"] is True
+    assert js["anti_circular_enforced"] is True
+    assert rs["method_used"] == "multivariate"
+    assert ns["method_used"] == "multivariate"
+    assert "NPHI" not in rs["predictors_used"]
+    assert "RHOB" not in ns["predictors_used"]
+
+    # RHOB repaired on both mild (12..15) and severe (25..32) = 12 pts
+    assert rs["reconstructed_count"] == 12
+    assert (
+        float(np.mean(np.abs(res["rhob_corr"][25:33] - w["rhob_true"][25:33]))) < 0.05
+    )
+    assert (
+        float(np.mean(np.abs(res["rhob_corr"][12:16] - w["rhob_true"][12:16]))) < 0.05
+    )
+
+    # NPHI synthetically reconstructed ONLY on severe (25..32) = 8 pts;
+    # mild (12..15) uses NPHI_ENV_CORR without setting synthetic flag!
+    assert ns["reconstructed_count"] == 8
+    assert ns["mild_env_corr_count"] == 4
+    assert np.all(res["nphi_flag"][25:33] == 1.0)
+    assert np.all(res["nphi_flag"][12:16] == 0.0)
+    assert float(np.mean(np.abs(res["nphi_corr"][25:33] - nphi_true[25:33]))) < 0.03
+    np.testing.assert_allclose(res["nphi_corr"][12:16], nphi_env[12:16], atol=1e-6)
+
+    # Coal (55..58) strictly protected for BOTH RHOB and NPHI
+    assert np.all(res["rhob_flag"][55:59] == 0.0)
+    assert np.all(res["nphi_flag"][55:59] == 0.0)
+    np.testing.assert_allclose(res["rhob_corr"][55:59], rhob_meas[55:59])
+    np.testing.assert_allclose(res["nphi_corr"][55:59], nphi_meas[55:59])
+
+    # Joint crossplot consistency check passes cleanly
+    assert js["vsh_dn_vs_gr_median_abs"] is not None
+    assert js["vsh_dn_vs_gr_median_abs"] < 0.15
+    assert js["phantom_crossover_count"] == 0
+
+
+def test_reconstruct_badhole_nd_sonic_vsh_and_neu_from_rhob_methods():
+    w = _make_synthetic_well(n=80, seed=17)
+    nphi_true = w["nphi"].copy()
+    nphi_meas = nphi_true.copy()
+    nphi_meas[25:33] = 0.56
+    dtc_skip = w["dtc"].copy()
+    dtc_skip[10] = 200.0  # Good-hole sonic cycle skip
+
+    # 1. Gardner RHOB + auto-paired Sonic+VSH_GR NPHI
+    res_sonic = reconstruct_badhole_nd(
+        rhob=w["rhob_meas"],
+        nphi=nphi_meas,
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        vsh_gr=w["vsh"],
+        dtc=dtc_skip,
+        dcali=w["dcali"],
+        method="gardner",
+        nphi_scope="severe_only",
+    )
+    assert res_sonic["rhob_summary"]["method_used"] == "gardner"
+    assert res_sonic["nphi_summary"]["method_used"] == "sonic_vsh"
+    assert res_sonic["nphi_summary"]["sonic_calibrated"] is True
+    assert (
+        float(np.mean(np.abs(res_sonic["nphi_corr"][25:33] - nphi_true[25:33]))) < 0.04
+    )
+
+    # 2. Gardner RHOB + Crossplot-consistent neu_from_rhob NPHI
+    res_xplot = reconstruct_badhole_nd(
+        rhob=w["rhob_meas"],
+        nphi=nphi_meas,
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        vsh_gr=w["vsh"],
+        dtc=w["dtc"],
+        dcali=w["dcali"],
+        method="gardner",
+        nphi_method="neu_from_rhob",
+        nphi_scope="severe_only",
+        rho_ma=2.65,
+        phin_sh=0.33,
+        phid_sh=0.05,
+        rho_water=1.0,
+    )
+    assert res_xplot["nphi_summary"]["method_used"] == "neu_from_rhob"
+    # By construction, neu_from_rhob enforces VSH_DN == VSH_GR on reconstructed badhole rows
+    assert res_xplot["joint_summary"]["vsh_dn_vs_gr_mae"] is not None
+    assert res_xplot["joint_summary"]["vsh_dn_vs_gr_mae"] < 0.02
+
+
+def test_reconstruct_badhole_nd_rhob_only_scope_leaves_nphi_untouched():
+    w = _make_synthetic_well(n=80, seed=21)
+    nphi_meas = w["nphi"].copy()
+    nphi_meas[25:33] = 0.55
+
+    res = reconstruct_badhole_nd(
+        rhob=w["rhob_meas"],
+        nphi=nphi_meas,
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        gr=w["gr"],
+        dtc=w["dtc"],
+        rt=w["rt"],
+        dcali=w["dcali"],
+        method="auto",
+        nphi_scope="rhob_only",
+    )
+    assert res["nphi_summary"]["enabled"] is False
+    assert res["nphi_summary"]["reconstructed_count"] == 0
+    assert np.all(res["nphi_flag"] == 0.0)
+    np.testing.assert_allclose(res["nphi_corr"], nphi_meas)
+
+
+def test_workspace_litho_poro_joint_nd_eliminates_false_clay_bias_in_severe_washout(
+    patched_well_client,
+):
+    client, state, w = patched_well_client
+    root = "/quick_pp/workspace/projects/1/wells/W1"
+
+    # Simulate a severe sand washout at 25..32: low RHOB (1.72) AND borehole-inflated NPHI (0.55)
+    state["df"].loc[25:32, "NPHI"] = 0.55
+    state["df"].loc[25:32, "RHOB"] = 1.72
+    state["df"].loc[25:32, "DCALI"] = 5.5
+    # Also inject a mild badhole interval at 12..14 (DCALI = 1.8, NPHI unaffected)
+    state["df"].loc[12:14, "BADHOLE"] = 1.0
+    state["df"].loc[12:14, "RHOB"] = 1.92
+    state["df"].loc[12:14, "DCALI"] = 1.8
+
+    # 1. RHOB-only treatment leaves NPHI=0.55 inflated -> severe clay/porosity bias in SSC + neu_den
+    coal_opts = {
+        "enable_coal_flagging": True,
+        "coal_exclude_washout": True,
+        "coal_washout_dcali": 2.5,
+    }
+    r_lith_rhob_only = client.post(
+        f"{root}/lithology",
+        json={
+            "model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "badhole_rhob_method": "auto",
+            "badhole_nphi_scope": "rhob_only",
+            **coal_opts,
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": False,
+        },
+    )
+    assert r_lith_rhob_only.status_code == 200, r_lith_rhob_only.text
+    b_ro = r_lith_rhob_only.json()
+    assert b_ro["badhole_nphi_summary"]["enabled"] is False
+    assert "NPHI_NEU_CORR" not in b_ro["data"]
+    vclay_rhob_only = np.asarray(b_ro["data"]["VCLAY"], dtype=float)[25:33]
+
+    r_poro_rhob_only = client.post(
+        f"{root}/porosity",
+        json={
+            "method": "neu_den",
+            "lithology_model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "badhole_nphi_scope": "rhob_only",
+            **coal_opts,
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": False,
+        },
+    )
+    assert r_poro_rhob_only.status_code == 200, r_poro_rhob_only.text
+    p_ro = r_poro_rhob_only.json()
+    phit_rhob_only = np.asarray(p_ro["data"]["PHIT"], dtype=float)[25:33]
+    phie_rhob_only = np.asarray(p_ro["data"]["PHIE"], dtype=float)[25:33]
+
+    # 2. Joint RHOB + NPHI (severe_only) via QAQC /badhole_nd_reconstruct alias, then Litho + Poro
+    r_qaqc_nd = client.post(
+        f"{root}/badhole_nd_reconstruct",
+        json={
+            "method": "auto",
+            "nphi_scope": "severe_only",
+            **coal_opts,
+            "save": True,
+        },
+    )
+    assert r_qaqc_nd.status_code == 200, r_qaqc_nd.text
+    q_body = r_qaqc_nd.json()
+    assert (
+        q_body["reconstruct_summary"]["reconstructed_count"] == 11
+    )  # 8 severe + 3 mild
+    assert q_body["nphi_reconstruct_summary"]["enabled"] is True
+    assert (
+        q_body["nphi_reconstruct_summary"]["reconstructed_count"] == 8
+    )  # severe only!
+    assert q_body["joint_summary"]["joint_multivariate"] is True
+    assert "NPHI_NEU_CORR" in q_body["data"]
+    assert "NPHI_SYN" in q_body["data"]
+    assert "NEU_CORR_FLAG" in q_body["data"]
+
+    # Reuse QAQC curves in Lithology & Porosity (severe_only matches saved coverage -> source='qaqc')
+    r_lith_nd = client.post(
+        f"{root}/lithology",
+        json={
+            "model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "badhole_nphi_scope": "severe_only",
+            "use_qaqc_rhob_recon": True,
+            **coal_opts,
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": True,
+        },
+    )
+    assert r_lith_nd.status_code == 200, r_lith_nd.text
+    b_nd = r_lith_nd.json()
+    assert b_nd["badhole_rhob_summary"]["source"] == "qaqc"
+    assert b_nd["badhole_nphi_summary"]["source"] == "qaqc"
+    assert b_nd["badhole_nphi_summary"]["reconstructed_count"] == 8
+    vclay_nd = np.asarray(b_nd["data"]["VCLAY"], dtype=float)[25:33]
+
+    r_poro_nd = client.post(
+        f"{root}/porosity",
+        json={
+            "method": "neu_den",
+            "lithology_model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "badhole_nphi_scope": "severe_only",
+            "use_qaqc_rhob_recon": True,
+            **coal_opts,
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": False,
+        },
+    )
+    assert r_poro_nd.status_code == 200, r_poro_nd.text
+    p_nd = r_poro_nd.json()
+    phit_nd = np.asarray(p_nd["data"]["PHIT"], dtype=float)[25:33]
+    phie_nd = np.asarray(p_nd["data"]["PHIE"], dtype=float)[25:33]
+    assert "nphi_used" in p_nd
+    assert p_nd["badhole_nphi_summary"]["reconstructed_count"] == 8
+
+    # Joint RHOB+NPHI repair eliminates false VCLAY inflation, rescues collapsed PHIE,
+    # and reduces PHIT error vs RHOB-only!
+    assert float(np.mean(vclay_nd)) < float(np.mean(vclay_rhob_only)) - 0.15
+    assert np.all(phie_nd > phie_rhob_only)
+    assert float(np.mean(phie_nd)) > float(np.mean(phie_rhob_only)) + 0.01
+    err_phit_ro = float(np.mean(np.abs(phit_rhob_only - w["phi_true"][25:33])))
+    err_phit_nd = float(np.mean(np.abs(phit_nd - w["phi_true"][25:33])))
+    assert err_phit_nd < err_phit_ro
+    assert err_phit_nd < 0.03
+
+    # 3. Switching scope to 'all_badhole' with use_qaqc_rhob_recon=True detects uncovered mild rows
+    #    (12..14) and automatically recomputes fresh inline!
+    r_lith_all = client.post(
+        f"{root}/lithology",
+        json={
+            "model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "badhole_nphi_scope": "all_badhole",
+            "use_qaqc_rhob_recon": True,
+            **coal_opts,
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": False,
+        },
+    )
+    assert r_lith_all.status_code == 200, r_lith_all.text
+    b_all = r_lith_all.json()
+    assert b_all["badhole_nphi_summary"]["source"] == "inline"
+    assert b_all["badhole_nphi_summary"]["reconstructed_count"] == 11
+
+
+# ---------------------------------------------------------------------------
+# 3. DTC & DTS reconstruction, metric sonic units, cascade, and edge guards
+# ---------------------------------------------------------------------------
+
+
+def test_reconstruct_badhole_rhob_handles_metric_us_per_m_dtc():
+    w = _make_synthetic_well()
+    dtc_metric = w["dtc"] * 3.28084  # us/ft -> us/m (~220..420 us/m)
+
+    rhob_corr, _, flag, summary = reconstruct_badhole_rhob(
+        rhob=w["rhob_meas"],
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        dtc=dtc_metric,
+        method="gardner",
+    )
+    assert summary["method_used"] == "gardner"
+    assert summary["gardner_calibrated"] is True
+    assert summary["reconstructed_count"] == 8
+    assert float(np.mean(np.abs(rhob_corr[25:33] - w["rhob_true"][25:33]))) < 0.10
+
+
+def test_reconstruct_badhole_dtc_cycle_skip_faust_and_coal_protection():
+    w = _make_synthetic_well()
+    dtc_meas = w["dtc"].copy()
+    # Mild DRHO-only badhole at 12..14 where DTC is still valid (must NOT be overwritten in sonic_qc)
+    bh = w["badhole"].copy()
+    bh[12:15] = True
+    # Cycle skip & mud arrival inside badhole (26..29) + isolated gauge-hole cycle skip at 42
+    dtc_meas[26:30] = 195.0
+    dtc_meas[42] = 175.0
+    # Coal seam genuinely has slow DTC (125 us/ft) and must stay protected
+    dtc_meas[55:59] = 125.0
+
+    active_mask, cs_mask = resolve_badhole_dtc_mask(
+        dtc=dtc_meas,
+        badhole_mask=bh,
+        coal_mask=w["coal"],
+        rhob=w["rhob_meas"],
+        dcali=w["dcali"],
+        scope="sonic_qc",
+    )
+    assert np.all(active_mask[26:30])
+    assert active_mask[42]
+    assert not np.any(active_mask[12:15])  # Mild DRHO-only badhole untouched!
+    assert not np.any(active_mask[55:59])  # Coal protected!
+    assert cs_mask.sum() >= 5
+
+    dtc_corr, dtc_syn, flag, summary = reconstruct_badhole_dtc(
+        dtc=dtc_meas,
+        badhole_mask=bh,
+        coal_mask=w["coal"],
+        gr=w["gr"],
+        vsh_gr=w["vsh"],
+        rt=w["rt"],
+        rhob=w["rhob_meas"],
+        depth=w["depth"],
+        dcali=w["dcali"],
+        scope="sonic_qc",
+        method="auto",
+    )
+    assert summary["enabled"] is True
+    assert summary["reconstructed_count"] >= 5
+    assert np.all(flag[26:30] == 1.0)
+    assert flag[42] == 1.0
+    assert np.all(flag[12:15] == 0.0)
+    assert np.all(flag[55:59] == 0.0)
+    np.testing.assert_allclose(dtc_corr[55:59], 125.0)
+    assert float(np.mean(np.abs(dtc_corr[26:30] - w["dtc"][26:30]))) < 10.0
+
+    # Faust mode with elevated RT inside repaired zone emits HC guardrail warning
+    rt_hc = w["rt"].copy()
+    rt_hc[26:30] = 120.0
+    _, _, _, f_summary = reconstruct_badhole_dtc(
+        dtc=dtc_meas,
+        badhole_mask=bh,
+        coal_mask=w["coal"],
+        rt=rt_hc,
+        depth=w["depth"],
+        dcali=w["dcali"],
+        scope="sonic_qc",
+        method="faust",
+    )
+    assert f_summary["method_used"] == "faust"
+    assert f_summary["hc_risk_count"] > 0
+    assert any("RT-driven" in msg for msg in f_summary["warnings"])
+
+
+def test_reconstruct_badhole_dts_castagna_and_vp_vs_bounds():
+    w = _make_synthetic_well()
+    # Realistic wet Castagna shear slowness (Vp/Vs ~ 1.7 - 2.0)
+    vp_ms = 304800.0 / w["dtc"]
+    vs_true_ms = 0.8042 * vp_ms - 855.9
+    dts_true = 304800.0 / vs_true_ms
+
+    dts_meas = dts_true.copy()
+    # Inject badhole dipole washout blowout (25..32) + unphysical Vp/Vs < 1.42 at index 40
+    dts_meas[25:33] = 420.0
+    dts_meas[40] = w["dtc"][40] * 1.15  # unphysical negative Poisson's ratio
+
+    active_dts, vp_vs_bad = resolve_badhole_dts_mask(
+        dts=dts_meas,
+        dtc=w["dtc"],
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        dcali=w["dcali"],
+        scope="sonic_qc",
+    )
+    assert np.all(active_dts[25:33])
+    assert active_dts[40]
+    assert vp_vs_bad[40]
+    assert not np.any(active_dts[55:59])  # Coal protected
+
+    dts_corr, dts_syn, flag, summary = reconstruct_badhole_dts(
+        dts=dts_meas,
+        dtc=w["dtc"],
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        rhob=w["rhob_true"],
+        gr=w["gr"],
+        vsh_gr=w["vsh"],
+        rt=w["rt"],
+        depth=w["depth"],
+        dcali=w["dcali"],
+        scope="sonic_qc",
+        method="castagna",
+    )
+    assert summary["enabled"] is True
+    assert summary["method_used"] == "castagna"
+    assert summary["castagna_calibrated"] is True
+    assert summary["vp_vs_fixed_count"] >= 1
+    assert np.all(flag[25:33] == 1.0)
+    assert flag[40] == 1.0
+    # Verify physical Vp/Vs bounds on all repaired samples
+    repaired_idx = flag >= 0.5
+    vp_vs_after = dts_corr[repaired_idx] / w["dtc"][repaired_idx]
+    assert np.all((vp_vs_after >= 1.419) & (vp_vs_after <= 3.001))
+    assert float(np.mean(np.abs(dts_corr[25:33] - dts_true[25:33]))) < 10.0
+
+
+def test_reconstruct_badhole_nd_three_stage_dtc_rhob_dts_cascade():
+    w = _make_synthetic_well()
+    vp_ms = 304800.0 / w["dtc"]
+    dts_true = 304800.0 / (0.8042 * vp_ms - 855.9)
+
+    dtc_meas = w["dtc"].copy()
+    dtc_meas[26:30] = 195.0  # Badhole cycle skip / mud arrival
+    nphi_meas = w["nphi"].copy()
+    nphi_meas[25:33] = 0.54  # Severe washout NPHI inflation
+    dts_meas = dts_true.copy()
+    dts_meas[25:33] = 430.0  # Washout DTS blowout
+
+    res = reconstruct_badhole_nd(
+        rhob=w["rhob_meas"],
+        nphi=nphi_meas,
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        vsh_gr=w["vsh"],
+        gr=w["gr"],
+        dtc=dtc_meas,
+        dts=dts_meas,
+        rt=w["rt"],
+        depth=w["depth"],
+        dcali=w["dcali"],
+        method="auto",
+        nphi_scope="severe_only",
+        dtc_scope="sonic_qc",
+        dts_scope="sonic_qc",
+        feather_pts=1,
+    )
+    assert res["dtc_summary"]["enabled"] is True
+    assert res["dts_summary"]["enabled"] is True
+    assert res["dtc_summary"]["reconstructed_count"] >= 4
+    assert res["dts_summary"]["reconstructed_count"] >= 8
+    # Because Stage 1 repaired DTC before Stage 2, RHOB and NPHI recovery remain accurate
+    assert (
+        float(np.mean(np.abs(res["rhob_corr"][25:33] - w["rhob_true"][25:33]))) < 0.08
+    )
+    assert float(np.mean(np.abs(res["nphi_corr"][25:33] - w["nphi"][25:33]))) < 0.05
+    assert float(np.mean(np.abs(res["dts_corr"][25:33] - dts_true[25:33]))) < 15.0
+    assert res["joint_summary"]["dtc_enabled"] is True
+    assert res["joint_summary"]["dts_enabled"] is True
+
+
+def test_badhole_flagging_buffer_and_bridge_gap():
+    n = 40
+    df = pd.DataFrame(
+        {
+            "DEPTH": np.linspace(1000.0, 1020.0, n),
+            "CALI": np.full(n, 8.5),
+            "BS": np.full(n, 8.5),
+            "RHOB": np.full(n, 2.45),
+            "NPHI": np.full(n, 0.18),
+        }
+    )
+    # Two washouts separated by a 2-sample gap (indices 10..12 and 15..17; gap = 13, 14)
+    df.loc[10:12, "CALI"] = 13.0
+    df.loc[15:17, "CALI"] = 13.0
+
+    base = badhole_flagging(
+        df, thold=2.0, auto_bitsize=False, buffer_pts=0, bridge_gap=0
+    )
+    assert int(base["BADHOLE"].sum()) == 6
+    assert base.loc[13, "BADHOLE"] == 0 and base.loc[14, "BADHOLE"] == 0
+
+    bridged = badhole_flagging(
+        df, thold=2.0, auto_bitsize=False, buffer_pts=1, bridge_gap=2
+    )
+    # Gap (13, 14) bridged + 1-sample shoulders at 9 and 18 -> 10 samples total (9..18)
+    assert np.all(bridged.loc[9:18, "BADHOLE"].to_numpy() == 1)
+    assert int(bridged["BADHOLE"].sum()) == 10
+
+
+def test_workspace_endpoint_dtc_dts_cascade_and_sonic_porosity(patched_well_client):
+    client, state, w = patched_well_client
+    root = "/quick_pp/workspace/projects/1/wells/W1"
+    vp_ms = 304800.0 / w["dtc"]
+    dts_true = 304800.0 / (0.8042 * vp_ms - 855.9)
+    dtc_meas = w["dtc"].copy()
+    dtc_meas[26:30] = 195.0
+    dts_meas = dts_true.copy()
+    dts_meas[25:33] = 430.0
+    nphi_meas = w["nphi"].copy()
+    nphi_meas[25:33] = 0.54
+
+    state["df"]["DTC"] = dtc_meas
+    state["df"]["DTS"] = dts_meas
+    state["df"]["NPHI"] = nphi_meas
+    state["df"]["COAL_FLAG"] = w["coal"].astype(float)
+
+    r = client.post(
+        f"{root}/badhole_nd_reconstruct",
+        json={
+            "method": "auto",
+            "nphi_scope": "severe_only",
+            "dtc_scope": "sonic_qc",
+            "dtc_method": "auto",
+            "dts_scope": "sonic_qc",
+            "dts_method": "castagna",
+            "feather_pts": 1,
+            "enable_coal_flagging": True,
+            "save": True,
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["dtc_reconstruct_summary"]["enabled"] is True
+    assert body["dts_reconstruct_summary"]["enabled"] is True
+    assert "DTC_CORR" in body["data"]
+    assert "DTC_SYN" in body["data"]
+    assert "DTS_CORR" in body["data"]
+    assert "DTS_SYN" in body["data"]
+    assert "DTC_CORR" in state["df"].columns
+    assert "DTS_CORR" in state["df"].columns
+
+    # Downstream sonic porosity in reconstruct mode consumes DTC_CORR instead of raw cycle-skipped DTC
+    r_lith = client.post(
+        f"{root}/lithology",
+        json={
+            "model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "use_qaqc_rhob_recon": True,
+            "enable_coal_flagging": True,
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": True,
+        },
+    )
+    assert r_lith.status_code == 200, r_lith.text
+    r_poro = client.post(
+        f"{root}/porosity",
+        json={
+            "method": "sonic_wyllie",
+            "lithology_model": "ssc",
+            "badhole_treatment": "reconstruct",
+            "use_qaqc_rhob_recon": True,
+            "enable_coal_flagging": True,
+            "gr_clean": 20.0,
+            "gr_clay": 120.0,
+            "save": False,
+        },
+    )
+    assert r_poro.status_code == 200, r_poro.text
+    phit_sonic = np.asarray(r_poro.json()["data"]["PHIT"], dtype=float)[26:30]
+    # Raw DTC=195 us/ft would have yielded PHIT ~ 1.0; repaired DTC_CORR yields realistic porosity < 0.40
+    assert np.all(np.isfinite(phit_sonic))
+    assert float(np.mean(phit_sonic)) < 0.40

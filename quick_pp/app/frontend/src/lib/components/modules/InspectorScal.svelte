@@ -4,13 +4,18 @@
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
+	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { zoneSelectionKey, zoneSelectionLabel } from '$lib/state/projectParams.svelte';
 	import { appStatus } from '$lib/state/status.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { summarizeCoreShift } from '$lib/utils/coreDepthShift';
 	import { METERS_PER_FOOT } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
+	import { satBasisCurves } from '$lib/utils/satBasis';
+
+	let scalBasis = $derived(satBasisCurves(projectData.poroSatBasis));
 
 	type StressProfileRow = {
 		DEPTH: number | null;
@@ -94,6 +99,19 @@
 			? wellData.coreSamples.length
 			: wellData.getBaseCorePlugs().length
 	);
+
+	const coreShiftSectionBadge = $derived.by(() => {
+		if (wellData.coreShiftDirty || wellData.coreShiftApplied) {
+			return summarizeCoreShift({
+				mode: wellData.coreShiftMode,
+				deltaM: wellData.coreShiftDelta,
+				stretchFactor: wellData.coreStretchFactor,
+				tiePoints: wellData.coreTiePoints,
+				unit: depthDisplay.unit
+			}).shortBadge;
+		}
+		return `${totalCorePlugCount} PLUGS`;
+	});
 
 	function setCoreLithology(lith: 'sandstone' | 'friable_sandstone' | 'carbonate') {
 		workbench.scalParams.core_lithology = lith;
@@ -285,8 +303,8 @@
 
 			const records: Array<{
 				DEPTH: number;
-				CPORE: number;
-				CPERM: number;
+				CPORE: number | null;
+				CPERM: number | null;
 				NCS_EST?: number;
 			}> = [];
 			const validSampleIndices: number[] = [];
@@ -325,11 +343,13 @@
 							s.perm ??
 							s.CPERM
 					);
-					if (Number.isFinite(pRaw) && pRaw > 0 && Number.isFinite(kRaw) && kRaw > 0) {
+					const hasPoro = Number.isFinite(pRaw) && pRaw > 0;
+					const hasPerm = Number.isFinite(kRaw) && kRaw > 0;
+					if (hasPoro || hasPerm) {
 						records.push({
 							DEPTH: dCur,
-							CPORE: pRaw > 1 ? pRaw / 100 : pRaw,
-							CPERM: kRaw,
+							CPORE: hasPoro ? (pRaw > 1 ? pRaw / 100 : pRaw) : null,
+							CPERM: hasPerm ? kRaw : null,
 							...stressForRecord(dCur)
 						});
 						validSampleIndices.push(idx);
@@ -344,17 +364,13 @@
 					const dRaw = dept[i];
 					const pRaw = cporeBaseCurve[i];
 					const kRaw = cpermBaseCurve[i];
-					if (
-						Number.isFinite(dRaw) &&
-						Number.isFinite(pRaw) &&
-						pRaw > 0 &&
-						Number.isFinite(kRaw) &&
-						kRaw > 0
-					) {
+					const hasPoro = Number.isFinite(pRaw) && pRaw > 0;
+					const hasPerm = Number.isFinite(kRaw) && kRaw > 0;
+					if (Number.isFinite(dRaw) && (hasPoro || hasPerm)) {
 						records.push({
 							DEPTH: dRaw,
-							CPORE: pRaw > 1 ? pRaw / 100 : pRaw,
-							CPERM: kRaw,
+							CPORE: hasPoro ? (pRaw > 1 ? pRaw / 100 : pRaw) : null,
+							CPERM: hasPerm ? kRaw : null,
 							...stressForRecord(dRaw)
 						});
 						validCurveIndices.push(i);
@@ -407,18 +423,28 @@
 			});
 
 			const corrRows = res.data || [];
-			const mean = (arr: number[]) =>
-				arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+			const meanFinite = (arr: Array<number | null>) => {
+				const valid = arr.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+				return valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : 0;
+			};
 
 			const poroAmb = records.map((r) => r.CPORE);
 			const permGas = records.map((r) => r.CPERM);
-			const poroRes = corrRows.map((r, i) => Number(r.CPORE ?? poroAmb[i]));
-			const permLiq = corrRows.map((r, i) => Number(r.CPERM ?? permGas[i]));
+			const poroRes = corrRows.map((r, i) => {
+				if (poroAmb[i] === null) return null;
+				const v = Number(r.CPORE ?? poroAmb[i]);
+				return Number.isFinite(v) ? v : poroAmb[i];
+			});
+			const permLiq = corrRows.map((r, i) => {
+				if (permGas[i] === null) return null;
+				const v = Number(r.CPERM ?? permGas[i]);
+				return Number.isFinite(v) ? v : permGas[i];
+			});
 
-			sp.core_poro_amb_mean = Number(mean(poroAmb).toFixed(4));
-			sp.core_poro_res_mean = Number(mean(poroRes).toFixed(4));
-			sp.core_perm_air_mean = Number(mean(permGas).toFixed(3));
-			sp.core_perm_liq_mean = Number(mean(permLiq).toFixed(3));
+			sp.core_poro_amb_mean = Number(meanFinite(poroAmb).toFixed(4));
+			sp.core_poro_res_mean = Number(meanFinite(poroRes).toFixed(4));
+			sp.core_perm_air_mean = Number(meanFinite(permGas).toFixed(3));
+			sp.core_perm_liq_mean = Number(meanFinite(permLiq).toFixed(3));
 			sp.core_corrected = true;
 
 			const zoneSuffix =
@@ -436,54 +462,67 @@
 			if (hasCoreSamples && validSampleIndices.length > 0) {
 				const updated = [...wellData.coreSamples];
 				validSampleIndices.forEach((sampleIdx, i) => {
-					const ambPhi = Number(poroAmb[i].toFixed(4));
-					const resPhi = Number(poroRes[i].toFixed(4));
-					const airK = Number(permGas[i].toFixed(3));
-					const liqK = Number(permLiq[i].toFixed(3));
-					updated[sampleIdx] = {
+					const nextRow: Record<string, any> = {
 						...updated[sampleIdx],
-						porosity_amb: ambPhi,
-						perm_air: airK,
-						porosity_res: resPhi,
-						perm_liquid: liqK,
-						porosity: resPhi,
-						permeability: liqK,
-						perm: liqK,
 						remark: lineageTag
 					};
+					if (poroAmb[i] !== null && poroRes[i] !== null) {
+						const ambPhi = Number(poroAmb[i]!.toFixed(4));
+						const resPhi = Number(poroRes[i]!.toFixed(4));
+						nextRow.porosity_amb = ambPhi;
+						nextRow.porosity_res = resPhi;
+						nextRow.porosity = resPhi;
+					}
+					if (permGas[i] !== null && permLiq[i] !== null) {
+						const airK = Number(permGas[i]!.toFixed(3));
+						const liqK = Number(permLiq[i]!.toFixed(3));
+						nextRow.perm_air = airK;
+						nextRow.perm_liquid = liqK;
+						nextRow.permeability = liqK;
+						nextRow.perm = liqK;
+					}
+					updated[sampleIdx] = nextRow;
 				});
 				wellData.coreSamples = updated;
 			}
 
 			// 2. Update depth-indexed CPORE / CPERM curves while preserving CPORE_AMB / CPERM_AIR / _ORI
 			if (dept.length > 0) {
-				const newCpore = wellData.curves['CPORE']
-					? [...wellData.curves['CPORE']]
-					: new Array(dept.length).fill(Number.NaN);
-				const newCperm = wellData.curves['CPERM']
-					? [...wellData.curves['CPERM']]
-					: new Array(dept.length).fill(Number.NaN);
-				const newCporeAmb = wellData.curves['CPORE_AMB']
-					? [...wellData.curves['CPORE_AMB']]
-					: wellData.curves['CPORE_ORI']
-						? [...wellData.curves['CPORE_ORI']]
-						: wellData.curves['CPORE']
-							? [...wellData.curves['CPORE']]
-							: new Array(dept.length).fill(Number.NaN);
-				const newCpermAir = wellData.curves['CPERM_AIR']
-					? [...wellData.curves['CPERM_AIR']]
-					: wellData.curves['CPERM_ORI']
-						? [...wellData.curves['CPERM_ORI']]
-						: wellData.curves['CPERM']
-							? [...wellData.curves['CPERM']]
-							: new Array(dept.length).fill(Number.NaN);
+				const newCpore = hasCoreSamples
+					? new Array(dept.length).fill(Number.NaN)
+					: wellData.curves['CPORE']
+						? [...wellData.curves['CPORE']]
+						: new Array(dept.length).fill(Number.NaN);
+				const newCperm = hasCoreSamples
+					? new Array(dept.length).fill(Number.NaN)
+					: wellData.curves['CPERM']
+						? [...wellData.curves['CPERM']]
+						: new Array(dept.length).fill(Number.NaN);
+				const newCporeAmb = hasCoreSamples
+					? new Array(dept.length).fill(Number.NaN)
+					: wellData.curves['CPORE_AMB']
+						? [...wellData.curves['CPORE_AMB']]
+						: wellData.curves['CPORE_ORI']
+							? [...wellData.curves['CPORE_ORI']]
+							: wellData.curves['CPORE']
+								? [...wellData.curves['CPORE']]
+								: new Array(dept.length).fill(Number.NaN);
+				const newCpermAir = hasCoreSamples
+					? new Array(dept.length).fill(Number.NaN)
+					: wellData.curves['CPERM_AIR']
+						? [...wellData.curves['CPERM_AIR']]
+						: wellData.curves['CPERM_ORI']
+							? [...wellData.curves['CPERM_ORI']]
+							: wellData.curves['CPERM']
+								? [...wellData.curves['CPERM']]
+								: new Array(dept.length).fill(Number.NaN);
 
-				if (hasCoreSamples && validSampleIndices.length > 0) {
-					validSampleIndices.forEach((sampleIdx, i) => {
-						const sd = Number(
-							wellData.coreSamples[sampleIdx]?.depth ?? records[i].DEPTH
-						);
-						if (!Number.isFinite(sd)) return;
+				if (hasCoreSamples) {
+					// Rebuild cleanly from all depth-matched coreSamples so stale unshifted rows never linger
+					const bestDist = new Array(dept.length).fill(Number.POSITIVE_INFINITY);
+					for (const s of wellData.coreSamples) {
+						const sd = Number(s.depth ?? s.DEPTH);
+						if (!Number.isFinite(sd)) continue;
 						let lo = 0;
 						let hi = dept.length - 1;
 						while (lo < hi) {
@@ -494,19 +533,37 @@
 						if (lo > 0 && Math.abs(dept[lo - 1] - sd) < Math.abs(dept[lo] - sd)) {
 							lo = lo - 1;
 						}
-						if (Math.abs(dept[lo] - sd) <= 0.5) {
-							newCporeAmb[lo] = Number(poroAmb[i].toFixed(4));
-							newCpermAir[lo] = Number(permGas[i].toFixed(3));
-							newCpore[lo] = Number(poroRes[i].toFixed(4));
-							newCperm[lo] = Number(permLiq[i].toFixed(3));
+						const dist = Math.abs(dept[lo] - sd);
+						if (dist <= 0.5 && dist <= bestDist[lo]) {
+							bestDist[lo] = dist;
+							const pCur = Number(s.porosity ?? s.CPORE ?? s.poro);
+							const pAmb = Number(s.porosity_amb ?? s.CPORE_AMB ?? pCur);
+							const kCur = Number(s.permeability ?? s.CPERM ?? s.perm);
+							const kAir = Number(s.perm_air ?? s.CPERM_AIR ?? kCur);
+							if (Number.isFinite(pCur) && pCur > 0) {
+								newCpore[lo] = Number((pCur > 1 ? pCur / 100 : pCur).toFixed(4));
+							}
+							if (Number.isFinite(pAmb) && pAmb > 0) {
+								newCporeAmb[lo] = Number((pAmb > 1 ? pAmb / 100 : pAmb).toFixed(4));
+							}
+							if (Number.isFinite(kCur) && kCur > 0) {
+								newCperm[lo] = Number(kCur.toFixed(3));
+							}
+							if (Number.isFinite(kAir) && kAir > 0) {
+								newCpermAir[lo] = Number(kAir.toFixed(3));
+							}
 						}
-					});
+					}
 				} else if (validCurveIndices.length > 0) {
 					validCurveIndices.forEach((curveIdx, i) => {
-						newCporeAmb[curveIdx] = Number(poroAmb[i].toFixed(4));
-						newCpermAir[curveIdx] = Number(permGas[i].toFixed(3));
-						newCpore[curveIdx] = Number(poroRes[i].toFixed(4));
-						newCperm[curveIdx] = Number(permLiq[i].toFixed(3));
+						if (poroAmb[i] !== null && poroRes[i] !== null) {
+							newCporeAmb[curveIdx] = Number(poroAmb[i]!.toFixed(4));
+							newCpore[curveIdx] = Number(poroRes[i]!.toFixed(4));
+						}
+						if (permGas[i] !== null && permLiq[i] !== null) {
+							newCpermAir[curveIdx] = Number(permGas[i]!.toFixed(3));
+							newCperm[curveIdx] = Number(permLiq[i]!.toFixed(3));
+						}
 					});
 				}
 
@@ -1249,9 +1306,7 @@
 		<SavedParamsIndicator modules={['scal']} />
 		<ParameterSection
 			title="1. Core Depth Shift & Alignment"
-			badge={wellData.coreShiftDirty
-				? `Shift ${wellData.coreShiftDelta >= 0 ? '+' : ''}${fmtNum(wellData.coreShiftDelta, 2)}m`
-				: `${totalCorePlugCount} PLUGS`}
+			badge={coreShiftSectionBadge}
 			defaultOpen={false}
 		>
 			<CoreDepthShiftPanel defaultTarget="combined" />
@@ -1467,6 +1522,18 @@
 				>
 					Save
 				</button>
+			</div>
+
+			<div
+				class="mt-1.5 rounded-sm border border-[var(--accent-primary)]/25 bg-blue-50/60 px-2 py-1.5 text-[9.5px] leading-snug text-slate-700"
+				title="Controlled globally from the Top Bar Basis Contract toggle"
+			>
+				<div class="flex items-center justify-between font-semibold text-[var(--accent-primary)]">
+					<span>Basis Contract (SSOT): {scalBasis.basisLabel}</span>
+					<span class="text-[9px] text-[var(--text-muted)]">Top Bar</span>
+				</div>
+				<div class="mt-0.5 text-[var(--text-secondary)]">{scalBasis.coreDryingNote}</div>
+				<div class="mt-0.5 text-[var(--text-secondary)]">{scalBasis.scalNote}</div>
 			</div>
 
 			{#if workbench.scalParams.core_poro_amb_mean !== null && workbench.scalParams.core_poro_res_mean !== null}

@@ -190,9 +190,17 @@
 			</div>
 			<p class="mt-1 text-[11px]">
 				Project <strong>{commitResult.project_name}</strong> (ID #{commitResult.project_id})
-				has been created with
-				<strong>{commitResult.wells_imported}</strong> well(s). Switching active project now...
+				now holds
+				<strong>{commitResult.wells_imported}</strong> imported well(s). Switching active project now...
 			</p>
+			{#if commitResult.replaced_curves && Object.keys(commitResult.replaced_curves).length > 0}
+				<p class="mt-1 text-[11px]">
+					Updated existing curves:
+					{Object.entries(commitResult.replaced_curves)
+						.map(([w, cs]) => `${w}: ${cs.join(', ')}`)
+						.join(' · ')}
+				</p>
+			{/if}
 			{#if commitResult.warnings && commitResult.warnings.length > 0}
 				<div class="mt-2 text-[10px] text-amber-800">
 					<strong>Notices:</strong>
@@ -296,6 +304,28 @@
 					Choose Different File
 				</button>
 			</div>
+
+			<!-- Package type & merge behaviour -->
+			{#if inspectionResult.package_type === 'project_archive' || inspectionResult.package_type === 'interpretation'}
+				<div
+					class="rounded-xs border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-[11px] text-blue-950"
+				>
+					<strong>
+						{inspectionResult.package_type === 'project_archive'
+							? 'Project Archive'
+							: 'Interpretation Package'}
+						{inspectionResult.scope === 'wells' ? '(selected wells)' : '(whole project)'}
+					</strong>
+					· Import into the project of the same name to merge: wells match by name, curves in the
+					package replace stored curves of the same name, and everything else is kept.
+					{#if inspectionResult.scope === 'wells'}
+						Project-level settings only fill gaps.
+					{/if}
+					{#if inspectionResult.package_type === 'interpretation'}
+						Import the Project Archive first so raw logs are present.
+					{/if}
+				</div>
+			{/if}
 
 			<!-- Well Names Pills -->
 			{#if inspectionResult.well_names && inspectionResult.well_names.length > 0}

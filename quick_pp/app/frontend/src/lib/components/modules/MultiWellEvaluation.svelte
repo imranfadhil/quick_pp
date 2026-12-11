@@ -212,11 +212,20 @@
 			coal_bridge_gap: Math.round(lp.coalBridgeGap ?? 2),
 			coal_adaptive_shoulder: lp.coalAdaptiveShoulder ?? true,
 			coal_exclude_washout: lp.coalExcludeWashout ?? true,
-			coal_washout_dcali: lp.coalWashoutDcali ?? 2.5,
+			coal_washout_dcali: lp.coalWashoutDcali ?? 1.5,
+			coal_drho_max: lp.coalExcludeWashout ? (lp.coalDrhoMax ?? 0.15) : null,
 			coal_gr_max: lp.coalUseGrGuard ? lp.coalGrMax : null,
+			coal_rt_min: lp.coalUseRtGuard ? (lp.coalRtMin ?? 5.0) : null,
+			coal_rt_contrast_min: lp.coalUseRtGuard ? (lp.coalRtContrastMin ?? 1.5) : 0.0,
+			coal_dtc_min: lp.coalDtcMin ?? 105,
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
 			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
+			badhole_nphi_scope: lp.badholeNphiScope ?? 'severe_only',
+			badhole_nphi_method: lp.badholeNphiMethod ?? null,
+			badhole_nphi_dcali_threshold: lp.badholeNphiDcaliThreshold ?? 3.5,
+			badhole_nphi_max_threshold: lp.badholeNphiMaxThreshold ?? 0.45,
+			badhole_use_env_corr_in_mild: lp.badholeUseEnvCorrInMild ?? true,
 			use_qaqc_rhob_recon: false,
 			use_hc_corrected: corrected,
 			use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
@@ -268,7 +277,9 @@
 				cec_clay: sp.cecClay,
 				rho_dry_clay: sp.rhoDryClay,
 				rsh: sp.rsh,
+				swb_mode: sp.swbMode,
 				swb: sp.swb,
+				rwb_mode: sp.rwbMode,
 				rwb: sp.rwb,
 				use_thomas_stieber: ts.enabled && ts.useInSaturation,
 				use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
@@ -283,9 +294,13 @@
 							rho_water: lp.rhoWater,
 							rho_hc: lp.rhoHc,
 							hi_hc: effectiveHcHydrogenIndex(lp),
+							hc_fluid_type: lp.hcFluidType ?? 'auto',
 							mode: lp.hcFluidMode,
 							use_apparent_elec_density: lp.hcUseApparentDensity,
+							allow_md_as_tvd: lp.hcAssumeVerticalMd ?? true,
+							use_fluid_systems: lp.hcUseFluidSystems ?? true,
 							correction_method: lp.hcCorrectionMethod,
+							shale_cutoff: lp.hcShaleCutoff ?? 0.5,
 							lithology_coeff: lp.hcLithologyCoeff,
 							temp_grad: lp.fluidTempGrad,
 							surf_temp: lp.fluidSurfTemp,
@@ -297,6 +312,7 @@
 							salinity_ppm: lp.fluidSalinityPpm,
 							buffer: lp.hcBuffer,
 							flag_mode: lp.hcFlagMode,
+							target_mode: 'bulk',
 							vsh_tol: lp.hcVshTol
 						}
 					: null,
@@ -418,10 +434,10 @@
 
 <PaneGroup
 	direction="horizontal"
-	autoSaveId="quick-pp-batch-evaluation-layout"
+	autoSaveId="quick-pp-batch-evaluation-layout-v2"
 	class="min-h-0 w-full flex-1"
 >
-	<Pane defaultSize={25} minSize={18} maxSize={40} class="h-full overflow-hidden">
+	<Pane defaultSize={18} minSize={14} maxSize={40} class="h-full overflow-hidden">
 		<div
 			class="h-full overflow-auto bg-[var(--bg-surface)] p-3 text-xs text-[var(--text-primary)]"
 		>
@@ -559,7 +575,7 @@
 	<PaneResizer
 		class="w-[3px] cursor-col-resize bg-[var(--border-hairline)] hover:bg-[var(--accent-primary)]"
 	/>
-	<Pane defaultSize={45} minSize={25} class="h-full overflow-hidden">
+	<Pane defaultSize={52} minSize={25} class="h-full overflow-hidden">
 		{#if detailProfiles && detail?.metrics && detail.rows}
 			<BatchEvaluationPlot
 				profiles={detailProfiles}
@@ -591,7 +607,7 @@
 	<PaneResizer
 		class="w-[3px] cursor-col-resize bg-[var(--border-hairline)] hover:bg-[var(--accent-primary)]"
 	/>
-	<Pane defaultSize={30} minSize={20} class="h-full overflow-hidden">
+	<Pane defaultSize={30} minSize={16} class="h-full overflow-hidden">
 		<div
 			class="flex h-full min-h-0 flex-col bg-[var(--bg-surface)] text-xs text-[var(--text-primary)]"
 		>
@@ -705,7 +721,11 @@
 				</p>
 				{#if summaryAvailable && wellData.zonalSummary.length}
 					<div class="min-h-0 flex-1">
-						<CompactDataGrid columns={summaryColumns} rows={wellData.zonalSummary} />
+						<CompactDataGrid
+							columns={summaryColumns}
+							rows={wellData.zonalSummary}
+							navigationMode="none"
+						/>
 					</div>
 				{:else}
 					<p class="p-2 text-[var(--text-secondary)]">

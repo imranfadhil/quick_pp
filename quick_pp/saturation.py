@@ -6,13 +6,12 @@ correlations (Timur, RQI, semi-log permeability), and capillary pressure / heigh
 above free water level (SHF) calculations.
 """
 
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 import numpy as np
 import pandas as pd
-from tqdm import tqdm
 
 from quick_pp import logger
 from quick_pp.config import Config
@@ -92,8 +91,7 @@ def waxman_smits_saturation(rt, rw, phit, Qv=None, B=None, m=2, n=2):
     swt_i = 0
     logger.debug("Starting iterative solution for Waxman-Smits")
 
-    # Use tqdm for progress bar during iterations
-    for _ in tqdm(range(50), desc="Waxman-Smits iteration"):
+    for _ in range(50):
         fx = (
             swt**n + rw * B * Qv * swt ** (n - 1) - (phit**-m * rw / rt)
         )  # Ausburn, 1985
@@ -101,29 +99,33 @@ def waxman_smits_saturation(rt, rw, phit, Qv=None, B=None, m=2, n=2):
         swt_i = swt
         swt = np.where(fx < 0, swt + delta_sat, swt - delta_sat)
 
-    logger.debug(f"Waxman-Smits saturation range: {min(swt)} - {max(swt)}")
-    # Post process only valid data
+    swt_arr = np.asarray(swt, dtype=float)
     invalid_mask = ~((rt > 0) & np.isfinite(rt) & (phit > 0) & np.isfinite(phit))
-    swt[invalid_mask] = 1.0
-    return swt
+    swt_arr = np.where(invalid_mask, 1.0, swt_arr)
+    if swt_arr.size > 0:
+        logger.debug(
+            f"Waxman-Smits saturation range: {float(np.nanmin(swt_arr)):.3f} - {float(np.nanmax(swt_arr)):.3f}"
+        )
+    return float(swt_arr.item()) if swt_arr.ndim == 0 else swt_arr
 
 
 def normalized_waxman_smits_saturation(
-    rt, rw, phit, vshale, phit_shale, rt_shale, m=2, n=2
+    rt, rw, phit, vshale, phit_shale, rt_shale, a=1.0, m=2, n=2
 ):
     """Estimate water saturation using the normalized Waxman-Smits model (Juhasz, 1981).
 
     This is a variation of the Waxman-Smits model that uses normalized Qv (Qvn)
-    and derives the B parameter from shale properties.
+    and derives the excess shale conductivity term ``B * Qv_sh`` from shale properties.
 
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
         phit (np.ndarray or float): Total porosity [fraction].
-        vshale (np.ndarray or float): Volume of shale [fraction].
-        phit_shale (np.ndarray or float): Porosity of the shale [fraction].
+        vshale (np.ndarray or float): Bulk clay/shale volume [fraction].
+        phit_shale (np.ndarray or float): Total porosity of the shale [fraction].
         rt_shale (np.ndarray or float): Resistivity of the shale [ohm.m].
-        m (float, optional): Cementation exponent. Defaults to 2.0.
+        a (float, optional): Tortuosity factor. Defaults to 1.0.
+        m (np.ndarray or float, optional): Intrinsic cementation exponent (m*). Defaults to 2.0.
         n (float, optional): Saturation exponent. Defaults to 2.0.
 
     Returns:
@@ -134,41 +136,67 @@ def normalized_waxman_smits_saturation(
         in the Absence of Core Data. SPWLA 22nd Annual Logging Symposium.
     """
     logger.debug("Calculating Normalized Waxman-Smits saturation")
-    Qvn = estimate_qvn(vclay=vshale, phit=phit, phit_clay=phit_shale)
-    B = (phit_shale**-m / rt_shale) - (1 / rw)
+    rt_arr = np.asarray(rt, dtype=float)
+    rw_arr = np.asarray(rw, dtype=float)
+    phit_arr = np.asarray(phit, dtype=float)
+    phit_sh_arr = np.clip(np.asarray(phit_shale, dtype=float), 1e-4, 1.0)
+    rsh_arr = np.maximum(np.asarray(rt_shale, dtype=float), 1e-4)
+    a_eff = max(float(a), 1e-4)
+
+    Qvn = np.clip(
+        estimate_qvn(vclay=vshale, phit=phit_arr, phit_clay=phit_sh_arr), 0.0, 1.0
+    )
+    # Excess shale conductivity B * Qv_sh = (a / (phit_sh^m * Rsh)) - (1 / Rw), clamped >= 0
+    B_qvs = np.maximum((a_eff * (phit_sh_arr ** (-m)) / rsh_arr) - (1.0 / rw_arr), 0.0)
 
     # Initial guess
-    swt = 1
-    swt_i = 0
-    logger.debug("Starting iterative solution for Waxman-Smits")
+    swt = 1.0
+    swt_i = 0.0
+    logger.debug("Starting iterative solution for Normalized Waxman-Smits")
 
-    # Use tqdm for progress bar during iterations
-    for _ in tqdm(range(50), desc="Normalized Waxman-Smits iteration"):
-        fx = swt**n / rw + Qvn * B * swt ** (n - 1) - (phit**-m / rt)  # Juhasz, 1981
+    rhs = a_eff * (phit_arr ** (-m)) / rt_arr
+    for _ in range(50):
+        fx = swt**n / rw_arr + Qvn * B_qvs * swt ** (n - 1) - rhs  # Juhasz, 1981
         delta_sat = abs(swt - swt_i) / 2
         swt_i = swt
         swt = np.where(fx < 0, swt + delta_sat, swt - delta_sat)
 
-    logger.debug(f"Normalized Waxman-Smits saturation range: {min(swt)} - {max(swt)}")
-    # Post process only valid data
-    invalid_mask = ~((rt > 0) & np.isfinite(rt) & (phit > 0) & np.isfinite(phit))
-    swt[invalid_mask] = 1.0
-    return swt
+    swt = np.asarray(swt, dtype=float)
+    invalid_mask = ~(
+        (rt_arr > 0)
+        & np.isfinite(rt_arr)
+        & (phit_arr > 0)
+        & np.isfinite(phit_arr)
+        & (rw_arr > 0)
+        & np.isfinite(rw_arr)
+    )
+    swt = np.where(invalid_mask, 1.0, swt)
+    logger.debug(
+        f"Normalized Waxman-Smits saturation range: {float(np.nanmin(swt)):.3f} - {float(np.nanmax(swt)):.3f}"
+    )
+    return float(swt.item()) if swt.ndim == 0 else swt
 
 
 def dual_water_saturation(rt, rw, phit, a, m, n, swb, rwb):
-    """Estimate water saturation using the Dual Water model.
+    """Estimate total water saturation using the Dual Water model (Clavier et al., 1984).
 
-    The Dual Water model is an extension of the Waxman-Smits model that considers
-    two types of water in the pore space: bound water and free water.
+    Solves the Clavier-Coates-Dumanoir conductivity equation:
+        1 / Rt = (phit^m * Swt^n / a) * [1 / Rw + (Swb / Swt) * (1 / Rwb - 1 / Rw)]
+
+    Uses the exact closed-form quadratic root when ``n == 2`` and a guaranteed-monotonic
+    bracketed solver for general ``n > 0``. For noisy/high-Rt samples whose conductivity falls
+    below the clay-bound water floor ``(phit^m / a) * Swb^n / Rwb`` (i.e. ``Swt < Swb``), the
+    mixing relation continuously reduces to pure bound-water Archie ``(a * Rwb / (phit^m * Rt))^(1/n)``
+    so conductivity remains strictly monotonic across all ``Rw, Rwb > 0`` (including high-salinity
+    regimes where ``Rwb > Rw``).
 
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
         rw (np.ndarray or float): Formation (free) water resistivity [ohm.m].
         phit (np.ndarray or float): Total porosity [fraction].
-        a (float): Tortuosity factor.
-        m (float): Cementation exponent.
-        n (float): Saturation exponent.
+        a (np.ndarray or float): Tortuosity factor.
+        m (np.ndarray or float): Intrinsic cementation exponent (m0).
+        n (np.ndarray or float): Saturation exponent.
         swb (np.ndarray or float): Bound water saturation [fraction of total porosity].
         rwb (np.ndarray or float): Bound water resistivity [ohm.m].
 
@@ -181,23 +209,131 @@ def dual_water_saturation(rt, rw, phit, a, m, n, swb, rwb):
         Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     logger.debug("Calculating dual water saturation")
-    # Initial guess
-    swt = 1
-    swt_i = 0
-    logger.debug("Starting iterative solution for dual water model")
+    is_scalar = all(np.ndim(x) == 0 for x in (rt, rw, phit, a, m, n, swb, rwb))
+    rt_a, rw_a, phit_a, a_a, m_a, n_a, swb_a, rwb_a = np.broadcast_arrays(
+        np.asarray(rt, dtype=float),
+        np.asarray(rw, dtype=float),
+        np.asarray(phit, dtype=float),
+        np.asarray(a, dtype=float),
+        np.asarray(m, dtype=float),
+        np.asarray(n, dtype=float),
+        np.asarray(swb, dtype=float),
+        np.asarray(rwb, dtype=float),
+    )
 
-    # Use tqdm for progress bar during iterations
-    for _ in tqdm(range(50), desc="Dual water iteration"):
-        fx = phit**m * swt**n / a * (1 / rw * (swb / swt) * (1 / rwb - 1 / rw)) - 1 / rt
-        delta_sat = abs(swt - swt_i) / 2
-        swt_i = swt
-        swt = np.where(fx < 0, swt + delta_sat, swt - delta_sat)
+    valid_mask = (
+        np.isfinite(rt_a)
+        & (rt_a > 0.0)
+        & np.isfinite(rw_a)
+        & (rw_a > 0.0)
+        & np.isfinite(phit_a)
+        & (phit_a > 0.0)
+        & np.isfinite(a_a)
+        & (a_a > 0.0)
+        & np.isfinite(m_a)
+        & (m_a > 0.0)
+        & np.isfinite(n_a)
+        & (n_a > 0.0)
+        & np.isfinite(swb_a)
+        & np.isfinite(rwb_a)
+        & (rwb_a > 0.0)
+    )
 
-    logger.debug(f"Dual water saturation range: {swt.min():.3f} - {swt.max():.3f}")
-    # Post process only valid data
-    invalid_mask = ~((rt > 0) & np.isfinite(rt) & (phit > 0) & np.isfinite(phit))
-    swt[invalid_mask] = 1.0
-    return swt
+    swt = np.ones(rt_a.shape, dtype=float)
+    if np.any(valid_mask):
+        rt_v = rt_a[valid_mask]
+        rw_v = rw_a[valid_mask]
+        phit_v = phit_a[valid_mask]
+        a_v = a_a[valid_mask]
+        m_v = m_a[valid_mask]
+        n_v = n_a[valid_mask]
+        swb_v = np.clip(swb_a[valid_mask], 0.0, 1.0)
+        rwb_v = rwb_a[valid_mask]
+
+        cw = 1.0 / rw_v
+        cwb = 1.0 / rwb_v
+        # rhs = Ct / (phit^m / a) = a / (phit^m * Rt)
+        rhs = a_v / (np.power(phit_v, m_v) * rt_v)
+        g_swb = cwb * np.power(swb_v, n_v)
+
+        swt_v = np.empty_like(rhs, dtype=float)
+
+        # Case 1: Below clay-bound water conductivity floor -> pure bound-water Archie
+        below_floor = (swb_v > 0.0) & (rhs < g_swb)
+        if np.any(below_floor):
+            swt_v[below_floor] = np.power(
+                rhs[below_floor] / cwb[below_floor], 1.0 / n_v[below_floor]
+            )
+
+        # Case 2: Standard Dual Water domain (Swt >= Swb)
+        above_floor = ~below_floor
+        if np.any(above_floor):
+            is_quad = above_floor & (np.abs(n_v - 2.0) < 1e-12)
+            if np.any(is_quad):
+                cw_q = cw[is_quad]
+                cwb_q = cwb[is_quad]
+                swb_q = swb_v[is_quad]
+                rhs_q = rhs[is_quad]
+                bq = swb_q * (cwb_q - cw_q)
+                disc = np.maximum(bq * bq + 4.0 * cw_q * rhs_q, 0.0)
+                sqrt_disc = np.sqrt(disc)
+                # Numerically stable positive root avoiding cancellation for both signs of bq
+                swt_v[is_quad] = np.where(
+                    bq > 0.0,
+                    (2.0 * rhs_q) / (bq + sqrt_disc),
+                    (-bq + sqrt_disc) / (2.0 * cw_q),
+                )
+
+            is_gen = above_floor & (~is_quad)
+            if np.any(is_gen):
+                cw_g = cw[is_gen]
+                cwb_g = cwb[is_gen]
+                swb_g = swb_v[is_gen]
+                n_g = n_v[is_gen]
+                rhs_g = rhs[is_gen]
+
+                # Direct Archie when Swb == 0
+                zero_swb = swb_g <= 0.0
+                swt_g = np.empty_like(rhs_g, dtype=float)
+                if np.any(zero_swb):
+                    swt_g[zero_swb] = np.power(
+                        rhs_g[zero_swb] / cw_g[zero_swb], 1.0 / n_g[zero_swb]
+                    )
+                nz = ~zero_swb
+                if np.any(nz):
+                    cw_nz = cw_g[nz]
+                    cwb_nz = cwb_g[nz]
+                    swb_nz = swb_g[nz]
+                    n_nz = n_g[nz]
+                    rhs_nz = rhs_g[nz]
+                    diff_c = cwb_nz - cw_nz
+
+                    lo = swb_nz.copy()
+                    c_min = np.minimum(cw_nz, cwb_nz)
+                    hi = (
+                        np.maximum(lo, np.power(rhs_nz / c_min, 1.0 / n_nz))
+                        * (1.0 + 1e-9)
+                        + 1e-9
+                    )
+                    for _ in range(60):
+                        mid = 0.5 * (lo + hi)
+                        f_mid = (
+                            cw_nz * np.power(mid, n_nz)
+                            + swb_nz * diff_c * np.power(mid, n_nz - 1.0)
+                            - rhs_nz
+                        )
+                        lo = np.where(f_mid < 0.0, mid, lo)
+                        hi = np.where(f_mid < 0.0, hi, mid)
+                    swt_g[nz] = 0.5 * (lo + hi)
+                swt_v[is_gen] = swt_g
+
+        swt[valid_mask] = swt_v
+
+    if swt.size > 0:
+        logger.debug(
+            f"Dual water saturation range: {float(np.nanmin(swt)):.3f} - {float(np.nanmax(swt)):.3f}"
+        )
+    return float(swt.item()) if is_scalar else swt
 
 
 def indonesian_saturation(rt, rw, phie, vsh, rsh, a, m, n):
@@ -350,16 +486,94 @@ def connectivity_saturation(rt, rw, phit, mu=2, chi_w=0):
 
 def estimate_swb(phit, vsh, nphi_sh):
     """Estimate bound water saturation based on dual water model.
+
+    Computes ``Swb = clip(vsh * nphi_sh / phit, 0, 1)``, returning ``1.0`` where ``phit <= 0``
+    and ``NaN`` where inputs are non-finite.
+
     Args:
         phit (np.ndarray or float): Total porosity in fraction.
         vsh (np.ndarray or float): Volume of shale in fraction.
-        nphi_sh (np.ndarray or float): Neutron porosity reading in a nearby 100% shale interval in fraction.
+        nphi_sh (np.ndarray or float): Shale porosity (PHIT_SH or NPHI_SH) in a 100% shale interval [fraction].
 
     Returns:
-        np.ndarray or float: Bound water saturation.
+        np.ndarray or float: Bound water saturation [0-1].
     """
-    swb = vsh * nphi_sh / phit
-    return swb
+    is_scalar = all(np.ndim(x) == 0 for x in (phit, vsh, nphi_sh))
+    phit_a, vsh_a, nphi_a = np.broadcast_arrays(
+        np.asarray(phit, dtype=float),
+        np.asarray(vsh, dtype=float),
+        np.asarray(nphi_sh, dtype=float),
+    )
+    finite = np.isfinite(phit_a) & np.isfinite(vsh_a) & np.isfinite(nphi_a)
+    has_pore = finite & (phit_a > 1e-6)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        raw = np.clip(vsh_a, 0.0, 1.0) * np.clip(nphi_a, 0.0, 1.0) / phit_a
+    swb = np.full(phit_a.shape, np.nan, dtype=float)
+    swb = np.where(has_pore, np.clip(raw, 0.0, 1.0), swb)
+    swb = np.where(finite & ~has_pore, 1.0, swb)
+    return float(swb.item()) if is_scalar else swb
+
+
+def estimate_rwb(
+    method: str = "shale",
+    phit_sh=None,
+    rsh=2.0,
+    a=1.0,
+    m=2.0,
+    temp_c=None,
+    rwb_ref: float = 0.146,
+    temp_ref: float = 25.0,
+):
+    """Estimate Dual-Water clay-bound water resistivity Rwb [ohm.m].
+
+    Supports two physically grounded estimation modes:
+      * ``'shale'``: Pure-shale calibration ``Rwb = phit_sh^m * Rsh / a``, ensuring a 100%
+        water-bearing pure shale (``Swb = 1, phit = phit_sh, Rt = Rsh``) yields ``Swt = 1.0``.
+      * ``'clavier_temp'``: Clavier, Coates & Dumanoir (1984) bound-water resistivity shifted
+        to formation temperature via Arps' relation
+        ``Rwb(T) = rwb_ref * (temp_ref + 21.5) / (T + 21.5)``, where ``rwb_ref ≈ 0.146 ohm.m``
+        at 25 degC (from ``v_Q = 0.30 cm3/meq`` and ``beta_25 = 2.05 S·m2/meq``).
+
+    Args:
+        method (str, optional): ``'shale'`` or ``'clavier_temp'``. Defaults to ``'shale'``.
+        phit_sh (np.ndarray or float, optional): Shale total porosity [fraction] for ``'shale'`` mode.
+        rsh (np.ndarray or float, optional): Pure shale resistivity [ohm.m] for ``'shale'`` mode.
+        a (np.ndarray or float, optional): Tortuosity factor. Defaults to 1.0.
+        m (np.ndarray or float, optional): Intrinsic cementation exponent (m0). Defaults to 2.0.
+        temp_c (np.ndarray or float, optional): Formation temperature [degC] for ``'clavier_temp'`` mode.
+        rwb_ref (float, optional): Reference bound-water resistivity at ``temp_ref`` [ohm.m]. Defaults to 0.146.
+        temp_ref (float, optional): Reference temperature [degC]. Defaults to 25.0.
+
+    Returns:
+        np.ndarray or float: Bound-water resistivity Rwb [ohm.m], clipped to ``[1e-4, 100.0]``.
+    """
+    meth = str(method or "shale").strip().lower()
+    if meth in ("clavier_temp", "temp", "temperature", "clavier"):
+        t_in = temp_ref if temp_c is None else temp_c
+        is_scalar = np.ndim(t_in) == 0
+        t_arr = np.asarray(t_in, dtype=float)
+        t_safe = np.where(np.isfinite(t_arr), np.clip(t_arr, 2.0, 250.0), temp_ref)
+        rwb = float(max(rwb_ref, 1e-4)) * (float(temp_ref) + 21.5) / (t_safe + 21.5)
+        rwb = np.clip(rwb, 1e-4, 100.0)
+        return float(rwb.item()) if is_scalar else rwb
+
+    # Default: pure-shale calibration Rwb = phit_sh^m * Rsh / a
+    phi_in = 0.15 if phit_sh is None else phit_sh
+    is_scalar = all(np.ndim(x) == 0 for x in (phi_in, rsh, a, m))
+    phi_a, rsh_a, a_a, m_a = np.broadcast_arrays(
+        np.asarray(phi_in, dtype=float),
+        np.asarray(rsh, dtype=float),
+        np.asarray(a, dtype=float),
+        np.asarray(m, dtype=float),
+    )
+    phi_safe = np.where(
+        np.isfinite(phi_a) & (phi_a > 1e-3), np.clip(phi_a, 1e-3, 1.0), 0.15
+    )
+    rsh_safe = np.where(np.isfinite(rsh_a) & (rsh_a > 1e-4), rsh_a, 2.0)
+    a_safe = np.where(np.isfinite(a_a) & (a_a > 1e-4), a_a, 1.0)
+    m_safe = np.where(np.isfinite(m_a) & (m_a > 0.1), np.clip(m_a, 0.5, 4.0), 2.0)
+    rwb = np.clip((np.power(phi_safe, m_safe) * rsh_safe) / a_safe, 1e-4, 100.0)
+    return float(rwb.item()) if is_scalar else rwb
 
 
 def estimate_chi_w(s_cw, phit, sigma_cw, sigma_w, mu=2):
@@ -479,26 +693,32 @@ def estimate_b_waxman_smits(T, rw):
     """Estimate the B parameter (equivalent conductance) for the Waxman-Smits model.
 
     This function uses the empirical relationship proposed by Juhasz (1981) which
-    relates B to formation temperature and water resistivity.
+    relates B to formation temperature and water resistivity, clamped to be
+    non-negative (preventing unphysical negative conductance below ~5.8 °C).
 
     Args:
         T (np.ndarray or float): Formation temperature in degrees Celsius.
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
 
     Returns:
-        np.ndarray or float: The B parameter for the Waxman-Smits equation.
+        np.ndarray or float: The B parameter for the Waxman-Smits equation [S·m²/meq].
 
     References:
         Juhasz, I. (1981). Normalized Qv—The Key to Shaly Sand Evaluation Using the Waxman-Smits Equation
         in the Absence of Core Data. SPWLA 22nd Annual Logging Symposium.
     """
     logger.debug("Estimating B parameter for Waxman-Smits (Juhasz 1981)")
-    B = (-1.28 + 0.225 * T - 0.0004059 * T**2) / (1 + (0.045 * T - 0.27) * rw**1.23)
-    b_arr = np.asarray(B)
-    logger.debug(
-        f"B parameter range: {float(b_arr.min()):.3f} - {float(b_arr.max()):.3f}"
-    )
-    return B
+    is_scalar = np.isscalar(T) and np.isscalar(rw)
+    t_arr = np.asarray(T, dtype=float)
+    rw_arr = np.maximum(np.asarray(rw, dtype=float), 1e-6)
+    num = np.maximum(-1.28 + 0.225 * t_arr - 0.0004059 * t_arr**2, 0.0)
+    denom = np.maximum(1.0 + (0.045 * t_arr - 0.27) * np.power(rw_arr, 1.23), 1e-6)
+    B = num / denom
+    if B.size > 0 and np.any(np.isfinite(B)):
+        logger.debug(
+            f"B parameter range: {float(np.nanmin(B)):.3f} - {float(np.nanmax(B)):.3f}"
+        )
+    return float(B.item()) if is_scalar else B
 
 
 def estimate_rw_temperature_salinity(temp_formation, water_salinity):
@@ -992,16 +1212,22 @@ def estimate_m_indonesian(rt, rw, phie, vsh, rsh):
 
 
 def estimate_m_star(m_apparent, b_parameter, qv, rw, phi):
-    """Estimate intrinsic cementation exponent (m*) from apparent Archie m in shaly sand.
+    """Estimate intrinsic cementation exponent (m*) from apparent Archie m in a shaly water zone.
 
-    Corrects an apparent cementation exponent for excess clay conductivity using
-    the Waxman-Smits conductivity factor ``1 + B * Qv * Rw``:
+    Corrects an **apparent** cementation exponent inverted from a 100% water-saturated
+    shaly formation (``m_app = ln(a * Rw / Ro) / ln(phi)``) for excess clay conductivity
+    using the Waxman-Smits formation-factor relation:
 
-    ``F* = F * (1 + B * Qv * Rw)`` with ``F = phi**(-m)`` and ``F* = phi**(-m*)``
-    gives ``m* = m - ln(1 + B * Qv * Rw) / ln(phi)`` (so ``m* >= m`` since ``ln(phi) < 0``).
+    ``F* = F * (1 + B * Qv * Rw)`` with ``F = phi**(-m_app)`` and ``F* = phi**(-m*)``
+    gives ``m* = m_app - ln(1 + B * Qv * Rw) / ln(phi)`` (so ``m* >= m_app`` since ``ln(phi) < 0``).
+
+    Note:
+        Do **not** apply this to an already clean-rock cementation exponent ``m`` and then
+        pass the result into ``waxman_smits_saturation`` — doing so algebraically cancels
+        the ``(1 + B * Qv * Rw)`` clay-conductivity term at ``Sw = 1``.
 
     Args:
-        m_apparent (np.ndarray or float): Apparent Archie cementation exponent (m).
+        m_apparent (np.ndarray or float): Apparent Archie cementation exponent inverted from a shaly water leg.
         b_parameter (np.ndarray or float): Waxman-Smits equivalent clay conductance B [S·m²/meq].
         qv (np.ndarray or float): Cation exchange capacity per unit pore volume [meq/cm³].
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
@@ -1013,9 +1239,9 @@ def estimate_m_star(m_apparent, b_parameter, qv, rw, phi):
     clay_correction_factor = np.maximum(1.0, 1.0 + (b_parameter * qv * rw))
     phi_safe = np.clip(phi, 1e-4, 0.999)
 
-    # F* = F * (1 + B * Qv * Rw)  =>  phi**(-m*) = phi**(-m) * clay_correction_factor
-    # -m* * ln(phi) = -m * ln(phi) + ln(clay_correction_factor)
-    # m* = m - ln(clay_correction_factor) / ln(phi)
+    # F* = F * (1 + B * Qv * Rw)  =>  phi**(-m*) = phi**(-m_app) * clay_correction_factor
+    # -m* * ln(phi) = -m_app * ln(phi) + ln(clay_correction_factor)
+    # m* = m_app - ln(clay_correction_factor) / ln(phi)
     m_star = m_apparent - np.log(clay_correction_factor) / np.log(phi_safe)
 
     return m_star
@@ -1284,11 +1510,17 @@ def calibrate_water_leg_m(
     min_phit=0.03,
     max_phit=0.45,
     a=1.0,
+    b_parameter=None,
+    qv=None,
+    swb=None,
+    rwb=None,
 ):
-    """Calibrate cementation exponent (m) strictly from a 100% water-bearing zone.
+    """Calibrate cementation exponent (m, m*, or m0) strictly from a 100% water-bearing zone.
 
-    Inverts either Archie (for clean water sand) or Indonesian (for shaly water sand)
-    assuming Sw = 1.0. Computes distribution metrics and linear regression m = a*phi + b.
+    Inverts Archie (for clean water sand), Indonesian (for shaly water sand),
+    Waxman-Smits (for intrinsic ``m*`` from apparent water-leg ``m_app``), or
+    Dual Water (for intrinsic ``m0`` using ``swb`` and ``rwb``) assuming Sw = 1.0.
+    Computes distribution metrics and linear regression m = a*phi + b.
 
     Args:
         rt (np.ndarray): True resistivity in the water leg [ohm.m].
@@ -1296,12 +1528,20 @@ def calibrate_water_leg_m(
         phit (np.ndarray): Porosity in the water leg [fraction].
         vsh (np.ndarray, optional): Shale volume [fraction]. Defaults to None.
         rsh (float, optional): Shale resistivity [ohm.m]. Defaults to 2.0.
-        method (str, optional): 'archie' or 'indonesian'. Defaults to 'archie'.
+        method (str, optional): 'archie', 'indonesian', 'waxman_smits', or 'dual_water'. Defaults to 'archie'.
         vsh_cutoff (float, optional): Maximum Vsh for clean sand in Archie mode. Defaults to 0.30.
         min_phit (float, optional): Minimum porosity cutoff. Defaults to 0.03.
         max_phit (float, optional): Maximum porosity cutoff. Defaults to 0.45.
-        a (float, optional): Tortuosity factor used in the Archie and Indonesian
-            inversions. Non-positive or non-finite values fall back to 1.0. Defaults to 1.0.
+        a (float, optional): Tortuosity factor used in the Archie, Indonesian, Waxman-Smits,
+            and Dual Water inversions. Non-positive or non-finite values fall back to 1.0. Defaults to 1.0.
+        b_parameter (np.ndarray or float, optional): Waxman-Smits clay counterion conductance B
+            [S·m²/meq] for ``method='waxman_smits'``. Defaults to None.
+        qv (np.ndarray or float, optional): Cation exchange capacity per unit pore volume Qv
+            [meq/cm³] for ``method='waxman_smits'``. Defaults to None.
+        swb (np.ndarray or float, optional): Clay-bound water saturation [fraction] for ``method='dual_water'``.
+            Defaults to None (treated as 0.0).
+        rwb (np.ndarray or float, optional): Bound-water resistivity [ohm.m] for ``method='dual_water'``.
+            Defaults to None (falls back to ``rw``).
 
     Returns:
         dict: Calibrated results containing:
@@ -1361,6 +1601,55 @@ def calibrate_water_leg_m(
             np.sqrt(a * rw_arr[diff_mask]) * diff[diff_mask]
         )
         valid_mask = diff_mask
+    elif method == "waxman_smits":
+        calc_m = np.full(n, np.nan, dtype=float)
+        b_arr = (
+            np.broadcast_to(np.asarray(b_parameter, dtype=float), (n,)).ravel()
+            if b_parameter is not None
+            else np.zeros(n, dtype=float)
+        )
+        qv_arr = (
+            np.broadcast_to(np.asarray(qv, dtype=float), (n,)).ravel()
+            if qv is not None
+            else np.zeros(n, dtype=float)
+        )
+        ws_valid = (
+            valid_mask & np.isfinite(b_arr) & np.isfinite(qv_arr) & (qv_arr >= 0.0)
+        )
+        if np.any(ws_valid):
+            m_app = np.log(a * rw_arr[ws_valid] / rt_arr[ws_valid]) / np.log(
+                phit_arr[ws_valid]
+            )
+            calc_m[ws_valid] = estimate_m_star(
+                m_app,
+                np.maximum(b_arr[ws_valid], 0.0),
+                qv_arr[ws_valid],
+                rw_arr[ws_valid],
+                phit_arr[ws_valid],
+            )
+        valid_mask = ws_valid
+    elif method == "dual_water":
+        calc_m = np.full(n, np.nan, dtype=float)
+        swb_arr = (
+            np.broadcast_to(np.asarray(swb, dtype=float), (n,)).ravel()
+            if swb is not None
+            else np.zeros(n, dtype=float)
+        )
+        rwb_arr = (
+            np.broadcast_to(np.asarray(rwb, dtype=float), (n,)).ravel()
+            if rwb is not None
+            else rw_arr.copy()
+        )
+        dw_valid = (
+            valid_mask & np.isfinite(swb_arr) & np.isfinite(rwb_arr) & (rwb_arr > 0.0)
+        )
+        if np.any(dw_valid):
+            swb_c = np.clip(swb_arr[dw_valid], 0.0, 1.0)
+            cw_eff = (1.0 - swb_c) / rw_arr[dw_valid] + swb_c / rwb_arr[dw_valid]
+            calc_m[dw_valid] = np.log(a / (rt_arr[dw_valid] * cw_eff)) / np.log(
+                phit_arr[dw_valid]
+            )
+        valid_mask = dw_valid
     elif is_unit_a_continuous_m_model(method):
         calc_m = compute_continuous_m(phit_arr, method=method)
     else:
@@ -1778,7 +2067,9 @@ def hingle_plot(
         )
         fig.colorbar(sc, ax=ax, pad=0.02)
     else:
-        ax.scatter(x_vals, y_vals, marker=".", color="#2563EB", alpha=0.8, label="Log Data")
+        ax.scatter(
+            x_vals, y_vals, marker=".", color="#2563EB", alpha=0.8, label="Log Data"
+        )
 
     # Determine x-axis range robustly so outliers don't crush the reservoir cloud
     phi_ref = 0.40
@@ -1823,12 +2114,20 @@ def hingle_plot(
 
     ax.set_xlim(0.0, x_max)
     if ptype == "RHOB":
-        y_top = min(float(np.nanmin(y_vals)) - 0.05 if y_vals.size else 1.9, mat - 0.40 * abs(fl - mat))
-        y_bot = max(float(np.nanmax(y_vals)) + 0.05 if y_vals.size else 2.95, mat + 0.15)
+        y_top = min(
+            float(np.nanmin(y_vals)) - 0.05 if y_vals.size else 1.9,
+            mat - 0.40 * abs(fl - mat),
+        )
+        y_bot = max(
+            float(np.nanmax(y_vals)) + 0.05 if y_vals.size else 2.95, mat + 0.15
+        )
         ax.set_ylim(y_bot, y_top)  # Inverted: porosity increases upward
     elif ptype == "DTC":
         y_bot = min(float(np.nanmin(y_vals)) - 5.0 if y_vals.size else 40.0, mat - 5.0)
-        y_top = max(float(np.nanmax(y_vals)) + 5.0 if y_vals.size else 130.0, mat + 0.40 * (fl - mat))
+        y_top = max(
+            float(np.nanmax(y_vals)) + 5.0 if y_vals.size else 130.0,
+            mat + 0.40 * (fl - mat),
+        )
         ax.set_ylim(y_bot, y_top)
     else:
         y_top = max(float(np.nanmax(y_vals)) * 1.1 if y_vals.size else 0.4, 0.4)
@@ -2593,6 +2892,161 @@ def analyze_transition_zone(
     }
 
 
+def effective_3phase_ghc_and_ift(
+    depth: np.ndarray | float,
+    fwl: float,
+    goc: Optional[float],
+    gw: float,
+    goil: float,
+    ggas: float,
+    ift_oil: float,
+    ift_gas: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute effective hydrocarbon density and IFT for a continuous 3-phase column
+    (Gas above GOC, Oil between GOC and FWL, Water below FWL) so capillary pressure is
+    exact and continuous across GOC:
+        Pc(z) = (fwl - goc)*(gw - goil)*c + (goc - z)*(gw - ggas)*c   for z < goc
+        Pc(z) = (fwl - z)*(gw - goil)*c                               for goc <= z < fwl
+    """
+    d_arr = np.asarray(depth, dtype=float)
+    if goc is None or not np.isfinite(goc):
+        return np.full_like(d_arr, float(goil), dtype=float), np.full_like(
+            d_arr, float(ift_oil), dtype=float
+        )
+    goc_f = float(goc)
+    fwl_f = float(fwl)
+    if goc_f >= fwl_f:
+        # No oil leg — gas directly over water
+        return np.full_like(d_arr, float(ggas), dtype=float), np.full_like(
+            d_arr, float(ift_gas), dtype=float
+        )
+    in_gas = d_arr < goc_f
+    h_tot = np.maximum(fwl_f - d_arr, 1e-6)
+    h_oil = fwl_f - goc_f
+    h_gas = np.maximum(goc_f - d_arr, 0.0)
+    eff_delta_rho = (h_oil * (gw - goil) + h_gas * (gw - ggas)) / h_tot
+    eff_ghc_gas = gw - eff_delta_rho
+    ghc_out = np.where(in_gas, eff_ghc_gas, float(goil))
+    ift_out = np.where(in_gas, float(ift_gas), float(ift_oil))
+    return ghc_out, ift_out
+
+
+def _normalize_zone_groups(
+    zone_groups: Optional[list[dict]] = None,
+) -> tuple[
+    dict[str, str],
+    dict[str, list[str]],
+    dict[str, str],
+    dict[str, float],
+    dict[str, float],
+    dict[str, float],
+    dict[tuple[str, str], str],
+    dict[str, str],
+    dict[str, str],
+]:
+    """Parse zone-group specifications into lookup maps for hydraulic-system analysis.
+
+    Returns:
+        (zone_to_group_ci, group_members, group_fluid_system, group_mdt_fwl,
+         group_mdt_tol, group_goc, block_zone_to_group_ci, group_fault_block,
+         group_pressure_system)
+    """
+    zone_to_group: dict[str, str] = {}
+    group_members: dict[str, list[str]] = {}
+    group_fluid_system: dict[str, str] = {}
+    group_mdt_fwl: dict[str, float] = {}
+    group_mdt_tol: dict[str, float] = {}
+    group_goc: dict[str, float] = {}
+    block_zone_to_group: dict[tuple[str, str], str] = {}
+    group_fault_block: dict[str, str] = {}
+    group_pressure_system: dict[str, str] = {}
+
+    if not zone_groups:
+        return (
+            zone_to_group,
+            group_members,
+            group_fluid_system,
+            group_mdt_fwl,
+            group_mdt_tol,
+            group_goc,
+            block_zone_to_group,
+            group_fault_block,
+            group_pressure_system,
+        )
+
+    for spec in zone_groups:
+        if not isinstance(spec, dict):
+            continue
+        raw_name = str(spec.get("name") or "").strip()
+        raw_zones = spec.get("zones") or []
+        clean_zones: list[str] = []
+        seen_z: set[str] = set()
+        for rz in raw_zones:
+            z_str = str(rz or "").strip()
+            if not z_str:
+                continue
+            z_up = z_str.upper()
+            if z_up not in seen_z:
+                seen_z.add(z_up)
+                clean_zones.append(z_str)
+        if not raw_name or not clean_zones:
+            continue
+        group_members[raw_name] = clean_zones
+        fb_raw = str(spec.get("fault_block") or "").strip()
+        ps_raw = str(spec.get("pressure_system") or "").strip()
+        if fb_raw:
+            group_fault_block[raw_name] = fb_raw
+            for z_str in clean_zones:
+                block_zone_to_group[(fb_raw.upper(), z_str.upper())] = raw_name
+        else:
+            for z_str in clean_zones:
+                zone_to_group[z_str.upper()] = raw_name
+        if ps_raw:
+            group_pressure_system[raw_name] = ps_raw
+
+        fl_raw = str(spec.get("fluid_system") or "").strip().lower()
+        if fl_raw in ("gas", "gas_water", "gas-water"):
+            group_fluid_system[raw_name] = "gas"
+        elif fl_raw in ("oil", "oil_water", "oil-water"):
+            group_fluid_system[raw_name] = "oil"
+        elif fl_raw in (
+            "gas_oil_water",
+            "3phase",
+            "3_phase",
+            "oil_gas",
+            "gas-oil-water",
+        ):
+            group_fluid_system[raw_name] = "gas_oil_water"
+        elif fl_raw == "auto":
+            group_fluid_system[raw_name] = "auto"
+
+        for src_key, target_map in (
+            ("mdt_fwl", group_mdt_fwl),
+            ("mdt_tolerance", group_mdt_tol),
+            ("goc", group_goc),
+        ):
+            raw_v = spec.get(src_key)
+            if raw_v is not None:
+                try:
+                    fv = float(raw_v)
+                    if np.isfinite(fv):
+                        target_map[raw_name] = fv
+                except (TypeError, ValueError):
+                    pass
+
+    return (
+        zone_to_group,
+        group_members,
+        group_fluid_system,
+        group_mdt_fwl,
+        group_mdt_tol,
+        group_goc,
+        block_zone_to_group,
+        group_fault_block,
+        group_pressure_system,
+    )
+
+
 def optimize_fwl(
     df: pd.DataFrame | dict,
     model: str = "leverett_j",
@@ -2630,6 +3084,11 @@ def optimize_fwl(
     solve_per_well: bool = True,
     solve_per_zone: bool = True,
     zone_col: str = "ZONES",
+    zone_groups: Optional[list[dict]] = None,
+    fluid_system_by_zone: Optional[dict[str, str]] = None,
+    goc: Optional[float] = None,
+    goc_by_zone: Optional[dict[str, float]] = None,
+    mdt_priors_by_zone: Optional[dict[str, dict[str, float]]] = None,
     optimize_shm_params: bool = False,
     saturation_method: str = "archie",
     archie_params: dict = None,
@@ -2903,6 +3362,114 @@ def optimize_fwl(
 
     contact_type = "GWC" if is_gas_sys else "OWC"
 
+    # 2c. Resolve hydraulic zone groups & optional per-system/zone fluid, GOC & MDT prior overrides
+    (
+        zone_to_group_ci,
+        group_members_map,
+        group_fluid_map,
+        group_mdt_fwl_map,
+        group_mdt_tol_map,
+        group_goc_map,
+        block_zone_to_group_ci,
+        group_fault_block_map,
+        group_pressure_system_map,
+    ) = _normalize_zone_groups(zone_groups)
+    fluid_by_key_ci: dict[str, str] = {}
+    for zk, fv in (fluid_system_by_zone or {}).items():
+        zk_clean = str(zk or "").strip().upper()
+        fv_norm = str(fv or "").strip().lower()
+        if not zk_clean:
+            continue
+        if fv_norm in ("gas", "gas_water", "gas-water"):
+            fluid_by_key_ci[zk_clean] = "gas"
+        elif fv_norm in ("oil", "oil_water", "oil-water"):
+            fluid_by_key_ci[zk_clean] = "oil"
+        elif fv_norm in (
+            "gas_oil_water",
+            "3phase",
+            "3_phase",
+            "oil_gas",
+            "gas-oil-water",
+        ):
+            fluid_by_key_ci[zk_clean] = "gas_oil_water"
+        elif fv_norm == "auto":
+            fluid_by_key_ci[zk_clean] = "auto"
+    for gname, gfl in group_fluid_map.items():
+        fluid_by_key_ci[gname.upper()] = gfl
+
+    goc_by_key_ci: dict[str, float] = {}
+    for zk, gv in (goc_by_zone or {}).items():
+        zk_u = str(zk or "").strip().upper()
+        if zk_u and gv is not None and np.isfinite(float(gv)):
+            goc_by_key_ci[zk_u] = float(gv)
+    for gname, ggoc in group_goc_map.items():
+        goc_by_key_ci[gname.upper()] = ggoc
+
+    mdt_prior_by_key_ci: dict[str, dict[str, float]] = {}
+    for zk, pv in (mdt_priors_by_zone or {}).items():
+        zk_u = str(zk or "").strip().upper()
+        if not zk_u or not isinstance(pv, dict):
+            continue
+        fwl_p = pv.get("fwl")
+        if fwl_p is not None and np.isfinite(float(fwl_p)):
+            entry_p: dict[str, float] = {"fwl": float(fwl_p)}
+            tol_p = pv.get("tolerance")
+            if tol_p is not None and np.isfinite(float(tol_p)) and float(tol_p) > 0:
+                entry_p["tolerance"] = float(tol_p)
+            mdt_prior_by_key_ci[zk_u] = entry_p
+    for gname, gm_fwl in group_mdt_fwl_map.items():
+        entry_g: dict[str, float] = {"fwl": float(gm_fwl)}
+        if gname in group_mdt_tol_map and group_mdt_tol_map[gname] > 0:
+            entry_g["tolerance"] = float(group_mdt_tol_map[gname])
+        mdt_prior_by_key_ci[gname.upper()] = entry_g
+
+    global_is_3phase = fl_sys in (
+        "gas_oil_water",
+        "3phase",
+        "3_phase",
+        "oil_gas",
+        "gas-oil-water",
+    )
+    global_goc_val = (
+        float(goc) if (goc is not None and np.isfinite(float(goc))) else None
+    )
+
+    resolved_zone_col_pre = (
+        zone_col
+        if zone_col in work_df.columns
+        else ("ZONE" if "ZONE" in work_df.columns else None)
+    )
+    if resolved_zone_col_pre is not None and fluid_by_key_ci:
+        z_pre_arr = (
+            work_df[resolved_zone_col_pre].fillna("Unknown").astype(str).to_numpy()
+        )
+        for idx_z, raw_z in enumerate(z_pre_arr):
+            rz_up = raw_z.strip().upper()
+            sys_n = zone_to_group_ci.get(rz_up, raw_z.strip())
+            ov_fl = fluid_by_key_ci.get(sys_n.upper()) or fluid_by_key_ci.get(rz_up)
+            if ov_fl == "gas":
+                ghc_sample_arr[idx_z] = float(ggas)
+                ift_sample_arr[idx_z] = float(ift_gas)
+            elif ov_fl == "oil":
+                ghc_sample_arr[idx_z] = float(ghc)
+                ift_sample_arr[idx_z] = float(ift)
+            elif ov_fl == "gas_oil_water":
+                sys_goc_i = (
+                    goc_by_key_ci.get(sys_n.upper())
+                    or goc_by_key_ci.get(rz_up)
+                    or global_goc_val
+                )
+                if (
+                    sys_goc_i is not None
+                    and np.isfinite(depth_arr[idx_z])
+                    and depth_arr[idx_z] < sys_goc_i
+                ):
+                    ghc_sample_arr[idx_z] = float(ggas)
+                    ift_sample_arr[idx_z] = float(ift_gas)
+                else:
+                    ghc_sample_arr[idx_z] = float(ghc)
+                    ift_sample_arr[idx_z] = float(ift)
+
     # 3. Build valid reservoir mask for optimization
     model_clean = model.strip().lower()
     is_leverett = model_clean in ("leverett_j", "j")
@@ -2993,13 +3560,31 @@ def optimize_fwl(
         cand_params=shm_params,
         subset_mask: np.ndarray = res_mask,
         subset_weights: np.ndarray = w_res,
+        prior_fwl: Optional[float] = mdt_fwl,
+        prior_span: float = d_span,
+        active_goc: Optional[float] = global_goc_val if global_is_3phase else None,
     ) -> float:
+        sub_depths = depth_arr[subset_mask]
+        if active_goc is not None and np.isfinite(active_goc):
+            sub_ghc, sub_ift = effective_3phase_ghc_and_ift(
+                sub_depths,
+                fwl=cand_fwl,
+                goc=active_goc,
+                gw=gw,
+                goil=ghc,
+                ggas=ggas,
+                ift_oil=ift,
+                ift_gas=ift_gas,
+            )
+        else:
+            sub_ghc = ghc_sample_arr[subset_mask]
+            sub_ift = ift_sample_arr[subset_mask]
         sw_pred = predict_sw_shm(
             df=None,
             fwl=cand_fwl,
             model=model,
             shm_params=cand_params,
-            depth=depth_arr[subset_mask],
+            depth=sub_depths,
             phit=phit_arr[subset_mask],
             perm=perm_arr[subset_mask],
             phie=phie_arr[subset_mask] if phie_arr is not None else None,
@@ -3011,10 +3596,10 @@ def optimize_fwl(
                 if isinstance(swirr, str) and swirr in work_df.columns
                 else swirr
             ),
-            ift=ift_sample_arr[subset_mask],
+            ift=sub_ift,
             theta=theta,
             gw=gw,
-            ghc=ghc_sample_arr[subset_mask],
+            ghc=sub_ghc,
             non_reservoir_flags=non_reservoir_flags,
             unit=unit,
             clip=True,
@@ -3038,8 +3623,8 @@ def optimize_fwl(
             resid = sw_obs - sw_pred
             base_err = float(np.sqrt(np.sum(subset_weights * (resid**2))))
 
-        if mdt_fwl is not None and mdt_penalty_weight > 0:
-            norm_dist = (cand_fwl - float(mdt_fwl)) / max(d_span, 1.0)
+        if prior_fwl is not None and mdt_penalty_weight > 0:
+            norm_dist = (cand_fwl - float(prior_fwl)) / max(prior_span, 1.0)
             base_err += float(mdt_penalty_weight) * (norm_dist**2)
 
         return base_err
@@ -3307,9 +3892,12 @@ def optimize_fwl(
     well_metrics_df = pd.DataFrame(well_rows)
     grid_profile_df = pd.DataFrame({"fwl": grid_fwls, "objective_loss": grid_losses})
 
-    # 9. Per-zone FWL optimization & transition zone contacts
+    # 9. Per-system / per-zone FWL optimization & transition zone contacts
     zone_rows = []
     fwl_by_zone: dict[str, float] = {}
+    fwl_by_group: dict[str, float] = {}
+    system_grid_profiles: dict[str, list[dict[str, float]]] = {}
+    system_well_metrics: dict[str, list[dict[str, Any]]] = {}
     resolved_zone_col = (
         zone_col
         if zone_col in work_df.columns
@@ -3317,27 +3905,94 @@ def optimize_fwl(
     )
     if solve_per_zone and resolved_zone_col is not None:
         zones_raw = work_df[resolved_zone_col].fillna("Unknown").astype(str).to_numpy()
+        fb_col_opt = next(
+            (c for c in ("FAULT_BLOCK", "fault_block") if c in work_df.columns),
+            None,
+        )
+        ps_col_opt = next(
+            (c for c in ("PRESSURE_SYSTEM", "pressure_system") if c in work_df.columns),
+            None,
+        )
+        blocks_raw = (
+            work_df[fb_col_opt]
+            .where(work_df[fb_col_opt].notna(), "")
+            .astype(str)
+            .str.strip()
+            .to_numpy()
+            if fb_col_opt
+            else np.array([""] * len(work_df), dtype=object)
+        )
+        psys_raw = (
+            work_df[ps_col_opt]
+            .where(work_df[ps_col_opt].notna(), "")
+            .astype(str)
+            .str.strip()
+            .to_numpy()
+            if ps_col_opt
+            else np.array([""] * len(work_df), dtype=object)
+        )
+        # Detect zones spanning multiple distinct fault blocks so same-named sands
+        # in separate fault blocks do not collide into one FWL.
+        zone_distinct_blocks: dict[str, set[str]] = {}
+        for z_v, fb_v in zip(zones_raw, blocks_raw, strict=False):
+            z_u = z_v.strip().upper()
+            if z_u and fb_v:
+                zone_distinct_blocks.setdefault(z_u, set()).add(fb_v.upper())
+        multi_block_zones = {
+            z_u for z_u, bs in zone_distinct_blocks.items() if len(bs) > 1
+        }
+
+        resolved_systems_list = []
+        for z_v, fb_v in zip(zones_raw, blocks_raw, strict=False):
+            z_c = z_v.strip()
+            z_u = z_c.upper()
+            fb_u = fb_v.upper()
+            if fb_u and (fb_u, z_u) in block_zone_to_group_ci:
+                resolved_systems_list.append(block_zone_to_group_ci[(fb_u, z_u)])
+            elif z_u in zone_to_group_ci:
+                resolved_systems_list.append(zone_to_group_ci[z_u])
+            elif fb_v and z_u in multi_block_zones:
+                resolved_systems_list.append(f"{fb_v} · {z_c}")
+            else:
+                resolved_systems_list.append(z_c)
+        systems_raw = np.array(resolved_systems_list, dtype=object)
         sw_shm_full = sw_shm_full.copy()
         hafwl = hafwl.copy()
         pc_res = pc_res.copy()
-        # Sort unique zones by median depth so zone table is ordered stratigraphically
-        unique_zones = [
-            z
-            for z in pd.unique(zones_raw)
-            if z.strip() and z.strip().upper() not in ("NAN", "NONE", "<NA>")
+        # Sort unique systems by median depth so table is ordered stratigraphically
+        unique_systems = [
+            s
+            for s in pd.unique(systems_raw)
+            if str(s).strip() and str(s).strip().upper() not in ("NAN", "NONE", "<NA>")
         ]
-        unique_zones.sort(
-            key=lambda zn: float(
-                np.nanmedian(depth_arr[zones_raw == zn])
-                if np.any(zones_raw == zn)
+        unique_systems.sort(
+            key=lambda sn: float(
+                np.nanmedian(depth_arr[systems_raw == sn])
+                if np.any(systems_raw == sn)
                 else 0.0
             )
         )
-        for z_name in unique_zones:
-            z_mask = res_mask & (zones_raw == z_name)
+        for sys_name in unique_systems:
+            sys_str = str(sys_name)
+            is_custom_grp = sys_str in group_members_map
+            members_in_data = sorted(
+                {
+                    str(z).strip()
+                    for z in zones_raw[systems_raw == sys_str]
+                    if str(z).strip()
+                    and str(z).strip().upper() not in ("NAN", "NONE", "<NA>")
+                }
+            )
+            member_zones = (
+                list(group_members_map[sys_str])
+                if is_custom_grp
+                else members_in_data or [sys_str]
+            )
+
+            z_mask = res_mask & (systems_raw == sys_str)
             if int(np.sum(z_mask)) < 3:
                 z_mask = (
-                    (zones_raw == z_name)
+                    (systems_raw == sys_str)
                     & np.isfinite(depth_arr)
                     & np.isfinite(sw_log_arr)
                     & np.isfinite(phit_arr)
@@ -3357,7 +4012,54 @@ def optimize_fwl(
             z_low = z_d_min - 0.15 * z_span
             z_high = z_d_max + 0.60 * z_span
 
-            # Physical constraint per zone: FWL >= ODT within this zone
+            sys_prior_rec = mdt_prior_by_key_ci.get(sys_str.upper())
+            if sys_prior_rec is None:
+                for mz in member_zones:
+                    sys_prior_rec = mdt_prior_by_key_ci.get(mz.strip().upper())
+                    if sys_prior_rec is not None:
+                        break
+            sys_mdt_prior = (
+                sys_prior_rec["fwl"] if sys_prior_rec is not None else mdt_fwl
+            )
+            sys_mdt_tol = (
+                sys_prior_rec.get("tolerance")
+                if sys_prior_rec is not None
+                else mdt_tolerance
+            )
+
+            # Resolve system-specific fluid regime & optional 3-phase GOC
+            sys_fl_ov = fluid_by_key_ci.get(sys_str.upper())
+            if sys_fl_ov is None:
+                for mz in member_zones:
+                    sys_fl_ov = fluid_by_key_ci.get(mz.strip().upper())
+                    if sys_fl_ov is not None:
+                        break
+            sys_is_3phase = sys_fl_ov == "gas_oil_water" or (
+                sys_fl_ov is None and global_is_3phase
+            )
+            sys_goc_val: Optional[float] = None
+            if sys_is_3phase:
+                sys_goc_val = goc_by_key_ci.get(sys_str.upper())
+                if sys_goc_val is None:
+                    for mz in member_zones:
+                        sys_goc_val = goc_by_key_ci.get(mz.strip().upper())
+                        if sys_goc_val is not None:
+                            break
+                if sys_goc_val is None:
+                    sys_goc_val = global_goc_val
+
+            if (
+                sys_mdt_prior is not None
+                and sys_mdt_tol is not None
+                and sys_mdt_tol > 0
+            ):
+                z_low = float(sys_mdt_prior) - abs(float(sys_mdt_tol))
+                z_high = float(sys_mdt_prior) + abs(float(sys_mdt_tol))
+            elif sys_mdt_prior is not None:
+                z_low = min(z_low, float(sys_mdt_prior) - 0.25 * z_span)
+                z_high = max(z_high, float(sys_mdt_prior) + 0.25 * z_span)
+
+            # Physical constraint per system: FWL >= ODT within this communicating system
             z_hc_mask = (
                 z_mask & (sw_log_arr < 0.75) & (phit_arr >= max(phit_cutoff, 0.05))
             )
@@ -3380,6 +4082,9 @@ def optimize_fwl(
                         cand_params=active_shm_params,
                         subset_mask=z_mask,
                         subset_weights=z_w,
+                        prior_fwl=sys_mdt_prior,
+                        prior_span=z_span,
+                        active_goc=sys_goc_val,
                     )
                     for f in z_grid
                 ],
@@ -3390,11 +4095,16 @@ def optimize_fwl(
             z_r = float(z_grid[min(len(z_grid) - 1, z_best_i + 2)])
             if z_r > z_l:
                 z_opt = minimize_scalar(
-                    lambda f, _mask=z_mask, _weights=z_w: _compute_loss(
-                        float(f),
-                        cand_params=active_shm_params,
-                        subset_mask=_mask,
-                        subset_weights=_weights,
+                    lambda f, _mask=z_mask, _weights=z_w, _p=sys_mdt_prior, _sp=z_span, _g=sys_goc_val: (
+                        _compute_loss(
+                            float(f),
+                            cand_params=active_shm_params,
+                            subset_mask=_mask,
+                            subset_weights=_weights,
+                            prior_fwl=_p,
+                            prior_span=_sp,
+                            active_goc=_g,
+                        )
                     ),
                     bounds=(z_l, z_r),
                     method="bounded",
@@ -3406,6 +4116,82 @@ def optimize_fwl(
                 )
             else:
                 fwl_zone_opt = float(z_grid[z_best_i])
+
+            if sys_is_3phase:
+                sys_is_gas = False
+                sys_contact_type = "OWC"
+                sys_fluid_label = "gas_oil_water"
+            elif sys_fl_ov == "gas":
+                sys_is_gas = True
+                sys_contact_type = "GWC"
+                sys_fluid_label = "gas"
+            elif sys_fl_ov == "oil":
+                sys_is_gas = False
+                sys_contact_type = "OWC"
+                sys_fluid_label = "oil"
+            elif fl_sys in ("gas", "gas_water", "gas-water"):
+                sys_is_gas = True
+                sys_contact_type = "GWC"
+                sys_fluid_label = "gas"
+            elif fl_sys in ("oil", "oil_water", "oil-water"):
+                sys_is_gas = False
+                sys_contact_type = "OWC"
+                sys_fluid_label = "oil"
+            else:
+                sys_is_gas = bool(np.any(gas_mask_full[z_mask]))
+                sys_contact_type = "GWC" if sys_is_gas else "OWC"
+                sys_fluid_label = "gas" if sys_is_gas else "auto"
+
+            # Per-well FWL spread check within this system (compartmentalization / tilt hint)
+            sys_wells = pd.unique(wells_arr[z_mask])
+            wells_in_sys = int(len(sys_wells))
+            fwl_well_spread: Optional[float] = None
+            sys_w_rows: list[dict[str, Any]] = []
+            if solve_per_well and wells_in_sys >= 1:
+                per_w_fwls: list[float] = []
+                z_grid_sub = z_grid[::3]
+                for sw_name in sys_wells:
+                    sw_mask = z_mask & (wells_arr == sw_name)
+                    n_sw = int(np.sum(sw_mask))
+                    if n_sw < 5:
+                        continue
+                    sw_w = weights[sw_mask]
+                    sw_w = sw_w / np.maximum(np.sum(sw_w), 1e-12)
+                    sw_grid_l = np.array(
+                        [
+                            _compute_loss(
+                                float(f),
+                                cand_params=active_shm_params,
+                                subset_mask=sw_mask,
+                                subset_weights=sw_w,
+                                prior_fwl=None,
+                                prior_span=z_span,
+                            )
+                            for f in z_grid_sub
+                        ],
+                        dtype=float,
+                    )
+                    w_fwl_est = float(z_grid_sub[int(np.argmin(sw_grid_l))])
+                    per_w_fwls.append(w_fwl_est)
+                    sys_w_rows.append(
+                        {
+                            "well_name": str(sw_name),
+                            "n_samples": n_sw,
+                            "fwl_well": round(w_fwl_est, 2),
+                            "fwl_system": round(float(fwl_zone_opt), 2),
+                            "fwl_offset_from_system": round(
+                                float(w_fwl_est - fwl_zone_opt), 2
+                            ),
+                        }
+                    )
+                if len(per_w_fwls) >= 2:
+                    fwl_well_spread = round(float(max(per_w_fwls) - min(per_w_fwls)), 2)
+
+            system_grid_profiles[sys_str] = [
+                {"fwl": round(float(fv), 2), "objective_loss": round(float(lv), 5)}
+                for fv, lv in zip(z_grid[::2], z_losses[::2], strict=True)
+            ]
+            system_well_metrics[sys_str] = sys_w_rows
 
             z_phi = phit_arr[z_mask]
             z_perm = perm_arr[z_mask]
@@ -3424,7 +4210,21 @@ def optimize_fwl(
                 unit=unit,
             )
 
-            z_all_mask = zones_raw == z_name
+            z_all_mask = systems_raw == sys_str
+            if sys_goc_val is not None:
+                z_all_ghc, z_all_ift = effective_3phase_ghc_and_ift(
+                    depth_arr[z_all_mask],
+                    fwl=fwl_zone_opt,
+                    goc=sys_goc_val,
+                    gw=gw,
+                    goil=ghc,
+                    ggas=ggas,
+                    ift_oil=ift,
+                    ift_gas=ift_gas,
+                )
+            else:
+                z_all_ghc = ghc_sample_arr[z_all_mask]
+                z_all_ift = ift_sample_arr[z_all_mask]
             z_sw_pred_all = np.asarray(
                 predict_sw_shm(
                     df=work_df.loc[z_all_mask],
@@ -3432,10 +4232,10 @@ def optimize_fwl(
                     model=model,
                     shm_params=active_shm_params,
                     swirr=swirr[z_all_mask] if isinstance(swirr, np.ndarray) else swirr,
-                    ift=ift_sample_arr[z_all_mask],
+                    ift=z_all_ift,
                     theta=theta,
                     gw=gw,
-                    ghc=ghc_sample_arr[z_all_mask],
+                    ghc=z_all_ghc,
                     depth_col=d_col,
                     phit_col=phit_col,
                     perm_col=perm_col,
@@ -3448,11 +4248,11 @@ def optimize_fwl(
                 ),
                 dtype=float,
             )
-            # Update SW_SHM, HAFWL, PC_RES, and BVW_SHM for this zone using its zone-specific FWL
+            # Update SW_SHM, HAFWL, PC_RES, and BVW_SHM for this system using its system-specific FWL
             sw_shm_full[z_all_mask] = z_sw_pred_all
             z_hafwl = np.maximum(fwl_zone_opt - depth_arr[z_all_mask], 0.0)
             hafwl[z_all_mask] = z_hafwl
-            pc_res[z_all_mask] = z_hafwl * (gw - ghc_sample_arr[z_all_mask]) * conv
+            pc_res[z_all_mask] = z_hafwl * (gw - z_all_ghc) * conv
 
             z_obs = sw_log_arr[z_mask]
             z_pred = sw_shm_full[z_mask]
@@ -3465,18 +4265,60 @@ def optimize_fwl(
                 float(max(0.0, 1.0 - z_ss_res / z_ss_tot)) if z_ss_tot > 1e-12 else 0.0
             )
 
-            fwl_by_zone[str(z_name)] = round(float(fwl_zone_opt), 2)
+            fwl_rounded = round(float(fwl_zone_opt), 2)
+            fwl_by_group[sys_str] = fwl_rounded
+            sys_fb_vals = sorted(
+                {str(b).strip() for b in blocks_raw[z_mask] if str(b).strip()}
+            )
+            sys_ps_vals = sorted(
+                {str(s).strip() for s in psys_raw[z_mask] if str(s).strip()}
+            )
+            sys_fb = group_fault_block_map.get(sys_str) or (
+                sys_fb_vals[0] if len(sys_fb_vals) == 1 else None
+            )
+            sys_ps = group_pressure_system_map.get(sys_str) or (
+                sys_ps_vals[0] if len(sys_ps_vals) == 1 else None
+            )
+            for mz in member_zones:
+                mz_str = str(mz).strip()
+                if sys_fb:
+                    fwl_by_zone[f"{sys_fb}::{mz_str}"] = fwl_rounded
+                if mz_str.upper() not in multi_block_zones:
+                    fwl_by_zone[mz_str] = fwl_rounded
+            fwl_by_zone[sys_str] = fwl_rounded
+
             zone_rows.append(
                 {
-                    "zone": str(z_name),
+                    "zone": sys_str,
+                    "is_group": is_custom_grp,
+                    "member_zones": member_zones,
+                    "fault_block": sys_fb,
+                    "pressure_system": sys_ps,
+                    "wells_count": wells_in_sys,
+                    "fwl_well_spread": fwl_well_spread,
+                    "fluid_system": sys_fluid_label,
                     "n_samples": n_z,
                     "d_min": round(z_d_min, 2),
                     "d_max": round(z_d_max, 2),
-                    "fwl": round(float(fwl_zone_opt), 2),
+                    "fwl": fwl_rounded,
+                    "goc": round(float(sys_goc_val), 2)
+                    if sys_goc_val is not None
+                    else None,
+                    "mdt_fwl": round(float(sys_mdt_prior), 2)
+                    if sys_mdt_prior is not None
+                    else None,
+                    "mdt_tolerance": round(float(sys_mdt_tol), 2)
+                    if sys_mdt_tol is not None
+                    else None,
+                    "fwl_reconciliation_diff": (
+                        round(float(fwl_zone_opt - float(sys_mdt_prior)), 2)
+                        if sys_mdt_prior is not None
+                        else None
+                    ),
                     "owc": round(float(z_tz["owc"]), 2),
-                    "gwc": round(float(z_tz["owc"]), 2) if is_gas_sys else None,
+                    "gwc": round(float(z_tz["owc"]), 2) if sys_is_gas else None,
                     "contact": round(float(z_tz["owc"]), 2),
-                    "contact_type": contact_type,
+                    "contact_type": sys_contact_type,
                     "ttz": round(float(z_tz["ttz"]), 2),
                     "capillary_entry_height": round(
                         float(z_tz["capillary_entry_height"]), 2
@@ -3515,7 +4357,16 @@ def optimize_fwl(
         float(opt_fwl - float(mdt_fwl)) if mdt_fwl is not None else None
     )
 
-    # Extract comprehensive fluid limits and contacts per well and zone
+    # Extract comprehensive fluid limits and contacts per well and system/zone
+    goc_extract_dict: dict[str, float] = {}
+    if global_goc_val is not None:
+        goc_extract_dict["default"] = global_goc_val
+    for gk, gv in (goc_by_zone or {}).items():
+        if gv is not None and np.isfinite(float(gv)):
+            goc_extract_dict[str(gk).strip()] = float(gv)
+    for gname, ggoc in group_goc_map.items():
+        goc_extract_dict[gname] = ggoc
+
     contacts_df = extract_fluid_contacts_and_limits(
         df=work_df,
         depth_col=depth_col,
@@ -3523,13 +4374,17 @@ def optimize_fwl(
         well_col=well_col,
         zone_col=zone_col,
         pressure_df=pressure_df,
-        fwl_dict=fwl_by_zone or {"default": opt_fwl},
+        fwl_dict={**fwl_by_zone, **fwl_by_group} or {"default": opt_fwl},
+        goc_dict=goc_extract_dict or None,
         fluid_system=fl_sys,
+        zone_groups=zone_groups,
+        fluid_system_by_zone=fluid_system_by_zone,
     )
 
     return {
         "fwl": opt_fwl,
         "fwl_by_zone": fwl_by_zone,
+        "fwl_by_group": fwl_by_group,
         "owc": tz_info["owc"],
         "gwc": tz_info["owc"] if is_gas_sys else None,
         "contact": tz_info["owc"],
@@ -3548,6 +4403,8 @@ def optimize_fwl(
         "well_metrics": well_metrics_df,
         "zone_metrics": zone_metrics_df,
         "grid_profile": grid_profile_df,
+        "system_grid_profiles": system_grid_profiles,
+        "system_well_metrics": system_well_metrics,
         "fluid_contacts": contacts_df,
         "df": work_df,
     }
@@ -3564,6 +4421,7 @@ def extract_fluid_contacts_and_limits(
     fault_block_col: Optional[str] = "FAULT_BLOCK",
     pressure_df: Optional[pd.DataFrame] = None,
     fwl_dict: Optional[Dict[str, float]] = None,
+    goc_dict: Optional[Dict[str, float]] = None,
     sw_pay_cutoff: float = 0.65,
     sw_water_cutoff: float = 0.90,
     phit_cutoff: float = 0.05,
@@ -3573,6 +4431,8 @@ def extract_fluid_contacts_and_limits(
     require_pay: bool = True,
     fluid_system: str = "auto",
     strict_columns: bool = False,
+    zone_groups: Optional[list[dict]] = None,
+    fluid_system_by_zone: Optional[Dict[str, str]] = None,
 ) -> pd.DataFrame:
     """Extract comprehensive petrophysical fluid limits and contacts per well and per zone.
 
@@ -3725,18 +4585,69 @@ def extract_fluid_contacts_and_limits(
     # Gas indicator (either explicit GAS flag/RHOB crossover or RHO_HC)
     has_gas_curve = "GAS_FLAG" in work_df.columns or "IS_GAS" in work_df.columns
 
+    # Hydraulic zone grouping lookup (optional)
+    (
+        zone_to_group_ci,
+        group_members_map,
+        group_fluid_map,
+        _,
+        _,
+        group_goc_map,
+        block_zone_to_group_ci,
+        _,
+        _,
+    ) = _normalize_zone_groups(zone_groups)
+    goc_lookup_ci: dict[str, float] = {}
+    for gk, gv in (goc_dict or {}).items():
+        if gk and gv is not None and np.isfinite(float(gv)):
+            goc_lookup_ci[str(gk).strip().upper()] = float(gv)
+    for gname, ggoc in group_goc_map.items():
+        goc_lookup_ci[gname.upper()] = ggoc
+    fl_by_sys_ci: dict[str, str] = {}
+    for zk, fv in (fluid_system_by_zone or {}).items():
+        zk_u = str(zk or "").strip().upper()
+        fv_l = str(fv or "").strip().lower()
+        if zk_u and fv_l:
+            fl_by_sys_ci[zk_u] = fv_l
+    for gname, gfl in group_fluid_map.items():
+        fl_by_sys_ci[gname.upper()] = gfl
+
     records = []
 
-    # Group by well and optionally zone
+    # Group by well and optionally system/zone
     group_cols = [w_col]
     if z_name_col:
-        group_cols.append(z_name_col)
+        if zone_to_group_ci or block_zone_to_group_ci:
+            z_vals_c = work_df[z_name_col].fillna("Unknown").astype(str).tolist()
+            fb_vals_c = (
+                work_df[fb_col]
+                .where(work_df[fb_col].notna(), "")
+                .astype(str)
+                .str.strip()
+                .tolist()
+                if fb_col and fb_col in work_df.columns
+                else [""] * len(work_df)
+            )
+            work_df["_SYSTEM_CALC"] = [
+                block_zone_to_group_ci.get((fb_v.upper(), z_v.strip().upper()))
+                or zone_to_group_ci.get(z_v.strip().upper(), z_v.strip())
+                for z_v, fb_v in zip(z_vals_c, fb_vals_c, strict=False)
+            ]
+            group_cols.append("_SYSTEM_CALC")
+        else:
+            group_cols.append(z_name_col)
 
     for keys, grp in work_df.groupby(group_cols):
         if not isinstance(keys, tuple):
             keys = (keys,)
         well_val = str(keys[0])
         zone_val = str(keys[1]) if len(keys) > 1 and pd.notna(keys[1]) else None
+        member_zones_val = group_members_map.get(zone_val or "", [])
+        zone_desc = (
+            f"{zone_val} [{', '.join(member_zones_val)}]"
+            if zone_val and len(member_zones_val) > 1
+            else (zone_val or "reservoir")
+        )
         fb_val = (
             str(grp[fb_col].dropna().iloc[0])
             if fb_col and fb_col in grp.columns and grp[fb_col].notna().any()
@@ -3770,14 +4681,35 @@ def extract_fluid_contacts_and_limits(
         if require_pay and not np.any(is_hc):
             continue
 
-        # Gas vs Oil separation if gas indicator or fluid system specified
-        fl_sys_norm = str(fluid_system or "auto").strip().lower()
+        # Gas vs Oil separation if gas indicator, 3-phase GOC, or fluid system specified
+        sys_fl_override = (
+            fl_by_sys_ci.get((zone_val or "").strip().upper()) if zone_val else None
+        )
+        fl_sys_norm = str(sys_fl_override or fluid_system or "auto").strip().lower()
+        z_goc_val: Optional[float] = None
+        if zone_val:
+            z_goc_val = goc_lookup_ci.get(zone_val.strip().upper())
+            if z_goc_val is None and member_zones_val:
+                for mz in member_zones_val:
+                    z_goc_val = goc_lookup_ci.get(mz.strip().upper())
+                    if z_goc_val is not None:
+                        break
+        if z_goc_val is None:
+            z_goc_val = goc_lookup_ci.get("DEFAULT")
+
         if fl_sys_norm in ("gas", "gas_water", "gas-water"):
             is_gas = is_hc
             is_oil = np.zeros(len(depths), dtype=bool)
         elif fl_sys_norm in ("oil", "oil_water", "oil-water"):
             is_gas = np.zeros(len(depths), dtype=bool)
             is_oil = is_hc
+        elif (
+            fl_sys_norm
+            in ("gas_oil_water", "3phase", "3_phase", "oil_gas", "gas-oil-water")
+            and z_goc_val is not None
+        ):
+            is_gas = is_hc & (depths < z_goc_val)
+            is_oil = is_hc & (depths >= z_goc_val)
         elif has_gas_curve:
             gas_col = "GAS_FLAG" if "GAS_FLAG" in valid.columns else "IS_GAS"
             is_gas = is_hc & (valid[gas_col].to_numpy() > 0.5)
@@ -3882,10 +4814,37 @@ def extract_fluid_contacts_and_limits(
                 )
 
         # 4. Inferred Discrete Contacts (GOC, GWC, OWC)
+        # Only declare a log-identifiable contact when upper and lower fluids sit in
+        # continuous reservoir sand without an intervening non-reservoir shale barrier.
+        raw_steps = np.diff(depths)
+        pos_steps = raw_steps[raw_steps > 1e-6]
+        median_step = float(np.median(pos_steps)) if pos_steps.size > 0 else 0.5
+        max_barrier_gap = max(3.0, 1.5 * median_step)
+
+        def _is_continuous_reservoir(
+            z_top: float,
+            z_bot: float,
+            res_depths: np.ndarray = depths,
+            gap_limit: float = max_barrier_gap,
+        ) -> bool:
+            if z_bot <= z_top:
+                return False
+            span = res_depths[
+                (res_depths >= z_top - 1e-6) & (res_depths <= z_bot + 1e-6)
+            ]
+            if span.size < 2:
+                return (z_bot - z_top) <= gap_limit
+            return float(np.max(np.diff(span))) <= gap_limit
+
         if np.any(is_gas) and np.any(is_oil):
             gdt_val = float(np.max(depths[is_gas]))
-            out_val = float(np.min(depths[is_oil]))
-            if gdt_val <= out_val:
+            out_below_gas = depths[is_oil & (depths >= gdt_val)]
+            out_val = (
+                float(np.min(out_below_gas))
+                if out_below_gas.size > 0
+                else float(np.min(depths[is_oil]))
+            )
+            if gdt_val <= out_val and _is_continuous_reservoir(gdt_val, out_val):
                 goc = round(float((gdt_val + out_val) / 2.0), 1)
                 records.append(
                     {
@@ -3900,45 +4859,52 @@ def extract_fluid_contacts_and_limits(
                 )
         elif np.any(is_gas) and np.any(is_water):
             gdt_val = float(np.max(depths[is_gas]))
-            wut_val = float(np.min(depths[is_water]))
-            if gdt_val <= wut_val:
-                gwc = round(float((gdt_val + wut_val) / 2.0), 1)
-                records.append(
-                    {
-                        "well_name": well_val,
-                        "zone": zone_val,
-                        "fault_block": fb_val,
-                        "contact_type": "GWC",
-                        "depth": gwc,
-                        "source": "Calculated (GDT-WUT midpoint bracket)",
-                        "remarks": f"Gas-Water Contact bracketed between GDT ({gdt_val:.1f}m) and WUT ({wut_val:.1f}m)",
-                    }
-                )
+            basal_w = depths[is_water & (depths >= gdt_val)]
+            if basal_w.size > 0:
+                wut_val = float(np.min(basal_w))
+                if gdt_val <= wut_val and _is_continuous_reservoir(gdt_val, wut_val):
+                    gwc = round(float((gdt_val + wut_val) / 2.0), 1)
+                    records.append(
+                        {
+                            "well_name": well_val,
+                            "zone": zone_val,
+                            "fault_block": fb_val,
+                            "contact_type": "GWC",
+                            "depth": gwc,
+                            "source": "Calculated (GDT-WUT midpoint bracket)",
+                            "remarks": f"Gas-Water Contact bracketed between GDT ({gdt_val:.1f}m) and WUT ({wut_val:.1f}m)",
+                        }
+                    )
 
         if np.any(is_oil) and np.any(is_water):
             odt_val = float(np.max(depths[is_oil]))
-            wut_val = float(np.min(depths[is_water]))
-            if odt_val <= wut_val:
-                owc = round(float((odt_val + wut_val) / 2.0), 1)
-                records.append(
-                    {
-                        "well_name": well_val,
-                        "zone": zone_val,
-                        "fault_block": fb_val,
-                        "contact_type": "OWC",
-                        "depth": owc,
-                        "source": "Calculated (ODT-WUT midpoint bracket)",
-                        "remarks": f"Oil-Water Contact bracketed between ODT ({odt_val:.1f}m) and WUT ({wut_val:.1f}m)",
-                    }
-                )
+            basal_w = depths[is_water & (depths >= odt_val)]
+            if basal_w.size > 0:
+                wut_val = float(np.min(basal_w))
+                if odt_val <= wut_val and _is_continuous_reservoir(odt_val, wut_val):
+                    owc = round(float((odt_val + wut_val) / 2.0), 1)
+                    records.append(
+                        {
+                            "well_name": well_val,
+                            "zone": zone_val,
+                            "fault_block": fb_val,
+                            "contact_type": "OWC",
+                            "depth": owc,
+                            "source": "Calculated (ODT-WUT midpoint bracket)",
+                            "remarks": f"Oil-Water Contact bracketed between ODT ({odt_val:.1f}m) and WUT ({wut_val:.1f}m)",
+                        }
+                    )
 
-        # 5. Zonal or Well FWL if supplied
+        # 5. Zonal / System or Well FWL if supplied
         if fwl_dict:
-            z_fwl = (
-                fwl_dict.get(zone_val)
-                or fwl_dict.get(well_val)
-                or fwl_dict.get("default")
-            )
+            z_fwl = fwl_dict.get(zone_val) if zone_val else None
+            if z_fwl is None and member_zones_val:
+                for mz in member_zones_val:
+                    if mz in fwl_dict:
+                        z_fwl = fwl_dict[mz]
+                        break
+            if z_fwl is None:
+                z_fwl = fwl_dict.get(well_val) or fwl_dict.get("default")
             if z_fwl is not None:
                 records.append(
                     {
@@ -3948,7 +4914,7 @@ def extract_fluid_contacts_and_limits(
                         "contact_type": "FWL",
                         "depth": round(float(z_fwl), 1),
                         "source": "FWL Optimizer (Capillary Pc = 0 datum)",
-                        "remarks": f"Optimized Free Water Level (Pc = 0 datum) for {zone_val or 'zone'}",
+                        "remarks": f"Optimized Free Water Level (Pc = 0 datum) for {zone_desc}",
                     }
                 )
 
@@ -4605,4 +5571,389 @@ def fit_swirr_correlation(
         "r2": round(float(r2), 4),
         "rmse": round(float(rmse), 4),
         "count": n,
+    }
+
+
+SXO_TIER_OBM = 0
+SXO_TIER_RXO = 1
+SXO_TIER_POUPON = 2
+
+
+def estimate_flushed_zone_saturation(
+    swt,
+    phit,
+    phie,
+    method: str = "archie",
+    rxo=None,
+    rmf=None,
+    a: float = 1.0,
+    m=2.0,
+    m_phie=None,
+    m_star=None,
+    n: float = 2.0,
+    vshale=None,
+    vclay=None,
+    phit_shale=None,
+    rsh: float = 2.0,
+    qv=None,
+    qv_method: str = "cec",
+    temp_c=None,
+    swb=None,
+    rwb=0.1,
+    flush_exponent: float = 0.2,
+    badhole_flag=None,
+    is_obm=None,
+    coal_or_zero_phi=None,
+) -> Dict[str, np.ndarray]:
+    """Estimate model-consistent flushed-zone water saturation (SXOT / SXOE).
+
+    Evaluates the flushed zone using the exact same resistivity saturation model and
+    porosity/cementation parameters as formation water saturation (SWT / SWE), with
+    physically guarded degradation per depth sample:
+
+    * Tier 1 (`SXO_TIER_RXO = 1`): Measured shallow resistivity (`rxo`) and downhole
+      mud-filtrate resistivity (`rmf`) in WBM good-hole intervals.
+    * Tier 2 (`SXO_TIER_POUPON = 2`): Empirical Poupon fallback (`SXOE = SWE ** c`,
+      mapped back to total basis via `swt_from_swe`) when `rxo` or `rmf` is missing
+      or inside badhole washouts where micro-resistivity pads lose wall contact.
+    * Tier 0 (`SXO_TIER_OBM = 0`): OBM/SBM intervals. Oil-based mud filtrate miscibly
+      displaces mobile hydrocarbons so `rxo` cannot partition residual vs. movable
+      hydrocarbons; `SXOT` and `SXOE` are returned as NaN so downstream bulk volumes
+      collapse to Total Hydrocarbon (`BVHC`).
+
+    Every valid WBM sample satisfies ``SWT <= SXOT <= 1.0`` and ``SWE <= SXOE <= 1.0``,
+    preserving HCPV basis invariance ``PHIT * (1 - SXOT) == PHIE * (1 - SXOE)``.
+
+    Args:
+        swt (array-like): Total water saturation [fraction].
+        phit (array-like): Total porosity [fraction].
+        phie (array-like): Effective porosity [fraction].
+        method (str, optional): Active resistivity saturation model (``'archie'``,
+            ``'waxman_smits'``, ``'simandoux'``, ``'indonesian'``, or ``'dual_water'``).
+            Defaults to ``'archie'``.
+        rxo (array-like, optional): Flushed-zone shallow resistivity [ohm.m].
+        rmf (array-like, optional): Downhole mud-filtrate resistivity [ohm.m].
+        a (float, optional): Tortuosity factor. Defaults to 1.0.
+        m (float or array-like, optional): Cementation exponent. Defaults to 2.0.
+        m_phie (float or array-like, optional): Effective-porosity cementation exponent for
+            Simandoux/Indonesian models. Defaults to ``m``.
+        m_star (float or array-like, optional): Intrinsic Waxman-Smits cementation exponent.
+            Defaults to ``m``.
+        n (float, optional): Saturation exponent. Defaults to 2.0.
+        vshale (array-like, optional): Shale volume [fraction].
+        vclay (array-like, optional): Clay volume [fraction]. Defaults to ``vshale``.
+        phit_shale (array-like, optional): Pure shale total porosity [fraction].
+        rsh (float, optional): Pure shale resistivity [ohm.m]. Defaults to 2.0.
+        qv (array-like, optional): Cation exchange capacity per unit pore volume [meq/mL].
+        qv_method (str, optional): ``'cec'`` or ``'qvn'`` for Waxman-Smits. Defaults to ``'cec'``.
+        temp_c (array-like, optional): Formation temperature [degC] for Waxman-Smits ``B``.
+        swb (array-like, optional): Clay-bound water saturation [fraction] for Dual Water.
+        rwb (float or array-like, optional): Bound-water resistivity [ohm.m] for Dual Water.
+            Defaults to 0.1.
+        flush_exponent (float, optional): Poupon empirical exponent ``c`` in ``SXOE = SWE**c``.
+            Defaults to 0.2.
+        badhole_flag (array-like of bool, optional): Bad-hole mask degrading Tier 1 to Tier 2.
+        is_obm (array-like of bool, optional): OBM/SBM mask yielding Tier 0 (NaN ``SXO``).
+        coal_or_zero_phi (array-like of bool, optional): Coal or zero-porosity mask forced to 1.0.
+
+    Returns:
+        dict[str, np.ndarray]: Dictionary with ``SXOT`` (total-basis flushed saturation),
+        ``SXOE`` (effective-basis flushed saturation), and ``SXO_TIER`` integer tier codes.
+    """
+    swt_a = np.asarray(swt, dtype=float).ravel()
+    n_samples = swt_a.size
+    if n_samples == 0:
+        empty_f = np.array([], dtype=float)
+        return {
+            "SXOT": empty_f,
+            "SXOE": empty_f,
+            "SXO_TIER": np.array([], dtype=int),
+        }
+
+    def _to_1d(val, default=np.nan):
+        if val is None:
+            return np.full(n_samples, default, dtype=float)
+        arr = np.asarray(val, dtype=float).ravel()
+        if arr.size == 1:
+            return np.full(n_samples, float(arr[0]), dtype=float)
+        return arr
+
+    def _to_bool(val):
+        if val is None:
+            return np.zeros(n_samples, dtype=bool)
+        arr = np.asarray(val, dtype=bool).ravel()
+        if arr.size == 1:
+            return np.full(n_samples, bool(arr[0]), dtype=bool)
+        return arr
+
+    phit_a = _to_1d(phit)
+    phie_a = _to_1d(phie)
+    phie_eff = np.where(
+        np.isfinite(phie_a),
+        np.minimum(np.maximum(phie_a, 0.0), np.maximum(phit_a, 0.0)),
+        phit_a,
+    )
+    swe_a = swe_from_swt(swt_a, phit_a, phie_eff)
+
+    rxo_a = _to_1d(rxo)
+    rmf_a = _to_1d(rmf)
+    m_a = _to_1d(m, 2.0)
+    m_phie_a = _to_1d(m_phie, np.nan)
+    m_phie_a = np.where(np.isfinite(m_phie_a), m_phie_a, m_a)
+    m_star_a = _to_1d(m_star, np.nan)
+    m_star_a = np.where(np.isfinite(m_star_a), m_star_a, m_a)
+    vsh_a = _to_1d(vshale, 0.0)
+    vcl_a = _to_1d(vclay, np.nan)
+    vcl_a = np.where(np.isfinite(vcl_a), vcl_a, vsh_a)
+    phit_sh_a = _to_1d(phit_shale, 0.15)
+    qv_a = _to_1d(qv)
+    temp_a = _to_1d(temp_c, 75.0)
+    if swb is None:
+        swb_a = np.where(
+            np.isfinite(phit_a) & (phit_a > 1e-6),
+            np.clip(1.0 - phie_eff / np.maximum(phit_a, 1e-6), 0.0, 1.0),
+            1.0,
+        )
+    else:
+        swb_a = np.clip(_to_1d(swb, 0.2), 0.0, 1.0)
+    rwb_a = np.maximum(_to_1d(rwb, 0.1), 1e-4)
+    badhole_a = _to_bool(badhole_flag)
+    obm_a = _to_bool(is_obm)
+    zero_a = _to_bool(coal_or_zero_phi)
+
+    valid_base = np.isfinite(swt_a) & np.isfinite(phit_a)
+    swt_c = np.clip(swt_a, 0.0, 1.0)
+    swe_c = np.clip(swe_a, 0.0, 1.0)
+    c_exp = float(np.clip(flush_exponent, 0.05, 0.50))
+
+    # Tier 2 Poupon baseline on effective porosity (clay-bound water is immobile)
+    sxoe_t2 = np.where(
+        valid_base & (phie_eff > 1e-6),
+        np.clip(np.power(swe_c, c_exp), swe_c, 1.0),
+        np.where(valid_base, 1.0, np.nan),
+    )
+    sxot_t2 = swt_from_swe(sxoe_t2, phit_a, phie_eff)
+    sxot_t2 = np.where(valid_base, np.clip(sxot_t2, swt_c, 1.0), np.nan)
+
+    # Tier 1: Measured Rxo + downhole Rmf in WBM good hole
+    tier1_mask = (
+        valid_base
+        & (~obm_a)
+        & (~badhole_a)
+        & (~zero_a)
+        & (phit_a > 1e-6)
+        & np.isfinite(rxo_a)
+        & (rxo_a > 0.0)
+        & np.isfinite(rmf_a)
+        & (rmf_a > 0.0)
+    )
+
+    sxot_t1 = np.full(n_samples, np.nan, dtype=float)
+    m_key = str(method or "archie").strip().lower()
+    a_eff = max(float(a), 1e-4)
+    n_eff = max(float(n), 0.1)
+    rsh_eff = max(float(rsh), 1e-4)
+
+    if np.any(tier1_mask):
+        idx = tier1_mask
+        if m_key == "waxman_smits":
+            ws_idx = idx & np.isfinite(qv_a) & np.isfinite(vcl_a)
+            if str(qv_method or "cec").lower() == "qvn":
+                ws_idx = ws_idx & np.isfinite(phit_sh_a) & (phit_sh_a > 0.0)
+                if np.any(ws_idx):
+                    res = normalized_waxman_smits_saturation(
+                        rxo_a[ws_idx],
+                        rmf_a[ws_idx],
+                        phit_a[ws_idx],
+                        vshale=vcl_a[ws_idx],
+                        phit_shale=phit_sh_a[ws_idx],
+                        rt_shale=rsh_eff,
+                        a=a_eff,
+                        m=m_star_a[ws_idx],
+                        n=n_eff,
+                    )
+                    sxot_t1[ws_idx] = np.asarray(res, dtype=float).ravel()
+            else:
+                if np.any(ws_idx):
+                    b_mf = np.asarray(
+                        estimate_b_waxman_smits(temp_a[ws_idx], rmf_a[ws_idx]),
+                        dtype=float,
+                    ).ravel()
+                    res = waxman_smits_saturation(
+                        rxo_a[ws_idx] / a_eff,
+                        rmf_a[ws_idx],
+                        phit_a[ws_idx],
+                        Qv=qv_a[ws_idx],
+                        B=b_mf,
+                        m=m_star_a[ws_idx],
+                        n=n_eff,
+                    )
+                    sxot_t1[ws_idx] = np.asarray(res, dtype=float).ravel()
+        elif m_key == "simandoux":
+            eff_idx = idx & (phie_eff > 1e-6) & np.isfinite(vsh_a)
+            if np.any(eff_idx):
+                sxoe_raw = simandoux_saturation(
+                    rxo_a[eff_idx],
+                    rmf_a[eff_idx],
+                    phie_eff[eff_idx],
+                    np.clip(vsh_a[eff_idx], 0.0, 1.0),
+                    rsh_eff,
+                    a_eff,
+                    m_phie_a[eff_idx],
+                )
+                sxoe_raw = np.clip(np.asarray(sxoe_raw, dtype=float).ravel(), 0.0, 1.0)
+                sxot_t1[eff_idx] = swt_from_swe(
+                    sxoe_raw, phit_a[eff_idx], phie_eff[eff_idx]
+                )
+            sxot_t1[idx & (phie_eff <= 1e-6)] = 1.0
+        elif m_key == "indonesian":
+            eff_idx = idx & (phie_eff > 1e-6) & np.isfinite(vsh_a)
+            if np.any(eff_idx):
+                sxoe_raw = indonesian_saturation(
+                    rxo_a[eff_idx],
+                    rmf_a[eff_idx],
+                    phie_eff[eff_idx],
+                    np.clip(vsh_a[eff_idx], 0.0, 1.0),
+                    np.full(int(np.sum(eff_idx)), rsh_eff, dtype=float),
+                    a_eff,
+                    m_phie_a[eff_idx],
+                    n_eff,
+                )
+                sxoe_raw = np.clip(np.asarray(sxoe_raw, dtype=float).ravel(), 0.0, 1.0)
+                sxot_t1[eff_idx] = swt_from_swe(
+                    sxoe_raw, phit_a[eff_idx], phie_eff[eff_idx]
+                )
+            sxot_t1[idx & (phie_eff <= 1e-6)] = 1.0
+        elif m_key == "dual_water":
+            res = dual_water_saturation(
+                rxo_a[idx],
+                rmf_a[idx],
+                phit_a[idx],
+                a_eff,
+                m_a[idx],
+                n_eff,
+                swb_a[idx],
+                rwb_a[idx],
+            )
+            sxot_t1[idx] = np.asarray(res, dtype=float).ravel()
+        else:
+            # Archie (default)
+            res = archie_saturation(
+                rxo_a[idx],
+                rmf_a[idx],
+                phit_a[idx],
+                a_eff,
+                m_a[idx],
+                n_eff,
+            )
+            sxot_t1[idx] = np.asarray(res, dtype=float).ravel()
+
+    use_t1 = tier1_mask & np.isfinite(sxot_t1)
+    sxot = np.where(use_t1, sxot_t1, sxot_t2)
+    sxot = np.where(valid_base, np.clip(sxot, swt_c, 1.0), np.nan)
+    sxot = np.where(
+        valid_base & (zero_a | (phit_a <= 1e-6) | (swt_c >= 1.0 - 1e-6)), 1.0, sxot
+    )
+
+    tier = np.full(n_samples, SXO_TIER_POUPON, dtype=int)
+    tier[use_t1] = SXO_TIER_RXO
+    tier[obm_a] = SXO_TIER_OBM
+
+    # OBM/SBM: collapse residual/movable split to Total HC (SXO undefined)
+    sxot = np.where(obm_a, np.nan, sxot)
+    sxoe = np.where(obm_a, np.nan, swe_from_swt(sxot, phit_a, phie_eff))
+
+    return {
+        "SXOT": sxot,
+        "SXOE": sxoe,
+        "SXO_TIER": tier,
+    }
+
+
+def compute_bulk_volumes(
+    phit,
+    phie,
+    swt,
+    sxot=None,
+    is_obm=None,
+) -> Dict[str, np.ndarray]:
+    """Partition total porosity (PHIT) into exact mass-balanced bulk fluid volumes.
+
+    Guarantees exact graphical and volumetric closure at every valid sample:
+      * ``CBW + BVWE = BVW`` (with ``CBW`` capped at ``BVW`` on noisy samples where ``SWT < SWB``)
+      * ``CBW + BVWE + BVHC = PHIT``
+      * In WBM (where ``sxot`` is finite and ``~is_obm``):
+        ``BVH_RES + BVH_MOV = BVHC`` and ``CBW + BVWE + BVH_RES + BVH_MOV = PHIT``.
+      * In OBM/SBM (``is_obm`` True or ``sxot`` NaN):
+        ``BVH_RES`` and ``BVH_MOV`` are ``NaN`` (collapsed to Total Hydrocarbon ``BVHC``).
+
+    Args:
+        phit (array-like): Total porosity [fraction].
+        phie (array-like): Effective porosity [fraction].
+        swt (array-like): Total water saturation [fraction].
+        sxot (array-like, optional): Total-basis flushed-zone water saturation [fraction].
+        is_obm (array-like of bool, optional): OBM/SBM indicator mask collapsing movable/residual
+            hydrocarbons into ``BVHC``.
+
+    Returns:
+        dict[str, np.ndarray]: ``CBW``, ``BVWE``, ``BVW``, ``BVHC``, ``BVH_RES``, ``BVH_MOV``.
+    """
+    phit_a = np.asarray(phit, dtype=float).ravel()
+    n_samples = phit_a.size
+    if n_samples == 0:
+        empty = np.array([], dtype=float)
+        return {
+            "CBW": empty,
+            "BVWE": empty,
+            "BVW": empty,
+            "BVHC": empty,
+            "BVH_RES": empty,
+            "BVH_MOV": empty,
+        }
+
+    def _to_1d(val, default=np.nan):
+        if val is None:
+            return np.full(n_samples, default, dtype=float)
+        arr = np.asarray(val, dtype=float).ravel()
+        if arr.size == 1:
+            return np.full(n_samples, float(arr[0]), dtype=float)
+        return arr
+
+    phie_a = _to_1d(phie)
+    swt_a = _to_1d(swt)
+    sxot_a = _to_1d(sxot)
+    if is_obm is None:
+        obm_a = np.zeros(n_samples, dtype=bool)
+    else:
+        arr = np.asarray(is_obm, dtype=bool).ravel()
+        obm_a = np.full(n_samples, bool(arr[0]), dtype=bool) if arr.size == 1 else arr
+
+    valid = np.isfinite(phit_a) & np.isfinite(swt_a)
+    phit_c = np.where(valid, np.clip(phit_a, 0.0, 1.0), np.nan)
+    phie_c = np.where(
+        valid,
+        np.where(np.isfinite(phie_a), np.clip(phie_a, 0.0, phit_c), phit_c),
+        np.nan,
+    )
+    swt_c = np.where(valid, np.clip(swt_a, 0.0, 1.0), np.nan)
+
+    bvw = np.where(valid, np.clip(phit_c * swt_c, 0.0, phit_c), np.nan)
+    bvhc = np.where(valid, np.clip(phit_c - bvw, 0.0, phit_c), np.nan)
+    cbw_raw = np.where(valid, np.clip(phit_c - phie_c, 0.0, phit_c), np.nan)
+    # Cap CBW at BVW if a noisy total-basis sample had SWT < SWB so CBW + BVWE + BVHC == PHIT exactly
+    cbw = np.where(valid, np.minimum(cbw_raw, bvw), np.nan)
+    bvwe = np.where(valid, np.maximum(bvw - cbw, 0.0), np.nan)
+
+    has_sxo = valid & (~obm_a) & np.isfinite(sxot_a)
+    sxot_c = np.where(has_sxo, np.clip(sxot_a, swt_c, 1.0), np.nan)
+    bvh_res = np.where(has_sxo, np.clip(phit_c * (1.0 - sxot_c), 0.0, bvhc), np.nan)
+    bvh_mov = np.where(has_sxo, np.clip(bvhc - bvh_res, 0.0, bvhc), np.nan)
+
+    return {
+        "CBW": cbw,
+        "BVWE": bvwe,
+        "BVW": bvw,
+        "BVHC": bvhc,
+        "BVH_RES": bvh_res,
+        "BVH_MOV": bvh_mov,
     }

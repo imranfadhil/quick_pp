@@ -63,7 +63,7 @@ export interface AuditLogItem {
 class AuthState {
 	user = $state<AuthUser | null>(null);
 	token = $state<string | null>(null);
-	appVersion = $state<string>('0.3.9');
+	appVersion = $state<string>('0.3.10');
 	isInitializing = $state<boolean>(true);
 	uamModalOpen = $state<boolean>(false);
 	accountModalOpen = $state<boolean>(false);
@@ -144,6 +144,16 @@ class AuthState {
 		}
 		this.clearSession();
 		await goto('/login');
+	}
+
+	async updateOwnProfile(fullName: string): Promise<{ user: AuthUser; message?: string }> {
+		const res = await patchJson<{ user: AuthUser; message?: string }>('/quick_pp/auth/me', {
+			full_name: fullName.trim()
+		});
+		if (res?.user) {
+			this.user = res.user;
+		}
+		return res;
 	}
 
 	getProjectRole(projectId: string | number | null): 'admin' | 'editor' | 'viewer' {

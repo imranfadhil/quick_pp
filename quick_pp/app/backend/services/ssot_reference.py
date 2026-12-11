@@ -1,8 +1,10 @@
 """Petrophysical Single-Source-of-Truth (SSOT) Reference Service.
 
-Ingests and serves grounded petrophysical equations, workflow contracts, and diagnostic
-guidelines directly from the version-controlled documentation in `docs/workflows/`
-(`single_well.md`, `multi_well.md`, and `index.md`).
+Serves equations, curve contracts and diagnostic guidance parsed from `docs/workflows/`
+(`single_well.md`, `multi_well.md`, `index.md`). Sections are addressed by their
+`{#anchor}` tags, so renaming an anchor in the markdown requires updating `STEP_ALIASES`.
+The porosity-saturation basis contract is defined in `index.md` and enforced in code by
+`quick_pp.basis`.
 """
 
 from __future__ import annotations
@@ -25,6 +27,14 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
         "header": "sw-step-1-ancillary",
         "hole-sections": "sw-step-1-ancillary",
         "hole_sections": "sw-step-1-ancillary",
+        "fluids": "sw-step-1-ancillary",
+        "fluid-systems": "sw-step-1-ancillary",
+        "pressure-system": "sw-step-1-ancillary",
+        "fault-block": "sw-step-1-ancillary",
+        "rca": "sw-step-1-ancillary",
+        "core-description": "sw-step-1-ancillary",
+        "auto-facies": "sw-step-1-ancillary",
+        "fpt-remarks": "sw-step-1-ancillary",
         "trajectory": "sw-step-1-ancillary",
         "survey": "sw-step-1-ancillary",
         "tops": "sw-step-1-ancillary",
@@ -54,6 +64,12 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
         "carbonate": "sw-step-3-litho-poro",
         "rhob-recon": "sw-step-3-litho-poro",
         "badhole-recon": "sw-step-3-litho-poro",
+        "dtc-recon": "sw-step-3-litho-poro",
+        "sonic-recon": "sw-step-3-litho-poro",
+        "nphi-recon": "sw-step-3-litho-poro",
+        "coal": "sw-step-3-litho-poro",
+        "coal-flag": "sw-step-3-litho-poro",
+        "multi-mineral": "sw-step-3-litho-poro",
         "hc-corr": "sw-step-3-litho-poro",
         "thomas-stieber": "sw-step-3-litho-poro",
         "3": "sw-step-3-litho-poro",
@@ -65,12 +81,20 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
         "timur": "sw-step-4-perm",
         "tixier": "sw-step-4-perm",
         "coates": "sw-step-4-perm",
+        "dst": "sw-step-4-perm",
+        "commingled": "sw-step-4-perm",
+        "kh": "sw-step-4-perm",
         "4": "sw-step-4-perm",
         "saturation": "sw-step-5-saturation",
         "sat": "sw-step-5-saturation",
         "archie": "sw-step-5-saturation",
         "waxman-smits": "sw-step-5-saturation",
         "dual-water": "sw-step-5-saturation",
+        "rwb": "sw-step-5-saturation",
+        "bulk-volumes": "sw-step-5-saturation",
+        "bulk_volumes": "sw-step-5-saturation",
+        "buckles": "sw-step-5-saturation",
+        "sxo": "sw-step-5-saturation",
         "simandoux": "sw-step-5-saturation",
         "indonesian": "sw-step-5-saturation",
         "fluid-typing": "sw-step-5-saturation",
@@ -85,6 +109,8 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
         "mud-gas": "sw-step-5-saturation",
         "gas-composition": "sw-step-5-saturation",
         "haworth": "sw-step-5-saturation",
+        "basis": "sw-step-5-saturation",
+        "hcpv": "sw-step-5-saturation",
         "5": "sw-step-5-saturation",
         "ressum": "sw-step-6-ressum",
         "summary": "sw-step-6-ressum",
@@ -103,6 +129,8 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
         "pc": "sw-standalone-core-pc",
         "shift": "sw-standalone-core-pc",
         "depth-shift": "sw-standalone-core-pc",
+        "tie-points": "sw-standalone-core-pc",
+        "core-parity": "sw-standalone-core-pc",
         "lab": "sw-standalone-core-pc",
         # Standalone Source Rock / TOC Module
         "toc": "sw-standalone-source-rock",
@@ -128,6 +156,7 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
         "rqi": "mw-step-3-rock-typing",
         "vshale-drt": "mw-step-3-rock-typing",
         "facies": "mw-step-3-rock-typing",
+        "basis": "mw-step-3-rock-typing",
         "3": "mw-step-3-rock-typing",
         "perm-transform": "mw-step-4-perm-transform",
         "perm_transform": "mw-step-4-perm-transform",
@@ -144,6 +173,8 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
         "pseudo_j": "mw-step-5-shf",
         "skelt": "mw-step-5-shf",
         "saturation-height": "mw-step-5-shf",
+        "well-section": "mw-step-5-shf",
+        "lod": "mw-step-5-shf",
         "5": "mw-step-5-shf",
         "volumetrics": "mw-step-6-volumetrics",
         "uncertainty": "mw-step-6-volumetrics",
@@ -156,6 +187,14 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
         "fdp": "mw-step-7-report",
         "dossier": "mw-step-7-report",
         "7": "mw-step-7-report",
+        # Cross-cutting Deliverables Export
+        "deliverables": "mw-standalone-deliverables",
+        "export": "mw-standalone-deliverables",
+        "handover": "mw-standalone-deliverables",
+        "petrel": "mw-standalone-deliverables",
+        "eclipse": "mw-standalone-deliverables",
+        "cmg": "mw-standalone-deliverables",
+        "prms": "mw-standalone-deliverables",
         # Standalone Modules
         "batch-evaluation": "mw-standalone-batch-evaluation",
         "batch_evaluation": "mw-standalone-batch-evaluation",
@@ -163,6 +202,7 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
         "batch": "mw-standalone-batch-evaluation",
         "swirr-corr": "mw-standalone-scal-relperm",
         "swirr": "mw-standalone-scal-relperm",
+        "swr": "mw-standalone-scal-relperm",
         "scal": "mw-standalone-scal-relperm",
         "relperm": "mw-standalone-scal-relperm",
         "swof": "mw-standalone-scal-relperm",
@@ -175,9 +215,14 @@ STEP_ALIASES: Dict[str, Dict[str, str]] = {
         "fwl": "mw-standalone-fpt",
         "goc": "mw-standalone-fpt",
         "owc": "mw-standalone-fpt",
+        "compartment": "mw-standalone-fpt",
+        "fault-block": "mw-standalone-fpt",
+        "pressure-system": "mw-standalone-fpt",
         "gradient": "mw-standalone-fpt",
         "mdt": "mw-standalone-fpt",
         "rft": "mw-standalone-fpt",
+        "fpt-remarks": "mw-standalone-fpt",
+        "remarks": "mw-standalone-fpt",
         "rt-classifier": "mw-standalone-rt-classifier",
         "classifier": "mw-standalone-rt-classifier",
         "drt": "mw-standalone-rt-classifier",

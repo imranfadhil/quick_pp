@@ -440,6 +440,8 @@ def test_porosity_comparison_is_isolated_and_matches_active_method(client_and_pr
     )
     assert body["rhom"] == pytest.approx(active.json()["data"]["RHOM"])
     assert body["rho_fluid"] == pytest.approx(1.0)
+    assert body["gr_source"] == "GR"
+    assert body["gr"] == pytest.approx(before["GR"].tolist())
     assert "rho_fl_diagnostics" in body
     pd.testing.assert_frame_equal(
         before, ws_service._get_filtered_well_df(pid, "Well-A")
@@ -2074,6 +2076,117 @@ def test_standard_invaded_zone_correction_returns_saturation_curve(client_and_pr
     assert body["stats"]["SHC_INV"]["count"] > 0
 
 
+def test_dynamic_hc_correction_phase_override_tvd_gap_fill_and_provenance(
+    client_and_project, monkeypatch
+):
+    client, pid = client_and_project
+    endpoint = f"/quick_pp/workspace/projects/{pid}/wells/Well-A/hc_correction"
+
+    # 1. Explicit gas vs oil phase override in Dynamic (P-T) mode
+    r_oil = client.post(
+        endpoint,
+        json={
+            "mode": "dynamic",
+            "hc_fluid_type": "oil",
+            "use_apparent_elec_density": True,
+            "salinity_ppm": 35000.0,
+            "oil_api": 35.0,
+            "gor": 160.3,
+        },
+    )
+    r_gas = client.post(
+        endpoint,
+        json={
+            "mode": "dynamic",
+            "hc_fluid_type": "gas",
+            "use_apparent_elec_density": True,
+            "salinity_ppm": 35000.0,
+            "gas_gravity": 0.65,
+        },
+    )
+    assert r_oil.status_code == 200, r_oil.text
+    assert r_gas.status_code == 200, r_gas.text
+    s_oil, s_gas = r_oil.json()["hc_summary"], r_gas.json()["hc_summary"]
+    assert s_oil["phase_source"] == "manual:oil"
+    assert s_oil["oil_pct"] == 100.0 and s_oil["gas_pct"] == 0.0
+    assert s_gas["phase_source"] == "manual:gas"
+    assert s_gas["gas_pct"] == 100.0 and s_gas["oil_pct"] == 0.0
+    assert s_gas["corr_angle"] < s_oil["corr_angle"]
+    # Backend uses HI_W - HI_H matching frontend theoretical angle
+    expected_oil_ang = np.degrees(
+        np.arctan2(
+            s_oil["median_rho_w"] - s_oil["median_rho_h"],
+            s_oil["median_hi_w"] - s_oil["median_hi_h"],
+        )
+    )
+    assert s_oil["corr_angle"] == pytest.approx(expected_oil_ang, abs=0.5)
+
+    # 2. Row-wise TVD NaN gap filling from TVDSS so flagged points are still shifted
+    well_df = ws_service._get_filtered_well_df(
+        pid, "Well-A", min_depth=None, max_depth=None, zones=None
+    ).copy()
+    tvd_partial = well_df["TVD"].to_numpy(dtype=float).copy()
+    tvd_partial[:5] = np.nan
+    well_df["TVD"] = tvd_partial
+    well_df["TVDSS"] = np.linspace(1500.0, 1509.0, len(well_df))
+    monkeypatch.setattr(
+        ws_service, "_get_filtered_well_df", lambda *args, **kwargs: well_df
+    )
+    r_gap = client.post(
+        endpoint,
+        json={
+            "mode": "dynamic",
+            "hc_fluid_type": "gas",
+            "flag_mode": "vsh_gr",
+            "vsh_tol": 0.0,
+        },
+    )
+    assert r_gap.status_code == 200, r_gap.text
+    s_gap = r_gap.json()["hc_summary"]
+    assert s_gap["tvd_valid_pct"] == 100.0
+    assert "curve:TVD" in s_gap["tvd_source"] and "curve:TVDSS" in s_gap["tvd_source"]
+
+
+def test_hc_qc_assertion_warns_on_zero_shift_and_standalone_invaded_zone(
+    client_and_project,
+):
+    # Zero shift over flagged samples must WARN rather than PASS
+    zero_checks = ws_service._evaluate_hc_qc_assertions(
+        nphi_raw=pd.Series([0.22, 0.10, 0.34]),
+        rhob_raw=pd.Series([2.35, 2.15, 2.55]),
+        nphi_hc=pd.Series([0.22, 0.10, 0.34]),
+        rhob_hc=pd.Series([2.35, 2.15, 2.55]),
+        hc_flag=pd.Series([0.0, 1.0, 0.0]),
+        vsh_gr=pd.Series([0.05, 0.25, 0.80]),
+        correction_method="crossplot",
+    )
+    by_id = {c["id"]: c for c in zero_checks}
+    assert by_id["hc_shift_direction"]["status"] == "warn"
+    assert "0/1 flagged samples shifted" in by_id["hc_shift_direction"]["detail"]
+
+    # Standalone /qaqc/hc_correction invaded_zone_standard unpacks 4-tuple cleanly
+    client, _ = client_and_project
+    r_inv = client.post(
+        "/quick_pp/qaqc/hc_correction",
+        json={
+            "correction_method": "invaded_zone_standard",
+            "mud_type": "WBM",
+            "mud_filtrate_density": 1.0,
+            "mud_filtrate_salinity": 0.0,
+            "rho_hc": 0.15,
+            "data": [
+                {"nphi": 0.10, "rhob": 2.20, "vsh_gr": 0.05},
+                {"nphi": 0.32, "rhob": 2.55, "vsh_gr": 0.85},
+            ],
+        },
+    )
+    assert r_inv.status_code == 200, r_inv.text
+    rows = r_inv.json()
+    assert len(rows) == 2
+    assert rows[0]["rhob"] > 2.20
+    assert rows[0]["shc_inv"] > 0.0
+
+
 def test_saturation_model_comparison_curves_and_archie_default(client_and_project):
     client, pid = client_and_project
     endpoint = f"/quick_pp/workspace/projects/{pid}/wells/Well-A/saturation"
@@ -2847,12 +2960,11 @@ def test_workspace_multi_mineral_phi_max_and_pef_linearization(client_and_projec
     assert len(phit_c) > 0
     assert all(v <= 0.35001 for v in phit_c)
 
-    # Verify Stage 2 fluid saturation and HC partitioning outputs
-    assert "VOIL" in data
-    assert "VGAS" in data
-    assert "VWATER" in data
-    assert "SWT" in data
-    assert "BVW" in data
+    # Stage 2 fluid partition is QC-only and must not shadow the Saturation step's curves
+    for qc_col in ("VOIL_MM", "VGAS_MM", "VWATER_MM", "SWT_MM", "BVW_MM"):
+        assert qc_col in data
+    for sat_col in ("VOIL", "VGAS", "VWATER", "SWT", "BVW"):
+        assert sat_col not in data
 
     # Verify quality metrics & summary
     assert "multi_mineral_summary" in body
@@ -2865,7 +2977,11 @@ def test_workspace_multi_mineral_phi_max_and_pef_linearization(client_and_projec
     assert mm_sum.get("sw_mean") is not None
     assert "CHI2_ERROR" in body["stats"]
     assert "AVG_ERROR" in body["stats"]
-    assert "SWT" in body["stats"]
+    assert "MISFIT_RMS" in body["stats"]
+    assert "SWT_MM" in body["stats"]
+    assert "SWT" not in body["stats"]
+    assert isinstance(mm_sum.get("per_log_misfit"), list)
+    assert mm_sum["per_log_misfit"], "per-log misfit breakdown should not be empty"
 
 
 def test_workspace_source_rock_endpoint(client_and_project):
@@ -3269,27 +3385,11 @@ def test_workspace_rock_typing_and_perm_transform_phie_default_and_phit_toggle(
     )
     assert r_perm.status_code == 200
 
-    # Rock typing in log mode defaults to PHIE
-    r_rt_phie = client.post(
-        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
-        json={
-            "data_source": "log",
-            "method": "fzi",
-            "cutoffs": [1.0, 2.5],
-            "save": False,
-        },
-    )
-    assert r_rt_phie.status_code == 200, r_rt_phie.text
-    b_rt_phie = r_rt_phie.json()
-    assert b_rt_phie["log_poro_curve"] == "PHIE"
-    assert b_rt_phie["poro_label"] == "PHIE"
-
-    # Rock typing in log mode toggled to PHIT
+    # Rock typing in log mode defaults to PHIT (project SSOT)
     r_rt_phit = client.post(
         f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
         json={
             "data_source": "log",
-            "log_poro_curve": "PHIT",
             "method": "fzi",
             "cutoffs": [1.0, 2.5],
             "save": False,
@@ -3300,29 +3400,45 @@ def test_workspace_rock_typing_and_perm_transform_phie_default_and_phit_toggle(
     assert b_rt_phit["log_poro_curve"] == "PHIT"
     assert b_rt_phit["poro_label"] == "PHIT"
 
-    # Perm transform in log mode defaults to PHIE and toggles to PHIT
-    r_pt_phie = client.post(
-        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
-        json={"data_source": "log", "fit_scope": "global", "save": False},
-    )
-    assert r_pt_phie.status_code == 200, r_pt_phie.text
-    b_pt_phie = r_pt_phie.json()
-    assert b_pt_phie["log_poro_curve"] == "PHIE"
-    assert b_pt_phie["poro_label"] == "PHIE"
-
-    r_pt_phit = client.post(
-        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+    # Rock typing in log mode toggled to PHIE
+    r_rt_phie = client.post(
+        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
         json={
             "data_source": "log",
-            "log_poro_curve": "PHIT",
-            "fit_scope": "global",
+            "log_poro_curve": "PHIE",
+            "method": "fzi",
+            "cutoffs": [1.0, 2.5],
             "save": False,
         },
+    )
+    assert r_rt_phie.status_code == 200, r_rt_phie.text
+    b_rt_phie = r_rt_phie.json()
+    assert b_rt_phie["log_poro_curve"] == "PHIE"
+    assert b_rt_phie["poro_label"] == "PHIE"
+
+    # Perm transform in log mode defaults to PHIT (project SSOT) and toggles to PHIE
+    r_pt_phit = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={"data_source": "log", "fit_scope": "global", "save": False},
     )
     assert r_pt_phit.status_code == 200, r_pt_phit.text
     b_pt_phit = r_pt_phit.json()
     assert b_pt_phit["log_poro_curve"] == "PHIT"
     assert b_pt_phit["poro_label"] == "PHIT"
+
+    r_pt_phie = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "data_source": "log",
+            "log_poro_curve": "PHIE",
+            "fit_scope": "global",
+            "save": False,
+        },
+    )
+    assert r_pt_phie.status_code == 200, r_pt_phie.text
+    b_pt_phie = r_pt_phie.json()
+    assert b_pt_phie["log_poro_curve"] == "PHIE"
+    assert b_pt_phie["poro_label"] == "PHIE"
     assert b_pt_phie["data"]["log_phit"] != b_pt_phit["data"]["log_phit"]
 
 
@@ -3660,3 +3776,270 @@ def test_phase3_standalone_rest_api_alignment(client_and_project):
     assert row0["NPHI_ENV_CORR"] == pytest.approx(0.24, abs=1e-6)
     assert row0["PEF_ENV_CORR"] is None
     assert row0["PEF_QC_STATUS"] == 2
+
+
+def test_porosity_phit_source_requires_multi_mineral_constructed(client_and_project):
+    client, pid = client_and_project
+    base = f"/quick_pp/workspace/projects/{pid}/wells/Well-A"
+    assert client.post(f"{base}/lithology", json={"model": "ssc"}).status_code == 200
+    response = client.post(
+        f"{base}/porosity",
+        json={
+            "method": "den",
+            "lithology_model": "ssc",
+            "phit_source": "multi_mineral",
+        },
+    )
+    assert response.status_code == 400, response.text
+    assert "PHIT_CONSTRUCTED" in response.text
+
+
+def test_porosity_phit_source_uses_multi_mineral_constructed(client_and_project):
+    client, pid = client_and_project
+    base = f"/quick_pp/workspace/projects/{pid}/wells/Well-A"
+    lith = client.post(f"{base}/lithology", json={"model": "multi_mineral"})
+    assert lith.status_code == 200, lith.text
+    constructed = np.array(lith.json()["data"]["PHIT_CONSTRUCTED"], dtype=float)
+    assert np.isfinite(constructed).any()
+
+    result = client.post(
+        f"{base}/porosity",
+        json={
+            "method": "den",
+            "lithology_model": "multi_mineral",
+            "phit_source": "multi_mineral",
+        },
+    )
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert body["phit_source"] == "multi_mineral"
+    phit = np.array(body["data"]["PHIT"], dtype=float)
+    mask = np.isfinite(constructed)
+    assert phit[mask] == pytest.approx(np.clip(constructed[mask], 0, 1), abs=1e-6)
+
+    default = client.post(
+        f"{base}/porosity",
+        json={"method": "den", "lithology_model": "multi_mineral"},
+    )
+    assert default.status_code == 200, default.text
+    assert default.json()["phit_source"] == "method"
+
+
+def test_perm_transform_apply_fits_nullifies_newly_defined_non_reservoir(
+    client_and_project,
+):
+    """Apply Fits and Save All Wells must nullify PERM_TRANS at newly defined non-reservoir depths
+    in the response, in-memory well cache, and persisted DB (no remnants from prior runs)."""
+    client, pid = client_and_project
+    well_base = f"/quick_pp/workspace/projects/{pid}/wells/Well-A"
+
+    # 1. Compute Vshale (ramps 0.1 -> 0.9 with depth) and porosity (ramps high -> low with depth)
+    assert (
+        client.post(
+            f"{well_base}/lithology",
+            json={
+                "model": "vsh_gr",
+                "badhole_treatment": "none",
+                "gr_clean": 20.0,
+                "gr_clay": 120.0,
+                "save": True,
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            f"{well_base}/porosity",
+            json={"method": "density", "save": True},
+        ).status_code
+        == 200
+    )
+
+    # 2. Initial Rock Typing WITHOUT non-reservoir gate -> all 10 depths are reservoir (ROCK_FLAG >= 1)
+    r_rt1 = client.post(
+        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "propagate_vsh_cutoff_to_logs": True,
+            "include_non_reservoir": False,
+            "save": True,
+        },
+    )
+    assert r_rt1.status_code == 200, r_rt1.text
+
+    # Initial Perm Transform run -> populates PERM_TRANS across all depths and saves to DB
+    r_pt1 = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "fit_scope": "per_rt",
+            "equation_type": "power_law",
+            "include_non_reservoir": False,
+            "rock_flag_source": "cutoff_only",
+            "save": True,
+        },
+    )
+    assert r_pt1.status_code == 200, r_pt1.text
+    b_pt1 = r_pt1.json()
+    prior_fits = {
+        k: {"a": v["a"], "b": v["b"]}
+        for k, v in b_pt1["fits"].items()
+        if str(k).isdigit() and int(k) >= 1
+    }
+    assert len(prior_fits) >= 2
+
+    db_service.invalidate_well_cache()
+    df_initial = db_service._get_merged_dataframe_sync(pid, "Well-A")
+    assert df_initial["PERM_TRANS"].notna().sum() >= 8
+
+    # Identify depths that originally had PERM_TRANS and will become newly defined non-reservoir (VSHALE > 0.50)
+    vsh_cut = 0.50
+    nr_depths = {
+        round(float(d), 4)
+        for d, v in zip(df_initial["DEPTH"], df_initial["VSHALE"], strict=False)
+        if pd.notna(v) and float(v) > vsh_cut
+    }
+    nr_previously_populated = {
+        round(float(d), 4)
+        for d, v, k in zip(
+            df_initial["DEPTH"],
+            df_initial["VSHALE"],
+            df_initial["PERM_TRANS"],
+            strict=False,
+        )
+        if pd.notna(v) and float(v) > vsh_cut and pd.notna(k)
+    }
+    res_depths = {
+        round(float(d), 4)
+        for d, v in zip(df_initial["DEPTH"], df_initial["VSHALE"], strict=False)
+        if pd.notna(v) and float(v) <= vsh_cut
+    }
+    assert len(nr_previously_populated) >= 3
+    assert len(res_depths) >= 4
+
+    # 3. Apply Fits with newly tightened non-reservoir gate (even BEFORE re-running Rock Typing)
+    r_apply_direct = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "fit_scope": "per_rt",
+            "equation_type": "power_law",
+            "include_non_reservoir": True,
+            "non_res_phit_cutoff": 0.05,
+            "non_res_vsh_cutoff": vsh_cut,
+            "non_res_perm_cutoff": 0.01,
+            "rock_flag_source": "cutoff_only",
+            "fits": prior_fits,
+            "save": False,
+        },
+    )
+    assert r_apply_direct.status_code == 200, r_apply_direct.text
+    d_direct = r_apply_direct.json()["data"]
+    for depth_v, rf_v, pt_v in zip(
+        d_direct["depths"], d_direct["rock_flags"], d_direct["perm_pred"], strict=False
+    ):
+        dk = round(float(depth_v), 4)
+        if dk in nr_depths:
+            assert rf_v == 0, f"Expected DRT 0 at non-res depth {dk}, got {rf_v}"
+            assert pt_v is None, (
+                f"Expected null PERM_TRANS at non-res depth {dk}, got {pt_v}"
+            )
+        elif dk in res_depths:
+            assert pt_v is not None and pt_v > 0
+
+    # In-memory cache must immediately have NaN (not remnants from run 1) at non-res depths
+    df_cached = db_service._get_merged_dataframe_sync(pid, "Well-A")
+    for depth_v, pt_v in zip(df_cached["DEPTH"], df_cached["PERM_TRANS"], strict=False):
+        dk = round(float(depth_v), 4)
+        if dk in nr_depths:
+            assert pd.isna(pt_v), f"Stale cached PERM_TRANS={pt_v} persisted at {dk}"
+        elif dk in res_depths:
+            assert pd.notna(pt_v) and float(pt_v) > 0
+
+    # 4. Re-run Rock Typing with non-reservoir enabled, then Apply Fits + Save All Wells (/save_multi_well_computed)
+    r_rt2 = client.post(
+        f"/quick_pp/workspace/projects/{pid}/rock_typing/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "propagate_vsh_cutoff_to_logs": True,
+            "include_non_reservoir": True,
+            "non_res_phit_cutoff": 0.05,
+            "non_res_vsh_cutoff": vsh_cut,
+            "non_res_perm_cutoff": 0.01,
+            "save": True,
+        },
+    )
+    assert r_rt2.status_code == 200, r_rt2.text
+
+    r_apply_after_rt = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "fit_scope": "per_rt",
+            "equation_type": "power_law",
+            "include_non_reservoir": True,
+            "non_res_phit_cutoff": 0.05,
+            "non_res_vsh_cutoff": vsh_cut,
+            "non_res_perm_cutoff": 0.01,
+            "rock_flag_source": "cutoff_only",
+            "fits": prior_fits,
+            "save": False,
+        },
+    )
+    assert r_apply_after_rt.status_code == 200, r_apply_after_rt.text
+    d_after = r_apply_after_rt.json()["data"]
+
+    r_save_mw = client.post(
+        f"/quick_pp/workspace/projects/{pid}/save_multi_well_computed",
+        json={
+            "module": "perm-transform",
+            "well_names": d_after["well_names"],
+            "depths": d_after["depths"],
+            "curves": {"PERM_TRANS": d_after["perm_pred"]},
+        },
+    )
+    assert r_save_mw.status_code == 200, r_save_mw.text
+
+    # Invalidate cache to force reload from DB -> old PERM_TRANS remnants must be deleted from DB
+    db_service.invalidate_well_cache()
+    df_db = db_service._get_merged_dataframe_sync(pid, "Well-A")
+    for depth_v, pt_v in zip(df_db["DEPTH"], df_db["PERM_TRANS"], strict=False):
+        dk = round(float(depth_v), 4)
+        if dk in nr_depths:
+            assert pd.isna(pt_v), f"Stale DB PERM_TRANS={pt_v} persisted at {dk}"
+        elif dk in res_depths:
+            assert pd.notna(pt_v) and float(pt_v) > 0
+
+    # 5. Global scope Apply Fits with save=True must also nullify non-reservoir in response, cache, and DB
+    r_glob_apply = client.post(
+        f"/quick_pp/workspace/projects/{pid}/perm_transform/compute",
+        json={
+            "method": "vshale",
+            "cutoffs": [0.2, 0.5, 0.75],
+            "fit_scope": "global",
+            "equation_type": "power_law",
+            "include_non_reservoir": True,
+            "non_res_phit_cutoff": 0.05,
+            "non_res_vsh_cutoff": vsh_cut,
+            "non_res_perm_cutoff": 0.01,
+            "rock_flag_source": "cutoff_only",
+            "fits": {"global": {"a": 10000.0, "b": 3.0}},
+            "save": True,
+        },
+    )
+    assert r_glob_apply.status_code == 200, r_glob_apply.text
+    db_service.invalidate_well_cache()
+    df_db_glob = db_service._get_merged_dataframe_sync(pid, "Well-A")
+    for depth_v, pt_v in zip(
+        df_db_glob["DEPTH"], df_db_glob["PERM_TRANS"], strict=False
+    ):
+        dk = round(float(depth_v), 4)
+        if dk in nr_depths:
+            assert pd.isna(pt_v), f"Global Apply Fits left DB PERM_TRANS={pt_v} at {dk}"
+        elif dk in res_depths:
+            assert pd.notna(pt_v) and float(pt_v) > 0

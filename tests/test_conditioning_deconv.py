@@ -125,7 +125,9 @@ def test_analytical_gradient_matches_finite_difference():
         cond.minimize = orig_minimize
 
     x0 = np.clip(y, 1.75, 3.05)
-    err = check_grad(lambda x: captured["fun"](x)[0], lambda x: captured["fun"](x)[1], x0)
+    err = check_grad(
+        lambda x: captured["fun"](x)[0], lambda x: captured["fun"](x)[1], x0
+    )
     assert err < 1e-5
 
 
@@ -179,8 +181,12 @@ def test_lrlc_thin_bed_no_overshoot():
         contrast = abs(truth[name][streak].mean() - truth[name][~streak].mean())
         overshoot = max(0.0, enh.max() - local_truth.max())
         undershoot = max(0.0, local_truth.min() - enh.min())
-        assert overshoot / contrast < 0.02, f"{name} overshoot {overshoot / contrast:.3%}"
-        assert undershoot / contrast < 0.02, f"{name} undershoot {undershoot / contrast:.3%}"
+        assert overshoot / contrast < 0.02, (
+            f"{name} overshoot {overshoot / contrast:.3%}"
+        )
+        assert undershoot / contrast < 0.02, (
+            f"{name} undershoot {undershoot / contrast:.3%}"
+        )
 
 
 def test_lrlc_thin_bed_mae_reduction():

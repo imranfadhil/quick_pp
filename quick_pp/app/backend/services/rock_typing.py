@@ -55,26 +55,119 @@ def _resolve_vsh_series(
     return vsh_s, primary_lbl
 
 
+CORE_EXCLUSIONS_CONFIG_KEY = "core_exclusions"
+_ephemeral_core_exclusions: dict = {}
+
+
+def load_core_exclusions(project_id: int) -> list:
+    """Return project-level manual core exclusions: [{well_name, depth, tol, note}]."""
+    from quick_pp.app.backend.utils.auth import is_demo_mode
+    from quick_pp.database import models as db_models
+
+    if not is_demo_mode():
+        try:
+            with get_db() as session:
+                proj = session.get(db_models.Project, project_id)
+                if proj is not None:
+                    cfg = proj.config_data if isinstance(proj.config_data, dict) else {}
+                    items = cfg.get(CORE_EXCLUSIONS_CONFIG_KEY)
+                    return list(items) if isinstance(items, list) else []
+        except Exception:
+            pass
+    return list(_ephemeral_core_exclusions.get(project_id) or [])
+
+
+def _manual_exclusion_lookup(project_id: int) -> dict:
+    out: dict = {}
+    for it in load_core_exclusions(project_id):
+        try:
+            out.setdefault(str(it["well_name"]), []).append(
+                (float(it["depth"]), float(it.get("tol") or 0.02))
+            )
+        except Exception:
+            continue
+    return out
+
+
+@router.get("/core_exclusions", summary="Get project-level manual core exclusions")
+async def get_core_exclusions(project_id: int) -> dict:
+    return {"project_id": project_id, "exclusions": load_core_exclusions(project_id)}
+
+
+@router.put("/core_exclusions", summary="Replace project-level manual core exclusions")
+async def put_core_exclusions(project_id: int, payload: dict) -> dict:
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from quick_pp.app.backend.utils.auth import is_demo_mode
+    from quick_pp.database import models as db_models
+
+    raw = payload.get("exclusions") if isinstance(payload, dict) else None
+    if not isinstance(raw, list):
+        raise HTTPException(status_code=400, detail="'exclusions' must be a list")
+    clean = []
+    for it in raw:
+        try:
+            clean.append(
+                {
+                    "well_name": str(it["well_name"]),
+                    "depth": float(it["depth"]),
+                    "tol": float(it.get("tol") or 0.02),
+                    "note": str(it.get("note") or ""),
+                }
+            )
+        except Exception:
+            raise HTTPException(
+                status_code=400, detail="Each exclusion needs well_name and depth"
+            ) from None
+    persisted = False
+    if not is_demo_mode():
+        try:
+            with get_db() as session:
+                proj = session.get(db_models.Project, project_id)
+                if proj is not None:
+                    cfg = (
+                        dict(proj.config_data)
+                        if isinstance(proj.config_data, dict)
+                        else {}
+                    )
+                    cfg[CORE_EXCLUSIONS_CONFIG_KEY] = clean
+                    proj.config_data = cfg
+                    flag_modified(proj, "config_data")
+                    session.add(proj)
+                    persisted = True
+        except Exception:
+            persisted = False
+    if persisted:
+        _ephemeral_core_exclusions.pop(project_id, None)
+    else:
+        _ephemeral_core_exclusions[project_id] = clean
+    return {"project_id": project_id, "exclusions": clean, "persisted": persisted}
+
+
 def _compute_fzi_data_sync(
     project_id: int,
     dt_matrix: float = 47.6,
     dt_fluid: float = 189.0,
     data_source: str = "auto",
     vsh_curve: str = "auto",
-    log_poro_curve: str = "PHIE",
+    log_poro_curve: str = "PHIT",
+    exclude_badhole_core: bool = False,
+    exclude_poro_mismatch: bool = False,
+    poro_mismatch_curve: str = "PHIT",
+    poro_mismatch_threshold: float = 0.05,
 ) -> dict:
     """Helper to compute FZI / rock typing data (including sonic & secondary porosity if available) synchronously.
 
     data_source:
         - 'core': strictly Core Data (CPORE & CPERM)
-        - 'log': strictly Calculated Logs (PHIE & PERM by default, or PHIT & PERM when log_poro_curve='PHIT')
+        - 'log': strictly Calculated Logs (PHIT & PERM by default, or PHIE & PERM when log_poro_curve='PHIE')
         - 'auto': combined fallback across available columns
     """
     src_norm = str(data_source or "auto").strip().lower()
     if src_norm not in ("core", "log", "auto"):
         src_norm = "auto"
     poro_pref = (
-        "PHIT" if str(log_poro_curve or "PHIE").strip().upper() == "PHIT" else "PHIE"
+        "PHIE" if str(log_poro_curve or "PHIT").strip().upper() == "PHIE" else "PHIT"
     )
 
     with get_db() as session:
@@ -141,6 +234,10 @@ def _compute_fzi_data_sync(
         if any(col in df.columns and df[col].notna().any() for col in perm_candidates):
             any_real_perm = True
         loaded_wells.append((well_name, df))
+
+    manual_core_exclusions = _manual_exclusion_lookup(project_id)
+    excluded_points: list = []
+    excl_counts = {"total_candidates": 0}
 
     litho_endpoints_found: Optional[dict] = None
     with get_db() as session:
@@ -334,6 +431,69 @@ def _compute_fzi_data_sync(
             cperm = cperm.loc[common_index]
             depths = df.loc[common_index, "DEPTH"]
 
+            # Core QC exclusions (core source only): badhole, CPORE-vs-log mismatch, manual
+            if src_norm == "core" and len(cpore) > 0:
+                n_before = len(cpore)
+                reason = pd.Series("", index=common_index, dtype=object)
+
+                if exclude_badhole_core:
+                    bh = pd.Series(False, index=common_index)
+                    for bcol in (
+                        "BADHOLE",
+                        "BADHOLE_BASE",
+                        "BAD_HOLE",
+                        "BAD_HOLE_FLAG",
+                    ):
+                        if bcol in df.columns:
+                            bs = pd.to_numeric(
+                                df.loc[common_index, bcol], errors="coerce"
+                            )
+                            bh = bh | (bs.fillna(0.0) >= 0.5)
+                    reason = reason.where(~bh | (reason != ""), "badhole")
+
+                if exclude_poro_mismatch:
+                    qc_col = (
+                        "PHIT"
+                        if str(poro_mismatch_curve or "PHIE").strip().upper() == "PHIT"
+                        else "PHIE"
+                    )
+                    if qc_col in df.columns:
+                        lp = pd.to_numeric(
+                            df.loc[common_index, qc_col], errors="coerce"
+                        )
+                        if lp.notna().any() and float(lp.median()) > 1.0:
+                            lp = lp / 100.0
+                        diff = (cpore - lp).abs()
+                        mm = diff.notna() & (diff > float(poro_mismatch_threshold))
+                        reason = reason.where(~mm | (reason != ""), "poro_mismatch")
+
+                man = manual_core_exclusions.get(str(well_name)) or []
+                if man:
+                    dnum = pd.to_numeric(depths, errors="coerce")
+                    man_mask = pd.Series(False, index=common_index)
+                    for m_d, m_tol in man:
+                        man_mask = man_mask | ((dnum - m_d).abs() <= m_tol)
+                    reason = reason.where(~man_mask | (reason != ""), "manual")
+
+                drop = reason != ""
+                if drop.any():
+                    for ix in common_index[drop.to_numpy()]:
+                        excluded_points.append(
+                            {
+                                "well_name": well_name,
+                                "depth": float(df.loc[ix, "DEPTH"]),
+                                "cpore": float(cpore.loc[ix]),
+                                "cperm": float(cperm.loc[ix]),
+                                "reason": str(reason.loc[ix]),
+                            }
+                        )
+                    keep = ~drop
+                    cpore = cpore.loc[keep]
+                    cperm = cperm.loc[keep]
+                    common_index = common_index[keep.to_numpy()]
+                    depths = depths.loc[common_index]
+                excl_counts["total_candidates"] += n_before
+
             if len(cpore) == 0:
                 continue
 
@@ -449,6 +609,7 @@ def _compute_fzi_data_sync(
             nphi_s = pd.Series(np.nan, index=common_index, dtype=float)
             for ncol in (
                 "NPHI_HC",
+                "NPHI_NEU_CORR",
                 "NPHI_ENV_CORR",
                 "NPHI_NORM",
                 "NPHI",
@@ -465,6 +626,17 @@ def _compute_fzi_data_sync(
                             nc_s = nc_s / 100.0
                         nphi_s = nc_s
                         break
+            if "NPHI_NEU_CORR" in df.columns and "NEU_CORR_FLAG" in df.columns:
+                n_corr = pd.to_numeric(
+                    df.loc[common_index, "NPHI_NEU_CORR"], errors="coerce"
+                )
+                n_flag = pd.to_numeric(
+                    df.loc[common_index, "NEU_CORR_FLAG"], errors="coerce"
+                ).fillna(0.0)
+                n_splice = (n_flag >= 0.5) & n_corr.notna()
+                if n_splice.any():
+                    nphi_s = nphi_s.copy()
+                    nphi_s.loc[n_splice] = n_corr.loc[n_splice]
 
             rhob_s = pd.Series(np.nan, index=common_index, dtype=float)
             for rcol in (
@@ -482,6 +654,17 @@ def _compute_fzi_data_sync(
                     if rc_s.notna().any():
                         rhob_s = rc_s
                         break
+            if "RHOB_DEN_CORR" in df.columns and "DEN_CORR_FLAG" in df.columns:
+                r_corr = pd.to_numeric(
+                    df.loc[common_index, "RHOB_DEN_CORR"], errors="coerce"
+                )
+                r_flag = pd.to_numeric(
+                    df.loc[common_index, "DEN_CORR_FLAG"], errors="coerce"
+                ).fillna(0.0)
+                r_splice = (r_flag >= 0.5) & r_corr.notna()
+                if r_splice.any():
+                    rhob_s = rhob_s.copy()
+                    rhob_s.loc[r_splice] = r_corr.loc[r_splice]
 
             coal_s = pd.Series(0, index=common_index, dtype=int)
             for ccol in ("COAL_FLAG", "VCOAL"):
@@ -620,6 +803,15 @@ def _compute_fzi_data_sync(
             "perm_label": "CPERM" if src_norm == "core" else "PERM",
             "vsh_label": resolved_vsh_lbl,
             "litho_endpoints": litho_endpoints_found,
+            "core_exclusions": {
+                "badhole": sum(1 for p in excluded_points if p["reason"] == "badhole"),
+                "poro_mismatch": sum(
+                    1 for p in excluded_points if p["reason"] == "poro_mismatch"
+                ),
+                "manual": sum(1 for p in excluded_points if p["reason"] == "manual"),
+                "total": len(excluded_points),
+                "points": excluded_points[:2000],
+            },
             "phit": phit_all,
             "perm": perm_all,
             "vsh": vsh_all,

@@ -1,4 +1,5 @@
-import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, getJson, patchJson, postJson } from '$lib/api/client';
+import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, getJson, patchJson, postJson, updateProjectBasis } from '$lib/api/client';
+import { normalizeSatBasis, satBasisCurves, type SatBasis } from '$lib/utils/satBasis';
 import type { ProjectSummaryResponse, WellSummaryItem } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
 import { wellData } from './wellData.svelte';
@@ -9,7 +10,25 @@ import {
 	resolvePlugLabAndResPc,
 	type ScalFluidSystem
 } from '$lib/utils/poreThroat';
-import { buildOrderedZones, type OrderedZoneItem } from '$lib/utils/zoneFilter';
+import {
+	buildOrderedZones,
+	collectTopMetadataValues,
+	deriveCompartmentGroupsFromTops,
+	topMatchesBlockSystemFilter,
+	type OrderedZoneItem,
+	type TopMetadataSummary,
+	type TopsDerivedCompartmentGroup
+} from '$lib/utils/zoneFilter';
+import {
+	DEFAULT_SECTION_WELL_CAP,
+	loadSavedSectionWells,
+	resolveInitialSectionWells,
+	saveSectionWells,
+	type HighResSliceEntry,
+	type WellSectionPreset,
+	type WellSectionResult,
+	type WellSectionWellData
+} from '$lib/utils/multiWellSection';
 import {
 	isProjectParamModuleKey,
 	PROJECT_PARAM_MODULE_KEYS,
@@ -67,15 +86,35 @@ export interface MultiWellQaqcParams {
 	};
 }
 
+export type ShfFluidSystemMode = 'auto' | 'oil' | 'gas' | 'gas_oil_water';
+
+export interface ShfMdtPrior {
+	fwl: number;
+	p10?: number;
+	p90?: number;
+	tolerance?: number;
+	source?: string;
+}
+
+export interface ShfZoneGroup {
+	id: string;
+	name: string;
+	zones: string[];
+	fault_block?: string | null;
+	pressure_system?: string | null;
+}
+
 export interface ShfOptimizerParams {
 	optLoss: 'rmse' | 'mae' | 'huber' | 'bvw' | 'bvo';
 	solvePerZone: boolean;
 	useMdtPrior: boolean;
 	mdtFwl: number;
+	mdtTolerance?: number | null;
 	mdtWeight: number;
 	poreVolumeWeighted: boolean;
 	equalWellWeights: boolean;
 	payWeighted?: boolean;
+	iterativePseudoJ?: boolean;
 }
 
 export interface MlTrainerParams {
@@ -124,6 +163,10 @@ const ROCK_TYPING_PARAM_KEYS = [
 	'drtNonResPhitCutoff',
 	'drtNonResVshCutoff',
 	'drtNonResPermCutoff',
+	'drtExcludeBadholeCore',
+	'drtExcludePoroMismatch',
+	'drtPoroMismatchCurve',
+	'drtPoroMismatchThreshold',
 	'faciesRankMap',
 	'faciesAutoRankBy',
 	'saveCoreFaciesCode'
@@ -142,6 +185,10 @@ const RT_CLASSIFIER_PARAM_KEYS = [
 	'drtNonResPhitCutoff',
 	'drtNonResVshCutoff',
 	'drtNonResPermCutoff',
+	'drtExcludeBadholeCore',
+	'drtExcludePoroMismatch',
+	'drtPoroMismatchCurve',
+	'drtPoroMismatchThreshold',
 	'faciesRankMap',
 	'faciesAutoRankBy',
 	'saveCoreFaciesCode'
@@ -151,11 +198,39 @@ export interface ProjectListItem {
 	project_id: number;
 	name: string;
 	description?: string;
+	poro_sat_basis?: SatBasis;
 	user_role?: 'admin' | 'editor' | 'viewer';
 	created_at?: string;
 }
 
 export type MultiWellSaveModule = 'rock-typing' | 'perm-transform' | 'swirr-corr' | 'shf';
+
+/** One saved rel-perm parameter set (per rock type or field-wide). */
+export interface RelpermRtSet {
+	model: 'corey' | 'let' | 'brooks_corey';
+	swirr: number;
+	sor: number;
+	krw_max: number;
+	kro_max: number;
+	nw?: number;
+	no?: number;
+	lam?: number;
+	lw?: number;
+	ew?: number;
+	tw?: number;
+	lo?: number;
+	eo?: number;
+	to?: number;
+	n_samples?: number;
+	n_points_krw?: number;
+	n_points_kro?: number;
+	rmse_krw_norm?: number;
+	rmse_kro_norm?: number;
+	samples?: string[];
+	process?: string;
+	source: 'lab_fit' | 'edited';
+	saved_at?: string;
+}
 export type SwirrExtractionMode = 'cutoff_pc' | 'interp_pc';
 export type SwirrPcDomain = 'lab' | 'reservoir';
 export type SwirrEquationType = 'rqi_power' | 'semilog_k' | 'timur';
@@ -185,6 +260,115 @@ export interface SwirrModelConfig {
 	plugRtOverrides?: Record<string, number>;
 	pointRtOverrides?: Record<string, number>;
 	plugFluidOverrides?: Record<string, ScalFluidSystem>;
+	/** Test methods included in the fit. Empty = all methods. */
+	methods?: ScalMethod[];
+	/** Pc cycles included in the fit. Empty = all cycles. */
+	cycles?: ScalCycle[];
+}
+
+export type ScalMethod = 'micp' | 'porous_plate' | 'centrifuge' | 'other';
+export type ScalCycle = 'drainage' | 'imbibition';
+export type ScalQcFlag =
+	| 'fluid_mismatch'
+	| 'max_pc_below_ref'
+	| 'no_equilibrium_end'
+	| 'few_speeds'
+	| 'no_closure_correction';
+
+export const SCAL_METHOD_OPTIONS: Array<{ key: ScalMethod; label: string }> = [
+	{ key: 'micp', label: 'MICP' },
+	{ key: 'porous_plate', label: 'Porous plate' },
+	{ key: 'centrifuge', label: 'Centrifuge' },
+	{ key: 'other', label: 'Other' }
+];
+
+export const SCAL_METHOD_ORDER: ScalMethod[] = ['micp', 'porous_plate', 'centrifuge', 'other'];
+
+export const SCAL_METHOD_LABEL: Record<ScalMethod, string> = {
+	micp: 'MICP',
+	porous_plate: 'Porous plate',
+	centrifuge: 'Centrifuge',
+	other: 'Other'
+};
+
+/** Plotly marker symbol per test method (colour is kept for rock type). */
+export const SCAL_METHOD_SYMBOL: Record<ScalMethod, string> = {
+	micp: 'diamond',
+	porous_plate: 'circle',
+	centrifuge: 'triangle-up',
+	other: 'square'
+};
+
+export type KrMethod = 'steady_state' | 'unsteady_state' | 'centrifuge' | 'other';
+
+export const KR_METHOD_LABEL: Record<KrMethod, string> = {
+	steady_state: 'Steady state',
+	unsteady_state: 'Unsteady state',
+	centrifuge: 'Centrifuge',
+	other: 'Other'
+};
+
+/** Canonical rel-perm test method from free text (SS / USS / JBN / centrifuge). */
+export function normalizeKrMethod(raw?: string | null): KrMethod {
+	const t = String(raw ?? '')
+		.trim()
+		.toLowerCase()
+		.replace(/[\s-]+/g, '_');
+	if (t.includes('centrifuge')) return 'centrifuge';
+	if (t.includes('unsteady') || t === 'uss' || t.includes('jbn')) return 'unsteady_state';
+	if (t.includes('steady') || t === 'ss') return 'steady_state';
+	return 'other';
+}
+
+export const SCAL_CYCLE_OPTIONS: Array<{ key: ScalCycle; label: string }> = [
+	{ key: 'drainage', label: 'Drainage' },
+	{ key: 'imbibition', label: 'Imbibition' }
+];
+
+export const SCAL_QC_FLAG_LABELS: Record<ScalQcFlag, string> = {
+	fluid_mismatch: 'Lab fluid pair does not match the test method (e.g. MICP not set to Hg-air)',
+	max_pc_below_ref: 'Max Pc is below the reference Pc, so Swirr is extrapolated',
+	no_equilibrium_end: 'Sw was still dropping at the last pressure step (equilibrium not reached?)',
+	few_speeds: 'Fewer than 5 centrifuge speeds; Hassler-Brunner correction is poorly constrained',
+	no_closure_correction: 'First MICP point is well below Sw=1 (closure / conformance not corrected?)'
+};
+
+/** Canonical test method for a free-text experiment type (mirrors the backend helper). */
+export function normalizeScalMethod(raw?: string | null): ScalMethod {
+	const t = String(raw ?? '')
+		.trim()
+		.toLowerCase()
+		.replace(/[\s-]+/g, '_')
+		.replace(/_?res_scaled/g, '');
+	if (t.includes('micp') || t.includes('mercury') || t.includes('hg')) return 'micp';
+	if (t.includes('centrifuge')) return 'centrifuge';
+	if (t.includes('porous_plate') || t.includes('porousplate') || t.includes('air_brine'))
+		return 'porous_plate';
+	return 'other';
+}
+
+/**
+ * Method/cycle group membership for one plug. `ptMask[i]` says whether Pc point i belongs to
+ * the selected cycles. Plugs and points are masked, never dropped, so point ids stay stable.
+ */
+export function scalPlugGroupMask(
+	p: Pick<SwirrPlugRow, 'method' | 'experiment_type' | 'cycle' | 'cycle_curve' | 'sw_curve'>,
+	methods: readonly string[] | undefined,
+	cycles: readonly string[] | undefined
+): { method: ScalMethod; inGroup: boolean; ptMask: boolean[] } {
+	const method = p.method ?? normalizeScalMethod(p.experiment_type);
+	const n = (p.sw_curve ?? []).length;
+	const fallbackCycle = p.cycle === 'imbibition' ? 'imbibition' : 'drainage';
+	const cyc =
+		Array.isArray(p.cycle_curve) && p.cycle_curve.length === n
+			? p.cycle_curve
+			: Array.from({ length: n }, () => fallbackCycle);
+	const ptMask =
+		cycles && cycles.length > 0
+			? cyc.map((c) => cycles.includes(c))
+			: Array.from({ length: n }, () => true);
+	const methodOk = !methods || methods.length === 0 || methods.includes(method);
+	return { method, inGroup: methodOk && ptMask.some(Boolean), ptMask };
 }
 
 export interface SwirrPlugRow {
@@ -202,6 +386,13 @@ export interface SwirrPlugRow {
 	fzi?: number;
 	max_pc: number;
 	experiment_type?: string;
+	method?: ScalMethod;
+	cycle?: ScalCycle | 'mixed';
+	/** Cycle label per Pc point, aligned with pc_curve / sw_curve. */
+	cycle_curve?: string[];
+	/** Plug matches the active method/cycle group filter (computed client-side). */
+	in_group?: boolean;
+	qc_flags?: ScalQcFlag[];
 	fluid_system?: ScalFluidSystem;
 	ift_lab?: number;
 	theta_lab?: number;
@@ -230,6 +421,11 @@ export interface SwirrFitResult {
 	valid_plug_count: number;
 	included_plug_count: number;
 	total_plug_count: number;
+	/** Plug counts per test method / cycle before the method & cycle filters were applied. */
+	group_counts?: {
+		methods?: Partial<Record<ScalMethod, number>>;
+		cycles?: Partial<Record<ScalCycle, number>>;
+	};
 }
 
 export interface SwirrApplyResult {
@@ -344,6 +540,7 @@ export interface PermTransformFitEntry {
 	predictor_medians?: Record<string, number>;
 	r2: number | null;
 	r2_adj?: number | null;
+	ccc?: number | null;
 	rmse?: number | null;
 	count: number;
 	physical_warning?: boolean;
@@ -365,6 +562,7 @@ export type RockTypingPlotView =
 	| 'gmm'
 	| 'carbonate'
 	| 'classifier'
+	| 'explain'
 	| 'facies';
 export type DrtClassifierModel = 'random_forest' | 'extra_trees' | 'gradient_boosting';
 export type DrtPropagationMode = 'cutoff_only' | 'fill_missing' | 'full_ml';
@@ -372,6 +570,10 @@ export type DrtFeatureKey =
 	| 'GR'
 	| 'NPHI'
 	| 'RHOB'
+	| 'NPHI_HC'
+	| 'RHOB_HC'
+	| 'RHOB_DEN_CORR'
+	| 'NPHI_NEU_CORR'
 	| 'LOG_RT'
 	| 'PEF'
 	| 'VDL'
@@ -392,12 +594,16 @@ class ProjectDataState {
 	// Track which multi-well modules have unsaved computed results / parameter edits
 	pendingMultiWellModules = $state<Record<string, boolean>>({});
 
+	// Canonical Project-Level SSOT Porosity–Saturation Basis Contract ('total' PHIT/SWT default | 'effective' PHIE/SWE)
+	poroSatBasis = $state<SatBasis>('total');
+	isUpdatingBasis = $state<boolean>(false);
+
 	// Field-level Multi-Well Parameters & Results
 	inventorySelectedZone = $state<string>('');
 	drtDataSource = $state<PhiKDataSource>('core');
-	drtLogPoroCurve = $state<LogPoroCurve>('PHIE');
+	drtLogPoroCurve = $state<LogPoroCurve>('PHIT');
 	permTransformDataSource = $state<PhiKDataSource>('core');
-	permTransformLogPoroCurve = $state<LogPoroCurve>('PHIE');
+	permTransformLogPoroCurve = $state<LogPoroCurve>('PHIT');
 	onRockTypingRecompute: (() => Promise<void> | void) | null = null;
 	onPermTransformRecompute: (() => Promise<void> | void) | null = null;
 	permTransformFitScope = $state<PermTransformFitScope>('per_rt');
@@ -455,6 +661,14 @@ class ProjectDataState {
 	drtNonResPhitCutoff = $state<number>(0.05);
 	drtNonResVshCutoff = $state<number>(0.50);
 	drtNonResPermCutoff = $state<number>(0.01);
+	drtExcludeBadholeCore = $state<boolean>(true);
+	drtExcludePoroMismatch = $state<boolean>(false);
+	drtPoroMismatchCurve = $state<'PHIE' | 'PHIT'>('PHIE');
+	drtPoroMismatchThreshold = $state<number>(0.05);
+	/** Project-level manual core exclusions (persisted server-side in project config). */
+	coreManualExclusions = $state<
+		Array<{ well_name: string; depth: number; tol?: number; note?: string }>
+	>([]);
 	faciesRankMap = $state<Record<string, number>>({});
 	faciesAutoRankBy = $state<'fzi' | 'perm'>('fzi');
 	saveCoreFaciesCode = $state<boolean>(false);
@@ -661,7 +875,7 @@ class ProjectDataState {
 	shfParams = $state({
 		calibrationSource: 'scal' as 'scal' | 'pseudo_j',
 		pseudoJForm: 'leverett_pc' as 'leverett_pc' | 'height',
-		pseudoJPair: 'phie_swe' as 'phie_swe' | 'phit_swt',
+		pseudoJPair: 'phit_swt' as 'phie_swe' | 'phit_swt',
 		pseudoJVshMax: 0.45,
 		pseudoJPhiMin: 0.03,
 		pseudoJPermMin: 0.01,
@@ -674,15 +888,29 @@ class ProjectDataState {
 		model: 'leverett_j' as 'leverett_j' | 'skelt_harrison' | 'cuddy',
 		fitScope: 'per_rt' as 'global' | 'per_rt',
 		jSatMode: 'swn' as 'swn' | 'sw',
+		/** Force per-RT J curves not to cross (off by default: J already scales by sqrt(k/phi)). */
+		jNonCrossing: false,
 		swirrSource: 'lab_min' as 'lab_min' | 'poro_perm',
 		unit: 'metric' as 'metric' | 'imperial',
 		fwl: 2500.0,
 		fwlByZone: {} as Record<string, number>,
+		goc: null as number | null,
+		gocByZone: {} as Record<string, number>,
+		mdtPriorsByZone: {} as Record<string, ShfMdtPrior>,
+		zoneGroups: [] as ShfZoneGroup[],
+		activeSystem: 'ALL' as string,
+		fluidSystemByZone: {} as Record<string, ShfFluidSystemMode>,
 		ift: 30.0,
 		theta: 30.0,
 		gw: 1.05,
 		ghc: 0.8,
-		fluidSystem: 'auto' as 'auto' | 'gas' | 'oil' | 'gas_water' | 'oil_water',
+		fluidSystem: 'auto' as
+			| 'auto'
+			| 'gas'
+			| 'oil'
+			| 'gas_water'
+			| 'oil_water'
+			| 'gas_oil_water',
 		useFluidTyping: true,
 		ggas: 0.15,
 		iftGas: 70.0
@@ -711,7 +939,9 @@ class ProjectDataState {
 		excludedScalPointIds: [],
 		plugRtOverrides: {},
 		pointRtOverrides: {},
-		plugFluidOverrides: {}
+		plugFluidOverrides: {},
+		methods: [],
+		cycles: []
 	});
 
 	selectedScalPointIds = $state<string[]>([]);
@@ -806,11 +1036,16 @@ class ProjectDataState {
 		solvePerZone: false,
 		useMdtPrior: false,
 		mdtFwl: 3925.0,
+		mdtTolerance: null,
 		mdtWeight: 1.0,
 		poreVolumeWeighted: true,
 		equalWellWeights: true,
-		payWeighted: true
+		payWeighted: true,
+		iterativePseudoJ: false
 	});
+
+	/** Latest multi-well FWL & contact optimization diagnostics (shared with CrossplotCanvas). */
+	shfOptResult = $state.raw<any>(null);
 
 	mlTrainerParams = $state<MlTrainerParams>({
 		architecture: 'clastic',
@@ -827,6 +1062,20 @@ class ProjectDataState {
 		maxDepth: 10
 	});
 
+	/**
+	 * Rel-perm parameter sets per rock type (key = rock type number as string, or `all` for the
+	 * field-wide set), fitted on the multi-well SCAL & Rel Perm page and saved under module `relperm`.
+	 * Deliverables uses them for the per-SATNUM SWOF tables.
+	 */
+	relpermRtSets = $state<Record<string, RelpermRtSet>>({});
+	/** Measured Kr tests (`well|sample|depth|process`) left out of the rock-type fit and the plot. */
+	relpermExcludedTests = $state<string[]>([]);
+	/** Displacement process used for the rock-type fit. */
+	relpermProcess = $state<'imbibition' | 'drainage'>('imbibition');
+	relpermEndpointStat = $state<'mean' | 'median'>('mean');
+	/** Kr test methods used in the rock-type fit (canonical keys, see normalizeKrMethod). Empty = all. */
+	relpermMethods = $state<KrMethod[]>([]);
+
 	/** Saved project-level module parameters (`projects.config_data.module_params`). */
 	projectModuleParams = $state.raw<ProjectModuleParamsMap>({});
 	/** Parameter + zone snapshots captured when each multi-well module was last computed. */
@@ -834,12 +1083,12 @@ class ProjectDataState {
 
 	volumetricResult = $state.raw<MultiWellVolumetricResult | null>(null);
 
-	shfResult = $state.raw<{
+	/**
+	 * Real lab SCAL J / Pc fit state computed from `swirrResult.plugs`. Always populated when SCAL
+	 * plugs are loaded, even if Step 5 SHF is currently set to `calibrationSource = 'pseudo_j'`.
+	 */
+	scalFitResult = $state.raw<{
 		model?: 'leverett_j' | 'skelt_harrison' | 'cuddy';
-		calibration_source?: 'scal' | 'pseudo_j';
-		pseudo_j_form?: 'leverett_pc' | 'height';
-		pseudo_j_pair?: 'phie_swe' | 'phit_swt';
-		has_real_scal?: boolean;
 		fit_scope?: 'global' | 'per_rt';
 		j_sat_mode?: 'swn' | 'sw';
 		fits: Record<
@@ -856,6 +1105,13 @@ class ProjectDataState {
 				count?: number;
 				sw_iqr?: number;
 				sw_span?: number;
+				swr?: number;
+				swr_lo?: number;
+				swr_hi?: number;
+				swr_prior?: number | null;
+				swr_resolved?: boolean;
+				swr_fixed?: boolean;
+				n_plugs?: number;
 			}
 		>;
 		fits_swn?: Record<
@@ -888,9 +1144,177 @@ class ProjectDataState {
 				count?: number;
 				sw_iqr?: number;
 				sw_span?: number;
+				swr?: number;
+				swr_lo?: number;
+				swr_hi?: number;
+				swr_prior?: number | null;
+				swr_resolved?: boolean;
+				swr_fixed?: boolean;
+				n_plugs?: number;
 			}
 		>;
+		swirr_by_rt?: Record<string, number>;
+		fit_qc?: Record<
+			string,
+			{
+				label: string;
+				count: number;
+				n_plugs: number;
+				swirr: number | null;
+				sqrt_k_phi: number | null;
+				j_entry: number;
+				pd_extrapolated: number | null;
+				band: {
+					grid: number[];
+					lo: number[];
+					hi: number[];
+					a_p05: number;
+					a_p95: number;
+					b_p05: number;
+					b_p95: number;
+					n_clusters: number;
+					n_boot: number;
+				} | null;
+				methods: Record<
+					string,
+					{ n: number; median_ln_resid: number; mad_ln_resid: number }
+				>;
+				ordering_forced: boolean;
+				a_free?: number | null;
+				b_free?: number | null;
+			}
+		>;
+		fit_warnings?: string[];
+		scal_data?: {
+			pc: number[];
+			pc_lab?: number[];
+			sw: number[];
+			swn: number[];
+			swirr_calc?: number[];
+			j: number[];
+			j_height?: number[];
+			h: number[];
+			bvw: number[];
+			phit: number[];
+			perm: number[];
+			rock_flags: number[];
+			well_names: string[];
+			samples: string[];
+			depths?: number[];
+			zones?: string[];
+			point_ids?: string[];
+			plug_ids?: string[];
+			fluid_systems?: string[];
+			excluded?: boolean[];
+		};
+	} | null>(null);
+
+	shfResult = $state.raw<{
+		model?: 'leverett_j' | 'skelt_harrison' | 'cuddy';
+		calibration_source?: 'scal' | 'pseudo_j';
+		pseudo_j_form?: 'leverett_pc' | 'height';
+		pseudo_j_pair?: 'phie_swe' | 'phit_swt';
+		has_real_scal?: boolean;
+		fit_scope?: 'global' | 'per_rt';
+		j_sat_mode?: 'swn' | 'sw';
+		fits: Record<
+			string,
+			{
+				a: number;
+				b: number;
+				c?: number;
+				d?: number;
+				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
+				r2?: number;
+				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
+				swr?: number;
+				swr_lo?: number;
+				swr_hi?: number;
+				swr_prior?: number | null;
+				swr_resolved?: boolean;
+				swr_fixed?: boolean;
+				n_plugs?: number;
+			}
+		>;
+		fits_swn?: Record<
+			string,
+			{
+				a: number;
+				b: number;
+				c?: number;
+				d?: number;
+				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
+				r2?: number;
+				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
+			}
+		>;
+		fits_sw?: Record<
+			string,
+			{
+				a: number;
+				b: number;
+				c?: number;
+				d?: number;
+				rmse?: number;
+				sw_rmse?: number;
+				j_rmse?: number;
+				r2?: number;
+				count?: number;
+				sw_iqr?: number;
+				sw_span?: number;
+				/** Fitted Swr of the Sw-domain model J = a*((Sw-Swr)/(1-Swr))^-b */
+				swr?: number;
+				swr_lo?: number;
+				swr_hi?: number;
+				swr_prior?: number | null;
+				swr_resolved?: boolean;
+				swr_fixed?: boolean;
+				n_plugs?: number;
+			}
+		>;
+		/** Median Swirr per rock type (key '_global' = all RTs); used to map Swn fits onto the Sw axis. */
+		swirr_by_rt?: Record<string, number>;
+		fit_qc?: Record<
+			string,
+			{
+				label: string;
+				count: number;
+				n_plugs: number;
+				swirr: number | null;
+				sqrt_k_phi: number | null;
+				j_entry: number;
+				pd_extrapolated: number | null;
+				band: {
+					grid: number[];
+					lo: number[];
+					hi: number[];
+					a_p05: number;
+					a_p95: number;
+					b_p05: number;
+					b_p95: number;
+					n_clusters: number;
+					n_boot: number;
+				} | null;
+				methods: Record<
+					string,
+					{ n: number; median_ln_resid: number; mad_ln_resid: number }
+				>;
+				ordering_forced: boolean;
+				a_free?: number | null;
+				b_free?: number | null;
+			}
+		>;
+		fit_warnings?: string[];
 		fwl_by_zone?: Record<string, number>;
+		fwl_by_group?: Record<string, number>;
 		owc?: number | null;
 		gwc?: number | null;
 		contact?: number | null;
@@ -952,52 +1376,19 @@ class ProjectDataState {
 		shf: (number | null)[];
 	} | null>(null);
 
-	stickPlotResult = $state.raw<{
-		project_id: number;
-		min_tvd: number;
-		max_tvd: number;
-		available_zones: string[];
-		skipped_no_tvd_wells?: string[];
-		wells: Array<{
-			well_name: string;
-			spud_date?: string | null;
-			log_date?: string | null;
-			well_date?: string | null;
-			well_date_source?: 'spud' | 'log' | null;
-			well_date_iso?: string | null;
-			min_tvd: number;
-			max_tvd: number;
-			top_reservoir_tvd: number;
-			cum_hcpv: number;
-			contacts: Array<{ type: string; name: string; depth: number; tvd: number }>;
-			tops: Array<{ name: string; depth: number; tvd: number }>;
-			perforations?: Array<{
-				name: string;
-				top: number;
-				bottom: number;
-				top_tvd: number | null;
-				bottom_tvd: number | null;
-				description?: string | null;
-			}>;
-			depths: (number | null)[];
-			tvd: (number | null)[];
-			tvdss?: (number | null)[];
-			gr?: (number | null)[];
-			vcoal?: (number | null)[];
-			zones: string[];
-			phit: (number | null)[];
-			swt: (number | null)[];
-			shf: (number | null)[];
-			bvo: (number | null)[];
-			bvg?: (number | null)[];
-			bvo_pure?: (number | null)[];
-			bvoh: (number | null)[];
-			gas_flag?: number[];
-			oil_flag?: number[];
-			fluid_flag: number[];
-		}>;
-	} | null>(null);
+	stickPlotResult = $state.raw<WellSectionResult | null>(null);
 	isLoadingStickPlot = $state<boolean>(false);
+	/** Wells pinned to the Multi-Well Section visual viewport (decoupled from analysis scope `selectedWellNames`). */
+	sectionDisplayWells = $state<string[]>([]);
+	/** True when `sectionDisplayWells` came from persisted/explicit user selection rather than the default cap. */
+	sectionHasUserSelection = $state<boolean>(false);
+	sectionLoadedPreset = $state<WellSectionPreset | null>(null);
+	sectionHighResSlices = $state.raw<Map<string, HighResSliceEntry>>(new Map());
+	isRefiningSectionLod = $state<boolean>(false);
+	#sectionWellCache = new Map<string, Map<string, WellSectionWellData>>();
+	#sectionMetaCache = new Map<string, Omit<WellSectionResult, 'wells'>>();
+	#sectionReqSeq = 0;
+	#sectionLodReqSeq = 0;
 
 	mlTrainingResult = $state.raw<{
 		suite_key: string;
@@ -1043,12 +1434,20 @@ class ProjectDataState {
 		)
 	);
 	allZones = $derived<string[]>(this.summary?.all_zones ?? []);
-	orderedZones = $derived<OrderedZoneItem[]>(
-		buildOrderedZones({
-			scope: 'multi-well',
+	topMetadata = $derived<TopMetadataSummary>(
+		collectTopMetadataValues({
 			wellTops: wellData.tops,
 			projectWells: this.wells,
-			allZones: this.allZones
+			includeProjectWells: true
+		})
+	);
+	allBlocks = $derived<string[]>(this.topMetadata.blocks);
+	allPressureSystems = $derived<string[]>(this.topMetadata.pressureSystems);
+	topsCompartmentGroups = $derived<TopsDerivedCompartmentGroup[]>(
+		deriveCompartmentGroupsFromTops(this.wells, {
+			mode: 'block_system',
+			selectedBlocks: workbench.selectedBlocks,
+			selectedPressureSystems: workbench.selectedPressureSystems
 		})
 	);
 	allCurves = $derived<string[]>(this.summary?.all_curves ?? []);
@@ -1167,6 +1566,18 @@ class ProjectDataState {
 		this.selectedWellNames.length > 0
 			? this.wells.filter((w) => this.selectedWellNames.includes(w.name))
 			: this.wells
+	);
+	orderedZones = $derived<OrderedZoneItem[]>(
+		buildOrderedZones({
+			scope: 'multi-well',
+			wellTops: wellData.tops,
+			projectWells: this.activeWells,
+			allZones:
+				this.selectedWellNames.length > 0 &&
+				this.selectedWellNames.length < this.wells.length
+					? []
+					: this.allZones
+		})
 	);
 	wellsWithCorePhiK = $derived<WellSummaryItem[]>(
 		this.activeWells.filter((w) => this.wellHasCorePhiK(w))
@@ -1356,6 +1767,14 @@ class ProjectDataState {
 				return this.pickFields(RT_CLASSIFIER_PARAM_KEYS);
 			case 'ml-training':
 				return clone(this.mlTrainerParams);
+			case 'relperm':
+				return {
+					relperm_rt_sets: clone(this.relpermRtSets),
+					excluded_tests: [...this.relpermExcludedTests],
+					process: this.relpermProcess,
+					endpoint_stat: this.relpermEndpointStat,
+					methods: [...this.relpermMethods]
+				};
 		}
 	}
 
@@ -1405,6 +1824,19 @@ class ProjectDataState {
 				break;
 			case 'swirr-corr':
 				assignKnown(this.swirrConfig, p.swirrConfig);
+				// Sanitise the restored group filter (older saves may lack it or use raw labels).
+				this.swirrConfig.methods = Array.isArray(this.swirrConfig.methods)
+					? [...new Set(this.swirrConfig.methods.map((m) => normalizeScalMethod(String(m))))]
+					: [];
+				this.swirrConfig.cycles = Array.isArray(this.swirrConfig.cycles)
+					? [
+							...new Set(
+								this.swirrConfig.cycles
+									.map((c) => String(c).trim().toLowerCase())
+									.map((c) => (c.startsWith('imb') ? 'imbibition' : 'drainage') as ScalCycle)
+							)
+						]
+					: [];
 				assignKnown(this.swirrInputCols, p.swirrInputCols);
 				if (typeof p.swirrManualRuleOverride === 'boolean') {
 					this.swirrManualRuleOverride = p.swirrManualRuleOverride;
@@ -1417,7 +1849,83 @@ class ProjectDataState {
 				}
 				break;
 			case 'shf':
+				this.shfParams.zoneGroups = [];
+				this.shfParams.fluidSystemByZone = {};
+				this.shfParams.goc = null;
+				this.shfParams.gocByZone = {};
+				this.shfParams.mdtPriorsByZone = {};
+				this.shfParams.activeSystem = 'ALL';
 				assignKnown(this.shfParams, p.shfParams);
+				if (Array.isArray(p.shfParams?.zoneGroups)) {
+					this.shfParams.zoneGroups = p.shfParams.zoneGroups
+						.filter(
+							(g: any) =>
+								g && typeof g.name === 'string' && Array.isArray(g.zones)
+						)
+						.map((g: any, idx: number) => ({
+							id:
+								typeof g.id === 'string' && g.id
+									? g.id
+									: `shf_grp_restored_${idx}`,
+							name: String(g.name).trim(),
+							zones: g.zones.map((z: any) => String(z).trim()).filter(Boolean)
+						}));
+				} else {
+					this.shfParams.zoneGroups = [];
+				}
+				if (
+					p.shfParams?.fluidSystemByZone &&
+					typeof p.shfParams.fluidSystemByZone === 'object'
+				) {
+					const cleanFl: Record<string, ShfFluidSystemMode> = {};
+					for (const [k, v] of Object.entries(p.shfParams.fluidSystemByZone)) {
+						const norm = String(v || '').trim().toLowerCase();
+						if (
+							k &&
+							(norm === 'auto' ||
+								norm === 'oil' ||
+								norm === 'gas' ||
+								norm === 'gas_oil_water')
+						) {
+							cleanFl[k] = norm as ShfFluidSystemMode;
+						}
+					}
+					this.shfParams.fluidSystemByZone = cleanFl;
+				} else {
+					this.shfParams.fluidSystemByZone = {};
+				}
+				if (p.shfParams?.gocByZone && typeof p.shfParams.gocByZone === 'object') {
+					const cleanGoc: Record<string, number> = {};
+					for (const [k, v] of Object.entries(p.shfParams.gocByZone)) {
+						const n = Number(v);
+						if (k && Number.isFinite(n)) cleanGoc[k] = n;
+					}
+					this.shfParams.gocByZone = cleanGoc;
+				}
+				if (
+					p.shfParams?.mdtPriorsByZone &&
+					typeof p.shfParams.mdtPriorsByZone === 'object'
+				) {
+					const cleanPriors: Record<string, ShfMdtPrior> = {};
+					for (const [k, v] of Object.entries(p.shfParams.mdtPriorsByZone)) {
+						const pv = v as any;
+						if (k && pv && typeof pv === 'object' && Number.isFinite(Number(pv.fwl))) {
+							cleanPriors[k] = {
+								fwl: Number(pv.fwl),
+								...(Number.isFinite(Number(pv.p10)) ? { p10: Number(pv.p10) } : {}),
+								...(Number.isFinite(Number(pv.p90)) ? { p90: Number(pv.p90) } : {}),
+								...(Number.isFinite(Number(pv.tolerance))
+									? { tolerance: Number(pv.tolerance) }
+									: {}),
+								...(typeof pv.source === 'string' ? { source: pv.source } : {})
+							};
+						}
+					}
+					this.shfParams.mdtPriorsByZone = cleanPriors;
+				}
+				if (!this.shfParams.activeSystem) {
+					this.shfParams.activeSystem = 'ALL';
+				}
 				assignKnown(this.shfOptParams, p.shfOpt);
 				this.shfSavedFits = p.fits && typeof p.fits === 'object' ? clone(p.fits) : null;
 				break;
@@ -1427,7 +1935,29 @@ class ProjectDataState {
 			case 'ml-training':
 				assignKnown(this.mlTrainerParams, p);
 				break;
+			case 'relperm':
+				this.relpermRtSets =
+					p.relperm_rt_sets && typeof p.relperm_rt_sets === 'object'
+						? clone(p.relperm_rt_sets)
+						: {};
+				this.relpermExcludedTests = Array.isArray(p.excluded_tests)
+					? p.excluded_tests.map((t: any) => String(t))
+					: [];
+				if (p.process === 'imbibition' || p.process === 'drainage') {
+					this.relpermProcess = p.process;
+				}
+				if (p.endpoint_stat === 'mean' || p.endpoint_stat === 'median') {
+					this.relpermEndpointStat = p.endpoint_stat;
+				}
+				this.relpermMethods = Array.isArray(p.methods)
+					? (p.methods as unknown[])
+							.map((m) => normalizeKrMethod(String(m)))
+							.filter((m, i, arr) => arr.indexOf(m) === i)
+					: [];
+				break;
 		}
+		// Enforce project-level SSOT basis contract over any legacy per-module parameter snapshot
+		this.syncAllModulesToBasis(this.poroSatBasis);
 	}
 
 	snapshotProjectParams(module: ProjectParamModuleKey): ProjectParamsSnapshot {
@@ -1451,6 +1981,16 @@ class ProjectDataState {
 		this.pendingProjectParamSnapshots = {};
 		this.permTransformSavedFits = null;
 		this.shfSavedFits = null;
+		this.relpermRtSets = {};
+		this.relpermExcludedTests = [];
+		this.shfParams.zoneGroups = [];
+		this.shfParams.fluidSystemByZone = {};
+		this.shfParams.activeSystem = 'ALL';
+		this.shfParams.fwlByZone = {};
+		this.shfParams.goc = null;
+		this.shfParams.gocByZone = {};
+		this.shfParams.mdtPriorsByZone = {};
+		this.shfOptParams.mdtTolerance = null;
 		projectParams.reset();
 	}
 
@@ -1519,6 +2059,14 @@ class ProjectDataState {
 			);
 		}
 		projectParams.setCounts(mp);
+		// Saved params can land after the SCAL plugs were fetched (e.g. hard refresh). The group
+		// filter and overrides are applied client-side, so re-run that pipeline on loaded data.
+		if (
+			this.swirrResult?.plugs?.length &&
+			this.swirrResultProjectId === String(workbench.projectId)
+		) {
+			this.recomputeSwirrClientSide(!this.swirrManualRuleOverride, !this.shfManualFitOverride);
+		}
 	}
 
 	/**
@@ -1680,8 +2228,12 @@ class ProjectDataState {
 		this.swirrConfig.fitScope = 'global';
 		this.swirrConfig.excludedPlugIds = [];
 		this.swirrConfig.excludedScalPointIds = [];
+		this.swirrConfig.methods = [];
+		this.swirrConfig.cycles = [];
 		this.swirrResult = null;
+		this.swirrResultProjectId = null;
 		this.swirrApplyResult = null;
+		this.scalFitResult = null;
 		workbench.scalResult = null;
 		this.focusedScalPlugId = null;
 		this.selectedScalPointIds = [];
@@ -1700,11 +2252,60 @@ class ProjectDataState {
 		appStatus.success('SCAL & Swirr fittings reset to regional defaults');
 	}
 
+	/** Synchronize all single-well and multi-well modules strictly to the project SSOT basis contract. */
+	syncAllModulesToBasis(basis: SatBasis) {
+		const norm = normalizeSatBasis(basis);
+		const c = satBasisCurves(norm);
+		this.poroSatBasis = norm;
+		workbench.setSatBasis(norm);
+		this.drtLogPoroCurve = c.phi;
+		this.permTransformLogPoroCurve = c.phi;
+		this.shfParams.pseudoJPair = c.pseudoJPair;
+		this.swirrInputCols.phieCol = c.phi;
+	}
+
+	/** Persist a new project-level SSOT basis contract ('total' PHIT/SWT or 'effective' PHIE/SWE). */
+	async setProjectBasis(nextBasis: SatBasis): Promise<void> {
+		const norm = normalizeSatBasis(nextBasis);
+		const prev = this.poroSatBasis;
+		this.syncAllModulesToBasis(norm);
+		const pid = workbench.projectId;
+		if (!pid) return;
+		this.isUpdatingBasis = true;
+		try {
+			const res = await updateProjectBasis(pid, norm);
+			const confirmed = normalizeSatBasis(res.poro_sat_basis);
+			this.syncAllModulesToBasis(confirmed);
+			if (this.summary) {
+				this.summary = {
+					...this.summary,
+					poro_sat_basis: confirmed
+				} as any;
+			}
+			const existing = this.projects.find((p) => String(p.project_id) === String(pid));
+			if (existing) {
+				this.upsertProject({ ...existing, poro_sat_basis: confirmed });
+			}
+			const c = satBasisCurves(confirmed);
+			if (prev !== confirmed) {
+				this.invalidateWellSectionCache();
+				appStatus.info(
+					`Project basis contract set to ${c.basisLabel}. Re-run saved fits/summaries if previously computed on ${c.otherPhi}/${c.otherSw}.`
+				);
+			}
+		} catch (e: any) {
+			this.syncAllModulesToBasis(prev);
+			appStatus.error(e?.message || 'Failed to update project basis contract');
+		} finally {
+			this.isUpdatingBasis = false;
+		}
+	}
+
 	/** Reset SHF model parameters, Leverett-J fits, and FWL datum (optionally clearing SHF / SW_SHF curves). */
 	async resetShf(clearWellCurves: boolean = false): Promise<void> {
 		this.shfParams.calibrationSource = 'scal';
 		this.shfParams.pseudoJForm = 'leverett_pc';
-		this.shfParams.pseudoJPair = 'phie_swe';
+		this.shfParams.pseudoJPair = satBasisCurves(this.poroSatBasis).pseudoJPair;
 		this.shfParams.pseudoJVshMax = 0.45;
 		this.shfParams.pseudoJPhiMin = 0.03;
 		this.shfParams.pseudoJPermMin = 0.01;
@@ -1717,10 +2318,18 @@ class ProjectDataState {
 		this.shfParams.model = 'leverett_j';
 		this.shfParams.fitScope = 'per_rt';
 		this.shfParams.jSatMode = 'swn';
+		this.shfParams.jNonCrossing = false;
 		this.shfParams.swirrSource = 'lab_min';
 		this.shfParams.unit = 'metric';
 		this.shfParams.fwl = 2500.0;
 		this.shfParams.fwlByZone = {};
+		this.shfParams.goc = null;
+		this.shfParams.gocByZone = {};
+		this.shfParams.mdtPriorsByZone = {};
+		this.shfParams.zoneGroups = [];
+		this.shfParams.activeSystem = 'ALL';
+		this.shfParams.fluidSystemByZone = {};
+		this.shfOptParams.mdtTolerance = null;
 		this.shfParams.ift = 30.0;
 		this.shfParams.theta = 30.0;
 		this.shfParams.gw = 1.05;
@@ -1730,7 +2339,10 @@ class ProjectDataState {
 		this.shfParams.ggas = 0.15;
 		this.shfParams.iftGas = 70.0;
 		this.shfOptParams.solvePerZone = false;
+		this.shfOptParams.iterativePseudoJ = false;
 		this.shfResult = null;
+		this.scalFitResult = null;
+		this.shfOptResult = null;
 		this.shfSavedFits = null;
 		if (workbench.projectId) {
 			await projectParams.deleteAllForModule(workbench.projectId, 'shf', this.projectModuleParams);
@@ -1855,11 +2467,17 @@ class ProjectDataState {
 		rfVals: number[],
 		excludedMask?: boolean[],
 		ensureNonCrossing: boolean = true,
-		isSaturationX: boolean = true
+		isSaturationX: boolean = true,
+		/**
+		 * Normalised saturation (Swn) of each point. The Swirr / entry asymptote dampening is defined
+		 * on Swn, so when fitting against raw Sw pass Swn here; otherwise raw Sw values near Swirr
+		 * are treated as interior points and push the exponent to its upper clamp.
+		 */
+		edgeRef?: number[]
 	): Record<string, { a: number; b: number; rmse?: number; r2?: number; count?: number }> {
 		const byRf = new Map<
 			number,
-			{ lx: number[]; ly: number[]; x: number[]; y: number[]; w: number[] }
+			{ lx: number[]; ly: number[]; x: number[]; e: number[]; y: number[]; w: number[] }
 		>();
 		for (let i = 0; i < xVals.length; i++) {
 			if (excludedMask && excludedMask[i]) continue;
@@ -1877,18 +2495,20 @@ class ProjectDataState {
 				xv <= maxX &&
 				yv > 0
 			) {
-				if (!byRf.has(rf)) byRf.set(rf, { lx: [], ly: [], x: [], y: [], w: [] });
+				if (!byRf.has(rf)) byRf.set(rf, { lx: [], ly: [], x: [], e: [], y: [], w: [] });
 				const g = byRf.get(rf)!;
+				const ev = edgeRef && Number.isFinite(edgeRef[i]) ? edgeRef[i] : xv;
 				g.lx.push(-Math.log(xv));
 				g.ly.push(Math.log(yv));
 				g.x.push(xv);
+				g.e.push(ev);
 				g.y.push(yv);
 				let wPrior = 1.0;
 				if (isSaturationX) {
-					if (xv <= 0.055) {
-						wPrior = Math.pow(Math.max(0.05, (xv - 0.015) / 0.04), 2);
-					} else if (xv >= 0.9) {
-						wPrior = Math.pow(Math.max(0.15, (0.99 - xv) / 0.09), 2);
+					if (ev <= 0.055) {
+						wPrior = Math.pow(Math.max(0.05, (ev - 0.015) / 0.04), 2);
+					} else if (ev >= 0.9) {
+						wPrior = Math.pow(Math.max(0.15, (0.99 - ev) / 0.09), 2);
 					}
 				}
 				g.w.push(wPrior);
@@ -1930,7 +2550,7 @@ class ProjectDataState {
 			const coreSlopes: number[] = [];
 			for (let i = 0; i < n; i++) {
 				for (let j = i + 1; j < n; j++) {
-					if (isSaturationX && (g.x[i] < 0.05 || g.x[i] > 0.9 || g.x[j] < 0.05 || g.x[j] > 0.9)) {
+					if (isSaturationX && (g.e[i] < 0.05 || g.e[i] > 0.9 || g.e[j] < 0.05 || g.e[j] > 0.9)) {
 						continue;
 					}
 					const dx = g.lx[j] - g.lx[i];
@@ -2176,59 +2796,349 @@ class ProjectDataState {
 		return out;
 	}
 
-	setShfJSatMode(mode: 'swn' | 'sw') {
-		if (this.shfParams.jSatMode === mode && this.shfResult?.j_sat_mode === mode) return;
-		this.shfParams.jSatMode = mode;
-		const sr = this.shfResult;
-		if (!sr || (sr.model ?? this.shfParams.model) !== 'leverett_j') return;
-
-		let nextFits =
-			mode === 'sw'
-				? sr.fits_sw && Object.keys(sr.fits_sw).length > 0
-					? sr.fits_sw
-					: null
-				: sr.fits_swn && Object.keys(sr.fits_swn).length > 0
-					? sr.fits_swn
-					: null;
-
-		if (!nextFits && sr.scal_data && Array.isArray(sr.scal_data.j)) {
-			const satArr = (mode === 'sw' ? sr.scal_data.sw : sr.scal_data.swn) || [];
-			const jArr = sr.scal_data.j || [];
-			const rawRfArr = sr.scal_data.rock_flags || [];
-			const isGlobal = (this.shfParams.fitScope ?? sr.fit_scope ?? 'per_rt') === 'global';
-			const rfArr = isGlobal ? rawRfArr.map(() => 1) : rawRfArr;
-			const exclArr = sr.scal_data.excluded;
-			const computed = this.fitNonCrossingPowerLawByRf(
-				satArr,
-				jArr,
-				rfArr,
-				exclArr,
-				!isGlobal,
-				true
-			);
-			if (Object.keys(computed).length > 0) {
-				if (isGlobal && computed['1']) {
-					const rtKeys = Object.keys(sr.fits || {});
-					nextFits = Object.fromEntries(
-						(rtKeys.length > 0 ? rtKeys : ['1', '2', '3']).map((k) => [
-							k,
-							{ ...computed['1'] }
-						])
-					);
-				} else {
-					nextFits = computed;
-				}
-			}
+	/**
+	 * Sw-domain Leverett-J fit with a fitted residual saturation, per rock type:
+	 *   J = a * ((Sw - Swr) / (1 - Swr))^-b
+	 * Mirrors quick_pp.core_analysis.fit_j_sw_with_swr (profile likelihood over Swr):
+	 *  - point weights from the lab-normalised Swn (fixed, NOT recomputed per Swr candidate),
+	 *  - weighted Huber line fit in log space with a fixed residual scale (losses comparable),
+	 *  - grid over Swr in [0, min(Sw) - 0.01], objective = loss + 0.5*((Swr - prior)/sd)^2,
+	 *  - ~95% interval = Swr with loss within 1.92 * (nPoints / nPlugs) of the minimum,
+	 *  - Swr fixed at the prior when < 3 plugs or < 6 points.
+	 */
+	fitSwDomainJWithSwr(
+		swVals: number[],
+		jVals: number[],
+		swnRef: number[] | undefined,
+		rfVals: number[],
+		excludedMask: boolean[] | undefined,
+		plugIds: string[] | undefined,
+		priorByRt: Record<string, number>,
+		priorSd = 0.1
+	): Record<
+		string,
+		{
+			a: number;
+			b: number;
+			rmse: number;
+			r2: number;
+			count: number;
+			swr: number;
+			swr_lo: number;
+			swr_hi: number;
+			swr_prior: number | null;
+			swr_resolved: boolean;
+			swr_fixed: boolean;
+			n_plugs: number;
+		}
+	> {
+		type Grp = { sw: number[]; j: number[]; ref: number[]; plug: string[] };
+		const byRf = new Map<number, Grp>();
+		for (let i = 0; i < swVals.length; i++) {
+			if (excludedMask && excludedMask[i]) continue;
+			const sw = swVals[i];
+			const jv = jVals[i];
+			if (!Number.isFinite(sw) || !Number.isFinite(jv) || sw <= 0 || sw > 1 || jv <= 0) continue;
+			const rf = rfVals[i] ?? 1;
+			if (!byRf.has(rf)) byRf.set(rf, { sw: [], j: [], ref: [], plug: [] });
+			const g = byRf.get(rf)!;
+			g.sw.push(sw);
+			g.j.push(jv);
+			const r = swnRef?.[i];
+			g.ref.push(typeof r === 'number' && Number.isFinite(r) ? r : NaN);
+			g.plug.push(plugIds?.[i] ?? String(i));
 		}
 
-		if (nextFits) {
-			this.shfResult = {
+		const median = (arr: number[]) => {
+			const s = [...arr].sort((p, q) => p - q);
+			const m = Math.floor(s.length / 2);
+			return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+		};
+		const huberLine = (x: number[], y: number[], w0: number[], scale: number) => {
+			const k = 1.345;
+			const s = Math.max(scale, 1e-6);
+			const wls = (w: number[]): [number, number] | null => {
+				let ws = 0;
+				let xb = 0;
+				let yb = 0;
+				for (let i = 0; i < x.length; i++) {
+					ws += w[i];
+					xb += w[i] * x[i];
+					yb += w[i] * y[i];
+				}
+				if (ws <= 1e-12) return null;
+				xb /= ws;
+				yb /= ws;
+				let num = 0;
+				let den = 0;
+				for (let i = 0; i < x.length; i++) {
+					num += w[i] * (x[i] - xb) * (y[i] - yb);
+					den += w[i] * (x[i] - xb) ** 2;
+				}
+				const b = den > 1e-12 ? num / den : 0;
+				return [yb - b * xb, b];
+			};
+			let res = wls(w0);
+			if (!res) return { alpha: 0, b: 0, loss: Infinity };
+			let [alpha, b] = res;
+			for (let it = 0; it < 25; it++) {
+				const w = w0.map((wi, i) => {
+					const u = Math.abs(y[i] - (alpha + b * x[i])) / s;
+					return wi * (u <= k ? 1 : k / Math.max(u, 1e-12));
+				});
+				res = wls(w);
+				if (!res) break;
+				const done = Math.abs(res[0] - alpha) < 1e-9 && Math.abs(res[1] - b) < 1e-9;
+				[alpha, b] = res;
+				if (done) break;
+			}
+			let loss = 0;
+			for (let i = 0; i < x.length; i++) {
+				const u = Math.abs(y[i] - (alpha + b * x[i])) / s;
+				loss += w0[i] * (u <= k ? 0.5 * u * u : k * u - 0.5 * k * k);
+			}
+			return { alpha, b, loss };
+		};
+
+		const out: ReturnType<typeof this.fitSwDomainJWithSwr> = {};
+		for (const [rf, g] of Array.from(byRf.entries()).sort((p, q) => p[0] - q[0])) {
+			const n = g.sw.length;
+			if (n < 3) continue;
+			const y = g.j.map((v) => Math.log(Math.min(Math.max(v, 1e-8), 1e12)));
+			const swMin = Math.min(...g.sw);
+			const swrMax = Math.max(0, swMin - 0.01);
+			const priorRaw = priorByRt[String(rf)] ?? priorByRt['_global'];
+			const prior =
+				typeof priorRaw === 'number' && Number.isFinite(priorRaw)
+					? Math.min(Math.max(priorRaw, 0), swrMax)
+					: null;
+			const toSwn = (swr: number) =>
+				g.sw.map((v) => Math.min(Math.max((v - swr) / Math.max(1 - swr, 1e-6), 1e-6), 1));
+			const refW = g.ref.every((v) => Number.isFinite(v)) ? g.ref : toSwn(prior ?? 0);
+			let w0 = refW.map((r) =>
+				r >= 0.06 && r <= 0.88 ? 1 : r <= 0.04 || r >= 0.93 ? 0.05 : 0.25
+			);
+			if (w0.filter((w) => w >= 1).length < 3) w0 = w0.map(() => 1);
+
+			const xP = toSwn(prior ?? 0).map((v) => -Math.log(v));
+			const pilot = huberLine(xP, y, w0, 0.25);
+			const rP = y.map((yv, i) => yv - (pilot.alpha + pilot.b * xP[i]));
+			const medR = median(rP);
+			const scale = Math.max(1.4826 * median(rP.map((r) => Math.abs(r - medR))), 0.05);
+
+			const nPlugs = new Set(g.plug).size;
+			const swrFixed = nPlugs < 3 || n < 6 || swrMax <= 0;
+			const fitAt = (swr: number) => {
+				const x = toSwn(swr).map((v) => -Math.log(v));
+				return huberLine(x, y, w0, scale);
+			};
+
+			let swrBest = prior ?? 0;
+			let swrLo = swrBest;
+			let swrHi = swrBest;
+			let resolved = false;
+			if (!swrFixed) {
+				const grid: number[] = [];
+				for (let s = 0; s <= swrMax + 1e-12; s += 0.0025) grid.push(s);
+				if (grid[grid.length - 1] < swrMax) grid.push(swrMax);
+				const losses = grid.map((s) => {
+					const f = fitAt(s);
+					return f.b > 0.02 ? f.loss : Infinity;
+				});
+				const finite = losses.filter((l) => Number.isFinite(l));
+				if (finite.length > 0) {
+					let iBest = 0;
+					let best = Infinity;
+					for (let i = 0; i < grid.length; i++) {
+						const pen = prior !== null ? 0.5 * ((grid[i] - prior) / Math.max(priorSd, 1e-3)) ** 2 : 0;
+						const o = losses[i] + pen;
+						if (o < best) {
+							best = o;
+							iBest = i;
+						}
+					}
+					swrBest = grid[iBest];
+					const minLoss = Math.min(...finite);
+					const deff = Math.max(1, n / Math.max(nPlugs, 1));
+					const inside = grid.filter((_, i) => losses[i] <= minLoss + 1.92 * deff);
+					swrLo = Math.min(...inside);
+					swrHi = Math.max(...inside);
+					const spansAll = swrLo <= grid[0] + 1e-9 && swrHi >= grid[grid.length - 1] - 1e-9;
+					resolved = swrHi - swrLo <= 0.15 && !spansAll;
+				}
+			}
+			const fin = fitAt(swrBest);
+			const a = Math.min(50, Math.max(1e-4, Math.exp(fin.alpha)));
+			const b = Math.min(5, Math.max(0.05, fin.b));
+
+			// Metrics on the fitted model (weighted by the same edge weights)
+			const swnFin = toSwn(swrBest);
+			const wSum = w0.reduce((p, q) => p + q, 0);
+			let ssRes = 0;
+			let ssTot = 0;
+			let sqErr = 0;
+			const yMean = y.reduce((p, q, i) => p + w0[i] * q, 0) / Math.max(wSum, 1e-12);
+			for (let i = 0; i < n; i++) {
+				const yp = Math.log(a) - b * Math.log(swnFin[i]);
+				ssRes += w0[i] * (y[i] - yp) ** 2;
+				ssTot += w0[i] * (y[i] - yMean) ** 2;
+				sqErr += w0[i] * (g.j[i] - a * Math.pow(swnFin[i], -b)) ** 2;
+			}
+			out[String(rf)] = {
+				a: Number(a.toFixed(4)),
+				b: Number(b.toFixed(4)),
+				rmse: Number(Math.sqrt(sqErr / Math.max(wSum, 1e-12)).toFixed(4)),
+				r2: Number((ssTot > 1e-12 ? Math.max(0, 1 - ssRes / ssTot) : 0).toFixed(4)),
+				count: n,
+				swr: Number(swrBest.toFixed(4)),
+				swr_lo: Number(swrLo.toFixed(4)),
+				swr_hi: Number(swrHi.toFixed(4)),
+				swr_prior: prior !== null ? Number(prior.toFixed(4)) : null,
+				swr_resolved: resolved,
+				swr_fixed: swrFixed,
+				n_plugs: nPlugs
+			};
+		}
+		return out;
+	}
+
+	/** Median SWIRR_CALC per rock type (and '_global') from SCAL points, excluding flagged points. */
+	scalSwirrPriorByRt(
+		swirrCalc: number[] | undefined,
+		rfVals: number[],
+		excludedMask?: boolean[]
+	): Record<string, number> {
+		const out: Record<string, number> = {};
+		if (!swirrCalc || swirrCalc.length === 0) return out;
+		const byRt = new Map<string, number[]>();
+		const all: number[] = [];
+		swirrCalc.forEach((v, i) => {
+			if (!Number.isFinite(v) || (excludedMask && excludedMask[i])) return;
+			const k = String(rfVals[i] ?? 1);
+			if (!byRt.has(k)) byRt.set(k, []);
+			byRt.get(k)!.push(v);
+			all.push(v);
+		});
+		const med = (arr: number[]) => {
+			const s = [...arr].sort((p, q) => p - q);
+			const m = Math.floor(s.length / 2);
+			return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+		};
+		for (const [k, arr] of byRt) out[k] = Math.min(Math.max(med(arr), 0), 0.85);
+		if (all.length) out['_global'] = Math.min(Math.max(med(all), 0), 0.85);
+		return out;
+	}
+
+	setShfJSatMode(mode: 'swn' | 'sw') {
+		const isPseudoJ = this.shfParams.calibrationSource === 'pseudo_j';
+		const scalAlreadySynced = !this.scalFitResult || this.scalFitResult.j_sat_mode === mode;
+		const shfAlreadySynced = !this.shfResult || this.shfResult.j_sat_mode === mode;
+		if (this.shfParams.jSatMode === mode && scalAlreadySynced && shfAlreadySynced) return;
+		this.shfParams.jSatMode = mode;
+
+		if (!this.scalFitResult && this.swirrResult?.plugs?.length) {
+			this.recomputeScalFitsFromPlugs(true);
+			return;
+		}
+
+		// Legacy Sw-domain fits without a fitted Swr are pinned at Swr = 0 and are refitted.
+		const hasSwr = (f?: Record<string, { swr?: number }>) =>
+			!!f && Object.values(f).some((v) => typeof v?.swr === 'number');
+
+		const switchResultMode = <
+			T extends {
+				model?: string;
+				fit_scope?: 'global' | 'per_rt';
+				j_sat_mode?: 'swn' | 'sw';
+				fits: Record<string, any>;
+				fits_swn?: Record<string, any>;
+				fits_sw?: Record<string, any>;
+				scal_data?: any;
+			}
+		>(
+			sr: T,
+			allowRefitFromScal: boolean
+		): T | null => {
+			if ((sr.model ?? this.shfParams.model) !== 'leverett_j') return null;
+			let nextFits =
+				mode === 'sw'
+					? sr.fits_sw &&
+						Object.keys(sr.fits_sw).length > 0 &&
+						(!allowRefitFromScal || hasSwr(sr.fits_sw))
+						? sr.fits_sw
+						: null
+					: sr.fits_swn && Object.keys(sr.fits_swn).length > 0
+						? sr.fits_swn
+						: null;
+
+			if (!nextFits && allowRefitFromScal && sr.scal_data && Array.isArray(sr.scal_data.j)) {
+				const jArr = sr.scal_data.j || [];
+				const rawRfArr = sr.scal_data.rock_flags || [];
+				const isGlobal = (this.shfParams.fitScope ?? sr.fit_scope ?? 'per_rt') === 'global';
+				const rfArr = isGlobal ? rawRfArr.map(() => 1) : rawRfArr;
+				const exclArr = sr.scal_data.excluded;
+				const computed: Record<string, any> =
+					mode === 'sw'
+						? this.fitSwDomainJWithSwr(
+								sr.scal_data.sw || [],
+								jArr,
+								sr.scal_data.swn,
+								rfArr,
+								exclArr,
+								sr.scal_data.plug_ids,
+								this.scalSwirrPriorByRt(sr.scal_data.swirr_calc, rfArr, exclArr)
+							)
+						: this.fitNonCrossingPowerLawByRf(
+								sr.scal_data.swn || [],
+								jArr,
+								rfArr,
+								exclArr,
+								!isGlobal && !!this.shfParams.jNonCrossing,
+								true
+							);
+				if (Object.keys(computed).length > 0) {
+					if (isGlobal && computed['1']) {
+						const rtKeys = Object.keys(sr.fits || {});
+						nextFits = Object.fromEntries(
+							(rtKeys.length > 0 ? rtKeys : ['1', '2', '3']).map((k) => [
+								k,
+								{ ...computed['1'] }
+							])
+						);
+					} else {
+						nextFits = computed;
+					}
+				}
+			}
+
+			if (!nextFits) return null;
+			return {
 				...sr,
 				j_sat_mode: mode,
 				fits: nextFits,
 				fits_swn: mode === 'swn' ? nextFits : (sr.fits_swn ?? sr.fits),
 				fits_sw: mode === 'sw' ? nextFits : sr.fits_sw
 			};
+		};
+
+		if (this.scalFitResult) {
+			const updatedScal = switchResultMode(this.scalFitResult, true);
+			if (updatedScal) this.scalFitResult = updatedScal;
+		}
+		if (this.shfResult) {
+			const updatedShf = switchResultMode(this.shfResult, !isPseudoJ);
+			if (updatedShf) {
+				this.shfResult = updatedShf;
+				if (!isPseudoJ) {
+					this.shfSavedFits = {
+						model: updatedShf.model ?? this.shfParams.model,
+						calibration_source: 'scal',
+						fit_scope: updatedShf.fit_scope ?? this.shfParams.fitScope ?? 'per_rt',
+						j_sat_mode: mode,
+						fits: { ...updatedShf.fits }
+					};
+				}
+			}
 		}
 	}
 
@@ -2452,7 +3362,7 @@ class ProjectDataState {
 		this.focusedScalPlugId = this.focusedScalPlugId === norm ? null : norm;
 	}
 
-	recomputeSwirrClientSide(autoFit: boolean = true) {
+	recomputeSwirrClientSide(autoFit: boolean = true, resetShfFits: boolean = true) {
 		const sr = this.swirrResult;
 		if (!sr || !Array.isArray(sr.plugs) || sr.plugs.length === 0) return;
 		const cfg = this.swirrConfig;
@@ -2466,6 +3376,8 @@ class ProjectDataState {
 		// 1. Re-extract Swirr per plug at referencePcPsi and respect active Well/Zone/Depth filters & overrides
 		const plugRtOverrides = cfg.plugRtOverrides || {};
 		const plugFluidOverrides = cfg.plugFluidOverrides || {};
+		const groupMethods = cfg.methods ?? [];
+		const groupCycles = cfg.cycles ?? [];
 		const pcDom = (cfg.pcDomain ?? 'lab') === 'reservoir' ? 'reservoir' : 'lab';
 		const updatedPlugs: SwirrPlugRow[] = sr.plugs.map((p) => {
 			const normPid = this.normalizeScalPlugId(p.plug_id, p.well, p.sample);
@@ -2479,8 +3391,13 @@ class ProjectDataState {
 				flOv,
 				this.scalFluidLabOverrides
 			);
-			const pcArr = pcDom === 'reservoir' ? pcResCurve : pcLabCurve;
-			const swArr = p.sw_curve || [];
+			const pcArrFull = pcDom === 'reservoir' ? pcResCurve : pcLabCurve;
+			const swArrFull = p.sw_curve || [];
+			const grp = scalPlugGroupMask(p, groupMethods, groupCycles);
+			// Extract from in-cycle points only; out-of-group plugs keep full-curve display values.
+			const useMask = grp.ptMask.some(Boolean) && grp.ptMask.length === swArrFull.length;
+			const pcArr = useMask ? pcArrFull.filter((_, i) => grp.ptMask[i]) : pcArrFull;
+			const swArr = useMask ? swArrFull.filter((_, i) => grp.ptMask[i]) : swArrFull;
 			const maxPc = pcArr.length > 0 ? Math.max(...pcArr) : p.max_pc;
 			const minSw = swArr.length > 0 ? Math.min(...swArr) : p.sw_at_max_pc;
 			let extSwirr = minSw;
@@ -2533,7 +3450,9 @@ class ProjectDataState {
 				ift_lab: fluid.iftLab,
 				theta_lab: fluid.thetaLab,
 				pc_domain: pcDom,
-				pc_curve: pcArr.map((v) => Number(v.toFixed(4))),
+				method: grp.method,
+				in_group: grp.inGroup,
+				pc_curve: pcArrFull.map((v) => Number(v.toFixed(4))),
 				pc_lab_curve: pcLabCurve.map((v) => Number(v.toFixed(4))),
 				pc_res_curve: pcResCurve.map((v) => Number(v.toFixed(4))),
 				fzi: Number(fziCl.toFixed(3)),
@@ -2542,19 +3461,23 @@ class ProjectDataState {
 				extracted_swirr: Number(extSwirr.toFixed(4)),
 				valid_pc: validPc,
 				excluded: isExcl,
-				included: validPc && !isExcl && inFilter
+				included: validPc && !isExcl && inFilter && grp.inGroup
 			};
 		});
 
-		const filterMatchedPlugs = updatedPlugs.filter((p) =>
-			this.isScalItemInActiveFilter(p.well, p.depth, p.zone)
+		// Fit fallbacks stay inside the active method/cycle group.
+		const filterMatchedPlugs = updatedPlugs.filter(
+			(p) => p.in_group !== false && this.isScalItemInActiveFilter(p.well, p.depth, p.zone)
 		);
 		let inclPlugs = filterMatchedPlugs.filter((p) => p.included);
 		if (inclPlugs.length === 0) {
 			inclPlugs = filterMatchedPlugs.filter((p) => !p.excluded);
 		}
 		if (inclPlugs.length === 0) {
-			inclPlugs = filterMatchedPlugs.length > 0 ? filterMatchedPlugs : updatedPlugs;
+			const hasGroupFilter = groupMethods.length > 0 || groupCycles.length > 0;
+			// With a group filter active, an empty group must fit nothing rather than every plug.
+			inclPlugs =
+				filterMatchedPlugs.length > 0 || hasGroupFilter ? filterMatchedPlugs : updatedPlugs;
 		}
 
 		const fitSubset = (subset: SwirrPlugRow[], scopeKey: string): SwirrCorrelationRule => {
@@ -2722,71 +3645,124 @@ class ProjectDataState {
 			included_plug_count: finalPlugs.filter((p) => p.included).length,
 			total_plug_count: finalPlugs.length
 		};
-		this.recomputeScalFitsFromPlugs(true);
+		this.recomputeScalFitsFromPlugs(resetShfFits);
 	}
 
-	/** Ensure multi-well Swirr & SCAL plug dataset is loaded and fitted, avoiding manual roundtrips to Swirr. */
+	/** Project id the current `swirrResult` was loaded for (guards against cross-project reuse). */
+	swirrResultProjectId = $state<string | null>(null);
+	swirrLoading = $state<boolean>(false);
+	swirrLoadError = $state<string | null>(null);
+	/** Monotonic request counter: only the latest /swirr/fit response may be applied. */
+	private swirrRequestSeq = 0;
+	private swirrInflight: { key: string; promise: Promise<boolean> } | null = null;
+
+	/** Claim a new /swirr/fit request slot. Earlier in-flight responses become stale. */
+	beginSwirrRequest(): number {
+		this.swirrRequestSeq += 1;
+		return this.swirrRequestSeq;
+	}
+
+	isLatestSwirrRequest(token: number): boolean {
+		return token === this.swirrRequestSeq;
+	}
+
+	/** Store a /swirr/fit response and apply the client-side method/cycle/RT/override pipeline. */
+	applySwirrFitResponse(res: SwirrFitResult, pid: string | number, autoFit: boolean) {
+		this.swirrResult = res;
+		this.swirrResultProjectId = String(pid);
+		this.swirrLoadError = null;
+		this.recomputeSwirrClientSide(autoFit, !this.shfManualFitOverride);
+	}
+
+	/** Request body for /swirr/fit. The method/cycle group filter is applied client-side, so the
+	 * server always returns every plug and point and the response doesn't depend on that filter. */
+	buildSwirrFitPayload(autoFit: boolean): Record<string, unknown> {
+		const cfg = this.swirrConfig;
+		const mw = workbench.scope === 'multi-well';
+		return {
+			well_names: this.selectedWellNames.length > 0 ? this.selectedWellNames : null,
+			zones: mw && workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+			min_depth: mw ? (workbench.depthFilter?.min ?? null) : null,
+			max_depth: mw ? (workbench.depthFilter?.max ?? null) : null,
+			extraction_mode: cfg.extractionMode,
+			pc_domain: cfg.pcDomain ?? 'lab',
+			reference_pc_psi: cfg.referencePcPsi,
+			equation_type: cfg.equationType,
+			fit_scope: cfg.fitScope,
+			swirr_min: cfg.swirrMin,
+			swirr_max: cfg.swirrMax,
+			excluded_plug_ids: cfg.excludedPlugIds,
+			plug_rt_overrides: cfg.plugRtOverrides,
+			plug_fluid_overrides: cfg.plugFluidOverrides,
+			rules: cfg.rules,
+			auto_fit: autoFit,
+			drt_method: this.drtMethod,
+			cutoffs: this.activeDrtCutoffs,
+			ift: this.shfParams.ift,
+			theta: this.shfParams.theta,
+			fluid_lab_overrides:
+				Object.keys(this.scalFluidLabOverrides).length > 0
+					? Object.fromEntries(
+							Object.entries(this.scalFluidLabOverrides).map(([k, v]) => [
+								k,
+								{ ift_lab: v!.iftLab, theta_lab: v!.thetaLab }
+							])
+						)
+					: null
+		};
+	}
+
+	/**
+	 * Ensure the multi-well SCAL plug dataset is loaded for the current project and fitted.
+	 * - Without `force`, reuses data already loaded for this project (just recomputes).
+	 * - Identical concurrent requests share one network call.
+	 * - Only the latest request's response is applied; stale responses are discarded.
+	 */
 	async ensureSwirrDataLoaded(force: boolean = false): Promise<boolean> {
 		const pid = workbench.projectId;
 		if (!pid) return false;
-		if (!force && this.swirrResult && Array.isArray(this.swirrResult.plugs) && this.swirrResult.plugs.length > 0) {
-			this.recomputeSwirrClientSide(!this.swirrManualRuleOverride);
+		const sameProject = this.swirrResultProjectId === String(pid);
+		if (!force && sameProject && this.swirrResult?.plugs?.length) {
+			this.recomputeSwirrClientSide(!this.swirrManualRuleOverride, !this.shfManualFitOverride);
 			return true;
 		}
-		try {
-			const cfg = this.swirrConfig;
-			const res = await postJson<SwirrFitResult>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/swirr/fit`,
-				{
-					well_names: this.selectedWellNames.length > 0 ? this.selectedWellNames : null,
-					zones:
-						workbench.scope === 'multi-well' && workbench.selectedZones.length > 0
-							? workbench.selectedZones
-							: null,
-					min_depth: workbench.scope === 'multi-well' ? (workbench.depthFilter?.min ?? null) : null,
-					max_depth: workbench.scope === 'multi-well' ? (workbench.depthFilter?.max ?? null) : null,
-					extraction_mode: cfg.extractionMode,
-					pc_domain: cfg.pcDomain ?? 'lab',
-					reference_pc_psi: cfg.referencePcPsi,
-					equation_type: cfg.equationType,
-					fit_scope: cfg.fitScope,
-					swirr_min: cfg.swirrMin,
-					swirr_max: cfg.swirrMax,
-					excluded_plug_ids: cfg.excludedPlugIds,
-					plug_rt_overrides: cfg.plugRtOverrides,
-					plug_fluid_overrides: cfg.plugFluidOverrides,
-					rules: cfg.rules,
-					auto_fit: !this.swirrManualRuleOverride,
-					drt_method: this.drtMethod,
-					cutoffs: this.activeDrtCutoffs,
-					ift: this.shfParams.ift,
-					theta: this.shfParams.theta,
-					fluid_lab_overrides: Object.keys(this.scalFluidLabOverrides).length > 0
-						? Object.fromEntries(
-								Object.entries(this.scalFluidLabOverrides).map(([k, v]) => [
-									k,
-									{ ift_lab: v!.iftLab, theta_lab: v!.thetaLab }
-								])
-						  )
-					: null
+		const autoFit = !this.swirrManualRuleOverride;
+		const payload = this.buildSwirrFitPayload(autoFit);
+		const key = `${pid}|${JSON.stringify(payload)}`;
+		if (this.swirrInflight?.key === key) return this.swirrInflight.promise;
+
+		const token = this.beginSwirrRequest();
+		const run = async (): Promise<boolean> => {
+			this.swirrLoading = true;
+			try {
+				const res = await postJson<SwirrFitResult>(
+					`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/swirr/fit`,
+					payload
+				);
+				if (!this.isLatestSwirrRequest(token) || String(workbench.projectId) !== String(pid)) {
+					return false; // superseded by a newer request or a project switch
 				}
-			);
-			if (res && Array.isArray(res.plugs) && res.plugs.length > 0) {
-				if (!this.swirrManualRuleOverride && res.rules) {
-					this.swirrConfig.rules = res.rules;
+				if (res && Array.isArray(res.plugs)) {
+					this.applySwirrFitResponse(res, pid, autoFit);
+					return res.plugs.length > 0;
 				}
-				this.swirrResult = res;
-				this.recomputeScalFitsFromPlugs(!this.shfManualFitOverride);
-				return true;
+				return false;
+			} catch (e: any) {
+				if (this.isLatestSwirrRequest(token)) {
+					this.swirrLoadError = e?.message || 'Failed to load SCAL plug data';
+				}
+				return false;
+			} finally {
+				if (this.isLatestSwirrRequest(token)) this.swirrLoading = false;
+				if (this.swirrInflight?.key === key) this.swirrInflight = null;
 			}
-		} catch {
-			// Project might not have SCAL data
-		}
-		return false;
+		};
+		const promise = run();
+		this.swirrInflight = { key, promise };
+		return promise;
 	}
 
 	recomputeScalFitsFromPlugs(resetFits: boolean = true) {
-		if (this.shfParams.calibrationSource === 'pseudo_j') return;
 		const sr = this.swirrResult;
 		if (!sr || !Array.isArray(sr.plugs) || sr.plugs.length === 0) return;
 
@@ -2831,9 +3807,14 @@ class ProjectDataState {
 		const pointRtOverrides = this.swirrConfig.pointRtOverrides || {};
 		const plugFluidOverrides = this.swirrConfig.plugFluidOverrides || {};
 
+		const groupMethods = this.swirrConfig.methods ?? [];
+		const groupCycles = this.swirrConfig.cycles ?? [];
+
 		for (const p of sr.plugs) {
 			const pZone = this.resolveScalSampleZone(p.well, p.depth, p.zone);
 			if (!this.isScalItemInActiveFilter(p.well, p.depth, pZone)) continue;
+			const grp = scalPlugGroupMask(p, groupMethods, groupCycles);
+			if (!grp.inGroup) continue;
 			const sCurve = p.sw_curve || [];
 			const phi = Math.max(1e-4, p.cpore || 0.15);
 			const k = Math.max(1e-4, p.cperm || 10.0);
@@ -2866,8 +3847,9 @@ class ProjectDataState {
 				Boolean(p.excluded) ||
 				excludedPlugsSet.has(plugId) ||
 				excludedPlugsSet.has(legacyPlugId);
+			const sCurveInGroup = sCurve.filter((_, i) => grp.ptMask[i] !== false);
 			const swMinPlug =
-				sCurve.length > 0 ? Math.min(...sCurve) : (p.sw_at_max_pc ?? 0.12);
+				sCurveInGroup.length > 0 ? Math.min(...sCurveInGroup) : (p.sw_at_max_pc ?? 0.12);
 
 			const swirrNorm =
 				swirrSource === 'poro_perm'
@@ -2876,6 +3858,8 @@ class ProjectDataState {
 
 			const nSteps = Math.min(pcLabCurve.length, pcResCurve.length, sCurve.length);
 			for (let i = 0; i < nSteps; i++) {
+				// Skip points outside the selected cycles; keep index i so point ids stay stable.
+				if (grp.ptMask[i] === false) continue;
 				const pcLab = Number(pcLabCurve[i]);
 				const pcRes = Number(pcResCurve[i]);
 				const sw = Number(sCurve[i]);
@@ -3017,18 +4001,20 @@ class ProjectDataState {
 				jArr,
 				fitRfInput,
 				excludedArr,
-				!isGlobalScope,
+				!isGlobalScope && !!this.shfParams.jNonCrossing,
 				true
 			)
 		);
+		// Sw-domain: J = a*((Sw - Swr)/(1 - Swr))^-b with Swr fitted per RT (prior = median Swirr)
 		const fitsSw = expandGlobalFit(
-			this.fitNonCrossingPowerLawByRf(
+			this.fitSwDomainJWithSwr(
 				swArr,
 				jArr,
+				swnArr,
 				fitRfInput,
 				excludedArr,
-				!isGlobalScope,
-				true
+				plugIdArr,
+				this.scalSwirrPriorByRt(swirrCalcArr, fitRfInput, excludedArr)
 			)
 		);
 		const fitsCuddy = expandGlobalFit(
@@ -3036,28 +4022,47 @@ class ProjectDataState {
 		);
 		const fitsSkelt = expandGlobalFit(fitSkeltByRf(fitRfInput));
 
-		const existing = this.shfResult;
-		const keepExistingFits =
+		const swirrByRt = this.scalSwirrPriorByRt(swirrCalcArr, rfArr, excludedArr);
+		const isPseudoJ = this.shfParams.calibrationSource === 'pseudo_j';
+		const existingShf = this.shfResult;
+		const existingScal =
+			this.scalFitResult ??
+			(existingShf?.calibration_source !== 'pseudo_j' ? existingShf : null);
+		const savedScal = this.shfSavedFits;
+		const canKeepExistingScal =
 			!resetFits &&
-			existing?.model === activeModel &&
-			(existing?.fit_scope ?? 'per_rt') === fitScope &&
-			existing?.fits &&
-			Object.keys(existing.fits).length > 0;
+			existingScal?.model === activeModel &&
+			(existingScal?.fit_scope ?? 'per_rt') === fitScope &&
+			(activeModel !== 'leverett_j' || (existingScal?.j_sat_mode ?? 'swn') === jSatMode) &&
+			existingScal?.fits &&
+			Object.keys(existingScal.fits).length > 0;
+		const canRestoreSavedScal =
+			!resetFits &&
+			!canKeepExistingScal &&
+			savedScal &&
+			(savedScal.calibration_source ?? 'scal') === 'scal' &&
+			savedScal.model === activeModel &&
+			(savedScal.fit_scope ?? 'per_rt') === fitScope &&
+			(activeModel !== 'leverett_j' || (savedScal.j_sat_mode ?? 'swn') === jSatMode) &&
+			Object.keys(savedScal.fits ?? {}).length > 0;
+		const keepExistingFits = Boolean(canKeepExistingScal);
 
-		const nextFits = keepExistingFits
-			? { ...existing!.fits }
-			: activeModel === 'leverett_j'
-				? { ...(jSatMode === 'sw' ? fitsSw : fitsSwn) }
-				: activeModel === 'skelt_harrison'
-					? { ...fitsSkelt }
-					: { ...fitsCuddy };
+		const nextFits = canKeepExistingScal
+			? { ...existingScal!.fits }
+			: canRestoreSavedScal
+				? { ...savedScal!.fits }
+				: activeModel === 'leverett_j'
+					? { ...(jSatMode === 'sw' ? fitsSw : fitsSwn) }
+					: activeModel === 'skelt_harrison'
+						? { ...fitsSkelt }
+						: { ...fitsCuddy };
 
 		// Ensure every rock type in allRts has an entry in nextFits
 		for (const rt of allRts) {
 			const rtKey = String(rt);
 			if (!nextFits[rtKey]) {
 				const fallbackFit =
-					existing?.fits?.[rtKey] ||
+					existingScal?.fits?.[rtKey] ||
 					nextFits[String(rt - 1)] ||
 					nextFits[String(rt + 1)] ||
 					Object.values(nextFits)[0] || { a: 0.1, b: 1.5, count: 0, r2: 0, rmse: 0 };
@@ -3068,59 +4073,880 @@ class ProjectDataState {
 			}
 		}
 
-		this.shfResult = {
+		const nextSwirrByRt =
+			Object.keys(swirrByRt).length > 0 ? swirrByRt : existingScal?.swirr_by_rt;
+		const scalPayload = {
+			pc: pcArr,
+			pc_lab: pcLabArr,
+			sw: swArr,
+			swn: swnArr,
+			swirr_calc: swirrCalcArr,
+			j: jArr,
+			h: hArr,
+			bvw: bvwArr,
+			phit: phitArr,
+			perm: permArr,
+			rock_flags: rfArr,
+			well_names: wellArr,
+			samples: sampleArr,
+			depths: depthArr,
+			zones: zoneArr,
+			point_ids: pointIdArr,
+			plug_ids: plugIdArr,
+			fluid_systems: fluidSysArr,
+			excluded: excludedArr
+		};
+
+		this.scalFitResult = {
 			model: activeModel,
 			fit_scope: fitScope,
 			j_sat_mode: jSatMode,
 			fits: nextFits,
 			fits_swn: fitsSwn,
 			fits_sw: fitsSw,
-			fwl_by_zone: existing?.fwl_by_zone ?? this.shfParams.fwlByZone,
-			scal_data: {
-				pc: pcArr,
-				pc_lab: pcLabArr,
-				sw: swArr,
-				swn: swnArr,
-				swirr_calc: swirrCalcArr,
-				j: jArr,
-				h: hArr,
-				bvw: bvwArr,
-				phit: phitArr,
-				perm: permArr,
-				rock_flags: rfArr,
-				well_names: wellArr,
-				samples: sampleArr,
-				depths: depthArr,
-				zones: zoneArr,
-				point_ids: pointIdArr,
-				plug_ids: plugIdArr,
-				fluid_systems: fluidSysArr,
-				excluded: excludedArr
-			},
-			well_names: existing?.well_names ?? [],
-			depths: existing?.depths ?? [],
-			zones: existing?.zones ?? [],
-			phit: existing?.phit ?? [],
-			perm: existing?.perm ?? [],
-			rock_flags: existing?.rock_flags ?? [],
-			shf: existing?.shf ?? []
+			swirr_by_rt: nextSwirrByRt,
+			fit_qc: keepExistingFits ? existingScal?.fit_qc : undefined,
+			fit_warnings: keepExistingFits ? existingScal?.fit_warnings : undefined,
+			scal_data: scalPayload
 		};
-		this.shfSavedFits = {
-			model: activeModel,
-			fit_scope: fitScope,
-			j_sat_mode: jSatMode,
-			fits: { ...nextFits }
-		};
+
+		if (!isPseudoJ) {
+			this.shfResult = {
+				model: activeModel,
+				calibration_source: 'scal',
+				has_real_scal: pcArr.length > 0,
+				fit_scope: fitScope,
+				j_sat_mode: jSatMode,
+				fits: nextFits,
+				fits_swn: fitsSwn,
+				fits_sw: fitsSw,
+				// Backend QC describes the backend fits; keep it only while those fits are kept.
+				swirr_by_rt: nextSwirrByRt,
+				fit_qc: keepExistingFits ? existingScal?.fit_qc : undefined,
+				fit_warnings: keepExistingFits ? existingScal?.fit_warnings : undefined,
+				fwl_by_zone: existingShf?.fwl_by_zone ?? this.shfParams.fwlByZone,
+				scal_data: scalPayload,
+				well_names: existingShf?.well_names ?? [],
+				depths: existingShf?.depths ?? [],
+				zones: existingShf?.zones ?? [],
+				phit: existingShf?.phit ?? [],
+				perm: existingShf?.perm ?? [],
+				rock_flags: existingShf?.rock_flags ?? [],
+				shf: existingShf?.shf ?? []
+			};
+			this.shfSavedFits = {
+				model: activeModel,
+				calibration_source: 'scal',
+				fit_scope: fitScope,
+				j_sat_mode: jSatMode,
+				fits: { ...nextFits }
+			};
+		} else if (existingShf) {
+			// Keep Pseudo-J fits/data untouched, but refresh the real-SCAL overlay points.
+			this.shfResult = {
+				...existingShf,
+				has_real_scal: pcArr.length > 0,
+				scal_data: scalPayload
+			};
+		}
 	}
 
 	setShfFitScope(scope: 'global' | 'per_rt') {
-		if ((this.shfParams.fitScope ?? 'per_rt') === scope && this.shfResult?.fit_scope === scope) {
+		const isPseudoJ = this.shfParams.calibrationSource === 'pseudo_j';
+		const scalSynced = !this.scalFitResult || this.scalFitResult.fit_scope === scope;
+		const shfSynced = isPseudoJ || !this.shfResult || this.shfResult.fit_scope === scope;
+		if ((this.shfParams.fitScope ?? 'per_rt') === scope && scalSynced && shfSynced) {
 			return;
 		}
 		this.shfParams.fitScope = scope;
 		this.shfManualFitOverride = false;
 		this.recomputeScalFitsFromPlugs(true);
 		void this.persistProjectParams([], ['swirr-corr', 'shf']);
+	}
+
+	// ---- SHF Hydraulic System / Zone Grouping Helpers ----
+
+	private findKeyCI<T>(rec: Record<string, T> | undefined | null, key: string): string | undefined {
+		if (!rec) return undefined;
+		const target = key.trim().toUpperCase();
+		return Object.keys(rec).find((k) => k.trim().toUpperCase() === target);
+	}
+
+	shfGroupForZone(rawZone: string): ShfZoneGroup | null {
+		const target = (rawZone || '').trim().toUpperCase();
+		if (!target) return null;
+		return (
+			(this.shfParams.zoneGroups ?? []).find((g) =>
+				g.zones.some((z) => z.trim().toUpperCase() === target)
+			) ?? null
+		);
+	}
+
+	shfSystemNameForZone(rawZone: string): string {
+		const grp = this.shfGroupForZone(rawZone);
+		return grp ? grp.name : rawZone;
+	}
+
+	shfMemberZonesOf(systemOrZone: string): string[] {
+		const target = (systemOrZone || '').trim();
+		if (!target || target === 'ALL') return [];
+		const targetUp = target.toUpperCase();
+		const grp = (this.shfParams.zoneGroups ?? []).find(
+			(g) => g.name.trim().toUpperCase() === targetUp
+		);
+		if (grp && grp.zones.length > 0) {
+			return [...new Set(grp.zones.filter(Boolean))];
+		}
+		return [target];
+	}
+
+	createShfZoneGroup(zones: string[] = [], name?: string): ShfZoneGroup {
+		const cleanZones = [...new Set(zones.map((z) => z.trim()).filter(Boolean))];
+		const cleanUpper = new Set(cleanZones.map((z) => z.toUpperCase()));
+		const existingGroups = this.shfParams.zoneGroups ?? [];
+		const updated = existingGroups.map((g) => ({
+			...g,
+			zones: g.zones.filter((z) => !cleanUpper.has(z.trim().toUpperCase()))
+		}));
+		const usedNames = new Set(updated.map((g) => g.name.trim().toUpperCase()));
+		let groupName = (name ?? '').trim();
+		if (!groupName) {
+			if (cleanZones.length > 0 && cleanZones.length <= 2) {
+				groupName = cleanZones.join(' + ');
+			} else {
+				let idx = updated.length + 1;
+				while (usedNames.has(`System ${idx}`.toUpperCase())) idx++;
+				groupName = `System ${idx}`;
+			}
+		}
+		const id = `shf_grp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+		const newGroup: ShfZoneGroup = { id, name: groupName, zones: cleanZones };
+		this.shfParams.zoneGroups = [...updated, newGroup];
+		this.shfOptParams.solvePerZone = true;
+		return newGroup;
+	}
+
+	renameShfZoneGroup(id: string, nextName: string): void {
+		const trimmed = nextName.trim();
+		if (!trimmed) return;
+		const existing = (this.shfParams.zoneGroups ?? []).find((g) => g.id === id);
+		if (!existing) return;
+		const oldName = existing.name;
+		if (oldName === trimmed) return;
+
+		this.shfParams.zoneGroups = (this.shfParams.zoneGroups ?? []).map((g) =>
+			g.id === id ? { ...g, name: trimmed } : g
+		);
+
+		const fwlKey = this.findKeyCI(this.shfParams.fwlByZone, oldName);
+		if (fwlKey) {
+			const nextFwl = { ...this.shfParams.fwlByZone };
+			nextFwl[trimmed] = nextFwl[fwlKey];
+			if (fwlKey !== trimmed) delete nextFwl[fwlKey];
+			this.shfParams.fwlByZone = nextFwl;
+		}
+		const flKey = this.findKeyCI(this.shfParams.fluidSystemByZone, oldName);
+		if (flKey) {
+			const nextFl = { ...this.shfParams.fluidSystemByZone };
+			nextFl[trimmed] = nextFl[flKey];
+			if (flKey !== trimmed) delete nextFl[flKey];
+			this.shfParams.fluidSystemByZone = nextFl;
+		}
+		if (
+			(this.shfParams.activeSystem || 'ALL').trim().toUpperCase() ===
+			oldName.trim().toUpperCase()
+		) {
+			this.shfParams.activeSystem = trimmed;
+		}
+	}
+
+	toggleZoneInShfGroup(groupId: string, rawZone: string): void {
+		const zClean = rawZone.trim();
+		if (!zClean) return;
+		const zUp = zClean.toUpperCase();
+		const groups = this.shfParams.zoneGroups ?? [];
+		const target = groups.find((g) => g.id === groupId);
+		if (!target) return;
+		const alreadyInTarget = target.zones.some((z) => z.trim().toUpperCase() === zUp);
+
+		this.shfParams.zoneGroups = groups.map((g) => {
+			if (g.id === groupId) {
+				return {
+					...g,
+					zones: alreadyInTarget
+						? g.zones.filter((z) => z.trim().toUpperCase() !== zUp)
+						: [...g.zones, zClean]
+				};
+			}
+			return alreadyInTarget
+				? g
+				: { ...g, zones: g.zones.filter((z) => z.trim().toUpperCase() !== zUp) };
+		});
+
+		// Sync FWL onto newly added member zone if group already has an FWL
+		if (!alreadyInTarget) {
+			const grpFwlKey = this.findKeyCI(this.shfParams.fwlByZone, target.name);
+			if (grpFwlKey && Number.isFinite(this.shfParams.fwlByZone[grpFwlKey])) {
+				this.shfParams.fwlByZone = {
+					...this.shfParams.fwlByZone,
+					[zClean]: this.shfParams.fwlByZone[grpFwlKey]
+				};
+			}
+			if ((this.shfParams.activeSystem || 'ALL').trim().toUpperCase() === zUp) {
+				this.shfParams.activeSystem = target.name;
+			}
+		}
+	}
+
+	deleteShfZoneGroup(id: string): void {
+		const target = (this.shfParams.zoneGroups ?? []).find((g) => g.id === id);
+		if (!target) return;
+		this.shfParams.zoneGroups = (this.shfParams.zoneGroups ?? []).filter((g) => g.id !== id);
+		if (
+			(this.shfParams.activeSystem || 'ALL').trim().toUpperCase() ===
+			target.name.trim().toUpperCase()
+		) {
+			this.shfParams.activeSystem = 'ALL';
+		}
+	}
+
+	resetShfZoneGroups(): void {
+		this.shfParams.zoneGroups = [];
+		this.shfParams.activeSystem = 'ALL';
+	}
+
+	getShfSystemFwl(systemName: string): number {
+		const map = this.shfParams.fwlByZone ?? {};
+		const k = this.findKeyCI(map, systemName);
+		if (k !== undefined && Number.isFinite(map[k])) return map[k];
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			const mk = this.findKeyCI(map, mz);
+			if (mk !== undefined && Number.isFinite(map[mk])) return map[mk];
+		}
+		return this.shfParams.fwl;
+	}
+
+	setShfSystemFwl(systemName: string, fwlMeters: number): void {
+		if (!Number.isFinite(fwlMeters)) return;
+		const rounded = Number(fwlMeters.toFixed(2));
+		const next = { ...(this.shfParams.fwlByZone ?? {}) };
+		next[systemName] = rounded;
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			next[mz] = rounded;
+		}
+		this.shfParams.fwlByZone = next;
+	}
+
+	getShfSystemFluid(systemName: string): ShfFluidSystemMode {
+		const map = this.shfParams.fluidSystemByZone ?? {};
+		const k = this.findKeyCI(map, systemName);
+		if (k && map[k]) return map[k];
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			const mk = this.findKeyCI(map, mz);
+			if (mk && map[mk]) return map[mk];
+		}
+		const globalFs = this.shfParams.fluidSystem ?? 'auto';
+		if (globalFs === 'gas_oil_water') return 'gas_oil_water';
+		if (globalFs === 'gas' || globalFs === 'gas_water') return 'gas';
+		if (globalFs === 'oil' || globalFs === 'oil_water') return 'oil';
+		return 'auto';
+	}
+
+	setShfSystemFluid(systemName: string, fs: ShfFluidSystemMode): void {
+		const next = { ...(this.shfParams.fluidSystemByZone ?? {}) };
+		next[systemName] = fs;
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			next[mz] = fs;
+		}
+		this.shfParams.fluidSystemByZone = next;
+	}
+
+	getShfSystemGoc(systemName: string): number | null {
+		const map = this.shfParams.gocByZone ?? {};
+		const k = this.findKeyCI(map, systemName);
+		if (k !== undefined && Number.isFinite(map[k])) return map[k];
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			const mk = this.findKeyCI(map, mz);
+			if (mk !== undefined && Number.isFinite(map[mk])) return map[mk];
+		}
+		return typeof this.shfParams.goc === 'number' && Number.isFinite(this.shfParams.goc)
+			? this.shfParams.goc
+			: null;
+	}
+
+	setShfSystemGoc(systemName: string, gocMeters: number | null): void {
+		const next = { ...(this.shfParams.gocByZone ?? {}) };
+		const members = this.shfMemberZonesOf(systemName);
+		if (gocMeters === null || !Number.isFinite(gocMeters)) {
+			delete next[systemName];
+			for (const mz of members) delete next[mz];
+		} else {
+			const rounded = Number(gocMeters.toFixed(2));
+			next[systemName] = rounded;
+			for (const mz of members) next[mz] = rounded;
+		}
+		this.shfParams.gocByZone = next;
+	}
+
+	getShfSystemMdtPrior(systemName: string): ShfMdtPrior | null {
+		const map = this.shfParams.mdtPriorsByZone ?? {};
+		const k = this.findKeyCI(map, systemName);
+		if (k && map[k] && Number.isFinite(map[k].fwl)) return map[k];
+		for (const mz of this.shfMemberZonesOf(systemName)) {
+			const mk = this.findKeyCI(map, mz);
+			if (mk && map[mk] && Number.isFinite(map[mk].fwl)) return map[mk];
+		}
+		return null;
+	}
+
+	setShfSystemMdtPrior(systemName: string, prior: ShfMdtPrior | null): void {
+		const next = { ...(this.shfParams.mdtPriorsByZone ?? {}) };
+		const members = this.shfMemberZonesOf(systemName);
+		if (!prior || !Number.isFinite(prior.fwl)) {
+			delete next[systemName];
+			for (const mz of members) delete next[mz];
+		} else {
+			const clean: ShfMdtPrior = {
+				fwl: Number(prior.fwl.toFixed(2)),
+				...(prior.p10 !== undefined && Number.isFinite(prior.p10)
+					? { p10: Number(prior.p10.toFixed(2)) }
+					: {}),
+				...(prior.p90 !== undefined && Number.isFinite(prior.p90)
+					? { p90: Number(prior.p90.toFixed(2)) }
+					: {}),
+				...(prior.tolerance !== undefined && Number.isFinite(prior.tolerance)
+					? { tolerance: Number(prior.tolerance.toFixed(2)) }
+					: {}),
+				...(prior.source ? { source: prior.source } : {})
+			};
+			next[systemName] = clean;
+			for (const mz of members) next[mz] = clean;
+		}
+		this.shfParams.mdtPriorsByZone = next;
+	}
+
+	clearShfMdtPriors(): void {
+		this.shfParams.mdtPriorsByZone = {};
+		this.shfOptParams.mdtTolerance = null;
+	}
+
+	buildShfZoneGroupsPayload(): Array<{
+		name: string;
+		zones: string[];
+		fault_block?: string;
+		pressure_system?: string;
+		fluid_system?: string;
+		goc?: number;
+		mdt_fwl?: number;
+		mdt_tolerance?: number;
+	}> {
+		return (this.shfParams.zoneGroups ?? [])
+			.filter((g) => g.name.trim() && g.zones.length > 0)
+			.map((g) => {
+				const name = g.name.trim();
+				const flKey = this.findKeyCI(this.shfParams.fluidSystemByZone, name);
+				const flOv = flKey ? this.shfParams.fluidSystemByZone[flKey] : undefined;
+				const gocVal = this.getShfSystemGoc(name);
+				const mdtPrior = this.shfOptParams.useMdtPrior
+					? this.getShfSystemMdtPrior(name)
+					: null;
+				return {
+					name,
+					zones: [...g.zones],
+					...(g.fault_block?.trim() ? { fault_block: g.fault_block.trim() } : {}),
+					...(g.pressure_system?.trim()
+						? { pressure_system: g.pressure_system.trim() }
+						: {}),
+					...(flOv ? { fluid_system: flOv } : {}),
+					...(flOv === 'gas_oil_water' && gocVal !== null ? { goc: gocVal } : {}),
+					...(mdtPrior ? { mdt_fwl: mdtPrior.fwl } : {}),
+					...(mdtPrior?.tolerance ? { mdt_tolerance: mdtPrior.tolerance } : {})
+				};
+			});
+	}
+
+	/**
+	 * Fetch live FPT contact analysis (P10 / P50 / P90 TVDSS in meters) and populate
+	 * per-system SHF MDT priors (with P10–P90 half-band tolerance) and 3-phase GOCs.
+	 */
+	async pullFptPriorsForShf(): Promise<number> {
+		const pid = workbench.projectId;
+		if (!pid) return 0;
+		const validWells = this.wellsWithTvd.map((w) => w.name);
+		const zoneGroupsPayload = (this.shfParams.zoneGroups ?? [])
+			.filter((g) => g.name.trim() && g.zones.length > 0)
+			.map((g) => ({ name: g.name.trim(), zones: [...g.zones] }));
+
+		// Fallback to saved FPT zone groups if SHF has none defined yet
+		let fptGroupsToSend = zoneGroupsPayload;
+		if (fptGroupsToSend.length === 0) {
+			const fptSaved = this.getFptGroupsForShfImport();
+			if (fptSaved?.groups?.length) {
+				fptGroupsToSend = fptSaved.groups.map((g) => ({
+					name: g.name,
+					zones: [...g.zones]
+				}));
+			}
+		}
+
+		// Carry forward saved FPT interpretation settings (regression, overrides, shared water, allowed fluids)
+		const savedFptMap = (this.projectModuleParams as any)?.fpt;
+		let savedFptParams: Record<string, any> = {};
+		if (savedFptMap && typeof savedFptMap === 'object') {
+			const exactAll = savedFptMap['all']?.params;
+			if (exactAll && typeof exactAll === 'object') {
+				savedFptParams = exactAll;
+			} else {
+				const entries = Object.values(savedFptMap)
+					.filter((e: any) => e && typeof e === 'object' && e.params)
+					.sort(
+						(a: any, b: any) =>
+							(new Date(b.saved_at || 0).getTime() || 0) -
+							(new Date(a.saved_at || 0).getTime() || 0)
+					);
+				if (entries.length > 0) savedFptParams = (entries[0] as any).params ?? {};
+			}
+		}
+
+		const buildSavedOv = (ovRec: Record<string, any> | undefined): Record<string, any> => {
+			const out: Record<string, any> = {};
+			if (!ovRec || typeof ovRec !== 'object') return out;
+			for (const ph of ['GAS', 'OIL', 'WATER']) {
+				const ov = ovRec[ph];
+				if (!ov?.enabled || ov.density === null || !Number.isFinite(Number(ov.density))) {
+					continue;
+				}
+				const entry: Record<string, any> = { density_gcc: Number(ov.density) };
+				if (
+					ov.mode === 'anchor' &&
+					ov.anchorTvdss !== null &&
+					ov.anchorPressure !== null &&
+					Number.isFinite(Number(ov.anchorTvdss)) &&
+					Number.isFinite(Number(ov.anchorPressure))
+				) {
+					entry.anchor_tvdss = Number(ov.anchorTvdss);
+					entry.anchor_pressure = Number(ov.anchorPressure);
+				}
+				out[ph] = entry;
+			}
+			return out;
+		};
+		const savedOverridesByZone: Record<string, Record<string, any>> = {};
+		if (savedFptParams.overridesByZone && typeof savedFptParams.overridesByZone === 'object') {
+			for (const [z, ovMap] of Object.entries(savedFptParams.overridesByZone)) {
+				const built = buildSavedOv(ovMap as Record<string, any>);
+				if (Object.keys(built).length > 0) savedOverridesByZone[z] = built;
+			}
+		}
+
+		const res = await postJson<any>(
+			`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/fpt/analyze`,
+			{
+				well_names: validWells.length > 0 ? validWells : null,
+				zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
+				pressure_unit: 'psi',
+				depth_unit: 'm',
+				regression_method: savedFptParams.method || 'ols',
+				n_simulations: 2000,
+				gauge_uncertainty: Number.isFinite(Number(savedFptParams.gaugeUncertaintyPsi))
+					? Math.max(0, Number(savedFptParams.gaugeUncertaintyPsi))
+					: 1.0,
+				depth_uncertainty: Number.isFinite(Number(savedFptParams.depthUncertaintyM))
+					? Math.max(0, Number(savedFptParams.depthUncertaintyM))
+					: 0.0,
+				group_by_zone: true,
+				group_mode: fptGroupsToSend.length > 0 ? 'custom' : (savedFptParams.groupMode || 'tops'),
+				group_by_well: false,
+				zone_groups: fptGroupsToSend.length > 0 ? fptGroupsToSend : null,
+				manual_overrides: buildSavedOv(savedFptParams.overrides),
+				overrides_by_zone: savedOverridesByZone,
+				allowed_fluids:
+					Array.isArray(savedFptParams.allowedFluids) && savedFptParams.allowedFluids.length > 0
+						? savedFptParams.allowedFluids
+						: null,
+				allowed_fluids_by_zone:
+					savedFptParams.allowedFluidsByZone &&
+					typeof savedFptParams.allowedFluidsByZone === 'object'
+						? savedFptParams.allowedFluidsByZone
+						: null,
+				shared_regional_water: Boolean(savedFptParams.sharedRegionalWater)
+			}
+		);
+
+		const extractWaterContact = (
+			contactsObj: Record<string, any> | undefined | null
+		): ShfMdtPrior | null => {
+			if (!contactsObj || typeof contactsObj !== 'object') return null;
+			const c = contactsObj.FWL ?? contactsObj.OWC ?? contactsObj.GWC;
+			if (!c || typeof c !== 'object') return null;
+			const p50 = Number(c.tvdss_p50_m ?? c.tvdss_p50);
+			if (!Number.isFinite(p50)) return null;
+			const p10 = Number(c.tvdss_p10_m ?? c.tvdss_p10);
+			const p90 = Number(c.tvdss_p90_m ?? c.tvdss_p90);
+			const hasBand = Number.isFinite(p10) && Number.isFinite(p90);
+			const tol = hasBand ? Math.max(1.0, Math.abs(p90 - p10) / 2.0) : undefined;
+			return {
+				fwl: Number(p50.toFixed(2)),
+				...(hasBand ? { p10: Number(p10.toFixed(2)), p90: Number(p90.toFixed(2)) } : {}),
+				...(tol !== undefined ? { tolerance: Number(tol.toFixed(2)) } : {}),
+				source: `FPT ${c.contact_type ?? 'FWL'} (P50)`
+			};
+		};
+
+		let importedCount = 0;
+		const nextPriors = { ...(this.shfParams.mdtPriorsByZone ?? {}) };
+		const nextGoc = { ...(this.shfParams.gocByZone ?? {}) };
+		const nextFluid = { ...(this.shfParams.fluidSystemByZone ?? {}) };
+
+		if (res?.by_zone && typeof res.by_zone === 'object') {
+			for (const [zName, zRes] of Object.entries<any>(res.by_zone)) {
+				const prior = extractWaterContact(zRes?.contacts);
+				if (prior) {
+					nextPriors[zName] = prior;
+					for (const mz of this.shfMemberZonesOf(zName)) {
+						nextPriors[mz] = prior;
+					}
+					importedCount++;
+				}
+				const gocC = zRes?.contacts?.GOC;
+				const gocP50 = Number(gocC?.tvdss_p50_m ?? gocC?.tvdss_p50);
+				if (Number.isFinite(gocP50)) {
+					nextGoc[zName] = Number(gocP50.toFixed(2));
+					for (const mz of this.shfMemberZonesOf(zName)) {
+						nextGoc[mz] = Number(gocP50.toFixed(2));
+					}
+					if (prior) {
+						nextFluid[zName] = 'gas_oil_water';
+						for (const mz of this.shfMemberZonesOf(zName)) {
+							nextFluid[mz] = 'gas_oil_water';
+						}
+					}
+				}
+			}
+		}
+
+		// Global fallback contact
+		const globalPrior = extractWaterContact(res?.contacts);
+		if (globalPrior) {
+			this.shfOptParams.mdtFwl = globalPrior.fwl;
+			this.shfOptParams.mdtTolerance = globalPrior.tolerance ?? null;
+			if (importedCount === 0) importedCount = 1;
+		}
+		const globalGocC = res?.contacts?.GOC;
+		const globalGocP50 = Number(globalGocC?.tvdss_p50_m ?? globalGocC?.tvdss_p50);
+		if (Number.isFinite(globalGocP50)) {
+			this.shfParams.goc = Number(globalGocP50.toFixed(2));
+		}
+
+		if (importedCount > 0) {
+			this.shfParams.mdtPriorsByZone = nextPriors;
+			this.shfParams.gocByZone = nextGoc;
+			this.shfParams.fluidSystemByZone = nextFluid;
+			this.shfOptParams.useMdtPrior = true;
+			appStatus.success(
+				`Imported ${importedCount} FPT contact prior(s) with P10–P90 uncertainty bounds into SHF.`
+			);
+			void this.persistProjectParams([], ['shf']);
+		} else {
+			appStatus.warn(
+				'No valid FPT fluid contacts (OWC/GWC) could be derived from project pressure tests.'
+			);
+		}
+		return importedCount;
+	}
+
+	/** Inspect saved FPT module parameters (or live Tops-driven FPT mode) for reusable hydraulic zone groups & fluid systems. */
+	getFptGroupsForShfImport(): {
+		groups: Array<{
+			name: string;
+			zones: string[];
+			fault_block?: string | null;
+			pressure_system?: string | null;
+			fluidSystem?: ShfFluidSystemMode;
+		}>;
+		sourceLabel: string;
+	} | null {
+		const fptMap = (this.projectModuleParams as any)?.fpt;
+		if (!fptMap || typeof fptMap !== 'object') return null;
+
+		const mapFptFluids = (fluids: unknown): ShfFluidSystemMode | undefined => {
+			if (!Array.isArray(fluids) || fluids.length === 0) return undefined;
+			const set = new Set(fluids.map((x) => String(x).toUpperCase()));
+			if (set.has('GAS') && set.has('OIL') && set.has('WATER')) return 'gas_oil_water';
+			if (set.has('GAS') && !set.has('OIL')) return 'gas';
+			if (set.has('OIL') && !set.has('GAS')) return 'oil';
+			return 'auto';
+		};
+
+		const allEntries = Object.entries(fptMap)
+			.filter(([, entry]: [string, any]) => entry && typeof entry === 'object' && entry.params)
+			.map(([key, entry]: [string, any]) => {
+				const rawMode = String(entry.params?.groupMode || '').trim().toLowerCase();
+				const customGroups = Array.isArray(entry.params?.zoneGroups)
+					? entry.params.zoneGroups.filter(
+							(g: any) =>
+								g &&
+								typeof g.name === 'string' &&
+								Array.isArray(g.zones) &&
+								g.zones.length > 0
+						)
+					: [];
+				return {
+					key,
+					entry,
+					ts: new Date(entry.saved_at || 0).getTime() || 0,
+					groupMode: rawMode,
+					groups: customGroups
+				};
+			})
+			.sort((a, b) => {
+				const aField = a.key === 'all' || a.key.startsWith('wells:') ? 1 : 0;
+				const bField = b.key === 'all' || b.key.startsWith('wells:') ? 1 : 0;
+				if (aField !== bField) return bField - aField;
+				return b.ts - a.ts;
+			});
+
+		if (allEntries.length === 0) return null;
+
+		// Prefer the latest field-wide entry if it uses a Tops-driven mode or has custom groups
+		const topsModeEntry = allEntries.find((e) =>
+			['tops', 'block_system', 'pressure_system', 'fault_block'].includes(e.groupMode)
+		);
+		const customEntry = allEntries.find((e) => e.groups.length > 0 && (!e.groupMode || e.groupMode === 'custom'));
+		const chosen =
+			allEntries[0].groupMode && ['tops', 'block_system', 'pressure_system', 'fault_block'].includes(allEntries[0].groupMode)
+				? allEntries[0]
+				: (customEntry ?? topsModeEntry ?? null);
+		if (!chosen) return null;
+
+		const flByZone = chosen.entry.params?.allowedFluidsByZone ?? {};
+
+		// When FPT is in a live Tops-driven mode, derive groups directly from Tops and overlay FPT fluid systems
+		if (['tops', 'block_system', 'pressure_system', 'fault_block'].includes(chosen.groupMode)) {
+			const topsMode: 'block_system' | 'system' | 'block' =
+				chosen.groupMode === 'pressure_system'
+					? 'system'
+					: chosen.groupMode === 'fault_block'
+						? 'block'
+						: 'block_system';
+			const derived = deriveCompartmentGroupsFromTops(this.wells, { mode: topsMode });
+			if (derived.length > 0) {
+				const groups = derived.map((d) => {
+					const flKey = this.findKeyCI(flByZone, d.name);
+					return {
+						name: d.name,
+						zones: d.zones,
+						fault_block: d.fault_block ?? null,
+						pressure_system: d.pressure_system ?? null,
+						fluidSystem: flKey ? mapFptFluids(flByZone[flKey]) : undefined
+					};
+				});
+				return {
+					groups,
+					sourceLabel:
+						chosen.key === 'all' ? 'FPT · Tops (All wells)' : `FPT · Tops (${chosen.key})`
+				};
+			}
+		}
+
+		if (chosen.groups.length === 0) return null;
+
+		const merged = new Map<
+			string,
+			{
+				name: string;
+				zones: string[];
+				fault_block?: string | null;
+				pressure_system?: string | null;
+				fluidSystem?: ShfFluidSystemMode;
+			}
+		>();
+		for (const g of chosen.groups) {
+			const rawName = String(g.name).trim();
+			const wellPrefix = g.well_name ? `${String(g.well_name).trim()} · ` : '';
+			const cleanName =
+				wellPrefix && rawName.startsWith(wellPrefix)
+					? rawName.slice(wellPrefix.length).trim()
+					: rawName;
+			if (!cleanName) continue;
+			const zones: string[] = g.zones.map((z: any) => String(z).trim()).filter(Boolean);
+			const fb = g.fault_block ? String(g.fault_block).trim() : null;
+			const ps = g.pressure_system ? String(g.pressure_system).trim() : null;
+			const flKey = this.findKeyCI(flByZone, rawName) ?? this.findKeyCI(flByZone, cleanName);
+			const fs =
+				(Array.isArray(g.allowed_fluids) && g.allowed_fluids.length > 0
+					? mapFptFluids(g.allowed_fluids)
+					: undefined) ?? (flKey ? mapFptFluids(flByZone[flKey]) : undefined);
+			const mergeKey = `${(fb ?? '').toUpperCase()}::${cleanName.toUpperCase()}`;
+			const existing = merged.get(mergeKey);
+			if (existing) {
+				existing.zones = [...new Set([...existing.zones, ...zones])];
+				if (!existing.fluidSystem && fs) existing.fluidSystem = fs;
+			} else {
+				merged.set(mergeKey, {
+					name: cleanName,
+					zones: [...new Set(zones)],
+					fault_block: fb,
+					pressure_system: ps,
+					fluidSystem: fs
+				});
+			}
+		}
+
+		// Ensure zones remain disjoint within each fault block
+		const seenScopedZones = new Set<string>();
+		const finalGroups: Array<{
+			name: string;
+			zones: string[];
+			fault_block?: string | null;
+			pressure_system?: string | null;
+			fluidSystem?: ShfFluidSystemMode;
+		}> = [];
+		for (const grp of merged.values()) {
+			const fbKey = (grp.fault_block ?? '').toUpperCase();
+			const uniqueZones = grp.zones.filter((z) => {
+				const scoped = `${fbKey}::${z.toUpperCase()}`;
+				if (seenScopedZones.has(scoped)) return false;
+				seenScopedZones.add(scoped);
+				return true;
+			});
+			if (uniqueZones.length > 0) {
+				finalGroups.push({ ...grp, zones: uniqueZones });
+			}
+		}
+
+		if (finalGroups.length === 0) return null;
+		return {
+			groups: finalGroups,
+			sourceLabel: chosen.key === 'all' ? 'FPT (All wells)' : `FPT (${chosen.key})`
+		};
+	}
+
+	importShfGroupsFromFpt(): number {
+		const imported = this.getFptGroupsForShfImport();
+		if (!imported || imported.groups.length === 0) {
+			appStatus.warn('No saved FPT zone groups found in this project.');
+			return 0;
+		}
+		const now = Date.now().toString(36);
+		this.shfParams.zoneGroups = imported.groups.map((g, idx) => ({
+			id: `shf_fpt_${now}_${idx}`,
+			name: g.name,
+			zones: g.zones,
+			fault_block: g.fault_block ?? null,
+			pressure_system: g.pressure_system ?? null
+		}));
+		const nextFl = { ...(this.shfParams.fluidSystemByZone ?? {}) };
+		for (const g of imported.groups) {
+			if (g.fluidSystem) {
+				nextFl[g.name] = g.fluidSystem;
+				for (const z of g.zones) {
+					if (g.fault_block) {
+						nextFl[`${g.fault_block}::${z}`] = g.fluidSystem;
+					} else {
+						nextFl[z] = g.fluidSystem;
+					}
+				}
+			}
+		}
+		this.shfParams.fluidSystemByZone = nextFl;
+		this.shfOptParams.solvePerZone = true;
+		this.shfParams.activeSystem = 'ALL';
+		appStatus.success(
+			`Imported ${imported.groups.length} hydraulic system(s) from ${imported.sourceLabel}.`
+		);
+		void this.persistProjectParams([], ['shf']);
+		return imported.groups.length;
+	}
+
+	importShfGroupsFromTops(mode: 'block_system' | 'system' | 'block' = 'block_system'): number {
+		const derived = deriveCompartmentGroupsFromTops(this.wells, {
+			mode,
+			selectedBlocks: workbench.selectedBlocks,
+			selectedPressureSystems: workbench.selectedPressureSystems
+		});
+		if (derived.length === 0) {
+			appStatus.warn('No formation tops with Fault Block or Pressure System tags found.');
+			return 0;
+		}
+		const now = Date.now().toString(36);
+		this.shfParams.zoneGroups = derived.map((g, idx) => ({
+			id: `shf_tops_${now}_${idx}`,
+			name: g.name,
+			zones: g.zones,
+			fault_block: g.fault_block,
+			pressure_system: g.pressure_system
+		}));
+		this.shfOptParams.solvePerZone = true;
+		this.shfParams.activeSystem = 'ALL';
+		appStatus.success(
+			`Populated ${derived.length} hydraulic system(s) from Formation Tops.`
+		);
+		void this.persistProjectParams([], ['shf']);
+		return derived.length;
+	}
+
+	/** Keep cached project summary in sync immediately after editing a well's formation tops. */
+	syncWellTopsInSummary(
+		wellName: string,
+		tops: ReadonlyArray<{
+			name: string;
+			depth: number;
+			fault_block?: string | null;
+			pressure_system?: string | null;
+		}>
+	) {
+		if (!this.summary?.wells || !wellName) return;
+		const nextWells = this.summary.wells.map((w) => {
+			if (w.name !== wellName) return w;
+			const nextTops = tops.map((t) => ({
+				name: t.name,
+				depth: t.depth,
+				fault_block: t.fault_block ?? null,
+				pressure_system: t.pressure_system ?? null
+			}));
+			const nextZones = Array.from(new Set(nextTops.map((t) => t.name).filter(Boolean)));
+			return {
+				...w,
+				formation_tops: nextTops,
+				formation_tops_count: nextTops.length,
+				formation_top_count: nextTops.length,
+				zones: nextZones.length > 0 ? nextZones : w.zones
+			};
+		});
+		const allZ = new Set<string>(this.summary.all_zones ?? []);
+		for (const t of tops) {
+			if (t.name) allZ.add(t.name);
+		}
+		this.summary = {
+			...this.summary,
+			wells: nextWells,
+			all_zones: Array.from(allZ)
+		};
+	}
+
+	/** Filter wells to those having at least one top matching active Block/Pressure System filters. */
+	wellsMatchingBlockSystemFilter(
+		wellNames?: ReadonlyArray<string> | null
+	): string[] {
+		const hasBlock = workbench.selectedBlocks.length > 0;
+		const hasSys = workbench.selectedPressureSystems.length > 0;
+		const baseWells =
+			wellNames && wellNames.length > 0
+				? this.wells.filter((w) => wellNames.includes(w.name))
+				: this.wells;
+		if (!hasBlock && !hasSys) return baseWells.map((w) => w.name);
+		return baseWells
+			.filter((w) =>
+				(w.formation_tops ?? []).some((t) =>
+					topMatchesBlockSystemFilter(
+						t,
+						workbench.selectedBlocks,
+						workbench.selectedPressureSystems
+					)
+				)
+			)
+			.map((w) => w.name);
 	}
 
 	setPlugRtOverride(plugId: string, rt: number | 'auto') {
@@ -3136,6 +4962,41 @@ class ProjectDataState {
 		this.swirrManualRuleOverride = false;
 		this.shfManualFitOverride = false;
 		this.recomputeSwirrClientSide(true);
+		void this.persistProjectParams([], ['swirr-corr', 'shf']);
+	}
+
+	/**
+	 * Toggle a test method in the SCAL group filter. An empty list means "all". Clicking a
+	 * chip while the filter is empty isolates that method; removing the last one resets to all.
+	 */
+	toggleScalMethod(key: ScalMethod) {
+		const cur = this.swirrConfig.methods ?? [];
+		const next = cur.length === 0 ? [key] : cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key];
+		this.setScalGroupFilter({ methods: next });
+	}
+
+	toggleScalCycle(key: ScalCycle) {
+		const cur = this.swirrConfig.cycles ?? [];
+		const next = cur.length === 0 ? [key] : cur.includes(key) ? cur.filter((k) => k !== key) : [...cur, key];
+		this.setScalGroupFilter({ cycles: next });
+	}
+
+	/**
+	 * Apply a method/cycle group filter. All plugs are already loaded, so this only re-runs the
+	 * client-side extraction and fits: instant, and the full dataset is kept.
+	 */
+	setScalGroupFilter(f: { methods?: ScalMethod[]; cycles?: ScalCycle[] }) {
+		if (f.methods) this.swirrConfig.methods = [...new Set(f.methods)];
+		if (f.cycles) this.swirrConfig.cycles = [...new Set(f.cycles)];
+		this.focusedScalPlugId = null;
+		this.selectedScalPointIds = [];
+		this.swirrManualRuleOverride = false;
+		this.shfManualFitOverride = false;
+		if (this.swirrResult?.plugs?.length) {
+			this.recomputeSwirrClientSide(true);
+		} else {
+			void this.ensureSwirrDataLoaded(true);
+		}
 		void this.persistProjectParams([], ['swirr-corr', 'shf']);
 	}
 
@@ -3317,7 +5178,10 @@ class ProjectDataState {
 	 * - 'all': Both asymptotes and corrupted/outlier points
 	 */
 	autoFilterCorruptedScalPoints(mode: 'all' | 'outliers' | 'asymptotes' = 'all'): number {
-		const scal = this.shfResult?.scal_data;
+		const scalRes =
+			this.scalFitResult ??
+			(this.shfResult?.calibration_source !== 'pseudo_j' ? this.shfResult : null);
+		const scal = scalRes?.scal_data;
 		if (!scal || !Array.isArray(scal.j) || scal.j.length === 0) return 0;
 
 		const ptIds = scal.point_ids || [];
@@ -3327,7 +5191,7 @@ class ProjectDataState {
 		const swnArr = scal.swn || [];
 		const jArr = scal.j || [];
 		const rfArr = scal.rock_flags || [];
-		const fits = this.shfResult?.fits || {};
+		const fits = scalRes?.fits || {};
 		const jSatMode = this.shfParams.jSatMode ?? 'swn';
 
 		const flagged = new Set<string>(this.swirrConfig.excludedScalPointIds || []);
@@ -3377,7 +5241,12 @@ class ProjectDataState {
 
 			if (mode === 'all' || mode === 'outliers') {
 				const fit = fits[String(rf)];
-				const satVal = jSatMode === 'sw' ? sw : swn;
+				// Sw-domain fits are evaluated on Swn implied by their fitted Swr
+				const swrFit = jSatMode === 'sw' ? Number(fit?.swr ?? 0) : 0;
+				const satVal =
+					jSatMode === 'sw'
+						? (sw - swrFit) / Math.max(1 - swrFit, 1e-6)
+						: swn;
 				if (fit && fit.a > 0 && satVal > 0.005 && j > 0) {
 					const predLogJ = Math.log(fit.a) - fit.b * Math.log(satVal);
 					const actualLogJ = Math.log(j);
@@ -3666,6 +5535,7 @@ class ProjectDataState {
 				...this.pendingMultiWellModules,
 				[moduleKey]: false
 			};
+			this.invalidateWellSectionCache();
 			return { curveLabel, savedWells: res.saved_wells };
 		} catch (e: any) {
 			this.error = e?.message || `Failed to save ${curveLabel} across wells`;
@@ -3675,34 +5545,261 @@ class ProjectDataState {
 		}
 	}
 
-	async loadStickPlot(force: boolean = false) {
+	invalidateWellSectionCache() {
+		this.#sectionWellCache.clear();
+		this.#sectionMetaCache.clear();
+		this.sectionHighResSlices = new Map();
+		this.sectionLoadedPreset = null;
+	}
+
+	sectionBucketKey(
+		preset: WellSectionPreset,
+		qaqcCurve: string,
+		includeMdOnly: boolean = true
+	): string {
+		const pid = workbench.projectId ?? '';
+		const basis = this.poroSatBasis;
+		return `${pid}|${preset}|${basis}|${preset === 'qaqc' ? qaqcCurve.toUpperCase() : ''}|${includeMdOnly ? 'md' : 'tvd'}`;
+	}
+
+	async loadWellSectionHighResSlice(opts: {
+		preset: WellSectionPreset;
+		wellNames: string[];
+		perWellWindows: Record<string, [number, number]>;
+		axis: 'tvd' | 'md';
+		qaqcCurve?: string;
+		includeMdOnly?: boolean;
+		maxPointsPerWell?: number;
+	}): Promise<void> {
 		const pid = workbench.projectId;
-		if (!pid) return null;
-		if (!force && this.stickPlotResult && String(this.stickPlotResult.project_id) === String(pid)) {
-			return this.stickPlotResult;
-		}
-		this.isLoadingStickPlot = true;
+		if (!pid || opts.wellNames.length === 0) return;
+
+		const basis = this.poroSatBasis;
+		const qaqcCurve = (opts.qaqcCurve ?? workbench.sectionQaqcCurve ?? 'GR').toUpperCase();
+		const includeMdOnly = opts.includeMdOnly ?? true;
+		const bucketKey = this.sectionBucketKey(opts.preset, qaqcCurve, includeMdOnly);
+		const seq = ++this.#sectionLodReqSeq;
+
+		this.isRefiningSectionLod = true;
 		try {
-			const data = await postJson<NonNullable<ProjectDataState['stickPlotResult']>>(
-				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/stick_plot`,
+			const data = await postJson<WellSectionResult>(
+				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/well_section`,
 				{
-					max_points_per_well: 4000
+					well_names: opts.wellNames,
+					preset: opts.preset,
+					qaqc_curve: opts.preset === 'qaqc' ? qaqcCurve : undefined,
+					basis,
+					include_md_only: includeMdOnly,
+					include_markers: false,
+					per_well_windows: opts.perWellWindows,
+					window_axis: opts.axis,
+					max_points_per_well: opts.maxPointsPerWell ?? 2000
 				}
 			);
-			this.stickPlotResult = data;
-			if (
-				workbench.stickPlotCustomOrder.length === 0 &&
-				data?.wells?.length
-			) {
-				workbench.stickPlotCustomOrder = data.wells.map((w) => w.well_name);
+			if (seq !== this.#sectionLodReqSeq) return;
+			const nextSlices = new Map(this.sectionHighResSlices);
+			for (const w of data?.wells ?? []) {
+				const win = opts.perWellWindows[w.well_name];
+				if (!win) continue;
+				nextSlices.set(w.well_name, {
+					bucketKey,
+					axis: opts.axis,
+					window: win,
+					well: w
+				});
 			}
-			return data;
+			this.sectionHighResSlices = nextSlices;
 		} catch (e: any) {
-			console.warn('Stick plot load warning:', e);
-			return null;
+			console.warn('High-res section slice warning:', e);
 		} finally {
-			this.isLoadingStickPlot = false;
+			if (seq === this.#sectionLodReqSeq) {
+				this.isRefiningSectionLod = false;
+			}
 		}
+	}
+
+	setSectionDisplayWells(wellNames: string[], persist: boolean = true) {
+		const validSet = new Set(this.wells.map((w) => w.name));
+		const next = Array.from(new Set(wellNames.filter((n) => validSet.has(n))));
+		this.sectionDisplayWells = next;
+		if (persist && workbench.projectId) {
+			this.sectionHasUserSelection = true;
+			saveSectionWells(workbench.projectId, next);
+		}
+	}
+
+	toggleSectionDisplayWell(wellName: string) {
+		const exists = this.sectionDisplayWells.includes(wellName);
+		const next = exists
+			? this.sectionDisplayWells.filter((n) => n !== wellName)
+			: [...this.sectionDisplayWells, wellName];
+		this.setSectionDisplayWells(next, true);
+	}
+
+	resetSectionDisplayWellsToDefault() {
+		const defaults = resolveInitialSectionWells(this.wells, null, DEFAULT_SECTION_WELL_CAP);
+		this.sectionDisplayWells = defaults;
+		this.sectionHasUserSelection = false;
+		if (workbench.projectId) {
+			saveSectionWells(workbench.projectId, defaults);
+		}
+	}
+
+	showAllSectionWells() {
+		this.setSectionDisplayWells(
+			this.wells.map((w) => w.name),
+			true
+		);
+	}
+
+	async loadWellSection(opts?: {
+		preset?: WellSectionPreset;
+		wellNames?: string[];
+		qaqcCurve?: string;
+		force?: boolean;
+		includeMdOnly?: boolean;
+		maxPointsPerWell?: number;
+	}): Promise<WellSectionResult | null> {
+		const pid = workbench.projectId;
+		if (!pid) return null;
+
+		const preset: WellSectionPreset = opts?.preset ?? workbench.effectiveSectionPreset;
+		const basis = this.poroSatBasis;
+		const qaqcCurve = (opts?.qaqcCurve ?? workbench.sectionQaqcCurve ?? 'GR').toUpperCase();
+		const includeMdOnly = opts?.includeMdOnly ?? true;
+		const maxPts = opts?.maxPointsPerWell ?? 1200;
+
+		const targetWells =
+			opts?.wellNames && opts.wellNames.length > 0
+				? opts.wellNames
+				: this.sectionDisplayWells.length > 0
+					? this.sectionDisplayWells
+					: resolveInitialSectionWells(this.wells, null, DEFAULT_SECTION_WELL_CAP);
+
+		if (targetWells.length === 0) {
+			return null;
+		}
+
+		const cacheBucketKey = `${pid}|${preset}|${basis}|${preset === 'qaqc' ? qaqcCurve : ''}|${includeMdOnly ? 'md' : 'tvd'}`;
+		if (opts?.force) {
+			this.#sectionWellCache.delete(cacheBucketKey);
+			this.#sectionMetaCache.delete(cacheBucketKey);
+		}
+
+		let wellMap = this.#sectionWellCache.get(cacheBucketKey);
+		if (!wellMap) {
+			wellMap = new Map<string, WellSectionWellData>();
+			this.#sectionWellCache.set(cacheBucketKey, wellMap);
+		}
+
+		const missingWells = opts?.force
+			? [...targetWells]
+			: targetWells.filter((wn) => !wellMap!.has(wn));
+
+		const reqSeq = ++this.#sectionReqSeq;
+
+		if (missingWells.length > 0) {
+			this.isLoadingStickPlot = true;
+			try {
+				const data = await postJson<WellSectionResult>(
+					`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/well_section`,
+					{
+						well_names: missingWells,
+						preset,
+						qaqc_curve: preset === 'qaqc' ? qaqcCurve : undefined,
+						basis,
+						include_md_only: includeMdOnly,
+						include_markers: true,
+						max_points_per_well: maxPts
+					}
+				);
+				if (reqSeq !== this.#sectionReqSeq) {
+					return this.stickPlotResult;
+				}
+				for (const w of data?.wells ?? []) {
+					wellMap.set(w.well_name, w);
+				}
+				const prevMeta = this.#sectionMetaCache.get(cacheBucketKey);
+				const mergedZones = Array.from(
+					new Set([...(prevMeta?.available_zones ?? []), ...(data?.available_zones ?? [])])
+				).sort();
+				const mergedSkipped = Array.from(
+					new Set([
+						...(prevMeta?.skipped_no_tvd_wells ?? []),
+						...(data?.skipped_no_tvd_wells ?? [])
+					])
+				);
+				this.#sectionMetaCache.set(cacheBucketKey, {
+					project_id: Number(data?.project_id ?? pid),
+					preset: data?.preset ?? preset,
+					basis: data?.basis ?? basis,
+					phi_curve: data?.phi_curve,
+					sw_curve: data?.sw_curve,
+					min_md: data?.min_md,
+					max_md: data?.max_md,
+					min_tvd: data?.min_tvd ?? 0,
+					max_tvd: data?.max_tvd ?? 1000,
+					available_zones: mergedZones,
+					skipped_no_tvd_wells: mergedSkipped
+				});
+			} catch (e: any) {
+				console.warn('Well section load warning:', e);
+				return this.stickPlotResult;
+			} finally {
+				if (reqSeq === this.#sectionReqSeq) {
+					this.isLoadingStickPlot = false;
+				}
+			}
+		}
+
+		const assembledWells = targetWells
+			.map((wn) => wellMap!.get(wn))
+			.filter((w): w is WellSectionWellData => Boolean(w));
+
+		let minTvd = Infinity;
+		let maxTvd = -Infinity;
+		let minMd = Infinity;
+		let maxMd = -Infinity;
+		const zoneSet = new Set<string>(this.#sectionMetaCache.get(cacheBucketKey)?.available_zones ?? []);
+		const skippedNoTvd: string[] = [];
+
+		for (const w of assembledWells) {
+			if (w.min_tvd !== null && Number.isFinite(w.min_tvd)) minTvd = Math.min(minTvd, w.min_tvd);
+			if (w.max_tvd !== null && Number.isFinite(w.max_tvd)) maxTvd = Math.max(maxTvd, w.max_tvd);
+			if (typeof w.min_md === 'number' && Number.isFinite(w.min_md)) minMd = Math.min(minMd, w.min_md);
+			if (typeof w.max_md === 'number' && Number.isFinite(w.max_md)) maxMd = Math.max(maxMd, w.max_md);
+			if (w.has_tvd === false) skippedNoTvd.push(w.well_name);
+			for (const t of w.tops ?? []) {
+				if (t.name) zoneSet.add(t.name);
+			}
+		}
+
+		const meta = this.#sectionMetaCache.get(cacheBucketKey);
+		const result: WellSectionResult = {
+			project_id: Number(meta?.project_id ?? pid),
+			preset,
+			basis,
+			phi_curve: meta?.phi_curve ?? satBasisCurves(basis).phi,
+			sw_curve: meta?.sw_curve ?? satBasisCurves(basis).sw,
+			min_md: Number.isFinite(minMd) ? minMd : (meta?.min_md ?? 0),
+			max_md: Number.isFinite(maxMd) ? maxMd : (meta?.max_md ?? 1000),
+			min_tvd: Number.isFinite(minTvd) ? minTvd : (meta?.min_tvd ?? 0),
+			max_tvd: Number.isFinite(maxTvd) ? maxTvd : (meta?.max_tvd ?? 1000),
+			available_zones: Array.from(zoneSet).sort(),
+			skipped_no_tvd_wells: skippedNoTvd,
+			wells: assembledWells
+		};
+
+		this.stickPlotResult = result;
+		this.sectionLoadedPreset = preset;
+		if (workbench.stickPlotCustomOrder.length === 0 && assembledWells.length > 0) {
+			workbench.stickPlotCustomOrder = assembledWells.map((w) => w.well_name);
+		}
+		return result;
+	}
+
+	async loadStickPlot(force: boolean = false) {
+		return this.loadWellSection({ force });
 	}
 
 	upsertProject(item: ProjectListItem): ProjectListItem[] {
@@ -3795,10 +5892,19 @@ class ProjectDataState {
 		this.rockTypingResult = null;
 		this.permTransformResult = null;
 		this.swirrResult = null;
+		this.swirrResultProjectId = null;
+		this.swirrLoadError = null;
+		this.beginSwirrRequest(); // invalidate any in-flight /swirr/fit for the old project
 		this.swirrApplyResult = null;
+		this.scalFitResult = null;
 		this.shfResult = null;
+		this.shfOptResult = null;
 		this.volumetricResult = null;
 		this.stickPlotResult = null;
+		this.sectionDisplayWells = [];
+		this.sectionHasUserSelection = false;
+		this.invalidateWellSectionCache();
+		workbench.expandedSectionWell = null;
 		wellData.curves = {};
 		wellData.tops = [];
 		wellData.contacts = [];
@@ -3843,9 +5949,20 @@ class ProjectDataState {
 			this.mwConditioningChanges = [];
 			this.rockTypingResult = null;
 			this.permTransformResult = null;
+			this.swirrResult = null;
+			this.swirrResultProjectId = null;
+			this.swirrLoadError = null;
+			this.beginSwirrRequest();
+			this.swirrApplyResult = null;
+			this.scalFitResult = null;
 			this.shfResult = null;
-		this.volumetricResult = null;
+			this.shfOptResult = null;
+			this.volumetricResult = null;
 			this.stickPlotResult = null;
+			this.sectionDisplayWells = [];
+			this.sectionHasUserSelection = false;
+			this.invalidateWellSectionCache();
+			workbench.expandedSectionWell = null;
 		}
 		this.isLoading = true;
 		this.error = null;
@@ -3860,12 +5977,26 @@ class ProjectDataState {
 				(a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' })
 			);
 			this.summary = { ...data, wells: sortedAvailableWells };
+			const loadedBasis = normalizeSatBasis((data as any).poro_sat_basis);
+			this.syncAllModulesToBasis(loadedBasis);
 			this.upsertProject({
 				project_id: Number(data.project_id),
 				name: data.name,
-				description: data.description ?? undefined
+				description: data.description ?? undefined,
+				poro_sat_basis: loadedBasis
 			});
 			this.selectedWellNames = sortedAvailableWells.map((w) => w.name);
+			const savedSecWells = loadSavedSectionWells(pidStr);
+			const initialSecWells = resolveInitialSectionWells(
+				sortedAvailableWells,
+				savedSecWells,
+				DEFAULT_SECTION_WELL_CAP
+			);
+			this.sectionDisplayWells = initialSecWells;
+			this.sectionHasUserSelection = Boolean(
+				savedSecWells &&
+					savedSecWells.some((name) => sortedAvailableWells.some((w) => w.name === name))
+			);
 
 			const availableWells = sortedAvailableWells;
 			const hasCore = availableWells.some((w) => this.wellHasCorePhiK(w));
@@ -3879,8 +6010,10 @@ class ProjectDataState {
 			this.permTransformVshCurve = 'auto';
 			this.permTransformConstrainPhysical = true;
 			this.permTransformManualEdits = false;
-			// Saved multi-well parameters (applied on exact zone match) override these defaults
+			// Saved multi-well parameters (applied on exact zone match) override these defaults,
+			// then strict SSOT basis is re-enforced so legacy per-module snapshots cannot drift.
 			await this.loadProjectModuleParams(pidStr);
+			this.syncAllModulesToBasis(loadedBasis);
 			let targetWell =
 				preferredWell && availableWells.some((w) => w.name === preferredWell)
 					? preferredWell
@@ -3910,6 +6043,9 @@ class ProjectDataState {
 	async selectWell(wellName: string) {
 		if (!workbench.projectId || !wellName) return;
 		workbench.wellId = wellName;
+		if (workbench.expandedSectionWell) {
+			workbench.expandedSectionWell = wellName;
+		}
 		await wellData.loadWellBundle(workbench.projectId, wellName);
 	}
 
@@ -3922,55 +6058,76 @@ class ProjectDataState {
 		await this.selectWell(list[nextIdx].name);
 	}
 
-	async createProject(name: string, description: string = '') {
+	async createProject(
+		name: string,
+		description: string = '',
+		poroSatBasis: SatBasis = 'total'
+	) {
+		const normBasis = normalizeSatBasis(poroSatBasis);
 		const { data, error } = await api.POST('/quick_pp/database/projects', {
-			body: { name: name.trim(), description }
+			body: { name: name.trim(), description, poro_sat_basis: normBasis } as any
 		});
 		if (error || !data) {
 			throw new Error(String((error as any)?.detail ?? 'Failed to create project'));
 		}
+		const savedBasis = normalizeSatBasis((data as any).poro_sat_basis ?? normBasis);
 		this.upsertProject({
 			project_id: Number(data.project_id),
 			name: data.name || name.trim(),
-			description
+			description,
+			poro_sat_basis: savedBasis
 		});
 		await this.loadProjects();
 		this.upsertProject({
 			project_id: Number(data.project_id),
 			name: data.name || name.trim(),
-			description
+			description,
+			poro_sat_basis: savedBasis
 		});
 		await this.selectProject(data.project_id);
 		return data;
 	}
 
-	async renameProject(projectId: string | number, name: string, description?: string) {
+	async renameProject(
+		projectId: string | number,
+		name: string,
+		description?: string,
+		poroSatBasis?: SatBasis
+	) {
 		const trimmed = name.trim();
 		if (!trimmed) throw new Error('Project name is required');
 		const payload: Record<string, any> = { name: trimmed };
 		if (description !== undefined) payload.description = description;
-		const res = await patchJson<{ project_id: number; name: string; description?: string }>(
-			`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}`,
-			payload
-		);
+		if (poroSatBasis !== undefined) payload.poro_sat_basis = normalizeSatBasis(poroSatBasis);
+		const res = await patchJson<{
+			project_id: number;
+			name: string;
+			description?: string;
+			poro_sat_basis?: SatBasis;
+		}>(`/quick_pp/database/projects/${encodeURIComponent(String(projectId))}`, payload);
+		const resolvedBasis = normalizeSatBasis(res.poro_sat_basis ?? poroSatBasis ?? this.poroSatBasis);
 		this.upsertProject({
 			project_id: Number(res.project_id ?? projectId),
 			name: res.name || trimmed,
-			description: res.description ?? description
+			description: res.description ?? description,
+			poro_sat_basis: resolvedBasis
 		});
 		await this.loadProjects();
 		this.upsertProject({
 			project_id: Number(res.project_id ?? projectId),
 			name: res.name || trimmed,
-			description: res.description ?? description
+			description: res.description ?? description,
+			poro_sat_basis: resolvedBasis
 		});
 		if (String(workbench.projectId) === String(projectId)) {
+			this.syncAllModulesToBasis(resolvedBasis);
 			if (this.summary) {
 				this.summary = {
 					...this.summary,
 					name: res.name,
-					description: res.description ?? this.summary.description
-				};
+					description: res.description ?? this.summary.description,
+					poro_sat_basis: resolvedBasis
+				} as any;
 			} else {
 				await this.selectProject(projectId, workbench.wellId);
 			}

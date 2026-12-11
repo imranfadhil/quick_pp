@@ -639,7 +639,9 @@ def survey_tvd_stations(md, inc, azim):
             1.0,
         )
         dl = np.arccos(cos_dl)
-        rf = np.where(dl > 1e-6, (2.0 / np.where(dl > 1e-6, dl, 1.0)) * np.tan(dl / 2.0), 1.0)
+        rf = np.where(
+            dl > 1e-6, (2.0 / np.where(dl > 1e-6, dl, 1.0)) * np.tan(dl / 2.0), 1.0
+        )
         dz = 0.5 * np.diff(mds_c) * (np.cos(i1) + np.cos(i2)) * rf
         tvd = np.concatenate([[0.0], np.cumsum(dz)])
 

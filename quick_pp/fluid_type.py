@@ -2,9 +2,10 @@
 
 This module provides petrophysical fluid typing and formation pressure analysis workflows:
 - Linear, Huber-IRLS, RANSAC, fixed-slope, and manual fluid gradient fitting (`FormationPressureAnalyzer`, `FluidGradientResult`)
-- Free-Fluid Level / Fluid Contact (`GOC`, `OWC`/`FWL`, `GWC`) intersection with Monte Carlo P10/P50/P90 uncertainty (`FluidContactResult`)
-- Excess pressure profile calculation relative to an aquifer baseline (`FormationPressureAnalyzer.compute_excess_pressure`)
+- Gradient intersections for the gas-oil contact (`GOC`) and free water level (`FWL`, from oil-water or gas-water lines) with Monte Carlo P10/P50/P90 uncertainty (`FluidContactResult`)
+- Excess pressure profile calculation relative to an aquifer baseline (`FormationPressureAnalyzer.calculate_excess_pressure`)
 - Unit-agnostic gradient/density conversion (`gradient_to_density`, `density_to_gradient`)
+- Depth-based hydrostatic pressure and mud-filtrate density (`hydrostatic_pressure`, `estimate_rho_mf_at_depth`)
 - Haworth (1985) mud-gas composition ratios (`gas_composition_analysis`) and physical fluid segregation (`fix_fluid_segregation`)
 """
 
@@ -215,7 +216,7 @@ def estimate_fluid_properties(
     d = np.exp(-(0.45 + 8.0 * (0.56 - 1.0 / t_pr) ** 2) * p_pr**1.2 / t_pr)
     z_factor = np.maximum(a * p_pr + b + c * d, 0.30)
     rho_g = 28.8 * gas_gravity * pressure_mpa / (z_factor * 8.31446 * (temp_c + 273.15))
-    rho_g_app = 1.335 * rho_g - 0.188
+    rho_g_app = np.maximum(1.335 * rho_g - 0.188, 0.0)
     w_h_g = (4.0 - gas_gravity) / (15.0 + 3.0 * gas_gravity)
     methane_hydrogen_factor = 9.0 * (4.0 - 0.554) / (15.0 + 3.0 * 0.554)
     # Normalize the stated stoichiometric relation to its methane HI/rho benchmark.
@@ -235,16 +236,12 @@ def estimate_fluid_properties(
         )
     bo = 0.972 + 0.00038 * bo_base**1.175
     rho_o_g = (rho_o0 + 0.0012 * gas_gravity * rs_eff) / bo
-    rho_o_p = (
+    rho_o = (
         rho_o_g
         + (0.00277 * pressure_mpa - 1.71e-7 * pressure_mpa**3) * (rho_o_g - 1.15) ** 2
         + 3.49e-4 * pressure_mpa
     )
-    if gor == 0:
-        rho_o = rho_o_p / (0.972 + 3.81e-4 * (temp_c + 17.78) ** 1.175)
-    else:
-        rho_o = rho_o_p
-    rho_o_app = 1.190 * rho_o - 0.188
+    rho_o_app = np.maximum(1.190 * rho_o - 0.188, 0.0)
     w_h_o = 0.15 + 0.20 * (0.9 - rho_o) ** 2
     hi_o = np.clip(9.0 * rho_o * w_h_o, 0.0, 1.05)
 
@@ -261,6 +258,86 @@ def estimate_fluid_properties(
         "HI_G": np.asarray(hi_g),
         "Z_FACTOR": np.asarray(z_factor),
     }
+
+
+def hydrostatic_pressure(
+    tvd: np.ndarray | float,
+    pres_grad: float = 10.2,
+    surf_pres: float = 0.1013,
+) -> np.ndarray | float:
+    """Formation pressure from a linear pressure gradient.
+
+    Args:
+        tvd: True vertical depth in meters.
+        pres_grad: Pressure gradient in MPa per kilometer. Defaults to 10.2
+            (about 1.04 g/cc brine). Use `density_to_gradient` for other fluids.
+        surf_pres: Absolute pressure at the reference depth in MPa. Defaults to 0.1013.
+
+    Returns:
+        Absolute pressure in MPa, with the same shape as ``tvd``.
+    """
+    if not (np.isfinite(pres_grad) and np.isfinite(surf_pres)):
+        raise ValueError("pres_grad and surf_pres must be finite.")
+    depth = np.asarray(tvd, dtype=float)
+    pressure = surf_pres + pres_grad * depth / 1000.0
+    return float(pressure) if pressure.ndim == 0 else pressure
+
+
+def estimate_rho_mf_at_depth(
+    tvd: np.ndarray | float,
+    mud_type: str = "WBM",
+    salinity_ppm: float | None = None,
+    rmf: float | None = None,
+    rmf_temp_c: float = 25.0,
+    obm_base_density: float = 0.82,
+    temp_grad: float = 30.0,
+    surf_temp: float = 25.0,
+    pres_grad: float = 10.2,
+    surf_pres: float = 0.1013,
+) -> np.ndarray | float:
+    """Downhole mud-filtrate density (g/cc) along a depth profile.
+
+    Temperature and pressure come from linear gradients. The filtrate density is:
+
+    * WBM: Batzle & Wang brine density. Salinity is ``salinity_ppm`` if given,
+      otherwise back-calculated from the surface ``rmf`` with `salinity_from_rmf`,
+      otherwise the fresh-mud default used by `estimate_continuous_rho_fluid`.
+    * OBM/SBM: `obm_filtrate_density` of the base oil.
+
+    Args:
+        tvd: True vertical depth in meters.
+        mud_type: ``'WBM'``, ``'OBM'`` or ``'SBM'``.
+        salinity_ppm: Filtrate NaCl salinity in ppm (WBM).
+        rmf: Filtrate resistivity in ohm.m measured at ``rmf_temp_c`` (WBM).
+        rmf_temp_c: Temperature of the ``rmf`` measurement in degrees Celsius.
+        obm_base_density: Surface base-oil density in g/cc (OBM/SBM).
+        temp_grad: Temperature gradient in degrees Celsius per kilometer.
+        surf_temp: Surface temperature in degrees Celsius.
+        pres_grad: Pressure gradient in MPa per kilometer.
+        surf_pres: Absolute surface pressure in MPa.
+
+    Returns:
+        Mud-filtrate density in g/cc, with the same shape as ``tvd``.
+    """
+    from quick_pp.porosity import DEFAULT_WBM_FRESH_SALINITY_PPM, salinity_from_rmf
+
+    mud = str(mud_type).upper()
+    if mud not in ("WBM", "OBM", "SBM"):
+        raise ValueError("mud_type must be 'WBM', 'OBM' or 'SBM'.")
+    depth = np.asarray(tvd, dtype=float)
+    temp_c = surf_temp + temp_grad * depth / 1000.0
+    pres_mpa = hydrostatic_pressure(depth, pres_grad, surf_pres)
+    if mud in ("OBM", "SBM"):
+        rho = obm_filtrate_density(temp_c, pres_mpa, obm_base_density)
+    else:
+        if salinity_ppm is not None:
+            sal = float(salinity_ppm)
+        elif rmf is not None and np.isfinite(rmf) and rmf > 0:
+            sal = salinity_from_rmf(rmf, rmf_temp_c)
+        else:
+            sal = float(DEFAULT_WBM_FRESH_SALINITY_PPM)
+        rho = brine_density(temp_c, pres_mpa, sal)
+    return float(rho) if rho.ndim == 0 else rho
 
 
 def fit_pressure_gradient(tvdss, formation_pressure):
@@ -809,6 +886,7 @@ def classify_fluid_types(
     vp_vs_oil_cutoff: float = 1.70,
     rho_ma: float = 2.65,
     rho_w: float = 1.05,
+    rho_fl: float = 1.0,
     allow_unconfirmed: bool = True,
     enforce_segregation: bool = True,
     sw_col: str = "SWT",
@@ -862,6 +940,8 @@ def classify_fluid_types(
         vp_vs_oil_cutoff (float): Vp/Vs ratio threshold for oil. Defaults to 1.70.
         rho_ma (float): Matrix density in g/cc for rho_hc computation. Defaults to 2.65.
         rho_w (float): Formation water density in g/cc. Defaults to 1.05.
+        rho_fl (float): Fluid-point density in g/cc for the neutron-density crossover,
+            Phi_D = (rho_ma - rhob) / (rho_ma - rho_fl). Defaults to 1.0.
         allow_unconfirmed (bool): Cater for unconfirmed fluid types in ambiguous transition buffers. Defaults to True.
         enforce_segregation (bool): Enforce gas above oil physically. Defaults to True.
         sw_col (str): Column name for water saturation. Defaults to 'SWT'.
@@ -1007,8 +1087,7 @@ def classify_fluid_types(
 
     if norm_method == "neutron_density":
         # Density porosity: Phi_D = (rho_ma - rhob) / (rho_ma - rho_fl)
-        rho_fl = 1.0
-        phid = (float(rho_ma) - rhob) / (float(rho_ma) - rho_fl)
+        phid = (float(rho_ma) - rhob) / (float(rho_ma) - float(rho_fl))
         delta_phi = phid - nphi
         valid_nd = is_hc & delta_phi.notna()
         is_gas = valid_nd & (delta_phi >= float(crossover_cutoff))
@@ -1233,11 +1312,14 @@ PRESSURE_TO_PA: Dict[str, float] = {"psi": 6894.757293168, "bar": 1.0e5, "kPa": 
 DEPTH_TO_M: Dict[str, float] = {"m": 1.0, "ft": 0.3048}
 _G = 9.80665  # m/s^2
 
-# Contact label for each (upper, lower) fluid pair
-CONTACT_PAIRS: Tuple[Tuple[str, str, str], ...] = (
-    ("GOC", "GAS", "OIL"),
-    ("OWC", "OIL", "WATER"),
-    ("GWC", "GAS", "WATER"),
+# Contact (contact_type, fluid_pair, upper_fluid, lower_fluid) for each gradient intersection.
+# Pressure-gradient intersections with water strictly locate the Free Water Level (FWL, Pc = 0),
+# NOT the log-visible OWC/GWC (which can sit well above FWL in poor rock quality due to capillary
+# entry pressure).
+CONTACT_PAIRS: Tuple[Tuple[str, str, str, str], ...] = (
+    ("GOC", "GAS_OIL", "GAS", "OIL"),
+    ("FWL", "OIL_WATER", "OIL", "WATER"),
+    ("FWL", "GAS_WATER", "GAS", "WATER"),
 )
 
 
@@ -1375,9 +1457,13 @@ class FluidGradientResult:
 
 @dataclass
 class FluidContactResult:
-    """Free-fluid level / contact from the intersection of two fluid gradient lines."""
+    """Free-fluid level / pressure contact from the intersection of two fluid gradient lines.
 
-    contact_type: str  # GOC | OWC | GWC
+    Note: Pressure-gradient intersections with WATER yield the Free Water Level (``FWL``, Pc = 0),
+    not necessarily the log-observed OWC or GWC.
+    """
+
+    contact_type: str  # GOC | FWL
     tvdss_p50: float  # Deterministic / median contact TVDSS
     tvdss_p10: float  # Shallow bound (10th percentile)
     tvdss_p90: float  # Deep bound (90th percentile)
@@ -1387,25 +1473,41 @@ class FluidContactResult:
     tvdss_deterministic: float = float("nan")
     std_tvdss: float = 0.0  # Delta-method standard deviation of contact depth
     n_valid_simulations: int = 0
+    fluid_pair: str = ""  # GAS_OIL | OIL_WATER | GAS_WATER
+    is_bracketed: bool = True
+    is_extrapolated: bool = False
+    extrapolation_distance: float = 0.0
+    station_gap: Optional[float] = None
+    water_above_fwl: Optional[float] = None
+    buoyancy_pressure_at_shallowest_water: Optional[float] = None
+    hc_below_fwl: Optional[float] = None
     warnings: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         """Serialize the fluid contact result into a JSON-safe dictionary.
 
         Returns:
-            Dict[str, Any]: Dictionary containing P10/P50/P90 contact TVDSS, contact pressure, and fluid densities.
+            Dict[str, Any]: Dictionary containing P10/P50/P90 contact TVDSS, contact pressure,
+                fluid pair, bracketing/extrapolation diagnostics, and fluid densities.
         """
 
         def _f(v: Any) -> Optional[float]:
+            if v is None:
+                return None
             try:
                 fv = float(v)
             except (TypeError, ValueError):
                 return None
             return fv if np.isfinite(fv) else None
 
+        pair = (
+            self.fluid_pair
+            or f"{self.upper_fluid.fluid_type}_{self.lower_fluid.fluid_type}"
+        )
         return {
             "contact_type": self.contact_type,
-            "label": "OWC / FWL" if self.contact_type == "OWC" else self.contact_type,
+            "fluid_pair": pair,
+            "label": self.contact_type,
             "tvdss_p10": _f(self.tvdss_p10),
             "tvdss_p50": _f(self.tvdss_p50),
             "tvdss_p90": _f(self.tvdss_p90),
@@ -1417,14 +1519,31 @@ class FluidContactResult:
             "upper_density_gcc": _f(self.upper_fluid.density_gcc),
             "lower_density_gcc": _f(self.lower_fluid.density_gcc),
             "n_valid_simulations": int(self.n_valid_simulations),
+            "is_bracketed": bool(self.is_bracketed),
+            "is_extrapolated": bool(self.is_extrapolated),
+            "extrapolation_distance": _f(self.extrapolation_distance),
+            "station_gap": _f(self.station_gap),
+            "water_above_fwl": _f(self.water_above_fwl),
+            "buoyancy_pressure_at_shallowest_water": _f(
+                self.buoyancy_pressure_at_shallowest_water
+            ),
+            "hc_below_fwl": _f(self.hc_below_fwl),
             "warnings": list(self.warnings),
         }
 
 
 def _linear_fit_stats(
-    z: np.ndarray, p: np.ndarray, w: Optional[np.ndarray] = None
+    z: np.ndarray,
+    p: np.ndarray,
+    w: Optional[np.ndarray] = None,
+    min_residual_var: float = 0.0,
 ) -> Tuple[float, float, np.ndarray, Optional[float]]:
-    """(Weighted) least-squares fit of p = m*z + c returning (m, c, cov, r2)."""
+    """(Weighted) least-squares fit of p = m*z + c returning (m, c, cov, r2).
+
+    When ``min_residual_var > 0`` (e.g. from gauge repeatability + depth uncertainty),
+    the residual variance is floored at ``min_residual_var`` so 2-point fits and
+    near-collinear fits propagate realistic measurement uncertainty instead of zero.
+    """
     n = len(z)
     if w is None:
         w = np.ones(n, dtype=float)
@@ -1434,10 +1553,14 @@ def _linear_fit_stats(
     beta = np.linalg.solve(XtWX, X.T @ W @ p)
     m, c = float(beta[0]), float(beta[1])
     resid = p - (m * z + c)
+    min_var = max(float(min_residual_var), 0.0)
     if n > 2:
         dof = max(float(np.sum(w)) - 2.0, 1.0)
-        s2 = float(np.sum(w * resid**2)) / dof
+        s2_emp = float(np.sum(w * resid**2)) / dof
+        s2 = max(s2_emp, min_var)
         cov = s2 * np.linalg.inv(XtWX)
+    elif min_var > 0.0:
+        cov = min_var * np.linalg.inv(XtWX)
     else:
         cov = np.zeros((2, 2), dtype=float)
     ss_tot = float(np.sum(w * (p - np.average(p, weights=w)) ** 2))
@@ -1446,18 +1569,24 @@ def _linear_fit_stats(
 
 
 def _huber_fit(
-    z: np.ndarray, p: np.ndarray, k: float = 1.345, max_iter: int = 50
+    z: np.ndarray,
+    p: np.ndarray,
+    k: float = 1.345,
+    max_iter: int = 50,
+    min_residual_var: float = 0.0,
 ) -> Tuple[float, float, np.ndarray, Optional[float]]:
     """Huber robust regression via iteratively re-weighted least squares (IRLS)."""
     w = np.ones(len(z), dtype=float)
-    m, c, cov, r2 = _linear_fit_stats(z, p, w)
+    m, c, cov, r2 = _linear_fit_stats(z, p, w, min_residual_var=min_residual_var)
     for _ in range(max_iter):
         resid = p - (m * z + c)
         mad = float(np.median(np.abs(resid - np.median(resid))))
         scale = mad / 0.6745 if mad > 1e-12 else 1e-12
         u = np.abs(resid) / scale
         w_new = np.where(u <= k, 1.0, k / np.maximum(u, 1e-12))
-        m_new, c_new, cov, r2 = _linear_fit_stats(z, p, w_new)
+        m_new, c_new, cov, r2 = _linear_fit_stats(
+            z, p, w_new, min_residual_var=min_residual_var
+        )
         converged = abs(m_new - m) < 1e-10 and abs(c_new - c) < 1e-8
         m, c, w = m_new, c_new, w_new
         if converged:
@@ -1525,6 +1654,8 @@ class FormationPressureAnalyzer:
         quality_col: str = "TEST_QUALITY",
         mobility_col: str = "MOBILITY",
         id_col: Optional[str] = None,
+        gauge_uncertainty: float = 0.0,
+        depth_uncertainty: float = 0.0,
     ):
         if pressure_unit not in PRESSURE_TO_PA:
             raise ValueError(f"Unsupported pressure unit '{pressure_unit}'")
@@ -1541,6 +1672,8 @@ class FormationPressureAnalyzer:
         self.quality_col = quality_col
         self.mobility_col = mobility_col
         self.id_col = id_col
+        self.gauge_uncertainty = max(float(gauge_uncertainty or 0.0), 0.0)
+        self.depth_uncertainty = max(float(depth_uncertainty or 0.0), 0.0)
 
         self.df = df.copy()
         self.df[tvdss_col] = pd.to_numeric(self.df[tvdss_col], errors="coerce")
@@ -1714,12 +1847,39 @@ class FormationPressureAnalyzer:
                 df.loc[idxs[sc], self.quality_col] = "SUPERCHARGED"
         return df
 
+    def _measurement_var(
+        self,
+        slope: float,
+        gauge_uncertainty: Optional[float] = None,
+        depth_uncertainty: Optional[float] = None,
+    ) -> float:
+        """Combined pressure measurement variance sigma_P^2 + (m * sigma_z)^2."""
+        sig_p = max(
+            float(
+                self.gauge_uncertainty
+                if gauge_uncertainty is None
+                else gauge_uncertainty
+            ),
+            0.0,
+        )
+        sig_z = max(
+            float(
+                self.depth_uncertainty
+                if depth_uncertainty is None
+                else depth_uncertainty
+            ),
+            0.0,
+        )
+        return sig_p**2 + (float(slope) * sig_z) ** 2
+
     # ------------------------------------------------------------ gradient fits
     def fit_gradient(
         self,
         fluid_type: FluidPhase,
         method: Literal["ols", "huber", "ransac"] = "ols",
         fixed_gradient: Optional[float] = None,
+        gauge_uncertainty: Optional[float] = None,
+        depth_uncertainty: Optional[float] = None,
     ) -> FluidGradientResult:
         """Fit P = m * TVDSS + c for one phase using only VALID points of that phase.
 
@@ -1736,31 +1896,49 @@ class FormationPressureAnalyzer:
         if n == 0:
             raise ValueError(f"No VALID {fluid_type} points to fit")
 
+        fit_warnings: List[str] = []
         if fixed_gradient is not None:
             m = float(fixed_gradient)
             cs = p - m * z
             c = float(np.mean(cs))
-            var_c = float(np.var(cs, ddof=1) / n) if n > 1 else 0.0
+            meas_var = self._measurement_var(m, gauge_uncertainty, depth_uncertainty)
+            var_c_emp = float(np.var(cs, ddof=1) / n) if n > 1 else 0.0
+            var_c = max(var_c_emp, meas_var / n)
             cov = np.array([[0.0, 0.0], [0.0, var_c]])
             r2 = None
             used_method = "fixed_gradient"
+            if n == 1 and var_c <= 0.0:
+                fit_warnings.append(
+                    f"{fluid_type}: single-point fixed gradient with zero gauge uncertainty — contact uncertainty is understated"
+                )
         else:
             if n < 2 or np.ptp(z) < 1e-6:
                 raise ValueError(
                     f"{fluid_type} needs >= 2 VALID points at distinct depths (or a fixed gradient)"
                 )
+            # Preliminary slope for depth-error projection
+            m_init, _, _, _ = _linear_fit_stats(z, p)
+            meas_var = self._measurement_var(
+                m_init, gauge_uncertainty, depth_uncertainty
+            )
             used_method = method
             if method == "huber" and n >= 3:
-                m, c, cov, r2 = _huber_fit(z, p)
+                m, c, cov, r2 = _huber_fit(z, p, min_residual_var=meas_var)
             elif method == "ransac" and n >= 4:
                 inl = _ransac_inliers(z, p)
-                m, c, cov, r2 = _linear_fit_stats(z[inl], p[inl])
+                m, c, cov, r2 = _linear_fit_stats(
+                    z[inl], p[inl], min_residual_var=meas_var
+                )
                 ids = [i for i, keep in zip(ids, inl, strict=False) if keep]
                 n = int(inl.sum())
             else:
-                m, c, cov, r2 = _linear_fit_stats(z, p)
+                m, c, cov, r2 = _linear_fit_stats(z, p, min_residual_var=meas_var)
                 used_method = (
                     "ols" if method == "ols" else f"ols ({method} needs more points)"
+                )
+            if n == 2 and meas_var <= 0.0:
+                fit_warnings.append(
+                    f"{fluid_type}: 2-point fit with zero gauge uncertainty — set gauge uncertainty for realistic P10–P90 spread"
                 )
 
         density = self.to_density(m)
@@ -1779,7 +1957,7 @@ class FormationPressureAnalyzer:
             pressure_unit=self.pressure_unit,
             depth_unit=self.depth_unit,
             point_ids=ids,
-            warnings=self._density_warnings(fluid_type, density),
+            warnings=self._density_warnings(fluid_type, density) + fit_warnings,
         )
         self.gradients[fluid_type] = res
         return res
@@ -1792,6 +1970,8 @@ class FormationPressureAnalyzer:
         anchor_pressure: float,
         std_err_gradient: float = 0.0,
         std_err_intercept: float = 0.0,
+        gauge_uncertainty: Optional[float] = None,
+        depth_uncertainty: Optional[float] = None,
     ) -> FluidGradientResult:
         """Define a synthetic / regional fluid line from one anchor point and a known gradient."""
         fluid_type = _norm_fluid(fluid_type)
@@ -1801,7 +1981,10 @@ class FormationPressureAnalyzer:
         z0, p0 = float(anchor_tvdss), float(anchor_pressure)
         c = p0 - m * z0
         var_m = float(std_err_gradient) ** 2
-        var_c = var_m * z0**2 + float(std_err_intercept) ** 2
+        anchor_var = float(std_err_intercept) ** 2
+        if anchor_var <= 0.0:
+            anchor_var = self._measurement_var(m, gauge_uncertainty, depth_uncertainty)
+        var_c = var_m * z0**2 + anchor_var
         cov = np.array([[var_m, -z0 * var_m], [-z0 * var_m, var_c]])
         density = self.to_density(m)
         res = FluidGradientResult(
@@ -1828,6 +2011,8 @@ class FormationPressureAnalyzer:
         method: Literal["ols", "huber", "ransac"] = "ols",
         overrides: Optional[Dict[str, Dict[str, Any]]] = None,
         allowed_fluids: Optional[Sequence[str]] = None,
+        gauge_uncertainty: Optional[float] = None,
+        depth_uncertainty: Optional[float] = None,
     ) -> Dict[str, FluidGradientResult]:
         """Fit every phase that has data, applying per-phase overrides.
 
@@ -1857,12 +2042,16 @@ class FormationPressureAnalyzer:
                         float(ov["anchor_tvdss"]),
                         float(ov["anchor_pressure"]),
                         std_err_gradient=float(ov.get("std_err_gradient") or 0.0),
+                        gauge_uncertainty=gauge_uncertainty,
+                        depth_uncertainty=depth_uncertainty,
                     )
                 elif self.valid_mask(fl).any():
                     self.fit_gradient(
                         fl,  # type: ignore[arg-type]
                         method=method,
                         fixed_gradient=float(grad) if grad is not None else None,
+                        gauge_uncertainty=gauge_uncertainty,
+                        depth_uncertainty=depth_uncertainty,
                     )
             except ValueError as exc:
                 self.warnings.append(str(exc))
@@ -1886,30 +2075,55 @@ class FormationPressureAnalyzer:
         z = (upper.intercept - lower.intercept) / dm
         return float(z), float(upper.gradient * z + upper.intercept)
 
+    @staticmethod
+    def _sample_params_antithetic(
+        rng: np.random.Generator,
+        mean: Sequence[float],
+        cov: np.ndarray,
+        n_simulations: int,
+    ) -> np.ndarray:
+        """Antithetic bivariate normal draws for low-variance P10/P50/P90 contact estimation."""
+        mean_arr = np.asarray(mean, dtype=float)
+        cov_arr = np.asarray(cov, dtype=float)
+        if not np.any(cov_arr):
+            return np.broadcast_to(mean_arr, (n_simulations, 2)).copy()
+        sym = 0.5 * (cov_arr + cov_arr.T)
+        eigvals, eigvecs = np.linalg.eigh(sym)
+        eigvals = np.maximum(eigvals, 0.0)
+        transform = eigvecs @ np.diag(np.sqrt(eigvals))
+        half = (n_simulations + 1) // 2
+        z_half = rng.standard_normal((half, 2))
+        z = np.vstack([z_half, -z_half])[:n_simulations]
+        return mean_arr + z @ transform.T
+
     def estimate_contacts(
         self,
         n_simulations: int = 2000,
         random_state: int = 42,
         allowed_fluids: Optional[Sequence[str]] = None,
     ) -> Dict[str, FluidContactResult]:
-        """GOC (gas-oil), OWC / FWL (oil-water) or GWC (gas-water; only without oil) with
-        P10 / P50 / P90 depth uncertainty from Monte Carlo sampling of the fit covariances."""
+        """Estimate GOC (gas-oil) and FWL (oil-water or gas-water; Pc = 0) with P10/P50/P90
+        depth uncertainty from Monte Carlo sampling of the fit covariances.
+
+        Note: Intersections with the WATER gradient yield ``FWL`` (Free Water Level), not
+        necessarily the log-observed OWC or GWC.
+        """
         self.contacts = {}
         rng = np.random.default_rng(random_state)
         allowed_set = (
             {f.upper() for f in allowed_fluids} if allowed_fluids else set(FLUID_PHASES)
         )
         have = set(self.gradients.keys()) & allowed_set
-        for label, up_fl, lo_fl in CONTACT_PAIRS:
+        for c_type, pair, up_fl, lo_fl in CONTACT_PAIRS:
             if up_fl not in have or lo_fl not in have:
                 continue
-            if label == "GWC" and "OIL" in have:
+            if pair == "GAS_WATER" and "OIL" in have:
                 continue
             up, lo = self.gradients[up_fl], self.gradients[lo_fl]
             try:
                 z_det, p_det = self.solve_contact(up, lo)
             except InvalidFluidGradientError as exc:
-                self.warnings.append(f"{label}: {exc}")
+                self.warnings.append(f"{c_type} ({pair}): {exc}")
                 continue
 
             # Delta-method standard deviation of z = (c1 - c2) / (m2 - m1)
@@ -1925,17 +2139,11 @@ class FormationPressureAnalyzer:
             p10 = p50 = p90 = z_det
             n_ok = 0
             if n_simulations > 0 and (np.any(up.cov_matrix) or np.any(lo.cov_matrix)):
-                th1 = rng.multivariate_normal(
-                    [up.gradient, up.intercept],
-                    up.cov_matrix,
-                    size=int(n_simulations),
-                    check_valid="ignore",
+                th1 = self._sample_params_antithetic(
+                    rng, [up.gradient, up.intercept], up.cov_matrix, int(n_simulations)
                 )
-                th2 = rng.multivariate_normal(
-                    [lo.gradient, lo.intercept],
-                    lo.cov_matrix,
-                    size=int(n_simulations),
-                    check_valid="ignore",
+                th2 = self._sample_params_antithetic(
+                    rng, [lo.gradient, lo.intercept], lo.cov_matrix, int(n_simulations)
                 )
                 dms = th2[:, 0] - th1[:, 0]
                 ok = dms > 1e-9
@@ -1944,13 +2152,74 @@ class FormationPressureAnalyzer:
                 n_ok = int(len(zs))
                 if n_ok >= 10:
                     p10, p50, p90 = (float(v) for v in np.percentile(zs, [10, 50, 90]))
+
             warnings: List[str] = []
             if n_simulations > 0 and 0 < n_ok < 0.9 * n_simulations:
                 warnings.append(
                     f"{n_simulations - n_ok} of {n_simulations} simulations had non-intersecting / inverted gradients"
                 )
-            self.contacts[label] = FluidContactResult(
-                contact_type=label,
+
+            # Bracketed vs extrapolated geometry diagnostics
+            _u_min, u_max = float(up.tvdss_range[0]), float(up.tvdss_range[1])
+            l_min, _l_max = float(lo.tvdss_range[0]), float(lo.tvdss_range[1])
+            tol = 1e-3
+            station_gap: Optional[float] = None
+            water_above_fwl: Optional[float] = None
+            buoyancy_at_wut: Optional[float] = None
+            hc_below_fwl: Optional[float] = None
+
+            if up.n_points > 0 and lo.n_points > 0:
+                station_gap = float(l_min - u_max)
+                is_bracketed = bool((u_max - tol) <= z_det <= (l_min + tol))
+                is_extrapolated = not is_bracketed
+                extrapolation_distance = (
+                    0.0
+                    if is_bracketed
+                    else float(max(u_max - z_det, z_det - l_min, 0.0))
+                )
+                if c_type == "FWL":
+                    if l_min < z_det - tol:
+                        water_above_fwl = float(z_det - l_min)
+                        buoyancy_at_wut = float(dm * water_above_fwl)
+                        warnings.append(
+                            f"WATER station(s) observed {water_above_fwl:.1f} {self.depth_unit} above FWL "
+                            f"(shallowest {l_min:.1f} vs FWL {z_det:.1f} {self.depth_unit}; "
+                            f"~{buoyancy_at_wut:.1f} {self.pressure_unit} buoyancy) — "
+                            f"consistent with high capillary entry pressure in poor sand (OWC > FWL) or separate compartment"
+                        )
+                    if u_max > z_det + tol:
+                        hc_below_fwl = float(u_max - z_det)
+                        warnings.append(
+                            f"{up_fl} station(s) observed {hc_below_fwl:.1f} {self.depth_unit} below FWL "
+                            f"(deepest {u_max:.1f} vs FWL {z_det:.1f} {self.depth_unit}) — "
+                            f"check supercharging, compartmentalization, tilted FWL, or TVD datum"
+                        )
+            else:
+                # At least one gradient is a manual/anchored line with 0 measured points
+                is_bracketed = False
+                is_extrapolated = True
+                dists: List[float] = []
+                if up.n_points > 0:
+                    dists.append(abs(z_det - u_max))
+                if lo.n_points > 0:
+                    dists.append(abs(l_min - z_det))
+                extrapolation_distance = float(max(dists)) if dists else 0.0
+                if c_type == "FWL":
+                    if lo.n_points > 0 and l_min < z_det - tol:
+                        water_above_fwl = float(z_det - l_min)
+                        buoyancy_at_wut = float(dm * water_above_fwl)
+                        warnings.append(
+                            f"WATER station(s) observed {water_above_fwl:.1f} {self.depth_unit} above FWL "
+                            f"(~{buoyancy_at_wut:.1f} {self.pressure_unit} buoyancy)"
+                        )
+                    if up.n_points > 0 and u_max > z_det + tol:
+                        hc_below_fwl = float(u_max - z_det)
+                        warnings.append(
+                            f"{up_fl} station(s) observed {hc_below_fwl:.1f} {self.depth_unit} below FWL"
+                        )
+
+            self.contacts[c_type] = FluidContactResult(
+                contact_type=c_type,
                 tvdss_p50=p50,
                 tvdss_p10=p10,
                 tvdss_p90=p90,
@@ -1960,15 +2229,35 @@ class FormationPressureAnalyzer:
                 tvdss_deterministic=z_det,
                 std_tvdss=std_z,
                 n_valid_simulations=n_ok,
+                fluid_pair=pair,
+                is_bracketed=is_bracketed,
+                is_extrapolated=is_extrapolated,
+                extrapolation_distance=extrapolation_distance,
+                station_gap=station_gap,
+                water_above_fwl=water_above_fwl,
+                buoyancy_pressure_at_shallowest_water=buoyancy_at_wut,
+                hc_below_fwl=hc_below_fwl,
                 warnings=warnings,
             )
 
-        if "GOC" in self.contacts and "OWC" in self.contacts:
-            if self.contacts["GOC"].tvdss_p50 > self.contacts["OWC"].tvdss_p50:
+        if "GOC" in self.contacts and "FWL" in self.contacts:
+            if self.contacts["GOC"].tvdss_p50 > self.contacts["FWL"].tvdss_p50:
                 self.warnings.append(
-                    "GOC is deeper than OWC: check fluid assignments / compartments"
+                    "GOC is deeper than FWL: check fluid assignments / compartments"
                 )
         return self.contacts
+
+    def calculate_fit_residuals(self) -> pd.Series:
+        """Per-point pressure residual P_measured - P_fitted(TVDSS) for points whose phase has a fit."""
+        out = pd.Series(np.nan, index=self.df.index, dtype=float)
+        z = self.df[self.tvdss_col]
+        p = self.df[self.pressure_col]
+        fl_col = self.df[self.fluid_col]
+        for fl, g in self.gradients.items():
+            m = (fl_col == fl) & z.notna() & p.notna()
+            if m.any():
+                out.loc[m] = p.loc[m] - g.pressure_at(z.loc[m])
+        return out
 
     # ---------------------------------------------------------- excess pressure
     def reference_line(
