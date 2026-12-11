@@ -7613,6 +7613,35 @@ def build_report_context(
         "shell_lucia": "Shell / Lucia (1983) Carbonate [a=1]",
     }
 
+    swb_mode_key = str(merged_configs.get("sw_swb_mode") or "phie_phit").lower()
+    rwb_mode_key = str(merged_configs.get("sw_rwb_mode") or "shale").lower()
+    swb_mode_labels = {
+        "phie_phit": "Depth-varying (1 − PHIE / PHIT)",
+        "vsh_phish": "Depth-varying (VCLAY · PHIT_SH / PHIT)",
+        "constant": "Constant Override",
+    }
+    rwb_mode_labels = {
+        "shale": "Shale-Calibrated (PHIT_SH^m · Rsh / a)",
+        "clavier_temp": "Clavier Temperature-Shifted Rwb(T)",
+        "constant": "Constant Override",
+    }
+    swb_curve_s = (
+        pd.to_numeric(tz_env_df["SWB"], errors="coerce").dropna()
+        if not tz_env_df.empty and "SWB" in tz_env_df.columns
+        else pd.Series(dtype=float)
+    )
+    rwb_curve_s = (
+        pd.to_numeric(tz_env_df["RWB"], errors="coerce").dropna()
+        if not tz_env_df.empty and "RWB" in tz_env_df.columns
+        else pd.Series(dtype=float)
+    )
+
+    def _opt_pct(series: pd.Series, q: float, cfg_key: str, digits: int):
+        if not series.empty:
+            return round(float(series.quantile(q)), digits)
+        v = merged_configs.get(cfg_key)
+        return round(float(v), digits) if isinstance(v, (int, float)) else None
+
     sw_params = {
         "model_key": raw_sw_key,
         "model_name": sw_model_display,
@@ -7655,8 +7684,18 @@ def build_report_context(
             merged_configs.get("fluid_typing_method") or "neutron_density"
         ),
         "rsh": round(_safe_float(merged_configs.get("sw_rsh"), 2.0), 3),
+        "swb_mode": swb_mode_key,
+        "swb_mode_label": swb_mode_labels.get(swb_mode_key, swb_mode_key),
+        "rwb_mode": rwb_mode_key,
+        "rwb_mode_label": rwb_mode_labels.get(rwb_mode_key, rwb_mode_key),
         "swb": round(_safe_float(merged_configs.get("sw_swb"), 0.2), 3),
-        "rwb": round(_safe_float(merged_configs.get("sw_rwb"), 0.1), 3),
+        "rwb": round(_safe_float(merged_configs.get("sw_rwb"), 0.1), 4),
+        "swb_p10": _opt_pct(swb_curve_s, 0.10, "sw_swb_p10", 2),
+        "swb_p50": _opt_pct(swb_curve_s, 0.50, "sw_swb_p50", 2),
+        "swb_p90": _opt_pct(swb_curve_s, 0.90, "sw_swb_p90", 2),
+        "rwb_p10": _opt_pct(rwb_curve_s, 0.10, "sw_rwb_p10", 3),
+        "rwb_p50": _opt_pct(rwb_curve_s, 0.50, "sw_rwb_p50", 3),
+        "rwb_p90": _opt_pct(rwb_curve_s, 0.90, "sw_rwb_p90", 3),
     }
 
     # Mud-Gas Chromatograph / Haworth & Pixler Fluid Typing Summary (Section 6.4)

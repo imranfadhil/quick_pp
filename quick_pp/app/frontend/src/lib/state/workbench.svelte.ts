@@ -375,7 +375,9 @@ export interface SaturationModelParams {
 	bqvAppliedRefDepth: number | null;
 	bqvAppliedRhoClay: number | null;
 	rsh: number;
+	swbMode: 'phie_phit' | 'vsh_phish' | 'constant';
 	swb: number;
+	rwbMode: 'shale' | 'clavier_temp' | 'constant';
 	rwb: number;
 	fluidTypingMethod: FluidTypingMethod;
 	gasCrossoverCutoff: number;
@@ -395,7 +397,7 @@ export interface SaturationModelParams {
 	waterLegSelectedZone: string | null;
 	waterLegTopDepth: number | null;
 	waterLegBottomDepth: number | null;
-	waterLegMethod: 'archie' | 'indonesian';
+	waterLegMethod: 'archie' | 'indonesian' | 'dual_water';
 	waterLegVshCutoff: number;
 	waterLegCalibratedM: number | null;
 	waterLegFitSlope: number | null;
@@ -1549,7 +1551,9 @@ class WorkbenchState {
 		bqvAppliedRefDepth: null,
 		bqvAppliedRhoClay: null,
 		rsh: 2.0,
+		swbMode: 'phie_phit',
 		swb: 0.2,
+		rwbMode: 'shale',
 		rwb: 0.1,
 		fwl: 0,
 		fluidTypingMethod: 'neutron_density',

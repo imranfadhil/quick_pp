@@ -77,8 +77,15 @@ export function getRwAtDepth(
 	return estimateTempAndRw(depthM, sp).rw;
 }
 
+export interface DualWaterCalibrationCurves {
+	phie?: number[];
+	phitSh?: number[];
+	swb?: number[];
+	rwb?: number[];
+}
+
 /**
- * Reactively inverts cementation factor m in the 100% water-bearing leg
+ * Reactively inverts cementation factor m (or m0 for Dual Water) in the 100% water-bearing leg
  * and fits a linear trend m = slope * phi + intercept.
  */
 export function calculateWaterLegCalibration(
@@ -91,7 +98,8 @@ export function calculateWaterLegCalibration(
 	depthUnit: DepthUnit,
 	sp: SaturationModelParams,
 	resolveZoneAtDepth?: (d: number) => string,
-	flags?: ResolvedSampleFlags
+	flags?: ResolvedSampleFlags,
+	dualWaterCurves?: DualWaterCalibrationCurves
 ): WaterLegCalibrationResult {
 	const emptyFlagged = (): WaterLegFlaggedPoints => ({
 		xs: [],
@@ -188,6 +196,54 @@ export function calculateWaterLegCalibration(
 			const diff = 1.0 / Math.sqrt(rt) - shTerm;
 			if (diff > 0) {
 				mVal = (2.0 / Math.log(phi)) * Math.log(Math.sqrt(aFactor * rw) * diff);
+			}
+		} else if (sp.waterLegMethod === 'dual_water') {
+			// Dual Water intrinsic m0 inversion at Swt = 1:
+			// 1 / Rt = (phi^m0 / a) * [(1 - Swb)/Rw + Swb/Rwb]
+			const swbMode = sp.swbMode ?? 'phie_phit';
+			const rwbMode = sp.rwbMode ?? 'shale';
+			let swbVal: number | null = null;
+			const savedSwb = dualWaterCurves?.swb?.[idx];
+			if (swbMode === 'constant') {
+				swbVal = Math.max(0, Math.min(1, sp.swb ?? 0.2));
+			} else if (Number.isFinite(savedSwb)) {
+				swbVal = Math.max(0, Math.min(1, savedSwb!));
+			} else if (swbMode === 'vsh_phish') {
+				const phish = dualWaterCurves?.phitSh?.[idx];
+				const psh = Number.isFinite(phish) && phish! > 0 ? phish! : 0.15;
+				swbVal = Math.max(0, Math.min(1, (vsh * psh) / phi));
+			} else {
+				const pe = dualWaterCurves?.phie?.[idx];
+				if (Number.isFinite(pe) && pe! >= 0) {
+					swbVal = Math.max(0, Math.min(1, 1 - pe! / phi));
+				} else {
+					const phish = dualWaterCurves?.phitSh?.[idx];
+					const psh = Number.isFinite(phish) && phish! > 0 ? phish! : 0.15;
+					swbVal = Math.max(0, Math.min(1, (vsh * psh) / phi));
+				}
+			}
+
+			let rwbVal: number;
+			const savedRwb = dualWaterCurves?.rwb?.[idx];
+			if (rwbMode === 'constant') {
+				rwbVal = Math.max(1e-4, sp.rwb ?? 0.1);
+			} else if (Number.isFinite(savedRwb) && savedRwb! > 0) {
+				rwbVal = savedRwb!;
+			} else if (rwbMode === 'clavier_temp') {
+				const { tempC } = estimateTempAndRw(d, sp);
+				rwbVal = Math.max(1e-4, (0.146 * (25.0 + 21.5)) / (tempC + 21.5));
+			} else {
+				const phish = dualWaterCurves?.phitSh?.[idx];
+				const psh = Number.isFinite(phish) && phish! > 1e-3 ? phish! : 0.15;
+				const mRef = Number.isFinite(sp.m) && sp.m > 0.1 ? sp.m : 2.0;
+				rwbVal = Math.max(1e-4, (Math.pow(psh, mRef) * rsh) / aFactor);
+			}
+
+			if (swbVal !== null && Number.isFinite(rwbVal) && rwbVal > 0) {
+				const cwEff = (1 - swbVal) / rw + swbVal / rwbVal;
+				if (cwEff > 0) {
+					mVal = Math.log(aFactor / (rt * cwEff)) / Math.log(phi);
+				}
 			}
 		} else {
 			// Archie clean water sand

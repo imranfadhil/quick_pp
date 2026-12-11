@@ -36,9 +36,11 @@ from quick_pp.porosity import (
 )
 from quick_pp.saturation import (
     archie_saturation,
+    dual_water_saturation,
     estimate_b_waxman_smits,
     estimate_qv,
     estimate_rw_temperature_salinity,
+    estimate_rwb,
     estimate_temperature_gradient,
     swe_from_swt,
 )
@@ -436,8 +438,8 @@ def run_log_uncertainty(
             equivalents), and optionally `GR`, `DEPTH`, `TVD`/`TVDSS`, `PHIT`, `VCLAY`.
         model (str, optional): Lithology model to propagate: `'ssc'` (`SandSiltClay`) or
             `'carbonate'` / `'carb'` (`Carbonate`). Defaults to `'ssc'`.
-        saturation_method (str, optional): Saturation equation: `'waxman_smits'` or `'archie'`.
-            Defaults to `'waxman_smits'`.
+        saturation_method (str, optional): Saturation equation: `'waxman_smits'`, `'archie'`,
+            or `'dual_water'`. Defaults to `'waxman_smits'`.
         n_samples (int, optional): Number of Latin Hypercube realizations. Defaults to 100.
         param_bounds (dict, optional): Parameter uncertainty bounds for any subset of
             `('a', 'm', 'n', 'rw', 'rho_ma', 'rho_sh')`. Unspecified parameters use
@@ -668,6 +670,40 @@ def run_log_uncertainty(
         if sat_key == "archie":
             sw_i = archie_saturation(
                 rt=rt, rw=rw_profile, phit=phit_i, a=a_i, m=m_i, n=n_i
+            )
+            invalid_mask = ~(
+                (rt > 0) & np.isfinite(rt) & (phit_i > 1e-3) & np.isfinite(phit_i)
+            )
+            sw_i = np.where(invalid_mask, 1.0, np.clip(sw_i, 0.0, 1.0))
+        elif sat_key == "dual_water":
+            swb_i = np.clip(1.0 - phie_i / np.maximum(phit_i, 1e-4), 0.0, 1.0)
+            if "rwb" in lhs_df.columns:
+                rwb_i = np.full(n_rows, max(float(row_p["rwb"]), 1e-4), dtype=float)
+            elif "rsh" in lhs_df.columns:
+                rwb_i = np.asarray(
+                    estimate_rwb(
+                        method="shale",
+                        phit_sh=phit_sh_i,
+                        rsh=max(float(row_p["rsh"]), 1e-4),
+                        a=a_i,
+                        m=m_i,
+                    ),
+                    dtype=float,
+                )
+            else:
+                rwb_i = np.asarray(
+                    estimate_rwb(method="clavier_temp", temp_c=temp_arr),
+                    dtype=float,
+                )
+            sw_i = dual_water_saturation(
+                rt=rt,
+                rw=rw_profile,
+                phit=phit_i,
+                a=a_i,
+                m=m_i,
+                n=n_i,
+                swb=swb_i,
+                rwb=rwb_i,
             )
             invalid_mask = ~(
                 (rt > 0) & np.isfinite(rt) & (phit_i > 1e-3) & np.isfinite(phit_i)

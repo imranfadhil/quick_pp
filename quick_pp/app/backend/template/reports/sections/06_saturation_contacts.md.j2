@@ -16,8 +16,11 @@ $$\text{Clean-Sand Baseline (Archie Reference): } S_w = \left(\frac{a \cdot R_w}
 {% elif sw_params.model_key == 'dual_water' %}
 $$\frac{1}{R_t} = \frac{\phi_t^m}{a} \left( S_{wt}^n \frac{1}{R_{wf}} + S_{wb} \left( \frac{1}{R_{wb}} - \frac{1}{R_{wf}} \right) S_{wt}^{n-1} \right) \quad \text{(Active Dual-Water Model)}$$
 $$\text{Clean-Sand Baseline (Archie Reference): } S_w = \left(\frac{a \cdot R_w}{\phi_t^m \cdot R_t}\right)^{1/n}$$
-{% elif sw_params.model_key in ('simandoux', 'indonesian') %}
-$$\frac{1}{R_t} = \frac{\phi_e^m \cdot S_w^n}{a \cdot R_w (1 - V_{sh})} + \frac{V_{sh} \cdot S_w}{R_{sh}} \quad \text{(Active Shaly-Sand Model)}$$
+{% elif sw_params.model_key == 'simandoux' %}
+$$\frac{1}{R_t} = \frac{\phi_e^m \cdot S_{we}^2}{a \cdot R_w} + \frac{V_{sh} \cdot S_{we}}{R_{sh}} \quad \text{(Active Simandoux Shaly-Sand Model)}$$
+$$\text{Clean-Sand Baseline (Archie Reference): } S_w = \left(\frac{a \cdot R_w}{\phi_t^m \cdot R_t}\right)^{1/n}$$
+{% elif sw_params.model_key == 'indonesian' %}
+$$\frac{1}{\sqrt{R_t}} = \left(\frac{V_{sh}^{1 - 0.5 V_{sh}}}{\sqrt{R_{sh}}} + \sqrt{\frac{\phi_e^m}{a \cdot R_w}}\right) S_{we}^{n/2} \quad \text{(Active Indonesian / Poupon–Leveaux Model)}$$
 $$\text{Clean-Sand Baseline (Archie Reference): } S_w = \left(\frac{a \cdot R_w}{\phi_t^m \cdot R_t}\right)^{1/n}$$
 {% else %}
 $$S_w = \left(\frac{a \cdot R_w}{\phi_t^m \cdot R_t}\right)^{1/n} \quad \text{(Active Archie Equation)}$$
@@ -43,8 +46,8 @@ $$S_w = \left(\frac{a \cdot R_w}{\phi_t^m \cdot R_t}\right)^{1/n} \quad \text{(A
 {% endif %}
 | Shale Porosity | $\phi_{sh}$ | {{ sw_params.phish }} | $\text{v/v}$ | Clay-Bound Water ($CBW$) Partitioning Endpoint |
 {% elif sw_params.model_key == 'dual_water' %}
-| Bound Water Resistivity | $R_{wb}$ | {{ "%.3f"|format(sw_params.rwb) }} | $\Omega\cdot\text{m}$ | Dual Water Bound-Water Calibration |
-| Bound Water Saturation Endpoint | $S_{wb}$ | {{ "%.2f"|format(sw_params.swb) }} | $\text{v/v}$ | Clay-Bound Water Saturation Limit |
+| Bound Water Resistivity | $R_{wb}$ | {% if sw_params.rwb_mode == 'constant' %}{{ "%.3f"|format(sw_params.rwb) }}{% elif sw_params.rwb_p50 is not none %}{{ "%.3f"|format(sw_params.rwb_p50) }} (P50){% else %}{{ "%.3f"|format(sw_params.rwb) }}{% endif %} | $\Omega\cdot\text{m}$ | {{ sw_params.rwb_mode_label or "Dual Water Bound-Water Calibration" }}{% if sw_params.rwb_mode != 'constant' and sw_params.rwb_p10 is not none and sw_params.rwb_p90 is not none %} (P10–P90: {{ "%.3f"|format(sw_params.rwb_p10) }}–{{ "%.3f"|format(sw_params.rwb_p90) }}){% endif %} |
+| Bound Water Saturation | $S_{wb}$ | {% if sw_params.swb_mode == 'constant' %}{{ "%.2f"|format(sw_params.swb) }}{% elif sw_params.swb_p50 is not none %}{{ "%.2f"|format(sw_params.swb_p50) }} (P50){% else %}{{ "%.2f"|format(sw_params.swb) }}{% endif %} | $\text{v/v}$ | {{ sw_params.swb_mode_label or "Clay-Bound Water Saturation" }}{% if sw_params.swb_mode != 'constant' and sw_params.swb_p10 is not none and sw_params.swb_p90 is not none %} (P10–P90: {{ "%.2f"|format(sw_params.swb_p10) }}–{{ "%.2f"|format(sw_params.swb_p90) }}){% endif %} |
 {% elif sw_params.model_key in ('simandoux', 'indonesian') %}
 | Shale Resistivity | $R_{sh}$ | {{ "%.2f"|format(sw_params.rsh) }} | $\Omega\cdot\text{m}$ | Adjacent Pure Shale Bed Resistivity Baseline |
 {% endif %}

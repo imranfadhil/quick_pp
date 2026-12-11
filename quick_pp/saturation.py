@@ -12,7 +12,6 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 import numpy as np
 import pandas as pd
-from tqdm import tqdm
 
 from quick_pp import logger
 from quick_pp.config import Config
@@ -92,8 +91,7 @@ def waxman_smits_saturation(rt, rw, phit, Qv=None, B=None, m=2, n=2):
     swt_i = 0
     logger.debug("Starting iterative solution for Waxman-Smits")
 
-    # Use tqdm for progress bar during iterations
-    for _ in tqdm(range(50), desc="Waxman-Smits iteration"):
+    for _ in range(50):
         fx = (
             swt**n + rw * B * Qv * swt ** (n - 1) - (phit**-m * rw / rt)
         )  # Ausburn, 1985
@@ -101,11 +99,14 @@ def waxman_smits_saturation(rt, rw, phit, Qv=None, B=None, m=2, n=2):
         swt_i = swt
         swt = np.where(fx < 0, swt + delta_sat, swt - delta_sat)
 
-    logger.debug(f"Waxman-Smits saturation range: {min(swt)} - {max(swt)}")
-    # Post process only valid data
+    swt_arr = np.asarray(swt, dtype=float)
     invalid_mask = ~((rt > 0) & np.isfinite(rt) & (phit > 0) & np.isfinite(phit))
-    swt[invalid_mask] = 1.0
-    return swt
+    swt_arr = np.where(invalid_mask, 1.0, swt_arr)
+    if swt_arr.size > 0:
+        logger.debug(
+            f"Waxman-Smits saturation range: {float(np.nanmin(swt_arr)):.3f} - {float(np.nanmax(swt_arr)):.3f}"
+        )
+    return float(swt_arr.item()) if swt_arr.ndim == 0 else swt_arr
 
 
 def normalized_waxman_smits_saturation(
@@ -177,18 +178,25 @@ def normalized_waxman_smits_saturation(
 
 
 def dual_water_saturation(rt, rw, phit, a, m, n, swb, rwb):
-    """Estimate water saturation using the Dual Water model.
+    """Estimate total water saturation using the Dual Water model (Clavier et al., 1984).
 
-    The Dual Water model is an extension of the Waxman-Smits model that considers
-    two types of water in the pore space: bound water and free water.
+    Solves the Clavier-Coates-Dumanoir conductivity equation:
+        1 / Rt = (phit^m * Swt^n / a) * [1 / Rw + (Swb / Swt) * (1 / Rwb - 1 / Rw)]
+
+    Uses the exact closed-form quadratic root when ``n == 2`` and a guaranteed-monotonic
+    bracketed solver for general ``n > 0``. For noisy/high-Rt samples whose conductivity falls
+    below the clay-bound water floor ``(phit^m / a) * Swb^n / Rwb`` (i.e. ``Swt < Swb``), the
+    mixing relation continuously reduces to pure bound-water Archie ``(a * Rwb / (phit^m * Rt))^(1/n)``
+    so conductivity remains strictly monotonic across all ``Rw, Rwb > 0`` (including high-salinity
+    regimes where ``Rwb > Rw``).
 
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
         rw (np.ndarray or float): Formation (free) water resistivity [ohm.m].
         phit (np.ndarray or float): Total porosity [fraction].
-        a (float): Tortuosity factor.
-        m (float): Cementation exponent.
-        n (float): Saturation exponent.
+        a (np.ndarray or float): Tortuosity factor.
+        m (np.ndarray or float): Intrinsic cementation exponent (m0).
+        n (np.ndarray or float): Saturation exponent.
         swb (np.ndarray or float): Bound water saturation [fraction of total porosity].
         rwb (np.ndarray or float): Bound water resistivity [ohm.m].
 
@@ -201,23 +209,131 @@ def dual_water_saturation(rt, rw, phit, a, m, n, swb, rwb):
         Society of Petroleum Engineers Journal, 24(2), 153-168.
     """
     logger.debug("Calculating dual water saturation")
-    # Initial guess
-    swt = 1
-    swt_i = 0
-    logger.debug("Starting iterative solution for dual water model")
+    is_scalar = all(np.ndim(x) == 0 for x in (rt, rw, phit, a, m, n, swb, rwb))
+    rt_a, rw_a, phit_a, a_a, m_a, n_a, swb_a, rwb_a = np.broadcast_arrays(
+        np.asarray(rt, dtype=float),
+        np.asarray(rw, dtype=float),
+        np.asarray(phit, dtype=float),
+        np.asarray(a, dtype=float),
+        np.asarray(m, dtype=float),
+        np.asarray(n, dtype=float),
+        np.asarray(swb, dtype=float),
+        np.asarray(rwb, dtype=float),
+    )
 
-    # Use tqdm for progress bar during iterations
-    for _ in tqdm(range(50), desc="Dual water iteration"):
-        fx = phit**m * swt**n / a * (1 / rw * (swb / swt) * (1 / rwb - 1 / rw)) - 1 / rt
-        delta_sat = abs(swt - swt_i) / 2
-        swt_i = swt
-        swt = np.where(fx < 0, swt + delta_sat, swt - delta_sat)
+    valid_mask = (
+        np.isfinite(rt_a)
+        & (rt_a > 0.0)
+        & np.isfinite(rw_a)
+        & (rw_a > 0.0)
+        & np.isfinite(phit_a)
+        & (phit_a > 0.0)
+        & np.isfinite(a_a)
+        & (a_a > 0.0)
+        & np.isfinite(m_a)
+        & (m_a > 0.0)
+        & np.isfinite(n_a)
+        & (n_a > 0.0)
+        & np.isfinite(swb_a)
+        & np.isfinite(rwb_a)
+        & (rwb_a > 0.0)
+    )
 
-    logger.debug(f"Dual water saturation range: {swt.min():.3f} - {swt.max():.3f}")
-    # Post process only valid data
-    invalid_mask = ~((rt > 0) & np.isfinite(rt) & (phit > 0) & np.isfinite(phit))
-    swt[invalid_mask] = 1.0
-    return swt
+    swt = np.ones(rt_a.shape, dtype=float)
+    if np.any(valid_mask):
+        rt_v = rt_a[valid_mask]
+        rw_v = rw_a[valid_mask]
+        phit_v = phit_a[valid_mask]
+        a_v = a_a[valid_mask]
+        m_v = m_a[valid_mask]
+        n_v = n_a[valid_mask]
+        swb_v = np.clip(swb_a[valid_mask], 0.0, 1.0)
+        rwb_v = rwb_a[valid_mask]
+
+        cw = 1.0 / rw_v
+        cwb = 1.0 / rwb_v
+        # rhs = Ct / (phit^m / a) = a / (phit^m * Rt)
+        rhs = a_v / (np.power(phit_v, m_v) * rt_v)
+        g_swb = cwb * np.power(swb_v, n_v)
+
+        swt_v = np.empty_like(rhs, dtype=float)
+
+        # Case 1: Below clay-bound water conductivity floor -> pure bound-water Archie
+        below_floor = (swb_v > 0.0) & (rhs < g_swb)
+        if np.any(below_floor):
+            swt_v[below_floor] = np.power(
+                rhs[below_floor] / cwb[below_floor], 1.0 / n_v[below_floor]
+            )
+
+        # Case 2: Standard Dual Water domain (Swt >= Swb)
+        above_floor = ~below_floor
+        if np.any(above_floor):
+            is_quad = above_floor & (np.abs(n_v - 2.0) < 1e-12)
+            if np.any(is_quad):
+                cw_q = cw[is_quad]
+                cwb_q = cwb[is_quad]
+                swb_q = swb_v[is_quad]
+                rhs_q = rhs[is_quad]
+                bq = swb_q * (cwb_q - cw_q)
+                disc = np.maximum(bq * bq + 4.0 * cw_q * rhs_q, 0.0)
+                sqrt_disc = np.sqrt(disc)
+                # Numerically stable positive root avoiding cancellation for both signs of bq
+                swt_v[is_quad] = np.where(
+                    bq > 0.0,
+                    (2.0 * rhs_q) / (bq + sqrt_disc),
+                    (-bq + sqrt_disc) / (2.0 * cw_q),
+                )
+
+            is_gen = above_floor & (~is_quad)
+            if np.any(is_gen):
+                cw_g = cw[is_gen]
+                cwb_g = cwb[is_gen]
+                swb_g = swb_v[is_gen]
+                n_g = n_v[is_gen]
+                rhs_g = rhs[is_gen]
+
+                # Direct Archie when Swb == 0
+                zero_swb = swb_g <= 0.0
+                swt_g = np.empty_like(rhs_g, dtype=float)
+                if np.any(zero_swb):
+                    swt_g[zero_swb] = np.power(
+                        rhs_g[zero_swb] / cw_g[zero_swb], 1.0 / n_g[zero_swb]
+                    )
+                nz = ~zero_swb
+                if np.any(nz):
+                    cw_nz = cw_g[nz]
+                    cwb_nz = cwb_g[nz]
+                    swb_nz = swb_g[nz]
+                    n_nz = n_g[nz]
+                    rhs_nz = rhs_g[nz]
+                    diff_c = cwb_nz - cw_nz
+
+                    lo = swb_nz.copy()
+                    c_min = np.minimum(cw_nz, cwb_nz)
+                    hi = (
+                        np.maximum(lo, np.power(rhs_nz / c_min, 1.0 / n_nz))
+                        * (1.0 + 1e-9)
+                        + 1e-9
+                    )
+                    for _ in range(60):
+                        mid = 0.5 * (lo + hi)
+                        f_mid = (
+                            cw_nz * np.power(mid, n_nz)
+                            + swb_nz * diff_c * np.power(mid, n_nz - 1.0)
+                            - rhs_nz
+                        )
+                        lo = np.where(f_mid < 0.0, mid, lo)
+                        hi = np.where(f_mid < 0.0, hi, mid)
+                    swt_g[nz] = 0.5 * (lo + hi)
+                swt_v[is_gen] = swt_g
+
+        swt[valid_mask] = swt_v
+
+    if swt.size > 0:
+        logger.debug(
+            f"Dual water saturation range: {float(np.nanmin(swt)):.3f} - {float(np.nanmax(swt)):.3f}"
+        )
+    return float(swt.item()) if is_scalar else swt
 
 
 def indonesian_saturation(rt, rw, phie, vsh, rsh, a, m, n):
@@ -370,16 +486,94 @@ def connectivity_saturation(rt, rw, phit, mu=2, chi_w=0):
 
 def estimate_swb(phit, vsh, nphi_sh):
     """Estimate bound water saturation based on dual water model.
+
+    Computes ``Swb = clip(vsh * nphi_sh / phit, 0, 1)``, returning ``1.0`` where ``phit <= 0``
+    and ``NaN`` where inputs are non-finite.
+
     Args:
         phit (np.ndarray or float): Total porosity in fraction.
         vsh (np.ndarray or float): Volume of shale in fraction.
-        nphi_sh (np.ndarray or float): Neutron porosity reading in a nearby 100% shale interval in fraction.
+        nphi_sh (np.ndarray or float): Shale porosity (PHIT_SH or NPHI_SH) in a 100% shale interval [fraction].
 
     Returns:
-        np.ndarray or float: Bound water saturation.
+        np.ndarray or float: Bound water saturation [0-1].
     """
-    swb = vsh * nphi_sh / phit
-    return swb
+    is_scalar = all(np.ndim(x) == 0 for x in (phit, vsh, nphi_sh))
+    phit_a, vsh_a, nphi_a = np.broadcast_arrays(
+        np.asarray(phit, dtype=float),
+        np.asarray(vsh, dtype=float),
+        np.asarray(nphi_sh, dtype=float),
+    )
+    finite = np.isfinite(phit_a) & np.isfinite(vsh_a) & np.isfinite(nphi_a)
+    has_pore = finite & (phit_a > 1e-6)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        raw = np.clip(vsh_a, 0.0, 1.0) * np.clip(nphi_a, 0.0, 1.0) / phit_a
+    swb = np.full(phit_a.shape, np.nan, dtype=float)
+    swb = np.where(has_pore, np.clip(raw, 0.0, 1.0), swb)
+    swb = np.where(finite & ~has_pore, 1.0, swb)
+    return float(swb.item()) if is_scalar else swb
+
+
+def estimate_rwb(
+    method: str = "shale",
+    phit_sh=None,
+    rsh=2.0,
+    a=1.0,
+    m=2.0,
+    temp_c=None,
+    rwb_ref: float = 0.146,
+    temp_ref: float = 25.0,
+):
+    """Estimate Dual-Water clay-bound water resistivity Rwb [ohm.m].
+
+    Supports two physically grounded estimation modes:
+      * ``'shale'``: Pure-shale calibration ``Rwb = phit_sh^m * Rsh / a``, ensuring a 100%
+        water-bearing pure shale (``Swb = 1, phit = phit_sh, Rt = Rsh``) yields ``Swt = 1.0``.
+      * ``'clavier_temp'``: Clavier, Coates & Dumanoir (1984) bound-water resistivity shifted
+        to formation temperature via Arps' relation
+        ``Rwb(T) = rwb_ref * (temp_ref + 21.5) / (T + 21.5)``, where ``rwb_ref ≈ 0.146 ohm.m``
+        at 25 degC (from ``v_Q = 0.30 cm3/meq`` and ``beta_25 = 2.05 S·m2/meq``).
+
+    Args:
+        method (str, optional): ``'shale'`` or ``'clavier_temp'``. Defaults to ``'shale'``.
+        phit_sh (np.ndarray or float, optional): Shale total porosity [fraction] for ``'shale'`` mode.
+        rsh (np.ndarray or float, optional): Pure shale resistivity [ohm.m] for ``'shale'`` mode.
+        a (np.ndarray or float, optional): Tortuosity factor. Defaults to 1.0.
+        m (np.ndarray or float, optional): Intrinsic cementation exponent (m0). Defaults to 2.0.
+        temp_c (np.ndarray or float, optional): Formation temperature [degC] for ``'clavier_temp'`` mode.
+        rwb_ref (float, optional): Reference bound-water resistivity at ``temp_ref`` [ohm.m]. Defaults to 0.146.
+        temp_ref (float, optional): Reference temperature [degC]. Defaults to 25.0.
+
+    Returns:
+        np.ndarray or float: Bound-water resistivity Rwb [ohm.m], clipped to ``[1e-4, 100.0]``.
+    """
+    meth = str(method or "shale").strip().lower()
+    if meth in ("clavier_temp", "temp", "temperature", "clavier"):
+        t_in = temp_ref if temp_c is None else temp_c
+        is_scalar = np.ndim(t_in) == 0
+        t_arr = np.asarray(t_in, dtype=float)
+        t_safe = np.where(np.isfinite(t_arr), np.clip(t_arr, 2.0, 250.0), temp_ref)
+        rwb = float(max(rwb_ref, 1e-4)) * (float(temp_ref) + 21.5) / (t_safe + 21.5)
+        rwb = np.clip(rwb, 1e-4, 100.0)
+        return float(rwb.item()) if is_scalar else rwb
+
+    # Default: pure-shale calibration Rwb = phit_sh^m * Rsh / a
+    phi_in = 0.15 if phit_sh is None else phit_sh
+    is_scalar = all(np.ndim(x) == 0 for x in (phi_in, rsh, a, m))
+    phi_a, rsh_a, a_a, m_a = np.broadcast_arrays(
+        np.asarray(phi_in, dtype=float),
+        np.asarray(rsh, dtype=float),
+        np.asarray(a, dtype=float),
+        np.asarray(m, dtype=float),
+    )
+    phi_safe = np.where(
+        np.isfinite(phi_a) & (phi_a > 1e-3), np.clip(phi_a, 1e-3, 1.0), 0.15
+    )
+    rsh_safe = np.where(np.isfinite(rsh_a) & (rsh_a > 1e-4), rsh_a, 2.0)
+    a_safe = np.where(np.isfinite(a_a) & (a_a > 1e-4), a_a, 1.0)
+    m_safe = np.where(np.isfinite(m_a) & (m_a > 0.1), np.clip(m_a, 0.5, 4.0), 2.0)
+    rwb = np.clip((np.power(phi_safe, m_safe) * rsh_safe) / a_safe, 1e-4, 100.0)
+    return float(rwb.item()) if is_scalar else rwb
 
 
 def estimate_chi_w(s_cw, phit, sigma_cw, sigma_w, mu=2):
@@ -1318,11 +1512,14 @@ def calibrate_water_leg_m(
     a=1.0,
     b_parameter=None,
     qv=None,
+    swb=None,
+    rwb=None,
 ):
-    """Calibrate cementation exponent (m or m*) strictly from a 100% water-bearing zone.
+    """Calibrate cementation exponent (m, m*, or m0) strictly from a 100% water-bearing zone.
 
-    Inverts Archie (for clean water sand), Indonesian (for shaly water sand), or
-    Waxman-Smits (for intrinsic ``m*`` from apparent water-leg ``m_app``) assuming Sw = 1.0.
+    Inverts Archie (for clean water sand), Indonesian (for shaly water sand),
+    Waxman-Smits (for intrinsic ``m*`` from apparent water-leg ``m_app``), or
+    Dual Water (for intrinsic ``m0`` using ``swb`` and ``rwb``) assuming Sw = 1.0.
     Computes distribution metrics and linear regression m = a*phi + b.
 
     Args:
@@ -1331,16 +1528,20 @@ def calibrate_water_leg_m(
         phit (np.ndarray): Porosity in the water leg [fraction].
         vsh (np.ndarray, optional): Shale volume [fraction]. Defaults to None.
         rsh (float, optional): Shale resistivity [ohm.m]. Defaults to 2.0.
-        method (str, optional): 'archie', 'indonesian', or 'waxman_smits'. Defaults to 'archie'.
+        method (str, optional): 'archie', 'indonesian', 'waxman_smits', or 'dual_water'. Defaults to 'archie'.
         vsh_cutoff (float, optional): Maximum Vsh for clean sand in Archie mode. Defaults to 0.30.
         min_phit (float, optional): Minimum porosity cutoff. Defaults to 0.03.
         max_phit (float, optional): Maximum porosity cutoff. Defaults to 0.45.
-        a (float, optional): Tortuosity factor used in the Archie, Indonesian, and Waxman-Smits
-            inversions. Non-positive or non-finite values fall back to 1.0. Defaults to 1.0.
+        a (float, optional): Tortuosity factor used in the Archie, Indonesian, Waxman-Smits,
+            and Dual Water inversions. Non-positive or non-finite values fall back to 1.0. Defaults to 1.0.
         b_parameter (np.ndarray or float, optional): Waxman-Smits clay counterion conductance B
             [S·m²/meq] for ``method='waxman_smits'``. Defaults to None.
         qv (np.ndarray or float, optional): Cation exchange capacity per unit pore volume Qv
             [meq/cm³] for ``method='waxman_smits'``. Defaults to None.
+        swb (np.ndarray or float, optional): Clay-bound water saturation [fraction] for ``method='dual_water'``.
+            Defaults to None (treated as 0.0).
+        rwb (np.ndarray or float, optional): Bound-water resistivity [ohm.m] for ``method='dual_water'``.
+            Defaults to None (falls back to ``rw``).
 
     Returns:
         dict: Calibrated results containing:
@@ -1427,6 +1628,28 @@ def calibrate_water_leg_m(
                 phit_arr[ws_valid],
             )
         valid_mask = ws_valid
+    elif method == "dual_water":
+        calc_m = np.full(n, np.nan, dtype=float)
+        swb_arr = (
+            np.broadcast_to(np.asarray(swb, dtype=float), (n,)).ravel()
+            if swb is not None
+            else np.zeros(n, dtype=float)
+        )
+        rwb_arr = (
+            np.broadcast_to(np.asarray(rwb, dtype=float), (n,)).ravel()
+            if rwb is not None
+            else rw_arr.copy()
+        )
+        dw_valid = (
+            valid_mask & np.isfinite(swb_arr) & np.isfinite(rwb_arr) & (rwb_arr > 0.0)
+        )
+        if np.any(dw_valid):
+            swb_c = np.clip(swb_arr[dw_valid], 0.0, 1.0)
+            cw_eff = (1.0 - swb_c) / rw_arr[dw_valid] + swb_c / rwb_arr[dw_valid]
+            calc_m[dw_valid] = np.log(a / (rt_arr[dw_valid] * cw_eff)) / np.log(
+                phit_arr[dw_valid]
+            )
+        valid_mask = dw_valid
     elif is_unit_a_continuous_m_model(method):
         calc_m = compute_continuous_m(phit_arr, method=method)
     else:
@@ -5375,8 +5598,8 @@ def estimate_flushed_zone_saturation(
     qv=None,
     qv_method: str = "cec",
     temp_c=None,
-    swb: float = 0.2,
-    rwb: float = 0.1,
+    swb=None,
+    rwb=0.1,
     flush_exponent: float = 0.2,
     badhole_flag=None,
     is_obm=None,
@@ -5449,6 +5672,15 @@ def estimate_flushed_zone_saturation(
     phit_sh_a = _to_1d(phit_shale, 0.15)
     qv_a = _to_1d(qv)
     temp_a = _to_1d(temp_c, 75.0)
+    if swb is None:
+        swb_a = np.where(
+            np.isfinite(phit_a) & (phit_a > 1e-6),
+            np.clip(1.0 - phie_eff / np.maximum(phit_a, 1e-6), 0.0, 1.0),
+            1.0,
+        )
+    else:
+        swb_a = np.clip(_to_1d(swb, 0.2), 0.0, 1.0)
+    rwb_a = np.maximum(_to_1d(rwb, 0.1), 1e-4)
     badhole_a = _to_bool(badhole_flag)
     obm_a = _to_bool(is_obm)
     zero_a = _to_bool(coal_or_zero_phi)
@@ -5564,8 +5796,8 @@ def estimate_flushed_zone_saturation(
                 a_eff,
                 m_a[idx],
                 n_eff,
-                float(swb),
-                max(float(rwb), 1e-4),
+                swb_a[idx],
+                rwb_a[idx],
             )
             sxot_t1[idx] = np.asarray(res, dtype=float).ravel()
         else:

@@ -168,3 +168,34 @@ def test_bulk_volumes_handles_noisy_swt_below_swb_and_zero_porosity():
     assert bv["CBW"][0] == pytest.approx(0.20 * 0.30, abs=1e-12)
     assert bv["CBW"][1] == 0.0
     assert bv["BVHC"][2] == 0.0
+
+
+def test_dual_water_flushed_zone_sxot_is_nontrivial_and_accepts_arrays():
+    """Dual Water flushed-zone SXOT is < 1.0 in resistive pay and supports depth-varying swb/rwb arrays."""
+    phit = np.array([0.24, 0.20, 0.15])
+    phie = np.array([0.22, 0.14, 0.00])
+    swt = np.array([0.20, 0.40, 1.00])
+    rxo = np.array([25.0, 12.0, 2.0])
+    rmf = np.array([0.20, 0.20, 0.20])
+    swb = np.clip(1.0 - phie / phit, 0.0, 1.0)
+    rwb = np.array([0.05, 0.05, 0.045])
+
+    res = estimate_flushed_zone_saturation(
+        swt=swt,
+        phit=phit,
+        phie=phie,
+        method="dual_water",
+        rxo=rxo,
+        rmf=rmf,
+        a=1.0,
+        m=2.0,
+        n=2.0,
+        swb=swb,
+        rwb=rwb,
+    )
+    sxot = res["SXOT"]
+    assert np.all(res["SXO_TIER"] == SXO_TIER_RXO)
+    # In resistive hydrocarbon pay, SXOT must be strictly < 1.0 (previously pinned at 1.0!)
+    assert swt[0] <= sxot[0] < 0.70
+    assert swt[1] <= sxot[1] < 0.85
+    assert sxot[2] == pytest.approx(1.0, abs=1e-9)

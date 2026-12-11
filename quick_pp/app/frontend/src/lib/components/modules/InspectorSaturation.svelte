@@ -426,8 +426,51 @@
 			depthDisplay.unit,
 			workbench.saturationParams,
 			(d: number) => wellData.resolveZoneAtDepth(d),
-			sampleFlags
+			sampleFlags,
+			{
+				phie: wellData.curves['PHIE'],
+				phitSh: wellData.curves['PHIT_SH'],
+				swb: wellData.curves['SWB'],
+				rwb: wellData.curves['RWB']
+			}
 		);
+	});
+
+	let dwSummary = $derived.by(() => {
+		const sp = workbench.saturationParams;
+		const indices = wellData.visibleIndices;
+		const median = (vals: number[]): number | null => {
+			if (vals.length === 0) return null;
+			const s = [...vals].sort((a, b) => a - b);
+			const mid = Math.floor(s.length / 2);
+			return s.length % 2 === 0 ? 0.5 * (s[mid - 1] + s[mid]) : s[mid];
+		};
+		const swbVals: number[] = [];
+		const rwbVals: number[] = [];
+		const rwVals: number[] = [];
+		const swbCurve = wellData.curves['SWB'] ?? [];
+		const rwbCurve = wellData.curves['RWB'] ?? [];
+		const rwCurve = wellData.curves['RW'] ?? [];
+		const phitCurve = wellData.curves['PHIT'] ?? [];
+		const phieCurve = wellData.curves['PHIE'] ?? [];
+		for (const idx of indices) {
+			const sv = swbCurve[idx];
+			if (Number.isFinite(sv)) {
+				swbVals.push(sv);
+			} else if (Number.isFinite(phitCurve[idx]) && phitCurve[idx] > 1e-4 && Number.isFinite(phieCurve[idx])) {
+				swbVals.push(Math.max(0, Math.min(1, 1 - phieCurve[idx] / phitCurve[idx])));
+			}
+			const rv = rwbCurve[idx];
+			if (Number.isFinite(rv) && rv > 0) rwbVals.push(rv);
+			const rwv = rwCurve[idx];
+			if (Number.isFinite(rwv) && rwv > 0) rwVals.push(rwv);
+		}
+		const medSwb = sp.swbMode === 'constant' ? sp.swb : median(swbVals);
+		const medRwb = sp.rwbMode === 'constant' ? sp.rwb : median(rwbVals);
+		const medRw = median(rwVals) ?? (sp.rwMode === 'pickett' ? sp.rwPickett : null);
+		const isReversal =
+			medRwb !== null && medRw !== null && medRw > 0 && medRwb > medRw * 1.05;
+		return { medSwb, medRwb, medRw, isReversal };
 	});
 
 	$effect(() => {
@@ -523,7 +566,9 @@
 						cec_clay: sp.cecClay,
 						rho_dry_clay: sp.rhoDryClay,
 						rsh: sp.rsh,
+						swb_mode: sp.swbMode,
 						swb: sp.swb,
+						rwb_mode: sp.rwbMode,
 						rwb: sp.rwb,
 						use_thomas_stieber: useTs,
 						use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
@@ -907,26 +952,85 @@
 					VCLAY, then mapped to SWT on PHIT so that HCPV is preserved.
 				</div>
 			{:else if workbench.saturationParams.method === 'dual_water'}
-				<NumericScrubber
-					label="Bound Water Saturation (Swb)"
-					bind:value={workbench.saturationParams.swb}
-					unit="v/v"
-					min={0}
-					max={1}
-					step={0.01}
-					decimals={2}
-				/>
-				<NumericScrubber
-					label="Bound Water Resistivity (Rwb)"
-					bind:value={workbench.saturationParams.rwb}
-					unit="ohm.m"
-					min={0.001}
-					max={10}
-					step={0.01}
-					decimals={3}
-				/>
-				<div class="text-[10px] text-[var(--text-muted)]">
-					Dual Water uses constant bound-water Swb and Rwb values.
+				<div class="grid grid-cols-[1fr_130px] items-center gap-x-2 py-0.5">
+					<span class="text-xs font-medium text-[var(--text-primary)]">Swb Source</span>
+					<select
+						bind:value={workbench.saturationParams.swbMode}
+						onchange={() => executeSaturation(false)}
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+					>
+						<option value="phie_phit">1 − Φe/Φt (Auto)</option>
+						<option value="vsh_phish">Vcl·Φsh/Φt</option>
+						<option value="constant">Constant</option>
+					</select>
+				</div>
+				{#if workbench.saturationParams.swbMode === 'constant'}
+					<NumericScrubber
+						label="Bound Water Saturation (Swb)"
+						bind:value={workbench.saturationParams.swb}
+						unit="v/v"
+						min={0}
+						max={1}
+						step={0.01}
+						decimals={2}
+					/>
+				{/if}
+				<div class="grid grid-cols-[1fr_130px] items-center gap-x-2 py-0.5">
+					<span class="text-xs font-medium text-[var(--text-primary)]">Rwb Source</span>
+					<select
+						bind:value={workbench.saturationParams.rwbMode}
+						onchange={() => executeSaturation(false)}
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+					>
+						<option value="shale">Shale (Φsh^m·Rsh/a)</option>
+						<option value="clavier_temp">Clavier Temp Rwb(T)</option>
+						<option value="constant">Constant</option>
+					</select>
+				</div>
+				{#if workbench.saturationParams.rwbMode === 'shale'}
+					<NumericScrubber
+						label="Shale Resistivity (Rsh)"
+						bind:value={workbench.saturationParams.rsh}
+						unit="ohm.m"
+						min={0.01}
+						max={1000}
+						step={0.1}
+						decimals={2}
+					/>
+				{:else if workbench.saturationParams.rwbMode === 'constant'}
+					<NumericScrubber
+						label="Bound Water Resistivity (Rwb)"
+						bind:value={workbench.saturationParams.rwb}
+						unit="ohm.m"
+						min={0.001}
+						max={10}
+						step={0.005}
+						decimals={3}
+					/>
+				{/if}
+				<div
+					class="my-1 rounded-xs border px-2 py-1 text-[10px] {dwSummary.isReversal
+						? 'border-amber-300 bg-amber-50/70 text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200'
+						: 'border-[var(--border-hairline)] bg-[var(--bg-muted)]/40 text-[var(--text-muted)]'}"
+				>
+					<div class="flex items-center justify-between gap-2">
+						<span>
+							P50 Swb: <strong class="mono-num text-[var(--text-primary)]"
+								>{dwSummary.medSwb !== null ? dwSummary.medSwb.toFixed(2) : '—'}</strong
+							>
+						</span>
+						<span>
+							P50 Rwb: <strong class="mono-num text-[var(--text-primary)]"
+								>{dwSummary.medRwb !== null ? `${dwSummary.medRwb.toFixed(3)} Ω·m` : '—'}</strong
+							>
+						</span>
+					</div>
+					{#if dwSummary.isReversal}
+						<div class="mt-0.5 text-[9.5px] leading-snug">
+							Rwb exceeds Rw ({dwSummary.medRw?.toFixed(3)} Ω·m): DW predicts higher Sw than Archie in
+							shaly zones (salinity-reversal regime).
+						</div>
+					{/if}
 				</div>
 			{/if}
 
@@ -1982,6 +2086,7 @@
 							>
 								<option value="archie">Archie (Clean)</option>
 								<option value="indonesian">Indonesian (Shaly)</option>
+								<option value="dual_water">Dual Water (m0)</option>
 							</select>
 						</label>
 						<label class="block">

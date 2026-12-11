@@ -179,6 +179,8 @@ from quick_pp.saturation import (
     estimate_qv,
     estimate_qvn,
     estimate_rw_temperature_salinity,
+    estimate_rwb,
+    estimate_swb,
     extract_fluid_contacts_and_limits,
     fit_swirr_correlation,
     indonesian_saturation,
@@ -4216,14 +4218,30 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
         gt=0,
         description="Shale resistivity used by Simandoux and Indonesian (ohm.m)",
     )
+    swb_mode: Literal["phie_phit", "vsh_phish", "constant"] = Field(
+        "phie_phit",
+        description=(
+            "Bound-water saturation source for Dual Water: 'phie_phit' (depth-varying 1 - PHIE/PHIT), "
+            "'vsh_phish' (depth-varying VCLAY * PHIT_SH / PHIT), or 'constant' (scalar swb)"
+        ),
+    )
     swb: float = Field(
         0.2,
         ge=0,
         le=1,
-        description="Bound-water saturation used by Dual Water (fraction)",
+        description="Constant bound-water saturation override for Dual Water when swb_mode='constant' (fraction)",
+    )
+    rwb_mode: Literal["shale", "clavier_temp", "constant"] = Field(
+        "shale",
+        description=(
+            "Bound-water resistivity source for Dual Water: 'shale' (PHIT_SH^m * Rsh / a), "
+            "'clavier_temp' (Clavier temperature-shifted Rwb(T)), or 'constant' (scalar rwb)"
+        ),
     )
     rwb: float = Field(
-        0.1, gt=0, description="Bound-water resistivity used by Dual Water (ohm.m)"
+        0.1,
+        gt=0,
+        description="Constant bound-water resistivity override for Dual Water when rwb_mode='constant' (ohm.m)",
     )
     depths: Optional[List[float]] = Field(
         None, description="Optional client-side depth array fallback"
@@ -4233,13 +4251,6 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     )
     phit: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side PHIT array fallback"
-    )
-    phie: Optional[List[Optional[float]]] = Field(
-        None, description="Optional client-side PHIE array fallback"
-    )
-    sat_basis: Optional[Literal["effective", "total"]] = Field(
-        None,
-        description="Optional basis override ('total' PHIT or 'effective' PHIE); defaults to project SSOT basis.",
     )
     phie: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side PHIE array fallback"
@@ -13307,7 +13318,87 @@ def workspace_saturation(
             )
         swt_indonesian_s.loc[indonesian_mask_all & ~indonesian_mask] = 1.0
 
-        dual_water_mask = archie_mask & phit.notna()
+        # Dual Water depth-varying SWB(z) and RWB(z)
+        swb_mode = str(getattr(req, "swb_mode", "phie_phit") or "phie_phit").lower()
+        rwb_mode = str(getattr(req, "rwb_mode", "shale") or "shale").lower()
+
+        if swb_mode == "constant":
+            swb_eval_s = pd.Series(
+                float(np.clip(req.swb, 0.0, 1.0)), index=df.index, dtype=float
+            )
+            swb_bulk_s = swb_eval_s.copy()
+        elif swb_mode == "vsh_phish":
+            swb_eval_s = pd.Series(
+                estimate_swb(
+                    phit.to_numpy(dtype=float),
+                    vclay_ws_dry.to_numpy(dtype=float),
+                    phit_sh_s.to_numpy(dtype=float),
+                ),
+                index=df.index,
+                dtype=float,
+            )
+            swb_bulk_s = (
+                pd.Series(
+                    estimate_swb(
+                        phit_bulk.to_numpy(dtype=float),
+                        vclay_bulk.to_numpy(dtype=float),
+                        phit_sh_s.to_numpy(dtype=float),
+                    ),
+                    index=df.index,
+                    dtype=float,
+                )
+                if use_ts
+                else swb_eval_s.copy()
+            )
+        else:
+            # Default 'phie_phit': exact clay-bound water fraction 1 - PHIE / PHIT
+            swb_eval_s = (1.0 - phie_eval / phit.where(phit > 1e-6)).clip(0.0, 1.0)
+            fallback_eval_swb = pd.Series(
+                estimate_swb(
+                    phit.to_numpy(dtype=float),
+                    vclay_ws_dry.to_numpy(dtype=float),
+                    phit_sh_s.to_numpy(dtype=float),
+                ),
+                index=df.index,
+                dtype=float,
+            )
+            swb_eval_s = swb_eval_s.where(swb_eval_s.notna(), fallback_eval_swb)
+            swb_bulk_s = (
+                (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(0.0, 1.0)
+                if use_ts
+                else swb_eval_s.copy()
+            )
+
+        m_dw_full = (
+            m_calc_s
+            if req.apply_continuous_m
+            else pd.Series(float(req.m), index=df.index, dtype=float)
+        )
+        if rwb_mode == "constant":
+            rwb_s = pd.Series(max(float(req.rwb), 1e-4), index=df.index, dtype=float)
+        elif rwb_mode == "clavier_temp":
+            rwb_s = pd.Series(
+                estimate_rwb(method="clavier_temp", temp_c=temp_grad_arr),
+                index=df.index,
+                dtype=float,
+            )
+        else:
+            # Default 'shale': Rwb = PHIT_SH^m * Rsh / a
+            rwb_s = pd.Series(
+                estimate_rwb(
+                    method="shale",
+                    phit_sh=phit_sh_s.to_numpy(dtype=float),
+                    rsh=float(req.rsh),
+                    a=a_eff,
+                    m=m_dw_full.to_numpy(dtype=float),
+                ),
+                index=df.index,
+                dtype=float,
+            )
+
+        dual_water_mask = (
+            archie_mask & phit.notna() & swb_eval_s.notna() & rwb_s.notna()
+        )
         swt_dual_water_s = pd.Series(np.nan, index=df.index, dtype=float)
         if dual_water_mask.any():
             m_dw_arg = (
@@ -13322,8 +13413,8 @@ def workspace_saturation(
                 a_eff,
                 m_dw_arg,
                 float(req.n),
-                float(req.swb),
-                float(req.rwb),
+                swb_eval_s[dual_water_mask].to_numpy(dtype=float),
+                rwb_s[dual_water_mask].to_numpy(dtype=float),
             )
             swt_dual_water_s.loc[dual_water_mask] = np.clip(
                 np.asarray(swt_dual_water, dtype=float).ravel(), 0.0, 1.0
@@ -13406,17 +13497,40 @@ def workspace_saturation(
                 f"a = 1.0; enforced a = 1.0 (instead of a = {float(req.a):.2f}) to avoid double-counting tortuosity."
             )
         if req.method.lower() == "dual_water":
-            swb_curve = (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(
+            swb_phie_curve = (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(
                 0.0, 1.0
             )
-            swb_med = (
-                float(swb_curve.median()) if swb_curve.notna().any() else float("nan")
+            swb_phie_med = (
+                float(swb_phie_curve.median())
+                if swb_phie_curve.notna().any()
+                else float("nan")
             )
-            if np.isfinite(swb_med) and abs(swb_med - float(req.swb)) > 0.05:
+            swb_used_med = (
+                float(swb_bulk_s.median()) if swb_bulk_s.notna().any() else float("nan")
+            )
+            if (
+                swb_mode != "phie_phit"
+                and np.isfinite(swb_phie_med)
+                and np.isfinite(swb_used_med)
+                and abs(swb_phie_med - swb_used_med) > 0.05
+            ):
                 sat_warnings.append(
-                    f"Dual Water swb={float(req.swb):.2f} differs from the PHIE-derived bound-water "
-                    f"fraction (median {swb_med:.2f}). SWE uses the PHIE-derived value so that "
+                    f"Dual Water Swb ({swb_mode}, median {swb_used_med:.2f}) differs from the PHIE-derived "
+                    f"bound-water fraction (median {swb_phie_med:.2f}). SWE uses 1 - PHIE/PHIT so that "
                     "PHIE*(1-SWE) equals PHIT*(1-SWT)."
+                )
+            rwb_med = float(rwb_s.median()) if rwb_s.notna().any() else float("nan")
+            rw_med_val = float(rw_s.median()) if rw_s.notna().any() else float("nan")
+            if (
+                np.isfinite(rwb_med)
+                and np.isfinite(rw_med_val)
+                and rw_med_val > 0
+                and rwb_med > rw_med_val * 1.05
+            ):
+                sat_warnings.append(
+                    f"Dual Water Rwb (median {rwb_med:.3f} ohm.m) exceeds formation Rw (median {rw_med_val:.3f} ohm.m): "
+                    "Dual Water will predict higher Sw than Archie in shaly beds (salinity-reversal regime). "
+                    "Verify Rwb calibration or switch Rwb mode to Shale / Clavier Temp."
                 )
         n_below_swb = int(
             (
@@ -13798,8 +13912,8 @@ def workspace_saturation(
             qv=qvn_s.to_numpy(dtype=float),
             qv_method=req.qv_method.lower(),
             temp_c=temp_grad_arr,
-            swb=float(req.swb),
-            rwb=float(req.rwb),
+            swb=swb_bulk_s.to_numpy(dtype=float),
+            rwb=rwb_s.to_numpy(dtype=float),
             flush_exponent=float(req.flush_exponent),
             badhole_flag=bh_sxo_arr,
             is_obm=is_obm_arr,
@@ -13893,6 +14007,8 @@ def workspace_saturation(
                 "VCLAY": vclay_bulk,
                 "TEMP_GRAD": temp_grad_s,
                 "RW": rw_s,
+                "SWB": swb_bulk_s,
+                "RWB": rwb_s,
                 "B": b_s,
                 "QVN": qvn_s,
                 "M_STAR": m_star_s,
@@ -14031,8 +14147,28 @@ def workspace_saturation(
                 "cec": float(req.cec_clay) * 100.0,
                 "rho_dry_clay": float(req.rho_dry_clay),
                 "sw_rsh": float(req.rsh),
+                "sw_swb_mode": swb_mode,
+                "sw_rwb_mode": rwb_mode,
                 "sw_swb": float(req.swb),
                 "sw_rwb": float(req.rwb),
+                "sw_swb_p10": round(float(swb_bulk_s.quantile(0.10)), 3)
+                if swb_bulk_s.notna().any()
+                else None,
+                "sw_swb_p50": round(float(swb_bulk_s.quantile(0.50)), 3)
+                if swb_bulk_s.notna().any()
+                else None,
+                "sw_swb_p90": round(float(swb_bulk_s.quantile(0.90)), 3)
+                if swb_bulk_s.notna().any()
+                else None,
+                "sw_rwb_p10": round(float(rwb_s.quantile(0.10)), 4)
+                if rwb_s.notna().any()
+                else None,
+                "sw_rwb_p50": round(float(rwb_s.quantile(0.50)), 4)
+                if rwb_s.notna().any()
+                else None,
+                "sw_rwb_p90": round(float(rwb_s.quantile(0.90)), 4)
+                if rwb_s.notna().any()
+                else None,
                 "fluid_typing_method": req.fluid_typing_method or "neutron_density",
                 "gas_crossover_cutoff": float(req.gas_crossover_cutoff),
                 "rho_hc_cutoff": float(req.rho_hc_cutoff),
@@ -14077,6 +14213,8 @@ def workspace_saturation(
                 "SWT_INDONESIAN": _curve_summary_stats(swt_indonesian_s),
                 "SWT_DUAL_WATER": _curve_summary_stats(swt_dual_water_s),
                 "RW": _curve_summary_stats(rw_s),
+                "SWB": _curve_summary_stats(swb_bulk_s),
+                "RWB": _curve_summary_stats(rwb_s),
                 "GAS_FLAG": _curve_summary_stats(gas_flag_s),
                 "OIL_FLAG": _curve_summary_stats(oil_flag_s),
                 "UNC_FLAG": _curve_summary_stats(unc_flag_s),

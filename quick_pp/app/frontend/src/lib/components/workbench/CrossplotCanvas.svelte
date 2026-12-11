@@ -225,6 +225,7 @@
 
 	let swCompHeaderTracks = $state<SwCompHeaderTrack[]>([]);
 	let swCompHiddenTraces = $state<Record<string, boolean>>({});
+	let swCompBasisMode = $state<'native' | 'total' | 'effective'>('native');
 
 	function toggleSwCompTrace(traceName: string) {
 		const nextHidden = !swCompHiddenTraces[traceName];
@@ -5861,12 +5862,26 @@
 				wellData.curves['LLD'] ??
 				[];
 			const rwCurve = wellData.curves['RW'] ?? [];
+			const rwbCurve = wellData.curves['RWB'] ?? [];
 			const rtX: (number | null)[] = [];
 			const rtY: number[] = [];
 			const rwX: (number | null)[] = [];
 			const rwY: number[] = [];
+			const rwbX: (number | null)[] = [];
+			const rwbY: number[] = [];
 			const roX: (number | null)[] = [];
 			const roY: number[] = [];
+
+			const getTempCAtDepth = (depthM: number): number => {
+				const sTemp = Number.isFinite(sp.surfaceTemp) ? sp.surfaceTemp : 25.0;
+				const tGrad = Number.isFinite(sp.tempGradient) ? sp.tempGradient : 30.0;
+				if (sp.measSystem === 'imperial') {
+					const tvdKft = (depthM * 3.28084) / 1000.0;
+					const tempF = sTemp + tGrad * tvdKft;
+					return Math.max(5, Math.min(250, ((tempF - 32.0) * 5.0) / 9.0));
+				}
+				return Math.max(5, Math.min(250, sTemp + tGrad * (depthM / 1000.0)));
+			};
 
 			for (const idx of indices) {
 				const d = deptAll[idx];
@@ -5882,6 +5897,25 @@
 						: getRwAtDepth(d);
 				rwX.push(!coal && Number.isFinite(rwVal) && rwVal > 0 ? rwVal : null);
 				rwY.push(d);
+
+				let rwbVal: number | null = null;
+				if (!coal) {
+					if (Number.isFinite(rwbCurve[idx]) && rwbCurve[idx] > 0) {
+						rwbVal = rwbCurve[idx];
+					} else if ((sp.rwbMode ?? 'shale') === 'constant') {
+						rwbVal = Math.max(1e-4, sp.rwb || 0.1);
+					} else if (sp.rwbMode === 'clavier_temp') {
+						const tC = getTempCAtDepth(d);
+						rwbVal = Math.max(1e-4, (0.146 * (25.0 + 21.5)) / (tC + 21.5));
+					} else {
+						const phiSh = phiShByIdx.get(idx) ?? fallbackShalePoro;
+						const mValForRwb = getMVal(idx, phitRaw[idx]) ?? mArchie;
+						const rshVal = Number.isFinite(sp.rsh) && sp.rsh > 0 ? sp.rsh : 2.0;
+						rwbVal = Math.max(1e-4, (Math.pow(Math.max(1e-3, phiSh), mValForRwb) * rshVal) / aEff);
+					}
+				}
+				rwbX.push(rwbVal !== null && Number.isFinite(rwbVal) && rwbVal > 0 ? rwbVal : null);
+				rwbY.push(d);
 
 				let roVal: number | null = null;
 				if (!coal && Number.isFinite(rwVal) && rwVal > 0) {
@@ -5901,6 +5935,7 @@
 			const rtFinite = finiteNums(rtX);
 			const roFinite = finiteNums(roX);
 			const rwFinite = finiteNums(rwX);
+			const rwbFinite = finiteNums(rwbX);
 
 			if (rtFinite.length > 0) {
 				traces.push({
@@ -5936,6 +5971,18 @@
 					xaxis: 'x',
 					line: { color: '#2563EB', width: 1.5, dash: 'dash' },
 					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Rw: %{x:.4f} ohm·m<extra></extra>`
+				});
+			}
+			if (rwbFinite.length > 0) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'Rwb',
+					x: rwbX,
+					y: rwbY.map(toDispDepth),
+					xaxis: 'x',
+					line: { color: '#7C3AED', width: 1.2, dash: 'dashdot' },
+					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>Rwb (DW bound): %{x:.4f} ohm·m<extra></extra>`
 				});
 			}
 
@@ -6407,52 +6454,61 @@
 
 			// --- TRACK 6: Sw Comparison ---
 			// X-Axis: 'x2' (xaxis2)
-			// Each model plots its native/default curve (SWT for Archie/Waxman-Smits/Dual Water;
-			// SWE for Simandoux/Indonesian).
-			const models = [
-				{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', color: '#64748B', method: 'archie' },
-				{
-					key: 'SWT_WAXMAN',
-					label: 'Waxman-Smits (SWT)',
-					color: '#2563EB',
-					method: 'waxman_smits'
-				},
-				{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', color: '#D97706', method: 'simandoux' },
-				{
-					key: 'SWE_INDONESIAN',
-					label: 'Indonesian (SWE)',
-					color: '#059669',
-					method: 'indonesian'
-				},
-				{
-					key: 'SWT_DUAL_WATER',
-					label: 'Dual Water (SWT)',
-					color: '#7C3AED',
-					method: 'dual_water'
-				}
-			] as const;
+			// Supports comparing models on their native basis, or aligned on a common Total (SWT)
+			// or Effective (SWE) basis so models are directly comparable without Swb offset.
+			const basisMode = swCompBasisMode;
+			const models =
+				basisMode === 'total'
+					? ([
+							{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', short: 'Archie', color: '#64748B', method: 'archie' },
+							{ key: 'SWT_WAXMAN', label: 'Waxman-Smits (SWT)', short: 'WS', color: '#2563EB', method: 'waxman_smits' },
+							{ key: 'SWT_SIMANDOUX', label: 'Simandoux (SWT)', short: 'Sim', color: '#D97706', method: 'simandoux' },
+							{ key: 'SWT_INDONESIAN', label: 'Indonesian (SWT)', short: 'Indon', color: '#059669', method: 'indonesian' },
+							{ key: 'SWT_DUAL_WATER', label: 'Dual Water (SWT)', short: 'DW', color: '#7C3AED', method: 'dual_water' }
+						] as const)
+					: basisMode === 'effective'
+						? ([
+								{ key: 'SWE_ARCHIE', label: 'Archie (SWE)', short: 'Archie', color: '#64748B', method: 'archie' },
+								{ key: 'SWE_WAXMAN', label: 'Waxman-Smits (SWE)', short: 'WS', color: '#2563EB', method: 'waxman_smits' },
+								{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', short: 'Sim', color: '#D97706', method: 'simandoux' },
+								{ key: 'SWE_INDONESIAN', label: 'Indonesian (SWE)', short: 'Indon', color: '#059669', method: 'indonesian' },
+								{ key: 'SWE_DUAL_WATER', label: 'Dual Water (SWE)', short: 'DW', color: '#7C3AED', method: 'dual_water' }
+							] as const)
+						: ([
+								{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', short: 'Archie(t)', color: '#64748B', method: 'archie' },
+								{ key: 'SWT_WAXMAN', label: 'Waxman-Smits (SWT)', short: 'WS(t)', color: '#2563EB', method: 'waxman_smits' },
+								{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', short: 'Sim(e)', color: '#D97706', method: 'simandoux' },
+								{ key: 'SWE_INDONESIAN', label: 'Indonesian (SWE)', short: 'Indon(e)', color: '#059669', method: 'indonesian' },
+								{ key: 'SWT_DUAL_WATER', label: 'Dual Water (SWT)', short: 'DW(t)', color: '#7C3AED', method: 'dual_water' }
+							] as const);
 
-			// Clay-bound water floor Swb = 1 - PHIE / PHIT (reference for SWT models)
+			// Clay-bound water floor Swb (prefer backend SWB curve, fallback to 1 - PHIE / PHIT)
+			const swbCurve = wellData.curves['SWB'] ?? [];
 			const swbX: (number | null)[] = [];
 			const swbY: number[] = [];
-			for (const idx of indices) {
-				const d = deptAll[idx];
-				if (!Number.isFinite(d)) continue;
-				const coal = isCoalIdx(idx);
-				const pt = phitRaw[idx];
-				const pe = phieRaw[idx];
-				if (
-					!coal &&
-					Number.isFinite(pt) &&
-					pt > 1e-4 &&
-					Number.isFinite(pe) &&
-					pe >= 0
-				) {
-					swbX.push(Math.max(0, Math.min(1, 1 - pe / pt)));
-				} else {
-					swbX.push(null);
+			if (basisMode !== 'effective') {
+				for (const idx of indices) {
+					const d = deptAll[idx];
+					if (!Number.isFinite(d)) continue;
+					const coal = isCoalIdx(idx);
+					const savedSwb = swbCurve[idx];
+					const pt = phitRaw[idx];
+					const pe = phieRaw[idx];
+					if (!coal && Number.isFinite(savedSwb) && savedSwb >= 0 && savedSwb <= 1) {
+						swbX.push(savedSwb);
+					} else if (
+						!coal &&
+						Number.isFinite(pt) &&
+						pt > 1e-4 &&
+						Number.isFinite(pe) &&
+						pe >= 0
+					) {
+						swbX.push(Math.max(0, Math.min(1, 1 - pe / pt)));
+					} else {
+						swbX.push(null);
+					}
+					swbY.push(toDispDepth(d));
 				}
-				swbY.push(toDispDepth(d));
 			}
 			const swbFinite = finiteNums(swbX);
 			if (swbFinite.length > 0) {
@@ -6580,10 +6636,11 @@
 
 			baseLayout.dragmode = 'pan';
 			const baseX = { ...baseLayout.xaxis };
-			// Track 1: Rw, Rt & Ro (decade-snapped dynamic log scale with minor gridlines)
+			// Track 1: Rw, Rwb, Rt & Ro (decade-snapped dynamic log scale with minor gridlines)
 			const minRwVal = rwFinite.length > 0 ? Math.min(...rwFinite) : 0.05;
+			const minRwbVal = rwbFinite.length > 0 ? Math.min(...rwbFinite) : minRwVal;
 			const minRtVal = rtFinite.length > 0 ? Math.min(...rtFinite) : 0.2;
-			const minResVal = Math.min(minRwVal, minRtVal, 0.02);
+			const minResVal = Math.min(minRwVal, minRwbVal, minRtVal, 0.02);
 			const xMinLog = Math.min(-2, Math.floor(Math.log10(Math.max(1e-4, minResVal))));
 			const p98Rt =
 				rtFinite.length >= 20
@@ -6814,13 +6871,6 @@
 					? `m (${EMPIRICAL_M_MODELS[sp.continuousMModel].shortLabel})`
 					: 'm (Cal)'
 				: 'm';
-			const swShortLabels: Record<string, string> = {
-				archie: 'Archie',
-				waxman_smits: 'WS',
-				simandoux: 'Sim',
-				indonesian: 'Indon',
-				dual_water: 'DW'
-			};
 			const headerTracks: SwCompHeaderTrack[] = [
 				{
 					key: 'res',
@@ -6837,6 +6887,9 @@
 							: []),
 						...(rwFinite.length > 0
 							? [{ traceName: 'Rw', label: 'Rw', title: 'Formation water resistivity (Rw)', color: '#2563EB', kind: 'dashed' as const }]
+							: []),
+						...(rwbFinite.length > 0
+							? [{ traceName: 'Rwb', label: 'Rwb', title: 'Dual Water clay-bound water resistivity (Rwb)', color: '#7C3AED', kind: 'dashed' as const }]
 							: [])
 					]
 				},
@@ -6927,7 +6980,12 @@
 				},
 				{
 					key: 'sw',
-					title: 'Sw (v/v)',
+					title:
+						basisMode === 'total'
+							? 'Swt (v/v)'
+							: basisMode === 'effective'
+								? 'Swe (v/v)'
+								: 'Sw (v/v)',
 					leftLabel: '1',
 					rightLabel: '0',
 					reversed: true,
@@ -6935,7 +6993,7 @@
 					items: [
 						...models.map((m) => ({
 							traceName: m.label,
-							label: swShortLabels[m.method] ?? m.label,
+							label: m.short,
 							title: `${m.label}${workbench.saturationParams.method === m.method ? ' (Active)' : ''}`,
 							color: m.color,
 							kind: 'solid' as const,
@@ -7378,7 +7436,13 @@
 				depthDisplay.unit,
 				sp,
 				(d: number) => wellData.resolveZoneAtDepth(d),
-				sampleFlags
+				sampleFlags,
+				{
+					phie: wellData.curves['PHIE'],
+					phitSh: wellData.curves['PHIT_SH'],
+					swb: wellData.curves['SWB'],
+					rwb: wellData.curves['RWB']
+				}
 			);
 			const { xs, ys, vshs, depths, customIdx, coal, badhole, meanM, slope, intercept, r2 } =
 				calib;
@@ -7539,7 +7603,12 @@
 			};
 			baseLayout.yaxis = {
 				...baseLayout.yaxis,
-				title: { text: 'Cementation Exponent (m)' },
+				title: {
+					text:
+						sp.waterLegMethod === 'dual_water'
+							? 'Intrinsic Cementation Exponent (m0)'
+							: 'Cementation Exponent (m)'
+				},
 				range: [1.2, 3.2],
 				fixedrange: false
 			};
@@ -12782,9 +12851,17 @@
 			void wellData.curves['VCOAL'];
 			void wellData.curves['SWT_ARCHIE'];
 			void wellData.curves['SWT_WAXMAN'];
+			void wellData.curves['SWT_SIMANDOUX'];
+			void wellData.curves['SWT_INDONESIAN'];
+			void wellData.curves['SWT_DUAL_WATER'];
+			void wellData.curves['SWE_ARCHIE'];
+			void wellData.curves['SWE_WAXMAN'];
 			void wellData.curves['SWE_SIMANDOUX'];
 			void wellData.curves['SWE_INDONESIAN'];
-			void wellData.curves['SWT_DUAL_WATER'];
+			void wellData.curves['SWE_DUAL_WATER'];
+			void wellData.curves['SWB'];
+			void wellData.curves['RWB'];
+			void swCompBasisMode;
 			void wellData.coreSamples;
 			void workbench.enhanceParams.useEnhancedLogs;
 			void workbench.lithoParams.logCorrectionMode;
@@ -12799,6 +12876,10 @@
 			void workbench.saturationParams.waterLegFitIntercept;
 			void workbench.saturationParams.qvMethod;
 			void workbench.saturationParams.rsh;
+			void workbench.saturationParams.swbMode;
+			void workbench.saturationParams.swb;
+			void workbench.saturationParams.rwbMode;
+			void workbench.saturationParams.rwb;
 			void workbench.saturationParams.swPayCutoff;
 		} else if (mode === 'toc-tracks') {
 			void wellData.curves['DEPT'];
@@ -12893,6 +12974,9 @@
 			void wellData.curves['VSHALE'];
 			void wellData.curves['VCLAY'];
 			void wellData.curves['RW'];
+			void wellData.curves['PHIT_SH'];
+			void wellData.curves['SWB'];
+			void wellData.curves['RWB'];
 			void workbench.saturationParams.continuousMModel;
 			void workbench.saturationParams.waterLegIntervalMode;
 			void workbench.saturationParams.waterLegSelectedZone;
@@ -12902,6 +12986,10 @@
 			void workbench.saturationParams.waterLegVshCutoff;
 			void workbench.saturationParams.fwl;
 			void workbench.saturationParams.rsh;
+			void workbench.saturationParams.swbMode;
+			void workbench.saturationParams.swb;
+			void workbench.saturationParams.rwbMode;
+			void workbench.saturationParams.rwb;
 			void workbench.saturationParams.surfaceTemp;
 			void workbench.saturationParams.tempGradient;
 			void workbench.saturationParams.waterSalinity;
@@ -15988,6 +16076,41 @@
 		<p class="shrink-0 px-2 py-1 text-[10px] leading-snug text-[var(--text-secondary)]">
 			{spectralNote}
 		</p>
+	{/if}
+	{#if effectiveMode === 'sw-comparison' && swCompHeaderTracks.length > 0}
+		<div
+			class="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200/80 bg-slate-50/70 px-2.5 py-0.5 text-[9.5px] text-slate-600 select-none"
+		>
+			<div class="flex items-center gap-1.5">
+				<span class="font-semibold text-slate-700">Sw Track Basis:</span>
+				<div
+					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					title="Compare saturation models on each model's native basis (SWT vs SWE) or aligned on a common Total (SWT) or Effective (SWE) basis"
+				>
+					{#each [['native', 'Native'], ['total', 'All SWT'], ['effective', 'All SWE']] as [bKey, bLbl]}
+						<button
+							type="button"
+							onclick={() => (swCompBasisMode = bKey as 'native' | 'total' | 'effective')}
+							class="h-4.5 cursor-pointer px-1.5 text-[9.5px] font-medium transition-colors not-last:border-r not-last:border-[var(--border-hairline)] {swCompBasisMode ===
+							bKey
+								? 'bg-blue-600 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{bLbl}
+						</button>
+					{/each}
+				</div>
+			</div>
+			<span class="truncate text-[9px] text-slate-500">
+				{#if swCompBasisMode === 'native'}
+					(t) = Total Swt · (e) = Effective Swe — switch to All SWT / All SWE for same-basis comparison
+				{:else if swCompBasisMode === 'total'}
+					All models aligned on Total porosity basis (PHIT · (1 − Swt))
+				{:else}
+					All models aligned on Effective porosity basis (PHIE · (1 − Swe))
+				{/if}
+			</span>
+		</div>
 	{/if}
 	{#if (effectiveMode === 'sw-comparison' || effectiveMode === 'hc-corr-qc' || effectiveMode === 'rhob-recon-qc') && swCompHeaderTracks.length > 0}
 		<div

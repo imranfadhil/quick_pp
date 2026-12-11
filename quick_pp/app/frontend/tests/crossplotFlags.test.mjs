@@ -151,3 +151,46 @@ test('calculateWaterLegCalibration excludes coal and badhole from m regression w
 	assert.equal(res.badhole.xs.length, 1);
 	assert.deepEqual(res.badhole.customIdx, [5]);
 });
+
+test('calculateWaterLegCalibration recovers intrinsic m0 in dual_water mode', () => {
+	const dept = [2500, 2501, 2502, 2503];
+	const phi = [0.16, 0.2, 0.24, 0.28];
+	const swb = [0.35, 0.25, 0.15, 0.05];
+	const phie = phi.map((p, i) => p * (1 - swb[i]));
+	const rw = 0.08;
+	const rwb = 0.045;
+	const m0True = 1.95;
+	const rt = phi.map((p, i) => {
+		const cwEff = (1 - swb[i]) / rw + swb[i] / rwb;
+		return 1.0 / (Math.pow(p, m0True) * cwEff);
+	});
+	const res = calculateWaterLegCalibration(
+		dept,
+		phi,
+		rt,
+		[0.4, 0.3, 0.2, 0.05],
+		[rw, rw, rw, rw],
+		[0, 1, 2, 3],
+		'm',
+		{
+			a: 1.0,
+			m: 2.0,
+			rsh: 2.0,
+			swbMode: 'phie_phit',
+			swb: 0.2,
+			rwbMode: 'constant',
+			rwb,
+			rwMode: 'pickett',
+			rwPickett: rw,
+			fwl: 2400,
+			waterLegIntervalMode: 'all',
+			waterLegMethod: 'dual_water',
+			waterLegVshCutoff: 0.3
+		},
+		undefined,
+		undefined,
+		{ phie }
+	);
+	assert.equal(res.validCount, 4);
+	assert.ok(Math.abs(res.meanM - m0True) < 1e-3, `Expected m0≈${m0True}, got ${res.meanM}`);
+});
