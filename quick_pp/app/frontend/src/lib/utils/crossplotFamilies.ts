@@ -99,7 +99,7 @@ export const FAMILIES: readonly FamilyDefinition[] = [
 		label: 'Method Comparison',
 		scope: 'single-well',
 		group: 'Steps 3–5 · Method Comparison',
-		views: ['porosity-comparison', 'permeability-comparison', 'sw-comparison']
+		views: ['porosity-comparison', 'permeability-comparison', 'perm-buckles', 'sw-comparison']
 	},
 	{
 		id: 'saturation-diagnostics',
@@ -268,8 +268,13 @@ export const VIEW_META: Readonly<Record<CrossplotId, ViewMeta>> = {
 	},
 	'permeability-comparison': {
 		shortLabel: 'Perm',
-		description: 'Permeability methods against depth with core overlay.',
+		description: '4-track permeability composite (Vsh/Clay, Porosity, Swirr/Fluid, Permeability) with core overlay.',
 		brush: 'none'
+	},
+	'perm-buckles': {
+		shortLabel: 'Buckles Swi',
+		description: 'Buckles (Φ vs Sw) irreducibility check and live Swirr/BVW_irr visualization for permeability.',
+		brush: 'lasso'
 	},
 	'sw-comparison': {
 		shortLabel: 'Sw Composite',

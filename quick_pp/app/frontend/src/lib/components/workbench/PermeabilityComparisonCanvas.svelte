@@ -15,16 +15,18 @@
 		{ key: 'kozeny_carman', label: 'Kozeny-Carman', shortLabel: 'K-Carman', color: '#9333ea' },
 		{ key: 'timur', label: 'Timur', shortLabel: 'Timur', color: '#ea580c' },
 		{ key: 'tixier', label: 'Tixier', shortLabel: 'Tixier', color: '#059669' },
-		{ key: 'coates', label: 'Coates-Dumanoir', shortLabel: 'Coates', color: '#be185d' }
+		{ key: 'coates', label: 'Coates', shortLabel: 'Coates', color: '#be185d' },
+		{ key: 'morris_biggs', label: 'Morris-Biggs', shortLabel: 'M-Biggs', color: '#0891b2' }
 	] as const;
 	type Method = (typeof methods)[number]['key'];
 
 	const PERM_COMP_MARGIN_L = 62;
 	const PERM_COMP_MARGIN_R = 12;
 	const PERM_COMP_DOMAINS = {
-		vsh: [0.0, 0.18] as [number, number],
-		poro: [0.205, 0.445] as [number, number],
-		perm: [0.47, 1.0] as [number, number]
+		vsh: [0.0, 0.15] as [number, number],
+		poro: [0.17, 0.34] as [number, number],
+		swirr: [0.36, 0.52] as [number, number],
+		perm: [0.54, 1.0] as [number, number]
 	};
 
 	interface PermCompHeaderItem {
@@ -193,7 +195,7 @@
 			return out;
 		};
 
-		// --- TRACK 1: VSHALE (0 -> 1 v/v) ---
+		// --- TRACK 1: Lithology / Shale Drivers (VSHALE, VCLAY, VSILT, VSH_LAM — 0 -> 1 v/v) ---
 		const vshX = maskSeries(result.vshale, 0, 1);
 		const vshFinite = finiteNums(vshX);
 		if (vshFinite.length > 0) {
@@ -207,21 +209,72 @@
 				y: depth,
 				connectgaps: false,
 				fill: 'tozerox',
-				fillcolor: 'rgba(22, 163, 74, 0.16)',
-				line: { color: '#16a34a', width: 1.5 },
+				fillcolor: 'rgba(22, 163, 74, 0.14)',
+				line: { color: '#16a34a', width: 1.4 },
 				hovertemplate: `Depth: %{y:.2f} ${unit}<br>VSHALE: %{x:.3f} v/v<extra></extra>`
 			});
 		}
+		const vclayX = maskSeries(result.vclay, 0, 1);
+		const vclayFinite = finiteNums(vclayX);
+		if (vclayFinite.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'VCLAY',
+				xaxis: 'x',
+				yaxis: 'y',
+				x: vclayX,
+				y: depth,
+				connectgaps: false,
+				line: { color: '#64748b', width: 1.2, dash: 'dash' },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>VCLAY: %{x:.3f} v/v<extra></extra>`
+			});
+		}
+		const vsiltX = maskSeries(result.vsilt, 0, 1);
+		const vsiltFinite = finiteNums(vsiltX);
+		if (vsiltFinite.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'VSILT',
+				xaxis: 'x',
+				yaxis: 'y',
+				x: vsiltX,
+				y: depth,
+				connectgaps: false,
+				line: { color: '#ca8a04', width: 1.1, dash: 'dot' },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>VSILT: %{x:.3f} v/v<extra></extra>`
+			});
+		}
+		const vshLamX = maskSeries(result.vsh_lam, 0, 1);
+		const vshLamFinite = finiteNums(vshLamX);
+		if (vshLamFinite.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'VSH_LAM',
+				xaxis: 'x',
+				yaxis: 'y',
+				x: vshLamX,
+				y: depth,
+				connectgaps: false,
+				line: { color: '#0d9488', width: 1.3 },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>VSH_LAM (TS): %{x:.3f} v/v<extra></extra>`
+			});
+		}
 
-		// --- TRACK 2: Porosity (PHIT, PHIE, CPORE — 0 -> 0.5 v/v matching center pane) ---
+		// --- TRACK 2: Porosity (PHIT, PHIE, PHIT_SAND, CPORE — 0 -> 0.5 v/v) ---
+		const activePhiCurve = result.porosity_curve ?? (result.sat_basis === 'effective' ? 'PHIE' : 'PHIT');
 		const phitSource: (number | null)[] =
 			result.phit ?? depthM.map((_, i) => wellCurveAt(wellData.curves['PHIT'], i));
 		const phieSource: (number | null)[] =
 			result.phie ?? depthM.map((_, i) => wellCurveAt(wellData.curves['PHIE'], i));
 		const phitX = maskSeries(phitSource, 0, 0.6);
 		const phieX = maskSeries(phieSource, 0, 0.6);
+		const phitSandX = maskSeries(result.phit_sand, 0, 0.6);
 		const phitFinite = finiteNums(phitX);
 		const phieFinite = finiteNums(phieX);
+		const phitSandFinite = finiteNums(phitSandX);
 
 		if (phitFinite.length > 0) {
 			traces.push({
@@ -233,7 +286,7 @@
 				x: phitX,
 				y: depth,
 				connectgaps: false,
-				line: { color: '#0284c7', width: 1.5 },
+				line: { color: '#0284c7', width: activePhiCurve === 'PHIT' ? 1.8 : 1.1 },
 				hovertemplate: `Depth: %{y:.2f} ${unit}<br>PHIT: %{x:.3f} v/v<extra></extra>`
 			});
 		}
@@ -247,8 +300,26 @@
 				x: phieX,
 				y: depth,
 				connectgaps: false,
-				line: { color: PETRO_COLORS.phie, width: 1.3, dash: 'dot' },
+				line: {
+					color: PETRO_COLORS.phie,
+					width: activePhiCurve === 'PHIE' ? 1.8 : 1.2,
+					dash: activePhiCurve === 'PHIE' ? 'solid' : 'dot'
+				},
 				hovertemplate: `Depth: %{y:.2f} ${unit}<br>PHIE: %{x:.3f} v/v<extra></extra>`
+			});
+		}
+		if (phitSandFinite.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'PHIT_SAND',
+				xaxis: 'x2',
+				yaxis: 'y',
+				x: phitSandX,
+				y: depth,
+				connectgaps: false,
+				line: { color: '#0d9488', width: 1.4, dash: 'dash' },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>PHIT_SAND (TS): %{x:.3f} v/v<extra></extra>`
 			});
 		}
 
@@ -275,7 +346,84 @@
 			});
 		}
 
-		// --- TRACK 3: Permeability (decade-snapped dynamic log scale with minor gridlines) ---
+		// --- TRACK 3: Swirr & Fluid Driver (SWIRR_USED, optional Sw overlay, GAS_FLAG shading) ---
+		const swirrUsedX = maskSeries(result.swirr_used, 0, 1);
+		const swirrUsedFinite = finiteNums(swirrUsedX);
+		const swLabel = result.sat_basis === 'effective' && result.swe ? 'SWE' : 'SWT';
+		const swSource =
+			result.sat_basis === 'effective'
+				? (result.swe ?? result.swt ?? depthM.map((_, i) => wellCurveAt(wellData.curves['SWE'] ?? wellData.curves['SWT'], i)))
+				: (result.swt ?? result.swe ?? depthM.map((_, i) => wellCurveAt(wellData.curves['SWT'] ?? wellData.curves['SWE'], i)));
+		const swOverlayX = maskSeries(swSource, 0, 1);
+		const swOverlayFinite = finiteNums(swOverlayX);
+
+		if (swOverlayFinite.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: swLabel,
+				xaxis: 'x3',
+				yaxis: 'y',
+				x: swOverlayX,
+				y: depth,
+				connectgaps: false,
+				line: { color: '#38bdf8', width: 1.1, dash: 'dot' },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>${swLabel}: %{x:.3f} v/v<extra></extra>`
+			});
+		}
+		if (swirrUsedFinite.length > 0) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'SWIRR',
+				xaxis: 'x3',
+				yaxis: 'y',
+				x: swirrUsedX,
+				y: depth,
+				connectgaps: false,
+				fill: 'tozerox',
+				fillcolor: 'rgba(217, 119, 6, 0.12)',
+				line: { color: '#d97706', width: 1.8 },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>Swirr used: %{x:.3f} v/v<extra></extra>`
+			});
+		}
+
+		// Gas interval shading on Track 3 (highlights where Morris-Biggs auto switches C=250 -> 79)
+		const gasShapes: Record<string, unknown>[] = [];
+		const gasMask = result.gas_mask;
+		let hasGasFlag = false;
+		if (gasMask && gasMask.length === depth.length) {
+			let runStart: number | null = null;
+			for (let i = 0; i <= depth.length; i++) {
+				const isGas = i < depth.length && Boolean(gasMask[i]) && !coalMaskAt(i);
+				if (isGas && runStart === null) {
+					runStart = i;
+					hasGasFlag = true;
+				} else if (!isGas && runStart !== null) {
+					const endIdx = i - 1;
+					const y0 = depth[runStart];
+					const y1 =
+						endIdx === runStart && endIdx + 1 < depth.length
+							? depth[endIdx] + (depth[endIdx + 1] - depth[endIdx]) * 0.5
+							: depth[endIdx];
+					gasShapes.push({
+						type: 'rect',
+						xref: 'x3',
+						yref: 'y',
+						x0: 0,
+						x1: 1,
+						y0,
+						y1,
+						fillcolor: 'rgba(239, 68, 68, 0.12)',
+						line: { width: 0 },
+						layer: 'below'
+					});
+					runStart = null;
+				}
+			}
+		}
+
+		// --- TRACK 4: Permeability (decade-snapped dynamic log scale with minor gridlines) ---
 		const plottedMethods = methods.filter(
 			(item) => selected.includes(item.key) && result?.curves[item.key]
 		);
@@ -289,7 +437,7 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: m.label,
-				xaxis: 'x3',
+				xaxis: 'x4',
 				yaxis: 'y',
 				x: permX,
 				y: depth,
@@ -312,13 +460,35 @@
 				type: 'scatter',
 				mode: 'lines',
 				name: 'PERM_TRANS',
-				xaxis: 'x3',
+				xaxis: 'x4',
 				yaxis: 'y',
 				x: permTransX,
 				y: depth,
 				connectgaps: false,
 				line: { color: '#7c3aed', width: 1.5, dash: 'dash' },
 				hovertemplate: `Depth: %{y:.2f} ${unit}<br>PERM_TRANS: %{x:.3g} mD<extra></extra>`
+			});
+		}
+
+		// Optional DST-adjusted permeability (PERM_DST) for side-by-side comparison
+		const permDstSource = wellData.curves['PERM_DST']
+			? depthM.map((_, i) => wellCurveAt(wellData.curves['PERM_DST'], i))
+			: null;
+		const permDstX = maskSeries(permDstSource, 1e-6, 1e8);
+		const permDstFinite = finiteNums(permDstX);
+		if (permDstFinite.length > 0) {
+			for (const v of permDstFinite) allPermFinite.push(v);
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'PERM_DST',
+				xaxis: 'x4',
+				yaxis: 'y',
+				x: permDstX,
+				y: depth,
+				connectgaps: false,
+				line: { color: '#b45309', width: 1.5, dash: 'dot' },
+				hovertemplate: `Depth: %{y:.2f} ${unit}<br>PERM_DST: %{x:.3g} mD<extra></extra>`
 			});
 		}
 
@@ -331,7 +501,7 @@
 				type: 'scatter',
 				mode: 'markers',
 				name: 'CPERM',
-				xaxis: 'x3',
+				xaxis: 'x4',
 				yaxis: 'y',
 				x: matchedPerm.map((sample) => sample.permeability),
 				y: matchedPerm.map((sample) => depthFromMeters(sample.depth, unit)),
@@ -376,14 +546,24 @@
 		headerTracks = [
 			{
 				key: 'vsh',
-				title: 'VSHALE (v/v)',
+				title: 'Litho / Vsh (v/v)',
 				leftLabel: '0',
 				rightLabel: '1',
 				domain: PERM_COMP_DOMAINS.vsh,
-				items:
-					vshFinite.length > 0
-						? [{ traceName: 'VSHALE', label: 'VSHALE', title: 'Shale volume (v/v)', color: '#16a34a', kind: 'fill' }]
-						: []
+				items: [
+					...(vshFinite.length > 0
+						? [{ traceName: 'VSHALE', label: 'VSH', title: 'Shale volume (v/v)', color: '#16a34a', kind: 'fill' as const }]
+						: []),
+					...(vclayFinite.length > 0
+						? [{ traceName: 'VCLAY', label: 'VCL', title: 'Clay volume — drives Choo attenuation', color: '#64748b', kind: 'dashed' as const }]
+						: []),
+					...(vsiltFinite.length > 0
+						? [{ traceName: 'VSILT', label: 'VSL', title: 'Silt volume — drives Choo attenuation', color: '#ca8a04', kind: 'dotted' as const }]
+						: []),
+					...(vshLamFinite.length > 0
+						? [{ traceName: 'VSH_LAM', label: 'V_LAM', title: 'Thomas-Stieber laminated shale (kh = (1−V_lam)·k_sand)', color: '#0d9488', kind: 'solid' as const }]
+						: [])
+				]
 			},
 			{
 				key: 'poro',
@@ -393,13 +573,31 @@
 				domain: PERM_COMP_DOMAINS.poro,
 				items: [
 					...(phitFinite.length > 0
-						? [{ traceName: 'PHIT', label: 'PHIT', title: 'Total porosity (PHIT)', color: '#0284c7', kind: 'solid' as const }]
+						? [{ traceName: 'PHIT', label: 'PHIT', title: 'Total porosity (PHIT)', color: '#0284c7', kind: 'solid' as const, emphasized: activePhiCurve === 'PHIT' }]
 						: []),
 					...(phieFinite.length > 0
-						? [{ traceName: 'PHIE', label: 'PHIE', title: 'Effective porosity (PHIE)', color: PETRO_COLORS.phie, kind: 'dotted' as const }]
+						? [{ traceName: 'PHIE', label: 'PHIE', title: 'Effective porosity (PHIE)', color: PETRO_COLORS.phie, kind: activePhiCurve === 'PHIE' ? ('solid' as const) : ('dotted' as const), emphasized: activePhiCurve === 'PHIE' }]
+						: []),
+					...(phitSandFinite.length > 0
+						? [{ traceName: 'PHIT_SAND', label: 'Φ_SD', title: 'Thomas-Stieber sand-lamina porosity', color: '#0d9488', kind: 'dashed' as const }]
 						: []),
 					...(matchedPoro.length > 0
 						? [{ traceName: 'CPORE', label: 'CPORE', title: 'Core porosity plugs (CPORE)', color: '#0f172a', kind: 'marker' as const }]
+						: [])
+				]
+			},
+			{
+				key: 'swirr',
+				title: hasGasFlag ? 'Swirr / Gas (v/v)' : 'Swirr / Sw (v/v)',
+				leftLabel: '0',
+				rightLabel: '1',
+				domain: PERM_COMP_DOMAINS.swirr,
+				items: [
+					...(swirrUsedFinite.length > 0
+						? [{ traceName: 'SWIRR', label: 'Swirr', title: 'Active irreducible Sw used by Timur/Tixier/Coates/Morris-Biggs', color: '#d97706', kind: 'solid' as const, emphasized: true }]
+						: []),
+					...(swOverlayFinite.length > 0
+						? [{ traceName: swLabel, label: swLabel, title: `Log water saturation (${swLabel}) — transition zones have ${swLabel} > Swirr`, color: '#38bdf8', kind: 'dotted' as const }]
 						: [])
 				]
 			},
@@ -420,6 +618,9 @@
 					})),
 					...(permTransFinite.length > 0
 						? [{ traceName: 'PERM_TRANS', label: 'P_TRANS', title: 'Rock-type calibrated permeability transform (PERM_TRANS)', color: '#7c3aed', kind: 'dashed' as const }]
+						: []),
+					...(permDstFinite.length > 0
+						? [{ traceName: 'PERM_DST', label: 'P_DST', title: 'DST kh-calibrated permeability (PERM_DST)', color: '#b45309', kind: 'dotted' as const }]
 						: []),
 					...(matchedPerm.length > 0
 						? [{ traceName: 'CPERM', label: 'CPERM', title: 'Core permeability plugs (CPERM)', color: '#0f172a', kind: 'marker' as const }]
@@ -443,7 +644,8 @@
 			margin: { l: PERM_COMP_MARGIN_L, r: PERM_COMP_MARGIN_R, t: 6, b: 24 },
 			xaxis: { ...axisCommon, domain: PERM_COMP_DOMAINS.vsh, range: [0, 1] },
 			xaxis2: { ...axisCommon, domain: PERM_COMP_DOMAINS.poro, range: POROSITY_RANGE },
-			xaxis3: {
+			xaxis3: { ...axisCommon, domain: PERM_COMP_DOMAINS.swirr, range: [0, 1] },
+			xaxis4: {
 				...axisCommon,
 				domain: PERM_COMP_DOMAINS.perm,
 				type: 'log',
@@ -457,6 +659,7 @@
 					gridwidth: 1
 				}
 			},
+			shapes: gasShapes,
 			yaxis: {
 				title: {
 					text: `Depth (${unit})`,
@@ -497,7 +700,44 @@
 </script>
 
 <div class="flex h-full flex-col overflow-auto bg-[var(--bg-surface)] p-2 text-xs">
-	<strong>Permeability methods vs core</strong>
+	<div class="flex flex-wrap items-center justify-between gap-1">
+		<strong>Permeability Composite vs Core</strong>
+		<div class="flex flex-wrap items-center gap-1">
+			{#if result?.porosity_curve || result?.sat_basis}
+				<span class="mono-num rounded-2xs border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[9.5px] font-medium text-slate-700">
+					Φ: {result.porosity_curve ?? (result.sat_basis === 'effective' ? 'PHIE' : 'PHIT')}
+				</span>
+			{/if}
+			{#if result?.swirr_info}
+				{@const si = result.swirr_info}
+				<span
+					class="mono-num rounded-2xs border px-1.5 py-0.5 text-[9.5px] font-medium {si.circularity_risk
+						? 'border-amber-300 bg-amber-50 text-amber-900'
+						: 'border-amber-200/80 bg-amber-50/50 text-amber-900'}"
+					title={si.warnings.join(' ')}
+				>
+					Swirr: {si.mode_used === 'curve'
+						? `${si.curve_used ?? 'SWIRR'} (${si.coverage_pct.toFixed(0)}%)`
+						: si.mode_used === 'buckles'
+							? 'Buckles BVW/φ'
+							: 'Constant'}{si.median !== null ? ` · med ${si.median.toFixed(3)}` : ''}{si.circularity_risk ? ' ⚠' : ''}
+				</span>
+			{/if}
+			{#if result?.mb_fluid_summary && (selected.includes('morris_biggs') || workbench.permParams.method === 'morris_biggs')}
+				<span class="mono-num rounded-2xs border border-cyan-200 bg-cyan-50/70 px-1.5 py-0.5 text-[9.5px] font-medium text-cyan-900">
+					MB: {result.mb_fluid_summary}
+				</span>
+			{/if}
+			<button
+				type="button"
+				onclick={() => (workbench.crossplotTemplateOverride = 'perm-buckles')}
+				class="rounded-2xs border border-blue-200 bg-blue-50/80 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-700 hover:bg-blue-100"
+				title="Open Buckles & Swirr Analysis plot to inspect BVW_irr and Swirr vs porosity"
+			>
+				Buckles / Swirr ↗
+			</button>
+		</div>
+	</div>
 	<p class="my-1 text-[10px] text-[var(--text-secondary)]">Read-only results from the latest permeability run; active PERM is not changed.</p>
 	{#if unsupported}
 		<p class="text-amber-700">Clear the brushed calculation filter and use depth or zone filters for comparison.</p>

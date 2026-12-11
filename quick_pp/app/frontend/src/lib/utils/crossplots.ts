@@ -11,6 +11,7 @@ export type CrossplotId =
 	| 'sw-comparison'
 	| 'porosity-comparison'
 	| 'permeability-comparison'
+	| 'perm-buckles'
 	| 'bqv'
 	| 'water-leg-m'
 	| 'fluid-typing'
@@ -184,7 +185,12 @@ export const CROSSPLOTS: readonly CrossplotDefinition[] = [
 	},
 	{
 		id: 'permeability-comparison',
-		label: 'Permeability Methods vs Depth + Core',
+		label: 'Permeability Composite vs Depth (+ Vsh, Φ, Swirr, Core)',
+		single: { group: 'Step 4 · Permeability', steps: ['perm'] }
+	},
+	{
+		id: 'perm-buckles',
+		label: 'Buckles & Swirr Analysis (Φ vs Sw / Swirr)',
 		single: { group: 'Step 4 · Permeability', steps: ['perm'] }
 	},
 	{

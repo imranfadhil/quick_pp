@@ -164,6 +164,7 @@
 	import VshCalibrationPanel from '$lib/components/workbench/VshCalibrationPanel.svelte';
 	import PorosityComparisonCanvas from '$lib/components/workbench/PorosityComparisonCanvas.svelte';
 	import PermeabilityComparisonCanvas from '$lib/components/workbench/PermeabilityComparisonCanvas.svelte';
+	import PermBucklesCanvas from '$lib/components/workbench/PermBucklesCanvas.svelte';
 	import RtExplainabilityCanvas from '$lib/components/workbench/RtExplainabilityCanvas.svelte';
 	import { getJson } from '$lib/api/client';
 	import { satCurvesForMethod } from '$lib/utils/satBasis';
@@ -12524,7 +12525,7 @@
 	$effect(() => {
 		if (!PlotlyLib || !plotEl) return;
 		const mode = effectiveMode;
-		if (mode === 'porosity-comparison' || mode === 'permeability-comparison') return;
+		if (mode === 'porosity-comparison' || mode === 'permeability-comparison' || mode === 'perm-buckles') return;
 		void wellData.visibleIndices;
 		void workbench.selectedZones;
 		void workbench.depthFilter;
@@ -16265,6 +16266,7 @@
 		class="relative min-h-0 flex-1 overflow-hidden"
 		style:display={effectiveMode === 'porosity-comparison' ||
 		effectiveMode === 'permeability-comparison' ||
+		effectiveMode === 'perm-buckles' ||
 		isRtExplainView
 			? 'none'
 			: undefined}
@@ -16299,6 +16301,8 @@
 		<div class="min-h-0 flex-1"><PorosityComparisonCanvas /></div>
 	{:else if effectiveMode === 'permeability-comparison'}
 		<div class="min-h-0 flex-1"><PermeabilityComparisonCanvas /></div>
+	{:else if effectiveMode === 'perm-buckles'}
+		<div class="min-h-0 flex-1"><PermBucklesCanvas /></div>
 	{:else if isRtExplainView}
 		<div class="min-h-0 flex-1"><RtExplainabilityCanvas /></div>
 	{/if}

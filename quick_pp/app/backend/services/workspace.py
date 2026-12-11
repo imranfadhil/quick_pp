@@ -114,9 +114,13 @@ from quick_pp.machine_learning.feature_engineering import (
     coal_flagging_from_df,
 )
 from quick_pp.permeability import (
+    buckles_swirr,
+    calibrate_empirical_permeability,
     choo_permeability,
     coates_permeability,
+    convert_swirr_basis,
     kozeny_carman_permeability,
+    morris_biggs_permeability,
     timur_permeability,
     tixier_permeability,
 )
@@ -4095,15 +4099,82 @@ class WorkspacePermeabilityRequest(WorkspaceFilterBase):
     lithology_model: Optional[str] = Field(None, description="Active lithology model")
     method: str = Field(
         "choo",
-        description="Permeability model: 'choo', 'timur', 'tixier', 'coates', or 'kozeny_carman'",
+        description="Permeability model: 'choo', 'timur', 'tixier', 'coates', 'morris_biggs', or 'kozeny_carman'",
     )
-    m: float = Field(2.0, description="Cementation/tortuosity exponent")
-    A: float = Field(1e6, description="Choo constant A")
-    B: float = Field(3.0, description="Choo constant B")
-    C: float = Field(2.0, description="Choo constant C")
+    m: float = Field(
+        2.0, description="Choo cementation exponent (used when auto_B is True)"
+    )
+    A: float = Field(1e6, description="Choo prefactor constant A")
+    B: Optional[float] = Field(
+        3.0,
+        description="Choo porosity exponent B (ignored when auto_B is True or B is None)",
+    )
+    C: float = Field(
+        1.78, description="Choo pore-geometry constant C (used when auto_B is True)"
+    )
+    auto_B: bool = Field(
+        False,
+        description="Compute Choo porosity exponent B = m * ((2 / C) + 1) + 2 from m and C",
+    )
+    c_clay: float = Field(6.0, description="Choo clay log10 attenuation coefficient")
+    c_silt: float = Field(3.0, description="Choo silt log10 attenuation coefficient")
     s: float = Field(0.01, description="Kozeny-Carman specific surface area factor")
+    timur_a: float = Field(0.136, gt=0.0, description="Timur (1968) prefactor a")
+    timur_b: float = Field(4.4, gt=0.0, description="Timur (1968) porosity exponent b")
+    timur_c: float = Field(2.0, gt=0.0, description="Timur (1968) Swirr exponent c")
+    coates_a: float = Field(1.0, gt=0.0, description="Coates (1974) constant a")
+    coates_b: float = Field(2.0, gt=0.0, description="Coates inner porosity exponent b")
+    coates_c: float = Field(2.0, gt=0.0, description="Coates outer exponent c")
+    tixier_c: float = Field(250.0, gt=0.0, description="Tixier (1949) prefactor C")
+    mb_fluid: Literal["oil", "gas", "auto", "custom"] = Field(
+        "oil",
+        description="Morris-Biggs fluid preset: 'oil' (C=250), 'gas' (C=79), 'auto' (from GAS_FLAG/FLUID_TYPE), or 'custom'",
+    )
+    mb_c: float = Field(
+        250.0, gt=0.0, description="Morris-Biggs (1967) prefactor C (250 oil, 79 gas)"
+    )
     swirr: float = Field(
-        0.2, description="Irreducible water saturation for Timur/Tixier/Coates"
+        0.2,
+        gt=0.0,
+        lt=1.0,
+        description="Constant or fallback irreducible water saturation (fraction v/v)",
+    )
+    swirr_mode: Literal["constant", "curve", "buckles"] = Field(
+        "constant",
+        description="Swirr source: 'constant', 'curve' (SWIRR/SWI log), or 'buckles' (BVW_irr / phi)",
+    )
+    swirr_curve: Optional[str] = Field(
+        None,
+        description="Optional curve name when swirr_mode='curve' (auto-detects SWIRR/SWI/SW_IRR/SWIR if omitted)",
+    )
+    swirr_values: Optional[List[Optional[float]]] = Field(
+        None, description="Optional client-side SWIRR array fallback"
+    )
+    swirr_fallback: Literal["constant", "null"] = Field(
+        "constant",
+        description="Handling of null/missing rows when swirr_mode='curve': 'constant' (fill with swirr) or 'null'",
+    )
+    swirr_basis: Literal["auto", "total", "effective"] = Field(
+        "auto",
+        description="Porosity basis of input SWIRR ('auto' detects from provenance or assumes active porosity basis)",
+    )
+    swirr_min: float = Field(
+        0.02, gt=0.0, lt=0.5, description="Lower physical clamp for Swirr"
+    )
+    swirr_max: float = Field(
+        0.99, gt=0.5, le=0.999, description="Upper physical clamp for Swirr"
+    )
+    bvw_irr: float = Field(
+        0.04,
+        gt=0.0,
+        lt=0.5,
+        description="Constant bulk volume irreducible water (v/v) for swirr_mode='buckles'",
+    )
+    perm_min: Optional[float] = Field(
+        1e-4, description="Lower physical clamp for PERM (mD), None to disable"
+    )
+    perm_max: Optional[float] = Field(
+        1e5, description="Upper physical clamp for PERM (mD), None to disable"
     )
     depths: Optional[List[float]] = Field(
         None, description="Optional client-side depth array fallback"
@@ -4145,6 +4216,13 @@ class WorkspacePermeabilityRequest(WorkspaceFilterBase):
     )
     vsh_str: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side VSH_STR array fallback"
+    )
+
+
+class WorkspacePermeabilityCalibrateRequest(WorkspacePermeabilityRequest):
+    fit_exponents: bool = Field(
+        False,
+        description="When True and matched plug count/spread permit, fit bounded exponents in addition to prefactor",
     )
 
 
@@ -8496,11 +8574,15 @@ def _batch_evaluate_zone(
                 update={
                     "depths": None,
                     "phit": None,
+                    "phie": None,
                     "vclay": None,
+                    "vshale": None,
                     "vsilt": None,
                     "phit_sand": None,
                     "vsh_lam": None,
                     "vsh_dis": None,
+                    "vsh_str": None,
+                    "swirr_values": None,
                 }
             ),
         )
@@ -12270,89 +12352,396 @@ def _merge_request_fallback_curves(
     return out
 
 
+def _get_well_swirr_provenance(project_id: int, well_name: str) -> Dict[str, Any]:
+    """Read lightweight SWIRR provenance (e.g. which permeability curve generated SWIRR)."""
+    for w_key in {well_name, resolve_db_well_name(project_id, well_name)}:
+        eph = _ephemeral_well_configs.get((project_id, w_key))
+        if isinstance(eph, dict) and isinstance(eph.get("swirr_provenance"), dict):
+            return dict(eph["swirr_provenance"])
+    try:
+        with get_db() as session:
+            well_orm = _find_well_orm(session, project_id, well_name)
+            if (
+                well_orm
+                and isinstance(well_orm.config_data, dict)
+                and isinstance(well_orm.config_data.get("swirr_provenance"), dict)
+            ):
+                return dict(well_orm.config_data["swirr_provenance"])
+    except Exception:
+        pass
+    return {}
+
+
+def _resolve_perm_swirr(
+    project_id: int,
+    well_name: str,
+    df: pd.DataFrame,
+    phi_eval: pd.Series,
+    active_phi_col: str,
+    active_phi_basis: str,
+    req: WorkspacePermeabilityRequest,
+    use_ts: bool,
+) -> Tuple[pd.Series, Dict[str, Any]]:
+    """Resolve depth-aligned Swirr for empirical permeability equations with provenance & basis checks."""
+    s_min = float(min(req.swirr_min, req.swirr_max - 1e-3))
+    s_max = float(max(req.swirr_max, s_min + 1e-3))
+    fallback_const = float(np.clip(req.swirr, s_min, s_max))
+    mode = str(req.swirr_mode or "constant").strip().lower()
+    valid_phi_mask = phi_eval.notna() & (phi_eval > 0.0)
+    n_valid_phi = int(valid_phi_mask.sum())
+
+    warnings: List[str] = []
+    notes: List[str] = []
+    curve_used: Optional[str] = None
+    source_basis: Optional[str] = None
+    circularity_risk = False
+    fallback_rows = 0
+    mode_used = mode
+
+    if mode == "buckles":
+        sw_vals = buckles_swirr(
+            phi_eval.to_numpy(dtype=float),
+            bvw_irr=float(req.bvw_irr),
+            swirr_min=s_min,
+            swirr_max=s_max,
+        )
+        swirr_s = pd.Series(
+            np.asarray(sw_vals, dtype=float), index=df.index, dtype=float
+        )
+        source_basis = active_phi_basis
+        notes.append(
+            f"Buckles hyperbola: Swirr = clip({req.bvw_irr:.3f} / {active_phi_col}, {s_min:.2f}, {s_max:.2f})"
+        )
+    elif mode == "curve":
+        candidates: List[str] = []
+        if req.swirr_curve:
+            candidates.append(str(req.swirr_curve).strip())
+        for alias in ("SWIRR", "SWI", "SW_IRR", "SWIR"):
+            if alias not in candidates:
+                candidates.append(alias)
+
+        found_series: Optional[pd.Series] = None
+        for cand in candidates:
+            if cand in df.columns:
+                ss = pd.to_numeric(df[cand], errors="coerce")
+                valid_pos = ss.dropna()
+                valid_pos = valid_pos[valid_pos > 0.0]
+                if not valid_pos.empty:
+                    if float(valid_pos.quantile(0.98)) > 1.5:
+                        ss = ss / 100.0
+                        notes.append(f"Converted {cand} from % to fraction (v/v).")
+                    ss = ss.where(ss > 0.0, np.nan).clip(s_min, s_max)
+                    found_series = ss
+                    curve_used = cand
+                    break
+
+        if found_series is None:
+            if req.swirr_fallback == "constant":
+                mode_used = "constant"
+                swirr_s = pd.Series(fallback_const, index=df.index, dtype=float)
+                fallback_rows = n_valid_phi
+                warnings.append(
+                    f"No valid SWIRR curve found; fell back to constant Swirr={fallback_const:.3f}."
+                )
+            else:
+                raise ValueError(
+                    "No valid SWIRR curve (SWIRR/SWI/SW_IRR/SWIR) found in well data. "
+                    "Switch Swirr source to Constant/Buckles or enable Constant fallback."
+                )
+        else:
+            prov = _get_well_swirr_provenance(project_id, well_name)
+            if curve_used and curve_used.upper() == "SWIRR" and prov:
+                perm_driver = str(prov.get("perm_col_used") or "").upper()
+                if perm_driver == "PERM":
+                    circularity_risk = True
+                    warnings.append(
+                        "Circularity risk: SWIRR was modelled from empirical PERM rather than "
+                        "core-calibrated PERM_TRANS. Prefer NMR/imported SWIRR or run Multi-Well "
+                        "Perm Transform -> SCAL Swirr before feeding SWIRR back into empirical PERM."
+                    )
+                elif perm_driver:
+                    notes.append(
+                        f"SWIRR provenance: SCAL model driven by {perm_driver}."
+                    )
+                prov_basis = str(prov.get("sat_basis") or "").lower()
+                if prov_basis in ("total", "effective"):
+                    source_basis = prov_basis
+
+            if req.swirr_basis in ("total", "effective"):
+                source_basis = req.swirr_basis
+            elif source_basis is None:
+                source_basis = active_phi_basis
+
+            swirr_s = found_series.copy()
+            missing_on_phi = valid_phi_mask & swirr_s.isna()
+            if missing_on_phi.any():
+                if req.swirr_fallback == "constant":
+                    fallback_rows = int(missing_on_phi.sum())
+                    swirr_s.loc[missing_on_phi] = fallback_const
+                    notes.append(
+                        f"Filled {fallback_rows} null {curve_used} row(s) with fallback Swirr={fallback_const:.3f}."
+                    )
+                else:
+                    notes.append(
+                        f"{int(missing_on_phi.sum())} valid porosity row(s) have null {curve_used} (left null)."
+                    )
+    else:
+        swirr_s = pd.Series(fallback_const, index=df.index, dtype=float)
+        source_basis = (
+            req.swirr_basis
+            if req.swirr_basis in ("total", "effective")
+            else active_phi_basis
+        )
+
+    # Convert Swirr basis if explicitly/provenance mismatched with active porosity basis
+    basis_converted = False
+    if (
+        source_basis in ("total", "effective")
+        and source_basis != active_phi_basis
+        and "PHIT" in df.columns
+        and "PHIE" in df.columns
+    ):
+        pt_s = pd.to_numeric(df["PHIT"], errors="coerce")
+        pe_s = pd.to_numeric(df["PHIE"], errors="coerce")
+        if pt_s.notna().any() and pe_s.notna().any():
+            converted = convert_swirr_basis(
+                swirr_s.to_numpy(dtype=float),
+                pt_s.to_numpy(dtype=float),
+                pe_s.to_numpy(dtype=float),
+                from_basis=source_basis,
+                to_basis=active_phi_basis,
+                swirr_min=s_min,
+                swirr_max=s_max,
+            )
+            swirr_s = pd.Series(
+                np.asarray(converted, dtype=float), index=df.index, dtype=float
+            )
+            basis_converted = True
+            notes.append(
+                f"Converted Swirr from {source_basis} to {active_phi_basis} basis to match {active_phi_col}."
+            )
+
+    if use_ts and mode_used == "curve":
+        warnings.append(
+            "Thomas-Stieber thin-bed mode applies bulk SWIRR curve to sand laminae (PHIT_SAND); "
+            "verify SWIRR is not inflated by laminated shale bound water."
+        )
+
+    valid_sw = swirr_s[valid_phi_mask].dropna()
+    covered_from_curve = (
+        max(0, int(len(valid_sw)) - fallback_rows)
+        if mode_used == "curve"
+        else int(len(valid_sw))
+    )
+    coverage_pct = (
+        round(100.0 * covered_from_curve / n_valid_phi, 1) if n_valid_phi > 0 else 0.0
+    )
+
+    swirr_info: Dict[str, Any] = {
+        "mode_requested": mode,
+        "mode_used": mode_used,
+        "curve_used": curve_used,
+        "source_basis": source_basis,
+        "target_basis": active_phi_basis,
+        "basis_converted": basis_converted,
+        "circularity_risk": circularity_risk,
+        "coverage_pct": coverage_pct,
+        "fallback_rows": fallback_rows,
+        "min": round(float(valid_sw.min()), 4) if not valid_sw.empty else None,
+        "median": round(float(valid_sw.median()), 4) if not valid_sw.empty else None,
+        "max": round(float(valid_sw.max()), 4) if not valid_sw.empty else None,
+        "warnings": warnings,
+        "notes": notes,
+    }
+    return swirr_s, swirr_info
+
+
+def _resolve_morris_biggs_c(
+    df: pd.DataFrame, valid_mask: pd.Series, req: WorkspacePermeabilityRequest
+) -> Tuple[np.ndarray, str]:
+    """Resolve Morris-Biggs fluid constant C (250 oil, 79 gas, auto from fluid flags, or custom)."""
+    n_valid = int(valid_mask.sum())
+    mode = str(req.mb_fluid or "oil").strip().lower()
+    if mode == "oil":
+        return np.full(n_valid, 250.0, dtype=float), "oil (C=250)"
+    if mode == "gas":
+        return np.full(n_valid, 79.0, dtype=float), "gas (C=79)"
+    if mode == "custom":
+        c_val = float(req.mb_c)
+        return np.full(n_valid, c_val, dtype=float), f"custom (C={c_val:g})"
+
+    # Auto mode: switch 79 for gas intervals, 250 otherwise
+    gas_mask = pd.Series(False, index=df.index, dtype=bool)
+    if "GAS_FLAG" in df.columns:
+        gas_mask |= pd.to_numeric(df["GAS_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+    if "FLUID_TYPE" in df.columns:
+        ft = df["FLUID_TYPE"].astype(str).str.strip().str.lower()
+        gas_mask |= ft.isin(("gas", "g", "condensate", "gas_condensate"))
+    sub_gas = gas_mask[valid_mask].to_numpy(dtype=bool)
+    c_arr = np.where(sub_gas, 79.0, 250.0)
+    n_gas = int(np.sum(sub_gas))
+    label = (
+        f"auto ({n_gas}/{n_valid} gas C=79, rest oil C=250)"
+        if n_gas > 0
+        else "auto (no gas flags -> oil C=250)"
+    )
+    return c_arr, label
+
+
+def _prepare_perm_context(
+    project_id: int, well_name: str, req: WorkspacePermeabilityRequest
+) -> Dict[str, Any]:
+    """Shared input preparation for workspace_permeability and workspace_permeability_calibrate."""
+    if (req.lithology_model or "").lower() == "vsh_bulk" and req.use_thomas_stieber:
+        raise ValueError(
+            "Thomas-Stieber permeability is not supported with the bulk-shale model"
+        )
+    df = _get_filtered_well_df(
+        project_id, well_name, req.min_depth, req.max_depth, req.zones
+    )
+    basis_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
+    swirr_target_col = str(req.swirr_curve or "SWIRR").strip() or "SWIRR"
+    df = _merge_request_fallback_curves(
+        df,
+        depths=req.depths,
+        curve_arrays={
+            "PHIT": req.phit,
+            "PHIE": req.phie,
+            "VCLAY": req.vclay,
+            "VSHALE": req.vshale,
+            "VSILT": req.vsilt,
+            "PHIT_SAND": req.phit_sand,
+            "VSH_LAM": req.vsh_lam,
+            "VSH_DIS": req.vsh_dis,
+            "VSH_STR": req.vsh_str,
+            swirr_target_col: req.swirr_values,
+        },
+    )
+    method = req.method.lower()
+    if (
+        method != "choo"
+        and basis_contract.basis == "effective"
+        and "PHIE" in df.columns
+        and pd.to_numeric(df["PHIE"], errors="coerce").notna().any()
+    ):
+        active_phi_col = "PHIE"
+        active_phi_basis = "effective"
+    elif (
+        "PHIT" in df.columns
+        and pd.to_numeric(df["PHIT"], errors="coerce").notna().any()
+    ):
+        active_phi_col = "PHIT"
+        active_phi_basis = "total"
+    elif (
+        "PHIE" in df.columns
+        and pd.to_numeric(df["PHIE"], errors="coerce").notna().any()
+    ):
+        active_phi_col = "PHIE"
+        active_phi_basis = "effective"
+    else:
+        raise ValueError(
+            f"{basis_contract.phi_col} curve not found in well data. Compute and save porosity first."
+        )
+
+    phit = pd.to_numeric(df[active_phi_col], errors="coerce")
+    use_ts = (
+        bool(req.use_thomas_stieber)
+        and "PHIT_SAND" in df.columns
+        and pd.to_numeric(df["PHIT_SAND"], errors="coerce").notna().any()
+    )
+    phit_eval = (
+        pd.to_numeric(df["PHIT_SAND"], errors="coerce").fillna(phit) if use_ts else phit
+    )
+    vsh_lam_s = (
+        pd.to_numeric(df["VSH_LAM"], errors="coerce").fillna(0.0).clip(0.0, 0.99)
+        if (use_ts and "VSH_LAM" in df.columns)
+        else pd.Series(0.0, index=df.index, dtype=float)
+    )
+    coal_or_zero_phi = phit.notna() & (phit <= 0.0)
+    if "COAL_FLAG" in df.columns:
+        coal_or_zero_phi = coal_or_zero_phi | (
+            pd.to_numeric(df["COAL_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+        )
+    if "VCOAL" in df.columns:
+        coal_or_zero_phi = coal_or_zero_phi | (
+            pd.to_numeric(df["VCOAL"], errors="coerce").fillna(0.0) >= 0.5
+        )
+
+    bh_col = next(
+        (c for c in ("BADHOLE", "BAD_HOLE", "BAD_HOLE_FLAG") if c in df.columns),
+        None,
+    )
+    bh_mask = (
+        pd.to_numeric(df[bh_col], errors="coerce").fillna(0.0) >= 0.5
+        if bh_col
+        else pd.Series(False, index=df.index, dtype=bool)
+    )
+    cperm_col = next((c for c in ("CPERM", "KPERM") if c in df.columns), None)
+    cperm_s = (
+        pd.to_numeric(df[cperm_col], errors="coerce")
+        if cperm_col
+        else pd.Series(np.nan, index=df.index, dtype=float)
+    )
+
+    swirr_s: Optional[pd.Series] = None
+    swirr_info: Optional[Dict[str, Any]] = None
+    if method in ("timur", "tixier", "coates", "morris_biggs"):
+        swirr_s, swirr_info = _resolve_perm_swirr(
+            project_id,
+            well_name,
+            df,
+            phit_eval,
+            active_phi_col,
+            active_phi_basis,
+            req,
+            use_ts,
+        )
+
+    return {
+        "df": df,
+        "method": method,
+        "basis_contract": basis_contract,
+        "active_phi_col": active_phi_col,
+        "active_phi_basis": active_phi_basis,
+        "phit": phit,
+        "phit_eval": phit_eval,
+        "use_ts": use_ts,
+        "vsh_lam_s": vsh_lam_s,
+        "coal_or_zero_phi": coal_or_zero_phi,
+        "bh_mask": bh_mask,
+        "cperm_s": cperm_s,
+        "swirr_s": swirr_s,
+        "swirr_info": swirr_info,
+    }
+
+
 @router.post(
     "/wells/{well_name}/permeability",
-    summary="Compute depth-aligned permeability (Choo, Timur, Tixier, Coates, Kozeny-Carman) on server",
+    summary="Compute depth-aligned permeability (Choo, Timur, Tixier, Coates, Morris-Biggs, Kozeny-Carman) on server",
 )
 def workspace_permeability(
     project_id: int, well_name: str, req: WorkspacePermeabilityRequest
 ) -> Dict[str, Any]:
     """Compute PERM aligned on DEPTH and compare against core CPERM."""
     try:
-        if (req.lithology_model or "").lower() == "vsh_bulk" and req.use_thomas_stieber:
-            raise ValueError(
-                "Thomas-Stieber permeability is not supported with the bulk-shale model"
-            )
-        df = _get_filtered_well_df(
-            project_id, well_name, req.min_depth, req.max_depth, req.zones
-        )
-        basis_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
-        df = _merge_request_fallback_curves(
-            df,
-            depths=req.depths,
-            curve_arrays={
-                "PHIT": req.phit,
-                "PHIE": req.phie,
-                "VCLAY": req.vclay,
-                "VSHALE": req.vshale,
-                "VSILT": req.vsilt,
-                "PHIT_SAND": req.phit_sand,
-                "VSH_LAM": req.vsh_lam,
-                "VSH_DIS": req.vsh_dis,
-                "VSH_STR": req.vsh_str,
-            },
-        )
-        method = req.method.lower()
-        # Choo explicitly models clay/silt volumes on total porosity (PHIT);
-        # Timur/Tixier/Coates/Kozeny-Carman follow the project SSOT porosity curve (PHIT or PHIE).
-        if (
-            method != "choo"
-            and basis_contract.basis == "effective"
-            and "PHIE" in df.columns
-            and pd.to_numeric(df["PHIE"], errors="coerce").notna().any()
-        ):
-            active_phi_col = "PHIE"
-        elif (
-            "PHIT" in df.columns
-            and pd.to_numeric(df["PHIT"], errors="coerce").notna().any()
-        ):
-            active_phi_col = "PHIT"
-        elif (
-            "PHIE" in df.columns
-            and pd.to_numeric(df["PHIE"], errors="coerce").notna().any()
-        ):
-            active_phi_col = "PHIE"
-        else:
-            raise ValueError(
-                f"{basis_contract.phi_col} curve not found in well data. Compute and save porosity first."
-            )
+        ctx = _prepare_perm_context(project_id, well_name, req)
+        df = ctx["df"]
+        method = ctx["method"]
+        basis_contract = ctx["basis_contract"]
+        active_phi_col = ctx["active_phi_col"]
+        phit = ctx["phit"]
+        phit_eval = ctx["phit_eval"]
+        use_ts = ctx["use_ts"]
+        vsh_lam_s = ctx["vsh_lam_s"]
+        coal_or_zero_phi = ctx["coal_or_zero_phi"]
+        bh_mask = ctx["bh_mask"]
+        cperm_s = ctx["cperm_s"]
+        swirr_s = ctx["swirr_s"]
+        swirr_info = ctx["swirr_info"]
 
-        phit = pd.to_numeric(df[active_phi_col], errors="coerce")
-        use_ts = (
-            bool(req.use_thomas_stieber)
-            and "PHIT_SAND" in df.columns
-            and pd.to_numeric(df["PHIT_SAND"], errors="coerce").notna().any()
-        )
-        phit_eval = (
-            pd.to_numeric(df["PHIT_SAND"], errors="coerce").fillna(phit)
-            if use_ts
-            else phit
-        )
-        vsh_lam_s = (
-            pd.to_numeric(df["VSH_LAM"], errors="coerce").fillna(0.0).clip(0.0, 0.99)
-            if (use_ts and "VSH_LAM" in df.columns)
-            else pd.Series(0.0, index=df.index, dtype=float)
-        )
         perm_s = pd.Series(np.nan, index=df.index, dtype=float)
-        coal_or_zero_phi = phit.notna() & (phit <= 0.0)
-        if "COAL_FLAG" in df.columns:
-            coal_or_zero_phi = coal_or_zero_phi | (
-                pd.to_numeric(df["COAL_FLAG"], errors="coerce").fillna(0.0) >= 0.5
-            )
-        if "VCOAL" in df.columns:
-            coal_or_zero_phi = coal_or_zero_phi | (
-                pd.to_numeric(df["VCOAL"], errors="coerce").fillna(0.0) >= 0.5
-            )
+        mb_fluid_summary: Optional[str] = None
+        choo_b_effective: Optional[float] = None
 
         if method == "choo":
             if "VCLAY" not in df.columns and "VSHALE" in df.columns:
@@ -12377,6 +12766,12 @@ def workspace_permeability(
                 raise ValueError(
                     "No valid PHIT, VCLAY, and VSILT rows found in selected interval"
                 )
+            b_arg = None if (req.auto_B or req.B is None) else float(req.B)
+            choo_b_effective = (
+                round(float(req.m) * ((2.0 / float(req.C)) + 1.0) + 2.0, 4)
+                if b_arg is None
+                else round(b_arg, 4)
+            )
             if valid_mask.any():
                 perm_v = choo_permeability(
                     vclay_eval[valid_mask].to_numpy(dtype=float),
@@ -12384,28 +12779,52 @@ def workspace_permeability(
                     phit_eval[valid_mask].to_numpy(dtype=float),
                     m=req.m,
                     A=req.A,
-                    B=req.B,
+                    B=b_arg,
                     C=req.C,
+                    c_clay=req.c_clay,
+                    c_silt=req.c_silt,
                 )
                 perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
 
-        elif method in ("timur", "tixier", "coates"):
-            valid_mask = phit_eval.notna() & (phit_eval > 0)
+        elif method in ("timur", "tixier", "coates", "morris_biggs"):
+            assert swirr_s is not None
+            valid_mask = (
+                phit_eval.notna() & (phit_eval > 0) & swirr_s.notna() & (swirr_s > 0)
+            )
             if not valid_mask.any() and not coal_or_zero_phi.any():
-                raise ValueError("No valid PHIT rows found in selected interval")
+                raise ValueError(
+                    f"No valid {active_phi_col} and Swirr rows found in selected interval"
+                )
             if valid_mask.any():
                 phit_v = phit_eval[valid_mask].to_numpy(dtype=float)
-                swirr_v = np.full_like(phit_v, float(req.swirr))
+                swirr_v = swirr_s[valid_mask].to_numpy(dtype=float)
                 if method == "timur":
-                    perm_v = timur_permeability(phit_v, swirr_v)
+                    perm_v = timur_permeability(
+                        phit_v,
+                        swirr_v,
+                        a=req.timur_a,
+                        b=req.timur_b,
+                        c=req.timur_c,
+                    )
                 elif method == "tixier":
-                    perm_v = tixier_permeability(phit_v, swirr_v)
+                    perm_v = tixier_permeability(phit_v, swirr_v, C=req.tixier_c)
+                elif method == "coates":
+                    perm_v = coates_permeability(
+                        phit_v,
+                        swirr_v,
+                        a=req.coates_a,
+                        b=req.coates_b,
+                        c=req.coates_c,
+                    )
                 else:
-                    perm_v = coates_permeability(phit_v, swirr_v)
+                    c_arr, mb_fluid_summary = _resolve_morris_biggs_c(
+                        df, valid_mask, req
+                    )
+                    perm_v = morris_biggs_permeability(phit_v, c_arr, swirr_v)
                 perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
 
         elif method == "kozeny_carman":
-            valid_mask = phit_eval.notna() & (phit_eval > 0)
+            valid_mask = phit_eval.notna() & (phit_eval > 0) & (phit_eval < 1.0)
             if not valid_mask.any() and not coal_or_zero_phi.any():
                 raise ValueError("No valid PHIT rows found in selected interval")
             if valid_mask.any():
@@ -12419,15 +12838,15 @@ def workspace_permeability(
             # Horizontal thin-bed permeability: kh = (1 - Vsh_lam) * k_sand
             perm_s = perm_s * (1.0 - vsh_lam_s)
 
+        if req.perm_min is not None or req.perm_max is not None:
+            finite_mask = perm_s.notna() & np.isfinite(perm_s)
+            if finite_mask.any():
+                perm_s.loc[finite_mask] = perm_s.loc[finite_mask].clip(
+                    lower=req.perm_min, upper=req.perm_max
+                )
+
         if coal_or_zero_phi.any():
             perm_s.loc[coal_or_zero_phi] = 0.001
-
-        cperm_col = next((c for c in ("CPERM", "KPERM") if c in df.columns), None)
-        cperm_s = (
-            pd.to_numeric(df[cperm_col], errors="coerce")
-            if cperm_col
-            else pd.Series(np.nan, index=df.index, dtype=float)
-        )
 
         out_df = pd.DataFrame(
             {
@@ -12438,15 +12857,6 @@ def workspace_permeability(
             }
         )
 
-        bh_col = next(
-            (c for c in ("BADHOLE", "BAD_HOLE", "BAD_HOLE_FLAG") if c in df.columns),
-            None,
-        )
-        bh_mask = (
-            pd.to_numeric(df[bh_col], errors="coerce").fillna(0.0) >= 0.5
-            if bh_col
-            else pd.Series(False, index=df.index, dtype=bool)
-        )
         core_mask = (
             (perm_s >= 1e-3) & (cperm_s >= 1e-3) & (~coal_or_zero_phi) & (~bh_mask)
         )
@@ -12533,22 +12943,150 @@ def workspace_permeability(
                 project_id, well_name, out_df.loc[perm_s.notna(), save_cols]
             )
 
-        return {
-            "well_name": well_name,
-            "method": method,
-            "sat_basis": basis_contract.basis,
-            "porosity_curve": active_phi_col,
-            "saved": req.save,
-            "saved_rows": saved_rows,
-            "core_metrics": core_metrics,
-            "stats": {"PERM": _curve_summary_stats(perm_s)},
-            **dataframe_to_columnar(out_df),
-        }
+        _record_well_model_config(
+            project_id,
+            well_name,
+            {
+                "perm_model_key": method,
+                "perm_provenance": {
+                    "method": method,
+                    "porosity_curve": active_phi_col,
+                    "sat_basis": basis_contract.basis,
+                    "use_thomas_stieber": use_ts,
+                    "swirr_info": swirr_info,
+                    "choo_b_effective": choo_b_effective,
+                    "mb_fluid_summary": mb_fluid_summary,
+                },
+            },
+            persist_db=bool(req.save),
+        )
+
+        return _sanitize_for_json(
+            {
+                "well_name": well_name,
+                "method": method,
+                "sat_basis": basis_contract.basis,
+                "porosity_curve": active_phi_col,
+                "choo_b_effective": choo_b_effective,
+                "mb_fluid_summary": mb_fluid_summary,
+                "swirr_info": swirr_info,
+                "swirr_used": swirr_s.tolist() if swirr_s is not None else None,
+                "saved": req.save,
+                "saved_rows": saved_rows,
+                "core_metrics": core_metrics,
+                "stats": {"PERM": _curve_summary_stats(perm_s)},
+                **dataframe_to_columnar(out_df),
+            }
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f"Permeability calculation failed: {e}"
+        ) from e
+
+
+@router.post(
+    "/wells/{well_name}/permeability/calibrate",
+    summary="Calibrate active empirical permeability equation to matched core CPERM in log10(mD) space",
+)
+def workspace_permeability_calibrate(
+    project_id: int, well_name: str, req: WorkspacePermeabilityCalibrateRequest
+) -> Dict[str, Any]:
+    """Fit empirical permeability constants to core permeability (CPERM) on non-coal, non-badhole samples."""
+    try:
+        ctx = _prepare_perm_context(project_id, well_name, req)
+        df = ctx["df"]
+        method = ctx["method"]
+        phit_eval = ctx["phit_eval"]
+        use_ts = ctx["use_ts"]
+        vsh_lam_s = ctx["vsh_lam_s"]
+        coal_or_zero_phi = ctx["coal_or_zero_phi"]
+        bh_mask = ctx["bh_mask"]
+        cperm_s = ctx["cperm_s"]
+        swirr_s = ctx["swirr_s"]
+        swirr_info = ctx["swirr_info"]
+
+        fit_mask = (
+            cperm_s.notna() & (cperm_s >= 1e-3) & (~coal_or_zero_phi) & (~bh_mask)
+        )
+        if not fit_mask.any():
+            raise ValueError(
+                "No valid core permeability (CPERM) plugs found in the active interval (excluding badhole/coal)."
+            )
+
+        vclay_arr = None
+        vsilt_arr = None
+        if method == "choo":
+            if "VCLAY" not in df.columns and "VSHALE" in df.columns:
+                df["VCLAY"] = df["VSHALE"]
+            if "VSILT" not in df.columns and "VCLAY" in df.columns:
+                df["VSILT"] = 0.0
+            if "VCLAY" not in df.columns or "VSILT" not in df.columns:
+                raise ValueError(
+                    "VCLAY and VSILT curves are required to calibrate Choo permeability."
+                )
+            vclay = pd.to_numeric(df["VCLAY"], errors="coerce")
+            vclay_eval = (
+                pd.to_numeric(df["VSH_DIS"], errors="coerce").fillna(vclay)
+                if (use_ts and "VSH_DIS" in df.columns)
+                else vclay
+            )
+            vsilt = pd.to_numeric(df["VSILT"], errors="coerce")
+            vclay_arr = vclay_eval[fit_mask].to_numpy(dtype=float)
+            vsilt_arr = vsilt[fit_mask].to_numpy(dtype=float)
+
+        cal = calibrate_empirical_permeability(
+            method=method,
+            cperm=cperm_s[fit_mask].to_numpy(dtype=float),
+            phi=phit_eval[fit_mask].to_numpy(dtype=float),
+            swirr=(
+                swirr_s[fit_mask].to_numpy(dtype=float) if swirr_s is not None else None
+            ),
+            vclay=vclay_arr,
+            vsilt=vsilt_arr,
+            vsh_lam=vsh_lam_s[fit_mask].to_numpy(dtype=float) if use_ts else None,
+            use_thomas_stieber=use_ts,
+            fit_exponents=bool(req.fit_exponents),
+            current_params={
+                "m": req.m,
+                "A": req.A,
+                "B": req.B,
+                "C": req.C,
+                "auto_B": req.auto_B,
+                "c_clay": req.c_clay,
+                "c_silt": req.c_silt,
+                "s": req.s,
+                "timur_a": req.timur_a,
+                "timur_b": req.timur_b,
+                "timur_c": req.timur_c,
+                "coates_a": req.coates_a,
+                "coates_b": req.coates_b,
+                "coates_c": req.coates_c,
+                "tixier_c": req.tixier_c,
+                "mb_c": (
+                    79.0
+                    if req.mb_fluid == "gas"
+                    else (250.0 if req.mb_fluid == "oil" else req.mb_c)
+                ),
+            },
+        )
+        if method == "morris_biggs" and "mb_c" in cal.get("calibrated_params", {}):
+            cal["calibrated_params"]["mb_fluid"] = "custom"
+
+        return _sanitize_for_json(
+            {
+                "well_name": well_name,
+                "porosity_curve": ctx["active_phi_col"],
+                "swirr_info": swirr_info,
+                **cal,
+            }
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Permeability calibration failed: {e}"
         ) from e
 
 
@@ -12677,6 +13215,7 @@ def workspace_dst_kh_comparison(
 
         saved_rows = 0
         applied: List[str] = []
+        perm_dst_out: Optional[Dict[str, Any]] = None
         if req.save and req.apply_names:
             wanted = {str(n).strip() for n in req.apply_names}
             perm_dst = perm.copy()
@@ -12697,6 +13236,10 @@ def workspace_dst_kh_comparison(
                 saved_rows = _save_curves_to_well(
                     project_id, well_name, out_df.loc[np.isfinite(perm_dst)]
                 )
+                perm_dst_out = {
+                    "DEPTH": depth.tolist(),
+                    "PERM_DST": perm_dst.tolist(),
+                }
 
         thickness_basis = (
             "TVD"
@@ -12721,6 +13264,7 @@ def workspace_dst_kh_comparison(
                 "results": results,
                 "applied": applied,
                 "saved_rows": saved_rows,
+                "data": perm_dst_out,
             }
         )
     except ValueError as e:
@@ -12785,7 +13329,19 @@ def workspace_permeability_comparison(
         curves: Dict[str, Any] = {}
         errors: Dict[str, str] = {}
         phit_out: Optional[List[Any]] = None
-        for method in ("choo", "kozeny_carman", "timur", "tixier", "coates"):
+        swirr_info_out: Optional[Dict[str, Any]] = None
+        swirr_used_out: Optional[List[Any]] = None
+        porosity_curve_out: Optional[str] = None
+        sat_basis_out: Optional[str] = None
+        mb_fluid_summary_out: Optional[str] = None
+        for method in (
+            "choo",
+            "kozeny_carman",
+            "timur",
+            "tixier",
+            "coates",
+            "morris_biggs",
+        ):
             isolated = _IsolatedEvaluation(project_id, well_name, baseline.copy())
             token = _isolated_evaluation.set(isolated)
             try:
@@ -12797,37 +13353,89 @@ def workspace_permeability_comparison(
                 curves[method] = result["data"]["PERM"]
                 if phit_out is None and "PHIT" in result["data"]:
                     phit_out = result["data"]["PHIT"]
+                if porosity_curve_out is None and method != "choo":
+                    porosity_curve_out = result.get("porosity_curve")
+                if sat_basis_out is None:
+                    sat_basis_out = result.get("sat_basis")
+                if swirr_info_out is None and result.get("swirr_info"):
+                    swirr_info_out = result["swirr_info"]
+                if swirr_used_out is None and result.get("swirr_used") is not None:
+                    swirr_used_out = result["swirr_used"]
+                if method == "morris_biggs" and result.get("mb_fluid_summary"):
+                    mb_fluid_summary_out = result["mb_fluid_summary"]
             except HTTPException as exc:
                 if exc.status_code != 400:
                     raise
                 errors[method] = str(exc.detail)
             finally:
                 _isolated_evaluation.reset(token)
-        phie_out = (
-            _sanitize_for_json(
-                pd.to_numeric(baseline["PHIE"], errors="coerce").tolist()
-            )
-            if "PHIE" in baseline.columns
-            else None
+
+        diag_df = _merge_request_fallback_curves(
+            baseline.copy(),
+            depths=req.depths,
+            curve_arrays={
+                "PHIT": req.phit,
+                "PHIE": req.phie,
+                "VCLAY": req.vclay,
+                "VSHALE": req.vshale,
+                "VSILT": req.vsilt,
+                "PHIT_SAND": req.phit_sand,
+                "VSH_LAM": req.vsh_lam,
+                "VSH_DIS": req.vsh_dis,
+                "VSH_STR": req.vsh_str,
+            },
         )
-        coal_mask = pd.Series(False, index=baseline.index, dtype=bool)
-        if "COAL_FLAG" in baseline.columns:
+
+        def _num_col(col_name: str) -> Optional[List[Any]]:
+            if col_name not in diag_df.columns:
+                return None
+            s = pd.to_numeric(diag_df[col_name], errors="coerce")
+            return s.tolist() if s.notna().any() else None
+
+        phit_diag = _num_col("PHIT") or phit_out
+        phie_out = _num_col("PHIE")
+        coal_mask = pd.Series(False, index=diag_df.index, dtype=bool)
+        if "COAL_FLAG" in diag_df.columns:
             coal_mask = coal_mask | (
-                pd.to_numeric(baseline["COAL_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+                pd.to_numeric(diag_df["COAL_FLAG"], errors="coerce").fillna(0.0) >= 0.5
             )
-        if "VCOAL" in baseline.columns:
+        if "VCOAL" in diag_df.columns:
             coal_mask = coal_mask | (
-                pd.to_numeric(baseline["VCOAL"], errors="coerce").fillna(0.0) >= 0.5
+                pd.to_numeric(diag_df["VCOAL"], errors="coerce").fillna(0.0) >= 0.5
             )
-        return {
-            "depth": _sanitize_for_json(baseline["DEPTH"].tolist()),
-            "curves": curves,
-            "errors": errors,
-            "vshale": _comparison_vshale(baseline, req.lithology_model),
-            "phit": phit_out,
-            "phie": phie_out,
-            "coal_mask": coal_mask.astype(bool).tolist(),
-        }
+        gas_mask = pd.Series(False, index=diag_df.index, dtype=bool)
+        if "GAS_FLAG" in diag_df.columns:
+            gas_mask = gas_mask | (
+                pd.to_numeric(diag_df["GAS_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+            )
+        if "FLUID_TYPE" in diag_df.columns:
+            ft_s = diag_df["FLUID_TYPE"].astype(str).str.strip().str.lower()
+            gas_mask = gas_mask | ft_s.isin(
+                ("gas", "g", "condensate", "gas_condensate")
+            )
+        return _sanitize_for_json(
+            {
+                "depth": diag_df["DEPTH"].tolist(),
+                "curves": curves,
+                "errors": errors,
+                "vshale": _comparison_vshale(diag_df, req.lithology_model),
+                "vclay": _num_col("VCLAY"),
+                "vsilt": _num_col("VSILT"),
+                "vsh_lam": _num_col("VSH_LAM") if req.use_thomas_stieber else None,
+                "phit": phit_diag,
+                "phie": phie_out,
+                "phit_sand": _num_col("PHIT_SAND") if req.use_thomas_stieber else None,
+                "swt": _num_col("SWT"),
+                "swe": _num_col("SWE"),
+                "coal_mask": coal_mask.astype(bool).tolist(),
+                "gas_mask": gas_mask.astype(bool).tolist() if gas_mask.any() else None,
+                "swirr_used": swirr_used_out,
+                "swirr_info": swirr_info_out,
+                "porosity_curve": porosity_curve_out,
+                "sat_basis": sat_basis_out,
+                "mb_fluid_summary": mb_fluid_summary_out,
+            }
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -30206,8 +30814,9 @@ def workspace_swirr_apply(
                         ps = ps / 100.0
                     p_s = p_s.combine_first(ps)
 
-            # Resolve permeability column
+            # Resolve permeability column & track dominant driver for provenance/circularity checks
             k_s = pd.Series(np.nan, index=w_sorted.index, dtype=float)
+            k_col_counts: Dict[str, int] = {}
             k_candidates = [perm_pref] + [
                 c
                 for c in ("PERM_TRANS", "PERM", "KLOGH", "PERMEABILITY", "K", "CPERM")
@@ -30217,7 +30826,16 @@ def workspace_swirr_apply(
                 if kcol in w_sorted.columns:
                     ks = pd.to_numeric(w_sorted[kcol], errors="coerce")
                     ks = ks.where(ks > 0, np.nan)
+                    added_mask = k_s.isna() & ks.notna()
+                    n_added = int(added_mask.sum())
+                    if n_added > 0:
+                        k_col_counts[kcol] = k_col_counts.get(kcol, 0) + n_added
                     k_s = k_s.combine_first(ks)
+            dominant_k_col = (
+                max(k_col_counts.items(), key=lambda kv: kv[1])[0]
+                if k_col_counts
+                else perm_pref
+            )
 
             # Resolve rock type column
             rf_s = pd.Series(np.nan, index=w_sorted.index, dtype=float)
@@ -30351,6 +30969,22 @@ def workspace_swirr_apply(
                 saved_wells += 1
             else:
                 _update_in_memory_well_cache(project_id, wn, sub_df)
+
+            _record_well_model_config(
+                project_id,
+                wn,
+                {
+                    "swirr_provenance": {
+                        "source": "scal_swirr_apply",
+                        "equation": eq,
+                        "fit_scope": scope,
+                        "perm_col_used": dominant_k_col,
+                        "phi_col_used": phie_pref,
+                        "sat_basis": "effective" if phie_pref == "PHIE" else "total",
+                    }
+                },
+                persist_db=bool(req.save),
+            )
 
             # Swirr correlation config is persisted once at project level
             # (`/module_params`), not duplicated into every well's config.

@@ -10,7 +10,13 @@
 	import { depthFromMeters, khFromMdMeters, khUnitLabel } from '$lib/utils/depthUnits';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { thomasStieberAvailable } from '$lib/utils/lithology';
-	import { calculateMethodComparison } from '$lib/utils/methodComparison';
+	import {
+		buildPermRequestPayload,
+		calculateMethodComparison,
+		detectSwirrCurves,
+		type PermSwirrInfo
+	} from '$lib/utils/methodComparison';
+	import { computePermBucklesAnalysis } from '$lib/utils/permBuckles';
 	import { satBasisCurves } from '$lib/utils/satBasis';
 	import {
 		buildPermStatsTooltip,
@@ -27,12 +33,202 @@
 	const pp = workbench.permParams;
 	let basisContract = $derived(satBasisCurves(projectData.poroSatBasis));
 
+	const isSwirrMethod = $derived(
+		pp.method === 'timur' ||
+			pp.method === 'tixier' ||
+			pp.method === 'coates' ||
+			pp.method === 'morris_biggs'
+	);
+
 	let hasTsAvailable = $derived.by(() => {
 		const ps = wellData.curves['PHIT_SAND'];
-		return thomasStieberAvailable(workbench.lithoParams.model, Boolean(
-			workbench.tsParams.enabled || (ps && ps.some((v) => Number.isFinite(v)))
-		));
+		return thomasStieberAvailable(
+			workbench.lithoParams.model,
+			Boolean(workbench.tsParams.enabled || (ps && ps.some((v) => Number.isFinite(v))))
+		);
 	});
+
+	let availableSwirrCurves = $derived(detectSwirrCurves(wellData.curves));
+	let hasSwirrCurve = $derived(availableSwirrCurves.length > 0);
+
+	// Keep selected swirrCurve valid when switching wells
+	$effect(() => {
+		if (availableSwirrCurves.length > 0 && !availableSwirrCurves.includes(pp.swirrCurve)) {
+			pp.swirrCurve = availableSwirrCurves[0];
+		}
+	});
+
+	// Derived effective Choo porosity exponent B
+	let chooDerivedB = $derived(
+		pp.C > 0 ? pp.m * (2.0 / pp.C + 1.0) + 2.0 : pp.B
+	);
+
+	// SCAL Swirr quick-fill presets (from project-level MultiWellSwirr fit, if available)
+	const scalSwirrPresets = $derived.by(() => {
+		const plugs = (projectData.swirrResult?.plugs ?? []).filter(
+			(p) => p.included && p.extracted_swirr !== null && Number.isFinite(p.extracted_swirr)
+		);
+		if (plugs.length === 0) return [] as Array<{ key: string; label: string; value: number }>;
+		const items: Array<{ key: string; label: string; value: number }> = [];
+		const meanAll =
+			plugs.reduce((acc, p) => acc + (p.extracted_swirr as number), 0) / plugs.length;
+		items.push({
+			key: 'global',
+			label: `SCAL Mean (${fmtNum(meanAll, 3)})`,
+			value: Number(meanAll.toFixed(3))
+		});
+		const byRt = new Map<number, number[]>();
+		for (const p of plugs) {
+			const rt = p.rt ?? 1;
+			if (!byRt.has(rt)) byRt.set(rt, []);
+			byRt.get(rt)!.push(p.extracted_swirr as number);
+		}
+		for (const [rt, vals] of [...byRt.entries()].sort((a, b) => a[0] - b[0])) {
+			const m = vals.reduce((a, b) => a + b, 0) / vals.length;
+			items.push({
+				key: `rt-${rt}`,
+				label: `RT ${rt} (${fmtNum(m, 3)})`,
+				value: Number(m.toFixed(3))
+			});
+		}
+		return items;
+	});
+
+	// Check if well has saturation & porosity curves to estimate Buckles BVW_irr
+	let canEstimateBuckles = $derived.by(() => {
+		const phiArr = wellData.curves[basisContract.phi] ?? wellData.curves['PHIT'] ?? [];
+		const swArr = wellData.curves[basisContract.sw] ?? wellData.curves['SWT'] ?? wellData.curves['SWE'] ?? [];
+		return (
+			phiArr.some((v) => Number.isFinite(v) && v > 0.05) &&
+			swArr.some((v) => Number.isFinite(v) && v > 0 && v <= 1)
+		);
+	});
+
+	let bucklesQcHint = $state<string | null>(null);
+
+	function estimateBucklesFromPay() {
+		const curves = wellData.curves;
+		const res = computePermBucklesAnalysis({
+			depths: curves['DEPT'] ?? curves['DEPTH'] ?? [],
+			visibleIndices: wellData.visibleIndices,
+			phit: curves['PHIT'],
+			phie: curves['PHIE'],
+			swt: curves['SWT'],
+			swe: curves['SWE'],
+			sw: curves['SW'],
+			vshale: curves['VSHALE'] ?? curves['VCLAY'],
+			coalFlag: curves['COAL_FLAG'],
+			vcoal: curves['VCOAL'],
+			badhole: curves['BADHOLE'] ?? curves['BAD_HOLE'] ?? curves['BAD_HOLE_FLAG'],
+			zones: wellData.zonesColumn,
+			basis: 'auto'
+		});
+		if (res.p15Bvw === null) {
+			wellData.lastError =
+				'No clean pay samples (φ ≥ 0.05, Sw ≤ 0.92, Vsh ≤ 0.4) to estimate Buckles BVW.';
+			return;
+		}
+		pp.bvwIrr = Number(Math.max(0.005, Math.min(0.25, res.p15Bvw)).toFixed(4));
+		pp.swirrBasis = res.basisUsed;
+		bucklesQcHint = `${res.qcLabel} (${res.phiCurveLabel}×${res.swCurveLabel}, P15=${res.p15Bvw.toFixed(3)}, IQR/Med=${fmtNum(res.iqrOverMedian, 2)})`;
+		void executePerm(false);
+	}
+
+	let lastSwirrInfo = $state<PermSwirrInfo | null>(null);
+	let lastMbFluidSummary = $state<string | null>(null);
+	let showAdvancedCoeffs = $state(false);
+
+	// Core calibration state
+	let calFitExponents = $state(false);
+	let isCalibrating = $state(false);
+	let calMessage = $state<string | null>(null);
+	let calError = $state<string | null>(null);
+
+	$effect(() => {
+		void workbench.projectId;
+		void workbench.wellId;
+		lastSwirrInfo = null;
+		lastMbFluidSummary = null;
+		calMessage = null;
+		calError = null;
+	});
+
+	function resetMethodConstants() {
+		if (pp.method === 'choo') {
+			pp.m = 2.0;
+			pp.A = 1.65e7;
+			pp.B = 3.0;
+			pp.C = 1.78;
+			pp.autoB = true;
+			pp.cClay = 6.0;
+			pp.cSilt = 3.0;
+		} else if (pp.method === 'kozeny_carman') {
+			pp.s = 0.01;
+		} else if (pp.method === 'timur') {
+			pp.timurA = 0.136;
+			pp.timurB = 4.4;
+			pp.timurC = 2.0;
+		} else if (pp.method === 'coates') {
+			pp.coatesA = 1.0;
+			pp.coatesB = 2.0;
+			pp.coatesC = 2.0;
+		} else if (pp.method === 'tixier') {
+			pp.tixierC = 250.0;
+		} else if (pp.method === 'morris_biggs') {
+			pp.mbFluid = 'oil';
+			pp.mbC = 250.0;
+		}
+		void executePerm(false);
+	}
+
+	async function calibrateToCore() {
+		if (!workbench.projectId || !workbench.wellId) return;
+		isCalibrating = true;
+		calError = null;
+		calMessage = null;
+		try {
+			const payload = {
+				...buildPermRequestPayload({ save: false }),
+				fit_exponents: calFitExponents
+			};
+			const res = await postJson<{
+				method: string;
+				count: number;
+				calibrated_params: Record<string, any>;
+				before: { log10_rmse: number | null; log10_bias: number | null; factor_error: number | null };
+				after: { log10_rmse: number | null; log10_bias: number | null; factor_error: number | null };
+				notes?: string[];
+				swirr_info?: PermSwirrInfo | null;
+			}>(
+				`/quick_pp/workspace/projects/${encodeURIComponent(String(workbench.projectId))}/wells/${encodeURIComponent(workbench.wellId)}/permeability/calibrate`,
+				payload
+			);
+			const cp = res.calibrated_params ?? {};
+			if (typeof cp.A === 'number') pp.A = cp.A;
+			if (typeof cp.B === 'number') pp.B = cp.B;
+			if (typeof cp.auto_B === 'boolean') pp.autoB = cp.auto_B;
+			if (typeof cp.s === 'number') pp.s = cp.s;
+			if (typeof cp.timur_a === 'number') pp.timurA = cp.timur_a;
+			if (typeof cp.timur_b === 'number') pp.timurB = cp.timur_b;
+			if (typeof cp.timur_c === 'number') pp.timurC = cp.timur_c;
+			if (typeof cp.coates_a === 'number') pp.coatesA = cp.coates_a;
+			if (typeof cp.coates_b === 'number') pp.coatesB = cp.coates_b;
+			if (typeof cp.coates_c === 'number') pp.coatesC = cp.coates_c;
+			if (typeof cp.tixier_c === 'number') pp.tixierC = cp.tixier_c;
+			if (typeof cp.mb_c === 'number') pp.mbC = cp.mb_c;
+			if (typeof cp.mb_fluid === 'string') pp.mbFluid = cp.mb_fluid as any;
+
+			const beforeRmse = fmtNum(res.before?.log10_rmse, 3);
+			const afterRmse = fmtNum(res.after?.log10_rmse, 3);
+			const noteStr = res.notes?.length ? ` (${res.notes.join(' ')})` : '';
+			calMessage = `Calibrated on n=${res.count} plugs: log₁₀ RMSE ${beforeRmse} → ${afterRmse}${noteStr}`;
+			await executePerm(false);
+		} catch (e: unknown) {
+			calError = e instanceof Error ? e.message : String(e);
+		} finally {
+			isCalibrating = false;
+		}
+	}
 
 	async function executePerm(persist: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
@@ -47,56 +243,23 @@
 		wellData.permeabilityComparisonError = null;
 		wellData.isCalculating = true;
 		wellData.lastError = null;
-		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
-		const phitArr = wellData.curves['PHIT'] ?? [];
-		const phieArr = wellData.curves['PHIE'] ?? [];
-		const vclayArr = wellData.curves['VCLAY'] ?? wellData.curves['VSHALE'] ?? [];
-		const vsiltArr = wellData.curves['VSILT'] ?? [];
-		const phitSandArr = wellData.curves['PHIT_SAND'] ?? [];
-		const vshLamArr = wellData.curves['VSH_LAM'] ?? [];
-		const vshDisArr = wellData.curves['VSH_DIS'] ?? [];
-		const vshStrArr = wellData.curves['VSH_STR'] ?? [];
-		const useTs = hasTsAvailable && workbench.tsParams.useInPerm;
-		const cleanArr = (arr: number[]) =>
-			arr.length > 0 ? arr.map((v) => (Number.isFinite(v) ? v : null)) : undefined;
 		try {
+			const body = buildPermRequestPayload({ save: persist && !selectionMode });
 			const { data, error } = await api.POST(
 				'/quick_pp/workspace/projects/{project_id}/wells/{well_name}/permeability',
 				{
 					params: {
 						path: { project_id: workbench.projectId, well_name: workbench.wellId }
 					},
-					body: {
-						method: pp.method,
-						lithology_model: workbench.lithoParams.model,
-						m: pp.m,
-						A: pp.A,
-						B: pp.B,
-						C: pp.C,
-						s: pp.s,
-						swirr: pp.swirr,
-						use_thomas_stieber: useTs,
-						depths: cleanArr(deptArr) as number[] | undefined,
-						phit: cleanArr(phitArr),
-						phie: cleanArr(phieArr),
-						sat_basis: projectData.poroSatBasis,
-						vclay: cleanArr(vclayArr),
-						vshale: cleanArr(wellData.curves['VSHALE'] ?? []),
-						vsilt: cleanArr(vsiltArr),
-						phit_sand: useTs ? cleanArr(phitSandArr) : undefined,
-						vsh_lam: useTs ? cleanArr(vshLamArr) : undefined,
-						vsh_dis: useTs ? cleanArr(vshDisArr) : undefined,
-						vsh_str: useTs ? cleanArr(vshStrArr) : undefined,
-						min_depth: workbench.depthFilter?.min ?? null,
-						max_depth: workbench.depthFilter?.max ?? null,
-						zones: workbench.selectedZones.length > 0 ? workbench.selectedZones : null,
-						save: persist && !selectionMode
-					} as any
+					body: body as any
 				}
 			);
 			if (error || !data) {
 				throw new Error(String((error as any)?.detail ?? 'Permeability calculation failed'));
 			}
+			const anyData = data as any;
+			lastSwirrInfo = anyData.swirr_info ?? null;
+			lastMbFluidSummary = anyData.mb_fluid_summary ?? null;
 			wellData.mergeComputedCurves(data.data, data.stats, selectionIndices);
 			wellData.markModuleComputed('perm', data.data);
 			wellData.permCoreMetrics = data.core_metrics;
@@ -215,6 +378,7 @@
 				results: DstKhRow[];
 				applied: string[];
 				saved_rows: number;
+				data?: Record<string, Array<number | null>> | null;
 			}>(
 				`/quick_pp/workspace/projects/${encodeURIComponent(String(workbench.projectId))}/wells/${encodeURIComponent(workbench.wellId)}/dst_kh_comparison`,
 				{
@@ -233,6 +397,9 @@
 			dstBasis = res.basis ?? '';
 			dstThicknessBasis = res.thickness_basis ?? '';
 			if (save) {
+				if (res.data) {
+					wellData.mergeComputedCurves(res.data);
+				}
 				dstMessage = res.applied.length
 					? `PERM_DST saved (${res.applied.join(', ')}); PERM unchanged`
 					: 'No usable test selected; nothing saved';
@@ -270,17 +437,22 @@
 	<div class="flex-1 overflow-y-auto">
 		<SavedParamsIndicator modules={['perm']} />
 		<ParameterSection title="Permeability Model" badge={pp.method.toUpperCase()}>
-			<div class="grid grid-cols-[1fr_118px] items-center gap-x-2 py-0.5">
+			<div class="grid grid-cols-[1fr_132px] items-center gap-x-2 py-0.5">
 				<span class="text-xs font-medium text-[var(--text-primary)]">Empirical Equation</span>
 				<select
 					bind:value={pp.method}
+					onchange={() => {
+						calMessage = null;
+						calError = null;
+					}}
 					class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
 				>
 					<option value="choo">Choo (Sand-Silt-Clay)</option>
 					<option value="kozeny_carman">Kozeny-Carman</option>
-					<option value="timur">Timur (Swirr)</option>
-					<option value="tixier">Tixier</option>
-					<option value="coates">Coates-Dumanoir</option>
+					<option value="timur">Timur (1968)</option>
+					<option value="tixier">Tixier (1949)</option>
+					<option value="coates">Coates (1974)</option>
+					<option value="morris_biggs">Morris-Biggs (1967)</option>
 				</select>
 			</div>
 			<div class="mt-1 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-1 text-[9.5px]">
@@ -318,41 +490,93 @@
 
 			{#if pp.method === 'choo'}
 				<NumericScrubber
-					label="Cementation m"
-					bind:value={pp.m}
-					min={1.0}
-					max={4.0}
-					step={0.05}
-					onrun={() => executePerm(false)}
-				/>
-				<NumericScrubber
-					label="Constant A"
+					label="Prefactor A"
 					bind:value={pp.A}
 					min={100}
-					max={1e8}
+					max={1e9}
 					step={10000}
 					decimals={0}
 					onrun={() => executePerm(false)}
 				/>
-				<NumericScrubber
-					label="Clay Exponent B"
-					bind:value={pp.B}
-					min={0.5}
-					max={8.0}
-					step={0.1}
-					onrun={() => executePerm(false)}
-				/>
-				<NumericScrubber
-					label="Silt Exponent C"
-					bind:value={pp.C}
-					min={0.5}
-					max={8.0}
-					step={0.1}
-					onrun={() => executePerm(false)}
-				/>
+				<label class="mt-1 flex items-center justify-between gap-2 py-0.5 text-[11px] font-medium text-[var(--text-primary)] cursor-pointer">
+					<span title="Compute porosity exponent B = m·((2/C) + 1) + 2 from cementation m and Choo geometry constant C">
+						Auto-compute B from (m, C)
+					</span>
+					<input
+						type="checkbox"
+						bind:checked={pp.autoB}
+						onchange={() => executePerm(false)}
+						class="h-3.5 w-3.5"
+					/>
+				</label>
+				{#if pp.autoB}
+					<NumericScrubber
+						label="Cementation m"
+						bind:value={pp.m}
+						min={1.0}
+						max={4.0}
+						step={0.05}
+						onrun={() => executePerm(false)}
+					/>
+					<NumericScrubber
+						label="Pore Geometry C"
+						bind:value={pp.C}
+						min={0.5}
+						max={5.0}
+						step={0.05}
+						onrun={() => executePerm(false)}
+					/>
+					<div class="flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[10px]">
+						<span class="text-[var(--text-muted)]">Derived Porosity Exp B</span>
+						<span class="mono-num font-semibold text-[var(--text-primary)]">{fmtNum(chooDerivedB, 3)}</span>
+					</div>
+				{:else}
+					<NumericScrubber
+						label="Porosity Exponent B"
+						bind:value={pp.B}
+						min={0.5}
+						max={8.0}
+						step={0.1}
+						onrun={() => executePerm(false)}
+					/>
+				{/if}
+				<div class="mt-1 flex items-center justify-between text-[10px]">
+					<button
+						type="button"
+						onclick={() => (showAdvancedCoeffs = !showAdvancedCoeffs)}
+						class="font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
+					>
+						{showAdvancedCoeffs ? '▾ Hide' : '▸ Show'} Clay / Silt Attenuation ({pp.cClay} / {pp.cSilt})
+					</button>
+					<button
+						type="button"
+						onclick={resetMethodConstants}
+						class="text-[9.5px] font-medium text-[var(--text-muted)] hover:text-[var(--accent-primary)]"
+					>
+						Textbook defaults
+					</button>
+				</div>
+				{#if showAdvancedCoeffs}
+					<NumericScrubber
+						label="Clay Coeff (c_clay)"
+						bind:value={pp.cClay}
+						min={0.0}
+						max={12.0}
+						step={0.25}
+						onrun={() => executePerm(false)}
+					/>
+					<NumericScrubber
+						label="Silt Coeff (c_silt)"
+						bind:value={pp.cSilt}
+						min={0.0}
+						max={10.0}
+						step={0.25}
+						onrun={() => executePerm(false)}
+					/>
+				{/if}
 			{:else if pp.method === 'kozeny_carman'}
 				<NumericScrubber
-					label="Surface Area Factor s"
+					label="Surface Area Factor S"
 					bind:value={pp.s}
 					min={0.0001}
 					max={1.0}
@@ -360,16 +584,353 @@
 					decimals={4}
 					onrun={() => executePerm(false)}
 				/>
-			{:else}
-				<NumericScrubber
-					label="Irreducible Sw (Swirr)"
-					bind:value={pp.swirr}
-					unit="v/v"
-					min={0.02}
-					max={0.8}
-					step={0.01}
-					onrun={() => executePerm(false)}
-				/>
+			{:else if isSwirrMethod}
+				<!-- Swirr Source Selector -->
+				<div class="mt-1.5 space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
+					<div class="flex items-center justify-between gap-1 text-[10px]">
+						<span class="font-semibold text-[var(--text-primary)]">Irreducible Sw (Swirr) Source</span>
+						<div class="flex items-center gap-1">
+							{#if hasSwirrCurve && pp.swirrMode === 'constant'}
+								<button
+									type="button"
+									onclick={() => {
+										pp.swirrMode = 'curve';
+										pp.swirrCurve = availableSwirrCurves[0];
+										void executePerm(false);
+									}}
+									class="rounded-2xs bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800 hover:bg-amber-200"
+									title="Switch to depth-varying modelled/log SWIRR curve"
+								>
+									Use {availableSwirrCurves[0]} →
+								</button>
+							{/if}
+							<button
+								type="button"
+								onclick={() => (workbench.crossplotTemplateOverride = 'perm-buckles')}
+								class="rounded-2xs border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[9px] font-semibold text-blue-700 hover:bg-blue-100"
+								title="Open Buckles & Swirr Analysis plot in right pane"
+							>
+								Buckles Plot ↗
+							</button>
+						</div>
+					</div>
+					<div class="grid grid-cols-3 gap-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-0.5 text-[10px]">
+						<button
+							type="button"
+							onclick={() => {
+								pp.swirrMode = 'constant';
+								void executePerm(false);
+							}}
+							class="h-6 rounded-2xs font-medium transition-colors {pp.swirrMode === 'constant'
+								? 'bg-[var(--accent-primary)] font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						>
+							Constant
+						</button>
+						<button
+							type="button"
+							disabled={!hasSwirrCurve}
+							title={hasSwirrCurve
+								? `Use depth-aligned ${availableSwirrCurves.join('/')} curve`
+								: 'No SWIRR/SWI curve loaded on this well (compute in Multi-Well SCAL or import NMR SWIRR)'}
+							onclick={() => {
+								pp.swirrMode = 'curve';
+								if (!pp.swirrCurve && availableSwirrCurves[0]) {
+									pp.swirrCurve = availableSwirrCurves[0];
+								}
+								void executePerm(false);
+							}}
+							class="h-6 rounded-2xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 {pp.swirrMode === 'curve'
+								? 'bg-[var(--accent-primary)] font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						>
+							SWIRR Curve
+						</button>
+						<button
+							type="button"
+							onclick={() => {
+								pp.swirrMode = 'buckles';
+								void executePerm(false);
+							}}
+							title="Buckles hyperbola: Swirr(z) = clip(BVW_irr / φ(z))"
+							class="h-6 rounded-2xs font-medium transition-colors {pp.swirrMode === 'buckles'
+								? 'bg-[var(--accent-primary)] font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+						>
+							Buckles BVW
+						</button>
+					</div>
+
+					{#if pp.swirrMode === 'constant'}
+						<NumericScrubber
+							label="Constant Swirr"
+							bind:value={pp.swirr}
+							unit="v/v"
+							min={0.02}
+							max={0.85}
+							step={0.01}
+							onrun={() => executePerm(false)}
+						/>
+						{#if scalSwirrPresets.length > 0}
+							<div class="flex flex-wrap gap-1 pt-0.5">
+								{#each scalSwirrPresets as preset (preset.key)}
+									<button
+										type="button"
+										onclick={() => {
+											pp.swirr = preset.value;
+											void executePerm(false);
+										}}
+										class="mono-num rounded-2xs border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[9px] font-medium text-amber-900 hover:bg-amber-100"
+									>
+										{preset.label}
+									</button>
+								{/each}
+							</div>
+						{/if}
+					{:else if pp.swirrMode === 'curve'}
+						<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
+							<span class="text-[10.5px] font-medium text-[var(--text-secondary)]">Curve</span>
+							<select
+								bind:value={pp.swirrCurve}
+								onchange={() => executePerm(false)}
+								class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] font-mono text-[var(--text-primary)]"
+							>
+								{#each availableSwirrCurves as cname (cname)}
+									<option value={cname}>{cname}</option>
+								{/each}
+							</select>
+						</div>
+						<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
+							<span class="text-[10.5px] font-medium text-[var(--text-secondary)]" title="Porosity basis of the input SWIRR curve; converted automatically if mismatched with the model porosity basis">
+								Curve Basis
+							</span>
+							<select
+								bind:value={pp.swirrBasis}
+								onchange={() => executePerm(false)}
+								class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-primary)]"
+							>
+								<option value="auto">Auto (Provenance)</option>
+								<option value="total">Total (PHIT)</option>
+								<option value="effective">Effective (PHIE)</option>
+							</select>
+						</div>
+						<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
+							<span class="text-[10.5px] font-medium text-[var(--text-secondary)]">Null Gaps</span>
+							<select
+								bind:value={pp.swirrFallback}
+								onchange={() => executePerm(false)}
+								class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-primary)]"
+							>
+								<option value="constant">Fill w/ Constant</option>
+								<option value="null">Leave Null</option>
+							</select>
+						</div>
+						{#if pp.swirrFallback === 'constant'}
+							<NumericScrubber
+								label="Fallback Swirr"
+								bind:value={pp.swirr}
+								unit="v/v"
+								min={0.02}
+								max={0.85}
+								step={0.01}
+								onrun={() => executePerm(false)}
+							/>
+						{/if}
+					{:else}
+						<NumericScrubber
+							label="Buckles BVW_irr"
+							bind:value={pp.bvwIrr}
+							unit="v/v"
+							min={0.005}
+							max={0.25}
+							step={0.005}
+							decimals={3}
+							onrun={() => executePerm(false)}
+						/>
+						{#if canEstimateBuckles}
+							<button
+								type="button"
+								onclick={estimateBucklesFromPay}
+								class="h-6 w-full rounded-xs border border-blue-200 bg-blue-50/80 px-2 text-[10px] font-semibold text-blue-700 hover:bg-blue-100"
+								title="Estimate BVW_irr from the P15 lower envelope of effective PHIE × SWE in clean pay samples"
+							>
+								Estimate BVW_irr from Pay Logs (P15)
+							</button>
+						{/if}
+						{#if bucklesQcHint}
+							<div class="text-[9px] leading-snug text-[var(--text-secondary)]">{bucklesQcHint}</div>
+						{/if}
+					{/if}
+
+					{#if lastSwirrInfo}
+						<div class="rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-1 text-[9.5px] space-y-0.5">
+							<div class="flex items-center justify-between gap-1">
+								<span class="font-medium text-[var(--text-secondary)]">
+									{#if lastSwirrInfo.mode_used === 'curve'}
+										{lastSwirrInfo.curve_used ?? 'SWIRR'} ({fmtNum(lastSwirrInfo.coverage_pct, 0)}% cov)
+									{:else if lastSwirrInfo.mode_used === 'buckles'}
+										Buckles BVW/φ
+									{:else}
+										Constant Swirr
+									{/if}
+								</span>
+								{#if lastSwirrInfo.median !== null}
+									<span class="mono-num text-[var(--text-primary)]">
+										med {fmtNum(lastSwirrInfo.median, 3)} [{fmtNum(lastSwirrInfo.min, 2)}–{fmtNum(lastSwirrInfo.max, 2)}]
+									</span>
+								{/if}
+							</div>
+							{#if lastSwirrInfo.basis_converted}
+								<div class="text-[9px] text-blue-700">
+									Basis aligned: {lastSwirrInfo.source_basis} → {lastSwirrInfo.target_basis}
+								</div>
+							{/if}
+							{#if lastSwirrInfo.warnings.length > 0}
+								<div class="rounded-2xs border border-amber-200 bg-amber-50 px-1.5 py-1 text-[9px] leading-snug text-amber-900">
+									{#each lastSwirrInfo.warnings as w}
+										<div>⚠ {w}</div>
+									{/each}
+								</div>
+							{/if}
+						</div>
+					{/if}
+				</div>
+
+				<!-- Model-Specific Calibration Constants -->
+				{#if pp.method === 'morris_biggs'}
+					<div class="mt-1.5 grid grid-cols-[1fr_132px] items-center gap-x-2 py-0.5">
+						<span class="text-xs font-medium text-[var(--text-primary)]">Fluid Constant C</span>
+						<select
+							bind:value={pp.mbFluid}
+							onchange={() => {
+								if (pp.mbFluid === 'oil') pp.mbC = 250.0;
+								else if (pp.mbFluid === 'gas') pp.mbC = 79.0;
+								void executePerm(false);
+							}}
+							class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-xs font-medium text-[var(--text-primary)]"
+						>
+							<option value="oil">Oil (C = 250)</option>
+							<option value="gas">Gas (C = 79)</option>
+							<option value="auto">Auto (Gas Flag)</option>
+							<option value="custom">Custom C</option>
+						</select>
+					</div>
+					{#if pp.mbFluid === 'custom'}
+						<NumericScrubber
+							label="Morris-Biggs C"
+							bind:value={pp.mbC}
+							min={10}
+							max={2000}
+							step={5}
+							decimals={1}
+							onrun={() => executePerm(false)}
+						/>
+					{:else if lastMbFluidSummary}
+						<div class="text-[9.5px] text-[var(--text-muted)]">Active C: {lastMbFluidSummary}</div>
+					{/if}
+				{:else if pp.method === 'tixier'}
+					<NumericScrubber
+						label="Tixier Constant C"
+						bind:value={pp.tixierC}
+						min={10}
+						max={2000}
+						step={5}
+						decimals={1}
+						onrun={() => executePerm(false)}
+					/>
+				{:else if pp.method === 'timur'}
+					<NumericScrubber
+						label="Timur Prefactor a"
+						bind:value={pp.timurA}
+						min={0.001}
+						max={100}
+						step={0.01}
+						decimals={4}
+						onrun={() => executePerm(false)}
+					/>
+					<div class="mt-0.5 flex items-center justify-between text-[10px]">
+						<button
+							type="button"
+							onclick={() => (showAdvancedCoeffs = !showAdvancedCoeffs)}
+							class="font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
+						>
+							{showAdvancedCoeffs ? '▾ Hide' : '▸ Show'} Exponents (b={pp.timurB}, c={pp.timurC})
+						</button>
+						<button
+							type="button"
+							onclick={resetMethodConstants}
+							class="text-[9.5px] font-medium text-[var(--text-muted)] hover:text-[var(--accent-primary)]"
+						>
+							Textbook defaults
+						</button>
+					</div>
+					{#if showAdvancedCoeffs}
+						<NumericScrubber
+							label="Porosity Exp b"
+							bind:value={pp.timurB}
+							min={1.5}
+							max={7.0}
+							step={0.1}
+							decimals={2}
+							onrun={() => executePerm(false)}
+						/>
+						<NumericScrubber
+							label="Swirr Exp c"
+							bind:value={pp.timurC}
+							min={0.5}
+							max={4.0}
+							step={0.1}
+							decimals={2}
+							onrun={() => executePerm(false)}
+						/>
+					{/if}
+				{:else if pp.method === 'coates'}
+					<NumericScrubber
+						label="Coates Constant a"
+						bind:value={pp.coatesA}
+						min={0.05}
+						max={50.0}
+						step={0.05}
+						decimals={3}
+						onrun={() => executePerm(false)}
+					/>
+					<div class="mt-0.5 flex items-center justify-between text-[10px]">
+						<button
+							type="button"
+							onclick={() => (showAdvancedCoeffs = !showAdvancedCoeffs)}
+							class="font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
+						>
+							{showAdvancedCoeffs ? '▾ Hide' : '▸ Show'} Exponents (b={pp.coatesB}, c={pp.coatesC})
+						</button>
+						<button
+							type="button"
+							onclick={resetMethodConstants}
+							class="text-[9.5px] font-medium text-[var(--text-muted)] hover:text-[var(--accent-primary)]"
+						>
+							Textbook defaults
+						</button>
+					</div>
+					{#if showAdvancedCoeffs}
+						<NumericScrubber
+							label="Inner Porosity Exp b"
+							bind:value={pp.coatesB}
+							min={1.0}
+							max={4.0}
+							step={0.1}
+							decimals={2}
+							onrun={() => executePerm(false)}
+						/>
+						<NumericScrubber
+							label="Outer Ratio Exp c"
+							bind:value={pp.coatesC}
+							min={1.0}
+							max={3.5}
+							step={0.1}
+							decimals={2}
+							onrun={() => executePerm(false)}
+						/>
+					{/if}
+				{/if}
 			{/if}
 		</ParameterSection>
 
@@ -420,6 +981,38 @@
 						</div>
 					</div>
 				</div>
+
+				<!-- 1-Click Core Calibration in log10(mD) space -->
+				<div class="mt-1.5 space-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
+					<div class="flex items-center justify-between gap-2 text-[10px]">
+						<label class="flex items-center gap-1.5 font-medium text-[var(--text-secondary)] cursor-pointer" title="Fit physically bounded exponents in addition to scaling prefactor (requires ≥3–5 plugs with spread)">
+							<input type="checkbox" bind:checked={calFitExponents} class="h-3 w-3" />
+							<span>Fit exponents (bounded)</span>
+						</label>
+						<button
+							type="button"
+							onclick={resetMethodConstants}
+							class="text-[9.5px] font-medium text-[var(--text-muted)] hover:text-[var(--accent-primary)]"
+						>
+							Reset
+						</button>
+					</div>
+					<button
+						type="button"
+						disabled={isCalibrating || wellData.isCalculating || kCount === 0}
+						onclick={calibrateToCore}
+						class="h-6 w-full rounded-xs border border-emerald-300 bg-emerald-50 px-2 text-[10.5px] font-semibold text-emerald-800 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-45"
+					>
+						{isCalibrating ? 'Calibrating...' : `Calibrate ${pp.method.toUpperCase()} to Core (log₁₀)`}
+					</button>
+					{#if calMessage}
+						<div class="text-[9.5px] font-medium text-[var(--status-ok)]">{calMessage}</div>
+					{/if}
+					{#if calError}
+						<div class="text-[9.5px] text-[var(--status-error)]">{calError}</div>
+					{/if}
+				</div>
+
 				<div class="mt-1.5 grid grid-cols-2 gap-1">
 					<button
 						type="button"
@@ -444,35 +1037,6 @@
 				</div>
 			</ParameterSection>
 		{/if}
-		<!--
-			<ParameterSection
-				title="Core Permeability Calibration (log10 mD)"
-				badge={`n=${wellData.permCoreMetrics.count}`}
-			>
-				<div class="grid grid-cols-3 gap-1.5 text-center">
-					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
-						<div class="text-[10px] text-[var(--text-muted)]">log10 RMSE</div>
-						<div class="mono-num text-xs font-bold text-[var(--text-primary)]">
-							{fmtNum(wellData.permCoreMetrics.rmse, 3)}
-						</div>
-					</div>
-					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
-						<div class="text-[10px] text-[var(--text-muted)]">log10 MAE</div>
-						<div class="mono-num text-xs font-bold text-[var(--text-primary)]">
-							{fmtNum(wellData.permCoreMetrics.mae, 3)}
-						</div>
-					</div>
-					<div class="rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
-						<div class="text-[10px] text-[var(--text-muted)]">R²</div>
-						<div class="mono-num text-xs font-bold text-[var(--status-ok)]">
-							{fmtNum(wellData.permCoreMetrics.r2, 3)}
-						</div>
-					</div>
-				</div>
-			</ParameterSection>
-		{/if}
-
-		-->
 
 		<ParameterSection
 			title="DST kh Comparison (Perfs × PERM)"

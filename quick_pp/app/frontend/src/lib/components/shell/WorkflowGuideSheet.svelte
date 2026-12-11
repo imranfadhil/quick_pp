@@ -49,7 +49,7 @@
 		{
 			id: 'sw-step-4-perm',
 			num: 'Step 4',
-			title: 'Permeability Estimation (Choo, Kozeny-Carman, Timur, Tixier, Coates)',
+			title: 'Permeability Estimation (Choo, K-C, Timur, Tixier, Coates, Morris-Biggs)',
 			stepId: 'perm',
 			isStandalone: false
 		},
@@ -709,10 +709,12 @@
 					</div>
 
 					<p>
-						Derives continuous single-well absolute permeability (PERM) using five empirical
-						models (Choo, Kozeny-Carman, Timur, Tixier, Coates-Dumanoir) with optional
-						Thomas-Stieber thin-bed sand-lamina weighting, core plug (CPERM) parity
-						calibration, and single-interval or commingled Perf/DST kh reconciliation
+						Derives continuous single-well absolute permeability (PERM) using six empirical
+						models (Choo, Kozeny-Carman, Timur, Tixier, Coates, Morris-Biggs) with
+						depth-varying Swirr support (Constant + SCAL presets, modelled/NMR SWIRR curve
+						with basis alignment &amp; circularity guard, or Buckles BVW/φ), 1-click log₁₀
+						core calibration (CPERM), optional Thomas-Stieber thin-bed sand-lamina
+						weighting, and single-interval or commingled Perf/DST kh reconciliation
 						(TVD/MD integration &amp; per-interval kh_share). Rock-type Hydraulic Flow Units
 						(Amaefule FZI, Winland r35, Lucia RFN) and power-law PERM_TRANS regressions live
 						in Multi-Well Steps 3 &amp; 4.
@@ -727,23 +729,25 @@
 							Core Equations
 						</div>
 						<div class="font-mono text-[11px] text-[var(--text-primary)]">
-							Choo (Sand-Silt-Clay): k = A · φ_t^B / 10^(6·V_clay + 3·V_silt), &nbsp;B = m·((2 / C) + 1) + 2<br />
-							Kozeny-Carman: k = φ_t³ / (5 · S² · (1 - φ_t)²)<br />
-							Timur (1968): k = 0.136 · (100·φ_t)^4.4 / (100·Swirr)²<br />
-							Tixier (1949): k = (250 · φ_t³ / Swirr)² = 62,500 · φ_t⁶ / Swirr²<br />
-							Coates (1974): k = ((100·φ_e² / a) · (1 - Swirr) / Swirr)² &nbsp;(a = 1)<br />
+							Choo (Sand-Silt-Clay): k = A · φ_t^B / 10^(c_clay·V_clay + c_silt·V_silt), &nbsp;B = m·((2 / C) + 1) + 2<br />
+							Kozeny-Carman: k = φ³ / (5 · S² · (1 - φ)²)<br />
+							Timur (1968): k = a · (100·φ)^b / (100·Swirr)^c &nbsp;(a=0.136, b=4.4, c=2.0)<br />
+							Tixier (1949): k = (C · φ³ / Swirr)² &nbsp;(C=250)<br />
+							Coates (1974): k = ((100·φ^b / a) · (1 - Swirr) / Swirr)^c &nbsp;(a=1, b=2, c=2)<br />
+							Morris-Biggs (1967): k = (C · φ³ / Swirr)² &nbsp;(C=250 oil, 79 gas, or auto Gas Flag)<br />
+							Swirr Modes: Constant | SWIRR/SWI Curve (basis-aligned) | Buckles Swirr = BVW_irr / φ<br />
 							Thin-Bed Option (TS): k_h = (1 - V_sh,lam) · k_sand(φ_t,sand, V_sh,dis)
 						</div>
 					</div>
 
 					<div class="grid grid-cols-2 gap-2 text-[10px]">
 						<div>
-							<span class="font-bold text-[var(--text-primary)]">Inputs:</span> PHIT, VCLAY,
-							VSILT (or VSHALE), Swirr, optional TS (PHIT_SAND, VSH_LAM, VSH_DIS), CPERM
+							<span class="font-bold text-[var(--text-primary)]">Inputs:</span> PHIT/PHIE (SSOT), VCLAY,
+							VSILT (or VSHALE), Swirr (Constant / SWIRR curve / Buckles BVW), GAS_FLAG, optional TS, CPERM
 						</div>
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> PERM (mD), Core
-							Metrics (log₁₀ RMSE, MAE, Factor Error, R²), 5-Method Comparison Plot
+							Metrics &amp; log₁₀ Calibration, PERM_DST, 6-Method Comparison Plot
 						</div>
 					</div>
 				</section>

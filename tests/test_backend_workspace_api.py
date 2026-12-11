@@ -633,7 +633,14 @@ def test_permeability_comparison_is_isolated_and_matches_active_method(
     comparison = client.post(f"{base}/permeability_comparison", json=payload)
     assert comparison.status_code == 200, comparison.text
     body = comparison.json()
-    assert set(body["curves"]) == {"choo", "kozeny_carman", "timur", "tixier", "coates"}
+    assert set(body["curves"]) == {
+        "choo",
+        "kozeny_carman",
+        "timur",
+        "tixier",
+        "coates",
+        "morris_biggs",
+    }
     assert body["curves"]["choo"] == pytest.approx(active.json()["data"]["PERM"])
     assert len(body["vshale"]) == len(body["depth"])
     assert all(v is None or 0.0 <= v <= 1.0 for v in body["vshale"])
@@ -641,7 +648,7 @@ def test_permeability_comparison_is_isolated_and_matches_active_method(
         before, ws_service._get_filtered_well_df(pid, "Well-A")
     )
     assert before_config == ws_service._ephemeral_well_configs.get((pid, "Well-A"), {})
-    for method in ("kozeny_carman", "timur", "tixier", "coates"):
+    for method in ("kozeny_carman", "timur", "tixier", "coates", "morris_biggs"):
         independent = client.post(
             f"{base}/permeability", json={**payload, "method": method}
         )
@@ -677,7 +684,13 @@ def test_permeability_comparison_reports_per_method_errors(
     )
     assert response.status_code == 200, response.text
     body = response.json()
-    assert set(body["curves"]) == {"kozeny_carman", "timur", "tixier", "coates"}
+    assert set(body["curves"]) == {
+        "kozeny_carman",
+        "timur",
+        "tixier",
+        "coates",
+        "morris_biggs",
+    }
     assert "VCLAY" in body["errors"]["choo"]
 
 

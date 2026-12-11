@@ -551,13 +551,30 @@ export interface EnvCorrectionParams {
 }
 
 export interface PermModelParams {
-	method: 'choo' | 'timur' | 'tixier' | 'coates' | 'kozeny_carman';
+	method: 'choo' | 'timur' | 'tixier' | 'coates' | 'morris_biggs' | 'kozeny_carman';
 	m: number;
 	A: number;
 	B: number;
 	C: number;
+	autoB: boolean;
+	cClay: number;
+	cSilt: number;
 	s: number;
+	timurA: number;
+	timurB: number;
+	timurC: number;
+	coatesA: number;
+	coatesB: number;
+	coatesC: number;
+	tixierC: number;
+	mbFluid: 'oil' | 'gas' | 'auto' | 'custom';
+	mbC: number;
 	swirr: number;
+	swirrMode: 'constant' | 'curve' | 'buckles';
+	swirrCurve: string;
+	swirrFallback: 'constant' | 'null';
+	swirrBasis: 'auto' | 'total' | 'effective';
+	bvwIrr: number;
 }
 
 export interface TocModelParams {
@@ -1701,9 +1718,26 @@ class WorkbenchState {
 		m: 2.0,
 		A: 1000000,
 		B: 3.0,
-		C: 2.0,
+		C: 1.78,
+		autoB: false,
+		cClay: 6.0,
+		cSilt: 3.0,
 		s: 0.01,
-		swirr: 0.2
+		timurA: 0.136,
+		timurB: 4.4,
+		timurC: 2.0,
+		coatesA: 1.0,
+		coatesB: 2.0,
+		coatesC: 2.0,
+		tixierC: 250.0,
+		mbFluid: 'oil',
+		mbC: 250.0,
+		swirr: 0.2,
+		swirrMode: 'constant',
+		swirrCurve: '',
+		swirrFallback: 'constant',
+		swirrBasis: 'auto',
+		bvwIrr: 0.04
 	});
 
 	tocParams = $state<TocModelParams>({

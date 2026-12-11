@@ -1,164 +1,673 @@
 """Permeability estimation correlations from petrophysical logs and rock types.
 
 Provides empirical permeability equations including Choo, Timur, Coates, Tixier,
-and Kozeny-Carman models.
+Morris-Biggs, and Kozeny-Carman models, along with Swirr basis conversion,
+Buckles irreducible saturation estimation, and log10 core calibration helpers.
 """
+
+from typing import Any, Dict, Optional
+
+import numpy as np
+from scipy.optimize import lsq_linear
 
 from quick_pp import logger
 
 
-def choo_permeability(vclay, vsilt, phit, B=None, A=None, C=None, m=2):
+def _log_range(label: str, values, fmt: str = ".3e", unit: str = "") -> None:
+    """Safely log min/max range for both numpy/pandas arrays and Python scalars."""
+    try:
+        arr = np.asarray(values, dtype=float)
+        finite = arr[np.isfinite(arr)]
+        if finite.size == 0:
+            return
+        suffix = f" {unit}" if unit else ""
+        logger.debug(
+            f"{label} range: {float(np.min(finite)):{fmt}} - {float(np.max(finite)):{fmt}}{suffix}"
+        )
+    except Exception:
+        pass
+
+
+def _return_like(value, *inputs):
+    """Preserve scalar return when all inputs are scalar, otherwise return ndarray."""
+    if all(np.ndim(x) == 0 for x in inputs if x is not None):
+        return float(np.asarray(value, dtype=float))
+    return value
+
+
+def choo_permeability(
+    vclay,
+    vsilt,
+    phit,
+    B: Optional[float] = None,
+    A: Optional[float] = None,
+    C: Optional[float] = None,
+    m: float = 2.0,
+    c_clay: float = 6.0,
+    c_silt: float = 3.0,
+):
     """Estimate permeability using Choo's equation. Suitable for shaly sand
     formations.
+
+    $$k = \\frac{A \\cdot \\phi_t^B}{10^{c_{clay} V_{clay} + c_{silt} V_{silt}}}$$
+
+    When ``B`` is None, it is computed from cementation exponent ``m`` and
+    Choo pore-geometry constant ``C`` as ``B = m * ((2 / C) + 1) + 2``.
 
     Args:
         vclay (np.ndarray or float): Volume of clay in fraction.
         vsilt (np.ndarray or float): Volume of silt in fraction.
         phit (np.ndarray or float): Total porosity in fraction.
-        B (float, optional): Constant derived from cementation and compaction factor.
-                             If None, it is calculated as `m * ((2 / C) + 1) + 2`. Defaults to None.
-        A (float, optional): Constant based on `0.125 * rg**2 / 10`. Defaults to 1.65e7.
-        C (float, optional): Constant. Defaults to 1.78.
-        m (int, optional): Cementation exponent. Defaults to 2.
+        B (float, optional): Porosity exponent. If None, calculated from ``m`` and ``C``.
+        A (float, optional): Prefactor constant based on ``0.125 * rg**2 / 10``. Defaults to 1.65e7.
+        C (float, optional): Choo pore-geometry constant used when ``B`` is None. Defaults to 1.78.
+        m (float, optional): Cementation exponent used when ``B`` is None. Defaults to 2.0.
+        c_clay (float, optional): Clay log10 attenuation coefficient. Defaults to 6.0.
+        c_silt (float, optional): Silt log10 attenuation coefficient. Defaults to 3.0.
 
     Returns:
-        float: Choo's permeability in mD.
+        np.ndarray or float: Choo's permeability in mD.
     """
-    A = A or 1.65e7
-    C = C or 1.78
-    logger.debug(f"Calculating Choo permeability with A={A}, m={m}, C={C}")
-    B = B or m * ((2 / C) + 1) + 2
-    permeability = A * phit**B / 10 ** (6 * vclay + 3 * vsilt)
+    A_val = 1.65e7 if A is None else float(A)
+    C_val = 1.78 if C is None else float(C)
+    if C_val <= 0:
+        raise ValueError("Choo constant C must be > 0")
+    B_val = float(m) * ((2.0 / C_val) + 1.0) + 2.0 if B is None else float(B)
     logger.debug(
-        f"Choo permeability range: {permeability.min():.3e} - {permeability.max():.3e} mD"
+        f"Calculating Choo permeability with A={A_val}, B={B_val:.3f}, m={m}, C={C_val}, "
+        f"c_clay={c_clay}, c_silt={c_silt}"
     )
-    return permeability
+    vc = np.asarray(vclay, dtype=float)
+    vs = np.asarray(vsilt, dtype=float)
+    phi = np.asarray(phit, dtype=float)
+    valid = np.isfinite(vc) & np.isfinite(vs) & np.isfinite(phi) & (phi > 0.0)
+    safe_phi = np.where(valid, phi, 0.1)
+    safe_vc = np.where(valid, vc, 0.0)
+    safe_vs = np.where(valid, vs, 0.0)
+    exponent = np.clip(float(c_clay) * safe_vc + float(c_silt) * safe_vs, -20.0, 20.0)
+    raw = A_val * np.power(safe_phi, B_val) / np.power(10.0, exponent)
+    permeability = np.where(valid, raw, np.nan)
+    _log_range("Choo permeability", permeability, unit="mD")
+    return _return_like(permeability, vclay, vsilt, phit)
 
 
-def kozeny_carman_permeability(phit, S=0.01):
+def kozeny_carman_permeability(phit, S: float = 0.01):
     """Estimate permeability using Kozeny-Carman's equation. Generally suitable
     for clean and unconsolidated sands.
 
+    $$k = \\frac{\\phi^3}{5 S^2 (1 - \\phi)^2}$$
+
     Args:
-        phit (np.ndarray or float): Total porosity in fraction.
-        S (float, optional): Specific surface area of the grains. Defaults to 0.01.
+        phit (np.ndarray or float): Porosity in fraction (0 < phi < 1).
+        S (float, optional): Specific surface area factor of the grains (> 0). Defaults to 0.01.
 
     Returns:
-        float: Permeability in mD.
+        np.ndarray or float: Permeability in mD.
     """
-    logger.debug(f"Calculating Kozeny-Carman permeability with S={S}")
-    permeability = phit**3 / (5 * S**2 * (1 - phit) ** 2)
-    logger.debug(
-        f"Kozeny-Carman permeability range: {permeability.min():.3e} - {permeability.max():.3e} mD"
-    )
-    return permeability
+    S_val = float(S)
+    if not np.isfinite(S_val) or S_val <= 0.0:
+        raise ValueError("Kozeny-Carman specific surface area factor S must be > 0")
+    logger.debug(f"Calculating Kozeny-Carman permeability with S={S_val}")
+    phi = np.asarray(phit, dtype=float)
+    valid = np.isfinite(phi) & (phi > 0.0) & (phi < 1.0)
+    safe_phi = np.where(valid, np.clip(phi, 1e-6, 0.999), 0.1)
+    raw = np.power(safe_phi, 3.0) / (5.0 * (S_val**2) * np.power(1.0 - safe_phi, 2.0))
+    permeability = np.where(valid, raw, np.nan)
+    _log_range("Kozeny-Carman permeability", permeability, unit="mD")
+    return _return_like(permeability, phit)
 
 
-def timur_permeability(phit, Swirr):
+def timur_permeability(
+    phit,
+    Swirr,
+    a: float = 0.136,
+    b: float = 4.4,
+    c: float = 2.0,
+):
     """Estimate permeability based on Timur (1968) empirical equation
     established on 155 sandstone samples from 3 different oil fields in North
     America. Best suited for sandstones.
 
-    In percent units: ``k = 0.136 * phi_pct**4.4 / Swirr_pct**2``.
-    For fraction (v/v) inputs: ``k = 0.136 * (100 * phi)**4.4 / (100 * Swirr)**2``.
+    In percent units: ``k = a * phi_pct**b / Swirr_pct**c``.
+    Classic Timur (1968) defaults: ``a=0.136, b=4.4, c=2.0``.
 
     Args:
-        phit (np.ndarray or float): Porosity in fraction.
-        Swirr (np.ndarray or float): Irreducible water saturation in fraction.
+        phit (np.ndarray or float): Porosity in fraction (v/v).
+        Swirr (np.ndarray or float): Irreducible water saturation in fraction (v/v).
+        a (float, optional): Multiplier constant. Defaults to 0.136.
+        b (float, optional): Porosity exponent. Defaults to 4.4.
+        c (float, optional): Irreducible water saturation exponent. Defaults to 2.0.
 
     Returns:
-        float: Permeability in mD.
+        np.ndarray or float: Permeability in mD.
     """
-    logger.debug("Calculating Timur permeability (1968)")
-    permeability = 0.136 * (phit * 100.0) ** 4.4 / (Swirr * 100.0) ** 2
-    logger.debug(
-        f"Timur permeability range: {permeability.min():.3e} - {permeability.max():.3e} mD"
+    logger.debug(f"Calculating Timur permeability (a={a}, b={b}, c={c})")
+    phi = np.asarray(phit, dtype=float)
+    sw = np.asarray(Swirr, dtype=float)
+    valid = np.isfinite(phi) & np.isfinite(sw) & (phi > 0.0) & (sw > 0.0)
+    safe_phi = np.where(valid, phi, 0.1)
+    safe_sw = np.where(valid, np.maximum(sw, 1e-4), 0.2)
+    raw = (
+        float(a)
+        * np.power(safe_phi * 100.0, float(b))
+        / np.power(safe_sw * 100.0, float(c))
     )
-    return permeability
+    permeability = np.where(valid, raw, np.nan)
+    _log_range("Timur permeability", permeability, unit="mD")
+    return _return_like(permeability, phit, Swirr)
 
 
-def coates_permeability(phie, Swirr, a=1):
-    """Estimate permeability based on Coates (1974). Suitable for
-    sandstones, including shaly formations.
+def coates_permeability(
+    phie,
+    Swirr,
+    a: float = 1.0,
+    C: float = 100.0,
+    b: float = 2.0,
+    c: float = 2.0,
+):
+    """Estimate permeability based on Coates (1974) / Coates Free-Fluid equation.
+    Suitable for sandstones, including shaly formations.
 
-    For fraction (v/v) inputs: ``k = (100 * phie**2 / a * (1 - Swirr) / Swirr)**2``.
+    For fraction (v/v) inputs:
+    ``k = ((C * phie**b / a) * max(1 - Swirr, 0) / Swirr)**c``.
+    Classic Coates (1974) defaults: ``a=1.0, C=100.0, b=2.0, c=2.0``.
 
     Args:
-        phie (np.ndarray or float): Effective porosity in fraction.
-        Swirr (np.ndarray or float): Irreducible water saturation in fraction.
-        a (int, optional): Constant. Defaults to 1.
+        phie (np.ndarray or float): Effective porosity in fraction (v/v).
+        Swirr (np.ndarray or float): Irreducible water saturation in fraction (v/v).
+        a (float, optional): Lithology/calibration denominator constant (> 0). Defaults to 1.0.
+        C (float, optional): Multiplier constant. Defaults to 100.0.
+        b (float, optional): Inner porosity exponent (outer is b*c). Defaults to 2.0.
+        c (float, optional): Outer free-fluid ratio exponent. Defaults to 2.0.
 
     Returns:
-        float: Coates permeability in mD.
+        np.ndarray or float: Coates permeability in mD.
     """
-    logger.debug(f"Calculating Coates permeability with constant a={a}")
-    permeability = (100.0 * phie**2 / a * (1 - Swirr) / Swirr) ** 2
-    logger.debug(
-        f"Coates permeability range: {permeability.min():.3e} - {permeability.max():.3e} mD"
+    a_val = float(a)
+    if not np.isfinite(a_val) or a_val <= 0.0:
+        raise ValueError("Coates constant a must be > 0")
+    logger.debug(f"Calculating Coates permeability with a={a_val}, C={C}, b={b}, c={c}")
+    phi = np.asarray(phie, dtype=float)
+    sw = np.asarray(Swirr, dtype=float)
+    valid = np.isfinite(phi) & np.isfinite(sw) & (phi > 0.0) & (sw > 0.0)
+    safe_phi = np.where(valid, phi, 0.1)
+    safe_sw = np.where(valid, np.clip(sw, 1e-4, 1.0), 0.2)
+    free_fluid_ratio = np.maximum(1.0 - safe_sw, 0.0) / safe_sw
+    raw = np.power(
+        (float(C) * np.power(safe_phi, float(b)) / a_val) * free_fluid_ratio, float(c)
     )
-    return permeability
+    permeability = np.where(valid, raw, np.nan)
+    _log_range("Coates permeability", permeability, unit="mD")
+    return _return_like(permeability, phie, Swirr)
 
 
-def tixier_permeability(phit, Swirr):
+def tixier_permeability(
+    phit,
+    Swirr,
+    C: float = 250.0,
+    b: float = 3.0,
+    c: float = 2.0,
+):
     """Estimate permeability based on Tixier (1949). Suitable for clean formations
     at irreducible water saturation.
 
-    For fraction (v/v) inputs: ``k = (250 * phit**3 / Swirr)**2 = 62500 * phit**6 / Swirr**2``.
+    For fraction (v/v) inputs: ``k = (C * phit**b / Swirr)**c``.
+    Classic Tixier (1949) defaults: ``C=250.0, b=3.0, c=2.0`` (``62500 * phit**6 / Swirr**2``).
 
     Args:
-        phit (np.ndarray or float): Porosity in fraction.
-        Swirr (np.ndarray or float): Irreducible water saturation in fraction.
+        phit (np.ndarray or float): Porosity in fraction (v/v).
+        Swirr (np.ndarray or float): Irreducible water saturation in fraction (v/v).
+        C (float, optional): Multiplier constant. Defaults to 250.0.
+        b (float, optional): Inner porosity exponent. Defaults to 3.0.
+        c (float, optional): Outer exponent. Defaults to 2.0.
 
     Returns:
-        float: Permeability in mD
+        np.ndarray or float: Permeability in mD.
     """
-    logger.debug("Calculating Tixier permeability (1949)")
-    permeability = (250.0 * phit**3 / Swirr) ** 2
-    logger.debug(
-        f"Tixier permeability range: {permeability.min():.3e} - {permeability.max():.3e} mD"
-    )
-    return permeability
+    logger.debug(f"Calculating Tixier permeability (C={C}, b={b}, c={c})")
+    phi = np.asarray(phit, dtype=float)
+    sw = np.asarray(Swirr, dtype=float)
+    valid = np.isfinite(phi) & np.isfinite(sw) & (phi > 0.0) & (sw > 0.0)
+    safe_phi = np.where(valid, phi, 0.1)
+    safe_sw = np.where(valid, np.maximum(sw, 1e-4), 0.2)
+    raw = np.power(float(C) * np.power(safe_phi, float(b)) / safe_sw, float(c))
+    permeability = np.where(valid, raw, np.nan)
+    _log_range("Tixier permeability", permeability, unit="mD")
+    return _return_like(permeability, phit, Swirr)
 
 
-def morris_biggs_permeability(phit, C, Swirr):
+def morris_biggs_permeability(
+    phit,
+    C: float,
+    Swirr,
+    b: float = 3.0,
+    c: float = 2.0,
+):
     """Estimate permeability based on Morris and Biggs (1967). Suitable for sandstone
     reservoirs.
 
-    Args:
-        phit (np.ndarray or float): Total porosity in fraction.
-        C (float): A constant which depends on the density of hydrocarbon in the formation.
-                   250 for medium oil. 79 for gas.
-        Swirr (np.ndarray or float): Irreducible water saturation in fraction.
-
-    Returns:
-        float: Permeability in mD.
-    """
-    logger.debug(f"Calculating Morris-Biggs permeability with C={C}")
-    permeability = (C * phit**3 / Swirr) ** 2
-    logger.debug(
-        f"Morris-Biggs permeability range: {permeability.min():.3e} - {permeability.max():.3e} mD"
-    )
-    return permeability
-
-
-def morris_biggs_modified_permeability(phit, phie, Vbwi):
-    """Estimate permeability based on Morris and Biggs (1967). Suitable for
-    sandstone reservoirs.
+    $$k = \\left(\\frac{C \\cdot \\phi^b}{S_{wirr}}\\right)^c$$
 
     Args:
-        phit (np.ndarray or float): Total porosity in fraction.
-        phie (np.ndarray or float): Effective porosity in fraction.
-        Vbwi (np.ndarray or float): Volume of bound water in fraction.
+        phit (np.ndarray or float): Porosity in fraction (v/v).
+        C (float): Fluid-dependent constant: 250 for medium oil, 79 (or 80) for gas.
+        Swirr (np.ndarray or float): Irreducible water saturation in fraction (v/v).
+        b (float, optional): Inner porosity exponent. Defaults to 3.0.
+        c (float, optional): Outer exponent. Defaults to 2.0.
 
     Returns:
-        float: Permeability in mD.
+        np.ndarray or float: Permeability in mD.
     """
-    logger.debug("Calculating modified Morris-Biggs permeability")
-    permeability = (1e2 * phie**2 * (phit - Vbwi) / Vbwi) ** 2
-    logger.debug(
-        f"Modified Morris-Biggs permeability range: {permeability.min():.3e} - {permeability.max():.3e} mD"
+    logger.debug(f"Calculating Morris-Biggs permeability with C={C}, b={b}, c={c}")
+    phi = np.asarray(phit, dtype=float)
+    sw = np.asarray(Swirr, dtype=float)
+    c_arr = np.asarray(C, dtype=float)
+    valid = (
+        np.isfinite(phi)
+        & np.isfinite(sw)
+        & np.isfinite(c_arr)
+        & (phi > 0.0)
+        & (sw > 0.0)
+        & (c_arr > 0.0)
     )
-    return permeability
+    safe_phi = np.where(valid, phi, 0.1)
+    safe_sw = np.where(valid, np.maximum(sw, 1e-4), 0.2)
+    safe_c = np.where(valid, c_arr, 250.0)
+    raw = np.power(safe_c * np.power(safe_phi, float(b)) / safe_sw, float(c))
+    permeability = np.where(valid, raw, np.nan)
+    _log_range("Morris-Biggs permeability", permeability, unit="mD")
+    return _return_like(permeability, phit, C, Swirr)
+
+
+def morris_biggs_modified_permeability(phit, phie, Vbwi, C: float = 100.0):
+    """Estimate permeability based on modified Morris and Biggs (1967) / bound-water
+    volume formulation. Suitable for shaly sandstone reservoirs.
+
+    $$k = \\left(C \\cdot \\phi_e^2 \\cdot \\frac{\\max(\\phi_t - V_{bwi}, 0)}{V_{bwi}}\\right)^2$$
+
+    Args:
+        phit (np.ndarray or float): Total porosity in fraction (v/v).
+        phie (np.ndarray or float): Effective porosity in fraction (v/v).
+        Vbwi (np.ndarray or float): Bulk volume of irreducible/bound water in fraction (v/v).
+        C (float, optional): Multiplier constant. Defaults to 100.0.
+
+    Returns:
+        np.ndarray or float: Permeability in mD.
+    """
+    logger.debug(f"Calculating modified Morris-Biggs permeability (C={C})")
+    pt = np.asarray(phit, dtype=float)
+    pe = np.asarray(phie, dtype=float)
+    vb = np.asarray(Vbwi, dtype=float)
+    valid = (
+        np.isfinite(pt)
+        & np.isfinite(pe)
+        & np.isfinite(vb)
+        & (pt > 0.0)
+        & (pe > 0.0)
+        & (vb > 0.0)
+    )
+    safe_pt = np.where(valid, pt, 0.2)
+    safe_pe = np.where(valid, pe, 0.15)
+    safe_vb = np.where(valid, np.maximum(vb, 1e-4), 0.05)
+    mobile_pore = np.maximum(safe_pt - safe_vb, 0.0)
+    raw = np.power(float(C) * np.power(safe_pe, 2.0) * mobile_pore / safe_vb, 2.0)
+    permeability = np.where(valid, raw, np.nan)
+    _log_range("Modified Morris-Biggs permeability", permeability, unit="mD")
+    return _return_like(permeability, phit, phie, Vbwi)
+
+
+def buckles_swirr(
+    phi,
+    bvw_irr: float,
+    swirr_min: float = 0.02,
+    swirr_max: float = 0.99,
+):
+    """Estimate depth-varying irreducible water saturation via Buckles (1965) hyperbola.
+
+    $$S_{wirr}(z) = \\text{clip}\\left(\\frac{\\text{BVW}_{irr}}{\\phi(z)}, S_{wirr,\\min}, S_{wirr,\\max}\\right)$$
+
+    Args:
+        phi (np.ndarray or float): Porosity in fraction (v/v).
+        bvw_irr (float): Constant bulk volume irreducible water (fraction v/v, e.g. 0.02 - 0.12).
+        swirr_min (float, optional): Lower physical clamp. Defaults to 0.02.
+        swirr_max (float, optional): Upper physical clamp. Defaults to 0.99.
+
+    Returns:
+        np.ndarray or float: Modeled Swirr in fraction (v/v).
+    """
+    bvw_val = float(bvw_irr)
+    if not np.isfinite(bvw_val) or bvw_val <= 0.0:
+        raise ValueError("Buckles BVW_irr must be > 0")
+    phi_arr = np.asarray(phi, dtype=float)
+    valid = np.isfinite(phi_arr) & (phi_arr > 0.0)
+    safe_phi = np.where(valid, np.maximum(phi_arr, 1e-4), 0.1)
+    raw = np.clip(bvw_val / safe_phi, float(swirr_min), float(swirr_max))
+    res = np.where(valid, raw, np.nan)
+    return _return_like(res, phi)
+
+
+def convert_swirr_basis(
+    swirr,
+    phit,
+    phie,
+    from_basis: str,
+    to_basis: str,
+    swirr_min: float = 0.02,
+    swirr_max: float = 0.99,
+):
+    """Convert irreducible water saturation between total and effective porosity bases.
+
+    Using the standard Juhasz / Dual-Water identity with $S_{wb} = 1 - \\phi_e / \\phi_t$:
+    - Effective -> Total: $S_{wirr,t} = S_{wb} + (1 - S_{wb}) S_{wirr,e}$
+    - Total -> Effective: $S_{wirr,e} = (S_{wirr,t} - S_{wb}) / (1 - S_{wb})$
+
+    Args:
+        swirr (np.ndarray or float): Input irreducible water saturation (fraction).
+        phit (np.ndarray or float): Total porosity (fraction).
+        phie (np.ndarray or float): Effective porosity (fraction).
+        from_basis (str): Source basis ('total' or 'effective').
+        to_basis (str): Target basis ('total' or 'effective').
+        swirr_min (float, optional): Lower physical clamp. Defaults to 0.02.
+        swirr_max (float, optional): Upper physical clamp. Defaults to 0.99.
+
+    Returns:
+        np.ndarray or float: Converted Swirr in target basis.
+    """
+    fb = str(from_basis or "").strip().lower()
+    tb = str(to_basis or "").strip().lower()
+    sw_arr = np.asarray(swirr, dtype=float)
+    if fb == tb or fb not in ("total", "effective") or tb not in ("total", "effective"):
+        return _return_like(sw_arr, swirr)
+
+    pt = np.asarray(phit, dtype=float)
+    pe = np.asarray(phie, dtype=float)
+    valid = (
+        np.isfinite(sw_arr)
+        & np.isfinite(pt)
+        & np.isfinite(pe)
+        & (pt > 1e-4)
+        & (pe > 1e-4)
+    )
+    safe_pt = np.where(valid, np.maximum(pt, 1e-4), 0.2)
+    safe_pe = np.where(valid, np.clip(pe, 1e-4, safe_pt), 0.15)
+    swb = np.clip(1.0 - safe_pe / safe_pt, 0.0, 0.95)
+
+    if fb == "effective" and tb == "total":
+        conv = swb + (1.0 - swb) * sw_arr
+    else:
+        conv = (sw_arr - swb) / np.maximum(1.0 - swb, 0.05)
+
+    conv = np.clip(conv, float(swirr_min), float(swirr_max))
+    # Where PHIT/PHIE are unavailable, fall back to the original Swirr value
+    out = np.where(valid, conv, sw_arr)
+    return _return_like(out, swirr, phit, phie)
+
+
+def calibrate_empirical_permeability(
+    method: str,
+    cperm,
+    phi,
+    *,
+    swirr=None,
+    vclay=None,
+    vsilt=None,
+    vsh_lam=None,
+    use_thomas_stieber: bool = False,
+    fit_exponents: bool = False,
+    current_params: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Calibrate empirical permeability parameters to core permeability (CPERM) in log10(mD) space.
+
+    Minimizes sum of squared residuals in log10(mD), matching standard core parity
+    metrics (log10 RMSE / log10 bias / multiplicative factor error).
+
+    Args:
+        method (str): One of 'choo', 'kozeny_carman', 'timur', 'tixier', 'coates', 'morris_biggs'.
+        cperm (array-like): Core permeability measurements (mD, > 0).
+        phi (array-like): Matched porosity values (fraction, > 0).
+        swirr (array-like, optional): Matched Swirr values (fraction) for Swirr-based equations.
+        vclay (array-like, optional): Matched clay volume (fraction) for Choo.
+        vsilt (array-like, optional): Matched silt volume (fraction) for Choo.
+        vsh_lam (array-like, optional): Matched laminar shale fraction when TS is active.
+        use_thomas_stieber (bool, optional): Whether horizontal permeability is scaled by (1 - Vsh_lam).
+        fit_exponents (bool, optional): When True and sample count/spread permit, fit exponents
+            in addition to the scaling prefactor (bounded to physically realistic ranges).
+        current_params (dict, optional): Existing parameter values to anchor fixed parameters.
+
+    Returns:
+        dict: Calibrated parameter subset, sample count, and before/after log10 RMSE & bias.
+    """
+    m_key = str(method or "").strip().lower()
+    cur = dict(current_params or {})
+
+    k_arr = np.asarray(cperm, dtype=float).ravel()
+    p_arr = np.asarray(phi, dtype=float).ravel()
+    if k_arr.shape != p_arr.shape:
+        raise ValueError("cperm and phi must have the same length")
+
+    mask = (
+        np.isfinite(k_arr)
+        & np.isfinite(p_arr)
+        & (k_arr >= 1e-4)
+        & (p_arr > 1e-4)
+        & (p_arr < 0.999)
+    )
+
+    ts_scale = np.ones_like(k_arr, dtype=float)
+    if use_thomas_stieber and vsh_lam is not None:
+        vlam = np.clip(
+            np.nan_to_num(np.asarray(vsh_lam, dtype=float).ravel(), nan=0.0), 0.0, 0.99
+        )
+        ts_scale = np.maximum(1.0 - vlam, 1e-2)
+
+    if m_key == "choo":
+        if vclay is None or vsilt is None:
+            raise ValueError(
+                "vclay and vsilt are required to calibrate Choo permeability"
+            )
+        vc_arr = np.asarray(vclay, dtype=float).ravel()
+        vs_arr = np.asarray(vsilt, dtype=float).ravel()
+        mask &= np.isfinite(vc_arr) & np.isfinite(vs_arr)
+    elif m_key in ("timur", "tixier", "coates", "morris_biggs"):
+        if swirr is None:
+            raise ValueError(f"swirr is required to calibrate {m_key} permeability")
+        sw_arr = np.asarray(swirr, dtype=float).ravel()
+        mask &= (
+            np.isfinite(sw_arr)
+            & (sw_arr > 1e-3)
+            & (sw_arr < (0.995 if m_key == "coates" else 1.0))
+        )
+    elif m_key != "kozeny_carman":
+        raise ValueError(f"Unsupported permeability calibration method: {method}")
+
+    n = int(np.sum(mask))
+    if n == 0:
+        raise ValueError(
+            "No valid matched core permeability plugs available for calibration."
+        )
+
+    k_v = k_arr[mask]
+    p_v = p_arr[mask]
+    ts_v = ts_scale[mask]
+    # Remove TS laminar factor so calibration targets k_sand directly
+    y_log = np.log10(k_v / ts_v)
+
+    def _metrics(pred_k: np.ndarray) -> Dict[str, Optional[float]]:
+        pred_eff = np.asarray(pred_k, dtype=float) * ts_v
+        ok = np.isfinite(pred_eff) & (pred_eff > 0)
+        if not np.any(ok):
+            return {"log10_rmse": None, "log10_bias": None, "factor_error": None}
+        diff = np.log10(pred_eff[ok]) - np.log10(k_v[ok])
+        rmse = float(np.sqrt(np.mean(diff**2)))
+        mae = float(np.mean(np.abs(diff)))
+        bias = float(np.mean(diff))
+        return {
+            "log10_rmse": round(rmse, 4),
+            "log10_bias": round(bias, 4),
+            "factor_error": round(float(10.0**mae), 2),
+        }
+
+    calibrated: Dict[str, Any] = {}
+    notes: list[str] = []
+
+    if m_key == "choo":
+        vc_v = vc_arr[mask]
+        vs_v = vs_arr[mask]
+        c_clay = float(cur.get("c_clay", 6.0))
+        c_silt = float(cur.get("c_silt", 3.0))
+        cur_m = float(cur.get("m", 2.0))
+        cur_C = float(cur.get("C", 1.78))
+        cur_A = float(cur.get("A", 1.65e7))
+        cur_B = (
+            cur_m * ((2.0 / cur_C) + 1.0) + 2.0
+            if cur.get("auto_B") or cur.get("B") is None
+            else float(cur.get("B", 3.0))
+        )
+        before_k = choo_permeability(
+            vc_v, vs_v, p_v, B=cur_B, A=cur_A, c_clay=c_clay, c_silt=c_silt
+        )
+
+        log_phi = np.log10(p_v)
+        shale_term = c_clay * vc_v + c_silt * vs_v
+        if fit_exponents and n >= 3 and float(np.std(log_phi)) > 0.02:
+            X = np.column_stack([np.ones(n), log_phi])
+            sol = lsq_linear(X, y_log + shale_term, bounds=([2.0, 1.0], [9.0, 8.0]))
+            A_opt = float(10.0 ** sol.x[0])
+            B_opt = float(sol.x[1])
+            calibrated = {
+                "A": round(A_opt, 1),
+                "B": round(B_opt, 3),
+                "auto_B": False,
+            }
+        else:
+            log_A = float(np.mean(y_log + shale_term - cur_B * log_phi))
+            A_opt = float(10.0 ** np.clip(log_A, 2.0, 9.0))
+            B_opt = cur_B
+            calibrated = {"A": round(A_opt, 1)}
+            if fit_exponents and n < 3:
+                notes.append("Fewer than 3 plugs: calibrated prefactor A only.")
+
+        after_k = choo_permeability(
+            vc_v, vs_v, p_v, B=B_opt, A=A_opt, c_clay=c_clay, c_silt=c_silt
+        )
+
+    elif m_key == "kozeny_carman":
+        cur_s = float(cur.get("s", 0.01))
+        before_k = kozeny_carman_permeability(p_v, S=cur_s)
+        # k = phi^3 / (5 * S^2 * (1 - phi)^2) -> log10(k) = log10(base) - 2*log10(S)
+        base_log = np.log10(np.power(p_v, 3.0) / (5.0 * np.power(1.0 - p_v, 2.0)))
+        log_s = 0.5 * float(np.mean(base_log - y_log))
+        s_opt = float(np.clip(10.0**log_s, 1e-4, 1.0))
+        calibrated = {"s": round(s_opt, 5)}
+        after_k = kozeny_carman_permeability(p_v, S=s_opt)
+
+    elif m_key == "timur":
+        sw_v = sw_arr[mask]
+        cur_a = float(cur.get("timur_a", 0.136))
+        cur_b = float(cur.get("timur_b", 4.4))
+        cur_c = float(cur.get("timur_c", 2.0))
+        before_k = timur_permeability(p_v, sw_v, a=cur_a, b=cur_b, c=cur_c)
+
+        log_phi_pct = np.log10(p_v * 100.0)
+        log_sw_pct = np.log10(sw_v * 100.0)
+        if (
+            fit_exponents
+            and n >= 5
+            and float(np.std(log_phi_pct)) > 0.02
+            and float(np.std(log_sw_pct)) > 0.02
+        ):
+            X = np.column_stack([np.ones(n), log_phi_pct, -log_sw_pct])
+            sol = lsq_linear(X, y_log, bounds=([-4.0, 1.5, 0.5], [3.0, 7.0, 4.0]))
+            a_opt = float(10.0 ** sol.x[0])
+            b_opt = float(sol.x[1])
+            c_opt = float(sol.x[2])
+            calibrated = {
+                "timur_a": round(a_opt, 5),
+                "timur_b": round(b_opt, 3),
+                "timur_c": round(c_opt, 3),
+            }
+        else:
+            log_a = float(np.mean(y_log - cur_b * log_phi_pct + cur_c * log_sw_pct))
+            a_opt = float(10.0 ** np.clip(log_a, -4.0, 3.0))
+            b_opt, c_opt = cur_b, cur_c
+            calibrated = {"timur_a": round(a_opt, 5)}
+            if fit_exponents:
+                notes.append(
+                    "Insufficient plug count or Swirr spread for exponent fit: calibrated prefactor a only."
+                )
+
+        after_k = timur_permeability(p_v, sw_v, a=a_opt, b=b_opt, c=c_opt)
+
+    elif m_key == "coates":
+        sw_v = sw_arr[mask]
+        cur_a = float(cur.get("coates_a", 1.0))
+        cur_b = float(cur.get("coates_b", 2.0))
+        cur_c = float(cur.get("coates_c", 2.0))
+        before_k = coates_permeability(p_v, sw_v, a=cur_a, b=cur_b, c=cur_c)
+
+        log_phi = np.log10(p_v)
+        log_ffr = np.log10(np.maximum(1.0 - sw_v, 1e-4) / sw_v)
+        if (
+            fit_exponents
+            and n >= 5
+            and float(np.std(log_phi)) > 0.02
+            and float(np.std(log_ffr)) > 0.02
+        ):
+            # log10(k) = c*log10(100/a) + (c*b)*log10(phi) + c*log10((1-Swirr)/Swirr)
+            # Fit [alpha, beta, c] where beta = c*b and alpha = c*log10(100/a)
+            X = np.column_stack([np.ones(n), log_phi, log_ffr])
+            sol = lsq_linear(X, y_log, bounds=([-2.0, 2.0, 1.0], [10.0, 10.0, 3.5]))
+            alpha, beta, c_opt = float(sol.x[0]), float(sol.x[1]), float(sol.x[2])
+            b_opt = float(np.clip(beta / c_opt, 1.0, 4.0))
+            a_opt = float(np.clip(100.0 / (10.0 ** (alpha / c_opt)), 0.05, 50.0))
+            calibrated = {
+                "coates_a": round(a_opt, 4),
+                "coates_b": round(b_opt, 3),
+                "coates_c": round(c_opt, 3),
+            }
+        else:
+            # With fixed b, c: log10(k(a)) = log10(k(1)) - c*log10(a)
+            k_unit = coates_permeability(p_v, sw_v, a=1.0, b=cur_b, c=cur_c)
+            log_a = float(np.mean(np.log10(np.maximum(k_unit, 1e-12)) - y_log)) / cur_c
+            a_opt = float(np.clip(10.0**log_a, 0.05, 50.0))
+            b_opt, c_opt = cur_b, cur_c
+            calibrated = {"coates_a": round(a_opt, 4)}
+            if fit_exponents:
+                notes.append(
+                    "Insufficient plug count or Swirr spread for exponent fit: calibrated constant a only."
+                )
+
+        after_k = coates_permeability(p_v, sw_v, a=a_opt, b=b_opt, c=c_opt)
+
+    elif m_key in ("tixier", "morris_biggs"):
+        sw_v = sw_arr[mask]
+        param_name = "tixier_c" if m_key == "tixier" else "mb_c"
+        cur_C = float(cur.get(param_name, 250.0))
+        before_k = (
+            tixier_permeability(p_v, sw_v, C=cur_C)
+            if m_key == "tixier"
+            else morris_biggs_permeability(p_v, cur_C, sw_v)
+        )
+        # k = (C * phi^3 / Swirr)^2 -> log10(k) = 2*log10(C) + 2*log10(phi^3/Swirr)
+        base_log = 2.0 * np.log10(np.power(p_v, 3.0) / sw_v)
+        log_C = 0.5 * float(np.mean(y_log - base_log))
+        C_opt = float(np.clip(10.0**log_C, 10.0, 2000.0))
+        calibrated = {param_name: round(C_opt, 2)}
+        after_k = (
+            tixier_permeability(p_v, sw_v, C=C_opt)
+            if m_key == "tixier"
+            else morris_biggs_permeability(p_v, C_opt, sw_v)
+        )
+
+    return {
+        "method": m_key,
+        "count": n,
+        "fit_exponents": bool(fit_exponents),
+        "calibrated_params": calibrated,
+        "before": _metrics(before_k),
+        "after": _metrics(after_k),
+        "notes": notes,
+    }
 
 
 def estimate_krw(swt, swirr):
@@ -169,13 +678,11 @@ def estimate_krw(swt, swirr):
         swirr (np.ndarray or float): Irreducible water saturation.
 
     Returns:
-        float: Water relative permeability.
+        np.ndarray or float: Water relative permeability.
     """
     logger.debug("Calculating water relative permeability (Park Jones 1945)")
     krw = ((swt - swirr) / (1 - swirr)) ** 3
-    logger.debug(
-        f"Water relative permeability range: {krw.min():.3f} - {krw.max():.3f}"
-    )
+    _log_range("Water relative permeability", krw, fmt=".3f")
     return krw
 
 
@@ -186,11 +693,11 @@ def estimate_kro(swt, swirr):
         swt (np.ndarray or float): Total water saturation.
         swirr (np.ndarray or float): Irreducible water saturation.
     Returns:
-        float: Oil relative permeability.
+        np.ndarray or float: Oil relative permeability.
     """
     logger.debug("Calculating oil relative permeability (Park Jones 1945)")
     kro = ((0.9 - swt) / (0.9 - swirr)) ** 2
-    logger.debug(f"Oil relative permeability range: {kro.min():.3f} - {kro.max():.3f}")
+    _log_range("Oil relative permeability", kro, fmt=".3f")
     return kro
 
 
@@ -205,11 +712,11 @@ def estimate_wor(krw, kro, A=2):
             Medium oil: 10 - 50
             Heavy oil: > 50
     Returns:
-        float: Water Oil Ratio.
+        np.ndarray or float: Water Oil Ratio.
     """
     logger.debug(f"Calculating Water Oil Ratio with constant A={A}")
     wor = (krw / kro) * A
-    logger.debug(f"Water Oil Ratio range: {wor.min():.3f} - {wor.max():.3f}")
+    _log_range("Water Oil Ratio", wor, fmt=".3f")
     return wor
 
 
@@ -219,9 +726,9 @@ def estimate_wc(wor):
     Args:
         wor (np.ndarray or float): Water Oil Ratio.
     Returns:
-        float: Water Cut.
+        np.ndarray or float: Water Cut.
     """
     logger.debug("Calculating Water Cut from Water Oil Ratio")
     wc = wor / (1 + wor)
-    logger.debug(f"Water Cut range: {wc.min():.3f} - {wc.max():.3f}")
+    _log_range("Water Cut", wc, fmt=".3f")
     return wc

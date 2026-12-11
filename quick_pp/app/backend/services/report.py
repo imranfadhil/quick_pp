@@ -6427,6 +6427,40 @@ def build_report_context(
         "dual_water": "Dual-Water Shaly-Sand Water Saturation Model",
     }.get(raw_sw_key, "Archie Clean-Sand Water Saturation Model")
 
+    perm_prov_cfg = (
+        merged_configs.get("perm_provenance")
+        if isinstance(merged_configs.get("perm_provenance"), dict)
+        else {}
+    )
+    perm_params_cfg = (
+        merged_configs.get("perm_params")
+        if isinstance(merged_configs.get("perm_params"), dict)
+        else {}
+    )
+    raw_perm_key = (
+        str(
+            merged_configs.get("perm_model_key")
+            or perm_prov_cfg.get("method")
+            or perm_params_cfg.get("method")
+            or "choo"
+        )
+        .strip()
+        .lower()
+    )
+    perm_model_display = {
+        "choo": "Choo Sand-Silt-Clay Empirical Model",
+        "kozeny_carman": "Kozeny-Carman Pore-Geometry Model",
+        "timur": "Timur (1968) Porosity-Swirr Model",
+        "tixier": "Tixier (1949) Porosity-Swirr Model",
+        "coates": "Coates (1974) Free-Fluid Model",
+        "morris_biggs": "Morris-Biggs (1967) Fluid-Specific Model",
+    }.get(raw_perm_key, f"{raw_perm_key.title()} Empirical Permeability Model")
+    perm_swirr_info_cfg = (
+        perm_prov_cfg.get("swirr_info")
+        if isinstance(perm_prov_cfg.get("swirr_info"), dict)
+        else {}
+    )
+
     dry_sand_pt = merged_configs.get("dry_sand_point")
     dry_clay_pt = merged_configs.get("dry_clay_point")
     fluid_pt = merged_configs.get("fluid_point")
@@ -7473,6 +7507,18 @@ def build_report_context(
         "core_perm_trans_stats": core_perm_trans_stats,
         "core_perm_log_stats": core_perm_log_stats,
         "perm_source": req_perm_source,
+        "perm_model_key": raw_perm_key,
+        "perm_model_display": perm_model_display,
+        "perm_swirr_mode": (
+            perm_swirr_info_cfg.get("mode_used") or perm_params_cfg.get("swirr_mode")
+        ),
+        "perm_swirr_curve": (
+            perm_swirr_info_cfg.get("curve_used") or perm_params_cfg.get("swirr_curve")
+        ),
+        "perm_swirr_circularity_risk": bool(
+            perm_swirr_info_cfg.get("circularity_risk", False)
+        ),
+        "perm_provenance": perm_prov_cfg or None,
         "core_shift_applied": core_shift_active,
         "core_shift_mode": core_shift_mode_raw,
         "core_shift_mode_label": core_shift_mode_label,

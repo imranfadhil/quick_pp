@@ -118,6 +118,16 @@ export function buildReportModelParams(): Record<string, unknown> {
 		perm_source: isSingleWell
 			? workbench.resSumParams.permSource
 			: workbench.multiWellVolumetrics.permSource,
+		perm_model_key: workbench.permParams.method,
+		perm_params: {
+			method: workbench.permParams.method,
+			swirr_mode: workbench.permParams.swirrMode,
+			swirr_curve: workbench.permParams.swirrCurve || null,
+			swirr: workbench.permParams.swirr,
+			bvw_irr: workbench.permParams.bvwIrr,
+			auto_B: workbench.permParams.autoB,
+			mb_fluid: workbench.permParams.mbFluid
+		},
 		sw_model_key: sp.method,
 		sw_a: sp.a,
 		sw_m: sp.m,
