@@ -12,6 +12,7 @@
 		type GridCellMeta,
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
+	import type { RowDepthTarget } from '$lib/utils/depthNavigation';
 	import {
 		analyzePerfGroups,
 		deletePerfRowsPreservingGroupDst,
@@ -1245,6 +1246,55 @@
 			return null;
 		const n = Number(v);
 		return Number.isFinite(n) ? n : null;
+	}
+
+	function intervalTargetFromRow(
+		row: Record<string, any>,
+		topKey: string,
+		botKey: string,
+		labelKey?: string
+	): RowDepthTarget | null {
+		const top = optNum(row[topKey]);
+		const bottom = optNum(row[botKey]);
+		const label =
+			labelKey && typeof row[labelKey] === 'string' && row[labelKey].trim()
+				? row[labelKey].trim()
+				: undefined;
+		if (top !== null && bottom !== null && bottom > top) {
+			return { kind: 'interval', top, bottom, index: 'MD', label };
+		}
+		if (top !== null) {
+			return { kind: 'point', depth: top, index: 'MD', label };
+		}
+		return null;
+	}
+
+	function pointMdTargetFromRow(
+		row: Record<string, any>,
+		depthKey: string,
+		labelKey?: string
+	): RowDepthTarget | null {
+		const depth = optNum(row[depthKey]);
+		if (depth === null) return null;
+		const label =
+			labelKey && typeof row[labelKey] === 'string' && row[labelKey].trim()
+				? row[labelKey].trim()
+				: undefined;
+		return { kind: 'point', depth, index: 'MD', label };
+	}
+
+	function contactDepthTarget(row: Record<string, any>): RowDepthTarget | null {
+		const label =
+			typeof row.type === 'string' && row.type.trim() ? row.type.trim() : 'Contact';
+		const md = optNum(row.depth_md);
+		if (md !== null) {
+			return { kind: 'point', depth: md, index: 'MD', label };
+		}
+		const tvdss = optNum(row.depth);
+		if (tvdss !== null) {
+			return { kind: 'point', depth: tvdss, index: 'TVDSS', label };
+		}
+		return null;
 	}
 
 	/** Normalize a formation pressure test row to the backend payload shape. */
@@ -4013,6 +4063,7 @@
 				columns={holeSectionCols}
 				bind:rows={wellData.holeSections}
 				editable={true}
+				getRowDepthTarget={(row) => intervalTargetFromRow(row, 'top', 'bottom', 'name')}
 				emptyMessage='No hole sections defined. Add intervals above (Bit Size, Mud Type, MW, BHT, Salinity, Rmf, Filt ρ), click "Seed from LAS Header", or paste from Excel.'
 				oncellchange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
@@ -4178,6 +4229,7 @@
 						bind:rows={wellData.tops}
 						bind:selectedIndices={selectedTopIndices}
 						editable={true}
+						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'name')}
 						emptyMessage="No formation tops. Add above, drag markers on log, or paste from Excel."
 						oncellchange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
@@ -4202,6 +4254,7 @@
 						columns={FLUID_COLS}
 						bind:rows={fluidSystems}
 						editable={true}
+						navigationMode="none"
 						emptyMessage="No pressure systems. Tag tops with a Pressure System, or add one above."
 						oncellchange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
@@ -4215,6 +4268,7 @@
 				columns={CONTACT_COLS}
 				bind:rows={wellData.contacts}
 				editable={true}
+				getRowDepthTarget={contactDepthTarget}
 				emptyMessage="No fluid contacts (OWC/GOC/FWL)."
 				oncellchange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
@@ -4226,6 +4280,7 @@
 				columns={perfCols}
 				bind:rows={wellData.perforations}
 				editable={true}
+				getRowDepthTarget={(row) => intervalTargetFromRow(row, 'top', 'bottom', 'name')}
 				cellMeta={perfCellMeta}
 				emptyMessage="No perforation intervals. Add above or paste (Name, Top, Bottom, Description) from Excel."
 				oncellchange={handlePerfCellChange}
@@ -4297,6 +4352,7 @@
 						columns={mudGasCols}
 						bind:rows={wellData.mudGasPeaks}
 						editable={true}
+						getRowDepthTarget={(row) => intervalTargetFromRow(row, 'depth', 'depth_bottom', 'name')}
 						emptyMessage="No discrete mud-gas peaks. Transcribe gas peaks from PDF mud logs above, paste from Excel, or import CSV/Excel."
 						oncellchange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
@@ -4310,6 +4366,7 @@
 				columns={CORE_COLS}
 				bind:rows={wellData.coreSamples}
 				editable={true}
+				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
 				emptyMessage="No RCA core plugs (CPORE, CPERM, CGD, Facies). Add above or paste from Excel."
 				oncellchange={handleCoreCellChange}
 				onpasteRows={handlePasteRows}
@@ -4321,6 +4378,7 @@
 				columns={SCAL_PC_COLS}
 				bind:rows={wellData.scalPc}
 				editable={true}
+				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
 				emptyMessage="No SCAL capillary pressure (Pc, Sw) pairs. Add multiple pairs per sample/depth above or paste from Excel."
 				oncellchange={handleScalCellChange}
 				onpasteRows={handlePasteRows}
@@ -4334,6 +4392,7 @@
 						columns={SCAL_KR_COLS}
 						bind:rows={wellData.scalKr}
 						editable={true}
+						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
 						emptyMessage="No measured relative permeability (Sw, krw, kro). Add points above or paste from Excel (sample_name, depth, sw, krw, kro, process, method)."
 						oncellchange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
@@ -4364,6 +4423,7 @@
 									columns={SCAL_KR_COND_COLS}
 									bind:rows={krCondRows}
 									editable={true}
+									navigationMode="none"
 									emptyMessage="No Kr plugs."
 									oncellchange={() => saveKrConditions()}
 								/>
@@ -4377,6 +4437,7 @@
 				columns={PRESSURE_COLS}
 				bind:rows={wellData.pressureTests}
 				editable={true}
+				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'remarks')}
 				emptyMessage="No formation pressure tests. Add above or paste (Depth, Pressure, Mobility, Perm, Temp, Remarks) from Excel."
 				oncellchange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
@@ -4388,6 +4449,7 @@
 				columns={surveyColumns}
 				bind:rows={wellData.survey}
 				editable={true}
+				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'md')}
 				emptyMessage="No directional survey rows."
 				oncellchange={handleSurveyCellChange}
 				onpasteRows={handlePasteRows}

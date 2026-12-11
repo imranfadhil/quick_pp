@@ -1998,6 +1998,9 @@
 									<CompactDataGrid
 										columns={rightGridConfig.columns}
 										rows={rightGridConfig.rows}
+										navigationMode={workbench.scope === 'single-well'
+											? 'pan-on-select'
+											: 'none'}
 										onrowclick={handleRightGridRowClick}
 									/>
 								{:else}
@@ -2073,6 +2076,9 @@
 											<CompactDataGrid
 												columns={rightGridConfig.columns}
 												rows={rightGridConfig.rows}
+												navigationMode={workbench.scope === 'single-well'
+													? 'pan-on-select'
+													: 'none'}
 												onrowclick={handleRightGridRowClick}
 											/>
 										{:else}

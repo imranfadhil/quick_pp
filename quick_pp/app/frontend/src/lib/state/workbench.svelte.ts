@@ -13,6 +13,12 @@ import type { PressureDisplayUnit, TempDisplayUnit } from '../utils/tempPressure
 import { normalizeAndSortOverrides } from '../utils/manualOverrides';
 import type { ContinuousMModel } from '../utils/continuousM';
 import type { ExportProfileId } from '../api/client';
+import type {
+	DepthIndexKind,
+	DepthNavMode,
+	DepthNavRequest,
+	RowDepthTarget
+} from '../utils/depthNavigation';
 import {
 	presetForMultiWellStep,
 	type WellSectionDatumMode,
@@ -987,6 +993,11 @@ class WorkbenchState {
 	useBrushedCalculationFilter = $state<boolean>(false);
 	targetScrollDepth = $state<number | null>(null);
 	targetScrollInterval = $state<{ top: number; bottom: number } | null>(null);
+	depthNavRequest = $state<DepthNavRequest | null>(null);
+	focusedTableDepth = $state<RowDepthTarget | null>(null);
+	/** Opt-in auto-pan for editable ancillary tables (persists across tabs within the session, off by default). */
+	editableGridSyncPlot = $state<boolean>(false);
+	private depthNavSeq = 0;
 
 	// Interactive Core Depth-Matching tie-point picking & plot overlay state
 	coreTiePick = $state<{
@@ -2003,17 +2014,93 @@ class WorkbenchState {
 		}
 	}
 
-	scrollToDepth(depth: number) {
-		this.targetScrollDepth = depth;
-		this.cursorDepth = depth;
+	panToDepth(
+		depth: number,
+		opts?: { index?: DepthIndexKind; label?: string; pulse?: boolean }
+	) {
+		if (!Number.isFinite(depth)) return;
+		this.depthNavSeq += 1;
+		this.depthNavRequest = {
+			seq: this.depthNavSeq,
+			kind: 'point',
+			mode: 'pan',
+			depth,
+			index: opts?.index ?? 'MD',
+			label: opts?.label,
+			pulse: opts?.pulse ?? true
+		};
+		if ((opts?.index ?? 'MD') === 'MD') {
+			this.cursorDepth = depth;
+		}
 	}
 
-	zoomToDepthInterval(top: number, bottom: number) {
+	locateDepth(
+		depth: number,
+		opts?: { index?: DepthIndexKind; label?: string; pulse?: boolean; tight?: boolean }
+	) {
+		if (!Number.isFinite(depth)) return;
+		this.depthNavSeq += 1;
+		this.depthNavRequest = {
+			seq: this.depthNavSeq,
+			kind: 'point',
+			mode: opts?.tight ? 'zoom' : 'locate',
+			depth,
+			index: opts?.index ?? 'MD',
+			label: opts?.label,
+			pulse: opts?.pulse ?? true
+		};
+		if ((opts?.index ?? 'MD') === 'MD') {
+			this.cursorDepth = depth;
+		}
+	}
+
+	scrollToDepth(
+		depth: number,
+		opts?: { index?: DepthIndexKind; label?: string; mode?: DepthNavMode; pulse?: boolean }
+	) {
+		if (!Number.isFinite(depth)) return;
+		this.depthNavSeq += 1;
+		this.depthNavRequest = {
+			seq: this.depthNavSeq,
+			kind: 'point',
+			mode: opts?.mode ?? 'locate',
+			depth,
+			index: opts?.index ?? 'MD',
+			label: opts?.label,
+			pulse: opts?.pulse ?? true
+		};
+		if ((opts?.index ?? 'MD') === 'MD') {
+			this.cursorDepth = depth;
+		}
+	}
+
+	zoomToDepthInterval(
+		top: number,
+		bottom: number,
+		opts?: { index?: DepthIndexKind; label?: string; pulse?: boolean }
+	) {
 		if (!Number.isFinite(top) || !Number.isFinite(bottom)) return;
 		const t = Math.min(top, bottom);
 		const b = Math.max(top, bottom);
-		this.targetScrollInterval = { top: t, bottom: b };
-		this.cursorDepth = (t + b) / 2;
+		this.depthNavSeq += 1;
+		this.depthNavRequest = {
+			seq: this.depthNavSeq,
+			kind: 'interval',
+			mode: 'zoom',
+			depth: (t + b) / 2,
+			top: t,
+			bottom: b,
+			index: opts?.index ?? 'MD',
+			label: opts?.label,
+			pulse: opts?.pulse ?? true
+		};
+		if ((opts?.index ?? 'MD') === 'MD') {
+			this.cursorDepth = (t + b) / 2;
+		}
+	}
+
+	setFocusedTableDepth(target: RowDepthTarget | null) {
+		this.focusedTableDepth = target;
 	}
 
 	startCoreTiePick() {

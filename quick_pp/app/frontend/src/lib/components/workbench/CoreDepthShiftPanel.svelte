@@ -856,8 +856,11 @@
 									<td class="px-1 py-0.5 text-center whitespace-nowrap">
 										<button
 											type="button"
-											onclick={() => workbench.scrollToDepth(tp.logDepth)}
-											title="Pan well plot to Tie #{idx + 1}"
+											onclick={() =>
+												workbench.locateDepth(tp.logDepth, {
+													label: `Tie #${idx + 1}`
+												})}
+											title="Locate Tie #{idx + 1} on well plot (preserves zoom)"
 											class="rounded-2xs px-0.5 text-[10px] text-[var(--text-muted)] hover:bg-slate-200 hover:text-blue-700"
 										>
 											◎

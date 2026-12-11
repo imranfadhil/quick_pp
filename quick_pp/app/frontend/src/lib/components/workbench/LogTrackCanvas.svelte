@@ -78,7 +78,18 @@
 		lookupMudGasAtCursorDepth,
 		type MudGasTrackMode
 	} from '$lib/utils/mudGasLogTrack';
-	import { RotateCcw } from '@lucide/svelte';
+	import { ArrowLeft, ArrowRight, RotateCcw } from '@lucide/svelte';
+	import {
+		computeLocatePointRange,
+		computePanRange,
+		computeZoomIntervalRange,
+		popZoomBack,
+		popZoomForward,
+		pushZoomHistory,
+		rangesNearlyEqual,
+		type DepthIndexKind,
+		type ZoomHistoryState
+	} from '$lib/utils/depthNavigation';
 	import WellPlotExportPanel from './WellPlotExportPanel.svelte';
 	import WellPlotLayersPanel from './WellPlotLayersPanel.svelte';
 	import {
@@ -1140,6 +1151,85 @@
 	// Current visible Y (depth) range on the plot
 	let yRange = $state<[number, number]>([1000, 1100]);
 	let lastFilterKey = '';
+	let lastWellForTableFocus: string | null = null;
+	let zoomHistory = $state<ZoomHistoryState>({ back: [], forward: [] });
+	let lastCommittedYRange: [number, number] | null = null;
+	let programmaticRelayoutDepth = 0;
+	let lastHandledNavSeq = 0;
+	let arrivalHighlight = $state<
+		| { kind: 'point'; depth: number; label?: string; seq: number }
+		| { kind: 'interval'; top: number; bottom: number; label?: string; seq: number }
+		| null
+	>(null);
+	let arrivalTimer: ReturnType<typeof setTimeout> | null = null;
+
+	function targetDepthToPlot(depth: number, sourceIndex: DepthIndexKind = 'MD'): number {
+		if (sourceIndex === 'TVDSS') {
+			return effectiveDepthIndex === 'TVDSS' ? depth : tvdssToMd(depth);
+		}
+		return effectiveDepthIndex === 'TVDSS' ? mdToTvdss(depth) : depth;
+	}
+
+	function triggerArrivalHighlight(
+		highlight:
+			| { kind: 'point'; depth: number; label?: string; seq: number }
+			| { kind: 'interval'; top: number; bottom: number; label?: string; seq: number }
+	) {
+		if (arrivalTimer) {
+			clearTimeout(arrivalTimer);
+			arrivalTimer = null;
+		}
+		arrivalHighlight = highlight;
+		arrivalTimer = setTimeout(() => {
+			if (arrivalHighlight?.seq === highlight.seq) {
+				arrivalHighlight = null;
+			}
+			arrivalTimer = null;
+		}, 1800);
+	}
+
+	function applyProgrammaticYRange(nextRange: [number, number], recordHistory: boolean) {
+		if (!Number.isFinite(nextRange[0]) || !Number.isFinite(nextRange[1])) return;
+		const prevRange: [number, number] = [yRange[0], yRange[1]];
+		if (recordHistory) {
+			zoomHistory = pushZoomHistory(zoomHistory, prevRange, nextRange);
+		}
+		yRange = [nextRange[0], nextRange[1]];
+		lastCommittedYRange = [nextRange[0], nextRange[1]];
+		if (PlotlyLib && plotContainer && plotReady) {
+			programmaticRelayoutDepth += 1;
+			try {
+				const res = PlotlyLib.relayout(plotContainer, {
+					'yaxis.range': [nextRange[0], nextRange[1]]
+				});
+				if (res && typeof res.finally === 'function') {
+					res.finally(() => {
+						programmaticRelayoutDepth = Math.max(0, programmaticRelayoutDepth - 1);
+					});
+				} else {
+					programmaticRelayoutDepth = Math.max(0, programmaticRelayoutDepth - 1);
+				}
+			} catch {
+				programmaticRelayoutDepth = Math.max(0, programmaticRelayoutDepth - 1);
+			}
+			updateDepthTicks(yRange);
+			updateFptAxisRange(yRange);
+		}
+	}
+
+	function zoomBack() {
+		const res = popZoomBack(zoomHistory, [yRange[0], yRange[1]]);
+		if (!res.range) return;
+		zoomHistory = res.history;
+		applyProgrammaticYRange(res.range, false);
+	}
+
+	function zoomForward() {
+		const res = popZoomForward(zoomHistory, [yRange[0], yRange[1]]);
+		if (!res.range) return;
+		zoomHistory = res.history;
+		applyProgrammaticYRange(res.range, false);
+	}
 
 	function getDefaultDepthRange(): [number, number] {
 		const indices = wellData.visibleIndices;
@@ -1179,6 +1269,13 @@
 		if (key !== lastFilterKey) {
 			lastFilterKey = key;
 			yRange = [defaultRange[0], defaultRange[1]];
+			lastCommittedYRange = [defaultRange[0], defaultRange[1]];
+			zoomHistory = { back: [], forward: [] };
+			arrivalHighlight = null;
+			if (workbench.wellId !== lastWellForTableFocus) {
+				lastWellForTableFocus = workbench.wellId;
+				workbench.setFocusedTableDepth(null);
+			}
 		}
 		return defaultRange;
 	}
@@ -1200,51 +1297,122 @@
 		syncYRangeIfFilterChanged();
 	});
 
-	// Pan to targetScrollDepth when user clicks a row in CompactDataGrid
+	// Unified non-compounding depth navigation (pan / locate / interval zoom)
 	$effect(() => {
-		const target = workbench.targetScrollDepth;
-		if (target !== null && Number.isFinite(target) && PlotlyLib && plotContainer && plotReady) {
-			const targetPlotD = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(target) : target;
-			const span = Math.max(20, Math.abs(yRange[0] - yRange[1]) * 0.4);
-			const dr = getDefaultDepthRange();
-			const fullMin = Math.min(dr[0], dr[1]);
-			const fullMax = Math.max(dr[0], dr[1]);
-			const newMin = Math.max(fullMin, targetPlotD - span / 2);
-			const newMax = Math.min(fullMax, targetPlotD + span / 2);
-			yRange = [newMax, newMin];
-			PlotlyLib.relayout(plotContainer, { 'yaxis.range': [newMax, newMin] });
-			workbench.targetScrollDepth = null;
+		const req = workbench.depthNavRequest;
+		if (!req || req.seq === lastHandledNavSeq || !PlotlyLib || !plotContainer || !plotReady) {
+			return;
 		}
-	});
+		lastHandledNavSeq = req.seq;
 
-	// Zoom to targetScrollInterval when user locates a manual override row
-	$effect(() => {
-		const interval = workbench.targetScrollInterval;
+		const sourceIndex = req.index ?? 'MD';
+		const fullRange = getDefaultDepthRange();
+		const currentRange: [number, number] = untrack(() => [yRange[0], yRange[1]]);
+		let nextRange: [number, number];
+
 		if (
-			interval !== null &&
-			Number.isFinite(interval.top) &&
-			Number.isFinite(interval.bottom) &&
-			PlotlyLib &&
-			plotContainer &&
-			plotReady
+			req.kind === 'interval' &&
+			req.top !== undefined &&
+			req.bottom !== undefined &&
+			Number.isFinite(req.top) &&
+			Number.isFinite(req.bottom)
 		) {
-			const rawTop = Math.min(interval.top, interval.bottom);
-			const rawBot = Math.max(interval.top, interval.bottom);
-			const tPlot = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawTop) : rawTop;
-			const bPlot = effectiveDepthIndex === 'TVDSS' ? mdToTvdss(rawBot) : rawBot;
+			const tPlot = targetDepthToPlot(req.top, sourceIndex);
+			const bPlot = targetDepthToPlot(req.bottom, sourceIndex);
 			const lo = Math.min(tPlot, bPlot);
 			const hi = Math.max(tPlot, bPlot);
-			const pad = Math.max(10, (hi - lo) * 0.35);
-			const dr = getDefaultDepthRange();
-			const fullMin = Math.min(dr[0], dr[1]);
-			const fullMax = Math.max(dr[0], dr[1]);
-			const newMin = Math.max(fullMin, lo - pad);
-			const newMax = Math.min(fullMax, hi + pad);
-			yRange = [newMax, newMin];
-			PlotlyLib.relayout(plotContainer, { 'yaxis.range': [newMax, newMin] });
-			workbench.targetScrollInterval = null;
+			nextRange = computeZoomIntervalRange(lo, hi, fullRange);
+			if (req.pulse !== false) {
+				triggerArrivalHighlight({
+					kind: 'interval',
+					top: lo,
+					bottom: hi,
+					label: req.label,
+					seq: req.seq
+				});
+			}
+		} else {
+			if (!Number.isFinite(req.depth)) return;
+			const targetPlotD = targetDepthToPlot(req.depth, sourceIndex);
+			if (req.mode === 'pan') {
+				nextRange = computePanRange(targetPlotD, currentRange, fullRange);
+			} else if (req.mode === 'zoom') {
+				nextRange = computeLocatePointRange(targetPlotD, currentRange, fullRange, {
+					minSpanM: 40,
+					maxTargetSpanM: 80,
+					fullSpanFraction: 0.1,
+					forceTargetSpan: true
+				});
+			} else {
+				nextRange = computeLocatePointRange(targetPlotD, currentRange, fullRange);
+			}
+			if (req.pulse !== false) {
+				triggerArrivalHighlight({
+					kind: 'point',
+					depth: targetPlotD,
+					label: req.label,
+					seq: req.seq
+				});
+			}
 		}
+
+		applyProgrammaticYRange(nextRange, true);
 	});
+
+	// Passive indicator for the currently selected table row (never moves the viewport on its own)
+	let focusedTableOverlay = $derived.by(() => {
+		const target = workbench.focusedTableDepth;
+		if (!target) return null;
+		const [r0, r1] = yRange;
+		if (!Number.isFinite(r0) || !Number.isFinite(r1) || r0 === r1) return null;
+		const viewMin = Math.min(r0, r1);
+		const viewMax = Math.max(r0, r1);
+		const srcIdx = target.index ?? 'MD';
+
+		if (target.kind === 'interval') {
+			const tPlot = targetDepthToPlot(target.top, srcIdx);
+			const bPlot = targetDepthToPlot(target.bottom, srcIdx);
+			const lo = Math.min(tPlot, bPlot);
+			const hi = Math.max(tPlot, bPlot);
+			if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+			const status = hi < viewMin ? 'above' : lo > viewMax ? 'below' : 'in-view';
+			return {
+				kind: 'interval' as const,
+				top: lo,
+				bottom: hi,
+				label: target.label,
+				status,
+				target
+			};
+		}
+
+		const dPlot = targetDepthToPlot(target.depth, srcIdx);
+		if (!Number.isFinite(dPlot)) return null;
+		const status = dPlot < viewMin ? 'above' : dPlot > viewMax ? 'below' : 'in-view';
+		return {
+			kind: 'point' as const,
+			depth: dPlot,
+			label: target.label,
+			status,
+			target
+		};
+	});
+
+	function panToFocusedTableTarget() {
+		const target = workbench.focusedTableDepth;
+		if (!target) return;
+		if (target.kind === 'interval') {
+			workbench.zoomToDepthInterval(target.top, target.bottom, {
+				index: target.index,
+				label: target.label
+			});
+		} else {
+			workbench.panToDepth(target.depth, {
+				index: target.index,
+				label: target.label
+			});
+		}
+	}
 
 	// Compute brushed depth intervals for translucent cobalt highlight bands
 	let brushedIntervals = $derived.by(() => {
@@ -4773,7 +4941,19 @@
 								Number.isFinite(nextRange[0]) &&
 								Number.isFinite(nextRange[1])
 							) {
+								if (
+									programmaticRelayoutDepth === 0 &&
+									lastCommittedYRange &&
+									!rangesNearlyEqual(lastCommittedYRange, nextRange)
+								) {
+									zoomHistory = pushZoomHistory(
+										zoomHistory,
+										lastCommittedYRange,
+										nextRange
+									);
+								}
 								yRange = [nextRange[0], nextRange[1]];
+								lastCommittedYRange = [nextRange[0], nextRange[1]];
 								updateDepthTicks(yRange);
 								updateFptAxisRange(yRange);
 							}
@@ -5721,10 +5901,7 @@
 
 	function resetZoom() {
 		const [maxD, minD] = getDefaultDepthRange();
-		yRange = [maxD, minD];
-		if (PlotlyLib && plotContainer) {
-			PlotlyLib.relayout(plotContainer, { 'yaxis.range': [maxD, minD] });
-		}
+		applyProgrammaticYRange([maxD, minD], true);
 	}
 
 	let readout = $derived(wellData.getReadoutAtDepth(activeInspectionDepth));
@@ -5909,6 +6086,20 @@
 					return;
 				}
 			}
+			if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowLeft') {
+				if (zoomHistory.back.length > 0) {
+					e.preventDefault();
+					zoomBack();
+				}
+				return;
+			}
+			if (e.altKey && !e.ctrlKey && !e.metaKey && e.key === 'ArrowRight') {
+				if (zoomHistory.forward.length > 0) {
+					e.preventDefault();
+					zoomForward();
+				}
+				return;
+			}
 			if (e.key === 'i' || e.key === 'I' || e.key === 'c' || e.key === 'C') {
 				showInspectionLine = !showInspectionLine;
 				if (!showInspectionLine) unlockInspection();
@@ -5927,6 +6118,10 @@
 
 	onDestroy(() => {
 		cancelAnimationFrame(pointerMoveRaf);
+		if (arrivalTimer) {
+			clearTimeout(arrivalTimer);
+			arrivalTimer = null;
+		}
 		if (PlotlyLib && plotContainer) {
 			PlotlyLib.purge(plotContainer);
 		}
@@ -6055,15 +6250,38 @@
 				error={exportError}
 				onexport={runWellPlotExport}
 			/>
-			<button
-				type="button"
-				onclick={resetZoom}
-				title="Reset Depth Zoom"
-				aria-label="Reset Depth Zoom"
-				class="flex h-5 w-5 items-center justify-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800"
-			>
-				<RotateCcw class="h-3 w-3" />
-			</button>
+			<div class="flex items-center gap-0.5">
+				<button
+					type="button"
+					onclick={zoomBack}
+					disabled={zoomHistory.back.length === 0}
+					title="Previous depth view (Alt+←)"
+					aria-label="Previous depth view"
+					class="flex h-5 w-5 items-center justify-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-35 dark:hover:bg-slate-800"
+				>
+					<ArrowLeft class="h-3 w-3" />
+				</button>
+				{#if zoomHistory.forward.length > 0}
+					<button
+						type="button"
+						onclick={zoomForward}
+						title="Next depth view (Alt+→)"
+						aria-label="Next depth view"
+						class="flex h-5 w-5 items-center justify-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800"
+					>
+						<ArrowRight class="h-3 w-3" />
+					</button>
+				{/if}
+				<button
+					type="button"
+					onclick={resetZoom}
+					title="Reset Depth Zoom (full well)"
+					aria-label="Reset Depth Zoom"
+					class="flex h-5 w-5 items-center justify-center rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100 dark:hover:bg-slate-800"
+				>
+					<RotateCcw class="h-3 w-3" />
+				</button>
+			</div>
 		</div>
 	</div>
 
@@ -7538,6 +7756,92 @@
 				{/if}
 			{/each}
 
+			<!-- Passive indicator for selected table row (never moves the viewport unless clicked when off-screen) -->
+			{#if focusedTableOverlay}
+				{#if focusedTableOverlay.status === 'in-view'}
+					{#if focusedTableOverlay.kind === 'interval'}
+						{@const selBox = intervalToOverlayBox(
+							focusedTableOverlay.top,
+							focusedTableOverlay.bottom
+						)}
+						{#if selBox !== null}
+							<div
+								style="top: {selBox.topPct}%; height: {selBox.heightPct}%; min-height: 3px;"
+								class="pointer-events-none absolute right-0 left-0 z-15 border-y border-dashed border-sky-500/75 bg-sky-400/10"
+							></div>
+						{/if}
+					{:else}
+						{@const selPct = depthToPercent(focusedTableOverlay.depth)}
+						{#if selPct !== null}
+							<div
+								style="top: {selPct}%;"
+								class="pointer-events-none absolute right-0 left-0 z-15 -translate-y-1/2 border-t border-dashed border-sky-500/75"
+							></div>
+						{/if}
+					{/if}
+				{:else}
+					<button
+						type="button"
+						onclick={panToFocusedTableTarget}
+						title="Selected table row is outside the current depth window. Click to navigate."
+						class="mono-num pointer-events-auto absolute left-2 z-25 flex cursor-pointer items-center gap-1 rounded-full border border-sky-400/80 bg-sky-50/95 px-2 py-0.5 text-[9.5px] font-semibold text-sky-900 shadow-xs backdrop-blur-xs transition-colors hover:bg-sky-100 {focusedTableOverlay.status ===
+						'above'
+							? 'top-1.5'
+							: 'bottom-1.5'}"
+					>
+						<span>{focusedTableOverlay.status === 'above' ? '↑' : '↓'}</span>
+						<span>
+							{focusedTableOverlay.label ? `${focusedTableOverlay.label} · ` : 'Selected: '}
+							{focusedTableOverlay.kind === 'interval'
+								? `${formatLogDepth(focusedTableOverlay.top)}–${formatLogDepth(focusedTableOverlay.bottom)}`
+								: formatLogDepth(focusedTableOverlay.depth)}
+						</span>
+					</button>
+				{/if}
+			{/if}
+
+			<!-- Brief arrival beacon triggered by explicit Locate / Pan / Zoom navigation -->
+			{#if arrivalHighlight}
+				{#key arrivalHighlight.seq}
+					{#if arrivalHighlight.kind === 'interval'}
+						{@const arrBox = intervalToOverlayBox(
+							arrivalHighlight.top,
+							arrivalHighlight.bottom
+						)}
+						{#if arrBox !== null}
+							<div
+								style="top: {arrBox.topPct}%; height: {arrBox.heightPct}%; min-height: 4px;"
+								class="qpp-arrival-beacon pointer-events-none absolute right-0 left-0 z-20 border-y-2 border-amber-500 bg-amber-400/20 shadow-[0_0_12px_rgba(245,158,11,0.35)]"
+							>
+								<span
+									class="mono-num absolute top-0.5 left-1.5 rounded-xs border border-amber-400 bg-amber-950/90 px-1.5 py-0.2 text-[9px] font-semibold text-amber-50 shadow-xs"
+								>
+									⌖ {arrivalHighlight.label ? `${arrivalHighlight.label} · ` : ''}{formatLogDepth(
+										arrivalHighlight.top
+									)}–{formatLogDepth(arrivalHighlight.bottom)}
+								</span>
+							</div>
+						{/if}
+					{:else}
+						{@const arrPct = depthToPercent(arrivalHighlight.depth)}
+						{#if arrPct !== null}
+							<div
+								style="top: {arrPct}%;"
+								class="qpp-arrival-beacon pointer-events-none absolute right-0 left-0 z-20 -translate-y-1/2 border-t-2 border-amber-500 shadow-[0_0_10px_rgba(245,158,11,0.65)]"
+							>
+								<span
+									class="mono-num absolute -top-3.5 left-1.5 rounded-xs border border-amber-400 bg-amber-950/90 px-1.5 py-0.2 text-[9px] font-semibold text-amber-50 shadow-xs"
+								>
+									◎ {arrivalHighlight.label ? `${arrivalHighlight.label} · ` : ''}{formatLogDepth(
+										arrivalHighlight.depth
+									)}
+								</span>
+							</div>
+						{/if}
+					{/if}
+				{/key}
+			{/if}
+
 			{#if selectingInterval}
 				{@const liveBox = intervalToOverlayBox(
 					selectingInterval.startDepth,
@@ -8874,3 +9178,24 @@
 		</div>
 	{/if}
 </div>
+
+<style>
+	@keyframes qpp-arrival-fade {
+		0% {
+			opacity: 0;
+		}
+		10% {
+			opacity: 1;
+		}
+		65% {
+			opacity: 0.92;
+		}
+		100% {
+			opacity: 0;
+		}
+	}
+
+	.qpp-arrival-beacon {
+		animation: qpp-arrival-fade 1.8s ease-out forwards;
+	}
+</style>

@@ -719,7 +719,11 @@
 				</p>
 				{#if summaryAvailable && wellData.zonalSummary.length}
 					<div class="min-h-0 flex-1">
-						<CompactDataGrid columns={summaryColumns} rows={wellData.zonalSummary} />
+						<CompactDataGrid
+							columns={summaryColumns}
+							rows={wellData.zonalSummary}
+							navigationMode="none"
+						/>
 					</div>
 				{:else}
 					<p class="p-2 text-[var(--text-secondary)]">
