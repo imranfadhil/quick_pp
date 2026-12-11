@@ -1,9 +1,29 @@
 <script lang="ts">
-	import { onMount, untrack } from 'svelte';
+	import { onMount, tick, untrack } from 'svelte';
 	import { replaceState } from '$app/navigation';
 	import { browser } from '$app/environment';
 	import { PaneGroup, Pane, PaneResizer } from 'paneforge';
 	import { setLayoutPresetHandler } from '$lib/state/layoutActions';
+	import {
+		buildExpandedSeedLayout,
+		CENTER_MIN_PCT,
+		COLLAPSED_EPSILON,
+		computeLeftMinSize,
+		computePresetLayout,
+		computeReportDefaultLayout,
+		detectMatchingPreset,
+		getDefaultPresetForBucket,
+		getLayoutBucket,
+		LEFT_MAX_PCT,
+		loadSavedPaneLayout,
+		normalizeReportLayout,
+		normalizeThreePaneLayout,
+		REPORT_CENTER_MIN_PCT,
+		RIGHT_MIN_PCT,
+		savePaneLayout,
+		type LayoutPresetKey,
+		type PaneLayoutBucket
+	} from '$lib/utils/paneLayout';
 
 	import LogTrackCanvas from '$lib/components/workbench/LogTrackCanvas.svelte';
 	import StickPlotCanvas from '$lib/components/workbench/StickPlotCanvas.svelte';
@@ -1457,93 +1477,272 @@
 		}
 	);
 
-	// ─── Pane layout API refs ───────────────────────────────────────────────
-	// bind:this gives us the component instance with collapse/expand/setLayout methods
-	let layoutGroup = $state<{ setLayout: (l: number[]) => void } | undefined>(undefined);
-	let leftPane    = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);
-	let rightPane   = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);
-	// Named layout presets: [left%, center%, right%] plus optional side-pane collapse intent.
-	// Collapse intent lives with the preset so the toolbar button and the auto-preset
-	// path behave identically (e.g. the square preset always means "full center").
-	type LayoutTuple = [number, number, number];
-	type LayoutPreset = { layout: LayoutTuple; collapseLeft?: boolean; collapseRight?: boolean };
-	const LAYOUT_PRESETS: Record<string, LayoutPreset> = {
-		'1:2:1':  { layout: [25, 50, 25] },
-		'1:2:2':  { layout: [20, 40, 40] },
-		'center': { layout: [14, 72, 14], collapseLeft: true, collapseRight: true },
+	// ─── Pane layout API refs & sticky per-scope persistence ────────────────
+	let paneContainerWidth = $state(0);
+	let layoutGroup = $state<
+		{ getLayout: () => number[]; setLayout: (l: number[]) => void } | undefined
+	>(undefined);
+	let leftPane = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);
+	let rightPane = $state<{ collapse: () => void; expand: () => void } | undefined>(undefined);
+
+	const isBatchEvaluation = $derived(
+		workbench.scope === 'multi-well' && workbench.multiWellStep === 'batch-evaluation'
+	);
+	const leftMinSize = $derived(computeLeftMinSize(paneContainerWidth));
+	const activeLayoutBucket = $derived(getLayoutBucket(workbench.scope, isReportMode));
+	const hasMeasuredContainer = $derived(paneContainerWidth > 0);
+
+	// Remember pre-collapse widths per bucket so expanding restores the user's prior size.
+	const expandedMemory: Record<PaneLayoutBucket, { left?: number; right?: number }> = {
+		'single-well': {},
+		'multi-well': {},
+		report: {}
 	};
+	let appliedBucket: PaneLayoutBucket | null = null;
+	let restoringLayout = false;
 
-	function applyLayoutPreset(key: string, opts?: { collapseLeft?: boolean; collapseRight?: boolean }) {
-		// Handle special collapse/expand-only actions from the toolbar
-		if (key === '__collapse-left')  { leftPane?.collapse();  workbench.leftPaneCollapsed  = true;  workbench.activeLayoutPreset = null; return; }
-		if (key === '__expand-left')    { leftPane?.expand();    workbench.leftPaneCollapsed  = false; workbench.activeLayoutPreset = null; return; }
-		if (key === '__collapse-right') { rightPane?.collapse(); workbench.rightPaneCollapsed = true;  workbench.activeLayoutPreset = null; return; }
-		if (key === '__expand-right')   { rightPane?.expand();   workbench.rightPaneCollapsed = false; workbench.activeLayoutPreset = null; return; }
-
-		const preset = LAYOUT_PRESETS[key] ?? LAYOUT_PRESETS['1:2:1'];
-		const collapseLeft = opts?.collapseLeft ?? preset.collapseLeft ?? false;
-		const collapseRight = opts?.collapseRight ?? preset.collapseRight ?? false;
-
-		workbench.activeLayoutPreset = key;
-		if (workbench.leftPaneCollapsed && !collapseLeft)   { leftPane?.expand();  workbench.leftPaneCollapsed  = false; }
-		if (workbench.rightPaneCollapsed && !collapseRight) { rightPane?.expand(); workbench.rightPaneCollapsed = false; }
-		layoutGroup?.setLayout(preset.layout);
-		if (collapseLeft)  { leftPane?.collapse();  workbench.leftPaneCollapsed  = true; }
-		if (collapseRight) { rightPane?.collapse(); workbench.rightPaneCollapsed = true; }
+	function persistCurrentLayout(bucket: PaneLayoutBucket, layout: number[]) {
+		if (layout.length === 3) {
+			if (layout[0] > COLLAPSED_EPSILON) expandedMemory[bucket].left = layout[0];
+			if (layout[2] > COLLAPSED_EPSILON) expandedMemory[bucket].right = layout[2];
+		} else if (layout.length === 2) {
+			if (layout[0] > COLLAPSED_EPSILON) expandedMemory[bucket].left = layout[0];
+		}
+		savePaneLayout(bucket, {
+			layout,
+			expandedLeft: expandedMemory[bucket].left,
+			expandedRight: expandedMemory[bucket].right
+		});
 	}
 
-	// Register the handler so WorkflowStepper can call it via layoutActions
-	setLayoutPresetHandler(applyLayoutPreset);
-
-	// Context-sensitive auto-preset: fires whenever scope / step changes
-	let _lastAutoPresetKey = '';
-	$effect(() => {
-		const scope = workbench.scope;
-		const swStep = workbench.singleWellStep;
-		const mwStep = workbench.multiWellStep;
-
-		let key: string;
-		// Report mode keeps the Inspector visible and only hides the right pane, so it
-		// overrides the 'center' preset's own collapseLeft intent.
-		const collapseLeft = false;
-		let collapseRight = false;
-
-		if (scope === 'single-well') {
-			switch (swStep) {
-				case 'report':
-					key = 'center';
-					collapseRight = true;
-					break;
-				default:
-					key = '1:2:1';
+	function applyPaneLayout(
+		bucket: PaneLayoutBucket,
+		targetLayout: number[],
+		expandedSeed?: number[]
+	) {
+		if (!layoutGroup) return;
+		restoringLayout = true;
+		try {
+			if (bucket === 'report' && targetLayout.length === 2) {
+				const collapseLeft = targetLayout[0] <= COLLAPSED_EPSILON;
+				if (collapseLeft) {
+					const seed = expandedSeed ?? computeReportDefaultLayout(paneContainerWidth);
+					layoutGroup.setLayout(seed);
+					leftPane?.collapse();
+				} else {
+					layoutGroup.setLayout(targetLayout);
+				}
+				workbench.leftPaneCollapsed = collapseLeft;
+				workbench.rightPaneCollapsed = false;
+				workbench.activeLayoutPreset = null;
+				return;
 			}
+
+			if (targetLayout.length !== 3) return;
+			const collapseLeft = targetLayout[0] <= COLLAPSED_EPSILON;
+			const collapseRight = targetLayout[2] <= COLLAPSED_EPSILON;
+			const fallbackPreset = getDefaultPresetForBucket(
+				bucket === 'multi-well' ? 'multi-well' : 'single-well'
+			);
+			const seed =
+				expandedSeed && expandedSeed.length === 3
+					? expandedSeed
+					: computePresetLayout(fallbackPreset, paneContainerWidth);
+
+			if (collapseLeft && collapseRight) {
+				layoutGroup.setLayout(seed);
+				leftPane?.collapse();
+				rightPane?.collapse();
+			} else if (collapseLeft) {
+				const seedLeft = seed[0];
+				const seedRight = Math.min(targetLayout[2], 100 - seedLeft - CENTER_MIN_PCT);
+				layoutGroup.setLayout([seedLeft, 100 - seedLeft - seedRight, seedRight]);
+				leftPane?.collapse();
+				layoutGroup.setLayout(targetLayout);
+			} else if (collapseRight) {
+				const seedRight = seed[2];
+				const seedLeft = Math.min(targetLayout[0], 100 - seedRight - CENTER_MIN_PCT);
+				layoutGroup.setLayout([seedLeft, 100 - seedLeft - seedRight, seedRight]);
+				rightPane?.collapse();
+				layoutGroup.setLayout(targetLayout);
+			} else {
+				layoutGroup.setLayout(targetLayout);
+			}
+
+			workbench.leftPaneCollapsed = collapseLeft;
+			workbench.rightPaneCollapsed = collapseRight;
+			workbench.activeLayoutPreset = detectMatchingPreset(targetLayout, paneContainerWidth);
+		} finally {
+			restoringLayout = false;
+		}
+	}
+
+	function handleLayoutChange(nextLayout: number[]) {
+		if (restoringLayout || appliedBucket !== activeLayoutBucket) return;
+		const expectedLen = activeLayoutBucket === 'report' ? 2 : 3;
+		if (nextLayout.length !== expectedLen) return;
+
+		workbench.leftPaneCollapsed = nextLayout[0] <= COLLAPSED_EPSILON;
+		if (expectedLen === 3) {
+			workbench.rightPaneCollapsed = nextLayout[2] <= COLLAPSED_EPSILON;
+			workbench.activeLayoutPreset = detectMatchingPreset(nextLayout, paneContainerWidth);
 		} else {
-			switch (mwStep) {
-				case 'report':
-					key = 'center';
-					collapseRight = true;
-					break;
-				case 'fpt':
-				case 'swirr-corr':
-				case 'shf':
-				case 'ml-training':
-				case 'rt-classifier':
-				case 'volumetrics':
-				case 'inventory':
-					key = '1:2:2';
-					break;
-				default:
-					key = '1:2:1';
+			workbench.rightPaneCollapsed = false;
+			workbench.activeLayoutPreset = null;
+		}
+		persistCurrentLayout(activeLayoutBucket, nextLayout);
+	}
+
+	function applyLayoutPreset(key: string) {
+		if (!layoutGroup) return;
+
+		if (key === '__collapse-left') {
+			leftPane?.collapse();
+			return;
+		}
+		if (key === '__expand-left') {
+			leftPane?.expand();
+			return;
+		}
+		if (key === '__toggle-left') {
+			if (workbench.leftPaneCollapsed) leftPane?.expand();
+			else leftPane?.collapse();
+			return;
+		}
+		if (key === '__collapse-right') {
+			if (!isReportMode) rightPane?.collapse();
+			return;
+		}
+		if (key === '__expand-right') {
+			if (!isReportMode) rightPane?.expand();
+			return;
+		}
+		if (key === '__toggle-right') {
+			if (!isReportMode) {
+				if (workbench.rightPaneCollapsed) rightPane?.expand();
+				else rightPane?.collapse();
 			}
+			return;
+		}
+		if (key === '__reset') {
+			appliedBucket = activeLayoutBucket;
+			if (isReportMode) {
+				const target = computeReportDefaultLayout(paneContainerWidth);
+				applyPaneLayout('report', target);
+				persistCurrentLayout('report', target);
+			} else {
+				const defaultPreset = getDefaultPresetForBucket(workbench.scope);
+				const target = computePresetLayout(defaultPreset, paneContainerWidth);
+				applyPaneLayout(activeLayoutBucket, target);
+				persistCurrentLayout(activeLayoutBucket, target);
+			}
+			return;
 		}
 
-		const trigger = `${scope}|${swStep}|${mwStep}`;
-		if (trigger === _lastAutoPresetKey) return;
-		_lastAutoPresetKey = trigger;
-		applyLayoutPreset(key, { collapseLeft, collapseRight });
+		if (isReportMode) return;
+		const presetKey: LayoutPresetKey =
+			key === '1:3:3' || key === 'center' ? key : '1:4:2';
+
+		// Snapshot live expanded widths before collapsing to Full Center.
+		const current = layoutGroup.getLayout();
+		if (current.length === 3) {
+			if (current[0] > COLLAPSED_EPSILON) expandedMemory[activeLayoutBucket].left = current[0];
+			if (current[2] > COLLAPSED_EPSILON) expandedMemory[activeLayoutBucket].right = current[2];
+		}
+
+		appliedBucket = activeLayoutBucket;
+		const target = computePresetLayout(presetKey, paneContainerWidth);
+		const seed =
+			presetKey === 'center'
+				? buildExpandedSeedLayout(
+						{
+							layout: current,
+							expandedLeft: expandedMemory[activeLayoutBucket].left,
+							expandedRight: expandedMemory[activeLayoutBucket].right
+						},
+						getDefaultPresetForBucket(workbench.scope),
+						paneContainerWidth
+					)
+				: undefined;
+
+		applyPaneLayout(activeLayoutBucket, target, seed);
+		persistCurrentLayout(activeLayoutBucket, target);
+	}
+
+	// Register the handler so StatusBar can call it via layoutActions
+	setLayoutPresetHandler(applyLayoutPreset);
+
+	// Restore the saved sticky layout whenever switching between Single-Well, Multi-Well, or Report.
+	// Never overrides user pane widths on intra-scope workflow step changes.
+	$effect(() => {
+		const bucket = activeLayoutBucket;
+		const group = layoutGroup;
+		const measured = hasMeasuredContainer;
+		if (!browser || !group || !measured) {
+			if (!group) appliedBucket = null;
+			return;
+		}
+		if (appliedBucket === bucket) return;
+
+		let cancelled = false;
+		const width = untrack(() => paneContainerWidth);
+
+		void tick().then(() => {
+			if (cancelled || !layoutGroup) return;
+			const saved = loadSavedPaneLayout(bucket);
+			if (saved?.expandedLeft) expandedMemory[bucket].left = saved.expandedLeft;
+			if (saved?.expandedRight) expandedMemory[bucket].right = saved.expandedRight;
+
+			if (bucket === 'report') {
+				const defaultReport = computeReportDefaultLayout(width);
+				const target = saved
+					? (normalizeReportLayout(saved.layout, width) ?? defaultReport)
+					: defaultReport;
+				const seedLeft = saved?.expandedLeft ?? defaultReport[0];
+				const reportSeed: [number, number] = [
+					seedLeft,
+					Math.round((100 - seedLeft) * 10) / 10
+				];
+				applyPaneLayout('report', target, reportSeed);
+			} else {
+				const defaultPreset = getDefaultPresetForBucket(bucket);
+				const fallback = computePresetLayout(defaultPreset, width);
+				const target = saved
+					? (normalizeThreePaneLayout(saved.layout, width) ?? fallback)
+					: fallback;
+				const seed = buildExpandedSeedLayout(saved, defaultPreset, width);
+				applyPaneLayout(bucket, target, seed);
+			}
+			appliedBucket = bucket;
+		});
+
+		return () => {
+			cancelled = true;
+		};
 	});
 
+	function handleWorkbenchLayoutKeydown(e: KeyboardEvent) {
+		if (isBatchEvaluation) return;
+		if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+		if (e.key.toLowerCase() !== 'b') return;
+		const target = e.target as HTMLElement | null;
+		if (
+			target &&
+			(target.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName))
+		) {
+			return;
+		}
+		e.preventDefault();
+		if (e.shiftKey) {
+			if (!isReportMode) applyLayoutPreset('__toggle-right');
+		} else {
+			applyLayoutPreset('__toggle-left');
+		}
+	}
+
 </script>
+
+<svelte:window onkeydown={handleWorkbenchLayoutKeydown} />
 
 <div class="flex h-full w-full flex-col overflow-hidden">
 	{#if workbench.projectId && workbench.batchEvaluationAffectedProjects.includes(workbench.projectId)}
@@ -1566,23 +1765,24 @@
 			>
 		</div>
 	{/if}
-	{#if workbench.scope === 'multi-well' && workbench.multiWellStep === 'batch-evaluation'}
+	{#if isBatchEvaluation}
 		<MultiWellEvaluation />
 	{:else}
+		<div class="min-h-0 w-full flex-1" bind:clientWidth={paneContainerWidth}>
 		<PaneGroup
 			direction="horizontal"
-			autoSaveId="quick-pp-3pane-layout"
-			class="min-h-0 w-full flex-1"
+			onLayoutChange={handleLayoutChange}
+			class="h-full w-full"
 			bind:this={layoutGroup}
 		>
-			<!-- LEFT PANE (25% default width): Parameter Inspector -->
+			<!-- LEFT PANE (pixel-clamped ~15% default width): Parameter Inspector -->
 			<Pane
 				bind:this={leftPane}
 				collapsible
 				collapsedSize={0}
-				defaultSize={25}
-				minSize={18}
-				maxSize={42}
+				defaultSize={15}
+				minSize={leftMinSize}
+				maxSize={LEFT_MAX_PCT}
 				class="h-full overflow-hidden"
 				onCollapse={() => (workbench.leftPaneCollapsed = true)}
 				onExpand={() => (workbench.leftPaneCollapsed = false)}
@@ -1676,29 +1876,31 @@
 			</Pane>
 
 			<PaneResizer
+				title="Drag to resize · Double-click to reset layout"
+				ondblclick={() => applyLayoutPreset('__reset')}
 				class="relative w-[3px] cursor-col-resize bg-[var(--border-hairline)] transition-colors hover:bg-[var(--accent-primary)] active:bg-[var(--accent-primary)]"
 			>
 				<!-- Left-pane collapse/expand chevron -->
 				<button
 					type="button"
-					title={workbench.leftPaneCollapsed ? 'Expand Inspector' : 'Collapse Inspector'}
-					onclick={() => {
-						if (workbench.leftPaneCollapsed) { leftPane?.expand(); workbench.leftPaneCollapsed = false; workbench.activeLayoutPreset = null; }
-						else { leftPane?.collapse(); workbench.leftPaneCollapsed = true; workbench.activeLayoutPreset = null; }
-					}}
+					title={workbench.leftPaneCollapsed
+						? 'Expand Inspector (Ctrl/⌘+B)'
+						: 'Collapse Inspector (Ctrl/⌘+B)'}
+					ondblclick={(e) => e.stopPropagation()}
+					onclick={() => applyLayoutPreset('__toggle-left')}
 					class="absolute top-1/2 left-1/2 z-10 flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[10px] text-[var(--text-muted)] opacity-0 shadow-sm transition-opacity hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] group-hover:opacity-100 [.group:hover_&]:opacity-100"
 					style="opacity: 1;"
 				>{workbench.leftPaneCollapsed ? '›' : '‹'}</button>
 			</PaneResizer>
 
 			{#if isReportMode}
-				<!-- REPORT WORKBENCH (75% default width): Live A4 Preview & Markdown Editor -->
-				<Pane defaultSize={75} minSize={45} class="h-full overflow-hidden">
+				<!-- REPORT WORKBENCH (~85% default width): Live A4 Preview & Markdown Editor -->
+				<Pane defaultSize={85} minSize={REPORT_CENTER_MIN_PCT} class="h-full overflow-hidden">
 					<ReportPreviewCanvas />
 				</Pane>
 			{:else}
-				<!-- CENTER PANE (45% default width): Synchronized Well Log Canvas or Multi-Well Stick Plot -->
-				<Pane defaultSize={45} minSize={28} class="h-full overflow-hidden">
+				<!-- CENTER PANE (~57% default width): Synchronized Well Log Canvas or Multi-Well Stick Plot -->
+				<Pane defaultSize={57} minSize={CENTER_MIN_PCT} class="h-full overflow-hidden">
 					{#if isFptMode}
 						<FptPlotCanvas initialMode="pressure" />
 					{:else if isVolumetricsMode}
@@ -1711,28 +1913,30 @@
 				</Pane>
 
 				<PaneResizer
+					title="Drag to resize · Double-click to reset layout"
+					ondblclick={() => applyLayoutPreset('__reset')}
 					class="relative w-[3px] cursor-col-resize bg-[var(--border-hairline)] transition-colors hover:bg-[var(--accent-primary)] active:bg-[var(--accent-primary)]"
 				>
 					<!-- Right-pane collapse/expand chevron -->
 					<button
 						type="button"
-						title={workbench.rightPaneCollapsed ? 'Expand Crossplot/Grid' : 'Collapse Crossplot/Grid'}
-						onclick={() => {
-							if (workbench.rightPaneCollapsed) { rightPane?.expand(); workbench.rightPaneCollapsed = false; workbench.activeLayoutPreset = null; }
-							else { rightPane?.collapse(); workbench.rightPaneCollapsed = true; workbench.activeLayoutPreset = null; }
-						}}
+						title={workbench.rightPaneCollapsed
+							? 'Expand Crossplot/Grid (Ctrl/⌘+Shift+B)'
+							: 'Collapse Crossplot/Grid (Ctrl/⌘+Shift+B)'}
+						ondblclick={(e) => e.stopPropagation()}
+						onclick={() => applyLayoutPreset('__toggle-right')}
 						class="absolute top-1/2 left-1/2 z-10 flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[10px] text-[var(--text-muted)] shadow-sm transition-opacity hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
 						style="opacity: 1;"
 					>{workbench.rightPaneCollapsed ? '‹' : '›'}</button>
 				</PaneResizer>
 
-				<!-- RIGHT PANE (30% default width): Crossplot & Zonal Data Grid -->
+				<!-- RIGHT PANE (~28% default width): Crossplot & Zonal Data Grid -->
 				<Pane
 					bind:this={rightPane}
 					collapsible
 					collapsedSize={0}
-					defaultSize={30}
-					minSize={20}
+					defaultSize={28}
+					minSize={RIGHT_MIN_PCT}
 					class="h-full overflow-hidden"
 					onCollapse={() => (workbench.rightPaneCollapsed = true)}
 					onExpand={() => (workbench.rightPaneCollapsed = false)}
@@ -1884,5 +2088,6 @@
 				</Pane>
 			{/if}
 		</PaneGroup>
+		</div>
 	{/if}
 </div>

@@ -432,10 +432,10 @@
 
 <PaneGroup
 	direction="horizontal"
-	autoSaveId="quick-pp-batch-evaluation-layout"
+	autoSaveId="quick-pp-batch-evaluation-layout-v2"
 	class="min-h-0 w-full flex-1"
 >
-	<Pane defaultSize={25} minSize={18} maxSize={40} class="h-full overflow-hidden">
+	<Pane defaultSize={18} minSize={14} maxSize={40} class="h-full overflow-hidden">
 		<div
 			class="h-full overflow-auto bg-[var(--bg-surface)] p-3 text-xs text-[var(--text-primary)]"
 		>
@@ -573,7 +573,7 @@
 	<PaneResizer
 		class="w-[3px] cursor-col-resize bg-[var(--border-hairline)] hover:bg-[var(--accent-primary)]"
 	/>
-	<Pane defaultSize={45} minSize={25} class="h-full overflow-hidden">
+	<Pane defaultSize={52} minSize={25} class="h-full overflow-hidden">
 		{#if detailProfiles && detail?.metrics && detail.rows}
 			<BatchEvaluationPlot
 				profiles={detailProfiles}
@@ -605,7 +605,7 @@
 	<PaneResizer
 		class="w-[3px] cursor-col-resize bg-[var(--border-hairline)] hover:bg-[var(--accent-primary)]"
 	/>
-	<Pane defaultSize={30} minSize={20} class="h-full overflow-hidden">
+	<Pane defaultSize={30} minSize={16} class="h-full overflow-hidden">
 		<div
 			class="flex h-full min-h-0 flex-col bg-[var(--bg-surface)] text-xs text-[var(--text-primary)]"
 		>
