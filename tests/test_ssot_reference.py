@@ -92,10 +92,29 @@ def test_all_method_aliases_resolve_to_existing_tier2_anchors():
         assert meta["source"].startswith("docs/workflows/methods/")
 
 
+def test_single_well_step_4_and_5_swapped_in_ssot():
+    """Step 4 must be Saturation and Step 5 must be Permeability across SSOT."""
+    reg = SSOTReferenceRegistry()
+
+    sw4_num = reg.get_step_reference("single-well", "4")
+    sw4_id = reg.get_step_reference("single-well", "saturation")
+    assert "{#sw-step-4-saturation}" in sw4_num
+    assert sw4_num == sw4_id
+    assert "Archie" in sw4_num
+    assert "FLUID_TYPE" in sw4_num
+
+    sw5_num = reg.get_step_reference("single-well", "5")
+    sw5_id = reg.get_step_reference("single-well", "perm")
+    assert "{#sw-step-5-perm}" in sw5_num
+    assert sw5_num == sw5_id
+    assert "Buckles" in sw5_num
+    assert "SWIRR_BUCKLES" in sw5_num
+
+
 def test_permeability_ssot_accuracy_and_fzi_scope_placement():
     """Single-well perm must reflect Choo/KC/Timur/Tixier/Coates accurately; FZI belongs in multi-well."""
     sw_perm = get_step_reference("single-well", "perm")
-    assert "{#sw-step-4-perm}" in sw_perm
+    assert "{#sw-step-5-perm}" in sw_perm
     # Choo equation: A * phit^B / 10^(6*Vclay + 3*Vsilt) and B = m * ((2/C) + 1) + 2
     assert "6 V_{\\text{clay}} + 3 V_{\\text{silt}}" in sw_perm
     assert "\\frac{2}{C} + 1" in sw_perm
@@ -200,7 +219,7 @@ def test_query_workflow_reference_tier1_step_routing():
         scope="single-well",
         include_methods=False,
     )
-    assert hingle_hits and hingle_hits[0]["anchor"] == "sw-step-5-saturation"
+    assert hingle_hits and hingle_hits[0]["anchor"] == "sw-step-4-saturation"
 
     cloud_hits = query_workflow_reference(
         "cloud transform p-field variogram geostatistics perm_cloud",
@@ -235,14 +254,14 @@ def test_query_workflow_reference_tier1_step_routing():
         scope="single-well",
         include_methods=False,
     )
-    assert dst_hits and dst_hits[0]["anchor"] == "sw-step-4-perm"
+    assert dst_hits and dst_hits[0]["anchor"] == "sw-step-5-perm"
 
     bv_hits = query_workflow_reference(
         "bulk volumes sxo_tier_rxo cbw bvwe bvh_mov buckles estimate_rwb",
         scope="single-well",
         include_methods=False,
     )
-    assert bv_hits and bv_hits[0]["anchor"] == "sw-step-5-saturation"
+    assert bv_hits and bv_hits[0]["anchor"] == "sw-step-4-saturation"
 
     sec_hits = query_workflow_reference(
         "wellsectioncanvas lod tiering track presets",

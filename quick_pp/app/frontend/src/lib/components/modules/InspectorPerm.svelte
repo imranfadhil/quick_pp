@@ -37,7 +37,16 @@
 		pp.method === 'timur' ||
 			pp.method === 'tixier' ||
 			pp.method === 'coates' ||
-			pp.method === 'morris_biggs'
+			pp.method === 'morris_biggs' ||
+			pp.method === 'morris_biggs_modified'
+	);
+
+	let isCarbonateModel = $derived(workbench.lithoParams.model === 'carbonate');
+	let hasPhiVugCurve = $derived(
+		Boolean(wellData.curves['PHI_VUG']?.some((v) => Number.isFinite(v) && v > 0))
+	);
+	let isCoreCorrected = $derived(
+		Boolean(workbench.scalParams.core_corrected || (wellData.config as any)?.core_corrected)
 	);
 
 	let hasTsAvailable = $derived.by(() => {
@@ -94,22 +103,13 @@
 		return items;
 	});
 
-	// Check if well has saturation & porosity curves to estimate Buckles BVW_irr
-	let canEstimateBuckles = $derived.by(() => {
-		const phiArr = wellData.curves[basisContract.phi] ?? wellData.curves['PHIT'] ?? [];
-		const swArr = wellData.curves[basisContract.sw] ?? wellData.curves['SWT'] ?? wellData.curves['SWE'] ?? [];
-		return (
-			phiArr.some((v) => Number.isFinite(v) && v > 0.05) &&
-			swArr.some((v) => Number.isFinite(v) && v > 0 && v <= 1)
-		);
-	});
-
-	let bucklesQcHint = $state<string | null>(null);
-
-	function estimateBucklesFromPay() {
+	// Live Buckles & Swirr irreducibility QC (auto-updates once Step 4 Saturation is present)
+	let liveBucklesQc = $derived.by(() => {
 		const curves = wellData.curves;
-		const res = computePermBucklesAnalysis({
+		return computePermBucklesAnalysis({
 			depths: curves['DEPT'] ?? curves['DEPTH'] ?? [],
+			tvdss: curves['TVDSS'] ?? curves['TVD_SS'],
+			tvd: curves['TVD'],
 			visibleIndices: wellData.visibleIndices,
 			phit: curves['PHIT'],
 			phie: curves['PHIE'],
@@ -121,22 +121,34 @@
 			vcoal: curves['VCOAL'],
 			badhole: curves['BADHOLE'] ?? curves['BAD_HOLE'] ?? curves['BAD_HOLE_FLAG'],
 			zones: wellData.zonesColumn,
-			basis: 'auto'
+			basis: pp.swirrBasis === 'effective' || pp.swirrBasis === 'total' ? pp.swirrBasis : 'auto',
+			swMax: workbench.saturationParams.swPayCutoff ?? 0.65
 		});
-		if (res.p15Bvw === null) {
+	});
+
+	let canEstimateBuckles = $derived(liveBucklesQc.p15Bvw !== null && liveBucklesQc.cleanPayCount >= 3);
+
+	let bucklesQcHint = $state<string | null>(null);
+
+	function estimateBucklesFromPay() {
+		const res = liveBucklesQc;
+		if (res.p15Bvw === null || res.cleanPayCount < 3) {
 			wellData.lastError =
-				'No clean pay samples (φ ≥ 0.05, Sw ≤ 0.92, Vsh ≤ 0.4) to estimate Buckles BVW.';
+				res.qcStatus === 'water_bearing'
+					? res.qcDetail
+					: `No clean pay samples (φ ≥ 0.05, Sw ≤ ${res.swMaxUsed.toFixed(2)}, Vsh ≤ 0.4) to estimate Buckles BVW.`;
 			return;
 		}
 		pp.bvwIrr = Number(Math.max(0.005, Math.min(0.25, res.p15Bvw)).toFixed(4));
 		pp.swirrBasis = res.basisUsed;
-		bucklesQcHint = `${res.qcLabel} (${res.phiCurveLabel}×${res.swCurveLabel}, P15=${res.p15Bvw.toFixed(3)}, IQR/Med=${fmtNum(res.iqrOverMedian, 2)})`;
+		bucklesQcHint = `Applied ${res.phiCurveLabel}×${res.swCurveLabel} P15=${res.p15Bvw.toFixed(3)} (${res.qcLabel})`;
 		void executePerm(false);
 	}
 
 	let lastSwirrInfo = $state<PermSwirrInfo | null>(null);
 	let lastMbFluidSummary = $state<string | null>(null);
 	let showAdvancedCoeffs = $state(false);
+	let showPhysicalBounds = $state(false);
 
 	// Core calibration state
 	let calFitExponents = $state(false);
@@ -177,6 +189,8 @@
 		} else if (pp.method === 'morris_biggs') {
 			pp.mbFluid = 'oil';
 			pp.mbC = 250.0;
+		} else if (pp.method === 'morris_biggs_modified') {
+			pp.mbmC = 100.0;
 		}
 		void executePerm(false);
 	}
@@ -216,6 +230,7 @@
 			if (typeof cp.coates_c === 'number') pp.coatesC = cp.coates_c;
 			if (typeof cp.tixier_c === 'number') pp.tixierC = cp.tixier_c;
 			if (typeof cp.mb_c === 'number') pp.mbC = cp.mb_c;
+			if (typeof cp.mbm_c === 'number') pp.mbmC = cp.mbm_c;
 			if (typeof cp.mb_fluid === 'string') pp.mbFluid = cp.mb_fluid as any;
 
 			const beforeRmse = fmtNum(res.before?.log10_rmse, 3);
@@ -453,14 +468,41 @@
 					<option value="tixier">Tixier (1949)</option>
 					<option value="coates">Coates (1974)</option>
 					<option value="morris_biggs">Morris-Biggs (1967)</option>
+					<option value="morris_biggs_modified">Mod. Morris-Biggs (Shaly)</option>
 				</select>
 			</div>
 			<div class="mt-1 flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-1 text-[9.5px]">
 				<span class="text-[var(--text-muted)]">Porosity Input (Project SSOT)</span>
 				<span class="mono-num font-semibold text-[var(--accent-primary)]">
-					{pp.method === 'choo' ? 'PHIT (Choo clay-explicit)' : `${basisContract.phi} (${basisContract.basis})`}
+					{pp.method === 'choo'
+						? 'PHIT (Choo clay-explicit)'
+						: pp.method === 'morris_biggs_modified'
+							? 'PHIT + PHIE (Bound-water explicit)'
+							: `${basisContract.phi} (${basisContract.basis})${isCarbonateModel && pp.useMatrixPorosity && hasPhiVugCurve ? ' − PHI_VUG' : ''}`}
 				</span>
 			</div>
+
+			{#if isCarbonateModel}
+				<div class="my-1.5 space-y-1 rounded-xs border border-amber-200 bg-amber-50/80 px-2 py-1.5 text-[10px] text-amber-950">
+					<div class="font-semibold">Carbonate Applicability Notice</div>
+					<p class="leading-snug text-[9.5px] text-amber-900">
+						Empirical single-well equations were derived on intergranular sandstones; vuggy or fractured carbonates can deviate by 10–1000×. Calibrate to core plugs or use Multi-Well Lucia RFN / Winland / FZI Rock Typing + PERM_TRANS.
+					</p>
+					{#if hasPhiVugCurve}
+						<label class="flex cursor-pointer items-center justify-between gap-2 pt-0.5 text-[10px] font-medium text-amber-950">
+							<span title="Subtract separate-vug porosity (PHI_VUG) so non-touching vugs do not inflate matrix permeability">
+								Evaluate on matrix porosity (φ − PHI_VUG)
+							</span>
+							<input
+								type="checkbox"
+								bind:checked={pp.useMatrixPorosity}
+								onchange={() => executePerm(false)}
+								class="h-3.5 w-3.5"
+							/>
+						</label>
+					{/if}
+				</div>
+			{/if}
 
 			{#if hasTsAvailable}
 				<div class="my-1.5 rounded-xs border border-teal-200 bg-teal-50/70 px-2 py-1.5 text-[10.5px]">
@@ -585,12 +627,12 @@
 					onrun={() => executePerm(false)}
 				/>
 			{:else if isSwirrMethod}
-				<!-- Swirr Source Selector -->
+				<!-- Swirr Source Selector (Buckles primary, SWIRR Curve promoted when available, Constant fallback) -->
 				<div class="mt-1.5 space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
 					<div class="flex items-center justify-between gap-1 text-[10px]">
 						<span class="font-semibold text-[var(--text-primary)]">Irreducible Sw (Swirr) Source</span>
 						<div class="flex items-center gap-1">
-							{#if hasSwirrCurve && pp.swirrMode === 'constant'}
+							{#if hasSwirrCurve && pp.swirrMode !== 'curve'}
 								<button
 									type="button"
 									onclick={() => {
@@ -599,7 +641,7 @@
 										void executePerm(false);
 									}}
 									class="rounded-2xs bg-amber-100 px-1.5 py-0.5 text-[9px] font-semibold text-amber-800 hover:bg-amber-200"
-									title="Switch to depth-varying modelled/log SWIRR curve"
+									title="Switch to depth-varying measured/SCAL SWIRR curve (preferred over Buckles when independent)"
 								>
 									Use {availableSwirrCurves[0]} →
 								</button>
@@ -618,21 +660,22 @@
 						<button
 							type="button"
 							onclick={() => {
-								pp.swirrMode = 'constant';
+								pp.swirrMode = 'buckles';
 								void executePerm(false);
 							}}
-							class="h-6 rounded-2xs font-medium transition-colors {pp.swirrMode === 'constant'
+							title="Primary single-well log-derived method: Swirr(z) = clip(BVW_irr / φ(z))"
+							class="h-6 rounded-2xs font-medium transition-colors {pp.swirrMode === 'buckles'
 								? 'bg-[var(--accent-primary)] font-semibold text-white'
 								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 						>
-							Constant
+							Buckles BVW
 						</button>
 						<button
 							type="button"
 							disabled={!hasSwirrCurve}
 							title={hasSwirrCurve
 								? `Use depth-aligned ${availableSwirrCurves.join('/')} curve`
-								: 'No SWIRR/SWI curve loaded on this well (compute in Multi-Well SCAL or import NMR SWIRR)'}
+								: 'No external SWIRR/SWI curve loaded on this well (compute in Multi-Well SCAL or import NMR SWIRR)'}
 							onclick={() => {
 								pp.swirrMode = 'curve';
 								if (!pp.swirrCurve && availableSwirrCurves[0]) {
@@ -649,44 +692,100 @@
 						<button
 							type="button"
 							onclick={() => {
-								pp.swirrMode = 'buckles';
+								pp.swirrMode = 'constant';
 								void executePerm(false);
 							}}
-							title="Buckles hyperbola: Swirr(z) = clip(BVW_irr / φ(z))"
-							class="h-6 rounded-2xs font-medium transition-colors {pp.swirrMode === 'buckles'
+							title="Fallback constant Swirr (useful for wet wells, quick screening, or SCAL presets)"
+							class="h-6 rounded-2xs font-medium transition-colors {pp.swirrMode === 'constant'
 								? 'bg-[var(--accent-primary)] font-semibold text-white'
 								: 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
 						>
-							Buckles BVW
+							Constant
 						</button>
 					</div>
 
-					{#if pp.swirrMode === 'constant'}
+					{#if pp.swirrMode === 'buckles'}
 						<NumericScrubber
-							label="Constant Swirr"
-							bind:value={pp.swirr}
+							label="Buckles BVW_irr"
+							bind:value={pp.bvwIrr}
 							unit="v/v"
-							min={0.02}
-							max={0.85}
-							step={0.01}
+							min={0.005}
+							max={0.25}
+							step={0.005}
+							decimals={3}
 							onrun={() => executePerm(false)}
 						/>
-						{#if scalSwirrPresets.length > 0}
-							<div class="flex flex-wrap gap-1 pt-0.5">
-								{#each scalSwirrPresets as preset (preset.key)}
-									<button
-										type="button"
-										onclick={() => {
-											pp.swirr = preset.value;
-											void executePerm(false);
-										}}
-										class="mono-num rounded-2xs border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[9px] font-medium text-amber-900 hover:bg-amber-100"
-									>
-										{preset.label}
-									</button>
-								{/each}
+						<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
+							<span class="text-[10.5px] font-medium text-[var(--text-secondary)]" title="Porosity basis of BVW_irr; Effective (PHIE×SWE) avoids clay-bound water inflation and converts to total basis automatically via SWB">
+								BVW Basis
+							</span>
+							<select
+								bind:value={pp.swirrBasis}
+								onchange={() => executePerm(false)}
+								class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-primary)]"
+							>
+								<option value="auto">Auto ({basisContract.basis})</option>
+								<option value="effective">Effective (PHIE)</option>
+								<option value="total">Total (PHIT)</option>
+							</select>
+						</div>
+
+						<!-- Inline Buckles Irreducibility & Wet-Well QC Banner -->
+						<div
+							class="rounded-2xs border px-1.5 py-1 text-[9.5px] leading-snug {liveBucklesQc.qcStatus === 'irreducible'
+								? 'border-emerald-200 bg-emerald-50/80 text-emerald-950'
+								: liveBucklesQc.qcStatus === 'water_bearing'
+									? 'border-rose-200 bg-rose-50/90 text-rose-950'
+									: liveBucklesQc.qcStatus === 'transition_or_multifacies'
+										? 'border-amber-200 bg-amber-50/90 text-amber-950'
+										: 'border-slate-200 bg-slate-50 text-slate-700'}"
+						>
+							<div class="flex items-center justify-between gap-1 font-semibold">
+								<span>
+									{liveBucklesQc.qcStatus === 'irreducible'
+										? '✓ '
+										: liveBucklesQc.qcStatus === 'water_bearing'
+											? '✕ '
+											: liveBucklesQc.qcStatus === 'transition_or_multifacies'
+												? '⚠ '
+												: 'ℹ '}{liveBucklesQc.qcLabel}
+								</span>
+								{#if liveBucklesQc.p15Bvw !== null}
+									<span class="mono-num text-[9px] font-normal">
+										P15 {liveBucklesQc.p15Bvw.toFixed(3)} · Med {fmtNum(liveBucklesQc.medianBvw, 3)}
+									</span>
+								{/if}
 							</div>
+							<div class="mt-0.5 text-[9px] opacity-90">{liveBucklesQc.qcDetail}</div>
+						</div>
+
+						<button
+							type="button"
+							disabled={!canEstimateBuckles}
+							onclick={estimateBucklesFromPay}
+							class="h-6 w-full rounded-xs border border-blue-200 bg-blue-50/80 px-2 text-[10px] font-semibold text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-45"
+							title={canEstimateBuckles
+								? `Estimate BVW_irr from the P15 lower envelope of ${liveBucklesQc.phiCurveLabel} × ${liveBucklesQc.swCurveLabel} in clean pay (Sw ≤ ${liveBucklesQc.swMaxUsed.toFixed(2)})`
+								: liveBucklesQc.qcDetail}
+						>
+							{liveBucklesQc.p15Bvw !== null
+								? `Estimate BVW_irr from Pay Logs (P15 = ${liveBucklesQc.p15Bvw.toFixed(3)})`
+								: 'Estimate BVW_irr from Pay Logs (P15)'}
+						</button>
+						{#if bucklesQcHint}
+							<div class="text-[9px] leading-snug text-[var(--status-ok)]">{bucklesQcHint}</div>
 						{/if}
+						<label class="flex cursor-pointer items-center justify-between gap-2 pt-0.5 text-[10px] text-[var(--text-secondary)]">
+							<span title="Save SWIRR_BUCKLES curve (never overwrites measured NMR or SCAL SWIRR) to enable capillary-bound vs. free-water overlay on the Bulk Volumes log track">
+								Emit SWIRR_BUCKLES curve (Bulk Vol QC)
+							</span>
+							<input
+								type="checkbox"
+								bind:checked={pp.saveSwirrCurve}
+								onchange={() => executePerm(false)}
+								class="h-3 w-3"
+							/>
+						</label>
 					{:else if pp.swirrMode === 'curve'}
 						<div class="grid grid-cols-[1fr_110px] items-center gap-x-2">
 							<span class="text-[10.5px] font-medium text-[var(--text-secondary)]">Curve</span>
@@ -738,28 +837,44 @@
 						{/if}
 					{:else}
 						<NumericScrubber
-							label="Buckles BVW_irr"
-							bind:value={pp.bvwIrr}
+							label="Constant Swirr"
+							bind:value={pp.swirr}
 							unit="v/v"
-							min={0.005}
-							max={0.25}
-							step={0.005}
-							decimals={3}
+							min={0.02}
+							max={0.85}
+							step={0.01}
 							onrun={() => executePerm(false)}
 						/>
-						{#if canEstimateBuckles}
-							<button
-								type="button"
-								onclick={estimateBucklesFromPay}
-								class="h-6 w-full rounded-xs border border-blue-200 bg-blue-50/80 px-2 text-[10px] font-semibold text-blue-700 hover:bg-blue-100"
-								title="Estimate BVW_irr from the P15 lower envelope of effective PHIE × SWE in clean pay samples"
-							>
-								Estimate BVW_irr from Pay Logs (P15)
-							</button>
+						{#if scalSwirrPresets.length > 0}
+							<div class="flex flex-wrap gap-1 pt-0.5">
+								{#each scalSwirrPresets as preset (preset.key)}
+									<button
+										type="button"
+										onclick={() => {
+											pp.swirr = preset.value;
+											void executePerm(false);
+										}}
+										class="mono-num rounded-2xs border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[9px] font-medium text-amber-900 hover:bg-amber-100"
+									>
+										{preset.label}
+									</button>
+								{/each}
+							</div>
 						{/if}
-						{#if bucklesQcHint}
-							<div class="text-[9px] leading-snug text-[var(--text-secondary)]">{bucklesQcHint}</div>
-						{/if}
+					{/if}
+
+					{#if basisContract.basis === 'total'}
+						<label class="flex cursor-pointer items-center justify-between gap-2 pt-0.5 text-[10px] text-[var(--text-secondary)]">
+							<span title="Prevents shaly/clay-rich zones from receiving Swirr < SWB (1 − PHIE/PHIT) and unphysically high permeability">
+								Enforce clay-bound water floor (Swirr_t ≥ SWB)
+							</span>
+							<input
+								type="checkbox"
+								bind:checked={pp.enforceSwbFloor}
+								onchange={() => executePerm(false)}
+								class="h-3 w-3"
+							/>
+						</label>
 					{/if}
 
 					{#if lastSwirrInfo}
@@ -783,6 +898,11 @@
 							{#if lastSwirrInfo.basis_converted}
 								<div class="text-[9px] text-blue-700">
 									Basis aligned: {lastSwirrInfo.source_basis} → {lastSwirrInfo.target_basis}
+								</div>
+							{/if}
+							{#if (lastSwirrInfo.swb_floored_rows ?? 0) > 0}
+								<div class="text-[9px] text-slate-600">
+									SWB floor applied on {lastSwirrInfo.swb_floored_rows} shaly row(s)
 								</div>
 							{/if}
 							{#if lastSwirrInfo.warnings.length > 0}
@@ -828,6 +948,19 @@
 					{:else if lastMbFluidSummary}
 						<div class="text-[9.5px] text-[var(--text-muted)]">Active C: {lastMbFluidSummary}</div>
 					{/if}
+				{:else if pp.method === 'morris_biggs_modified'}
+					<NumericScrubber
+						label="Mod. M-B Constant C"
+						bind:value={pp.mbmC}
+						min={5}
+						max={2000}
+						step={5}
+						decimals={1}
+						onrun={() => executePerm(false)}
+					/>
+					<div class="text-[9.5px] text-[var(--text-muted)]">
+						k = (C · φₑ² · (φₜ − V_bwi) / V_bwi)², where V_bwi = CBW + φₑ·Swirrₑ
+					</div>
 				{:else if pp.method === 'tixier'}
 					<NumericScrubber
 						label="Tixier Constant C"
@@ -932,6 +1065,55 @@
 					{/if}
 				{/if}
 			{/if}
+
+			<!-- Physical Permeability Bounds (perm_min / perm_max) -->
+			<div class="mt-2 border-t border-[var(--border-hairline)] pt-1.5">
+				<button
+					type="button"
+					onclick={() => (showPhysicalBounds = !showPhysicalBounds)}
+					class="flex w-full items-center justify-between text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
+				>
+					<span>{showPhysicalBounds ? '▾' : '▸'} Physical PERM Bounds</span>
+					<span class="mono-num text-[9.5px] text-[var(--text-muted)]">
+						{pp.clampPerm ? `${pp.permMin}–${pp.permMax.toLocaleString()} mD` : 'Unclamped'}
+					</span>
+				</button>
+				{#if showPhysicalBounds}
+					<div class="mt-1 space-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">
+						<label class="flex cursor-pointer items-center justify-between gap-2 text-[10px] font-medium text-[var(--text-primary)]">
+							<span>Clamp output PERM (prevents geometric-mean distortion)</span>
+							<input
+								type="checkbox"
+								bind:checked={pp.clampPerm}
+								onchange={() => executePerm(false)}
+								class="h-3 w-3"
+							/>
+						</label>
+						{#if pp.clampPerm}
+							<NumericScrubber
+								label="Min PERM"
+								bind:value={pp.permMin}
+								unit="mD"
+								min={0.00001}
+								max={1.0}
+								step={0.0001}
+								decimals={4}
+								onrun={() => executePerm(false)}
+							/>
+							<NumericScrubber
+								label="Max PERM"
+								bind:value={pp.permMax}
+								unit="mD"
+								min={100}
+								max={500000}
+								step={1000}
+								decimals={0}
+								onrun={() => executePerm(false)}
+							/>
+						{/if}
+					</div>
+				{/if}
+			</div>
 		</ParameterSection>
 
 		{#if wellData.coreComparison.perm.count > 0 || wellData.permCoreMetrics}
@@ -981,6 +1163,22 @@
 						</div>
 					</div>
 				</div>
+
+				<!-- Core Stress & Klinkenberg QA/QC Reminder -->
+				{#if !isCoreCorrected}
+					<div class="mt-1.5 flex items-start justify-between gap-2 rounded-xs border border-amber-200 bg-amber-50/80 px-2 py-1 text-[9.5px] leading-snug text-amber-900">
+						<span>
+							⚠ Core plugs not overburden/Klinkenberg-corrected yet — ambient air CPERM biases empirical PERM high (2–5× in tight rock).
+						</span>
+						<button
+							type="button"
+							onclick={() => (workbench.singleWellStep = 'scal')}
+							class="shrink-0 rounded-2xs border border-amber-300 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-amber-900 hover:bg-amber-100"
+						>
+							Core Prep →
+						</button>
+					</div>
+				{/if}
 
 				<!-- 1-Click Core Calibration in log10(mD) space -->
 				<div class="mt-1.5 space-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5">

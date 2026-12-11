@@ -1,17 +1,22 @@
 /**
- * Pure petrophysical Buckles & Swirr analysis helper for Step 4 (Permeability).
+ * Pure petrophysical Buckles & Swirr analysis helper for Step 5 (Permeability).
  *
  * Evaluates BVW = phi * Sw (preferring effective PHIE * SWE in shaly sands to avoid
  * clay-bound water inflation), tests whether clean pay collapses onto an irreducible
- * Buckles hyperbola vs. a capillary transition zone / multi-facies scatter, builds
- * binned SWIRR(phi) loci when a SWIRR/SWI curve exists, and summarizes lassoed clusters.
+ * Buckles hyperbola vs. a capillary transition zone / multi-facies scatter or
+ * water-bearing interval, builds binned SWIRR(phi) loci when a SWIRR/SWI curve exists,
+ * and summarizes lassoed clusters.
  *
  * Pure TypeScript (no Svelte runes / `$lib` aliases) so it can be unit-tested directly
  * under `node:test`.
  */
 
 export type PermBucklesBasis = 'effective' | 'total';
-export type PermBucklesQcStatus = 'irreducible' | 'transition_or_multifacies' | 'insufficient_data';
+export type PermBucklesQcStatus =
+	| 'irreducible'
+	| 'transition_or_multifacies'
+	| 'water_bearing'
+	| 'insufficient_data';
 
 export interface PermBucklesPoint {
 	/** Global depth-row index in wellData.curves. */
@@ -41,12 +46,15 @@ export interface PermBucklesAnalysis {
 	hasSwirrCurve: boolean;
 	points: PermBucklesPoint[];
 	cleanPayCount: number;
+	cleanReservoirCount: number;
+	swMaxUsed: number;
+	depthAxisUsed: 'TVDSS' | 'TVD' | 'MD';
 	p15Bvw: number | null;
 	medianBvw: number | null;
 	q25Bvw: number | null;
 	q75Bvw: number | null;
 	iqrOverMedian: number | null;
-	/** Pearson correlation between depth and BVW on clean pay (> 0.55 flags transition-zone trend). */
+	/** Pearson correlation between vertical depth (TVDSS/TVD/MD) and BVW on clean pay (> 0.55 flags transition-zone trend). */
 	depthBvwCorr: number | null;
 	qcStatus: PermBucklesQcStatus;
 	qcLabel: string;
@@ -57,6 +65,8 @@ export interface PermBucklesAnalysis {
 
 export interface PermBucklesInput {
 	depths: readonly number[];
+	tvdss?: readonly number[];
+	tvd?: readonly number[];
 	visibleIndices?: readonly number[];
 	phit?: readonly number[];
 	phie?: readonly number[];
@@ -178,11 +188,17 @@ export function computePermBucklesAnalysis(input: PermBucklesInput): PermBuckles
 
 	const phiMin = input.phiMin ?? 0.05;
 	const vshMax = input.vshMax ?? 0.4;
-	const swMax = input.swMax ?? 0.92;
+	const swMax = input.swMax ?? 0.65;
+
+	const hasTvdss = Boolean(input.tvdss && input.tvdss.some((v) => isFiniteNum(v)));
+	const hasTvd = Boolean(input.tvd && input.tvd.some((v) => isFiniteNum(v)));
+	const depthAxisUsed: 'TVDSS' | 'TVD' | 'MD' = hasTvdss ? 'TVDSS' : hasTvd ? 'TVD' : 'MD';
+	const verticalArr = hasTvdss ? input.tvdss! : hasTvd ? input.tvd! : input.depths;
 
 	const points: PermBucklesPoint[] = [];
 	const cleanPayBvw: number[] = [];
 	const cleanPayDepths: number[] = [];
+	let cleanReservoirCount = 0;
 	const swirrBins = new Map<number, { phi: number[]; swi: number[] }>();
 	const swirrBvwAll: number[] = [];
 
@@ -216,7 +232,9 @@ export function computePermBucklesAnalysis(input: PermBucklesInput): PermBuckles
 		const sw = Math.max(0.01, Math.min(1.0, swRaw));
 		const vsh = isFiniteNum(input.vshale?.[i]) ? input.vshale![i] : null;
 		const bvw = phi * sw;
-		const isCleanPay = phi >= phiMin && sw <= swMax && (vsh === null || vsh <= vshMax);
+		const isCleanRes = phi >= phiMin && (vsh === null || vsh <= vshMax);
+		if (isCleanRes) cleanReservoirCount++;
+		const isCleanPay = isCleanRes && sw <= swMax;
 		const rawZone = input.zones?.[i];
 		const zone = typeof rawZone === 'string' && rawZone.trim() ? rawZone.trim() : 'Well';
 
@@ -234,7 +252,8 @@ export function computePermBucklesAnalysis(input: PermBucklesInput): PermBuckles
 
 		if (isCleanPay) {
 			cleanPayBvw.push(bvw);
-			cleanPayDepths.push(d);
+			const zVert = verticalArr[i];
+			cleanPayDepths.push(isFiniteNum(zVert) ? zVert : d);
 		}
 	}
 
@@ -269,7 +288,7 @@ export function computePermBucklesAnalysis(input: PermBucklesInput): PermBuckles
 	let qcStatus: PermBucklesQcStatus = 'insufficient_data';
 	let qcLabel = 'No Saturation Data';
 	let qcDetail =
-		'Run Step 5 Saturation (SWT/SWE) to overlay log (φ, Sw) points and check Buckles irreducibility.';
+		'Run Step 4 Saturation (SWT/SWE) to overlay log (φ, Sw) points and check Buckles irreducibility.';
 
 	if (cleanPayCount >= 3) {
 		const sorted = [...cleanPayBvw].sort((a, b) => a - b);
@@ -288,7 +307,7 @@ export function computePermBucklesAnalysis(input: PermBucklesInput): PermBuckles
 		if (tightSpread && !strongTransitionTrend) {
 			qcStatus = 'irreducible';
 			qcLabel = 'Irreducible Hyperbola';
-			qcDetail = `Clean pay (${cleanPayCount} pts) clusters tightly (IQR/Med = ${iqrOverMedian?.toFixed(2)}); Buckles BVW_irr ≈ ${p15Bvw.toFixed(3)}–${medianBvw.toFixed(3)} v/v is well constrained.`;
+			qcDetail = `Clean pay (${cleanPayCount} pts, Sw ≤ ${swMax.toFixed(2)}) clusters tightly (IQR/Med = ${iqrOverMedian?.toFixed(2)}); Buckles BVW_irr ≈ ${p15Bvw.toFixed(3)}–${medianBvw.toFixed(3)} v/v is well constrained.`;
 		} else {
 			qcStatus = 'transition_or_multifacies';
 			qcLabel = strongTransitionTrend
@@ -299,14 +318,18 @@ export function computePermBucklesAnalysis(input: PermBucklesInput): PermBuckles
 				reasons.push(`wide BVW spread (IQR/Med = ${iqrOverMedian.toFixed(2)} > 0.32)`);
 			}
 			if (strongTransitionTrend && depthBvwCorr !== null) {
-				reasons.push(`BVW rises downward with depth (r = +${depthBvwCorr.toFixed(2)})`);
+				reasons.push(`BVW rises downward vs ${depthAxisUsed} (r = +${depthBvwCorr.toFixed(2)})`);
 			}
-			qcDetail = `${reasons.join('; ')}. Prefer P15 lower envelope (${p15Bvw.toFixed(3)}) or lasso the clean high-column irreducible cluster.`;
+			qcDetail = `${reasons.join('; ')}. Prefer P15 lower envelope (${p15Bvw.toFixed(3)}), lasso the clean high-column irreducible cluster, or filter by zone.`;
 		}
+	} else if (hasSwData && cleanReservoirCount >= 3) {
+		qcStatus = 'water_bearing';
+		qcLabel = 'Water-Bearing (No Pay)';
+		qcDetail = `${cleanReservoirCount} clean reservoir pts exist, but only ${cleanPayCount} have Sw ≤ ${swMax.toFixed(2)}. Buckles cannot extract Swirr from wet zones — enter an analog BVW_irr, use a SCAL preset / NMR SWIRR curve, or switch to Choo.`;
 	} else if (hasSwData) {
 		qcStatus = 'insufficient_data';
 		qcLabel = 'Few Clean Pay Samples';
-		qcDetail = `Only ${cleanPayCount} clean pay point(s) meet φ ≥ ${phiMin}, Sw ≤ ${swMax}, Vsh ≤ ${vshMax}. Widen filter or lasso points manually.`;
+		qcDetail = `Only ${cleanPayCount} clean pay point(s) meet φ ≥ ${phiMin}, Sw ≤ ${swMax.toFixed(2)}, Vsh ≤ ${vshMax}. Widen filter or lasso points manually.`;
 	}
 
 	return {
@@ -317,6 +340,9 @@ export function computePermBucklesAnalysis(input: PermBucklesInput): PermBuckles
 		hasSwirrCurve,
 		points,
 		cleanPayCount,
+		cleanReservoirCount,
+		swMaxUsed: swMax,
+		depthAxisUsed,
 		p15Bvw,
 		medianBvw,
 		q25Bvw,

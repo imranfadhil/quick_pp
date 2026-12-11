@@ -71,3 +71,34 @@ test('summarizes lassoed points and generates valid hyperbola curves', () => {
 	assert.ok(curve.sw.length > 20);
 	assert.ok(curve.phi.every((p) => p <= 0.4001));
 });
+
+test('flags water-bearing wells instead of extracting bogus BVW_irr from wet zones', () => {
+	const n = 15;
+	const depths = Array.from({ length: n }, (_, i) => 2200 + i);
+	const phie = Array.from({ length: n }, (_, i) => 0.16 + (i % 5) * 0.02);
+	// Wet sand: Sw fluctuates between 0.85 and 0.98 (no hydrocarbon pay <= 0.65)
+	const swe = Array.from({ length: n }, (_, i) => 0.85 + (i % 4) * 0.04);
+	const vshale = Array.from({ length: n }, () => 0.08);
+
+	const res = computePermBucklesAnalysis({ depths, phie, swe, vshale });
+	assert.equal(res.qcStatus, 'water_bearing');
+	assert.equal(res.cleanPayCount, 0);
+	assert.equal(res.cleanReservoirCount, n);
+	assert.equal(res.p15Bvw, null);
+});
+
+test('uses TVDSS over MD for transition-zone correlation on deviated/horizontal wells', () => {
+	const n = 20;
+	// Horizontal lateral: MD increases 3000..3019, while TVDSS stays ~2100 with minor undulations
+	const depths = Array.from({ length: n }, (_, i) => 3000 + i);
+	const tvdss = Array.from({ length: n }, (_, i) => 2100 + (i % 4) * 0.2);
+	const phie = Array.from({ length: n }, () => 0.20);
+	// BVW varies slightly along MD (lateral facies drift) but NOT vertically with TVDSS
+	const swe = Array.from({ length: n }, (_, i) => 0.19 + (i / (n - 1)) * 0.04);
+	const vshale = Array.from({ length: n }, () => 0.10);
+
+	const res = computePermBucklesAnalysis({ depths, tvdss, phie, swe, vshale });
+	assert.equal(res.depthAxisUsed, 'TVDSS');
+	assert.equal(res.qcStatus, 'irreducible');
+	assert.ok(res.depthBvwCorr !== null && Math.abs(res.depthBvwCorr) < 0.35);
+});

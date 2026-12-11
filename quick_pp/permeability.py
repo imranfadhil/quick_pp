@@ -412,6 +412,9 @@ def calibrate_empirical_permeability(
     vclay=None,
     vsilt=None,
     vsh_lam=None,
+    phie=None,
+    vbwi=None,
+    mb_c_array=None,
     use_thomas_stieber: bool = False,
     fit_exponents: bool = False,
     current_params: Optional[Dict[str, Any]] = None,
@@ -422,13 +425,17 @@ def calibrate_empirical_permeability(
     metrics (log10 RMSE / log10 bias / multiplicative factor error).
 
     Args:
-        method (str): One of 'choo', 'kozeny_carman', 'timur', 'tixier', 'coates', 'morris_biggs'.
+        method (str): One of 'choo', 'kozeny_carman', 'timur', 'tixier', 'coates',
+            'morris_biggs', 'morris_biggs_modified'.
         cperm (array-like): Core permeability measurements (mD, > 0).
         phi (array-like): Matched porosity values (fraction, > 0).
         swirr (array-like, optional): Matched Swirr values (fraction) for Swirr-based equations.
         vclay (array-like, optional): Matched clay volume (fraction) for Choo.
         vsilt (array-like, optional): Matched silt volume (fraction) for Choo.
         vsh_lam (array-like, optional): Matched laminar shale fraction when TS is active.
+        phie (array-like, optional): Matched effective porosity (fraction) for Modified Morris-Biggs.
+        vbwi (array-like, optional): Matched bulk volume irreducible/bound water (fraction) for Modified Morris-Biggs.
+        mb_c_array (array-like, optional): Per-sample Morris-Biggs C values (e.g., 79 gas / 250 oil under 'auto').
         use_thomas_stieber (bool, optional): Whether horizontal permeability is scaled by (1 - Vsh_lam).
         fit_exponents (bool, optional): When True and sample count/spread permit, fit exponents
             in addition to the scaling prefactor (bounded to physically realistic ranges).
@@ -476,6 +483,20 @@ def calibrate_empirical_permeability(
             np.isfinite(sw_arr)
             & (sw_arr > 1e-3)
             & (sw_arr < (0.995 if m_key == "coates" else 1.0))
+        )
+    elif m_key == "morris_biggs_modified":
+        if phie is None or vbwi is None:
+            raise ValueError(
+                "phie and vbwi are required to calibrate morris_biggs_modified permeability"
+            )
+        pe_arr = np.asarray(phie, dtype=float).ravel()
+        vb_arr = np.asarray(vbwi, dtype=float).ravel()
+        mask &= (
+            np.isfinite(pe_arr)
+            & np.isfinite(vb_arr)
+            & (pe_arr > 1e-4)
+            & (vb_arr > 1e-4)
+            & (p_arr > vb_arr + 1e-4)
         )
     elif m_key != "kozeny_carman":
         raise ValueError(f"Unsupported permeability calibration method: {method}")
@@ -570,12 +591,14 @@ def calibrate_empirical_permeability(
 
         log_phi_pct = np.log10(p_v * 100.0)
         log_sw_pct = np.log10(sw_v * 100.0)
-        if (
-            fit_exponents
-            and n >= 5
-            and float(np.std(log_phi_pct)) > 0.02
-            and float(np.std(log_sw_pct)) > 0.02
-        ):
+        phi_spread = float(np.std(log_phi_pct)) > 0.02
+        sw_spread = float(np.std(log_sw_pct)) > 0.02
+        collinear = False
+        if phi_spread and sw_spread and n >= 3:
+            corr_val = float(np.corrcoef(log_phi_pct, log_sw_pct)[0, 1])
+            collinear = bool(np.isfinite(corr_val) and abs(corr_val) >= 0.95)
+
+        if fit_exponents and n >= 5 and phi_spread and sw_spread and not collinear:
             X = np.column_stack([np.ones(n), log_phi_pct, -log_sw_pct])
             sol = lsq_linear(X, y_log, bounds=([-4.0, 1.5, 0.5], [3.0, 7.0, 4.0]))
             a_opt = float(10.0 ** sol.x[0])
@@ -586,6 +609,24 @@ def calibrate_empirical_permeability(
                 "timur_b": round(b_opt, 3),
                 "timur_c": round(c_opt, 3),
             }
+        elif fit_exponents and n >= 3 and phi_spread and collinear:
+            # Under Buckles Swirr = BVW_irr / phi, log(phi) and -log(Swirr) are collinear;
+            # hold Swirr exponent c fixed and fit (a, b) cleanly without rank deficiency.
+            X = np.column_stack([np.ones(n), log_phi_pct])
+            sol = lsq_linear(
+                X, y_log + cur_c * log_sw_pct, bounds=([-4.0, 1.5], [3.0, 7.0])
+            )
+            a_opt = float(10.0 ** sol.x[0])
+            b_opt = float(sol.x[1])
+            c_opt = cur_c
+            calibrated = {
+                "timur_a": round(a_opt, 5),
+                "timur_b": round(b_opt, 3),
+            }
+            notes.append(
+                "Porosity and Swirr are collinear (|r| >= 0.95, e.g., Buckles mode): "
+                "held Swirr exponent c fixed and calibrated prefactor a & porosity exponent b."
+            )
         else:
             log_a = float(np.mean(y_log - cur_b * log_phi_pct + cur_c * log_sw_pct))
             a_opt = float(10.0 ** np.clip(log_a, -4.0, 3.0))
@@ -607,12 +648,14 @@ def calibrate_empirical_permeability(
 
         log_phi = np.log10(p_v)
         log_ffr = np.log10(np.maximum(1.0 - sw_v, 1e-4) / sw_v)
-        if (
-            fit_exponents
-            and n >= 5
-            and float(np.std(log_phi)) > 0.02
-            and float(np.std(log_ffr)) > 0.02
-        ):
+        phi_spread = float(np.std(log_phi)) > 0.02
+        ffr_spread = float(np.std(log_ffr)) > 0.02
+        collinear = False
+        if phi_spread and ffr_spread and n >= 3:
+            corr_val = float(np.corrcoef(log_phi, log_ffr)[0, 1])
+            collinear = bool(np.isfinite(corr_val) and abs(corr_val) >= 0.95)
+
+        if fit_exponents and n >= 5 and phi_spread and ffr_spread and not collinear:
             # log10(k) = c*log10(100/a) + (c*b)*log10(phi) + c*log10((1-Swirr)/Swirr)
             # Fit [alpha, beta, c] where beta = c*b and alpha = c*log10(100/a)
             X = np.column_stack([np.ones(n), log_phi, log_ffr])
@@ -625,6 +668,26 @@ def calibrate_empirical_permeability(
                 "coates_b": round(b_opt, 3),
                 "coates_c": round(c_opt, 3),
             }
+        elif fit_exponents and n >= 3 and phi_spread and collinear:
+            # Collinear phi & free-fluid ratio (e.g., Buckles mode): hold outer exponent c fixed
+            X = np.column_stack([np.ones(n), log_phi])
+            sol = lsq_linear(
+                X,
+                y_log - cur_c * log_ffr,
+                bounds=([-2.0, cur_c * 1.0], [10.0, cur_c * 4.0]),
+            )
+            alpha, beta = float(sol.x[0]), float(sol.x[1])
+            c_opt = cur_c
+            b_opt = float(np.clip(beta / cur_c, 1.0, 4.0))
+            a_opt = float(np.clip(100.0 / (10.0 ** (alpha / cur_c)), 0.05, 50.0))
+            calibrated = {
+                "coates_a": round(a_opt, 4),
+                "coates_b": round(b_opt, 3),
+            }
+            notes.append(
+                "Porosity and free-fluid ratio are collinear (|r| >= 0.95, e.g., Buckles mode): "
+                "held outer exponent c fixed and calibrated constant a & inner exponent b."
+            )
         else:
             # With fixed b, c: log10(k(a)) = log10(k(1)) - c*log10(a)
             k_unit = coates_permeability(p_v, sw_v, a=1.0, b=cur_b, c=cur_c)
@@ -643,21 +706,51 @@ def calibrate_empirical_permeability(
         sw_v = sw_arr[mask]
         param_name = "tixier_c" if m_key == "tixier" else "mb_c"
         cur_C = float(cur.get(param_name, 250.0))
+        mb_c_vec: Optional[np.ndarray] = None
+        if m_key == "morris_biggs" and mb_c_array is not None:
+            cand_c = np.asarray(mb_c_array, dtype=float).ravel()
+            if cand_c.shape == k_arr.shape:
+                mb_c_vec = cand_c[mask]
         before_k = (
             tixier_permeability(p_v, sw_v, C=cur_C)
             if m_key == "tixier"
-            else morris_biggs_permeability(p_v, cur_C, sw_v)
+            else morris_biggs_permeability(
+                p_v, mb_c_vec if mb_c_vec is not None else cur_C, sw_v
+            )
         )
         # k = (C * phi^3 / Swirr)^2 -> log10(k) = 2*log10(C) + 2*log10(phi^3/Swirr)
         base_log = 2.0 * np.log10(np.power(p_v, 3.0) / sw_v)
         log_C = 0.5 * float(np.mean(y_log - base_log))
         C_opt = float(np.clip(10.0**log_C, 10.0, 2000.0))
         calibrated = {param_name: round(C_opt, 2)}
+        if (
+            m_key == "morris_biggs"
+            and mb_c_vec is not None
+            and len(np.unique(np.round(mb_c_vec, 1))) > 1
+        ):
+            notes.append(
+                "Mixed oil/gas plugs detected under Auto mode: calibrated a single custom C "
+                "(filter to oil or gas intervals separately to keep distinct fluid constants)."
+            )
         after_k = (
             tixier_permeability(p_v, sw_v, C=C_opt)
             if m_key == "tixier"
             else morris_biggs_permeability(p_v, C_opt, sw_v)
         )
+
+    elif m_key == "morris_biggs_modified":
+        pe_v = pe_arr[mask]
+        vb_v = vb_arr[mask]
+        cur_C = float(cur.get("mbm_c", 100.0))
+        before_k = morris_biggs_modified_permeability(p_v, pe_v, vb_v, C=cur_C)
+        # k = (C * phie^2 * (phit - Vbwi) / Vbwi)^2
+        base_log = 2.0 * np.log10(
+            np.power(pe_v, 2.0) * np.maximum(p_v - vb_v, 1e-4) / vb_v
+        )
+        log_C = 0.5 * float(np.mean(y_log - base_log))
+        C_opt = float(np.clip(10.0**log_C, 5.0, 2000.0))
+        calibrated = {"mbm_c": round(C_opt, 2)}
+        after_k = morris_biggs_modified_permeability(p_v, pe_v, vb_v, C=C_opt)
 
     return {
         "method": m_key,

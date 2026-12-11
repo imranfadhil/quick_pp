@@ -53,17 +53,17 @@
 			isStandalone: false
 		},
 		{
-			id: 'sw-step-4-perm',
+			id: 'sw-step-4-saturation',
 			num: 'Step 4',
-			title: 'Permeability Estimation (Choo, K-C, Timur, Tixier, Coates, Morris-Biggs)',
-			stepId: 'perm',
+			title: 'Saturation & Fluid Typing (Archie, WS, Simandoux, Indonesian, DW)',
+			stepId: 'saturation',
 			isStandalone: false
 		},
 		{
-			id: 'sw-step-5-saturation',
+			id: 'sw-step-5-perm',
 			num: 'Step 5',
-			title: 'Saturation & Fluid Typing (Archie, WS, Simandoux, Indonesian, DW)',
-			stepId: 'saturation',
+			title: 'Permeability Estimation (Choo, K-C, Timur, Tixier, Coates, Morris-Biggs)',
+			stepId: 'perm',
 			isStandalone: false
 		},
 		{
@@ -403,10 +403,11 @@
 				<p class="text-[11px] text-[var(--text-muted)]">
 					Single-well petrophysics executes a rigorous 7-step sequential pipeline—starting
 					with Well Header, Hole Sections & Minimum Curvature Trajectory setup, followed by
-					borehole environmental/invasion QC, mineral/porosity evaluation, empirical
-					permeability, fluid saturation, cutoff sensitivity & upscaling, and automated CPI
-					reporting—complemented by two standalone modules for Core & Pc Preparation
-					(including multi-log grain density) and Source Rock (TOC) evaluation.
+					borehole environmental/invasion QC, mineral/porosity evaluation, resistivity-based
+					fluid saturation &amp; fluid typing, empirical permeability (Buckles-first Swirr),
+					cutoff sensitivity &amp; upscaling, and automated CPI reporting—complemented by two
+					standalone modules for Core &amp; Pc Preparation (including multi-log grain density)
+					and Source Rock (TOC) evaluation.
 				</p>
 
 				<!-- Visual Step Path Progression -->
@@ -699,90 +700,20 @@
 				</section>
 			{/if}
 
-			<!-- SW STEP 4: PERMEABILITY -->
-			{#if matchesSearch('permeability choo kozeny carman timur coates tixier thomas stieber perm cperm dst kh commingled calibration')}
-				<section
-					id="sw-step-4-perm"
-					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
-				>
-					<div class="flex items-center justify-between">
-						<div class="flex items-center gap-2">
-							<span
-								class="flex h-5 w-5 items-center justify-center rounded-xs bg-emerald-100 font-bold text-emerald-800"
-								>4</span
-							>
-							<h4 class="text-xs font-bold text-[var(--text-primary)]">
-								Step 4: Continuous Empirical Permeability Estimation (InspectorPerm)
-							</h4>
-						</div>
-						<button
-							type="button"
-							onclick={() => handleJumpToWorkbenchStep('single-well', 'perm')}
-							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-bold text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-white"
-						>
-							Open Step
-						</button>
-					</div>
-
-					<p>
-						Derives continuous single-well absolute permeability (PERM) using six empirical
-						models (Choo, Kozeny-Carman, Timur, Tixier, Coates, Morris-Biggs) with
-						depth-varying Swirr support (Constant + SCAL presets, modelled/NMR SWIRR curve
-						with basis alignment &amp; circularity guard, or Buckles BVW/φ), 1-click log₁₀
-						core calibration (CPERM), optional Thomas-Stieber thin-bed sand-lamina
-						weighting, and single-interval or commingled Perf/DST kh reconciliation
-						(TVD/MD integration &amp; per-interval kh_share). Rock-type Hydraulic Flow Units
-						(Amaefule FZI, Winland r35, Lucia RFN) and power-law PERM_TRANS regressions live
-						in Multi-Well Steps 3 &amp; 4.
-					</p>
-
-					<div
-						class="space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2.5"
-					>
-						<div
-							class="text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase"
-						>
-							Core Equations
-						</div>
-						<div class="font-mono text-[11px] text-[var(--text-primary)]">
-							Choo (Sand-Silt-Clay): k = A · φ_t^B / 10^(c_clay·V_clay + c_silt·V_silt), &nbsp;B = m·((2 / C) + 1) + 2<br />
-							Kozeny-Carman: k = φ³ / (5 · S² · (1 - φ)²)<br />
-							Timur (1968): k = a · (100·φ)^b / (100·Swirr)^c &nbsp;(a=0.136, b=4.4, c=2.0)<br />
-							Tixier (1949): k = (C · φ³ / Swirr)² &nbsp;(C=250)<br />
-							Coates (1974): k = ((100·φ^b / a) · (1 - Swirr) / Swirr)^c &nbsp;(a=1, b=2, c=2)<br />
-							Morris-Biggs (1967): k = (C · φ³ / Swirr)² &nbsp;(C=250 oil, 79 gas, or auto Gas Flag)<br />
-							Swirr Modes: Constant | SWIRR/SWI Curve (basis-aligned) | Buckles Swirr = BVW_irr / φ<br />
-							Thin-Bed Option (TS): k_h = (1 - V_sh,lam) · k_sand(φ_t,sand, V_sh,dis)
-						</div>
-					</div>
-
-					<div class="grid grid-cols-2 gap-2 text-[10px]">
-						<div>
-							<span class="font-bold text-[var(--text-primary)]">Inputs:</span> PHIT/PHIE (SSOT), VCLAY,
-							VSILT (or VSHALE), Swirr (Constant / SWIRR curve / Buckles BVW), GAS_FLAG, optional TS, CPERM
-						</div>
-						<div>
-							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> PERM (mD), Core
-							Metrics &amp; log₁₀ Calibration, PERM_DST, 6-Method Comparison Plot
-						</div>
-					</div>
-				</section>
-			{/if}
-
-			<!-- SW STEP 5: SATURATION -->
+			<!-- SW STEP 4: SATURATION -->
 			{#if matchesSearch('saturation archie waxman smits simandoux dual water rwb indonesian swt swe sxo sxot sxoe bulk volumes cbw bvwe bvhc buckles mobility m calibration water leg hingle pickett sp rw cec bqv mud gas haworth pixler fluid typing manual override')}
 				<section
-					id="sw-step-5-saturation"
+					id="sw-step-4-saturation"
 					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
 				>
 					<div class="flex items-center justify-between">
 						<div class="flex items-center gap-2">
 							<span
 								class="flex h-5 w-5 items-center justify-center rounded-xs bg-sky-100 font-bold text-sky-800"
-								>5</span
+								>4</span
 							>
 							<h4 class="text-xs font-bold text-[var(--text-primary)]">
-								Step 5: Water Saturation &amp; Fluid Typing (InspectorSaturation)
+								Step 4: Water Saturation &amp; Fluid Typing (InspectorSaturation)
 							</h4>
 						</div>
 						<button
@@ -798,13 +729,14 @@
 						Solves for Total Water Saturation (SWT) and Effective Water Saturation (SWE) via
 						Archie, Waxman-Smits (Qv from CEC, Juhasz Qvn, or crossplot-calibrated BQv),
 						Simandoux, Indonesian, or Dual Water (exact closed-form/bracketed solver &amp;
-						shale/Clavier-temp Rwb) with optional Thomas-Stieber RSAND_TS. Evaluates 3-tier
-						model-consistent flushed-zone saturation (SXOT/SXOE: Tier 1 Rxo+Rmf, Tier 2 Poupon
-						fallback, Tier 0 OBM) and mass-balanced Bulk Fluid Volumes (CBW + BVWE + BVHC = PHIT;
-						BVH_RES + BVH_MOV = BVHC in WBM) on the center-pane Bulk Fluid Volume track and
-						right-pane Bulk Vol QC (Buckles &amp; Mobility). Also supports SP Rw, paired Pickett
-						&amp; linear Hingle plots, water-leg m (including Dual Water m0), empirical m(φ),
-						Haworth/Pixler mud-gas analysis, and well-scoped manual overrides.
+						shale/Clavier-temp Rwb) with optional Thomas-Stieber RSAND_TS. Runs before Step 5
+						Permeability because resistivity saturation is independent of k while feeding
+						Buckles Swirr, Morris-Biggs GAS_FLAG, and DST net-pay cutoffs (whereas Multi-Well
+						Step 5 SHF is capillary-based and intentionally follows Step 4 Perm Transform).
+						Evaluates 3-tier model-consistent flushed-zone saturation (SXOT/SXOE) and
+						mass-balanced Bulk Fluid Volumes (CBW + BVWE + BVHC = PHIT; BVH_RES + BVH_MOV =
+						BVHC in WBM), plus SP Rw, Pickett &amp; Hingle plots, water-leg m &amp; empirical
+						m(φ), Haworth/Pixler mud-gas analysis, and well-scoped manual overrides.
 					</p>
 
 					<div
@@ -843,6 +775,79 @@
 						<div>
 							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> SWT, SWE,
 							SXOT, SXOE, CBW, BVWE, BVW, BVHC, BVH_RES, BVH_MOV, M_CALC, FLUID_TYPE
+						</div>
+					</div>
+				</section>
+			{/if}
+
+			<!-- SW STEP 5: PERMEABILITY -->
+			{#if matchesSearch('permeability choo kozeny carman timur coates tixier morris biggs modified buckles swirr thomas stieber carbonate vug perm cperm dst kh commingled calibration')}
+				<section
+					id="sw-step-5-perm"
+					class="space-y-2.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5 shadow-2xs"
+				>
+					<div class="flex items-center justify-between">
+						<div class="flex items-center gap-2">
+							<span
+								class="flex h-5 w-5 items-center justify-center rounded-xs bg-emerald-100 font-bold text-emerald-800"
+								>5</span
+							>
+							<h4 class="text-xs font-bold text-[var(--text-primary)]">
+								Step 5: Continuous Empirical Permeability Estimation (InspectorPerm)
+							</h4>
+						</div>
+						<button
+							type="button"
+							onclick={() => handleJumpToWorkbenchStep('single-well', 'perm')}
+							class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[10px] font-bold text-[var(--accent-primary)] hover:bg-[var(--accent-primary)] hover:text-white"
+						>
+							Open Step
+						</button>
+					</div>
+
+					<p>
+						Derives continuous single-well absolute permeability (PERM) using seven empirical
+						models (Choo, Kozeny-Carman, Timur, Tixier, Coates, Morris-Biggs, and Modified
+						Morris-Biggs) with Buckles-first depth-varying Swirr (Buckles BVW/φ with inline
+						irreducibility, TVDSS transition-zone &amp; wet-well QC, basis alignment, SWB
+						clay-bound water floor &amp; optional SWIRR_BUCKLES emission; independent NMR/SCAL
+						SWIRR curve promoted when present; Constant + SCAL presets as fallback),
+						collinearity-safe 1-click log₁₀ core calibration (CPERM), optional Thomas-Stieber
+						thin-bed weighting &amp; carbonate matrix-porosity vug guard, configurable physical
+						bounds, and single/commingled Perf/DST kh reconciliation. Rock-type Hydraulic Flow
+						Units (FZI, Winland r35, Lucia RFN) and PERM_TRANS regressions live in Multi-Well
+						Steps 3 &amp; 4.
+					</p>
+
+					<div
+						class="space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2.5"
+					>
+						<div
+							class="text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase"
+						>
+							Core Equations
+						</div>
+						<div class="font-mono text-[11px] text-[var(--text-primary)]">
+							Choo (Sand-Silt-Clay): k = A · φ_t^B / 10^(c_clay·V_clay + c_silt·V_silt), &nbsp;B = m·((2 / C) + 1) + 2<br />
+							Kozeny-Carman: k = φ³ / (5 · S² · (1 - φ)²)<br />
+							Timur (1968): k = a · (100·φ)^b / (100·Swirr)^c &nbsp;(a=0.136, b=4.4, c=2.0)<br />
+							Tixier (1949): k = (C · φ³ / Swirr)² &nbsp;(C=250)<br />
+							Coates (1974): k = ((100·φ^b / a) · (1 - Swirr) / Swirr)^c &nbsp;(a=1, b=2, c=2)<br />
+							Morris-Biggs (1967): k = (C · φ³ / Swirr)² &nbsp;(C=250 oil, 79 gas, or auto Gas Flag)<br />
+							Mod. Morris-Biggs: k = (C · φ_e² · max(φ_t − V_bwi, 0) / V_bwi)² &nbsp;(V_bwi = CBW + φ_e·Swirr_e)<br />
+							Swirr Priority: Buckles BVW/φ (default, SWB-floored) | SWIRR/SWI Curve | Constant<br />
+							Thin-Bed Option (TS): k_h = (1 - V_sh,lam) · k_sand(φ_t,sand, V_sh,dis)
+						</div>
+					</div>
+
+					<div class="grid grid-cols-2 gap-2 text-[10px]">
+						<div>
+							<span class="font-bold text-[var(--text-primary)]">Inputs:</span> PHIT/PHIE (SSOT), VCLAY,
+							VSILT (or VSHALE), Step 4 SWT/SWE &amp; GAS_FLAG, Buckles BVW / SWIRR curve, optional PHI_VUG / TS, CPERM
+						</div>
+						<div>
+							<span class="font-bold text-[var(--text-primary)]">Outputs:</span> PERM (mD), SWIRR_BUCKLES,
+							Core Metrics &amp; log₁₀ Calibration, PERM_DST, 7-Method Comparison Plot
 						</div>
 					</div>
 				</section>

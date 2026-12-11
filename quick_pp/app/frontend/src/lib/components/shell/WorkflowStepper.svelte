@@ -118,16 +118,16 @@
 			readyCheck: () => Boolean(wellData.curves['PHIT'])
 		},
 		{
-			id: 'perm',
-			num: 4,
-			label: 'Permeability',
-			readyCheck: () => Boolean(wellData.curves['PERM'])
-		},
-		{
 			id: 'saturation',
-			num: 5,
+			num: 4,
 			label: 'Saturation',
 			readyCheck: () => Boolean(wellData.curves['SWT'] || wellData.curves['SWE'])
+		},
+		{
+			id: 'perm',
+			num: 5,
+			label: 'Permeability',
+			readyCheck: () => Boolean(wellData.curves['PERM'])
 		},
 		{
 			id: 'ressum',
@@ -201,8 +201,8 @@
 				'ancillary': 'sw-step-1-ancillary',
 				'qaqc': 'sw-step-2-qaqc',
 				'litho-poro': 'sw-step-3-litho-poro',
-				'perm': 'sw-step-4-perm',
-				'saturation': 'sw-step-5-saturation',
+				'saturation': 'sw-step-4-saturation',
+				'perm': 'sw-step-5-perm',
 				'ressum': 'sw-step-6-ressum',
 				'report': 'sw-step-7-report',
 				'scal': 'sw-standalone-core-pc',

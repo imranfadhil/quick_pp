@@ -16,7 +16,8 @@
 		{ key: 'timur', label: 'Timur', shortLabel: 'Timur', color: '#ea580c' },
 		{ key: 'tixier', label: 'Tixier', shortLabel: 'Tixier', color: '#059669' },
 		{ key: 'coates', label: 'Coates', shortLabel: 'Coates', color: '#be185d' },
-		{ key: 'morris_biggs', label: 'Morris-Biggs', shortLabel: 'M-Biggs', color: '#0891b2' }
+		{ key: 'morris_biggs', label: 'Morris-Biggs', shortLabel: 'M-Biggs', color: '#0891b2' },
+		{ key: 'morris_biggs_modified', label: 'Mod. Morris-Biggs', shortLabel: 'Mod. M-B', color: '#ca8a04' }
 	] as const;
 	type Method = (typeof methods)[number]['key'];
 

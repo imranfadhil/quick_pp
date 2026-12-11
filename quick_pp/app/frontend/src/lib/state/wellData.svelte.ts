@@ -369,6 +369,7 @@ export const CALCULATED_CURVE_GROUPS: Record<
 		shortLabel: 'Perm & RT',
 		curves: [
 			'PERM',
+			'SWIRR_BUCKLES',
 			'PERM_TRANS',
 			'PERM_CLOUD_P10',
 			'PERM_CLOUD_P50',

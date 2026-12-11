@@ -125,6 +125,10 @@ export function buildReportModelParams(): Record<string, unknown> {
 			swirr_curve: workbench.permParams.swirrCurve || null,
 			swirr: workbench.permParams.swirr,
 			bvw_irr: workbench.permParams.bvwIrr,
+			enforce_swb_floor: workbench.permParams.enforceSwbFloor,
+			use_matrix_porosity: workbench.permParams.useMatrixPorosity,
+			perm_min: workbench.permParams.clampPerm ? workbench.permParams.permMin : null,
+			perm_max: workbench.permParams.clampPerm ? workbench.permParams.permMax : null,
 			auto_B: workbench.permParams.autoB,
 			mb_fluid: workbench.permParams.mbFluid
 		},

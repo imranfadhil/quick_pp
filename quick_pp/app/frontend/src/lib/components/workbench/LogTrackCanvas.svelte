@@ -546,7 +546,7 @@
 			vgas: pickVis('VGAS'),
 			voil: pickVis('VOIL'),
 			vunc: pickVis('VUNC'),
-			swirr: pickVis('SWIRR'),
+			swirr: pickVis('SWIRR').some((v) => v !== null) ? pickVis('SWIRR') : pickVis('SWIRR_BUCKLES'),
 			swirrBasis: activeModelSat.basis,
 			holeSections: wellData.holeSections,
 			headerMudType: typeof headerMud === 'string' ? headerMud : null
@@ -861,7 +861,7 @@
 	let hasTocCurves = $derived(hasToc || hasDeltaLogR);
 	let activeModelSat = $derived(satCurvesForMethod(workbench.saturationParams.method));
 	let hasActiveModelSw = $derived(hasCurveData([activeModelSat.sw]));
-	let hasSwirr = $derived(hasCurveData(['SWIRR']));
+	let hasSwirr = $derived(hasCurveData(['SWIRR', 'SWIRR_BUCKLES']));
 	let hasShf = $derived(hasCurveData(['SHF', 'SW_SHF']));
 	let activeSxoMnem = $derived(
 		activeModelSat.basis === 'effective' && hasCurveData(['SXOE'])
@@ -4163,18 +4163,21 @@
 				hovertemplate: `${shfMnem}: %{x:.3f} v/v<extra></extra>`
 			});
 		}
-		const swirr = pick('SWIRR');
+		const rawSwirr = pick('SWIRR');
+		const hasPrimarySwirr = rawSwirr.some((v) => v !== null);
+		const swirr = hasPrimarySwirr ? rawSwirr : pick('SWIRR_BUCKLES');
+		const swirrLabel = hasPrimarySwirr ? 'SWIRR' : 'SWIRR_BUCKLES';
 		if (swirr.some((v) => v !== null)) {
 			traces.push({
 				type: 'scatter',
 				mode: 'lines',
-				name: 'SWIRR',
+				name: swirrLabel,
 				x: decimateSvg(swirr),
 				y: svgDepth,
 				xaxis: 'x8',
 				yaxis: 'y',
 				line: { color: '#D97706', width: 1.35, dash: '2px,2px' },
-				hovertemplate: 'SWIRR: %{x:.3f} v/v<extra></extra>'
+				hovertemplate: `${swirrLabel}: %{x:.3f} v/v<extra></extra>`
 			});
 		}
 		if (showSxo && activeSxoMnem && !hasObmHoleSection) {
@@ -4459,7 +4462,7 @@
 				vgas: decimateSvg(pick('VGAS')),
 				voil: decimateSvg(pick('VOIL')),
 				vunc: decimateSvg(pick('VUNC')),
-				swirr: decimateSvg(pick('SWIRR')),
+				swirr: decimateSvg(swirr),
 				swirrBasis: satB.basis,
 				holeSections: wellData.holeSections,
 				headerMudType: typeof headerMud === 'string' ? headerMud : null
@@ -4728,6 +4731,7 @@
 		'SHF',
 		'SW_SHF',
 		'SWIRR',
+		'SWIRR_BUCKLES',
 		'PAY_FLAGS',
 		'VOIL',
 		'VGAS',

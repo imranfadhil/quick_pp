@@ -1,6 +1,6 @@
 # Fluid Saturation Evaluation, $m(\phi)$, Flushed-Zone $S_{xo}$ & Fluid Typing
 
-> **Workflow Steps:** [Single-Well Step 5](../single_well.md#sw-step-5-saturation)  
+> **Workflow Steps:** [Single-Well Step 4](../single_well.md#sw-step-4-saturation)  
 > **Code Modules:** `quick_pp.saturation`, `quick_pp.fluid_type`, `quick_pp.basis`  
 > **Key Curves:** `SWT`, `SWE`, `SXOT`, `SXOE`, `SXO_TIER`, `CBW`, `BVWE`, `BVW`, `BVW_IRR`, `BVHC`, `BVH_RES`, `BVH_MOV`, `M_CALC`, `FLUID_TYPE`, `HC_FLAG`, `HC_TYPE_FLAG`, `GQ_FLAG`, `GAS_WH`, `GAS_BH`, `GAS_CH`, `GAS_GQR`, `GAS_C1_C2`, `GAS_C1_C3`, `RHO_HC`
 

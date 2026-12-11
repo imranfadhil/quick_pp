@@ -329,7 +329,7 @@ def test_workspace_perm_swirr_curve_buckles_and_pct_conversion(perm_workspace):
     assert r_swi.json()["data"]["PERM"] == pytest.approx(expected.tolist(), rel=1e-4)
     assert any("%" in n for n in r_swi.json()["swirr_info"]["notes"])
 
-    # 3. Null gaps filled by constant fallback vs left null
+    # 3. Null gaps filled by constant fallback vs left null (with SWB floor on vs off)
     sw_with_nulls = df["SWIRR"].tolist()
     sw_with_nulls[0] = None
     sw_with_nulls[1] = None
@@ -348,7 +348,28 @@ def test_workspace_perm_swirr_curve_buckles_and_pct_conversion(perm_workspace):
     assert r_fill.status_code == 200, r_fill.text
     assert r_fill.json()["swirr_info"]["fallback_rows"] == 2
     assert r_fill.json()["swirr_info"]["coverage_pct"] == pytest.approx(80.0)
+    # Row 0 has SWB = 1 - 0.10/0.14 = 0.2857 > 0.25 -> enforce_swb_floor=True clamps Swirr_t to SWB
+    swb0 = 1.0 - df["PHIE"].iloc[0] / df["PHIT"].iloc[0]
+    assert r_fill.json()["swirr_info"]["swb_floored_rows"] >= 1
     assert r_fill.json()["data"]["PERM"][0] == pytest.approx(
+        timur_permeability(df["PHIT"].iloc[0], swb0), rel=1e-4
+    )
+
+    r_fill_raw = client.post(
+        f"{base}/permeability",
+        json={
+            "method": "timur",
+            "swirr_mode": "curve",
+            "swirr_curve": "SWIRR",
+            "swirr_values": sw_with_nulls,
+            "swirr_fallback": "constant",
+            "swirr": 0.25,
+            "enforce_swb_floor": False,
+            "depths": df["DEPTH"].tolist(),
+        },
+    )
+    assert r_fill_raw.status_code == 200, r_fill_raw.text
+    assert r_fill_raw.json()["data"]["PERM"][0] == pytest.approx(
         timur_permeability(df["PHIT"].iloc[0], 0.25), rel=1e-4
     )
 
@@ -510,3 +531,175 @@ def test_workspace_perm_morris_biggs_auto_and_core_calibration(perm_workspace):
     assert cb["porosity_curve"] == "PHIT"
     assert cb["sat_basis"] == "total"
     assert "5/10 gas" in (cb["mb_fluid_summary"] or "")
+    assert "morris_biggs_modified" in cb["curves"]
+
+
+def test_buckles_effective_basis_conversion_and_shale_swb_floor(perm_workspace):
+    """P0 #1: Effective Buckles BVW_irr converts properly to total basis and never explodes in shale."""
+    client, pid, df = perm_workspace
+    base = f"/quick_pp/workspace/projects/{pid}/wells/W-PERM-1"
+
+    # Inject a pure-shale row (PHIT=0.25, PHIE=0.01 -> SWB=0.96) via fallback arrays
+    phit_s = df["PHIT"].tolist()
+    phie_s = df["PHIE"].tolist()
+    phit_s[0] = 0.25
+    phie_s[0] = 0.01
+
+    # 1. Buckles calibrated on effective PHIE*SWE (swirr_basis='effective') evaluated on total PHIT
+    r_eff_b = client.post(
+        f"{base}/permeability",
+        json={
+            "method": "coates",
+            "swirr_mode": "buckles",
+            "swirr_basis": "effective",
+            "bvw_irr": 0.035,
+            "sat_basis": "total",
+            "save_swirr_curve": True,
+            "depths": df["DEPTH"].tolist(),
+            "phit": phit_s,
+            "phie": phie_s,
+        },
+    )
+    assert r_eff_b.status_code == 200, r_eff_b.text
+    body = r_eff_b.json()
+    si = body["swirr_info"]
+    assert si["basis_converted"] is True
+    assert si["source_basis"] == "effective"
+    assert si["target_basis"] == "total"
+    # Pure shale row 0 must have Swirr_t >= 0.96 -> near-zero Coates perm (< 0.1 mD, never 10,000+ mD)
+    assert body["swirr_used"][0] >= 0.96
+    assert body["data"]["PERM"][0] < 0.1
+    # P1 #5: SWIRR_BUCKLES curve emitted cleanly without touching SWIRR
+    assert body["swirr_buckles_emitted"] is True
+    assert "SWIRR_BUCKLES" in body["data"]
+    assert body["data"]["SWIRR_BUCKLES"][0] == pytest.approx(
+        body["swirr_used"][0], rel=1e-4
+    )
+
+    # 2. Even when Buckles runs directly on total basis, enforce_swb_floor protects pure shale
+    r_tot_b = client.post(
+        f"{base}/permeability",
+        json={
+            "method": "timur",
+            "swirr_mode": "buckles",
+            "swirr_basis": "total",
+            "bvw_irr": 0.04,
+            "sat_basis": "total",
+            "enforce_swb_floor": True,
+            "depths": df["DEPTH"].tolist(),
+            "phit": phit_s,
+            "phie": phie_s,
+        },
+    )
+    assert r_tot_b.status_code == 200, r_tot_b.text
+    tb = r_tot_b.json()
+    assert tb["swirr_info"]["swb_floored_rows"] >= 1
+    assert tb["swirr_used"][0] >= 0.96
+    # Without SWB floor, timur(0.25, 0.04/0.25=0.16) would be ~752 mD; with SWB floor (~0.96) it's ~21 mD
+    assert tb["data"]["PERM"][0] < 30.0
+
+
+def test_calibrate_collinearity_guard_under_buckles_and_mb_auto():
+    """P0 #2 & #3: Collinear Buckles Swirr holds c fixed; Morris-Biggs auto notes mixed gas/oil plugs."""
+    phi = np.linspace(0.10, 0.30, 12)
+    # Pure Buckles hyperbola: log(Swirr) is perfectly collinear with -log(phi)
+    swirr_buckles = buckles_swirr(phi, bvw_irr=0.03, swirr_min=0.02, swirr_max=0.99)
+
+    true_k_t = timur_permeability(phi, swirr_buckles, a=0.25, b=4.0, c=2.0)
+    cal_t = calibrate_empirical_permeability(
+        "timur", true_k_t, phi, swirr=swirr_buckles, fit_exponents=True
+    )
+    assert (
+        "timur_c" not in cal_t["calibrated_params"]
+    )  # c held fixed due to collinearity
+    assert any("collinear" in n.lower() for n in cal_t["notes"])
+    assert cal_t["after"]["log10_rmse"] < 0.01
+
+    true_k_c = coates_permeability(phi, swirr_buckles, a=1.8, b=2.2, c=2.0)
+    cal_c = calibrate_empirical_permeability(
+        "coates", true_k_c, phi, swirr=swirr_buckles, fit_exponents=True
+    )
+    assert "coates_c" not in cal_c["calibrated_params"]
+    assert any("collinear" in n.lower() for n in cal_c["notes"])
+    assert cal_c["after"]["log10_rmse"] < 0.02
+
+    # Morris-Biggs auto with mixed oil/gas plugs records truthful before RMSE and emits a note
+    mb_c_arr = np.array([250.0] * 6 + [79.0] * 6)
+    true_k_mb = morris_biggs_permeability(phi, mb_c_arr, swirr_buckles)
+    cal_mb = calibrate_empirical_permeability(
+        "morris_biggs", true_k_mb, phi, swirr=swirr_buckles, mb_c_array=mb_c_arr
+    )
+    assert cal_mb["before"]["log10_rmse"] < 1e-3
+    assert any("mixed oil/gas" in n.lower() for n in cal_mb["notes"])
+
+
+def test_modified_morris_biggs_bounds_and_carbonate_matrix_porosity(perm_workspace):
+    """P1 #6, P2 #8, P2 #9: Modified Morris-Biggs, physical PERM clamping, and carbonate PHI_VUG guard."""
+    client, pid, df = perm_workspace
+    base = f"/quick_pp/workspace/projects/{pid}/wells/W-PERM-1"
+
+    # 1. Modified Morris-Biggs endpoint + calibration
+    r_mbm = client.post(
+        f"{base}/permeability",
+        json={
+            "method": "morris_biggs_modified",
+            "mbm_c": 120.0,
+            "swirr_mode": "buckles",
+            "bvw_irr": 0.04,
+            "perm_min": 0.01,
+            "perm_max": 5000.0,
+        },
+    )
+    assert r_mbm.status_code == 200, r_mbm.text
+    perms = [v for v in r_mbm.json()["data"]["PERM"] if v is not None]
+    assert perms and min(perms) >= 0.01 - 1e-9 and max(perms) <= 5000.0 + 1e-9
+
+    r_mbm_cal = client.post(
+        f"{base}/permeability/calibrate",
+        json={
+            "method": "morris_biggs_modified",
+            "swirr_mode": "curve",
+            "swirr_curve": "SWIRR",
+        },
+    )
+    assert r_mbm_cal.status_code == 200, r_mbm_cal.text
+    assert "mbm_c" in r_mbm_cal.json()["calibrated_params"]
+
+    # 2. Carbonate matrix porosity (PHIT - PHI_VUG) reduces predicted permeability vs total PHIT
+    from quick_pp.app.backend.services import database as db_service
+
+    with ws_service.get_db() as session:
+        from quick_pp.database import objects as db_objects
+
+        proj = db_objects.Project.load(session, project_id=pid)
+        df_vug = df.copy()
+        df_vug["PHI_VUG"] = 0.05
+        proj.update_data(df_vug)
+        proj.save()
+    db_service._merged_data_cache.clear()
+
+    r_tot = client.post(
+        f"{base}/permeability",
+        json={
+            "method": "timur",
+            "lithology_model": "carbonate",
+            "use_matrix_porosity": False,
+            "swirr_mode": "constant",
+            "swirr": 0.2,
+            "enforce_swb_floor": False,
+        },
+    )
+    r_mat = client.post(
+        f"{base}/permeability",
+        json={
+            "method": "timur",
+            "lithology_model": "carbonate",
+            "use_matrix_porosity": True,
+            "swirr_mode": "constant",
+            "swirr": 0.2,
+            "enforce_swb_floor": False,
+        },
+    )
+    assert r_tot.status_code == 200 and r_mat.status_code == 200
+    assert r_mat.json()["matrix_porosity_used"] is True
+    assert r_mat.json()["data"]["PERM"][5] < r_tot.json()["data"]["PERM"][5]

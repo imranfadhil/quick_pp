@@ -14,6 +14,7 @@ export interface PermSwirrInfo {
 	circularity_risk: boolean;
 	coverage_pct: number;
 	fallback_rows: number;
+	swb_floored_rows?: number;
 	min: number | null;
 	median: number | null;
 	max: number | null;
@@ -64,6 +65,8 @@ export function detectSwirrCurves(curves: Record<string, number[]>): string[] {
 	}
 	for (const [name, arr] of Object.entries(curves)) {
 		if (found.includes(name)) continue;
+		// Exclude auto-generated SWIRR_BUCKLES so Buckles output doesn't masquerade as an external SWIRR log
+		if (name.toUpperCase() === 'SWIRR_BUCKLES') continue;
 		if (
 			/^SWIRR/i.test(name) &&
 			Array.isArray(arr) &&
@@ -116,6 +119,7 @@ export function buildPermRequestPayload(options?: { save?: boolean }) {
 		tixier_c: pp.tixierC,
 		mb_fluid: pp.mbFluid,
 		mb_c: pp.mbC,
+		mbm_c: pp.mbmC,
 		swirr: pp.swirr,
 		swirr_mode: pp.swirrMode,
 		swirr_curve: pp.swirrMode === 'curve' ? resolvedSwirrCurve : null,
@@ -123,6 +127,11 @@ export function buildPermRequestPayload(options?: { save?: boolean }) {
 		swirr_fallback: pp.swirrFallback,
 		swirr_basis: pp.swirrBasis,
 		bvw_irr: pp.bvwIrr,
+		enforce_swb_floor: pp.enforceSwbFloor,
+		save_swirr_curve: pp.saveSwirrCurve,
+		use_matrix_porosity: pp.useMatrixPorosity,
+		perm_min: pp.clampPerm ? pp.permMin : null,
+		perm_max: pp.clampPerm ? pp.permMax : null,
 		use_thomas_stieber: useTs,
 		sat_basis: projectData.poroSatBasis,
 		depths: clean(curves['DEPT'] ?? curves['DEPTH']),

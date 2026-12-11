@@ -47,6 +47,8 @@
 		const swirrArr = activeSwirrCurveName ? curves[activeSwirrCurveName] : undefined;
 		return computePermBucklesAnalysis({
 			depths,
+			tvdss: curves['TVDSS'] ?? curves['TVD_SS'],
+			tvd: curves['TVD'],
 			visibleIndices: wellData.visibleIndices,
 			phit: curves['PHIT'],
 			phie: curves['PHIE'],
@@ -59,7 +61,8 @@
 			vcoal: curves['VCOAL'],
 			badhole,
 			zones: wellData.zonesColumn,
-			basis: basisPref
+			basis: basisPref,
+			swMax: workbench.saturationParams.swPayCutoff ?? 0.65
 		});
 	});
 
@@ -138,7 +141,7 @@
 			}
 			const nonSwirrNote =
 				pp.method === 'choo' || pp.method === 'kozeny_carman'
-					? ` (active model is ${pp.method.toUpperCase()}; switch to Timur/Coates/Tixier/Morris-Biggs to use Buckles Swirr)`
+					? ` (active model is ${pp.method.toUpperCase()}; switch to Timur/Coates/Tixier/Morris-Biggs/Mod. M-Biggs to use Buckles Swirr)`
 					: '';
 			applyStatus = `Applied ${label} BVW_irr = ${clamped.toFixed(4)} (${analysis.basisUsed}) → Perm${nonSwirrNote}`;
 		} catch (e: unknown) {
@@ -504,17 +507,21 @@
 	<div
 		class="mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-xs border px-2 py-1 text-[10px] {analysis.qcStatus === 'irreducible'
 			? 'border-emerald-200 bg-emerald-50/80 text-emerald-950'
-			: analysis.qcStatus === 'transition_or_multifacies'
-				? 'border-amber-200 bg-amber-50/90 text-amber-950'
-				: 'border-slate-200 bg-slate-50 text-slate-700'}"
+			: analysis.qcStatus === 'water_bearing'
+				? 'border-rose-200 bg-rose-50/90 text-rose-950'
+				: analysis.qcStatus === 'transition_or_multifacies'
+					? 'border-amber-200 bg-amber-50/90 text-amber-950'
+					: 'border-slate-200 bg-slate-50 text-slate-700'}"
 	>
 		<div class="min-w-0 flex-1">
 			<span class="font-bold">
 				{analysis.qcStatus === 'irreducible'
 					? '✓ '
-					: analysis.qcStatus === 'transition_or_multifacies'
-						? '⚠ '
-						: 'ℹ '}{analysis.qcLabel}:
+					: analysis.qcStatus === 'water_bearing'
+						? '✕ '
+						: analysis.qcStatus === 'transition_or_multifacies'
+							? '⚠ '
+							: 'ℹ '}{analysis.qcLabel}:
 			</span>
 			<span class="ml-1">{analysis.qcDetail}</span>
 		</div>
@@ -524,7 +531,7 @@
 				<span>Med: <strong>{fmtNum(analysis.medianBvw, 3)}</strong></span>
 				<span>IQR/Med: <strong>{fmtNum(analysis.iqrOverMedian, 2)}</strong></span>
 				{#if analysis.depthBvwCorr !== null}
-					<span>r(z): <strong>{analysis.depthBvwCorr >= 0 ? '+' : ''}{fmtNum(analysis.depthBvwCorr, 2)}</strong></span>
+					<span>r({analysis.depthAxisUsed}): <strong>{analysis.depthBvwCorr >= 0 ? '+' : ''}{fmtNum(analysis.depthBvwCorr, 2)}</strong></span>
 				{/if}
 			</div>
 		{/if}

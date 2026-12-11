@@ -272,12 +272,18 @@
 				tixier_c: pp.tixierC,
 				mb_fluid: pp.mbFluid,
 				mb_c: pp.mbC,
+				mbm_c: pp.mbmC,
 				swirr: pp.swirr,
 				swirr_mode: pp.swirrMode,
 				swirr_curve: pp.swirrMode === 'curve' ? (pp.swirrCurve || null) : null,
 				swirr_fallback: pp.swirrFallback,
 				swirr_basis: pp.swirrBasis,
 				bvw_irr: pp.bvwIrr,
+				enforce_swb_floor: pp.enforceSwbFloor,
+				save_swirr_curve: pp.saveSwirrCurve,
+				use_matrix_porosity: pp.useMatrixPorosity,
+				perm_min: pp.clampPerm ? pp.permMin : null,
+				perm_max: pp.clampPerm ? pp.permMax : null,
 				use_thomas_stieber: ts.enabled && ts.useInPerm
 			},
 			saturation: {
@@ -536,12 +542,19 @@
 						previewRequest?.lithology.model ?? workbench.lithoParams.model
 					)} · Porosity: {String(
 						previewRequest?.porosity.method ?? workbench.lithoParams.porosityMethod
-					)} · Permeability: {String(
-						previewRequest?.permeability.method ?? workbench.permParams.method
 					)} · Saturation: {String(
 						previewRequest?.saturation.method ?? workbench.saturationParams.method
+					)} · Permeability: {String(
+						previewRequest?.permeability.method ?? workbench.permParams.method
 					)}
 				</p>
+				{#if (previewRequest?.permeability.swirr_mode ?? workbench.permParams.swirrMode) === 'buckles' && ['timur', 'tixier', 'coates', 'morris_biggs', 'morris_biggs_modified'].includes(String(previewRequest?.permeability.method ?? workbench.permParams.method))}
+					<p class="mt-1 rounded bg-amber-50 px-2 py-1 text-[11px] text-amber-900">
+						Note: Buckles Swirr applies a single shared BVW_irr ({Number(
+							previewRequest?.permeability.bvw_irr ?? workbench.permParams.bvwIrr
+						).toFixed(3)} v/v) across all selected wells — appropriate for a consistent rock quality/zone. For heterogeneous multi-facies fields, run per zone or use Multi-Well Rock Typing + PERM_TRANS.
+					</p>
+				{/if}
 			</div>
 			<details class="mt-2 rounded border border-[var(--border-hairline)] p-2">
 				<summary class="cursor-pointer font-semibold">Full parameter snapshot</summary>

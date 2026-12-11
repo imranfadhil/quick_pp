@@ -1,8 +1,8 @@
 # Single-Well Empirical Permeability & DST $kh$ Calibration
 
-> **Workflow Steps:** [Single-Well Step 4](../single_well.md#sw-step-4-perm)  
+> **Workflow Steps:** [Single-Well Step 5](../single_well.md#sw-step-5-perm)  
 > **Code Modules:** `quick_pp.permeability`, `quick_pp.dst_calibration`  
-> **Key Curves:** `PERM`, `PERM_DST`, `SWIRR`, `PHIT`/`PHIE`, `VCLAY`, `VSILT`, `PHIT_SAND`, `VSH_LAM`, `VSH_DIS`, `CPERM`
+> **Key Curves:** `PERM`, `SWIRR_BUCKLES`, `PERM_DST`, `SWIRR`, `PHIT`/`PHIE`, `VCLAY`, `VSILT`, `PHI_VUG`, `PHIT_SAND`, `VSH_LAM`, `VSH_DIS`, `CPERM`
 
 ---
 
@@ -15,30 +15,34 @@
 | **Timur (1968)** (`timur`) | Project basis | $k = \dfrac{0.136\,(100\phi)^{4.4}}{(100\,S_{\text{wirr}})^2}$ | $\phi$, $S_{\text{wirr}}$ | Consolidated sandstones at irreducible water saturation | Sensitive to $S_{\text{wirr}}$ basis & accuracy |
 | **Tixier (1949)** (`tixier`) | Project basis | $k = \left(\dfrac{250\,\phi^3}{S_{\text{wirr}}}\right)^2$ | $\phi$, $S_{\text{wirr}}$ | Classic oil-bearing sandstones | Very steep $\phi^6$ sensitivity |
 | **Coates-Dumanoir (1974)** (`coates`) | Project basis | $k = \left(\dfrac{100\,\phi^2}{a}\cdot\dfrac{1 - S_{\text{wirr}}}{S_{\text{wirr}}}\right)^2$ | $\phi$, $S_{\text{wirr}}$, $a$ | Free-fluid / NMR-analogous clastics | Diverges as $S_{\text{wirr}} \to 0$ |
-| **Morris-Biggs (1967)** (`morris_biggs`) | Project basis | $k = \left(\dfrac{C\,\phi^3}{S_{\text{wirr}}}\right)^2$ | $\phi$, $S_{\text{wirr}}$, fluid mode (`oil` $C=250$, `gas` $C=79$, `auto` via `GAS_FLAG`, or `custom`) | Oil vs. gas sandstones where fluid-type constant matters | `auto` requires Step 5 `GAS_FLAG` |
+| **Morris-Biggs (1967)** (`morris_biggs`) | Project basis | $k = \left(\dfrac{C\,\phi^3}{S_{\text{wirr}}}\right)^2$ | $\phi$, $S_{\text{wirr}}$, fluid mode (`oil` $C=250$, `gas` $C=79$, `auto` via Step 4 `GAS_FLAG`, or `custom`) | Oil vs. gas sandstones where fluid-type constant matters | `auto` requires Step 4 `GAS_FLAG`/`FLUID_TYPE` |
+| **Mod. Morris-Biggs (1967)** (`morris_biggs_modified`) | **`PHIT` + `PHIE`** *(bound-water explicit)* | $k = \left(C\,\phi_e^2 \cdot \dfrac{\max(\phi_t - V_{bwi}, 0)}{V_{bwi}}\right)^2$ | `PHIT`, `PHIE`, $V_{bwi} = \text{CBW} + \phi_e S_{\text{wirr},e}$ | Shaly sandstones where clay-bound and capillary-bound water must be tracked jointly | Uses explicit total & effective porosity pair |
 
-### Thomas-Stieber Thin-Bed Integration & Coal Clamping
+### Thomas-Stieber Thin-Bed, Carbonate Vug Guard & Physical Clamping
 
 - When `use_thomas_stieber=True` and `PHIT_SAND`/`VSH_LAM`/`VSH_DIS` exist, the clean sand-lamina permeability $k_{\text{sand}}(\phi_{t,\text{sand}}, V_{\text{sh,dis}})$ is computed first and scaled by net sand fraction: $k_h = (1 - V_{\text{sh,lam}})\,k_{\text{sand}}$.
-- Flagged coal seams (`COAL_FLAG` or `VCOAL >= 0.5`) and non-porous intervals ($\phi \le 0$) are clamped to $0.001\,\text{mD}$.
+- For carbonates (`lithology_model='carbonate'`) with separate-vug porosity `PHI_VUG`, `use_matrix_porosity=True` evaluates empirical models on matrix porosity $\max(\phi - \phi_{\text{vug}}, 0)$ so non-touching vugs do not inflate matrix permeability.
+- Configurable physical bounds (`perm_min`, `perm_max`, default $10^{-4}\text{–}10^{5}\,\text{mD}$) prevent high-porosity power-law blow-ups or near-zero values from distorting geometric averages. Flagged coal seams (`COAL_FLAG` or `VCOAL >= 0.5`) and non-porous intervals ($\phi \le 0$) are clamped to $0.001\,\text{mD}$.
 
 ---
 
 ## $S_{\text{wirr}}$ Sources, Basis Conversion & Core Calibration {#method-perm-swirr-sources}
 
-Timur, Tixier, Coates, and Morris-Biggs accept three `Swirr` input modes:
+Timur, Tixier, Coates, Morris-Biggs, and Modified Morris-Biggs accept three `Swirr` input modes (with **`buckles`** as the primary single-well default):
 
 | `Swirr` Source | Mechanism | Basis & Fallback Handling |
 | :--- | :--- | :--- |
-| **`constant`** | Single scalar $S_{\text{wirr}}$ (with one-click presets from Multi-Well SCAL global or per-RT models) | Applied uniformly across evaluated depths |
-| **`curve`** | Continuous `SWIRR` / `SWI` curve | `swirrBasis` (`auto` / `total` / `effective`) triggers Juhasz / Dual-Water basis conversion (`convert_swirr_basis`) when curve basis mismatches the project basis; null gaps follow `constant` or `null` fallback |
-| **`buckles`** | $S_{\text{wirr}}(z) = \operatorname{clip}(\text{BVW}_{\text{irr}} / \phi(z))$ | Includes a 1-click $P_{15}$ lower-envelope $\text{BVW}_{\text{irr}}$ estimator from clean pay intervals |
+| **`buckles`** *(primary default)* | $S_{\text{wirr}}(z) = \operatorname{clip}(\text{BVW}_{\text{irr}} / \phi(z))$ | Evaluates on `PHIE` when `swirr_basis='effective'` and converts to `total` via `convert_swirr_basis` (`Swirr_t = SWB + (1 - SWB)·Swirr_e`); includes inline irreducibility/transition/wet-well QC (vs. `TVDSS`/`TVD`) and 1-click $P_{15}$ lower-envelope estimator from clean pay (`Sw <= swPayCutoff`). Optionally emits `SWIRR_BUCKLES` (never overwriting measured/SCAL `SWIRR`) to feed Bulk Volumes free-water QC. |
+| **`curve`** *(preferred when independent)* | Continuous `SWIRR` / `SWI` curve (NMR or core-calibrated SCAL from `PERM_TRANS`) | `swirrBasis` (`auto` / `total` / `effective`) triggers Juhasz / Dual-Water basis conversion (`convert_swirr_basis`) when curve basis mismatches the project basis; circularity guard flags `PERM`-driven `SWIRR`; null gaps follow `constant` or `null` fallback. |
+| **`constant`** *(fallback)* | Single scalar $S_{\text{wirr}}$ (with one-click presets from Multi-Well SCAL global or per-RT models) | Useful for water-bearing wells without hydrocarbon pay or quick scouting. |
+
+- **Clay-bound water floor (`enforce_swb_floor=True`):** In `total`-porosity basis, enforces $S_{\text{wirr},t} \ge S_{wb} = 1 - \phi_e/\phi_t$ so shaly/clay-rich beds cannot receive artificially low $S_{\text{wirr}}$ and inflated permeability.
 
 ### Constrained Core Calibration (`calibrate_empirical_permeability`)
 
 - Fits in $\log_{10}(\text{mD})$ space using bounded linear least squares (`scipy.optimize.lsq_linear`).
 - When Thomas-Stieber is enabled, strips $(1 - V_{\text{sh,lam}})$ before fitting $k_{\text{sand}}$ against `CPERM`.
-- `fit_exponents=False` calibrates the prefactor only; `fit_exponents=True` fits bounded exponents (requires $n \ge 3$ matched plugs for Choo, $n \ge 5$ with porosity spread for Timur/Coates). Coal and bad-hole plugs are excluded.
+- `fit_exponents=False` calibrates the prefactor only; `fit_exponents=True` fits bounded exponents (requires $n \ge 3$ matched plugs for Choo, $n \ge 5$ with independent porosity and $S_{\text{wirr}}$ spread for Timur/Coates). When $\log\phi$ and $\log S_{\text{wirr}}$ are collinear ($|r| \ge 0.95$, e.g., Buckles mode), holds $c$ fixed and calibrates prefactor and porosity exponent only to avoid rank deficiency. Coal and bad-hole plugs are excluded, and `InspectorPerm` reminds users if overburden/Klinkenberg core corrections have not yet been applied in `LAB: Core & Pc Prep`.
 
 ---
 

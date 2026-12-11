@@ -105,7 +105,7 @@ export const FAMILIES: readonly FamilyDefinition[] = [
 		id: 'saturation-diagnostics',
 		label: 'Saturation Diagnostics',
 		scope: 'single-well',
-		group: 'Step 5 · Saturation',
+		group: 'Step 4 · Saturation',
 		views: ['pickett', 'bqv', 'water-leg-m', 'fluid-typing', 'bulk-vol-qc']
 	},
 	{

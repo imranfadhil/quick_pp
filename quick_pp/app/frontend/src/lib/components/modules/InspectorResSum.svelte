@@ -62,7 +62,7 @@
 	);
 	type ResSumUncMetric = 'hcpv' | 'net' | 'ntg' | 'phit' | 'swt' | 'bvhc';
 
-	// Active petrophysical centers pulled live from Step 3 (Lithology/Porosity) & Step 5 (Saturation)
+	// Active petrophysical centers pulled live from Step 3 (Lithology/Porosity) & Step 4 (Saturation)
 	let uncSeedSummary = $derived.by(() => {
 		const lp = workbench.lithoParams;
 		const sp = workbench.saturationParams;
@@ -1034,7 +1034,7 @@
 
 			{#if !rp.includeUncertainty}
 				<p class="mt-1 text-[10px] leading-snug text-[var(--text-muted)]">
-					Propagates Step 3 &amp; Step 5 parameter uncertainty (Rw, m, n, ρma, ρsh) through this
+					Propagates Step 3 &amp; Step 4 parameter uncertainty (Rw, m, n, ρma, ρsh) through this
 					well's logs &amp; cutoffs to estimate P90/P50/P10 <strong>HCPV thickness</strong>,
 					Net Pay, and NTG. For Area/GRV-based STOIIP, use <strong>Multi-Well Field → Volumetrics</strong>.
 				</p>

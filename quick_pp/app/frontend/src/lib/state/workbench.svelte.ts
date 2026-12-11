@@ -559,7 +559,14 @@ export interface EnvCorrectionParams {
 }
 
 export interface PermModelParams {
-	method: 'choo' | 'timur' | 'tixier' | 'coates' | 'morris_biggs' | 'kozeny_carman';
+	method:
+		| 'choo'
+		| 'timur'
+		| 'tixier'
+		| 'coates'
+		| 'morris_biggs'
+		| 'morris_biggs_modified'
+		| 'kozeny_carman';
 	m: number;
 	A: number;
 	B: number;
@@ -577,12 +584,19 @@ export interface PermModelParams {
 	tixierC: number;
 	mbFluid: 'oil' | 'gas' | 'auto' | 'custom';
 	mbC: number;
+	mbmC: number;
 	swirr: number;
 	swirrMode: 'constant' | 'curve' | 'buckles';
 	swirrCurve: string;
 	swirrFallback: 'constant' | 'null';
 	swirrBasis: 'auto' | 'total' | 'effective';
 	bvwIrr: number;
+	enforceSwbFloor: boolean;
+	saveSwirrCurve: boolean;
+	useMatrixPorosity: boolean;
+	clampPerm: boolean;
+	permMin: number;
+	permMax: number;
 }
 
 export interface TocModelParams {
@@ -616,11 +630,11 @@ export interface ResSumParams {
 	includeUncertainty: boolean;
 	nSamples: number;
 	uncMetric: 'hcpv' | 'net' | 'ntg' | 'phit' | 'swt' | 'bvhc';
-	/** Relative ±% uncertainty around Step 5 Rw (or salinity-derived Rw(z)). */
+	/** Relative ±% uncertainty around Step 4 Rw (or salinity-derived Rw(z)). */
 	uncRwRelPct: number;
-	/** ± half-range uncertainty around Step 5 cementation exponent m. */
+	/** ± half-range uncertainty around Step 4 cementation exponent m. */
 	uncMHalf: number;
-	/** ± half-range uncertainty around Step 5 saturation exponent n. */
+	/** ± half-range uncertainty around Step 4 saturation exponent n. */
 	uncNHalf: number;
 	/** ± half-range uncertainty [g/cc] around Step 3 matrix density rho_ma. */
 	uncRhoMaHalf: number;
@@ -1746,12 +1760,19 @@ class WorkbenchState {
 		tixierC: 250.0,
 		mbFluid: 'oil',
 		mbC: 250.0,
+		mbmC: 100.0,
 		swirr: 0.2,
-		swirrMode: 'constant',
+		swirrMode: 'buckles',
 		swirrCurve: '',
 		swirrFallback: 'constant',
 		swirrBasis: 'auto',
-		bvwIrr: 0.04
+		bvwIrr: 0.04,
+		enforceSwbFloor: true,
+		saveSwirrCurve: true,
+		useMatrixPorosity: false,
+		clampPerm: true,
+		permMin: 0.0001,
+		permMax: 100000
 	});
 
 	tocParams = $state<TocModelParams>({
