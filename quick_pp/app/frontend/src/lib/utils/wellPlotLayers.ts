@@ -2,12 +2,14 @@ export type WellPlotLayerId =
 	| 'dualDepth'
 	| 'fptTrack'
 	| 'mudGasTrack'
+	| 'bulkVolTrack'
 	| 'sp'
 	| 'spectralGr'
 	| 'dtc'
 	| 'fluidInPore'
 	| 'toc'
 	| 'mobility'
+	| 'sxo'
 	| 'envCorr'
 	| 'hcCorr'
 	| 'enhancedLogs'
@@ -99,6 +101,16 @@ export const WELL_PLOT_LAYERS: readonly WellPlotLayerDef[] = [
 		description: 'Show or hide Mud Gas (Haworth 1985) fluid-type track beside Saturation',
 		accent: 'orange'
 	},
+	{
+		id: 'bulkVolTrack',
+		label: 'Bulk Volumes',
+		shortLabel: 'Bulk Vol',
+		category: 'tracks',
+		trackHint: 'Last Track',
+		description:
+			'Show or hide Bulk Volumes track (Bound Water, Effective Water, Residual & Movable HC; collapses to Total HC in OBM)',
+		accent: 'emerald'
+	},
 
 	// Curve Overlays
 	{
@@ -156,6 +168,15 @@ export const WELL_PLOT_LAYERS: readonly WellPlotLayerDef[] = [
 		trackHint: 'Track 6',
 		description: 'Show or hide formation pressure test mobility on Track 6',
 		accent: 'pink'
+	},
+	{
+		id: 'sxo',
+		label: 'Flushed Sxo',
+		shortLabel: 'Sxo',
+		category: 'curves',
+		trackHint: 'Track 8',
+		description: 'Show or hide flushed-zone water saturation (SXOT/SXOE) overlay on Track 8',
+		accent: 'violet'
 	},
 
 	// Corrections & Processing
@@ -237,12 +258,14 @@ export const DEFAULT_LAYER_VALUES: Record<WellPlotLayerId, boolean> = {
 	dualDepth: true,
 	fptTrack: true,
 	mudGasTrack: true,
+	bulkVolTrack: true,
 	sp: true,
 	spectralGr: true,
 	dtc: true,
 	fluidInPore: true,
 	toc: true,
 	mobility: true,
+	sxo: true,
 	envCorr: true,
 	hcCorr: true,
 	enhancedLogs: true,
@@ -261,12 +284,14 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			dualDepth: true,
 			fptTrack: false,
 			mudGasTrack: false,
+			bulkVolTrack: true,
 			sp: true,
 			spectralGr: false,
 			dtc: true,
 			fluidInPore: true,
 			toc: false,
 			mobility: false,
+			sxo: false,
 			envCorr: false,
 			hcCorr: false,
 			enhancedLogs: false,
@@ -284,12 +309,14 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			dualDepth: true,
 			fptTrack: false,
 			mudGasTrack: false,
+			bulkVolTrack: false,
 			sp: true,
 			spectralGr: true,
 			dtc: true,
 			fluidInPore: false,
 			toc: false,
 			mobility: false,
+			sxo: false,
 			envCorr: true,
 			hcCorr: true,
 			enhancedLogs: true,
@@ -307,12 +334,14 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			dualDepth: true,
 			fptTrack: true,
 			mudGasTrack: true,
+			bulkVolTrack: true,
 			sp: false,
 			spectralGr: false,
 			dtc: false,
 			fluidInPore: true,
 			toc: false,
 			mobility: true,
+			sxo: false,
 			envCorr: false,
 			hcCorr: false,
 			enhancedLogs: false,
@@ -330,12 +359,14 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			dualDepth: true,
 			fptTrack: false,
 			mudGasTrack: false,
+			bulkVolTrack: true,
 			sp: false,
 			spectralGr: false,
 			dtc: false,
 			fluidInPore: true,
 			toc: false,
 			mobility: false,
+			sxo: false,
 			envCorr: false,
 			hcCorr: false,
 			enhancedLogs: false,
@@ -352,26 +383,26 @@ const SINGLE_WELL_CONTEXT_LAYERS: Record<string, WellPlotLayerId[]> = {
 	qaqc: ['envCorr', 'enhancedLogs', 'sp', 'spectralGr', 'dtc'],
 	'litho-poro': ['hcCorr', 'fluidInPore', 'tsOverlay', 'dtc', 'sp'],
 	perm: ['mobility', 'logBlocking', 'fptTrack', 'fluidInPore'],
-	saturation: ['contacts', 'mudGasTrack', 'fptContacts', 'fluidInPore', 'logBlocking'],
-	ressum: ['logBlocking', 'contacts', 'tsOverlay', 'fluidInPore'],
-	scal: ['fluidInPore', 'contacts', 'mobility'],
+	saturation: ['contacts', 'bulkVolTrack', 'sxo', 'mudGasTrack', 'fptContacts', 'fluidInPore', 'logBlocking'],
+	ressum: ['logBlocking', 'contacts', 'bulkVolTrack', 'tsOverlay', 'fluidInPore'],
+	scal: ['bulkVolTrack', 'fluidInPore', 'contacts', 'mobility'],
 	toc: ['toc', 'spectralGr', 'dtc', 'envCorr'],
-	report: ['contacts', 'logBlocking', 'fluidInPore', 'dualDepth']
+	report: ['contacts', 'bulkVolTrack', 'logBlocking', 'fluidInPore', 'dualDepth']
 };
 
 const MULTI_WELL_CONTEXT_LAYERS: Record<string, WellPlotLayerId[]> = {
 	inventory: ['dualDepth', 'contacts', 'fptTrack'],
-	'batch-evaluation': ['hcCorr', 'envCorr', 'fluidInPore', 'contacts'],
+	'batch-evaluation': ['hcCorr', 'envCorr', 'bulkVolTrack', 'fluidInPore', 'contacts'],
 	qaqc: ['envCorr', 'enhancedLogs', 'sp', 'dtc'],
 	'rock-typing': ['fluidInPore', 'dtc', 'mobility'],
 	'perm-transform': ['mobility', 'logBlocking', 'fptTrack'],
-	'swirr-corr': ['contacts', 'fluidInPore', 'mudGasTrack'],
-	shf: ['contacts', 'fptContacts', 'fptTrack', 'fluidInPore'],
+	'swirr-corr': ['contacts', 'bulkVolTrack', 'fluidInPore', 'mudGasTrack'],
+	shf: ['contacts', 'bulkVolTrack', 'fptContacts', 'fptTrack', 'fluidInPore'],
 	'rt-classifier': ['fluidInPore', 'dtc', 'contacts'],
 	'ml-training': ['logBlocking', 'dtc', 'envCorr'],
 	fpt: ['fptTrack', 'fptContacts', 'mobility', 'contacts'],
-	volumetrics: ['logBlocking', 'contacts', 'fluidInPore'],
-	report: ['contacts', 'logBlocking', 'fluidInPore', 'dualDepth']
+	volumetrics: ['logBlocking', 'bulkVolTrack', 'contacts', 'fluidInPore'],
+	report: ['contacts', 'bulkVolTrack', 'logBlocking', 'fluidInPore', 'dualDepth']
 };
 
 export function getContextLayerIds(

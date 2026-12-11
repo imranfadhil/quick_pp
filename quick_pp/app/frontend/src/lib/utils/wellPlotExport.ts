@@ -65,8 +65,14 @@ export function computeStaticSize(input: {
 	fitPlotHeightPx: number;
 	dpi: number;
 	headerHeightPx: number;
+	/** Optional CSS width override (defaults to STATIC_EXPORT_WIDTH). */
+	cssWidth?: number;
 }): StaticSize {
 	const { spanM, scaleDenominator, fitPlotHeightPx, dpi, headerHeightPx } = input;
+	const cssWidth =
+		input.cssWidth && Number.isFinite(input.cssWidth) && input.cssWidth > 0
+			? Math.round(input.cssWidth)
+			: STATIC_EXPORT_WIDTH;
 	const plotAreaH =
 		scaleDenominator && scaleDenominator > 0
 			? ((spanM * 1000) / scaleDenominator) * CSS_PX_PER_MM
@@ -74,7 +80,7 @@ export function computeStaticSize(input: {
 	const plotCssHeight = Math.max(50, plotAreaH + PLOT_MARGIN.t + PLOT_MARGIN.b);
 	const totalCssHeight = plotCssHeight + headerHeightPx;
 	const pixelRatio = dpi / CSS_DPI;
-	const outWidth = Math.round(STATIC_EXPORT_WIDTH * pixelRatio);
+	const outWidth = Math.round(cssWidth * pixelRatio);
 	const outHeight = Math.round(totalCssHeight * pixelRatio);
 	let ok = true;
 	let reason: string | undefined;
@@ -87,7 +93,7 @@ export function computeStaticSize(input: {
 		ok = false;
 		reason = `Image would be ${outWidth} × ${Number.isFinite(outHeight) ? outHeight : '?'} px, which exceeds what the browser can render. Use a smaller depth range, a smaller scale (larger ratio), or a lower DPI.`;
 	}
-	return { cssWidth: STATIC_EXPORT_WIDTH, plotCssHeight, totalCssHeight, pixelRatio, outWidth, outHeight, ok, reason };
+	return { cssWidth, plotCssHeight, totalCssHeight, pixelRatio, outWidth, outHeight, ok, reason };
 }
 
 // ---------------------------------------------------------------------------------------------

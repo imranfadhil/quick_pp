@@ -88,19 +88,128 @@ export interface ActiveTrackLayout {
 	drt: TrackLayoutEntry;
 	sat: TrackLayoutEntry;
 	mudGas: TrackLayoutEntry | null;
+	bulkVol: TrackLayoutEntry | null;
 }
 
-export function getTrackLayout(showFpt: boolean, showMudGas = false): ActiveTrackLayout {
-	if (showFpt && showMudGas) {
-		return { ...TRACK_LAYOUT_WITH_FPT_AND_MUD_GAS };
+const DYNAMIC_TRACK_WEIGHTS = {
+	gr: 12.6,
+	res: 12.6,
+	porLogs: 12.6,
+	litho: 12.2,
+	porosity: 11.2,
+	perm: 12.4,
+	fpt: 12.2,
+	drt: 5.2,
+	sat: 11.4,
+	mudGas: 6.8,
+	bulkVol: 12.2
+} as const;
+
+const TRACK_MIN_WIDTH_PX = {
+	gr: 108,
+	res: 108,
+	porLogs: 114,
+	litho: 110,
+	porosity: 102,
+	perm: 108,
+	fpt: 114,
+	drt: 56,
+	sat: 110,
+	mudGas: 76,
+	bulkVol: 114
+} as const;
+
+type AllTrackKey = keyof typeof DYNAMIC_TRACK_WEIGHTS;
+
+function buildDynamicTrackLayout(activeKeys: readonly AllTrackKey[]): ActiveTrackLayout {
+	const count = activeKeys.length;
+	const gap = count >= 11 ? 0.6 : count >= 10 ? 0.7 : count >= 9 ? 0.8 : 1.0;
+	const usable = 100 - gap * (count - 1);
+	const totalWeight = activeKeys.reduce((sum, key) => sum + DYNAMIC_TRACK_WEIGHTS[key], 0);
+
+	const entries: Partial<Record<AllTrackKey, TrackLayoutEntry>> = {};
+	let cursor = 0;
+	for (let i = 0; i < count; i++) {
+		const key = activeKeys[i];
+		const isLast = i === count - 1;
+		const left = Number(cursor.toFixed(4));
+		const width = isLast
+			? Number((100 - left).toFixed(4))
+			: Number(((DYNAMIC_TRACK_WEIGHTS[key] / totalWeight) * usable).toFixed(4));
+		const domStart = Number((left / 100).toFixed(6));
+		const domEnd = isLast ? 1 : Number(((left + width) / 100).toFixed(6));
+		entries[key] = { left, width, domain: [domStart, domEnd] };
+		cursor = left + width + gap;
 	}
-	if (showMudGas) {
-		return { ...TRACK_LAYOUT_WITH_MUD_GAS, fpt: null };
+
+	return {
+		gr: entries.gr!,
+		res: entries.res!,
+		porLogs: entries.porLogs!,
+		litho: entries.litho!,
+		porosity: entries.porosity!,
+		perm: entries.perm!,
+		fpt: entries.fpt ?? null,
+		drt: entries.drt!,
+		sat: entries.sat!,
+		mudGas: entries.mudGas ?? null,
+		bulkVol: entries.bulkVol ?? null
+	};
+}
+
+export function getTrackLayout(
+	showFpt: boolean,
+	showMudGas = false,
+	showBulkVol = false
+): ActiveTrackLayout {
+	if (!showBulkVol) {
+		if (showFpt && showMudGas) {
+			return { ...TRACK_LAYOUT_WITH_FPT_AND_MUD_GAS, bulkVol: null };
+		}
+		if (showMudGas) {
+			return { ...TRACK_LAYOUT_WITH_MUD_GAS, fpt: null, bulkVol: null };
+		}
+		if (showFpt) {
+			return { ...TRACK_LAYOUT_WITH_FPT, mudGas: null, bulkVol: null };
+		}
+		return { ...TRACK_LAYOUT, fpt: null, mudGas: null, bulkVol: null };
 	}
-	if (showFpt) {
-		return { ...TRACK_LAYOUT_WITH_FPT, mudGas: null };
-	}
-	return { ...TRACK_LAYOUT, fpt: null, mudGas: null };
+
+	const active: AllTrackKey[] = ['gr', 'res', 'porLogs', 'litho', 'porosity', 'perm'];
+	if (showFpt) active.push('fpt');
+	active.push('drt', 'sat');
+	if (showMudGas) active.push('mudGas');
+	active.push('bulkVol');
+	return buildDynamicTrackLayout(active);
+}
+
+/**
+ * Comfortable minimum pixel width for the active track area so headers and curves
+ * remain legible without clipping when 9-11 tracks are enabled on narrow panes.
+ */
+export function computeMinTracksWidthPx(layout: ActiveTrackLayout): number {
+	let sum =
+		TRACK_MIN_WIDTH_PX.gr +
+		TRACK_MIN_WIDTH_PX.res +
+		TRACK_MIN_WIDTH_PX.porLogs +
+		TRACK_MIN_WIDTH_PX.litho +
+		TRACK_MIN_WIDTH_PX.porosity +
+		TRACK_MIN_WIDTH_PX.perm +
+		TRACK_MIN_WIDTH_PX.drt +
+		TRACK_MIN_WIDTH_PX.sat;
+	if (layout.fpt) sum += TRACK_MIN_WIDTH_PX.fpt;
+	if (layout.mudGas) sum += TRACK_MIN_WIDTH_PX.mudGas;
+	if (layout.bulkVol) sum += TRACK_MIN_WIDTH_PX.bulkVol;
+	return sum;
+}
+
+/** Recommended static PNG export width (CSS px) scaling gently when optional tracks are active. */
+export function computeRecommendedExportWidth(layout: ActiveTrackLayout, baseWidth = 1280): number {
+	let extraTracks = 0;
+	if (layout.fpt) extraTracks += 1;
+	if (layout.mudGas) extraTracks += 0.6;
+	if (layout.bulkVol) extraTracks += 1;
+	return Math.round(baseWidth + extraTracks * 140);
 }
 
 /**

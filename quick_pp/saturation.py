@@ -5349,3 +5349,335 @@ def fit_swirr_correlation(
         "rmse": round(float(rmse), 4),
         "count": n,
     }
+
+
+SXO_TIER_OBM = 0
+SXO_TIER_RXO = 1
+SXO_TIER_POUPON = 2
+
+
+def estimate_flushed_zone_saturation(
+    swt,
+    phit,
+    phie,
+    method: str = "archie",
+    rxo=None,
+    rmf=None,
+    a: float = 1.0,
+    m=2.0,
+    m_phie=None,
+    m_star=None,
+    n: float = 2.0,
+    vshale=None,
+    vclay=None,
+    phit_shale=None,
+    rsh: float = 2.0,
+    qv=None,
+    qv_method: str = "cec",
+    temp_c=None,
+    swb: float = 0.2,
+    rwb: float = 0.1,
+    flush_exponent: float = 0.2,
+    badhole_flag=None,
+    is_obm=None,
+    coal_or_zero_phi=None,
+) -> Dict[str, np.ndarray]:
+    """Estimate model-consistent flushed-zone water saturation (SXOT / SXOE).
+
+    Evaluates the flushed zone using the exact same resistivity saturation model and
+    porosity/cementation parameters as formation water saturation (SWT / SWE), with
+    physically guarded degradation per depth sample:
+
+    * Tier 1 (`SXO_TIER_RXO = 1`): Measured shallow resistivity (`rxo`) and downhole
+      mud-filtrate resistivity (`rmf`) in WBM good-hole intervals.
+    * Tier 2 (`SXO_TIER_POUPON = 2`): Empirical Poupon fallback (`SXOE = SWE ** c`,
+      mapped back to total basis via `swt_from_swe`) when `rxo` or `rmf` is missing
+      or inside badhole washouts where micro-resistivity pads lose wall contact.
+    * Tier 0 (`SXO_TIER_OBM = 0`): OBM/SBM intervals. Oil-based mud filtrate miscibly
+      displaces mobile hydrocarbons so `rxo` cannot partition residual vs. movable
+      hydrocarbons; `SXOT` and `SXOE` are returned as NaN so downstream bulk volumes
+      collapse to Total Hydrocarbon (`BVHC`).
+
+    Every valid WBM sample satisfies ``SWT <= SXOT <= 1.0`` and ``SWE <= SXOE <= 1.0``,
+    preserving HCPV basis invariance ``PHIT * (1 - SXOT) == PHIE * (1 - SXOE)``.
+    """
+    swt_a = np.asarray(swt, dtype=float).ravel()
+    n_samples = swt_a.size
+    if n_samples == 0:
+        empty_f = np.array([], dtype=float)
+        return {
+            "SXOT": empty_f,
+            "SXOE": empty_f,
+            "SXO_TIER": np.array([], dtype=int),
+        }
+
+    def _to_1d(val, default=np.nan):
+        if val is None:
+            return np.full(n_samples, default, dtype=float)
+        arr = np.asarray(val, dtype=float).ravel()
+        if arr.size == 1:
+            return np.full(n_samples, float(arr[0]), dtype=float)
+        return arr
+
+    def _to_bool(val):
+        if val is None:
+            return np.zeros(n_samples, dtype=bool)
+        arr = np.asarray(val, dtype=bool).ravel()
+        if arr.size == 1:
+            return np.full(n_samples, bool(arr[0]), dtype=bool)
+        return arr
+
+    phit_a = _to_1d(phit)
+    phie_a = _to_1d(phie)
+    phie_eff = np.where(
+        np.isfinite(phie_a),
+        np.minimum(np.maximum(phie_a, 0.0), np.maximum(phit_a, 0.0)),
+        phit_a,
+    )
+    swe_a = swe_from_swt(swt_a, phit_a, phie_eff)
+
+    rxo_a = _to_1d(rxo)
+    rmf_a = _to_1d(rmf)
+    m_a = _to_1d(m, 2.0)
+    m_phie_a = _to_1d(m_phie, np.nan)
+    m_phie_a = np.where(np.isfinite(m_phie_a), m_phie_a, m_a)
+    m_star_a = _to_1d(m_star, np.nan)
+    m_star_a = np.where(np.isfinite(m_star_a), m_star_a, m_a)
+    vsh_a = _to_1d(vshale, 0.0)
+    vcl_a = _to_1d(vclay, np.nan)
+    vcl_a = np.where(np.isfinite(vcl_a), vcl_a, vsh_a)
+    phit_sh_a = _to_1d(phit_shale, 0.15)
+    qv_a = _to_1d(qv)
+    temp_a = _to_1d(temp_c, 75.0)
+    badhole_a = _to_bool(badhole_flag)
+    obm_a = _to_bool(is_obm)
+    zero_a = _to_bool(coal_or_zero_phi)
+
+    valid_base = np.isfinite(swt_a) & np.isfinite(phit_a)
+    swt_c = np.clip(swt_a, 0.0, 1.0)
+    swe_c = np.clip(swe_a, 0.0, 1.0)
+    c_exp = float(np.clip(flush_exponent, 0.05, 0.50))
+
+    # Tier 2 Poupon baseline on effective porosity (clay-bound water is immobile)
+    sxoe_t2 = np.where(
+        valid_base & (phie_eff > 1e-6),
+        np.clip(np.power(swe_c, c_exp), swe_c, 1.0),
+        np.where(valid_base, 1.0, np.nan),
+    )
+    sxot_t2 = swt_from_swe(sxoe_t2, phit_a, phie_eff)
+    sxot_t2 = np.where(valid_base, np.clip(sxot_t2, swt_c, 1.0), np.nan)
+
+    # Tier 1: Measured Rxo + downhole Rmf in WBM good hole
+    tier1_mask = (
+        valid_base
+        & (~obm_a)
+        & (~badhole_a)
+        & (~zero_a)
+        & (phit_a > 1e-6)
+        & np.isfinite(rxo_a)
+        & (rxo_a > 0.0)
+        & np.isfinite(rmf_a)
+        & (rmf_a > 0.0)
+    )
+
+    sxot_t1 = np.full(n_samples, np.nan, dtype=float)
+    m_key = str(method or "archie").strip().lower()
+    a_eff = max(float(a), 1e-4)
+    n_eff = max(float(n), 0.1)
+    rsh_eff = max(float(rsh), 1e-4)
+
+    if np.any(tier1_mask):
+        idx = tier1_mask
+        if m_key == "waxman_smits":
+            ws_idx = idx & np.isfinite(qv_a) & np.isfinite(vcl_a)
+            if str(qv_method or "cec").lower() == "qvn":
+                ws_idx = ws_idx & np.isfinite(phit_sh_a) & (phit_sh_a > 0.0)
+                if np.any(ws_idx):
+                    res = normalized_waxman_smits_saturation(
+                        rxo_a[ws_idx],
+                        rmf_a[ws_idx],
+                        phit_a[ws_idx],
+                        vshale=vcl_a[ws_idx],
+                        phit_shale=phit_sh_a[ws_idx],
+                        rt_shale=rsh_eff,
+                        a=a_eff,
+                        m=m_star_a[ws_idx],
+                        n=n_eff,
+                    )
+                    sxot_t1[ws_idx] = np.asarray(res, dtype=float).ravel()
+            else:
+                if np.any(ws_idx):
+                    b_mf = np.asarray(
+                        estimate_b_waxman_smits(temp_a[ws_idx], rmf_a[ws_idx]),
+                        dtype=float,
+                    ).ravel()
+                    res = waxman_smits_saturation(
+                        rxo_a[ws_idx] / a_eff,
+                        rmf_a[ws_idx],
+                        phit_a[ws_idx],
+                        Qv=qv_a[ws_idx],
+                        B=b_mf,
+                        m=m_star_a[ws_idx],
+                        n=n_eff,
+                    )
+                    sxot_t1[ws_idx] = np.asarray(res, dtype=float).ravel()
+        elif m_key == "simandoux":
+            eff_idx = idx & (phie_eff > 1e-6) & np.isfinite(vsh_a)
+            if np.any(eff_idx):
+                sxoe_raw = simandoux_saturation(
+                    rxo_a[eff_idx],
+                    rmf_a[eff_idx],
+                    phie_eff[eff_idx],
+                    np.clip(vsh_a[eff_idx], 0.0, 1.0),
+                    rsh_eff,
+                    a_eff,
+                    m_phie_a[eff_idx],
+                )
+                sxoe_raw = np.clip(np.asarray(sxoe_raw, dtype=float).ravel(), 0.0, 1.0)
+                sxot_t1[eff_idx] = swt_from_swe(
+                    sxoe_raw, phit_a[eff_idx], phie_eff[eff_idx]
+                )
+            sxot_t1[idx & (phie_eff <= 1e-6)] = 1.0
+        elif m_key == "indonesian":
+            eff_idx = idx & (phie_eff > 1e-6) & np.isfinite(vsh_a)
+            if np.any(eff_idx):
+                sxoe_raw = indonesian_saturation(
+                    rxo_a[eff_idx],
+                    rmf_a[eff_idx],
+                    phie_eff[eff_idx],
+                    np.clip(vsh_a[eff_idx], 0.0, 1.0),
+                    np.full(int(np.sum(eff_idx)), rsh_eff, dtype=float),
+                    a_eff,
+                    m_phie_a[eff_idx],
+                    n_eff,
+                )
+                sxoe_raw = np.clip(np.asarray(sxoe_raw, dtype=float).ravel(), 0.0, 1.0)
+                sxot_t1[eff_idx] = swt_from_swe(
+                    sxoe_raw, phit_a[eff_idx], phie_eff[eff_idx]
+                )
+            sxot_t1[idx & (phie_eff <= 1e-6)] = 1.0
+        elif m_key == "dual_water":
+            res = dual_water_saturation(
+                rxo_a[idx],
+                rmf_a[idx],
+                phit_a[idx],
+                a_eff,
+                m_a[idx],
+                n_eff,
+                float(swb),
+                max(float(rwb), 1e-4),
+            )
+            sxot_t1[idx] = np.asarray(res, dtype=float).ravel()
+        else:
+            # Archie (default)
+            res = archie_saturation(
+                rxo_a[idx],
+                rmf_a[idx],
+                phit_a[idx],
+                a_eff,
+                m_a[idx],
+                n_eff,
+            )
+            sxot_t1[idx] = np.asarray(res, dtype=float).ravel()
+
+    use_t1 = tier1_mask & np.isfinite(sxot_t1)
+    sxot = np.where(use_t1, sxot_t1, sxot_t2)
+    sxot = np.where(valid_base, np.clip(sxot, swt_c, 1.0), np.nan)
+    sxot = np.where(
+        valid_base & (zero_a | (phit_a <= 1e-6) | (swt_c >= 1.0 - 1e-6)), 1.0, sxot
+    )
+
+    tier = np.full(n_samples, SXO_TIER_POUPON, dtype=int)
+    tier[use_t1] = SXO_TIER_RXO
+    tier[obm_a] = SXO_TIER_OBM
+
+    # OBM/SBM: collapse residual/movable split to Total HC (SXO undefined)
+    sxot = np.where(obm_a, np.nan, sxot)
+    sxoe = np.where(obm_a, np.nan, swe_from_swt(sxot, phit_a, phie_eff))
+
+    return {
+        "SXOT": sxot,
+        "SXOE": sxoe,
+        "SXO_TIER": tier,
+    }
+
+
+def compute_bulk_volumes(
+    phit,
+    phie,
+    swt,
+    sxot=None,
+    is_obm=None,
+) -> Dict[str, np.ndarray]:
+    """Partition total porosity (PHIT) into exact mass-balanced bulk fluid volumes.
+
+    Guarantees exact graphical and volumetric closure at every valid sample:
+      * ``CBW + BVWE = BVW`` (with ``CBW`` capped at ``BVW`` on noisy samples where ``SWT < SWB``)
+      * ``CBW + BVWE + BVHC = PHIT``
+      * In WBM (where ``sxot`` is finite and ``~is_obm``):
+        ``BVH_RES + BVH_MOV = BVHC`` and ``CBW + BVWE + BVH_RES + BVH_MOV = PHIT``.
+      * In OBM/SBM (``is_obm`` True or ``sxot`` NaN):
+        ``BVH_RES`` and ``BVH_MOV`` are ``NaN`` (collapsed to Total Hydrocarbon ``BVHC``).
+
+    Returns:
+        dict[str, np.ndarray]: ``CBW``, ``BVWE``, ``BVW``, ``BVHC``, ``BVH_RES``, ``BVH_MOV``.
+    """
+    phit_a = np.asarray(phit, dtype=float).ravel()
+    n_samples = phit_a.size
+    if n_samples == 0:
+        empty = np.array([], dtype=float)
+        return {
+            "CBW": empty,
+            "BVWE": empty,
+            "BVW": empty,
+            "BVHC": empty,
+            "BVH_RES": empty,
+            "BVH_MOV": empty,
+        }
+
+    def _to_1d(val, default=np.nan):
+        if val is None:
+            return np.full(n_samples, default, dtype=float)
+        arr = np.asarray(val, dtype=float).ravel()
+        if arr.size == 1:
+            return np.full(n_samples, float(arr[0]), dtype=float)
+        return arr
+
+    phie_a = _to_1d(phie)
+    swt_a = _to_1d(swt)
+    sxot_a = _to_1d(sxot)
+    if is_obm is None:
+        obm_a = np.zeros(n_samples, dtype=bool)
+    else:
+        arr = np.asarray(is_obm, dtype=bool).ravel()
+        obm_a = np.full(n_samples, bool(arr[0]), dtype=bool) if arr.size == 1 else arr
+
+    valid = np.isfinite(phit_a) & np.isfinite(swt_a)
+    phit_c = np.where(valid, np.clip(phit_a, 0.0, 1.0), np.nan)
+    phie_c = np.where(
+        valid,
+        np.where(np.isfinite(phie_a), np.clip(phie_a, 0.0, phit_c), phit_c),
+        np.nan,
+    )
+    swt_c = np.where(valid, np.clip(swt_a, 0.0, 1.0), np.nan)
+
+    bvw = np.where(valid, np.clip(phit_c * swt_c, 0.0, phit_c), np.nan)
+    bvhc = np.where(valid, np.clip(phit_c - bvw, 0.0, phit_c), np.nan)
+    cbw_raw = np.where(valid, np.clip(phit_c - phie_c, 0.0, phit_c), np.nan)
+    # Cap CBW at BVW if a noisy total-basis sample had SWT < SWB so CBW + BVWE + BVHC == PHIT exactly
+    cbw = np.where(valid, np.minimum(cbw_raw, bvw), np.nan)
+    bvwe = np.where(valid, np.maximum(bvw - cbw, 0.0), np.nan)
+
+    has_sxo = valid & (~obm_a) & np.isfinite(sxot_a)
+    sxot_c = np.where(has_sxo, np.clip(sxot_a, swt_c, 1.0), np.nan)
+    bvh_res = np.where(has_sxo, np.clip(phit_c * (1.0 - sxot_c), 0.0, bvhc), np.nan)
+    bvh_mov = np.where(has_sxo, np.clip(bvhc - bvh_res, 0.0, bvhc), np.nan)
+
+    return {
+        "CBW": cbw,
+        "BVWE": bvwe,
+        "BVW": bvw,
+        "BVHC": bvhc,
+        "BVH_RES": bvh_res,
+        "BVH_MOV": bvh_mov,
+    }

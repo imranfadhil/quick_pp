@@ -31,6 +31,8 @@
 		POROSITY_TRACK_RANGE,
 		RHOB_SCALES,
 		buildActiveDepthSpans,
+		computeMinTracksWidthPx,
+		computeRecommendedExportWidth,
 		getTrackLayout,
 		hasCurveDataInIndices,
 		isIntervalInActiveFilter,
@@ -39,6 +41,15 @@
 		rhobToTrack3X,
 		type RhobScalePreset
 	} from '$lib/utils/trackLayout';
+	import {
+		BULK_VOL_COLORS,
+		BULK_VOL_SCALE_PRESETS,
+		DEFAULT_BULK_VOL_SCALE,
+		buildBulkVolumeTraces,
+		computeBulkVolumeSeries,
+		lookupBulkVolumeAtIndex,
+		type BulkVolScaleMax
+	} from '$lib/utils/bulkVolumes';
 	import {
 		fpt,
 		FPT_FLUID_COLORS,
@@ -465,7 +476,71 @@
 		})
 	);
 
-	let trackLayout = $derived(getTrackLayout(fptTrackVisible, mudGasTrackVisible));
+	// Conditional Bulk Volumes track (last rightmost track, 0 -> scaleMax v/v)
+	let showBulkVolTrack = $state(true);
+	let bulkVolScaleMax = $state<BulkVolScaleMax>(DEFAULT_BULK_VOL_SCALE);
+	let showSxo = $state(true);
+
+	function cycleBulkVolScale() {
+		const idx = BULK_VOL_SCALE_PRESETS.indexOf(bulkVolScaleMax);
+		bulkVolScaleMax = BULK_VOL_SCALE_PRESETS[(idx + 1) % BULK_VOL_SCALE_PRESETS.length];
+	}
+
+	let bulkVolumeAnalysis = $derived.by(() => {
+		const curves = wellData.curves;
+		const vis = wellData.visibleIndices;
+		const pickVis = (mnem: string): (number | null)[] => {
+			const arr = curves[mnem];
+			if (!arr || arr.length === 0) return [];
+			return vis.map((idx) => {
+				const v = arr[idx];
+				return typeof v === 'number' && Number.isFinite(v) ? v : null;
+			});
+		};
+		const deptArr = curves['DEPT'] ?? curves['DEPTH'] ?? [];
+		const depthsVis = vis.map((idx) => {
+			const v = deptArr[idx];
+			return typeof v === 'number' && Number.isFinite(v) ? v : null;
+		});
+		const headerMud =
+			(wellData.header as Record<string, any> | null | undefined)?.mud_type ?? null;
+		return computeBulkVolumeSeries({
+			depths: depthsVis,
+			phit: pickVis('PHIT'),
+			phie: pickVis('PHIE'),
+			swt: pickVis('SWT'),
+			swe: pickVis('SWE'),
+			cbw: pickVis('CBW'),
+			bvwe: pickVis('BVWE'),
+			bvhRes: pickVis('BVH_RES'),
+			bvhMov: pickVis('BVH_MOV'),
+			sxot: pickVis('SXOT'),
+			sxoTier: pickVis('SXO_TIER'),
+			sxoEst: pickVis('SXO_EST'),
+			gasFlag: pickVis('GAS_FLAG'),
+			oilFlag: pickVis('OIL_FLAG'),
+			uncFlag: pickVis('UNC_FLAG'),
+			vgas: pickVis('VGAS'),
+			voil: pickVis('VOIL'),
+			vunc: pickVis('VUNC'),
+			swirr: pickVis('SWIRR'),
+			swirrBasis: activeModelSat.basis,
+			holeSections: wellData.holeSections,
+			headerMudType: typeof headerMud === 'string' ? headerMud : null
+		});
+	});
+	let hasBulkVolData = $derived(bulkVolumeAnalysis.hasValidData);
+	let bulkVolTrackVisible = $derived(showBulkVolTrack && hasBulkVolData);
+
+	let trackLayout = $derived(
+		getTrackLayout(fptTrackVisible, mudGasTrackVisible, bulkVolTrackVisible)
+	);
+	let minCanvasWidthPx = $derived(
+		plotAreaLeft + plotAreaRight + computeMinTracksWidthPx(trackLayout)
+	);
+	let recommendedExportWidth = $derived(
+		computeRecommendedExportWidth(trackLayout, STATIC_EXPORT_WIDTH)
+	);
 
 	let fptOverlaySeq = 0;
 	$effect(() => {
@@ -765,6 +840,16 @@
 	let hasActiveModelSw = $derived(hasCurveData([activeModelSat.sw]));
 	let hasSwirr = $derived(hasCurveData(['SWIRR']));
 	let hasShf = $derived(hasCurveData(['SHF', 'SW_SHF']));
+	let activeSxoMnem = $derived(
+		activeModelSat.basis === 'effective' && hasCurveData(['SXOE'])
+			? 'SXOE'
+			: hasCurveData(['SXOT'])
+				? 'SXOT'
+				: hasCurveData(['SXO_EST'])
+					? 'SXO_EST'
+					: null
+	);
+	let hasSxoCurve = $derived(activeSxoMnem !== null && !hasObmHoleSection);
 	let hasVoil = $derived(hasCurveData(['VOIL']));
 	let hasVgas = $derived(hasCurveData(['VGAS']));
 	let hasFluidCurves = $derived(
@@ -882,12 +967,14 @@
 		dualDepth: hasTvdss,
 		fptTrack: hasFptInActiveZone || (fptOverlayScope === 'field' && fptOverlayLoading),
 		mudGasTrack: hasAnyMudGas,
+		bulkVolTrack: hasBulkVolData,
 		sp: hasSp,
 		spectralGr: hasSpectralGr,
 		dtc: hasDtc,
 		fluidInPore: hasFluidToggle,
 		toc: hasTocCurves,
 		mobility: mobilityData.points.length > 0 || mobilityData.outsideRange > 0,
+		sxo: hasSxoCurve,
 		envCorr: hasEnvCorrections,
 		hcCorr: hasHcCorrection,
 		enhancedLogs: hasEnhancedLogs,
@@ -901,12 +988,14 @@
 		dualDepth: showTvdssTrack,
 		fptTrack: showFptTrack,
 		mudGasTrack: showMudGasTrack,
+		bulkVolTrack: showBulkVolTrack,
 		sp: showSp,
 		spectralGr: showSpectralGr,
 		dtc: showDtc,
 		fluidInPore: showFluidInPore,
 		toc: showToc,
 		mobility: showMobility,
+		sxo: showSxo,
 		envCorr: showEnvCorrections,
 		hcCorr: showHcCorrection,
 		enhancedLogs: showEnhancedOverlay,
@@ -931,6 +1020,9 @@
 			case 'mudGasTrack':
 				showMudGasTrack = next;
 				break;
+			case 'bulkVolTrack':
+				showBulkVolTrack = next;
+				break;
 			case 'sp':
 				showSp = next;
 				break;
@@ -948,6 +1040,9 @@
 				break;
 			case 'mobility':
 				showMobility = next;
+				break;
+			case 'sxo':
+				showSxo = next;
 				break;
 			case 'envCorr':
 				showEnvCorrections = next;
@@ -3902,6 +3997,22 @@
 				hovertemplate: 'SWIRR: %{x:.3f} v/v<extra></extra>'
 			});
 		}
+		if (showSxo && activeSxoMnem && !hasObmHoleSection) {
+			const sxoArr = pick(activeSxoMnem);
+			if (sxoArr.some((v) => v !== null)) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: activeSxoMnem,
+					x: decimateSvg(sxoArr),
+					y: svgDepth,
+					xaxis: 'x8',
+					yaxis: 'y',
+					line: { color: '#7C3AED', width: 1.15, dash: '3px,2px' },
+					hovertemplate: `${activeSxoMnem} (Flushed): %{x:.3f} v/v<extra></extra>`
+				});
+			}
+		}
 		const payFlags = pick('PAY_FLAGS');
 		if (payFlags.some((v) => v !== null && v > 0)) {
 			const payDec = decimateSvg(payFlags).map((v) => (v !== null && v > 0 ? 0.12 : null));
@@ -4131,6 +4242,45 @@
 			};
 		}
 
+		// Track 11 (xaxis11): Bulk Volumes (Bound Water, Effective Water, Residual & Movable HC; 0 -> scaleMax v/v)
+		let bulkVolAxisConfig: any = null;
+		if (bulkVolTrackVisible && trackLayout.bulkVol) {
+			const headerMud =
+				(wellData.header as Record<string, any> | null | undefined)?.mud_type ?? null;
+			const mdDepthDec = decimateSvg(pick('DEPT').length ? pick('DEPT') : pick('DEPTH'));
+			const bvSeriesDec = computeBulkVolumeSeries({
+				depths: mdDepthDec,
+				phit: decimateSvg(pick('PHIT')),
+				phie: decimateSvg(pick('PHIE')),
+				swt: decimateSvg(pick('SWT')),
+				swe: decimateSvg(pick('SWE')),
+				cbw: decimateSvg(pick('CBW')),
+				bvwe: decimateSvg(pick('BVWE')),
+				bvhRes: decimateSvg(pick('BVH_RES')),
+				bvhMov: decimateSvg(pick('BVH_MOV')),
+				sxot: decimateSvg(pick('SXOT')),
+				sxoTier: decimateSvg(pick('SXO_TIER')),
+				sxoEst: decimateSvg(pick('SXO_EST')),
+				gasFlag: decimateSvg(pick('GAS_FLAG')),
+				oilFlag: decimateSvg(pick('OIL_FLAG')),
+				uncFlag: decimateSvg(pick('UNC_FLAG')),
+				vgas: decimateSvg(pick('VGAS')),
+				voil: decimateSvg(pick('VOIL')),
+				vunc: decimateSvg(pick('VUNC')),
+				swirr: decimateSvg(pick('SWIRR')),
+				swirrBasis: satB.basis,
+				holeSections: wellData.holeSections,
+				headerMudType: typeof headerMud === 'string' ? headerMud : null
+			});
+			traces.push(...buildBulkVolumeTraces(bvSeriesDec, svgDepth, { xaxis: 'x11' }));
+			bulkVolAxisConfig = {
+				...axisCommon,
+				domain: trackLayout.bulkVol.domain,
+				range: [0, bulkVolScaleMax],
+				dtick: bulkVolScaleMax === 1.0 ? 0.25 : 0.1
+			};
+		}
+
 		const layout: any = {
 			autosize: true,
 			margin: { l: depthGutterWidth, r: 8, t: 6, b: 8, autoexpand: false },
@@ -4224,7 +4374,8 @@
 				dtick: 0.25
 			},
 			...(fptAxisConfig ? { xaxis9: fptAxisConfig } : {}),
-			...(mudGasAxisConfig ? { xaxis10: mudGasAxisConfig } : {})
+			...(mudGasAxisConfig ? { xaxis10: mudGasAxisConfig } : {}),
+			...(bulkVolAxisConfig ? { xaxis11: bulkVolAxisConfig } : {})
 		};
 
 		return { traces, layout };
@@ -4366,6 +4517,16 @@
 		'RFN',
 		'SWT',
 		'SWE',
+		'SXOT',
+		'SXOE',
+		'SXO_TIER',
+		'SXO_EST',
+		'CBW',
+		'BVWE',
+		'BVW',
+		'BVHC',
+		'BVH_RES',
+		'BVH_MOV',
 		'SWT_BLK',
 		'SWE_BLK',
 		'SW_P10',
@@ -4378,6 +4539,7 @@
 		'PAY_FLAGS',
 		'VOIL',
 		'VGAS',
+		'VUNC',
 		'VWATER',
 		// Resolution-enhanced overlays: track their data so re-running the
 		// enhancement (e.g. on a new selection) forces a Plotly re-render.
@@ -4432,6 +4594,10 @@
 			mudGasTrackMode,
 			mudGasAnalysis,
 			activeMudGasPeaks,
+			bulkVolTrackVisible,
+			bulkVolScaleMax,
+			showSxo,
+			wellData.holeSections,
 			workbench.saturationParams.mudGasMinTotal,
 			depthDisplay.unit,
 			effectiveDepthIndex,
@@ -4536,7 +4702,7 @@
 					responsive: true,
 					displaylogo: false,
 					scrollZoom: true,
-					modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d']
+					modeBarButtonsToRemove: ['lasso2d', 'select2d', 'autoScale2d', 'toImage', 'resetScale2d']
 				})
 			)
 				.then(() => {
@@ -5130,7 +5296,7 @@
 				const zoneW = zoneTrackWidth;
 				const perfW = perfTrackWidth;
 				const gutterW = depthW + zoneW + perfW;
-				const width = STATIC_EXPORT_WIDTH;
+				const width = recommendedExportWidth;
 				const header = buildExportHeaderBlock({
 					headerEl,
 					width,
@@ -5145,7 +5311,8 @@
 					scaleDenominator: req.scaleDenominator,
 					fitPlotHeightPx: exportFitPlotHeight,
 					dpi: req.dpi,
-					headerHeightPx: headerHeight
+					headerHeightPx: headerHeight,
+					cssWidth: width
 				});
 				if (!size.ok) throw new Error(size.reason);
 
@@ -5629,6 +5796,28 @@
 		);
 	});
 
+	let bulkVolCursorInfo = $derived.by(() => {
+		if (!bulkVolTrackVisible || !showInspectionLine || activeInspectionDepth === null) {
+			return null;
+		}
+		const vis = wellData.visibleIndices;
+		const deptArr = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		let bestVisIdx = -1;
+		let bestDist = Infinity;
+		for (let k = 0; k < vis.length && k < bulkVolumeAnalysis.n; k++) {
+			const d = deptArr[vis[k]];
+			if (typeof d === 'number' && Number.isFinite(d)) {
+				const dist = Math.abs(d - activeInspectionDepth);
+				if (dist < bestDist) {
+					bestDist = dist;
+					bestVisIdx = k;
+				}
+			}
+		}
+		if (bestVisIdx < 0 || bestDist > 1.5) return null;
+		return lookupBulkVolumeAtIndex(bulkVolumeAnalysis, bestVisIdx);
+	});
+
 	let inspectionPct = $derived(
 		showInspectionLine && activeInspectionDepth !== null
 			? depthToPercent(
@@ -5893,6 +6082,7 @@
 				currentRange={exportCurrentRange}
 				fullRange={exportFullRange}
 				fitPlotHeightPx={exportFitPlotHeight}
+				exportWidthPx={recommendedExportWidth}
 				disabled={!plotReady || wellData.isLoading}
 				busy={exportBusy}
 				error={exportError}
@@ -5910,6 +6100,9 @@
 		</div>
 	</div>
 
+	<!-- Synchronized horizontal-scroll wrapper so 9–11 tracks keep legible headers on narrow panes -->
+	<div class="flex min-h-0 flex-1 flex-col overflow-x-auto overflow-y-hidden">
+		<div style="min-width: {minCanvasWidthPx}px;" class="flex min-h-0 flex-1 flex-col">
 	<!-- Vertically Stacked Petrophysical Track Scale Headers (aligned with Plotly track domains) -->
 	<div
 		bind:this={headerEl}
@@ -6845,6 +7038,9 @@
 							{#if hasShf}
 								<span class="text-[#DC2626] font-semibold" title="Saturation Height Model (dashed red)">· SHF</span>
 							{/if}
+							{#if showSxo && hasSxoCurve}
+								<span class="text-[#7C3AED] font-semibold" title="Flushed-Zone Water Saturation ({activeSxoMnem}, dashed purple)">· Sxo</span>
+							{/if}
 						</span>
 						<span>0.0</span>
 					</div>
@@ -6855,6 +7051,9 @@
 						{/if}
 						{#if hasShf}
 							<div class="h-0 flex-1 border-t-[1.5px] border-dashed border-[#DC2626]" title="SHF (dashed red)"></div>
+						{/if}
+						{#if showSxo && hasSxoCurve}
+							<div class="h-0 flex-1 border-t-[1.5px] border-dashed border-[#7C3AED]" title="{activeSxoMnem} (dashed purple)"></div>
 						{/if}
 					</div>
 				</div>
@@ -7005,6 +7204,136 @@
 							<span>1k</span>
 						</div>
 					{/if}
+				</div>
+			{/if}
+
+			<!-- Last Track: Bulk Volumes (Bound Water, Effective Water, Residual HC, Movable HC; 0 -> scaleMax v/v) -->
+			{#if bulkVolTrackVisible && trackLayout.bulkVol}
+				<div
+					style="left: {trackLayout.bulkVol.left}%; width: {trackLayout.bulkVol.width}%;"
+					class="absolute inset-y-0 flex flex-col justify-between overflow-hidden border-r border-slate-200/70 bg-emerald-50/15 px-1 py-0.5"
+				>
+					<!-- Top row: 0 -> Scale & clickable preset (0.3 / 0.5 / 1.0 v/v) -->
+					<div class="flex flex-col">
+						<div
+							class="mono-num flex items-center justify-between gap-0.5 text-[8px] leading-none font-semibold whitespace-nowrap text-slate-700"
+						>
+							<span>0</span>
+							<span
+								class="truncate font-sans text-[8px] font-bold text-slate-800"
+								title="Bulk Volumes (v/v): scales rightward with higher porosity & hydrocarbon volume"
+							>
+								BULK VOL ►
+							</span>
+							<button
+								type="button"
+								onclick={cycleBulkVolScale}
+								class="rounded-2xs border border-emerald-300/90 bg-white/95 px-1 py-0 text-[7.5px] font-bold text-emerald-800 hover:bg-emerald-50"
+								title="Click to cycle Bulk Volumes scale (0.3 / 0.5 / 1.0 v/v)"
+							>
+								{bulkVolScaleMax.toFixed(1)}
+							</button>
+						</div>
+						<div class="mt-0.5 flex w-full items-center gap-0.5">
+							<div
+								class="h-[1.5px] flex-1"
+								style="background: {BULK_VOL_COLORS.phitStroke}"
+								title="PHIT outer envelope (solid dark)"
+							></div>
+							<div
+								class="h-[1.5px] flex-1"
+								style="background: {BULK_VOL_COLORS.bvwStroke}"
+								title="BVW water/HC boundary (solid blue)"
+							></div>
+							{#if bulkVolumeAnalysis.provenance !== 'obm'}
+								<div
+									class="h-0 flex-1 border-t-[1.5px] border-dashed"
+									style="border-color: {BULK_VOL_COLORS.bvwXoStroke}"
+									title="Residual / Movable HC boundary (dashed)"
+								></div>
+							{/if}
+						</div>
+					</div>
+
+					<!-- Middle row: Compact bulk-fluid legend chips -->
+					<div class="flex flex-wrap items-center justify-center gap-0.5">
+						<span
+							class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
+							title="Clay-Bound Water (CBW = PHIT − PHIE)"
+						>
+							<span
+								class="rounded-2xs inline-block h-1.5 w-1.5"
+								style="background: {BULK_VOL_COLORS.cbwHex}"
+							></span>
+							<span>CBW</span>
+						</span>
+						<span
+							class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
+							title="Effective Water (BVWE = PHIE × SWE)"
+						>
+							<span
+								class="rounded-2xs inline-block h-1.5 w-1.5"
+								style="background: {BULK_VOL_COLORS.bvweHex}"
+							></span>
+							<span>Eff W</span>
+						</span>
+						{#if bulkVolumeAnalysis.provenance === 'obm'}
+							<span
+								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
+								title="Total Hydrocarbon (OBM/SBM collapses Residual & Movable HC into BVHC, phase-colored: green Oil, red Gas)"
+							>
+								<span class="inline-flex overflow-hidden rounded-2xs">
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.oil}"></span>
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.gas}"></span>
+								</span>
+								<span>Tot HC</span>
+							</span>
+						{:else}
+							<span
+								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
+								title="Residual Hydrocarbon (dark green Oil / dark red Gas / dark amber Unconfirmed)"
+							>
+								<span class="inline-flex overflow-hidden rounded-2xs">
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.resHex.oil}"></span>
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.resHex.gas}"></span>
+								</span>
+								<span>Res</span>
+							</span>
+							<span
+								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
+								title="Movable Hydrocarbon (bright green Oil / bright red Gas / amber Unconfirmed)"
+							>
+								<span class="inline-flex overflow-hidden rounded-2xs">
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.oil}"></span>
+									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.gas}"></span>
+								</span>
+								<span>Mov</span>
+							</span>
+						{/if}
+					</div>
+
+					<!-- Bottom row: Unit + SWIRR indicator + Sxo provenance badge -->
+					<div
+						class="flex items-center justify-between border-t border-slate-200/70 pt-0.5 text-[6.5px] leading-none text-slate-600"
+					>
+						<span class="mono-num">
+							v/v{#if bulkVolumeAnalysis.hasSwirr}<span
+									class="ml-1 font-semibold text-amber-700"
+									title="Dotted amber line: Capillary-bound water (BVW_IRR)"
+									>· Irr</span
+								>{/if}
+						</span>
+						<span
+							class="rounded-2xs px-1 py-0 font-bold {bulkVolumeAnalysis.provenance === 'rxo'
+								? 'bg-emerald-100 text-emerald-800'
+								: bulkVolumeAnalysis.provenance === 'obm'
+									? 'bg-amber-100 text-amber-900'
+									: 'bg-slate-200/90 text-slate-700'}"
+							title={bulkVolumeAnalysis.provenanceTitle}
+						>
+							{bulkVolumeAnalysis.provenanceLabel}
+						</span>
+					</div>
 				</div>
 			{/if}
 		</div>
@@ -8306,6 +8635,14 @@
 								>
 							</div>
 						{/if}
+						{#if showSxo && activeSxoMnem && !hasObmHoleSection && readout[activeSxoMnem] !== null && readout[activeSxoMnem] !== undefined}
+							<div class="flex items-center justify-between text-violet-700">
+								<span class="font-bold">{activeSxoMnem}</span>
+								<span class="mono-num font-semibold"
+									>{fmtNum(readout[activeSxoMnem], 3)}</span
+								>
+							</div>
+						{/if}
 						{#if Number(readout.PAY_FLAGS ?? readout.PAY_FLAG ?? 0) > 0 || currentDepthOverride || currentDepthLithoOverride || Number(readout.BADHOLE ?? 0) >= 0.5}
 							<div
 								class="mt-0.5 flex flex-wrap items-center gap-1 border-t border-slate-200/80 pt-0.5"
@@ -8433,8 +8770,106 @@
 							{/if}
 						</div>
 					{/if}
+
+					<!-- Last Track: Bulk Volumes Hover Readout -->
+					{#if bulkVolTrackVisible && trackLayout.bulkVol}
+						<div
+							style="left: {trackLayout.bulkVol.left}%; width: {trackLayout.bulkVol.width}%;"
+							class="absolute {isAbove
+								? 'bottom-0'
+								: 'top-0'} inspection-box flex flex-col gap-0.5 rounded-xs border border-emerald-300 bg-white/95 px-1.5 py-1 text-[7.5px] leading-tight text-slate-900 shadow-md backdrop-blur-sm"
+						>
+							<div
+								class="flex items-center justify-between border-b border-emerald-200 pb-0.5 font-bold text-emerald-900"
+							>
+								<span>BULK VOL</span>
+								{#if bulkVolCursorInfo}
+									{#if bulkVolCursorInfo.isObm}
+										<span class="rounded-2xs bg-amber-100 px-1 py-0 text-[6.5px] font-bold text-amber-900"
+											>OBM</span
+										>
+									{:else if bulkVolCursorInfo.movablePct !== null}
+										<span
+											class="mono-num rounded-2xs bg-emerald-100 px-1 py-0 text-[6.5px] font-bold text-emerald-800"
+											title="Movable fraction of Total HC"
+											>{bulkVolCursorInfo.movablePct.toFixed(0)}% mov</span
+										>
+									{/if}
+								{/if}
+							</div>
+							{#if bulkVolCursorInfo}
+								<div class="mono-num flex items-center justify-between">
+									<span class="font-semibold text-slate-700">PHIT</span>
+									<span class="font-bold">{bulkVolCursorInfo.phit.toFixed(3)}</span>
+								</div>
+								<div class="mono-num flex items-center justify-between">
+									<span class="font-semibold" style="color: {BULK_VOL_COLORS.cbwHex}">CBW</span>
+									<span>{bulkVolCursorInfo.cbw.toFixed(3)}</span>
+								</div>
+								<div class="mono-num flex items-center justify-between">
+									<span class="font-semibold text-sky-700">Eff W</span>
+									<span>{bulkVolCursorInfo.bvwe.toFixed(3)}</span>
+								</div>
+								{#if bulkVolCursorInfo.bvwFree !== null}
+									<div class="mono-num flex items-center justify-between text-[7px] text-amber-700">
+										<span>Free W</span>
+										<span>{bulkVolCursorInfo.bvwFree.toFixed(3)}</span>
+									</div>
+								{/if}
+								{#if bulkVolCursorInfo.isObm}
+									<div class="mono-num flex items-center justify-between border-t border-slate-200/80 pt-0.5">
+										<span
+											class="font-bold"
+											style="color: {bulkVolCursorInfo.phase === 'gas'
+												? BULK_VOL_COLORS.movHex.gas
+												: bulkVolCursorInfo.phase === 'oil'
+													? BULK_VOL_COLORS.movHex.oil
+													: BULK_VOL_COLORS.movHex.unconfirmed}"
+											>Tot HC</span
+										>
+										<span class="font-bold">{bulkVolCursorInfo.bvhc.toFixed(3)}</span>
+									</div>
+								{:else}
+									<div class="mono-num flex items-center justify-between border-t border-slate-200/80 pt-0.5">
+										<span
+											class="font-semibold"
+											style="color: {bulkVolCursorInfo.phase === 'gas'
+												? BULK_VOL_COLORS.resHex.gas
+												: bulkVolCursorInfo.phase === 'oil'
+													? BULK_VOL_COLORS.resHex.oil
+													: BULK_VOL_COLORS.resHex.unconfirmed}"
+											>Res HC</span
+										>
+										<span>{(bulkVolCursorInfo.bvhRes ?? 0).toFixed(3)}</span>
+									</div>
+									<div class="mono-num flex items-center justify-between">
+										<span
+											class="font-bold"
+											style="color: {bulkVolCursorInfo.phase === 'gas'
+												? BULK_VOL_COLORS.movHex.gas
+												: bulkVolCursorInfo.phase === 'oil'
+													? BULK_VOL_COLORS.movHex.oil
+													: BULK_VOL_COLORS.movHex.unconfirmed}"
+											>Mov HC</span
+										>
+										<span class="font-bold">{(bulkVolCursorInfo.bvhMov ?? 0).toFixed(3)}</span>
+									</div>
+									{#if bulkVolCursorInfo.mhi !== null}
+										<div class="mono-num flex items-center justify-between text-[6.5px] text-slate-500">
+											<span>Sw/Sxo</span>
+											<span>{bulkVolCursorInfo.mhi.toFixed(2)}</span>
+										</div>
+									{/if}
+								{/if}
+							{:else}
+								<span class="text-[7px] text-slate-400">No data</span>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/if}
+		</div>
+	</div>
 		</div>
 	</div>
 

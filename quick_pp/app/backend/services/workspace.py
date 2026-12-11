@@ -168,9 +168,11 @@ from quick_pp.rock_type import (
 )
 from quick_pp.saturation import (
     archie_saturation,
+    compute_bulk_volumes,
     compute_continuous_m,
     dual_water_saturation,
     estimate_b_waxman_smits,
+    estimate_flushed_zone_saturation,
     estimate_qv,
     estimate_qvn,
     estimate_rw_temperature_salinity,
@@ -1151,6 +1153,175 @@ def _load_well_hole_sections(project_id: int, well_name: str) -> List[Dict[str, 
     except Exception:
         pass
     return []
+
+
+def _resolve_flushed_zone_inputs(
+    project_id: int,
+    well_name: str,
+    df: pd.DataFrame,
+    depth: pd.Series,
+    temp_arr: np.ndarray,
+    rxo_curve: Optional[str] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[str]]:
+    """Resolve shallow resistivity (Rxo), downhole Rmf, OBM mask, and badhole flag per depth."""
+    from quick_pp.environment import arps_resistivity, rw_from_salinity
+
+    n = len(df)
+    nan_arr = np.full(n, np.nan, dtype=float)
+    d_arr = pd.to_numeric(depth, errors="coerce").to_numpy(dtype=float)
+
+    def _pick_curve(name: str) -> Optional[np.ndarray]:
+        col = name if name in df.columns else None
+        if col is None:
+            upper = name.upper()
+            col = next((c for c in df.columns if str(c).upper() == upper), None)
+        if col is None:
+            return None
+        vals = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+        return vals if np.isfinite(vals).any() else None
+
+    # 1. Shallow resistivity (Rxo)
+    rxo_arr = nan_arr.copy()
+    selected_rxo: Optional[str] = None
+    rxo_req = (rxo_curve or "").strip().upper()
+    if rxo_req == "NONE":
+        selected_rxo = None
+    elif rxo_req and rxo_req != "AUTO":
+        cand = _pick_curve(rxo_curve or "")
+        if cand is not None:
+            rxo_arr = cand
+            selected_rxo = rxo_curve
+    else:
+        for cand_name in (
+            "RXO",
+            "RXOZ",
+            "MSFL",
+            "RXO_EST",
+            "RMLL",
+            "MLL",
+            "MCFL",
+            "RS",
+            "RSHAL",
+            "RSHA",
+            "LLS",
+            "SFL",
+            "RLA1",
+        ):
+            cand = _pick_curve(cand_name)
+            if cand is not None and np.any(np.isfinite(cand) & (cand > 0)):
+                rxo_arr = cand
+                selected_rxo = cand_name
+                break
+
+    # 2. Well header fallback (mud_type, rmf, rmf_temp, mud_filtrate_salinity)
+    well_header: Dict[str, Any] = {}
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            db_wn = resolve_db_well_name(project_id, well_name)
+            if db_wn in set(proj.get_well_names()):
+                well_obj = proj.get_well(db_wn)
+                if well_obj._orm_well and isinstance(
+                    well_obj._orm_well.header_data, dict
+                ):
+                    well_header = dict(well_obj._orm_well.header_data)
+    except Exception:
+        well_header = {}
+    eph_hdr = _ephemeral_well_headers.get((project_id, well_name))
+    if eph_hdr:
+        well_header = {**well_header, **eph_hdr}
+
+    default_mud = str(well_header.get("mud_type") or "WBM").strip().upper()
+    if default_mud not in ("WBM", "OBM", "SBM"):
+        default_mud = "WBM"
+
+    def _opt_float(val: Any) -> Optional[float]:
+        if val is None:
+            return None
+        try:
+            f = float(val)
+            return f if np.isfinite(f) else None
+        except (TypeError, ValueError):
+            return None
+
+    hdr_rmf = _opt_float(well_header.get("rmf"))
+    hdr_rmf_t = _opt_float(well_header.get("rmf_temp")) or 25.0
+    hdr_sal = _opt_float(well_header.get("mud_filtrate_salinity"))
+
+    sec_mud_types = np.full(n, default_mud, dtype=object)
+    sec_rmf = np.full(
+        n, hdr_rmf if (hdr_rmf is not None and hdr_rmf > 0) else np.nan, dtype=float
+    )
+    sec_rmf_t = np.full(n, hdr_rmf_t, dtype=float)
+    sec_sal = np.full(n, hdr_sal if hdr_sal is not None else np.nan, dtype=float)
+
+    hole_sections = _load_well_hole_sections(project_id, well_name)
+    for sec in hole_sections or []:
+        t_v = _opt_float(sec.get("top"))
+        b_v = _opt_float(sec.get("bottom"))
+        if t_v is None or b_v is None:
+            continue
+        if b_v < t_v:
+            t_v, b_v = b_v, t_v
+        sel = np.isfinite(d_arr) & (d_arr >= t_v) & (d_arr <= b_v)
+        if not sel.any():
+            continue
+        s_mt = str(sec.get("mud_type") or default_mud).strip().upper()
+        if s_mt in ("WBM", "OBM", "SBM"):
+            sec_mud_types[sel] = s_mt
+        s_rmf = _opt_float(sec.get("rmf"))
+        s_sal = _opt_float(sec.get("mud_salinity"))
+        s_rmft = _opt_float(sec.get("rmf_temp"))
+        if s_rmf is not None and s_rmf > 0:
+            sec_rmf[sel] = s_rmf
+            if s_sal is None:
+                sec_sal[sel] = np.nan
+        elif s_sal is not None:
+            sec_sal[sel] = s_sal
+            sec_rmf[sel] = np.nan
+        if s_rmft is not None:
+            sec_rmf_t[sel] = s_rmft
+
+    is_obm_arr = np.isin(sec_mud_types, ["OBM", "SBM"])
+
+    # 3. Downhole Rmf for WBM samples: Arps(surface Rmf) > rw_from_salinity(mud_salinity) > ENV_RMF
+    rmf_downhole = np.full(n, np.nan, dtype=float)
+    has_surf_rmf = (~is_obm_arr) & np.isfinite(sec_rmf) & (sec_rmf > 0)
+    if has_surf_rmf.any():
+        rmf_downhole[has_surf_rmf] = np.asarray(
+            arps_resistivity(
+                sec_rmf[has_surf_rmf],
+                sec_rmf_t[has_surf_rmf],
+                temp_arr[has_surf_rmf],
+            ),
+            dtype=float,
+        ).ravel()
+    need_sal_rmf = (
+        (~is_obm_arr)
+        & (~np.isfinite(rmf_downhole))
+        & np.isfinite(sec_sal)
+        & (sec_sal > 0)
+    )
+    if need_sal_rmf.any():
+        rmf_downhole[need_sal_rmf] = np.asarray(
+            rw_from_salinity(temp_arr[need_sal_rmf], sec_sal[need_sal_rmf]),
+            dtype=float,
+        ).ravel()
+    env_rmf = _pick_curve("ENV_RMF")
+    if env_rmf is not None:
+        use_env = (
+            (~is_obm_arr)
+            & (~np.isfinite(rmf_downhole))
+            & np.isfinite(env_rmf)
+            & (env_rmf > 0)
+        )
+        if use_env.any():
+            rmf_downhole[use_env] = env_rmf[use_env]
+
+    badhole_arr = _resolve_badhole_mask(df, auto_detect_if_missing=False).to_numpy(
+        dtype=bool
+    )
+    return rxo_arr, rmf_downhole, is_obm_arr, badhole_arr, selected_rxo
 
 
 def _load_well_mud_gas_peaks(project_id: int, well_name: str) -> List[Dict[str, Any]]:
@@ -4165,6 +4336,16 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     manual_overrides: Optional[List[Dict[str, Any]]] = Field(
         None,
         description="Optional interval manual overrides for FLUID_TYPE and SWT: [{'id': str, 'top': float, 'bottom': float, 'fluid_type': Optional[str], 'swt_mode': Optional[str], 'swt_value': Optional[float], 'comment': Optional[str]}]",
+    )
+    flush_exponent: float = Field(
+        0.20,
+        ge=0.05,
+        le=0.50,
+        description="Poupon exponent c in Sxo = Swe^c used for Tier 2 flushed-zone fallback when Rxo/Rmf is unavailable or in badhole.",
+    )
+    rxo_curve: Optional[str] = Field(
+        None,
+        description="Optional flushed-zone resistivity mnemonic (e.g. RXO, MSFL, RXOZ, RXO_EST). None/'AUTO' auto-selects; 'NONE' disables Tier 1.",
     )
 
 
@@ -13580,6 +13761,63 @@ def workspace_saturation(
             vgas_s = gas_flag_s * hcpv_updated
             vunc_s = unc_flag_s * hcpv_updated
 
+        # 6. Model-consistent Flushed-Zone Saturation (SXOT / SXOE) & Mass-Balanced Bulk Volumes
+        rxo_arr, rmf_dh_arr, is_obm_arr, bh_sxo_arr, _selected_rxo = (
+            _resolve_flushed_zone_inputs(
+                project_id=project_id,
+                well_name=well_name,
+                df=df,
+                depth=depth,
+                temp_arr=temp_grad_arr,
+                rxo_curve=req.rxo_curve,
+            )
+        )
+        sxo_result = estimate_flushed_zone_saturation(
+            swt=primary_swt.to_numpy(dtype=float),
+            phit=phit_bulk.to_numpy(dtype=float),
+            phie=phie_bulk.to_numpy(dtype=float),
+            method=req.method.lower(),
+            rxo=rxo_arr,
+            rmf=rmf_dh_arr,
+            a=a_eff,
+            m=m_calc_s.to_numpy(dtype=float)
+            if req.apply_continuous_m
+            else float(req.m),
+            m_phie=m_calc_phie_s.to_numpy(dtype=float)
+            if req.apply_continuous_m
+            else float(req.m),
+            m_star=m_star_s.to_numpy(dtype=float),
+            n=float(req.n),
+            vshale=shale_volume.to_numpy(dtype=float),
+            vclay=vclay_ws_dry.to_numpy(dtype=float),
+            phit_shale=phit_sh_s.to_numpy(dtype=float),
+            rsh=float(req.rsh),
+            qv=qvn_s.to_numpy(dtype=float),
+            qv_method=req.qv_method.lower(),
+            temp_c=temp_grad_arr,
+            swb=float(req.swb),
+            rwb=float(req.rwb),
+            flush_exponent=float(req.flush_exponent),
+            badhole_flag=bh_sxo_arr,
+            is_obm=is_obm_arr,
+            coal_or_zero_phi=coal_or_zero_phi.to_numpy(dtype=bool),
+        )
+        sxot_s = pd.Series(sxo_result["SXOT"], index=df.index, dtype=float)
+        sxoe_s = pd.Series(sxo_result["SXOE"], index=df.index, dtype=float)
+        sxo_tier_s = pd.Series(sxo_result["SXO_TIER"], index=df.index, dtype=float)
+
+        bv_result = compute_bulk_volumes(
+            phit=phit_bulk.to_numpy(dtype=float),
+            phie=phie_bulk.to_numpy(dtype=float),
+            swt=primary_swt.to_numpy(dtype=float),
+            sxot=sxot_s.to_numpy(dtype=float),
+            is_obm=is_obm_arr,
+        )
+        cbw_s = pd.Series(bv_result["CBW"], index=df.index, dtype=float)
+        bvwe_s = pd.Series(bv_result["BVWE"], index=df.index, dtype=float)
+        bvh_res_s = pd.Series(bv_result["BVH_RES"], index=df.index, dtype=float)
+        bvh_mov_s = pd.Series(bv_result["BVH_MOV"], index=df.index, dtype=float)
+
         out_df = pd.DataFrame(
             {
                 "DEPTH": df["DEPTH"],
@@ -13606,8 +13844,15 @@ def workspace_saturation(
                 "SWE_INDONESIAN": swe_curves["indonesian"],
                 "SWE_DUAL_WATER": swe_curves["dual_water"],
                 "SWE": primary_swe,
+                "SXOT": sxot_s,
+                "SXOE": sxoe_s,
+                "SXO_TIER": sxo_tier_s,
+                "CBW": cbw_s,
+                "BVWE": bvwe_s,
                 "BVW": bvw_s,
                 "BVHC": bvhc_s,
+                "BVH_RES": bvh_res_s,
+                "BVH_MOV": bvh_mov_s,
                 "HC_FLAG": hc_flag_s,
                 "GAS_FLAG": gas_flag_s,
                 "OIL_FLAG": oil_flag_s,
@@ -13626,8 +13871,15 @@ def workspace_saturation(
         save_sat_cols = [
             "DEPTH",
             "SWT",
+            "SXOT",
+            "SXOE",
+            "SXO_TIER",
+            "CBW",
+            "BVWE",
             "BVW",
             "BVHC",
+            "BVH_RES",
+            "BVH_MOV",
             "HC_FLAG",
             "GAS_FLAG",
             "OIL_FLAG",
@@ -13761,6 +14013,12 @@ def workspace_saturation(
                 "VOIL": _curve_summary_stats(voil_s),
                 "VGAS": _curve_summary_stats(vgas_s),
                 "VUNC": _curve_summary_stats(vunc_s),
+                "SXOT": _curve_summary_stats(sxot_s),
+                "SXOE": _curve_summary_stats(sxoe_s),
+                "CBW": _curve_summary_stats(cbw_s),
+                "BVWE": _curve_summary_stats(bvwe_s),
+                "BVH_RES": _curve_summary_stats(bvh_res_s),
+                "BVH_MOV": _curve_summary_stats(bvh_mov_s),
                 "RHO_HC": _curve_summary_stats(rho_hc_s),
                 **{
                     mg_col: _curve_summary_stats(mg_series)
@@ -27318,9 +27576,16 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "SW_SIMANDOUX",
         "SW_INDONESIAN",
         "SW_DUAL_WATER",
+        "SXOT",
+        "SXOE",
+        "SXO_TIER",
+        "CBW",
+        "BVWE",
         "BVW",
         "BVH",
         "BVHC",
+        "BVH_RES",
+        "BVH_MOV",
         "TEMP_GRAD",
         "RW",
         "B",
