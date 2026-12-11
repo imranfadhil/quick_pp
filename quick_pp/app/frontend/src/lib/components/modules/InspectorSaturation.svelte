@@ -556,6 +556,8 @@
 						vsh_cutoff: sp.vshCutoff,
 						enforce_fluid_segregation: sp.enforceSegregation,
 						allow_unconfirmed: sp.allowUnconfirmed,
+						flush_exponent: sp.flushExponent ?? 0.2,
+						rxo_curve: sp.rxoCurve || null,
 						apply_continuous_m: sp.applyContinuousM,
 						continuous_m_model: sp.continuousMModel ?? 'calibrated',
 						water_leg_slope: sp.applyContinuousM ? sp.waterLegFitSlope : null,
@@ -574,6 +576,7 @@
 			}
 			detectedContacts = (data as any)?.contacts ?? [];
 			satWarnings = ((data as any)?.warnings as string[] | undefined) ?? [];
+			wellData.flushedZoneQc = (data as any)?.flushed_zone_qc ?? null;
 			wellData.mergeComputedCurves(data.data, data.stats, selectionIndices);
 			wellData.markModuleComputed('saturation', data.data);
 			// If using Salinity & Temp Gradient mode, sync the median computed Rw to rwPickett for the Pickett Plot line
@@ -1349,6 +1352,68 @@
 					</div>
 				{/if}
 			{/if}
+		</ParameterSection>
+
+		<ParameterSection
+			title="Flushed Zone & Bulk Volumes (Sxo)"
+			badge={wellData.flushedZoneQc
+				? wellData.flushedZoneQc.tier_counts.obm > 0 &&
+					wellData.flushedZoneQc.tier_counts.rxo === 0 &&
+					wellData.flushedZoneQc.tier_counts.poupon === 0
+					? 'OBM · Total HC'
+					: wellData.flushedZoneQc.tier_counts.rxo > 0
+						? `Rxo (${wellData.flushedZoneQc.rxo_curve ?? 'T1'})`
+						: `Sw^${(workbench.saturationParams.flushExponent ?? 0.2).toFixed(2)}`
+				: 'Bulk Vol'}
+			defaultOpen={false}
+		>
+			{@const availableRxo = ['RXO', 'RXOZ', 'MSFL', 'RXO_EST', 'RMLL', 'MLL', 'MCFL', 'RS', 'RSHAL', 'RSHA', 'LLS', 'SFL', 'RLA1'].filter(
+				(c) => (wellData.curves[c]?.length ?? 0) > 0
+			)}
+			<div class="space-y-2">
+				<div class="flex items-center justify-between gap-1.5">
+					<span class="text-[10px] text-[var(--text-muted)]">
+						Partitions pore space into Bound Water, Effective Water, Residual &amp; Movable HC (collapses to Total HC in OBM).
+					</span>
+					<button
+						type="button"
+						onclick={() => (workbench.crossplotTemplateOverride = 'bulk-vol-qc')}
+						class="rounded-2xs shrink-0 border border-emerald-300 bg-emerald-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-800 hover:bg-emerald-100"
+						title="Open right-pane Buckles Plot & Flushed-Zone Mobility QC"
+					>
+						Bulk Vol QC ↗
+					</button>
+				</div>
+				<div class="flex flex-col gap-1">
+					<label
+						for="sat-rxo-curve"
+						class="text-[10.5px] font-medium text-[var(--text-secondary)]"
+					>
+						Shallow Resistivity (Rxo) Source
+					</label>
+					<select
+						id="sat-rxo-curve"
+						bind:value={workbench.saturationParams.rxoCurve}
+						class="h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[11px] font-medium text-[var(--text-primary)]"
+					>
+						<option value="">
+							Auto ({availableRxo.length > 0 ? availableRxo[0] : 'No Rxo — Sw^c fallback'})
+						</option>
+						{#each availableRxo as c (c)}
+							<option value={c}>{c}</option>
+						{/each}
+						<option value="NONE">Disable Rxo (Force Poupon Sw^c)</option>
+					</select>
+				</div>
+				<NumericScrubber
+					label="Poupon Flush Exponent (c in Sxo = Swe^c)"
+					bind:value={workbench.saturationParams.flushExponent}
+					min={0.05}
+					max={0.5}
+					step={0.01}
+					decimals={2}
+				/>
+			</div>
 		</ParameterSection>
 
 		<ParameterSection

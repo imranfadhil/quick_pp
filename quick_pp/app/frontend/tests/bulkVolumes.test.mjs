@@ -12,6 +12,7 @@ import {
 	computeBulkVolumeSeries,
 	lookupBulkVolumeAtIndex
 } from '../src/lib/utils/bulkVolumes.ts';
+import { buildBulkVolumesQcPlot } from '../src/lib/utils/bulkVolumesQc.ts';
 
 test('getTrackLayout maintains exact 0..100% bounds across all 8 optional-track combinations', () => {
 	for (const showFpt of [false, true]) {
@@ -222,4 +223,104 @@ test('LogTrackCanvas SSR renders Bulk Volumes track header & inspection readout 
 		await server.close();
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;
 	}
+});
+
+test('buildBulkVolumesQcPlot builds Buckles + Sxo Mobility QC with clamping alert and brushed summary', () => {
+	const curves = {
+		DEPT: [1000, 1001, 1002, 1003, 1004, 1005],
+		PHIT: [0.24, 0.23, 0.22, 0.25, 0.21, 0.20],
+		PHIE: [0.20, 0.19, 0.18, 0.21, 0.17, 0.16],
+		SWT: [0.25, 0.28, 0.30, 0.35, 0.40, 0.95],
+		SWE: [0.10, 0.13, 0.14, 0.22, 0.26, 0.94],
+		// 3 out of 5 HC Tier-1 points hit the Sxo == Sw floor -> triggers floor-clamping warning (60%)
+		SXOT: [0.25, 0.28, 0.30, 0.78, 0.82, 1.0],
+		SXOE: [0.10, 0.13, 0.14, 0.74, 0.78, 1.0],
+		SXO_TIER: [1, 1, 1, 1, 1, 1],
+		OIL_FLAG: [1, 1, 1, 1, 1, 0]
+	};
+	const vis = [0, 1, 2, 3, 4, 5];
+
+	const dual = buildBulkVolumesQcPlot({
+		curves,
+		visibleIndices: vis,
+		basis: 'total',
+		viewMode: 'dual',
+		colorBy: 'tier',
+		phitCutoff: 0.08,
+		swPayCutoff: 0.65,
+		backendQc: {
+			rxo_curve: 'MSFL',
+			flush_exponent: 0.2,
+			median_rmf: 0.24,
+			median_rw: 0.06,
+			rmf_over_rw: 4.0,
+			tier_counts: { rxo: 6, poupon: 0, obm: 0, badhole_degraded: 0 },
+			clamped_floor_pct: 60.0,
+			clamped_ceil_pct: 0.0
+		}
+	});
+
+	assert.equal(dual.summary.validSamples, 6);
+	assert.equal(dual.summary.isPureObm, false);
+	assert.equal(dual.summary.rxoCurve, 'MSFL');
+	assert.equal(dual.summary.rmfOverRw, 4.0);
+	assert.ok(dual.summary.maxClosureError < 1e-9);
+	assert.equal(dual.summary.clampedFloorPct, 60);
+	assert.ok(dual.summary.alerts.some((a) => a.severity === 'warn' && a.title.includes('floor-clamped')));
+
+	// Both Buckles iso-lines and Mobility benchmarks present, plus lasso-ready customdata
+	const names = new Set(dual.traces.map((t) => t.name));
+	assert.ok(names.has('BVW=0.04'));
+	assert.ok(names.has('Sxo = Sw (1:1)'));
+	assert.ok(names.has('MHI = 0.7'));
+	assert.ok(names.has('Poupon Sw^0.20'));
+	const scatterWithCustomdata = dual.traces.filter((t) => t.mode === 'markers' && Array.isArray(t.customdata));
+	assert.ok(scatterWithCustomdata.length >= 2);
+
+	// Brushed scope focuses audit summary on the brushed indices
+	const brushed = buildBulkVolumesQcPlot({
+		curves,
+		visibleIndices: vis,
+		brushedIndices: new Set([3, 4]),
+		basis: 'total'
+	});
+	assert.equal(brushed.summary.validSamples, 2);
+	assert.match(brushed.summary.scopeLabel, /Selection \(2\)/);
+	assert.equal(brushed.summary.clampedFloorPct, 0);
+});
+
+test('buildBulkVolumesQcPlot swaps lower mobility panel to zonal stacked bars in pure OBM wells', () => {
+	const curves = {
+		DEPT: [2000, 2001, 2050, 2051],
+		PHIT: [0.24, 0.22, 0.18, 0.16],
+		PHIE: [0.20, 0.18, 0.13, 0.11],
+		SWT: [0.25, 0.30, 0.60, 0.90],
+		OIL_FLAG: [1, 1, 0, 0],
+		GAS_FLAG: [0, 0, 1, 0]
+	};
+	const res = buildBulkVolumesQcPlot({
+		curves,
+		visibleIndices: [0, 1, 2, 3],
+		holeSections: [{ top: 1900, bottom: 2200, mud_type: 'OBM' }],
+		tops: [
+			{ name: 'Upper Sand', depth: 1990 },
+			{ name: 'Lower Sand', depth: 2040 }
+		],
+		basis: 'total',
+		viewMode: 'dual'
+	});
+
+	assert.equal(res.summary.isPureObm, true);
+	assert.equal(res.summary.meanBvhRes, null);
+	assert.equal(res.summary.meanBvhMov, null);
+	assert.ok(res.summary.alerts.some((a) => a.title.includes('OBM')));
+	assert.equal(res.layout.barmode, 'stack');
+
+	const barTraces = res.traces.filter((t) => t.type === 'bar');
+	assert.equal(barTraces.length, 3);
+	assert.deepEqual(
+		barTraces.map((t) => t.name),
+		['Bound Water (CBW)', 'Effective Water (BVWE)', 'Total HC (OBM)']
+	);
+	assert.ok(!res.traces.some((t) => t.name === 'Sxo = Sw (1:1)'));
 });

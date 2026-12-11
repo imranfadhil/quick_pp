@@ -106,7 +106,7 @@ export const FAMILIES: readonly FamilyDefinition[] = [
 		label: 'Saturation Diagnostics',
 		scope: 'single-well',
 		group: 'Step 5 · Saturation',
-		views: ['pickett', 'bqv', 'water-leg-m', 'fluid-typing']
+		views: ['pickett', 'bqv', 'water-leg-m', 'fluid-typing', 'bulk-vol-qc']
 	},
 	{
 		id: 'core-qc',
@@ -296,6 +296,15 @@ export const VIEW_META: Readonly<Record<CrossplotId, ViewMeta>> = {
 		shortLabel: 'Fluid Typing',
 		description: 'Neutron-density fluid typing with hydrocarbon density.',
 		requires: [needsCurve('NPHI'), needsCurve('RHOB')],
+		brush: 'lasso'
+	},
+	'bulk-vol-qc': {
+		shortLabel: 'Bulk Vol',
+		description: 'Buckles plot (Φ vs Sw) and flushed-zone mobility QC (Sxo vs Sw / OBM breakdown).',
+		requires: [
+			needsCurve('PHIT'),
+			{ kind: 'curves', anyOf: ['SWT', 'SWE'], label: 'SWT or SWE' }
+		],
 		brush: 'lasso'
 	},
 	'core-qc': {

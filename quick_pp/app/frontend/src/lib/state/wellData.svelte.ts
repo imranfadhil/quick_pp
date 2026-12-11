@@ -602,6 +602,16 @@ class WellDataState {
 	contacts = $state<FluidContact[]>([]);
 	perforations = $state<PerforationItem[]>([]);
 	holeSections = $state<HoleSectionItem[]>([]);
+	flushedZoneQc = $state<{
+		rxo_curve: string | null;
+		flush_exponent: number;
+		median_rmf: number | null;
+		median_rw: number | null;
+		rmf_over_rw: number | null;
+		tier_counts: { rxo: number; poupon: number; obm: number; badhole_degraded: number };
+		clamped_floor_pct: number;
+		clamped_ceil_pct: number;
+	} | null>(null);
 	mudGasPeaks = $state<MudGasPeakItem[]>([]);
 	coreSamples = $state<Record<string, any>[]>([]);
 	originalCoreSamples = $state.raw<Record<string, any>[]>([]);
@@ -2260,6 +2270,7 @@ class WellDataState {
 				}))
 				.filter((p) => Number.isFinite(p.top) && Number.isFinite(p.bottom))
 				.sort((a, b) => a.top - b.top);
+			this.flushedZoneQc = null;
 			const optGasNum = (v: any): number | null =>
 				v != null && v !== '' && Number.isFinite(Number(v)) ? Number(v) : null;
 			this.mudGasPeaks = (((data as any).mud_gas_peaks || []) as any[])

@@ -90,6 +90,12 @@
 		type RhobReconQcParamsInput
 	} from '$lib/utils/rhobReconQc';
 	import {
+		buildBulkVolumesQcPlot,
+		type BulkVolQcColorBy,
+		type BulkVolQcSummary,
+		type BulkVolQcViewMode
+	} from '$lib/utils/bulkVolumesQc';
+	import {
 		TRACK_HEADER_MARGIN_L,
 		TRACK_HEADER_MARGIN_R,
 		type TrackHeaderSpec
@@ -191,6 +197,10 @@
 	let hingleYAxis = $state<HingleYAxis>('PHIT');
 	let hingleRhoMaOverride = $state<number | null>(null);
 	let hingleDtMaOverride = $state<number | null>(null);
+	// Bulk Volumes QC sub-view controls (Buckles + Sxo Mobility / OBM Zonal Breakdown)
+	let bulkVolQcViewMode = $state<BulkVolQcViewMode>('dual');
+	let bulkVolQcColorBy = $state<BulkVolQcColorBy>('phase');
+	let bulkVolQcBasis = $state<'auto' | 'total' | 'effective'>('auto');
 	// Mud/fluid system for the M-N plot: freshwater (WBM) vs saltwater mud.
 	// Drives the fluid endpoints (DT_fluid, rho_fluid) used to auto-calculate M and N.
 	let mnMudType = $state<'fresh' | 'salt'>('fresh');
@@ -417,6 +427,10 @@
 				)
 					? null
 					: 'No valid samples for this fluid-typing view in the current selection. Ensure the required logs are loaded and saturation is run.';
+			case 'bulk-vol-qc':
+				return hasTrace((name) => !name?.startsWith('BVW=') && name !== 'Sxo = Sw (1:1)' && name !== 'MHI = 0.7' && !name?.startsWith('Poupon'))
+					? null
+					: 'No valid PHIT and SWT/SWE samples in the current selection. Run Porosity and Saturation first.';
 			case 'mud-gas':
 				return hasTrace(() => true)
 					? null
@@ -8478,6 +8492,33 @@
 			return { traces, layout: baseLayout };
 		}
 
+		if (effectiveMode === 'bulk-vol-qc') {
+			const resolvedBasis: 'total' | 'effective' =
+				bulkVolQcBasis === 'auto'
+					? satCurvesForMethod(workbench.saturationParams.method).basis
+					: bulkVolQcBasis;
+			const headerMud =
+				(wellData.header as Record<string, any> | null | undefined)?.mud_type ?? null;
+			const built = buildBulkVolumesQcPlot({
+				curves: wellData.curves,
+				visibleIndices: indices,
+				brushedIndices: workbench.brushedDepthIndices,
+				holeSections: wellData.holeSections,
+				headerMudType: typeof headerMud === 'string' ? headerMud : null,
+				zonesColumn: wellData.zonesColumn,
+				tops: wellData.tops,
+				basis: resolvedBasis,
+				viewMode: bulkVolQcViewMode,
+				colorBy: bulkVolQcColorBy,
+				flushExponent: workbench.saturationParams.flushExponent ?? 0.2,
+				phitCutoff: workbench.saturationParams.phitCutoff,
+				swPayCutoff: workbench.saturationParams.swPayCutoff,
+				backendQc: wellData.flushedZoneQc,
+				formatDepth: (d) => `${depthFromMeters(d, depthDisplay.unit).toFixed(1)}${depthDisplay.unit}`
+			});
+			return { traces: built.traces, layout: built.layout };
+		}
+
 		if (effectiveMode === 'mud-gas') {
 			const unitMap = extractCurveUnitsFromHeader(wellData.header);
 			const minTg = workbench.saturationParams.mudGasMinTotal ?? 0;
@@ -12938,6 +12979,49 @@
 			void workbench.lithoParams.dryDoloRhob;
 			void workbench.lithoParams.fluidNphi;
 			void workbench.lithoParams.fluidRhob;
+		} else if (mode === 'bulk-vol-qc') {
+			for (const c of [
+				'PHIT',
+				'PHIE',
+				'SWT',
+				'SWE',
+				'SXOT',
+				'SXOE',
+				'SXO_TIER',
+				'SXO_EST',
+				'CBW',
+				'BVWE',
+				'BVW',
+				'BVHC',
+				'BVH_RES',
+				'BVH_MOV',
+				'GAS_FLAG',
+				'OIL_FLAG',
+				'UNC_FLAG',
+				'VGAS',
+				'VOIL',
+				'VUNC',
+				'SWIRR',
+				'BADHOLE',
+				'ROCK_FLAG',
+				'DRT',
+				'DEPT',
+				'DEPTH'
+			]) {
+				void wellData.curves[c];
+			}
+			void bulkVolQcViewMode;
+			void bulkVolQcColorBy;
+			void bulkVolQcBasis;
+			void wellData.holeSections;
+			void wellData.flushedZoneQc;
+			void wellData.tops;
+			void wellData.zonesColumn;
+			void workbench.saturationParams.method;
+			void workbench.saturationParams.flushExponent;
+			void workbench.saturationParams.phitCutoff;
+			void workbench.saturationParams.swPayCutoff;
+			void depthDisplay.unit;
 		} else if (mode === 'pickett') {
 			touchSampleFlagDeps();
 			void pickettView;
@@ -13562,6 +13646,32 @@
 			: null
 	);
 
+	let bulkVolQcSummary = $derived.by<BulkVolQcSummary | null>(() => {
+		if (effectiveMode !== 'bulk-vol-qc') return null;
+		const resolvedBasis: 'total' | 'effective' =
+			bulkVolQcBasis === 'auto'
+				? satCurvesForMethod(workbench.saturationParams.method).basis
+				: bulkVolQcBasis;
+		const headerMud =
+			(wellData.header as Record<string, any> | null | undefined)?.mud_type ?? null;
+		return buildBulkVolumesQcPlot({
+			curves: wellData.curves,
+			visibleIndices: wellData.visibleIndices,
+			brushedIndices: workbench.brushedDepthIndices,
+			holeSections: wellData.holeSections,
+			headerMudType: typeof headerMud === 'string' ? headerMud : null,
+			zonesColumn: wellData.zonesColumn,
+			tops: wellData.tops,
+			basis: resolvedBasis,
+			viewMode: bulkVolQcViewMode,
+			colorBy: bulkVolQcColorBy,
+			flushExponent: workbench.saturationParams.flushExponent ?? 0.2,
+			phitCutoff: workbench.saturationParams.phitCutoff,
+			swPayCutoff: workbench.saturationParams.swPayCutoff,
+			backendQc: wellData.flushedZoneQc
+		}).summary;
+	});
+
 	let tempPresSummary = $derived.by(() =>
 		effectiveMode === 'temp-pressure'
 			? buildTempPressurePlot({
@@ -13797,6 +13907,58 @@
 				>
 					Mud Gas{ftActive === 'mud_gas' ? ' ●' : ''} ↗
 				</button>
+			</div>
+		{/if}
+
+		{#if effectiveMode === 'bulk-vol-qc'}
+			<div class="flex flex-wrap items-center gap-1.5">
+				<div
+					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					title="Choose Bulk Volumes QC layout"
+				>
+					{#each [['dual', 'Dual', 'Buckles plot + Flushed-Zone Mobility QC (or OBM zonal breakdown)'], ['buckles', 'Buckles', 'Full-height Buckles plot (Porosity vs Sw with constant-BVW hyperbolas)'], ['mobility', bulkVolQcSummary?.isPureObm ? 'Zonal' : 'Sxo QC', bulkVolQcSummary?.isPureObm ? 'Zonal Bulk-Volume stacked breakdown (OBM)' : 'Full-height Flushed-Zone Mobility QC (Sxo vs Sw)']] as [vKey, vLbl, vTip]}
+						<button
+							type="button"
+							title={vTip}
+							onclick={() => (bulkVolQcViewMode = vKey as BulkVolQcViewMode)}
+							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {bulkVolQcViewMode ===
+							vKey
+								? 'bg-emerald-600 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{vLbl}
+						</button>
+					{/each}
+				</div>
+				<div
+					class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+					title="Porosity / Saturation basis for Buckles & Sxo axes"
+				>
+					{#each [['auto', 'Auto'], ['total', 'PHIT/SWT'], ['effective', 'PHIE/SWE']] as [bKey, bLbl]}
+						<button
+							type="button"
+							onclick={() => (bulkVolQcBasis = bKey as 'auto' | 'total' | 'effective')}
+							class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {bulkVolQcBasis ===
+							bKey
+								? 'bg-slate-800 font-semibold text-white'
+								: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+						>
+							{bLbl}
+						</button>
+					{/each}
+				</div>
+				<div class="flex items-center gap-1">
+					<span class="text-[10px] text-[var(--text-muted)]">Color:</span>
+					<select
+						bind:value={bulkVolQcColorBy}
+						class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0 text-[10px] font-medium text-[var(--text-primary)] focus:outline-none"
+					>
+						<option value="phase">Fluid Phase</option>
+						<option value="tier">Sxo Tier</option>
+						<option value="zone">Zone</option>
+						<option value="drt">Rock Type</option>
+					</select>
+				</div>
 			</div>
 		{/if}
 
@@ -14988,6 +15150,103 @@
 				{/each}
 			</div>
 		{/if}
+	{/if}
+
+	{#if effectiveMode === 'bulk-vol-qc' && bulkVolQcSummary && bulkVolQcSummary.validSamples > 0}
+		<div
+			class="flex shrink-0 flex-col gap-1 border-b border-[var(--border-hairline)] bg-slate-50/90 px-2.5 py-1.5 text-[10px]"
+		>
+			<!-- Row 1: Provenance + Volume Budget KPIs -->
+			<div class="mono-num flex flex-wrap items-center justify-between gap-x-2.5 gap-y-1 text-slate-700">
+				<div class="flex flex-wrap items-center gap-1.5">
+					<span
+						class="rounded-xs border border-slate-200 bg-white px-1.5 py-0 font-sans text-[9.5px] font-semibold text-slate-700"
+					>
+						{bulkVolQcSummary.scopeLabel}
+					</span>
+					{#if bulkVolQcSummary.tierCounts.rxo > 0}
+						<span
+							class="rounded-xs border border-emerald-200 bg-emerald-50 px-1.5 py-0 font-semibold text-emerald-800"
+							title="Measured flushed-zone resistivity (Tier 1 Rxo + downhole Rmf)"
+						>
+							Rxo {bulkVolQcSummary.tierPcts.rxo}%{#if bulkVolQcSummary.rxoCurve} ({bulkVolQcSummary.rxoCurve}){/if}
+						</span>
+					{/if}
+					{#if bulkVolQcSummary.tierCounts.poupon > 0}
+						<span
+							class="rounded-xs border border-slate-300 bg-slate-100 px-1.5 py-0 font-semibold text-slate-700"
+							title="Empirical Poupon flushed-zone fallback (Sxo = Swe^c)"
+						>
+							Sw^{bulkVolQcSummary.flushExponent.toFixed(1)} {bulkVolQcSummary.tierPcts.poupon}%
+						</span>
+					{/if}
+					{#if bulkVolQcSummary.tierCounts.obm > 0}
+						<span
+							class="rounded-xs border border-amber-300 bg-amber-50 px-1.5 py-0 font-semibold text-amber-900"
+							title="Oil-/synthetic-based mud collapsed to Total HC"
+						>
+							OBM {bulkVolQcSummary.tierPcts.obm}%
+						</span>
+					{/if}
+					{#if bulkVolQcSummary.medianRmf !== null}
+						<span
+							class="text-[9.5px] text-slate-600"
+							title="Median downhole mud-filtrate resistivity vs formation water resistivity"
+						>
+							Rmf: <strong>{bulkVolQcSummary.medianRmf.toFixed(3)}</strong>{#if bulkVolQcSummary.rmfOverRw !== null} · Rmf/Rw: <strong>{bulkVolQcSummary.rmfOverRw.toFixed(1)}×</strong>{/if}
+						</span>
+					{/if}
+				</div>
+				<span
+					class="text-[9.5px] font-semibold {bulkVolQcSummary.maxClosureError < 1e-4
+						? 'text-emerald-700'
+						: 'text-amber-700'}"
+					title="Mass-balance closure check: max |CBW + BVWE + BVHC − PHIT|"
+				>
+					Σ = PHIT {bulkVolQcSummary.maxClosureError < 1e-4 ? '✓' : `(Δ ${bulkVolQcSummary.maxClosureError.toFixed(4)})`}
+				</span>
+			</div>
+
+			<!-- Row 2: Mean Bulk Volume Budget -->
+			<div class="mono-num flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[9.5px] text-slate-700">
+				<span>PHIT: <strong>{bulkVolQcSummary.meanPhit?.toFixed(3) ?? '—'}</strong></span>
+				<span class="text-slate-600">CBW: <strong>{bulkVolQcSummary.meanCbw?.toFixed(3) ?? '—'}</strong></span>
+				<span class="text-sky-700">Eff W: <strong>{bulkVolQcSummary.meanBvwe?.toFixed(3) ?? '—'}</strong></span>
+				{#if bulkVolQcSummary.isPureObm}
+					<span class="text-emerald-700">
+						Tot HC (OBM): <strong>{bulkVolQcSummary.meanBvhc?.toFixed(3) ?? '—'}</strong>
+					</span>
+				{:else}
+					<span class="text-emerald-900">
+						Res HC: <strong>{bulkVolQcSummary.meanBvhRes?.toFixed(3) ?? '—'}</strong>
+					</span>
+					<span class="text-emerald-700">
+						Mov HC: <strong>{bulkVolQcSummary.meanBvhMov?.toFixed(3) ?? '—'}</strong>
+					</span>
+					{#if bulkVolQcSummary.movablePct !== null}
+						<span class="rounded-xs bg-emerald-100 px-1 py-0 font-bold text-emerald-800">
+							{bulkVolQcSummary.movablePct.toFixed(0)}% movable
+						</span>
+					{/if}
+				{/if}
+			</div>
+
+			<!-- Row 3: Automated QC Diagnostic Alerts (when any trigger) -->
+			{#if bulkVolQcSummary.alerts.length > 0}
+				<div class="flex flex-wrap items-center gap-1 pt-0.5">
+					{#each bulkVolQcSummary.alerts as alert}
+						<span
+							title={alert.detail}
+							class="rounded-xs border px-1.5 py-0 text-[9px] font-semibold {alert.severity === 'warn'
+								? 'border-amber-300 bg-amber-50 text-amber-900'
+								: 'border-sky-200 bg-sky-50 text-sky-900'}"
+						>
+							{alert.severity === 'warn' ? '⚠' : 'ℹ'} {alert.title}
+						</span>
+					{/each}
+				</div>
+			{/if}
+		</div>
 	{/if}
 
 	{#if effectiveMode === 'hc-corr-qc' && hcQcSummary && hcQcSummary.totalSamples > 0}

@@ -167,6 +167,9 @@ from quick_pp.rock_type import (
     train_and_validate_rock_type_classifier,
 )
 from quick_pp.saturation import (
+    SXO_TIER_OBM,
+    SXO_TIER_POUPON,
+    SXO_TIER_RXO,
     archie_saturation,
     compute_bulk_volumes,
     compute_continuous_m,
@@ -13818,6 +13821,70 @@ def workspace_saturation(
         bvh_res_s = pd.Series(bv_result["BVH_RES"], index=df.index, dtype=float)
         bvh_mov_s = pd.Series(bv_result["BVH_MOV"], index=df.index, dtype=float)
 
+        valid_sat_mask = primary_swt.notna().to_numpy(
+            dtype=bool
+        ) & phit_bulk.notna().to_numpy(dtype=bool)
+        tier_arr = np.asarray(sxo_result["SXO_TIER"], dtype=int)
+        sxot_arr = np.asarray(sxo_result["SXOT"], dtype=float)
+        swt_arr = primary_swt.to_numpy(dtype=float)
+        t1_hc_mask = (
+            valid_sat_mask
+            & (tier_arr == SXO_TIER_RXO)
+            & (swt_arr < 0.90)
+            & np.isfinite(sxot_arr)
+        )
+        n_t1_hc = int(np.sum(t1_hc_mask))
+        clamped_floor_pct = (
+            round(
+                100.0
+                * float(np.sum(t1_hc_mask & (sxot_arr <= swt_arr + 1e-4)))
+                / n_t1_hc,
+                1,
+            )
+            if n_t1_hc > 0
+            else 0.0
+        )
+        clamped_ceil_pct = (
+            round(
+                100.0 * float(np.sum(t1_hc_mask & (sxot_arr >= 1.0 - 1e-4))) / n_t1_hc,
+                1,
+            )
+            if n_t1_hc > 0
+            else 0.0
+        )
+        rmf_valid = rmf_dh_arr[
+            valid_sat_mask & (~is_obm_arr) & np.isfinite(rmf_dh_arr) & (rmf_dh_arr > 0)
+        ]
+        rw_valid = rw_arr[valid_sat_mask & np.isfinite(rw_arr) & (rw_arr > 0)]
+        med_rmf = round(float(np.median(rmf_valid)), 4) if rmf_valid.size > 0 else None
+        med_rw = round(float(np.median(rw_valid)), 4) if rw_valid.size > 0 else None
+        flushed_zone_qc = {
+            "rxo_curve": _selected_rxo,
+            "flush_exponent": float(req.flush_exponent),
+            "median_rmf": med_rmf,
+            "median_rw": med_rw,
+            "rmf_over_rw": round(med_rmf / med_rw, 2)
+            if (med_rmf and med_rw and med_rw > 0)
+            else None,
+            "tier_counts": {
+                "rxo": int(np.sum(valid_sat_mask & (tier_arr == SXO_TIER_RXO))),
+                "poupon": int(np.sum(valid_sat_mask & (tier_arr == SXO_TIER_POUPON))),
+                "obm": int(np.sum(valid_sat_mask & (tier_arr == SXO_TIER_OBM))),
+                "badhole_degraded": int(
+                    np.sum(
+                        valid_sat_mask
+                        & (tier_arr == SXO_TIER_POUPON)
+                        & bh_sxo_arr
+                        & (~is_obm_arr)
+                        & np.isfinite(rxo_arr)
+                        & (rxo_arr > 0)
+                    )
+                ),
+            },
+            "clamped_floor_pct": clamped_floor_pct,
+            "clamped_ceil_pct": clamped_ceil_pct,
+        }
+
         out_df = pd.DataFrame(
             {
                 "DEPTH": df["DEPTH"],
@@ -13979,6 +14046,8 @@ def workspace_saturation(
                 "sat_basis": resolved_sat_basis,
                 "enforce_fluid_segregation": bool(req.enforce_fluid_segregation),
                 "allow_unconfirmed": bool(req.allow_unconfirmed),
+                "flush_exponent": float(req.flush_exponent),
+                "rxo_curve": req.rxo_curve or "",
             },
             persist_db=bool(req.save),
         )
@@ -13990,6 +14059,7 @@ def workspace_saturation(
             "saved": req.save,
             "saved_rows": saved_rows,
             "contacts": detected_contacts,
+            "flushed_zone_qc": flushed_zone_qc,
             "fluid_systems_applied": (
                 {
                     "water_salinity": fluid_salinity_meta,

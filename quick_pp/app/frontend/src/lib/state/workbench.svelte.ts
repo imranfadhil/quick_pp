@@ -383,6 +383,8 @@ export interface SaturationModelParams {
 	vshCutoff: number;
 	enforceSegregation: boolean;
 	allowUnconfirmed: boolean;
+	flushExponent: number;
+	rxoCurve: string;
 	waterLegIntervalMode: 'zone' | 'depth';
 	waterLegSelectedZone: string | null;
 	waterLegTopDepth: number | null;
@@ -1551,6 +1553,8 @@ class WorkbenchState {
 		vshCutoff: 0.50,
 		enforceSegregation: true,
 		allowUnconfirmed: true,
+		flushExponent: 0.2,
+		rxoCurve: '',
 		waterLegIntervalMode: 'zone',
 		waterLegSelectedZone: null,
 		waterLegTopDepth: null,

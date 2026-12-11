@@ -7186,12 +7186,14 @@
 							class="mono-num flex items-center justify-between gap-0.5 text-[8px] leading-none font-semibold whitespace-nowrap text-slate-700"
 						>
 							<span>0</span>
-							<span
-								class="truncate font-sans text-[8px] font-bold text-slate-800"
-								title="Bulk Volumes (v/v): scales rightward with higher porosity & hydrocarbon volume"
+							<button
+								type="button"
+								onclick={() => (workbench.crossplotTemplateOverride = 'bulk-vol-qc')}
+								class="truncate font-sans text-[8px] font-bold text-slate-800 hover:text-emerald-700 hover:underline"
+								title="Bulk Volumes (v/v) — click to open right-pane Buckles & Flushed-Zone Mobility QC"
 							>
 								BULK VOL ►
-							</span>
+							</button>
 							<button
 								type="button"
 								onclick={cycleBulkVolScale}
