@@ -281,6 +281,8 @@ export interface LithoEndpointParams {
 	badholeNphiDcaliThreshold: number;
 	badholeNphiMaxThreshold: number;
 	badholeUseEnvCorrInMild: boolean;
+	/** Account for solid kerogen (VKERO from TOC) in matrix density and porosity in organic shales. */
+	applyKerogenCorrection: boolean;
 	/** Continuous apparent fluid density (RHO_FL) engine mode. */
 	fluidDensityMode: 'static' | 'zonal_coupled' | 'iterative_sxo';
 	fluidDensityUseHoleSections: boolean;
@@ -391,6 +393,10 @@ export interface SaturationModelParams {
 	vshCutoff: number;
 	enforceSegregation: boolean;
 	allowUnconfirmed: boolean;
+	/** Enforce physical Dual-Water clay-bound water floor SWT >= SWB (1 - PHIE/PHIT). */
+	enforceSwbFloor: boolean;
+	/** Exclude organic-rich source rock shales (SOURCE_ROCK_FLAG=1) from conventional pay fluid typing. */
+	excludeSourceRockPay: boolean;
 	flushExponent: number;
 	rxoCurve: string;
 	waterLegIntervalMode: 'zone' | 'depth';
@@ -1452,6 +1458,7 @@ class WorkbenchState {
 		badholeNphiDcaliThreshold: 3.5,
 		badholeNphiMaxThreshold: 0.45,
 		badholeUseEnvCorrInMild: true,
+		applyKerogenCorrection: true,
 		fluidDensityMode: 'static',
 		fluidDensityUseHoleSections: true,
 		fluidDensityMudType: 'WBM',
@@ -1585,6 +1592,8 @@ class WorkbenchState {
 		vshCutoff: 0.50,
 		enforceSegregation: true,
 		allowUnconfirmed: true,
+		enforceSwbFloor: true,
+		excludeSourceRockPay: true,
 		flushExponent: 0.2,
 		rxoCurve: '',
 		waterLegIntervalMode: 'zone',

@@ -37,6 +37,9 @@ CLEAN_CPI_CORE_CURVES: Tuple[str, ...] = (
     "VSILT",
     "VCALC",
     "VDOLO",
+    "VCOAL",
+    "VKERO",
+    "TOC",
     "PHIE",
     "PHIT",
     "PHI_VUG",
@@ -61,8 +64,16 @@ CLEAN_CPI_CORE_CURVES: Tuple[str, ...] = (
     "NTG_RES",
     "RES_FLAG",
     "PAY_FLAG",
+    "COAL_FLAG",
+    "SOURCE_ROCK_FLAG",
+    "NON_RES_FLAG",
     "BADHOLE",
     "HC_FLAG",
+    "PHIT_MOD",
+    "PHIE_MOD",
+    "SWT_MOD",
+    "SWE_MOD",
+    "PERM_MOD",
 )
 
 CLEAN_CPI_UNCERTAINTY_CURVES: Tuple[str, ...] = (
@@ -121,6 +132,154 @@ def select_clean_cpi_columns(
     if "DEPTH" not in present and "DEPTH" in df.columns:
         present.insert(0, "DEPTH")
     return present
+
+
+def condition_curves_for_geomodel(
+    df: pd.DataFrame,
+    cutoffs: Optional[Dict[str, float]] = None,
+    poro_sat_basis: str = "TOTAL",
+    non_res_mode: str = "clip",
+    exclude_badhole: bool = False,
+    suffix: str = "_MOD",
+) -> pd.DataFrame:
+    """Create geomodel/simulator handover-conditioned curves alongside raw diagnostic CPI logs.
+
+    Industry best practice preserves unclipped raw petrophysical curves (``PHIT``, ``PHIE``,
+    ``SWT``, ``SWE``, ``PERM``) for auditability and cutoff sensitivity, while exporting
+    dedicated conditioned curves (``*_MOD`` + ``NON_RES_FLAG``) so non-reservoir shales,
+    coal seams, and organic-rich source rocks never bleed false hydrocarbon saturation or
+    permeability into adjacent reservoir grid cells during 3D static/dynamic upscaling.
+
+    Args:
+        df: Well CPI DataFrame. Raw input columns are never modified in place.
+        cutoffs: Optional dict with ``VSHALE``/``VCLAY``, ``PHIT``/``PHIE``, and optional ``PERM`` cutoffs.
+        poro_sat_basis: Active basis (``'TOTAL'`` or ``'EFFECTIVE'``).
+        non_res_mode: ``'clip'`` (default: ``PHIE_MOD=0``, ``SWT_MOD=1``, ``SWE_MOD=1``, ``PERM_MOD=0``,
+            coal ``PHIT_MOD=0`` while preserving non-coal shale total bound-water porosity) or
+            ``'null'`` (sets ``*_MOD`` curves to ``NaN`` in non-reservoir for facies-constrained upscaling).
+        exclude_badhole: When True, also treat ``BADHOLE >= 0.5`` as non-reservoir in ``*_MOD``.
+        suffix: Suffix appended to conditioned output mnemonics (default ``'_MOD'``).
+
+    Returns:
+        Copy of ``df`` with ``NON_RES_FLAG`` and conditioned ``PHIT_MOD`` / ``PHIE_MOD`` /
+        ``SWT_MOD`` / ``SWE_MOD`` / ``PERM_MOD`` columns added for each source curve present.
+    """
+    if df is None or df.empty:
+        return df.copy() if isinstance(df, pd.DataFrame) else pd.DataFrame()
+
+    out = df.copy()
+    n = len(out)
+    mode = str(non_res_mode or "clip").strip().lower()
+    basis_u = str(poro_sat_basis or "TOTAL").strip().upper()
+
+    coal_mask = np.zeros(n, dtype=bool)
+    for ccol in ("COAL_FLAG", "VCOAL"):
+        if ccol in out.columns:
+            coal_mask |= (
+                pd.to_numeric(out[ccol], errors="coerce")
+                .fillna(0.0)
+                .to_numpy(dtype=float)
+                >= 0.5
+            )
+
+    sr_mask = np.zeros(n, dtype=bool)
+    if "SOURCE_ROCK_FLAG" in out.columns:
+        sr_mask |= (
+            pd.to_numeric(out["SOURCE_ROCK_FLAG"], errors="coerce")
+            .fillna(0.0)
+            .to_numpy(dtype=float)
+            >= 0.5
+        )
+
+    bh_mask = np.zeros(n, dtype=bool)
+    if exclude_badhole and "BADHOLE" in out.columns:
+        bh_mask |= (
+            pd.to_numeric(out["BADHOLE"], errors="coerce")
+            .fillna(0.0)
+            .to_numpy(dtype=float)
+            >= 0.5
+        )
+
+    non_res = coal_mask | sr_mask | bh_mask
+
+    has_res_flag = (
+        "RES_FLAG" in out.columns
+        and pd.to_numeric(out["RES_FLAG"], errors="coerce").notna().any()
+    )
+    if has_res_flag:
+        rf = pd.to_numeric(out["RES_FLAG"], errors="coerce").to_numpy(dtype=float)
+        non_res |= np.isfinite(rf) & (rf < 0.5)
+    elif cutoffs:
+        c_up = {str(k).upper(): float(v) for k, v in cutoffs.items() if v is not None}
+        vsh_cut = c_up.get("VSHALE", c_up.get("VSH", c_up.get("VCLAY")))
+        phi_cut = (
+            c_up.get("PHIE", c_up.get("PHIT", c_up.get("PHI")))
+            if basis_u == "EFFECTIVE"
+            else c_up.get("PHIT", c_up.get("PHIE", c_up.get("PHI")))
+        )
+        perm_cut = c_up.get("PERM", c_up.get("K", c_up.get("PERM_MIN")))
+
+        vsh_col = next(
+            (c for c in ("VSHALE", "VCLAY", "VSH", "VCL") if c in out.columns), None
+        )
+        if vsh_cut is not None and vsh_col is not None:
+            vsh_v = pd.to_numeric(out[vsh_col], errors="coerce").to_numpy(dtype=float)
+            non_res |= np.isfinite(vsh_v) & (vsh_v > float(vsh_cut))
+
+        phi_col = (
+            next((c for c in ("PHIE", "PHIT") if c in out.columns), None)
+            if basis_u == "EFFECTIVE"
+            else next((c for c in ("PHIT", "PHIE") if c in out.columns), None)
+        )
+        if phi_cut is not None and phi_col is not None:
+            phi_v = pd.to_numeric(out[phi_col], errors="coerce").to_numpy(dtype=float)
+            non_res |= np.isfinite(phi_v) & (phi_v < float(phi_cut))
+
+        perm_col = next((c for c in ("PERM_TRANS", "PERM") if c in out.columns), None)
+        if perm_cut is not None and perm_col is not None:
+            k_v = pd.to_numeric(out[perm_col], errors="coerce").to_numpy(dtype=float)
+            non_res |= np.isfinite(k_v) & (k_v < float(perm_cut))
+    elif "FLUID_TYPE" in out.columns:
+        ft = out["FLUID_TYPE"].astype(str).str.upper().str.strip().to_numpy()
+        non_res |= ft == "NON_RESERVOIR"
+
+    out["NON_RES_FLAG"] = non_res.astype(int)
+
+    if "PHIT" in out.columns:
+        phit_m = pd.to_numeric(out["PHIT"], errors="coerce").to_numpy(dtype=float)
+        if mode == "null":
+            phit_m = np.where(non_res, np.nan, phit_m)
+        else:
+            # Preserve total bound-water porosity in shales (for density/seismic tie), zero only coal
+            phit_m = np.where(coal_mask, 0.0, phit_m)
+        out[f"PHIT{suffix}"] = phit_m
+
+    if "PHIE" in out.columns:
+        phie_m = pd.to_numeric(out["PHIE"], errors="coerce").to_numpy(dtype=float)
+        phie_m = np.where(non_res, np.nan if mode == "null" else 0.0, phie_m)
+        out[f"PHIE{suffix}"] = phie_m
+
+    if "SWT" in out.columns:
+        swt_m = pd.to_numeric(out["SWT"], errors="coerce").to_numpy(dtype=float)
+        swt_m = np.where(non_res, np.nan if mode == "null" else 1.0, swt_m)
+        out[f"SWT{suffix}"] = swt_m
+
+    if "SWE" in out.columns:
+        swe_m = pd.to_numeric(out["SWE"], errors="coerce").to_numpy(dtype=float)
+        swe_m = np.where(non_res, np.nan if mode == "null" else 1.0, swe_m)
+        out[f"SWE{suffix}"] = swe_m
+
+    perm_src = (
+        "PERM_TRANS"
+        if "PERM_TRANS" in out.columns
+        else ("PERM" if "PERM" in out.columns else None)
+    )
+    if perm_src is not None:
+        k_m = pd.to_numeric(out[perm_src], errors="coerce").to_numpy(dtype=float)
+        k_m = np.where(non_res, np.nan if mode == "null" else 0.0, k_m)
+        out[f"PERM{suffix}"] = k_m
+
+    return out
 
 
 def build_static_reservoir_summaries(

@@ -508,6 +508,14 @@
 				return typeof v === 'number' && Number.isFinite(v) ? v : null;
 			});
 		};
+		const pickStrVis = (mnem: string): (string | null)[] => {
+			const arr = curves[mnem] as unknown[] | undefined;
+			if (!arr || arr.length === 0) return [];
+			return vis.map((idx) => {
+				const v = arr[idx];
+				return typeof v === 'string' && v.trim() ? v : null;
+			});
+		};
 		const deptArr = curves['DEPT'] ?? curves['DEPTH'] ?? [];
 		const depthsVis = vis.map((idx) => {
 			const v = deptArr[idx];
@@ -531,6 +539,10 @@
 			gasFlag: pickVis('GAS_FLAG'),
 			oilFlag: pickVis('OIL_FLAG'),
 			uncFlag: pickVis('UNC_FLAG'),
+			hcFlag: pickVis('HC_FLAG'),
+			fluidType: pickStrVis('FLUID_TYPE'),
+			sourceRockFlag: pickVis('SOURCE_ROCK_FLAG'),
+			coalFlag: pickVis('COAL_FLAG'),
 			vgas: pickVis('VGAS'),
 			voil: pickVis('VOIL'),
 			vunc: pickVis('VUNC'),
@@ -4416,6 +4428,14 @@
 			const headerMud =
 				(wellData.header as Record<string, any> | null | undefined)?.mud_type ?? null;
 			const mdDepthDec = decimateSvg(pick('DEPT').length ? pick('DEPT') : pick('DEPTH'));
+			const fluidTypeArr = wellData.curves['FLUID_TYPE'] as unknown[] | undefined;
+			const fluidTypeVis =
+				fluidTypeArr && fluidTypeArr.length > 0
+					? indices.map((i) => {
+							const v = fluidTypeArr[i];
+							return typeof v === 'string' && v.trim() ? v : null;
+						})
+					: [];
 			const bvSeriesDec = computeBulkVolumeSeries({
 				depths: mdDepthDec,
 				phit: decimateSvg(pick('PHIT')),
@@ -4432,6 +4452,10 @@
 				gasFlag: decimateSvg(pick('GAS_FLAG')),
 				oilFlag: decimateSvg(pick('OIL_FLAG')),
 				uncFlag: decimateSvg(pick('UNC_FLAG')),
+				hcFlag: decimateSvg(pick('HC_FLAG')),
+				fluidType: decimateSvg(fluidTypeVis),
+				sourceRockFlag: decimateSvg(pick('SOURCE_ROCK_FLAG')),
+				coalFlag: decimateSvg(pick('COAL_FLAG')),
 				vgas: decimateSvg(pick('VGAS')),
 				voil: decimateSvg(pick('VOIL')),
 				vunc: decimateSvg(pick('VUNC')),
@@ -9057,7 +9081,13 @@
 							>
 								<span>BULK VOL</span>
 								{#if bulkVolCursorInfo}
-									{#if bulkVolCursorInfo.isObm}
+									{#if bulkVolCursorInfo.phase === 'non_reservoir'}
+										<span
+											class="rounded-2xs bg-slate-200 px-1 py-0 text-[6.5px] font-bold text-slate-700"
+											title="Non-reservoir / source-rock / non-pay interval"
+											>Non-Res</span
+										>
+									{:else if bulkVolCursorInfo.isObm}
 										<span class="rounded-2xs bg-amber-100 px-1 py-0 text-[6.5px] font-bold text-amber-900"
 											>OBM</span
 										>
@@ -9089,7 +9119,17 @@
 										<span>{bulkVolCursorInfo.bvwFree.toFixed(3)}</span>
 									</div>
 								{/if}
-								{#if bulkVolCursorInfo.isObm}
+								{#if bulkVolCursorInfo.phase === 'non_reservoir'}
+									<div class="mono-num flex items-center justify-between border-t border-slate-200/80 pt-0.5">
+										<span
+											class="font-semibold"
+											style="color: {BULK_VOL_COLORS.nonResHex}"
+											title="Apparent PHIT - BVW gap in non-reservoir / organic-shale rock (excluded from pay)"
+											>Non-Res Gap</span
+										>
+										<span class="text-slate-600">{bulkVolCursorInfo.bvhc.toFixed(3)}</span>
+									</div>
+								{:else if bulkVolCursorInfo.isObm}
 									<div class="mono-num flex items-center justify-between border-t border-slate-200/80 pt-0.5">
 										<span
 											class="font-bold"

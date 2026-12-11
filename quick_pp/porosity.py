@@ -314,6 +314,102 @@ def density_porosity(rhob, rho_matrix, rho_fluid: float = 1.0):
     return phi_d
 
 
+def kerogen_corrected_density_porosity(
+    rhob,
+    rho_ma_inorg,
+    vkero,
+    rho_fluid: float = 1.0,
+    rho_kerogen: float = 1.20,
+):
+    """Compute exact kerogen-corrected total density porosity and effective matrix density.
+
+    Solves the exact bulk-volume density balance treating solid kerogen (``vkero``, bulk v/v)
+    as part of the solid rock matrix rather than pore space:
+
+    .. math::
+
+        \\rho_b = (1 - \\phi_t - V_{ker}) \\rho_{ma,inorg} + V_{ker} \\rho_{ker} + \\phi_t \\rho_{fl}
+
+    giving closed-form total porosity and solid-matrix-normalized effective grain density:
+
+    .. math::
+
+        \\phi_t = \\frac{\\rho_{ma,inorg} - \\rho_b - V_{ker}(\\rho_{ma,inorg} - \\rho_{ker})}{\\rho_{ma,inorg} - \\rho_{fl}},
+        \\qquad
+        \\rho_{ma,eff} = \\rho_{ma,inorg} - \\frac{V_{ker}}{1 - \\phi_t}(\\rho_{ma,inorg} - \\rho_{ker})
+
+    Args:
+        rhob (np.ndarray or float): Bulk density log (g/cc).
+        rho_ma_inorg (np.ndarray or float): Inorganic mineral matrix density (g/cc).
+        vkero (np.ndarray or float): Bulk solid kerogen volume fraction (v/v).
+        rho_fluid (np.ndarray or float, optional): Pore fluid density (g/cc). Defaults to 1.0.
+        rho_kerogen (float, optional): Kerogen grain density (g/cc). Defaults to 1.20.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray]: ``(phi_d_corr, rho_ma_eff)``.
+    """
+    rhob_a = np.asarray(rhob, dtype=float)
+    rho_ma_a = np.asarray(rho_ma_inorg, dtype=float)
+    vk_a = np.clip(np.nan_to_num(np.asarray(vkero, dtype=float), nan=0.0), 0.0, 0.50)
+    rho_fl_a = np.asarray(rho_fluid, dtype=float)
+
+    denom = np.where(np.abs(rho_ma_a - rho_fl_a) > 1e-6, rho_ma_a - rho_fl_a, np.nan)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        phi_d = (rho_ma_a - rhob_a - vk_a * (rho_ma_a - float(rho_kerogen))) / denom
+        phi_solid = np.clip(
+            1.0 - np.clip(np.nan_to_num(phi_d, nan=0.0), 0.0, 0.80), 0.20, 1.0
+        )
+        f_ker_mat = np.clip(vk_a / phi_solid, 0.0, 0.90)
+        rho_ma_eff = rho_ma_a - f_ker_mat * (rho_ma_a - float(rho_kerogen))
+    return phi_d, rho_ma_eff
+
+
+def kerogen_strip_logs(
+    rhob,
+    nphi,
+    vkero,
+    rho_kerogen: float = 1.20,
+    nphi_kerogen: float = 0.65,
+):
+    """Strip solid bulk kerogen response from bulk density and neutron logs.
+
+    Maps bulk ``(RHOB, NPHI)`` to kerogen-free inorganic-plus-pore rock space:
+
+    .. math::
+
+        \\rho_{b,inorg} = \\frac{\\rho_b - V_{ker} \\rho_{ker}}{1 - V_{ker}},
+        \\qquad
+        \\text{NPHI}_{inorg} = \\frac{\\text{NPHI} - V_{ker} \\text{NPHI}_{ker}}{1 - V_{ker}}
+
+    Multiplying any porosity computed in the stripped space by ``(1 - V_{ker})``
+    recovers the exact bulk-volume-conserved total porosity across ``den``,
+    ``neu_den``, and ``avg_*`` porosity methods.
+
+    Args:
+        rhob (np.ndarray): Bulk density log (g/cc).
+        nphi (np.ndarray): Neutron porosity log (v/v).
+        vkero (np.ndarray): Bulk kerogen volume fraction (v/v).
+        rho_kerogen (float, optional): Kerogen grain density (g/cc). Defaults to 1.20.
+        nphi_kerogen (float, optional): Kerogen apparent neutron hydrogen index (v/v). Defaults to 0.65.
+
+    Returns:
+        tuple[np.ndarray, np.ndarray, np.ndarray]: ``(rhob_inorg, nphi_inorg, rock_scale)``
+        where ``rock_scale = 1.0 - vkero_clipped``.
+    """
+    rhob_a = np.asarray(rhob, dtype=float)
+    nphi_a = np.asarray(nphi, dtype=float)
+    vk_a = np.clip(np.nan_to_num(np.asarray(vkero, dtype=float), nan=0.0), 0.0, 0.50)
+    scale = 1.0 - vk_a
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rhob_inorg = np.where(
+            vk_a > 1e-6, (rhob_a - vk_a * float(rho_kerogen)) / scale, rhob_a
+        )
+        nphi_inorg = np.where(
+            vk_a > 1e-6, (nphi_a - vk_a * float(nphi_kerogen)) / scale, nphi_a
+        )
+    return rhob_inorg, nphi_inorg, scale
+
+
 def dt_matrix(
     vsand=0,
     vclay=0,

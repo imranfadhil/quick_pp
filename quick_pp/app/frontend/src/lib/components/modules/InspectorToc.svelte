@@ -194,6 +194,25 @@
 		const netRichRatio = total > 0 ? (richCount / total) * 100 : 0;
 		const netGoodRatio = total > 0 ? (goodCount / total) * 100 : 0;
 
+		const vkArr = wellData.curves['VKERO'];
+		const srArr = wellData.curves['SOURCE_ROCK_FLAG'];
+		let vkSum = 0;
+		let vkMax = 0;
+		let vkCount = 0;
+		let srCount = 0;
+		for (const i of vis) {
+			const vk = vkArr?.[i];
+			if (typeof vk === 'number' && Number.isFinite(vk)) {
+				vkSum += vk;
+				if (vk > vkMax) vkMax = vk;
+				vkCount++;
+			}
+			const sr = srArr?.[i];
+			if (typeof sr === 'number' && sr >= 0.5) {
+				srCount++;
+			}
+		}
+
 		return {
 			count: validVals.length,
 			mean: Number(mean.toFixed(2)),
@@ -201,7 +220,10 @@
 			max: Number(max.toFixed(2)),
 			p50: Number(p50.toFixed(2)),
 			netRichPct: Number(netRichRatio.toFixed(1)),
-			netGoodPct: Number(netGoodRatio.toFixed(1))
+			netGoodPct: Number(netGoodRatio.toFixed(1)),
+			meanVkero: vkCount > 0 ? Number((vkSum / vkCount).toFixed(3)) : null,
+			maxVkero: vkCount > 0 ? Number(vkMax.toFixed(3)) : null,
+			sourceRockPct: total > 0 && srArr ? Number(((srCount / total) * 100).toFixed(1)) : null
 		};
 	});
 
@@ -589,6 +611,16 @@
 								>{tocSummary.netGoodPct}%</strong
 							> of interval
 						</div>
+						{#if tocSummary.meanVkero !== null}
+							<div class="mt-1 border-t border-[var(--border-hairline)] pt-1">
+								Solid Kerogen (<span class="font-mono">VKERO</span>): mean
+								<strong>{tocSummary.meanVkero}</strong> · peak
+								<strong>{tocSummary.maxVkero}</strong> v/v
+								{#if tocSummary.sourceRockPct !== null}
+									· Flagged Shale: <strong>{tocSummary.sourceRockPct}%</strong>
+								{/if}
+							</div>
+						{/if}
 					</div>
 				</div>
 			{:else}

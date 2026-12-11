@@ -10,7 +10,7 @@ This module provides petrophysical fluid typing and formation pressure analysis 
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -909,6 +909,7 @@ def classify_fluid_types(
     min_total_gas: float = 0.0,
     cutoff_sw_col: Optional[str] = None,
     cutoff_phi_col: Optional[str] = None,
+    exclude_mask: Optional[Union[np.ndarray, pd.Series]] = None,
 ) -> pd.DataFrame:
     """Classify reservoir fluid types (GAS, OIL, UNCONFIRMED, WATER) from log curves.
 
@@ -1061,6 +1062,12 @@ def classify_fluid_types(
         & (phi_c >= min(float(phit_cutoff), 0.03))
         & (vsh <= max(float(vsh_cutoff) + 0.10, 0.60))
     )
+    if exclude_mask is not None:
+        excl = pd.Series(
+            np.asarray(exclude_mask, dtype=bool), index=out.index, dtype=bool
+        )
+        is_res = is_res & (~excl)
+        is_hc = is_hc & (~excl)
     is_water = is_res & (sw_c > float(sw_cutoff)) & sw_c.notna()
 
     # 2. Compute Apparent Hydrocarbon Density RHO_HC

@@ -1269,6 +1269,7 @@
 						gr_clean: lp.grClean,
 						gr_clay: lp.grClay,
 						grain_density_correlation: grainDensityCorrelationBody(),
+						apply_kerogen_correction: lp.applyKerogenCorrection ?? true,
 						...carbArgs,
 						...gammaArgs,
 						...coalArgs,
@@ -3900,6 +3901,28 @@
 				{:else}
 					Evaluates NPHI/RHOB normally without overriding washout intervals.
 				{/if}
+			</div>
+
+			<div class="mt-2 rounded-xs border border-slate-200 bg-slate-50/80 px-2 py-1.5 text-[10px]">
+				<label
+					class="flex cursor-pointer items-center justify-between gap-2 font-medium text-slate-800"
+					title="Treats solid kerogen (VKERO from TOC in shales with Vsh >= 0.40) as part of the rock matrix rather than pore space, preventing inflated PHIT/PHIE in organic-rich source rocks while leaving clean reservoir sands untouched"
+				>
+					<span class="flex items-center gap-1.5">
+						<input
+							type="checkbox"
+							bind:checked={workbench.lithoParams.applyKerogenCorrection}
+							onchange={() => executeLithoPoro(false)}
+							class="h-3.5 w-3.5 rounded-xs border-slate-400 text-slate-700"
+						/>
+						<span>Kerogen Matrix Correction (TOC → VKERO)</span>
+					</span>
+					<span class="rounded-2xs bg-slate-200 px-1 py-0.5 font-mono text-[8.5px] font-bold text-slate-700">
+						{(wellData.curves['TOC']?.length ?? 0) > 0 || (wellData.curves['VKERO']?.length ?? 0) > 0
+							? 'TOC Active'
+							: 'Auto'}
+					</span>
+				</label>
 			</div>
 		</ParameterSection>
 

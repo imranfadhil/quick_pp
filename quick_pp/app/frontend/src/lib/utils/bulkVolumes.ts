@@ -20,7 +20,7 @@ export const BULK_VOL_SCALE_PRESETS = [0.3, 0.5, 1.0] as const;
 export type BulkVolScaleMax = (typeof BULK_VOL_SCALE_PRESETS)[number];
 export const DEFAULT_BULK_VOL_SCALE: BulkVolScaleMax = 0.5;
 
-export type BulkVolFluidPhase = 'gas' | 'oil' | 'unconfirmed' | 'water';
+export type BulkVolFluidPhase = 'gas' | 'oil' | 'unconfirmed' | 'water' | 'non_reservoir';
 export type BulkVolProvenance = 'rxo' | 'poupon' | 'sxo_est' | 'obm' | 'mixed' | 'none';
 
 export interface HoleSectionMudLike {
@@ -117,7 +117,10 @@ export const BULK_VOL_COLORS = {
 		gas: 'rgba(239, 68, 68, 0.70)',
 		oil: 'rgba(22, 163, 74, 0.70)',
 		unconfirmed: 'rgba(245, 158, 11, 0.64)'
-	}
+	},
+	// Non-reservoir / organic-shale / non-pay apparent BVW->PHIT gap (muted neutral slate, never shaded as pay HC)
+	nonResFill: 'rgba(148, 163, 184, 0.30)',
+	nonResHex: '#64748B'
 } as const;
 
 function finite(v: unknown): number | null {
@@ -204,6 +207,10 @@ export function computeBulkVolumeSeries(input: {
 	gasFlag?: readonly (number | null)[];
 	oilFlag?: readonly (number | null)[];
 	uncFlag?: readonly (number | null)[];
+	hcFlag?: readonly (number | null)[];
+	fluidType?: readonly (string | number | null | undefined)[];
+	sourceRockFlag?: readonly (number | null)[];
+	coalFlag?: readonly (number | null)[];
 	vgas?: readonly (number | null)[];
 	voil?: readonly (number | null)[];
 	vunc?: readonly (number | null)[];
@@ -293,20 +300,38 @@ export function computeBulkVolumeSeries(input: {
 			bvwFreeOut[i] = Math.max(0, bvwV - bvwIrrV);
 		}
 
-		// Fluid phase classification for phase-colored HC bands
+		// Fluid phase classification for phase-colored HC bands.
+		// Non-reservoir shales, coal seams, source rocks, and HC_FLAG === 0 intervals must NEVER
+		// be painted as bright amber "Unconfirmed HC" pay in the Bulk Volumes track.
 		const gFlag = finite(input.gasFlag?.[i]);
 		const oFlag = finite(input.oilFlag?.[i]);
 		const uFlag = finite(input.uncFlag?.[i]);
+		const hFlag = finite(input.hcFlag?.[i]);
+		const srFlag = finite(input.sourceRockFlag?.[i]);
+		const cFlag = finite(input.coalFlag?.[i]);
+		const ftRaw = input.fluidType?.[i];
+		const ftUpper = typeof ftRaw === 'string' ? ftRaw.trim().toUpperCase() : '';
 		const vGas = finite(input.vgas?.[i]) ?? 0;
 		const vOil = finite(input.voil?.[i]) ?? 0;
 		const vUnc = finite(input.vunc?.[i]) ?? 0;
 
-		if (gFlag === 1) {
+		const isExplicitNonRes =
+			ftUpper === 'NON_RESERVOIR' ||
+			ftUpper === 'SHALE' ||
+			ftUpper === 'COAL' ||
+			cFlag === 1 ||
+			(srFlag === 1 && hFlag !== 1);
+
+		if (isExplicitNonRes) {
+			phaseOut[i] = bvhcV > 1e-4 ? 'non_reservoir' : 'water';
+		} else if (gFlag === 1) {
 			phaseOut[i] = 'gas';
 		} else if (oFlag === 1) {
 			phaseOut[i] = 'oil';
 		} else if (uFlag === 1) {
 			phaseOut[i] = 'unconfirmed';
+		} else if (hFlag === 0) {
+			phaseOut[i] = bvhcV > 1e-4 ? 'non_reservoir' : 'water';
 		} else if (bvhcV > 1e-4) {
 			if (vGas > vOil && vGas > vUnc && vGas > 1e-4) phaseOut[i] = 'gas';
 			else if (vOil > vUnc && vOil > 1e-4) phaseOut[i] = 'oil';
@@ -620,6 +645,19 @@ export function buildBulkVolumeTraces(
 		);
 	}
 
+	// 3b. Non-reservoir / organic-shale apparent gap (muted neutral slate, no Res/Mov HC split)
+	const nonResBase = new Array<number | null>(n).fill(null);
+	const nonResTop = new Array<number | null>(n).fill(null);
+	for (let i = 0; i < n; i++) {
+		if (series.phase[i] !== 'non_reservoir') continue;
+		const bvw = series.bvw[i];
+		const phit = series.phit[i];
+		if (bvw === null || phit === null || phit - bvw <= 1e-6) continue;
+		nonResBase[i] = bvw;
+		nonResTop[i] = phit;
+	}
+	pushFillBand(traces, 'BV_NON_RES_FILL', nonResBase, nonResTop, depths, BULK_VOL_COLORS.nonResFill, xaxis);
+
 	// 4. Crisp boundary curves with hover precision
 	// 4a. Capillary-bound water boundary (when SWIRR is present)
 	if (series.hasSwirr && series.bvwIrr.some((v) => v !== null)) {
@@ -651,9 +689,15 @@ export function buildBulkVolumeTraces(
 			'BVW: %{x:.3f} v/v (CBW %{customdata[0]:.3f} + Eff W %{customdata[1]:.3f})<extra></extra>'
 	});
 
-	// 4c. BVW + BVH_RES boundary in WBM (residual/movable split)
+	// 4c. BVW + BVH_RES boundary in WBM (residual/movable split; suppressed in non-reservoir intervals)
 	const bvwXoBoundary = series.bvw.map((bvw, i) => {
-		if (series.isObm[i] || bvw === null || series.bvhRes[i] === null || series.phit[i] === null) {
+		if (
+			series.isObm[i] ||
+			series.phase[i] === 'non_reservoir' ||
+			bvw === null ||
+			series.bvhRes[i] === null ||
+			series.phit[i] === null
+		) {
 			return null;
 		}
 		if ((series.bvhc[i] ?? 0) <= 1e-5) return null;

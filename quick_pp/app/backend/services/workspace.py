@@ -129,6 +129,8 @@ from quick_pp.porosity import (
     density_porosity,
     estimate_continuous_rho_fluid,
     estimate_shale_porosity,
+    kerogen_corrected_density_porosity,
+    kerogen_strip_logs,
     neu_den_xplot_poro,
     porosity_correction_averaging,
     rho_matrix,
@@ -178,6 +180,7 @@ from quick_pp.saturation import (
     compute_bulk_volumes,
     compute_continuous_m,
     dual_water_saturation,
+    enforce_swb_floor,
     estimate_b_waxman_smits,
     estimate_flushed_zone_saturation,
     estimate_qv,
@@ -206,7 +209,9 @@ from quick_pp.scal import (
 from quick_pp.source_rock import (
     auto_detect_shale_baseline,
     calibrate_toc_to_core,
+    estimate_kerogen_volume,
     estimate_toc_passey,
+    flag_source_rock,
     hood_ro_to_lom,
     passey_delta_log_r,
 )
@@ -3955,6 +3960,37 @@ class WorkspacePorosityRequest(
             "density porosity. Supports a single anchored driver or a multi-log ridge/Huber fit."
         ),
     )
+    apply_kerogen_correction: bool = Field(
+        True,
+        description=(
+            "Account for solid kerogen volume (VKERO, derived from TOC when not already solved by "
+            "multi-mineral) in matrix density and total porosity across organic-rich shales"
+        ),
+    )
+    kerogen_rho: float = Field(
+        1.20,
+        gt=0.8,
+        le=1.8,
+        description="Solid kerogen grain density (g/cc) for kerogen matrix correction",
+    )
+    kerogen_k_oc: float = Field(
+        0.80,
+        gt=0.4,
+        le=1.0,
+        description="Organic carbon mass fraction of kerogen (k_oc, typically 0.75-0.85)",
+    )
+    kerogen_vsh_min: float = Field(
+        0.40,
+        ge=0.0,
+        le=1.0,
+        description="Minimum shale volume gate when deriving VKERO from Passey TOC (prevents stripping HC sand porosity)",
+    )
+    kerogen_toc_min: float = Field(
+        1.0,
+        ge=0.0,
+        le=50.0,
+        description="Minimum TOC (wt%) above which kerogen matrix correction is applied",
+    )
 
 
 class WorkspaceThomasStieberRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
@@ -4092,6 +4128,30 @@ class WorkspaceSourceRockRequest(WorkspaceFilterBase):
     )
     auto_detect_baseline: bool = Field(
         False, description="Whether to auto-detect shale baseline values"
+    )
+    rho_kerogen: float = Field(
+        1.20,
+        gt=0.8,
+        le=1.8,
+        description="Kerogen grain density (g/cc) used to convert TOC (wt%) to bulk VKERO (v/v)",
+    )
+    k_oc: float = Field(
+        0.80,
+        gt=0.4,
+        le=1.0,
+        description="Organic carbon mass fraction of kerogen (k_oc, typically 0.75-0.85)",
+    )
+    source_rock_toc_cutoff: float = Field(
+        2.0,
+        ge=0.0,
+        le=50.0,
+        description="Minimum TOC (wt%) to flag SOURCE_ROCK_FLAG (Peters & Cassa 1994)",
+    )
+    source_rock_vsh_min: float = Field(
+        0.40,
+        ge=0.0,
+        le=1.0,
+        description="Minimum Vshale/Vclay gate for VKERO and SOURCE_ROCK_FLAG",
     )
 
 
@@ -4438,6 +4498,20 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     rxo_curve: Optional[str] = Field(
         None,
         description="Optional flushed-zone resistivity mnemonic (e.g. RXO, MSFL, RXOZ, RXO_EST). None/'AUTO' auto-selects; 'NONE' disables Tier 1.",
+    )
+    enforce_swb_floor: bool = Field(
+        False,
+        description=(
+            "Enforce physical clay-bound water floor SWT >= SWB (1 - PHIE/PHIT) so hydrocarbons "
+            "cannot displace immobile clay-bound water and HCPV is conserved across Total and Effective bases."
+        ),
+    )
+    exclude_source_rock_pay: bool = Field(
+        True,
+        description=(
+            "Exclude organic-rich source rock intervals (SOURCE_ROCK_FLAG=1 or high-TOC shale) "
+            "from conventional reservoir/hydrocarbon fluid typing."
+        ),
     )
 
 
@@ -11172,9 +11246,118 @@ def workspace_porosity(
                         "delta_abs_mean": round(float(np.mean(np.abs(delta))), 4),
                     }
 
-        phid_v = np.asarray(
-            density_porosity(rhob_v, rho_ma, req.fluid_point[1]), dtype=float
+        # Kerogen matrix correction: in organic-rich shales (TOC / VKERO present and not
+        # already solved inside multi-mineral mineral volumes), treat solid kerogen as part of
+        # the rock matrix rather than pore space so PHIT/PHIE are not artificially inflated.
+        rho_ma_inorg = rho_ma.copy()
+        vkero_v = np.zeros(n_valid, dtype=float)
+        kerogen_applied = False
+        kerogen_source: Optional[str] = None
+        kerogen_summary: Optional[Dict[str, Any]] = None
+        vkero_already_in_matrix = "vkero" in norm_kwargs and np.any(
+            norm_kwargs["vkero"] > 1e-5
         )
+        if req.apply_kerogen_correction and not vkero_already_in_matrix:
+            vsh_ker = norm_kwargs.get(
+                "vclay", np.zeros(n_valid, dtype=float)
+            ) + norm_kwargs.get("vkaol", np.zeros(n_valid, dtype=float))
+            if not np.any(vsh_ker > 1e-4) and "VSHALE" in df.columns:
+                vsh_ker = (
+                    pd.to_numeric(df.loc[valid_mask, "VSHALE"], errors="coerce")
+                    .fillna(0.0)
+                    .clip(0.0, 1.0)
+                    .to_numpy(dtype=float)
+                )
+            coal_valid_v = coal_mask.loc[valid_mask].to_numpy(dtype=bool)
+            toc_col = next(
+                (
+                    c
+                    for c in ("TOC", "TOC_PASSEY")
+                    if c in df.columns
+                    and pd.to_numeric(df.loc[valid_mask, c], errors="coerce")
+                    .notna()
+                    .any()
+                ),
+                None,
+            )
+            if toc_col is not None:
+                toc_v = pd.to_numeric(
+                    df.loc[valid_mask, toc_col], errors="coerce"
+                ).to_numpy(dtype=float)
+                vkero_v = np.nan_to_num(
+                    np.asarray(
+                        estimate_kerogen_volume(
+                            toc_v,
+                            rhob_v,
+                            rho_kerogen=float(req.kerogen_rho),
+                            k_oc=float(req.kerogen_k_oc),
+                            vshale=vsh_ker,
+                            vsh_min=float(req.kerogen_vsh_min),
+                            toc_min=float(req.kerogen_toc_min),
+                            coal_mask=coal_valid_v,
+                        ),
+                        dtype=float,
+                    ),
+                    nan=0.0,
+                )
+                kerogen_source = toc_col
+            elif (
+                "VKERO" in df.columns
+                and pd.to_numeric(df.loc[valid_mask, "VKERO"], errors="coerce")
+                .notna()
+                .any()
+            ):
+                vk_raw = (
+                    pd.to_numeric(df.loc[valid_mask, "VKERO"], errors="coerce")
+                    .fillna(0.0)
+                    .clip(0.0, 0.50)
+                    .to_numpy(dtype=float)
+                )
+                vkero_v = np.where(coal_valid_v, 0.0, vk_raw)
+                kerogen_source = "VKERO"
+
+        if np.any(vkero_v > 1e-5):
+            kerogen_applied = True
+            phid_raw_no_ker = np.asarray(
+                density_porosity(rhob_v, rho_ma_inorg, req.fluid_point[1]), dtype=float
+            )
+            phid_v, rho_ma = kerogen_corrected_density_porosity(
+                rhob_v,
+                rho_ma_inorg,
+                vkero_v,
+                rho_fluid=req.fluid_point[1],
+                rho_kerogen=float(req.kerogen_rho),
+            )
+            ker_mask = vkero_v > 1e-5
+            rhob_ker_inorg, nphi_ker_inorg, ker_rock_scale = kerogen_strip_logs(
+                rhob_v,
+                nphi_v,
+                vkero_v,
+                rho_kerogen=float(req.kerogen_rho),
+                nphi_kerogen=float(Config.MINERALS_LOG_VALUE["KEROGEN"]["NPHI"]),
+            )
+            kerogen_summary = {
+                "applied": True,
+                "source": kerogen_source,
+                "rho_kerogen": float(req.kerogen_rho),
+                "k_oc": float(req.kerogen_k_oc),
+                "vsh_min": float(req.kerogen_vsh_min),
+                "toc_min": float(req.kerogen_toc_min),
+                "corrected_samples": int(np.sum(ker_mask)),
+                "mean_vkero": round(float(np.mean(vkero_v[ker_mask])), 4),
+                "max_vkero": round(float(np.max(vkero_v[ker_mask])), 4),
+                "mean_phid_reduction": round(
+                    float(np.nanmean(phid_raw_no_ker[ker_mask] - phid_v[ker_mask])),
+                    4,
+                ),
+            }
+        else:
+            phid_v = np.asarray(
+                density_porosity(rhob_v, rho_ma, req.fluid_point[1]), dtype=float
+            )
+            rhob_ker_inorg = rhob_v
+            nphi_ker_inorg = nphi_v
+            ker_rock_scale = np.ones(n_valid, dtype=float)
 
         # Continuous apparent fluid density (RHO_FL) engine. When active it replaces
         # the static density porosity with the iteratively corrected PHID and emits
@@ -11326,8 +11509,15 @@ def workspace_porosity(
                         if req.carbonate_type == "limestone"
                         else req.dry_dolo_point
                     )
-                    phit_v = _bary_phi(
-                        min1_pt, dry_clay_c, req.fluid_point, nphi_v, rhob_v
+                    phit_v = (
+                        _bary_phi(
+                            min1_pt,
+                            dry_clay_c,
+                            req.fluid_point,
+                            nphi_ker_inorg,
+                            rhob_ker_inorg,
+                        )
+                        * ker_rock_scale
                     )
                 else:
                     vcl_c = np.clip(
@@ -11336,18 +11526,21 @@ def workspace_porosity(
                         1.0,
                     )
                     nphi_cc, rhob_cc, _ = carb_poro_model.clay_correction(
-                        vcl_c, nphi_v, rhob_v
+                        vcl_c, nphi_ker_inorg, rhob_ker_inorg
                     )
-                    phi_clean = _bary_phi(
-                        req.dry_calc_point,
-                        req.dry_dolo_point,
-                        req.fluid_point,
-                        nphi_cc,
-                        rhob_cc,
+                    phi_clean = (
+                        _bary_phi(
+                            req.dry_calc_point,
+                            req.dry_dolo_point,
+                            req.fluid_point,
+                            nphi_cc,
+                            rhob_cc,
+                        )
+                        * ker_rock_scale
                     )
                     phi_sh_est = np.asarray(
                         estimate_shale_porosity(
-                            nphi_v,
+                            nphi_ker_inorg,
                             phid_v,
                             vshale=vcl_c,
                             rho_dry_clay=dry_clay_c[1],
@@ -11374,17 +11567,22 @@ def workspace_porosity(
                     )
                     else ssc_model.dry_clay_point
                 )
-                phit_v = np.asarray(
-                    neu_den_xplot_poro(
-                        nphi_s,
-                        rhob_s,
-                        model=xplot_model,
-                        dry_min1_point=req.dry_sand_point,
-                        dry_silt_point=ssc_model.dry_silt_point,
-                        dry_clay_point=dry_clay_pt,
-                        fluid_point=req.fluid_point,
-                    ),
-                    dtype=float,
+                nphi_xp_s = pd.Series(nphi_ker_inorg) if kerogen_applied else nphi_s
+                rhob_xp_s = pd.Series(rhob_ker_inorg) if kerogen_applied else rhob_s
+                phit_v = (
+                    np.asarray(
+                        neu_den_xplot_poro(
+                            nphi_xp_s,
+                            rhob_xp_s,
+                            model=xplot_model,
+                            dry_min1_point=req.dry_sand_point,
+                            dry_silt_point=ssc_model.dry_silt_point,
+                            dry_clay_point=dry_clay_pt,
+                            fluid_point=req.fluid_point,
+                        ),
+                        dtype=float,
+                    )
+                    * ker_rock_scale
                 )
         elif req.method.startswith("avg_"):
             avg_rho_fl = (
@@ -11401,16 +11599,38 @@ def workspace_porosity(
                 if ("RHO_FL" in rho_fl_curves and rho_fl_pre_hc_rerouted)
                 else rhob_v
             )
-            phit_v = np.asarray(
-                porosity_correction_averaging(
-                    nphi_v,
+            if kerogen_applied:
+                avg_rhob_inorg, avg_nphi_inorg, avg_ker_scale = kerogen_strip_logs(
                     avg_rhob_v,
-                    rho_ma,
-                    method=req.method[4:],
-                    rho_fluid=avg_rho_fl,
-                ),
-                dtype=float,
-            )
+                    nphi_v,
+                    vkero_v,
+                    rho_kerogen=float(req.kerogen_rho),
+                    nphi_kerogen=float(Config.MINERALS_LOG_VALUE["KEROGEN"]["NPHI"]),
+                )
+                phit_v = (
+                    np.asarray(
+                        porosity_correction_averaging(
+                            avg_nphi_inorg,
+                            avg_rhob_inorg,
+                            rho_ma_inorg,
+                            method=req.method[4:],
+                            rho_fluid=avg_rho_fl,
+                        ),
+                        dtype=float,
+                    )
+                    * avg_ker_scale
+                )
+            else:
+                phit_v = np.asarray(
+                    porosity_correction_averaging(
+                        nphi_v,
+                        avg_rhob_v,
+                        rho_ma,
+                        method=req.method[4:],
+                        rho_fluid=avg_rho_fl,
+                    ),
+                    dtype=float,
+                )
         elif req.method.startswith("sonic_"):
             use_dtc_corr = (
                 bh_mode == "reconstruct"
@@ -11439,6 +11659,20 @@ def workspace_porosity(
             }
             mineral_dt["vsilt"] = Config.MINERALS_LOG_VALUE["QUARTZ"]["DTC"]
             dt_ma = sum(vol * mineral_dt[name] for name, vol in norm_kwargs.items())
+            if kerogen_applied:
+                f_ker_sonic = np.clip(
+                    vkero_v
+                    / np.clip(
+                        1.0 - np.clip(np.nan_to_num(phid_v, nan=0.0), 0.0, 0.80),
+                        0.20,
+                        1.0,
+                    ),
+                    0.0,
+                    0.90,
+                )
+                dt_ma = (1.0 - f_ker_sonic) * dt_ma + f_ker_sonic * float(
+                    Config.MINERALS_LOG_VALUE["KEROGEN"]["DTC"]
+                )
             valid_sonic = (
                 np.isfinite(dt_v)
                 & (dt_v > 0)
@@ -11489,8 +11723,13 @@ def workspace_porosity(
         vclay_mat = norm_kwargs.get(
             "vclay", np.zeros(n_valid, dtype=float)
         ) + norm_kwargs.get("vkaol", np.zeros(n_valid, dtype=float))
+        inorg_solid_frac = np.clip(
+            1.0 - np.clip(phit_v, 0.0, 1.0) - (vkero_v if kerogen_applied else 0.0),
+            0.0,
+            1.0,
+        )
         vclay_bulk = np.clip(
-            vclay_mat * np.clip(1.0 - np.clip(phit_v, 0.0, 1.0), 0.0, 1.0),
+            vclay_mat * inorg_solid_frac,
             0.0,
             1.0,
         )
@@ -11799,6 +12038,12 @@ def workspace_porosity(
             out_df[_name] = _col
         for _rcol, _rser in bh_recon_curves.items():
             out_df[_rcol] = _rser
+        if kerogen_applied:
+            vkero_s = pd.Series(np.nan, index=df.index, dtype=float)
+            vkero_s.loc[valid_mask] = vkero_v
+            if active_coal.any():
+                vkero_s.loc[active_coal] = 0.0
+            out_df["VKERO"] = vkero_s
 
         # Carbonate secondary / separate-vug porosity (PHIS & PHI_VUG) when DTC/DT is available
         vug_curves: List[str] = []
@@ -11983,6 +12228,8 @@ def workspace_porosity(
         }
 
         save_poro_cols = ["DEPTH", "PHIT", "PHIE", "PHID", "PHIT_SH", "RHOM"]
+        if kerogen_applied and "VKERO" in out_df.columns:
+            save_poro_cols.append("VKERO")
         if vug_curves:
             save_poro_cols = save_poro_cols + vug_curves
         if rho_fl_curves:
@@ -12077,6 +12324,7 @@ def workspace_porosity(
             "saved_rows": saved_rows,
             "core_metrics": core_metrics,
             "grain_density_correlation": gdc_provenance,
+            "kerogen_correction": kerogen_summary,
             "vug_summary": vug_summary,
             "badhole_rhob_summary": badhole_rhob_summary,
             "badhole_nphi_summary": badhole_nphi_summary,
@@ -14080,6 +14328,31 @@ def workspace_saturation(
             "indonesian": swt_indonesian_s,
             "dual_water": swt_dual_water_s,
         }
+        n_swb_floored = 0
+        if req.enforce_swb_floor and has_phie:
+            phit_np = phit_bulk.to_numpy(dtype=float)
+            phie_np = phie_bulk.to_numpy(dtype=float)
+            raw_primary = saturation_curves[req.method.lower()].to_numpy(dtype=float)
+            floored_primary = enforce_swb_floor(raw_primary, phit_np, phie_np)
+            n_swb_floored = int(
+                np.sum(
+                    np.isfinite(raw_primary)
+                    & np.isfinite(floored_primary)
+                    & (floored_primary > raw_primary + 1e-6)
+                )
+            )
+            for key, ser in saturation_curves.items():
+                saturation_curves[key] = pd.Series(
+                    enforce_swb_floor(ser.to_numpy(dtype=float), phit_np, phie_np),
+                    index=df.index,
+                    dtype=float,
+                )
+            swt_archie_s = saturation_curves["archie"]
+            swt_ws_s = saturation_curves["waxman_smits"]
+            swt_simandoux_s = saturation_curves["simandoux"]
+            swt_indonesian_s = saturation_curves["indonesian"]
+            swt_dual_water_s = saturation_curves["dual_water"]
+
         primary_swt = saturation_curves[req.method.lower()]
         # Every model is also reported on the effective basis. HCPV = PHIT*(1-SWT) = PHIE*(1-SWE)
         # always holds, so SWB (clay-bound water) comes from the PHIE/PHIT curves, not from the
@@ -14099,6 +14372,11 @@ def workspace_saturation(
         primary_swe = swe_curves[req.method.lower()]
         effective_basis = resolved_sat_basis == "effective"
         sat_warnings: List[str] = []
+        if n_swb_floored > 0:
+            sat_warnings.append(
+                f"Enforced physical clay-bound water floor (SWT >= SWB) on {n_swb_floored} shaly sample(s) "
+                "so hydrocarbons do not displace immobile clay-bound water and HCPV is conserved across Total and Effective bases."
+            )
         if enforce_unit_a and abs(float(req.a) - 1.0) > 1e-3:
             sat_warnings.append(
                 f"Continuous empirical m(phi) model '{req.continuous_m_model}' is formulated for "
@@ -14317,6 +14595,25 @@ def workspace_saturation(
             except Exception:
                 pass
 
+        non_res_fluid_excl = coal_or_zero_phi.fillna(False).astype(bool).copy()
+        if req.exclude_source_rock_pay:
+            if "SOURCE_ROCK_FLAG" in df.columns:
+                non_res_fluid_excl = non_res_fluid_excl | (
+                    pd.to_numeric(df["SOURCE_ROCK_FLAG"], errors="coerce").fillna(0.0)
+                    >= 0.5
+                )
+            elif "TOC" in df.columns:
+                toc_for_ft = pd.to_numeric(df["TOC"], errors="coerce")
+                if toc_for_ft.notna().any():
+                    sr_ft_flag = flag_source_rock(
+                        toc_for_ft,
+                        vshale=shale_volume,
+                        toc_cutoff=2.0,
+                        vsh_min=0.40,
+                        coal_mask=coal_or_zero_phi,
+                    )
+                    non_res_fluid_excl = non_res_fluid_excl | (sr_ft_flag >= 1)
+
         classified = classify_fluid_types(
             df=fluid_in_df,
             method=req.fluid_typing_method or "neutron_density",
@@ -14339,6 +14636,7 @@ def workspace_saturation(
             phit_col="PHIT",
             cutoff_sw_col="SWE" if effective_basis else "SWT",
             cutoff_phi_col="PHIE" if effective_basis else "PHIT",
+            exclude_mask=non_res_fluid_excl,
         )
 
         gas_flag_s = classified["GAS_FLAG"].copy()
@@ -14960,14 +15258,64 @@ def workspace_source_rock(
             clamp_negative=req.clamp_negative,
         )
 
+        # Derive shale-gated bulk kerogen volume (VKERO) and Peters & Cassa SOURCE_ROCK_FLAG
+        vsh_sr: Optional[pd.Series] = None
+        for v_cand in ("VSHALE", "VCLAY", "VSH_GR", "VSH_DN", "VSH"):
+            if v_cand in cols_upper:
+                vs = pd.to_numeric(df[cols_upper[v_cand]], errors="coerce")
+                if vs.notna().any():
+                    vsh_sr = vs.clip(0.0, 1.0)
+                    break
+
+        coal_sr = pd.Series(False, index=df.index, dtype=bool)
+        for c_cand in ("COAL_FLAG", "VCOAL"):
+            if c_cand in cols_upper:
+                coal_sr = coal_sr | (
+                    pd.to_numeric(df[cols_upper[c_cand]], errors="coerce").fillna(0.0)
+                    >= 0.5
+                )
+
+        rhob_sr: Optional[pd.Series] = None
+        for r_cand in ("RHOB_DEN_CORR", "RHOB_ENH", "RHOB_HC", "RHOB", "DEN"):
+            if r_cand in cols_upper:
+                rs = pd.to_numeric(df[cols_upper[r_cand]], errors="coerce")
+                if rs.notna().any():
+                    rhob_sr = rs
+                    break
+
+        vkero_s = (
+            estimate_kerogen_volume(
+                toc_s,
+                rhob_sr,
+                rho_kerogen=float(req.rho_kerogen),
+                k_oc=float(req.k_oc),
+                vshale=vsh_sr,
+                vsh_min=float(req.source_rock_vsh_min),
+                toc_min=float(req.toc_baseline),
+                coal_mask=coal_sr,
+            )
+            if rhob_sr is not None
+            else pd.Series(np.nan, index=df.index, dtype=float)
+        )
+        sr_flag_s = flag_source_rock(
+            toc_s,
+            vshale=vsh_sr,
+            toc_cutoff=float(req.source_rock_toc_cutoff),
+            vsh_min=float(req.source_rock_vsh_min),
+            coal_mask=coal_sr,
+        )
+
         out_df = pd.DataFrame(
             {
                 "DEPTH": df["DEPTH"],
                 "DELTA_LOG_R": dlogr_s,
                 "TOC": toc_s,
                 "TOC_PASSEY": toc_s,
+                "SOURCE_ROCK_FLAG": sr_flag_s,
             }
         )
+        if vkero_s.notna().any():
+            out_df["VKERO"] = vkero_s
 
         # Check for core TOC calibration if core data exists
         core_cal = None
@@ -14988,7 +15336,9 @@ def workspace_source_rock(
 
         saved_rows = 0
         if req.save:
-            save_cols = ["DELTA_LOG_R", "TOC", "TOC_PASSEY"]
+            save_cols = ["DELTA_LOG_R", "TOC", "TOC_PASSEY", "SOURCE_ROCK_FLAG"]
+            if "VKERO" in out_df.columns:
+                save_cols.append("VKERO")
             saved_rows = _save_curves_to_well(
                 project_id, well_name, out_df[["DEPTH"] + save_cols]
             )
@@ -14996,7 +15346,10 @@ def workspace_source_rock(
         stats = {
             "DELTA_LOG_R": _curve_summary_stats(dlogr_s),
             "TOC": _curve_summary_stats(toc_s),
+            "SOURCE_ROCK_FLAG": _curve_summary_stats(sr_flag_s),
         }
+        if "VKERO" in out_df.columns:
+            stats["VKERO"] = _curve_summary_stats(vkero_s)
 
         return {
             "well_name": well_name,
@@ -15630,7 +15983,7 @@ def _compute_well_non_res_mask(
                 perm_s = perm_s.combine_first(ks)
 
     coal_mask = pd.Series(False, index=w_df.index, dtype=bool)
-    for ccol in ("COAL_FLAG", "VCOAL"):
+    for ccol in ("COAL_FLAG", "VCOAL", "SOURCE_ROCK_FLAG"):
         if ccol in w_df.columns:
             cs = pd.to_numeric(w_df[ccol], errors="coerce").fillna(0.0)
             coal_mask |= cs >= 0.5
@@ -29279,6 +29632,8 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "TOC",
         "DELTA_LOG_R",
         "TOC_PASSEY",
+        "VKERO",
+        "SOURCE_ROCK_FLAG",
     ),
     "ressum": (
         "RES_FLAG",

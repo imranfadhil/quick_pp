@@ -125,7 +125,8 @@ const PHASE_STYLES: Record<BulkVolFluidPhase, { label: string; color: string }> 
 	gas: { label: 'Gas', color: BULK_VOL_COLORS.movHex.gas },
 	oil: { label: 'Oil', color: BULK_VOL_COLORS.movHex.oil },
 	unconfirmed: { label: 'Unconfirmed HC', color: BULK_VOL_COLORS.movHex.unconfirmed },
-	water: { label: 'Water', color: '#38BDF8' }
+	water: { label: 'Water', color: '#38BDF8' },
+	non_reservoir: { label: 'Non-Reservoir', color: BULK_VOL_COLORS.nonResHex }
 };
 
 function finite(v: unknown): number | null {

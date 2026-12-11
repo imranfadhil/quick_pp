@@ -601,6 +601,8 @@
 						vsh_cutoff: sp.vshCutoff,
 						enforce_fluid_segregation: sp.enforceSegregation,
 						allow_unconfirmed: sp.allowUnconfirmed,
+						enforce_swb_floor: sp.enforceSwbFloor ?? true,
+						exclude_source_rock_pay: sp.excludeSourceRockPay ?? true,
 						flush_exponent: sp.flushExponent ?? 0.2,
 						rxo_curve: sp.rxoCurve || null,
 						apply_continuous_m: sp.applyContinuousM,
@@ -1404,6 +1406,49 @@
 							class="rounded-2xs bg-amber-100 px-1 py-0.5 font-mono text-[9px] font-bold text-amber-800"
 						>
 							Buffer Zone
+						</span>
+					</label>
+				</div>
+
+				<div
+					class="my-1 space-y-1 rounded-xs border border-slate-200 bg-slate-50/80 px-2 py-1 text-[10.5px]"
+				>
+					<label
+						class="flex cursor-pointer items-center justify-between gap-2 font-medium text-slate-800"
+						title="Dual-Water / Waxman-Smits physical constraint: hydrocarbons cannot displace immobile clay-bound water (SWT >= SWB = 1 - PHIE/PHIT), conserving HCPV across Total and Effective bases"
+					>
+						<span class="flex items-center gap-1.5">
+							<input
+								type="checkbox"
+								bind:checked={workbench.saturationParams.enforceSwbFloor}
+								onchange={() => executeSaturation(false)}
+								class="h-3.5 w-3.5 rounded-xs border-slate-400 text-slate-700"
+							/>
+							<span>Enforce CBW Floor (SWT &ge; SWB)</span>
+						</span>
+						<span
+							class="rounded-2xs bg-slate-200 px-1 py-0.5 font-mono text-[9px] font-bold text-slate-700"
+						>
+							HCPV Safe
+						</span>
+					</label>
+					<label
+						class="flex cursor-pointer items-center justify-between gap-2 font-medium text-slate-800"
+						title="Exclude organic-rich source rock shales (SOURCE_ROCK_FLAG=1 or high-TOC shale) from conventional reservoir/HC fluid typing so seals are not flagged as pay"
+					>
+						<span class="flex items-center gap-1.5">
+							<input
+								type="checkbox"
+								bind:checked={workbench.saturationParams.excludeSourceRockPay}
+								onchange={() => executeSaturation(false)}
+								class="h-3.5 w-3.5 rounded-xs border-slate-400 text-slate-700"
+							/>
+							<span>Exclude Source Rock from Pay Typing</span>
+						</span>
+						<span
+							class="rounded-2xs bg-slate-200 px-1 py-0.5 font-mono text-[9px] font-bold text-slate-700"
+						>
+							Non-Res
 						</span>
 					</label>
 				</div>

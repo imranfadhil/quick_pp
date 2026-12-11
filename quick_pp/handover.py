@@ -51,6 +51,7 @@ from quick_pp.deliverables.resource_assessment import (
 from quick_pp.deliverables.static_model import (
     build_core_calibration_audit,
     build_static_model_deliverables,
+    condition_curves_for_geomodel,
     select_clean_cpi_columns,
 )
 from quick_pp.deliverables.uncertainty_matrix import (
@@ -429,6 +430,15 @@ TECHLOG_FAMILY_MAP = {{
     "VHALI": ("Volume Halite", "v/v"),
     "VPYRI": ("Volume Pyrite", "v/v"),
     "VCOAL": ("Volume Coal", "v/v"),
+    "VKERO": ("Kerogen Volume", "v/v"),
+    "TOC": ("Total Organic Carbon", "wt%"),
+    "SOURCE_ROCK_FLAG": ("Organic-Rich Source Rock Flag", "unitless"),
+    "NON_RES_FLAG": ("Non-Reservoir Handover Flag", "unitless"),
+    "PHIT_MOD": ("Geomodel-Conditioned Total Porosity", "v/v"),
+    "PHIE_MOD": ("Geomodel-Conditioned Effective Porosity", "v/v"),
+    "SWT_MOD": ("Geomodel-Conditioned Total Water Saturation", "v/v"),
+    "SWE_MOD": ("Geomodel-Conditioned Effective Water Saturation", "v/v"),
+    "PERM_MOD": ("Geomodel-Conditioned Permeability", "mD"),
     "RHOM": ("Matrix Density", "g/cc"),
     "PHIT": ("Total Porosity", "v/v"),
     "PHIE": ("Effective Porosity", "v/v"),
@@ -977,6 +987,12 @@ def _process_single_well_bundle(
             las_df = w_df.copy()
             cs_norm = str(curve_set or "all").strip().lower()
             if cs_norm == "cpi_clean":
+                las_df = condition_curves_for_geomodel(
+                    las_df,
+                    cutoffs=w_cfg.get("cutoffs") if isinstance(w_cfg, dict) else None,
+                    poro_sat_basis=poro_sat_basis,
+                    non_res_mode="clip",
+                )
                 clean_cols = select_clean_cpi_columns(
                     las_df, poro_sat_basis=poro_sat_basis, include_uncertainty=True
                 )

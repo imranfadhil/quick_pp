@@ -455,6 +455,53 @@ def swt_from_swe(swe, phit, phie):
     return out
 
 
+def enforce_swb_floor(swt, phit, phie, swb=None):
+    """Enforce the physical clay-bound water floor ``SWT >= SWB`` on total water saturation.
+
+    In shaly-sand petrophysics (Dual Water / Waxman-Smits), hydrocarbons cannot displace
+    immobile clay-bound water (``CBW = PHIT - PHIE``). On the total-porosity basis, physical
+    consistency with the effective pore system requires::
+
+        SWT >= SWB = 1 - PHIE / PHIT
+
+    Equivalently ``SWE >= 0`` and hydrocarbon pore volume is strictly conserved across bases:
+    ``PHIT * (1 - SWT) == PHIE * (1 - SWE)``. Samples with non-positive effective porosity
+    (``PHIE <= 1e-6``, i.e. pure shale with ``SWB = 1.0``) floor at ``SWT = 1.0``.
+
+    Args:
+        swt (array-like): Total water saturation [fraction].
+        phit (array-like): Total porosity [fraction].
+        phie (array-like): Effective porosity [fraction].
+        swb (array-like, optional): Explicit bound-water saturation [fraction]. When omitted,
+            derived directly from ``1 - min(PHIE, PHIT) / PHIT`` so basis conservation holds.
+
+    Returns:
+        np.ndarray: Physically floored total water saturation [fraction], preserving NaNs.
+    """
+    swt_a = np.asarray(swt, dtype=float)
+    phit_a = np.asarray(phit, dtype=float)
+    phie_a = np.asarray(phie, dtype=float)
+    out = swt_a.copy()
+
+    if swb is not None:
+        swb_a = np.clip(np.asarray(swb, dtype=float), 0.0, 1.0)
+        valid = np.isfinite(swt_a) & np.isfinite(swb_a)
+        out = np.where(valid, np.clip(np.maximum(swt_a, swb_a), 0.0, 1.0), out)
+        return out
+
+    valid = np.isfinite(swt_a) & np.isfinite(phit_a) & np.isfinite(phie_a)
+    has_phit = valid & (phit_a > 1e-6)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        phie_capped = np.clip(phie_a, 0.0, np.maximum(phit_a, 0.0))
+        swb_calc = np.where(
+            has_phit, np.clip(1.0 - phie_capped / phit_a, 0.0, 1.0), 1.0
+        )
+    # Zero effective pore space (PHIE <= 1e-6) has SWB = 1.0
+    swb_calc = np.where(valid & (phie_a <= 1e-6), 1.0, swb_calc)
+    out = np.where(valid, np.clip(np.maximum(swt_a, swb_calc), 0.0, 1.0), out)
+    return out
+
+
 def connectivity_saturation(rt, rw, phit, mu=2, chi_w=0):
     """Estimate water saturation using the Connectivity Equation (Montaron, 2009).
 

@@ -121,6 +121,42 @@ test('computeBulkVolumeSeries enforces mass balance in WBM and emits phase-color
 	assert.ok(gasInfo.movablePct !== null && gasInfo.movablePct > 65);
 });
 
+test('computeBulkVolumeSeries renders NON_RESERVOIR and source-rock intervals as muted non_reservoir, never amber unconfirmed HC', () => {
+	const depths = [11800, 11801, 11802, 11803];
+	const series = computeBulkVolumeSeries({
+		depths,
+		phit: [0.16, 0.15, 0.24, 0.20],
+		phie: [0.04, 0.03, 0.21, 0.16],
+		swt: [0.55, 0.60, 0.22, 0.38],
+		sxot: [0.80, 0.82, 0.78, 0.80],
+		sxoTier: [2, 2, 2, 2],
+		gasFlag: [0, 0, 0, 0],
+		oilFlag: [0, 0, 1, 0],
+		uncFlag: [0, 0, 0, 1],
+		hcFlag: [0, 0, 1, 1],
+		fluidType: ['NON_RESERVOIR', 'NON_RESERVOIR', 'OIL', 'UNCONFIRMED'],
+		sourceRockFlag: [1, 0, 0, 0]
+	});
+
+	assert.equal(series.phase[0], 'non_reservoir');
+	assert.equal(series.phase[1], 'non_reservoir');
+	assert.equal(series.phase[2], 'oil');
+	assert.equal(series.phase[3], 'unconfirmed');
+
+	const traces = buildBulkVolumeTraces(series, depths);
+	const names = new Set(traces.map((t) => t.name));
+	assert.ok(names.has('BV_NON_RES_FILL'));
+	assert.ok(names.has('BV_MOV_OIL_FILL'));
+	assert.ok(names.has('BV_MOV_UNCONFIRMED_FILL'));
+
+	// Residual/movable split divider line must be suppressed in non-reservoir samples
+	const splitTrace = traces.find((t) => t.name === 'BVH_SPLIT');
+	assert.ok(splitTrace);
+	assert.equal(splitTrace.x[0], null);
+	assert.equal(splitTrace.x[1], null);
+	assert.ok(typeof splitTrace.x[2] === 'number');
+});
+
 test('computeBulkVolumeSeries collapses Residual and Movable HC to Total HC in OBM/SBM wells', () => {
 	const depths = [2000, 2001, 2002];
 	const series = computeBulkVolumeSeries({
