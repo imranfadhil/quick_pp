@@ -130,6 +130,8 @@ export interface BadholeRhobReconstructParams {
 	dtsDcaliThreshold: number;
 	featherPts: number;
 	excludeHcFromCalibration: boolean;
+	excludeRtInHc: boolean;
+	fitByZone: boolean;
 }
 
 export interface BadholeFlaggingParams {
@@ -1112,6 +1114,7 @@ class WorkbenchState {
 	/** Controls for the 'rhob-recon-qc' Badhole RHOB/NPHI/DTC/DTS Reconstruction QC view. */
 	rhobReconQcViewMode = $state<RhobReconQcViewMode>('depth');
 	rhobReconQcImpactTrack = $state<RhobReconQcImpactTrack>('phit');
+	rhobReconQcDepthTrackGroup = $state<'nuclear' | 'sonic'>('nuclear');
 	rhobReconQcCurve = $state<'rhob' | 'nphi' | 'dtc' | 'dts'>('rhob');
 	badholeRhobLastMeta = $state<{
 		wellId: string | null;
@@ -1544,7 +1547,9 @@ class WorkbenchState {
 		dtsMethod: 'auto',
 		dtsDcaliThreshold: 2.5,
 		featherPts: 0,
-		excludeHcFromCalibration: false
+		excludeHcFromCalibration: false,
+		excludeRtInHc: false,
+		fitByZone: false
 	});
 
 	saturationParams = $state<SaturationModelParams>({

@@ -1204,3 +1204,190 @@ def test_workspace_endpoint_dtc_dts_cascade_and_sonic_porosity(patched_well_clie
     # Raw DTC=195 us/ft would have yielded PHIT ~ 1.0; repaired DTC_CORR yields realistic porosity < 0.40
     assert np.all(np.isfinite(phit_sonic))
     assert float(np.mean(phit_sonic)) < 0.40
+
+
+# ---------------------------------------------------------------------------
+# 4. Soundness revisit tests (anti-circularity, true OOF CV, Huber, OOD,
+#    exclude_rt_in_hc, Greenberg-Castagna carbonate, fit_by_zone)
+# ---------------------------------------------------------------------------
+
+
+def test_den_correction_prevents_circular_nphi_identity():
+    w = _make_synthetic_well()
+    nphi_meas = w["nphi"].copy()
+    nphi_meas[25:33] = 0.54
+
+    # 1. Without washout-tolerant sonic/RT, NPHI must NOT be circularly spliced with ΔφN = 0
+    res_no_wt = reconstruct_badhole_nd(
+        rhob=w["rhob_meas"],
+        nphi=nphi_meas,
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        vsh_gr=w["vsh"],
+        dcali=w["dcali"],
+        method="den_correction",
+        nphi_scope="all_badhole",
+    )
+    assert res_no_wt["rhob_summary"]["method_used"] == "den_correction"
+    assert res_no_wt["nphi_summary"]["method_used"] == "skipped_circular"
+    assert res_no_wt["nphi_summary"]["reconstructed_count"] == 0
+    assert np.all(res_no_wt["nphi_flag"] == 0.0)
+    assert any("circular" in msg.lower() for msg in res_no_wt["nphi_summary"]["warnings"])
+
+    # 2. When washout-tolerant DTC+GR+RT exist, NPHI automatically pivots to Ridge instead of circular identity
+    res_with_wt = reconstruct_badhole_nd(
+        rhob=w["rhob_meas"],
+        nphi=nphi_meas,
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        vsh_gr=w["vsh"],
+        gr=w["gr"],
+        dtc=w["dtc"],
+        rt=w["rt"],
+        depth=w["depth"],
+        dcali=w["dcali"],
+        method="den_correction",
+        nphi_scope="severe_only",
+    )
+    assert res_with_wt["nphi_summary"]["method_used"] == "multivariate"
+    assert res_with_wt["nphi_summary"]["reconstructed_count"] == 8
+    assert abs(res_with_wt["nphi_summary"]["mean_dnphi"]) > 0.15
+
+
+def test_rhob_syn_on_good_hole_is_true_out_of_fold_cv():
+    w = _make_synthetic_well(n=90, seed=11)
+    _, rhob_syn, _, summary = reconstruct_badhole_rhob(
+        rhob=w["rhob_meas"],
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        gr=w["gr"],
+        dtc=w["dtc"],
+        rt=w["rt"],
+        depth=w["depth"],
+        method="multivariate",
+    )
+    gh = (~w["badhole"]) & (~w["coal"]) & np.isfinite(rhob_syn)
+    rmse_from_syn = float(np.sqrt(np.mean((rhob_syn[gh] - w["rhob_meas"][gh]) ** 2)))
+    # Because rhob_syn on good-hole train_idx holds true out-of-fold CV predictions,
+    # RMSE recomputed from rhob_syn matches backend 5-block CV RMSE exactly!
+    assert abs(rmse_from_syn - summary["good_hole_rmse"]) < 1e-3
+
+
+def test_huber_irls_resists_unflagged_outliers_and_reports_ood():
+    w = _make_synthetic_well(n=90, seed=19)
+    rhob_noisy = w["rhob_meas"].copy()
+    # Inject 3 unflagged severe washout spikes inside "good hole"
+    rhob_noisy[[5, 12, 48]] = 1.75
+    # Push GR out-of-domain inside badhole so OOD extrapolation guard triggers
+    gr_ood = w["gr"].copy()
+    gr_ood[25:28] = 260.0
+
+    rhob_corr, _, _, summary = reconstruct_badhole_rhob(
+        rhob=rhob_noisy,
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        gr=gr_ood,
+        dtc=w["dtc"],
+        rt=w["rt"],
+        depth=w["depth"],
+        method="multivariate",
+    )
+    assert summary["ood_count"] >= 3
+    assert any("extrapolation" in msg.lower() for msg in summary["warnings"])
+    # In-domain badhole rows (28..32) still closely recover true density despite unflagged spikes
+    assert float(np.mean(np.abs(rhob_corr[28:33] - w["rhob_true"][28:33]))) < 0.06
+
+
+def test_exclude_rt_in_hc_drops_rt_and_avoids_pay_bias():
+    w = _make_synthetic_well(n=80, seed=23)
+    rt_pay = w["rt"].copy()
+    rt_pay[25:33] = 500.0  # Strong HC pay resistivity inside washout
+
+    rhob_corr, _, _, summary = reconstruct_badhole_rhob(
+        rhob=w["rhob_meas"],
+        badhole_mask=w["badhole"],
+        coal_mask=w["coal"],
+        gr=w["gr"],
+        dtc=w["dtc"],
+        rt=rt_pay,
+        depth=w["depth"],
+        method="multivariate",
+        exclude_rt_in_hc=True,
+    )
+    assert "log10(RT)" not in summary["predictors_used"]
+    assert float(np.mean(np.abs(rhob_corr[25:33] - w["rhob_true"][25:33]))) < 0.05
+
+
+def test_greenberg_castagna_carbonate_fallback_and_fit_by_zone():
+    # 1. Uncalibrated Greenberg-Castagna fallback differentiates dolomite vs sandstone
+    dtc_const = np.full(15, 60.0)  # Vp = 5080 m/s
+    dts_missing = np.full(15, np.nan)
+    bh_all = np.ones(15, dtype=bool)
+    dts_sand, _, _, _ = reconstruct_badhole_dts(
+        dts=dts_missing,
+        dtc=dtc_const,
+        badhole_mask=bh_all,
+        scope="all_badhole",
+        method="castagna",
+        lith_model="ssc",
+    )
+    dts_dolo, _, _, _ = reconstruct_badhole_dts(
+        dts=dts_missing,
+        dtc=dtc_const,
+        badhole_mask=bh_all,
+        scope="all_badhole",
+        method="castagna",
+        lith_model="dolostone",
+    )
+    # Dolomite has higher Vp/Vs (~1.8) than clean quartz sandstone (~1.6) -> slower DTS (higher us/ft)
+    assert float(np.mean(dts_dolo)) > float(np.mean(dts_sand)) + 5.0
+
+    # 2. Zone-stratified fitting reduces blind RMSE across contrasting clastic + carbonate formations
+    rng = np.random.default_rng(101)
+    n = 120
+    depth = np.linspace(2000.0, 2060.0, n)
+    zones = np.array(["CLASTIC"] * 60 + ["CARBONATE"] * 60, dtype=object)
+    gr = np.concatenate([rng.uniform(25, 110, 60), rng.uniform(10, 45, 60)])
+    dtc = np.concatenate([rng.uniform(70, 105, 60), rng.uniform(48, 72, 60)])
+    # Contrasting density-sonic slopes/offsets in clastic vs carbonate
+    rhob_true = np.concatenate(
+        [
+            2.75 - 0.0055 * dtc[:60] + 0.0015 * gr[:60] + rng.normal(0, 0.01, 60),
+            3.12 - 0.0075 * dtc[60:] - 0.001 * gr[60:] + rng.normal(0, 0.01, 60),
+        ]
+    )
+    nphi = np.clip((2.70 - rhob_true) / 1.7 + 0.002 * gr, 0.01, 0.45)
+    bh = np.zeros(n, dtype=bool)
+    bh[20:25] = True
+    bh[85:90] = True
+    rhob_meas = rhob_true.copy()
+    rhob_meas[bh] = 1.75
+
+    res_global = reconstruct_badhole_nd(
+        rhob=rhob_meas,
+        nphi=nphi,
+        badhole_mask=bh,
+        gr=gr,
+        dtc=dtc,
+        depth=depth,
+        method="multivariate",
+        nphi_scope="rhob_only",
+        zones=zones,
+        fit_by_zone=False,
+    )
+    res_zoned = reconstruct_badhole_nd(
+        rhob=rhob_meas,
+        nphi=nphi,
+        badhole_mask=bh,
+        gr=gr,
+        dtc=dtc,
+        depth=depth,
+        method="multivariate",
+        nphi_scope="rhob_only",
+        zones=zones,
+        fit_by_zone=True,
+    )
+    assert res_zoned["joint_summary"]["fit_by_zone"] is True
+    assert set(res_zoned["joint_summary"]["zones_calibrated"]) == {"CLASTIC", "CARBONATE"}
+    assert res_zoned["rhob_summary"]["good_hole_rmse"] < res_global["rhob_summary"]["good_hole_rmse"]
+    assert float(np.mean(np.abs(res_zoned["rhob_corr"][bh] - rhob_true[bh]))) < 0.04

@@ -1234,8 +1234,15 @@ def _fit_predict_ridge(
     y_train: np.ndarray,
     X_eval: np.ndarray,
     alpha: float = 1.0,
+    robust: bool = True,
+    huber_iters: int = 5,
 ) -> np.ndarray:
-    """Fit a robustly standardized L2-regularized linear model (1D or multi-output 2D) and predict on X_eval."""
+    """Fit a robustly standardized L2-regularized linear model (1D or 2D) with Huber IRLS.
+
+    Uses median/IQR feature scaling and optional Huber iteratively reweighted least squares
+    so unflagged micro-washouts, tight streaks, or shoulder spikes inside ``BADHOLE == 0``
+    do not pull regression slopes.
+    """
     center = np.median(X_train, axis=0)
     q75, q25 = np.percentile(X_train, [75, 25], axis=0)
     scale = (q75 - q25) / 1.349
@@ -1245,17 +1252,90 @@ def _fit_predict_ridge(
     Z_tr = (X_train - center) / scale
     Z_ev = (X_eval - center) / scale
 
-    y_mean = np.mean(y_train, axis=0)
-    y_c = y_train - y_mean
-    n_feat = Z_tr.shape[1]
+    n_samples, n_feat = Z_tr.shape
     reg = max(float(alpha), 1e-6) * np.eye(n_feat, dtype=float)
-    lhs = Z_tr.T @ Z_tr + reg
-    rhs = Z_tr.T @ y_c
-    try:
-        coef = np.linalg.solve(lhs, rhs)
-    except np.linalg.LinAlgError:
-        coef, *_ = np.linalg.lstsq(lhs, rhs, rcond=None)
-    return y_mean + Z_ev @ coef
+    w = np.ones(n_samples, dtype=float)
+
+    def _solve_weighted(weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        w_sum = float(np.sum(weights))
+        if w_sum <= 1e-12:
+            w_norm = np.full(n_samples, 1.0 / max(n_samples, 1), dtype=float)
+        else:
+            w_norm = weights / w_sum
+        if y_train.ndim == 1:
+            y_m = float(np.sum(w_norm * y_train))
+            y_c = y_train - y_m
+        else:
+            y_m = np.sum(w_norm[:, None] * y_train, axis=0)
+            y_c = y_train - y_m
+        z_m = np.sum(w_norm[:, None] * Z_tr, axis=0)
+        Z_c = Z_tr - z_m
+        Zw = Z_c * weights[:, None]
+        lhs = Zw.T @ Z_c + reg
+        rhs = Zw.T @ y_c
+        try:
+            c = np.linalg.solve(lhs, rhs)
+        except np.linalg.LinAlgError:
+            c, *_ = np.linalg.lstsq(lhs, rhs, rcond=None)
+        intercept = y_m - z_m @ c
+        return intercept, c
+
+    intercept, coef = _solve_weighted(w)
+    if robust and n_samples >= max(8, n_feat + 4):
+        for _ in range(max(1, int(huber_iters))):
+            resid = y_train - (intercept + Z_tr @ coef)
+            if resid.ndim > 1:
+                # Normalize per-target residual by robust scale (floored by 0.75*std to avoid
+                # over-aggressive downweighting of genuine clean-sand / fluid clusters).
+                med_r = np.median(resid, axis=0)
+                mad_r = 1.4826 * np.median(np.abs(resid - med_r), axis=0)
+                std_r = np.std(resid, axis=0)
+                sig_r = np.maximum(mad_r, 0.75 * std_r)
+                sig_r = np.where(sig_r > 1e-6, sig_r, 1.0)
+                r_mag = np.sqrt(np.mean((resid / sig_r) ** 2, axis=1))
+                delta = 2.5
+            else:
+                med_r = float(np.median(resid))
+                mad_r = 1.4826 * float(np.median(np.abs(resid - med_r)))
+                std_r = float(np.std(resid))
+                sig_r = max(mad_r, 0.75 * std_r)
+                sig_r = sig_r if sig_r > 1e-6 else 1.0
+                r_mag = np.abs(resid)
+                delta = 2.5 * sig_r
+            w_new = np.where(r_mag <= delta, 1.0, delta / np.maximum(r_mag, 1e-12))
+            w_mean = float(np.mean(w_new))
+            if w_mean > 1e-6:
+                w_new = w_new / w_mean
+            if float(np.max(np.abs(w_new - w))) < 1e-3:
+                w = w_new
+                break
+            w = w_new
+            intercept, coef = _solve_weighted(w)
+
+    return intercept + Z_ev @ coef
+
+
+def _count_ood_badhole(
+    predictors: list[tuple[str, np.ndarray]],
+    good_hole: np.ndarray,
+    splice_mask: np.ndarray,
+) -> int:
+    """Count spliced badhole rows where any physical predictor extrapolates outside [p01, p99]."""
+    if not predictors or not np.any(splice_mask) or not np.any(good_hole):
+        return 0
+    ood = np.zeros(splice_mask.size, dtype=bool)
+    for name, arr in predictors:
+        if name == "DEPTH":
+            continue
+        tr_vals = arr[good_hole & np.isfinite(arr)]
+        if tr_vals.size < 8:
+            continue
+        p01, p99 = np.percentile(tr_vals, [1, 99])
+        margin = 0.05 * max(float(p99 - p01), 1e-6)
+        lo = float(p01) - margin
+        hi = float(p99) + margin
+        ood |= splice_mask & np.isfinite(arr) & ((arr < lo) | (arr > hi))
+    return int(ood.sum())
 
 
 _USM_PER_USFT = 3.28084
@@ -1444,13 +1524,17 @@ def _reconstruct_rhob_multivariate(
 
     metrics = _block_cv_metrics(rhob[train_idx], cv_pred)
 
-    # Final fit on all good-hole samples
+    # Final fit on all good-hole samples for badhole/untrained prediction;
+    # preserve true out-of-fold CV predictions on train_idx so RHOB_SYN QC is genuinely blind.
     rhob_syn = np.full_like(rhob, np.nan, dtype=float)
     if row_has_x.any():
         pred_all = _fit_predict_ridge(
             X_all[train_idx], rhob[train_idx], X_all[row_has_x], alpha=ridge_alpha
         )
         rhob_syn[row_has_x] = np.clip(pred_all, rhob_clip[0], rhob_clip[1])
+    cv_fin = np.isfinite(cv_pred)
+    if np.any(cv_fin):
+        rhob_syn[train_idx[cv_fin]] = cv_pred[cv_fin]
 
     return rhob_syn, [name for name, _ in usable], metrics
 
@@ -1535,6 +1619,10 @@ def _reconstruct_rhob_gardner(
     rhob_syn[dtc_valid] = np.clip(
         a_final * (vp_ft_s[dtc_valid] ** b_final), rhob_clip[0], rhob_clip[1]
     )
+    if calibrated:
+        cv_fin = np.isfinite(cv_pred)
+        if np.any(cv_fin):
+            rhob_syn[train_idx[cv_fin]] = cv_pred[cv_fin]
     return rhob_syn, metrics, a_final, b_final, calibrated
 
 
@@ -1562,6 +1650,7 @@ def reconstruct_badhole_rhob(
     dt_unit: str = "auto",
     feather_pts: int = 0,
     exclude_hc_from_calibration: bool = False,
+    exclude_rt_in_hc: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     """Reconstruct bulk density (RHOB) across badhole / washout intervals with blind good-hole QC.
 
@@ -1656,7 +1745,8 @@ def reconstruct_badhole_rhob(
         mv_predictors.append(("GR", gr_arr))
     elif vsh_arr is not None and np.isfinite(vsh_arr).any():
         mv_predictors.append(("VSH_GR", np.clip(vsh_arr, 0.0, 1.0)))
-    if rt_arr is not None:
+    drop_rt_hc = bool(exclude_rt_in_hc) and len(mv_predictors) >= 1
+    if rt_arr is not None and not drop_rt_hc:
         rt_log = np.where(rt_arr > 0.0, np.log10(np.clip(rt_arr, 0.05, 1e5)), np.nan)
         if np.isfinite(rt_log).any():
             mv_predictors.append(("log10(RT)", rt_log))
@@ -1912,6 +2002,18 @@ def reconstruct_badhole_rhob(
                 "NPHI may be borehole-inflated and propagate high porosity into reconstructed RHOB."
             )
 
+    ood_count = 0
+    if method_used == "multivariate" and splice_ok.any():
+        used_pred_pairs = [
+            (nm, arr) for nm, arr in mv_predictors if nm in predictors_used
+        ]
+        ood_count = _count_ood_badhole(used_pred_pairs, good_hole, splice_ok)
+        if ood_count > 0:
+            warnings_list.append(
+                f"{ood_count} badhole sample(s) have predictor values outside the good-hole [p01, p99] "
+                "calibration range (extrapolation risk); inspect RHOB_DEN_CORR carefully."
+            )
+
     if qc_metrics["rmse"] is not None and qc_metrics["rmse"] > 0.12:
         warnings_list.append(
             f"Good-hole blind validation RMSE is elevated ({qc_metrics['rmse']:.3f} g/cc); "
@@ -1955,6 +2057,7 @@ def reconstruct_badhole_rhob(
         "mean_abs_drhob": mean_abs_drhob,
         "gap_filled_with_den_corr": gap_filled,
         "dtc_cycle_skip_masked": dtc_cycle_skip_count,
+        "ood_count": ood_count,
         "hc_risk_count": hc_risk_count,
         "nphi_washout_risk_count": nphi_washout_risk_count,
         "warnings": warnings_list,
@@ -2031,6 +2134,12 @@ def _reconstruct_nd_multivariate_joint(
         )
         rhob_syn[row_has_x] = np.clip(pred_all[:, 0], rhob_clip[0], rhob_clip[1])
         nphi_syn[row_has_x] = np.clip(pred_all[:, 1], nphi_clip[0], nphi_clip[1])
+    cv_fin_r = np.isfinite(cv_pred[:, 0])
+    if np.any(cv_fin_r):
+        rhob_syn[train_idx[cv_fin_r]] = cv_pred[cv_fin_r, 0]
+    cv_fin_n = np.isfinite(cv_pred[:, 1])
+    if np.any(cv_fin_n):
+        nphi_syn[train_idx[cv_fin_n]] = cv_pred[cv_fin_n, 1]
 
     return rhob_syn, nphi_syn, [name for name, _ in usable], rhob_metrics, nphi_metrics
 
@@ -2118,6 +2227,9 @@ def _reconstruct_nphi_sonic_vsh(
                 X_all[train_idx], nphi[train_idx], X_all[row_has_x], alpha=ridge_alpha
             )
             nphi_syn[row_has_x] = np.clip(pred_all, nphi_clip[0], nphi_clip[1])
+        cv_fin = np.isfinite(cv_pred)
+        if np.any(cv_fin):
+            nphi_syn[train_idx[cv_fin]] = cv_pred[cv_fin]
     else:
         calibrated = False
         sh_excess = max(float(phin_sh) - float(phis_sh), 0.0)
@@ -2447,6 +2559,9 @@ def _reconstruct_dtc_faust(
         metrics = _block_cv_metrics(dtc_usft[train_idx], cv_pred)
         eval_all = np.flatnonzero(row_ok)
         dtc_syn[eval_all] = _fit_predict_log(train_idx, eval_all)
+        cv_fin = np.isfinite(cv_pred)
+        if np.any(cv_fin):
+            dtc_syn[train_idx[cv_fin]] = cv_pred[cv_fin]
         faust_info = {"faust_calibrated": True}
     else:
         if not has_depth or depth is None:
@@ -2470,6 +2585,44 @@ def _reconstruct_dtc_faust(
     return dtc_syn, preds_used, metrics, faust_info
 
 
+def _greenberg_castagna_vs_ms(
+    vp_ms: np.ndarray,
+    vsh: np.ndarray | None = None,
+    lith_model: str = "",
+) -> np.ndarray:
+    """Estimate wet shear velocity (m/s) via Greenberg & Castagna (1992) Voigt-Reuss-Hill mixing.
+
+    Uses standard empirical polynomials (in km/s):
+    - Sandstone: ``Vs = 0.80416 * Vp - 0.85588``
+    - Shale: ``Vs = 0.76969 * Vp - 0.86735``
+    - Limestone: ``Vs = -0.05508 * Vp^2 + 1.01677 * Vp - 1.03049``
+    - Dolomite: ``Vs = 0.58321 * Vp - 0.07775``
+    """
+    vp_km = np.clip(vp_ms / 1000.0, 1.2, 7.5)
+    vs_sand = np.maximum(0.80416 * vp_km - 0.85588, 0.3)
+    vs_shale = np.maximum(0.76969 * vp_km - 0.86735, 0.3)
+    vs_lime = np.maximum(-0.05508 * (vp_km**2) + 1.01677 * vp_km - 1.03049, 0.3)
+    vs_dolo = np.maximum(0.58321 * vp_km - 0.07775, 0.3)
+
+    lith_l = str(lith_model or "").strip().lower()
+    if lith_l in ("dolostone", "dolomite"):
+        vs_clean = vs_dolo
+    elif lith_l in ("carbonate", "limestone", "calcite"):
+        vs_clean = vs_lime
+    else:
+        vs_clean = vs_sand
+
+    if vsh is None:
+        return vs_clean * 1000.0
+
+    vsh_c = np.where(np.isfinite(vsh), np.clip(vsh, 0.0, 1.0), 0.3)
+    f_clean = 1.0 - vsh_c
+    # Voigt-Reuss-Hill harmonic/arithmetic average of constituent shear velocities
+    vs_voigt = f_clean * vs_clean + vsh_c * vs_shale
+    vs_reuss = 1.0 / (f_clean / vs_clean + vsh_c / vs_shale)
+    return 0.5 * (vs_voigt + vs_reuss) * 1000.0
+
+
 def _reconstruct_dts_castagna(
     dts_usft: np.ndarray,
     dtc_usft: np.ndarray,
@@ -2477,11 +2630,14 @@ def _reconstruct_dts_castagna(
     min_train_samples: int = 10,
     dts_clip: tuple[float, float] = (65.0, 550.0),
     vp_vs_bounds: tuple[float, float] = (1.42, 3.0),
+    vsh_gr: np.ndarray | None = None,
+    lith_model: str = "",
 ) -> tuple[np.ndarray, dict, float, float, bool] | None:
-    """Reconstruct shear slowness (DTS in us/ft) via locally calibrated Castagna mudrock line.
+    """Reconstruct shear slowness (DTS in us/ft) via locally calibrated Castagna / Greenberg-Castagna.
 
     Fits ``Vs(m/s) = a * Vp(m/s) + b`` on wet good-hole ``(DTC, DTS)`` pairs with 5-block
-    depth cross-validation, falling back to Castagna et al. (1985) ``Vs = 0.8042 * Vp - 855.9``.
+    depth cross-validation, falling back to Greenberg & Castagna (1992) lithology-mixed
+    empirical polynomials when local calibration samples are insufficient.
     """
     dtc_ok = np.isfinite(dtc_usft) & (dtc_usft >= 35.0) & (dtc_usft <= 220.0)
     if not dtc_ok.any():
@@ -2508,14 +2664,18 @@ def _reconstruct_dts_castagna(
         b_val = float(ym - a_val * xm)
         return a_val, b_val
 
-    def _pred_dts(idx: np.ndarray, a_val: float, b_val: float) -> np.ndarray:
-        vs_p = np.maximum(a_val * vp_ms[idx] + b_val, 300.0)
-        raw_dts = 304800.0 / vs_p
+    def _clip_dts_from_vs(idx: np.ndarray, vs_pred_ms: np.ndarray) -> np.ndarray:
+        raw_dts = 304800.0 / np.maximum(vs_pred_ms, 300.0)
         lo = np.maximum(dts_clip[0], float(vp_vs_bounds[0]) * dtc_usft[idx])
         hi = np.minimum(dts_clip[1], float(vp_vs_bounds[1]) * dtc_usft[idx])
         hi = np.maximum(hi, lo)
         return np.clip(raw_dts, lo, hi)
 
+    def _pred_dts(idx: np.ndarray, a_val: float, b_val: float) -> np.ndarray:
+        return _clip_dts_from_vs(idx, a_val * vp_ms[idx] + b_val)
+
+    dts_syn = np.full_like(dts_usft, np.nan, dtype=float)
+    eval_all = np.flatnonzero(dtc_ok)
     if train_idx.size >= min_train_samples:
         calibrated = True
         n_blocks = min(5, max(2, train_idx.size // 4))
@@ -2533,20 +2693,24 @@ def _reconstruct_dts_castagna(
             pos += val_i.size
         metrics = _block_cv_metrics(dts_usft[train_idx], cv_pred)
         a_final, b_final = _fit_ab(train_idx)
+        dts_syn[eval_all] = _pred_dts(eval_all, a_final, b_final)
+        cv_fin = np.isfinite(cv_pred)
+        if np.any(cv_fin):
+            dts_syn[train_idx[cv_fin]] = cv_pred[cv_fin]
     else:
         calibrated = False
         a_final, b_final = 0.8042, -855.9
+        vsh_sub = vsh_gr[eval_all] if vsh_gr is not None else None
+        vs_gc = _greenberg_castagna_vs_ms(
+            vp_ms[eval_all], vsh=vsh_sub, lith_model=lith_model
+        )
+        dts_syn[eval_all] = _clip_dts_from_vs(eval_all, vs_gc)
         eval_idx = np.flatnonzero(good_hole & dtc_ok & dts_ok)
         if eval_idx.size > 0:
-            metrics = _block_cv_metrics(
-                dts_usft[eval_idx], _pred_dts(eval_idx, a_final, b_final)
-            )
+            metrics = _block_cv_metrics(dts_usft[eval_idx], dts_syn[eval_idx])
         else:
             metrics = _block_cv_metrics(np.array([]), np.array([]))
 
-    dts_syn = np.full_like(dts_usft, np.nan, dtype=float)
-    eval_all = np.flatnonzero(dtc_ok)
-    dts_syn[eval_all] = _pred_dts(eval_all, a_final, b_final)
     return dts_syn, metrics, a_final, b_final, calibrated
 
 
@@ -2574,6 +2738,7 @@ def reconstruct_badhole_dtc(
     dt_unit: str = "auto",
     feather_pts: int = 0,
     exclude_hc_from_calibration: bool = False,
+    exclude_rt_in_hc: bool = False,
     min_train_samples: int = 12,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     """Reconstruct badhole/cycle-skip-corrupted compressional sonic (DTC) with blind good-hole QC.
@@ -2699,7 +2864,8 @@ def reconstruct_badhole_dtc(
         wt_preds.append(("GR", gr_arr))
     elif vsh_arr is not None and np.isfinite(vsh_arr).any():
         wt_preds.append(("VSH_GR", np.clip(vsh_arr, 0.0, 1.0)))
-    if rt_arr is not None:
+    drop_rt_hc = bool(exclude_rt_in_hc) and len(wt_preds) >= 1
+    if rt_arr is not None and not drop_rt_hc:
         rt_log = np.where(rt_arr > 0.0, np.log10(np.clip(rt_arr, 0.05, 1e5)), np.nan)
         if np.isfinite(rt_log).any():
             wt_preds.append(("log10(RT)", rt_log))
@@ -2892,6 +3058,15 @@ def reconstruct_badhole_dtc(
                 "RT-driven sonic reconstruction (Ridge/Faust) can bias DTC too fast (low) in hydrocarbon pay."
             )
 
+    ood_count = 0
+    if method_used == "multivariate" and splice_ok.any():
+        used_pred_pairs = [(nm, arr) for nm, arr in wt_preds if nm in predictors_used]
+        ood_count = _count_ood_badhole(used_pred_pairs, good_hole, splice_ok)
+        if ood_count > 0:
+            warnings_list.append(
+                f"{ood_count} repaired DTC sample(s) have predictors outside the good-hole [p01, p99] range."
+            )
+
     if qc_metrics["rmse"] is not None and qc_metrics["rmse"] > 12.0:
         warnings_list.append(
             f"Good-hole blind validation RMSE for DTC is elevated ({qc_metrics['rmse'] * scale_to_orig:.1f} {unit_label}); "
@@ -2951,6 +3126,7 @@ def reconstruct_badhole_dtc(
         else None,
         "mean_ddtc": mean_ddtc,
         "mean_abs_ddtc": mean_abs_ddtc,
+        "ood_count": ood_count,
         "hc_risk_count": hc_risk_count,
         "unit": unit_label,
         "warnings": warnings_list,
@@ -2984,6 +3160,7 @@ def reconstruct_badhole_dts(
     dt_unit: str = "auto",
     feather_pts: int = 0,
     exclude_hc_from_calibration: bool = True,
+    lith_model: str = "",
     min_train_samples: int = 12,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict]:
     """Reconstruct badhole-corrupted shear sonic (DTS) using clean DTC, RHOB, and wet mudrock physics.
@@ -3168,6 +3345,8 @@ def reconstruct_badhole_dts(
             min_train_samples=min(10, min_train_samples),
             dts_clip=dts_clip,
             vp_vs_bounds=vp_vs_bounds,
+            vsh_gr=vsh_arr,
+            lith_model=lith_model,
         )
         if res_c is None:
             raise ValueError(
@@ -3213,6 +3392,8 @@ def reconstruct_badhole_dts(
                 min_train_samples=min(10, min_train_samples),
                 dts_clip=dts_clip,
                 vp_vs_bounds=vp_vs_bounds,
+                vsh_gr=vsh_arr,
+                lith_model=lith_model,
             )
             if res_c is not None:
                 syn_c, m_c, a_c, b_c, cal_c = res_c
@@ -3259,6 +3440,8 @@ def reconstruct_badhole_dts(
                 min_train_samples=min(10, min_train_samples),
                 dts_clip=dts_clip,
                 vp_vs_bounds=vp_vs_bounds,
+                vsh_gr=vsh_arr,
+                lith_model=lith_model,
             )
             if res_fb is not None:
                 syn_fb = res_fb[0]
@@ -3411,6 +3594,10 @@ def reconstruct_badhole_nd(
     dt_unit: str = "auto",
     feather_pts: int = 0,
     exclude_hc_from_calibration: bool = False,
+    exclude_rt_in_hc: bool = False,
+    lith_model: str = "",
+    zones=None,
+    fit_by_zone: bool = False,
 ) -> dict:
     """Jointly reconstruct badhole-affected RHOB and NPHI with decoupled severity masks and crossplot QC.
 
@@ -3437,6 +3624,223 @@ def reconstruct_badhole_nd(
     """
     rhob_arr = np.asarray(rhob, dtype=float).ravel()
     n = rhob_arr.size
+
+    # Optional zone-stratified calibration: fit each zone with adequate good-hole coverage
+    # independently, falling back seamlessly to the global well model for sparse/washed-out zones.
+    if fit_by_zone and zones is not None:
+        z_arr = np.asarray(zones, dtype=object).ravel()
+        if z_arr.size == n:
+            z_str = np.array(
+                [
+                    ""
+                    if (v is None or (isinstance(v, float) and np.isnan(v)))
+                    else str(v).strip()
+                    for v in z_arr
+                ],
+                dtype=object,
+            )
+            uniq_zones = [z for z in dict.fromkeys(z_str.tolist()) if z]
+            if len(uniq_zones) >= 2:
+                base_res = reconstruct_badhole_nd(
+                    rhob=rhob,
+                    nphi=nphi,
+                    badhole_mask=badhole_mask,
+                    coal_mask=coal_mask,
+                    vsh_gr=vsh_gr,
+                    gr=gr,
+                    dtc=dtc,
+                    rt=rt,
+                    depth=depth,
+                    dcali=dcali,
+                    hc_flag=hc_flag,
+                    nphi_env_corr=nphi_env_corr,
+                    nphi_qc_conf=nphi_qc_conf,
+                    method=method,
+                    nphi_method=nphi_method,
+                    nphi_scope=nphi_scope,
+                    nphi_dcali_threshold=nphi_dcali_threshold,
+                    nphi_max_threshold=nphi_max_threshold,
+                    nphi_conf_threshold=nphi_conf_threshold,
+                    use_env_corr_in_mild=use_env_corr_in_mild,
+                    include_nphi_for_rhob=include_nphi_for_rhob,
+                    ridge_alpha=ridge_alpha,
+                    rho_ma=rho_ma,
+                    phin_sh=phin_sh,
+                    phid_sh=phid_sh,
+                    rho_water=rho_water,
+                    dt_ma=dt_ma,
+                    dt_fl=dt_fl,
+                    rhob_clip=rhob_clip,
+                    nphi_clip=nphi_clip,
+                    min_train_samples=min_train_samples,
+                    dts=dts,
+                    dtc_qc_conf=dtc_qc_conf,
+                    dts_qc_conf=dts_qc_conf,
+                    dtc_scope=dtc_scope,
+                    dtc_method=dtc_method,
+                    dtc_dcali_threshold=dtc_dcali_threshold,
+                    dtc_conf_threshold=dtc_conf_threshold,
+                    dts_scope=dts_scope,
+                    dts_method=dts_method,
+                    dts_dcali_threshold=dts_dcali_threshold,
+                    dts_conf_threshold=dts_conf_threshold,
+                    dt_unit=dt_unit,
+                    feather_pts=feather_pts,
+                    exclude_hc_from_calibration=exclude_hc_from_calibration,
+                    exclude_rt_in_hc=exclude_rt_in_hc,
+                    lith_model=lith_model,
+                    zones=None,
+                    fit_by_zone=False,
+                )
+
+                def _slice_opt(v, m):
+                    if v is None:
+                        return None
+                    a = np.asarray(v).ravel()
+                    return a[m] if a.size == n else None
+
+                bh_all = np.broadcast_to(
+                    np.asarray(badhole_mask, dtype=bool).ravel(), (n,)
+                )
+                coal_all = (
+                    np.broadcast_to(np.asarray(coal_mask, dtype=bool).ravel(), (n,))
+                    if coal_mask is not None
+                    else np.zeros(n, dtype=bool)
+                )
+                zones_calibrated: list[str] = []
+                min_zone_gh = max(int(min_train_samples), 15)
+                for z_name in uniq_zones:
+                    z_mask = z_str == z_name
+                    z_gh = (
+                        z_mask
+                        & (~bh_all)
+                        & (~coal_all)
+                        & np.isfinite(rhob_arr)
+                        & (rhob_arr >= 1.70)
+                        & (rhob_arr <= 3.05)
+                    )
+                    if int(z_gh.sum()) < min_zone_gh:
+                        continue
+                    try:
+                        z_res = reconstruct_badhole_nd(
+                            rhob=rhob_arr[z_mask],
+                            nphi=_slice_opt(nphi, z_mask),
+                            badhole_mask=bh_all[z_mask],
+                            coal_mask=coal_all[z_mask],
+                            vsh_gr=_slice_opt(vsh_gr, z_mask),
+                            gr=_slice_opt(gr, z_mask),
+                            dtc=_slice_opt(dtc, z_mask),
+                            rt=_slice_opt(rt, z_mask),
+                            depth=_slice_opt(depth, z_mask),
+                            dcali=_slice_opt(dcali, z_mask),
+                            hc_flag=_slice_opt(hc_flag, z_mask),
+                            nphi_env_corr=_slice_opt(nphi_env_corr, z_mask),
+                            nphi_qc_conf=_slice_opt(nphi_qc_conf, z_mask),
+                            method=method,
+                            nphi_method=nphi_method,
+                            nphi_scope=nphi_scope,
+                            nphi_dcali_threshold=nphi_dcali_threshold,
+                            nphi_max_threshold=nphi_max_threshold,
+                            nphi_conf_threshold=nphi_conf_threshold,
+                            use_env_corr_in_mild=use_env_corr_in_mild,
+                            include_nphi_for_rhob=include_nphi_for_rhob,
+                            ridge_alpha=ridge_alpha,
+                            rho_ma=rho_ma,
+                            phin_sh=phin_sh,
+                            phid_sh=phid_sh,
+                            rho_water=rho_water,
+                            dt_ma=dt_ma,
+                            dt_fl=dt_fl,
+                            rhob_clip=rhob_clip,
+                            nphi_clip=nphi_clip,
+                            min_train_samples=min_train_samples,
+                            dts=_slice_opt(dts, z_mask),
+                            dtc_qc_conf=_slice_opt(dtc_qc_conf, z_mask),
+                            dts_qc_conf=_slice_opt(dts_qc_conf, z_mask),
+                            dtc_scope=dtc_scope,
+                            dtc_method=dtc_method,
+                            dtc_dcali_threshold=dtc_dcali_threshold,
+                            dtc_conf_threshold=dtc_conf_threshold,
+                            dts_scope=dts_scope,
+                            dts_method=dts_method,
+                            dts_dcali_threshold=dts_dcali_threshold,
+                            dts_conf_threshold=dts_conf_threshold,
+                            dt_unit=dt_unit,
+                            feather_pts=feather_pts,
+                            exclude_hc_from_calibration=exclude_hc_from_calibration,
+                            exclude_rt_in_hc=exclude_rt_in_hc,
+                            lith_model=lith_model,
+                            zones=None,
+                            fit_by_zone=False,
+                        )
+                    except ValueError:
+                        continue
+                    zones_calibrated.append(z_name)
+                    for key in (
+                        "rhob_corr",
+                        "rhob_syn",
+                        "rhob_flag",
+                        "nphi_corr",
+                        "nphi_syn",
+                        "nphi_flag",
+                        "dtc_corr",
+                        "dtc_syn",
+                        "dtc_flag",
+                        "dts_corr",
+                        "dts_syn",
+                        "dts_flag",
+                    ):
+                        if base_res.get(key) is not None and z_res.get(key) is not None:
+                            base_res[key][z_mask] = z_res[key]
+
+                if zones_calibrated:
+                    gh_r = (
+                        (~bh_all)
+                        & (~coal_all)
+                        & np.isfinite(rhob_arr)
+                        & (rhob_arr >= 1.70)
+                        & (rhob_arr <= 3.05)
+                    )
+                    m_r = _block_cv_metrics(rhob_arr[gh_r], base_res["rhob_syn"][gh_r])
+                    base_res["rhob_summary"].update(
+                        {
+                            "good_hole_rmse": m_r["rmse"],
+                            "good_hole_mae": m_r["mae"],
+                            "good_hole_r2": m_r["r2"],
+                            "good_hole_ccc": m_r.get("ccc"),
+                            "good_hole_pearson_r": m_r.get("pearson_r"),
+                            "good_hole_bias": m_r["bias"],
+                            "fit_by_zone": True,
+                            "zones_calibrated": zones_calibrated,
+                        }
+                    )
+                    if base_res["nphi_summary"].get("enabled") and nphi is not None:
+                        n_arr = np.asarray(nphi, dtype=float).ravel()
+                        gh_n = (
+                            (~bh_all)
+                            & (~coal_all)
+                            & np.isfinite(n_arr)
+                            & (n_arr >= nphi_clip[0])
+                            & (n_arr <= nphi_clip[1])
+                        )
+                        m_n = _block_cv_metrics(
+                            n_arr[gh_n], base_res["nphi_syn"][gh_n]
+                        )
+                        base_res["nphi_summary"].update(
+                            {
+                                "good_hole_rmse": m_n["rmse"],
+                                "good_hole_mae": m_n["mae"],
+                                "good_hole_r2": m_n["r2"],
+                                "good_hole_ccc": m_n.get("ccc"),
+                                "good_hole_pearson_r": m_n.get("pearson_r"),
+                                "good_hole_bias": m_n["bias"],
+                                "fit_by_zone": True,
+                                "zones_calibrated": zones_calibrated,
+                            }
+                        )
+                    base_res["joint_summary"]["fit_by_zone"] = True
+                    base_res["joint_summary"]["zones_calibrated"] = zones_calibrated
+                return base_res
 
     def _opt_arr(v) -> np.ndarray | None:
         if v is None:
@@ -3595,6 +3999,7 @@ def reconstruct_badhole_nd(
                 dt_unit=dt_unit,
                 feather_pts=feather_pts,
                 exclude_hc_from_calibration=exclude_hc_from_calibration,
+                exclude_rt_in_hc=exclude_rt_in_hc,
                 min_train_samples=min_train_samples,
             )
             dtc_for_nd_usft, _, _ = _normalize_sonic_usft(
@@ -3625,7 +4030,8 @@ def reconstruct_badhole_nd(
         wt_predictors.append(("GR", gr_arr))
     elif vsh_arr is not None and np.isfinite(vsh_arr).any():
         wt_predictors.append(("VSH_GR", np.clip(vsh_arr, 0.0, 1.0)))
-    if rt_arr is not None:
+    drop_rt_nd = bool(exclude_rt_in_hc) and len(wt_predictors) >= 1
+    if rt_arr is not None and not drop_rt_nd:
         rt_log = np.where(rt_arr > 0.0, np.log10(np.clip(rt_arr, 0.05, 1e5)), np.nan)
         if np.isfinite(rt_log).any():
             wt_predictors.append(("log10(RT)", rt_log))
@@ -3829,6 +4235,7 @@ def reconstruct_badhole_nd(
                 dt_unit="us/ft",
                 feather_pts=feather_pts,
                 exclude_hc_from_calibration=exclude_hc_from_calibration,
+                exclude_rt_in_hc=exclude_rt_in_hc,
             )
         except ValueError:
             # If masking severe NPHI prevented the only available fallback (den_correction),
@@ -3858,6 +4265,7 @@ def reconstruct_badhole_nd(
                     dt_unit="us/ft",
                     feather_pts=feather_pts,
                     exclude_hc_from_calibration=exclude_hc_from_calibration,
+                    exclude_rt_in_hc=exclude_rt_in_hc,
                 )
                 joint_warnings.append(
                     "No washout-tolerant sonic/GR+RT predictors were available for RHOB; "
@@ -3956,18 +4364,69 @@ def reconstruct_badhole_nd(
             nphi_method_used = "sonic_vsh"
         elif nphi_method_req == "neu_from_rhob":
             if rhob_used_raw_nphi and active_nphi_bh.any():
-                # Avoid circularity: try washout-tolerant sonic or multivariate first if possible
-                nphi_warnings.append(
-                    "RHOB was reconstructed using raw NPHI (den_correction); "
-                    "deriving NPHI back from RHOB is circular. Prefer Sonic or Multivariate Ridge when DTC/GR/RT exist."
-                )
-            res_nr = _run_neu_from_rhob()
-            if res_nr is None:
-                raise ValueError(
-                    "Crossplot-consistent NPHI reconstruction (neu_from_rhob) requires repaired RHOB and GR/VSH_GR."
-                )
-            nphi_syn, nphi_predictors_used, nphi_qc = res_nr
-            nphi_method_used = "neu_from_rhob"
+                # Strict anti-circularity: neu_from_rhob(den_correction(NPHI_raw)) == NPHI_raw (ΔφN = 0).
+                # Automatically pivot NPHI to washout-tolerant predictors if available, else skip NPHI splice.
+                n_alt_chosen = False
+                if len(phys_wt_names) >= 2 or "DTC" in phys_wt_names:
+                    res_alt_mv = _reconstruct_rhob_multivariate(
+                        rhob=nphi_arr,
+                        good_hole=good_hole_nphi,
+                        predictors=wt_predictors,
+                        ridge_alpha=ridge_alpha,
+                        min_train_samples=min_train_samples,
+                        rhob_clip=nphi_clip,
+                    )
+                    if res_alt_mv is not None:
+                        nphi_syn, nphi_predictors_used, nphi_qc = res_alt_mv
+                        nphi_method_used = "multivariate"
+                        n_alt_chosen = True
+                        nphi_warnings.append(
+                            "RHOB used raw NPHI (den_correction); automatically pivoted NPHI repair to "
+                            "washout-tolerant Ridge to prevent circular NPHI→RHOB→NPHI identity."
+                        )
+                if not n_alt_chosen and dtc_for_nd_usft is not None:
+                    vsh_for_sonic = vsh_arr
+                    if vsh_for_sonic is None and gr_arr is not None:
+                        vsh_for_sonic = np.asarray(
+                            estimate_vsh_gr(gr_arr), dtype=float
+                        ).ravel()
+                    res_alt_s = _reconstruct_nphi_sonic_vsh(
+                        nphi=nphi_arr,
+                        good_hole=good_hole_nphi,
+                        dtc=dtc_for_nd_usft,
+                        vsh_gr=vsh_for_sonic,
+                        dt_ma=dt_ma,
+                        dt_fl=dt_fl,
+                        phin_sh=phin_sh,
+                        ridge_alpha=ridge_alpha,
+                        min_train_samples=min(10, min_train_samples),
+                        nphi_clip=nphi_clip,
+                        dt_unit="us/ft",
+                    )
+                    if res_alt_s is not None:
+                        nphi_syn, nphi_predictors_used, nphi_qc, nphi_sonic_calibrated = res_alt_s
+                        nphi_method_used = "sonic_vsh"
+                        n_alt_chosen = True
+                        nphi_warnings.append(
+                            "RHOB used raw NPHI (den_correction); automatically pivoted NPHI repair to "
+                            "Sonic + VSH_GR to prevent circular NPHI→RHOB→NPHI identity."
+                        )
+                if not n_alt_chosen:
+                    nphi_method_used = "skipped_circular"
+                    nphi_predictors_used = []
+                    nphi_warnings.append(
+                        "Skipped NPHI splice because RHOB used raw NPHI (den_correction) and no "
+                        "washout-tolerant sonic/GR+RT predictors were available; deriving NPHI back from "
+                        "RHOB would be circular (ΔφN = 0). Switch primary method to Auto or Ridge."
+                    )
+            else:
+                res_nr = _run_neu_from_rhob()
+                if res_nr is None:
+                    raise ValueError(
+                        "Crossplot-consistent NPHI reconstruction (neu_from_rhob) requires repaired RHOB and GR/VSH_GR."
+                    )
+                nphi_syn, nphi_predictors_used, nphi_qc = res_nr
+                nphi_method_used = "neu_from_rhob"
         else:
             # Auto hierarchy for NPHI: Multivariate (DTC/GR/RT) -> Sonic+Vsh -> neu_from_rhob (when RHOB didn't use NPHI)
             n_chosen = False
@@ -4065,7 +4524,8 @@ def reconstruct_badhole_nd(
     if (
         nphi_enabled
         and active_nphi_bh.any()
-        and nphi_method_used not in ("neu_from_rhob", "disabled", "unavailable")
+        and nphi_method_used
+        not in ("neu_from_rhob", "disabled", "unavailable", "skipped_circular")
         and not rhob_used_raw_nphi_final
     ):
         missing_n_bh = active_nphi_bh & (~np.isfinite(nphi_syn))
@@ -4297,6 +4757,7 @@ def reconstruct_badhole_nd(
             dt_unit=dt_unit,
             feather_pts=feather_pts,
             exclude_hc_from_calibration=True,
+            lith_model=lith_model,
             min_train_samples=min_train_samples,
         )
 

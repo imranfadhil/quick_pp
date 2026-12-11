@@ -3490,6 +3490,14 @@ class WorkspaceBadholeRhobReconstructRequest(
         False,
         description="Exclude HC_FLAG intervals from good-hole Ridge/Gardner/Faust calibration",
     )
+    exclude_rt_in_hc: bool = Field(
+        False,
+        description="Drop log10(RT) from Ridge predictors to avoid hydrocarbon resistivity bias in pay washouts",
+    )
+    fit_by_zone: bool = Field(
+        False,
+        description="Calibrate separate good-hole reconstruction models per ZONES formation (falling back to global fit when sparse)",
+    )
 
 
 class WorkspaceLithologyRequest(
@@ -7455,6 +7463,8 @@ def _prepare_badhole_reconstructed_nd(
     dts_dcali_threshold: float = 2.5,
     feather_pts: int = 0,
     exclude_hc_from_calibration: bool = False,
+    exclude_rt_in_hc: bool = False,
+    fit_by_zone: bool = False,
 ) -> Dict[str, Any]:
     """Prepare badhole-reconstructed RHOB and NPHI curves and joint QC summaries.
 
@@ -7968,6 +7978,14 @@ def _prepare_badhole_reconstructed_nd(
         dts_dcali_threshold=dts_dcali_threshold,
         feather_pts=int(feather_pts),
         exclude_hc_from_calibration=bool(exclude_hc_from_calibration),
+        exclude_rt_in_hc=bool(exclude_rt_in_hc),
+        lith_model=(
+            str(getattr(req, "carbonate_type", "carbonate"))
+            if lith_l == "carbonate"
+            else lith_l
+        ),
+        zones=df["ZONES"].to_numpy(dtype=object) if "ZONES" in df.columns else None,
+        fit_by_zone=bool(fit_by_zone),
     )
 
     rhob_summary = nd_res["rhob_summary"]
@@ -8137,6 +8155,8 @@ def workspace_badhole_rhob_reconstruct(
             dts_dcali_threshold=float(req.dts_dcali_threshold),
             feather_pts=int(req.feather_pts),
             exclude_hc_from_calibration=bool(req.exclude_hc_from_calibration),
+            exclude_rt_in_hc=bool(req.exclude_rt_in_hc),
+            fit_by_zone=bool(req.fit_by_zone),
         )
         rhob_corr_s = nd_res["rhob_corr"]
         rhob_syn_s = nd_res["rhob_syn"]
@@ -8243,6 +8263,8 @@ def workspace_badhole_rhob_reconstruct(
                     "exclude_hc_from_calibration": bool(
                         req.exclude_hc_from_calibration
                     ),
+                    "exclude_rt_in_hc": bool(req.exclude_rt_in_hc),
+                    "fit_by_zone": bool(req.fit_by_zone),
                 }
             },
             persist_db=bool(req.save),
@@ -14468,6 +14490,7 @@ def workspace_saturation(
         if "TVDSS" in df.columns:
             fluid_in_df["TVDSS"] = df["TVDSS"]
 
+        used_dts_corr_for_ft = False
         for col_name, cands in [
             ("DTC", ["DTC_CORR", "DTC", "DT", "DTCO", "AC"]),
             ("DTS", ["DTS_CORR", "DTS", "DTSM", "DT4S", "DTSH"]),
@@ -14483,6 +14506,24 @@ def workspace_saturation(
             )
             if cand:
                 fluid_in_df[col_name] = pd.to_numeric(df[cand], errors="coerce")
+                if col_name == "DTS" and cand == "DTS_CORR":
+                    used_dts_corr_for_ft = True
+        if (
+            used_dts_corr_for_ft
+            and (req.fluid_typing_method or "").strip().lower() == "sonic_vp_vs"
+            and "DTS_CORR_FLAG" in df.columns
+        ):
+            dts_rep_cnt = int(
+                (
+                    pd.to_numeric(df["DTS_CORR_FLAG"], errors="coerce").fillna(0.0)
+                    >= 0.5
+                ).sum()
+            )
+            if dts_rep_cnt > 0:
+                sat_warnings.append(
+                    f"Sonic Vp/Vs fluid typing uses badhole-repaired DTS_CORR on {dts_rep_cnt} sample(s); "
+                    "wet-calibrated DTC→DTS reconstruction can dampen gas Vp/Vs anomalies inside washed-out pay."
+                )
 
         gas_aliases = {
             "TGAS": ("TGAS", "TG", "TOTGAS", "TOTAL_GAS", "GAS_TOT"),

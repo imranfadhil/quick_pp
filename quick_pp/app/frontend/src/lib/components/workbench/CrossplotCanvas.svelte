@@ -1267,6 +1267,7 @@
 				depthUnit: depthDisplay.unit,
 				viewMode: workbench.rhobReconQcViewMode,
 				impactTrack: workbench.rhobReconQcImpactTrack,
+				depthTrackGroup: workbench.rhobReconQcDepthTrackGroup,
 				curveMode: workbench.rhobReconQcCurve,
 				params: buildRhobReconQcParams(),
 				coreSamples: wellData.coreSamples
@@ -1276,7 +1277,7 @@
 					t.visible = 'legendonly';
 				}
 			}
-			reconPlot.layout.uirevision = `rhob-recon-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.rhobReconQcViewMode}-${workbench.rhobReconQcImpactTrack}-${workbench.rhobReconQcCurve}-${workbench.badholeRhobParams.method}-${workbench.badholeRhobParams.nphiScope}-${workbench.lithoParams.badholeRhobMethod}-${workbench.lithoParams.badholeNphiScope}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
+			reconPlot.layout.uirevision = `rhob-recon-qc-${workbench.projectId}-${workbench.wellId}-${depthDisplay.unit}-${workbench.rhobReconQcViewMode}-${workbench.rhobReconQcDepthTrackGroup}-${workbench.rhobReconQcImpactTrack}-${workbench.rhobReconQcCurve}-${workbench.badholeRhobParams.method}-${workbench.badholeRhobParams.nphiScope}-${workbench.badholeRhobParams.dtcScope}-${workbench.badholeRhobParams.dtsScope}-${workbench.lithoParams.badholeRhobMethod}-${workbench.lithoParams.badholeNphiScope}-${workbench.selectedZones.join(',')}-${workbench.depthFilter?.min ?? ''}_${workbench.depthFilter?.max ?? ''}`;
 			return {
 				traces: reconPlot.traces,
 				layout: reconPlot.layout,
@@ -12755,10 +12756,13 @@
 			void wellData.coreSamples;
 			void depthDisplay.unit;
 			void workbench.rhobReconQcViewMode;
+			void workbench.rhobReconQcDepthTrackGroup;
 			void workbench.rhobReconQcImpactTrack;
 			void workbench.rhobReconQcCurve;
 			void workbench.badholeRhobParams.method;
 			void workbench.badholeRhobParams.nphiScope;
+			void workbench.badholeRhobParams.dtcScope;
+			void workbench.badholeRhobParams.dtsScope;
 			void workbench.lithoParams.badholeRhobMethod;
 			void workbench.lithoParams.badholeNphiScope;
 			void workbench.lithoParams.badholeTreatment;
@@ -14213,26 +14217,51 @@
 					</div>
 				{/if}
 				{#if workbench.rhobReconQcViewMode === 'depth'}
-					<div
-						class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
-					>
-						{#each [
-							['phit', 'PHID · Core', 'Track 4: Apparent density porosity (Raw vs. Reconstructed) + Core CPORE'],
-							['delta', 'ΔRHOB', 'Track 4: Zero-centered good-hole residual and badhole ΔRHOB recovery']
-						] as [iKey, iLbl, iTip]}
-							<button
-								type="button"
-								title={iTip}
-								onclick={() => (workbench.rhobReconQcImpactTrack = iKey as 'phit' | 'delta')}
-								class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcImpactTrack ===
-								iKey
-									? 'bg-teal-700 font-semibold text-white'
-									: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
-							>
-								{iLbl}
-							</button>
-						{/each}
-					</div>
+					{#if rhobReconQcSummary?.hasRawDtc || rhobReconQcSummary?.hasRawDts}
+						<div
+							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						>
+							{#each [
+								['nuclear', 'Nuclear', 'Depth strip: Borehole (+DRHO) · GR/DTC · RHOB · NPHI · PHID/ΔRHOB'],
+								['sonic', 'Sonic', 'Depth strip: Borehole (+DRHO) · GR · DTC (Raw/SYN/Recon) · DTS · Vp/Vs']
+							] as [gKey, gLbl, gTip]}
+								<button
+									type="button"
+									title={gTip}
+									onclick={() =>
+										(workbench.rhobReconQcDepthTrackGroup = gKey as 'nuclear' | 'sonic')}
+									class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcDepthTrackGroup ===
+									gKey
+										? 'bg-purple-700 font-semibold text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{gLbl}
+								</button>
+							{/each}
+						</div>
+					{/if}
+					{#if workbench.rhobReconQcDepthTrackGroup === 'nuclear' || (!rhobReconQcSummary?.hasRawDtc && !rhobReconQcSummary?.hasRawDts)}
+						<div
+							class="inline-flex rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)]"
+						>
+							{#each [
+								['phit', 'PHID · Core', 'Track 4: Apparent density porosity (Raw vs. Reconstructed) + Core CPORE'],
+								['delta', 'ΔRHOB', 'Track 4: Zero-centered good-hole residual and badhole ΔRHOB recovery']
+							] as [iKey, iLbl, iTip]}
+								<button
+									type="button"
+									title={iTip}
+									onclick={() => (workbench.rhobReconQcImpactTrack = iKey as 'phit' | 'delta')}
+									class="h-5 border-r border-[var(--border-hairline)] px-1.5 text-[10px] font-medium whitespace-nowrap transition-colors last:border-r-0 {workbench.rhobReconQcImpactTrack ===
+									iKey
+										? 'bg-teal-700 font-semibold text-white'
+										: 'text-[var(--text-secondary)] hover:bg-slate-100'}"
+								>
+									{iLbl}
+								</button>
+							{/each}
+						</div>
+					{/if}
 				{/if}
 			</div>
 		{/if}
@@ -15178,10 +15207,24 @@
 					<span class="text-purple-800">
 						DTC: <strong>{rhobReconQcSummary.dtcReconstructedCount}</strong> pts{#if rhobReconQcSummary.dtcGoodHoleRmse !== null} · RMSE <strong>{rhobReconQcSummary.dtcGoodHoleRmse.toFixed(1)}</strong> {rhobReconQcSummary.dtcUnit}{/if}
 					</span>
+				{:else if rhobReconQcSummary.hasRawDtc}
+					<span
+						class="text-slate-500"
+						title="DTC curve is present on this well. Enable DTC Repair in QAQC → Badhole Reconstruction to repair cycle skips / mud arrivals."
+					>
+						DTC: <strong>{rhobReconQcSummary.dtcScope && rhobReconQcSummary.dtcScope !== 'off' ? '0 pts (clean)' : 'off'}</strong>
+					</span>
 				{/if}
 				{#if rhobReconQcSummary.hasDtsReconstructed || rhobReconQcSummary.hasDtsSynthetic}
 					<span class="text-teal-800">
 						DTS: <strong>{rhobReconQcSummary.dtsReconstructedCount}</strong> pts{#if rhobReconQcSummary.dtsGoodHoleRmse !== null} · RMSE <strong>{rhobReconQcSummary.dtsGoodHoleRmse.toFixed(1)}</strong> {rhobReconQcSummary.dtsUnit}{/if}
+					</span>
+				{:else if rhobReconQcSummary.hasRawDts}
+					<span
+						class="text-slate-500"
+						title="DTS curve is present on this well. Enable DTS Repair in QAQC → Badhole Reconstruction to repair washout shear / Vp-Vs anomalies."
+					>
+						DTS: <strong>{rhobReconQcSummary.dtsScope && rhobReconQcSummary.dtsScope !== 'off' ? '0 pts (clean)' : 'off'}</strong>
 					</span>
 				{/if}
 			</div>

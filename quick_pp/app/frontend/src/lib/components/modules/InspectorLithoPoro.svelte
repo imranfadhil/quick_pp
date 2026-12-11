@@ -3894,6 +3894,13 @@
 			<div class="mt-1 rounded-xs bg-[var(--bg-subtle)] px-2 py-1 text-[10px] leading-snug text-[var(--text-secondary)]">
 				{#if workbench.lithoParams.badholeTreatment === 'reconstruct'}
 					Splices reconstructed <span class="mono-num font-semibold">RHOB_DEN_CORR</span>{#if workbench.lithoParams.badholeNphiScope !== 'rhob_only'} and <span class="mono-num font-semibold">NPHI_NEU_CORR</span> ({workbench.lithoParams.badholeNphiScope === 'severe_only' ? 'severe washouts' : 'all badhole'}){/if} into flagged badhole intervals (excluding coal) <strong>before</strong> running Lithology and Porosity — honoring active fluid density, matrix endpoints, and HC Correction in good hole simultaneously.
+					{#if wellData.curves['DTC_CORR'] || wellData.curves['DTS_CORR']}
+						<span class="mt-0.5 block text-purple-800">
+							QAQC sonic repair active:
+							{#if wellData.curves['DTC_CORR']}<span class="mono-num font-semibold">DTC_CORR</span>{/if}{#if wellData.curves['DTC_CORR'] && wellData.curves['DTS_CORR']} &amp; {/if}{#if wellData.curves['DTS_CORR']}<span class="mono-num font-semibold">DTS_CORR</span>{/if}
+							reused in sonic porosity, carbonate vugs, multi-mineral, and Vp/Vs fluid typing.
+						</span>
+					{/if}
 				{:else if workbench.lithoParams.badholeTreatment === 'interpolate'}
 					Linearly interpolates mineral volumes and porosity (<span class="mono-num">PHIT</span>, <span class="mono-num">PHIE</span>) across flagged washout intervals from adjacent good-hole depths.
 				{:else if workbench.lithoParams.badholeTreatment === 'ignore'}

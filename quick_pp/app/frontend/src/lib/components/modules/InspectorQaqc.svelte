@@ -1278,6 +1278,14 @@
 	let hasRtForRecon = $derived(
 		['RT', 'RD', 'RDEP', 'LLD', 'ILD', 'RESD', 'AT90'].some((c) => Boolean(wellData.curves[c]))
 	);
+	let activeReconTargetsLabel = $derived(
+		[
+			'RHOB',
+			...(workbench.badholeRhobParams.nphiScope !== 'rhob_only' ? ['NPHI'] : []),
+			...(hasSonicForRecon && workbench.badholeRhobParams.dtcScope !== 'off' ? ['DTC'] : []),
+			...(hasDtsForRecon && workbench.badholeRhobParams.dtsScope !== 'off' ? ['DTS'] : [])
+		].join(' + ')
+	);
 
 	async function runBadholeRhobReconstruct(persist: boolean = false) {
 		if (!workbench.projectId || !workbench.wellId) return;
@@ -1308,6 +1316,8 @@
 					dts_dcali_threshold: rp.dtsDcaliThreshold,
 					feather_pts: Math.round(rp.featherPts ?? 0),
 					exclude_hc_from_calibration: Boolean(rp.excludeHcFromCalibration),
+					exclude_rt_in_hc: Boolean(rp.excludeRtInHc),
+					fit_by_zone: Boolean(rp.fitByZone),
 					use_enhanced_logs: workbench.enhanceParams.useEnhancedLogs,
 					dry_sand_point: [lp.drySandNphi, lp.drySandRhob],
 					dry_clay_point: [lp.dryClayNphi, lp.dryClayRhob],
@@ -3667,6 +3677,34 @@
 				</select>
 			</div>
 
+			{#if hasSonicForRecon}
+				<div class="grid grid-cols-[1fr_148px] items-center gap-x-2 py-0.5">
+					<span class="text-xs font-medium text-[var(--text-primary)]">DTC Repair</span>
+					<select
+						bind:value={workbench.badholeRhobParams.dtcScope}
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+					>
+						<option value="off">Off (Keep Raw DTC)</option>
+						<option value="sonic_qc">Sonic QC (Skips/Severe)</option>
+						<option value="all_badhole">All Badhole</option>
+					</select>
+				</div>
+			{/if}
+
+			{#if hasDtsForRecon}
+				<div class="grid grid-cols-[1fr_148px] items-center gap-x-2 py-0.5">
+					<span class="text-xs font-medium text-[var(--text-primary)]">DTS Repair</span>
+					<select
+						bind:value={workbench.badholeRhobParams.dtsScope}
+						class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-xs font-medium text-[var(--text-primary)]"
+					>
+						<option value="off">Off (Keep Raw DTS)</option>
+						<option value="sonic_qc">Sonic QC (Vp/Vs · Washout)</option>
+						<option value="all_badhole">All Badhole</option>
+					</select>
+				</div>
+			{/if}
+
 			<div class="grid grid-cols-[1fr_148px] items-center gap-x-2 py-0.5">
 				<span class="text-xs font-medium text-[var(--text-primary)]">Method</span>
 				<select
@@ -3762,6 +3800,11 @@
 				>
 					Assumes water-filled <span class="mono-num">NPHI</span>. Avoid in washed-out gas/light-oil
 					sands or severe washouts where <span class="mono-num">NPHI</span> is borehole-inflated.
+					{#if workbench.badholeRhobParams.nphiScope !== 'rhob_only'}
+						<span class="mt-0.5 block font-semibold">
+							Anti-circularity active: NPHI will pivot to washout-tolerant Ridge/Sonic (or skip) instead of inverting RHOB back to raw NPHI.
+						</span>
+					{/if}
 				</div>
 				<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
 					<input
@@ -3817,89 +3860,59 @@
 				<span>Protect coal seams from washout overwrite</span>
 			</label>
 
-			{#if hasSonicForRecon || hasDtsForRecon}
-				<details class="my-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
-					<summary class="cursor-pointer font-medium text-[var(--text-secondary)] select-none">
-						Optional Sonic Repair (DTC: {workbench.badholeRhobParams.dtcScope === 'off' ? 'Off' : workbench.badholeRhobParams.dtcScope === 'sonic_qc' ? 'Sonic QC' : 'All BH'} · DTS: {workbench.badholeRhobParams.dtsScope === 'off' ? 'Off' : workbench.badholeRhobParams.dtsScope === 'sonic_qc' ? 'Sonic QC' : 'All BH'})
+			{#if (hasSonicForRecon && workbench.badholeRhobParams.dtcScope !== 'off') || (hasDtsForRecon && workbench.badholeRhobParams.dtsScope !== 'off')}
+				<details open class="my-1 rounded-xs border border-purple-200/80 bg-purple-50/35 px-2 py-1 text-[10px]">
+					<summary class="cursor-pointer font-medium text-purple-950 select-none">
+						Sonic Repair Settings (Cascade: DTC → RHOB/NPHI → DTS)
 					</summary>
 					<div class="mt-1 space-y-1.5">
-						<div class="text-[9.5px] leading-snug text-[var(--text-muted)]">
-							Runs in anti-circular cascade: <span class="mono-num font-semibold">DTC → RHOB/NPHI → DTS</span>.
-							Sonic QC repairs cycle skips, mud arrivals, &amp; unphysical <span class="mono-num">Vp/Vs</span> without overwriting valid sonic in mild DRHO badhole.
-						</div>
-						{#if hasSonicForRecon}
+						{#if hasSonicForRecon && workbench.badholeRhobParams.dtcScope !== 'off'}
 							<div class="grid grid-cols-[1fr_132px] items-center gap-x-2">
-								<span class="text-[11px] font-medium text-[var(--text-primary)]">DTC Scope</span>
+								<span class="text-[11px] font-medium text-[var(--text-primary)]">DTC Method</span>
 								<select
-									bind:value={workbench.badholeRhobParams.dtcScope}
+									bind:value={workbench.badholeRhobParams.dtcMethod}
 									class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[11px] font-medium text-[var(--text-primary)]"
 								>
-									<option value="off">Off</option>
-									<option value="sonic_qc">Sonic QC (Cycle Skip / Severe)</option>
-									<option value="all_badhole">All Badhole</option>
+									<option value="auto">Auto (Ridge → Faust → Despike)</option>
+									<option value="multivariate">Good-Hole Ridge</option>
+									<option value="faust" disabled={!hasRtForRecon}>Calibrated Faust (RT+Depth)</option>
+									<option value="despike">Local Despike</option>
 								</select>
 							</div>
-							{#if workbench.badholeRhobParams.dtcScope !== 'off'}
-								<div class="grid grid-cols-[1fr_132px] items-center gap-x-2">
-									<span class="text-[11px] font-medium text-[var(--text-primary)]">DTC Method</span>
-									<select
-										bind:value={workbench.badholeRhobParams.dtcMethod}
-										class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[11px] font-medium text-[var(--text-primary)]"
-									>
-										<option value="auto">Auto (Ridge → Faust → Despike)</option>
-										<option value="multivariate">Good-Hole Ridge</option>
-										<option value="faust" disabled={!hasRtForRecon}>Calibrated Faust (RT+Depth)</option>
-										<option value="despike">Local Despike</option>
-									</select>
-								</div>
-								{#if workbench.badholeRhobParams.dtcScope === 'sonic_qc'}
-									<NumericScrubber
-										label="DTC Severe DCALI ≥"
-										bind:value={workbench.badholeRhobParams.dtcDcaliThreshold}
-										unit="in"
-										min={1.5}
-										max={10.0}
-										step={0.25}
-										decimals={2}
-									/>
-								{/if}
+							{#if workbench.badholeRhobParams.dtcScope === 'sonic_qc'}
+								<NumericScrubber
+									label="DTC Severe DCALI ≥"
+									bind:value={workbench.badholeRhobParams.dtcDcaliThreshold}
+									unit="in"
+									min={1.5}
+									max={10.0}
+									step={0.25}
+									decimals={2}
+								/>
 							{/if}
 						{/if}
-						{#if hasDtsForRecon}
-							<div class="grid grid-cols-[1fr_132px] items-center gap-x-2 border-t border-[var(--border-hairline)] pt-1">
-								<span class="text-[11px] font-medium text-[var(--text-primary)]">DTS Scope</span>
+						{#if hasDtsForRecon && workbench.badholeRhobParams.dtsScope !== 'off'}
+							<div class="grid grid-cols-[1fr_132px] items-center gap-x-2 {hasSonicForRecon && workbench.badholeRhobParams.dtcScope !== 'off' ? 'border-t border-purple-200/60 pt-1' : ''}">
+								<span class="text-[11px] font-medium text-[var(--text-primary)]">DTS Method</span>
 								<select
-									bind:value={workbench.badholeRhobParams.dtsScope}
+									bind:value={workbench.badholeRhobParams.dtsMethod}
 									class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[11px] font-medium text-[var(--text-primary)]"
 								>
-									<option value="off">Off</option>
-									<option value="sonic_qc">Sonic QC (Vp/Vs / Washout)</option>
-									<option value="all_badhole">All Badhole</option>
+									<option value="auto">Auto (Ridge → Castagna)</option>
+									<option value="multivariate">Good-Hole Ridge (DTC+RHOB+GR)</option>
+									<option value="castagna" disabled={!hasSonicForRecon}>Calibrated Castagna / G-C</option>
 								</select>
 							</div>
-							{#if workbench.badholeRhobParams.dtsScope !== 'off'}
-								<div class="grid grid-cols-[1fr_132px] items-center gap-x-2">
-									<span class="text-[11px] font-medium text-[var(--text-primary)]">DTS Method</span>
-									<select
-										bind:value={workbench.badholeRhobParams.dtsMethod}
-										class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[11px] font-medium text-[var(--text-primary)]"
-									>
-										<option value="auto">Auto (Ridge → Castagna)</option>
-										<option value="multivariate">Good-Hole Ridge (DTC+RHOB+GR)</option>
-										<option value="castagna" disabled={!hasSonicForRecon}>Calibrated Castagna</option>
-									</select>
-								</div>
-								{#if workbench.badholeRhobParams.dtsScope === 'sonic_qc'}
-									<NumericScrubber
-										label="DTS Washout DCALI ≥"
-										bind:value={workbench.badholeRhobParams.dtsDcaliThreshold}
-										unit="in"
-										min={1.0}
-										max={10.0}
-										step={0.25}
-										decimals={2}
-									/>
-								{/if}
+							{#if workbench.badholeRhobParams.dtsScope === 'sonic_qc'}
+								<NumericScrubber
+									label="DTS Washout DCALI ≥"
+									bind:value={workbench.badholeRhobParams.dtsDcaliThreshold}
+									unit="in"
+									min={1.0}
+									max={10.0}
+									step={0.25}
+									decimals={2}
+								/>
 							{/if}
 						{/if}
 					</div>
@@ -3908,7 +3921,7 @@
 
 			<details class="my-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10px]">
 				<summary class="cursor-pointer font-medium text-[var(--text-secondary)] select-none">
-					Splice &amp; Calibration Guardrails (Feather {workbench.badholeRhobParams.featherPts} pts{workbench.badholeRhobParams.excludeHcFromCalibration ? ' · Wet-Only Fit' : ''})
+					Splice &amp; Calibration Guardrails (Feather {workbench.badholeRhobParams.featherPts} pts{workbench.badholeRhobParams.fitByZone ? ' · Per-Zone' : ''}{workbench.badholeRhobParams.excludeHcFromCalibration ? ' · Wet Fit' : ''}{workbench.badholeRhobParams.excludeRtInHc ? ' · No RT' : ''})
 				</summary>
 				<div class="mt-1 space-y-1">
 					<NumericScrubber
@@ -3923,10 +3936,26 @@
 					<label class="flex items-center gap-2 py-0.5 text-[10.5px] font-medium cursor-pointer">
 						<input
 							type="checkbox"
+							bind:checked={workbench.badholeRhobParams.fitByZone}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						/>
+						<span>Calibrate per formation zone (ZONES) when coverage allows</span>
+					</label>
+					<label class="flex items-center gap-2 py-0.5 text-[10.5px] font-medium cursor-pointer">
+						<input
+							type="checkbox"
 							bind:checked={workbench.badholeRhobParams.excludeHcFromCalibration}
 							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 						/>
 						<span>Exclude HC_FLAG pay from good-hole calibration</span>
+					</label>
+					<label class="flex items-center gap-2 py-0.5 text-[10.5px] font-medium cursor-pointer">
+						<input
+							type="checkbox"
+							bind:checked={workbench.badholeRhobParams.excludeRtInHc}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						/>
+						<span>Drop log10(RT) predictor (prevents HC resistivity bias)</span>
 					</label>
 				</div>
 			</details>
@@ -4124,11 +4153,7 @@
 					onclick={() => runBadholeRhobReconstruct(false)}
 					class="h-7 flex-1 rounded-sm bg-amber-600 px-2 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
 				>
-					{wellData.isCalculating
-						? 'Reconstructing...'
-						: workbench.badholeRhobParams.nphiScope === 'rhob_only'
-							? 'Reconstruct RHOB'
-							: 'Reconstruct RHOB + NPHI'}
+					{wellData.isCalculating ? 'Reconstructing...' : `Reconstruct ${activeReconTargetsLabel}`}
 				</button>
 				<button
 					type="button"

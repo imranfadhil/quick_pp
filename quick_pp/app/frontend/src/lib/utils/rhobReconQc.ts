@@ -24,6 +24,7 @@ import {
 
 export type RhobReconQcViewMode = 'depth' | 'parity' | 'residuals' | 'xplot';
 export type RhobReconQcImpactTrack = 'phit' | 'delta';
+export type RhobReconQcDepthTrackGroup = 'nuclear' | 'sonic';
 export type RhobReconQcCurveMode = 'rhob' | 'nphi' | 'dtc' | 'dts';
 
 export interface RhobReconQcParamsInput {
@@ -103,6 +104,10 @@ export interface RhobReconQcSummary {
 	nphiGoodHoleBias: number | null;
 	meanDnphi: number | null;
 	vshDnVsGrMedianAbs: number | null;
+	hasRawDtc: boolean;
+	hasRawDts: boolean;
+	dtcScope: string | null;
+	dtsScope: string | null;
 	hasDtcReconstructed: boolean;
 	hasDtcSynthetic: boolean;
 	dtcMethodUsed: string | null;
@@ -817,6 +822,10 @@ export function computeRhobReconQcSummary(
 		nphiGoodHoleBias,
 		meanDnphi,
 		vshDnVsGrMedianAbs,
+		hasRawDtc: Boolean(dtcRawInfo),
+		hasRawDts: Boolean(dtsRawInfo),
+		dtcScope: params.dtcScope ?? null,
+		dtsScope: params.dtsScope ?? null,
 		hasDtcReconstructed,
 		hasDtcSynthetic,
 		dtcMethodUsed: params.dtcMethodUsed ?? null,
@@ -850,6 +859,7 @@ export interface BuildRhobReconQcPlotArgs {
 	depthUnit: DepthUnit;
 	viewMode: RhobReconQcViewMode;
 	impactTrack: RhobReconQcImpactTrack;
+	depthTrackGroup?: RhobReconQcDepthTrackGroup;
 	curveMode?: RhobReconQcCurveMode;
 	params: RhobReconQcParamsInput;
 	coreSamples?: RhobReconQcCoreSample[];
@@ -867,6 +877,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 		depthUnit,
 		viewMode,
 		impactTrack,
+		depthTrackGroup = 'nuclear',
 		curveMode = 'rhob',
 		params,
 		coreSamples
@@ -892,6 +903,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 	const cali = curves['CALI'];
 	const bs = curves['BS'];
 	const dcali = curves['DCALI'];
+	const drhoInfo = firstCurve(curves, ['DRHO', 'HDRA', 'DCOR', 'RHOC']);
 	const grInfo = firstCurve(curves, ['CGR', 'GR_ENV_CORR', 'GR', 'SGR', 'GAMMA']);
 	const dtcInfo = firstCurve(curves, ['DTC', 'DT', 'DTCO', 'AC']);
 	const dtcRaw = dtcInfo?.values ?? [];
@@ -1775,12 +1787,22 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 		});
 	}
 
-	// Track 1 (x1): Borehole (CALI vs BS, or DCALI)
+	// Track 1 (x1): Borehole (CALI vs BS, or DCALI) + optional DRHO overlay
 	const caliVals = indices.map((i) => (isNum(cali?.[i]) ? cali![i]! : null));
 	const bsVals = indices.map((i) =>
 		isNum(bs?.[i]) ? bs![i]! : params.bitsizeDefault ?? null
 	);
 	const hasCali = caliVals.some((v) => v !== null);
+	const caliMaxEarly = hasCali
+		? Math.max(16, Math.ceil(Math.max(...caliVals.filter((v): v is number => v !== null)) + 1))
+		: 16;
+	const hasDcaliOnlyEarly = !hasCali && Boolean(dcali && indices.some((i) => isNum(dcali[i])));
+	const dcaliMaxEarly = hasDcaliOnlyEarly
+		? Math.max(4, Math.ceil(Math.max(...indices.map((i) => (isNum(dcali?.[i]) ? dcali![i]! : 0)))))
+		: 6;
+	const t1Lo = hasCali ? 6 : hasDcaliOnlyEarly ? -1 : 0;
+	const t1Hi = hasCali ? caliMaxEarly : hasDcaliOnlyEarly ? dcaliMaxEarly : 1;
+
 	if (hasCali) {
 		if (bsVals.some((v) => v !== null)) {
 			traces.push({
@@ -1808,7 +1830,7 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			line: { color: '#B45309', width: 1.25 },
 			hovertemplate: `CALI: %{x:.2f} in<extra></extra>`
 		});
-	} else if (dcali && indices.some((i) => isNum(dcali[i]))) {
+	} else if (hasDcaliOnlyEarly && dcali) {
 		traces.push({
 			type: 'scatter',
 			mode: 'lines',
@@ -1836,6 +1858,411 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			hovertemplate: `BADHOLE: %{x}<extra></extra>`
 		});
 	}
+	const hasDrhoTrack1 = Boolean(drhoInfo && indices.some((i) => isNum(drhoInfo.values[i])));
+	if (hasDrhoTrack1 && drhoInfo) {
+		const drhoRaw = indices.map((i) => (isNum(drhoInfo.values[i]) ? drhoInfo.values[i]! : null));
+		// Map DRHO [-0.25..+0.25 g/cc] onto Track 1 [t1Lo..t1Hi]
+		const drhoMapped = drhoRaw.map((v) =>
+			v !== null ? t1Lo + ((Math.max(-0.25, Math.min(0.25, v)) + 0.25) / 0.5) * (t1Hi - t1Lo) : null
+		);
+		traces.push({
+			type: 'scatter',
+			mode: 'lines',
+			name: `${drhoInfo.name} (-0.25..+0.25)`,
+			x: drhoMapped,
+			customdata: drhoRaw,
+			y: depthsDisp,
+			xaxis: 'x1',
+			yaxis: 'y',
+			line: { color: '#E11D48', width: 1.0, dash: 'dot' },
+			hovertemplate: `${drhoInfo.name}: %{customdata:+.3f} g/cc<extra></extra>`
+		});
+	}
+
+	// -------------------------------------------------------------------------
+	// VIEW 1B: SONIC DEPTH QC (Borehole · GR · DTC · [DTS] · Vp/Vs or ΔDTC)
+	// -------------------------------------------------------------------------
+	if (depthTrackGroup === 'sonic' && (dtcInfo || dtsInfo)) {
+		const dtcUnitLbl = dtcPlotScale > 1.5 ? 'µs/m' : 'µs/ft';
+		const dtsUnitLbl = dtsPlotScale > 1.5 ? 'µs/m' : 'µs/ft';
+		const dtcLoAxis = Math.round(40 * dtcPlotScale);
+		const dtcHiAxis = Math.round(160 * dtcPlotScale);
+		const dtsLoAxis = Math.round(70 * dtsPlotScale);
+		const dtsHiAxis = Math.round(360 * dtsPlotScale);
+		const hasDtsCurve = Boolean(dtsInfo);
+		const hasDtcCurve = Boolean(dtcInfo);
+		const hasBothSonic = hasDtcCurve && hasDtsCurve;
+		const hasDtcSyn = Boolean(dtcSyn && dtcSyn.some((v) => isNum(v)));
+		const hasDtcCorrPts = Boolean(dtcCorr && dtcCorr.some((v) => isNum(v)) && isDtcReconArr.some(Boolean));
+		const hasDtsSyn = Boolean(dtsSyn && dtsSyn.some((v) => isNum(v)));
+		const hasDtsCorrPts = Boolean(dtsCorr && dtsCorr.some((v) => isNum(v)) && isDtsReconArr.some(Boolean));
+
+		// Track 2 (x2): Gamma Ray
+		if (grInfo) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: grInfo.name,
+				x: indices.map((i) => (isNum(grInfo.values[i]) ? grInfo.values[i]! : null)),
+				y: depthsDisp,
+				xaxis: 'x2',
+				yaxis: 'y',
+				line: { color: '#15803D', width: 1.2 },
+				hovertemplate: `${grInfo.name}: %{x:.1f} gAPI<extra></extra>`
+			});
+		}
+
+		// Track 3 (x3): DTC (Raw · SYN · Recon) when present, else DTS
+		const dtcAxis = 'x3';
+		const dtsAxis = hasDtcCurve ? 'x4' : 'x3';
+		const sonicImpactAxis = hasBothSonic ? 'x5' : 'x4';
+
+		if (hasDtcCurve && dtcInfo) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: `Raw ${dtcInfo.name}`,
+				x: indices.map((i) => (isNum(dtcRaw[i]) ? dtcRaw[i]! : null)),
+				y: depthsDisp,
+				xaxis: dtcAxis,
+				yaxis: 'y',
+				line: { color: '#6D28D9', width: 1.25 },
+				hovertemplate: `Raw ${dtcInfo.name}: %{x:.1f} ${dtcUnitLbl}<extra></extra>`
+			});
+			if (hasDtcSyn && dtcSyn) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'DTC_SYN (QC)',
+					x: indices.map((i) => (isNum(dtcSyn[i]) ? dtcSyn[i]! : null)),
+					y: depthsDisp,
+					xaxis: dtcAxis,
+					yaxis: 'y',
+					line: { color: '#0D9488', width: 1.1, dash: 'dot' },
+					hovertemplate: `DTC_SYN: %{x:.1f} ${dtcUnitLbl}<extra></extra>`
+				});
+			}
+			if (hasDtcCorrPts && dtcCorr) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines+markers',
+					name: 'DTC_CORR (Badhole)',
+					x: indices.map((i, k) => (isDtcReconArr[k] && isNum(dtcCorr[i]) ? dtcCorr[i]! : null)),
+					y: depthsDisp,
+					xaxis: dtcAxis,
+					yaxis: 'y',
+					line: { color: '#C026D3', width: 2.0 },
+					marker: { size: 4.5, color: '#C026D3' },
+					connectgaps: false,
+					hovertemplate: `DTC_CORR: %{x:.1f} ${dtcUnitLbl}<extra></extra>`
+				});
+			}
+		}
+
+		if (hasDtsCurve && dtsInfo) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: `Raw ${dtsInfo.name}`,
+				x: indices.map((i) => (isNum(dtsRaw[i]) ? dtsRaw[i]! : null)),
+				y: depthsDisp,
+				xaxis: dtsAxis,
+				yaxis: 'y',
+				line: { color: '#0F766E', width: 1.25 },
+				hovertemplate: `Raw ${dtsInfo.name}: %{x:.1f} ${dtsUnitLbl}<extra></extra>`
+			});
+			if (hasDtsSyn && dtsSyn) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'DTS_SYN (QC)',
+					x: indices.map((i) => (isNum(dtsSyn[i]) ? dtsSyn[i]! : null)),
+					y: depthsDisp,
+					xaxis: dtsAxis,
+					yaxis: 'y',
+					line: { color: '#0284C7', width: 1.1, dash: 'dot' },
+					hovertemplate: `DTS_SYN: %{x:.1f} ${dtsUnitLbl}<extra></extra>`
+				});
+			}
+			if (hasDtsCorrPts && dtsCorr) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines+markers',
+					name: 'DTS_CORR (Badhole)',
+					x: indices.map((i, k) => (isDtsReconArr[k] && isNum(dtsCorr[i]) ? dtsCorr[i]! : null)),
+					y: depthsDisp,
+					xaxis: dtsAxis,
+					yaxis: 'y',
+					line: { color: '#D97706', width: 2.0 },
+					marker: { size: 4.5, color: '#D97706' },
+					connectgaps: false,
+					hovertemplate: `DTS_CORR: %{x:.1f} ${dtsUnitLbl}<extra></extra>`
+				});
+			}
+		}
+
+		// Rightmost Sonic Impact Track: Vp/Vs (when both DTC & DTS exist) OR ΔDTC Recovery
+		if (hasBothSonic) {
+			const vpVsRaw = indices.map((i) => {
+				const c = dtcRaw[i];
+				const s = dtsRaw[i];
+				if (!isNum(c) || !isNum(s) || c <= 0 || s <= 0) return null;
+				return (s / dtsPlotScale) / (c / dtcPlotScale);
+			});
+			const vpVsRecon = indices.map((i, k) => {
+				const c = isDtcReconArr[k] && isNum(dtcCorr?.[i]) ? dtcCorr![i]! : dtcRaw[i];
+				const s = isDtsReconArr[k] && isNum(dtsCorr?.[i]) ? dtsCorr![i]! : dtsRaw[i];
+				if (!isNum(c) || !isNum(s) || c <= 0 || s <= 0) return null;
+				return (s / dtsPlotScale) / (c / dtcPlotScale);
+			});
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'Vp/Vs (Raw)',
+				x: vpVsRaw,
+				y: depthsDisp,
+				xaxis: sonicImpactAxis,
+				yaxis: 'y',
+				line: { color: '#94A3B8', width: 1.1, dash: 'dot' },
+				hovertemplate: `Vp/Vs Raw: %{x:.2f}<extra></extra>`
+			});
+			if (hasDtcCorrPts || hasDtsCorrPts) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'Vp/Vs (Reconstructed)',
+					x: vpVsRecon,
+					y: depthsDisp,
+					xaxis: sonicImpactAxis,
+					yaxis: 'y',
+					line: { color: '#0F766E', width: 1.5 },
+					hovertemplate: `Vp/Vs Reconstructed: %{x:.2f}<extra></extra>`
+				});
+			}
+			// Physical Vp/Vs bounds (1.42 = Poisson's ratio 0; 3.0 = unconsolidated upper bound)
+			for (const bVal of [1.42, 3.0]) {
+				shapes.push({
+					type: 'line',
+					xref: sonicImpactAxis,
+					yref: 'y',
+					x0: bVal,
+					x1: bVal,
+					y0: minD,
+					y1: maxD,
+					line: { color: '#DC2626', width: 0.9, dash: 'dash' }
+				});
+			}
+		} else if (hasDtcCurve) {
+			const ghDtcRes = indices.map((i, k) => {
+				if (isBhArr[k] || isCoalArr[k] || isDtcReconArr[k]) return null;
+				const r = dtcRaw[i];
+				const s = dtcSyn?.[i];
+				return isNum(r) && isNum(s) ? s - r : null;
+			});
+			const bhDtcDelta = indices.map((i, k) => {
+				if (!isDtcReconArr[k]) return null;
+				const r = dtcRaw[i];
+				const c = dtcCorr?.[i];
+				return isNum(r) && isNum(c) ? c - r : null;
+			});
+			if (ghDtcRes.some((v) => v !== null)) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'DTC Good-Hole Res',
+					x: ghDtcRes,
+					y: depthsDisp,
+					xaxis: sonicImpactAxis,
+					yaxis: 'y',
+					line: { color: 'rgba(15, 118, 110, 0.7)', width: 1.0 },
+					hovertemplate: `DTC Residual: %{x:+.1f} ${dtcUnitLbl}<extra></extra>`
+				});
+			}
+			if (bhDtcDelta.some((v) => v !== null)) {
+				traces.push({
+					type: 'scatter',
+					mode: 'lines+markers',
+					name: 'Badhole ΔDTC',
+					x: bhDtcDelta,
+					y: depthsDisp,
+					xaxis: sonicImpactAxis,
+					yaxis: 'y',
+					line: { color: '#C026D3', width: 1.6 },
+					marker: { size: 4, color: '#C026D3' },
+					connectgaps: false,
+					hovertemplate: `Badhole ΔDTC: %{x:+.1f} ${dtcUnitLbl}<extra></extra>`
+				});
+			}
+			shapes.push({
+				type: 'line',
+				xref: sonicImpactAxis,
+				yref: 'y',
+				x0: 0,
+				x1: 0,
+				y0: minD,
+				y1: maxD,
+				line: { color: '#475569', width: 1.0, dash: 'dash' }
+			});
+		}
+
+		const hasBsSonic = hasCali && bsVals.some((v) => v !== null);
+		const sDom1: [number, number] = hasBothSonic ? [0.0, 0.16] : [0.0, 0.21];
+		const sDom2: [number, number] = hasBothSonic ? [0.185, 0.34] : [0.24, 0.43];
+		const sDom3: [number, number] = hasBothSonic ? [0.365, 0.565] : [0.46, 0.73];
+		const sDom4: [number, number] = [0.59, 0.79];
+		const sDom5: [number, number] = hasBothSonic ? [0.815, 1.0] : [0.76, 1.0];
+
+		const sonicTrack1Items: TrackHeaderItem[] = [
+			...(hasCali
+				? [
+						{ traceName: 'CALI', label: 'CALI', title: 'Caliper (in)', color: '#B45309', kind: 'solid' as const },
+						...(hasBsSonic
+							? [{ traceName: 'Bit Size (BS)', label: 'BS', title: 'Bit Size (in)', color: '#64748B', kind: 'dashed' as const }]
+							: [])
+					]
+				: hasDcaliOnlyEarly
+					? [{ traceName: 'DCALI', label: 'DCALI', title: 'Caliper Excess (in)', color: '#B45309', kind: 'solid' as const }]
+					: [{ traceName: 'BADHOLE Flag', label: 'BADHOLE', title: 'Badhole Flag', color: '#DC2626', kind: 'fill' as const }]),
+			...(hasDrhoTrack1 && drhoInfo
+				? [{ traceName: `${drhoInfo.name} (-0.25..+0.25)`, label: drhoInfo.name, title: `${drhoInfo.name} (-0.25..+0.25 g/cc)`, color: '#E11D48', kind: 'dotted' as const }]
+				: [])
+		];
+
+		const sonicHeaderTracks: TrackHeaderSpec[] = [
+			{
+				key: 'borehole',
+				title: hasCali ? 'Borehole (in)' : hasDcaliOnlyEarly ? 'DCALI (in)' : 'Badhole',
+				leftLabel: String(t1Lo),
+				rightLabel: String(t1Hi),
+				secondaryLeftLabel: hasDrhoTrack1 ? '-0.25' : undefined,
+				secondaryRightLabel: hasDrhoTrack1 ? '+0.25' : undefined,
+				secondaryColor: hasDrhoTrack1 ? '#E11D48' : undefined,
+				domain: sDom1,
+				items: sonicTrack1Items
+			},
+			{
+				key: 'gr',
+				title: grInfo ? `${grInfo.name} (gAPI)` : 'Gamma Ray',
+				leftLabel: '0',
+				rightLabel: '150',
+				domain: sDom2,
+				items: grInfo
+					? [{ traceName: grInfo.name, label: grInfo.name, title: `${grInfo.name} (gAPI)`, color: '#15803D', kind: 'solid' }]
+					: []
+			},
+			...(hasDtcCurve && dtcInfo
+				? [
+						{
+							key: 'dtc',
+							title: `DTC (${dtcUnitLbl})`,
+							leftLabel: String(dtcHiAxis),
+							rightLabel: String(dtcLoAxis),
+							reversed: true,
+							domain: sDom3,
+							items: [
+								{ traceName: `Raw ${dtcInfo.name}`, label: 'Raw', title: `Raw ${dtcInfo.name} (${dtcUnitLbl})`, color: '#6D28D9', kind: 'solid' as const },
+								...(hasDtcSyn ? [{ traceName: 'DTC_SYN (QC)', label: 'SYN', title: 'Out-of-fold synthetic DTC_SYN for good-hole QC', color: '#0D9488', kind: 'dotted' as const }] : []),
+								...(hasDtcCorrPts ? [{ traceName: 'DTC_CORR (Badhole)', label: 'Recon', title: 'Badhole / cycle-skip repaired DTC_CORR', color: '#C026D3', kind: 'solid' as const, emphasized: true }] : [])
+							]
+						}
+					]
+				: []),
+			...(hasDtsCurve && dtsInfo
+				? [
+						{
+							key: 'dts',
+							title: `DTS (${dtsUnitLbl})`,
+							leftLabel: String(dtsHiAxis),
+							rightLabel: String(dtsLoAxis),
+							reversed: true,
+							domain: hasDtcCurve ? sDom4 : sDom3,
+							items: [
+								{ traceName: `Raw ${dtsInfo.name}`, label: 'Raw', title: `Raw ${dtsInfo.name} (${dtsUnitLbl})`, color: '#0F766E', kind: 'solid' as const },
+								...(hasDtsSyn ? [{ traceName: 'DTS_SYN (QC)', label: 'SYN', title: 'Out-of-fold synthetic DTS_SYN for good-hole QC', color: '#0284C7', kind: 'dotted' as const }] : []),
+								...(hasDtsCorrPts ? [{ traceName: 'DTS_CORR (Badhole)', label: 'Recon', title: 'Badhole-repaired DTS_CORR', color: '#D97706', kind: 'solid' as const, emphasized: true }] : [])
+							]
+						}
+					]
+				: []),
+			{
+				key: 'sonic_impact',
+				title: hasBothSonic ? 'Vp/Vs (1.42–3.0)' : `ΔDTC (${dtcUnitLbl})`,
+				leftLabel: hasBothSonic ? '1.3' : String(-Math.round(50 * dtcPlotScale)),
+				rightLabel: hasBothSonic ? '3.2' : String(Math.round(50 * dtcPlotScale)),
+				domain: sDom5,
+				items: hasBothSonic
+					? [
+							{ traceName: 'Vp/Vs (Raw)', label: 'Raw', title: 'Raw DTS/DTC ratio', color: '#94A3B8', kind: 'dotted' as const },
+							...(hasDtcCorrPts || hasDtsCorrPts
+								? [{ traceName: 'Vp/Vs (Reconstructed)', label: 'Recon', title: 'Reconstructed DTS/DTC ratio', color: '#0F766E', kind: 'solid' as const, emphasized: true }]
+								: [])
+						]
+					: [
+							...(hasDtcSyn ? [{ traceName: 'DTC Good-Hole Res', label: 'Res', title: 'Good-hole residual (DTC_SYN − DTC)', color: '#0F766E', kind: 'solid' as const }] : []),
+							...(hasDtcCorrPts ? [{ traceName: 'Badhole ΔDTC', label: 'ΔDTC', title: 'Badhole recovery (DTC_CORR − DTC)', color: '#C026D3', kind: 'solid' as const, emphasized: true }] : [])
+						]
+			}
+		];
+
+		const baseSonicAxis = {
+			anchor: 'y',
+			side: 'bottom',
+			title: undefined,
+			automargin: false,
+			showgrid: true,
+			gridcolor: '#E2E8F0',
+			zeroline: false,
+			fixedrange: true,
+			tickfont: { family: 'JetBrains Mono', size: 8.5, color: '#64748B' }
+		};
+		const sonicExtraAxes: Record<string, any> = hasBothSonic
+			? {
+					xaxis3: { ...baseSonicAxis, domain: sDom3, range: [dtcHiAxis, dtcLoAxis] },
+					xaxis4: { ...baseSonicAxis, domain: sDom4, range: [dtsHiAxis, dtsLoAxis] },
+					xaxis5: { ...baseSonicAxis, domain: sDom5, range: [1.3, 3.2] }
+				}
+			: hasDtcCurve
+				? {
+						xaxis3: { ...baseSonicAxis, domain: sDom3, range: [dtcHiAxis, dtcLoAxis] },
+						xaxis4: {
+							...baseSonicAxis,
+							domain: sDom5,
+							range: [-Math.round(50 * dtcPlotScale), Math.round(50 * dtcPlotScale)]
+						}
+					}
+				: {
+						xaxis3: { ...baseSonicAxis, domain: sDom3, range: [dtsHiAxis, dtsLoAxis] },
+						xaxis4: { ...baseSonicAxis, domain: sDom5, range: [1.3, 3.2] }
+					};
+
+		return {
+			traces,
+			headerTracks: sonicHeaderTracks,
+			layout: {
+				dragmode: 'pan',
+				showlegend: false,
+				margin: { l: TRACK_HEADER_MARGIN_L, r: TRACK_HEADER_MARGIN_R, t: 6, b: 24 },
+				paper_bgcolor: '#FFFFFF',
+				plot_bgcolor: '#FFFFFF',
+				font: { family: 'Inter, system-ui, sans-serif', size: 9.5, color: '#1E293B' },
+				shapes,
+				yaxis: {
+					title: { text: `Depth (${unitLbl})`, standoff: 6, font: { size: 10, color: '#334155' } },
+					range: [maxD, minD],
+					automargin: false,
+					fixedrange: false,
+					showgrid: true,
+					gridcolor: '#E2E8F0',
+					zeroline: false,
+					tickfont: { family: 'JetBrains Mono', size: 9.5, color: '#64748B' }
+				},
+				xaxis: { ...baseSonicAxis, domain: sDom1, range: [t1Lo, t1Hi] },
+				xaxis2: { ...baseSonicAxis, domain: sDom2, range: [0, 150] },
+				...sonicExtraAxes,
+				hovermode: 'y unified'
+			}
+		};
+	}
 
 	// Track 2 (x2): Predictors (GR 0–150 API + DTC 140→40 us/ft mapped onto 0–150, or NPHI)
 	if (grInfo) {
@@ -1851,10 +2278,12 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			hovertemplate: `${grInfo.name}: %{x:.1f} gAPI<extra></extra>`
 		});
 	}
+	const hasDtcOverlay = Boolean(dtcInfo && dtcCorr && dtcCorr.some((v) => isNum(v)) && isDtcReconArr.some(Boolean));
 	if (dtcInfo) {
+		const dtcUnitT2 = dtcPlotScale > 1.5 ? 'µs/m' : 'µs/ft';
 		const dtRaw = indices.map((i) => (isNum(dtcInfo.values[i]) ? dtcInfo.values[i]! : null));
-		// Map DTC [140..40 us/ft] -> [0..150] on x2 so fast rock plots right, slow plots left
-		const dtMapped = dtRaw.map((v) => (v !== null ? ((140 - v) / 100) * 150 : null));
+		// Map DTC [140..40 us/ft] (auto-scaled for metric us/m) -> [0..150] on x2
+		const dtMapped = dtRaw.map((v) => (v !== null ? ((140 - v / dtcPlotScale) / 100) * 150 : null));
 		traces.push({
 			type: 'scatter',
 			mode: 'lines',
@@ -1865,8 +2294,30 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			xaxis: 'x2',
 			yaxis: 'y',
 			line: { color: '#7C3AED', width: 1.15, dash: '4px,2px' },
-			hovertemplate: `${dtcInfo.name}: %{customdata:.1f} µs/ft<extra></extra>`
+			hovertemplate: `${dtcInfo.name}: %{customdata:.1f} ${dtcUnitT2}<extra></extra>`
 		});
+		if (hasDtcOverlay && dtcCorr) {
+			const dtCorrOnlyBh = indices.map((i, k) =>
+				isDtcReconArr[k] && isNum(dtcCorr[i]) ? dtcCorr[i]! : null
+			);
+			const dtCorrMapped = dtCorrOnlyBh.map((v) =>
+				v !== null ? ((140 - v / dtcPlotScale) / 100) * 150 : null
+			);
+			traces.push({
+				type: 'scatter',
+				mode: 'lines+markers',
+				name: 'DTC_CORR (Badhole)',
+				x: dtCorrMapped,
+				customdata: dtCorrOnlyBh,
+				y: depthsDisp,
+				xaxis: 'x2',
+				yaxis: 'y',
+				line: { color: '#C026D3', width: 1.8 },
+				marker: { size: 4, color: '#C026D3' },
+				connectgaps: false,
+				hovertemplate: `DTC_CORR: %{customdata:.1f} ${dtcUnitT2}<extra></extra>`
+			});
+		}
 	} else if (nphiInfo) {
 		const npRaw = indices.map((i) => (isNum(nphiInfo.values[i]) ? nphiInfo.values[i]! : null));
 		const npMapped = npRaw.map((v) => (v !== null ? ((0.45 - v) / 0.6) * 150 : null));
@@ -2103,24 +2554,37 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			? extractCorePoints(coreSamples, curves, depthsMeters, indices).length
 			: 0;
 
-	const track1Items: TrackHeaderItem[] = hasCali
-		? [
-				{ traceName: 'CALI', label: 'CALI', title: 'Caliper (in)', color: '#B45309', kind: 'solid' },
-				...(hasBs
-					? [
-							{
-								traceName: 'Bit Size (BS)',
-								label: 'BS',
-								title: 'Bit Size (in)',
-								color: '#64748B',
-								kind: 'dashed' as const
-							}
-						]
-					: [])
-			]
-		: hasDcaliOnly
-			? [{ traceName: 'DCALI', label: 'DCALI', title: 'Caliper Excess (in)', color: '#B45309', kind: 'solid' }]
-			: [{ traceName: 'BADHOLE Flag', label: 'BADHOLE', title: 'Badhole Flag', color: '#DC2626', kind: 'fill' }];
+	const track1Items: TrackHeaderItem[] = [
+		...(hasCali
+			? [
+					{ traceName: 'CALI', label: 'CALI', title: 'Caliper (in)', color: '#B45309', kind: 'solid' as const },
+					...(hasBs
+						? [
+								{
+									traceName: 'Bit Size (BS)',
+									label: 'BS',
+									title: 'Bit Size (in)',
+									color: '#64748B',
+									kind: 'dashed' as const
+								}
+							]
+						: [])
+				]
+			: hasDcaliOnly
+				? [{ traceName: 'DCALI', label: 'DCALI', title: 'Caliper Excess (in)', color: '#B45309', kind: 'solid' as const }]
+				: [{ traceName: 'BADHOLE Flag', label: 'BADHOLE', title: 'Badhole Flag', color: '#DC2626', kind: 'fill' as const }]),
+		...(hasDrhoTrack1 && drhoInfo
+			? [
+					{
+						traceName: `${drhoInfo.name} (-0.25..+0.25)`,
+						label: drhoInfo.name,
+						title: `${drhoInfo.name} (-0.25..+0.25 g/cc)`,
+						color: '#E11D48',
+						kind: 'dotted' as const
+					}
+				]
+			: [])
+	];
 
 	const track2Items: TrackHeaderItem[] = [
 		...(grInfo
@@ -2131,10 +2595,22 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 					{
 						traceName: `${dtcInfo.name} (140→40)`,
 						label: dtcInfo.name,
-						title: `${dtcInfo.name} (140→40 µs/ft)`,
+						title: `${dtcInfo.name} (${Math.round(140 * dtcPlotScale)}→${Math.round(40 * dtcPlotScale)} ${dtcPlotScale > 1.5 ? 'µs/m' : 'µs/ft'})`,
 						color: '#7C3AED',
 						kind: 'dashed' as const
-					}
+					},
+					...(hasDtcOverlay
+						? [
+								{
+									traceName: 'DTC_CORR (Badhole)',
+									label: 'DTC Recon',
+									title: 'Badhole / cycle-skip repaired DTC_CORR',
+									color: '#C026D3',
+									kind: 'solid' as const,
+									emphasized: true
+								}
+							]
+						: [])
 				]
 			: nphiInfo
 				? [
@@ -2300,6 +2776,9 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			title: hasCali ? 'Borehole (in)' : hasDcaliOnly ? 'DCALI (in)' : 'Badhole',
 			leftLabel: hasCali ? '6' : hasDcaliOnly ? '-1' : '0',
 			rightLabel: hasCali ? String(caliMax) : hasDcaliOnly ? String(dcaliMax) : '1',
+			secondaryLeftLabel: hasDrhoTrack1 ? '-0.25' : undefined,
+			secondaryRightLabel: hasDrhoTrack1 ? '+0.25' : undefined,
+			secondaryColor: hasDrhoTrack1 ? '#E11D48' : undefined,
 			domain: dom1,
 			items: track1Items
 		},
@@ -2308,8 +2787,16 @@ export function buildRhobReconQcPlot(args: BuildRhobReconQcPlotArgs): {
 			title: dtcInfo ? 'GR · DTC' : nphiInfo ? 'GR · NPHI' : 'Gamma Ray',
 			leftLabel: '0',
 			rightLabel: '150',
-			secondaryLeftLabel: dtcInfo ? '140' : nphiInfo ? '0.45' : undefined,
-			secondaryRightLabel: dtcInfo ? '40' : nphiInfo ? '-0.15' : undefined,
+			secondaryLeftLabel: dtcInfo
+				? String(Math.round(140 * dtcPlotScale))
+				: nphiInfo
+					? '0.45'
+					: undefined,
+			secondaryRightLabel: dtcInfo
+				? String(Math.round(40 * dtcPlotScale))
+				: nphiInfo
+					? '-0.15'
+					: undefined,
 			secondaryReversed: Boolean(dtcInfo || nphiInfo),
 			secondaryColor: dtcInfo ? '#7C3AED' : nphiInfo ? '#2563EB' : undefined,
 			domain: dom2,

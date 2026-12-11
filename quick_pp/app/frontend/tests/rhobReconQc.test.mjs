@@ -194,4 +194,45 @@ test('computeRhobReconQcSummary and buildRhobReconQcPlot support DTC and DTS QC 
 		params
 	});
 	assert.match(String(dtsRes.layout.xaxis.title.text), /ΔDTS/);
+
+	// Sonic Depth QC track group shows Borehole (+DRHO), GR, DTC, DTS, and Vp/Vs tracks
+	const sonicWithDrho = {
+		...sonicCurves,
+		DRHO: [0.01, -0.02, 0.03, 0.22, 0.19, 0.01, 0.02]
+	};
+	const sonicDepth = buildRhobReconQcPlot({
+		curves: sonicWithDrho,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'm',
+		viewMode: 'depth',
+		depthTrackGroup: 'sonic',
+		impactTrack: 'phit',
+		params
+	});
+	assert.equal(sonicDepth.headerTracks.length, 5);
+	assert.deepEqual(
+		sonicDepth.headerTracks.map((t) => t.key),
+		['borehole', 'gr', 'dtc', 'dts', 'sonic_impact']
+	);
+	assert.ok(sonicDepth.traces.some((t) => t.name === 'DTC_CORR (Badhole)'));
+	assert.ok(sonicDepth.traces.some((t) => t.name === 'DTS_CORR (Badhole)'));
+	assert.ok(sonicDepth.traces.some((t) => t.name === 'Vp/Vs (Reconstructed)'));
+	assert.ok(sonicDepth.traces.some((t) => String(t.name).startsWith('DRHO')));
+
+	// Nuclear Depth QC also overlays DTC_CORR on Track 2 and DRHO on Track 1
+	const nucDepth = buildRhobReconQcPlot({
+		curves: sonicWithDrho,
+		depthsMeters: depths,
+		indices,
+		depthUnit: 'm',
+		viewMode: 'depth',
+		depthTrackGroup: 'nuclear',
+		impactTrack: 'phit',
+		params
+	});
+	assert.ok(nucDepth.traces.some((t) => t.name === 'DTC_CORR (Badhole)'));
+	assert.ok(nucDepth.traces.some((t) => String(t.name).startsWith('DRHO')));
+	assert.equal(summary.hasRawDtc, true);
+	assert.equal(summary.hasRawDts, true);
 });
