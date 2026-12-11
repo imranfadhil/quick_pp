@@ -8583,6 +8583,8 @@
 				phitCutoff: workbench.saturationParams.phitCutoff,
 				swPayCutoff: workbench.saturationParams.swPayCutoff,
 				backendQc: wellData.flushedZoneQc,
+				depthUnit: depthDisplay.unit,
+				depthToDisplay: (d) => depthFromMeters(d, depthDisplay.unit),
 				formatDepth: (d) => `${depthFromMeters(d, depthDisplay.unit).toFixed(1)}${depthDisplay.unit}`
 			});
 			return { traces: built.traces, layout: built.layout };
@@ -13756,7 +13758,9 @@
 			flushExponent: workbench.saturationParams.flushExponent ?? 0.2,
 			phitCutoff: workbench.saturationParams.phitCutoff,
 			swPayCutoff: workbench.saturationParams.swPayCutoff,
-			backendQc: wellData.flushedZoneQc
+			backendQc: wellData.flushedZoneQc,
+			depthUnit: depthDisplay.unit,
+			depthToDisplay: (d) => depthFromMeters(d, depthDisplay.unit)
 		}).summary;
 	});
 
@@ -14042,6 +14046,7 @@
 						class="h-5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 py-0 text-[10px] font-medium text-[var(--text-primary)] focus:outline-none"
 					>
 						<option value="phase">Fluid Phase</option>
+						<option value="depth">Depth ({depthDisplay.unit})</option>
 						<option value="tier">Sxo Tier</option>
 						<option value="zone">Zone</option>
 						<option value="drt">Rock Type</option>
@@ -15252,6 +15257,16 @@
 					>
 						{bulkVolQcSummary.scopeLabel}
 					</span>
+					{#if workbench.brushedDepthIndices.size > 0}
+						<button
+							type="button"
+							onclick={() => workbench.setBrushedIndices([])}
+							class="rounded-xs border border-blue-200 bg-blue-50 px-1 py-0 font-sans text-[9px] font-semibold text-blue-700 hover:bg-blue-100"
+							title="Clear active depth selection"
+						>
+							Clear ×
+						</button>
+					{/if}
 					{#if bulkVolQcSummary.tierCounts.rxo > 0}
 						<span
 							class="rounded-xs border border-emerald-200 bg-emerald-50 px-1.5 py-0 font-semibold text-emerald-800"
@@ -15266,6 +15281,14 @@
 							title="Empirical Poupon flushed-zone fallback (Sxo = Swe^c)"
 						>
 							Sw^{bulkVolQcSummary.flushExponent.toFixed(1)} {bulkVolQcSummary.tierPcts.poupon}%
+						</span>
+					{/if}
+					{#if bulkVolQcSummary.tierCounts.sxoEst > 0}
+						<span
+							class="rounded-xs border border-violet-200 bg-violet-50 px-1.5 py-0 font-semibold text-violet-800"
+							title="Previewing porosity SXO_EST curve — re-run Saturation for model-consistent flushed-zone Sxo"
+						>
+							SXO_EST* {bulkVolQcSummary.tierPcts.sxoEst}%
 						</span>
 					{/if}
 					{#if bulkVolQcSummary.tierCounts.obm > 0}
@@ -15316,21 +15339,44 @@
 							{bulkVolQcSummary.movablePct.toFixed(0)}% movable
 						</span>
 					{/if}
+					{#if bulkVolQcSummary.medianPayBvw !== null}
+						<span
+							class="text-sky-800"
+							title="Median Buckles BVW (Φ × Sw) across pay samples"
+						>
+							Pay BVW: <strong>{bulkVolQcSummary.medianPayBvw.toFixed(3)}</strong>{#if bulkVolQcSummary.medianPayBvwIrr !== null}
+								<span class="text-amber-700"> / Irr {bulkVolQcSummary.medianPayBvwIrr.toFixed(3)}</span>{/if}
+						</span>
+					{/if}
 				{/if}
 			</div>
 
-			<!-- Row 3: Automated QC Diagnostic Alerts (when any trigger) -->
+			<!-- Row 3: Automated QC Diagnostic Alerts (clickable to lasso flagged depths) -->
 			{#if bulkVolQcSummary.alerts.length > 0}
 				<div class="flex flex-wrap items-center gap-1 pt-0.5">
 					{#each bulkVolQcSummary.alerts as alert}
-						<span
-							title={alert.detail}
-							class="rounded-xs border px-1.5 py-0 text-[9px] font-semibold {alert.severity === 'warn'
-								? 'border-amber-300 bg-amber-50 text-amber-900'
-								: 'border-sky-200 bg-sky-50 text-sky-900'}"
-						>
-							{alert.severity === 'warn' ? '⚠' : 'ℹ'} {alert.title}
-						</span>
+						{#if alert.sampleIndices && alert.sampleIndices.length > 0}
+							<button
+								type="button"
+								onclick={() => workbench.setBrushedIndices(alert.sampleIndices!)}
+								title={alert.detail}
+								class="inline-flex cursor-pointer items-center gap-1 rounded-xs border px-1.5 py-0 text-[9px] font-semibold transition-colors {alert.severity === 'warn'
+									? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+									: 'border-sky-200 bg-sky-50 text-sky-900 hover:bg-sky-100'}"
+							>
+								<span>{alert.severity === 'warn' ? '⚠' : 'ℹ'} {alert.title}</span>
+								<span class="opacity-70" aria-hidden="true">⌖</span>
+							</button>
+						{:else}
+							<span
+								title={alert.detail}
+								class="rounded-xs border px-1.5 py-0 text-[9px] font-semibold {alert.severity === 'warn'
+									? 'border-amber-300 bg-amber-50 text-amber-900'
+									: 'border-sky-200 bg-sky-50 text-sky-900'}"
+							>
+								{alert.severity === 'warn' ? '⚠' : 'ℹ'} {alert.title}
+							</span>
+						{/if}
 					{/each}
 				</div>
 			{/if}

@@ -324,3 +324,52 @@ test('buildBulkVolumesQcPlot swaps lower mobility panel to zonal stacked bars in
 	);
 	assert.ok(!res.traces.some((t) => t.name === 'Sxo = Sw (1:1)'));
 });
+
+test('buildBulkVolumesQcPlot renders SWIRR irreducible trend, Depth colorscale, and clickable alert indices', () => {
+	const curves = {
+		DEPT: [3000, 3005, 3010, 3015, 3020, 3025, 3030, 3035],
+		PHIT: [0.24, 0.23, 0.20, 0.19, 0.16, 0.15, 0.12, 0.11],
+		PHIE: [0.21, 0.20, 0.17, 0.16, 0.13, 0.12, 0.09, 0.08],
+		SWT: [0.22, 0.24, 0.36, 0.40, 0.48, 0.52, 0.85, 0.92],
+		// SWIRR significantly below SWT in pay -> free water alert + SWIRR binned trend
+		SWIRR: [0.18, 0.19, 0.22, 0.23, 0.26, 0.28, 0.32, 0.35],
+		// 3 of 6 pay samples clamped at Sxo == Sw
+		SXOT: [0.22, 0.24, 0.36, 0.78, 0.80, 0.82, 0.92, 0.96],
+		SXO_TIER: [1, 1, 1, 1, 1, 1, 1, 1],
+		OIL_FLAG: [1, 1, 1, 1, 1, 1, 0, 0]
+	};
+	const res = buildBulkVolumesQcPlot({
+		curves,
+		visibleIndices: [0, 1, 2, 3, 4, 5, 6, 7],
+		basis: 'total',
+		viewMode: 'dual',
+		colorBy: 'depth',
+		phitCutoff: 0.05,
+		swPayCutoff: 0.65,
+		depthUnit: 'ft',
+		depthToDisplay: (m) => m * 3.28084
+	});
+
+	// SWIRR binned trend plotted on Buckles without numeric customdata
+	const swirrTrace = res.traces.find((t) => t.name?.startsWith('SWIRR'));
+	assert.ok(swirrTrace, 'expected SWIRR irreducible trend trace');
+	assert.equal(swirrTrace.customdata, undefined);
+	assert.ok(res.summary.medianPayBvw !== null);
+	assert.ok(res.summary.medianPayBvwIrr !== null);
+	assert.ok(res.summary.freeWaterPayPct !== null && res.summary.freeWaterPayPct >= 50);
+
+	// Clickable alerts carry exact sample indices
+	const floorAlert = res.summary.alerts.find((a) => a.title.includes('floor-clamped'));
+	assert.deepEqual(floorAlert?.sampleIndices, [0, 1, 2]);
+	const freeWaterAlert = res.summary.alerts.find((a) => a.title.includes('Free water in pay'));
+	assert.deepEqual(freeWaterAlert?.sampleIndices, [2, 3, 4, 5]);
+
+	// Continuous depth colorscale: single shared colorbar on Buckles, none on Mobility
+	const bucklesDepth = res.traces.find((t) => t.name === 'Samples (by Depth)');
+	const mobDepth = res.traces.find((t) => t.name === 'Mobility (by Depth)');
+	assert.ok(bucklesDepth?.marker?.showscale === true);
+	assert.equal(mobDepth?.marker?.showscale, false);
+	assert.equal(bucklesDepth.marker.cmin, mobDepth.marker.cmin);
+	assert.equal(bucklesDepth.marker.cmax, mobDepth.marker.cmax);
+	assert.ok(res.layout.margin.r >= 70);
+});
