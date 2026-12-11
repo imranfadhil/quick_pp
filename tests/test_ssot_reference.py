@@ -170,3 +170,46 @@ def test_query_workflow_reference_finds_latest_enhancements():
         "vshale drt core facies spearman concordance", scope="multi-well"
     )
     assert fac_hits and fac_hits[0]["anchor"] == "mw-step-3-rock-typing"
+
+    # v0.3.10 enhancements grounding checks
+    desc_hits = query_workflow_reference(
+        "auto-facies core_description classify_core_descriptions ditto",
+        scope="single-well",
+    )
+    assert desc_hits and desc_hits[0]["anchor"] == "sw-step-1-ancillary"
+
+    dst_hits = query_workflow_reference(
+        "dst_calibration commingled kh_share group_perf_tests",
+        scope="single-well",
+    )
+    assert dst_hits and dst_hits[0]["anchor"] == "sw-step-4-perm"
+
+    bv_hits = query_workflow_reference(
+        "bulk volumes sxo_tier_rxo cbw bvwe bvh_mov buckles estimate_rwb",
+        scope="single-well",
+    )
+    assert bv_hits and bv_hits[0]["anchor"] == "sw-step-5-saturation"
+
+    sec_hits = query_workflow_reference(
+        "wellsectioncanvas lod tiering track presets",
+        scope="multi-well",
+    )
+    assert sec_hits and sec_hits[0]["anchor"] == "mw-step-5-shf"
+
+    swr_hits = query_workflow_reference(
+        "fit_j_sw_with_swr profile-likelihood huber",
+        scope="multi-well",
+    )
+    assert swr_hits and swr_hits[0]["anchor"] == "mw-standalone-scal-relperm"
+
+    rem_hits = query_workflow_reference(
+        "fpt_remarks classify_fpt_remark lost_seal supercharged",
+        scope="multi-well",
+    )
+    assert rem_hits and rem_hits[0]["anchor"] == "mw-standalone-fpt"
+
+    deliv_hits = query_workflow_reference(
+        "deliverables full_handover static_model dynamic_model satnum petrel cmg",
+        scope="multi-well",
+    )
+    assert deliv_hits and deliv_hits[0]["anchor"] == "mw-standalone-deliverables"

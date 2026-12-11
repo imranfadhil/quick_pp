@@ -145,8 +145,15 @@ EFFECTIVE_BASIS = BasisContract(
 def parse_explicit_basis(value: Optional[str]) -> Optional[BasisKey]:
     """Parse an explicitly requested basis string into ``'total'`` or ``'effective'``.
 
-    Returns ``None`` for ``None``, empty string, or ``'auto'``.
-    Raises ``ValueError`` for invalid values or forbidden mixed pairs (e.g. ``'phie_swt'``).
+    Args:
+        value (str or None): Basis alias (e.g. ``'total'``, ``'phit'``, ``'effective'``, ``'phie'``,
+            or ``'auto'``).
+
+    Returns:
+        BasisKey or None: ``'total'``, ``'effective'``, or ``None`` for ``None``/empty/``'auto'``.
+
+    Raises:
+        ValueError: For invalid values or forbidden mixed pairs (e.g. ``'phie_swt'``).
     """
     if value is None:
         return None
@@ -179,6 +186,15 @@ def normalize_basis(
     When ``strict=False`` (default), unknown non-mixed strings fall back to ``default``;
     forbidden mixed pairs (e.g. ``'phie_swt'``) always raise ``ValueError``.
     When ``strict=True``, any unrecognized value raises ``ValueError``.
+
+    Args:
+        value (str or None): Candidate basis label.
+        default (BasisKey, optional): Fallback basis when ``value`` is unset or ``'auto'``.
+            Defaults to ``DEFAULT_PORO_SAT_BASIS`` (``'total'``).
+        strict (bool, optional): Raise ``ValueError`` on unrecognized values. Defaults to False.
+
+    Returns:
+        BasisKey: Normalized ``'total'`` or ``'effective'``.
     """
     if value is None:
         return default
@@ -205,7 +221,15 @@ def get_basis_contract(
     value: Optional[str] = None,
     default: BasisKey = DEFAULT_PORO_SAT_BASIS,
 ) -> BasisContract:
-    """Return the immutable ``BasisContract`` for ``value`` (defaulting to ``TOTAL_BASIS``)."""
+    """Return the immutable ``BasisContract`` for ``value`` (defaulting to ``TOTAL_BASIS``).
+
+    Args:
+        value (str or None, optional): Basis alias or None.
+        default (BasisKey, optional): Fallback basis. Defaults to ``DEFAULT_PORO_SAT_BASIS``.
+
+    Returns:
+        BasisContract: ``TOTAL_BASIS`` or ``EFFECTIVE_BASIS``.
+    """
     key = normalize_basis(value, default=default)
     return TOTAL_BASIS if key == "total" else EFFECTIVE_BASIS
 
@@ -214,7 +238,15 @@ def basis_curve_names(
     value: Optional[str] = None,
     default: BasisKey = DEFAULT_PORO_SAT_BASIS,
 ) -> Tuple[PoroCurve, SwCurve]:
-    """Return ``(porosity_mnemonic, sw_mnemonic)`` for the given basis."""
+    """Return ``(porosity_mnemonic, sw_mnemonic)`` for the given basis.
+
+    Args:
+        value (str or None, optional): Basis alias or None.
+        default (BasisKey, optional): Fallback basis. Defaults to ``DEFAULT_PORO_SAT_BASIS``.
+
+    Returns:
+        tuple[PoroCurve, SwCurve]: ``('PHIT', 'SWT')`` or ``('PHIE', 'SWE')``.
+    """
     contract = get_basis_contract(value, default=default)
     return contract.phi_col, contract.sw_col
 
@@ -224,6 +256,12 @@ def native_saturation_basis(method: Optional[str]) -> BasisKey:
 
     * Simandoux & Indonesian natively evaluate on Effective porosity (``PHIE`` -> ``SWE``).
     * Archie, Waxman-Smits, Dual-Water & Juhasz natively evaluate on Total porosity (``PHIT`` -> ``SWT``).
+
+    Args:
+        method (str or None): Saturation method name.
+
+    Returns:
+        BasisKey: ``'effective'`` or ``'total'``.
     """
     m = str(method or "").strip().lower()
     return "effective" if m in ("simandoux", "indonesian") else "total"
@@ -239,6 +277,13 @@ def extract_project_basis(
     1. Top-level ``project_config['poro_sat_basis']`` (canonical SSOT key).
     2. Legacy ``project_config['deliverables']['poro_sat_basis']`` (backward compatibility).
     3. ``default`` (``'total'``).
+
+    Args:
+        project_config (dict or None): Project ``config_data`` dictionary.
+        default (BasisKey, optional): Fallback basis. Defaults to ``DEFAULT_PORO_SAT_BASIS``.
+
+    Returns:
+        BasisKey: Resolved ``'total'`` or ``'effective'``.
     """
     if isinstance(project_config, dict):
         top = parse_explicit_basis(project_config.get("poro_sat_basis"))
@@ -263,10 +308,14 @@ def resolve_basis_cutoffs(
     silently reinterpreted because a ``PHIT`` cut-off is not interchangeable with a
     ``PHIE`` cut-off (and likewise ``SWT`` vs ``SWE``).
 
+    Args:
+        cut_offs (dict[str, float]): Cut-off thresholds keyed on the active basis.
+        sat_basis (str or None, optional): Project or request basis. Defaults to ``'total'``.
+
     Returns:
-        ``(cutoffs_dict_for_ressum, phi_col, sw_col)`` where ``cutoffs_dict_for_ressum``
-        uses the generic keys ``VSHALE``, ``PHIT``, ``SWT`` (and optional ``PERM``) expected
-        by :mod:`quick_pp.ressum`.
+        tuple[dict[str, float], PoroCurve, SwCurve]: ``(cutoffs_dict_for_ressum, phi_col, sw_col)``
+        where ``cutoffs_dict_for_ressum`` uses the generic keys ``VSHALE``, ``PHIT``, ``SWT``
+        (and optional ``PERM``) expected by :mod:`quick_pp.ressum`.
     """
     contract = get_basis_contract(sat_basis)
     upper = {str(k).upper(): float(v) for k, v in (cut_offs or {}).items()}

@@ -5623,6 +5623,42 @@ def estimate_flushed_zone_saturation(
 
     Every valid WBM sample satisfies ``SWT <= SXOT <= 1.0`` and ``SWE <= SXOE <= 1.0``,
     preserving HCPV basis invariance ``PHIT * (1 - SXOT) == PHIE * (1 - SXOE)``.
+
+    Args:
+        swt (array-like): Total water saturation [fraction].
+        phit (array-like): Total porosity [fraction].
+        phie (array-like): Effective porosity [fraction].
+        method (str, optional): Active resistivity saturation model (``'archie'``,
+            ``'waxman_smits'``, ``'simandoux'``, ``'indonesian'``, or ``'dual_water'``).
+            Defaults to ``'archie'``.
+        rxo (array-like, optional): Flushed-zone shallow resistivity [ohm.m].
+        rmf (array-like, optional): Downhole mud-filtrate resistivity [ohm.m].
+        a (float, optional): Tortuosity factor. Defaults to 1.0.
+        m (float or array-like, optional): Cementation exponent. Defaults to 2.0.
+        m_phie (float or array-like, optional): Effective-porosity cementation exponent for
+            Simandoux/Indonesian models. Defaults to ``m``.
+        m_star (float or array-like, optional): Intrinsic Waxman-Smits cementation exponent.
+            Defaults to ``m``.
+        n (float, optional): Saturation exponent. Defaults to 2.0.
+        vshale (array-like, optional): Shale volume [fraction].
+        vclay (array-like, optional): Clay volume [fraction]. Defaults to ``vshale``.
+        phit_shale (array-like, optional): Pure shale total porosity [fraction].
+        rsh (float, optional): Pure shale resistivity [ohm.m]. Defaults to 2.0.
+        qv (array-like, optional): Cation exchange capacity per unit pore volume [meq/mL].
+        qv_method (str, optional): ``'cec'`` or ``'qvn'`` for Waxman-Smits. Defaults to ``'cec'``.
+        temp_c (array-like, optional): Formation temperature [degC] for Waxman-Smits ``B``.
+        swb (array-like, optional): Clay-bound water saturation [fraction] for Dual Water.
+        rwb (float or array-like, optional): Bound-water resistivity [ohm.m] for Dual Water.
+            Defaults to 0.1.
+        flush_exponent (float, optional): Poupon empirical exponent ``c`` in ``SXOE = SWE**c``.
+            Defaults to 0.2.
+        badhole_flag (array-like of bool, optional): Bad-hole mask degrading Tier 1 to Tier 2.
+        is_obm (array-like of bool, optional): OBM/SBM mask yielding Tier 0 (NaN ``SXO``).
+        coal_or_zero_phi (array-like of bool, optional): Coal or zero-porosity mask forced to 1.0.
+
+    Returns:
+        dict[str, np.ndarray]: Dictionary with ``SXOT`` (total-basis flushed saturation),
+        ``SXOE`` (effective-basis flushed saturation), and ``SXO_TIER`` integer tier codes.
     """
     swt_a = np.asarray(swt, dtype=float).ravel()
     n_samples = swt_a.size
@@ -5850,6 +5886,14 @@ def compute_bulk_volumes(
         ``BVH_RES + BVH_MOV = BVHC`` and ``CBW + BVWE + BVH_RES + BVH_MOV = PHIT``.
       * In OBM/SBM (``is_obm`` True or ``sxot`` NaN):
         ``BVH_RES`` and ``BVH_MOV`` are ``NaN`` (collapsed to Total Hydrocarbon ``BVHC``).
+
+    Args:
+        phit (array-like): Total porosity [fraction].
+        phie (array-like): Effective porosity [fraction].
+        swt (array-like): Total water saturation [fraction].
+        sxot (array-like, optional): Total-basis flushed-zone water saturation [fraction].
+        is_obm (array-like of bool, optional): OBM/SBM indicator mask collapsing movable/residual
+            hydrocarbons into ``BVHC``.
 
     Returns:
         dict[str, np.ndarray]: ``CBW``, ``BVWE``, ``BVW``, ``BVHC``, ``BVH_RES``, ``BVH_MOV``.

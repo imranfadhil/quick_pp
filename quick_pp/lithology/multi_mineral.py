@@ -1,3 +1,11 @@
+"""Multi-mineral petrophysical inversion solver (SLSQP and NNLS).
+
+Solves constrained volumetric mineral and fluid partitioning from selectable wireline
+logging suites (``GR``, ``NPHI``, ``RHOB``, ``PEF`` / linearized ``U``, ``DTC``,
+spectral GR, and optional resistivity via Waxman-Smits or Dual Water conductivity)
+with per-channel bad-hole de-weighting and chi-squared misfit diagnostics.
+"""
+
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -329,7 +337,25 @@ def sandsiltclay_waxman_smits_conductivity(
 ) -> Union[float, np.ndarray]:
     """Calculate reconstructed formation conductivity Ct [S/m] using the Waxman-Smits model.
 
-    Ct = (phit^m / a) * (swt^n / rw + B * Qv * swt^(n - 1))
+    Evaluates ``Ct = (phit^m / a) * (swt^n / rw + B * Qv * swt^(n - 1))``.
+
+    Args:
+        phit (float or np.ndarray): Total porosity [fraction].
+        swt (float or np.ndarray): Total water saturation [fraction].
+        vclay (float or np.ndarray): Bulk clay volume [fraction].
+        rw (float, optional): Formation water resistivity [ohm.m]. Defaults to 0.05.
+        B (float, optional): Counter-ion equivalent conductance [S·m²/meq]. Computed from
+            ``rw`` when None.
+        Qv (float, optional): Cation exchange capacity per unit pore volume [meq/mL].
+            Computed from ``vclay``, ``rho_clay``, ``cec_clay`` and ``phit`` when None.
+        rho_clay (float, optional): Dry clay density [g/cm³]. Defaults to 2.65.
+        cec_clay (float, optional): Clay cation exchange capacity [meq/g]. Defaults to 0.062.
+        a (float, optional): Tortuosity factor. Defaults to 1.0.
+        m (float, optional): Cementation exponent. Defaults to 2.0.
+        n (float, optional): Saturation exponent. Defaults to 2.0.
+
+    Returns:
+        float or np.ndarray: Reconstructed formation conductivity ``Ct`` [S/m].
     """
     phit_safe = np.clip(phit, 1e-4, 1.0)
     swt_safe = np.clip(swt, 1e-4, 1.0)
@@ -362,7 +388,22 @@ def dual_water_conductivity(
 ) -> Union[float, np.ndarray]:
     """Calculate reconstructed formation conductivity Ct [S/m] using the Dual Water model.
 
-    Ct = (phit^m * swt^n / a) * (1 / rw + (swb / swt) * (1 / rwb - 1 / rw))
+    Evaluates ``Ct = (phit^m * swt^n / a) * (1 / rw + (swb / swt) * (1 / rwb - 1 / rw))``.
+
+    Args:
+        phit (float or np.ndarray): Total porosity [fraction].
+        swt (float or np.ndarray): Total water saturation [fraction].
+        vclay (float or np.ndarray): Bulk clay volume [fraction].
+        rw (float, optional): Free formation water resistivity [ohm.m]. Defaults to 0.05.
+        rwb (float, optional): Clay-bound water resistivity [ohm.m]. Defaults to 0.15.
+        nphi_sh (float, optional): Pure shale porosity used to estimate ``swb`` [fraction].
+            Defaults to 0.30.
+        a (float, optional): Tortuosity factor. Defaults to 1.0.
+        m (float, optional): Intrinsic cementation exponent. Defaults to 2.0.
+        n (float, optional): Saturation exponent. Defaults to 2.0.
+
+    Returns:
+        float or np.ndarray: Reconstructed formation conductivity ``Ct`` [S/m].
     """
     phit_safe = np.clip(phit, 1e-4, 1.0)
     swt_safe = np.clip(swt, 1e-4, 1.0)

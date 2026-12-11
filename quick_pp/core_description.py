@@ -370,7 +370,14 @@ def parse_core_descriptions(
 ) -> list[dict[str, Any]]:
     """Parse many descriptions, resolving "as above" / "ditto" lines within each well by depth.
 
-    Results are returned in the input order.
+    Args:
+        descriptions (Sequence): Raw description strings (or None/NaN).
+        well_names (Sequence, optional): Well name per sample for ditto scoping.
+        depths (Sequence, optional): Sample depths for depth-ordered ditto resolution.
+        vocab (dict, optional): Optional overrides of ``Config.CORE_DESCRIPTION_VOCAB``.
+
+    Returns:
+        list[dict]: Parsed attribute dictionaries in the original input order.
     """
     c = _get_vocab(vocab)
     n = len(descriptions)
@@ -423,6 +430,13 @@ def derive_facies_label(attrs: dict[str, Any], level: int = 2) -> str | None:
 
     Minor features (``occ``, ``little`` ...) never appear in labels. Returns None when the
     description has no recognisable lithology.
+
+    Args:
+        attrs (dict): Parsed attribute dictionary from :func:`parse_core_description`.
+        level (int, optional): Granularity level (1 to ``MAX_FACIES_LEVEL``). Defaults to 2.
+
+    Returns:
+        str or None: Concise descriptive facies label, or None when unrecognised.
     """
     level = max(1, min(int(level), MAX_FACIES_LEVEL))
     lith = attrs.get("lithology")
@@ -453,6 +467,14 @@ def derive_facies_labels(
     A label is used only when at least ``min_class_size`` samples share it at that level;
     otherwise the next coarser level is tried. If even the level-1 label is rarer than the
     threshold the sample is labelled ``'Other'``.
+
+    Args:
+        attrs_list (Sequence[dict]): Parsed attribute dicts.
+        level (int, optional): Starting granularity level (1–3). Defaults to 2.
+        min_class_size (int, optional): Minimum sample support before backing off. Defaults to 1.
+
+    Returns:
+        list[str | None]: Derived facies labels in input order.
     """
     level = max(1, min(int(level), MAX_FACIES_LEVEL))
     min_class_size = max(1, int(min_class_size))
@@ -484,6 +506,14 @@ def derive_facies(
     vocab: dict[str, Any] | None = None,
 ) -> tuple[list[str | None], list[dict[str, Any]]]:
     """Parse descriptions and derive facies labels.
+
+    Args:
+        descriptions (Sequence): Raw core description strings.
+        well_names (Sequence, optional): Well names for ditto inheritance.
+        depths (Sequence, optional): Depths for ditto ordering.
+        level (int, optional): Label granularity (1–3). Defaults to 2.
+        min_class_size (int, optional): Minimum support per label. Defaults to 1.
+        vocab (dict, optional): Optional vocabulary overrides.
 
     Returns:
         tuple: ``(labels, attributes)`` in input order; a label is None when no lithology was found.
@@ -530,6 +560,13 @@ def facies_features(
         cemented: a typed cement (calcite, silica, dolomite, siderite ...) or a calcareous matrix.
 
     Only main features count; anything qualified as minor (``occ``, ``little`` ...) is ignored.
+
+    Args:
+        attrs (dict): Parsed attribute dictionary.
+        vocab (dict, optional): Optional vocabulary overrides.
+
+    Returns:
+        dict: Reduced feature dictionary consumed by :func:`assign_facies_group`.
     """
     cfg = Config.CORE_FACIES_FEATURES
     merged_vocab = {**Config.CORE_DESCRIPTION_VOCAB, **(vocab or {})}
@@ -568,7 +605,15 @@ def _rule_matches(when: dict[str, Any], features: dict[str, Any]) -> bool:
 def facies_group_ranks(
     groups: Sequence[dict[str, Any]] | None = None,
 ) -> dict[str, int]:
-    """Quality rank (1 = best) of each ranked group, from its position in the rule list."""
+    """Quality rank (1 = best) of each ranked group, from its position in the rule list.
+
+    Args:
+        groups (Sequence[dict], optional): Facies group rule definitions. Defaults to
+            ``Config.CORE_FACIES_GROUPS``.
+
+    Returns:
+        dict[str, int]: Mapping of group name to 1-based reservoir quality rank.
+    """
     groups = groups or Config.CORE_FACIES_GROUPS
     ranks: dict[str, int] = {}
     for g in groups:
@@ -588,8 +633,14 @@ def assign_facies_group(
     (cement, clay matrix, baffling laminae, poor sorting) controls the group instead of the
     best-looking attribute. Returns None when no group matches (e.g. no lithology was found).
 
+    Args:
+        attrs (dict): Parsed attribute dictionary.
+        groups (Sequence[dict], optional): Facies group definitions. Defaults to
+            ``Config.CORE_FACIES_GROUPS``.
+        vocab (dict, optional): Optional vocabulary overrides.
+
     Returns:
-        dict: ``{'name', 'rank'}``; ``rank`` is None for groups outside the quality ranking.
+        dict or None: ``{'name', 'rank'}``; ``rank`` is None for groups outside the quality ranking.
     """
     groups = groups or Config.CORE_FACIES_GROUPS
     features = facies_features(attrs, vocab)
@@ -614,8 +665,16 @@ def classify_core_descriptions(
 ) -> list[dict[str, Any]]:
     """Parse descriptions and assign each to a facies group.
 
-    Returns, in input order, dicts with ``facies`` (group name or None), ``rank`` (quality rank or
-    None), ``detail`` (the expanded descriptive label) and ``attributes`` (the parsed attributes).
+    Args:
+        descriptions (Sequence): Raw core description strings.
+        well_names (Sequence, optional): Well names for ditto resolution.
+        depths (Sequence, optional): Sample depths for ditto ordering.
+        vocab (dict, optional): Optional vocabulary overrides.
+        groups (Sequence[dict], optional): Optional facies group rules.
+
+    Returns:
+        list[dict]: In input order, dicts with ``facies`` (group name or None), ``rank``
+        (quality rank or None), ``detail`` (expanded descriptive label), and ``attributes``.
     """
     attrs_list = parse_core_descriptions(descriptions, well_names, depths, vocab)
     out = []

@@ -148,9 +148,18 @@ def classify_fpt_remark(
 ) -> RemarkQC:
     """Classify a pressure test from its remark and measured pressure.
 
-    A pressure that is missing or not positive is always TIGHT (no pressure acquired),
+    A pressure that is missing or not positive is always ``TIGHT`` (no pressure acquired),
     independent of the remark. Otherwise the most severe matching remark rule wins.
     Returns a ``RemarkQC`` with ``source=None`` when nothing matched.
+
+    Args:
+        remark (Any): Free-text service-company remark string (or None/NaN).
+        pressure (Any, optional): Measured formation pressure. Non-positive or non-finite
+            values force ``TIGHT`` with ``source='rule'``.
+        rules (tuple[RemarkRule, ...], optional): Keyword rule tuple. Defaults to ``DEFAULT_RULES``.
+
+    Returns:
+        RemarkQC: Classification containing ``quality``, ``source``, ``reason``, and ``matches``.
     """
     p = _finite(pressure)
     text = "" if remark is None else str(remark)
@@ -199,6 +208,18 @@ def resolve_auto_qc(
       the remark updates the flag. A different quality means the user edited it -> ``manual``.
     * Unflagged rows with quality ``VALID`` are classified from the remark / pressure.
     * Unflagged rows with an explicit non-VALID quality are kept as imported.
+
+    Args:
+        remark (Any): Incoming remark text.
+        pressure (Any): Incoming measured formation pressure.
+        quality (str): Incoming or existing quality flag (e.g. ``'VALID'``, ``'TIGHT'``).
+        qc_source (str or None): Existing provenance (``'remark'``, ``'rule'``, ``'manual'``, or None).
+        qc_reason (str or None, optional): Existing human-readable QC reason.
+        prev_remark (Any, optional): Previously stored remark text when updating an existing row.
+        prev_pressure (Any, optional): Previously stored pressure when updating an existing row.
+
+    Returns:
+        tuple[str, str | None, str | None]: Resolved ``(quality, qc_source, qc_reason)``.
     """
     src = (qc_source or "").strip().lower() or None
     if src == QC_SOURCE_MANUAL:

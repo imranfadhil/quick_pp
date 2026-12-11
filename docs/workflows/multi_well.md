@@ -286,8 +286,8 @@ flowchart TD
     * **Skelt-Harrison Analytical Model & FWL Inverse Optimization:**
       Provides a smooth 4-parameter saturation-height profile $S_{w,\text{SHF}}(h) = 1 - A \cdot \exp\!\left( - \left( \frac{B}{h + D} \right)^C \right)$ and nonlinear least-squares optimization (`workspace_optimize_fwl`) to invert $z_{\text{FWL}}$ against deep-resistivity log saturations across wells.
 
-    * **Multi-Well Stick Plot & Fluid Contact / Limits Delineation (`extract_fluid_contacts_and_limits`):**
-      Displays multi-well `TVDSS` structural stick tracks with stratigraphic zone correlation lines, optional `GR` and `COAL` lithology tracks, rich hover inspection readouts, and fluid contact markers:
+    * **Multi-Well Section (`WellSectionCanvas`) & Fluid Contact / Limits Delineation (`extract_fluid_contacts_and_limits`):**
+      Displays interactive multi-well `TVDSS` (or stratigraphically flattened) cross-sections with 5 track presets (`geological`, `qaqc`, `reservoir`, `fluid`, `composite`), fault-block dividers, stratigraphic zone correlation polygons, well picker & ordering, interactive inspection line, PNG export, and progressive **LOD tiering** (automatically streaming high-resolution viewport curve slices on zoom). Overlays fluid contact markers and limits:
       * **Gas Limits & Contacts:** `GUT` (Gas Up To), `GDT` (Gas Down To), `GOC` (Gas-Oil Contact), `GWC` (Gas-Water Contact)
       * **Oil Limits & Contacts:** `OUT` (Oil Up To), `ODT` (Oil Down To), `OWC` (Oil-Water Contact)
       * **Water Limits & Contacts:** `WUT` (Water Up To), `FWL` (Free Water Level) — *`WDT` is excluded as petrophysically uninformative.*
@@ -401,8 +401,8 @@ data changed, preview again. Preview data is held temporarily in the backend pro
 
 * **Technical Foundation:**
 
-    * **Lab-to-Reservoir $P_c$ Conversion & Multi-Well $S_{\text{wirr}}$ Correlation:**
-      Converts plug capillary pressures using explicit laboratory test fluid-system parameters ($\sigma_{\text{lab}} \cos\theta_{\text{lab}}$ vs. $\sigma_{\text{res}} \cos\theta_{\text{res}}$, without assuming high-pressure curves $>200\,\text{psi}$ are automatically MICP) and extracts $S_{\text{wirr}}$ at a designated threshold pressure or asymptotic limit. Fits parametric models globally or per Rock Type (`PRT`):
+    * **Lab-to-Reservoir $P_c$ Conversion, $J$ vs. $S_w$ / $S_{wn}$ Fitting & Multi-Well $S_{\text{wirr}}$ Correlation:**
+      Converts plug capillary pressures using explicit laboratory test fluid-system parameters ($\sigma_{\text{lab}} \cos\theta_{\text{lab}}$ vs. $\sigma_{\text{res}} \cos\theta_{\text{res}}$, without assuming high-pressure curves $>200\,\text{psi}$ are automatically MICP) and extracts $S_{\text{wirr}}$ at a designated threshold pressure or asymptotic limit. Leverett $J$ fitting (`auto_j_params`) supports both normalized saturation (`sat_col='SWN'`) and raw saturation (`sat_col='SW'`), including profile-likelihood Huber M-estimation (`fit_j_sw_with_swr`) of $J = a \cdot \left(\frac{S_w - S_{wr}}{1 - S_{wr}}\right)^{-b}$ with an approximate 95% profile uncertainty interval on $S_{wr}$ (using plug-level design effect and fixed lab-$S_{wn}$ edge weights). Fits parametric $S_{\text{wirr}}$ models globally or per Rock Type (`PRT`):
       * **Power-Law Porosity / Permeability Model:** $S_{\text{wirr}} = c_1 \cdot \phi^{c_2} \cdot k^{c_3}$
       * **FZI Hydraulic Flow Unit Model:** $S_{\text{wirr}} = 1 - \frac{1}{a_{\text{FZI}} + b_{\text{FZI}} \cdot \text{FZI}^{-c_{\text{FZI}}}}$
       * **Logarithmic / Polynomial Fits:** $S_{\text{wirr}} = a \cdot \ln(k) + b$
@@ -443,6 +443,9 @@ data changed, preview again. Preview data is held temporarily in the backend pro
       Resolves true `TVDSS` from directional surveys and datum elevations (never inflating `TVDSS` with raw `MD` in deviated wells) and honors active stratigraphic zone filters, and groups points into **hydraulic compartments** (`group_mode`). `tops` / `block_system` (the Step 1 formation-tops `fault_block` × `pressure_system` tags, falling back to the raw zone for untagged points) is the primary mode. `pressure_system`, `fault_block`, `zone`, `custom` (user `zone_groups`) and `none` (pool all) are also available. Pooled zones are checked with ANCOVA inter-zone pressure offset detection (`_check_group_zone_offsets`, alert at $>20\,\text{psi}$ breaks). Excess pressure uses a `shared` or `per_group` reference baseline, and per-zone regression settings persist. Fitted gradients are compared with the densities expected from project **Fluids** (salinity, API, GOR, gas SG per pressure system) as a QC only, and do not change the fit. Results also overlay directly on the dedicated center-pane **FPT Analysis Track** in `LogTrackCanvas.svelte`. In each mobile phase $p \in \{\text{gas, oil, water}\}$:
       
       $$P_p(z) = m_p \cdot z + c_p, \qquad \rho_p = \frac{m_p}{0.433527} \quad (\text{g/cm}^3 \text{ from psi/ft})$$
+
+    * **Remark-Driven Automatic FPT Quality Classification (`quick_pp.fpt_remarks`):**
+      Parses free-text service-company remarks (`classify_fpt_remark`, `resolve_auto_qc`) alongside measured pressures (with negation awareness, e.g. `"not supercharged"`): non-positive/missing pressure or dry/tight/plugged remarks map to `TIGHT`, seal failures/leaks to `LOST_SEAL`, supercharging to `SUPERCHARGED`, invalid/aborted tests to `EXCLUDED`, and low-mobility/unstabilised remarks remain `VALID` with a review flag. Tracks provenance (`qc_source`: `remark`, `rule`, or `manual`) so user overrides are never overwritten, surfacing flag reasons transparently in `FptPlotCanvas.svelte` and the Pressure ancillary grid.
 
     * **Diagnostic Excess Pressure:**
       

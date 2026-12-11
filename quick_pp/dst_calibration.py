@@ -96,7 +96,21 @@ def estimate_kh_oil_pss(
 ) -> Optional[float]:
     """Screening kh (mD.m) from stabilised single-phase oil rate, pseudo-steady-state radial flow.
 
-    kh[mD.ft] = q*mu*B*(ln(re/rw) - 0.75 + s) / (0.00708 * (p_avg - pwf))
+    Evaluates ``kh [mD.ft] = q * mu * B * (ln(re / rw) - 0.75 + s) / (0.00708 * (p_avg - pwf))``
+    and converts to ``mD.m``.
+
+    Args:
+        q_oil (float): Stabilised oil flow rate [stb/d].
+        pwf (float): Flowing bottomhole pressure [psi].
+        p_avg (float): Average reservoir pressure [psi].
+        viscosity (float): Oil viscosity [cP].
+        fvf (float): Oil formation volume factor [rb/stb].
+        rw (float): Wellbore radius [ft].
+        re (float): Drainage radius [ft].
+        skin (float, optional): Mechanical/damage skin factor. Defaults to 0.0.
+
+    Returns:
+        float or None: Screening permeability-thickness ``kh`` [mD.m], or None if invalid.
     """
     dp = p_avg - pwf
     if q_oil <= 0 or dp <= 0 or viscosity <= 0 or fvf <= 0 or rw <= 0 or re <= rw:
@@ -111,9 +125,16 @@ def estimate_kh_oil_pss(
 def resolve_dst_kh(perf: Dict[str, Any]) -> Dict[str, Any]:
     """Pick the kh (mD.m) for one test row, in order of reliability.
 
-    1. kh_reported (interpreted by pressure-transient analysis)
-    2. k_reported * h_reported
-    3. screening estimate from rate/pressure (oil only)
+    1. ``kh_reported`` (interpreted by pressure-transient analysis)
+    2. ``k_reported * h_reported``
+    3. Screening estimate from rate/pressure (oil only)
+
+    Args:
+        perf (dict): Perforation/DST row dictionary with optional test attributes.
+
+    Returns:
+        dict: Keys ``kh_dst`` (float or None) and ``kh_source`` (``'REPORTED'``, ``'K_TIMES_H'``,
+        ``'PSS_OIL_SCREENING'``, or ``'NONE'``).
     """
     kh_rep = _num(perf.get("kh_reported"))
     if kh_rep is not None and kh_rep > 0:
@@ -189,6 +210,18 @@ def interval_kh_log(
     """Sum k*dz (mD.m) over [top, bottom] using TVD step when ``tvd`` is provided (else MD).
 
     Arithmetic sum is the correct average for flow parallel to bedding.
+
+    Args:
+        depth (np.ndarray): Measured depth array [m].
+        perm (np.ndarray): Permeability log array [mD].
+        top (float): Interval top depth [m].
+        bottom (float): Interval bottom depth [m].
+        net_mask (np.ndarray, optional): Boolean net-reservoir/pay mask.
+        tvd (np.ndarray, optional): True vertical depth array [m] for TVD thickness integration.
+
+    Returns:
+        dict: Integrated ``kh_log_gross``, ``kh_log_net``, thicknesses, sample counts, and
+        ``thickness_basis`` (``'TVD'`` or ``'MD'``).
     """
     depth = np.asarray(depth, dtype=float)
     perm = np.asarray(perm, dtype=float)
@@ -249,6 +282,17 @@ def intervals_kh_log(
     When ``tvd`` is provided and valid across the perforated intervals (and not a
     strictly horizontal well), integrates using per-sample TVD thickness ``dz_tvd``;
     otherwise uses MD step. Also returns a per-interval breakdown in depth order.
+
+    Args:
+        depth (np.ndarray): Measured depth array [m].
+        perm (np.ndarray): Permeability log array [mD].
+        intervals (Sequence[tuple[float, float]]): Perforated ``(top, bottom)`` MD intervals [m].
+        net_mask (np.ndarray, optional): Boolean net-reservoir/pay mask.
+        tvd (np.ndarray, optional): True vertical depth array [m].
+
+    Returns:
+        dict: Combined union ``kh_log_gross``/``kh_log_net``, thicknesses, ``thickness_basis``,
+        ``had_overlap`` flag, and depth-ordered ``sub_intervals`` breakdown.
     """
     depth = np.asarray(depth, dtype=float)
     perm = np.asarray(perm, dtype=float)
@@ -396,6 +440,14 @@ def group_perf_tests(
     Unnamed rows are kept separate so unrelated intervals are never merged. When
     ``require_dst_data`` is True, groups with no numeric DST inputs on any row are
     omitted (plain completion perforations without well-test data).
+
+    Args:
+        perfs (Sequence[dict]): Perforation/DST row dictionaries.
+        require_dst_data (bool, optional): Exclude groups lacking numeric DST inputs.
+            Defaults to True.
+
+    Returns:
+        list[list[dict]]: Grouped perforation rows sorted by ``(top, bottom)`` within each test.
     """
     groups: List[List[Dict[str, Any]]] = []
     by_name: Dict[str, int] = {}
@@ -442,7 +494,22 @@ def compare_test_group(
     min_samples: int = 3,
     tvd: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
-    """Compare one logical DST (single interval or commingled selective perfs) to log kh."""
+    """Compare one logical DST (single interval or commingled selective perfs) to log kh.
+
+    Args:
+        group_rows (Sequence[dict]): One or more perforation rows belonging to the same DST.
+        depth (np.ndarray): Measured depth array [m].
+        perm (np.ndarray): Permeability log array [mD].
+        net_mask (np.ndarray or None): Boolean net-pay/reservoir mask.
+        use_net (bool, optional): Prefer net ``kh`` when ``net_mask`` is supplied. Defaults to True.
+        min_samples (int, optional): Minimum valid ``perm`` samples required for usability.
+            Defaults to 3.
+        tvd (np.ndarray, optional): True vertical depth array [m].
+
+    Returns:
+        dict: Comparison summary including ``kh_dst``, ``kh_log``, ``ratio``, ``log10_residual``,
+        ``multiplier``, ``is_commingled``, per-interval ``kh_share``, ``usable``, and ``warnings``.
+    """
     if not group_rows:
         raise ValueError("group_rows must contain at least one perforation interval")
 
@@ -583,7 +650,20 @@ def compare_test(
     min_samples: int = 3,
     tvd: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
-    """Compare one DST/perf row to the log kh over its interval."""
+    """Compare one DST/perf row to the log kh over its interval.
+
+    Args:
+        perf (dict): Single perforation/DST row dictionary.
+        depth (np.ndarray): Measured depth array [m].
+        perm (np.ndarray): Permeability log array [mD].
+        net_mask (np.ndarray or None): Boolean net mask.
+        use_net (bool, optional): Prefer net ``kh`` when available. Defaults to True.
+        min_samples (int, optional): Minimum valid samples required. Defaults to 3.
+        tvd (np.ndarray, optional): True vertical depth array [m].
+
+    Returns:
+        dict: Single-test comparison result from :func:`compare_test_group`.
+    """
     return compare_test_group(
         [perf],
         depth,
@@ -605,7 +685,22 @@ def compare_tests(
     require_dst_data: bool = True,
     tvd: Optional[np.ndarray] = None,
 ) -> List[Dict[str, Any]]:
-    """Group selective-perf rows sharing a test name and compare each DST to log kh."""
+    """Group selective-perf rows sharing a test name and compare each DST to log kh.
+
+    Args:
+        perfs (Sequence[dict]): Perforation/DST row dictionaries.
+        depth (np.ndarray): Measured depth array [m].
+        perm (np.ndarray): Permeability log array [mD].
+        net_mask (np.ndarray or None): Boolean net mask.
+        use_net (bool, optional): Prefer net ``kh`` when available. Defaults to True.
+        min_samples (int, optional): Minimum valid samples required. Defaults to 3.
+        require_dst_data (bool, optional): Skip plain perforations without DST inputs.
+            Defaults to True.
+        tvd (np.ndarray, optional): True vertical depth array [m].
+
+    Returns:
+        list[dict]: Per-DST comparison summaries from :func:`compare_test_group`.
+    """
     groups = group_perf_tests(perfs, require_dst_data=require_dst_data)
     return [
         compare_test_group(
@@ -629,7 +724,19 @@ def build_net_mask(
     phi_cols: Sequence[str] = ("PHIE", "PHIT"),
     sw_cols: Sequence[str] = ("SWT", "SWE", "SW"),
 ) -> Optional[np.ndarray]:
-    """Net flag from available porosity, Vshale and Sw curves; None if no cutoff is applicable."""
+    """Net flag from available porosity, Vshale and Sw curves; None if no cutoff is applicable.
+
+    Args:
+        df (pd.DataFrame): Well log DataFrame.
+        phie_min (float or None): Minimum porosity cutoff [fraction].
+        vsh_max (float or None): Maximum shale volume cutoff [fraction].
+        sw_max (float or None): Maximum water saturation cutoff [fraction].
+        phi_cols (Sequence[str], optional): Candidate porosity column names in priority order.
+        sw_cols (Sequence[str], optional): Candidate saturation column names in priority order.
+
+    Returns:
+        np.ndarray or None: Boolean net mask, or None when no cutoff matched available curves.
+    """
     mask = np.ones(len(df), dtype=bool)
     used = False
 
