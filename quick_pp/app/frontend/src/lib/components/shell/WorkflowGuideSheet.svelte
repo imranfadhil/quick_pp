@@ -1,10 +1,16 @@
 <script lang="ts">
 	import { tick } from 'svelte';
+	import { API_BASE } from '$lib/api/client';
 	import {
 		workbench,
 		type SingleWellStep,
 		type MultiWellStep
 	} from '$lib/state/workbench.svelte';
+
+	const DOCS_URL =
+		(import.meta.env.VITE_DOCS_URL as string | undefined)?.trim() ||
+		'https://quick-pp.readthedocs.io/';
+	const SWAGGER_URL = `${API_BASE}/docs`;
 
 	let searchQuery = $state('');
 	let containerRef = $state<HTMLDivElement | null>(null);
@@ -249,13 +255,23 @@
 
 		<div class="flex items-center gap-2">
 			<a
-				href="/docs/"
+				href={DOCS_URL}
 				target="_blank"
 				rel="noreferrer"
 				title="Open full ReadTheDocs website"
 				class="flex h-7 items-center gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
 			>
 				<span>MkDocs</span>
+				<span class="text-[10px]">↗</span>
+			</a>
+			<a
+				href={SWAGGER_URL}
+				target="_blank"
+				rel="noreferrer"
+				title="Open FastAPI Swagger API reference"
+				class="flex h-7 items-center gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)]"
+			>
+				<span>API Docs</span>
 				<span class="text-[10px]">↗</span>
 			</a>
 			<button

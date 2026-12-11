@@ -53,6 +53,7 @@ services:
       - ${QPP_HOST_DATA_DIR:-../../../data}:/code/data
       - ../..:/venv/lib/python3.11/site-packages/quick_pp
       - ../..:/code/quick_pp
+      - ../../../docs:/code/docs:ro
     networks:
       - qpp-network
 

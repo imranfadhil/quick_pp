@@ -27,7 +27,21 @@ from fastapi import APIRouter, HTTPException, Query
 
 from quick_pp import logger
 
-_DOCS_WORKFLOWS_DIR = Path(__file__).resolve().parents[4] / "docs" / "workflows"
+
+def _resolve_docs_workflows_dir() -> Path:
+    """Locate ``docs/workflows`` across editable checkouts and Docker site-packages mounts."""
+    candidates = [
+        Path(__file__).resolve().parents[4] / "docs" / "workflows",
+        Path.cwd() / "docs" / "workflows",
+        Path("/code/docs/workflows"),
+    ]
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate
+    return candidates[0]
+
+
+_DOCS_WORKFLOWS_DIR = _resolve_docs_workflows_dir()
 
 # Tier 1 step aliases to normalize step IDs between frontend state and markdown anchors
 STEP_ALIASES: Dict[str, Dict[str, str]] = {
