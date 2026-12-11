@@ -22202,6 +22202,20 @@ class WorkspaceStickPlotRequest(BaseModel):
     pressure_systems: Optional[List[str]] = Field(None)
     min_depth: Optional[float] = Field(None)
     max_depth: Optional[float] = Field(None)
+    min_tvd: Optional[float] = Field(
+        None, description="Optional global TVDSS window lower bound for Tier-2 HD slice"
+    )
+    max_tvd: Optional[float] = Field(
+        None, description="Optional global TVDSS window upper bound for Tier-2 HD slice"
+    )
+    per_well_windows: Optional[Dict[str, List[float]]] = Field(
+        None,
+        description="Optional per-well [min, max] depth windows (works in structural, flattened-top, flattened-fwl, and MD modes)",
+    )
+    window_axis: str = Field(
+        "tvd",
+        description="Axis for per_well_windows ('tvd' or 'md')",
+    )
     max_points_per_well: int = Field(1200, ge=100, le=10000)
     preset: str = Field(
         "fluid",
@@ -22293,43 +22307,37 @@ def _envelope_downsample_indices(
     zone_values: Optional[np.ndarray] = None,
     preserve_mask: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """Min-max envelope bucket decimation that preserves peaks, thin beds, and zone transitions."""
+    """Multi-curve min-max envelope bucket decimation that preserves peaks across all active preset curves, thin beds, and zone transitions."""
     if n_rows <= max_pts:
         return np.arange(n_rows, dtype=int)
 
-    n_buckets = max(25, max_pts // 2)
+    active_arrays = [
+        arr for arr in envelope_arrays if arr is not None and len(arr) == n_rows
+    ][:3]
+    # Allocate bucket count inversely to number of curves so multi-curve extrema stay within budget
+    pts_per_bucket = max(2, 2 * max(1, len(active_arrays)))
+    n_buckets = max(25, max_pts // pts_per_bucket)
     edges = np.linspace(0, n_rows, n_buckets + 1, dtype=int)
     picked: List[int] = [0, n_rows - 1]
-
-    # Pick representative per-bucket min/max from the primary signal array(s)
-    primary = envelope_arrays[0] if envelope_arrays else None
-    secondary = envelope_arrays[1] if len(envelope_arrays) > 1 else None
 
     for b in range(n_buckets):
         lo = int(edges[b])
         hi = int(edges[b + 1])
         if hi <= lo:
             continue
-        if hi - lo <= 2:
+        if hi - lo <= pts_per_bucket:
             picked.extend(range(lo, hi))
             continue
 
         chosen_local: List[int] = []
-        if primary is not None:
-            seg = primary[lo:hi]
+        for arr in active_arrays:
+            seg = arr[lo:hi]
             finite = np.isfinite(seg)
             if finite.any():
                 valid_idx = np.flatnonzero(finite)
                 valid_vals = seg[valid_idx]
                 chosen_local.append(lo + int(valid_idx[int(np.argmin(valid_vals))]))
                 chosen_local.append(lo + int(valid_idx[int(np.argmax(valid_vals))]))
-        if secondary is not None and len(chosen_local) < 2:
-            seg2 = secondary[lo:hi]
-            finite2 = np.isfinite(seg2)
-            if finite2.any():
-                valid_idx2 = np.flatnonzero(finite2)
-                valid_vals2 = seg2[valid_idx2]
-                chosen_local.append(lo + int(valid_idx2[int(np.argmax(valid_vals2))]))
         if not chosen_local:
             chosen_local.append(lo + (hi - lo) // 2)
         picked.extend(chosen_local)
@@ -23533,7 +23541,40 @@ def workspace_stick_plot(
                     if c_check in wdf_sorted.columns:
                         eval_mask = eval_mask | wdf_sorted[c_check].notna()
                 sub = wdf_sorted
-                if eval_mask.any():
+                # Apply Tier-2 viewport depth windowing (per-well or global TVDSS) before decimation
+                win_bounds: Optional[Tuple[float, float]] = None
+                win_axis_use = (
+                    "tvd"
+                    if (str(req.window_axis or "tvd").lower() == "tvd" and has_tvd)
+                    else "md"
+                )
+                if req.per_well_windows and wn in req.per_well_windows:
+                    pair = req.per_well_windows[wn]
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        try:
+                            lo_w, hi_w = float(pair[0]), float(pair[1])
+                            if math.isfinite(lo_w) and math.isfinite(hi_w):
+                                win_bounds = (min(lo_w, hi_w), max(lo_w, hi_w))
+                        except Exception:
+                            win_bounds = None
+                elif has_tvd and (req.min_tvd is not None or req.max_tvd is not None):
+                    lo_w = float(req.min_tvd) if req.min_tvd is not None else -1e12
+                    hi_w = float(req.max_tvd) if req.max_tvd is not None else 1e12
+                    win_bounds = (min(lo_w, hi_w), max(lo_w, hi_w))
+                    win_axis_use = "tvd"
+
+                if win_bounds is not None:
+                    axis_series = tvd_full if win_axis_use == "tvd" else md_full
+                    win_mask = (
+                        np.isfinite(axis_series)
+                        & (axis_series >= win_bounds[0])
+                        & (axis_series <= win_bounds[1])
+                    )
+                    if win_mask.any():
+                        sub = wdf_sorted.loc[win_mask].reset_index(drop=True)
+                    else:
+                        sub = wdf_sorted.iloc[0:0].reset_index(drop=True)
+                elif eval_mask.any():
                     eval_mds = md_full[eval_mask.to_numpy()]
                     min_eval_md = float(np.nanmin(eval_mds))
                     max_eval_md = float(np.nanmax(eval_mds))
@@ -23550,9 +23591,11 @@ def workspace_stick_plot(
                     if trim_mask.sum() >= 20:
                         sub = wdf_sorted.loc[trim_mask].reset_index(drop=True)
 
+                raw_row_count = int(len(sub))
+
                 # Resolve VCOAL once (before decimation so thin coal seams are preserved)
                 vcoal_series_full: Optional[pd.Series] = None
-                if "vcoal" in requested_curves:
+                if "vcoal" in requested_curves and len(sub) > 0:
                     vcoal_col = _first_present(
                         sub, ("VCOAL", "V_COAL", "COAL", "VCOAL_FINAL")
                     )
@@ -23573,34 +23616,115 @@ def workspace_stick_plot(
                         )
                         vcoal_series_full = coal_mask_v.astype(float)
 
-                # Adaptive min-max envelope decimation (preserves thin beds, peaks, zone transitions)
+                # Multi-curve adaptive min-max envelope decimation (preserves thin beds, peaks across active preset curves, and zone transitions)
+                is_downsampled = False
                 if len(sub) > max_pts:
+                    is_downsampled = True
                     env_arrays: List[np.ndarray] = []
                     gr_c_tmp = _first_present(sub, ("GR", "GR_EDTC", "SGR", "GAMMA"))
-                    if preset_key == "fluid" and "BVO" in sub.columns:
-                        env_arrays.append(
-                            pd.to_numeric(sub["BVO"], errors="coerce").to_numpy(
-                                dtype=float
+                    if preset_key == "geological":
+                        if gr_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(sub[gr_c_tmp], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
                             )
+                        rhob_c_tmp = _first_present(
+                            sub, ("RHOB", "RHOZ", "ZDEN", "DEN")
                         )
-                    elif preset_key == "reservoir" and "PHI_BASIS" in sub.columns:
-                        env_arrays.append(
-                            pd.to_numeric(sub["PHI_BASIS"], errors="coerce").to_numpy(
-                                dtype=float
+                        if rhob_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(
+                                    sub[rhob_c_tmp], errors="coerce"
+                                ).to_numpy(dtype=float)
                             )
+                        nphi_c_tmp = _first_present(
+                            sub, ("NPHI", "TNPH", "NPOR", "NEU")
                         )
-                    elif preset_key == "qaqc" and qaqc_target_curve in sub.columns:
-                        env_arrays.append(
-                            pd.to_numeric(
-                                sub[qaqc_target_curve], errors="coerce"
-                            ).to_numpy(dtype=float)
-                        )
-                    if gr_c_tmp:
-                        env_arrays.append(
-                            pd.to_numeric(sub[gr_c_tmp], errors="coerce").to_numpy(
-                                dtype=float
+                        if nphi_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(
+                                    sub[nphi_c_tmp], errors="coerce"
+                                ).to_numpy(dtype=float)
                             )
+                    elif preset_key == "fluid":
+                        if "BVO" in sub.columns:
+                            env_arrays.append(
+                                pd.to_numeric(sub["BVO"], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
+                            )
+                        rt_c_tmp = _first_present(
+                            sub,
+                            ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD", "RESD", "ILD"),
                         )
+                        if rt_c_tmp:
+                            rt_pos = pd.to_numeric(sub[rt_c_tmp], errors="coerce").clip(
+                                lower=1e-3
+                            )
+                            env_arrays.append(np.log10(rt_pos.to_numpy(dtype=float)))
+                        if gr_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(sub[gr_c_tmp], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
+                            )
+                    elif preset_key == "reservoir":
+                        if "PHI_BASIS" in sub.columns:
+                            env_arrays.append(
+                                pd.to_numeric(
+                                    sub["PHI_BASIS"], errors="coerce"
+                                ).to_numpy(dtype=float)
+                            )
+                        k_c_tmp = _first_present(sub, ("PERM_TRANS", "PERM", "K"))
+                        if k_c_tmp:
+                            k_pos = pd.to_numeric(sub[k_c_tmp], errors="coerce").clip(
+                                lower=1e-4
+                            )
+                            env_arrays.append(np.log10(k_pos.to_numpy(dtype=float)))
+                        if gr_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(sub[gr_c_tmp], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
+                            )
+                    elif preset_key == "qaqc":
+                        norm_c_tmp = f"{qaqc_target_curve}_NORM"
+                        if qaqc_target_curve in sub.columns:
+                            env_arrays.append(
+                                pd.to_numeric(
+                                    sub[qaqc_target_curve], errors="coerce"
+                                ).to_numpy(dtype=float)
+                            )
+                        if norm_c_tmp in sub.columns:
+                            env_arrays.append(
+                                pd.to_numeric(
+                                    sub[norm_c_tmp], errors="coerce"
+                                ).to_numpy(dtype=float)
+                            )
+                    else:
+                        # composite
+                        if "BVO" in sub.columns:
+                            env_arrays.append(
+                                pd.to_numeric(sub["BVO"], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
+                            )
+                        if gr_c_tmp:
+                            env_arrays.append(
+                                pd.to_numeric(sub[gr_c_tmp], errors="coerce").to_numpy(
+                                    dtype=float
+                                )
+                            )
+                        rt_c_tmp = _first_present(
+                            sub,
+                            ("RT", "RD", "RDEP", "RDEEP", "LLD", "RILD", "RESD", "ILD"),
+                        )
+                        if rt_c_tmp:
+                            rt_pos = pd.to_numeric(sub[rt_c_tmp], errors="coerce").clip(
+                                lower=1e-3
+                            )
+                            env_arrays.append(np.log10(rt_pos.to_numpy(dtype=float)))
 
                     preserve_mask = np.zeros(len(sub), dtype=bool)
                     if vcoal_series_full is not None:
@@ -23634,6 +23758,9 @@ def workspace_stick_plot(
                 well_entry: Dict[str, Any] = {
                     "well_name": wn,
                     "has_tvd": has_tvd,
+                    "raw_row_count": raw_row_count,
+                    "returned_row_count": int(len(sub)),
+                    "is_downsampled": is_downsampled,
                     "spud_date": date_info["spud_date"],
                     "log_date": date_info["log_date"],
                     "well_date": date_info["well_date"],

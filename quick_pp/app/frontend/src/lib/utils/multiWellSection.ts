@@ -89,6 +89,9 @@ export interface WellSectionPressureMarker {
 export interface WellSectionWellData {
 	well_name: string;
 	has_tvd?: boolean;
+	raw_row_count?: number;
+	returned_row_count?: number;
+	is_downsampled?: boolean;
 	spud_date?: string | null;
 	log_date?: string | null;
 	well_date?: string | null;
@@ -782,4 +785,174 @@ export function grEarthFillColor(gr: number): string {
 	if (gr <= 105) return 'rgba(217, 119, 6, 0.54)';
 	if (gr <= 135) return 'rgba(146, 64, 14, 0.55)';
 	return 'rgba(100, 116, 139, 0.58)';
+}
+
+export interface HighResSliceEntry {
+	bucketKey: string;
+	axis: 'tvd' | 'md';
+	window: [number, number];
+	well: WellSectionWellData;
+}
+
+/** True when `cachedWindow` fully encompasses `[reqLo, reqHi]` so no refetch is needed. */
+export function isWindowCovered(
+	reqLo: number,
+	reqHi: number,
+	cachedWindow: readonly [number, number],
+	epsilon: number = 0.5
+): boolean {
+	return cachedWindow[0] <= reqLo + epsilon && cachedWindow[1] >= reqHi - epsilon;
+}
+
+/** Count finite samples in `axisArr` that fall inside `[lo, hi]`. */
+export function countSamplesInWindow(
+	axisArr: ReadonlyArray<number | null> | undefined,
+	lo: number,
+	hi: number
+): number {
+	if (!axisArr || axisArr.length === 0) return 0;
+	let count = 0;
+	for (let i = 0; i < axisArr.length; i++) {
+		const v = axisArr[i];
+		if (v !== null && v !== undefined && Number.isFinite(v) && v >= lo && v <= hi) {
+			count++;
+		}
+	}
+	return count;
+}
+
+/**
+ * Determine which displayed wells benefit from a Tier-2 high-res viewport slice
+ * and compute ±25% overscanned per-well depth windows in each well's native TVD/MD axis.
+ */
+export function planHighResViewportSlice(params: {
+	orderedWells: WellSectionWellData[];
+	datumOffsets: Map<string, WellDatumResolution>;
+	yDomain: readonly [number, number];
+	useTvd: boolean;
+	bucketKey: string;
+	existingSlices: Map<string, HighResSliceEntry>;
+	minTargetPoints?: number;
+	overscanFrac?: number;
+}): {
+	wellNames: string[];
+	perWellWindows: Record<string, [number, number]>;
+	axis: 'tvd' | 'md';
+} {
+	const {
+		orderedWells,
+		datumOffsets,
+		yDomain,
+		useTvd,
+		bucketKey,
+		existingSlices,
+		minTargetPoints = 750,
+		overscanFrac = 0.25
+	} = params;
+	const axis: 'tvd' | 'md' = useTvd ? 'tvd' : 'md';
+	const [yMin, yMax] = yDomain;
+	const visSpan = yMax - yMin;
+	if (!Number.isFinite(visSpan) || visSpan <= 0) {
+		return { wellNames: [], perWellWindows: {}, axis };
+	}
+
+	const wellNames: string[] = [];
+	const perWellWindows: Record<string, [number, number]> = {};
+	const overscanPad = Math.max(12, visSpan * overscanFrac);
+
+	for (const w of orderedWells) {
+		// Already 100% native raw resolution in Tier-1 overview
+		if (!w.is_downsampled) continue;
+		const dRes = datumOffsets.get(w.well_name);
+		if (!dRes || dRes.missingDatum || dRes.offset === null) continue;
+
+		const visLo = yMin + dRes.offset;
+		const visHi = yMax + dRes.offset;
+
+		// Skip wells completely outside the visible depth range
+		const wMin = useTvd ? w.min_tvd : (w.min_md ?? null);
+		const wMax = useTvd ? w.max_tvd : (w.max_md ?? null);
+		if (wMin !== null && wMax !== null && (visHi < wMin - 10 || visLo > wMax + 10)) {
+			continue;
+		}
+		const fullSpan = wMin !== null && wMax !== null ? Math.max(1, wMax - wMin) : Infinity;
+
+		// Check if existing Tier-2 slice already covers this viewport at adequate resolution
+		const existing = existingSlices.get(w.well_name);
+		if (
+			existing &&
+			existing.bucketKey === bucketKey &&
+			existing.axis === axis &&
+			isWindowCovered(visLo, visHi, existing.window)
+		) {
+			if (!existing.well.is_downsampled) continue;
+			const sliceAxis = useTvd ? existing.well.tvd : existing.well.depths;
+			if (countSamplesInWindow(sliceAxis, visLo, visHi) >= minTargetPoints) continue;
+		}
+
+		// Check if Tier-1 overview already has high enough density in this window
+		const baseAxis = useTvd ? w.tvd : w.depths;
+		const baseCount = countSamplesInWindow(baseAxis, visLo, visHi);
+		if (baseCount >= minTargetPoints || visSpan >= fullSpan * 0.85) {
+			continue;
+		}
+
+		wellNames.push(w.well_name);
+		perWellWindows[w.well_name] = [
+			Math.round((visLo - overscanPad) * 100) / 100,
+			Math.round((visHi + overscanPad) * 100) / 100
+		];
+	}
+
+	return { wellNames, perWellWindows, axis };
+}
+
+/**
+ * Overlay a Tier-2 high-res slice onto a Tier-1 base well when the slice covers
+ * the current visible depth range, preserving Tier-1 full-well bounds and KPIs.
+ */
+export function applyHighResSliceToWell(
+	baseWell: WellSectionWellData,
+	slice: HighResSliceEntry | undefined,
+	bucketKey: string,
+	axis: 'tvd' | 'md',
+	visLo: number,
+	visHi: number
+): { well: WellSectionWellData; activeTier: 'native' | 'hd-slice' | 'overview' } {
+	if (!baseWell.is_downsampled) {
+		return { well: baseWell, activeTier: 'native' };
+	}
+	if (
+		slice &&
+		slice.bucketKey === bucketKey &&
+		slice.axis === axis &&
+		slice.window[1] >= visLo &&
+		slice.window[0] <= visHi &&
+		(slice.well.depths?.length ?? 0) > 0
+	) {
+		return {
+			well: {
+				...baseWell,
+				...slice.well,
+				// Preserve Tier-1 full-well structural bounds & KPIs so headers/scrollbars never jump
+				min_md: baseWell.min_md,
+				max_md: baseWell.max_md,
+				min_tvd: baseWell.min_tvd,
+				max_tvd: baseWell.max_tvd,
+				top_reservoir_md: baseWell.top_reservoir_md,
+				top_reservoir_tvd: baseWell.top_reservoir_tvd,
+				cum_hcpv: baseWell.cum_hcpv,
+				avg_phi: baseWell.avg_phi,
+				cum_kh: baseWell.cum_kh,
+				badhole_pct: baseWell.badhole_pct,
+				tops: baseWell.tops,
+				contacts: baseWell.contacts,
+				perforations: baseWell.perforations,
+				core_samples: baseWell.core_samples,
+				pressure_tests: baseWell.pressure_tests
+			},
+			activeTier: slice.well.is_downsampled ? 'hd-slice' : 'native'
+		};
+	}
+	return { well: baseWell, activeTier: 'overview' };
 }

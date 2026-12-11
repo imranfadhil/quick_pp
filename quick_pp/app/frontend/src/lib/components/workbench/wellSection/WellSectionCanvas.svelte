@@ -10,10 +10,12 @@
 	import { satBasisCurves } from '$lib/utils/satBasis';
 	import { topMatchesBlockSystemFilter } from '$lib/utils/zoneFilter';
 	import {
+		applyHighResSliceToWell,
 		buildCorrelationGeometry,
 		computeFaultBlockSpans,
 		getWellPrimaryBlock,
 		isDepthInIntervals,
+		planHighResViewportSlice,
 		PRESET_META,
 		resolveWellDatumOffset,
 		resolveWellZoneIntervals,
@@ -482,9 +484,118 @@
 
 	let activeYDomain = $derived<[number, number]>(yRange ?? defaultYDomain);
 
+	let activeBucketKey = $derived(
+		projectData.sectionBucketKey(activePreset, workbench.sectionQaqcCurve, true)
+	);
+
+	// Seamlessly overlay Tier-2 high-res viewport slices onto Tier-1 base wells (zero flicker, bounds preserved)
+	let resolvedDisplayInfo = $derived.by(() => {
+		const axis: 'tvd' | 'md' = useTvd ? 'tvd' : 'md';
+		const slices = projectData.sectionHighResSlices;
+		const [yMin, yMax] = activeYDomain;
+		let nativeCount = 0;
+		let hdSliceCount = 0;
+		let overviewCount = 0;
+
+		const wells = orderedWells.map((w) => {
+			const dRes = datumOffsets.get(w.well_name);
+			const off = dRes && !dRes.missingDatum && dRes.offset !== null ? dRes.offset : 0;
+			const res = applyHighResSliceToWell(
+				w,
+				slices.get(w.well_name),
+				activeBucketKey,
+				axis,
+				yMin + off,
+				yMax + off
+			);
+			if (res.activeTier === 'native') nativeCount++;
+			else if (res.activeTier === 'hd-slice') hdSliceCount++;
+			else overviewCount++;
+			return res.well;
+		});
+
+		const lodLabel =
+			wells.length === 0
+				? ''
+				: overviewCount === 0 && hdSliceCount === 0
+					? 'HD Native'
+					: overviewCount === 0
+						? 'HD Viewport'
+						: nativeCount + hdSliceCount > 0
+							? 'Mixed LOD'
+							: 'Overview LOD';
+
+		return {
+			wells,
+			lodLabel,
+			isNative: overviewCount === 0 && hdSliceCount === 0,
+			isHd: overviewCount === 0
+		};
+	});
+
+	// Debounced Tier-2 adaptive viewport LOD refinement (fetches native resolution when zoomed in or zone-filtered)
+	let lodTimer: ReturnType<typeof setTimeout> | null = null;
+	$effect(() => {
+		const pid = workbench.projectId;
+		const preset = activePreset;
+		const qCurve = workbench.sectionQaqcCurve;
+		const bucketKey = activeBucketKey;
+		const domain = activeYDomain;
+		const tvdMode = useTvd;
+		const baseWells = orderedWells;
+		const offsets = datumOffsets;
+		const existingSlices = projectData.sectionHighResSlices;
+		const expanded = workbench.expandedSectionWell;
+
+		if (lodTimer) {
+			clearTimeout(lodTimer);
+			lodTimer = null;
+		}
+		if (!pid || expanded || baseWells.length === 0 || projectData.isLoadingStickPlot) {
+			return;
+		}
+
+		const plan = planHighResViewportSlice({
+			orderedWells: baseWells,
+			datumOffsets: offsets,
+			yDomain: domain,
+			useTvd: tvdMode,
+			bucketKey,
+			existingSlices,
+			minTargetPoints: 750,
+			overscanFrac: 0.25
+		});
+		if (plan.wellNames.length === 0) return;
+
+		// Faster trigger when auto-zoomed by zone filter, smooth 200ms debounce during interactive wheel/pan
+		const delayMs = yRange === null ? 60 : 200;
+		lodTimer = setTimeout(() => {
+			lodTimer = null;
+			untrack(() => {
+				void projectData.loadWellSectionHighResSlice({
+					preset,
+					wellNames: plan.wellNames,
+					perWellWindows: plan.perWellWindows,
+					axis: plan.axis,
+					qaqcCurve: qCurve,
+					includeMdOnly: true,
+					maxPointsPerWell: 2000
+				});
+			});
+		}, delayMs);
+
+		return () => {
+			if (lodTimer) {
+				clearTimeout(lodTimer);
+				lodTimer = null;
+			}
+		};
+	});
+
 	// Build pixel-exact column & subtrack layout for Header + Canvas2D + SVG
 	let layoutSpec = $derived.by(() => {
-		const n = orderedWells.length;
+		const displayWells = resolvedDisplayInfo.wells;
+		const n = displayWells.length;
 		const minW = PRESET_META[activePreset].minWellWidthPx;
 		const avail = Math.max(240, containerWidth - AXIS_WIDTH - 12);
 		const gutters = Math.max(0, n - 1) * WELL_GUTTER_PX;
@@ -494,7 +605,7 @@
 			AXIS_WIDTH + n * idealWellW + gutters + 12
 		);
 
-		const columns: WellColumnLayout[] = orderedWells.map((well, idx) => {
+		const columns: WellColumnLayout[] = displayWells.map((well, idx) => {
 			const x = AXIS_WIDTH + 4 + idx * (idealWellW + WELL_GUTTER_PX);
 			const innerX = x + 2;
 			const innerW = Math.max(40, idealWellW - 4);
@@ -1356,6 +1467,29 @@
 				{/if}
 			</div>
 			<div class="flex shrink-0 items-center gap-2 text-[9.5px]">
+				{#if projectData.isRefiningSectionLod}
+					<span
+						class="rounded-2xs border border-sky-200 bg-sky-50 px-1.5 py-0 text-[9px] font-semibold text-sky-700"
+						title="Loading native-resolution depth slice for visible viewport"
+					>
+						⟳ Refining HD…
+					</span>
+				{:else if resolvedDisplayInfo.lodLabel}
+					<span
+						class="rounded-2xs border px-1.5 py-0 text-[9px] font-semibold {resolvedDisplayInfo.isNative
+							? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+							: resolvedDisplayInfo.isHd
+								? 'border-sky-200 bg-sky-50 text-sky-700'
+								: 'border-slate-200 bg-slate-100 text-slate-600'}"
+						title={resolvedDisplayInfo.isNative
+							? 'Displaying 100% native raw log samples in visible depth window'
+							: resolvedDisplayInfo.isHd
+								? 'High-density viewport slice (~2 samples/px)'
+								: 'Multi-curve min-max overview LOD; zoom in for automatic native resolution'}
+					>
+						{resolvedDisplayInfo.lodLabel}
+					</span>
+				{/if}
 				{#if activePreset === 'geological'}
 					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-amber-300"></span>Sand/HC Crossover</span>
 					<span class="inline-flex items-center gap-1"><span class="inline-block h-2 w-2 rounded-2xs bg-zinc-900"></span>Coal</span>

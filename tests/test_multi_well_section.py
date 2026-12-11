@@ -162,3 +162,84 @@ def test_workspace_well_section_honors_ssot_basis_projection_and_md_only(monkeyp
     assert "rock_flag" in w_rq
     assert "shf" not in w_rq
     assert "rt" not in w_rq
+
+
+def test_multi_curve_envelope_preserves_secondary_rhob_nphi_spikes():
+    n = 3000
+    gr = np.full(n, 60.0, dtype=float)  # flat GR
+    rhob = np.full(n, 2.45, dtype=float)
+    nphi = np.full(n, 0.20, dtype=float)
+    # Sharp gas-crossover spike on RHOB and NPHI only
+    rhob[1234] = 1.98
+    nphi[2100] = 0.04
+
+    idx = _envelope_downsample_indices(
+        n,
+        max_pts=600,
+        envelope_arrays=[gr, rhob, nphi],
+    )
+    assert 1234 in idx
+    assert 2100 in idx
+
+
+def test_per_well_windows_returns_native_resolution_and_preserves_full_bounds(
+    monkeypatch,
+):
+    from quick_pp.app.backend.services import workspace as ws
+
+    n = 4000
+    depths = np.linspace(1000.0, 3000.0, n)  # 0.5m step
+    df = pd.DataFrame(
+        {
+            "DEPTH": depths,
+            "TVDSS": depths,
+            "ZONES": ["Overburden"] * 1500 + ["Brent"] * 500 + ["Underburden"] * 2000,
+            "GR": np.linspace(20.0, 120.0, n),
+            "RHOB": np.full(n, 2.35),
+            "NPHI": np.full(n, 0.22),
+        }
+    )
+
+    monkeypatch.setattr(
+        ws, "get_project_summary", lambda pid: {"wells": [{"name": "2-5-3"}]}
+    )
+    monkeypatch.setattr(ws, "get_project_poro_sat_basis", lambda pid: "total")
+    monkeypatch.setattr(ws, "_get_merged_dataframe_sync", lambda pid, wn: df.copy())
+
+    class _DummyCtx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(ws, "get_db", lambda: _DummyCtx())
+
+    # Tier 1 overview: downsampled
+    t1 = ws.workspace_stick_plot(
+        1,
+        WorkspaceStickPlotRequest(preset="geological", max_points_per_well=800),
+    )
+    w1 = t1["wells"][0]
+    assert w1["is_downsampled"] is True
+    assert w1["raw_row_count"] == 4000
+    assert w1["returned_row_count"] < 1200
+
+    # Tier 2 windowed slice on Brent [1750, 2000] (~500 rows) -> 100% native!
+    t2 = ws.workspace_stick_plot(
+        1,
+        WorkspaceStickPlotRequest(
+            well_names=["2-5-3"],
+            preset="geological",
+            per_well_windows={"2-5-3": [1750.0, 2000.0]},
+            window_axis="tvd",
+            max_points_per_well=2000,
+        ),
+    )
+    w2 = t2["wells"][0]
+    assert w2["is_downsampled"] is False
+    assert w2["raw_row_count"] == w2["returned_row_count"]
+    assert 490 <= w2["returned_row_count"] <= 510
+    # Full-well bounds preserved
+    assert w2["min_tvd"] == 1000.0
+    assert w2["max_tvd"] == 3000.0

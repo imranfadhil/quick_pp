@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	applyHighResSliceToWell,
 	buildCorrelationGeometry,
 	computeFaultBlockSpans,
 	DEFAULT_SECTION_WELL_CAP,
 	isDepthInIntervals,
+	isWindowCovered,
 	loadSavedSectionWells,
 	mapLinearX,
 	mapLogX,
+	planHighResViewportSlice,
 	presetForMultiWellStep,
 	resolveInitialSectionWells,
 	resolveWellDatumOffset,
@@ -200,4 +203,87 @@ test('mapLinearX and mapLogX map petrophysical track values accurately', () => {
 	assert.ok(Math.abs(mapLinearX(0.15, 0.45, -0.15, 0, 100) - 50) < 1e-6);
 	// Log scale (RT 0.2..2000, geometric midpoint = 20)
 	assert.ok(Math.abs(mapLogX(20, 0.2, 2000, 0, 100) - 50) < 1e-6);
+});
+
+test('planHighResViewportSlice plans overscanned per-well windows and avoids redundant refetches', () => {
+	const makeDownsampledWell = (name, minTvd, maxTvd) => ({
+		well_name: name,
+		has_tvd: true,
+		is_downsampled: true,
+		raw_row_count: 15000,
+		returned_row_count: 100,
+		min_tvd: minTvd,
+		max_tvd: maxTvd,
+		top_reservoir_tvd: minTvd + 100,
+		cum_hcpv: 2.5,
+		contacts: [],
+		tops: [],
+		depths: Array.from({ length: 100 }, (_, i) => minTvd + i * ((maxTvd - minTvd) / 99)),
+		tvd: Array.from({ length: 100 }, (_, i) => minTvd + i * ((maxTvd - minTvd) / 99)),
+		zones: Array.from({ length: 100 }, () => 'Brent')
+	});
+
+	const wDown = makeDownsampledWell('2-5-3', 1000, 4000);
+	const wNative = { ...makeDownsampledWell('2-5-1', 1000, 4000), is_downsampled: false };
+
+	// Flattened-top offsets: W1 shifted by 2000, W2 shifted by 2200
+	const offsets = new Map([
+		['2-5-3', { offset: 2000, missingDatum: false, reason: null }],
+		['2-5-1', { offset: 2200, missingDatum: false, reason: null }]
+	]);
+
+	const bucketKey = '5|geological|total||md';
+	const plan = planHighResViewportSlice({
+		orderedWells: [wDown, wNative],
+		datumOffsets: offsets,
+		yDomain: [-50, 150], // 200m visible window -> 2-5-3 native TVD [1950, 2150], ±50m overscan -> [1900, 2200]
+		useTvd: true,
+		bucketKey,
+		existingSlices: new Map(),
+		minTargetPoints: 750,
+		overscanFrac: 0.25
+	});
+
+	assert.deepEqual(plan.wellNames, ['2-5-3']);
+	assert.deepEqual(plan.perWellWindows['2-5-3'], [1900, 2200]);
+	assert.equal(plan.axis, 'tvd');
+
+	// Once cached with a native Tier-2 slice covering [1900, 2200], small pan inside [1920, 2180] needs 0 refetches!
+	const slices = new Map([
+		[
+			'2-5-3',
+			{
+				bucketKey,
+				axis: 'tvd',
+				window: [1900, 2200],
+				well: { ...wDown, is_downsampled: false, returned_row_count: 899 }
+			}
+		]
+	]);
+	assert.equal(isWindowCovered(1920, 2180, [1900, 2200]), true);
+	assert.equal(isWindowCovered(1850, 2100, [1900, 2200]), false);
+
+	const planAfter = planHighResViewportSlice({
+		orderedWells: [wDown, wNative],
+		datumOffsets: offsets,
+		yDomain: [-30, 170], // TVD [1970, 2170] inside [1900, 2200]
+		useTvd: true,
+		bucketKey,
+		existingSlices: slices
+	});
+	assert.deepEqual(planAfter.wellNames, []);
+
+	// Overlay preserves full-well structural bounds from Tier-1 while swapping in native Tier-2 arrays
+	const merged = applyHighResSliceToWell(
+		wDown,
+		slices.get('2-5-3'),
+		bucketKey,
+		'tvd',
+		1970,
+		2170
+	);
+	assert.equal(merged.activeTier, 'native');
+	assert.equal(merged.well.min_tvd, 1000);
+	assert.equal(merged.well.max_tvd, 4000);
+	assert.equal(merged.well.returned_row_count, 899);
 });

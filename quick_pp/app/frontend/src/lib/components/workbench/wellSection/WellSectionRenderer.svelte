@@ -371,32 +371,69 @@
 				const bhArr = w.badhole ?? [];
 				const hasGr = grArr.some((v) => v !== null && Number.isFinite(v));
 
-				// Earth-tone horizontal bars for GR or VCLAY shading
+				// Smooth trapezoidal earth-tone shading (eliminates stair-step blocks when zoomed in)
 				for (let k = 0; k < visIdx.length; k++) {
-					const idx = visIdx[k];
+					const idx0 = visIdx[k];
 					const y0 = visY[k];
-					const y1 = k + 1 < visIdx.length ? visY[k + 1] : y0 + 2;
-					const dh = Math.min(gapPx, Math.max(1.2, Math.abs(y1 - y0) + 0.6));
-					const yTop = Math.min(y0, y1);
+					const hasNext = k + 1 < visIdx.length;
+					const idx1 = hasNext ? visIdx[k + 1] : idx0;
+					const y1 = hasNext ? visY[k + 1] : y0 + 2;
+					const dy = Math.abs(y1 - y0);
+					const segValid = hasNext && dy <= gapPx;
 
-					if (hasGr) {
-						const gv = grArr[idx];
-						if (gv !== null && gv !== undefined && Number.isFinite(gv)) {
-							const xGr = mapLinearX(gv, 0, 150, sx, sw);
-							ctx.fillStyle = grEarthFillColor(gv);
-							ctx.fillRect(sx, yTop, Math.max(1, xGr - sx), dh);
-						}
-					} else {
-						const vv = vclArr[idx];
-						if (vv !== null && vv !== undefined && Number.isFinite(vv)) {
-							const xV = mapLinearX(vv, 0, 1, sx, sw);
-							ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
-							ctx.fillRect(sx, yTop, Math.max(1, xV - sx), dh);
+					if (segValid) {
+						if (hasGr) {
+							const g0 = grArr[idx0];
+							const g1 = grArr[idx1];
+							if (
+								g0 !== null &&
+								g0 !== undefined &&
+								Number.isFinite(g0) &&
+								g1 !== null &&
+								g1 !== undefined &&
+								Number.isFinite(g1)
+							) {
+								const x0 = mapLinearX(g0, 0, 150, sx, sw);
+								const x1 = mapLinearX(g1, 0, 150, sx, sw);
+								ctx.fillStyle = grEarthFillColor((g0 + g1) * 0.5);
+								ctx.beginPath();
+								ctx.moveTo(sx, y0);
+								ctx.lineTo(x0, y0);
+								ctx.lineTo(x1, y1);
+								ctx.lineTo(sx, y1);
+								ctx.closePath();
+								ctx.fill();
+							}
+						} else {
+							const v0 = vclArr[idx0];
+							const v1 = vclArr[idx1];
+							if (
+								v0 !== null &&
+								v0 !== undefined &&
+								Number.isFinite(v0) &&
+								v1 !== null &&
+								v1 !== undefined &&
+								Number.isFinite(v1)
+							) {
+								const x0 = mapLinearX(v0, 0, 1, sx, sw);
+								const x1 = mapLinearX(v1, 0, 1, sx, sw);
+								ctx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+								ctx.beginPath();
+								ctx.moveTo(sx, y0);
+								ctx.lineTo(x0, y0);
+								ctx.lineTo(x1, y1);
+								ctx.lineTo(sx, y1);
+								ctx.closePath();
+								ctx.fill();
+							}
 						}
 					}
 
+					const dh = Math.min(gapPx, Math.max(1.4, dy + 0.5));
+					const yTop = Math.min(y0, y1);
+
 					// Coal seam dark charcoal fill
-					const cv = coalArr[idx];
+					const cv = coalArr[idx0];
 					if (cv !== null && cv !== undefined && Number.isFinite(cv) && cv > 0.02) {
 						const xC = mapLinearX(Math.min(1, cv), 0, 1, sx, sw);
 						ctx.fillStyle = 'rgba(24, 24, 27, 0.85)';
@@ -404,7 +441,7 @@
 					}
 
 					// Badhole warning tick on left edge (3px)
-					if (bhArr[idx] === 1) {
+					if (bhArr[idx0] === 1) {
 						ctx.fillStyle = 'rgba(220, 38, 38, 0.85)';
 						ctx.fillRect(sx, yTop, 3, Math.max(1.5, dh));
 					}
@@ -444,20 +481,52 @@
 						: null;
 				});
 
-				// Hydrocarbon / gas crossover fill (where RHOB is left of NPHI on compatible scale, i.e., xRhob < xNphi)
+				// Exact smooth trapezoid / bowtie crossover polygons (gas/HC crossover = gold, shale = light slate)
+				const hcFill = 'rgba(250, 204, 21, 0.50)';
+				const shFill = 'rgba(148, 163, 184, 0.16)';
 				for (let k = 0; k < visIdx.length - 1; k++) {
-					const xN = nphiXs[k];
-					const xR = rhobXs[k];
-					if (xN === null || xR === null) continue;
-					const dh = Math.abs(visY[k + 1] - visY[k]);
-					if (dh > gapPx) continue;
-					const yTop = Math.min(visY[k], visY[k + 1]);
-					if (xR < xN) {
-						ctx.fillStyle = 'rgba(250, 204, 21, 0.48)';
-						ctx.fillRect(xR, yTop, Math.max(1, xN - xR), Math.max(1.2, dh + 0.5));
+					const xN0 = nphiXs[k];
+					const xR0 = rhobXs[k];
+					const xN1 = nphiXs[k + 1];
+					const xR1 = rhobXs[k + 1];
+					if (xN0 === null || xR0 === null || xN1 === null || xR1 === null) continue;
+					const y0 = visY[k];
+					const y1 = visY[k + 1];
+					if (Math.abs(y1 - y0) > gapPx) continue;
+
+					const d0 = xN0 - xR0; // > 0 => RHOB left of NPHI => hydrocarbon / gas crossover
+					const d1 = xN1 - xR1;
+
+					if ((d0 >= 0 && d1 >= 0) || (d0 <= 0 && d1 <= 0)) {
+						ctx.fillStyle = d0 + d1 >= 0 ? hcFill : shFill;
+						ctx.beginPath();
+						ctx.moveTo(xR0, y0);
+						ctx.lineTo(xN0, y0);
+						ctx.lineTo(xN1, y1);
+						ctx.lineTo(xR1, y1);
+						ctx.closePath();
+						ctx.fill();
 					} else {
-						ctx.fillStyle = 'rgba(148, 163, 184, 0.16)';
-						ctx.fillRect(xN, yTop, Math.max(1, xR - xN), Math.max(1.2, dh + 0.5));
+						// Exact linear intersection point where RHOB and NPHI cross
+						const t = d0 / (d0 - d1);
+						const yC = y0 + t * (y1 - y0);
+						const xC = xR0 + t * (xR1 - xR0);
+
+						ctx.fillStyle = d0 >= 0 ? hcFill : shFill;
+						ctx.beginPath();
+						ctx.moveTo(xR0, y0);
+						ctx.lineTo(xN0, y0);
+						ctx.lineTo(xC, yC);
+						ctx.closePath();
+						ctx.fill();
+
+						ctx.fillStyle = d1 >= 0 ? hcFill : shFill;
+						ctx.beginPath();
+						ctx.moveTo(xC, yC);
+						ctx.lineTo(xN1, y1);
+						ctx.lineTo(xR1, y1);
+						ctx.closePath();
+						ctx.fill();
 					}
 				}
 				drawPolyline(ctx, nphiXs, visY, '#2563EB', 1.15, [3, 2], gapPx);
@@ -490,15 +559,27 @@
 						? mapFn(v, sc.min, sc.max, sx, sw)
 						: null;
 				});
-				// Subtle drift shading between raw and normalized
+				// Smooth trapezoidal drift shading between raw and normalized
 				for (let k = 0; k < visIdx.length - 1; k++) {
-					const xr = rawXs[k];
-					const xn = normXs[k];
-					if (xr === null || xn === null) continue;
-					const dh = Math.abs(visY[k + 1] - visY[k]);
-					if (dh > gapPx) continue;
-					ctx.fillStyle = xn >= xr ? 'rgba(37, 99, 235, 0.16)' : 'rgba(245, 158, 11, 0.18)';
-					ctx.fillRect(Math.min(xr, xn), Math.min(visY[k], visY[k + 1]), Math.abs(xn - xr), Math.max(1.2, dh + 0.5));
+					const xr0 = rawXs[k];
+					const xn0 = normXs[k];
+					const xr1 = rawXs[k + 1];
+					const xn1 = normXs[k + 1];
+					if (xr0 === null || xn0 === null || xr1 === null || xn1 === null) continue;
+					const y0 = visY[k];
+					const y1 = visY[k + 1];
+					if (Math.abs(y1 - y0) > gapPx) continue;
+					ctx.fillStyle =
+						xn0 + xn1 >= xr0 + xr1
+							? 'rgba(37, 99, 235, 0.16)'
+							: 'rgba(245, 158, 11, 0.18)';
+					ctx.beginPath();
+					ctx.moveTo(xr0, y0);
+					ctx.lineTo(xn0, y0);
+					ctx.lineTo(xn1, y1);
+					ctx.lineTo(xr1, y1);
+					ctx.closePath();
+					ctx.fill();
 				}
 				drawPolyline(ctx, rawXs, visY, '#64748B', 1.15, [3, 2], gapPx);
 				drawPolyline(ctx, normXs, visY, '#1D4ED8', 1.5, null, gapPx);
@@ -1251,7 +1332,7 @@
 		{/each}
 
 		<g clip-path="url(#mw-section-plot-clip)">
-			<!-- 1. Stratigraphic Correlation Polygon Shading between adjacent wells -->
+			<!-- 1. Stratigraphic Correlation Polygon Shading between adjacent wells (faded when off-screen) -->
 			{#if showCorrelationLines && showZoneShading}
 				{#each correlationPolygons as poly, pIdx (`poly-${pIdx}`)}
 					{@const cL = columns[poly.leftWellIdx]}
@@ -1259,28 +1340,41 @@
 					{#if cL && cR}
 						{@const xL = cL.x + cL.width}
 						{@const xR = cR.x}
+						{@const [yMinD, yMaxD] = yDomain}
+						{@const fullyInView =
+							poly.topLeft >= yMinD &&
+							poly.botLeft <= yMaxD &&
+							poly.topRight >= yMinD &&
+							poly.botRight <= yMaxD}
 						<polygon
 							points="{xL},{yToPx(poly.topLeft)} {xR},{yToPx(poly.topRight)} {xR},{yToPx(poly.botRight)} {xL},{yToPx(poly.botLeft)}"
 							fill={poly.fillColor}
+							fill-opacity={fullyInView ? 1 : 0.45}
 						/>
 					{/if}
 				{/each}
 			{/if}
 
-			<!-- 2. Inter-Well Formation Top Correlation Lines -->
+			<!-- 2. Inter-Well Formation Top Correlation Lines (fade — never hide — off-screen lines so updip/downdip stays clear) -->
 			{#if showCorrelationLines && showTops}
 				{#each correlationLinks as link, lIdx (`link-${lIdx}`)}
 					{@const cL = columns[link.leftWellIdx]}
 					{@const cR = columns[link.rightWellIdx]}
 					{#if cL && cR}
+						{@const [yMinD, yMaxD] = yDomain}
+						{@const leftIn = link.yLeft >= yMinD && link.yLeft <= yMaxD}
+						{@const rightIn = link.yRight >= yMinD && link.yRight <= yMaxD}
+						{@const bothIn = leftIn && rightIn}
+						{@const oneIn = leftIn !== rightIn}
 						<line
 							x1={cL.x + cL.width}
 							y1={yToPx(link.yLeft)}
 							x2={cR.x}
 							y2={yToPx(link.yRight)}
 							stroke={link.color}
-							stroke-width="1.25"
-							stroke-opacity="0.72"
+							stroke-width={bothIn ? '1.3' : oneIn ? '1.05' : '0.95'}
+							stroke-opacity={bothIn ? '0.78' : oneIn ? '0.36' : '0.20'}
+							stroke-dasharray={bothIn ? undefined : oneIn ? '4 3' : '3 3'}
 						/>
 					{/if}
 				{/each}

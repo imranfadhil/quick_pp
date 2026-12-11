@@ -24,6 +24,7 @@ import {
 	loadSavedSectionWells,
 	resolveInitialSectionWells,
 	saveSectionWells,
+	type HighResSliceEntry,
 	type WellSectionPreset,
 	type WellSectionResult,
 	type WellSectionWellData
@@ -1382,9 +1383,12 @@ class ProjectDataState {
 	/** True when `sectionDisplayWells` came from persisted/explicit user selection rather than the default cap. */
 	sectionHasUserSelection = $state<boolean>(false);
 	sectionLoadedPreset = $state<WellSectionPreset | null>(null);
+	sectionHighResSlices = $state.raw<Map<string, HighResSliceEntry>>(new Map());
+	isRefiningSectionLod = $state<boolean>(false);
 	#sectionWellCache = new Map<string, Map<string, WellSectionWellData>>();
 	#sectionMetaCache = new Map<string, Omit<WellSectionResult, 'wells'>>();
 	#sectionReqSeq = 0;
+	#sectionLodReqSeq = 0;
 
 	mlTrainingResult = $state.raw<{
 		suite_key: string;
@@ -5544,7 +5548,74 @@ class ProjectDataState {
 	invalidateWellSectionCache() {
 		this.#sectionWellCache.clear();
 		this.#sectionMetaCache.clear();
+		this.sectionHighResSlices = new Map();
 		this.sectionLoadedPreset = null;
+	}
+
+	sectionBucketKey(
+		preset: WellSectionPreset,
+		qaqcCurve: string,
+		includeMdOnly: boolean = true
+	): string {
+		const pid = workbench.projectId ?? '';
+		const basis = this.poroSatBasis;
+		return `${pid}|${preset}|${basis}|${preset === 'qaqc' ? qaqcCurve.toUpperCase() : ''}|${includeMdOnly ? 'md' : 'tvd'}`;
+	}
+
+	async loadWellSectionHighResSlice(opts: {
+		preset: WellSectionPreset;
+		wellNames: string[];
+		perWellWindows: Record<string, [number, number]>;
+		axis: 'tvd' | 'md';
+		qaqcCurve?: string;
+		includeMdOnly?: boolean;
+		maxPointsPerWell?: number;
+	}): Promise<void> {
+		const pid = workbench.projectId;
+		if (!pid || opts.wellNames.length === 0) return;
+
+		const basis = this.poroSatBasis;
+		const qaqcCurve = (opts.qaqcCurve ?? workbench.sectionQaqcCurve ?? 'GR').toUpperCase();
+		const includeMdOnly = opts.includeMdOnly ?? true;
+		const bucketKey = this.sectionBucketKey(opts.preset, qaqcCurve, includeMdOnly);
+		const seq = ++this.#sectionLodReqSeq;
+
+		this.isRefiningSectionLod = true;
+		try {
+			const data = await postJson<WellSectionResult>(
+				`/quick_pp/workspace/projects/${encodeURIComponent(pid)}/well_section`,
+				{
+					well_names: opts.wellNames,
+					preset: opts.preset,
+					qaqc_curve: opts.preset === 'qaqc' ? qaqcCurve : undefined,
+					basis,
+					include_md_only: includeMdOnly,
+					include_markers: false,
+					per_well_windows: opts.perWellWindows,
+					window_axis: opts.axis,
+					max_points_per_well: opts.maxPointsPerWell ?? 2000
+				}
+			);
+			if (seq !== this.#sectionLodReqSeq) return;
+			const nextSlices = new Map(this.sectionHighResSlices);
+			for (const w of data?.wells ?? []) {
+				const win = opts.perWellWindows[w.well_name];
+				if (!win) continue;
+				nextSlices.set(w.well_name, {
+					bucketKey,
+					axis: opts.axis,
+					window: win,
+					well: w
+				});
+			}
+			this.sectionHighResSlices = nextSlices;
+		} catch (e: any) {
+			console.warn('High-res section slice warning:', e);
+		} finally {
+			if (seq === this.#sectionLodReqSeq) {
+				this.isRefiningSectionLod = false;
+			}
+		}
 	}
 
 	setSectionDisplayWells(wellNames: string[], persist: boolean = true) {
