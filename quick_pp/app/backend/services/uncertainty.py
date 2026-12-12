@@ -79,6 +79,12 @@ class LogUncertaintyInput(BaseModel):
     water_salinity: Optional[float] = Field(
         default=None, description="Optional water salinity (ppm) for baseline Rw"
     )
+    rw_rel_uncertainty: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        le=0.9,
+        description="Optional relative 1-sigma Rw uncertainty fraction (e.g. 0.10 for +/-10%)",
+    )
     seed: Optional[int] = Field(42, description="Random seed for LHS sampler")
     data: List[dict] = Field(
         ..., description="Well log records (DEPTH, NPHI, RHOB, RT, GR, etc.)"
@@ -167,6 +173,7 @@ async def run_log_uncertainty_endpoint(inputs: LogUncertaintyInput):
             carbonate_model=inputs.carbonate_model,
             carbonate_type=inputs.carbonate_type,
             water_salinity=inputs.water_salinity,
+            rw_rel_uncertainty=inputs.rw_rel_uncertainty,
             seed=inputs.seed,
             return_realizations=False,
         )

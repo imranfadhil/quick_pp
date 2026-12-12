@@ -149,6 +149,173 @@ export function fillMissingCurve(primary: number[] | undefined, fallback: number
 }
 
 /**
+ * Schlumberger Chart Gen-9 / Bateman & Konen (1977) + Arps temperature shift.
+ * Mirrors quick_pp.saturation.estimate_rw_temperature_salinity.
+ */
+export function rwFromSalinityGen9(tempC: number, salinityPpm: number): number {
+	const sal = Math.max(100, Number.isFinite(salinityPpm) ? salinityPpm : 35000);
+	const tempF = Math.max(((Number.isFinite(tempC) ? tempC : 25) * 9) / 5 + 32, 40);
+	const rw75 = 0.0123 + 3647.5 / Math.pow(sal, 0.955);
+	return (rw75 * (75 + 6.77)) / (tempF + 6.77);
+}
+
+/**
+ * Arps temperature shift for measured Rw from refTempC to targetTempC (degC).
+ */
+export function arpsShiftRw(rwRef: number, refTempC: number, targetTempC: number): number {
+	const tRefF = Math.max(((Number.isFinite(refTempC) ? refTempC : 25) * 9) / 5 + 32, 40);
+	const tTgtF = Math.max(((Number.isFinite(targetTempC) ? targetTempC : 25) * 9) / 5 + 32, 40);
+	return (rwRef * (tRefF + 6.77)) / (tTgtF + 6.77);
+}
+
+/**
+ * Exact inverse of rwFromSalinityGen9 (mirrors quick_pp.saturation.salinity_from_rw).
+ */
+export function salinityFromRwGen9(rw: number, tempC = 25): number {
+	if (!Number.isFinite(rw) || rw <= 0) return Number.NaN;
+	const tempF = Math.max(((Number.isFinite(tempC) ? tempC : 25) * 9) / 5 + 32, 40);
+	const rw75 = (rw * (tempF + 6.77)) / (75 + 6.77);
+	if (rw75 <= 0.0123) return 350000;
+	const sal = Math.pow(3647.5 / (rw75 - 0.0123), 1 / 0.955);
+	return Math.max(0, Math.min(350000, sal));
+}
+
+export interface FluidSystemRwInput {
+	name: string;
+	formation_water_salinity_ppm?: number | null;
+	rw_ref?: number | null;
+	rw_ref_temp_c?: number | null;
+	salinity_source?: string | null;
+}
+
+export interface TopPressureSystemInput {
+	name?: string | null;
+	depth: number;
+	pressure_system?: string | null;
+}
+
+/**
+ * Resolve the active pressure system name at depthM (meters) from formation tops
+ * (matching backend merge_asof backward lookup on depth).
+ */
+export function resolvePressureSystemAtDepth(
+	depthM: number,
+	tops: readonly TopPressureSystemInput[]
+): string | null {
+	if (!Number.isFinite(depthM) || !tops || tops.length === 0) return null;
+	let bestDepth = -Infinity;
+	let bestSystem: string | null = null;
+	for (const t of tops) {
+		const d = Number(t.depth);
+		if (!Number.isFinite(d) || d > depthM) continue;
+		if (d >= bestDepth) {
+			bestDepth = d;
+			const ps = String(t.pressure_system ?? '').trim();
+			bestSystem = ps || null;
+		}
+	}
+	return bestSystem;
+}
+
+/**
+ * Resolve effective salinity (ppm wt) and direct Rw_ref (if provided) for a given depth
+ * from project Fluid Systems, falling back to fallbackSalinity when untagged/blank.
+ */
+export function resolveFluidSystemWaterAtDepth(
+	depthM: number,
+	tops: readonly TopPressureSystemInput[],
+	fluidSystems: readonly FluidSystemRwInput[],
+	fallbackSalinity: number,
+	useFluidSystems = true
+): {
+	salinityPpm: number;
+	rwRef: number | null;
+	rwRefTempC: number;
+	systemName: string | null;
+	salinitySource: string | null;
+	fromFluidSystem: boolean;
+} {
+	const fallback = Math.max(100, Number.isFinite(fallbackSalinity) ? fallbackSalinity : 35000);
+	if (!useFluidSystems || !fluidSystems || fluidSystems.length === 0) {
+		return {
+			salinityPpm: fallback,
+			rwRef: null,
+			rwRefTempC: 25,
+			systemName: null,
+			salinitySource: null,
+			fromFluidSystem: false
+		};
+	}
+	const psName = resolvePressureSystemAtDepth(depthM, tops);
+	if (!psName) {
+		return {
+			salinityPpm: fallback,
+			rwRef: null,
+			rwRefTempC: 25,
+			systemName: null,
+			salinitySource: null,
+			fromFluidSystem: false
+		};
+	}
+	const psLower = psName.toLowerCase();
+	const fs = fluidSystems.find((f) => String(f.name ?? '').trim().toLowerCase() === psLower);
+	if (!fs) {
+		return {
+			salinityPpm: fallback,
+			rwRef: null,
+			rwRefTempC: 25,
+			systemName: psName,
+			salinitySource: null,
+			fromFluidSystem: false
+		};
+	}
+	const rwRef =
+		fs.rw_ref != null && Number.isFinite(Number(fs.rw_ref)) && Number(fs.rw_ref) > 0
+			? Number(fs.rw_ref)
+			: null;
+	const rwRefTempC =
+		fs.rw_ref_temp_c != null && Number.isFinite(Number(fs.rw_ref_temp_c))
+			? Number(fs.rw_ref_temp_c)
+			: 25;
+	const salRaw =
+		fs.formation_water_salinity_ppm != null &&
+		Number.isFinite(Number(fs.formation_water_salinity_ppm)) &&
+		Number(fs.formation_water_salinity_ppm) > 0
+			? Number(fs.formation_water_salinity_ppm)
+			: null;
+
+	if (rwRef !== null) {
+		const derivedSal = salRaw ?? salinityFromRwGen9(rwRef, rwRefTempC);
+		return {
+			salinityPpm: Math.max(100, Number.isFinite(derivedSal) ? derivedSal : fallback),
+			rwRef,
+			rwRefTempC,
+			systemName: fs.name,
+			salinitySource: fs.salinity_source ?? null,
+			fromFluidSystem: true
+		};
+	}
+	if (salRaw !== null) {
+		return {
+			salinityPpm: Math.max(100, salRaw),
+			rwRef: null,
+			rwRefTempC: 25,
+			systemName: fs.name,
+			salinitySource: fs.salinity_source ?? null,
+			fromFluidSystem: true
+		};
+	}
+	return {
+		salinityPpm: fallback,
+		rwRef: null,
+		rwRefTempC: 25,
+		systemName: fs.name,
+		salinitySource: fs.salinity_source ?? null,
+		fromFluidSystem: false
+	};
+}
+
+/**
  * Single frontend implementation of formation temperature and Rw at depth.
  * Mirrors quick_pp.saturation.formation_temperature_c / estimate_rw_at_depth
  * (backend endpoint: POST /saturation/rw_at_depth). Keep the two in sync.
@@ -158,24 +325,49 @@ export function estimateTempAndRw(
 	settings: Pick<
 		BqvRwSettings,
 		'measSystem' | 'surfaceTemp' | 'tempGradient' | 'waterSalinity'
-	>
+	>,
+	options?: {
+		overrideTempC?: number | null;
+		overrideSalinityPpm?: number | null;
+		overrideRwRef?: number | null;
+		overrideRwRefTempC?: number | null;
+	}
 ): { tempC: number; rw: number } {
 	const depth = Number.isFinite(depthM) ? depthM : 0;
 	const surface = Number.isFinite(settings.surfaceTemp) ? settings.surfaceTemp : 25;
 	const gradient = Number.isFinite(settings.tempGradient) ? settings.tempGradient : 30;
 	let tempC: number;
-	if (settings.measSystem === 'imperial') {
+	if (
+		options?.overrideTempC != null &&
+		Number.isFinite(options.overrideTempC)
+	) {
+		tempC = Math.max(2, Math.min(250, options.overrideTempC));
+	} else if (settings.measSystem === 'imperial') {
 		const tempF = surface + gradient * ((depth * 3.28084) / 1000);
-		tempC = ((tempF - 32) * 5) / 9;
+		tempC = Math.max(5, Math.min(250, ((tempF - 32) * 5) / 9));
 	} else {
-		tempC = surface + gradient * (depth / 1000);
+		tempC = Math.max(5, Math.min(250, surface + gradient * (depth / 1000)));
 	}
-	tempC = Math.max(5, Math.min(250, tempC));
+	if (
+		options?.overrideRwRef != null &&
+		Number.isFinite(options.overrideRwRef) &&
+		options.overrideRwRef > 0
+	) {
+		const refT =
+			options.overrideRwRefTempC != null && Number.isFinite(options.overrideRwRefTempC)
+				? options.overrideRwRefTempC
+				: 25;
+		return { tempC, rw: arpsShiftRw(options.overrideRwRef, refT, tempC) };
+	}
 	const salinity = Math.max(
 		100,
-		Number.isFinite(settings.waterSalinity) ? settings.waterSalinity : 35000
+		options?.overrideSalinityPpm != null && Number.isFinite(options.overrideSalinityPpm)
+			? options.overrideSalinityPpm
+			: Number.isFinite(settings.waterSalinity)
+				? settings.waterSalinity
+				: 35000
 	);
-	const rw = Math.pow(400000 / (salinity * ((tempC * 9) / 5 + 32)), 0.88);
+	const rw = rwFromSalinityGen9(tempC, salinity);
 	return { tempC, rw };
 }
 
@@ -185,8 +377,14 @@ export function estimateBqvReferenceRw(
 	tvdDepths: number[],
 	fallbackDepths: number[],
 	visibleIndices: number[],
-	referenceDepth: number
-): { rw: number; tempC: number } {
+	referenceDepth: number,
+	options?: {
+		tops?: readonly TopPressureSystemInput[];
+		fluidSystems?: readonly FluidSystemRwInput[];
+		useFluidSystems?: boolean;
+		tempCurve?: readonly number[];
+	}
+): { rw: number; tempC: number; systemName: string | null; salinityPpm: number } {
 	let closestIndex = -1;
 	let closestDistance = Infinity;
 	for (const index of visibleIndices) {
@@ -206,9 +404,36 @@ export function estimateBqvReferenceRw(
 				? tvdDepths[closestIndex]
 				: (fallbackDepths[closestIndex] ?? referenceDepth)
 			: referenceDepth;
-	const est = estimateTempAndRw(temperatureDepth, settings);
+	const mdAtRef =
+		closestIndex >= 0 && Number.isFinite(measuredDepths[closestIndex])
+			? measuredDepths[closestIndex]
+			: referenceDepth;
+	const overrideTempC =
+		closestIndex >= 0 &&
+		options?.tempCurve &&
+		Number.isFinite(options.tempCurve[closestIndex])
+			? options.tempCurve[closestIndex]
+			: null;
+	const water = resolveFluidSystemWaterAtDepth(
+		mdAtRef,
+		options?.tops ?? [],
+		options?.fluidSystems ?? [],
+		settings.waterSalinity,
+		options?.useFluidSystems ?? true
+	);
+	const est = estimateTempAndRw(temperatureDepth, settings, {
+		overrideTempC,
+		overrideSalinityPpm: water.salinityPpm,
+		overrideRwRef: water.rwRef,
+		overrideRwRefTempC: water.rwRefTempC
+	});
 	const rw = settings.rwMode === 'pickett' ? settings.rwPickett : est.rw;
-	return { rw, tempC: est.tempC };
+	return {
+		rw,
+		tempC: est.tempC,
+		systemName: water.fromFluidSystem ? water.systemName : null,
+		salinityPpm: water.salinityPpm
+	};
 }
 
 export function fitBqvCrossplotLine(

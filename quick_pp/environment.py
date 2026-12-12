@@ -56,10 +56,10 @@ def arps_resistivity(r1, t1_c, t2_c):
 
 
 def rw_from_salinity(temp_c, salinity_ppm):
-    """Brine resistivity (ohm.m) from temperature and NaCl salinity (Bateman-Konen)."""
-    sal = np.maximum(np.asarray(salinity_ppm, dtype=float), 100.0)
-    temp_f = np.asarray(c_to_f(temp_c), dtype=float)
-    return (400000.0 / (sal * np.maximum(temp_f, 40.0))) ** 0.88
+    """Brine resistivity (ohm.m) from temperature and NaCl-equivalent salinity (Bateman-Konen Gen-9 + Arps)."""
+    from quick_pp.saturation import estimate_rw_temperature_salinity
+
+    return estimate_rw_temperature_salinity(temp_c, salinity_ppm)
 
 
 def rmf_from_rm(rm):

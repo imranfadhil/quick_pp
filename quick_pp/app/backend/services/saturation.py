@@ -24,6 +24,7 @@ from quick_pp.saturation import (
     estimate_rw_temperature_salinity,
     estimate_temperature_gradient,
     optimize_fwl,
+    water_chemistry_to_nacl_equivalent,
     waxman_smits_saturation,
 )
 
@@ -300,6 +301,48 @@ async def estimate_rw_from_sp_endpoint(inputs: RwFromSPInput) -> Dict[str, Any]:
     except Exception as e:
         raise HTTPException(
             status_code=400, detail=f"Error processing request: {e}"
+        ) from e
+
+
+class WaterChemistryInput(BaseModel):
+    ions: Dict[str, Optional[float]] = Field(
+        ...,
+        description="Ion concentrations keyed by symbol (Na, K, Ca, Mg, Cl, SO4, HCO3, CO3, Ba, Sr, Fe, Br)",
+    )
+    unit: str = Field(
+        "mg_l",
+        description="Input concentration unit: 'mg_l' (mg/L) or 'ppm_wt' (mg/kg)",
+    )
+    temp_c: float = Field(
+        25.0,
+        description="Reference temperature (degC) for derived Rw",
+    )
+
+
+@router.post(
+    "/water_chemistry",
+    summary="Convert water-analysis ion concentrations to NaCl-equivalent salinity and Rw",
+    description=(
+        "Converts produced-water or MDT water-analysis ion concentrations into "
+        "NaCl-equivalent salinity (ppm wt) using Schlumberger Chart Gen-6 / Desai & Moore (1969) / "
+        "Dunlap & Hawthorne (1951) concentration-dependent multipliers with mg/L -> ppm wt "
+        "brine-density conversion and API RP 45 ionic charge-balance QC."
+    ),
+    operation_id="convert_water_chemistry_to_nacl_equivalent",
+)
+async def convert_water_chemistry_endpoint(
+    inputs: WaterChemistryInput,
+) -> Dict[str, Any]:
+    try:
+        clean_ions = {k: v for k, v in (inputs.ions or {}).items() if v is not None}
+        return water_chemistry_to_nacl_equivalent(
+            clean_ions, unit=inputs.unit, temp_c=inputs.temp_c
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=400, detail=f"Error converting water chemistry: {e}"
         ) from e
 
 

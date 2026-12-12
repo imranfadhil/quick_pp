@@ -2,12 +2,15 @@
 	import { untrack } from 'svelte';
 	import {
 		calculateSurveyTvd,
+		convertWaterChemistry,
 		getFluidSystems,
 		postJson,
 		saveAncillaryItems,
 		saveFluidSystems,
-		type FluidSystem
+		type FluidSystem,
+		type WaterChemistryResponse
 	} from '$lib/api/client';
+	import { arpsShiftRw, rwFromSalinityGen9 } from '$lib/utils/saturation';
 	import CompactDataGrid, {
 		type GridCellMeta,
 		type GridColumn
@@ -344,25 +347,110 @@
 	let newFluidGor = $state<number | null>(null);
 	let newFluidGasSg = $state<number | null>(null);
 
+	// Water Chemistry -> NaCl-eq (Schlumberger Gen-6 / Dunlap) calculator state
+	let waterChemOpen = $state(false);
+	let waterChemUnit = $state<'mg_l' | 'ppm_wt'>('mg_l');
+	let waterChemTarget = $state('');
+	let waterChemIons = $state<Record<string, number | null>>({
+		Na: null,
+		K: null,
+		Ca: null,
+		Mg: null,
+		Cl: null,
+		SO4: null,
+		HCO3: null,
+		CO3: null
+	});
+	let waterChemBusy = $state(false);
+	let waterChemError = $state<string | null>(null);
+	let waterChemResult = $state<WaterChemistryResponse | null>(null);
+
+	async function runWaterChemCalc() {
+		waterChemBusy = true;
+		waterChemError = null;
+		try {
+			const ions: Record<string, number> = {};
+			for (const [k, v] of Object.entries(waterChemIons)) {
+				if (v != null && Number.isFinite(Number(v)) && Number(v) > 0) {
+					ions[k] = Number(v);
+				}
+			}
+			waterChemResult = await convertWaterChemistry(ions, waterChemUnit, FLUID_REF_TEMP_C);
+		} catch (e: any) {
+			waterChemResult = null;
+			waterChemError = e?.message || 'Water chemistry conversion failed';
+		} finally {
+			waterChemBusy = false;
+		}
+	}
+
+	async function applyWaterChemToSystem() {
+		if (!waterChemResult || !workbench.projectId) return;
+		const target = (waterChemTarget || fluidSystems[0]?.name || '').trim();
+		if (!target) {
+			waterChemError = 'Select or enter a pressure system name first.';
+			return;
+		}
+		const idx = fluidSystems.findIndex((f) => f.name.toLowerCase() === target.toLowerCase());
+		if (idx >= 0) {
+			const cur = fluidSystems[idx];
+			fluidSystems[idx] = withFluidDerived(
+				{
+					...cur,
+					formation_water_salinity_ppm: Math.round(waterChemResult.nacl_eq_ppm_wt),
+					rw_ref: waterChemResult.rw_25c,
+					rw_ref_temp_c: FLUID_REF_TEMP_C,
+					salinity_source: 'water_chemistry'
+				},
+				cur.id
+			);
+		} else {
+			fluidSystems = [
+				...fluidSystems,
+				withFluidDerived(
+					{
+						name: target,
+						formation_water_salinity_ppm: Math.round(waterChemResult.nacl_eq_ppm_wt),
+						rw_ref: waterChemResult.rw_25c,
+						rw_ref_temp_c: FLUID_REF_TEMP_C,
+						salinity_source: 'water_chemistry',
+						oil_api: null,
+						gor_scf_stb: null,
+						gas_sg: null
+					},
+					`fs-${Date.now()}`
+				)
+			];
+		}
+		await saveFluidSystemsTab();
+		statusMsg = `Applied ${Math.round(waterChemResult.nacl_eq_ppm_wt).toLocaleString()} ppm NaCl-eq to "${target}".`;
+	}
+
 	function withFluidDerived(r: FluidSystem, id?: string): FluidRow {
 		const sal = optNum(r.formation_water_salinity_ppm);
+		const rwRef = optNum(r.rw_ref);
+		const rwRefT = optNum(r.rw_ref_temp_c);
+		const srcRaw = String(r.salinity_source ?? '').trim();
 		const api = optNum(r.oil_api);
+		let rw25: number | null = null;
+		if (rwRef != null && rwRef > 0) {
+			rw25 = Number(arpsShiftRw(rwRef, rwRefT ?? FLUID_REF_TEMP_C, FLUID_REF_TEMP_C).toFixed(4));
+		} else if (sal != null && sal > 0) {
+			rw25 = Number(rwFromSalinityGen9(FLUID_REF_TEMP_C, sal).toFixed(4));
+		}
 		return {
 			id: id ?? `fs-${r.name}`,
 			name: String(r.name ?? '').trim(),
 			formation_water_salinity_ppm: sal,
+			rw_ref: rwRef,
+			rw_ref_temp_c: rwRef != null ? (rwRefT ?? FLUID_REF_TEMP_C) : rwRefT,
+			salinity_source: srcRaw || null,
 			oil_api: api,
 			gor_scf_stb: optNum(r.gor_scf_stb),
 			gas_sg: optNum(r.gas_sg),
-			// Derived (read-only). Same Rw(T, salinity) relation as the backend saturation
-			// engine (estimate_rw_temperature_salinity), shown at a reference temperature;
-			// reservoir-temperature Rw is resolved per depth by the calculations.
-			rw_25c:
-				sal != null && sal > 0
-					? Number(
-							Math.pow(400000 / (sal * ((FLUID_REF_TEMP_C * 9) / 5 + 32)), 0.88).toFixed(4)
-						)
-					: null,
+			// Derived (read-only). Uses direct Rw_ref (Arps-shifted) or Bateman-Konen Gen-9 + Arps
+			// at 25 degC; reservoir-temperature Rw is resolved per depth by the calculations.
+			rw_25c: rw25,
 			oil_sg: api != null && api > -131 ? Number((141.5 / (131.5 + api)).toFixed(4)) : null
 		};
 	}
@@ -373,6 +461,7 @@
 		try {
 			const rows = await getFluidSystems(pid);
 			fluidSystems = rows.map((r) => withFluidDerived(r));
+			projectData.setFluidSystems(rows, pid);
 			fluidsLoadedFor = pid;
 		} catch (e: any) {
 			statusMsg = e?.message || 'Failed to load fluid systems';
@@ -411,16 +500,18 @@
 			if (row.name) dedup.set(row.name.toLowerCase(), row);
 		}
 		fluidSystems = [...dedup.values()].sort((a, b) => a.name.localeCompare(b.name));
-		await saveFluidSystems(
-			workbench.projectId,
-			fluidSystems.map((f) => ({
-				name: f.name,
-				formation_water_salinity_ppm: f.formation_water_salinity_ppm,
-				oil_api: f.oil_api,
-				gor_scf_stb: f.gor_scf_stb,
-				gas_sg: f.gas_sg
-			}))
-		);
+		const payload: FluidSystem[] = fluidSystems.map((f) => ({
+			name: f.name,
+			formation_water_salinity_ppm: f.formation_water_salinity_ppm,
+			rw_ref: f.rw_ref ?? null,
+			rw_ref_temp_c: f.rw_ref_temp_c ?? null,
+			salinity_source: f.salinity_source ?? null,
+			oil_api: f.oil_api,
+			gor_scf_stb: f.gor_scf_stb,
+			gas_sg: f.gas_sg
+		}));
+		await saveFluidSystems(workbench.projectId, payload);
+		projectData.setFluidSystems(payload, workbench.projectId);
 	}
 
 	// Bulk assign state for Formation Tops (Block / Compartment & Pressure System)
@@ -771,6 +862,9 @@
 			decimals: 0,
 			editable: true
 		},
+		{ key: 'rw_ref', label: 'Rw Ref', unit: 'Ωm', numeric: true, decimals: 4, editable: true },
+		{ key: 'rw_ref_temp_c', label: 'Ref T', unit: '°C', numeric: true, decimals: 1, editable: true },
+		{ key: 'salinity_source', label: 'Source', editable: true },
 		{ key: 'oil_api', label: 'Oil API', unit: '°API', numeric: true, decimals: 1, editable: true },
 		{ key: 'gor_scf_stb', label: 'GOR', unit: 'scf/stb', numeric: true, decimals: 0, editable: true },
 		{ key: 'gas_sg', label: 'Gas SG', unit: 'air=1', numeric: true, decimals: 3, editable: true },
@@ -1439,6 +1533,9 @@
 						name: cur.name,
 						formation_water_salinity_ppm:
 							vals.formation_water_salinity_ppm ?? cur.formation_water_salinity_ppm,
+						rw_ref: cur.rw_ref ?? null,
+						rw_ref_temp_c: cur.rw_ref_temp_c ?? null,
+						salinity_source: cur.salinity_source ?? null,
 						oil_api: vals.oil_api ?? cur.oil_api,
 						gor_scf_stb: vals.gor_scf_stb ?? cur.gor_scf_stb,
 						gas_sg: vals.gas_sg ?? cur.gas_sg
@@ -1875,6 +1972,9 @@
 							formation_water_salinity_ppm: optNum(
 								r.formation_water_salinity_ppm ?? r.salinity ?? r.water_salinity
 							),
+							rw_ref: optNum(r.rw_ref ?? r.rw),
+							rw_ref_temp_c: optNum(r.rw_ref_temp_c ?? r.rw_temp_c ?? r.ref_temp_c),
+							salinity_source: String(r.salinity_source ?? r.source ?? '').trim() || null,
 							oil_api: optNum(r.oil_api ?? r.api),
 							gor_scf_stb: optNum(r.gor_scf_stb ?? r.gor),
 							gas_sg: optNum(r.gas_sg ?? r.gas_gravity)
@@ -4243,11 +4343,109 @@
 				<div
 					class="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[9.5px] text-[var(--text-muted)]"
 				>
-					Project-level, shared by all wells. Fill only what applies: salinity for water,
-					API/GOR for an oil leg, Gas SG for a gas leg. Contacts decide which phase applies at
-					each depth. Blank fields fall back to the module settings. Used by: Sw (Rw from
-					salinity), environmental corrections (formation salinity), dynamic HC correction
-					(fluid densities), and FPT QC (expected vs fitted gradients).
+					<div class="flex items-center justify-between gap-2">
+						<span>
+							Project-level, shared by all wells. Provide NaCl-eq salinity (ppm wt) or measured
+							<span class="mono-num">Rw Ref @ T</span> (takes precedence via Arps). Source tags:
+							<span class="mono-num">water_sample</span>, <span class="mono-num">water_chemistry</span>,
+							<span class="mono-num">pickett</span>, <span class="mono-num">sp</span>,
+							<span class="mono-num">regional_analog</span>.
+						</span>
+						<button
+							type="button"
+							onclick={() => {
+								waterChemOpen = !waterChemOpen;
+								if (waterChemOpen && !waterChemTarget && fluidSystems.length > 0) {
+									waterChemTarget = fluidSystems[0].name;
+								}
+							}}
+							class="shrink-0 rounded-2xs border border-sky-300 bg-sky-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-sky-800 hover:bg-sky-100"
+						>
+							{waterChemOpen ? 'Hide Water Chem ▲' : 'Water Chem → NaCl-eq ▼'}
+						</button>
+					</div>
+					{#if waterChemOpen}
+						<div class="mt-1.5 space-y-1.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-2 text-[10px]">
+							<div class="flex flex-wrap items-center justify-between gap-1.5">
+								<span class="font-semibold text-[var(--text-primary)]">
+									Dunlap / Schlumberger Gen-6 Ion → NaCl Equivalent
+								</span>
+								<div class="flex items-center gap-1.5">
+									<select
+										bind:value={waterChemUnit}
+										class="h-5 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[10px] text-[var(--text-primary)]"
+									>
+										<option value="mg_l">mg/L (lab)</option>
+										<option value="ppm_wt">ppm wt (mg/kg)</option>
+									</select>
+									<input
+										type="text"
+										list="fluid-system-names"
+										bind:value={waterChemTarget}
+										placeholder="Target system..."
+										class="h-5 w-28 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[10px] text-[var(--text-primary)]"
+									/>
+									<datalist id="fluid-system-names">
+										{#each pressureSystemOptions as opt}
+											<option value={opt}></option>
+										{/each}
+									</datalist>
+								</div>
+							</div>
+							<div class="grid grid-cols-4 gap-1">
+								{#each ['Na', 'K', 'Ca', 'Mg', 'Cl', 'SO4', 'HCO3', 'CO3'] as ion}
+									<label class="flex flex-col gap-0.5 text-[9px] text-[var(--text-secondary)]">
+										<span class="font-mono font-semibold">{ion}</span>
+										<input
+											type="number"
+											min="0"
+											step="10"
+											bind:value={waterChemIons[ion]}
+											placeholder="0"
+											class="mono-num h-5 rounded-2xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[10px] text-[var(--text-primary)]"
+										/>
+									</label>
+								{/each}
+							</div>
+							<div class="flex items-center justify-between gap-1.5">
+								<button
+									type="button"
+									disabled={waterChemBusy}
+									onclick={runWaterChemCalc}
+									class="rounded-2xs bg-sky-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50"
+								>
+									{waterChemBusy ? 'Converting…' : 'Convert to NaCl-eq'}
+								</button>
+								{#if waterChemResult}
+									<button
+										type="button"
+										onclick={applyWaterChemToSystem}
+										class="rounded-2xs bg-emerald-600 px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-emerald-700"
+									>
+										Apply to "{waterChemTarget || fluidSystems[0]?.name || 'System'}"
+									</button>
+								{/if}
+							</div>
+							{#if waterChemError}
+								<p class="text-[9.5px] text-red-600">{waterChemError}</p>
+							{/if}
+							{#if waterChemResult}
+								<div class="rounded-2xs border border-sky-200 bg-sky-50/70 px-1.5 py-1 text-[9.5px] text-sky-950">
+									<div>
+										NaCl-eq: <strong class="mono-num">{Math.round(waterChemResult.nacl_eq_ppm_wt).toLocaleString()} ppm wt</strong>
+										· Rw@25°C: <strong class="mono-num">{waterChemResult.rw_25c.toFixed(4)} Ω·m</strong>
+										· ρw: <strong class="mono-num">{waterChemResult.brine_density_gcc.toFixed(4)} g/cc</strong>
+										{#if waterChemResult.charge_balance_error_pct != null}
+											· CBE: <strong class="mono-num">{waterChemResult.charge_balance_error_pct > 0 ? '+' : ''}{waterChemResult.charge_balance_error_pct}%</strong>
+										{/if}
+									</div>
+									{#each waterChemResult.warnings as w}
+										<div class="mt-0.5 text-amber-800">⚠ {w}</div>
+									{/each}
+								</div>
+							{/if}
+						</div>
+					{/if}
 				</div>
 				<div class="min-h-0 flex-1">
 					<CompactDataGrid

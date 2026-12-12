@@ -1,4 +1,4 @@
-import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, getJson, patchJson, postJson, updateProjectBasis } from '$lib/api/client';
+import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, getFluidSystems, getJson, patchJson, postJson, updateProjectBasis, type FluidSystem } from '$lib/api/client';
 import { normalizeSatBasis, satBasisCurves, type SatBasis } from '$lib/utils/satBasis';
 import type { ProjectSummaryResponse, WellSummaryItem } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
@@ -1443,6 +1443,38 @@ class ProjectDataState {
 	);
 	allBlocks = $derived<string[]>(this.topMetadata.blocks);
 	allPressureSystems = $derived<string[]>(this.topMetadata.pressureSystems);
+	/** Project-level Fluids (salinity, Rw_ref, oil API, GOR, gas SG) keyed by pressure system. */
+	fluidSystems = $state<FluidSystem[]>([]);
+	fluidSystemsProjectId = $state<string | null>(null);
+
+	async loadFluidSystems(projectId?: string | number | null, force = false): Promise<FluidSystem[]> {
+		const pid = projectId ?? workbench.projectId;
+		if (!pid) {
+			this.fluidSystems = [];
+			this.fluidSystemsProjectId = null;
+			return [];
+		}
+		const pidStr = String(pid);
+		if (!force && this.fluidSystemsProjectId === pidStr) {
+			return this.fluidSystems;
+		}
+		try {
+			const rows = await getFluidSystems(pidStr);
+			if (String(workbench.projectId ?? pidStr) === pidStr) {
+				this.fluidSystems = rows;
+				this.fluidSystemsProjectId = pidStr;
+			}
+			return rows;
+		} catch {
+			return this.fluidSystems;
+		}
+	}
+
+	setFluidSystems(rows: FluidSystem[], projectId?: string | number | null) {
+		const pid = projectId ?? workbench.projectId;
+		this.fluidSystems = rows.map((r) => ({ ...r }));
+		this.fluidSystemsProjectId = pid ? String(pid) : null;
+	}
 	topsCompartmentGroups = $derived<TopsDerivedCompartmentGroup[]>(
 		deriveCompartmentGroupsFromTops(this.wells, {
 			mode: 'block_system',
@@ -5929,6 +5961,7 @@ class ProjectDataState {
 					description: data.description ?? undefined
 				});
 			}
+			void this.loadFluidSystems(pid, true);
 		} catch {
 			// Ignore background summary refresh error
 		}
@@ -5940,6 +5973,8 @@ class ProjectDataState {
 		const projectChanged = workbench.projectId !== pidStr;
 		workbench.projectId = pidStr;
 		if (projectChanged) {
+			this.fluidSystems = [];
+			this.fluidSystemsProjectId = null;
 			this.inventorySelectedZone = '';
 			this.pendingMultiWellModules = {};
 			this.resetProjectParamState();
@@ -5973,6 +6008,7 @@ class ProjectDataState {
 			if (error || !data) {
 				throw new Error(String((error as any)?.detail ?? 'Failed to load project summary'));
 			}
+			void this.loadFluidSystems(pidStr, true);
 			const sortedAvailableWells = [...(data.wells || [])].sort((a, b) =>
 				(a.name || '').localeCompare(b.name || '', undefined, { numeric: true, sensitivity: 'base' })
 			);

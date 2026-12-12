@@ -1,6 +1,11 @@
 import type { SaturationModelParams } from '$lib/state/workbench.svelte';
 import type { DepthUnit } from '$lib/utils/depthUnits';
-import { estimateTempAndRw } from './saturation.ts';
+import {
+	estimateTempAndRw,
+	resolveFluidSystemWaterAtDepth,
+	type FluidSystemRwInput,
+	type TopPressureSystemInput
+} from './saturation.ts';
 import { classifySampleFlag, type ResolvedSampleFlags } from './crossplotFlags.ts';
 
 export interface WaterLegFlaggedPoints {
@@ -63,18 +68,48 @@ export function resolveDepthToMeters(
 	return val;
 }
 
+export interface FluidWaterLegContext {
+	tops?: readonly TopPressureSystemInput[];
+	fluidSystems?: readonly FluidSystemRwInput[];
+	useFluidSystems?: boolean;
+	tempCurve?: readonly number[];
+}
+
 /**
- * Computes formation water resistivity Rw at depth from geothermal gradient & salinity,
- * or returns pickett line override.
+ * Computes formation water resistivity Rw at depth from geothermal gradient & salinity
+ * (respecting Project Fluid Systems when provided), or returns pickett line override.
  */
 export function getRwAtDepth(
 	depthM: number,
-	sp: SaturationModelParams
+	sp: SaturationModelParams,
+	fluidContext?: FluidWaterLegContext,
+	sampleIdx?: number
 ): number {
 	if (sp.rwMode === 'pickett' && Number.isFinite(sp.rwPickett) && sp.rwPickett > 0) {
 		return sp.rwPickett;
 	}
-	return estimateTempAndRw(depthM, sp).rw;
+	const overrideTempC =
+		sampleIdx != null &&
+		fluidContext?.tempCurve &&
+		Number.isFinite(fluidContext.tempCurve[sampleIdx])
+			? fluidContext.tempCurve[sampleIdx]
+			: null;
+	if (fluidContext && (fluidContext.useFluidSystems ?? sp.useFluidSystems ?? true)) {
+		const water = resolveFluidSystemWaterAtDepth(
+			depthM,
+			fluidContext.tops ?? [],
+			fluidContext.fluidSystems ?? [],
+			sp.waterSalinity,
+			true
+		);
+		return estimateTempAndRw(depthM, sp, {
+			overrideTempC,
+			overrideSalinityPpm: water.salinityPpm,
+			overrideRwRef: water.rwRef,
+			overrideRwRefTempC: water.rwRefTempC
+		}).rw;
+	}
+	return estimateTempAndRw(depthM, sp, { overrideTempC }).rw;
 }
 
 export interface DualWaterCalibrationCurves {
@@ -99,7 +134,8 @@ export function calculateWaterLegCalibration(
 	sp: SaturationModelParams,
 	resolveZoneAtDepth?: (d: number) => string,
 	flags?: ResolvedSampleFlags,
-	dualWaterCurves?: DualWaterCalibrationCurves
+	dualWaterCurves?: DualWaterCalibrationCurves,
+	fluidContext?: FluidWaterLegContext
 ): WaterLegCalibrationResult {
 	const emptyFlagged = (): WaterLegFlaggedPoints => ({
 		xs: [],
@@ -187,7 +223,7 @@ export function calculateWaterLegCalibration(
 		const rw =
 			Number.isFinite(rwCurve[idx]) && rwCurve[idx] > 0
 				? rwCurve[idx]
-				: getRwAtDepth(d, sp);
+				: getRwAtDepth(d, sp, fluidContext, idx);
 		if (!Number.isFinite(rw) || rw <= 0) continue;
 
 		let mVal: number | null = null;

@@ -420,7 +420,9 @@ def run_log_uncertainty(
     carbonate_model: str = "double",
     carbonate_type: str = "limestone",
     temp_grad: Optional[Union[np.ndarray, float]] = None,
-    water_salinity: Optional[float] = None,
+    water_salinity: Optional[Union[np.ndarray, float]] = None,
+    rw_baseline: Optional[np.ndarray] = None,
+    rw_rel_uncertainty: Optional[Union[np.ndarray, float]] = None,
     seed: Optional[int] = 42,
     return_realizations: bool = False,
 ) -> Union[pd.DataFrame, Tuple[pd.DataFrame, Dict[str, np.ndarray]]]:
@@ -548,6 +550,35 @@ def run_log_uncertainty(
     model_key = model.lower().strip()
     sat_key = saturation_method.lower().strip()
 
+    # Precompute baseline per-row Rw profile when rw_baseline or water_salinity is supplied
+    use_rw_profile_base = (rw_baseline is not None or water_salinity is not None) and (
+        param_bounds is None or "rw" not in param_bounds
+    )
+    rw_base_arr: Optional[np.ndarray] = None
+    rw_rel_unc_arr: Optional[np.ndarray] = None
+    if use_rw_profile_base:
+        if rw_baseline is not None:
+            rw_base_arr = np.broadcast_to(
+                np.asarray(rw_baseline, dtype=float), (n_rows,)
+            ).copy()
+        else:
+            sal_in = np.asarray(water_salinity, dtype=float)
+            rw_base_arr = np.broadcast_to(
+                np.asarray(
+                    estimate_rw_temperature_salinity(temp_arr, sal_in), dtype=float
+                ),
+                (n_rows,),
+            ).copy()
+        if rw_rel_uncertainty is not None:
+            rw_rel_unc_arr = np.broadcast_to(
+                np.clip(np.asarray(rw_rel_uncertainty, dtype=float), 0.0, 0.9),
+                (n_rows,),
+            ).copy()
+
+    rw_spec_default = DEFAULT_LOG_PARAM_BOUNDS["rw"]
+    rw_mean_default = float(rw_spec_default[2])
+    rw_std_default = float(rw_spec_default[3]) if len(rw_spec_default) >= 4 else 0.02
+
     for i in range(n_samples):
         row_p = lhs_df.iloc[i]
         a_i = float(row_p["a"])
@@ -557,17 +588,22 @@ def run_log_uncertainty(
         rho_ma_i = float(row_p["rho_ma"])
         rho_sh_i = float(row_p["rho_sh"])
 
-        if water_salinity is not None and (
-            param_bounds is None or "rw" not in param_bounds
-        ):
-            rw_base = estimate_rw_temperature_salinity(temp_arr, water_salinity)
+        if rw_base_arr is not None:
             if "rw_scale" in lhs_df.columns:
                 rw_scale_i = float(row_p["rw_scale"])
-                rw_profile = np.clip(rw_base * rw_scale_i, 1e-4, 5.0)
+                rw_profile = np.clip(rw_base_arr * rw_scale_i, 1e-4, 5.0)
+            elif rw_rel_unc_arr is not None:
+                # Standardized zero-mean LHS draw scaled by each row's provenance-based
+                # relative Rw uncertainty (e.g. +/-5% water sample, +/-15% SP, +/-25% analog).
+                z_rw = (rw_i - rw_mean_default) / max(rw_std_default, 1e-6)
+                rw_profile = np.clip(
+                    rw_base_arr * np.maximum(1.0 + z_rw * rw_rel_unc_arr, 0.1),
+                    1e-4,
+                    5.0,
+                )
             else:
                 # Perturb around salinity-derived Rw using the relative LHS factor
-                rw_mean_default = DEFAULT_LOG_PARAM_BOUNDS["rw"][2]
-                rw_profile = np.clip(rw_base * (rw_i / rw_mean_default), 1e-4, 5.0)
+                rw_profile = np.clip(rw_base_arr * (rw_i / rw_mean_default), 1e-4, 5.0)
         else:
             rw_profile = np.full(n_rows, rw_i, dtype=float)
 
@@ -817,7 +853,9 @@ def calc_stochastic_reservoir_summary(
     area_bound: Optional[Tuple[float, ...]] = (500.0, 2500.0, 1500.0, 400.0),
     volume_factor_bound: Optional[Tuple[float, ...]] = (1.1, 1.4),
     sat_basis: str = "total",
-    water_salinity: Optional[float] = None,
+    water_salinity: Optional[Union[np.ndarray, float]] = None,
+    rw_baseline: Optional[np.ndarray] = None,
+    rw_rel_uncertainty: Optional[Union[np.ndarray, float]] = None,
     temp_grad: Optional[Union[np.ndarray, float]] = None,
     seed: Optional[int] = 42,
 ) -> Dict[str, Any]:
@@ -869,6 +907,8 @@ def calc_stochastic_reservoir_summary(
         param_bounds=param_bounds,
         temp_grad=temp_grad,
         water_salinity=water_salinity,
+        rw_baseline=rw_baseline,
+        rw_rel_uncertainty=rw_rel_uncertainty,
         seed=seed,
         return_realizations=True,
     )

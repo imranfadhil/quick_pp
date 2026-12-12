@@ -1496,6 +1496,7 @@
 					nphi_matrix_to: ep.nphiMatrixTo === 'none' ? null : ep.nphiMatrixTo,
 					skip_curves: ep.skipCurves.length > 0 ? ep.skipCurves : null,
 					formation_salinity_ppm: ep.formationSalinityPpm,
+					use_fluid_systems: ep.useFluidSystems ?? true,
 					washout_thold: ep.washoutThold,
 					min_depth: workbench.depthFilter?.min ?? null,
 					max_depth: workbench.depthFilter?.max ?? null,
@@ -4731,16 +4732,28 @@
 					onrun={() => runEnvCorrections(false)}
 				/>
 				<NumericScrubber
-					label="Formation Water Sal."
+					label={ep.useFluidSystems ? 'Fallback Form. Sal.' : 'Formation Water Sal.'}
 					bind:value={ep.formationSalinityPpm}
 					unit="ppm"
-					min={500}
-					max={300000}
+					min={100}
+					max={315000}
 					step={5000}
 					decimals={0}
 					onrun={() => runEnvCorrections(false)}
 				/>
 			</div>
+			<label
+				class="mt-1 flex cursor-pointer items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-primary)]"
+				title="Use project Fluids salinity per pressure system for neutron formation-salinity and Rw; the input above acts as fallback"
+			>
+				<input
+					type="checkbox"
+					bind:checked={ep.useFluidSystems}
+					onchange={() => runEnvCorrections(false)}
+					class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+				/>
+				<span>Use Project Fluid Systems (per pressure system)</span>
+			</label>
 			{#if !(wellData.holeSections.length > 0 && ep.useHoleSections)}
 				<div class="mt-0.5 flex items-center justify-between gap-2">
 					<label

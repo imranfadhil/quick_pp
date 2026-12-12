@@ -2118,6 +2118,9 @@ def build_handover_archive_bytes(
                 columns={
                     "name": "PRESSURE_SYSTEM",
                     "formation_water_salinity_ppm": "WATER_SALINITY_PPM",
+                    "rw_ref": "RW_REF",
+                    "rw_ref_temp_c": "RW_REF_TEMP_C",
+                    "salinity_source": "SALINITY_SOURCE",
                     "oil_api": "OIL_API",
                     "gor_scf_stb": "GOR_SCF_STB",
                     "gas_sg": "GAS_SG",
@@ -3636,6 +3639,9 @@ def import_handover_archive(
                 fs_col_map = {
                     "PRESSURE_SYSTEM": "name",
                     "WATER_SALINITY_PPM": "formation_water_salinity_ppm",
+                    "RW_REF": "rw_ref",
+                    "RW_REF_TEMP_C": "rw_ref_temp_c",
+                    "SALINITY_SOURCE": "salinity_source",
                     "OIL_API": "oil_api",
                     "GOR_SCF_STB": "gor_scf_stb",
                     "GAS_SG": "gas_sg",

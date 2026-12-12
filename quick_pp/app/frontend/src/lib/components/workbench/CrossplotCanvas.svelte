@@ -148,11 +148,13 @@
 	} from '$lib/utils/poreThroat';
 	import {
 		estimateBqvReferenceRw,
+		estimateTempAndRw,
 		fillMissingCurve,
 		fitBqvCrossplot,
 		fitBqvCrossplotLine,
 		fitBqvCrossplotWithFixedIntercept,
-		resolveBqvCalibrationIndices
+		resolveBqvCalibrationIndices,
+		resolveFluidSystemWaterAtDepth
 	} from '$lib/utils/saturation';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { depthFromMeters } from '$lib/utils/depthUnits';
@@ -661,13 +663,23 @@
 		const referenceDepth = params.bqvReferenceDepth ?? defaultReferenceDepth;
 		const tvd = wellData.curves['TVDSS'] ?? wellData.curves['TVD'] ?? dept;
 		const fallbackTvd = wellData.curves['DEPTH'] ?? dept;
+		const tempCurveForBqv =
+			(workbench.envCorrParams.useEnvCorrected ? wellData.curves['ENV_TEMP_C'] : undefined) ??
+			wellData.curves['TEMP_C'] ??
+			wellData.curves['TEMP'];
 		const referenceRw = estimateBqvReferenceRw(
 			params,
 			dept,
 			tvd,
 			fallbackTvd,
 			visibleIndices,
-			referenceDepth
+			referenceDepth,
+			{
+				tops: wellData.tops,
+				fluidSystems: projectData.fluidSystems,
+				useFluidSystems: params.useFluidSystems ?? true,
+				tempCurve: tempCurveForBqv
+			}
 		);
 		const anchoredAutoFit = fitBqvCrossplotWithFixedIntercept(
 			selectedFit.points,
@@ -5719,26 +5731,31 @@
 			};
 
 			const sp = workbench.saturationParams;
-			const getRwAtDepth = (depthM: number) => {
+			const tempCurveForSat =
+				(workbench.envCorrParams.useEnvCorrected ? wellData.curves['ENV_TEMP_C'] : undefined) ??
+				wellData.curves['TEMP_C'] ??
+				wellData.curves['TEMP'];
+			const getRwAtDepth = (depthM: number, sampleIdx?: number) => {
 				if (sp.rwMode === 'pickett' && Number.isFinite(sp.rwPickett) && sp.rwPickett > 0) {
 					return sp.rwPickett;
 				}
-				const sTemp = Number.isFinite(sp.surfaceTemp) ? sp.surfaceTemp : 25.0;
-				const tGrad = Number.isFinite(sp.tempGradient) ? sp.tempGradient : 30.0;
-				let tempC: number;
-				if (sp.measSystem === 'imperial') {
-					const tvdKft = (depthM * 3.28084) / 1000.0;
-					const tempF = sTemp + tGrad * tvdKft;
-					tempC = Math.max(5, Math.min(250, ((tempF - 32.0) * 5.0) / 9.0));
-				} else {
-					tempC = Math.max(5, Math.min(250, sTemp + tGrad * (depthM / 1000.0)));
-				}
-				const tempF = (tempC * 9.0) / 5.0 + 32.0;
-				const sal = Math.max(
-					100,
-					Number.isFinite(sp.waterSalinity) ? sp.waterSalinity : 35000
+				const water = resolveFluidSystemWaterAtDepth(
+					depthM,
+					wellData.tops,
+					projectData.fluidSystems,
+					sp.waterSalinity,
+					sp.useFluidSystems ?? true
 				);
-				return Math.pow(400000.0 / (sal * tempF), 0.88);
+				const tOv =
+					sampleIdx != null && tempCurveForSat && Number.isFinite(tempCurveForSat[sampleIdx])
+						? tempCurveForSat[sampleIdx]
+						: null;
+				return estimateTempAndRw(depthM, sp, {
+					overrideTempC: tOv,
+					overrideSalinityPpm: water.salinityPpm,
+					overrideRwRef: water.rwRef,
+					overrideRwRefTempC: water.rwRefTempC
+				}).rw;
 			};
 
 			const percentile = (arr: number[], p: number): number => {
@@ -5896,7 +5913,7 @@
 				const rwVal =
 					Number.isFinite(rwCurve[idx]) && rwCurve[idx] > 0
 						? rwCurve[idx]
-						: getRwAtDepth(d);
+						: getRwAtDepth(d, idx);
 				rwX.push(!coal && Number.isFinite(rwVal) && rwVal > 0 ? rwVal : null);
 				rwY.push(d);
 
@@ -7444,6 +7461,15 @@
 					phitSh: wellData.curves['PHIT_SH'],
 					swb: wellData.curves['SWB'],
 					rwb: wellData.curves['RWB']
+				},
+				{
+					tops: wellData.tops,
+					fluidSystems: projectData.fluidSystems,
+					useFluidSystems: sp.useFluidSystems ?? true,
+					tempCurve:
+						(workbench.envCorrParams.useEnvCorrected ? wellData.curves['ENV_TEMP_C'] : undefined) ??
+						wellData.curves['TEMP_C'] ??
+						wellData.curves['TEMP']
 				}
 			);
 			const { xs, ys, vshs, depths, customIdx, coal, badhole, meanM, slope, intercept, r2 } =
@@ -8233,23 +8259,87 @@
 			}
 
 			// Archie Iso-Saturation lines (Sw = 100%, 50%, 20%): Rt = (a * Rw) / (Sw^n * phi^m)
+			// In Salinity & Temp mode with multiple active pressure systems, draw per-system Sw=100%
+			// reference lines so distinct salinity regimes aren't collapsed into a misleading median.
 			const phiLine = [0.02, 0.4];
-			for (const [sw, label, col] of [
-				[1.0, 'Sw=100% (Ro)', '#2563EB'],
-				[0.5, 'Sw=50%', '#D97706'],
-				[0.2, 'Sw=20%', '#16A34A']
-			] as const) {
-				const rtLine = phiLine.map(
-					(p) => (sp.a * sp.rwPickett) / (Math.pow(sw, sp.n) * Math.pow(p, sp.m))
-				);
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: label,
-					x: rtLine,
-					y: phiLine,
-					line: { color: col, width: 1.5, dash: sw === 1.0 ? 'solid' : 'dash' }
+			const pickettSystemLines: Array<{ name: string; rw: number }> = [];
+			if (sp.rwMode === 'salinity_temp' && (sp.useFluidSystems ?? true) && projectData.fluidSystems.length > 0) {
+				const deptP = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+				const tvdP = wellData.curves['TVDSS'] ?? wellData.curves['TVD'] ?? deptP;
+				const rwCurveP = wellData.curves['RW'] ?? [];
+				const tCurveP =
+					(workbench.envCorrParams.useEnvCorrected ? wellData.curves['ENV_TEMP_C'] : undefined) ??
+					wellData.curves['TEMP_C'] ??
+					wellData.curves['TEMP'];
+				const bySys = new Map<string, number[]>();
+				for (const idx of wellData.visibleIndices) {
+					const d = deptP[idx];
+					if (!Number.isFinite(d)) continue;
+					const w = resolveFluidSystemWaterAtDepth(
+						d,
+						wellData.tops,
+						projectData.fluidSystems,
+						sp.waterSalinity,
+						true
+					);
+					const sysKey = w.fromFluidSystem && w.systemName ? w.systemName : 'Fallback';
+					const rwV =
+						Number.isFinite(rwCurveP[idx]) && rwCurveP[idx] > 0
+							? rwCurveP[idx]
+							: estimateTempAndRw(Number.isFinite(tvdP[idx]) ? tvdP[idx] : d, sp, {
+									overrideTempC: tCurveP && Number.isFinite(tCurveP[idx]) ? tCurveP[idx] : null,
+									overrideSalinityPpm: w.salinityPpm,
+									overrideRwRef: w.rwRef,
+									overrideRwRefTempC: w.rwRefTempC
+								}).rw;
+					if (!bySys.has(sysKey)) bySys.set(sysKey, []);
+					bySys.get(sysKey)!.push(rwV);
+				}
+				for (const [sName, vals] of bySys.entries()) {
+					if (vals.length === 0) continue;
+					vals.sort((a, b) => a - b);
+					const med = vals[Math.floor(vals.length / 2)];
+					if (Number.isFinite(med) && med > 0) pickettSystemLines.push({ name: sName, rw: med });
+				}
+			}
+
+			if (pickettSystemLines.length > 1) {
+				const sysPalette = ['#2563EB', '#0891B2', '#7C3AED', '#DB2777', '#EA580C', '#059669'];
+				pickettSystemLines.forEach((sys, sIdx) => {
+					const col = sysPalette[sIdx % sysPalette.length];
+					const rtLine = phiLine.map(
+						(p) => (sp.a * sys.rw) / Math.pow(p, sp.m)
+					);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `Ro (${sys.name} · Rw=${sys.rw.toFixed(3)})`,
+						x: rtLine,
+						y: phiLine,
+						line: { color: col, width: 1.75, dash: 'solid' }
+					});
 				});
+			} else {
+				const effRw = pickettSystemLines.length === 1 ? pickettSystemLines[0].rw : sp.rwPickett;
+				const rwLabelSuffix =
+					pickettSystemLines.length === 1 ? ` · ${pickettSystemLines[0].name}` : '';
+				for (const [sw, label, col] of [
+					[1.0, `Sw=100% (Ro${rwLabelSuffix})`, '#2563EB'],
+					[0.5, 'Sw=50%', '#D97706'],
+					[0.2, 'Sw=20%', '#16A34A']
+				] as const) {
+					const rtLine = phiLine.map(
+						(p) => (sp.a * effRw) / (Math.pow(sw, sp.n) * Math.pow(p, sp.m))
+					);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: label,
+						x: rtLine,
+						y: phiLine,
+						line: { color: col, width: 1.5, dash: sw === 1.0 ? 'solid' : 'dash' }
+					});
+				}
 			}
 
 			baseLayout.xaxis.title = { text: 'True Resistivity Rt (ohm.m)' };
@@ -12928,6 +13018,8 @@
 			void workbench.saturationParams.method;
 			void workbench.saturationParams.m;
 			void workbench.saturationParams.waterSalinity;
+			void workbench.saturationParams.useFluidSystems;
+			void projectData.fluidSystems;
 			void workbench.saturationParams.surfaceTemp;
 			void workbench.saturationParams.tempGradient;
 			void workbench.saturationParams.rwMode;
@@ -13000,6 +13092,8 @@
 			void workbench.saturationParams.surfaceTemp;
 			void workbench.saturationParams.tempGradient;
 			void workbench.saturationParams.waterSalinity;
+			void workbench.saturationParams.useFluidSystems;
+			void projectData.fluidSystems;
 			void workbench.saturationParams.rwMode;
 			void workbench.saturationParams.rwPickett;
 			void wellData.tops;
@@ -13020,6 +13114,8 @@
 			void workbench.saturationParams.rwPickett;
 			void workbench.saturationParams.measSystem;
 			void workbench.saturationParams.waterSalinity;
+			void workbench.saturationParams.useFluidSystems;
+			void projectData.fluidSystems;
 			void workbench.saturationParams.surfaceTemp;
 			void workbench.saturationParams.tempGradient;
 			void workbench.saturationParams.bqvReferenceDepth;
@@ -13129,6 +13225,12 @@
 			void wellData.curves['RT'];
 			void wellData.curves['VCLAY'];
 			void wellData.curves['GR'];
+			void wellData.curves['RW'];
+			void wellData.tops;
+			void projectData.fluidSystems;
+			void workbench.saturationParams.rwMode;
+			void workbench.saturationParams.useFluidSystems;
+			void workbench.saturationParams.waterSalinity;
 			void workbench.saturationParams.rwPickett;
 			void workbench.saturationParams.a;
 			void workbench.saturationParams.m;

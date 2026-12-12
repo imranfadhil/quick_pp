@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+	arpsShiftRw,
+	estimateBqvReferenceRw,
 	fitBqvCrossplot,
 	fitBqvCrossplotWithFixedIntercept,
-	resolveBqvCalibrationIndices
+	resolveBqvCalibrationIndices,
+	resolveFluidSystemWaterAtDepth,
+	rwFromSalinityGen9,
+	salinityFromRwGen9
 } from '../src/lib/utils/saturation.ts';
 import { resolveSampleFlags } from '../src/lib/utils/crossplotFlags.ts';
 
@@ -181,4 +186,64 @@ test('fitBqvCrossplot excludes coal and badhole flagged samples from regression 
 	const fitUnfiltered = fitBqvCrossplot(rt, phi, vclay, d, allIdx, m);
 	assert.equal(fitUnfiltered.points.length, 6);
 	assert.ok(fitUnfiltered.slope !== null && Math.abs(fitUnfiltered.slope - 4) > 0.5);
+});
+
+test('Bateman-Konen Gen-9 rwFromSalinityGen9 and salinityFromRwGen9 round-trip accurately', () => {
+	for (const sal of [1500, 10000, 35000, 150000, 260000]) {
+		for (const tempC of [25, 75, 130]) {
+			const rw = rwFromSalinityGen9(tempC, sal);
+			const back = salinityFromRwGen9(rw, tempC);
+			assert.ok(Math.abs(back - sal) / sal < 1e-4, `Mismatch for sal=${sal}, T=${tempC}: ${back}`);
+		}
+	}
+});
+
+test('resolveFluidSystemWaterAtDepth and estimateBqvReferenceRw honor pressure-system salinity and rw_ref', () => {
+	const tops = [
+		{ name: 'Zone-1', depth: 1000, pressure_system: 'Upper' },
+		{ name: 'Zone-2', depth: 2000, pressure_system: 'Lower' }
+	];
+	const fluidSystems = [
+		{ name: 'Upper', formation_water_salinity_ppm: 12000, salinity_source: 'sp' },
+		{ name: 'Lower', rw_ref: 0.04, rw_ref_temp_c: 25, salinity_source: 'water_sample' }
+	];
+
+	const wUp = resolveFluidSystemWaterAtDepth(1500, tops, fluidSystems, 35000, true);
+	assert.equal(wUp.fromFluidSystem, true);
+	assert.equal(wUp.systemName, 'Upper');
+	assert.equal(wUp.salinityPpm, 12000);
+	assert.equal(wUp.rwRef, null);
+
+	const wLo = resolveFluidSystemWaterAtDepth(2200, tops, fluidSystems, 35000, true);
+	assert.equal(wLo.fromFluidSystem, true);
+	assert.equal(wLo.systemName, 'Lower');
+	assert.equal(wLo.rwRef, 0.04);
+	assert.ok(wLo.salinityPpm > 100000);
+
+	// Disabled falls back to scalar
+	const wOff = resolveFluidSystemWaterAtDepth(1500, tops, fluidSystems, 35000, false);
+	assert.equal(wOff.fromFluidSystem, false);
+	assert.equal(wOff.salinityPpm, 35000);
+
+	// estimateBqvReferenceRw resolves Lower rw_ref shifted to formation temperature
+	const md = [1500, 2200];
+	const bqv = estimateBqvReferenceRw(
+		{
+			rwMode: 'salinity_temp',
+			rwPickett: 0.08,
+			measSystem: 'metric',
+			surfaceTemp: 25,
+			tempGradient: 30,
+			waterSalinity: 35000
+		},
+		md,
+		md,
+		md,
+		[0, 1],
+		2200,
+		{ tops, fluidSystems, useFluidSystems: true }
+	);
+	assert.equal(bqv.systemName, 'Lower');
+	const expectedT = 25 + 30 * 2.2;
+	assert.ok(Math.abs(bqv.rw - arpsShiftRw(0.04, 25, expectedT)) < 1e-6);
 });

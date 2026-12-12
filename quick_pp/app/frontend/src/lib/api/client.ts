@@ -738,13 +738,49 @@ export async function saveAncillaryItems(
 	return res.json();
 }
 
+export type SalinitySourceType =
+	| 'water_sample'
+	| 'water_chemistry'
+	| 'pickett'
+	| 'sp'
+	| 'regional_analog';
+
 /** Project-level fluid properties for one pressure system (all values optional). */
 export interface FluidSystem {
 	name: string;
 	formation_water_salinity_ppm: number | null;
+	rw_ref?: number | null;
+	rw_ref_temp_c?: number | null;
+	salinity_source?: SalinitySourceType | string | null;
 	oil_api: number | null;
 	gor_scf_stb: number | null;
 	gas_sg: number | null;
+}
+
+export interface WaterChemistryResponse {
+	nacl_eq_ppm_wt: number;
+	tds_ppm_wt: number;
+	tds_mg_l: number;
+	brine_density_gcc: number;
+	temp_c: number;
+	rw_at_temp: number;
+	rw_25c: number;
+	rw_75f: number;
+	charge_balance_error_pct: number | null;
+	multipliers_used: Record<string, number>;
+	warnings: string[];
+}
+
+export async function convertWaterChemistry(
+	ions: Record<string, number>,
+	unit: 'mg_l' | 'ppm_wt' = 'mg_l',
+	tempC: number = 25
+): Promise<WaterChemistryResponse> {
+	return postJson<WaterChemistryResponse>('/quick_pp/saturation/water_chemistry', {
+		ions,
+		unit,
+		temp_c: tempC
+	});
 }
 
 /**

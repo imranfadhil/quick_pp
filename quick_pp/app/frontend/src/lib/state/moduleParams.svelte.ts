@@ -147,6 +147,8 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 		n: 2.0,
 		rwVal: 0.05,
 		waterSalinity: 30000,
+		useFluidSystems: true,
+		useFptTemp: true,
 		rsh: 2.0,
 		swbMode: 'phie_phit',
 		swb: 0.2,
@@ -626,6 +628,8 @@ function legacyWellEntry(
 			m: num(cfg.sw_m),
 			n: num(cfg.sw_n),
 			waterSalinity: num(cfg.water_salinity),
+			useFluidSystems:
+				typeof cfg.use_fluid_systems === 'boolean' ? cfg.use_fluid_systems : undefined,
 			rwPickett: num(cfg.rw_val),
 			rsh: num(cfg.sw_rsh),
 			swbMode: ['phie_phit', 'vsh_phish', 'constant'].includes(cfg.sw_swb_mode)

@@ -254,6 +254,9 @@ class FluidSystem(Base):
     formation_water_salinity_ppm: Mapped[Optional[float]] = mapped_column(
         REAL, nullable=True
     )
+    rw_ref: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    rw_ref_temp_c: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    salinity_source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     oil_api: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
     gor_scf_stb: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
     gas_sg: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)

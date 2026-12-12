@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import { api, postJson } from '$lib/api/client';
+	import { api, postJson, saveFluidSystems, type FluidSystem } from '$lib/api/client';
+	import { projectData } from '$lib/state/projectData.svelte';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
 	import ParameterSection from '$lib/components/workbench/ParameterSection.svelte';
@@ -41,7 +42,8 @@
 		fitBqvCrossplot,
 		fitBqvCrossplotLine,
 		fitBqvCrossplotWithFixedIntercept,
-		resolveBqvCalibrationIndices
+		resolveBqvCalibrationIndices,
+		resolveFluidSystemWaterAtDepth
 	} from '$lib/utils/saturation';
 	import {
 		computeHaworthGasAnalysis,
@@ -71,6 +73,105 @@
 		SALINITY_PPM: number;
 		warnings: string[];
 	} | null>(null);
+	let spSaveSystemTarget = $state<string>('');
+	let spSaveSystemBusy = $state(false);
+	let spSaveSystemMsg = $state<string | null>(null);
+
+	let satFluidSystemsApplied = $state<{
+		water_salinity?: {
+			rows: number;
+			total_rows?: number;
+			fallback_rows?: number;
+			systems: Record<
+				string,
+				{
+					value?: number | null;
+					rw_ref?: number | null;
+					rw_ref_temp_c?: number | null;
+					salinity_source?: string | null;
+					rw_p50?: number | null;
+					rows: number;
+				}
+			>;
+		};
+		rw_overridden_by_pickett?: boolean;
+	} | null>(null);
+	let satTempSource = $state<string | null>(null);
+	let satTempRangeC = $state<[number, number] | null>(null);
+	let satPerSystemQc = $state<
+		Array<{
+			system: string;
+			rows: number;
+			salinity_p50: number | null;
+			rw_p50: number | null;
+			rwb_p50: number | null;
+			rwa_p10: number | null;
+			salinity_reversal: boolean;
+			low_salinity: boolean;
+			above_halite_sat: boolean;
+		}>
+	>([]);
+
+	// Ensure project Fluid Systems are loaded when viewing Saturation
+	$effect(() => {
+		const pid = workbench.projectId;
+		if (pid) {
+			untrack(() => {
+				void projectData.loadFluidSystems(pid);
+			});
+		}
+	});
+
+	async function saveSpSalinityToPressureSystem() {
+		if (!spCalcResult || !workbench.projectId) return;
+		const target = (
+			spSaveSystemTarget ||
+			activeFluidSystemsSummary.systems[0]?.name ||
+			projectData.fluidSystems[0]?.name ||
+			''
+		).trim();
+		if (!target) {
+			spSaveSystemMsg = 'Select a pressure system first.';
+			return;
+		}
+		spSaveSystemBusy = true;
+		spSaveSystemMsg = null;
+		try {
+			const roundedSal = Math.max(
+				100,
+				Math.min(315000, Math.round(spCalcResult.SALINITY_PPM / 100) * 100)
+			);
+			const existing = projectData.fluidSystems.map((f) => ({ ...f }));
+			const idx = existing.findIndex((f) => f.name.toLowerCase() === target.toLowerCase());
+			if (idx >= 0) {
+				existing[idx] = {
+					...existing[idx],
+					formation_water_salinity_ppm: roundedSal,
+					rw_ref: Number(spCalcResult.RW.toFixed(4)),
+					rw_ref_temp_c: estimatedRwAtRefDepth.tempC,
+					salinity_source: 'sp'
+				};
+			} else {
+				existing.push({
+					name: target,
+					formation_water_salinity_ppm: roundedSal,
+					rw_ref: Number(spCalcResult.RW.toFixed(4)),
+					rw_ref_temp_c: estimatedRwAtRefDepth.tempC,
+					salinity_source: 'sp',
+					oil_api: null,
+					gor_scf_stb: null,
+					gas_sg: null
+				});
+			}
+			await saveFluidSystems(workbench.projectId, existing as FluidSystem[]);
+			projectData.setFluidSystems(existing as FluidSystem[], workbench.projectId);
+			spSaveSystemMsg = `Saved ${roundedSal.toLocaleString()} ppm to "${target}"`;
+		} catch (e: any) {
+			spSaveSystemMsg = e?.message || 'Failed to save to Fluid Systems';
+		} finally {
+			spSaveSystemBusy = false;
+		}
+	}
 
 	function autoEstimateSspFromCurve() {
 		if (!spCurveAvailable) return;
@@ -138,13 +239,148 @@
 		...new Set(wellData.tops.map((t) => t.name).filter(Boolean))
 	]);
 
+	let activeTempCurve = $derived.by(() => {
+		if (workbench.envCorrParams.useEnvCorrected && wellData.curves['ENV_TEMP_C']?.some((v) => Number.isFinite(v))) {
+			return wellData.curves['ENV_TEMP_C'];
+		}
+		if (wellData.curves['TEMP_C']?.some((v) => Number.isFinite(v))) {
+			return wellData.curves['TEMP_C'];
+		}
+		if (wellData.curves['TEMP']?.some((v) => Number.isFinite(v))) {
+			return wellData.curves['TEMP'];
+		}
+		return undefined;
+	});
+
+	let activeFluidSystemsSummary = $derived.by(() => {
+		const sp = workbench.saturationParams;
+		const useFs = sp.useFluidSystems ?? true;
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		const tvd =
+			wellData.curves['TVDSS'] ?? wellData.curves['TVD'] ?? wellData.curves['DEPTH'] ?? dept;
+		const indices = wellData.visibleIndices;
+		const tCurve = activeTempCurve;
+		const groups = new Map<
+			string,
+			{
+				name: string;
+				salinityPpm: number;
+				rwRef: number | null;
+				rwRefTempC: number;
+				salinitySource: string | null;
+				fromFluidSystem: boolean;
+				rows: number;
+				rwVals: number[];
+				tempVals: number[];
+			}
+		>();
+		let matchedRows = 0;
+		let fallbackRows = 0;
+		for (const idx of indices) {
+			const md = dept[idx];
+			if (!Number.isFinite(md)) continue;
+			const z = Number.isFinite(tvd[idx]) ? tvd[idx] : md;
+			const water = resolveFluidSystemWaterAtDepth(
+				md,
+				wellData.tops,
+				projectData.fluidSystems,
+				sp.waterSalinity,
+				useFs
+			);
+			const tOv = tCurve && Number.isFinite(tCurve[idx]) ? tCurve[idx] : null;
+			const est = estimateTempAndRw(z, sp, {
+				overrideTempC: tOv,
+				overrideSalinityPpm: water.salinityPpm,
+				overrideRwRef: water.rwRef,
+				overrideRwRefTempC: water.rwRefTempC
+			});
+			const key = water.fromFluidSystem && water.systemName ? water.systemName : '__fallback__';
+			if (water.fromFluidSystem) matchedRows++;
+			else fallbackRows++;
+			let entry = groups.get(key);
+			if (!entry) {
+				entry = {
+					name: water.fromFluidSystem && water.systemName ? water.systemName : 'Fallback (untagged)',
+					salinityPpm: water.salinityPpm,
+					rwRef: water.rwRef,
+					rwRefTempC: water.rwRefTempC,
+					salinitySource: water.salinitySource,
+					fromFluidSystem: water.fromFluidSystem,
+					rows: 0,
+					rwVals: [],
+					tempVals: []
+				};
+				groups.set(key, entry);
+			}
+			entry.rows++;
+			entry.rwVals.push(est.rw);
+			entry.tempVals.push(est.tempC);
+		}
+		const med = (arr: number[]) => {
+			if (!arr.length) return 0;
+			const s = [...arr].sort((a, b) => a - b);
+			const mid = Math.floor(s.length / 2);
+			return s.length % 2 === 0 ? 0.5 * (s[mid - 1] + s[mid]) : s[mid];
+		};
+		const systems = [...groups.values()]
+			.filter((g) => g.fromFluidSystem)
+			.map((g) => ({
+				name: g.name,
+				salinityPpm: g.salinityPpm,
+				rwRef: g.rwRef,
+				rwRefTempC: g.rwRefTempC,
+				salinitySource: g.salinitySource,
+				rows: g.rows,
+				rwP50: Number(med(g.rwVals).toFixed(4)),
+				tempP50: Number(med(g.tempVals).toFixed(1))
+			}));
+		return {
+			systems,
+			matchedRows,
+			fallbackRows,
+			totalRows: matchedRows + fallbackRows,
+			allCovered: matchedRows > 0 && fallbackRows === 0
+		};
+	});
+
 	function estimateTempAndRwAtDepth(depthM: number) {
-		const { tempC, rw } = estimateTempAndRw(depthM, workbench.saturationParams);
+		const sp = workbench.saturationParams;
+		const water = resolveFluidSystemWaterAtDepth(
+			depthM,
+			wellData.tops,
+			projectData.fluidSystems,
+			sp.waterSalinity,
+			sp.useFluidSystems ?? true
+		);
+		let overrideTempC: number | null = null;
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		if (depthM > 0 && activeTempCurve && dept.length > 0) {
+			let bestIdx = -1;
+			let bestDist = Infinity;
+			for (const idx of wellData.visibleIndices) {
+				const d = dept[idx];
+				if (Number.isFinite(d) && Math.abs(d - depthM) < bestDist) {
+					bestDist = Math.abs(d - depthM);
+					bestIdx = idx;
+				}
+			}
+			if (bestIdx >= 0 && Number.isFinite(activeTempCurve[bestIdx])) {
+				overrideTempC = activeTempCurve[bestIdx];
+			}
+		}
+		const { tempC, rw } = estimateTempAndRw(depthM, sp, {
+			overrideTempC,
+			overrideSalinityPpm: water.salinityPpm,
+			overrideRwRef: water.rwRef,
+			overrideRwRefTempC: water.rwRefTempC
+		});
 		return {
 			tempC: Number(tempC.toFixed(1)),
 			rw: Number(rw.toFixed(4)),
 			tempCExact: tempC,
-			rwExact: rw
+			rwExact: rw,
+			systemName: water.fromFluidSystem ? water.systemName : null,
+			salinityPpm: water.salinityPpm
 		};
 	}
 
@@ -161,7 +397,13 @@
 			tvd,
 			fallbackTvd,
 			wellData.visibleIndices,
-			refDepth
+			refDepth,
+			{
+				tops: wellData.tops,
+				fluidSystems: projectData.fluidSystems,
+				useFluidSystems: workbench.saturationParams.useFluidSystems ?? true,
+				tempCurve: activeTempCurve
+			}
 		);
 	});
 	let bqvCalibrationSelection = $derived.by(() => {
@@ -382,18 +624,21 @@
 		const model = workbench.saturationParams.continuousMModel;
 		if (!isEmpiricalMModel(model)) return 2.0;
 		const phit = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
-		return computeAverageEmpiricalM(
-			model,
-			phit,
-			wellData.visibleIndices,
-			workbench.saturationParams.waterSalinity
-		);
+		const effSal =
+			activeFluidSystemsSummary.systems.length === 1
+				? activeFluidSystemsSummary.systems[0].salinityPpm
+				: workbench.saturationParams.waterSalinity;
+		return computeAverageEmpiricalM(model, phit, wellData.visibleIndices, effSal);
 	});
 
 	let activeEmpiricalFormula = $derived.by(() => {
 		const model = workbench.saturationParams.continuousMModel;
 		if (!isEmpiricalMModel(model)) return '';
-		return formatEmpiricalFormula(model, workbench.saturationParams.waterSalinity);
+		const effSal =
+			activeFluidSystemsSummary.systems.length === 1
+				? activeFluidSystemsSummary.systems[0].salinityPpm
+				: workbench.saturationParams.waterSalinity;
+		return formatEmpiricalFormula(model, effSal);
 	});
 
 	let empiricalUnitAGuardActive = $derived(
@@ -432,6 +677,12 @@
 				phitSh: wellData.curves['PHIT_SH'],
 				swb: wellData.curves['SWB'],
 				rwb: wellData.curves['RWB']
+			},
+			{
+				tops: wellData.tops,
+				fluidSystems: projectData.fluidSystems,
+				useFluidSystems: workbench.saturationParams.useFluidSystems ?? true,
+				tempCurve: activeTempCurve
 			}
 		);
 	});
@@ -555,6 +806,8 @@
 						rw_mode: sp.rwMode,
 						meas_system: sp.measSystem,
 						water_salinity: sp.waterSalinity,
+						use_fluid_systems: sp.useFluidSystems ?? true,
+						use_fpt_temp: sp.useFptTemp ?? true,
 						rw: sp.rwPickett,
 						a: sp.a,
 						m: sp.m,
@@ -623,11 +876,21 @@
 			}
 			detectedContacts = (data as any)?.contacts ?? [];
 			satWarnings = ((data as any)?.warnings as string[] | undefined) ?? [];
+			satFluidSystemsApplied = (data as any)?.fluid_systems_applied ?? null;
+			satTempSource = (data as any)?.temp_source ?? null;
+			satTempRangeC = (data as any)?.temp_range_c ?? null;
+			satPerSystemQc = Array.isArray((data as any)?.per_system_qc)
+				? (data as any).per_system_qc
+				: [];
 			wellData.flushedZoneQc = (data as any)?.flushed_zone_qc ?? null;
 			wellData.mergeComputedCurves(data.data, data.stats, selectionIndices);
 			wellData.markModuleComputed('saturation', data.data);
-			// If using Salinity & Temp Gradient mode, sync the median computed Rw to rwPickett for the Pickett Plot line
-			if (sp.rwMode === 'salinity_temp') {
+			// Only sync rwPickett to median RW when a single salinity regime is active
+			// (multi-pressure-system wells have distinct Rw per system, shown on Pickett directly).
+			const appliedSystemsCount = Object.keys(
+				satFluidSystemsApplied?.water_salinity?.systems ?? {}
+			).length;
+			if (sp.rwMode === 'salinity_temp' && appliedSystemsCount <= 1) {
 				const rwStat = (data.stats as any)?.RW;
 				const medRw = rwStat?.p50 ?? rwStat?.mean;
 				if (typeof medRw === 'number' && Number.isFinite(medRw) && medRw > 0) {
@@ -2317,18 +2580,129 @@
 		<ParameterSection
 			title="Salinity & Geothermal Gradient"
 			badge={workbench.saturationParams.rwMode === 'salinity_temp'
-				? `Rw ≈ ${estimatedRwAtRefDepth.rw} Ω·m`
-				: 'Temp B(T) Only'}
+				? activeFluidSystemsSummary.systems.length > 1
+					? `${activeFluidSystemsSummary.systems.length} Systems Rw(z)`
+					: `Rw ≈ ${estimatedRwAtRefDepth.rw} Ω·m`
+				: 'Pickett Rw Override'}
 		>
+			<div class="mb-1.5 space-y-1">
+				<div class="flex items-center justify-between gap-2">
+					<label
+						class="flex cursor-pointer items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-primary)]"
+					>
+						<input
+							type="checkbox"
+							bind:checked={workbench.saturationParams.useFluidSystems}
+							onchange={() => executeSaturation(false)}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						/>
+						<span>Use Project Fluid Systems (per pressure system)</span>
+					</label>
+					<button
+						type="button"
+						onclick={() => {
+							workbench.singleWellStep = 'ancillary';
+							workbench.ancillarySubTab = 'fluids';
+						}}
+						class="shrink-0 text-[9.5px] font-semibold text-sky-700 hover:underline dark:text-sky-400"
+					>
+						Edit Fluids →
+					</button>
+				</div>
+
+				{#if workbench.saturationParams.useFluidSystems && activeFluidSystemsSummary.systems.length > 0}
+					<div
+						class="rounded-xs border border-sky-200 bg-sky-50/75 px-2 py-1.5 text-[9.5px] text-sky-950 dark:border-sky-800 dark:bg-sky-950/30 dark:text-sky-100"
+					>
+						<div class="mb-1 flex items-center justify-between font-semibold">
+							<span>
+								Active Project Fluids ({activeFluidSystemsSummary.matchedRows}/{activeFluidSystemsSummary.totalRows} rows)
+							</span>
+							{#if activeFluidSystemsSummary.allCovered}
+								<span class="rounded-2xs bg-sky-100 px-1 py-0.5 text-[8.5px] text-sky-800 dark:bg-sky-900 dark:text-sky-200">
+									100% covered
+								</span>
+							{/if}
+						</div>
+						<div class="space-y-0.5">
+							{#each activeFluidSystemsSummary.systems as sys}
+								<div class="flex items-center justify-between gap-1.5">
+									<span class="truncate font-medium">
+										{sys.name}
+										{#if sys.salinitySource}
+											<span class="text-[8.5px] opacity-75">({sys.salinitySource})</span>
+										{/if}
+									</span>
+									<span class="mono-num shrink-0">
+										{#if sys.rwRef != null}
+											Rw_ref {sys.rwRef.toFixed(3)}@{sys.rwRefTempC}°C
+										{:else}
+											{Math.round(sys.salinityPpm).toLocaleString()} ppm
+										{/if}
+										→ <strong>{sys.rwP50.toFixed(4)} Ω·m</strong>
+									</span>
+								</div>
+							{/each}
+							{#if activeFluidSystemsSummary.fallbackRows > 0}
+								<div class="flex items-center justify-between gap-1.5 border-t border-sky-200/70 pt-0.5 opacity-80">
+									<span>Fallback (untagged · {activeFluidSystemsSummary.fallbackRows} rows)</span>
+									<span class="mono-num">
+										{Math.round(workbench.saturationParams.waterSalinity).toLocaleString()} ppm
+									</span>
+								</div>
+							{/if}
+						</div>
+					</div>
+				{:else if workbench.saturationParams.useFluidSystems && projectData.fluidSystems.length === 0}
+					<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[9.5px] text-[var(--text-muted)]">
+						No project Fluid Systems defined yet — using fallback salinity below.
+					</div>
+				{/if}
+
+				{#if workbench.saturationParams.rwMode === 'pickett' && activeFluidSystemsSummary.systems.length > 0}
+					<div
+						class="rounded-xs border border-amber-300 bg-amber-50/80 px-2 py-1 text-[9.5px] leading-snug text-amber-950 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200"
+					>
+						<strong>Pickett constant Rw active:</strong> overrides per-pressure-system salinities ({activeFluidSystemsSummary.systems.map((s) => s.name).join(', ')}). Switch Rw Source Mode to <em>Salinity &amp; Temp Rw(z)</em> to apply Fluid Systems.
+					</div>
+				{/if}
+
+				<div class="flex items-center justify-between gap-2">
+					<label
+						class="flex cursor-pointer items-center gap-1.5 text-[10px] text-[var(--text-secondary)]"
+					>
+						<input
+							type="checkbox"
+							bind:checked={workbench.saturationParams.useFptTemp}
+							onchange={() => executeSaturation(false)}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						/>
+						<span>Calibrate Temp to FPT/MDT static T</span>
+					</label>
+					{#if satTempSource}
+						<span class="mono-num rounded-2xs bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[9px] text-[var(--text-muted)]">
+							T: {satTempSource}{#if satTempRangeC} ({satTempRangeC[0]}–{satTempRangeC[1]}°C){/if}
+						</span>
+					{/if}
+				</div>
+			</div>
+
 			<NumericScrubber
-				label="Water Salinity"
+				label={workbench.saturationParams.useFluidSystems && activeFluidSystemsSummary.systems.length > 0
+					? 'Fallback Salinity'
+					: 'Water Salinity'}
 				bind:value={workbench.saturationParams.waterSalinity}
 				unit="ppm"
-				min={500}
-				max={250000}
+				min={100}
+				max={315000}
 				step={500}
 				decimals={0}
 			/>
+			{#if workbench.saturationParams.useFluidSystems && activeFluidSystemsSummary.allCovered}
+				<p class="mt-0.5 text-[9px] text-[var(--text-muted)]">
+					All visible rows are covered by Project Fluids; uncheck above to test manual salinity overrides.
+				</p>
+			{/if}
 			<NumericScrubber
 				label="Temp Gradient"
 				bind:value={workbench.saturationParams.tempGradient}
@@ -2395,6 +2769,11 @@
 						<strong class="mono-num text-[var(--accent-primary)]"
 							>Rw = {estimatedRwAtRefDepth.rw} ohm.m</strong
 						>
+						{#if estimatedRwAtRefDepth.systemName}
+							<span class="rounded-2xs bg-sky-100 px-1 text-[9px] font-medium text-sky-800 dark:bg-sky-900/60 dark:text-sky-200">
+								{estimatedRwAtRefDepth.systemName}
+							</span>
+						{/if}
 						{#if Math.abs((refDepth ?? 0) - defaultRefDepth) > 0.1}
 							<button
 								type="button"
@@ -2504,20 +2883,43 @@
 											· Sal ≈ <strong class="mono-num">{Math.round(spCalcResult.SALINITY_PPM).toLocaleString()} ppm</strong>
 										</span>
 									</div>
-									<div class="flex flex-wrap gap-2">
+									<div class="flex flex-wrap items-center gap-2">
 										<button
 											type="button"
 											onclick={() => {
 												if (!spCalcResult) return;
 												workbench.saturationParams.waterSalinity = Math.max(
-													500,
-													Math.min(250000, Math.round(spCalcResult.SALINITY_PPM / 100) * 100)
+													100,
+													Math.min(315000, Math.round(spCalcResult.SALINITY_PPM / 100) * 100)
 												);
 											}}
 											class="font-semibold text-violet-700 hover:underline dark:text-violet-300"
 										>
-											Apply Salinity
+											Apply to Fallback
 										</button>
+										{#if workbench.projectId}
+											<span class="inline-flex items-center gap-1">
+												<select
+													bind:value={spSaveSystemTarget}
+													class="h-5 rounded-2xs border border-violet-300 bg-[var(--bg-app)] px-1 text-[9.5px] text-[var(--text-primary)]"
+												>
+													<option value="">
+														{activeFluidSystemsSummary.systems[0]?.name || projectData.fluidSystems[0]?.name || 'Select system...'}
+													</option>
+													{#each [...new Set([...projectData.allPressureSystems, ...projectData.fluidSystems.map((f) => f.name)])] as psOpt}
+														<option value={psOpt}>{psOpt}</option>
+													{/each}
+												</select>
+												<button
+													type="button"
+													disabled={spSaveSystemBusy}
+													onclick={saveSpSalinityToPressureSystem}
+													class="rounded-2xs bg-violet-600 px-1.5 py-0.5 text-[9.5px] font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
+												>
+													{spSaveSystemBusy ? 'Saving…' : 'Save to Fluids'}
+												</button>
+											</span>
+										{/if}
 										{#if workbench.saturationParams.rwMode === 'pickett'}
 											<button
 												type="button"
@@ -2531,6 +2933,9 @@
 											</button>
 										{/if}
 									</div>
+									{#if spSaveSystemMsg}
+										<p class="text-[9.5px] font-medium text-emerald-700 dark:text-emerald-300">{spSaveSystemMsg}</p>
+									{/if}
 									{#if spCalcResult.warnings.length > 0}
 										{#each spCalcResult.warnings as w}
 											<p class="text-[9.5px] text-amber-700 dark:text-amber-400">⚠ {w}</p>

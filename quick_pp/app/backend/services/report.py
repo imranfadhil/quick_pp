@@ -7688,6 +7688,24 @@ def build_report_context(
         v = merged_configs.get(cfg_key)
         return round(float(v), digits) if isinstance(v, (int, float)) else None
 
+    fs_sal_meta = merged_configs.get("fluid_systems_salinity")
+    fs_sal_systems: list[dict[str, Any]] = []
+    if isinstance(fs_sal_meta, dict) and isinstance(fs_sal_meta.get("systems"), dict):
+        for s_name, s_info in fs_sal_meta["systems"].items():
+            if not isinstance(s_info, dict):
+                continue
+            fs_sal_systems.append(
+                {
+                    "name": str(s_name),
+                    "salinity_ppm": s_info.get("value"),
+                    "rw_ref": s_info.get("rw_ref"),
+                    "rw_ref_temp_c": s_info.get("rw_ref_temp_c"),
+                    "salinity_source": s_info.get("salinity_source"),
+                    "rw_p50": s_info.get("rw_p50"),
+                    "rows": s_info.get("rows"),
+                }
+            )
+
     sw_params = {
         "model_key": raw_sw_key,
         "model_name": sw_model_display,
@@ -7695,6 +7713,8 @@ def build_report_context(
         "fwl_basis": fwl_basis_str,
         "median_target_tvdss": median_target_tvdss,
         "salinity": int(_safe_float(merged_configs.get("water_salinity"), 35000.0)),
+        "fluid_systems_salinity": fs_sal_systems,
+        "temp_source": merged_configs.get("temp_source"),
         "rw": rw_val,
         "temp": res_temp,
         "temp_basis": temp_basis,
@@ -9276,9 +9296,32 @@ def synthesize_domain_ai_commentary(
             "saturation_narrative": (
                 f"Water saturation ($S_w$) in well **`{focal_well}`** was evaluated using the **{sw_p.get('model_name')}** "
                 f"{sw_model_clause}. "
-                f"Formation water resistivity was parameterized at $R_w = {sw_p.get('rw', 0.08):.3f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ "
-                f"at ${sw_p.get('temp', 75.0):.1f}^\\circ\\text{{C}}$ (${sw_p.get('salinity', 35000):,}\\text{{ ppm NaCl}}$) "
-                f"with electrical exponents $a={sw_p.get('a', 1.0)}, m={sw_p.get('m', 2.0)}, n={sw_p.get('n', 2.0)}$ "
+                + (
+                    "Formation water properties were resolved per pressure system from Project Fluids ("
+                    + "; ".join(
+                        f"**{s['name']}**: "
+                        + (
+                            f"$R_{{w,\\text{{ref}}}}={s['rw_ref']:.4f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ @ {s.get('rw_ref_temp_c', 25):.0f}°C"
+                            if s.get("rw_ref") is not None
+                            else f"{int(round(float(s['salinity_ppm']))):,} ppm NaCl"
+                            if s.get("salinity_ppm") is not None
+                            else "fallback"
+                        )
+                        + (
+                            f", $R_{{w,P50}}={s['rw_p50']:.4f}\\text{{ }}\\Omega\\cdot\\text{{m}}$"
+                            if s.get("rw_p50") is not None
+                            else ""
+                        )
+                        for s in (sw_p.get("fluid_systems_salinity") or [])
+                    )
+                    + ") "
+                    if sw_p.get("fluid_systems_salinity")
+                    else (
+                        f"Formation water resistivity was parameterized at $R_w = {sw_p.get('rw', 0.08):.3f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ "
+                        f"at ${sw_p.get('temp', 75.0):.1f}^\\circ\\text{{C}}$ (${sw_p.get('salinity', 35000):,}\\text{{ ppm NaCl}}$) "
+                    )
+                )
+                + f"with electrical exponents $a={sw_p.get('a', 1.0)}, m={sw_p.get('m', 2.0)}, n={sw_p.get('n', 2.0)}$ "
                 f"and a target-reservoir Free Water Level at $FWL = {sw_p.get('fwl', 2943.0):.1f}\\text{{ m TVDss}}$."
             ),
             "shf_scal_narrative": "",
@@ -9363,9 +9406,28 @@ def synthesize_domain_ai_commentary(
             ),
             "saturation_narrative": (
                 f"Water saturation ($S_w$) was evaluated using the **{sw_p.get('model_name')}** {sw_model_clause}. "
-                f"Formation water resistivity was anchored at "
-                f"$R_w = {sw_p.get('rw', 0.08):.3f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ at ${sw_p.get('temp', 75.0):.1f}^\\circ\\text{{C}}$ "
-                f"(${sw_p.get('salinity', 35000):,}\\text{{ ppm NaCl}}$) with electrical exponents $a={sw_p.get('a', 1.0)}, "
+                + (
+                    "Formation water properties were resolved per pressure system from Project Fluids ("
+                    + "; ".join(
+                        f"**{s['name']}**: "
+                        + (
+                            f"$R_{{w,\\text{{ref}}}}={s['rw_ref']:.4f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ @ {s.get('rw_ref_temp_c', 25):.0f}°C"
+                            if s.get("rw_ref") is not None
+                            else f"{int(round(float(s['salinity_ppm']))):,} ppm NaCl"
+                            if s.get("salinity_ppm") is not None
+                            else "fallback"
+                        )
+                        for s in (sw_p.get("fluid_systems_salinity") or [])
+                    )
+                    + ") "
+                    if sw_p.get("fluid_systems_salinity")
+                    else (
+                        f"Formation water resistivity was anchored at "
+                        f"$R_w = {sw_p.get('rw', 0.08):.3f}\\text{{ }}\\Omega\\cdot\\text{{m}}$ at ${sw_p.get('temp', 75.0):.1f}^\\circ\\text{{C}}$ "
+                        f"(${sw_p.get('salinity', 35000):,}\\text{{ ppm NaCl}}$) "
+                    )
+                )
+                + f"with electrical exponents $a={sw_p.get('a', 1.0)}, "
                 f"m={sw_p.get('m', 2.0)}, n={sw_p.get('n', 2.0)}$ and a target-reservoir Free Water Level at "
                 f"$FWL = {sw_p.get('fwl', 2943.0):.1f}\\text{{ m TVDss}}$."
             ),

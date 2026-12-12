@@ -182,6 +182,7 @@ class DBConnector:
                         self._migrate_perforation_columns()
                         self._migrate_core_sample_columns()
                         self._migrate_relperm_columns()
+                        self._migrate_fluid_system_columns()
                         self._migrate_unique_indices()
                     finally:
                         try:
@@ -200,6 +201,7 @@ class DBConnector:
                 self._migrate_perforation_columns()
                 self._migrate_core_sample_columns()
                 self._migrate_relperm_columns()
+                self._migrate_fluid_system_columns()
                 self._migrate_unique_indices()
         except Exception as exc:
             if "readonly" in str(exc).lower() or os.environ.get(
@@ -530,6 +532,37 @@ class DBConnector:
                     )
             except Exception:
                 pass
+        except Exception:
+            pass
+
+    def _migrate_fluid_system_columns(self):
+        """Ensure existing `fluid_systems` tables have `rw_ref`, `rw_ref_temp_c`, and `salinity_source` columns."""
+        if DBConnector._engine is None:
+            return
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy import text
+
+        try:
+            inspector = sa_inspect(DBConnector._engine)
+            if not inspector.has_table("fluid_systems"):
+                return
+            existing_cols = {c["name"] for c in inspector.get_columns("fluid_systems")}
+            for col_name, col_def in (
+                ("rw_ref", "REAL"),
+                ("rw_ref_temp_c", "REAL"),
+                ("salinity_source", "VARCHAR(50)"),
+            ):
+                if col_name in existing_cols:
+                    continue
+                try:
+                    with DBConnector._engine.begin() as conn:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "fluid_systems" ADD COLUMN "{col_name}" {col_def}'
+                            )
+                        )
+                except Exception:
+                    pass
         except Exception:
             pass
 

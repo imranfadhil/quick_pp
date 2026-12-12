@@ -843,10 +843,14 @@ class Project(object):
     # ------------------------------------------------------------------
     FLUID_SYSTEM_FIELDS = (
         "formation_water_salinity_ppm",
+        "rw_ref",
+        "rw_ref_temp_c",
+        "salinity_source",
         "oil_api",
         "gor_scf_stb",
         "gas_sg",
     )
+    FLUID_SYSTEM_STR_FIELDS = ("salinity_source",)
 
     def get_fluid_systems(self, include_tops_systems: bool = True) -> pd.DataFrame:
         """Returns fluid properties per pressure system.
@@ -905,6 +909,14 @@ class Project(object):
                 return None
             return f if np.isfinite(f) else None
 
+        def _opt_str(val: Any) -> Optional[str]:
+            if val is None:
+                return None
+            s = str(val).strip()
+            if not s or s.lower() in ("nan", "none", "null"):
+                return None
+            return s[:50]
+
         parsed: Dict[str, Dict[str, Any]] = {}
         for item in systems or []:
             if not isinstance(item, dict):
@@ -914,7 +926,14 @@ class Project(object):
                 continue
             parsed[name.lower()] = {
                 "name": name,
-                **{f: _opt_float(item.get(f)) for f in self.FLUID_SYSTEM_FIELDS},
+                **{
+                    f: (
+                        _opt_str(item.get(f))
+                        if f in self.FLUID_SYSTEM_STR_FIELDS
+                        else _opt_float(item.get(f))
+                    )
+                    for f in self.FLUID_SYSTEM_FIELDS
+                },
             }
 
         if replace:

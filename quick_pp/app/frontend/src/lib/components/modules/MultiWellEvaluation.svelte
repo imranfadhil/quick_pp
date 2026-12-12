@@ -291,6 +291,8 @@
 				rw_mode: sp.rwMode,
 				meas_system: sp.measSystem,
 				water_salinity: sp.waterSalinity,
+				use_fluid_systems: sp.useFluidSystems ?? true,
+				use_fpt_temp: sp.useFptTemp ?? true,
 				rw: sp.rwPickett,
 				a: sp.a,
 				m: sp.m,

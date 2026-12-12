@@ -769,25 +769,274 @@ def estimate_b_waxman_smits(T, rw):
 
 
 def estimate_rw_temperature_salinity(temp_formation, water_salinity):
-    """Estimate formation water resistivity (Rw) from temperature and salinity.
-    Based on Crain’s Petrophysical Handbook, which attributes the algorithm to the Bateman and Konen (1977) method.
+    """Estimate formation water resistivity (Rw) from temperature and NaCl-equivalent salinity.
 
-    This function uses a common empirical formula to approximate Rw.
+    Uses the Schlumberger Chart Gen-9 / Bateman & Konen (1977) correlation at 75 degF
+    followed by the Arps temperature shift:
+
+        Rw_75F = 0.0123 + 3647.5 / (salinity_ppm ** 0.955)
+        Rw(T_F) = Rw_75F * (75.0 + 6.77) / (T_F + 6.77)
 
     Args:
         temp_formation (np.ndarray or float): Formation temperature [degrees Celsius].
-        water_salinity (np.ndarray or float): Water salinity [parts per million (ppm)].
+        water_salinity (np.ndarray or float): NaCl-equivalent water salinity [ppm wt].
 
     Returns:
         np.ndarray or float: Estimated formation water resistivity [ohm.m].
     """
-    logger.debug("Estimating Rw from temperature and salinity")
-    temp_formation = temp_formation * 9 / 5 + 32
-    rw = (400000 / (water_salinity * temp_formation)) ** 0.88
     logger.debug(
-        f"Formation water resistivity range: {rw.min():.3f} - {rw.max():.3f} ohm.m"
+        "Estimating Rw from temperature and salinity (Bateman-Konen Gen-9 + Arps)"
     )
-    return rw
+    is_scalar = np.isscalar(temp_formation) and np.isscalar(water_salinity)
+    temp_c = np.asarray(temp_formation, dtype=float)
+    sal = np.maximum(np.asarray(water_salinity, dtype=float), 100.0)
+    temp_f = np.maximum(temp_c * 9.0 / 5.0 + 32.0, 40.0)
+    rw_75 = 0.0123 + 3647.5 / np.power(sal, 0.955)
+    rw = rw_75 * (75.0 + 6.77) / (temp_f + 6.77)
+    if rw.size > 0 and np.any(np.isfinite(rw)):
+        logger.debug(
+            f"Formation water resistivity range: {float(np.nanmin(rw)):.4f} - {float(np.nanmax(rw)):.4f} ohm.m"
+        )
+    return float(rw.item()) if is_scalar else rw
+
+
+def salinity_from_rw(rw, temp_c=25.0):
+    """Invert formation water resistivity Rw at temp_c to NaCl-equivalent salinity [ppm wt].
+
+    Exact inverse of `estimate_rw_temperature_salinity` (Schlumberger Gen-9 / Bateman-Konen 1977 + Arps).
+
+    Args:
+        rw (np.ndarray or float): Formation water resistivity [ohm.m] at ``temp_c``.
+        temp_c (np.ndarray or float, optional): Measurement temperature [degC]. Defaults to 25.0.
+
+    Returns:
+        np.ndarray or float: Equivalent NaCl salinity [ppm wt], clipped to [0, 350000].
+    """
+    is_scalar = np.isscalar(rw) and np.isscalar(temp_c)
+    rw_arr = np.asarray(rw, dtype=float)
+    t_arr = np.asarray(temp_c, dtype=float)
+    temp_f = np.maximum(t_arr * 9.0 / 5.0 + 32.0, 40.0)
+    rw_75 = rw_arr * (temp_f + 6.77) / (75.0 + 6.77)
+    valid = np.isfinite(rw_arr) & (rw_arr > 0.0) & np.isfinite(t_arr)
+    sal = np.full(np.broadcast_shapes(rw_arr.shape, t_arr.shape), np.nan, dtype=float)
+    sat_mask = valid & (rw_75 <= 0.0123)
+    sal = np.where(sat_mask, 350_000.0, sal)
+    inv_mask = valid & (rw_75 > 0.0123)
+    denom = np.where(inv_mask, rw_75 - 0.0123, 1.0)
+    sal_calc = np.power(3647.5 / denom, 1.0 / 0.955)
+    sal = np.where(inv_mask, np.clip(sal_calc, 0.0, 350_000.0), sal)
+    return float(sal.item()) if is_scalar else sal
+
+
+def estimate_rwa(rt, phit, a=1.0, m=2.0):
+    """Estimate apparent formation water resistivity Rwa = Rt * phit^m / a [ohm.m].
+
+    In clean, 100% water-bearing intervals Rwa equals true Rw(z). Comparing Rwa against
+    the salinity-derived Rw(z) curve provides direct QC for salinity assumptions,
+    fresh-water flushing, waterflood breakthrough, and hydrocarbon-bearing zones.
+
+    Args:
+        rt (np.ndarray or float): True formation resistivity [ohm.m].
+        phit (np.ndarray or float): Total (or effective) porosity [fraction].
+        a (np.ndarray or float, optional): Tortuosity factor. Defaults to 1.0.
+        m (np.ndarray or float, optional): Cementation exponent. Defaults to 2.0.
+
+    Returns:
+        np.ndarray or float: Apparent formation water resistivity Rwa [ohm.m].
+    """
+    is_scalar = all(np.isscalar(x) for x in (rt, phit, a, m))
+    rt_a, phi_a, a_a, m_a = np.broadcast_arrays(
+        np.asarray(rt, dtype=float),
+        np.asarray(phit, dtype=float),
+        np.asarray(a, dtype=float),
+        np.asarray(m, dtype=float),
+    )
+    valid = (
+        np.isfinite(rt_a)
+        & (rt_a > 0.0)
+        & np.isfinite(phi_a)
+        & (phi_a > 1e-4)
+        & np.isfinite(a_a)
+        & (a_a > 1e-4)
+        & np.isfinite(m_a)
+    )
+    rwa = np.full(rt_a.shape, np.nan, dtype=float)
+    rwa[valid] = rt_a[valid] * np.power(phi_a[valid], m_a[valid]) / a_a[valid]
+    return float(rwa.item()) if is_scalar else rwa
+
+
+# Schlumberger Chart Gen-6 / Desai & Moore (1969) concentration-dependent ion-to-NaCl
+# multipliers (interpolated in log10 total ionic concentration [ppm wt]).
+# Grid points: [100, 1_000, 10_000, 50_000, 100_000, 200_000, 300_000] ppm.
+_GEN6_LOG_CONC_GRID = np.log10(
+    np.array([100.0, 1_000.0, 10_000.0, 50_000.0, 100_000.0, 200_000.0, 300_000.0])
+)
+_GEN6_ION_MULTIPLIERS: dict[str, tuple[np.ndarray, float, int]] = {
+    # ion: (multiplier_curve, atomic/molar mass [g/mol], signed charge)
+    "NA": (np.array([1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00]), 22.990, +1),
+    "CL": (np.array([1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00]), 35.453, -1),
+    "K": (np.array([0.92, 0.91, 0.90, 0.89, 0.88, 0.86, 0.85]), 39.098, +1),
+    "CA": (np.array([1.32, 1.19, 0.95, 0.72, 0.56, 0.42, 0.35]), 40.078, +2),
+    "MG": (np.array([2.20, 1.98, 1.56, 1.15, 0.88, 0.65, 0.52]), 24.305, +2),
+    "SO4": (np.array([0.78, 0.68, 0.52, 0.40, 0.33, 0.27, 0.24]), 96.064, -2),
+    "HCO3": (np.array([0.40, 0.36, 0.28, 0.22, 0.19, 0.16, 0.14]), 61.017, -1),
+    "CO3": (np.array([1.26, 1.13, 0.92, 0.72, 0.58, 0.46, 0.40]), 60.009, -2),
+    "BA": (np.array([0.45, 0.40, 0.32, 0.25, 0.20, 0.16, 0.14]), 137.327, +2),
+    "SR": (np.array([0.70, 0.63, 0.50, 0.39, 0.32, 0.25, 0.21]), 87.620, +2),
+    "FE": (np.array([1.05, 0.95, 0.78, 0.62, 0.50, 0.40, 0.34]), 55.845, +2),
+    "BR": (np.array([0.50, 0.49, 0.48, 0.46, 0.45, 0.43, 0.42]), 79.904, -1),
+}
+
+
+def water_chemistry_to_nacl_equivalent(
+    ions: dict[str, float],
+    unit: str = "mg_l",
+    temp_c: float = 25.0,
+) -> dict[str, Any]:
+    """Convert produced-water / MDT water-analysis ion concentrations to NaCl-equivalent salinity.
+
+    Implements the Dunlap & Hawthorne (1951) / Schlumberger Chart Gen-6 (Desai & Moore, 1969)
+    concentration-dependent multiplier workflow, including iterative ``mg/L -> ppm wt``
+    brine-density conversion and ionic charge-balance QC (API RP 45).
+
+    Args:
+        ions: Mapping of ion symbol (case-insensitive: ``Na``, ``K``, ``Ca``, ``Mg``,
+            ``Cl``, ``SO4``, ``HCO3``, ``CO3``, ``Ba``, ``Sr``, ``Fe``, ``Br``) to
+            non-negative concentration in ``unit``.
+        unit: ``'mg_l'`` (mg/L, standard lab water analysis) or ``'ppm_wt'`` (mg/kg).
+        temp_c: Reference temperature [degC] for derived ``rw_ref`` (defaults to 25 degC).
+
+    Returns:
+        dict with ``nacl_eq_ppm_wt``, ``tds_ppm_wt``, ``tds_mg_l``, ``brine_density_gcc``,
+        ``rw_at_temp``, ``rw_25c``, ``rw_75f``, ``temp_c``, ``charge_balance_error_pct``,
+        ``multipliers_used``, and ``warnings``.
+    """
+    unit_norm = str(unit or "mg_l").strip().lower().replace("/", "_")
+    if unit_norm in ("ppm", "ppm_wt", "mg_kg", "wt_ppm"):
+        unit_norm = "ppm_wt"
+    elif unit_norm in ("mg_l", "mgl", "ppm_vol"):
+        unit_norm = "mg_l"
+    else:
+        raise ValueError(
+            f"Unsupported water chemistry unit '{unit}'; use 'mg_l' or 'ppm_wt'."
+        )
+
+    cleaned: dict[str, float] = {}
+    warnings_out: list[str] = []
+    for raw_k, raw_v in (ions or {}).items():
+        if raw_v is None or (isinstance(raw_v, str) and not raw_v.strip()):
+            continue
+        key = (
+            str(raw_k)
+            .strip()
+            .upper()
+            .replace("+", "")
+            .replace("-", "")
+            .replace("2", "")
+            if str(raw_k).strip().upper()
+            not in ("SO4", "HCO3", "CO3", "SO42-", "HCO3-", "CO32-")
+            else str(raw_k).strip().upper().replace("2-", "").replace("-", "")
+        )
+        # Preserve exact polyatomic keys
+        k_raw = str(raw_k).strip().upper()
+        for poly in ("HCO3", "SO4", "CO3"):
+            if k_raw.startswith(poly):
+                key = poly
+                break
+        if key not in _GEN6_ION_MULTIPLIERS:
+            warnings_out.append(f"Ignored unrecognized ion '{raw_k}'.")
+            continue
+        try:
+            val = float(raw_v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid concentration for ion '{raw_k}': {raw_v}"
+            ) from exc
+        if not np.isfinite(val) or val < 0:
+            raise ValueError(
+                f"Concentration for ion '{raw_k}' must be finite and non-negative."
+            )
+        if val > 0:
+            cleaned[key] = cleaned.get(key, 0.0) + val
+
+    if not cleaned:
+        raise ValueError("Provide at least one positive ion concentration.")
+
+    raw_tds = float(sum(cleaned.values()))
+    # Convert mg/L <-> ppm wt using standard surface brine density rho_w(TDS_ppm_wt)
+    # at 20-25 degC: rho_w ~= 0.998 + 7.3e-7 * TDS_ppm_wt (exact to <0.5% up to halite sat.)
+    if unit_norm == "mg_l":
+        rho_w = 1.0
+        tds_ppm_wt = raw_tds
+        for _ in range(6):
+            tds_ppm_wt = raw_tds / rho_w
+            rho_w = float(np.clip(0.998 + 7.3e-7 * tds_ppm_wt, 0.998, 1.25))
+        ions_ppm_wt = {k: v / rho_w for k, v in cleaned.items()}
+        tds_mg_l = raw_tds
+    else:
+        tds_ppm_wt = raw_tds
+        rho_w = float(np.clip(0.998 + 7.3e-7 * tds_ppm_wt, 0.998, 1.25))
+        ions_ppm_wt = dict(cleaned)
+        tds_mg_l = tds_ppm_wt * rho_w
+
+    log_tds = float(
+        np.clip(
+            np.log10(max(tds_ppm_wt, 100.0)),
+            _GEN6_LOG_CONC_GRID[0],
+            _GEN6_LOG_CONC_GRID[-1],
+        )
+    )
+    multipliers_used: dict[str, float] = {}
+    nacl_eq_ppm_wt = 0.0
+    cations_meq = 0.0
+    anions_meq = 0.0
+    for ion_k, conc_wt in ions_ppm_wt.items():
+        mult_curve, molar_mass, charge = _GEN6_ION_MULTIPLIERS[ion_k]
+        mult = float(np.interp(log_tds, _GEN6_LOG_CONC_GRID, mult_curve))
+        multipliers_used[ion_k] = round(mult, 3)
+        nacl_eq_ppm_wt += conc_wt * mult
+        meq = (conc_wt * abs(charge)) / molar_mass
+        if charge > 0:
+            cations_meq += meq
+        else:
+            anions_meq += meq
+
+    charge_balance_error_pct: Optional[float] = None
+    if (cations_meq + anions_meq) > 0:
+        charge_balance_error_pct = round(
+            100.0 * (cations_meq - anions_meq) / (cations_meq + anions_meq), 2
+        )
+        if abs(charge_balance_error_pct) > 10.0:
+            warnings_out.append(
+                f"Ionic charge balance error is {charge_balance_error_pct:+.1f}% (API RP 45 target ≤ ±5–10%); "
+                "verify ion entries or missing major species (e.g. Na+ or Cl-)."
+            )
+
+    if nacl_eq_ppm_wt > 260_000.0:
+        warnings_out.append(
+            f"NaCl-equivalent salinity ({nacl_eq_ppm_wt:,.0f} ppm wt) exceeds surface halite saturation (~260,000 ppm wt)."
+        )
+
+    t_ref = float(temp_c) if np.isfinite(temp_c) else 25.0
+    rw_at_temp = float(estimate_rw_temperature_salinity(t_ref, nacl_eq_ppm_wt))
+    rw_25c = float(estimate_rw_temperature_salinity(25.0, nacl_eq_ppm_wt))
+    rw_75f = float(
+        estimate_rw_temperature_salinity((75.0 - 32.0) * 5.0 / 9.0, nacl_eq_ppm_wt)
+    )
+
+    return {
+        "nacl_eq_ppm_wt": round(float(nacl_eq_ppm_wt), 1),
+        "tds_ppm_wt": round(float(tds_ppm_wt), 1),
+        "tds_mg_l": round(float(tds_mg_l), 1),
+        "brine_density_gcc": round(float(rho_w), 4),
+        "temp_c": round(t_ref, 2),
+        "rw_at_temp": round(rw_at_temp, 4),
+        "rw_25c": round(rw_25c, 4),
+        "rw_75f": round(rw_75f, 4),
+        "charge_balance_error_pct": charge_balance_error_pct,
+        "multipliers_used": multipliers_used,
+        "warnings": warnings_out,
+    }
 
 
 def estimate_rw_surface(temp_formation, rw_surface, temp_surface=20):
@@ -797,8 +1046,8 @@ def estimate_rw_surface(temp_formation, rw_surface, temp_surface=20):
 
     Args:
         temp_formation (np.ndarray or float): Formation temperature [degrees Celsius].
-        rw_surface (float): Water resistivity measured at surface temperature [ohm.m].
-        temp_surface (float, optional): Surface temperature [degrees Celsius]. Defaults to 20.
+        rw_surface (np.ndarray or float): Water resistivity measured at surface temperature [ohm.m].
+        temp_surface (np.ndarray or float, optional): Surface temperature [degrees Celsius]. Defaults to 20.
 
     Returns:
         np.ndarray or float: Estimated formation water resistivity at formation temperature [ohm.m].
@@ -806,11 +1055,20 @@ def estimate_rw_surface(temp_formation, rw_surface, temp_surface=20):
     logger.debug(
         "Estimating Rw from surface temperature and resistivity using Arps' formula"
     )
-    rw = rw_surface * (temp_surface + 21.5) / (temp_formation + 21.5)
-    logger.debug(
-        f"Formation water resistivity range: {rw.min():.3f} - {rw.max():.3f} ohm.m"
+    is_scalar = (
+        np.isscalar(temp_formation)
+        and np.isscalar(rw_surface)
+        and np.isscalar(temp_surface)
     )
-    return rw
+    tf = np.asarray(temp_formation, dtype=float)
+    r_s = np.asarray(rw_surface, dtype=float)
+    t_s = np.asarray(temp_surface, dtype=float)
+    rw = r_s * (t_s + 21.5) / np.maximum(tf + 21.5, 1.0)
+    if rw.size > 0 and np.any(np.isfinite(rw)):
+        logger.debug(
+            f"Formation water resistivity range: {float(np.nanmin(rw)):.4f} - {float(np.nanmax(rw)):.4f} ohm.m"
+        )
+    return float(rw.item()) if is_scalar else rw
 
 
 def estimate_rw_from_sp(
@@ -1476,9 +1734,16 @@ def estimate_m_byrnes_cluff(
     """
     phi_arr = np.asarray(phi, dtype=float)
     safe_phi = np.maximum(phi_arr, 0.005)
-    sal = max(float(salinity_ppm) if salinity_ppm is not None else 35000.0, 100.0)
+    if salinity_ppm is None:
+        sal = 35000.0
+    elif np.ndim(salinity_ppm) == 0:
+        sal_f = float(salinity_ppm)
+        sal = max(sal_f if np.isfinite(sal_f) else 35000.0, 100.0)
+    else:
+        sal_raw = np.asarray(salinity_ppm, dtype=float)
+        sal = np.maximum(np.where(np.isfinite(sal_raw), sal_raw, 35000.0), 100.0)
     # Log-linear interpolation between 20,000 ppm (t=0) and 200,000 ppm (t=1)
-    t = float(np.clip((np.log10(sal) - np.log10(20000.0)) / 1.0, 0.0, 1.0))
+    t = np.clip((np.log10(sal) - np.log10(20000.0)) / 1.0, 0.0, 1.0)
     slope_ln = 0.23 + (0.16 - 0.23) * t
     intercept_1pct = 1.25 + (1.57 - 1.25) * t
     m = slope_ln * np.log(100.0 * safe_phi) + intercept_1pct

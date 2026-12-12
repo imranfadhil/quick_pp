@@ -47,6 +47,7 @@ from quick_pp.app.backend.services.fluid_systems import (
     group_rows_by_system,
     infer_hc_phase,
     load_fluid_system_rows,
+    resolve_water_salinity_and_rw,
 )
 from quick_pp.app.backend.services.rock_typing import (
     _compute_fzi_data_sync,
@@ -187,6 +188,7 @@ from quick_pp.saturation import (
     estimate_qv,
     estimate_qvn,
     estimate_rw_temperature_salinity,
+    estimate_rwa,
     estimate_rwb,
     estimate_swb,
     extract_fluid_contacts_and_limits,
@@ -1563,6 +1565,7 @@ def _compute_continuous_rho_fluid(
     badhole_mask: Optional[pd.Series] = None,
     hole_sections: Optional[List[Dict[str, Any]]] = None,
     vshale: Optional[np.ndarray] = None,
+    project_id: Optional[int] = None,
 ) -> Dict[str, np.ndarray]:
     """Run the continuous RHO_FL engine for the valid samples of a well.
 
@@ -1650,6 +1653,53 @@ def _compute_continuous_rho_fluid(
     temp_arr = np.asarray(fluids["TEMP_FL"], dtype=float)
     pres_arr = np.asarray(fluids["PRES_FL"], dtype=float)
     rho_w_profile = np.asarray(fluids["RHO_W"], dtype=float)
+    rho_o_app_arr = np.asarray(fluids["RHO_O_APP"], dtype=float)
+    rho_g_app_arr = np.asarray(fluids["RHO_G_APP"], dtype=float)
+    fs_rows_fd = (
+        load_fluid_system_rows(project_id, df) if project_id is not None else None
+    )
+    if fs_rows_fd is not None and fs_rows_fd.systems:
+        for fs_key, fs_mask in group_rows_by_system(fs_rows_fd):
+            if not fs_key:
+                continue
+            sys_vals = fs_rows_fd.systems[fs_key]
+            fs_sal_arr = fs_rows_fd.array("formation_water_salinity_ppm")[fs_mask]
+            sys_sal = (
+                float(np.nanmedian(fs_sal_arr))
+                if np.isfinite(fs_sal_arr).any()
+                else float(cfg.water_salinity_ppm)
+            )
+            sys_api = (
+                float(sys_vals["oil_api"])
+                if sys_vals.get("oil_api") is not None
+                else float(cfg.oil_api)
+            )
+            sys_gor = (
+                float(sys_vals["gor_scf_stb"])
+                if sys_vals.get("gor_scf_stb") is not None
+                else float(cfg.gor_scf_stb)
+            )
+            sys_sg = (
+                float(sys_vals["gas_sg"])
+                if sys_vals.get("gas_sg") is not None
+                else float(cfg.gas_gravity)
+            )
+            sub_fl = estimate_fluid_properties(
+                tvd=tvd_m[fs_mask],
+                temp_grad=cfg.temp_grad,
+                surf_temp=cfg.surf_temp,
+                pres_grad=cfg.pres_grad,
+                surf_pres=cfg.surf_pres,
+                gas_gravity=sys_sg,
+                oil_api=sys_api,
+                gor=sys_gor * SCF_STB_TO_SM3_SM3,
+                salinity_ppm=sys_sal,
+                temp_curve=temp_curve[fs_mask] if temp_curve is not None else None,
+                pres_curve=pres_curve[fs_mask] if pres_curve is not None else None,
+            )
+            rho_w_profile[fs_mask] = np.asarray(sub_fl["RHO_W"], dtype=float)
+            rho_o_app_arr[fs_mask] = np.asarray(sub_fl["RHO_O_APP"], dtype=float)
+            rho_g_app_arr[fs_mask] = np.asarray(sub_fl["RHO_G_APP"], dtype=float)
 
     fluid_zone = _resolve_fluid_zone_array(df, depth, contacts)
 
@@ -1679,8 +1729,6 @@ def _compute_continuous_rho_fluid(
         gas_frac = np.divide(
             gas_w, total_w, out=np.zeros_like(gas_w), where=total_w > 0
         )
-    rho_o_app_arr = np.asarray(fluids["RHO_O_APP"], dtype=float)
-    rho_g_app_arr = np.asarray(fluids["RHO_G_APP"], dtype=float)
     rho_h_from_flags = oil_frac * rho_o_app_arr + gas_frac * rho_g_app_arr
     rho_h_app = np.where(
         fluid_zone == "GAS",
@@ -1806,9 +1854,13 @@ def _compute_continuous_rho_fluid(
             if rt is not None:
                 break
 
-    # Downhole Rw for the Sw fallback.
+    # Downhole Rw for the Sw fallback (respects project Fluid Systems when available).
     if cfg.rw is not None and cfg.rw > 0:
         rw_downhole = np.full(n, float(cfg.rw), dtype=float)
+    elif fs_rows_fd is not None and fs_rows_fd.systems:
+        _, rw_downhole, _, _ = resolve_water_salinity_and_rw(
+            fs_rows_fd, temp_arr, default_salinity=max(cfg.water_salinity_ppm, 100.0)
+        )
     else:
         rw_downhole = np.asarray(
             estimate_rw_temperature_salinity(
@@ -4333,8 +4385,14 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
     use_fluid_systems: bool = Field(
         True,
         description=(
-            "Use project Fluids salinity per pressure system (via formation tops); "
+            "Use project Fluids salinity / measured Rw_ref per pressure system (via formation tops); "
             "water_salinity is the fallback for untagged/blank intervals"
+        ),
+    )
+    use_fpt_temp: bool = Field(
+        True,
+        description=(
+            "Calibrate formation temperature profile to FPT/MDT static temperature measurements when present"
         ),
     )
     temp_gradient: float = Field(
@@ -11505,6 +11563,7 @@ def workspace_porosity(
                 badhole_mask=bh_mask.loc[valid_mask],
                 hole_sections=hs_for_rho,
                 vshale=vsh_for_rho,
+                project_id=project_id,
             )
             phid_engine = np.asarray(rho_fl_result["PHID"], dtype=float)
             phid_v = np.where(np.isfinite(phid_engine), phid_engine, phid_v)
@@ -14068,19 +14127,155 @@ def workspace_saturation(
             else pd.Series(np.nan, index=df.index, dtype=float)
         )
 
-        # 1. Temperature gradient & Rw (aligned on every depth row)
-        tvd_arr = tvdss.to_numpy(dtype=float)
+        # 1. Formation temperature profile SSOT & Rw (aligned on every depth row)
+        # Prefer TVD below mudline (offshore) or TVD below ground level (onshore) for linear
+        # geothermal gradient; then refine with FPT/MDT static temperatures, TEMP log, or ENV_TEMP_C.
+        well_hdr_sat: Dict[str, Any] = {}
+        fpt_temp_pts: List[Tuple[float, float]] = []
+        try:
+            with get_db() as _t_session:
+                _t_proj = db_objects.Project.load(_t_session, project_id=project_id)
+                if well_name in set(_t_proj.get_well_names()):
+                    _t_well = _t_proj.get_well(well_name)
+                    if isinstance(_t_well.header_data, dict):
+                        well_hdr_sat = dict(_t_well.header_data)
+                    if req.use_fpt_temp:
+                        for _pt in (
+                            getattr(_t_well._orm_well, "pressure_tests", []) or []
+                        ):
+                            t_raw = getattr(_pt, "temperature", None)
+                            d_raw = getattr(_pt, "tvdss", None)
+                            if d_raw is None:
+                                d_raw = getattr(_pt, "depth", None)
+                            if t_raw is None or d_raw is None:
+                                continue
+                            try:
+                                tv = float(t_raw)
+                                dv = float(d_raw)
+                            except (TypeError, ValueError):
+                                continue
+                            if not (np.isfinite(tv) and np.isfinite(dv) and tv > 0):
+                                continue
+                            t_uom = str(
+                                getattr(_pt, "temperature_uom", "") or ""
+                            ).lower()
+                            if "f" in t_uom and "c" not in t_uom:
+                                tv = (tv - 32.0) * 5.0 / 9.0
+                            if 5.0 <= tv <= 260.0:
+                                fpt_temp_pts.append((dv, tv))
+        except Exception:
+            well_hdr_sat = {}
+            fpt_temp_pts = []
+
+        def _hdr_float(*keys: str) -> Optional[float]:
+            for k in keys:
+                v = well_hdr_sat.get(k)
+                if v is None:
+                    continue
+                try:
+                    fv = float(v)
+                    if np.isfinite(fv):
+                        return fv
+                except (TypeError, ValueError):
+                    continue
+            return None
+
+        water_depth_m = _hdr_float("water_depth", "WATER_DEPTH", "wd", "WD")
+        df_elev_m = _hdr_float(
+            "df_elevation", "DF_ELEVATION", "kb", "KB", "ekb", "EKB", "dfe", "DFE"
+        )
+        gl_elev_m = _hdr_float("gl_elevation", "GL_ELEVATION", "gl", "GL", "egl", "EGL")
+
+        tvd_base_col = next(
+            (c for c in ("TVD", "TVDSS", "DEPTH") if c in df.columns), "DEPTH"
+        )
+        tvd_base_arr = (
+            pd.to_numeric(df[tvd_base_col], errors="coerce")
+            .fillna(depth)
+            .to_numpy(dtype=float)
+        )
+        tvdss_arr = tvdss.to_numpy(dtype=float)
+
+        if water_depth_m is not None and water_depth_m > 0.0 and "TVDSS" in df.columns:
+            # Offshore: reference geothermal gradient below seabed (mudline)
+            tvd_geoth_arr = np.maximum(tvdss_arr - water_depth_m, 0.0)
+            temp_source = "linear_tvd_bml"
+            fpt_offset = water_depth_m
+        elif (
+            df_elev_m is not None
+            and gl_elev_m is not None
+            and df_elev_m >= gl_elev_m
+            and "TVD" in df.columns
+        ):
+            # Onshore: reference geothermal gradient below ground level
+            gl_gap = max(df_elev_m - gl_elev_m, 0.0)
+            tvd_geoth_arr = np.maximum(tvd_base_arr - gl_gap, 0.0)
+            temp_source = "linear_tvd_gl"
+            fpt_offset = 0.0
+        else:
+            tvd_geoth_arr = np.maximum(tvdss_arr, 0.0)
+            temp_source = "linear_tvd"
+            fpt_offset = 0.0
+
+        surf_temp_c = (
+            (float(req.surface_temp) - 32.0) * 5.0 / 9.0
+            if req.meas_system.lower() == "imperial"
+            else float(req.surface_temp)
+        )
         if req.meas_system.lower() == "imperial":
-            # Convert TVD (m) to kft, compute T in °F, then convert to °C for Crain/Juhasz formulas
-            tvd_kft = tvd_arr * 3.28084 / 1000.0
+            # Convert TVD (m) to kft, compute T in °F, then convert to °C for Bateman-Konen/Juhasz formulas
+            tvd_kft = tvd_geoth_arr * 3.28084 / 1000.0
             temp_f = float(req.surface_temp) + float(req.temp_gradient) * tvd_kft
             temp_grad_arr = np.clip((temp_f - 32.0) * 5.0 / 9.0, 5.0, 250.0)
         else:
             temp_grad_arr = np.clip(
-                float(req.surface_temp) + float(req.temp_gradient) * (tvd_arr / 1000.0),
+                float(req.surface_temp)
+                + float(req.temp_gradient) * (tvd_geoth_arr / 1000.0),
                 5.0,
                 250.0,
             )
+
+        # Calibrate to FPT/MDT static temperatures when present (more accurate than uncorrected BHT)
+        if req.use_fpt_temp and fpt_temp_pts:
+            fpt_z = np.maximum(
+                np.array([p[0] - fpt_offset for p in fpt_temp_pts], dtype=float), 0.0
+            )
+            fpt_t = np.array([p[1] for p in fpt_temp_pts], dtype=float)
+            if len(fpt_z) >= 2 and float(np.ptp(fpt_z)) >= 50.0:
+                slope_c_m, intercept_c = np.polyfit(fpt_z, fpt_t, 1)
+                if 0.005 <= slope_c_m <= 0.12:
+                    temp_grad_arr = np.clip(
+                        intercept_c + slope_c_m * tvd_geoth_arr, 5.0, 250.0
+                    )
+                    temp_source = "fpt_static_temp"
+            elif float(np.nanmedian(fpt_z)) > 50.0:
+                med_z = float(np.nanmedian(fpt_z))
+                med_t = float(np.nanmedian(fpt_t))
+                eff_grad = (med_t - surf_temp_c) / med_z
+                if 0.005 <= eff_grad <= 0.12:
+                    temp_grad_arr = np.clip(
+                        surf_temp_c + eff_grad * tvd_geoth_arr, 5.0, 250.0
+                    )
+                    temp_source = "fpt_static_temp"
+
+        # Measured borehole/formation temperature log (lower precedence than ENV_TEMP_C)
+        for _tcol in ("TEMP", "TEMPERATURE"):
+            if (
+                _tcol in df.columns
+                and pd.to_numeric(df[_tcol], errors="coerce").notna().any()
+            ):
+                log_t_arr = pd.to_numeric(df[_tcol], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                if np.isfinite(log_t_arr).any():
+                    temp_grad_arr = np.where(
+                        np.isfinite(log_t_arr),
+                        np.clip(log_t_arr, 2.0, 250.0),
+                        temp_grad_arr,
+                    )
+                    temp_source = f"curve:{_tcol}"
+                    break
+
         if (
             req.use_env_corrected
             and "ENV_TEMP_C" in df.columns
@@ -14094,26 +14289,28 @@ def workspace_saturation(
                 np.clip(env_t_arr, 2.0, 250.0),
                 temp_grad_arr,
             )
+            temp_source = "env_temp_c"
 
         salinity_default = max(float(req.water_salinity), 100.0)
-        sal_arr = np.full(len(df), salinity_default, dtype=float)
+        fs_rows_sat = None
         fluid_salinity_meta: Optional[Dict[str, Any]] = None
         if req.use_fluid_systems:
-            fs_rows = load_fluid_system_rows(project_id, df)
-            sal_fs, n_fs = fs_rows.with_default(
-                "formation_water_salinity_ppm", salinity_default
+            fs_rows_sat = load_fluid_system_rows(project_id, df)
+            sal_arr, rw_salinity_arr, _, fluid_salinity_meta = (
+                resolve_water_salinity_and_rw(
+                    fs_rows_sat, temp_grad_arr, default_salinity=salinity_default
+                )
             )
-            if n_fs:
-                sal_arr = np.maximum(sal_fs, 100.0)
-                fluid_salinity_meta = fs_rows.summary("formation_water_salinity_ppm")
-        # Scalar used by correlations that take a single salinity (continuous m, metadata)
+        else:
+            sal_arr = np.full(len(df), salinity_default, dtype=float)
+            rw_salinity_arr = np.asarray(
+                estimate_rw_temperature_salinity(temp_grad_arr, sal_arr),
+                dtype=float,
+            ).ravel()
+        # Median scalar for legacy summary metadata
         salinity_ppm = (
             float(np.nanmedian(sal_arr)) if len(sal_arr) else salinity_default
         )
-        rw_salinity_arr = np.asarray(
-            estimate_rw_temperature_salinity(temp_grad_arr, sal_arr),
-            dtype=float,
-        ).ravel()
 
         use_pickett_rw = (
             req.rw_mode.lower() == "pickett"
@@ -14128,6 +14325,7 @@ def workspace_saturation(
         b_arr = np.asarray(
             estimate_b_waxman_smits(temp_grad_arr, rw_arr), dtype=float
         ).ravel()
+        sal_s = pd.Series(sal_arr, index=df.index, dtype=float)
 
         temp_grad_s = pd.Series(temp_grad_arr, index=df.index, dtype=float)
         rw_s = pd.Series(rw_arr, index=df.index, dtype=float)
@@ -14223,7 +14421,7 @@ def workspace_saturation(
                 slope=req.water_leg_slope,
                 intercept=req.water_leg_intercept,
                 default_m=float(req.m),
-                salinity_ppm=salinity_ppm,
+                salinity_ppm=sal_arr,
             )
             m_calc_s = pd.Series(m_calc_arr, index=df.index, dtype=float)
             if phie_eval.notna().any():
@@ -14234,7 +14432,7 @@ def workspace_saturation(
                     slope=req.water_leg_slope,
                     intercept=req.water_leg_intercept,
                     default_m=float(req.m),
-                    salinity_ppm=salinity_ppm,
+                    salinity_ppm=sal_arr,
                 )
                 m_calc_phie_s = pd.Series(m_calc_phie_arr, index=df.index, dtype=float)
             else:
@@ -14656,6 +14854,100 @@ def workspace_saturation(
                 f"{n_below_swb} samples have SWT below the clay-bound water fraction (1 - PHIE/PHIT); "
                 "SWE is clipped to 0 there."
             )
+        # Apparent formation water resistivity QC curve Rwa = Rt * phit^m / a
+        m_for_rwa = (
+            m_calc_s.to_numpy(dtype=float)
+            if req.apply_continuous_m
+            else np.full(len(df), float(req.m), dtype=float)
+        )
+        rwa_s = pd.Series(
+            estimate_rwa(
+                rt.to_numpy(dtype=float),
+                phit.to_numpy(dtype=float),
+                a=a_eff,
+                m=m_for_rwa,
+            ),
+            index=df.index,
+            dtype=float,
+        )
+
+        # Per-pressure-system salinity / Rw / Dual-Water reversal QC
+        per_system_qc: List[Dict[str, Any]] = []
+        if fs_rows_sat is not None and fs_rows_sat.systems:
+            qc_groups = [
+                (
+                    (fs_rows_sat.systems[k]["name"] if k else "Fallback (untagged)"),
+                    m_arr,
+                )
+                for k, m_arr in group_rows_by_system(fs_rows_sat)
+            ]
+        else:
+            qc_groups = [("Default", np.ones(len(df), dtype=bool))]
+
+        rwb_np = rwb_s.to_numpy(dtype=float)
+        rw_np = rw_s.to_numpy(dtype=float)
+        rwa_np = rwa_s.to_numpy(dtype=float)
+        for sys_label, g_mask in qc_groups:
+            if not np.any(g_mask):
+                continue
+            g_sal = sal_arr[g_mask]
+            g_rw = rw_np[g_mask]
+            g_rwb = rwb_np[g_mask]
+            g_rwa = rwa_np[g_mask]
+            med_sal_g = (
+                float(np.nanmedian(g_sal)) if np.isfinite(g_sal).any() else float("nan")
+            )
+            med_rw_g = (
+                float(np.nanmedian(g_rw)) if np.isfinite(g_rw).any() else float("nan")
+            )
+            med_rwb_g = (
+                float(np.nanmedian(g_rwb)) if np.isfinite(g_rwb).any() else float("nan")
+            )
+            p10_rwa_g = (
+                float(np.nanpercentile(g_rwa[np.isfinite(g_rwa)], 10))
+                if np.isfinite(g_rwa).any()
+                else float("nan")
+            )
+            is_rev_g = bool(
+                np.isfinite(med_rwb_g)
+                and np.isfinite(med_rw_g)
+                and med_rw_g > 0
+                and med_rwb_g > med_rw_g * 1.05
+            )
+            is_low_sal_g = bool(np.isfinite(med_sal_g) and med_sal_g < 10_000.0)
+            is_high_sal_g = bool(np.isfinite(med_sal_g) and med_sal_g > 260_000.0)
+            per_system_qc.append(
+                {
+                    "system": sys_label,
+                    "rows": int(np.sum(g_mask)),
+                    "salinity_p50": round(med_sal_g, 1)
+                    if np.isfinite(med_sal_g)
+                    else None,
+                    "rw_p50": round(med_rw_g, 4) if np.isfinite(med_rw_g) else None,
+                    "rwb_p50": round(med_rwb_g, 4) if np.isfinite(med_rwb_g) else None,
+                    "rwa_p10": round(p10_rwa_g, 4) if np.isfinite(p10_rwa_g) else None,
+                    "salinity_reversal": is_rev_g,
+                    "low_salinity": is_low_sal_g,
+                    "above_halite_sat": is_high_sal_g,
+                }
+            )
+            prefix = f"[{sys_label}] " if len(qc_groups) > 1 else ""
+            if req.method.lower() == "dual_water" and is_rev_g and len(qc_groups) > 1:
+                sat_warnings.append(
+                    f"{prefix}Dual Water Rwb (P50 {med_rwb_g:.3f} ohm.m) exceeds formation Rw "
+                    f"(P50 {med_rw_g:.3f} ohm.m): salinity-reversal regime in shaly beds."
+                )
+            if req.method.lower() == "archie" and is_low_sal_g:
+                sat_warnings.append(
+                    f"{prefix}Low formation water salinity ({med_sal_g:,.0f} ppm < 10,000 ppm): "
+                    "clay/surface conductivity can dominate resistivity; consider Waxman-Smits or Dual Water instead of Archie."
+                )
+            if is_high_sal_g:
+                sat_warnings.append(
+                    f"{prefix}Formation water salinity ({med_sal_g:,.0f} ppm) exceeds surface halite saturation (~260,000 ppm wt); "
+                    "verify units (ppm wt vs mg/L) and brine density."
+                )
+
         bvw_s = phit_bulk * primary_swt
 
         # Crossplot helper columns (CWA vs VCLAY/PHIT)
@@ -15154,7 +15446,10 @@ def workspace_saturation(
                 "PHIT": phit_bulk,
                 "VCLAY": vclay_bulk,
                 "TEMP_GRAD": temp_grad_s,
+                "TEMP_C": temp_grad_s,
                 "RW": rw_s,
+                "RW_SAL": sal_s,
+                "RWA": rwa_s,
                 "SWB": swb_bulk_s,
                 "RWB": rwb_s,
                 "B": b_s,
@@ -15202,6 +15497,9 @@ def workspace_saturation(
         save_sat_cols = [
             "DEPTH",
             "SWT",
+            "RW",
+            "RW_SAL",
+            "RWA",
             "SXOT",
             "SXOE",
             "SXO_TIER",
@@ -15289,6 +15587,9 @@ def workspace_saturation(
                 "apply_continuous_m": bool(req.apply_continuous_m),
                 "continuous_m_model": str(req.continuous_m_model or "constant"),
                 "water_salinity": float(salinity_ppm),
+                "use_fluid_systems": bool(req.use_fluid_systems),
+                "fluid_systems_salinity": fluid_salinity_meta,
+                "temp_source": temp_source,
                 "rw_val": float(np.nanmedian(rw_arr)) if len(rw_arr) > 0 else 0.08,
                 "qv_method": str(req.qv_method or "cec"),
                 "cec_clay": float(req.cec_clay),
@@ -15344,6 +15645,16 @@ def workspace_saturation(
             "saved_rows": saved_rows,
             "contacts": detected_contacts,
             "flushed_zone_qc": flushed_zone_qc,
+            "temp_source": temp_source,
+            "temp_range_c": (
+                [
+                    round(float(np.nanmin(temp_grad_arr)), 1),
+                    round(float(np.nanmax(temp_grad_arr)), 1),
+                ]
+                if len(temp_grad_arr) > 0 and np.isfinite(temp_grad_arr).any()
+                else None
+            ),
+            "per_system_qc": per_system_qc,
             "fluid_systems_applied": (
                 {
                     "water_salinity": fluid_salinity_meta,
@@ -15361,6 +15672,8 @@ def workspace_saturation(
                 "SWT_INDONESIAN": _curve_summary_stats(swt_indonesian_s),
                 "SWT_DUAL_WATER": _curve_summary_stats(swt_dual_water_s),
                 "RW": _curve_summary_stats(rw_s),
+                "RW_SAL": _curve_summary_stats(sal_s),
+                "RWA": _curve_summary_stats(rwa_s),
                 "SWB": _curve_summary_stats(swb_bulk_s),
                 "RWB": _curve_summary_stats(rwb_s),
                 "GAS_FLAG": _curve_summary_stats(gas_flag_s),
@@ -15840,6 +16153,58 @@ def workspace_reservoir_summary(
             unc_model = "carbonate" if lith_key in ("carbonate", "carb") else "ssc"
             sat_key = (req.saturation_method or "waxman_smits").lower().strip()
             unc_sat_method = "archie" if sat_key == "archie" else "waxman_smits"
+            unc_rw_base: Optional[np.ndarray] = None
+            unc_rw_rel_unc: Optional[np.ndarray] = None
+            unc_temp_arr: Optional[np.ndarray] = None
+            try:
+                unc_fs_rows = load_fluid_system_rows(project_id, df)
+                if unc_fs_rows.systems:
+                    tvd_u_col = next(
+                        (c for c in ("TVDSS", "TVD", "DEPTH") if c in df.columns),
+                        "DEPTH",
+                    )
+                    tvd_u = (
+                        pd.to_numeric(df[tvd_u_col], errors="coerce")
+                        .fillna(1500.0)
+                        .to_numpy(dtype=float)
+                    )
+                    if (
+                        "TEMP_C" in df.columns
+                        and pd.to_numeric(df["TEMP_C"], errors="coerce").notna().any()
+                    ):
+                        unc_temp_arr = (
+                            pd.to_numeric(df["TEMP_C"], errors="coerce")
+                            .fillna(25.0 + 30.0 * tvd_u / 1000.0)
+                            .to_numpy(dtype=float)
+                        )
+                    elif (
+                        "ENV_TEMP_C" in df.columns
+                        and pd.to_numeric(df["ENV_TEMP_C"], errors="coerce")
+                        .notna()
+                        .any()
+                    ):
+                        unc_temp_arr = (
+                            pd.to_numeric(df["ENV_TEMP_C"], errors="coerce")
+                            .fillna(25.0 + 30.0 * tvd_u / 1000.0)
+                            .to_numpy(dtype=float)
+                        )
+                    else:
+                        unc_temp_arr = np.clip(
+                            25.0 + 30.0 * np.maximum(tvd_u, 0.0) / 1000.0, 5.0, 250.0
+                        )
+                    _, unc_rw_base, unc_rw_rel_unc, unc_fs_meta = (
+                        resolve_water_salinity_and_rw(
+                            unc_fs_rows,
+                            unc_temp_arr,
+                            default_salinity=float(req.water_salinity or 35000.0),
+                        )
+                    )
+                    if unc_fs_meta is None:
+                        unc_rw_base = None
+                        unc_rw_rel_unc = None
+            except Exception:
+                unc_rw_base = None
+                unc_rw_rel_unc = None
             unc_res = calc_stochastic_reservoir_summary(
                 df=df,
                 cutoffs=lib_cutoffs,
@@ -15849,6 +16214,9 @@ def workspace_reservoir_summary(
                 param_bounds=req.param_bounds,
                 sat_basis=active_sat_basis,
                 water_salinity=req.water_salinity,
+                rw_baseline=unc_rw_base,
+                rw_rel_uncertainty=unc_rw_rel_unc,
+                temp_grad=unc_temp_arr,
             )
             cpi_cols = [
                 c

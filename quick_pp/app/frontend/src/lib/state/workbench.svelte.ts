@@ -356,6 +356,10 @@ export interface SaturationModelParams {
 	rwMode: 'salinity_temp' | 'pickett';
 	measSystem: 'metric' | 'imperial';
 	waterSalinity: number;
+	/** Use project Fluids salinity / measured Rw_ref per pressure system (default true). */
+	useFluidSystems: boolean;
+	/** Calibrate formation temperature to FPT/MDT static temperatures when present (default true). */
+	useFptTemp: boolean;
 	rwPickett: number;
 	a: number;
 	m: number;
@@ -554,6 +558,7 @@ export interface EnvCorrectionParams {
 	nphiMatrixTo: 'none' | 'limestone' | 'sandstone' | 'dolomite';
 	skipCurves: string[];
 	formationSalinityPpm: number;
+	useFluidSystems: boolean;
 	rhoMudcake: number;
 	washoutThold: number;
 }
@@ -1571,6 +1576,8 @@ class WorkbenchState {
 		rwMode: 'salinity_temp',
 		measSystem: 'metric',
 		waterSalinity: 35000,
+		useFluidSystems: true,
+		useFptTemp: true,
 		rwPickett: 0.08,
 		a: 1.0,
 		m: 2.0,
@@ -1737,6 +1744,7 @@ class WorkbenchState {
 		nphiMatrixTo: 'none',
 		skipCurves: [],
 		formationSalinityPpm: 35000,
+		useFluidSystems: true,
 		rhoMudcake: 1.5,
 		washoutThold: 2.0
 	});

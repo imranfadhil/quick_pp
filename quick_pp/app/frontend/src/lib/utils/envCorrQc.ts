@@ -232,7 +232,8 @@ function isFiniteNum(v: unknown): v is number {
 function rwFromSalinity(tempC: number, salinityPpm: number): number {
 	const sal = Math.max(salinityPpm, 100.0);
 	const tempF = Math.max((tempC * 9.0) / 5.0 + 32.0, 40.0);
-	return Math.pow(400000.0 / (sal * tempF), 0.88);
+	const rw75 = 0.0123 + 3647.5 / Math.pow(sal, 0.955);
+	return (rw75 * (75.0 + 6.77)) / (tempF + 6.77);
 }
 
 function arpsResistivity(r1: number, t1C: number, t2C: number): number {
