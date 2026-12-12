@@ -70,7 +70,17 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 			potassiumCurve: 'POTA',
 			gammaClean: 20,
 			gammaShale: 120,
+			gammaCleanBottom: null,
+			gammaShaleBottom: null,
 			gammaEndpoints: {},
+			vshGrTransform: 'linear',
+			vshGrBaselineMode: 'constant',
+			grCleanBottom: null,
+			grClayBottom: null,
+			vshGrIntervals: [],
+			vshGrDepthBasis: 'md',
+			vshGrCompositeMode: 'none',
+			vshGrRhoShale: 2.65,
 			bulkGrClean: 20,
 			bulkGrShale: 120,
 			cgrThCoefficient: 4,
@@ -471,6 +481,7 @@ const REGISTRY: Record<ParamModuleKey, ParamAccessor> = {
 				workbench.lithoParams.bypassManualOverrides = prevBypass;
 			}
 			if (p?.litho && !p.litho.gammaEndpoints) workbench.lithoParams.gammaEndpoints = {};
+			if (p?.litho && !Array.isArray(p.litho.vshGrIntervals)) workbench.lithoParams.vshGrIntervals = [];
 			if (workbench.lithoParams.model === 'vsh_bulk') {
 				workbench.lithoParams.model = 'vsh_gr';
 				if (workbench.lithoParams.gammaSource === 'gr') {
@@ -602,6 +613,18 @@ function legacyWellEntry(
 			potassiumCurve: (cfg.gamma ?? cfg.bulk_shale)?.potassium_curve,
 			gammaClean: num((cfg.gamma ?? cfg.bulk_shale)?.gamma_clean),
 			gammaShale: num((cfg.gamma ?? cfg.bulk_shale)?.gamma_shale),
+			gammaCleanBottom: num(cfg.gamma?.gamma_clean_bottom),
+			gammaShaleBottom: num(cfg.gamma?.gamma_shale_bottom),
+			vshGrTransform: cfg.gamma?.vsh_gr_transform,
+			vshGrBaselineMode: cfg.gamma?.vsh_gr_baseline_mode,
+			grCleanBottom: num(cfg.gamma?.gr_clean_bottom),
+			grClayBottom: num(cfg.gamma?.gr_shale_bottom),
+			vshGrIntervals: Array.isArray(cfg.gamma?.vsh_gr_intervals)
+				? cfg.gamma.vsh_gr_intervals
+				: undefined,
+			vshGrDepthBasis: cfg.gamma?.vsh_gr_depth_basis,
+			vshGrCompositeMode: cfg.gamma?.vsh_gr_composite_mode,
+			vshGrRhoShale: num(cfg.gamma?.vsh_gr_rho_shale),
 			cgrThCoefficient: num((cfg.gamma ?? cfg.bulk_shale)?.cgr_th_coefficient),
 			cgrKCoefficient: num((cfg.gamma ?? cfg.bulk_shale)?.cgr_k_coefficient),
 			drySandNphi: sN,

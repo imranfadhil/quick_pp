@@ -15,7 +15,7 @@ import threading
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Optional, Tuple, TypeVar, Union
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, TypeVar, Union
 
 import numpy as np
 import pandas as pd
@@ -109,7 +109,14 @@ from quick_pp.geostatistics import (
     simulate_pfield_1d,
 )
 from quick_pp.las_handler import extract_las_metadata
-from quick_pp.lithology import gr_index, shale_volume_sp, spectral_cgr
+from quick_pp.lithology import (
+    apply_vsh_gr_transform,
+    compute_vsh_gr_baselines,
+    gr_index,
+    normalize_vsh_gr_transform,
+    shale_volume_sp,
+    spectral_cgr,
+)
 from quick_pp.lithology.carbonate import Carbonate, sep_vug_poro
 from quick_pp.lithology.multi_mineral import MultiMineral
 from quick_pp.lithology.sand_shale import SandShale
@@ -2568,7 +2575,170 @@ def _apply_coal_badhole_manual_overrides(
     return coal_out, bh_out
 
 
-def _compute_vsh_gr_series(
+def _resolve_depth_and_tvd_arrays(
+    df: pd.DataFrame,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Return 1-D MD depth array and optional TVD/TVDSS array aligned to ``df``."""
+    n = len(df)
+    if "DEPTH" in df.columns:
+        depth_arr = pd.to_numeric(df["DEPTH"], errors="coerce").to_numpy(dtype=float)
+    elif "DEPT" in df.columns:
+        depth_arr = pd.to_numeric(df["DEPT"], errors="coerce").to_numpy(dtype=float)
+    else:
+        depth_arr = np.arange(n, dtype=float)
+
+    tvd_arr: Optional[np.ndarray] = None
+    for cand in ("TVD", "TVDSS", "TVD_SS", "TVD_SUBSEA"):
+        if cand in df.columns:
+            vals = pd.to_numeric(df[cand], errors="coerce").to_numpy(dtype=float)
+            if np.isfinite(vals).any():
+                tvd_arr = vals
+                break
+    return depth_arr, tvd_arr
+
+
+def _resolve_rhob_array(df: pd.DataFrame) -> Optional[np.ndarray]:
+    for cand in ("RHOB_HC", "RHOB"):
+        if cand in df.columns:
+            vals = pd.to_numeric(df[cand], errors="coerce").to_numpy(dtype=float)
+            if np.isfinite(vals).any():
+                return vals
+    return None
+
+
+def _apply_guarded_min_gr_dn(
+    vsh_gr: pd.Series,
+    vsh_dn: pd.Series,
+    df: pd.DataFrame,
+) -> pd.Series:
+    """Compute guarded ``min(VSH_GR, VSH_DN)`` excluding badhole, coal, and gas-effect rows.
+
+    Prevents gas-depressed NPHI or washout-corrupted RHOB from artificially pulling Vshale
+    down to zero while still preventing radioactive/arkosic sands from being condemned.
+    """
+    out = vsh_gr.copy()
+    both = vsh_gr.notna() & vsh_dn.notna()
+    if not both.any():
+        return out.clip(0.0, 1.0)
+
+    guarded = pd.Series(True, index=df.index, dtype=bool)
+    for flag_col in ("BADHOLE", "COAL_FLAG", "HC_FLAG", "GAS_FLAG"):
+        if flag_col in df.columns:
+            fvals = pd.to_numeric(df[flag_col], errors="coerce")
+            guarded &= ~(fvals.notna() & (fvals > 0.5))
+
+    # Gas-crossover guard: if apparent sandstone density porosity exceeds NPHI by > 0.06 v/v,
+    # N-D crossplot is gas-affected and must not pull Vsh below VSH_GR.
+    if "RHOB" in df.columns and "NPHI" in df.columns:
+        rhob_s = pd.to_numeric(df["RHOB"], errors="coerce")
+        nphi_s = pd.to_numeric(df["NPHI"], errors="coerce")
+        phid_est = (2.65 - rhob_s) / 1.65
+        gas_xover = rhob_s.notna() & nphi_s.notna() & ((phid_est - nphi_s) > 0.06)
+        guarded &= ~gas_xover
+
+    apply_mask = both & guarded
+    if apply_mask.any():
+        out.loc[apply_mask] = np.minimum(vsh_gr.loc[apply_mask], vsh_dn.loc[apply_mask])
+    return out.clip(0.0, 1.0)
+
+
+def _compute_gamma_vsh_from_series(
+    gr_s: pd.Series,
+    df: pd.DataFrame,
+    *,
+    clean_top: Optional[float],
+    shale_top: Optional[float],
+    clean_bottom: Optional[float] = None,
+    shale_bottom: Optional[float] = None,
+    baseline_mode: str = "constant",
+    intervals: Optional[Sequence[Any]] = None,
+    depth_basis: str = "md",
+    transform: str = "linear",
+    rho_shale: float = 2.65,
+) -> Tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
+    """Compute ``(vsh, igr, clean_line, shale_line)`` from a raw gamma-like series."""
+    idx = df.index
+    vsh_out = pd.Series(np.nan, index=idx, dtype=float)
+    igr_out = pd.Series(np.nan, index=idx, dtype=float)
+    clean_out = pd.Series(np.nan, index=idx, dtype=float)
+    shale_out = pd.Series(np.nan, index=idx, dtype=float)
+
+    valid_gr = gr_s.notna()
+    if not valid_gr.any():
+        return vsh_out, igr_out, clean_out, shale_out
+
+    canonical_transform = normalize_vsh_gr_transform(transform)
+    depth_arr, tvd_arr = _resolve_depth_and_tvd_arrays(df)
+    clean_arr, shale_arr, iv_transforms = compute_vsh_gr_baselines(
+        depth_arr,
+        gr_clean=clean_top,
+        gr_shale=shale_top,
+        gr_clean_bottom=clean_bottom,
+        gr_shale_bottom=shale_bottom,
+        baseline_mode=baseline_mode,
+        intervals=intervals,
+        depth_basis=depth_basis,
+        tvd=tvd_arr,
+    )
+
+    gr_arr = gr_s.to_numpy(dtype=float)
+    span_arr = shale_arr - clean_arr
+    has_valid_baseline = (
+        np.isfinite(clean_arr) & np.isfinite(shale_arr) & (span_arr > 1e-6)
+    )
+
+    if np.any(has_valid_baseline & valid_gr.to_numpy(dtype=bool)):
+        clean_out = pd.Series(clean_arr, index=idx, dtype=float)
+        shale_out = pd.Series(shale_arr, index=idx, dtype=float)
+        igr_arr = np.full(len(df), np.nan, dtype=float)
+        eval_mask = has_valid_baseline & valid_gr.to_numpy(dtype=bool)
+        igr_arr[eval_mask] = np.clip(
+            (gr_arr[eval_mask] - clean_arr[eval_mask]) / span_arr[eval_mask], 0.0, 1.0
+        )
+    else:
+        igr_arr = np.full(len(df), np.nan, dtype=float)
+        valid_np = valid_gr.to_numpy(dtype=bool)
+        igr_arr[valid_np] = np.clip(
+            np.asarray(gr_index(gr_arr[valid_np]), dtype=float).ravel(), 0.0, 1.0
+        )
+
+    rhob_arr = (
+        _resolve_rhob_array(df) if canonical_transform == "density_ratio" else None
+    )
+    vsh_arr = np.asarray(
+        apply_vsh_gr_transform(
+            igr_arr,
+            method=canonical_transform,
+            rhob=rhob_arr,
+            rho_shale=rho_shale,
+        ),
+        dtype=float,
+    )
+
+    # Apply any per-interval transform overrides cleanly
+    has_iv_override = any(t is not None for t in iv_transforms)
+    if has_iv_override:
+        rhob_full = _resolve_rhob_array(df)
+        for tr_name in {t for t in iv_transforms if t is not None}:
+            tr_mask = np.array([t == tr_name for t in iv_transforms], dtype=bool)
+            if not np.any(tr_mask):
+                continue
+            vsh_arr[tr_mask] = np.asarray(
+                apply_vsh_gr_transform(
+                    igr_arr[tr_mask],
+                    method=tr_name,
+                    rhob=rhob_full[tr_mask] if rhob_full is not None else None,
+                    rho_shale=rho_shale,
+                ),
+                dtype=float,
+            )
+
+    igr_out = pd.Series(igr_arr, index=idx, dtype=float).clip(0.0, 1.0)
+    vsh_out = pd.Series(vsh_arr, index=idx, dtype=float).clip(0.0, 1.0)
+    return vsh_out, igr_out, clean_out, shale_out
+
+
+def _compute_vsh_gr_bundle(
     df: pd.DataFrame,
     gr_clean: Optional[float] = None,
     gr_clay: Optional[float] = None,
@@ -2586,18 +2756,28 @@ def _compute_vsh_gr_series(
     sp_shale: Optional[float] = None,
     sp_detrend: bool = True,
     sp_polarity: str = "normal",
-) -> pd.Series:
-    """Compute calibrated VSH series in [0, 1] from GR, CGR, derived CGR, SP, or min(GR, SP).
+    vsh_gr_transform: str = "linear",
+    vsh_gr_baseline_mode: str = "constant",
+    gr_clean_bottom: Optional[float] = None,
+    gr_shale_bottom: Optional[float] = None,
+    gamma_clean_bottom: Optional[float] = None,
+    gamma_shale_bottom: Optional[float] = None,
+    vsh_gr_intervals: Optional[Sequence[Any]] = None,
+    vsh_gr_depth_basis: str = "md",
+    vsh_gr_rho_shale: float = 2.65,
+) -> Tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
+    """Compute calibrated ``(VSH_GR, IGR, GR_CLEAN_LINE, GR_SHALE_LINE)`` in [0, 1].
 
-    When ``use_enhanced`` is set and ``GR_ENH`` is populated, the resolution-enhanced
-    gamma ray is used in place of the raw ``GR``.
+    Supports nonlinear GR transforms (Linear, Larionov Tertiary/Older, Clavier, Steiber,
+    Density-Ratio), constant/top-bottom/interval baselines (MD or TVD), spectral CGR,
+    SP (always linear), and ``min(GR, SP)``.
     """
-    out = pd.Series(np.nan, index=df.index, dtype=float)
+    nan_s = pd.Series(np.nan, index=df.index, dtype=float)
     source = (gamma_source or "gr").strip().lower()
 
     if source in ("sp", "min_gr_sp"):
         sp_name = (sp_curve or "SP").strip().upper()
-        vsh_sp = pd.Series(np.nan, index=df.index, dtype=float)
+        vsh_sp = nan_s.copy()
         if sp_name in df.columns:
             sp_s = pd.to_numeric(df[sp_name], errors="coerce")
             depth_s = (
@@ -2616,25 +2796,33 @@ def _compute_vsh_gr_series(
                     else None,
                     polarity=sp_polarity,
                 )
-                vsh_sp = pd.Series(vsh_sp_arr, index=df.index, dtype=float)
+                vsh_sp = pd.Series(vsh_sp_arr, index=df.index, dtype=float).clip(
+                    0.0, 1.0
+                )
         if source == "sp":
-            if vsh_sp.notna().any():
-                return vsh_sp.clip(0.0, 1.0)
-        else:
-            vsh_gr = _compute_vsh_gr_series(
-                df,
-                gr_clean=gr_clean,
-                gr_clay=gr_clay,
-                use_enhanced=use_enhanced,
-                gamma_source="gr",
-                gamma_clean=gamma_clean,
-                gamma_shale=gamma_shale,
-            )
-            both = vsh_gr.notna() & vsh_sp.notna()
-            combined = vsh_gr.copy()
-            combined.loc[both] = np.minimum(vsh_gr.loc[both], vsh_sp.loc[both])
-            combined = combined.where(combined.notna(), vsh_sp)
-            return combined.clip(0.0, 1.0)
+            return vsh_sp, vsh_sp.copy(), nan_s.copy(), nan_s.copy()
+
+        vsh_gr, igr_gr, clean_line, shale_line = _compute_vsh_gr_bundle(
+            df,
+            gr_clean=gr_clean,
+            gr_clay=gr_clay,
+            use_enhanced=use_enhanced,
+            gamma_source="gr",
+            gamma_clean=gamma_clean,
+            gamma_shale=gamma_shale,
+            vsh_gr_transform=vsh_gr_transform,
+            vsh_gr_baseline_mode=vsh_gr_baseline_mode,
+            gr_clean_bottom=gr_clean_bottom,
+            gr_shale_bottom=gr_shale_bottom,
+            vsh_gr_intervals=vsh_gr_intervals,
+            vsh_gr_depth_basis=vsh_gr_depth_basis,
+            vsh_gr_rho_shale=vsh_gr_rho_shale,
+        )
+        both = vsh_gr.notna() & vsh_sp.notna()
+        combined = vsh_gr.copy()
+        combined.loc[both] = np.minimum(vsh_gr.loc[both], vsh_sp.loc[both])
+        combined = combined.where(combined.notna(), vsh_sp).clip(0.0, 1.0)
+        return combined, igr_gr, clean_line, shale_line
 
     if source == "derived_cgr":
         th_name = (thorium_curve or "THOR").strip().upper()
@@ -2651,25 +2839,30 @@ def _compute_vsh_gr_series(
             )
             clean = gamma_clean if gamma_clean is not None else gr_clean
             shale = gamma_shale if gamma_shale is not None else gr_clay
-            if (
-                clean is not None
-                and shale is not None
-                and abs(float(shale) - float(clean)) > 1e-6
-            ):
-                valid_gr = gr_s.notna()
-                if valid_gr.any():
-                    out.loc[valid_gr] = (
-                        (gr_s.loc[valid_gr] - float(clean))
-                        / (float(shale) - float(clean))
-                    ).clip(0.0, 1.0)
-                    return out
-            valid_gr = gr_s.notna()
-            if valid_gr.any():
-                vsh_arr = np.asarray(
-                    gr_index(gr_s.loc[valid_gr].reset_index(drop=True)), dtype=float
-                ).ravel()
-                out.loc[valid_gr] = np.clip(vsh_arr, 0.0, 1.0)
-                return out
+            clean_bot = (
+                gamma_clean_bottom
+                if gamma_clean_bottom is not None
+                else gr_clean_bottom
+            )
+            shale_bot = (
+                gamma_shale_bottom
+                if gamma_shale_bottom is not None
+                else gr_shale_bottom
+            )
+            if gr_s.notna().any():
+                return _compute_gamma_vsh_from_series(
+                    gr_s,
+                    df,
+                    clean_top=clean,
+                    shale_top=shale,
+                    clean_bottom=clean_bot,
+                    shale_bottom=shale_bot,
+                    baseline_mode=vsh_gr_baseline_mode,
+                    intervals=vsh_gr_intervals,
+                    depth_basis=vsh_gr_depth_basis,
+                    transform=vsh_gr_transform,
+                    rho_shale=vsh_gr_rho_shale,
+                )
 
     elif source == "cgr":
         curve_name = (gamma_curve or "CGR").strip().upper()
@@ -2677,67 +2870,157 @@ def _compute_vsh_gr_series(
             gr_s = pd.to_numeric(df[curve_name], errors="coerce")
             clean = gamma_clean if gamma_clean is not None else gr_clean
             shale = gamma_shale if gamma_shale is not None else gr_clay
-            if (
-                clean is not None
-                and shale is not None
-                and abs(float(shale) - float(clean)) > 1e-6
-            ):
-                valid_gr = gr_s.notna()
-                if valid_gr.any():
-                    out.loc[valid_gr] = (
-                        (gr_s.loc[valid_gr] - float(clean))
-                        / (float(shale) - float(clean))
-                    ).clip(0.0, 1.0)
-                    return out
-            valid_gr = gr_s.notna()
-            if valid_gr.any():
-                vsh_arr = np.asarray(
-                    gr_index(gr_s.loc[valid_gr].reset_index(drop=True)), dtype=float
-                ).ravel()
-                out.loc[valid_gr] = np.clip(vsh_arr, 0.0, 1.0)
-                return out
+            clean_bot = (
+                gamma_clean_bottom
+                if gamma_clean_bottom is not None
+                else gr_clean_bottom
+            )
+            shale_bot = (
+                gamma_shale_bottom
+                if gamma_shale_bottom is not None
+                else gr_shale_bottom
+            )
+            if gr_s.notna().any():
+                return _compute_gamma_vsh_from_series(
+                    gr_s,
+                    df,
+                    clean_top=clean,
+                    shale_top=shale,
+                    clean_bottom=clean_bot,
+                    shale_bottom=shale_bot,
+                    baseline_mode=vsh_gr_baseline_mode,
+                    intervals=vsh_gr_intervals,
+                    depth_basis=vsh_gr_depth_basis,
+                    transform=vsh_gr_transform,
+                    rho_shale=vsh_gr_rho_shale,
+                )
 
     gr_col = "GR"
     if use_enhanced and "GR_ENH" in df.columns and df["GR_ENH"].notna().any():
         gr_col = "GR_ENH"
     clean = gr_clean if gr_clean is not None else gamma_clean
     shale = gr_clay if gr_clay is not None else gamma_shale
-    if (
-        gr_col in df.columns
-        and clean is not None
-        and shale is not None
-        and abs(float(shale) - float(clean)) > 1e-6
-    ):
+    clean_bot = gr_clean_bottom if gr_clean_bottom is not None else gamma_clean_bottom
+    shale_bot = gr_shale_bottom if gr_shale_bottom is not None else gamma_shale_bottom
+    has_explicit_gr_config = (
+        (vsh_gr_baseline_mode == "intervals" and bool(vsh_gr_intervals))
+        or (
+            clean is not None
+            and shale is not None
+            and abs(float(shale) - float(clean)) > 1e-6
+        )
+        or (
+            normalize_vsh_gr_transform(vsh_gr_transform) != "linear"
+            and gr_col in df.columns
+        )
+    )
+    if gr_col in df.columns and has_explicit_gr_config:
         gr_s = pd.to_numeric(df[gr_col], errors="coerce")
-        valid_gr = gr_s.notna()
-        if valid_gr.any():
-            out.loc[valid_gr] = (
-                (gr_s.loc[valid_gr] - float(clean)) / (float(shale) - float(clean))
-            ).clip(0.0, 1.0)
-            return out
+        if gr_s.notna().any():
+            return _compute_gamma_vsh_from_series(
+                gr_s,
+                df,
+                clean_top=clean,
+                shale_top=shale,
+                clean_bottom=clean_bot,
+                shale_bottom=shale_bot,
+                baseline_mode=vsh_gr_baseline_mode,
+                intervals=vsh_gr_intervals,
+                depth_basis=vsh_gr_depth_basis,
+                transform=vsh_gr_transform,
+                rho_shale=vsh_gr_rho_shale,
+            )
     if "VSH_GR" in df.columns:
         vsh_existing = pd.to_numeric(df["VSH_GR"], errors="coerce")
         if vsh_existing.notna().any():
-            return vsh_existing.clip(0.0, 1.0)
+            clipped = vsh_existing.clip(0.0, 1.0)
+            return clipped, clipped.copy(), nan_s.copy(), nan_s.copy()
     if gr_col not in df.columns:
-        return out
+        return nan_s, nan_s.copy(), nan_s.copy(), nan_s.copy()
     gr_s = pd.to_numeric(df[gr_col], errors="coerce")
-    valid_gr = gr_s.notna()
-    if not valid_gr.any():
-        return out
-    vsh_arr = np.asarray(
-        gr_index(gr_s.loc[valid_gr].reset_index(drop=True)), dtype=float
-    ).ravel()
-    out.loc[valid_gr] = np.clip(vsh_arr, 0.0, 1.0)
-    return out
+    if not gr_s.notna().any():
+        return nan_s, nan_s.copy(), nan_s.copy(), nan_s.copy()
+    return _compute_gamma_vsh_from_series(
+        gr_s,
+        df,
+        clean_top=clean,
+        shale_top=shale,
+        clean_bottom=clean_bot,
+        shale_bottom=shale_bot,
+        baseline_mode=vsh_gr_baseline_mode,
+        intervals=vsh_gr_intervals,
+        depth_basis=vsh_gr_depth_basis,
+        transform=vsh_gr_transform,
+        rho_shale=vsh_gr_rho_shale,
+    )
 
 
-def _compute_vsh_from_request(
+def _compute_vsh_gr_series(
+    df: pd.DataFrame,
+    gr_clean: Optional[float] = None,
+    gr_clay: Optional[float] = None,
+    use_enhanced: bool = False,
+    gamma_source: str = "gr",
+    gamma_curve: str = "CGR",
+    thorium_curve: str = "THOR",
+    potassium_curve: str = "POTA",
+    gamma_clean: Optional[float] = None,
+    gamma_shale: Optional[float] = None,
+    cgr_th_coefficient: float = 4.0,
+    cgr_k_coefficient: float = 16.0,
+    sp_curve: str = "SP",
+    sp_clean: Optional[float] = None,
+    sp_shale: Optional[float] = None,
+    sp_detrend: bool = True,
+    sp_polarity: str = "normal",
+    vsh_gr_transform: str = "linear",
+    vsh_gr_baseline_mode: str = "constant",
+    gr_clean_bottom: Optional[float] = None,
+    gr_shale_bottom: Optional[float] = None,
+    gamma_clean_bottom: Optional[float] = None,
+    gamma_shale_bottom: Optional[float] = None,
+    vsh_gr_intervals: Optional[Sequence[Any]] = None,
+    vsh_gr_depth_basis: str = "md",
+    vsh_gr_rho_shale: float = 2.65,
+) -> pd.Series:
+    """Compute calibrated VSH series in [0, 1] from GR, CGR, derived CGR, SP, or min(GR, SP)."""
+    vsh_s, _, _, _ = _compute_vsh_gr_bundle(
+        df,
+        gr_clean=gr_clean,
+        gr_clay=gr_clay,
+        use_enhanced=use_enhanced,
+        gamma_source=gamma_source,
+        gamma_curve=gamma_curve,
+        thorium_curve=thorium_curve,
+        potassium_curve=potassium_curve,
+        gamma_clean=gamma_clean,
+        gamma_shale=gamma_shale,
+        cgr_th_coefficient=cgr_th_coefficient,
+        cgr_k_coefficient=cgr_k_coefficient,
+        sp_curve=sp_curve,
+        sp_clean=sp_clean,
+        sp_shale=sp_shale,
+        sp_detrend=sp_detrend,
+        sp_polarity=sp_polarity,
+        vsh_gr_transform=vsh_gr_transform,
+        vsh_gr_baseline_mode=vsh_gr_baseline_mode,
+        gr_clean_bottom=gr_clean_bottom,
+        gr_shale_bottom=gr_shale_bottom,
+        gamma_clean_bottom=gamma_clean_bottom,
+        gamma_shale_bottom=gamma_shale_bottom,
+        vsh_gr_intervals=vsh_gr_intervals,
+        vsh_gr_depth_basis=vsh_gr_depth_basis,
+        vsh_gr_rho_shale=vsh_gr_rho_shale,
+    )
+    return vsh_s
+
+
+def _compute_vsh_bundle_from_request(
     df: pd.DataFrame,
     req: Any,
     use_enhanced: bool = False,
-) -> pd.Series:
-    return _compute_vsh_gr_series(
+) -> Tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
+    return _compute_vsh_gr_bundle(
         df,
         gr_clean=getattr(req, "gr_clean", None),
         gr_clay=getattr(req, "gr_clay", None),
@@ -2755,7 +3038,27 @@ def _compute_vsh_from_request(
         sp_shale=getattr(req, "sp_shale", None),
         sp_detrend=getattr(req, "sp_detrend", True),
         sp_polarity=getattr(req, "sp_polarity", "normal"),
+        vsh_gr_transform=getattr(req, "vsh_gr_transform", "linear"),
+        vsh_gr_baseline_mode=getattr(req, "vsh_gr_baseline_mode", "constant"),
+        gr_clean_bottom=getattr(req, "gr_clean_bottom", None),
+        gr_shale_bottom=getattr(req, "gr_shale_bottom", None),
+        gamma_clean_bottom=getattr(req, "gamma_clean_bottom", None),
+        gamma_shale_bottom=getattr(req, "gamma_shale_bottom", None),
+        vsh_gr_intervals=getattr(req, "vsh_gr_intervals", None),
+        vsh_gr_depth_basis=getattr(req, "vsh_gr_depth_basis", "md"),
+        vsh_gr_rho_shale=getattr(req, "vsh_gr_rho_shale", 2.65),
     )
+
+
+def _compute_vsh_from_request(
+    df: pd.DataFrame,
+    req: Any,
+    use_enhanced: bool = False,
+) -> pd.Series:
+    vsh_s, _, _, _ = _compute_vsh_bundle_from_request(
+        df, req, use_enhanced=use_enhanced
+    )
+    return vsh_s
 
 
 def _compute_carbonate_vsh(
@@ -2810,21 +3113,29 @@ def _compute_carbonate_vsh(
                 if getattr(req, "gamma_shale", None) is not None
                 else getattr(req, "gr_clay", None)
             )
-            if (
-                clean is not None
-                and shale is not None
-                and abs(float(shale) - float(clean)) > 1e-6
-            ):
-                vsh_spec.loc[valid_spec_all] = (
-                    (spec_raw.loc[valid_spec_all] - float(clean))
-                    / (float(shale) - float(clean))
-                ).clip(0.0, 1.0)
-            else:
-                vsh_arr = np.asarray(
-                    gr_index(spec_raw.loc[valid_spec_all].reset_index(drop=True)),
-                    dtype=float,
-                ).ravel()
-                vsh_spec.loc[valid_spec_all] = np.clip(vsh_arr, 0.0, 1.0)
+            clean_bot = (
+                getattr(req, "gamma_clean_bottom", None)
+                if getattr(req, "gamma_clean_bottom", None) is not None
+                else getattr(req, "gr_clean_bottom", None)
+            )
+            shale_bot = (
+                getattr(req, "gamma_shale_bottom", None)
+                if getattr(req, "gamma_shale_bottom", None) is not None
+                else getattr(req, "gr_shale_bottom", None)
+            )
+            vsh_spec, _, _, _ = _compute_gamma_vsh_from_series(
+                spec_raw,
+                df,
+                clean_top=clean,
+                shale_top=shale,
+                clean_bottom=clean_bot,
+                shale_bottom=shale_bot,
+                baseline_mode=getattr(req, "vsh_gr_baseline_mode", "constant"),
+                intervals=getattr(req, "vsh_gr_intervals", None),
+                depth_basis=getattr(req, "vsh_gr_depth_basis", "md"),
+                transform=getattr(req, "vsh_gr_transform", "linear"),
+                rho_shale=getattr(req, "vsh_gr_rho_shale", 2.65),
+            )
 
         spec_on_mask = vsh_spec.loc[valid_mask].notna()
         valid_spec_count = int(spec_on_mask.sum())
@@ -2840,6 +3151,13 @@ def _compute_carbonate_vsh(
                 gr_clay=getattr(req, "gr_clay", None),
                 use_enhanced=use_enhanced,
                 gamma_source="gr",
+                vsh_gr_transform=getattr(req, "vsh_gr_transform", "linear"),
+                vsh_gr_baseline_mode=getattr(req, "vsh_gr_baseline_mode", "constant"),
+                gr_clean_bottom=getattr(req, "gr_clean_bottom", None),
+                gr_shale_bottom=getattr(req, "gr_shale_bottom", None),
+                vsh_gr_intervals=getattr(req, "vsh_gr_intervals", None),
+                vsh_gr_depth_basis=getattr(req, "vsh_gr_depth_basis", "md"),
+                vsh_gr_rho_shale=getattr(req, "vsh_gr_rho_shale", 2.65),
             )
             vsh_series = vsh_spec.where(vsh_spec.notna(), vsh_gr_fb)
             gr_filled = int((~spec_on_mask & vsh_gr_fb.loc[valid_mask].notna()).sum())
@@ -3171,6 +3489,29 @@ class WorkspaceBadholeRequest(WorkspaceFilterBase):
         return 0.0 if value is None else value
 
 
+class VshBaselineInterval(BaseModel):
+    top_depth: float = Field(..., description="Top MD of baseline interval")
+    bottom_depth: float = Field(..., description="Bottom MD of baseline interval")
+    gr_clean_top: float = Field(
+        ..., description="Clean endpoint at interval top (gAPI)"
+    )
+    gr_clean_bottom: Optional[float] = Field(
+        None,
+        description="Clean endpoint at interval bottom (gAPI); defaults to gr_clean_top",
+    )
+    gr_shale_top: float = Field(
+        ..., description="Shale endpoint at interval top (gAPI)"
+    )
+    gr_shale_bottom: Optional[float] = Field(
+        None,
+        description="Shale endpoint at interval bottom (gAPI); defaults to gr_shale_top",
+    )
+    zone: Optional[str] = Field(None, description="Optional zone name label")
+    transform: Optional[str] = Field(
+        None, description="Optional per-interval nonlinear transform override"
+    )
+
+
 class GammaParameters(BaseModel):
     gamma_source: str = Field(
         "GR",
@@ -3181,6 +3522,12 @@ class GammaParameters(BaseModel):
     potassium_curve: str = Field("POTA", description="Potassium curve in percent")
     gamma_clean: float = Field(20.0)
     gamma_shale: float = Field(120.0)
+    gamma_clean_bottom: Optional[float] = Field(
+        None, description="Clean spectral gamma endpoint at interval bottom (gAPI)"
+    )
+    gamma_shale_bottom: Optional[float] = Field(
+        None, description="Shale spectral gamma endpoint at interval bottom (gAPI)"
+    )
     cgr_th_coefficient: float = Field(
         4.0, description="gAPI per ppm Th; verify calibration"
     )
@@ -3200,6 +3547,43 @@ class GammaParameters(BaseModel):
     sp_polarity: str = Field(
         "normal",
         description="SP polarity: 'normal' (Rmf > Rw) or 'reversed' (Rmf < Rw)",
+    )
+    vsh_gr_transform: str = Field(
+        "linear",
+        description=(
+            "Vsh-from-GR transform: 'linear', 'larionov_tertiary', 'larionov_older', "
+            "'clavier', 'steiber', or 'density_ratio'"
+        ),
+    )
+    vsh_gr_baseline_mode: Literal["constant", "top_bottom", "intervals"] = Field(
+        "constant",
+        description="Baseline mode: 'constant', 'top_bottom' linear trend, or piecewise 'intervals'",
+    )
+    gr_clean_bottom: Optional[float] = Field(
+        None,
+        description="Clean GR endpoint at interval bottom (gAPI) for top_bottom mode",
+    )
+    gr_shale_bottom: Optional[float] = Field(
+        None,
+        description="Shale GR endpoint at interval bottom (gAPI) for top_bottom mode",
+    )
+    vsh_gr_intervals: List[VshBaselineInterval] = Field(
+        default_factory=list,
+        description="Piecewise depth intervals with independent top/bottom GR baselines",
+    )
+    vsh_gr_depth_basis: Literal["md", "tvd"] = Field(
+        "md",
+        description="Coordinate used to interpolate sloped baselines: 'md' or 'tvd'",
+    )
+    vsh_gr_composite_mode: Literal["none", "min_gr_dn"] = Field(
+        "none",
+        description="Optional guarded composite: 'min_gr_dn' takes min(VSH_GR, VSH_DN) outside badhole/gas",
+    )
+    vsh_gr_rho_shale: float = Field(
+        2.65,
+        gt=1.0,
+        le=3.5,
+        description="Reference shale bulk density (g/cc) for density_ratio transform",
     )
 
 
@@ -10111,11 +10495,28 @@ def workspace_lithology(
             out_df["VSH_DN"] = (vclay_s + vsilt_s).clip(0.0, 1.0)
             out_df["PROJ_NPHI"] = px_s
             out_df["PROJ_RHOB"] = py_s
-            vsh_gr_s = _compute_vsh_from_request(
-                df, req, use_enhanced=req.use_enhanced_logs
+            vsh_gr_s, igr_s, gr_clean_line_s, gr_shale_line_s = (
+                _compute_vsh_bundle_from_request(
+                    df, req, use_enhanced=req.use_enhanced_logs
+                )
             )
+            if (
+                getattr(req, "vsh_gr_composite_mode", "none") == "min_gr_dn"
+                and vsh_gr_s.notna().any()
+            ):
+                vsh_gr_s = _apply_guarded_min_gr_dn(vsh_gr_s, out_df["VSH_DN"], df)
             if vsh_gr_s.notna().any():
                 out_df["VSH_GR"] = vsh_gr_s
+            if gr_clean_line_s.notna().any():
+                out_df["GR_CLEAN_LINE"] = gr_clean_line_s
+            if gr_shale_line_s.notna().any():
+                out_df["GR_SHALE_LINE"] = gr_shale_line_s
+            if (
+                normalize_vsh_gr_transform(getattr(req, "vsh_gr_transform", "linear"))
+                != "linear"
+                and igr_s.notna().any()
+            ):
+                out_df["IGR"] = igr_s
             if source == "derived_cgr":
                 th_name = req.thorium_curve.strip().upper()
                 k_name = req.potassium_curve.strip().upper()
@@ -10139,7 +10540,16 @@ def workspace_lithology(
                     zero_s.loc[valid_mask] = 0.0
                     out_df[mcol] = zero_s
             save_cols = list(ALL_LITHOLOGY_VOL_COLS) + [
-                c for c in ("VSH_GR", "VSH_DN") if c in out_df.columns
+                c
+                for c in (
+                    "VSH_GR",
+                    "VSH_DN",
+                    "IGR",
+                    "GR_CLEAN_LINE",
+                    "GR_SHALE_LINE",
+                    "CGR_SYN",
+                )
+                if c in out_df.columns
             ]
 
             crossplot_meta = {
@@ -10190,11 +10600,28 @@ def workspace_lithology(
             out_df["VSH_DN"] = vclay_s
             out_df["PROJ_NPHI"] = px_s
             out_df["PROJ_RHOB"] = py_s
-            vsh_gr_s = _compute_vsh_from_request(
-                df, req, use_enhanced=req.use_enhanced_logs
+            vsh_gr_s, igr_s, gr_clean_line_s, gr_shale_line_s = (
+                _compute_vsh_bundle_from_request(
+                    df, req, use_enhanced=req.use_enhanced_logs
+                )
             )
+            if (
+                getattr(req, "vsh_gr_composite_mode", "none") == "min_gr_dn"
+                and vsh_gr_s.notna().any()
+            ):
+                vsh_gr_s = _apply_guarded_min_gr_dn(vsh_gr_s, out_df["VSH_DN"], df)
             if vsh_gr_s.notna().any():
                 out_df["VSH_GR"] = vsh_gr_s
+            if gr_clean_line_s.notna().any():
+                out_df["GR_CLEAN_LINE"] = gr_clean_line_s
+            if gr_shale_line_s.notna().any():
+                out_df["GR_SHALE_LINE"] = gr_shale_line_s
+            if (
+                normalize_vsh_gr_transform(getattr(req, "vsh_gr_transform", "linear"))
+                != "linear"
+                and igr_s.notna().any()
+            ):
+                out_df["IGR"] = igr_s
             if source == "derived_cgr":
                 th_name = req.thorium_curve.strip().upper()
                 k_name = req.potassium_curve.strip().upper()
@@ -10218,7 +10645,16 @@ def workspace_lithology(
                     zero_s.loc[valid_mask] = 0.0
                     out_df[mcol] = zero_s
             save_cols = list(ALL_LITHOLOGY_VOL_COLS) + [
-                c for c in ("VSH_GR", "VSH_DN") if c in out_df.columns
+                c
+                for c in (
+                    "VSH_GR",
+                    "VSH_DN",
+                    "IGR",
+                    "GR_CLEAN_LINE",
+                    "GR_SHALE_LINE",
+                    "CGR_SYN",
+                )
+                if c in out_df.columns
             ]
 
             crossplot_meta = {
@@ -10734,6 +11170,12 @@ def workspace_lithology(
 
         elif model == "vsh_gr":
             source = req.gamma_source.lower()
+            vsh_transform = normalize_vsh_gr_transform(
+                getattr(req, "vsh_gr_transform", "linear")
+            )
+            igr_out_s = pd.Series(np.nan, index=df.index, dtype=float)
+            clean_line_out_s = pd.Series(np.nan, index=df.index, dtype=float)
+            shale_line_out_s = pd.Series(np.nan, index=df.index, dtype=float)
             if source in ("sp", "min_gr_sp"):
                 sp_name = (req.sp_curve or "SP").strip().upper()
                 if not sp_name or sp_name not in df:
@@ -10762,12 +11204,23 @@ def workspace_lithology(
                 )
                 vclay_s = pd.Series(vsh_sp_arr, index=df.index, dtype=float)
                 if source == "min_gr_sp":
-                    vsh_gr_s = _compute_vsh_gr_series(
-                        df,
-                        gr_clean=req.gr_clean,
-                        gr_clay=req.gr_clay,
-                        use_enhanced=req.use_enhanced_logs,
-                        gamma_source="gr",
+                    vsh_gr_s, igr_out_s, clean_line_out_s, shale_line_out_s = (
+                        _compute_vsh_gr_bundle(
+                            df,
+                            gr_clean=req.gr_clean,
+                            gr_clay=req.gr_clay,
+                            use_enhanced=req.use_enhanced_logs,
+                            gamma_source="gr",
+                            vsh_gr_transform=vsh_transform,
+                            vsh_gr_baseline_mode=getattr(
+                                req, "vsh_gr_baseline_mode", "constant"
+                            ),
+                            gr_clean_bottom=getattr(req, "gr_clean_bottom", None),
+                            gr_shale_bottom=getattr(req, "gr_shale_bottom", None),
+                            vsh_gr_intervals=getattr(req, "vsh_gr_intervals", None),
+                            vsh_gr_depth_basis=getattr(req, "vsh_gr_depth_basis", "md"),
+                            vsh_gr_rho_shale=getattr(req, "vsh_gr_rho_shale", 2.65),
+                        )
                     )
                     both = vsh_gr_s.notna() & vclay_s.notna()
                     combined = vsh_gr_s.copy()
@@ -10779,9 +11232,16 @@ def workspace_lithology(
                 if not valid_mask.any():
                     raise ValueError("No valid SP values found in selected interval")
                 vclay_s = vclay_s.clip(0.0, 1.0)
+                if (
+                    getattr(req, "vsh_gr_composite_mode", "none") == "min_gr_dn"
+                    and "VSH_DN" in df.columns
+                ):
+                    vsh_dn_existing = pd.to_numeric(df["VSH_DN"], errors="coerce")
+                    vclay_s = _apply_guarded_min_gr_dn(vclay_s, vsh_dn_existing, df)
                 vsand_s = (1.0 - vclay_s).clip(0.0, 1.0)
                 out_df["VCLAY"] = vclay_s
                 out_df["VSAND"] = vsand_s
+                out_df["VSH_GR"] = vclay_s
             else:
                 if source == "derived_cgr":
                     th_name = req.thorium_curve.strip().upper()
@@ -10832,35 +11292,90 @@ def workspace_lithology(
                     raise ValueError("No valid gamma values found in selected interval")
                 clean = req.gr_clean if source == "gr" else req.gamma_clean
                 shale = req.gr_clay if source == "gr" else req.gamma_shale
-                if source != "gr" and (
-                    not np.isfinite(clean) or not np.isfinite(shale) or shale <= clean
+                clean_bot = (
+                    getattr(req, "gr_clean_bottom", None)
+                    if source == "gr"
+                    else getattr(req, "gamma_clean_bottom", None)
+                )
+                shale_bot = (
+                    getattr(req, "gr_shale_bottom", None)
+                    if source == "gr"
+                    else getattr(req, "gamma_shale_bottom", None)
+                )
+                baseline_mode = getattr(req, "vsh_gr_baseline_mode", "constant")
+                intervals_req = getattr(req, "vsh_gr_intervals", None) or []
+                if (
+                    baseline_mode != "intervals"
+                    and source != "gr"
+                    and (
+                        clean is None
+                        or shale is None
+                        or not np.isfinite(clean)
+                        or not np.isfinite(shale)
+                        or shale <= clean
+                    )
                 ):
                     raise ValueError(
                         "Shale gamma endpoint must be greater than clean endpoint"
                     )
-                if (
-                    clean is not None
-                    and shale is not None
-                    and abs(float(shale) - float(clean)) > 1e-6
-                ):
-                    vsh = (
-                        (gr[valid_mask] - float(clean)) / (float(shale) - float(clean))
-                    ).to_numpy(dtype=float)
-                else:
-                    vsh = gr_index(gr[valid_mask].reset_index(drop=True))
-                vclay_s = pd.Series(np.nan, index=df.index, dtype=float)
-                vclay_s.loc[valid_mask] = np.clip(
-                    np.asarray(vsh, dtype=float).ravel(), 0.0, 1.0
+                if baseline_mode == "intervals" and intervals_req:
+                    for iv in intervals_req:
+                        c_t = float(iv.gr_clean_top)
+                        s_t = float(iv.gr_shale_top)
+                        c_b = float(
+                            iv.gr_clean_bottom
+                            if iv.gr_clean_bottom is not None
+                            else c_t
+                        )
+                        s_b = float(
+                            iv.gr_shale_bottom
+                            if iv.gr_shale_bottom is not None
+                            else s_t
+                        )
+                        if s_t <= c_t or s_b <= c_b:
+                            raise ValueError(
+                                "Shale endpoint must be greater than clean endpoint in every baseline interval"
+                            )
+                vclay_s, igr_out_s, clean_line_out_s, shale_line_out_s = (
+                    _compute_gamma_vsh_from_series(
+                        gr,
+                        df,
+                        clean_top=clean,
+                        shale_top=shale,
+                        clean_bottom=clean_bot,
+                        shale_bottom=shale_bot,
+                        baseline_mode=baseline_mode,
+                        intervals=intervals_req,
+                        depth_basis=getattr(req, "vsh_gr_depth_basis", "md"),
+                        transform=vsh_transform,
+                        rho_shale=getattr(req, "vsh_gr_rho_shale", 2.65),
+                    )
                 )
+                if (
+                    getattr(req, "vsh_gr_composite_mode", "none") == "min_gr_dn"
+                    and "VSH_DN" in df.columns
+                ):
+                    vsh_dn_existing = pd.to_numeric(df["VSH_DN"], errors="coerce")
+                    vclay_s = _apply_guarded_min_gr_dn(vclay_s, vsh_dn_existing, df)
                 vsand_s = (1.0 - vclay_s).clip(0.0, 1.0)
                 out_df["VCLAY"] = vclay_s
                 out_df["VSAND"] = vsand_s
+                out_df["VSH_GR"] = vclay_s
+            if clean_line_out_s.notna().any():
+                out_df["GR_CLEAN_LINE"] = clean_line_out_s
+            if shale_line_out_s.notna().any():
+                out_df["GR_SHALE_LINE"] = shale_line_out_s
+            if vsh_transform != "linear" and igr_out_s.notna().any():
+                out_df["IGR"] = igr_out_s
             for mcol in ALL_LITHOLOGY_VOL_COLS:
                 if mcol not in ("VCLAY", "VSAND"):
                     zero_s = pd.Series(np.nan, index=df.index, dtype=float)
                     zero_s.loc[valid_mask] = 0.0
                     out_df[mcol] = zero_s
             save_cols.extend(ALL_LITHOLOGY_VOL_COLS)
+            for extra_vsh_col in ("VSH_GR", "IGR", "GR_CLEAN_LINE", "GR_SHALE_LINE"):
+                if extra_vsh_col in out_df.columns and extra_vsh_col not in save_cols:
+                    save_cols.append(extra_vsh_col)
         else:
             raise ValueError(f"Unsupported lithology model: {req.model}")
 

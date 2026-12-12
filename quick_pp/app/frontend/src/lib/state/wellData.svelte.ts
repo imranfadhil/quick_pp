@@ -1,11 +1,30 @@
 import { api, getJson, postJson, saveAncillaryItems } from '$lib/api/client';
 import type { CoreComparisonMetrics, CurveSummaryStats } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
-import { workbench, type FluidSwtOverride, type LithoOverride } from './workbench.svelte';
+import {
+	workbench,
+	type FluidSwtOverride,
+	type LithoOverride,
+	type VshBaselineInterval,
+	type VshGrTransform
+} from './workbench.svelte';
 import { normalizeAndSortOverrides } from '$lib/utils/manualOverrides';
 import { satCurvesForMethod } from '$lib/utils/satBasis';
 import type { MudGasPeakItem } from '$lib/utils/mudGas';
-import { calibrateGamma, gammaEndpoints, gammaKey, gammaLabel, selectedGamma, setGammaEndpoints, syncHeaderToLithoParams } from '$lib/utils/lithology';
+import {
+	applyVshGrTransform,
+	calibrateGamma,
+	evaluateGammaBaselines,
+	gammaBottomEndpoints,
+	gammaEndpoints,
+	gammaKey,
+	gammaLabel,
+	selectedGamma,
+	setGammaBottomEndpoints,
+	setGammaEndpoints,
+	syncHeaderToLithoParams,
+	VSH_GR_TRANSFORM_OPTIONS
+} from '$lib/utils/lithology';
 import { sanitizeLoadedLithologyCurves } from '$lib/utils/lithologyPlot';
 import { syncHeaderToEnvParams } from '$lib/utils/envCorrQc';
 import {
@@ -1726,20 +1745,71 @@ class WellDataState {
 	vshComparison = $derived.by(() => {
 		const baseRows = this.vshDnBaseRows;
 		const lp = workbench.lithoParams;
-		const { clean: grClean, shale: grClay } = gammaEndpoints(lp);
-		const grSpan = Math.abs(grClay - grClean) > 1e-4 ? grClay - grClean : 100.0;
+		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
+		const tvdArr =
+			this.curves['TVD'] ?? this.curves['TVDSS'] ?? this.curves['TVD_SS'] ?? undefined;
+		const { cleanLine, shaleLine, transforms: ivTransforms } = evaluateGammaBaselines(
+			lp,
+			dept,
+			tvdArr
+		);
+		const activeTransform: VshGrTransform = lp.vshGrTransform ?? 'linear';
+		const rhoShale = Number.isFinite(lp.vshGrRhoShale) ? lp.vshGrRhoShale : 2.65;
+		const compositeMode = lp.vshGrCompositeMode ?? 'none';
 		const scope = workbench.vshCalibScope;
 		const brushed = scope === 'brushed' ? workbench.brushedDepthIndices : null;
 
+		const coreClayCurveName = [
+			'VCLAY_CORE',
+			'VSH_CORE',
+			'XRD_CLAY',
+			'CLAY_VOL',
+			'CLAY_CORE'
+		].find((c) => Array.isArray(this.curves[c]) && this.curves[c].some(Number.isFinite));
+		const coreClayArr = coreClayCurveName ? this.curves[coreClayCurveName] : null;
+		const badholeArr = this.curves['BADHOLE'] ?? [];
+		const coalArr = this.curves['COAL_FLAG'] ?? [];
+		const hcFlagArr = this.curves['HC_FLAG'] ?? [];
+
 		const rows = baseRows.map((b) => {
-			const vshGr =
-				Math.round(Math.max(0.0, Math.min(1.0, (b.GR - grClean) / grSpan)) * 10000) / 10000;
+			const idx = b.logIndex;
+			const cVal = Number.isFinite(cleanLine[idx]) ? cleanLine[idx] : gammaEndpoints(lp).clean;
+			const sVal = Number.isFinite(shaleLine[idx]) ? shaleLine[idx] : gammaEndpoints(lp).shale;
+			const span = Math.abs(sVal - cVal) > 1e-4 ? sVal - cVal : 100.0;
+			const igr = Math.max(0.0, Math.min(1.0, (b.GR - cVal) / span));
+			const rowTr: VshGrTransform = ivTransforms[idx] ?? activeTransform;
+			let vshGrRaw =
+				lp.gammaSource === 'sp'
+					? igr
+					: applyVshGrTransform(igr, rowTr, b.RHOB, rhoShale);
+			if (compositeMode === 'min_gr_dn' && Number.isFinite(b.VSH_DN)) {
+				const isBh = Number.isFinite(badholeArr[idx]) && badholeArr[idx] > 0.5;
+				const isCoal = Number.isFinite(coalArr[idx]) && coalArr[idx] > 0.5;
+				const isHc = Number.isFinite(hcFlagArr[idx]) && hcFlagArr[idx] > 0.5;
+				const phidEst = (2.65 - b.RHOB) / 1.65;
+				const gasXover = phidEst - b.NPHI > 0.06;
+				if (!isBh && !isCoal && !isHc && !gasXover) {
+					vshGrRaw = Math.min(vshGrRaw, b.VSH_DN);
+				}
+			}
+			const vshGr = Math.round(Math.max(0.0, Math.min(1.0, vshGrRaw)) * 10000) / 10000;
 			const errVsh = Math.round((vshGr - b.VSH_DN) * 10000) / 10000;
+			const rawCore = coreClayArr ? coreClayArr[idx] : Number.NaN;
+			const coreClay =
+				Number.isFinite(rawCore) && rawCore >= 0
+					? rawCore > 1.0 && rawCore <= 100.0
+						? rawCore / 100.0
+						: Math.min(1.0, rawCore)
+					: null;
 			return {
 				...b,
+				IGR: Math.round(igr * 10000) / 10000,
+				GR_CLEAN: Math.round(cVal * 100) / 100,
+				GR_SHALE: Math.round(sVal * 100) / 100,
 				VSH_GR: vshGr,
 				ERR_VSH: errVsh,
-				ABS_ERR_VSH: Math.abs(errVsh)
+				ABS_ERR_VSH: Math.abs(errVsh),
+				CORE_VCLAY: coreClay
 			};
 		});
 
@@ -1836,13 +1906,71 @@ class WellDataState {
 			activeRows = goodHoleRows;
 		}
 
+		// Compare all candidate nonlinear transforms on active rows using current IGR baselines
+		const transformMatrix = VSH_GR_TRANSFORM_OPTIONS.map((opt) => {
+			if (activeRows.length === 0) {
+				return {
+					value: opt.value,
+					label: opt.shortLabel,
+					rmse: null as number | null,
+					bias: null as number | null,
+					ccc: null as number | null
+				};
+			}
+			let sq = 0;
+			let bs = 0;
+			const preds: number[] = [];
+			const refs: number[] = [];
+			for (const r of activeRows) {
+				const pred = applyVshGrTransform(r.IGR, opt.value, r.RHOB, rhoShale);
+				const diff = pred - r.VSH_DN;
+				sq += diff * diff;
+				bs += diff;
+				preds.push(pred);
+				refs.push(r.VSH_DN);
+			}
+			const ag = activeRows.length > 1 ? computeAgreementStats(refs, preds) : null;
+			return {
+				value: opt.value,
+				label: opt.shortLabel,
+				rmse: Number(Math.sqrt(sq / activeRows.length).toFixed(4)),
+				bias: Number((bs / activeRows.length).toFixed(3)),
+				ccc: ag?.ccc ?? null
+			};
+		});
+
+		const coreRows = rows.filter((r) => r.CORE_VCLAY !== null);
+		let coreParity: {
+			curveName: string | null;
+			count: number;
+			rmse: number | null;
+			bias: number | null;
+		} = { curveName: coreClayCurveName ?? null, count: coreRows.length, rmse: null, bias: null };
+		if (coreRows.length > 0) {
+			let sq = 0;
+			let bs = 0;
+			for (const r of coreRows) {
+				const diff = r.VSH_GR - (r.CORE_VCLAY as number);
+				sq += diff * diff;
+				bs += diff;
+			}
+			coreParity = {
+				curveName: coreClayCurveName ?? null,
+				count: coreRows.length,
+				rmse: Number(Math.sqrt(sq / coreRows.length).toFixed(4)),
+				bias: Number((bs / coreRows.length).toFixed(3))
+			};
+		}
+
 		return {
 			rows,
 			activeRows,
 			active: computeRegimeStats(activeRows),
 			shale: computeRegimeStats(shaleRows),
 			sand: computeRegimeStats(sandRows),
-			allGood: computeRegimeStats(goodHoleRows)
+			allGood: computeRegimeStats(goodHoleRows),
+			transformMatrix,
+			coreParity
 		};
 	});
 
@@ -5751,8 +5879,9 @@ class WellDataState {
 	}
 
 	/**
-	 * Immediately update VSH_GR and VSH_DN in `this.curves` in-memory as the user scrubs
-	 * `grClean` / `grClay` so LogTrackCanvas and CrossplotCanvas update at 60fps.
+	 * Immediately update VSH_GR, IGR, GR_CLEAN_LINE, GR_SHALE_LINE and VSH_DN in
+	 * `this.curves` in-memory as the user adjusts Vsh endpoints, baselines, or transforms
+	 * so LogTrackCanvas and CrossplotCanvas update at 60fps.
 	 */
 	applyLiveVshGr() {
 		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
@@ -5760,14 +5889,22 @@ class WellDataState {
 		const grArr = selectedGamma(lp, this.curves);
 		if (dept.length === 0) return;
 
-		const { clean, shale } = gammaEndpoints(lp);
-		const span = Math.abs(shale - clean) > 1e-4 ? shale - clean : 100.0;
-		const vshGrArr = dept.map((_, i) => {
-			const g = grArr[i];
-			return (
-			Number.isFinite(g) ? Math.max(0.0, Math.min(1.0, (g - clean) / span)) : Number.NaN
-			);
-		});
+		const tvdArr =
+			this.curves['TVD'] ?? this.curves['TVDSS'] ?? this.curves['TVD_SS'] ?? undefined;
+		const rhobArr = this.curves['RHOB_HC'] ?? this.curves['RHOB'] ?? [];
+		const nphiArr = this.curves['NPHI_HC'] ?? this.curves['NPHI'] ?? [];
+		const badholeArr = this.curves['BADHOLE'] ?? [];
+		const coalArr = this.curves['COAL_FLAG'] ?? [];
+		const hcFlagArr = this.curves['HC_FLAG'] ?? [];
+
+		const { cleanLine, shaleLine, transforms: ivTransforms } = evaluateGammaBaselines(
+			lp,
+			dept,
+			tvdArr
+		);
+		const activeTransform: VshGrTransform = lp.vshGrTransform ?? 'linear';
+		const rhoShale = Number.isFinite(lp.vshGrRhoShale) ? lp.vshGrRhoShale : 2.65;
+		const compositeMode = lp.vshGrCompositeMode ?? 'none';
 
 		const vshDnArr = this.curves['VSH_DN']
 			? [...this.curves['VSH_DN']]
@@ -5776,191 +5913,309 @@ class WellDataState {
 			vshDnArr[r.logIndex] = r.VSH_DN;
 		}
 
+		const igrArr = new Array<number>(dept.length).fill(Number.NaN);
+		const vshGrArr = dept.map((_, i) => {
+			const g = grArr[i];
+			const cVal = cleanLine[i];
+			const sVal = shaleLine[i];
+			if (!Number.isFinite(g) || !Number.isFinite(cVal) || !Number.isFinite(sVal)) {
+				return Number.NaN;
+			}
+			const span = Math.abs(sVal - cVal) > 1e-4 ? sVal - cVal : 100.0;
+			const igr = Math.max(0.0, Math.min(1.0, (g - cVal) / span));
+			igrArr[i] = igr;
+			const rowTr: VshGrTransform = ivTransforms[i] ?? activeTransform;
+			let vsh =
+				lp.gammaSource === 'sp'
+					? igr
+					: applyVshGrTransform(igr, rowTr, rhobArr[i], rhoShale);
+			if (compositeMode === 'min_gr_dn' && Number.isFinite(vshDnArr[i])) {
+				const isBh = Number.isFinite(badholeArr[i]) && badholeArr[i] > 0.5;
+				const isCoal = Number.isFinite(coalArr[i]) && coalArr[i] > 0.5;
+				const isHc = Number.isFinite(hcFlagArr[i]) && hcFlagArr[i] > 0.5;
+				const phidEst = Number.isFinite(rhobArr[i]) ? (2.65 - rhobArr[i]) / 1.65 : Number.NaN;
+				const gasXover =
+					Number.isFinite(phidEst) &&
+					Number.isFinite(nphiArr[i]) &&
+					phidEst - nphiArr[i] > 0.06;
+				if (!isBh && !isCoal && !isHc && !gasXover) {
+					vsh = Math.min(vsh, vshDnArr[i]);
+				}
+			}
+			return Math.max(0.0, Math.min(1.0, vsh));
+		});
+
 		this.curves = {
 			...this.curves,
 			VSH_GR: vshGrArr,
-			VSH_DN: vshDnArr
+			VSH_DN: vshDnArr,
+			IGR: igrArr,
+			GR_CLEAN_LINE: cleanLine,
+			GR_SHALE_LINE: shaleLine
 		};
 		this.markModuleComputed('litho-poro', ['VSH_GR', 'VSH_DN']);
 	}
 
 	/**
-	 * Auto-calibrate `grClean` (GR_min) and `grClay` (GR_max) so `VSH_GR` matches `VSH_DN`
-	 * in the clean shale interval and (if available & selected) the clean water-bearing sand interval.
+	 * Build good-hole, non-coal baseline intervals seeded from the well's loaded zones
+	 * (or split into upper/lower halves if no zones are defined).
+	 */
+	seedVshIntervalsFromZones(pLow = 0.05, pHigh = 0.95): VshBaselineInterval[] {
+		const dept = this.curves['DEPT'] ?? this.curves['DEPTH'] ?? [];
+		const lp = workbench.lithoParams;
+		const gamma = selectedGamma(lp, this.curves);
+		const badholeArr = this.curves['BADHOLE'] ?? [];
+		const coalArr = this.curves['COAL_FLAG'] ?? [];
+		const fallbackEp = gammaEndpoints(lp);
+
+		const calcRangePercentiles = (topD: number, botD: number) => {
+			const vals: number[] = [];
+			for (const i of this.visibleIndices) {
+				const d = dept[i];
+				const g = gamma[i];
+				if (!Number.isFinite(d) || !Number.isFinite(g) || d < topD || d > botD) continue;
+				if (Number.isFinite(badholeArr[i]) && badholeArr[i] > 0.5) continue;
+				if (Number.isFinite(coalArr[i]) && coalArr[i] > 0.5) continue;
+				vals.push(g);
+			}
+			if (vals.length < 3) {
+				return { clean: fallbackEp.clean, shale: fallbackEp.shale };
+			}
+			vals.sort((a, b) => a - b);
+			const pct = (f: number) => {
+				const pos = (vals.length - 1) * f;
+				const lo = Math.floor(pos);
+				return vals[lo] + (vals[Math.ceil(pos)] - vals[lo]) * (pos - lo);
+			};
+			const clean = Number(Math.max(0, pct(pLow)).toFixed(1));
+			const shale = Number(Math.max(clean + 1.0, pct(pHigh)).toFixed(1));
+			return { clean, shale };
+		};
+
+		const visDepths = this.visibleIndices
+			.map((i) => dept[i])
+			.filter(Number.isFinite)
+			.sort((a, b) => a - b);
+		if (visDepths.length < 2) return [];
+		const minD = visDepths[0];
+		const maxD = visDepths[visDepths.length - 1];
+
+		const zoneRanges: { zone_name: string; top_depth: number; bottom_depth: number }[] = [];
+		const sortedTops = [...(this.tops ?? [])]
+			.filter((t) => Number.isFinite(t.depth) && Boolean(t.name?.trim()))
+			.sort((a, b) => a.depth - b.depth);
+		if (sortedTops.length > 0) {
+			for (let i = 0; i < sortedTops.length; i++) {
+				const topD = sortedTops[i].depth;
+				const botD = i < sortedTops.length - 1 ? sortedTops[i + 1].depth : maxD;
+				if (botD > minD && topD < maxD && botD > topD) {
+					zoneRanges.push({
+						zone_name: sortedTops[i].name.trim(),
+						top_depth: Math.max(minD, topD),
+						bottom_depth: Math.min(maxD, botD)
+					});
+				}
+			}
+		} else if (this.zonesColumn.length > 0) {
+			const byZone = new Map<string, { min: number; max: number }>();
+			for (const i of this.visibleIndices) {
+				const d = dept[i];
+				const z = (this.zonesColumn[i] ?? '').trim();
+				if (!Number.isFinite(d) || !z) continue;
+				const cur = byZone.get(z);
+				if (!cur) byZone.set(z, { min: d, max: d });
+				else {
+					if (d < cur.min) cur.min = d;
+					if (d > cur.max) cur.max = d;
+				}
+			}
+			for (const [zName, span] of byZone.entries()) {
+				if (span.max > span.min) {
+					zoneRanges.push({
+						zone_name: zName,
+						top_depth: span.min,
+						bottom_depth: span.max
+					});
+				}
+			}
+			zoneRanges.sort((a, b) => a.top_depth - b.top_depth);
+		}
+
+		const intervals: VshBaselineInterval[] = [];
+		if (zoneRanges.length > 0) {
+			for (const z of zoneRanges) {
+				const topD = Number(z.top_depth.toFixed(2));
+				const botD = Number(z.bottom_depth.toFixed(2));
+				if (botD <= topD) continue;
+				const { clean, shale } = calcRangePercentiles(topD, botD);
+				intervals.push({
+					top_depth: topD,
+					bottom_depth: botD,
+					gr_clean_top: clean,
+					gr_clean_bottom: clean,
+					gr_shale_top: shale,
+					gr_shale_bottom: shale,
+					zone: z.zone_name,
+					transform: null
+				});
+			}
+		}
+
+		if (intervals.length === 0) {
+			const midD = Number(((minD + maxD) / 2).toFixed(2));
+			const upper = calcRangePercentiles(minD, midD);
+			const lower = calcRangePercentiles(midD, maxD);
+			intervals.push(
+				{
+					top_depth: Number(minD.toFixed(2)),
+					bottom_depth: midD,
+					gr_clean_top: upper.clean,
+					gr_clean_bottom: upper.clean,
+					gr_shale_top: upper.shale,
+					gr_shale_bottom: upper.shale,
+					zone: 'Upper Interval',
+					transform: null
+				},
+				{
+					top_depth: midD,
+					bottom_depth: Number(maxD.toFixed(2)),
+					gr_clean_top: lower.clean,
+					gr_clean_bottom: lower.clean,
+					gr_shale_top: lower.shale,
+					gr_shale_bottom: lower.shale,
+					zone: 'Lower Interval',
+					transform: null
+				}
+			);
+		}
+		return intervals;
+	}
+
+	/**
+	 * Auto-calibrate GR/CGR endpoints (constant, top-bottom trend, or per-interval) through
+	 * the active nonlinear transform so `VSH_GR` matches `VSH_DN` in the selected anchor regime.
 	 */
 	autoCalibrateVshGr(overrideScope?: 'shale_sand' | 'shale_only' | 'all' | 'brushed') {
 		const scope = overrideScope ?? workbench.vshCalibScope;
+		const lp = workbench.lithoParams;
 		const vc = this.vshComparison;
 		const shaleRows = vc.rows.filter((r) => r.REGIME === 'clean_shale');
 		const sandRows = vc.rows.filter((r) => r.REGIME === 'clean_sand');
 		const goodRows = vc.rows.filter((r) => r.REGIME !== 'excluded');
 		const brushed = workbench.brushedDepthIndices;
 		const brushedRows = brushed.size > 0 ? vc.rows.filter((r) => brushed.has(r.logIndex)) : [];
+		const activeTransform: VshGrTransform = lp.vshGrTransform ?? 'linear';
+		const rhoShale = Number.isFinite(lp.vshGrRhoShale) ? lp.vshGrRhoShale : 2.65;
 
 		if (goodRows.length < 3) {
 			appStatus.info(
-				`Not enough valid ${gammaLabel(workbench.lithoParams)} & NPHI-RHOB points to calibrate`,
+				`Not enough valid ${gammaLabel(lp)} & NPHI-RHOB points to calibrate`,
 				workbench.wellId ?? undefined
 			);
 			return;
 		}
 
-		if (gammaKey(workbench.lithoParams) !== 'gr') {
-			const holdClean = scope === 'shale_only' || (scope === 'shale_sand' && sandRows.length < 3);
+		const fitSubset = (
+			subsetRows: typeof vc.rows,
+			seed: { clean: number; shale: number },
+			tr: VshGrTransform
+		) => {
+			const subShale = subsetRows.filter((r) => r.REGIME === 'clean_shale');
+			const subSand = subsetRows.filter((r) => r.REGIME === 'clean_sand');
+			const subGood = subsetRows.filter((r) => r.REGIME !== 'excluded');
+			const subBrushed =
+				brushed.size > 0 ? subsetRows.filter((r) => brushed.has(r.logIndex)) : [];
+			const holdClean = scope === 'shale_only' || (scope === 'shale_sand' && subSand.length < 3);
 			const groups = holdClean
-				? [{ points: shaleRows.length >= 3 ? shaleRows : goodRows, weight: 1 }]
-				: scope === 'shale_sand' && shaleRows.length >= 3 && sandRows.length >= 3
-					? [{ points: shaleRows, weight: 0.5 }, { points: sandRows, weight: 0.5 }]
-					: [{ points: scope === 'brushed' && brushedRows.length >= 3 ? brushedRows : goodRows, weight: 1 }];
-			const fitted = calibrateGamma(groups, gammaEndpoints(workbench.lithoParams), holdClean);
-			setGammaEndpoints(workbench.lithoParams, fitted.clean, fitted.shale);
-			this.applyLiveVshGr();
-			appStatus.success(
-				`Calibrated ${gammaLabel(workbench.lithoParams)}: clean = ${fitted.clean} gAPI, shale = ${fitted.shale} gAPI (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
-				workbench.wellId ?? undefined
-			);
-			return;
-		}
-
-		const evalSubsetMse = (
-			pts: typeof vc.rows,
-			candClean: number,
-			candClay: number
-		): number => {
-			if (pts.length === 0) return 0;
-			const span = candClay - candClean;
-			if (span <= 10.0) return Infinity;
-			let sq = 0;
-			for (const p of pts) {
-				const vgr = Math.max(0.0, Math.min(1.0, (p.GR - candClean) / span));
-				const diff = vgr - p.VSH_DN;
-				sq += diff * diff;
-			}
-			return sq / pts.length;
+				? [{ points: subShale.length >= 3 ? subShale : subGood, weight: 1 }]
+				: scope === 'shale_sand' && subShale.length >= 3 && subSand.length >= 3
+					? [
+							{ points: subShale, weight: 0.5 },
+							{ points: subSand, weight: 0.5 }
+						]
+					: [
+							{
+								points:
+									scope === 'brushed' && subBrushed.length >= 3 ? subBrushed : subGood,
+								weight: 1
+							}
+						];
+			if (groups.every((g) => g.points.length < 2)) return seed;
+			return calibrateGamma(groups, seed, holdClean, tr, rhoShale);
 		};
 
-		let { clean: bestClean, shale: bestClay } = gammaEndpoints(workbench.lithoParams);
-
-		if (scope === 'shale_only' || (scope === 'shale_sand' && sandRows.length < 3)) {
-			// Calibrate GR_clay on Clean Shale while holding GR_clean anchored
-			const targetShale = shaleRows.length >= 3 ? shaleRows : goodRows;
-			const meanGrSh = targetShale.reduce((a, r) => a + r.GR, 0) / targetShale.length;
-			const meanDnSh = Math.max(
-				0.25,
-				targetShale.reduce((a, r) => a + r.VSH_DN, 0) / targetShale.length
+		if (lp.vshGrBaselineMode === 'intervals' && lp.vshGrIntervals.length > 0) {
+			lp.vshGrIntervals = lp.vshGrIntervals.map((iv) => {
+				const ivRows = vc.rows.filter(
+					(r) => r.DEPTH >= iv.top_depth && r.DEPTH <= iv.bottom_depth
+				);
+				if (ivRows.length < 3) return iv;
+				const ivTr: VshGrTransform = iv.transform ?? activeTransform;
+				const midDepth = (iv.top_depth + iv.bottom_depth) / 2;
+				const topRows = ivRows.filter((r) => r.DEPTH <= midDepth);
+				const botRows = ivRows.filter((r) => r.DEPTH > midDepth);
+				if (topRows.length >= 4 && botRows.length >= 4) {
+					const topFit = fitSubset(
+						topRows,
+						{ clean: iv.gr_clean_top, shale: iv.gr_shale_top },
+						ivTr
+					);
+					const botFit = fitSubset(
+						botRows,
+						{ clean: iv.gr_clean_bottom, shale: iv.gr_shale_bottom },
+						ivTr
+					);
+					return {
+						...iv,
+						gr_clean_top: topFit.clean,
+						gr_shale_top: topFit.shale,
+						gr_clean_bottom: botFit.clean,
+						gr_shale_bottom: botFit.shale
+					};
+				}
+				const fitted = fitSubset(
+					ivRows,
+					{ clean: iv.gr_clean_top, shale: iv.gr_shale_top },
+					ivTr
+				);
+				return {
+					...iv,
+					gr_clean_top: fitted.clean,
+					gr_clean_bottom: fitted.clean,
+					gr_shale_top: fitted.shale,
+					gr_shale_bottom: fitted.shale
+				};
+			});
+			this.applyLiveVshGr();
+			appStatus.success(
+				`Calibrated ${lp.vshGrIntervals.length} ${gammaLabel(lp)} intervals (${activeTransform}) → RMSE = ${this.vshComparison.active.rmse ?? '—'}`,
+				workbench.wellId ?? undefined
 			);
-			const seedClay = bestClean + (meanGrSh - bestClean) / meanDnSh;
-			let bestScore = Infinity;
-
-			const minClay = Math.max(bestClean + 20, Math.min(240, seedClay - 45));
-			const maxClay = Math.max(minClay + 10, Math.min(250, seedClay + 45));
-			for (let cClay = minClay; cClay <= maxClay + 1e-6; cClay += 0.25) {
-				const mse = evalSubsetMse(targetShale, bestClean, cClay);
-				if (mse < bestScore) {
-					bestScore = mse;
-					bestClay = cClay;
-				}
-			}
-			bestClay = Math.round(bestClay * 2) / 2;
-		} else if (scope === 'shale_sand' && shaleRows.length >= 3 && sandRows.length >= 3) {
-			// Simultaneous 2-anchor calibration on Clean Water-Bearing Sand + Clean Shale
-			const meanGrSd = sandRows.reduce((a, r) => a + r.GR, 0) / sandRows.length;
-			const meanDnSd = sandRows.reduce((a, r) => a + r.VSH_DN, 0) / sandRows.length;
-			const meanGrSh = shaleRows.reduce((a, r) => a + r.GR, 0) / shaleRows.length;
-			const meanDnSh = shaleRows.reduce((a, r) => a + r.VSH_DN, 0) / shaleRows.length;
-
-			const dVsh = Math.max(0.2, meanDnSh - meanDnSd);
-			const slope = Math.max(25.0, (meanGrSh - meanGrSd) / dVsh);
-			const seedClean = Math.max(0.0, Math.min(80.0, meanGrSd - slope * meanDnSd));
-			const seedClay = Math.max(seedClean + 25.0, Math.min(250.0, seedClean + slope));
-
-			let bestScore = Infinity;
-			for (
-				let cClean = Math.max(0, seedClean - 25);
-				cClean <= Math.min(90, seedClean + 25);
-				cClean += 1.0
-			) {
-				for (
-					let cClay = Math.max(cClean + 25, seedClay - 35);
-					cClay <= Math.min(250, seedClay + 35);
-					cClay += 1.0
-				) {
-					const mseShale = evalSubsetMse(shaleRows, cClean, cClay);
-					const mseSand = evalSubsetMse(sandRows, cClean, cClay);
-					// Equal weight between Clean Shale anchor and Clean Water Sand anchor
-					const score = 0.5 * mseShale + 0.5 * mseSand;
-					if (score < bestScore) {
-						bestScore = score;
-						bestClean = cClean;
-						bestClay = cClay;
-					}
-				}
-			}
-			// Fine 0.5 gAPI local refinement
-			const baseClean = bestClean;
-			const baseClay = bestClay;
-			for (
-				let cClean = Math.max(0, baseClean - 2);
-				cClean <= Math.min(90, baseClean + 2);
-				cClean += 0.5
-			) {
-				for (
-					let cClay = Math.max(cClean + 25, baseClay - 2);
-					cClay <= Math.min(250, baseClay + 2);
-					cClay += 0.5
-				) {
-					const score =
-						0.5 * evalSubsetMse(shaleRows, cClean, cClay) +
-						0.5 * evalSubsetMse(sandRows, cClean, cClay);
-					if (score < bestScore) {
-						bestScore = score;
-						bestClean = cClean;
-						bestClay = cClay;
-					}
-				}
-			}
-		} else {
-			// Fit across all good-hole points or brushed selection
-			const targetPts =
-				scope === 'brushed' && brushedRows.length >= 3 ? brushedRows : goodRows;
-			let bestScore = Infinity;
-			for (let cClean = 0; cClean <= 80; cClean += 2.0) {
-				for (let cClay = Math.max(50, cClean + 25); cClay <= 240; cClay += 2.5) {
-					const score = evalSubsetMse(targetPts, cClean, cClay);
-					if (score < bestScore) {
-						bestScore = score;
-						bestClean = cClean;
-						bestClay = cClay;
-					}
-				}
-			}
-			const baseClean = bestClean;
-			const baseClay = bestClay;
-			for (
-				let cClean = Math.max(0, baseClean - 3);
-				cClean <= Math.min(90, baseClean + 3);
-				cClean += 0.5
-			) {
-				for (
-					let cClay = Math.max(cClean + 25, baseClay - 4);
-					cClay <= Math.min(250, baseClay + 4);
-					cClay += 0.5
-				) {
-					const score = evalSubsetMse(targetPts, cClean, cClay);
-					if (score < bestScore) {
-						bestScore = score;
-						bestClean = cClean;
-						bestClay = cClay;
-					}
-				}
-			}
+			return;
 		}
 
-		setGammaEndpoints(workbench.lithoParams, Number(bestClean.toFixed(1)), Number(bestClay.toFixed(1)));
-		this.applyLiveVshGr();
+		if (lp.vshGrBaselineMode === 'top_bottom') {
+			const depths = goodRows.map((r) => r.DEPTH).sort((a, b) => a - b);
+			const midDepth = depths[Math.floor(depths.length / 2)];
+			const topRows = vc.rows.filter((r) => r.DEPTH <= midDepth);
+			const botRows = vc.rows.filter((r) => r.DEPTH > midDepth);
+			const topFit = fitSubset(topRows, gammaEndpoints(lp), activeTransform);
+			const botFit = fitSubset(botRows, gammaBottomEndpoints(lp), activeTransform);
+			setGammaEndpoints(lp, topFit.clean, topFit.shale);
+			setGammaBottomEndpoints(lp, botFit.clean, botFit.shale);
+			this.applyLiveVshGr();
+			appStatus.success(
+				`Calibrated ${gammaLabel(lp)} top→bottom (${activeTransform}): clean ${topFit.clean}→${botFit.clean}, shale ${topFit.shale}→${botFit.shale} gAPI (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
+				workbench.wellId ?? undefined
+			);
+			return;
+		}
 
+		const fitted = fitSubset(vc.rows, gammaEndpoints(lp), activeTransform);
+		setGammaEndpoints(lp, fitted.clean, fitted.shale);
+		this.applyLiveVshGr();
 		appStatus.success(
-			`Calibrated ${gammaLabel(workbench.lithoParams)} → VSH_DN: clean = ${bestClean.toFixed(1)} gAPI, shale = ${bestClay.toFixed(1)} gAPI (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
+			`Calibrated ${gammaLabel(lp)} (${activeTransform}) → VSH_DN: clean = ${fitted.clean.toFixed(1)} gAPI, shale = ${fitted.shale.toFixed(1)} gAPI (RMSE = ${this.vshComparison.active.rmse ?? '—'})`,
 			workbench.wellId ?? undefined
 		);
 	}

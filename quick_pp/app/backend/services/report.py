@@ -1145,6 +1145,9 @@ def _classify_curve_provenance(curve_names: Sequence[str]) -> Dict[str, List[str
         "VANKE",
         "VSH_GR",
         "VSH_DN",
+        "IGR",
+        "GR_CLEAN_LINE",
+        "GR_SHALE_LINE",
     }
     for c in curve_names:
         u = str(c).upper()
@@ -6483,7 +6486,31 @@ def build_report_context(
             "Binary Sand-Shale Neutron-Density Crossplot Model (Vsh from N-D)"
         )
     elif resolved_litho_key == "vsh_gr":
-        litho_model_display = "Gamma Ray Shale Volume Index (Vsh,GR) Model"
+        gamma_cfg = (
+            merged_configs.get("gamma")
+            if isinstance(merged_configs.get("gamma"), dict)
+            else {}
+        )
+        tr_key = str(gamma_cfg.get("vsh_gr_transform") or "linear").strip().lower()
+        bm_key = (
+            str(gamma_cfg.get("vsh_gr_baseline_mode") or "constant").strip().lower()
+        )
+        tr_labels = {
+            "linear": "Linear IGR",
+            "larionov_tertiary": "Larionov (1969) Tertiary",
+            "larionov_older": "Larionov (1969) Older Rocks",
+            "clavier": "Clavier (1971)",
+            "steiber": "Steiber (1970)",
+            "density_ratio": "Density-Ratio Mass-to-Volume",
+        }
+        bm_labels = {
+            "constant": "Constant Baselines",
+            "top_bottom": "Top–Bottom Sloped Baselines",
+            "intervals": "Interval / Zonal Baselines",
+        }
+        tr_disp = tr_labels.get(tr_key, tr_key)
+        bm_disp = bm_labels.get(bm_key, bm_key)
+        litho_model_display = f"Gamma Ray Shale Volume (Vsh,GR) — {tr_disp}, {bm_disp}"
     elif resolved_litho_key == "vsh_bulk":
         litho_model_display = "Bulk Shale from GR / CGR Density-Balance Model"
     else:

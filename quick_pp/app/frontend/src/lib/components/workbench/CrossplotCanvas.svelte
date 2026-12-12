@@ -117,7 +117,12 @@
 		computeDepthAlignmentQcSummary
 	} from '$lib/utils/depthAlignmentQc';
 	import { buildTempPressurePlot } from '$lib/utils/tempPressureProfile';
-	import { gammaEndpoints, gammaLabel } from '$lib/utils/lithology';
+	import {
+		applyVshGrTransform,
+		gammaEndpoints,
+		gammaLabel,
+		VSH_GR_TRANSFORM_OPTIONS
+	} from '$lib/utils/lithology';
 	import {
 		buildPermStatsTooltip,
 		buildPoroStatsTooltip,
@@ -11049,6 +11054,33 @@
 						marker: g.marker
 					});
 				}
+				const coreRows = allRows.filter((r) => r.CORE_VCLAY !== null);
+				if (coreRows.length > 0) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `Core XRD (${vc.coreParity.curveName ?? 'Core'}, n=${coreRows.length})`,
+						legendgroup: 'vsh-core-xrd',
+						showlegend: xAxis === 'x',
+						x: coreRows.map((r) => r.CORE_VCLAY),
+						y: coreRows.map((r) => r.VSH_GR),
+						xaxis: xAxis,
+						yaxis: yAxis,
+						customdata: coreRows.map((r) => r.logIndex),
+						text: coreRows.map(
+							(r) =>
+								`Depth: ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit} (${r.ZONE})<br>` +
+								`Core Clay: ${fmtNum(r.CORE_VCLAY, 3)} | VSH_GR: ${fmtNum(r.VSH_GR, 3)}`
+						),
+						hovertemplate: '%{text}<extra></extra>',
+						marker: {
+							size: 8.5,
+							symbol: 'star',
+							color: '#7C3AED',
+							line: { color: '#FFFFFF', width: 1 }
+						}
+					});
+				}
 			};
 
 			const buildGrCalibrationTraces = (xAxis: string, yAxis: string) => {
@@ -11125,17 +11157,92 @@
 					});
 				}
 
-				// Interactive Linear Calibration Line: (0,0) -> (grClean,0) -> (grClay,1) -> (maxGr,1)
+				// Reference nonlinear transform curves (faint dashed) so curvature is visible against data
+				const activeTr = lp.vshGrTransform ?? 'linear';
+				const rhoSh = Number.isFinite(lp.vshGrRhoShale) ? lp.vshGrRhoShale : 2.65;
+				const medRhob =
+					allRows.length > 0
+						? allRows.reduce((acc, r) => acc + r.RHOB, 0) / allRows.length
+						: 2.45;
+				const sampleTransformCurve = (tr: string) => {
+					const xs: number[] = [0];
+					const ys: number[] = [0];
+					const steps = 40;
+					for (let s = 0; s <= steps; s++) {
+						const igr = s / steps;
+						const grVal = gammaClean + igr * (gammaShale - gammaClean);
+						xs.push(grVal);
+						ys.push(applyVshGrTransform(igr, tr, medRhob, rhoSh));
+					}
+					xs.push(maxGr);
+					ys.push(1);
+					return { xs, ys };
+				};
+
+				const refStyles: Record<string, { color: string; dash: string }> = {
+					linear: { color: 'rgba(100, 116, 139, 0.55)', dash: 'dot' },
+					larionov_tertiary: { color: 'rgba(217, 119, 6, 0.55)', dash: 'dash' },
+					larionov_older: { color: 'rgba(5, 150, 105, 0.55)', dash: 'dashdot' },
+					clavier: { color: 'rgba(124, 58, 237, 0.55)', dash: 'longdash' },
+					steiber: { color: 'rgba(220, 38, 38, 0.5)', dash: 'dot' }
+				};
+				for (const opt of VSH_GR_TRANSFORM_OPTIONS) {
+					if (opt.value === activeTr || opt.value === 'density_ratio') continue;
+					const style = refStyles[opt.value];
+					if (!style) continue;
+					const { xs, ys } = sampleTransformCurve(opt.value);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${opt.shortLabel} (ref)`,
+						x: xs,
+						y: ys,
+						xaxis: xAxis,
+						yaxis: yAxis,
+						line: { color: style.color, width: 1.3, dash: style.dash },
+						hoverinfo: 'name'
+					});
+				}
+
+				const activeCurve = sampleTransformCurve(activeTr);
+				const activeTrLabel =
+					VSH_GR_TRANSFORM_OPTIONS.find((o) => o.value === activeTr)?.shortLabel ?? 'Linear';
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: 'VSH_GR Calibration Line',
-					x: [0, gammaClean, gammaShale, maxGr],
-					y: [0, 0, 1, 1],
+					name: `Active: ${activeTrLabel}`,
+					x: activeCurve.xs,
+					y: activeCurve.ys,
 					xaxis: xAxis,
 					yaxis: yAxis,
-					line: { color: '#2563EB', width: 2.4 }
+					line: { color: '#2563EB', width: 2.6 }
 				});
+
+				const coreGrRows = allRows.filter((r) => r.CORE_VCLAY !== null);
+				if (coreGrRows.length > 0) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers',
+						name: `Core XRD (${vc.coreParity.curveName ?? 'Core'})`,
+						showlegend: xAxis === 'x',
+						x: coreGrRows.map((r) => r.GR),
+						y: coreGrRows.map((r) => r.CORE_VCLAY),
+						xaxis: xAxis,
+						yaxis: yAxis,
+						customdata: coreGrRows.map((r) => r.logIndex),
+						text: coreGrRows.map(
+							(r) =>
+								`Depth: ${fmtNum(toDispDepth(r.DEPTH), 2)}${dUnit}<br>${sourceLabel}: ${fmtNum(r.GR, 1)} gAPI | Core Clay: ${fmtNum(r.CORE_VCLAY, 3)}`
+						),
+						hovertemplate: '%{text}<extra></extra>',
+						marker: {
+							size: 8.5,
+							symbol: 'star',
+							color: '#7C3AED',
+							line: { color: '#FFFFFF', width: 1 }
+						}
+					});
+				}
 
 				traces.push({
 					type: 'scatter',
@@ -11400,6 +11507,128 @@
 					range: [-0.03, 1.03],
 					title: { text: 'VSH_GR (v/v)' }
 				};
+			} else if (subView === 'histogram') {
+				const goodGr = allRows
+					.filter((r) => r.REGIME !== 'excluded')
+					.map((r) => r.GR)
+					.filter(Number.isFinite)
+					.sort((a, b) => a - b);
+				const maxGrHist = Math.max(
+					sourceLabel === 'GR' ? 180 : 1,
+					gammaShale + 25,
+					goodGr.length ? goodGr[goodGr.length - 1] * 1.05 : 150
+				);
+				const pct = (f: number) => {
+					if (!goodGr.length) return Number.NaN;
+					const idx = (goodGr.length - 1) * f;
+					const lo = Math.floor(idx);
+					return goodGr[lo] + (goodGr[Math.ceil(idx)] - goodGr[lo]) * (idx - lo);
+				};
+				const p5 = pct(0.05);
+				const p95 = pct(0.95);
+
+				traces.push({
+					type: 'histogram',
+					name: `Good-Hole ${sourceLabel} (n=${goodGr.length})`,
+					x: goodGr,
+					nbinsx: 32,
+					xaxis: 'x',
+					yaxis: 'y',
+					marker: { color: 'rgba(37, 99, 235, 0.55)', line: { color: '#1D4ED8', width: 0.7 } }
+				});
+
+				const cdfY = goodGr.map((_, i) =>
+					goodGr.length > 1 ? (i / (goodGr.length - 1)) * 100 : 50
+				);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'Empirical CDF',
+					x: goodGr,
+					y: cdfY,
+					xaxis: 'x2',
+					yaxis: 'y2',
+					line: { color: '#2563EB', width: 2.0 },
+					hovertemplate: `${sourceLabel}: %{x:.1f} gAPI<br>Percentile: %{y:.1f}%<extra></extra>`
+				});
+
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${sourceLabel} Clean (${gammaClean.toFixed(1)})`,
+					x: [gammaClean, gammaClean],
+					y: [0, 100],
+					xaxis: 'x2',
+					yaxis: 'y2',
+					line: { color: '#D97706', width: 2.0, dash: 'dash' }
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${sourceLabel} Shale (${gammaShale.toFixed(1)})`,
+					x: [gammaShale, gammaShale],
+					y: [0, 100],
+					xaxis: 'x2',
+					yaxis: 'y2',
+					line: { color: '#059669', width: 2.0, dash: 'dash' }
+				});
+				if (Number.isFinite(p5) && Number.isFinite(p95)) {
+					traces.push({
+						type: 'scatter',
+						mode: 'markers+text',
+						name: 'P5 / P95 (Good-Hole)',
+						x: [p5, p95],
+						y: [5, 95],
+						xaxis: 'x2',
+						yaxis: 'y2',
+						text: [`P5: ${p5.toFixed(1)}`, `P95: ${p95.toFixed(1)}`],
+						textposition: ['top right', 'bottom left'],
+						textfont: { family: 'Inter', size: 10, color: '#334155' },
+						marker: { size: 7.5, symbol: 'diamond', color: ['#D97706', '#059669'] }
+					});
+				}
+
+				baseLayout.xaxis.domain = [0, 0.47];
+				baseLayout.xaxis.range = [0, Number(maxGrHist.toFixed(0))];
+				baseLayout.xaxis.title = { text: `${sourceLabel} Good-Hole Distribution (gAPI)` };
+				baseLayout.yaxis.title = { text: 'Sample Count' };
+
+				baseLayout.xaxis2 = {
+					...baseLayout.xaxis,
+					domain: [0.57, 1.0],
+					anchor: 'y2',
+					range: [0, Number(maxGrHist.toFixed(0))],
+					title: { text: `${sourceLabel} (gAPI)` }
+				};
+				baseLayout.yaxis2 = {
+					...baseLayout.yaxis,
+					anchor: 'x2',
+					range: [0, 102],
+					title: { text: 'Cumulative Frequency (%)' }
+				};
+				baseLayout.shapes = [
+					...(baseLayout.shapes ?? []),
+					{
+						type: 'line',
+						xref: 'x',
+						yref: 'paper',
+						x0: gammaClean,
+						x1: gammaClean,
+						y0: 0,
+						y1: 1,
+						line: { color: '#D97706', width: 2, dash: 'dash' }
+					},
+					{
+						type: 'line',
+						xref: 'x',
+						yref: 'paper',
+						x0: gammaShale,
+						x1: gammaShale,
+						y0: 0,
+						y1: 1,
+						line: { color: '#059669', width: 2, dash: 'dash' }
+					}
+				];
 			} else {
 				buildVshDepthOverlayTraces('x', 'y');
 				buildVshDepthResidualTraces('x2', 'y2');
@@ -14931,7 +15160,7 @@
 			</div>
 		{:else if effectiveMode === 'vsh-qc'}
 			<div class="flex items-center gap-1">
-				{#each [['dual', 'Dual', 'VSH_GR × VSH_DN Parity Crossplot + GR Calibration Curve Fit'], ['gr-fit', 'GR Fit', 'GR vs. VSH_DN Calibration Curve + ΔVsh vs. Depth'], ['depth-error', 'Depth Err', 'VSH_GR vs. VSH_DN Overlay + ΔVsh Residual Track']] as [vKey, vLbl, vTip]}
+				{#each [['dual', 'Dual', 'VSH_GR × VSH_DN Parity Crossplot + Depth Overlay'], ['gr-fit', 'GR Fit', 'GR vs. VSH_DN Nonlinear Calibration Curves + Parity'], ['histogram', 'Hist / CDF', 'Good-Hole Non-Coal GR Histogram & Cumulative Frequency with Clean/Shale Baselines'], ['depth-error', 'Depth Err', 'VSH_GR vs. VSH_DN Overlay + ΔVsh Residual Track']] as [vKey, vLbl, vTip]}
 					<button
 						type="button"
 						title={vTip}

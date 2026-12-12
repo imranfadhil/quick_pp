@@ -2443,6 +2443,39 @@
 					hovertemplate: 'GR_ENH: %{x:.1f} gAPI<extra></extra>'
 				});
 			}
+			const showVshBaselines =
+				workbench.singleWellStep === 'litho-poro' ||
+				workbench.crossplotTemplateOverride === 'vsh-qc';
+			if (showVshBaselines) {
+				const grCleanLine = pick('GR_CLEAN_LINE');
+				const grShaleLine = pick('GR_SHALE_LINE');
+				if (grCleanLine.some((v) => v !== null)) {
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'GR_CLEAN',
+						x: decimateSvg(grCleanLine),
+						y: svgDepth,
+						xaxis: 'x',
+						yaxis: 'y',
+						line: { color: '#D97706', width: 1.4, dash: 'dash' },
+						hovertemplate: 'GR Clean: %{x:.1f} gAPI<extra></extra>'
+					});
+				}
+				if (grShaleLine.some((v) => v !== null)) {
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: 'GR_SHALE',
+						x: decimateSvg(grShaleLine),
+						y: svgDepth,
+						xaxis: 'x',
+						yaxis: 'y',
+						line: { color: '#059669', width: 1.4, dash: 'dash' },
+						hovertemplate: 'GR Shale: %{x:.1f} gAPI<extra></extra>'
+					});
+				}
+			}
 		}
 
 		// Track 1 Spectral GR overlay (POTA: 0-10%, THOR: 0-50 ppm, URAN: 0-20 ppm, CGR: 0-200 gAPI)
@@ -4877,6 +4910,8 @@
 		'DEPTH',
 		'GR',
 		'GR_ENV_CORR',
+		'GR_CLEAN_LINE',
+		'GR_SHALE_LINE',
 		'CGR',
 		'POTA',
 		'POTA.',

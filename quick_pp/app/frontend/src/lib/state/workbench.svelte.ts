@@ -160,6 +160,29 @@ export interface BadholeFlaggingParams {
 	bridgeGap: number;
 }
 
+export type VshGrTransform =
+	| 'linear'
+	| 'larionov_tertiary'
+	| 'larionov_older'
+	| 'clavier'
+	| 'steiber'
+	| 'density_ratio';
+
+export type VshGrBaselineMode = 'constant' | 'top_bottom' | 'intervals';
+export type VshGrDepthBasis = 'md' | 'tvd';
+export type VshGrCompositeMode = 'none' | 'min_gr_dn';
+
+export interface VshBaselineInterval {
+	top_depth: number;
+	bottom_depth: number;
+	gr_clean_top: number;
+	gr_clean_bottom: number;
+	gr_shale_top: number;
+	gr_shale_bottom: number;
+	zone?: string | null;
+	transform?: VshGrTransform | null;
+}
+
 export interface LithoEndpointParams {
 	model: 'ssc' | 'sand_shale' | 'vsh_nd' | 'carbonate' | 'multi_mineral' | 'vsh_gr' | 'vsh_bulk';
 	carbonateModel: 'single' | 'double';
@@ -185,7 +208,17 @@ export interface LithoEndpointParams {
 	potassiumCurve: string;
 	gammaClean: number;
 	gammaShale: number;
+	gammaCleanBottom: number | null;
+	gammaShaleBottom: number | null;
 	gammaEndpoints: Record<string, { clean: number; shale: number }>;
+	vshGrTransform: VshGrTransform;
+	vshGrBaselineMode: VshGrBaselineMode;
+	grCleanBottom: number | null;
+	grClayBottom: number | null;
+	vshGrIntervals: VshBaselineInterval[];
+	vshGrDepthBasis: VshGrDepthBasis;
+	vshGrCompositeMode: VshGrCompositeMode;
+	vshGrRhoShale: number;
 	spCurve: string;
 	spClean: number | null;
 	spShale: number | null;
@@ -1304,7 +1337,7 @@ class WorkbenchState {
 	poreThroatMesoMacroUm = $state<number>(2);
 	coreQcView = $state<'dual' | 'poro' | 'perm' | 'depth-error'>('dual');
 	corePoroCurve = $state<'PHIE' | 'PHIT'>('PHIT');
-	vshQcView = $state<'dual' | 'gr-fit' | 'depth-error'>('dual');
+	vshQcView = $state<'dual' | 'gr-fit' | 'depth-error' | 'histogram'>('dual');
 	vshCalibScope = $state<'shale_sand' | 'shale_only' | 'all' | 'brushed'>('shale_sand');
 	vshShaleCutoff = $state<number>(0.6);
 	vshSandCutoff = $state<number>(0.2);
@@ -1463,7 +1496,17 @@ class WorkbenchState {
 		potassiumCurve: 'POTA',
 		gammaClean: 20,
 		gammaShale: 120,
+		gammaCleanBottom: null,
+		gammaShaleBottom: null,
 		gammaEndpoints: {},
+		vshGrTransform: 'linear',
+		vshGrBaselineMode: 'constant',
+		grCleanBottom: null,
+		grClayBottom: null,
+		vshGrIntervals: [],
+		vshGrDepthBasis: 'md',
+		vshGrCompositeMode: 'none',
+		vshGrRhoShale: 2.65,
 		spCurve: 'SP',
 		spClean: null,
 		spShale: null,

@@ -34,7 +34,12 @@ from quick_pp.app.backend.schemas.lithology_sand_shale import (
 from quick_pp.app.backend.schemas.lithology_ssc import LithologySSCInput
 from quick_pp.app.backend.schemas.lithology_vsh_gr import LithologyVshGRInput
 from quick_pp.config import Config
-from quick_pp.lithology import gr_index
+from quick_pp.lithology import (
+    apply_vsh_gr_transform,
+    compute_vsh_gr_baselines,
+    gr_index,
+    normalize_vsh_gr_transform,
+)
 from quick_pp.lithology.carbonate import Carbonate
 from quick_pp.lithology.multi_mineral import MultiMineral
 from quick_pp.lithology.sand_shale import SandShale
@@ -315,10 +320,70 @@ async def estimate_vsh_gr(inputs: LithologyVshGRInput):
     """
     input_dict = inputs.model_dump()
     df = _to_dataframe(input_dict["data"], columns=["gr"])
-    vsh_gr = gr_index(df["gr"])
-    return pd.DataFrame({"GR": vsh_gr.ravel()}, index=df.index).to_dict(
-        orient="records"
+    gr_arr = pd.to_numeric(df["gr"], errors="coerce").to_numpy(dtype=float)
+    depth_arr = (
+        pd.to_numeric(df["depth"], errors="coerce").to_numpy(dtype=float)
+        if "depth" in df.columns and df["depth"].notna().any()
+        else np.arange(len(df), dtype=float)
     )
+    tvd_arr = (
+        pd.to_numeric(df["tvd"], errors="coerce").to_numpy(dtype=float)
+        if "tvd" in df.columns and df["tvd"].notna().any()
+        else None
+    )
+    rhob_arr = (
+        pd.to_numeric(df["rhob"], errors="coerce").to_numpy(dtype=float)
+        if "rhob" in df.columns and df["rhob"].notna().any()
+        else None
+    )
+    transform = normalize_vsh_gr_transform(input_dict.get("transform", "linear"))
+    clean_arr, shale_arr, iv_transforms = compute_vsh_gr_baselines(
+        depth_arr,
+        gr_clean=input_dict.get("gr_clean"),
+        gr_shale=input_dict.get("gr_shale"),
+        gr_clean_bottom=input_dict.get("gr_clean_bottom"),
+        gr_shale_bottom=input_dict.get("gr_shale_bottom"),
+        baseline_mode=input_dict.get("baseline_mode", "constant"),
+        intervals=input_dict.get("intervals"),
+        depth_basis=input_dict.get("depth_basis", "md"),
+        tvd=tvd_arr,
+    )
+    span_arr = shale_arr - clean_arr
+    valid_base = np.isfinite(clean_arr) & np.isfinite(shale_arr) & (span_arr > 1e-6)
+    if np.any(valid_base):
+        igr_arr = np.where(
+            valid_base & np.isfinite(gr_arr),
+            np.clip((gr_arr - clean_arr) / span_arr, 0.0, 1.0),
+            np.nan,
+        )
+    else:
+        igr_arr = np.asarray(gr_index(gr_arr), dtype=float).ravel()
+
+    vsh_arr = np.asarray(
+        apply_vsh_gr_transform(
+            igr_arr,
+            method=transform,
+            rhob=rhob_arr,
+            rho_shale=float(input_dict.get("rho_shale", 2.65)),
+        ),
+        dtype=float,
+    )
+    for tr_name in {t for t in iv_transforms if t is not None}:
+        mask = np.array([t == tr_name for t in iv_transforms], dtype=bool)
+        if np.any(mask):
+            vsh_arr[mask] = np.asarray(
+                apply_vsh_gr_transform(
+                    igr_arr[mask],
+                    method=tr_name,
+                    rhob=rhob_arr[mask] if rhob_arr is not None else None,
+                    rho_shale=float(input_dict.get("rho_shale", 2.65)),
+                ),
+                dtype=float,
+            )
+    return [
+        {"GR": _clean_for_json(float(v)) if np.isfinite(v) else None}
+        for v in vsh_arr.ravel()
+    ]
 
 
 @router.post(

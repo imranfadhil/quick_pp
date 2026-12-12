@@ -33,6 +33,7 @@ CLEAN_CPI_CORE_CURVES: Tuple[str, ...] = (
     "ZONE_ID",
     "VSHALE",
     "VCLAY",
+    "VSH_GR",
     "VSAND",
     "VSILT",
     "VCALC",
