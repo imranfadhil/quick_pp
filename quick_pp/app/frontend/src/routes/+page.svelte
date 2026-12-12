@@ -59,6 +59,8 @@
 	import MultiWellVolumetrics from '$lib/components/modules/MultiWellVolumetrics.svelte';
 	import VolumetricsCanvas from '$lib/components/workbench/VolumetricsCanvas.svelte';
 	import VolumetricsRightPanel from '$lib/components/workbench/VolumetricsRightPanel.svelte';
+	import MultiWellCoreParityCanvas from '$lib/components/workbench/MultiWellCoreParityCanvas.svelte';
+	import MultiWellCoreParityRightPanel from '$lib/components/workbench/MultiWellCoreParityRightPanel.svelte';
 	import { fpt } from '$lib/state/fpt.svelte';
 
 	import {
@@ -154,6 +156,11 @@
 	let isFptMode = $derived(workbench.scope === 'multi-well' && workbench.multiWellStep === 'fpt');
 	let isVolumetricsMode = $derived(
 		workbench.scope === 'multi-well' && workbench.multiWellStep === 'volumetrics'
+	);
+	let isMwCoreParityMode = $derived(
+		workbench.scope === 'multi-well' &&
+			workbench.multiWellStep === 'qaqc' &&
+			workbench.mwQaqcMode === 'core-parity'
 	);
 
 	/** FPT grid: clicking a row selects the point on the Pressure vs TVDSS plots. SCAL grids: clicking a row spotlights that sample plug. */
@@ -449,6 +456,43 @@
 							SURVEY: w.survey_count ?? 0
 						};
 					})
+				};
+			}
+
+			if (
+				workbench.scope === 'multi-well' &&
+				workbench.multiWellStep === 'qaqc' &&
+				workbench.mwQaqcMode === 'core-parity' &&
+				projectData.multiWellCoreParityResult?.cells?.length
+			) {
+				const cpRes = projectData.multiWellCoreParityResult;
+				const cols: GridColumn[] = [
+					{ key: 'WELL_NAME', label: 'Well' },
+					{ key: 'ZONE', label: 'Zone' },
+					{ key: 'COUNT', label: 'n', numeric: true, decimals: 0 },
+					{ key: 'BIAS', label: 'Bias', unit: 'v/v', numeric: true, decimals: 3 },
+					{ key: 'RMSE', label: 'RMSE', unit: 'v/v', numeric: true, decimals: 3 },
+					{ key: 'CCC', label: 'CCC', numeric: true, decimals: 2 },
+					{ key: 'WITHIN_2PU', label: '±2 pu', unit: '%', numeric: true, decimals: 0 },
+					{ key: 'LAG_M', label: 'Best Lag', unit: 'm', numeric: true, decimals: 2 },
+					{ key: 'STATUS', label: 'Status' },
+					{ key: 'DIAGNOSIS', label: 'Diagnosis' }
+				];
+				return {
+					title: `Field Core Parity Scorecard (${cpRes.poro_curve} × CPORE)`,
+					columns: cols,
+					rows: cpRes.cells.map((c) => ({
+						WELL_NAME: c.well_name,
+						ZONE: c.zone,
+						COUNT: c.poro.count,
+						BIAS: c.poro.bias,
+						RMSE: c.poro.rmse,
+						CCC: c.poro.ccc,
+						WITHIN_2PU: c.poro.within_2pu_pct,
+						LAG_M: c.lag?.evaluated ? c.lag.best_lag_m : null,
+						STATUS: c.diagnosis.status,
+						DIAGNOSIS: c.diagnosis.diagnosis_label
+					}))
 				};
 			}
 
@@ -1903,6 +1947,33 @@
 						<FptPlotCanvas initialMode="pressure" />
 					{:else if isVolumetricsMode}
 						<VolumetricsCanvas />
+					{:else if isMwCoreParityMode && workbench.mwCoreParityCenterView === 'dashboard'}
+						<MultiWellCoreParityCanvas />
+					{:else if isMwCoreParityMode}
+						<div class="flex h-full flex-col overflow-hidden">
+							<div
+								class="flex h-8 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5 text-xs"
+							>
+								<span class="font-semibold text-[var(--text-primary)]">
+									Multi-Well Section — Core Parity Inspection
+									{#if workbench.mwCoreParitySelectedCell}
+										<span class="mono-num ml-1 text-[11px] font-normal text-blue-700">
+											({workbench.mwCoreParitySelectedCell.well_name} · {workbench.mwCoreParitySelectedCell.zone})
+										</span>
+									{/if}
+								</span>
+								<button
+									type="button"
+									onclick={() => (workbench.mwCoreParityCenterView = 'dashboard')}
+									class="rounded-xs border border-blue-200 bg-blue-50 px-2 py-0.5 text-[10.5px] font-semibold text-blue-700 hover:bg-blue-100"
+								>
+									← Back to Parity Matrix
+								</button>
+							</div>
+							<div class="min-h-0 flex-1 overflow-hidden">
+								<WellSectionCanvas />
+							</div>
+						</div>
 					{:else if workbench.scope === 'multi-well'}
 						<WellSectionCanvas />
 					{:else}
@@ -1946,6 +2017,8 @@
 					{:else if workbench.rightPaneTab === 'crossplot'}
 						{#if isFptMode}
 							<FptPlotCanvas initialMode="excess" />
+						{:else if isMwCoreParityMode}
+							<MultiWellCoreParityRightPanel />
 						{:else}
 							<CrossplotCanvas />
 						{/if}

@@ -9095,6 +9095,121 @@ def _batch_evaluate_zone(
         }
         if not values.notna().any():
             raise ValueError(f"No valid {curve} values produced")
+    # Compute Before vs After Core Parity when core plugs (CPORE / CPERM) overlap this zone
+    core_parity: Optional[Dict[str, Any]] = None
+    try:
+        from quick_pp.core_parity import (
+            compute_perm_parity_stats,
+            compute_porosity_parity_stats,
+            normalize_porosity_fraction,
+        )
+
+        comp_idx = computed.set_index("DEPTH")
+        excl_s = pd.Series(False, index=comp_idx.index, dtype=bool)
+        for fcol in ("BADHOLE", "BADHOLE_BASE", "BAD_HOLE", "COAL_FLAG", "COAL"):
+            if fcol in base.columns:
+                fs = (
+                    pd.to_numeric(base[fcol], errors="coerce")
+                    .reindex(comp_idx.index)
+                    .fillna(0.0)
+                )
+                excl_s = excl_s | (fs >= 0.5)
+        excl_arr = excl_s.to_numpy(dtype=bool)
+
+        cp_summary: Dict[str, Any] = {}
+        if "CPORE" in base.columns:
+            cp_s = (
+                pd.to_numeric(base["CPORE"], errors="coerce")
+                .reindex(comp_idx.index)
+                .replace([np.inf, -np.inf], np.nan)
+            )
+            cp_arr = normalize_porosity_fraction(cp_s.to_numpy(dtype=float))
+            if np.isfinite(cp_arr).any():
+                for pcurve in ("PHIT", "PHIE"):
+                    after_s = (
+                        pd.to_numeric(comp_idx[pcurve], errors="coerce").to_numpy(
+                            dtype=float
+                        )
+                        if pcurve in comp_idx.columns
+                        else np.full(len(comp_idx), np.nan)
+                    )
+                    before_s = (
+                        pd.to_numeric(base[pcurve], errors="coerce")
+                        .reindex(comp_idx.index)
+                        .to_numpy(dtype=float)
+                        if pcurve in base.columns
+                        else np.full(len(comp_idx), np.nan)
+                    )
+                    st_after = compute_porosity_parity_stats(
+                        cp_arr, after_s, excluded_mask=excl_arr, curve=pcurve
+                    )
+                    st_before = compute_porosity_parity_stats(
+                        cp_arr, before_s, excluded_mask=excl_arr, curve=pcurve
+                    )
+                    if st_after["count"] > 0 or st_before["count"] > 0:
+                        rmse_delta = (
+                            round(float(st_after["rmse"]) - float(st_before["rmse"]), 4)
+                            if (
+                                st_after["rmse"] is not None
+                                and st_before["rmse"] is not None
+                            )
+                            else None
+                        )
+                        bias_delta = (
+                            round(float(st_after["bias"]) - float(st_before["bias"]), 4)
+                            if (
+                                st_after["bias"] is not None
+                                and st_before["bias"] is not None
+                            )
+                            else None
+                        )
+                        cp_summary[pcurve.lower()] = {
+                            "count": st_after["count"] or st_before["count"],
+                            "before": st_before,
+                            "after": st_after,
+                            "rmse_delta": rmse_delta,
+                            "bias_delta": bias_delta,
+                        }
+
+        if "CPERM" in base.columns:
+            ck_arr = (
+                pd.to_numeric(base["CPERM"], errors="coerce")
+                .reindex(comp_idx.index)
+                .replace([np.inf, -np.inf], np.nan)
+                .to_numpy(dtype=float)
+            )
+            if np.isfinite(ck_arr).any():
+                after_k = (
+                    pd.to_numeric(comp_idx["PERM"], errors="coerce").to_numpy(
+                        dtype=float
+                    )
+                    if "PERM" in comp_idx.columns
+                    else np.full(len(comp_idx), np.nan)
+                )
+                before_k = (
+                    pd.to_numeric(base["PERM"], errors="coerce")
+                    .reindex(comp_idx.index)
+                    .to_numpy(dtype=float)
+                    if "PERM" in base.columns
+                    else np.full(len(comp_idx), np.nan)
+                )
+                sk_after = compute_perm_parity_stats(
+                    ck_arr, after_k, excluded_mask=excl_arr, curve="PERM"
+                )
+                sk_before = compute_perm_parity_stats(
+                    ck_arr, before_k, excluded_mask=excl_arr, curve="PERM"
+                )
+                if sk_after["count"] > 0 or sk_before["count"] > 0:
+                    cp_summary["perm"] = {
+                        "count": sk_after["count"] or sk_before["count"],
+                        "before": sk_before,
+                        "after": sk_after,
+                    }
+        if cp_summary:
+            core_parity = cp_summary
+    except Exception:
+        core_parity = None
+
     fingerprint = _batch_fingerprint(project_id, well_name, zone, req, baseline)
     return (
         {
@@ -9103,6 +9218,7 @@ def _batch_evaluate_zone(
             "status": "ready",
             "rows": len(baseline),
             "metrics": metrics,
+            "core_parity": core_parity,
             "fingerprint": fingerprint,
         },
         computed,
@@ -9137,7 +9253,22 @@ def workspace_batch_evaluation_preview(
                     project_id, well_name, zone, req
                 )
                 profile_baseline = baseline.reindex(
-                    columns=["DEPTH", "VCLAY", "PHIT", "PERM", "SWT"]
+                    columns=[
+                        c
+                        for c in (
+                            "DEPTH",
+                            "VCLAY",
+                            "PHIT",
+                            "PHIE",
+                            "PERM",
+                            "SWT",
+                            "SWE",
+                            "CPORE",
+                            "CPERM",
+                        )
+                        if c in baseline.columns
+                        or c in ("DEPTH", "VCLAY", "PHIT", "PERM", "SWT")
+                    ]
                 ).copy()
                 size += int(computed.memory_usage(index=True, deep=True).sum())
                 size += int(profile_baseline.memory_usage(index=True, deep=True).sum())
@@ -9224,7 +9355,9 @@ def workspace_batch_evaluation_profile(
         base = item.baseline.set_index("DEPTH")
         computed = item.computed.set_index("DEPTH")
         profiles = {}
-        for curve in ("VCLAY", "PHIT", "PERM", "SWT"):
+        for curve in ("VCLAY", "PHIT", "PHIE", "PERM", "SWT", "SWE"):
+            if curve not in computed.columns:
+                continue
             values = pd.to_numeric(computed[curve], errors="coerce").replace(
                 [np.inf, -np.inf], np.nan
             )
@@ -9232,6 +9365,8 @@ def workspace_batch_evaluation_profile(
                 pd.to_numeric(base[curve], errors="coerce")
                 .reindex(values.index)
                 .replace([np.inf, -np.inf], np.nan)
+                if curve in base.columns
+                else pd.Series(np.nan, index=values.index)
             )
             profiles[curve] = dataframe_to_records(
                 pd.DataFrame(
@@ -9242,6 +9377,19 @@ def workspace_batch_evaluation_profile(
                     }
                 )
             )
+        if "CPORE" in base.columns:
+            cp_s = (
+                pd.to_numeric(base["CPORE"], errors="coerce")
+                .reindex(computed.index)
+                .replace([np.inf, -np.inf], np.nan)
+                .dropna()
+            )
+            if not cp_s.empty:
+                cp_vals = cp_s.to_numpy(dtype=float)
+                cp_vals = np.where(cp_vals > 1.0, cp_vals / 100.0, cp_vals)
+                profiles["CPORE"] = dataframe_to_records(
+                    pd.DataFrame({"DEPTH": cp_s.index, "value": cp_vals})
+                )
         return {"profiles": profiles}
 
 
@@ -24253,6 +24401,61 @@ class WorkspaceMultiWellDistributionsRequest(BaseModel):
     max_points_per_well: int = Field(800, ge=100, le=5000)
 
 
+class WorkspaceMultiWellCoreParityRequest(BaseModel):
+    well_names: Optional[List[str]] = Field(None)
+    zones: Optional[List[str]] = Field(None)
+    fault_blocks: Optional[List[str]] = Field(None)
+    pressure_systems: Optional[List[str]] = Field(None)
+    min_depth: Optional[float] = Field(None)
+    max_depth: Optional[float] = Field(None)
+    poro_curve: str = Field(
+        "PHIT", description="Primary log porosity curve: 'PHIT' or 'PHIE'"
+    )
+    perm_curve: str = Field(
+        "AUTO",
+        description="Log permeability curve: 'AUTO', 'PERM_TRANS', 'PERM', or 'PERM_CLOUD_P50'",
+    )
+    exclude_badhole: bool = Field(True)
+    exclude_coal: bool = Field(True)
+    exclude_shoulder_beds: bool = Field(
+        False,
+        description="Exclude core plugs sitting on steep bed-boundary log gradients",
+    )
+    smooth_core_window_m: float = Field(
+        0.0,
+        ge=0.0,
+        le=2.0,
+        description="Optional Gaussian vertical-resolution smoothing window on core plugs (m); 0 = raw plugs",
+    )
+    run_lag_scan: bool = Field(True)
+    max_shift_m: float = Field(5.0, ge=0.5, le=20.0)
+    lag_step_m: float = Field(0.1, ge=0.05, le=0.5)
+    bias_warn: float = Field(0.02, ge=0.005, le=0.1)
+    rmse_warn: float = Field(0.025, ge=0.005, le=0.15)
+    rmse_bad: float = Field(0.04, ge=0.01, le=0.25)
+    ccc_warn: float = Field(0.65, ge=0.1, le=0.98)
+    min_samples: int = Field(5, ge=2, le=50)
+
+
+class WorkspaceWellCoreShiftItem(BaseModel):
+    well_name: str
+    delta_m: float = Field(..., ge=-25.0, le=25.0)
+    zone: Optional[str] = Field(
+        None,
+        description="Optional zone name; if omitted, shifts all core plugs in the well",
+    )
+
+
+class WorkspaceBatchCoreShiftRequest(BaseModel):
+    shifts: List[WorkspaceWellCoreShiftItem] = Field(..., min_length=1)
+    poro_curve: str = Field("PHIT")
+    incremental: bool = Field(
+        True,
+        description="True adds delta_m to current core depths; False applies delta_m relative to unshifted raw depths",
+    )
+    save: bool = Field(True)
+
+
 class WorkspaceMultiWellBadholeRequest(WorkspaceBadholeRequest):
     well_names: Optional[List[str]] = Field(None)
 
@@ -28400,6 +28603,492 @@ class WorkspaceQaqcResetRequest(BaseModel):
         description="Drop *_ORI backup columns after restoring base curves so curves return to clean Raw state",
     )
     save: bool = Field(True, description="Persist reset to database")
+
+
+@router.post(
+    "/multi_well_qaqc/core_parity",
+    summary="Compute field-wide and Well x Zone Core-to-Log parity QC (CPORE, CPERM, CGD) with automated root-cause diagnostics",
+)
+def workspace_multi_well_core_parity(
+    project_id: int, req: WorkspaceMultiWellCoreParityRequest
+) -> Dict[str, Any]:
+    """Evaluate Core-to-Log porosity, permeability, and grain density parity across wells and zones."""
+    try:
+        from quick_pp.core_parity import evaluate_well_zone_core_parity
+
+        dfs = _load_multi_well_dfs(
+            project_id,
+            well_names=req.well_names,
+            min_depth=req.min_depth,
+            max_depth=req.max_depth,
+            zones=req.zones,
+            fault_blocks=req.fault_blocks,
+            pressure_systems=req.pressure_systems,
+        )
+        if not dfs:
+            raise ValueError("No well data available for the selected filters.")
+
+        # Enrich wells with provenance (core_shift_applied, core_corrected, drying_method)
+        # and map CGD from CoreSample measurements when CGD is not already a LAS curve.
+        well_provenance: Dict[str, Dict[str, Any]] = {}
+        try:
+            with get_db() as session:
+                proj = db_objects.Project.load(session, project_id=project_id)
+                for df in dfs:
+                    if df.empty or "WELL_NAME" not in df.columns:
+                        continue
+                    wn = str(df["WELL_NAME"].iloc[0])
+                    db_wn = resolve_db_well_name(project_id, wn)
+                    w_prov: Dict[str, Any] = {}
+                    try:
+                        well_obj = proj.get_well(db_wn)
+                        cfg = getattr(well_obj, "config_data", None) or {}
+                        if isinstance(cfg, dict):
+                            w_prov["core_shift_applied"] = bool(
+                                cfg.get("core_shift_applied")
+                            )
+                            w_prov["core_shift_mean_m"] = float(
+                                cfg.get("core_shift_mean_m")
+                                or cfg.get("core_shift_delta")
+                                or 0.0
+                            )
+                            w_prov["core_corrected"] = bool(cfg.get("core_corrected"))
+                            if cfg.get("rho_ma") is not None:
+                                w_prov["default_rho_ma"] = float(cfg["rho_ma"])
+                        anc = proj.get_well_ancillary_data(db_wn)
+                        cs_df = (
+                            anc.get("core_samples") if isinstance(anc, dict) else None
+                        )
+                        if isinstance(cs_df, pd.DataFrame) and not cs_df.empty:
+                            # Extract dominant drying_method if recorded
+                            if "drying_method" in cs_df.columns:
+                                dm_vals = (
+                                    cs_df["drying_method"]
+                                    .dropna()
+                                    .astype(str)
+                                    .str.strip()
+                                )
+                                dm_vals = dm_vals[dm_vals != ""]
+                                if not dm_vals.empty:
+                                    w_prov["drying_method"] = str(
+                                        dm_vals.mode().iloc[0]
+                                    )
+                            # Map CGD measurements onto DEPTH grid if CGD not already present
+                            if (
+                                "CGD" not in df.columns
+                                and "GRAIN_DENSITY" not in df.columns
+                                and "DEPTH" in df.columns
+                            ):
+                                prop_col = (
+                                    "property_name"
+                                    if "property_name" in cs_df.columns
+                                    else None
+                                )
+                                val_col = "value" if "value" in cs_df.columns else None
+                                if prop_col and val_col and "depth" in cs_df.columns:
+                                    gd_rows = cs_df[
+                                        cs_df[prop_col]
+                                        .astype(str)
+                                        .str.strip()
+                                        .str.upper()
+                                        .isin(
+                                            (
+                                                "CGD",
+                                                "GRAIN_DENSITY",
+                                                "CGRAIN_DENSITY",
+                                                "RHOG",
+                                                "GD",
+                                            )
+                                        )
+                                    ]
+                                    if not gd_rows.empty:
+                                        log_d = pd.to_numeric(
+                                            df["DEPTH"], errors="coerce"
+                                        ).to_numpy(dtype=float)
+                                        cgd_arr = np.full(len(df), np.nan, dtype=float)
+                                        for _, gr in gd_rows.iterrows():
+                                            try:
+                                                gd_d = float(gr["depth"])
+                                                gd_v = float(gr[val_col])
+                                            except (TypeError, ValueError):
+                                                continue
+                                            if not (
+                                                np.isfinite(gd_d)
+                                                and np.isfinite(gd_v)
+                                                and 2.0 <= gd_v <= 3.5
+                                            ):
+                                                continue
+                                            idx_near = int(
+                                                np.nanargmin(np.abs(log_d - gd_d))
+                                            )
+                                            if abs(log_d[idx_near] - gd_d) <= 0.5:
+                                                cgd_arr[idx_near] = gd_v
+                                        if np.isfinite(cgd_arr).any():
+                                            df["CGD"] = cgd_arr
+                    except Exception:
+                        pass
+                    # Merge ephemeral in-memory config overrides (demo mode or unsaved session)
+                    eph_cfg = (
+                        _ephemeral_well_configs.get((project_id, wn))
+                        or _ephemeral_well_configs.get((project_id, db_wn))
+                        or {}
+                    )
+                    if isinstance(eph_cfg, dict):
+                        if "core_shift_applied" in eph_cfg:
+                            w_prov["core_shift_applied"] = bool(
+                                eph_cfg["core_shift_applied"]
+                            )
+                        if (
+                            "core_shift_mean_m" in eph_cfg
+                            or "core_shift_delta" in eph_cfg
+                        ):
+                            w_prov["core_shift_mean_m"] = float(
+                                eph_cfg.get("core_shift_mean_m")
+                                or eph_cfg.get("core_shift_delta")
+                                or 0.0
+                            )
+                        if "core_corrected" in eph_cfg:
+                            w_prov["core_corrected"] = bool(eph_cfg["core_corrected"])
+                    well_provenance[wn] = w_prov
+        except Exception:
+            logger.debug(
+                "Non-fatal error loading core provenance for project %s",
+                project_id,
+                exc_info=True,
+            )
+
+        result = evaluate_well_zone_core_parity(
+            dfs,
+            poro_curve=req.poro_curve,
+            perm_curve=req.perm_curve,
+            exclude_badhole=req.exclude_badhole,
+            exclude_coal=req.exclude_coal,
+            exclude_shoulder_beds=req.exclude_shoulder_beds,
+            smooth_core_window_m=req.smooth_core_window_m,
+            run_lag_scan=req.run_lag_scan,
+            max_shift_m=req.max_shift_m,
+            lag_step_m=req.lag_step_m,
+            bias_warn=req.bias_warn,
+            rmse_warn=req.rmse_warn,
+            rmse_bad=req.rmse_bad,
+            ccc_warn=req.ccc_warn,
+            min_samples=req.min_samples,
+            well_provenance=well_provenance,
+        )
+        result["project_id"] = project_id
+        return result
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        logger.exception("Multi-well core parity failed for project %s", project_id)
+        raise HTTPException(
+            status_code=500, detail=f"Core parity computation failed: {e}"
+        ) from e
+
+
+@router.post(
+    "/multi_well_qaqc/batch_core_shift",
+    summary="Apply reviewed affine core depth shifts across one or more wells while preserving CPORE_UNSHIFTED/CPERM_UNSHIFTED backups",
+)
+def workspace_batch_core_shift(
+    project_id: int, req: WorkspaceBatchCoreShiftRequest
+) -> Dict[str, Any]:
+    """Shift core plugs (CPORE/CPERM/CGD curves and CoreSample records) with full audit lineage."""
+    try:
+        from quick_pp.core_parity import (
+            compute_porosity_parity_stats,
+            normalize_porosity_fraction,
+        )
+
+        target_poro = (
+            "PHIE"
+            if str(req.poro_curve or "PHIT").strip().upper() == "PHIE"
+            else "PHIT"
+        )
+        updated: List[Dict[str, Any]] = []
+
+        for item in req.shifts:
+            wn = str(item.well_name).strip()
+            delta_m = float(item.delta_m)
+            if not wn or not np.isfinite(delta_m) or abs(delta_m) < 1e-4:
+                continue
+
+            dfs = _load_multi_well_dfs(project_id, well_names=[wn])
+            if not dfs:
+                continue
+            full_df = dfs[0].copy()
+            if full_df.empty or "DEPTH" not in full_df.columns:
+                continue
+
+            depths = pd.to_numeric(full_df["DEPTH"], errors="coerce").to_numpy(
+                dtype=float
+            )
+            valid_d = np.isfinite(depths)
+            if not valid_d.any():
+                continue
+
+            zone_filter = str(item.zone).strip() if item.zone else None
+            if zone_filter and "ZONES" in full_df.columns:
+                scope_mask = (
+                    full_df["ZONES"].fillna("ALL").astype(str).str.strip().str.lower()
+                    == zone_filter.lower()
+                ).to_numpy(dtype=bool)
+            else:
+                scope_mask = np.ones(len(full_df), dtype=bool)
+
+            # Determine before parity stats on scoped interval
+            log_poro = (
+                normalize_porosity_fraction(
+                    pd.to_numeric(full_df[target_poro], errors="coerce").to_numpy(
+                        dtype=float
+                    )
+                )
+                if target_poro in full_df.columns
+                else np.full(len(full_df), np.nan)
+            )
+            cur_cpore = (
+                normalize_porosity_fraction(
+                    pd.to_numeric(full_df["CPORE"], errors="coerce").to_numpy(
+                        dtype=float
+                    )
+                )
+                if "CPORE" in full_df.columns
+                else np.full(len(full_df), np.nan)
+            )
+            before_idx = np.where(
+                scope_mask & np.isfinite(cur_cpore) & (cur_cpore > 0.0)
+            )[0]
+            before_stats = compute_porosity_parity_stats(
+                cur_cpore[before_idx], log_poro[before_idx], curve=target_poro
+            )
+
+            # Backup unshifted curves if not already stored
+            curves_to_save: Dict[str, np.ndarray] = {}
+            shift_curve = (
+                pd.to_numeric(full_df["SHIFT_M"], errors="coerce").to_numpy(dtype=float)
+                if "SHIFT_M" in full_df.columns
+                else np.full(len(full_df), np.nan)
+            )
+            new_shift_curve = np.full(len(full_df), np.nan, dtype=float)
+
+            core_cols = [c for c in ("CPORE", "CPERM", "CGD") if c in full_df.columns]
+            if not core_cols:
+                continue
+
+            # Preserve unshifted baselines
+            for c_col in ("CPORE", "CPERM"):
+                if c_col in full_df.columns:
+                    unsh_col = f"{c_col}_UNSHIFTED"
+                    if (
+                        unsh_col in full_df.columns
+                        and pd.to_numeric(full_df[unsh_col], errors="coerce")
+                        .notna()
+                        .any()
+                    ):
+                        curves_to_save[unsh_col] = pd.to_numeric(
+                            full_df[unsh_col], errors="coerce"
+                        ).to_numpy(dtype=float)
+                    else:
+                        curves_to_save[unsh_col] = pd.to_numeric(
+                            full_df[c_col], errors="coerce"
+                        ).to_numpy(dtype=float)
+
+            # Re-grid each core column by snapping shifted plug depths to nearest log row
+            new_cpore_arr = cur_cpore.copy()
+            for c_col in core_cols:
+                src_col = (
+                    f"{c_col}_UNSHIFTED"
+                    if (not req.incremental and f"{c_col}_UNSHIFTED" in curves_to_save)
+                    else c_col
+                )
+                src_vals = (
+                    curves_to_save[src_col]
+                    if src_col in curves_to_save
+                    else pd.to_numeric(full_df[c_col], errors="coerce").to_numpy(
+                        dtype=float
+                    )
+                )
+                out_arr = np.full(len(full_df), np.nan, dtype=float)
+                # Keep unshifted plugs outside zone_filter in place
+                if zone_filter:
+                    out_arr[~scope_mask] = pd.to_numeric(
+                        full_df[c_col], errors="coerce"
+                    ).to_numpy(dtype=float)[~scope_mask]
+                    new_shift_curve[~scope_mask] = shift_curve[~scope_mask]
+
+                plug_indices = np.where(scope_mask & np.isfinite(src_vals) & valid_d)[0]
+                for p_ix in plug_indices:
+                    new_d = float(depths[p_ix]) + delta_m
+                    near_ix = int(np.nanargmin(np.abs(depths - new_d)))
+                    if abs(float(depths[near_ix]) - new_d) <= 0.5:
+                        out_arr[near_ix] = float(src_vals[p_ix])
+                        prev_sh = (
+                            float(shift_curve[p_ix])
+                            if (req.incremental and np.isfinite(shift_curve[p_ix]))
+                            else 0.0
+                        )
+                        new_shift_curve[near_ix] = round(prev_sh + delta_m, 3)
+                curves_to_save[c_col] = out_arr
+                if c_col == "CPORE":
+                    new_cpore_arr = normalize_porosity_fraction(out_arr)
+
+            curves_to_save["SHIFT_M"] = new_shift_curve
+            save_df = pd.DataFrame({"DEPTH": full_df["DEPTH"], **curves_to_save})
+
+            if req.save:
+                _save_curves_to_well(project_id, wn, save_df, clear_nulls=True)
+            else:
+                _update_in_memory_well_cache(project_id, wn, save_df)
+
+            # Update CoreSample DB records & well config_data when saving
+            shifted_sample_count = 0
+            mean_cum_shift = (
+                float(np.nanmean(new_shift_curve))
+                if np.isfinite(new_shift_curve).any()
+                else delta_m
+            )
+            if req.save and not is_demo_mode():
+                try:
+                    db_wn = resolve_db_well_name(project_id, wn)
+                    with get_db() as session:
+                        proj = db_objects.Project.load(session, project_id=project_id)
+                        well_obj = proj.get_well(db_wn)
+                        # Determine depth window if zone-scoped
+                        z_min = (
+                            float(np.nanmin(depths[scope_mask]))
+                            if (zone_filter and scope_mask.any())
+                            else -1e12
+                        )
+                        z_max = (
+                            float(np.nanmax(depths[scope_mask]))
+                            if (zone_filter and scope_mask.any())
+                            else 1e12
+                        )
+                        for cs in list(
+                            getattr(well_obj._orm_well, "core_samples", []) or []
+                        ):
+                            cur_d = float(cs.depth)
+                            if zone_filter and not (
+                                z_min - 0.5 <= cur_d <= z_max + 0.5
+                            ):
+                                continue
+                            # Ensure RAW_DEPTH / SHIFT_M measurement audit trail
+                            raw_d_meas = None
+                            shift_meas = None
+                            for m in cs.measurements:
+                                p_up = str(m.property_name or "").strip().upper()
+                                if p_up == "RAW_DEPTH":
+                                    raw_d_meas = m
+                                elif p_up in ("SHIFT_M", "CORE_SHIFT"):
+                                    shift_meas = m
+                            raw_d_val = (
+                                float(raw_d_meas.value)
+                                if raw_d_meas is not None
+                                else cur_d
+                            )
+                            new_d_val = round(
+                                (cur_d + delta_m)
+                                if req.incremental
+                                else (raw_d_val + delta_m),
+                                3,
+                            )
+                            cum_shift = round(new_d_val - raw_d_val, 3)
+                            cs.depth = new_d_val
+                            if raw_d_meas is None:
+                                cs.measurements.append(
+                                    db_models.CoreMeasurement(
+                                        property_name="RAW_DEPTH",
+                                        value=raw_d_val,
+                                        unit="m",
+                                    )
+                                )
+                            if shift_meas is None:
+                                cs.measurements.append(
+                                    db_models.CoreMeasurement(
+                                        property_name="SHIFT_M",
+                                        value=cum_shift,
+                                        unit="m",
+                                    )
+                                )
+                            else:
+                                shift_meas.value = cum_shift
+                            shifted_sample_count += 1
+
+                        cfg = dict(
+                            getattr(well_obj._orm_well, "config_data", None) or {}
+                        )
+                        cfg.update(
+                            {
+                                "core_shift_applied": True,
+                                "core_shift_mode": "affine",
+                                "core_shift_scope": "active-zone"
+                                if zone_filter
+                                else "all",
+                                "core_shift_delta": round(mean_cum_shift, 3),
+                                "core_stretch_factor": 1.0,
+                                "core_shift_mean_m": round(mean_cum_shift, 3),
+                                "core_shift_zones": [zone_filter]
+                                if zone_filter
+                                else ["ALL"],
+                            }
+                        )
+                        well_obj._orm_well.config_data = cfg
+                        session.commit()
+                    invalidate_well_cache(project_id=project_id, well_name=wn)
+                except Exception:
+                    logger.warning(
+                        "Failed updating CoreSample rows during batch_core_shift for %s",
+                        wn,
+                        exc_info=True,
+                    )
+
+            # Update ephemeral config so UI immediately sees shift lineage
+            eph = dict(_ephemeral_well_configs.get((project_id, wn), {}))
+            eph.update(
+                {
+                    "core_shift_applied": True,
+                    "core_shift_mode": "affine",
+                    "core_shift_delta": round(mean_cum_shift, 3),
+                    "core_shift_mean_m": round(mean_cum_shift, 3),
+                }
+            )
+            _ephemeral_well_configs[(project_id, wn)] = eph
+
+            after_idx = np.where(
+                scope_mask & np.isfinite(new_cpore_arr) & (new_cpore_arr > 0.0)
+            )[0]
+            after_stats = compute_porosity_parity_stats(
+                new_cpore_arr[after_idx], log_poro[after_idx], curve=target_poro
+            )
+
+            updated.append(
+                {
+                    "well_name": wn,
+                    "zone": zone_filter or "ALL",
+                    "delta_m": round(delta_m, 3),
+                    "cumulative_shift_m": round(mean_cum_shift, 3),
+                    "shifted_samples": shifted_sample_count,
+                    "before_rmse": before_stats["rmse"],
+                    "after_rmse": after_stats["rmse"],
+                    "before_ccc": before_stats["ccc"],
+                    "after_ccc": after_stats["ccc"],
+                    "saved": req.save,
+                }
+            )
+
+        return {
+            "project_id": project_id,
+            "saved": req.save,
+            "updated_wells": len(updated),
+            "results": updated,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        logger.exception("Batch core shift failed for project %s", project_id)
+        raise HTTPException(
+            status_code=500, detail=f"Batch core shift failed: {e}"
+        ) from e
 
 
 @router.post(

@@ -160,7 +160,9 @@
 			num: 2,
 			label: 'Data & QAQC',
 			readyCheck: () =>
-				projectData.multiWellQaqcResult !== null || projectData.stratNormReport.length > 0
+				projectData.multiWellQaqcResult !== null ||
+				projectData.multiWellCoreParityResult !== null ||
+				projectData.stratNormReport.length > 0
 		},
 		{
 			id: 'rock-typing',

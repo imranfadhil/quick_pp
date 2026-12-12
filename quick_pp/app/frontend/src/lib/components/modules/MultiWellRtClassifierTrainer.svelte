@@ -674,6 +674,17 @@
 							/>
 							<span class="text-[var(--text-muted)]">v/v</span>
 						</div>
+						<button
+							type="button"
+							onclick={() => {
+								workbench.multiWellStep = 'qaqc';
+								workbench.mwQaqcMode = 'core-parity';
+								workbench.mwCoreParityFilter = 'attention';
+							}}
+							class="text-[9.5px] font-semibold text-blue-700 hover:underline"
+						>
+							Diagnose CPORE mismatches in Step 2 Core Parity QC →
+						</button>
 						<div class="space-y-1 border-t border-[var(--border-hairline)] pt-1">
 							<div class="text-[8.5px] font-semibold tracking-wider text-[var(--text-muted)] uppercase">
 								Manual exclusions (project-level, all modules)

@@ -26,6 +26,13 @@
 		ratio: number | null;
 	};
 	type Point = { DEPTH: number; before: number | null; after: number | null };
+	type PoroParityEntry = {
+		count: number;
+		before: { rmse: number | null; bias: number | null; ccc: number | null; within_2pu_pct: number | null };
+		after: { rmse: number | null; bias: number | null; ccc: number | null; within_2pu_pct: number | null };
+		rmse_delta: number | null;
+		bias_delta: number | null;
+	};
 	type Result = {
 		well_name: string;
 		zone: string;
@@ -34,6 +41,10 @@
 		rows?: number;
 		fingerprint?: string;
 		metrics?: Record<Curve, Metric>;
+		core_parity?: {
+			phit?: PoroParityEntry;
+			phie?: PoroParityEntry;
+		} | null;
 	};
 	type Request = {
 		well_names: string[];
@@ -57,7 +68,7 @@
 	let selected = $state<string[]>([]);
 	let previewRequest = $state<Request | null>(null);
 	let previewId = $state<string | null>(null);
-	let detailProfiles = $state<Record<Curve, Point[]> | null>(null);
+	let detailProfiles = $state<(Record<Curve, Point[]> & { PHIE?: Point[]; SWE?: Point[]; CPORE?: Array<{ DEPTH: number; value: number }> }) | null>(null);
 	let detailLoading = $state(false);
 	let detailError = $state<string | null>(null);
 	let detailGeneration = 0;
@@ -615,6 +626,7 @@
 		{#if detailProfiles && detail?.metrics && detail.rows}
 			<BatchEvaluationPlot
 				profiles={detailProfiles}
+				cporePoints={detailProfiles.CPORE ?? []}
 				metrics={detail.metrics}
 				rows={detail.rows}
 				well={detail.well_name}
@@ -678,10 +690,13 @@
 									{#each curves as curve}<th class="p-1"
 											>{curve} {curve === 'PERM' ? '×' : 'Δ'}</th
 										>{/each}
+									<th class="p-1" title="Core Porosity (CPORE) RMSE Before → After">CPORE RMSE</th>
 								</tr></thead
 							>
 							<tbody>
 								{#each results as r}
+									{@const basisKey = projectData.poroSatBasis === 'effective' ? 'phie' : 'phit'}
+									{@const cp = r.core_parity?.[basisKey] ?? r.core_parity?.phit ?? r.core_parity?.phie}
 									<tr
 										class="border-b border-[var(--border-hairline)] {detailKey ===
 										key(r.well_name, r.zone)
@@ -741,6 +756,24 @@
 												{format(value)}
 											</td>
 										{/each}
+										<td
+											class="mono-num p-1 whitespace-nowrap {cp?.rmse_delta == null
+												? 'text-[var(--text-muted)]'
+												: cp.rmse_delta <= -0.002
+													? 'bg-emerald-50 font-semibold text-emerald-800'
+													: cp.rmse_delta >= 0.002
+														? 'bg-red-50 font-semibold text-red-800'
+														: 'text-[var(--text-primary)]'}"
+											title={cp
+												? `CPORE parity (n=${cp.count}): RMSE ${format(cp.before?.rmse)} → ${format(cp.after?.rmse)} | Bias ${format(cp.before?.bias)} → ${format(cp.after?.bias)} | CCC ${format(cp.before?.ccc)} → ${format(cp.after?.ccc)}`
+												: 'No overlapping CPORE plugs in this zone'}
+										>
+											{#if cp?.after?.rmse != null}
+												{cp.after.rmse.toFixed(3)}{#if cp.rmse_delta != null} ({cp.rmse_delta >= 0 ? '+' : ''}{cp.rmse_delta.toFixed(3)}){/if}
+											{:else}
+												—
+											{/if}
+										</td>
 									</tr>
 								{/each}
 							</tbody>

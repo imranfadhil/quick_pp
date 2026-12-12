@@ -194,6 +194,212 @@ const RT_CLASSIFIER_PARAM_KEYS = [
 	'saveCoreFaciesCode'
 ] as const;
 
+export interface CoreParityLagPoint {
+	lag_m: number;
+	rmse: number | null;
+	unbiased_rmse: number | null;
+	pearson_r: number | null;
+	ccc: number | null;
+	count: number;
+}
+
+export interface CoreParityLagInfo {
+	evaluated: boolean;
+	best_lag_m: number;
+	zero_lag_rmse: number | null;
+	best_rmse: number | null;
+	zero_lag_unbiased_rmse: number | null;
+	best_unbiased_rmse: number | null;
+	rmse_reduction_pct: number;
+	zero_lag_r: number | null;
+	best_r: number | null;
+	r_gain: number;
+	zero_lag_ccc: number | null;
+	best_ccc: number | null;
+	overlap_count: number;
+	contrast_pct?: number;
+	confidence: 'high' | 'medium' | 'low';
+	profile: CoreParityLagPoint[];
+}
+
+export interface CoreParityRunLag {
+	run_index: number;
+	label: string;
+	top_depth: number;
+	bottom_depth: number;
+	plug_count: number;
+	evaluated: boolean;
+	best_lag_m: number;
+	rmse_reduction_pct: number;
+	r_gain: number;
+	confidence: 'high' | 'medium' | 'low';
+}
+
+export interface CoreParityDiagnosis {
+	status: 'ALIGNED' | 'REVIEW' | 'MISALIGNED' | 'LOW_N' | 'NO_DATA';
+	primary_diagnosis: string;
+	diagnosis_label: string;
+	recommended_action: string;
+	sub_hints: string[];
+}
+
+export interface CoreParityCell {
+	well_name: string;
+	zone: string;
+	top_depth: number | null;
+	bottom_depth: number | null;
+	poro: {
+		curve: string;
+		count: number;
+		total_count: number;
+		excluded_count: number;
+		rmse: number | null;
+		unbiased_rmse: number | null;
+		mae: number | null;
+		bias: number | null;
+		bias_mse_pct: number | null;
+		r2: number | null;
+		ccc: number | null;
+		pearson_r: number | null;
+		std_core: number | null;
+		narrow_range: boolean;
+		within_2pu_pct: number | null;
+		slope: number;
+		intercept: number;
+		rma_slope: number;
+		median_err: number | null;
+		p25_err: number | null;
+		p75_err: number | null;
+		iqr_err: number | null;
+		mean_core: number | null;
+		mean_log: number | null;
+	};
+	alt_poro: {
+		curve: string;
+		count: number;
+		rmse: number | null;
+		bias: number | null;
+		ccc: number | null;
+		within_2pu_pct: number | null;
+	};
+	perm: {
+		curve: string;
+		count: number;
+		total_count: number;
+		excluded_count: number;
+		log10_rmse: number | null;
+		unbiased_log10_rmse: number | null;
+		log10_mae: number | null;
+		log10_bias: number | null;
+		factor_error: number | null;
+		bias_factor: number | null;
+		r2: number | null;
+		ccc: number | null;
+		within_half_dec_pct: number | null;
+		within_one_dec_pct: number | null;
+		p25_err: number | null;
+		median_err: number | null;
+		p75_err: number | null;
+	};
+	cgd: {
+		count: number;
+		mean_cgd: number | null;
+		mean_rho_ma: number | null;
+		bias_gcc: number | null;
+		rmse_gcc: number | null;
+		implied_phi_bias_pu: number | null;
+	};
+	diagnosis: CoreParityDiagnosis;
+	perm_diagnosis: CoreParityDiagnosis;
+	lag: CoreParityLagInfo | null;
+	core_runs: CoreParityRunLag[];
+	provenance: {
+		shift_applied: boolean;
+		applied_shift_m: number;
+		overburden_applied: boolean;
+		drying_method: string | null;
+		shoulder_plug_pct: number;
+	};
+}
+
+export interface MultiWellCoreParityResult {
+	project_id: number;
+	poro_curve: 'PHIT' | 'PHIE';
+	alt_poro_curve: 'PHIT' | 'PHIE';
+	perm_curve: string;
+	wells: string[];
+	zones: string[];
+	field_summary: {
+		cored_wells: number;
+		evaluated_cells: number;
+		status_counts: Record<string, number>;
+		diagnosis_counts: Record<string, number>;
+		poro: CoreParityCell['poro'];
+		perm: CoreParityCell['perm'];
+		cgd: CoreParityCell['cgd'];
+	};
+	well_summaries: Array<{
+		well_name: string;
+		poro: CoreParityCell['poro'];
+		alt_poro: CoreParityCell['alt_poro'];
+		perm: CoreParityCell['perm'];
+		cgd: CoreParityCell['cgd'];
+		diagnosis: CoreParityDiagnosis;
+		perm_diagnosis: CoreParityDiagnosis;
+		lag: CoreParityLagInfo | null;
+		core_runs: CoreParityRunLag[];
+		provenance: {
+			shift_applied: boolean;
+			applied_shift_m: number;
+			overburden_applied: boolean;
+			drying_method: string | null;
+			badhole_plug_pct: number;
+			shoulder_plug_pct: number;
+			n_runs: number;
+		};
+	}>;
+	cells: CoreParityCell[];
+	scatter_points: Array<{
+		well_name: string;
+		zone: string;
+		depth: number;
+		core: number;
+		log: number;
+		err: number;
+		excluded: boolean;
+		badhole: boolean;
+		shoulder: boolean;
+		diagnosis: string;
+		status: string;
+	}>;
+	perm_scatter_points: Array<{
+		well_name: string;
+		zone: string;
+		depth: number;
+		core: number;
+		log: number;
+		excluded: boolean;
+		diagnosis: string;
+		status: string;
+	}>;
+}
+
+export interface MultiWellCoreParityParams {
+	poroCurve: 'AUTO' | 'PHIT' | 'PHIE';
+	permCurve: 'AUTO' | 'PERM_TRANS' | 'PERM' | 'PERM_CLOUD_P50';
+	excludeBadhole: boolean;
+	excludeCoal: boolean;
+	excludeShoulderBeds: boolean;
+	smoothCoreWindowM: number;
+	runLagScan: boolean;
+	maxShiftM: number;
+	biasWarn: number;
+	rmseWarn: number;
+	rmseBad: number;
+	cccWarn: number;
+	minSamples: number;
+}
+
 export interface ProjectListItem {
 	project_id: number;
 	name: string;
@@ -716,6 +922,24 @@ class ProjectDataState {
 			this.recomputeSwirrClientSide(!this.swirrManualRuleOverride);
 		}
 	}
+
+	multiWellCoreParityResult = $state.raw<MultiWellCoreParityResult | null>(null);
+	isComputingCoreParity = $state<boolean>(false);
+	mwCoreParityParams = $state<MultiWellCoreParityParams>({
+		poroCurve: 'AUTO',
+		permCurve: 'AUTO',
+		excludeBadhole: true,
+		excludeCoal: true,
+		excludeShoulderBeds: false,
+		smoothCoreWindowM: 0.0,
+		runLagScan: true,
+		maxShiftM: 5.0,
+		biasWarn: 0.02,
+		rmseWarn: 0.025,
+		rmseBad: 0.04,
+		cccWarn: 0.65,
+		minSamples: 5
+	});
 
 	multiWellQaqcResult = $state.raw<{
 		active_curve: string;
@@ -5918,6 +6142,8 @@ class ProjectDataState {
 		this.pendingMultiWellModules = {};
 		this.resetProjectParamState();
 		this.multiWellQaqcResult = null;
+		this.multiWellCoreParityResult = null;
+		workbench.mwCoreParitySelectedCell = null;
 		this.stratNormReport = [];
 		this.mwBadholeSummaries = [];
 		this.mwConditioningChanges = [];
@@ -5979,6 +6205,8 @@ class ProjectDataState {
 			this.pendingMultiWellModules = {};
 			this.resetProjectParamState();
 			this.multiWellQaqcResult = null;
+		this.multiWellCoreParityResult = null;
+		workbench.mwCoreParitySelectedCell = null;
 			this.stratNormReport = [];
 			this.mwBadholeSummaries = [];
 			this.mwConditioningChanges = [];

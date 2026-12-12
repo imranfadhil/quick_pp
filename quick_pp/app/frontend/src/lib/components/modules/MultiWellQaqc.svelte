@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy, onMount } from 'svelte';
 	import { postJson } from '$lib/api/client';
 	import ImputationControls from '$lib/components/modules/ImputationControls.svelte';
 	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
@@ -8,8 +9,10 @@
 	import { projectData } from '$lib/state/projectData.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
+	import { extractBatchShiftCandidates } from '$lib/utils/coreParityTriage';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { getCurveUnit } from '$lib/utils/petrophysicsColors';
+	import { satBasisCurves } from '$lib/utils/satBasis';
 
 	const STANDARD_RAW_CURVES = ['GR', 'RT', 'NPHI', 'RHOB', 'DTC', 'CALI', 'PEF'];
 
@@ -46,6 +49,134 @@
 	// Normalization, conditioning, batch badhole & env-correction parameters live in shared project state
 	// so they persist across module switches and are restored per zone selection from the project config.
 	const qp = projectData.mwQaqcParams;
+	const cp = projectData.mwCoreParityParams;
+
+	// --- Batch Core Depth Shift Selection State ---
+	let batchShiftSelected = $state<Record<string, boolean>>({});
+	let batchShiftOverrides = $state<Record<string, number>>({});
+	let applyingBatchShift = $state<boolean>(false);
+
+	let effectiveParityPoroCurve = $derived<'PHIT' | 'PHIE'>(
+		cp.poroCurve === 'AUTO' ? satBasisCurves(projectData.poroSatBasis).phi : cp.poroCurve
+	);
+
+	let shiftCandidates = $derived(
+		extractBatchShiftCandidates(projectData.multiWellCoreParityResult?.cells ?? [])
+	);
+
+	let parityAttentionCount = $derived.by(() => {
+		const sc = projectData.multiWellCoreParityResult?.field_summary?.status_counts;
+		if (!sc) return 0;
+		return (sc.MISALIGNED ?? 0) + (sc.REVIEW ?? 0);
+	});
+
+	export async function loadCoreParity() {
+		if (!workbench.projectId || projectData.wells.length === 0) return;
+		projectData.isComputingCoreParity = true;
+		projectData.error = null;
+		try {
+			const res = await postJson<any>(
+				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/multi_well_qaqc/core_parity`,
+				{
+					well_names: activeWellSubset(),
+					zones: activeZoneSubset(),
+					fault_blocks:
+						workbench.selectedBlocks.length > 0 ? workbench.selectedBlocks : null,
+					pressure_systems:
+						workbench.selectedPressureSystems.length > 0
+							? workbench.selectedPressureSystems
+							: null,
+					min_depth: workbench.depthFilter?.min ?? null,
+					max_depth: workbench.depthFilter?.max ?? null,
+					poro_curve: effectiveParityPoroCurve,
+					perm_curve: cp.permCurve,
+					exclude_badhole: cp.excludeBadhole,
+					exclude_coal: cp.excludeCoal,
+					exclude_shoulder_beds: cp.excludeShoulderBeds,
+					smooth_core_window_m: cp.smoothCoreWindowM,
+					run_lag_scan: cp.runLagScan,
+					max_shift_m: cp.maxShiftM,
+					lag_step_m: 0.1,
+					bias_warn: cp.biasWarn,
+					rmse_warn: cp.rmseWarn,
+					rmse_bad: cp.rmseBad,
+					ccc_warn: cp.cccWarn,
+					min_samples: cp.minSamples
+				}
+			);
+			projectData.multiWellCoreParityResult = res;
+			// Initialize batch shift selection defaults for high/medium single-run candidates
+			const nextSel: Record<string, boolean> = {};
+			const nextOv: Record<string, number> = {};
+			for (const cand of extractBatchShiftCandidates(res?.cells ?? [])) {
+				const k = `${cand.well_name}::${cand.zone}`;
+				nextSel[k] = cand.confidence === 'high' && !cand.multi_run_warning;
+				nextOv[k] = cand.delta_m;
+			}
+			batchShiftSelected = nextSel;
+			batchShiftOverrides = nextOv;
+		} catch (e: any) {
+			projectData.error = e?.message || 'Failed to compute field core parity QC';
+		} finally {
+			projectData.isComputingCoreParity = false;
+		}
+	}
+
+	async function applySelectedBatchShifts() {
+		if (!workbench.projectId) return;
+		const items = shiftCandidates
+			.filter((c) => batchShiftSelected[`${c.well_name}::${c.zone}`])
+			.map((c) => {
+				const k = `${c.well_name}::${c.zone}`;
+				return {
+					well_name: c.well_name,
+					zone: c.zone === 'ALL' ? null : c.zone,
+					delta_m: Number(batchShiftOverrides[k] ?? c.delta_m)
+				};
+			})
+			.filter((it) => Number.isFinite(it.delta_m) && Math.abs(it.delta_m) >= 1e-3);
+		if (items.length === 0) return;
+
+		applyingBatchShift = true;
+		projectData.error = null;
+		statusBanner = null;
+		try {
+			const res = await postJson<{
+				updated_wells: number;
+				results: Array<{
+					well_name: string;
+					zone: string;
+					delta_m: number;
+					before_rmse: number | null;
+					after_rmse: number | null;
+				}>;
+			}>(
+				`/quick_pp/workspace/projects/${encodeURIComponent(workbench.projectId)}/multi_well_qaqc/batch_core_shift`,
+				{
+					shifts: items,
+					poro_curve: effectiveParityPoroCurve,
+					incremental: true,
+					save: true
+				}
+			);
+			statusBanner = `Shifted core depth on ${res.updated_wells} well-zone(s) (CPORE_UNSHIFTED preserved) ✓`;
+			wellData.lastSavedMessage = statusBanner;
+			await loadCoreParity();
+			await refreshActiveWellIfPresent();
+		} catch (e: any) {
+			projectData.error = e?.message || 'Failed to apply batch core depth shifts';
+		} finally {
+			applyingBatchShift = false;
+		}
+	}
+
+	onMount(() => {
+		const handler = () => {
+			void loadCoreParity();
+		};
+		window.addEventListener('quickpp:refresh-core-parity', handler);
+		return () => window.removeEventListener('quickpp:refresh-core-parity', handler);
+	});
 
 	// --- Alias Harmonizer & Batch Conditioning State ---
 	let condTab = $state<'anomalies' | 'aliases' | 'limits' | 'scale'>('anomalies');
@@ -116,8 +247,37 @@
 		void workbench.selectedPressureSystems;
 		void workbench.depthFilter;
 
-		if (pid && wellCount > 0) {
+		if (pid && wellCount > 0 && workbench.mwQaqcMode === 'raw-logs') {
 			loadDistributions();
+		}
+	});
+
+	// Auto-refresh Core-to-Log Parity QC when in Core Parity mode
+	$effect(() => {
+		const pid = workbench.projectId;
+		const wellCount = projectData.wells.length;
+		const mode = workbench.mwQaqcMode;
+		void effectiveParityPoroCurve;
+		void cp.permCurve;
+		void cp.excludeBadhole;
+		void cp.excludeCoal;
+		void cp.excludeShoulderBeds;
+		void cp.smoothCoreWindowM;
+		void cp.runLagScan;
+		void cp.maxShiftM;
+		void cp.biasWarn;
+		void cp.rmseWarn;
+		void cp.rmseBad;
+		void cp.cccWarn;
+		void cp.minSamples;
+		void projectData.selectedWellNames;
+		void workbench.selectedZones;
+		void workbench.selectedBlocks;
+		void workbench.selectedPressureSystems;
+		void workbench.depthFilter;
+
+		if (pid && wellCount > 0 && mode === 'core-parity') {
+			loadCoreParity();
 		}
 	});
 
@@ -535,7 +695,373 @@
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
+	<!-- Step 2 Sub-Mode Switcher: Raw Log QAQC vs Core-to-Log Parity QC -->
+	<div
+		class="grid shrink-0 grid-cols-2 gap-1 border-b border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[11px]"
+	>
+		<button
+			type="button"
+			onclick={() => (workbench.mwQaqcMode = 'raw-logs')}
+			class="h-7 rounded-sm border font-semibold transition-colors {workbench.mwQaqcMode === 'raw-logs'
+				? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white shadow-2xs'
+				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+		>
+			Raw Log QAQC
+		</button>
+		<button
+			type="button"
+			onclick={() => (workbench.mwQaqcMode = 'core-parity')}
+			class="flex h-7 items-center justify-center gap-1 rounded-sm border font-semibold transition-colors {workbench.mwQaqcMode ===
+			'core-parity'
+				? 'border-[var(--accent-primary)] bg-[var(--accent-primary)] text-white shadow-2xs'
+				: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'}"
+		>
+			<span>Core Parity QC</span>
+			{#if parityAttentionCount > 0}
+				<span
+					class="mono-num rounded-full px-1.5 py-0.2 text-[9.5px] font-bold {workbench.mwQaqcMode ===
+					'core-parity'
+						? 'bg-white/20 text-white'
+						: 'bg-amber-100 text-amber-800'}"
+				>
+					{parityAttentionCount}
+				</span>
+			{/if}
+		</button>
+	</div>
+
 	<div class="flex-1 overflow-y-auto">
+		{#if workbench.mwQaqcMode === 'core-parity'}
+			{@const pRes = projectData.multiWellCoreParityResult}
+			{@const fs = pRes?.field_summary}
+
+			<!-- 1. Core Property & Curve Basis -->
+			<ParameterSection
+				title="Field Core-to-Log Parity"
+				badge={pRes ? `${pRes.poro_curve} × CPORE` : effectiveParityPoroCurve}
+			>
+				<div class="grid grid-cols-3 gap-1">
+					{#each [['poro', 'Porosity'], ['perm', 'Perm (K)'], ['cgd', 'Grain ρ']] as [pKey, pLbl]}
+						<button
+							type="button"
+							onclick={() => (workbench.mwCoreParityProperty = pKey as any)}
+							class="h-6 rounded-sm border text-[10.5px] font-medium transition-colors {workbench.mwCoreParityProperty ===
+							pKey
+								? 'border-blue-600 bg-blue-600 font-semibold text-white'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+						>
+							{pLbl}
+						</button>
+					{/each}
+				</div>
+
+				<div class="mt-1.5 grid grid-cols-2 gap-1.5 text-[10.5px]">
+					<label class="flex flex-col gap-0.5 text-[var(--text-secondary)]">
+						<span>Porosity Curve</span>
+						<select
+							bind:value={cp.poroCurve}
+							class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-xs font-semibold"
+						>
+							<option value="AUTO">Auto ({satBasisCurves(projectData.poroSatBasis).phi})</option>
+							<option value="PHIT">PHIT (Total)</option>
+							<option value="PHIE">PHIE (Effective)</option>
+						</select>
+					</label>
+					<label class="flex flex-col gap-0.5 text-[var(--text-secondary)]">
+						<span>Perm Curve</span>
+						<select
+							bind:value={cp.permCurve}
+							class="mono-num h-6 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-xs font-semibold"
+						>
+							<option value="AUTO">Auto (PERM_TRANS)</option>
+							<option value="PERM_TRANS">PERM_TRANS</option>
+							<option value="PERM">PERM</option>
+							<option value="PERM_CLOUD_P50">PERM_CLOUD_P50</option>
+						</select>
+					</label>
+				</div>
+
+				<!-- Conditioning & Resolution Controls -->
+				<div
+					class="mt-1.5 space-y-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10.5px]"
+				>
+					<div class="grid grid-cols-2 gap-1">
+						<label class="flex cursor-pointer items-center gap-1 text-[var(--text-secondary)]">
+							<input
+								type="checkbox"
+								bind:checked={cp.excludeBadhole}
+								class="h-3 w-3 accent-blue-600"
+							/>
+							<span>Exclude BADHOLE</span>
+						</label>
+						<label class="flex cursor-pointer items-center gap-1 text-[var(--text-secondary)]">
+							<input
+								type="checkbox"
+								bind:checked={cp.excludeCoal}
+								class="h-3 w-3 accent-blue-600"
+							/>
+							<span>Exclude COAL</span>
+						</label>
+					</div>
+					<label
+						class="flex cursor-pointer items-center gap-1 text-[var(--text-secondary)]"
+						title="Exclude plugs sitting on steep log gradients (|dΦ/dz| ≥ 0.08/m or |dRHOB/dz| ≥ 0.25 g/cc/m)"
+					>
+						<input
+							type="checkbox"
+							bind:checked={cp.excludeShoulderBeds}
+							class="h-3 w-3 accent-amber-600"
+						/>
+						<span>Exclude Shoulder-Bed Boundaries</span>
+					</label>
+					<div class="flex items-center justify-between gap-2 pt-0.5">
+						<span class="text-[10px] text-[var(--text-secondary)]">Core Resolution Smooth:</span>
+						<select
+							bind:value={cp.smoothCoreWindowM}
+							class="mono-num h-5.5 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1 text-[10px] font-medium"
+						>
+							<option value={0}>Off (Raw Plugs)</option>
+							<option value={0.3}>0.30 m (1 ft)</option>
+							<option value={0.45}>0.45 m (1.5 ft)</option>
+							<option value={0.6}>0.60 m (2 ft)</option>
+						</select>
+					</div>
+				</div>
+
+				<!-- Field-Wide KPI Summary Strip -->
+				{#if fs}
+					<div class="mt-1.5 grid grid-cols-4 gap-1 text-center text-[10px]">
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
+							<div class="text-[9px] text-[var(--text-muted)]">Bias</div>
+							<div class="mono-num font-bold text-[var(--text-primary)]">
+								{#if workbench.mwCoreParityProperty === 'perm'}
+									{fs.perm.log10_bias != null ? `${fs.perm.log10_bias >= 0 ? '+' : ''}${fs.perm.log10_bias.toFixed(2)}` : '—'}
+								{:else if workbench.mwCoreParityProperty === 'cgd'}
+									{fs.cgd.bias_gcc != null ? `${fs.cgd.bias_gcc >= 0 ? '+' : ''}${fs.cgd.bias_gcc.toFixed(3)}` : '—'}
+								{:else}
+									{fs.poro.bias != null ? `${fs.poro.bias >= 0 ? '+' : ''}${(fs.poro.bias * 100).toFixed(1)}pu` : '—'}
+								{/if}
+							</div>
+						</div>
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
+							<div class="text-[9px] text-[var(--text-muted)]">RMSE</div>
+							<div class="mono-num font-bold text-[var(--text-primary)]">
+								{#if workbench.mwCoreParityProperty === 'perm'}
+									{fmtNum(fs.perm.log10_rmse, 2)}
+								{:else if workbench.mwCoreParityProperty === 'cgd'}
+									{fmtNum(fs.cgd.rmse_gcc, 3)}
+								{:else}
+									{fs.poro.rmse != null ? `${(fs.poro.rmse * 100).toFixed(1)}pu` : '—'}
+								{/if}
+							</div>
+						</div>
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
+							<div class="text-[9px] text-[var(--text-muted)]">CCC</div>
+							<div class="mono-num font-bold text-[var(--text-primary)]">
+								{#if workbench.mwCoreParityProperty === 'perm'}
+									{fmtNum(fs.perm.ccc, 2)}
+								{:else if workbench.mwCoreParityProperty === 'cgd'}
+									{fs.cgd.implied_phi_bias_pu != null ? `${fs.cgd.implied_phi_bias_pu >= 0 ? '+' : ''}${fs.cgd.implied_phi_bias_pu.toFixed(1)}pu` : '—'}
+								{:else}
+									{fmtNum(fs.poro.ccc, 2)}
+								{/if}
+							</div>
+						</div>
+						<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1">
+							<div class="text-[9px] text-[var(--text-muted)]">
+								{workbench.mwCoreParityProperty === 'perm' ? '±0.5 dec' : '±2 p.u.'}
+							</div>
+							<div class="mono-num font-bold text-emerald-700">
+								{#if workbench.mwCoreParityProperty === 'perm'}
+									{fs.perm.within_half_dec_pct != null ? `${fs.perm.within_half_dec_pct.toFixed(0)}%` : '—'}
+								{:else}
+									{fs.poro.within_2pu_pct != null ? `${fs.poro.within_2pu_pct.toFixed(0)}%` : '—'}
+								{/if}
+							</div>
+						</div>
+					</div>
+
+					<!-- Status Breakdown Pills -->
+					<div class="mt-1.5 flex items-center justify-between gap-1 text-[9.5px] font-semibold">
+						<span class="rounded-xs border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-emerald-800">
+							✓ {fs.status_counts.ALIGNED ?? 0} Aligned
+						</span>
+						<span class="rounded-xs border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-amber-800">
+							Review: {fs.status_counts.REVIEW ?? 0}
+						</span>
+						<span class="rounded-xs border border-red-200 bg-red-50 px-1.5 py-0.5 text-red-800">
+							Alert: {fs.status_counts.MISALIGNED ?? 0}
+						</span>
+					</div>
+				{/if}
+
+				<!-- Quick Triage Filter Pills -->
+				<div class="mt-2">
+					<div class="mb-0.5 text-[9.5px] font-semibold text-[var(--text-muted)] uppercase">
+						Triage Filter
+					</div>
+					<div class="grid grid-cols-3 gap-1">
+						{#each [['all', 'All'], ['attention', 'Attention'], ['depth_shift', '↕ Shift'], ['bias', '↑↓ Bias'], ['badhole', '⚠ Badhole'], ['aligned', '✓ Aligned']] as [fKey, fLbl]}
+							<button
+								type="button"
+								onclick={() => (workbench.mwCoreParityFilter = fKey as any)}
+								class="h-6 rounded-xs border text-[10px] font-medium transition-colors {workbench.mwCoreParityFilter ===
+								fKey
+									? 'border-blue-600 bg-blue-50 font-semibold text-blue-700'
+									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+							>
+								{fLbl}
+							</button>
+						{/each}
+					</div>
+				</div>
+			</ParameterSection>
+
+			<!-- 2. Reviewed Batch Affine Core Depth-Shift Remediation -->
+			<ParameterSection
+				title="Assisted Batch Core Shift"
+				badge={shiftCandidates.length > 0 ? `${shiftCandidates.length} detected` : 'None'}
+			>
+				{#if shiftCandidates.length === 0}
+					<div
+						class="rounded-sm border border-emerald-200 bg-emerald-50/60 p-2 text-[10.5px] text-emerald-800"
+					>
+						✓ No high/medium-confidence core depth mismatches detected across active wells &amp; zones.
+					</div>
+				{:else}
+					<div class="mb-1 text-[10px] text-[var(--text-secondary)]">
+						Review auto-detected affine shifts (+Down / −Up). Original curves are preserved as
+						<span class="mono-num">CPORE_UNSHIFTED</span>.
+					</div>
+					<div class="max-h-48 space-y-1 overflow-y-auto pr-0.5">
+						{#each shiftCandidates as cand (`${cand.well_name}::${cand.zone}`)}
+							{@const cKey = `${cand.well_name}::${cand.zone}`}
+							<div
+								class="rounded-xs border border-violet-200 bg-violet-50/60 p-1.5 text-[10px]"
+							>
+								<div class="flex items-center justify-between gap-1">
+									<label class="flex cursor-pointer items-center gap-1.5 min-w-0">
+										<input
+											type="checkbox"
+											bind:checked={batchShiftSelected[cKey]}
+											class="h-3.5 w-3.5 accent-violet-700"
+										/>
+										<span class="mono-num font-bold text-violet-950 truncate">
+											{cand.well_name} · {cand.zone}
+										</span>
+									</label>
+									<span
+										class="shrink-0 rounded-2xs px-1 py-0.2 text-[9px] font-semibold uppercase {cand.confidence ===
+										'high'
+											? 'bg-violet-200 text-violet-900'
+											: 'bg-amber-100 text-amber-800'}"
+									>
+										{cand.confidence}
+									</span>
+								</div>
+								<div class="mt-1 flex items-center justify-between gap-2">
+									<span class="mono-num text-[9.5px] text-violet-900">
+										uRMSE −{cand.rmse_reduction_pct.toFixed(0)}% (n={cand.overlap_count})
+									</span>
+									<label class="flex items-center gap-1">
+										<span class="text-[9.5px] text-[var(--text-muted)]">Δz:</span>
+										<input
+											type="number"
+											step="0.05"
+											min="-20"
+											max="20"
+											bind:value={batchShiftOverrides[cKey]}
+											class="mono-num h-5 w-16 rounded-xs border border-violet-300 bg-white px-1 text-right text-[10px] font-semibold"
+										/>
+										<span class="text-[9.5px] text-[var(--text-muted)]">m</span>
+									</label>
+								</div>
+								{#if cand.multi_run_warning}
+									<div class="mt-1 text-[9.5px] font-medium text-amber-800">
+										⚠ Differential shifts across core barrels — tie-points in Single-Well recommended.
+									</div>
+								{/if}
+							</div>
+						{/each}
+					</div>
+					<button
+						type="button"
+						disabled={applyingBatchShift ||
+							!shiftCandidates.some((c) => batchShiftSelected[`${c.well_name}::${c.zone}`])}
+						onclick={applySelectedBatchShifts}
+						class="mt-1.5 h-7 w-full rounded-sm bg-violet-700 px-2 text-xs font-semibold text-white hover:bg-violet-800 disabled:opacity-50"
+					>
+						{applyingBatchShift ? 'Applying Core Shifts…' : 'Apply Selected Shifts & Save'}
+					</button>
+				{/if}
+			</ParameterSection>
+
+			<!-- 3. Lag Scan & Triage Tolerances -->
+			<ParameterSection title="Lag Scan & Grading Tolerances" defaultOpen={false}>
+				<label class="mb-1 flex cursor-pointer items-center gap-1.5 text-[10.5px] font-medium">
+					<input
+						type="checkbox"
+						bind:checked={cp.runLagScan}
+						class="h-3.5 w-3.5 accent-violet-700"
+					/>
+					<span>Auto-run 1D Lag Correlogram per Well × Zone</span>
+				</label>
+				<div class="grid grid-cols-2 gap-x-2">
+					<NumericScrubber
+						label="Max Lag Scan"
+						bind:value={cp.maxShiftM}
+						unit="m"
+						min={0.5}
+						max={15}
+						step={0.5}
+						decimals={1}
+					/>
+					<NumericScrubber
+						label="Min Plugs (n)"
+						bind:value={cp.minSamples}
+						min={2}
+						max={20}
+						step={1}
+						decimals={0}
+					/>
+					<NumericScrubber
+						label="Bias Warn"
+						bind:value={cp.biasWarn}
+						unit="v/v"
+						min={0.005}
+						max={0.08}
+						step={0.005}
+						decimals={3}
+					/>
+					<NumericScrubber
+						label="CCC Warn"
+						bind:value={cp.cccWarn}
+						min={0.3}
+						max={0.95}
+						step={0.05}
+						decimals={2}
+					/>
+					<NumericScrubber
+						label="RMSE Warn"
+						bind:value={cp.rmseWarn}
+						unit="v/v"
+						min={0.01}
+						max={0.08}
+						step={0.005}
+						decimals={3}
+					/>
+					<NumericScrubber
+						label="RMSE Alert"
+						bind:value={cp.rmseBad}
+						unit="v/v"
+						min={0.015}
+						max={0.12}
+						step={0.005}
+						decimals={3}
+					/>
+				</div>
+			</ParameterSection>
+		{:else}
 		<SavedParamsIndicator modules={['mw-qaqc']} />
 		<InputConditioningBar scope="multi-well" />
 		<ImputationControls />
@@ -1558,6 +2084,8 @@
 			{/if}
 		</ParameterSection>
 
+		{/if}
+
 		{#if statusBanner}
 			<div
 				class="mono-num m-2 rounded-sm border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-[11px] font-medium text-emerald-800"
@@ -1578,20 +2106,36 @@
 	<div
 		class="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5"
 	>
-		<span class="text-[11px] text-[var(--text-muted)]">
-			Curve: <strong class="mono-num text-[var(--text-primary)]"
-				>{workbench.selectedQaqcCurve}</strong
+		{#if workbench.mwQaqcMode === 'core-parity'}
+			<span class="text-[11px] text-[var(--text-muted)]">
+				Parity: <strong class="mono-num text-[var(--text-primary)]"
+					>{effectiveParityPoroCurve} × CPORE</strong
+				>
+			</span>
+			<button
+				type="button"
+				disabled={projectData.isComputingCoreParity}
+				onclick={() => loadCoreParity()}
+				class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-50"
 			>
-			· Group:
-			<strong class="text-[var(--text-primary)] uppercase">{workbench.mwQaqcGroupBy}</strong>
-		</span>
-		<button
-			type="button"
-			disabled={projectData.isComputingMultiWell}
-			onclick={() => loadDistributions()}
-			class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
-		>
-			Refresh QAQC
-		</button>
+				{projectData.isComputingCoreParity ? 'Scanning…' : 'Refresh Parity'}
+			</button>
+		{:else}
+			<span class="text-[11px] text-[var(--text-muted)]">
+				Curve: <strong class="mono-num text-[var(--text-primary)]"
+					>{workbench.selectedQaqcCurve}</strong
+				>
+				· Group:
+				<strong class="text-[var(--text-primary)] uppercase">{workbench.mwQaqcGroupBy}</strong>
+			</span>
+			<button
+				type="button"
+				disabled={projectData.isComputingMultiWell}
+				onclick={() => loadDistributions()}
+				class="h-7 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:bg-[var(--bg-subtle)]"
+			>
+				Refresh QAQC
+			</button>
+		{/if}
 	</div>
 </div>

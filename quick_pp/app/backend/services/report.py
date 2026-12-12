@@ -4184,6 +4184,81 @@ def build_report_context(
             }
         )
 
+    # Well x Zone Core-to-Log Parity & Root-Cause Breakdown (SSOT quick_pp.core_parity)
+    well_zone_core_parity: List[Dict[str, Any]] = []
+    try:
+        from quick_pp.core_parity import evaluate_well_zone_core_parity
+
+        if (
+            not full_df.empty
+            and "WELL_NAME" in full_df.columns
+            and "CPORE" in full_df.columns
+        ):
+            wz_dfs = []
+            for wn in unique_wells_for_parity:
+                sub_w = full_df[
+                    full_df["WELL_NAME"].astype(str).str.strip().str.upper()
+                    == wn.strip().upper()
+                ].copy()
+                if sub_w.empty:
+                    continue
+                if "ZONES" in sub_w.columns and target_zones_upper:
+                    tz_w = (
+                        sub_w["ZONES"]
+                        .astype(str)
+                        .str.strip()
+                        .str.upper()
+                        .isin(target_zones_upper)
+                    )
+                    if tz_w.any():
+                        sub_w = sub_w[tz_w]
+                if not sub_w.empty:
+                    sub_w["WELL_NAME"] = wn
+                    wz_dfs.append(sub_w)
+            if wz_dfs:
+                wz_res = evaluate_well_zone_core_parity(
+                    wz_dfs,
+                    poro_curve=core_poro_curve,
+                    exclude_badhole=True,
+                    exclude_coal=True,
+                    run_lag_scan=True,
+                    max_shift_m=5.0,
+                    lag_step_m=0.15,
+                )
+                for cell in wz_res.get("cells", []):
+                    p_st = cell.get("poro") or {}
+                    diag = cell.get("diagnosis") or {}
+                    lag = cell.get("lag") or {}
+                    hints = diag.get("sub_hints") or []
+                    well_zone_core_parity.append(
+                        {
+                            "well_name": cell.get("well_name"),
+                            "zone": cell.get("zone"),
+                            "poro_curve": p_st.get("curve", core_poro_curve),
+                            "n_plugs": int(p_st.get("count") or 0),
+                            "excluded": int(p_st.get("excluded_count") or 0),
+                            "rmse": p_st.get("rmse"),
+                            "unbiased_rmse": p_st.get("unbiased_rmse"),
+                            "bias": p_st.get("bias"),
+                            "ccc": p_st.get("ccc"),
+                            "within_2pu_pct": p_st.get("within_2pu_pct"),
+                            "best_lag_m": lag.get("best_lag_m")
+                            if lag.get("evaluated")
+                            else None,
+                            "lag_confidence": lag.get("confidence")
+                            if lag.get("evaluated")
+                            else None,
+                            "status": diag.get("status", "NO_DATA"),
+                            "diagnosis": diag.get("diagnosis_label", ""),
+                            "primary_diagnosis": diag.get("primary_diagnosis", ""),
+                            "top_hint": hints[0] if hints else "",
+                        }
+                    )
+    except Exception:
+        logger.debug(
+            "Non-fatal error computing zonal core parity for report", exc_info=True
+        )
+
     # Spec 2.2: Dynamic Rock Typing & Permeability Regression via `scipy.stats.linregress`
     # Supports FZI, Winland R35, Lucia RFN, and Vshale DRT methods + PHIE primary porosity
     # + global & multivariate permeability transform fits.
@@ -8382,6 +8457,7 @@ def build_report_context(
         "_fpt_points": raw_fpt_points,
         "anomaly_flags": anomaly_flags,
         "well_core_parity": well_core_parity,
+        "well_zone_core_parity": well_zone_core_parity,
         "_full_df": full_df,
     }
     ctx_payload["gate_checks"] = validate_fdp_report_payload(ctx_payload)
