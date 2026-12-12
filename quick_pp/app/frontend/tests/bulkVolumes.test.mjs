@@ -8,6 +8,7 @@ import {
 	TRACK_LAYOUT
 } from '../src/lib/utils/trackLayout.ts';
 import {
+	DEFAULT_BULK_VOL_SCALE,
 	buildBulkVolumeTraces,
 	computeBulkVolumeSeries,
 	lookupBulkVolumeAtIndex
@@ -101,6 +102,7 @@ test('computeBulkVolumeSeries enforces mass balance in WBM and emits phase-color
 
 	const traces = buildBulkVolumeTraces(series, depths);
 	const names = new Set(traces.map((t) => t.name));
+	assert.equal(DEFAULT_BULK_VOL_SCALE, 0.3);
 	assert.ok(names.has('BV_CBW_FILL'));
 	assert.ok(names.has('BV_BVWE_FILL'));
 	assert.ok(names.has('BV_RES_GAS_FILL'));
@@ -112,6 +114,18 @@ test('computeBulkVolumeSeries enforces mass balance in WBM and emits phase-color
 	assert.ok(names.has('BVW_IRR'));
 	assert.ok(names.has('PHIT_BV'));
 	assert.ok(!names.has('BV_OBM_OIL_FILL'));
+
+	// Residual HC traces carry diagonal '/' hatching for clear contrast against solid Movable HC
+	const resOilTrace = traces.find((t) => t.name === 'BV_RES_OIL_FILL');
+	assert.equal(resOilTrace?.fillpattern?.shape, '/');
+
+	// Toggling Sxo OFF collapses WBM Bulk Volumes cleanly to unified Total HC
+	const collapsed = buildBulkVolumeTraces(series, depths, { splitMovableResidual: false });
+	const collapsedNames = new Set(collapsed.map((t) => t.name));
+	assert.ok(collapsedNames.has('BV_OBM_OIL_FILL'));
+	assert.ok(!collapsedNames.has('BV_RES_OIL_FILL'));
+	assert.ok(!collapsedNames.has('BV_MOV_OIL_FILL'));
+	assert.ok(!collapsedNames.has('BVH_SPLIT'));
 
 	const gasInfo = lookupBulkVolumeAtIndex(series, 0);
 	assert.ok(gasInfo !== null);
@@ -298,6 +312,7 @@ test('buildBulkVolumesQcPlot builds Buckles + Sxo Mobility QC with clamping aler
 
 	assert.equal(dual.summary.validSamples, 6);
 	assert.equal(dual.summary.isPureObm, false);
+	assert.equal(dual.summary.medianPayBvwIrr, null, 'absent SWIRR must yield null, never NaN');
 	assert.equal(dual.summary.rxoCurve, 'MSFL');
 	assert.equal(dual.summary.rmfOverRw, 4.0);
 	assert.ok(dual.summary.maxClosureError < 1e-9);

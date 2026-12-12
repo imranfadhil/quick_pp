@@ -172,11 +172,12 @@ export const WELL_PLOT_LAYERS: readonly WellPlotLayerDef[] = [
 	},
 	{
 		id: 'sxo',
-		label: 'Flushed Sxo',
+		label: 'Flushed Sxo & Split',
 		shortLabel: 'Sxo',
 		category: 'curves',
-		trackHint: 'Track 8',
-		description: 'Show or hide flushed-zone water saturation (SXOT/SXOE) overlay on Track 8',
+		trackHint: 'T8 & BV',
+		description:
+			'Toggle flushed-zone Sxo curve and Residual (hatched) vs. Movable (solid) HC split on Saturation and Bulk Volumes tracks',
 		accent: 'violet'
 	},
 

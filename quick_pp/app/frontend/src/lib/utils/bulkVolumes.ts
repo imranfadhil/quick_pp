@@ -18,7 +18,7 @@
 
 export const BULK_VOL_SCALE_PRESETS = [0.3, 0.5, 1.0] as const;
 export type BulkVolScaleMax = (typeof BULK_VOL_SCALE_PRESETS)[number];
-export const DEFAULT_BULK_VOL_SCALE: BulkVolScaleMax = 0.5;
+export const DEFAULT_BULK_VOL_SCALE: BulkVolScaleMax = 0.3;
 
 export type BulkVolFluidPhase = 'gas' | 'oil' | 'unconfirmed' | 'water' | 'non_reservoir';
 export type BulkVolProvenance = 'rxo' | 'poupon' | 'sxo_est' | 'obm' | 'mixed' | 'none';
@@ -90,37 +90,66 @@ export const BULK_VOL_COLORS = {
 	phitStroke: '#0F172A',
 	bvwXoStroke: '#334155',
 	bvwIrrStroke: '#D97706',
-	// Phase-colored Movable HC (vivid right-edge lobes)
+	// Phase-colored Movable HC (vivid bright solid fill — shared by Track 8 & Bulk Volumes)
 	mov: {
-		gas: 'rgba(239, 68, 68, 0.84)',
-		oil: 'rgba(22, 163, 74, 0.84)',
-		unconfirmed: 'rgba(245, 158, 11, 0.78)'
+		gas: 'rgba(239, 68, 68, 0.78)',
+		oil: 'rgba(34, 197, 94, 0.78)',
+		unconfirmed: 'rgba(245, 158, 11, 0.72)'
 	},
 	movHex: {
 		gas: '#EF4444',
-		oil: '#16A34A',
+		oil: '#22C55E',
 		unconfirmed: '#F59E0B'
 	},
-	// Phase-colored Residual HC (deeper, desaturated shade of the same phase)
+	// Phase-colored Residual / Immobile HC (deep high-contrast tone paired with diagonal '/' hatch)
 	res: {
-		gas: 'rgba(153, 27, 27, 0.58)',
-		oil: 'rgba(22, 101, 52, 0.58)',
-		unconfirmed: 'rgba(146, 64, 14, 0.52)'
+		gas: 'rgba(127, 29, 29, 0.42)',
+		oil: 'rgba(20, 83, 45, 0.42)',
+		unconfirmed: 'rgba(120, 53, 15, 0.38)'
 	},
 	resHex: {
-		gas: '#991B1B',
-		oil: '#166534',
-		unconfirmed: '#92400E'
+		gas: '#7F1D1D',
+		oil: '#14532D',
+		unconfirmed: '#78350F'
 	},
-	// OBM Collapsed Total HC (unified single fill across full HC interval)
+	// Unified Total HC fill (used when Sxo split is toggled OFF or in OBM/SBM wells)
 	obmHc: {
-		gas: 'rgba(239, 68, 68, 0.70)',
-		oil: 'rgba(22, 163, 74, 0.70)',
-		unconfirmed: 'rgba(245, 158, 11, 0.64)'
+		gas: 'rgba(239, 68, 68, 0.68)',
+		oil: 'rgba(34, 197, 94, 0.68)',
+		unconfirmed: 'rgba(245, 158, 11, 0.60)'
 	},
 	// Non-reservoir / organic-shale / non-pay apparent BVW->PHIT gap (muted neutral slate, never shaded as pay HC)
 	nonResFill: 'rgba(148, 163, 184, 0.30)',
 	nonResHex: '#64748B'
+} as const;
+
+/**
+ * Shared Plotly diagonal-hatch fill patterns for Residual (immobile) Hydrocarbon,
+ * used identically on Track 8 (SWT · Sxo) and the Bulk Volumes track so movable (solid)
+ * vs. residual (hatched) hydrocarbon is unmistakable at a glance.
+ */
+export const BULK_VOL_RESIDUAL_PATTERNS = {
+	gas: {
+		shape: '/',
+		fgcolor: '#7F1D1D',
+		bgcolor: 'rgba(239, 68, 68, 0.24)',
+		size: 5,
+		solidity: 0.42
+	},
+	oil: {
+		shape: '/',
+		fgcolor: '#14532D',
+		bgcolor: 'rgba(22, 101, 52, 0.24)',
+		size: 5,
+		solidity: 0.42
+	},
+	unconfirmed: {
+		shape: '/',
+		fgcolor: '#78350F',
+		bgcolor: 'rgba(217, 119, 6, 0.22)',
+		size: 5,
+		solidity: 0.42
+	}
 } as const;
 
 function finite(v: unknown): number | null {
@@ -535,7 +564,8 @@ function pushFillBand(
 	topArr: readonly (number | null)[],
 	depths: readonly (number | null)[],
 	fillcolor: string,
-	xaxis = 'x11'
+	xaxis = 'x11',
+	fillpattern?: Record<string, any>
 ) {
 	const pinched = buildPinchedPair(baseArr, topArr, depths, 0);
 	if (!pinched.hasArea) return;
@@ -561,6 +591,7 @@ function pushFillBand(
 		yaxis: 'y',
 		fill: 'tonextx',
 		fillcolor,
+		...(fillpattern ? { fillpattern } : {}),
 		line: { width: 0, color: 'rgba(0,0,0,0)' },
 		hoverinfo: 'skip',
 		showlegend: false
@@ -569,14 +600,17 @@ function pushFillBand(
 
 /**
  * Build Plotly traces for the rightmost Bulk Volumes track (xaxis11, 0 -> scaleMax v/v).
+ * When `splitMovableResidual` is false (e.g., Sxo toggle OFF), WBM hydrocarbon bands
+ * collapse cleanly to unified solid Total HC matching Track 8 and OBM intervals.
  */
 export function buildBulkVolumeTraces(
 	series: BulkVolumeSeries,
 	depths: readonly (number | null)[],
-	opts?: { xaxis?: string }
+	opts?: { xaxis?: string; splitMovableResidual?: boolean }
 ): any[] {
 	if (!series.hasValidData) return [];
 	const xaxis = opts?.xaxis ?? 'x11';
+	const splitHc = opts?.splitMovableResidual ?? true;
 	const n = Math.min(series.n, depths.length);
 	const traces: any[] = [];
 
@@ -587,7 +621,8 @@ export function buildBulkVolumeTraces(
 	// 2. Effective Water: CBW -> BVW
 	pushFillBand(traces, 'BV_BVWE_FILL', series.cbw, series.bvw, depths, BULK_VOL_COLORS.bvweFill, xaxis);
 
-	// 3. WBM Residual HC (phase-colored, darker tone) & Movable HC (phase-colored, vivid tone)
+	// 3. WBM Residual HC (hatched dark phase) & Movable HC (solid vivid phase),
+	//    or unified Total HC when Sxo split is OFF or in OBM intervals
 	const phases: readonly ('gas' | 'oil' | 'unconfirmed')[] = ['gas', 'oil', 'unconfirmed'];
 	for (const ph of phases) {
 		const resBase = new Array<number | null>(n).fill(null);
@@ -603,7 +638,7 @@ export function buildBulkVolumeTraces(
 			const phit = series.phit[i];
 			if (bvw === null || phit === null || phit - bvw <= 1e-6) continue;
 
-			if (series.isObm[i]) {
+			if (!splitHc || series.isObm[i]) {
 				obmBase[i] = bvw;
 				obmTop[i] = phit;
 			} else {
@@ -623,7 +658,8 @@ export function buildBulkVolumeTraces(
 			resTop,
 			depths,
 			BULK_VOL_COLORS.res[ph],
-			xaxis
+			xaxis,
+			BULK_VOL_RESIDUAL_PATTERNS[ph]
 		);
 		pushFillBand(
 			traces,
@@ -689,34 +725,36 @@ export function buildBulkVolumeTraces(
 			'BVW: %{x:.3f} v/v (CBW %{customdata[0]:.3f} + Eff W %{customdata[1]:.3f})<extra></extra>'
 	});
 
-	// 4c. BVW + BVH_RES boundary in WBM (residual/movable split; suppressed in non-reservoir intervals)
-	const bvwXoBoundary = series.bvw.map((bvw, i) => {
-		if (
-			series.isObm[i] ||
-			series.phase[i] === 'non_reservoir' ||
-			bvw === null ||
-			series.bvhRes[i] === null ||
-			series.phit[i] === null
-		) {
-			return null;
-		}
-		if ((series.bvhc[i] ?? 0) <= 1e-5) return null;
-		return Math.min(series.phit[i]!, bvw + series.bvhRes[i]!);
-	});
-	if (bvwXoBoundary.some((v) => v !== null)) {
-		traces.push({
-			type: 'scatter',
-			mode: 'lines',
-			name: 'BVH_SPLIT',
-			x: bvwXoBoundary,
-			y: depths,
-			customdata: series.bvhRes.map((r, i) => [r ?? 0, series.bvhMov[i] ?? 0]),
-			xaxis,
-			yaxis: 'y',
-			line: { color: BULK_VOL_COLORS.bvwXoStroke, width: 0.9, dash: '2px,2px' },
-			hovertemplate:
-				'HC Split — Residual: %{customdata[0]:.3f}, Movable: %{customdata[1]:.3f} v/v<extra></extra>'
+	// 4c. BVW + BVH_RES boundary in WBM (residual/movable split; suppressed when Sxo is OFF or in non-reservoir intervals)
+	if (splitHc) {
+		const bvwXoBoundary = series.bvw.map((bvw, i) => {
+			if (
+				series.isObm[i] ||
+				series.phase[i] === 'non_reservoir' ||
+				bvw === null ||
+				series.bvhRes[i] === null ||
+				series.phit[i] === null
+			) {
+				return null;
+			}
+			if ((series.bvhc[i] ?? 0) <= 1e-5) return null;
+			return Math.min(series.phit[i]!, bvw + series.bvhRes[i]!);
 		});
+		if (bvwXoBoundary.some((v) => v !== null)) {
+			traces.push({
+				type: 'scatter',
+				mode: 'lines',
+				name: 'BVH_SPLIT',
+				x: bvwXoBoundary,
+				y: depths,
+				customdata: series.bvhRes.map((r, i) => [r ?? 0, series.bvhMov[i] ?? 0]),
+				xaxis,
+				yaxis: 'y',
+				line: { color: BULK_VOL_COLORS.bvwXoStroke, width: 0.9, dash: '2px,2px' },
+				hovertemplate:
+					'HC Split — Residual: %{customdata[0]:.3f}, Movable: %{customdata[1]:.3f} v/v<extra></extra>'
+			});
+		}
 	}
 
 	// 4d. PHIT outer envelope

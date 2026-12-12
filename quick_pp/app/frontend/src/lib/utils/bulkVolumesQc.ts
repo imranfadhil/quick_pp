@@ -208,7 +208,8 @@ function buildBucklesIsoTraces(
 function buildMobilityReferenceTraces(
 	flushExponent: number,
 	xaxis = 'x2',
-	yaxis = 'y2'
+	yaxis = 'y2',
+	swPayCutoff?: number
 ): { traces: any[]; shapes: any[]; annotations: any[] } {
 	const traces: any[] = [];
 	// Denser sampling near Sw = 0 so the Poupon Sw^c curve renders smoothly without a kink
@@ -259,16 +260,16 @@ function buildMobilityReferenceTraces(
 	});
 
 	// Semantic regime zones:
-	// - Above MHI = 0.7: soft emerald tint (Movable HC)
-	// - Between 1:1 and MHI = 0.7: soft amber tint (Low mobility / residual-dominated)
-	// - Below 1:1: soft slate tint (Sxo < Sw physically clamped)
-	const shapes = [
+	// - Entire upper-left triangle ABOVE MHI = 0.7: emerald tint (Movable HC: Sw / Sxo < 0.7)
+	// - Middle wedge between MHI = 0.7 and 1:1: amber tint (Low mobility / residual-dominated)
+	// - Lower-right triangle below 1:1: slate tint (Unphysical Sxo < Sw, clamped to 1:1)
+	const shapes: any[] = [
 		{
 			type: 'path',
 			xref: xaxis,
 			yref: yaxis,
 			path: 'M 0 0 L 0 1 L 0.7 1 Z',
-			fillcolor: 'rgba(16, 185, 129, 0.045)',
+			fillcolor: 'rgba(16, 185, 129, 0.095)',
 			line: { width: 0 },
 			layer: 'below'
 		},
@@ -277,7 +278,7 @@ function buildMobilityReferenceTraces(
 			xref: xaxis,
 			yref: yaxis,
 			path: 'M 0 0 L 0.7 1 L 1 1 Z',
-			fillcolor: 'rgba(245, 158, 11, 0.035)',
+			fillcolor: 'rgba(245, 158, 11, 0.085)',
 			line: { width: 0 },
 			layer: 'below'
 		},
@@ -286,53 +287,94 @@ function buildMobilityReferenceTraces(
 			xref: xaxis,
 			yref: yaxis,
 			path: 'M 0 0 L 1 0 L 1 1 Z',
-			fillcolor: 'rgba(241, 245, 249, 0.65)',
+			fillcolor: 'rgba(226, 232, 240, 0.52)',
 			line: { width: 0 },
 			layer: 'below'
 		}
 	];
 
-	const annotations = [
+	const annotations: any[] = [
 		{
 			xref: xaxis,
 			yref: yaxis,
 			x: 0.03,
-			y: 0.96,
+			y: 0.56,
 			xanchor: 'left',
-			yanchor: 'top',
-			text: 'Movable HC (MHI < 0.7)',
+			yanchor: 'middle',
+			text: '<b>MOVABLE HC</b><br>MHI &lt; 0.7',
 			showarrow: false,
+			bgcolor: 'rgba(236, 253, 245, 0.88)',
+			bordercolor: 'rgba(16, 185, 129, 0.45)',
+			borderwidth: 1,
+			borderpad: 3,
+			font: { size: 8, color: '#065F46' }
+		},
+		{
+			xref: xaxis,
+			yref: yaxis,
+			x: 0.25,
+			y: Math.min(0.95, Math.pow(0.25, flushExponent) + 0.045),
+			text: `Poupon ref (Sw^${flushExponent.toFixed(2)})`,
+			showarrow: false,
+			font: { size: 8, color: '#6D28D9' }
+		},
+		{
+			xref: xaxis,
+			yref: yaxis,
+			x: 0.46,
+			y: 0.7,
+			text: '▲ Movable · MHI = 0.7',
+			showarrow: false,
+			textangle: -40,
 			font: { size: 8, color: '#047857' }
 		},
 		{
 			xref: xaxis,
 			yref: yaxis,
-			x: 0.34,
-			y: Math.min(0.95, Math.pow(0.34, flushExponent) + 0.035),
-			text: `Sw^${flushExponent.toFixed(2)}`,
+			x: 0.8,
+			y: 0.9,
+			text: 'Low Mobility<br>(0.7–1.0)',
 			showarrow: false,
-			font: { size: 8.5, color: '#6D28D9' }
+			bgcolor: 'rgba(255, 251, 235, 0.85)',
+			bordercolor: 'rgba(217, 119, 6, 0.35)',
+			borderwidth: 1,
+			borderpad: 2,
+			font: { size: 7.5, color: '#92400E' }
 		},
 		{
 			xref: xaxis,
 			yref: yaxis,
-			x: 0.54,
-			y: 0.79,
-			text: 'MHI = 0.7',
+			x: 0.76,
+			y: 0.22,
+			text: 'Sxo &lt; Sw (clamped to 1:1)',
 			showarrow: false,
-			textangle: -38,
-			font: { size: 8.5, color: '#047857' }
-		},
-		{
-			xref: xaxis,
-			yref: yaxis,
-			x: 0.73,
-			y: 0.24,
-			text: 'Sxo < Sw (clamped)',
-			showarrow: false,
-			font: { size: 8.5, color: '#94A3B8' }
+			font: { size: 8.5, color: '#64748B' }
 		}
 	];
+
+	if (swPayCutoff !== undefined && Number.isFinite(swPayCutoff) && swPayCutoff > 0 && swPayCutoff < 1) {
+		shapes.push({
+			type: 'line',
+			xref: xaxis,
+			yref: yaxis,
+			x0: swPayCutoff,
+			x1: swPayCutoff,
+			y0: 0,
+			y1: 1,
+			line: { color: '#DC2626', width: 1.0, dash: 'dash' }
+		});
+		annotations.push({
+			xref: xaxis,
+			yref: yaxis,
+			x: swPayCutoff - 0.012,
+			y: 0.04,
+			xanchor: 'right',
+			yanchor: 'bottom',
+			text: `Sw_cut ${swPayCutoff.toFixed(2)}`,
+			showarrow: false,
+			font: { size: 8, color: '#B91C1C' }
+		});
+	}
 
 	return { traces, shapes, annotations };
 }
@@ -453,7 +495,7 @@ export function buildBulkVolumesQcPlot(input: BulkVolQcBuildInput): BulkVolQcBui
 
 		const basisPhi = input.basis === 'effective' ? (series.phie[k] ?? phit) : phit;
 		const basisSw = input.basis === 'effective' ? (sweVis[k] ?? series.swt[k]) : series.swt[k];
-		const rawSwirr = swirrVis[k];
+		const rawSwirr = finite(swirrVis[k]);
 		if (basisSw !== null && basisPhi >= phiCut && basisSw <= swCut) {
 			payBvwSamples.push(basisPhi * basisSw);
 			if (rawSwirr !== null) {
@@ -488,7 +530,7 @@ export function buildBulkVolumesQcPlot(input: BulkVolQcBuildInput): BulkVolQcBui
 			}
 		} else {
 			nPoupon++;
-			const bh = badholeVis[k];
+			const bh = finite(badholeVis[k]);
 			if (bh !== null && bh >= 0.5) {
 				nBadholeDegraded++;
 				badholeDegradedIndices.push(gIdx);
@@ -791,7 +833,7 @@ export function buildBulkVolumesQcPlot(input: BulkVolQcBuildInput): BulkVolQcBui
 			const binWidth = 0.02;
 			const bins = new Map<number, { swi: number[]; phi: number[] }>();
 			for (let k = 0; k < series.n; k++) {
-				const swi = swirrVis[k];
+				const swi = finite(swirrVis[k]);
 				const p = input.basis === 'effective' ? (series.phie[k] ?? series.phit[k]) : series.phit[k];
 				if (swi === null || p === null || p < 0.01) continue;
 				const bKey = Math.floor(p / binWidth);
@@ -938,7 +980,7 @@ export function buildBulkVolumesQcPlot(input: BulkVolQcBuildInput): BulkVolQcBui
 				const zName = resolveZoneName(gIdx, d, input.zonesColumn, sortedTops);
 				const ph = series.phase[k];
 				const tier = series.tier[k];
-				const drt = drtVis[k];
+				const drt = finite(drtVis[k]);
 
 				let key: string;
 				let label: string;
@@ -1096,7 +1138,7 @@ export function buildBulkVolumesQcPlot(input: BulkVolQcBuildInput): BulkVolQcBui
 				}
 			);
 		} else {
-			const ref = buildMobilityReferenceTraces(cExp, lowerXAxis, lowerYAxis);
+			const ref = buildMobilityReferenceTraces(cExp, lowerXAxis, lowerYAxis, input.swPayCutoff);
 			traces.push(...ref.traces);
 			shapes.push(...ref.shapes);
 			annotations.push(...ref.annotations);

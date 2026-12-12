@@ -43,6 +43,7 @@
 	} from '$lib/utils/trackLayout';
 	import {
 		BULK_VOL_COLORS,
+		BULK_VOL_RESIDUAL_PATTERNS,
 		BULK_VOL_SCALE_PRESETS,
 		DEFAULT_BULK_VOL_SCALE,
 		buildBulkVolumeTraces,
@@ -1013,7 +1014,7 @@
 		fluidInPore: hasFluidToggle,
 		toc: hasTocCurves,
 		mobility: mobilityData.points.length > 0 || mobilityData.outsideRange > 0,
-		sxo: hasSxoCurve,
+		sxo: hasSxoCurve || (hasBulkVolData && bulkVolumeAnalysis.provenance !== 'obm'),
 		envCorr: hasEnvCorrections,
 		hcCorr: hasHcCorrection,
 		enhancedLogs: hasEnhancedLogs,
@@ -4009,107 +4010,138 @@
 			const oilFlagDec = bridgeFlagDropouts(decimateSvg(pick('OIL_FLAG')));
 			const uncFlagDec = bridgeFlagDropouts(decimateSvg(pick('UNC_FLAG')));
 
-			if (gasFlagDec.some((v) => v === 1)) {
-				const gasBase = swClamped.map((_, i) => (gasFlagDec[i] === 1 ? 1.0 : null));
-				const gasTop = swClamped.map((sw, i) =>
-					gasFlagDec[i] === 1 && sw !== null ? sw : null
-				);
-				const gasPinched = buildPairPinchedFill(gasBase, gasTop, svgDepth, 1.0);
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'GAS_BASE',
-					x: gasPinched.baseX,
-					y: gasPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'GAS_PAY_SHADE',
-					x: gasPinched.topX,
-					y: gasPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					fill: 'tonextx',
-					fillcolor: 'rgba(239, 68, 68, 0.65)',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-			}
+			// Align Track 8 HC shading with Bulk Volumes: when Sxo is active (WBM), split each fluid
+			// phase into solid vivid Movable HC (Sw -> Sxo) and dark hatched Residual HC (Sxo -> 1.0).
+			const track8SxoDec =
+				showSxo && activeSxoMnem && !hasObmHoleSection
+					? decimateSvg(pick(activeSxoMnem)).map((v, i) => {
+							const sw = swClamped[i];
+							if (sw === null || v === null || !Number.isFinite(v)) return null;
+							return Math.max(sw, Math.min(1, v));
+						})
+					: null;
+			const splitTrack8Sxo = Boolean(track8SxoDec && track8SxoDec.some((v) => v !== null));
 
-			if (oilFlagDec.some((v) => v === 1)) {
-				const oilBase = swClamped.map((_, i) => (oilFlagDec[i] === 1 ? 1.0 : null));
-				const oilTop = swClamped.map((sw, i) =>
-					oilFlagDec[i] === 1 && sw !== null ? sw : null
-				);
-				const oilPinched = buildPairPinchedFill(oilBase, oilTop, svgDepth, 1.0);
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'OIL_BASE',
-					x: oilPinched.baseX,
-					y: oilPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'OIL_PAY_SHADE',
-					x: oilPinched.topX,
-					y: oilPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					fill: 'tonextx',
-					fillcolor: 'rgba(34, 197, 94, 0.65)',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-			}
+			const pushTrack8PhaseFill = (
+				flagDec: (number | null)[],
+				phaseKey: 'gas' | 'oil' | 'unconfirmed',
+				tag: string
+			) => {
+				if (!flagDec.some((v) => v === 1)) return;
+				if (splitTrack8Sxo && track8SxoDec) {
+					// 1. Residual (immobile) HC: Sxo -> 1.0 (dark hatched)
+					const resBase = swClamped.map((sw, i) =>
+						flagDec[i] === 1 && sw !== null ? 1.0 : null
+					);
+					const resTop = swClamped.map((sw, i) => {
+						if (flagDec[i] !== 1 || sw === null) return null;
+						const sxo = track8SxoDec[i];
+						return sxo !== null ? sxo : sw;
+					});
+					const resPinched = buildPairPinchedFill(resBase, resTop, svgDepth, 1.0);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_RES_BASE`,
+						x: resPinched.baseX,
+						y: resPinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_RES_SHADE`,
+						x: resPinched.topX,
+						y: resPinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						fill: 'tonextx',
+						fillcolor: BULK_VOL_COLORS.res[phaseKey],
+						fillpattern: BULK_VOL_RESIDUAL_PATTERNS[phaseKey],
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
 
-			if (uncFlagDec.some((v) => v === 1)) {
-				const uncBase = swClamped.map((_, i) => (uncFlagDec[i] === 1 ? 1.0 : null));
-				const uncTop = swClamped.map((sw, i) =>
-					uncFlagDec[i] === 1 && sw !== null ? sw : null
-				);
-				const uncPinched = buildPairPinchedFill(uncBase, uncTop, svgDepth, 1.0);
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'UNC_BASE',
-					x: uncPinched.baseX,
-					y: uncPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-				traces.push({
-					type: 'scatter',
-					mode: 'lines',
-					name: 'UNC_PAY_SHADE',
-					x: uncPinched.topX,
-					y: uncPinched.y,
-					xaxis: 'x8',
-					yaxis: 'y',
-					fill: 'tonextx',
-					fillcolor: 'rgba(245, 158, 11, 0.55)',
-					line: { width: 0, color: 'rgba(0,0,0,0)' },
-					hoverinfo: 'skip',
-					showlegend: false
-				});
-			}
+					// 2. Movable HC: Sw -> Sxo (solid vivid)
+					const movBase = swClamped.map((sw, i) => {
+						if (flagDec[i] !== 1 || sw === null) return null;
+						const sxo = track8SxoDec[i];
+						return sxo !== null ? sxo : 1.0;
+					});
+					const movTop = swClamped.map((sw, i) =>
+						flagDec[i] === 1 && sw !== null ? sw : null
+					);
+					const movPinched = buildPairPinchedFill(movBase, movTop, svgDepth, 1.0);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_BASE`,
+						x: movPinched.baseX,
+						y: movPinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_PAY_SHADE`,
+						x: movPinched.topX,
+						y: movPinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						fill: 'tonextx',
+						fillcolor: BULK_VOL_COLORS.mov[phaseKey],
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
+				} else {
+					// Unified Total HC fill: Sw -> 1.0
+					const base = swClamped.map((_, i) => (flagDec[i] === 1 ? 1.0 : null));
+					const top = swClamped.map((sw, i) =>
+						flagDec[i] === 1 && sw !== null ? sw : null
+					);
+					const pinched = buildPairPinchedFill(base, top, svgDepth, 1.0);
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_BASE`,
+						x: pinched.baseX,
+						y: pinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
+					traces.push({
+						type: 'scatter',
+						mode: 'lines',
+						name: `${tag}_PAY_SHADE`,
+						x: pinched.topX,
+						y: pinched.y,
+						xaxis: 'x8',
+						yaxis: 'y',
+						fill: 'tonextx',
+						fillcolor: BULK_VOL_COLORS.obmHc[phaseKey],
+						line: { width: 0, color: 'rgba(0,0,0,0)' },
+						hoverinfo: 'skip',
+						showlegend: false
+					});
+				}
+			};
+
+			pushTrack8PhaseFill(gasFlagDec, 'gas', 'GAS');
+			pushTrack8PhaseFill(oilFlagDec, 'oil', 'OIL');
+			pushTrack8PhaseFill(uncFlagDec, 'unconfirmed', 'UNC');
 
 			const swPinched = buildZeroPinchedFill(swClamped, svgDepth, 0);
 			traces.push({
@@ -4509,7 +4541,12 @@
 				holeSections: wellData.holeSections,
 				headerMudType: typeof headerMud === 'string' ? headerMud : null
 			});
-			traces.push(...buildBulkVolumeTraces(bvSeriesDec, svgDepth, { xaxis: 'x11' }));
+			traces.push(
+				...buildBulkVolumeTraces(bvSeriesDec, svgDepth, {
+					xaxis: 'x11',
+					splitMovableResidual: showSxo
+				})
+			);
 			bulkVolAxisConfig = {
 				...axisCommon,
 				domain: trackLayout.bulkVol.domain,
@@ -7505,7 +7542,7 @@
 								style="background: {BULK_VOL_COLORS.bvwStroke}"
 								title="BVW water/HC boundary (solid blue)"
 							></div>
-							{#if bulkVolumeAnalysis.provenance !== 'obm'}
+							{#if showSxo && bulkVolumeAnalysis.provenance !== 'obm'}
 								<div
 									class="h-0 flex-1 border-t-[1.5px] border-dashed"
 									style="border-color: {BULK_VOL_COLORS.bvwXoStroke}"
@@ -7537,10 +7574,12 @@
 							></span>
 							<span>Eff W</span>
 						</span>
-						{#if bulkVolumeAnalysis.provenance === 'obm'}
+						{#if !showSxo || bulkVolumeAnalysis.provenance === 'obm'}
 							<span
 								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
-								title="Total Hydrocarbon (OBM/SBM collapses Residual & Movable HC into BVHC, phase-colored: green Oil, red Gas)"
+								title={bulkVolumeAnalysis.provenance === 'obm'
+									? 'Total Hydrocarbon (OBM/SBM collapses Residual & Movable HC into BVHC, phase-colored: green Oil, red Gas)'
+									: 'Total Hydrocarbon (enable Sxo layer to split Residual vs. Movable HC)'}
 							>
 								<span class="inline-flex overflow-hidden rounded-2xs">
 									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.oil}"></span>
@@ -7551,21 +7590,27 @@
 						{:else}
 							<span
 								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
-								title="Residual Hydrocarbon (dark green Oil / dark red Gas / dark amber Unconfirmed)"
+								title="Residual / Immobile Hydrocarbon (diagonal hatched: dark green Oil / dark red Gas / dark amber Unconfirmed)"
 							>
-								<span class="inline-flex overflow-hidden rounded-2xs">
-									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.resHex.oil}"></span>
-									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.resHex.gas}"></span>
+								<span class="inline-flex overflow-hidden rounded-2xs border border-slate-300/70">
+									<span
+										class="h-1.5 w-1.5"
+										style="background: repeating-linear-gradient(-45deg, {BULK_VOL_COLORS.resHex.oil}, {BULK_VOL_COLORS.resHex.oil} 1.5px, rgba(22,101,52,0.2) 1.5px, rgba(22,101,52,0.2) 3px)"
+									></span>
+									<span
+										class="h-1.5 w-1.5"
+										style="background: repeating-linear-gradient(-45deg, {BULK_VOL_COLORS.resHex.gas}, {BULK_VOL_COLORS.resHex.gas} 1.5px, rgba(239,68,68,0.2) 1.5px, rgba(239,68,68,0.2) 3px)"
+									></span>
 								</span>
 								<span>Res</span>
 							</span>
 							<span
 								class="rounded-2xs inline-flex items-center gap-0.5 border border-slate-200/80 bg-white/95 px-1 py-0 text-[6.5px] leading-tight font-semibold text-slate-700 shadow-2xs"
-								title="Movable Hydrocarbon (bright green Oil / bright red Gas / amber Unconfirmed)"
+								title="Movable Hydrocarbon (solid vivid: bright green Oil / bright red Gas / amber Unconfirmed)"
 							>
 								<span class="inline-flex overflow-hidden rounded-2xs">
-									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.oil}"></span>
-									<span class="h-1.5 w-1" style="background: {BULK_VOL_COLORS.movHex.gas}"></span>
+									<span class="h-1.5 w-1.5" style="background: {BULK_VOL_COLORS.movHex.oil}"></span>
+									<span class="h-1.5 w-1.5" style="background: {BULK_VOL_COLORS.movHex.gas}"></span>
 								</span>
 								<span>Mov</span>
 							</span>
@@ -7584,14 +7629,20 @@
 								>{/if}
 						</span>
 						<span
-							class="rounded-2xs px-1 py-0 font-bold {bulkVolumeAnalysis.provenance === 'rxo'
-								? 'bg-emerald-100 text-emerald-800'
-								: bulkVolumeAnalysis.provenance === 'obm'
-									? 'bg-amber-100 text-amber-900'
-									: 'bg-slate-200/90 text-slate-700'}"
-							title={bulkVolumeAnalysis.provenanceTitle}
+							class="rounded-2xs px-1 py-0 font-bold {!showSxo && bulkVolumeAnalysis.provenance !== 'obm'
+								? 'bg-slate-200/90 text-slate-600'
+								: bulkVolumeAnalysis.provenance === 'rxo'
+									? 'bg-emerald-100 text-emerald-800'
+									: bulkVolumeAnalysis.provenance === 'obm'
+										? 'bg-amber-100 text-amber-900'
+										: 'bg-slate-200/90 text-slate-700'}"
+							title={!showSxo && bulkVolumeAnalysis.provenance !== 'obm'
+								? 'Sxo split hidden via Layers → Sxo toggle (showing Total HC)'
+								: bulkVolumeAnalysis.provenanceTitle}
 						>
-							{bulkVolumeAnalysis.provenanceLabel}
+							{!showSxo && bulkVolumeAnalysis.provenance !== 'obm'
+								? 'Sxo off'
+								: bulkVolumeAnalysis.provenanceLabel}
 						</span>
 					</div>
 				</div>
@@ -9197,6 +9248,10 @@
 										<span class="rounded-2xs bg-amber-100 px-1 py-0 text-[6.5px] font-bold text-amber-900"
 											>OBM</span
 										>
+									{:else if !showSxo}
+										<span class="rounded-2xs bg-slate-200 px-1 py-0 text-[6.5px] font-bold text-slate-600"
+											>Tot HC</span
+										>
 									{:else if bulkVolCursorInfo.movablePct !== null}
 										<span
 											class="mono-num rounded-2xs bg-emerald-100 px-1 py-0 text-[6.5px] font-bold text-emerald-800"
@@ -9235,7 +9290,7 @@
 										>
 										<span class="text-slate-600">{bulkVolCursorInfo.bvhc.toFixed(3)}</span>
 									</div>
-								{:else if bulkVolCursorInfo.isObm}
+								{:else if bulkVolCursorInfo.isObm || !showSxo}
 									<div class="mono-num flex items-center justify-between border-t border-slate-200/80 pt-0.5">
 										<span
 											class="font-bold"
