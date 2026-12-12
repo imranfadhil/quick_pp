@@ -11,7 +11,12 @@
 	import { moduleParams } from '$lib/state/moduleParams.svelte';
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
-	import { workbench, computeSiltIntersection, type LithoOverride } from '$lib/state/workbench.svelte';
+	import {
+		workbench,
+		computeSiltIntersection,
+		type LithoOverride,
+		type ManualTightMineral
+	} from '$lib/state/workbench.svelte';
 	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import {
 		analyzeOverrides,
@@ -19,7 +24,8 @@
 		findZoneForInterval,
 		formatIntervalThickness,
 		normalizeAndSortOverrides,
-		normalizeOverrideInterval
+		normalizeOverrideInterval,
+		splitBrushedIndicesToIntervals
 	} from '$lib/utils/manualOverrides';
 	import { fmtNum } from '$lib/utils/formatters';
 	import { calculateMethodComparison } from '$lib/utils/methodComparison';
@@ -246,6 +252,70 @@
 			pef?: boolean;
 		};
 	} | null>(null);
+
+	let tightSummary = $state<{
+		candidates: number;
+		rejected_badhole: number;
+		rejected_gr: number;
+		rejected_pef: number;
+		rejected_rt: number;
+		rejected_dtc: number;
+		base_count: number;
+		final_count: number;
+		mineral_counts?: Record<string, number>;
+		guards_active?: {
+			badhole?: boolean;
+			gr?: boolean;
+			pef?: boolean;
+			rt?: boolean;
+			dtc?: boolean;
+		};
+	} | null>(null);
+
+	let specialFlagTab = $state<'coal' | 'tight'>('coal');
+	let quickTightMineral = $state<ManualTightMineral>('CALCITE');
+
+	const MANUAL_TIGHT_MINERAL_OPTIONS: Array<{ value: ManualTightMineral; label: string }> = [
+		{ value: 'CALCITE', label: 'Calcite (VCALC)' },
+		{ value: 'DOLOMITE', label: 'Dolomite (VDOLO)' },
+		{ value: 'ANHYDRITE', label: 'Anhydrite (VANHY)' },
+		{ value: 'ANKERITE', label: 'Ankerite (VANKE)' },
+		{ value: 'SIDERITE', label: 'Siderite (VSIDE)' },
+		{ value: 'KEEP', label: 'Keep Litho (Tight)' }
+	];
+
+	function tightOverrideSelectValue(ov: LithoOverride): string {
+		if (ov.tightMode === 'clear') return 'clear';
+		if (ov.tightMode === 'flag') {
+			return `flag:${ov.tightMineral ?? 'CALCITE'}`;
+		}
+		return 'keep';
+	}
+
+	function parseTightOverrideSelect(
+		val: string
+	): Pick<LithoOverride, 'tightMode' | 'tightMineral'> {
+		if (val === 'clear') return { tightMode: 'clear', tightMineral: undefined };
+		if (val.startsWith('flag:')) {
+			return {
+				tightMode: 'flag',
+				tightMineral: (val.slice(5) || 'CALCITE') as ManualTightMineral
+			};
+		}
+		return { tightMode: 'keep', tightMineral: undefined };
+	}
+
+	const specialFlagsBadge = $derived.by(() => {
+		const lp = workbench.lithoParams;
+		const parts: string[] = [];
+		if (lp.enableCoalFlagging) {
+			parts.push(coalSummary ? `Coal ${coalSummary.final_count}` : 'Coal');
+		}
+		if (lp.enableTightFlagging || (tightSummary?.final_count ?? 0) > 0) {
+			parts.push(tightSummary ? `Tight ${tightSummary.final_count}` : 'Tight');
+		}
+		return parts.length > 0 ? parts.join(' · ') : 'Off';
+	});
 
 	let badholeRhobSummary = $state<{
 		source?: string;
@@ -1048,6 +1118,18 @@
 			coal_rt_min: lp.coalUseRtGuard ? (lp.coalRtMin ?? 5.0) : null,
 			coal_rt_contrast_min: lp.coalUseRtGuard ? (lp.coalRtContrastMin ?? 1.5) : 0.0,
 			coal_dtc_min: lp.coalDtcMin ?? 105,
+			enable_tight_flagging: lp.enableTightFlagging ?? false,
+			tight_mineral: lp.tightMineral ?? 'CALCITE',
+			tight_rhob_min: lp.tightRhobMin ?? 2.66,
+			tight_nphi_max: lp.tightNphiMax ?? 0.1,
+			tight_rhomaa_min: lp.tightRhomaaMin ?? 2.68,
+			tight_exclude_badhole: lp.tightExcludeBadhole ?? true,
+			tight_gr_max: lp.tightUseGrGuard ? (lp.tightGrMax ?? 75) : null,
+			tight_pef_min: lp.tightUsePefGuard ? (lp.tightPefMin ?? 2.6) : null,
+			tight_rt_min: lp.tightUseRtGuard ? (lp.tightRtMin ?? 5.0) : null,
+			tight_dtc_max: lp.tightUseDtcGuard ? (lp.tightDtcMax ?? 65) : null,
+			tight_bridge_gap: Math.round(lp.tightBridgeGap ?? 1),
+			tight_force_zero_phi: lp.tightForceZeroPhi ?? false,
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
 			badhole_rhob_include_nphi:
@@ -1228,6 +1310,7 @@
 				badholeNphiSummary = (lithData as any).badhole_nphi_summary ?? null;
 				badholeNdSummary = (lithData as any).badhole_nd_summary ?? null;
 				coalSummary = (lithData as any).coal_summary ?? null;
+				tightSummary = (lithData as any).tight_summary ?? null;
 				if (badholeRhobSummary) {
 					workbench.badholeRhobLastMeta = {
 						wellId: workbench.wellId,
@@ -1479,59 +1562,89 @@
 		}, 4000);
 	}
 
-	const brushedDepthBounds = $derived.by(() => {
-		if (!workbench.brushedDepthIndices || workbench.brushedDepthIndices.size === 0) return null;
+	const brushedIntervals = $derived.by(() => {
+		if (!workbench.brushedDepthIndices || workbench.brushedDepthIndices.size === 0) return [];
 		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
-		let minD = Infinity;
-		let maxD = -Infinity;
-		for (const idx of workbench.brushedDepthIndices) {
-			const d = dept[idx];
-			if (typeof d === 'number' && Number.isFinite(d)) {
-				if (d < minD) minD = d;
-				if (d > maxD) maxD = d;
-			}
-		}
-		if (Number.isFinite(minD) && Number.isFinite(maxD)) {
-			return { min: Number(minD.toFixed(1)), max: Number(maxD.toFixed(1)) };
-		}
-		return null;
+		return splitBrushedIndicesToIntervals(Array.from(workbench.brushedDepthIndices), dept, 2);
+	});
+
+	const brushedDepthBounds = $derived.by(() => {
+		if (brushedIntervals.length === 0) return null;
+		const min = brushedIntervals[0].top;
+		const max = brushedIntervals[brushedIntervals.length - 1].bottom;
+		return { min: Number(min.toFixed(1)), max: Number(max.toFixed(1)) };
 	});
 
 	function addManualOverride(partial?: Partial<LithoOverride>) {
 		const lp = workbench.lithoParams;
 		const list = lp.manualOverrides ? [...lp.manualOverrides] : [];
-		let top = wellData.depthRange.min;
-		let bottom = wellData.depthRange.max;
-		if (brushedDepthBounds) {
-			top = brushedDepthBounds.min;
-			bottom = brushedDepthBounds.max;
-		} else if (
-			workbench.depthFilter &&
-			Number.isFinite(workbench.depthFilter.min) &&
-			Number.isFinite(workbench.depthFilter.max)
-		) {
-			top = Number(workbench.depthFilter.min.toFixed(1));
-			bottom = Number(workbench.depthFilter.max.toFixed(1));
+		const hasExplicitBounds = partial?.top !== undefined || partial?.bottom !== undefined;
+
+		let targets: Array<{ top: number; bottom: number }> = [];
+		if (!hasExplicitBounds && brushedIntervals.length > 0) {
+			targets = brushedIntervals.map((iv) => ({ top: iv.top, bottom: iv.bottom }));
+		} else {
+			let top = wellData.depthRange.min;
+			let bottom = wellData.depthRange.max;
+			if (brushedDepthBounds) {
+				top = brushedDepthBounds.min;
+				bottom = brushedDepthBounds.max;
+			} else if (
+				workbench.depthFilter &&
+				Number.isFinite(workbench.depthFilter.min) &&
+				Number.isFinite(workbench.depthFilter.max)
+			) {
+				top = Number(workbench.depthFilter.min.toFixed(1));
+				bottom = Number(workbench.depthFilter.max.toFixed(1));
+			}
+			targets = [normalizeOverrideInterval(partial?.top ?? top, partial?.bottom ?? bottom)];
 		}
 
-		const normalized = normalizeOverrideInterval(partial?.top ?? top, partial?.bottom ?? bottom);
-		const newOv: LithoOverride = {
-			id: `ov-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-			top: normalized.top,
-			bottom: normalized.bottom,
-			coalMode: partial?.coalMode ?? 'flag',
+		const now = Date.now();
+		const created: LithoOverride[] = targets.map((bounds, idx) => ({
+			id: `ov-${now}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+			top: bounds.top,
+			bottom: bounds.bottom,
+			coalMode: partial?.coalMode ?? 'keep',
 			badholeMode: partial?.badholeMode ?? 'keep',
+			tightMode: partial?.tightMode ?? 'keep',
+			tightMineral:
+				partial?.tightMode === 'flag'
+					? (partial.tightMineral ??
+						(lp.tightMineral && lp.tightMineral !== 'AUTO' ? lp.tightMineral : 'CALCITE'))
+					: partial?.tightMineral,
 			target: partial?.target,
 			action: partial?.action,
 			enabled: true,
 			comment: partial?.comment ?? ''
-		};
-		lp.manualOverrides = normalizeAndSortOverrides([...list, newOv]);
+		}));
+
+		lp.manualOverrides = normalizeAndSortOverrides([...list, ...created]);
 		confirmClearOverrides = false;
 		syncOverridesToWell(lp.manualOverrides);
-		flashAndScrollOverrideRow(newOv.id);
+		if (created.length > 0) {
+			flashAndScrollOverrideRow(created[0].id);
+		}
 		executeLithoPoro(false);
 	}
+
+	$effect(() => {
+		const req = workbench.pendingLithoQuickFlag;
+		if (!req) return;
+		untrack(() => {
+			workbench.clearPendingLithoQuickFlag();
+			if (workbench.brushedDepthIndices.size === 0) return;
+			addManualOverride({
+				coalMode: req.coalMode ?? 'keep',
+				badholeMode: req.badholeMode ?? 'keep',
+				tightMode: req.tightMode ?? 'keep',
+				tightMineral: req.tightMineral
+			});
+			if (req.clearSelectionAfter) {
+				workbench.setBrushedIndices([]);
+			}
+		});
+	});
 
 	function syncOverridesToWell(overrides: LithoOverride[]) {
 		if (workbench.wellId) {
@@ -2385,10 +2498,44 @@
 					<p class="mt-1 text-[10px] text-[var(--text-secondary)]">
 						Emits <span class="mono-num">RHO_FL</span>, <span class="mono-num">RHO_MF</span>,
 						<span class="mono-num">SXO_EST</span>, <span class="mono-num">PHID_RAW_100</span> and
-											<span class="mono-num">RHO_FL_TIER</span> as QC curves in the Porosity Methods vs
-											Core comparison plot. Fluid zones come from GOC/OWC/GWC contacts.
+						<span class="mono-num">RHO_FL_TIER</span> as QC curves in the Porosity Methods vs
+						Core comparison plot. Fluid zones come from GOC/OWC/GWC contacts.
 					</p>
 				{/if}
+			</div>
+
+			{@const kerogenInMultiMin =
+				workbench.lithoParams.model === 'multi_mineral' &&
+				(workbench.lithoParams.minerals ?? []).includes('KEROGEN')}
+			{@const hasTocOrVkero =
+				(wellData.curves['TOC']?.length ?? 0) > 0 ||
+				(wellData.curves['TOC_PASSEY']?.length ?? 0) > 0 ||
+				(wellData.curves['VKERO']?.length ?? 0) > 0}
+			<div class="mt-2 rounded-xs border border-slate-200 bg-slate-50/80 px-2 py-1.5 text-[10px]">
+				<label
+					class="flex cursor-pointer items-center justify-between gap-2 font-medium text-slate-800"
+					title="Treats solid kerogen (VKERO from TOC in shales with Vsh >= 0.40) as part of the rock matrix rather than pore space, preventing inflated PHIT/PHIE in organic-rich source rocks while leaving clean reservoir sands untouched"
+				>
+					<span class="flex items-center gap-1.5">
+						<input
+							type="checkbox"
+							bind:checked={workbench.lithoParams.applyKerogenCorrection}
+							disabled={kerogenInMultiMin}
+							onchange={() => executeLithoPoro(false)}
+							class="h-3.5 w-3.5 rounded-xs border-slate-400 text-slate-700 disabled:opacity-50"
+						/>
+						<span>Kerogen Matrix Correction (TOC → VKERO)</span>
+					</span>
+					<span
+						class="rounded-2xs px-1 py-0.5 font-mono text-[8.5px] font-bold {kerogenInMultiMin
+							? 'bg-indigo-100 text-indigo-800'
+							: hasTocOrVkero
+								? 'bg-emerald-100 text-emerald-800'
+								: 'bg-slate-200 text-slate-700'}"
+					>
+						{kerogenInMultiMin ? 'In Multi-Min' : hasTocOrVkero ? 'TOC Active' : 'Auto'}
+					</span>
+				</label>
 			</div>
 		</ParameterSection>
 
@@ -2973,13 +3120,38 @@
 		</ParameterSection>
 
 		<ParameterSection
-			title="Coal Flagging"
-			badge={workbench.lithoParams.enableCoalFlagging ? 'Active' : 'Off'}
+			title="Special Lithology Flags"
+			badge={specialFlagsBadge}
 		>
+			<div class="mb-2 grid grid-cols-2 gap-1">
+				<button
+					type="button"
+					onclick={() => (specialFlagTab = 'coal')}
+					class="h-6 rounded-xs border px-1.5 text-[10.5px] font-semibold transition-colors {specialFlagTab ===
+					'coal'
+						? 'border-slate-700 bg-slate-800 text-white'
+						: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+				>
+					Coal{workbench.lithoParams.enableCoalFlagging ? ' ●' : ''}
+				</button>
+				<button
+					type="button"
+					onclick={() => (specialFlagTab = 'tight')}
+					class="h-6 rounded-xs border px-1.5 text-[10.5px] font-semibold transition-colors {specialFlagTab ===
+					'tight'
+						? 'border-sky-700 bg-sky-700 text-white'
+						: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-slate-100'}"
+				>
+					Tight / Cement{workbench.lithoParams.enableTightFlagging ? ' ●' : ''}
+				</button>
+			</div>
+
+			{#if specialFlagTab === 'coal'}
 			<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
 				<input
 					type="checkbox"
 					bind:checked={workbench.lithoParams.enableCoalFlagging}
+					onchange={() => executeLithoPoro(false)}
 					class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 				/>
 				<span>Enable Coal Flagging (VCOAL / Φ=0)</span>
@@ -3163,10 +3335,226 @@
 					{/if}
 				</div>
 			{/if}
+			{:else}
+				<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+					<input
+						type="checkbox"
+						bind:checked={workbench.lithoParams.enableTightFlagging}
+						onchange={() => executeLithoPoro(false)}
+						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+					/>
+					<span>Enable Tight / Cement Flagging (TIGHT_FLAG)</span>
+				</label>
+
+				{#if workbench.lithoParams.enableTightFlagging}
+					<div class="mt-1 grid grid-cols-[1fr_132px] items-center gap-x-2 py-0.5">
+						<span class="text-xs font-medium text-[var(--text-primary)]">Cement Mineral</span>
+						<select
+							bind:value={workbench.lithoParams.tightMineral}
+							onchange={() => executeLithoPoro(false)}
+							class="h-6.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[11px] font-medium text-[var(--text-primary)]"
+						>
+							<option value="CALCITE">Calcite (VCALC)</option>
+							<option value="DOLOMITE">Dolomite (VDOLO)</option>
+							<option value="ANHYDRITE">Anhydrite (VANHY)</option>
+							<option value="ANKERITE">Ankerite (VANKE)</option>
+							<option value="SIDERITE">Siderite (VSIDE)</option>
+							<option value="KEEP">Keep Model Litho</option>
+							<option value="AUTO">Auto (RHOMAA + PEF)</option>
+						</select>
+					</div>
+					<NumericScrubber
+						label="Min Bulk Density (RHOB)"
+						bind:value={workbench.lithoParams.tightRhobMin}
+						unit="g/cc"
+						min={2.4}
+						max={3.5}
+						step={0.01}
+						decimals={2}
+						onrun={() => executeLithoPoro(false)}
+					/>
+					<NumericScrubber
+						label="Max Neutron (NPHI)"
+						bind:value={workbench.lithoParams.tightNphiMax}
+						unit="v/v"
+						min={-0.02}
+						max={0.25}
+						step={0.01}
+						decimals={2}
+						onrun={() => executeLithoPoro(false)}
+					/>
+					<NumericScrubber
+						label="Min App. Matrix (RHOMAA)"
+						bind:value={workbench.lithoParams.tightRhomaaMin}
+						unit="g/cc"
+						min={2.6}
+						max={3.5}
+						step={0.01}
+						decimals={2}
+						onrun={() => executeLithoPoro(false)}
+					/>
+					<NumericScrubber
+						label="Gap Bridging"
+						bind:value={workbench.lithoParams.tightBridgeGap}
+						unit="pts"
+						min={0}
+						max={5}
+						step={1}
+						decimals={0}
+						onrun={() => executeLithoPoro(false)}
+					/>
+
+					<div class="mt-1 space-y-1 border-t border-[var(--border-hairline)] pt-1.5">
+						<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+							<input
+								type="checkbox"
+								bind:checked={workbench.lithoParams.tightExcludeBadhole}
+								onchange={() => executeLithoPoro(false)}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+							/>
+							<span>Exclude Badhole Intervals</span>
+						</label>
+						<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+							<input
+								type="checkbox"
+								bind:checked={workbench.lithoParams.tightUseGrGuard}
+								onchange={() => executeLithoPoro(false)}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+							/>
+							<span>Exclude High-GR Shales (Max GR/CGR Guard)</span>
+						</label>
+						{#if workbench.lithoParams.tightUseGrGuard}
+							<NumericScrubber
+								label="Max GR / CGR for Tight"
+								bind:value={workbench.lithoParams.tightGrMax}
+								unit="gAPI"
+								min={20}
+								max={150}
+								step={5}
+								decimals={0}
+								onrun={() => executeLithoPoro(false)}
+							/>
+						{/if}
+						<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+							<input
+								type="checkbox"
+								bind:checked={workbench.lithoParams.tightUsePefGuard}
+								onchange={() => executeLithoPoro(false)}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+							/>
+							<span>Require High PEF (Auto-Skips Barite)</span>
+						</label>
+						{#if workbench.lithoParams.tightUsePefGuard}
+							<NumericScrubber
+								label="Min PEF"
+								bind:value={workbench.lithoParams.tightPefMin}
+								unit="b/e"
+								min={1.5}
+								max={8.0}
+								step={0.1}
+								decimals={1}
+								onrun={() => executeLithoPoro(false)}
+							/>
+						{/if}
+						<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+							<input
+								type="checkbox"
+								bind:checked={workbench.lithoParams.tightUseRtGuard}
+								onchange={() => executeLithoPoro(false)}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+							/>
+							<span>Require High Resistivity (Pyrite Guard)</span>
+						</label>
+						{#if workbench.lithoParams.tightUseRtGuard}
+							<NumericScrubber
+								label="Min Deep RT"
+								bind:value={workbench.lithoParams.tightRtMin}
+								unit="Ω·m"
+								min={1.0}
+								max={100.0}
+								step={0.5}
+								decimals={1}
+								onrun={() => executeLithoPoro(false)}
+							/>
+						{/if}
+						<label class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer">
+							<input
+								type="checkbox"
+								bind:checked={workbench.lithoParams.tightUseDtcGuard}
+								onchange={() => executeLithoPoro(false)}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+							/>
+							<span>Require Fast Sonic (Max DTC Guard)</span>
+						</label>
+						{#if workbench.lithoParams.tightUseDtcGuard}
+							<NumericScrubber
+								label="Max DTC"
+								bind:value={workbench.lithoParams.tightDtcMax}
+								unit="µs/ft"
+								min={40}
+								max={90}
+								step={1}
+								decimals={0}
+								onrun={() => executeLithoPoro(false)}
+							/>
+						{/if}
+						<label
+							class="flex items-center gap-2 py-0.5 text-xs font-medium cursor-pointer"
+							title="Default recomputes PHID/PHIT naturally using the cement grain density (preserving VCLAY); check to force PHIT = PHIE = 0"
+						>
+							<input
+								type="checkbox"
+								bind:checked={workbench.lithoParams.tightForceZeroPhi}
+								onchange={() => executeLithoPoro(false)}
+								class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-sky-700"
+							/>
+							<span>Force Φ = 0 in Tight Streaks</span>
+						</label>
+					</div>
+				{/if}
+
+				{#if tightSummary && (tightSummary.candidates > 0 || tightSummary.final_count > 0)}
+					<div
+						class="mt-1.5 rounded-xs border border-sky-200 bg-sky-50/60 px-2 py-1 text-[10px] text-sky-950"
+					>
+						<div class="flex items-center justify-between font-medium">
+							<span>Tight / Cement QC Summary</span>
+							<span class="mono-num font-semibold">{tightSummary.final_count} pts flagged</span>
+						</div>
+						<div class="mono-num mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[9.5px] text-sky-900">
+							{#if tightSummary.candidates > 0}
+								<span>Cand: {tightSummary.candidates}</span>
+							{/if}
+							{#if tightSummary.rejected_badhole > 0}
+								<span class="text-amber-700">-{tightSummary.rejected_badhole} badhole</span>
+							{/if}
+							{#if tightSummary.rejected_gr > 0}
+								<span class="text-amber-700">-{tightSummary.rejected_gr} high-GR</span>
+							{/if}
+							{#if tightSummary.rejected_pef > 0}
+								<span class="text-amber-700">-{tightSummary.rejected_pef} low-PEF</span>
+							{/if}
+							{#if tightSummary.rejected_rt > 0}
+								<span class="text-amber-700">-{tightSummary.rejected_rt} low-RT</span>
+							{/if}
+							{#if tightSummary.rejected_dtc > 0}
+								<span class="text-amber-700">-{tightSummary.rejected_dtc} slow-DTC</span>
+							{/if}
+						</div>
+						{#if tightSummary.mineral_counts && Object.keys(tightSummary.mineral_counts).length > 0}
+							<div class="mono-num mt-0.5 flex flex-wrap gap-x-2 text-[9px] text-sky-800">
+								{#each Object.entries(tightSummary.mineral_counts) as [mName, mCnt]}
+									<span>{mName}: {mCnt}</span>
+								{/each}
+							</div>
+						{/if}
+					</div>
+				{/if}
+			{/if}
 		</ParameterSection>
 
 		<ParameterSection
-			title="Manual Overrides (Coal & Badhole)"
+			title="Manual Overrides (Coal, Tight & Badhole)"
 			badge={(workbench.lithoParams.manualOverrides?.length ?? 0) > 0
 				? workbench.lithoParams.bypassManualOverrides
 					? `Bypassed (${workbench.lithoParams.manualOverrides?.length ?? 0})`
@@ -3179,16 +3567,23 @@
 						class="flex items-center justify-between rounded-xs border border-indigo-200 bg-indigo-50/70 px-2 py-0.5 text-[9.5px] text-indigo-900"
 					>
 						<span class="font-medium">
-							Brushed interval active:
+							Brushed:
 							<span class="mono-num font-semibold">
-								{depthFromMeters(brushedDepthBounds.min, depthDisplay.unit).toFixed(1)}–{depthFromMeters(
-									brushedDepthBounds.max,
-									depthDisplay.unit
-								).toFixed(1)}
-								{depthDisplay.unit}
+								{workbench.brushedDepthIndices.size} pts
+								{#if brushedIntervals.length > 1}
+									· {brushedIntervals.length} intervals
+								{:else}
+									({depthFromMeters(brushedDepthBounds.min, depthDisplay.unit).toFixed(1)}–{depthFromMeters(
+										brushedDepthBounds.max,
+										depthDisplay.unit
+									).toFixed(1)}
+									{depthDisplay.unit})
+								{/if}
 							</span>
 						</span>
-						<span class="text-[9px] text-indigo-700">Quick actions apply here</span>
+						<span class="text-[9px] text-indigo-700">
+							{brushedIntervals.length > 1 ? 'Splits per bed' : 'Applies here'}
+						</span>
 					</div>
 				{/if}
 
@@ -3212,6 +3607,39 @@
 						+ Clear Coal
 					</button>
 
+					<span class="inline-flex items-center">
+						<button
+							type="button"
+							onclick={() =>
+								addManualOverride({
+									tightMode: 'flag',
+									tightMineral: quickTightMineral
+								})}
+							title="Flag interval(s) as Tight / Cement Streak (preserves VCLAY, updates RHOM)"
+							class="rounded-l-xs border border-sky-700 bg-sky-700 px-2 py-1 text-[10.5px] font-semibold text-white hover:bg-sky-800"
+						>
+							+ Flag Tight
+						</button>
+						<select
+							bind:value={quickTightMineral}
+							title="Cement mineral assigned by + Flag Tight"
+							class="h-[25px] rounded-r-xs border border-l-0 border-sky-700 bg-sky-50 px-1 text-[10px] font-semibold text-sky-900"
+						>
+							{#each MANUAL_TIGHT_MINERAL_OPTIONS as opt}
+								<option value={opt.value}>{opt.label.split(' ')[0]}</option>
+							{/each}
+						</select>
+					</span>
+
+					<button
+						type="button"
+						onclick={() => addManualOverride({ tightMode: 'clear' })}
+						title="Clear / prevent tight streak flagging across interval"
+						class="rounded-xs border border-sky-300 bg-sky-50/70 px-2 py-1 text-[10.5px] font-medium text-sky-800 hover:bg-sky-100"
+					>
+						+ Clear Tight
+					</button>
+
 					<button
 						type="button"
 						onclick={() => addManualOverride({ coalMode: 'keep', badholeMode: 'flag' })}
@@ -3232,7 +3660,7 @@
 
 					<button
 						type="button"
-						onclick={() => addManualOverride()}
+						onclick={() => addManualOverride({ coalMode: 'flag' })}
 						title="Add a new custom depth interval override"
 						class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1 text-[10.5px] font-medium text-[var(--text-primary)] hover:border-[var(--border-focus)]"
 					>
@@ -3349,10 +3777,13 @@
 										↑ Depth ({depthDisplay.unit})
 									</th>
 									<th class="px-1 py-1 font-semibold whitespace-nowrap"
-										>Coal Action</th
+										>Coal</th
 									>
 									<th class="px-1 py-1 font-semibold whitespace-nowrap"
-										>Badhole Action</th
+										>Tight / Cement</th
+									>
+									<th class="px-1 py-1 font-semibold whitespace-nowrap"
+										>Badhole</th
 									>
 									<th
 										class="w-6 px-1 py-1 text-center font-semibold"
@@ -3490,9 +3921,29 @@
 													})}
 												class="rounded-2xs h-5.5 w-full border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[9.5px] font-semibold text-[var(--text-primary)]"
 											>
-												<option value="keep">Keep (Auto)</option>
-												<option value="flag">⬛ Flag Coal</option>
-												<option value="clear">⚪ Clear (Not Coal)</option>
+												<option value="keep">Keep</option>
+												<option value="flag">⬛ Coal</option>
+												<option value="clear">⚪ Clear</option>
+											</select>
+										</td>
+										<td class="px-1 py-1 align-top">
+											<select
+												value={tightOverrideSelectValue(ov)}
+												onchange={(e) =>
+													updateManualOverride(
+														ov.id,
+														parseTightOverrideSelect(e.currentTarget.value)
+													)}
+												class="rounded-2xs h-5.5 w-full border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[9.5px] font-semibold text-[var(--text-primary)]"
+											>
+												<option value="keep">Keep</option>
+												<option value="flag:CALCITE">💎 Calcite</option>
+												<option value="flag:DOLOMITE">💎 Dolomite</option>
+												<option value="flag:ANHYDRITE">💎 Anhydrite</option>
+												<option value="flag:ANKERITE">💎 Ankerite</option>
+												<option value="flag:SIDERITE">💎 Siderite</option>
+												<option value="flag:KEEP">💎 Tight (Keep)</option>
+												<option value="clear">⚪ Clear</option>
 											</select>
 										</td>
 										<td class="px-1 py-1 align-top">
@@ -3504,9 +3955,9 @@
 													})}
 												class="rounded-2xs h-5.5 w-full border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1 text-[9.5px] font-semibold text-[var(--text-primary)]"
 											>
-												<option value="keep">Keep (Auto)</option>
-												<option value="flag">🔴 Flag Badhole</option>
-												<option value="clear">🟢 Clear (Good Hole)</option>
+												<option value="keep">Keep</option>
+												<option value="flag">🔴 Badhole</option>
+												<option value="clear">🟢 Good</option>
 											</select>
 										</td>
 										<td class="px-1 py-1 text-center align-top">
@@ -3538,7 +3989,7 @@
 										<tr
 											class="border-b border-[var(--border-hairline)] bg-indigo-50/20"
 										>
-											<td colspan="6" class="px-2 py-1">
+											<td colspan="7" class="px-2 py-1">
 												<div class="flex items-center gap-1.5 text-[9.5px]">
 													<span
 														class="font-medium text-[var(--text-muted)]"
@@ -3908,28 +4359,6 @@
 				{:else}
 					Evaluates NPHI/RHOB normally without overriding washout intervals.
 				{/if}
-			</div>
-
-			<div class="mt-2 rounded-xs border border-slate-200 bg-slate-50/80 px-2 py-1.5 text-[10px]">
-				<label
-					class="flex cursor-pointer items-center justify-between gap-2 font-medium text-slate-800"
-					title="Treats solid kerogen (VKERO from TOC in shales with Vsh >= 0.40) as part of the rock matrix rather than pore space, preventing inflated PHIT/PHIE in organic-rich source rocks while leaving clean reservoir sands untouched"
-				>
-					<span class="flex items-center gap-1.5">
-						<input
-							type="checkbox"
-							bind:checked={workbench.lithoParams.applyKerogenCorrection}
-							onchange={() => executeLithoPoro(false)}
-							class="h-3.5 w-3.5 rounded-xs border-slate-400 text-slate-700"
-						/>
-						<span>Kerogen Matrix Correction (TOC → VKERO)</span>
-					</span>
-					<span class="rounded-2xs bg-slate-200 px-1 py-0.5 font-mono text-[8.5px] font-bold text-slate-700">
-						{(wellData.curves['TOC']?.length ?? 0) > 0 || (wellData.curves['VKERO']?.length ?? 0) > 0
-							? 'TOC Active'
-							: 'Auto'}
-					</span>
-				</label>
 			</div>
 		</ParameterSection>
 

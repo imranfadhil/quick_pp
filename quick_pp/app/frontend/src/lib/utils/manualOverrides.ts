@@ -181,3 +181,76 @@ export function formatIntervalThickness(
 	const formatted = deltaDisp >= 100 ? deltaDisp.toFixed(0) : deltaDisp.toFixed(1);
 	return `Δ ${formatted} ${unit}`;
 }
+
+export interface BrushedDepthInterval {
+	top: number;
+	bottom: number;
+	count: number;
+}
+
+/**
+ * Splits a (potentially discontinuous) set of brushed sample indices into separate
+ * contiguous depth intervals so crossplot lassos spanning multiple thin beds (e.g.,
+ * several calcite doggers) create surgical per-bed overrides instead of one giant
+ * `[min, max]` interval that would overwrite good reservoir in between.
+ *
+ * Samples separated by at most `maxGapSamples` unbrushed indices are bridged into
+ * the same interval.
+ */
+export function splitBrushedIndicesToIntervals(
+	brushedIndices: readonly number[],
+	depths: readonly (number | null | undefined)[],
+	maxGapSamples = 2
+): BrushedDepthInterval[] {
+	if (!brushedIndices.length || !depths.length) return [];
+
+	const validUnique = Array.from(
+		new Set(
+			brushedIndices.filter(
+				(idx) =>
+					Number.isInteger(idx) &&
+					idx >= 0 &&
+					idx < depths.length &&
+					typeof depths[idx] === 'number' &&
+					Number.isFinite(depths[idx] as number)
+			)
+		)
+	).sort((a, b) => a - b);
+
+	if (validUnique.length === 0) return [];
+
+	const gapLimit = Math.max(0, Math.floor(maxGapSamples));
+	const runs: number[][] = [];
+	let currentRun: number[] = [validUnique[0]];
+
+	for (let i = 1; i < validUnique.length; i++) {
+		const idx = validUnique[i];
+		const prev = validUnique[i - 1];
+		if (idx - prev <= gapLimit + 1) {
+			currentRun.push(idx);
+		} else {
+			runs.push(currentRun);
+			currentRun = [idx];
+		}
+	}
+	runs.push(currentRun);
+
+	const intervals: BrushedDepthInterval[] = [];
+	for (const run of runs) {
+		let minD = Infinity;
+		let maxD = -Infinity;
+		for (const idx of run) {
+			const d = depths[idx] as number;
+			if (d < minD) minD = d;
+			if (d > maxD) maxD = d;
+		}
+		if (Number.isFinite(minD) && Number.isFinite(maxD)) {
+			intervals.push({
+				top: Number(minD.toFixed(3)),
+				bottom: Number(maxD.toFixed(3)),
+				count: run.length
+			});
+		}
+	}
+	return intervals.sort((a, b) => a.top - b.top || b.bottom - a.bottom);
+}

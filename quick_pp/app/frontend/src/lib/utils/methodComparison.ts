@@ -193,6 +193,18 @@ export function comparisonRequest(kind: 'porosity' | 'permeability') {
 			coal_rt_min: lp.coalUseRtGuard ? (lp.coalRtMin ?? 5.0) : null,
 			coal_rt_contrast_min: lp.coalUseRtGuard ? (lp.coalRtContrastMin ?? 1.5) : 0.0,
 			coal_dtc_min: lp.coalDtcMin ?? 105,
+			enable_tight_flagging: lp.enableTightFlagging ?? false,
+			tight_mineral: lp.tightMineral ?? 'CALCITE',
+			tight_rhob_min: lp.tightRhobMin ?? 2.66,
+			tight_nphi_max: lp.tightNphiMax ?? 0.1,
+			tight_rhomaa_min: lp.tightRhomaaMin ?? 2.68,
+			tight_exclude_badhole: lp.tightExcludeBadhole ?? true,
+			tight_gr_max: lp.tightUseGrGuard ? (lp.tightGrMax ?? 75) : null,
+			tight_pef_min: lp.tightUsePefGuard ? (lp.tightPefMin ?? 2.6) : null,
+			tight_rt_min: lp.tightUseRtGuard ? (lp.tightRtMin ?? 5.0) : null,
+			tight_dtc_max: lp.tightUseDtcGuard ? (lp.tightDtcMax ?? 65) : null,
+			tight_bridge_gap: Math.round(lp.tightBridgeGap ?? 1),
+			tight_force_zero_phi: lp.tightForceZeroPhi ?? false,
 			badhole_treatment: lp.badholeTreatment,
 			badhole_rhob_method: lp.badholeRhobMethod,
 			badhole_rhob_include_nphi: lp.badholeRhobIncludeNphi,
@@ -237,7 +249,8 @@ export function comparisonKey(kind: 'porosity' | 'permeability') {
 								'BADHOLE',
 								'BAD_HOLE',
 								'BAD_HOLE_FLAG',
-								'COAL_FLAG'
+								'COAL_FLAG',
+								'TIGHT_FLAG'
 							].includes(name)
 					)
 				)

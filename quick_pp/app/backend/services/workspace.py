@@ -112,7 +112,9 @@ from quick_pp.lithology.sand_shale import SandShale
 from quick_pp.lithology.sand_silt_clay import SandSiltClay
 from quick_pp.lithology.thin_beds import ThinBeds
 from quick_pp.machine_learning.feature_engineering import (
+    _normalize_tight_mineral,
     coal_flagging_from_df,
+    tight_streak_flagging_from_df,
 )
 from quick_pp.permeability import (
     buckles_swirr,
@@ -2273,6 +2275,73 @@ def _coal_kwargs_from_req(req: Any) -> Dict[str, Any]:
     }
 
 
+_TIGHT_MINERAL_TO_COL: Dict[str, str] = {
+    "CALCITE": "VCALC",
+    "DOLOMITE": "VDOLO",
+    "ANHYDRITE": "VANHY",
+    "ANKERITE": "VANKE",
+    "SIDERITE": "VSIDE",
+}
+
+
+def _tight_kwargs_from_req(req: Any) -> Dict[str, Any]:
+    """Extract unified tight/cement-streak flagging kwargs from any workspace request object."""
+    fluid_pt = getattr(req, "fluid_point", None) or getattr(req, "water_point", None)
+    rho_fl = 1.0
+    if (
+        isinstance(fluid_pt, (list, tuple))
+        and len(fluid_pt) == 2
+        and fluid_pt[1] is not None
+    ):
+        try:
+            rho_fl = float(fluid_pt[1])
+        except (TypeError, ValueError):
+            rho_fl = 1.0
+    return {
+        "rhob_min": float(getattr(req, "tight_rhob_min", 2.66)),
+        "nphi_max": float(getattr(req, "tight_nphi_max", 0.10)),
+        "rhomaa_min": float(getattr(req, "tight_rhomaa_min", 2.68)),
+        "rho_fluid": rho_fl,
+        "gr_max": getattr(req, "tight_gr_max", 75.0),
+        "pef_min": getattr(req, "tight_pef_min", None),
+        "rt_min": getattr(req, "tight_rt_min", None),
+        "dtc_max": getattr(req, "tight_dtc_max", None),
+        "exclude_badhole": bool(getattr(req, "tight_exclude_badhole", True)),
+        "bridge_gap": int(getattr(req, "tight_bridge_gap", 1)),
+        "mineral_mode": _normalize_tight_mineral(
+            getattr(req, "tight_mineral", "CALCITE"), default="CALCITE"
+        ),
+    }
+
+
+def _resolve_baseline_tight_mask_with_diagnostics(
+    df: pd.DataFrame,
+    enable_tight_flagging: bool = False,
+    badhole_mask: Optional[pd.Series] = None,
+    coal_mask: Optional[pd.Series] = None,
+    pef_barite_mask: Optional[pd.Series] = None,
+    nphi_col: Optional[str] = None,
+    rhob_col: Optional[str] = None,
+    **tight_kwargs: Any,
+) -> Tuple[pd.Series, pd.Series, Optional[Dict[str, Any]]]:
+    """Resolve pristine baseline tight/cement-streak mask, per-row minerals, and QC diagnostics."""
+    if enable_tight_flagging:
+        return tight_streak_flagging_from_df(
+            df,
+            badhole_mask=badhole_mask,
+            coal_mask=coal_mask,
+            pef_barite_mask=pef_barite_mask,
+            nphi_col=nphi_col,
+            rhob_col=rhob_col,
+            **tight_kwargs,
+        )
+    return (
+        pd.Series(False, index=df.index, dtype=bool),
+        pd.Series("", index=df.index, dtype=object),
+        None,
+    )
+
+
 def _resolve_baseline_coal_mask_with_diagnostics(
     df: pd.DataFrame,
     enable_coal_flagging: bool = False,
@@ -2359,17 +2428,40 @@ def _resolve_baseline_coal_mask(
     return mask
 
 
-def _apply_coal_badhole_manual_overrides(
+def _apply_litho_manual_overrides(
     df: pd.DataFrame,
     coal_mask: pd.Series,
     badhole_mask: pd.Series,
+    tight_mask: Optional[pd.Series],
+    tight_minerals: Optional[pd.Series],
     manual_overrides: Optional[List[Dict[str, Any]]],
-) -> Tuple[pd.Series, pd.Series]:
-    """Apply interactive manual depth-interval overrides to coal and badhole boolean masks."""
+    default_tight_mineral: str = "CALCITE",
+) -> Tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
+    """Apply interactive manual depth-interval overrides to coal, badhole, and tight/cement masks.
+
+    Precedence: COAL > TIGHT > BADHOLE.
+    """
     coal_out = coal_mask.copy()
     bh_out = badhole_mask.copy()
+    tight_out = (
+        tight_mask.copy()
+        if tight_mask is not None
+        else pd.Series(False, index=df.index, dtype=bool)
+    )
+    min_out = (
+        tight_minerals.copy()
+        if tight_minerals is not None
+        else pd.Series("", index=df.index, dtype=object)
+    )
+    fallback_min = _normalize_tight_mineral(default_tight_mineral, default="CALCITE")
+    if fallback_min == "AUTO":
+        fallback_min = "CALCITE"
+
     if not manual_overrides or "DEPTH" not in df.columns:
-        return coal_out, bh_out
+        tight_out = tight_out & (~coal_out)
+        min_out.loc[~tight_out] = ""
+        return coal_out, bh_out, tight_out, min_out
+
     depth_series = pd.to_numeric(df["DEPTH"], errors="coerce")
     for ov in manual_overrides:
         if not isinstance(ov, dict) or ov.get("enabled") is False:
@@ -2391,12 +2483,18 @@ def _apply_coal_badhole_manual_overrides(
         bh_mode_ov = (
             str(ov.get("badholeMode") or ov.get("badhole_mode") or "").lower().strip()
         )
+        t_mode = str(ov.get("tightMode") or ov.get("tight_mode") or "").lower().strip()
+        t_min_raw = ov.get("tightMineral") or ov.get("tight_mineral")
         target = str(ov.get("target") or ov.get("flag_type") or "").upper().strip()
         action = str(ov.get("action") or "").lower().strip()
         if target in ("COAL", "BOTH"):
             c_mode = action or "flag"
         if target in ("BADHOLE", "BOTH"):
             bh_mode_ov = action or "flag"
+        if target in ("TIGHT", "CALCITE", "CEMENT"):
+            t_mode = action or "flag"
+            if target == "CALCITE" and not t_min_raw:
+                t_min_raw = "CALCITE"
 
         if c_mode in ("flag", "force_coal", "coal", "1", "true"):
             coal_out.loc[mask] = True
@@ -2413,6 +2511,37 @@ def _apply_coal_badhole_manual_overrides(
             "false",
         ):
             bh_out.loc[mask] = False
+
+        if t_mode in ("flag", "force_tight", "tight", "calcite", "cement", "1", "true"):
+            resolved_min = (
+                _normalize_tight_mineral(t_min_raw, default=fallback_min)
+                if t_min_raw
+                else fallback_min
+            )
+            if resolved_min == "AUTO":
+                resolved_min = fallback_min
+            tight_out.loc[mask] = True
+            min_out.loc[mask] = resolved_min
+        elif t_mode in ("clear", "clear_tight", "not_tight", "0", "false"):
+            tight_out.loc[mask] = False
+            min_out.loc[mask] = ""
+
+    # Enforce strict precedence: COAL > TIGHT
+    tight_out = tight_out & (~coal_out)
+    min_out.loc[~tight_out] = ""
+    return coal_out, bh_out, tight_out, min_out
+
+
+def _apply_coal_badhole_manual_overrides(
+    df: pd.DataFrame,
+    coal_mask: pd.Series,
+    badhole_mask: pd.Series,
+    manual_overrides: Optional[List[Dict[str, Any]]],
+) -> Tuple[pd.Series, pd.Series]:
+    """Apply interactive manual depth-interval overrides to coal and badhole boolean masks."""
+    coal_out, bh_out, _, _ = _apply_litho_manual_overrides(
+        df, coal_mask, badhole_mask, None, None, manual_overrides
+    )
     return coal_out, bh_out
 
 
@@ -3058,8 +3187,74 @@ def _resolve_constant_hi_hc(req: "WorkspaceHCCorrectionRequest") -> float:
     return float(estimate_hc_hydrogen_index(float(req.rho_hc), req.hc_fluid_type))
 
 
+class TightStreakParameters(BaseModel):
+    enable_tight_flagging: bool = Field(
+        False,
+        description="Auto-flag low-porosity, high-matrix-density tight/cement streaks (TIGHT_FLAG)",
+    )
+    tight_mineral: str = Field(
+        "CALCITE",
+        description="Default cement mineral for flagged tight streaks: CALCITE, DOLOMITE, ANHYDRITE, ANKERITE, SIDERITE, KEEP, or AUTO",
+    )
+    tight_rhob_min: float = Field(
+        2.66,
+        ge=2.2,
+        le=4.0,
+        description="Min bulk density RHOB (g/cc) for tight streaks",
+    )
+    tight_nphi_max: float = Field(
+        0.10,
+        ge=-0.05,
+        le=0.35,
+        description="Max neutron porosity NPHI (v/v) for tight streaks",
+    )
+    tight_rhomaa_min: float = Field(
+        2.68,
+        ge=2.4,
+        le=4.0,
+        description="Min apparent matrix density RHOMAA (g/cc) for tight streaks",
+    )
+    tight_exclude_badhole: bool = Field(
+        True, description="Exclude BADHOLE depths from auto tight streak flagging"
+    )
+    tight_gr_max: Optional[float] = Field(
+        75.0,
+        gt=0.0,
+        le=300.0,
+        description="Optional max Gamma Ray / CGR (gAPI) guard to avoid flagging dense shales",
+    )
+    tight_pef_min: Optional[float] = Field(
+        None,
+        ge=0.0,
+        le=20.0,
+        description="Optional min non-barite PEF (b/e) guard for tight/cement streaks",
+    )
+    tight_rt_min: Optional[float] = Field(
+        None,
+        ge=0.0,
+        le=1000.0,
+        description="Optional min deep RT (ohm-m) guard to prevent conductive pyrite false positives",
+    )
+    tight_dtc_max: Optional[float] = Field(
+        None,
+        gt=30.0,
+        le=150.0,
+        description="Optional max compressional slowness DTC (us/ft) guard for tight streaks",
+    )
+    tight_bridge_gap: int = Field(
+        1,
+        ge=0,
+        le=10,
+        description="Maximum interior sample gap to bridge between adjacent tight streak samples",
+    )
+    tight_force_zero_phi: bool = Field(
+        False,
+        description="Optionally force PHIT/PHIE/PHID = 0 in flagged tight streaks (default computes porosity naturally from updated RHOM)",
+    )
+
+
 class WorkspaceHCCorrectionRequest(
-    WorkspaceFilterBase, GammaParameters, QcWeightedInputsMixin
+    WorkspaceFilterBase, GammaParameters, TightStreakParameters, QcWeightedInputsMixin
 ):
     dry_sand_point: Tuple[float, float] = Field((-0.02, 2.65))
     dry_silt_point: Optional[Tuple[float, float]] = Field(None)
@@ -3554,7 +3749,7 @@ class WorkspaceBadholeRhobReconstructRequest(
 
 
 class WorkspaceLithologyRequest(
-    WorkspaceFilterBase, GammaParameters, QcWeightedInputsMixin
+    WorkspaceFilterBase, GammaParameters, TightStreakParameters, QcWeightedInputsMixin
 ):
     model: str = Field(
         "ssc",
@@ -3816,7 +4011,7 @@ class GrainDensityCorrelation(BaseModel):
 
 
 class WorkspacePorosityRequest(
-    WorkspaceFilterBase, GammaParameters, QcWeightedInputsMixin
+    WorkspaceFilterBase, GammaParameters, TightStreakParameters, QcWeightedInputsMixin
 ):
     method: Literal[
         "den",
@@ -6703,10 +6898,25 @@ def workspace_hc_correction(
         baseline_badhole = _resolve_baseline_badhole_mask(
             df, auto_detect_if_missing=(bh_mode != "none")
         )
-        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
-            df, baseline_coal, baseline_badhole, req.manual_overrides
+        baseline_tight, baseline_tight_min, _ = (
+            _resolve_baseline_tight_mask_with_diagnostics(
+                df,
+                enable_tight_flagging=bool(req.enable_tight_flagging),
+                badhole_mask=baseline_badhole,
+                coal_mask=baseline_coal,
+                **_tight_kwargs_from_req(req),
+            )
         )
-        exclude_mask = coal_mask | badhole_mask
+        coal_mask, badhole_mask, tight_mask, _ = _apply_litho_manual_overrides(
+            df,
+            baseline_coal,
+            baseline_badhole,
+            baseline_tight,
+            baseline_tight_min,
+            req.manual_overrides,
+            default_tight_mineral=req.tight_mineral,
+        )
+        exclude_mask = coal_mask | badhole_mask | tight_mask
         exclude_valid = exclude_mask.loc[valid_mask].to_numpy(dtype=bool)
         nphi_valid = nphi.loc[valid_mask].to_numpy(dtype=float)
         rhob_valid = rhob.loc[valid_mask].to_numpy(dtype=float)
@@ -9234,10 +9444,56 @@ def workspace_lithology(
         baseline_badhole = _resolve_baseline_badhole_mask(
             df, auto_detect_if_missing=(bh_mode != "none")
         )
-        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
-            df, baseline_coal, baseline_badhole, req.manual_overrides
+        pef_barite_tight = pd.Series(False, index=df.index, dtype=bool)
+        hs_tight = _load_well_hole_sections(project_id, well_name)
+        if hs_tight and "DEPTH" in df.columns:
+            d_t = pd.to_numeric(df["DEPTH"], errors="coerce")
+            for sec in hs_tight:
+                if sec.get("barite") is True:
+                    try:
+                        t_v = float(sec.get("top"))
+                        b_v = float(sec.get("bottom"))
+                        pef_barite_tight |= (d_t >= min(t_v, b_v)) & (
+                            d_t <= max(t_v, b_v)
+                        )
+                    except (TypeError, ValueError):
+                        continue
+        nphi_tight_col = _resolve_log_column(
+            df,
+            "NPHI",
+            use_hc_corrected=False,
+            use_enhanced=req.use_enhanced_logs,
         )
-        active_badhole = badhole_mask & (~coal_mask)
+        rhob_tight_col = _resolve_log_column(
+            df,
+            "RHOB",
+            use_hc_corrected=False,
+            use_enhanced=req.use_enhanced_logs,
+        )
+        baseline_tight, baseline_tight_min, tight_summary = (
+            _resolve_baseline_tight_mask_with_diagnostics(
+                df,
+                enable_tight_flagging=bool(req.enable_tight_flagging),
+                badhole_mask=baseline_badhole,
+                coal_mask=baseline_coal,
+                pef_barite_mask=pef_barite_tight,
+                nphi_col=nphi_tight_col,
+                rhob_col=rhob_tight_col,
+                **_tight_kwargs_from_req(req),
+            )
+        )
+        coal_mask, badhole_mask, tight_mask, tight_minerals = (
+            _apply_litho_manual_overrides(
+                df,
+                baseline_coal,
+                baseline_badhole,
+                baseline_tight,
+                baseline_tight_min,
+                req.manual_overrides,
+                default_tight_mineral=req.tight_mineral,
+            )
+        )
+        active_badhole = badhole_mask & (~coal_mask) & (~tight_mask)
 
         # Badhole RHOB (+ NPHI) reconstruction splices repaired logs on active_badhole BEFORE
         # lithology modeling, leaving good-hole (including HC-corrected) intervals untouched.
@@ -10186,6 +10442,99 @@ def workspace_lithology(
                 out_df["VCOAL"] = pd.Series(0.0, index=df.index, dtype=float)
                 out_df.loc[~valid_mask, "VCOAL"] = np.nan
 
+        tight_flag_s = pd.Series(np.nan, index=df.index, dtype=float)
+        tight_flag_s.loc[valid_mask] = np.where(
+            (tight_mask & (~coal_mask)).loc[valid_mask], 1.0, 0.0
+        )
+        out_df["TIGHT_FLAG"] = tight_flag_s
+        if "TIGHT_FLAG" not in save_cols:
+            save_cols.append("TIGHT_FLAG")
+
+        tight_base_s = pd.Series(np.nan, index=df.index, dtype=float)
+        tight_base_s.loc[valid_mask] = np.where(
+            baseline_tight.loc[valid_mask], 1.0, 0.0
+        )
+        out_df["TIGHT_FLAG_BASE"] = tight_base_s
+        if "TIGHT_FLAG_BASE" not in save_cols:
+            save_cols.append("TIGHT_FLAG_BASE")
+
+        active_tight = valid_mask & tight_mask & (~coal_mask)
+        if active_tight.any():
+            for m_key, m_col in _TIGHT_MINERAL_TO_COL.items():
+                sub_mask = active_tight & (tight_minerals == m_key)
+                if not sub_mask.any():
+                    continue
+                if m_col not in out_df.columns:
+                    col_s = pd.Series(np.nan, index=df.index, dtype=float)
+                    col_s.loc[valid_mask] = 0.0
+                    out_df[m_col] = col_s
+                if m_col not in save_cols:
+                    save_cols.append(m_col)
+                vcl_sub = (
+                    pd.to_numeric(out_df.loc[sub_mask, "VCLAY"], errors="coerce")
+                    .fillna(0.0)
+                    .clip(0.0, 1.0)
+                    if "VCLAY" in out_df.columns
+                    else pd.Series(0.0, index=df.index[sub_mask], dtype=float)
+                )
+                # In N-D clastic models, calcite/dolomite matrix shift inflates apparent N-D VCLAY;
+                # anchor with min(VCLAY, VSH_GR) when GR/CGR Vsh is available so real shale is
+                # preserved while clean carbonate doggers are not misread as 50% clay.
+                if (
+                    model in ("ssc", "sand_shale", "vsh_nd")
+                    and "VSH_GR" in out_df.columns
+                ):
+                    vsh_gr_sub = pd.to_numeric(
+                        out_df.loc[sub_mask, "VSH_GR"], errors="coerce"
+                    ).clip(0.0, 1.0)
+                    has_gr_v = vsh_gr_sub.notna()
+                    if has_gr_v.any():
+                        vcl_sub = vcl_sub.where(
+                            ~has_gr_v, np.minimum(vcl_sub, vsh_gr_sub)
+                        )
+                        out_df.loc[sub_mask, "VCLAY"] = vcl_sub
+                for other_col in ALL_LITHOLOGY_VOL_COLS:
+                    if other_col in ("VCLAY", m_col, "VSHALE"):
+                        continue
+                    if other_col in out_df.columns:
+                        out_df.loc[sub_mask, other_col] = 0.0
+                out_df.loc[sub_mask, m_col] = (1.0 - vcl_sub).clip(0.0, 1.0)
+
+        # Refresh post-override tight diagnostics summary
+        final_tight_cnt = int(active_tight.sum())
+        if tight_summary is not None or final_tight_cnt > 0:
+            post_min_counts: Dict[str, int] = {}
+            if final_tight_cnt > 0:
+                t_vals = tight_minerals.loc[active_tight].astype(str)
+                for mk, cnt in t_vals.value_counts().items():
+                    if mk:
+                        post_min_counts[str(mk)] = int(cnt)
+            if tight_summary is None:
+                tight_summary = {
+                    "candidates": 0,
+                    "rejected_badhole": 0,
+                    "rejected_gr": 0,
+                    "rejected_pef": 0,
+                    "rejected_rt": 0,
+                    "rejected_dtc": 0,
+                    "base_count": int((valid_mask & baseline_tight).sum()),
+                    "final_count": final_tight_cnt,
+                    "mineral_counts": post_min_counts,
+                    "guards_active": {
+                        "badhole": False,
+                        "gr": False,
+                        "pef": False,
+                        "rt": False,
+                        "dtc": False,
+                    },
+                }
+            else:
+                tight_summary = {
+                    **tight_summary,
+                    "final_count": final_tight_cnt,
+                    "mineral_counts": post_min_counts,
+                }
+
         out_df["BADHOLE"] = np.where(badhole_mask, 1.0, 0.0)
         if "BADHOLE" not in save_cols:
             save_cols.append("BADHOLE")
@@ -10667,6 +11016,7 @@ def workspace_lithology(
             "badhole_nphi_summary": badhole_nphi_summary,
             "badhole_nd_summary": badhole_nd_summary,
             "coal_summary": coal_summary,
+            "tight_summary": tight_summary,
             **dataframe_to_columnar(out_df),
         }
     except ValueError as e:
@@ -11070,10 +11420,41 @@ def workspace_porosity(
         baseline_badhole = _resolve_baseline_badhole_mask(
             df, auto_detect_if_missing=(bh_mode != "none")
         )
-        coal_mask, badhole_mask = _apply_coal_badhole_manual_overrides(
-            df, baseline_coal, baseline_badhole, req.manual_overrides
+        nphi_t_col = _resolve_log_column(
+            df,
+            "NPHI",
+            use_hc_corrected=False,
+            use_enhanced=req.use_enhanced_logs,
         )
-        active_badhole = badhole_mask & (~coal_mask)
+        rhob_t_col = _resolve_log_column(
+            df,
+            "RHOB",
+            use_hc_corrected=False,
+            use_enhanced=req.use_enhanced_logs,
+        )
+        baseline_tight, baseline_tight_min, _ = (
+            _resolve_baseline_tight_mask_with_diagnostics(
+                df,
+                enable_tight_flagging=bool(req.enable_tight_flagging),
+                badhole_mask=baseline_badhole,
+                coal_mask=baseline_coal,
+                nphi_col=nphi_t_col,
+                rhob_col=rhob_t_col,
+                **_tight_kwargs_from_req(req),
+            )
+        )
+        coal_mask, badhole_mask, tight_mask, tight_minerals = (
+            _apply_litho_manual_overrides(
+                df,
+                baseline_coal,
+                baseline_badhole,
+                baseline_tight,
+                baseline_tight_min,
+                req.manual_overrides,
+                default_tight_mineral=req.tight_mineral,
+            )
+        )
+        active_badhole = badhole_mask & (~coal_mask) & (~tight_mask)
 
         badhole_rhob_summary: Optional[Dict[str, Any]] = None
         badhole_nphi_summary: Optional[Dict[str, Any]] = None
@@ -11151,11 +11532,38 @@ def workspace_porosity(
         rhob_v = rhob_s.to_numpy(dtype=float)
 
         if lith_model == "ssc":
-            candidate_min_cols = ("VSAND", "VSILT", "VCLAY", "VCOAL")
+            candidate_min_cols = (
+                "VSAND",
+                "VSILT",
+                "VCLAY",
+                "VCOAL",
+                "VCALC",
+                "VDOLO",
+                "VANHY",
+                "VANKE",
+                "VSIDE",
+            )
         elif lith_model == "carbonate":
-            candidate_min_cols = ("VCALC", "VDOLO", "VCLAY", "VCOAL")
+            candidate_min_cols = (
+                "VCALC",
+                "VDOLO",
+                "VCLAY",
+                "VCOAL",
+                "VANHY",
+                "VANKE",
+                "VSIDE",
+            )
         elif lith_model in ("vsh_gr", "sand_shale", "vsh_nd"):
-            candidate_min_cols = ("VSAND", "VCLAY", "VCOAL")
+            candidate_min_cols = (
+                "VSAND",
+                "VCLAY",
+                "VCOAL",
+                "VCALC",
+                "VDOLO",
+                "VANHY",
+                "VANKE",
+                "VSIDE",
+            )
         else:
             candidate_min_cols = tuple(
                 c for c in ALL_LITHOLOGY_VOL_COLS if c != "VSHALE"
@@ -11291,16 +11699,27 @@ def workspace_porosity(
                 else float(Config.CARB_NEU_DEN_ENDPOINTS["DRY_CLAY_POINT"][1])
             )
             rho_coal_u = float(Config.MINERALS_LOG_VALUE["COAL"]["RHOB"])
+            rho_anhy_u = float(Config.MINERALS_LOG_VALUE["ANHYDRITE"]["RHOB"])
+            rho_anke_u = float(Config.MINERALS_LOG_VALUE["ANKERITE"]["RHOB"])
+            rho_side_u = float(Config.MINERALS_LOG_VALUE["SIDERITE"]["RHOB"])
             vcalc_n = norm_kwargs.get("vcalc", np.zeros(n_valid, dtype=float))
             vdolo_n = norm_kwargs.get("vdolo", np.zeros(n_valid, dtype=float))
             vclay_n = norm_kwargs.get("vclay", np.zeros(n_valid, dtype=float))
             vcoal_n = norm_kwargs.get("vcoal", np.zeros(n_valid, dtype=float))
-            carb_sum = vcalc_n + vdolo_n + vclay_n + vcoal_n
+            vanhy_n = norm_kwargs.get("vanhy", np.zeros(n_valid, dtype=float))
+            vanke_n = norm_kwargs.get("vanke", np.zeros(n_valid, dtype=float))
+            vside_n = norm_kwargs.get("vside", np.zeros(n_valid, dtype=float))
+            carb_sum = (
+                vcalc_n + vdolo_n + vclay_n + vcoal_n + vanhy_n + vanke_n + vside_n
+            )
             rho_ma_carb = (
                 vcalc_n * rho_calc_u
                 + vdolo_n * rho_dolo_u
                 + vclay_n * rho_clay_u
                 + vcoal_n * rho_coal_u
+                + vanhy_n * rho_anhy_u
+                + vanke_n * rho_anke_u
+                + vside_n * rho_side_u
             )
             fallback_rho = (
                 rho_dolo_u
@@ -11692,6 +12111,18 @@ def workspace_porosity(
                     )
                     * ker_rock_scale
                 )
+                # On cement-assigned tight streaks, honour the cement matrix density via phid_v
+                tight_cem_valid = (
+                    (
+                        tight_mask
+                        & (~coal_mask)
+                        & tight_minerals.isin(_TIGHT_MINERAL_TO_COL)
+                    )
+                    .loc[valid_mask]
+                    .to_numpy(dtype=bool)
+                )
+                if np.any(tight_cem_valid):
+                    phit_v = np.where(tight_cem_valid, phid_v, phit_v)
         elif req.method.startswith("avg_"):
             avg_rho_fl = (
                 np.where(
@@ -11926,6 +12357,12 @@ def workspace_porosity(
             phit_s.loc[active_coal] = 0.0
             phie_s.loc[active_coal] = 0.0
             phid_s.loc[active_coal] = 0.0
+
+        active_tight = valid_mask & tight_mask & (~coal_mask)
+        if bool(getattr(req, "tight_force_zero_phi", False)) and active_tight.any():
+            phit_s.loc[active_tight] = 0.0
+            phie_s.loc[active_tight] = 0.0
+            phid_s.loc[active_tight] = 0.0
 
         if bh_mode not in ("none", "reconstruct") and active_badhole.any():
             if bh_mode in ("vsh_gr", "gr"):
@@ -16068,17 +16505,25 @@ def workspace_reservoir_summary(
         )
         fluid_type_s = df[fluid_type_col] if fluid_type_col else None
 
-        # Exclude coal seams (COAL_FLAG >= 0.5 or VCOAL >= 0.5) from rock/reservoir/pay flags
-        # and ensure stale porosity/saturation values in coal never leak into ressum or blocking.
+        # Exclude coal seams (COAL_FLAG >= 0.5 or VCOAL >= 0.5) and tight streaks
+        # (TIGHT_FLAG >= 0.5) from rock/reservoir/pay flags. Only coal zeros PHIT/SWT;
+        # tight streaks keep their natural low PHIT and computed SWT.
         coal_mask_s = pd.Series(False, index=df.index, dtype=bool)
         for c_cand in ("COAL_FLAG", "VCOAL"):
             if c_cand in df.columns:
                 c_vals = pd.to_numeric(df[c_cand], errors="coerce").fillna(0.0)
                 coal_mask_s |= c_vals >= 0.5
+        tight_mask_s = pd.Series(False, index=df.index, dtype=bool)
+        if "TIGHT_FLAG" in df.columns:
+            tight_mask_s |= (
+                pd.to_numeric(df["TIGHT_FLAG"], errors="coerce").fillna(0.0) >= 0.5
+            )
         has_coal_rows = bool(coal_mask_s.any())
         if has_coal_rows:
             phit = phit.where(~coal_mask_s, 0.0)
             swt = swt.where(~coal_mask_s, 1.0)
+        non_res_flag_mask_s = coal_mask_s | tight_mask_s
+        has_non_res_flag_rows = bool(non_res_flag_mask_s.any())
 
         ressum_df = calc_reservoir_summary(
             depth=depth,
@@ -16091,7 +16536,7 @@ def workspace_reservoir_summary(
             fluid_type=fluid_type_s,
             omega=req.omega,
             tvd=tvd_series,
-            coal_mask=coal_mask_s if has_coal_rows else None,
+            coal_mask=non_res_flag_mask_s if has_non_res_flag_rows else None,
         )
         ressum_df = ressum_df.dropna(how="all").reset_index(drop=True)
         _, res_flag, pay_flag = flag_interval(
@@ -16101,7 +16546,7 @@ def workspace_reservoir_summary(
             cutoffs=lib_cutoffs,
             fluid_type=fluid_type_s,
             perm=perm,
-            coal_mask=coal_mask_s if has_coal_rows else None,
+            coal_mask=non_res_flag_mask_s if has_non_res_flag_rows else None,
         )
         flags_df = pd.DataFrame(
             {
@@ -16678,7 +17123,7 @@ def _compute_well_non_res_mask(
                 perm_s = perm_s.combine_first(ks)
 
     coal_mask = pd.Series(False, index=w_df.index, dtype=bool)
-    for ccol in ("COAL_FLAG", "VCOAL", "SOURCE_ROCK_FLAG"):
+    for ccol in ("COAL_FLAG", "VCOAL", "TIGHT_FLAG", "SOURCE_ROCK_FLAG"):
         if ccol in w_df.columns:
             cs = pd.to_numeric(w_df[ccol], errors="coerce").fillna(0.0)
             coal_mask |= cs >= 0.5
@@ -17199,7 +17644,7 @@ def _execute_workspace_rock_typing(
                 w_foc_arr = w_copy["_FOCUSED_MASK"].to_numpy(dtype=bool)
                 w_nr_arr = w_copy["_NON_RES_MASK"].to_numpy(dtype=bool)
                 w_coal_s = pd.Series(False, index=w_copy.index, dtype=bool)
-                for ccol_w in ("COAL_FLAG", "VCOAL"):
+                for ccol_w in ("COAL_FLAG", "VCOAL", "TIGHT_FLAG"):
                     if ccol_w in w_copy.columns:
                         w_coal_s |= (
                             pd.to_numeric(w_copy[ccol_w], errors="coerce").fillna(0.0)
@@ -18090,7 +18535,7 @@ def _execute_workspace_rock_typing_explain(
         vsh_c, _ = _resolve_vsh_series(w_copy, core_idx, vsh_curve=req.vsh_curve)
 
         coal_c = pd.Series(0, index=core_idx, dtype=int)
-        for ccol in ("COAL_FLAG", "VCOAL"):
+        for ccol in ("COAL_FLAG", "VCOAL", "TIGHT_FLAG"):
             if ccol in w_copy.columns:
                 cs = pd.to_numeric(w_copy.loc[core_idx, ccol], errors="coerce").fillna(
                     0.0

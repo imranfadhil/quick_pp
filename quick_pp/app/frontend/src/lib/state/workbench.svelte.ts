@@ -274,6 +274,22 @@ export interface LithoEndpointParams {
 	coalRtMin: number;
 	coalRtContrastMin: number;
 	coalDtcMin: number;
+	enableTightFlagging: boolean;
+	tightMineral: TightCementMineral;
+	tightRhobMin: number;
+	tightNphiMax: number;
+	tightRhomaaMin: number;
+	tightExcludeBadhole: boolean;
+	tightUseGrGuard: boolean;
+	tightGrMax: number;
+	tightUsePefGuard: boolean;
+	tightPefMin: number;
+	tightUseRtGuard: boolean;
+	tightRtMin: number;
+	tightUseDtcGuard: boolean;
+	tightDtcMax: number;
+	tightBridgeGap: number;
+	tightForceZeroPhi: boolean;
 	badholeTreatment: BadholeTreatmentMode;
 	badholeRhobMethod: BadholeRhobReconstructMethod;
 	badholeRhobIncludeNphi: boolean;
@@ -303,16 +319,38 @@ export interface LithoEndpointParams {
 	manualOverrides?: LithoOverride[];
 }
 
+export type TightCementMineral =
+	| 'CALCITE'
+	| 'DOLOMITE'
+	| 'ANHYDRITE'
+	| 'ANKERITE'
+	| 'SIDERITE'
+	| 'KEEP'
+	| 'AUTO';
+
+export type ManualTightMineral = Exclude<TightCementMineral, 'AUTO'>;
+
 export interface LithoOverride {
 	id: string;
 	top: number;
 	bottom: number;
 	coalMode?: 'keep' | 'flag' | 'clear';
 	badholeMode?: 'keep' | 'flag' | 'clear';
-	target?: 'COAL' | 'BADHOLE' | 'BOTH';
+	tightMode?: 'keep' | 'flag' | 'clear';
+	tightMineral?: ManualTightMineral;
+	target?: 'COAL' | 'BADHOLE' | 'BOTH' | 'TIGHT' | 'CALCITE' | 'CEMENT';
 	action?: 'flag' | 'clear';
 	enabled?: boolean;
 	comment?: string;
+}
+
+export interface LithoQuickFlagRequest {
+	nonce: number;
+	coalMode?: 'keep' | 'flag' | 'clear';
+	badholeMode?: 'keep' | 'flag' | 'clear';
+	tightMode?: 'keep' | 'flag' | 'clear';
+	tightMineral?: ManualTightMineral;
+	clearSelectionAfter?: boolean;
 }
 
 export interface ThomasStieberParams {
@@ -1472,6 +1510,22 @@ class WorkbenchState {
 		coalRtMin: 5.0,
 		coalRtContrastMin: 1.5,
 		coalDtcMin: 105,
+		enableTightFlagging: false,
+		tightMineral: 'CALCITE',
+		tightRhobMin: 2.66,
+		tightNphiMax: 0.1,
+		tightRhomaaMin: 2.68,
+		tightExcludeBadhole: true,
+		tightUseGrGuard: true,
+		tightGrMax: 75,
+		tightUsePefGuard: false,
+		tightPefMin: 2.6,
+		tightUseRtGuard: false,
+		tightRtMin: 5.0,
+		tightUseDtcGuard: false,
+		tightDtcMax: 65,
+		tightBridgeGap: 1,
+		tightForceZeroPhi: false,
 		badholeTreatment: 'reconstruct',
 		badholeRhobMethod: 'auto',
 		badholeRhobIncludeNphi: false,
@@ -2299,6 +2353,18 @@ class WorkbenchState {
 
 	/** Per-well cache of lithology & porosity manual overrides so they are strictly well-specific and isolated. */
 	wellLithoManualOverrides = $state<Record<string, LithoOverride[]>>({});
+	pendingLithoQuickFlag = $state<LithoQuickFlagRequest | null>(null);
+
+	requestLithoQuickFlag(req: Omit<LithoQuickFlagRequest, 'nonce'>) {
+		this.pendingLithoQuickFlag = {
+			...req,
+			nonce: Date.now() + Math.random()
+		};
+	}
+
+	clearPendingLithoQuickFlag() {
+		this.pendingLithoQuickFlag = null;
+	}
 
 	getWellLithoManualOverrides(wellName?: string | null): LithoOverride[] {
 		if (!wellName) return [];

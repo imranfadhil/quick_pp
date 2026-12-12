@@ -56,8 +56,10 @@
 	import {
 		BADHOLE_MARKER,
 		COAL_MARKER,
+		TIGHT_MARKER,
 		buildBadholeFlagTrace,
 		buildCoalFlagTrace,
+		buildTightFlagTrace,
 		classifySampleFlag,
 		isFlaggedTraceName,
 		resolveSampleFlags
@@ -2110,6 +2112,9 @@
 			const coalXs: number[] = [];
 			const coalYs: number[] = [];
 			const coalIdx: number[] = [];
+			const tightXs: number[] = [];
+			const tightYs: number[] = [];
+			const tightIdx: number[] = [];
 			const badholeXs: number[] = [];
 			const badholeYs: number[] = [];
 			const badholeIdx: number[] = [];
@@ -2125,6 +2130,10 @@
 						coalXs.push(x);
 						coalYs.push(y);
 						coalIdx.push(idx);
+					} else if (flag === 'tight') {
+						tightXs.push(x);
+						tightYs.push(y);
+						tightIdx.push(idx);
 					} else if (flag === 'badhole') {
 						badholeXs.push(x);
 						badholeYs.push(y);
@@ -2168,6 +2177,17 @@
 						y: coalYs,
 						customdata: coalIdx,
 						hovertemplate: 'COAL<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
+					})
+				);
+			}
+
+			if (tightXs.length > 0) {
+				traces.push(
+					buildTightFlagTrace({
+						x: tightXs,
+						y: tightYs,
+						customdata: tightIdx,
+						hovertemplate: 'TIGHT / CEMENT<br>NPHI: %{x:.3f}<br>RHOB: %{y:.3f}<extra></extra>'
 					})
 				);
 			}
@@ -2484,6 +2504,9 @@
 			const coalXs: number[] = [];
 			const coalYs: number[] = [];
 			const coalIdx: number[] = [];
+			const tightXs: number[] = [];
+			const tightYs: number[] = [];
+			const tightIdx: number[] = [];
 			const badholeXs: number[] = [];
 			const badholeYs: number[] = [];
 			const badholeIdx: number[] = [];
@@ -2506,6 +2529,10 @@
 					bariteXs.push(x);
 					bariteYs.push(rhob);
 					bariteIdx.push(idx);
+				} else if (flag === 'tight') {
+					tightXs.push(x);
+					tightYs.push(rhob);
+					tightIdx.push(idx);
 				} else if (flag === 'badhole') {
 					badholeXs.push(x);
 					badholeYs.push(rhob);
@@ -2545,6 +2572,18 @@
 						y: coalYs,
 						customdata: coalIdx,
 						hovertemplate: `COAL<br>${useU ? 'U' : 'PEF'}=%{x:.2f}, RHOB=%{y:.3f} g/cc<extra></extra>`
+					})
+				);
+			}
+
+			if (tightXs.length > 0) {
+				traces.push(
+					buildTightFlagTrace({
+						type: 'scattergl',
+						x: tightXs,
+						y: tightYs,
+						customdata: tightIdx,
+						hovertemplate: `TIGHT / CEMENT<br>${useU ? 'U' : 'PEF'}=%{x:.2f}, RHOB=%{y:.3f} g/cc<extra></extra>`
 					})
 				);
 			}
@@ -7822,6 +7861,9 @@
 			const coalXs: number[] = [];
 			const coalYs: number[] = [];
 			const coalIdx: number[] = [];
+			const tightXs: number[] = [];
+			const tightYs: number[] = [];
+			const tightIdx: number[] = [];
 			const badholeXs: number[] = [];
 			const badholeYs: number[] = [];
 			const badholeIdx: number[] = [];
@@ -7851,6 +7893,10 @@
 					coalXs.push(n);
 					coalYs.push(m);
 					coalIdx.push(idx);
+				} else if (flag === 'tight') {
+					tightXs.push(n);
+					tightYs.push(m);
+					tightIdx.push(idx);
 				} else if (flag === 'badhole') {
 					badholeXs.push(n);
 					badholeYs.push(m);
@@ -7893,6 +7939,17 @@
 						y: coalYs,
 						customdata: coalIdx,
 						hovertemplate: 'COAL<br>N: %{x:.3f}<br>M: %{y:.3f}<extra></extra>'
+					})
+				);
+			}
+
+			if (tightXs.length > 0) {
+				traces.push(
+					buildTightFlagTrace({
+						x: tightXs,
+						y: tightYs,
+						customdata: tightIdx,
+						hovertemplate: 'TIGHT / CEMENT<br>N: %{x:.3f}<br>M: %{y:.3f}<extra></extra>'
 					})
 				);
 			}
@@ -10230,7 +10287,13 @@
 			const sampleFlags = resolveSampleFlags(wellData.curves, workbench.lithoParams);
 			const coreFlagSuffix = (logIndex: number) => {
 				const f = classifySampleFlag(sampleFlags, logIndex);
-				return f === 'badhole' ? ' · ⚠ BADHOLE log depth' : f === 'coal' ? ' · COAL log depth' : '';
+				return f === 'badhole'
+					? ' · ⚠ BADHOLE log depth'
+					: f === 'coal'
+						? ' · COAL log depth'
+						: f === 'tight'
+							? ' · TIGHT / CEMENT log depth'
+							: '';
 			};
 			let coreBhLegendShown = false;
 			let coreCoalLegendShown = false;
@@ -12627,10 +12690,14 @@
 			void wellData.curves['COAL_FLAG'];
 			void wellData.curves['COAL_FLAG_BASE'];
 			void wellData.curves['VCOAL'];
+			void wellData.curves['TIGHT_FLAG'];
+			void wellData.curves['TIGHT_FLAG_BASE'];
 			void wellData.curves['BADHOLE'];
 			void wellData.curves['BAD_HOLE'];
 			void wellData.curves['BAD_HOLE_FLAG'];
 			void workbench.lithoParams.enableCoalFlagging;
+			void workbench.lithoParams.enableTightFlagging;
+			void workbench.lithoParams.tightMineral;
 			void workbench.lithoParams.bypassManualOverrides;
 			void workbench.lithoParams.manualOverrides;
 		};
@@ -12711,6 +12778,8 @@
 			void wellData.curves['COAL_FLAG'];
 			void wellData.curves['COAL_FLAG_BASE'];
 			void wellData.curves['VCOAL'];
+			void wellData.curves['TIGHT_FLAG'];
+			void wellData.curves['TIGHT_FLAG_BASE'];
 			void wellData.curves['BADHOLE'];
 			void wellData.curves['BAD_HOLE'];
 			void wellData.curves['BAD_HOLE_FLAG'];
@@ -12754,6 +12823,8 @@
 			void workbench.lithoParams.fluidRhob;
 			void workbench.lithoParams.siltLineAngle;
 			void workbench.lithoParams.enableCoalFlagging;
+			void workbench.lithoParams.enableTightFlagging;
+			void workbench.lithoParams.tightMineral;
 			void workbench.lithoParams.bypassManualOverrides;
 			void workbench.lithoParams.manualOverrides;
 			void workbench.lithoParams.coalRhobMax;
@@ -16523,6 +16594,63 @@
 			{/if}
 			<div class="flex items-center gap-2">
 				{#if workbench.scope === 'single-well'}
+					{#if workbench.singleWellStep === 'litho-poro'}
+						<select
+							value=""
+							title="Split lassoed points into contiguous depth intervals and apply a manual lithology flag override"
+							onchange={(e) => {
+								const v = e.currentTarget.value;
+								e.currentTarget.value = '';
+								if (!v) return;
+								if (v.startsWith('tight:')) {
+									workbench.requestLithoQuickFlag({
+										tightMode: 'flag',
+										tightMineral: v.slice(6) as any,
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-tight') {
+									workbench.requestLithoQuickFlag({
+										tightMode: 'clear',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'coal') {
+									workbench.requestLithoQuickFlag({
+										coalMode: 'flag',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-coal') {
+									workbench.requestLithoQuickFlag({
+										coalMode: 'clear',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'badhole') {
+									workbench.requestLithoQuickFlag({
+										badholeMode: 'flag',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-badhole') {
+									workbench.requestLithoQuickFlag({
+										badholeMode: 'clear',
+										clearSelectionAfter: true
+									});
+								}
+							}}
+							class="h-5 rounded-xs border border-sky-300 bg-white px-1.5 text-[10px] font-semibold text-sky-900 hover:border-sky-500"
+						>
+							<option value="" disabled>Flag selection ▾</option>
+							<option value="tight:CALCITE">💎 Tight: Calcite (VCALC)</option>
+							<option value="tight:DOLOMITE">💎 Tight: Dolomite (VDOLO)</option>
+							<option value="tight:ANHYDRITE">💎 Tight: Anhydrite (VANHY)</option>
+							<option value="tight:ANKERITE">💎 Tight: Ankerite (VANKE)</option>
+							<option value="tight:SIDERITE">💎 Tight: Siderite (VSIDE)</option>
+							<option value="tight:KEEP">💎 Tight (Keep Litho)</option>
+							<option value="coal">⬛ Coal (VCOAL)</option>
+							<option value="badhole">🔴 Badhole</option>
+							<option value="clear-tight">⚪ Clear Tight</option>
+							<option value="clear-coal">⚪ Clear Coal</option>
+							<option value="clear-badhole">🟢 Clear Badhole</option>
+						</select>
+					{/if}
 					<label
 						class="flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[10px] font-medium {workbench.useBrushedCalculationFilter
 							? 'border-amber-300 bg-amber-100 text-amber-900'

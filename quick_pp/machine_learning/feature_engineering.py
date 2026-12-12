@@ -786,6 +786,439 @@ def tight_streak_flagging(
     return (trend_condition & threshold_condition).astype(float)
 
 
+TIGHT_CEMENT_MINERALS = (
+    "CALCITE",
+    "DOLOMITE",
+    "ANHYDRITE",
+    "ANKERITE",
+    "SIDERITE",
+    "KEEP",
+    "AUTO",
+)
+
+
+def _normalize_tight_mineral(mineral: Optional[str], default: str = "CALCITE") -> str:
+    """Normalize tight-streak cement mineral selector into canonical uppercase token."""
+    raw = str(mineral or "").strip().upper()
+    aliases = {
+        "CALC": "CALCITE",
+        "VCALC": "CALCITE",
+        "LIMESTONE": "CALCITE",
+        "DOLO": "DOLOMITE",
+        "VDOLO": "DOLOMITE",
+        "DOLOSTONE": "DOLOMITE",
+        "ANHY": "ANHYDRITE",
+        "VANHY": "ANHYDRITE",
+        "ANKE": "ANKERITE",
+        "VANKE": "ANKERITE",
+        "SIDE": "SIDERITE",
+        "VSIDE": "SIDERITE",
+        "NONE": "KEEP",
+        "TIGHT": "KEEP",
+        "TIGHT_ONLY": "KEEP",
+        "KEEP_LITHO": "KEEP",
+        "QUARTZ": "KEEP",
+    }
+    raw = aliases.get(raw, raw)
+    if raw in TIGHT_CEMENT_MINERALS:
+        return raw
+    return default if default in TIGHT_CEMENT_MINERALS else "CALCITE"
+
+
+def evaluate_tight_streak_flagging(
+    nphi,
+    rhob,
+    rhob_min: float = 2.66,
+    nphi_max: float = 0.10,
+    rhomaa_min: float = 2.68,
+    rho_fluid: float = 1.0,
+    gr=None,
+    gr_max: Optional[float] = 75.0,
+    pef=None,
+    pef_min: Optional[float] = None,
+    pef_barite_mask=None,
+    rt=None,
+    rt_min: Optional[float] = None,
+    dtc=None,
+    dtc_max: Optional[float] = None,
+    badhole_mask=None,
+    coal_mask=None,
+    exclude_badhole: bool = True,
+    bridge_gap: int = 1,
+    mineral_mode: str = "CALCITE",
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+    """Physics-based multi-log tight / cement streak detector with QC diagnostics.
+
+    Identifies low-porosity, high-matrix-density tight streaks (calcite doggers,
+    dolomite/ankerite/anhydrite/siderite cement, or tight quartz beds) while guarding
+    against badhole washouts, high-GR dense shales, barite-corrupted PEF, and
+    conductive pyrite spikes.
+
+    Returns:
+        Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
+            - Boolean mask of flagged tight streak samples.
+            - Array of resolved mineral labels per sample ('' where unflagged, else
+              one of 'CALCITE', 'DOLOMITE', 'ANHYDRITE', 'ANKERITE', 'SIDERITE', 'KEEP').
+            - Diagnostic summary dict with candidate/rejection/mineral counts.
+    """
+    nphi_arr = np.asarray(nphi, dtype=float)
+    rhob_arr = np.asarray(rhob, dtype=float)
+    n = len(rhob_arr)
+    mode = _normalize_tight_mineral(mineral_mode, default="CALCITE")
+
+    if n == 0 or len(nphi_arr) != n:
+        return (
+            np.zeros(n, dtype=bool),
+            np.full(n, "", dtype=object),
+            {
+                "candidates": 0,
+                "rejected_badhole": 0,
+                "rejected_gr": 0,
+                "rejected_pef": 0,
+                "rejected_rt": 0,
+                "rejected_dtc": 0,
+                "base_count": 0,
+                "final_count": 0,
+                "mineral_counts": {},
+                "guards_active": {
+                    "badhole": False,
+                    "gr": False,
+                    "pef": False,
+                    "rt": False,
+                    "dtc": False,
+                },
+            },
+        )
+
+    valid = np.isfinite(rhob_arr) & np.isfinite(nphi_arr)
+    rhomaa_arr = np.asarray(
+        apparent_matrix_density(
+            rhob_arr,
+            nphi_arr,
+            rho_fluid=float(rho_fluid),
+            min_rho=2.0,
+            max_rho=4.2,
+        ),
+        dtype=float,
+    )
+
+    coal_b = (
+        np.asarray(coal_mask, dtype=bool)
+        if coal_mask is not None and len(coal_mask) == n
+        else np.zeros(n, dtype=bool)
+    )
+    bh_b = (
+        np.asarray(badhole_mask, dtype=bool)
+        if badhole_mask is not None and len(badhole_mask) == n
+        else np.zeros(n, dtype=bool)
+    )
+
+    cand = (
+        valid
+        & (~coal_b)
+        & (nphi_arr <= float(nphi_max))
+        & ((rhob_arr >= float(rhob_min)) | (rhomaa_arr >= float(rhomaa_min)))
+    )
+    cand_count = int(np.sum(cand))
+    keep = cand.copy()
+
+    rejected_badhole = 0
+    badhole_guard_active = bool(exclude_badhole and np.any(bh_b))
+    if exclude_badhole and np.any(bh_b):
+        rej = keep & bh_b
+        rejected_badhole = int(np.sum(rej))
+        keep &= ~bh_b
+
+    gr_arr = np.asarray(gr, dtype=float) if gr is not None and len(gr) == n else None
+    rejected_gr = 0
+    gr_guard_active = bool(
+        gr_arr is not None and gr_max is not None and np.any(np.isfinite(gr_arr))
+    )
+    if gr_guard_active:
+        rej = keep & np.isfinite(gr_arr) & (gr_arr > float(gr_max))
+        rejected_gr = int(np.sum(rej))
+        keep &= ~rej
+
+    pef_arr = (
+        np.asarray(pef, dtype=float) if pef is not None and len(pef) == n else None
+    )
+    explicit_barite_b = (
+        np.asarray(pef_barite_mask, dtype=bool)
+        if pef_barite_mask is not None and len(pef_barite_mask) == n
+        else np.zeros(n, dtype=bool)
+    )
+    if pef_arr is not None:
+        # Barite mud drives PEF > 10 on ordinary-density rocks (RHOMAA < 3.05);
+        # ultra-dense iron carbonates/sulfides (siderite/pyrite, RHOMAA >= 3.05) naturally have PEF 10-17.
+        barite_b = explicit_barite_b | (
+            np.isfinite(pef_arr) & (pef_arr > 10.0) & (rhomaa_arr < 3.05)
+        )
+        pef_clean = np.where(barite_b, np.nan, pef_arr)
+    else:
+        pef_clean = None
+
+    rejected_pef = 0
+    pef_guard_active = bool(
+        pef_clean is not None
+        and pef_min is not None
+        and float(pef_min) > 0.0
+        and np.any(np.isfinite(pef_clean))
+    )
+    if pef_guard_active:
+        rej = keep & np.isfinite(pef_clean) & (pef_clean < float(pef_min))
+        rejected_pef = int(np.sum(rej))
+        keep &= ~rej
+
+    rt_arr = np.asarray(rt, dtype=float) if rt is not None and len(rt) == n else None
+    rejected_rt = 0
+    rt_guard_active = bool(
+        rt_arr is not None
+        and rt_min is not None
+        and float(rt_min) > 0.0
+        and np.any(np.isfinite(rt_arr) & (rt_arr > 0.0))
+    )
+    if rt_guard_active:
+        rej = keep & np.isfinite(rt_arr) & (rt_arr > 0.0) & (rt_arr < float(rt_min))
+        rejected_rt = int(np.sum(rej))
+        keep &= ~rej
+
+    dtc_arr = (
+        np.asarray(dtc, dtype=float) if dtc is not None and len(dtc) == n else None
+    )
+    rejected_dtc = 0
+    dtc_guard_active = bool(
+        dtc_arr is not None
+        and dtc_max is not None
+        and float(dtc_max) > 0.0
+        and np.any(np.isfinite(dtc_arr) & (dtc_arr > 0.0))
+    )
+    if dtc_guard_active:
+        rej = keep & np.isfinite(dtc_arr) & (dtc_arr > float(dtc_max))
+        rejected_dtc = int(np.sum(rej))
+        keep &= ~rej
+
+    base_count = int(np.sum(keep))
+
+    # Bridge short interior gaps without spilling into coal or badhole
+    gap_lim = max(0, int(bridge_gap or 0))
+    if gap_lim > 0 and base_count >= 2:
+        idx = np.flatnonzero(keep)
+        for k in range(len(idx) - 1):
+            gap = int(idx[k + 1] - idx[k] - 1)
+            if 0 < gap <= gap_lim:
+                sl = slice(int(idx[k]) + 1, int(idx[k + 1]))
+                blocked = coal_b[sl] | (bh_b[sl] if exclude_badhole else False)
+                if not np.any(blocked):
+                    keep[sl] = True
+
+    minerals_arr = np.full(n, "", dtype=object)
+    if np.any(keep):
+        if mode != "AUTO":
+            minerals_arr[keep] = mode
+        else:
+            flagged_idx = np.flatnonzero(keep)
+            for i in flagged_idx:
+                rm = float(rhomaa_arr[i]) if np.isfinite(rhomaa_arr[i]) else 2.71
+                pv = (
+                    float(pef_clean[i])
+                    if pef_clean is not None and np.isfinite(pef_clean[i])
+                    else np.nan
+                )
+                rv = (
+                    float(rt_arr[i])
+                    if rt_arr is not None and np.isfinite(rt_arr[i])
+                    else np.nan
+                )
+                if np.isfinite(pv):
+                    if pv < 2.4:
+                        minerals_arr[i] = "KEEP"
+                    elif pv < 4.0:
+                        minerals_arr[i] = "DOLOMITE" if rm >= 2.75 else "CALCITE"
+                    elif pv < 9.0:
+                        minerals_arr[i] = "ANHYDRITE" if rm >= 2.83 else "CALCITE"
+                    else:
+                        # High PEF (>9): siderite if resistive, else leave KEEP (possible pyrite)
+                        minerals_arr[i] = (
+                            "SIDERITE" if (not np.isfinite(rv) or rv >= 2.0) else "KEEP"
+                        )
+                else:
+                    if rm >= 3.10:
+                        minerals_arr[i] = (
+                            "SIDERITE" if (not np.isfinite(rv) or rv >= 2.0) else "KEEP"
+                        )
+                    elif rm >= 2.95:
+                        minerals_arr[i] = "ANHYDRITE"
+                    elif rm >= 2.80:
+                        minerals_arr[i] = "DOLOMITE"
+                    elif rm >= 2.68:
+                        minerals_arr[i] = "CALCITE"
+                    else:
+                        minerals_arr[i] = "KEEP"
+
+    mineral_counts: Dict[str, int] = {}
+    if np.any(keep):
+        vals, cnts = np.unique(minerals_arr[keep], return_counts=True)
+        mineral_counts = {
+            str(v): int(c) for v, c in zip(vals, cnts, strict=False) if str(v)
+        }
+
+    diag = {
+        "candidates": cand_count,
+        "rejected_badhole": rejected_badhole,
+        "rejected_gr": rejected_gr,
+        "rejected_pef": rejected_pef,
+        "rejected_rt": rejected_rt,
+        "rejected_dtc": rejected_dtc,
+        "base_count": base_count,
+        "final_count": int(np.sum(keep)),
+        "mineral_counts": mineral_counts,
+        "guards_active": {
+            "badhole": badhole_guard_active,
+            "gr": gr_guard_active,
+            "pef": pef_guard_active,
+            "rt": rt_guard_active,
+            "dtc": dtc_guard_active,
+        },
+    }
+    return keep, minerals_arr, diag
+
+
+def tight_streak_flagging_from_df(
+    df: pd.DataFrame,
+    rhob_min: float = 2.66,
+    nphi_max: float = 0.10,
+    rhomaa_min: float = 2.68,
+    rho_fluid: float = 1.0,
+    gr_max: Optional[float] = 75.0,
+    pef_min: Optional[float] = None,
+    rt_min: Optional[float] = None,
+    dtc_max: Optional[float] = None,
+    exclude_badhole: bool = True,
+    bridge_gap: int = 1,
+    mineral_mode: str = "CALCITE",
+    badhole_mask: Optional[pd.Series] = None,
+    coal_mask: Optional[pd.Series] = None,
+    pef_barite_mask: Optional[pd.Series] = None,
+    prefer_cgr: bool = True,
+    nphi_col: Optional[str] = None,
+    rhob_col: Optional[str] = None,
+    gr_col: Optional[str] = None,
+    rt_col: Optional[str] = None,
+) -> Tuple[pd.Series, pd.Series, Dict[str, Any]]:
+    """Canonical DataFrame wrapper around :func:`evaluate_tight_streak_flagging`."""
+    nphi_s = (
+        pd.to_numeric(df[nphi_col], errors="coerce")
+        if nphi_col and nphi_col in df.columns
+        else _pick_first_numeric_col(df, ("NPHI", "NEU", "TNPH", "NPHI_CORR"))
+    )
+    rhob_s = (
+        pd.to_numeric(df[rhob_col], errors="coerce")
+        if rhob_col and rhob_col in df.columns
+        else _pick_first_numeric_col(df, ("RHOB", "DEN", "RHOZ", "RHOB_CORR"))
+    )
+    if nphi_s is None or rhob_s is None:
+        return (
+            pd.Series(False, index=df.index, dtype=bool),
+            pd.Series("", index=df.index, dtype=object),
+            {
+                "candidates": 0,
+                "rejected_badhole": 0,
+                "rejected_gr": 0,
+                "rejected_pef": 0,
+                "rejected_rt": 0,
+                "rejected_dtc": 0,
+                "base_count": 0,
+                "final_count": 0,
+                "mineral_counts": {},
+                "guards_active": {
+                    "badhole": False,
+                    "gr": False,
+                    "pef": False,
+                    "rt": False,
+                    "dtc": False,
+                },
+            },
+        )
+
+    gr_candidates = (
+        ("CGR", "GR", "SGR", "GR_EDTC", "GAMMA")
+        if prefer_cgr
+        else ("GR", "CGR", "SGR", "GR_EDTC", "GAMMA")
+    )
+    gr_s = (
+        pd.to_numeric(df[gr_col], errors="coerce")
+        if gr_col and gr_col in df.columns
+        else _pick_first_numeric_col(df, gr_candidates)
+    )
+    rt_s = (
+        pd.to_numeric(df[rt_col], errors="coerce")
+        if rt_col and rt_col in df.columns
+        else _pick_first_numeric_col(
+            df, ("RT", "ILD", "LLD", "RESD", "RDEP", "AT90", "RD", "RES_DEEP")
+        )
+    )
+    dtc_s = _pick_first_numeric_col(df, ("DTC", "DT", "DTCO", "DT4P"))
+    pef_s = _pick_first_numeric_col(df, ("PEF", "PE", "PEFZ"))
+
+    barite_s = (
+        pef_barite_mask.reindex(df.index).fillna(False).astype(bool)
+        if pef_barite_mask is not None
+        else pd.Series(False, index=df.index, dtype=bool)
+    )
+    if "ENV_QC_REASON" in df.columns:
+        env_reason = (
+            pd.to_numeric(df["ENV_QC_REASON"], errors="coerce").fillna(0).astype(int)
+        )
+        barite_s = barite_s | ((env_reason & 2048) != 0)
+
+    bh_s = (
+        badhole_mask.reindex(df.index).fillna(False).astype(bool)
+        if badhole_mask is not None
+        else pd.Series(False, index=df.index, dtype=bool)
+    )
+    if badhole_mask is None:
+        for bh_col in ("BADHOLE", "BAD_HOLE", "BAD_HOLE_FLAG"):
+            if bh_col in df.columns:
+                bh_s = (
+                    pd.to_numeric(df[bh_col], errors="coerce").fillna(0.0) >= 0.5
+                ).astype(bool)
+                break
+
+    coal_s = (
+        coal_mask.reindex(df.index).fillna(False).astype(bool)
+        if coal_mask is not None
+        else pd.Series(False, index=df.index, dtype=bool)
+    )
+
+    mask, minerals_arr, diag = evaluate_tight_streak_flagging(
+        nphi=nphi_s,
+        rhob=rhob_s,
+        rhob_min=rhob_min,
+        nphi_max=nphi_max,
+        rhomaa_min=rhomaa_min,
+        rho_fluid=rho_fluid,
+        gr=gr_s,
+        gr_max=gr_max,
+        pef=pef_s,
+        pef_min=pef_min,
+        pef_barite_mask=barite_s,
+        rt=rt_s,
+        rt_min=rt_min,
+        dtc=dtc_s,
+        dtc_max=dtc_max,
+        badhole_mask=bh_s,
+        coal_mask=coal_s,
+        exclude_badhole=exclude_badhole,
+        bridge_gap=bridge_gap,
+        mineral_mode=mineral_mode,
+    )
+    return (
+        pd.Series(mask, index=df.index, dtype=bool),
+        pd.Series(minerals_arr, index=df.index, dtype=object),
+        diag,
+    )
+
+
 def apparent_matrix_density(
     rhob, nphi, rho_fluid: float = 1.0, min_rho: float = 2.0, max_rho: float = 3.2
 ):

@@ -667,7 +667,7 @@ def _compute_fzi_data_sync(
                     rhob_s.loc[r_splice] = r_corr.loc[r_splice]
 
             coal_s = pd.Series(0, index=common_index, dtype=int)
-            for ccol in ("COAL_FLAG", "VCOAL"):
+            for ccol in ("COAL_FLAG", "VCOAL", "TIGHT_FLAG"):
                 if ccol in df.columns:
                     cs = pd.to_numeric(
                         df.loc[common_index, ccol], errors="coerce"

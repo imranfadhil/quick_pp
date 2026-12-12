@@ -9021,7 +9021,7 @@
 								>
 							</div>
 						{/if}
-						{#if Number(readout.PAY_FLAGS ?? readout.PAY_FLAG ?? 0) > 0 || currentDepthOverride || currentDepthLithoOverride || Number(readout.BADHOLE ?? 0) >= 0.5}
+						{#if Number(readout.PAY_FLAGS ?? readout.PAY_FLAG ?? 0) > 0 || currentDepthOverride || currentDepthLithoOverride || Number(readout.BADHOLE ?? 0) >= 0.5 || Number(readout.TIGHT_FLAG ?? 0) >= 0.5}
 							<div
 								class="mt-0.5 flex flex-wrap items-center gap-1 border-t border-slate-200/80 pt-0.5"
 							>
@@ -9057,6 +9057,23 @@
 											OVR: NO_COAL
 										</span>
 									{/if}
+									{#if currentDepthLithoOverride.tightMode === 'flag'}
+										<span
+											class="rounded-2xs inline-flex items-center gap-0.5 bg-sky-700 px-1 py-0 text-[7px] font-bold text-white shadow-2xs"
+											title="Manual Lithology Override: Tight / Cement ({currentDepthLithoOverride.tightMineral ?? 'CALCITE'})"
+										>
+											OVR: {currentDepthLithoOverride.tightMineral && currentDepthLithoOverride.tightMineral !== 'KEEP'
+												? currentDepthLithoOverride.tightMineral
+												: 'TIGHT'}
+										</span>
+									{:else if currentDepthLithoOverride.tightMode === 'clear'}
+										<span
+											class="rounded-2xs inline-flex items-center gap-0.5 bg-sky-500 px-1 py-0 text-[7px] font-bold text-white shadow-2xs"
+											title="Manual Lithology Override: Clear Tight Streak"
+										>
+											OVR: NO_TIGHT
+										</span>
+									{/if}
 									{#if currentDepthLithoOverride.badholeMode === 'flag'}
 										<span
 											class="rounded-2xs inline-flex items-center gap-0.5 bg-red-700 px-1 py-0 text-[7px] font-bold text-white shadow-2xs"
@@ -9072,6 +9089,14 @@
 											OVR: GOOD_HOLE
 										</span>
 									{/if}
+								{/if}
+								{#if Number(readout.TIGHT_FLAG ?? 0) >= 0.5}
+									<span
+										class="rounded-2xs bg-sky-700/90 px-1 py-0 text-[7px] font-bold text-white"
+										title="Tight / Cement Streak Flagged"
+									>
+										TIGHT
+									</span>
 								{/if}
 								{#if Number(readout.BADHOLE ?? 0) >= 0.5}
 									<span
@@ -9274,6 +9299,63 @@
 		>
 			<div class="flex items-center gap-1">
 				{#if workbench.scope === 'single-well'}
+					{#if workbench.singleWellStep === 'litho-poro'}
+						<select
+							value=""
+							title="Split brushed depths into contiguous intervals and apply a manual lithology flag override"
+							onchange={(e) => {
+								const v = e.currentTarget.value;
+								e.currentTarget.value = '';
+								if (!v) return;
+								if (v.startsWith('tight:')) {
+									workbench.requestLithoQuickFlag({
+										tightMode: 'flag',
+										tightMineral: v.slice(6) as any,
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-tight') {
+									workbench.requestLithoQuickFlag({
+										tightMode: 'clear',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'coal') {
+									workbench.requestLithoQuickFlag({
+										coalMode: 'flag',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-coal') {
+									workbench.requestLithoQuickFlag({
+										coalMode: 'clear',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'badhole') {
+									workbench.requestLithoQuickFlag({
+										badholeMode: 'flag',
+										clearSelectionAfter: true
+									});
+								} else if (v === 'clear-badhole') {
+									workbench.requestLithoQuickFlag({
+										badholeMode: 'clear',
+										clearSelectionAfter: true
+									});
+								}
+							}}
+							class="h-5 rounded-xs border border-sky-300 bg-white px-1.5 text-[10px] font-semibold text-sky-900 hover:border-sky-500"
+						>
+							<option value="" disabled>Flag selection ▾</option>
+							<option value="tight:CALCITE">💎 Tight: Calcite (VCALC)</option>
+							<option value="tight:DOLOMITE">💎 Tight: Dolomite (VDOLO)</option>
+							<option value="tight:ANHYDRITE">💎 Tight: Anhydrite (VANHY)</option>
+							<option value="tight:ANKERITE">💎 Tight: Ankerite (VANKE)</option>
+							<option value="tight:SIDERITE">💎 Tight: Siderite (VSIDE)</option>
+							<option value="tight:KEEP">💎 Tight (Keep Litho)</option>
+							<option value="coal">⬛ Coal (VCOAL)</option>
+							<option value="badhole">🔴 Badhole</option>
+							<option value="clear-tight">⚪ Clear Tight</option>
+							<option value="clear-coal">⚪ Clear Coal</option>
+							<option value="clear-badhole">🟢 Clear Badhole</option>
+						</select>
+					{/if}
 					<label
 						class="flex items-center gap-1 rounded-xs border px-1.5 py-0.5 text-[10px] font-medium {workbench.useBrushedCalculationFilter
 							? 'border-amber-300 bg-amber-100 text-amber-900'
