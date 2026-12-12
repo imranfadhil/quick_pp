@@ -925,10 +925,26 @@
 	let hcCorrectionActive = $derived(hasHcCorrection && showHcCorrection);
 
 	let hasLogBlocking = $derived(
-		hasCurveData(['PHIT_BLK', `${activeModelSat.sw}_BLK`]) ||
+		hasCurveData(['PHIT_BLK', 'PHIE_BLK', `${activeModelSat.sw}_BLK`]) ||
 			hasCurveData(['PERM_BLK'], (v) => v > 0)
 	);
 	let logBlockingActive = $derived(hasLogBlocking && showLogBlocking);
+
+	let hasCpiUncertainty = $derived(
+		hasCurveData([
+			'PHIT_P10',
+			'PHIT_P90',
+			'PHIE_P10',
+			'PHIE_P90',
+			'SW_P10',
+			'SW_P90',
+			'SWE_P10',
+			'SWE_P90',
+			'PERM_P10',
+			'PERM_P90'
+		])
+	);
+	let cpiUncertaintyActive = $derived(hasCpiUncertainty && workbench.logShowUncertainty);
 
 	let tsOverlayActive = $derived(workbench.tsParams.enabled && showTsOverlay && hasTsComputed);
 	let mobilityData = $derived.by(() =>
@@ -1002,6 +1018,7 @@
 		hcCorr: hasHcCorrection,
 		enhancedLogs: hasEnhancedLogs,
 		logBlocking: hasLogBlocking,
+		cpiUncertainty: hasCpiUncertainty,
 		tsOverlay: workbench.tsParams.enabled && hasTsComputed,
 		contacts: hasContactsInActiveZone,
 		fptContacts: hasFptContactsInActiveZone
@@ -1023,6 +1040,7 @@
 		hcCorr: showHcCorrection,
 		enhancedLogs: showEnhancedOverlay,
 		logBlocking: showLogBlocking,
+		cpiUncertainty: workbench.logShowUncertainty,
 		tsOverlay: showTsOverlay,
 		contacts: workbench.logShowContacts,
 		fptContacts: showFptContacts
@@ -1078,6 +1096,9 @@
 				break;
 			case 'logBlocking':
 				showLogBlocking = next;
+				break;
+			case 'cpiUncertainty':
+				workbench.logShowUncertainty = next;
 				break;
 			case 'tsOverlay':
 				showTsOverlay = next;
@@ -3404,6 +3425,47 @@
 		// customdata always carries the true v/v value for hover precision.
 		const poroTrackX = (arr: (number | null)[]): (number | null)[] => arr;
 
+		// Shaded P90–P10 porosity uncertainty ribbon rendered underneath PHIT/PHIE & core plugs
+		// so core-vs-uncertainty calibration is immediately legible.
+		if (cpiUncertaintyActive) {
+			const useEffUnc = workbench.resSumParams.satBasis === 'effective';
+			const phiP10Key = useEffUnc ? 'PHIE_P10' : 'PHIT_P10';
+			const phiP90Key = useEffUnc ? 'PHIE_P90' : 'PHIT_P90';
+			const phiUncLabel = useEffUnc ? 'PHIE' : 'PHIT';
+			const phiP10 = pick(phiP10Key);
+			const phiP90 = pick(phiP90Key);
+			if (phiP10.some((v) => v !== null) && phiP90.some((v) => v !== null)) {
+				const phiLowDec = decimateSvg(phiP10); // 10th stat pct = PRMS P90 (Low)
+				const phiHighDec = decimateSvg(phiP90); // 90th stat pct = PRMS P10 (High)
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${phiUncLabel}_P90_LOW`,
+					x: poroTrackX(phiLowDec),
+					customdata: phiLowDec,
+					y: svgDepth,
+					xaxis: 'x5',
+					yaxis: 'y',
+					line: { color: 'rgba(79, 70, 229, 0.55)', width: 0.9 },
+					hovertemplate: `${phiUncLabel} P90 (Low): %{customdata:.3f} v/v<extra></extra>`
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${phiUncLabel}_P10_HIGH`,
+					x: poroTrackX(phiHighDec),
+					customdata: phiHighDec,
+					y: svgDepth,
+					xaxis: 'x5',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(99, 102, 241, 0.22)',
+					line: { color: 'rgba(79, 70, 229, 0.55)', width: 0.9 },
+					hovertemplate: `${phiUncLabel} P10 (High): %{customdata:.3f} v/v<extra></extra>`
+				});
+			}
+		}
+
 		if (phit.some((v) => v !== null)) {
 			const phitDec = decimateSvg(phit);
 			traces.push({
@@ -3528,58 +3590,28 @@
 			}
 		}
 
-		// Upscaled blocked porosity & P10/P90 uncertainty on Track 5 (true v/v)
+		// Upscaled blocked porosity on Track 5 (true v/v)
 		if (logBlockingActive) {
-			const phitBlk = pick('PHIT_BLK');
+			const phiBlkMnem =
+				workbench.resSumParams.satBasis === 'effective' && pick('PHIE_BLK').some((v) => v !== null)
+					? 'PHIE_BLK'
+					: 'PHIT_BLK';
+			const phitBlk = pick(phiBlkMnem);
 			if (phitBlk.some((v) => v !== null)) {
 				const phitBlkDec = decimateSvg(phitBlk);
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: 'PHIT_BLK',
+					name: phiBlkMnem,
 					x: poroTrackX(phitBlkDec),
 					customdata: phitBlkDec,
 					y: svgDepth,
 					xaxis: 'x5',
 					yaxis: 'y',
 					line: { color: '#0F172A', width: 1.5, shape: 'hv' },
-					hovertemplate: 'PHIT_BLK: %{customdata:.3f} v/v<extra></extra>'
+					hovertemplate: `${phiBlkMnem}: %{customdata:.3f} v/v<extra></extra>`
 				});
 			}
-		}
-		const useEffUnc = workbench.resSumParams.satBasis === 'effective';
-		const phiP10Key = useEffUnc ? 'PHIE_P10' : 'PHIT_P10';
-		const phiP90Key = useEffUnc ? 'PHIE_P90' : 'PHIT_P90';
-		const phiUncLabel = useEffUnc ? 'PHIE' : 'PHIT';
-		const phiP10 = pick(phiP10Key);
-		const phiP90 = pick(phiP90Key);
-		if (phiP10.some((v) => v !== null) && phiP90.some((v) => v !== null)) {
-			const phiP10Dec = decimateSvg(phiP10);
-			const phiP90Dec = decimateSvg(phiP90);
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: phiP10Key,
-				x: poroTrackX(phiP10Dec),
-				customdata: phiP10Dec,
-				y: svgDepth,
-				xaxis: 'x5',
-				yaxis: 'y',
-				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
-				hovertemplate: `${phiUncLabel} P10: %{customdata:.3f}<extra></extra>`
-			});
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: phiP90Key,
-				x: poroTrackX(phiP90Dec),
-				customdata: phiP90Dec,
-				y: svgDepth,
-				xaxis: 'x5',
-				yaxis: 'y',
-				line: { color: '#6366F1', width: 1.0, dash: 'dot' },
-				hovertemplate: `${phiUncLabel} P90: %{customdata:.3f}<extra></extra>`
-			});
 		}
 
 		// Core porosity plugs plotted on the porosity axis (true v/v, same 0 -> 0.5 scale).
@@ -3714,33 +3746,37 @@
 				hovertemplate: 'PERM_TRANS: %{x:.2f} mD<extra></extra>'
 			});
 		}
-		const permP10 = pick('PERM_P10');
-		const permP90 = pick('PERM_P90');
-		if (permP10.some((v) => v !== null && v > 0) && permP90.some((v) => v !== null && v > 0)) {
-			const permP10Dec = decimateSvg(permP10);
-			const permP90Dec = decimateSvg(permP90);
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: 'PERM_P10',
-				x: permP10Dec.map((v) => (v !== null && v > 0 ? v : null)),
-				y: svgDepth,
-				xaxis: 'x6',
-				yaxis: 'y',
-				line: { color: '#D97706', width: 1.0, dash: 'dot' },
-				hovertemplate: 'PERM P10: %{x:.2f} mD<extra></extra>'
-			});
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: 'PERM_P90',
-				x: permP90Dec.map((v) => (v !== null && v > 0 ? v : null)),
-				y: svgDepth,
-				xaxis: 'x6',
-				yaxis: 'y',
-				line: { color: '#D97706', width: 1.0, dash: 'dot' },
-				hovertemplate: 'PERM P90: %{x:.2f} mD<extra></extra>'
-			});
+		if (cpiUncertaintyActive) {
+			const permP10 = pick('PERM_P10');
+			const permP90 = pick('PERM_P90');
+			if (permP10.some((v) => v !== null && v > 0) && permP90.some((v) => v !== null && v > 0)) {
+				const permP10Dec = decimateSvg(permP10);
+				const permP90Dec = decimateSvg(permP90);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PERM_P90_LOW',
+					x: permP10Dec.map((v) => (v !== null && v > 0 ? v : null)),
+					y: svgDepth,
+					xaxis: 'x6',
+					yaxis: 'y',
+					line: { color: 'rgba(217, 119, 6, 0.55)', width: 0.9 },
+					hovertemplate: 'PERM P90 (Low): %{x:.2f} mD<extra></extra>'
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PERM_P10_HIGH',
+					x: permP90Dec.map((v) => (v !== null && v > 0 ? v : null)),
+					y: svgDepth,
+					xaxis: 'x6',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(217, 119, 6, 0.16)',
+					line: { color: 'rgba(217, 119, 6, 0.55)', width: 0.9 },
+					hovertemplate: 'PERM P10 (High): %{x:.2f} mD<extra></extra>'
+				});
+			}
 		}
 		if (logBlockingActive) {
 			const permBlk = pick('PERM_BLK');
@@ -4120,33 +4156,39 @@
 				});
 			}
 		}
-		const swP10Key = satB.basis === 'effective' ? 'SWE_P10' : 'SW_P10';
-		const swP90Key = satB.basis === 'effective' ? 'SWE_P90' : 'SW_P90';
-		const swP10 = pick(swP10Key);
-		const swP90 = pick(swP90Key);
-		if (swP10.some((v) => v !== null) && swP90.some((v) => v !== null)) {
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: swP10Key,
-				x: decimateSvg(swP10),
-				y: svgDepth,
-				xaxis: 'x8',
-				yaxis: 'y',
-				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
-				hovertemplate: `${satB.sw} P10: %{x:.3f}<extra></extra>`
-			});
-			traces.push({
-				type: 'scatter',
-				mode: 'lines',
-				name: swP90Key,
-				x: decimateSvg(swP90),
-				y: svgDepth,
-				xaxis: 'x8',
-				yaxis: 'y',
-				line: { color: '#7C3AED', width: 1.0, dash: 'dot' },
-				hovertemplate: `${satB.sw} P90: %{x:.3f}<extra></extra>`
-			});
+		if (cpiUncertaintyActive) {
+			const swP10Key = satB.basis === 'effective' ? 'SWE_P10' : 'SW_P10';
+			const swP90Key = satB.basis === 'effective' ? 'SWE_P90' : 'SW_P90';
+			const swP10 = pick(swP10Key);
+			const swP90 = pick(swP90Key);
+			if (swP10.some((v) => v !== null) && swP90.some((v) => v !== null)) {
+				const swLowDec = decimateSvg(swP10); // low Sw = PRMS P10 (High HC)
+				const swHighDec = decimateSvg(swP90); // high Sw = PRMS P90 (Low HC)
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${satB.sw}_P10_HIGH_HC`,
+					x: swLowDec,
+					y: svgDepth,
+					xaxis: 'x8',
+					yaxis: 'y',
+					line: { color: 'rgba(49, 46, 129, 0.78)', width: 0.95, dash: '3px,2px' },
+					hovertemplate: `${satB.sw} P10 (High HC): %{x:.3f} v/v<extra></extra>`
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${satB.sw}_P90_LOW_HC`,
+					x: swHighDec,
+					y: svgDepth,
+					xaxis: 'x8',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(49, 46, 129, 0.20)',
+					line: { color: 'rgba(49, 46, 129, 0.78)', width: 0.95, dash: '3px,2px' },
+					hovertemplate: `${satB.sw} P90 (Low HC): %{x:.3f} v/v<extra></extra>`
+				});
+			}
 		}
 		const shf = pick('SHF').length ? pick('SHF') : pick('SW_SHF');
 		const shfMnem = pick('SHF').length ? 'SHF' : 'SW_SHF';
@@ -4684,6 +4726,7 @@
 		'PHIE',
 		'PHIT_SAND',
 		'PHIT_BLK',
+		'PHIE_BLK',
 		'PHIT_P10',
 		'PHIT_P90',
 		'PHIE_P10',
@@ -4728,6 +4771,7 @@
 		'SW_P90',
 		'SWE_P10',
 		'SWE_P90',
+		'PAY_PROB',
 		'SHF',
 		'SW_SHF',
 		'SWIRR',
@@ -4802,6 +4846,7 @@
 			enhancedOverlayActive,
 			hcCorrectionActive,
 			logBlockingActive,
+			cpiUncertaintyActive,
 			workbench.lithoParams.enableHcCorrection,
 			workbench.lithoParams.model,
 			workbench.lithoParams.minerals,
@@ -8722,14 +8767,26 @@
 								>
 							</div>
 						{/if}
-						{#if logBlockingActive && readout.PHIT_BLK !== null && readout.PHIT_BLK !== undefined}
+						{#if logBlockingActive && (readout.PHIT_BLK ?? readout.PHIE_BLK) !== null && (readout.PHIT_BLK ?? readout.PHIE_BLK) !== undefined}
 							<div class="flex items-center justify-between text-slate-700">
-								<span class="font-bold">PHIT_BLK</span>
+								<span class="font-bold">{readout.PHIE_BLK != null && workbench.resSumParams.satBasis === 'effective' ? 'PHIE_BLK' : 'PHIT_BLK'}</span>
 								<span class="mono-num font-semibold"
-									>{fmtNum(readout.PHIT_BLK, 3)}
+									>{fmtNum(workbench.resSumParams.satBasis === 'effective' ? (readout.PHIE_BLK ?? readout.PHIT_BLK) : readout.PHIT_BLK, 3)}
 									<span class="text-[7px]">v/v</span></span
 								>
 							</div>
+						{/if}
+						{#if cpiUncertaintyActive}
+							{@const phiLowVal = workbench.resSumParams.satBasis === 'effective' ? readout.PHIE_P10 : readout.PHIT_P10}
+							{@const phiHighVal = workbench.resSumParams.satBasis === 'effective' ? readout.PHIE_P90 : readout.PHIT_P90}
+							{#if phiLowVal !== null && phiLowVal !== undefined && phiHighVal !== null && phiHighVal !== undefined}
+								<div class="flex items-center justify-between text-indigo-700">
+									<span class="font-bold">P90–P10</span>
+									<span class="mono-num font-semibold"
+										>{fmtNum(phiLowVal, 3)}–{fmtNum(phiHighVal, 3)}</span
+									>
+								</div>
+							{/if}
 						{/if}
 						{#if (readout.CPORE ?? readout.CORE_PORO) !== null && (readout.CPORE ?? readout.CORE_PORO) !== undefined}
 							<div class="flex items-center justify-between text-cyan-700">
@@ -8919,6 +8976,26 @@
 									<span class="text-[7px]">v/v</span></span
 								>
 							</div>
+						{/if}
+						{#if cpiUncertaintyActive}
+							{@const swLowHcVal = activeModelSat.basis === 'effective' ? readout.SWE_P90 : readout.SW_P90}
+							{@const swHighHcVal = activeModelSat.basis === 'effective' ? readout.SWE_P10 : readout.SW_P10}
+							{#if swLowHcVal !== null && swLowHcVal !== undefined && swHighHcVal !== null && swHighHcVal !== undefined}
+								<div class="flex items-center justify-between text-indigo-800">
+									<span class="font-bold">P90–P10</span>
+									<span class="mono-num font-semibold"
+										>{fmtNum(swLowHcVal, 3)}–{fmtNum(swHighHcVal, 3)}</span
+									>
+								</div>
+							{/if}
+							{#if readout.PAY_PROB !== null && readout.PAY_PROB !== undefined}
+								<div class="flex items-center justify-between text-emerald-700">
+									<span class="font-bold">P(Pay)</span>
+									<span class="mono-num font-semibold"
+										>{Math.round(Number(readout.PAY_PROB) * 100)}%</span
+									>
+								</div>
+							{/if}
 						{/if}
 						{#if (readout.SHF ?? readout.SW_SHF) !== null && (readout.SHF ?? readout.SW_SHF) !== undefined}
 							<div class="flex items-center justify-between text-red-700">

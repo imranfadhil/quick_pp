@@ -477,6 +477,39 @@ def run_log_uncertainty(
     rt = _get_col("RT")
     gr = _get_col("GR")
     depth = _get_col("DEPTH", default_val=1000.0)
+
+    # Resolve coal and badhole masks so coal seams and washed-out raw RHOB/NPHI
+    # never generate spurious high porosity or fake hydrocarbon pay across LHS realizations.
+    coal_mask = np.zeros(n_rows, dtype=bool)
+    for c_key in ("COAL_FLAG", "VCOAL"):
+        if c_key in col_lookup:
+            c_vals = _get_col(c_key, default_val=0.0)
+            coal_mask |= np.isfinite(c_vals) & (c_vals >= 0.5)
+
+    badhole_mask = np.zeros(n_rows, dtype=bool)
+    for bh_key in ("BADHOLE", "BAD_HOLE", "BAD_HOLE_FLAG"):
+        if bh_key in col_lookup:
+            bh_vals = _get_col(bh_key, default_val=0.0)
+            badhole_mask |= np.isfinite(bh_vals) & (bh_vals >= 0.5)
+
+    # Prefer HC-corrected or badhole-reconstructed RHOB/NPHI where available
+    if "RHOB_HC" in col_lookup:
+        rhob_hc = _get_col("RHOB_HC")
+        rhob = np.where(np.isfinite(rhob_hc), rhob_hc, rhob)
+    if "NPHI_HC" in col_lookup:
+        nphi_hc = _get_col("NPHI_HC")
+        nphi = np.where(np.isfinite(nphi_hc), nphi_hc, nphi)
+    if np.any(badhole_mask):
+        for r_corr_key in ("RHOB_DEN_CORR", "RHOB_SYN"):
+            if r_corr_key in col_lookup:
+                r_corr = _get_col(r_corr_key)
+                rhob = np.where(badhole_mask & np.isfinite(r_corr), r_corr, rhob)
+                break
+        for n_corr_key in ("NPHI_NEU_CORR", "NPHI_SYN"):
+            if n_corr_key in col_lookup:
+                n_corr = _get_col(n_corr_key)
+                nphi = np.where(badhole_mask & np.isfinite(n_corr), n_corr, nphi)
+                break
     tvd = _get_col("TVDSS", default_val=np.nan)
     if np.all(np.isnan(tvd)):
         tvd = _get_col("TVD", default_val=np.nan)
@@ -515,8 +548,11 @@ def run_log_uncertainty(
     wet_clay_point = Config.SSC_ENDPOINTS["WET_CLAY_POINT"]
     if has_nphi_rhob and not all(wet_clay_point):
         try:
-            rhob_clean = remove_outliers(rhob)
-            nphi_clean = remove_outliers(nphi)
+            non_coal = ~coal_mask
+            rhob_for_wc = rhob[non_coal] if np.any(non_coal) else rhob
+            nphi_for_wc = nphi[non_coal] if np.any(non_coal) else nphi
+            rhob_clean = remove_outliers(rhob_for_wc)
+            nphi_clean = remove_outliers(nphi_for_wc)
             _, rhob_max_line = min_max_line(rhob_clean, 0.1)
             _, nphi_max_line = min_max_line(nphi_clean, 0.1)
             wet_clay_point = (
@@ -764,13 +800,23 @@ def run_log_uncertainty(
                 n=n_i,
             )
 
+        if np.any(coal_mask):
+            phit_i = np.where(coal_mask, 0.0, phit_i)
+            phie_i = np.where(coal_mask, 0.0, phie_i)
+            vclay_i = np.where(coal_mask, 0.0, vclay_i)
+            sw_i = np.where(coal_mask, 1.0, sw_i)
+
         phit_reals[i] = phit_i
         phie_reals[i] = phie_i
         vclay_reals[i] = vclay_i
         sw_reals[i] = sw_i
 
     swe_reals = swe_from_swt(sw_reals, phit_reals, phie_reals)
+    if np.any(coal_mask):
+        swe_reals = np.where(coal_mask[None, :], 1.0, swe_reals)
     bvhc_reals = phit_reals * (1.0 - sw_reals)
+    if np.any(coal_mask):
+        bvhc_reals = np.where(coal_mask[None, :], 0.0, bvhc_reals)
 
     # Calculate P10, P50, P90 percentiles across realizations (axis=0)
     sw_p10, sw_p50, sw_p90 = np.nanpercentile(sw_reals, [10, 50, 90], axis=0)
@@ -892,7 +938,7 @@ def calc_stochastic_reservoir_summary(
             - `sensitivity`: Ranked petrophysical parameter drivers of well HCPV thickness variance
             - `volumetrics`: Legacy zone-by-zone volumetric dict (populated when `area_bound` is provided)
     """
-    from quick_pp.ressum import calc_reservoir_summary
+    from quick_pp.ressum import _infer_sample_thickness_1d, calc_reservoir_summary
 
     cutoffs = cutoffs or {"VSHALE": 0.4, "PHIT": 0.01, "SWT": 0.9}
     basis_key = (
@@ -917,6 +963,23 @@ def calc_stochastic_reservoir_summary(
     depth = pd.to_numeric(
         cpi_df[col_lookup.get("DEPTH", cpi_df.columns[0])], errors="coerce"
     ).to_numpy(dtype=float)
+
+    # Prefer TVD / TVDSS for True Vertical Thickness (TVT) integration in deviated wells
+    tvd_arr: Optional[np.ndarray] = None
+    thickness_basis = "MD"
+    for tvd_key in ("TVD", "TVDSS"):
+        tvd_c = col_lookup.get(tvd_key)
+        if tvd_c is not None:
+            cand = pd.to_numeric(cpi_df[tvd_c], errors="coerce").to_numpy(dtype=float)
+            if (
+                len(cand) == len(depth)
+                and np.isfinite(cand).sum() >= 2
+                and float(np.nanmax(cand) - np.nanmin(cand)) > 0
+            ):
+                tvd_arr = cand
+                thickness_basis = "TVT"
+                break
+
     perm_col = col_lookup.get("PERM_TRANS") or col_lookup.get("PERM")
     perm = (
         pd.to_numeric(cpi_df[perm_col], errors="coerce")
@@ -932,12 +995,33 @@ def calc_stochastic_reservoir_summary(
         else np.full(len(cpi_df), "ALL", dtype=object)
     )
 
+    # Respect FLUID_TYPE (fluid contacts) and coal flags so water legs & coal seams are never pay
+    ft_col = col_lookup.get("FLUID_TYPE")
+    fluid_type_arr = cpi_df[ft_col].to_numpy(dtype=object) if ft_col else None
+    hc_ok_all = np.ones(len(depth), dtype=bool)
+    if fluid_type_arr is not None:
+        ft_series = pd.Series(fluid_type_arr).astype(str).str.upper().str.strip()
+        cand_hc = ~ft_series.isin(
+            ["WATER", "NON_RESERVOIR", "DRY", "WET", "NONE", "NAN"]
+        )
+        if np.any(cand_hc.to_numpy()):
+            hc_ok_all = cand_hc.to_numpy()
+
+    coal_mask_all = np.zeros(len(depth), dtype=bool)
+    for c_key in ("COAL_FLAG", "VCOAL"):
+        c_col = col_lookup.get(c_key)
+        if c_col is not None:
+            c_vals = pd.to_numeric(cpi_df[c_col], errors="coerce").to_numpy(dtype=float)
+            coal_mask_all |= np.isfinite(c_vals) & (c_vals >= 0.5)
+
     phi_p50_col = "PHIE_P50" if basis_key == "effective" else "PHIT_P50"
     sw_p50_col = "SWE_P50" if basis_key == "effective" else "SW_P50"
     phi_reals_all = reals["PHIE"] if basis_key == "effective" else reals["PHIT"]
     sw_reals_all = reals["SWE"] if basis_key == "effective" else reals["SW"]
     vsh_reals_all = reals["VCLAY"]
-    bvhc_reals_all = reals["BVHC"]
+    bvhc_reals_all = phi_reals_all * np.clip(1.0 - sw_reals_all, 0.0, 1.0)
+    if np.any(coal_mask_all):
+        bvhc_reals_all = np.where(coal_mask_all[None, :], 0.0, bvhc_reals_all)
 
     # P50 baseline reservoir summary (preserves all/rock/reservoir/pay rows)
     summary_df = calc_reservoir_summary(
@@ -948,13 +1032,13 @@ def calc_stochastic_reservoir_summary(
         perm=perm,
         zones=zones,
         cutoffs=cutoffs,
+        fluid_type=fluid_type_arr,
+        tvd=tvd_arr,
+        coal_mask=coal_mask_all if np.any(coal_mask_all) else None,
     )
 
-    # Compute per-sample thickness h in the same length unit as DEPTH
-    diffs = pd.Series(depth).diff().abs().dropna()
-    pos_diffs = diffs[diffs > 0]
-    step = float(pos_diffs.median()) if len(pos_diffs) > 0 else 0.5
-    h_arr = pd.Series(depth).diff().bfill().fillna(step).abs().to_numpy(dtype=float)
+    # Compute per-sample thickness h in TVT (when TVD/TVDSS available) or MD
+    h_arr = _infer_sample_thickness_1d(tvd_arr if tvd_arr is not None else depth)
 
     vsh_cut = float(cutoffs.get("VSHALE", 0.4))
     phi_cut = float(cutoffs.get("PHIT", cutoffs.get("PHIE", 0.01)))
@@ -965,6 +1049,17 @@ def calc_stochastic_reservoir_summary(
         if perm_cut is not None
         else np.ones(len(depth), dtype=bool)
     )
+
+    # Per-depth probabilistic pay probability (fraction of LHS realizations passing cutoffs & contacts)
+    pay_mask_all = (
+        (vsh_reals_all < vsh_cut)
+        & (phi_reals_all > phi_cut)
+        & (sw_reals_all < sw_cut)
+        & perm_ok_all[None, :]
+        & hc_ok_all[None, :]
+        & (~coal_mask_all[None, :])
+    )
+    cpi_df["PAY_PROB"] = np.mean(pay_mask_all, axis=0)
 
     def _safe_pcts(arr: np.ndarray) -> Tuple[float, float, float]:
         finite = arr[np.isfinite(arr)]
@@ -991,6 +1086,8 @@ def calc_stochastic_reservoir_summary(
 
     well_hcpv_reals = np.zeros(n_samples, dtype=float)
     well_net_reals = np.zeros(n_samples, dtype=float)
+    well_phi_num_reals = np.zeros(n_samples, dtype=float)
+    well_sw_num_reals = np.zeros(n_samples, dtype=float)
     well_gross = 0.0
 
     # Preserve zone order as encountered along depth
@@ -1004,28 +1101,29 @@ def calc_stochastic_reservoir_summary(
         z_mask = zones == z
         if not np.any(z_mask):
             continue
-        vsh_z = vsh_reals_all[:, z_mask]
         phi_z = phi_reals_all[:, z_mask]
         sw_z = sw_reals_all[:, z_mask]
         bvhc_z = bvhc_reals_all[:, z_mask]
         h_z = h_arr[z_mask][None, :]
-        perm_z = perm_ok_all[z_mask][None, :]
+        pay_mask = pay_mask_all[:, z_mask]
 
         gross_z = float(np.nansum(h_arr[z_mask]))
         well_gross += gross_z
 
-        pay_mask = (vsh_z < vsh_cut) & (phi_z > phi_cut) & (sw_z < sw_cut) & perm_z
         net_reals = np.nansum(np.where(pay_mask, h_z, 0.0), axis=1)
         ntg_reals = (
             net_reals / gross_z if gross_z > 0 else np.zeros(n_samples, dtype=float)
         )
         hcpv_reals = np.nansum(np.where(pay_mask, bvhc_z * h_z, 0.0), axis=1)
 
-        well_hcpv_reals += hcpv_reals
-        well_net_reals += net_reals
-
         phi_num = np.nansum(np.where(pay_mask, phi_z * h_z, 0.0), axis=1)
         sw_num = np.nansum(np.where(pay_mask, phi_z * sw_z * h_z, 0.0), axis=1)
+
+        well_hcpv_reals += hcpv_reals
+        well_net_reals += net_reals
+        well_phi_num_reals += phi_num
+        well_sw_num_reals += sw_num
+
         with np.errstate(divide="ignore", invalid="ignore"):
             av_phi_reals = np.where(net_reals > 0, phi_num / net_reals, np.nan)
             av_sw_reals = np.where(phi_num > 0, sw_num / phi_num, np.nan)
@@ -1131,7 +1229,7 @@ def calc_stochastic_reservoir_summary(
     summary_df["ZONE"] = summary_df["zones"]
     summary_df = summary_df.round(4)
 
-    # Well-level aggregate 1D HCPV thickness & net pay
+    # Well-level probabilistic aggregate 1D HCPV thickness, net pay, NTG, and pay/PV-weighted averages
     w_hcpv_p10, w_hcpv_p50, w_hcpv_p90 = _safe_pcts(well_hcpv_reals)
     w_net_p10, w_net_p50, w_net_p90 = _safe_pcts(well_net_reals)
     well_ntg_reals = (
@@ -1140,8 +1238,23 @@ def calc_stochastic_reservoir_summary(
         else np.zeros(n_samples, dtype=float)
     )
     w_ntg_p10, w_ntg_p50, w_ntg_p90 = _safe_pcts(well_ntg_reals)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        well_av_phi_reals = np.where(
+            well_net_reals > 0, well_phi_num_reals / well_net_reals, np.nan
+        )
+        well_av_sw_reals = np.where(
+            well_phi_num_reals > 0, well_sw_num_reals / well_phi_num_reals, np.nan
+        )
+        well_av_bvhc_reals = np.where(
+            well_net_reals > 0, well_hcpv_reals / well_net_reals, np.nan
+        )
+    w_phi_p10, w_phi_p50, w_phi_p90 = _safe_pcts(well_av_phi_reals)
+    w_sw_p10, w_sw_p50, w_sw_p90 = _safe_pcts(well_av_sw_reals)
+    w_bvhc_p10, w_bvhc_p50, w_bvhc_p90 = _safe_pcts(well_av_bvhc_reals)
+
     well_totals = {
         "gross": round(well_gross, 3),
+        "thickness_basis": thickness_basis,
         "hcpv_low": round(w_hcpv_p10, 4),  # P90 conservative (10th stat pct)
         "hcpv_p50": round(w_hcpv_p50, 4),
         "hcpv_high": round(w_hcpv_p90, 4),  # P10 optimistic (90th stat pct)
@@ -1153,6 +1266,15 @@ def calc_stochastic_reservoir_summary(
         "ntg_low": round(w_ntg_p10, 4),
         "ntg_p50": round(w_ntg_p50, 4),
         "ntg_high": round(w_ntg_p90, 4),
+        "av_phit_low": round(w_phi_p10, 4),  # P90 conservative (low porosity)
+        "av_phit_p50": round(w_phi_p50, 4),
+        "av_phit_high": round(w_phi_p90, 4),  # P10 optimistic (high porosity)
+        "av_swt_low": round(w_sw_p90, 4),  # P90 conservative (high Sw = low HC)
+        "av_swt_p50": round(w_sw_p50, 4),
+        "av_swt_high": round(w_sw_p10, 4),  # P10 optimistic (low Sw = high HC)
+        "av_bvhc_low": round(w_bvhc_p10, 4),
+        "av_bvhc_p50": round(w_bvhc_p50, 4),
+        "av_bvhc_high": round(w_bvhc_p90, 4),
     }
 
     # Parameter sensitivity drivers on total well HCPV thickness (Spearman rank correlation)

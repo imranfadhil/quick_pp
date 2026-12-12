@@ -456,3 +456,176 @@ def test_calc_reservoir_summary_fluid_type_filtering():
     assert pay_row["net"] == 2.0
     # Average Sw on pay reflects only the oil & gas intervals
     assert pay_row["av_swt"] < 0.35
+
+
+def test_cutoffs_analysis_uses_vclay_marginal_sweeps_tvt_and_fluid_contacts():
+    """Verify cutoffs_analysis respects vsh_col='VCLAY' (not VCLAY+VSILT), avoids sequential
+    HCPV budget exhaustion, integrates in TVT when TVD is available, and excludes WATER legs.
+    """
+    from quick_pp.ressum import cutoffs_analysis
+
+    n = 60
+    depth = np.linspace(3000.0, 3059.0, n)
+    # 60 deg deviated well: TVD grows at half the MD rate
+    tvd = 2500.0 + 0.5 * (depth - depth[0])
+
+    # Top 40 samples: silty oil sand (low VCLAY, high VSILT -> high VSHALE = VCLAY + VSILT)
+    # Bottom 20 samples: clean water leg (should be excluded via FLUID_TYPE='WATER')
+    vclay = np.concatenate([np.linspace(0.05, 0.30, 40), np.full(20, 0.10)])
+    vsilt = np.concatenate([np.full(40, 0.55), np.full(20, 0.10)])
+    vshale = np.clip(vclay + vsilt, 0.0, 1.0)
+    phit = np.concatenate([np.linspace(0.24, 0.10, 40), np.full(20, 0.25)])
+    swt = np.concatenate([np.linspace(0.20, 0.65, 40), np.full(20, 0.45)])
+    fluid_type = np.array(["OIL"] * 40 + ["WATER"] * 20)
+
+    df = pd.DataFrame(
+        {
+            "DEPTH": depth,
+            "TVD": tvd,
+            "VCLAY": vclay,
+            "VSHALE": vshale,
+            "PHIT": phit,
+            "SWT": swt,
+            "FLUID_TYPE": fluid_type,
+        }
+    )
+
+    res = cutoffs_analysis(
+        df,
+        percentile=95.0,
+        return_dict=True,
+        porosity_col="PHIT",
+        saturation_col="SWT",
+        vsh_col="VCLAY",
+    )
+    assert res["vsh_curve"] == "VCLAY"
+    assert res["thickness_basis"] == "TVT"
+    # Gross thickness must reflect TVT (~30 m), NOT MD (~60 m)
+    assert 28.0 <= res["total_gross"] <= 32.0
+    # Marginal sweeps must yield realistic cutoffs, NOT degenerate 0.95 / 0.01 / 0.95
+    opt = res["optimal_cutoffs"]
+    assert 0.15 <= opt["vshale"] <= 0.35
+    assert 0.08 <= opt["phit"] <= 0.20
+    assert 0.45 <= opt["swt"] <= 0.70
+    assert 80.0 <= res["joint_hcpv_pct"] <= 100.0
+
+
+def test_stochastic_reservoir_summary_tvt_fluid_contacts_pay_prob_and_well_totals():
+    """Verify calc_stochastic_reservoir_summary integrates in TVT, respects FLUID_TYPE contacts,
+    outputs PAY_PROB, and computes probabilistic realization-level well averages for all metrics.
+    """
+    well_df = _make_synthetic_well_df(40)
+    # Construct a deviated TVD trajectory (0.5x MD step) and two zones: OIL on top, WATER below
+    depth = well_df["DEPTH"].to_numpy()
+    well_df["TVD"] = 1800.0 + 0.5 * (depth - depth[0])
+    well_df["ZONES"] = ["ZONE_OIL"] * 20 + ["ZONE_WATER"] * 20
+    well_df["FLUID_TYPE"] = ["OIL"] * 20 + ["WATER"] * 20
+    # Ensure top zone has strong hydrocarbon resistivity and low Sw so pay is guaranteed
+    well_df.loc[:19, "RT"] = 50.0
+    well_df.loc[20:, "RT"] = 50.0  # Even with high Rt, WATER fluid_type must block pay
+
+    stoch = calc_stochastic_reservoir_summary(
+        well_df,
+        cutoffs={"VSHALE": 0.45, "PHIT": 0.05, "SWT": 0.85},
+        model="ssc",
+        saturation_method="dual_water",
+        n_samples=40,
+        seed=42,
+    )
+
+    cpi = stoch["cpi_df"]
+    wt = stoch["well_totals"]
+
+    assert wt["thickness_basis"] == "TVT"
+    # 40 samples * 0.5 m MD = 20 m MD -> ~10 m TVT
+    assert 9.0 <= wt["gross"] <= 11.0
+    assert "PAY_PROB" in cpi.columns
+    # Water-leg rows must have 0.0 pay probability across all realizations
+    assert np.all(cpi["PAY_PROB"].iloc[20:] == 0.0)
+    assert float(cpi["PAY_PROB"].iloc[:20].max()) > 0.5
+
+    # Well-level probabilistic averages must satisfy PRMS ordering
+    assert wt["av_phit_low"] <= wt["av_phit_p50"] <= wt["av_phit_high"]
+    assert wt["av_bvhc_low"] <= wt["av_bvhc_p50"] <= wt["av_bvhc_high"]
+    # For Sw, PRMS P90 (Low HC) has HIGHER water saturation than P10 (High HC)
+    assert wt["av_swt_low"] >= wt["av_swt_p50"] >= wt["av_swt_high"]
+
+
+def test_coal_and_badhole_excluded_from_ressum_and_lhs_uncertainty():
+    """Verify coal seams (VCOAL/COAL_FLAG >= 0.5) never produce spurious porosity/pay in
+    LHS uncertainty or Net Rock flags in deterministic ressum, and that badhole intervals
+    use RHOB_DEN_CORR / NPHI_NEU_CORR when available.
+    """
+    well_df = _make_synthetic_well_df(40)
+    well_df["ZONES"] = ["NESS"] * 40
+    well_df["COAL_FLAG"] = 0.0
+    well_df["VCOAL"] = 0.0
+    well_df["BADHOLE"] = 0.0
+    well_df["RHOB_DEN_CORR"] = well_df["RHOB"].copy()
+    well_df["NPHI_NEU_CORR"] = well_df["NPHI"].copy()
+
+    # Rows 10..19: Coal seam with low RHOB (1.45 g/cc), high NPHI (0.55), high RT (60 ohm.m), VCLAY=0
+    well_df.loc[10:19, "RHOB"] = 1.45
+    well_df.loc[10:19, "NPHI"] = 0.55
+    well_df.loc[10:19, "RT"] = 60.0
+    well_df.loc[10:19, "VCLAY"] = 0.0
+    well_df.loc[10:19, "VCOAL"] = 1.0
+    well_df.loc[10:19, "COAL_FLAG"] = 1.0
+    well_df.loc[10:19, "PHIT"] = 0.0
+    well_df.loc[10:19, "SWT"] = 1.0
+
+    # Rows 25..29: Non-coal badhole washout with raw RHOB=1.55 but reconstructed RHOB_DEN_CORR=2.45
+    well_df.loc[25:29, "BADHOLE"] = 1.0
+    well_df.loc[25:29, "RHOB"] = 1.55
+    well_df.loc[25:29, "RHOB_DEN_CORR"] = 2.45
+    well_df.loc[25:29, "NPHI"] = 0.45
+    well_df.loc[25:29, "NPHI_NEU_CORR"] = 0.16
+
+    stoch = calc_stochastic_reservoir_summary(
+        well_df,
+        cutoffs={"VSHALE": 0.40, "PHIT": 0.08, "SWT": 0.75},
+        model="ssc",
+        saturation_method="dual_water",
+        n_samples=40,
+        seed=42,
+    )
+    cpi = stoch["cpi_df"]
+
+    # 1. Coal rows must have zero porosity, Sw=1.0, BVHC=0.0, PAY_PROB=0.0 across all percentiles
+    for col in (
+        "PHIT_P10",
+        "PHIT_P50",
+        "PHIT_P90",
+        "PHIE_P10",
+        "PHIE_P50",
+        "PHIE_P90",
+        "BVHC_P90",
+        "PAY_PROB",
+    ):
+        assert np.allclose(cpi[col].iloc[10:20].to_numpy(), 0.0), (
+            f"{col} leaked into coal!"
+        )
+    for col in ("SW_P10", "SW_P50", "SW_P90", "SWE_P10", "SWE_P50", "SWE_P90"):
+        assert np.allclose(cpi[col].iloc[10:20].to_numpy(), 1.0), (
+            f"{col} dropped below 1.0 in coal!"
+        )
+
+    # 2. Badhole rows must use RHOB_DEN_CORR (~2.45 g/cc -> phi ~0.12), NOT raw RHOB (1.55 -> phi ~0.60)
+    assert float(cpi["PHIT_P50"].iloc[25:30].max()) < 0.25
+
+    # 3. Deterministic calc_reservoir_summary with coal_mask must exclude coal from Net Rock (rock_flag=0)
+    coal_mask = well_df["VCOAL"] >= 0.5
+    det_sum = calc_reservoir_summary(
+        depth=well_df["DEPTH"],
+        vshale=well_df["VCLAY"],
+        phit=well_df["PHIT"],
+        swt=well_df["SWT"],
+        perm=np.full(len(well_df), 50.0),
+        zones=well_df["ZONES"],
+        cutoffs={"VSHALE": 0.40, "PHIT": 0.08, "SWT": 0.75},
+        coal_mask=coal_mask,
+    )
+    all_row = det_sum[det_sum["flag"] == "all"].iloc[0]
+    rock_row = det_sum[det_sum["flag"] == "rock"].iloc[0]
+    # Coal occupies 10 of 40 samples (5.0 m), so rock net must be strictly less than gross - 4.0 m
+    assert rock_row["net"] <= all_row["gross"] - 4.0

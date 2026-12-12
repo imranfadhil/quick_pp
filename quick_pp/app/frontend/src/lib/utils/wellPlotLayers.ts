@@ -14,6 +14,7 @@ export type WellPlotLayerId =
 	| 'hcCorr'
 	| 'enhancedLogs'
 	| 'logBlocking'
+	| 'cpiUncertainty'
 	| 'tsOverlay'
 	| 'contacts'
 	| 'fptContacts';
@@ -219,6 +220,16 @@ export const WELL_PLOT_LAYERS: readonly WellPlotLayerDef[] = [
 		accent: 'slate'
 	},
 	{
+		id: 'cpiUncertainty',
+		label: 'CPI Uncertainty',
+		shortLabel: 'Uncertainty',
+		category: 'processing',
+		trackHint: 'P90–P10',
+		description:
+			'Show or hide shaded P90–P10 petrophysical uncertainty envelopes on Porosity (Track 5) and Saturation (Track 8)',
+		accent: 'indigo'
+	},
+	{
 		id: 'tsOverlay',
 		label: 'Thin-Bed (TS)',
 		shortLabel: 'TS Overlay',
@@ -270,6 +281,7 @@ export const DEFAULT_LAYER_VALUES: Record<WellPlotLayerId, boolean> = {
 	hcCorr: true,
 	enhancedLogs: true,
 	logBlocking: true,
+	cpiUncertainty: true,
 	tsOverlay: true,
 	contacts: true,
 	fptContacts: true
@@ -296,6 +308,7 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			hcCorr: false,
 			enhancedLogs: false,
 			logBlocking: false,
+			cpiUncertainty: false,
 			tsOverlay: false,
 			contacts: true,
 			fptContacts: false
@@ -321,6 +334,7 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			hcCorr: true,
 			enhancedLogs: true,
 			logBlocking: false,
+			cpiUncertainty: false,
 			tsOverlay: false,
 			contacts: false,
 			fptContacts: false
@@ -346,6 +360,7 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			hcCorr: false,
 			enhancedLogs: false,
 			logBlocking: false,
+			cpiUncertainty: false,
 			tsOverlay: false,
 			contacts: true,
 			fptContacts: true
@@ -354,7 +369,7 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 	{
 		id: 'upscaling',
 		label: 'Upscaling',
-		description: 'Blocked step-logs and Thomas-Stieber thin-bed overlays for reservoir summary',
+		description: 'Blocked step-logs, CPI uncertainty envelopes, and Thomas-Stieber overlays for reservoir summary',
 		values: {
 			dualDepth: true,
 			fptTrack: false,
@@ -371,6 +386,7 @@ export const WELL_PLOT_PRESETS: readonly WellPlotPresetDef[] = [
 			hcCorr: false,
 			enhancedLogs: false,
 			logBlocking: true,
+			cpiUncertainty: true,
 			tsOverlay: true,
 			contacts: true,
 			fptContacts: false
@@ -384,7 +400,7 @@ const SINGLE_WELL_CONTEXT_LAYERS: Record<string, WellPlotLayerId[]> = {
 	'litho-poro': ['hcCorr', 'fluidInPore', 'tsOverlay', 'dtc', 'sp'],
 	perm: ['mobility', 'logBlocking', 'fptTrack', 'fluidInPore'],
 	saturation: ['contacts', 'bulkVolTrack', 'sxo', 'mudGasTrack', 'fptContacts', 'fluidInPore', 'logBlocking'],
-	ressum: ['logBlocking', 'contacts', 'bulkVolTrack', 'tsOverlay', 'fluidInPore'],
+	ressum: ['cpiUncertainty', 'logBlocking', 'contacts', 'bulkVolTrack', 'tsOverlay', 'fluidInPore'],
 	scal: ['bulkVolTrack', 'fluidInPore', 'contacts', 'mobility'],
 	toc: ['toc', 'spectralGr', 'dtc', 'envCorr'],
 	report: ['contacts', 'bulkVolTrack', 'logBlocking', 'fluidInPore', 'dualDepth']

@@ -1283,6 +1283,7 @@ class WorkbenchState {
 	stickPlotShowTops = $state<boolean>(true);
 	stickPlotShowPerfs = $state<boolean>(true);
 	logShowContacts = $state<boolean>(true);
+	logShowUncertainty = $state<boolean>(true);
 
 	expandSectionWell(wellName: string) {
 		this.expandedSectionWell = wellName;

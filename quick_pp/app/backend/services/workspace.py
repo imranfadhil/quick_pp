@@ -4750,6 +4750,10 @@ class WorkspaceCutoffsSensitivityRequest(WorkspaceFilterBase):
         None,
         description="Sweep basis: 'total' (PHIT/SWT) or 'effective' (PHIE/SWE); defaults to project SSOT basis.",
     )
+    lithology_model: Optional[str] = Field(
+        None,
+        description="Active lithology model (e.g. 'ssc', 'carbonate', 'vsh_bulk') so calibration uses the exact same VCLAY/VSHALE curve as Reservoir Summary.",
+    )
     percentile: float = Field(
         95.0,
         ge=50.0,
@@ -15944,9 +15948,14 @@ def workspace_reservoir_summary(
         df = _merge_request_fallback_curves(df)
 
         depth = pd.to_numeric(df["DEPTH"], errors="coerce")
-        vclay = (
-            pd.to_numeric(df["VCLAY"], errors="coerce")
+        vsh_col_name = (
+            "VCLAY"
             if "VCLAY" in df.columns
+            else ("VSHALE" if "VSHALE" in df.columns else "VCLAY")
+        )
+        vclay = (
+            pd.to_numeric(df[vsh_col_name], errors="coerce")
+            if vsh_col_name in df.columns
             else pd.Series(0.0, index=df.index, dtype=float)
         )
         if (req.lithology_model or "").lower() == "vsh_bulk":
@@ -15958,7 +15967,19 @@ def workspace_reservoir_summary(
                 raise ValueError(
                     "Bulk VSHALE is required for bulk-shale reservoir summary"
                 )
+            vsh_col_name = "VSHALE"
             vclay = pd.to_numeric(df["VSHALE"], errors="coerce")
+
+        # Prefer TVD / TVDSS for True Vertical Thickness (TVT) integration in deviated wells
+        tvd_series: Optional[pd.Series] = None
+        thickness_basis = "MD"
+        for tvd_cand in ("TVD", "TVDSS"):
+            if tvd_cand in df.columns:
+                cand_s = pd.to_numeric(df[tvd_cand], errors="coerce")
+                if cand_s.notna().sum() >= 2 and float(cand_s.max() - cand_s.min()) > 0:
+                    tvd_series = cand_s
+                    thickness_basis = "TVT"
+                    break
         # Porosity/saturation pair follows the active project SSOT basis (or explicit override). No cross-basis fallback.
         active_basis_contract = _resolve_project_basis_contract(
             project_id, req.sat_basis
@@ -16047,6 +16068,18 @@ def workspace_reservoir_summary(
         )
         fluid_type_s = df[fluid_type_col] if fluid_type_col else None
 
+        # Exclude coal seams (COAL_FLAG >= 0.5 or VCOAL >= 0.5) from rock/reservoir/pay flags
+        # and ensure stale porosity/saturation values in coal never leak into ressum or blocking.
+        coal_mask_s = pd.Series(False, index=df.index, dtype=bool)
+        for c_cand in ("COAL_FLAG", "VCOAL"):
+            if c_cand in df.columns:
+                c_vals = pd.to_numeric(df[c_cand], errors="coerce").fillna(0.0)
+                coal_mask_s |= c_vals >= 0.5
+        has_coal_rows = bool(coal_mask_s.any())
+        if has_coal_rows:
+            phit = phit.where(~coal_mask_s, 0.0)
+            swt = swt.where(~coal_mask_s, 1.0)
+
         ressum_df = calc_reservoir_summary(
             depth=depth,
             vshale=vclay,
@@ -16056,6 +16089,9 @@ def workspace_reservoir_summary(
             zones=zones,
             cutoffs=lib_cutoffs,
             fluid_type=fluid_type_s,
+            omega=req.omega,
+            tvd=tvd_series,
+            coal_mask=coal_mask_s if has_coal_rows else None,
         )
         ressum_df = ressum_df.dropna(how="all").reset_index(drop=True)
         _, res_flag, pay_flag = flag_interval(
@@ -16065,6 +16101,7 @@ def workspace_reservoir_summary(
             cutoffs=lib_cutoffs,
             fluid_type=fluid_type_s,
             perm=perm,
+            coal_mask=coal_mask_s if has_coal_rows else None,
         )
         flags_df = pd.DataFrame(
             {
@@ -16074,6 +16111,36 @@ def workspace_reservoir_summary(
                 "PAY_FLAGS": pay_flag,
             }
         )
+
+        # Compute Cardwell-Parsons permeability bounds on the active filtered interval (preferring pay -> reservoir -> all)
+        perm_bounds_payload: Optional[Dict[str, Any]] = None
+        try:
+            from quick_pp.ressum import cardwell_parsons_bounds
+
+            perm_arr = perm.to_numpy(dtype=float)
+            pos_perm = np.isfinite(perm_arr) & (perm_arr > 0)
+            pay_perm = perm_arr[pos_perm & (pay_flag == 1)]
+            res_perm = perm_arr[pos_perm & (res_flag == 1)]
+            all_perm = perm_arr[pos_perm]
+            if len(pay_perm) >= 2:
+                bounds_scope = "pay"
+                target_perm = pay_perm
+            elif len(res_perm) >= 2:
+                bounds_scope = "reservoir"
+                target_perm = res_perm
+            elif len(all_perm) >= 2:
+                bounds_scope = "all"
+                target_perm = all_perm
+            else:
+                bounds_scope = None
+                target_perm = None
+            if target_perm is not None:
+                pb = cardwell_parsons_bounds(target_perm, omega=req.omega)
+                pb["scope"] = bounds_scope
+                pb["perm_curve"] = perm_col
+                perm_bounds_payload = _sanitize_for_json(pb)
+        except Exception as exc:
+            logger.debug(f"cardwell_parsons_bounds in reservoir_summary skipped: {exc}")
 
         if req.save:
             eph_cfg = _ephemeral_well_configs.setdefault(
@@ -16104,8 +16171,12 @@ def workspace_reservoir_summary(
             "cut_offs": req_cut_offs,
             # Generic ressum columns (av_phit, av_swt, ...) hold these basis curves.
             "sat_basis": active_sat_basis,
+            "thickness_basis": thickness_basis,
+            "vsh_curve": vsh_col_name,
             "porosity_curve": phi_name,
             "saturation_curve": sw_name,
+            "perm_curve": perm_col,
+            "perm_bounds": perm_bounds_payload,
             "summary": dataframe_to_records(ressum_df),
             "flags": dataframe_to_columnar(flags_df),
         }
@@ -16152,7 +16223,12 @@ def workspace_reservoir_summary(
             lith_key = (req.lithology_model or "ssc").lower().strip()
             unc_model = "carbonate" if lith_key in ("carbonate", "carb") else "ssc"
             sat_key = (req.saturation_method or "waxman_smits").lower().strip()
-            unc_sat_method = "archie" if sat_key == "archie" else "waxman_smits"
+            if sat_key == "archie":
+                unc_sat_method = "archie"
+            elif sat_key == "dual_water":
+                unc_sat_method = "dual_water"
+            else:
+                unc_sat_method = "waxman_smits"
             unc_rw_base: Optional[np.ndarray] = None
             unc_rw_rel_unc: Optional[np.ndarray] = None
             unc_temp_arr: Optional[np.ndarray] = None
@@ -16240,6 +16316,7 @@ def workspace_reservoir_summary(
                     "BVHC_P10",
                     "BVHC_P50",
                     "BVHC_P90",
+                    "PAY_PROB",
                 ]
                 if c in unc_res["cpi_df"].columns
             ]
@@ -16275,6 +16352,7 @@ def workspace_reservoir_summary(
                 return_dict=True,
                 porosity_col=phi_name,
                 saturation_col=sw_name,
+                vsh_col=vsh_col_name,
             )
             cutoffs_sens_data["sat_basis"] = active_sat_basis
             cutoffs_sens_data["porosity_curve"] = phi_name
@@ -16312,6 +16390,12 @@ def workspace_well_cutoffs_sensitivity(
 
         active_contract = _resolve_project_basis_contract(project_id, req.sat_basis)
         phi_name, sw_name = active_contract.phi_col, active_contract.sw_col
+        vsh_col_name = (
+            "VSHALE"
+            if (req.lithology_model or "").lower() == "vsh_bulk"
+            and "VSHALE" in df.columns
+            else ("VCLAY" if "VCLAY" in df.columns else "VSHALE")
+        )
         sens = cutoffs_analysis(
             df,
             percentile=req.percentile,
@@ -16319,6 +16403,7 @@ def workspace_well_cutoffs_sensitivity(
             return_dict=True,
             porosity_col=phi_name,
             saturation_col=sw_name,
+            vsh_col=vsh_col_name,
         )
         sens["sat_basis"] = active_contract.basis
         sens["porosity_curve"] = phi_name

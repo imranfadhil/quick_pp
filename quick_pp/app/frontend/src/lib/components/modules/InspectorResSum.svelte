@@ -5,7 +5,7 @@
 	import { depthDisplay } from '$lib/state/depthDisplay.svelte';
 	import { wellData } from '$lib/state/wellData.svelte';
 	import { workbench } from '$lib/state/workbench.svelte';
-	import { depthFromMeters } from '$lib/utils/depthUnits';
+	import { depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { normalizeSatBasis, satBasisCurves } from '$lib/utils/satBasis';
 	import { downloadCsv, fmtNum } from '$lib/utils/formatters';
 	import SavedParamsIndicator from '$lib/components/workbench/SavedParamsIndicator.svelte';
@@ -24,12 +24,17 @@
 		k_power: number;
 		k_arith: number;
 		kv_kh_ratio: number;
+		scope?: string;
+		perm_curve?: string;
 	} | null>(null);
+	let activeThicknessBasis = $state<'TVT' | 'MD' | null>(null);
+	let activeVshCurve = $state<string | null>(null);
 
 	// Log-level & Zonal Monte Carlo Uncertainty state
 	let zoneUncertaintySummary = $state<Record<string, any>[]>([]);
 	let wellUncertaintyTotals = $state<{
 		gross: number;
+		thickness_basis?: string;
 		hcpv_low: number;
 		hcpv_p50: number;
 		hcpv_high: number;
@@ -41,10 +46,101 @@
 		ntg_low: number;
 		ntg_p50: number;
 		ntg_high: number;
+		av_phit_low?: number;
+		av_phit_p50?: number;
+		av_phit_high?: number;
+		av_swt_low?: number;
+		av_swt_p50?: number;
+		av_swt_high?: number;
+		av_bvhc_low?: number;
+		av_bvhc_p50?: number;
+		av_bvhc_high?: number;
 	} | null>(null);
 	let uncertaintySensitivity = $state<
 		Array<{ param: string; label: string; spearman_r: number; variance_pct: number }>
 	>([]);
+
+	// Data-Confidence Presets for ±2σ (~95% CI, truncated normal) Parameter Uncertainty Half-Ranges
+	type ConfidencePresetId = 'high' | 'standard' | 'low';
+	interface ConfidencePresetDef {
+		id: ConfidencePresetId;
+		label: string;
+		sublabel: string;
+		tooltip: string;
+		rwRelPct: number;
+		mHalf: number;
+		nHalf: number;
+		rhoMaHalf: number;
+		rhoShHalf: number;
+	}
+	const CONFIDENCE_PRESETS: readonly ConfidencePresetDef[] = [
+		{
+			id: 'high',
+			label: 'High Conf.',
+			sublabel: 'Core / Lab',
+			tooltip: 'SCAL m & n, lab water sample Rw, core grain density (±2σ narrow bounds)',
+			rwRelPct: 10,
+			mHalf: 0.1,
+			nHalf: 0.1,
+			rhoMaHalf: 0.02,
+			rhoShHalf: 0.04
+		},
+		{
+			id: 'standard',
+			label: 'Standard',
+			sublabel: 'Log / Pickett',
+			tooltip: 'Pickett-derived Rw/m, clean log crossplot endpoints (±2σ typical bounds)',
+			rwRelPct: 20,
+			mHalf: 0.15,
+			nHalf: 0.15,
+			rhoMaHalf: 0.03,
+			rhoShHalf: 0.06
+		},
+		{
+			id: 'low',
+			label: 'Low Conf.',
+			sublabel: 'Analog / Expl.',
+			tooltip: 'Regional analog Rw, uncalibrated m & n, heterogeneous lithology (±2σ wide bounds)',
+			rwRelPct: 35,
+			mHalf: 0.25,
+			nHalf: 0.3,
+			rhoMaHalf: 0.05,
+			rhoShHalf: 0.1
+		}
+	];
+
+	let activeConfidenceTier = $derived.by<ConfidencePresetId | 'custom'>(() => {
+		const near = (a: number | undefined, b: number, tol = 1e-4) =>
+			a !== undefined && Math.abs(a - b) <= tol;
+		for (const p of CONFIDENCE_PRESETS) {
+			if (
+				near(rp.uncRwRelPct, p.rwRelPct, 0.5) &&
+				near(rp.uncMHalf, p.mHalf, 0.005) &&
+				near(rp.uncNHalf, p.nHalf, 0.005) &&
+				near(rp.uncRhoMaHalf, p.rhoMaHalf, 0.002) &&
+				near(rp.uncRhoShHalf, p.rhoShHalf, 0.002)
+			) {
+				return p.id;
+			}
+		}
+		return 'custom';
+	});
+
+	let activeConfidenceLabel = $derived.by(() => {
+		const hit = CONFIDENCE_PRESETS.find((p) => p.id === activeConfidenceTier);
+		return hit ? `${hit.label} (${hit.sublabel})` : 'Custom';
+	});
+
+	function applyConfidencePreset(preset: ConfidencePresetDef) {
+		rp.uncRwRelPct = preset.rwRelPct;
+		rp.uncMHalf = preset.mHalf;
+		rp.uncNHalf = preset.nHalf;
+		rp.uncRhoMaHalf = preset.rhoMaHalf;
+		rp.uncRhoShHalf = preset.rhoShHalf;
+		if (rp.includeUncertainty) {
+			executeResSum(false);
+		}
+	}
 
 	let uniqueZoneCount = $derived(
 		new Set(
@@ -75,9 +171,16 @@
 				: sp.waterSalinity > 0
 					? `${Math.round(sp.waterSalinity).toLocaleString()} ppm`
 					: '0.080 Ω·m';
+		const satMethodNorm = (sp.method || '').toLowerCase();
+		const satLabel =
+			satMethodNorm === 'archie'
+				? 'Archie'
+				: satMethodNorm === 'dual_water'
+					? 'Dual Water'
+					: 'Waxman-Smits';
 		return {
 			modelLabel: isCarb ? 'Carbonate' : 'SSC',
-			satLabel: sp.method === 'archie' ? 'Archie' : 'Waxman-Smits',
+			satLabel,
 			a: sp.a || 1.0,
 			m: sp.m || 2.0,
 			n: sp.n || 2.0,
@@ -129,8 +232,14 @@
 			paramBounds.rw = bounded(0.08, 0.08 * rwRel, 0.005, 5.0);
 		}
 
+		const satMethodKey = (sp.method || '').toLowerCase();
 		return {
-			saturation_method: sp.method === 'archie' ? 'archie' : 'waxman_smits',
+			saturation_method:
+				satMethodKey === 'archie'
+					? 'archie'
+					: satMethodKey === 'dual_water'
+						? 'dual_water'
+						: 'waxman_smits',
 			param_bounds: paramBounds,
 			water_salinity: waterSalinity
 		};
@@ -172,6 +281,7 @@
 		try {
 			const payload = {
 				sat_basis: satB.basis,
+				lithology_model: workbench.lithoParams.model,
 				percentile: sensitivityTargetPct,
 				min_depth: workbench.depthFilter?.min ?? null,
 				max_depth: workbench.depthFilter?.max ?? null,
@@ -342,12 +452,19 @@
 			}
 			wellData.zonalSummary = data.summary || [];
 			wellData.zonalSummarySource = { projectId, wellId };
+			if (data.thickness_basis === 'TVT' || data.thickness_basis === 'MD') {
+				activeThicknessBasis = data.thickness_basis;
+			}
+			if (typeof data.vsh_curve === 'string' && data.vsh_curve) {
+				activeVshCurve = data.vsh_curve;
+			}
 			if (data.cutoffs_sensitivity) {
 				sensitivityData = data.cutoffs_sensitivity;
 				wellData.ressumCutoffsSensitivity = data.cutoffs_sensitivity;
 			}
 			upscaledCellCount = data.upscaling?.n_cells ?? null;
 			blockedCells = data.upscaling?.blocked_cells ?? [];
+			permBounds = data.perm_bounds ?? null;
 			const rawUncRows: Record<string, any>[] =
 				data.uncertainty?.zone_summary ?? data.uncertainty?.summary ?? [];
 			// Keep one row per zone (preferring 'pay' flag rows)
@@ -364,18 +481,6 @@
 			zoneUncertaintySummary = dedupedUnc;
 			wellUncertaintyTotals = data.uncertainty?.well_totals ?? null;
 			uncertaintySensitivity = data.uncertainty?.sensitivity ?? [];
-
-			// Also compute Cardwell-Parsons permeability bounds if PERM curve exists
-			const permArr = (wellData.curves['PERM'] ?? []).filter(
-				(v) => Number.isFinite(v) && v > 0
-			);
-			if (permArr.length > 1) {
-				const boundsRes = await postJson<any>('/quick_pp/upscaling/permeability_bounds', {
-					perm: permArr,
-					omega: rp.omega
-				});
-				permBounds = boundsRes;
-			}
 
 			if (persist) {
 				if (selectionMode) {
@@ -414,7 +519,8 @@
 		'VCLAY_P90',
 		'BVHC_P10',
 		'BVHC_P50',
-		'BVHC_P90'
+		'BVHC_P90',
+		'PAY_PROB'
 	];
 	let hasBlockedCurves = $derived(BLOCKED_CURVES.some((c) => Boolean(wellData.curves[c])));
 	let hasUncCurves = $derived(UNC_CURVES.some((c) => Boolean(wellData.curves[c])));
@@ -466,6 +572,125 @@
 			blockedCells
 		);
 	}
+
+	function exportUncertaintyCsv() {
+		if (!zoneUncertaintySummary.length && !wellUncertaintyTotals) return;
+		const unit = depthDisplay.unit;
+		const tBasis = wellUncertaintyTotals?.thickness_basis ?? activeThicknessBasis ?? 'MD';
+		const rows: Record<string, any>[] = zoneUncertaintySummary.map((z) => ({
+			Zone: z.zones ?? z.ZONE ?? 'ALL',
+			Thickness_Basis: tBasis,
+			Confidence_Tier: activeConfidenceLabel,
+			[`HCPV_P90_${unit}`]: z.hcpv_p10 != null ? Number(depthFromMeters(Number(z.hcpv_p10), unit).toFixed(4)) : '',
+			[`HCPV_P50_${unit}`]: z.hcpv_p50 != null ? Number(depthFromMeters(Number(z.hcpv_p50), unit).toFixed(4)) : '',
+			[`HCPV_P10_${unit}`]: z.hcpv_p90 != null ? Number(depthFromMeters(Number(z.hcpv_p90), unit).toFixed(4)) : '',
+			[`NetPay_P90_${unit}`]: z.net_p10 != null ? Number(depthFromMeters(Number(z.net_p10), unit).toFixed(3)) : '',
+			[`NetPay_P50_${unit}`]: z.net_p50 != null ? Number(depthFromMeters(Number(z.net_p50), unit).toFixed(3)) : '',
+			[`NetPay_P10_${unit}`]: z.net_p90 != null ? Number(depthFromMeters(Number(z.net_p90), unit).toFixed(3)) : '',
+			NTG_P90: z.ntg_p10 ?? '',
+			NTG_P50: z.ntg_p50 ?? '',
+			NTG_P10: z.ntg_p90 ?? '',
+			[`${satB.phi}_P90`]: z.av_phit_p10 ?? '',
+			[`${satB.phi}_P50`]: z.av_phit_p50 ?? '',
+			[`${satB.phi}_P10`]: z.av_phit_p90 ?? '',
+			[`${satB.sw}_P90_LowHC`]: z.av_swt_p90 ?? '',
+			[`${satB.sw}_P50`]: z.av_swt_p50 ?? '',
+			[`${satB.sw}_P10_HighHC`]: z.av_swt_p10 ?? '',
+			BVHC_P90: z.av_bvhc_p10 ?? '',
+			BVHC_P50: z.av_bvhc_p50 ?? '',
+			BVHC_P10: z.av_bvhc_p90 ?? ''
+		}));
+		if (wellUncertaintyTotals) {
+			const wt = wellUncertaintyTotals;
+			rows.push({
+				Zone: 'ALL ZONES (PROBABILISTIC)',
+				Thickness_Basis: tBasis,
+				Confidence_Tier: activeConfidenceLabel,
+				[`HCPV_P90_${unit}`]: Number(depthFromMeters(wt.hcpv_low, unit).toFixed(4)),
+				[`HCPV_P50_${unit}`]: Number(depthFromMeters(wt.hcpv_p50, unit).toFixed(4)),
+				[`HCPV_P10_${unit}`]: Number(depthFromMeters(wt.hcpv_high, unit).toFixed(4)),
+				[`NetPay_P90_${unit}`]: Number(depthFromMeters(wt.net_low, unit).toFixed(3)),
+				[`NetPay_P50_${unit}`]: Number(depthFromMeters(wt.net_p50, unit).toFixed(3)),
+				[`NetPay_P10_${unit}`]: Number(depthFromMeters(wt.net_high, unit).toFixed(3)),
+				NTG_P90: wt.ntg_low,
+				NTG_P50: wt.ntg_p50,
+				NTG_P10: wt.ntg_high,
+				[`${satB.phi}_P90`]: wt.av_phit_low ?? '',
+				[`${satB.phi}_P50`]: wt.av_phit_p50 ?? '',
+				[`${satB.phi}_P10`]: wt.av_phit_high ?? '',
+				[`${satB.sw}_P90_LowHC`]: wt.av_swt_low ?? '',
+				[`${satB.sw}_P50`]: wt.av_swt_p50 ?? '',
+				[`${satB.sw}_P10_HighHC`]: wt.av_swt_high ?? '',
+				BVHC_P90: wt.av_bvhc_low ?? '',
+				BVHC_P50: wt.av_bvhc_p50 ?? '',
+				BVHC_P10: wt.av_bvhc_high ?? ''
+			});
+		}
+		if (rows.length > 0) {
+			downloadCsv(
+				`${workbench.wellId || 'well'}_petrophysical_uncertainty.csv`,
+				Object.keys(rows[0]),
+				rows
+			);
+		}
+	}
+
+	// Well-total probabilistic footer values matching the active Zonal P90/P50/P10 dropdown metric
+	let wellTotalRow = $derived.by(() => {
+		if (!wellUncertaintyTotals) return null;
+		const wt = wellUncertaintyTotals;
+		const u = depthDisplay.unit;
+		switch (activeUncMetric) {
+			case 'hcpv':
+				return {
+					label: 'All Zones (Sum)',
+					p90: depthFromMeters(wt.hcpv_low, u),
+					p50: depthFromMeters(wt.hcpv_p50, u),
+					p10: depthFromMeters(wt.hcpv_high, u),
+					dec: 2
+				};
+			case 'net':
+				return {
+					label: 'All Zones (Sum)',
+					p90: depthFromMeters(wt.net_low, u),
+					p50: depthFromMeters(wt.net_p50, u),
+					p10: depthFromMeters(wt.net_high, u),
+					dec: 2
+				};
+			case 'ntg':
+				return {
+					label: 'All Zones (Gross-Wt)',
+					p90: wt.ntg_low,
+					p50: wt.ntg_p50,
+					p10: wt.ntg_high,
+					dec: 3
+				};
+			case 'phit':
+				return {
+					label: 'All Zones (Pay-Wt)',
+					p90: wt.av_phit_low ?? null,
+					p50: wt.av_phit_p50 ?? null,
+					p10: wt.av_phit_high ?? null,
+					dec: 3
+				};
+			case 'swt':
+				return {
+					label: 'All Zones (PV-Wt)',
+					p90: wt.av_swt_low ?? null,
+					p50: wt.av_swt_p50 ?? null,
+					p10: wt.av_swt_high ?? null,
+					dec: 3
+				};
+			case 'bvhc':
+				return {
+					label: 'All Zones (Pay-Wt)',
+					p90: wt.av_bvhc_low ?? null,
+					p50: wt.av_bvhc_p50 ?? null,
+					p10: wt.av_bvhc_high ?? null,
+					dec: 3
+				};
+		}
+	});
 </script>
 
 <div class="flex h-full flex-col overflow-hidden bg-[var(--bg-surface)]">
@@ -477,15 +702,27 @@
 			>
 				<div class="mb-1 flex items-center justify-between text-[10px] font-semibold">
 					<span class="text-[var(--text-primary)]">Basis Contract (SSOT)</span>
-					<span
-						class="mono-num rounded-xs border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--accent-primary)]"
-						title="Controlled globally from the Top Bar Basis Contract toggle"
-					>
-						{satB.basisLabel}
-					</span>
+					<div class="flex items-center gap-1">
+						{#if activeThicknessBasis}
+							<span
+								class="mono-num rounded-xs border border-slate-300 bg-[var(--bg-surface)] px-1 py-0.5 text-[9px] font-semibold text-slate-700"
+								title={activeThicknessBasis === 'TVT'
+									? 'True Vertical Thickness integrated from TVD/TVDSS'
+									: 'Measured Depth thickness (no TVD/TVDSS available)'}
+							>
+								{activeThicknessBasis}
+							</span>
+						{/if}
+						<span
+							class="mono-num rounded-xs border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/10 px-1.5 py-0.5 text-[9.5px] font-semibold text-[var(--accent-primary)]"
+							title="Controlled globally from the Top Bar Basis Contract toggle"
+						>
+							{satB.basisLabel}
+						</span>
+					</div>
 				</div>
 				<div class="text-[9.5px] leading-snug text-[var(--text-muted)]">
-					Cutoffs and averages strictly follow the project SSOT contract ({satB.phi} / {satB.sw}). Switch globally in the Top Bar.
+					Cutoffs and averages strictly follow {activeVshCurve ?? 'VCLAY'} · {satB.phi} / {satB.sw}. Switch porosity/Sw basis in the Top Bar.
 				</div>
 			</div>
 			<NumericScrubber
@@ -602,7 +839,12 @@
 					<!-- Recommended vs Current Comparison Card -->
 					<div class="mt-2 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2 text-xs">
 						<div class="flex items-center justify-between pb-1 mb-1 border-b border-[var(--border-hairline)]">
-							<span class="text-[10px] font-bold text-slate-700">Optimal Inflection Cut-offs:</span>
+							<div class="flex flex-col">
+								<span class="text-[10px] font-bold text-slate-700">Optimal Marginal Cut-offs:</span>
+								<span class="mono-num text-[8.5px] text-[var(--text-muted)]">
+									{sensitivityData.vsh_curve ?? activeVshCurve ?? 'VCLAY'} · {sensitivityData.porosity_curve ?? satB.phi} · {sensitivityData.saturation_curve ?? satB.sw}{#if sensitivityData.joint_hcpv_pct != null} · Joint {fmtNum(sensitivityData.joint_hcpv_pct, 1)}%{/if}
+								</span>
+							</div>
 							<button
 								type="button"
 								onclick={applyOptimalCutoffs}
@@ -614,17 +856,17 @@
 
 						<div class="grid grid-cols-3 gap-1.5 text-center text-[10px]">
 							<div class="rounded-xs bg-[var(--bg-surface)] p-1 border border-[var(--border-hairline)]">
-								<div class="text-[9px] text-[var(--text-secondary)]">Vsh,max</div>
+								<div class="text-[9px] text-[var(--text-secondary)]">{sensitivityData.vsh_curve ?? 'VCLAY'},max</div>
 								<div class="font-bold text-blue-800">{sensitivityData.optimal_cutoffs.vshale}</div>
 								<div class="text-[8.5px] text-[var(--text-muted)]">Cur: {rp.vshMax}</div>
 							</div>
 							<div class="rounded-xs bg-[var(--bg-surface)] p-1 border border-[var(--border-hairline)]">
-								<div class="text-[9px] text-[var(--text-secondary)]">Φ,min</div>
+								<div class="text-[9px] text-[var(--text-secondary)]">{sensitivityData.porosity_curve ?? satB.phi},min</div>
 								<div class="font-bold text-emerald-800">{sensitivityData.optimal_cutoffs.phit}</div>
 								<div class="text-[8.5px] text-[var(--text-muted)]">Cur: {rp.phitMin}</div>
 							</div>
 							<div class="rounded-xs bg-[var(--bg-surface)] p-1 border border-[var(--border-hairline)]">
-								<div class="text-[9px] text-[var(--text-secondary)]">Sw,max</div>
+								<div class="text-[9px] text-[var(--text-secondary)]">{sensitivityData.saturation_curve ?? satB.sw},max</div>
 								<div class="font-bold text-purple-800">{sensitivityData.optimal_cutoffs.swt}</div>
 								<div class="text-[8.5px] text-[var(--text-muted)]">Cur: {rp.swtMax}</div>
 							</div>
@@ -637,7 +879,7 @@
 						{#if sensitivityData.vsh_sensitivity?.length}
 							<div class="rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-1.5">
 								<div class="flex items-center justify-between text-[10px]">
-									<span class="font-semibold text-blue-900">Vshale vs Retained HCPV %</span>
+									<span class="font-semibold text-blue-900">{sensitivityData.vsh_curve ?? 'VCLAY'} vs Retained HCPV %</span>
 									<span class="text-[9px] text-[var(--text-muted)]">
 										Opt: <strong class="text-emerald-700">{sensitivityData.optimal_cutoffs.vshale}</strong> | Cur: {rp.vshMax}
 									</span>
@@ -933,11 +1175,14 @@
 				{#if !rp.byZone}
 					<NumericScrubber
 						label="Grid Cell Thickness"
-						bind:value={rp.cellSize}
-						unit="m"
-						min={0.25}
-						max={50.0}
-						step={0.5}
+						value={Number(depthFromMeters(rp.cellSize, depthDisplay.unit).toFixed(2))}
+						unit={depthDisplay.unit}
+						min={Number(depthFromMeters(0.25, depthDisplay.unit).toFixed(2))}
+						max={Number(depthFromMeters(50.0, depthDisplay.unit).toFixed(1))}
+						step={depthDisplay.unit === 'ft' ? 1.0 : 0.5}
+						onchange={(v) => {
+							rp.cellSize = depthToMeters(v, depthDisplay.unit);
+						}}
 						onrun={() => executeResSum(false)}
 					/>
 				{/if}
@@ -968,20 +1213,30 @@
 				{/if}
 
 				{#if permBounds}
-					<div class="mt-1.5 grid grid-cols-3 gap-1 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px]">
-						<div>
-							<span class="text-[var(--text-muted)]">kH / kV (mD)</span>
-							<div class="mono-num font-semibold">
-								{fmtNum(permBounds.k_arith, 1)} / {fmtNum(permBounds.k_harm, 1)}
+					<div class="mt-1.5 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-app)] p-1.5 text-[10px]">
+						{#if permBounds.perm_curve || permBounds.scope}
+							<div class="mb-1 flex items-center justify-between text-[9px] text-[var(--text-muted)]">
+								<span class="font-semibold uppercase tracking-wide">Cardwell-Parsons Bounds</span>
+								<span class="mono-num">
+									{permBounds.perm_curve ?? 'PERM'}{#if permBounds.scope} · {permBounds.scope}{/if}
+								</span>
 							</div>
-						</div>
-						<div>
-							<span class="text-[var(--text-muted)]">kGeom (mD)</span>
-							<div class="mono-num font-semibold">{fmtNum(permBounds.k_geom, 1)}</div>
-						</div>
-						<div>
-							<span class="text-[var(--text-muted)]">kV/kH Ratio</span>
-							<div class="mono-num font-semibold">{fmtNum(permBounds.kv_kh_ratio, 3)}</div>
+						{/if}
+						<div class="grid grid-cols-3 gap-1">
+							<div>
+								<span class="text-[var(--text-muted)]">kH / kV (mD)</span>
+								<div class="mono-num font-semibold">
+									{fmtNum(permBounds.k_arith, 1)} / {fmtNum(permBounds.k_harm, 1)}
+								</div>
+							</div>
+							<div>
+								<span class="text-[var(--text-muted)]">kGeom (mD)</span>
+								<div class="mono-num font-semibold">{fmtNum(permBounds.k_geom, 1)}</div>
+							</div>
+							<div>
+								<span class="text-[var(--text-muted)]">kV/kH Ratio</span>
+								<div class="mono-num font-semibold">{fmtNum(permBounds.kv_kh_ratio, 3)}</div>
+							</div>
 						</div>
 					</div>
 				{/if}
@@ -999,11 +1254,11 @@
 		</ParameterSection>
 
 		<ParameterSection
-			title="Wellbore Petrophysical Uncertainty (LHS)"
+			title="Wellbore Uncertainty (LHS)"
 			badge={rp.includeUncertainty ? `N=${rp.nSamples}` : '1D HCPV'}
 		>
-			<div class="flex items-center justify-between gap-2 py-0.5">
-				<label class="flex items-center gap-2 text-xs font-medium cursor-pointer">
+			<div class="flex items-center justify-between gap-1.5 py-0.5">
+				<label class="flex items-center gap-1.5 text-xs font-medium cursor-pointer">
 					<input
 						type="checkbox"
 						bind:checked={rp.includeUncertainty}
@@ -1018,17 +1273,33 @@
 						}}
 						class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
 					/>
-					<span>Propagate Log CPI Uncertainty (P90/P50/P10)</span>
+					<span>Propagate CPI Uncertainty</span>
 				</label>
 				{#if hasUncCurves}
-					<button
-						type="button"
-						onclick={clearUncertaintyCurves}
-						class="rounded-xs border border-[var(--border-hairline)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-muted)] hover:bg-slate-100 hover:text-[var(--text-primary)] cursor-pointer"
-						title="Remove *_P10 / *_P50 / *_P90 curves from log track"
-					>
-						Clear
-					</button>
+					<div class="flex items-center gap-1">
+						<button
+							type="button"
+							onclick={() => {
+								workbench.logShowUncertainty = !workbench.logShowUncertainty;
+							}}
+							class="rounded-xs border px-1.5 py-0.5 text-[9.5px] font-medium transition-colors cursor-pointer {workbench.logShowUncertainty
+								? 'border-indigo-300 bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+								: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)] hover:bg-slate-100'}"
+							title={workbench.logShowUncertainty
+								? 'Hide P90–P10 uncertainty bands on the log plot (keeps results)'
+								: 'Show P90–P10 uncertainty bands on the log plot'}
+						>
+							{workbench.logShowUncertainty ? 'Hide Log' : 'Show Log'}
+						</button>
+						<button
+							type="button"
+							onclick={clearUncertaintyCurves}
+							class="rounded-xs border border-[var(--border-hairline)] px-1.5 py-0.5 text-[9.5px] font-medium text-[var(--text-muted)] hover:bg-slate-100 hover:text-[var(--text-primary)] cursor-pointer"
+							title="Remove *_P10 / *_P50 / *_P90 curves from log track"
+						>
+							Clear
+						</button>
+					</div>
 				{/if}
 			</div>
 
@@ -1070,10 +1341,37 @@
 					/>
 				</div>
 
-				<!-- Parameter ± Uncertainty Tolerances -->
+				<!-- Parameter ± Uncertainty Tolerances & Data-Confidence Presets -->
 				<div class="mt-1.5 border-t border-[var(--border-hairline)] pt-1.5">
-					<div class="mb-0.5 text-[9.5px] font-semibold uppercase tracking-wide text-[var(--text-muted)]">
-						Parameter Uncertainty (± Half-Range)
+					<div class="mb-1 flex items-center justify-between">
+						<span
+							class="text-[9.5px] font-semibold uppercase tracking-wide text-[var(--text-muted)]"
+							title="Truncated normal ±2σ half-range (~95% confidence bounds, σ = half-range / 2)"
+						>
+							Parameter Uncertainty (±2σ Range)
+						</span>
+						<span
+							class="rounded-xs border px-1 py-0.2 text-[8.5px] font-semibold {activeConfidenceTier === 'custom'
+								? 'border-amber-200 bg-amber-50 text-amber-700'
+								: 'border-indigo-200 bg-indigo-50 text-indigo-700'}"
+						>
+							{activeConfidenceTier === 'custom' ? 'Custom' : activeConfidenceLabel}
+						</span>
+					</div>
+					<div class="mb-1.5 grid grid-cols-3 gap-1">
+						{#each CONFIDENCE_PRESETS as preset}
+							<button
+								type="button"
+								onclick={() => applyConfidencePreset(preset)}
+								title={preset.tooltip}
+								class="flex flex-col items-center rounded-xs border px-1 py-0.5 text-center transition-colors cursor-pointer {activeConfidenceTier === preset.id
+									? 'border-[var(--accent-primary)] bg-[var(--accent-primary)]/10 text-[var(--accent-primary)] shadow-2xs'
+									: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)]'}"
+							>
+								<span class="text-[9.5px] font-semibold leading-tight">{preset.label}</span>
+								<span class="text-[8px] leading-tight opacity-80">{preset.sublabel}</span>
+							</button>
+						{/each}
 					</div>
 					<div class="grid grid-cols-2 gap-x-2">
 						<NumericScrubber
@@ -1134,7 +1432,7 @@
 				{#if wellUncertaintyTotals}
 					<div class="mt-2 rounded-sm border border-blue-200 bg-blue-50/70 p-1.5 text-[10px]">
 						<div class="flex items-center justify-between text-[9.5px] font-semibold text-blue-900">
-							<span>Well HCPV Thickness ({depthDisplay.unit})</span>
+							<span>Well HCPV ({depthDisplay.unit} {wellUncertaintyTotals.thickness_basis ?? activeThicknessBasis ?? 'MD'})</span>
 							<span class="mono-num font-normal text-blue-700">
 								Mean {fmtNum(depthFromMeters(wellUncertaintyTotals.hcpv_mean, depthDisplay.unit), 2)} ± {fmtNum(depthFromMeters(wellUncertaintyTotals.hcpv_std, depthDisplay.unit), 2)}
 							</span>
@@ -1266,8 +1564,23 @@
 									</tr>
 								{/each}
 							</tbody>
+							{#if wellTotalRow && zoneUncertaintySummary.length > 1}
+								<tfoot class="border-t-2 border-[var(--border-hairline)] bg-[var(--bg-subtle)] font-semibold text-[var(--text-primary)]">
+									<tr class="h-5.5" title="Computed probabilistically per LHS realization across all filtered zones (never by summing zonal P90/P10s)">
+										<td class="px-1">{wellTotalRow.label}</td>
+										<td class="mono-num px-1 text-right">{fmtNum(wellTotalRow.p90, wellTotalRow.dec)}</td>
+										<td class="mono-num px-1 text-right text-blue-800">{fmtNum(wellTotalRow.p50, wellTotalRow.dec)}</td>
+										<td class="mono-num px-1 text-right text-emerald-800">{fmtNum(wellTotalRow.p10, wellTotalRow.dec)}</td>
+									</tr>
+								</tfoot>
+							{/if}
 						</table>
 					</div>
+					{#if wellTotalRow && zoneUncertaintySummary.length > 1}
+						<div class="mt-0.5 text-[8.5px] leading-tight text-[var(--text-muted)]">
+							Overall row aggregated probabilistically per realization (correlated well-scale parameters).
+						</div>
+					{/if}
 				{/if}
 
 				<!-- Parameter Sensitivity Drivers on Well HCPV Thickness -->
@@ -1300,6 +1613,16 @@
 					</div>
 				{/if}
 
+				{#if zoneUncertaintySummary.length > 0 || wellUncertaintyTotals}
+					<button
+						type="button"
+						onclick={exportUncertaintyCsv}
+						class="mt-2 h-6 w-full rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[10.5px] font-semibold text-[var(--text-primary)] hover:bg-slate-200 cursor-pointer"
+					>
+						Export Uncertainty Summary (.csv)
+					</button>
+				{/if}
+
 				<p class="mt-2 text-[9.5px] leading-snug text-[var(--text-muted)]">
 					1D wellbore uncertainty only (no closure area). For prospect/field STOIIP &amp; GIIP with
 					Area/GRV &amp; contacts, use <strong>Multi-Well Field → Volumetrics</strong>.
@@ -1312,7 +1635,7 @@
 			badge={`${uniqueZoneCount} zones (${wellData.zonalSummary.length} rows)`}
 		>
 			<p class="text-[11px] text-[var(--text-secondary)]">
-				Zonal Net-to-Gross, PHIE, PERM, and Hydrocarbon Pore Volume (HPV) are displayed in the Right Pane Data Grid.
+				Zonal Net-to-Gross, {satB.phi}, {satB.sw}, PERM, and Hydrocarbon Pore Volume (HCPV) are displayed in the Right Pane Data Grid.
 			</p>
 			<button
 				type="button"

@@ -188,6 +188,7 @@ def calc_reservoir_summary(
     omega: float = 0.33,
     fluid_type=None,
     tvd=None,
+    coal_mask=None,
 ):
     """Calculate reservoir summary based on cutoffs on vshale, phit, and swt.
 
@@ -271,6 +272,7 @@ def calc_reservoir_summary(
         cutoffs,
         fluid_type=df["fluid_type"] if "fluid_type" in df.columns else None,
         perm=df["perm"] if "perm" in df.columns else None,
+        coal_mask=coal_mask,
     )
     df["all_flag"] = 1
 
@@ -456,6 +458,7 @@ def calc_reservoir_summary_wide(
     omega: float = 0.33,
     depth_scale: float = 1.0,
     poro_sat_basis: str = "TOTAL",
+    coal_mask=None,
 ) -> pd.DataFrame:
     """Compute a wide Geomodeler Petrophysical Summary Table (one row per Well x Zone [x Rock_Type]).
 
@@ -542,6 +545,7 @@ def calc_reservoir_summary_wide(
         cutoffs_eff,
         fluid_type=df["fluid_type"].to_numpy() if "fluid_type" in df.columns else None,
         perm=df["perm"].to_numpy(dtype=float),
+        coal_mask=coal_mask,
     )
     df["rock_flag"] = r_flag
     df["res_flag"] = res_flag
@@ -679,7 +683,9 @@ def calc_reservoir_summary_wide(
     return out_df
 
 
-def flag_interval(vshale, phit, swt, cutoffs: dict, fluid_type=None, perm=None):
+def flag_interval(
+    vshale, phit, swt, cutoffs: dict, fluid_type=None, perm=None, coal_mask=None
+):
     """Flag interval based on cutoffs.
 
     Args:
@@ -690,6 +696,8 @@ def flag_interval(vshale, phit, swt, cutoffs: dict, fluid_type=None, perm=None):
                         and an optional 'PERM' cutoff (k_min).
         fluid_type (np.ndarray or pd.Series, optional): Categorical fluid types (e.g. 'GAS', 'OIL', 'WATER').
         perm (np.ndarray or float, optional): Permeability values for minimum permeability cutoff.
+        coal_mask (np.ndarray or pd.Series, optional): Boolean mask where True marks coal intervals
+            (excluded from rock, reservoir, and pay flags even when VCLAY=0).
 
     Returns:
         tuple[np.ndarray, np.ndarray, np.ndarray]: A tuple containing the rock, reservoir, and pay flags.
@@ -713,6 +721,10 @@ def flag_interval(vshale, phit, swt, cutoffs: dict, fluid_type=None, perm=None):
     )
 
     rock_flag = np.where(vshale < float(vsh_cut), 1, 0)
+    if coal_mask is not None:
+        coal_arr = np.asarray(coal_mask, dtype=bool)
+        if coal_arr.shape == rock_flag.shape:
+            rock_flag = np.where(coal_arr, 0, rock_flag)
     reservoir_flag = np.where(rock_flag == 1, np.where(phit > float(phi_cut), 1, 0), 0)
 
     if perm_cut is not None and perm is not None:
@@ -1239,15 +1251,18 @@ def cutoffs_analysis(
     n_steps=50,
     porosity_col=None,
     saturation_col=None,
+    vsh_col=None,
+    tvd_col=None,
+    fluid_type_col=None,
 ):
     """Perform sensitivity analysis on Vshale, PHIT and SWT cutoffs against hydrocarbon pore volume.
 
     Calculates the cumulative hydrocarbon pore volume (HCPV) and net pay retention across
-    systematic cutoff parameter sweeps, determining optimal PRMS/SEC cutoff thresholds
-    corresponding to the specified target recovery percentile (default 95%).
+    independent marginal cutoff sweeps, determining PRMS/SEC cutoff thresholds corresponding
+    to the specified target recovery percentile (default 95%) plus the joint retained HCPV %.
 
     Args:
-        df (pd.DataFrame): A DataFrame containing Vshale, PHIT, and SWT columns.
+        df (pd.DataFrame): A DataFrame containing Vclay/Vshale, porosity, and saturation columns.
         percentile (float, optional): Target recovery percentage (50-99.9) of maximum HCPV. Defaults to 95.
         plot (bool, optional): Whether to display sensitivity crossplots via matplotlib. Defaults to False.
         return_dict (bool, optional): If True, returns full structured sensitivity curves for UI/APIs. Defaults to False.
@@ -1256,6 +1271,10 @@ def cutoffs_analysis(
             fallback to other porosity curves. When None, the first of PHIT/PHIE/PHI/POROSITY is used.
         saturation_col (str, optional): Exact saturation column to use (e.g. 'SWE'). When given there is no
             fallback to other saturation curves. When None, the first of SWT/SW/SWE is used.
+        vsh_col (str, optional): Exact shale/clay volume column to use (e.g. 'VCLAY' or 'VSHALE') so
+            calibration matches the curve used by Reservoir Summary. When None, prefers VCLAY then VSHALE/VSH/VWCL.
+        tvd_col (str, optional): Optional TVD/TVDSS column for true vertical thickness (TVT) weighting.
+        fluid_type_col (str, optional): Optional fluid-phase column to exclude water-leg intervals from HCPV baseline.
 
     Returns:
         tuple[float, float, float] or dict: (optimal_vsh_cut, optimal_phit_cut, optimal_sw_cut),
@@ -1266,9 +1285,17 @@ def cutoffs_analysis(
     )
 
     c_cols = {str(c).strip().upper(): c for c in df.columns}
-    vsh_col = next(
-        (c_cols[k] for k in ("VSHALE", "VCLAY", "VSH", "VWCL") if k in c_cols), None
-    )
+    if vsh_col:
+        vsh_key = str(vsh_col).strip().upper()
+        resolved_vsh_col = c_cols.get(vsh_key) or next(
+            (c_cols[k] for k in ("VCLAY", "VSHALE", "VSH", "VWCL") if k in c_cols),
+            None,
+        )
+    else:
+        resolved_vsh_col = next(
+            (c_cols[k] for k in ("VCLAY", "VSHALE", "VSH", "VWCL") if k in c_cols),
+            None,
+        )
     phi_candidates = (
         (str(porosity_col).strip().upper(),)
         if porosity_col
@@ -1282,14 +1309,17 @@ def cutoffs_analysis(
     phi_col = next((c_cols[k] for k in phi_candidates if k in c_cols), None)
     sw_col = next((c_cols[k] for k in sw_candidates if k in c_cols), None)
 
-    if not vsh_col or not phi_col or not sw_col:
+    if not resolved_vsh_col or not phi_col or not sw_col:
         logger.warning(
-            "cutoffs_analysis requires Vshale, PHIT, and SWT columns; returning defaults."
+            "cutoffs_analysis requires Vshale/Vclay, PHIT, and SWT columns; returning defaults."
         )
         if return_dict:
             return {
                 "optimal_cutoffs": {"vshale": 0.40, "phit": 0.05, "swt": 0.80},
                 "percentile": percentile,
+                "vsh_curve": resolved_vsh_col,
+                "thickness_basis": "MD",
+                "joint_hcpv_pct": 0.0,
                 "total_gross": 0.0,
                 "total_hcpv": 0.0,
                 "vsh_sensitivity": [],
@@ -1299,24 +1329,43 @@ def cutoffs_analysis(
         return 0.40, 0.05, 0.80
 
     h_col = next((c_cols[k] for k in ("H", "THICKNESS", "DZ") if k in c_cols), None)
+    thickness_basis = "MD"
+    tvd_candidates = (str(tvd_col).strip().upper(),) if tvd_col else ("TVD", "TVDSS")
+    resolved_tvd_col = next((c_cols[k] for k in tvd_candidates if k in c_cols), None)
     if h_col:
         h_arr = (
             pd.to_numeric(df[h_col], errors="coerce")
             .fillna(0.1524)
             .to_numpy(dtype=float)
         )
+        thickness_basis = "TVT" if resolved_tvd_col else "MD"
+    elif resolved_tvd_col:
+        tvd_vals = pd.to_numeric(df[resolved_tvd_col], errors="coerce").to_numpy(
+            dtype=float
+        )
+        if (
+            np.isfinite(tvd_vals).sum() >= 2
+            and float(np.nanmax(tvd_vals) - np.nanmin(tvd_vals)) > 0
+        ):
+            h_arr = _infer_sample_thickness_1d(tvd_vals)
+            thickness_basis = "TVT"
+        elif "DEPTH" in c_cols or "DEPT" in c_cols:
+            d_col = c_cols.get("DEPTH", c_cols.get("DEPT"))
+            d = pd.to_numeric(df[d_col], errors="coerce").to_numpy(dtype=float)
+            h_arr = _infer_sample_thickness_1d(d)
+        else:
+            h_arr = np.ones(len(df), dtype=float) * 0.1524
     elif "DEPTH" in c_cols or "DEPT" in c_cols:
         d_col = c_cols.get("DEPTH", c_cols.get("DEPT"))
         d = pd.to_numeric(df[d_col], errors="coerce").to_numpy(dtype=float)
-        diffs = np.abs(np.diff(d))
-        pos_diffs = diffs[np.isfinite(diffs) & (diffs > 0)]
-        med_dz = float(np.median(pos_diffs)) if len(pos_diffs) > 0 else 0.1524
-        h_arr = np.ones(len(df), dtype=float) * med_dz
+        h_arr = _infer_sample_thickness_1d(d)
     else:
         h_arr = np.ones(len(df), dtype=float) * 0.1524
 
     vsh_s = (
-        pd.to_numeric(df[vsh_col], errors="coerce").fillna(1.0).to_numpy(dtype=float)
+        pd.to_numeric(df[resolved_vsh_col], errors="coerce")
+        .fillna(1.0)
+        .to_numpy(dtype=float)
     )
     phi_s = (
         pd.to_numeric(df[phi_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
@@ -1335,6 +1384,9 @@ def cutoffs_analysis(
             return {
                 "optimal_cutoffs": {"vshale": 0.40, "phit": 0.05, "swt": 0.80},
                 "percentile": percentile,
+                "vsh_curve": resolved_vsh_col,
+                "thickness_basis": thickness_basis,
+                "joint_hcpv_pct": 0.0,
                 "total_gross": 0.0,
                 "total_hcpv": 0.0,
                 "vsh_sensitivity": [],
@@ -1348,8 +1400,43 @@ def cutoffs_analysis(
     sw = np.clip(sw_s[valid], 0.0, 1.0)
     h = h_arr[valid]
 
-    # Baseline Hydrocarbon Pore Volume: h * phi * (1 - sw)
-    hcpv_sample = h * phi * np.clip(1.0 - sw, 0.0, 1.0)
+    # Exclude non-hydrocarbon water-leg intervals and coal seams from baseline HCPV
+    resolved_ft_col = (
+        c_cols.get(str(fluid_type_col).strip().upper())
+        if fluid_type_col
+        else c_cols.get("FLUID_TYPE")
+    )
+    hc_mask = np.ones(len(vsh), dtype=bool)
+    if resolved_ft_col is not None:
+        ft_series = (
+            pd.Series(df[resolved_ft_col].to_numpy(dtype=object)[valid])
+            .astype(str)
+            .str.upper()
+            .str.strip()
+        )
+        cand_hc = ~ft_series.isin(
+            ["WATER", "NON_RESERVOIR", "DRY", "WET", "NONE", "NAN"]
+        )
+        if np.any(cand_hc.to_numpy()):
+            hc_mask = cand_hc.to_numpy()
+
+    non_coal_mask = np.ones(len(vsh), dtype=bool)
+    for c_cand in ("COAL_FLAG", "VCOAL"):
+        if c_cand in c_cols:
+            c_vals = (
+                pd.to_numeric(df[c_cols[c_cand]], errors="coerce")
+                .fillna(0.0)
+                .to_numpy(dtype=float)[valid]
+            )
+            non_coal_mask &= c_vals < 0.5
+
+    # Baseline Hydrocarbon Pore Volume: h * phi * (1 - sw) (zeroed in explicit water legs & coal)
+    raw_hcpv_sample = np.where(
+        non_coal_mask, h * phi * np.clip(1.0 - sw, 0.0, 1.0), 0.0
+    )
+    hcpv_sample = np.where(hc_mask, raw_hcpv_sample, 0.0)
+    if float(np.sum(hcpv_sample)) <= 0 and float(np.sum(raw_hcpv_sample)) > 0:
+        hcpv_sample = raw_hcpv_sample
     total_hcpv = float(np.sum(hcpv_sample))
     total_gross = float(np.sum(h))
 
@@ -1358,6 +1445,9 @@ def cutoffs_analysis(
             return {
                 "optimal_cutoffs": {"vshale": 0.40, "phit": 0.05, "swt": 0.80},
                 "percentile": percentile,
+                "vsh_curve": resolved_vsh_col,
+                "thickness_basis": thickness_basis,
+                "joint_hcpv_pct": 0.0,
                 "total_gross": round(total_gross, 1),
                 "total_hcpv": 0.0,
                 "vsh_sensitivity": [],
@@ -1368,7 +1458,7 @@ def cutoffs_analysis(
 
     pct_target = float(percentile)
 
-    # 1. Sensitivity Analysis for VSHALE (vsh_cut: from 0.05 to 0.95)
+    # 1. Marginal Sensitivity Analysis for VSHALE/VCLAY (vsh_cut: 0.05 -> 0.95)
     vsh_steps = np.linspace(0.05, 0.95, n_steps)
     vsh_results = []
     optimal_vsh_cut = 0.40
@@ -1396,15 +1486,15 @@ def cutoffs_analysis(
     if not found_vsh and vsh_results:
         optimal_vsh_cut = vsh_results[-1]["cutoff"]
 
-    # 2. Sensitivity Analysis for PHIT (phi_cut: from 0.01 to 0.35 with optimal Vsh)
+    # 2. Marginal Sensitivity Analysis for Porosity (phi_cut: 0.01 -> 0.35)
+    # Evaluated independently against total_hcpv so Step 1's 5% loss does not starve Step 2.
     phi_steps = np.linspace(0.01, 0.35, n_steps)
     phi_results = []
     optimal_phit_cut = 0.05
     found_phi = False
 
-    # For phi, as cutoff increases, retained HCPV decreases
     for p_cut in phi_steps:
-        m = (vsh <= optimal_vsh_cut) & (phi >= p_cut)
+        m = phi >= p_cut
         h_ret = float(np.sum(hcpv_sample[m]))
         n_ret = float(np.sum(h[m]))
         h_pct = (h_ret / total_hcpv * 100.0) if total_hcpv > 0 else 0.0
@@ -1428,14 +1518,14 @@ def cutoffs_analysis(
     if not found_phi and phi_results:
         optimal_phit_cut = phi_results[0]["cutoff"]
 
-    # 3. Sensitivity Analysis for SWT (sw_cut: from 0.20 to 0.95 with optimal Vsh and PHIT)
+    # 3. Marginal Sensitivity Analysis for Water Saturation (sw_cut: 0.20 -> 0.95)
     sw_steps = np.linspace(0.20, 0.95, n_steps)
     sw_results = []
     optimal_sw_cut = 0.80
     found_sw = False
 
     for s_cut in sw_steps:
-        m = (vsh <= optimal_vsh_cut) & (phi >= optimal_phit_cut) & (sw <= s_cut)
+        m = sw <= s_cut
         h_ret = float(np.sum(hcpv_sample[m]))
         n_ret = float(np.sum(h[m]))
         h_pct = (h_ret / total_hcpv * 100.0) if total_hcpv > 0 else 0.0
@@ -1456,9 +1546,16 @@ def cutoffs_analysis(
     if not found_sw and sw_results:
         optimal_sw_cut = sw_results[-1]["cutoff"]
 
+    # Joint HCPV retention when all three marginal optimal cutoffs are applied together
+    m_joint = (
+        (vsh <= optimal_vsh_cut) & (phi >= optimal_phit_cut) & (sw <= optimal_sw_cut)
+    )
+    joint_hcpv_pct = round(float(np.sum(hcpv_sample[m_joint])) / total_hcpv * 100.0, 1)
+
     logger.info(
-        f"Optimal cutoffs ({pct_target}% HCPV recovery) - Vshale: {optimal_vsh_cut:.3f}, "
-        f"PHIT: {optimal_phit_cut:.3f}, SWT: {optimal_sw_cut:.3f}"
+        f"Optimal cutoffs ({pct_target}% marginal HCPV, {joint_hcpv_pct}% joint, "
+        f"curve={resolved_vsh_col}, basis={thickness_basis}) - "
+        f"Vsh: {optimal_vsh_cut:.3f}, Phi: {optimal_phit_cut:.3f}, Sw: {optimal_sw_cut:.3f}"
     )
 
     if plot:
@@ -1474,9 +1571,9 @@ def cutoffs_analysis(
                 optimal_vsh_cut,
                 color="r",
                 linestyle="--",
-                label=f"Opt Vsh={optimal_vsh_cut}",
+                label=f"Opt {resolved_vsh_col}={optimal_vsh_cut}",
             )
-            axes[0].set_xlabel("Vshale Cutoff")
+            axes[0].set_xlabel(f"{resolved_vsh_col} Cutoff")
             axes[0].set_ylabel("HCPV Retained (%)")
             axes[0].grid(True)
             axes[0].legend()
@@ -1491,9 +1588,9 @@ def cutoffs_analysis(
                 optimal_phit_cut,
                 color="r",
                 linestyle="--",
-                label=f"Opt PHIT={optimal_phit_cut}",
+                label=f"Opt {phi_col}={optimal_phit_cut}",
             )
-            axes[1].set_xlabel("PHIT Cutoff")
+            axes[1].set_xlabel(f"{phi_col} Cutoff")
             axes[1].grid(True)
             axes[1].legend()
 
@@ -1507,9 +1604,9 @@ def cutoffs_analysis(
                 optimal_sw_cut,
                 color="r",
                 linestyle="--",
-                label=f"Opt SWT={optimal_sw_cut}",
+                label=f"Opt {sw_col}={optimal_sw_cut}",
             )
-            axes[2].set_xlabel("SWT Cutoff")
+            axes[2].set_xlabel(f"{sw_col} Cutoff")
             axes[2].grid(True)
             axes[2].legend()
 
@@ -1526,6 +1623,9 @@ def cutoffs_analysis(
                 "swt": optimal_sw_cut,
             },
             "percentile": pct_target,
+            "vsh_curve": resolved_vsh_col,
+            "thickness_basis": thickness_basis,
+            "joint_hcpv_pct": joint_hcpv_pct,
             "total_gross": round(total_gross, 1),
             "total_hcpv": round(total_hcpv, 2),
             "vsh_sensitivity": vsh_results,
