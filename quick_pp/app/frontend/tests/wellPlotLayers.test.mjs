@@ -22,11 +22,15 @@ test('wellPlotLayers registers all expected layers including hcCorr and logBlock
 	assert.ok(ids.includes('dualDepth'));
 	assert.ok(ids.includes('fptTrack'));
 	assert.ok(ids.includes('mudGasTrack'));
+	assert.ok(ids.includes('coreTies'));
+	assert.ok(ids.includes('coreGhost'));
 
 	for (const preset of WELL_PLOT_PRESETS) {
 		for (const id of ids) {
 			assert.equal(typeof preset.values[id], 'boolean', `preset ${preset.id} missing ${id}`);
 		}
+		assert.equal(preset.values.coreTies, false, `preset ${preset.id} should default coreTies off`);
+		assert.equal(preset.values.coreGhost, false, `preset ${preset.id} should default coreGhost off`);
 	}
 });
 
@@ -163,6 +167,12 @@ test('resolveToolbarQuickToggles prioritizes pinned layers and tops up with cont
 		'fptTrack',
 		'fptContacts'
 	]);
+
+	// Single-well Core & Pc Prep (scal) prioritizes coreTies + coreGhost when available
+	assert.deepEqual(getContextLayerIds('single-well', 'scal', 'inventory').slice(0, 2), [
+		'coreTies',
+		'coreGhost'
+	]);
 });
 
 test('countLayerStates and matchActivePreset evaluate only available layers', () => {
@@ -251,6 +261,21 @@ test('LogTrackCanvas SSR renders Layers control, context-aware HC/Blocked toggle
 		workbench.singleWellStep = 'ressum';
 		const ressumHtml = render(LogTrackCanvas).body;
 		assert.match(ressumHtml, />Blocked</);
+
+		// Core ties default to OFF even when saved tie-points exist, and surface as a quick toggle in scal
+		wellData.coreTiePoints = [{ coreDepth: 1020, logDepth: 1025 }];
+		wellData.coreShiftMode = 'tie-points';
+		workbench.singleWellStep = 'scal';
+		const scalDefaultHtml = render(LogTrackCanvas).body;
+		assert.match(scalDefaultHtml, />Core Ties</);
+		assert.doesNotMatch(scalDefaultHtml, />T#1</);
+
+		// Turning Core Ties ON renders the tie overlay across any step
+		workbench.coreTiePick = { ...workbench.coreTiePick, showTieOverlay: true };
+		workbench.singleWellStep = 'ancillary';
+		const tiesOnHtml = render(LogTrackCanvas).body;
+		assert.match(tiesOnHtml, />T#1</);
+		assert.match(tiesOnHtml, />C#1</);
 	} finally {
 		await server.close();
 		globalThis.cancelAnimationFrame = previousCancelAnimationFrame;

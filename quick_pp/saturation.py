@@ -397,19 +397,23 @@ def simandoux_saturation(rt, rw, phit, vsh, rsh, a, m):
     return sw
 
 
-def swe_from_swt(swt, phit, phie):
+def swe_from_swt(swt, phit, phie, min_phie: float = 0.01):
     """Convert total water saturation to effective water saturation.
 
     Hydrocarbon pore volume is basis independent: PHIT * (1 - SWT) = PHIE * (1 - SWE), so
     SWE = (SWT - SWB) / (1 - SWB) with SWB = 1 - PHIE / PHIT (clay-bound water fraction of PHIT).
 
-    Samples with non-positive PHIE return 1.0 (no effective pore space). Samples where SWT is below
-    SWB are clipped to 0. Any NaN input returns NaN.
+    Samples with effective porosity below ``min_phie`` (default ``0.01`` v/v = 1 p.u., below
+    density/neutron log resolution where ``PHIT / PHIE`` amplifies tiny ``SWT`` noise by
+    >10x–1000x into spurious ``SWE = 0`` spikes) return ``1.0`` (no resolvable effective pore
+    space). Samples where ``SWT`` is below ``SWB`` are clipped to 0. Any NaN input returns NaN.
 
     Args:
         swt (array-like): Total water saturation [fraction].
         phit (array-like): Total porosity [fraction].
         phie (array-like): Effective porosity [fraction].
+        min_phie (float, optional): Minimum resolvable effective porosity [fraction] below which
+            ``SWE`` defaults to ``1.0`` to avoid ``1/PHIE`` singularity amplification. Defaults to ``0.01``.
 
     Returns:
         np.ndarray: Effective water saturation [fraction], clipped to 0-1.
@@ -417,9 +421,10 @@ def swe_from_swt(swt, phit, phie):
     swt_a = np.asarray(swt, dtype=float)
     phit_a = np.asarray(phit, dtype=float)
     phie_a = np.asarray(phie, dtype=float)
+    phi_floor = max(float(min_phie), 1e-6)
     valid = np.isfinite(swt_a) & np.isfinite(phit_a) & np.isfinite(phie_a)
     out = np.full(np.broadcast(swt_a, phit_a, phie_a).shape, np.nan, dtype=float)
-    has_pore = valid & (phie_a > 1e-6)
+    has_pore = valid & (phie_a >= phi_floor)
     with np.errstate(divide="ignore", invalid="ignore"):
         swe = 1.0 - phit_a * (1.0 - swt_a) / phie_a
     out = np.where(has_pore, np.clip(swe, 0.0, 1.0), out)
@@ -455,7 +460,7 @@ def swt_from_swe(swe, phit, phie):
     return out
 
 
-def enforce_swb_floor(swt, phit, phie, swb=None):
+def enforce_swb_floor(swt, phit, phie, swb=None, min_phie: float = 0.01):
     """Enforce the physical clay-bound water floor ``SWT >= SWB`` on total water saturation.
 
     In shaly-sand petrophysics (Dual Water / Waxman-Smits), hydrocarbons cannot displace
@@ -465,8 +470,9 @@ def enforce_swb_floor(swt, phit, phie, swb=None):
         SWT >= SWB = 1 - PHIE / PHIT
 
     Equivalently ``SWE >= 0`` and hydrocarbon pore volume is strictly conserved across bases:
-    ``PHIT * (1 - SWT) == PHIE * (1 - SWE)``. Samples with non-positive effective porosity
-    (``PHIE <= 1e-6``, i.e. pure shale with ``SWB = 1.0``) floor at ``SWT = 1.0``.
+    ``PHIT * (1 - SWT) == PHIE * (1 - SWE)``. Samples below ``min_phie`` (default ``0.01`` v/v,
+    matching ``swe_from_swt``) have no resolvable effective pore space (``SWB = 1.0``) and
+    floor at ``SWT = 1.0``.
 
     Args:
         swt (array-like): Total water saturation [fraction].
@@ -474,6 +480,7 @@ def enforce_swb_floor(swt, phit, phie, swb=None):
         phie (array-like): Effective porosity [fraction].
         swb (array-like, optional): Explicit bound-water saturation [fraction]. When omitted,
             derived directly from ``1 - min(PHIE, PHIT) / PHIT`` so basis conservation holds.
+        min_phie (float, optional): Minimum resolvable effective porosity [fraction]. Defaults to ``0.01``.
 
     Returns:
         np.ndarray: Physically floored total water saturation [fraction], preserving NaNs.
@@ -481,6 +488,7 @@ def enforce_swb_floor(swt, phit, phie, swb=None):
     swt_a = np.asarray(swt, dtype=float)
     phit_a = np.asarray(phit, dtype=float)
     phie_a = np.asarray(phie, dtype=float)
+    phi_floor = max(float(min_phie), 1e-6)
     out = swt_a.copy()
 
     if swb is not None:
@@ -496,8 +504,8 @@ def enforce_swb_floor(swt, phit, phie, swb=None):
         swb_calc = np.where(
             has_phit, np.clip(1.0 - phie_capped / phit_a, 0.0, 1.0), 1.0
         )
-    # Zero effective pore space (PHIE <= 1e-6) has SWB = 1.0
-    swb_calc = np.where(valid & (phie_a <= 1e-6), 1.0, swb_calc)
+    # Below resolvable effective pore space (PHIE < min_phie): SWB = 1.0 -> SWT = 1.0, SWE = 1.0
+    swb_calc = np.where(valid & (phie_a < phi_floor), 1.0, swb_calc)
     out = np.where(valid, np.clip(np.maximum(swt_a, swb_calc), 0.0, 1.0), out)
     return out
 

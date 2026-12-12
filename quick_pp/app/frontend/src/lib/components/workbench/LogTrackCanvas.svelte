@@ -1004,6 +1004,17 @@
 		persistPinnedLayers([]);
 	}
 
+	let hasCoreGhostData = $derived(
+		workbench.coreTiePick.active ||
+			wellData.getBaseCorePlugs().some(
+				(p) =>
+					Number.isFinite(p.raw_depth) &&
+					wellData.isDepthInActiveFilter(p.raw_depth) &&
+					((p.porosity !== null && Number.isFinite(p.porosity) && p.porosity > 0) ||
+						(p.permeability !== null && Number.isFinite(p.permeability) && p.permeability > 0))
+			)
+	);
+
 	let layerAvailable = $derived<Record<WellPlotLayerId, boolean>>({
 		dualDepth: hasTvdss,
 		fptTrack: hasFptInActiveZone || (fptOverlayScope === 'field' && fptOverlayLoading),
@@ -1023,7 +1034,9 @@
 		cpiUncertainty: hasCpiUncertainty,
 		tsOverlay: workbench.tsParams.enabled && hasTsComputed,
 		contacts: hasContactsInActiveZone,
-		fptContacts: hasFptContactsInActiveZone
+		fptContacts: hasFptContactsInActiveZone,
+		coreTies: wellData.coreTiePoints.length > 0 || workbench.coreTiePick.active,
+		coreGhost: hasCoreGhostData
 	});
 
 	let layerValues = $derived<Record<WellPlotLayerId, boolean>>({
@@ -1045,7 +1058,9 @@
 		cpiUncertainty: workbench.logShowUncertainty,
 		tsOverlay: showTsOverlay,
 		contacts: workbench.logShowContacts,
-		fptContacts: showFptContacts
+		fptContacts: showFptContacts,
+		coreTies: workbench.coreTiePick.showTieOverlay || workbench.coreTiePick.active,
+		coreGhost: workbench.coreTiePick.showUnshiftedGhost || workbench.coreTiePick.active
 	});
 
 	let contextLayerIds = $derived(
@@ -1111,6 +1126,24 @@
 			case 'fptContacts':
 				showFptContacts = next;
 				break;
+			case 'coreTies':
+				if (!next && workbench.coreTiePick.active) {
+					workbench.cancelCoreTiePick();
+				}
+				workbench.coreTiePick = {
+					...workbench.coreTiePick,
+					showTieOverlay: next
+				};
+				break;
+			case 'coreGhost':
+				if (!next && workbench.coreTiePick.active) {
+					workbench.cancelCoreTiePick();
+				}
+				workbench.coreTiePick = {
+					...workbench.coreTiePick,
+					showUnshiftedGhost: next
+				};
+				break;
 		}
 	}
 
@@ -1130,7 +1163,11 @@
 
 	function resetAllLayers() {
 		for (const [id, val] of Object.entries(DEFAULT_LAYER_VALUES) as [WellPlotLayerId, boolean][]) {
-			setPlotLayer(id, val);
+			if (id === 'coreTies' || id === 'coreGhost') {
+				if (layerAvailable[id]) setPlotLayer(id, val);
+			} else {
+				setPlotLayer(id, val);
+			}
 		}
 	}
 
@@ -1151,11 +1188,7 @@
 	);
 	let showCoreTieOverlay = $derived(
 		workbench.coreTiePick.active ||
-			(workbench.coreTiePick.showTieOverlay &&
-				wellData.coreTiePoints.length > 0 &&
-				(workbench.singleWellStep === 'scal' ||
-					wellData.coreShiftMode === 'tie-points' ||
-					wellData.coreShiftDirty))
+			(workbench.coreTiePick.showTieOverlay && wellData.coreTiePoints.length > 0)
 	);
 	let tieSegmentAnalyses = $derived(analyzeTiePointSegments(wellData.coreTiePoints));
 	let pickHoverState = $state<{
@@ -3431,6 +3464,8 @@
 
 		// Shaded P90–P10 porosity uncertainty ribbon rendered underneath PHIT/PHIE & core plugs
 		// so core-vs-uncertainty calibration is immediately legible.
+		// Uses buildPairPinchedFill so null gaps pinch to zero area instead of drawing
+		// stray vertical tonextx return chords across the track.
 		if (cpiUncertaintyActive) {
 			const useEffUnc = workbench.resSumParams.satBasis === 'effective';
 			const phiP10Key = useEffUnc ? 'PHIE_P10' : 'PHIT_P10';
@@ -3441,12 +3476,51 @@
 			if (phiP10.some((v) => v !== null) && phiP90.some((v) => v !== null)) {
 				const phiLowDec = decimateSvg(phiP10); // 10th stat pct = PRMS P90 (Low)
 				const phiHighDec = decimateSvg(phiP90); // 90th stat pct = PRMS P10 (High)
+				const phiBandLow = phiLowDec.map((lo, idx) => {
+					const hi = phiHighDec[idx];
+					return lo !== null && Number.isFinite(lo) && hi !== null && Number.isFinite(hi)
+						? Math.min(lo, hi)
+						: null;
+				});
+				const phiBandHigh = phiHighDec.map((hi, idx) => {
+					const lo = phiLowDec[idx];
+					return lo !== null && Number.isFinite(lo) && hi !== null && Number.isFinite(hi)
+						? Math.max(lo, hi)
+						: null;
+				});
+				const phiPinched = buildPairPinchedFill(phiBandLow, phiBandHigh, svgDepth, 0);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${phiUncLabel}_UNC_BASE`,
+					x: phiPinched.baseX,
+					y: phiPinched.y,
+					xaxis: 'x5',
+					yaxis: 'y',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${phiUncLabel}_UNC_BAND`,
+					x: phiPinched.topX,
+					y: phiPinched.y,
+					xaxis: 'x5',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(99, 102, 241, 0.22)',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
 					name: `${phiUncLabel}_P90_LOW`,
-					x: poroTrackX(phiLowDec),
-					customdata: phiLowDec,
+					x: poroTrackX(phiBandLow),
+					customdata: phiBandLow,
 					y: svgDepth,
 					xaxis: 'x5',
 					yaxis: 'y',
@@ -3457,13 +3531,11 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: `${phiUncLabel}_P10_HIGH`,
-					x: poroTrackX(phiHighDec),
-					customdata: phiHighDec,
+					x: poroTrackX(phiBandHigh),
+					customdata: phiBandHigh,
 					y: svgDepth,
 					xaxis: 'x5',
 					yaxis: 'y',
-					fill: 'tonextx',
-					fillcolor: 'rgba(99, 102, 241, 0.22)',
 					line: { color: 'rgba(79, 70, 229, 0.55)', width: 0.9 },
 					hovertemplate: `${phiUncLabel} P10 (High): %{customdata:.3f} v/v<extra></extra>`
 				});
@@ -3756,11 +3828,46 @@
 			if (permP10.some((v) => v !== null && v > 0) && permP90.some((v) => v !== null && v > 0)) {
 				const permP10Dec = decimateSvg(permP10);
 				const permP90Dec = decimateSvg(permP90);
+				const permBandLow = permP10Dec.map((lo, idx) => {
+					const hi = permP90Dec[idx];
+					return lo !== null && hi !== null && lo > 0 && hi > 0 ? Math.min(lo, hi) : null;
+				});
+				const permBandHigh = permP90Dec.map((hi, idx) => {
+					const lo = permP10Dec[idx];
+					return lo !== null && hi !== null && lo > 0 && hi > 0 ? Math.max(lo, hi) : null;
+				});
+				const permPinched = buildPairPinchedFill(permBandLow, permBandHigh, svgDepth, 0.01);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PERM_UNC_BASE',
+					x: permPinched.baseX,
+					y: permPinched.y,
+					xaxis: 'x6',
+					yaxis: 'y',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: 'PERM_UNC_BAND',
+					x: permPinched.topX,
+					y: permPinched.y,
+					xaxis: 'x6',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(217, 119, 6, 0.16)',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
 					name: 'PERM_P90_LOW',
-					x: permP10Dec.map((v) => (v !== null && v > 0 ? v : null)),
+					x: permBandLow,
 					y: svgDepth,
 					xaxis: 'x6',
 					yaxis: 'y',
@@ -3771,12 +3878,10 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: 'PERM_P10_HIGH',
-					x: permP90Dec.map((v) => (v !== null && v > 0 ? v : null)),
+					x: permBandHigh,
 					y: svgDepth,
 					xaxis: 'x6',
 					yaxis: 'y',
-					fill: 'tonextx',
-					fillcolor: 'rgba(217, 119, 6, 0.16)',
 					line: { color: 'rgba(217, 119, 6, 0.55)', width: 0.9 },
 					hovertemplate: 'PERM P10 (High): %{x:.2f} mD<extra></extra>'
 				});
@@ -4199,11 +4304,50 @@
 			if (swP10.some((v) => v !== null) && swP90.some((v) => v !== null)) {
 				const swLowDec = decimateSvg(swP10); // low Sw = PRMS P10 (High HC)
 				const swHighDec = decimateSvg(swP90); // high Sw = PRMS P90 (Low HC)
+				const swBandLow = swLowDec.map((lo, idx) => {
+					const hi = swHighDec[idx];
+					return lo !== null && Number.isFinite(lo) && hi !== null && Number.isFinite(hi)
+						? Math.min(lo, hi)
+						: null;
+				});
+				const swBandHigh = swHighDec.map((hi, idx) => {
+					const lo = swLowDec[idx];
+					return lo !== null && Number.isFinite(lo) && hi !== null && Number.isFinite(hi)
+						? Math.max(lo, hi)
+						: null;
+				});
+				const swPinched = buildPairPinchedFill(swBandLow, swBandHigh, svgDepth, 1.0);
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${satB.sw}_UNC_BASE`,
+					x: swPinched.baseX,
+					y: swPinched.y,
+					xaxis: 'x8',
+					yaxis: 'y',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
+				traces.push({
+					type: 'scatter',
+					mode: 'lines',
+					name: `${satB.sw}_UNC_BAND`,
+					x: swPinched.topX,
+					y: swPinched.y,
+					xaxis: 'x8',
+					yaxis: 'y',
+					fill: 'tonextx',
+					fillcolor: 'rgba(49, 46, 129, 0.20)',
+					line: { width: 0, color: 'rgba(0,0,0,0)' },
+					hoverinfo: 'skip',
+					showlegend: false
+				});
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
 					name: `${satB.sw}_P10_HIGH_HC`,
-					x: swLowDec,
+					x: swBandLow,
 					y: svgDepth,
 					xaxis: 'x8',
 					yaxis: 'y',
@@ -4214,12 +4358,10 @@
 					type: 'scatter',
 					mode: 'lines',
 					name: `${satB.sw}_P90_LOW_HC`,
-					x: swHighDec,
+					x: swBandHigh,
 					y: svgDepth,
 					xaxis: 'x8',
 					yaxis: 'y',
-					fill: 'tonextx',
-					fillcolor: 'rgba(49, 46, 129, 0.20)',
 					line: { color: 'rgba(49, 46, 129, 0.78)', width: 0.95, dash: '3px,2px' },
 					hovertemplate: `${satB.sw} P90 (Low HC): %{x:.3f} v/v<extra></extra>`
 				});

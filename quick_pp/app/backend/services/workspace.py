@@ -4435,6 +4435,10 @@ class WorkspacePermeabilityRequest(WorkspaceFilterBase):
         False,
         description="Compute Choo porosity exponent B = m * ((2 / C) + 1) + 2 from m and C",
     )
+    use_continuous_m: bool = Field(
+        False,
+        description="When auto_B is True and M_CALC is available from Step 4 Saturation, use depth-varying M_CALC instead of constant m (falling back to m on null/invalid rows)",
+    )
     c_clay: float = Field(6.0, description="Choo clay log10 attenuation coefficient")
     c_silt: float = Field(3.0, description="Choo silt log10 attenuation coefficient")
     s: float = Field(0.01, description="Kozeny-Carman specific surface area factor")
@@ -4523,6 +4527,10 @@ class WorkspacePermeabilityRequest(WorkspaceFilterBase):
     )
     phie: Optional[List[Optional[float]]] = Field(
         None, description="Optional client-side PHIE array fallback"
+    )
+    m_calc: Optional[List[Optional[float]]] = Field(
+        None,
+        description="Optional client-side continuous cementation exponent M_CALC array fallback",
     )
     sat_basis: Optional[Literal["effective", "total"]] = Field(
         None,
@@ -13491,6 +13499,7 @@ def _prepare_perm_context(
             "VSH_LAM": req.vsh_lam,
             "VSH_DIS": req.vsh_dis,
             "VSH_STR": req.vsh_str,
+            "M_CALC": req.m_calc,
             swirr_target_col: req.swirr_values,
         },
     )
@@ -13587,6 +13596,20 @@ def _prepare_perm_context(
             use_ts,
         )
 
+    m_calc_s: Optional[pd.Series] = None
+    choo_continuous_m_used = False
+    if (
+        method == "choo"
+        and bool(req.use_continuous_m)
+        and (req.auto_B or req.B is None)
+        and "M_CALC" in df.columns
+    ):
+        raw_m = pd.to_numeric(df["M_CALC"], errors="coerce")
+        valid_m = raw_m.notna() & (raw_m > 0.5) & (raw_m <= 5.0)
+        if valid_m.any():
+            m_calc_s = raw_m.where(valid_m, float(req.m))
+            choo_continuous_m_used = True
+
     return {
         "df": df,
         "method": method,
@@ -13603,6 +13626,8 @@ def _prepare_perm_context(
         "cperm_s": cperm_s,
         "swirr_s": swirr_s,
         "swirr_info": swirr_info,
+        "m_calc_s": m_calc_s,
+        "choo_continuous_m_used": choo_continuous_m_used,
     }
 
 
@@ -13633,6 +13658,10 @@ def workspace_permeability(
         perm_s = pd.Series(np.nan, index=df.index, dtype=float)
         mb_fluid_summary: Optional[str] = None
         choo_b_effective: Optional[float] = None
+        choo_b_p10: Optional[float] = None
+        choo_b_p90: Optional[float] = None
+        choo_continuous_m_used = bool(ctx.get("choo_continuous_m_used", False))
+        m_calc_s: Optional[pd.Series] = ctx.get("m_calc_s")
 
         if method == "choo":
             if "VCLAY" not in df.columns and "VSHALE" in df.columns:
@@ -13658,24 +13687,50 @@ def workspace_permeability(
                     "No valid PHIT, VCLAY, and VSILT rows found in selected interval"
                 )
             b_arg = None if (req.auto_B or req.B is None) else float(req.B)
-            choo_b_effective = (
-                round(float(req.m) * ((2.0 / float(req.C)) + 1.0) + 2.0, 4)
-                if b_arg is None
-                else round(b_arg, 4)
-            )
-            if valid_mask.any():
-                perm_v = choo_permeability(
-                    vclay_eval[valid_mask].to_numpy(dtype=float),
-                    vsilt[valid_mask].to_numpy(dtype=float),
-                    phit_eval[valid_mask].to_numpy(dtype=float),
-                    m=req.m,
-                    A=req.A,
-                    B=b_arg,
-                    C=req.C,
-                    c_clay=req.c_clay,
-                    c_silt=req.c_silt,
+            if b_arg is None and choo_continuous_m_used and m_calc_s is not None:
+                m_for_stats = (
+                    m_calc_s[valid_mask].to_numpy(dtype=float)
+                    if valid_mask.any()
+                    else m_calc_s.dropna().to_numpy(dtype=float)
                 )
-                perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
+                b_for_stats = m_for_stats * ((2.0 / float(req.C)) + 1.0) + 2.0
+                if b_for_stats.size > 0 and np.any(np.isfinite(b_for_stats)):
+                    choo_b_effective = round(float(np.nanmedian(b_for_stats)), 4)
+                    choo_b_p10 = round(float(np.nanpercentile(b_for_stats, 10)), 4)
+                    choo_b_p90 = round(float(np.nanpercentile(b_for_stats, 90)), 4)
+                if valid_mask.any():
+                    perm_v = choo_permeability(
+                        vclay_eval[valid_mask].to_numpy(dtype=float),
+                        vsilt[valid_mask].to_numpy(dtype=float),
+                        phit_eval[valid_mask].to_numpy(dtype=float),
+                        m=m_calc_s[valid_mask].to_numpy(dtype=float),
+                        A=req.A,
+                        B=None,
+                        C=req.C,
+                        c_clay=req.c_clay,
+                        c_silt=req.c_silt,
+                    )
+                    perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
+            else:
+                choo_continuous_m_used = False
+                choo_b_effective = (
+                    round(float(req.m) * ((2.0 / float(req.C)) + 1.0) + 2.0, 4)
+                    if b_arg is None
+                    else round(b_arg, 4)
+                )
+                if valid_mask.any():
+                    perm_v = choo_permeability(
+                        vclay_eval[valid_mask].to_numpy(dtype=float),
+                        vsilt[valid_mask].to_numpy(dtype=float),
+                        phit_eval[valid_mask].to_numpy(dtype=float),
+                        m=req.m,
+                        A=req.A,
+                        B=b_arg,
+                        C=req.C,
+                        c_clay=req.c_clay,
+                        c_silt=req.c_silt,
+                    )
+                    perm_s.loc[valid_mask] = np.asarray(perm_v, dtype=float).ravel()
 
         elif method in ("timur", "tixier", "coates", "morris_biggs"):
             assert swirr_s is not None
@@ -13906,6 +13961,9 @@ def workspace_permeability(
                     "swirr_buckles_saved": bool(swirr_buckles_emitted and req.save),
                     "swirr_info": swirr_info,
                     "choo_b_effective": choo_b_effective,
+                    "choo_b_p10": choo_b_p10,
+                    "choo_b_p90": choo_b_p90,
+                    "choo_continuous_m_used": choo_continuous_m_used,
                     "mb_fluid_summary": mb_fluid_summary,
                 },
             },
@@ -13921,6 +13979,9 @@ def workspace_permeability(
                 "matrix_porosity_used": ctx["matrix_porosity_used"],
                 "swirr_buckles_emitted": swirr_buckles_emitted,
                 "choo_b_effective": choo_b_effective,
+                "choo_b_p10": choo_b_p10,
+                "choo_b_p90": choo_b_p90,
+                "choo_continuous_m_used": choo_continuous_m_used,
                 "mb_fluid_summary": mb_fluid_summary,
                 "swirr_info": swirr_info,
                 "swirr_used": swirr_s.tolist() if swirr_s is not None else None,
@@ -13973,6 +14034,7 @@ def workspace_permeability_calibrate(
         phie_arr = None
         vbwi_arr = None
         mb_c_arr = None
+        m_cal_arr = None
         phi_cal_arr = phit_eval[fit_mask].to_numpy(dtype=float)
 
         if method == "choo":
@@ -13993,6 +14055,8 @@ def workspace_permeability_calibrate(
             vsilt = pd.to_numeric(df["VSILT"], errors="coerce")
             vclay_arr = vclay_eval[fit_mask].to_numpy(dtype=float)
             vsilt_arr = vsilt[fit_mask].to_numpy(dtype=float)
+            if ctx.get("choo_continuous_m_used") and ctx.get("m_calc_s") is not None:
+                m_cal_arr = ctx["m_calc_s"][fit_mask].to_numpy(dtype=float)
         elif method == "morris_biggs" and str(req.mb_fluid or "").lower() == "auto":
             mb_c_arr, _ = _resolve_morris_biggs_c(df, fit_mask, req)
         elif method == "morris_biggs_modified":
@@ -14038,6 +14102,7 @@ def workspace_permeability_calibrate(
             phie=phie_arr,
             vbwi=vbwi_arr,
             mb_c_array=mb_c_arr,
+            m_array=m_cal_arr,
             use_thomas_stieber=use_ts,
             fit_exponents=bool(req.fit_exponents),
             current_params={

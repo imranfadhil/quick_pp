@@ -130,6 +130,7 @@ export function buildReportModelParams(): Record<string, unknown> {
 			perm_min: workbench.permParams.clampPerm ? workbench.permParams.permMin : null,
 			perm_max: workbench.permParams.clampPerm ? workbench.permParams.permMax : null,
 			auto_B: workbench.permParams.autoB,
+			use_continuous_m: workbench.permParams.useContinuousM,
 			mb_fluid: workbench.permParams.mbFluid
 		},
 		sw_model_key: sp.method,

@@ -115,6 +115,18 @@ def test_enforce_swb_floor_conserves_hcpv_across_total_and_effective_bases():
     hcpv_eff = phie * (1.0 - swe)
     np.testing.assert_allclose(hcpv_total, hcpv_eff, atol=1e-12)
 
+    # Sub-1-p.u. noise porosity in shales must not amplify tiny SWT noise into SWE = 0.0 spikes
+    phit_sh = np.array([0.12, 0.12, 0.12])
+    phie_sh = np.array([0.000, 0.002, 0.008])
+    swt_noisy = np.array([0.96, 0.96, 0.96])
+    floored_sh = enforce_swb_floor(swt_noisy, phit_sh, phie_sh)
+    swe_sh = swe_from_swt(floored_sh, phit_sh, phie_sh)
+    np.testing.assert_allclose(floored_sh, [1.0, 1.0, 1.0], atol=1e-12)
+    np.testing.assert_allclose(swe_sh, [1.0, 1.0, 1.0], atol=1e-12)
+    np.testing.assert_allclose(
+        phit_sh * (1.0 - floored_sh), phie_sh * (1.0 - swe_sh), atol=1e-12
+    )
+
 
 def test_workspace_end_to_end_organic_shale_vs_oil_sand(monkeypatch):
     """End-to-end /source_rock -> /porosity -> /saturation mirrors well 2-5-13 behavior."""

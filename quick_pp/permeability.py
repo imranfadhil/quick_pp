@@ -39,10 +39,10 @@ def choo_permeability(
     vclay,
     vsilt,
     phit,
-    B: Optional[float] = None,
+    B: Optional[Any] = None,
     A: Optional[float] = None,
     C: Optional[float] = None,
-    m: float = 2.0,
+    m: Any = 2.0,
     c_clay: float = 6.0,
     c_silt: float = 3.0,
 ):
@@ -51,17 +51,19 @@ def choo_permeability(
 
     $$k = \\frac{A \\cdot \\phi_t^B}{10^{c_{clay} V_{clay} + c_{silt} V_{silt}}}$$
 
-    When ``B`` is None, it is computed from cementation exponent ``m`` and
-    Choo pore-geometry constant ``C`` as ``B = m * ((2 / C) + 1) + 2``.
+    When ``B`` is None, it is computed from cementation exponent ``m`` (scalar or
+    depth-varying array, e.g. ``M_CALC``) and Choo pore-geometry constant ``C``
+    as ``B = m * ((2 / C) + 1) + 2``.
 
     Args:
         vclay (np.ndarray or float): Volume of clay in fraction.
         vsilt (np.ndarray or float): Volume of silt in fraction.
         phit (np.ndarray or float): Total porosity in fraction.
-        B (float, optional): Porosity exponent. If None, calculated from ``m`` and ``C``.
+        B (np.ndarray or float, optional): Porosity exponent. If None, calculated from ``m`` and ``C``.
         A (float, optional): Prefactor constant based on ``0.125 * rg**2 / 10``. Defaults to 1.65e7.
         C (float, optional): Choo pore-geometry constant used when ``B`` is None. Defaults to 1.78.
-        m (float, optional): Cementation exponent used when ``B`` is None. Defaults to 2.0.
+        m (np.ndarray or float, optional): Cementation exponent (scalar or continuous array) used when
+            ``B`` is None. Defaults to 2.0.
         c_clay (float, optional): Clay log10 attenuation coefficient. Defaults to 6.0.
         c_silt (float, optional): Silt log10 attenuation coefficient. Defaults to 3.0.
 
@@ -72,23 +74,48 @@ def choo_permeability(
     C_val = 1.78 if C is None else float(C)
     if C_val <= 0:
         raise ValueError("Choo constant C must be > 0")
-    B_val = float(m) * ((2.0 / C_val) + 1.0) + 2.0 if B is None else float(B)
+    if B is None:
+        if np.ndim(m) == 0:
+            B_val: Any = float(m) * ((2.0 / C_val) + 1.0) + 2.0
+        else:
+            B_val = np.asarray(m, dtype=float) * ((2.0 / C_val) + 1.0) + 2.0
+    else:
+        B_val = float(B) if np.ndim(B) == 0 else np.asarray(B, dtype=float)
+
+    b_arr = np.asarray(B_val, dtype=float)
+    b_finite = b_arr[np.isfinite(b_arr)]
+    b_log = (
+        f"{float(b_finite[0]):.3f}"
+        if b_arr.ndim == 0 and b_finite.size == 1
+        else (
+            f"median={float(np.median(b_finite)):.3f} [{float(np.min(b_finite)):.3f}-{float(np.max(b_finite)):.3f}]"
+            if b_finite.size > 0
+            else "nan"
+        )
+    )
     logger.debug(
-        f"Calculating Choo permeability with A={A_val}, B={B_val:.3f}, m={m}, C={C_val}, "
+        f"Calculating Choo permeability with A={A_val}, B={b_log}, C={C_val}, "
         f"c_clay={c_clay}, c_silt={c_silt}"
     )
     vc = np.asarray(vclay, dtype=float)
     vs = np.asarray(vsilt, dtype=float)
     phi = np.asarray(phit, dtype=float)
-    valid = np.isfinite(vc) & np.isfinite(vs) & np.isfinite(phi) & (phi > 0.0)
+    valid = (
+        np.isfinite(vc)
+        & np.isfinite(vs)
+        & np.isfinite(phi)
+        & (phi > 0.0)
+        & np.isfinite(b_arr)
+    )
     safe_phi = np.where(valid, phi, 0.1)
     safe_vc = np.where(valid, vc, 0.0)
     safe_vs = np.where(valid, vs, 0.0)
+    safe_b = np.where(valid, b_arr, 3.0)
     exponent = np.clip(float(c_clay) * safe_vc + float(c_silt) * safe_vs, -20.0, 20.0)
-    raw = A_val * np.power(safe_phi, B_val) / np.power(10.0, exponent)
+    raw = A_val * np.power(safe_phi, safe_b) / np.power(10.0, exponent)
     permeability = np.where(valid, raw, np.nan)
     _log_range("Choo permeability", permeability, unit="mD")
-    return _return_like(permeability, vclay, vsilt, phit)
+    return _return_like(permeability, vclay, vsilt, phit, m if B is None else B)
 
 
 def kozeny_carman_permeability(phit, S: float = 0.01):
@@ -415,6 +442,7 @@ def calibrate_empirical_permeability(
     phie=None,
     vbwi=None,
     mb_c_array=None,
+    m_array=None,
     use_thomas_stieber: bool = False,
     fit_exponents: bool = False,
     current_params: Optional[Dict[str, Any]] = None,
@@ -436,6 +464,7 @@ def calibrate_empirical_permeability(
         phie (array-like, optional): Matched effective porosity (fraction) for Modified Morris-Biggs.
         vbwi (array-like, optional): Matched bulk volume irreducible/bound water (fraction) for Modified Morris-Biggs.
         mb_c_array (array-like, optional): Per-sample Morris-Biggs C values (e.g., 79 gas / 250 oil under 'auto').
+        m_array (array-like, optional): Per-sample continuous cementation exponent m(z) for Choo when auto_B is active.
         use_thomas_stieber (bool, optional): Whether horizontal permeability is scaled by (1 - Vsh_lam).
         fit_exponents (bool, optional): When True and sample count/spread permit, fit exponents
             in addition to the scaling prefactor (bounded to physically realistic ranges).
@@ -539,11 +568,21 @@ def calibrate_empirical_permeability(
         cur_m = float(cur.get("m", 2.0))
         cur_C = float(cur.get("C", 1.78))
         cur_A = float(cur.get("A", 1.65e7))
-        cur_B = (
-            cur_m * ((2.0 / cur_C) + 1.0) + 2.0
-            if cur.get("auto_B") or cur.get("B") is None
-            else float(cur.get("B", 3.0))
-        )
+        if cur.get("auto_B") or cur.get("B") is None:
+            if m_array is not None:
+                m_arr = np.asarray(m_array, dtype=float).ravel()
+                if m_arr.shape != k_arr.shape:
+                    raise ValueError("m_array and cperm must have the same length")
+                m_v = np.where(
+                    np.isfinite(m_arr[mask]) & (m_arr[mask] > 0.5),
+                    m_arr[mask],
+                    cur_m,
+                )
+                cur_B: Any = m_v * ((2.0 / cur_C) + 1.0) + 2.0
+            else:
+                cur_B = cur_m * ((2.0 / cur_C) + 1.0) + 2.0
+        else:
+            cur_B = float(cur.get("B", 3.0))
         before_k = choo_permeability(
             vc_v, vs_v, p_v, B=cur_B, A=cur_A, c_clay=c_clay, c_silt=c_silt
         )
@@ -554,7 +593,7 @@ def calibrate_empirical_permeability(
             X = np.column_stack([np.ones(n), log_phi])
             sol = lsq_linear(X, y_log + shale_term, bounds=([2.0, 1.0], [9.0, 8.0]))
             A_opt = float(10.0 ** sol.x[0])
-            B_opt = float(sol.x[1])
+            B_opt: Any = float(sol.x[1])
             calibrated = {
                 "A": round(A_opt, 1),
                 "B": round(B_opt, 3),

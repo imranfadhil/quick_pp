@@ -617,6 +617,7 @@ export interface PermModelParams {
 	B: number;
 	C: number;
 	autoB: boolean;
+	useContinuousM: boolean;
 	cClay: number;
 	cSilt: number;
 	s: number;
@@ -1107,7 +1108,7 @@ class WorkbenchState {
 		editingField: null,
 		hoveredIdx: null,
 		showUnshiftedGhost: false,
-		showTieOverlay: true
+		showTieOverlay: false
 	});
 
 	// Right pane view mode
@@ -1814,6 +1815,7 @@ class WorkbenchState {
 		B: 3.0,
 		C: 1.78,
 		autoB: false,
+		useContinuousM: false,
 		cClay: 6.0,
 		cSilt: 3.0,
 		s: 0.01,

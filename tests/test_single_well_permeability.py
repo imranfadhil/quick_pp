@@ -703,3 +703,167 @@ def test_modified_morris_biggs_bounds_and_carbonate_matrix_porosity(perm_workspa
     assert r_tot.status_code == 200 and r_mat.status_code == 200
     assert r_mat.json()["matrix_porosity_used"] is True
     assert r_mat.json()["data"]["PERM"][5] < r_tot.json()["data"]["PERM"][5]
+
+
+def test_choo_continuous_m_core_and_calibration():
+    """choo_permeability and calibrate_empirical_permeability support depth-varying m(z) arrays."""
+    phi = np.array([0.12, 0.18, 0.24, 0.28])
+    vcl = np.array([0.12, 0.08, 0.05, 0.02])
+    vsi = np.array([0.06, 0.05, 0.04, 0.02])
+    m_arr = np.array([2.15, 1.95, 1.80, 1.70])
+
+    k_vec = choo_permeability(vcl, vsi, phi, B=None, A=2.5e6, C=1.78, m=m_arr)
+    k_expected = np.array(
+        [
+            choo_permeability(
+                vcl[i], vsi[i], phi[i], B=None, A=2.5e6, C=1.78, m=m_arr[i]
+            )
+            for i in range(len(phi))
+        ]
+    )
+    assert k_vec == pytest.approx(k_expected, rel=1e-9)
+
+    # Scalar inputs still return float
+    k_scalar = choo_permeability(0.05, 0.05, 0.20, B=None, A=1e6, C=1.78, m=2.0)
+    assert isinstance(k_scalar, float)
+
+    # NaN in m yields NaN permeability on that row without corrupting valid rows
+    m_with_nan = np.array([2.15, np.nan, 1.80, 1.70])
+    k_nan = choo_permeability(vcl, vsi, phi, B=None, A=2.5e6, C=1.78, m=m_with_nan)
+    assert np.isnan(k_nan[1])
+    assert np.all(np.isfinite(k_nan[[0, 2, 3]]))
+
+    # Calibration with fit_exponents=False recovers A exactly under continuous m(z)
+    cal = calibrate_empirical_permeability(
+        "choo",
+        k_vec,
+        phi,
+        vclay=vcl,
+        vsilt=vsi,
+        m_array=m_arr,
+        fit_exponents=False,
+        current_params={"A": 1e6, "m": 2.0, "C": 1.78, "auto_B": True},
+    )
+    assert cal["calibrated_params"]["A"] == pytest.approx(2.5e6, rel=1e-3)
+    assert cal["after"]["log10_rmse"] < 1e-3
+
+
+def test_workspace_choo_continuous_m_opt_in_and_fallback(perm_workspace):
+    """Workspace Choo permeability wires Step 4 M_CALC only when opt-in use_continuous_m=True and auto_B=True."""
+    client, pid, df = perm_workspace
+    base = f"/quick_pp/workspace/projects/{pid}/wells/W-PERM-1"
+
+    n = len(df)
+    m_vals = np.linspace(1.75, 2.25, n)
+    m_list: list[float | None] = [round(float(v), 4) for v in m_vals]
+    # Leave row 3 null to verify scalar-m fallback on missing M_CALC rows
+    m_list[3] = None
+
+    # 1. Opt-in disabled (default): constant m=2.0 is used even if m_calc is provided
+    r_const = client.post(
+        f"{base}/permeability",
+        json={
+            "method": "choo",
+            "auto_B": True,
+            "use_continuous_m": False,
+            "m": 2.0,
+            "C": 1.78,
+            "A": 1e6,
+            "depths": df["DEPTH"].tolist(),
+            "m_calc": m_list,
+        },
+    )
+    assert r_const.status_code == 200, r_const.text
+    body_const = r_const.json()
+    assert body_const["choo_continuous_m_used"] is False
+    assert body_const["choo_b_p10"] is None
+    assert body_const["choo_b_effective"] == pytest.approx(
+        2.0 * ((2.0 / 1.78) + 1.0) + 2.0, abs=1e-3
+    )
+
+    # 2. Opt-in enabled: M_CALC drives per-sample B(z), with row 3 falling back to scalar m=2.0
+    r_cont = client.post(
+        f"{base}/permeability",
+        json={
+            "method": "choo",
+            "auto_B": True,
+            "use_continuous_m": True,
+            "m": 2.0,
+            "C": 1.78,
+            "A": 1e6,
+            "depths": df["DEPTH"].tolist(),
+            "m_calc": m_list,
+        },
+    )
+    assert r_cont.status_code == 200, r_cont.text
+    body_cont = r_cont.json()
+    assert body_cont["choo_continuous_m_used"] is True
+    assert body_cont["choo_b_p10"] is not None
+    assert body_cont["choo_b_p90"] is not None
+    assert (
+        body_cont["choo_b_p10"]
+        < body_cont["choo_b_effective"]
+        < body_cont["choo_b_p90"]
+    )
+
+    p_const = body_const["data"]["PERM"]
+    p_cont = body_cont["data"]["PERM"]
+    # Shallow row (m=1.75 < 2.0) -> lower B -> higher perm; deep row (m=2.25 > 2.0) -> higher B -> lower perm
+    assert p_cont[0] > p_const[0]
+    assert p_cont[-1] < p_const[-1]
+    # Null M_CALC row falls back exactly to constant m=2.0
+    assert p_cont[3] == pytest.approx(p_const[3], rel=1e-6)
+
+    # 3. Explicit B (auto_B=False) ignores use_continuous_m
+    r_manual_b = client.post(
+        f"{base}/permeability",
+        json={
+            "method": "choo",
+            "auto_B": False,
+            "use_continuous_m": True,
+            "m": 2.0,
+            "B": 3.5,
+            "C": 1.78,
+            "A": 1e6,
+            "depths": df["DEPTH"].tolist(),
+            "m_calc": m_list,
+        },
+    )
+    assert r_manual_b.status_code == 200, r_manual_b.text
+    assert r_manual_b.json()["choo_continuous_m_used"] is False
+    assert r_manual_b.json()["choo_b_effective"] == pytest.approx(3.5, abs=1e-4)
+
+    # 4. Comparison endpoint respects use_continuous_m for Choo
+    r_cmp = client.post(
+        f"{base}/permeability_comparison",
+        json={
+            "method": "choo",
+            "auto_B": True,
+            "use_continuous_m": True,
+            "m": 2.0,
+            "C": 1.78,
+            "A": 1e6,
+            "depths": df["DEPTH"].tolist(),
+            "m_calc": m_list,
+        },
+    )
+    assert r_cmp.status_code == 200, r_cmp.text
+    assert r_cmp.json()["curves"]["choo"] == pytest.approx(p_cont, rel=1e-6)
+
+    # 5. Calibration endpoint respects use_continuous_m when fit_exponents=False
+    r_cal = client.post(
+        f"{base}/permeability/calibrate",
+        json={
+            "method": "choo",
+            "auto_B": True,
+            "use_continuous_m": True,
+            "m": 2.0,
+            "C": 1.78,
+            "A": 1e6,
+            "fit_exponents": False,
+            "depths": df["DEPTH"].tolist(),
+            "m_calc": m_list,
+        },
+    )
+    assert r_cal.status_code == 200, r_cal.text
+    assert "A" in r_cal.json()["calibrated_params"]

@@ -260,6 +260,7 @@
 				B: pp.autoB ? null : pp.B,
 				C: pp.C,
 				auto_B: pp.autoB,
+				use_continuous_m: pp.useContinuousM,
 				c_clay: pp.cClay,
 				c_silt: pp.cSilt,
 				s: pp.s,

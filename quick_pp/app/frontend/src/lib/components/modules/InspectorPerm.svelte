@@ -67,10 +67,100 @@
 		}
 	});
 
-	// Derived effective Choo porosity exponent B
+	// Continuous cementation exponent M_CALC availability & stats (from Step 4 Saturation)
+	let mCalcStats = $derived.by(() => {
+		const mArr = wellData.curves['M_CALC'];
+		if (!Array.isArray(mArr) || mArr.length === 0) return null;
+		const indices =
+			wellData.visibleIndices.length > 0
+				? wellData.visibleIndices
+				: mArr.map((_, i) => i);
+		const vals: number[] = [];
+		for (const idx of indices) {
+			const v = mArr[idx];
+			if (Number.isFinite(v) && v > 0.5 && v <= 5.0) {
+				vals.push(v);
+			}
+		}
+		if (vals.length === 0) return null;
+		vals.sort((a, b) => a - b);
+		const pct = (p: number) => {
+			const pos = (vals.length - 1) * p;
+			const lo = Math.floor(pos);
+			const hi = Math.ceil(pos);
+			return lo === hi ? vals[lo] : vals[lo] + (vals[hi] - vals[lo]) * (pos - lo);
+		};
+		const min = vals[0];
+		const max = vals[vals.length - 1];
+		return {
+			count: vals.length,
+			total: indices.length,
+			coveragePct: (vals.length / Math.max(indices.length, 1)) * 100,
+			min,
+			p10: pct(0.1),
+			p50: pct(0.5),
+			p90: pct(0.9),
+			max,
+			isVarying: max - min > 1e-3
+		};
+	});
+
+	let hasMCalcCurve = $derived(mCalcStats !== null);
+	let chooContinuousMActive = $derived(pp.autoB && pp.useContinuousM && hasMCalcCurve);
+
+	// Petrophysical guardrail when coupling Step 4 M_CALC into Choo B = m*(2/C + 1) + 2
+	let chooContinuousMCaution = $derived.by((): { tone: 'amber' | 'neutral'; text: string } | null => {
+		if (!chooContinuousMActive) return null;
+		const sp = workbench.saturationParams;
+		if (!sp.applyContinuousM) return null;
+		const model = sp.continuousMModel;
+		if (model === 'byrnes_cluff') {
+			return {
+				tone: 'amber',
+				text: 'Byrnes-Cluff lowers electrical m at low φ (surface conductance / slot pores), which lowers B and can inflate Choo permeability in tight sands.'
+			};
+		}
+		if (model === 'borai') {
+			return {
+				tone: 'amber',
+				text: 'Borai lowers electrical m at low φ (carbonate vugs/fractures), which lowers B and can inflate Choo permeability in tight rock.'
+			};
+		}
+		if (model === 'shell_lucia') {
+			return {
+				tone: 'amber',
+				text: 'Shell tight-carbonate m spikes at low φ (high B), and Choo is formulated for clastic Sand-Silt-Clay.'
+			};
+		}
+		if (model === 'calibrated') {
+			if (Math.abs((sp.a ?? 1.0) - 1.0) > 0.02) {
+				return {
+					tone: 'amber',
+					text: `Choo assumes unit tortuosity (a = 1.0), whereas Step 4 water-leg m was paired with a = ${fmtNum(sp.a, 2)}.`
+				};
+			}
+			return {
+				tone: 'neutral',
+				text: 'Ensure water-leg M_CALC reflects clean-sand tortuosity; shaly apparent m can double-count Choo clay attenuation.'
+			};
+		}
+		return null;
+	});
+
+	// Derived effective Choo porosity exponent B (scalar or P50/P10-P90 from M_CALC)
 	let chooDerivedB = $derived(
 		pp.C > 0 ? pp.m * (2.0 / pp.C + 1.0) + 2.0 : pp.B
 	);
+	let chooDerivedBStats = $derived.by(() => {
+		if (!chooContinuousMActive || !mCalcStats || pp.C <= 0) return null;
+		const factor = 2.0 / pp.C + 1.0;
+		return {
+			p50: mCalcStats.p50 * factor + 2.0,
+			p10: mCalcStats.p10 * factor + 2.0,
+			p90: mCalcStats.p90 * factor + 2.0,
+			isVarying: mCalcStats.isVarying
+		};
+	});
 
 	// SCAL Swirr quick-fill presets (from project-level MultiWellSwirr fit, if available)
 	const scalSwirrPresets = $derived.by(() => {
@@ -172,6 +262,7 @@
 			pp.B = 3.0;
 			pp.C = 1.78;
 			pp.autoB = true;
+			pp.useContinuousM = false;
 			pp.cClay = 6.0;
 			pp.cSilt = 3.0;
 		} else if (pp.method === 'kozeny_carman') {
@@ -552,14 +643,74 @@
 					/>
 				</label>
 				{#if pp.autoB}
-					<NumericScrubber
-						label="Cementation m"
-						bind:value={pp.m}
-						min={1.0}
-						max={4.0}
-						step={0.05}
-						onrun={() => executePerm(false)}
-					/>
+					{#if hasMCalcCurve && mCalcStats}
+						<div class="my-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-2 py-1.5 text-[10px]">
+							<label class="flex cursor-pointer items-center justify-between gap-2 font-medium text-[var(--text-primary)]">
+								<span
+									class="flex items-center gap-1.5"
+									title="Use depth-varying M_CALC curve from Step 4 Saturation to compute B(z) = M_CALC(z)·((2/C) + 1) + 2 (falls back to constant m on null rows)"
+								>
+									<input
+										type="checkbox"
+										bind:checked={pp.useContinuousM}
+										onchange={() => executePerm(false)}
+										class="h-3.5 w-3.5"
+									/>
+									<span>Use continuous M_CALC (Step 4)</span>
+								</span>
+								<span class="mono-num rounded-2xs bg-[var(--bg-surface)] px-1 py-0.5 text-[9px] font-semibold text-[var(--text-secondary)]">
+									{mCalcStats.isVarying
+										? `P50 ${fmtNum(mCalcStats.p50, 2)}`
+										: fmtNum(mCalcStats.p50, 2)}
+								</span>
+							</label>
+							{#if pp.useContinuousM}
+								<div class="mt-0.5 text-[9.5px] leading-snug text-[var(--text-secondary)]">
+									{#if mCalcStats.isVarying}
+										<span class="mono-num">M_CALC</span> P10–P90: <span class="mono-num font-semibold">{fmtNum(mCalcStats.p10, 2)}–{fmtNum(mCalcStats.p90, 2)}</span>
+									{:else}
+										<span class="mono-num">M_CALC</span> is constant at <span class="mono-num font-semibold">{fmtNum(mCalcStats.p50, 2)}</span> in this interval
+									{/if}
+									{#if mCalcStats.coveragePct < 99.9}
+										· {fmtNum(mCalcStats.coveragePct, 0)}% valid (nulls fall back to constant <span class="mono-num">m</span>)
+									{/if}
+								</div>
+								{#if chooContinuousMCaution}
+									<div
+										class="mt-1 rounded-xs border px-1.5 py-1 text-[9.5px] leading-snug {chooContinuousMCaution.tone === 'amber'
+											? 'border-amber-200 bg-amber-50/90 text-amber-950'
+											: 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-muted)]'}"
+									>
+										{chooContinuousMCaution.text}
+									</div>
+								{/if}
+							{/if}
+						</div>
+					{/if}
+					{#if !chooContinuousMActive || (mCalcStats && mCalcStats.coveragePct < 99.9)}
+						<NumericScrubber
+							label={chooContinuousMActive ? 'Fallback m (null rows)' : 'Cementation m'}
+							bind:value={pp.m}
+							min={1.0}
+							max={4.0}
+							step={0.05}
+							onrun={() => executePerm(false)}
+						/>
+						{#if !chooContinuousMActive && Math.abs(pp.m - workbench.saturationParams.m) > 0.005}
+							<div class="flex justify-end pb-0.5">
+								<button
+									type="button"
+									onclick={() => {
+										pp.m = Number(workbench.saturationParams.m.toFixed(3));
+										void executePerm(false);
+									}}
+									class="text-[9.5px] font-medium text-[var(--accent-primary)] hover:underline"
+								>
+									Sync Step 4 scalar m ({fmtNum(workbench.saturationParams.m, 2)})
+								</button>
+							</div>
+						{/if}
+					{/if}
 					<NumericScrubber
 						label="Pore Geometry C"
 						bind:value={pp.C}
@@ -569,8 +720,20 @@
 						onrun={() => executePerm(false)}
 					/>
 					<div class="flex items-center justify-between rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[10px]">
-						<span class="text-[var(--text-muted)]">Derived Porosity Exp B</span>
-						<span class="mono-num font-semibold text-[var(--text-primary)]">{fmtNum(chooDerivedB, 3)}</span>
+						<span class="text-[var(--text-muted)]">
+							{chooDerivedBStats ? 'Derived Porosity Exp B (M_CALC)' : 'Derived Porosity Exp B'}
+						</span>
+						<span class="mono-num font-semibold text-[var(--text-primary)]">
+							{#if chooDerivedBStats}
+								{#if chooDerivedBStats.isVarying}
+									{fmtNum(chooDerivedBStats.p50, 3)} <span class="font-normal text-[var(--text-muted)]">({fmtNum(chooDerivedBStats.p10, 2)}–{fmtNum(chooDerivedBStats.p90, 2)})</span>
+								{:else}
+									{fmtNum(chooDerivedBStats.p50, 3)}
+								{/if}
+							{:else}
+								{fmtNum(chooDerivedB, 3)}
+							{/if}
+						</span>
 					</div>
 				{:else}
 					<NumericScrubber

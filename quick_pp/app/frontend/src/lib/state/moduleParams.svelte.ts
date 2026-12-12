@@ -111,6 +111,7 @@ export const SINGLE_WELL_REGIONAL_DEFAULTS: Record<ParamModuleKey, Record<string
 		B: 3.0,
 		C: 1.78,
 		autoB: false,
+		useContinuousM: false,
 		cClay: 6.0,
 		cSilt: 3.0,
 		s: 0.01,

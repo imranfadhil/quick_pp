@@ -6538,26 +6538,26 @@
 			const models =
 				basisMode === 'total'
 					? ([
-							{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', short: 'Archie', color: '#64748B', method: 'archie' },
-							{ key: 'SWT_WAXMAN', label: 'Waxman-Smits (SWT)', short: 'WS', color: '#2563EB', method: 'waxman_smits' },
-							{ key: 'SWT_SIMANDOUX', label: 'Simandoux (SWT)', short: 'Sim', color: '#D97706', method: 'simandoux' },
-							{ key: 'SWT_INDONESIAN', label: 'Indonesian (SWT)', short: 'Indon', color: '#059669', method: 'indonesian' },
-							{ key: 'SWT_DUAL_WATER', label: 'Dual Water (SWT)', short: 'DW', color: '#7C3AED', method: 'dual_water' }
+							{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', short: 'Archie', color: '#64748B', method: 'archie', derivedFromSwt: false },
+							{ key: 'SWT_WAXMAN', label: 'Waxman-Smits (SWT)', short: 'WS', color: '#2563EB', method: 'waxman_smits', derivedFromSwt: false },
+							{ key: 'SWT_SIMANDOUX', label: 'Simandoux (SWT)', short: 'Sim', color: '#D97706', method: 'simandoux', derivedFromSwt: false },
+							{ key: 'SWT_INDONESIAN', label: 'Indonesian (SWT)', short: 'Indon', color: '#059669', method: 'indonesian', derivedFromSwt: false },
+							{ key: 'SWT_DUAL_WATER', label: 'Dual Water (SWT)', short: 'DW', color: '#7C3AED', method: 'dual_water', derivedFromSwt: false }
 						] as const)
 					: basisMode === 'effective'
 						? ([
-								{ key: 'SWE_ARCHIE', label: 'Archie (SWE)', short: 'Archie', color: '#64748B', method: 'archie' },
-								{ key: 'SWE_WAXMAN', label: 'Waxman-Smits (SWE)', short: 'WS', color: '#2563EB', method: 'waxman_smits' },
-								{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', short: 'Sim', color: '#D97706', method: 'simandoux' },
-								{ key: 'SWE_INDONESIAN', label: 'Indonesian (SWE)', short: 'Indon', color: '#059669', method: 'indonesian' },
-								{ key: 'SWE_DUAL_WATER', label: 'Dual Water (SWE)', short: 'DW', color: '#7C3AED', method: 'dual_water' }
+								{ key: 'SWE_ARCHIE', label: 'Archie (SWE)', short: 'Archie', color: '#64748B', method: 'archie', derivedFromSwt: true },
+								{ key: 'SWE_WAXMAN', label: 'Waxman-Smits (SWE)', short: 'WS', color: '#2563EB', method: 'waxman_smits', derivedFromSwt: true },
+								{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', short: 'Sim', color: '#D97706', method: 'simandoux', derivedFromSwt: false },
+								{ key: 'SWE_INDONESIAN', label: 'Indonesian (SWE)', short: 'Indon', color: '#059669', method: 'indonesian', derivedFromSwt: false },
+								{ key: 'SWE_DUAL_WATER', label: 'Dual Water (SWE)', short: 'DW', color: '#7C3AED', method: 'dual_water', derivedFromSwt: true }
 							] as const)
 						: ([
-								{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', short: 'Archie(t)', color: '#64748B', method: 'archie' },
-								{ key: 'SWT_WAXMAN', label: 'Waxman-Smits (SWT)', short: 'WS(t)', color: '#2563EB', method: 'waxman_smits' },
-								{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', short: 'Sim(e)', color: '#D97706', method: 'simandoux' },
-								{ key: 'SWE_INDONESIAN', label: 'Indonesian (SWE)', short: 'Indon(e)', color: '#059669', method: 'indonesian' },
-								{ key: 'SWT_DUAL_WATER', label: 'Dual Water (SWT)', short: 'DW(t)', color: '#7C3AED', method: 'dual_water' }
+								{ key: 'SWT_ARCHIE', label: 'Archie (SWT)', short: 'Archie(t)', color: '#64748B', method: 'archie', derivedFromSwt: false },
+								{ key: 'SWT_WAXMAN', label: 'Waxman-Smits (SWT)', short: 'WS(t)', color: '#2563EB', method: 'waxman_smits', derivedFromSwt: false },
+								{ key: 'SWE_SIMANDOUX', label: 'Simandoux (SWE)', short: 'Sim(e)', color: '#D97706', method: 'simandoux', derivedFromSwt: false },
+								{ key: 'SWE_INDONESIAN', label: 'Indonesian (SWE)', short: 'Indon(e)', color: '#059669', method: 'indonesian', derivedFromSwt: false },
+								{ key: 'SWT_DUAL_WATER', label: 'Dual Water (SWT)', short: 'DW(t)', color: '#7C3AED', method: 'dual_water', derivedFromSwt: false }
 							] as const);
 
 			// Clay-bound water floor Swb (prefer backend SWB curve, fallback to 1 - PHIE / PHIT)
@@ -6612,15 +6612,40 @@
 					const depth = deptAll[idx];
 					if (!Number.isFinite(depth)) continue;
 					const coal = isCoalIdx(idx);
+					const vsh = getVshale(idx);
 					const modelValue = modelSw[idx];
+					// In All SWE mode, SWT->SWE conversion SWE = (SWT - Swb)/(1 - Swb) has
+					// error gain PHIT/PHIE = 1/(1 - Swb) and becomes singular in non-reservoir
+					// shales (low PHIE, high Swb, or high Vsh), causing rail-to-rail 0<->1 spikes.
+					let singularSwe = false;
+					if (basisMode === 'effective' && model.derivedFromSwt) {
+						const pt = phitRaw[idx];
+						const pe = phieRaw[idx];
+						const swbLocal =
+							Number.isFinite(pt) && pt > 1e-4 && Number.isFinite(pe) && pe >= 0
+								? Math.max(0, Math.min(1, 1 - pe / pt))
+								: Number.isFinite(swbCurve[idx])
+									? swbCurve[idx]
+									: 0;
+						if (
+							(Number.isFinite(pe) && pe < 0.015) ||
+							swbLocal > 0.75 ||
+							(Number.isFinite(vsh) && vsh > 0.75)
+						) {
+							singularSwe = true;
+						}
+					}
 					xs.push(
-						!coal && Number.isFinite(modelValue) && modelValue >= 0 && modelValue <= 1
+						!coal &&
+							!singularSwe &&
+							Number.isFinite(modelValue) &&
+							modelValue >= 0 &&
+							modelValue <= 1
 							? modelValue
 							: null
 					);
 					ys.push(toDispDepth(depth));
 					customIdx.push(idx);
-					const vsh = getVshale(idx);
 					vshAtDepth.push(!coal && Number.isFinite(vsh) && vsh >= 0 && vsh <= 1 ? vsh : null);
 				}
 				const isSelected = workbench.saturationParams.method === model.method;
@@ -16390,7 +16415,7 @@
 				{:else if swCompBasisMode === 'total'}
 					All models aligned on Total porosity basis (PHIT · (1 − Swt))
 				{:else}
-					All models aligned on Effective porosity basis (PHIE · (1 − Swe))
+					All models aligned on Effective basis (PHIE·(1−Swe)); SWT-derived models masked in non-reservoir shales (PHIE &lt; 1.5 p.u., Swb &gt; 0.75, or Vsh &gt; 0.75)
 				{/if}
 			</span>
 		</div>
