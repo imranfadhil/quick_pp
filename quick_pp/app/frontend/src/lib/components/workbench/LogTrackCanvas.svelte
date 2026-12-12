@@ -19,6 +19,7 @@
 		type LithologyTrackSpec
 	} from '$lib/utils/petrophysicsColors';
 	import { fmtNum, fmtPerm } from '$lib/utils/formatters';
+	import { classifyIntervalOverlay } from '$lib/utils/dataGrid';
 	import { depthAxisTicks, depthFromMeters, depthToMeters } from '$lib/utils/depthUnits';
 	import { analyzeTiePointSegments, type TieSegmentSeverity } from '$lib/utils/coreDepthShift';
 	import { scaleLithologyForPlot, stackFluidPoreVolumes } from '$lib/utils/lithologyPlot';
@@ -1409,13 +1410,15 @@
 			const lo = Math.min(tPlot, bPlot);
 			const hi = Math.max(tPlot, bPlot);
 			if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
-			const status = hi < viewMin ? 'above' : lo > viewMax ? 'below' : 'in-view';
+			const metrics = classifyIntervalOverlay(lo, hi, viewMin, viewMax);
+			if (!metrics) return null;
 			return {
 				kind: 'interval' as const,
 				top: lo,
 				bottom: hi,
 				label: target.label,
-				status,
+				status: metrics.status,
+				metrics,
 				target
 			};
 		}
@@ -7884,14 +7887,48 @@
 			{#if focusedTableOverlay}
 				{#if focusedTableOverlay.status === 'in-view'}
 					{#if focusedTableOverlay.kind === 'interval'}
-						{@const selBox = intervalToOverlayBox(
-							focusedTableOverlay.top,
-							focusedTableOverlay.bottom
-						)}
-						{#if selBox !== null}
+						{@const m = focusedTableOverlay.metrics}
+						{#if m.useEdgeBracketOnly}
+							<!-- Wide/enclosing interval: show slim left-edge bracket + dismissible chip instead of washing the whole plot blue -->
 							<div
-								style="top: {selBox.topPct}%; height: {selBox.heightPct}%; min-height: 3px;"
-								class="pointer-events-none absolute right-0 left-0 z-15 border-y border-dashed border-sky-500/75 bg-sky-400/10"
+								style="top: {m.topPct}%; height: {m.heightPct}%; min-height: 4px;"
+								class="pointer-events-none absolute left-0 z-15 w-[3px] bg-sky-500/80"
+							></div>
+							{#if m.topInView}
+								<div
+									style="top: {m.topPct}%;"
+									class="pointer-events-none absolute right-0 left-0 z-15 border-t border-dashed border-sky-500/75"
+								></div>
+							{/if}
+							{#if m.bottomInView}
+								<div
+									style="top: {m.topPct + m.heightPct}%;"
+									class="pointer-events-none absolute right-0 left-0 z-15 border-t border-dashed border-sky-500/75"
+								></div>
+							{/if}
+							<div
+								class="mono-num pointer-events-auto absolute top-1.5 left-2 z-25 flex items-center gap-1 rounded-full border border-sky-400/80 bg-sky-50/90 px-2 py-0.5 text-[9.5px] font-semibold text-sky-900 shadow-xs backdrop-blur-xs"
+							>
+								<span>
+									{focusedTableOverlay.label ? `${focusedTableOverlay.label} · ` : 'Interval: '}
+									{formatLogDepth(focusedTableOverlay.top)}–{formatLogDepth(focusedTableOverlay.bottom)}
+								</span>
+								<button
+									type="button"
+									onclick={() => workbench.setFocusedTableDepth(null)}
+									title="Clear depth highlight"
+									aria-label="Clear depth highlight"
+									class="ml-0.5 inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/80 hover:text-sky-950"
+								>
+									×
+								</button>
+							</div>
+						{:else}
+							<div
+								style="top: {m.topPct}%; height: {m.heightPct}%; min-height: 3px;"
+								class="pointer-events-none absolute right-0 left-0 z-15 border-l-2 border-l-sky-500/80 bg-sky-400/8 {m.topInView
+									? 'border-t border-dashed border-t-sky-500/75'
+									: ''} {m.bottomInView ? 'border-b border-dashed border-b-sky-500/75' : ''}"
 							></div>
 						{/if}
 					{:else}
@@ -7904,23 +7941,36 @@
 						{/if}
 					{/if}
 				{:else}
-					<button
-						type="button"
-						onclick={panToFocusedTableTarget}
-						title="Selected table row is outside the current depth window. Click to navigate."
-						class="mono-num pointer-events-auto absolute left-2 z-25 flex cursor-pointer items-center gap-1 rounded-full border border-sky-400/80 bg-sky-50/95 px-2 py-0.5 text-[9.5px] font-semibold text-sky-900 shadow-xs backdrop-blur-xs transition-colors hover:bg-sky-100 {focusedTableOverlay.status ===
+					<div
+						class="mono-num pointer-events-auto absolute left-2 z-25 flex items-center gap-1 rounded-full border border-sky-400/80 bg-sky-50/95 px-2 py-0.5 text-[9.5px] font-semibold text-sky-900 shadow-xs backdrop-blur-xs {focusedTableOverlay.status ===
 						'above'
 							? 'top-1.5'
 							: 'bottom-1.5'}"
 					>
-						<span>{focusedTableOverlay.status === 'above' ? '↑' : '↓'}</span>
-						<span>
-							{focusedTableOverlay.label ? `${focusedTableOverlay.label} · ` : 'Selected: '}
-							{focusedTableOverlay.kind === 'interval'
-								? `${formatLogDepth(focusedTableOverlay.top)}–${formatLogDepth(focusedTableOverlay.bottom)}`
-								: formatLogDepth(focusedTableOverlay.depth)}
-						</span>
-					</button>
+						<button
+							type="button"
+							onclick={panToFocusedTableTarget}
+							title="Selected table row is outside the current depth window. Click to navigate."
+							class="flex cursor-pointer items-center gap-1 hover:text-sky-700"
+						>
+							<span>{focusedTableOverlay.status === 'above' ? '↑' : '↓'}</span>
+							<span>
+								{focusedTableOverlay.label ? `${focusedTableOverlay.label} · ` : 'Selected: '}
+								{focusedTableOverlay.kind === 'interval'
+									? `${formatLogDepth(focusedTableOverlay.top)}–${formatLogDepth(focusedTableOverlay.bottom)}`
+									: formatLogDepth(focusedTableOverlay.depth)}
+							</span>
+						</button>
+						<button
+							type="button"
+							onclick={() => workbench.setFocusedTableDepth(null)}
+							title="Clear depth highlight"
+							aria-label="Clear depth highlight"
+							class="ml-0.5 inline-flex h-3.5 w-3.5 cursor-pointer items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/80 hover:text-sky-950"
+						>
+							×
+						</button>
+					</div>
 				{/if}
 			{/if}
 

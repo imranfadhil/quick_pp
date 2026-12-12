@@ -15,6 +15,7 @@
 		type GridCellMeta,
 		type GridColumn
 	} from '$lib/components/workbench/CompactDataGrid.svelte';
+	import type { GridCellChange } from '$lib/utils/dataGrid';
 	import type { RowDepthTarget } from '$lib/utils/depthNavigation';
 	import {
 		analyzePerfGroups,
@@ -806,7 +807,7 @@
 		{ key: 'top', label: 'Top', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'bottom', label: 'Bottom', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'bit_size', label: 'Bit', unit: 'in', numeric: true, decimals: 3, editable: true },
-		{ key: 'mud_type', label: 'Mud', editable: true },
+		{ key: 'mud_type', label: 'Mud', editable: true, options: ['WBM', 'OBM', 'SBM'] },
 		{ key: 'mud_weight', label: 'MW', unit: 'ppg', numeric: true, decimals: 2, editable: true },
 		{ key: 'bht', label: 'BHT', unit: '°C', numeric: true, decimals: 1, editable: true },
 		{
@@ -864,7 +865,12 @@
 		},
 		{ key: 'rw_ref', label: 'Rw Ref', unit: 'Ωm', numeric: true, decimals: 4, editable: true },
 		{ key: 'rw_ref_temp_c', label: 'Ref T', unit: '°C', numeric: true, decimals: 1, editable: true },
-		{ key: 'salinity_source', label: 'Source', editable: true },
+		{
+			key: 'salinity_source',
+			label: 'Source',
+			editable: true,
+			options: ['water_sample', 'water_chemistry', 'pickett', 'sp', 'regional', 'assumed']
+		},
 		{ key: 'oil_api', label: 'Oil API', unit: '°API', numeric: true, decimals: 1, editable: true },
 		{ key: 'gor_scf_stb', label: 'GOR', unit: 'scf/stb', numeric: true, decimals: 0, editable: true },
 		{ key: 'gas_sg', label: 'Gas SG', unit: 'air=1', numeric: true, decimals: 3, editable: true },
@@ -873,7 +879,12 @@
 	];
 
 	const CONTACT_COLS: GridColumn[] = [
-		{ key: 'type', label: 'Contact Type', editable: true },
+		{
+			key: 'type',
+			label: 'Contact Type',
+			editable: true,
+			options: ['OWC', 'GOC', 'GWC', 'FWL', 'ODT', 'WUT', 'GDT']
+		},
 		{ key: 'depth', label: 'Depth (TVDss)', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'depth_md', label: 'Depth (MDDF)', unit: 'm', numeric: true, decimals: 1, editable: false }
 	];
@@ -883,8 +894,13 @@
 		{ key: 'top', label: 'Top', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'bottom', label: 'Bottom', unit: 'm', numeric: true, decimals: 1, editable: true },
 		{ key: 'description', label: 'Description', editable: true },
-		{ key: 'test_type', label: 'Test', editable: true },
-		{ key: 'fluid_type', label: 'Fluid', editable: true },
+		{ key: 'test_type', label: 'Test', editable: true, options: ['DST', 'MDT', 'RFT', 'PLT', 'Perf'] },
+		{
+			key: 'fluid_type',
+			label: 'Fluid',
+			editable: true,
+			options: ['Oil', 'Gas', 'Condensate', 'Water', 'Oil+Water', 'Gas+Water', 'Dry']
+		},
 		{ key: 'kh_reported', label: 'kh', unit: 'mD·m', numeric: true, decimals: 1, editable: true }
 	];
 
@@ -969,14 +985,16 @@
 		return null;
 	}
 
-	function handlePerfCellChange(rowIndex: number, key: string, newValue: any) {
-		if (isPerfDstField(key)) {
-			wellData.perforations = syncPerfGroupCellEdit(
-				wellData.perforations,
-				rowIndex,
-				key,
-				newValue
-			);
+	function handlePerfCellsChange(changes: GridCellChange[]) {
+		for (const ch of changes) {
+			if (isPerfDstField(ch.key)) {
+				wellData.perforations = syncPerfGroupCellEdit(
+					wellData.perforations,
+					ch.rowIndex,
+					ch.key,
+					ch.newValue
+				);
+			}
 		}
 		void saveCurrentTab();
 	}
@@ -1059,8 +1077,20 @@
 	const SCAL_KR_COLS: GridColumn[] = [
 		{ key: 'sample_name', label: 'Sample', editable: true },
 		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 2, editable: true },
-		{ key: 'process', label: 'Process', editable: true, width: '84px' },
-		{ key: 'method', label: 'Method', editable: true, width: '96px' },
+		{
+			key: 'process',
+			label: 'Process',
+			editable: true,
+			width: '84px',
+			options: ['imbibition', 'drainage']
+		},
+		{
+			key: 'method',
+			label: 'Method',
+			editable: true,
+			width: '96px',
+			options: ['steady_state', 'unsteady_state', 'centrifuge']
+		},
 		{
 			key: 'porosity',
 			label: 'CPORE',
@@ -1113,14 +1143,26 @@
 		{ key: 'sample_name', label: 'Sample', editable: false },
 		{ key: 'depth', label: 'Depth', unit: 'm', numeric: true, decimals: 2, editable: false },
 		{ key: 'base_perm_md', label: 'Base k', unit: 'mD', numeric: true, decimals: 2, editable: true },
-		{ key: 'base_perm_type', label: 'Base k type', editable: true, width: '90px' },
+		{
+			key: 'base_perm_type',
+			label: 'Base k type',
+			editable: true,
+			width: '90px',
+			options: ['ko_swc', 'kw_sor', 'kair', 'klinkenberg']
+		},
 		{ key: 'mu_w_cp', label: 'μw', unit: 'cP', numeric: true, decimals: 3, editable: true },
 		{ key: 'mu_o_cp', label: 'μo', unit: 'cP', numeric: true, decimals: 3, editable: true },
 		{ key: 'temperature_c', label: 'Temp', unit: 'degC', numeric: true, decimals: 1, editable: true },
 		{ key: 'net_stress_psi', label: 'Net stress', unit: 'psi', numeric: true, decimals: 0, editable: true },
 		{ key: 'amott_index', label: 'Amott-Harvey', numeric: true, decimals: 2, editable: true },
 		{ key: 'usbm_index', label: 'USBM', numeric: true, decimals: 2, editable: true },
-		{ key: 'wettability', label: 'Wettability', editable: true, width: '90px' },
+		{
+			key: 'wettability',
+			label: 'Wettability',
+			editable: true,
+			width: '90px',
+			options: ['water_wet', 'mixed_wet', 'oil_wet', 'neutral']
+		},
 		{ key: 'remarks', label: 'Remarks', editable: true }
 	];
 	const KR_COND_FIELDS = SCAL_KR_COND_COLS.map((c) => c.key).filter(
@@ -1504,7 +1546,7 @@
 		}
 	});
 
-	async function handleSurveyCellChange(_rowIndex: number, _key: string, _newValue: any) {
+	async function handleSurveyCellsChange(_changes: GridCellChange[]) {
 		recomputeSurveyTrajectoryLocally();
 		await saveCurrentTab();
 	}
@@ -2562,39 +2604,41 @@
 		}
 	}
 
-	async function handleScalCellChange(rowIndex: number, key: string, _newValue: any) {
-		const row = wellData.scalPc[rowIndex];
-		if (
-			row &&
-			['porosity', 'permeability', 'depth', 'sample_name', 'experiment_type'].includes(key)
-		) {
-			const sname = String(row.sample_name || '').trim();
-			if (sname) {
-				const por =
-					row.porosity !== null &&
-					row.porosity !== undefined &&
-					Number.isFinite(Number(row.porosity))
-						? Number(row.porosity)
+	async function handleScalCellsChange(changes: GridCellChange[]) {
+		for (const ch of changes) {
+			const row = wellData.scalPc[ch.rowIndex];
+			if (
+				row &&
+				['porosity', 'permeability', 'depth', 'sample_name', 'experiment_type'].includes(ch.key)
+			) {
+				const sname = String(row.sample_name || '').trim();
+				if (sname) {
+					const por =
+						row.porosity !== null &&
+						row.porosity !== undefined &&
+						Number.isFinite(Number(row.porosity))
+							? Number(row.porosity)
+							: null;
+					const normPor = por !== null ? (por > 1.0 ? por / 100.0 : por) : null;
+					const perm =
+						row.permeability !== null &&
+						row.permeability !== undefined &&
+						Number.isFinite(Number(row.permeability))
+							? Number(row.permeability)
+							: null;
+					const depth = Number.isFinite(Number(row.depth)) ? Number(row.depth) : null;
+					const expType = row.experiment_type
+						? String(row.experiment_type).trim().toLowerCase()
 						: null;
-				const normPor = por !== null ? (por > 1.0 ? por / 100.0 : por) : null;
-				const perm =
-					row.permeability !== null &&
-					row.permeability !== undefined &&
-					Number.isFinite(Number(row.permeability))
-						? Number(row.permeability)
-						: null;
-				const depth = Number.isFinite(Number(row.depth)) ? Number(row.depth) : null;
-				const expType = row.experiment_type
-					? String(row.experiment_type).trim().toLowerCase()
-					: null;
 
-				for (const r of wellData.scalPc) {
-					if (String(r.sample_name || '').trim() === sname) {
-						if (key === 'porosity') r.porosity = normPor;
-						if (key === 'permeability') r.permeability = perm;
-						if (key === 'depth' && depth !== null) r.depth = depth;
-						if (key === 'experiment_type' && expType) r.experiment_type = expType;
-						r.rock_type = projectData.classifyRockType(r.porosity, r.permeability);
+					for (const r of wellData.scalPc) {
+						if (String(r.sample_name || '').trim() === sname) {
+							if (ch.key === 'porosity') r.porosity = normPor;
+							if (ch.key === 'permeability') r.permeability = perm;
+							if (ch.key === 'depth' && depth !== null) r.depth = depth;
+							if (ch.key === 'experiment_type' && expType) r.experiment_type = expType;
+							r.rock_type = projectData.classifyRockType(r.porosity, r.permeability);
+						}
 					}
 				}
 			}
@@ -2659,13 +2703,16 @@
 		statusMsg = `Filled facies for ${applied} ${applied === 1 ? 'plug' : 'plugs'} ✓`;
 	}
 
-	async function handleCoreCellChange(rowIndex: number, _key: string, _newValue: any) {
-		const row = wellData.coreSamples[rowIndex];
-		if (row) {
-			if (row.porosity !== null && row.porosity !== undefined && Number(row.porosity) > 1.0) {
-				row.porosity = Number(row.porosity) / 100.0;
+	async function handleCoreCellsChange(changes: GridCellChange[]) {
+		const touched = new Set(changes.map((c) => c.rowIndex));
+		for (const rowIndex of touched) {
+			const row = wellData.coreSamples[rowIndex];
+			if (row) {
+				if (row.porosity !== null && row.porosity !== undefined && Number(row.porosity) > 1.0) {
+					row.porosity = Number(row.porosity) / 100.0;
+				}
+				row.rock_type = projectData.classifyRockType(row.porosity, row.permeability);
 			}
-			row.rock_type = projectData.classifyRockType(row.porosity, row.permeability);
 		}
 		await saveCurrentTab();
 	}
@@ -4165,7 +4212,7 @@
 				editable={true}
 				getRowDepthTarget={(row) => intervalTargetFromRow(row, 'top', 'bottom', 'name')}
 				emptyMessage='No hole sections defined. Add intervals above (Bit Size, Mud Type, MW, BHT, Salinity, Rmf, Filt ρ), click "Seed from LAS Header", or paste from Excel.'
-				oncellchange={() => saveCurrentTab()}
+				oncellschange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4331,7 +4378,7 @@
 						editable={true}
 						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'name')}
 						emptyMessage="No formation tops. Add above, drag markers on log, or paste from Excel."
-						oncellchange={() => saveCurrentTab()}
+						oncellschange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
 						ondeleteRow={handleDeleteRow}
 						ondeleteRows={handleDeleteRows}
@@ -4454,7 +4501,7 @@
 						editable={true}
 						navigationMode="none"
 						emptyMessage="No pressure systems. Tag tops with a Pressure System, or add one above."
-						oncellchange={() => saveCurrentTab()}
+						oncellschange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
 						ondeleteRow={handleDeleteRow}
 						ondeleteRows={handleDeleteRows}
@@ -4468,7 +4515,7 @@
 				editable={true}
 				getRowDepthTarget={contactDepthTarget}
 				emptyMessage="No fluid contacts (OWC/GOC/FWL)."
-				oncellchange={() => saveCurrentTab()}
+				oncellschange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4481,7 +4528,7 @@
 				getRowDepthTarget={(row) => intervalTargetFromRow(row, 'top', 'bottom', 'name')}
 				cellMeta={perfCellMeta}
 				emptyMessage="No perforation intervals. Add above or paste (Name, Top, Bottom, Description) from Excel."
-				oncellchange={handlePerfCellChange}
+				oncellschange={handlePerfCellsChange}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4552,7 +4599,7 @@
 						editable={true}
 						getRowDepthTarget={(row) => intervalTargetFromRow(row, 'depth', 'depth_bottom', 'name')}
 						emptyMessage="No discrete mud-gas peaks. Transcribe gas peaks from PDF mud logs above, paste from Excel, or import CSV/Excel."
-						oncellchange={() => saveCurrentTab()}
+						oncellschange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
 						ondeleteRow={handleDeleteRow}
 						ondeleteRows={handleDeleteRows}
@@ -4566,7 +4613,7 @@
 				editable={true}
 				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
 				emptyMessage="No RCA core plugs (CPORE, CPERM, CGD, Facies). Add above or paste from Excel."
-				oncellchange={handleCoreCellChange}
+				oncellschange={handleCoreCellsChange}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4578,7 +4625,7 @@
 				editable={true}
 				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
 				emptyMessage="No SCAL capillary pressure (Pc, Sw) pairs. Add multiple pairs per sample/depth above or paste from Excel."
-				oncellchange={handleScalCellChange}
+				oncellschange={handleScalCellsChange}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4592,7 +4639,7 @@
 						editable={true}
 						getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'sample_name')}
 						emptyMessage="No measured relative permeability (Sw, krw, kro). Add points above or paste from Excel (sample_name, depth, sw, krw, kro, process, method)."
-						oncellchange={() => saveCurrentTab()}
+						oncellschange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
 						ondeleteRow={handleDeleteRow}
 						ondeleteRows={handleDeleteRows}
@@ -4623,7 +4670,7 @@
 									editable={true}
 									navigationMode="none"
 									emptyMessage="No Kr plugs."
-									oncellchange={() => saveKrConditions()}
+									oncellschange={() => saveKrConditions()}
 								/>
 							</div>
 						{/if}
@@ -4637,7 +4684,7 @@
 				editable={true}
 				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'depth', 'remarks')}
 				emptyMessage="No formation pressure tests. Add above or paste (Depth, Pressure, Mobility, Perm, Temp, Remarks) from Excel."
-				oncellchange={() => saveCurrentTab()}
+				oncellschange={() => saveCurrentTab()}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4649,7 +4696,7 @@
 				editable={true}
 				getRowDepthTarget={(row) => pointMdTargetFromRow(row, 'md')}
 				emptyMessage="No directional survey rows."
-				oncellchange={handleSurveyCellChange}
+				oncellschange={handleSurveyCellsChange}
 				onpasteRows={handlePasteRows}
 				ondeleteRow={handleDeleteRow}
 				ondeleteRows={handleDeleteRows}
@@ -4662,7 +4709,7 @@
 		class="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-hairline)] bg-[var(--bg-app)] px-2.5"
 	>
 		<span class="truncate text-[11px] text-[var(--text-muted)]">
-			{statusMsg ?? 'Double-click cells to edit · Check rows to delete · Ctrl+V from Excel'}
+			{statusMsg ?? 'Click & type to edit · Drag fill handle / Ctrl+D · Ctrl+C/V · Ctrl+Z undo'}
 		</span>
 		<button
 			type="button"
