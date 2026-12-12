@@ -134,6 +134,30 @@ CREATE TABLE IF NOT EXISTS "fluid_systems" (
 );
 
 -- -----------------------------------------------------------------------------
+-- TABLE: electrical_zones
+-- Project-level electrical rock parameters (a, m_mode, m, n, provenance) per
+-- stratigraphic zone (joined to formation_tops.name / ZONES). All fields optional.
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS "electrical_zones" (
+    "electrical_zone_id" INTEGER PRIMARY KEY AUTOINCREMENT,
+    "project_id" INTEGER NOT NULL REFERENCES "projects"("project_id") ON DELETE CASCADE,
+    "zone_name" TEXT NOT NULL,
+    "a" REAL,
+    "m_mode" TEXT,
+    "m" REAL,
+    "m_slope" REAL,
+    "m_intercept" REAL,
+    "n" REAL,
+    "m_source" TEXT,
+    "n_source" TEXT,
+    "exponent_basis" TEXT,
+    "wettability" TEXT,
+    "net_stress_psi" REAL,
+    "remarks" TEXT,
+    UNIQUE("project_id", "zone_name")
+);
+
+-- -----------------------------------------------------------------------------
 -- TABLE: fluid_contacts
 -- Stores discrete depth markers for fluid contacts (e.g., OWC, GOC).
 -- -----------------------------------------------------------------------------
@@ -331,6 +355,7 @@ CREATE INDEX IF NOT EXISTS "idx_project_members_user_id" ON "project_members" ("
 CREATE INDEX IF NOT EXISTS "idx_formation_tops_well_id" ON "formation_tops" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_fluid_contacts_well_id" ON "fluid_contacts" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_fluid_systems_project_id" ON "fluid_systems" ("project_id");
+CREATE INDEX IF NOT EXISTS "idx_electrical_zones_project_id" ON "electrical_zones" ("project_id");
 CREATE INDEX IF NOT EXISTS "idx_pressure_tests_well_id" ON "pressure_tests" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_well_surveys_well_id" ON "well_surveys" ("well_id");
 CREATE INDEX IF NOT EXISTS "idx_perforations_well_id" ON "perforations" ("well_id");

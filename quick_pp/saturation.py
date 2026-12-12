@@ -30,9 +30,9 @@ def archie_saturation(rt, rw, phit, a=1, m=2, n=2):
         rt (np.ndarray or float): True resistivity or deep resistivity log [ohm.m].
         rw (np.ndarray or float): Formation water resistivity [ohm.m].
         phit (np.ndarray or float): Total porosity [fraction].
-        a (float, optional): Tortuosity factor. Defaults to 1.0.
-        m (float, optional): Cementation exponent. Defaults to 2.0.
-        n (float, optional): Saturation exponent. Defaults to 2.0.
+        a (np.ndarray or float, optional): Tortuosity factor. Defaults to 1.0.
+        m (np.ndarray or float, optional): Cementation exponent. Defaults to 2.0.
+        n (np.ndarray or float, optional): Saturation exponent. Defaults to 2.0.
 
     Returns:
         np.ndarray or float: Water saturation (fraction).
@@ -43,17 +43,29 @@ def archie_saturation(rt, rw, phit, a=1, m=2, n=2):
         146(1), 54-62.
 
     """
-    logger.debug(f"Calculating Archie saturation with a={a}, m={m}, n={n}")
-    sw = ((a / (phit**m)) * (rw / rt)) ** (1 / n)
-    logger.debug(f"Archie saturation range: {sw.min():.3f} - {sw.max():.3f}")
-    return sw
+    is_scalar = all(np.ndim(x) == 0 for x in (rt, rw, phit, a, m, n))
+    rt_a, rw_a, phit_a, a_a, m_a, n_a = np.broadcast_arrays(
+        np.asarray(rt, dtype=float),
+        np.asarray(rw, dtype=float),
+        np.asarray(phit, dtype=float),
+        np.asarray(a, dtype=float),
+        np.asarray(m, dtype=float),
+        np.asarray(n, dtype=float),
+    )
+    sw = np.power((a_a / np.power(phit_a, m_a)) * (rw_a / rt_a), 1.0 / n_a)
+    if sw.size > 0 and np.isfinite(sw).any():
+        logger.debug(
+            f"Archie saturation range: {float(np.nanmin(sw)):.3f} - {float(np.nanmax(sw)):.3f}"
+        )
+    return float(sw.item()) if is_scalar else sw
 
 
-def waxman_smits_saturation(rt, rw, phit, Qv=None, B=None, m=2, n=2):
+def waxman_smits_saturation(rt, rw, phit, Qv=None, B=None, m=2, n=2, a=1.0):
     """Estimate water saturation using the Waxman-Smits model for shaly sands.
 
     This function iteratively solves the Waxman-Smits equation, which accounts
-    for the conductivity of clay minerals in the formation.
+    for the conductivity of clay minerals in the formation:
+        Swt^n + (Rw * B * Qv) * Swt^(n - 1) = a * Rw / (phit^m * Rt)
 
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
@@ -63,8 +75,9 @@ def waxman_smits_saturation(rt, rw, phit, Qv=None, B=None, m=2, n=2):
                                             Defaults to 0.3 if not provided.
         B (np.ndarray or float, optional): Equivalent conductance of clay exchange cations [S·m²/meq].
                                            If not provided, it is estimated based on Rw at 25°C.
-        m (float, optional): Cementation exponent. Defaults to 2.0.
-        n (float, optional): Saturation exponent. Defaults to 2.0.
+        m (np.ndarray or float, optional): Cementation exponent (m*). Defaults to 2.0.
+        n (np.ndarray or float, optional): Saturation exponent (n*). Defaults to 2.0.
+        a (np.ndarray or float, optional): Tortuosity factor. Defaults to 1.0.
 
     Returns:
         np.ndarray or float: Water saturation (fraction).
@@ -77,36 +90,89 @@ def waxman_smits_saturation(rt, rw, phit, Qv=None, B=None, m=2, n=2):
         I. Simple Methods Of Solution, II. Error Analysis. The Log Analyst, 26.
     """
     logger.debug("Calculating Waxman-Smits saturation")
+    rw_in = np.asarray(rw, dtype=float)
     # Estimate B at 25 degC if not provided
     if B is None:
-        B = (1 - 0.83 * np.exp(-0.5 / rw)) * 3.83
-        logger.debug(f"Estimated average B parameter: {B.mean():.3f}")
-
+        B = (1.0 - 0.83 * np.exp(-0.5 / np.maximum(rw_in, 1e-6))) * 3.83
     if Qv is None:
         Qv = 0.3
-        logger.debug(f"Using default Qv: {Qv}")
 
-    # Initial guess
-    swt = 1
-    swt_i = 0
-    logger.debug("Starting iterative solution for Waxman-Smits")
+    is_scalar = all(np.ndim(x) == 0 for x in (rt, rw, phit, Qv, B, m, n, a))
+    rt_a, rw_a, phit_a, qv_a, b_a, m_a, n_a, a_a = np.broadcast_arrays(
+        np.asarray(rt, dtype=float),
+        rw_in,
+        np.asarray(phit, dtype=float),
+        np.asarray(Qv, dtype=float),
+        np.asarray(B, dtype=float),
+        np.asarray(m, dtype=float),
+        np.asarray(n, dtype=float),
+        np.asarray(a, dtype=float),
+    )
 
-    for _ in range(50):
-        fx = (
-            swt**n + rw * B * Qv * swt ** (n - 1) - (phit**-m * rw / rt)
-        )  # Ausburn, 1985
-        delta_sat = abs(swt - swt_i) / 2
-        swt_i = swt
-        swt = np.where(fx < 0, swt + delta_sat, swt - delta_sat)
+    valid_mask = (
+        np.isfinite(rt_a)
+        & (rt_a > 0.0)
+        & np.isfinite(rw_a)
+        & (rw_a > 0.0)
+        & np.isfinite(phit_a)
+        & (phit_a > 0.0)
+        & np.isfinite(qv_a)
+        & np.isfinite(b_a)
+        & np.isfinite(m_a)
+        & (m_a > 0.0)
+        & np.isfinite(n_a)
+        & (n_a > 0.0)
+        & np.isfinite(a_a)
+        & (a_a > 0.0)
+    )
 
-    swt_arr = np.asarray(swt, dtype=float)
-    invalid_mask = ~((rt > 0) & np.isfinite(rt) & (phit > 0) & np.isfinite(phit))
-    swt_arr = np.where(invalid_mask, 1.0, swt_arr)
-    if swt_arr.size > 0:
+    swt_arr = np.ones(rt_a.shape, dtype=float)
+    if np.any(valid_mask):
+        rt_v = rt_a[valid_mask]
+        rw_v = rw_a[valid_mask]
+        phit_v = phit_a[valid_mask]
+        qv_v = np.maximum(qv_a[valid_mask], 0.0)
+        b_v = np.maximum(b_a[valid_mask], 0.0)
+        m_v = m_a[valid_mask]
+        n_v = n_a[valid_mask]
+        a_v = a_a[valid_mask]
+
+        rhs = a_v * np.power(phit_v, -m_v) * (rw_v / rt_v)
+        bq_rw = rw_v * b_v * qv_v
+
+        swt_v = np.empty_like(rhs, dtype=float)
+        # Closed-form quadratic where n == 2
+        is_quad = np.abs(n_v - 2.0) < 1e-12
+        if np.any(is_quad):
+            bq_q = bq_rw[is_quad]
+            rhs_q = rhs[is_quad]
+            disc = np.maximum(bq_q * bq_q + 4.0 * rhs_q, 0.0)
+            swt_v[is_quad] = (2.0 * rhs_q) / (bq_q + np.sqrt(disc))
+
+        is_gen = ~is_quad
+        if np.any(is_gen):
+            rhs_g = rhs[is_gen]
+            bq_g = bq_rw[is_gen]
+            n_g = n_v[is_gen]
+            lo = np.zeros_like(rhs_g, dtype=float)
+            hi = (
+                np.maximum(1.0, np.power(np.maximum(rhs_g, 1e-12), 1.0 / n_g)) * 1.05
+                + 0.05
+            )
+            for _ in range(60):
+                mid = 0.5 * (lo + hi)
+                f_mid = np.power(mid, n_g) + bq_g * np.power(mid, n_g - 1.0) - rhs_g
+                lo = np.where(f_mid < 0.0, mid, lo)
+                hi = np.where(f_mid < 0.0, hi, mid)
+            swt_v[is_gen] = 0.5 * (lo + hi)
+
+        swt_arr[valid_mask] = swt_v
+
+    if swt_arr.size > 0 and np.isfinite(swt_arr).any():
         logger.debug(
             f"Waxman-Smits saturation range: {float(np.nanmin(swt_arr)):.3f} - {float(np.nanmax(swt_arr)):.3f}"
         )
-    return float(swt_arr.item()) if swt_arr.ndim == 0 else swt_arr
+    return float(swt_arr.item()) if is_scalar else swt_arr
 
 
 def normalized_waxman_smits_saturation(
@@ -124,9 +190,9 @@ def normalized_waxman_smits_saturation(
         vshale (np.ndarray or float): Bulk clay/shale volume [fraction].
         phit_shale (np.ndarray or float): Total porosity of the shale [fraction].
         rt_shale (np.ndarray or float): Resistivity of the shale [ohm.m].
-        a (float, optional): Tortuosity factor. Defaults to 1.0.
+        a (np.ndarray or float, optional): Tortuosity factor. Defaults to 1.0.
         m (np.ndarray or float, optional): Intrinsic cementation exponent (m*). Defaults to 2.0.
-        n (float, optional): Saturation exponent. Defaults to 2.0.
+        n (np.ndarray or float, optional): Saturation exponent (n*). Defaults to 2.0.
 
     Returns:
         np.ndarray or float: Water saturation (fraction).
@@ -136,45 +202,96 @@ def normalized_waxman_smits_saturation(
         in the Absence of Core Data. SPWLA 22nd Annual Logging Symposium.
     """
     logger.debug("Calculating Normalized Waxman-Smits saturation")
-    rt_arr = np.asarray(rt, dtype=float)
-    rw_arr = np.asarray(rw, dtype=float)
-    phit_arr = np.asarray(phit, dtype=float)
-    phit_sh_arr = np.clip(np.asarray(phit_shale, dtype=float), 1e-4, 1.0)
-    rsh_arr = np.maximum(np.asarray(rt_shale, dtype=float), 1e-4)
-    a_eff = max(float(a), 1e-4)
-
-    Qvn = np.clip(
-        estimate_qvn(vclay=vshale, phit=phit_arr, phit_clay=phit_sh_arr), 0.0, 1.0
+    is_scalar = all(
+        np.ndim(x) == 0 for x in (rt, rw, phit, vshale, phit_shale, rt_shale, a, m, n)
     )
-    # Excess shale conductivity B * Qv_sh = (a / (phit_sh^m * Rsh)) - (1 / Rw), clamped >= 0
-    B_qvs = np.maximum((a_eff * (phit_sh_arr ** (-m)) / rsh_arr) - (1.0 / rw_arr), 0.0)
-
-    # Initial guess
-    swt = 1.0
-    swt_i = 0.0
-    logger.debug("Starting iterative solution for Normalized Waxman-Smits")
-
-    rhs = a_eff * (phit_arr ** (-m)) / rt_arr
-    for _ in range(50):
-        fx = swt**n / rw_arr + Qvn * B_qvs * swt ** (n - 1) - rhs  # Juhasz, 1981
-        delta_sat = abs(swt - swt_i) / 2
-        swt_i = swt
-        swt = np.where(fx < 0, swt + delta_sat, swt - delta_sat)
-
-    swt = np.asarray(swt, dtype=float)
-    invalid_mask = ~(
-        (rt_arr > 0)
-        & np.isfinite(rt_arr)
-        & (phit_arr > 0)
-        & np.isfinite(phit_arr)
-        & (rw_arr > 0)
-        & np.isfinite(rw_arr)
+    rt_a, rw_a, phit_a, vsh_a, phit_sh_a, rsh_a, a_a, m_a, n_a = np.broadcast_arrays(
+        np.asarray(rt, dtype=float),
+        np.asarray(rw, dtype=float),
+        np.asarray(phit, dtype=float),
+        np.asarray(vshale, dtype=float),
+        np.asarray(phit_shale, dtype=float),
+        np.asarray(rt_shale, dtype=float),
+        np.asarray(a, dtype=float),
+        np.asarray(m, dtype=float),
+        np.asarray(n, dtype=float),
     )
-    swt = np.where(invalid_mask, 1.0, swt)
-    logger.debug(
-        f"Normalized Waxman-Smits saturation range: {float(np.nanmin(swt)):.3f} - {float(np.nanmax(swt)):.3f}"
+
+    valid_mask = (
+        np.isfinite(rt_a)
+        & (rt_a > 0.0)
+        & np.isfinite(rw_a)
+        & (rw_a > 0.0)
+        & np.isfinite(phit_a)
+        & (phit_a > 0.0)
+        & np.isfinite(vsh_a)
+        & np.isfinite(phit_sh_a)
+        & (phit_sh_a > 0.0)
+        & np.isfinite(rsh_a)
+        & (rsh_a > 0.0)
+        & np.isfinite(a_a)
+        & (a_a > 0.0)
+        & np.isfinite(m_a)
+        & (m_a > 0.0)
+        & np.isfinite(n_a)
+        & (n_a > 0.0)
     )
-    return float(swt.item()) if swt.ndim == 0 else swt
+
+    swt = np.ones(rt_a.shape, dtype=float)
+    if np.any(valid_mask):
+        rt_v = rt_a[valid_mask]
+        rw_v = rw_a[valid_mask]
+        phit_v = phit_a[valid_mask]
+        vsh_v = vsh_a[valid_mask]
+        phit_sh_v = np.clip(phit_sh_a[valid_mask], 1e-4, 1.0)
+        rsh_v = np.maximum(rsh_a[valid_mask], 1e-4)
+        a_v = np.maximum(a_a[valid_mask], 1e-4)
+        m_v = m_a[valid_mask]
+        n_v = n_a[valid_mask]
+
+        qvn_v = np.clip(
+            estimate_qvn(vclay=vsh_v, phit=phit_v, phit_clay=phit_sh_v), 0.0, 1.0
+        )
+        # Excess shale conductivity B * Qv_sh = (a / (phit_sh^m * Rsh)) - (1 / Rw), clamped >= 0
+        b_qvs = np.maximum(
+            (a_v * np.power(phit_sh_v, -m_v) / rsh_v) - (1.0 / rw_v), 0.0
+        )
+        # Multiply through by Rw: Swt^n + (Rw * Qvn * B_qvs) * Swt^(n-1) = a * Rw / (phit^m * Rt)
+        rhs = a_v * np.power(phit_v, -m_v) * (rw_v / rt_v)
+        bq_rw = rw_v * qvn_v * b_qvs
+
+        swt_v = np.empty_like(rhs, dtype=float)
+        is_quad = np.abs(n_v - 2.0) < 1e-12
+        if np.any(is_quad):
+            bq_q = bq_rw[is_quad]
+            rhs_q = rhs[is_quad]
+            disc = np.maximum(bq_q * bq_q + 4.0 * rhs_q, 0.0)
+            swt_v[is_quad] = (2.0 * rhs_q) / (bq_q + np.sqrt(disc))
+
+        is_gen = ~is_quad
+        if np.any(is_gen):
+            rhs_g = rhs[is_gen]
+            bq_g = bq_rw[is_gen]
+            n_g = n_v[is_gen]
+            lo = np.zeros_like(rhs_g, dtype=float)
+            hi = (
+                np.maximum(1.0, np.power(np.maximum(rhs_g, 1e-12), 1.0 / n_g)) * 1.05
+                + 0.05
+            )
+            for _ in range(60):
+                mid = 0.5 * (lo + hi)
+                f_mid = np.power(mid, n_g) + bq_g * np.power(mid, n_g - 1.0) - rhs_g
+                lo = np.where(f_mid < 0.0, mid, lo)
+                hi = np.where(f_mid < 0.0, hi, mid)
+            swt_v[is_gen] = 0.5 * (lo + hi)
+
+        swt[valid_mask] = swt_v
+
+    if swt.size > 0 and np.isfinite(swt).any():
+        logger.debug(
+            f"Normalized Waxman-Smits saturation range: {float(np.nanmin(swt)):.3f} - {float(np.nanmax(swt)):.3f}"
+        )
+    return float(swt.item()) if is_scalar else swt
 
 
 def dual_water_saturation(rt, rw, phit, a, m, n, swb, rwb):
@@ -348,9 +465,9 @@ def indonesian_saturation(rt, rw, phie, vsh, rsh, a, m, n):
         phie (np.ndarray or float): Effective porosity [fraction].
         vsh (np.ndarray or float): Volume of shale [fraction].
         rsh (np.ndarray or float): Resistivity of shale [ohm.m].
-        a (float): Tortuosity factor.
-        m (float): Cementation exponent. Defaults to 2.0.
-        n (float): Saturation exponent.
+        a (np.ndarray or float): Tortuosity factor.
+        m (np.ndarray or float): Cementation exponent. Defaults to 2.0.
+        n (np.ndarray or float): Saturation exponent.
 
     Returns:
         np.ndarray or float: Water saturation (fraction).
@@ -360,19 +477,41 @@ def indonesian_saturation(rt, rw, phie, vsh, rsh, a, m, n):
         The Log Analyst, 12(4).
     """
     logger.debug("Calculating Indonesian saturation")
-    sw = (
-        (1 / rt) ** (1 / 2)
-        / ((vsh ** (1 - 0.5 * vsh) / rsh ** (1 / 2)) + (phie**m / (a * rw)) ** (1 / 2))
-    ) ** (2 / n)
-    logger.debug(f"Indonesian saturation range: {sw.min():.3f} - {sw.max():.3f}")
-    return sw
+    is_scalar = all(np.ndim(x) == 0 for x in (rt, rw, phie, vsh, rsh, a, m, n))
+    rt_a, rw_a, phie_a, vsh_a, rsh_a, a_a, m_a, n_a = np.broadcast_arrays(
+        np.asarray(rt, dtype=float),
+        np.asarray(rw, dtype=float),
+        np.asarray(phie, dtype=float),
+        np.asarray(vsh, dtype=float),
+        np.asarray(rsh, dtype=float),
+        np.asarray(a, dtype=float),
+        np.asarray(m, dtype=float),
+        np.asarray(n, dtype=float),
+    )
+    sw = np.power(
+        np.power(1.0 / rt_a, 0.5)
+        / (
+            np.power(np.clip(vsh_a, 0.0, 1.0), 1.0 - 0.5 * np.clip(vsh_a, 0.0, 1.0))
+            / np.power(rsh_a, 0.5)
+            + np.power(np.power(phie_a, m_a) / (a_a * rw_a), 0.5)
+        ),
+        2.0 / n_a,
+    )
+    if sw.size > 0 and np.isfinite(sw).any():
+        logger.debug(
+            f"Indonesian saturation range: {float(np.nanmin(sw)):.3f} - {float(np.nanmax(sw)):.3f}"
+        )
+    return float(sw.item()) if is_scalar else sw
 
 
-def simandoux_saturation(rt, rw, phit, vsh, rsh, a, m):
-    """Estimate water saturation using the Simandoux model (1963).
+def simandoux_saturation(rt, rw, phit, vsh, rsh, a, m, n=2.0):
+    """Estimate water saturation using the Simandoux model (1963), generalized for arbitrary n.
 
-    This is a classic shaly sand model that adds a shale conductivity term
-    to the clean sand Archie equation.
+    Solves the parallel-conductivity equation:
+        1 / Rt = (phi^m / (a * Rw)) * Sw^n + (Vsh / Rsh) * Sw
+
+    Uses the exact closed-form quadratic root where ``n == 2`` and a guaranteed-monotonic
+    bracketed bisection solver where ``n != 2``.
 
     Args:
         rt (np.ndarray or float): True resistivity of the formation [ohm.m].
@@ -382,19 +521,91 @@ def simandoux_saturation(rt, rw, phit, vsh, rsh, a, m):
             treat the result as effective water saturation (SWE).
         vsh (np.ndarray or float): Volume of shale [fraction].
         rsh (np.ndarray or float): Resistivity of shale [ohm.m].
-        a (float): Tortuosity factor.
-        m (float): Cementation exponent.
+        a (np.ndarray or float): Tortuosity factor.
+        m (np.ndarray or float): Cementation exponent.
+        n (np.ndarray or float, optional): Saturation exponent. Defaults to 2.0.
 
     Returns:
         np.ndarray or float: Water saturation (fraction) on the basis of the porosity supplied.
     """
     logger.debug("Calculating Simandoux saturation")
-    shale_factor = vsh / rsh
-    sw = (a * rw / (2 * phit**m)) * (
-        (shale_factor**2 + (4 * phit**m / (a * rw * rt))) ** (1 / 2) - shale_factor
+    is_scalar = all(np.ndim(x) == 0 for x in (rt, rw, phit, vsh, rsh, a, m, n))
+    rt_a, rw_a, phit_a, vsh_a, rsh_a, a_a, m_a, n_a = np.broadcast_arrays(
+        np.asarray(rt, dtype=float),
+        np.asarray(rw, dtype=float),
+        np.asarray(phit, dtype=float),
+        np.asarray(vsh, dtype=float),
+        np.asarray(rsh, dtype=float),
+        np.asarray(a, dtype=float),
+        np.asarray(m, dtype=float),
+        np.asarray(n, dtype=float),
     )
-    logger.debug(f"Simandoux saturation range: {sw.min():.3f} - {sw.max():.3f}")
-    return sw
+
+    valid_mask = (
+        np.isfinite(rt_a)
+        & (rt_a > 0.0)
+        & np.isfinite(rw_a)
+        & (rw_a > 0.0)
+        & np.isfinite(phit_a)
+        & (phit_a > 0.0)
+        & np.isfinite(vsh_a)
+        & np.isfinite(rsh_a)
+        & (rsh_a > 0.0)
+        & np.isfinite(a_a)
+        & (a_a > 0.0)
+        & np.isfinite(m_a)
+        & (m_a > 0.0)
+        & np.isfinite(n_a)
+        & (n_a > 0.0)
+    )
+
+    sw = np.full(rt_a.shape, np.nan, dtype=float)
+    if np.any(valid_mask):
+        rt_v = rt_a[valid_mask]
+        rw_v = rw_a[valid_mask]
+        phit_v = phit_a[valid_mask]
+        vsh_v = np.clip(vsh_a[valid_mask], 0.0, 1.0)
+        rsh_v = rsh_a[valid_mask]
+        a_v = a_a[valid_mask]
+        m_v = m_a[valid_mask]
+        n_v = n_a[valid_mask]
+
+        shale_factor = vsh_v / rsh_v
+        phi_m = np.power(phit_v, m_v)
+        c_sand = phi_m / (a_v * rw_v)
+        ct = 1.0 / rt_v
+
+        sw_v = np.empty_like(rt_v, dtype=float)
+        is_quad = np.abs(n_v - 2.0) < 1e-12
+        if np.any(is_quad):
+            sf_q = shale_factor[is_quad]
+            cs_q = c_sand[is_quad]
+            ct_q = ct[is_quad]
+            disc = np.maximum(sf_q * sf_q + 4.0 * cs_q * ct_q, 0.0)
+            sw_v[is_quad] = (2.0 * ct_q) / (sf_q + np.sqrt(disc))
+
+        is_gen = ~is_quad
+        if np.any(is_gen):
+            sf_g = shale_factor[is_gen]
+            cs_g = c_sand[is_gen]
+            ct_g = ct[is_gen]
+            n_g = n_v[is_gen]
+            lo = np.zeros_like(ct_g, dtype=float)
+            hi = np.power(np.maximum(ct_g / cs_g, 1e-12), 1.0 / n_g) * 1.05 + 0.05
+            for _ in range(60):
+                mid = 0.5 * (lo + hi)
+                f_mid = cs_g * np.power(mid, n_g) + sf_g * mid - ct_g
+                lo = np.where(f_mid < 0.0, mid, lo)
+                hi = np.where(f_mid < 0.0, hi, mid)
+            sw_v[is_gen] = 0.5 * (lo + hi)
+
+        sw[valid_mask] = sw_v
+
+    if sw.size > 0 and np.isfinite(sw).any():
+        logger.debug(
+            f"Simandoux saturation range: {float(np.nanmin(sw)):.3f} - {float(np.nanmax(sw)):.3f}"
+        )
+    return float(sw.item()) if is_scalar else sw
 
 
 def swe_from_swt(swt, phit, phie, min_phie: float = 0.01):
@@ -1757,6 +1968,9 @@ UNIT_A_CONTINUOUS_M_MODELS = frozenset(
         "tixier",
         "unconsolidated",
         "byrnes_cluff",
+        "nugent",
+        "lucia_vug",
+        "rasmus",
     }
 )
 
@@ -1945,6 +2159,104 @@ def estimate_m_byrnes_cluff(
     return np.clip(m, min_m, max_m)
 
 
+def estimate_m_nugent(phi, phis=None, matrix_m=2.0, min_m=1.0, max_m=3.5):
+    """Estimate cementation exponent m for vuggy carbonates using Nugent (1984).
+
+    Nugent, W.H. (1984), 'Letters to the Editor', The Log Analyst, 25(2):
+    m >= 2 * log(phi_s) / log(phi_t)  (formulated for a = 1.0)
+
+    When sonic (matrix) porosity ``phis`` is lower than total porosity ``phi`` (separate vugs),
+    ``m`` rises above ``matrix_m``. Where ``phis`` is unavailable, non-positive, or >= ``phi``,
+    returns ``matrix_m``.
+    """
+    phi_arr = np.asarray(phi, dtype=float)
+    base_m = float(np.clip(matrix_m, min_m, max_m))
+    if phis is None:
+        return np.full_like(phi_arr, base_m, dtype=float)
+    phis_arr = np.broadcast_to(np.asarray(phis, dtype=float), phi_arr.shape)
+    out = np.full_like(phi_arr, base_m, dtype=float)
+    valid = (
+        np.isfinite(phi_arr)
+        & np.isfinite(phis_arr)
+        & (phi_arr > 0.005)
+        & (phi_arr < 0.99)
+        & (phis_arr > 0.005)
+        & (phis_arr < phi_arr)
+    )
+    if np.any(valid):
+        m_nug = 2.0 * np.log(phis_arr[valid]) / np.log(phi_arr[valid])
+        out[valid] = np.maximum(base_m, m_nug)
+    return np.clip(out, min_m, max_m)
+
+
+def estimate_m_lucia_vug(
+    phi, phis=None, phi_vug=None, default_m=2.0, min_m=1.0, max_m=3.5
+):
+    """Estimate cementation exponent m from Lucia (1983/2007) Separate-Vug Ratio (VPR).
+
+    Lucia, F.J. (1983), 'Petrophysical Parameters Estimated from Visual Descriptions of
+    Carbonate Rocks', JPT 35(3), 629-637 (formulated for a = 1.0):
+    m = 2.14 * (phi_sv / phi_t) + 1.76
+
+    Uses ``phi_vug`` directly when provided, else derives ``phi_sv = max(phi - phis, 0)``.
+    Falls back to ``default_m`` where neither ``phi_vug`` nor ``phis`` is finite.
+    """
+    phi_arr = np.asarray(phi, dtype=float)
+    base_m = float(np.clip(default_m, min_m, max_m))
+    out = np.full_like(phi_arr, base_m, dtype=float)
+
+    if phi_vug is not None:
+        sv_arr = np.broadcast_to(np.asarray(phi_vug, dtype=float), phi_arr.shape)
+        has_sv = np.isfinite(sv_arr)
+    else:
+        sv_arr = np.full_like(phi_arr, np.nan, dtype=float)
+        has_sv = np.zeros(phi_arr.shape, dtype=bool)
+
+    if phis is not None:
+        phis_arr = np.broadcast_to(np.asarray(phis, dtype=float), phi_arr.shape)
+        from_phis = (~has_sv) & np.isfinite(phis_arr) & np.isfinite(phi_arr)
+        sv_arr = np.where(from_phis, np.maximum(phi_arr - phis_arr, 0.0), sv_arr)
+        has_sv = has_sv | from_phis
+
+    valid = has_sv & np.isfinite(phi_arr) & (phi_arr > 0.005)
+    if np.any(valid):
+        vpr = np.clip(np.maximum(sv_arr[valid], 0.0) / phi_arr[valid], 0.0, 1.0)
+        out[valid] = 2.14 * vpr + 1.76
+    return np.clip(out, min_m, max_m)
+
+
+def estimate_m_rasmus(phi, phis=None, default_m=2.0, min_m=1.0, max_m=3.5):
+    """Estimate cementation exponent m for fractured carbonates using Rasmus (1983).
+
+    Rasmus, J.C. (1983), 'A Variable Cementation Exponent, M, for Fractured Carbonates',
+    The Log Analyst, 24(6), 13-23 (formulated for a = 1.0):
+    m = log(phi_s^3 + phi_s^2 * (1 - phi_t) + (phi_t - phi_s)) / log(phi_t)
+
+    Reduces identically to m = 2.0 when phi_s == phi_t (no fractures) and approaches m = 1.0
+    as fracture porosity (phi_t - phi_s) dominates. Falls back to ``default_m`` when ``phis``
+    is missing or invalid.
+    """
+    phi_arr = np.asarray(phi, dtype=float)
+    base_m = float(np.clip(default_m, min_m, max_m))
+    if phis is None:
+        return np.full_like(phi_arr, base_m, dtype=float)
+    phis_arr = np.broadcast_to(np.asarray(phis, dtype=float), phi_arr.shape)
+    out = np.full_like(phi_arr, base_m, dtype=float)
+    valid = (
+        np.isfinite(phi_arr)
+        & np.isfinite(phis_arr)
+        & (phi_arr > 0.005)
+        & (phi_arr < 0.99)
+        & (phis_arr >= 0.0)
+    )
+    if np.any(valid):
+        pt = phi_arr[valid]
+        ps = np.clip(phis_arr[valid], 0.0, pt)
+        inner = np.maximum(ps**3 + (ps**2) * (1.0 - pt) + (pt - ps), 1e-12)
+        out[valid] = np.log(inner) / np.log(pt)
+    return np.clip(out, min_m, max_m)
+
+
 def compute_continuous_m(
     phi,
     method="calibrated",
@@ -1954,6 +2266,9 @@ def compute_continuous_m(
     min_m=1.0,
     max_m=3.5,
     salinity_ppm=35000.0,
+    phis=None,
+    phi_vug=None,
+    m_curve=None,
 ):
     """Compute continuous depth-by-depth cementation exponent m(phi).
 
@@ -1966,6 +2281,10 @@ def compute_continuous_m(
       - 'byrnes_cluff': Byrnes & Cluff (2009) tight gas sandstone (salinity-aware, a = 1)
       - 'borai': Borai (1987) low-porosity carbonate: m = 2.2 - 0.035 / (phi + 0.042) (a = 1)
       - 'shell' / 'shell_lucia': Shell tight carbonate formula: m = 1.87 + 0.019 / phi (a = 1)
+      - 'nugent': Nugent (1984) vuggy carbonate dual-porosity bound using PHIS & PHIT (a = 1)
+      - 'lucia_vug': Lucia (1983/2007) separate-vug ratio m = 2.14*(phi_vug/phi) + 1.76 (a = 1)
+      - 'rasmus': Rasmus (1983) fractured carbonate dual-porosity model using PHIS & PHIT (a = 1)
+      - 'curve': External continuous m(z) curve (e.g., Dielectric / NMR M_LOG) with fallback to default_m
 
     Args:
         phi (np.ndarray or float): Porosity [fraction].
@@ -1976,13 +2295,45 @@ def compute_continuous_m(
         min_m (float): Lower clip bound.
         max_m (float): Upper clip bound.
         salinity_ppm (float): Water salinity [ppm] used by 'byrnes_cluff'. Defaults to 35000.0.
+        phis (np.ndarray, optional): Sonic (matrix) porosity [fraction] for 'nugent', 'lucia_vug', 'rasmus'.
+        phi_vug (np.ndarray, optional): Separate-vug porosity [fraction] for 'lucia_vug'.
+        m_curve (np.ndarray, optional): External continuous m(z) log curve for 'curve' mode.
 
     Returns:
         np.ndarray: Continuous cementation exponent array.
     """
     phi_arr = np.asarray(phi, dtype=float)
     meth = str(method or "calibrated").lower().strip()
-    if meth == "borai":
+    if meth == "constant":
+        return np.full_like(
+            phi_arr, float(np.clip(default_m, min_m, max_m)), dtype=float
+        )
+    elif meth == "curve":
+        if m_curve is not None:
+            mc = np.broadcast_to(np.asarray(m_curve, dtype=float), phi_arr.shape)
+            valid = np.isfinite(mc) & (mc >= 0.5) & (mc <= 5.0)
+            return np.clip(np.where(valid, mc, float(default_m)), min_m, max_m)
+        return np.full_like(
+            phi_arr, float(np.clip(default_m, min_m, max_m)), dtype=float
+        )
+    elif meth == "nugent":
+        return estimate_m_nugent(
+            phi_arr, phis=phis, matrix_m=default_m, min_m=min_m, max_m=max_m
+        )
+    elif meth == "lucia_vug":
+        return estimate_m_lucia_vug(
+            phi_arr,
+            phis=phis,
+            phi_vug=phi_vug,
+            default_m=default_m,
+            min_m=min_m,
+            max_m=max_m,
+        )
+    elif meth == "rasmus":
+        return estimate_m_rasmus(
+            phi_arr, phis=phis, default_m=default_m, min_m=min_m, max_m=max_m
+        )
+    elif meth == "borai":
         return estimate_m_borai(phi_arr, min_m=min_m, max_m=max_m)
     elif meth in ("shell_lucia", "shell", "lucia"):
         return estimate_m_shell(phi_arr, min_m=min_m, max_m=max_m)
@@ -6256,8 +6607,10 @@ def estimate_flushed_zone_saturation(
 
     sxot_t1 = np.full(n_samples, np.nan, dtype=float)
     m_key = str(method or "archie").strip().lower()
-    a_eff = max(float(a), 1e-4)
-    n_eff = max(float(n), 0.1)
+    a_a = np.maximum(_to_1d(a, 1.0), 1e-4)
+    a_a = np.where(np.isfinite(a_a), a_a, 1.0)
+    n_a = np.maximum(_to_1d(n, 2.0), 0.1)
+    n_a = np.where(np.isfinite(n_a), n_a, 2.0)
     rsh_eff = max(float(rsh), 1e-4)
 
     if np.any(tier1_mask):
@@ -6274,9 +6627,9 @@ def estimate_flushed_zone_saturation(
                         vshale=vcl_a[ws_idx],
                         phit_shale=phit_sh_a[ws_idx],
                         rt_shale=rsh_eff,
-                        a=a_eff,
+                        a=a_a[ws_idx],
                         m=m_star_a[ws_idx],
-                        n=n_eff,
+                        n=n_a[ws_idx],
                     )
                     sxot_t1[ws_idx] = np.asarray(res, dtype=float).ravel()
             else:
@@ -6286,13 +6639,14 @@ def estimate_flushed_zone_saturation(
                         dtype=float,
                     ).ravel()
                     res = waxman_smits_saturation(
-                        rxo_a[ws_idx] / a_eff,
+                        rxo_a[ws_idx],
                         rmf_a[ws_idx],
                         phit_a[ws_idx],
                         Qv=qv_a[ws_idx],
                         B=b_mf,
                         m=m_star_a[ws_idx],
-                        n=n_eff,
+                        n=n_a[ws_idx],
+                        a=a_a[ws_idx],
                     )
                     sxot_t1[ws_idx] = np.asarray(res, dtype=float).ravel()
         elif m_key == "simandoux":
@@ -6304,8 +6658,9 @@ def estimate_flushed_zone_saturation(
                     phie_eff[eff_idx],
                     np.clip(vsh_a[eff_idx], 0.0, 1.0),
                     rsh_eff,
-                    a_eff,
+                    a_a[eff_idx],
                     m_phie_a[eff_idx],
+                    n=n_a[eff_idx],
                 )
                 sxoe_raw = np.clip(np.asarray(sxoe_raw, dtype=float).ravel(), 0.0, 1.0)
                 sxot_t1[eff_idx] = swt_from_swe(
@@ -6321,9 +6676,9 @@ def estimate_flushed_zone_saturation(
                     phie_eff[eff_idx],
                     np.clip(vsh_a[eff_idx], 0.0, 1.0),
                     np.full(int(np.sum(eff_idx)), rsh_eff, dtype=float),
-                    a_eff,
+                    a_a[eff_idx],
                     m_phie_a[eff_idx],
-                    n_eff,
+                    n_a[eff_idx],
                 )
                 sxoe_raw = np.clip(np.asarray(sxoe_raw, dtype=float).ravel(), 0.0, 1.0)
                 sxot_t1[eff_idx] = swt_from_swe(
@@ -6335,9 +6690,9 @@ def estimate_flushed_zone_saturation(
                 rxo_a[idx],
                 rmf_a[idx],
                 phit_a[idx],
-                a_eff,
+                a_a[idx],
                 m_a[idx],
-                n_eff,
+                n_a[idx],
                 swb_a[idx],
                 rwb_a[idx],
             )
@@ -6348,9 +6703,9 @@ def estimate_flushed_zone_saturation(
                 rxo_a[idx],
                 rmf_a[idx],
                 phit_a[idx],
-                a_eff,
+                a_a[idx],
                 m_a[idx],
-                n_eff,
+                n_a[idx],
             )
             sxot_t1[idx] = np.asarray(res, dtype=float).ravel()
 

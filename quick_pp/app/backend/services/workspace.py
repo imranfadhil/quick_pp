@@ -42,6 +42,10 @@ from quick_pp.app.backend.services.database import (
     resolve_db_well_name,
     write_shared_well_cache,
 )
+from quick_pp.app.backend.services.electrical_zones import (
+    load_electrical_zone_map,
+    resolve_electrical_params,
+)
 from quick_pp.app.backend.services.fluid_systems import (
     SCF_STB_TO_SM3_SM3,
     group_rows_by_system,
@@ -182,7 +186,6 @@ from quick_pp.saturation import (
     SXO_TIER_RXO,
     archie_saturation,
     compute_bulk_volumes,
-    compute_continuous_m,
     dual_water_saturation,
     enforce_swb_floor,
     estimate_b_waxman_smits,
@@ -199,7 +202,6 @@ from quick_pp.saturation import (
     fit_swirr_correlation,
     halite_saturated_rw,
     indonesian_saturation,
-    is_unit_a_continuous_m_model,
     normalized_waxman_smits_saturation,
     optimize_fwl,
     simandoux_saturation,
@@ -4632,12 +4634,34 @@ class WorkspaceSaturationRequest(WorkspaceFilterBase, QcWeightedInputsMixin):
             "'sethi' (1979 general sandstone), 'humble' (Winsauer/Humble a=1 eq.), "
             "'tixier' (consolidated sandstone a=1 eq.), 'unconsolidated' (loose high-phi sand), "
             "'byrnes_cluff' (2009 tight gas sand), 'borai' (1987 carbonate), "
-            "or 'shell' / 'shell_lucia' (Shell tight carbonate)"
+            "'shell' / 'shell_lucia' (Shell tight carbonate), "
+            "'nugent' (1984 vuggy carbonate from PHIS & PHIT), "
+            "'lucia_vug' (1983/2007 separate-vug ratio from PHI_VUG/PHIT), "
+            "'rasmus' (1983 fractured carbonate from PHIS & PHIT), or 'curve' (external M_LOG)"
         ),
     )
     apply_continuous_m: bool = Field(
         False,
         description="Apply continuous m(phi) = slope*phi + intercept across models",
+    )
+    use_zone_electrical: bool = Field(
+        True,
+        description=(
+            "Use project-level Electrical Zone parameters (a, m_mode, m, n per stratigraphic zone); "
+            "unset/untagged intervals fall back according to electrical_fallback_mode"
+        ),
+    )
+    electrical_fallback_mode: Literal["auto", "constant", "correlation"] = Field(
+        "auto",
+        description=(
+            "How unset/untagged zones resolve a, m, n when use_zone_electrical=True: "
+            "'auto' (follows apply_continuous_m), 'constant' (scalar a, m, n), or "
+            "'correlation' (continuous_m_model for m + scalar fallback n)"
+        ),
+    )
+    m_curve: Optional[str] = Field(
+        None,
+        description="Optional external continuous m(z) curve mnemonic (e.g. M_LOG, M_DIEL, M_NMR) used when m_mode='curve'",
     )
     rw: Optional[float] = Field(None, description="Explicit Rw override (ohm.m)")
     b_intercept: Optional[float] = Field(
@@ -9000,6 +9024,8 @@ def _batch_evaluate_zone(
             "QVN",
             "M_STAR",
             "M_CALC",
+            "N_CALC",
+            "A_CALC",
             "SWT",
             "SWE",
             "GAS_FLAG",
@@ -15131,46 +15157,83 @@ def workspace_saturation(
                 else swb_eval_s.copy()
             )
 
-        # Determine continuous m if requested (water-leg calibrated or empirical sandstone/carbonate models)
-        m_calc_s = pd.Series(float(req.m), index=df.index, dtype=float)
-        m_calc_phie_s = pd.Series(float(req.m), index=df.index, dtype=float)
-        enforce_unit_a = bool(
-            req.apply_continuous_m
-            and is_unit_a_continuous_m_model(req.continuous_m_model)
-        )
-        a_eff = 1.0 if enforce_unit_a else float(req.a)
-        if req.apply_continuous_m and phit.notna().any():
-            phi_raw = phit.to_numpy(dtype=float)
-            m_calc_arr = compute_continuous_m(
-                phi_raw,
-                method=req.continuous_m_model,
-                slope=req.water_leg_slope,
-                intercept=req.water_leg_intercept,
-                default_m=float(req.m),
-                salinity_ppm=sal_arr,
-            )
-            m_calc_s = pd.Series(m_calc_arr, index=df.index, dtype=float)
-            if phie_eval.notna().any():
-                phie_raw = phie_eval.to_numpy(dtype=float)
-                m_calc_phie_arr = compute_continuous_m(
-                    phie_raw,
-                    method=req.continuous_m_model,
-                    slope=req.water_leg_slope,
-                    intercept=req.water_leg_intercept,
-                    default_m=float(req.m),
-                    salinity_ppm=sal_arr,
+        # Resolve per-row electrical rock parameters (a, m, n) from project Electrical Zones
+        # and/or continuous m(phi) / dual-porosity sonic models (Nugent, Lucia VPR, Rasmus).
+        phis_arr_sat: Optional[np.ndarray] = None
+        for _scol in ("PHIS", "PHI_SONIC", "PHISONIC", "SPOR"):
+            if (
+                _scol in df.columns
+                and pd.to_numeric(df[_scol], errors="coerce").notna().any()
+            ):
+                phis_arr_sat = pd.to_numeric(df[_scol], errors="coerce").to_numpy(
+                    dtype=float
                 )
-                m_calc_phie_s = pd.Series(m_calc_phie_arr, index=df.index, dtype=float)
-            else:
-                m_calc_phie_s = m_calc_s
+                break
+        phi_vug_arr_sat: Optional[np.ndarray] = None
+        for _vcol in ("PHI_VUG", "PHI_SEC", "PHIS_SEC", "SPI", "VUG_POR"):
+            if (
+                _vcol in df.columns
+                and pd.to_numeric(df[_vcol], errors="coerce").notna().any()
+            ):
+                phi_vug_arr_sat = pd.to_numeric(df[_vcol], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                break
+        m_ext_curve_arr: Optional[np.ndarray] = None
+        m_curve_candidates: List[str] = []
+        if req.m_curve and str(req.m_curve).strip():
+            m_curve_candidates.append(str(req.m_curve).strip())
+        m_curve_candidates.extend(["M_LOG", "M_DIEL", "M_NMR", "M_EXT"])
+        for _mcol in m_curve_candidates:
+            if (
+                _mcol in df.columns
+                and pd.to_numeric(df[_mcol], errors="coerce").notna().any()
+            ):
+                m_ext_curve_arr = pd.to_numeric(df[_mcol], errors="coerce").to_numpy(
+                    dtype=float
+                )
+                break
+
+        ez_map_sat = (
+            load_electrical_zone_map(project_id)
+            if getattr(req, "use_zone_electrical", True)
+            else {}
+        )
+        elec_fb_mode = (
+            str(getattr(req, "electrical_fallback_mode", "auto") or "auto")
+            .strip()
+            .lower()
+        )
+        elec_resolved = resolve_electrical_params(
+            df=df,
+            zones_map=ez_map_sat,
+            phit=phit.to_numpy(dtype=float),
+            phie=phie_eval.to_numpy(dtype=float) if phie_eval.notna().any() else None,
+            salinity_ppm=sal_arr,
+            phis=phis_arr_sat,
+            phi_vug=phi_vug_arr_sat,
+            m_curve=m_ext_curve_arr,
+            default_a=float(req.a),
+            default_m=float(req.m),
+            default_n=float(req.n),
+            apply_continuous_m=bool(req.apply_continuous_m),
+            continuous_m_model=str(req.continuous_m_model or "calibrated"),
+            water_leg_slope=req.water_leg_slope,
+            water_leg_intercept=req.water_leg_intercept,
+            fallback_mode=elec_fb_mode,
+            saturation_method=str(req.method or "archie"),
+        )
+        a_calc_s = pd.Series(elec_resolved["a"], index=df.index, dtype=float)
+        m_calc_s = pd.Series(elec_resolved["m_phit"], index=df.index, dtype=float)
+        m_calc_phie_s = pd.Series(elec_resolved["m_phie"], index=df.index, dtype=float)
+        n_calc_s = pd.Series(elec_resolved["n"], index=df.index, dtype=float)
+        zone_electrical_meta: Optional[Dict[str, Any]] = elec_resolved["meta"]
+        elec_warnings: List[str] = list(elec_resolved["warnings"])
+        unit_a_enforced_zones: List[str] = list(elec_resolved["unit_a_enforced_zones"])
 
         # Dual Water depth-varying RWB(z) computed before Qv so qv_method='dual_water' can
         # match Dual Water excess clay conductivity exactly: B*Qv = Swb*(1/Rwb - 1/Rw).
-        m_dw_full = (
-            m_calc_s
-            if req.apply_continuous_m
-            else pd.Series(float(req.m), index=df.index, dtype=float)
-        )
+        m_dw_full = m_calc_s
         # Exclude coal seams and flagged organic source rocks from baseline Rsh(z) trend
         rsh_excl_mask = phit_bulk.notna() & (phit_bulk <= 0.0)
         if "COAL_FLAG" in df.columns:
@@ -15218,7 +15281,7 @@ def workspace_saturation(
                     method="shale_trend",
                     phit_sh=phit_sh_s.to_numpy(dtype=float),
                     rsh=rsh_trend_arr,
-                    a=a_eff,
+                    a=a_calc_s.to_numpy(dtype=float),
                     m=m_dw_full.to_numpy(dtype=float),
                 ),
                 index=df.index,
@@ -15231,7 +15294,7 @@ def workspace_saturation(
                     method="shale",
                     phit_sh=phit_sh_s.to_numpy(dtype=float),
                     rsh=float(req.rsh),
-                    a=a_eff,
+                    a=a_calc_s.to_numpy(dtype=float),
                     m=m_dw_full.to_numpy(dtype=float),
                 ),
                 index=df.index,
@@ -15315,18 +15378,13 @@ def workspace_saturation(
             & (phit > 0)
         )
         if archie_mask.any():
-            m_archie_arg = (
-                m_calc_s[archie_mask].to_numpy(dtype=float)
-                if req.apply_continuous_m
-                else req.m
-            )
             swt_a = archie_saturation(
                 rt[archie_mask].to_numpy(dtype=float),
                 rw_s[archie_mask].to_numpy(dtype=float),
                 phit[archie_mask].to_numpy(dtype=float),
-                a_eff,
-                m_archie_arg,
-                req.n,
+                a_calc_s[archie_mask].to_numpy(dtype=float),
+                m_calc_s[archie_mask].to_numpy(dtype=float),
+                n_calc_s[archie_mask].to_numpy(dtype=float),
             )
             swt_archie_s.loc[archie_mask] = np.clip(
                 np.asarray(swt_a, dtype=float).ravel(), 0.0, 1.0
@@ -15344,11 +15402,9 @@ def workspace_saturation(
             qv_ws = qvn_s[ws_mask].to_numpy(dtype=float)
             b_ws = b_s[ws_mask].to_numpy(dtype=float)
             vclay_ws_arr = vclay_ws_dry[ws_mask].to_numpy(dtype=float)
-            m_base_ws = (
-                m_calc_s[ws_mask].to_numpy(dtype=float)
-                if req.apply_continuous_m
-                else np.full(len(phi_ws), float(req.m), dtype=float)
-            )
+            a_ws_arr = np.maximum(a_calc_s[ws_mask].to_numpy(dtype=float), 1e-4)
+            m_base_ws = m_calc_s[ws_mask].to_numpy(dtype=float)
+            n_ws_arr = n_calc_s[ws_mask].to_numpy(dtype=float)
             if float(req.m_slope) != 0.0 or req.b_intercept is not None:
                 vcl_over_phi = vclay_ws_arr / phi_ws
                 base_m = (
@@ -15358,12 +15414,11 @@ def workspace_saturation(
                     float(req.m_slope) * vcl_over_phi + base_m, 1.0, 4.0
                 )
             else:
-                # Clean-rock cementation exponent m (scalar or continuous m(phi)) is used
-                # directly as intrinsic m* so Waxman-Smits applies clay conductivity rather
+                # Clean-rock cementation exponent m (scalar, per-zone, or continuous m(phi)) is
+                # used directly as intrinsic m* so Waxman-Smits applies clay conductivity rather
                 # than cancelling (1 + B*Qv*Rw) at Sw = 1.
                 m_star_arr = np.clip(m_base_ws, 1.0, 4.0)
             m_star_s.loc[ws_mask] = m_star_arr
-            a_factor = max(float(a_eff), 1e-4)
             if qv_method_norm == "qvn":
                 # Dimensionless Juhasz Qvn uses wet-shale equivalent volume V_sh,wet so pure
                 # clay shale yields Qvn = 1.0 and Normalized Waxman-Smits yields Swt = 1.0.
@@ -15374,19 +15429,20 @@ def workspace_saturation(
                     vshale=vclay_ws_wet[ws_mask].to_numpy(dtype=float),
                     phit_shale=phit_sh_s[ws_mask].to_numpy(dtype=float),
                     rt_shale=float(req.rsh),
-                    a=a_factor,
+                    a=a_ws_arr,
                     m=m_star_arr,
-                    n=float(req.n),
+                    n=n_ws_arr,
                 )
             else:
                 swt_w = waxman_smits_saturation(
-                    rt[ws_mask].to_numpy(dtype=float) / a_factor,
+                    rt[ws_mask].to_numpy(dtype=float),
                     rw_ws,
                     phi_ws,
                     qv_ws,
                     b_ws,
                     m=m_star_arr,
-                    n=float(req.n),
+                    n=n_ws_arr,
+                    a=a_ws_arr,
                 )
             swt_ws_s.loc[ws_mask] = np.clip(
                 np.asarray(swt_w, dtype=float).ravel(), 0.0, 1.0
@@ -15398,19 +15454,15 @@ def workspace_saturation(
         shale_mask = shale_mask_all & (phie_eval > 0)
         swt_simandoux_s = pd.Series(np.nan, index=df.index, dtype=float)
         if shale_mask.any():
-            m_sim_arg = (
-                m_calc_phie_s[shale_mask].to_numpy(dtype=float)
-                if req.apply_continuous_m
-                else float(req.m)
-            )
             swe_simandoux = simandoux_saturation(
                 rt[shale_mask].to_numpy(dtype=float),
                 rw_s[shale_mask].to_numpy(dtype=float),
                 phie_eval[shale_mask].to_numpy(dtype=float),
                 shale_volume[shale_mask].clip(0.0, 1.0).to_numpy(dtype=float),
                 float(req.rsh),
-                a_eff,
-                m_sim_arg,
+                a_calc_s[shale_mask].to_numpy(dtype=float),
+                m_calc_phie_s[shale_mask].to_numpy(dtype=float),
+                n=n_calc_s[shale_mask].to_numpy(dtype=float),
             )
             swe_simandoux = np.clip(
                 np.asarray(swe_simandoux, dtype=float).ravel(), 0.0, 1.0
@@ -15436,20 +15488,15 @@ def workspace_saturation(
         indonesian_mask = indonesian_mask_all & (phie_eval > 0)
         swt_indonesian_s = pd.Series(np.nan, index=df.index, dtype=float)
         if indonesian_mask.any():
-            m_ind_arg = (
-                m_calc_phie_s[indonesian_mask].to_numpy(dtype=float)
-                if req.apply_continuous_m
-                else float(req.m)
-            )
             swe_indonesian = indonesian_saturation(
                 rt[indonesian_mask].to_numpy(dtype=float),
                 rw_s[indonesian_mask].to_numpy(dtype=float),
                 phie_eval[indonesian_mask].to_numpy(dtype=float),
                 shale_volume[indonesian_mask].clip(0.0, 1.0).to_numpy(dtype=float),
                 np.full(int(indonesian_mask.sum()), float(req.rsh), dtype=float),
-                a_eff,
-                m_ind_arg,
-                float(req.n),
+                a_calc_s[indonesian_mask].to_numpy(dtype=float),
+                m_calc_phie_s[indonesian_mask].to_numpy(dtype=float),
+                n_calc_s[indonesian_mask].to_numpy(dtype=float),
             )
             swe_indonesian = np.clip(
                 np.asarray(swe_indonesian, dtype=float).ravel(), 0.0, 1.0
@@ -15467,18 +15514,13 @@ def workspace_saturation(
         )
         swt_dual_water_s = pd.Series(np.nan, index=df.index, dtype=float)
         if dual_water_mask.any():
-            m_dw_arg = (
-                m_calc_s[dual_water_mask].to_numpy(dtype=float)
-                if req.apply_continuous_m
-                else float(req.m)
-            )
             swt_dual_water = dual_water_saturation(
                 rt[dual_water_mask].to_numpy(dtype=float),
                 rw_s[dual_water_mask].to_numpy(dtype=float),
                 phit[dual_water_mask].to_numpy(dtype=float),
-                a_eff,
-                m_dw_arg,
-                float(req.n),
+                a_calc_s[dual_water_mask].to_numpy(dtype=float),
+                m_calc_s[dual_water_mask].to_numpy(dtype=float),
+                n_calc_s[dual_water_mask].to_numpy(dtype=float),
                 swb_eval_s[dual_water_mask].to_numpy(dtype=float),
                 rwb_s[dual_water_mask].to_numpy(dtype=float),
             )
@@ -15499,6 +15541,8 @@ def workspace_saturation(
             m_calc_s.loc[coal_or_zero_phi] = np.nan
             m_calc_phie_s.loc[coal_or_zero_phi] = np.nan
             m_star_s.loc[coal_or_zero_phi] = np.nan
+            n_calc_s.loc[coal_or_zero_phi] = np.nan
+            a_calc_s.loc[coal_or_zero_phi] = np.nan
             swt_archie_s.loc[coal_or_zero_phi] = 1.0
             swt_ws_s.loc[coal_or_zero_phi] = 1.0
             swt_simandoux_s.loc[coal_or_zero_phi] = 1.0
@@ -15587,11 +15631,13 @@ def workspace_saturation(
                 f"Enforced physical clay-bound water floor (SWT >= SWB) on {n_swb_floored} shaly sample(s) "
                 "so hydrocarbons do not displace immobile clay-bound water and HCPV is conserved across Total and Effective bases."
             )
-        if enforce_unit_a and abs(float(req.a) - 1.0) > 1e-3:
+        if unit_a_enforced_zones:
             sat_warnings.append(
-                f"Continuous empirical m(phi) model '{req.continuous_m_model}' is formulated for "
-                f"a = 1.0; enforced a = 1.0 (instead of a = {float(req.a):.2f}) to avoid double-counting tortuosity."
+                f"Unit-a continuous m(phi) model enforced a = 1.0 on {', '.join(unit_a_enforced_zones)} "
+                "to avoid double-counting tortuosity."
             )
+        for _ew in elec_warnings:
+            sat_warnings.append(_ew)
         if req.method.lower() == "dual_water":
             swb_phie_curve = (1.0 - phie_bulk / phit_bulk.where(phit_bulk > 1e-6)).clip(
                 0.0, 1.0
@@ -15665,17 +15711,12 @@ def workspace_saturation(
                 "SWE is clipped to 0 there."
             )
         # Apparent formation water resistivity QC curve Rwa = Rt * phit^m / a
-        m_for_rwa = (
-            m_calc_s.to_numpy(dtype=float)
-            if req.apply_continuous_m
-            else np.full(len(df), float(req.m), dtype=float)
-        )
         rwa_s = pd.Series(
             estimate_rwa(
                 rt.to_numpy(dtype=float),
                 phit.to_numpy(dtype=float),
-                a=a_eff,
-                m=m_for_rwa,
+                a=a_calc_s.to_numpy(dtype=float),
+                m=m_calc_s.to_numpy(dtype=float),
             ),
             index=df.index,
             dtype=float,
@@ -16168,15 +16209,11 @@ def workspace_saturation(
             method=req.method.lower(),
             rxo=rxo_arr,
             rmf=rmf_dh_arr,
-            a=a_eff,
-            m=m_calc_s.to_numpy(dtype=float)
-            if req.apply_continuous_m
-            else float(req.m),
-            m_phie=m_calc_phie_s.to_numpy(dtype=float)
-            if req.apply_continuous_m
-            else float(req.m),
+            a=a_calc_s.to_numpy(dtype=float),
+            m=m_calc_s.to_numpy(dtype=float),
+            m_phie=m_calc_phie_s.to_numpy(dtype=float),
             m_star=m_star_s.to_numpy(dtype=float),
-            n=float(req.n),
+            n=n_calc_s.to_numpy(dtype=float),
             vshale=shale_volume.to_numpy(dtype=float),
             vclay=(
                 vclay_ws_wet.to_numpy(dtype=float)
@@ -16293,6 +16330,8 @@ def workspace_saturation(
                 "QVN": qvn_s,
                 "M_STAR": m_star_s,
                 "M_CALC": m_calc_s,
+                "N_CALC": n_calc_s,
+                "A_CALC": a_calc_s,
                 "SWT_ARCHIE": swt_archie_s,
                 "SWT_WAXMAN": swt_ws_s,
                 "SWT_SIMANDOUX": swt_simandoux_s,
@@ -16337,6 +16376,9 @@ def workspace_saturation(
             "RW",
             "RW_SAL",
             "RWA",
+            "M_CALC",
+            "N_CALC",
+            "A_CALC",
             "SXOT",
             "SXOE",
             "SXO_TIER",
@@ -16355,6 +16397,8 @@ def workspace_saturation(
             "VUNC",
             "FLUID_TYPE",
         ]
+        if m_star_s.notna().any():
+            save_sat_cols.append("M_STAR")
         if primary_swe.notna().any():
             save_sat_cols.insert(2, "SWE")
         if rho_hc_s.notna().any():
@@ -16423,6 +16467,9 @@ def workspace_saturation(
                 "sw_n": float(req.n),
                 "apply_continuous_m": bool(req.apply_continuous_m),
                 "continuous_m_model": str(req.continuous_m_model or "constant"),
+                "use_zone_electrical": bool(getattr(req, "use_zone_electrical", True)),
+                "electrical_fallback_mode": elec_fb_mode,
+                "zone_electrical": zone_electrical_meta,
                 "water_salinity": float(salinity_ppm),
                 "use_fluid_systems": bool(req.use_fluid_systems),
                 "fluid_fallback_mode": fluid_fallback_mode,
@@ -16501,9 +16548,13 @@ def workspace_saturation(
                 if fluid_salinity_meta
                 else None
             ),
+            "zone_electrical_applied": zone_electrical_meta,
             "stats": {
                 "SWE": _curve_summary_stats(primary_swe),
                 "SWT": _curve_summary_stats(primary_swt),
+                "M_CALC": _curve_summary_stats(m_calc_s),
+                "N_CALC": _curve_summary_stats(n_calc_s),
+                "A_CALC": _curve_summary_stats(a_calc_s),
                 "SWT_ARCHIE": _curve_summary_stats(swt_archie_s),
                 "SWT_WAXMAN": _curve_summary_stats(swt_ws_s),
                 "SWT_SIMANDOUX": _curve_summary_stats(swt_simandoux_s),
@@ -31693,6 +31744,8 @@ CALCULATED_CURVES_BY_GROUP: Dict[str, Tuple[str, ...]] = {
         "QVN",
         "M_STAR",
         "M_CALC",
+        "N_CALC",
+        "A_CALC",
         "VCL_OVER_PHI",
         "CWA",
         "SHF",

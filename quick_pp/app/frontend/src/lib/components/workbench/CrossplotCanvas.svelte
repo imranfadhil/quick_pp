@@ -6458,15 +6458,23 @@
 				});
 			}
 
-			// --- n track: Archie saturation exponent (scalar from parameters) & core n ---
+			// --- n track: Archie / per-zone saturation exponent (N_CALC or scalar) & core n ---
 			// X-Axis: 'x7' (xaxis7)
+			const nCalcCurve = wellData.curves['N_CALC'] ?? [];
 			const nArchie = Number.isFinite(sp.n) && sp.n > 0 ? sp.n : 2.0;
 			const nLogX: (number | null)[] = [];
 			const nLogY: number[] = [];
+			let nHasCurve = false;
 			for (const idx of indices) {
 				const d = deptAll[idx];
 				if (!Number.isFinite(d)) continue;
-				nLogX.push(isCoalIdx(idx) ? null : nArchie);
+				const nCurveVal = nCalcCurve[idx];
+				if (Number.isFinite(nCurveVal) && nCurveVal > 0) {
+					nHasCurve = true;
+					nLogX.push(isCoalIdx(idx) ? null : nCurveVal);
+				} else {
+					nLogX.push(isCoalIdx(idx) ? null : nArchie);
+				}
 				nLogY.push(d);
 			}
 			const nLogFinite = finiteNums(nLogX);
@@ -6474,11 +6482,11 @@
 				traces.push({
 					type: 'scatter',
 					mode: 'lines',
-					name: 'n (Archie)',
+					name: nHasCurve ? 'n (Zone / Calc)' : 'n (Archie)',
 					x: nLogX,
 					y: nLogY.map(toDispDepth),
 					xaxis: 'x7',
-					line: { color: '#64748B', width: 1.2, dash: 'dot' },
+					line: { color: nHasCurve ? '#7C3AED' : '#64748B', width: nHasCurve ? 1.5 : 1.2, dash: nHasCurve ? 'solid' : 'dot' },
 					hovertemplate: `Depth: %{y:.2f} ${dUnit}<br>n: %{x:.2f}<extra></extra>`
 				});
 			}
@@ -13041,6 +13049,8 @@
 			void wellData.curves['RW'];
 			void wellData.curves['M_STAR'];
 			void wellData.curves['M_CALC'];
+			void wellData.curves['N_CALC'];
+			void wellData.curves['A_CALC'];
 			void wellData.curves['PHIT'];
 			void wellData.curves['PHIE'];
 			void wellData.curves['PHIT_SH'];

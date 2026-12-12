@@ -632,6 +632,8 @@ def run_log_uncertainty(
     existing_rw = _get_col("RW")
     existing_rwb = _get_col("RWB")
     existing_m_calc = _get_col("M_CALC")
+    existing_n_calc = _get_col("N_CALC")
+    existing_a_calc = _get_col("A_CALC")
 
     # Nominal centers of parameter bounds (used for zero-drift base-anchored perturbation)
     a_center = _bound_center(merged_bounds["a"])
@@ -746,7 +748,7 @@ def run_log_uncertainty(
             1.0 - phit_base_anc
         ) * rho_ma_base_anc + phit_base_anc * rho_fl_base_anc
 
-    # Continuous m base (if Step 4 saved M_CALC)
+    # Continuous / per-zone electrical parameter baselines (if Step 4 saved M_CALC, N_CALC, A_CALC)
     has_m_calc = bool(
         anchor_to_interpreted
         and np.any(np.isfinite(existing_m_calc) & (existing_m_calc > 0.5))
@@ -759,6 +761,32 @@ def run_log_uncertainty(
         )
         if has_m_calc
         else np.full(n_rows, m_center, dtype=float)
+    )
+    has_n_calc = bool(
+        anchor_to_interpreted
+        and np.any(np.isfinite(existing_n_calc) & (existing_n_calc > 0.5))
+    )
+    n_base_arr = (
+        np.where(
+            np.isfinite(existing_n_calc) & (existing_n_calc > 0.5),
+            existing_n_calc,
+            n_center,
+        )
+        if has_n_calc
+        else np.full(n_rows, n_center, dtype=float)
+    )
+    has_a_calc = bool(
+        anchor_to_interpreted
+        and np.any(np.isfinite(existing_a_calc) & (existing_a_calc > 0.1))
+    )
+    a_base_arr = (
+        np.where(
+            np.isfinite(existing_a_calc) & (existing_a_calc > 0.1),
+            existing_a_calc,
+            a_center,
+        )
+        if has_a_calc
+        else np.full(n_rows, a_center, dtype=float)
     )
 
     # Saved RWB base (if Step 4 saved RWB)
@@ -773,9 +801,9 @@ def run_log_uncertainty(
         vclay_in: np.ndarray,
         phit_sh_in: np.ndarray,
         rw_in: np.ndarray,
-        a_in: float,
+        a_in: Union[np.ndarray, float],
         m_in: Union[np.ndarray, float],
-        n_in: float,
+        n_in: Union[np.ndarray, float],
         rho_sh_in: float,
         rwb_override: Optional[float] = None,
         rsh_override: Optional[float] = None,
@@ -888,9 +916,9 @@ def run_log_uncertainty(
             vclay_in=vclay_for_sw_base,
             phit_sh_in=np.full(n_rows, 0.15, dtype=float),
             rw_in=rw_center_profile,
-            a_in=a_center,
+            a_in=a_base_arr if has_a_calc else a_center,
             m_in=m_base_arr,
-            n_in=n_center,
+            n_in=n_base_arr if has_n_calc else n_center,
             rho_sh_in=rho_sh_center,
             rwb_override=rwb_c,
             rsh_override=rsh_c,
@@ -904,8 +932,14 @@ def run_log_uncertainty(
         rw_i = float(row_p["rw"])
         rho_ma_i = float(row_p["rho_ma"])
         rho_sh_i = float(row_p["rho_sh"])
+        a_i_eff: Union[np.ndarray, float] = (
+            np.clip(a_base_arr + (a_i - a_center), 0.3, 3.0) if has_a_calc else a_i
+        )
         m_i_eff = (
             np.clip(m_base_arr + (m_i - m_center), 1.0, 4.0) if has_m_calc else m_i
+        )
+        n_i_eff: Union[np.ndarray, float] = (
+            np.clip(n_base_arr + (n_i - n_center), 1.0, 5.0) if has_n_calc else n_i
         )
 
         if rw_base_arr is not None:
@@ -1088,9 +1122,9 @@ def run_log_uncertainty(
             vclay_in=vclay_i,
             phit_sh_in=phit_sh_i,
             rw_in=rw_profile,
-            a_in=a_i,
+            a_in=a_i_eff,
             m_in=m_i_eff,
-            n_in=n_i,
+            n_in=n_i_eff,
             rho_sh_in=rho_sh_i,
             rwb_override=rwb_i_ovr,
             rsh_override=rsh_i_ovr,

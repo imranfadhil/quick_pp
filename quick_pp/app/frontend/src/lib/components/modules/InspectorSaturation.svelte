@@ -1,6 +1,13 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
-	import { api, postJson, saveFluidSystems, type FluidSystem } from '$lib/api/client';
+	import {
+		api,
+		postJson,
+		saveElectricalZones,
+		saveFluidSystems,
+		type ElectricalZone,
+		type FluidSystem
+	} from '$lib/api/client';
 	import { projectData } from '$lib/state/projectData.svelte';
 	import NumericScrubber from '$lib/components/workbench/NumericScrubber.svelte';
 	import InputConditioningBar from '$lib/components/workbench/InputConditioningBar.svelte';
@@ -35,6 +42,7 @@
 		isEmpiricalMModel,
 		isUnitAContinuousMModel
 	} from '$lib/utils/continuousM';
+	import { summarizeActiveElectricalZones } from '$lib/utils/electricalZones';
 	import {
 		fillMissingCurve,
 		estimateTempAndRw,
@@ -116,15 +124,82 @@
 		}>
 	>([]);
 
-	// Ensure project Fluid Systems are loaded when viewing Saturation
+	// Ensure project Fluid Systems & Electrical Zones are loaded when viewing Saturation
 	$effect(() => {
 		const pid = workbench.projectId;
 		if (pid) {
 			untrack(() => {
 				void projectData.loadFluidSystems(pid);
+				void projectData.loadElectricalZones(pid);
 			});
 		}
 	});
+
+	let wlSaveZoneTarget = $state<string>('');
+	let wlSaveZoneBusy = $state(false);
+	let wlSaveZoneMsg = $state<string | null>(null);
+
+	async function saveWaterLegMToZoneElectrical(asLinear: boolean) {
+		if (!workbench.projectId || waterLegCalibResult.validCount === 0) return;
+		const target = (
+			wlSaveZoneTarget ||
+			workbench.saturationParams.waterLegSelectedZone ||
+			availableZoneNames[0] ||
+			''
+		).trim();
+		if (!target) {
+			wlSaveZoneMsg = 'Select a target zone first.';
+			return;
+		}
+		wlSaveZoneBusy = true;
+		wlSaveZoneMsg = null;
+		try {
+			const existing = projectData.electricalZones.map((e) => ({ ...e }));
+			const idx = existing.findIndex(
+				(e) => e.zone_name.toLowerCase() === target.toLowerCase()
+			);
+			const basis =
+				workbench.saturationParams.waterLegMethod === 'dual_water'
+					? 'intrinsic'
+					: 'apparent';
+			const patch: Partial<ElectricalZone> = asLinear
+				? {
+						m_mode: 'calibrated',
+						m: Number(waterLegCalibResult.meanM.toFixed(3)),
+						m_slope: Number(waterLegCalibResult.slope.toFixed(3)),
+						m_intercept: Number(waterLegCalibResult.intercept.toFixed(3)),
+						m_source: 'water_leg_calib',
+						exponent_basis: basis
+					}
+				: {
+						m_mode: 'constant',
+						m: Number(waterLegCalibResult.meanM.toFixed(3)),
+						m_slope: null,
+						m_intercept: null,
+						m_source: 'water_leg_calib',
+						exponent_basis: basis
+					};
+			if (idx >= 0) {
+				existing[idx] = { ...existing[idx], ...patch };
+			} else {
+				existing.push({
+					zone_name: target,
+					a: workbench.saturationParams.a,
+					n: workbench.saturationParams.n,
+					...patch
+				});
+			}
+			await saveElectricalZones(workbench.projectId, existing);
+			projectData.setElectricalZones(existing, workbench.projectId);
+			wlSaveZoneMsg = asLinear
+				? `Saved linear m(Φ) trend to "${target}"`
+				: `Saved m = ${waterLegCalibResult.meanM.toFixed(2)} to "${target}"`;
+		} catch (e: any) {
+			wlSaveZoneMsg = e?.message || 'Failed to save to Electrical Zones';
+		} finally {
+			wlSaveZoneBusy = false;
+		}
+	}
 
 	async function saveSpSalinityToPressureSystem() {
 		if (!spCalcResult || !workbench.projectId) return;
@@ -632,15 +707,54 @@
 			: null
 	);
 
+	let activeElectricalZonesSummary = $derived.by(() => {
+		const sp = workbench.saturationParams;
+		const dept = wellData.curves['DEPT'] ?? wellData.curves['DEPTH'] ?? [];
+		const phit = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
+		const phis =
+			wellData.curves['PHIS'] ?? wellData.curves['PHI_SONIC'] ?? wellData.curves['SPOR'];
+		const phiVug =
+			wellData.curves['PHI_VUG'] ?? wellData.curves['PHI_SEC'] ?? wellData.curves['SPI'];
+		const effSal =
+			activeFluidSystemsSummary.systems.length === 1
+				? activeFluidSystemsSummary.systems[0].salinityPpm
+				: sp.waterSalinity;
+		return summarizeActiveElectricalZones({
+			indices: wellData.visibleIndices,
+			depths: dept,
+			phit,
+			phis,
+			phiVug,
+			electricalZones: projectData.electricalZones,
+			resolveZoneAtDepth: (d: number) => wellData.resolveZoneAtDepth(d),
+			defaultA: sp.a,
+			defaultM: sp.m,
+			defaultN: sp.n,
+			applyContinuousM: sp.applyContinuousM,
+			continuousMModel: sp.continuousMModel ?? 'calibrated',
+			fallbackMode: sp.electricalFallbackMode ?? 'auto',
+			waterSalinity: effSal,
+			useZoneElectrical: sp.useZoneElectrical ?? true
+		});
+	});
+
 	let activeEmpiricalAvgM = $derived.by(() => {
 		const model = workbench.saturationParams.continuousMModel;
 		if (!isEmpiricalMModel(model)) return 2.0;
 		const phit = wellData.curves['PHIT'] ?? wellData.curves['PHIE'] ?? [];
+		const phis =
+			wellData.curves['PHIS'] ?? wellData.curves['PHI_SONIC'] ?? wellData.curves['SPOR'];
+		const phiVug =
+			wellData.curves['PHI_VUG'] ?? wellData.curves['PHI_SEC'] ?? wellData.curves['SPI'];
 		const effSal =
 			activeFluidSystemsSummary.systems.length === 1
 				? activeFluidSystemsSummary.systems[0].salinityPpm
 				: workbench.saturationParams.waterSalinity;
-		return computeAverageEmpiricalM(model, phit, wellData.visibleIndices, effSal);
+		return computeAverageEmpiricalM(model, phit, wellData.visibleIndices, effSal, {
+			phis,
+			phiVug,
+			defaultM: workbench.saturationParams.m
+		});
 	});
 
 	let activeEmpiricalFormula = $derived.by(() => {
@@ -907,6 +1021,9 @@
 						rxo_curve: sp.rxoCurve || null,
 						apply_continuous_m: sp.applyContinuousM,
 						continuous_m_model: sp.continuousMModel ?? 'calibrated',
+						use_zone_electrical: sp.useZoneElectrical ?? true,
+						electrical_fallback_mode: sp.electricalFallbackMode ?? 'auto',
+						m_curve: sp.mCurve || null,
 						water_leg_slope: sp.applyContinuousM ? sp.waterLegFitSlope : null,
 						water_leg_intercept: sp.applyContinuousM ? sp.waterLegFitIntercept : null,
 						manual_overrides:
@@ -2325,26 +2442,127 @@
 			</div>
 		</ParameterSection>
 
-		<ParameterSection title="Electrical Constants & Pickett Plot" badge="Live Pickett Line">
+		<ParameterSection
+			title="Electrical Constants & Pickett Plot"
+			badge={workbench.saturationParams.useZoneElectrical && activeElectricalZonesSummary.zones.length > 0
+				? `${activeElectricalZonesSummary.zones.length} Zone${activeElectricalZonesSummary.zones.length === 1 ? '' : 's'} Active`
+				: 'Live Pickett Line'}
+		>
+			<div class="mb-1.5 space-y-1">
+				<div class="flex items-center justify-between gap-2">
+					<label
+						class="flex cursor-pointer items-center gap-1.5 text-[10.5px] font-medium text-[var(--text-primary)]"
+					>
+						<input
+							type="checkbox"
+							bind:checked={workbench.saturationParams.useZoneElectrical}
+							onchange={() => executeSaturation(false)}
+							class="h-3.5 w-3.5 rounded-xs border-[var(--border-hairline)] text-[var(--accent-primary)]"
+						/>
+						<span>Use Project Zone Electrical (a, m, n)</span>
+					</label>
+					<button
+						type="button"
+						onclick={() => {
+							workbench.singleWellStep = 'ancillary';
+							workbench.ancillarySubTab = 'electrical';
+						}}
+						class="shrink-0 text-[9.5px] font-semibold text-indigo-700 hover:underline dark:text-indigo-400"
+					>
+						Edit Electrical →
+					</button>
+				</div>
+
+				{#if workbench.saturationParams.useZoneElectrical && activeElectricalZonesSummary.zones.length > 0}
+					<div
+						class="rounded-xs border border-indigo-200 bg-indigo-50/75 px-2 py-1.5 text-[9.5px] text-indigo-950 dark:border-indigo-800 dark:bg-indigo-950/30 dark:text-indigo-100"
+					>
+						<div class="mb-1 flex items-center justify-between font-semibold">
+							<span>
+								Active Zone Electrical ({activeElectricalZonesSummary.matchedRows}/{activeElectricalZonesSummary.totalRows} rows)
+							</span>
+							{#if activeElectricalZonesSummary.allCovered}
+								<span class="rounded-2xs bg-indigo-100 px-1 py-0.5 text-[8.5px] text-indigo-800 dark:bg-indigo-900 dark:text-indigo-200">
+									100% covered
+								</span>
+							{/if}
+						</div>
+						<div class="space-y-0.5">
+							{#each activeElectricalZonesSummary.zones as ez (ez.zoneName)}
+								<div class="flex items-center justify-between gap-1.5">
+									<span class="truncate font-medium">
+										{ez.zoneName}
+										{#if ez.mMode !== 'constant'}
+											<span class="text-[8.5px] opacity-75">({ez.mMode})</span>
+										{/if}
+									</span>
+									<span class="mono-num shrink-0">
+										a={ez.a.toFixed(2)} · <strong>m={ez.mP50.toFixed(2)}</strong> · <strong>n={ez.n.toFixed(2)}</strong>
+									</span>
+								</div>
+							{/each}
+							{#if activeElectricalZonesSummary.fallbackRows > 0}
+								<div class="flex items-center justify-between gap-1.5 border-t border-amber-300/80 pt-0.5 text-amber-900 dark:text-amber-200">
+									<span>
+										Unset ({activeElectricalZonesSummary.fallbackRows} rows{#if activeElectricalZonesSummary.untaggedZones.length > 0}: {activeElectricalZonesSummary.untaggedZones.slice(0, 3).join(', ')}{activeElectricalZonesSummary.untaggedZones.length > 3 ? '…' : ''}{/if})
+									</span>
+									<span class="mono-num shrink-0 font-semibold">
+										{(workbench.saturationParams.electricalFallbackMode ?? 'auto') === 'correlation' ||
+										((workbench.saturationParams.electricalFallbackMode ?? 'auto') === 'auto' && workbench.saturationParams.applyContinuousM)
+											? workbench.saturationParams.continuousMModel
+											: `m=${workbench.saturationParams.m.toFixed(2)}, n=${workbench.saturationParams.n.toFixed(2)}`}
+									</span>
+								</div>
+							{/if}
+						</div>
+					</div>
+					{#if activeElectricalZonesSummary.fallbackRows > 0}
+						<div class="grid grid-cols-[1fr_135px] items-center gap-x-2 py-0.5">
+							<span
+								class="text-[10.5px] font-medium text-[var(--text-secondary)]"
+								title="How unset/untagged zones resolve m and n: Constant uses the scrubbers below; Correlation evaluates the selected continuous m(Φ) model + fallback n."
+							>
+								Unset Zones
+							</span>
+							<select
+								bind:value={workbench.saturationParams.electricalFallbackMode}
+								onchange={() => executeSaturation(false)}
+								class="h-6 rounded-sm border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0 text-[10.5px] font-medium text-[var(--text-primary)]"
+							>
+								<option value="auto">Auto (Follows m(Φ) toggle)</option>
+								<option value="constant">Fallback Constant (a, m, n)</option>
+								<option value="correlation">Continuous m(Φ) Correlation</option>
+							</select>
+						</div>
+					{/if}
+				{/if}
+			</div>
+
 			<NumericScrubber
-				label="Tortuosity Factor (a)"
+				label={workbench.saturationParams.useZoneElectrical && activeElectricalZonesSummary.zones.length > 0
+					? 'Fallback Tortuosity (a)'
+					: 'Tortuosity Factor (a)'}
 				bind:value={workbench.saturationParams.a}
 				min={0.4}
 				max={2.5}
 				step={0.05}
 			/>
 			<NumericScrubber
-				label="Cementation Exp (m)"
+				label={workbench.saturationParams.useZoneElectrical && activeElectricalZonesSummary.zones.length > 0
+					? 'Fallback Cementation (m)'
+					: 'Cementation Exp (m)'}
 				bind:value={workbench.saturationParams.m}
 				min={1.1}
 				max={3.5}
 				step={0.02}
 			/>
 			<NumericScrubber
-				label="Saturation Exp (n)"
+				label={workbench.saturationParams.useZoneElectrical && activeElectricalZonesSummary.zones.length > 0
+					? 'Fallback Saturation (n)'
+					: 'Saturation Exp (n)'}
 				bind:value={workbench.saturationParams.n}
 				min={1.1}
-				max={3.5}
+				max={4.5}
 				step={0.02}
 			/>
 			<NumericScrubber
@@ -2386,6 +2604,7 @@
 							<option value="calibrated"
 								>Water-Leg Linear Calibration (m = a·Φ + b)</option
 							>
+							<option value="curve">External Continuous m(z) Log Curve (M_LOG / Dielectric / NMR)</option>
 						</optgroup>
 						<optgroup label="Sandstone / Clastic (a = 1.0)">
 							{#each SANDSTONE_M_MODEL_IDS as id}
@@ -2572,6 +2791,57 @@
 								? waterLegCalibResult.meanM
 								: 2.0})
 						</button>
+					</div>
+					{#if workbench.projectId && waterLegCalibResult.validCount > 0}
+						<div class="flex flex-wrap items-center gap-1 pt-0.5 text-[9.5px]">
+							<select
+								bind:value={wlSaveZoneTarget}
+								class="h-5 min-w-0 flex-1 rounded-2xs border border-indigo-300 bg-[var(--bg-app)] px-1 text-[9.5px] text-[var(--text-primary)]"
+							>
+								<option value="">
+									{workbench.saturationParams.waterLegSelectedZone || availableZoneNames[0] || 'Select zone...'}
+								</option>
+								{#each availableZoneNames as zn}
+									<option value={zn}>{zn}</option>
+								{/each}
+							</select>
+							<button
+								type="button"
+								disabled={wlSaveZoneBusy}
+								onclick={() => saveWaterLegMToZoneElectrical(false)}
+								class="rounded-2xs bg-indigo-600 px-1.5 py-0.5 text-[9px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+								title="Save calibrated mean m as constant for this zone in Project Electrical Zones"
+							>
+								Save m to Zone
+							</button>
+							<button
+								type="button"
+								disabled={wlSaveZoneBusy}
+								onclick={() => saveWaterLegMToZoneElectrical(true)}
+								class="rounded-2xs border border-indigo-400 bg-indigo-50 px-1.5 py-0.5 text-[9px] font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+								title="Save calibrated linear m(Φ) = slope·Φ + intercept for this zone"
+							>
+								Save m(Φ)
+							</button>
+						</div>
+						{#if wlSaveZoneMsg}
+							<p class="text-[9.5px] font-medium text-emerald-700 dark:text-emerald-300">{wlSaveZoneMsg}</p>
+						{/if}
+					{/if}
+				{:else if workbench.saturationParams.continuousMModel === 'curve'}
+					<div class="space-y-1 rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-app)] p-2 text-[10px]">
+						<span class="block font-medium text-[var(--text-secondary)]">
+							External m(z) Curve (Dielectric / NMR / Service-Company M_LOG)
+						</span>
+						<input
+							type="text"
+							placeholder="Auto (M_LOG, M_DIEL, M_NMR)"
+							bind:value={workbench.saturationParams.mCurve}
+							class="h-6 w-full rounded-xs border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 text-[10.5px] text-[var(--text-primary)]"
+						/>
+						<p class="text-[9.5px] text-[var(--text-muted)]">
+							Uses the selected continuous m(z) log where finite, falling back to scalar m = {workbench.saturationParams.m.toFixed(2)} on null rows.
+						</p>
 					</div>
 				{:else if activeEmpiricalMeta}
 					<div

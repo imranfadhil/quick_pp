@@ -4,9 +4,12 @@ export type EmpiricalContinuousMModel =
 	| 'unconsolidated'
 	| 'byrnes_cluff'
 	| 'borai'
-	| 'shell_lucia';
+	| 'shell_lucia'
+	| 'nugent'
+	| 'lucia_vug'
+	| 'rasmus';
 
-export type ContinuousMModel = 'calibrated' | EmpiricalContinuousMModel;
+export type ContinuousMModel = 'calibrated' | 'curve' | EmpiricalContinuousMModel;
 
 export interface EmpiricalMModelMeta {
 	id: EmpiricalContinuousMModel;
@@ -92,6 +95,42 @@ export const EMPIRICAL_M_MODELS: Record<EmpiricalContinuousMModel, EmpiricalMMod
 			'Classic Shell empirical formula for low-porosity unfractured carbonates where matrix tortuosity rises sharply as porosity tightens.',
 		color: '#D97706',
 		cardTone: 'amber'
+	},
+	nugent: {
+		id: 'nugent',
+		group: 'carbonate',
+		label: 'Nugent (1984) Vuggy Carbonate',
+		shortLabel: 'Nugent',
+		optionLabel: 'Nugent (1984) Dual-Porosity [Vuggy Carbonates · PHIS]',
+		formula: 'm(z) = max(m₀, 2·log(Φ_s) / log(Φ_t))   (a = 1.0)',
+		description:
+			'Dual-porosity separate-vug bound using sonic matrix porosity (PHIS) and total porosity (PHIT); raises m > 2 in isolated vuggy intervals.',
+		color: '#0F766E',
+		cardTone: 'teal'
+	},
+	lucia_vug: {
+		id: 'lucia_vug',
+		group: 'carbonate',
+		label: 'Lucia (1983) Separate-Vug Ratio',
+		shortLabel: 'Lucia VPR',
+		optionLabel: 'Lucia (1983/2007) Separate-Vug Ratio [PHI_VUG / PHIT]',
+		formula: 'm(z) = 2.14·(Φ_vug / Φ_t) + 1.76   (a = 1.0)',
+		description:
+			'Estimates variable m directly from the separate-vug porosity ratio (PHI_VUG / PHIT, or max(PHIT − PHIS, 0) / PHIT).',
+		color: '#059669',
+		cardTone: 'emerald'
+	},
+	rasmus: {
+		id: 'rasmus',
+		group: 'carbonate',
+		label: 'Rasmus (1983) Fractured Carbonate',
+		shortLabel: 'Rasmus',
+		optionLabel: 'Rasmus (1983) Dual-Porosity [Fractured Carbonates · PHIS]',
+		formula: 'm(z) = log(Φ_s³ + Φ_s²(1−Φ_t) + Φ_t − Φ_s) / log(Φ_t)   (a = 1.0)',
+		description:
+			'Parallel matrix + fracture dual-porosity model using sonic (PHIS) and total porosity (PHIT); reduces m below 2.0 where open fractures occur.',
+		color: '#B45309',
+		cardTone: 'amber'
 	}
 };
 
@@ -102,7 +141,13 @@ export const SANDSTONE_M_MODEL_IDS: EmpiricalContinuousMModel[] = [
 	'byrnes_cluff'
 ];
 
-export const CARBONATE_M_MODEL_IDS: EmpiricalContinuousMModel[] = ['borai', 'shell_lucia'];
+export const CARBONATE_M_MODEL_IDS: EmpiricalContinuousMModel[] = [
+	'borai',
+	'shell_lucia',
+	'nugent',
+	'lucia_vug',
+	'rasmus'
+];
 
 export function isEmpiricalMModel(model: string | null | undefined): model is EmpiricalContinuousMModel {
 	return Boolean(model && model in EMPIRICAL_M_MODELS);
@@ -138,9 +183,10 @@ export function evaluateEmpiricalM(
 	phi: number,
 	salinityPpm = 35000,
 	minM = 1.0,
-	maxM = 3.5
+	maxM = 3.5,
+	opts?: { phis?: number | null; phiVug?: number | null; defaultM?: number }
 ): number {
-	let m = 2.0;
+	let m = opts?.defaultM ?? 2.0;
 	switch (model) {
 		case 'sethi': {
 			const safePhi = Math.max(0.0, Math.min(0.65, phi));
@@ -171,6 +217,34 @@ export function evaluateEmpiricalM(
 			m = 1.87 + 0.019 / Math.max(phi, 0.005);
 			break;
 		}
+		case 'nugent': {
+			const ps = opts?.phis;
+			if (ps != null && Number.isFinite(ps) && ps > 0.005 && phi > ps && phi < 0.99) {
+				m = Math.max(opts?.defaultM ?? 2.0, (2.0 * Math.log(ps)) / Math.log(phi));
+			}
+			break;
+		}
+		case 'lucia_vug': {
+			let sv: number | null =
+				opts?.phiVug != null && Number.isFinite(opts.phiVug) ? Math.max(opts.phiVug, 0) : null;
+			if (sv === null && opts?.phis != null && Number.isFinite(opts.phis)) {
+				sv = Math.max(phi - opts.phis, 0);
+			}
+			if (sv !== null && phi > 0.005) {
+				const vpr = Math.max(0, Math.min(1, sv / phi));
+				m = 2.14 * vpr + 1.76;
+			}
+			break;
+		}
+		case 'rasmus': {
+			const ps = opts?.phis;
+			if (ps != null && Number.isFinite(ps) && ps >= 0 && phi > 0.005 && phi < 0.99) {
+				const psc = Math.min(ps, phi);
+				const inner = Math.max(psc * psc * psc + psc * psc * (1 - phi) + (phi - psc), 1e-12);
+				m = Math.log(inner) / Math.log(phi);
+			}
+			break;
+		}
 	}
 	return Math.max(minM, Math.min(maxM, m));
 }
@@ -179,7 +253,8 @@ export function computeAverageEmpiricalM(
 	model: EmpiricalContinuousMModel,
 	porosityCurve: number[],
 	visibleIndices: number[],
-	salinityPpm = 35000
+	salinityPpm = 35000,
+	dualPoro?: { phis?: number[]; phiVug?: number[]; defaultM?: number }
 ): number {
 	const indices =
 		visibleIndices.length > 0 ? visibleIndices : porosityCurve.map((_, i) => i);
@@ -188,9 +263,13 @@ export function computeAverageEmpiricalM(
 	for (const i of indices) {
 		const p = porosityCurve[i];
 		if (Number.isFinite(p) && p > 0.01 && p < 0.6) {
-			sum += evaluateEmpiricalM(model, p, salinityPpm);
+			sum += evaluateEmpiricalM(model, p, salinityPpm, 1.0, 3.5, {
+				phis: dualPoro?.phis?.[i],
+				phiVug: dualPoro?.phiVug?.[i],
+				defaultM: dualPoro?.defaultM
+			});
 			count++;
 		}
 	}
-	return count > 0 ? Number((sum / count).toFixed(3)) : 2.0;
+	return count > 0 ? Number((sum / count).toFixed(3)) : (dualPoro?.defaultM ?? 2.0);
 }

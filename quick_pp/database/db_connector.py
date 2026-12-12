@@ -183,6 +183,7 @@ class DBConnector:
                         self._migrate_core_sample_columns()
                         self._migrate_relperm_columns()
                         self._migrate_fluid_system_columns()
+                        self._migrate_electrical_zone_columns()
                         self._migrate_unique_indices()
                     finally:
                         try:
@@ -202,6 +203,7 @@ class DBConnector:
                 self._migrate_core_sample_columns()
                 self._migrate_relperm_columns()
                 self._migrate_fluid_system_columns()
+                self._migrate_electrical_zone_columns()
                 self._migrate_unique_indices()
         except Exception as exc:
             if "readonly" in str(exc).lower() or os.environ.get(
@@ -559,6 +561,48 @@ class DBConnector:
                         conn.execute(
                             text(
                                 f'ALTER TABLE "fluid_systems" ADD COLUMN "{col_name}" {col_def}'
+                            )
+                        )
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def _migrate_electrical_zone_columns(self):
+        """Ensure existing `electrical_zones` table has all required columns."""
+        if DBConnector._engine is None:
+            return
+        from sqlalchemy import inspect as sa_inspect
+        from sqlalchemy import text
+
+        try:
+            inspector = sa_inspect(DBConnector._engine)
+            if not inspector.has_table("electrical_zones"):
+                return
+            existing_cols = {
+                c["name"] for c in inspector.get_columns("electrical_zones")
+            }
+            for col_name, col_def in (
+                ("a", "REAL"),
+                ("m_mode", "VARCHAR(50)"),
+                ("m", "REAL"),
+                ("m_slope", "REAL"),
+                ("m_intercept", "REAL"),
+                ("n", "REAL"),
+                ("m_source", "VARCHAR(50)"),
+                ("n_source", "VARCHAR(50)"),
+                ("exponent_basis", "VARCHAR(30)"),
+                ("wettability", "VARCHAR(30)"),
+                ("net_stress_psi", "REAL"),
+                ("remarks", "TEXT"),
+            ):
+                if col_name in existing_cols:
+                    continue
+                try:
+                    with DBConnector._engine.begin() as conn:
+                        conn.execute(
+                            text(
+                                f'ALTER TABLE "electrical_zones" ADD COLUMN "{col_name}" {col_def}'
                             )
                         )
                 except Exception:

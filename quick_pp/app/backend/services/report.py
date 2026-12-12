@@ -1084,6 +1084,8 @@ _COMPUTED_CURVE_NAMES = {
     "TEMP_GRAD",
     "M_CALC",
     "M_STAR",
+    "N_CALC",
+    "A_CALC",
     "B",
     "CWA",
     "AVG_ERROR",
@@ -7766,6 +7768,10 @@ def build_report_context(
         "borai": "Borai (1987) Low-Porosity Carbonate [a=1]",
         "shell": "Shell / Lucia (1983) Carbonate [a=1]",
         "shell_lucia": "Shell / Lucia (1983) Carbonate [a=1]",
+        "nugent": "Nugent (1984) Vuggy Carbonate [PHIS/PHIT, a=1]",
+        "lucia_vug": "Lucia (1983/2007) Separate-Vug Ratio [a=1]",
+        "rasmus": "Rasmus (1983) Fractured Carbonate [PHIS/PHIT, a=1]",
+        "curve": "External Continuous m(z) Log Curve",
     }
 
     swb_mode_key = str(merged_configs.get("sw_swb_mode") or "phie_phit").lower()
@@ -7815,6 +7821,30 @@ def build_report_context(
                 }
             )
 
+    ze_meta = merged_configs.get("zone_electrical")
+    ze_zones: list[dict[str, Any]] = []
+    if isinstance(ze_meta, dict) and isinstance(ze_meta.get("zones"), dict):
+        for z_name, z_info in ze_meta["zones"].items():
+            if not isinstance(z_info, dict):
+                continue
+            ze_zones.append(
+                {
+                    "zone_name": str(z_name),
+                    "a": z_info.get("a"),
+                    "m_mode": z_info.get("m_mode"),
+                    "m": z_info.get("m"),
+                    "m_p50": z_info.get("m_p50"),
+                    "m_p10": z_info.get("m_p10"),
+                    "m_p90": z_info.get("m_p90"),
+                    "n": z_info.get("n"),
+                    "m_source": z_info.get("m_source"),
+                    "n_source": z_info.get("n_source"),
+                    "exponent_basis": z_info.get("exponent_basis"),
+                    "wettability": z_info.get("wettability"),
+                    "rows": z_info.get("rows"),
+                }
+            )
+
     sw_params = {
         "model_key": raw_sw_key,
         "model_name": sw_model_display,
@@ -7823,6 +7853,7 @@ def build_report_context(
         "median_target_tvdss": median_target_tvdss,
         "salinity": int(_safe_float(merged_configs.get("water_salinity"), 35000.0)),
         "fluid_systems_salinity": fs_sal_systems,
+        "zone_electrical": ze_zones,
         "temp_source": merged_configs.get("temp_source"),
         "rw": rw_val,
         "temp": res_temp,

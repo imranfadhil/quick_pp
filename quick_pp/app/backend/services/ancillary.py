@@ -1738,6 +1738,93 @@ def delete_fluid_system_project(project_id: int, system_name: str):
 
 
 @router.get(
+    "/electrical_zones",
+    summary="List project-level electrical rock parameters (a, m, n) per stratigraphic zone",
+    tags=["Electrical Zones"],
+)
+def list_electrical_zones_project(project_id: int):
+    """Stored rows plus any stratigraphic zone named on formation tops that has no row yet."""
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            df = proj.get_electrical_zones()
+            clean_df = df.astype(object).where(pd.notna(df), None)
+            return {"electrical_zones": clean_df.to_dict(orient="records")}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to list electrical zones: {e}"
+        ) from e
+
+
+@router.get(
+    "/electrical_zones/core_summary",
+    summary="Summarize SCAL core M_CORE and N_CORE measurements by stratigraphic zone across project wells",
+    tags=["Electrical Zones"],
+)
+def core_electrical_summary_project(project_id: int):
+    from quick_pp.app.backend.services.electrical_zones import (
+        summarize_core_electrical_by_zone,
+    )
+
+    try:
+        return {"zones": summarize_core_electrical_by_zone(project_id)}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to summarize core electrical properties: {e}",
+        ) from e
+
+
+@router.post(
+    "/electrical_zones",
+    summary="Add or update project-level electrical zone parameters (upsert by zone_name)",
+    tags=["Electrical Zones"],
+)
+def add_electrical_zones_project(project_id: int, payload: Dict[str, Any] = Body(...)):
+    if not isinstance(payload, dict) or "zones" not in payload:
+        raise HTTPException(
+            status_code=400, detail="Payload must be a dict with key 'zones'."
+        )
+    zones = payload.get("zones") or []
+    replace_mode = bool(payload.get("replace", False))
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            proj.add_electrical_zones(zones, replace=replace_mode)
+        return {"created": zones}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to save electrical zones: {e}"
+        ) from e
+
+
+@router.delete(
+    "/electrical_zones/{zone_name}",
+    summary="Delete a stored electrical zone row by zone_name",
+    tags=["Electrical Zones"],
+)
+def delete_electrical_zone_project(project_id: int, zone_name: str):
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            if not proj.delete_electrical_zone(zone_name):
+                raise ValueError(f"Electrical zone '{zone_name}' not found")
+        return {"deleted": zone_name}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(
+            status_code=500, detail=f"Failed to delete electrical zone: {e}"
+        ) from e
+
+
+@router.get(
     "/fluid_contacts",
     summary="List fluid contacts for a project (optional well_name)",
     tags=["Fluid Contacts"],

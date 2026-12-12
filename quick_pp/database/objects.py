@@ -32,6 +32,9 @@ from quick_pp.database.models import (
     CurveData as ORMCurveData,
 )
 from quick_pp.database.models import (
+    ElectricalZone as ORMElectricalZone,
+)
+from quick_pp.database.models import (
     FluidContact as ORMFluidContact,
 )
 from quick_pp.database.models import (
@@ -977,6 +980,177 @@ class Project(object):
         self.db_session.flush()
         return True
 
+    ELECTRICAL_ZONE_NUMERIC_FIELDS = (
+        "a",
+        "m",
+        "m_slope",
+        "m_intercept",
+        "n",
+        "net_stress_psi",
+    )
+    ELECTRICAL_ZONE_STR_FIELDS = (
+        "m_mode",
+        "m_source",
+        "n_source",
+        "exponent_basis",
+        "wettability",
+        "remarks",
+    )
+    ELECTRICAL_ZONE_FIELDS = (
+        "a",
+        "m_mode",
+        "m",
+        "m_slope",
+        "m_intercept",
+        "n",
+        "m_source",
+        "n_source",
+        "exponent_basis",
+        "wettability",
+        "net_stress_psi",
+        "remarks",
+    )
+
+    def get_electrical_zones(self, include_tops_zones: bool = True) -> pd.DataFrame:
+        """Returns project-level electrical rock properties per stratigraphic zone.
+
+        Args:
+            include_tops_zones: When True, zone names present on any well's formation
+                tops that lack a stored row are appended with empty properties (not
+                persisted), so existing projects show every zone automatically.
+        """
+        cols = ["zone_name", *self.ELECTRICAL_ZONE_FIELDS]
+        rows = self.db_session.scalars(
+            select(ORMElectricalZone).filter_by(project_id=self.project_id)
+        ).all()
+        data = [
+            {
+                "zone_name": r.zone_name,
+                **{f: getattr(r, f) for f in self.ELECTRICAL_ZONE_FIELDS},
+            }
+            for r in rows
+        ]
+        if include_tops_zones:
+            known = {str(d["zone_name"]).strip().lower() for d in data}
+            tops_zones = self.db_session.scalars(
+                select(ORMFormationTop.name)
+                .join(ORMWell, ORMWell.well_id == ORMFormationTop.well_id)
+                .where(
+                    ORMWell.project_id == self.project_id,
+                    ORMFormationTop.name.is_not(None),
+                )
+                .distinct()
+            ).all()
+            for z in sorted({str(x).strip() for x in tops_zones if str(x).strip()}):
+                if z.lower() not in known:
+                    known.add(z.lower())
+                    data.append(
+                        {"zone_name": z, **dict.fromkeys(self.ELECTRICAL_ZONE_FIELDS)}
+                    )
+        if not data:
+            return pd.DataFrame(columns=cols)
+        return (
+            pd.DataFrame(data, columns=cols)
+            .sort_values(by="zone_name", key=lambda s: s.str.lower())
+            .reset_index(drop=True)
+        )
+
+    def add_electrical_zones(self, zones: List[Dict[str, Any]], replace: bool = False):
+        """Adds or updates electrical zone parameters keyed by (case-insensitive) zone_name.
+
+        Empty/all-null rows are skipped (and deleted if they existed under replace=True)
+        so unset zones stay sparse and inherit well fallback parameters.
+        """
+
+        def _opt_float(val: Any) -> Optional[float]:
+            if val is None or (isinstance(val, str) and not val.strip()):
+                return None
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return None
+            return f if np.isfinite(f) else None
+
+        def _opt_str(val: Any, max_len: int = 50) -> Optional[str]:
+            if val is None:
+                return None
+            s = str(val).strip()
+            if not s or s.lower() in ("nan", "none", "null"):
+                return None
+            return s[:max_len] if max_len > 0 else s
+
+        parsed: Dict[str, Dict[str, Any]] = {}
+        for item in zones or []:
+            if not isinstance(item, dict):
+                continue
+            zname = str(
+                item.get("zone_name") or item.get("zone") or item.get("name") or ""
+            ).strip()
+            if not zname or zname.lower() in ("nan", "none", "null"):
+                continue
+            vals: Dict[str, Any] = {}
+            for f in self.ELECTRICAL_ZONE_FIELDS:
+                if f in self.ELECTRICAL_ZONE_STR_FIELDS:
+                    vals[f] = _opt_str(item.get(f), max_len=0 if f == "remarks" else 50)
+                else:
+                    vals[f] = _opt_float(item.get(f))
+            # Persist only rows that actually specify at least one property
+            if not any(v is not None for v in vals.values()):
+                continue
+            parsed[zname.lower()] = {"zone_name": zname, **vals}
+
+        if replace:
+            self.db_session.query(ORMElectricalZone).filter_by(
+                project_id=self.project_id
+            ).delete(synchronize_session="fetch")
+            self.db_session.flush()
+            existing: Dict[str, ORMElectricalZone] = {}
+        else:
+            existing = {
+                str(r.zone_name).strip().lower(): r
+                for r in self.db_session.scalars(
+                    select(ORMElectricalZone).filter_by(project_id=self.project_id)
+                ).all()
+            }
+
+        for key, vals in parsed.items():
+            row = existing.get(key)
+            if row is None:
+                self.db_session.add(
+                    ORMElectricalZone(
+                        project_id=self.project_id,
+                        zone_name=vals["zone_name"],
+                        **{f: vals[f] for f in self.ELECTRICAL_ZONE_FIELDS},
+                    )
+                )
+            else:
+                row.zone_name = vals["zone_name"]
+                for f in self.ELECTRICAL_ZONE_FIELDS:
+                    setattr(row, f, vals[f])
+        self.db_session.flush()
+
+    def delete_electrical_zone(self, zone_name: str) -> bool:
+        """Deletes a stored electrical zone row by name (case-insensitive fallback)."""
+        row = self.db_session.scalar(
+            select(ORMElectricalZone).filter_by(
+                project_id=self.project_id, zone_name=zone_name
+            )
+        )
+        if row is None:
+            target = str(zone_name or "").strip().lower()
+            all_rows = self.db_session.scalars(
+                select(ORMElectricalZone).filter_by(project_id=self.project_id)
+            ).all()
+            row = next(
+                (r for r in all_rows if str(r.zone_name).strip().lower() == target),
+                None,
+            )
+        if row is None:
+            return False
+        self.db_session.delete(row)
+        self.db_session.flush()
+        return True
+
     def get_well(self, well_name: str) -> "Well":
         """Retrieves a Well object for a specific well in the project.
 
@@ -1071,6 +1245,7 @@ class Project(object):
             include_excel=include_excel,
             project_config=proj_cfg,
             fluid_systems=self.get_fluid_systems(include_tops_systems=False),
+            electrical_zones=self.get_electrical_zones(include_tops_zones=False),
         )
         if not output_zip_path:
             os.makedirs(self.output_path, exist_ok=True)

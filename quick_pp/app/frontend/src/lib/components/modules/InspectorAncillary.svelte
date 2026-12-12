@@ -3,10 +3,15 @@
 	import {
 		calculateSurveyTvd,
 		convertWaterChemistry,
+		getCoreElectricalSummary,
+		getElectricalZones,
 		getFluidSystems,
 		postJson,
 		saveAncillaryItems,
+		saveElectricalZones,
 		saveFluidSystems,
+		type CoreElectricalZoneSummary,
+		type ElectricalZone,
 		type FluidSystem,
 		type WaterChemistryResponse
 	} from '$lib/api/client';
@@ -477,10 +482,135 @@
 			if (!pid) {
 				fluidSystems = [];
 				fluidsLoadedFor = null;
+				electricalZones = [];
+				electricalLoadedFor = null;
 				return;
 			}
 			void loadFluidSystems(tab === 'fluids');
+			void loadElectricalZones(tab === 'electrical');
 		});
+	});
+
+	type ElectricalRow = ElectricalZone & { id: string };
+	let electricalZones = $state<ElectricalRow[]>([]);
+	let electricalLoadedFor = $state<string | null>(null);
+	let newElecZone = $state('');
+	let newElecA = $state<number | null>(null);
+	let newElecMMode = $state('');
+	let newElecM = $state<number | null>(null);
+	let newElecN = $state<number | null>(null);
+	let coreElecSummary = $state<CoreElectricalZoneSummary[]>([]);
+	let coreElecBusy = $state(false);
+	let coreElecOpen = $state(false);
+
+	function normalizeElecRow(r: Partial<ElectricalZone>, id?: string): ElectricalRow {
+		const optS = (v: unknown) => {
+			const s = String(v ?? '').trim();
+			return s && !['nan', 'none', 'null'].includes(s.toLowerCase()) ? s : null;
+		};
+		const zname = String(r.zone_name ?? '').trim();
+		return {
+			id: id ?? `ez-${zname.toLowerCase()}`,
+			zone_name: zname,
+			a: optNum(r.a),
+			m_mode: optS(r.m_mode),
+			m: optNum(r.m),
+			m_slope: optNum(r.m_slope),
+			m_intercept: optNum(r.m_intercept),
+			n: optNum(r.n),
+			m_source: optS(r.m_source),
+			n_source: optS(r.n_source),
+			exponent_basis: optS(r.exponent_basis),
+			wettability: optS(r.wettability),
+			net_stress_psi: optNum(r.net_stress_psi),
+			remarks: optS(r.remarks)
+		};
+	}
+
+	async function loadElectricalZones(force = false) {
+		const pid = workbench.projectId;
+		if (!pid || (!force && electricalLoadedFor === pid)) return;
+		try {
+			const rows = await getElectricalZones(pid);
+			electricalZones = rows.map((r) => normalizeElecRow(r));
+			projectData.setElectricalZones(rows, pid);
+			electricalLoadedFor = pid;
+		} catch (e: any) {
+			statusMsg = e?.message || 'Failed to load electrical zones';
+		}
+	}
+
+	async function saveElectricalZonesTab() {
+		if (!workbench.projectId) return;
+		const dedup = new Map<string, ElectricalRow>();
+		for (const r of electricalZones) {
+			const row = normalizeElecRow(r, r.id);
+			if (row.zone_name) dedup.set(row.zone_name.toLowerCase(), row);
+		}
+		electricalZones = [...dedup.values()].sort((a, b) => a.zone_name.localeCompare(b.zone_name));
+		const payload: ElectricalZone[] = electricalZones.map(({ id: _id, ...rest }) => rest);
+		await saveElectricalZones(workbench.projectId, payload);
+		projectData.setElectricalZones(payload, workbench.projectId);
+	}
+
+	async function loadCoreElectricalSummary() {
+		if (!workbench.projectId) return;
+		coreElecBusy = true;
+		try {
+			coreElecSummary = await getCoreElectricalSummary(workbench.projectId);
+			coreElecOpen = true;
+			if (coreElecSummary.length === 0) {
+				statusMsg = 'No core M_CORE / N_CORE measurements matched to formation zones.';
+			}
+		} catch (e: any) {
+			statusMsg = e?.message || 'Failed to summarize core M/N';
+		} finally {
+			coreElecBusy = false;
+		}
+	}
+
+	async function applyCoreSummaryToElectrical(targetZone?: string) {
+		const items = targetZone
+			? coreElecSummary.filter((s) => s.zone_name.toLowerCase() === targetZone.toLowerCase())
+			: coreElecSummary;
+		if (!items.length) return;
+		const byName = new Map(electricalZones.map((e) => [e.zone_name.toLowerCase(), e] as const));
+		for (const item of items) {
+			const key = item.zone_name.toLowerCase();
+			const cur = byName.get(key);
+			byName.set(
+				key,
+				normalizeElecRow(
+					{
+						...(cur ?? { zone_name: item.zone_name }),
+						zone_name: cur?.zone_name ?? item.zone_name,
+						a: cur?.a ?? 1.0,
+						m_mode: item.m_median != null ? cur?.m_mode || 'constant' : cur?.m_mode ?? null,
+						m: item.m_median ?? cur?.m ?? null,
+						n: item.n_median ?? cur?.n ?? null,
+						m_source: item.m_median != null ? cur?.m_source || 'scal_nobp' : cur?.m_source ?? null,
+						n_source:
+							item.n_median != null ? cur?.n_source || 'scal_restored' : cur?.n_source ?? null
+					},
+					cur?.id
+				)
+			);
+		}
+		electricalZones = [...byName.values()].sort((a, b) => a.zone_name.localeCompare(b.zone_name));
+		await saveCurrentTab();
+		statusMsg = `Populated ${items.length} zone(s) from SCAL core M/N ✓`;
+	}
+
+	const electricalZoneOptions = $derived.by(() => {
+		const seen = new Map<string, string>();
+		for (const z of [
+			...wellData.tops.map((t) => t.name),
+			...electricalZones.map((e) => e.zone_name)
+		]) {
+			const t = String(z ?? '').trim();
+			if (t && !seen.has(t.toLowerCase())) seen.set(t.toLowerCase(), t);
+		}
+		return [...seen.values()].sort((a, b) => a.localeCompare(b));
 	});
 
 	/** Pressure-system name suggestions: names used on tops plus names defined in Fluids. */
@@ -876,6 +1006,76 @@
 		{ key: 'gas_sg', label: 'Gas SG', unit: 'air=1', numeric: true, decimals: 3, editable: true },
 		{ key: 'rw_25c', label: 'Rw @25°C', unit: 'Ωm', numeric: true, decimals: 4, editable: false },
 		{ key: 'oil_sg', label: 'Oil SG', unit: 'w=1', numeric: true, decimals: 3, editable: false }
+	];
+
+	const ELECTRICAL_COLS: GridColumn[] = [
+		{ key: 'zone_name', label: 'Zone (Top)', editable: true },
+		{ key: 'a', label: 'a', numeric: true, decimals: 2, editable: true },
+		{
+			key: 'm_mode',
+			label: 'm Mode',
+			editable: true,
+			options: [
+				'constant',
+				'calibrated',
+				'sethi',
+				'humble',
+				'tixier',
+				'unconsolidated',
+				'byrnes_cluff',
+				'borai',
+				'shell_lucia',
+				'nugent',
+				'lucia_vug',
+				'rasmus',
+				'curve'
+			]
+		},
+		{ key: 'm', label: 'm', numeric: true, decimals: 2, editable: true },
+		{ key: 'n', label: 'n', numeric: true, decimals: 2, editable: true },
+		{
+			key: 'm_source',
+			label: 'm Source',
+			editable: true,
+			options: [
+				'scal_nobp',
+				'scal_ambient',
+				'water_leg_calib',
+				'pickett',
+				'correlation',
+				'log_curve',
+				'regional_analog'
+			]
+		},
+		{
+			key: 'n_source',
+			label: 'n Source',
+			editable: true,
+			options: [
+				'scal_restored',
+				'scal_cleaned',
+				'scal_ambient',
+				'shf_reconciled',
+				'regional_analog',
+				'default'
+			]
+		},
+		{
+			key: 'exponent_basis',
+			label: 'Basis',
+			editable: true,
+			options: ['apparent', 'intrinsic']
+		},
+		{
+			key: 'wettability',
+			label: 'Wettability',
+			editable: true,
+			options: ['water_wet', 'mixed_wet', 'oil_wet', 'neutral']
+		},
+		{ key: 'm_slope', label: 'm Slope', numeric: true, decimals: 2, editable: true },
+		{ key: 'm_intercept', label: 'm Int.', numeric: true, decimals: 2, editable: true },
+		{ key: 'net_stress_psi', label: 'NOBP', unit: 'psi', numeric: true, decimals: 0, editable: true },
+		{ key: 'remarks', label: 'Remarks', editable: true }
 	];
 
 	const CONTACT_COLS: GridColumn[] = [
@@ -1595,6 +1795,53 @@
 			await saveCurrentTab();
 			return;
 		}
+		if (activeTab === 'electrical') {
+			if (!workbench.projectId) return;
+			const zname = newElecZone.trim();
+			if (!zname) {
+				statusMsg = 'Enter a zone name before adding an electrical row.';
+				return;
+			}
+			const idx = electricalZones.findIndex(
+				(e) => e.zone_name.toLowerCase() === zname.toLowerCase()
+			);
+			const mVal = optNum(newElecM);
+			const mModeVal = newElecMMode.trim() || (mVal != null ? 'constant' : null);
+			if (idx >= 0) {
+				const cur = electricalZones[idx];
+				electricalZones[idx] = normalizeElecRow(
+					{
+						...cur,
+						a: optNum(newElecA) ?? cur.a,
+						m_mode: mModeVal ?? cur.m_mode,
+						m: mVal ?? cur.m,
+						n: optNum(newElecN) ?? cur.n
+					},
+					cur.id
+				);
+			} else {
+				electricalZones = [
+					...electricalZones,
+					normalizeElecRow(
+						{
+							zone_name: zname,
+							a: optNum(newElecA),
+							m_mode: mModeVal,
+							m: mVal,
+							n: optNum(newElecN)
+						},
+						`ez-${Date.now()}`
+					)
+				];
+			}
+			newElecZone = '';
+			newElecA = null;
+			newElecMMode = '';
+			newElecM = null;
+			newElecN = null;
+			await saveCurrentTab();
+			return;
+		}
 		if (!workbench.projectId || !workbench.wellId) return;
 		if (activeTab === 'hole_sections') {
 			if (
@@ -1888,6 +2135,28 @@
 			}
 			return;
 		}
+		if (activeTab === 'electrical') {
+			if (!workbench.projectId || !indices.length) return;
+			const removeSet = new Set(indices);
+			const removedNames = electricalZones
+				.filter((_, i) => removeSet.has(i))
+				.map((e) => e.zone_name.toLowerCase());
+			electricalZones = electricalZones.filter((_, i) => !removeSet.has(i));
+			try {
+				await saveCurrentTab();
+				await loadElectricalZones(true);
+				const reappeared = electricalZones.filter((e) =>
+					removedNames.includes(e.zone_name.toLowerCase())
+				).length;
+				statusMsg =
+					reappeared > 0
+						? `Cleared ${removeSet.size} zone(s); ${reappeared} still referenced by tops ✓`
+						: `Deleted ${removeSet.size} ${removeSet.size === 1 ? 'row' : 'rows'} ✓`;
+			} catch (e: any) {
+				statusMsg = e?.message || 'Delete failed';
+			}
+			return;
+		}
 		if (!workbench.projectId || !workbench.wellId || !indices.length) return;
 		const removeSet = new Set(indices);
 		const removedCount = removeSet.size;
@@ -2026,6 +2295,34 @@
 				);
 			});
 			fluidSystems = [...byName.values()];
+		} else if (activeTab === 'electrical') {
+			const byName = new Map(electricalZones.map((e) => [e.zone_name.toLowerCase(), e] as const));
+			pastedRows.forEach((r, i) => {
+				const zname = String(r.zone_name ?? r.zone ?? r.name ?? '').trim();
+				if (!zname) return;
+				byName.set(
+					zname.toLowerCase(),
+					normalizeElecRow(
+						{
+							zone_name: zname,
+							a: optNum(r.a),
+							m_mode: String(r.m_mode ?? r.mode ?? '').trim() || null,
+							m: optNum(r.m),
+							m_slope: optNum(r.m_slope),
+							m_intercept: optNum(r.m_intercept),
+							n: optNum(r.n),
+							m_source: String(r.m_source ?? '').trim() || null,
+							n_source: String(r.n_source ?? '').trim() || null,
+							exponent_basis: String(r.exponent_basis ?? r.basis ?? '').trim() || null,
+							wettability: String(r.wettability ?? '').trim() || null,
+							net_stress_psi: optNum(r.net_stress_psi ?? r.nobp),
+							remarks: String(r.remarks ?? '').trim() || null
+						},
+						`ez-${now}-${i}`
+					)
+				);
+			});
+			electricalZones = [...byName.values()];
 		} else if (activeTab === 'contacts') {
 			const mapped = pastedRows
 				.map((r, i) => {
@@ -2227,6 +2524,20 @@
 			statusMsg = null;
 			try {
 				await saveFluidSystemsTab();
+				statusMsg = 'Saved ✓';
+			} catch (e: any) {
+				statusMsg = e?.message || 'Save failed';
+			} finally {
+				isSaving = false;
+			}
+			return;
+		}
+		if (activeTab === 'electrical') {
+			if (!workbench.projectId) return;
+			isSaving = true;
+			statusMsg = null;
+			try {
+				await saveElectricalZonesTab();
 				statusMsg = 'Saved ✓';
 			} catch (e: any) {
 				statusMsg = e?.message || 'Save failed';
@@ -3282,7 +3593,7 @@
 	<div
 		class="grid shrink-0 grid-cols-3 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[10px] font-semibold"
 	>
-		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['fluids', `Fluids (${fluidSystems.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['scal_kr', `Kr (${wellData.scalKr.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
+		{#each [['hole_sections', `Hole (${wellData.holeSections.length})`], ['tops', `Tops (${wellData.tops.length})`], ['fluids', `Fluids (${fluidSystems.length})`], ['electrical', `Elec (${electricalZones.filter((e) => e.m != null || e.n != null || e.m_mode != null || e.a != null).length}/${electricalZones.length})`], ['contacts', `Contacts (${wellData.contacts.length})`], ['perfs', `Perfs (${wellData.perforations.length})`], ['mud_gas', `Mud Gas (${wellData.mudGasPeaks.length})`], ['core', `RCA (${wellData.coreSamples.length})`], ['scal', `SCAL (${wellData.scalPc.length})`], ['scal_kr', `Kr (${wellData.scalKr.length})`], ['pressure', `Press (${wellData.pressureTests.length})`], ['survey', `Survey (${wellData.survey.length})`]] as [key, lbl]}
 			<button
 				type="button"
 				onclick={() => setActiveTab(key as AncillaryTab)}
@@ -3522,6 +3833,68 @@
 			<datalist id="qpp-fluid-systems-datalist">
 				{#each pressureSystemOptions as sys (sys)}
 					<option value={sys}></option>
+				{/each}
+			</datalist>
+		{:else if activeTab === 'electrical'}
+			<input
+				type="text"
+				list="qpp-electrical-zones-datalist"
+				placeholder="Zone (Top)"
+				title="Stratigraphic zone name matching Formation Tops"
+				bind:value={newElecZone}
+				class="h-6 w-24 min-w-0 flex-1 rounded-sm border border-[var(--border-hairline)] bg-white px-1.5 text-xs"
+			/>
+			<input
+				type="number"
+				step="0.05"
+				min="0.4"
+				max="2.5"
+				placeholder="a"
+				title="Tortuosity factor a (default 1.0)"
+				bind:value={newElecA}
+				class="mono-num h-6 w-12 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<select
+				bind:value={newElecMMode}
+				title="Cementation exponent m mode"
+				class="h-6 w-24 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-[11px]"
+			>
+				<option value="">m Mode...</option>
+				<option value="constant">constant</option>
+				<option value="sethi">sethi</option>
+				<option value="unconsolidated">unconsolidated</option>
+				<option value="byrnes_cluff">byrnes_cluff</option>
+				<option value="borai">borai</option>
+				<option value="shell_lucia">shell_lucia</option>
+				<option value="nugent">nugent (PHIS)</option>
+				<option value="lucia_vug">lucia_vug</option>
+				<option value="rasmus">rasmus (PHIS)</option>
+				<option value="calibrated">calibrated</option>
+				<option value="curve">curve (M_LOG)</option>
+			</select>
+			<input
+				type="number"
+				step="0.02"
+				min="1.0"
+				max="3.5"
+				placeholder="m"
+				title="Cementation exponent m"
+				bind:value={newElecM}
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<input
+				type="number"
+				step="0.02"
+				min="1.0"
+				max="4.5"
+				placeholder="n"
+				title="Saturation exponent n"
+				bind:value={newElecN}
+				class="mono-num h-6 w-14 shrink-0 rounded-sm border border-[var(--border-hairline)] bg-white px-1 text-right text-xs"
+			/>
+			<datalist id="qpp-electrical-zones-datalist">
+				{#each electricalZoneOptions as z (z)}
+					<option value={z}></option>
 				{/each}
 			</datalist>
 		{:else if activeTab === 'contacts'}
@@ -4501,6 +4874,84 @@
 						editable={true}
 						navigationMode="none"
 						emptyMessage="No pressure systems. Tag tops with a Pressure System, or add one above."
+						oncellschange={() => saveCurrentTab()}
+						onpasteRows={handlePasteRows}
+						ondeleteRow={handleDeleteRow}
+						ondeleteRows={handleDeleteRows}
+					/>
+				</div>
+			</div>
+		{:else if activeTab === 'electrical'}
+			<div class="flex h-full flex-col">
+				<div
+					class="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[9.5px] text-[var(--text-muted)]"
+				>
+					<div class="flex items-center justify-between gap-2">
+						<span>
+							Project-level electrical parameters per stratigraphic zone (from Tops). Leave blank to inherit well fallback (constant or continuous <span class="mono-num">m(Φ)</span>).
+						</span>
+						<button
+							type="button"
+							disabled={coreElecBusy}
+							onclick={loadCoreElectricalSummary}
+							class="shrink-0 rounded-2xs border border-indigo-300 bg-indigo-50 px-1.5 py-0.5 text-[9.5px] font-semibold text-indigo-800 hover:bg-indigo-100 disabled:opacity-50"
+							title="Aggregate SCAL M_CORE and N_CORE measurements by stratigraphic zone across all project wells"
+						>
+							{coreElecBusy ? 'Scanning Core…' : 'Core SCAL M/N Summary'}
+						</button>
+					</div>
+					{#if coreElecOpen && coreElecSummary.length > 0}
+						<div class="mt-1.5 space-y-1 rounded-xs border border-indigo-200 bg-indigo-50/60 p-1.5 text-[9.5px] text-indigo-950">
+							<div class="flex items-center justify-between">
+								<span class="font-semibold">Project SCAL Core M_CORE / N_CORE by Zone</span>
+								<div class="flex items-center gap-1.5">
+									<button
+										type="button"
+										onclick={() => applyCoreSummaryToElectrical()}
+										class="rounded-2xs bg-indigo-600 px-1.5 py-0.5 text-[9px] font-semibold text-white hover:bg-indigo-700"
+									>
+										Apply All Medians
+									</button>
+									<button
+										type="button"
+										onclick={() => (coreElecOpen = false)}
+										class="text-[9px] text-indigo-700 hover:underline"
+									>
+										Hide
+									</button>
+								</div>
+							</div>
+							{#each coreElecSummary as cs (cs.zone_name)}
+								<div class="flex items-center justify-between gap-2 border-t border-indigo-200/70 pt-0.5">
+									<div class="min-w-0">
+										<span class="font-semibold">{cs.zone_name}</span>
+										<span class="mono-num ml-1.5">
+											{#if cs.m_median != null}m={cs.m_median} (n={cs.m_count}){/if}
+											{#if cs.n_median != null} · n={cs.n_median} (n={cs.n_count}){/if}
+										</span>
+										{#if cs.warnings.length > 0}
+											<div class="text-[8.5px] text-amber-800">⚠ {cs.warnings.join(' · ')}</div>
+										{/if}
+									</div>
+									<button
+										type="button"
+										onclick={() => applyCoreSummaryToElectrical(cs.zone_name)}
+										class="shrink-0 rounded-2xs border border-indigo-300 bg-white px-1.5 py-0.5 text-[9px] font-semibold text-indigo-800 hover:bg-indigo-100"
+									>
+										Apply
+									</button>
+								</div>
+							{/each}
+						</div>
+					{/if}
+				</div>
+				<div class="min-h-0 flex-1">
+					<CompactDataGrid
+						columns={ELECTRICAL_COLS}
+						bind:rows={electricalZones}
+						editable={true}
+						navigationMode="none"
+						emptyMessage="No zones found. Add Formation Tops or add a zone row above."
 						oncellschange={() => saveCurrentTab()}
 						onpasteRows={handlePasteRows}
 						ondeleteRow={handleDeleteRow}

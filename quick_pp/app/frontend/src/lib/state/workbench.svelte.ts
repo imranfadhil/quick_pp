@@ -404,6 +404,12 @@ export interface SaturationModelParams {
 	a: number;
 	m: number;
 	n: number;
+	/** Use project-level Electrical Zone parameters (a, m_mode, m, n per stratigraphic zone). */
+	useZoneElectrical: boolean;
+	/** Fallback behavior for unset/untagged zones when useZoneElectrical is enabled. */
+	electricalFallbackMode: 'auto' | 'constant' | 'correlation';
+	/** Optional external continuous m(z) curve mnemonic when continuousMModel === 'curve'. */
+	mCurve: string;
 	tempGradient: number;
 	surfaceTemp: number;
 	bMethod: string;
@@ -1036,6 +1042,7 @@ class WorkbenchState {
 		| 'hole_sections'
 		| 'tops'
 		| 'fluids'
+		| 'electrical'
 		| 'contacts'
 		| 'perfs'
 		| 'mud_gas'
@@ -1651,6 +1658,9 @@ class WorkbenchState {
 		a: 1.0,
 		m: 2.0,
 		n: 2.0,
+		useZoneElectrical: true,
+		electricalFallbackMode: 'auto',
+		mCurve: '',
 		tempGradient: 30.0,
 		surfaceTemp: 25.0,
 		bMethod: 'waxman_smits',

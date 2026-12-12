@@ -817,6 +817,81 @@ export async function saveFluidSystems(
 	return res.json();
 }
 
+export interface ElectricalZone {
+	zone_name: string;
+	a?: number | null;
+	m_mode?: string | null;
+	m?: number | null;
+	m_slope?: number | null;
+	m_intercept?: number | null;
+	n?: number | null;
+	m_source?: string | null;
+	n_source?: string | null;
+	exponent_basis?: string | null;
+	wettability?: string | null;
+	net_stress_psi?: number | null;
+	remarks?: string | null;
+}
+
+export interface CoreElectricalZoneSummary {
+	zone_name: string;
+	m_count: number;
+	m_median: number | null;
+	m_mean: number | null;
+	m_p10: number | null;
+	m_p90: number | null;
+	n_count: number;
+	n_median: number | null;
+	n_mean: number | null;
+	n_p10: number | null;
+	n_p90: number | null;
+	wells: string[];
+	warnings: string[];
+}
+
+export async function getElectricalZones(projectId: string | number): Promise<ElectricalZone[]> {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/electrical_zones`;
+	const res = await trackedFetch(
+		url,
+		{ method: 'GET', credentials: 'include', headers: authHeaders() },
+		'Failed to load electrical zones'
+	);
+	const data = await res.json();
+	return Array.isArray(data?.electrical_zones) ? data.electrical_zones : [];
+}
+
+export async function saveElectricalZones(
+	projectId: string | number,
+	zones: ElectricalZone[],
+	replace: boolean = true
+) {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/electrical_zones`;
+	const res = await trackedFetch(
+		url,
+		{
+			method: 'POST',
+			credentials: 'include',
+			headers: authHeaders({ 'Content-Type': 'application/json' }),
+			body: JSON.stringify({ zones, replace })
+		},
+		'Failed to save electrical zones'
+	);
+	return res.json();
+}
+
+export async function getCoreElectricalSummary(
+	projectId: string | number
+): Promise<CoreElectricalZoneSummary[]> {
+	const url = `${API_BASE}/quick_pp/database/projects/${encodeURIComponent(String(projectId))}/electrical_zones/core_summary`;
+	const res = await trackedFetch(
+		url,
+		{ method: 'GET', credentials: 'include', headers: authHeaders() },
+		'Failed to summarize core electrical properties'
+	);
+	const data = await res.json();
+	return Array.isArray(data?.zones) ? data.zones : [];
+}
+
 export async function calculateSurveyTvd(
 	projectId: string | number,
 	wellName?: string

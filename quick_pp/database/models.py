@@ -99,6 +99,12 @@ class Project(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    electrical_zones: Mapped[List["ElectricalZone"]] = relationship(
+        "ElectricalZone",
+        back_populates="project",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
     def __repr__(self):
         return f"<Project(project_id={self.project_id}, name='{self.name}')>"
@@ -271,6 +277,50 @@ class FluidSystem(Base):
         return (
             f"<FluidSystem(id={self.fluid_system_id}, project_id={self.project_id}, "
             f"name='{self.name}')>"
+        )
+
+
+class ElectricalZone(Base):
+    """Project-level Archie / shaly-sand electrical parameters per stratigraphic zone
+    (joined to ``formation_tops.name`` / ``ZONES`` by case-insensitive name). All property
+    fields are optional; blank fields fall back to well/request defaults or correlations."""
+
+    __tablename__ = "electrical_zones"
+
+    electrical_zone_id: Mapped[int] = mapped_column(
+        Integer, primary_key=True, autoincrement=True
+    )
+    project_id: Mapped[int] = mapped_column(
+        ForeignKey("projects.project_id", ondelete="CASCADE"), nullable=False
+    )
+    zone_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    a: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    m_mode: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    m: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    m_slope: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    m_intercept: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    n: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    m_source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    n_source: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    exponent_basis: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    wettability: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
+    net_stress_psi: Mapped[Optional[float]] = mapped_column(REAL, nullable=True)
+    remarks: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+    project: Mapped["Project"] = relationship(
+        "Project", back_populates="electrical_zones"
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id", "zone_name", name="uq_project_id_electrical_zone_name"
+        ),
+    )
+
+    def __repr__(self):
+        return (
+            f"<ElectricalZone(id={self.electrical_zone_id}, project_id={self.project_id}, "
+            f"zone_name='{self.zone_name}', m_mode='{self.m_mode}', m={self.m}, n={self.n})>"
         )
 
 

@@ -1,4 +1,4 @@
-import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, getFluidSystems, getJson, patchJson, postJson, updateProjectBasis, type FluidSystem } from '$lib/api/client';
+import { API_BASE, api, authHeaders, deleteFluidContacts, deleteJson, deleteProjectModuleParams, getElectricalZones, getFluidSystems, getJson, patchJson, postJson, updateProjectBasis, type ElectricalZone, type FluidSystem } from '$lib/api/client';
 import { normalizeSatBasis, satBasisCurves, type SatBasis } from '$lib/utils/satBasis';
 import type { ProjectSummaryResponse, WellSummaryItem } from '$lib/api/schema';
 import { appStatus } from './status.svelte';
@@ -1698,6 +1698,42 @@ class ProjectDataState {
 		const pid = projectId ?? workbench.projectId;
 		this.fluidSystems = rows.map((r) => ({ ...r }));
 		this.fluidSystemsProjectId = pid ? String(pid) : null;
+	}
+
+	/** Project-level Electrical rock parameters (a, m_mode, m, n, provenance) keyed by stratigraphic zone. */
+	electricalZones = $state<ElectricalZone[]>([]);
+	electricalZonesProjectId = $state<string | null>(null);
+
+	async loadElectricalZones(
+		projectId?: string | number | null,
+		force = false
+	): Promise<ElectricalZone[]> {
+		const pid = projectId ?? workbench.projectId;
+		if (!pid) {
+			this.electricalZones = [];
+			this.electricalZonesProjectId = null;
+			return [];
+		}
+		const pidStr = String(pid);
+		if (!force && this.electricalZonesProjectId === pidStr) {
+			return this.electricalZones;
+		}
+		try {
+			const rows = await getElectricalZones(pidStr);
+			if (String(workbench.projectId ?? pidStr) === pidStr) {
+				this.electricalZones = rows;
+				this.electricalZonesProjectId = pidStr;
+			}
+			return rows;
+		} catch {
+			return this.electricalZones;
+		}
+	}
+
+	setElectricalZones(rows: ElectricalZone[], projectId?: string | number | null) {
+		const pid = projectId ?? workbench.projectId;
+		this.electricalZones = rows.map((r) => ({ ...r }));
+		this.electricalZonesProjectId = pid ? String(pid) : null;
 	}
 	topsCompartmentGroups = $derived<TopsDerivedCompartmentGroup[]>(
 		deriveCompartmentGroupsFromTops(this.wells, {
@@ -6201,6 +6237,8 @@ class ProjectDataState {
 		if (projectChanged) {
 			this.fluidSystems = [];
 			this.fluidSystemsProjectId = null;
+			this.electricalZones = [];
+			this.electricalZonesProjectId = null;
 			this.inventorySelectedZone = '';
 			this.pendingMultiWellModules = {};
 			this.resetProjectParamState();

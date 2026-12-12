@@ -2893,6 +2893,17 @@ def _load_project_fluid_systems(project_id: int) -> Optional[pd.DataFrame]:
         return None
 
 
+def _load_project_electrical_zones(project_id: int) -> Optional[pd.DataFrame]:
+    """Stored project-level electrical zone parameters for handover export (None on failure)."""
+    try:
+        with get_db() as session:
+            proj = db_objects.Project.load(session, project_id=project_id)
+            return proj.get_electrical_zones(include_tops_zones=False)
+    except Exception as e:
+        logger.debug(f"Could not load electrical zones for project {project_id}: {e}")
+        return None
+
+
 def _collect_project_handover_bundles(
     project_id: int,
     well_names_filter: Optional[List[str]] = None,
@@ -3153,6 +3164,7 @@ def export_project_handover(
             include_excel=include_excel,
             project_config=proj_cfg,
             fluid_systems=_load_project_fluid_systems(project_id),
+            electrical_zones=_load_project_electrical_zones(project_id),
         )
         filename = f"{_sanitize_name(bundle_title)}_Handover.zip"
         return ZipStreamingResponse(
@@ -3501,6 +3513,7 @@ def export_project_deliverables(
             project_config=proj_cfg,
             options=opts,
             fluid_systems=_load_project_fluid_systems(project_id),
+            electrical_zones=_load_project_electrical_zones(project_id),
         )
         filename = _package_filename(proj_name, opts.normalized_profile())
         return ZipStreamingResponse(

@@ -1649,6 +1649,7 @@ def build_handover_archive_bytes(
     project_config: Optional[Dict[str, Any]] = None,
     options: Optional[DeliverablesOptions] = None,
     fluid_systems: Optional[pd.DataFrame] = None,
+    electrical_zones: Optional[pd.DataFrame] = None,
 ) -> bytes:
     """Build an in-memory `.zip` handover archive from a list of well bundles.
 
@@ -2133,6 +2134,32 @@ def build_handover_archive_bytes(
             zf.writestr(
                 f"{root_prefix}/02_tops_and_contacts/fluid_systems.csv",
                 fluid_systems_out_df.to_csv(index=False),
+            )
+        electrical_zones_out_df = (
+            electrical_zones.rename(
+                columns={
+                    "zone_name": "ZONE",
+                    "a": "A",
+                    "m_mode": "M_MODE",
+                    "m": "M",
+                    "m_slope": "M_SLOPE",
+                    "m_intercept": "M_INTERCEPT",
+                    "n": "N",
+                    "m_source": "M_SOURCE",
+                    "n_source": "N_SOURCE",
+                    "exponent_basis": "EXPONENT_BASIS",
+                    "wettability": "WETTABILITY",
+                    "net_stress_psi": "NET_STRESS_PSI",
+                    "remarks": "REMARKS",
+                }
+            )
+            if isinstance(electrical_zones, pd.DataFrame) and not electrical_zones.empty
+            else pd.DataFrame()
+        )
+        if not electrical_zones_out_df.empty:
+            zf.writestr(
+                f"{root_prefix}/02_tops_and_contacts/electrical_zones.csv",
+                electrical_zones_out_df.to_csv(index=False),
             )
         zf.writestr(
             f"{root_prefix}/03_surveys/well_headers_and_datum.csv",
@@ -2651,6 +2678,10 @@ def build_handover_archive_bytes(
                     ]
                     if not fluid_systems_out_df.empty:
                         interp_sheets.append(("Fluid_Systems", fluid_systems_out_df))
+                    if not electrical_zones_out_df.empty:
+                        interp_sheets.append(
+                            ("Electrical_Zones", electrical_zones_out_df)
+                        )
                     if not core_audit_df.empty:
                         interp_sheets.append(("Core_Calibration_Audit", core_audit_df))
                     interp_xlsx = build_styled_workbook_bytes(
@@ -2686,6 +2717,10 @@ def build_handover_archive_bytes(
                     ]
                     if not fluid_systems_out_df.empty:
                         master_sheets.append(("Fluid_Systems", fluid_systems_out_df))
+                    if not electrical_zones_out_df.empty:
+                        master_sheets.append(
+                            ("Electrical_Zones", electrical_zones_out_df)
+                        )
                     if not mud_gas_out_df.empty:
                         master_sheets.append(("Mud_Gas_Peaks", mud_gas_out_df))
                     if not core_audit_df.empty:
@@ -3657,6 +3692,46 @@ def import_handover_archive(
                 db_session.flush()
             except Exception as e:
                 msg = f"Error importing fluid systems: {e}"
+                logger.warning(msg)
+                warnings.append(msg)
+
+        # 5c. Ingest project-level Electrical Zones (a, m_mode, m, n per stratigraphic zone)
+        elec_zone_entry = next(
+            (n for n in namelist if n.endswith("electrical_zones.csv")), None
+        )
+        if elec_zone_entry:
+            try:
+                ez_df = pd.read_csv(io.BytesIO(zf.read(elec_zone_entry)))
+                ez_df.columns = [str(c).strip().upper() for c in ez_df.columns]
+                ez_col_map = {
+                    "ZONE": "zone_name",
+                    "ZONE_NAME": "zone_name",
+                    "A": "a",
+                    "M_MODE": "m_mode",
+                    "M": "m",
+                    "M_SLOPE": "m_slope",
+                    "M_INTERCEPT": "m_intercept",
+                    "N": "n",
+                    "M_SOURCE": "m_source",
+                    "N_SOURCE": "n_source",
+                    "EXPONENT_BASIS": "exponent_basis",
+                    "WETTABILITY": "wettability",
+                    "NET_STRESS_PSI": "net_stress_psi",
+                    "REMARKS": "remarks",
+                }
+                ez_rows = []
+                for r in ez_df.to_dict(orient="records"):
+                    row_out = {}
+                    for src, dst in ez_col_map.items():
+                        if src in r and not pd.isna(r.get(src)):
+                            row_out[dst] = r.get(src)
+                    if row_out.get("zone_name"):
+                        ez_rows.append(row_out)
+                if ez_rows:
+                    proj.add_electrical_zones(ez_rows, replace=False)
+                    db_session.flush()
+            except Exception as e:
+                msg = f"Error importing electrical zones: {e}"
                 logger.warning(msg)
                 warnings.append(msg)
 
